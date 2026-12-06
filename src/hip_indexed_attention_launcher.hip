@@ -51,6 +51,7 @@
 #include "strix/hip_qpersist_diagnostic.hpp"
 #include "strix/spec/mtp/hip_mtp_fast_draft.hpp"
 #include "strix/spec/mtp/hip_mtp_native_validation.hpp"
+#include "strix/spec/mtp/hip_mtp_stage_gate.hpp"
 
 #include "strix/dispatch_resources.hpp"
 #include "strix/prepared_tensor_views.hpp"
@@ -303,8 +304,10 @@ __global__ void validate_indexed_graph_control(GraphPositionKernelArguments dyna
     }
 }
 
+// halt: MTP draft stage gate (cut word); nullptr = ungated. Same trailing parameter on every gated kernel below.
 __global__ void validate_indexed_graph_values(const float* values, std::uint32_t count,
-    std::uint32_t* status) {
+    std::uint32_t* status, const std::uint32_t* halt) {
+    if (mtp_stage_halted(halt)) return;
     if (atomicAdd(status, 0U) != 0) return;
     for (std::uint32_t i = threadIdx.x; i < count; i += blockDim.x) {
         if (!isfinite(values[i])) atomicOr(status, 8U);
@@ -314,7 +317,7 @@ __global__ void validate_indexed_graph_values(const float* values, std::uint32_t
 void validate_graph_values(const float* values, std::uint32_t count) {
     if (hip_graph_status() == nullptr) return;
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, validate_indexed_graph_values, dim3(1), dim3(kThreads), 0,
-        hip_execution_stream(), values, count, hip_graph_status());
+        hip_execution_stream(), values, count, hip_graph_status(), nullptr);
     check_hip(hipGetLastError(), "HIP indexed-attention finite intermediate validation");
 }
 
@@ -1060,7 +1063,9 @@ __device__ __forceinline__ void norm_rope_body(RoundedStageImage values, std::ui
 template <SmallWeightKind Kind, class... Source>
 __global__ void norm_rope_kernel(float* values, std::uint32_t head_count, std::uint32_t head_dim,
     std::uint32_t head_stride, const void* norm_weights, float epsilon, std::uint32_t rotary_dim,
-    float theta, std::uint64_t position, GraphPositionKernelArguments dynamic, Source... rotary_source) {
+    float theta, std::uint64_t position, GraphPositionKernelArguments dynamic, const std::uint32_t* halt,
+    Source... rotary_source) {
+    if (mtp_stage_halted(halt)) return;
     norm_rope_body<Kind, Source...>(values, head_count, head_dim, head_stride, norm_weights, epsilon,
         rotary_dim, theta, position, dynamic, rotary_source...);
 }
@@ -1092,7 +1097,8 @@ __global__ void store_raw_index_key_kernel(
     const float* current,
     std::uint16_t* state,
     std::uint32_t width,
-    std::uint64_t position, GraphPositionKernelArguments dynamic) {
+    std::uint64_t position, GraphPositionKernelArguments dynamic, const std::uint32_t* halt) {
+    if (mtp_stage_halted(halt)) return;
     if (dynamic.position != nullptr) position = *dynamic.position;
     if (dynamic.status != nullptr && (*dynamic.status != 0 || position >= dynamic.context_tokens)) return;
     const auto feature =
@@ -1117,7 +1123,8 @@ __global__ void store_kv_kernel(
     std::uint16_t* state,
     std::uint32_t kv_width,
     std::uint64_t position,
-    GraphPositionKernelArguments dynamic) {
+    GraphPositionKernelArguments dynamic, const std::uint32_t* halt) {
+    if (mtp_stage_halted(halt)) return;
     if (dynamic.position != nullptr) position = *dynamic.position;
     if (dynamic.status != nullptr && (*dynamic.status != 0 || position >= dynamic.context_tokens)) return;
     const auto feature =
@@ -1172,7 +1179,8 @@ __global__ void block_score_kernel(
     float epsilon,
     std::uint32_t rotary_dim,
     float theta,
-    float* block_scores, GraphSelectionArguments dynamic, Source... rotary_source) {
+    float* block_scores, GraphSelectionArguments dynamic, const std::uint32_t* halt, Source... rotary_source) {
+    if (mtp_stage_halted(halt)) return;
     const auto block =
         static_cast<std::uint32_t>(
             blockIdx.x);
@@ -1603,7 +1611,8 @@ __device__ __forceinline__ void block_score_body(
 
 __global__ void fill_visible_indices_kernel(
     std::uint32_t* selected,
-    std::uint32_t visible) {
+    std::uint32_t visible, const std::uint32_t* halt) {
+    if (mtp_stage_halted(halt)) return;
     const auto index =
         static_cast<std::uint32_t>(
             blockIdx.x) *
@@ -1787,7 +1796,8 @@ __device__ void select_blocks_parallel_body(float* block_scores, std::uint32_t n
 
 __global__ __launch_bounds__(kSelectThreads) void select_blocks_kernel(float* block_scores, std::uint32_t num_blocks,
     std::uint32_t select_blocks, std::uint32_t compress_ratio, std::uint32_t visible_tokens,
-    std::uint32_t* selected, GraphSelectionArguments dynamic) {
+    std::uint32_t* selected, GraphSelectionArguments dynamic, const std::uint32_t* halt) {
+    if (mtp_stage_halted(halt)) return;
     select_blocks_parallel_body(block_scores, num_blocks, select_blocks, compress_ratio, visible_tokens, selected, dynamic);
 }
 
@@ -1863,7 +1873,8 @@ __device__ __forceinline__ void attention_score_body(ConstRoundedStageImage q_ga
 __global__ void attention_score_kernel(const float* q_gate, const std::uint16_t* kv_state,
     const std::uint32_t* selected, std::uint32_t selected_count, std::uint32_t maximum_selected,
     std::uint32_t attention_heads, std::uint32_t kv_heads, std::uint32_t head_dim,
-    float* scores, GraphSelectionArguments dynamic) {
+    float* scores, GraphSelectionArguments dynamic, const std::uint32_t* halt) {
+    if (mtp_stage_halted(halt)) return;
     attention_score_body(q_gate, kv_state, selected, selected_count, maximum_selected,
         attention_heads, kv_heads, head_dim, scores, dynamic);
 }
@@ -1918,7 +1929,8 @@ __device__ __forceinline__ void attention_softmax_body(
 }
 
 __global__ void attention_softmax_kernel(float* scores, std::uint32_t selected_count,
-    std::uint32_t maximum_selected, GraphSelectionArguments dynamic) {
+    std::uint32_t maximum_selected, GraphSelectionArguments dynamic, const std::uint32_t* halt) {
+    if (mtp_stage_halted(halt)) return;
     attention_softmax_body(scores, selected_count, maximum_selected, dynamic);
 }
 
@@ -1938,7 +1950,8 @@ __device__ __forceinline__ void attention_output_body(ConstRoundedStageImage q_g
 __global__ void attention_output_kernel(const float* q_gate, const std::uint16_t* kv_state,
     const std::uint32_t* selected, const float* scores, std::uint32_t selected_count,
     std::uint32_t maximum_selected, std::uint32_t attention_heads, std::uint32_t kv_heads,
-    std::uint32_t head_dim, float* output, GraphSelectionArguments dynamic) {
+    std::uint32_t head_dim, float* output, GraphSelectionArguments dynamic, const std::uint32_t* halt) {
+    if (mtp_stage_halted(halt)) return;
     attention_output_body(q_gate, kv_state, selected, scores, selected_count, maximum_selected,
         attention_heads, kv_heads, head_dim, output, dynamic);
 }
@@ -1966,7 +1979,8 @@ __device__ __forceinline__ void attention_tail_body(ConstRoundedStageImage q_gat
 __global__ void attention_tail_kernel(const float* q_gate, const std::uint16_t* kv_state,
     const std::uint32_t* selected, float* scores, std::uint32_t selected_count,
     std::uint32_t maximum_selected, std::uint32_t attention_heads, std::uint32_t kv_heads,
-    std::uint32_t head_dim, float* output, GraphSelectionArguments dynamic) {
+    std::uint32_t head_dim, float* output, GraphSelectionArguments dynamic, const std::uint32_t* halt) {
+    if (mtp_stage_halted(halt)) return;
     attention_tail_body(q_gate, kv_state, selected, scores, selected_count, maximum_selected,
         attention_heads, kv_heads, head_dim, output, dynamic);
 }
@@ -2490,7 +2504,7 @@ void launch_norm_rope_typed(
     const RuntimeTensorBinding& norm,
     const ModelContract& model,
     std::uint64_t position,
-    GraphPositionKernelArguments dynamic = {}, hipStream_t stream = hipStreamLegacy) {
+    GraphPositionKernelArguments dynamic = {}, hipStream_t stream = hipStreamLegacy, const std::uint32_t* halt = nullptr) {
     check_qwen_rotary_position(model, position);
     if (model.qwen_rotary_table && dynamic.position && dynamic.context_tokens > model.qwen_rotary_table->extent())
         throw std::out_of_range("YaRN graph capacity exceeds table extent");
@@ -2516,7 +2530,7 @@ void launch_norm_rope_typed(
                 model.rotary_dim(),
                 "rotary_dim"),
             model.rope_theta,
-            position, dynamic, rotary_source...);
+            position, dynamic, halt, rotary_source...);
     });
     check_hip(
         hipGetLastError(),
@@ -2602,7 +2616,7 @@ void launch_block_scores_typed(
                 model.rotary_dim(),
                 "rotary_dim"),
             model.rope_theta,
-            workspace.block_scores, dynamic, rotary_source...);
+            workspace.block_scores, dynamic, nullptr, rotary_source...);
     });
     check_hip(
         hipGetLastError(),
@@ -2746,9 +2760,11 @@ class MtpPoolSelectionCheck {
     HipQsaPoolRowDescriptor row_{};
     hipStream_t stream_=nullptr;
     std::vector<float> before_;
+    const std::uint32_t* halt_=nullptr; // the checked draft step's stage gate: a halted step's reference skips too
 public:
-    MtpPoolSelectionCheck(std::shared_ptr<HipQsaCommittedPool> owner,HipQsaPoolRowDescriptor row,hipStream_t stream)
-        :owner_(std::move(owner)),row_(row),stream_(stream) {
+    MtpPoolSelectionCheck(std::shared_ptr<HipQsaCommittedPool> owner,HipQsaPoolRowDescriptor row,hipStream_t stream,
+        const std::uint32_t* halt=nullptr)
+        :owner_(std::move(owner)),row_(row),stream_(stream),halt_(halt) {
         if (!owner_ || !qsa_mtp_pool_check() || row.complete_blocks<=row.topk) {owner_.reset();return;}
         before_.resize(row.complete_blocks);
         check_hip(hipMemcpyAsync(before_.data(),row.scores,before_.size()*sizeof(float),hipMemcpyDeviceToHost,stream_),"MTP selection check before");
@@ -2767,7 +2783,7 @@ public:
         pull(after,selected);
         check_hip(hipMemcpyAsync(row_.scores,before_.data(),before_.size()*sizeof(float),hipMemcpyHostToDevice,stream_),"MTP selection check input restore");
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, select_blocks_kernel,dim3(1),dim3(kSelectThreads),0,stream_,row_.scores,row_.complete_blocks,row_.topk,4U,
-            row_.visible,row_.selected,GraphSelectionArguments{});
+            row_.visible,row_.selected,GraphSelectionArguments{}, halt_);
         check_hip(hipGetLastError(),"MTP selection check reference launch");pull(reference,ref_selected);
         const bool equal=selected==ref_selected && std::memcmp(after.data(),reference.data(),after.size()*sizeof(float))==0;
         check_hip(hipMemcpyAsync(row_.scores,after.data(),after.size()*sizeof(float),hipMemcpyHostToDevice,stream_),"MTP selection check output restore");
@@ -3412,7 +3428,7 @@ void launch_indexed_attention(const ExecutionDispatchContext& context, void* use
             std::uint16_t*>(
                 raw_state.address),
         index_dim,
-        context.position, dynamic_position);
+        context.position, dynamic_position, nullptr);
     check_hip(
         hipGetLastError(),
         "HIP indexed-attention raw-index state update");
@@ -3433,7 +3449,7 @@ void launch_indexed_attention(const ExecutionDispatchContext& context, void* use
             dim3(kThreads),
             0, hip_execution_stream(),
             workspace.selected_indices,
-            visible);
+            visible, nullptr);
         check_hip(
             hipGetLastError(),
             "HIP indexed-attention full-visible selection");
@@ -3488,7 +3504,7 @@ void launch_indexed_attention(const ExecutionDispatchContext& context, void* use
             block_topk,
             ratio,
             visible,
-            workspace.selected_indices, dynamic_selection);
+            workspace.selected_indices, dynamic_selection, nullptr);
         check_hip(
             hipGetLastError(),
             "HIP indexed-attention top-k block selection");
@@ -3553,7 +3569,7 @@ void launch_indexed_attention(const ExecutionDispatchContext& context, void* use
             std::uint16_t*>(
                 kv_state.address),
         kv_width,
-        context.position, dynamic_position);
+        context.position, dynamic_position, nullptr);
     check_hip(
         hipGetLastError(),
         "HIP indexed-attention KV state update");
@@ -3624,7 +3640,7 @@ void launch_indexed_attention(const ExecutionDispatchContext& context, void* use
         attention_heads,
         kv_heads,
         head_dim,
-        workspace.attention_scores, dynamic_selection);
+        workspace.attention_scores, dynamic_selection, nullptr);
     check_hip(
         hipGetLastError(),
         "HIP indexed-attention score launch");
@@ -3639,7 +3655,7 @@ void launch_indexed_attention(const ExecutionDispatchContext& context, void* use
         checked_u32(
             workspace_layout.
                 maximum_selected_tokens,
-            "maximum_selected_tokens"), dynamic_selection);
+            "maximum_selected_tokens"), dynamic_selection, nullptr);
     check_hip(
         hipGetLastError(),
         "HIP indexed-attention softmax launch");
@@ -3678,7 +3694,7 @@ void launch_indexed_attention(const ExecutionDispatchContext& context, void* use
         attention_heads,
         kv_heads,
         head_dim,
-        workspace.attention_output, dynamic_selection);
+        workspace.attention_output, dynamic_selection, nullptr);
     check_hip(
         hipGetLastError(),
         "HIP indexed-attention value/gate launch");
@@ -4011,6 +4027,7 @@ template <unsigned Rows> struct QsaRowsScoreViews {
     const float* index_query[Rows];
     float* block_scores[Rows];
     std::uint32_t blocks[Rows]; // 0 when the row selects all visible tokens
+    const std::uint32_t* halt = nullptr; // draft-step stage gate (one-row MTP pool score), nullptr = ungated
 };
 template <SmallWeightKind Kind, unsigned Rows, class... Source>
 __global__ void block_score_rows_kernel(QsaRowsScoreViews<Rows> views, const std::uint16_t* raw_keys,
@@ -4133,8 +4150,9 @@ __global__ void attention_score_rows_kernel(QsaRowsAttentionViews<Rows> views, c
 template <unsigned Rows, unsigned PerWave = 1U, bool Int8 = false>
 __global__ __launch_bounds__(256) void attention_score_rows_wave_kernel(QsaRowsAttentionViews<Rows> views,
     const std::uint16_t* kv_state, std::uint32_t maximum_selected, std::uint32_t attention_heads, std::uint32_t kv_heads,
-    std::uint32_t head_dim, std::uint32_t slots) {
+    std::uint32_t head_dim, std::uint32_t slots, const std::uint32_t* halt) {
 #pragma clang fp contract(off)
+    if (mtp_stage_halted(halt)) return;
     static_assert(kThreads == 256U);
     const auto wave = blockIdx.x * 8U + threadIdx.x / 32U;
     const auto groups = (slots + PerWave - 1U) / PerWave;
@@ -4265,8 +4283,9 @@ __global__ __launch_bounds__(256) void attention_score_rows_group_kernel(QsaRows
 template <unsigned Rows, unsigned G, unsigned Slots, bool Int8 = false>
 __global__ __launch_bounds__(256) void attention_score_rows_group256_kernel(QsaRowsAttentionViews<Rows> views,
     const std::uint16_t* kv_state, std::uint32_t maximum_selected, std::uint32_t attention_heads, std::uint32_t kv_heads,
-    std::uint32_t head_dim, std::uint32_t slots) {
+    std::uint32_t head_dim, std::uint32_t slots, const std::uint32_t* halt) {
 #pragma clang fp contract(off)
+    if (mtp_stage_halted(halt)) return;
     static_assert(Slots <= 32U);
     constexpr unsigned Dim = qsa_shape::kHeadDim; // head_dim == Dim (checked by the caller)
     const auto lane = threadIdx.x % 32U;
@@ -4555,7 +4574,8 @@ template <bool Stage, unsigned Depth, bool Publish = false>
 __global__ __launch_bounds__(kThreads) void attention_tail_draft_kernel(const float* q_gate,
     const std::uint16_t* kv_state, const std::uint32_t* selected, float* scores, std::uint32_t selected_count,
     std::uint32_t maximum_selected, std::uint32_t attention_heads, std::uint32_t kv_heads,
-    std::uint32_t head_dim, float* output, GraphSelectionArguments dynamic) {
+    std::uint32_t head_dim, float* output, GraphSelectionArguments dynamic, const std::uint32_t* halt) {
+    if (mtp_stage_halted(halt)) return;
     static_assert(Stage || !Publish);
     // Tokens padded to a whole number of Depth blocks with a valid token (slot 0), so a staged
     // block is always read whole; padded slots never join the chain.
@@ -4679,7 +4699,8 @@ __global__ __launch_bounds__(kThreads / F) void attention_value_draft_kernel(con
     const std::uint16_t* __restrict__ kv_state, const std::uint32_t* __restrict__ selected,
     const float* __restrict__ scores, std::uint32_t selected_count, std::uint32_t maximum_selected,
     std::uint32_t attention_heads, std::uint32_t kv_heads, std::uint32_t head_dim, float* __restrict__ output,
-    GraphSelectionArguments dynamic) {
+    GraphSelectionArguments dynamic, const std::uint32_t* halt) {
+    if (mtp_stage_halted(halt)) return;
     namespace sv = ::strix::attn::staged_value;
     if (!graph_selected_count(dynamic, selected_count)) return;
     constexpr unsigned Threads = kThreads / F;
@@ -4857,8 +4878,9 @@ __device__ __forceinline__ void qsa_pinned_scatter(float (&v)[P], unsigned lane)
 template <unsigned Rows, unsigned G, unsigned Slots, QsaScoreOrder Order, bool LongWalk = false>
 __global__ __launch_bounds__(256) void attention_score_rows_pinned_kernel(QsaRowsAttentionViews<Rows> views,
     const std::uint16_t* kv_state, std::uint32_t maximum_selected, std::uint32_t attention_heads, std::uint32_t kv_heads,
-    std::uint32_t head_dim, std::uint32_t slots) {
+    std::uint32_t head_dim, std::uint32_t slots, const std::uint32_t* halt) {
 #pragma clang fp contract(off)
+    if (mtp_stage_halted(halt)) return;
     static_assert(Slots <= 32U);
     constexpr unsigned Dim = qsa_shape::kHeadDim; // head_dim == Dim (checked by the caller)
     const auto lane = threadIdx.x % 32U;
@@ -4951,7 +4973,7 @@ bool draft_attention_admitted(DraftScoreVariant score, DraftTailVariant tail, st
 }
 void launch_draft_attention_scores(DraftScoreVariant variant, const QsaRowsAttentionViews<1U>& views,
     const std::uint16_t* kv, std::uint32_t maximum, std::uint32_t heads, std::uint32_t kv_heads, std::uint32_t dim,
-    std::uint32_t count, hipStream_t stream) {
+    std::uint32_t count, hipStream_t stream, const std::uint32_t* halt = nullptr) {
     const auto blocks = [&](std::uint32_t head_groups, std::uint32_t slots) {
         const auto waves = static_cast<std::uint64_t>(head_groups) * ((count + slots - 1U) / slots);
         return dim3(checked_u32((waves + 7U) / 8U, "MTP draft score grid"));
@@ -4959,27 +4981,27 @@ void launch_draft_attention_scores(DraftScoreVariant variant, const QsaRowsAtten
     switch (variant) {
     case DraftScoreVariant::w4:
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_score_rows_wave_kernel<1U, 4U>), blocks(heads, 4U), dim3(kThreads), 0,
-            stream, views, kv, maximum, heads, kv_heads, dim, count);
+            stream, views, kv, maximum, heads, kv_heads, dim, count, halt);
         break;
     case DraftScoreVariant::w8:
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_score_rows_wave_kernel<1U, 8U>), blocks(heads, 8U), dim3(kThreads), 0,
-            stream, views, kv, maximum, heads, kv_heads, dim, count);
+            stream, views, kv, maximum, heads, kv_heads, dim, count, halt);
         break;
     case DraftScoreVariant::w16:
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_score_rows_wave_kernel<1U, 16U>), blocks(heads, 16U), dim3(kThreads), 0,
-            stream, views, kv, maximum, heads, kv_heads, dim, count);
+            stream, views, kv, maximum, heads, kv_heads, dim, count, halt);
         break;
     case DraftScoreVariant::g2s8:
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_score_rows_group256_kernel<1U, 2U, 8U>), blocks(heads / 2U, 8U),
-            dim3(kThreads), 0, stream, views, kv, maximum, heads, kv_heads, dim, count);
+            dim3(kThreads), 0, stream, views, kv, maximum, heads, kv_heads, dim, count, halt);
         break;
     case DraftScoreVariant::g4s8:
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_score_rows_group256_kernel<1U, 4U, 8U>), blocks(heads / 4U, 8U),
-            dim3(kThreads), 0, stream, views, kv, maximum, heads, kv_heads, dim, count);
+            dim3(kThreads), 0, stream, views, kv, maximum, heads, kv_heads, dim, count, halt);
         break;
     case DraftScoreVariant::g4s16:
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_score_rows_group256_kernel<1U, 4U, 16U>), blocks(heads / 4U, 16U),
-            dim3(kThreads), 0, stream, views, kv, maximum, heads, kv_heads, dim, count);
+            dim3(kThreads), 0, stream, views, kv, maximum, heads, kv_heads, dim, count, halt);
         break;
     }
     check_hip(hipGetLastError(), "MTP draft attention scores enqueue");
@@ -5001,19 +5023,20 @@ DraftAttentionChoice resolve_draft_attention(const char* attn, const char* score
 }
 // Two-launch tails: the incumbent softmax kernel, then the value kernel on the published probabilities.
 void launch_draft_attention_softmax(float* scores, std::uint32_t count, std::uint32_t maximum, std::uint32_t heads,
-    GraphSelectionArguments dynamic, hipStream_t stream) {
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, attention_softmax_kernel, dim3(heads), dim3(kThreads), 0, stream, scores, count, maximum, dynamic);
+    GraphSelectionArguments dynamic, hipStream_t stream, const std::uint32_t* halt = nullptr) {
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, attention_softmax_kernel, dim3(heads), dim3(kThreads), 0, stream, scores, count, maximum, dynamic, halt);
     check_hip(hipGetLastError(), "MTP draft attention softmax enqueue");
 }
 void launch_draft_attention_value(DraftTailVariant variant, const float* q_gate, const std::uint16_t* kv,
     const std::uint32_t* selected, const float* scores, std::uint32_t count, std::uint32_t maximum, std::uint32_t heads,
-    std::uint32_t kv_heads, std::uint32_t dim, float* output, GraphSelectionArguments dynamic, hipStream_t stream) {
+    std::uint32_t kv_heads, std::uint32_t dim, float* output, GraphSelectionArguments dynamic, hipStream_t stream,
+    const std::uint32_t* halt = nullptr) {
     if (variant == DraftTailVariant::v2)
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_value_draft_kernel<1U, 2U, 32U>), dim3(heads * 2U), dim3(kThreads / 2U),
-            0, stream, q_gate, kv, selected, scores, count, maximum, heads, kv_heads, dim, output, dynamic);
+            0, stream, q_gate, kv, selected, scores, count, maximum, heads, kv_heads, dim, output, dynamic, halt);
     else if (variant == DraftTailVariant::v4)
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_value_draft_kernel<4U, 8U, 32U>), dim3(heads / 4U * 8U), dim3(kThreads / 8U),
-            0, stream, q_gate, kv, selected, scores, count, maximum, heads, kv_heads, dim, output, dynamic);
+            0, stream, q_gate, kv, selected, scores, count, maximum, heads, kv_heads, dim, output, dynamic, halt);
     else throw std::invalid_argument("draft attention value launch needs a two-launch tail variant");
     check_hip(hipGetLastError(), "MTP draft attention value enqueue");
 }
@@ -5033,10 +5056,11 @@ bool launch_decode_r1_value_v2(const float* q_gate, const std::uint16_t* kv, con
 }
 void launch_draft_attention_tail(DraftTailVariant variant, const float* q_gate, const std::uint16_t* kv,
     const std::uint32_t* selected, float* scores, std::uint32_t count, std::uint32_t maximum, std::uint32_t heads,
-    std::uint32_t kv_heads, std::uint32_t dim, float* output, GraphSelectionArguments dynamic, hipStream_t stream) {
+    std::uint32_t kv_heads, std::uint32_t dim, float* output, GraphSelectionArguments dynamic, hipStream_t stream,
+    const std::uint32_t* halt = nullptr) {
     const auto launch = [&](auto kernel) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, dim3(heads), dim3(kThreads), 0, stream,
-            q_gate, kv, selected, scores, count, maximum, heads, kv_heads, dim, output, dynamic);
+            q_gate, kv, selected, scores, count, maximum, heads, kv_heads, dim, output, dynamic, halt);
     };
     switch (variant) {
     case DraftTailVariant::incumbent: launch(attention_tail_kernel); break;
@@ -5048,9 +5072,9 @@ void launch_draft_attention_tail(DraftTailVariant variant, const float* q_gate, 
     case DraftTailVariant::p32: launch(attention_tail_draft_kernel<true, 32U, true>); break;
     case DraftTailVariant::v2:
     case DraftTailVariant::v4:
-        launch_draft_attention_softmax(scores, count, maximum, heads, dynamic, stream);
+        launch_draft_attention_softmax(scores, count, maximum, heads, dynamic, stream, halt);
         launch_draft_attention_value(variant, q_gate, kv, selected, scores, count, maximum, heads, kv_heads, dim, output,
-            dynamic, stream);
+            dynamic, stream, halt);
         break;
     }
     check_hip(hipGetLastError(), "MTP draft attention tail enqueue");
@@ -5137,28 +5161,28 @@ void launch_window_attn_v2_scores(const QsaRowsAttentionViews<Rows>& views, cons
             attention_score_rows_pinned_kernel<Rows, LongGroup, S, QsaScoreOrder::window, true>>("qsa-d256-walk", 32U * 1024U);
         if (admitted) {
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_score_rows_pinned_kernel<Rows, LongGroup, S, QsaScoreOrder::window, true>),
-                grid(LongGroup), dim3(kThreads), 0, stream, views, kv, maximum, heads, kv_heads, dim, count);
+                grid(LongGroup), dim3(kThreads), 0, stream, views, kv, maximum, heads, kv_heads, dim, count, nullptr);
             launched = true;
         }
     }
     if (!launched) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_score_rows_pinned_kernel<Rows, G, S, QsaScoreOrder::window>),
-        grid(G), dim3(kThreads), 0, stream, views, kv, maximum, heads, kv_heads, dim, count);
+        grid(G), dim3(kThreads), 0, stream, views, kv, maximum, heads, kv_heads, dim, count, nullptr);
     check_hip(hipGetLastError(), "QSA window v2 score launch");
 }
 // The MTP draft step's score where it does not run the wave kernel: attention_score_kernel, or with v2 (the caller
 // routes it with draft_attn_v2_route) attention_score_rows_pinned_kernel<1, 4, 16, lds_tree> on the same buffers.
 void launch_draft_one_block_scores(bool v2, const float* q_gate, const std::uint16_t* kv, const std::uint32_t* selected,
     float* scores, std::uint32_t count, std::uint32_t maximum, std::uint32_t heads, std::uint32_t kv_heads, std::uint32_t dim,
-    GraphSelectionArguments selection, hipStream_t stream) {
+    GraphSelectionArguments selection, hipStream_t stream, const std::uint32_t* halt = nullptr) {
     if (v2) {
         QsaRowsAttentionViews<1U> views{};
         views.q_gate[0] = q_gate; views.selected[0] = selected; views.scores[0] = scores; views.count[0] = count;
         const auto waves = static_cast<std::uint64_t>(heads / kDraftV2Group) * ((count + 15U) / 16U);
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_score_rows_pinned_kernel<1U, kDraftV2Group, 16U, QsaScoreOrder::lds_tree>),
             dim3(checked_u32((waves + 7U) / 8U, "MTP draft v2 score grid")), dim3(kThreads), 0, stream, views, kv, maximum,
-            heads, kv_heads, dim, count);
+            heads, kv_heads, dim, count, halt);
     } else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, attention_score_kernel, dim3(checked_u32(static_cast<std::uint64_t>(heads) * count, "MTP attention score grid")),
-        dim3(kThreads), 0, stream, q_gate, kv, selected, count, maximum, heads, kv_heads, dim, scores, selection);
+        dim3(kThreads), 0, stream, q_gate, kv, selected, count, maximum, heads, kv_heads, dim, scores, selection, halt);
     check_hip(hipGetLastError(), "MTP attention scores enqueue");
 }
 // STRIX_QSA_DECODE_ATTN_V2 (default on): the plain one-row QSA step (launch_indexed_attention, eager) scores with the
@@ -6898,7 +6922,7 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
                     const auto waves = static_cast<std::uint64_t>(Rows) * (a.attention_heads / G) * ((maximum_count + S - 1U) / S);
                     const auto blocks = dim3(static_cast<std::uint32_t>((waves + 7U) / 8U));
                     if (scatter && prefetch && a.head_dim == qsa_shape::kHeadDim) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_score_rows_group256_kernel<Rows, G, S, Int8>),
-                        blocks, dim3(kThreads), 0, stream, attention, kv, maximum_selected, a.attention_heads, a.kv_heads, a.head_dim, maximum_count);
+                        blocks, dim3(kThreads), 0, stream, attention, kv, maximum_selected, a.attention_heads, a.kv_heads, a.head_dim, maximum_count, nullptr);
                     else if (scatter) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_score_rows_group_kernel<Rows, G, S, true, Int8>), blocks, dim3(kThreads),
                         0, stream, attention, kv, maximum_selected, a.attention_heads, a.kv_heads, a.head_dim, maximum_count);
                     else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_score_rows_group_kernel<Rows, G, S, false, Int8>), blocks, dim3(kThreads),
@@ -6927,7 +6951,7 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
                 const auto waves = static_cast<std::uint64_t>(Rows) * a.attention_heads * groups;
                 STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_score_rows_wave_kernel<Rows, PerWave, Int8>),
                     dim3(static_cast<std::uint32_t>((waves + 7U) / 8U)), dim3(kThreads), 0, stream, attention, kv, maximum_selected,
-                    a.attention_heads, a.kv_heads, a.head_dim, maximum_count);
+                    a.attention_heads, a.kv_heads, a.head_dim, maximum_count, nullptr);
             };
             if (per_wave == 2U) launch_score.template operator()<2U>();
             else if (per_wave == 4U) launch_score.template operator()<4U>();
@@ -8064,7 +8088,7 @@ bool qsa_decode_pool_select(const PreparedIndexedLaunch& a, const HipIndexedAtte
         pull(scores, selected);
         check_hip(hipMemcpyAsync(a.workspace.block_scores, before.data(), blocks * sizeof(float), hipMemcpyHostToDevice, stream), "QSA decode select check restore");
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, select_blocks_kernel, dim3(1), dim3(kSelectThreads), 0, stream, a.workspace.block_scores, blocks,
-            selection.block_topk, selection.ratio, selection.visible, a.workspace.selected_indices, GraphSelectionArguments{});
+            selection.block_topk, selection.ratio, selection.visible, a.workspace.selected_indices, GraphSelectionArguments{}, nullptr);
         check_hip(hipGetLastError(), "QSA decode select check launch");
         pull(reference_scores, reference);
         const bool same = std::memcmp(scores.data(), reference_scores.data(), blocks * sizeof(float)) == 0 && selected == reference;
@@ -8365,7 +8389,7 @@ template<unsigned Rows> void qsa_committed_pool_probe(bool pooled,bool predictor
         if constexpr (Rows==1) {
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(block_score_kernel<SmallWeightKind::f32,decltype(source)...>),dim3(blocks),dim3(128),1024,stream,
                 rows[0].query,reinterpret_cast<const std::uint16_t*>(raw),qsa_shape::kIndexHeads,qsa_shape::kIndexHeadDim,qsa_shape::kCompressRatio,reinterpret_cast<const void*>(norm.address),
-                model.rms_norm_epsilon,checked_u32(model.rotary_dim(),"probe rotary"),model.rope_theta,rows[0].scores,GraphSelectionArguments{},source...);
+                model.rms_norm_epsilon,checked_u32(model.rotary_dim(),"probe rotary"),model.rope_theta,rows[0].scores,GraphSelectionArguments{},nullptr, source...);
         } else {
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(block_score_rows_kernel<SmallWeightKind::f32,Rows,decltype(source)...>),dim3(blocks),dim3(128),1024,stream,
                 score,reinterpret_cast<const std::uint16_t*>(raw),qsa_shape::kIndexHeads,qsa_shape::kIndexHeadDim,qsa_shape::kCompressRatio,reinterpret_cast<const void*>(norm.address),
@@ -8376,7 +8400,7 @@ template<unsigned Rows> void qsa_committed_pool_probe(bool pooled,bool predictor
     if(rows[0].topk!=UINT32_MAX) {
         if constexpr (Rows==1) {
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, select_blocks_kernel,dim3(1),dim3(kSelectThreads),0,stream,rows[0].scores,rows[0].complete_blocks,
-                rows[0].topk,4U,rows[0].visible,rows[0].selected,GraphSelectionArguments{});
+                rows[0].topk,4U,rows[0].visible,rows[0].selected,GraphSelectionArguments{}, nullptr);
         } else {
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(select_rows_kernel<Rows>),dim3(Rows),dim3(kSelectThreads),0,stream,select,4U,rows[0].topk);
         }
@@ -8485,11 +8509,11 @@ void launch_hip_qsa_block_select_probe(bool reference, std::span<const HipQsaBlo
             const auto complete = row.visible / ratio;
             if (!device_position && complete <= block_topk) {
                 if (row.visible) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, fill_visible_indices_kernel, dim3((row.visible + kThreads - 1U) / kThreads),
-                    dim3(kThreads), 0, owned, row.selected, row.visible);
+                    dim3(kThreads), 0, owned, row.selected, row.visible, nullptr);
             } else if (reference) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, select_blocks_serial_kernel, dim3(1), dim3(1), 0, owned,
                 row.scores, complete, block_topk, ratio, row.visible, row.selected, dynamic);
             else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, select_blocks_kernel, dim3(1), dim3(kSelectThreads), 0, owned,
-                row.scores, complete, block_topk, ratio, row.visible, row.selected, dynamic);
+                row.scores, complete, block_topk, ratio, row.visible, row.selected, dynamic, nullptr);
         }
     } else {
         const auto launch = [&](auto count) {
@@ -8684,7 +8708,7 @@ void launch_hip_attention_kv_int8_probe(const HipKvInt8Probe& p, void* stream) {
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, attention_score_int8_kernel, dim3(p.attention_heads * p.count), dim3(kThreads), 0, owned, p.q_gate, kv,
         p.selected, p.count, p.maximum_selected, p.attention_heads, p.kv_heads, p.head_dim, p.scores_decode, selection);
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, attention_softmax_kernel, dim3(p.attention_heads), dim3(kThreads), 0, owned, p.scores_decode, p.count,
-        p.maximum_selected, selection);
+        p.maximum_selected, selection, nullptr);
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attention_output_int8_kernel<true>), dim3(p.attention_heads), dim3(p.head_dim), 0, owned, p.q_gate, kv, p.selected,
         p.scores_decode, p.count, p.maximum_selected, p.attention_heads, p.kv_heads, p.head_dim, p.out_decode, selection);
     // Every row of the window (8, wave score with 4 slots per wave) and prefill group (16 rows,
@@ -8702,7 +8726,7 @@ void launch_hip_attention_kv_int8_probe(const HipKvInt8Probe& p, void* stream) {
     const auto window = views.template operator()<8U>(p.scores_rows, p.out_rows);
     const auto waves = 8ULL * p.attention_heads * ((p.count + 3U) / 4U);
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_score_rows_wave_kernel<8U, 4U, true>), dim3(static_cast<std::uint32_t>((waves + 7U) / 8U)),
-        dim3(kThreads), 0, owned, window, kv, p.maximum_selected, p.attention_heads, p.kv_heads, p.head_dim, p.count);
+        dim3(kThreads), 0, owned, window, kv, p.maximum_selected, p.attention_heads, p.kv_heads, p.head_dim, p.count, nullptr);
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_softmax_rows_kernel<8U>), dim3(p.attention_heads, 8U), dim3(kThreads), 0, owned,
         window, p.maximum_selected);
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_output_rows_kernel<8U, true>), dim3(p.attention_heads, 8U), dim3(p.head_dim), 0, owned,
@@ -8711,7 +8735,7 @@ void launch_hip_attention_kv_int8_probe(const HipKvInt8Probe& p, void* stream) {
     const auto group_waves = 16ULL * (p.attention_heads / 12U) * ((p.count + 15U) / 16U);
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_score_rows_group256_kernel<16U, 12U, 16U, true>),
         dim3(static_cast<std::uint32_t>((group_waves + 7U) / 8U)), dim3(kThreads), 0, owned, group, kv, p.maximum_selected,
-        p.attention_heads, p.kv_heads, p.head_dim, p.count);
+        p.attention_heads, p.kv_heads, p.head_dim, p.count, nullptr);
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_softmax_rows_kernel<16U>), dim3(p.attention_heads, 16U), dim3(kThreads), 0, owned,
         group, p.maximum_selected);
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_output_rows_group_prefetch_kernel<16U, 12U, true>), dim3(p.attention_heads / 12U, 16U),
@@ -9183,7 +9207,7 @@ void launch_graph_attention_state_typed(const GraphAttentionStatePlan& p,
     const auto width = static_cast<std::uint32_t>(p.kv_elements);
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, store_kv_kernel, dim3((width - 1U) / kThreads + 1U), dim3(kThreads),
         0, stream, reinterpret_cast<const float*>(r.key.address), reinterpret_cast<const float*>(r.value.address),
-        reinterpret_cast<std::uint16_t*>(r.kv_state.address), width, scalar_position, dynamic);
+        reinterpret_cast<std::uint16_t*>(r.kv_state.address), width, scalar_position, dynamic, nullptr);
     check_hip(hipGetLastError(), "HIP attention state dynamic KV write");
 }
 } // namespace
@@ -9392,7 +9416,11 @@ void enqueue_impl(Shape shape, const Bindings& bindings, Mode mode, hipStream_t 
         query, kv, selected, launch.maximum_selected, launch.maximum_selected, \
         shape.query_heads, shape.kv_heads, shape.head_dim, scores, dynamic)
     switch (mode) {
-    case Mode::reference: STRIX_QSA_GQA_SCORE(attention_score_kernel); break;
+    case Mode::reference:
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, attention_score_kernel, dim3(launch.score_blocks), dim3(kThreads), 0, stream,
+            query, kv, selected, launch.maximum_selected, launch.maximum_selected,
+            shape.query_heads, shape.kv_heads, shape.head_dim, scores, dynamic, nullptr);
+        break;
     case Mode::heads2: STRIX_QSA_GQA_SCORE(HIP_KERNEL_NAME(qsa_gqa_score_diagnostic_kernel<2U>)); break;
     case Mode::heads4: STRIX_QSA_GQA_SCORE(HIP_KERNEL_NAME(qsa_gqa_score_diagnostic_kernel<4U>)); break;
     }
@@ -9400,14 +9428,18 @@ void enqueue_impl(Shape shape, const Bindings& bindings, Mode mode, hipStream_t 
     check_hip(hipGetLastError(), "QSA GQA diagnostic score");
     if (scores_only) return;
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, attention_softmax_kernel, dim3(shape.query_heads), dim3(kThreads), 0, stream,
-        scores, launch.maximum_selected, launch.maximum_selected, dynamic);
+        scores, launch.maximum_selected, launch.maximum_selected, dynamic, nullptr);
     check_hip(hipGetLastError(), "QSA GQA diagnostic original softmax");
 #define STRIX_QSA_GQA_VALUE(kernel) \
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, dim3(launch.value_blocks), dim3(shape.head_dim), 0, stream, \
         query, kv, selected, scores, launch.maximum_selected, launch.maximum_selected, \
         shape.query_heads, shape.kv_heads, shape.head_dim, output, dynamic)
     switch (mode) {
-    case Mode::reference: STRIX_QSA_GQA_VALUE(attention_output_kernel); break;
+    case Mode::reference:
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, attention_output_kernel, dim3(launch.value_blocks), dim3(shape.head_dim), 0, stream,
+            query, kv, selected, scores, launch.maximum_selected, launch.maximum_selected,
+            shape.query_heads, shape.kv_heads, shape.head_dim, output, dynamic, nullptr);
+        break;
     case Mode::heads2: STRIX_QSA_GQA_VALUE(HIP_KERNEL_NAME(qsa_gqa_value_diagnostic_kernel<2U>)); break;
     case Mode::heads4: STRIX_QSA_GQA_VALUE(HIP_KERNEL_NAME(qsa_gqa_value_diagnostic_kernel<4U>)); break;
     }
@@ -9450,7 +9482,8 @@ namespace {
 // Cache-only teacher rows must not publish a finite FP32 value that overflows
 // its durable BF16 cast. This validator has no reduction or payload mutation.
 __global__ void validate_mtp_cache_casts(const float* index,std::uint32_t index_dim,
-    const float* key,const float* value,std::uint32_t kv_width,std::uint32_t* status) {
+    const float* key,const float* value,std::uint32_t kv_width,std::uint32_t* status,const std::uint32_t* halt) {
+    if(mtp_stage_halted(halt))return;
     if(atomicAdd(status,0U)!=0U)return;
     const auto count=index_dim>kv_width?index_dim:kv_width;
     for(std::uint32_t i=threadIdx.x;i<count;i+=blockDim.x) {
@@ -9467,7 +9500,8 @@ __global__ void validate_mtp_cache_casts(const float* index,std::uint32_t index_
 __global__ __launch_bounds__(kThreads) void mtp_cache_publish_kernel(
     const float* index, std::uint32_t index_dim, const float* key, const float* value,
     std::uint32_t kv_width, std::uint16_t* raw_state, std::uint16_t* kv_state,
-    std::uint64_t position, std::uint64_t capacity, std::uint32_t* status) {
+    std::uint64_t position, std::uint64_t capacity, std::uint32_t* status, const std::uint32_t* halt) {
+    if (mtp_stage_halted(halt)) return;
     __shared__ bool admitted;
     if (threadIdx.x == 0U) admitted = atomicAdd(status, 0U) == 0U;
     __syncthreads();
@@ -9602,17 +9636,17 @@ void require_mtp_attention_stream(const MtpNativeContext& c,void* stream) {
     if(capture!=hipStreamCaptureStatusNone) throw std::invalid_argument("MTP attention supports eager execution only");
 }
 template<WeightKind Kind> void mtp_project(const MtpDeviceView& input,const TensorPair& tensor,
-    std::uint32_t width,std::uint32_t outputs,float* output,hipStream_t stream) {
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(core::gemv_tree::rows_kernel<LinearToFloat<Kind>>),dim3(outputs),dim3(kThreads),0,stream,
-        reinterpret_cast<const std::uint16_t*>(input.address),reinterpret_cast<const void*>(tensor.runtime->address),width,outputs,output);
+    std::uint32_t width,std::uint32_t outputs,float* output,hipStream_t stream,const std::uint32_t* halt=nullptr) {
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(core::gemv_tree::gated_rows_kernel<LinearToFloat<Kind>>),dim3(outputs),dim3(kThreads),0,stream,
+        reinterpret_cast<const std::uint16_t*>(input.address),reinterpret_cast<const void*>(tensor.runtime->address),width,outputs,output,halt);
     check_hip(hipGetLastError(),"MTP attention projection enqueue");
 }
 void mtp_attention_finite(const MtpAttentionPrepared& p,const float* values,std::uint32_t count,hipStream_t stream,
-    bool any_order=false) {
+    bool any_order=false,const std::uint32_t* halt=nullptr) {
     if(any_order) STRIX_HIP_EXT_LAUNCH_GGL(Rdna3Layout, validate_indexed_graph_values,dim3(1),dim3(kThreads),0,stream,nullptr,nullptr,
-        hipExtAnyOrderLaunch,values,count,reinterpret_cast<std::uint32_t*>(p.status.address));
+        hipExtAnyOrderLaunch,values,count,reinterpret_cast<std::uint32_t*>(p.status.address),halt);
     else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, validate_indexed_graph_values,dim3(1),dim3(kThreads),0,stream,values,count,
-        reinterpret_cast<std::uint32_t*>(p.status.address));
+        reinterpret_cast<std::uint32_t*>(p.status.address),halt);
     check_hip(hipGetLastError(),"MTP attention finite validation enqueue");
 }
 
@@ -9638,7 +9672,7 @@ void mtp_pool_scores(const MtpNativeContext& c,const MtpAttentionPrepared& p,Hip
         check_hip(hipGetLastError(),"MTP predictor packed pool build");pool.valid=p.blocks;
     }
     QsaRowsScoreViews<1> views{};views.index_query[0]=p.workspace.index_query;
-    views.block_scores[0]=p.workspace.block_scores;views.blocks[0]=p.blocks;
+    views.block_scores[0]=p.workspace.block_scores;views.blocks[0]=p.blocks;views.halt=c.halt;
     const auto waves=(p.blocks+31U)/32U;
     const bool tiled = qsa_decode_score_tile_enabled() &&
         launch_qsa_decode_score_tile(views, static_cast<const std::uint16_t*>(pool.packed), p.blocks, p.index_dim, stream);
@@ -9653,8 +9687,9 @@ void mtp_pool_scores(const MtpNativeContext& c,const MtpAttentionPrepared& p,Hip
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(block_score_kernel<SmallWeightKind::f32,decltype(rotary_source)...>),dim3(p.blocks),dim3(p.index_dim),
                 2ULL*p.index_dim*sizeof(float),stream,p.workspace.index_query,reinterpret_cast<const std::uint16_t*>(p.index.address),
                 checked_u32(m.indexer_n_heads,"MTP pool heads"),p.index_dim,p.ratio,reinterpret_cast<const void*>(p.tensors.index_k_norm.runtime->address),
-                m.rms_norm_epsilon,checked_u32(m.rotary_dim(),"MTP pool rotary"),m.rope_theta,p.workspace.block_scores,GraphSelectionArguments{},rotary_source...);
+                m.rms_norm_epsilon,checked_u32(m.rotary_dim(),"MTP pool rotary"),m.rope_theta,p.workspace.block_scores,GraphSelectionArguments{},c.halt, rotary_source...);
         });
+        // A halted step's reference exits with the gated score kernels: both sides keep the stored scores.
         check_hip(hipMemcpyAsync(reference.data(),p.workspace.block_scores,p.blocks*sizeof(float),hipMemcpyDeviceToHost,stream),"MTP pool reference copy");
         check_hip(hipStreamSynchronize(stream),"MTP pool reference completion");
         std::uint64_t diff=0;
@@ -9689,34 +9724,35 @@ void launch_hip_mtp_cache_rows(const MtpNativeContext& c,void* raw_stream,bool f
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, mtp_cache_publish_kernel, dim3(1), dim3(kThreads), 0, stream,
             w.current_index_key, p.index_dim, w.current_k, w.current_v, p.kv_width,
             reinterpret_cast<std::uint16_t*>(p.index.address), reinterpret_cast<std::uint16_t*>(p.kv.address),
-            c.position, c.resources->context_capacity(), status);
+            c.position, c.resources->context_capacity(), status, nullptr);
         check_hip(hipGetLastError(), "MTP fused teacher cache publish enqueue");
         return;
     }
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, validate_mtp_cache_casts,dim3(1),dim3(kThreads),0,stream,
-        w.current_index_key,p.index_dim,w.current_k,w.current_v,p.kv_width,status);
+        w.current_index_key,p.index_dim,w.current_k,w.current_v,p.kv_width,status, nullptr);
     check_hip(hipGetLastError(),"MTP teacher cache-cast validation enqueue");
     const GraphPositionKernelArguments guarded{nullptr,c.resources->context_capacity(),status};
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, store_raw_index_key_kernel,dim3((p.index_dim+kThreads-1U)/kThreads),dim3(kThreads),0,stream,
-        w.current_index_key,reinterpret_cast<std::uint16_t*>(p.index.address),p.index_dim,c.position,guarded);
+        w.current_index_key,reinterpret_cast<std::uint16_t*>(p.index.address),p.index_dim,c.position,guarded, nullptr);
     check_hip(hipGetLastError(),"MTP teacher raw index store enqueue");
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, store_kv_kernel,dim3((p.kv_width+kThreads-1U)/kThreads),dim3(kThreads),0,stream,w.current_k,w.current_v,
-        reinterpret_cast<std::uint16_t*>(p.kv.address),p.kv_width,c.position,guarded);
+        reinterpret_cast<std::uint16_t*>(p.kv.address),p.kv_width,c.position,guarded, nullptr);
     check_hip(hipGetLastError(),"MTP teacher KV store enqueue");
 }
 void launch_hip_mtp_indexer(const MtpNativeContext& c,void* raw_stream) {
     const auto p=prepare_mtp_attention(c);require_mtp_attention_stream(c,raw_stream);
+    const std::uint32_t* halt=c.halt; // stage gate (cut word); nullptr = ungated
     const auto stream=static_cast<hipStream_t>(raw_stream);const auto& m=*c.model;const auto& w=p.workspace;
     auto pool_access=mtp_pool_access(c,p,stream,false);
     // STRIX_QSA_SKIP_INDEX_Q=1: with every visible token selected (blocks <= topk) the index query,
     // its norm and its finite check feed nothing; the index key is still projected and stored.
     const bool skip_index_q=qsa_skip_index_q_enabled() && p.blocks<=p.topk;
-    if(!skip_index_q) mtp_project<WeightKind::bf16>(p.input,p.tensors.index_q,p.hidden,p.index_width,w.index_query,stream);
-    mtp_project<WeightKind::bf16>(p.input,p.tensors.index_k,p.hidden,p.index_dim,w.current_index_key,stream);
+    if(!skip_index_q) mtp_project<WeightKind::bf16>(p.input,p.tensors.index_q,p.hidden,p.index_width,w.index_query,stream,halt);
+    mtp_project<WeightKind::bf16>(p.input,p.tensors.index_k,p.hidden,p.index_dim,w.current_index_key,stream,halt);
     if(!skip_index_q) {
         launch_norm_rope_typed<SmallWeightKind::f32>(w.index_query,checked_u32(m.indexer_n_heads,"MTP index heads"),p.index_dim,p.index_dim,
-            *p.tensors.index_q_norm.runtime,m,c.position,{},stream);
-        mtp_attention_finite(p,w.index_query,p.index_width,stream);
+            *p.tensors.index_q_norm.runtime,m,c.position,{},stream,halt);
+        mtp_attention_finite(p,w.index_query,p.index_width,stream,false,halt);
     }
     auto* cache_status=reinterpret_cast<std::uint32_t*>(p.status.address);
     if (c.continuation.packet) {
@@ -9728,21 +9764,21 @@ void launch_hip_mtp_indexer(const MtpNativeContext& c,void* raw_stream) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, mtp_cache_publish_kernel, dim3(1), dim3(kThreads), 0, stream,
             w.current_index_key, p.index_dim, nullptr, nullptr, 0U,
             reinterpret_cast<std::uint16_t*>(p.index.address), nullptr,
-            c.position, c.resources->context_capacity(), cache_status);
+            c.position, c.resources->context_capacity(), cache_status, halt);
         check_hip(hipGetLastError(), "MTP fused raw index publish enqueue");
     } else {
-        mtp_attention_finite(p,w.current_index_key,p.index_dim,stream);
+        mtp_attention_finite(p,w.current_index_key,p.index_dim,stream,false,halt);
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, validate_mtp_cache_casts,dim3(1),dim3(kThreads),0,stream,
-            w.current_index_key,p.index_dim,static_cast<const float*>(nullptr),static_cast<const float*>(nullptr),0U,cache_status);
+            w.current_index_key,p.index_dim,static_cast<const float*>(nullptr),static_cast<const float*>(nullptr),0U,cache_status, halt);
         check_hip(hipGetLastError(),"MTP full raw-index cache-cast validation enqueue");
         const GraphPositionKernelArguments guarded_cache{nullptr,c.resources->context_capacity(),cache_status};
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, store_raw_index_key_kernel,dim3((p.index_dim+kThreads-1U)/kThreads),dim3(kThreads),0,stream,
-            w.current_index_key,reinterpret_cast<std::uint16_t*>(p.index.address),p.index_dim,c.position,guarded_cache);
+            w.current_index_key,reinterpret_cast<std::uint16_t*>(p.index.address),p.index_dim,c.position,guarded_cache, halt);
         check_hip(hipGetLastError(),"MTP raw index store enqueue");
     }
     const GraphSelectionArguments selection{{},p.ratio,p.topk};
     if(p.blocks<=p.topk) {
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, fill_visible_indices_kernel,dim3((p.visible+kThreads-1U)/kThreads),dim3(kThreads),0,stream,w.selected_indices,p.visible);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, fill_visible_indices_kernel,dim3((p.visible+kThreads-1U)/kThreads),dim3(kThreads),0,stream,w.selected_indices,p.visible, halt);
         check_hip(hipGetLastError(),"MTP full-visible index enqueue");
     } else {
         if (pool_access) mtp_pool_scores(c,p,*pool_access,stream);
@@ -9750,13 +9786,13 @@ void launch_hip_mtp_indexer(const MtpNativeContext& c,void* raw_stream) {
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(block_score_kernel<SmallWeightKind::f32, decltype(rotary_source)...>),dim3(p.blocks),dim3(p.index_dim),
                 2ULL*p.index_dim*sizeof(float),stream,w.index_query,reinterpret_cast<const std::uint16_t*>(p.index.address),
                 checked_u32(m.indexer_n_heads,"MTP index heads"),p.index_dim,p.ratio,reinterpret_cast<const void*>(p.tensors.index_k_norm.runtime->address),
-                m.rms_norm_epsilon,checked_u32(m.rotary_dim(),"MTP rotary dimension"),m.rope_theta,w.block_scores,selection, rotary_source...);
+                m.rms_norm_epsilon,checked_u32(m.rotary_dim(),"MTP rotary dimension"),m.rope_theta,w.block_scores,selection, halt, rotary_source...);
         });
         check_hip(hipGetLastError(),"MTP compressed index score enqueue");
-        mtp_attention_finite(p,w.block_scores,p.blocks,stream);
+        mtp_attention_finite(p,w.block_scores,p.blocks,stream,false,halt);
         MtpPoolSelectionCheck selection_check(c.resources->qsa_pool(),{w.index_query,w.block_scores,w.selected_indices,
-            p.visible,p.blocks,p.topk,0U,nullptr},stream);
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, select_blocks_kernel,dim3(1),dim3(kSelectThreads),0,stream,w.block_scores,p.blocks,p.topk,p.ratio,p.visible,w.selected_indices,selection);
+            p.visible,p.blocks,p.topk,0U,nullptr},stream,halt);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, select_blocks_kernel,dim3(1),dim3(kSelectThreads),0,stream,w.block_scores,p.blocks,p.topk,p.ratio,p.visible,w.selected_indices,selection, halt);
         check_hip(hipGetLastError(),"MTP compressed selection enqueue");
         selection_check.finish();
     }
@@ -9776,20 +9812,21 @@ void enqueue_hip_mtp_attention_bf16_linear(const std::uint16_t* input,const void
 namespace {
 void mtp_sparse_attention(const MtpNativeContext& c,void* raw_stream,bool draft) {
     const auto p=prepare_mtp_attention(c);require_mtp_attention_stream(c,raw_stream);
+    const std::uint32_t* halt=c.halt; // stage gate (cut word); nullptr = ungated
     const auto stream=static_cast<hipStream_t>(raw_stream);const auto& m=*c.model;const auto& w=p.workspace;
     // Draft any-order: k and v read the same input as q and write their own buffers; the q
     // finite check is barrier-ordered after both norms, the k/v checks only OR the status word.
     const bool unordered=draft && strix_any_order_enabled();
     const auto project=[&](const TensorPair& tensor,std::uint32_t outputs,float* output,bool after_q) {
         if(draft) launch_hip_mtp_draft_q8_gemv(reinterpret_cast<const void*>(p.input.address),true,
-            reinterpret_cast<const void*>(tensor.runtime->address),p.hidden,outputs,output,false,stream,unordered && after_q);
-        else mtp_project<WeightKind::q8_0>(p.input,tensor,p.hidden,outputs,output,stream);
+            reinterpret_cast<const void*>(tensor.runtime->address),p.hidden,outputs,output,false,stream,unordered && after_q,halt);
+        else mtp_project<WeightKind::q8_0>(p.input,tensor,p.hidden,outputs,output,stream,halt);
     };
     project(p.tensors.q,p.q_width,w.q_gate,false);project(p.tensors.k,p.kv_width,w.current_k,true);
     project(p.tensors.v,p.kv_width,w.current_v,true);
-    launch_norm_rope_typed<SmallWeightKind::f32>(w.q_gate,p.heads,p.dim,p.dim*2U,*p.tensors.q_norm.runtime,m,c.position,{},stream);
-    launch_norm_rope_typed<SmallWeightKind::f32>(w.current_k,p.kv_heads,p.dim,p.dim,*p.tensors.k_norm.runtime,m,c.position,{},stream);
-    mtp_attention_finite(p,w.q_gate,p.q_width,stream);
+    launch_norm_rope_typed<SmallWeightKind::f32>(w.q_gate,p.heads,p.dim,p.dim*2U,*p.tensors.q_norm.runtime,m,c.position,{},stream,halt);
+    launch_norm_rope_typed<SmallWeightKind::f32>(w.current_k,p.kv_heads,p.dim,p.dim,*p.tensors.k_norm.runtime,m,c.position,{},stream,halt);
+    mtp_attention_finite(p,w.q_gate,p.q_width,stream,false,halt);
     auto* cache_status=reinterpret_cast<std::uint32_t*>(p.status.address);
     if (c.continuation.packet) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, mtp_cache_publish_continuation_kernel, dim3(1), dim3(kThreads), 0, stream,
@@ -9799,19 +9836,19 @@ void mtp_sparse_attention(const MtpNativeContext& c,void* raw_stream,bool draft)
     } else if (qpersist_mtp_cache_enabled()) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, mtp_cache_publish_kernel, dim3(1), dim3(kThreads), 0, stream,
             nullptr, 0U, w.current_k, w.current_v, p.kv_width, nullptr,
-            reinterpret_cast<std::uint16_t*>(p.kv.address), c.position, c.resources->context_capacity(), cache_status);
+            reinterpret_cast<std::uint16_t*>(p.kv.address), c.position, c.resources->context_capacity(), cache_status, halt);
         check_hip(hipGetLastError(), "MTP fused KV publish enqueue");
     } else {
-        mtp_attention_finite(p,w.current_k,p.kv_width,stream,unordered);
-        mtp_attention_finite(p,w.current_v,p.kv_width,stream,unordered);
+        mtp_attention_finite(p,w.current_k,p.kv_width,stream,unordered,halt);
+        mtp_attention_finite(p,w.current_v,p.kv_width,stream,unordered,halt);
         if(unordered) STRIX_HIP_EXT_LAUNCH_GGL(Rdna3Layout, validate_mtp_cache_casts,dim3(1),dim3(kThreads),0,stream,nullptr,nullptr,hipExtAnyOrderLaunch,
-            static_cast<const float*>(nullptr),0U,w.current_k,w.current_v,p.kv_width,cache_status);
+            static_cast<const float*>(nullptr),0U,w.current_k,w.current_v,p.kv_width,cache_status, halt);
         else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, validate_mtp_cache_casts,dim3(1),dim3(kThreads),0,stream,
-            static_cast<const float*>(nullptr),0U,w.current_k,w.current_v,p.kv_width,cache_status);
+            static_cast<const float*>(nullptr),0U,w.current_k,w.current_v,p.kv_width,cache_status, halt);
         check_hip(hipGetLastError(),"MTP full KV cache-cast validation enqueue");
         const GraphPositionKernelArguments guarded_cache{nullptr,c.resources->context_capacity(),cache_status};
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, store_kv_kernel,dim3((p.kv_width+kThreads-1U)/kThreads),dim3(kThreads),0,stream,w.current_k,w.current_v,
-            reinterpret_cast<std::uint16_t*>(p.kv.address),p.kv_width,c.position,guarded_cache);
+            reinterpret_cast<std::uint16_t*>(p.kv.address),p.kv_width,c.position,guarded_cache, halt);
         check_hip(hipGetLastError(),"MTP KV store enqueue");
     }
     const GraphSelectionArguments selection{{},p.ratio,p.topk};
@@ -9834,10 +9871,10 @@ void mtp_sparse_attention(const MtpNativeContext& c,void* raw_stream,bool draft)
             attention.q_gate[0] = w.q_gate; attention.selected[0] = w.selected_indices;
             attention.scores[0] = w.attention_scores; attention.count[0] = p.selected;
             launch_draft_attention_scores(score_variant, attention, reinterpret_cast<const std::uint16_t*>(p.kv.address),
-                p.maximum_selected, p.heads, p.kv_heads, p.dim, p.selected, stream);
+                p.maximum_selected, p.heads, p.kv_heads, p.dim, p.selected, stream, halt);
             launch_draft_attention_tail(tail_variant, w.q_gate, reinterpret_cast<const std::uint16_t*>(p.kv.address),
                 w.selected_indices, w.attention_scores, p.selected, p.maximum_selected, p.heads, p.kv_heads, p.dim,
-                w.attention_output, selection, stream);
+                w.attention_output, selection, stream, halt);
             exact = true;
         } else if (fallback.fetch_add(1U) == 0U)
             std::fprintf(stderr, "qpersist draft attention E not admitted (heads %u kv_heads %u dim %u selected %u): incumbent\n",
@@ -9860,33 +9897,33 @@ void mtp_sparse_attention(const MtpNativeContext& c,void* raw_stream,bool draft)
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_score_rows_wave_kernel<1U, 4U>),
             dim3(checked_u32((waves + 7U) / 8U, "MTP tiled score grid")), dim3(kThreads), 0, stream,
             attention, reinterpret_cast<const std::uint16_t*>(p.kv.address), p.maximum_selected,
-            p.heads, p.kv_heads, p.dim, p.selected);
+            p.heads, p.kv_heads, p.dim, p.selected, halt);
     } else launch_draft_one_block_scores(draft_v2, w.q_gate, reinterpret_cast<const std::uint16_t*>(p.kv.address),
-        w.selected_indices, w.attention_scores, p.selected, p.maximum_selected, p.heads, p.kv_heads, p.dim, selection, stream);
+        w.selected_indices, w.attention_scores, p.selected, p.maximum_selected, p.heads, p.kv_heads, p.dim, selection, stream, halt);
     check_hip(hipGetLastError(),"MTP attention scores enqueue");
     if (qpersist_qsa_tail_enabled() && p.dim <= kThreads) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, attention_tail_kernel, dim3(p.heads), dim3(kThreads), 0, stream,
             w.q_gate, reinterpret_cast<const std::uint16_t*>(p.kv.address), w.selected_indices,
             w.attention_scores, p.selected, p.maximum_selected, p.heads, p.kv_heads, p.dim,
-            w.attention_output, selection);
+            w.attention_output, selection, halt);
         check_hip(hipGetLastError(), "MTP fused attention tail enqueue");
     } else {
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, attention_softmax_kernel,dim3(p.heads),dim3(kThreads),0,stream,w.attention_scores,p.selected,p.maximum_selected,selection);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, attention_softmax_kernel,dim3(p.heads),dim3(kThreads),0,stream,w.attention_scores,p.selected,p.maximum_selected,selection, halt);
         check_hip(hipGetLastError(),"MTP attention softmax enqueue");
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, attention_output_kernel,dim3(p.heads),dim3(p.dim),0,stream,w.q_gate,reinterpret_cast<const std::uint16_t*>(p.kv.address),
-            w.selected_indices,w.attention_scores,p.selected,p.maximum_selected,p.heads,p.kv_heads,p.dim,w.attention_output,selection);
+            w.selected_indices,w.attention_scores,p.selected,p.maximum_selected,p.heads,p.kv_heads,p.dim,w.attention_output,selection, halt);
         check_hip(hipGetLastError(),"MTP attention value enqueue");
     }
     } // incumbent score + tail
-    mtp_attention_finite(p,w.attention_output,p.attention_width,stream);
+    mtp_attention_finite(p,w.attention_output,p.attention_width,stream,false,halt);
     if(draft) {
         launch_hip_mtp_draft_q8_gemv(w.attention_output,false,reinterpret_cast<const void*>(p.tensors.out.runtime->address),
-            p.attention_width,p.hidden,reinterpret_cast<void*>(p.output.address),true,stream);
+            p.attention_width,p.hidden,reinterpret_cast<void*>(p.output.address),true,stream,false,halt);
         return;
     }
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(core::gemv_tree::rows_kernel<LinearFloatToBf16<WeightKind::q8_0>>),dim3(p.hidden),dim3(kThreads),0,stream,
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(core::gemv_tree::gated_rows_kernel<LinearFloatToBf16<WeightKind::q8_0>>),dim3(p.hidden),dim3(kThreads),0,stream,
         w.attention_output,reinterpret_cast<const void*>(p.tensors.out.runtime->address),p.attention_width,p.hidden,
-        reinterpret_cast<std::uint16_t*>(p.output.address));
+        reinterpret_cast<std::uint16_t*>(p.output.address),halt);
     check_hip(hipGetLastError(),"MTP attention output projection enqueue");
 }
 }
@@ -9895,12 +9932,17 @@ void launch_hip_mtp_sparse_attention_draft(const MtpNativeContext& c,void* strea
 namespace {
 // Multi-session draft batch kernels: row r of every table is one session's own one-token launch (its own
 // buffers, position, counts, caches and status word); bodies are the one-token kernels' bodies.
+// halt[r]: row r's stage gate (cut word), nullptr = ungated. A block that serves one row exits when that row is cut;
+// a block that serves every row (shared weight reads) exits only when all rows are cut.
 constexpr unsigned kMtpBatchRows = 8U;
-struct MtpBatchLinearRows { const std::uint16_t* input[kMtpBatchRows]; float* output[kMtpBatchRows]; };
+struct MtpBatchLinearRows { const std::uint16_t* input[kMtpBatchRows]; float* output[kMtpBatchRows]; const std::uint32_t* halt[kMtpBatchRows]; };
 struct MtpPrimeLinearRows {HipMtpPrimeStride input,output;std::uint32_t count;};
 static_assert(sizeof(MtpPrimeLinearRows)==40U);
 __device__ __forceinline__ const std::uint16_t* mtp_linear_input(const MtpBatchLinearRows& rows,unsigned t) {return rows.input[t];}
 __device__ __forceinline__ float* mtp_linear_output(const MtpBatchLinearRows& rows,unsigned t) {return rows.output[t];}
+__device__ __forceinline__ bool mtp_linear_halted(const MtpBatchLinearRows& rows,unsigned count) {
+    return mtp_stage_rows_halted(rows.halt,count);
+}
 __device__ __forceinline__ unsigned mtp_linear_prime_row(const MtpPrimeLinearRows& rows,unsigned t) {
     const auto r=blockIdx.y*kMtpBatchRows+t;
     // Pad a partial tile with its last row. Thread 0 repeats identical stores, in order, within the same block.
@@ -9912,6 +9954,7 @@ __device__ __forceinline__ const std::uint16_t* mtp_linear_input(const MtpPrimeL
 __device__ __forceinline__ float* mtp_linear_output(const MtpPrimeLinearRows& rows,unsigned t) {
     return reinterpret_cast<float*>(rows.output[mtp_linear_prime_row(rows,t)]);
 }
+__device__ __forceinline__ bool mtp_linear_halted(const MtpPrimeLinearRows&,unsigned) {return false;} // prompt priming: ungated
 
 // linear_to_float_kernel over Count tokens: each thread loads its weight once per feature and runs every
 // token's unchanged chain (same feature stride, same product/accumulate expression, same 256-leaf LDS tree
@@ -9919,6 +9962,7 @@ __device__ __forceinline__ float* mtp_linear_output(const MtpPrimeLinearRows& ro
 template <WeightKind Kind, unsigned Count,class Rows=MtpBatchLinearRows>
 __global__ void linear_to_float_rows_kernel(Rows rows, const void* weights, std::uint32_t input_width,
     std::uint32_t output_width) {
+    if (mtp_linear_halted(rows, Count)) return;
     const auto out = static_cast<std::uint32_t>(blockIdx.x);
     if (out >= output_width) return;
     __shared__ float scratch[Count][kThreads];
@@ -9945,10 +9989,11 @@ __global__ void linear_to_float_rows_kernel(Rows rows, const void* weights, std:
         for (unsigned t = 0; t < Count; ++t) mtp_linear_output(rows,t)[out] = round_bf16(scratch[t][0]);
     }
 }
-struct MtpBatchNormRopeRows { float* values[kMtpBatchRows]; std::uint64_t position[kMtpBatchRows]; };
+struct MtpBatchNormRopeRows { float* values[kMtpBatchRows]; std::uint64_t position[kMtpBatchRows]; const std::uint32_t* halt[kMtpBatchRows]; };
 template <SmallWeightKind Kind, class... Source>
 __global__ void norm_rope_rows_kernel(MtpBatchNormRopeRows rows, std::uint32_t head_count, std::uint32_t head_dim,
     std::uint32_t head_stride, const void* norm_weights, float epsilon, std::uint32_t rotary_dim, float theta, Source... rotary_source) {
+    if (mtp_stage_halted(rows.halt[blockIdx.y])) return;
     norm_rope_body<Kind, Source...>(rows.values[blockIdx.y], head_count, head_dim, head_stride, norm_weights, epsilon, rotary_dim,
         theta, rows.position[blockIdx.y], GraphPositionKernelArguments{}, rotary_source...);
 }
@@ -9960,8 +10005,9 @@ __global__ void norm_rope_prime_rows_kernel(MtpPrimeNormRopeRows rows,std::uint3
     norm_rope_body<Kind,Source...>(reinterpret_cast<float*>(rows.values[blockIdx.y]),head_count,head_dim,head_stride,
         norm_weights,epsilon,rotary_dim,theta,rows.position+blockIdx.y,GraphPositionKernelArguments{},rotary_source...);
 }
-struct MtpBatchFiniteRows { const float* values[kMtpBatchRows]; std::uint32_t* status[kMtpBatchRows]; };
+struct MtpBatchFiniteRows { const float* values[kMtpBatchRows]; std::uint32_t* status[kMtpBatchRows]; const std::uint32_t* halt[kMtpBatchRows]; };
 __global__ void validate_indexed_graph_values_rows(MtpBatchFiniteRows rows, std::uint32_t count) {
+    if (mtp_stage_halted(rows.halt[blockIdx.x])) return;
     auto* status = rows.status[blockIdx.x];
     const auto* values = rows.values[blockIdx.x];
     if (atomicAdd(status, 0U) != 0) return;
@@ -9973,9 +10019,11 @@ struct MtpBatchPublishRows {
     const float* index[kMtpBatchRows]; const float* key[kMtpBatchRows]; const float* value[kMtpBatchRows];
     std::uint16_t* raw_state[kMtpBatchRows]; std::uint16_t* kv_state[kMtpBatchRows];
     std::uint64_t position[kMtpBatchRows], capacity[kMtpBatchRows]; std::uint32_t* status[kMtpBatchRows];
+    const std::uint32_t* halt[kMtpBatchRows];
 };
 __global__ __launch_bounds__(kThreads) void mtp_cache_publish_rows_kernel(MtpBatchPublishRows rows, std::uint32_t index_dim,
     std::uint32_t kv_width) {
+    if (mtp_stage_halted(rows.halt[blockIdx.x])) return;
     const auto r = blockIdx.x;
     mtp_cache_publish_body(rows.index[r], index_dim, rows.key[r], rows.value[r], kv_width, rows.raw_state[r], rows.kv_state[r],
         rows.position[r], rows.capacity[r], rows.status[r]);
@@ -10036,8 +10084,10 @@ __global__ __launch_bounds__(kThreads) void mtp_cache_publish_ordered_prime_rows
 struct MtpBatchSelectRows {
     const float* index_query[kMtpBatchRows]; const std::uint16_t* raw_keys[kMtpBatchRows]; float* block_scores[kMtpBatchRows];
     std::uint32_t* selected[kMtpBatchRows]; std::uint32_t visible[kMtpBatchRows], blocks[kMtpBatchRows];
+    const std::uint32_t* halt[kMtpBatchRows];
 };
 __global__ void fill_visible_indices_rows_kernel(MtpBatchSelectRows rows) {
+    if (mtp_stage_halted(rows.halt[blockIdx.y])) return;
     const auto r = blockIdx.y;
     const auto index = static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (index < rows.visible[r]) rows.selected[r][index] = index;
@@ -10046,6 +10096,7 @@ template <SmallWeightKind Kind, class... Source>
 __global__ void block_score_rows_kernel(MtpBatchSelectRows rows, std::uint32_t index_heads, std::uint32_t head_dim,
     std::uint32_t compress_ratio, const void* key_norm, float epsilon, std::uint32_t rotary_dim, float theta,
     GraphSelectionArguments dynamic, Source... rotary_source) {
+    if (mtp_stage_halted(rows.halt[blockIdx.y])) return;
     const auto r = blockIdx.y;
     if (blockIdx.x >= rows.blocks[r]) return;
     block_score_body<Kind, Source...>(rows.index_query[r], rows.raw_keys[r], index_heads, head_dim, compress_ratio, key_norm, epsilon,
@@ -10053,6 +10104,7 @@ __global__ void block_score_rows_kernel(MtpBatchSelectRows rows, std::uint32_t i
 }
 __global__ __launch_bounds__(kSelectThreads) void select_blocks_rows_kernel(MtpBatchSelectRows rows, std::uint32_t select_blocks,
     std::uint32_t compress_ratio, GraphSelectionArguments dynamic) {
+    if (mtp_stage_halted(rows.halt[blockIdx.x])) return;
     const auto r = blockIdx.x;
     select_blocks_parallel_body(rows.block_scores[r], rows.blocks[r], select_blocks, compress_ratio, rows.visible[r],
         rows.selected[r], dynamic);
@@ -10061,6 +10113,7 @@ struct MtpBatchAttentionRows {
     const float* q_gate[kMtpBatchRows]; const std::uint32_t* selected[kMtpBatchRows]; float* scores[kMtpBatchRows];
     float* output[kMtpBatchRows]; const std::uint16_t* kv[kMtpBatchRows];
     std::uint32_t count[kMtpBatchRows], maximum_selected[kMtpBatchRows];
+    const std::uint32_t* halt[kMtpBatchRows];
 };
 // attention_score_rows_wave_kernel with each row's own KV cache and score stride (the body is that kernel's:
 // same products, pairings and order, contraction off).
@@ -10068,6 +10121,8 @@ template <unsigned PerWave>
 __global__ __launch_bounds__(256) void attention_score_sessions_wave_kernel(MtpBatchAttentionRows views, std::uint32_t rows,
     std::uint32_t attention_heads, std::uint32_t kv_heads, std::uint32_t head_dim, std::uint32_t slots) {
 #pragma clang fp contract(off)
+    // A block's waves may span two rows (the row is not block-uniform): exit only when every row is cut.
+    if (mtp_stage_rows_halted(views.halt, rows)) return;
     static_assert(kThreads == 256U);
     const auto lane = threadIdx.x % 32U;
     const auto wave = blockIdx.x * 8U + threadIdx.x / 32U;
@@ -10111,17 +10166,19 @@ __global__ __launch_bounds__(256) void attention_score_sessions_wave_kernel(MtpB
 }
 __global__ void attention_tail_sessions_kernel(MtpBatchAttentionRows views, std::uint32_t attention_heads, std::uint32_t kv_heads,
     std::uint32_t head_dim, GraphSelectionArguments dynamic) {
+    if (mtp_stage_halted(views.halt[blockIdx.y])) return;
     const auto r = blockIdx.y;
     attention_tail_body(views.q_gate[r], views.kv[r], views.selected[r], views.scores[r], views.count[r],
         views.maximum_selected[r], attention_heads, kv_heads, head_dim, views.output[r], dynamic);
 }
 void mtp_batch_finite(const std::vector<MtpAttentionPrepared>& rows, const std::vector<std::uint32_t>& members,
-    float* WorkspacePointers::*field, std::uint32_t count, hipStream_t stream) {
+    std::span<const MtpNativeContext> contexts, float* WorkspacePointers::*field, std::uint32_t count, hipStream_t stream) {
     if (members.empty()) return;
     MtpBatchFiniteRows f{};
     for (std::size_t i = 0; i < members.size(); ++i) {
         const auto& p = rows[members[i]];
         f.values[i] = p.workspace.*field; f.status[i] = reinterpret_cast<std::uint32_t*>(p.status.address);
+        f.halt[i] = contexts[members[i]].halt;
     }
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, validate_indexed_graph_values_rows, dim3(static_cast<unsigned>(members.size())), dim3(kThreads), 0, stream, f, count);
     check_hip(hipGetLastError(), "MTP batch finite validation enqueue");
@@ -10150,12 +10207,14 @@ void enqueue_bf16_linear_rows(const MtpBatchLinearRows& l, std::size_t count, co
     enqueue_linear_rows<WeightKind::bf16>(l, count, weights, width, outputs, stream);
 }
 void mtp_batch_bf16_linear(const std::vector<MtpAttentionPrepared>& rows, const std::vector<std::uint32_t>& members,
-    const void* weights, std::uint32_t width, std::uint32_t outputs, float* WorkspacePointers::*field, hipStream_t stream) {
+    std::span<const MtpNativeContext> contexts, const void* weights, std::uint32_t width, std::uint32_t outputs,
+    float* WorkspacePointers::*field, hipStream_t stream) {
     if (members.empty()) return;
     MtpBatchLinearRows l{};
     for (std::size_t i = 0; i < members.size(); ++i) {
         const auto& p = rows[members[i]];
         l.input[i] = reinterpret_cast<const std::uint16_t*>(p.input.address); l.output[i] = p.workspace.*field;
+        l.halt[i] = contexts[members[i]].halt;
     }
     enqueue_bf16_linear_rows(l, members.size(), weights, width, outputs, stream);
 }
@@ -10166,6 +10225,7 @@ void mtp_batch_norm_rope(const std::vector<MtpAttentionPrepared>& rows, const st
     MtpBatchNormRopeRows n{};
     for (std::size_t i = 0; i < members.size(); ++i) {
         n.values[i] = rows[members[i]].workspace.*field; n.position[i] = contexts[members[i]].position;
+        n.halt[i] = contexts[members[i]].halt;
     }
     const auto& m = *contexts.front().model;
     with_qwen_rotary(m, stream, [&](auto... rotary_source) {
@@ -10320,19 +10380,19 @@ void launch_hip_mtp_indexer_rows(std::span<const MtpNativeContext> contexts, voi
         if (!(qsa_skip_index_q_enabled() && p.blocks <= p.topk)) need_q.push_back(r);
         (p.blocks <= p.topk ? fill : select).push_back(r);
     }
-    mtp_batch_bf16_linear(rows, need_q, reinterpret_cast<const void*>(a.tensors.index_q.runtime->address), a.hidden, a.index_width,
+    mtp_batch_bf16_linear(rows, need_q, contexts, reinterpret_cast<const void*>(a.tensors.index_q.runtime->address), a.hidden, a.index_width,
         &WorkspacePointers::index_query, stream);
-    mtp_batch_bf16_linear(rows, all, reinterpret_cast<const void*>(a.tensors.index_k.runtime->address), a.hidden, a.index_dim,
+    mtp_batch_bf16_linear(rows, all, contexts, reinterpret_cast<const void*>(a.tensors.index_k.runtime->address), a.hidden, a.index_dim,
         &WorkspacePointers::current_index_key, stream);
     mtp_batch_norm_rope(rows, need_q, contexts, &WorkspacePointers::index_query, checked_u32(m.indexer_n_heads, "MTP index heads"),
         a.index_dim, a.index_dim, *a.tensors.index_q_norm.runtime, stream);
-    mtp_batch_finite(rows, need_q, &WorkspacePointers::index_query, a.index_width, stream);
+    mtp_batch_finite(rows, need_q, contexts, &WorkspacePointers::index_query, a.index_width, stream);
     MtpBatchPublishRows publish{};
     for (std::uint32_t r = 0; r < rows.size(); ++r) {
         const auto& p = rows[r];
         publish.index[r] = p.workspace.current_index_key; publish.raw_state[r] = reinterpret_cast<std::uint16_t*>(p.index.address);
         publish.position[r] = contexts[r].position; publish.capacity[r] = contexts[r].resources->context_capacity();
-        publish.status[r] = reinterpret_cast<std::uint32_t*>(p.status.address);
+        publish.status[r] = reinterpret_cast<std::uint32_t*>(p.status.address); publish.halt[r] = contexts[r].halt;
     }
     mtp_cache_publish_draft_rows(publish,contexts,a.index_dim,0U,stream);
     check_hip(hipGetLastError(), "MTP batch raw index publish enqueue");
@@ -10342,6 +10402,7 @@ void launch_hip_mtp_indexer_rows(std::span<const MtpNativeContext> contexts, voi
         for (std::size_t i = 0; i < fill.size(); ++i) {
             const auto& p = rows[fill[i]];
             f.selected[i] = p.workspace.selected_indices; f.visible[i] = p.visible; visible = std::max(visible, p.visible);
+            f.halt[i] = contexts[fill[i]].halt;
         }
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, fill_visible_indices_rows_kernel, dim3((visible + kThreads - 1U) / kThreads, static_cast<unsigned>(fill.size())),
             dim3(kThreads), 0, stream, f);
@@ -10354,6 +10415,7 @@ void launch_hip_mtp_indexer_rows(std::span<const MtpNativeContext> contexts, voi
             b.index_query[i] = p.workspace.index_query; b.raw_keys[i] = reinterpret_cast<const std::uint16_t*>(p.index.address);
             b.block_scores[i] = p.workspace.block_scores; b.selected[i] = p.workspace.selected_indices;
             b.visible[i] = p.visible; b.blocks[i] = p.blocks; blocks = std::max(blocks, p.blocks);
+            b.halt[i] = contexts[select[i]].halt;
         }
         if (any_pool) {
             for (const auto r:select) {
@@ -10363,7 +10425,7 @@ void launch_hip_mtp_indexer_rows(std::span<const MtpNativeContext> contexts, voi
                     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(block_score_kernel<SmallWeightKind::f32,decltype(rotary_source)...>),dim3(p.blocks),dim3(p.index_dim),
                         2ULL*p.index_dim*sizeof(float),stream,p.workspace.index_query,reinterpret_cast<const std::uint16_t*>(p.index.address),
                         checked_u32(m.indexer_n_heads,"MTP index heads"),p.index_dim,p.ratio,reinterpret_cast<const void*>(p.tensors.index_k_norm.runtime->address),
-                        m.rms_norm_epsilon,checked_u32(m.rotary_dim(),"MTP rotary dimension"),m.rope_theta,p.workspace.block_scores,selection,rotary_source...);
+                        m.rms_norm_epsilon,checked_u32(m.rotary_dim(),"MTP rotary dimension"),m.rope_theta,p.workspace.block_scores,selection,contexts[r].halt, rotary_source...);
                 });
             }
         } else with_qwen_rotary(m, stream, [&](auto... rotary_source) {
@@ -10377,6 +10439,7 @@ void launch_hip_mtp_indexer_rows(std::span<const MtpNativeContext> contexts, voi
         for (std::size_t i = 0; i < select.size(); ++i) {
             const auto& p = rows[select[i]];
             MtpBatchFiniteRows f{};f.values[0] = p.workspace.block_scores; f.status[0] = reinterpret_cast<std::uint32_t*>(p.status.address);
+            f.halt[0] = contexts[select[i]].halt;
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, validate_indexed_graph_values_rows, dim3(1), dim3(kThreads), 0, stream, f, p.blocks);
             check_hip(hipGetLastError(), "MTP batch block score validation enqueue");
         }
@@ -10384,7 +10447,8 @@ void launch_hip_mtp_indexer_rows(std::span<const MtpNativeContext> contexts, voi
         if(any_pool && qsa_mtp_pool_check()) for(const auto r:select) {
             const auto& p=rows[r];const auto& w=p.workspace;
             selection_checks.push_back(std::make_unique<MtpPoolSelectionCheck>(contexts[r].resources->qsa_pool(),
-                HipQsaPoolRowDescriptor{w.index_query,w.block_scores,w.selected_indices,p.visible,p.blocks,p.topk,0U,nullptr},stream));
+                HipQsaPoolRowDescriptor{w.index_query,w.block_scores,w.selected_indices,p.visible,p.blocks,p.topk,0U,nullptr},stream,
+                contexts[r].halt));
         }
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, select_blocks_rows_kernel, dim3(static_cast<unsigned>(select.size())), dim3(kSelectThreads), 0, stream, b,
             a.topk, a.ratio, selection);
@@ -10408,18 +10472,19 @@ void launch_hip_mtp_sparse_attention_draft_rows(std::span<const MtpNativeContext
         const auto& p = rows[r];
         qkv.input[r] = reinterpret_cast<const void*>(p.input.address);
         qkv.output[0][r] = p.workspace.q_gate; qkv.output[1][r] = p.workspace.current_k; qkv.output[2][r] = p.workspace.current_v;
+        qkv.halt[r] = contexts[r].halt;
     }
     launch_hip_mtp_draft_q8_gemv_rows(qkv, n, true, a.hidden, false, stream);
     mtp_batch_norm_rope(rows, all, contexts, &WorkspacePointers::q_gate, a.heads, a.dim, a.dim * 2U, *a.tensors.q_norm.runtime, stream);
     mtp_batch_norm_rope(rows, all, contexts, &WorkspacePointers::current_k, a.kv_heads, a.dim, a.dim, *a.tensors.k_norm.runtime, stream);
-    mtp_batch_finite(rows, all, &WorkspacePointers::q_gate, a.q_width, stream);
+    mtp_batch_finite(rows, all, contexts, &WorkspacePointers::q_gate, a.q_width, stream);
     MtpBatchPublishRows publish{};
     for (std::uint32_t r = 0; r < n; ++r) {
         const auto& p = rows[r];
         publish.key[r] = p.workspace.current_k; publish.value[r] = p.workspace.current_v;
         publish.kv_state[r] = reinterpret_cast<std::uint16_t*>(p.kv.address);
         publish.position[r] = contexts[r].position; publish.capacity[r] = contexts[r].resources->context_capacity();
-        publish.status[r] = reinterpret_cast<std::uint32_t*>(p.status.address);
+        publish.status[r] = reinterpret_cast<std::uint32_t*>(p.status.address); publish.halt[r] = contexts[r].halt;
     }
     mtp_cache_publish_draft_rows(publish,contexts,0U,a.kv_width,stream);
     check_hip(hipGetLastError(), "MTP batch KV publish enqueue");
@@ -10429,6 +10494,7 @@ void launch_hip_mtp_sparse_attention_draft_rows(std::span<const MtpNativeContext
         views.q_gate[r] = p.workspace.q_gate; views.selected[r] = p.workspace.selected_indices; views.scores[r] = p.workspace.attention_scores;
         views.output[r] = p.workspace.attention_output; views.kv[r] = reinterpret_cast<const std::uint16_t*>(p.kv.address);
         views.count[r] = p.selected; views.maximum_selected[r] = p.maximum_selected; slots = std::max(slots, p.selected);
+        views.halt[r] = contexts[r].halt;
     }
     const auto groups = (slots + 3U) / 4U;
     const auto waves = static_cast<std::uint64_t>(n) * a.heads * groups;
@@ -10438,12 +10504,13 @@ void launch_hip_mtp_sparse_attention_draft_rows(std::span<const MtpNativeContext
     const GraphSelectionArguments selection{{}, a.ratio, a.topk};
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, attention_tail_sessions_kernel, dim3(a.heads, n), dim3(kThreads), 0, stream, views, a.heads, a.kv_heads, a.dim, selection);
     check_hip(hipGetLastError(), "MTP batch fused attention tail enqueue");
-    mtp_batch_finite(rows, all, &WorkspacePointers::attention_output, a.attention_width, stream);
+    mtp_batch_finite(rows, all, contexts, &WorkspacePointers::attention_output, a.attention_width, stream);
     HipMtpDraftGemvRows out{};
     out.weights[0] = reinterpret_cast<const void*>(a.tensors.out.runtime->address);
     out.first[0] = 0; out.first[1] = a.hidden; out.segments = 1;
     for (std::uint32_t r = 0; r < n; ++r) {
         out.input[r] = rows[r].workspace.attention_output; out.output[0][r] = reinterpret_cast<void*>(rows[r].output.address);
+        out.halt[r] = contexts[r].halt;
     }
     launch_hip_mtp_draft_q8_gemv_rows(out, n, false, a.attention_width, true, stream);
 }
@@ -10486,7 +10553,7 @@ template <unsigned Rows> void scores(const Attention& a, bool tiled, hipStream_t
         const auto waves = static_cast<std::uint64_t>(Rows) * a.heads * ((count + 3U) / 4U);
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_score_rows_wave_kernel<Rows, 4U>),
             dim3(static_cast<std::uint32_t>((waves + 7U) / 8U)), dim3(kThreads), 0, stream,
-            v, a.kv, a.maximum, a.heads, a.kv_heads, a.dim, count);
+            v, a.kv, a.maximum, a.heads, a.kv_heads, a.dim, count, nullptr);
     } else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_score_rows_kernel<Rows>),
         dim3(a.heads * count, Rows), dim3(kThreads), 0, stream,
         v, a.kv, a.maximum, a.heads, a.kv_heads, a.dim);
@@ -10549,15 +10616,15 @@ void enqueue_cache(const Cache& c, bool fused, hipStream_t stream) {
         (c.index_dim && (!c.index || !c.raw_state)) || (c.kv_width && (!c.key || !c.value || !c.kv_state)))
         throw std::invalid_argument("qpersist diagnostic cache shape is not admitted");
     if (fused) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, mtp_cache_publish_kernel, dim3(1), dim3(kThreads), 0, stream,
-        c.index, c.index_dim, c.key, c.value, c.kv_width, c.raw_state, c.kv_state, c.position, c.capacity, c.status);
+        c.index, c.index_dim, c.key, c.value, c.kv_width, c.raw_state, c.kv_state, c.position, c.capacity, c.status, nullptr);
     else {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, validate_mtp_cache_casts, dim3(1), dim3(kThreads), 0, stream,
-            c.index, c.index_dim, c.key, c.value, c.kv_width, c.status);
+            c.index, c.index_dim, c.key, c.value, c.kv_width, c.status, nullptr);
         const GraphPositionKernelArguments guarded{nullptr, c.capacity, c.status};
         if (c.index_dim) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, store_raw_index_key_kernel, dim3((c.index_dim + kThreads - 1U) / kThreads),
-            dim3(kThreads), 0, stream, c.index, c.raw_state, c.index_dim, c.position, guarded);
+            dim3(kThreads), 0, stream, c.index, c.raw_state, c.index_dim, c.position, guarded, nullptr);
         if (c.kv_width) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, store_kv_kernel, dim3((c.kv_width + kThreads - 1U) / kThreads),
-            dim3(kThreads), 0, stream, c.key, c.value, c.kv_state, c.kv_width, c.position, guarded);
+            dim3(kThreads), 0, stream, c.key, c.value, c.kv_state, c.kv_width, c.position, guarded, nullptr);
     }
     check_hip(hipGetLastError(), "qpersist diagnostic cache");
 }
@@ -10605,9 +10672,9 @@ void enqueue_draft_one_block(const DraftAttention& a, bool v2, bool tail, hipStr
         dynamic, stream);
     if (!tail) return;
     // mtp_sparse_attention's unfused tail (no STRIX_QPERSIST_QSA_TAIL).
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, attention_softmax_kernel, dim3(a.heads), dim3(kThreads), 0, stream, a.scores, a.count, a.maximum, dynamic);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, attention_softmax_kernel, dim3(a.heads), dim3(kThreads), 0, stream, a.scores, a.count, a.maximum, dynamic, nullptr);
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, attention_output_kernel, dim3(a.heads), dim3(a.dim), 0, stream, a.query, a.kv, a.selected, a.scores,
-        a.count, a.maximum, a.heads, a.kv_heads, a.dim, a.output, dynamic);
+        a.count, a.maximum, a.heads, a.kv_heads, a.dim, a.output, dynamic, nullptr);
     check_hip(hipGetLastError(), "qpersist diagnostic draft one-block tail");
 }
 void enqueue_decode_split_k(const DraftAttention& a, hipStream_t stream) {

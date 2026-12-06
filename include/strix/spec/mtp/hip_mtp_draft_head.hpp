@@ -57,6 +57,9 @@ public:
     // Non-blocking read of the mapped cut: 0 while no step has cut, else the chain depth plus one.
     // Final once the chain's stream has completed.
     [[nodiscard]] std::uint32_t cut() const;
+    // The device cut word while a cut is armed (arm_cut until the next begin_chain), else nullptr. The chain
+    // passes it to every draft-step stage (MtpNativeContext::halt), so steps past a cut exit at entry.
+    [[nodiscard]] const std::uint32_t* armed_halt() const;
     // Head over the active rows for hidden BF16[hidden], then argmax into the
     // device token slot(step) and mapped token[step].
     void launch(const std::uint16_t* hidden,std::uint32_t step,void* stream);

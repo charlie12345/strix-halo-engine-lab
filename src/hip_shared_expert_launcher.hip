@@ -17,6 +17,7 @@
 #include "strix/hip_ggml_weight_formats.hpp"
 #include "strix/spec/mtp/hip_mtp_shared_expert.hpp"
 #include "strix/spec/mtp/hip_mtp_native_validation.hpp"
+#include "strix/spec/mtp/hip_mtp_stage_gate.hpp"
 #include "strix/hip_launch_context.hpp"
 #include "strix/hip_shared_expert_launcher.hpp"
 #include "hip_q8_rows_gemv.hpp"
@@ -335,7 +336,9 @@ struct ProjectionToFp32 {
 constexpr auto kSerialGateOrder = ::strix::core::ordered_reduce::AddOrder::upper_src0;
 __global__ void gated_activation_kernel(
     float* workspace,
-    std::uint32_t intermediate_size) {
+    std::uint32_t intermediate_size,
+    const std::uint32_t* halt) {
+    if (mtp_stage_halted(halt)) return;
     const auto index =
         static_cast<std::uint32_t>(
             blockIdx.x) *
@@ -363,7 +366,9 @@ __global__ void scalar_projection_kernel(
     const Input* input,
     const void* weights,
     std::uint32_t input_width,
-    float* output) {
+    float* output,
+    const std::uint32_t* halt) {
+    if (mtp_stage_halted(halt)) return;
     __shared__ float scratch[kThreads];
 #define GEMV_TREE_THREADS kThreads
 #define GEMV_TREE_SCRATCH scratch
@@ -506,7 +511,9 @@ __global__ void down_projection_kernel(
     const void* weights,
     std::uint32_t intermediate_size,
     std::uint32_t hidden_size,
-    Output* output) {
+    Output* output,
+    const std::uint32_t* halt) {
+    if (mtp_stage_halted(halt)) return;
     const auto out =
         static_cast<std::uint32_t>(
             blockIdx.x);
@@ -843,7 +850,7 @@ void launch_scalar_by_kind(
     const RuntimeTensorBinding& weights,
     std::uint32_t input_width,
     float* output) {
-#define STRIX_SCALAR_CASE(kind_name)     STRIX_HIP_LAUNCH_GGL(Rdna3Layout,          HIP_KERNEL_NAME(             scalar_projection_kernel<                 Input, WeightKind::kind_name>),         dim3(1), dim3(kThreads), 0, hip_execution_stream(),         input,         reinterpret_cast<const void*>(weights.address),         input_width, output)
+#define STRIX_SCALAR_CASE(kind_name)     STRIX_HIP_LAUNCH_GGL(Rdna3Layout,          HIP_KERNEL_NAME(             scalar_projection_kernel<                 Input, WeightKind::kind_name>),         dim3(1), dim3(kThreads), 0, hip_execution_stream(),         input,         reinterpret_cast<const void*>(weights.address),         input_width, output, nullptr)
     switch (kind) {
     case WeightKind::f32: STRIX_SCALAR_CASE(f32); break;
     case WeightKind::f16: STRIX_SCALAR_CASE(f16); break;
@@ -879,7 +886,7 @@ void launch_down_by_kind(
             return;
         }
     if(prefetch && kind==WeightKind::q8_0 && intermediate_size%32U==0){launch_virtual_down_rows<Output>(shared_fused_gate_up_enabled()?shared_expert_fused::rows_per_block(hidden_size):8U,intermediate,shared_gate,reinterpret_cast<const void*>(weights.address),intermediate_size,hidden_size,output,hip_execution_stream());if(stats)stats->dispatched_projections.fetch_add(1,std::memory_order_relaxed);return;}
-#define STRIX_DOWN_CASE(kind_name)     STRIX_HIP_LAUNCH_GGL(Rdna3Layout,          HIP_KERNEL_NAME(             down_projection_kernel<                 Output, WeightKind::kind_name>),         dim3(hidden_size),         dim3(kThreads),         0, hip_execution_stream(),         intermediate,         shared_gate,         reinterpret_cast<const void*>(weights.address),         intermediate_size,         hidden_size,         output)
+#define STRIX_DOWN_CASE(kind_name)     STRIX_HIP_LAUNCH_GGL(Rdna3Layout,          HIP_KERNEL_NAME(             down_projection_kernel<                 Output, WeightKind::kind_name>),         dim3(hidden_size),         dim3(kThreads),         0, hip_execution_stream(),         intermediate,         shared_gate,         reinterpret_cast<const void*>(weights.address),         intermediate_size,         hidden_size,         output,         nullptr)
     switch (kind) {
     case WeightKind::f32: STRIX_DOWN_CASE(f32); break;
     case WeightKind::f16: STRIX_DOWN_CASE(f16); break;
@@ -988,7 +995,7 @@ void launch_typed(
         dim3(kThreads),
         0, hip_execution_stream(),
         workspace,
-        config.intermediate_size);
+        config.intermediate_size, nullptr);
     check_hip(
         hipGetLastError(),
         "HIP shared-expert activation launch");
@@ -1223,7 +1230,7 @@ void shared_projection_probe_typed(HipSharedQ8ProjectionRole role,HipSharedQ8Pro
         else if(mode==HipSharedQ8ProjectionMode::virtual256)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_projection_kernel<Storage,false,1>),dim3(outputs),dim3(32),0,stream,in,w,width,outputs,out);
         else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_projection_kernel<Storage,true,8>),dim3(outputs/8U+(outputs%8U!=0U)),dim3(256),0,stream,in,w,width,outputs,out);
     }else{const auto* in=reinterpret_cast<const float*>(input.address);auto* out=reinterpret_cast<Storage*>(output.address);
-        if(mode==HipSharedQ8ProjectionMode::legacy256)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_projection_kernel<Storage,WeightKind::q8_0>),dim3(outputs),dim3(256),0,stream,in,g,w,width,outputs,out);
+        if(mode==HipSharedQ8ProjectionMode::legacy256)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_projection_kernel<Storage,WeightKind::q8_0>),dim3(outputs),dim3(256),0,stream,in,g,w,width,outputs,out,nullptr);
         else if(mode==HipSharedQ8ProjectionMode::virtual256)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_down_kernel<Storage,false,1>),dim3(outputs),dim3(32),0,stream,in,g,w,width,outputs,out);
         else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_down_kernel<Storage,true,8>),dim3(outputs/8U+(outputs%8U!=0U)),dim3(256),0,stream,in,g,w,width,outputs,out);
     }
@@ -1733,11 +1740,11 @@ void enqueue(Shape s, Span input, Weights weights, Span workspace, Span output, 
             check_hip(hipGetLastError(), "shared rows reference up launch");
         }
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, gated_activation_kernel, dim3((s.intermediate + 255U) / 256U),
-            dim3(256), 0, stream, gate, s.intermediate);
+            dim3(256), 0, stream, gate, s.intermediate, nullptr);
         check_hip(hipGetLastError(), "shared rows activation launch");
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(scalar_projection_kernel<std::uint16_t, WeightKind::f32>),
             dim3(1), dim3(256), 0, stream, hidden,
-            reinterpret_cast<const void*>(weights.shared_gate_f32.address), s.hidden, up);
+            reinterpret_cast<const void*>(weights.shared_gate_f32.address), s.hidden, up, nullptr);
         check_hip(hipGetLastError(), "shared rows scalar launch");
         if (arm == Arm::reference_rows) {
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_down_kernel<std::uint16_t, true, 8>),
@@ -2786,6 +2793,8 @@ HipMtpFfnGeometry mtp_shared_geometry(const ModelContract& m){
         throw std::invalid_argument("MTP shared expert geometry is unsupported");
     return {static_cast<std::uint32_t>(m.hidden_size),static_cast<std::uint32_t>(m.shared_expert_intermediate_size),1U,1U};
 }
+void mtp_shared_q8_stage(const HipMtpFfnGeometry& g,const std::uint16_t* input,const void* gate,const void* up_weights,
+    const void* down,const void* scalar,float* workspace,std::uint16_t* output,void* raw_stream,const std::uint32_t* halt);
 void mtp_shared_prepare(const MtpNativeContext& c){
     mtp_native::context(c);
     const auto g=mtp_shared_geometry(*c.model);
@@ -2837,11 +2846,11 @@ void launch_hip_mtp_shared_expert(const MtpNativeContext& c,void* raw_stream){
     if(capture!=hipStreamCaptureStatusNone)throw std::invalid_argument("MTP shared expert is eager only");
     check_hip(hipPeekAtLastError(),"MTP shared prior HIP error");
     const auto& owner=*c.resources;const auto& t=*c.tensors;
-    enqueue_hip_mtp_shared_expert_q8(mtp_shared_geometry(*c.model),reinterpret_cast<const std::uint16_t*>(owner.view(HipMtpBuffer::hidden0).address),
+    mtp_shared_q8_stage(mtp_shared_geometry(*c.model),reinterpret_cast<const std::uint16_t*>(owner.view(HipMtpBuffer::hidden0).address),
         reinterpret_cast<const void*>(t.shared_gate.runtime->address),reinterpret_cast<const void*>(t.shared_up.runtime->address),
         reinterpret_cast<const void*>(t.shared_down.runtime->address),reinterpret_cast<const void*>(t.shared_scalar_gate.runtime->address),
         reinterpret_cast<float*>(owner.view(HipMtpBuffer::moe_workspace).address),
-        reinterpret_cast<std::uint16_t*>(owner.view(HipMtpBuffer::hidden1).address),stream);
+        reinterpret_cast<std::uint16_t*>(owner.view(HipMtpBuffer::hidden1).address),stream,c.halt);
 }
 void enqueue_hip_mtp_shared_expert_q8(const std::uint16_t* input,const void* gate,const void* up_weights,const void* down,
     const void* scalar,float* workspace,std::uint16_t* output,void* raw_stream) {
@@ -2851,25 +2860,33 @@ void enqueue_hip_mtp_shared_expert_q8(const std::uint16_t* input,const void* gat
 // those of the former Flash-Next-only body. Only hidden and intermediate are read from the geometry.
 void enqueue_hip_mtp_shared_expert_q8(const HipMtpFfnGeometry& g,const std::uint16_t* input,const void* gate,
     const void* up_weights,const void* down,const void* scalar,float* workspace,std::uint16_t* output,void* raw_stream) {
+    mtp_shared_q8_stage(g,input,gate,up_weights,down,scalar,workspace,output,raw_stream,nullptr);
+}
+namespace {
+// Stage gate: `halt` is the draft chain's cut word (nullptr = ungated); the activation, scalar and down kernels return
+// at entry once it is set (the gate/up GEMVs through the shared core's gated_rows_kernel entry).
+void mtp_shared_q8_stage(const HipMtpFfnGeometry& g,const std::uint16_t* input,const void* gate,const void* up_weights,
+    const void* down,const void* scalar,float* workspace,std::uint16_t* output,void* raw_stream,const std::uint32_t* halt) {
     if(!g.hidden || g.hidden>4096U || g.hidden%32U || !g.intermediate || g.intermediate>768U || g.intermediate%32U)
         throw std::invalid_argument("MTP shared expert geometry is unsupported");
     const auto stream=static_cast<hipStream_t>(raw_stream);const unsigned h=g.hidden,f=g.intermediate;auto* up=workspace+f;
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(core::gemv_tree::rows_kernel<ProjectionToFp32<std::uint16_t,WeightKind::q8_0>>),dim3(f),dim3(kThreads),0,stream,
-        input,gate,h,f,workspace);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(core::gemv_tree::gated_rows_kernel<ProjectionToFp32<std::uint16_t,WeightKind::q8_0>>),dim3(f),dim3(kThreads),0,stream,
+        input,gate,h,f,workspace,halt);
     check_hip(hipGetLastError(),"MTP shared Q8 gate projection");
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(core::gemv_tree::rows_kernel<ProjectionToFp32<std::uint16_t,WeightKind::q8_0>>),dim3(f),dim3(kThreads),0,stream,
-        input,up_weights,h,f,up);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(core::gemv_tree::gated_rows_kernel<ProjectionToFp32<std::uint16_t,WeightKind::q8_0>>),dim3(f),dim3(kThreads),0,stream,
+        input,up_weights,h,f,up,halt);
     check_hip(hipGetLastError(),"MTP shared Q8 up projection");
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, gated_activation_kernel,dim3((f+kThreads-1U)/kThreads),dim3(kThreads),0,stream,workspace,f);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, gated_activation_kernel,dim3((f+kThreads-1U)/kThreads),dim3(kThreads),0,stream,workspace,f,halt);
     check_hip(hipGetLastError(),"MTP shared activation");
     // Scalar replaces up[0] ONLY after activation consumed the complete up row.
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(scalar_projection_kernel<std::uint16_t,WeightKind::f32>),dim3(1U),dim3(kThreads),0,stream,
-        input,scalar,h,up);
+        input,scalar,h,up,halt);
     check_hip(hipGetLastError(),"MTP shared F32 scalar gate");
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_projection_kernel<std::uint16_t,WeightKind::q8_0>),dim3(h),dim3(kThreads),0,stream,
-        workspace,up,down,f,h,output);
+        workspace,up,down,f,h,output,halt);
     check_hip(hipGetLastError(),"MTP shared Q8 down output");
 }
+} // namespace
 // S1 device identity probe: old form (gate and up as two R=8 launches, down R=8)
 // vs new form (one SplitRows launch over 2*I rows, down at the policy R) on random
 // Q8_0 weights and BF16/FP32 activations; returns the number of differing bytes

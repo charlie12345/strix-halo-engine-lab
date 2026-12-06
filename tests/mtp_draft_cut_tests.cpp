@@ -86,6 +86,17 @@ int main() {
         check(p, threshold, minimum, "randomised device cut equals the host chain");
         if (failures) break;
     }
+    // Host lookahead: the default is the chain depth (no wait inside any chain); explicit values clamp to 1..16.
+    for (std::uint32_t requested = 1; requested <= 24; ++requested) {
+        const auto ahead = strix::spec::mtp_device_cut_ahead(0, requested);
+        expect(ahead == requested, "default lookahead is the chain depth");
+        for (std::uint32_t launched = 1; launched <= requested; ++launched)
+            expect(!strix::spec::mtp_device_cut_waits(ahead, launched, requested), "default lookahead never waits inside the chain");
+    }
+    expect(strix::spec::mtp_device_cut_ahead(-3, 7) == 7U, "negative lookahead is the default");
+    expect(strix::spec::mtp_device_cut_ahead(1, 7) == 1U && strix::spec::mtp_device_cut_ahead(99, 7) == 16U, "explicit lookahead clamps to 1..16");
+    expect(!strix::spec::mtp_device_cut_waits(1, 1, 8) && strix::spec::mtp_device_cut_waits(1, 2, 8) &&
+        !strix::spec::mtp_device_cut_waits(1, 8, 8), "lookahead 1 waits from the third launch and never after the last");
     if (failures) return EXIT_FAILURE;
     std::puts("mtp draft cut tests passed");
     return EXIT_SUCCESS;

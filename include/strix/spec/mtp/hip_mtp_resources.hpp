@@ -65,6 +65,9 @@ struct MtpNativeContext {
     const HipMtpResources* resources=nullptr;
     std::uint64_t position=0;
     spec::MtpContinuationRead continuation{};
+    // Stage gate of an armed draft chain (HipMtpDraftHead::armed_halt): every draft-step kernel exits at entry
+    // once the word is non-zero. nullptr outside an armed chain step: the stages run ungated.
+    const std::uint32_t* halt=nullptr;
 };
 // Independent proposal allocations; no SerialSessionContext or target state
 // identity is synthesized. One caller owns progress and keeps metadata stable.

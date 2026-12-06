@@ -54,7 +54,7 @@ std::vector<std::uint32_t> solo(const CohortRequest& r) {
     return out;
 }
 
-class MixBackend final : public CohortBackend {
+class MixBackend : public CohortBackend {
 public:
     MixBackend(std::uint32_t lanes, std::uint32_t rows, ForwardPromptRows limits, bool whole)
         : lanes_(lanes), rows_(rows), limits_(limits), whole_(whole), ctx_(lanes), logits_(kVocab) {}
@@ -229,6 +229,38 @@ CohortRequest request(std::uint64_t id, std::uint32_t len, std::uint32_t max_tok
     for (std::uint32_t k = 0; k < len; ++k) r.prompt.push_back((seed * 11U + k * 7U) % kVocab);
     r.max_tokens = max_tokens;
     return r;
+}
+
+void admit_ready_lane_during_backfill() {
+    class BackfillBackend final : public MixBackend {
+    public:
+        BackfillBackend() : MixBackend(3U, 3U, {}, true) {}
+        bool lazy_resident_lanes() const override { return true; }
+        bool prefer_backed_lanes() const override { return true; }
+        bool lane_backed(std::uint32_t lane) const override { return lane == 0U || (lane == 2U && ready_); }
+        bool lane_pending(std::uint32_t lane) override {
+            if (lane != 1U) return false;
+            ready_ = true;
+            return true;
+        }
+        void prepare_lane(std::uint32_t lane) override { prepared.push_back(lane); }
+        std::vector<std::uint32_t> prepared;
+    private:
+        bool ready_ = false;
+    } backend;
+    CohortDecoder decoder(backend, {});
+    decoder.submit(request(0U, 2U, 5U, 1U));
+    decoder.step();
+    decoder.submit(request(1U, 2U, 3U, 2U));
+    decoder.step();
+    check(backend.prepared == std::vector<std::uint32_t>{0U, 2U} && decoder.lazy_lane_pending() == 0U,
+          "admission uses the lane installed by the pending probe in the same step");
+    decoder.run();
+    const auto results = decoder.take_finished();
+    check(results.size() == 2U && std::ranges::all_of(results, [](const auto& result) {
+        return result.error.empty() && result.ids == (result.id == 0U
+            ? solo(request(0U, 2U, 5U, 1U)) : solo(request(1U, 2U, 3U, 2U)));
+    }), "deferred backfill keeps solo IDs on both lanes");
 }
 
 // limits: 4 prompt rows per forward, 3 per lane, a prompt's first piece 1 row, prompts of at most 16 rows ride
@@ -1205,6 +1237,7 @@ int main() {
         for (const bool on : {true, false}) phase_program_staggered(kind, on);
     phase_program_identity_helper();
     co_forward_switch();
+    admit_ready_lane_during_backfill();
     cold_prompt_packing();
     for (bool whole : {false, true}) {
         pressure_recomputes_committed_rows(whole);

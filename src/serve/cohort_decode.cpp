@@ -2208,11 +2208,15 @@ void CohortDecoder::admit() {
             }
         }
         // Deferred lazy growth: with no prefix/home preference, a free lane that already holds its memory first.
-        if (lazy_lanes && !ranked && !step_scratch_->startup_trial && backend_.prefer_backed_lanes()) {
-            const auto lane = first_backed_free_lane(
+        const auto backed_first = [&] {
+            return first_backed_free_lane(
                 static_cast<std::uint32_t>(lanes_.size()), [&](std::uint32_t i) { return !lanes_[i]; },
                 [&](std::uint32_t i) { return backend_.lane_backed(i); });
-            if (lane) free = lanes_.begin() + static_cast<std::ptrdiff_t>(*lane);
+        };
+        const bool prefer_backed =
+            lazy_lanes && !ranked && !step_scratch_->startup_trial && backend_.prefer_backed_lanes();
+        if (prefer_backed) {
+            if (const auto lane = backed_first()) free = lanes_.begin() + static_cast<std::ptrdiff_t>(*lane);
         }
         // Lazy resident lanes: back the chosen lane before its request leaves the queue (the reference admits a
         // request only after its blocks are allocated). A lane that does not fit never reaches a forward, so a
@@ -2223,8 +2227,14 @@ void CohortDecoder::admit() {
             // decoding; the next steps install the lanes as they finish). With nothing live, or in a startup pricing
             // trial, prepare below waits for the batch as before.
             if (live() != 0U && !step_scratch_->startup_trial && backend_.lane_pending(index)) {
-                ++lazy_lane_pending_;
-                return;
+                // Polling the pending lane can install another completed lane from the same wave.
+                const auto ready = prefer_backed ? backed_first() : std::nullopt;
+                if (!ready || !backend_.lane_backed(*ready)) {
+                    ++lazy_lane_pending_;
+                    return;
+                }
+                index = *ready;
+                free = lanes_.begin() + static_cast<std::ptrdiff_t>(index);
             }
             std::string declined;
             const auto prepare = [&] {

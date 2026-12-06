@@ -61,6 +61,20 @@ int clamp_rne(float x, int lo) {  // independent round-half-even
 }  // namespace
 
 int main() {
+    // Decode Q4 pack: the HC down tensor of every core HC geometry ([rank][hidden * streams]: flash-next 10240 x 320,
+    // Qwen4 8192 x 256) takes the Q4G64 layout; a mixed shape or an HC up tensor does not.
+    {
+        const auto hc = [](const char* name, std::uint64_t k, std::uint64_t n) {
+            ManifestTensor t;
+            t.name = name; t.dimensions = {k, n}; t.ggml_type = 8U; t.byte_size = n * (k / 32U) * 34U;
+            return strix::qwen_decode_q4_layout(t);
+        };
+        const auto q4 = strix::q6p::iu4::Layout::q4_g64;
+        expect(hc("blk.3.hc_attn_down.weight", 10240U, 320U) == q4, "flash-next HC down Q4G64");
+        expect(hc("blk.3.hc_ffn_down.weight", 8192U, 256U) == q4, "Qwen4 HC down Q4G64");
+        expect(!hc("blk.3.hc_ffn_down.weight", 8192U, 320U).has_value(), "mixed HC down shape stays Q8_0");
+        expect(!hc("blk.3.hc_ffn_up.weight", 8192U, 256U).has_value(), "HC up stays Q8_0");
+    }
     // binary16 software conversion: all finite halves round-trip; hand-checked rounding cases; oracle on random floats.
     for (std::uint32_t h = 0; h < 0x7c00U; ++h)
         if (core::onfly::f32_to_f16_bits(core::onfly::f16_bits_to_f32(static_cast<std::uint16_t>(h))) != h) { expect(false, "f16 round trip"); break; }

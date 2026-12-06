@@ -3,6 +3,8 @@
 // both layouts: every dot (core/gemv_tree.inc, 256 leaves, LDS tree) and every row merge (selected_down_accumulate_kernel
 // chain + commit) must give the same bits. A wrong leaf mapping is shown to differ (sensitivity control).
 #include "strix/q51_known_rows.hpp"
+#include "strix/model_description.hpp"
+#include "strix/moe/exact_grouped_workspace.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -10,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <vector>
 
 namespace {
@@ -174,9 +177,43 @@ void chunked_step(std::uint32_t total, std::uint32_t chunk, std::uint32_t expert
         "the Summary covers the last 8-row tile of the step");
     ++chunk_cases;
 }
+strix::moe_core::ExactGroupedGeometry descriptor_geometry(const std::filesystem::path& path) {
+    const auto descriptor = strix::model_description::load(path.string());
+    const auto dimension = [&](std::string_view key) {
+        const auto* value = descriptor.find(key);
+        return value ? static_cast<std::uint64_t>(std::get<std::int64_t>(value->data)) : 0U;
+    };
+    return {dimension("dims.hidden"), dimension("moe.intermediate"), dimension("moe.experts"), dimension("moe.top_k")};
+}
+
+void budget_tests(const std::filesystem::path& models) {
+    using strix::moe_core::ExactGroupedWorkspace;
+    const auto qwen4 = descriptor_geometry(models / "qwen4-35b-a3b.toml");
+    const auto qwen35 = descriptor_geometry(models / "qwen3.8-27b.toml");
+    const auto minimax = descriptor_geometry(models / "minimax-m3.1-flash.toml");
+    require(qwen4.fixed_bytes() == 3092U && qwen4.row_bytes() == 98336U, "Qwen4 UD list and pair bytes");
+    require(minimax.fixed_bytes() == 1556U && minimax.row_bytes() == 196624U, "MiniMax list and pair bytes");
+    require(qwen35.hidden == 5120U && qwen35.fit(1024U, UINT64_MAX) == ExactGroupedWorkspace{},
+        "dense Qwen 3.5 reserves no routed-expert scratch");
+    for (const auto& geometry : {qwen4, minimax}) {
+        const auto aligned_bytes = [&](std::uint32_t rows) { return (geometry.bytes(rows) + 255U) / 256U * 256U; };
+        require(geometry.fit(2504U, UINT64_MAX) == ExactGroupedWorkspace{1024U, aligned_bytes(1024U)},
+            "large prompts retain one capped scratch chunk");
+        require(geometry.fit(16U, UINT64_MAX) == ExactGroupedWorkspace{16U, aligned_bytes(16U)},
+            "tail reserves only its own rows");
+        require(geometry.fit(2504U, aligned_bytes(37U)) == ExactGroupedWorkspace{37U, aligned_bytes(37U)},
+            "budget fits the largest chunk, including odd capacities");
+        require(geometry.fit(2504U, aligned_bytes(37U) - 1U) == ExactGroupedWorkspace{36U, aligned_bytes(36U)},
+            "crossing the aligned budget boundary trims a row");
+        require(geometry.fit(2504U, aligned_bytes(1U)) == ExactGroupedWorkspace{1U, aligned_bytes(1U)} &&
+            geometry.fit(2504U, aligned_bytes(1U) - 1U) == ExactGroupedWorkspace{}, "one-row budget floor");
+    }
+}
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc != 2) return 2;
+    budget_tests(argv[1]);
     std::uint64_t dots = 0, control_differs = 0;
     for (const std::uint32_t width : {2048U, 512U, 2560U, 768U, 256U})
         for (int trial = 0; trial < 400; ++trial) {
@@ -207,9 +244,9 @@ int main() {
                 if (top_k > experts) continue;
                 for (std::uint32_t active = 1; active <= rows; ++active) window_union(rows, active, experts, top_k);
             }
-    // Full-T steps: the launcher's moe_exact_serial_chunk_rows (1024) and small chunks across tail boundaries.
+    // Full-T steps use the cap or a budgeted chunk across tail boundaries.
     for (const std::uint32_t total : {8U, 16U, 1024U, 1032U, 2048U, 2504U})
-        for (const std::uint32_t chunk : {1024U, 16U, 24U})
+        for (const std::uint32_t chunk : {strix::moe_core::exact_grouped_max_chunk_rows, 16U, 24U, 37U})
             for (const bool invalid : {false, true}) chunked_step(total, chunk, 256U, 8U, invalid);
     std::printf("moe exact full-T steps: %llu chunked steps pass the once-per-pair, status and Summary checks\n",
         static_cast<unsigned long long>(chunk_cases));

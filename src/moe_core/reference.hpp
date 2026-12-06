@@ -70,7 +70,7 @@ void routed_reference(const RoutePolicy& route, std::size_t intermediate, std::s
                       std::span<const float> router, std::span<const float> selection_bias,
                       ProjectExpert&& project, Activation activation, Convert convert, std::span<float> output,
                       ObserveRoutes observe_routes = nullptr, std::span<const float> projected_router = {}) {
-    if (const char* why = validate(route)) throw std::invalid_argument(why);
+    if (const char* why = validate_instance(route)) throw std::invalid_argument(why);
     if (hidden.empty() || output.size() != hidden.size() ||
         (projected_router.empty() && (router.size() % hidden.size() != 0 || router.size() / hidden.size() != route.experts)) ||
         (route.selection_bias && selection_bias.size() != route.experts) ||

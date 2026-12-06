@@ -1,6 +1,6 @@
 if(BUILD_TESTING)
     add_executable(strix-k5c-select-oracle tests/cuda_core/select_oracle_tests.cpp)
-    target_include_directories(strix-k5c-select-oracle PRIVATE src)
+    target_include_directories(strix-k5c-select-oracle PRIVATE src include)
     target_compile_features(strix-k5c-select-oracle PRIVATE cxx_std_20)
     strix_target_warnings(strix-k5c-select-oracle)
     if(MSVC)

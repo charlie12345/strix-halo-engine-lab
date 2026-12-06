@@ -43,7 +43,7 @@ import ggml_ref_quant  # noqa: E402
 
 GGML_F32, GGML_Q8_0, GGML_BF16 = base.GGML_F32, base.GGML_Q8_0, base.GGML_BF16
 GGML_Q5_1, GGML_Q4_K, GGML_IQ4_NL = 7, 12, 20
-GGML_F16, GGML_Q5_K, GGML_Q6_K = 1, 13, 14   # only ever copied from another pack (--take-from), never produced here
+GGML_F16, GGML_Q5_K, GGML_Q6_K = 1, 13, 14   # F16 only copied (--take-from); Q5_K / Q6_K: --expert-raise
 TYPE_NAMES = {GGML_F32: "F32", GGML_BF16: "BF16", GGML_Q8_0: "Q8_0", GGML_Q5_1: "Q5_1", GGML_Q4_K: "Q4_K",
               GGML_IQ4_NL: "IQ4_NL", GGML_F16: "F16", GGML_Q5_K: "Q5_K", GGML_Q6_K: "Q6_K"}
 PACKS = ("bf16", "q8_0", "q4_k")
@@ -468,19 +468,57 @@ def reuse_from(p, path):
     return reused
 
 
-def expert_q8_0(p, layers):
-    """Store the routed experts of blocks `layers` as Q8_0 quantized from the release (a quality raise of the few
-    blocks a gate window attributes its loss to, tools/qwen4/expert_attr.py). Returns the changed names."""
-    names = []
+RAISE_TYPES = {"q5_k": GGML_Q5_K, "q6_k": GGML_Q6_K, "q8_0": GGML_Q8_0}
+RAISE_ROLES = {"gate_up": ("gate", "up"), "down": ("down",)}
+
+
+def parse_expert_raise(text, blocks=None):
+    """--expert-raise ROLE:TYPE[@LO-HI][,..] -> ((role, ggml type, layers), ..); ROLE gate_up | down, TYPE q5_k |
+    q6_k | q8_0, no range = every block (blocks = their count)."""
+    out = []
+    for term in (t for t in text.split(",") if t):
+        m = re.fullmatch(r"(gate_up|down):(q5_k|q6_k|q8_0)(?:@(\d+)-(\d+))?", term)
+        if not m:
+            raise Refused("--expert-raise term %r: ROLE:TYPE[@LO-HI], ROLE gate_up|down, TYPE q5_k|q6_k|q8_0" % term)
+        if m.group(3) is None and blocks is None:
+            raise Refused("--expert-raise %r needs a block range here" % term)
+        lo, hi = (int(m.group(3)), int(m.group(4))) if m.group(3) is not None else (0, blocks - 1)
+        if lo > hi:
+            raise Refused("--expert-raise term %r: empty block range" % term)
+        out.append((m.group(1), RAISE_TYPES[m.group(2)], tuple(range(lo, hi + 1))))
+    return tuple(out)
+
+
+def expert_raise(p, raises):
+    """Store routed expert roles of chosen blocks at a higher type quantized from the release: (role, ggml type,
+    layers) per raise; role gate_up keeps gate == up (one type, the decode gate/up kernels need it). Q8_0 of whole
+    blocks is the few-block raise a gate window attributes its loss to (tools/qwen4/expert_attr.py); Q5_K / Q6_K of a
+    role in every block is the broad raise. Returns {name: type name} of the changed tensors."""
+    want = {}
+    for role, gtype, layers in raises:
+        for layer in layers:
+            for r in RAISE_ROLES[role]:
+                name = "blk.%d.ffn_%s_exps.weight" % (layer, r)
+                if name in want:
+                    raise Refused("expert raise: %s named twice" % name)
+                want[name] = gtype
+    names = {}
     for i, (name, shape, gtype, prod) in enumerate(p.items):
-        mt = re.match(r"blk\.(\d+)\.ffn_(gate|up|down)_exps\.weight$", name)
-        if mt and int(mt.group(1)) in layers:
-            p.items[i] = (name, shape, GGML_Q8_0, prod)
-            names.append(name)
-    missing = set(layers) - {int(n.split(".")[1]) for n in names}
+        if name in want:
+            p.items[i] = (name, shape, want[name], prod)
+            names[name] = TYPE_NAMES[want[name]]
+    missing = sorted({int(n.split(".")[1]) for n in want if n not in names})
     if missing:
-        raise Refused("--q8-expert-layers: no routed experts in block(s) %s" % sorted(missing))
+        raise Refused("expert raise: no routed experts in block(s) %s" % missing)
     return names
+
+
+def expert_q8_0(p, layers):
+    """--q8-expert-layers: every routed expert of blocks `layers` as Q8_0 from the release. Returns the names."""
+    try:
+        return list(expert_raise(p, [(role, GGML_Q8_0, tuple(layers)) for role in RAISE_ROLES]))
+    except Refused as e:
+        raise Refused("--q8-expert-layers: " + str(e).split(": ", 1)[1])
 
 
 def take_from(p, paths, pattern):
@@ -616,6 +654,7 @@ def repack_ple(src, out, ple_type):
 
 class Writer(base.GGUFWriter):
     quantizers = {GGML_Q4_K: _rows_parallel(ggml_ref_quant.quant_q4_k), GGML_Q5_1: _rows_parallel(ggml_ref_quant.quant_q5_1),
+                  GGML_Q5_K: _rows_parallel(ggml_ref_quant.quant_q5_k), GGML_Q6_K: _rows_parallel(ggml_ref_quant.quant_q6_k),
                   GGML_IQ4_NL: ggml_ref_quant.quant_iq4_nl}  # compiled loop, threads = --jobs
 
 
@@ -694,7 +733,7 @@ def write(p, path, tc, tok, blocks, nextn, ple):
 
 
 def convert(hf_dir, out, pack, mtp_out=None, receipt=None, plan_only=False, ple_type=None, mtp_only=False, reuse=None,
-            take=None, q8_expert_layers=()):
+            take=None, q8_expert_layers=(), raises=()):
     tc = text_config(hf_dir)
     st = base.SafeTensors(hf_dir)
     tok = hf_tokenizer.build(hf_dir)
@@ -707,11 +746,15 @@ def convert(hf_dir, out, pack, mtp_out=None, receipt=None, plan_only=False, ple_
     if stray:
         raise Refused("release tensors with no engine tensor: " + ", ".join(stray[:8]))
     hi = expert_q8_0(p, q8_expert_layers)
+    raised = expert_raise(p, raises)
+    if set(hi) & set(raised):
+        raise Refused("--q8-expert-layers and --expert-raise name the same tensors: " + sorted(set(hi) & set(raised))[0])
     taken = []
     if take:
         paths, pattern = take
-        if hi:  # the raised blocks keep their plan (Q8_0 from the release); every other block is taken
-            pattern = r"^(?!blk\.(%s)\.)(?:.*?%s)" % ("|".join(str(i) for i in sorted(q8_expert_layers)), pattern)
+        keep = sorted(set(hi) | set(raised))
+        if keep:  # the raised tensors keep their plan (quantized from the release); every other match is taken
+            pattern = r"^(?!(?:%s)$)(?:.*?%s)" % ("|".join(re.escape(n) for n in keep), pattern)
         if any(os.path.abspath(x) == os.path.abspath(out) for x in paths):
             raise Refused("--take-from must name other files than OUT")
         taken = take_from(p, paths, pattern)
@@ -723,6 +766,9 @@ def convert(hf_dir, out, pack, mtp_out=None, receipt=None, plan_only=False, ple_
                     "bytes": sum(nbytes(s, t) for _, s, t, _ in p.items)}}
     if hi:
         rec["main"]["q8_0_experts"] = hi
+    if raised:
+        rec["main"]["raised_experts"] = {"raise": [[r, TYPE_NAMES[t], [min(ls), max(ls)]] for r, t, ls in raises],
+                                         "names": sorted([n, t] for n, t in raised.items())}
     if taken:
         types = {}
         for _, t, _ in taken:
@@ -919,6 +965,9 @@ def main(argv=None):
                     help="tensor-name regex for --take-from (default: the routed experts)")
     ap.add_argument("--q8-expert-layers", metavar="L[,L2]", default="", help="store these blocks' routed experts "
                     "Q8_0 from the release (with --take-from: every other block's experts are still taken)")
+    ap.add_argument("--expert-raise", metavar="ROLE:TYPE[@LO-HI][,..]", default="", help="store routed expert roles "
+                    "(gate_up | down) at q5_k | q6_k | q8_0 quantized from the release, every block or LO-HI (with "
+                    "--take-from: every other expert tensor is still taken)")
     ap.add_argument("--mtp-only", action="store_true", help="write only the --mtp-out sidecar (OUT is not written)")
     ap.add_argument("--jobs", type=int, default=1, help="worker processes for the block quantizers (same bytes)")
     ap.add_argument("--synthetic-hf", metavar="OUTDIR")
@@ -951,7 +1000,8 @@ def main(argv=None):
             ap.error("HF_DIR and OUT are required")
         take = (a.take_from.split(","), a.take) if a.take_from else None
         rec = convert(a.hf_dir, a.out, a.pack, a.mtp_out, a.receipt, a.plan_only, a.ple_type, a.mtp_only, a.reuse, take,
-                      tuple(int(x) for x in a.q8_expert_layers.split(",") if x))
+                      tuple(int(x) for x in a.q8_expert_layers.split(",") if x),
+                      parse_expert_raise(a.expert_raise, text_config(a.hf_dir)["num_hidden_layers"]))
         for part in ("main", "mtp"):
             if part in rec:
                 r = rec[part]

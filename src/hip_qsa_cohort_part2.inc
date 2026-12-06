@@ -336,7 +336,7 @@ __device__ __forceinline__ void qsa2_attention_group256_body(Qsa2AttentionRows<R
     std::uint32_t head_dim, std::uint32_t slots, uint3 cohort_block) {
 #pragma clang fp contract(off)
     static_assert(Slots <= 32U);
-    constexpr unsigned Dim = 256U; // head_dim == Dim (checked by the caller)
+    constexpr unsigned Dim = qsa_shape::kHeadDim; // head_dim == Dim (checked by the caller)
     const auto lane = threadIdx.x % 32U;
     const auto wave = cohort_block.x * 8U + threadIdx.x / 32U;
     const auto groups = (slots + Slots - 1U) / Slots, head_groups = attention_heads / G;
@@ -563,7 +563,7 @@ void enqueue_qsa_cohort_part2(const QsaCohortPrepared& prepared, std::span<const
             att.slots = std::max(att.slots, sel.selected_count); att.compact = w.compact_attention_output;
         }
         auto* pool = pools[s]; bind_qwen_pool(pool, model);
-        idx.pooled = pool && (pool->keys || pool->packed) && idx.blocks <= pool->capacity && a.index_dim == 128U && index_heads == 4U;
+        idx.pooled = pool && (pool->keys || pool->packed) && idx.blocks <= pool->capacity && qsa_shape::index_compiled(index_heads, a.index_dim);
         if (idx.pooled) {
             idx.keys = pool->keys; idx.packed = pool->packed;
             idx.first = std::min(pool->valid, idx.blocks);
@@ -628,14 +628,11 @@ void enqueue_qsa_cohort_part2(const QsaCohortPrepared& prepared, std::span<const
     for (unsigned s = 0; s < sessions; ++s) if (index.session[s].pooled) pools[s]->valid = std::max(pools[s]->valid, index.session[s].blocks);
     hipLaunchKernelGGL(qsa2_select_kernel, dim3(count), dim3(kSelectThreads), 0, stream, select);
     check_hip(hipGetLastError(), "QSA2 cohort selection launch");
-    const auto env_choice = [](const char* name, int fallback) {
-        const char* v = std::getenv(name); const int n = v ? std::atoi(v) : fallback;
-        return n == 0 || n == 2 || n == 3 || n == 4 || n == 6 || n == 12 ? static_cast<unsigned>(n) : static_cast<unsigned>(fallback);
-    };
-    static const unsigned head_group = env_choice("STRIX_QSA_PREFILL_GROUP", 12);
+    static const int head_group_requested = strix::envcfg::integer("STRIX_QSA_PREFILL_GROUP", -1);
     static const unsigned window_slots = [] { const char* v = std::getenv("STRIX_QSA_WINDOW_SLOTS"); const int n = v ? std::atoi(v) : 8;
         return n == 4 || n == 16 ? static_cast<unsigned>(n) : 8U; }();
     const auto per_kv = a.kv_heads && a.attention_heads % a.kv_heads == 0U ? a.attention_heads / a.kv_heads : 0U;
+    const unsigned head_group = qsa_head_group(head_group_requested, per_kv);
     const bool grouped = qsa_window_grouped_requested() && head_group && a.head_dim <= kThreads && per_kv && per_kv % head_group == 0U;
     const auto per_wave = qsa_score_slots_per_wave();
     unsigned score_blocks = 0U;
@@ -663,7 +660,7 @@ void enqueue_qsa_cohort_part2(const QsaCohortPrepared& prepared, std::span<const
                     hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa2_score_group_kernel<G, S, Scatter, Prefetch, Int8>), dim3(score_blocks, sessions),
                         dim3(kThreads), 0, stream, attention, a.attention_heads, a.kv_heads, a.head_dim);
                 };
-                if (scatter && prefetch && a.head_dim == 256U) run.template operator()<true, true>();
+                if (scatter && prefetch && a.head_dim == qsa_shape::kHeadDim) run.template operator()<true, true>();
                 else if (scatter) run.template operator()<true, false>(); else run.template operator()<false, false>();
             };
             const auto by_group = [&]<unsigned G>() {
@@ -672,7 +669,8 @@ void enqueue_qsa_cohort_part2(const QsaCohortPrepared& prepared, std::span<const
             };
             switch (head_group) {
             case 2U: by_group.template operator()<2U>(); break; case 3U: by_group.template operator()<3U>(); break;
-            case 4U: by_group.template operator()<4U>(); break; case 12U: by_group.template operator()<12U>(); break;
+            case 4U: by_group.template operator()<4U>(); break; case 8U: by_group.template operator()<8U>(); break;
+            case 12U: by_group.template operator()<12U>(); break;
             default: by_group.template operator()<6U>(); break;
             }
         } else {

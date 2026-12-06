@@ -509,6 +509,9 @@ struct Options {
     std::vector<std::uint32_t> logprob_token_ids;
     bool teacher_forced_score = false;
     std::string teacher_logits_path;
+    // The turbo preset's model file (--turbo-profile-model, strix/turbo.hpp): applied to model_path at parse time; the
+    // pack id the file's admission must return (--turbo-profile-model-pack), and the note when the file was absent.
+    std::string turbo_profile_model, turbo_profile_model_pack, turbo_profile_model_note;
     // --teacher-logits-rows PATH: ascending row positions (whitespace-separated decimals) the teacher
     // logits file keeps (TMLLOG02); every row is still scored. Quality kits: spread prompt positions.
     std::vector<std::uint64_t> teacher_logits_rows;
@@ -2436,6 +2439,23 @@ inline Options parse_options(
             return parse_options(static_cast<int>(pointers.size()), pointers.data(), defer_qpf2k_defaults, bundle_path, assets, device_class, device_product);
         }
     }
+    // The turbo preset's model file replaces the given model before anything reads it (drafter discovery below hashes
+    // argv[1]); the parse loop sees the option again, finds the file already given and keeps it.
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        const auto key = arg.substr(0, arg.find('='));
+        if (key != strix::profile::turbo::kProfileModelOption) continue;
+        const std::string_view name = arg.size() > key.size() ? arg.substr(key.size() + 1U) :
+            (i + 1 < argc ? std::string_view(argv[i + 1]) : std::string_view{});
+        if (name.empty() || name.starts_with("--")) break;  // the parse loop refuses it
+        const auto resolved = strix::profile::turbo::resolve_profile_model(argv[1], name);
+        if (!resolved.applied) break;
+        std::string path = resolved.path;
+        std::vector<char*> pointers(argv, argv + argc);
+        pointers[1] = path.data();
+        return parse_options(argc, pointers.data(), defer_qpf2k_defaults, std::move(bundle_path), assets, device_class,
+                             device_product);
+    }
     if (argc>=2 && bundle_path.empty()) {
         std::string bundle;
         const char* inherited_yarn=std::getenv("STRIX_QWEN_ROPE_YARN");
@@ -2833,6 +2853,22 @@ inline Options parse_options(
             if (value.empty() || value.starts_with("--")) throw std::invalid_argument("dense trellis pack requires a nonempty path");
             options.dense_trellis_pack_path = value;
             options.product_profile_inputs.cli.emplace_back("dense_trellis_pack", "selected");
+            continue;
+        }
+        if (const auto key = argument.substr(0, equals);
+            key == strix::profile::turbo::kProfileModelOption || key == strix::profile::turbo::kProfileModelPackOption) {
+            const bool file = key == strix::profile::turbo::kProfileModelOption;
+            auto& slot = file ? options.turbo_profile_model : options.turbo_profile_model_pack;
+            if (!slot.empty()) throw std::invalid_argument("duplicate " + std::string(key) + " option");
+            const auto value = equals == std::string_view::npos ?
+                (index + 1 < argc ? std::string_view(argv[++index]) : std::string_view{}) : argument.substr(equals + 1U);
+            if (value.empty() || value.starts_with("--")) throw std::invalid_argument(std::string(key) + " requires a value");
+            slot = value;
+            if (file) {  // every later use of model_path (sidecars, drafter discovery, hashes) sees the preset's file
+                const auto resolved = strix::profile::turbo::resolve_profile_model(options.model_path, value);
+                options.model_path = resolved.path;
+                options.turbo_profile_model_note = resolved.note;
+            }
             continue;
         }
         if (argument == "--teacher-logits-file" || argument.starts_with("--teacher-logits-file=")) {

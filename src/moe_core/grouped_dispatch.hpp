@@ -422,7 +422,28 @@ struct Workspace {
     const grouped_microscaled::DownTail* down_tail{};
     bool* down_tail_done{};
 #endif
+    // Optional window tail of the combine (grouped_rows::CombineWindowTail: tape store, post convolution, history commit
+    // and residual add of a decode window). Where the visit's combine is grouped_rows::combine and admits it, the
+    // combine launch runs the tail and *combine_tail_done is set; otherwise the caller runs its own launches.
+    const grouped_rows::CombineWindowTail* combine_tail{};
+    bool* combine_tail_done{};
 };
+
+struct Bf16Combine;
+
+// The visit's combine launch, with the workspace's window tail where it is bound and admitted.
+template <class Config, class Stream>
+inline auto launch_combine(const grouped_rows::CombineArgs& combine, const Workspace& workspace, Stream stream) {
+#if defined(__HIPCC__) || defined(__CUDACC__)
+    if constexpr (std::is_same_v<typename Config::Combine, Bf16Combine>) {
+        if (workspace.combine_tail && grouped_rows::combine_window_admits(combine, *workspace.combine_tail)) {
+            if (workspace.combine_tail_done) *workspace.combine_tail_done = true;
+            return grouped_rows::combine_window(combine, *workspace.combine_tail, stream);
+        }
+    }
+#endif
+    return Config::Combine::launch(combine, stream);
+}
 
 struct WorkspaceElements {
     std::size_t bf16;
@@ -1167,9 +1188,10 @@ inline typename Backend::Status enqueue_small_m(const DevicePlan& plan, std::spa
     }
     status = Backend::small_m_down(a, stream);
     if (status != Backend::success) return status;
-    return Config::Combine::launch({fp32, Config::hidden, reinterpret_cast<const std::uint32_t*>(arena + l.combine_rows),
+    return launch_combine<Config>(
+                {fp32, Config::hidden, reinterpret_cast<const std::uint32_t*>(arena + l.combine_rows),
                                     reinterpret_cast<const float*>(arena + l.weights), plan.rows, Config::top_k,
-                                    Config::hidden, output.data(), Config::hidden, plan.failure}, stream);
+                                    Config::hidden, output.data(), Config::hidden, plan.failure}, workspace, stream);
 }
 
 template<class Config, class Backend>
@@ -1214,9 +1236,9 @@ inline typename Backend::Status enqueue_visit(
                                             workspace.fp32.data()},
                                            stream);
             if (status != Backend::success) return status;
-            return Config::Combine::launch(
+            return launch_combine<Config>(
                 {workspace.fp32.data(), Config::hidden, plan.combine_rows.data(), plan.assignment_weights.data(),
-                 plan.rows, Config::top_k, Config::hidden, output.data(), Config::hidden, plan.failure}, stream);
+                 plan.rows, Config::top_k, Config::hidden, output.data(), Config::hidden, plan.failure}, workspace, stream);
         }
     }
     if constexpr (requires { Backend::quantize_mxfp8; }) {
@@ -1228,9 +1250,9 @@ inline typename Backend::Status enqueue_visit(
             if (status != Backend::success) return status_at("MXFP8 gate-up projection", status);
             status = Backend::launch_mxfp8_image(mx_down, stream);
             if (status != Backend::success) return status_at("MXFP8 down projection", status);
-            return status_at("expert combine", Config::Combine::launch(
+            return status_at("expert combine", launch_combine<Config>(
                 {workspace.fp32.data(), Config::hidden, plan.combine_rows.data(), plan.assignment_weights.data(),
-                 plan.rows, Config::top_k, Config::hidden, output.data(), Config::hidden, plan.failure}, stream));
+                 plan.rows, Config::top_k, Config::hidden, output.data(), Config::hidden, plan.failure}, workspace, stream));
         }
     }
     if constexpr (requires { &Backend::launch_w4a4; }) {
@@ -1285,9 +1307,9 @@ inline typename Backend::Status enqueue_visit(
             if (!grouped_w4a4::w4a4_down(plan.activations)) {
                 status = project<Config, Backend>(plan.physical_layer, down, stream);
                 if (status != Backend::success) return status_at("BF16 down projection", status);
-                return status_at("expert combine", Config::Combine::launch(
-                    {workspace.fp32.data(), Config::hidden, plan.combine_rows.data(), plan.assignment_weights.data(),
-                     plan.rows, Config::top_k, Config::hidden, output.data(), Config::hidden, plan.failure}, stream));
+                return status_at("expert combine", launch_combine<Config>(
+                {workspace.fp32.data(), Config::hidden, plan.combine_rows.data(), plan.assignment_weights.data(),
+                     plan.rows, Config::top_k, Config::hidden, output.data(), Config::hidden, plan.failure}, workspace, stream));
             }
             const unsigned down_terms = grouped_w4a4::terms_down(plan.activations);
             const auto inner_image =
@@ -1299,9 +1321,9 @@ inline typename Backend::Status enqueue_visit(
             status = Backend::launch_w4a4({down, workspace.bf16.data(), inner_image, nullptr, down_terms, plan.down_tile, {},
                                           plan.block_scaled_decode}, stream);
             if (status != Backend::success) return status_at("NVFP4 down projection", status);
-            return status_at("expert combine", Config::Combine::launch(
+            return status_at("expert combine", launch_combine<Config>(
                 {workspace.fp32.data(), Config::hidden, plan.combine_rows.data(), plan.assignment_weights.data(),
-                 plan.rows, Config::top_k, Config::hidden, output.data(), Config::hidden, plan.failure}, stream));
+                 plan.rows, Config::top_k, Config::hidden, output.data(), Config::hidden, plan.failure}, workspace, stream));
         }
     }
     [[maybe_unused]] bool native_mxfp8 = false;
@@ -1440,7 +1462,7 @@ inline typename Backend::Status enqueue_visit(
     if (grouped_microscaled::folds_router_weight(gate_up.arithmetic))
         return grouped_rows::combine_down<false>(combine, stream);
 #endif
-    return Config::Combine::launch(combine, stream);
+    return launch_combine<Config>(combine, workspace, stream);
 }
 
 }  // namespace detail

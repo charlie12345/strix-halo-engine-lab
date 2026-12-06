@@ -52,6 +52,9 @@ struct Outcome {
 using Env = std::map<std::string, std::string>;
 
 profile::Lookup lookup_of(const Env& env) {
+    // Each case is one process start: the CUDA TURBO program exports its fixed depth band, so drop a value a
+    // previous case exported (an explicit value in `env` is still read through the lookup).
+    unsetenv("STRIX_SERVE_FIXED_DEPTH");
     return [&env](const char* key) -> const char* {
         const auto it = env.find(key);
         return it == env.end() ? nullptr : it->second.c_str();
@@ -219,6 +222,17 @@ int main() {
             check(env == &base_on ? cv == nullptr : cv != nullptr, "CUDA skips the HIP-only register-B member");
             check(want_on ? (v && std::string_view(v) == "1") : (!v || std::string_view(v) != "1"),
                   "preset W6 register-B member follows the tier");
+            // The CUDA TURBO decode program: the W8A8 row band and the fixed depth 512-row band bind only under
+            // TURBO on CUDA; HIP never binds them.
+            const bool cuda_turbo = tier == profile::Name::turbo;
+            const char* w8 = profile::environment(cuda_lookup, "STRIX_INK_TENSOR_W8A8");
+            const char* depth = profile::environment(cuda_lookup, "STRIX_SERVE_FIXED_DEPTH");
+            check(cuda_turbo ? (w8 && std::string_view(w8) == "band") : (!w8 || std::string_view(w8) != "band"),
+                  "CUDA TURBO program binds the W8A8 row band");
+            check(cuda_turbo ? (depth && std::string_view(depth) == "512") : (!depth || std::string_view(depth) != "512"),
+                  "CUDA TURBO program binds the 512-row fixed depth band");
+            const char* hip_w8 = profile::environment(lookup, "STRIX_INK_TENSOR_W8A8");
+            check(!hip_w8 || std::string_view(hip_w8) != "band", "HIP skips the CUDA W8A8 row band member");
         }
     }
     Env base_override = base_on;
@@ -277,7 +291,11 @@ int main() {
                             // Startup: the preset's own K/V choice is never declined by the backend admission.
                             if (!kv) check(!s.kv_declined, "preset K/V admitted at startup " + tag + ": " + s.kv_word);
                             check(s.receipt.find("[serve-preset] wide members:") == 0, "receipt " + tag);
-                            check(s.receipt.find("STRIX_SERVE_FIXED_DEPTH") == std::string::npos &&
+                            const bool program = tier == profile::Name::turbo && backend == "cuda";
+                            check((s.receipt.find("STRIX_SERVE_FIXED_DEPTH=512(bound)") != std::string::npos) ==
+                                          program &&
+                                      (s.receipt.find("STRIX_CUDA_DECODE_LANE_ROWS8=1(bound)") != std::string::npos) ==
+                                          program &&
                                       s.receipt.find("STRIX_SERVE_WIDE_MIXED_GRAPHS=1(bound)") != std::string::npos,
                                   "serve switches bound " + tag);
                             check(s.receipt.find("(absent)") == std::string::npos, "every member present " + tag);

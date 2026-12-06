@@ -182,6 +182,16 @@ __device__ __forceinline__ void cp_async_f32(float* shared, const float* global)
 }
 // Waits for every cp.async this thread issued (pair with a block barrier before other threads read the values).
 __device__ __forceinline__ void cp_async_wait_all() { asm volatile("cp.async.wait_all;\n" ::: "memory"); }
+// 16 bytes global -> shared through L2 only (cg); an invalid source zero-fills the destination and reads nothing.
+__device__ __forceinline__ void cp_async_16(void* shared, const void* global, bool valid) {
+    const auto address = static_cast<unsigned>(__cvta_generic_to_shared(shared));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(address), "l"(global), "r"(valid ? 16 : 0)
+                 : "memory");
+}
+__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
+// Waits until at most Pending of this thread's committed groups are still in flight.
+template <int Pending>
+__device__ __forceinline__ void cp_async_wait_pending() { asm volatile("cp.async.wait_group %0;\n" ::"n"(Pending) : "memory"); }
 
 // 32-lane xor butterfly (offsets 16,8,4,2,1): every lane ends with the same bits.
 __device__ __forceinline__ float warp_sum_xor(float v) {

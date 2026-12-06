@@ -269,6 +269,49 @@ void tiled_w6_chunk_rows() {
     require(shape.chunk_rows(bf16, 3072U, 128U) == 64U, "64-row workspace keeps 64-row launches");
 }
 
+// TURBO row band on the Inkling 2 Mini attention workspace (64 planned rows, widest input the 3072-wide output
+// projection): a band workspace codes the full shared chunk, so a wide verify pass runs one quantiser plus one band
+// launch per projection at every captured width. Launches per round of the qkvr calls (48 visits: 20 local pass-0
+// visits with one 6-projection call, 20 local repeat visits with q4 + k1 + v1 calls, 8 full visits with q4 + k1 + v1
+// calls plus the two BF16 tap projections) plus the one prologue glue per visit: the measured 456 (64 rows) and 3200
+// (512 padded rows, 8 chunks) without the band workspace.
+void band_workspace_chunk_rows() {
+    namespace rp = lp::resident_projection;
+    constexpr auto e4m3 = lp::TensorActivation::e4m3_row;
+    constexpr unsigned planned = lp::kTensorProjectionMaxRows, widest = 3072U, hidden = 2304U;
+    static_assert(lp::tensor_w8a8_workspace_rows(true, planned) == lp::kTensorW8A8MaxRows &&
+                  lp::tensor_w8a8_workspace_rows(false, planned) == planned &&
+                  lp::tensor_w8a8_workspace_rows(false, 1024U) == lp::kTensorW8A8MaxRows);
+    const auto shape_of = [&](bool band) {
+        const auto rows = lp::tensor_w8a8_workspace_rows(band, planned);
+        rp::WorkspaceShape shape;
+        shape.a8_codes = std::size_t{rows} * widest;
+        shape.a8_scales = rows;
+        return shape;
+    };
+    const auto call = [](unsigned rows, unsigned chunk, unsigned projections) {
+        return (rows + chunk - 1U) / chunk * (1U + projections);
+    };
+    const auto per_round = [&](unsigned rows, unsigned chunk) {
+        constexpr unsigned visits = 48U, local_first = 20U, local_repeat = 20U, full = 8U, taps = 2U;
+        return local_first * call(rows, chunk, 6U) +
+               local_repeat * (call(rows, chunk, 4U) + 2U * call(rows, chunk, 1U)) +
+               full * (call(rows, chunk, 4U) + 2U * call(rows, chunk, 1U) + taps) + visits;
+    };
+    const auto narrow = shape_of(false), band = shape_of(true);
+    require(narrow.chunk_rows(e4m3, hidden) == 64U && narrow.chunk_rows(e4m3, widest) == 64U,
+            "planned attention workspace: 64-row W8A8 chunks");
+    require(band.chunk_rows(e4m3, hidden) == lp::kTensorW8A8MaxRows &&
+            band.chunk_rows(e4m3, widest) == lp::kTensorW8A8MaxRows, "band workspace: one chunk up to 512 rows");
+    require(per_round(64U, narrow.chunk_rows(e4m3, hidden)) == 456U &&
+            per_round(512U, narrow.chunk_rows(e4m3, hidden)) == 3200U, "planned workspace reproduces the measured launches");
+    const auto chunk = band.chunk_rows(e4m3, hidden);
+    require(per_round(64U, chunk) == 456U && per_round(256U, chunk) == 456U && per_round(512U, chunk) == 456U,
+            "band workspace: the same launches at every captured width");
+    require(band.bytes() - narrow.bytes() == std::size_t{lp::kTensorW8A8MaxRows - planned} * (widest + sizeof(float)),
+            "band workspace growth: codes and scales of 448 more rows");
+}
+
 void cuda_head_width_bands() {
     using enum lp::CudaRowWeightRoute;
     using enum lp::CudaRowWeightRole;
@@ -498,6 +541,7 @@ int main() try {
     plans_and_resolution();
     tensor_projection_capabilities();
     tiled_w6_chunk_rows();
+    band_workspace_chunk_rows();
     cuda_head_width_bands();
     cuda_attention_projection_phases();
     cuda_head_all_rows_switch();

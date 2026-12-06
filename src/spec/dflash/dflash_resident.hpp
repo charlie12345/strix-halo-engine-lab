@@ -493,7 +493,8 @@ lowprec::w6::Options w6_options(const Target& target, profile::Name tier) {
     bool selector = envcfg::flag("STRIX_DRAFT_SELECTOR_W6", false, EnvFlagMatch::exact);
     if constexpr (requires { target.draft_selector_w6_requested(); })
         selector |= target.draft_selector_w6_requested();
-    return lowprec::w6::resolve(tier, envcfg::flag("STRIX_DRAFT_W6", false, EnvFlagMatch::exact), selector);
+    return lowprec::w6::resolve(tier, envcfg::flag("STRIX_DRAFT_W6", false, EnvFlagMatch::exact), selector,
+        envcfg::flag("STRIX_DRAFT_SELECTOR_W6_TILED", false, EnvFlagMatch::exact));
 #else
     (void)target;
     (void)tier;
@@ -743,7 +744,7 @@ struct BlockSplitQualification {
 //   const std::uint16_t* embed_norm();                BF16 gain of the embedding boundary (nullptr: none)
 //   float embed_eps();
 //   void head(const float* rows, unsigned count, float* logits);  raw head logits [count][vocab_out()]
-//   q6p::Tensor prepare_selector_w6();               optional HIP target-owned, unscaled raw head for the selector.
+//   q6p::Tensor prepare_selector_w6(bool tiled);     optional HIP target-owned, unscaled raw head for the selector.
 //                                                    A supplied image outlives the drafter and its stream work.
 //   unsigned vocab_out();
 //   std::span<const std::uint16_t> committed_taps();  BF16 [position][tap_width], device
@@ -840,10 +841,11 @@ private:
                 w6_head_.base ? lowprec::w6::kSelectorIdentity.data() : "reference");
         if (graph_trace_ || w6_options_.selector)
             std::fprintf(stderr, "strix-dflash-draft-binding/v1 tensor_format=%u legacy_w6=%u "
-                "candidate_head=%s layers=%u block=%u top_k=%u selector_rank=%u\n",
+                "candidate_head=%s layers=%u block=%u top_k=%u selector_rank=%u selector_layout=%s\n",
                 static_cast<unsigned>(draft_tensor_format(target_, tier)), weights_.w6_bound() ? 1U : 0U,
                 w6_head_.base ? lowprec::w6::kSelectorIdentity.data() : "target",
-                c_.layers, c_.block, plan_.top_k, c_.selector_rank);
+                c_.layers, c_.block, plan_.top_k, c_.selector_rank,
+                !w6_head_.base ? "target" : w6_head_.kind == q6p::Kind::q6p32_tiled ? "n16" : "row");
 #endif
     }
 
@@ -2010,11 +2012,12 @@ private:
 
 #if defined(__HIPCC__)
     [[nodiscard]] q6p::Tensor selector_w6() {
-        if constexpr (requires(Target& target) { { target.prepare_selector_w6() } -> std::same_as<q6p::Tensor>; }) {
+        if constexpr (requires(Target& target) { { target.prepare_selector_w6(false) } -> std::same_as<q6p::Tensor>; }) {
             if (w6_options_.selector && lowprec::w6::rows_admitted(max_drafts()) &&
                 lowprec::w6::selector_admitted(c_.selector_rank, c_.softcap, c_.softcap_after_correction) &&
                 vocab_out_ <= c_.vocab && lowprec::w6::storage_bytes(vocab_out_, c_.hidden) != 0U && device_ops::w6::available())
-                return lowprec::w6::output_prefix(target_.prepare_selector_w6(), vocab_out_, c_.hidden);
+                return lowprec::w6::output_prefix(
+                    target_.prepare_selector_w6(w6_options_.tiled_selector), vocab_out_, c_.hidden);
         }
         return {};
     }

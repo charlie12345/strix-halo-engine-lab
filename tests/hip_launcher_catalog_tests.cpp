@@ -19,6 +19,7 @@
 #include "strix/integer_projection_runtime.hpp"
 
 #include <cstdint>
+#include <cstdio>
 #include <iostream>
 #include <map>
 #include <set>
@@ -568,6 +569,36 @@ int main() {
                 "every deferred HC catalog variant requires the lane-chain recipe");
         }
         expect(deferred_variants==1U,"deferred HC never registers a lane-chain-off fallback variant");
+        {   // Descriptor-driven catalog admission. Flash Next registers the same deferred variants (id, compiler
+            // identity, numerics) as before: the printed digest is the before/after receipt. A Qwen4 contract is
+            // declined by the HC component against its own geometry, never by a canonical model equality.
+            std::uint64_t digest=0xcbf29ce484222325ULL;
+            const auto mix=[&](const std::string& text){
+                for(const unsigned char c:text){digest^=c;digest*=0x100000001b3ULL;}
+                digest^=0xffU;digest*=0x100000001b3ULL;};
+            for(const auto& variant:deferred_registry.variants()){
+                mix(variant.id);mix(variant.compiler_identity);mix(variant.numerics.accumulator_precision);}
+            std::printf("catalog-dims flash-next deferred variants %zu digest %016llx\n",
+                deferred_registry.variants().size(),static_cast<unsigned long long>(digest));
+            // Pinned from the fc3fa04233 catalog (same fixture built against the former canonical-equality gate).
+            expect(deferred_registry.variants().size()==12U && digest==0xb3d1e745bc98d70aULL,
+                "Flash Next deferred catalog variants unchanged by descriptor-driven admission");
+            const auto q4=strix::ModelContract::qwen4_35b_a3b();
+            std::string q4_error;
+            try{strix::kernels::KernelRegistry bad;strix::register_complete_hip_kernel_catalog(q4,deferred_request,deferred_config,bad);}
+            catch(const std::invalid_argument& error){q4_error=error.what();}
+            expect(q4_error.find("compiled wide HC geometry")!=std::string::npos,
+                "Qwen4 HC split-K profile is declined by the HC component geometry");
+            auto a8_only=deferred_config;
+            a8_only.numerical_profile=strix::DecodeNumericalProfile::q51_q80_a8_down_v1;
+            a8_only.splitk_hyper_projection=a8_only.splitk_deferred_norm=false;
+            q4_error.clear();
+            try{strix::kernels::KernelRegistry other;strix::register_complete_hip_kernel_catalog(q4,deferred_request,a8_only,other);}
+            catch(const std::invalid_argument& error){q4_error=error.what();}
+            expect(q4_error.find("canonical H/I/E/K")==std::string::npos && q4_error.find("C1 A8 envelope")==std::string::npos &&
+                   q4_error.find("48-layer")==std::string::npos,
+                "Qwen4 routed A8 geometry fits the shared C1 A8 and Q5_1 grouped-down contracts");
+        }
         auto deferred_missing=deferred_config;deferred_missing.lane_chain_hyper_output=false;
         must_reject([&]{strix::kernels::KernelRegistry bad;strix::register_complete_hip_kernel_catalog(model,deferred_request,deferred_missing,bad);},
             "deferred HC catalog rejects missing lane-chain rather than silently changing the numerical recipe");

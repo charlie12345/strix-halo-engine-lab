@@ -261,7 +261,7 @@ void test_timed_pass_prices_idle_follow() {
     }
 }
 
-void test_speculator_two_arms(std::uint32_t cold_reprobe_every = 0U) {
+void test_speculator_two_arms(std::uint32_t cold_reprobe_every = 0U, bool adaptive = false) {
     World w;
     for (std::uint32_t i = 0; i < 32; ++i) w.prompt.push_back(1000U + i);
     for (std::uint32_t i = 0; i < 900; ++i) w.response.push_back(100U + std::uint32_t(mix(i + 7U) % 50000U));
@@ -274,6 +274,8 @@ void test_speculator_two_arms(std::uint32_t cold_reprobe_every = 0U) {
     bc.chain_max_k = 7;
     bc.arbiter.windows.clear();
     for (std::uint32_t r = 1; r <= 8; ++r) bc.arbiter.windows.push_back(r);
+    const auto boundary = w.prompt.size() + split;
+    if (adaptive) bc.adaptive_draft = sp::resolve_adaptive_draft("auto", true, 8, static_cast<std::int64_t>(boundary), {7U, 2U});
     sp::BlockDrafter d0(bc, &c0), d1(bc, &c1);
     for (std::uint32_t r = 1; r <= 8; ++r) {
         d0.seed_verify_ms(r, 50.0 + 10.0 * r);
@@ -285,6 +287,9 @@ void test_speculator_two_arms(std::uint32_t cold_reprobe_every = 0U) {
     sp::ArmSelector sel(cfg);
     sel.add(d0, "bundled");
     sel.add(d1, "block");
+    const std::array offers{sp::ChainArm{.name = "sidecar", .kind = sp::DraftArmKind::sidecar},
+                            sp::ChainArm{.name = "block", .kind = sp::DraftArmKind::block}};
+    sel.bind_context_drafters(bc.adaptive_draft, offers);
     sel.commit(w.prompt);
     std::vector<std::uint32_t> out{w.response[0]};
     sel.commit(std::span<const std::uint32_t>(out.data(), 1));
@@ -298,8 +303,13 @@ void test_speculator_two_arms(std::uint32_t cold_reprobe_every = 0U) {
         p.remaining = n - std::uint32_t(out.size());
         p.max_rows = 8;
         p.context = w.prompt.size() + t.committed;
+        if (adaptive && p.context >= boundary) p.live_lanes = 8U;
         const auto r = spec.step(out, p);
         AS_CHECK(r.emitted > 0, "step emitted nothing");
+        if (adaptive) {
+            AS_CHECK(sel.active() == (p.context < boundary ? 1U : 0U), "select at every committed frontier");
+            AS_CHECK(r.proposed <= (p.live_lanes == 1U ? 7U : 2U), "honor C1/C8 cap in the block plan");
+        }
         ++steps;
     }
     out.resize(n);
@@ -315,6 +325,53 @@ void test_speculator_two_arms(std::uint32_t cold_reprobe_every = 0U) {
     std::printf("speculator: %llu passes, arm passes %llu / %llu, switches %llu, ids equal\n", (unsigned long long)steps,
                 (unsigned long long)sel.stats(0).passes, (unsigned long long)sel.stats(1).passes,
                 (unsigned long long)sel.switches());
+}
+
+// Autodraft binds the model drafters only: below the boundary the block arm stands in for the sidecar arm and from it
+// the sidecar arm for the block arm, while a third arm (prompt copy) keeps the measured probes and wins where it pays.
+void test_adaptive_measured_arms() {
+    constexpr std::uint64_t kBoundary = 900U, kCopyFrom = 300U;
+    sp::BlockConfig bc;
+    bc.clock_ms = [] { return g_clock; };
+    bc.adaptive_draft = sp::resolve_adaptive_draft("auto", true, 8, static_cast<std::int64_t>(kBoundary), {7U});
+    sp::BlockDrafter sidecar(bc), block(bc), copy(bc);
+    sp::ArmSelectorConfig cfg;
+    cfg.clock_ms = [] { return g_clock; };
+    sp::ArmSelector sel(cfg);
+    sel.add(sidecar, "sidecar");
+    sel.add(block, "block");
+    sel.add(copy, "lookup");
+    const std::array offers{sp::ChainArm{.name = "sidecar", .kind = sp::DraftArmKind::sidecar},
+                            sp::ChainArm{.name = "block", .kind = sp::DraftArmKind::block},
+                            sp::ChainArm{.name = "lookup"}};
+    sel.bind_context_drafters(bc.adaptive_draft, offers);
+    std::uint64_t context = 0U, early_sidecar = 0U, late_block = 0U, copy_passes = 0U, copy_late = 0U;
+    std::vector<std::uint32_t> emitted;
+    while (context < 1500U) {
+        const auto arm = sel.begin_pass(context, 8U);
+        if (arm == 0U && context < kBoundary) ++early_sidecar;
+        if (arm == 1U && context >= kBoundary) ++late_block;
+        // model drafters 4 tokens at 50 ms (the sidecar would even be better: 5); the copy arm 1 token before
+        // kCopyFrom and 7 tokens at 30 ms from it (a document the answer copies from)
+        std::uint32_t n = arm == 0U ? 5U : arm == 1U ? 4U : (context < kCopyFrom ? 1U : 7U);
+        const double ms = arm == 2U ? 30.0 : 50.0;
+        if (arm == 2U) {
+            ++copy_passes;
+            if (context >= kCopyFrom) ++copy_late;
+        }
+        emitted.assign(n, 5U);
+        sel.end_pass(arm, emitted, ms);
+        context += n;
+    }
+    AS_CHECK(early_sidecar == 0U, "the sidecar arm ran %llu passes below the boundary", (unsigned long long)early_sidecar);
+    AS_CHECK(late_block == 0U, "the block arm ran %llu passes from the boundary", (unsigned long long)late_block);
+    AS_CHECK(sel.stats(2).probes >= 1U && copy_late > copy_passes / 2U && sel.active() == 2U,
+             "the copy arm did not take over where it pays (probes %llu, passes %llu / late %llu, active %zu)",
+             (unsigned long long)sel.stats(2).probes, (unsigned long long)copy_passes, (unsigned long long)copy_late,
+             sel.active());
+    std::printf("adaptive measured arms: sidecar %llu / block %llu / copy %llu passes, switches %llu\n",
+                (unsigned long long)sel.stats(0).passes, (unsigned long long)sel.stats(1).passes,
+                (unsigned long long)copy_passes, (unsigned long long)sel.switches());
 }
 
 void test_retired_follow() {
@@ -1228,7 +1285,64 @@ void test_steady_position_evidence() {
              "a verified rejection updates only its position past the shallow depth classes");
 }
 
+void test_adaptive_draft() {
+    constexpr std::uint64_t boundary = 96U;
+    constexpr std::uint32_t c1 = 7U, c8 = 2U;
+    const auto resolve = [](std::string_view value, bool fast) {
+        return sp::resolve_adaptive_draft(value, fast, 8, boundary, {c1, c8});
+    };
+    const auto policy = resolve("", true);
+    const auto exact = resolve("auto", false);
+    const auto off = resolve("off", true);
+    sp::DraftAcceptance acceptance;
+    AS_CHECK(policy.enabled() && resolve("auto", true).enabled(), "FAST/TURBO default and explicit auto");
+    AS_CHECK(!exact.enabled() && !off.enabled() && exact.depth(12U, 8U, acceptance) == 12U,
+             "EXACT and off retain incumbent drafts");
+    AS_CHECK(policy.arm(boundary - 1U, true, true) == sp::DraftArmKind::block &&
+             policy.arm(boundary, true, true) == sp::DraftArmKind::sidecar, "frontier selects the drafter");
+    AS_CHECK(policy.arm(boundary, true, false) == sp::DraftArmKind::block &&
+             policy.arm(0U, false, true) == sp::DraftArmKind::sidecar &&
+             policy.arm(0U, false, false) == sp::DraftArmKind::other, "asset fallback in either context");
+    AS_CHECK(policy.depth(64U, 1U, acceptance) == c1 && policy.depth(64U, 8U, acceptance) == c8 &&
+             policy.verify_rows(2U, 1U, acceptance) == 2U && policy.verify_rows(0U, 1U, acceptance) == 0U,
+             "descriptor, concurrency and available window bound depth");
+    const auto gated = sp::resolve_adaptive_draft("auto", true, 5, 16, {20U, 0U});
+    AS_CHECK(gated.depth(64U, 1U, acceptance) == 4U && gated.verify_rows(64U, 8U, acceptance) == 1U,
+             "non-Inkling descriptor and explicit zero occupancy cap");
+    for (unsigned i = 0; i < 32U; ++i) acceptance.observe(7U, 0U);
+    AS_CHECK(policy.depth(64U, 1U, acceptance) == 1U, "rejections lower depth while retaining a probe");
+    const auto before = acceptance.rate();
+    acceptance.observe(0U, 0U);
+    AS_CHECK(acceptance.rate() == before, "target-only rounds create no acceptance evidence");
+    for (unsigned i = 0; i < 32U; ++i) acceptance.observe(1U, 1U);
+    AS_CHECK(policy.depth(64U, 1U, acceptance) == c1, "accepted drafts recover depth");
+    bool invalid = false;
+    try {
+        (void)resolve("typo", true);
+    } catch (const std::invalid_argument&) {
+        invalid = true;
+    }
+    AS_CHECK(invalid, "unknown adaptive mode is rejected");
+
+    sp::ArmSelector selector;
+    bool sidecar_available = true;
+    const auto sidecar = selector.add("sidecar", 0.0, [&](auto, auto) { return sidecar_available; });
+    const auto block = selector.add("block");
+    const std::array offers{sp::ChainArm{.name = "sidecar", .kind = sp::DraftArmKind::sidecar},
+                            sp::ChainArm{.name = "block", .kind = sp::DraftArmKind::block}};
+    selector.bind_context_drafters(policy, offers);
+    AS_CHECK(selector.begin_pass(boundary - 1U) == block, "short context takes block even if sidecar is registered first");
+    selector.end_pass_count(block, 1U, 1.0);
+    for (auto position = boundary; position < boundary + 20U; ++position) {
+        AS_CHECK(selector.begin_pass(position) == sidecar, "long context takes sidecar across dry passes");
+        selector.end_pass_count(sidecar, 1U, 100.0);
+    }
+    sidecar_available = false;
+    AS_CHECK(selector.begin_pass(boundary + 20U) == block, "unavailable preferred arm falls back");
+}
+
 int main() {
+    test_adaptive_draft();
     test_calibrated_arm_selection();
     test_calibrated_padded_depths();
     test_steady_arm_reprobe();
@@ -1251,6 +1365,8 @@ int main() {
     test_context_limit();
     test_speculator_two_arms();
     test_speculator_two_arms(16U);
+    test_speculator_two_arms(0U, true);
+    test_adaptive_measured_arms();
     test_shared_frontier_arms();
     test_verify_preserves_greedy_prefix_and_stop();
     test_qwen_declared_arms();

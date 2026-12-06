@@ -3,6 +3,7 @@
 // projection, the [forget, gain] gate pair, the controller and the final norm that enqueue_low_rank_controller issues as
 // six launches, as two launches with the bits of those launches. Host-side shapes only (no device header):
 // the device bodies are in core/controller_block_rows.hpp.
+
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -13,13 +14,31 @@ namespace strix::core::controller_block {
 inline constexpr unsigned kMaxRows = 16U;
 inline constexpr unsigned kMaxGridRows = 65535U;
 inline constexpr unsigned kThreads = 256U;
-// The gate pair's K: one 16-value chunk per lane of a four-lane group (the chunk order of the wave-sum form).
-inline constexpr unsigned kRank = 64U;
-// The down launch: one latent per wave of a 256-thread block, so kRank / 8 blocks per row.
-inline constexpr unsigned kDownBlocks = kRank / (kThreads / 32U);
 // The gate launch: outputs per block (two steps of eight waves x eight outputs).
 inline constexpr unsigned kGateOutputs = 128U;
+// The gate pair's K is one 16-value chunk per lane of a four-lane group (the chunk order of the wave-sum form).
+inline constexpr unsigned kGateLaneChunk = 16U;
+inline constexpr unsigned kGateGroupLanes = 4U;
 
+// Controller shape (row width, rank) of a model description the device bodies are instantiated for. `regs` is the
+// values per thread of a row; every other shape is declined by row_regs / admits.
+template <std::int64_t Width, std::int64_t Rank>
+struct Shape {
+    static_assert(Width > 0 && Width <= std::int64_t{std::numeric_limits<unsigned>::max()} && Rank > 0 &&
+                  Rank <= std::int64_t{std::numeric_limits<unsigned>::max()});
+    static constexpr unsigned width = static_cast<unsigned>(Width);
+    static constexpr unsigned rank = static_cast<unsigned>(Rank);
+    static constexpr unsigned regs = width / kThreads;
+    static_assert(width % kThreads == 0U && width % kGateOutputs == 0U,
+                  "rows split into whole thread values and gate blocks");
+    static_assert(rank == kGateLaneChunk * kGateGroupLanes, "the gate pair's K is one chunk per lane of a group");
+};
+// The compiled controller shape (width 2304, rank 64). A model binds it from its engine adapter by checking its own
+// descriptor (hidden, rank) against admits_shape (bound today by src/inkling2/inkling2_mini_config.hpp).
+using InstantiatedShape = Shape<2304, 64>;
+inline constexpr unsigned kRank = InstantiatedShape::rank;
+// The down launch: one latent per wave of a 256-thread block, so kRank / 8 blocks per row.
+inline constexpr unsigned kDownBlocks = kRank / (kThreads / 32U);
 // Device form: two launches. (kDownBlocks, rows) blocks each recompute the row's readout and operand norms and produce
 // eight latents; (width / kGateOutputs, rows) blocks each produce kGateOutputs gate sums and their controller values, and
 // the last of a row's gate blocks to finish (device-scope ticket) runs the final norm over the whole row. The weight
@@ -30,7 +49,11 @@ inline constexpr unsigned kGateOutputs = 128U;
 constexpr bool preferred(unsigned rows) noexcept { return rows >= 1U && rows <= kMaxRows; }
 
 // Values per thread of a row (width / kThreads) for the widths the device body instantiates; 0 = not instantiated.
-constexpr unsigned row_regs(unsigned width) noexcept { return width == 2304U ? 9U : 0U; }
+constexpr unsigned row_regs(unsigned width) noexcept {
+    return width == InstantiatedShape::width ? InstantiatedShape::regs : 0U;
+}
+// A described controller (hidden width, rank) is the compiled shape.
+constexpr bool admits_shape(unsigned width, unsigned rank) noexcept { return row_regs(width) != 0U && rank == kRank; }
 
 struct Args {
     const float* raw{};       // [rows][width] residual rows (may be the output rows: read before they are stored)

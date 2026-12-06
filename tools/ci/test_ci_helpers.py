@@ -118,6 +118,29 @@ class Scratch(unittest.TestCase):
         self.assertGreater(len(known), 0)
         self.assertEqual(scratch.known_growth(known, known), [])
 
+    def test_known_rename_line_is_growth_only_against_the_old_base(self):
+        root = pathlib.Path(__file__).resolve().parents[2]
+        sys.path.insert(0, str(root / 'tools'))
+        try:
+            import check_kernel_scratch as scratch
+        finally:
+            sys.path.pop(0)
+        base = scratch.parse_known(['k_old private=16 vgpr_spill=2 sgpr_spill=0'])
+        renamed = scratch.parse_known(['k_new private=16 vgpr_spill=2 sgpr_spill=0 from=k_old'])
+        self.assertEqual(scratch.known_growth(renamed, base), [])
+        # A list that already carries the rename line, compared with itself, shows no growth.
+        self.assertEqual(scratch.known_growth(renamed, renamed), [])
+        # Real growth still fails: a raised value on the committed rename line, a raise during the rename,
+        # a new name, and a rename line whose from= differs from the base's.
+        raised = scratch.parse_known(['k_new private=32 vgpr_spill=2 sgpr_spill=0 from=k_old'])
+        self.assertEqual(len(scratch.known_growth(raised, renamed)), 1)
+        self.assertEqual(len(scratch.known_growth(raised, base)), 1)
+        grown = scratch.parse_known(['k_new private=16 vgpr_spill=2 sgpr_spill=0 from=k_old',
+                                     'k_other private=8 vgpr_spill=0 sgpr_spill=0'])
+        self.assertEqual(len(scratch.known_growth(grown, renamed)), 1)
+        moved = scratch.parse_known(['k_new private=16 vgpr_spill=2 sgpr_spill=0 from=k_gone'])
+        self.assertEqual(len(scratch.known_growth(moved, renamed)), 1)
+
 
 if __name__ == '__main__':
     unittest.main()

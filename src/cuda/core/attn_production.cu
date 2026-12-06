@@ -32,7 +32,9 @@ namespace {
 
 
 constexpr std::uint32_t CH = kAttnChunk;  // 256 positions per chunk
-constexpr int D = 256;
+constexpr int D = static_cast<int>(::strix::attn::head_shapes::kNativeHeadDim);  // the native-path users' width
+static_assert(attn_group_width(::strix::attn::head_shapes::kNativeGroupCapacity) ==
+              ::strix::attn::head_shapes::kNativeGroupCapacity, "the native group capacity is a compiled bucket");
 using cuda::core::attn::detail::PlanPosition;
 
 __device__ __forceinline__ std::uint32_t first_position(const std::uint32_t* position) { return *position; }
@@ -751,8 +753,8 @@ cudaError_t dispatch_split(const AttentionDims& d, const float* q, const Grouped
 }
 
 bool valid_decode_shape(const AttentionDims& d, std::uint32_t rows) {
-    return d.head_dim == 256 && rows > 0 && rows <= kMaxShortRows && d.kv_heads != 0 &&
-           d.heads % d.kv_heads == 0 && d.heads / d.kv_heads <= 8;
+    // Width and group buckets (attn_group_width 4/6/8) of the compiled short-row body: strix/attn/head_shapes.hpp.
+    return rows > 0 && rows <= kMaxShortRows && ::strix::attn::head_shapes::native_admits(d.head_dim, d.heads, d.kv_heads);
 }
 
 }  // namespace

@@ -215,6 +215,8 @@ NATIVE_HEADERS = {
     "include/strix/spec/mtp/hip_mtp_target_window.hpp",  # HIP resident draft handoff event (cx-sw01).
     "src/attn_core/select_mark_radix_hip.hpp",  # HIP radix selection body shared by the MSA kernels.
     "src/moe_core/hip_h32.hpp",  # HIP H32 IQ4_NL expert lane exchange (cx-loom-h32).
+    "src/core/hc_prompt_wmma.hpp",  # HIP launch of the ragged FP32 HC dense WMMA projections (cx-pf-mmglm).
+    "src/core/packed_f16_prefill.hpp",  # HIP launch of the packed FP16 prompt weight staging (cx-pf-ink).
 }
 COMMENT_OR_LITERAL = re.compile(
     r"""(?P<comment>//[^\r\n]*|/\*[\s\S]*?\*/)|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'"""

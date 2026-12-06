@@ -726,7 +726,10 @@ void prefill_hc_fold_host_test(const strix::ModelContract& model) {
             expected_words = words; expected_state = f.state_words; expected_order = order;
         } else {
             expect(total_folds > 0U && words == expected_words && f.state_words == expected_state && order == expected_order,
-                "folded and separate scheduling preserve residuals, head results, seven state payloads, generations and order");
+                (std::string("folded and separate scheduling preserve residuals, head results, seven state payloads, generations and order")
+                + " (folds " + std::to_string(total_folds) + ", words " + std::to_string(words == expected_words) +
+                ", state " + std::to_string(f.state_words == expected_state) + ", order " +
+                std::to_string(order == expected_order) + ")").c_str());
         }
     }
 }

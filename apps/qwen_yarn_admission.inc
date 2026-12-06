@@ -121,6 +121,7 @@ inline constexpr std::array yarn_environment_rules{
     YarnEnvironmentRule{"STRIX_PREFILL_Q8_BF16", YarnEnvironmentClass::nonrotary, ""},
     YarnEnvironmentRule{"STRIX_PREFILL_HC_DOWN_I8", YarnEnvironmentClass::nonrotary, ""},
     YarnEnvironmentRule{"STRIX_PREFILL_HC_INJECT_NORM", YarnEnvironmentClass::nonrotary, ""},
+    YarnEnvironmentRule{"STRIX_PREFILL_TAIL_MASK32", YarnEnvironmentClass::nonrotary, ""},
     // These controls perform no rotation. MOE_DEFAULTED is a two-bit
     // provenance mask (0..3), not a boolean execution feature.
     YarnEnvironmentRule{"STRIX_QPF2K_MOE_DEFAULTED", YarnEnvironmentClass::nonrotary, ""},
@@ -188,6 +189,7 @@ inline constexpr std::array yarn_environment_rules{
     YarnEnvironmentRule{"STRIX_SERIAL_LOGITS_DIGEST", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_PREFILL_LOGITS_DIGEST", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_PLE_ROLLING", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{ple_paged_switch, YarnEnvironmentClass::nonrotary, "0"},
     YarnEnvironmentRule{"STRIX_PLE_ROLLING_STATS", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_PLE_PRESTART_PROMPT", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_PLE_GAP_WITNESS", YarnEnvironmentClass::nonrotary, "0|1"},
@@ -227,6 +229,9 @@ inline constexpr std::array yarn_environment_rules{
     // These source-page scheduling/accounting controls add no rotary work.
     YarnEnvironmentRule{"STRIX_PLE_RECLAIM_STRICT", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_PLE_STAGE_PREFETCH", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_PLE_BF16_ROWS", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_HIP_SHARED_GATE_SERIAL_ORDER", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_MOE_R1_CANONICAL_LANES", YarnEnvironmentClass::nonrotary, "0|1"},
     // OFF switches of code-default exact items (docs/optimizations.json off_switch); "1" is the code default.
     // Each OFF arm is the incumbent launch with the same bits and none adds a rotary site: the union merge
     // orders selections already made (hip_indexed_attention_launcher.hip:5969,6090); SCORE_ROWS64 picks the

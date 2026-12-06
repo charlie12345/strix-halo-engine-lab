@@ -297,11 +297,12 @@ template<unsigned Tune> struct F16Tile {
     static constexpr unsigned Waves=Batch*Columns/2048U,Threads=32U*Waves,Groups=Columns/32U;
     static constexpr unsigned TPC=Threads/Columns,AChunks=Batch*8U/Threads;
 };
-template<strix::core::wmma_panel::WeightClass Weight, strix::core::wmma_panel::Width Width>
+template<strix::core::wmma_panel::WeightClass Weight, strix::core::wmma_panel::Width Width,
+    unsigned Routes = strix::core::wmma_panel::Tile<Weight, Width>::rows>
 struct F16GroupedPanel : strix::core::wmma_panel::Tile<Weight, Width> {
     using Plan = strix::core::wmma_panel::Tile<Weight, Width>;
     static constexpr bool Wide=false,Table=true;
-    static constexpr unsigned Batch=Plan::rows,Columns=Plan::columns,LTune=80U;
+    static constexpr unsigned Batch=Routes,Columns=Plan::columns,LTune=80U;
     static constexpr unsigned Threads=Plan::threads,Groups=Columns/32U,TPC=Threads/Columns;
     static constexpr unsigned AChunks=(Batch*8U+Threads-1U)/Threads;
     static constexpr unsigned RowTiles=Batch*Groups/(16U*Plan::waves);
@@ -311,13 +312,15 @@ struct F16GroupedPanel : strix::core::wmma_panel::Tile<Weight, Width> {
         __device__ uint4* a16(unsigned row,unsigned half) { return reinterpret_cast<uint4*>(a+row*pitch+half); }
         __device__ uint4* b16(unsigned row,unsigned half) { return reinterpret_cast<uint4*>(b+row*pitch+half); }
     };
-    static_assert(sizeof(Stage)+sizeof(F16Rows<Batch>)==Plan::lds_bytes);
+    static_assert(Batch<=Threads && Batch%Plan::rows==0U);
+    static_assert(Batch!=Plan::rows || sizeof(Stage)+sizeof(F16Rows<Batch>)==Plan::lds_bytes);
 };
 // Numeric trait on the existing panel. Q4_K/Q5_K use one scale and bias
 // per K32. For Q6_K the second word is the scale of the second K16.
-template<strix::core::wmma_panel::WeightClass Weight, strix::core::wmma_panel::Width Width>
-struct Bf16CodeGroupedPanel : F16GroupedPanel<Weight, Width> {
-    using Base=F16GroupedPanel<Weight, Width>;
+template<strix::core::wmma_panel::WeightClass Weight, strix::core::wmma_panel::Width Width,
+    unsigned Routes = strix::core::wmma_panel::Tile<Weight, Width>::rows>
+struct Bf16CodeGroupedPanel : F16GroupedPanel<Weight, Width, Routes> {
+    using Base=F16GroupedPanel<Weight, Width, Routes>;
     static constexpr bool code_operand=true;
     struct Stage : Base::Stage {
         static constexpr bool code_k16=Weight==strix::core::wmma_panel::WeightClass::down_q6k;

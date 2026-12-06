@@ -10,8 +10,10 @@
 // 5. The served shared-expert cohort staging layout follows the contract (Flash Next = former literals, Qwen4 own).
 // 6. STRIX_QWEN_CAPABILITY_PROMPT_F16 / --profile turbo: per-family FP16 admission at the contract geometry, its tier rule
 //    and its numerical identity, end to end on the CLI, server and scorer routes.
+// 7. STRIX_PREFILL_TAIL_MASK32: the masked 32-row prompt tail (tail-mask32-v1), TURBO only, same on every entry point.
 #include "../apps/qwen_prompt_organization.hpp"
 #include "strix/decode_numerical_profile.hpp"
+#include "strix/env_arms.hpp"
 #include "strix/known_window_geometry.hpp"
 #include "strix/numeric/bf16_bits.hpp"
 #include "strix/numeric/f16_bits.hpp"
@@ -235,7 +237,44 @@ qwen_lever::Capability full_decode() {
 int main() try {
     const auto fn = ModelContract::qwen38_flash_next();
     const auto q4 = ModelContract::qwen4_35b_a3b();
+    expect(qsa_shape::prefill_eight_heads(q4.attention_heads, q4.kv_heads, q4.head_dim) &&
+        !qsa_shape::prefill_eight_heads(fn.attention_heads, fn.kv_heads, fn.head_dim) &&
+        !qsa_shape::prefill_eight_heads(17U, 2U, q4.head_dim) &&
+        !qsa_shape::prefill_eight_heads(16U, 0U, q4.head_dim), "eight-head QSA geometry admission");
     expect(q4.validate().empty(), "qwen4 contract validates");
+
+    {
+        const auto arms = env_arms::parse(
+            "off:STRIX_MTP_DECODE_POLICY=0+STRIX_MTP_FLASH_POLICY=0;"
+            "on:STRIX_MTP_DECODE_POLICY=1+STRIX_MTP_FLASH_POLICY=0+STRIX_MTP_DECODE_CONFIDENCE=1+STRIX_MTP_DECODE_VOCAB=1");
+        Options cli;
+        cli.mtp.enabled = cli.mtp.draft_chain = cli.mtp.window_prefix = true;
+        cli.profile_device_class = "gfx1151";
+        cli.product_profile_requested = profile::Name::fast;
+        env_arms::apply(arms, arms.arms[0]);
+        resolve_mtp_decode_policies(cli, q4);
+        expect(!cli.mtp.decode_policy.confidence_cut && cli.mtp.decode_policy.proposal_vocabulary_rows == 0U,
+            "per-model draft decode policy is opt-in");
+        env_arms::apply(arms, arms.arms[1]);
+        resolve_mtp_decode_policies(cli, q4);
+        auto server = cli;
+        server.http_serve = true;
+        resolve_mtp_decode_policies(server, q4);
+        expect(cli.mtp.decode_policy.confidence_cut == .8F &&
+            cli.mtp.decode_policy.confidence_cut == server.mtp.decode_policy.confidence_cut &&
+            cli.mtp.decode_policy.proposal_vocabulary_rows == server.mtp.decode_policy.proposal_vocabulary_rows &&
+            cli.mtp.decode_policy.require_width_identity && server.mtp.decode_policy.require_width_identity,
+            "Qwen4 CLI and single-slot HTTP resolve the same candidate draft policy");
+        server.http_batch = 4;
+        resolve_mtp_decode_policies(server, q4);
+        expect(server.mtp.decode_policy.group_by_depth && !server.mtp.decode_policy.confidence_cut,
+            "batched HTTP resolves Qwen4's shared row");
+        cli.product_profile_requested = profile::Name::standard;
+        resolve_mtp_decode_policies(cli, q4);
+        expect(!cli.mtp.decode_policy.require_width_identity && cli.mtp.decode_policy.proposal_vocabulary_rows == 0U,
+            "the generic switch keeps EXACT's incumbent drafter policy");
+        env_arms::restore(arms);
+    }
 
     // 1. Geometry: Flash Next == the planner's former literals.
     {
@@ -305,7 +344,7 @@ int main() try {
             !qwen_lever::prompt_moe_wmma(true, true, Tier::exact) && !qwen_lever::prompt_moe_wmma(true, true, Tier::quality) &&
             !qwen_lever::prompt_moe_wmma(false, true, Tier::fast) && !qwen_lever::prompt_moe_wmma(true, false, Tier::turbo),
             "STRIX_QWEN_PROMPT_MOE_WMMA: FAST/TURBO with the grouped MoE only, never EXACT/quality");
-        expect((strix::kFastPrefillMoeKQuant & strix::kFastPrefillKnown) == 0U,
+        expect((strix::kFastPrefillPromptMoe & strix::kFastPrefillKnown) == 0U,
             "the prompt MoE WMMA component has no --prefill-fast-components spelling");
         // STRIX_QWEN_CAPABILITY_PROMPT_F16: FAST/TURBO explicit opt-in, never EXACT/quality.
         expect(!qwen_lever::parse_prompt_f16_switch(nullptr).has_value() && !qwen_lever::parse_prompt_f16_switch("").has_value() &&
@@ -393,6 +432,9 @@ int main() try {
         expect(id(plain) == strix::numerical_profile_identity(DecodeNumericalProfile::exact_v5) && id(cf) != id(plain) &&
             id(cf) != id(kq) && id(cg) != id(kq) && id(cg) != id(cf),
             "capability FP16 identity distinct per family set, plain and moekquant identities unchanged");
+        NumericalProfilePair pair;
+        pair.fast_components = kFastPrefillMoeKQuantBF16;
+        expect(!numerical_profile_pair_admitted(pair), "BF16 slot dots need the K-quant prompt route");
         // Flash Next-shaped beta/alpha (48 heads) inside a Qwen4 file: GDN rows refused with the reason.
         const auto wrong = prompt_manifest(q4, 48U);
         const auto w = qwen_lever::prompt_capability(q4, wrong, full_decode());
@@ -525,7 +567,8 @@ int main() try {
         const PrefillCapabilities caps{true, true, true};
         for (const std::string_view tier : {"exact", "fast", "turbo"}) {
             for (const bool wmma : {false, true})
-            for (const bool moe_code : {false, true}) {
+            for (const bool moe_code : {false, true})
+            for (const bool eight : {false, true}) {
                 Options prompt;
                 prompt.tokens.resize(1024, 1U);
                 prompt.generate_tokens = 1;
@@ -535,6 +578,7 @@ int main() try {
                 prompt.prompt_grouped_moe_request = true;
                 prompt.prompt_moe_wmma_request = wmma;
                 prompt.prompt_moe_bf16_code_request = moe_code;
+                prompt.prompt_qsa_eight_heads_request = eight;
                 prompt.product_profile_requested = qwen::profile::parse(tier);
                 prompt.product_profile = resolve_request_product_profile(prompt, prompt.tokens.size());
                 Options score = prompt;
@@ -545,6 +589,23 @@ int main() try {
                 const auto scored = resolve_effective_config({score, {}, false}, q4, info, file, "other-content", caps, memory);
                 const auto served = resolve_effective_config({server, {}, false}, q4, info, file, "other-content", caps, memory);
                 const auto cli = resolve_effective_config({prompt, {}, false}, q4, info, file, "other-content", caps, memory);
+                prompt.prompt_moe_wmma_bf16_request = server.prompt_moe_wmma_bf16_request = true;
+                const auto bf16_cli = resolve_effective_config({prompt, {}, false}, q4, info, file, "other-content", caps, memory);
+                const auto bf16_served = resolve_effective_config({server, {}, false}, q4, info, file, "other-content", caps, memory);
+                const auto bf16_pair = numerical_profile_pair(bf16_cli.options);
+                const auto base_pair = numerical_profile_pair(cli.options);
+                const bool compact = wmma && tier != "exact";
+                expect(!cli.options.prompt_moe_wmma_bf16 && bf16_cli.options.prompt_moe_wmma_bf16 == compact &&
+                    bf16_served.options.prompt_moe_wmma_bf16 == compact &&
+                    numerical_profile_pair_admitted(bf16_pair) &&
+                    numerical_profile_pair_identity(bf16_pair) == numerical_profile_pair_identity(numerical_profile_pair(bf16_served.options)) &&
+                    (numerical_profile_pair_identity(bf16_pair) != numerical_profile_pair_identity(base_pair)) == compact,
+                    "BF16 raw dots are opt-in, tier-gated and have a shared CLI/server identity for " + std::string(tier));
+                if (compact) {
+                    prompt.prefill_exact_fp16 = true;
+                    const auto master_off = resolve_effective_config({prompt, {}, false}, q4, info, file, "other-content", caps, memory);
+                    expect(!master_off.options.prompt_moe_wmma_bf16, "exact FP16 master switch disables BF16 raw dots");
+                }
                 expect(scored.admitted && scored.error.empty() && teacher_forced_tiled(scored.options),
                     "teacher scorer admits the capability prompt: " + scored.reason + " " + scored.error);
                 expect(served.options.automatic_prefill && cli.options.automatic_prefill &&
@@ -558,6 +619,9 @@ int main() try {
                     scored.options.prompt_moe_wmma == (wmma && tier != "exact") &&
                     served.options.prompt_moe_wmma == scored.options.prompt_moe_wmma &&
                     cli.options.prompt_moe_wmma == scored.options.prompt_moe_wmma &&
+                    scored.options.prompt_qsa_eight_heads == (eight && tier != "exact") &&
+                    served.options.prompt_qsa_eight_heads == scored.options.prompt_qsa_eight_heads &&
+                    cli.options.prompt_qsa_eight_heads == scored.options.prompt_qsa_eight_heads &&
                     numerical_profile_pair_identity(numerical_profile_pair(scored.options)) ==
                         numerical_profile_pair_identity(numerical_profile_pair(served.options)) &&
                     numerical_profile_pair_identity(numerical_profile_pair(scored.options)) ==
@@ -574,7 +638,9 @@ int main() try {
                 auto master = prompt;
                 master.prefill_exact_fp16 = true;
                 const auto off = resolve_effective_config({master, {}, false}, q4, info, file, "other-content", caps, memory);
-                expect(numerical_profile_pair(off.options) == f16_moe, "master off restores the incumbent MoE operand");
+                auto master_pair = f16_moe;
+                master_pair.fast_components &= ~kFastPrefillQsaEightHeads;
+                expect(numerical_profile_pair(off.options) == master_pair, "master off restores the incumbent MoE operand");
                 score.prompt_grouped_moe_request.reset();
                 const auto incumbent = resolve_effective_config({score, {}, false}, q4, info, file, "other-content", caps, memory);
                 expect(incumbent.admitted &&
@@ -585,6 +651,18 @@ int main() try {
                 const auto forced_off = resolve_effective_config({score, {}, false}, q4, info, file, "other-content", caps, memory);
                 expect(forced_off.admitted && !forced_off.options.known_prefix_expert_union && !forced_off.options.prompt_moe_wmma,
                     "an explicit grouped MoE off switch suppresses the WMMA request");
+                if (eight && tier != "exact") {
+                    auto plain_attend = numerical_profile_pair(cli.options);
+                    plain_attend.fast_components &= ~kFastPrefillQsaEightHeads;
+                    expect((numerical_profile_pair(cli.options).fast_components & kFastPrefillQsaEightHeads) != 0U &&
+                        numerical_profile_pair_identity(plain_attend) !=
+                        numerical_profile_pair_identity(numerical_profile_pair(cli.options)), "eight-head QSA has its own identity");
+                    auto master_eight = prompt;
+                    master_eight.prefill_exact_fp16 = true;
+                    const auto bypass = resolve_effective_config({master_eight, {}, false}, q4, info, file, "other-content", caps, memory);
+                    expect(!bypass.options.prompt_moe_wmma_bf16 && !bypass.options.prompt_qsa_eight_heads,
+                        "master prefill switch suppresses compact slots and eight-head QSA");
+                }
                 score.prompt_capability = false;
                 const auto declined = resolve_effective_config({score, {}, false}, q4, info, file, "other-content", caps, memory);
                 expect(!declined.admitted && declined.error.starts_with("teacher prompt route not admitted:"),
@@ -634,10 +712,12 @@ int main() try {
                 const auto scored = resolve_effective_config({score, {}, false}, q4, info, file, "other-content", caps, memory);
                 const bool bf16_on = tier != "exact" && bf16 && request.value_or(true);
                 const bool on = tier != "exact" && (request.value_or(false) || bf16_on);
-                const bool fold_on = on && fold;
+                const bool hc_family = on || (tier != "exact" && request.value_or(true) && (hc_down_i8 || fold));
+                const bool fold_on = hc_family && fold;
                 const auto what = std::string(tier) + " request " + (request ? (*request ? "1" : "0") : "unset");
                 expect(cli.admitted && cli.options.automatic_prefill, "capability prompt admitted: " + what + " " + cli.reason);
                 expect((cli.options.capability_prompt_f16 & dense) == (on ? dense : 0U) &&
+                    ((cli.options.capability_prompt_f16 & kFastPrefillCapHc) != 0U) == hc_family &&
                     served.options.capability_prompt_f16 == cli.options.capability_prompt_f16 &&
                     scored.options.capability_prompt_f16 == cli.options.capability_prompt_f16,
                     "FP16 families follow the tier rule on every entry point: " + what);
@@ -669,7 +749,7 @@ int main() try {
                     ((pair.fast_components & kFastPrefillCapQ8Bf16) != 0U) == bf16_on &&
                     (numerical_profile_pair_identity(pair) != numerical_profile_pair_identity(f16_pair)) == bf16_on,
                     "Q8 operand admission and cache identity: " + what);
-                const bool hc_on = hc_down_i8 && on;
+                const bool hc_on = hc_down_i8 && hc_family;
                 auto hc_incumbent = pair;
                 hc_incumbent.fast_components &= ~kFastPrefillCapHcDownI8;
                 expect(((pair.fast_components & kFastPrefillCapHcDownI8) != 0U) == hc_on &&
@@ -710,6 +790,48 @@ int main() try {
                     "receipt names the engaged families: " + what + " '" + cli.organization.prompt_capability_receipt + "'");
             }
         }
+        // 7. STRIX_PREFILL_TAIL_MASK32 (tail-mask32-v1): TURBO only, the same on the CLI, server and scorer routes, its
+        // own identity; FAST / EXACT decline by tier, the FP16 master declines it, and without the request nothing moves.
+        for (const std::string_view tier : {"exact", "fast", "turbo"})
+            for (const bool master : {false, true}) {
+                Options prompt;
+                prompt.tokens.resize(1024, 1U);
+                prompt.generate_tokens = 1;
+                prompt.context_tokens = 4096;
+                prompt.context_explicit = true;
+                prompt.prompt_capability = true;
+                prompt.prefill_exact_fp16 = master;
+                prompt.product_profile_requested = qwen::profile::parse(tier);
+                prompt.product_profile = resolve_request_product_profile(prompt, prompt.tokens.size());
+                Options requested = prompt;
+                requested.capability_prompt_tail_mask32_request = true;
+                Options server = requested;
+                server.tokens.clear();
+                server.http_serve = true;
+                Options score = requested;
+                score.teacher_forced_score = score.teacher_prompt_route = true;
+                const auto base = resolve_effective_config({prompt, {}, false}, q4, info, file, "other-content", caps, memory);
+                const auto cli = resolve_effective_config({requested, {}, false}, q4, info, file, "other-content", caps, memory);
+                const auto served = resolve_effective_config({server, {}, false}, q4, info, file, "other-content", caps, memory);
+                const auto scored = resolve_effective_config({score, {}, false}, q4, info, file, "other-content", caps, memory);
+                const bool on = tier == "turbo" && !master && (base.options.capability_prompt_f16 & dense) != 0U;
+                const auto what = std::string(tier) + (master ? " master" : "");
+                expect(((cli.options.capability_prompt_f16 & kFastPrefillCapTailMask32) != 0U) == on &&
+                        served.options.capability_prompt_f16 == cli.options.capability_prompt_f16 &&
+                        scored.options.capability_prompt_f16 == cli.options.capability_prompt_f16,
+                    "masked tail admission is the same on every entry point: " + what);
+                expect((cli.options.capability_prompt_f16 & ~kFastPrefillCapTailMask32) == base.options.capability_prompt_f16 &&
+                        (base.options.capability_prompt_f16 & kFastPrefillCapTailMask32) == 0U,
+                    "the tail request changes only its own bit; unrequested it stays off: " + what);
+                const auto receipt = cli.options.capability_prompt_f16_receipt;
+                expect(receipt.find(on ? "prompt_tail=tail-mask32-v1" : "prompt_tail=declined") != std::string::npos,
+                    "tail receipt: " + what + " '" + receipt + "'");
+                const auto pair = numerical_profile_pair(cli.options);
+                expect(numerical_profile_pair_admitted(pair) &&
+                        (numerical_profile_pair_identity(pair) != numerical_profile_pair_identity(numerical_profile_pair(base.options))) == on &&
+                        numerical_profile_pair_identity(pair) == numerical_profile_pair_identity(numerical_profile_pair(served.options)),
+                    "masked tail cache identity: " + what);
+            }
     }
 
     check_hc_down_i8();

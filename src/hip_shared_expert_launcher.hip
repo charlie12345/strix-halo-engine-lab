@@ -1915,7 +1915,8 @@ KnownSharedR2Views known_shared_r2_views(std::span<const ExecutionDispatchContex
 // each row's shared gate into the outputs.
 template <unsigned Rows>
 void known_shared_engine_projection(bool down, const KnownSharedR2Views& views, hipStream_t stream,
-    const HipSharedExpertLauncherConfig& config, bool allow_any_order = true) {
+    const HipSharedExpertLauncherConfig& config, bool allow_any_order = true,
+    prompt_tail::Policy tail = prompt_tail::Policy::exact_rows) {
     const auto& s = views.shape;
     const auto row = [](KnownSharedSpan span, std::uint64_t stride, unsigned r) { return span.address + r * stride; };
     if (down) {
@@ -1929,9 +1930,14 @@ void known_shared_engine_projection(bool down, const KnownSharedR2Views& views, 
             site.gate[r] = reinterpret_cast<const float*>(workspace) + s.intermediate;
             site.output[r] = reinterpret_cast<std::uint16_t*>(row(views.output, s.output_stride_bytes, r));
         }
-        if constexpr (Rows <= 8U) launch_shared_down_rows(site, config.dense_a8_projections, stream);
-        else q8_rows::launch_prefill(site, config.dense_a8_projections, config.dense_f16_prefill, stream, false, config.dense_g64_prefill,
-            q8_rows::prefill_operand_form(config.prefill_q8_bf16));
+        // An 8-row masked tail (tail-mask32-v1) takes the FP16 WMMA prompt form; other launches of <= 8 rows keep theirs.
+        if constexpr (Rows <= 8U && !prompt_tail::masked_rows(Rows)) launch_shared_down_rows(site, config.dense_a8_projections, stream);
+        else if constexpr (Rows <= 8U) {
+            if (config.dense_f16_prefill && tail == prompt_tail::Policy::masked32)
+                q8_rows::launch_dense_f16_masked_tail(site, stream, false, q8_rows::prefill_operand_form(config.prefill_q8_bf16));
+            else launch_shared_down_rows(site, config.dense_a8_projections, stream);
+        } else q8_rows::launch_prefill_tail(site, config.dense_a8_projections, config.dense_f16_prefill, stream, false, config.dense_g64_prefill,
+            q8_rows::prefill_operand_form(config.prefill_q8_bf16), tail);
     } else {
         SharedGateUpRowsSite<Rows> site{};
         site.segments = q8_rows::segments({{reinterpret_cast<const void*>(views.weights.gate_q8.address), s.intermediate},
@@ -1947,8 +1953,8 @@ void known_shared_engine_projection(bool down, const KnownSharedR2Views& views, 
         // workspace, independent of the router's top-k selection queued just before it.
         static const bool any_order_enabled = strix_any_order_enabled();
         const bool any_order = any_order_enabled && allow_any_order;
-        q8_rows::launch_prefill(site, config.dense_a8_projections, config.dense_f16_prefill, stream, any_order, config.dense_g64_prefill,
-            q8_rows::prefill_operand_form(config.prefill_q8_bf16));
+        q8_rows::launch_prefill_tail(site, config.dense_a8_projections, config.dense_f16_prefill, stream, any_order, config.dense_g64_prefill,
+            q8_rows::prefill_operand_form(config.prefill_q8_bf16), tail);
     }
     check_hip(hipGetLastError(), "known-window shared rows projection launch");
     if (config.prefetch_q8 && config.prefetch_stats)
@@ -2150,6 +2156,9 @@ bool known_shared_prefill_enqueue(std::span<const ExecutionDispatchContext> rows
     }();
     // The capability FP16 family (no dense A8) takes the same 256 (128)-row launches, run by launch_dense_f16.
     const std::uint32_t dense_wide = config.dense_a8_projections || config.capability_prompt_f16 ? dense_env : 0U;
+    // Prompt row ladder and tail policy (strix/prompt_tail_plan.hpp); exact_rows is the incumbent ladder.
+    const prompt_tail::Policy tail_policy = config.prefill_tail_mask32 ? prompt_tail::Policy::masked32 : prompt_tail::Policy::exact_rows;
+    const prompt_tail::Ladder tail_ladder{dense_wide, 64U, config.dense_f16_prefill};
     // STRIX_QPF2K_DENSE=1: the rows of the >= 32-row stripes (launch_dense_f16 when dense_f16_prefill and not g64) in one
     // q8_rows::tiled launch per projection, same bits; the 16/8-row remainder keeps its launches.
     const std::uint64_t tiled_rows = config.dense_f16_prefill && !config.prefill_q8_bf16 && !config.dense_g64_prefill && rows.size() / 32U * 32U >= q8_rows::tiled::min_rows()
@@ -2280,12 +2289,18 @@ bool known_shared_prefill_enqueue(std::span<const ExecutionDispatchContext> rows
             const auto left = rows.size() - r;
             // Detached: the first launch follows a cross-stream wait and keeps its barrier (the rest as before).
             const bool any = !(first_barrier && !down && r == 0U);
-            if (dense_wide >= 256U && left >= 256U) { known_shared_engine_projection<256U>(down, at(r), stream, config, any); r += 256U; }
-            else if (dense_wide >= 128U && left >= 128U) { known_shared_engine_projection<128U>(down, at(r), stream, config, any); r += 128U; }
-            else if (left >= 64U) { known_shared_engine_projection<64U>(down, at(r), stream, config, any); r += 64U; }
-            else if (left >= 32U) { known_shared_engine_projection<32U>(down, at(r), stream, config, any); r += 32U; }
-            else if (left >= 16U) { known_shared_engine_projection<16U>(down, at(r), stream, config, any); r += 16U; }
-            else { known_shared_engine_projection<8U>(down, at(r), stream, config, any); r += 8U; }
+            // The shared plan's ladder (narrow width 64) and tail policy; exact_rows is the incumbent ladder.
+            const auto step = prompt_tail::next(static_cast<std::uint32_t>(r), static_cast<std::uint32_t>(left), tail_ladder, tail_policy);
+            switch (step.valid) {
+            case 256U: known_shared_engine_projection<256U>(down, at(r), stream, config, any, tail_policy); break;
+            case 128U: known_shared_engine_projection<128U>(down, at(r), stream, config, any, tail_policy); break;
+            case 64U: known_shared_engine_projection<64U>(down, at(r), stream, config, any, tail_policy); break;
+            case 32U: known_shared_engine_projection<32U>(down, at(r), stream, config, any, tail_policy); break;
+            case 24U: known_shared_engine_projection<24U>(down, at(r), stream, config, any, tail_policy); break;
+            case 16U: known_shared_engine_projection<16U>(down, at(r), stream, config, any, tail_policy); break;
+            default: known_shared_engine_projection<8U>(down, at(r), stream, config, any, tail_policy); break;
+            }
+            r += step.valid;
         }
     };
     if (paired) {

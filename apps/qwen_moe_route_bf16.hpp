@@ -10,12 +10,13 @@ inline bool moe_route_bf16_profile_owned(const Options& o) {
         (row->status == qwen::profile::Status::set || row->status == qwen::profile::Status::unqualified ||
          row->status == qwen::profile::Status::provisional);
 }
-// BF16 route storage and pruning both need the certified DA16 merge+commit tail.
+// BF16 route storage and pruning both need the certified DA16 merge+commit tail. GSQ owners: BF16 storage only
+// (gsq_storage), written by the GSQ FP16 WMMA down and read by the base ordered merge; pruning stays DA16-only.
 template<class Environment>
 inline std::string_view moe_da16_route_refusal(const Options& o, const Environment& env, bool gsq, bool hip_fp16,
-    bool allow_single_owner = false) {
+    bool allow_single_owner = false, bool gsq_storage = false) {
     if (!hip_fp16) return "HIP FP16 prefill required; CUDA is unsupported";
-    if (gsq) return "GSQ writers are unsupported";
+    if (gsq && !gsq_storage) return "GSQ writers are unsupported";
     const auto pair = numerical_profile_pair(o);
     if (!numerical_profile_fast_prefill(pair.prefill) || !(pair.fast_components & kFastPrefillMoe) ||
         !o.known_prefix_window || !o.known_prefix_full_rows || !o.known_prefix_expert_union ||
@@ -43,6 +44,14 @@ inline std::string_view moe_da16_route_refusal(const Options& o, const Environme
     const auto require = [&](const char* name, std::string_view expected) {
         const auto it = env.find(name); return it == env.end() || std::string_view(it->second) == expected;
     };
+    if (gsq) {
+        const auto it = env.find("STRIX_GSQ_PREFILL_F16");
+        if (it != env.end() && std::string_view(it->second).starts_with('0'))
+            return "GSQ route storage requires the GSQ FP16 WMMA down (STRIX_GSQ_PREFILL_F16=0 keeps the A8 forms)";
+        if (const auto i8 = env.find("STRIX_PREFILL_MOE_ROUTE_I8"); i8 != env.end() && std::string_view(i8->second) == "1")
+            return "GSQ route storage has no I8 plane (DA16 writer only)";
+        return {};
+    }
     if (!require("STRIX_QPF2K_MOE_DA16", "1") || !require("STRIX_QPF2K_MOE_ROUTE", "14") ||
         !require("STRIX_QPF2K_MOE_MC", "1") || !require("STRIX_QPF2K_MOE", "0") ||
         !require("STRIX_QPF2K_MOE_SMALL", "0") || !require("STRIX_INTPREFILL_MOE_TUNE", "82"))
@@ -75,13 +84,14 @@ inline void resolve_moe_route_bf16(Options& o, const Environment& env, bool gsq,
     const auto tier = o.product_profile_requested;
     const bool explicit_fast_tier = tier == qwen::profile::Name::fast || tier == qwen::profile::Name::turbo;
     const bool single_owner = explicit_fast_tier || o.prefill_moe_route_bf16_requested == true;
-    if (const auto refusal = moe_da16_route_refusal(o, env, gsq, hip_fp16, single_owner); !refusal.empty()) {
+    if (const auto refusal = moe_da16_route_refusal(o, env, gsq, hip_fp16, single_owner, true); !refusal.empty()) {
         reason = refusal;
         error = "MoE route BF16 candidate declined: " + reason;
         return;
     }
     o.prefill_moe_route_bf16 = true;
-    reason = "candidate; needs qualification; DA16 certificate 80/82/88 and ordered scalar/vector merge/commit";
+    reason = gsq ? "candidate; needs qualification; GSQ FP16 WMMA down and ordered scalar merge" :
+        "candidate; needs qualification; DA16 certificate 80/82/88 and ordered scalar/vector merge/commit";
 }
 inline void moe_route_bf16_capabilities(serve::Json& out, const Options& o) {
     out.set("prefill_moe_route_bf16", serve::Json(serve::Json::Object{

@@ -94,7 +94,7 @@ void draft(std::uint32_t step, std::uint32_t token) noexcept;
 
 class HipPleKnownWindow {
 public:
-    // prefill: up to known_prefill_max_rows (16384) rows that are always all kept; launch() publishes the last row's
+    // prefill: up to known_prefill_max_rows rows that are always all kept; launch() publishes the last row's
     // history itself and keeps no convolution snapshots (commit() is not used).
     HipPleKnownWindow(const ModelContract& model, HipActivationStorage activation, std::uint32_t max_rows,
         bool prefill = false, const ExecutionRuntimeResources* prime_resources = nullptr);
@@ -138,10 +138,12 @@ void enqueue_ple_bf16_projection_rows(bool rows_form, const std::uint16_t* input
 // output: rows of hidden*hc BF16 at their element strides; conv_state: hidden*hc x history BF16,
 // advanced by all rows; norms and convolution F32, or BF16 when bf16_weights. rows_form selects
 // the prefill rows kernels, otherwise the per-row kernels run row by row. scratch: rows*hc +
-// 2*hidden*hc floats. Bit-exactness fixture only.
+// 2*hidden*hc floats. A non-null history_snapshot is a separate hidden*hc x
+// history BF16 buffer used to test the fused rows-form commit.
 void enqueue_ple_tail(bool rows_form,float* keys,const float* values,const std::uint16_t* input,std::uint32_t input_stride,
     std::uint16_t* output,std::uint32_t output_stride,std::uint16_t* conv_state,const void* norm_key,const void* norm_query,
     const void* norm_conv,const void* conv,bool bf16_weights,std::uint32_t rows,std::uint32_t hidden_size,std::uint32_t hc_count,
-    std::uint32_t kernel_size,std::uint32_t ngram_size,float epsilon,float* scratch,void* stream, bool fuse_value_norm = false);
+    std::uint32_t kernel_size,std::uint32_t ngram_size,float epsilon,float* scratch,void* stream, bool fuse_value_norm = false,
+    std::uint16_t* history_snapshot = nullptr);
 }
 }  // namespace strix

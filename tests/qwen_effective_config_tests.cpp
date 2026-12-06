@@ -2326,8 +2326,27 @@ void yarn_admission_tests(const gguf::FileInfo& info, const ModelManifest& manif
             std::string yarn_error,native_error;
             resolve_moe_route_bf16(yarn,env,route==8U,route!=9U,yarn_error);
             resolve_moe_route_bf16(native,env,route==8U,route!=9U,native_error);
+            if(route==8U) {
+                expect(yarn.prefill_moe_route_bf16 && native.prefill_moe_route_bf16 && yarn_error.empty() && native_error.empty() &&
+                    yarn.prefill_moe_route_bf16_reason.find("GSQ FP16 WMMA down")!=std::string_view::npos,
+                    "GSQ owners admit BF16 route storage on the GSQ FP16 down");
+                continue;
+            }
             expect(!yarn.prefill_moe_route_bf16 && !yarn_error.empty() && yarn_error==native_error,
-                "YaRN unsupported controllers, tails, GSQ and backend keep native decline reasons");
+                "YaRN unsupported controllers, tails and backend keep native decline reasons");
+        }
+        // GSQ: the A8 forms (STRIX_GSQ_PREFILL_F16=0) and the I8 plane have no GSQ writer; pruning stays DA16-only.
+        for (const auto& [name,value] : Environment{{"STRIX_GSQ_PREFILL_F16","0"},{"STRIX_PREFILL_MOE_ROUTE_I8","1"}}) {
+            auto env=off.environment; env[key]="1"; env[name]=value;
+            auto gsq=off.options; std::string error;
+            resolve_moe_route_bf16(gsq,env,true,true,error);
+            expect(!gsq.prefill_moe_route_bf16 && error.find("GSQ route storage")!=std::string::npos,
+                "GSQ route storage declines the A8 forms and the I8 plane");
+        }
+        {
+            auto env=off.environment; env[key]="1";
+            expect(moe_da16_route_refusal(off.options,env,true,true)=="GSQ writers are unsupported",
+                "GSQ owners keep the DA16-only pruning refusal");
         }
     }
     {
@@ -3146,6 +3165,76 @@ void t16k_admission_tests(const RequestedOptions& original, const ModelContract&
         return r;
     };
     const auto estimate = memory.estimate;
+    {
+        const auto costs = parse_prompt_call_costs(R"([
+            {"prompt_rows":32768,"call_rows":16384,"prefill_us":20000},
+            {"prompt_rows":32768,"call_rows":32768,"prefill_us":18000},
+            {"prompt_rows":32768,"call_rows":8192,"prefill_us":19000},
+            {"prompt_rows":32768,"call_rows":4096,"prefill_us":19000},
+            {"prompt_rows":32768,"call_rows":2048,"prefill_us":20000},
+            {"prompt_rows":65536,"call_rows":32768,"prefill_us":16000}
+        ])");
+        expect(strix::prefill::faster_measured_calls(costs, 33280U, 16384U) ==
+            std::vector<std::uint32_t>{32768U, 4096U, 8192U}, "cost ranking uses one prompt shape and breaks ties by rows");
+        expect(strix::prefill::faster_measured_calls(costs, 65536U, 16384U).empty() &&
+            strix::prefill::faster_measured_calls(costs, 32767U, 8192U).empty(),
+            "cost ranking requires a matching incumbent and never borrows a larger prompt");
+        for (const auto invalid : {
+                R"([{"prompt_rows":65536,"call_rows":65536,"prefill_us":100}])",
+                R"([{"prompt_rows":16384,"call_rows":32768,"prefill_us":100}])",
+                R"([{"prompt_rows":32768,"call_rows":32768,"prefill_us":0}])",
+                R"([{"prompt_rows":32768,"call_rows":32768,"prefill_us":100},{"prompt_rows":32768,"call_rows":32768,"prefill_us":101}])"}) {
+            bool rejected = false;
+            try { (void)parse_prompt_call_costs(invalid); }
+            catch (const std::invalid_argument&) { rejected = true; }
+            expect(rejected, "invalid or duplicate measured calls are rejected");
+        }
+        const auto path = std::filesystem::temp_directory_path() / ("strix-prefill-call-costs-" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".json");
+        {
+            std::ofstream file(path);
+            file << R"([{"prompt_rows":32768,"call_rows":16384,"prefill_us":20000},
+                        {"prompt_rows":32768,"call_rows":32768,"prefill_us":18000}])";
+        }
+        auto prompt = original;
+        prompt.environment.erase("STRIX_QPF2K_T16K");
+        prompt.environment["STRIX_QPF2K_CALL_COSTS"] = path.string();
+        prompt.options.tokens.resize(32768U, 1U);
+        prompt.options.generate_tokens = 1U;
+        auto server = prompt;
+        server.options.tokens.clear();
+        server.options.http_serve = server.options.route_owned = true;
+        server.options.context_tokens = 33280U;
+        server.options.context_explicit = server.options.unqualified_context = true;
+        auto measured_memory = memory;
+        measured_memory.estimate = [&](const Options& options) {
+            auto required = estimate(options);
+            if (options.known_prefix_prefill_rows == 32768U) required.workspace = 16U * gib_bytes;
+            return required;
+        };
+        const auto cli = resolve(prompt, measured_memory);
+        const auto http = resolve(server, measured_memory);
+        expect(cli.admitted && cli.options.known_prefix_prefill_rows == 32768U &&
+            cli.reason == "measured-prefill-call-cost", "CLI admits measured T32768");
+        expect(http.options.known_prefix_prefill_rows == 32768U &&
+            http.serve_prefill_notice.find("measured-prefill-call-cost") != std::string::npos &&
+            numerical_profile_pair(http.options).prefill == numerical_profile_pair(cli.options).prefill,
+            "HTTP admits measured T32768 with the same prefill arithmetic");
+        measured_memory.estimate = [&](const Options& options) {
+            auto required = estimate(options);
+            if (options.known_prefix_prefill_rows == 32768U) required.workspace = 128U * gib_bytes;
+            return required;
+        };
+        const auto cli_fallback = resolve(prompt, measured_memory);
+        const auto http_fallback = resolve(server, measured_memory);
+        expect(cli_fallback.options.known_prefix_prefill_rows == 16384U &&
+            cli_fallback.tile_fallback.find("T32768:insufficient-memory") != std::string::npos,
+            "CLI retains T16384 under T32768 memory pressure");
+        expect(http_fallback.options.known_prefix_prefill_rows == 16384U &&
+            http_fallback.serve_prefill_notice.find("T32768:memory") != std::string::npos,
+            "HTTP retains T16384 under T32768 memory pressure");
+        std::filesystem::remove(path);
+    }
     for (const auto count : {32767U,32768U,65535U,65536U,131072U,262143U}) {
         auto request = original;
         request.options.tokens.resize(count,1U); request.options.generate_tokens = 1U;
@@ -4336,6 +4425,26 @@ int main(int argc, char** arguments) {
         return resolve_w7_case(value,model,info,manifest,validated_model_content_identity,capabilities,observation);
     };
     {
+        auto paged = request;
+        paged.environment[ple_paged_switch] = "1";
+        const auto config = resolve(paged, memory);
+        expect(config.options.ple_paged && config.ple_reclaim_credit == 0 &&
+            !config.options.ple_rolling_explicit_opt_in, "paged PLE excludes rolling credit");
+        auto sized = config.options;
+        sized.known_prefix_prefill_rows = 2048U;
+        sized.known_prefix_tail_rows.clear();
+        const auto compact = prefill_native_pools(sized, model).bytes.at("native_ple_staging");
+        sized.ple_paged = false;
+        const auto incumbent = prefill_native_pools(sized, model).bytes.at("native_ple_staging");
+        expect(compact == 2U * 2048U * model.ple_embed_dim * model.bytes_bf16 && compact < incumbent,
+            "paged PLE prices both compact device-visible slots in prefill admission");
+
+        paged.environment["STRIX_PLE_RECLAIMABLE"] = "1";
+        bool rejected = false;
+        try { (void)resolve(paged, memory); } catch (const std::invalid_argument&) { rejected = true; }
+        expect(rejected, "explicit paged and reclaim routes are mutually exclusive");
+    }
+    {
         namespace p = strix::profile;
         namespace q = strix::qwen::profile;
         constexpr auto key = "STRIX_QPF2K_MOE_ROUTE_PRUNE";
@@ -4596,6 +4705,10 @@ int main(int argc, char** arguments) {
             if(route==4U)o.prefill_fast_components=kFastPrefillDense;
             if(route==5U)o.serving_concurrency=2;
             resolve_moe_route_bf16(o,env,route==6U,route!=7U,error);
+            if(route==6U) { // GSQ owner: BF16 storage on the GSQ FP16 down; pruning stays DA16-only
+                expect(o.prefill_moe_route_bf16 && error.empty(),"GSQ owner admits BF16 route storage");
+                continue;
+            }
             expect(!o.prefill_moe_route_bf16 && !error.empty(),"excluded controller/writer/backend declines");
         }
         {

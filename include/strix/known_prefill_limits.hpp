@@ -8,7 +8,7 @@
 namespace strix {
 // Largest T of one tiled known-prompt prefill block (--known-prefix-prefill-rows). Every T-row
 // prefill operator works in row groups or 64-bit row strides; production CSR uses multi-CTA scans.
-inline constexpr std::uint32_t known_prefill_max_rows = 16384;
+inline constexpr std::uint32_t known_prefill_max_rows = 32768;
 // Preserve historical extents when setup reserves a configured maximum T <= 8192.
 inline constexpr std::uint32_t known_prefill_pool_rows(std::uint32_t rows) { return (std::max(8192U, rows) + 511U) / 512U * 512U; }
 inline constexpr std::uint32_t known_prefill_stage_groups(std::uint32_t rows) {

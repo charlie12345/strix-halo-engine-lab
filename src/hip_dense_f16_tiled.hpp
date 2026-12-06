@@ -142,9 +142,9 @@ __device__ __forceinline__ void lds_barrier() { __asm__ volatile("s_waitcnt lgkm
 // Tile shape of project_kernel: BN = 128 (8 waves, 80-byte padded LDS rows) or 256 (16 waves, 64-byte LDS rows whose
 // 16-byte chunks are XOR-permuted by (row / 2) % 4 so the 8 rows one LDS phase serves hit distinct banks; two stages
 // = 64 KiB). Waves are 64 x 64 (16 accumulators) in both.
-template <unsigned BN> struct TileShape {
+template <unsigned BN, unsigned BM = kBM> struct TileShape {
     static constexpr unsigned threads = BN == 256U ? 512U : 256U, waves_n = BN / kWN, pitch = BN == 256U ? 32U : kPitch;
-    static constexpr unsigned stage_halves = (kBM + BN) * pitch;
+    static constexpr unsigned stage_halves = (BM + BN) * pitch;
     static __device__ __forceinline__ unsigned at(unsigned row, unsigned half) {
         if constexpr (BN == 256U) return row * 32U + (((half / 8U) ^ ((row / 2U) % 4U)) * 8U) + half % 8U;
         else return row * kPitch + half;
@@ -217,18 +217,24 @@ __global__ __attribute__((amdgpu_flat_work_group_size(1, TileShape<BN>::threads)
     static_assert(!Lean || BN == 256U);
     constexpr unsigned Probe = ProbeIn == 5U ? 3U : ProbeIn == 4U ? 0U : ProbeIn;
     constexpr bool NoStores = ProbeIn >= 4U;
-    using TS = TileShape<BN>;
+    constexpr bool TileEpilogue = requires { Site::dense_epilogue_rows; };
+    constexpr unsigned BM = [] {
+        if constexpr (TileEpilogue) return Site::dense_epilogue_rows;
+        else return kBM;
+    }();
+    using TS = TileShape<BN, BM>;
     constexpr unsigned Threads = TS::threads, WavesN = TS::waves_n, StageH = TS::stage_halves;
+    constexpr unsigned WM = BM * WavesN / (Threads / 32U), MT = WM / 16U;
     __shared__ __align__(16) _Float16 lds[2U * StageH];
     const unsigned thread = threadIdx.x, lane = thread % 32U;
     const unsigned wave = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<int>(thread / 32U)));
     const unsigned wm = wave / WavesN, wn = wave % WavesN;
     const std::uint32_t width = site.width, outputs = site.outputs;
-    const std::uint32_t tiles_m = (rows + kBM - 1U) / kBM, tiles_n = (outputs + BN - 1U) / BN;
+    const std::uint32_t tiles_m = (rows + BM - 1U) / BM, tiles_n = (outputs + BN - 1U) / BN;
     // Grouped rasterization: consecutive blocks take raster_m row tiles of one output tile, then the next output tile.
     const std::uint32_t pid = blockIdx.x, per_group = raster_m * tiles_n, group = pid / per_group, first_m = group * raster_m;
     const std::uint32_t group_m = min(raster_m, tiles_m - first_m), local = pid - group * per_group;
-    const std::uint32_t m0 = (first_m + local % group_m) * kBM, n0 = (local / group_m) * BN;
+    const std::uint32_t m0 = (first_m + local % group_m) * BM, n0 = (local / group_m) * BN;
     std::uint32_t stages = width / 32U;
     asm volatile("" : "+s"(stages));
 
@@ -236,7 +242,7 @@ __global__ __attribute__((amdgpu_flat_work_group_size(1, TileShape<BN>::threads)
     // kPre / kBf16 one 16-byte load per row (chunk i = row j), kF32 two adjacent 16-byte loads (chunks 2 j, 2 j + 1),
     // so every mode stores one 16-byte LDS word per row and an FP32 overflow group of 8 sits in one thread.
     constexpr bool Inline = AMode != kPre;
-    constexpr unsigned ARows = kBM * 4U / Threads;  // rows staged per thread
+    constexpr unsigned ARows = BM * 4U / Threads;  // rows staged per thread
     constexpr unsigned AChunks = AMode == kF32 ? 2U * ARows : ARows;
     constexpr unsigned ARowStep = Threads / 4U;
     constexpr unsigned AStageBytes = AMode == kF32 ? 128U : 64U;
@@ -302,7 +308,7 @@ __global__ __attribute__((amdgpu_flat_work_group_size(1, TileShape<BN>::threads)
     const auto store = [&]<bool Odd>(unsigned buffer) {
         if constexpr (Probe == 3U) return;
         _Float16* as = lds + buffer * StageH;
-        _Float16* bs = as + kBM * TS::pitch;
+        _Float16* bs = as + BM * TS::pitch;
 #pragma unroll
         for (unsigned i = 0; i < (AMode == kF32 ? AChunks / 2U : AChunks); ++i) {
             const auto pack = [](_Float16 a, _Float16 b) {
@@ -356,14 +362,14 @@ __global__ __attribute__((amdgpu_flat_work_group_size(1, TileShape<BN>::threads)
         *reinterpret_cast<u32x4*>(bs + TS::at(bo, 16U * bh)) = lo;
         *reinterpret_cast<u32x4*>(bs + TS::at(bo, 16U * bh + 8U)) = hi;
     };
-    f8 acc[kMT][kNT];
+    f8 acc[MT][kNT];
 #pragma unroll
-    for (unsigned t = 0; t < kMT; ++t)
+    for (unsigned t = 0; t < MT; ++t)
 #pragma unroll
         for (unsigned u = 0; u < kNT; ++u) acc[t][u] = f8{};
     const auto compute = [&](unsigned buffer) {
         const _Float16* as = lds + buffer * StageH;
-        const _Float16* bs = as + kBM * TS::pitch;
+        const _Float16* bs = as + BM * TS::pitch;
         // Fragment of LDS row `row`, K halves 16 kt .. + 15 (two 16-byte chunks; contiguous in the padded layout).
         const auto frag = [](const _Float16* base, unsigned row, unsigned kt) {
             if constexpr (BN == 256U) {
@@ -385,8 +391,8 @@ __global__ __attribute__((amdgpu_flat_work_group_size(1, TileShape<BN>::threads)
 #pragma unroll
                     for (unsigned v = 0; v < NB; ++v) b[v] = frag(bs, wn * kWN + 16U * (up + v) + lane % 16U, kt);
 #pragma unroll
-                    for (unsigned t = 0; t < kMT; ++t) {
-                        const Frag a = frag(as, wm * kWM + 16U * t + lane % 16U, kt);
+                    for (unsigned t = 0; t < MT; ++t) {
+                        const Frag a = frag(as, wm * WM + 16U * t + lane % 16U, kt);
 #pragma unroll
                         for (unsigned v = 0; v < NB; ++v) {
                             if constexpr (Probe == 2U) acc[t][up + v][0] += __builtin_bit_cast(float, a[0] ^ b[v][1]);
@@ -404,8 +410,8 @@ __global__ __attribute__((amdgpu_flat_work_group_size(1, TileShape<BN>::threads)
 #pragma unroll
             for (unsigned u = 0; u < kNT; ++u) b[u] = frag(bs, wn * kWN + 16U * u + lane % 16U, kt);
 #pragma unroll
-            for (unsigned t = 0; t < kMT; ++t) {
-                const Frag a = frag(as, wm * kWM + 16U * t + lane % 16U, kt);
+            for (unsigned t = 0; t < MT; ++t) {
+                const Frag a = frag(as, wm * WM + 16U * t + lane % 16U, kt);
 #pragma unroll
                 for (unsigned u = 0; u < kNT; ++u) {
                     if constexpr (Probe == 2U) {
@@ -434,6 +440,27 @@ __global__ __attribute__((amdgpu_flat_work_group_size(1, TileShape<BN>::threads)
         compute(1U);
         if (more) store.template operator()<false>(0U);
         lds_barrier();
+    }
+    if constexpr (TileEpilogue) {
+        static_assert(ProbeIn == 0U && BM == Site::dense_epilogue_rows && BM * BN <= 2U * StageH);
+        // The last stage barrier retires every A/B read before the epilogue reuses LDS.
+        auto* image = reinterpret_cast<std::uint16_t*>(lds);
+#pragma unroll
+        for (unsigned t = 0; t < MT; ++t)
+#pragma unroll
+            for (unsigned u = 0; u < kNT; ++u) {
+                const unsigned col = wn * kWN + 16U * u + lane % 16U;
+#pragma unroll
+                for (unsigned e = 0; e < 8U; ++e) {
+                    const unsigned row = wm * WM + 16U * t + 2U * e + lane / 16U;
+                    site.template stage<BN>(image, m0, n0, rows, row, col, acc[t][u][e]);
+                }
+            }
+        if (site.stages_tile(n0)) {
+            lds_barrier();
+            site.template finish<BN, Threads>(image, m0, n0, rows);
+        }
+        return;
     }
     if constexpr (requires { Site::dense_vector_epilogue; } && !NoStores) {
         // Reuse the dead A/B LDS arena. Each wave scatters a 16x64 FP32
@@ -481,7 +508,7 @@ __global__ __attribute__((amdgpu_flat_work_group_size(1, TileShape<BN>::threads)
             }
         return;
     }
-    if constexpr (!requires { Site::glu_pair; }) {  // paired sites store only through store_pair (above)
+    if constexpr (!TileEpilogue && !requires { Site::glu_pair; }) {
 #pragma unroll
     for (unsigned t = 0; t < kMT; ++t)
 #pragma unroll
@@ -879,6 +906,29 @@ void launch(const Site& site, std::uint32_t rows, hipStream_t stream, bool any_o
     }
     if constexpr (sizeof(typename Site::Input) == 4U) launch_projection<Site, kF32, Probe>(site, rows, stream, any_order, form_id, raster_m, nullptr, effective_form);
     else launch_projection<Site, kBf16, Probe>(site, rows, stream, any_order, form_id, raster_m, nullptr, effective_form);
+}
+
+// Block epilogues bind their row span and keep the site's input staging mode.
+template <class Site>
+void launch_tile_epilogue(const Site& site, std::uint32_t rows, hipStream_t stream) {
+    constexpr unsigned BM = Site::dense_epilogue_rows;
+    using Shape = TileShape<kBN, BM>;
+    const auto tiles = ((rows + BM - 1U) / BM) * ((site.outputs + kBN - 1U) / kBN);
+    const unsigned mode = mode_of(site);
+    auto* overflow = dense_f16_overflow_counter();
+    const auto project = [&]<unsigned Mode>(const _Float16* input) {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_kernel<Site, Mode>),
+            dim3(tiles), dim3(Shape::threads), 0, stream, site, input, raster(Mode), overflow);
+    };
+    if constexpr (sizeof(typename Site::Input) == 4U) project.template operator()<kF32>(nullptr);
+    else if (mode == kPre) {
+        const auto padded_rows = (static_cast<std::uint64_t>(rows) + BM - 1U) / BM * BM;
+        auto* input = scratch(stream, padded_rows * scratch_pitch(site.width));
+        const auto groups = static_cast<std::uint64_t>(rows) * (site.width / 8U);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(convert_kernel<Site>),
+            dim3(static_cast<unsigned>((groups + 255U) / 256U)), dim3(256U), 0, stream, site, rows, input, overflow);
+        project.template operator()<kPre>(input);
+    } else project.template operator()<kBf16>(nullptr);
 }
 
 }  // namespace strix::q8_rows::tiled

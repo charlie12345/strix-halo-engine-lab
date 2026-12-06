@@ -132,7 +132,10 @@ __global__ __launch_bounds__(F16Tile<Tune>::Threads) void project_prefill_f16g(c
     }
 }
 // Down of one CSR batch for Columns hidden outputs, K = width (down_prefill_f16x with GSQ weights).
-template<std::uint32_t D,unsigned Tune>
+// RouteBf16 (route BF16 storage, FAST): each raw slot dot is stored once as the shared BF16 slot image
+// (strix::moe_route_bf16_store, the word the DA16 / K-quant writers store) at the same slot/column index; the caller's
+// ordered merge widens it back. Every other instruction of the kernel is unchanged.
+template<std::uint32_t D,unsigned Tune,bool RouteBf16=false>
 __global__ __launch_bounds__(F16Tile<Tune>::Threads) void down_prefill_f16g(const unsigned char* weights,PrefillRows view,unsigned hidden,unsigned width) {
     constexpr bool H32=D==moe_core::h32::gguf_type;
     constexpr auto Storage=H32?gsq_a8::type_iq4_nl:D;
@@ -231,7 +234,14 @@ __global__ __launch_bounds__(F16Tile<Tune>::Threads) void down_prefill_f16g(cons
         const unsigned a=rbase+16U*mi+2U*e+h;
         if(a>=count)continue;
         const float unscale=ldexpf(1.0F,-rows.exponent[a]);
-        float* out=at(view.rawdots,rows.row[a])+rows.slot[a]*hidden+tile*Columns+32U*cg+i;
-        out[0]=acc[mi][0][e]*unscale;out[16]=acc[mi][1][e]*unscale;
+        const std::uint64_t index=static_cast<std::uint64_t>(rows.slot[a])*hidden+tile*Columns+32U*cg+i;
+        if constexpr(RouteBf16) {
+            auto* words=reinterpret_cast<std::uint16_t*>(at(view.rawdots,rows.row[a]));
+            (void)strix::moe_route_bf16_store(words,index,acc[mi][0][e]*unscale);
+            (void)strix::moe_route_bf16_store(words,index+16U,acc[mi][1][e]*unscale);
+        } else {
+            float* out=at(view.rawdots,rows.row[a])+index;
+            out[0]=acc[mi][0][e]*unscale;out[16]=acc[mi][1][e]*unscale;
+        }
     }
 }

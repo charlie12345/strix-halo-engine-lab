@@ -776,6 +776,8 @@ struct Qpf2kInjectNormRows {
     const float* norm;  // FP32 norm weights [streams][hidden] (other types decline the fold)
     std::uint32_t count, hidden_size;
     float epsilon;
+    std::int8_t* down_codes = nullptr;
+    float* down_deltas = nullptr;
 };
 template <typename T> __device__ __forceinline__ T* qpf2k_row(T* base, std::uint64_t stride, std::uint32_t row) {
     return reinterpret_cast<T*>(reinterpret_cast<std::uintptr_t>(base) + static_cast<std::uint64_t>(row) * stride);
@@ -792,7 +794,7 @@ __device__ __forceinline__ std::uint32_t qpf2k_round_bf16(float value) {
 template <unsigned D> __device__ __forceinline__ float qpf2k_from_lane(float value) {
     return __shfl_down(value, D, 32);
 }
-template <bool Combine, bool Recompute, class Geometry>
+template <bool Combine, bool Recompute, class Geometry, bool DownI8 = false>
 __global__ __launch_bounds__(32U * Geometry::streams) void qpf2k_inject_norm_kernel(Qpf2kInjectNormRows a) {
     constexpr unsigned H = Geometry::hidden, C = H / 256U;
     static_assert(H % 256U == 0U && Geometry::streams == kInjectNormStreams);
@@ -885,16 +887,20 @@ __global__ __launch_bounds__(32U * Geometry::streams) void qpf2k_inject_norm_ker
         for (unsigned j = 0; j < 8U; ++j) n[j] = qpf2k_mul(qpf2k_mul(inverse, qpf2k_bf16(w[j / 2U], j % 2U)), nw[j]);
         *reinterpret_cast<float4*>(normalized + 256U * c) = make_float4(n[0], n[1], n[2], n[3]);
         *reinterpret_cast<float4*>(normalized + 256U * c + 4U) = make_float4(n[4], n[5], n[6], n[7]);
+        if constexpr (DownI8) {
+            const auto offset = (std::uint64_t{row} * Geometry::streams + s) * H + 256U * c + 8U * t;
+            store_hc_down_i8_packet(n, a.down_codes + offset, a.down_deltas + offset / 32U, t);
+        }
     }
 }
 
 void qpf2k_launch_inject_norm(const Qpf2kInjectNormRows& a, bool combine,
     const HipHyperMixLauncherConfig& config, hipStream_t stream) {
     const auto launch = [&]<class G>() {
-        const auto form = [&]<bool Recompute>() {
-            if (combine) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qpf2k_inject_norm_kernel<true, Recompute, G>),
+        const auto form = [&]<bool Recompute, bool DownI8 = false>() {
+            if (combine) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qpf2k_inject_norm_kernel<true, Recompute, G, DownI8>),
                 dim3(a.count), dim3(32U * G::streams), 0, stream, a);
-            else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qpf2k_inject_norm_kernel<false, Recompute, G>),
+            else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qpf2k_inject_norm_kernel<false, Recompute, G, DownI8>),
                 dim3(a.count), dim3(32U * G::streams), 0, stream, a);
         };
         if constexpr (std::is_same_v<G, HcwGeometry>) {
@@ -903,7 +909,8 @@ void qpf2k_launch_inject_norm(const Qpf2kInjectNormRows& a, bool combine,
                 return;
             }
         }
-        form.template operator()<false>();
+        if (a.down_codes) form.template operator()<false, true>();
+        else form.template operator()<false>();
     };
     if (!strix::core::hc::with_geometry(HcPromptGeometries{}, config.hidden_size, config.hc_count, config.lowrank, launch))
         throw std::invalid_argument("HC inject norm geometry not compiled");

@@ -98,7 +98,7 @@ Form form_word(const Value& v, const std::string& path) {
     const auto& s = text(v, path);
     const auto form = parse_form(s);
     if (!form) refuse(path + " names an unknown form '" + s +
-                      "' (single, replica, layers, tensor, speculation, hybrid_ep_tp, prefill_decode)");
+                      "' (single, replica, layers, tensor, speculation, hybrid_ep_tp, rotated, grouped, rows, prefill_decode)");
     return *form;
 }
 

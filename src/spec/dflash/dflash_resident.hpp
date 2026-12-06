@@ -493,7 +493,8 @@ lowprec::w6::Options w6_options(const Target& target, profile::Name tier) {
     bool selector = envcfg::flag("STRIX_DRAFT_SELECTOR_W6", false, EnvFlagMatch::exact);
     if constexpr (requires { target.draft_selector_w6_requested(); })
         selector |= target.draft_selector_w6_requested();
-    return lowprec::w6::resolve(tier, envcfg::flag("STRIX_DRAFT_W6", false, EnvFlagMatch::exact), selector);
+    return lowprec::w6::resolve(tier, envcfg::flag("STRIX_DRAFT_W6", false, EnvFlagMatch::exact), selector,
+        envcfg::flag("STRIX_DRAFT_SELECTOR_W6_TILED", false, EnvFlagMatch::exact));
 #else
     (void)target;
     (void)tier;
@@ -525,6 +526,16 @@ lowprec::TensorSchedule draft_tensor_schedule(const Target& target, profile::Nam
     return lowprec::TensorSchedule::incumbent;
 }
 
+// TURBO only, as the target's band: the drafter's 8-bit layer images run rows above kTensorW8A16MaxRows on the shared
+// row-band W8A8 body, so a wide lane pass projects each call as one chunk (not one per kTensorProjectionMaxRows rows).
+// The drafter proposes; target ids do not depend on its arithmetic.
+template <class Target>
+bool draft_w8a8_band(const Target& target, profile::Name tier) {
+    if constexpr (requires { target.draft_w8a8_band(); })
+        return tier == profile::Name::turbo && target.draft_w8a8_band();
+    return false;
+}
+
 // Opt-in on every backend: no measured receipt decides a default yet (drafter only; target ids do not depend on it).
 [[nodiscard]] inline bool context_bf16_requested(profile::Name tier) {
     return (tier == profile::Name::fast || tier == profile::Name::turbo) &&
@@ -539,12 +550,13 @@ private:
         std::vector<std::array<std::unique_ptr<Image>, kLayerLinearNames.size()>> linears;
         std::vector<std::string> replaced;
         tensor_projection::WorkspaceShape scratch;
-        std::size_t bytes{}, split_k4{};
+        std::size_t bytes{}, split_k4{}, band_images{};
+        unsigned chunk_rows = lowprec::kTensorProjectionMaxRows;  // rows of one layer_dense call
     };
 
     static TensorLayers pack_tensor_layers(const Config& config, const weight::TensorLookup& lookup,
         device_ops::gpu::Stream stream, lowprec::TensorWeight format, lowprec::TensorSchedule schedule,
-        bool keep_context_kv) {
+        bool keep_context_kv, bool w8a8_band) {
         if (format == lowprec::TensorWeight::bf16) return {};
         const auto device = tensor_projection::Device::current();
         TensorLayers packed;
@@ -553,6 +565,9 @@ private:
         lowprec::w6::Pack pack(w6 ? envcfg::text("STRIX_TENSOR_W6_DRAFT_PACK") : nullptr);
         // CUDA: q/k/v and gate/up as one CTA-local launch each (bitwise the staged per-linear body).
         const bool local_group = envcfg::flag("STRIX_CUDA_DFLASH_LOCAL_GROUP", false, EnvFlagMatch::exact);
+        // The row band needs 8-bit wide activations on a by-rows image (bind_w8a8_band).
+        const bool band = w8a8_band && (format == lowprec::TensorWeight::int8_row ||
+                                        format == lowprec::TensorWeight::e4m3_row);
         packed.linears.resize(config.layers);
         for (unsigned layer = 0U; layer < config.layers; ++layer) {
             for (std::size_t i = 0U; i < kLayerLinearNames.size(); ++i) {
@@ -566,9 +581,10 @@ private:
                 const auto packed_rows = pack.find(name, *tensor, n, k);
                 const auto role = static_cast<LayerLinear>(i);
                 const bool grouped = local_group && role != LayerLinear::o && role != LayerLinear::down;
-                auto image = TensorLayers::Image::load(format, device, tensor->payload, n, k, stream, false,
+                auto image = TensorLayers::Image::load(format, device, tensor->payload, n, k, stream, band,
                     schedule, packed_rows, false, lowprec::TensorActivationPolicy::by_rows, false, grouped);
                 image->include_workspace(packed.scratch, lowprec::kTensorProjectionMaxRows);
+                if (band && image->bind_w8a8_band(device)) ++packed.band_images;
                 if (schedule == lowprec::TensorSchedule::w6_draft_split_k4 && image->splits() == 4U)
                     ++packed.split_k4;
                 packed.bytes += image->bytes();
@@ -586,6 +602,14 @@ private:
             TensorLayers::Image::include_group_workspace(packed.scratch, lowprec::kTensorProjectionMaxRows, qkv);
             TensorLayers::Image::include_group_workspace(packed.scratch, lowprec::kTensorProjectionMaxRows, gate_up);
 #endif
+        }
+        // Every image bound: the 8-bit codes cover the shared chunk, so one call projects a whole wide lane pass
+        // (one quantiser and one band launch per projection). Any unbound image keeps the 64-row chunk.
+        const auto images = packed.linears.size() * kLayerLinearNames.size();
+        if (band && images != 0U && packed.band_images == images) {
+            for (const auto& layer : packed.linears)
+                for (const auto& image : layer) image->include_band_workspace(packed.scratch);
+            packed.chunk_rows = lowprec::tensor_w8a8_workspace_rows(true, 0U);
         }
         return packed;
     }
@@ -624,9 +648,9 @@ public:
     ResidentWeights(Asset asset, device_ops::gpu::Stream stream, bool layer_w6,
                     lowprec::TensorWeight format = lowprec::TensorWeight::bf16,
                     lowprec::TensorSchedule schedule = lowprec::TensorSchedule::incumbent,
-                    bool keep_context_kv = false)
+                    bool keep_context_kv = false, bool w8a8_band = false)
         : config_(std::move(asset.config)), lookup_(std::move(asset.tensors)),
-          tensor_(pack_tensor_layers(config_, lookup_, stream, format, schedule, keep_context_kv)),
+          tensor_(pack_tensor_layers(config_, lookup_, stream, format, schedule, keep_context_kv, w8a8_band)),
           tensor_workspace_(tensor_.scratch),
 #if defined(__HIPCC__)
           packed_(pack_layers(config_, lookup_, stream, layer_w6 && !tensor_bound(), keep_context_kv)),
@@ -653,8 +677,9 @@ public:
                          format_name, static_cast<unsigned long long>(bytes));
         }
         if (tensor_bound()) {
-            std::fprintf(stderr, "strix-tensor-draft/v1 format %u packed_bytes %zu replaced %zu\n",
-                         static_cast<unsigned>(format), tensor_.bytes, tensor_.replaced.size());
+            std::fprintf(stderr, "strix-tensor-draft/v1 format %u packed_bytes %zu replaced %zu band_images %zu/%zu "
+                         "chunk_rows %u\n", static_cast<unsigned>(format), tensor_.bytes, tensor_.replaced.size(),
+                         tensor_.band_images, tensor_.linears.size() * kLayerLinearNames.size(), tensor_.chunk_rows);
             if (schedule == lowprec::TensorSchedule::w6_draft_split_k4)
                 std::fprintf(stderr, "strix-tensor-draft-schedule/v1 %s split_k4 %zu/%zu workspace_bytes %zu\n",
                              lowprec::kW6DraftSplitK4Identity.data(), tensor_.split_k4,
@@ -670,6 +695,7 @@ public:
     }
 #endif
     [[nodiscard]] bool tensor_bound() const noexcept { return !tensor_.linears.empty(); }
+    [[nodiscard]] unsigned tensor_chunk_rows() const noexcept { return tensor_.chunk_rows; }
     [[nodiscard]] bool bf16_context_kv() const noexcept { return bf16_context_kv_; }
 
     template <class Projection, std::size_t Count>
@@ -743,7 +769,7 @@ struct BlockSplitQualification {
 //   const std::uint16_t* embed_norm();                BF16 gain of the embedding boundary (nullptr: none)
 //   float embed_eps();
 //   void head(const float* rows, unsigned count, float* logits);  raw head logits [count][vocab_out()]
-//   q6p::Tensor prepare_selector_w6();               optional HIP target-owned, unscaled raw head for the selector.
+//   q6p::Tensor prepare_selector_w6(bool tiled);     optional HIP target-owned, unscaled raw head for the selector.
 //                                                    A supplied image outlives the drafter and its stream work.
 //   unsigned vocab_out();
 //   std::span<const std::uint16_t> committed_taps();  BF16 [position][tap_width], device
@@ -789,7 +815,8 @@ private:
                 envcfg::flag("STRIX_DFLASH_ROW_WINDOW", false, EnvFlagMatch::exact)),
           w6_options_(device_ops::w6_options(target_, tier)),
           weights_(std::move(asset), stream_, w6_options_.layers, draft_tensor_format(target_, tier),
-                   draft_tensor_schedule(target_, tier), context_bf16_requested(tier)), c_(weights_.config()),
+                   draft_tensor_schedule(target_, tier), context_bf16_requested(tier), draft_w8a8_band(target_, tier)),
+          c_(weights_.config()),
 #if defined(__HIPCC__)
           w6_head_(selector_w6()), w6_activations_(w6_scratch_elements()),
 #endif
@@ -840,10 +867,11 @@ private:
                 w6_head_.base ? lowprec::w6::kSelectorIdentity.data() : "reference");
         if (graph_trace_ || w6_options_.selector)
             std::fprintf(stderr, "strix-dflash-draft-binding/v1 tensor_format=%u legacy_w6=%u "
-                "candidate_head=%s layers=%u block=%u top_k=%u selector_rank=%u\n",
+                "candidate_head=%s layers=%u block=%u top_k=%u selector_rank=%u selector_layout=%s\n",
                 static_cast<unsigned>(draft_tensor_format(target_, tier)), weights_.w6_bound() ? 1U : 0U,
                 w6_head_.base ? lowprec::w6::kSelectorIdentity.data() : "target",
-                c_.layers, c_.block, plan_.top_k, c_.selector_rank);
+                c_.layers, c_.block, plan_.top_k, c_.selector_rank,
+                !w6_head_.base ? "target" : w6_head_.kind == q6p::Kind::q6p32_tiled ? "n16" : "row");
 #endif
     }
 
@@ -2010,11 +2038,12 @@ private:
 
 #if defined(__HIPCC__)
     [[nodiscard]] q6p::Tensor selector_w6() {
-        if constexpr (requires(Target& target) { { target.prepare_selector_w6() } -> std::same_as<q6p::Tensor>; }) {
+        if constexpr (requires(Target& target) { { target.prepare_selector_w6(false) } -> std::same_as<q6p::Tensor>; }) {
             if (w6_options_.selector && lowprec::w6::rows_admitted(max_drafts()) &&
                 lowprec::w6::selector_admitted(c_.selector_rank, c_.softcap, c_.softcap_after_correction) &&
                 vocab_out_ <= c_.vocab && lowprec::w6::storage_bytes(vocab_out_, c_.hidden) != 0U && device_ops::w6::available())
-                return lowprec::w6::output_prefix(target_.prepare_selector_w6(), vocab_out_, c_.hidden);
+                return lowprec::w6::output_prefix(
+                    target_.prepare_selector_w6(w6_options_.tiled_selector), vocab_out_, c_.hidden);
         }
         return {};
     }
@@ -2053,7 +2082,7 @@ private:
         if (weights_.tensor_bound()) {
             auto slice = projections;
             for (unsigned first = 0U; first < rows;) {
-                const auto take = std::min(rows - first, lowprec::kTensorProjectionMaxRows);
+                const auto take = std::min(rows - first, weights_.tensor_chunk_rows());
                 for (std::size_t i = 0U; i < Count; ++i)
                     slice[i].output = projections[i].output + std::size_t{first} * projections[i].outputs;
                 weights_.tensor_project(layer, width, input + std::size_t{first} * width, take, slice, stream_);

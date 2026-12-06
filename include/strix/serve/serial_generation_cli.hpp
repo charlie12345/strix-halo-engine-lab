@@ -192,6 +192,7 @@ struct SerialGenerationFamily {
     // The model TOML's [drafter.policy] probe_drafts row (spec::ArmSelectorConfig::probe_drafts): a probe episode of the
     // several-drafter selector measures the probed arm drafting. Default: the recorded policy.
     bool speculation_probe_drafts = false;
+    spec::AdaptiveDraftPolicy adaptive_draft{};
     // SCL defaults declared by the model (strix/quality/scl.hpp; off unless --scl / STRIX_SCL turns it on) and whether
     // this engine binds the SCL epilogue. An unbound engine reports the request as declined and decodes as with off.
     quality::scl::Params scl_defaults{};

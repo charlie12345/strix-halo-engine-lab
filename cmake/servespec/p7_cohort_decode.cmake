@@ -63,11 +63,19 @@ strix_servespec_host_test(NAME strix-cohort-lane-hooks-tests
 strix_servespec_host_test(NAME strix-cohort-forward-prompts-tests
     SOURCES tests/cohort_forward_prompts_tests.cpp
     LIBS strix_serve)
+if(TARGET strix_backend_cpu)
+    strix_servespec_host_test(NAME strix-mixed-forward-reference-tests
+        SOURCES tests/mixed_forward_reference_tests.cpp
+        LIBS strix_serve strix_backend_cpu)
+endif()
 # Lone-lane speculation (CohortConfig::lane_speculation) over a fake engine, a fake model drafter and a virtual clock:
 # the lane's decisions and ids == the command line's block continuation; hand-over at step boundaries, ids == solo.
 strix_servespec_host_test(NAME strix-cohort-lane-speculation-tests
     SOURCES tests/cohort_lane_speculation_tests.cpp
     LIBS strix_serve)
+if(TARGET strix-cohort-lane-speculation-tests)
+    add_test(NAME strix-adaptive-draft-cohort-tests COMMAND strix-cohort-lane-speculation-tests --adaptive-draft)
+endif()
 # Composed full-depth speculative round switch (STRIX_SERVE_FIXED_ROUND): resolution, receipt, implied defaults.
 strix_servespec_host_test(NAME strix-fixed-spec-round-tests
     SOURCES tests/serve/fixed_spec_round_tests.cpp

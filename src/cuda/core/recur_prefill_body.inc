@@ -7,9 +7,14 @@ constexpr unsigned kFull = 0xffffffffU;
 using strix::cuda_core::gdn_lanes::RecShape;
 using strix::cuda_core::gdn_lanes::RecStage;
 using strix::cuda_core::gdn_lanes::recurrence_body;
-static_assert(strix::cuda_core::gdn_lanes::kHeadDim == kHeadDim && strix::cuda_core::gdn_lanes::kKeyHeads == kKeyHeads &&
-              strix::cuda_core::gdn_lanes::kValueHeads == kValueHeads && strix::cuda_core::gdn_lanes::kKeyWidth == kKeyWidth,
-              "the shared lanes recurrence is compiled for the Qwen GDN geometry");
+// The lanes default is the descriptor shape of this build (gdn_lanes::kDefaultShape); the binding's geometry must be it.
+static_assert(strix::cuda_core::gdn_lanes::kDefaultShape.hidden == kHidden &&
+              strix::cuda_core::gdn_lanes::kDefaultShape.key_heads == kKeyHeads &&
+              strix::cuda_core::gdn_lanes::kDefaultShape.value_heads == kValueHeads &&
+              strix::cuda_core::gdn_lanes::kDefaultShape.head_dim == kHeadDim &&
+              strix::cuda_core::gdn_lanes::kDefaultShape.taps == kConvKernel &&
+              strix::cuda_core::gdn_lanes::kKeyWidth == kKeyWidth,
+              "the shared lanes recurrence is compiled for this build's GDN descriptor shape");
 
 __device__ __forceinline__ float bf16_to_float(std::uint16_t b) { return __uint_as_float(static_cast<std::uint32_t>(b) << 16); }
 // hip_gdn_launcher.hip:307-317 (no NaN special case)

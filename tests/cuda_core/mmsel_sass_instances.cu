@@ -5,7 +5,7 @@
 
 namespace strix::cuda::core::detail {
 
-template __global__ void route_softmax_kernel<moe::RouteMath::gfx1151_v1>(
+template __global__ void route_softmax_kernel<moe::RouteMath::gfx1151_v1, moe::kGfx1151RouteExperts>(
     const float*, unsigned, bool, std::uint32_t*, float*, moe::RouteStatus*, numeric::gfx1151::Tables);
 
 template __global__ void route_sigmoid_projection_kernel<6144U, 128U, RouteStridedFmaXor32, moe::RouteCodyWaiteExpV1, 1U>(

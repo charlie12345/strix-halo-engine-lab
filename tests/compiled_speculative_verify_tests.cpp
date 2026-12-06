@@ -8,6 +8,7 @@
 #include "strix/arithmetic_lineage.hpp"
 #include "strix/shared_expert_prefetch.hpp"
 #include "strix/dispatch_resources.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/runtime_launchers.hpp"
 #include "strix/speculative_verify_runtime.hpp"
 #include "strix/known_prefix_prefill.hpp"
@@ -143,8 +144,9 @@ bool hyper_op(strix::SerialOp op) {
 unsigned routed_fixture_profile = 0U;
 KnownFixture make_known_fixture(const strix::ModelContract& model, std::uint32_t gate_type = 8U,
     bool routed_union = false, bool hyper = false, bool qsa = false, std::uint32_t indexer_type = 8U,
-    std::uint32_t head_type = 0xffffffffU) {
+    std::uint32_t head_type = 0xffffffffU, bool exact_grouped = false) {
     KnownFixture fixture;
+    const auto geometry = strix::KnownWindowGeometry::of(model);
     fixture.serial.execution = strix::build_serial_decode_execution_plan(model);
     fixture.serial.io = strix::build_serial_execution_io_plan(fixture.serial.execution);
     strix::ExecutionBufferRequest buffers;
@@ -186,19 +188,21 @@ KnownFixture make_known_fixture(const strix::ModelContract& model, std::uint32_t
             std::uint64_t elements = 1;
             for (const auto extent : value.dimensions) elements *= extent;
             value.byte_size = type == 8 ? elements / 32U * 34U :
-                type==12U ? elements/256U*144U : type==13U ? elements/256U*176U : type==7U ? elements/32U*24U : type==30U ? elements * 2U : elements * 4U;
+                type==12U ? elements/256U*144U : type==13U ? elements/256U*176U : type==14U ? elements/256U*210U :
+                type==7U ? elements/32U*24U : type==30U ? elements * 2U : elements * 4U;
             offset += (value.byte_size + 255U) / 256U * 256U;
             tensors.tensor_indices.push_back(static_cast<std::uint32_t>(fixture.manifest.tensors.size()));
             fixture.manifest.tensors.push_back(std::move(value));
         };
         if (step.op == strix::SerialOp::shared_expert) {
-            binding.kernel_id = "hip.shared_expert.bf16.h2560.m640.r1.c1";
-            tensor("ffn_gate_shexp.weight", {2560,640}, 8);
-            tensor("ffn_up_shexp.weight", {2560,640}, 8);
-            tensor("ffn_down_shexp.weight", {640,2560}, 8);
-            tensor("ffn_gate_inp_shexp.weight", {2560}, 0);
+            binding.kernel_id = geometry.shared_base();
+            tensor("ffn_gate_shexp.weight", {geometry.hidden,geometry.shared_intermediate}, 8);
+            tensor("ffn_up_shexp.weight", {geometry.hidden,geometry.shared_intermediate}, 8);
+            tensor("ffn_down_shexp.weight", {geometry.shared_intermediate,geometry.hidden}, 8);
+            tensor("ffn_gate_inp_shexp.weight", {geometry.hidden}, 0);
         } else if(step.op==strix::SerialOp::moe_experts && routed_union) {
-            binding.kernel_id=routed_fixture_profile==2U ?
+            binding.kernel_id=exact_grouped ? geometry.moe_experts_base() + ".deferred-status-v1" :
+                routed_fixture_profile==2U ?
                 "hip.moe_experts.bf16.h2560.m640.e512.k10.r1.c1.batched-slot-activation-v1.deferred-status-v1"
                 ".q5k-a8g32-gateup-v1.q51-a8g32-down-v1.q80-a8g32-down-v1.mixed-a8-down-v1.q4k-a8g32-gateup-v2" :
                 "hip.moe_experts.bf16.h2560.m640.e512.k10.r1.c1.deferred-status-v1"
@@ -207,9 +211,10 @@ KnownFixture make_known_fixture(const strix::ModelContract& model, std::uint32_t
             const bool census=routed_fixture_profile!=0U;
             const bool q80=census && (layer==2U || layer==4U || layer==30U || layer==46U || layer==47U);
             const std::uint32_t gate=census && layer==2U ? 13U : 12U;
-            tensor("ffn_gate_exps.weight",{2560,640,512},gate);
-            tensor("ffn_up_exps.weight",{2560,640,512},gate);
-            tensor("ffn_down_exps.weight",{640,2560,512},q80 ? 8U : 7U);
+            tensor("ffn_gate_exps.weight",{geometry.hidden,geometry.moe_intermediate,geometry.experts},gate);
+            tensor("ffn_up_exps.weight",{geometry.hidden,geometry.moe_intermediate,geometry.experts},gate);
+            tensor("ffn_down_exps.weight",{geometry.moe_intermediate,geometry.hidden,geometry.experts},
+                exact_grouped ? 14U : q80 ? 8U : 7U);
         } else if (step.op == strix::SerialOp::gated_delta_net) {
             strix::HipGdnLauncherConfig gdn;
             gdn.model = model;
@@ -622,16 +627,17 @@ void known_prefix_prefill_tests(const strix::ModelContract& model) {
         const auto prefill=strix::compile_known_prefix_prefill(model,f.source.serial,f.source.manifest,f.source.access,request);
         strix::validate_compiled_known_prefix_prefill(prefill,f.source.serial);
         if(!mixed && rows==16U && policy==P::all_rows && !partial && !early) {
-            // All-Q8 GDN: the owner's wide-entry promise selects the all-Q8 rows8 entry for every GDN step;
-            // without it the R2 pair tiles stay.
+            // All-Q8 GDN requires both the wide-entry promise and the explicit opt-in.
             auto wide=request;wide.r2_gdn_f32_gates=true;
             const auto q8=strix::compile_known_prefix_prefill(model,f.source.serial,f.source.manifest,f.source.access,wide);
             strix::validate_compiled_known_prefix_prefill(q8,f.source.serial);
             strix::validate_known_prefix_window_formats(q8.tile8,f.source.serial,f.source.manifest,f.source.access);
             const auto count=[](const auto& plan,V v){return std::count(plan.tile8.r2_variant.begin(),plan.tile8.r2_variant.end(),v);};
-            expect(count(prefill,V::gdn_q8_virtual256_r2_v1)>0 && count(prefill,V::gdn_q8_rows8_q8_gates_r1_v1)==0 &&
-                count(q8,V::gdn_q8_rows8_q8_gates_r1_v1)==count(prefill,V::gdn_q8_virtual256_r2_v1) &&
-                count(q8,V::gdn_q8_virtual256_r2_v1)==0,"all-Q8 GDN prefill selects the rows8 Q8-gates entry only on the wide promise");
+            const auto paired=count(prefill,V::gdn_q8_virtual256_r2_v1);
+            expect(paired>0 && count(prefill,V::gdn_q8_rows8_q8_gates_r1_v1)==0,"all-Q8 GDN keeps pairs without the wide promise");
+            const bool enabled=strix::envcfg::flag("STRIX_PREFILL_GDN_Q8_ROWS",false);
+            expect(count(q8,V::gdn_q8_rows8_q8_gates_r1_v1)==(enabled ? paired : 0) &&
+                count(q8,V::gdn_q8_virtual256_r2_v1)==(enabled ? 0 : paired),"all-Q8 GDN prefill selects the rows8 Q8-gates entry only on opt-in");
         }
         std::vector<std::uint32_t> tokens(rows);for(std::uint32_t r=0;r<rows;++r) tokens[r]=7U+r*3U;
         std::vector<std::uint64_t> expected_heads;
@@ -1609,6 +1615,42 @@ void known_window_trellis_profile_tests(const strix::ModelContract& model) {
     }
 }
 
+void grouped_moe_prefill_budget_tests() {
+    const auto model = strix::ModelContract::qwen4_35b_a3b();
+    const auto fixture = make_known_fixture(model, 0U, true, false, false, 8U, 0xffffffffU, true);
+    strix::KnownPrefillRequest request;
+    request.logical_rows = 48U;
+    request.r2_shared_expert = true;
+    request.routed_expert_union = true;
+    request.workspace_budget_bytes = 1ULL << 30U;
+    request.host_metadata_payload_budget_bytes = 1ULL << 30U;
+    const auto compile = [&] {
+        return strix::compile_known_prefix_prefill(model, fixture.serial, fixture.manifest, fixture.access, request);
+    };
+    const auto incumbent = compile();
+    expect(incumbent.tile8.routed_expert_union_steps == 0U && incumbent.exact_grouped_moe.bytes == 0U,
+        "Qwen4 UD defaults to its serial MoE row loop");
+    request.exact_grouped_moe = true;
+    const auto full = compile();
+    strix::validate_compiled_known_prefix_prefill(full, fixture.serial);
+    expect(full.tile8.routed_expert_union_steps == model.hidden_layers && full.exact_grouped_moe.chunk_rows == 48U &&
+        full.arena.physical.total_bytes == incumbent.arena.physical.total_bytes + full.exact_grouped_moe.bytes,
+        "Qwen4 UD exact grouped prefill includes the scratch in the physical arena");
+    request.workspace_budget_bytes = incumbent.arena.physical.total_bytes + 3092U + 98336U * 38U - 1U;
+    const auto fitted = compile();
+    strix::validate_compiled_known_prefix_prefill(fitted, fixture.serial);
+    expect(fitted.exact_grouped_moe.chunk_rows == 37U &&
+        fitted.arena.physical.total_bytes <= request.workspace_budget_bytes &&
+        fitted.prefill_kernel_plan_identity == full.prefill_kernel_plan_identity &&
+        fitted.prefill_execution_identity != full.prefill_execution_identity,
+        "budget trims scratch chunks and changes only the physical identity of the grouped plan");
+    request.workspace_budget_bytes = incumbent.arena.physical.total_bytes;
+    bool rejected = false;
+    try { (void)compile(); }
+    catch (const strix::KnownPrefillBudgetExceeded&) { rejected = true; }
+    expect(rejected, "grouped prefill rejects a budget with no space for one grouped row");
+}
+
 // Issue 758: the six reported HTTP-serve rows on the Qwen3.8-Flash contract. Context is not an input of the
 // tiled-prefill workspace (the request carries T and the budget only), so rows differ by T and budget.
 // HTTP serving compiles with exact_memory=false: no QSA score ring, no terminal logits stripe, uniform
@@ -1675,17 +1717,22 @@ void known_window_qsa_tests(const strix::ModelContract& model) {
         const auto fp32_images=strix::compile_known_prefix_prefill(model,fixture.serial,fixture.manifest,fixture.access,request);
         request.compact_stage_images=true;
         expect(plan.compact_qsa_output_savings==(strix::compact_stage_images_enabled()?12288U:0U),"compact output follows its startup switch");
+        expect(plan.compact_qsa_input_savings==(strix::compact_qsa_inputs_enabled()?26624U:0U),
+            "compact inputs follow their explicit startup switch");
+        const auto savings = plan.compact_qsa_output_savings + plan.compact_qsa_input_savings;
         expect(plan.prefill_kernel_plan_identity==fp32_images.prefill_kernel_plan_identity,
             "compact storage does not change numerical identity");
-        expect((plan.prefill_execution_identity!=fp32_images.prefill_execution_identity)==(plan.compact_qsa_output_savings!=0U),
+        expect((plan.prefill_execution_identity!=fp32_images.prefill_execution_identity)==(savings!=0U),
             "only the physical execution identity changes with compact storage");
         const auto qsa_extent=[](const auto& p) {
             for(const auto& a:p.arena.row_view[0].allocations)
                 if(a.use.buffer.buffer_class==strix::ExecutionBufferClass::indexed_attention_workspace) return a.bytes;
             throw std::runtime_error("missing QSA allocation");
         };
-        expect(qsa_extent(fp32_images)-qsa_extent(plan)==plan.compact_qsa_output_savings,
-            "compiled row extents remove exactly the compact output savings");
+        expect(qsa_extent(fp32_images)-qsa_extent(plan)==savings,
+            "compiled row extents remove exactly the compact image savings");
+        auto bad_inputs=plan;bad_inputs.compact_qsa_input_savings+=256U;
+        reject([&]{strix::validate_compiled_known_prefix_prefill(bad_inputs,fixture.serial);},"forged compact input geometry rejects");
         auto bad_image=plan;bad_image.compact_qsa_output_savings+=256U;
         reject([&]{strix::validate_compiled_known_prefix_prefill(bad_image,fixture.serial);},"forged compact image geometry rejects");
 
@@ -2692,6 +2739,7 @@ int main() {
     known_window_routed_union_runtime_tests(model);
     known_window_hyper_rows_tests(model);
     known_prefill_issue758_tests(model);
+    grouped_moe_prefill_budget_tests();
     known_window_qsa_tests(model);
     known_window_trellis_profile_tests(model);
     known_window_qsa_bf16_indexer_tests(model);

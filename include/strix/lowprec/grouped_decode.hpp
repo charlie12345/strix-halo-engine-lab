@@ -17,6 +17,21 @@ inline constexpr std::string_view kCudaFixedGroupedBf16DecodeIdentity = "grouped
 inline constexpr std::string_view kCudaFixedGroupedBf16Value = "all";
 
 inline constexpr std::string_view kHipGroupedFp16DecodeIdentity = "grouped-fp16-expert-decode-v1";
+inline constexpr std::string_view kHipGroupedFp16PostDownIdentity = "grouped-fp16-expert-decode-v3";
+
+enum class HipGroupedFp16 { off, preweighted, postweighted };
+
+[[nodiscard]] constexpr std::string_view hip_grouped_fp16_identity(HipGroupedFp16 mode) {
+    return mode == HipGroupedFp16::postweighted ? kHipGroupedFp16PostDownIdentity : kHipGroupedFp16DecodeIdentity;
+}
+
+[[nodiscard]] constexpr std::string_view hip_grouped_fp16_value(HipGroupedFp16 mode) {
+    switch (mode) {
+    case HipGroupedFp16::preweighted: return "1";
+    case HipGroupedFp16::postweighted: return "2";
+    default: return "0";
+    }
+}
 
 struct GroupedDecodeCapability {
     MatrixClass activation = MatrixClass::none;
@@ -25,7 +40,9 @@ struct GroupedDecodeCapability {
     bool register_wmma = false;
     bool includes_verify = false;
     bool cuda_fixed = false;
-    bool hip_fp16 = false;  // Independent of the incumbent BF16 target.
+    HipGroupedFp16 hip_fp16 = HipGroupedFp16::off;  // Independent of the incumbent BF16 target.
+
+    [[nodiscard]] constexpr bool uses_hip_fp16() const noexcept { return hip_fp16 != HipGroupedFp16::off; }
 
     // A unified pass uses prefill arithmetic even for target rows.
     [[nodiscard]] constexpr bool shares_prefill_program() const noexcept { return !includes_verify; }

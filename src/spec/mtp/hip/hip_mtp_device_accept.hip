@@ -29,7 +29,9 @@ struct AcceptRows {
     struct Pair { std::uint32_t first, second; };
 
     __host__ __device__ Pair operator()(std::size_t row) const {
-        return {args.resident_drafts ? args.resident_drafts[row] : args.drafts[row],target[row].token};
+        // The bonus row has a target reply and no corresponding draft word.
+        const auto* drafts = args.resident_drafts ? args.resident_drafts : args.drafts;
+        return {row < args.draft_count ? drafts[row] : 0U,target[row].token};
     }
 };
 

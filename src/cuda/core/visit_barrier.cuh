@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 
 namespace strix::cuda::core::visit_barrier {
@@ -26,6 +27,24 @@ struct Words {
            blocks <= static_cast<unsigned long long>(processors) * blocks_per_processor;
 }
 
+// Process-wide owner of the barrier kernels: the words of the one stream that may launch them. Residency is checked
+// per kernel, not against other resident work, so two barrier kernels of different streams must never co-run; the
+// first words to claim keep the right until released (the owning backend's destruction), every other caller is
+// refused and keeps its separate launches. Launches of the owner are ordered on its own stream.
+inline std::atomic<const unsigned*>& owner() noexcept {
+    static std::atomic<const unsigned*> words{nullptr};
+    return words;
+}
+[[nodiscard]] inline bool claim(const unsigned* words) noexcept {
+    if (!words) return false;
+    const unsigned* expected = nullptr;
+    return owner().compare_exchange_strong(expected, words) || expected == words;
+}
+inline void release(const unsigned* words) noexcept {
+    const unsigned* expected = words;
+    if (words) (void)owner().compare_exchange_strong(expected, nullptr);
+}
+
 #if defined(__CUDACC__)
 // Called by every thread of every block, with the same barrier index in the same order.
 __device__ __forceinline__ void cross(const Words& words, unsigned index) {
@@ -45,7 +64,9 @@ __device__ __forceinline__ void cross(const Words& words, unsigned index) {
 // Self-clearing barrier of a kernel with ONE barrier that a graph replays: `passed` counts the blocks that left the
 // barrier and the last one zeroes both words, so the next launch finds them zero without a clearing node (a block
 // leaves only after every block arrived, and counts itself only after it left: when the count is complete no block
-// still reads `arrived`). Both words are zero before the first launch. Same residency precondition as above; and the
+// still reads `arrived`). Both words are zero before the first launch, and the host zeroes them again before the
+// next launch after any failed stage (a launch that did not finish leaves a partial count, which would let blocks of
+// the next launch pass early). Same residency precondition as above; and the
 // device must not run two barrier kernels of different streams at once (each could hold blocks the other waits for).
 struct ClearingWords {
     unsigned* arrived;

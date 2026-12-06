@@ -494,12 +494,14 @@ struct WindowTail {
 #undef STRIX_MMA_TILE_STORE
 #define STRIX_MMA_TILE_PROLOGUE , prologue
 #define STRIX_MMA_TILE_STORE(v) Tail::round(v)
-template <class Prologue, class Tail>
+// NT: the CTA holds 8 * NT rows of its sixteen channels (by_nt's choice of the separate rounded projection: 1 up to
+// eight rows, then 2, 3, 4), so the tail still owns every row of its channels.
+template <int NT, class Prologue, class Tail>
 __global__ void __launch_bounds__(256) mma_rows_site_kernel(MmaArgs ma, const float* x, std::uint32_t in,
                                                             std::uint32_t rows, const Prologue prologue,
                                                             const Tail tail) {
     constexpr auto F = WeightFormat::bf16;
-    constexpr int NT = 1, TERMS = 3, OT = 1;
+    constexpr int TERMS = 3, OT = 1;
     constexpr bool FUSED = false;
     constexpr const void* w1 = nullptr;
     constexpr const float* resid = nullptr;
@@ -795,7 +797,7 @@ cudaError_t dense_sp4t_mma1_rows(const core::Sp4Mma1Rows& group, cudaStream_t st
 
 cudaError_t dense_bf16_mma3_rows_gated_tail(const Bf16GatedTailRows& a, cudaStream_t stream) {
     if (!bf16_gated_tail_rows_admits(a)) return cudaErrorInvalidValue;
-    static_assert(kBf16TailMaxRows == 8U, "the site kernel is the NT = 1 tile: one CTA holds every row");
+    static_assert(kBf16TailMaxRows == 32U, "the site kernel holds 8 * NT rows per CTA, NT = 1..4");
     MmaArgs ma{};
     const std::uint32_t tiles = a.out / rows::kTileOut;
     ma.w[0] = a.weights;
@@ -806,10 +808,17 @@ cudaError_t dense_bf16_mma3_rows_gated_tail(const Bf16GatedTailRows& a, cudaStre
     const core::causal_conv::Args window{a.rows, a.output, a.taps, nullptr, a.history, a.tail_output};
     const auto launch = [&]<class Input, class Store>(const Input* input, Store store) {
         using Tail = WindowTail<true, Store>;
-        return launch_pdl(mma_rows_site_kernel<SigmoidGatePrologue<Input>, Tail>, geometry.grid<dim3>(),
-                          geometry.block<dim3>(), stream, ma, a.attended, a.in, a.rows,
-                          SigmoidGatePrologue<Input>{input, a.gate_logits},
-                          Tail{a.plan, window, {store, a.output, a.tape}});
+        const auto with = [&]<int NT>() {
+            return launch_pdl(mma_rows_site_kernel<NT, SigmoidGatePrologue<Input>, Tail>, geometry.grid<dim3>(),
+                              geometry.block<dim3>(), stream, ma, a.attended, a.in, a.rows,
+                              SigmoidGatePrologue<Input>{input, a.gate_logits},
+                              Tail{a.plan, window, {store, a.output, a.tape}});
+        };
+        // The row tiles per CTA of the separate projection (by_nt).
+        if (a.rows <= 8U) return with.template operator()<1>();
+        if (a.rows <= 16U) return with.template operator()<2>();
+        if (a.rows <= 24U) return with.template operator()<3>();
+        return with.template operator()<4>();
     };
     const auto gated = [&]<class Store>(Store store) {
         return a.attended_image ? launch(a.attended_image, store) : launch(a.attended, store);
@@ -836,18 +845,31 @@ cudaError_t dense_bf16_mma3_rows_gated_tail_read_norm(const Bf16GatedTailRows& a
     const auto launch = [&]<bool Normalized, class Input, class Store>(const Input* input, Store store) {
         using Tail = WindowTail<true, Store>;
         const auto kernel = mma_rows_site_read_norm_kernel<SigmoidGatePrologue<Input>, Tail, Normalized>;
-        // The barrier needs every CTA of the grid on the device at once.
-        int device = 0, processors = 0, per_processor = 0;
-        if (cudaGetDevice(&device) != cudaSuccess ||
-            cudaDeviceGetAttribute(&processors, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
-            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_processor, kernel, 256, 0) != cudaSuccess) {
+        // The barrier needs every CTA of the grid on the device at once. Blocks the device holds of this
+        // instantiation, cached per device (one static per instantiation, as resident_ctas above); 0: not known yet.
+        constexpr int kDevices = 16;
+        static std::atomic<std::uint32_t> capacity[kDevices];
+        int device = 0;
+        if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= kDevices) {
             (void)cudaGetLastError();
             return cudaErrorNotSupported;
         }
-        if (processors <= 0 || per_processor <= 0 ||
-            !cuda::core::visit_barrier::resident(tiles, static_cast<unsigned>(processors),
-                                                 static_cast<unsigned>(per_processor)))
-            return cudaErrorNotSupported;
+        std::uint32_t held = capacity[device].load(std::memory_order_relaxed);
+        if (held == 0U) {
+            int processors = 0, per_processor = 0;
+            if (cudaDeviceGetAttribute(&processors, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
+                cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_processor, kernel, 256, 0) != cudaSuccess ||
+                processors <= 0 || per_processor <= 0) {
+                (void)cudaGetLastError();
+                return cudaErrorNotSupported;
+            }
+            held = static_cast<std::uint32_t>(processors) * static_cast<std::uint32_t>(per_processor);
+            capacity[device].store(held, std::memory_order_relaxed);
+        }
+        if (!cuda::core::visit_barrier::resident(tiles, held, 1U)) return cudaErrorNotSupported;
+        // One barrier kernel owner per process: grids of two streams (target and drafter, two sessions) could each
+        // hold blocks the other waits for. Any other stream's words keep the two launches.
+        if (!cuda::core::visit_barrier::claim(phase.barrier)) return cudaErrorNotSupported;
         return launch_pdl(kernel, geometry.grid<dim3>(), geometry.block<dim3>(), stream, ma, a.attended, a.in, a.rows,
                           SigmoidGatePrologue<Input>{input, a.gate_logits},
                           Tail{a.plan, window, {store, a.output, a.tape}}, words, phase.transition);
@@ -861,6 +883,8 @@ cudaError_t dense_bf16_mma3_rows_gated_tail_read_norm(const Bf16GatedTailRows& a
     if (!a.residual || !a.convolution_first || a.round_sum) return cudaErrorNotSupported;
     return a.attended_image ? select(a.attended_image) : select(a.attended);
 }
+
+void release_persistent_visit(const unsigned* barrier) noexcept { cuda::core::visit_barrier::release(barrier); }
 
 bool dense_mma_supported(const MmaCall& c) {
     return dense_mma_supported_up_to(c, kMaxShortRows);

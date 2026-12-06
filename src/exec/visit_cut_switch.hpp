@@ -44,6 +44,10 @@ enum class Site : std::uint8_t {
     conv_window,  // tape store + post convolution + history commit (CUDA: + residual add) of a decode window
     attention_tail,  // CUDA: gate + output projection + round + conv_window of a decode window, the projection's launch
     moe_tail,        // grouped combine + conv_window of a decode window, the combine's launch
+    moe_plan,        // CUDA: CSR tables + permutations + tile descriptors of a decode window, one launch
+    qkv_join,        // CUDA: every q/k/v projection group of a decode window in one grouped rows launch
+    expert_prologue,  // CUDA: the expert activation as the row prologue of the down projection's tile
+    controller_site,  // CUDA: the q/k/v controller tails of a pass 1-2 window visit as one down + one gate launch
 };
 
 // Admission of one site: the switch, decode (a prefill chunk keeps its own fusions) and rows bound to the body.
@@ -54,9 +58,13 @@ enum class Site : std::uint8_t {
 // A decode window whose rows one thread per channel convolves in order (the one-row decode, row after row).
 inline constexpr unsigned kWindowMaxRows = 64U;
 [[nodiscard]] constexpr bool window_rows(std::size_t rows) noexcept { return rows >= 2U && rows <= kWindowMaxRows; }
-// A decode window whose rows one CTA of the rows tile holds (eight rows of sixteen outputs): the tail of a projection.
-inline constexpr unsigned kTailMaxRows = 8U;
+// A decode window whose rows one CTA of the rows tile holds (8 * NT rows of sixteen outputs, NT = 1..4): the tail of a
+// projection.
+inline constexpr unsigned kTailMaxRows = 32U;
 [[nodiscard]] constexpr bool tail_rows(std::size_t rows) noexcept { return rows >= 2U && rows <= kTailMaxRows; }
+// The q/k/v join keeps the one-tile CTA of the separate short projections (rows 2..8).
+inline constexpr unsigned kJoinMaxRows = 8U;
+[[nodiscard]] constexpr bool join_rows(std::size_t rows) noexcept { return rows >= 2U && rows <= kJoinMaxRows; }
 
 // Launches of the two tail segments of a decode window visit (rows >= 2, one sequence), counted on the code paths:
 // the split chain (switch off), the conv_window site alone, and the tail sites (attention_tail on CUDA, moe_tail).
@@ -74,6 +82,26 @@ enum class TailLevel : std::uint8_t { split, window, tail };
     if (level == TailLevel::window) return 1U + 1U;
     return 1U + (taped ? 1U : 0U) + 2U + 1U;
 }
+// Plan stage of a grouped MoE visit (moe_core/device_plan.hpp PackedPlan::enqueue: scratch clear, count, scan, scatter;
+// then device_grouped materialize) against the one-launch plan of a short window (device_grouped::enqueue_sparse).
+inline constexpr unsigned kPlanMaxRows = 8U;  // moe_core::grouped_microscaled::kSparseDecodeRows
+[[nodiscard]] constexpr bool plan_rows(std::size_t rows) noexcept { return rows >= 2U && rows <= kPlanMaxRows; }
+[[nodiscard]] constexpr unsigned moe_plan_launches(bool site) noexcept { return site ? 1U : 5U; }
+// Expert stage of a grouped BF16 MoE visit: gather, gate-up, activation, down; the activation as the down tile's row
+// prologue leaves three.
+[[nodiscard]] constexpr unsigned expert_stage_launches(bool site) noexcept { return site ? 3U : 4U; }
+// The q / k / v controllers of a pass 1-2 visit (CUDA, narrow tail): readout, down, gate per controller on the split
+// chain; the site keeps the readouts and launches one down and one gate for all of them.
+[[nodiscard]] constexpr unsigned controller_site_launches(bool site, unsigned controllers) noexcept {
+    return site && controllers > 1U ? controllers + 2U : 3U * controllers;
+}
+// q/k/v projections of a window: groups of at most four projections per launch on the split chain (local attention
+// with one shared input: 6 projections = 2 launches; full attention: query 4, key 2, value 2 = 3 launches); the site
+// binds every group to one grouped rows launch (at most eight jobs, each with its own input).
+[[nodiscard]] constexpr unsigned qkv_launches(bool site, bool full, bool shared_input) noexcept {
+    if (site) return 1U;
+    return full || !shared_input ? 3U : 2U;
+}
 // The persistent visit kernel (STRIX_PERSISTENT_VISIT, CUDA): the attention tail of a pass-0 add visit and the
 // MoE-site readout + norm that follows it are two phases of one launch.
 [[nodiscard]] constexpr unsigned persistent_segment_launches(bool persistent) noexcept { return persistent ? 1U : 2U; }
@@ -84,7 +112,7 @@ inline bool enabled() {
         const char* raw = envcfg::lookup_unrecorded(kSwitch);
         const auto resolved = resolve(raw);
         envcfg::record(kSwitch, raw, resolved.on ? "1" : "0");
-        std::fprintf(stderr, "strix-visit-cut/v1 state=%s source=%s sites=read_norm,conv_add,conv_window,attention_tail,moe_tail class=exact\n",
+        std::fprintf(stderr, "strix-visit-cut/v1 state=%s source=%s sites=read_norm,conv_add,conv_window,attention_tail,moe_tail,moe_plan,qkv_join,expert_prologue,controller_site class=exact\n",
                      resolved.on ? "on" : "off", resolved.from_env ? "env" : "default");
         return resolved.on;
     }();

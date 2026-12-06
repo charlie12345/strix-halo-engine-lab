@@ -19,8 +19,11 @@
 
 namespace strix::cuda_core {
 
-// One CTA of the rows tile holds eight rows of sixteen outputs: the tail owns every row of its channels.
-inline constexpr unsigned kBf16TailMaxRows = 8U;
+// One CTA of the rows tile holds 8 * NT rows of sixteen outputs (NT = 1..4, the separate projection's choice by
+// rows): the tail owns every row of its channels up to the short-row limit.
+inline constexpr unsigned kBf16TailMaxRows = 32U;
+// The persistent two-phase kernel keeps the one-tile CTA.
+inline constexpr unsigned kBf16TailReadNormMaxRows = 8U;
 
 struct Bf16GatedTailRows {
     // Projection: output[row][out] = round(W[out][in] . gate(attended[row], gate_logits[row])), the store of the
@@ -114,16 +117,20 @@ struct Bf16TailReadNorm {
 };
 
 [[nodiscard]] inline bool bf16_tail_read_norm_admits(const Bf16GatedTailRows& a, const Bf16TailReadNorm& phase) {
-    return bf16_gated_tail_rows_admits(a) && phase.barrier != nullptr &&
+    return bf16_gated_tail_rows_admits(a) && a.rows <= kBf16TailReadNormMaxRows && phase.barrier != nullptr &&
            core::residual_mix::read_norm_rows_admits(phase.transition) && phase.transition.mix.rows == a.rows &&
            phase.transition.mix.rows <= a.out / core::rows::kTileOut;
 }
+
+void release_persistent_visit(const unsigned* barrier) noexcept;
 
 #if defined(__CUDACC__)
 // cudaErrorInvalidValue: not admitted, nothing enqueued.
 cudaError_t dense_bf16_mma3_rows_gated_tail(const Bf16GatedTailRows& rows, cudaStream_t stream);
 // The same launch with the read + norm phase behind a grid barrier. cudaErrorNotSupported: the device cannot hold
 // every CTA of the grid at once (the barrier's precondition), nothing enqueued: the caller runs the two launches.
+// Also cudaErrorNotSupported when another stream's barrier words own the process's barrier kernels
+// (visit_barrier::claim: the first words to launch; released by release_persistent_visit).
 cudaError_t dense_bf16_mma3_rows_gated_tail_read_norm(const Bf16GatedTailRows& rows, const Bf16TailReadNorm& phase,
                                                       cudaStream_t stream);
 #endif

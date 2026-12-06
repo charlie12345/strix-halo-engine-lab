@@ -43,6 +43,10 @@ inline constexpr std::int64_t window = 1024;
 namespace drafter {
 inline constexpr std::string_view kind = "model";
 namespace policy {
+namespace adaptive {
+inline constexpr std::int64_t block_rows = 8;
+inline constexpr std::int64_t sidecar_from = 49152;
+} // namespace adaptive
 namespace block_by_default {
 inline constexpr bool exact = true;
 inline constexpr bool fast = true;

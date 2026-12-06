@@ -67,10 +67,12 @@ inline PrefillRequirements compile_prompt_requirements(const Options& options,
     validate_prompt_tensor_contract(options,manifest,compiled,access);
     const auto make_plan = [&](std::uint32_t rows) {
         return compile_known_prefix_prefill(model, compiled, manifest, access,
-            {rows,true,true,true,true,KnownWindowOutputPolicy::terminal_row,
+            {rows,true,true,true,!options.teacher_prompt_route || options.known_prefix_expert_union,
+             options.teacher_prompt_route ? KnownWindowOutputPolicy::all_rows : KnownWindowOutputPolicy::terminal_row,
              options.rotary.mode() == RotaryMode::yarn ? UINT64_MAX : options.known_prefill_workspace_budget,
              options.rotary.mode() == RotaryMode::yarn ? UINT64_MAX : options.known_prefill_metadata_budget / 2U,
-             true,true,true,true,true,false,compact_prompt_memory(options),true,score_ring_rows});
+             true,true,true,true,true,false,compact_prompt_memory(options),true,score_ring_rows,
+             true,options.prompt_grouped_moe && options.known_prefix_expert_union});
     };
     const auto plan = make_plan(options.known_prefix_prefill_rows);
     const auto add = prefill_checked_add;
@@ -127,6 +129,8 @@ inline PrefillRequirements compile_prompt_requirements(const Options& options,
     result.metadata = add(add(plan.host_metadata_payload_bytes, map_bytes), add(plan.host_metadata_payload_bytes, map_bytes));
     result.runtime_payload = add(mul(mul(plan.logical_rows, compiled.execution.steps.size()), sizeof(std::uint32_t)),
         add(map_bytes, add(mul(plan.logit_row_indices.size(), sizeof(ExecutionBufferAddress)), mul(model.vocab_size, 2U * sizeof(float)))));
+    if (options.teacher_prompt_route)
+        result.runtime_payload = add(result.runtime_payload, mul(mul(plan.logical_rows, model.vocab_size), sizeof(float)));
     registered.temporary=result.runtime_payload;
     YarnPrefillOwnerGeometry geometry;
     geometry.compact_scores = plan.qsa_score_ring_workspace_bytes != 0;
@@ -153,7 +157,9 @@ inline PrefillRequirements compile_prompt_requirements(const Options& options,
         slot_metadata = add(slot_metadata, tail.host_metadata_payload_bytes);
         result.tails = add(result.tails, add(add(tail.arena.physical.total_bytes, 65552U),tail.qsa_score_ring_workspace_bytes));
         result.metadata = add(result.metadata, add(tail.host_metadata_payload_bytes, tail.host_metadata_payload_bytes));
-        if (options.known_prefix_prefill_rows == 16384U)
+        if (options.teacher_prompt_route)
+            result.runtime_payload = add(result.runtime_payload, mul(mul(rows, model.vocab_size), sizeof(float)));
+        if (options.teacher_prompt_route || options.known_prefix_prefill_rows == 16384U)
             result.metadata = add(result.metadata, static_cast<std::uint64_t>(tail.logit_row_indices.size()) * 2U * sizeof(std::uint32_t));
     }
     if (full_owners)
@@ -211,7 +217,12 @@ inline PrefillRequirements compile_prompt_requirements(const Options& options,
         {"prefill_metadata_bytes",plan.host_metadata_payload_bytes},
         {"qsa_decode_pool_bytes",decode_pool},
         {"qsa_decode_pool_key_bytes",qsa_decode_pool_key_bytes(options, gsq)}});
+    if (plan.exact_grouped_moe.chunk_rows) {
+        result.organization.emplace("exact_grouped_moe_chunk_rows", plan.exact_grouped_moe.chunk_rows);
+        result.organization.emplace("exact_grouped_moe_scratch_bytes", plan.exact_grouped_moe.bytes);
+    }
     if(plan.compact_qsa_output_savings) result.organization.emplace("compact_qsa_output_savings_per_row",plan.compact_qsa_output_savings);
+    if(plan.compact_qsa_input_savings) result.organization.emplace("compact_qsa_input_savings_per_row",plan.compact_qsa_input_savings);
     if(plan.terminal_logits_arena) result.organization.emplace("terminal_logits_arena",1U);
     if(plan.qsa_score_ring_workspace_bytes) {
         result.organization.emplace("qsa_score_ring_workspace_bytes",plan.qsa_score_ring_workspace_bytes);

@@ -46,8 +46,9 @@ struct Builder {
 ModelManifest prompt_manifest(const ModelContract& c, std::uint64_t beta_rows_override = 0) {
     const auto g = KnownWindowGeometry::of(c);
     Builder b;
-    for (std::uint64_t l = 0; l < c.hidden_layers; ++l) {
+    for (std::uint32_t l = 0; l < c.hidden_layers; ++l) {
         const auto p = "blk." + std::to_string(l) + ".";
+        const auto first = b.m.tensors.size();
         if ((l + 1U) % c.full_attention_interval != 0U) {
             b.q8m(p + "attn_qkv.weight", g.hidden, g.gdn_qkv_rows());
             b.q8m(p + "attn_gate.weight", g.hidden, g.gdn_value_width());
@@ -63,12 +64,19 @@ ModelManifest prompt_manifest(const ModelContract& c, std::uint64_t beta_rows_ov
             b.add(p + "indexer.q_proj.weight", {g.hidden, g.index_q_rows()}, 30U, g.hidden * g.index_q_rows() * 2U);
             b.add(p + "indexer.k_proj.weight", {g.hidden, g.index_k_rows()}, 30U, g.hidden * g.index_k_rows() * 2U);
         }
+        for (auto i = first; i < b.m.tensors.size(); ++i) {
+            b.m.tensors[i].layer = l;
+            b.m.tensors[i].role = b.m.tensors[i].name.starts_with(p + "ssm_")
+                ? TensorRole::recurrent_state : TensorRole::attention_projection;
+        }
         b.q8m(p + "ffn_gate_shexp.weight", g.hidden, g.shared_intermediate);
         b.q8m(p + "ffn_up_shexp.weight", g.hidden, g.shared_intermediate);
         b.q8m(p + "ffn_down_shexp.weight", g.shared_intermediate, g.hidden);
         b.add(p + "ffn_gate_inp_shexp.weight", {g.hidden}, 0U, 4U * g.hidden);
     }
     b.q8m("output.weight", g.hidden, c.vocab_size);
+    b.m.tensors.back().role = TensorRole::output_head;
+    b.m.layout_identity = model_manifest_layout_identity(b.m);
     return b.m;
 }
 
@@ -144,9 +152,10 @@ int main() try {
         const auto grouped = qwen_lever::prompt_receipt(true, p, true);
         expect(grouped.find("moe=grouped-exact") != std::string::npos && grouped.find("serial-row-loop") == std::string::npos,
             "receipt names the grouped exact MoE when engaged: " + grouped);
-        expect(qwen_lever::parse_grouped_moe_switch(nullptr) && qwen_lever::parse_grouped_moe_switch("") &&
-            qwen_lever::parse_grouped_moe_switch("1") && !qwen_lever::parse_grouped_moe_switch("0"),
-            "STRIX_QWEN_PROMPT_GROUPED_MOE: unset/1 on, 0 off");
+        expect(!qwen_lever::parse_grouped_moe_switch(nullptr).has_value() &&
+            !qwen_lever::parse_grouped_moe_switch("").has_value() &&
+            qwen_lever::parse_grouped_moe_switch("1") == true && qwen_lever::parse_grouped_moe_switch("0") == false,
+            "STRIX_QWEN_PROMPT_GROUPED_MOE: explicit on/off and absent override");
         bool refused = false;
         try { (void)qwen_lever::parse_grouped_moe_switch("yes"); } catch (const std::invalid_argument&) { refused = true; }
         expect(refused, "STRIX_QWEN_PROMPT_GROUPED_MOE refuses other values");
@@ -272,6 +281,75 @@ int main() try {
         try { (void)qg.staging_bytes(3U); } catch (const std::invalid_argument&) { refused_rows = true; }
         expect(refused_shape && !SharedServingGeometry{2050U, 640U}.admitted(), "non-Q8 geometry refuses");
         expect(refused_rows, "cohort rows other than 2/4 refuse");
+    }
+
+    {
+        constexpr std::uint64_t gib = 1ULL << 30U;
+        PrefillMemory memory;
+        memory.total = memory.available = memory.gtt_limit = 120U * gib;
+        memory.gtt_used = 0;
+        memory.estimate = [](const Options&) {
+            PrefillRequirements r;
+            r.workspace = r.metadata = 1U << 20U;
+            return r;
+        };
+        const gguf::FileInfo info;
+        const auto file = prompt_manifest(q4);
+        const PrefillCapabilities caps{true, true, true};
+        for (const std::string_view tier : {"exact", "fast", "turbo"}) {
+            for (const bool wmma : {false, true}) {
+                Options prompt;
+                prompt.tokens.resize(1024, 1U);
+                prompt.generate_tokens = 1;
+                prompt.context_tokens = 4096;
+                prompt.context_explicit = true;
+                prompt.prompt_capability = true;
+                prompt.prompt_grouped_moe_request = true;
+                prompt.prompt_moe_wmma_request = wmma;
+                prompt.product_profile_requested = qwen::profile::parse(tier);
+                prompt.product_profile = resolve_request_product_profile(prompt, prompt.tokens.size());
+                Options score = prompt;
+                score.teacher_forced_score = score.teacher_prompt_route = true;
+                Options server = prompt;
+                server.tokens.clear();
+                server.http_serve = true;
+                const auto scored = resolve_effective_config({score, {}, false}, q4, info, file, "other-content", caps, memory);
+                const auto served = resolve_effective_config({server, {}, false}, q4, info, file, "other-content", caps, memory);
+                const auto cli = resolve_effective_config({prompt, {}, false}, q4, info, file, "other-content", caps, memory);
+                expect(scored.admitted && scored.error.empty() && teacher_forced_tiled(scored.options),
+                    "teacher scorer admits the capability prompt: " + scored.reason + " " + scored.error);
+                expect(served.options.automatic_prefill && cli.options.automatic_prefill &&
+                    scored.options.known_prefix_prefill_rows == served.options.known_prefix_prefill_rows &&
+                    scored.options.known_prefix_output_policy == KnownWindowOutputPolicy::all_rows &&
+                    served.options.known_prefix_output_policy == KnownWindowOutputPolicy::terminal_row,
+                    "server and scorer use the same context tile with their respective output policies: " + served.serve_prefill_notice);
+                expect(scored.options.known_window_router_rows && scored.options.known_prefix_expert_union &&
+                    served.options.known_window_router_rows && served.options.known_prefix_expert_union &&
+                    cli.options.known_prefix_expert_union &&
+                    scored.options.prompt_moe_wmma == (wmma && tier != "exact") &&
+                    served.options.prompt_moe_wmma == scored.options.prompt_moe_wmma &&
+                    cli.options.prompt_moe_wmma == scored.options.prompt_moe_wmma &&
+                    numerical_profile_pair_identity(numerical_profile_pair(scored.options)) ==
+                        numerical_profile_pair_identity(numerical_profile_pair(served.options)) &&
+                    numerical_profile_pair_identity(numerical_profile_pair(scored.options)) ==
+                        numerical_profile_pair_identity(numerical_profile_pair(cli.options)),
+                    "CLI/server/scorer agree on grouped routing and numerical identity for " + std::string(tier));
+                score.prompt_grouped_moe_request.reset();
+                const auto incumbent = resolve_effective_config({score, {}, false}, q4, info, file, "other-content", caps, memory);
+                expect(incumbent.admitted &&
+                    incumbent.options.known_prefix_expert_union &&
+                    incumbent.options.prompt_moe_wmma == (wmma && tier != "exact"),
+                    "with no override the capability route groups experts (default on); WMMA stays an explicit FAST/TURBO request");
+                score.prompt_grouped_moe_request = false;
+                const auto forced_off = resolve_effective_config({score, {}, false}, q4, info, file, "other-content", caps, memory);
+                expect(forced_off.admitted && !forced_off.options.known_prefix_expert_union && !forced_off.options.prompt_moe_wmma,
+                    "an explicit grouped MoE off switch suppresses the WMMA request");
+                score.prompt_capability = false;
+                const auto declined = resolve_effective_config({score, {}, false}, q4, info, file, "other-content", caps, memory);
+                expect(!declined.admitted && declined.error.starts_with("teacher prompt route not admitted:"),
+                    "an unavailable prompt route fails the scorer instead of silently scoring serial");
+            }
+        }
     }
 
     if (failures) { std::cerr << failures << " failure(s)\n"; return 1; }

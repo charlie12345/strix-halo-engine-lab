@@ -27,17 +27,36 @@ inline constexpr unsigned kMaxRows = 64U;
 // Bytes reserved per MXFP8 expert descriptor (backend struct: codes, scales, expert scale).
 inline constexpr std::size_t kMxExpertBytes = 32U;
 
+// The narrowest down tile has 32 output channels. Reserve one counter per token and output tile.
+inline constexpr unsigned kMinDownOutputs = 32U;
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define STRIX_SMALL_M_HD __host__ __device__
+#else
+#define STRIX_SMALL_M_HD
+#endif
+STRIX_SMALL_M_HD constexpr unsigned down_arrival(unsigned token, unsigned panel, unsigned panels) {
+    return token * panels + panel;
+}
+STRIX_SMALL_M_HD constexpr bool last_down_arrival(unsigned previous, unsigned top_k) {
+    return previous == top_k - 1U;
+}
+STRIX_SMALL_M_HD constexpr unsigned paired_gate_channel(unsigned logical, unsigned intermediate) {
+    return (logical / 64U) * 32U + logical % 32U + ((logical % 64U >= 32U) ? intermediate : 0U);
+}
+#undef STRIX_SMALL_M_HD
+
 constexpr std::size_t align256(std::size_t v) { return (v + 255U) / 256U * 256U; }
 
 struct Layout {
     expert_tile_plan::Plan plan{};
     std::size_t plan_words{}, sorted{}, token_of{}, combine_rows{}, weights{}, gate_tiles{}, down_tiles{}, tile_count{},
-        mx_experts{}, fp32{}, bf16{}, image{}, token_image{}, bytes{};
+        mx_experts{}, fp32{}, bf16{}, image{}, token_image{}, arrivals{}, bytes{};
 };
 
 // rows: the launch rows (tokens). Tile = expert_tile_plan::routed_tile_rows: 16 rows at a routed mean of <= 16 per expert,
 // else tile_rows(rows) (an expert takes at most one assignment per token).
-constexpr Layout layout(unsigned rows, unsigned top_k, unsigned experts, unsigned hidden, unsigned intermediate) {
+constexpr Layout layout(unsigned rows, unsigned top_k, unsigned experts, unsigned hidden, unsigned intermediate,
+                        bool fused = false) {
     Layout l{};
     l.plan = expert_tile_plan::plan_for(rows, top_k, experts, expert_tile_plan::routed_tile_rows(rows, top_k, experts));
     const std::size_t padded = l.plan.rows, assignments = std::size_t{rows} * top_k;
@@ -61,19 +80,22 @@ constexpr Layout layout(unsigned rows, unsigned top_k, unsigned experts, unsigne
     l.image = take(nv > mx ? nv : mx);
     // MXFP8 token image (rows x hidden); NVFP4 token rows use Workspace::nvfp4 as the incumbent block-scaled path does.
     l.token_image = take(align256(std::size_t{rows} * hidden) + std::size_t{rows} * hidden / 32U);
+    l.arrivals = at;
+    if (fused) take(sizeof(unsigned) * std::size_t{rows} * (hidden / kMinDownOutputs));
     l.bytes = at;
     return l;
 }
 
 // Caller reservation (bytes, 256-byte aligned base) for launches of up to min(max_rows, kMaxRows) rows.
-constexpr std::size_t bytes(unsigned max_rows, unsigned top_k, unsigned experts, unsigned hidden, unsigned intermediate) {
+constexpr std::size_t bytes(unsigned max_rows, unsigned top_k, unsigned experts, unsigned hidden, unsigned intermediate,
+                            bool fused = false) {
     const unsigned rows = max_rows < kMaxRows ? max_rows : kMaxRows;
     if (rows == 0U) return 0U;
-    const std::size_t top = layout(rows, top_k, experts, hidden, intermediate).bytes;
+    const std::size_t top = layout(rows, top_k, experts, hidden, intermediate, fused).bytes;
     // Largest launch on the 16-row routed tile (routed_tile_rows): a shorter launch than `rows` may take more, shorter tiles.
     const unsigned long long fit16 = top_k == 0U ? 0ULL : 16ULL * experts / top_k;
     const unsigned r16 = fit16 < rows ? static_cast<unsigned>(fit16) : rows;
-    const std::size_t routed = r16 == 0U ? 0U : layout(r16, top_k, experts, hidden, intermediate).bytes;
+    const std::size_t routed = r16 == 0U ? 0U : layout(r16, top_k, experts, hidden, intermediate, fused).bytes;
     return top > routed ? top : routed;
 }
 
@@ -88,16 +110,16 @@ struct Workspace {
 };
 
 // Table selection for one launch (FAST / TURBO block-scaled decode only; EXACT never reaches the block-scaled dispatch).
-[[nodiscard]] inline bool selected(const Workspace& w, weight::microscaled::MatrixFormat format, unsigned layer,
+[[nodiscard]] inline expert_gemm::Body selected(const Workspace& w, weight::microscaled::MatrixFormat format, unsigned layer,
                                    unsigned rows) {
     namespace gemm = expert_gemm;
     if (w.arena.empty() || !w.layer_ready || !w.layer_ready[layer] || rows == 0U || rows > w.max_rows || rows > kMaxRows)
-        return false;
+        return gemm::Body::incumbent;
     using weight::microscaled::MatrixFormat;
-    if (format != MatrixFormat::mxfp8 && format != MatrixFormat::nvfp4) return false;
+    if (format != MatrixFormat::mxfp8 && format != MatrixFormat::nvfp4) return gemm::Body::incumbent;
     const auto weights = format == MatrixFormat::mxfp8 ? gemm::ExpertWeights::mxfp8 : gemm::ExpertWeights::nvfp4;
     return gemm::select(weights, w.caps, rows, w.turbo ? gemm::Tier::turbo : gemm::Tier::fast,
-                        gemm::override_from_env()) != gemm::Body::incumbent;
+                        gemm::override_from_env());
 }
 
 }  // namespace strix::moe_core::expert_small_m

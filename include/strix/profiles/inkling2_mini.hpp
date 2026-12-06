@@ -6,6 +6,7 @@
 #include "strix/engine_profile.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/model_data/inkling2_mini.hpp"
+#include "strix/moe/expert_gemm_override.hpp"
 #include "strix/profile/tensor_w6.hpp"
 #include "strix/profile/drafter.hpp"
 #include "strix/profile/switch_set.hpp"
@@ -640,7 +641,7 @@ inline constexpr std::array<profile::Lever, 49> kMiniLevers{{
      .source = "Startup receipt for resident DFlash2 INT8 draft weights",
      .omit_builtin_fingerprint = true,
      .identity = {{{"0", "v1"}, {"1", kMiniTensorDraftIdentity}}}, .omit_builtin_ladder = true},
-    profile::tensor_weight_lever(kMiniTensorW8A8, "STRIX_INK_TENSOR_W8A8", lowprec::kTensorW8A8Identity,
+    profile::tensor_w8a8_lever(kMiniTensorW8A8, "STRIX_INK_TENSOR_W8A8", lowprec::kTensorW8A8Identity,
                                 kMiniTensorFormatBands),
     profile::tensor_w6_lever(kMiniW6Head, "STRIX_INK_W6_HEAD", kMiniTensorFormatBands,
                              "tensor-q6p32-head-screened@1"),
@@ -691,11 +692,23 @@ inline constexpr std::array<profile::switch_set::Member, 5> kMiniServePresetMemb
 inline constexpr profile::switch_set::Set kMiniServePreset{"STRIX_SERVE_PRESET", "wide", "serve-preset",
                                                            kMiniServePresetMembers};
 inline constexpr std::string_view kMiniServePresetKv = "nvfp4-recip";
-// TURBO members of the same set (bound only under --profile turbo; HIP only): W6 register-B K64 decode projection
-// on the tiled W6 attention images it requires. CUDA skips them (switch_set member backend).
-inline constexpr std::array<profile::switch_set::Member, 2> kMiniServePresetTurboMembers{{
+// TURBO members of the same set (bound only under --profile turbo). HIP: W6 register-B K64 decode projection on the
+// tiled W6 attention images it requires. CUDA (the CUDA TURBO decode program, one switch: --profile turbo +
+// STRIX_SERVE_PRESET=wide): every live request drafts the fixed depth 7 up to 512 verify rows (64 requests) with no
+// cost gate or floor guard inside that band (STRIX_SERVE_FIXED_DEPTH=512, serve/fixed_kv_cohort.hpp), the decode
+// row split packs the verify rows of one request into one tile so each K/V tile is read once per request, KV head
+// and shard instead of once per row (STRIX_CUDA_DECODE_LANE_ROWS8=1, serve/resident_attention_layout.hpp), and the wide
+// rows (M > 16) of the per-row E4M3 attention projections and the per-row INT8 head run the row-band W8A8 tensor-core
+// body with per-row quantised activations (STRIX_INK_TENSOR_W8A8=band, cuda/core/lowprec/row_weight_mma.cuh). With
+// the wide set above (paged K/V on the row-split decode path, INT8 head, E4M3 attention, INT8 drafter, wide mixed
+// graphs) and the CUDA set below (block-scaled NVFP4 / MXFP8 experts with quantised activations), this is the whole
+// decode program; each member keeps its own tier column, identity and receipt. Members a backend skips stay unbound.
+inline constexpr std::array<profile::switch_set::Member, 5> kMiniServePresetTurboMembers{{
     {"STRIX_INK_W6_TILED_ATTENTION", "1", "hip"},  // register-B runs on the tiled W6 attention images
     {"STRIX_INK_W6_REGISTER_B", "1", "hip"},       // HIP gfx1151 body only (profile/tensor_w6.hpp)
+    {"STRIX_INK_TENSOR_W8A8", "band", "cuda"},     // row-band W8A8 tensor-core body for M > 16 (sm_120)
+    {"STRIX_SERVE_FIXED_DEPTH", "512", "cuda"},    // fixed depth 7 for every live request up to 512 verify rows
+    {"STRIX_CUDA_DECODE_LANE_ROWS8", "1", "cuda"}, // row split packs a request's verify rows: K/V read once per request
 }};
 inline constexpr profile::switch_set::Set kMiniServePresetTurbo{"STRIX_SERVE_PRESET", "wide", "serve-preset-turbo",
                                                                 kMiniServePresetTurboMembers};
@@ -721,10 +734,12 @@ inline constexpr std::array<profile::switch_set::Member, 2> kMiniServePresetCuda
 inline constexpr profile::switch_set::Set kMiniServePresetCuda{"STRIX_SERVE_PRESET", "wide", "serve-preset-cuda",
                                                                kMiniServePresetCudaMembers};
 
-// A member is present when it is a lever of this profile, the K/V paging switch (read by mini_kv_paged), or a serve
-// switch the tree defines (serve::kServeSwitches).
+// A member is present when it is a lever of this profile, the K/V paging switch (read by mini_kv_paged), the decode
+// query-packing lever (read from the tier lookup by serve::resolve_resident_cuda_decode_attention), or a serve switch
+// the tree defines (serve::kServeSwitches).
 [[nodiscard]] inline bool mini_serve_preset_member_present(std::string_view env) {
-    if (env == "STRIX_INK_KV_PAGED" || env == profile::drafter::kSplitKvWindowEnv || serve::serve_switch_defined(env))
+    if (env == "STRIX_INK_KV_PAGED" || env == "STRIX_CUDA_DECODE_LANE_ROWS8" ||
+        env == profile::drafter::kSplitKvWindowEnv || serve::serve_switch_defined(env))
         return true;
     for (const auto& lever : kMiniLevers)
         if (lever.env == env) return true;
@@ -1036,11 +1051,22 @@ inline bool mini_hip_register_grouped_moe(const profile::Resolution& tier) {
            (entry->status == profile::Status::provisional || entry->status == profile::Status::set);
 }
 
-// The TURBO tier of the shared expert body table (moe_core/expert_gemm_select.hpp, Tier::turbo) follows the
-// block-scaled TURBO column: the one binding of the TURBO expert body, read by the command line and the server
-// (configure_mini_decoder also requires the image to have bound).
+[[nodiscard]] inline bool mini_fused_expert_gemm(profile::Name tier) {
+    namespace gemm = moe_core::expert_gemm;
+    return tier == profile::Name::turbo && gemm::override_from_env() == gemm::Override::fused;
+}
+
+[[nodiscard]] inline std::string_view mini_fused_expert_gemm_identity(profile::Name tier) {
+    return mini_fused_expert_gemm(tier) ? moe_core::expert_gemm::kFusedIdentity : std::string_view{};
+}
+
+// The split body keeps its TURBO column policy. The explicit fused body also
+// admits a block-scaled image that the user or a serving preset selects.
 [[nodiscard]] inline bool mini_expert_gemm_turbo(const profile::Resolution& tier) {
-    return tier.profile == profile::Name::turbo && mini_block_scaled_moe_from_column(tier);
+    if (tier.profile != profile::Name::turbo) return false;
+    if (mini_block_scaled_moe_from_column(tier)) return true;
+    const auto* entry = tier.find(kMiniBlockScaledMoeDecode);
+    return entry && entry->value == "1" && mini_fused_expert_gemm(tier.profile);
 }
 
 inline bool mini_block_scaled_moe_decode(const profile::Resolution& tier, std::string_view backend) {

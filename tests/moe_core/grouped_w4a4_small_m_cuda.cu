@@ -1,7 +1,7 @@
 // Device fixture of the small-M grouped W4A4 expert tile (moeport B, wave4/merge/moeport-SPEC.md; sm_120a only).
 // Rows 1, 2, 4, 8, 16, 64, 512 tokens x TopK 8 over 16 experts, K 1152 and 2304, 256 outputs. Per row count: an expert-sorted
 // plan in the moe_align form (moe_core::expert_tile_plan::build_host, the shared host plan), the
-// token image quantised once, plan_descriptors + launch_small_m with the policy select_small_m_tile picks, FP32 and BF16
+// token image quantised once, plan_descriptor + launch_small_m with the policy select_small_m_tile picks, FP32 and BF16
 // stores. Checks:
 // 1. bitwise against a host W4A4 reference with FP32 accumulation in m16n8k64 k order (each 64-input block's exact product
 //    sum rounded to FP32, blocks added in ascending order, then * (expert global scale * row scale));
@@ -30,6 +30,12 @@ namespace {
 namespace gw = strix::moe_core::grouped_w4a4;
 namespace packed = strix::weight::microscaled;
 namespace sm = strix::cuda::core::grouped_w4a4::sm120;
+
+// The descriptor body of the production small-M prologue (one thread per plan tile).
+__global__ void plan_descriptors(const sm::PlanDescriptorArgs a, bool overlap) {
+    strix::cuda_core::resident_tail::enter_if(overlap);
+    sm::plan_descriptor(a, blockIdx.x * blockDim.x + threadIdx.x);
+}
 
 #define CK(x)                                                                                    \
     do {                                                                                         \
@@ -167,7 +173,7 @@ std::map<std::uint32_t, std::vector<float>> run(unsigned tokens, unsigned K, con
 
     const auto describe = [&](bool bf16) {
         sm::PlanDescriptorArgs d{dplan, p.max_ctas, p.tile_rows, dexperts, dbase, bf16 ? nullptr : dout, K, kOut, dtiles, dcount};
-        CK(strix::cuda_core::resident_tail::launch_step(sm::plan_descriptors, dim3(sm::cdiv(p.max_ctas, 128U)), dim3(128U), 0U,
+        CK(strix::cuda_core::resident_tail::launch_step(plan_descriptors, dim3(sm::cdiv(p.max_ctas, 128U)), dim3(128U), 0U,
                                                         nullptr, d));
     };
     gw::Args args{{dtiles, p.max_ctas, K, kOut, dcount, nullptr, p.tile_rows}, dbase, image};
@@ -262,9 +268,128 @@ std::map<std::uint32_t, std::vector<float>> run(unsigned tokens, unsigned K, con
     return result;
 }
 
+// Run the shipped split body and both fused halves from their production APIs.
+void fused_comparison(bool mx, std::mt19937& rng) {
+    namespace cuda_moe = strix::cuda::core::grouped_w4a4;
+    namespace small = strix::moe_core::expert_small_m;
+    namespace activation = strix::moe_core::expert_activation;
+    namespace grouped = strix::moe_core::grouped_rows;
+    constexpr unsigned hidden = 256U, intermediate = 128U;
+    constexpr float gate_cap = 4.F, up_cap = 25.F;
+    std::vector<packed::PackedMatrix> matrices;
+    std::vector<std::uint8_t*> weights;
+    std::uniform_int_distribution<unsigned> random_byte(0U, 255U), mx_magnitude(0x20U, 0x40U);
+    for (unsigned e = 0U; e < kExperts; ++e) {
+        for (const bool gate : {true, false}) {
+            const unsigned inputs = gate ? hidden : intermediate;
+            const unsigned outputs = gate ? 2U * intermediate : hidden;
+            const std::size_t elements = std::size_t{inputs} * outputs;
+            std::vector<std::uint8_t> codes(elements / (mx ? 1U : 2U));
+            std::vector<std::uint8_t> scales(elements / (mx ? 32U : 16U));
+            for (auto& code : codes)
+                code = static_cast<std::uint8_t>(mx ? mx_magnitude(rng) | (random_byte(rng) & 0x80U) : random_byte(rng));
+            for (auto& scale : scales)
+                scale = static_cast<std::uint8_t>((mx ? 120U : 38U) + random_byte(rng) % 4U);
+            auto* const dc = upload(codes);
+            auto* const ds = upload(scales);
+            weights.push_back(dc);
+            weights.push_back(ds);
+            matrices.push_back({dc, ds, outputs, inputs, mx ? 0.75F : 0.06F,
+                !mx && (e & 1U) ? packed::RowOrder::interleaved_halves : packed::RowOrder::contiguous});
+        }
+    }
+    auto* const bank = upload(matrices);
+    cudaStream_t stream{};
+    CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    std::normal_distribution<float> normal(0.F, 1.F);
+    for (const unsigned rows : {1U, 8U, 64U}) {
+        const auto l = small::layout(rows, kTopK, kExperts, hidden, intermediate, true);
+        std::vector<unsigned> ids, slots;
+        std::vector<float> route_weight, tokens(std::size_t{rows} * hidden);
+        for (unsigned row = 0U; row < rows; ++row) {
+            const auto one = route(row);
+            ids.insert(ids.end(), one.begin(), one.end());
+            // Identity CSR indices suffice here: the source weights are already in expert order per token.
+            for (unsigned slot = 0U; slot < kTopK; ++slot) {
+                slots.push_back(row * kTopK + slot);
+                route_weight.push_back(static_cast<float>(slot + 1U) / 36.F);
+            }
+            const float amplitude = row == 1U ? 0.F : 1.F + static_cast<float>(row % 8U);
+            for (unsigned j = 0U; j < hidden; ++j) tokens[row * hidden + j] = amplitude * normal(rng);
+        }
+        auto* const dev_ids = upload(ids);
+        auto* const dev_slots = upload(slots);
+        auto* const dev_weights = upload(route_weight);
+        auto* const input = upload(tokens);
+        std::uint8_t *arena{}, *image{};
+        float* output{};
+        const auto output_bytes = tokens.size() * sizeof(float);
+        CK(cudaMalloc(&arena, l.bytes));
+        CK(cudaMalloc(&image, gw::image_layout(rows, hidden).bytes));
+        CK(cudaMalloc(&output, output_bytes));
+        const cuda_moe::SmallMArgs a{mx, dev_ids, rows, kTopK, kExperts, hidden, intermediate,
+                                   dev_slots, dev_weights, nullptr, bank, arena, input, image,
+                                   gw::ScaleRule::nearest, gate_cap, up_cap};
+        auto* const fp32 = reinterpret_cast<float*>(arena + l.fp32);
+        auto* const bf16 = reinterpret_cast<std::uint16_t*>(arena + l.bf16);
+        CK(cudaMemsetAsync(arena, 0, l.bytes, stream));
+        bool activated = false;
+        CK(cuda_moe::small_m_gate(a, &activated, stream));
+        if (!activated)
+            CK(activation::launch({fp32, bf16, l.plan.rows, intermediate, 2U * intermediate, intermediate},
+                                  gate_cap, up_cap, stream));
+        CK(cuda_moe::small_m_down(a, stream));
+        CK(grouped::combine({fp32, hidden, reinterpret_cast<const unsigned*>(arena + l.combine_rows),
+                             reinterpret_cast<const float*>(arena + l.weights), rows, kTopK, hidden,
+                             output, hidden}, stream));
+        CK(cudaStreamSynchronize(stream));
+        std::vector<float> ref(tokens.size()), got(tokens.size()), replay(tokens.size());
+        CK(cudaMemcpy(ref.data(), output, output_bytes, cudaMemcpyDeviceToHost));
+
+        // Poison before the first run, then reuse the dirty arena without clearing counters in the test.
+        CK(cudaMemsetAsync(arena, 0xff, l.bytes, stream));
+        CK(cudaMemsetAsync(output, 0xff, output_bytes, stream));
+        CK(cuda_moe::small_m_fused(a, output, stream));
+        CK(cudaStreamSynchronize(stream));
+        CK(cudaMemcpy(got.data(), output, output_bytes, cudaMemcpyDeviceToHost));
+        CK(cudaMemsetAsync(output, 0xff, output_bytes, stream));
+        CK(cuda_moe::small_m_fused(a, output, stream));
+        CK(cudaStreamSynchronize(stream));
+        CK(cudaMemcpy(replay.data(), output, output_bytes, cudaMemcpyDeviceToHost));
+
+        double energy = 0.0, error = 0.0, worst = 0.0;
+        bool finite = true;
+        for (unsigned row = 0U; row < rows; ++row) {
+            double row_energy = 0.0, row_error = 0.0;
+            for (unsigned j = 0U; j < hidden; ++j) {
+                const auto i = std::size_t{row} * hidden + j;
+                finite = finite && std::isfinite(ref[i]) && std::isfinite(got[i]);
+                const double r = ref[i], d = static_cast<double>(got[i]) - r;
+                row_energy += r * r;
+                row_error += d * d;
+            }
+            if (row_energy == 0.0) finite = finite && row_error == 0.0;
+            else worst = std::max(worst, std::sqrt(row_error / row_energy));
+            energy += row_energy;
+            error += row_error;
+        }
+        const double nrmse = std::sqrt(error / energy);
+        std::printf("FUSED %s rows=%u NRMSE=%.6f worst_row=%.6f\n", mx ? "MXFP8" : "NVFP4", rows, nrmse, worst);
+        check(finite && energy > 0.0 &&
+              (mx ? std::memcmp(ref.data(), got.data(), output_bytes) == 0 : nrmse <= 0.20 && worst <= 0.30),
+              "fused vs split MoE", rows, hidden);
+        check(std::memcmp(got.data(), replay.data(), output_bytes) == 0, "fused repeat on dirty arena", rows, hidden);
+        CK(cudaFree(output)); CK(cudaFree(image)); CK(cudaFree(arena)); CK(cudaFree(input));
+        CK(cudaFree(dev_weights)); CK(cudaFree(dev_slots)); CK(cudaFree(dev_ids));
+    }
+    CK(cudaStreamDestroy(stream));
+    CK(cudaFree(bank));
+    for (auto* const weight : weights) CK(cudaFree(weight));
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     int device = 0;
     cudaDeviceProp prop{};
     CK(cudaGetDevice(&device));
@@ -274,6 +399,12 @@ int main() {
         return 0;
     }
     std::mt19937 rng(20261205U);
+    if (argc == 2 && std::strcmp(argv[1], "--fused-only") == 0) {
+        fused_comparison(false, rng);
+        fused_comparison(true, rng);
+        std::printf("%s (%d failures)\n", failures ? "FAIL" : "PASS", failures);
+        return failures ? 1 : 0;
+    }
     std::uniform_int_distribution<int> byte(0, 255), sc(0x28, 0x48);
     std::normal_distribution<float> normal(0.F, 1.F);
     for (const unsigned K : {1152U, 2304U}) {
@@ -311,6 +442,8 @@ int main() {
         CK(cudaFree(dexperts));
         for (auto* b : device_buffers) CK(cudaFree(b));
     }
+    fused_comparison(false, rng);
+    fused_comparison(true, rng);
     std::printf("%s (%d failures)\n", failures ? "FAIL" : "PASS", failures);
     return failures ? 1 : 0;
 }

@@ -145,9 +145,8 @@ struct HipKnownPromptBackend::Impl {
         bool window_attempted = false;
         started = true;
         try {
-            if (partial && (!window->supports_tiled_prefill() || rows < 16U || rows % 8U || rows > window->logical_rows() ||
-                    window->output_policy() == KnownWindowOutputPolicy::all_rows || all_rows_sink))
-                throw std::invalid_argument("known prompt partial block needs 16..T rows in multiples of 8 on a terminal-row or state-only tiled owner");
+            if (partial && (!window->supports_tiled_prefill() || rows < 16U || rows % 8U || rows > window->logical_rows()))
+                throw std::invalid_argument("known prompt partial block needs 16..T rows in multiples of 8 on a tiled owner");
             guard->require_original();
             const auto policy=window->output_policy();
             validate_known_window_output_policy(policy);

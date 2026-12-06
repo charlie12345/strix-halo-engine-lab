@@ -33,14 +33,14 @@ PromptLinearF32 site(const Q8Rows& v) {
 
 static_assert(kMinRows == q8_rows::tiled::kBM, "the published admission rows are the tile rows");
 
-bool supports_q8_f16(const Q8Rows& v) {
+bool supports_q8_f16(const Q8Rows& v, std::uint32_t min_rows) {
     namespace tile = q8_rows::tiled;
-    return v.rows >= kMinRows && view_contract(v) && tile::supported(site(v), v.rows, tile::kF32) &&
+    return v.rows != 0U && v.rows >= min_rows && view_contract(v) && tile::supported(site(v), v.rows, tile::kF32) &&
            hip::arch::detail::current_device_caps().rdna3_refusal.empty();
 }
 
-bool try_q8_f16(const Q8Rows& v, void* stream) {
-    if (!supports_q8_f16(v)) return false;
+bool try_q8_f16(const Q8Rows& v, void* stream, std::uint32_t min_rows) {
+    if (!supports_q8_f16(v, min_rows)) return false;
     namespace tile = q8_rows::tiled;
     // launch(site, rows, stream, any_order = false, mode = kF32, raster_m = 0, form_id = 0):
     // queued after the previous kernel; FP32 rows converted to FP16 inline (no scratch image);

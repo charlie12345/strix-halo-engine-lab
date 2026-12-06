@@ -28,12 +28,14 @@ struct Q8Rows {
            reinterpret_cast<std::uintptr_t>(v.input) % 16U == 0U && (v.bias == nullptr || v.round_bf16);
 }
 
-// Rows of one tile: views of fewer rows are declined (the caller keeps its own route). Route plans that must agree
-// with this admission (strix/prefill_dense_plan.hpp DenseRule::prompt_min_rows) read it from here.
+// Rows of one tile: by default views of fewer rows are declined (the caller keeps its own route). A caller whose route
+// is pinned for a whole prompt (strix/prefill_dense_plan.hpp prompt_route_pin: every call of the prompt on the tile,
+// whatever its rows) passes min_rows = 1: every output row is its own FP16 chain over K and a partial tile clamps its
+// staged rows and stores only its own, so a row's bits do not depend on the rows of its call. Pins read kMinRows here.
 inline constexpr std::uint32_t kMinRows = 256U;
 
-[[nodiscard]] bool supports_q8_f16(const Q8Rows& rows);
+[[nodiscard]] bool supports_q8_f16(const Q8Rows& rows, std::uint32_t min_rows = kMinRows);
 // False means the view was declined and nothing was enqueued.
-[[nodiscard]] bool try_q8_f16(const Q8Rows& rows, void* stream);
+[[nodiscard]] bool try_q8_f16(const Q8Rows& rows, void* stream, std::uint32_t min_rows = kMinRows);
 
 }  // namespace strix::core::prompt_projection

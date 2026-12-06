@@ -159,6 +159,10 @@ struct PrefillOptions {
     std::uint32_t group_rows = 64;
 };
 
+// Rows of the explicit prompt tile (core::prompt_projection::kMinRows, checked where both are visible): a prompt of at
+// least this many rows pins the tile on every call (DevicePrefill::prompt_route); a shorter prompt never takes it.
+inline constexpr std::uint32_t kPromptTileRows = 256U;
+
 // Layer admission of prompt_q8_f16 (the explicit Q8 FP16 prompt projection): the lever is on, the FP16 backend is
 // off (fp16_dense wins), the layer lies in the approximate-layer window [approx_layer_first, approx_layer_end) the
 // other non-exact prefill levers honor, and below exact_dense_from (the decoder layers the bounded replay pins to the
@@ -389,6 +393,18 @@ public:
     // Continue a sequence from a state (another run's export, read from a file): rings, caches, carries, the Engram
     // history of state.tokens and the rows so far = state.position (a multiple of window_rows); then extend().
     void import_state(const AttentionState& state);
+    // The explicit prompt tile's whole-prompt route pin (strix/prefill_dense_plan.hpp prompt_route_pin; 0 off, 1 the tile
+    // on every q_a / kv / q_b call of the prompt's admitted layers): resolved from the rows of the WHOLE prompt, never
+    // from a piece, so the route a prompt gets is independent of its pieces and cache hits. A prefix cache files states
+    // under it and looks a prompt up with it (PrefixCache::lookup route). 0 whatever the rows when the tile is off.
+    [[nodiscard]] std::uint8_t prompt_route(std::uint64_t prompt_rows) const noexcept;
+    // Declares the rows of the whole prompt whose pieces the next run / extend / begin_* starts (a caller that cuts a
+    // prompt, or resumes it from a cached prefix, declares it before the first piece; consumed by that run). A fresh
+    // sequence (run) takes the declared prompt's pin, else its own rows'. A continuation (extend after run or
+    // import_state) keeps its sequence's pin (the first run's, or the imported state's AttentionState::prompt_route);
+    // a declared prompt of another pin throws std::logic_error (never a mixed-route state). export_state* record the
+    // sequence's pin in AttentionState::prompt_route. Without a lever the pin is 0 and nothing changes.
+    void set_prompt_rows(std::uint64_t prompt_rows);
     // In-run snapshots (the serve's --prefix-inrun-snapshots): positions p of the next run / extend / begin_* (P0 < p <
     // P0 + rows, multiples of window_rows) where that run also keeps the attention state, so a prefix cache snapshots p
     // without splitting the run there (a split reads every expert once more and replays the cone again). The decoder
@@ -446,8 +462,9 @@ public:
     // strix/ds41_dense_plan.hpp: a call's bits depend on its route and K split, never on its rows), the relaxed MoE's
     // products are per row (grouping changes which rows share an expert's weights, not a row's sum); BF16 / f16wmma
     // attention run per window on the member's own view. The explicit prompt tile (prompt_q8_f16) groups by the same
-    // plan: a site runs the tile only where every member's solo call took it (route prompt_tile, each member at or above
-    // the tile's 256 rows), and members below the tile share the pass with the tile off at that site; its group
+    // plan: a site runs the tile only where every member's solo run took it (route prompt_tile: each member's whole
+    // prompt at or above the tile's 256 rows pins it on every call), and members below the tile share the pass with the
+    // tile off at that site; its group
     // identity is pending on a device (strix::ds41::kGroupPromptTileQualified: explicit group requests only). Still
     // solo (limits of this implementation, not of the math):
     //   prompt-tile-rope-image-rows     the prompt tile with FAST dense rows above its 256 tile rows: q_b's RoPE image
@@ -481,6 +498,11 @@ public:
         return nullptr;
     }
     [[nodiscard]] static bool group_options_supported(const PrefillOptions& o) noexcept { return group_decline_reason(o) == nullptr; }
+    // The whole-prompt route pin of the explicit prompt tile for options `o` (prompt_route on a constructed object).
+    [[nodiscard]] static bool prompt_tile_lever(const PrefillOptions& o) noexcept { return o.prompt_q8_f16 && !o.fp16_dense; }
+    [[nodiscard]] static std::uint8_t prompt_route_of(const PrefillOptions& o, std::uint64_t prompt_rows) noexcept {
+        return static_cast<std::uint8_t>(prefill_plan::prompt_route_pin(prompt_tile_lever(o), prompt_rows, kPromptTileRows));
+    }
     // The PrefillOptions part of the per-object lever resolution: the request's values, then the current environment
     // (the FAST profile strix/ds41_fast_profile.hpp, STRIX_DS41_PREFILL_FP16_* / _BF16_ATTN / _APPROX_LAYERS). ONE
     // resolver: Impl::resolve_levers (constructor and apply_levers) and the serve's group admission

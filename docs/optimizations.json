@@ -48,7 +48,7 @@
     "flag_or_env": "none (always on)",
     "default": "ON in all profiles",
     "status": "shared core; private copy and build option removed",
-    "home": "src/core/hadamard.hpp (observer trait); src/gemma4/exl3/device.hip (Gemma 4 EXL3 adapter)",
+    "home": "src/core/hadamard.hpp (observer trait); src/core/lowprec_hip/exl3_device.hip (Gemma 4 EXL3 adapter)",
     "exact": "Same butterflies, order, scale and flags as the removed private copy; device ids check by ticket.",
     "gain": "Unmeasured.",
     "preconditions": "Gemma 4 HIP device build with an EXL3 pack; fresh state and separate caches per build.",

@@ -943,7 +943,7 @@ std::uint64_t plan_identity(const LaunchPlan& plan) {
             name(stage.decl->out);
             name(stage.decl->operand.tensor);
             number(static_cast<std::uint32_t>(stage.layer));
-            byte(static_cast<std::uint8_t>(stage.format));
+            byte(format_identity_code(stage.format));
         }
     };
     number(plan.launches.size());

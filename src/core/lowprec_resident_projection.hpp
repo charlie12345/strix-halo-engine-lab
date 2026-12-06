@@ -115,6 +115,7 @@ struct RowWeightScalarMatrix {
         case TensorWeight::w6_group32: return weight::kQ6P32WeightStorage;
         case TensorWeight::w8_group32: return weight::kQ8WeightStorage;
         case TensorWeight::bf16: return weight::kBf16WeightStorage;
+        default: break;
     }
     return {};
 }

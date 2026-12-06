@@ -20,7 +20,7 @@ if errorlevel 1 exit /b 1
 cd /d "$build"
 cl /nologo /std:c++20 /O2 /EHsc /fp:strict /I"$cuda\include" "$PSScriptRoot\host_tests.cpp" /Fe:host_tests.exe /Fo:host_tests.obj
 if errorlevel 1 exit /b 1
-"$cuda\bin\nvcc.exe" -O3 -arch=sm_120 --fmad=false -ftz=false -prec-div=true -prec-sqrt=true -std=c++20 -I"$cutlass\include" -I"$repo\src" -I"$repo\include" -Xcompiler "/fp:strict /EHsc /O2 /MD /arch:AVX2" -Xptxas=-v "$repo\src\cuda\core\moe_trellis.cu" "$PSScriptRoot\bench.cu" -o glm_native_bench.exe
+"$cuda\bin\nvcc.exe" -O3 -arch=sm_120 --fmad=false -ftz=false -prec-div=true -prec-sqrt=true -std=c++20 -I"$cutlass\include" -I"$repo\src" -I"$repo\include" -Xcompiler "/fp:strict /EHsc /O2 /MD /arch:AVX2" -Xptxas=-v "$repo\src\cuda\core\lowprec\moe_trellis.cu" "$PSScriptRoot\bench.cu" -o glm_native_bench.exe
 if errorlevel 1 exit /b 1
 cl /nologo /std:c++20 /O2 /EHsc /fp:strict "$PSScriptRoot\kda_host_tests.cpp" /Fe:kda_host_tests.exe /Fo:kda_host_tests.obj
 if errorlevel 1 exit /b 1
@@ -28,7 +28,7 @@ if errorlevel 1 exit /b 1
 if errorlevel 1 exit /b 1
 cl /nologo /std:c++20 /O2 /EHsc /fp:strict "$PSScriptRoot\dsa_host_tests.cpp" /Fe:dsa_host_tests.exe /Fo:dsa_host_tests.obj
 if errorlevel 1 exit /b 1
-"$cuda\bin\nvcc.exe" -O3 -arch=sm_120 --fmad=false -ftz=false -prec-div=true -prec-sqrt=true -std=c++20 -I"$cutlass\include" -I"$repo\src" -I"$repo\include" -Xcompiler "/fp:strict /EHsc /O2 /MD /arch:AVX2" -Xptxas=-v "$repo\src\cuda\core\moe_trellis.cu" "$PSScriptRoot\..\dsa.cu" "$PSScriptRoot\dsa_bench.cu" -o glm_dsa_bench.exe
+"$cuda\bin\nvcc.exe" -O3 -arch=sm_120 --fmad=false -ftz=false -prec-div=true -prec-sqrt=true -std=c++20 -I"$cutlass\include" -I"$repo\src" -I"$repo\include" -Xcompiler "/fp:strict /EHsc /O2 /MD /arch:AVX2" -Xptxas=-v "$repo\src\cuda\core\lowprec\moe_trellis.cu" "$PSScriptRoot\..\dsa.cu" "$PSScriptRoot\dsa_bench.cu" -o glm_dsa_bench.exe
 if errorlevel 1 exit /b 1
 "$cuda\bin\cuobjdump.exe" --dump-sass glm_dsa_bench.exe > glm_dsa_bench.sass
 if errorlevel 1 exit /b 1

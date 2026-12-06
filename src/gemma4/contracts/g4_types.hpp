@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/weight/decoder_format.hpp"
 #include "strix/prefill_row_liveness.hpp"
 #include "strix/weight/types.hpp"
 
@@ -12,7 +13,7 @@
 
 namespace strix::gemma4 {
 
-enum class WeightFormat { bf16, f32, q8_0, q4_k, q6_k, exl3_mul1 };
+using WeightFormat = ::strix::weight::DecoderFormat;
 enum class AttentionKind { sliding, global };
 // Final-norm hidden rows a drafter reads from a target pass (engine <-> prefill contract). last_committed: only the
 // pass's last committed row (MTP: its single carried state); all_rows: every row (EAGLE stages the sequence). The

@@ -1,4 +1,5 @@
 #include "moe_core/hip_bf16_dot2.hpp"
+#include "strix/weight/decoder_format.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/numeric/bf16_bits.hpp"
@@ -106,20 +107,7 @@ static_assert(sizeof(Q51Block) == 24);
 static_assert(sizeof(Q4KBlock) == 144);
 static_assert(sizeof(Q5KBlock) == 176);
 
-enum class WeightKind {
-    f32,
-    f16,
-    bf16,
-    q8_0,
-    iq4_nl,
-    iq4_xs,
-    q5_1,
-    q4_k,
-    q5_k,
-#define STRIX_GGML_KIND_ENUM(kind, type) kind,
-    STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_ENUM)
-#undef STRIX_GGML_KIND_ENUM
-};
+using WeightKind = ::strix::weight::DecoderFormat;
 
 struct TensorPair {
     const ManifestTensor* manifest = nullptr;
@@ -866,6 +854,7 @@ void launch_projection_by_kind(
 #define STRIX_GGML_KIND_CASE(k, type) case WeightKind::k: STRIX_PROJECT_CASE(k); break;
     STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_CASE)
 #undef STRIX_GGML_KIND_CASE
+        default: break;
     }
 #undef STRIX_PROJECT_CASE
     check_hip(
@@ -899,6 +888,7 @@ void launch_down_by_kind(
 #define STRIX_GGML_KIND_CASE(k, type) case WeightKind::k: STRIX_DOWN_CASE(k); break;
     STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_CASE)
 #undef STRIX_GGML_KIND_CASE
+        default: break;
     }
 #undef STRIX_DOWN_CASE
     check_hip(
@@ -1202,6 +1192,7 @@ void exact_grouped_project(WeightKind kind, ExactAddr<const In> input, std::uint
 #define STRIX_GGML_KIND_CASE(k, type) case WeightKind::k: STRIX_EXACT_CASE(k); break;
     STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_CASE)
 #undef STRIX_GGML_KIND_CASE
+        default: break;
     }
 #undef STRIX_EXACT_CASE
     check_hip(hipGetLastError(), "exact grouped projection");

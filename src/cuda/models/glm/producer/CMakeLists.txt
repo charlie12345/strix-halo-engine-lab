@@ -78,7 +78,7 @@ set_tests_properties(producer_decode_host PROPERTIES FIXTURES_SETUP glm_decode_r
 add_test(NAME producer_decode_python COMMAND python -B "${REPO}/tests/glm_native/test_decode.py" --build "${CMAKE_BINARY_DIR}" --receipt "${GLM_DECODE_RECEIPT}")
 set_tests_properties(producer_decode_python PROPERTIES FIXTURES_REQUIRED glm_decode_receipt)
 set(CUDA_CORE "${REPO}/src/cuda/core")
-add_library(producer_native STATIC "${CUDA_CORE}/moe_trellis.cu")
+add_library(producer_native STATIC "${CUDA_CORE}/lowprec/moe_trellis.cu")
 add_library(producer_head STATIC "${CUDA_CORE}/trellis_head.cu")
 add_library(producer_kda STATIC "${CUDA_CORE}/kda.cu")
 add_library(producer_dsa STATIC "../dsa.cu")

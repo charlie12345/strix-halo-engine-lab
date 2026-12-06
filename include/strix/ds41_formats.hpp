@@ -5,6 +5,7 @@
 // and the reference of every device product, evaluated in the device's exact operation order so
 // that host and device results are bitwise comparable.
 
+#include "strix/weight/decoder_format.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -39,7 +40,7 @@ inline constexpr std::size_t cb4_block_bytes = 18;
 inline constexpr std::size_t u5_block_bytes = 22;
 inline constexpr std::size_t u6_block_bytes = 26;
 
-enum class WeightFormat : std::uint32_t { iq2_xxs = 0, q2_k = 1, mxfp4 = 2, q8_0 = 3, cb4 = 4, u5 = 5, u6 = 6 };
+using WeightFormat = ::strix::weight::DecoderFormat;
 [[nodiscard]] constexpr std::size_t block_elements(WeightFormat format) noexcept {
     return format == WeightFormat::mxfp4 ? mxfp4_block_elements
         : format == WeightFormat::q8_0   ? q8_0_block_elements

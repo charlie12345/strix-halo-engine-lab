@@ -13,6 +13,7 @@
 //         microscaled.hpp pack_mxfp4_row_blocks: split MXFP4 with the block scale copied in front of its 32 columns);
 //         weight = e2m1(nibble) * e8m0(scale), the one FP32 product of decode_mxfp4_row. A 16-chunk is half a block
 //         (8 nibble bytes), never crossing one; the 17-byte stride keeps the payload byte aligned only.
+#include "strix/weight/decoder_format.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
 #include "strix/weight/host_lowbit.hpp"
 
@@ -35,7 +36,7 @@
 
 namespace strix::core::weight_decode {
 
-enum class Format : std::uint8_t { bf16, q8_0, q4_g64, q6_g64, e4m3_b128, mxfp4_b32, sp2_b32 };
+using Format = ::strix::weight::DecoderFormat;
 enum class HalfScale : std::uint8_t { hardware, software };
 // The shared Q4 operand source trait. Other formats keep their incumbent source.
 enum class Q4Source : std::uint8_t { packed_alu, expanded_global, expanded_texture };

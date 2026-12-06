@@ -27,7 +27,7 @@ std::uint64_t row_bytes(Format f, std::uint64_t width) {
             // One scale byte per block. NVFP4 outer scales belong to the tensor or expert.
             return width / info.block_elements * (info.block_bytes + 1U);
         }
-        case Format::none: break;
+        default: break;
     }
     throw std::invalid_argument("stage graph: operand without a format");
 }

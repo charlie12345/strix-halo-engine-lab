@@ -2414,7 +2414,7 @@ Replaces staged shared-down submission with one declared fused launch.
 - **Exactness evidence:** The published two-node gates compare both ranks with the reference: prefill logits, decode token IDs, verify rows and batch rows. Keep the same Q2 experts, dense overlay and trellis packs in both arms.
 - **Off switch:** STRIX_DS41_SHARED_DOWN_FUSED=0
 - **Measured gain:** -
-- **Public evidence:** [Two-node defaults](models/deepseek-v4.1/production-defaults.md), [startup probe](../src/hip_ds41_trellis.hip)
+- **Public evidence:** [Two-node defaults](models/deepseek-v4.1/production-defaults.md), [startup probe](../src/core/lowprec_hip/ds41_trellis.hip)
 
 <a id="ds-moe7"></a>
 

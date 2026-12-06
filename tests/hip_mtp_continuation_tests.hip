@@ -52,15 +52,18 @@ int main() {
         hip_check(hipMalloc(&observed,sizeof(Readback)),"continuation device readback");
         const auto free_device = [](void* p) { (void)hipFree(p); };
         const std::unique_ptr<void,decltype(free_device)> device_readback(observed,free_device);
-        void* allocation = nullptr;
-        hip_check(hipHostMalloc(&allocation,2U*sizeof(MappedRows),hipHostMallocMapped | hipHostMallocCoherent),
-            "continuation mapped verification rows");
-        const auto free_host = [](void* p) { (void)hipHostFree(p); };
-        const std::unique_ptr<void,decltype(free_host)> host_rows(allocation,free_host);
-        auto* rows = static_cast<MappedRows*>(allocation);
-        void* device_rows = nullptr;
-        hip_check(hipHostGetDevicePointer(&device_rows,allocation,0),"continuation device verification rows");
-        const auto* mapped = static_cast<const MappedRows*>(device_rows);
+        struct HostFree { void operator()(MappedRows* p) const noexcept { (void)hipHostFree(p); } };
+        std::array<std::unique_ptr<MappedRows,HostFree>,2> rows;
+        std::array<const MappedRows*,2> mapped{};
+        for (std::size_t slot = 0; slot < rows.size(); ++slot) {
+            void* allocation = nullptr;
+            hip_check(hipHostMalloc(&allocation,sizeof(MappedRows),hipHostMallocMapped | hipHostMallocCoherent),
+                "continuation mapped verification rows");
+            rows[slot].reset(static_cast<MappedRows*>(allocation));
+            void* device_rows = nullptr;
+            hip_check(hipHostGetDevicePointer(&device_rows,allocation,0),"continuation device verification rows");
+            mapped[slot] = static_cast<const MappedRows*>(device_rows);
+        }
 
         const std::array<std::uint32_t,3> drafts{4U,5U,6U};
         constexpr std::uint64_t start = (1ULL<<32U)+17U;
@@ -68,8 +71,8 @@ int main() {
         const auto enqueue = [&](std::size_t slot, std::uint64_t epoch, std::uint64_t position,
                                  std::array<strix::HipGreedyRowsReply,4> replies, std::uint32_t bank,
                                  std::span<const std::uint32_t> stops = {}) {
-            rows[slot] = {replies,{2U,bank}};
-            slots[slot]->enqueue(rows[slot].replies.data(),&mapped[slot].gdn,streams.producer,
+            *rows[slot] = {replies,{2U,bank}};
+            slots[slot]->enqueue(rows[slot]->replies.data(),&mapped[slot]->gdn,streams.producer,
                 position,3U,drafts,4U,5U,stops,epoch);
         };
         enqueue(0U,UINT64_MAX,start,{{{4U,0U},{9U,0U},{6U,0U},{1U,0U}}},0U);

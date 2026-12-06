@@ -200,6 +200,8 @@ std::vector<std::vector<std::uint64_t>> rotate_pair(const strix::pair::DecodeCoh
             }
         } catch (const std::exception& e) {
             follower_error = e.what();
+            up.send({'e', 0U, {}, {}});  // unblock the lead: a protocol bug fails instead of hanging
+            while (down.receive().op != 'x') {}
         }
     });
     std::vector<std::uint64_t> lead(lanes, 11U), token(lanes, 1U);
@@ -221,6 +223,7 @@ std::vector<std::vector<std::uint64_t>> rotate_pair(const strix::pair::DecodeCoh
             },
             [&](std::size_t c) {
                 const auto r = up.receive();
+                if (r.op != 'r') throw std::runtime_error("follower failed");
                 if (r.cohort != c || r.lanes != cohorts[c]) throw std::runtime_error("reply out of issue order");
                 for (std::size_t i = 0; i < r.lanes.size(); ++i) {
                     token[r.lanes[i]] = r.values[i];
@@ -368,7 +371,7 @@ int main() try {
             for (std::size_t c = 0; c < 2; ++c)
                 for (const auto lane : cohorts[c])
                     require(ids[lane] == serial_lane(rounds[c]), "rotated ids == per-lane serial ids");
-            require(st.rounds == rounds, "every cohort ran its rounds");
+            require(st.rounds[0] == rounds[0] && st.rounds[1] == rounds[1], "every cohort ran its rounds");
         }
     }
     {  // closed forms == event simulation of the drivers
@@ -403,7 +406,8 @@ int main() try {
         // not row-invariant: never rotated (EXACT)
         in.rows_invariant = false;
         c = strix::pair::choose_decode_shape(in);
-        require(c.shape != strix::pair::DecodeShape::rotated && std::isinf(c.rotated_ms), "no rotation without invariance");
+        require(c.shape == strix::pair::DecodeShape::grouped && std::isinf(c.rotated_ms) && std::isinf(c.lanes_ms),
+                "no rotation and no lanes without invariance");
         bool threw = false;
         in.link = {};
         try { (void)strix::pair::choose_decode_shape(in); } catch (const std::invalid_argument&) { threw = true; }

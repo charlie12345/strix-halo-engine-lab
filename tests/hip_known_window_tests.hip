@@ -1980,7 +1980,7 @@ bool family_window_fold(SerialOp inject_op, std::uint32_t inject_layer, bool com
     register_hip_hyper_mix_kernel_variant(model, binding, config, registry);
     require(registry.variants().size() == 1U, "HC serial selection is ambiguous");
     const auto mix_id = registry.variants().front().id;
-    HipElementwiseLauncherConfig elementwise{2560U, 4U, activation};
+    HipElementwiseLauncherConfig elementwise{2560U, 4U, activation, {}};
     const auto inject_launcher = make_hip_inject_launcher("hip.inject.test", &elementwise);
     const auto combine_launcher = make_hip_moe_combine_launcher("hip.moe_combine.test", &elementwise);
     const auto contexts = [&](const ExecutionStep& s, std::string_view id) {
@@ -2134,7 +2134,7 @@ bool family_hyper_inject_rows(SerialOp inject_op, std::uint32_t inject_layer, st
     register_hip_hyper_mix_kernel_variant(model, binding, config, registry);
     require(registry.variants().size() == 1U, "HC serial selection is ambiguous");
     const auto mix_id = registry.variants().front().id;
-    HipElementwiseLauncherConfig elementwise{2560U, 4U, activation};
+    HipElementwiseLauncherConfig elementwise{2560U, 4U, activation, {}};
     const auto inject_launcher = make_hip_inject_launcher("hip.inject.test", &elementwise);
     const auto contexts = [&](const ExecutionStep& s, std::string_view id) {
         std::vector<ExecutionDispatchContext> out(count);
@@ -2524,7 +2524,7 @@ struct RowsStepFixture {
     ExecutionTensorAccessPlan access;
     std::shared_ptr<const WaveRouterManifestAdmission> admission;
     ExecutionRuntimeResources resources;
-    HipElementwiseLauncherConfig elementwise{2560U, 4U, HipActivationStorage::bf16};
+    HipElementwiseLauncherConfig elementwise{2560U, 4U, HipActivationStorage::bf16, {}};
     std::vector<unsigned char> seed;
     const std::uint32_t rows;
     explicit RowsStepFixture(std::uint32_t row_count, std::uint32_t router_type = 0U) : rows(row_count) {

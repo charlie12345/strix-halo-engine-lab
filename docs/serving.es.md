@@ -6,6 +6,15 @@ Cada motor incluye un servidor. Esta página es el punto de entrada: qué servid
 exponerlo con seguridad. Los resultados medidos del servicio están en las páginas de los modelos; los contratos de
 petición, las opciones y las puertas están en [docs/engine/serving/serving.md](engine/serving/serving.md).
 
+Usa `strix-serve --model MODELO` para una familia con una fábrica de servicio
+enlazada. El lanzador lee el registro de modelos e inicia el servicio HTTP
+compartido con el adaptador elegido. `--list-models` y `--inspect` muestran las
+entradas registradas y la disponibilidad de sus fábricas. `--family-inspect`
+delega la validación en la familia enlazada. La CLI y el servidor usan el mismo
+resolvedor de perfiles. Con las mismas entradas, modelo, backend, tier y valores
+efectivos de palancas, ambos puntos de entrada deben producir la misma salida.
+[Lanzador compartido](engine/session-layer.es.md) · [Especificación del modelo](model-specification.es.md)
+
 | Motor | Servidor | Funciones de servicio | Resultados medidos |
 |---|---|---|---|
 | Qwen3.8-Flash-Next | `strix-hip-decode-token --http-serve` | rutas de chat, completions y Responses sin estado compatibles con OpenAI/Anthropic; slots de petición dimensionados según la memoria (`--http-batch N`); prefill por tiles automático (primero T8192, tiles menores bajo presión de memoria); el decode sigue transmitiendo dentro de los bloques de prompt largos y las peticiones cortas se anidan en un prompt largo en pausa; caché certificada de estado de prefijo; JSON restringido, presupuestos de razonamiento, logprobs, transformaciones de logits, progreso SSE; pool MTP de QSA en el runner único; dos réplicas tras el router TensorMeld | [página de Qwen](models/qwen3.8/README.es.md#how-fast) |

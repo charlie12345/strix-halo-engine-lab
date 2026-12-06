@@ -14,6 +14,23 @@ Engines named below: Qwen (Qwen 3.8, `src/` top level and `include/strix/qwen_*`
 (`src/gemma4/`), and the vision tower (`src/vision/`). "Users" lists the files that include the shared header on
 the main branch; it is a starting point for reading, not a full call graph.
 
+## Execution and weight admission
+
+The [exec catalogue](../../include/strix/exec/catalog.hpp) describes shared
+operation forms for HIP and CUDA. The model's TOML graph and family data provide
+stage, tensor and state information. Backend bindings select launchers and bind
+buffers. Shared operator bodies live in their common HIP and CUDA kernel homes.
+[Model specifications](../model-specification.md)
+
+GGUF, safetensors and Strix pack container readers live in
+[`src/weight/readers/`](../../src/weight/readers/). Shared admission maps tensor
+roles to shapes and storage formats. `include/strix/weight/formats/` defines format
+semantics, while the [low-precision capability table](../../include/strix/lowprec/capability.hpp)
+describes the instruction classes and tiles available on each architecture. A route
+needs a readable container, an admitted format and a compatible backend operation.
+Existing family adapters can retain their loaded views while sharing reader and
+admission logic. [Weight formats](weight-formats.md)
+
 ## Summary
 
 | Component | Home | Main files / types | What an engine binds | Users today | Deeper docs |

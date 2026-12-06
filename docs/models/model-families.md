@@ -36,15 +36,19 @@ registration does not migrate that registry or a rank executable.
   unresolved for missing attributable provenance. Host fixtures do not
   establish model fidelity or native performance, and both-rank qualification
   remains pending.
-- **Qwen, DeepSeek, GLM and other serve/rank entry points** retain their existing
-  family paths. Rank-main unification is outside the completed serving slice.
+- **Qwen HIP, Hy4, ERNIE and Inkling 2 Mini** register shared service factories
+  when their service targets are built. DeepSeek and GLM continue to use their
+  own rank entry points. Use `strix-serve --list-models` to inspect the factories
+  in the current binary.
 
-`STRIX_LEGACY_MAINS` defaults OFF for the Gemma4 and MiniMax compatibility entries; they still build when named
-as targets (`strix-gemma4-serve`, `strix-minimax-serve`), and ON puts them back in the default build.
-OFF retains family libraries, the new server and tests. Gemma4 and MiniMax factories
-are explicitly linked by `strix_session_link_services`; a new family still needs
-root build integration and an explicit factory reference. The future architecture
-proposal is not the current build contract.
+`STRIX_LEGACY_MAINS` controls inclusion of the Gemma4 and MiniMax compatibility
+executables in the default build. With the compatibility-target build split,
+`OFF` leaves them available by explicit target name and omits them from the
+default build and packages. The shared server, family libraries and tests are
+available with the option off. Register a family factory with
+`strix_serve_register_engine` so the shell can install it from the generated table.
+[Shared serve shell](../engine/session-layer.md#shell-build-and-inspection) ·
+[Español](../engine/session-layer.es.md)
 
 Preserve provenance for adopted code, dependencies, model assets and official
 mathematical or ISA references. Keep external review correspondence and

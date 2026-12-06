@@ -10,10 +10,13 @@ work as it stood on their date; documents marked **Superseded** name their repla
 - [Getting started: requirements, build and run](getting-started/README.md) ([Español](getting-started/README.es.md)): Requirements per engine, the complete build, where each engine's launch command lives.
 - [Install the release packages](install.md) ([Español](install.es.md)): Support matrix (OS x backend x arch, qualified or not), runtime dependencies, DEB / RPM / tar.gz / Windows ZIP, service, smoke test, package build kit (`packaging/`).
 - [Using a discrete GPU (optional)](discrete-gpu.md) ([Español](discrete-gpu.es.md)): Tested card, driver and CUDA, what runs where for each NVIDIA route, measured gains, when a route does not help, pinning the GPU, troubleshooting.
-- [Model specifications](model-specification.md) describe how checkpoints, execution stages and drafters bind to the shared core.
+- [Model specifications](model-specification.md) ([Español](model-specification.es.md)) describe how checkpoints, execution stages and drafters bind to the HIP and CUDA catalogue.
+- [Topology and N-node partitions](engine/topology.md) ([Español](engine/topology.es.md)) cover cluster facts, predicted placements and bound routes.
+- [Shared weight and execution owners](engine/shared-cores.md#execution-and-weight-admission) ([Español](engine/shared-cores.es.md#ejecución-y-admisión-de-pesos)) map readers, formats and device capability admission.
+- [Shared serve shell](engine/session-layer.md#shell-build-and-inspection) ([Español](engine/session-layer.es.md)) describes registry selection, inspection and the HTTP lifecycle.
 - [Device profiles and rank splits](devices.md#adding-or-tuning-a-profile-unequal-pairs) cover tunable per-rank budgets and placement.
 - [Engine reference](getting-started/engine-reference.md): Decode configuration, build options, full CLI, prefill, draft vocab, env switches, repo layout, docs map.
-- [Toggles](toggles.md) ([Español](toggles.es.md)): Every switch, its default, profiles, the regime rule, CLI flags, CMake options and env index.
+- [Toggles](toggles.md) ([Español](toggles.es.md)): Profile selection, the generated lever registry, CLI flags, CMake options and environment controls.
 
 ## Models
 

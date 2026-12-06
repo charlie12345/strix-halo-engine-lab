@@ -13,6 +13,23 @@ Motores citados: Qwen (Qwen 3.8, nivel superior de `src/` e `include/strix/qwen_
 (`src/gemma4/`) y la torre de visión (`src/vision/`). "Usuarios" lista los ficheros que incluyen la cabecera
 compartida en la rama principal; es un punto de partida para leer, no un grafo de llamadas completo.
 
+## Ejecución y admisión de pesos
+
+El [catálogo de ejecución](../../include/strix/exec/catalog.hpp) describe las formas
+de operación compartidas para HIP y CUDA. El grafo TOML y los datos de familia
+aportan las etapas, tensores y estado. Los enlaces de backend eligen lanzadores y
+enlazan los búferes. Los cuerpos de los operadores viven en los directorios de
+kernels compartidos de HIP y CUDA. [Especificación del modelo](../model-specification.es.md)
+
+Los lectores de los contenedores GGUF, safetensors y Strix pack están en
+[`src/weight/readers/`](../../src/weight/readers/). La admisión compartida asigna los
+roles de tensor a sus formas y formatos de almacenamiento. `include/strix/weight/formats/`
+define la semántica de cada formato y la [tabla de capacidades de baja precisión](../../include/strix/lowprec/capability.hpp)
+describe las clases de instrucciones y los mosaicos de cada arquitectura. Una ruta
+requiere un contenedor legible, un formato admitido y una operación de backend
+compatible. Los adaptadores existentes pueden conservar sus vistas de pesos y
+compartir la lógica de lectura y admisión. [Formatos de pesos](weight-formats.md)
+
 ## Resumen
 
 | Componente | Hogar | Ficheros / tipos principales | Qué enlaza un motor | Usuarios hoy | Documentación |

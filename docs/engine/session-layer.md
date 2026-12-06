@@ -1,5 +1,18 @@
 # Shared serve runtime
 
+*[Español](session-layer.es.md)*
+
+`strix-serve` selects a registry entry and the linked family factory. Factories are
+registered with `strix_serve_register_engine` in CMake and installed by
+`src/serve/run.cpp`. The shell owns listener startup and shutdown. It passes
+the selected model and resolved profile to the family, which binds execution and
+supplies a session runtime. Backends can bind a shared catalogue program or an
+existing compiled route. [Model specifications](../model-specification.md)
+
+Gemma4, MiniMax, Qwen HIP, Hy4, ERNIE and Inkling 2 Mini have registration hooks.
+`strix-serve --list-models` reports the registry rows and factories available
+in the current build. DeepSeek and GLM have their own rank entry points.
+
 The [parallel job contract](parallel-job.md) freezes the PR1 job values,
 immutable token references, row hints and effective work accounting. It is host
 infrastructure; native fork/COW and full fanout remain unsupported. MiniMax has
@@ -165,10 +178,12 @@ options are both honored.
 construction and explicitly references the optional service archive. Gemma4's
 engine depends on the runtime, not the shell, avoiding a static-library cycle.
 With the family unbuilt, metadata inspection works and execution exits 3.
-`STRIX_LEGACY_MAINS` defaults OFF: the legacy serve targets stay defined and build when
-named (`cmake --build ... --target strix-gemma4-serve`) but leave the default build and the
-packages. Direct guards in gemma4_d2.cmake gate only that and the Windows probe; root CMake no longer reads/rewrites/evaluates that
-module. Family libraries, shared server and tests remain available with it OFF.
+The shared shell, family libraries and tests are available with
+`-DSTRIX_LEGACY_MAINS=OFF`. With the compatibility-target build split, the
+Gemma4 and MiniMax legacy executables remain available as explicitly requested
+targets and are omitted from packages with `OFF`. Set `STRIX_LEGACY_MAINS=ON`
+to include them in the default build.
+
 `session_recurrent_tests` is independently linked to strix_session and registered
 as session_recurrent with cpu;session labels; Gemma4 does not use its API.
 
@@ -255,9 +270,8 @@ and state sizes, required-session refusal before follower work, and one-request
 completion. The archived 05fedd80 layout is exercised when its object is
 available; unavailable history is reported as such, not treated as equivalent.
 
-`STRIX_LEGACY_MAINS=OFF` (the default) drops the native compatibility executable from the default build while keeping
-the service archive, shared shell and host tests. With HIP OFF the native legacy
-target is absent even when this option is ON. No native lane fork, shared-prefix
+The shared build includes the service archive, shell and host tests. The legacy
+MiniMax target requires HIP even with `STRIX_LEGACY_MAINS=ON`. No native lane fork, shared-prefix
 COW, external append, complete recurrent-state portability or performance claim
 is added. The device gates above, original-vs-new complete IDs/logits/KV/draft/
 RNG/frontiers/receipts, paired failures, sessions and capacity/performance checks

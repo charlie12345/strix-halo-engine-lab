@@ -127,7 +127,7 @@
 {"include/strix/spec/verify/linear_verify_step.hpp", 0xc21d57177066446fULL},
 {"include/strix/spec/verify/pair_round.hpp", 0x7bb7671f7d6c66dbULL},
 {"include/strix/weight/shard_integrity.hpp", 0x1ebaf2502105baa6ULL},
-{"models/minimax-m3.1-flash.toml", 0x451edd18827962b1ULL},
+{"models/minimax-m3.1-flash.toml", 0x4b52953b61afe71cULL},
 {"src/bp_codec.cpp", 0x852b966998dc0b58ULL},
 {"src/core/cycle_pack.hip", 0x3638b767c18f834cULL},
 {"src/core/embed_splice.hip", 0xb0c33481b5592cceULL},

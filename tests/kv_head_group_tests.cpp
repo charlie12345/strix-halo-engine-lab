@@ -23,6 +23,14 @@ void expect(int requested, unsigned per_kv, unsigned want) {
 
 static_assert(kv_head_group(kUnset, 12U) == 12U);
 static_assert(kv_head_group(kUnset, 8U) == 8U);
+// Verify-window v2 score group: 12 at 24 / 2, 8 at Qwen4's 16 / 2, 0 where neither divides.
+static_assert(strix::attn_core::window_score_group(12U) == 12U);
+static_assert(strix::attn_core::window_score_group(24U) == 12U);
+static_assert(strix::attn_core::window_score_group(8U) == 8U);
+static_assert(strix::attn_core::window_score_group(16U) == 8U);
+static_assert(strix::attn_core::window_score_group(6U) == 0U);
+static_assert(strix::attn_core::window_score_group(4U) == 0U);
+static_assert(strix::attn_core::window_score_group(0U) == 0U);
 } // namespace
 
 int main() {

@@ -2,6 +2,7 @@
 #include "strix/hip_moe_q4k_a8_probe.hpp"
 #include "strix/q51_known_rows.hpp"
 #include "strix/moe_route_prune.hpp"
+#include "strix/moe_prompt_pass_plan.hpp"
 #include <array>
 #include <span>
 #include <stdexcept>
@@ -206,9 +207,11 @@ void reserve_prefill_pools(unsigned rows, unsigned image_width);
 // Prompt rows of a routed-expert step on the K-quant envelope (FAST, lossy vs the serial row loop: FP16 operands): the
 // caller's row views (row r = base + r * stride bytes) in, BF16 routed sum per row out (sum over slots ascending of route
 // weight x raw slot dot, FP32, one BF16 rounding). Weights per layer: kquant_f16_weights_supported, geometry:
-// kquant_f16_geometry_supported. The adapter owns its scratch (CSR, h, raw slot dots) and runs the rows in chunks of at
-// most kquant_prompt_chunk_rows (each a multiple of 8, >= 16). rows: >= 16, multiple of 8.
-inline constexpr unsigned kquant_prompt_chunk_rows = 2048U;
+// kquant_f16_geometry_supported. The adapter owns its scratch (CSR, h, raw slot dots) and runs the rows in passes of
+// kquant_prompt_pass_rows() rows (each a multiple of 8, >= 16; plan in strix/moe_prompt_pass_plan.hpp). rows: >= 16,
+// multiple of 8.
+// Rows per pass, read once (STRIX_MOE_PROMPT_PASS_ROWS = 2048 | 4096 | 8192; unset: 4096). Reserve and enqueue use it.
+unsigned kquant_prompt_pass_rows();
 struct KQuantPromptRows {
     unsigned rows = 0, hidden = 0, intermediate = 0, experts = 0, top_k = 0;
     unsigned gate_type = 0, up_type = 0, down_type = 0;

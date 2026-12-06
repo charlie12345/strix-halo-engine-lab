@@ -52,6 +52,19 @@ void check_prefill_activations() {
     }
     check(codec_identity, "QKV conv inputs and Z FP32 inputs match across BF16 rounding boundaries");
 
+    // Packed BF16 pairs (the lanes kernel's compact value prefetch) widen to the same floats as the unpacked halves.
+    bool pair_identity = true;
+    for (std::uint32_t bits = 0; bits < 0x10000U; ++bits) {
+        const auto other = static_cast<std::uint16_t>(bits * 40503U + 0x8001U);
+        const std::uint32_t low_first = bits | static_cast<std::uint32_t>(other) << 16U;
+        const std::uint32_t high_first = other | bits << 16U;
+        const auto expected = act::bf16::bf16_to_float(static_cast<std::uint16_t>(bits));
+        pair_identity &= same(act::widen_bf16_low(low_first), expected);
+        pair_identity &= same(act::widen_bf16_high(high_first), expected);
+        pair_identity &= same(act::widen_bf16_high(low_first), act::bf16::bf16_to_float(other));
+    }
+    check(pair_identity, "compact value pairs widen bitwise like the unpacked BF16 halves");
+
     constexpr std::size_t rows = 3, qk = 16, values = 24, qkv = qk + values, stride = qkv + values * 2U + 8U;
     std::array<float, rows * stride> incumbent{};
     alignas(16) std::array<std::byte, rows * stride * sizeof(float)> packed{};

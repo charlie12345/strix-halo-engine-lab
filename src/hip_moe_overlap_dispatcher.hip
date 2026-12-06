@@ -445,7 +445,16 @@ struct HipMoeOverlapDispatcher::Impl {
                         streams.fork_shared(layer.layer);
                         {
                             HipSharedExpertSideScope side(streams.main_stream(), streams.side_stream());
-                            direct.dispatch_kernel(c);
+                            if (c.shared_gate && c.shared_gate->gate && c.shared_gate->stream == streams.main_stream()) {
+                                // The fork wait orders the router's gate store before the side stream.
+                                auto handoff = *c.shared_gate;
+                                handoff.stream = streams.side_stream();
+                                auto shared = c;
+                                shared.shared_gate = &handoff;
+                                direct.dispatch_kernel(shared);
+                            } else {
+                                direct.dispatch_kernel(c);
+                            }
                         }
                         streams.record_shared_done(layer.layer);
                     }

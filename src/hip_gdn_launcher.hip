@@ -1916,9 +1916,17 @@ void gdn_prefill_lanes_kernel(GdnPrefillRows rows, std::uint32_t count, float* s
     const auto column_base = static_cast<std::uint32_t>(blockIdx.x) % blocks * Columns, column = column_base + local;
     const auto key_width = key_heads * 128U, key_offset = value_head % key_heads * 128U;
     const auto value_offset = key_width * 2U + value_head * 128U + column_base;
-    // Compact keeps the prefetched value rows as BF16 bits (half the registers) and widens them at the commit.
+    // Compact keeps the prefetched value rows as packed BF16 pairs (two registers per quad, never unpacked before the
+    // commit) and widens them when it writes the stage. Its value rows are read from one hoisted base and pitch, so the
+    // FP32 qkv base is the only other row base live across the recurrence.
     float4 key_query[KeyQuads];
-    std::conditional_t<Compact, ushort4, float4> values[ValueQuads];
+    std::conditional_t<Compact, uint2, float4> values[ValueQuads];
+    [[maybe_unused]] const std::uint16_t* compact_values = nullptr;
+    [[maybe_unused]] std::uint64_t compact_pitch = 0;
+    if constexpr (Compact) {
+        compact_values = rows.compact.qkv + value_offset;
+        compact_pitch = rows.compact.stride;
+    }
     float scalar = 0.0F;
     const auto fetch = [&](std::uint32_t first) {
 #pragma unroll
@@ -1934,7 +1942,7 @@ void gdn_prefill_lanes_kernel(GdnPrefillRows rows, std::uint32_t count, float* s
             if (q < Chunk * Columns / 4U) {
                 // FP32 form: the incumbent address expression (same schedule and register allocation as before Compact).
                 if constexpr (Compact)
-                    values[i] = *reinterpret_cast<const ushort4*>(rows.compact.qkv_row(first + row) + value_offset + q % (Columns / 4U) * 4U);
+                    values[i] = *reinterpret_cast<const uint2*>(compact_values + (first + row) * compact_pitch + q % (Columns / 4U) * 4U);
                 else
                     values[i] = *reinterpret_cast<const float4*>(rows.qkv + (first + row) * rows.stride + value_offset +
                         q % (Columns / 4U) * 4U);
@@ -1959,7 +1967,8 @@ void gdn_prefill_lanes_kernel(GdnPrefillRows rows, std::uint32_t count, float* s
             if (q < Chunk * Columns / 4U) {
                 if constexpr (Compact)
                     *reinterpret_cast<float4*>(&s.value[q / (Columns / 4U)][q % (Columns / 4U) * 4U]) = make_float4(
-                        bf16_to_float(values[i].x), bf16_to_float(values[i].y), bf16_to_float(values[i].z), bf16_to_float(values[i].w));
+                        gdn_prefill::widen_bf16_low(values[i].x), gdn_prefill::widen_bf16_high(values[i].x),
+                        gdn_prefill::widen_bf16_low(values[i].y), gdn_prefill::widen_bf16_high(values[i].y));
                 else
                     *reinterpret_cast<float4*>(&s.value[q / (Columns / 4U)][q % (Columns / 4U) * 4U]) = values[i];
             }

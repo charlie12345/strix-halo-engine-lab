@@ -1,5 +1,6 @@
 #include "strix/model_input.hpp"
 #include "strix/gguf_reader.hpp"
+#include "strix/moe/h32.hpp"
 #include "strix/weight/registry.hpp"
 
 #include <algorithm>
@@ -314,6 +315,7 @@ private:
 
     static bool valid_ggml_type(std::uint32_t type) {
         if (type == kNvfp4TilePack) return true;
+        if (type == moe_core::h32::gguf_type) return true;
         if (type == type_strix_iu4_g64) {  // private IU4 g64 dense pack (core/iu4.hpp), see gguf_reader.hpp
             return true;
         }

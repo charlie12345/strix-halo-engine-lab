@@ -334,7 +334,9 @@ def rechunk(records, template):
 def engine_commands(a, manifest, cases):
     out = pathlib.Path(a.out).resolve()
     lines = []
-    if a.native_reference:
+    if getattr(a, "turbo_candidate", False):
+        arms = {"TURBO": ("turbo", True), "TURBOF": ("turbo", False)}
+    elif a.native_reference:
         arms = {"REF": ("exact", False), "NULL": ("exact", True), "NULLF": ("exact", False),
                 "FAST": ENGINE_ARMS["FAST"], "FASTF": ENGINE_ARMS["FASTF"]}
         layer, seed, unit = parse_null(a.null, default_unit="f32")
@@ -406,7 +408,11 @@ def main(argv=None):
     e.add_argument("--cases", nargs="*")
     e.add_argument("--extra", default="")
     e.add_argument("--prompt-route", action="store_true", help="score the shared automatic tiled prompt route")
-    e.add_argument("--native-reference", action="store_true", help="generate REF/NULL/NULLF from the same pack and use the tiled scorer")
+    reference_mode = e.add_mutually_exclusive_group()
+    reference_mode.add_argument("--native-reference", action="store_true",
+                                help="generate REF/NULL/NULLF from the same pack and use the tiled scorer")
+    reference_mode.add_argument("--turbo-candidate", action="store_true",
+                                help="generate TURBO/TURBOF commands against an external REF capture")
     e.add_argument("--null", default="0:1", help="native-reference route nudge LAYER[:SEED] in FP32")
     e.add_argument("--head-rows", type=int, default=64)
     e.add_argument("--context", type=int, help="match the context of the server being qualified")

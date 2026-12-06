@@ -27,9 +27,14 @@
 template<std::uint32_t G,unsigned Tune>
 __global__ __launch_bounds__(F16Tile<Tune>::Threads) void project_prefill_f16g(const unsigned char* gate,const unsigned char* up,PrefillRows view,
     unsigned hidden,unsigned outputs,const uint4* a16) {
+    constexpr bool H32=G==moe_core::h32::gguf_type;
+    constexpr auto Storage=H32?gsq_a8::type_iq4_nl:G;
     using T=F16Tile<Tune>;
+    static_assert(!H32 || (Tune == 0U));  // transform FP32 activations before staging FP16
+    // Rotation can increase the peak by sqrt(32). One extra exponent bit
+    // of headroom keeps the scaled peak below FP16 overflow.
     constexpr unsigned Batch=T::Batch,Columns=T::Columns,Outputs=Columns/2U,TPC=T::TPC,AChunks=T::AChunks;
-    using B=typename QwenGsqCore<G>::WeightDecode::template Block<TPC>;
+    using B=typename QwenGsqCore<Storage>::WeightDecode::template Block<TPC>;
     const unsigned batch=blockIdx.y,tile=blockIdx.x;
     const auto& csr=view.csr;
     if((csr.summary[0]&~projection_nonfinite)||batch>=csr.summary[2])return;
@@ -42,7 +47,7 @@ __global__ __launch_bounds__(F16Tile<Tune>::Threads) void project_prefill_f16g(c
     B::load_tables(tables,t,T::Threads);
     if(t<Batch) {
         const bool live=t<count;const unsigned r=live?csr.rows[begin+t]:0U;
-        rows.row[t]=r;rows.slot[t]=live?csr.slots[begin+t]:0U;rows.exponent[t]=live?at(view.sums,r)[0]:0;
+        rows.row[t]=r;rows.slot[t]=live?csr.slots[begin+t]:0U;rows.exponent[t]=live?(at(view.sums,r)[0] - (H32 ? 1 : 0)):0;
     }
     __syncthreads();
     const unsigned steps=hidden/64U;
@@ -59,7 +64,7 @@ __global__ __launch_bounds__(F16Tile<Tune>::Threads) void project_prefill_f16g(c
     const unsigned b_col=t%Columns,b_part=t/Columns;
     constexpr unsigned BChunks=8U/TPC;
     const unsigned char* b_row=(b_col<Outputs?gate:up)+
-        (static_cast<unsigned long long>(expert)*outputs+tile*Outputs+(b_col%Outputs))*gsq_a8::row_bytes(G,hidden);
+        (static_cast<unsigned long long>(expert)*outputs+tile*Outputs+(b_col%Outputs))*gsq_a8::row_bytes(Storage,hidden);
     struct Regs { uint4 a[AChunks]{}; typename B::Raw b{}; };
     struct Cvt { uint4 a[AChunks],b[BChunks]; };
     const auto fetch=[&](unsigned step,Regs& r) {
@@ -79,7 +84,23 @@ __global__ __launch_bounds__(F16Tile<Tune>::Threads) void project_prefill_f16g(c
         }
         Cvt cv;
 #pragma unroll
-        for(unsigned j=0;j<AChunks;++j)cv.a[j]=(Tune&16U)?r.a[j]:f16_from_bf16(r.a[j],a_scale[j]);
+
+        for(unsigned j=0;j<AChunks;++j) {
+            if constexpr(H32) {
+                const auto words=r.a[j];
+                const unsigned packed[4]{words.x,words.y,words.z,words.w};
+                float v[8];
+#pragma unroll
+                for(unsigned q=0;q<4U;++q) {
+                    v[2U*q]=__uint_as_float(packed[q]<<16U);
+                    v[2U*q+1U]=__uint_as_float(packed[q]&0xffff0000U);
+                }
+                moe_core::h32::butterfly(v,a_half[j]%32U);
+                const float s=a_scale[j];
+                cv.a[j]={f16_pair(v[0]*s,v[1]*s),f16_pair(v[2]*s,v[3]*s),
+                         f16_pair(v[4]*s,v[5]*s),f16_pair(v[6]*s,v[7]*s)};
+            } else cv.a[j]=(Tune&16U)?r.a[j]:f16_from_bf16(r.a[j],a_scale[j]);
+        }
         B::convert(r.b,step,b_part,tables,cv.b);
 #pragma unroll
         for(unsigned j=0;j<AChunks;++j)*st.a16(a_row[j],a_half[j])=cv.a[j];
@@ -113,9 +134,14 @@ __global__ __launch_bounds__(F16Tile<Tune>::Threads) void project_prefill_f16g(c
 // Down of one CSR batch for Columns hidden outputs, K = width (down_prefill_f16x with GSQ weights).
 template<std::uint32_t D,unsigned Tune>
 __global__ __launch_bounds__(F16Tile<Tune>::Threads) void down_prefill_f16g(const unsigned char* weights,PrefillRows view,unsigned hidden,unsigned width) {
+    constexpr bool H32=D==moe_core::h32::gguf_type;
+    constexpr auto Storage=H32?gsq_a8::type_iq4_nl:D;
     using T=F16Tile<Tune>;
+    static_assert(!H32 || (Tune == 0U));  // transform FP32 activations before staging FP16
+    // Rotation can increase the peak by sqrt(32). One extra exponent bit
+    // of headroom keeps the scaled peak below FP16 overflow.
     constexpr unsigned Batch=T::Batch,Columns=T::Columns,TPC=T::TPC,AParts=Batch*4U/T::Threads;
-    using B=typename QwenGsqCore<D>::WeightDecode::template Block<TPC>;
+    using B=typename QwenGsqCore<Storage>::WeightDecode::template Block<TPC>;
     const unsigned batch=blockIdx.y,tile=blockIdx.x;
     const auto& csr=view.csr;
     if(csr.summary[0]||batch>=csr.summary[2])return;
@@ -129,7 +155,7 @@ __global__ __launch_bounds__(F16Tile<Tune>::Threads) void down_prefill_f16g(cons
     if(t<Batch) {
         const bool live=t<count;const unsigned r=live?csr.rows[begin+t]:0U,slot=live?csr.slots[begin+t]:0U;
         rows.row[t]=r;rows.slot[t]=slot;
-        rows.exponent[t]=live?f16_exponent(__uint_as_float(static_cast<unsigned>(at(view.down_sums,r)[slot]))):0;
+        rows.exponent[t]=live?(f16_exponent(__uint_as_float(static_cast<unsigned>(at(view.down_sums,r)[slot]))) - (H32 ? 1 : 0)):0;
     }
     __syncthreads();
     const unsigned steps=width/64U;
@@ -143,7 +169,7 @@ __global__ __launch_bounds__(F16Tile<Tune>::Threads) void down_prefill_f16g(cons
     }
     const unsigned b_col=t%Columns,b_part=t/Columns;
     constexpr unsigned BChunks=8U/TPC;
-    const unsigned char* b_row=weights+(static_cast<unsigned long long>(expert)*hidden+tile*Columns+b_col)*gsq_a8::row_bytes(D,width);
+    const unsigned char* b_row=weights+(static_cast<unsigned long long>(expert)*hidden+tile*Columns+b_col)*gsq_a8::row_bytes(Storage,width);
     struct Regs { uint4 a[AParts][4]{}; typename B::Raw b{}; };
     struct Cvt { uint4 a[AParts][2],b[BChunks]; };
     const auto fetch=[&](unsigned step,Regs& r) {
@@ -166,8 +192,26 @@ __global__ __launch_bounds__(F16Tile<Tune>::Threads) void down_prefill_f16g(cons
         Cvt cv;
 #pragma unroll
         for(unsigned j=0;j<AParts;++j) {
-            cv.a[j][0]=f16_from_f32(r.a[j][0],r.a[j][1],a_scale[j]);
-            cv.a[j][1]=f16_from_f32(r.a[j][2],r.a[j][3],a_scale[j]);
+            if constexpr(H32) {
+                float v[16];
+#pragma unroll
+                for(unsigned q=0;q<4U;++q) {
+                    const auto words=r.a[j][q];
+                    v[4U*q]=__uint_as_float(words.x); v[4U*q+1U]=__uint_as_float(words.y);
+                    v[4U*q+2U]=__uint_as_float(words.z); v[4U*q+3U]=__uint_as_float(words.w);
+                }
+                moe_core::h32::butterfly(v,16U*(a_part[j]%2U));
+                const float s=a_scale[j];
+#pragma unroll
+                for(unsigned q=0;q<2U;++q) {
+                    const float* p=v+8U*q;
+                    cv.a[j][q]={f16_pair(p[0]*s,p[1]*s),f16_pair(p[2]*s,p[3]*s),
+                                f16_pair(p[4]*s,p[5]*s),f16_pair(p[6]*s,p[7]*s)};
+                }
+            } else {
+                cv.a[j][0]=f16_from_f32(r.a[j][0],r.a[j][1],a_scale[j]);
+                cv.a[j][1]=f16_from_f32(r.a[j][2],r.a[j][3],a_scale[j]);
+            }
         }
         B::convert(r.b,step,b_part,tables,cv.b);
 #pragma unroll

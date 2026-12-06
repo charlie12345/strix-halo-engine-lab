@@ -12,6 +12,7 @@
 #include "strix/device/hip_gate.hpp"
 #include "strix/env_flags.hpp"
 #include "../src/core/chunk_contract.hpp"
+#include "../src/hip_hc_geometries.hpp"
 #include "qwen_pair_transport.hpp"
 #include "strix/qwen_prefill_pair.hpp"
 #include "strix/qwen_prefill_stages.hpp"
@@ -1301,6 +1302,7 @@ static int run_decode_entry(
     }
     if (options.print_model_graph || options.print_plan) {
         const auto weights = strix::qwen_fused::read_model_header(options.model_path);
+        strix::qwen_packs::require_qwen4_h32_pack(weights, options.product_profile.profile == strix::profile::Name::turbo);
         auto described_model = strix::qwen_description::resolve_described_model(weights);
         described_model.attention_kv_storage = options.attention_kv_storage;
         strix::qwen_description::refuse_unless_described(described_model, weights);
@@ -1502,15 +1504,25 @@ static int run_decode_entry(
     // sub-ranges of the same file (strix/qwen_fused_rows.hpp); a split-layout file is returned unchanged.
     strix::gguf::FusedRowReceipt fused_rows;
     const auto info = strix::qwen_fused::read_model_header(options.model_path, &fused_rows);
-    if (!fused_rows.splits.empty()) {
+    strix::qwen_packs::require_qwen4_h32_pack(info, options.product_profile.profile == strix::profile::Name::turbo);
+    if (const auto* projection_pack = info.find_metadata("qwen4exp.ple.projection_pack")) {
+        if (!projection_pack->string_value || *projection_pack->string_value != "turbo:qwen4-ple-proj-q8-v1")
+            throw std::invalid_argument("unknown Qwen4 PLE projection pack");
+        if (options.product_profile.profile != strix::qwen::profile::Name::turbo)
+            throw std::invalid_argument("the Qwen4 Q8_0 PLE projection pack requires --profile turbo");
+        if (!options.turbo_profile_model.empty() && options.turbo_profile_model_note.empty())
+            throw std::invalid_argument("select the Qwen4 Q8_0 PLE projection pack by explicit model path");
+        std::cerr << "weight-pack: " << *projection_pack->string_value << " (candidate)\n";
+    } else if (!fused_rows.splits.empty()) {
         // Startup receipt of a published fused-layout file: the split census and the declared pack it matches.
         const auto pack = strix::qwen_packs::admit_qwen4_ud(info);
         std::cerr << fused_rows.line() << "\n"
                   << "weight-pack: " << (pack.pack ? std::string(pack.pack->id) + " " + std::string(pack.pack->arithmetic)
                                                    : "undeclared (" + pack.reason + ")") << "\n";
     } else if (const auto pack = strix::qwen_packs::admit_qwen4_pack(info);
-               pack.pack != nullptr && strix::qwen_packs::turbo_class(*pack.pack)) {
-        // Split-layout TURBO-class pack (G5, UD+5): the same receipt line, so a run on lossy bits is always labelled.
+               pack.pack != nullptr && (strix::qwen_packs::turbo_class(*pack.pack) ||
+                                        pack.pack->id == strix::qwen_packs::qwen4_q8hc_pack_id)) {
+        // Report declared split-layout packs selected by their tensor inventory.
         std::cerr << "weight-pack: " << pack.pack->id << " " << pack.pack->arithmetic << "\n";
     }
     if (!options.turbo_profile_model.empty()) {
@@ -2297,6 +2309,10 @@ static int run_decode_entry(
     const bool hc_splitk_projection = hc_splitk_f32 || (options.hc_splitk_capability && !graph_mode);
     catalog_config.splitk_hyper_projection = hc_splitk_projection;
     catalog_config.splitk_hyper_rows_eager = options.hc_splitk_capability && !graph_mode;
+    // The launcher the catalog and the known-window rows actually build (hc_geometries::splitk_launcher): a split-K
+    // request on a geometry outside the fast path without the eager rows lever stays non-split.
+    const bool hc_splitk_launcher = strix::hc_geometries::splitk_launcher(catalog_config.splitk_hyper_projection,
+        catalog_config.splitk_hyper_rows_eager, model.hidden_size, model.hc_count, model.hc_lowrank);
     catalog_config.splitk_deferred_norm = hc_deferred_norm;
     catalog_config.splitk_hyper_projection_fp64 = false;
     // FAST residual precision (row decode_f32_residual): FP32 HC streams and FP32 router input in the serial C1
@@ -2333,6 +2349,7 @@ static int run_decode_entry(
     catalog_config.hc_lane_chain_projection = options.hc_lane_chain_projection && !hc_splitk_projection;
     catalog_config.moe_wave_rows = options.moe_wave_rows;
     catalog_config.moe_decode_dot2 = options.moe_decode_dot2;
+    catalog_config.qsa_decode_split_k = options.qsa_decode_split_k;
     catalog_config.moe_wave_pair = options.moe_wave_pair;
     binding_request.lane_chain_hyper_output=options.lane_chain_hyper_output;
     binding_request.lane_chain_hyper_output_eligible_steps=lane_chain_steps;
@@ -2418,6 +2435,12 @@ static int run_decode_entry(
         buffer_request.stream_element_bytes = static_cast<std::uint32_t>(catalog_config.residual_precision.streams);
         buffer_request.fp32_router_input = catalog_config.residual_precision.fp32_router_input;
     }
+    const auto shared_gate_tier = options.product_profile.profile;
+    buffer_request.shared_router_gate = !options.baseline && options.parallel_moe_router &&
+        model.gguf_architecture == "qwen4exp" &&
+        model.hidden_size == 2048U && model.num_experts == 256U &&
+        (shared_gate_tier == strix::profile::Name::fast || shared_gate_tier == strix::profile::Name::turbo) &&
+        strix::envcfg::flag("STRIX_ROUTER_SHARED_GATE", false);
     buffer_request.q4k_a8g32_gate_up = options.q4k_a8g32_gate_up;
     buffer_request.grouped_exact_q51_down = options.grouped_exact_q51_down;
     buffer_request.moe_wave_rows = options.moe_wave_rows;
@@ -2483,6 +2506,7 @@ static int run_decode_entry(
                 "or in the prefill-only arithmetic of a fast prefill profile");
         auto prefill_binding_request = binding_request;
         auto prefill_buffer_request = buffer_request;
+        prefill_buffer_request.shared_router_gate = false;
         prefill_binding_request.dense_a8 = prefill_buffer_request.dense_a8 = prefill_dense_a8;
         std::string gsq_moe_receipt;
         if (fast) {
@@ -2769,7 +2793,14 @@ static int run_decode_entry(
                   << " BF16 tensors, " << dense_q6p_pack->q6p_bytes << " bytes replace " << dense_q6p_pack->replaced_bytes
                   << (strix::q6p::kernels_enabled() ? "" : " (STRIX_Q6P=0: not read)") << '\n';
     }
-    const auto router_reservation = strix::qwen_router_bf16_reservation(manifest, options.qwen_router_bf16);
+    auto router_reservation = strix::qwen_router_bf16_reservation(manifest, options.qwen_router_bf16);
+    if (buffer_request.shared_router_gate) {
+        const auto gate_bytes = strix::hip_shared_router_gate_reservation(manifest);
+        if (router_reservation.setup_host_bytes > UINT64_MAX - router_reservation.device_bytes ||
+            gate_bytes > UINT64_MAX - router_reservation.device_bytes - router_reservation.setup_host_bytes)
+            throw std::overflow_error("Qwen router storage reservation overflow");
+        router_reservation.device_bytes += gate_bytes;
+    }
     auto shared_model_inventory = model_residency.owner_inventory(model_owner, mapped_owner);
     if (dense_q6p_pack) {
         const auto pack_inventory = dense_q6p_pack->residency->owner_inventory(dense_q6p_pack->residency, dense_q6p_pack->mapped);
@@ -2790,7 +2821,7 @@ static int run_decode_entry(
             throw std::runtime_error("Qwen router BF16 shared storage exceeds available UMA/GTT");
     }
     const auto router_bf16_owner = strix::load_hip_qwen_router_bf16(mapped, manifest,
-        model_residency.binding(), options.qwen_router_bf16);
+        model_residency.binding(), options.qwen_router_bf16, buffer_request.shared_router_gate);
     {
         const auto inventory = router_bf16_owner->owner_inventory(router_bf16_owner);
         auto views = shared_model_inventory.pinned_views;
@@ -2905,6 +2936,9 @@ static int run_decode_entry(
         "  \"qwen_router_bf16_tensors\":" + std::to_string(router_bf16_owner->copies.size()) + ",\n" +
         "  \"qwen_router_bf16_skipped\":" + std::to_string(router_bf16_owner->skipped) + ",\n" +
         "  \"qwen_router_bf16_reused\":" + std::to_string(router_bf16_owner->reused) + ",\n";
+    if (buffer_request.shared_router_gate)
+        optimization_profile_receipt += "  \"qwen_router_shared_gate_packs\":" +
+            std::to_string(router_bf16_owner->shared_gate_copies.size()) + ",\n";
     std::shared_ptr<const strix::HipDenseTrellisPack> dense_trellis_pack;
     std::string dense_trellis_configuration_receipt;
 #if defined(STRIX_HAS_EXPERIMENTAL_DENSE_TRELLIS)
@@ -2976,7 +3010,7 @@ static int run_decode_entry(
                 if (tensor.residency != strix::ResidencyPolicy::file_backed_candidate) continue;
                 if (table || tensor.role != strix::TensorRole::ngram_table || tensor.dimensions.size() != 2 ||
                     !strix::ple_stored_row_bytes(tensor.ggml_type, tensor.dimensions[0]))
-                    throw std::invalid_argument("STRIX_PLE_RECLAIMABLE=1 requires one BF16, IQ4_NL or Q5_1 file-backed n-gram table");
+                    throw std::invalid_argument("STRIX_PLE_RECLAIMABLE=1 requires one BF16, IQ4_NL, Q5_1 or Q8_0 file-backed n-gram table");
                 table = &tensor;
             }
             if (!table || !model_owner_inventory) throw std::invalid_argument("STRIX_PLE_RECLAIMABLE=1: no file-backed PLE table");
@@ -5445,7 +5479,7 @@ static int run_decode_entry(
             metadata.numerical_identity += ";" + std::string(strix::moe_q4k_a8::q5k_gate_up_raw_identity);
         if (dense_a8)
             metadata.numerical_identity += ";dense-a8-q80-v1";
-        if (catalog_config.splitk_hyper_projection)
+        if (hc_splitk_launcher)
             metadata.numerical_identity += ";" + std::string(hc_deferred_norm ? strix::deferred_hc_numerical_identity :
                 catalog_config.splitk_hyper_projection_fp64 ? strix::splitk_hc_fp64_numerical_identity : strix::splitk_hc_fp32_numerical_identity);
         if (metadata.numerical_identity.size() > 512U)

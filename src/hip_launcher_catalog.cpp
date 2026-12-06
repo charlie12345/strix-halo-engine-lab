@@ -63,7 +63,7 @@ indexed_attention_config(
     std::shared_ptr<QsaHierarchicalSelectionStats> selection_stats = {},
     std::uint32_t gqa_heads = 1, std::shared_ptr<QsaHierarchicalSelectionStats> gqa_stats = {}, bool dense_a8 = false,
     bool dense_f16 = false, bool dense_trellis = false, bool decode_pool = false, bool decode_pool_bf16 = false,
-    std::shared_ptr<const weight::TensorLaunchPlans> qsa_output_weight_plans = {}) {
+    std::shared_ptr<const weight::TensorLaunchPlans> qsa_output_weight_plans = {}, bool decode_split_k = false) {
     HipIndexedAttentionLauncherConfig config;
     config.model = model;
     config.activation = activation;
@@ -72,6 +72,7 @@ indexed_attention_config(
     config.prefetch_eligible_layers=std::move(layers);
     config.prefetch_stats=std::move(stats);
     config.wave8_q8_output = wave8_output;
+    config.qsa_decode_split_k = decode_split_k;
     config.qsa_hierarchical_selection = hierarchical_selection;
     config.selection_stats = std::move(selection_stats);
     config.qsa_gqa_heads_per_block = gqa_heads;
@@ -589,10 +590,11 @@ void register_complete_hip_kernel_catalog(
         registry,
         qualification);
 
-    const auto indexed =
+    auto indexed =
         indexed_attention_config(
             model,
             config.activation, config.enable_device_graph_inputs, config.prefetch_q8_qsa_input, config.qsa_input_prefetch_layers, config.qsa_input_prefetch_stats, config.wave8_q8_qsa_output, config.qsa_hierarchical_selection, config.qsa_selection_stats, config.qsa_gqa_heads_per_block, config.qsa_gqa_stats, config.dense_a8, false, numerical_profile_dense_trellis(config.numerical_profile));
+    indexed.qsa_decode_split_k = config.qsa_decode_split_k;
     if(config.prefetch_q8_qsa_input){auto base=indexed;base.prefetch_q8_input=false;base.prefetch_eligible_layers.clear();auto base_request=request;base_request.prefetch_q8_qsa_input=false;base_request.qsa_input_prefetch_layers.clear();register_hip_indexed_attention_kernel_variant(model,base_request,base,registry,qualification);}
     register_hip_indexed_attention_kernel_variant(
         model,
@@ -696,7 +698,7 @@ HipLauncherCatalog::HipLauncherCatalog(
               config.activation, config.enable_device_graph_inputs, config.prefetch_q8_qsa_input, config.qsa_input_prefetch_layers, config.qsa_input_prefetch_stats, config.wave8_q8_qsa_output, config.qsa_hierarchical_selection, config.qsa_selection_stats, config.qsa_gqa_heads_per_block, config.qsa_gqa_stats, config.dense_a8,
               (config.fast_prefill_components & kFastPrefillDense) != 0U, numerical_profile_dense_trellis(config.numerical_profile),
               config.qsa_decode_pool && !config.enable_device_graph_inputs, config.qsa_decode_pool_bf16,
-              config.qsa_output_weight_plans)),
+              config.qsa_output_weight_plans, config.qsa_decode_split_k)),
       embedding_(
           embedding_config(
               model,

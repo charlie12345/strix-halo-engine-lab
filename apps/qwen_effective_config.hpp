@@ -2129,6 +2129,24 @@ inline void resolve_moe_decode_dot2(Options& o, bool gfx1151, bool paired, std::
     if (!o.moe_decode_dot2)
         error = "STRIX_MOE_DECODE_DOT2=1 requires FAST/TURBO serial wave-row decode on gfx1151 without MTP";
 }
+inline void resolve_qsa_decode_split_k(Options& o, bool gfx1151, bool paired, std::string& error) {
+    o.qsa_decode_split_k = false;
+    const auto* entry = o.product_profile.find("qsa_decode_split_k");
+    if (!entry || entry->value == "0") return;
+    if (entry->value != "1") {
+        error = "STRIX_QSA_DECODE_SPLIT_K expects 0 or 1";
+        return;
+    }
+    const auto tier = o.product_profile.profile;
+    o.qsa_decode_split_k = (tier == profile::Name::fast || tier == profile::Name::turbo) && !o.baseline &&
+        gfx1151 && !paired && o.execution.mode == DecodeExecutionMode::eager && !o.mtp.enabled &&
+        (!o.http_serve || pinned_http_single_route(o)) && !o.http_batch &&
+        o.serving_tensor_cohort_rows == 1U && o.serving_concurrency == 1U &&
+        !o.qsa_hierarchical_selection && o.qsa_gqa_heads_per_block == 1U;
+    if (!o.qsa_decode_split_k)
+        error = "STRIX_QSA_DECODE_SPLIT_K=1 requires FAST/TURBO eager single-request decode on gfx1151 without MTP or grouped QSA";
+}
+
 inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
     const ModelContract& model, const gguf::FileInfo& info, const ModelManifest& manifest,
     std::string_view content, const PrefillCapabilities& capabilities, const PrefillMemory& memory) {
@@ -2228,6 +2246,7 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
         break;
     }
     resolve_moe_decode_dot2(o, capabilities.target_qualified, request.paired_prefill, result.error);
+    if (result.error.empty()) resolve_qsa_decode_split_k(o, capabilities.target_qualified, request.paired_prefill, result.error);
     const auto direct=moe_direct_b_policy(o,result.environment,manifest,capabilities.fp16_operands);
     o.prefill_moe_direct_b_requested=direct.requested;
     o.prefill_moe_direct_b=direct.effective;
@@ -2645,6 +2664,7 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
         << (o.prefill_moe_direct_b_requested ? ",\"prefill_moe_direct_b\":"+moe_direct_b_json(true,o.prefill_moe_direct_b,
             o.prefill_moe_direct_b_reason,o.prefill_moe_direct_b_bytes) : std::string{})
         << (o.moe_decode_dot2 ? ",\"moe_decode_dot2\":true" : "")
+        << (o.qsa_decode_split_k ? ",\"qsa_decode_split_k\":true" : "")
         << ",\"prefill_moe_route_bf16\":" << (o.prefill_moe_route_bf16 ? "true" : "false")
         << ",\"prefill_storage_identity\":" << ((numerical_profile_pair(o).fast_components & kFastPrefillMoe) ?
             serve::Json(moe_prefill_storage_name(o.prefill_moe_route_bf16)).dump() : "null")

@@ -11,10 +11,12 @@
 #pragma once
 
 #include "strix/gguf_reader.hpp"
+#include "strix/moe/h32.hpp"
 #include "strix/weight_pack.hpp"
 
 #include <array>
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -140,14 +142,45 @@ inline constexpr weight_pack::Decl qwen4_g5_pack{
 inline constexpr std::string_view qwen4_turbo_pack_id = qwen4_g5_pack_id;
 // The explicit Qwen4 4-bit packs (UD keeps an IQ4_NL embedding and a Q6_K head, UD+5 and G5 Q8_0 for both; G5 is the
 // narrower of the last two and comes first).
-inline constexpr std::array<weight_pack::Decl, 3> qwen4_explicit{{qwen4_ud_pack, qwen4_g5_pack, qwen4_udplus_pack}};
+inline constexpr std::array<std::uint32_t, 1> q8hc_bf16{t::bf16}, q8hc_f32{t::f32};
+inline constexpr std::array<std::uint32_t, 2> q8hc_other{t::q8_0, t::f32};
+inline constexpr std::array<weight_pack::Rule, 11> qwen4_q8hc_rules{{
+    {"routed gate/up", "_gate_exps", udplus_q8}, {"routed gate/up", "_up_exps", udplus_q8},
+    {"routed down", "_down_exps", udplus_q8}, {"PLE table", "per_layer_token_embd", udplus_q8},
+    {"embedding", "token_embd", udplus_q8}, {"lm head", "output.weight", udplus_q8},
+    {"norms", "_norm.weight", q8hc_f32},
+    {"HC attention", ".hc_attn_", q8hc_bf16}, {"HC FFN", ".hc_ffn_", q8hc_bf16},
+    {"HC head", "output_hc_", q8hc_bf16}, {"dense and auxiliaries", "", q8hc_other}}};
+inline constexpr std::string_view qwen4_q8hc_pack_id = "qwen4-strix-q8hc-v1";
+inline constexpr weight_pack::Decl qwen4_q8hc_pack{
+    qwen4_q8hc_pack_id, "native:qwen4-strix-q8hc-v1",
+    "Q8_0 matrices and PLE with BF16 hyper-connection matrices (FAST gate pending)", qwen4_q8hc_rules};
+
+inline constexpr std::array<std::uint32_t, 1> h32_experts{moe_core::h32::gguf_type};
+inline constexpr std::array<std::uint32_t, 3> h32_ple{t::bf16, t::iq4_nl, t::q5_1};
+inline constexpr std::array<weight_pack::Rule, 7> qwen4_h32_rules{{
+    {"routed gate/up", "_gate_exps", h32_experts}, {"routed gate/up", "_up_exps", h32_experts},
+    {"routed down", "_down_exps", h32_experts}, {"PLE table", "per_layer_token_embd", h32_ple},
+    {"embedding", "token_embd", udplus_q8}, {"lm head", "output.weight", udplus_q8},
+    {"dense", "", udplus_dense}}};
+inline constexpr std::string_view qwen4_h32_pack_id = "qwen4-h32-iq4-nl-v1";
+inline constexpr weight_pack::Decl qwen4_h32_pack{
+    qwen4_h32_pack_id, "turbo:h32-iq4-nl-v1",
+    "K32 signed Hadamard basis with IQ4_NL routed experts (unqualified HIP TURBO)", qwen4_h32_rules};
+inline constexpr std::array<weight_pack::Decl, 5> qwen4_explicit{
+    {qwen4_ud_pack, qwen4_g5_pack, qwen4_udplus_pack, qwen4_q8hc_pack, qwen4_h32_pack}};
+inline bool has_h32_experts(const gguf::FileInfo& info) {
+    for (const auto& t : info.tensors)
+        if (t.ggml_type == moe_core::h32::gguf_type) return true;
+    return false;
+}
 inline weight_pack::Admission admit_qwen4_pack(const gguf::FileInfo& info) {
     std::vector<weight_pack::Tensor> v;
     v.reserve(info.tensors.size());
     for (const auto& tensor : info.tensors) v.push_back({tensor.name, tensor.ggml_type, tensor.dimensions});
     static constexpr std::array<weight_pack::TypePair, 1> paired{{{"_gate_exps", "_up_exps"}}};
     auto admission = weight_pack::admit(qwen4_explicit, v, paired);
-    // The rules check the types of the tensors present; a Qwen4 4-bit pack must also carry its defining tensors, so an
+    // The rules check types of tensors present; a Qwen4 pack must also carry its defining tensors, so an
     // all-Q8_0 file of another model (no routed experts, no PLE table) is never labelled with it.
     static constexpr std::array<std::string_view, 6> required{
         "_gate_exps", "_up_exps", "_down_exps", "per_layer_token_embd.weight", "token_embd.weight", "output.weight"};
@@ -163,6 +196,17 @@ inline weight_pack::Admission admit_qwen4_pack(const gguf::FileInfo& info) {
     }
     return admission;
 }
+// All entry points using the HIP Qwen app share this asset/tier decision.
+inline void require_qwen4_h32_pack(const gguf::FileInfo& info, bool turbo) {
+    if (!has_h32_experts(info)) return;
+    if (!turbo) throw std::invalid_argument("H32 IQ4_NL experts require --profile turbo");
+    const auto* architecture = info.find_metadata("general.architecture");
+    const auto admitted = admit_qwen4_pack(info);
+    if (!architecture || architecture->string_value != "qwen4exp" ||
+        !admitted.pack || admitted.pack->id != qwen4_h32_pack_id)
+        throw std::invalid_argument("H32 IQ4_NL requires a Qwen4 pack with all routed expert roles in its H32 basis");
+}
+
 // A TURBO-class pack (arithmetic "turbo:...") carries lossy bits: a run on it is labelled TURBO whatever the profile.
 inline constexpr bool turbo_class(const weight_pack::Decl& decl) { return decl.arithmetic.starts_with("turbo:"); }
 

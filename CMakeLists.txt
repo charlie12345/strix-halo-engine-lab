@@ -1060,6 +1060,12 @@ if(BUILD_TESTING)
     add_test(NAME strix-kv-nvfp4-decode-tests COMMAND strix-kv-nvfp4-decode-tests)
     set_tests_properties(strix-kv-nvfp4-decode-tests PROPERTIES LABELS "cpu;attn")
     # Shared row-weight images (strix/lowprec/row_weight.hpp): bytes, ties, staging, allocation sums, resolver fallback.
+    # W4A4 MoE activation policy (strix/lowprec/a4_policy.hpp): words, A8 fallback, identity, smoothing folds.
+    add_executable(strix-a4-policy-tests tests/a4_policy_tests.cpp)
+    target_include_directories(strix-a4-policy-tests PRIVATE include)
+    target_compile_features(strix-a4-policy-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-a4-policy-tests)
+    add_test(NAME strix-a4-policy-tests COMMAND strix-a4-policy-tests)
     add_executable(strix-lowprec-row-weight-tests tests/lowprec_row_weight_tests.cpp)
     target_link_libraries(strix-lowprec-row-weight-tests PRIVATE strix-weight)
     target_include_directories(strix-lowprec-row-weight-tests PRIVATE include src)

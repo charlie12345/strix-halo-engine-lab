@@ -113,6 +113,16 @@ inline constexpr bool tie_word_embeddings = false;
 inline constexpr std::string_view license = "Apache-2.0";
 inline constexpr std::string_view model_type = "ernie5_5_moe";
 namespace moe {
+namespace a4_policy {
+inline constexpr std::string_view a8_layers[] = {"1:all", "42:all"};
+inline constexpr std::string_view evidence = "tools/a4_quality/README.md";
+inline constexpr std::int64_t group[] = {32, 32};
+inline constexpr std::int64_t rotation[] = {128, 128};
+inline constexpr double smooth_alpha = 0x1p-1 /* 0.5 */;
+inline constexpr std::string_view smooth_down = "off";
+inline constexpr std::string_view smooth_gate_up = "off";
+inline constexpr std::string_view weight = "mse_clip";
+} // namespace a4_policy
 inline constexpr double activation_situ_beta = 0x1p+2 /* 4 */;
 inline constexpr double activation_situ_linear_beta = 0x1.9p+4 /* 25 */;
 inline constexpr std::int64_t first_k_dense_replace = 1;

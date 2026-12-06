@@ -32,6 +32,16 @@ inline constexpr bool mtp = true;
 } // namespace policy
 } // namespace drafter
 namespace moe {
+namespace a4_policy {
+inline constexpr std::string_view a8_layers[] = {"0:all", "41:all"};
+inline constexpr std::string_view evidence = "tools/a4_quality/README.md";
+inline constexpr std::int64_t group[] = {32, 32};
+inline constexpr std::int64_t rotation[] = {128, 128};
+inline constexpr double smooth_alpha = 0x1p-1 /* 0.5 */;
+inline constexpr std::string_view smooth_down = "off";
+inline constexpr std::string_view smooth_gate_up = "off";
+inline constexpr std::string_view weight = "mse_clip";
+} // namespace a4_policy
 namespace prefill_operands {
 inline constexpr std::size_t count = 2;
 inline constexpr std::string_view device[] = {"sm_120", "gfx1151"};

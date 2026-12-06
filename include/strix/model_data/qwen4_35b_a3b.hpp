@@ -62,6 +62,16 @@ inline constexpr std::int64_t kv_heads = 1;
 inline constexpr std::int64_t n_heads = 4;
 } // namespace indexer
 namespace moe {
+namespace a4_policy {
+inline constexpr std::string_view a8_layers[] = {"0:all", "39:all"};
+inline constexpr std::string_view evidence = "tools/a4_quality/README.md";
+inline constexpr std::int64_t group[] = {32, 32};
+inline constexpr std::int64_t rotation[] = {128, 128};
+inline constexpr double smooth_alpha = 0x1p-1 /* 0.5 */;
+inline constexpr std::string_view smooth_down = "off";
+inline constexpr std::string_view smooth_gate_up = "off";
+inline constexpr std::string_view weight = "mse_clip";
+} // namespace a4_policy
 inline constexpr std::int64_t experts = 256;
 inline constexpr std::int64_t intermediate = 512;
 inline constexpr bool norm_topk_probability = true;

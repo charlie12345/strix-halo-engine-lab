@@ -2,6 +2,7 @@
 
 #include "../rtxpf/import/glm_dims.hpp"
 #include "glm_rank_plan_graph.hpp"
+#include "strix/model/a4_policy_value.hpp"
 #include "strix/serve/json.hpp"
 
 #include <cstdint>
@@ -23,6 +24,7 @@ using Errors = std::vector<std::string>;
 struct Dimension { const char* field; unsigned value; bool optional = false; };
 namespace select = ::strix::model_data::glm_5_3_flash::attention::select;
 constexpr auto* kPrefillOperands = "moe.prefill_operands";
+constexpr auto* kA4Policy = "moe.a4_policy";
 constexpr Dimension dimensions[] = {
     {"dims.hidden", kHidden}, {"dims.layers", kLayers}, {"dims.vocab", kVocab},
     {"dims.intermediate", kDenseI},
@@ -79,7 +81,7 @@ void unknown_fields(Errors& errors, const Value::Table& table, const std::string
         // [moe.route] and [pair] are bound by typed code from the generated constants (moe::route_policy_named,
         // pair::state::pieces_of), which rejects a wrong word or width at compile time; not part of this contract.
         if (field == "pair" || field.starts_with("pair.") || field == "moe.route" || field.starts_with("moe.route.") ||
-            field == kPrefillOperands)
+            field == kPrefillOperands || field == kA4Policy)
             continue;
         if (const auto* child = std::get_if<Value::Table>(&value.data)) {
             // Empty declarations must not disappear during leaf traversal.
@@ -159,6 +161,23 @@ std::vector<std::string> description_mismatches(const Description& d) {
         }
         if (*configured != Value{std::move(expected)})
             mismatch(errors, kPrefillOperands, "compiled operand bands", actual(configured));
+    }
+    // W4A4 expert recipe (strix/lowprec/a4_policy.hpp): when present it must equal the compiled copy.
+    if (const auto* configured = d.find(kA4Policy)) {
+        const auto expected = STRIX_A4_POLICY_VALUE(::strix::model_data::glm_5_3_flash::moe);
+        const auto& leaves = std::get<Value::Table>(expected.data);
+        for (const auto& [key, leaf] : leaves) {
+            const auto field = std::string(kA4Policy) + "." + key;
+            const auto* value = d.find(field);
+            if (!value || *value != leaf) mismatch(errors, field, "compiled W4A4 policy value", actual(value));
+        }
+        if (const auto* table = std::get_if<Value::Table>(&configured->data)) {
+            for (const auto& [key, value] : *table)
+                if (!leaves.contains(key))
+                    mismatch(errors, std::string(kA4Policy) + "." + key, "supported GLM field", actual(&value));
+        } else {
+            mismatch(errors, kA4Policy, "W4A4 policy table", actual(configured));
+        }
     }
     // Reject typos/unknown fields rather than silently accepting an unused
     // dimension or a request to change an unimplemented graph/state effect.

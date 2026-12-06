@@ -11,7 +11,7 @@
 // src/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
-{"CMakeLists.txt", 0x98393c3903e26e43ULL},
+{"CMakeLists.txt", 0xfef9efa4df1c5aa5ULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0x7cf94b000cebd6dfULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -32,7 +32,7 @@
 {"include/strix/minimax_layercut.hpp", 0x62abe794529d4e5eULL},
 {"include/strix/minimax_moe.hpp", 0x4ccb4925c653b2e2ULL},
 {"include/strix/minimax_msa.hpp", 0xf20e5adbe0fff9a7ULL},
-{"include/strix/model_data/minimax_m3_1_flash.hpp", 0xfc28f188f5d166b4ULL},
+{"include/strix/model_data/minimax_m3_1_flash.hpp", 0x1b0a6a1cdd01b605ULL},
 {"include/strix/pair/control_channel.hpp", 0x9215f3c3be81ffa5ULL},
 {"include/strix/pair/replicated_state.hpp", 0xc0b9362dde096105ULL},
 {"include/strix/pinned_host.hpp", 0xf08b4e94e80fede7ULL},
@@ -127,7 +127,7 @@
 {"include/strix/spec/verify/linear_verify_step.hpp", 0xc21d57177066446fULL},
 {"include/strix/spec/verify/pair_round.hpp", 0x7bb7671f7d6c66dbULL},
 {"include/strix/weight/shard_integrity.hpp", 0x1ebaf2502105baa6ULL},
-{"models/minimax-m3.1-flash.toml", 0x451edd18827962b1ULL},
+{"models/minimax-m3.1-flash.toml", 0x832a1ddeb4140662ULL},
 {"src/bp_codec.cpp", 0x852b966998dc0b58ULL},
 {"src/core/cycle_pack.hip", 0x3638b767c18f834cULL},
 {"src/core/embed_splice.hip", 0xb0c33481b5592cceULL},
@@ -206,7 +206,7 @@
 {"src/minimax/engine/prefill_timeline.hpp", 0xe8c4c7e786022305ULL},
 {"src/minimax/engine/route_identity.hpp", 0xce9ff0577900b009ULL},
 {"src/minimax/model_assets.cpp", 0xf6dd048a1cd319b2ULL},
-{"src/minimax/model_description.cpp", 0xe50ef0f76d9bfcc5ULL},
+{"src/minimax/model_description.cpp", 0x026a0860464adc6aULL},
 {"src/minimax/model_graph.cpp", 0xd9fc7e674b160052ULL},
 {"src/minimax/model_graph.hpp", 0x6da3d65a441de0c4ULL},
 {"src/minimax/moe/mmx_moe.hip", 0x834ee3789031c4dcULL},

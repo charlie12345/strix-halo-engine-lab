@@ -1710,7 +1710,7 @@ inline bool try_serve_prefill_context(EffectiveConfig& result, const ModelContra
             // STRIX_SERVE_PREFILL_ORG=0 (or the earlier rule, STRIX_SERVE_ROUTE=0) keeps the startup items only;
             // each item keeps its own "0" switch, and GSQ owners filter injected values in their readers.
             if (shared_route && !env_is(requested,"STRIX_SERVE_PREFILL_ORG","0")) {
-                const auto policy = qpf2k::admitted_organization(qpf2k::PrefillOwner::resident_server,paging.resident_reclaim);
+                const auto policy = qpf2k::admitted_organization(qpf2k::PrefillOwner::resident_server,o.http_serve && env_is(requested,"STRIX_PLE_RECLAIMABLE","1"));
                 const unsigned taken = apply_prefill_organization(result,requested,policy,policy.items);
                 unsigned count = 0U;
                 for (unsigned bits = taken; bits; bits &= bits - 1U) ++count;

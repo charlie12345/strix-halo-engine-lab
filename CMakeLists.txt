@@ -5673,6 +5673,7 @@ int main() { return 0; }"
             add_test(NAME strix-hip-moe-direct-b-tests COMMAND strix-hip-moe-wmma-prefill-tests direct-b)
             add_test(NAME strix-hip-moe-prefill-schedule-tests COMMAND strix-hip-moe-wmma-prefill-tests schedule)
             add_test(NAME strix-hip-moe-prefill-gsq-tests COMMAND strix-hip-moe-wmma-prefill-tests gsq)
+            add_test(NAME strix-hip-moe-prefill-h32-tests COMMAND strix-hip-moe-wmma-prefill-tests h32)
             add_test(NAME strix-hip-moe-prefill-tile64-tests COMMAND strix-hip-moe-wmma-prefill-tests tile64)
             add_executable(strix-hip-q4k-a8-probe-tests tests/hip_moe_q4k_a8_probe_tests.hip $<TARGET_OBJECTS:strix_q4k_a8_dot4_compile_probe>)
             target_link_libraries(strix-hip-q4k-a8-probe-tests PRIVATE strix_q4k_a8_hip_probe strix_core)

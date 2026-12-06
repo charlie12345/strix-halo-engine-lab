@@ -94,6 +94,11 @@ class Statistics(unittest.TestCase):
                     good + b"prompt MoE WMMA declined for a step: not reserved\n"):
             with self.subTest(bad=bad), self.assertRaisesRegex(v2.GateError, "a.FAST"):
                 v2.check_teacher_prompt_capture(bad, **args)
+        h32_witness = b"MoE prompt rows: grouped FP16 WMMA H32 IQ4_NL (TURBO, unqualified)"
+        h32 = good.replace(b'"tier":"fast"', b'"tier":"turbo"').replace(witness, h32_witness)
+        self.assertEqual(v2.check_teacher_prompt_capture(h32, **dict(args, tier="turbo")), (4096, 1024))
+        with self.assertRaises(v2.GateError):
+            v2.check_teacher_prompt_capture(h32.replace(b'"tier":"turbo"', b'"tier":"fast"'), **args)
         args.update(tier="exact", wmma=False)
         with self.assertRaises(v2.GateError):
             v2.check_teacher_prompt_capture(good, **args)

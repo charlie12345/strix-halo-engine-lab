@@ -64,6 +64,7 @@
 #include <utility>
 #include "strix/qwen_lever_capability.hpp"
 #include "strix/hc_split_geometry.hpp"
+#include "strix/qwen_weight_packs.hpp"
 
 namespace strix::decode_cli {
 inline std::uint64_t parse_u64(
@@ -4494,12 +4495,16 @@ inline OptimizationProfileResolution resolve_capability_profile(
         const auto tier = lever_tier(options.product_profile.profile);
         const bool requested_wmma = options.prompt_moe_wmma_request;
         const bool tier_admits_wmma = qwen_lever::prompt_moe_wmma(requested_wmma, true, tier);
-        options.prompt_grouped_moe = options.prompt_rows_admitted && !options.moe_wave_rows && !a8 && !a8_down &&
+        // H32 grouped rows use their own activation trait with the same basis as wave decode.
+        const bool h32 = qwen_packs::has_h32_experts(info);
+        const bool grouped_kind = !options.moe_wave_rows || h32;
+        options.prompt_grouped_moe = options.prompt_rows_admitted && grouped_kind && !a8 && !a8_down &&
             options.prompt_grouped_moe_request.value_or(true);
         options.prompt_moe_wmma = tier_admits_wmma && options.prompt_grouped_moe;
         result.prompt_capability_receipt = qwen_lever::prompt_receipt(true, prompt, options.prompt_grouped_moe);
         if (requested_wmma)
-            result.prompt_capability_receipt += options.prompt_moe_wmma ? " moe_wmma=kquant-f16-fast-unqualified" :
+            result.prompt_capability_receipt += options.prompt_moe_wmma ?
+                (h32 ? " moe_wmma=h32-iq4-nl-f16-turbo-unqualified" : " moe_wmma=kquant-f16-fast-unqualified") :
                 tier_admits_wmma ? " moe_wmma=declined-no-grouped-moe" : " moe_wmma=declined-tier";
         // FP16 WMMA prompt arithmetic of the dense (and HC) families on this route: TURBO default, FAST explicit opt-in.
         options.capability_prompt_f16 = 0;

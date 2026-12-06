@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -118,7 +119,7 @@ inline void validate(const SplitModel& m) {
 [[nodiscard]] inline double split_local_s(const SplitModel& m, std::uint64_t q) noexcept {
     if (q == 0) return 0.0;
     const double rate = split_rate_at(m.local, static_cast<double>(q));
-    return rate > 0.0 ? static_cast<double>(q) / rate : HUGE_VAL;
+    return rate > 0.0 ? static_cast<double>(q) / rate : std::numeric_limits<double>::infinity();
 }
 
 [[nodiscard]] inline double split_remote_s(const SplitModel& m, std::uint64_t position, std::uint64_t q) noexcept {

@@ -21,17 +21,6 @@ struct DeviceWindowAcceptPlan {
     bool terminal = true;
 };
 
-struct DeviceWindowStops {
-    const std::uint32_t* tokens;
-    std::size_t count;
-
-    STRIX_WINDOW_ACCEPT_HD constexpr bool operator()(std::uint32_t token) const noexcept {
-        for (std::size_t i = 0; i < count; ++i)
-            if (tokens[i] == token) return true;
-        return false;
-    }
-};
-
 // Select's first member is the draft ID, its second is the target ID. It
 // must supply target[keep-1] even when that row has no matching draft input.
 template<class Select>

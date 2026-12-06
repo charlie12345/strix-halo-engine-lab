@@ -36,6 +36,31 @@ inline std::size_t greedy_matching_prefix(std::span<const std::uint32_t> candida
     return static_cast<std::size_t>(mismatch.first - candidates.begin());
 }
 
+struct DeviceWindowStops {
+    const std::uint32_t* tokens;
+    std::size_t count;
+
+    STRIX_GREEDY_HD constexpr bool operator()(std::uint32_t token) const noexcept {
+        for (std::size_t i = 0; i < count; ++i)
+            if (tokens[i] == token) return true;
+        return false;
+    }
+};
+
+namespace detail {
+
+struct GreedyRowSelections {
+    struct TokenPair { std::uint32_t first, second; };
+    const std::uint32_t* candidates;
+    const std::uint32_t* target;
+
+    STRIX_GREEDY_HD constexpr TokenPair operator()(std::size_t row) const noexcept {
+        return {candidates[row], target[row]};
+    }
+};
+
+}  // namespace detail
+
 // Rows to keep, including the pending input and the row whose selection ends the prefix. The
 // caller bounds the physical rows by its output budget. A stop selection is emitted but is
 // never consumed as another input. The final selected row is reserved for the correction or bonus.
@@ -44,8 +69,7 @@ inline std::size_t greedy_verified_rows(std::span<const std::uint32_t> candidate
                                        std::span<const std::uint32_t> stops = {}) {
     limit = std::min(limit, target.size());
     return greedy_verified_row_count(candidates.size(), limit,
-        [&](std::size_t row) { return std::pair{candidates[row], target[row]}; },
-        [&](std::uint32_t token) { return std::find(stops.begin(), stops.end(), token) != stops.end(); });
+        detail::GreedyRowSelections{candidates.data(), target.data()}, DeviceWindowStops{stops.data(), stops.size()});
 }
 
 // Read selections lazily. The backend may validate each row as it is read; no

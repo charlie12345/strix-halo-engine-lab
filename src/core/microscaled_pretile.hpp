@@ -220,9 +220,9 @@ struct Sp3WideOperand : Sp3 {
                                           static_cast<unsigned>(matrix.rows), physical_column, k);
         Tile64 tile;
         std::uint16_t scales;
-        __builtin_memcpy(tile.low, __builtin_assume_aligned(src.low, kSp3LowBytes), kSp3LowBytes);
-        __builtin_memcpy(tile.sign, __builtin_assume_aligned(src.sign, kSp3SignBytes), kSp3SignBytes);
-        __builtin_memcpy(&scales, __builtin_assume_aligned(src.scales, kSp3ScaleBytes), kSp3ScaleBytes);
+        STRIX_PRETILE_MEMCPY(tile.low, STRIX_PRETILE_ALIGNED(src.low, kSp3LowBytes), kSp3LowBytes);
+        STRIX_PRETILE_MEMCPY(tile.sign, STRIX_PRETILE_ALIGNED(src.sign, kSp3SignBytes), kSp3SignBytes);
+        STRIX_PRETILE_MEMCPY(&scales, STRIX_PRETILE_ALIGNED(src.scales, kSp3ScaleBytes), kSp3ScaleBytes);
         tile.scales = scales;
         return tile;
     }
@@ -236,9 +236,9 @@ STRIX_PRETILE_HD void repack_sp3_wide_lane(const packed::PackedMatrix& matrix, s
     const auto run = Sp3{matrix}.load_tile64(wide_logical_column(column, n, Paired), k);
     const auto dst = sp3_wide_address(image, inputs, n, column, k);
     const auto scales = static_cast<std::uint16_t>(run.scales);
-    __builtin_memcpy(__builtin_assume_aligned(dst.low, kSp3LowBytes), run.low, kSp3LowBytes);
-    __builtin_memcpy(__builtin_assume_aligned(dst.sign, kSp3SignBytes), run.sign, kSp3SignBytes);
-    __builtin_memcpy(__builtin_assume_aligned(dst.scales, kSp3ScaleBytes), &scales, kSp3ScaleBytes);
+    STRIX_PRETILE_MEMCPY(STRIX_PRETILE_ALIGNED(dst.low, kSp3LowBytes), run.low, kSp3LowBytes);
+    STRIX_PRETILE_MEMCPY(STRIX_PRETILE_ALIGNED(dst.sign, kSp3SignBytes), run.sign, kSp3SignBytes);
+    STRIX_PRETILE_MEMCPY(STRIX_PRETILE_ALIGNED(dst.scales, kSp3ScaleBytes), &scales, kSp3ScaleBytes);
 }
 
 #if defined(__HIPCC__)

@@ -11,7 +11,7 @@
 // src/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
-{"CMakeLists.txt", 0x827e6cb198596d1eULL},
+{"CMakeLists.txt", 0x8c3214106383053dULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0x7cf94b000cebd6dfULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -286,7 +286,7 @@
 {"src/moe_core/grouped_calibration.hpp", 0x79695c9a0da056dcULL},
 {"src/moe_core/grouped_core.hpp", 0xf5947683f07877daULL},
 {"src/moe_core/grouped_decode_plan.hpp", 0x532627331a84a719ULL},
-{"src/moe_core/grouped_dispatch.hpp", 0x501c04b0096dd1e0ULL},
+{"src/moe_core/grouped_dispatch.hpp", 0x660c64550920f562ULL},
 {"src/moe_core/grouped_f16.hpp", 0xa544f9e95b00a5f1ULL},
 {"src/moe_core/grouped_f16_skew.hpp", 0x865d85440b4c04adULL},
 {"src/moe_core/grouped_integer_decode.hpp", 0xc99bf303c5820a48ULL},
@@ -294,8 +294,8 @@
 {"src/moe_core/grouped_iu4a4.hpp", 0xf2af2b423f11a5beULL},
 {"src/moe_core/grouped_iu4a4_contract.hpp", 0x80b5cfedaaa32887ULL},
 {"src/moe_core/grouped_iu4a4_plan.hpp", 0x39d0682f6b095e15ULL},
-{"src/moe_core/grouped_microscaled.hpp", 0x9cfeb817b21aadbaULL},
-{"src/moe_core/grouped_microscaled_rows.hpp", 0x1bcc6ad68fb31fecULL},
+{"src/moe_core/grouped_microscaled.hpp", 0x61a5fa12b8cc8b97ULL},
+{"src/moe_core/grouped_microscaled_rows.hpp", 0xcddfcf3a1dd2e691ULL},
 {"src/moe_core/grouped_mxfp8.hpp", 0x25d60a487dc6c740ULL},
 {"src/moe_core/grouped_plan_tile.hpp", 0x8c972429bc0f0120ULL},
 {"src/moe_core/grouped_policy.hpp", 0xc1b1105e1c373098ULL},
@@ -311,7 +311,7 @@
 {"src/moe_core/hip_ds41_prefill_variants.inc", 0x163937d290f8e346ULL},
 {"src/moe_core/hip_expert_tile_plan.hpp", 0x652170fe461261a7ULL},
 {"src/moe_core/hip_grouped_round_receipt.hpp", 0x4bb11440103ef5cdULL},
-{"src/moe_core/hip_microscaled_wmma.hpp", 0xaac649ab42cb1d6dULL},
+{"src/moe_core/hip_microscaled_wmma.hpp", 0xf17f71a2ce33ae81ULL},
 {"src/moe_core/hip_moe_da16_down_body.inc", 0x40da10934c91c2a6ULL},
 {"src/moe_core/hip_moe_da16_lds_epilogue.inc", 0xfbec15443bfb8050ULL},
 {"src/moe_core/hip_moe_exact_grouped.inc", 0x5d995420eff7790bULL},

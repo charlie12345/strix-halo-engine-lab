@@ -1,4 +1,4 @@
-// Host invariants of the TURBO plain decode attention levers (strix-plain2 stage C):
+// Host invariants of the TURBO plain decode attention levers:
 //   - kv_grouped_rows::contiguous_ring_pages: a contiguous per-visit ring as one affine page run (every row address is
 //     ring base + slot x row bytes, no directory entry is needed, the compact rows fit the BF16 ring);
 //   - the E4M3 group-32 rows (kv-e4m3-e8m0-g32-pow2-v1): the host pack of the shared row codec (the math of the device

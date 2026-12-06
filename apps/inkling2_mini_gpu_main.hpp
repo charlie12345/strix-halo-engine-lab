@@ -755,6 +755,7 @@ static_assert(kLatencyFormsMix == kMiniFormsMix && kLatencyFormsMoe == kMiniForm
               kLatencyFormsBatch == kMiniFormsBatch && kLatencyFormsB3 == kMiniFormsB3 &&
               kLatencyFormsCtl == kMiniFormsCtl && kLatencyFormsSite == kMiniFormsSite &&
               kLatencyFormsSiteOff == kMiniFormsSiteOff);
+static_assert(std::size(kLatencyFormsSelectable) == 9U, "a new latency forms mask needs its select_mini_cuda_program case");
 
 using MiniCudaProgramLoad = std::unique_ptr<serve::SerialGenerationDecoder> (*)(const serve::SerialGenerationLoad&,
                                                                                 moe_core::grouped_w4a4::Activations, bool, bool,
@@ -762,18 +763,25 @@ using MiniCudaProgramLoad = std::unique_ptr<serve::SerialGenerationDecoder> (*)(
                                                                                 const MiniLowBitRows&,
                                                                                 std::optional<weight::microscaled::Nvfp4ScaleSearch>, bool);
 
-// The exact R1 latency forms are a template parameter of the loader; map the CLI mask to its instance.
+// The exact R1 latency forms are a template parameter of the loader; map the CLI mask to its instance. Every mask the
+// parser can produce (kLatencyFormsSelectable) has a case; any other mask is refused instead of running with the
+// incumbent leaves (0), which once made --latency-forms=site / =site-off run with every latency form off.
 inline MiniCudaProgramLoad select_mini_cuda_program(bool fuse, unsigned forms) {
     const auto pick = [forms](auto fused) -> MiniCudaProgramLoad {
         constexpr bool on = decltype(fused)::value;
         switch (forms) {
+        case 0U: return load_mini_cuda_program<on, 0U>;
         case kMiniFormsMix: return load_mini_cuda_program<on, kMiniFormsMix>;
         case kMiniFormsMoe: return load_mini_cuda_program<on, kMiniFormsMoe>;
         case kMiniFormsAll: return load_mini_cuda_program<on, kMiniFormsAll>;
         case kMiniFormsBatch: return load_mini_cuda_program<on, kMiniFormsBatch>;
         case kMiniFormsB3: return load_mini_cuda_program<on, kMiniFormsB3>;
         case kMiniFormsCtl: return load_mini_cuda_program<on, kMiniFormsCtl>;
-        default: return load_mini_cuda_program<on, 0U>;
+        case kMiniFormsSite: return load_mini_cuda_program<on, kMiniFormsSite>;
+        case kMiniFormsSiteOff: return load_mini_cuda_program<on, kMiniFormsSiteOff>;
+        default:
+            throw std::invalid_argument("latency forms mask " + std::to_string(forms) +
+                                        " has no CUDA step program instance");
         }
     };
     return fuse ? pick(std::true_type{}) : pick(std::false_type{});

@@ -237,6 +237,10 @@ inline constexpr unsigned kLatencyFormsBatch = kLatencyFormsMix | 8U, kLatencyFo
 inline constexpr unsigned kLatencyFormsCtl = kLatencyFormsMix | 32U;  // mix + the two-launch controller tail
 // batch + controller tail (q / k / v tails as one site launch per leaf); site-off keeps one launch pair per controller.
 inline constexpr unsigned kLatencyFormsSite = kLatencyFormsBatch | 32U, kLatencyFormsSiteOff = kLatencyFormsSite | 64U;
+// Every mask extract_step_program can produce (0 = --no-latency-forms); each one has a case in the CUDA main's
+// select_mini_cuda_program, which refuses any other mask.
+inline constexpr unsigned kLatencyFormsSelectable[]{0U, kLatencyFormsMix, kLatencyFormsMoe, kLatencyFormsAll,
+    kLatencyFormsBatch, kLatencyFormsB3, kLatencyFormsCtl, kLatencyFormsSite, kLatencyFormsSiteOff};
 
 struct StepProgramOptions {
     bool requested = false;

@@ -422,6 +422,24 @@ void test_cuda_route_options() {
     require(forms({"--latency-forms=site-off"}).latency_forms == cli::kLatencyFormsSiteOff, "--latency-forms=site-off");
     require(forms({"--latency-forms=ctl"}).latency_forms == cli::kLatencyFormsCtl, "--latency-forms=ctl");
     expect_invalid([&] { (void)forms({"--latency-forms", "--no-latency-forms"}); });
+    // Every parsed mask is one the CUDA program selector has an instance for (select_mini_cuda_program refuses the
+    // rest), so no flag silently runs the incumbent leaves. site = batch + controller tail with the site launch,
+    // site-off = the same forms with one launch pair per controller (bit 64).
+    const auto selectable = [](unsigned mask) {
+        return std::ranges::find(cli::kLatencyFormsSelectable, mask) != std::end(cli::kLatencyFormsSelectable);
+    };
+    for (const char* flag : {"--no-latency-forms", "--latency-forms", "--latency-forms=mix", "--latency-forms=moe",
+                             "--latency-forms=batch", "--latency-forms=b3", "--latency-forms=ctl",
+                             "--latency-forms=site", "--latency-forms=site-off"})
+        require(selectable(forms({flag}).latency_forms), "a latency forms flag has no program instance");
+    require(selectable(cli::StepProgramOptions{}.latency_forms), "the default latency forms have no program instance");
+    for (std::size_t i = 0; i < std::size(cli::kLatencyFormsSelectable); ++i)
+        for (std::size_t j = i + 1U; j < std::size(cli::kLatencyFormsSelectable); ++j)
+            require(cli::kLatencyFormsSelectable[i] != cli::kLatencyFormsSelectable[j], "duplicate selectable mask");
+    constexpr unsigned kBankBatch = 8U, kControllerTail = 32U, kSiteOff = 64U;
+    require((cli::kLatencyFormsSite & (kBankBatch | kControllerTail)) == (kBankBatch | kControllerTail) &&
+                (cli::kLatencyFormsSite & kSiteOff) == 0U, "site = batch + controller tail, site launch on");
+    require(cli::kLatencyFormsSiteOff == (cli::kLatencyFormsSite | kSiteOff), "site-off = site + one pair per controller");
 }
 
 void test_strixpack_entry_points() {
@@ -645,7 +663,14 @@ void test_options() {
         // Named depth table (STRIX_DEPTH_BY_LIVE): OFF is today's table, taper is {7,4,4,...} in FAST/TURBO only.
         namespace ink = strix::inkling2;
         using strix::profile::Name;
-        require(unsetenv(strix::spec::kDepthByLiveControl) == 0, "cannot clear the depth table");
+        const auto set_table = [](const char* value) {
+#if defined(_WIN32)
+            return _putenv_s(strix::spec::kDepthByLiveControl, value ? value : "");
+#else
+            return value ? setenv(strix::spec::kDepthByLiveControl, value, 1) : unsetenv(strix::spec::kDepthByLiveControl);
+#endif
+        };
+        require(set_table(nullptr) == 0, "cannot clear the depth table");
         for (const auto tier : {Name::standard, Name::fast, Name::turbo}) {
             const auto off = ink::mini_depth_by_live(tier);
             require(off.effective == "model" && off.rows == std::vector<std::uint32_t>({7U, 2U}) &&
@@ -655,7 +680,7 @@ void test_options() {
                             "strix-depth-by-live/v1 requested model effective model table=7,2",
                     "depth table OFF equals the model table");
         }
-        require(setenv(strix::spec::kDepthByLiveControl, "taper", 1) == 0, "cannot set the depth table");
+        require(set_table("taper") == 0, "cannot set the depth table");
         for (const auto tier : {Name::fast, Name::turbo}) {
             const auto on = ink::mini_depth_by_live(tier);
             const auto line = strix::spec::depth_by_live_line(on);
@@ -672,11 +697,11 @@ void test_options() {
                     strix::spec::depth_by_live_line(exact) ==
                         "strix-depth-by-live/v1 requested taper effective model table=7,2 inactive exact-tier",
                 "EXACT keeps the model's depth table");
-        require(setenv(strix::spec::kDepthByLiveControl, "nosuch", 1) == 0, "cannot set the depth table");
+        require(set_table("nosuch") == 0, "cannot set the depth table");
         bool threw = false;
         try { (void)ink::mini_depth_by_live(Name::fast); } catch (const std::invalid_argument&) { threw = true; }
         require(threw, "an unknown depth table is an error");
-        require(unsetenv(strix::spec::kDepthByLiveControl) == 0, "cannot clear the depth table");
+        require(set_table(nullptr) == 0, "cannot clear the depth table");
     }
     // Sampled speculation is lossless on scored windows (the resident block sampler): T > 0 keeps the drafter.
     (void)parse({"1", "--speculation", "auto", "--dspark", "mtp.safetensors", "--temperature", "1"});

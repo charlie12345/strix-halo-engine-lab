@@ -539,6 +539,16 @@ inline std::string mtp_bundle_golden_identity(const Options& options, const Mode
     identity_text += model.rotary_identity().json()+std::to_string(options.context_tokens)+":"+
         std::to_string(numerical_profile_identity(options.numerical_profile))+":"+
         std::to_string(numerical_profile_identity(numerical_profile_pair(options).prefill));
+    // FAST-identity decode levers resolved outside the numerical profile (capability TURBO: A8 gate/up, Q5_1 down
+    // forms, split-K HC, paired wave rows) change the target hidden bits, so a golden dumped without them must not be
+    // reused with them (that aborted with "actual completed target hidden differs"). Appended only when one is on:
+    // EXACT and default identities keep their bytes and their cached goldens.
+    std::string levers;
+    for (const auto& [on, name] : {std::pair{options.q4k_a8g32_gate_up, "a8"}, std::pair{options.grouped_exact_q51_down, "q51g"},
+             std::pair{options.q51_slot_parallel_down, "q51s"}, std::pair{options.hc_splitk_capability, "hcsk"},
+             std::pair{options.moe_wave_pair, "wpair"}})
+        if (on) levers += std::string(":") + name;
+    if (!levers.empty()) identity_text += ":levers" + levers;
     const auto calibration_tokens=mtp_tiled_prompt(options)
         ? mtp_calibration_rows(options)+1U : options.tokens.size();
     for (std::size_t i=0;i<calibration_tokens;++i) identity_text += ":"+std::to_string(options.tokens[i]);

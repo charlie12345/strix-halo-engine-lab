@@ -63,6 +63,7 @@
 #include <vector>
 #include <utility>
 #include "strix/qwen_lever_capability.hpp"
+#include "strix/hc_split_geometry.hpp"
 
 namespace strix::decode_cli {
 inline std::uint64_t parse_u64(
@@ -385,6 +386,10 @@ struct Options {
     qwen_lever::Extensions lever_ext;
     bool hc_q8_injection = false;
     bool hc_lane_chain_projection = false;
+    // FAST-identity capability lever (resolve_capability_profile, Mode::fast only): the HC down/inject projections run
+    // the eager FP32 split-K form (single row and known-window rows) at a compiled split-K geometry
+    // (strix/hc_split_geometry.hpp). The catalog takes it as splitk_hyper_projection; EXACT keeps the lane chains.
+    bool hc_splitk_capability = false;
     bool moe_wave_rows = false;
     // STRIX_QWEN_MOE_WAVE_PAIR read once by parse_options (unset / 0 = off, the default; 1 = on): moe-wave-rows with
     // two output rows per wave (bitwise the one-row wave path). Applies only where moe_wave_rows is admitted.
@@ -4444,7 +4449,16 @@ inline OptimizationProfileResolution resolve_capability_profile(
     options.prefetch_q8_hyper_output = cap.hyper_q8_output;
     options.lane_chain_hyper_output = cap.hyper_lane_chain;
     options.hc_q8_injection = options.lever_ext.hc_q8_inject && cap.hyper_typed;
+    // Split-K HC sums each output in 16 tile chains plus an ordered tile sum, not the single ascending chain of the
+    // EXACT projections: a FAST identity, so only Mode::fast (TURBO; FAST after its gate v2 receipt) takes it. It
+    // replaces the lane-chain projection where the catalog binds it (eager decode: the split-K launcher is not
+    // graph safe; validate_config admits one of the two projections).
+    // STRIX_HC_SPLITK_DECODE=0 keeps the lane-chain projection (leave-one-out switch).
+    options.hc_splitk_capability = fast && cap.hyper_typed &&
+        hc_split::admits(model.hidden_size, model.hc_count, model.hc_lowrank) &&
+        strix::envcfg::flag("STRIX_HC_SPLITK_DECODE", true);
     options.hc_lane_chain_projection = cap.hyper_lane_projection;
+    if (options.hc_splitk_capability) result.capability_receipt += " hc-splitk=fast";
     options.moe_wave_rows = cap.moe_wave_rows;
     options.moe_wave_pair = cap.moe_wave_rows && options.moe_wave_pair_request;
     if (options.moe_wave_pair) result.capability_receipt += " moe-wave-pair=on";  // one-line receipt (default off: unchanged)

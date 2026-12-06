@@ -9,6 +9,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <iostream>
 #include <limits>
@@ -40,8 +41,11 @@ public:
     ~Device() { (void)cudaFree(data); }
     Device(const Device&) = delete;
     Device& operator=(const Device&) = delete;
+    // A pageable H2D cudaMemcpy may return before its DMA lands, and the test streams are non-blocking (no implicit
+    // order with the legacy stream): wait for the copy so the next launch reads the new bytes.
     void put(std::span<const T> values) const {
         check(cudaMemcpy(data, values.data(), values.size_bytes(), cudaMemcpyHostToDevice));
+        check(cudaDeviceSynchronize());
     }
     void get(std::span<T> values) const {
         check(cudaMemcpy(values.data(), data, values.size_bytes(), cudaMemcpyDeviceToHost));
@@ -233,8 +237,13 @@ void exercise_fused_a16(lp::Operand weights, lp::DeviceCaps caps) {
             check(gpu::enqueue_row_weight(incumbent, resolution, args, partials, graph.stream, tail, softcap));
             check(cudaStreamSynchronize(graph.stream));
             out.get(actual);
-            require(std::memcmp(expected.data(), actual.data(), expected.size() * sizeof(float)) == 0,
-                    "tight A16 matches the original staged producer");
+            for (std::size_t i = 0U; i < actual.size(); ++i) {
+                if (std::bit_cast<std::uint32_t>(actual[i]) == std::bit_cast<std::uint32_t>(expected[i])) continue;
+                std::fprintf(stderr, "tight A16 mismatch: k %u rows %u splits %u local_min %u cell %zu tight %a staged %a\n",
+                             k, rows, splits, local_min, i, static_cast<double>(expected[i]),
+                             static_cast<double>(actual[i]));
+                require(false, "tight A16 matches the original staged producer");
+            }
             out.put(initial);
             check(cudaStreamBeginCapture(graph.stream, cudaStreamCaptureModeThreadLocal));
             const auto status = gpu::enqueue_fused_a16_row_weight(b, fused_args, partials, graph.stream, tail, softcap);

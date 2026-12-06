@@ -187,7 +187,7 @@ void check_rows(std::mt19937& rng) {
 }
 
 void check_wide_head(std::mt19937& rng) {
-    constexpr unsigned pitch = 2624U, live = pitch - 3U, k = 64U, max_rows = 64U;
+    constexpr unsigned pitch = 2624U, live = pitch - 3U, k = 256U, max_rows = 64U;
     constexpr float cap = 30.0F;
     constexpr auto arithmetic = core::LowBitArithmetic::f16_group_scale;
     const auto m = make_sp4(pitch, k, rng, 0.02F);
@@ -219,6 +219,11 @@ void check_wide_head(std::mt19937& rng) {
         if (core::detail::sp4_m32_requested() && rows > 16U &&
             strix::hip::arch::current_device_arch_name() == "gfx1151" && limit != rows)
             throw std::runtime_error("SP4 head M32 arm did not admit its full launch");
+        // 2624 outputs = 41 panels: the wide head takes 17..64 rows in one launch (M64 tiles past 32 rows) wherever
+        // the panels cover the device's compute units.
+        if (core::detail::sp4_head_wide_requested() && rows > 16U &&
+            core::detail::sp4_head_tiles(rows, core::sp4_projection_panels(pitch)) > 1U && limit != rows)
+            throw std::runtime_error("SP4 wide head did not admit its full launch");
         hip_check(core::enqueue_resident_q8_softcap_head_rows(matrix, live, pitch, input.data, rows,
             std::span(scores.data, rows * pitch), cap, nullptr, arithmetic), "SP4 batched head");
         hip_check(rescore.enqueue(input.data, rows, k, scores.data, pitch, nullptr), "SP4 batched head rescore");

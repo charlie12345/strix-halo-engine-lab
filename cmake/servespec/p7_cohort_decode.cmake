@@ -84,6 +84,11 @@ strix_servespec_host_test(NAME strix-fixed-spec-round-tests
 strix_servespec_host_test(NAME strix-fixed-serve-depth-tests
     SOURCES tests/serve/fixed_serve_depth_tests.cpp
     LIBS strix_serve)
+# Tail rounds of the fixed depth (STRIX_SERVE_TAIL_DEPTH): one depth per round from lane acceptance and measured walls;
+# busy-window steady / tail / wall receipt fields.
+strix_servespec_host_test(NAME strix-tail-round-depth-tests
+    SOURCES tests/serve/tail_round_depth_tests.cpp
+    LIBS strix_serve)
 # Wide mixed verify graphs (STRIX_SERVE_WIDE_MIXED_GRAPHS, default off): verify-kind passes above the verify rows get a
 # padded class up to the pass budget; off keeps the incumbent clamp.
 strix_servespec_host_test(NAME strix-wide-mixed-graph-tests

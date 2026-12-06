@@ -438,6 +438,9 @@ struct RunReceipt {
     std::int64_t admission_ns = 0, host_control_ns = 0;
     Class ramp, full, partial, mixed;
     std::uint64_t digest = 1469598103934665603ULL;  // FNV-1a of (lane, token) in commit order
+    // What a step interval covers: "forward_only" (the default binding) or "step_wall" (the whole scheduler step,
+    // drafting, verify, commit and host work, as the cohort decoder binds it).
+    const char* steady_basis = "forward_only";
 
     [[nodiscard]] std::uint64_t outputs() const noexcept { return admission_outputs + ramp.outputs + full.outputs + partial.outputs + mixed.outputs; }
     [[nodiscard]] std::int64_t wall_ns() const noexcept { return end_ns - begin_ns; }
@@ -451,6 +454,13 @@ struct RunReceipt {
     }
     [[nodiscard]] double steady_rate() const noexcept {
         return full.ns > 0 ? static_cast<double>(full.outputs) * 1e9 / static_cast<double>(full.ns) : 0.0;
+    }
+    // Rate of the smaller steps after the peak cohort (lanes left): the tail of a burst.
+    [[nodiscard]] double tail_rate() const noexcept {
+        return partial.ns > 0 ? static_cast<double>(partial.outputs) * 1e9 / static_cast<double>(partial.ns) : 0.0;
+    }
+    [[nodiscard]] double tail_share() const noexcept {
+        return wall_ns() > 0 ? static_cast<double>(tail_ns()) / static_cast<double>(wall_ns()) : 0.0;
     }
     [[nodiscard]] bool consistent() const noexcept {
         return end_ns >= begin_ns && admission_ns >= 0 && host_control_ns >= 0 && ramp.ns >= 0 && full.ns >= 0 &&
@@ -593,8 +603,9 @@ struct RunTokenCursor {
       << " steady_tok_s=" << r.steady_rate() << " prompt_units=" << r.prompt_units << " prompt_tokens=" << r.prompt_tokens
       << " admission_outputs=" << r.admission_outputs << " admission_ms=" << ms(r.admission_ns) << " holds=" << r.holds;
     cls("ramp", r.ramp), cls("full", r.full), cls("partial", r.partial), cls("mixed", r.mixed);
-    o << " steady_basis=forward_only";
+    o << " steady_basis=" << (r.steady_basis ? r.steady_basis : "forward_only");
     o << " host_control_ms=" << ms(r.host_control_ns) << " other_ms=" << ms(r.other_ns()) << " tail_ms=" << ms(r.tail_ns())
+      << " tail_tok_s=" << r.tail_rate() << " tail_share=" << r.tail_share()
       << " first_output_at=" << at(r.first_output_ns) << " cohort_at=" << at(r.cohort_ns) << " last_full_at=" << at(r.last_full_ns)
       << " last_output_at=" << at(r.last_output_ns) << " digest=" << std::hex << r.digest << std::dec;
     if (!identity.empty()) o << ' ' << identity;

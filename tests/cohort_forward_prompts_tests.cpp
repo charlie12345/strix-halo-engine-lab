@@ -656,8 +656,20 @@ void phase_program_fixed_pieces() {
         return std::pair{cuts, tail_cuts};
     };
     const auto ample = run(1U, 192U);
-    check(ample == run(2U, 97U) && ample == run(0U, 192U),
-          "cold admission, anchor width and neighbour budget do not change per-prompt cuts");
+    check(ample == run(0U, 192U), "cold admission does not change per-prompt cuts");
+    // A neighbour budget below the fixed piece may take a certified 32-aligned cut (reserved lookahead, certified mixed
+    // prompt cuts): every cut still rises, is 32-aligned or the prompt end, leaves no 16-row tail and ends at the prompt.
+    const auto tight = run(2U, 97U);
+    const auto cuts_ok = [](const std::vector<std::uint64_t>& cuts, std::uint64_t total) {
+        std::uint64_t prev = 0U;
+        for (const auto cut : cuts) {
+            if (cut <= prev || (cut != total && (cut % 32U != 0U || total - cut == 16U))) return false;
+            prev = cut;
+        }
+        return !cuts.empty() && cuts.back() == total;
+    };
+    check(cuts_ok(tight.first, 145U) && cuts_ok(tight.second, 112U),
+          "a neighbour budget may take a certified 32-aligned cut");
     check(ample.first == std::vector<std::uint64_t>{96U, 145U} &&
           ample.second == std::vector<std::uint64_t>{64U, 112U}, "cuts stay 32-aligned and avoid a 16-row tail");
 }

@@ -367,14 +367,26 @@ void rounds_match_plain() {
                 full_rounds += miss >= lanes[i].room;
             }
         }
-        const auto shape = FixedSpecRound::capture(lanes, {512U, 512U, 512U, true});
+        // The round binds its live lanes in order (lane i owns slab rows [i * lane_rows, ...) of the padded rung);
+        // a cancelled lane keeps its slot but takes no lane of the round.
+        std::vector<FixedRoundLane> round_lanes;
+        std::vector<std::uint32_t> round_pending;
+        std::vector<std::vector<std::uint32_t>> round_proposals;
+        for (unsigned i = 0; i < kLanes; ++i) {
+            if (!lanes[i].live) continue;
+            round_lanes.push_back(lanes[i]);
+            round_pending.push_back(pending[i]);
+            round_proposals.push_back(proposals[i]);
+        }
+        const auto shape = FixedSpecRound::capture(round_lanes, {512U, 512U, 512U, true});
         if (!shape.valid()) continue;  // zero-depth (every room 0): both routes skip this round alike
-        const auto slabs = build_slabs(shape, lanes, pending, proposals);
+        const auto slabs = build_slabs(shape, round_lanes, round_pending, round_proposals);
         std::vector<FixedRoundCommit> out(kLanes);
-        const auto written = FixedSpecRound::accept(shape, lanes, slabs.drafts, slabs.picks, out);
+        const auto written = FixedSpecRound::accept(shape, round_lanes, slabs.drafts, slabs.picks, out);
         for (std::size_t c = 0; c < written; ++c) {
             const auto lane = out[c].slot - 20U;
-            for (unsigned r = 0; r < out[c].keep; ++r) fixed_ids[lane].push_back(slabs.picks[lane * 8U + r]);
+            const auto base = c * FixedSpecRound::lane_rows;  // commits follow the round's live lane order
+            for (unsigned r = 0; r < out[c].keep; ++r) fixed_ids[lane].push_back(slabs.picks[base + r]);
             pending[lane] = out[c].anchor;
         }
         // The incumbent narrow round: one unpadded window per live lane.

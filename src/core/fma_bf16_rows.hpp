@@ -122,8 +122,8 @@ inline hipError_t enqueue_bf16_rows_untraced(const float* input, unsigned input_
         }
         if (wide_verify || (packed_window && rows > 1U && rows <= gemv_rows::max_rows &&
                             image_routes_order_free(input, input_width, rows, projections, true))) {
-            // Default ON (plan_bf16_verify_grid): =0 restores the {16, 8, 1} plan for an A/B in one binary.
-            static const bool finer_buckets = envcfg::flag("STRIX_HIP_BF16_VERIFY_FINE_BUCKETS", true,
+            // Keep the {16, 8, 1} plan by default; =1 opts in to the finer buckets.
+            static const bool finer_buckets = envcfg::flag("STRIX_HIP_BF16_VERIFY_FINE_BUCKETS", false,
                                                           EnvFlagMatch::exact);
             namespace arch = ::strix::hip::arch;
             const auto& device = arch::detail::current_device_caps();

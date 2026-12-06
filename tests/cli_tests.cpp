@@ -339,16 +339,29 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
             "MiniMax passes --profile turbo to the pair engine");
 
     {
-        // Qwen4: the HIP TURBO preset projects its TURBO model file (G5) and the pack id the engine must admit.
+        // Qwen4: explicit model substitution projects G5 and the pack id the engine must admit.
+        const auto model_override = [](bool enabled) {
+#ifdef _WIN32
+            _putenv_s("STRIX_TURBO_PROFILE_MODEL", enabled ? "1" : "");
+#else
+            if (enabled) setenv("STRIX_TURBO_PROFILE_MODEL", "1", 1);
+            else unsetenv("STRIX_TURBO_PROFILE_MODEL");
+#endif
+        };
+        model_override(false);
         const auto qwen4 = strix::model_description::load((data / "models/qwen4-35b-a3b.toml").string());
         const auto q4turbo = profile::resolve_model_preset(qwen4, Name::turbo, "hip");
+        std::vector<std::string> incumbent;
+        q4turbo.append_options(incumbent);
+        require(incumbent == std::vector<std::string>{"--profile", "fast"}, "TURBO keeps the given model by default");
+        model_override(true);
         std::vector<std::string> args;
         q4turbo.append_options(args);
         require(q4turbo.model_file == "qwen4fix4-g5.gguf" && q4turbo.model_pack == "qwen4-udplus-g5-q5ple-v1" &&
                     args == std::vector<std::string>{"--profile", "fast", std::string(profile::turbo::kProfileModelOption),
                                                      "qwen4fix4-g5.gguf", std::string(profile::turbo::kProfileModelPackOption),
                                                      "qwen4-udplus-g5-q5ple-v1"},
-                "Qwen4 HIP TURBO projects the G5 model file and its pack id as a default");
+                "Qwen4 HIP TURBO projects G5 and its pack id when requested");
         require(q4turbo.config.find("model_file") != nullptr, "the receipt configuration states the TURBO model file");
         for (const auto* option : {"--turbo-weights-pack", "--turbo-weights-profile-pack", "--turbo-weights"}) {
             std::vector<std::string> explicit_weights{option, "x"};
@@ -363,6 +376,7 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
             require(std::ranges::count(other, std::string(profile::turbo::kProfileModelOption)) == 0,
                     "the TURBO model file is the HIP TURBO preset only");
         }
+        model_override(false);
         // The engine side: a file name beside the given model; absent keeps the given model with a note.
         const auto dir = std::filesystem::temp_directory_path() / "strix-cli-tests-profile-model";
         std::filesystem::create_directories(dir);

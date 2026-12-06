@@ -20,11 +20,18 @@
 //
 // Preconditions: 32-lane waves of consecutive threads; every lane of a participating wave is active.
 // The shuffle fallback does not establish wave64 support, including for CSR callers using scalarized wave_index.
+// CUDA: only the CSR wave scan below exists (warps are 32 lanes; __shfl_up_sync with the full mask, same sums).
+#if defined(__HIPCC__)
 #include "../../include/strix/hip_wave32_dpp.hpp"
 
 #include <hip/hip_runtime.h>
+#elif defined(__CUDACC__)
+#include <cuda_runtime.h>
+#endif
 
 namespace strix::core::ordered_reduce {
+
+#if defined(__HIPCC__)
 
 // Operand order of every level add. IEEE addition is commutative except for the NaN payload: with two NaN operands
 // gfx1151 returns the quieted src0. lower_src0 is s[l] + s[l + h] as written (the default). upper_src0 puts s[l + h]
@@ -105,8 +112,18 @@ template <unsigned L> __device__ __forceinline__ float tree_broadcast(float* s, 
     return r;
 }
 
+#endif  // __HIPCC__ (ordered FP trees)
+
 // Inclusive unsigned scan over the 32 lanes of a fully active wave (lane = thread & 31).
 __device__ __forceinline__ unsigned wave_inclusive_scan(unsigned x, unsigned lane) {
+#if !defined(__HIPCC__)
+#pragma unroll
+    for (unsigned d = 1U; d < 32U; d <<= 1U) {
+        const unsigned y = __shfl_up_sync(0xffffffffU, x, d, 32);
+        if (lane >= d) x += y;
+    }
+    return x;
+#else
 #if STRIX_DPP_REDUCE && defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1151__)
     if (__builtin_amdgcn_wavefrontsize() == 32) {
         // row_shr:D (0x110 + D): lane l reads l - D inside its 16-lane row; the first D lanes of a row read old = 0.
@@ -124,6 +141,7 @@ __device__ __forceinline__ unsigned wave_inclusive_scan(unsigned x, unsigned lan
         if (lane >= d) x += y;
     }
     return x;
+#endif
 }
 
 }  // namespace strix::core::ordered_reduce

@@ -194,8 +194,21 @@
                 kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, image, lanes_, zero_padding_.data(),
                 failure, stream_, attention_partials_.span(), attention_wmma);
         };
+        // Prologue lane append (STRIX_SERVE_PREPARED_GQA_HIP_LANE_APPEND): a captured cohort over contiguous BF16
+        // caches runs its attention as step lanes on the cohort's own lane view, the view the prologue reads; the
+        // cohort owns one slot per request, and the binder admits the ring. Every other route keeps its own store.
+        const bool lane_append = cohort && indirect == cohort && !front_kv.pages &&
+            attn_core::prepared_gqa_prologue_enabled() && attn_core::prepared_gqa_hip_lane_append_enabled() &&
+            std::ranges::none_of(visits, [](const auto& group) { return group.kv_pages || group.state.kv.pages; });
+        if (lane_append)
+            kv_write.prologue_lanes = attn_core::bind_prepared_gqa_hip_cache_lanes(front_kv, *cohort, rows,
+                mini_prepared_gqa_window(visit), failure, true);
         const auto launch_visits = [&](std::span<const MiniResidentAttentionGroup> lanes) {
             const auto paged = bind_paged_lanes(lanes, !indirect);
+            // Single write: only the contiguous step-lane branch below consumes the prologue's published store.
+            const bool stored = kv_write.prologue_lanes.slots != 0U && kv_write.written;
+            if (stored && (!indirect || paged.device.lanes || lanes.front().state.kv.pages))
+                throw std::logic_error("Inkling 2 Mini: the prologue lane append left the step-lane route");
             if (indirect && !paged.device.lanes) {
                 auto packed = image_of(lanes.front(), 0U);
                 packed.count = rows;
@@ -219,7 +232,8 @@
                 check(attn_core::dense::append_prepared_bf16_step_lanes<detail::MiniHipAttentionPolicy>(
                     kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, packed,
                     {indirect->lanes, indirect->plane(kResidentLaneKeys, kv.keys), indirect->plane(kResidentLaneValues, kv.values),
-                     kv.slots, kv.wrapped}, zero_padding_.data(), failure, stream_, attention_partials_.span(), 0U, attention_wmma));
+                     kv.slots, kv.wrapped}, zero_padding_.data(), failure, stream_, attention_partials_.span(), 0U, attention_wmma,
+                    stored));
                 return;
             }
             if (!paged.host.empty()) {
@@ -426,6 +440,7 @@
                     projected{{{{{{stream_}, prepared_round_fold_, false, dense_policy_}, operand_image}},
                                 chunk_a4w4_ ? &a4w4_ : nullptr}, nullptr,
                               lowbit_arithmetic_, integer_dense, tensor_layer, tensor_workspace, sp4_split_k};
+                kv_write.prologue_lanes = {};  // the projected flash stores its own rows
                 check(prepare(projected));
                 if (single) {
                     check(enqueue_mini_hip_attention_projected<true>(visit, image_of(*single, 0U), cache_of(*single),

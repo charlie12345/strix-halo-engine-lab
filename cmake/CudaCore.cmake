@@ -249,7 +249,9 @@ add_executable(gguf_pack_writer_test ${_cc_root}/tests/gguf_pack_writer_test.cpp
 target_include_directories(gguf_pack_writer_test PRIVATE ${_cc_root}/include)
 
 if(MSVC)
-    set(_cc_mini_warnings -Xcompiler=/W4)
+    # The host pass keeps the root MSVC exemptions of CXX targets (CMakeLists.txt: C4702 after inlined constant
+    # branches, conversions enforced by the GCC -Werror build); every other /W4 warning stays an error.
+    set(_cc_mini_warnings -Xcompiler=/W4,/wd4068,/wd4324,/wd4702,/wd4244,/wd4267,/wd4389,/wd4459)
     set(_cc_mini_host_werror -Xcompiler=/WX)
 else()
     # nvcc emits GNU line markers in its generated host C++; -Wpedantic rejects that output.

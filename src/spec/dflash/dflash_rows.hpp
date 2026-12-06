@@ -145,7 +145,7 @@ STRIX_DFLASH_HD inline std::uint64_t rank_key(float value, std::uint32_t id) {
     if (magnitude >= 0x7f800000U) return 0U;
     if (magnitude == 0U) bits = 0U;
     const auto ordered = (bits & 0x80000000U) != 0U ? ~bits : bits ^ 0x80000000U;
-    return (std::uint64_t{ordered} << 32U) | ~id;
+    return (std::uint64_t{ordered} << 32U) | std::uint64_t{static_cast<std::uint32_t>(~id)};
 }
 
 STRIX_DFLASH_HD inline std::uint32_t rank_id(std::uint64_t key) {
@@ -651,7 +651,9 @@ struct BatchPaths {
             }
             return;
         }
-        if (!Sampled || input.temperature == 0.0 || K == 1U) {
+        bool greedy = !Sampled;  // a non-const flag: the constant template test is no MSVC C4127 under /WX
+        greedy = greedy || input.temperature == 0.0 || K == 1U;
+        if (greedy) {
             GreedyPath{edges, ids, depth, K, selected, claims}(0U);
             return;
         }

@@ -2726,11 +2726,7 @@ cudaError_t launch_paged_row_split(const AttentionDims& d, const PreparedBf16Fla
         return launch_canonical_row_split(d, shape, images, PagedCanonicalLanes<Form, Block>{block, failure},
             block.count, row_split.workspace, splits, row_split.pack_queries, stream);
     };
-    switch (form) {
-        case kv::Form::bf16: return launch.template operator()<kv::Form::bf16>();
-        case kv::Form::nvfp4_g16_paged: return launch.template operator()<kv::Form::nvfp4_g16_paged>();
-        default: return cudaErrorNotSupported;
-    }
+    return attn::kv_grouped_rows::dispatch_row_split_paged(form, launch, cudaErrorNotSupported);
 }
 
 cudaError_t lanes_detail::launch_prepared_bf16_step_lanes_flash(const AttentionDims& d, const PreparedBf16Flash& shape,

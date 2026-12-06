@@ -494,7 +494,7 @@ struct SplitPhaseOption {
     std::string_view name;
     Form prefill_form = Form::layers;
     Form decode_form = Form::tensor;
-    std::array<std::uint64_t, 2> extra_resident_bytes{};
+    std::vector<std::uint64_t> extra_resident_bytes{0U, 0U};
     std::uint64_t min_prompt_rows = 1;
     std::uint64_t max_prompt_rows = std::numeric_limits<std::uint64_t>::max();
     std::uint64_t min_context_tokens = 0;
@@ -511,7 +511,7 @@ struct SplitPhaseOption {
 struct SplitPhaseRequest {
     std::string_view placement;   // required opt-in, matching an option name
     std::uint64_t prompt_rows = 0, context_tokens = 0, ready_requests = 1;
-    std::array<std::uint64_t, 2> free_bytes{};   // per-rank headroom after the decode layout, in prefill rank order
+    std::vector<std::uint64_t> free_bytes{0U, 0U};   // per-rank headroom after the decode layout, in prefill rank order
 };
 
 struct SplitPhaseDecision {
@@ -524,7 +524,8 @@ struct SplitPhaseDecision {
 
 // Compose two evaluated phases. The incoming estimates keep their phase gain bars and the composite also charges the
 // handoff against the prefill bar. `handoff_bytes` counts the payload on the critical link path (for each serialized
-// exchange, the larger direction). A full-rate probe of the handoff route is required for transferred bytes.
+// exchange, the larger direction). Price those serialized exchanges at the slowest measured link of the
+// declared rank line. A full-rate probe of each route link is required for transferred bytes.
 [[nodiscard]] inline SplitPhaseDecision split_phase(const Costs& costs, const SplitPhaseRequest& q,
                                                    const SplitPhaseOption& option, const Plan& prefill,
                                                    const Plan& decode) {
@@ -553,10 +554,20 @@ struct SplitPhaseDecision {
     out.decode = decode.all[dec];
     if (!out.prefill.admissible) return refuse("prefill: " + out.prefill.reason);
     if (!out.decode.admissible) return refuse("decode: " + out.decode.reason);
-    if (out.prefill.units.size() != 2U || out.decode.units != out.prefill.units ||
-        out.prefill.units[0] == out.prefill.units[1] || out.prefill.units[0] >= costs.set->units.size() ||
-        out.prefill.units[1] >= costs.set->units.size())
-        return refuse("needs the same pair and rank order for both phases");
+    const auto& units = out.prefill.units;
+    const auto unit_mismatch = [&] {
+        return refuse(units.size() <= 2U && out.decode.units.size() <= 2U
+            ? "needs the same pair and rank order for both phases"
+            : "needs the same units and rank order for both phases");
+    };
+    if (units.size() < 2U || out.decode.units != units) return unit_mismatch();
+    std::vector<bool> seen(costs.set->units.size());
+    for (const auto u : units) {
+        if (u >= seen.size() || seen[u]) return unit_mismatch();
+        seen[u] = true;
+    }
+    if (option.extra_resident_bytes.size() != units.size() || q.free_bytes.size() != units.size())
+        return refuse("needs footprint and headroom for every rank");
     for (std::size_t r = 0; r < option.extra_resident_bytes.size(); ++r)
         if (option.extra_resident_bytes[r] > q.free_bytes[r])
             return refuse("prefill and decode layouts exceed the declared headroom of " +
@@ -571,14 +582,19 @@ struct SplitPhaseDecision {
         return refuse("needs a finite nonnegative handoff setup cost");
     out.handoff_ms = option.handoff_setup_ms;
     if (option.handoff_trips != 0U) {
-        const auto* link = costs.set->link(out.prefill.units[0], out.prefill.units[1]);
         const auto gap = static_cast<std::size_t>(option.handoff_gap);
-        if (link == nullptr || gap >= device::kGapClasses || !link->cost_measured[gap] || !link->cost[gap].valid() ||
-            (out.handoff_bytes > 0U && link->cost[gap].us_per_byte == 0.0))
-            return refuse("needs a measured handoff route in its gap class, with a bulk rate for payload");
-        const auto& trip = link->cost[gap];
-        out.handoff_ms += trip.latency_ms() * static_cast<double>(option.handoff_trips) +
-                          trip.us_per_byte * static_cast<double>(out.handoff_bytes) / 1000.0;
+        double critical_ms = 0.0;
+        for (std::size_t r = 1; r < units.size(); ++r) {
+            const auto* link = costs.set->link(units[r - 1U], units[r]);
+            if (link == nullptr || gap >= device::kGapClasses || !link->cost_measured[gap] || !link->cost[gap].valid() ||
+                (out.handoff_bytes > 0U && link->cost[gap].us_per_byte == 0.0))
+                return refuse("needs a measured handoff route in its gap class, with a bulk rate for payload");
+            const auto& trip = link->cost[gap];
+            const double ms = trip.latency_ms() * static_cast<double>(option.handoff_trips) +
+                              trip.us_per_byte * static_cast<double>(out.handoff_bytes) / 1000.0;
+            critical_ms = std::max(critical_ms, ms);
+        }
+        out.handoff_ms += critical_ms;
     }
     out.prefill_with_handoff_ms = out.prefill.ms + out.handoff_ms;
     const DeviceGain prefill_gain{prefill.single_ms, out.prefill_with_handoff_ms,

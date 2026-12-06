@@ -2,6 +2,7 @@
 
 #include "row_plan.hpp"
 #include "cuda/core/dense/bf16_row_abi.hpp"
+#include "cuda/core/dense/bf16_rows_join.hpp"
 #include "cuda/core/dense/rows_bf16_narrow.cuh"
 #include "core/dense_row_plan.hpp"
 #include "cuda/core/lookup_cuda.cuh"
@@ -82,11 +83,16 @@ inline std::optional<cudaError_t> try_fused_bf16_rows(const Bf16DenseRowGroup& g
 // projections in total. Outputs must be disjoint from all other operands.
 // Keep each original group's unsupported shapes on its incumbent FP32 route.
 // With split_admitted, a successful decline leaves it false and queues no work.
+// With `site` (bf16_rows_join.hpp: the launch that produces the groups' input rows bound into the one grouped launch):
+// cudaErrorNotSupported when the form is not admitted, with nothing enqueued; the caller then issues the producer's
+// own launch and calls again without `site`. The FP32 siblings follow the grouped launch (they read the rows it
+// stores).
 inline cudaError_t enqueue_bf16_dense_row_groups(std::span<const Bf16DenseRowGroup> groups, unsigned rows,
                                                  const device::Profile& profile, cudaStream_t stream,
                                                  bool verify_rows = false, std::span<float> split_scratch = {},
                                                  bool* split_admitted = nullptr,
-                                                 Bf16KChainPolicy split_policy = Bf16KChainPolicy::automatic) {
+                                                 Bf16KChainPolicy split_policy = Bf16KChainPolicy::automatic,
+                                                 const Bf16JoinSite* site = nullptr) {
     namespace plan_rows = core::rows;
     if (split_admitted) *split_admitted = false;
     if (rows == 0 || rows > (verify_rows ? kMaxWideBf16Rows : kMaxShortRows) || groups.empty() || groups.size() > plan_rows::kMaxJobs || profile.units == 0)
@@ -114,11 +120,16 @@ inline cudaError_t enqueue_bf16_dense_row_groups(std::span<const Bf16DenseRowGro
         return cudaSuccess;
     };
 
+    if (site && (job_count == 0 || split_admitted || verify_rows || !split_scratch.empty())) return cudaErrorNotSupported;
     if (job_count == 0) return split_admitted ? cudaSuccess : enqueue_fp32();
     try {
         const auto domain = verify_rows ? plan_rows::RowDomain::verify : plan_rows::RowDomain::incumbent;
         const auto plan = plan_rows::plan({std::span(jobs).first(job_count), rows, 0, plan_rows::Packing::fewest_launches,
                                           domain}, profile);
+        if (site) {
+            const auto status = dense_mma3_rows_grouped_site(plan, *site, stream);
+            return status == cudaSuccess ? enqueue_fp32() : status;
+        }
         if (split_admitted) {
             const auto need = dense_mma3_rows_split_floats(plan, split_policy);
             if (!verify_rows || need == 0U || need > split_scratch.size()) return cudaSuccess;

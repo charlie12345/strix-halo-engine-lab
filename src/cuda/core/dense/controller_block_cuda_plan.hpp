@@ -24,6 +24,24 @@ static_assert(kControllerRegs != 0U && kControllerRegs * core::controller_block:
            a.bank1 == nullptr && core::controller_block::admits(a);
 }
 
+// Banks form (visit cut, site controller_read): the down launch computes the readout itself from the two normalized
+// banks and the controller's query (the bits of the readout launch: dense/controller_block_body.inc) and stores it in
+// the scratch's readout plane for the gate launch, so a controller is two launches without a readout launch. The
+// shared admission covers the banks, the query and the scratch (which holds the readout plane) against every write.
+[[nodiscard]] inline bool controller_block_banks_admits(const core::controller_block::Args& a) noexcept {
+    const auto aligned = [](const void* p) { return reinterpret_cast<std::uintptr_t>(p) % alignof(float) == 0U; };
+    return a.message == nullptr && a.bank0 != nullptr && a.bank1 != nullptr && a.query != nullptr &&
+           a.width == kControllerWidth && aligned(a.bank0) && aligned(a.bank1) && aligned(a.query) &&
+           core::controller_block::admits(a);
+}
+[[nodiscard]] constexpr bool controller_block_banks_form(const core::controller_block::Args& a) noexcept {
+    return a.message == nullptr;
+}
+// Either narrow form.
+[[nodiscard]] inline bool controller_block_narrow_admits(const core::controller_block::Args& a) noexcept {
+    return controller_block_banks_form(a) ? controller_block_banks_admits(a) : controller_block_admits(a);
+}
+
 // The independent controllers of one site as one launch per leaf (grid z = stream): every stream admitted alone and
 // the shared stream rules (same rows and width, writes apart from everything another stream touches).
 [[nodiscard]] inline bool controller_block_site_admits(const core::controller_block::Streams& s) noexcept {
@@ -31,6 +49,17 @@ static_assert(kControllerRegs != 0U && kControllerRegs * core::controller_block:
     for (unsigned i = 0; i < s.count; ++i)
         if (!controller_block_admits(s.args[i])) return false;
     return true;
+}
+// The same site in the banks form: every stream computes its own readout (one form per site launch).
+[[nodiscard]] inline bool controller_block_site_banks_admits(const core::controller_block::Streams& s) noexcept {
+    if (!core::controller_block::streams_admit(s)) return false;
+    for (unsigned i = 0; i < s.count; ++i)
+        if (!controller_block_banks_admits(s.args[i])) return false;
+    return true;
+}
+[[nodiscard]] inline bool controller_block_site_narrow_admits(const core::controller_block::Streams& s) noexcept {
+    return s.count != 0U && controller_block_banks_form(s.args[0]) ? controller_block_site_banks_admits(s)
+                                                                   : controller_block_site_admits(s);
 }
 
 // The wide tail uses the existing scratch allocation. The controlled plane first

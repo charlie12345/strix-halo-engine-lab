@@ -813,8 +813,8 @@ int main(int argc, char** argv) {
         r.no_mtp = true;
         const auto h32 = strix::qwen_packs::ExpertArithmetic::h32_iq4_nl;
         for (const auto entry : {qo::Entry::cli, qo::Entry::serve}) {
-            for (const auto profile : {pr::Name::standard, pr::Name::exact, pr::Name::fast}) {
-                r.profile = profile;
+            for (const auto* profile : {"default", "exact", "fast"}) {
+                r.profile = pr::parse(profile);
                 bool refused = false;
                 try { (void)qo::resolve(r, entry); }
                 catch (const std::invalid_argument& e) {

@@ -1,4 +1,5 @@
 #include "cuda/core/compressed_index_attention.cuh"
+#include "cuda/core/indexed_mtp_shape.hpp"
 #include "cuda/core/few_row_schedule.hpp"
 #include "cuda/core/route_project_serial.cuh"
 #include "cuda/core/paired_half_dot.hpp"
@@ -36,18 +37,16 @@ struct Arena {
         std::size_t off=0;auto take=[&](std::size_t n){auto old=off;off+=(n+255)&~std::size_t(255);return p?static_cast<char*>(p)+old:nullptr;};
         problem=(Problem*)take(sizeof(Problem));
         accurate_problem=(AccurateProblem*)take(sizeof(AccurateProblem));
-        accurate_operand=(float*)take(std::size_t(dsa_tile)*4096*4);
-        const unsigned wide_sizes[5]={4096*1536,1536*4096,128*4096,128*4096,32*4096};
-        for(unsigned j=0;j<5;++j)accurate_weights[j]=(float*)take(std::size_t(wide_sizes[j])*4);
-        const unsigned ins[5]={4096,1536,4096,16384,1536},outs[5]={1536,16384,512,4096,4096};
-        for(unsigned j=0;j<5;++j)weights[j]=(U16*)take(std::size_t(ins[j])*outs[j]*2);
-        decoded=nullptr;operand=(U16*)take(std::size_t(dsa_tile)*16384*2);raw=(float*)take(std::size_t(dsa_tile)*16384*4);
+        accurate_operand=(float*)take(std::size_t(dsa_tile)*dsa_hidden*4);
+        for(unsigned j=0;j<dsa_projection_count;++j)accurate_weights[j]=(float*)take(std::size_t(dsa_accurate_sizes[j])*4);
+        for(unsigned j=0;j<dsa_projection_count;++j)weights[j]=(U16*)take(std::size_t(dsa_projections[j].input)*dsa_projections[j].output*2);
+        decoded=nullptr;operand=(U16*)take(std::size_t(dsa_tile)*dsa_head_width*2);raw=(float*)take(std::size_t(dsa_tile)*dsa_head_width*4);
         auto floats=[&](std::size_t n){return (float*)take(n*4);};
-        qa=floats(dsa_tile*1536);qr=floats(dsa_tile*1536);lat=floats(dsa_tile*512);
-        key=floats(dsa_tile*128);gate=floats(dsa_tile*128);wh=floats(dsa_tile*32);iq=floats(dsa_tile*4096);
-        q=floats(dsa_tile*16384);qt=floats(dsa_tile*64*512);ob=floats(dsa_tile*64*512);o=floats(dsa_tile*16384);
+        qa=floats(dsa_tile*dsa_q_lora);qr=floats(dsa_tile*dsa_q_lora);lat=floats(dsa_tile*dsa_kv_lora);
+        key=floats(dsa_tile*dsa_index_dim);gate=floats(dsa_tile*dsa_index_dim);wh=floats(dsa_tile*dsa_index_heads);iq=floats(dsa_tile*dsa_index_width);
+        q=floats(dsa_tile*dsa_head_width);qt=floats(dsa_tile*dsa_heads*dsa_kv_lora);ob=floats(dsa_tile*dsa_heads*dsa_kv_lora);o=floats(dsa_tile*dsa_head_width);
         scores=floats(std::size_t(dsa_tile)*(cap/4));keys=(U32*)take(std::size_t(dsa_tile)*(cap/4)*4);
-        qt_bf=(U16*)take(std::size_t(dsa_tile)*64*512*2);
+        qt_bf=(U16*)take(std::size_t(dsa_tile)*dsa_heads*dsa_kv_lora*2);
         partial=floats(std::size_t(dsa_tile)*dsa_splits*64*512);
         stats=floats(std::size_t(dsa_tile)*dsa_splits*64*2);
         ref_scores=floats(std::size_t(dsa_tile)*64*dsa_max_tokens);
@@ -346,8 +345,8 @@ cudaError_t enqueue_dsa(const DsaCall& v,void* workspace,std::size_t bytes,cudaS
     const auto& w=v.w;unsigned cap=v.state.capacity;
     if(!valid(v.rows,cap)||v.first>cap||v.rows>cap-v.first||!workspace||(reinterpret_cast<std::uintptr_t>(workspace)&255)||!v.x||!v.y||!v.nonfinite||!v.state.latent||!v.state.key||!v.state.gate||!v.state.pooled)return cudaErrorInvalidValue;
     if(!w.qa_norm||!w.kv_norm||!w.kvb||!w.key||!w.gate||!w.head_weight||!w.key_norm||!w.key_bias||!w.ape)return cudaErrorInvalidValue;
-    Matrix matrices[5]={w.qa,w.qb,w.kva,w.out,w.iq};const unsigned ins[5]={4096,1536,4096,16384,1536},outs[5]={1536,16384,512,4096,4096};
-    for(unsigned j=0;j<5;++j){auto m=matrices[j];if(m.input!=ins[j]||m.output!=outs[j]||!m.packed||!m.suh||!m.svh||m.bits<3||m.bits>6)return cudaErrorInvalidValue;}
+    Matrix matrices[dsa_projection_count]={w.qa,w.qb,w.kva,w.out,w.iq};
+    for(unsigned j=0;j<dsa_projection_count;++j){auto m=matrices[j];if(m.input!=dsa_projections[j].input||m.output!=dsa_projections[j].output||!m.packed||!m.suh||!m.svh||m.bits<3||m.bits>6)return cudaErrorInvalidValue;}
     if((v.tokens==nullptr)!=(v.counts==nullptr)||(v.compare_tokens==nullptr)!=(v.compare_counts==nullptr)||(v.compare_tokens&&(!ref||!v.diagnostics))||(v.compare2_tokens&&(!ref||!v.diagnostics2||!v.compare2_counts))||!std::isfinite(v.near_tie_abs)||!std::isfinite(v.near_tie_rel)||v.near_tie_abs<0||v.near_tie_rel<0)return cudaErrorInvalidValue;
     if((v.node_mimic&&(!ref||!v.index_only))||(v.index_only&&!ref)||(v.compare2_tokens==nullptr)!=(v.compare2_counts==nullptr))return cudaErrorInvalidValue;
     Arena a(workspace,cap);if(bytes<a.size)return cudaErrorInvalidValue;
@@ -366,12 +365,11 @@ cudaError_t enqueue_dsa(const DsaCall& v,void* workspace,std::size_t bytes,cudaS
     const bool rowk=v.row_kernels&&!ref&&!accurate&&!v.node_mimic&&v.rows<=32;
     DSA_TRY(mark(0,0,false));for(unsigned j=0;j<5;++j){
         if(j==4)DSA_TRY(iqmark(0,false));
-        if((!rowk||j==0||j==4)&&!(skip_index&&j==4))layer_decode<<<ins[j]/16*(outs[j]/16),256,0,s>>>(matrices[j],a.weights[j]);
+        if((!rowk||j==0||j==4)&&!(skip_index&&j==4))layer_decode<<<dsa_projections[j].input/16*(dsa_projections[j].output/16),256,0,s>>>(matrices[j],a.weights[j]);
         if(j==4)DSA_TRY(iqmark(0,true));
     }DSA_TRY(cudaGetLastError());if(accurate){
         const U16* src[5]={a.weights[0],a.weights[4],w.key,w.gate,w.head_weight};
-        const unsigned sizes[5]={4096*1536,1536*4096,128*4096,128*4096,32*4096};
-        for(unsigned j=0;j<5;++j)widen<<<(sizes[j]+255)/256,256,0,s>>>(src[j],a.accurate_weights[j],sizes[j]);
+        for(unsigned j=0;j<dsa_projection_count;++j)widen<<<(dsa_accurate_sizes[j]+255)/256,256,0,s>>>(src[j],a.accurate_weights[j],dsa_accurate_sizes[j]);
     }
     DSA_TRY(mark(0,0,true));
     auto proj=[&](unsigned j,const float* x,float* y,unsigned rows,bool f32=false){a.decoded=a.weights[j];return project(matrices[j],x,y,rows,a,s,ref||f32,!ref&&f32&&!v.legacy_fp32_index,rowk&&(!f32||(v.row_r2&r2_idx)),v.row_r2);}; // rowk: strips (non-FP32), with r2_idx also the FP32 row chains
@@ -391,22 +389,22 @@ cudaError_t enqueue_dsa(const DsaCall& v,void* workspace,std::size_t bytes,cudaS
         return cudaGetLastError();
     };
     auto index_ordinary=[&](const float* x,const U16* w,float* y,unsigned n,unsigned out,unsigned slot){
-        return accurate?accurate_gemm<Col>(x,a.accurate_weights[slot],y,n,4096,out,a.accurate_problem,s):ordinary(x,w,y,n,4096,out,a,s,index_fp32,!ref&&index_fp32&&!v.legacy_fp32_index,rowk&&(v.row_r2&(index_fp32?r2_idx:r2_dense)));
+        return accurate?accurate_gemm<Col>(x,a.accurate_weights[slot],y,n,dsa_hidden,out,a.accurate_problem,s):ordinary(x,w,y,n,dsa_hidden,out,a,s,index_fp32,!ref&&index_fp32&&!v.legacy_fp32_index,rowk&&(v.row_r2&(index_fp32?r2_idx:r2_dense)));
     };
-    for(unsigned base=0,window=0;base<v.rows;base+=dsa_tile,++window){unsigned n=std::min(dsa_tile,v.rows-base);const float* x=v.x+std::size_t(base)*4096;
-        DSA_TRY(mark(1,window,false));if(!v.index_only){DSA_TRY(proj(2,x,a.lat,n));rms<<<n,256,0,s>>>(a.lat,w.kv_norm,a.lat,512);}
-        DSA_TRY(index_ordinary(x,w.key,a.key,n,128,2));DSA_TRY(index_ordinary(x,w.gate,a.gate,n,128,3));
+    for(unsigned base=0,window=0;base<v.rows;base+=dsa_tile,++window){unsigned n=std::min(dsa_tile,v.rows-base);const float* x=v.x+std::size_t(base)*dsa_hidden;
+        DSA_TRY(mark(1,window,false));if(!v.index_only){DSA_TRY(proj(2,x,a.lat,n));rms<<<n,256,0,s>>>(a.lat,w.kv_norm,a.lat,dsa_kv_lora);}
+        DSA_TRY(index_ordinary(x,w.key,a.key,n,dsa_index_dim,2));DSA_TRY(index_ordinary(x,w.gate,a.gate,n,dsa_index_dim,3));
         store<<<n,128,0,s>>>(v.state,v.first+base,a.lat,a.key,a.gate,w.key_norm,w.key_bias,v.nonfinite,v.node_mimic,v.index_only);DSA_TRY(cudaGetLastError());DSA_TRY(mark(1,window,true));
     }
     DSA_TRY(mark(2,0,false));unsigned p0=v.first/4,p1=(v.first+v.rows)/4;if(p1>p0)pool<<<p1-p0,128,0,s>>>(v.state,p0,w.ape,v.nonfinite);DSA_TRY(cudaGetLastError());DSA_TRY(mark(2,0,true));
-    for(unsigned base=0,window=0;base<v.rows;base+=dsa_tile,++window){unsigned n=std::min(dsa_tile,v.rows-base);const float* x=v.x+std::size_t(base)*4096;
+    for(unsigned base=0,window=0;base<v.rows;base+=dsa_tile,++window){unsigned n=std::min(dsa_tile,v.rows-base);const float* x=v.x+std::size_t(base)*dsa_hidden;
         DSA_TRY(mark(3,window,false));
         // V2 attention q-A stays on CUTLASS FP16; preserve historical shared
         // scalar q-A for the v1 FP32 identity and split the v2 index branch.
-        if(v.node_mimic){DSA_TRY(index_project(0,x,a.qa,n));}else {DSA_TRY(proj(0,x,a.qa,n,mode==DsaIndex::fp32&&index_fp32));}rms<<<n,256,0,s>>>(a.qa,w.qa_norm,a.qr,1536,v.node_mimic);
+        if(v.node_mimic){DSA_TRY(index_project(0,x,a.qa,n));}else {DSA_TRY(proj(0,x,a.qa,n,mode==DsaIndex::fp32&&index_fp32));}rms<<<n,256,0,s>>>(a.qa,w.qa_norm,a.qr,dsa_q_lora,v.node_mimic);
         if(!v.index_only){DSA_TRY(proj(1,a.qr,a.q,n));}
-        if(!ref&&((index_fp32&&mode!=DsaIndex::fp32)||accurate)){DSA_TRY(index_project(0,x,a.qa,n));rms<<<n,256,0,s>>>(a.qa,w.qa_norm,a.qr,1536,v.node_mimic);}
-        DSA_TRY(iqmark(1,false));if(!skip_index){DSA_TRY(index_project(4,a.qr,a.iq,n));DSA_TRY(index_ordinary(x,w.head_weight,a.wh,n,32,4));}DSA_TRY(iqmark(1,true));DSA_TRY(mark(3,window,true));
+        if(!ref&&((index_fp32&&mode!=DsaIndex::fp32)||accurate)){DSA_TRY(index_project(0,x,a.qa,n));rms<<<n,256,0,s>>>(a.qa,w.qa_norm,a.qr,dsa_q_lora,v.node_mimic);}
+        DSA_TRY(iqmark(1,false));if(!skip_index){DSA_TRY(index_project(4,a.qr,a.iq,n));DSA_TRY(index_ordinary(x,w.head_weight,a.wh,n,dsa_index_heads,4));}DSA_TRY(iqmark(1,true));DSA_TRY(mark(3,window,true));
         DSA_TRY(mark(4,window,false));if(v.index_only){}else if(ref)absorb<false,true><<<dim3((n+15)/16,32,64),32,0,s>>>(a.q,w.kvb,a.qt,n);else absorb<false,false><<<dim3((n+15)/16,32,64),32,0,s>>>(a.q,w.kvb,a.qt,n);DSA_TRY(cudaGetLastError());DSA_TRY(mark(4,window,true));
         DSA_TRY(mark(5,window,false));DSA_TRY(iqmark(2,false));if(skip_index){}else if(accurate){
             tiled_index<<<dim3(std::max(1u,((v.first+base+n)/4+31)/32),(n+1)/2),128,sizeof(TiledIndexShared),s>>>(v.state.pooled,a.iq,a.wh,a.scores,a.keys,cap/4,v.first+base,n,v.nonfinite);
@@ -422,11 +420,11 @@ cudaError_t enqueue_dsa(const DsaCall& v,void* workspace,std::size_t bytes,cudaS
         DSA_TRY(cudaGetLastError());DSA_TRY(mark(6,window,true));
         if(v.index_only)continue;
         DSA_TRY(mark(7,window,false));if(ref){sparse_reference_scores<<<dim3(n,64),256,0,s>>>(v.state,a.tokens,a.counts,a.qt,a.ref_scores);sparse_reference_pv<<<dim3(n,64),512,0,s>>>(v.state,a.tokens,a.counts,a.ref_scores,a.ob,v.nonfinite);}
-        else {attention_queries<<<(n*64*512+255)/256,256,0,s>>>(a.qt,a.qt_bf,n);
+        else {attention_queries<<<(n*dsa_heads*dsa_kv_lora+255)/256,256,0,s>>>(a.qt,a.qt_bf,n);
             sparse_mma<<<dim3(n,dsa_splits),512,sizeof(AttentionShared),s>>>(v.state,a.tokens,a.counts,a.qt_bf,a.partial,a.stats);
             sparse_combine<<<dim3(n,4),256,0,s>>>(a.counts,a.partial,a.stats,a.ob,v.nonfinite);}DSA_TRY(cudaGetLastError());DSA_TRY(mark(7,window,true));
         DSA_TRY(mark(8,window,false));if(ref)absorb<true,true><<<dim3((n+15)/16,16,64),32,0,s>>>(a.ob,w.kvb,a.o,n);else absorb<true,false><<<dim3((n+15)/16,16,64),32,0,s>>>(a.ob,w.kvb,a.o,n);DSA_TRY(cudaGetLastError());DSA_TRY(mark(8,window,true));
-        DSA_TRY(mark(9,window,false));DSA_TRY(proj(3,a.o,v.y+std::size_t(base)*4096,n));DSA_TRY(mark(9,window,true));
+        DSA_TRY(mark(9,window,false));DSA_TRY(proj(3,a.o,v.y+std::size_t(base)*dsa_hidden,n));DSA_TRY(mark(9,window,true));
     }
     #undef DSA_TRY
     return cudaGetLastError();
@@ -448,7 +446,7 @@ cudaError_t self_check_dsa_index(const DsaCall& v,void* workspace,std::size_t by
     };
     for(auto item:{std::pair<Matrix,U16*>{v.w.qa,a.weights[0]},{v.w.iq,a.weights[4]}})
         layer_decode<<<item.first.input/16*(item.first.output/16),256,0,s>>>(item.first,item.second);
-    for(unsigned base=0;base<v.rows;base+=64){unsigned n=std::min(64u,v.rows-base);const float* x=v.x+std::size_t(base)*4096;
+    for(unsigned base=0;base<v.rows;base+=64){unsigned n=std::min(64u,v.rows-base);const float* x=v.x+std::size_t(base)*dsa_hidden;
         auto projection=[&](Matrix m,U16* decoded,const float* src,float* dst)->cudaError_t{
             input_transform<<<(n*(m.input/128)+7)/8,256,0,s>>>(src,a.operand,m.suh,n,m.input);
             EXACT_TRY(compare([&]{projection_reference<<<(n*m.output+255)/256,256,0,s>>>(nullptr,a.operand,decoded,a.raw,n,m.input,m.output,false);},
@@ -457,12 +455,12 @@ cudaError_t self_check_dsa_index(const DsaCall& v,void* workspace,std::size_t by
             report.projection_elements+=std::size_t(n)*m.output;
             output_transform<<<(n*(m.output/128)+7)/8,256,0,s>>>(a.raw,dst,m.svh,n,m.output);return cudaSuccess;
         };
-        EXACT_TRY(projection(v.w.qa,a.weights[0],x,a.qa));rms<<<n,256,0,s>>>(a.qa,v.w.qa_norm,a.qr,1536);
+        EXACT_TRY(projection(v.w.qa,a.weights[0],x,a.qa));rms<<<n,256,0,s>>>(a.qa,v.w.qa_norm,a.qr,dsa_q_lora);
         EXACT_TRY(projection(v.w.iq,a.weights[4],a.qr,a.iq));
-        for(auto item:{std::pair<const U16*,unsigned>{v.w.key,128},{v.w.gate,128},{v.w.head_weight,32}}){
-            float* dst=item.second==32?a.wh:a.raw;
-            EXACT_TRY(compare([&]{projection_reference<<<(n*item.second+255)/256,256,0,s>>>(x,nullptr,item.first,dst,n,4096,item.second,true);},
-                [&]{projection_fp32_tiled<<<dim3((item.second+31)/32,(n+7)/8),128,0,s>>>(x,nullptr,item.first,dst,n,4096,item.second,true);},
+        for(auto item:{std::pair<const U16*,unsigned>{v.w.key,dsa_index_dim},{v.w.gate,dsa_index_dim},{v.w.head_weight,dsa_index_heads}}){
+            float* dst=item.second==dsa_index_heads?a.wh:a.raw;
+            EXACT_TRY(compare([&]{projection_reference<<<(n*item.second+255)/256,256,0,s>>>(x,nullptr,item.first,dst,n,dsa_hidden,item.second,true);},
+                [&]{projection_fp32_tiled<<<dim3((item.second+31)/32,(n+7)/8),128,0,s>>>(x,nullptr,item.first,dst,n,dsa_hidden,item.second,true);},
                 dst,std::size_t(n)*item.second,report.projection_differing));
             report.projection_elements+=std::size_t(n)*item.second;
         }
@@ -492,28 +490,28 @@ namespace {
 std::size_t mtp_workspace_bytes(unsigned rows,unsigned cap){return valid(rows,cap)?MtpArena(nullptr,rows,cap).size:0;}
 cudaError_t enqueue_mtp(const MtpCall& v,void* workspace,std::size_t bytes,cudaStream_t s,const CutlassExecution& exec,bool ref){
     const auto& w=v.w;unsigned rows=v.rows;
-    if(!valid(rows,v.state.capacity)||v.first>v.state.capacity||rows>v.state.capacity-v.first||!workspace||(reinterpret_cast<std::uintptr_t>(workspace)&255)||!v.embedding||!v.hidden||!v.y||!v.nonfinite||!w.enorm||!w.hnorm||!w.input_norm||!w.post_norm||!w.head_norm||!w.router||!w.router_bias||!w.experts||!w.shared||!w.eh.packed||!w.eh.suh||!w.eh.svh||w.eh.input!=8192||w.eh.output!=4096||w.eh.bits<3||w.eh.bits>6)return cudaErrorInvalidValue;
+    if(!valid(rows,v.state.capacity)||v.first>v.state.capacity||rows>v.state.capacity-v.first||!workspace||(reinterpret_cast<std::uintptr_t>(workspace)&255)||!v.embedding||!v.hidden||!v.y||!v.nonfinite||!w.enorm||!w.hnorm||!w.input_norm||!w.post_norm||!w.head_norm||!w.router||!w.router_bias||!w.experts||!w.shared||!w.eh.packed||!w.eh.suh||!w.eh.svh||w.eh.input!=mtp_cat_width||w.eh.output!=mtp_hidden||w.eh.bits<3||w.eh.bits>6)return cudaErrorInvalidValue;
     MtpArena a(workspace,rows,v.state.capacity);if(bytes<a.size)return cudaErrorInvalidValue;
     #define MTP_TRY(expr) do {auto status=(expr);if(status!=cudaSuccess)return status;} while(0)
     if(v.phase>2||(v.phase==1&&!v.route_ids))return cudaErrorInvalidValue;
-    unsigned blocks=unsigned((std::size_t(rows)*4096+255)/256);
+    unsigned blocks=unsigned((std::size_t(rows)*mtp_hidden+255)/256);
     if(v.phase!=2){
-    rms<<<rows,256,0,s>>>(v.embedding,w.enorm,a.xn,4096);rms<<<rows,256,0,s>>>(v.hidden,w.hnorm,a.part,4096);
-    mtp_cat<<<unsigned((std::size_t(rows)*4096+255)/256),256,0,s>>>(a.xn,a.part,a.cat,rows);
+    rms<<<rows,256,0,s>>>(v.embedding,w.enorm,a.xn,mtp_hidden);rms<<<rows,256,0,s>>>(v.hidden,w.hnorm,a.part,mtp_hidden);
+    mtp_cat<<<unsigned((std::size_t(rows)*mtp_hidden+255)/256),256,0,s>>>(a.xn,a.part,a.cat,rows);
     const bool rowk=v.row_proj&&!ref&&row_project_fits(w.eh,rows);
-    if(!rowk)layer_decode<<<8192/16*(4096/16),256,0,s>>>(w.eh,a.decoded);MTP_TRY(project(w.eh,a.cat,a.z,rows,a,s,ref,false,rowk,v.row_r2));
-    rms<<<rows,256,0,s>>>(a.z,w.input_norm,a.xn,4096);
+    if(!rowk)layer_decode<<<mtp_cat_width/16*(mtp_hidden/16),256,0,s>>>(w.eh,a.decoded);MTP_TRY(project(w.eh,a.cat,a.z,rows,a,s,ref,false,rowk,v.row_r2));
+    rms<<<rows,256,0,s>>>(a.z,w.input_norm,a.xn,mtp_hidden);
     DsaCall d{};d.rows=rows;d.first=v.first;d.w=w.attention;d.state=v.state;d.x=a.xn;d.y=a.part;d.nonfinite=v.nonfinite;d.index=v.index;d.legacy_fp32_index=v.legacy_fp32_index;d.row_kernels=v.row_proj;d.row_r2=v.row_r2;d.short_skip=v.dsa_short_skip;d.index_query_profile=v.index_query_profile;
     MTP_TRY(enqueue_dsa(d,a.dsa,a.dsa_bytes,s,ref));
-    mtp_add<<<blocks,256,0,s>>>(a.z,a.part,a.residual,rows,v.nonfinite);rms<<<rows,256,0,s>>>(a.residual,w.post_norm,a.xn,4096);
-    MTP_TRY((strix::cuda::route::enqueue_route_serial<strix::moe::RouteAccFma,strix::cuda::route::WeightF16,4096>(a.xn,w.router,rows,288,MtpRouteLogit{a.logits,v.nonfinite},s)));router_select<<<rows,320,0,s>>>(a.logits,w.router_bias,a.ids,a.rates);
-    if(v.phase==1){MTP_TRY(cudaMemcpyAsync(v.route_ids,a.ids,std::size_t(rows)*8*4,cudaMemcpyDeviceToDevice,s));return cudaGetLastError();}
+    mtp_add<<<blocks,256,0,s>>>(a.z,a.part,a.residual,rows,v.nonfinite);rms<<<rows,256,0,s>>>(a.residual,w.post_norm,a.xn,mtp_hidden);
+    MTP_TRY((strix::cuda::route::enqueue_route_serial<strix::moe::RouteAccFma,strix::cuda::route::WeightF16,mtp_hidden>(a.xn,w.router,rows,mtp_moe_experts,MtpRouteLogit{a.logits,v.nonfinite},s)));router_select<<<rows,mtp_router_threads,0,s>>>(a.logits,w.router_bias,a.ids,a.rates);
+    if(v.phase==1){MTP_TRY(cudaMemcpyAsync(v.route_ids,a.ids,std::size_t(rows)*mtp_moe_top_k*4,cudaMemcpyDeviceToDevice,s));return cudaGetLastError();}
     }
-    Call moe{rows,288,4096,2048,mtp_moe_top_k,a.xn,a.ids,a.rates,w.experts,a.routed};moe.row_gemv=v.row_moe;moe.row_r2=v.row_r2;
+    Call moe{rows,mtp_moe_experts,mtp_hidden,mtp_moe_intermediate,mtp_moe_top_k,a.xn,a.ids,a.rates,w.experts,a.routed};moe.row_gemv=v.row_moe;moe.row_r2=v.row_r2;
     if(ref)MTP_TRY(enqueue_reference(moe,a.moe,a.moe_bytes,s));else MTP_TRY(enqueue_cutlass(moe,a.moe,a.moe_bytes,s,exec));
-    Call shared{rows,1,4096,2048,1,a.xn,nullptr,nullptr,w.shared,a.shared};shared.row_gemv=v.row_moe;shared.row_r2=v.row_r2;
+    Call shared{rows,mtp_shared_experts,mtp_hidden,mtp_shared_intermediate,1,a.xn,nullptr,nullptr,w.shared,a.shared};shared.row_gemv=v.row_moe;shared.row_r2=v.row_r2;
     if(ref)MTP_TRY(enqueue_reference(shared,a.moe,a.moe_bytes,s));else MTP_TRY(enqueue_cutlass(shared,a.moe,a.moe_bytes,s,exec));
-    mtp_add<<<blocks,256,0,s>>>(a.routed,a.shared,a.part,rows,v.nonfinite);mtp_add<<<blocks,256,0,s>>>(a.residual,a.part,a.z,rows,v.nonfinite);rms<<<rows,256,0,s>>>(a.z,w.head_norm,v.y,4096);
+    mtp_add<<<blocks,256,0,s>>>(a.routed,a.shared,a.part,rows,v.nonfinite);mtp_add<<<blocks,256,0,s>>>(a.residual,a.part,a.z,rows,v.nonfinite);rms<<<rows,256,0,s>>>(a.z,w.head_norm,v.y,mtp_hidden);
     #undef MTP_TRY
     return cudaGetLastError();
 }

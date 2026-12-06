@@ -1,8 +1,8 @@
 #pragma once
 // Top-k values the CUDA microscaled R1 packed step (moe_microscaled_step.cu) and pipe (moe_r1_pipe.cuh) are
 // instantiated for: the moe top_k of the models whose decode binds them, from their descriptors
-// (models/*.toml -> include/strix/model_data). Inkling is the bound model today (dims.top_k; its program checks
-// kExpertsPerToken == exec::cuda_decode::kPackedExpertsPerToken). A model with another top_k joins the set and
+// (models/*.toml -> include/strix/model_data). Inkling is the bound model today (dims.top_k;
+// exec::cuda_decode::kPackedExpertsPerToken is kInklingTopK and its program checks kExpertsPerToken against it). A model with another top_k joins the set and
 // gets its own instantiation and identity; any other value declines (admits() false), never runs as another k.
 // Host only.
 #include "strix/model/bind.hpp"

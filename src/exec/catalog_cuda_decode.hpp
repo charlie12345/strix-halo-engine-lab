@@ -7,6 +7,7 @@
 #include "core/short_convolution.hpp"
 #include "core/sp4_mma1_rows.hpp"
 #include "cuda/core/dense/controller_block_cuda_plan.hpp"
+#include "cuda/core/moe_r1_bound.hpp"
 #include "cuda/core/dense/rows_bf16_narrow_plan.hpp"
 #include "cuda/core/mix_cuda_latency_plan.hpp"
 #include "cuda/core/prepared_kv_write.hpp"
@@ -166,7 +167,10 @@ struct RoundedCausalConvolution {
     CausalConvolution convolution;
 };
 
-inline constexpr unsigned kPackedExpertsPerToken = 8;
+// Top-k of the packed microscaled R1 step and pipe: the bound model's moe top_k (moe_r1_bound.hpp, from its
+// descriptor); the catalog forms are instantiated for it and the identities name it.
+inline constexpr unsigned kPackedExpertsPerToken = ::strix::cuda::core::r1_bound::kInklingTopK;
+static_assert(::strix::cuda::core::r1_bound::StepTopK::admits(kPackedExpertsPerToken));
 
 struct PackedGateUp {
     moe_core::microscaled_r1::Args args;

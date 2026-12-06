@@ -7765,6 +7765,38 @@ On the RTX PRO 6000 C1 cell it cut the attention core from 5.26 to 1.89 ms per r
 - **Measured gain:** attention core 5.26 -> 1.89 ms per round (C1 cell); served FAST C1 decode +5.2 % (two AB pairs, +1.7 / +8.7 %, within noise); no integrated preset claim yet
 - **Preconditions:** CUDA build with the resident decode step, FAST or TURBO, device-resident KV without a host tail
 
+<a id="visit-cut"></a>
+## Visit cut: row-local launches join their neighbours
+
+`STRIX_VISIT_CUT=1` (default off, every tier, CUDA and HIP) applies the visit cut of
+`src/exec/row_epilogue_plan.hpp`: the row-local launches of a layer visit join a neighbouring launch
+instead of being launched on their own. Each fused body runs the inline functions of the launches it
+replaces in their launch order, so the stored bits are those of the split chain. The switch is read
+once per process and reported by `strix-visit-cut/v1`.
+
+Sites bound today on a resident decode or verify window:
+
+- `conv_window`: on a window of two or more rows of one sequence, the tape copy of the convolution
+  input, the post convolution and its history commit are one launch
+  (`core::causal_conv::launch_window_store`), at the attention site and at the MoE site of a visit.
+  On CUDA the residual add is part of that launch; on HIP it keeps its own launch.
+- `read_norm` and `conv_add` (CUDA): the bank readout with the layer-input norm of a pass-0 site, and
+  the lane post convolution with its residual add, each as one launch for any row count (the bodies
+  of `STRIX_CUDA_DECODE_RESIDUAL_FUSION`).
+
+A planned CUDA program consumes the cut through `CudaProgramRecipe::visit_cut` and
+`apply_visit_cut`: a cut group with a fused body becomes one launch at its place, and a group without
+one keeps its launches. A prefill chunk keeps its own fusions. Device identity and timing are pending.
+
+<a id="persistent-visit"></a>
+## Persistent visit kernel (CUDA)
+
+`STRIX_PERSISTENT_VISIT=1` (default off) asks for one kernel per layer visit, with the cut groups as
+phases separated by a grid barrier (`src/cuda/core/visit_barrier.cuh`). It is selected only when
+`STRIX_PERSISTENT_VISIT_LAUNCH_US` and `STRIX_PERSISTENT_VISIT_BARRIER_US` hold the device's measured
+costs and the launch is the dearer one; `strix-persistent-visit/v1` reports the choice. It never applies
+on gfx1151. `strix-visit-cut-cuda-fixture cost` measures both numbers. No visit runs through it yet.
+
 ## Experimental shared attention and expert candidates
 
 Each switch below defaults to `0`. Restart the process when changing a

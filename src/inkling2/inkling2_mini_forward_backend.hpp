@@ -17,6 +17,7 @@
 #include "strix/device_allocation_error.hpp"
 #include "strix/device/runtime.hpp"
 #include "strix/env_flags.hpp"
+#include "exec/visit_cut_switch.hpp"
 #include "inkling2_mini_row_weights.hpp"
 #include "strix/lowprec/prefill_gemm.hpp"
 #include "inkling2_mini_calibration.hpp"
@@ -1300,7 +1301,9 @@ private:
     // do not depend on the live width. A prefill chunk keeps its split chain.
     bool residual_read_norm_enabled(MiniConstRows current) const {
         namespace fusion = exec::cuda_decode_fusion;
-        return fusion::admitted(fusion::enabled(), chunk_kind_ == serve::ResidentAppendKind::prefill,
+        // The visit cut (STRIX_VISIT_CUT) binds this site too (exec/visit_cut_switch.hpp, Site::read_norm).
+        return fusion::admitted(fusion::enabled() || exec::visit_cut::enabled(),
+                                chunk_kind_ == serve::ResidentAppendKind::prefill,
                                 !current.empty() && current.size() % kHiddenWidth == 0U &&
                                     current.size() / kHiddenWidth <= core::residual_mix::kTransitionMaxRows);
     }
@@ -1400,7 +1403,8 @@ public:
                                 const Groups& groups, MiniMutableRows convolution, MiniConstRows residual,
                                 MiniMutableRows sum, bool convolution_first, bool round_sum) {
         namespace fusion = exec::cuda_decode_fusion;
-        if (!fusion::admitted(fusion::enabled(), chunk_kind_ == serve::ResidentAppendKind::prefill,
+        if (!fusion::admitted(fusion::enabled() || exec::visit_cut::enabled(),
+                              chunk_kind_ == serve::ResidentAppendKind::prefill,
                               static_cast<bool>(programs_.active_cohort_lanes()))) return false;
         if (residual.size() != input.size() || sum.size() != input.size())
             throw std::invalid_argument("Inkling 2 Mini: incompatible lane residual rows");
@@ -1410,6 +1414,31 @@ public:
         return true;
     }
 #endif
+
+    // Visit cut, site conv_window (both backends, one shared body): the post convolution of a decode window of one
+    // sequence as ONE launch with its tape store, its history commit and, with a `residual` (CUDA), the residual add
+    // (attn_core::try_prepared_gqa_window_post_convolution: the bits of the separate launches). `tape` empty: no tape.
+    // false: not admitted (switch off, prefill, one row, more rows than a window), the caller keeps its launches.
+    bool try_convolve_window(LayerVisit visit, MiniConvolutionStream path, MiniConstRows input,
+                             MiniMutableRows history, MiniMutableRows tape, MiniMutableRows output,
+                             MiniConstRows residual, bool convolution_first, bool round_sum) {
+        if (path != MiniConvolutionStream::attention && path != MiniConvolutionStream::moe) return false;
+#if defined(__HIPCC__)
+        // The HIP window keeps the residual add as its own launch (the caller's add kernel): the same add in two
+        // kernels has no device identity receipt on this backend yet. Tape store, convolution and commit are one launch.
+        if (!residual.empty()) return false;
+#endif
+        const bool bound = input.size() % kHiddenWidth == 0U && exec::visit_cut::window_rows(input.size() / kHiddenWidth) &&
+                           output.size() == input.size() && history.size() == (kConvTaps - 1U) * kHiddenWidth;
+        if (!exec::visit_cut::admitted(exec::visit_cut::enabled(), chunk_kind_ == serve::ResidentAppendKind::prefill,
+                                       bound)) return false;
+        const auto* weights = mini_post_convolution_weights(lag_weights_.data(), visit, path == MiniConvolutionStream::moe);
+        const auto status = attn_core::try_prepared_gqa_window_post_convolution<MiniPreparedGqaShape>(
+            true, weights, input, history, tape, residual, output, convolution_first, round_sum, stream_);
+        if (!status) return false;
+        check(*status);
+        return true;
+    }
 
     // Lane mode: one post convolution launch over every lane; `history` is lane 0's visit history of this
     // stream (its plane offset), each lane's own history is resolved on the device.

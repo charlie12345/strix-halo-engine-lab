@@ -3,13 +3,22 @@
 #include "device.hpp"
 #include "gemma4/exl3/device.hpp"
 #include "../../core/f16_dense_tall_hilo.hpp"
+#include "../../core/packed_f16_prefill.hpp"
 #include <hip/hip_runtime.h>
 #include <cstdlib>
 #include <stdexcept>
 #include <string_view>
 
 namespace strix::gemma4::prefill {
+namespace packed_f16 = core::packed_f16_prefill;
 namespace {
+constexpr packed_f16::Kind packed_kind(WeightFormat format) {
+    switch (format) {
+    case WeightFormat::q4_k: return packed_f16::Kind::q4_k;
+    case WeightFormat::q6_k: return packed_f16::Kind::q6_k;
+    default: return packed_f16::Kind::unsupported;
+    }
+}
 using Half16 = _Float16 __attribute__((ext_vector_type(16)));
 using Float8 = float __attribute__((ext_vector_type(8)));
 // A WMMA operand as eight dwords: two 16-byte integer loads, reinterpreted as
@@ -772,9 +781,16 @@ PreparedLinear::PreparedLinear(LinearView w, gpu::Queue queue) : weights_(w) {
     unsigned flag = 0; failure.download(&flag, sizeof(flag));
     if (flag) throw std::runtime_error("prepared linear FP16 overflow/nonfinite coefficient");
 }
+bool packed_f16_supported(LinearView w) {
+    return w.data && packed_f16::supported(packed_kind(w.format), w.inputs, w.outputs, w.row_bytes);
+}
+
 void linear(LinearView w, const float* x, unsigned rows, float* out, void* scratch, unsigned* failure,
             unsigned* maximum, gpu::Queue queue, bool tiled, const PreparedLinear* prepared, void* converted_event, bool converted,
-            LinearPrecision precision) {
+            LinearPrecision precision, bool packed) {
+    if (packed && (precision != LinearPrecision::fp16 || !tiled || !tiled_enabled() ||
+                   converted || prepared || !packed_f16_supported(w)))
+        throw std::invalid_argument("packed PLE requires tiled v1 FP16 on native K-quant weights");
     if (precision == LinearPrecision::hilo || precision == LinearPrecision::hilo_k128) {
         if (!rows || rows > max_chunk_rows || !w.data || !w.inputs || !w.outputs || !out || !scratch || !failure || !maximum || !prepared ||
             w.format == WeightFormat::exl3_mul1 || (!converted && !x))
@@ -837,7 +853,7 @@ void linear(LinearView w, const float* x, unsigned rows, float* out, void* scrat
     const auto direct = mode == 4 ? 3U : mode;
     if (converted && direct != 3) throw std::invalid_argument("pre-converted input requires panel GEMMs");
     if (converted) {}
-    else if (direct == 3)
+    else if (direct == 3 || packed)
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (convert<true>), dim3(unsigned((std::size_t(rows) * stride + 255) / 256)), dim3(256), 0, q,
                            x, static_cast<_Float16*>(scratch), rows, w.inputs, stride, failure, maximum);
     else
@@ -847,6 +863,16 @@ void linear(LinearView w, const float* x, unsigned rows, float* out, void* scrat
     if (converted_event)
         if (const auto e = hipEventRecord(static_cast<hipEvent_t>(converted_event), q); e != hipSuccess)
             throw std::runtime_error(hipGetErrorString(e));
+    if (packed) {
+        const auto launch = [&]<packed_f16::Kind Format> {
+            packed_f16::launch<Format>({w.data, static_cast<const _Float16*>(scratch), out, failure,
+                                       w.row_bytes, rows, w.outputs}, w.inputs, q);
+        };
+        if (w.format == WeightFormat::q4_k) launch.operator()<packed_f16::Kind::q4_k>();
+        else launch.operator()<packed_f16::Kind::q6_k>();
+        checked();
+        return;
+    }
     if (prepared && tiled) {
         const auto p = prepared->weights();
         if (p.data != w.data || p.inputs != w.inputs || p.outputs != w.outputs || p.row_bytes != w.row_bytes || p.format != w.format)

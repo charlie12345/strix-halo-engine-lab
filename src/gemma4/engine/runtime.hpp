@@ -94,7 +94,7 @@ enum class NativeInputContinuation { off, exact_g4_v1 };
 // largest context and every stream binds its own form (empty: the process form, STRIX_G4_DECODE_ATTN).
 std::unique_ptr<Backend> make_device_backend(const ModelManifest& model, RopeTables tables, bool inspect = false,
     NativeInputContinuation continuation = NativeInputContinuation::off, DecodeAttentionBands bands = {},
-    prefill::LowBit low_bit = prefill::LowBit::off);
+    prefill::LowBit low_bit = prefill::LowBit::off, bool packed_ple = false);
 DraftFactory device_drafts(const dflash::Weights& weights, dflash::RopeView rope, LinearView embedding,
     Backend* backend = nullptr, bool prepare = true, LinearView head = {});
 #endif

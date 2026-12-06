@@ -3146,6 +3146,76 @@ void t16k_admission_tests(const RequestedOptions& original, const ModelContract&
         return r;
     };
     const auto estimate = memory.estimate;
+    {
+        const auto costs = parse_prompt_call_costs(R"([
+            {"prompt_rows":32768,"call_rows":16384,"prefill_us":20000},
+            {"prompt_rows":32768,"call_rows":32768,"prefill_us":18000},
+            {"prompt_rows":32768,"call_rows":8192,"prefill_us":19000},
+            {"prompt_rows":32768,"call_rows":4096,"prefill_us":19000},
+            {"prompt_rows":32768,"call_rows":2048,"prefill_us":20000},
+            {"prompt_rows":65536,"call_rows":32768,"prefill_us":16000}
+        ])");
+        expect(strix::prefill::faster_measured_calls(costs, 33280U, 16384U) ==
+            std::vector<std::uint32_t>{32768U, 4096U, 8192U}, "cost ranking uses one prompt shape and breaks ties by rows");
+        expect(strix::prefill::faster_measured_calls(costs, 65536U, 16384U).empty() &&
+            strix::prefill::faster_measured_calls(costs, 32767U, 8192U).empty(),
+            "cost ranking requires a matching incumbent and never borrows a larger prompt");
+        for (const auto invalid : {
+                R"([{"prompt_rows":65536,"call_rows":65536,"prefill_us":100}])",
+                R"([{"prompt_rows":16384,"call_rows":32768,"prefill_us":100}])",
+                R"([{"prompt_rows":32768,"call_rows":32768,"prefill_us":0}])",
+                R"([{"prompt_rows":32768,"call_rows":32768,"prefill_us":100},{"prompt_rows":32768,"call_rows":32768,"prefill_us":101}])"}) {
+            bool rejected = false;
+            try { (void)parse_prompt_call_costs(invalid); }
+            catch (const std::invalid_argument&) { rejected = true; }
+            expect(rejected, "invalid or duplicate measured calls are rejected");
+        }
+        const auto path = std::filesystem::temp_directory_path() / ("strix-prefill-call-costs-" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".json");
+        {
+            std::ofstream file(path);
+            file << R"([{"prompt_rows":32768,"call_rows":16384,"prefill_us":20000},
+                        {"prompt_rows":32768,"call_rows":32768,"prefill_us":18000}])";
+        }
+        auto prompt = original;
+        prompt.environment.erase("STRIX_QPF2K_T16K");
+        prompt.environment["STRIX_QPF2K_CALL_COSTS"] = path.string();
+        prompt.options.tokens.resize(32768U, 1U);
+        prompt.options.generate_tokens = 1U;
+        auto server = prompt;
+        server.options.tokens.clear();
+        server.options.http_serve = server.options.route_owned = true;
+        server.options.context_tokens = 33280U;
+        server.options.context_explicit = server.options.unqualified_context = true;
+        auto measured_memory = memory;
+        measured_memory.estimate = [&](const Options& options) {
+            auto required = estimate(options);
+            if (options.known_prefix_prefill_rows == 32768U) required.workspace = 16U * gib_bytes;
+            return required;
+        };
+        const auto cli = resolve(prompt, measured_memory);
+        const auto http = resolve(server, measured_memory);
+        expect(cli.admitted && cli.options.known_prefix_prefill_rows == 32768U &&
+            cli.reason == "measured-prefill-call-cost", "CLI admits measured T32768");
+        expect(http.options.known_prefix_prefill_rows == 32768U &&
+            http.serve_prefill_notice.find("measured-prefill-call-cost") != std::string::npos &&
+            numerical_profile_pair(http.options).prefill == numerical_profile_pair(cli.options).prefill,
+            "HTTP admits measured T32768 with the same prefill arithmetic");
+        measured_memory.estimate = [&](const Options& options) {
+            auto required = estimate(options);
+            if (options.known_prefix_prefill_rows == 32768U) required.workspace = 128U * gib_bytes;
+            return required;
+        };
+        const auto cli_fallback = resolve(prompt, measured_memory);
+        const auto http_fallback = resolve(server, measured_memory);
+        expect(cli_fallback.options.known_prefix_prefill_rows == 16384U &&
+            cli_fallback.tile_fallback.find("T32768:insufficient-memory") != std::string::npos,
+            "CLI retains T16384 under T32768 memory pressure");
+        expect(http_fallback.options.known_prefix_prefill_rows == 16384U &&
+            http_fallback.serve_prefill_notice.find("T32768:memory") != std::string::npos,
+            "HTTP retains T16384 under T32768 memory pressure");
+        std::filesystem::remove(path);
+    }
     for (const auto count : {32767U,32768U,65535U,65536U,131072U,262143U}) {
         auto request = original;
         request.options.tokens.resize(count,1U); request.options.generate_tokens = 1U;

@@ -348,6 +348,9 @@ struct Resolved {
     sp::Engine engine;
     sp::Resolution resolution;
     bool prefill_expert_a8 = false;
+    // STRIX_MOE_EXPERT_GEMM=w4a4 on FAST / TURBO (gfx1151): the routed prefill experts take the shared integer W4A4 rot body
+    // under [moe.a4_policy], image streamed per layer per pass (hy4_hip_forward.hip build_w4a4). Opt-in, never EXACT.
+    bool prefill_moe_w4a4 = false;
     Resolved() = default;
     Resolved(const Resolved&) = delete;
     Resolved& operator=(const Resolved&) = delete;
@@ -418,6 +421,8 @@ struct Resolved {
     if ((tier == sp::Name::fast || tier == sp::Name::turbo) && regime.device == Device::gfx1151) {
         const char* a8 = sp::environment(inputs.env, "STRIX_HY4_PF_EXPERT_A8");
         out->prefill_expert_a8 = a8 != nullptr && std::string_view(a8) == "1";
+        const char* gemm = sp::environment(inputs.env, "STRIX_MOE_EXPERT_GEMM");
+        out->prefill_moe_w4a4 = gemm != nullptr && std::string_view(gemm) == "w4a4";
     }
     // Export one width. The private schedule cell only replaces a profile-selected, qualified arithmetic width.
     const auto& window = out->resolution.entries.back();

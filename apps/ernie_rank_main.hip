@@ -711,10 +711,10 @@ int run(int argc, char** argv) {
 
     pr::resolve_settings(settings);
     const char* iu4 = strix::envcfg::text("STRIX_ERNIE_PREFILL_IU4_LAYER");
-    settings.prefill_iu4 = strix::ernie::prefill_iu4_layer(settings.product.profile, iu4 != nullptr ? iu4 : "");
-    if (settings.prefill_iu4 && (*settings.prefill_iu4 >= pr::kLayers || !strix::ernie::layer_has_moe(*settings.prefill_iu4) ||
-                                 !settings.expert_pack.empty()))
-        throw std::invalid_argument("STRIX_ERNIE_PREFILL_IU4_LAYER requires a routed checkpoint layer without a sidecar");
+    settings.prefill_iu4 = strix::ernie::prefill_iu4_layers(settings.product.profile, strix::moe_core::expert_gemm::override_from_env(),
+                                                            iu4 != nullptr ? iu4 : "");
+    if (settings.prefill_iu4.any() && !settings.expert_pack.empty())
+        throw std::invalid_argument("the W4A4 routed prefill (STRIX_MOE_EXPERT_GEMM=w4a4) requires checkpoint experts without a sidecar");
     for (const auto& c : chats)
         if (c.prompt.empty() || c.prompt.size() + generate > settings.context)
             throw std::invalid_argument("chat too long for --ctx " + std::to_string(settings.context));
@@ -729,7 +729,7 @@ int run(int argc, char** argv) {
             (settings.product.allow_pending || settings.product.find("decoded_tile")->status != strix::profile::Status::provisional);
         const pr::RankOptions options{
             .layout = layout,
-            .tensor_supported = !trace && settings.expert_pack.empty() && !settings.prefill_iu4 && !use_decoded_tile &&
+            .tensor_supported = !trace && settings.expert_pack.empty() && !settings.prefill_iu4.any() && !use_decoded_tile &&
                                 !settings.window_given && settings.window_costs.empty(),
             .wide_prefill = strix::envcfg::flag("STRIX_ERNIE_TP_PREFILL_WIDE", true),
             .channel = strix::envcfg::flag("STRIX_TP_CHANNEL", true),

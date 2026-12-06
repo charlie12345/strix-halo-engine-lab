@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1891. Undocumented: 952. Unreferenced candidates: 205.
+Switches: 1891. Undocumented: 951. Unreferenced candidates: 205.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -322,7 +322,6 @@ Removal candidates, not proven dead.
 | `STRIX_CUDA_ROW_WEIGHT_REUSE` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_SCREENED_HEAD_PDL` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_SCREENED_HEAD_STREAM_WEIGHTS` | flag | off | unclassified | **UNDOCUMENTED** |
-| `STRIX_CUDA_TENSOR_HEAD_ALL_ROWS` | flag | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_W6_POST_SCALE` | text | site | profile | **UNDOCUMENTED** |
 | `STRIX_CUDA_WEIGHT_READAHEAD` | text | site | profile | **UNDOCUMENTED** |
 | `STRIX_CYCLE_LOG` | text | site | diagnostic | `docs/engine/speculative/mtp-cost-tables.md` |
@@ -1398,6 +1397,7 @@ Removal candidates, not proven dead.
 | `STRIX_MOE_TAIL` | flag | site | unclassified | `docs/models/inkling2-mini/README.md` |
 | `STRIX_MOE_W4A4_ACT` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_MOE_W4A4_ARM` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
+| `STRIX_MOE_W4A4_IMAGE` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_MOE_W4A4_SMOOTH` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_MTP_ACTIVE_ROWS` | number | site | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_MTP_BATCH_JOINT` | flag | off | unclassified | `docs/decisions/decision-register.md` |

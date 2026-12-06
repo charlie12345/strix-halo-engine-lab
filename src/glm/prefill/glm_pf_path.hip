@@ -10,6 +10,10 @@
 #include "core/trellis_tile_policy.hpp"
 #include "core/trellis_wmma_tile_scope.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/lowprec/a4_policy.hpp"
+#include "strix/model_data/glm_5_3_flash.hpp"
+#include "strix/moe/expert_gemm_override.hpp"
+#include "moe_core/exl3_rot_source.hpp"
 #include "strix/sparse_select_policy.hpp"
 #include "glm/kernels/glm_dsa.hpp"
 #include "glm/kernels/glm_tier_a.hpp"
@@ -98,6 +102,23 @@ bool exact_moe_enabled() {
     return enabled;
 }
 constexpr unsigned kExpertBits = 4;  // identity-4.05bpw.json: routed experts K4
+
+// FAST / TURBO W4A4 routed prefill (STRIX_MOE_EXPERT_GEMM=w4a4, default off): the model's [moe.a4_policy] on the shared rotated
+// body over the stored EXL3 experts (moe_core/exl3_rot_source.hpp). The layers the policy keeps at A4 only.
+constexpr auto kA4Policy = STRIX_A4_POLICY(::strix::model_data::glm_5_3_flash::moe);
+static_assert(kA4Policy.gate_up.rotation == 128 && kA4Policy.gate_up.group == 32 && kA4Policy.down.rotation == 128 &&
+                  kA4Policy.down.group == 32 && kA4Policy.gate_up.weight == kA4Policy.down.weight,
+              "the rotated W4A4 body is rotation 128, group 32, one weight rule");
+constexpr bool a4_layer(std::uint32_t layer) {
+    return layer != ~0U && kA4Policy.act_class(layer, ::strix::lowprec::a4::Projection::gate_up) == ::strix::lowprec::a4::ActClass::a4 &&
+           kA4Policy.act_class(layer, ::strix::lowprec::a4::Projection::down) == ::strix::lowprec::a4::ActClass::a4;
+}
+struct A4Swiglu {  // glm_pf_exact_moe.hip I4Binding::activation: silu(min(g, 10)) * clamp(u, +-10)
+    __device__ __forceinline__ float operator()(float g, float u) const {
+        const float gg = g > kClamp ? kClamp : g, uu = u > kClamp ? kClamp : (u < -kClamp ? -kClamp : u);
+        return silu(gg) * uu;
+    }
+};
 
 // [R][3C] row-major (q | k | v per row) from three [R][C] blocks.
 __global__ void pack_qkv_kernel(const float* q, const float* k, const float* v, float* out, unsigned C, unsigned R) {
@@ -274,6 +295,10 @@ public:
 
     ~GlmPfPath() override {  // own_ frees every device buffer (the IU4 copies are separate allocations)
         exact_moe::iu4::release(iu4_scratch_);
+        for (auto& l : a4_layers_) strix::moe_core::exl3_rot::release_layer(l.second);
+        a4_pass_.release();
+        (void)hipFree(a4_none_);
+        (void)hipFree(a4_flag_);
         for (auto& t : pinned_tables_) (void)hipHostFree(t.second);
     }
 
@@ -401,6 +426,21 @@ public:
             v.ids = ids;
             v.weights = wts;
             v.out = y;
+            // W4A4 routed prefill: the shared expert stays on this incumbent path alone (every row's routed ids replaced by
+            // invalid ones: the planner drops the routed pairs and leaves the shared pair), into sh_; the routed experts run
+            // on the shared rotated body below and the engine combine adds sh_.
+            static const bool a4_switch = strix::moe_core::expert_gemm::override_from_env() == strix::moe_core::expert_gemm::Override::w4a4;
+            const bool a4 = a4_switch && wmma_x::enabled() && R > 8U && !c.decode && c.spec == nullptr && I == kMoeInter &&
+                            !w.i4.on() && a4_layer(w.layer);
+            if (a4) {
+                if (a4_none_ == nullptr) {
+                    ok(hipMalloc(reinterpret_cast<void**>(&a4_none_), std::size_t{Rmax_} * kTopE * sizeof(std::uint32_t)), "w4a4 ids");
+                    ok(hipMemset(a4_none_, 0xff, std::size_t{Rmax_} * kTopE * sizeof(std::uint32_t)), "w4a4 ids");
+                    ok(hipMalloc(reinterpret_cast<void**>(&a4_flag_), sizeof(unsigned)), "w4a4 flag");
+                }
+                v.ids = a4_none_;
+                v.out = sh_;
+            }
             const auto& image = w.i4.on() ? w.i4 : w.prefill_i4;
             if (image.on() && (w.i4.on() || (wmma_x::enabled() && R > 8U))) {
                 if (!wmma_x::enabled())
@@ -421,7 +461,8 @@ public:
                 v.iu4 = &it->second;
                 v.iu4_scratch = &iu4_scratch_;
             }
-            exact_moe::enqueue_device(v, xmoe_plan_, xmoe_ws_, xmoe_wsb_, c.stream, c.flag);
+            exact_moe::enqueue_device(v, xmoe_plan_, xmoe_ws_, xmoe_wsb_, c.stream, a4 ? a4_flag_ : c.flag);
+            if (a4) a4_routed(w, c, x, ids, wts, y, R);
             return;
         }
         auto& hid = route_ids_;
@@ -647,6 +688,30 @@ private:
     std::size_t xmoe_wsb_ = 0;
     std::array<moe::ExpertSlices, moe::kExperts> exact_table_{};
     std::map<const MoeLayerWeights*, moe::ExpertSlices*> pinned_tables_;  // host-pinned [289] per MoE layer
+    // W4A4 routed prefill (lazy, outside the prefill budget: first use of a policy layer builds its resident step table, first
+    // use of the path its buffers): per layer steps, one codes scratch + routed buffers, ids that no route accepts, a scratch flag.
+    std::map<const MoeLayerWeights*, strix::moe_core::exl3_rot::Layer> a4_layers_;
+    strix::moe_core::exl3_rot::Pass<moe::kExperts, kTopE> a4_pass_;
+    std::uint32_t* a4_none_ = nullptr;
+    unsigned* a4_flag_ = nullptr;
+    // Routed experts of the call on the rotated W4A4 body, raw slot rows combined with the shared expert (sh_) by the engine's
+    // own combine (R16 order). exact_table_ holds this layer's 288 expert views (filled by the caller).
+    void a4_routed(const MoeLayerWeights& w, const CallCtx& c, const float* x, const std::uint32_t* ids, const float* wts, float* y,
+                   unsigned R) {
+        namespace er = strix::moe_core::exl3_rot;
+        auto it = a4_layers_.find(&w);
+        if (it == a4_layers_.end()) {
+            er::Layer l;
+            ok(er::build_layer(l, exact_table_.data(), moe::kExperts, kHidden, kMoeInter,
+                               strix::moe_core::grouped_iu4a4_csr::weight_rule(kA4Policy.gate_up.weight), c.stream),
+               "w4a4 layer steps");
+            it = a4_layers_.emplace(&w, l).first;
+        }
+        if (a4_pass_.base == nullptr) ok(a4_pass_.create(Rmax_, kHidden, kMoeInter), "w4a4 buffers");
+        ok(a4_pass_.run(it->second, ids, R, strix::moe_core::routed_iu4a4::F32Rows{x, kHidden}, A4Swiglu{}, c.flag, 1U, c.stream),
+           "w4a4 routed pass");
+        D::moe_combine(wts, a4_pass_.eo(), sh_, y, R, c.stream);
+    }
     std::map<const MoeLayerWeights*, exact_moe::iu4::Layer> i4_views_;  // fast_i4: views of MoeLayerWeights::i4 (not owned)
     exact_moe::iu4::Scratch iu4_scratch_{};
     std::vector<std::uint32_t> route_ids_;

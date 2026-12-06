@@ -59,5 +59,15 @@ inline constexpr std::string_view kW4a4ArmEnv = "STRIX_MOE_W4A4_ARM";
 // layer (strix-calib-moments-from-rows --layout diagonal over STRIX_IU4_TAP_DIR rows). Read at load by arm p3 and by a
 // policy that asks for calibrated smoothing; a layer without a file keeps its unsmoothed image (named on the load line).
 inline constexpr std::string_view kW4a4SmoothEnv = "STRIX_MOE_W4A4_SMOOTH";
+// STRIX_MOE_W4A4_IMAGE = stream (default) | resident: how the rotated (g32) form holds the expert weights. stream keeps only
+// the step table and the smoothing folds resident per layer and encodes the 4-bit codes of the layer from the stored experts
+// into one shared scratch before each pass (the memory cost of the W4A4 images drops from ~0.53 byte per weight to the
+// steps); resident builds the whole image at load. The two are bitwise equal.
+inline constexpr std::string_view kW4a4ImageEnv = "STRIX_MOE_W4A4_IMAGE";
+// stream = true for "stream" and empty; ok = false for any other value.
+[[nodiscard]] constexpr bool parse_w4a4_image_stream(std::string_view value, bool& ok) noexcept {
+    ok = value.empty() || value == "stream" || value == "resident";
+    return value != "resident";
+}
 
 }  // namespace strix::moe_core::expert_gemm

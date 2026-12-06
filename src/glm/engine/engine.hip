@@ -823,6 +823,7 @@ void Engine::Impl::load_moe(LayerW& w, const std::string& m) {
     auto* ed = static_cast<Mlp*>(lib.arena(sizeof(Mlp) * kExperts));
     if (!lib.planning()) hip_ok(hipMemcpy(ed, w.moew.experts.data(), sizeof(Mlp) * kExperts, hipMemcpyHostToDevice), "experts_d");
     w.moew.experts_d = ed;
+    w.moew.layer = w.index;
 }
 
 // fast_i4: one dedicated allocation per MoE layer: per matrix the nibbles, the FP16 scales and the [288] svh table.

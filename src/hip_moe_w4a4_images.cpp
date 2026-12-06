@@ -91,13 +91,13 @@ void run_parallel(unsigned items, const Work& work) {
 
 void HipModelResidency::prepare_moe_w4a4(const MappedModelFile& mapped, const ModelManifest& manifest,
                                          moe_core::expert_gemm::W4a4Arm arm, bool activation_given,
-                                         moe_core::expert_gemm::W4a4Activation requested, const std::string& smooth_prefix) {
+                                         moe_core::expert_gemm::W4a4Activation requested, const std::string& smooth_prefix, bool stream) {
     if (binding_.moe_w4a4) throw std::logic_error("W4A4 expert images already installed");
     if (binding_.model_content_identity != mapped.content_identity())
         throw std::invalid_argument("W4A4 expert images: model hash differs");
     mapped.validate_unchanged();
     const auto started = std::chrono::steady_clock::now();
-    const auto plan = moe_w4a4::plan(manifest, {arm, activation_given, requested, !smooth_prefix.empty()});
+    const auto plan = moe_w4a4::plan(manifest, {arm, activation_given, requested, !smooth_prefix.empty(), stream});
     const auto activation = plan.recipe.activation;
     const bool rotated = activation == i4::Activation::rot;
     auto model = std::make_shared<i4::Model>();
@@ -106,6 +106,7 @@ void HipModelResidency::prepare_moe_w4a4(const MappedModelFile& mapped, const Mo
     model->arm = arm;
     const auto* file = reinterpret_cast<const std::byte*>(mapped.base_address());
     std::uint32_t smooth_missing = 0;
+    std::vector<std::size_t> streamed;  // indices into model->layers whose stream scratch is set below
     for (const auto& layer : plan.layers) {
         const std::uint32_t index[3] = {layer.gate, layer.up, layer.down};
         const RuntimeTensorBinding* runtime[3]{};
@@ -168,6 +169,9 @@ void HipModelResidency::prepare_moe_w4a4(const MappedModelFile& mapped, const Mo
             gate_s.resize(H);
             for (unsigned j = 0; j < H; ++j) gate_s[j] = lowprec::a4::smooth_factor(gate_rms[j], wmax[j], plan.smooth_alpha);
         }
+        const bool streaming = layer.streamed;
+        std::vector<float> down_s_all;  // [E][I] the down fold s of every expert (streamed layers keep it resident)
+        if (streaming && !down_rms.empty()) down_s_all.resize(std::size_t{E} * I);
         HostMatrix host[3];
         if (rotated) {
             host[0] = HostMatrix(E, i4::code_bytes(H, 2U * I), i4::rot_step_count(H, 2U * I) * 4U);
@@ -192,6 +196,7 @@ void HipModelResidency::prepare_moe_w4a4(const MappedModelFile& mapped, const Mo
                     for (unsigned n = 0; n < H; ++n) wmax = std::max(wmax, std::fabs(w[2][std::size_t{n} * I + i]));
                     s[i] = lowprec::a4::smooth_factor(down_rms[i], wmax, plan.smooth_alpha);
                 }
+                if (!down_s_all.empty()) std::copy(s.begin(), s.end(), down_s_all.begin() + static_cast<std::ptrdiff_t>(std::size_t{e} * I));
                 lowprec::a4::fold_down_smoothing(w[1], w[2], s, H);
             }
             if (rotated) {
@@ -220,14 +225,57 @@ void HipModelResidency::prepare_moe_w4a4(const MappedModelFile& mapped, const Mo
         out.image.activation = activation;
         out.image.down_a4 = full;
         out.image.smooth_down = !down_rms.empty();
-        for (unsigned m = 0; m < 3U; ++m) {
-            if (host[m].bytes.empty()) continue;
-            auto device = upload(host[m].bytes, "W4A4 expert image");
-            host[m].bytes = {};
-            out.image.codes[m] = device.base;
-            if (rotated) out.image.steps[m == 2U ? 1U : 0U] = reinterpret_cast<const float*>(device.base + host[m].code_region);
-            else out.image.scales[m] = reinterpret_cast<const std::uint16_t*>(device.base + host[m].code_region);
+        if (streaming) {
+            // Resident: the step table only (gate / up steps, then down steps: the order of grouped_iu4a4_csr::stream_image).
+            std::vector<std::uint8_t> table(rot::step_table_floats(E, H, I, full) * 4U);
+            const std::size_t gu = std::size_t{E} * i4::rot_step_count(H, 2U * I) * 4U;
+            std::copy_n(host[0].bytes.data() + host[0].code_region, gu, table.data());
+            if (full) std::copy_n(host[2].bytes.data() + host[2].code_region, table.size() - gu, table.data() + gu);
+            host[0].bytes = {};
+            host[2].bytes = {};
+            auto device = upload(table, "W4A4 expert step table");
+            out.image.steps[0] = reinterpret_cast<const float*>(device.base);
+            if (full) out.image.steps[1] = reinterpret_cast<const float*>(device.base + gu);
             model->owners.push_back(std::move(device.owner));
+            auto& st = out.image.stream;
+            st.gate = reinterpret_cast<const std::uint8_t*>(runtime[0]->address);
+            st.up = reinterpret_cast<const std::uint8_t*>(runtime[1]->address);
+            st.down = full ? reinterpret_cast<const std::uint8_t*>(runtime[2]->address) : nullptr;
+            st.gate_up_type = type[0];
+            st.down_type = type[2];
+            st.gate_up_row_bytes = row_bytes[0];
+            st.gate_up_expert_bytes = std::size_t{I} * row_bytes[0];
+            st.down_row_bytes = row_bytes[2];
+            st.down_expert_bytes = std::size_t{H} * row_bytes[2];
+            const auto keep = [&](const std::vector<float>& v, const char* what) {
+                std::vector<std::uint8_t> bytes(v.size() * 4U);
+                std::copy_n(reinterpret_cast<const std::uint8_t*>(v.data()), bytes.size(), bytes.data());
+                auto d = upload(bytes, what);
+                model->owners.push_back(std::move(d.owner));
+                return reinterpret_cast<const float*>(d.base);
+            };
+            if (!gate_s.empty()) st.gate_s = keep(gate_s, "W4A4 gate/up smoothing factors (s)");
+            if (!down_s_all.empty()) {
+                std::vector<float> inv(down_s_all.size());
+                for (std::size_t i = 0; i < inv.size(); ++i) inv[i] = 1.0F / down_s_all[i];
+                st.down_s = keep(down_s_all, "W4A4 down smoothing factors (s)");
+                st.down_inv = keep(inv, "W4A4 down smoothing factors (1/s)");
+            }
+            model->scratch_bytes = std::max<std::uint64_t>(model->scratch_bytes, rot::stream_layout(E, H, I, full).bytes);
+            ++model->streamed_layers;
+            streamed.push_back(model->layers.size());
+            model->bytes += rot::step_table_floats(E, H, I, full) * 4U;
+        } else {
+            for (unsigned m = 0; m < 3U; ++m) {
+                if (host[m].bytes.empty()) continue;
+                auto device = upload(host[m].bytes, "W4A4 expert image");
+                host[m].bytes = {};
+                out.image.codes[m] = device.base;
+                if (rotated) out.image.steps[m == 2U ? 1U : 0U] = reinterpret_cast<const float*>(device.base + host[m].code_region);
+                else out.image.scales[m] = reinterpret_cast<const std::uint16_t*>(device.base + host[m].code_region);
+                model->owners.push_back(std::move(device.owner));
+            }
+            model->bytes += i4::layer_bytes(H, I, E, layer.mode, activation);
         }
         if (!gate_s.empty()) {
             std::vector<std::uint8_t> inv(std::size_t{H} * 4U);
@@ -239,8 +287,15 @@ void HipModelResidency::prepare_moe_w4a4(const MappedModelFile& mapped, const Mo
             ++model->smoothed_gate_up;
         }
         if (out.image.smooth_down) ++model->smoothed_down;
-        model->bytes += i4::layer_bytes(H, I, E, layer.mode, activation);
         model->layers.push_back(out);
+    }
+    if (!streamed.empty()) {
+        // ONE layer scratch (codes only) for every streamed layer, 256-byte aligned (hipMalloc).
+        void* device = nullptr;
+        hip_check(hipMalloc(&device, static_cast<std::size_t>(model->scratch_bytes)), "W4A4 stream scratch");
+        model->owners.push_back(std::shared_ptr<void>(device, [](void* p) { (void)hipFree(p); }));
+        for (const auto at : streamed) model->layers[at].image.stream.scratch = static_cast<std::uint8_t*>(device);
+        model->bytes += model->scratch_bytes;
     }
     mapped.validate_unchanged();
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();

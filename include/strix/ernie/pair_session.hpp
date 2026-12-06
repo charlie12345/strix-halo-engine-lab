@@ -129,7 +129,7 @@ struct Settings {
     bool greedy_id_only = false;
     bool window_given = false;
     std::string expert_pack;
-    std::optional<unsigned> prefill_iu4;     // STRIX_ERNIE_PREFILL_IU4_LAYER: one routed layer on the grouped IU4 prefill arm (explicit)
+    PrefillIu4 prefill_iu4;                  // STRIX_MOE_EXPERT_GEMM=w4a4 (fast/turbo): routed layers on the grouped W4A4 prefill, by the a4 policy
     profile::Resolution product;
 
     [[nodiscard]] bool approximate_prefill() const noexcept { return decoded_tile || prompt_e4m3_f16; }

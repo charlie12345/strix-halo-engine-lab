@@ -122,6 +122,18 @@ inline void build_matrix(const Row& row, unsigned k, unsigned n, Activation acti
 // Rot form (moe_core/grouped_iu4a4_csr.hpp): codes[0] / steps[0] = the paired gate / up image (K = hidden, N = 2 x
 // intermediate), codes[2] / steps[1] = down; expert e at codes + e * code_bytes, steps + e * rot_step_count. gate_inv_s:
 // optional [hidden], the 1 / s of a gate / up smoothing fold.
+// Streamed rot layer (grouped_iu4a4_csr::hip::enqueue_stream_gguf): codes[0] / codes[2] are null, the resident part is the
+// step table steps[0] (gate / up steps, then down steps at steps[1]) and the folds; the codes are encoded into `scratch` (one
+// layer scratch shared by every layer) from the stored expert tensors right before the pass. `scratch` null: the layer is resident.
+struct StreamSource {
+    const std::uint8_t* gate{}, *up{}, *down{};         // stored expert banks (device)
+    std::size_t gate_up_expert_bytes{}, gate_up_row_bytes{}, down_expert_bytes{}, down_row_bytes{};
+    std::uint32_t gate_up_type{}, down_type{};          // ggml types
+    const float* gate_s{};                              // [hidden] gate / up input factors (null: no fold)
+    const float* down_inv{};                            // [experts][intermediate] 1 / s (null: no down fold)
+    const float* down_s{};                              // [experts][intermediate] s
+    std::uint8_t* scratch{};
+};
 struct LayerImage {
     const std::uint8_t* codes[3]{};
     const std::uint16_t* scales[3]{};
@@ -131,6 +143,7 @@ struct LayerImage {
     Activation activation{};
     bool down_a4{};  // false: gate / up only (LayerMode::gate_up), the down members are null
     bool smooth_down{};  // the calibrated down smoothing is folded into the up rows and the down columns of this image
+    StreamSource stream{};
 };
 // The images of a model, found by the resident addresses of the stored tensors they were built from.
 struct Model {
@@ -142,6 +155,8 @@ struct Model {
     lowprec::a4::WeightRule weight{};
     Arm arm{};
     std::uint64_t bytes{};
+    std::uint32_t streamed_layers{};                    // rot layers whose codes are streamed (LayerImage::stream)
+    std::uint64_t scratch_bytes{};                      // the shared stream scratch
     std::uint32_t smoothed_down{}, smoothed_gate_up{};  // layers whose image carries a calibrated smoothing fold
     std::vector<Layer> layers;
     std::vector<std::shared_ptr<void>> owners;  // device allocations

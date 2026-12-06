@@ -15,7 +15,7 @@ namespace strix::hip_ggml {
 
 inline constexpr std::uint32_t type_q4_0 = 2, type_q5_0 = 6, type_q8_0 = 8, type_q3_k = 11, type_q4_k = 12,
                                type_q5_k = 13, type_q6_k = 14, type_iq3_xxs = 18, type_iq4_nl = 20, type_iq3_s = 21,
-                               type_iq2_s = 22, type_iq4_xs = 23, type_q2_0 = 42;
+                               type_iq2_s = 22, type_iq4_xs = 23, type_q2_0 = 42, type_q2_k = 10, type_iq2_xxs = 16;
 
 // Kinds a launcher can add on top of its own (F32/F16/BF16/Q8_0/IQ4_XS everywhere): X(kind, ggml type).
 // Launchers that already decode one of these leave it out of their list.
@@ -31,7 +31,8 @@ __host__ __device__ constexpr Geometry geometry(std::uint32_t type) {
          : type == type_iq3_xxs ? Geometry{256, 98} : type == type_iq3_s ? Geometry{256, 110}
          : type == type_q4_k ? Geometry{256, 144} : type == type_q5_k ? Geometry{256, 176}
          : type == type_iq4_nl ? Geometry{32, 18} : type == type_iq4_xs ? Geometry{256, 136}
-         : type == type_q8_0 ? Geometry{32, 34} : Geometry{0, 0};
+         : type == type_q8_0 ? Geometry{32, 34} : type == type_q2_k ? Geometry{256, 84}
+         : type == type_iq2_xxs ? Geometry{256, 66} : Geometry{0, 0};
 }
 
 __host__ constexpr bool supported(std::uint32_t type) { return geometry(type).elements != 0; }
@@ -39,6 +40,9 @@ __host__ constexpr bool supported(std::uint32_t type) { return geometry(type).el
 // Grid tables (llama.cpp format data, see the .inc headers).
 __device__ __constant__ inline std::uint64_t iq2s_grid[1024] = {
 #include "strix/qwen_iq2_s_grid.inc"
+};
+__device__ __constant__ inline std::uint64_t iq2xxs_grid[256] = {
+#include "strix/ds41_iq2_xxs_grid.inc"
 };
 __device__ __constant__ inline std::uint32_t iq3xxs_grid[256] = {
 #include "strix/qwen_iq3_xxs_grid.inc"
@@ -116,6 +120,27 @@ __device__ inline float block_element<type_iq2_s>(const std::uint8_t* x, std::ui
     const std::uint32_t index = x[2U + ib32 * 4U + l] | ((static_cast<std::uint32_t>(x[66U + ib32]) << (8U - 2U * l)) & 0x300U);
     const bool negative = (x[34U + ib32 * 4U + l] & (1U << j)) != 0U;
     return signed_mag(__fmul_rn(dl, static_cast<float>(grid_byte(iq2s_grid[index], j))), negative);
+}
+// block_q2_K: scales[16], qs[64], d, dmin (strix::ds41::decode_q2_k: (d * (sc & 15)) * q - dmin * (sc >> 4))
+template <>
+__device__ inline float block_element<type_q2_k>(const std::uint8_t* x, std::uint32_t e) {
+    const std::uint32_t g = e / 32U, half = g / 4U, shift = 2U * (g % 4U), l = e % 32U;
+    const std::uint32_t sc = x[8U * half + 2U * (g % 4U) + l / 16U];
+    const float dl = __fmul_rn(half_bits(x + 80), static_cast<float>(sc & 15U));
+    const float ml = __fmul_rn(half_bits(x + 82), static_cast<float>(sc >> 4U));
+    const std::uint32_t q = (x[16U + 32U * half + l] >> shift) & 3U;
+    return __fsub_rn(__fmul_rn(dl, static_cast<float>(q)), ml);
+}
+// block_iq2_xxs: d, then 8 groups of (4 grid indices, u32 scales_and_signs) (strix::ds41::decode_iq2_xxs)
+template <>
+__device__ inline float block_element<type_iq2_xxs>(const std::uint8_t* x, std::uint32_t e) {
+    const std::uint32_t g = e / 32U, l = (e % 32U) / 8U, j = e % 8U;
+    const std::uint32_t aux1 = le32(x + 2U + 8U * g + 4U);
+    const float scale = __fmul_rn(__fmul_rn(half_bits(x), __fadd_rn(0.5F, static_cast<float>(aux1 >> 28U))), 0.25F);
+    const std::uint32_t s7 = (aux1 >> (7U * l)) & 127U;
+    const std::uint32_t signs = s7 | ((__popc(s7) & 1U) << 7U);
+    const std::uint32_t index = x[2U + 8U * g + l];
+    return signed_mag(__fmul_rn(scale, static_cast<float>(grid_byte(iq2xxs_grid[index], j))), (signs & (1U << j)) != 0U);
 }
 // block_iq3_xxs: d, qs[64] grid indices, then 8 x u32 scales_and_signs
 template <>

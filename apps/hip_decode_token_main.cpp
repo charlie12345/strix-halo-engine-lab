@@ -2867,7 +2867,7 @@ static int run_decode_entry(
     if(options.prompt_moe_w4a4) {
         // The resolver stored the resolved form: pass it as given so the loader builds exactly that image.
         const auto request=strix::decode_cli::prompt_moe_w4a4_plan_request(options);
-        model_residency.prepare_moe_w4a4(mapped,manifest,request.arm,true,request.activation,options.prompt_moe_w4a4_smooth);
+        model_residency.prepare_moe_w4a4(mapped,manifest,request.arm,true,request.activation,options.prompt_moe_w4a4_smooth,request.stream);
     }
     // Calibration tap of the routed experts (STRIX_IU4_TAP_DIR): names the expert tensors; the grouped WMMA prompt MoE
     // records the rows (and does not run the W4A4 body while the tap is open).

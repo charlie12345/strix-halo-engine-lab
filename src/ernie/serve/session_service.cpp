@@ -227,9 +227,10 @@ Options parse_options(std::span<const std::string> arguments) {
     namespace kvf = session::kv_forms;
     o.kv = kvf::resolve(kvf::Engine::ernie, kvf::Backend::hip, o.pair.product.profile, kv_request);
     const char* iu4 = envcfg::text("STRIX_ERNIE_PREFILL_IU4_LAYER");
-    o.pair.prefill_iu4 = prefill_iu4_layer(o.pair.product.profile, iu4 != nullptr ? iu4 : "");
-    if (o.pair.prefill_iu4 && (!layer_has_moe(*o.pair.prefill_iu4) || !o.pair.expert_pack.empty()))
-        throw std::invalid_argument("STRIX_ERNIE_PREFILL_IU4_LAYER requires a routed checkpoint layer without a sidecar");
+    o.pair.prefill_iu4 = prefill_iu4_layers(o.pair.product.profile, moe_core::expert_gemm::override_from_env(),
+                                            iu4 != nullptr ? iu4 : "");
+    if (o.pair.prefill_iu4.any() && !o.pair.expert_pack.empty())
+        throw std::invalid_argument("the W4A4 routed prefill (STRIX_MOE_EXPERT_GEMM=w4a4) requires checkpoint experts without a sidecar");
     return o;
 }
 
@@ -243,8 +244,10 @@ sv::Json effective_config(const Options& options) {
     values.set("world", sv::Json(std::uint64_t{options.world}));
     values.set("session_cache_mb", sv::Json(std::uint64_t{options.session_cache_mb}));
     values.set("prefix_cache", sv::Json(options.world == 1U && options.prefix_reuse && !options.pair.approximate_prefill()));
-    if (options.pair.prefill_iu4)
-        values.set("prefill_iu4_layer", entry(sv::Json(std::uint64_t{*options.pair.prefill_iu4}), "env"));
+    if (options.pair.prefill_iu4.any()) {
+        values.set("prefill_iu4_layers", entry(sv::Json(std::uint64_t{options.pair.prefill_iu4.gate_up}), "env"));
+        values.set("prefill_iu4_down_layers", entry(sv::Json(std::uint64_t{options.pair.prefill_iu4.down}), "env"));
+    }
     values.set("rank", entry(options.pair.rank > 1U ? sv::Json() : sv::Json(std::uint64_t{options.pair.rank}),
                              options.pair.rank > 1U ? "unset" : "cli"));
     values.set("model", entry(options.pair.model.empty() ? sv::Json() : sv::Json(options.pair.model),

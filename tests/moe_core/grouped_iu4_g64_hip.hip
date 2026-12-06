@@ -10,6 +10,7 @@
 // Exit 77 without a device that has integer 4-bit WMMA.
 #include "moe_core/hip_grouped_iu4_g64.hpp"
 #include "moe_core/grouped_iu4a4_csr.hpp"
+#include "moe_core/routed_iu4a4.hpp"
 #include "strix/hip_arch_caps.hpp"
 #include "strix/lowprec/capability.hpp"
 
@@ -397,6 +398,127 @@ int timing(unsigned rows) {
     }
     return 0;
 }
+// Streamed image (grouped_iu4a4_csr::enqueue_stream_gguf): a Q8_0 bank with all three smoothing folds, built on the device,
+// against the host build of the resident image (the same dequantised rows, the folds in the host order, build_matrix),
+// byte for byte; then the routed entry (moe_core/routed_iu4a4.hpp: device plan + rot body) on that image against the CPU
+// integer reference of every (row, slot).
+float q8_value(const std::vector<std::uint8_t>& bank, std::size_t row_bytes, std::size_t row, unsigned k) {
+    const std::uint8_t* b = bank.data() + row * row_bytes + (k / 32U) * 34U;
+    _Float16 d;
+    std::memcpy(&d, b, 2U);
+    return static_cast<float>(static_cast<std::int8_t>(b[2U + k % 32U])) * static_cast<float>(d);
+}
+std::vector<std::uint8_t> q8_bank(std::size_t rows, unsigned width, std::mt19937& rng) {
+    std::vector<std::uint8_t> bank(rows * (width / 32U) * 34U);
+    std::uniform_int_distribution<int> q(-127, 127);
+    std::uniform_real_distribution<float> d(0.0002F, 0.0009F);
+    for (std::size_t blk = 0; blk < rows * (width / 32U); ++blk) {
+        const _Float16 h = static_cast<_Float16>(d(rng));
+        std::memcpy(bank.data() + blk * 34U, &h, 2U);
+        for (unsigned i = 0; i < 32U; ++i) bank[blk * 34U + 2U + i] = static_cast<std::uint8_t>(static_cast<std::int8_t>(q(rng)));
+    }
+    return bank;
+}
+struct Product {
+    __device__ float operator()(float g, float u) const { return g * u; }
+};
+int stream_oracle(std::mt19937& rng) {
+    constexpr unsigned experts = 6U, top_k = 2U, rows = 300U;
+    const std::size_t gate_row = (H / 32U) * 34U, down_row = (I / 32U) * 34U;
+    const auto gate = q8_bank(std::size_t{experts} * I, H, rng), up = q8_bank(std::size_t{experts} * I, H, rng),
+               down = q8_bank(std::size_t{experts} * H, I, rng);
+    std::vector<float> gate_s(H), down_s(std::size_t{experts} * I), down_inv(down_s.size());
+    for (unsigned k = 0; k < H; ++k) gate_s[k] = 0.75F + static_cast<float>(k % 5U) * 0.125F;
+    for (std::size_t i = 0; i < down_s.size(); ++i) {
+        down_s[i] = 0.5F + static_cast<float>(i % 9U) * 0.1875F;
+        down_inv[i] = 1.0F / down_s[i];
+    }
+    // Host image (the resident build's order: gate / up fold, then the down fold).
+    const std::size_t gcb = i4::code_bytes(H, 2U * I), gsc = i4::rot_step_count(H, 2U * I), dcb = i4::code_bytes(I, H), dsc = i4::rot_step_count(I, H);
+    std::vector<std::uint8_t> gc(experts * gcb, 0), dc(experts * dcb, 0);
+    std::vector<float> gs(experts * gsc), ds(experts * dsc);
+    const auto rule = r4::rot::WeightRule::mse_clip;
+    for (unsigned e = 0; e < experts; ++e) {
+        r4::build_matrix([&](unsigned r, float* out) {
+            const bool is_up = r >= I;
+            const std::size_t row = std::size_t{e} * I + (is_up ? r - I : r);
+            for (unsigned k = 0; k < H; ++k) {
+                float v = q8_value(is_up ? up : gate, gate_row, row, k) * gate_s[k];
+                if (is_up) v *= down_inv[std::size_t{e} * I + (r - I)];
+                out[k] = v;
+            }
+        }, H, 2U * I, I, rule, gc.data() + e * gcb, gs.data() + e * gsc);
+        r4::build_matrix([&](unsigned r, float* out) {
+            for (unsigned k = 0; k < I; ++k) out[k] = q8_value(down, down_row, std::size_t{e} * H + r, k) * down_s[std::size_t{e} * I + k];
+        }, I, H, 0U, rule, dc.data() + e * dcb, ds.data() + e * dsc);
+    }
+    // Device image.
+    namespace h4 = r4::hip;
+    const auto layout = r4::stream_layout(experts, H, I, true);
+    auto* scratch = device<std::uint8_t>(layout.bytes);
+    h4::StoredExperts w{};
+    w.gate = {upload(gate), std::size_t{I} * gate_row, gate_row};
+    w.up = {upload(up), std::size_t{I} * gate_row, gate_row};
+    w.down = {upload(down), std::size_t{H} * down_row, down_row};
+    w.gate_up_type = w.down_type = 8U;
+    w.folds = {upload(gate_s), upload(down_inv), upload(down_s)};
+    std::vector<float> table(gs);
+    table.insert(table.end(), ds.begin(), ds.end());
+    const float* steps = upload(table);  // the resident step table (stream_image order)
+    ok(h4::enqueue_stream_gguf(w, experts, H, I, true, steps, scratch, nullptr), "stream codes");
+    ok(hipDeviceSynchronize(), "sync");
+    std::vector<std::uint8_t> got(layout.bytes);
+    ok(hipMemcpy(got.data(), scratch, got.size(), hipMemcpyDeviceToHost), "read image");
+    const bool same = std::memcmp(got.data() + layout.gate_up_codes, gc.data(), gc.size()) == 0 &&
+                      std::memcmp(got.data() + layout.down_codes, dc.data(), dc.size()) == 0;
+    std::printf("streamed codes (Q8_0, three folds, mse_clip steps): %s the host build\n", same ? "equal" : "DIFFER from");
+    // Routed entry on the streamed image.
+    namespace ri = strix::moe_core::routed_iu4a4;
+    std::vector<std::uint32_t> ids(std::size_t{rows} * top_k);
+    std::uniform_int_distribution<unsigned> pick(0U, experts - 1U);
+    for (unsigned r = 0; r < rows; ++r) {
+        ids[r * top_k] = r < 200U ? 1U : pick(rng);  // expert 1 takes more than one 128-row tile
+        do ids[r * top_k + 1U] = pick(rng);
+        while (ids[r * top_k + 1U] == ids[r * top_k]);
+    }
+    std::vector<float> x(std::size_t{rows} * H);
+    std::normal_distribution<float> dist(0.0F, 1.0F);
+    for (auto& v : x) v = dist(rng);
+    using S = ri::Sizes<experts, top_k>;
+    const ri::Buffers b{reinterpret_cast<unsigned*>(device<std::uint8_t>(S::plan(rows))), device<std::uint8_t>(S::workspace(rows, H, I)),
+                        device<float>(S::eo(rows, H) / 4U), device<unsigned>(1U)};
+    ok(hipMemset(b.status, 0, 4U), "clear");
+    const auto image = r4::stream_image(scratch, steps, experts, H, I, true);
+    ok(ri::enqueue<experts, top_k>(upload(ids), rows, rows, ri::F32Rows{upload(x), H}, Product{}, image, b, nullptr), "routed");
+    ok(hipDeviceSynchronize(), "sync");
+    std::vector<float> eo(std::size_t{rows} * top_k * H);
+    unsigned flag = 0;
+    ok(hipMemcpy(eo.data(), b.eo, eo.size() * 4U, hipMemcpyDeviceToHost), "read eo");
+    ok(hipMemcpy(&flag, b.status, 4U, hipMemcpyDeviceToHost), "read status");
+    std::size_t differing = 0;
+    std::vector<std::int8_t> tq(H), hq(I);
+    std::vector<std::uint8_t> tu(H / 32U), hu(I / 32U);
+    std::vector<float> hrow(I);
+    for (unsigned r = 0; r < rows; ++r) {
+        const float tb = r4::rot::quantise_row(x.data() + std::size_t{r} * H, H, tq.data(), tu.data());
+        for (unsigned slot = 0; slot < top_k; ++slot) {
+            const unsigned e = ids[r * top_k + slot];
+            for (unsigned c = 0; c < I; ++c) {
+                const unsigned col = 32U * (c / 16U) + c % 16U;
+                const float g = r4::dot(tq.data(), tu.data(), tb, gc.data() + e * gcb, gs.data() + e * gsc, H, 2U * I, col);
+                const float u = r4::dot(tq.data(), tu.data(), tb, gc.data() + e * gcb, gs.data() + e * gsc, H, 2U * I, col + 16U);
+                hrow[c] = g * u;
+            }
+            const float base = r4::rot::quantise_row(hrow.data(), I, hq.data(), hu.data());
+            for (unsigned c = 0; c < H; ++c) {
+                const float want = r4::dot(hq.data(), hu.data(), base, dc.data() + e * dcb, ds.data() + e * dsc, I, H, c);
+                if (std::memcmp(&want, &eo[(std::size_t{r} * top_k + slot) * H + c], 4U) != 0) ++differing;
+            }
+        }
+    }
+    std::printf("routed entry: %zu of %zu outputs differ from the CPU integer reference, status %u\n", differing, eo.size(), flag);
+    return !same || differing != 0U || flag != 0U ? 1 : 0;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -419,6 +541,7 @@ int main(int argc, char** argv) {
             }
     failures += rot_oracle(true, rng);
     failures += rot_oracle(false, rng);
+    failures += stream_oracle(rng);
     if (failures != 0) return 1;
     std::puts("grouped iu4 g64 device test: ok");
     return 0;

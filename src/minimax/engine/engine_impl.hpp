@@ -50,6 +50,11 @@
 #include "minimax/pfx/pf_route.hpp"
 #include "minimax/moe/mmx_moe.hpp"
 #include "minimax/moe/mmx_prefill.hpp"
+#include "minimax/moe/mmx_moe_traits.hpp"
+#include "moe_core/exl3_rot_source.hpp"
+#include "strix/lowprec/a4_policy.hpp"
+#include "strix/model_data/minimax_m3_1_flash.hpp"
+#include "strix/moe/expert_gemm_override.hpp"
 #include "moe_core/grouped_policy.hpp"
 #include "moe_core/route_tap_hip.hpp"
 #include "minimax/rtxpf/fp32_identity.hpp"
@@ -911,6 +916,36 @@ struct Engine::Impl {
     unsigned i4_a8 = 0;                    // STRIX_MMX_FAST_I4_A8: bit 0 gate/up input, bit 1 down input as two A4 planes
     strix::core::LayerSet i4_a8_layers;    // STRIX_MMX_FAST_I4_A8_LAYERS: the layers it applies to (unset: all MoE layers)
     bool pf_i4_chain = mmoe::prefill_i4_chain(); // per prompt: prefill_begin sets it from the prompt rows
+    // STRIX_MOE_EXPERT_GEMM=w4a4 (FAST / TURBO, default off): the routed and shared experts of the layers the model's
+    // [moe.a4_policy] keeps at A4 run on the shared rotated W4A4 body over the stored EXL3 (moe_core/exl3_rot_source.hpp).
+    // Resident step tables per layer (built on first use), one codes scratch + buffers (created on first use).
+    bool w4a4 = false;
+    static constexpr auto kW4a4Policy = STRIX_A4_POLICY(::strix::model_data::minimax_m3_1_flash::moe);
+    static_assert(kW4a4Policy.gate_up.rotation == 128 && kW4a4Policy.gate_up.group == 32 && kW4a4Policy.down.rotation == 128 &&
+                      kW4a4Policy.down.group == 32 && kW4a4Policy.gate_up.weight == kW4a4Policy.down.weight,
+                  "the rotated W4A4 body is rotation 128, group 32, one weight rule");
+    static constexpr bool w4a4_layer(unsigned L) {
+        return kW4a4Policy.act_class(L, ::strix::lowprec::a4::Projection::gate_up) == ::strix::lowprec::a4::ActClass::a4 &&
+               kW4a4Policy.act_class(L, ::strix::lowprec::a4::Projection::down) == ::strix::lowprec::a4::ActClass::a4;
+    }
+    static constexpr strix::core::iu4a4_rot::WeightRule w4a4_weight_rule() {
+        return strix::moe_core::grouped_iu4a4_csr::weight_rule(kW4a4Policy.gate_up.weight);
+    }
+    struct W4a4Swiglu {  // mmx_moe_traits.hpp Epilogue::swiglu: min(g, 7) sigmoid(1.702 min(g, 7)) (clamp(u, +-7) + 1)
+        __device__ __forceinline__ float operator()(float g, float u) const { return mmoe::Epilogue::swiglu(g, u); }
+    };
+    struct W4a4State {
+        std::map<unsigned, strix::moe_core::exl3_rot::Layer> routed, shared;
+        strix::moe_core::exl3_rot::RoutedWithShared<kExperts, kTopE, kHidden> pass;
+        W4a4State() = default;
+        W4a4State(const W4a4State&) = delete;
+        W4a4State& operator=(const W4a4State&) = delete;
+        ~W4a4State() {
+            for (auto* m : {&routed, &shared})
+                for (auto& l : *m) strix::moe_core::exl3_rot::release_layer(l.second);
+            pass.release();
+        }
+    } w4a4_state;
     std::size_t i4_min_rows = fast_i4::kMinRows;  // STRIX_MMX_FAST_I4_MIN_ROWS: shorter prompts prefill on EXL3
     struct JitSlot {
         std::uint8_t* pack = nullptr;

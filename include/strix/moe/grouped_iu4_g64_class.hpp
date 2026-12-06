@@ -92,9 +92,13 @@ inline constexpr Geometry kGeometries[] = {{2048U, 512U}, {2560U, 640U}};
         if (g.hidden == hidden && g.intermediate == intermediate) return true;
     return false;
 }
-// Shapes of the rot form (core/iu4a4_rot.hpp dense_shape and the one-wave row quantiser): both widths a multiple of 128.
+// Shapes of the rot form (core/iu4a4_rot.hpp dense_shape and the row quantiser of the binding, enqueue_quantise_rows on
+// its incumbent CTA schedule: one CTA per row up to 24,576 inputs): both widths a multiple of 128. The 3,072 of the
+// wave-row schedule does not apply (the binding never selects it), so the wide experts (GLM 4096, MiniMax 6144, DS41
+// 5120, ERNIE 4096) are in the class.
+inline constexpr unsigned kRotMaxWidth = 24576U;
 [[nodiscard]] constexpr bool rot_shape(unsigned hidden, unsigned intermediate) noexcept {
-    return hidden % kBlock == 0U && intermediate % kBlock == 0U && hidden <= 3072U && intermediate <= 3072U;
+    return hidden % kBlock == 0U && intermediate % kBlock == 0U && hidden <= kRotMaxWidth && intermediate <= kRotMaxWidth;
 }
 // Image of one matrix (K inputs, N outputs) of one expert, chain forms: nibbles then, separately, FP16 scale bits
 // [N][K / 64].

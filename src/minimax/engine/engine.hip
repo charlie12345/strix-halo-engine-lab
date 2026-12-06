@@ -255,6 +255,7 @@ Engine::Impl::Impl(Options o, dist::Communicator& c, const pair::TpBinding* stag
     // FAST_I4 is opt-in and lossy: EXL3 stays resident, with per-layer conversion into two
     // reusable IU4 buffers during prefill. Decode, including MTP, always reads EXL3.
     i4_shadow = env_flag("STRIX_MMX_FAST_I4_SHADOW", false);
+    w4a4 = strix::moe_core::expert_gemm::override_from_env() == strix::moe_core::expert_gemm::Override::w4a4;
     // FAST identity (lossy): 1 = one-term BF16 operands, 2 = two-term (hi + lo) queries and probabilities, 0 = the
     // exact in-block kernel (default: opt-in, also with the FAST_I4 format, whose INT4 layers amplify the change
     // past the gate). The layer set defaults to the deepest layers (kMsaFlashLayers): the quality gate fails

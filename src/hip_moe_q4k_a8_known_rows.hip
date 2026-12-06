@@ -2009,8 +2009,18 @@ static unsigned w4a4_max_tiles(unsigned assignments,unsigned experts,unsigned ca
 // Rot form: the layer image as the shared binding reads it, and the destination rows of a strided FP32 view (row r at
 // base + r * stride bytes, `width` floats per slot): whole 16-byte units when the view allows them (the epilogue then
 // stores 16 bytes at a time), else single floats. ok = false: the view is not float-strided or past 32-bit row indices.
-static ::strix::moe_core::grouped_iu4a4_csr::Image w4a4_rot_image(const ::strix::moe_core::grouped_iu4_g64::LayerImage& im) {
-    return {im.codes[0],im.steps[0],im.codes[2],im.steps[1],im.gate_inv_s,im.experts,im.hidden,im.intermediate};
+// A streamed layer (LayerImage::stream.scratch set) first encodes its codes into the shared layer scratch from the stored
+// experts on `stream`, at its resident steps; the passes of one stream are ordered, so one scratch serves every layer.
+static ::strix::moe_core::grouped_iu4a4_csr::Image w4a4_rot_image(const ::strix::moe_core::grouped_iu4_g64::LayerImage& im,
+    hipStream_t stream) {
+    namespace r4=::strix::moe_core::grouped_iu4a4_csr;
+    const auto& st=im.stream;
+    if(!st.scratch)return {im.codes[0],im.steps[0],im.codes[2],im.steps[1],im.gate_inv_s,im.experts,im.hidden,im.intermediate};
+    const r4::hip::StoredExperts w{{st.gate,st.gate_up_expert_bytes,st.gate_up_row_bytes},{st.up,st.gate_up_expert_bytes,st.gate_up_row_bytes},
+        {st.down,st.down_expert_bytes,st.down_row_bytes},st.gate_up_type,st.down_type,{st.gate_s,st.down_inv,st.down_s}};
+    hip_check(r4::hip::enqueue_stream_gguf(w,im.experts,im.hidden,im.intermediate,im.down_a4,im.steps[0],st.scratch,stream),
+        "W4A4 stream codes");
+    return r4::stream_image(st.scratch,im.steps[0],im.experts,im.hidden,im.intermediate,im.down_a4,im.gate_inv_s);
 }
 struct W4a4Destination { float* base=nullptr; unsigned unit=1; bool ok=false; };
 static W4a4Destination w4a4_destination(void* base,std::uint64_t stride,unsigned count,unsigned top_k,unsigned width) {
@@ -2023,11 +2033,25 @@ static W4a4Destination w4a4_destination(void* base,std::uint64_t stride,unsigned
 static bool w4a4_rot(const ::strix::moe_core::grouped_iu4_g64::LayerImage& im) {
     return im.activation==::strix::moe_core::grouped_iu4_g64::Activation::rot;
 }
-bool prefill_w4a4_supported(const Request& request,unsigned count) noexcept {
+// Slots per row the W4A4 pass admits: the CSR plan packs assignments at PrefillCsrPolicy::kTopK (10) per pool row, so a call
+// of `count` rows x top_k needs ceil(count * top_k / 10) pool rows (checked per call against csr_mw_blocks_max, as for the
+// K-quant envelope which already runs top-16); the callers reserve those rows (reserve_prefill_pools(ceil(rows*top_k/10))).
+static constexpr unsigned w4a4_max_top_k=16U;
+// Geometry: the chain forms are bound for the class list (i4::supported); the rot form takes any pair of widths the shared
+// binding supports (grouped_iu4a4_csr::supported: multiples of 128). A call outside the list needs a rot image (checked at
+// the enqueue, w4a4_geometry_ok).
+static bool w4a4_geometry_class(unsigned hidden,unsigned intermediate) noexcept {
     namespace i4=::strix::moe_core::grouped_iu4_g64;
+    return i4::supported(hidden,intermediate)||
+        (i4::rot_shape(hidden,intermediate)&&::strix::moe_core::grouped_iu4a4_csr::supported(hidden,intermediate));
+}
+static bool w4a4_geometry_ok(const ::strix::moe_core::grouped_iu4_g64::LayerImage& image,unsigned hidden,unsigned intermediate) noexcept {
+    return w4a4_rot(image)?w4a4_geometry_class(hidden,intermediate): ::strix::moe_core::grouped_iu4_g64::supported(hidden,intermediate);
+}
+bool prefill_w4a4_supported(const Request& request,unsigned count) noexcept {
     const auto& shape=request.shape;
-    return i4::supported(shape.hidden,shape.rows)&&request.input==InputKind::bf16&&count>=16U&&count%8U==0U&&
-        count<=q51_known_rows::prefill_max_rows&&shape.top_k>=1U&&shape.top_k<=10U&&shape.experts>=1U&&shape.experts<=512U&&
+    return w4a4_geometry_class(shape.hidden,shape.rows)&&request.input==InputKind::bf16&&count>=16U&&count%8U==0U&&
+        count<=q51_known_rows::prefill_max_rows&&shape.top_k>=1U&&shape.top_k<=w4a4_max_top_k&&shape.experts>=1U&&shape.experts<=512U&&
         !std::isnan(request.swiglu_limit)&&(!std::isfinite(request.swiglu_limit)||request.swiglu_limit>0.0F);
 }
 bool prefill_w4a4_route(const Request& request,unsigned count,unsigned down_type,int form,bool down_a4) noexcept {
@@ -2040,7 +2064,7 @@ bool prefill_w4a4_route(const Request& request,unsigned count,unsigned down_type
 }
 void reserve_prefill_w4a4(unsigned rows,unsigned hidden,unsigned intermediate,unsigned experts,unsigned top_k) {
     namespace i4=::strix::moe_core::grouped_iu4_g64;
-    if(!i4::supported(hidden,intermediate)||rows<16U||!top_k||!experts)
+    if(!w4a4_geometry_class(hidden,intermediate)||rows<16U||!top_k||!experts)
         throw std::invalid_argument("W4A4 prefill rows: geometry outside the class");
     const unsigned assignments=rows*top_k;
     // Both plans: the plan follows each call's rows (64-row tiles need the longer list). One scratch for every form.
@@ -2058,7 +2082,8 @@ static void enqueue_prefill_w4a4(const Request& request,const PrefillRows& rows,
     const ::strix::moe_core::grouped_iu4_g64::LayerImage& image,hipStream_t stream) {
     namespace i4=::strix::moe_core::grouped_iu4_g64;
     const auto& shape=request.shape;
-    if(!prefill_w4a4_supported(request,count)||clear_words>shape.hidden||image.experts!=shape.experts||!image.down_a4)
+    if(!prefill_w4a4_supported(request,count)||clear_words>shape.hidden||image.experts!=shape.experts||!image.down_a4||
+        !w4a4_geometry_ok(image,shape.hidden,shape.rows))
         throw std::invalid_argument("W4A4 prefill: geometry, rows or image outside the class");
     if(rows.route_bf16||rows.route_i8||prefill_route_prune_state().active())
         throw std::invalid_argument("W4A4 prefill: route BF16 / I8 and route prune are unsupported");
@@ -2073,9 +2098,9 @@ static void enqueue_prefill_w4a4(const Request& request,const PrefillRows& rows,
         i4::workspace(count,assignments,max_tiles,shape.hidden,shape.rows).bytes)>scratch.bytes)
         throw std::invalid_argument("W4A4 prefill: workspace not reserved for these rows (reserve_prefill_w4a4)");
     if(rot&&!dest.ok)throw std::invalid_argument("W4A4 prefill: the raw slot dot rows are not a float-strided view");
-    static const bool witness=[&]{std::fprintf(stderr,"MoE prefill rows: integer W4A4 %s body, gate/up and down (%s)%s\n",
+    static const bool witness=[&]{std::fprintf(stderr,"MoE prefill rows: integer W4A4 %s body, gate/up and down (%s)%s, image %s\n",
         rot?"g32":"g64",rot?"grouped-iu4a4-rot":std::string(i4::identity(image.activation)).c_str(),
-        image.smooth_down?", calibrated down smoothing folded":"");return true;}();
+        image.smooth_down?", calibrated down smoothing folded":"",image.stream.scratch?"streamed per pass":"resident");return true;}();
     (void)witness;
     (void)prefill_pool_owner().rows(count);
     hip_check(hipPeekAtLastError(),"W4A4 prefill prologue stale error");
@@ -2090,7 +2115,7 @@ static void enqueue_prefill_w4a4(const Request& request,const PrefillRows& rows,
     W4a4View view{rows,shape.hidden,shape.rows,request.swiglu_limit,rows.rawdots_bf16?1U:0U};
     if(rot) {
         view.dest_stride=rows.rawdots.stride;view.dest_width=shape.hidden;view.dest_unit=dest.unit;
-        const auto status=r4::hip::launch(view,w4a4_rot_image(image),count,assignments,max_tiles,true,{dest.base,dest.unit},
+        const auto status=r4::hip::launch(view,w4a4_rot_image(image,stream),count,assignments,max_tiles,true,{dest.base,dest.unit},
             scratch.base,stream,[&]{prefill_stage_reached(2U,stream);});
         hip_check(status.status,status.stage);
         return;
@@ -2117,7 +2142,7 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
     // w4a4_gate: gate / up on the integer W4A4 g64 body (an image without down, LayerMode::gate_up); its epilogue leaves
     // the FP32 h and max |h| words this envelope's down reads. Plain down only: no DA16 image, no panels, no A8 gate.
     if(w4a4_gate&&(w4a4_gate->down_a4||form!=3||!prefill_w4a4_supported(request,count)||w4a4_gate->experts!=shape.experts||
-        rows.route_bf16))
+        rows.route_bf16||!w4a4_geometry_ok(*w4a4_gate,shape.hidden,shape.rows)))
         throw std::invalid_argument("A8 prefill K-quant envelope: W4A4 gate/up image, form or rows outside the class");
     // Weight traits: gate/up Q4_K or Q5_K (one type for both), down Q4_K / Q5_K / Q6_K, any layer mix of them.
     if(!kquant_f16_weights_supported(request.gate_type,request.up_type,down_type))
@@ -2331,7 +2356,7 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
             (void)witness;
             W4a4View view{rows,shape.hidden,shape.rows,request.swiglu_limit,0U};
             view.dest_stride=rows.output.stride;view.dest_width=2U*shape.rows;view.dest_unit=dest.unit;
-            const auto status=r4::hip::launch(view,w4a4_rot_image(*w4a4_gate),count,assignments,batches,false,{dest.base,dest.unit},
+            const auto status=r4::hip::launch(view,w4a4_rot_image(*w4a4_gate,stream),count,assignments,batches,false,{dest.base,dest.unit},
                 scratch.base,stream,[]{});
             hip_check(status.status,status.stage);
         }

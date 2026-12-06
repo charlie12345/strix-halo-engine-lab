@@ -14,6 +14,7 @@
 #include "ernie/hip/device_weights.hpp"
 #include "ernie/hip/ffn_device.hpp"
 #include "strix/ernie/serve_slots.hpp"
+#include "strix/profiles/ernie.hpp"
 #include "xport/hip_pipe_staging.hpp"
 
 #include <hip/hip_runtime.h>
@@ -51,10 +52,10 @@ public:
     // positions: the request context (--ctx); the attention caches, rope tables and selection buffers are sized by it.
     // rows_cap: rows of one layers() call (the pair prompt window by default). ffn_tp / attn_tp: the two-rank
     // tensor-parallel share of every layer (FfnTp, AttentionLayer::set_tp; nullptr = one rank, the unchanged path).
-    // prefill_iu4: the layer of the opt-in low-bit routed prefill pilot (one-rank layers only).
+    // prefill_iu4: the layers of the opt-in W4A4 routed prefill (one-rank layers only).
     RankForward(Weights& w, unsigned first, unsigned last, unsigned positions, unsigned slots = 1U, unsigned rows_cap = kMaxRows,
                 const FfnTp* ffn_tp = nullptr, xport::tp_rows_join::RowsJoin* attn_tp = nullptr,
-                std::optional<unsigned> prefill_iu4 = {})
+                PrefillIu4 prefill_iu4 = {})
         : first_(first), last_(last), rows_cap_(rows_cap), site_scratch_(w, rows_cap), ffn_scratch_(rows_cap),
           attn_scratch_(std::min(kAttentionRows, (rows_cap + 127U) / 128U * 128U), positions) {  // scratch rows: whole 128-row pieces
         for (unsigned l = first; l < last; ++l) {
@@ -63,7 +64,8 @@ public:
                                                                  p + "input_layernorm.weight", site_scratch_));
             sites_.push_back(std::make_unique<ResidualSite>(w, p + "mlp_hyper_connection.",
                                                                  p + "post_attention_layernorm.weight", site_scratch_));
-            ffn_.push_back(std::make_unique<FfnLayer>(w, l, ffn_scratch_, 1.0F, ffn_tp, prefill_iu4 == l));
+            ffn_.push_back(std::make_unique<FfnLayer>(w, l, ffn_scratch_, 1.0F, ffn_tp,
+                                                      FfnLayer::Iu4{prefill_iu4.gate_up_on(l), prefill_iu4.down_on(l)}));
         }
         for (unsigned l = first; l < last; ++l) attention_.push_back(std::make_unique<AttentionLayer>(w, l, positions, std::string{}, 0.0, &attn_scratch_,
             AttentionLayer::History::pooled, slots));

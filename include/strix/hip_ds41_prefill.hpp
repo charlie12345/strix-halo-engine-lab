@@ -189,6 +189,11 @@ public:
     // Routes, gate/up and down of chunk c (the owned experts), then y = (shared + low) + high of its
     // rows (requires every expert) ...
     void enqueue_combine(const PrefillMoeInputs& in, std::uint32_t chunk, float* y, void* stream);
+    // The slot rows of a routed pass that is not this class's own (the shared W4A4 body, STRIX_MOE_EXPERT_GEMM=w4a4): they are
+    // written to raw_slots() (row * top_k + slot, `hidden` floats each, at most chunk_rows rows, unweighted); this builds the
+    // routes' combine order for `in` (rows <= chunk_rows, a view of one chunk) and runs the same combine on them. Every expert.
+    [[nodiscard]] float* raw_slots() noexcept { return raw_; }
+    void enqueue_combine_slots(const PrefillMoeInputs& in, float* y, void* stream);
     // ... or the half sum of its rows (requires the owned range to be exactly that half).
     void enqueue_half(const PrefillMoeInputs& in, std::uint32_t chunk, std::uint32_t half, float* out, void* stream);
     // Joint form for the two-rank row split: the rows of `peer` (the other rank's output rows) and of `own` as one row

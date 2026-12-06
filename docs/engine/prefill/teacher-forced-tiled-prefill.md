@@ -155,6 +155,28 @@ On the grouped WMMA prompt MoE a full W4A4 pass runs the prompt in the same pass
 envelope (`STRIX_MOE_PROMPT_PASS_ROWS=2048`, `4096` or `8192`; default 4,096 rows), so each 128-row tile
 of an expert holds more live rows; the scratch of the step grows with the pass.
 
+The rot image is streamed by default (`STRIX_MOE_W4A4_IMAGE=stream`): only
+the weight steps of each layer (one FP32 per output and 128 inputs, the
+part that needs the weight rule's search) and the smoothing factors stay
+resident; before each pass one launch per matrix encodes the 4-bit codes
+of that layer from the stored experts at those steps into one layer
+scratch (`grouped_iu4a4_csr::enqueue_stream_gguf`, one half-wave per
+column and 128-input block in the lane form of the rotation). The codes
+are the codes of the resident build, so both modes compute the same bits.
+`STRIX_MOE_W4A4_IMAGE=resident` keeps the whole image resident (the
+previous behaviour). The memory charge follows the mode. A layer whose
+stored types the device decoder does not read keeps the resident image.
+
+Other MoE engines bind the same body through
+`moe_core/routed_iu4a4.hpp` (device top-k ids, the shared expert-major
+plan, raw slot rows for the engine's own combine) under their
+`[moe.a4_policy]` with `STRIX_MOE_EXPERT_GEMM=w4a4` on FAST / TURBO:
+Hy4 (known-rows plan, top-16), DS41 (IQ2_XXS / Q2_K, A8 input rows),
+ERNIE (MXFP4, every A4 layer of the policy), GLM and MiniMax (EXL3:
+`moe_core/exl3_rot_source.hpp` rebuilds the plain-basis weight block from
+the trellis, the input and output scales and the 128-point transforms).
+All of them stream the codes per pass at resident steps.
+
 The moments come from a capture run: `STRIX_IU4_TAP_DIR=DIR` on the
 grouped WMMA prompt MoE records every prompt row as the gate/up input and
 the SwiGLU output of every slot of each fourth prompt row as the down

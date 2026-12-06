@@ -39,6 +39,7 @@
 #include "ops/glu/glu_device.hpp"
 #include "ops/norm/rms_bf16_rows.hpp"
 #include "strix/ernie/engine.hpp"
+#include "strix/profiles/ernie.hpp"
 #include "strix/model/bind.hpp"
 #include "strix/moe/route_policy.hpp"
 #include "strix/numeric/declared.hpp"
@@ -121,9 +122,16 @@ public:
         latent_image = take<std::uint16_t>(std::size_t{rows_} * kFfnLatent);
         slot_image = take<std::uint16_t>(std::size_t{rows_} * kFfnTopK * kFfnExpertWidth);
     }
-    void need_iu4() {
+    // W4A4 routed prefill: the activation workspace, and the ONE codes scratch of the streamed expert image (gate, up and, with
+    // `down`, down codes of the layer running; every layer encodes into it before its pass and at load writes its throwaway
+    // requantiser codes there). A later layer that needs the down codes regrows it: layers read iu4_codes at pass time.
+    void need_iu4(bool down) {
         if (iu4_image == nullptr)
             iu4_image = take<std::uint8_t>(moe_core::grouped_row_iu4::workspace_bytes(rows_ * kFfnTopK, kFfnExpertWidth));
+        if (iu4_codes != nullptr && (iu4_down_ || !down)) return;
+        release(iu4_codes);
+        iu4_codes = take<std::uint8_t>(moe_core::grouped_row_iu4::stream_scratch(kFfnExperts, kFfnLatent, kFfnExpertWidth, down).bytes);
+        iu4_down_ = down;
     }
     // Dense GLU rows [rows][width] (gate, up, activation); grows to the widest dense layer.
     void need_dense(unsigned width) {
@@ -141,7 +149,7 @@ public:
     std::uint32_t* ids = nullptr;
     unsigned* plan = nullptr;
     std::uint16_t *latent_image = nullptr, *slot_image = nullptr;
-    std::uint8_t* iu4_image = nullptr;
+    std::uint8_t *iu4_image = nullptr, *iu4_codes = nullptr;
 
 private:
     template <class T> T* take(std::size_t count) {
@@ -159,6 +167,7 @@ private:
             }
     }
     unsigned rows_, dense_width_ = 0;
+    bool iu4_down_ = false;
     std::vector<std::pair<void*, std::size_t>> owned_;
 };
 
@@ -176,27 +185,33 @@ struct FfnTp {
     float* standin = nullptr;                  // zero expert image (one per owner, every layer's table index kExperts)
 };
 
+// The W4A4 routed prefill of one layer (the model's a4 policy): gate / up, and down when the policy keeps it at A4.
+struct FfnIu4 {
+    bool gate_up = false, down = false;
+};
+
 class FfnLayer {
 public:
     static constexpr unsigned kTopK = kFfnTopK, kExperts = kFfnExperts, kLatent = kFfnLatent, kHidden = kFfnHidden,
                               kExpertWidth = kFfnExpertWidth;
 
     // `scratch` (shared by the layers of the owner, which run one at a time) must outlive the layer; its rows() is the chunk size.
+    using Iu4 = FfnIu4;
     FfnLayer(Weights& w, unsigned layer, FfnScratch& scratch, float route_scale = 1.0F, const FfnTp* tp = nullptr,
-             bool prefill_iu4 = false)
+             Iu4 prefill_iu4 = {})
         : FfnLayer(w, target_layer_prefix(layer), layer_has_moe(layer), scratch, route_scale, tp, prefill_iu4) {
         layer_ = layer;
-        if (prefill_iu4)
+        if (prefill_iu4.gate_up)
             std::fprintf(stderr, "ernie routed prefill prepared on layer %u: %s\n", layer, moe_core::grouped_row_iu4::kIdentity);
     }
     // The same branch bound to the tensors under `prefix` ("model.layers.L." or the drafter's "model.mtp.I.").
-    // tp: the two-rank tensor-parallel share (nullptr = one rank). prefill_iu4: the opt-in low-bit routed prefill
-    // pilot, one-rank layers only.
+    // tp: the two-rank tensor-parallel share (nullptr = one rank). prefill_iu4: the opt-in W4A4 routed prefill, one-rank
+    // layers only.
     FfnLayer(Weights& w, const std::string& prefix, bool moe, FfnScratch& scratch, float route_scale = 1.0F,
-             const FfnTp* tp = nullptr, bool prefill_iu4 = false)
+             const FfnTp* tp = nullptr, Iu4 prefill_iu4 = {})
         : sc_(&scratch), tp_(tp), moe_(moe), grouped_experts_(w.grouped_experts() && tp == nullptr) {
-        if (prefill_iu4 && tp != nullptr)
-            throw std::invalid_argument("ernie ffn: the low-bit routed prefill pilot runs on one-rank layers only (not with --tp)");
+        if (prefill_iu4.gate_up && tp != nullptr)
+            throw std::invalid_argument("ernie ffn: the W4A4 routed prefill runs on one-rank layers only (not with --tp); drop STRIX_MOE_EXPERT_GEMM=w4a4 or use --layer-cut");
         const auto t0 = std::chrono::steady_clock::now();
         if (!moe_) {
             dense_ = Triple{&w.matrix(prefix + "mlp.gate_proj.weight"), &w.matrix(prefix + "mlp.up_proj.weight"),
@@ -269,7 +284,7 @@ public:
             policy_.scale = route_scale;
             sc_->need_moe();
             if (grouped_images()) sc_->need_images();
-            if (prefill_iu4) prepare_iu4(w, bases);
+            if (prefill_iu4.gate_up) prepare_iu4(w, prefill_iu4.down, bases);
         }
         load_seconds_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     }
@@ -314,6 +329,7 @@ public:
             // 128 rows, 8.8 at 2048: its expert tiles loop over a capped grid). The sweep's per-row bits do not depend on
             // the chunk, so EXACT is unchanged by either size.
             const bool grouped = grouped_route(rows) != moe_core::grouped_row_iu4::Route::sweep;
+            iu4_encoded_ = false;  // the shared codes scratch holds another layer's codes since this layer last ran
             const unsigned step = tp_ || grouped ? sc_->rows() : std::min(sc_->rows(), kSweepChunk);
             for (unsigned first = 0; first < rows; first += step) {
                 const unsigned n = std::min(step, rows - first);
@@ -334,27 +350,42 @@ private:
     static constexpr unsigned kSweepChunk = 128U;                           // rows per chunk of the row-sweep expert path
     bool grouped_images() const { return grouped_experts_ && expert_format_ == wd::Format::mxfp4_b32; }
     moe_core::grouped_row_iu4::Route grouped_route(unsigned rows) const {
-        return moe_core::grouped_row_iu4::select(iu4_[0].codes != nullptr, grouped_images(), expert_tile_ != 0U,
+        return moe_core::grouped_row_iu4::select(iu4_gate_up_, grouped_images(), expert_tile_ != 0U,
                                                 std::uint64_t{rows} * kTopK, kExperts);
     }
 
-    void prepare_iu4(Weights& w, const std::array<std::vector<const std::uint8_t*>, 3>& bases) {
+    // Load: the layer's resident step table per projection (one FP32 per output and 128 inputs per expert) under the policy's
+    // weight rule, by the shared device requantiser; its codes land in the scratch region the per-pass encode reuses.
+    void prepare_iu4(Weights& w, bool down, const std::array<std::vector<const std::uint8_t*>, 3>& bases) {
         namespace core_i4 = moe_core::grouped_row_iu4;
         namespace contract = moe_core::grouped_iu4a4;
+        namespace a4 = lowprec::a4;
         if (expert_format_ != wd::Format::mxfp4_b32 || !core_i4::device_supported() ||
             !core_i4::supported(kLatent, kExpertWidth) || !core_i4::supported(kExpertWidth, kLatent))
             throw std::runtime_error("ERNIE grouped IU4 requires checkpoint MXFP4 experts and HIP IU4 WMMA");
-        sc_->need_iu4();
-        for (unsigned m = 0; m < iu4_.size(); ++m) {
-            const bool down = m == 2U;
-            const unsigned inputs = down ? kExpertWidth : kLatent, outputs = down ? kLatent : kExpertWidth;
+        sc_->need_iu4(down);
+        const auto layout = core_i4::stream_scratch(kExperts, kLatent, kExpertWidth, down);
+        for (unsigned m = 0; m < (down ? 3U : 2U); ++m) {
+            const bool is_down = m == 2U;
+            const unsigned inputs = is_down ? kExpertWidth : kLatent, outputs = is_down ? kLatent : kExpertWidth;
             const auto cb = contract::image_code_bytes(inputs, outputs);
             const auto sf = contract::image_step_floats(inputs, outputs);
-            auto* codes = static_cast<std::uint8_t*>(w.allocate(kExperts * (cb + sf * sizeof(float))));
-            iu4_[m] = {codes, reinterpret_cast<float*>(codes + kExperts * cb), cb, sf, kExperts};
-            check(core_i4::prepare_mxfp4(iu4_[m], bases[m], inputs, outputs, nullptr), "ERNIE grouped IU4 weights");
+            auto* steps = static_cast<float*>(w.allocate(kExperts * sf * sizeof(float)));
+            const auto rule = moe_core::grouped_iu4a4_csr::weight_rule(
+                strix::ernie::prefill_iu4_weight_rule(is_down ? a4::Projection::down : a4::Projection::gate_up));
+            check(core_i4::prepare_steps_mxfp4(sc_->iu4_codes + layout.offset[m], steps, bases[m], inputs, outputs, rule, nullptr),
+                  "ERNIE grouped IU4 steps");
+            iu4_[m] = {nullptr, steps, cb, sf, kExperts};
         }
-        check(hipStreamSynchronize(nullptr), "ERNIE grouped IU4 weights ready");
+        check(hipStreamSynchronize(nullptr), "ERNIE grouped IU4 steps ready");
+        iu4_gate_up_ = true;
+        iu4_down_ = down;
+    }
+    // The streamed image of projection m: the layer's resident steps and the shared scratch for its codes.
+    moe_core::grouped_iu4a4::ExpertImage iu4_image(unsigned m) const {
+        auto image = iu4_[m];
+        image.codes = sc_->iu4_codes + moe_core::grouped_row_iu4::stream_scratch(kExperts, kLatent, kExpertWidth, true).offset[m];
+        return image;
     }
     // FFN_EXPERT_TILE (fixtures) forces a tile (1 = slot path, 4 / 8 / 16); else the shared policy (expert_rows_plan.hpp).
     unsigned pick_tile(unsigned rows) const {
@@ -628,7 +659,15 @@ private:
                 return true;
             }();
             (void)witness;
-            const std::array<gi4::Projection, 2> projections{{{iu4_[0], sc.eg}, {iu4_[1], sc.eu}}};
+            if (!iu4_encoded_) {  // the layer's codes into the shared scratch at the resident steps (once per rows() call)
+                for (unsigned m = 0; m < (iu4_down_ ? 3U : 2U); ++m) {
+                    const auto image = iu4_image(m);
+                    if (auto st = gi4::stream_codes_mxfp4(image.codes, image.steps, table_[m], kExperts, m == 2U ? kExpertWidth : kLatent,
+                                                          m == 2U ? kLatent : kExpertWidth, s); st != hipSuccess) return st;
+                }
+                iu4_encoded_ = true;
+            }
+            const std::array<gi4::Projection, 2> projections{{{iu4_image(0), sc.eg}, {iu4_image(1), sc.eu}}};
             if (auto st = gi4::launch<gi4::Side::gather>(sc.latent, n, kLatent, kExpertWidth, gplan, kTopK,
                     kGroupedCap, tile_bound, max_tile_rows, projections, sc.iu4_image, s); st != hipSuccess)
                 return st;
@@ -650,8 +689,8 @@ private:
             if (auto st = activate(sc.eg, sc.eu, sc.ea, std::size_t{slots} * kExpertWidth, s); st != hipSuccess)
                 return st;
         }
-        if (active_iu4) {
-            const std::array<gi4::Projection, 1> projection{{{iu4_[2], sc.eo}}};
+        if (active_iu4 && iu4_down_) {
+            const std::array<gi4::Projection, 1> projection{{{iu4_image(2), sc.eo}}};
             if (auto st = gi4::launch<gi4::Side::scatter>(sc.ea, slots, kExpertWidth, kLatent, gplan, kTopK,
                     kGroupedCap, tile_bound, max_tile_rows, projection, sc.iu4_image, s); st != hipSuccess)
                 return st;
@@ -682,7 +721,8 @@ private:
     }
 
     std::optional<unsigned> layer_;
-    std::array<moe_core::grouped_iu4a4::ExpertImage, 3> iu4_{};
+    std::array<moe_core::grouped_iu4a4::ExpertImage, 3> iu4_{};  // resident steps per projection (codes: the shared scratch, per pass)
+    bool iu4_gate_up_ = false, iu4_down_ = false, iu4_encoded_ = false;
     FfnScratch* sc_;
     const FfnTp* tp_ = nullptr;  // two-rank share (nullptr = the one-rank layer)
     StepClock* clock_ = nullptr;

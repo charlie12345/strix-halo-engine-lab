@@ -5482,6 +5482,17 @@ if(STRIX_ENABLE_HIP_RUNTIME)
             HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
         add_test(NAME strix-hip-grouped-iu4-g64-test COMMAND strix-hip-grouped-iu4-g64-test)
         set_tests_properties(strix-hip-grouped-iu4-g64-test PROPERTIES SKIP_RETURN_CODE 77 LABELS "hip;moe")
+        # EXL3 source of the rotated W4A4 class (moe_core/exl3_rot_source.hpp): trellis decode and the plain-basis weight
+        # block against the independent identity, host side (no device launch).
+        set_source_files_properties(tests/moe_core/exl3_rot_source_host_test.cpp PROPERTIES LANGUAGE HIP)
+        add_executable(strix-exl3-rot-source-host-test tests/moe_core/exl3_rot_source_host_test.cpp)
+        target_include_directories(strix-exl3-rot-source-host-test PRIVATE include src)
+        strix_target_warnings(strix-exl3-rot-source-host-test)
+        target_compile_options(strix-exl3-rot-source-host-test PRIVATE -O2 -ffp-contract=off)
+        set_target_properties(strix-exl3-rot-source-host-test PROPERTIES
+            HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        add_test(NAME strix-exl3-rot-source-host-test COMMAND strix-exl3-rot-source-host-test)
+        set_tests_properties(strix-exl3-rot-source-host-test PROPERTIES LABELS "hip;moe")
         # Low-precision GEMM bodies (src/core/lowprec_hip) and the quantised KV read (src/attn_core/kv_q_read.hpp)
         # against the CPU oracle / an independent dense reference; skip = 77 without a matching device.
         foreach(_lp_case lowprec kv-q-read)

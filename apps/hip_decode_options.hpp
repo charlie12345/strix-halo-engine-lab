@@ -470,6 +470,9 @@ struct Options {
     strix::moe_core::expert_gemm::W4a4Activation prompt_moe_w4a4_form = strix::moe_core::expert_gemm::W4a4Activation::h128;
     strix::moe_core::expert_gemm::W4a4Arm prompt_moe_w4a4_arm = strix::moe_core::expert_gemm::W4a4Arm::p1;
     std::string prompt_moe_w4a4_smooth, prompt_moe_w4a4_receipt;
+    // STRIX_MOE_W4A4_IMAGE=stream (default) | resident: the rot form's streamed image (steps + folds resident, codes encoded
+    // per pass into one layer scratch) or the whole resident image.
+    bool prompt_moe_w4a4_stream = true;
     bool prompt_moe_w4a4 = false;
     // STRIX_QWEN_CAPABILITY_PROMPT_F16 (absent or 0 = off, 1 = on) and its
     // STRIX_PREFILL_QSA_EIGHT_HEADS: unset = tier default (qwen_lever::prompt_qsa_eight_heads_auto).
@@ -1160,7 +1163,7 @@ inline std::uint32_t capability_prompt_components(const Options& options) noexce
 
 inline strix::moe_w4a4::Request prompt_moe_w4a4_plan_request(const Options& options) noexcept {
     return {options.prompt_moe_w4a4_arm, options.prompt_moe_w4a4_act_given, options.prompt_moe_w4a4_form,
-            !options.prompt_moe_w4a4_smooth.empty()};
+            !options.prompt_moe_w4a4_smooth.empty(), options.prompt_moe_w4a4_stream};
 }
 // The identity bits of the resolved body: its form and arm (prompt_moe_w4a4 is set by the resolver of the route that
 // runs it: resolve_capability_profile for the grouped WMMA prompt MoE, resolve_fast_prefill_moe_w4a4 for the fast-prefill MoE).
@@ -1184,7 +1187,9 @@ inline std::string resolve_prompt_moe_w4a4(Options& options, const ModelManifest
     options.prompt_moe_w4a4_receipt = options.prompt_moe_w4a4 ?
         std::string(" moe_w4a4=") + std::string(strix::moe_w4a4::i4::word(options.prompt_moe_w4a4_arm)) + "-" +
             a4::identity(strix::moe_w4a4::i4::effective(plan.recipe, a4::Projection::gate_up)).data() + "/" +
-            a4::identity(strix::moe_w4a4::i4::effective(plan.recipe, a4::Projection::down)).data() + "-unqualified" :
+            a4::identity(strix::moe_w4a4::i4::effective(plan.recipe, a4::Projection::down)).data() +
+            (plan.recipe.activation == strix::moe_w4a4::i4::Activation::rot ?
+                 (options.prompt_moe_w4a4_stream ? "-image-stream" : "-image-resident") : "") + "-unqualified" :
         !route_runs_it ? std::string(" moe_w4a4=declined-") + no_route : std::string(" moe_w4a4=declined (") + plan.refusal + ")";
     return options.prompt_moe_w4a4_receipt;
 }
@@ -4696,6 +4701,9 @@ inline Options parse_options(
         if (!ok) throw std::invalid_argument("STRIX_MOE_W4A4_ARM must be p1, p2 or p3");
         const char* smooth = strix::envcfg::lookup_unrecorded("STRIX_MOE_W4A4_SMOOTH");
         options.prompt_moe_w4a4_smooth = smooth ? smooth : "";
+        const char* image = strix::envcfg::lookup_unrecorded("STRIX_MOE_W4A4_IMAGE");
+        options.prompt_moe_w4a4_stream = strix::moe_core::expert_gemm::parse_w4a4_image_stream(image ? image : "", ok);
+        if (!ok) throw std::invalid_argument("STRIX_MOE_W4A4_IMAGE must be stream or resident");
     }
     options.capability_prompt_f16_request =
         qwen_lever::parse_prompt_f16_switch(strix::envcfg::text("STRIX_QWEN_CAPABILITY_PROMPT_F16"));

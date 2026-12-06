@@ -917,12 +917,14 @@ int run(int argc, char** argv) {
     const auto load_profile = strix::hy4::forward_profile(profile);
     o.prompt_q8_f16 = load_profile.prompt_q8_f16;
     o.prefill_expert_a8 = resolved->prefill_expert_a8;
+    o.prefill_moe_w4a4 = resolved->prefill_moe_w4a4;
     // A run that spells the promotion key prints its profile receipt (levers.LEVER.promotion_reference), the evidence a
     // promotion seal reads.
     if (!promotion_execution.empty()) std::cout << profile.json() << '\n';
     if (print_config) {
         auto config = strix::serve::parse_json(profile.json());
         if (o.prefill_expert_a8) config.set("prefill_expert_a8", strix::serve::Json(true));
+        if (o.prefill_moe_w4a4) config.set("prefill_moe_w4a4", strix::serve::Json("rot-g32-image-stream-unqualified"));
         if (placement_config) config.set("multi_device", std::move(*placement_config));
         if (!phase_cost_file.empty()) config.set("phase_costs", strix::serve::Json("pending runtime admission"));
         std::cout << config.dump() << '\n';

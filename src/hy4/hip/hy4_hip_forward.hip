@@ -43,6 +43,9 @@
 #include "strix/gguf_reader.hpp"
 #include "strix/hc/hc_contract.hpp"
 #include "strix/hy4/presets.hpp"
+#include "moe_core/grouped_iu4_g64.hpp"
+#include "moe_core/grouped_iu4a4_gguf_steps.hpp"
+#include "strix/model_data/hy4_flash.hpp"
 #include "strix/hip_lowbit_iu4_copies.hpp"
 #include "strix/profiles/hy4.hpp"
 #include "strix/q6p_registry.hpp"
@@ -167,6 +170,11 @@ struct Forward::Impl {
     // Explicit candidate until the grouped attention projections pass the model identity check.
     bool attn_group = false;
     bool pf_expert_a8 = false;
+    // Routed prefill experts on the shared integer W4A4 rot body (STRIX_MOE_EXPERT_GEMM=w4a4, FAST/TURBO, resolved by
+    // strix/profiles/hy4.hpp): per A4 layer of the model's [moe.a4_policy] a LayerImage with the resident step table only;
+    // the codes are encoded per pass from the stored experts into ONE layer scratch (build_w4a4).
+    bool pf_w4a4 = false;
+    std::vector<std::optional<strix::moe_core::grouped_iu4_g64::LayerImage>> w4a4_layers;
     bool prompt_q8_f16 = false;
     bool window_q8_f16 = false;
     bool pf_store_epilogue = true;  // STRIX_HY4_PF_STORE_EPILOGUE: prompt windows' bf16 epilogues in the producer's store (EXACT)
@@ -875,6 +883,88 @@ struct Forward::Impl {
                              std::to_string(static_cast<double>(source_bytes) / 1073741824.0) + " copy_GiB=" +
                              std::to_string(static_cast<double>(copy_bytes) / 1073741824.0) + " s=" + std::to_string(sec) + "\n";
     }
+    // Resident step tables of the streamed W4A4 layers (host build under the policy's weight rule, ggml_dequant rows of the
+    // stored experts copied from the device one expert at a time), the stream sources, and the one layer scratch.
+    void build_w4a4() {
+        namespace i4 = strix::moe_core::grouped_iu4_g64;
+        namespace r4 = strix::moe_core::grouped_iu4a4_csr;
+        w4a4_layers.assign(c.layers, std::nullopt);
+        const auto started = std::chrono::steady_clock::now();
+        const auto policy = STRIX_A4_POLICY(strix::model_data::hy4_flash::moe);
+        const auto recipe = i4::recipe(policy, false, i4::Activation::rot, i4::Arm::p1);
+        if (!recipe.ok || recipe.activation != i4::Activation::rot || recipe.smooth_gate_up || recipe.smooth_down) {
+            std::fprintf(stderr, "hy4 W4A4 prefill experts: the model's a4_policy is outside the rot class (rotation, group, "
+                                 "weight rule or a calibrated smoothing fold); incumbent kernels\n");
+            return;
+        }
+        const auto rule = r4::weight_rule(recipe.weight);
+        const unsigned L = c.latent, I = c.expert_ff, E = c.experts;
+        if (!r4::supported(L, I) || !i4::rot_shape(L, I)) {
+            std::fprintf(stderr, "hy4 W4A4 prefill experts: geometry %u x %u outside the rot class; incumbent kernels\n", L, I);
+            return;
+        }
+        std::size_t scratch_bytes = 0, step_bytes = 0;
+        std::uint32_t full_layers = 0, gate_up_layers = 0;
+        for (std::uint32_t l = first; l < last; ++l) {
+            if (c.dense[l]) continue;
+            const auto mode = i4::layer_mode(policy, l, i4::Arm::p1);
+            if (mode == i4::LayerMode::none) continue;
+            const bool full = mode == i4::LayerMode::full;
+            const Tensor* m[3] = {&t(blk(l, "ffn_gate_exps.weight")), &t(blk(l, "ffn_up_exps.weight")), &t(blk(l, "ffn_down_exps.weight"))};
+            const auto shaped = [&](const Tensor& x, std::uint64_t k, std::uint64_t n) {
+                return x.p && x.dims.size() == 3U && x.dims[0] == k && x.dims[1] == n && x.dims[2] == E &&
+                       strix::ggml_dequant::supported(x.type) && x.bytes == std::uint64_t{E} * n * strix::ggml_dequant::row_bytes(x.type, k);
+            };
+            if (!shaped(*m[0], L, I) || !shaped(*m[1], L, I) || m[0]->type != m[1]->type || !r4::gguf_streamable(m[0]->type) ||
+                (full && (!shaped(*m[2], I, L) || !r4::gguf_streamable(m[2]->type)))) {
+                std::fprintf(stderr, "hy4 W4A4 prefill experts: layer %u keeps the incumbent kernels (stored types / shapes)\n", l);
+                continue;
+            }
+            const std::size_t gu_row = strix::ggml_dequant::row_bytes(m[0]->type, L);
+            const std::size_t dn_row = full ? strix::ggml_dequant::row_bytes(m[2]->type, I) : 0U;
+            const std::size_t expert_bytes[3] = {std::size_t{I} * gu_row, std::size_t{I} * gu_row, std::size_t{L} * dn_row};
+            const auto steps = r4::step_table_from_gguf(
+                [&](unsigned mat, unsigned e, std::span<std::byte> dst) {
+                    check(hipMemcpy(dst.data(), m[mat]->p + std::size_t{e} * expert_bytes[mat], dst.size(), hipMemcpyDeviceToHost),
+                          "W4A4 expert bank read");
+                },
+                m[0]->type, m[2]->type, E, L, I, full, rule);
+            auto* device = alloc<float>(steps.size());
+            check(hipMemcpy(device, steps.data(), steps.size() * 4U, hipMemcpyHostToDevice), "W4A4 step table upload");
+            i4::LayerImage im{};
+            im.experts = E;
+            im.hidden = L;
+            im.intermediate = I;
+            im.activation = i4::Activation::rot;
+            im.down_a4 = full;
+            im.steps[0] = device;
+            im.steps[1] = full ? device + std::size_t{E} * i4::rot_step_count(L, 2U * I) : nullptr;
+            im.stream.gate = m[0]->p;
+            im.stream.up = m[1]->p;
+            im.stream.down = full ? m[2]->p : nullptr;
+            im.stream.gate_up_row_bytes = gu_row;
+            im.stream.gate_up_expert_bytes = expert_bytes[0];
+            im.stream.down_row_bytes = dn_row;
+            im.stream.down_expert_bytes = expert_bytes[2];
+            im.stream.gate_up_type = m[0]->type;
+            im.stream.down_type = m[2]->type;
+            w4a4_layers[l] = im;
+            scratch_bytes = std::max(scratch_bytes, r4::stream_layout(E, L, I, full).bytes);
+            step_bytes += steps.size() * 4U;
+            ++(full ? full_layers : gate_up_layers);
+        }
+        if (full_layers + gate_up_layers == 0U) return;
+        auto* scratch = alloc<std::uint8_t>(scratch_bytes);  // hipMalloc: 256-byte aligned
+        for (auto& im : w4a4_layers)
+            if (im) im->stream.scratch = scratch;
+        strix::moe_q4k_a8::known_rows::reserve_prefill_w4a4(rmax, L, I, E, c.top_k);
+        std::fprintf(stderr, "hy4 W4A4 prefill experts: %u layers full + %u gate/up only (a4_policy %s), image stream "
+                             "(step tables %.1f MiB, one layer scratch %.1f MiB), built in %.1f s\n",
+                     full_layers, gate_up_layers, std::string(i4::identity(recipe.activation, recipe.weight)).c_str(),
+                     static_cast<double>(step_bytes) / 1048576.0, static_cast<double>(scratch_bytes) / 1048576.0,
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
+    }
+
     void build_q6() {
         namespace hp = strix::hy4::profile;
         if (q6_set.empty()) return;
@@ -1964,7 +2054,13 @@ struct Forward::Impl {
         const auto lay = strix::q51_known_rows::scratch_layout(R, c.experts, c.top_k, true);
         const auto ptr = [&](std::uint64_t at) { return reinterpret_cast<unsigned*>(pr.csr + at); };
         v.csr = {ptr(lay.header), ptr(lay.offsets), ptr(lay.touched), ptr(lay.rows), ptr(lay.slots), ptr(lay.batch_experts), ptr(lay.batch_begins)};
-        const bool use_a8 = pf_expert_a8 &&
+        // Integer W4A4 rot body on the layers the a4_policy keeps at A4 (the plain form 3; the raw slot dots and the combine
+        // stay this model's). The route check admits the call (rows, top-k, stored down type; BF16-compact dots decline).
+        const strix::moe_core::grouped_iu4_g64::LayerImage* w4a4 = nullptr;
+        if (pf_w4a4 && l < w4a4_layers.size() && w4a4_layers[l] && !v.route_bf16 &&
+            kr::prefill_w4a4_route(rq, R, wd.type, 3, w4a4_layers[l]->down_a4))
+            w4a4 = &*w4a4_layers[l];
+        const bool use_a8 = pf_expert_a8 && !w4a4 &&
             a8::kquant_gate_a8_supported(c.latent, c.expert_ff, c.experts, c.top_k, R, wg.type, wu.type, wd.type);
         if (use_a8) {
             static const bool witness = [] {
@@ -1973,7 +2069,7 @@ struct Forward::Impl {
             }();
             (void)witness;
         }
-        kr::enqueue_prefill(rq, v, R, c.latent, wg.p, wu.p, wd.type, wd.p, s, use_a8 ? a8::kquant_gate_a8_form : 3);
+        kr::enqueue_prefill(rq, v, R, c.latent, wg.p, wu.p, wd.type, wd.p, s, use_a8 ? a8::kquant_gate_a8_form : 3, {}, w4a4);
         check(hipGetLastError(), "grouped expert prefill launch");
         status_host.assign(std::size_t{R} * 64U, 0U);
         check(hipMemcpyAsync(status_host.data(), pr.status, status_host.size() * 4U, hipMemcpyDeviceToHost, s), "expert rows status read");
@@ -2924,6 +3020,7 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
     impl_->head_q8_on = o.head_q8;
     impl_->iu4_set = o.decode_iu4;
     impl_->pf_expert_a8 = o.prefill_expert_a8;
+    impl_->pf_w4a4 = o.prefill_moe_w4a4;
     impl_->prompt_q8_f16 = o.prompt_q8_f16;
     impl_->q6_set = o.decode_q6;
     impl_->nx.on = o.nextn;  // before load(): wanted() admits the next-token block
@@ -2937,6 +3034,7 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
     impl_->build_iu4();
     impl_->build_q6();
     if (impl_->rmax) impl_->allocate_prompt(o.moe_route_bf16);
+    if (impl_->rmax && impl_->pf_w4a4) impl_->build_w4a4();
     if (impl_->vr.max) impl_->allocate_verify();
     if (impl_->nx.on) impl_->allocate_nextn(o.wide_cohort);
     if (!o.dfly.empty()) impl_->allocate_dfly(o.dfly, o.dfly_format);

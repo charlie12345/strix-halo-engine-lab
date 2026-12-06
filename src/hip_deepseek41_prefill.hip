@@ -38,6 +38,13 @@
 #include "strix/hip_ds41_layer.hpp"
 #include "strix/hip_ds41_prefill.hpp"
 #include "strix/hip_ds41_rn_table.hpp"
+#include "strix/hip/legacy_intrinsics.hpp"
+#include "moe_core/grouped_iu4a4_csr.hpp"
+#include "moe_core/routed_iu4a4.hpp"
+#include "strix/hip_ggml_weight_formats.hpp"
+#include "strix/lowprec/a4_policy.hpp"
+#include "strix/model_data/deepseek_v4_1_flash.hpp"
+#include "strix/moe/expert_gemm_override.hpp"
 
 #include <hip/hip_runtime.h>
 #include "strix/levers.hpp"
@@ -197,6 +204,8 @@ std::uint64_t row_bytes(ds41::WeightFormat f, std::uint32_t width) {
 double seconds_since(std::chrono::steady_clock::time_point t) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
 }
+
+#include "hip_deepseek41_prefill_w4a4.inc"
 
 // Prefill routes of a dense site resident on the device (the shared expert: one expert, slot = row).
 struct DeviceSiteRoutes {
@@ -406,6 +415,7 @@ struct DevicePrefill::Impl {
     // the routed-expert MoE of every layer (one scratch; STRIX_DS41_PREFILL_MOE_PERSIST=0: one object per layer)
     bool moe_window_auto = false;
     std::unique_ptr<ds41::PrefillMoe> moe;
+    std::unique_ptr<w4a4::Routed> w4a4_routed;  // STRIX_MOE_EXPERT_GEMM=w4a4 (FAST MoE): steps of the layers, scratch, plan
     bool moe_persist = true;
     // resumable runs (PrefillTask): the task whose run is in progress (its worker thread runs run_from and stops at the
     // unit boundaries), and a sequence left invalid by a cancelled task (extend refused until the next run)
@@ -3939,11 +3949,28 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     return;
                 }
                 if (!m.distributed()) {  // world 1: the combine chunk by chunk (task: pieces of TMC rows)
+                    // shared W4A4 body (opt-in, FAST MoE, resident or slot-streamed experts of an A4 layer of the policy)
+                    const char* w4a4_decline = w4a4::decline_reason(m.options.fast_moe, m.options.fast_i4 > 0 || (m.options.fast_i4 < 0 && ds41::fast_profile::moe_i4_on()),
+                                                                     m.distributed(), m.expert_tp, false);
+                    if (w4a4_decline == nullptr) w4a4_decline = w4a4::layer_reason(layer, K, c.n_routed_experts, H, I);
+                    w4a4::decline_once(w4a4_decline);
+                    const bool use_w4a4 = w4a4_decline == nullptr;
+                    if (use_w4a4) {
+                        if (!m.w4a4_routed) m.w4a4_routed = std::make_unique<w4a4::Routed>();
+                        m.w4a4_routed->ensure_layer(layer, static_cast<const std::uint8_t*>(w.gate), static_cast<const std::uint8_t*>(w.up), static_cast<const std::uint8_t*>(w.down), st);
+                        m.w4a4_routed->clear_status(st);
+                    }
                     for (std::uint32_t ch = 0; ch < pieces(no); ++ch) {
                         cut(PrefillUnitLevel::finest, s.layer, "moe.chunk");
-                        if (TMC == MC) moe.enqueue_combine(in, ch, y, st);
+                        if (use_w4a4) {
+                            const auto piece = view(in, ch * TMC);
+                            m.w4a4_routed->run(layer, static_cast<const std::uint8_t*>(w.gate), static_cast<const std::uint8_t*>(w.up), static_cast<const std::uint8_t*>(w.down), piece.ids, piece.rows, MC, piece.codes, piece.deltas, w.limit,
+                                               moe.raw_slots(), st);
+                            moe.enqueue_combine_slots(piece, y + std::size_t{ch} * TMC * H, st);
+                        } else if (TMC == MC) moe.enqueue_combine(in, ch, y, st);
                         else moe.enqueue_combine(view(in, ch * TMC), 0U, y + std::size_t{ch} * TMC * H, st);
                     }
+                    if (use_w4a4) m.w4a4_routed->finish(layer, st);
                     if (!m.moe_persist || m.options.stream_experts) check(hipStreamSynchronize(st), "moe");
                     return;
                 }

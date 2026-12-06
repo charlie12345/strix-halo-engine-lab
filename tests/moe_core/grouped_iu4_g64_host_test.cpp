@@ -7,6 +7,8 @@
 #include "moe_core/grouped_iu4_g64.hpp"
 #include "strix/decode_numerical_profile.hpp"
 #include "strix/moe_w4a4_images.hpp"
+#include "strix/model_data/hy4_flash.hpp"
+#include "moe_core/grouped_iu4a4_csr.hpp"
 
 #include <bit>
 #include <cmath>
@@ -429,21 +431,67 @@ void test_admission() {
               p1.layers[0].gate == 3U && p1.layers[0].up == 4U && p1.layers[0].down == 5U && p1.layers[0].mode == i4::LayerMode::full &&
               p1.recipe.activation == Activation::rot && !p1.refusal,
           "plan p1: policy layers at A4 in full mode, a8 layers left out");
-    check(p1.bytes == 2U * (i4::layer_bytes(2048U, 512U, 256U, i4::LayerMode::full, Activation::rot) + 768U) &&
+    namespace rot = moe_core::grouped_iu4a4_csr;
+    const auto resident = moe_w4a4::plan(manifest, {i4::Arm::p1, false, Activation::h128, false, false});
+    check(resident.bytes == 2U * (i4::layer_bytes(2048U, 512U, 256U, i4::LayerMode::full, Activation::rot) + 768U) &&
+              resident.scratch_bytes == 0U && !resident.layers[0].streamed &&
               i4::layer_bytes(2048U, 512U, 256U, i4::LayerMode::full, Activation::rot) == i4::layer_bytes(2048U, 512U, 256U),
-          "plan p1 bytes: the rot image costs what the 64-input image costs (4.25 bits per weight)");
+          "plan resident bytes: the rot image costs what the 64-input image costs (4.25 bits per weight)");
+    const std::uint64_t scratch = rot::stream_layout(256U, 2048U, 512U, true).bytes;
+    check(p1.layers[0].streamed && p1.layers[1].streamed && p1.scratch_bytes == scratch &&
+              p1.bytes == 2U * (rot::step_table_floats(256U, 2048U, 512U, true) * 4U + 256U) + scratch &&
+              p1.bytes * 4U < resident.bytes * 3U,  // two layers: one scratch is half of the codes of both
+          "plan streamed bytes: steps of each layer plus ONE shared layer scratch (codes only)");
     const auto p2 = moe_w4a4::plan(manifest, {i4::Arm::p2, false, Activation::h128});
-    check(p2.layers.size() == 2U && p2.layers[0].mode == i4::LayerMode::gate_up &&
-              p2.bytes == 2U * (i4::layer_bytes(2048U, 512U, 256U, i4::LayerMode::gate_up, Activation::rot) + 768U),
-          "plan p2: gate/up images only");
+    check(p2.layers.size() == 2U && p2.layers[0].mode == i4::LayerMode::gate_up && p2.layers[0].streamed &&
+              p2.scratch_bytes == rot::stream_layout(256U, 2048U, 512U, false).bytes &&
+              p2.bytes == 2U * (rot::step_table_floats(256U, 2048U, 512U, false) * 4U + 256U) + p2.scratch_bytes,
+          "plan p2: gate/up images only (streamed without the down codes)");
+    const auto p2r = moe_w4a4::plan(manifest, {i4::Arm::p2, false, Activation::h128, false, false});
+    check(p2r.bytes == 2U * (i4::layer_bytes(2048U, 512U, 256U, i4::LayerMode::gate_up, Activation::rot) + 768U),
+          "plan p2 resident: gate/up images only");
     const auto p3 = moe_w4a4::plan(manifest, {i4::Arm::p3, false, Activation::h128});
     check(p3.layers.empty() && p3.refusal && std::string_view(p3.refusal).find("STRIX_MOE_W4A4_SMOOTH") != std::string_view::npos,
           "arm p3 without calibration moments is declined by name");
     const auto p3m = moe_w4a4::plan(manifest, {i4::Arm::p3, false, Activation::h128, true});
-    check(p3m.layers.size() == 2U && p3m.recipe.smooth_down && p3m.bytes == p1.bytes, "arm p3 with moments: the p1 layers, same bytes");
+    check(p3m.layers.size() == 2U && p3m.recipe.smooth_down &&
+              p3m.bytes == p1.bytes + 2U * 2U * (256U * 512U * 4U + 256U) &&
+              moe_w4a4::plan(manifest, {i4::Arm::p3, false, Activation::h128, true, false}).bytes == resident.bytes,
+          "arm p3 with moments: the p1 layers; streamed adds the down factors (s, 1 / s), resident the same bytes");
     check(moe_w4a4::plan(manifest, {i4::Arm::p1, true, Activation::plain, false}, true).layers.size() == 4U,
           "the calibration tap names every layer of the class geometry");
     check(moe_w4a4::plan(manifest, {i4::Arm::p1, true, Activation::plain}).recipe.activation == Activation::plain, "explicit variant");
+    {   // a type the device does not decode keeps the resident build; the rot form takes any 128-multiple geometry of a policy
+        ModelManifest other;
+        const auto put = [&](const std::string& name, std::uint64_t k, std::uint64_t n, std::uint64_t experts, std::uint32_t type,
+                             std::uint64_t block, std::uint64_t block_bytes) {
+            ManifestTensor t;
+            t.name = name;
+            t.dimensions = {k, n, experts};
+            t.ggml_type = type;
+            t.byte_size = experts * n * (k / block) * block_bytes;
+            other.tensors.push_back(t);
+        };
+        for (const unsigned layer : {1U, 2U}) {
+            const std::string p = "blk." + std::to_string(layer);
+            put(p + ".ffn_gate_exps.weight", 1536U, 1536U, 512U, 12U, 256U, 144U);
+            put(p + ".ffn_up_exps.weight", 1536U, 1536U, 512U, 12U, 256U, 144U);
+            put(p + ".ffn_down_exps.weight", 1536U, 1536U, 512U, 12U, 256U, 144U);
+        }
+        const auto hy4 = STRIX_A4_POLICY(model_data::hy4_flash::moe);
+        check(moe_w4a4::plan(other, {i4::Arm::p1, true, Activation::rot}).layers.empty(), "no policy: a geometry outside the class is refused");
+        const auto h = moe_w4a4::plan(other, {i4::Arm::p1, true, Activation::rot}, false, &hy4);
+        check(h.layers.size() == 2U && h.layers[0].streamed && h.layers[0].hidden == 1536U && h.layers[0].intermediate == 1536U &&
+                  h.scratch_bytes == rot::stream_layout(512U, 1536U, 1536U, true).bytes,
+              "rot geometry 1536 x 1536 under a model policy: admitted and streamed");
+        check(moe_w4a4::plan(other, {i4::Arm::p1, true, Activation::h128}, false, &hy4).layers.empty(),
+              "a chain form keeps the class geometry list");
+        other.tensors[0].ggml_type = 3U;  // Q4_1: not decoded by the stream
+        other.tensors[0].byte_size = 512U * 1536U * (1536U / 32U) * 20U;
+        const auto q = moe_w4a4::plan(other, {i4::Arm::p1, true, Activation::rot}, false, &hy4);
+        check(q.layers.size() == 1U || (q.layers.size() == 2U && !q.layers[0].streamed && q.layers[1].streamed),
+              "a layer of an undecoded type keeps the resident image");
+    }
     manifest.tensors[5].byte_size -= 1U;
     check(moe_w4a4::plan(manifest, {}).layers.size() == 1U, "a tensor whose size differs from its type and shape is refused");
     ModelManifest empty;

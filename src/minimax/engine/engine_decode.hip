@@ -655,6 +655,26 @@ void Engine::Impl::stage_ffn_impl(unsigned L, std::size_t n, float* out, const m
             f32_jobs_used = 0;
             lap(prof.route_host);
             f32_moe(y, n, out);
+        } else if (w4a4 && moe_opt && !f32 && prefill_i4 == nullptr && fakeq_a4 == mmoe::PrefillFakeq::off && n > 8 && w4a4_layer(L)) {
+            // STRIX_MOE_EXPERT_GEMM=w4a4: routed + shared experts on the rotated W4A4 body, the model's combine order (ascending id,
+            // fma, + shared). The incumbent prefill call cannot run the shared expert alone (its planner always plans the four
+            // routed pairs of a row), so the shared expert is a one-expert bank of the same body, as in the FAST_I4 chain.
+            namespace er = strix::moe_core::exl3_rot;
+            auto& st = w4a4_state;
+            if (!st.pass.ready()) hip_ok(st.pass.create(opt.max_rows, kExpertLocal), "w4a4 buffers");
+            const auto w4a4_layer_of = [&](std::map<unsigned, er::Layer>& cached, const mmoe::ExpertSlices* slices, unsigned experts_n) -> const er::Layer& {
+                auto it = cached.find(L);
+                if (it == cached.end()) {
+                    er::Layer l;
+                    hip_ok(er::build_layer(l, slices, experts_n, kHidden, kExpertLocal, w4a4_weight_rule(), nullptr), "w4a4 layer steps");
+                    it = cached.emplace(L, l).first;
+                }
+                return it->second;
+            };
+            hip_ok(st.pass.run(w4a4_layer_of(st.routed, y.experts_raw.data(), kExperts), w4a4_layer_of(st.shared, &y.shared_raw, 1U), route_d,
+                               static_cast<unsigned>(n), strix::moe_core::routed_iu4a4::F32Rows{hn, kHidden}, W4a4Swiglu{}, nullptr, 0U, out,
+                               nullptr),
+                   "w4a4 routed pass");
         } else if (moe_opt && !pf_table_stats && (prefill_i4 == nullptr || (i4_scope == fast_i4::Scope::all && i4_chain)) && mmoe::prefill_moe_device_plan(static_cast<std::uint32_t>(n))) {
             // prefill, device plan (default): routes stay on the device, the shared moe_core planner builds the
             // tables on the stream; no host sync per MoE layer. Same bits as the host plan below

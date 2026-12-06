@@ -121,6 +121,7 @@ struct MoeLayerWeights {
     const std::uint16_t* router_packed = nullptr;  // optional R1b v5 copy
     I4Routed i4;                                   // fast_i4 only (else empty)
     I4Routed prefill_i4;                           // prefill-only pilot; source EXL3 remains resident
+    std::uint32_t layer = ~0U;                     // layer index (the W4A4 policy's layer set)
 };
 
 // ---------------------------------------------------------------- per-slot state (device memory, owned by the engine)

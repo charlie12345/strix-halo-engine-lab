@@ -981,10 +981,12 @@ strix::HipHyperMixLauncherConfig config(bool bf16) {
 double sigmoid(double v) { return 1.0 / (1.0 + std::exp(-v)); }
 // One HC step: projection `projection` (2 | 4) and output `output` (2 | 14) against the FP64 reference.
 void compare_reference(std::uint32_t rows, bool bf16, unsigned flavor, unsigned projection, unsigned output, bool q8_injection,
-    hipStream_t stream) {
+    hipStream_t stream, bool q8_bf16 = false, bool f32_oracle = false) {
     Fixture f(rows, bf16, flavor, 777U + rows + flavor * 31U + (bf16 ? 1U : 0U));
     f.reset(0xa5);
-    strix::testing::enqueue_wide_hyper_rows_test(config(bf16), f.views(q8_injection), projection, output, stream);
+    auto cfg = config(bf16);
+    cfg.prefill_q8_bf16 = q8_bf16;
+    strix::testing::enqueue_wide_hyper_rows_test(cfg, f.views(q8_injection), projection, output, stream);
     check(hipStreamSynchronize(stream), "prompt geometry candidate");
     const auto an = f.normalized.download(), ai = f.injection.download(), ao = f.output.download();
     // Out16 calls with the prefetching projection skip the FP32 low tail (LowMode 4): their low values are read from
@@ -992,26 +994,32 @@ void compare_reference(std::uint32_t rows, bool bf16, unsigned flavor, unsigned 
     const bool tail_skipped = projection == 4U && output == 14U && !strix::envcfg::flag("STRIX_QPF2K_HC_LOW32", false);
     std::vector<_Float16> low16(static_cast<std::size_t>(rows) * kRank);
     check(hipMemcpy(low16.data(), strix::testing::wide_hyper_rows_test_low16(), low16.size() * 2U, hipMemcpyDeviceToHost), "low16");
-    struct Err { double sq = 0, ref = 0; std::size_t n = 0, nonfinite = 0; };
+    struct Err { double sq = 0, ref = 0, abs_sum = 0, max = 0; std::size_t n = 0, nonfinite = 0; };
     const auto add = [](Err& e, double ref, double got) {
         if (!std::isfinite(got) || !std::isfinite(ref)) { ++e.nonfinite; return; }
+        const double abs = std::fabs(got - ref);
+        e.abs_sum += abs; e.max = std::max(e.max, abs);
         e.sq += (got - ref) * (got - ref); e.ref += ref * ref; ++e.n;
     };
     Err low, low16e, inj, out, kernel, operand, fp16_low;
     std::size_t pad = 0;
-    std::vector<double> lows(kRank), dev16(kRank), host16(kRank);
+    std::vector<double> lows(kRank), dev_low(kRank), dev16(kRank), host16(kRank);
     for (std::uint32_t r = 0; r < rows; ++r) {
         const float* x = f.n.data() + static_cast<std::size_t>(r) * kNormalizedStride / 4U;
         const std::size_t base = static_cast<std::size_t>(r) * kNormalizedStride;
         for (std::uint32_t k = 0; k < kRank; ++k) {
             double dot = 0.0;
-            for (std::uint32_t j = 0; j < kWidth; ++j) dot += static_cast<double>(x[j]) * f.down_f[static_cast<std::size_t>(k) * kWidth + j];
+            for (std::uint32_t j = 0; j < kWidth; ++j) {
+                const float w = f.down_f[static_cast<std::size_t>(k) * kWidth + j];
+                dot = f32_oracle ? std::fma(x[j], w, static_cast<float>(dot)) : dot + static_cast<double>(x[j]) * w;
+            }
             const double scaled = dot / kStreams;
             lows[k] = scaled * sigmoid(scaled);
             float got = 0.0F;
             if (tail_skipped) got = static_cast<float>(low16[static_cast<std::size_t>(r) * kRank + k]);
             else std::memcpy(&got, &an[base + (kWidth + k) * 4U], 4U);
             add(low, lows[k], got);
+            dev_low[k] = got;
             dev16[k] = static_cast<double>(low16[static_cast<std::size_t>(r) * kRank + k]);
             host16[k] = static_cast<double>(static_cast<_Float16>(lows[k]));
             add(low16e, lows[k], dev16[k]);
@@ -1034,8 +1042,8 @@ void compare_reference(std::uint32_t rows, bool bf16, unsigned flavor, unsigned 
                 const std::size_t at = (static_cast<std::size_t>(s) * kHidden + h) * kRank;
                 const float *u = f.up_f.data() + at, *u16 = f.up16_f.data() + at;
                 for (std::uint32_t k = 0; k < kRank; ++k) {
-                    dot += lows[k] * u[k];
-                    dot_kernel += dev16[k] * u16[k];
+                    dot = f32_oracle ? std::fma(static_cast<float>(lows[k]), u[k], static_cast<float>(dot)) : dot + lows[k] * u[k];
+                    dot_kernel += q8_bf16 ? dev_low[k] * u[k] : dev16[k] * u16[k];
                     dot_fp16 += host16[k] * u16[k];
                 }
                 const double xv = x[s * kHidden + h];
@@ -1057,6 +1065,11 @@ void compare_reference(std::uint32_t rows, bool bf16, unsigned flavor, unsigned 
               << " low16 " << rel(low16e) << " | injection rel " << rel(inj) << " | output rel " << rel(out) << " kernel "
               << rel(kernel) << " operand " << rel(operand) << " fp16-low " << rel(fp16_low) << " | nonfinite "
               << low.nonfinite + inj.nonfinite + out.nonfinite + kernel.nonfinite << " padding " << pad << '\n';
+    if (f32_oracle) {
+        std::cout << "hc " << (q8_bf16 ? "Bf16CodeScaleK32" : "F16Product")
+                  << " low max_abs=" << low.max << " mean_abs=" << low.abs_sum / static_cast<double>(low.n)
+                  << " output max_abs=" << out.max << " mean_abs=" << out.abs_sum / static_cast<double>(out.n) << '\n';
+    }
     if (pad || low.nonfinite + low16e.nonfinite + inj.nonfinite + out.nonfinite + kernel.nonfinite || !low.n || !inj.n || !out.n ||
         rel(low) > 2e-2 || rel(low16e) > 2e-2 || rel(inj) > 2e-2 || rel(kernel) > 4e-3 ||
         rel(out) > std::max(2e-2, rel(operand) + 4e-3))
@@ -1101,6 +1114,7 @@ void fixtures(hipStream_t stream) {
 
 int main(int argc, char** argv) try {
     bool recompute = false, timing = false, trace = false, arm = false, reuse = false, prompt_geometry_only = false, time_out16_only = false;
+    bool q8_operand = false;
     unsigned site = 1U, output = 14U;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -1108,6 +1122,7 @@ int main(int argc, char** argv) try {
         else if (arg == "--inverse-reuse-time") { recompute = true; reuse = true; timing = true; }
         else if (arg == "--inverse-reuse-trace") { recompute = true; reuse = true; trace = true; }
         else if (arg == "--recompute-norm") recompute = true;
+        else if (arg == "--q8-operand") q8_operand = true;
         else if (arg == "--prompt-geometry") prompt_geometry_only = true;
         else if (arg == "--time-out16") time_out16_only = true;
         else if (arg == "--time") { recompute = true; timing = true; }
@@ -1127,6 +1142,13 @@ int main(int argc, char** argv) try {
     strix::reserve_hyper_mix_prefill_pools(std::max(recompute ? 16384U : 8224U, pool_rows));
     hipStream_t stream = nullptr;
     check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "stream");
+    if (q8_operand) {
+        for (const bool bf16 : {true, false})
+            for (const bool candidate : {false, true})
+                prompt_geometry::compare_reference(40U, bf16, 0U, 2U, 2U, true, stream, candidate, true);
+        check(hipStreamDestroy(stream), "stream");
+        return 0;
+    }
     if (time_out16_only) {
         const Fixture flash(8192U, true, 4U, 99U);
         time_out16("flash-next 2560/4/320", config(true), flash.views(), 4U, true, stream);

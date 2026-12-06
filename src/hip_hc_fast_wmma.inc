@@ -6,10 +6,15 @@
 // FP16 for the up projection. The FP32 low values, the injection (an FP32 FMA chain over k ascending
 // on the FP32 inputs and weights) and the stream mix (stream order, as the lane-chain kernels) keep
 // the FP32 arithmetic of the other forms. Only the two GEMMs change their operand precision and
-// reduction order.
+// reduction order. The BF16 code form keeps each signed code exact and scales
+// the K32 FP32 sum. Two BF16 activation planes carry the normalized values and
+// the post-SiLU low values into their respective contractions.
 //
 // WMMA layouts (wave32): A lane l (and l + 16) = row l % 16, 16 halves of K; B lane l = column l % 16;
 // D element e of lane l = (row 2 e + l / 16, column l % 16).
+namespace hcw_operand = ::strix::core::q8_wmma;
+using Q8OperandForm = hcw_operand::OperandForm;
+
 typedef _Float16 hcw_v16h __attribute__((ext_vector_type(16)));
 typedef float hcw_v8f __attribute__((ext_vector_type(8)));
 
@@ -66,15 +71,28 @@ constexpr std::uint32_t kHcwNorm16Pitch = kHcwWidth + 64U;  // padded feature pi
 __device__ __forceinline__ hcw_v8f hcw_wmma(const hcw_v16h& a, const hcw_v16h& b, const hcw_v8f& c) {
     return STRIX_HIP_WMMA_F16(a, b, c);
 }
-__device__ __forceinline__ float hcw_q8_value(const unsigned char* block, unsigned k) {
+__device__ __forceinline__ float hcw_q8_scale(const unsigned char* block) {
     const auto bits = static_cast<unsigned short>(block[0] | (block[1] << 8U));
-    return __half2float(__ushort_as_half(bits)) * static_cast<float>(static_cast<signed char>(block[2U + k]));
+    return __half2float(__ushort_as_half(bits));
+}
+__device__ __forceinline__ float hcw_q8_value(const unsigned char* block, unsigned k) {
+    return hcw_q8_scale(block) * static_cast<float>(static_cast<signed char>(block[2U + k]));
+}
+template <Q8OperandForm Form>
+__device__ __forceinline__ _Float16 hcw_pack_operand(const unsigned char* block, unsigned k, bool& bad) {
+    if constexpr (Form == Q8OperandForm::F16Product) {
+        const float value = hcw_q8_value(block, k);
+        bad |= !(__builtin_fabsf(value) <= 65504.0F);
+        return static_cast<_Float16>(value);
+    } else {
+        return hcw_operand::weight<Form>(0.0F, static_cast<signed char>(block[2U + k]));
+    }
 }
 
 // Down weights (Q8_0 [rank][width], 320 x 10240 on the fast-path geometry) -> FP16 [column block rank / 64][stage
 // width / 32][output 64][32 K values]. One thread per (output, Q8 block). Sets *overflow when an effective weight is
 // not finite in FP16.
-template <class G = HcwGeometry>
+template <class G = HcwGeometry, Q8OperandForm Form = Q8OperandForm::F16Product>
 __global__ __launch_bounds__(256) void hcw_pack_down_kernel(const unsigned char* __restrict__ down, _Float16* __restrict__ out,
     unsigned* __restrict__ overflow) {
     using H = HcwShape<G>;
@@ -88,11 +106,7 @@ __global__ __launch_bounds__(256) void hcw_pack_down_kernel(const unsigned char*
     for (unsigned q = 0; q < 4U; ++q) {
         _Float16 h[8];
 #pragma unroll
-        for (unsigned k = 0; k < 8U; ++k) {
-            const float v = hcw_q8_value(block, 8U * q + k);
-            h[k] = static_cast<_Float16>(v);
-            bad |= !(__builtin_fabsf(v) <= 65504.0F);
-        }
+        for (unsigned k = 0; k < 8U; ++k) h[k] = hcw_pack_operand<Form>(block, 8U * q + k, bad);
         uint4 word;
         __builtin_memcpy(&word, h, 16U);
         reinterpret_cast<uint4*>(dst)[q] = word;
@@ -102,7 +116,11 @@ __global__ __launch_bounds__(256) void hcw_pack_down_kernel(const unsigned char*
 
 // Up weights (Q8_0 [4 * hidden][rank], row s * hidden + f; [4 * 2560][320] on the fast-path geometry) -> FP16
 // [feature block hidden / 16][k16 rank / 16][stream 4][feature 16][16 K values].
-template <class G = HcwGeometry>
+// A 32-byte code row uses two of the eight 16-byte bank groups. Exchange the
+// chunks in every other group of four feature rows to spread the vector reads.
+__device__ __forceinline__ unsigned hcw_code_chunk_xor(unsigned feature) { return (feature / 4U) & 1U; }
+
+template <class G = HcwGeometry, Q8OperandForm Form = Q8OperandForm::F16Product>
 __global__ __launch_bounds__(256) void hcw_pack_up_kernel(const unsigned char* __restrict__ up, _Float16* __restrict__ out,
     unsigned hidden, unsigned* __restrict__ overflow) {
     using H = HcwShape<G>;
@@ -120,22 +138,19 @@ __global__ __launch_bounds__(256) void hcw_pack_up_kernel(const unsigned char* _
         for (unsigned q = 0; q < 2U; ++q) {
             _Float16 v[8];
 #pragma unroll
-            for (unsigned k = 0; k < 8U; ++k) {
-                const float x = hcw_q8_value(block, 16U * h + 8U * q + k);
-                v[k] = static_cast<_Float16>(x);
-                bad |= !(__builtin_fabsf(x) <= 65504.0F);
-            }
+            for (unsigned k = 0; k < 8U; ++k) v[k] = hcw_pack_operand<Form>(block, 16U * h + 8U * q + k, bad);
             uint4 word;
             __builtin_memcpy(&word, v, 16U);
-            reinterpret_cast<uint4*>(dst)[q] = word;
+            const unsigned slot = Form == Q8OperandForm::Bf16CodeScaleK32 ? q ^ hcw_code_chunk_xor(f) : q;
+            reinterpret_cast<uint4*>(dst)[slot] = word;
         }
     }
     if (bad) atomicOr(overflow, 1U);
 }
 
-__device__ __forceinline__ hcw_v16h hcw_lds_fragment(const _Float16* p) {
+__device__ __forceinline__ hcw_v16h hcw_lds_fragment(const _Float16* p, unsigned chunk_xor = 0U) {
     hcw_v16h v;
-    const uint4 lo = reinterpret_cast<const uint4*>(p)[0], hi = reinterpret_cast<const uint4*>(p)[1];
+    const uint4 lo = reinterpret_cast<const uint4*>(p)[chunk_xor], hi = reinterpret_cast<const uint4*>(p)[chunk_xor ^ 1U];
     __builtin_memcpy(&v, &lo, 16U);
     __builtin_memcpy(reinterpret_cast<char*>(&v) + 16, &hi, 16U);
     return v;
@@ -304,13 +319,17 @@ __global__ void rows_prepare_hyper_inverse_kernel(HyperTileRows rows, std::uint3
 // Recompute (STRIX_HCW_NORMFREE): the rows are recomputed from the BF16 input streams as the norm computes them,
 // (input * inverse) * weight in FP32, when staged (load q reads the same row's 4 BF16 values, 8 bytes); the FP16
 // operands and the injection chains see the same FP32 values.
-template <bool Half, bool Recompute = false, class G = HcwGeometry>
-__global__ __launch_bounds__(256) void hcw_projection_kernel(HyperWideRows rows, const _Float16* __restrict__ pack,
-    const float* __restrict__ inject, unsigned streams, _Float16* __restrict__ low16) {
+template <bool Half, bool Recompute, class G, Q8OperandForm Form>
+__device__ __forceinline__ void hcw_projection(const HyperWideRows& rows, const _Float16* __restrict__ pack,
+    const float* __restrict__ inject, unsigned streams, _Float16* __restrict__ low16,
+    const unsigned char* __restrict__ raw) {
     using H = HcwShape<G>;
+    constexpr bool scaled = Form == Q8OperandForm::Bf16CodeScaleK32;
+    static_assert(!scaled || (!Half && !Recompute));
     if constexpr (Half) { hcw_projection_half<G>(rows, pack, inject, streams, low16); return; } else {
     __shared__ __align__(16) _Float16 bs[2][kHcwProjCols * kHcwPitch];
     __shared__ __align__(16) _Float16 as[8][32U * kHcwPitch];
+    __shared__ __align__(16) _Float16 residual[scaled ? 8U * 32U * kHcwPitch : 1U];
     const unsigned lane = threadIdx.x % 32U, wave = threadIdx.x / 32U, cb = blockIdx.x, sub = lane % 8U, rq = lane / 8U;
     const unsigned row0 = blockIdx.y * kHcwProjRows + wave * 32U;
     const float* x = Recompute ? nullptr : wide_row(rows.normalized, rows.normalized_stride, min(row0 + rq, rows.count - 1U)) + 4U * sub;
@@ -370,11 +389,20 @@ __global__ __launch_bounds__(256) void hcw_projection_kernel(HyperWideRows rows,
         }
 #pragma unroll
         for (unsigned q = 0; q < 8U; ++q) {
-            _Float16 h[4] = {static_cast<_Float16>(xa[q].x), static_cast<_Float16>(xa[q].y), static_cast<_Float16>(xa[q].z),
-                static_cast<_Float16>(xa[q].w)};
+            const float x4[] = {xa[q].x, xa[q].y, xa[q].z, xa[q].w};
+            _Float16 h[4];
+#pragma unroll
+            for (unsigned j = 0; j < 4U; ++j) h[j] = hcw_operand::operand<Form>(x4[j]);
+            const unsigned slot = (4U * q + rq) * kHcwPitch + 4U * sub;
             uint2 word;
             __builtin_memcpy(&word, h, 8U);
-            *reinterpret_cast<uint2*>(as[wave] + (4U * q + rq) * kHcwPitch + 4U * sub) = word;
+            *reinterpret_cast<uint2*>(as[wave] + slot) = word;
+            if constexpr (scaled) {
+#pragma unroll
+                for (unsigned j = 0; j < 4U; ++j) h[j] = hcw_operand::residual(x4[j], h[j]);
+                __builtin_memcpy(&word, h, 8U);
+                *reinterpret_cast<uint2*>(residual + wave * 32U * kHcwPitch + slot) = word;
+            }
         }
         if (injecting) {
             const float4 c = *reinterpret_cast<const float4*>(w + stage * 32U);
@@ -387,7 +415,29 @@ __global__ __launch_bounds__(256) void hcw_projection_kernel(HyperWideRows rows,
             }
         }
         __syncthreads();
-        if (stage + 1U < H::stages) load(stage + 1U);
+        if constexpr (!scaled) if (stage + 1U < H::stages) load(stage + 1U);
+        if constexpr (scaled) {
+            // One K32 block contains two K16 fragments and two BF16 activation planes.
+#pragma unroll
+            for (unsigned c = 0; c < 4U; ++c) {
+                const auto col = 16U * c + lane % 16U;
+                const auto* wblock = raw + (std::uint64_t{cb * kHcwProjCols + col} * H::stages + stage) * 34U;
+                const float scale = hcw_q8_scale(wblock);
+                const auto* b = bs[buffer] + col * kHcwPitch;
+                const auto b0 = hcw_lds_fragment(b), b1 = hcw_lds_fragment(b + 16U);
+#pragma unroll
+                for (unsigned t = 0; t < 2U; ++t) {
+                    const unsigned offset = (16U * t + lane % 16U) * kHcwPitch;
+                    const auto* a = as[wave] + offset;
+                    const auto* r = residual + wave * 32U * kHcwPitch + offset;
+                    auto high = hcw_operand::dot<Form>(hcw_lds_fragment(a), b0, {});
+                    high = hcw_operand::dot<Form>(hcw_lds_fragment(a + 16U), b1, high);
+                    auto lo = hcw_operand::dot<Form>(hcw_lds_fragment(r), b0, {});
+                    lo = hcw_operand::dot<Form>(hcw_lds_fragment(r + 16U), b1, lo);
+                    acc[t][c] = hcw_operand::scale_k32(scale, high + lo, acc[t][c]);
+                }
+            }
+        } else
 #pragma unroll
         for (unsigned h = 0; h < 2U; ++h) {
             const hcw_v16h a0 = hcw_lds_fragment(as[wave] + (lane % 16U) * kHcwPitch + 16U * h);
@@ -399,6 +449,7 @@ __global__ __launch_bounds__(256) void hcw_projection_kernel(HyperWideRows rows,
                 acc[1][c] = hcw_wmma(a1, b, acc[1][c]);
             }
         }
+        if constexpr (scaled) if (stage + 1U < H::stages) load(stage + 1U);
     }
     const float divisor = static_cast<float>(streams);
 #pragma unroll
@@ -428,15 +479,28 @@ __global__ __launch_bounds__(256) void hcw_projection_kernel(HyperWideRows rows,
     }
 }
 
+template <bool Half, bool Recompute = false, class G = HcwGeometry>
+__global__ __launch_bounds__(256) void hcw_projection_kernel(HyperWideRows rows, const _Float16* __restrict__ pack,
+    const float* __restrict__ inject, unsigned streams, _Float16* __restrict__ low16) {
+    hcw_projection<Half, Recompute, G, Q8OperandForm::F16Product>(rows, pack, inject, streams, low16, nullptr);
+}
+
+template <class G>
+__global__ __launch_bounds__(256) void hcw_projection_q8_bf16_kernel(HyperWideRows rows, const _Float16* __restrict__ pack,
+    const float* __restrict__ inject, unsigned streams, _Float16* __restrict__ low16, const unsigned char* __restrict__ raw) {
+    hcw_projection<false, false, G, Q8OperandForm::Bf16CodeScaleK32>(rows, pack, inject, streams, low16, raw);
+}
+
 // Up projection + stream mix: block (256-row block, feature block of 16); the block's FP16 weights
 // (16 features x 4 streams x 320) sit in LDS; wave w computes rows 32 w .. + 31 (2 row tiles) x the 4
 // streams' tiles, reading its FP16 low fragments from global, then mixes the streams in the lane
 // (gate -> sigmoid -> normalized * gate in stream order, / streams) as the lane-chain kernels. The
 // epilogue's normalized values are loaded before the GEMM so their DRAM latency overlaps it.
-template <typename Storage, class G = HcwGeometry>
-__global__ __launch_bounds__(256) void hcw_output_kernel(HyperWideRows rows, const _Float16* __restrict__ pack,
-    const _Float16* __restrict__ low16, std::uint32_t hidden) {
+template <typename Storage, class G, Q8OperandForm Form>
+__device__ __forceinline__ void hcw_output(const HyperWideRows& rows, const _Float16* __restrict__ pack,
+    const _Float16* __restrict__ low16, std::uint32_t hidden, const unsigned char* __restrict__ raw) {
     using H = HcwShape<G>;
+    constexpr bool scaled = Form == Q8OperandForm::Bf16CodeScaleK32;
     constexpr unsigned Tile = H::out_tile;
     __shared__ __align__(16) _Float16 bt[Tile];
     const unsigned lane = threadIdx.x % 32U, wave = threadIdx.x / 32U, fb = blockIdx.y;
@@ -447,16 +511,14 @@ __global__ __launch_bounds__(256) void hcw_output_kernel(HyperWideRows rows, con
     const unsigned row0 = blockIdx.x * kHcwOutRows + wave * 32U;
     const unsigned ar0 = row0 + lane % 16U, ar1 = ar0 + 16U;
     const bool v0 = ar0 < rows.count, v1 = ar1 < rows.count;
-    const auto* l0 = reinterpret_cast<const uint4*>(low16 + static_cast<std::uint64_t>(v0 ? ar0 : 0U) * H::rank);
-    const auto* l1 = reinterpret_cast<const uint4*>(low16 + static_cast<std::uint64_t>(v1 ? ar1 : 0U) * H::rank);
-    const auto fragment = [](uint4 lo, uint4 hi) {
-        hcw_v16h v;
-        __builtin_memcpy(&v, &lo, 16U);
-        __builtin_memcpy(reinterpret_cast<char*>(&v) + 16, &hi, 16U);
-        return v;
-    };
+    const auto* l0 = scaled ? nullptr : reinterpret_cast<const uint4*>(low16 + static_cast<std::uint64_t>(v0 ? ar0 : 0U) * H::rank);
+    const auto* l1 = scaled ? nullptr : reinterpret_cast<const uint4*>(low16 + static_cast<std::uint64_t>(v1 ? ar1 : 0U) * H::rank);
     const uint4 zero = make_uint4(0U, 0U, 0U, 0U);
-    uint4 p0 = v0 ? l0[0] : zero, p1 = v0 ? l0[1] : zero, q0 = v1 ? l1[0] : zero, q1 = v1 ? l1[1] : zero;
+    uint4 p0{}, p1{}, q0{}, q1{};
+    if constexpr (!scaled) {
+        p0 = v0 ? l0[0] : zero; p1 = v0 ? l0[1] : zero;
+        q0 = v1 ? l1[0] : zero; q1 = v1 ? l1[1] : zero;
+    }
     hcw_v8f acc[2][4];
 #pragma unroll
     for (unsigned t = 0; t < 2U; ++t)
@@ -464,27 +526,69 @@ __global__ __launch_bounds__(256) void hcw_output_kernel(HyperWideRows rows, con
         for (unsigned s = 0; s < 4U; ++s) acc[t][s] = hcw_v8f{};
     const unsigned feature = fb * kHcwOutFeatures + lane % 16U;
     float nv[2][8][4];
+    if constexpr (!scaled) {
 #pragma unroll
-    for (unsigned t = 0; t < 2U; ++t)
+        for (unsigned t = 0; t < 2U; ++t)
 #pragma unroll
-        for (unsigned e = 0; e < 8U; ++e) {
-            const unsigned r = row0 + 16U * t + 2U * e + lane / 16U;
-            const auto* normalized = wide_row(rows.normalized, rows.normalized_stride, r < rows.count ? r : 0U);
+            for (unsigned e = 0; e < 8U; ++e) {
+                const unsigned r = row0 + 16U * t + 2U * e + lane / 16U;
+                const auto* normalized = wide_row(rows.normalized, rows.normalized_stride, r < rows.count ? r : 0U);
 #pragma unroll
-            for (unsigned s = 0; s < 4U; ++s) nv[t][e][s] = normalized[static_cast<std::uint64_t>(s) * hidden + feature];
-        }
+                for (unsigned s = 0; s < 4U; ++s) nv[t][e][s] = normalized[static_cast<std::uint64_t>(s) * hidden + feature];
+            }
+    }
     __syncthreads();
-    for (unsigned k = 0; k < H::k16; ++k) {
-        const hcw_v16h a0 = fragment(p0, p1), a1 = fragment(q0, q1);
-        if (k + 1U < H::k16) {
-            p0 = v0 ? l0[2U * k + 2U] : zero; p1 = v0 ? l0[2U * k + 3U] : zero;
-            q0 = v1 ? l1[2U * k + 2U] : zero; q1 = v1 ? l1[2U * k + 3U] : zero;
-        }
+    if constexpr (scaled) {
+        for (unsigned j = 0; j < H::rank_blocks; ++j) {
 #pragma unroll
-        for (unsigned s = 0; s < 4U; ++s) {
-            const hcw_v16h b = hcw_lds_fragment(bt + ((k * 4U + s) * kHcwOutFeatures + lane % 16U) * 16U);
-            acc[0][s] = hcw_wmma(a0, b, acc[0][s]);
-            acc[1][s] = hcw_wmma(a1, b, acc[1][s]);
+            for (unsigned t = 0; t < 2U; ++t) {
+                const auto r = t ? ar1 : ar0;
+                const auto* low = wide_row(rows.normalized, rows.normalized_stride, r < rows.count ? r : 0U) +
+                    H::width + j * 32U;
+                hcw_v16h a0, a1, r0, r1;
+#pragma unroll
+                for (unsigned k = 0; k < 16U; ++k) {
+                    const float x0 = r < rows.count ? low[k] : 0.0F;
+                    const float x1 = r < rows.count ? low[k + 16U] : 0.0F;
+                    const auto high0 = hcw_operand::operand<Form>(x0), high1 = hcw_operand::operand<Form>(x1);
+                    a0[k] = high0; r0[k] = hcw_operand::residual(x0, high0);
+                    a1[k] = high1; r1[k] = hcw_operand::residual(x1, high1);
+                }
+#pragma unroll
+                for (unsigned s = 0; s < 4U; ++s) {
+                    const auto c = s * hidden + feature;
+                    const float scale = hcw_q8_scale(raw + (std::uint64_t{c} * H::rank_blocks + j) * 34U);
+                    const auto* b = bt + ((2U * j * 4U + s) * kHcwOutFeatures + lane % 16U) * 16U;
+                    const unsigned chunk_xor = hcw_code_chunk_xor(feature);
+                    const auto b0 = hcw_lds_fragment(b, chunk_xor);
+                    const auto b1 = hcw_lds_fragment(b + 4U * kHcwOutFeatures * 16U, chunk_xor);
+                    auto high = hcw_operand::dot<Form>(a0, b0, {});
+                    high = hcw_operand::dot<Form>(a1, b1, high);
+                    auto lo = hcw_operand::dot<Form>(r0, b0, {});
+                    lo = hcw_operand::dot<Form>(r1, b1, lo);
+                    acc[t][s] = hcw_operand::scale_k32(scale, high + lo, acc[t][s]);
+                }
+            }
+        }
+    } else {
+        const auto fragment = [](uint4 lo, uint4 hi) {
+            hcw_v16h v;
+            __builtin_memcpy(&v, &lo, 16U);
+            __builtin_memcpy(reinterpret_cast<char*>(&v) + 16, &hi, 16U);
+            return v;
+        };
+        for (unsigned k = 0; k < H::k16; ++k) {
+            const hcw_v16h a0 = fragment(p0, p1), a1 = fragment(q0, q1);
+            if (k + 1U < H::k16) {
+                p0 = v0 ? l0[2U * k + 2U] : zero; p1 = v0 ? l0[2U * k + 3U] : zero;
+                q0 = v1 ? l1[2U * k + 2U] : zero; q1 = v1 ? l1[2U * k + 3U] : zero;
+            }
+#pragma unroll
+            for (unsigned s = 0; s < 4U; ++s) {
+                const hcw_v16h b = hcw_lds_fragment(bt + ((k * 4U + s) * kHcwOutFeatures + lane % 16U) * 16U);
+                acc[0][s] = hcw_wmma(a0, b, acc[0][s]);
+                acc[1][s] = hcw_wmma(a1, b, acc[1][s]);
+            }
         }
     }
 #pragma unroll
@@ -495,9 +599,25 @@ __global__ __launch_bounds__(256) void hcw_output_kernel(HyperWideRows rows, con
             if (r >= rows.count) continue;
             float mixed = 0.0F;
 #pragma unroll
-            for (unsigned s = 0; s < 4U; ++s) mixed += nv[t][e][s] * sigmoid(acc[t][s][e]);
+            for (unsigned s = 0; s < 4U; ++s) {
+                const float val = scaled ?
+                    wide_row(rows.normalized, rows.normalized_stride, r)[static_cast<std::uint64_t>(s) * hidden + feature] : nv[t][e][s];
+                mixed += val * sigmoid(acc[t][s][e]);
+            }
             store_activation(&wide_row(static_cast<Storage*>(rows.output), rows.output_stride, r)[feature], mixed / 4.0F);
         }
+}
+
+template <typename Storage, class G = HcwGeometry>
+__global__ __launch_bounds__(256) void hcw_output_kernel(HyperWideRows rows, const _Float16* __restrict__ pack,
+    const _Float16* __restrict__ low16, std::uint32_t hidden) {
+    hcw_output<Storage, G, Q8OperandForm::F16Product>(rows, pack, low16, hidden, nullptr);
+}
+
+template <typename Storage, class G>
+__global__ __launch_bounds__(256) void hcw_output_q8_bf16_kernel(HyperWideRows rows, const _Float16* __restrict__ pack,
+    std::uint32_t hidden, const unsigned char* __restrict__ raw) {
+    hcw_output<Storage, G, Q8OperandForm::Bf16CodeScaleK32>(rows, pack, nullptr, hidden, raw);
 }
 
 HipPrefillPoolOwner& hc_prefill_pool_owner(){static HipPrefillPoolOwner owner;return owner;}

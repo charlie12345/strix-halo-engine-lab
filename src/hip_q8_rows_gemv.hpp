@@ -46,6 +46,7 @@
 #include "strix/projection_role_policy.hpp"
 #include "core/gemv_rows.hpp"
 #include "core/lowprec_hip/q8_a8_geometry.hpp"
+#include "core/lowprec_hip/q8_wmma_operand.hpp"
 
 #include <algorithm>
 #include <atomic>

@@ -19,6 +19,9 @@ struct HipPleLauncherConfig {
         ModelContract::qwen38_flash_next();
     HipActivationStorage activation =
         HipActivationStorage::bf16;
+    // Storage of the HC streams the PLE step reads and updates when it differs from `activation`
+    // (HipResidualPrecision::streams). Unset = `activation`.
+    std::optional<HipActivationStorage> stream_activation;
     // Default keeps the existing synchronous copy and creates no upload pool.
     // Opt-in bundles require this fixed additional pinned-host admission budget.
     static constexpr std::uint64_t owned_event_upload_maximum_bytes =

@@ -9,6 +9,10 @@ namespace strix {
 struct ExecutionBufferRequest {
     std::uint32_t logical_rows = 1;
     std::uint32_t activation_element_bytes = 2;
+    // HipResidualPrecision: element bytes of the HC streams (0 = activation_element_bytes) and the FP32 router-input
+    // slot (hidden slot 3; every hidden slot is then sized for FP32 elements).
+    std::uint32_t stream_element_bytes = 0;
+    bool fp32_router_input = false;
     std::uint32_t control_element_bytes = 4;
     std::uint32_t index_element_bytes = 4;
     std::uint32_t logit_element_bytes = 4;

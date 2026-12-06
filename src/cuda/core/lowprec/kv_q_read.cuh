@@ -2,6 +2,7 @@
 
 #include "warp_gemm.cuh"
 #include "../../arch/native_nvfp4.hpp"
+#include "strix/attn/head_shapes.hpp"
 #include "strix/lowprec/kv_q.hpp"
 #include "strix/lowprec/resolver.hpp"
 
@@ -257,7 +258,7 @@ public:
                                                ReadShape shape, bool split_keys, ReadProgram& result) {
         result = {};
         if (shape.lanes == 0U || shape.query_rows == 0U || shape.query_heads == 0U || shape.kv_heads == 0U ||
-            shape.query_heads % shape.kv_heads != 0U || (shape.head_dim != 128U && shape.head_dim != 256U) ||
+            shape.query_heads % shape.kv_heads != 0U || !::strix::attn::head_shapes::packed_reader_admits_head_dim(shape.head_dim) ||
             shape.value_dim != shape.head_dim || shape.query_rows > UINT32_MAX - 63U ||
             shape.key_rows > UINT32_MAX - 63U) return cudaErrorInvalidValue;
         const unsigned max_units = shape.key_rows <= 1U ? shape.key_rows :

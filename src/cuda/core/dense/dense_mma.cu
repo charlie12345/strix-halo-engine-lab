@@ -5,6 +5,8 @@
 // ascending warp order. q8_0: int8 values are exact in bf16; each 32-block partial starts from zero and is folded into the
 // running sum as tot = tot + fl(d * part), blocks ascending per warp. Thread-level k permutation: thread q of a quad owns 8
 // consecutive k of the 32-block (same permutation for A and B, so the sum is unchanged).
+#include <algorithm>
+#include <atomic>
 #include "strix/device/decode_geometry.hpp"
 #include "dense_mma.hpp"
 #include "rows_bf16_narrow.cuh"
@@ -177,10 +179,13 @@ __device__ __forceinline__ void wload_sp4(WLoad<WeightFormat::bf16>& load, const
     }
 }
 
-template <WeightFormat F, int NT, int TERMS, int U, bool SplitOutputs = false, bool Sp4 = false>
+// OT output tiles (16 outputs each, at o0 + 16 * ot) share every split activation fragment, so the CTA reads and splits
+// the activation once for OT tiles. Accumulator tot[ot * NT + nt] sees the same (block, nt, step, term) sequence as OT = 1.
+template <WeightFormat F, int NT, int TERMS, int U, bool SplitOutputs = false, bool Sp4 = false, int OT = 1>
 __device__ __forceinline__ void mma_dot(const void* base, std::uint32_t in, std::uint32_t o0, const float* x, std::uint32_t rows, int warp,
-                                        int g, int qd, float (&tot)[NT][4], uint4* stg, int lane, bool upper = false,
+                                        int g, int qd, float (&tot)[OT * NT][4], uint4* stg, int lane, bool upper = false,
                                         int exponent = 0, unsigned outputs = 0U) {
+    static_assert(OT == 1 || (F == WeightFormat::bf16 && !SplitOutputs && !Sp4));
     const std::uint32_t nkb = in >> 5;
     const bool staged = F == WeightFormat::q8_0 && (in & 255) == 0;  // rows 16 B aligned: stage 16 rows x 8 blocks (272 B each) through smem
     for (std::uint32_t kb0 = warp * U; kb0 < nkb; kb0 += 8 * U) {
@@ -202,22 +207,24 @@ __device__ __forceinline__ void mma_dot(const void* base, std::uint32_t in, std:
                 sbase = reinterpret_cast<const unsigned char*>(stg);
             }
         }
-        WLoad<F> l[U];
+        WLoad<F> l[OT][U];
 #pragma unroll
         for (int u = 0; u < U; ++u) {
             const std::uint32_t kb = kb0 + u;
             if (kb < nkb) {
                 if constexpr (Sp4) {
-                    wload_sp4(l[u], base, in, outputs, o0, g, qd, kb, exponent);
+                    wload_sp4(l[0][u], base, in, outputs, o0, g, qd, kb, exponent);
                 } else if constexpr (SplitOutputs) {
                     static_assert(F == WeightFormat::bf16);
                     const auto* p = reinterpret_cast<const uint4*>(
                         static_cast<const std::uint16_t*>(base) + static_cast<std::size_t>(o0 + g) * in) + kb * 4 + qd;
                     const uint4 weights = __ldg(p);
-                    l[u].u[0] = upper ? uint4{} : weights;
-                    l[u].u[1] = upper ? weights : uint4{};
+                    l[0][u].u[0] = upper ? uint4{} : weights;
+                    l[0][u].u[1] = upper ? weights : uint4{};
                 } else {
-                    wload<F>(l[u], base, in, o0, g, qd, kb, sbase, u);
+#pragma unroll
+                    for (int ot = 0; ot < OT; ++ot)
+                        wload<F>(l[ot][u], base, in, o0 + ot * core::rows::kTileOut, g, qd, kb, sbase, u);
                 }
             }
         }
@@ -225,27 +232,33 @@ __device__ __forceinline__ void mma_dot(const void* base, std::uint32_t in, std:
         for (int u = 0; u < U; ++u) {
             const std::uint32_t kb = kb0 + u;
             if (kb >= nkb) break;
-            std::uint32_t aw[2][4];
-            a_words<F>(l[u], 0, aw[0]);
-            a_words<F>(l[u], 1, aw[1]);
+            std::uint32_t aw[OT][2][4];
+#pragma unroll
+            for (int ot = 0; ot < OT; ++ot) {
+                a_words<F>(l[ot][u], 0, aw[ot][0]);
+                a_words<F>(l[ot][u], 1, aw[ot][1]);
+            }
 #pragma unroll
             for (int nt = 0; nt < NT; ++nt) {
                 std::uint32_t t[3][4];
                 const std::uint32_t r = nt * 8 + g;
                 split8<TERMS>(x + static_cast<std::size_t>(r) * in + kb * 32 + 8 * qd, r < rows, t);
                 float part[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                float* c = (F == WeightFormat::bf16) ? tot[nt] : part;
 #pragma unroll
-                for (int s = 0; s < 2; ++s) {
-                    const std::uint32_t a[4] = {aw[0][2 * s], aw[1][2 * s], aw[0][2 * s + 1], aw[1][2 * s + 1]};
+                for (int ot = 0; ot < OT; ++ot) {
+                    float* c = (F == WeightFormat::bf16) ? tot[ot * NT + nt] : part;
 #pragma unroll
-                    for (int tt = TERMS - 1; tt >= 0; --tt) mma16816(c, a, t[tt][2 * s], t[tt][2 * s + 1]);
+                    for (int s = 0; s < 2; ++s) {
+                        const std::uint32_t a[4] = {aw[ot][0][2 * s], aw[ot][1][2 * s], aw[ot][0][2 * s + 1], aw[ot][1][2 * s + 1]};
+#pragma unroll
+                        for (int tt = TERMS - 1; tt >= 0; --tt) mma16816(c, a, t[tt][2 * s], t[tt][2 * s + 1]);
+                    }
                 }
                 if constexpr (F != WeightFormat::bf16) {
-                    tot[nt][0] = __fadd_rn(tot[nt][0], __fmul_rn(l[u].d[0], part[0]));
-                    tot[nt][1] = __fadd_rn(tot[nt][1], __fmul_rn(l[u].d[0], part[1]));
-                    tot[nt][2] = __fadd_rn(tot[nt][2], __fmul_rn(l[u].d[1], part[2]));
-                    tot[nt][3] = __fadd_rn(tot[nt][3], __fmul_rn(l[u].d[1], part[3]));
+                    tot[nt][0] = __fadd_rn(tot[nt][0], __fmul_rn(l[0][u].d[0], part[0]));
+                    tot[nt][1] = __fadd_rn(tot[nt][1], __fmul_rn(l[0][u].d[0], part[1]));
+                    tot[nt][2] = __fadd_rn(tot[nt][2], __fmul_rn(l[0][u].d[1], part[2]));
+                    tot[nt][3] = __fadd_rn(tot[nt][3], __fmul_rn(l[0][u].d[1], part[3]));
                 }
             }
         }
@@ -259,24 +272,32 @@ __device__ __forceinline__ int warp_id_of(int t) { return t >> 5; }
 // The staging area is reused for reduction. Element e = nt * 128 + o * 8 + c,
 // where o is the output within the tile and c is the activation row within nt.
 #define STRIX_MMA_TILE_BODY_WEIGHT(Sp4, Exponent) \
-    float a0[NT][4], a1[NT][4]; \
+    static_assert(OT == 1 || !FUSED); \
+    float a0[OT * NT][4], a1[NT][4]; \
 _Pragma("unroll") \
     for (int nt = 0; nt < NT; ++nt) \
 _Pragma("unroll") \
-        for (int i = 0; i < 4; ++i) a0[nt][i] = a1[nt][i] = 0.0f; \
+        for (int i = 0; i < 4; ++i) a1[nt][i] = 0.0f; \
+_Pragma("unroll") \
+    for (int j = 0; j < OT * NT; ++j) \
+_Pragma("unroll") \
+        for (int i = 0; i < 4; ++i) a0[j][i] = 0.0f; \
     if constexpr (kPrefetchMmaWeights) { \
-        prefetch_tile<F>(wsel, in, o0); \
+_Pragma("unroll") \
+        for (int ot = 0; ot < OT; ++ot) prefetch_tile<F>(wsel, in, o0 + ot * core::rows::kTileOut); \
         if constexpr (FUSED) prefetch_tile<F>(w1, in, o0); \
     } \
     pdl_wait(); \
-    mma_dot<F, NT, TERMS, U, false, Sp4>(wsel, in, o0, x, rows, warp, g, qd, a0, stg, lane, false, Exponent, out); \
+    mma_dot<F, NT, TERMS, U, false, Sp4, OT>(wsel, in, o0, x, rows, warp, g, qd, a0, stg, lane, false, Exponent, out); \
     if constexpr (FUSED) { __syncwarp(); mma_dot<F, NT, TERMS, U>(w1, in, o0, x, rows, warp, g, qd, a1, stg, lane); } \
+_Pragma("unroll") \
+    for (int ot = 0; ot < OT; ++ot) { \
     __syncthreads(); \
 _Pragma("unroll") \
     for (int nt = 0; nt < NT; ++nt) { \
         const int e0 = nt * 128 + g * 8 + 2 * qd, e2 = nt * 128 + (g + 8) * 8 + 2 * qd; \
-        red[0][warp][e0] = a0[nt][0]; red[0][warp][e0 + 1] = a0[nt][1]; \
-        red[0][warp][e2] = a0[nt][2]; red[0][warp][e2 + 1] = a0[nt][3]; \
+        red[0][warp][e0] = a0[ot * NT + nt][0]; red[0][warp][e0 + 1] = a0[ot * NT + nt][1]; \
+        red[0][warp][e2] = a0[ot * NT + nt][2]; red[0][warp][e2 + 1] = a0[ot * NT + nt][3]; \
         if constexpr (FUSED) { \
             red[1][warp][e0] = a1[nt][0]; red[1][warp][e0 + 1] = a1[nt][1]; \
             red[1][warp][e2] = a1[nt][2]; red[1][warp][e2 + 1] = a1[nt][3]; \
@@ -291,18 +312,19 @@ _Pragma("unroll") \
             s = __fadd_rn(s, red[0][w][e]); \
             if constexpr (FUSED) u = __fadd_rn(u, red[1][w][e]); \
         } \
-        const std::uint32_t r = (e >> 7) * 8 + (e & 7), o = o0 + ((e & 127) >> 3); \
+        const std::uint32_t r = (e >> 7) * 8 + (e & 7), o = o0 + ot * core::rows::kTileOut + ((e & 127) >> 3); \
         if (r >= rows || (Sp4 && o >= out)) continue; \
         const std::size_t idx = static_cast<std::size_t>(r) * out + o; \
         float v = s; \
         if constexpr (FUSED) v = __fmul_rn(cc_silu(s), u); \
         else if (resid != nullptr) v = __fadd_rn(resid[idx], s); \
         y[idx] = RoundBf16 ? attn::group_indexer::bf16_round(v) : v; \
+    } \
     }
 
 #define STRIX_MMA_TILE_BODY STRIX_MMA_TILE_BODY_WEIGHT(false, 0)
 
-template <WeightFormat F, int NT, int TERMS, bool FUSED, bool RoundBf16 = false>
+template <WeightFormat F, int NT, int TERMS, bool FUSED, bool RoundBf16 = false, int OT = 1>
 __global__ void __launch_bounds__(256) mma_kernel(MmaArgs ma, const void* w1, const float* x, const float* resid,
                                                   std::uint32_t in, std::uint32_t rows) {
 #include "rows_mma_body.inc"
@@ -312,7 +334,7 @@ template <int NT>
 __global__ void __launch_bounds__(256) sp4t_mma1_kernel(Sp4MmaArgs args, const float* x, unsigned in, unsigned rows) {
     const auto& ma = args.mma;
     constexpr auto F = WeightFormat::bf16;
-    constexpr int TERMS = 1;
+    constexpr int TERMS = 1, OT = 1;
     constexpr bool FUSED = false, RoundBf16 = false;
     constexpr const void* w1 = nullptr;
     constexpr const float* resid = nullptr;
@@ -330,7 +352,7 @@ __global__ void __launch_bounds__(256) mma_step_kernel(MmaArgs ma, const float* 
     for (unsigned j = 0; j < kMmaMaxMulti; ++j)
         if (ma.y[j]) ma.y[j] += std::size_t{row} * ma.out[j];
     constexpr auto F = WeightFormat::bf16;
-    constexpr int NT = 1, TERMS = 3;
+    constexpr int NT = 1, TERMS = 3, OT = 1;
     constexpr bool FUSED = false;
     constexpr unsigned rows = 1;
     constexpr const void* w1 = nullptr;
@@ -341,7 +363,7 @@ __global__ void __launch_bounds__(256) mma_step_kernel(MmaArgs ma, const float* 
 template <WeightFormat F, int NT, bool Striped = false>
 __global__ void __launch_bounds__(256) mma_kernel(const __grid_constant__ MmaGroupArgs args, std::uint32_t rows) {
     constexpr int U = F == WeightFormat::bf16 ? 4 : 8;
-    constexpr int TERMS = 3;
+    constexpr int TERMS = 3, OT = 1;
     constexpr bool FUSED = false;
     constexpr const void* w1 = nullptr;
     constexpr std::size_t kRed = 8 * NT * 128 * sizeof(float), kStg = F == WeightFormat::q8_0 ? 8 * 272 * 16 : 0;
@@ -472,8 +494,49 @@ cudaError_t launch_bf16_k_chains(const MmaGroupArgs& args, unsigned row_count, u
     return launch_pdl_smem_if(Single, bf16_k_fold<Single>, dim3(folds), dim3(128U), 0, stream, args, scratch, row_count);
 }
 
+// The wide rows tile (NT = 8, 64 rows) reads eight FP32 activation bytes per BF16 weight byte, once per 16-output tile.
+// Two tiles per CTA read and split the activation once for both, when every projection holds an even tile count (a CTA
+// never spans two projections). Bits are unchanged: each output keeps its warp, block and term order. Fewer row groups
+// keep one tile: their activation share is smaller and the second accumulator set would cut their resident CTAs.
+// The pair kernel holds 1 CTA per SM against 2 for the single tile kernel and halves the grid. A grid that is already
+// resident in one wave (every projection group of the attention prologue and the dense inputs) would lose half its SMs
+// and run twice the serial work per CTA, so pairs apply only when the single tile grid exceeds one resident wave.
+// Cached per device for each single tile instantiation (its own static).
+template <WeightFormat F, int NT, int TERMS, bool FUSED, bool RoundBf16>
+std::uint32_t resident_ctas() {
+    constexpr int kDevices = 16;
+    static std::atomic<std::uint32_t> cache[kDevices];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kDevices) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+    std::uint32_t v = cache[dev].load(std::memory_order_relaxed);
+    if (v != 0) return v;
+    int sms = 0, per_sm = 0;
+    if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, mma_kernel<F, NT, TERMS, FUSED, RoundBf16>, 256, 0) !=
+            cudaSuccess || sms <= 0 || per_sm <= 0) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+    v = static_cast<std::uint32_t>(sms) * static_cast<std::uint32_t>(per_sm);
+    cache[dev].store(v, std::memory_order_relaxed);
+    return v;
+}
+
 template <WeightFormat F, int NT, int TERMS, bool FUSED, bool RoundBf16 = false>
 cudaError_t go(const MmaCall& c, const MmaArgs& ma, std::uint32_t tiles, cudaStream_t s) {
+    if constexpr (F == WeightFormat::bf16 && !FUSED && NT == 8) {
+        constexpr std::uint32_t kPair = 2;
+        const std::uint32_t wave = resident_ctas<F, NT, TERMS, FUSED, RoundBf16>();
+        if (wave != 0 && tiles > wave &&
+            std::all_of(ma.tile_end, ma.tile_end + kMmaMaxMulti, [](std::uint32_t end) { return end % kPair == 0; })) {
+            const device::LaunchGeometry geometry = device::decode_geometry::dense_mma(tiles / kPair);
+            return launch_pdl(mma_kernel<F, NT, TERMS, FUSED, RoundBf16, kPair>, geometry.grid<dim3>(), geometry.block<dim3>(), s,
+                              ma, c.w1, c.x, c.residual, c.in, c.rows);
+        }
+    }
     const device::LaunchGeometry geometry = device::decode_geometry::dense_mma(tiles);
     return launch_pdl(mma_kernel<F, NT, TERMS, FUSED, RoundBf16>, geometry.grid<dim3>(), geometry.block<dim3>(), s, ma, c.w1, c.x, c.residual, c.in, c.rows);
 }
@@ -719,13 +782,29 @@ cudaError_t dense_bf16_mma3_step(const float* input, unsigned in,
 cudaError_t controller_block_down(const core::controller_block::Args& args, cudaStream_t stream) {
     if (!controller_block_admits(args)) return cudaErrorInvalidValue;
     const auto geometry = controller_down_geometry(args.rows);
-    return launch_pdl(controller_down_kernel, geometry.grid<dim3>(), geometry.block<dim3>(), stream, args);
+    return launch_pdl(controller_down_kernel<OneController>, geometry.grid<dim3>(), geometry.block<dim3>(), stream,
+                      OneController{args});
 }
 
 cudaError_t controller_block_gate(const core::controller_block::Args& args, cudaStream_t stream) {
     if (!controller_block_admits(args)) return cudaErrorInvalidValue;
     const auto geometry = controller_gate_geometry(args.width, args.rows);
-    return launch_pdl(controller_gate_kernel, geometry.grid<dim3>(), geometry.block<dim3>(), stream, args);
+    return launch_pdl(controller_gate_kernel<OneController>, geometry.grid<dim3>(), geometry.block<dim3>(), stream,
+                      OneController{args});
+}
+
+cudaError_t controller_block_down(const core::controller_block::Streams& site, cudaStream_t stream) {
+    if (!controller_block_site_admits(site)) return cudaErrorInvalidValue;
+    const auto geometry = controller_down_geometry(site.args[0].rows, site.count);
+    return launch_pdl(controller_down_kernel<SiteControllers>, geometry.grid<dim3>(), geometry.block<dim3>(), stream,
+                      SiteControllers{site});
+}
+
+cudaError_t controller_block_gate(const core::controller_block::Streams& site, cudaStream_t stream) {
+    if (!controller_block_site_admits(site)) return cudaErrorInvalidValue;
+    const auto geometry = controller_gate_geometry(site.args[0].width, site.args[0].rows, site.count);
+    return launch_pdl(controller_gate_kernel<SiteControllers>, geometry.grid<dim3>(), geometry.block<dim3>(), stream,
+                      SiteControllers{site});
 }
 
 }  // namespace strix::cuda_core

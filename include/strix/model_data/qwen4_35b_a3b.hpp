@@ -127,6 +127,10 @@ namespace native_resolution {
 inline constexpr std::string_view hip[] = {"implicit", "exact"};
 } // namespace native_resolution
 namespace turbo {
+namespace hip {
+inline constexpr std::string_view model_file = "qwen4fix4-g5.gguf";
+inline constexpr std::string_view model_pack = "qwen4-udplus-g5-q5ple-v1";
+} // namespace hip
 inline constexpr std::string_view levers = "fast";
 } // namespace turbo
 } // namespace presets

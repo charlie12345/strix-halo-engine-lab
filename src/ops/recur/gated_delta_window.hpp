@@ -19,7 +19,8 @@
 // plain IEEE adds hidden from contraction (`add`).
 //
 // Binder B (engine hooks): B::Codec (Slot, encode, decode, round), B::Load (Kind, load), B::Gate (gate prologue policy),
-// B::Control (pending_rows, pending_slot), B::max_rows (saved slot rows, segment table size), B::taps (conv taps).
+// B::Control (pending_rows, pending_slot), B::max_rows (saved slot rows, segment table size), B::taps (conv taps);
+// the tiled recurrence also takes B::key_head_dim (state tile rows, from the engine's descriptor head-dim trait).
 // Shapes: head_dim 128 per wave (4 keys per lane), Columns value columns per wave (8 default; 4/2 or scatter variants).
 #include <hip/hip_runtime.h>
 
@@ -27,6 +28,7 @@
 #include "core/short_convolution_ring.hpp"
 #include "ops/recur/gated_delta_policy.hpp"
 #include "ops/recur/gated_delta_prologue.hpp"
+#include "strix/gdn_prefill_activations.hpp"
 #include "strix/gdn_recurrent_storage.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip_wave32_dpp.hpp"
@@ -427,8 +429,9 @@ __global__ __launch_bounds__(32U * (kTiledColumns / Columns))
 void recurrent_tiled_kernel(RowSet<Rows> rows, float* state, SavedRows saved,
     const typename B::Control* control, std::uint32_t key_heads, std::uint32_t head_dim) {
     constexpr std::uint32_t max_rows = B::max_rows;
-    constexpr std::uint32_t threads = 32U * (kTiledColumns / Columns);
-    __shared__ float tile[128][kTiledColumns + 1U];
+    constexpr std::uint32_t threads = 32U * (kTiledColumns / Columns), keys = B::key_head_dim;
+    static_assert(keys == 4U * 32U, "tiled recurrence: 4 keys per lane x 32 lanes per state tile");
+    __shared__ float tile[keys][kTiledColumns + 1U];
     const auto lane = static_cast<std::uint32_t>(threadIdx.x) & 31U, wave = static_cast<std::uint32_t>(threadIdx.x) / 32U;
     const auto blocks = head_dim / kTiledColumns;
     const auto value_head = static_cast<std::uint32_t>(blockIdx.x) / blocks;
@@ -463,7 +466,7 @@ void recurrent_tiled_kernel(RowSet<Rows> rows, float* state, SavedRows saved,
     }
     // Coalesced slice read: key k, 16-byte chunk c of the 32 columns (key-value storage: row k is contiguous).
     float* const slice = state + static_cast<std::uint64_t>(value_head) * head_dim * head_dim + block_base;
-    for (std::uint32_t i = threadIdx.x; i < 128U * (kTiledColumns / 4U); i += threads) {
+    for (std::uint32_t i = threadIdx.x; i < keys * (kTiledColumns / 4U); i += threads) {
         const auto key = i / (kTiledColumns / 4U), chunk = i % (kTiledColumns / 4U);
         const float4 v = *reinterpret_cast<const float4*>(slice + static_cast<std::uint64_t>(key) * head_dim + chunk * 4U);
         tile[key][chunk * 4U] = v.x; tile[key][chunk * 4U + 1U] = v.y; tile[key][chunk * 4U + 2U] = v.z; tile[key][chunk * 4U + 3U] = v.w;
@@ -488,7 +491,7 @@ void recurrent_tiled_kernel(RowSet<Rows> rows, float* state, SavedRows saved,
 #pragma unroll
             for (std::uint32_t column = 0; column < Columns; ++column) tile[part * 32U + lane][local + column] = retained[part][column];
         __syncthreads();
-        for (std::uint32_t i = threadIdx.x; i < 128U * (kTiledColumns / 4U); i += threads) {
+        for (std::uint32_t i = threadIdx.x; i < keys * (kTiledColumns / 4U); i += threads) {
             const auto key = i / (kTiledColumns / 4U), chunk = i % (kTiledColumns / 4U);
             *reinterpret_cast<float4*>(slice + static_cast<std::uint64_t>(key) * head_dim + chunk * 4U) =
                 float4{tile[key][chunk * 4U], tile[key][chunk * 4U + 1U], tile[key][chunk * 4U + 2U], tile[key][chunk * 4U + 3U]};
@@ -591,9 +594,7 @@ void norm_kernel(RowSet<Rows> rows, const void* norm_weights, typename B::Load::
 // Prefill form: T consecutive known rows of one layer, committed in order with no deferral. Row r's workspace is
 // base + r * stride. Same per-row expressions and trees as the window kernels with an empty pending set; the conv
 // history and the recurrent state are written once, after the last row.
-struct StridedRows {
-    float* qkv; float* z; float* beta; float* gate; float* core; std::uint64_t stride;
-};
+using StridedRows = gdn_prefill::StridedRows;
 template <class B>
 __global__ __launch_bounds__(kWindowThreads)
 void prefill_prepare_kernel(StridedRows rows, std::uint32_t count, typename B::Codec::Slot* conv_state,
@@ -622,7 +623,8 @@ void prefill_prepare_kernel(StridedRows rows, std::uint32_t count, typename B::C
     const bool is_qk = block < key_heads * 2U, is_key = is_qk && block >= key_heads;
     for (std::uint32_t row = 0; row < count; ++row) {
         float* qkv = rows.qkv + row * rows.stride;
-        ::strix::core::causal_conv::ring_advance_input<Codec>(window, qkv[channel]);
+        const float input = rows.compact.qkv ? gdn_prefill::bf16::bf16_to_float(rows.compact.qkv_row(row)[channel]) : qkv[channel];
+        ::strix::core::causal_conv::ring_advance_input<Codec>(window, input);
         const float sum = ::strix::core::causal_conv::ring_tap_sum<Codec, Load>(
             window, conv_weights, conv_kind, static_cast<std::uint64_t>(channel) * taps);
         float value = ::strix::core::causal_conv::SiluRound<Codec>::apply(sum);
@@ -631,7 +633,7 @@ void prefill_prepare_kernel(StridedRows rows, std::uint32_t count, typename B::C
             const float q_scale = is_key ? 1.0F : rsqrtf(static_cast<float>(head_dim));
             value = value * inverse * q_scale;
         }
-        qkv[channel] = value;
+        rows.store_conv(row, channel, value, is_qk);
     }
 #pragma unroll
     for (std::uint32_t index = 0; index < taps; ++index) history[index] = window[index];
@@ -656,7 +658,7 @@ void prefill_recurrent_kernel(StridedRows rows, std::uint32_t count, float* stat
         }
 #pragma unroll
         for (std::uint32_t column = 0; column < kWindowColumns; ++column)
-            in.value[column] = qkv[key_width * 2U + value_offset + column];
+            in.value[column] = rows.value(row, key_width * 2U + value_offset + column);
         in.beta = rows.beta[row * rows.stride + value_head]; in.gate = rows.gate[row * rows.stride + value_head];
         return in;
     };
@@ -689,7 +691,7 @@ void prefill_norm_kernel(StridedRows rows, const void* norm_weights, typename B:
     float* core = rows.core + row * rows.stride;
     const float value = core[index];
     const float inv = rsqrtf(sum128(scratch, lane, value * value) / static_cast<float>(head_dim) + epsilon);
-    const float gate_value = 1.0F / (1.0F + expf(-rows.z[row * rows.stride + index]));
+    const float gate_value = 1.0F / (1.0F + expf(-rows.gate_z(row, index)));
     core[index] = value * inv * B::Load::load(norm_weights, norm_kind, lane) * gate_value;
 }
 

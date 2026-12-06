@@ -1739,6 +1739,27 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
     const auto resident = parse_cli("fast", "cuda", {"1", "--generate", "2", "--no-step-graph"});
     require(!cuda_route(resident).program && mini::mini_experts_nvfp4(resident.tier),
             "CUDA resident replay must keep the explicit narrow image");
+    set_expert_env(nullptr);
+    namespace lp = strix::lowprec;
+    for (const char* backend : {"hip", "cuda"}) {
+        selection.arguments[3] = backend;
+        for (const char* tier : {"exact", "turbo"}) {
+            selection.arguments.back() = tier;
+            for (const auto mode : {lp::HipGroupedFp16::off, lp::HipGroupedFp16::preweighted,
+                                    lp::HipGroupedFp16::postweighted}) {
+                set_env(lp::kHipGroupedFp16Lever.env.data(), lp::hip_grouped_fp16_value(mode).data());
+                auto cli = parse_cli(tier, backend);
+                std::ostringstream fp16_receipt;
+                const auto request = lp::request_hip_grouped_fp16(cli.tier, backend, fp16_receipt);
+                const auto expected = std::string_view(tier) == "turbo" && std::string_view(backend) == "hip"
+                    ? mode : lp::HipGroupedFp16::off;
+                loaded.reset();
+                require(factory->create(selection) && loaded && loaded->hip_moe_fp16 == request && request == expected,
+                        "CLI and server admit the same FP16 MoE policy");
+            }
+        }
+    }
+    set_env(lp::kHipGroupedFp16Lever.env.data(), nullptr);
     std::cout << "inkling2-mini-profile-parity: ok\n";
 }
 

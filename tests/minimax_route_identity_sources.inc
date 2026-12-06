@@ -11,7 +11,7 @@
 // src/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
-{"CMakeLists.txt", 0xc1f26b4f14d382adULL},
+{"CMakeLists.txt", 0xf413b7ac2f0f69bfULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0x84243257b0c8a14dULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -270,7 +270,7 @@
 {"src/moe_core/decode_schedule.hpp", 0x78763af93d4930e6ULL},
 {"src/moe_core/dense_a8_small.inc", 0x9c732ac085d664faULL},
 {"src/moe_core/dense_a8_small_layout.hpp", 0x61bf1cc95aac0b4aULL},
-{"src/moe_core/device_grouped_plan.hpp", 0x0e9106f7b47af967ULL},
+{"src/moe_core/device_grouped_plan.hpp", 0x7f511e09041b18f5ULL},
 {"src/moe_core/device_plan.hpp", 0xf662a04ea8c0aaa3ULL},
 {"src/moe_core/device_plan_index.hpp", 0xd7eeb9ff8344098cULL},
 {"src/moe_core/exl3_lane_window.hpp", 0x885875a408b04391ULL},
@@ -286,7 +286,7 @@
 {"src/moe_core/grouped_calibration.hpp", 0x79695c9a0da056dcULL},
 {"src/moe_core/grouped_core.hpp", 0xf5947683f07877daULL},
 {"src/moe_core/grouped_decode_plan.hpp", 0x532627331a84a719ULL},
-{"src/moe_core/grouped_dispatch.hpp", 0x7234cac3ce354870ULL},
+{"src/moe_core/grouped_dispatch.hpp", 0x5f698d03f935c85cULL},
 {"src/moe_core/grouped_f16.hpp", 0xa544f9e95b00a5f1ULL},
 {"src/moe_core/grouped_f16_skew.hpp", 0x865d85440b4c04adULL},
 {"src/moe_core/grouped_integer_decode.hpp", 0xc99bf303c5820a48ULL},
@@ -295,7 +295,7 @@
 {"src/moe_core/grouped_iu4a4_contract.hpp", 0x80b5cfedaaa32887ULL},
 {"src/moe_core/grouped_iu4a4_plan.hpp", 0x39d0682f6b095e15ULL},
 {"src/moe_core/grouped_microscaled.hpp", 0x61a5fa12b8cc8b97ULL},
-{"src/moe_core/grouped_microscaled_rows.hpp", 0xcddfcf3a1dd2e691ULL},
+{"src/moe_core/grouped_microscaled_rows.hpp", 0x737be3e1b519cb4cULL},
 {"src/moe_core/grouped_mxfp8.hpp", 0x25d60a487dc6c740ULL},
 {"src/moe_core/grouped_plan_tile.hpp", 0x8c972429bc0f0120ULL},
 {"src/moe_core/grouped_policy.hpp", 0xad27a93518276f15ULL},

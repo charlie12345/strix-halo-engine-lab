@@ -3056,20 +3056,17 @@ void enqueue_kquant_prompt(const KQuantPromptRows& p,hipStream_t stream) {
     const bool code_operand=!h32&&p.operand==KQuantPromptOperand::Bf16CodeScale;   // H32 keeps the FP16 product
     if(h32) {
         static const bool witness=[]{
-            std::fprintf(stderr,"MoE prompt rows: grouped FP16 WMMA H32 IQ4_NL (TURBO, unqualified)
-");return true;}();
+            std::fprintf(stderr,"MoE prompt rows: grouped FP16 WMMA H32 IQ4_NL (TURBO, unqualified)\n");return true;}();
         (void)witness;
     } else if(code_operand) {
         static const bool witness=[] {
-            std::fprintf(stderr,"MoE prompt rows: grouped BF16 code WMMA K-quant envelope (FAST, unqualified)
-");
+            std::fprintf(stderr,"MoE prompt rows: grouped BF16 code WMMA K-quant envelope (FAST, unqualified)\n");
             return true;
         }();
         (void)witness;
     } else {
         static const bool witness=[] {
-            std::fprintf(stderr,"MoE prompt rows: grouped FP16 WMMA K-quant envelope (FAST, unqualified)
-");
+            std::fprintf(stderr,"MoE prompt rows: grouped FP16 WMMA K-quant envelope (FAST, unqualified)\n");
             return true;
         }();
         (void)witness;

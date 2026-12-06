@@ -142,6 +142,10 @@ measured lane-cost gate, the startup price table, the round depth chooser and th
 Wide rounds keep `STRIX_SERVE_FIXED_ROUND`; EXACT keeps its round shape. Startup prints `strix-fixed-depth/v1 fixed_depth=on depth=7
 cap=structural cost_gate=bypassed served_block=<0|1> round_proposer=<0|1>`; steady rounds report `reason=fixed-depth`
 in `strix-lane-cost/v1`. Scheduling only: the generated tokens are the target's.
+A row count of at least 16 replaces the engine's band (`[drafter.policy.fixed_depth_rows]`) with that band: a serve
+program binds its width limit with one value, e.g. `STRIX_SERVE_FIXED_DEPTH=512` drafts 7 on every lane of every
+batched round of up to 64 live lanes (64 x 8 rows) and keeps the price above it; `strix-fixed-depth-band/v1` then
+reports `band_rows=512 max_width=64 source=env-band`. Fixed rounds never consult the speculation floor guard.
 
 Tail rounds (`STRIX_SERVE_TAIL_DEPTH`, default on with the fixed depth, `0` keeps 7 everywhere): once the live lanes
 no longer fill the physical round (live x 8 < physical rows), the round drafts one depth for all its lanes, the one

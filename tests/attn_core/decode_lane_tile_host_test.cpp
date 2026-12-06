@@ -421,6 +421,15 @@ void step_split_startup_default() {
         assert(!strix::serve::step_attention_split_candidate(tier, on));
         assert(!strix::serve::resolve_resident_cuda_decode_attention(tier, true, on).row_split);
     }
+    // Paged K/V admits the same row split as contiguous BF16 (one kernel body), with or without the resident step.
+    using strix::kv::Form;
+    static_assert(strix::serve::resident_cuda_row_split_kv(Form::bf16, false, false));
+    static_assert(strix::serve::resident_cuda_row_split_kv(Form::bf16, true, false));
+    static_assert(strix::serve::resident_cuda_row_split_kv(Form::nvfp4_g16_paged, true, false, true));
+    static_assert(!strix::serve::resident_cuda_row_split_kv(Form::nvfp4_g16_paged, true, false));
+    static_assert(!strix::serve::resident_cuda_row_split_kv(Form::bf16, true, true));
+    static_assert(!strix::serve::resident_cuda_row_split_kv(Form::int8_token, true, false));
+    static_assert(!strix::serve::resident_cuda_row_split_kv(Form::nvfp4_g16_paged, false, false));
 }
 
 }  // namespace

@@ -116,6 +116,11 @@ el selector de profundidad y el suelo de especulacion. Las rondas anchas siguen 
 arranque imprime `strix-fixed-depth/v1 fixed_depth=on depth=7 cap=structural cost_gate=bypassed served_block=<0|1>
 round_proposer=<0|1>`; las rondas estables muestran `reason=fixed-depth` en `strix-lane-cost/v1`. Solo planificacion:
 los tokens generados son los del modelo objetivo.
+Un numero de filas de al menos 16 sustituye la banda del motor (`[drafter.policy.fixed_depth_rows]`) por esa banda:
+un programa de servicio fija su limite de ancho con un solo valor, p. ej. `STRIX_SERVE_FIXED_DEPTH=512` da 7
+borradores a cada carril de toda ronda por lotes de hasta 64 carriles vivos (64 x 8 filas) y conserva el precio por
+encima; `strix-fixed-depth-band/v1` muestra `band_rows=512 max_width=64 source=env-band`. Las rondas fijas nunca
+consultan la guarda del suelo de especulacion.
 
 Rondas de cola (`STRIX_SERVE_TAIL_DEPTH`, activado por defecto con la profundidad fija, `0` conserva 7 siempre):
 cuando los carriles vivos ya no llenan la ronda fisica (vivos x 8 < filas fisicas), la ronda propone una sola

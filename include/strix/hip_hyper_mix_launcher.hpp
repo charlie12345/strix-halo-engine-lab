@@ -34,6 +34,8 @@ struct HipHyperMixArithmeticStats {
     std::atomic<std::uint64_t> materialized_norm_submissions{0};
 };
 
+class HipHcDownBank;
+
 struct HipHyperMixLauncherConfig {
     std::uint32_t hidden_size = 0;
     std::uint32_t hc_count = 0;
@@ -60,6 +62,7 @@ struct HipHyperMixLauncherConfig {
     // fast-prefill-f16wmma-v1: the wide prefill rows run the FP16 WMMA projection/output kernels (prefill only).
     bool fast_prefill_wmma = false;
     bool prefill_q8_bf16 = false;
+    std::shared_ptr<const HipHcDownBank> prefill_down_i8;
     HipActivationStorage activation =
         HipActivationStorage::bf16;
     // Storage of the HC streams read by this mixer when it differs from `activation` (the stored output row):
@@ -70,6 +73,10 @@ struct HipHyperMixLauncherConfig {
     bool fp32_router_copy = false;
     std::shared_ptr<HipHyperMixArithmeticStats> arithmetic_stats;
 };
+
+// Called on the eager prefill owner's setup stream. Tail owners share the model's bank.
+std::shared_ptr<const HipHcDownBank> prepare_hyper_mix_down_i8(const ExecutionRuntimeResources& resources,
+    const HipHyperMixLauncherConfig& config, std::uint32_t rows);
 
 void register_hip_hyper_mix_kernel_variant(
     const ModelContract& model,

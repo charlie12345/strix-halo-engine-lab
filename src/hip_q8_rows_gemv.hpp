@@ -1,4 +1,6 @@
 #pragma once
+
+#include "core/lowprec_hip/iu8_wmma.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip_qwen_dpp_reduce.hpp"
 #include "strix/hip_dense_trellis.hpp"

@@ -17,6 +17,7 @@
 #include "strix/numeric/f16_bits.hpp"
 #include "strix/shared_serving_geometry.hpp"
 #include "hip_hc_geometries.hpp"
+#include "core/hc_prefill_down.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -32,6 +33,57 @@ namespace {
 int failures = 0;
 void expect(bool good, const std::string& message) {
     if (!good) { ++failures; std::cerr << "FAIL: " << message << "\n"; }
+}
+
+void check_hc_down_i8() {
+    using namespace strix::core::hc;
+    for (const unsigned rows : {0U, 120U, 128U, 136U, 2040U, 2048U, 2056U, 8192U, 16384U}) {
+        const auto plan = select_down_prefill(rows, true, true, true, true);
+        if (rows < down_i8_min_rows) {
+            expect(!plan, "short HC rows run the incumbent down");
+            continue;
+        }
+        expect(plan.tile_rows == (rows < down_i8_wide_rows ? 16U : 32U) &&
+            (plan.blocks - 1U) * plan.tile_rows + plan.last_rows == rows &&
+            plan.last_rows > 0U && plan.last_rows <= plan.tile_rows, "HC INT8 tile and tail coverage");
+    }
+    expect(!select_down_prefill(2049U, true, true, true, true) &&
+        !select_down_prefill(16400U, true, true, true, true) &&
+        !select_down_prefill(2048U, false, true, true, true) &&
+        !select_down_prefill(2048U, true, false, true, true) &&
+        !select_down_prefill(2048U, true, true, false, true) &&
+        !select_down_prefill(2048U, true, true, true, false), "HC INT8 falls back on missing operands or incompatible shapes");
+    const auto layout = []<class G>() {
+        using L = DownI8Layout<G>;
+        expect(L::block(0U, 0U) == 0U && L::block(1U, 0U) == G::rank &&
+            L::block(G::stages - 1U, G::rank - 1U) + 1U == L::blocks &&
+            L::bank_bytes == std::uint64_t{G::rank} * G::stages * 36U &&
+            L::activation_bytes(136U) == 136ULL * (G::width + G::stages * sizeof(float)),
+            "HC INT8 activation and resident bank layouts follow the descriptor");
+    };
+    layout.template operator()<strix::hc_geometries::Qwen4>();
+    layout.template operator()<strix::hc_geometries::FlashNext>();
+
+    expect(down_i8_scale(0.0F) == 1.0F && down_i8_scale(0x1p-130F) == 1.0F &&
+        down_i8_scale(15.875F) == 0.125F, "HC INT8 zero, tiny and normal activation scales");
+    const float da = down_i8_scale(15.875F);
+    expect(down_i8_code(std::nearbyint(0.0625F / da)) == 0 &&
+        down_i8_code(std::nearbyint(-0.1875F / da)) == -2 &&
+        down_i8_code(130.0F) == 127 && down_i8_code(-130.0F) == -127, "HC INT8 RNE and symmetric clamp");
+    for (const float dw : {0.5F, -0.25F, 0x1p-24F, 0.0F}) {
+        int dot = 0;
+        float dequantized = 0.0F;
+        for (int k = 0; k < 32; ++k) {
+            const float activation = static_cast<float>(8 * k - 127) * da;
+            const int a = down_i8_code(std::nearbyint(activation / da));
+            const int w = k == 0 ? -128 : 127 - k;
+            dot += a * w;
+            dequantized += activation * (static_cast<float>(w) * dw);
+        }
+        const float result = std::fma(da * dw, static_cast<float>(dot), 0.0F);
+        expect(result == dequantized && (dw == 0.0F || result != da * static_cast<float>(dot)),
+            "HC INT8 applies both K32 scales, including signed Q8 code -128 and negative or subnormal Q8 scales");
+    }
 }
 
 // Host oracle uses ascending scalar FMA chains as a precision comparison. WMMA's
@@ -531,7 +583,8 @@ int main() try {
         constexpr std::uint32_t dense = strix::kFastPrefillCapGdn | strix::kFastPrefillCapQsa | strix::kFastPrefillCapShared;
         for (const std::string_view tier : {"exact", "fast", "turbo"}) {
             for (const std::optional<bool> request : {std::optional<bool>{}, std::optional<bool>{true}, std::optional<bool>{false}})
-            for (const bool bf16 : {false, true}) {
+            for (const bool bf16 : {false, true})
+            for (const bool hc_down_i8 : {false, true}) {
                 Options prompt;
                 prompt.tokens.resize(1024, 1U);
                 prompt.generate_tokens = 1;
@@ -540,6 +593,7 @@ int main() try {
                 prompt.prompt_capability = true;
                 prompt.capability_prompt_f16_request = request;
                 prompt.capability_prompt_q8_bf16_request = bf16;
+                prompt.capability_prompt_hc_down_i8_request = hc_down_i8;
                 prompt.product_profile_requested = qwen::profile::parse(tier);
                 prompt.product_profile = resolve_request_product_profile(prompt, prompt.tokens.size());
                 Options server = prompt;
@@ -565,6 +619,24 @@ int main() try {
                     ((pair.fast_components & kFastPrefillCapQ8Bf16) != 0U) == bf16_on &&
                     (numerical_profile_pair_identity(pair) != numerical_profile_pair_identity(f16_pair)) == bf16_on,
                     "Q8 operand admission and cache identity: " + what);
+                const bool hc_on = hc_down_i8 && on;
+                auto hc_incumbent = pair;
+                hc_incumbent.fast_components &= ~kFastPrefillCapHcDownI8;
+                expect(((pair.fast_components & kFastPrefillCapHcDownI8) != 0U) == hc_on &&
+                    numerical_profile_pair_identity(pair) == numerical_profile_pair_identity(numerical_profile_pair(served.options)) &&
+                    numerical_profile_pair_identity(pair) == numerical_profile_pair_identity(numerical_profile_pair(scored.options)) &&
+                    (numerical_profile_pair_identity(pair) != numerical_profile_pair_identity(hc_incumbent)) == hc_on,
+                    "HC INT8 tier, incumbent identity and CLI/server/teacher parity: " + what);
+                if (hc_down_i8) {
+                    auto master = prompt;
+                    master.prefill_exact_fp16 = true;
+                    const auto off = resolve_effective_config({master, {}, false}, q4, info, file, "other-content", caps, memory);
+                    expect((off.options.capability_prompt_f16 & kFastPrefillCapHcDownI8) == 0U,
+                        "master off restores incumbent HC down: " + what);
+                    auto orphan = pair;
+                    orphan.fast_components = kFastPrefillCapHcDownI8;
+                    expect(!numerical_profile_pair_admitted(orphan), "HC INT8 requires HC WMMA family");
+                }
                 if (bf16_on) {
                     expect(cli.options.capability_prompt_f16_receipt.find("q8_operand=bf16-code-k32-v1") != std::string::npos,
                         "candidate identity in the route receipt: " + what);
@@ -590,6 +662,7 @@ int main() try {
         }
     }
 
+    check_hc_down_i8();
     check_q8_operand_error();
     if (failures) { std::cerr << failures << " failure(s)\n"; return 1; }
     std::cout << "qwen prompt capability tests passed\n";

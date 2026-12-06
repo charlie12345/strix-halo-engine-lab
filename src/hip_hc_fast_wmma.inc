@@ -620,6 +620,8 @@ __global__ __launch_bounds__(256) void hcw_output_q8_bf16_kernel(HyperWideRows r
     hcw_output<Storage, G, Q8OperandForm::Bf16CodeScaleK32>(rows, pack, nullptr, hidden, raw);
 }
 
+#include "core/lowprec_hip/hc_prefill_down.inc"
+
 HipPrefillPoolOwner& hc_prefill_pool_owner(){static HipPrefillPoolOwner owner;return owner;}
 
 // Stream inverses of the STRIX_HCW_NORMFREE norm (kHcwLowRows x 4 floats).

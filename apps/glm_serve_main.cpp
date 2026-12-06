@@ -2521,9 +2521,10 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
             api.set_state("ready");
             std::printf("READY rank 0 http://%s:%u model %s slots %u context %llu batch %s short-first %s\n", hc.bind_address.c_str(), bound, model_id.c_str(),
                         opt.slots, static_cast<unsigned long long>(opt.capacity), serial ? "serial" : "on", short_first ? "on" : "off");
+            lead.begin_serving();
         };
         bindings.shutdown = [&] {
-            if (turn_failed.load()) teardown_failed();
+            if (turn_failed.load() || lead.failing()) teardown_failed();
             queue.shutdown();
         };
         bindings.failed = teardown_failed;

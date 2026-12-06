@@ -335,7 +335,7 @@ int main() {
         // G5 with the two PLE projections Q8_0 and the projection label: the census still names G5 (TURBO class), the
         // label is read apart and admitted.
         auto g5_ple = g5;
-        g5_ple.add("blk.1.ple_key.weight", q8_0, 2048, 256);
+        g5_ple.add("blk.1.ple_key.weight", q8_0, 2048, 1024);
         g5_ple.add("blk.1.ple_value.weight", q8_0, 2048, 256);
         MetadataEntry label;
         label.key = std::string(strix::qwen_packs::qwen4_ple_projection_key);
@@ -357,12 +357,13 @@ int main() {
             e.string_value = std::move(value);
             return e;
         };
-        // Two PLE blocks (key/value 256 x 2048) and the PLE table; `projections` and `table` are their storage types.
+        // Two PLE blocks and the PLE table; `projections` and `table` are their storage types. One input width (2048);
+        // the key projection's rows are the expanded width (4 x 256), the value projection's the hidden width (256).
         const auto ple_file = [&](std::uint32_t projections, std::uint32_t table) {
             auto b = qwen4_geometry();
             b.add("per_layer_token_embd.weight", table, 256, 64);
             for (const char* block : {"blk.0.", "blk.4."}) {
-                b.add(std::string(block) + "ple_key.weight", projections, 2048, 256);
+                b.add(std::string(block) + "ple_key.weight", projections, 2048, 1024);
                 b.add(std::string(block) + "ple_value.weight", projections, 2048, 256);
             }
             return b;
@@ -386,6 +387,8 @@ int main() {
               "the label refuses a non-TURBO profile");
         check(qp::ple_projection_refusal(admitted, preset).find("explicit model path") != std::string::npos,
               "the label refuses a preset-substituted model path");
+        check(qp::ple_projection_refusal(admitted, {false, true}).find("--profile turbo") != std::string::npos,
+              "the profile rule is reported first");
         check(admitted.line() == "ple-projection-pack: turbo:qwen4-ple-proj-q8-v1 q8_0 pairs 2 (candidate)",
               "the receipt line names label, type and pair count");
         // The pack census stays the census of the tensor types: an admitted label changes neither admission.
@@ -433,6 +436,23 @@ int main() {
         for (auto& t : mixed.info.tensors)
             if (t.name == "blk.0.ple_value.weight") t.ggml_type = bf16;
         check(!qp::read_ple_projection_label(mixed.info).refusal.empty(), "a mixed Q8_0/BF16 pair is refused");
+        auto widths = ple_file(q8_0, iq4_nl);
+        widths.info.metadata.push_back(label_entry(std::string(qp::qwen4_ple_proj_q8_label)));
+        for (auto& t : widths.info.tensors)
+            if (t.name == "blk.4.ple_value.weight") t.dimensions[0] = 1024;
+        check(qp::read_ple_projection_label(widths.info).refusal.find("one input width") != std::string::npos,
+              "projections of one block with different input widths are refused");
+        auto ragged = ple_file(q8_0, iq4_nl);
+        ragged.info.metadata.push_back(label_entry(std::string(qp::qwen4_ple_proj_q8_label)));
+        for (auto& t : ragged.info.tensors)
+            if (t.name.find(".ple_") != std::string::npos && t.name.ends_with("_key.weight")) t.dimensions = {2050, 1024};
+        check(qp::read_ple_projection_label(ragged.info).refusal.find("multiple of 32") != std::string::npos,
+              "an input width that is not whole Q8_0 blocks is refused");
+        auto flat = ple_file(q8_0, iq4_nl);
+        flat.info.metadata.push_back(label_entry(std::string(qp::qwen4_ple_proj_q8_label)));
+        for (auto& t : flat.info.tensors)
+            if (t.name == "blk.0.ple_key.weight") t.dimensions = {2048};
+        check(!qp::read_ple_projection_label(flat.info).refusal.empty(), "a projection that is not 2-D is refused");
         auto none = qwen4_geometry();
         none.info.metadata.push_back(label_entry(std::string(qp::qwen4_ple_proj_q8_label)));
         check(qp::read_ple_projection_label(none.info).refusal.find("requires the PLE key/value projections") !=

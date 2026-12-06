@@ -180,13 +180,12 @@ block with one projection, or a projection that is not Q8_0 is refused by every
 entry, including the shared admission (`admit_file` / `admit_model`). Files
 without the label load as before.
 
-- HIP (CLI and HTTP, one entry): the label requires `--profile turbo` and the
-  file named by explicit path (a profile preset never substitutes it). Startup
-  prints `ple-projection-pack: <label> q8_0 pairs N (candidate)` after the
-  `weight-pack:` census line.
-- CUDA: no tier rule. That route already stores every PLE projection in Q8_0 at
-  load, so the stored Q8_0 projections replace that conversion. Startup prints the
-  same line, and `--print-effective-config` reports `ple_projection_pack`.
+The label requires `--profile turbo` and the file named by explicit path (a
+profile preset never substitutes it). The rule is the same on every backend:
+HIP CLI and HTTP share one entry, and the CUDA loader applies it at load.
+Startup prints `ple-projection-pack: <label> q8_0 pairs N (candidate)` (on HIP
+after the `weight-pack:` census line). The CUDA `--print-effective-config`
+reports `ple_projection_pack` with the label, the pair count and any refusal.
 
 ## Adding or changing a family
 

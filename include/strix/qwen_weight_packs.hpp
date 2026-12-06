@@ -241,7 +241,8 @@ inline PleProjectionLabel read_ple_projection_label(const gguf::FileInfo& info) 
         out.refusal = "unknown Qwen4 PLE projection pack '" + out.label + "'";
         return out;
     }
-    // Pairs by block prefix ("blk.N."): both roles present, Q8_0, the same shape, rows whole Q8_0 blocks.
+    // Pairs by block prefix ("blk.N."): both roles present, Q8_0, 2-D, one input width of whole Q8_0 blocks (the key
+    // projection's rows are the expanded width, the value projection's the hidden width).
     struct Pair { const gguf::TensorInfo* key = nullptr; const gguf::TensorInfo* value = nullptr; };
     std::map<std::string, Pair> pairs;
     static constexpr std::string_view key_tail = ".ple_key.weight", value_tail = ".ple_value.weight";
@@ -262,22 +263,23 @@ inline PleProjectionLabel read_ple_projection_label(const gguf::FileInfo& info) 
             return out;
         }
         for (const auto* tensor : {pair.key, pair.value})
-            if (tensor->ggml_type != t::q8_0 || tensor->dimensions.empty() || tensor->dimensions[0] % 32U != 0U) {
-                out.refusal = out.label + " requires " + tensor->name + " in Q8_0 (type " +
+            if (tensor->ggml_type != t::q8_0 || tensor->dimensions.size() != 2U || tensor->dimensions[0] % 32U != 0U) {
+                out.refusal = out.label + " requires " + tensor->name +
+                              " in Q8_0, 2-D, input width a multiple of 32 (type " +
                               std::to_string(tensor->ggml_type) + ")";
                 return out;
             }
-        if (pair.key->dimensions != pair.value->dimensions) {
-            out.refusal = out.label + " requires one shape for both PLE projections of " + block;
+        if (pair.key->dimensions[0] != pair.value->dimensions[0]) {
+            out.refusal = out.label + " requires one input width for both PLE projections of " + block;
             return out;
         }
     }
     out.pairs = static_cast<std::uint32_t>(pairs.size());
     return out;
 }
-// The tier rule of the label on a route whose PLE projection arithmetic follows the stored type (HIP decode and prefill,
-// CLI and HTTP through the same entry): TURBO only, and the file named by explicit path (a profile preset never
-// substitutes a candidate pack). Empty: admitted (or no label).
+// The tier rule of the label, the same on every backend (HIP CLI and HTTP through one entry, the CUDA loader): TURBO only,
+// and the file named by explicit path (a profile preset never substitutes a candidate pack). Empty: admitted (or no
+// label). The pack census is not changed by the label: a labelled file keeps the pack its tensor types admit.
 struct PleProjectionRequest {
     bool turbo_profile = false;
     bool preset_model = false;  // the model path came from a profile preset ([presets.turbo.hip] model_file)

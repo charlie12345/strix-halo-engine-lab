@@ -3,8 +3,14 @@
 // shape repeated settle_rounds times; a shape change, a declined round or a missed successor settles again.
 #include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/serve/round_chain.hpp"
+#include "strix/spec/resident_runtime.hpp"
+#include "strix/spec/round_frontier.hpp"
 
+#include <array>
+#include <cstdint>
 #include <cstdio>
+#include <limits>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -32,6 +38,62 @@ std::vector<SlotRows> cohort(unsigned lanes, unsigned rows = 8U, unsigned first_
     return windows;
 }
 
+void check_partial_successor() {
+    using strix::spec::ResidentTapFrontier;
+    using strix::spec::RoundDraftNext;
+    struct Lane {
+        unsigned slot, position, anchor, count;
+        std::uint64_t sequence;
+        std::span<const unsigned> taps;
+        bool sampler = false;
+    };
+    constexpr auto missing = std::numeric_limits<std::uint32_t>::max();
+    const std::array taps{11U}, moved_taps{11U};
+    const std::array prior{
+        Lane{2U, 30U, 10U, 7U, 1U, taps}, Lane{0U, 30U, 10U, 7U, 1U, taps},
+        Lane{1U, 30U, 10U, 7U, 1U, taps}, Lane{3U, 30U, 10U, 7U, 1U, taps},
+        Lane{4U, 30U, 10U, 7U, 1U, taps}, Lane{5U, 30U, 10U, 7U, 1U, taps},
+        Lane{6U, 30U, 10U, 7U, 1U, taps}, Lane{7U, 30U, 10U, 7U, 1U, taps},
+        Lane{8U, 30U, 10U, 7U, 1U, taps}, Lane{9U, 30U, 10U, 7U, 1U, taps},
+        Lane{10U, 30U, 10U, 7U, 1U, taps}};
+    const std::array grants{
+        Lane{0U, 33U, 20U, 7U, 1U, taps}, Lane{1U, 33U, 20U, 7U, 2U, taps},  // re-lease
+        Lane{11U, 33U, 20U, 7U, 1U, taps}, Lane{2U, 33U, 20U, 7U, 1U, taps},  // new slot, reordered hit
+        Lane{3U, 33U, 20U, 7U, 1U, taps},   // stopped
+        Lane{4U, 34U, 20U, 7U, 1U, taps},   // position drift
+        Lane{5U, 33U, 21U, 7U, 1U, taps},   // different bonus
+        Lane{6U, 33U, 20U, 4U, 1U, taps},   // shorter grant
+        Lane{7U, 33U, 20U, 7U, 1U, moved_taps},
+        Lane{8U, 33U, 20U, 7U, 1U, taps, true},
+        Lane{9U, 33U, 20U, 7U, 1U, taps}};  // failed proposal readback, slot 10 left
+    std::array<RoundDraftNext, prior.size()> prepared{};
+    std::array<ResidentTapFrontier, prior.size() + 1U> frontiers{};
+    std::array<std::uint32_t, frontiers.size()> by_slot{};
+    by_slot.fill(missing);
+    for (std::uint32_t i = 0; i < prior.size(); ++i) {
+        const auto slot = prior[i].slot;
+        by_slot[slot] = i;
+        prepared[i] = {{}, {1U, 33U, 20U, 7U, slot != 3U}, slot};
+        frontiers[slot].bind(1U, 30U);
+        frontiers[slot].publish(30U);
+    }
+    std::vector<std::size_t> foreground;
+    std::vector<std::uint32_t> read;
+    strix::spec::reconcile_host_round_drafts(std::span<const Lane>(grants), std::span<const Lane>(prior), prepared,
+        by_slot, foreground, [&](std::size_t i, std::uint32_t index) {
+            read.push_back(index);
+            if (grants[i].slot == 9U) return false;
+            frontiers[grants[i].slot].publish(grants[i].position);
+            return true;
+        }, [&](unsigned slot) { frontiers[slot].reset(); });
+    require(read == std::vector<std::uint32_t>{1U, 0U, 9U}, "prepared proposals gathered by slot");
+    require(foreground == std::vector<std::size_t>{1U, 2U, 4U, 5U, 6U, 7U, 8U, 9U, 10U},
+            "foreground only drafts missed or new grants");
+    for (std::size_t slot = 0; slot < frontiers.size(); ++slot)
+        require(frontiers[slot].position(1U) == (slot == 0U || slot == 2U ? 33U : 0U),
+                "only hit lanes retain their advanced frontier");
+}
+
 // The band rule is FixedServeDepth's (one K + 1 everywhere).
 static_assert(RoundChain::fixed_lane_rows == FixedServeDepth::depth + 1U);
 static_assert(RoundChain::every_width == FixedServeDepth::every_width);
@@ -56,6 +118,7 @@ int main() {
     require(!RoundChain::requested(), "default off");
     require(FixedServeDepth::setting_band("512") == 512U && FixedServeDepth::setting_band(nullptr) == 0U,
             "explicit band only");
+    check_partial_successor();
 
     // Off: every round declines and nothing is counted as chained.
     {
@@ -73,7 +136,8 @@ int main() {
         for (unsigned round = 0U; round < 20U; ++round) {
             require(gate.observe(c8) == Decision::chain, "settled round chains");
             gate.prepared(true);
-            gate.reused();
+            gate.launched();
+            gate.settle_successor(true);
         }
         const auto& counters = gate.counters();
         require(counters.rounds == 22U && counters.chained == 20U && counters.prepared == 20U &&
@@ -127,7 +191,8 @@ int main() {
         for (unsigned round = 0U; round < 2U; ++round) (void)gate.observe(c8);
         require(gate.observe(c8) == Decision::chain, "C8 chains");
         gate.prepared(true);
-        gate.missed();
+        gate.launched();
+        gate.settle_successor(false);
         require(gate.observe(c8) == Decision::unsettled, "a miss settles again");
         require(gate.observe(c8) == Decision::unsettled, "second round after the miss");
         require(gate.observe(c8) == Decision::chain, "chains again");
@@ -135,6 +200,22 @@ int main() {
         (void)gate.observe(c1);
         require(gate.observe(c8) == Decision::unsettled, "a declined round breaks the stretch");
         require(gate.counters().missed == 1U && gate.counters().shapes == 2U, "miss counters");
+    }
+    // Drain without a grant. Repeated settlement and a prepared-only tail cannot add misses.
+    {
+        RoundChainGate gate(true, Name::fast, false, 512U, 1U);
+        require(gate.observe(cohort(4U)) == Decision::chain, "drain fixture chains");
+        gate.prepared(true);
+        gate.settle_successor(false);
+        require(gate.counters().missed == 0U, "a tail that never launched cannot miss");
+        gate.launched();
+        require(gate.successor_pending(), "launched successor awaits a grant");
+        gate.settle_successor(false);
+        gate.settle_successor(false);
+        gate.settle_successor(true);
+        const auto& counters = gate.counters();
+        require(!gate.successor_pending() && counters.launched == 1U && counters.reused == 0U &&
+                counters.missed == 1U, "a dropped successor is one miss");
     }
     // A backend that keeps one host-fed full-step binding per width declines.
     {
@@ -159,7 +240,7 @@ int main() {
         for (unsigned round = 0U; round < 4U; ++round) (void)on.observe(c8);
         on.prepared(true);
         on.launched();
-        on.reused();
+        on.settle_successor(true);
         require(on.final_receipt() == "strix-round-chain/v1 rounds=4 chained=2 prepared=1 launched=1 reused=1 missed=0 "
                                       "stretches=1 unsettled=2 not_fixed_depth=0 single_lane=0",
                 "final receipt");

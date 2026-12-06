@@ -79,6 +79,7 @@ public:
 
     ~RoundProposer() override {
         decoder_.bind_speculative_round(nullptr);
+        round_chain_.settle_successor(false);
         if (dflash_ && dflash_->round_reused_drafts() != 0U)
             std::fprintf(stderr, "%s speculative round reused_drafts=%llu\n", Binding::model.data(),
                          static_cast<unsigned long long>(dflash_->round_reused_drafts()));
@@ -194,7 +195,7 @@ public:
         if (lane >= decoder_.cohort_draft_slots()) return;
         resident_owner_.discard_lookahead();
         finish_block_round();
-        if (dflash_) dflash_->release_round_lane(lane);
+        if (dflash_) dflash_->release_round_lane(lane, round_chain_.successor_pending());
         if (dspark_) dspark_->release_round_lane(lane);
         if (lane < admitted_.size()) admitted_[lane] = {};
         if (lane < block_offer_by_slot_.size()) block_offer_by_slot_[lane] = kNoOffer;
@@ -215,6 +216,7 @@ public:
     }
 
     bool reserve_resident_round(std::span<serve::CohortProposal> lanes) override {
+        discard_chained_successor();
         resident_sidecar_ = false;
         if (block_reply_pending_) return false;
         const bool sampled = std::ranges::any_of(lanes, [](const auto& lane) { return lane.sampler != nullptr; });
@@ -317,7 +319,10 @@ public:
             offer.probability.clear();
         }
         std::ranges::fill(block_offer_by_slot_, kNoOffer);
-        if (!round_drafts()) return;
+        if (!round_drafts()) {
+            discard_chained_successor();
+            return;
+        }
 
         if (block_round_available()) {
             block_lanes_.clear();
@@ -339,9 +344,15 @@ public:
                 const bool split_sources = has_sidecar && !complete_batch &&
                     std::ranges::any_of(lanes, [&](const auto& lane) { return prefer_sidecar(lane); });
                 if (!block_lanes_.empty() && (complete_batch || !has_sidecar || admitted_.empty() || split_sources)) {
-                    if (!split_sources && (!has_sidecar || !admitted_.empty()) && dflash_->batches_lane_drafts()) {
+                    std::optional<bool> chained_reuse;
+                    if (round_chain_.successor_pending()) {
+                        chained_reuse = dflash_->reuse_chained_round_drafts(block_lanes_, block_proposals_);
+                        round_chain_.settle_successor(complete_batch && chained_reuse.value_or(false));
+                    }
+                    if (chained_reuse.has_value()) {
+                        if (complete_batch) block_grant_lanes_ = block_lanes_.size();
+                    } else if (!split_sources && (!has_sidecar || !admitted_.empty()) && dflash_->batches_lane_drafts()) {
                         const bool reused = dflash_->reuse_round_drafts(block_lanes_, block_proposals_);
-                        settle_chained_successor(reused);
                         if (complete_batch) block_grant_lanes_ = block_lanes_.size();
                         if (reused) {
                             publish_block_offers();
@@ -350,10 +361,9 @@ public:
                         (void)dflash_->enqueue_lane_drafts(block_lanes_);
                         block_reply_pending_ = true;
                         return;
+                    } else {
+                        dflash_->draft_lanes(block_lanes_, block_proposals_);
                     }
-                    const auto reused_before = dflash_->round_reused_drafts();
-                    dflash_->draft_lanes(block_lanes_, block_proposals_);
-                    settle_chained_successor(dflash_->round_reused_drafts() != reused_before);
                     publish_block_offers();
                     if (!admitted_.empty() && !split_sources) return;
                 }
@@ -362,6 +372,7 @@ public:
             }
         }
 
+        discard_chained_successor();
         if (!sidecar_round_available()) return;
         sidecar_lanes_.clear();
         for (const auto& lane : lanes)
@@ -429,6 +440,7 @@ private:
         // A verify tail would draft before pricing that round's live shape.
         // STRIX_SERVE_ROUND_CHAIN: a settled fixed-depth round has no price to wait for, so its host-fed program
         // carries the successor draft (strix/serve/round_chain.hpp).
+        discard_chained_successor();
         chain_admitted_ = false;
         if (!admitted_.empty() && (!wide_round_ || !resident)) {
             if (resident || wide_lanes != 0U || round_chain_.observe(windows) != RoundChain::Decision::chain)
@@ -481,8 +493,7 @@ private:
     }
     void submitted(bool resident) noexcept override {
         if (!resident || !resident_sidecar_) dflash_->round_drafts_submitted(resident);
-        chain_outstanding_ = chain_admitted_ && !resident;
-        if (chain_outstanding_) round_chain_.launched();
+        if (chain_admitted_ && !resident) round_chain_.launched();
         chain_admitted_ = false;
     }
     void observe_wide_reply(std::span<const unsigned> top, std::span<const unsigned> keep,
@@ -501,12 +512,16 @@ private:
         resident_sidecar_ = false;
     }
 
-    // The grant after a chained round consumed its successor draft (or could not: the foreground draft runs).
-    void settle_chained_successor(bool reused) noexcept {
-        if (!chain_outstanding_) return;
-        chain_outstanding_ = false;
-        if (reused) round_chain_.reused();
-        else round_chain_.missed();
+    // A round can reach verify without a block grant (or take a resident/sidecar route).
+    void discard_chained_successor() {
+        if (!round_chain_.successor_pending()) return;
+        round_chain_.settle_successor(false);
+        block_grant_lanes_ = 0U;
+        try {
+            (void)dflash_->reuse_chained_round_drafts({}, {});
+        } catch (const std::runtime_error& error) {
+            decline_block_round(error);
+        }
     }
 
     void finish_block_round() {
@@ -588,7 +603,6 @@ private:
     bool wide_round_ = false;
     RoundChainGate round_chain_;
     bool chain_admitted_ = false;     // prepare() bound a chained successor for the round being submitted
-    bool chain_outstanding_ = false;  // a submitted chained successor waits for the next grant
     std::size_t block_grant_lanes_ = 0U;  // lanes of the current grant when the block drafter served all of them
     bool resident_sidecar_ = false;
     bool block_reply_pending_ = false;

@@ -614,6 +614,8 @@ def main():
                 for name, values in load_known(path).items():
                     entry = cover.setdefault(name, {})
                     for k, v in values.items():
+                        if k == "from":  # rename marker of the CI list: not a measured value
+                            continue
                         entry[k] = max(entry.get(k, 0), v)
         failed = []    # (row, faults the baseline does not cover, its record or None)
         covered = {}   # known kernel name -> rows at fault within their record

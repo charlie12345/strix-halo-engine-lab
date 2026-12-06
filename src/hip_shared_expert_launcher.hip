@@ -1,3 +1,4 @@
+#include "strix/weight/decoder_format.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/numeric/bf16_bits.hpp"
@@ -65,17 +66,7 @@ using hip_ggml::Q8Block;
 using hip_ggml::IQ4NLBlock;
 using hip_ggml::IQ4XSBlock;
 
-enum class WeightKind {
-    f32,
-    f16,
-    bf16,
-    q8_0,
-    iq4_nl,
-    iq4_xs,
-#define STRIX_GGML_KIND_ENUM(kind, type) kind,
-    STRIX_GGML_KINDS_K(STRIX_GGML_KIND_ENUM) STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_ENUM)
-#undef STRIX_GGML_KIND_ENUM
-};
+using WeightKind = ::strix::weight::DecoderFormat;
 
 struct TensorPair {
     const ManifestTensor* manifest = nullptr;
@@ -822,6 +813,7 @@ void launch_projection_by_kind(
 #define STRIX_GGML_KIND_CASE(k, type) case WeightKind::k: STRIX_LAUNCH_CASE(k); break;
     STRIX_GGML_KINDS_K(STRIX_GGML_KIND_CASE) STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_CASE)
 #undef STRIX_GGML_KIND_CASE
+        default: break;
     }
 #undef STRIX_LAUNCH_CASE
     check_hip(
@@ -847,6 +839,7 @@ void launch_scalar_by_kind(
 #define STRIX_GGML_KIND_CASE(k, type) case WeightKind::k: STRIX_SCALAR_CASE(k); break;
     STRIX_GGML_KINDS_K(STRIX_GGML_KIND_CASE) STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_CASE)
 #undef STRIX_GGML_KIND_CASE
+        default: break;
     }
 #undef STRIX_SCALAR_CASE
     check_hip(
@@ -882,6 +875,7 @@ void launch_down_by_kind(
 #define STRIX_GGML_KIND_CASE(k, type) case WeightKind::k: STRIX_DOWN_CASE(k); break;
     STRIX_GGML_KINDS_K(STRIX_GGML_KIND_CASE) STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_CASE)
 #undef STRIX_GGML_KIND_CASE
+        default: break;
     }
 #undef STRIX_DOWN_CASE
     check_hip(

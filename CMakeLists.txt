@@ -5758,7 +5758,7 @@ int main() { return 0; }"
         src/hip_generation_output.hip
         src/hip_moe_overlap_dispatcher.hip
         src/hip_shared_expert_launcher.hip
-        src/hip_dense_trellis.hip
+        src/core/lowprec_hip/dense_trellis.hip
     )
     # HIP backend core, model-agnostic: logprob partials of device rows (strix/logprob_partials.hpp); its own small
     # library so any engine binds it without the whole runtime (DS41 batch forward, the runtime's own users).
@@ -5831,7 +5831,7 @@ int main() { return 0; }"
     endif()
     set_source_files_properties(tools/bench/hip/hip_qsa_selection_diagnostic.hip
         PROPERTIES COMPILE_OPTIONS "${STRIX_HIP_WAVE32_FLAG};-fno-fast-math")
-    set_source_files_properties(src/hip_dense_trellis.hip
+    set_source_files_properties(src/core/lowprec_hip/dense_trellis.hip
         PROPERTIES COMPILE_OPTIONS "${STRIX_HIP_WAVE32_FLAG};-fno-fast-math;-ffp-contract=off;-fdenormal-fp-math=ieee")
     # logprob partials: the nonfinite test and the contract's FP32 lane order hold as written
     set_source_files_properties(src/hip_logprob_partials.hip tests/hip_logprob_partials_tests.hip
@@ -7819,7 +7819,7 @@ if(STRIX_ENABLE_HIP_RUNTIME)
     if(NOT STRIX_DS41_TRELLIS_API MATCHES "^(v12|tp03|splitk04|dense_r1)$")
         message(FATAL_ERROR "Unknown STRIX_DS41_TRELLIS_API=${STRIX_DS41_TRELLIS_API}")
     endif()
-    add_library(strix_ds41_trellis_hip STATIC src/hip_ds41_trellis.hip src/hip_ds41_trellis_group.hip src/hip_ds41_shexp_tp.hip)
+    add_library(strix_ds41_trellis_hip STATIC src/core/lowprec_hip/ds41_trellis.hip src/core/lowprec_hip/ds41_trellis_group.hip src/hip_ds41_shexp_tp.hip)
     target_link_libraries(strix_ds41_trellis_hip PUBLIC strix_ds41_trellis strix_ds41_formats "${STRIX_HIP_RUNTIME_LIBRARY}")
     target_include_directories(strix_ds41_trellis_hip PUBLIC include "${STRIX_HIP_INCLUDE_DIR}" PRIVATE src)
     if(strix_ds41_trellis_available)

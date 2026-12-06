@@ -37,7 +37,7 @@ enum class ResidentHeadChoice { incumbent, tensor, w8a16, w8a8 };
 // One choice for the live score rows of an epilogue. Forward padding and
 // other resident projection images are outside the head's contract.
 struct ResidentHeadPolicy {
-    lowprec::TensorWeight weight{};
+    lowprec::TensorWeight weight = lowprec::TensorWeight::bf16;
     bool cuda_int8{};
     bool all_rows{};
     lowprec::TensorActivationPolicy activation{};

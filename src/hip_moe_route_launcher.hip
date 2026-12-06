@@ -1,3 +1,4 @@
+#include "strix/weight/decoder_format.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/numeric/bf16_bits.hpp"
@@ -86,12 +87,7 @@ constexpr std::uint64_t fnv_prime =
 
 using hip_ggml::Q8Block;
 
-enum class RouterWeightKind {
-    f32,
-    f16,
-    bf16,
-    q8_0,
-};
+using RouterWeightKind = ::strix::weight::DecoderFormat;
 
 void hash_u64(
     std::uint64_t& hash,
@@ -1330,6 +1326,7 @@ std::uint64_t required_router_weight_bytes(
                 hidden_size / 32U) *
             expert_count *
             sizeof(Q8Block);
+        default: break;
     }
     throw std::logic_error(
         "unreachable router weight kind");
@@ -1563,6 +1560,7 @@ void launch_by_weight(
                 indices,
                 weights);
         return;
+        default: break;
     }
     throw std::logic_error(
         "unreachable router weight kind");
@@ -2039,6 +2037,7 @@ void launch_router_rows_by_weight(const PreparedRouterRows& p, const HipMoeRoute
     case RouterWeightKind::f16: launch_router_rows_typed<Activation, RouterWeightKind::f16>(p, config); return;
     case RouterWeightKind::bf16: launch_router_rows_typed<Activation, RouterWeightKind::bf16>(p, config); return;
     case RouterWeightKind::q8_0: launch_router_rows_typed<Activation, RouterWeightKind::q8_0>(p, config); return;
+        default: break;
     }
     throw std::logic_error("unreachable router weight kind");
 }

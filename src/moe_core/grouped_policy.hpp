@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/weight/decoder_format.hpp"
 #include <cerrno>
 #include <cstdlib>
 #include <stdexcept>
@@ -78,10 +79,7 @@ struct GroupedLdsRing {
 
 // Format identity remains separate from the engine's decoder implementation.
 // A declared case does not admit a new format or provide a missing decoder.
-enum class GroupedWeightFormat {
-    q4_k, q5_k, q2_k, q5_1, q8_0, q2_0,
-    iq2_xxs, iq2_s, iq3_xxs, iq3_s, iq4_xs, iq4_nl, sp2, sp3, sp4
-};
+using GroupedWeightFormat = ::strix::weight::DecoderFormat;
 
 template <GroupedWeightFormat Format, class Operations>
 struct GroupedWeightDecode : Operations {

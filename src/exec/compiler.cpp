@@ -64,7 +64,7 @@ std::uint64_t declaration_identity(const graph::StageGraph& graph, std::string_v
     hash.integer(graph.formats.size());
     for (const auto& format : graph.formats) {
         hash.field(format.tensor);
-        hash.enumerator(format.format);
+        hash.integer(graph::format_identity_code(format.format));
         hash.integer(format.layers.size());
         for (const auto layer : format.layers) hash.integer(layer);
     }
@@ -92,7 +92,7 @@ std::uint64_t execution_identity(const Program& program, std::uint64_t declarati
     for (const auto& stage : program.stages) {
         hash.field(stage.id);
         hash.integer(static_cast<std::uint32_t>(stage.layer));
-        hash.enumerator(stage.format);
+        hash.integer(graph::format_identity_code(stage.format));
     }
     hash.integer(program.launches.size());
     for (const auto& launch : program.launches) {

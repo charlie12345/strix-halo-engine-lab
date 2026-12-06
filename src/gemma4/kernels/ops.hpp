@@ -144,6 +144,7 @@ STRIX_G4_HD inline float coefficient(LinearView v, std::uint32_t row, std::uint3
         return q6_k_value(p + (col / 256U) * 210ULL, col % 256U);
     case WeightFormat::exl3_mul1:
         return exl3::rotated_at(v, col, row); // rotated panels only; linear dispatch applies transforms
+        default: break;
     }
     return bit_cast<float>(0x7fc00000U);
 }

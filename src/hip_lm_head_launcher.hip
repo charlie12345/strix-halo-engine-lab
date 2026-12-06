@@ -1,3 +1,4 @@
+#include "strix/weight/decoder_format.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/numeric/bf16_bits.hpp"
@@ -56,17 +57,7 @@ using hip_ggml::Q8Block;
 using hip_ggml::IQ4NLBlock;
 using hip_ggml::IQ4XSBlock;
 
-enum class WeightKind {
-    f32,
-    f16,
-    bf16,
-    q8_0,
-    iq4_nl,
-    iq4_xs,
-#define STRIX_GGML_KIND_ENUM(kind, type) kind,
-    STRIX_GGML_KINDS_K(STRIX_GGML_KIND_ENUM) STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_ENUM)
-#undef STRIX_GGML_KIND_ENUM
-};
+using WeightKind = ::strix::weight::DecoderFormat;
 
 void hash_u64(
     std::uint64_t& hash,
@@ -1175,6 +1166,7 @@ void launch_by_weight(
         return;
     STRIX_GGML_KINDS_K(STRIX_GGML_KIND_CASE) STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_CASE)
 #undef STRIX_GGML_KIND_CASE
+        default: break;
     }
     throw std::logic_error(
         "unreachable LM-head weight kind");
@@ -2002,6 +1994,7 @@ void launch_hip_mtp_lm_head(const MtpNativeContext& c,void* stream) {
 #define STRIX_GGML_KIND_CASE(KIND, type) case WeightKind::KIND:launch.template operator()<WeightKind::KIND>();break;
     STRIX_GGML_KINDS_K(STRIX_GGML_KIND_CASE) STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_CASE)
 #undef STRIX_GGML_KIND_CASE
+        default: break;
     }
     check_hip(hipGetLastError(),"MTP native LM head launch");
 }

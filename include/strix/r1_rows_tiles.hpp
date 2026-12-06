@@ -32,7 +32,14 @@ namespace strix::r1_rows_tiles {
 inline constexpr unsigned table_rows = 17U;
 
 constexpr unsigned format_bit(weight::microscaled::MatrixFormat format) {
-    return 1U << static_cast<unsigned>(format);
+    using Format = weight::microscaled::MatrixFormat;
+    switch (format) {
+        case Format::nvfp4: return 1U << 0U;
+        case Format::mxfp8: return 1U << 1U;
+        case Format::sp3: return 1U << 2U;
+        case Format::affine4: return 1U << 3U;
+        default: return 0U;
+    }
 }
 // The declaration's name of a packed format ("nvfp4", "mxfp8"), or 0 when it names none.
 constexpr unsigned format_bit(std::string_view name) {

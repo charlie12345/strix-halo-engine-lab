@@ -520,6 +520,7 @@ inline bool fits_tile(unsigned layer, typename Config::Projection projection, co
         if constexpr (has_affine4<Config, Backend>)
             return Backend::template fits_matrix_tile<MatrixFormat::affine4>(tile, inputs, outputs);
         break;
+        default: break;
     }
     return false;
 }
@@ -550,6 +551,7 @@ inline typename Backend::Status project(unsigned layer, const A& args, typename 
             else return Backend::template launch_projection<MatrixFormat::affine4>(args, stream);
         }
         break;
+        default: break;
     }
     return Backend::invalid_value;
 }
@@ -696,6 +698,7 @@ inline typename Backend::Status project_activated(unsigned layer, const A& args,
                 else return Backend::template launch_activated<MatrixFormat::affine4>(args, stream);
             }
             break;
+            default: break;
         }
     } else {
         (void)layer, (void)args, (void)stream;
@@ -727,6 +730,7 @@ inline typename Backend::Status project_image(unsigned layer, const A& args, typ
         case MatrixFormat::affine4:
             if constexpr (has_affine4<Config, Backend>) return Backend::template launch_image<MatrixFormat::affine4>(args, stream);
             break;
+            default: break;
         }
     } else {
         (void)layer, (void)args, (void)stream;

@@ -30,6 +30,12 @@ template <class F> bool throws(F&& f) {
 using namespace strix::graph;
 namespace t = strix::graph::trait;
 
+static_assert(format_identity_code(Format::none) == 0 && format_identity_code(Format::f32) == 1 &&
+              format_identity_code(Format::f16) == 2 && format_identity_code(Format::bf16) == 3 &&
+              format_identity_code(Format::q8_0) == 4 && format_identity_code(Format::q4_k) == 5 &&
+              format_identity_code(Format::q6_k) == 6 && format_identity_code(Format::iu4) == 7 &&
+              format_identity_code(Format::nvfp4) == 8 && format_identity_code(Format::mxfp8) == 9);
+
 // Qwen 27B dense decode layer (src/qwen35/hip/engine.hip decode loop): GDN layers project xn to {qkv, z} (IU4), beta,
 // alpha (48 outputs: not an IU4 shape); gated attention layers to {q (+gate), k, v}; the MLP to {gate, up}, down.
 // Test fixture (not the family's declaration). Only the projection part is declared in full;

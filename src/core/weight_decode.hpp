@@ -18,6 +18,7 @@
 //         block base exponent and a 4-bit offset (or a raw exponent byte of the escape table), so the same weight bits.
 //         Every load is a 4-byte aligned word (the row pitch, 196 and all field offsets are multiples of 4).
 #include "strix/weight/formats/bf16_exponent_band.hpp"
+#include "strix/weight/decoder_format.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
 #include "strix/weight/host_lowbit.hpp"
 
@@ -40,7 +41,7 @@
 
 namespace strix::core::weight_decode {
 
-enum class Format : std::uint8_t { bf16, q8_0, q4_g64, q6_g64, e4m3_b128, mxfp4_b32, sp2_b32, bf16_band128 };
+using Format = ::strix::weight::DecoderFormat;
 enum class HalfScale : std::uint8_t { hardware, software };
 // The shared Q4 operand source trait. Other formats keep their incumbent source.
 enum class Q4Source : std::uint8_t { packed_alu, expanded_global, expanded_texture };

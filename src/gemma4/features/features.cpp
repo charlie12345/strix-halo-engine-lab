@@ -52,6 +52,18 @@ Json floats(std::span<const float> values) {
     }
     return out;
 }
+unsigned route_format_code(WeightFormat format) {
+    // The feature receipt hashes the original Gemma format ordinals.
+    switch (format) {
+        case WeightFormat::bf16: return 0;
+        case WeightFormat::f32: return 1;
+        case WeightFormat::q8_0: return 2;
+        case WeightFormat::q4_k: return 3;
+        case WeightFormat::q6_k: return 4;
+        case WeightFormat::exl3_mul1: return 5;
+        default: throw std::invalid_argument("unsupported feature weight format");
+    }
+}
 Json row_json(const HiddenRow& row, bool data) {
     Json j(Json::Object{{"branch_position",std::uint64_t(row.branch_position)},{"absolute_position",row.absolute_position}});
     if (data) j.set("hidden",floats(row.values));
@@ -69,7 +81,7 @@ Identity freeze(const ModelManifest& model, std::string tokenizer_hash) {
     i.chat_template = STRIX_G4_FEATURE_TEMPLATE_HASH;
     std::string route;
     for (const auto& t : model.tensors) {
-        route += t.name+":"+std::to_string(int(t.view.format))+":"+std::to_string(t.view.row_bytes);
+        route += t.name+":"+std::to_string(route_format_code(t.view.format))+":"+std::to_string(t.view.row_bytes);
         for (auto d : t.shape) route += ":"+std::to_string(d);
         route += "\n";
     }

@@ -17,6 +17,7 @@
 // fails closed on the card exactly as when the card computes the expert). Like the card (down_rows_kernel returns when
 // the job summary has a failure), the down phase is then skipped for the whole job: rawdots stay untouched.
 // Model-agnostic: shapes come from Shape, formats from the stored tensor types; a model adapter only fills LayerWeights.
+#include "strix/weight/decoder_format.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -25,8 +26,8 @@
 
 namespace strix::cpu::expert {
 
-enum class GateFormat : std::uint8_t { q4_k, q5_k };
-enum class DownFormat : std::uint8_t { q5_1, q8_0 };
+using GateFormat = ::strix::weight::DecoderFormat;
+using DownFormat = ::strix::weight::DecoderFormat;
 
 struct Shape {
     std::uint32_t hidden = 0;  // multiple of 256

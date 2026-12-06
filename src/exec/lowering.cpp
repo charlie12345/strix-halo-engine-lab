@@ -35,6 +35,7 @@ std::string_view format_name(Format f) noexcept {
     case Format::iu4: return "iu4";
     case Format::nvfp4: return "nvfp4";
     case Format::mxfp8: return "mxfp8";
+    default: break;
     }
     return "?";
 }
@@ -100,6 +101,7 @@ weight::FormatId format_id(Format f) noexcept {
     case Format::iu4: return {"gguf.iu4_g64.strix", 1U};
     case Format::nvfp4: return {"nvidia.nvfp4", 1U};
     case Format::mxfp8: return {"block.mxfp8.e4m3-e8m0.g32", 1U};
+    default: break;
     }
     return {"", 0U};
 }

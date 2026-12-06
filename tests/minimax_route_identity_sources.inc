@@ -11,7 +11,7 @@
 // tools/bench/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
-{"CMakeLists.txt", 0x2ff108530f1559aaULL},
+{"CMakeLists.txt", 0x768dc206a9677b36ULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0xd317bdce3dc95618ULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -152,7 +152,7 @@
 {"src/dist_communicator.cpp", 0xd799acf009244f03ULL},
 {"src/ernie/hip/dspark/ernie_dspark_binding.hpp", 0x961ba34fef657cabULL},
 {"src/ernie/hip/dspark/ernie_dspark_device.hpp", 0x6e0167ea766624d7ULL},
-{"src/hip/weight/trellis_sources.hpp", 0x2733a04fd2761ebcULL},
+{"src/hip/weight/trellis_sources.hpp", 0x5b03c79c2e318fb3ULL},
 {"src/hip_minimax_moe.hip", 0xcfab9f17d572adf1ULL},
 {"src/hip_minimax_msa.hip", 0xcc565bb456187e4aULL},
 {"src/minimax/attn/index_proj.hip", 0xd1e8ffae650cfad3ULL},
@@ -272,7 +272,7 @@
 {"src/moe_core/grouped_calibration.hpp", 0x79695c9a0da056dcULL},
 {"src/moe_core/grouped_core.hpp", 0xf5947683f07877daULL},
 {"src/moe_core/grouped_decode_plan.hpp", 0x532627331a84a719ULL},
-{"src/moe_core/grouped_dispatch.hpp", 0x6074b7678c1b527dULL},
+{"src/moe_core/grouped_dispatch.hpp", 0x7212323472e28e0bULL},
 {"src/moe_core/grouped_f16.hpp", 0xa544f9e95b00a5f1ULL},
 {"src/moe_core/grouped_f16_skew.hpp", 0x865d85440b4c04adULL},
 {"src/moe_core/grouped_integer_decode.hpp", 0xc99bf303c5820a48ULL},
@@ -284,7 +284,7 @@
 {"src/moe_core/grouped_microscaled_rows.hpp", 0xcddfcf3a1dd2e691ULL},
 {"src/moe_core/grouped_mxfp8.hpp", 0x25d60a487dc6c740ULL},
 {"src/moe_core/grouped_plan_tile.hpp", 0x8c972429bc0f0120ULL},
-{"src/moe_core/grouped_policy.hpp", 0xc1b1105e1c373098ULL},
+{"src/moe_core/grouped_policy.hpp", 0xad27a93518276f15ULL},
 {"src/moe_core/grouped_row_image.hpp", 0x2432afa7ab7f4d85ULL},
 {"src/moe_core/grouped_row_iu4.hpp", 0xa14322713070a5f5ULL},
 {"src/moe_core/grouped_rows.hpp", 0x74043f8928e78c73ULL},

@@ -1,4 +1,5 @@
 #include "strix/spec/mtp/hip_mtp_prime_rows.hpp"
+#include "strix/weight/decoder_format.hpp"
 #include "strix/numeric/bf16_bits.hpp"
 #include <type_traits>
 #include "strix/spec/mtp/hip_mtp_native_validation.hpp"
@@ -37,16 +38,7 @@ constexpr std::uint64_t fnv_prime =
 using hip_ggml::Q8Block;
 using hip_ggml::IQ4XSBlock;
 
-enum class EmbeddingWeightKind {
-    f32,
-    f16,
-    bf16,
-    q8_0,
-    iq4_xs,
-#define STRIX_GGML_KIND_ENUM(kind, type) kind,
-    STRIX_GGML_KINDS_K(STRIX_GGML_KIND_ENUM) STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_ENUM) STRIX_GGML_KIND_ENUM(iq4_nl, 20)
-#undef STRIX_GGML_KIND_ENUM
-};
+using EmbeddingWeightKind = ::strix::weight::DecoderFormat;
 
 void hash_u64(
     std::uint64_t& hash,
@@ -363,6 +355,7 @@ void launch_graph_by_kind(
         launch_graph_typed<Output, EmbeddingWeightKind::KIND>(config, weights, vocabulary_size, context_tokens, arguments, output, status, stream); break;
     STRIX_GGML_KINDS_K(STRIX_GGML_KIND_CASE) STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_CASE) STRIX_GGML_KIND_CASE(iq4_nl, 20)
 #undef STRIX_GGML_KIND_CASE
+        default: break;
     }
 }
 
@@ -523,6 +516,7 @@ void launch_by_weight(
         return;
     STRIX_GGML_KINDS_K(STRIX_GGML_KIND_CASE) STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_CASE) STRIX_GGML_KIND_CASE(iq4_nl, 20)
 #undef STRIX_GGML_KIND_CASE
+        default: break;
     }
     throw std::logic_error(
         "unreachable embedding weight kind");
@@ -720,6 +714,7 @@ void launch_rows_by_weight(EmbeddingWeightKind kind, const RuntimeTensorBinding&
 #define STRIX_GGML_KIND_CASE(KIND, type)     case EmbeddingWeightKind::KIND: launch_rows_typed<Output, EmbeddingWeightKind::KIND>(weight, config, rows, output, pitch); return;
     STRIX_GGML_KINDS_K(STRIX_GGML_KIND_CASE) STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_CASE) STRIX_GGML_KIND_CASE(iq4_nl, 20)
 #undef STRIX_GGML_KIND_CASE
+        default: break;
     }
     throw std::logic_error("unreachable embedding weight kind");
 }
@@ -974,6 +969,7 @@ void launch_hip_mtp_embedding(const MtpNativeContext& c,std::uint32_t token,void
 #define STRIX_GGML_KIND_CASE(KIND, type) case EmbeddingWeightKind::KIND:launch.template operator()<EmbeddingWeightKind::KIND>();break;
     STRIX_GGML_KINDS_K(STRIX_GGML_KIND_CASE) STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_CASE) STRIX_GGML_KIND_CASE(iq4_nl, 20)
 #undef STRIX_GGML_KIND_CASE
+        default: break;
     }
     check_hip(hipGetLastError(),"MTP native embedding launch");
 }
@@ -1009,6 +1005,7 @@ void launch_hip_mtp_embedding_rows(std::span<const MtpNativeContext> contexts,st
 #define STRIX_GGML_KIND_CASE(KIND, type) case EmbeddingWeightKind::KIND:launch.template operator()<EmbeddingWeightKind::KIND>();break;
     STRIX_GGML_KINDS_K(STRIX_GGML_KIND_CASE) STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_CASE) STRIX_GGML_KIND_CASE(iq4_nl, 20)
 #undef STRIX_GGML_KIND_CASE
+        default: break;
     }
     check_hip(hipGetLastError(),"MTP embedding batch launch");
 }
@@ -1036,6 +1033,7 @@ template<class Rows> void enqueue_mtp_embedding_rows_to(const MtpNativeContext& 
 #define STRIX_GGML_KIND_CASE(KIND, type) case EmbeddingWeightKind::KIND:launch.template operator()<EmbeddingWeightKind::KIND>();break;
     STRIX_GGML_KINDS_K(STRIX_GGML_KIND_CASE) STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_CASE) STRIX_GGML_KIND_CASE(iq4_nl, 20)
 #undef STRIX_GGML_KIND_CASE
+        default: break;
     }
 }
 }
@@ -1085,6 +1083,7 @@ void launch_hip_mtp_embedding_device(const MtpNativeContext& c,const std::uint32
 #define STRIX_GGML_KIND_CASE(KIND, type) case EmbeddingWeightKind::KIND:launch.template operator()<EmbeddingWeightKind::KIND>();break;
     STRIX_GGML_KINDS_K(STRIX_GGML_KIND_CASE) STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_CASE) STRIX_GGML_KIND_CASE(iq4_nl, 20)
 #undef STRIX_GGML_KIND_CASE
+        default: break;
     }
     check_hip(hipGetLastError(),"MTP device-token embedding launch");
 }
@@ -1107,6 +1106,7 @@ void with_table_kind(std::uint32_t ggml_type, HipActivationStorage output, F&& f
 #define STRIX_GGML_KIND_CASE(KIND, type) case EmbeddingWeightKind::KIND: by_output.template operator()<EmbeddingWeightKind::KIND>(); return;
     STRIX_GGML_KINDS_K(STRIX_GGML_KIND_CASE) STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_CASE) STRIX_GGML_KIND_CASE(iq4_nl, 20)
 #undef STRIX_GGML_KIND_CASE
+        default: break;
     }
     throw std::logic_error("unreachable embedding weight kind");
 }

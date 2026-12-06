@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/weight/decoder_format.hpp"
 #include "strix/lowprec/q6p32.hpp"
 
 #include <cstddef>
@@ -7,12 +8,12 @@
 
 namespace strix::core::screened_head_candidates {
 
-enum class Format : std::uint8_t { none, int8_row, q6p32 };
+using Format = ::strix::weight::DecoderFormat;
 
 struct View {
     const std::uint8_t* data{};
     const float* scales{};
-    Format format{};
+    Format format = Format::none;
     bool tiled{};
 };
 
@@ -21,6 +22,7 @@ constexpr std::size_t row_bytes(Format format, unsigned width) noexcept {
         case Format::int8_row: return width;
         case Format::q6p32: return static_cast<std::size_t>(q6p::q6p32_bytes(1U, width));
         case Format::none: return 0U;
+        default: break;
     }
     return 0U;
 }

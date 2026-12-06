@@ -50,6 +50,7 @@
 #include "qwen_tier_adapter.hpp"
 #include "strix/model_data/qwen3_8_flash_next.hpp"
 #include "strix/residency/hybrid_budget.hpp"
+#include "strix/serve/startup_phases.hpp"
 #include <filesystem>
 #include <optional>
 #include "strix/cuda/vram_guard.hpp"
@@ -1618,6 +1619,7 @@ ResidencyPlan plan_residency(const Config& config) {
 }
 
 Prefill::Prefill(const Config& config) : impl_(std::make_unique<Impl>()) {
+    const serve::StartupStage model_load{"model_load"};
     auto& m = *impl_;
 #if STRIX_QWEN_EXP_SHAPE != 0
     {   // A described shape's build (cmake STRIX_QWEN_CUDA_SHAPES): opt-in admission + one startup receipt line.

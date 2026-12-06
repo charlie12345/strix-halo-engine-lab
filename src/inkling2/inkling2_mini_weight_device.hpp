@@ -5,6 +5,7 @@
 #include "strix/device/runtime.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include "strix/serve/resident_arithmetic.hpp"
+#include "strix/serve/startup_phases.hpp"
 #include "strix/weight/sp4_split_k_profile.hpp"
 #include "strix/model_content_hash.hpp"
 
@@ -142,6 +143,7 @@ auto load_mini_weights(const std::string& model, weight::WeightLoadPlan& plan, p
                        const MiniWeightOptions& options, const weight::WeightLoadScope& scope,
                        weight::WeightLoadExtent extent, [[maybe_unused]] std::string_view route, Load load,
                        serve::ResidentArithmeticPolicy served_arithmetic = {}) {
+    const serve::StartupStage model_load{"model_load"};
     const bool lowbit = mini_lowbit_storage(plan.storage) || mini_lowbit_storage(plan.head_storage);
     const auto resolution = profile::resolve(kMiniProfile, options.tier);
     const auto arithmetic = core::resident_lowbit_arithmetic(resolution);

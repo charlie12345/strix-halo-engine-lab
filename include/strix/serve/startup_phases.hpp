@@ -113,19 +113,30 @@ private:
 }
 
 // Timestamp both ends because independent startup stages can overlap.
+class StartupStage {
+public:
+    explicit StartupStage(const char* stage) noexcept : stage_(stage) {
+        if (startup_receipt_enabled()) start_ = StartupPhases::Clock::now();
+    }
+    StartupStage(const StartupStage&) = delete;
+    StartupStage& operator=(const StartupStage&) = delete;
+
+    ~StartupStage() {
+        if (!start_) return;
+        const auto end = StartupPhases::Clock::now();
+        const double elapsed_ms = std::chrono::duration<double, std::milli>(end - *start_).count();
+        std::fprintf(stderr, "serve startup stage=%s begin_ns=%lld end_ns=%lld elapsed_ms=%.6f\n",
+                     stage_, startup_stamp_ns(*start_), startup_stamp_ns(end), elapsed_ms);
+    }
+
+private:
+    const char* stage_;
+    std::optional<StartupPhases::Clock::time_point> start_;
+};
+
 template <class Work>
 decltype(auto) measure_startup(const char* stage, Work&& work) {
-    struct Timer {
-        const char* stage;
-        StartupPhases::Clock::time_point start;
-        ~Timer() {
-            const auto end = StartupPhases::Clock::now();
-            std::fprintf(stderr, "serve startup stage=%s begin_ns=%lld end_ns=%lld\n",
-                         stage, startup_stamp_ns(start), startup_stamp_ns(end));
-        }
-    };
-    if (!startup_receipt_enabled()) return std::invoke(std::forward<Work>(work));
-    const Timer timer{stage, StartupPhases::Clock::now()};
+    const StartupStage timer{stage};
     return std::invoke(std::forward<Work>(work));
 }
 

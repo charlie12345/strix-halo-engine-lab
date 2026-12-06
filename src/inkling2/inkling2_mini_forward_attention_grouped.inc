@@ -282,13 +282,23 @@
         // Resident Q8_0 weights use the plain adapter.
         const auto prepare_with = [&](const auto& body) {
             // Site qkv_join of the visit cut: a decode window issues its groups the same way (rows 2..8).
-            if (rows_profile_ && (rows == 1U || qkv_join_site_enabled(rows)) && !lowbit_chunk() && !integer_dense &&
-                !tensor_layer) {
+            // A low-precision prompt plan on the linears (native.e4m3) is another projection family: no join.
+            if (rows_profile_ && (rows == 1U || (qkv_join_site_enabled(rows) && native.e4m3 == nullptr)) &&
+                !lowbit_chunk() && !integer_dense && !tensor_layer) {
+                // Sites norm_join / read_norm_join: the held producer of this window's input rows joins the
+                // batch's one launch, or runs on its own first (join_input.separate) where the form is declined.
+                detail::MiniJoinInput join_input{};
+                const bool held = bind_join_input(join_input, rows);
                 const detail::MiniResidentGqaBackend<detail::MiniPreparedCudaProjectionBatch> batch{
                     // No K-split scratch: Bf16RowsSplit and the split_k fixture serve force_multirow only.
-                    {native, rows, *rows_profile_, std::span<float>{}}, adapter.null_applications};
-                return body(batch);
+                    {native, rows, *rows_profile_, std::span<float>{}, held ? &join_input : nullptr},
+                    adapter.null_applications};
+                const auto status = body(batch);
+                if (join_input.joined) joined_layer_inputs();
+                else flush_layer_inputs();  // a body that never reached finish_projections
+                return status;
             }
+            flush_layer_inputs();
             return body(adapter);
         };
         unsigned* operand_failure = nullptr;  // CUDA validates with the append.
@@ -519,6 +529,7 @@
                                    route_.attention_rows >= rows &&
                                    mini_cuda_bias_in_attention(rows, device_position, work.relative_features, bias_weights);
             if (projected_route) {
+                flush_layer_inputs();
                 auto ran = MiniCudaAttentionRoute::image;
                 check(dispatch_mini_cuda_attention(
                     visit, image_of(*single, 0U), single->state.kv, work.relative_features, bias_weights, failure, stream_,

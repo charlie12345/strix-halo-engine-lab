@@ -76,6 +76,12 @@ constexpr bool fits_sparse_decode(const Args& a) {
            a.rows <= a.rows_per_tile && std::uint64_t{a.rows} * a.top_k <= kSparseAssignments;
 }
 
+// On a failed plan (repeated expert, expert out of range, non-finite weight, route status) the one-launch plan and
+// the PackedPlan chain both raise the failure word and publish zero tiles; the BITS they raise can differ (this plan
+// ORs the row's route status into kInvalid). That is unobservable: every reader of the word on this backend tests it
+// against zero (the tile kernels' early return in cuda/core/mma_tile_projection_body.inc and mma_tile.cuh, the
+// combine, the host's flag check), never a particular bit. A consumer that decodes failure bits must exclude the
+// one-launch plan first (pinned by the `faults` column of the fixture's plan cell: word != 0 and zero tiles, both).
 // Admission of the one-launch plan on a backend without the register decode: the chunk fits the two bit planes, one
 // descriptor per expert (rows <= rows_per_tile), experts in whole waves, plain publication, no histogram verdict.
 constexpr bool sparse_plan_admits(const device_grouped::Args& args) {

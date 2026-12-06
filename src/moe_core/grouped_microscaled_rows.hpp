@@ -336,24 +336,56 @@ struct Args {
     const unsigned* activation_begins{};  // CSR descriptor -> first expert-major assignment.
 };
 
-// The down projection with the expert activation as its row prologue (CUDA decode-form tile): tile rows whose
-// descriptor output is gate_up + offset read their [gate | up] FP32 rows there (the gate-up projection's output, which
-// the descriptors alias: 2 x inputs == outputs) and store their sums at out + offset.
+// The down projection with the expert activation as its row prologue (CUDA tile): a tile row whose descriptor input is
+// image + a x input_row (the BF16 activation row of assignment a that the activation launch would have stored) reads
+// the [gate | up] FP32 row of that same assignment at gate_up + a x gate_up_row, the activation launch's own input, and
+// stores its sums at out + (descriptor output - gate_up). The assignment comes from the descriptor's INPUT, so a plan
+// whose down outputs are permuted against its inputs still activates the row the separate down would have read.
 struct ActivatedDown {
     const float* gate_up{};  // base of the gate-up FP32 rows = base of the descriptors' outputs
     float* out{};            // base of the down rows of this launch, disjoint from gate_up
     float gate_cap{};
     float up_cap{};
+    const std::uint16_t* image{};  // base the descriptors' inputs address (never read: the activation is computed)
+    std::size_t gate_up_row{};     // elements between [gate | up] rows (the activation launch's input stride)
+    // FAST class only (lever moe-route-fold, never EXACT): the route weight of the row's assignment multiplies the
+    // activation before its BF16 store (expert_activation::encode<.., Weighted>), so the down rows arrive weighted
+    // and the combine adds them unweighted. Null: the exact form. [assignment], expert-major (the plan's weights).
+    const float* weights{};
 };
 
-// Shape of the prologue form: the [gate | up] row is exactly one output row, the decode-form tile holds every row of
-// a descriptor, and the caps are those of a softcapped SwiGLU. `rows`, `output_tile`: the backend's decode form.
+// Shape of the prologue form: a [gate | up] row holds both halves, the tile holds every row of a descriptor, and the
+// caps are those of a softcapped SwiGLU. `rows`, `output_tile`: the backend's tile form. `out` receives output rows at
+// the descriptors' offsets from gate_up (outputs == 2 x inputs: one [gate | up] row is one output row).
 constexpr bool activated_down_admits(const Args& args, const ActivatedDown& source, unsigned rows, unsigned output_tile) {
     return source.gate_up != nullptr && source.out != nullptr && source.out != source.gate_up &&
+           source.image != nullptr && source.gate_up_row >= 2U * std::size_t{args.inputs} &&
            args.inputs != 0U && args.outputs == 2U * args.inputs && args.outputs % output_tile == 0U &&
            args.max_tile_rows != 0U && args.max_tile_rows <= rows && args.form == Form::bf16_tile &&
            args.arithmetic == Arithmetic::bf16 && args.activation == moe::ExpertActivation::softcapped_swiglu &&
            !args.rebase_from && !args.rebase_to && source.gate_cap > 0.0F && source.up_cap > 0.0F;
+}
+
+// The gate-up projection with the gather as its row prologue (CUDA tile; visit cut, site gather_gate_up): a tile row
+// whose descriptor input is image + a x input_row (the gathered BF16 copy of assignment a's token row, which the
+// gather launch would have stored) reads the FP32 token row assignment_rows[a] of `input` and encodes each element
+// with the gather's function (weight::scalar_float::bf16_encode): the same BF16 A pairs, no gathered copy.
+struct GatheredGateUp {
+    const float* input{};                    // source token rows, FP32 (the gather's input)
+    std::size_t input_stride{};              // elements
+    const std::uint32_t* assignment_rows{};  // expert-major assignment -> source token (the gather's map)
+    const std::uint16_t* image{};            // base the descriptors' inputs address (never read, never written)
+};
+
+// Shape of the gathered form: the tile holds every row of a descriptor (`rows`, `output_tile`: the backend's tile
+// form), BF16 arithmetic without a rebase, and token rows that hold a whole input row.
+constexpr bool gathered_gate_up_admits(const Args& args, const GatheredGateUp& source, unsigned rows,
+                                       unsigned output_tile) {
+    return source.input != nullptr && source.assignment_rows != nullptr && source.image != nullptr &&
+           args.inputs != 0U && args.inputs % 2U == 0U && source.input_stride >= args.inputs &&
+           args.outputs != 0U && args.outputs % output_tile == 0U && args.max_tile_rows != 0U &&
+           args.max_tile_rows <= rows && args.form == Form::bf16_tile && args.arithmetic == Arithmetic::bf16 &&
+           !args.rebase_from && !args.rebase_to && !args.pair_rows;
 }
 
 // Args of a gate-up whose tiles read their input rows in place: a tile whose input is gather_from + first x input_row

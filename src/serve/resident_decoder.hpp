@@ -1863,6 +1863,8 @@ public:
     }
 
     void set_integer_projection(IntegerSelection selection, profile::Name tier) {
+        if constexpr (requires { backend_.bind_route_fold(Model::integer_tier(tier)); })
+            backend_.bind_route_fold(Model::integer_tier(tier));
         if (!selection.active()) return;
         backend_.set_integer_projection(selection, Model::integer_tier(tier));
 #if !defined(__HIPCC__)

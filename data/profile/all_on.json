@@ -48,5 +48,6 @@
   {"row":"Qwen QSA attention budget 1536 (opt-in)","lever":"qwen_qsa_budget_1536","class":"fast","gate":"pending","engines":["qwen"],"backends":["hip"],"phase":"prefill","env":"STRIX_QPF2K_QSA_BUDGET","value":"1536","quality":"attention budget 1536; qualification in progress","needs":[]},
   {"row":"KV precision FP8 (separate toggle)","lever":"kv_fp8","class":"kv","gate":"none","engines":["*"],"backends":["hip","cuda"],"phase":"any","default_tiers":["turbo"]},
   {"row":"Visit cut: row-local launches join their neighbours","lever":"visit_cut","class":"unclassified","gate":"none","engines":["inkling2-mini"],"backends":[],"phase":"decode","reason":"exact by construction; the device identity cell has not run yet"},
-  {"row":"Persistent visit kernel (CUDA)","lever":"persistent_visit","class":"unclassified","gate":"none","engines":["inkling2-mini"],"backends":[],"phase":"decode","reason":"needs the device's measured launch and grid-barrier costs; no measurement yet"}
+  {"row":"Persistent visit kernel (CUDA)","lever":"persistent_visit","class":"unclassified","gate":"none","engines":["inkling2-mini"],"backends":[],"phase":"decode","reason":"needs the device's measured launch and grid-barrier costs; no measurement yet"},
+  {"row":"MoE route weight in the expert activation (CUDA)","lever":"moe_route_fold","class":"unclassified","gate":"none","engines":["inkling2-mini"],"backends":[],"phase":"decode","reason":"changes bits; needs the composite FAST gate v2 receipt on held-out rows"}
 ]

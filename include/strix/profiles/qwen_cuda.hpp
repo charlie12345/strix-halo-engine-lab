@@ -151,13 +151,11 @@ inline constexpr Lever table[] = {
      .kind = Kind::exact, .ready = {true, true, true, true}, .runnable = {true, true, true, true},
      .target = "", .off = "0",
      .source = "wide 128-row tile form of the tensor-core GSQ experts: exact by construction (bitwise the tile form); timing pending", .identity = {{{"0", "v1"}}}},
-    // FP32 residual streams and router input (the HIP row of the same name; route admission in
-    // strix/residual_precision_route.hpp, Backend::cuda). The CUDA HC and router kernels keep BF16 streams
-    // (src/cuda/models/qwen/qwen_hc.cu), so the row is listed and refused here: an explicit request never runs silently BF16.
+    // FP32 residual streams and router input for resident target decode and verify. Explicit FAST/TURBO only.
     {.name = "decode_f32_residual", .env = "STRIX_QWEN_DECODE_F32_RESIDUAL", .option = "", .value = {},
      .builtin = "0", .kind = Kind::bit_changing, .ready = {true, false, true, false},
-     .runnable = {false, false, false, false}, .target = "fp32-residual-router-v1", .off = "0",
-     .source = "HIP opt-in FP32 HC streams and router input; not implemented on CUDA (BF16 HC streams)",
+     .runnable = {false, true, false, true}, .target = "fp32-residual-router-v1", .off = "0",
+     .source = "opt-in FP32 HC streams and router input in CUDA resident target decode and verify; gate pending",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "fp32-residual-router-v1"}}},
      .omit_builtin_ladder = true},
 };

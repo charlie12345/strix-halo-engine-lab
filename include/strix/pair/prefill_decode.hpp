@@ -9,10 +9,14 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <functional>
+#include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -141,12 +145,15 @@ struct Budget {
 
 // Window compute times exclude staging and wire waits. Uses the same two-slot and delayed-ACK ordering as Pipe.
 // This prices only transport. Supply a loaded-link calibration and measure D2H/H2D, checksum and queueing separately.
-[[nodiscard]] inline Budget budget(const Plan& plan, const dist::LinkCost& link, std::span<const double> window_us) {
+[[nodiscard]] inline Budget budget(const Plan& plan, const dist::LinkCost& link, std::span<const double> window_us,
+                                   bool landing_vote = false) {
     if (!link.valid() || link.us_per_byte == 0.0 || window_us.size() != plan.windows().size())
         throw std::invalid_argument("prefill/decode: measured link and window times are required");
     constexpr std::uint64_t overhead = sizeof(PipeHeader) + 2U * sizeof(std::uint32_t) + 2U * sizeof(std::uint64_t);
     Budget result;
-    double compute = 0.0, producer = link.exchange_us(sizeof(detail::Hello)), wire = producer;
+    double compute = 0.0, producer = link.exchange_us(sizeof(detail::Hello));
+    if (landing_vote) producer += link.exchange_us(sizeof(std::uint64_t) * 2U);
+    double wire = producer;
     result.wire_us = wire;
     for (std::size_t win = 0; win < window_us.size(); ++win) {
         const auto elapsed = window_us[win];
@@ -172,7 +179,12 @@ struct Budget {
 struct Request {
     std::uint64_t id;
     state::ImportBinding binding;
+    // Engages the admission handshake. Zero asks for prompt backing only.
+    std::optional<std::uint64_t> lookahead_rows{};
 };
+
+enum class TransferResult { committed, retry };
+using ReserveLanding = std::function<std::shared_ptr<void>(std::uint64_t)>;
 
 namespace detail {
 inline constexpr std::uint64_t version = 1;
@@ -181,11 +193,27 @@ inline constexpr std::uint64_t magic = 0x5354524958504644ULL; // STRIXPFD
 inline void agree(dist::Transport& link, const Plan& plan, const Request& request, std::uint64_t role) {
     if (!link.supports_peer_abort() || request.id == 0U || request.binding == state::ImportBinding{})
         throw std::invalid_argument("prefill/decode: request binding and abortable transport are required");
-    Hello local{magic ^ version, request.id, plan.hash(), role}, remote{};
+    const auto negotiation = version + (request.lookahead_rows ? 1U : 0U);
+    Hello local{magic ^ negotiation, request.id, plan.hash(), role}, remote{};
     std::memcpy(local.data() + 4, request.binding.data(), request.binding.size());
     link.exchange(std::as_bytes(std::span(local)), std::as_writable_bytes(std::span(remote)));
     local[3] = 1U - role;
     if (remote != local) throw std::runtime_error("prefill/decode: request, role, identity or state schedule differs");
+}
+
+inline std::uint64_t landing_rows(const Plan& plan, const Request& request) {
+    const auto rows = plan.windows().back();
+    const auto lookahead = request.lookahead_rows.value_or(0U);
+    if (lookahead > UINT64_MAX - rows) throw std::length_error("prefill/decode: landing rows overflow");
+    return rows + lookahead;
+}
+
+inline bool landing_vote(dist::Transport& link, std::uint64_t rows, bool ready) {
+    const std::array<std::uint64_t, 2> local{rows, ready ? 1U : 0U};
+    std::array<std::uint64_t, 2> remote{};
+    link.exchange(std::as_bytes(std::span(local)), std::as_writable_bytes(std::span(remote)));
+    if (remote[0] != rows || remote[1] > 1U) throw std::runtime_error("prefill/decode: landing extent differs");
+    return ready && remote[1] == 1U;
 }
 
 inline PipeHeader header(const Plan& plan, std::uint64_t sequence) {
@@ -216,10 +244,12 @@ inline Pipe open_pipe(dist::Transport& link, const Plan& plan, unsigned role, Pi
 // advance runs exactly one native window up to `frontier`. save snapshots the requested bytes into the current slot.
 // continuation writes the native first-step input after the final window and its state have been captured.
 template <class Advance, class Save, class Continuation>
-void send(dist::Transport& link, const Plan& plan, const Request& request, Advance&& advance, Save&& save,
-          Continuation&& continuation, Pipe::Checksum checksum = {}) {
+TransferResult send(dist::Transport& link, const Plan& plan, const Request& request, Advance&& advance, Save&& save,
+                    Continuation&& continuation, Pipe::Checksum checksum = {}) {
     try {
         detail::agree(link, plan, request, 0U);
+        if (request.lookahead_rows && !detail::landing_vote(link, detail::landing_rows(plan, request), true))
+            return TransferResult::retry;
         auto pipe = detail::open_pipe(link, plan, 0U, std::move(checksum));
         for (std::size_t win = 0; win < plan.windows().size(); ++win) {
             advance(plan.windows()[win]);
@@ -238,21 +268,34 @@ void send(dist::Transport& link, const Plan& plan, const Request& request, Advan
             }
         }
         pipe.finish(plan.frames().size());
+        return TransferResult::committed;
     } catch (...) {
         link.abort("prefill/decode: producer failed");
         throw;
     }
 }
 
-// The caller reserves a private decode slot before calling and owns its rollback until publication.
+// The incumbent caller reserves a private decode slot before calling.
+// With negotiated lookahead, acquire it through reserve before the producer
+// runs a window. An empty lease returns retry on both ends with no state sent.
+// publish receives the lease and takes ownership together with the continuation.
 // restore must finish using each span before it returns. publish atomically installs the complete request and
 // must either succeed or throw before making it visible. The final ACK denotes publication; if the ACK is lost,
 // the sender's outcome is unknown and the scheduler must deduplicate by Request::id before retrying.
 template <class Restore, class Publish>
-void receive(dist::Transport& link, const Plan& plan, const Request& request, Restore&& restore, Publish&& publish,
-             Pipe::Checksum checksum = {}) {
+TransferResult receive(dist::Transport& link, const Plan& plan, const Request& request, Restore&& restore, Publish&& publish,
+                       Pipe::Checksum checksum = {}, const ReserveLanding& reserve = {}) {
     try {
+        constexpr bool accepts_lease = std::invocable<Publish&, std::span<const std::byte>, std::shared_ptr<void>>;
+        if (request.lookahead_rows && (!reserve || !accepts_lease))
+            throw std::invalid_argument("prefill/decode: landing lease requires reservation and publication hooks");
         detail::agree(link, plan, request, 1U);
+        std::shared_ptr<void> landing;
+        if (request.lookahead_rows) {
+            const auto rows = detail::landing_rows(plan, request);
+            landing = reserve(rows);
+            if (!detail::landing_vote(link, rows, bool(landing))) return TransferResult::retry;
+        }
         auto pipe = detail::open_pipe(link, plan, 1U, std::move(checksum));
         for (std::size_t i = 0; i < plan.frames().size(); ++i) {
             const auto& f = plan.frames()[i];
@@ -262,10 +305,14 @@ void receive(dist::Transport& link, const Plan& plan, const Request& request, Re
                 restore(range, bytes.first(range.bytes));
                 bytes = bytes.subspan(range.bytes);
             }
-            if (f.ranges.empty()) publish(bytes);
+            if (f.ranges.empty()) {
+                if constexpr (accepts_lease) publish(bytes, std::move(landing));
+                else publish(bytes);
+            }
             pipe.release(i);
         }
         pipe.finish(plan.frames().size());
+        return TransferResult::committed;
     } catch (...) {
         link.abort("prefill/decode: decoder failed");
         throw;

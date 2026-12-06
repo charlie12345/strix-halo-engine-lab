@@ -46,9 +46,18 @@ inline bool hip_visit_store_enabled(kv::Form form, unsigned dim) {
            fused_store_enabled();
 }
 
+// The per-head KV store of the prepared GQA glue (one wave32 per head, prepared_gqa_glue_hip.hpp store_paged_head):
+// the fused visit-store forms, plus E4M3 group-32 rows, which the glue packs with the separate store's own pack
+// (kv_pack::pack_head, the write pass of paged_kv::enqueue): same bytes, one launch fewer per visit.
+inline bool hip_glue_store_enabled(kv::Form form, unsigned dim) {
+    return hip_visit_store_enabled(form, dim) ||
+           (form == kv::Form::e4m3_e8m0_g32 && hip_packed_store(dim) && fused_store_enabled());
+}
+
 template <kv::Form Form>
 inline constexpr const char* hip_paged_receipt = Form == kv::Form::int8_token ? "strix-hip-paged-int8/v1" :
-    Form == kv::Form::int4_g16 ? "strix-hip-paged-int4/v1" : "strix-hip-paged-nvfp4/v1";
+    Form == kv::Form::int4_g16 ? "strix-hip-paged-int4/v1" :
+    Form == kv::Form::e4m3_e8m0_g32 ? "strix-hip-paged-fp8/v1" : "strix-hip-paged-nvfp4/v1";
 
 enum class HipStore { validate_write, fused_append, fused_prepare };
 

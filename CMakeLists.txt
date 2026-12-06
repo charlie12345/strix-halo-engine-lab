@@ -1455,6 +1455,13 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-decode-split-fill-tests)
     add_test(NAME strix-decode-split-fill-tests COMMAND strix-decode-split-fill-tests)
     set_tests_properties(strix-decode-split-fill-tests PROPERTIES LABELS "cpu;attn")
+    # TURBO plain decode attention: contiguous E4M3 ring pages, 8-bit KV decode vs BF16, step key splits.
+    add_executable(strix-fp8-ring-decode-tests tests/fp8_ring_decode_tests.cpp)
+    target_include_directories(strix-fp8-ring-decode-tests PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src)
+    target_compile_features(strix-fp8-ring-decode-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-fp8-ring-decode-tests)
+    add_test(NAME strix-fp8-ring-decode-tests COMMAND strix-fp8-ring-decode-tests)
+    set_tests_properties(strix-fp8-ring-decode-tests PROPERTIES LABELS "cpu;attn")
     # Qwen decode on the shared prepared BF16 core: route selection, admission, slot / page bindings, lever identities.
     add_executable(strix-qwen35-decode-attn-core-tests tests/qwen35_decode_attn_core_tests.cpp)
     target_include_directories(strix-qwen35-decode-attn-core-tests PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src)

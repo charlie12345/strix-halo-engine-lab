@@ -33,6 +33,12 @@ struct HipDecodeWmma {
     // routes take the split planner only for one live request (split_fill::sequence_route_admits).
     unsigned live_requests = 0U;
     bool invariant_window = false;  // Window mode: row-invariant BQ16 window tiles (window_identity).
+    // STRIX_HIP_DECODE_STEP_SPLITS (TURBO, attn.hip.decode-step-splits@1): the key splits of a captured one-row step
+    // that the WMMA route declines (the sliding-window visits below its crossover): the step flash runs this many
+    // splits x KV heads work-groups instead of one split per 128 keys. 0 keeps the incumbent rule.
+    unsigned step_splits = 0U;
+    // STRIX_HIP_DECODE_FP8_RING (TURBO): the WMMA route also reads E4M3 group-32 rows (attn.hip.decode-wmma kv=fp8).
+    bool fp8_rows = false;
 
     [[nodiscard]] static constexpr HipDecodeWmma resolve(profile::Name tier, std::string_view arch, bool trial,
                                                           bool row_schedule = false, bool invariant_window = false) {
@@ -42,12 +48,16 @@ struct HipDecodeWmma {
     }
 
     [[nodiscard]] constexpr bool admits(kv::Form form) const {
-        return enabled && (form == kv::Form::bf16 || form == kv::Form::int8_token);
+        return enabled && (form == kv::Form::bf16 || form == kv::Form::int8_token ||
+                           (fp8_rows && form == kv::Form::e4m3_e8m0_g32));
     }
 
     [[nodiscard]] constexpr HipDecodeWmma for_decode(bool decoding, bool independent = false) const {
-        return {enabled && decoding, independent || row_schedule, 0U, row_schedule, split_fill_cus, live_requests,
-                invariant_window};
+        auto result = *this;
+        result.enabled = enabled && decoding;
+        result.independent_rows = independent || row_schedule;
+        result.max_window_rows = 0U;
+        return result;
     }
 
     // The step's live request count, stamped by the shared step binder of any engine that resolves this route

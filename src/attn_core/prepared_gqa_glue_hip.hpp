@@ -150,6 +150,7 @@ hipError_t enqueue_prepared_gqa_glue(const PreparedGqaGlueArgs& args, hipStream_
                 case kv::Form::int8_token: return launch_paged.template operator()<kv::Form::int8_token>();
                 case kv::Form::int4_g16: return launch_paged.template operator()<kv::Form::int4_g16>();
                 case kv::Form::nvfp4_g16_paged: return launch_paged.template operator()<kv::Form::nvfp4_g16_paged>();
+                case kv::Form::e4m3_e8m0_g32: return launch_paged.template operator()<kv::Form::e4m3_e8m0_g32>();
                 default: break;
             }
         }

@@ -1187,7 +1187,13 @@ public:
     unsigned bind_paged_attention(LayerVisit visit, const MiniResidentSessionState& state, std::size_t sequence,
                                   MiniVisitKvCache& cache) {
         const auto& step = programs_.paged_attention().step();
-        if (!cache.pages || step.rows() == 0U) return 0U;
+        if (!cache.pages) {
+#if defined(__HIPCC__)
+            bind_fp8_ring(cache);
+#endif
+            return 0U;
+        }
+        if (step.rows() == 0U) return 0U;
         paged_attention_group_ = state.plan().visit(visit).page_group;
         cache.pages = step.bind(paged_attention_group_, sequence, cache.pages);
         return step.query_offset(sequence);
@@ -1224,6 +1230,24 @@ public:
 
 private:
 #if defined(__HIPCC__)
+    // TURBO STRIX_HIP_DECODE_FP8_RING (HipDecodeWmma::fp8_rows): a linear BF16 visit ring holds E4M3 group-32 rows
+    // (kv-e4m3-e8m0-g32-pow2-v1, 1,056 of the 2,048 bytes of a slot) addressed as one affine page run over its own
+    // planes (kv_grouped_rows::contiguous_ring_pages, no directory reads). Every visit of the session binds it from
+    // the first prompt row, so the prepared glue writes and the shared paged flash / WMMA kernels read that form.
+    void bind_fp8_ring(MiniVisitKvCache& cache) const {
+        constexpr auto form = kv::Form::e4m3_e8m0_g32;
+        constexpr attn::kv_grouped_rows::Row<form> layout{kKvHeads, kHeadWidth};
+        static_assert(layout.bytes() <= std::size_t{kKvWidth} * sizeof(std::uint16_t));
+        if (!hip_attention_wmma_.fp8_rows || cache.form != kv::Form::bf16 || cache.host_keys || cache.slots == 0U)
+            return;
+        const auto pages = attn::kv_grouped_rows::contiguous_ring_pages(cache.keys, cache.values, cache.slots,
+                                                                        layout.bytes());
+        if (!pages) return;
+        cache.pages = pages;
+        cache.form = form;
+        cache.writer = kv::effective_writer(form, kv::Writer::standard);
+    }
+
     bool residual_read_norm_enabled(MiniConstRows current) const {
         const bool prefill = chunk_kind_ == serve::ResidentAppendKind::prefill;
         return exec::hip_decode::residual_fusion_admitted(prefill, current.size() == kHiddenWidth) ||

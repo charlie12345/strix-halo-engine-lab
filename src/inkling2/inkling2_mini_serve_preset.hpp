@@ -91,13 +91,17 @@ inline constexpr std::array<sp::Member, 23> kTurboWideMembers{{
 // post convolution, residual add and next readout (+ RMS) as one launch (both bit-equal to the separate schedule).
 // sp3-short: SP3 experts (when STRIX_MOE_EXPERTS_SP3=1 selects them) decode on the short register-WMMA program with
 // their own N128 image; a no-op on NVFP4 experts.
-inline constexpr std::array<sp::Member, 6> kTurboWidePlainMembers{{
+inline constexpr std::array<sp::Member, 8> kTurboWidePlainMembers{{
     {"w6-tiled-attention", "STRIX_INK_W6_TILED_ATTENTION", "0"},
     {"w6-register-b", "STRIX_INK_W6_REGISTER_B", "0"},
     {"sp4-attn-gate", "STRIX_INK_LOWBIT_HEAD", "sp4t-attn-gate"},
     {"sp4-refill-after", "STRIX_HIP_SP4_REFILL_AFTER", "1"},
     {"sp4-row-tail", "STRIX_HIP_SP4_ROW_TAIL", "1"},
     {"sp3-short", "STRIX_HIP_MOE_SP3_SHORT", "1"},
+    // Attention: sliding visits run 16 key splits x 8 KV heads, and the contiguous KV ring
+    // holds E4M3 group-32 rows (glue write, step flash and WMMA read).
+    {"step-splits", "STRIX_HIP_DECODE_STEP_SPLITS", "16"},
+    {"fp8-ring", "STRIX_HIP_DECODE_FP8_RING", "1"},
 }};
 inline constexpr std::string_view kTurboWideLowBitHead = "sp4t";
 // The SP4 gate arm: when a preset binds it, the load checks its measured band and requires its pack (preset_gate).

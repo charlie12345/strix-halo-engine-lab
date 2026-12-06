@@ -108,6 +108,21 @@ struct Pages {
     }
 };
 
+// A contiguous per-visit ring ([slot][row_bytes] for K and for V, V after K) as one affine page run: every page of
+// the ring is inside `affine`, so Pages::block() computes the address and never reads the directory. `blocks` is a
+// non-null marker only (it is never dereferenced). The rows of `row_bytes` must fit the ring's allocation (a compact
+// form inside a BF16 ring: Row<F>::bytes() <= heads x dim x 2). Empty Pages when the ring cannot be expressed.
+inline Pages contiguous_ring_pages(const void* keys, const void* values, unsigned slots, std::size_t row_bytes) {
+    constexpr unsigned block_rows = page_rows;
+    const auto k = reinterpret_cast<std::uintptr_t>(keys), v = reinterpret_cast<std::uintptr_t>(values);
+    if (keys == nullptr || values == nullptr || v <= k || slots == 0U || row_bytes == 0U ||
+        std::size_t{block_rows} * row_bytes > UINT32_MAX)
+        return {};
+    const unsigned pages = 1U + (slots - 1U) / block_rows;
+    return {reinterpret_cast<const std::uintptr_t*>(keys), 0U, static_cast<std::size_t>(v - k),
+            {k, static_cast<unsigned>(std::size_t{block_rows} * row_bytes), pages}, block_rows};
+}
+
 struct Lane {
     Pages pages;
     unsigned position;

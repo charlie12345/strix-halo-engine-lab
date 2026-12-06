@@ -632,7 +632,7 @@ void register_complete_hip_kernel_catalog(
         qualification);
     if(config.lane_chain_hyper_output && !config.splitk_deferred_norm){hyper_mix.lane_chain_output=false;register_hip_hyper_mix_kernel_variant(model,request,hyper_mix,registry,qualification);}
 
-    const auto moe_route =
+    auto moe_route =
         moe_route_config(
             model,
             router_input_storage(config), config.parallel_moe_router, config.ranked_moe_router_topk, config.wave_moe_router_topk, config.wave_router_manifest_admission, config.staged_moe_router_logits);

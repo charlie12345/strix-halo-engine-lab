@@ -11,8 +11,10 @@
 #pragma once
 
 #include "strix/gguf_reader.hpp"
+#include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "strix/weight_pack.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <string>
@@ -138,7 +140,36 @@ inline constexpr weight_pack::Decl qwen4_g5_pack{
     "UD+5 with routed gate/up Q5_K in every block; HIP generic families (TURBO: gate v2 52/52)", qwen4_g5_rules};
 // The Qwen4 TURBO pack: models/qwen4-35b-a3b.toml [presets.turbo.hip] model_pack names it.
 inline constexpr std::string_view qwen4_turbo_pack_id = qwen4_g5_pack_id;
-// The explicit Qwen4 4-bit packs (UD keeps an IQ4_NL embedding and a Q6_K head, UD+5 and G5 Q8_0 for both; G5 is the
+
+// Explicit target file emitted by tools/qwen4/convert.py --pack mixpack. Its on-disk tag selects these
+// rules before legacy detection, and the MTP sidecar uses the existing Q8_0 contract.
+inline constexpr auto qwen4_mixpack_key = "strix.qwen4.weight_pack";
+inline constexpr std::string_view qwen4_mixpack_id = "qwen4-turbo-mixpack-v1";
+inline constexpr std::array<std::uint32_t, 1> mix_q4{t::q4_k}, mix_q6{t::q6_k}, mix_bf16{t::bf16}, mix_f32{t::f32};
+inline constexpr std::array<weight_pack::Rule, 23> qwen4_mixpack_rules{{
+    {"routed gate/up", "_gate_exps.weight", mix_q4}, {"routed gate/up", "_up_exps.weight", mix_q4},
+    {"routed down", "_down_exps.weight", mix_q4}, {"PLE table", "per_layer_token_embd.weight", udplus_ple},
+    {"PLE key", ".ple_key.weight", mix_bf16}, {"PLE value", ".ple_value.weight", mix_bf16},
+    {"normalization", "_norm.weight", mix_f32}, {"normalization", ".ple_norm_", mix_f32},
+    {"indexer matrices", ".indexer.", mix_bf16},
+    {"router", ".ffn_gate_inp", mix_f32}, {"convolution", "_conv1d.weight", mix_f32},
+    {"recurrence projection", ".ssm_alpha.weight", udplus_q8},
+    {"recurrence gains", ".ssm_a", mix_f32}, {"recurrence gains", ".ssm_dt.bias", mix_f32},
+    {"mixing", "_hc_down.weight", mix_q6}, {"mixing", "_hc_up.weight", mix_q6},
+    {"mixing", ".hc_attn_", mix_q6}, {"mixing", ".hc_ffn_", mix_q6},
+    {"attention", ".attn_q.weight", mix_q6}, {"attention", ".attn_k.weight", mix_q6},
+    {"attention", ".attn_v.weight", mix_q6}, {"attention", ".attn_output.weight", mix_q6},
+    {"other matrices", "", udplus_q8}}};
+inline constexpr weight_pack::Decl qwen4_mixpack{
+    qwen4_mixpack_id, "turbo:qwen4-mixpack-native-v1",
+    "Q4_K routed experts, Q6_K mixing/attention, Q8_0 dense and drafter, Q5_1 PLE; HIP (gate v2 pending)",
+    qwen4_mixpack_rules};
+
+inline bool declares_qwen4_mixpack(const gguf::FileInfo& info) {
+    return info.find_metadata(qwen4_mixpack_key) != nullptr;
+}
+
+// The untagged Qwen4 4-bit packs (UD keeps an IQ4_NL embedding and a Q6_K head, UD+5 and G5 Q8_0 for both; G5 is the
 // narrower of the last two and comes first).
 inline constexpr std::array<weight_pack::Decl, 3> qwen4_explicit{{qwen4_ud_pack, qwen4_g5_pack, qwen4_udplus_pack}};
 inline weight_pack::Admission admit_qwen4_pack(const gguf::FileInfo& info) {
@@ -146,7 +177,28 @@ inline weight_pack::Admission admit_qwen4_pack(const gguf::FileInfo& info) {
     v.reserve(info.tensors.size());
     for (const auto& tensor : info.tensors) v.push_back({tensor.name, tensor.ggml_type, tensor.dimensions});
     static constexpr std::array<weight_pack::TypePair, 1> paired{{{"_gate_exps", "_up_exps"}}};
-    auto admission = weight_pack::admit(qwen4_explicit, v, paired);
+    const auto* marker = info.find_metadata(qwen4_mixpack_key);
+    auto admission = marker
+        ? weight_pack::admit(std::span<const weight_pack::Decl>(&qwen4_mixpack, 1), v, paired)
+        : weight_pack::admit(qwen4_explicit, v, paired);
+    if (marker && marker->string_value != qwen4_mixpack_id) {
+        admission.pack = nullptr;
+        admission.reason = "unknown strix.qwen4.weight_pack value";
+    }
+    if (marker && admission.pack) {
+        namespace dims = model_data::qwen4_35b_a3b::dims;
+        const auto* arch = info.find_metadata("general.architecture");
+        const auto* width = info.find_metadata("qwen4exp.embedding_length");
+        const auto* blocks = info.find_metadata("qwen4exp.block_count");
+        const auto* nextn = info.find_metadata("qwen4exp.nextn_predict_layers");
+        if (!arch || arch->string_value != "qwen4exp" ||
+            !width || width->unsigned_value != static_cast<std::uint64_t>(dims::hidden) ||
+            !blocks || blocks->unsigned_value != static_cast<std::uint64_t>(dims::layers) ||
+            !nextn || nextn->unsigned_value != 0U) {
+            admission.pack = nullptr;
+            admission.reason = "mixpack requires the Qwen4-35B-A3B target header";
+        }
+    }
     // The rules check the types of the tensors present; a Qwen4 4-bit pack must also carry its defining tensors, so an
     // all-Q8_0 file of another model (no routed experts, no PLE table) is never labelled with it.
     static constexpr std::array<std::string_view, 6> required{
@@ -159,6 +211,17 @@ inline weight_pack::Admission admit_qwen4_pack(const gguf::FileInfo& info) {
         if (!found) {
             admission.reason = std::string(admission.pack->id) + " requires a tensor matching " + std::string(need);
             admission.pack = nullptr;
+        }
+    }
+    if (marker && admission.pack) {
+        static constexpr std::array<std::string_view, 3> projections{
+            ".attn_output.weight", "output_hc_down.weight", "output_hc_up.weight"};
+        for (const auto name : projections) {
+            if (std::none_of(v.begin(), v.end(), [name](const auto& tensor) { return tensor.name.ends_with(name); })) {
+                admission.pack = nullptr;
+                admission.reason = std::string(qwen4_mixpack_id) + " requires a tensor ending with " + std::string(name);
+                break;
+            }
         }
     }
     return admission;
@@ -194,11 +257,16 @@ inline weight_pack::Admission admit(std::span<const weight_pack::Tensor> tensors
     }
     return weight_pack::admit(family, tensors, paired);
 }
-// The one entry point of the engine (driver load) and of --print-effective-config: the merged tensor list of every part.
+// CUDA's driver and --print-effective-config share the merged tensor inventory and admission.
 inline weight_pack::Admission admit_file(const gguf::FileInfo& info,std::string_view requested_arithmetic={}) {
     std::vector<weight_pack::Tensor> v;
     v.reserve(info.tensors.size());
     for (const auto& t : info.tensors) v.push_back({t.name, t.ggml_type, t.dimensions});
+    if (declares_qwen4_mixpack(info)) {
+        auto admission = weight_pack::admit({}, v);
+        admission.reason = "Qwen4 mixpack admission is currently HIP-only";
+        return admission;
+    }
     return admit(v,requested_arithmetic);
 }
 // Header-only read of every split part of `path` (no tensor data): the admission of a model path.
@@ -206,6 +274,7 @@ inline weight_pack::Admission admit_model(const std::string& path,std::string_vi
     gguf::FileInfo all;
     for (const auto& p : weight_pack::gguf_parts(path)) {
         auto part = gguf::read_file(p);
+        if (declares_qwen4_mixpack(part)) return admit_file(part, requested_arithmetic);
         for (auto& t : part.tensors) all.tensors.push_back(std::move(t));
     }
     return admit_file(all,requested_arithmetic);

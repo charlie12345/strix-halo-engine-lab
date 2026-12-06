@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Official Qwen4 MoE release (HF safetensors, BF16) -> GGUF "qwen4exp" in the layout the shared Qwen engine reads.
 
-  convert.py HF_DIR OUT.gguf [--pack bf16|q8_0] [--mtp-out MTP.gguf] [--receipt OUT.json]
+  convert.py HF_DIR OUT.gguf [--pack bf16|q8_0|q4_k|mixpack] [--mtp-out MTP.gguf] [--receipt OUT.json]
   convert.py --synthetic-hf OUTDIR        (tiny random model in the release's layout, for the tests)
 
 The engine reads the split layout (attn_qkv / attn_gate / ssm_beta / ssm_alpha / hc_*_down / hc_*_inject, separate
@@ -18,6 +18,8 @@ Packs:
   q4_k  the q8_0 pack with the routed experts in the family's Strix product mix (include/strix/qwen_weight_packs.hpp
         product_rules: gate/up Q4_K, down Q5_1), ggml reference quantizers without an importance matrix
         (tools/weight/ggml_ref_quant.py).
+  mixpack  TURBO candidate: Q4_K routed experts, Q6_K hyper-connection and full-attention matrices,
+           Q8_0 other matrices and the MTP sidecar; Q5_1 PLE table. BF16/F32 tensor roles keep their native types.
 The vision tower (model.visual.*) is not converted; it is listed in the receipt.
 Home: model-specific tool (the naming map is model data); the reader, writer and Q8_0 quantizer are the shared
 ones of tools/qwen35/convert.py.
@@ -43,15 +45,17 @@ import ggml_ref_quant  # noqa: E402
 
 GGML_F32, GGML_Q8_0, GGML_BF16 = base.GGML_F32, base.GGML_Q8_0, base.GGML_BF16
 GGML_Q5_1, GGML_Q4_K, GGML_IQ4_NL = 7, 12, 20
-GGML_F16, GGML_Q5_K, GGML_Q6_K = 1, 13, 14   # F16 only copied (--take-from); Q5_K / Q6_K: --expert-raise
+GGML_F16, GGML_Q5_K, GGML_Q6_K = 1, 13, 14   # F16 only copied (--take-from)
 TYPE_NAMES = {GGML_F32: "F32", GGML_BF16: "BF16", GGML_Q8_0: "Q8_0", GGML_Q5_1: "Q5_1", GGML_Q4_K: "Q4_K",
               GGML_IQ4_NL: "IQ4_NL", GGML_F16: "F16", GGML_Q5_K: "Q5_K", GGML_Q6_K: "Q6_K"}
-PACKS = ("bf16", "q8_0", "q4_k")
+PACKS = ("bf16", "q8_0", "q4_k", "mixpack")
+MIXPACK_KEY = "strix.qwen4.weight_pack"
+MIXPACK_ID = "qwen4-turbo-mixpack-v1"
 # PLE n-gram table storage: the types the engine's PLE gathers read (include/strix/ple_table.hpp). The family's
 # product rules store it IQ4_NL (include/strix/qwen_weight_packs.hpp `ple`), so the Strix packs (q8_0, q4_k) default
 # to IQ4_NL; only the bf16 reference file keeps the release BF16 values. --ple-type overrides (judged by gate v2).
 PLE_TYPES = {"bf16": GGML_BF16, "q5_1": GGML_Q5_1, "iq4_nl": GGML_IQ4_NL}
-PLE_DEFAULT = {"bf16": "bf16", "q8_0": "iq4_nl", "q4_k": "iq4_nl"}
+PLE_DEFAULT = {"bf16": "bf16", "q8_0": "iq4_nl", "q4_k": "iq4_nl", "mixpack": "q5_1"}
 U32, I32, F32, BOOL, STR, ARR, U64 = base.U32, base.I32, base.F32, base.BOOL, base.STR, base.ARR, base.U64
 ARCH = "qwen4exp"
 LM = "model.language_model."
@@ -122,10 +126,14 @@ class Plan:
         self.used.add(name)
         return name
 
-    def mat_type(self, keep_bf16=False):
-        return GGML_BF16 if (self.pack == "bf16" or keep_bf16) else GGML_Q8_0
+    def mat_type(self, keep_bf16=False, mixing=False):
+        if self.pack == "bf16" or keep_bf16:
+            return GGML_BF16
+        return GGML_Q6_K if self.pack == "mixpack" and mixing else GGML_Q8_0
 
     def expert_type(self, role):
+        if self.pack == "mixpack":
+            return GGML_Q4_K
         if self.pack != "q4_k":
             return self.mat_type()
         return GGML_Q5_1 if role == "down" else GGML_Q4_K
@@ -137,8 +145,8 @@ class Plan:
     def read(self, name):
         return self.st.read(self.src(name))
 
-    def matrix(self, out, name, rows=None, keep_bf16=False):
-        """2-D weight [out, in] (optionally a row selection) as BF16 or Q8_0."""
+    def matrix(self, out, name, rows=None, keep_bf16=False, mixing=False):
+        """2-D weight [out, in] (optionally a row selection) in the pack's matrix format."""
         src = self.src(name)
         shape = self.st.shape(src)
         n_rows = shape[0] if rows is None else len(rows)
@@ -150,7 +158,7 @@ class Plan:
                 return
             for r0 in range(0, n_rows, step):
                 yield self.st.read(src, r0, min(n_rows, r0 + step))
-        self.add(out, (n_rows,) + tuple(shape[1:]), self.mat_type(keep_bf16), prod)
+        self.add(out, (n_rows,) + tuple(shape[1:]), self.mat_type(keep_bf16, mixing), prod)
 
     def gain(self, out, name, plus_one=False, perm=None):
         """1-D gain / bias as F32 (+1: the release stores zero-centred RMSNorm gains, the engine multiplies by w)."""
@@ -174,10 +182,10 @@ def tiled(tc):
 
 def add_hc(p, out, s, inject=True):
     p.gain(out + "_norm.weight", s + ".hc_norm.weight", plus_one=True)
-    p.matrix(out + "_down.weight", s + ".input_mix_weight_down.weight")
-    p.matrix(out + "_up.weight", s + ".input_mix_weight_up.weight")
+    p.matrix(out + "_down.weight", s + ".input_mix_weight_down.weight", mixing=True)
+    p.matrix(out + "_up.weight", s + ".input_mix_weight_up.weight", mixing=True)
     if inject:
-        p.matrix(out + "_inject.weight", s + ".block_inject_weight.weight")
+        p.matrix(out + "_inject.weight", s + ".block_inject_weight.weight", mixing=True)
 
 
 def add_moe(p, blk, src, tc):
@@ -201,10 +209,10 @@ def add_moe(p, blk, src, tc):
 
 def add_attention(p, blk, src, tc):
     a = src + "self_attn."
-    p.matrix(blk + "attn_q.weight", a + "q_proj.weight")  # per head [q | gate], as the release stores it
-    p.matrix(blk + "attn_k.weight", a + "k_proj.weight")
-    p.matrix(blk + "attn_v.weight", a + "v_proj.weight")
-    p.matrix(blk + "attn_output.weight", a + "o_proj.weight")
+    p.matrix(blk + "attn_q.weight", a + "q_proj.weight", mixing=True)  # per head [q | gate]
+    p.matrix(blk + "attn_k.weight", a + "k_proj.weight", mixing=True)
+    p.matrix(blk + "attn_v.weight", a + "v_proj.weight", mixing=True)
+    p.matrix(blk + "attn_output.weight", a + "o_proj.weight", mixing=True)
     p.gain(blk + "attn_q_norm.weight", a + "q_norm.weight", plus_one=True)
     p.gain(blk + "attn_k_norm.weight", a + "k_norm.weight", plus_one=True)
     qk = p.src(a + "indexer.index_qk_proj.weight")
@@ -725,6 +733,8 @@ def plan_mtp(st, tc, pack):
 def write(p, path, tc, tok, blocks, nextn, ple):
     g = Writer(path)
     add_meta(g, tc, tok, blocks, nextn, ple)
+    if p.pack == "mixpack":
+        g.kv(MIXPACK_KEY, STR, MIXPACK_ID)
     for name, shape, gtype, prod in p.items:
         g.add(name, shape, gtype, nbytes(shape, gtype), prod)
     g.write()
@@ -734,11 +744,27 @@ def write(p, path, tc, tok, blocks, nextn, ple):
 
 def convert(hf_dir, out, pack, mtp_out=None, receipt=None, plan_only=False, ple_type=None, mtp_only=False, reuse=None,
             take=None, q8_expert_layers=(), raises=()):
+    if pack == "mixpack":
+        if ple_type not in (None, "q5_1") or take or q8_expert_layers or raises:
+            raise Refused("mixpack fixes the tensor formats; use a different pack for type overrides")
+        required = ["config.json", "tokenizer_config.json", "tiktoken.model"]
+        index_path = os.path.join(hf_dir, "model.safetensors.index.json")
+        if os.path.isfile(index_path):
+            with open(index_path, encoding="utf-8") as f:
+                required.extend(sorted(set(json.load(f)["weight_map"].values())))
+        missing = [name for name in required if not os.path.isfile(os.path.join(hf_dir, name))]
+        if missing:
+            raise Refused("missing local release files: " + ", ".join(missing))
+        outputs = [os.path.normcase(os.path.realpath(path)) for path in (out, mtp_out, receipt) if path is not None]
+        if len(set(outputs)) != len(outputs):
+            raise Refused("mixpack outputs and receipt must use distinct paths")
+        if reuse and os.path.normcase(os.path.realpath(reuse)) in outputs:
+            raise Refused("--reuse must name a separate source file")
     tc = text_config(hf_dir)
     st = base.SafeTensors(hf_dir)
     tok = hf_tokenizer.build(hf_dir)
     p, ple = plan_main(st, tc, pack, ple_type)
-    pm = plan_mtp(st, tc, pack) if mtp_out else None
+    pm = plan_mtp(st, tc, "q8_0" if pack == "mixpack" else pack) if mtp_out else None
     used = p.used | (pm.used if pm else set())
     skipped = sorted(k for k in st.index if k not in used)
     vision = [k for k in skipped if k.startswith("model.visual.")]
@@ -778,6 +804,15 @@ def convert(hf_dir, out, pack, mtp_out=None, receipt=None, plan_only=False, ple_
     if pm:
         rec["mtp"] = {"path": mtp_out, "blocks": tc["num_hidden_layers"] + 1, "tensors": len(pm.items),
                       "bytes": sum(nbytes(s, t) for _, s, t, _ in pm.items)}
+    if pack == "mixpack":
+        rec["main"]["pack_id"] = MIXPACK_ID
+        for part, plan in (("main", p), ("mtp", pm)):
+            if plan is not None:
+                types = {}
+                for _, shape, gtype, _ in plan.items:
+                    name = TYPE_NAMES[gtype]
+                    types[name] = types.get(name, 0) + nbytes(shape, gtype)
+                rec[part]["bytes_by_type"] = types
     if reuse:
         if os.path.abspath(reuse) == os.path.abspath(out):
             raise Refused("--reuse must name another file than OUT")
@@ -807,7 +842,7 @@ def convert(hf_dir, out, pack, mtp_out=None, receipt=None, plan_only=False, ple_
 
 
 # ----------------------------------------------------------------------------- synthetic release (tests)
-def synthetic_hf(out, seed=7):
+def synthetic_hf(out, seed=7, *, k_quant_width=32):
     """A tiny random model in the release's layout and naming (4 layers, PLE on layer 1, one attention layer, MTP)."""
     import base64
     rng = np.random.default_rng(seed)
@@ -815,9 +850,11 @@ def synthetic_hf(out, seed=7):
     n_base = 256 + 40  # bytes + the 40 two-byte merges below
     tc = {"hidden_size": 256,  # K % 256 for the Q4_K experts
            "num_hidden_layers": 4, "num_attention_heads": 2, "num_key_value_heads": 1,
-          "head_dim": 32, "linear_num_key_heads": 2, "linear_num_value_heads": 4, "linear_key_head_dim": 16,
+          "head_dim": max(32, k_quant_width // 2), "linear_num_key_heads": 2,
+          "linear_num_value_heads": 4, "linear_key_head_dim": 16,
           "linear_value_head_dim": 16, "linear_conv_kernel_dim": 4, "num_experts": 4, "num_experts_per_tok": 2,
-          "moe_intermediate_size": 32, "shared_expert_intermediate_size": 32, "hc_count": 4, "hc_lowrank": 32,
+          "moe_intermediate_size": k_quant_width, "shared_expert_intermediate_size": 32, "hc_count": 4,
+          "hc_lowrank": k_quant_width,
           "full_attention_interval": 4, "vocab_size": n_base + hf_tokenizer.RESERVED_SPECIALS, "ple_layer_ids": [2], "ngram_size": 3,
           "heads_per_ngram": 2, "ple_conv_kernel_size": 4, "ple_embed_dim": 64, "indexer_n_heads": 2,
           "indexer_head_dim": 32, "indexer_kv_heads": 1, "indexer_budget": 64, "indexer_compress_ratio": 4,
@@ -999,9 +1036,10 @@ def main(argv=None):
         if not a.hf_dir or not a.out:
             ap.error("HF_DIR and OUT are required")
         take = (a.take_from.split(","), a.take) if a.take_from else None
+        raises = parse_expert_raise(a.expert_raise, text_config(a.hf_dir)["num_hidden_layers"]) if a.expert_raise else ()
         rec = convert(a.hf_dir, a.out, a.pack, a.mtp_out, a.receipt, a.plan_only, a.ple_type, a.mtp_only, a.reuse, take,
                       tuple(int(x) for x in a.q8_expert_layers.split(",") if x),
-                      parse_expert_raise(a.expert_raise, text_config(a.hf_dir)["num_hidden_layers"]))
+                      raises)
         for part in ("main", "mtp"):
             if part in rec:
                 r = rec[part]

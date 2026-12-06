@@ -295,6 +295,65 @@ int main() {
         check(!without("_exps").pack, "UD+5 refused without routed experts (an all-Q8_0 file of another model)");
         check(!without("token_embd.weight").pack, "UD+5 refused without the embedding (token_embd also covers the PLE name)");
     }
+    {
+        namespace packs = strix::qwen_packs;
+        using packs::t::bf16;
+        using packs::t::q4_k;
+        using packs::t::q5_1;
+        using packs::t::q6_k;
+        auto b = qwen4_geometry();
+        b.info.tensors.clear();
+        b.info.metadata.push_back(u("qwen4exp.embedding_length", 2048));
+        b.info.metadata.push_back(u("qwen4exp.block_count", 40));
+        b.info.metadata.push_back(u("qwen4exp.nextn_predict_layers", 0));
+        b.add("blk.0.ffn_gate_exps.weight", q4_k, 2048, 512);
+        b.add("blk.0.ffn_up_exps.weight", q4_k, 2048, 512);
+        b.add("blk.0.ffn_down_exps.weight", q4_k, 512, 2048);
+        b.add("blk.0.hc_attn_inject.weight", q6_k, 8192, 4);
+        b.add("blk.0.hc_ffn_up.weight", q6_k, 256, 8192);
+        b.add("blk.0.hc_ffn_norm.weight", f32, 8192, 1);
+        b.add("blk.0.ssm_alpha.weight", q8_0, 2048, 32);
+        b.add("blk.0.ssm_a", f32, 32, 1);
+        b.add("blk.1.ple_value.weight", bf16, 2048, 2048);
+        b.add("blk.3.attn_output.weight", q6_k, 4096, 2048);
+        b.add("blk.3.indexer.q_proj.weight", bf16, 2048, 512);
+        b.add("blk.3.indexer.q_norm.weight", f32, 128, 1);
+        b.add("output_hc_down.weight", q6_k, 8192, 256);
+        b.add("output_hc_up.weight", q6_k, 256, 8192);
+        b.add("per_layer_token_embd.weight", q5_1, 128, 8);
+        b.add("token_embd.weight", q8_0, 2048, 8);
+        b.add("output.weight", q8_0, 2048, 8);
+        check(!packs::admit_qwen4_pack(b.info).pack, "an untagged pattern cannot claim the mixpack");
+        MetadataEntry marker;
+        marker.key = packs::qwen4_mixpack_key;
+        marker.type = strix::gguf::ValueType::string;
+        marker.string_value = packs::qwen4_mixpack_id;
+        b.info.metadata.push_back(marker);
+        const auto candidate = packs::admit_qwen4_pack(b.info);
+        check(candidate.pack == &packs::qwen4_mixpack && packs::turbo_class(*candidate.pack),
+              "tagged 4/6/8-bit target is explicitly TURBO-class");
+        check(candidate.tensors_by_type.at(q4_k) == 3 && candidate.tensors_by_type.at(q6_k) == 5,
+              "mixed inventory counts separate the 4- and 6-bit classes");
+        check(!packs::admit_file(b.info).pack, "CUDA must not silently transcode the HIP candidate");
+        const auto wrong_type = [&](std::string_view name, std::uint32_t type) {
+            auto bad = b.info;
+            for (auto& tensor : bad.tensors)
+                if (tensor.name == name) tensor.ggml_type = type;
+            return packs::admit_qwen4_pack(bad);
+        };
+        check(!wrong_type("blk.0.ffn_up_exps.weight", q5_k).pack, "mismatched expert pair refused");
+        check(!wrong_type("blk.3.attn_output.weight", q8_0).pack, "Q8 attention inside a tagged pack refused");
+        check(!wrong_type("output_hc_down.weight", q8_0).pack, "Q8 output mixer inside a tagged pack refused");
+        check(!wrong_type("output.weight", q6_k).pack, "Q6 LM head inside a tagged pack refused");
+        auto wrong_model = b.info;
+        wrong_model.metadata[5].unsigned_value = 4096;
+        check(!packs::admit_qwen4_pack(wrong_model).pack, "wrong target shape refused");
+        auto missing_output_mix = b.info;
+        std::erase_if(missing_output_mix.tensors, [](const auto& t) { return t.name == "output_hc_up.weight"; });
+        check(!packs::admit_qwen4_pack(missing_output_mix).pack, "missing Q6 mixer refused");
+        b.info.metadata.back().string_value = "other";
+        check(!packs::admit_qwen4_pack(b.info).pack, "unknown marker cannot fall through to a legacy pack");
+    }
     if (failures != 0) {
         std::fprintf(stderr, "gguf fused rows tests: %d failure(s)\n", failures);
         return EXIT_FAILURE;

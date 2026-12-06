@@ -692,8 +692,63 @@ def test_pack_ref_q8_0(tmp):
     print("ok test_pack_ref_q8_0")
 
 
+def test_mixpack(tmp):
+    hf = os.path.join(tmp, "hf")
+    cv.synthetic_hf(hf, k_quant_width=256)
+    mixed, sidecar = (os.path.join(tmp, name) for name in ("mix.gguf", "mtp.gguf"))
+    plan = cv.convert(hf, mixed, "mixpack", sidecar, plan_only=True)
+    check(not os.path.exists(mixed) and not os.path.exists(sidecar), "mixpack plan writes no weights")
+    rec = cv.convert(hf, mixed, "mixpack", sidecar)
+    meta, tensors = read_gguf(mixed)
+    check(meta[cv.MIXPACK_KEY] == rec["main"]["pack_id"] == cv.MIXPACK_ID, "versioned target pack")
+    check(rec["main"]["bytes_by_type"] == plan["main"]["bytes_by_type"], "plan and converted census agree")
+    check(sum(rec["main"]["bytes_by_type"].values()) == rec["main"]["bytes"], "census covers the payload")
+    st = base.SafeTensors(hf)
+    layer = LM + "layers.0."
+    experts = base.as_f32(st.read(layer + "mlp.experts.down_proj")[0])
+    check(tensors["blk.0.ffn_down_exps.weight"][2][:len(experts) * 144] == gq_quant.quant_q4_k(experts),
+          "routed down is directly quantized from BF16 to Q4_K")
+    q = base.as_f32(st.read(LM + "layers.3.self_attn.q_proj.weight"))
+    check(tensors["blk.3.attn_q.weight"][2] == gq_quant.quant_q6_k(q), "full attention stored as Q6_K")
+    check(tensors["blk.0.hc_attn_up.weight"][0] == cv.GGML_Q6_K, "mixing stored as Q6_K")
+    check(tensors["output_hc_down.weight"][0] == cv.GGML_Q6_K, "output mixing stored as Q6_K")
+    check(tensors["blk.0.ssm_alpha.weight"][0] == cv.GGML_Q8_0, "recurrent projection remains Q8_0")
+    check(tensors["blk.0.ssm_a"][0] == cv.GGML_F32, "recurrent gain remains F32")
+    check(tensors["output.weight"][0] == cv.GGML_Q8_0, "LM head remains Q8_0")
+    check(tensors["blk.3.indexer.q_proj.weight"][0] == cv.GGML_BF16, "indexer remains BF16")
+    check(tensors["per_layer_token_embd.weight"][0] == cv.GGML_Q5_1, "PLE table matches the incumbent format")
+    mtp_meta, mtp_tensors = read_gguf(sidecar)
+    check(cv.MIXPACK_KEY not in mtp_meta and mtp_meta["qwen4exp.nextn_shared_target_tensors"], "native sidecar header")
+    pm = cv.plan_mtp(st, cv.text_config(hf), "q8_0")
+    native_sidecar = os.path.join(tmp, "native-mtp.gguf")
+    tc = cv.text_config(hf)
+    cv.write(pm, native_sidecar, tc, ht.build(hf), tc["num_hidden_layers"] + 1, 1, None)
+    check(read_gguf(native_sidecar) == (mtp_meta, mtp_tensors), "mixpack sidecar equals existing Q8_0 recipe")
+
+    reused = os.path.join(tmp, "reuse.gguf")
+    rec_reuse = cv.convert(hf, reused, "mixpack", reuse=mixed)
+    check(rec_reuse["main"]["reused_tensors"] == len(tensors) and rec_reuse["main"]["sha256"] == rec["main"]["sha256"],
+          "reuse of matching target tensors yields identical bytes")
+    for opts, expected in (({"ple_type": "bf16"}, "fixes the tensor formats"),
+                           ({"reuse": mixed}, "separate source file"),
+                           ({"take": ([mixed], "output")}, "fixes the tensor formats"),
+                           ({"mtp_out": mixed}, "distinct paths")):
+        try:
+            cv.convert(hf, mixed, "mixpack", plan_only=True, **opts)
+            check(False, "invalid mixpack override")
+        except cv.Refused as e:
+            check(expected in str(e), str(e))
+    with open(os.path.join(hf, "model.safetensors.index.json"), "w", encoding="utf-8") as f:
+        json.dump({"weight_map": {"a": "missing-a.safetensors", "b": "missing-b.safetensors"}}, f)
+    try:
+        cv.convert(hf, mixed, "mixpack", plan_only=True)
+        check(False, "incomplete local release")
+    except cv.Refused as e:
+        check("missing-a.safetensors, missing-b.safetensors" in str(e), str(e))
+
+
 def main():
-    for fn in (test_kquant_dequant, test_pack_ref_q8_0, test_expert_raise, test_q8_expert_layers, test_take_from, test_ref_tools, test_golden_compare, test_ref_quantizers, test_iq4_nl, test_layout, test_refusals, test_tokenizer_merge_rule):
+    for fn in (test_kquant_dequant, test_pack_ref_q8_0, test_expert_raise, test_q8_expert_layers, test_take_from, test_ref_tools, test_golden_compare, test_ref_quantizers, test_iq4_nl, test_layout, test_refusals, test_tokenizer_merge_rule, test_mixpack):
         with tempfile.TemporaryDirectory() as tmp:
             fn(tmp)
         print("PASS", fn.__name__)

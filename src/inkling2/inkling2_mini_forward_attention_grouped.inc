@@ -301,12 +301,13 @@
             facts.prologue = attn_core::prepared_gqa_prologue_enabled();
             facts.window_replay = true;
             facts.cohort_replay = false;
+            facts.multiple_rows = rows > 1U;
 #if !defined(__HIPCC__)
             facts.lane_store_backend = true;
 #endif
             attn_core::PreparedGqaCacheLanes lanes{};
             // A one-row window may take the one-row projection batch backend, which has no lane mode: keep it out.
-            if (facts.lever && facts.prologue && facts.lane_store_backend && rows > 1U) {
+            if (facts.lever && facts.prologue && facts.lane_store_backend && facts.multiple_rows) {
                 lanes = attn_core::bind_prepared_gqa_cache_lanes(visits.front().state.kv, *replay, failure);
                 facts.cache_lanes_bound = lanes.slots != 0U;
                 facts.taped = std::ranges::any_of(visits, [](const auto& group) {
@@ -318,9 +319,12 @@
                     replay->tape_plane(visits, static_cast<unsigned>(MiniConvolutionStream::value)).state !=
                         state::kNoLanePlane;
             }
-            if (attn_core::prepared_gqa_window_append(facts) == attn_core::PreparedGqaWindowAppend::prologue) {
+            const auto append = attn_core::prepared_gqa_window_append(facts);
+            if (append == attn_core::PreparedGqaWindowAppend::prologue) {
                 kv_write.prologue_lanes = lanes;
                 window_prologue = replay;
+            } else {
+                attn_core::report_prepared_gqa_window_append_decline(append);
             }
         }
         const auto launch_group = [&](const MiniResidentAttentionGroup& group, std::size_t base) {

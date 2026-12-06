@@ -124,6 +124,10 @@ public:
     void require_idle(bool carry_deferred=false) const;
     void mark_submitted();
     void complete();
+    // The target waits for the event recorded after this copy. The caller
+    // passes the pinned status only after target completion.
+    void enqueue_joined_status(std::uint32_t* pinned_status);
+    void complete_joined(const std::uint32_t* pinned_status);
     // STRIX_MTP_DEVICE_HANDOFF: submitted work stays queued without a host fence; its first-error status
     // (sticky) is read by the next completion on this stream. Only an entry that admits with
     // carry_deferred may enqueue behind it; any other entry (require_idle, admit_native_entry) and

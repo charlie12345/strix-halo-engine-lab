@@ -221,6 +221,11 @@ public:
     // Step i is dispatched through a wide entry or through pair entries.
     [[nodiscard]] bool promoted_step(std::size_t i) const;
     void launch_step(std::size_t i);
+    // Closed-window graph owners keep the launch receipt with the executable.
+    // State generations for replay are derived anew from the admitted session.
+    [[nodiscard]] const KnownWindowResult& launch_receipt() const noexcept;
+    void restore_launch_receipt(KnownWindowResult);
+    void replay_launch_receipt(const KnownWindowResult&);
     void record_external_step(std::size_t i);
     void complete();
     void fail();

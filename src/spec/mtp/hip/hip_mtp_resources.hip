@@ -260,6 +260,18 @@ void HipMtpResources::settle_deferred() const {
     ++impl_->deferred_counts[2];const_cast<HipMtpResources&>(*this).complete();
 }
 std::array<std::uint64_t,3> HipMtpResources::deferred_counts() const noexcept {return impl_->deferred_counts;}
+void HipMtpResources::enqueue_joined_status(std::uint32_t* pinned_status) {
+    auto& p=*impl_;validate_stage();require(p.pending && pinned_status,"MTP joined status requires submitted work");
+    const auto source=view(HipMtpBuffer::status);
+    hip_check_message(hipMemcpyAsync(pinned_status,reinterpret_cast<const void*>(source.address),
+        2U*sizeof(std::uint32_t),hipMemcpyDeviceToHost,p.stream),"MTP joined status transfer failed");
+}
+void HipMtpResources::complete_joined(const std::uint32_t* pinned_status) {
+    auto& p=*impl_;validate_stage();require(p.pending && pinned_status,"MTP joined completion requires submitted work");
+    p.guard->require_original();
+    require(!pinned_status[0] && !pinned_status[1],"MTP native first-error status is nonzero");
+    p.pending=false;p.deferred=false;
+}
 void HipMtpResources::complete() {
     auto& p=*impl_;validate_stage();require(p.pending,"MTP completion requires submitted native work");
     try {

@@ -4,6 +4,8 @@
 #include "strix/execution_io.hpp"
 #include "strix/execution_plan.hpp"
 #include "strix/hip_gdn_launcher.hpp"
+#include "strix/hip_embedding_launcher.hpp"
+#include "../src/spec/mtp/hip/hip_mtp_window_graph.hpp"
 #include "strix/hip_generation_output.hpp"
 #include "strix/hip_lm_head_launcher.hpp"
 #include "strix/hip_hyper_mix_launcher.hpp"
@@ -2895,9 +2897,60 @@ void rows_bench() {
         }
     }
 }
+void mtp_resident_graph_fixture() {
+    Owner owner;
+    const auto weights=owner.allocate(8U*sizeof(float));
+    const auto ids=owner.allocate(2U*sizeof(std::uint32_t));
+    const auto output=owner.allocate(4U*sizeof(float));
+    write(weights,bytes_of(std::vector<float>{1,2,3,4,5,6,7,8}));
+    write(ids,bytes_of(std::vector<std::uint32_t>{3U,1U}));
+
+    const HipEmbeddingTable table{reinterpret_cast<const void*>(weights.address),0U,2U,4U};
+    const auto work=[&] {
+        for(std::size_t row=0;row<2U;++row)
+            launch_hip_embedding_device_row(table,HipActivationStorage::fp32,
+                reinterpret_cast<const std::uint32_t*>(ids.address)+row,
+                reinterpret_cast<float*>(output.address)+2U*row,owner.stream);
+    };
+    const spec::MtpWindowGraphKey key{2U,4U,16U,64U,1U,2U,1U,
+        {weights.address,ids.address,output.address}};
+    using Action=spec::MtpWindowGraphAction;
+    HipMtpWindowGraph graph;
+    require(graph.action(key)==Action::capture && graph.record(key,owner.stream,work),
+        "resident target embedding capture failed");
+    graph.launch(owner.stream);
+    owner.finish();
+    require(read(output)==bytes_of(std::vector<float>{7,8,3,4}),"resident target captured the wrong rows");
+
+    write(ids,bytes_of(std::vector<std::uint32_t>{2U,0U}));
+    require(graph.action(key)==Action::replay,"resident target lost an identical binding");
+    graph.launch(owner.stream);
+    owner.finish();
+    require(read(output)==bytes_of(std::vector<float>{5,6,1,2}),"resident replay did not reread proposal slots");
+
+    auto other=key;++other.position;
+    require(graph.action(other)==Action::eager,"resident target replay accepted a different position");
+    write(ids,bytes_of(std::vector<std::uint32_t>{0U,3U}));
+    work();
+    owner.finish();
+    require(read(output)==bytes_of(std::vector<float>{1,2,7,8}),"resident eager fallback returned stale rows");
+
+    HipMtpWindowGraph declined;
+    require(!declined.record(key,owner.stream,[]{throw std::runtime_error("fixture capture decline");}) &&
+        declined.action(key)==Action::eager,"failed resident graph did not return to eager admission");
+    work();
+    owner.finish();
+    guards(output);
+    std::cout << "MTP resident embedding: capture, replay, shape fallback and capture rollback passed\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) try {
+    if(argc>1 && std::string_view(argv[1])=="--mtp-resident-graph") {
+        mtp_resident_graph_fixture();
+        return 0;
+    }
     if (argc > 1 && std::string_view(argv[1]) == "--qsa-cohort") {
         // Optional family index 0..3 (dense * 2 + !bf16_indexer): one family per run keeps each run short.
         const int only = argc > 2 ? std::atoi(argv[2]) : -1;

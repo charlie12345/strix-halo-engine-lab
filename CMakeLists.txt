@@ -2691,6 +2691,11 @@ if(BUILD_TESTING)
     target_compile_features(strix-spec-lagged-commit-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-spec-lagged-commit-tests)
     add_test(NAME strix-spec-lagged-commit-tests COMMAND strix-spec-lagged-commit-tests)
+    add_executable(strix-spec-device-window-accept-tests tests/spec_device_window_accept_tests.cpp)
+    target_include_directories(strix-spec-device-window-accept-tests PRIVATE include)
+    target_compile_features(strix-spec-device-window-accept-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-spec-device-window-accept-tests)
+    add_test(NAME strix-spec-device-window-accept-tests COMMAND strix-spec-device-window-accept-tests)
     add_executable(strix-spec-reply-slots-tests tests/spec_reply_slots_tests.cpp)
     target_include_directories(strix-spec-reply-slots-tests PRIVATE include)
     target_compile_features(strix-spec-reply-slots-tests PRIVATE cxx_std_20)
@@ -5737,6 +5742,7 @@ int main() { return 0; }"
         src/spec/mtp/hip/hip_mtp_target_window.hip
         src/spec/mtp/hip/hip_mtp_target_checkpoint.hip
         src/spec/mtp/hip/hip_mtp_window_verifier.hip
+        src/spec/mtp/hip/hip_mtp_device_accept.hip
         src/spec/mtp/hip/hip_mtp_target_hidden.hip
         src/spec/mtp/hip/hip_mtp_greedy_runtime.hip
         src/qwen35/mtp/hip_mtp_asset_loader.hip

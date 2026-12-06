@@ -7,8 +7,8 @@ envcfg / env_* governed reads and `.env = "..."` table rows): name, type, defaul
   type     flag | integer | number | bytes | choice | text, from the governed helper that reads it; raw getenv
            sites and strix::levers::raw() reads are "text" (the value is parsed at the read site).
   default  "on" / "off" for governed boolean flags; "site" otherwise (the default lives at the read site).
-  tier     "profile" when a lever/profile table exports it (its EXACT/FAST/TURBO column comes from that table at
-           run time), "diagnostic" for timing/trace/dump/debug/check switches, otherwise "unclassified".
+  tier     "profile" for a profile-table export, "exact"/"fast"/"turbo" for a declared numerical class,
+           "operational" for all-tier controls, "diagnostic" for instrumentation, or "unclassified".
   doc      first file under docs/, README.md, AGENTS.md, models/ or recipes/ that names it; empty = undocumented.
 
 The reference also lists unreferenced candidates: switches whose name occurs in the tracked tree only at their own
@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import json
 import re
 import subprocess
 import sys
@@ -35,6 +36,52 @@ NAME = census.NAME
 HELPER_TYPE = re.compile(
     r'\b(envcfg\s*::\s*[a-z_]+|env_[a-z_0-9]+|levers\s*::\s*raw)\s*(?:<[^;{}()]*>\s*)?\(\s*"(STRIX_[A-Z0-9_]+)"')
 DIAGNOSTIC = re.compile(r'_(TIMING|TIMER|TIMERS|TRACE|DUMP|DEBUG|CHECK|PROBE|LOG|VERBOSE|PROFILE_LOG|STATS)(_|$)')
+NUMERICAL_TIERS = {"exact", "fast", "turbo"}
+
+# Site policies with explicit evidence in prose. A class describes the controlled route; it grants no admission.
+SITE_TIERS = {
+    # docs/engine/scheduling/multi-request-cohort.md: merged QSA part 2 is bitwise equal.
+    "STRIX_COHORT_QSA2_MERGED": "exact",
+    # docs/getting-started/engine-reference.md: GDN window columns retain identical outputs and state.
+    "STRIX_GDN_WINDOW_COLUMNS": "exact",
+    # docs/decisions/decision-register.md X-007: bit-exact split-K normalized rows.
+    "STRIX_HC_ROWS_FUSED_NORM": "exact",
+    # docs/optimizations.md#qwen-qsa: exact stages and batch scheduling.
+    "STRIX_QPF2K_QSA": "exact",
+    "STRIX_QPF2K_QSA_MASK": "exact",
+    # docs/measured-gains.md: byte-compared QSA value/gate image, codes and scales.
+    "STRIX_QSA_WINDOW_OUT_GROUP": "exact",
+    # docs/optimizations.md#qwen-qsa-window-grouped-score: byte-compared scores, outputs and codes.
+    "STRIX_QSA_WINDOW_ATTN_V2": "exact",
+    # docs/optimizations.md#qwen-ple-warm: only page residency changes.
+    "STRIX_PLE_WINDOW_WARM": "exact",
+    # docs/minimax-grouped-prefill.md: scheduling on existing buffers and identical group math.
+    "STRIX_MM_PF_ASYNC_MIN_ROWS": "exact",
+    "STRIX_MM_PF_ASYNC_START": "exact",
+    "STRIX_MM_PF_LATE_SRC_FENCE": "exact",
+    # docs/optimizations.md: exact exchange epilogue and cache warming.
+    "STRIX_MM_XB_POSTILP": "exact",
+    "STRIX_MM_XB_POSTILP_MODE": "exact",
+    "STRIX_MM_XB_WARM": "exact",
+    "STRIX_MM_XB_WARM_O": "exact",
+    # docs/engine/prefill/prefill-numerical-profile.md: retain an FP16 view for the FAST HC route.
+    "STRIX_HCW_NORM16": "fast",
+}
+
+
+def catalog_tiers(root: Path) -> dict[str, str]:
+    candidates: dict[str, set[str]] = {}
+    items = json.loads((root / "docs/optimizations.json").read_text(encoding="utf-8"))
+    for item in items:
+        arm = item.get("all_on")
+        if isinstance(arm, dict) and NAME.fullmatch(arm.get("env", "")) and arm.get("class") in NUMERICAL_TIERS:
+            candidates.setdefault(arm["env"], set()).add(arm["class"])
+            continue
+        names = set(NAME.findall(item.get("flag_or_env", "")))
+        tier = item.get("tier", "").lower()
+        if len(names) == 1 and tier in NUMERICAL_TIERS | {"all"}:
+            candidates.setdefault(names.pop(), set()).add("operational" if tier == "all" else tier)
+    return {name: choices.pop() for name, choices in candidates.items() if len(choices) == 1}
 
 
 def helper_type(helper: str) -> str:
@@ -98,6 +145,7 @@ def documented_where(root: Path) -> dict[str, str]:
 
 def collect(root: Path):
     raw, governed, defaults, _ = census.scan(root)
+    declared_tiers = catalog_tiers(root) | SITE_TIERS
     types: dict[str, set[str]] = {}
     table: set[str] = set()
     sites: Counter[str] = Counter()
@@ -122,7 +170,9 @@ def collect(root: Path):
         typ = "text" if not typed else next(iter(typed)) if len(typed) == 1 else "mixed"
         side = defaults.get(name, {})
         default = "on" if "on" in side else "off" if "off" in side else "site"
-        tier = "profile" if name in table else "diagnostic" if DIAGNOSTIC.search(name) else "unclassified"
+        tier = "profile" if name in table else declared_tiers.get(name)
+        if tier is None:
+            tier = "diagnostic" if DIAGNOSTIC.search(name) else "unclassified"
         rows.append((name, typ, default, tier))
     return rows, sites
 
@@ -146,8 +196,12 @@ def generate(root: Path) -> tuple[str, str]:
           "input layer and, until every site is converted, a compatibility export.\n\n",
           f"Switches: {len(rows)}. Undocumented: {len(undocumented)}. Unreferenced candidates: {len(unreferenced)}.\n\n",
           "Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =\n",
-          "decided at the read site), tier (`profile` = exported by a lever/profile table, its EXACT/FAST/TURBO\n",
-          "column is that table's; `diagnostic`; `unclassified`), doc (first reference, **UNDOCUMENTED** if none).\n\n",
+          "decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).\n\n",
+          "Tier labels come from the profile tables and the optimization catalog. `profile` uses that table's\n",
+          "runtime column. `exact`, `fast` and `turbo` describe the declared numerical class, including\n",
+          "candidates awaiting qualification. `operational` marks all-tier controls. `diagnostic` marks\n",
+          "instrumentation. `unclassified` means the evidence does not establish a single tier. These labels\n",
+          "never admit a lever or change its default.\n\n",
           "## Unreferenced candidates\n\n",
           "Name occurs in the tracked tree only at its read site(s): nothing sets, documents, tests or scripts it.\n",
           "Removal candidates, not proven dead.\n\n"]

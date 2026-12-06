@@ -168,6 +168,26 @@ asset with BF16 hyper-connections and Q8_0 experts, dense weights, indexer and P
 Its integrated FAST qualification is pending. See the [Qwen4 pack guide](qwen4-35b-a3b.md)
 for conversion and asset selection.
 
+A Qwen4 pack converted with `tools/qwen4/convert.py --ple-proj-q8` stores the two
+PLE projections (`blk.N.ple_key.weight`, `blk.N.ple_value.weight`) in Q8_0 and
+carries the metadata label `qwen4exp.ple.projection_pack =
+turbo:qwen4-ple-proj-q8-v1`, an unqualified TURBO candidate. The shared reader
+(`read_ple_projection_label`, `include/strix/qwen_weight_packs.hpp`) checks the
+label apart from the pack census: the census still names the pack the tensor
+types admit, and the PLE table (`per_layer_token_embd`) has its own rule, so a
+Q8_0 table never stands for Q8_0 projections. An unknown or non-string label, a
+block with one projection, or a projection that is not Q8_0 is refused by every
+entry, including the shared admission (`admit_file` / `admit_model`). Files
+without the label load as before.
+
+- HIP (CLI and HTTP, one entry): the label requires `--profile turbo` and the
+  file named by explicit path (a profile preset never substitutes it). Startup
+  prints `ple-projection-pack: <label> q8_0 pairs N (candidate)` after the
+  `weight-pack:` census line.
+- CUDA: no tier rule. That route already stores every PLE projection in Q8_0 at
+  load, so the stored Q8_0 projections replace that conversion. Startup prints the
+  same line, and `--print-effective-config` reports `ple_projection_pack`.
+
 ## Adding or changing a family
 
 1. **Contract and admission.** Define geometry, tensor manifest and validation

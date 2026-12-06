@@ -1505,15 +1505,15 @@ static int run_decode_entry(
     strix::gguf::FusedRowReceipt fused_rows;
     const auto info = strix::qwen_fused::read_model_header(options.model_path, &fused_rows);
     strix::qwen_packs::require_qwen4_h32_pack(info, options.product_profile.profile == strix::profile::Name::turbo);
-    if (const auto* projection_pack = info.find_metadata("qwen4exp.ple.projection_pack")) {
-        if (!projection_pack->string_value || *projection_pack->string_value != "turbo:qwen4-ple-proj-q8-v1")
-            throw std::invalid_argument("unknown Qwen4 PLE projection pack");
-        if (options.product_profile.profile != strix::qwen::profile::Name::turbo)
-            throw std::invalid_argument("the Qwen4 Q8_0 PLE projection pack requires --profile turbo");
-        if (!options.turbo_profile_model.empty() && options.turbo_profile_model_note.empty())
-            throw std::invalid_argument("select the Qwen4 Q8_0 PLE projection pack by explicit model path");
-        std::cerr << "weight-pack: " << *projection_pack->string_value << " (candidate)\n";
-    } else if (!fused_rows.splits.empty()) {
+    // The PLE projection label (shared reader and tier rule, strix/qwen_weight_packs.hpp): checked before any receipt,
+    // printed after the pack census, which stays the census of the tensor types.
+    const auto ple_projection = strix::qwen_packs::read_ple_projection_label(info);
+    if (const auto refusal = strix::qwen_packs::ple_projection_refusal(
+            ple_projection, {options.product_profile.profile == strix::qwen::profile::Name::turbo,
+                             !options.turbo_profile_model.empty() && options.turbo_profile_model_note.empty()});
+        !refusal.empty())
+        throw std::invalid_argument(refusal);
+    if (!fused_rows.splits.empty()) {
         // Startup receipt of a published fused-layout file: the split census and the declared pack it matches.
         const auto pack = strix::qwen_packs::admit_qwen4_ud(info);
         std::cerr << fused_rows.line() << "\n"
@@ -1525,6 +1525,7 @@ static int run_decode_entry(
         // Report declared split-layout packs selected by their tensor inventory.
         std::cerr << "weight-pack: " << pack.pack->id << " " << pack.pack->arithmetic << "\n";
     }
+    if (ple_projection.labelled) std::cerr << ple_projection.line() << "\n";
     if (!options.turbo_profile_model.empty()) {
         // The turbo preset's model file (models/<model>.toml [presets.turbo.hip] model_file / model_pack): the file
         // that is loaded must hold the declared pack, by the shared admission (types), never by a file hash.

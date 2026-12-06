@@ -2,6 +2,9 @@
 // defaults equal today's single-device behaviour, regime selection, tier rules for the wire, explicit placement,
 // legacy environment reports, and the registered model descriptions.
 #include "strix/model_registry.hpp"
+#include "strix/pair/link_flags.hpp"
+#include "strix/pair/placement_inputs.hpp"
+#include "strix/pair/partition_spec.hpp"
 #include "strix/profile/model_preset.hpp"
 #include "strix/profile/multi_device.hpp"
 
@@ -389,6 +392,7 @@ void registered_models(const std::filesystem::path& root) {
     for (const auto& entry : entries) {
         const auto description = strix::model_description::load((root / entry.description).string());
         const auto p = md::parse_policy(description);
+        require(strix::pair::partition::declared_spec(description).has_value(), entry.name + ": partition specification");
         // Today's behaviour: one device always resolves single, whatever the model declares.
         for (Name tier : {Name::standard, Name::fast, Name::turbo}) {
             const auto d = md::select(p, query(tier, 1, md::Phase::prefill, 65536, 16));
@@ -510,6 +514,162 @@ void placement_agreement() {
                 two_ranks(tensor, garbage)[0].find("no placement vote") != std::string::npos,
             "a peer that sends no vote is refused");
 }
+
+void n_rank_topology() {
+    using namespace strix;
+    const auto nodes = R"(
+schema = "strix-topology-v1"
+[nodes.a]
+rank = 0
+host = "host-a"
+profile = "strix-halo-128"
+[nodes.b]
+rank = 1
+host = "host-b"
+profile = "strix-halo-128"
+[nodes.c]
+rank = 2
+host = "host-c"
+profile = "strix-halo-128"
+[links.bc]
+between = ["b", "c"]
+class = "10gbe"
+[links.ab]
+between = ["a", "b"]
+class = "usb4"
+)";
+    const auto line = device::parse_topology(nodes);
+    const auto flags = pair::resolve_pair_flags({}, device::resolve_topology(&line, {"", 1, "", ""}));
+    require(flags.rank == "1" && flags.neighbors.size() == 2, "three-rank line has two neighbors at the center");
+    require(flags.neighbors[0].rank == 0 && flags.neighbors[0].peer == "host-a" && flags.neighbors[0].transport.empty() &&
+            flags.neighbors[1].rank == 2 && flags.neighbors[1].peer == "host-c" && flags.neighbors[1].transport == "tcp",
+            "neighbors are ordered by rank and keep their own transport");
+    const auto endpoint = pair::resolve_pair_flags({}, device::resolve_topology(&line, {"", 2, "", ""}));
+    require(endpoint.rank == "2" && endpoint.neighbors.size() == 1 && endpoint.neighbors[0].rank == 1,
+            "rank 2 resolves the line endpoint");
+    require(pair::parse_rank("2") == 2 && !pair::parse_rank("-0") && !pair::parse_rank("2x"), "rank grammar");
+    refuses([&] { (void)device::resolve_topology(&line, {"", 3, "", ""}); }, "ranks 0..2");
+    refuses([&] { (void)device::legacy_pair_topology(2, "tcp"); }, "ranks 0 and 1");
+    const auto triangle = device::parse_topology(std::string(nodes) + R"(
+[links.ac]
+between = ["a", "c"]
+class = "10gbe"
+)");
+    const auto mesh = pair::resolve_pair_flags({"2", "", "tcp"}, device::resolve_topology(&triangle, {"", 2, "", ""}));
+    require(mesh.neighbors.size() == 2 && mesh.neighbors[0].rank == 0 && mesh.neighbors[1].rank == 1,
+            "ring/mesh adds the closing neighbor");
+    const auto legacy = device::legacy_pair_topology(1, "usb4auto");
+    const auto old_flags = pair::resolve_pair_flags({"1", "peer", "tcp"}, legacy);
+    require(old_flags.rank == "1" && old_flags.peer == "peer" && old_flags.transport == "tcp" && old_flags.neighbors.size() == 1,
+            "two-rank overrides keep the legacy values");
+}
+
+void n_rank_placement() {
+    const auto p = policy(R"(
+[multi_device]
+version = 1
+[multi_device.forms.layers]
+cuts = [3, 7]
+[multi_device.forms.tensor]
+ranks = 3
+[multi_device.regimes.measured]
+phase = "decode"
+min_tier = "fast"
+prefer = ["tensor"]
+ranks = 3
+lever = "n-tensor"
+measured = true
+)");
+    auto q = query(Name::standard, 3, md::Phase::prefill);
+    q.placement = md::Form::layers;
+    const auto layers = md::select(p, q);
+    require(layers.ranks == 3 && layers.cuts == std::vector<std::uint32_t>{3, 7} &&
+            layers.json(p, q).find("cuts")->as_array().size() == 2, "cuts determine the stages, and enter effective config");
+    q.devices = 2;
+    refuses([&] { (void)md::select(p, q); }, "needs 3 devices");
+    refuses([] { (void)policy(R"(
+[multi_device]
+version = 1
+[multi_device.forms.layers]
+cuts = [4, 3]
+)"); }, "multi_device.forms.layers.cuts");
+
+    q = query(Name::fast, 3, md::Phase::decode, 1024);
+    md::BandReceipt receipt{"receipt", "fixture", "n-tensor", "set", "mesh", "layout", "device",
+                            128, 512, 512, 2048, 8, 16, 1.25, 1.25, 0.01, 3};
+    q.execution = {receipt.model, receipt.pair, receipt.link, receipt.layout, receipt.device, 256, 8, &receipt};
+    const auto measured = md::select(p, q);
+    require(measured.form == md::Form::tensor && measured.ranks == 3 &&
+            measured.ladder_reference.find("/ranks=3") != std::string::npos, "three-rank ladder receipt wins in its own world");
+    q.devices = 4;
+    require(md::select(p, q).form == md::Form::single, "three-rank receipt does not admit a fourth rank");
+    q.devices = 3;
+    receipt.ranks = 2;
+    require(md::select(p, q).form == md::Form::single, "two-rank receipt cannot admit three ranks");
+
+    auto distinct = layers;
+    distinct.cuts = {4, 7};
+    const auto vote = md::placement_vote(layers);
+    const auto changed = md::placement_vote(distinct);
+    require(vote.reference != changed.reference, "different cuts change the vote");
+    for (const auto world : {3U, 4U}) {
+        for (std::uint32_t rank = 0; rank < world; ++rank) {
+            std::vector<std::uint32_t> peers;
+            md::agree_placement(vote, rank, world, [&](std::uint32_t peer, auto out, auto in) {
+                peers.push_back(peer);
+                require(out.size() == 16 && std::memcmp(out.data(), &vote, out.size()) == 0, "vote preserves its 16-byte wire");
+                std::memcpy(in.data(), &vote, in.size());
+            });
+            require(peers.size() == world - 1 && std::ranges::is_sorted(peers) &&
+                    std::ranges::find(peers, rank) == peers.end(), "mesh votes visit every other rank in order");
+        }
+        try {
+            md::agree_placement(vote, 0, world, [&](std::uint32_t peer, auto, auto in) {
+                std::memcpy(in.data(), peer == world - 1 ? &changed : &vote, in.size());
+            });
+            require(false, "a different cut must refuse");
+        } catch (const std::runtime_error& e) {
+            require(std::string(e.what()).find("rank " + std::to_string(world - 1)) != std::string::npos,
+                    "mesh refusal identifies the dissenting rank");
+        }
+    }
+}
+
+void partition_tensor_sizes() {
+    namespace partition = strix::pair::partition;
+    namespace place = strix::pair::place;
+    const auto declared = partition::declared_spec(strix::model_description::parse(R"(
+[multi_device.partition]
+layers = 2
+width = 16
+experts = 4
+top_k = 1
+)"));
+    using Role = place::PartitionRole;
+    const std::array records{place::Record{0, "mix", 64}, place::Record{1, "mix", 32},
+        place::Record{0, "expert", 128}, place::Record{1, "expert", 256}, place::Record{1, "shared", 40},
+        place::Record{-1, "head", 32}, place::Record{2, "draft", 8}};
+    const auto spec = place::partition_spec(*declared, records, [](std::string_view name, auto) {
+        if (name == "expert") return Role::experts;
+        if (name == "head") return Role::head;
+        if (name == "shared") return Role::shared_expert;
+        return Role::mixer;
+    });
+    require(spec.resident_bytes == 560 && spec.mixer_bytes == 48 && spec.expert_bytes == 48 &&
+            spec.shared_expert_bytes == 20 && spec.head_bytes == 32, "tensor table assigns resident and pass bytes");
+    auto chain = spec;
+    chain.layers = 6;
+    const partition::Cluster cluster{{1000, 1000, 1000}, {}, {0.01, 100000}, partition::Graph::line};
+    const std::array<std::uint32_t, 2> cuts{1, 4};
+    partition::Query pass;
+    pass.phase = partition::Phase::prefill;
+    pass.layer_cuts = cuts;
+    pass.require_gain = false;
+    const auto plans = partition::resolve(chain, cluster, pass, 3);
+    const auto& layers = plans.all[static_cast<std::size_t>(partition::Form::layers)];
+    require(layers.admissible && layers.groups.size() == 3 && layers.groups[0].layer_end == 1 &&
+            layers.groups[1].layer_end == 4 && layers.groups[2].layer_end == 6, "costed layer groups use declared boundaries");
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -527,6 +687,9 @@ int main(int argc, char** argv) {
     launch_applies_single_and_replica();
     registered_models(argv[1]);
     placement_agreement();
+    n_rank_topology();
+    n_rank_placement();
+    partition_tensor_sizes();
     if (failures) {
         std::cerr << failures << " failure(s)\n";
         return 1;

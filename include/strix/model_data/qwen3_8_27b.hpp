@@ -83,6 +83,21 @@ namespace legacy_env {
 inline constexpr std::string_view STRIX_TP_F16_GATHER = "forms.tensor.wire";
 inline constexpr std::string_view STRIX_TP_SPLIT_DRAFT = "forms.tensor.draft_placement";
 } // namespace legacy_env
+namespace partition {
+inline constexpr std::int64_t dense_units = 17408;
+inline constexpr bool drafter = true;
+inline constexpr std::string_view expert_join = "slots";
+inline constexpr std::int64_t experts = 0;
+inline constexpr std::string_view join = "gather";
+inline constexpr std::int64_t join_bytes_per_row = 22016;
+inline constexpr std::int64_t layers = 64;
+inline constexpr std::int64_t mixer_units = 24;
+inline constexpr std::int64_t reduce_reference_world = 0;
+inline constexpr std::int64_t seam_bytes_per_row = 10240;
+inline constexpr std::int64_t top_k = 0;
+inline constexpr std::int64_t vocab_units = 248320;
+inline constexpr std::int64_t width = 5120;
+} // namespace partition
 } // namespace multi_device
 inline constexpr std::string_view name = "qwen3.8-27b";
 namespace presets {

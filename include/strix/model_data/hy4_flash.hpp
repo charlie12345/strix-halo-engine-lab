@@ -69,6 +69,21 @@ inline constexpr std::string_view STRIX_HY4_TP_JOIN_BF16 = "forms.tensor.wire";
 } // namespace legacy_env
 inline constexpr std::string_view order[] = {"concurrent", "measured_decode", "pair_prefill", "pair_decode_fast",
     "pair_decode"};
+namespace partition {
+inline constexpr std::int64_t dense_units = 1;
+inline constexpr bool drafter = true;
+inline constexpr std::string_view expert_join = "reduce";
+inline constexpr std::int64_t experts = 512;
+inline constexpr std::string_view join = "reduce";
+inline constexpr std::int64_t join_bytes_per_row = 12288;
+inline constexpr std::int64_t layers = 42;
+inline constexpr std::int64_t mixer_units = 32;
+inline constexpr std::int64_t reduce_reference_world = 0;
+inline constexpr std::int64_t seam_bytes_per_row = 24576;
+inline constexpr std::int64_t top_k = 16;
+inline constexpr std::int64_t vocab_units = 120832;
+inline constexpr std::int64_t width = 3072;
+} // namespace partition
 namespace regimes {
 namespace concurrent {
 inline constexpr std::int64_t min_ready_requests = 2;

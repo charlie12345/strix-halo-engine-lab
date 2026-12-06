@@ -1,7 +1,15 @@
 #include "strix/profile/multi_device.hpp"
+#include "strix/device/topology.hpp"
+#include "strix/pair/link_flags.hpp"
+#include "strix/pair/partition_spec.hpp"
+#include "strix/pair/placement_inputs.hpp"
+#include "strix/weight_archive.hpp"
+#include "strix/weight_pack.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <limits>
+#include <set>
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
@@ -113,6 +121,15 @@ FormSpec parse_form_spec(Form form, const Value& v, const std::string& path) {
         } else if (key == "cut" ) {
             allowed({Form::layers});
             auto_or_count(item, at);
+        } else if (key == "cuts") {
+            allowed({Form::layers});
+            const auto* cuts = std::get_if<Value::Array>(&item.data);
+            if (!cuts || cuts->empty() || cuts->size() >= 64) refuse(at + " requires 1..63 cuts");
+            std::int64_t previous = 0;
+            for (const auto& cut : *cuts) {
+                previous = integer(cut, at, previous + 1, std::numeric_limits<std::uint32_t>::max());
+                spec.cuts.push_back(static_cast<std::uint32_t>(previous));
+            }
         } else if (key == "window_rows" || key == "rows_per_message") {
             allowed(key == "window_rows" ? std::initializer_list<Form>{Form::layers}
                                          : std::initializer_list<Form>{Form::tensor, Form::speculation, Form::hybrid_ep_tp});
@@ -157,6 +174,12 @@ FormSpec parse_form_spec(Form form, const Value& v, const std::string& path) {
         }
         spec.fields.emplace(key, value_json(item));
     }
+    if (!spec.cuts.empty()) {
+        if (spec.fields.contains("cut")) refuse(path + " cannot set both cut and cuts");
+        const auto stages = static_cast<std::uint32_t>(spec.cuts.size() + 1);
+        if (spec.fields.contains("ranks") && spec.ranks != stages) refuse(path + ".cuts must contain ranks - 1 boundaries");
+        spec.ranks = stages;
+    }
     if (spec.draft_rank >= spec.ranks) refuse(path + ".draft_rank must name one of the form's ranks");
     if (spec.form == Form::speculation && spec.draft_placement == "none")
         refuse(path + ".draft_placement must be leader or split for the speculation form");
@@ -172,7 +195,8 @@ Regime parse_regime(const std::string& name, const Value& v, const std::string& 
         if (key == "phase") {
             const auto& p = one_of(item, at, {"request", "prefill", "decode"});
             r.phase = p == "request" ? Phase::request : p == "prefill" ? Phase::prefill : Phase::decode;
-        } else if (key == "min_prompt_rows") r.min_prompt_rows = static_cast<std::uint64_t>(integer(item, at, 0, kMax));
+        } else if (key == "ranks") r.ranks = static_cast<std::uint32_t>(integer(item, at, 2, 64));
+        else if (key == "min_prompt_rows") r.min_prompt_rows = static_cast<std::uint64_t>(integer(item, at, 0, kMax));
         else if (key == "max_prompt_rows") r.max_prompt_rows = static_cast<std::uint64_t>(integer(item, at, 0, kMax));
         else if (key == "min_context_tokens") r.min_context_tokens = static_cast<std::uint64_t>(integer(item, at, 1, kMax));
         else if (key == "max_context_tokens") r.max_context_tokens = static_cast<std::uint64_t>(integer(item, at, 1, kMax));
@@ -232,13 +256,15 @@ std::string measured_reference(const Regime& regime, const Query& q) {
     const auto& e = q.execution;
     const auto* r = e.receipt;
     if (!r || r->id.empty() || e.model.empty() || e.pair.empty() || e.link.empty() || e.layout.empty() || e.device.empty() ||
-        q.devices != 2 || !ladder_gain(r->single_speedup, r->noise) || !q.prompt_rows || e.context == 0 || r->lever != regime.lever ||
+        q.devices != r->ranks || r->ranks != regime.ranks.value_or(2) ||
+        !ladder_gain(r->single_speedup, r->noise) || !q.prompt_rows || e.context == 0 || r->lever != regime.lever ||
         r->model != e.model || r->pair != e.pair || r->link != e.link || r->layout != e.layout || r->device != e.device ||
         *q.prompt_rows < r->min_prompt_rows || *q.prompt_rows > r->max_prompt_rows ||
         e.decode_tokens < r->min_decode_tokens || e.decode_tokens > r->max_decode_tokens)
         return {};
     LadderArms arms;
     arms.execution = "pair-placement/v1";
+    if (r->ranks > 2) arms.execution += "/ranks=" + std::to_string(r->ranks);
     // Length prefixes keep the tuple unambiguous. Reject delimiters reserved by LadderArms::over.
     for (const auto* part : {&e.model, &e.pair, &e.link, &e.layout, &e.device}) {
         if (part->find(';') != std::string::npos) return {};
@@ -297,6 +323,7 @@ Decision decided(const Policy& policy, Form form, const Query& q, std::string wi
     d.wire = form == Form::single || form == Form::replica ? "reference" : std::move(wire);
     d.rule = std::move(rule);
     d.reason = std::move(reason);
+    if (form == Form::layers) d.cuts = policy.forms.at(form).cuts;
     return d;
 }
 
@@ -304,6 +331,165 @@ std::string form_wire(const Policy& policy, Form form) {
     const auto it = policy.forms.find(form);
     return it == policy.forms.end() ? std::string("reference") : it->second.wire;
 }
+namespace partition = pair::partition;
+namespace place = pair::place;
+
+partition::Cluster cluster_for(const device::Topology& topology) {
+    partition::Cluster cluster;
+    for (const auto& node : topology.nodes) {
+        if (!(node.memory_gbytes_ps > 0) || node.memory_bytes == 0)
+            refuse("partition needs memory capacity and bandwidth for rank " + std::to_string(node.rank));
+        cluster.rates.push_back(node.memory_gbytes_ps * 1.0e6);
+        cluster.memory_bytes.push_back(static_cast<double>(node.memory_bytes));
+    }
+    const auto world = topology.size();
+    std::set<std::pair<std::uint32_t, std::uint32_t>> edges;
+    std::set<std::string_view> ports;
+    cluster.link.bytes_per_ms = std::numeric_limits<double>::infinity();
+    for (const auto& link : topology.links) {
+        if (!edges.emplace(link.a, link.b).second) continue;  // same link selection as the flags
+        if (!(link.gbytes_ps > 0) || !(link.rtt_us > 0))
+            refuse("partition needs rate and latency for link " + link.name);
+        cluster.link.bytes_per_ms = std::min(cluster.link.bytes_per_ms, link.gbytes_ps * 1.0e6);
+        cluster.link.latency_ms = std::max(cluster.link.latency_ms, link.rtt_us * 1.0e-3);
+        cluster.concurrent &= ports.insert(link.port).second;
+    }
+    if (edges.size() == world * (world - 1U) / 2U) return cluster;
+    for (std::uint32_t rank = 1; rank < world; ++rank)
+        if (!edges.contains({rank - 1, rank})) refuse("partition needs a line, ring or mesh in rank order");
+    if (edges.size() == world - 1U) cluster.graph = partition::Graph::line;
+    else if (edges.size() == world && edges.contains({0U, world - 1U})) cluster.graph = partition::Graph::ring;
+    else refuse("partition needs a line, ring or mesh in rank order");
+    return cluster;
+}
+
+std::int64_t tensor_layer(std::string_view name) {
+    if (name.starts_with("blk.")) return place::block_of(name);
+    // Checkpoint tables also use dotted layer paths, with or without a parent module.
+    for (const auto key : {std::string_view("layers."), std::string_view("blocks.")}) {
+        const auto at = name.find(key);
+        if (at == std::string_view::npos || (at && name[at - 1] != '.')) continue;
+        const auto suffix = name.substr(at + key.size());
+        std::uint32_t layer = 0;
+        const auto parsed = std::from_chars(suffix.data(), suffix.data() + suffix.size(), layer);
+        if (parsed.ec == std::errc{} && parsed.ptr != suffix.data() + suffix.size() && *parsed.ptr == '.') return layer;
+    }
+    return -1;
+}
+
+place::PartitionRole tensor_role(std::string_view name, std::int64_t layer) {
+    using Role = place::PartitionRole;
+    const auto has = [&](std::string_view part) { return name.find(part) != std::string_view::npos; };
+    if (layer < 0)
+        return name.starts_with("output.") || name.starts_with("output_norm.") || has("lm_head.") ? Role::head : Role::resident_only;
+    if (has("shared_expert") || has("_shexp")) return Role::shared_expert;
+    if (has(".experts.") || has("_exps.")) return Role::experts;
+    if (has(".mlp.") || has(".ffn.") || has(".ffn_")) return Role::dense;
+    return Role::mixer;
+}
+
+partition::Spec price_spec(partition::Spec spec, const std::string& path) {
+    std::map<std::string, std::uint64_t, std::less<>> bytes;
+    if (std::filesystem::path(path).extension() == ".gguf") {
+        gguf::Limits limits;
+        limits.allow_hyphen_in_keys = true;
+        for (const auto& part : weight_pack::gguf_parts(path))
+            for (const auto& tensor : gguf::read_file(part, limits).tensors)
+                if (!bytes.emplace(tensor.name, tensor.byte_size).second) refuse("duplicate tensor " + tensor.name);
+    } else {
+        for (const auto& [name, tensor] : weights::load_safetensors(path)) bytes.emplace(name, tensor.size);
+    }
+    std::vector<place::Record> records;
+    records.reserve(bytes.size());
+    for (const auto& [name, size] : bytes) records.push_back({tensor_layer(name), name, static_cast<double>(size)});
+    return place::partition_spec(spec, records, tensor_role);
+}
+
+Form profile_form(partition::Form form) {
+    switch (form) {
+    case partition::Form::single: return Form::single;
+    case partition::Form::replica: return Form::replica;
+    case partition::Form::layers: return Form::layers;
+    case partition::Form::tensor: return Form::tensor;
+    case partition::Form::rotated: return Form::rotated;
+    case partition::Form::grouped: return Form::grouped;
+    case partition::Form::rows: return Form::rows;
+    }
+    return Form::single;
+}
+
+void price_partitions(Decision& decision, const model_description::ModelDescription& description, const Policy& policy,
+                      const Query& query) {
+    const auto declared = partition::declared_spec(description);
+    if (!declared || !query.topology || query.asset.empty()) return;
+    auto model = price_spec(*declared, query.asset);
+    if (const auto* name = description.find("name")) model.name = text(*name, "name");
+    const auto cluster = cluster_for(*query.topology);
+    partition::Query pass;
+    pass.allow_fast = tier_rank(query.tier) > 0;
+    pass.context_rows = query.execution.context;
+    if (const auto it = policy.forms.find(Form::layers); it != policy.forms.end()) {
+        const auto& layers = it->second;
+        if (layers.ranks <= query.devices) pass.layer_cuts = layers.cuts;
+        if (const auto state = layers.fields.find("state"); state != layers.fields.end())
+            pass.decode_keeps_layers = state->second.as_string() == "stage-owned";
+    }
+    if (query.ready_requests == 0 || query.ready_requests > std::numeric_limits<std::uint32_t>::max() - query.devices ||
+        (query.prompt_rows && (*query.prompt_rows == 0 || *query.prompt_rows >= std::numeric_limits<std::uint32_t>::max())))
+        refuse("partition workload outside row or concurrency limits");
+    const auto ready = static_cast<std::uint32_t>(query.ready_requests);
+    decision.partitions = Json::array();
+    const auto price = [&](partition::Phase phase, std::uint32_t requests, bool active) {
+        pass.phase = phase;
+        pass.rows = phase == partition::Phase::prefill ? static_cast<std::uint32_t>(query.prompt_rows.value_or(1)) : 1U;
+        pass.ready_requests = requests;
+        pass.require_gain = !(active && (query.placement || !decision.ladder_reference.empty()));
+        const auto plans = partition::resolve(model, cluster, pass, query.devices);
+        const auto* plan = &plans.chosen;
+        const auto preferred = query.placement ? query.placement :
+            !decision.ladder_reference.empty() ? std::optional(decision.form) : std::nullopt;
+        bool selected_preference = false;
+        if (active && preferred) {
+            const auto found = std::ranges::find_if(plans.all, [&](const auto& p) { return profile_form(p.form) == *preferred; });
+            if (found != plans.all.end()) {
+                if (!found->admissible && query.placement) refuse("--placement " + std::string(form_name(*preferred)) + ": " + found->reason);
+                if (found->admissible) {
+                    plan = &*found;
+                    selected_preference = true;
+                }
+            }
+        }
+        decision.partitions.push(Json::Object{
+            {"phase", phase == partition::Phase::prefill ? "prefill" : "decode"},
+            {"rows", static_cast<std::uint64_t>(pass.rows)}, {"ready_requests", static_cast<std::uint64_t>(requests)},
+            {"admissible", plan->admissible}, {"line", partition::line(model, *plan)}});
+        if (!active || (query.placement && !selected_preference)) return;
+        decision.form = profile_form(plan->form);
+        decision.ranks = 0;
+        for (const auto& group : plan->groups) decision.ranks += static_cast<std::uint32_t>(group.ranks.size());
+        decision.cuts.clear();
+        if (plan->form == partition::Form::layers || plan->form == partition::Form::rotated)
+            for (const auto& group : plan->groups)
+                if (group.layer_end < model.layers) decision.cuts.push_back(group.layer_end);
+        if (query.placement) {
+            decision.rule = "explicit";
+            decision.reason = "--placement";
+            decision.wire = form_wire(policy, decision.form);
+        } else if (!selected_preference) {
+            decision.wire = "reference";
+            decision.rule = "partition";
+            decision.ladder_reference.clear();
+            decision.reason = plan->admissible ? "lowest predicted time" : "no admissible partition: " + plan->reason;
+        }
+        if (!plan->admissible) decision.ranks = 0;
+    };
+    price(partition::Phase::prefill, 1, query.phase == Phase::prefill);
+    for (const auto requests : {1U, 8U, 64U})
+        price(partition::Phase::decode, requests, query.phase != Phase::prefill && requests == ready);
+    if (ready != 1 && ready != 8 && ready != 64 && query.phase != Phase::prefill)
+        price(partition::Phase::decode, ready, true);
+}
+
 } // namespace
 
 std::string_view form_name(Form form) noexcept {
@@ -314,12 +500,16 @@ std::string_view form_name(Form form) noexcept {
     case Form::tensor: return "tensor";
     case Form::speculation: return "speculation";
     case Form::hybrid_ep_tp: return "hybrid_ep_tp";
+    case Form::rotated: return "rotated";
+    case Form::grouped: return "grouped";
+    case Form::rows: return "rows";
     }
     return "single";
 }
 
 std::optional<Form> parse_form(std::string_view word) noexcept {
-    for (auto f : {Form::single, Form::replica, Form::layers, Form::tensor, Form::speculation, Form::hybrid_ep_tp})
+    for (auto f : {Form::single, Form::replica, Form::layers, Form::tensor, Form::speculation, Form::hybrid_ep_tp,
+                   Form::rotated, Form::grouped, Form::rows})
         if (form_name(f) == word) return f;
     return std::nullopt;
 }
@@ -351,6 +541,7 @@ BandReceipt load_band_receipt(const std::string& path) {
     BandReceipt r{word("id"), word("model"), word("lever"), word("pair"), word("link"), word("layout"), word("device"),
                   bound("min_context"), bound("max_context"), bound("min_prompt_rows"), bound("max_prompt_rows"),
                   bound("min_decode_tokens"), bound("max_decode_tokens"), real("speedup"), real("single_speedup"), real("noise")};
+    if (const auto* ranks = d.find("ranks")) r.ranks = static_cast<std::uint32_t>(integer(*ranks, "ranks", 2, 64));
     (void)one_of(field("verdict"), "verdict", {"identity"});
     if (r.min_context > r.max_context || r.min_prompt_rows > r.max_prompt_rows || r.min_decode_tokens > r.max_decode_tokens ||
         !valid_ladder_measurement(r.speedup, r.noise) || !valid_ladder_measurement(r.single_speedup, r.noise))
@@ -369,7 +560,7 @@ Policy parse_policy(const model_description::ModelDescription& description) {
     bool placement_keys = false;   // a section that only carries the model's legacy inventory declares no placement policy
     for (const auto& [key, item] : table(*section, "multi_device")) {
         const auto at = "multi_device." + key;
-        placement_keys |= key != "legacy_env";
+        placement_keys |= key != "legacy_env" && key != "partition";
         if (key == "version") policy.version = integer(item, at, 1, 1);
         else if (key == "default") declared_default = form_word(item, at);
         else if (key == "fallback") declared_fallback = form_word(item, at);
@@ -389,11 +580,18 @@ Policy parse_policy(const model_description::ModelDescription& description) {
                 if (!form || *form == Form::single) refuse(at + "." + name + " is not a declarable form");
                 policy.forms[*form] = parse_form_spec(*form, spec, at + "." + name);
             }
-        } else if (key == "regimes") regimes = &table(item, at);
+        } else if (key == "partition") (void)pair::partition::declared_spec(description);
+        else if (key == "regimes") regimes = &table(item, at);
         else refuse("unknown key " + at);
     }
     if (!placement_keys) return policy;
     if (policy.version != 1) refuse("multi_device.version = 1 is required");
+    if (const auto it = policy.forms.find(Form::layers); it != policy.forms.end() && !it->second.cuts.empty()) {
+        const auto* layer_count = description.find("multi_device.partition.layers");
+        if (!layer_count) layer_count = description.find("dims.layers");
+        if (layer_count && it->second.cuts.back() >= integer(*layer_count, "layers", 1, std::numeric_limits<std::uint32_t>::max()))
+            refuse("multi_device.forms.layers.cuts must be inside the model's layers");
+    }
     policy.default_form = declared_default.value_or(Form::single);
     policy.fallback = declared_fallback.value_or(Form::single);
     for (const auto& [form, path] : {std::pair{policy.default_form, "default"}, std::pair{policy.fallback, "fallback"}})
@@ -423,6 +621,7 @@ Decision select(const Policy& policy, const Query& q) {
     std::string skipped;
     for (const auto& r : policy.regimes) {
         if (!r.enabled) continue;
+        if (r.ranks && q.devices != *r.ranks) continue;
         if (r.phase != Phase::request && r.phase != q.phase) continue;
         if (tier_rank(q.tier) < tier_rank(r.min_tier)) continue;
         if (!rows_match(q.prompt_rows, r.min_prompt_rows, r.max_prompt_rows)) continue;
@@ -442,6 +641,7 @@ Decision select(const Policy& policy, const Query& q) {
             }
             auto result = decided(policy, form, q, wire, "regime:" + r.name, skipped.empty() ? "matched" : skipped);
             result.ladder_reference = reference;
+            if (r.ranks && *r.ranks > 2 && form == Form::tensor) result.ranks = *r.ranks;
             return result;
         }
     }
@@ -467,6 +667,7 @@ std::string_view executed_by(Form form) noexcept {
 
 void admit(const Decision& d, Executor executor) {
     const auto what = "multi_device form '" + std::string(form_name(d.form)) + "' (" + d.rule + ": " + d.reason + ")";
+    if (d.ranks == 0) refuse(what);
     if (executor == Executor::engine) {
         if (d.form == Form::single) return;
         if (d.form == Form::replica)
@@ -479,11 +680,76 @@ void admit(const Decision& d, Executor executor) {
     throw std::invalid_argument(what + " is not a replica placement; strix-router executes only replica");
 }
 
+void configure_topology(Query& query, std::string_view path, std::optional<std::uint32_t> devices,
+                        std::string_view rank, std::span<const std::string> arguments) {
+    if (path.empty()) {
+        const auto flag = std::ranges::find(arguments, "--topology");
+        if (flag != arguments.end() && flag + 1 != arguments.end()) path = *(flag + 1);
+    }
+    const auto configured = path.empty() ? device::read_topology_environment().path : std::string(path);
+    if (!configured.empty()) {
+        auto topology = device::load_topology(configured);
+        if (topology.size() > 2 || query.devices > 2) {
+            if (devices && *devices != topology.size()) refuse("--device-count differs from the declared topology");
+            query.devices = topology.size();
+        }
+        query.topology = std::make_shared<device::Topology>(std::move(topology));
+        const auto flag = std::ranges::find(arguments, "--rank");
+        if (rank.empty() && flag != arguments.end() && flag + 1 != arguments.end()) rank = *(flag + 1);
+    }
+    if (!rank.empty()) {
+        const auto parsed = pair::parse_rank(rank);
+        const auto world = query.topology ? query.topology->size() : 2U;
+        if (!parsed || static_cast<unsigned>(*parsed) >= world)
+            refuse(query.topology ? "--rank outside the declared topology" : "--rank must be 0 or 1 without --topology");
+    }
+}
+
 Decision resolve(const model_description::ModelDescription& description, const Query& q, const Lookup& env) {
-    const auto policy = parse_policy(description);
-    auto d = select(policy, q);
+    return resolve(description, parse_policy(description), q, env);
+}
+
+Decision resolve(const model_description::ModelDescription& description, const Policy& policy, const Query& q, const Lookup& env) {
+    if (q.topology && q.devices > 2 && q.devices != q.topology->size())
+        refuse("device count differs from the declared topology");
+    const bool priced = q.devices > 2 && q.topology && !q.asset.empty() && description.find("multi_device.partition");
+    auto declarative = q;
+    if (priced && q.placement && !policy.forms.contains(*q.placement) && *q.placement != Form::speculation && *q.placement != Form::hybrid_ep_tp)
+        declarative.placement.reset();
+    auto d = select(policy, declarative);
+    if (priced) price_partitions(d, description, policy, q);
+    else if (q.devices > 2 && description.find("multi_device.partition")) {
+        d.partitions = Json::Object{{"status", "unpriced"}, {"reason", "partition predictions require a topology and tensor table"}};
+    }
     d.legacy = legacy_overrides(policy, env);
     return d;
+}
+
+PlacementVote placement_vote(const Decision& decision) {
+    if (decision.ranks <= 2 && decision.partitions.is_null()) return placement_vote(decision.form, decision.ladder_reference);
+    auto layout = decision.ladder_reference + "/" + std::to_string(decision.ranks) + "/" + decision.wire;
+    for (const auto cut : decision.cuts) layout += "/" + std::to_string(cut);
+    if (!decision.partitions.is_null()) layout += "/" + decision.partitions.dump();
+    return placement_vote(decision.form, layout);
+}
+
+void agree_placement(const PlacementVote& mine, std::uint32_t rank, std::uint32_t world, const dist::PeerExchange& exchange) {
+    if (world == 2 && rank < world) {
+        agree_placement(mine, [&](auto out, auto in) { exchange(1U - rank, out, in); });
+        return;
+    }
+    std::vector<PlacementVote> all(world);
+    dist::all_gather(rank, world, std::as_bytes(std::span(&mine, 1)), std::as_writable_bytes(std::span(all)), exchange);
+    for (std::uint32_t peer = 0; peer < world; ++peer) {
+        if (peer == rank) continue;
+        try {
+            agree_placement(mine, [&](auto, auto in) {
+                std::ranges::copy(std::as_bytes(std::span(&all[peer], 1)), in.begin());
+            });
+        } catch (const std::runtime_error& e) {
+            throw std::runtime_error("rank " + std::to_string(peer) + ": " + e.what());
+        }
+    }
 }
 
 serve::Json Decision::json(const Policy& policy, const Query& q) const {
@@ -493,11 +759,18 @@ serve::Json Decision::json(const Policy& policy, const Query& q) const {
         {"ranks", static_cast<std::int64_t>(ranks)}, {"devices", static_cast<std::int64_t>(q.devices)},
         {"phase", phase_name(q.phase)}, {"wire", wire},
         {"wire_status", exact_wire(wire) ? "exact" : "report-only: changes bits and no executor resolves a qualified lever yet"}, {"rule", rule}, {"reason", reason}, {"declared", declared},
-        {"executed_by", q.rank_executor && (form == Form::layers || form == Form::tensor) ? "engine" : executed_by(form)}};
+        {"executed_by", ranks == 0 ? "none" : q.rank_executor && q.devices == 2 && (form == Form::layers || form == Form::tensor)
+            ? "engine" : executed_by(form)}};
     if (!q.execution.pair.empty())
         out.set("execution", Json::Object{{"model", q.execution.model}, {"pair", q.execution.pair}, {"link", q.execution.link},
             {"layout", q.execution.layout}, {"device", q.execution.device}, {"context", q.execution.context}, {"decode_tokens", q.execution.decode_tokens}});
     if (!ladder_reference.empty()) out.set("ladder_reference", ladder_reference);
+    if (!partitions.is_null()) out.set("partitions", partitions);
+    if (!cuts.empty() && q.devices > 2) {
+        Json boundaries = Json::array();
+        for (const auto cut : cuts) boundaries.push(static_cast<std::uint64_t>(cut));
+        out.set("cuts", std::move(boundaries));
+    }
     if (const auto it = policy.forms.find(form); it != policy.forms.end() && !it->second.fields.empty()) {
         // The form block is the form's declared defaults; a regime's wire replaces the form's, so the effective wire
         // is reported once (top-level `wire`) and `settings.wire` agrees with it; the declared one stays visible.

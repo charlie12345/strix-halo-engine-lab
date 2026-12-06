@@ -2,6 +2,7 @@
 
 #include "strix/core/loop_spec.hpp"
 #include "strix/engine_profile.hpp"
+#include "strix/pair/partition_spec.hpp"
 #include "strix/profile/moe_prefill.hpp"
 #include "strix/session/ring_plan.hpp"
 #include "strix/weight/levers.hpp"
@@ -244,6 +245,7 @@ void validate_moe_prefill(const Value& value) {
 
 void validate_and_project(model_description::ModelDescription& description, std::string_view model,
                           std::span<const std::string_view> lever_names) {
+    (void)pair::partition::declared_spec(description);
     if (const auto* drafter = description.find("drafter"))
         validate_drafter(expect<Value::Table>(*drafter, "drafter", "a table"));
     if (const auto* weights = description.find("weights"))

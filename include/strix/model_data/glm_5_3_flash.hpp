@@ -119,6 +119,21 @@ namespace legacy_env {
 inline constexpr std::string_view STRIX_GLM_PF_PIPELINE = "forms.layers";
 inline constexpr std::string_view STRIX_GLM_PF_STAGED = "forms.layers";
 } // namespace legacy_env
+namespace partition {
+inline constexpr std::int64_t dense_units = 1;
+inline constexpr bool drafter = true;
+inline constexpr std::string_view expert_join = "reduce";
+inline constexpr std::int64_t experts = 288;
+inline constexpr std::string_view join = "reduce";
+inline constexpr std::int64_t join_bytes_per_row = 16384;
+inline constexpr std::int64_t layers = 45;
+inline constexpr std::int64_t mixer_units = 64;
+inline constexpr std::int64_t reduce_reference_world = 2;
+inline constexpr std::int64_t seam_bytes_per_row = 8192;
+inline constexpr std::int64_t top_k = 8;
+inline constexpr std::int64_t vocab_units = 154880;
+inline constexpr std::int64_t width = 4096;
+} // namespace partition
 } // namespace multi_device
 inline constexpr std::string_view name = "glm-5.3-flash";
 namespace pair {

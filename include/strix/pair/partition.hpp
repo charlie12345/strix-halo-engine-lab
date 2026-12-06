@@ -118,6 +118,7 @@ struct Query {
     bool allow_fast = false;                  // FAST / TURBO profile: bit-changing forms are admissible
     double margin = 0.05;                     // a form over several ranks must beat an admissible single rank by this fraction
     bool decode_keeps_layers = false;         // prefill: the decode keeps the layer split (no hand-off of the state)
+    std::span<const std::uint32_t> layer_cuts{}; // declared stage boundaries, empty: optimize the cuts
     bool require_gain = true;                 // explicit placements can use their own measured admission budget
     std::uint32_t layer_stages = 0;            // 0: search stage counts; otherwise pin the number of layer stages
     std::uint32_t pair_cut = 0;                // 0: search the cut of a two-stage line; otherwise pin it
@@ -244,6 +245,17 @@ namespace detail {
 [[nodiscard]] inline Decision resolve(const Spec& m, const Cluster& c, const Query& q, std::uint32_t ranks) {
     if (ranks == 0U || c.rates.size() < ranks) throw std::invalid_argument("partition: the cluster declares fewer ranks");
     if (q.rows == 0U || q.ready_requests == 0U) throw std::invalid_argument("partition: rows and ready requests must be > 0");
+    std::vector<split::Group> fixed_layers;
+    if (!q.layer_cuts.empty()) {
+        if (q.layer_cuts.size() >= ranks) throw std::invalid_argument("partition: more layer stages than ranks");
+        std::uint32_t previous = 0;
+        for (const auto cut : q.layer_cuts) {
+            if (cut <= previous || cut >= m.layers) throw std::invalid_argument("partition: invalid layer cut");
+            fixed_layers.push_back({cut, {static_cast<std::uint32_t>(fixed_layers.size())}});
+            previous = cut;
+        }
+        fixed_layers.push_back({m.layers, {static_cast<std::uint32_t>(fixed_layers.size())}});
+    }
     const bool prefill = q.phase == Phase::prefill;
     const std::size_t n = ranks;
     const auto fits = [&](std::size_t r, double bytes) { return c.memory_bytes.size() <= r || c.memory_bytes[r] <= 0.0 || bytes <= c.memory_bytes[r]; };
@@ -337,9 +349,11 @@ namespace detail {
         const auto first_stage_count = q.layer_stages ? std::max(q.layer_stages, 2U) : 2U;
         const auto last_stage_count = q.layer_stages ? std::min(q.layer_stages, ranks) : ranks;
         for (std::uint32_t k = first_stage_count; k <= last_stage_count; ++k) {
+            if (!fixed_layers.empty() && k != fixed_layers.size()) continue;
             const auto cst = detail::costs(c, m, q, k, true);
-            auto e = k == 2U ? split::layers(model, pass, cst, q.pair_cut) : split::layers_chain(model, pass, cst, k);
-            if (k == 2U && e.admissible) e.cuts = {e.cut};
+            auto e = !fixed_layers.empty() ? split::grouped(model, pass, cst, fixed_layers) :
+                k == 2U ? split::layers(model, pass, cst, q.pair_cut) : split::layers_chain(model, pass, cst, k);
+            if (k == 2U && e.admissible && e.cuts.empty()) e.cuts = {e.cut};
             if (e.admissible && (!best.admissible || e.ms < best.ms)) best = e;
         }
         if (!best.admissible) lay.reason = "fewer layers than stages";
@@ -363,9 +377,13 @@ namespace detail {
                 cohort.rows = q.rows * ((q.ready_requests + k - 1U) / k);
                 cohort.windows = 1U;
                 const auto cst = detail::costs(c, m, q, k, true);
-                const auto one = split::layers_chain(model, cohort, cst, k);
+                const auto cohort_cost = [&] {
+                    return fixed_layers.empty() ? split::layers_chain(model, cohort, cst, k)
+                                                : split::grouped(model, cohort, cst, fixed_layers);
+                };
+                const auto one = cohort_cost();
                 cohort.windows = 2U;
-                const auto two = split::layers_chain(model, cohort, cst, k);
+                const auto two = cohort_cost();
                 const double slowest = two.compute_ms - one.compute_ms;   // the flow shop's bottleneck stage
                 // A cohort returns to stage 0 after every stage and k hops (the ids travel back); the round is the
                 // longer of that cycle and k visits of the slowest stage.

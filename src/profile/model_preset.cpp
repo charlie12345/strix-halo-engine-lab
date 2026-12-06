@@ -177,8 +177,7 @@ ModelPreset resolve_model_preset(const model_description::ModelDescription& desc
     auto query = placement;
     query.tier = requested == Name::quality ? column : requested;   // quality places like its base tier
     const auto policy = multi_device::parse_policy(description);
-    auto decision = multi_device::select(policy, query);
-    decision.legacy = multi_device::legacy_overrides(policy);
+    auto decision = multi_device::resolve(description, policy, query);
     config.set("multi_device", decision.json(policy, query));
     if (!weights_pack.empty()) config.set("weights_pack", weights_pack);
     if (!weights_groups.empty()) config.set("weights_groups", weights_groups);

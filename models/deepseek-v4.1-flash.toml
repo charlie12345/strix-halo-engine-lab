@@ -132,3 +132,19 @@ STRIX_DS41_EXPERT_SLOTS = "forms.tensor.expert_partition"
 # Catalogue engines whose levers --all-on may turn on for this model (docs/optimizations.json "all_on" rows).
 [catalogue]
 engines = ["deepseek", "deepseek-rtx", "deepseek41", "deepseek-v4.1-flash"]
+
+[multi_device.partition]
+# Weight byte counts are derived from the selected tensor table.
+layers = 40
+width = 5120
+mixer_units = 64
+dense_units = 1
+experts = 384
+top_k = 6
+vocab_units = 129280
+join_bytes_per_row = 20480
+seam_bytes_per_row = 10240
+join = "reduce"
+expert_join = "slots"
+reduce_reference_world = 2
+drafter = true

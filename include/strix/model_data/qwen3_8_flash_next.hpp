@@ -115,6 +115,21 @@ inline constexpr std::string_view STRIX_QWEN_PF_PIPE = "forms.layers";
 inline constexpr std::string_view STRIX_QWEN_PF_PIPE_CHUNK = "forms.layers.window_rows";
 inline constexpr std::string_view STRIX_QWEN_PF_PIPE_CUT = "forms.layers.cut";
 } // namespace legacy_env
+namespace partition {
+inline constexpr std::int64_t dense_units = 1;
+inline constexpr bool drafter = true;
+inline constexpr std::string_view expert_join = "slots";
+inline constexpr std::int64_t experts = 512;
+inline constexpr std::string_view join = "gather";
+inline constexpr std::int64_t join_bytes_per_row = 10240;
+inline constexpr std::int64_t layers = 48;
+inline constexpr std::int64_t mixer_units = 24;
+inline constexpr std::int64_t reduce_reference_world = 0;
+inline constexpr std::int64_t seam_bytes_per_row = 25616;
+inline constexpr std::int64_t top_k = 10;
+inline constexpr std::int64_t vocab_units = 248320;
+inline constexpr std::int64_t width = 2560;
+} // namespace partition
 namespace regimes {
 namespace concurrent {
 inline constexpr std::int64_t min_ready_requests = 2;

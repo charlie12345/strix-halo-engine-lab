@@ -97,6 +97,7 @@ struct ServeShell {
     struct NativeRequest {
         std::optional<profile::Name> tier;
         std::string backend, asset, bind, port;
+        std::string topology, rank;
         bool print = false, native_profile = false, all_on = false;
         std::string all_on_band;
         std::string loop;                          // --loop off|N|auto (strix/profile/loop.hpp, same as the launcher)

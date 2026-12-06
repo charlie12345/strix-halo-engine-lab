@@ -107,6 +107,21 @@ inline constexpr std::string_view STRIX_DS41_EXPERT_SLOTS = "forms.tensor.expert
 inline constexpr std::string_view STRIX_DS41_EXPERT_TP = "forms.tensor.expert_partition";
 inline constexpr std::string_view STRIX_DS41_EXPERT_TP_LAYOUT = "forms.tensor.expert_partition";
 } // namespace legacy_env
+namespace partition {
+inline constexpr std::int64_t dense_units = 1;
+inline constexpr bool drafter = true;
+inline constexpr std::string_view expert_join = "slots";
+inline constexpr std::int64_t experts = 384;
+inline constexpr std::string_view join = "reduce";
+inline constexpr std::int64_t join_bytes_per_row = 20480;
+inline constexpr std::int64_t layers = 40;
+inline constexpr std::int64_t mixer_units = 64;
+inline constexpr std::int64_t reduce_reference_world = 2;
+inline constexpr std::int64_t seam_bytes_per_row = 10240;
+inline constexpr std::int64_t top_k = 6;
+inline constexpr std::int64_t vocab_units = 129280;
+inline constexpr std::int64_t width = 5120;
+} // namespace partition
 } // namespace multi_device
 inline constexpr std::string_view name = "deepseek-v4.1-flash";
 namespace presets {

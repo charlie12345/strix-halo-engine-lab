@@ -154,3 +154,19 @@ state = [
 # Catalogue engines whose levers --all-on may turn on for this model (docs/optimizations.json "all_on" rows).
 [catalogue]
 engines = ["glm", "glm-5.3-flash"]
+
+[multi_device.partition]
+# Weight byte counts are derived from the selected tensor table.
+layers = 45
+width = 4096
+mixer_units = 64
+dense_units = 1
+experts = 288
+top_k = 8
+vocab_units = 154880
+join_bytes_per_row = 16384
+seam_bytes_per_row = 8192
+join = "reduce"
+expert_join = "reduce"
+reduce_reference_world = 2
+drafter = true

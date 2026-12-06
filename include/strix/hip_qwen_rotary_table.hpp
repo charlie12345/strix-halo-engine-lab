@@ -1,7 +1,10 @@
 #pragma once
 
 #include "strix/qwen_yarn_table.hpp"
+#include <array>
+#include <cstdint>
 #include <memory>
+#include <span>
 #include <atomic>
 #include <stdexcept>
 
@@ -80,5 +83,38 @@ void validate_qwen_rotary_reader(const HipQwenRotaryTable&, void* stream);
 // Retain one submission through stream completion or captured graph destruction.
 // Native callers do not enter this path. stream is a hipStream_t cast to void*.
 void retain_qwen_rotary_reader(std::shared_ptr<const HipQwenRotaryTable>, void* stream);
+
+
+// Image prompts (multi-axis rotary, strix/vision/mrope.hpp): the prompt's rows rotate with per-row (t, h, w)
+// positions. QwenMropeRows uploads cs[p][32] (cosine, sine) for KV positions p < rows, each value evaluated on the
+// device with the native angle expression (FP32 position x powf(theta, -2 pair / rotary_dim), cosf, sinf) at the
+// position of axis axis[pair]. Rows whose three axes are equal therefore hold the native coefficients bit for bit.
+// Positions are the KV-aligned ones (vision::mrope_kv_aligned): every token after the prompt rotates natively.
+class QwenMropeRows {
+public:
+    QwenMropeRows(std::span<const std::array<std::int64_t, 3>> positions, const std::array<std::uint8_t, 32>& axis,
+                  float theta, std::uint32_t rotary_dim, void* stream);
+    ~QwenMropeRows();
+    QwenMropeRows(const QwenMropeRows&) = delete;
+    QwenMropeRows& operator=(const QwenMropeRows&) = delete;
+    const void* data() const noexcept { return cs_; }
+    std::uint32_t extent() const noexcept { return rows_; }
+
+private:
+    void* cs_ = nullptr;
+    void* positions_ = nullptr;
+    std::uint32_t rows_ = 0;
+};
+// While a scope lives on this thread, every QSA rotary site (with_qwen_rotary) reads the table instead of the native
+// angles, through the table interface the YaRN source uses; a position at or past extent() traps. Eager only: a
+// rotary site under stream capture refuses the scope. A model with a YaRN table refuses it. Nests are refused.
+class ScopedQwenMropeRows {
+public:
+    explicit ScopedQwenMropeRows(const QwenMropeRows& rows);
+    ~ScopedQwenMropeRows();
+    ScopedQwenMropeRows(const ScopedQwenMropeRows&) = delete;
+    ScopedQwenMropeRows& operator=(const ScopedQwenMropeRows&) = delete;
+};
+const QwenMropeRows* active_qwen_mrope_rows() noexcept;
 
 } // namespace strix

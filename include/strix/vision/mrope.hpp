@@ -88,4 +88,45 @@ inline void mrope_angles(const std::array<std::int64_t, 3>& pos, std::span<const
     for (unsigned j = 0; j < s.frequencies(); ++j) angles[j] = static_cast<float>(pos[mrope_axis(s, j)]) * inv_freq[j];
 }
 
+
+// The same prompt positions shifted on every axis by -delta, so that every token after the prompt (and the last text
+// run of it) rotates at its KV index: a decoder then keeps its native 1D angles after the prompt. Rotary attention
+// depends only on per-axis position differences, so a uniform shift of all rows leaves every score's rotation
+// unchanged (up to the FP32 rounding of the angles). Only rows of the prompt need a table.
+inline std::vector<std::array<std::int64_t, 3>> mrope_kv_aligned(const MropePositions& m) {
+    std::vector<std::array<std::int64_t, 3>> out(m.pos.size());
+    for (std::size_t i = 0; i < m.pos.size(); ++i)
+        for (unsigned a = 0; a < 3U; ++a) out[i][a] = m.pos[i][a] - m.delta;
+    return out;
+}
+
+// Axis of every frequency, as a table a device kernel takes by value.
+template <unsigned N>
+std::array<std::uint8_t, N> mrope_axis_table(const MropeSections& s) {
+    if (s.frequencies() != N) throw std::invalid_argument("mrope: sections differ from the rotary frequencies");
+    std::array<std::uint8_t, N> out{};
+    for (unsigned j = 0; j < N; ++j) out[j] = static_cast<std::uint8_t>(mrope_axis(s, j));
+    return out;
+}
+
+
+// A backend that already holds the native coefficient table cs[position][pairs][2] (cosine, sine) composes the rows of
+// an image prompt by gathering: out[p][j] = native[positions[p][axis[j]]][j]. A row whose three axes are equal is the
+// native row bit for bit. positions are KV-aligned (mrope_kv_aligned); every position must be inside the native table.
+template <unsigned Pairs>
+void mrope_gather_rows(std::span<const float> native, std::span<const std::array<std::int64_t, 3>> positions,
+                       const std::array<std::uint8_t, Pairs>& axis, std::span<float> out) {
+    const std::size_t stride = std::size_t{Pairs} * 2U;
+    if (native.size() % stride != 0 || out.size() != positions.size() * stride)
+        throw std::invalid_argument("mrope: table extents");
+    const std::size_t extent = native.size() / stride;
+    for (std::size_t p = 0; p < positions.size(); ++p)
+        for (unsigned j = 0; j < Pairs; ++j) {
+            const std::int64_t q = positions[p][axis[j]];
+            if (q < 0 || static_cast<std::uint64_t>(q) >= extent) throw std::out_of_range("mrope: position outside the native table");
+            out[p * stride + 2U * j] = native[static_cast<std::size_t>(q) * stride + 2U * j];
+            out[p * stride + 2U * j + 1U] = native[static_cast<std::size_t>(q) * stride + 2U * j + 1U];
+        }
+}
+
 }  // namespace strix::vision

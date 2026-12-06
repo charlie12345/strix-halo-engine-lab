@@ -188,6 +188,17 @@ struct QwenRotarySource {
 template <class F>
 void with_qwen_rotary(const ModelContract& model, hipStream_t stream, F&& launch) {
     require_qwen_rotary_device_payload(model.rotary_identity(),model.qwen_rotary_table.get());
+    // Image prompt rows (ScopedQwenMropeRows): the per-row multi-axis table through the table interface. Absent for
+    // every text-only run: the native and YaRN forms below are untouched.
+    if (const auto* rows = active_qwen_mrope_rows()) {
+        if (model.qwen_rotary_table || model.rotary_dim() != 64)
+            throw std::invalid_argument("multi-axis rotary rows need the native 64-dim rotary model");
+        hipStreamCaptureStatus capture{};
+        if (hipStreamIsCapturing(stream, &capture) != hipSuccess || capture != hipStreamCaptureStatusNone)
+            throw std::invalid_argument("multi-axis rotary rows run eager only");
+        launch(QwenRotarySource{static_cast<const float2*>(rows->data()), rows->extent()});
+        return;
+    }
     if (const auto* table = model.qwen_rotary_table.get()) {
         if (model.rotary_dim() != 64 || model.rope_theta != 10000000.0F || !table->sha256().valid())
             throw std::invalid_argument("YaRN device table/model mismatch");

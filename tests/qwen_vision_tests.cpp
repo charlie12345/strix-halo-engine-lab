@@ -496,6 +496,33 @@ void test_mrope_axis() {
           a3[30] == 5.0F * inv[30]);
 }
 
+
+void test_engine_rows() {
+    // KV-aligned positions: after the prompt every token rotates at its KV index; differences are preserved.
+    vision::SpanLayout l;
+    l.role.assign(6, vision::SpanLayout::Role::image);
+    for (std::uint32_t i = 0; i < 6; ++i) l.lm_pos.push_back({0U, i / 3U, i % 3U});
+    const vision::MropeSpan spans[] = {{2, &l}};
+    const vision::MropePositions m = vision::mrope_positions(10, spans);
+    const auto k = vision::mrope_kv_aligned(m);
+    CHECK(m.delta == -3 && k[9] == (std::array<std::int64_t, 3>{9, 9, 9}) && k[0] == (std::array<std::int64_t, 3>{3, 3, 3}));
+    for (std::size_t i = 0; i < k.size(); ++i)
+        for (unsigned a = 0; a < 3; ++a) CHECK(k[i][a] - m.pos[i][a] == 3);
+    // Gather from a native table: text rows bit-equal to the native rows; image rows mix the axes per frequency.
+    const vision::MropeSections s{{11, 11, 10}, true};
+    const auto axis = vision::mrope_axis_table<32>(s);
+    std::vector<float> native(16U * 64U);
+    for (std::size_t i = 0; i < native.size(); ++i) native[i] = static_cast<float>(i) * 0.25F;
+    std::vector<float> out(k.size() * 64U);
+    vision::mrope_gather_rows<32>(native, k, axis, out);
+    for (unsigned c = 0; c < 64U; ++c) CHECK(out[9U * 64U + c] == native[9U * 64U + c] && out[0U * 64U + c] == native[3U * 64U + c]);
+    const auto& r = k[6];  // image row (0, 1, 1) + 2 + 3
+    for (unsigned j = 0; j < 32U; ++j) CHECK(out[6U * 64U + 2U * j] == native[static_cast<std::size_t>(r[axis[j]]) * 64U + 2U * j]);
+    CHECK(r == (std::array<std::int64_t, 3>{5, 6, 6}));
+    std::vector<float> small(4U * 64U);
+    CHECK([&] { try { vision::mrope_gather_rows<32>(small, k, axis, out); } catch (const std::out_of_range&) { return true; } return false; }());
+}
+
 }  // namespace
 
 int main() {
@@ -505,6 +532,7 @@ int main() {
         test_resize_table();
         test_tower_and_span();
         test_mrope_axis();
+        test_engine_rows();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL exception: %s\n", e.what());
         return 1;

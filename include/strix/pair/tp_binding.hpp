@@ -18,16 +18,23 @@ struct TpBinding {
     std::uint32_t rank, world;
     std::uint32_t layer_begin, layer_end;
     bool grouped, head;
+    bool operator==(const TpBinding&) const = default;
 };
 
-inline void check_tp_stage(const TpBinding& stage, std::uint32_t rank, std::uint32_t world,
-                           std::uint32_t layers, std::size_t rows, std::size_t width, std::size_t seam_elements) {
-    if (!stage.grouped || stage.rank != rank || stage.world != world ||
+inline void check_tp_stage(const TpBinding& stage, std::uint32_t layers, std::uint32_t reference_world) {
+    if (!stage.grouped || stage.world != reference_world || stage.rank >= stage.world ||
         stage.layer_begin >= stage.layer_end || stage.layer_end > layers ||
         (stage.head ? stage.layer_begin == 0U || stage.layer_end != layers
-                    : stage.layer_begin != 0U || stage.layer_end == layers) ||
-        rows == 0U || width == 0U || seam_elements / width != rows || seam_elements % width != 0U)
-        throw std::invalid_argument("grouped TP step has an incompatible layer range or seam buffer");
+                    : stage.layer_begin != 0U || stage.layer_end == layers))
+        throw std::invalid_argument("grouped TP stage has an incompatible rank, width or layer range");
+}
+
+inline void check_tp_step(const TpBinding* requested, const TpBinding& resident,
+                          std::size_t rows, std::size_t width, std::size_t seam_elements) {
+    if (resident.grouped != (requested != nullptr) ||
+        (requested && (*requested != resident || rows == 0U || width == 0U ||
+                       seam_elements / width != rows || seam_elements % width != 0U)))
+        throw std::invalid_argument("TP step does not match the resident stage or seam buffer");
 }
 
 // For launchers with an explicit layer cut and ranks numbered in group order.

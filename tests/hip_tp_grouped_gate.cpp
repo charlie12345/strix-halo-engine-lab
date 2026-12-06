@@ -30,11 +30,12 @@ using strix::serve::resident::fnv1a64_bytes;
 #if defined(STRIX_TP_GATE_MINIMAX)
 namespace model = strix::model_data::minimax_m3_1_flash;
 namespace engine = strix::minimax::engine;
-constexpr std::uint32_t seam_width = static_cast<std::uint32_t>(model::dims::hidden);
+constexpr std::uint32_t seam_width = static_cast<std::uint32_t>(2 * model::dims::hidden);
 constexpr std::uint64_t group_plan = 0x4d4d4531ULL;
 
-auto load(engine::Options options, dist::Communicator& comm) {
-    auto runtime = std::make_unique<engine::Engine>(std::move(options), comm);
+auto load(engine::Options options, dist::Communicator& comm, const pair::TpBinding& stage) {
+    auto runtime = stage.grouped ? std::make_unique<engine::Engine>(std::move(options), comm, stage)
+                                 : std::make_unique<engine::Engine>(std::move(options), comm);
     runtime->load();
     return runtime;
 }
@@ -53,9 +54,10 @@ namespace engine = strix::glm::engine;
 constexpr std::uint32_t seam_width = static_cast<std::uint32_t>(model::dims::hidden * model::extras::hyper_connections::rank);
 constexpr std::uint64_t group_plan = 0x474c4d35ULL;
 
-auto load(engine::Options options, dist::Communicator& comm) {
+auto load(engine::Options options, dist::Communicator& comm, const pair::TpBinding& stage) {
     options.spec = options.mtp = options.decode_xfer = false;
-    auto runtime = std::make_unique<engine::Engine>(std::move(options), &comm);
+    auto runtime = stage.grouped ? std::make_unique<engine::Engine>(std::move(options), &comm, stage)
+                                 : std::make_unique<engine::Engine>(std::move(options), &comm);
     runtime->load();
     return runtime;
 }
@@ -101,7 +103,7 @@ int main(int argc, char** argv) try {
     pair::partition::Partition tensor;
     tensor.form = pair::partition::Form::tensor;
     tensor.admissible = true;
-    tensor.groups = {{0U, layers, {0U, 1U}}};
+    tensor.groups = {{0U, layers, split.groups.front().ranks}};
     // Validate the cut on both arms before opening either link.
     (void)pair::bind_tp(split, 0, layers, reference_world);
     const auto stage = pair::bind_tp(grouped ? split : tensor, rank, layers, reference_world);
@@ -132,7 +134,7 @@ int main(int argc, char** argv) try {
     options.slots = count;
     options.capacity = (tokens.size() + 3U) / 4U * 4U;
     options.max_rows = options.step_rows = 8;
-    auto runtime = load(std::move(options), *peer);
+    auto runtime = load(std::move(options), *peer, stage);
     std::vector<engine::Row> rows(count);
     for (std::size_t pos = 0; pos < tokens.size(); ++pos) {
         for (unsigned slot = 0; slot < count; ++slot) rows[slot] = {slot, tokens[(pos + slot) % tokens.size()], pos};

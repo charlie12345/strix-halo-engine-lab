@@ -34,6 +34,7 @@
 #include "strix/plan/rank_split.hpp"
 #include "strix/hip_stream_readback.hpp"
 #include "strix/exec/cohort_limits.hpp"
+#include "strix/pair/tp_binding.hpp"
 #include "strix/serve/async_decode.hpp"
 #include "strix/serve/device_decode_readback.hpp"
 #include <iostream>
@@ -172,6 +173,7 @@ struct Engine::Impl {
     mem::Probe probe;
     std::unique_ptr<mem::Monitor> monitor;
     Options opt;
+    const pair::TpBinding resident;
     dist::Communicator* comm;
     PackReader pack;
     Lib lib;
@@ -456,7 +458,7 @@ struct Engine::Impl {
     mem::Margins margins;
     mem::Snapshot base;
 
-    Impl(Options o, dist::Communicator* c);
+    Impl(Options o, dist::Communicator* c, const pair::TpBinding* stage = nullptr);
 
     void bind_shard_exchange();
 
@@ -557,10 +559,13 @@ struct Engine::Impl {
     // The load sequence, run twice: once as a dry run (lib.planning(): records every allocation, nothing read or
     // allocated) and once for real with a memory check after every step. `step` is called after each step.
     template <class Step> void load_steps(bool want_head, Step&& step) {
-        embed = static_cast<std::uint16_t*>(lib.upload_rows(kP + "embed_tokens.weight"));
-        if (lib.dtype(kP + "embed_tokens.weight") != "BF16") throw std::runtime_error("embedding must be BF16");
-        step("embed");
-        for (unsigned l = 0; l < opt.layers; ++l) {
+        if (resident.layer_begin == 0U) {
+            embed = static_cast<std::uint16_t*>(lib.upload_rows(kP + "embed_tokens.weight"));
+            if (lib.dtype(kP + "embed_tokens.weight") != "BF16") throw std::runtime_error("embedding must be BF16");
+            step("embed");
+        }
+        if (resident.grouped) layers.resize(resident.layer_end);  // preserve global layer indexing
+        for (unsigned l = resident.layer_begin; l < resident.layer_end; ++l) {
             load_layer(l);
             step("layer " + std::to_string(l));
         }
@@ -791,7 +796,7 @@ struct Engine::Impl {
             throw std::invalid_argument("state layout: the DSA index tail form needs the unsharded DSA (a kv-sharded slot "
                                         "serializes its owned prefix, kvshard::owned_prefix)");
         const auto limit = std::min<std::size_t>(end_layer, layers.size());
-        for (std::size_t layer = first_layer; layer < limit; ++layer) {
+        for (std::size_t layer = std::max(first_layer, resident.layer_begin); layer < limit; ++layer) {
             const LayerW& w = layers[layer];
             if (w.kda) {
                 const std::size_t s = static_cast<std::size_t>(kda_heads) * kKdaDim * kKdaDim, c = 3ULL * kda_heads * kKdaDim * 3;

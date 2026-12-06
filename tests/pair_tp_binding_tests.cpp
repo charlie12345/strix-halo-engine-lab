@@ -34,6 +34,9 @@ void model(std::uint32_t layers, std::uint32_t world, std::uint32_t width) {
         const auto bound = bind_tp(tensor, rank, layers, world);
         require(bound.rank == rank && bound.world == world && bound.head && !bound.grouped &&
                 bound.layer_begin == 0U && bound.layer_end == layers, "two-rank mapping changed");
+        check_tp_step(nullptr, bound, 1U, width, 0U);
+        rejects([&] { check_tp_stage(bound, layers, world); });
+        rejects([&] { check_tp_step(&bound, bound, 1U, width, width); });
     }
 
     const auto cut = layers / 2U;
@@ -52,8 +55,18 @@ void model(std::uint32_t layers, std::uint32_t world, std::uint32_t width) {
                     "global rank leaked into a local pair");
             require(stage.layer_begin == (head ? cut : 0U) && stage.layer_end == (head ? layers : cut),
                     "incorrect local layer range");
-            check_tp_stage(stage, stage.rank, world, layers, rows, width, elements);
-            rejects([&] { check_tp_stage(stage, stage.rank, world, layers, rows, width, elements - 1U); });
+            check_tp_stage(stage, layers, world);
+            check_tp_step(&stage, stage, rows, width, elements);
+            rejects([&] { check_tp_step(&stage, stage, rows, width, elements - 1U); });
+            rejects([&] { check_tp_step(nullptr, stage, rows, width, elements); });
+            auto other = bind_tp(grouped, ranks[(i + world) % ranks.size()], layers, world);
+            rejects([&] { check_tp_step(&other, stage, rows, width, elements); });
+            other = stage;
+            ++other.rank;
+            rejects([&] { check_tp_step(&other, stage, rows, width, elements); });
+            other = stage;
+            other.layer_end = other.layer_begin;
+            rejects([&] { check_tp_stage(other, layers, world); });
         }
     }
 
@@ -99,7 +112,7 @@ int main() try {
     namespace glm = strix::model_data::glm_5_3_flash;
     namespace ds = strix::ds41::dense_geometry;
     model(static_cast<std::uint32_t>(mm::dims::layers), static_cast<std::uint32_t>(mm::pair::world),
-          static_cast<std::uint32_t>(mm::dims::hidden));
+          static_cast<std::uint32_t>(2 * mm::dims::hidden));
     model(static_cast<std::uint32_t>(glm::dims::layers), static_cast<std::uint32_t>(glm::pair::world),
           static_cast<std::uint32_t>(glm::dims::hidden * glm::extras::hyper_connections::rank));
     model(static_cast<std::uint32_t>(ds::m::dims::layers), ds::kTpWorld,

@@ -153,6 +153,8 @@ bool Engine::Impl::layers_forward(std::span<const Row> rows, unsigned n_layers, 
     const auto R = static_cast<unsigned>(rows.size());
     const bool seqpar = pfc && pf_seqpar && !pf_force_legacy && xfer::seqpar_admits(R);
     l1 = std::min(l1, n_layers);
+    if (resident.grouped && (!grouped || l0 != resident.layer_begin || l1 != resident.layer_end))
+        throw std::logic_error("GLM grouped weights require grouped decode");
     if (l0 != 0 || l1 != n_layers) {
         if (!(grouped || (pfc && unit_pausable(R))) || sp != nullptr || layer_dump != nullptr || null_layer >= 0 || l0 >= l1)
             throw std::logic_error("layers_forward: a layer range needs a pausable prefill piece");
@@ -503,9 +505,9 @@ std::vector<std::uint32_t> Engine::Impl::step(std::span<const Row> rows, const p
     if (rows.empty() || rows.size() > opt.step_rows) throw std::invalid_argument("step: target row capacity");
     if (opt.layers != kLayers && !smoke_head) throw std::logic_error("step needs all 45 layers (G3 uses gate_residual)");
     const auto R = static_cast<unsigned>(rows.size());
+    pair::check_tp_step(stage, resident, R, kHc * kHidden, seam.size());
     if (stage) {
-        pair::check_tp_stage(*stage, opt.rank, opt.world, opt.layers, R, kHc * kHidden, seam.size());
-        if (opt.world != reference_world || opt.spec || kv_shard || units.paused || layer_dump || null_layer >= 0)
+        if (units.paused || layer_dump || null_layer >= 0)
             throw std::invalid_argument("grouped step needs reference TP, plain decode and an idle engine");
         if (stage->layer_begin != 0U)
             hip_ok(hipMemcpyAsync(X, seam.data(), seam.size_bytes(), hipMemcpyHostToDevice, stream), "grouped residual in");
@@ -588,6 +590,7 @@ std::vector<std::uint32_t> Engine::step_group(std::span<const Row> rows, const p
 }
 
 std::vector<float> Engine::Impl::gate_residual_layers(std::span<const std::uint32_t> tokens, unsigned n_layers) {
+    if (resident.grouped) throw std::logic_error("GLM grouped weights require grouped decode");
     if (n_layers > opt.layers) throw std::invalid_argument("gate: more layers than loaded");
     const std::size_t per = static_cast<std::size_t>(n_layers) * kHc * kHidden;
     std::vector<float> out(tokens.size() * per), one(per);
@@ -617,11 +620,12 @@ std::vector<float> Engine::Impl::gate_residual(std::span<const std::uint32_t> to
 }
 
 void Engine::Impl::reset(std::uint32_t slot) {
-    for (const LayerW& w : layers)
+    const auto resident_layers = std::span(layers).subspan(resident.layer_begin);
+    for (const LayerW& w : resident_layers)
         if (!w.kda && w.dst.dump_epoch == std::numeric_limits<std::uint64_t>::max())
             throw std::overflow_error("kvshard: dump epoch exhausted");
     if (kv_shard) kv_shard->reset();
-    for (LayerW& w : layers) {
+    for (LayerW& w : resident_layers) {
         if (w.kda) {
             const std::size_t s = static_cast<std::size_t>(kda_heads) * kKdaDim * kKdaDim, c = 3ULL * kda_heads * kKdaDim * 3;
             hip_ok(hipMemsetAsync(w.kst.S + slot * s, 0, s * 4, stream), "reset S");

@@ -190,6 +190,8 @@ void Engine::Impl::layers_forward(std::size_t n, std::span<const Row> rows, std:
 
 // Layers [L0, L1) of the call; L0 > 0 resumes a prefill chunk paused after layer L0 - 1 (h / hn hold its rows).
 void Engine::Impl::layers_range(std::size_t n, std::span<const Row> rows, std::uint32_t slot, std::uint64_t pos0, unsigned L0, unsigned L1) {
+    if (L0 < resident.layer_begin || L1 > resident.layer_end)
+        throw std::logic_error("MiniMax layer range exceeds resident weights");
     mark();
     if (rows.empty() && attn_prefill_fused) prefill_table(slot);
     if (L0 == 0) {
@@ -919,8 +921,8 @@ std::vector<std::uint32_t> Engine::Impl::step(std::span<const Row> rows, const p
     if (parked.open && !child_bank) throw std::logic_error("step: parked bank must remain frozen");
     const std::size_t n = rows.size();
     if (n == 0 || n > opt.step_rows) throw std::invalid_argument("step: target row capacity");
+    pair::check_tp_step(stage, resident, n, 2U * kHidden, seam.size());
     if (stage) {
-        pair::check_tp_stage(*stage, opt.rank, opt.world, kLayers, n, kHidden, seam.size());
         no_task("grouped step");
         if (tracing() || taps_on) throw std::invalid_argument("grouped step needs tracing and draft taps off");
     }
@@ -964,13 +966,17 @@ std::vector<std::uint32_t> Engine::Impl::step(std::span<const Row> rows, const p
         if (stage->layer_begin == 0U) {
             enqueue_embed();
         } else {
-            hip_ok(hipMemcpy(h, seam.data(), seam.size_bytes(), hipMemcpyHostToDevice), "grouped residual in");
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, rmsnorm_gemma_kernel, dim3(static_cast<unsigned>(n)), dim3(256), 0,
-                                 nullptr, h, layers[stage->layer_begin - 1U].w_next, hn, kHidden);
+            const auto residual = seam.first(n * kHidden);
+            const auto normalized = seam.subspan(residual.size());
+            hip_ok(hipMemcpy(h, residual.data(), residual.size_bytes(), hipMemcpyHostToDevice), "grouped residual in");
+            hip_ok(hipMemcpy(hn, normalized.data(), normalized.size_bytes(), hipMemcpyHostToDevice), "grouped norm in");
         }
         layers_range(n, rows, 0, 0, stage->layer_begin, stage->layer_end);
         if (!stage->head) {
-            hip_ok(hipMemcpy(seam.data(), h, seam.size_bytes(), hipMemcpyDeviceToHost), "grouped residual out");
+            const auto residual = seam.first(n * kHidden);
+            const auto normalized = seam.subspan(residual.size());
+            hip_ok(hipMemcpy(residual.data(), h, residual.size_bytes(), hipMemcpyDeviceToHost), "grouped residual out");
+            hip_ok(hipMemcpy(normalized.data(), hn, normalized.size_bytes(), hipMemcpyDeviceToHost), "grouped norm out");
             if (use_xfer()) xf->drain();
             ++calls;
             ++prof.calls;

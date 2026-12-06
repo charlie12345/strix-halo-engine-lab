@@ -93,13 +93,19 @@ void Engine::Impl::xb_warm_o(unsigned layer) {
     ++xb_warm_o_count;
 }
 
-Engine::Impl::Impl(Options o, dist::Communicator& c)
+Engine::Impl::Impl(Options o, dist::Communicator& c, const pair::TpBinding* stage)
     : opt([&] {
+          if (stage) {
+              pair::check_tp_stage(*stage, kLayers, pair::state::decl::minimax.world);
+              o.rank = stage->rank;
+              o.world = stage->world;
+          }
           if (o.world != pair::state::decl::minimax.world || o.rank >= o.world ||
               c.group().rank != o.rank || c.group().world != o.world)
               throw std::invalid_argument("MiniMax needs a matching reference TP group");
           return std::move(o);
       }()),
+      resident(stage ? *stage : pair::TpBinding{opt.rank, opt.world, 0, kLayers, false, true}),
       kQLocal(kQ / opt.world), kKVLocal(kKV / opt.world), kIdxLocal(kIdxQ / opt.world), kDenseLocal(kDense / opt.world),
       kExpertLocal(strix::plan::uniform_rank_cut(kExpertI, opt.world)), comm(c), pack(opt.model_dir), lib(pack) {
     // Defaults-on resolver first (mm_defaults.hpp): every default-ON item's value (or its off value under
@@ -312,8 +318,9 @@ LoadReport Engine::Impl::load() {
     const auto t0 = Clock::now();
     const unsigned layouts = route::index_projection_layouts({index_attn, index_tiled, index_decode});
     const auto needs = [layouts](route::IndexLayout layout) { return (layouts & route::index_layout_bit(layout)) != 0; };
-    const auto index_bytes = route::index_weight_bytes(layouts, kHidden, kIdxLocal, 128, kLayers);
-    const auto index_saved = route::index_weight_bytes(route::kAllIndexLayouts, kHidden, kIdxLocal, 128, kLayers) - index_bytes;
+    const auto resident_layers = resident.layer_end - resident.layer_begin;
+    const auto index_bytes = route::index_weight_bytes(layouts, kHidden, kIdxLocal, 128, resident_layers);
+    const auto index_saved = route::index_weight_bytes(route::kAllIndexLayouts, kHidden, kIdxLocal, 128, resident_layers) - index_bytes;
     std::size_t index_free = 0, index_total = 0;
     hip_ok(hipMemGetInfo(&index_free, &index_total), "index weight admission");
     route::admit_index_weights(index_free, index_bytes);
@@ -327,8 +334,8 @@ LoadReport Engine::Impl::load() {
         lib.out_slice_later(to.u, pre + nm[1], rank * inter_local, inter_local);
         lib.in_slice_later(to.d, pre + nm[2], rank * inter_local, inter_local);
     };
-    w_in0 = dupload(pack.floats(kP + "layers.0.input_layernorm.weight"));
-    {
+    if (resident.layer_begin == 0U) {
+        w_in0 = dupload(pack.floats(kP + "layers.0.input_layernorm.weight"));
         const TensorInfo& e = pack.info(kP + "embed_tokens.weight");
         if (e.dtype != "BF16" || e.bytes != kVocab * kHidden * 2) throw std::runtime_error("unexpected embedding tensor");
         embed = dalloc<std::uint16_t>(kVocab * kHidden);
@@ -344,7 +351,7 @@ LoadReport Engine::Impl::load() {
                          moe::hip::router_wmma_form(), rp.router_wmma_layers.c_str());
         }
     }
-    for (unsigned L = 0; L < kLayers; ++L) {
+    for (unsigned L = resident.layer_begin; L < resident.layer_end; ++L) {
         Layer& y = layers[L];
         const std::string lp = kP + "layers." + std::to_string(L) + ".", a = lp + "self_attn.", b = lp + "block_sparse_moe.";
         lib.out_slice_later(y.q, a + "q_proj", rank * kQLocal, kQLocal);
@@ -438,7 +445,7 @@ LoadReport Engine::Impl::load() {
     }
     const std::uint64_t v0 = rank == 0 ? 0 : kVocabPad;
     vn = rank == 0 ? kVocabPad : kVocab - kVocabPad;
-    lib.out_slice_later(head, "language_model.lm_head", v0, vn);
+    if (resident.head) lib.out_slice_later(head, "language_model.lm_head", v0, vn);
     lib.publish();  // every linear prepared, every raw slice uploaded: the one wait of the load
     hip_ok(hipDeviceSynchronize(), "load head");
     lib.release_staging();
@@ -447,7 +454,7 @@ LoadReport Engine::Impl::load() {
     if (const char* mo = strix::envcfg::text("STRIX_MM_MOMENTS_OUT"); mo != nullptr && *mo != '\0' && opt.rank == 0)
         mom_tap = std::make_unique<sp4attn::MomentTap>(mo, kP, kLayers, kHidden);
     require_invariant_dense();  // reject an unexecutable identity before receipts or inference
-    if (model_fast_i4) setup_fast_i4();
+    if (model_fast_i4 && !resident.grouped) setup_fast_i4();
     route_levers();  // shared route receipt: requested vs effective, part of the rank fingerprint
     LoadReport r;
     r.seconds = secs(t0, Clock::now());
@@ -609,14 +616,14 @@ void Engine::Impl::alloc() {
                              hipHostMallocDefault), "trace ids host");
     }
     if (linears_loaded) {  // the largest call shape of each site (q+k+v, o, dense gate+up, dense down)
-        const Layer& y0 = layers[0];
+        const Layer& y0 = layers[resident.layer_begin];
         const mmoe::LinearJob qkv[3] = {{y0.rq, hn, kHidden, q, kQLocal}, {y0.rk, hn, kHidden, k, kKVLocal},
                                         {y0.rv, hn, kHidden, v, kKVLocal}};
         const mmoe::LinearJob o1{y0.ro, attn, kQLocal, part, kHidden};
         const mmoe::LinearJob gu[2] = {{y0.rdense.gate, hn, kHidden, big1, kDenseLocal}, {y0.rdense.up, hn, kHidden, big2, kDenseLocal}};
         const mmoe::LinearJob dn{y0.rdense.down, big1, kDenseLocal, part, kHidden};
-        const std::size_t wb = std::max({mmoe::linear_workspace_bytes(qkv, 3), mmoe::linear_workspace_bytes(&o1, 1),
-                                         mmoe::linear_workspace_bytes(gu, 2), mmoe::linear_workspace_bytes(&dn, 1)});
+        std::size_t wb = std::max(mmoe::linear_workspace_bytes(qkv, 3), mmoe::linear_workspace_bytes(&o1, 1));
+        if (!y0.moe) wb = std::max({wb, mmoe::linear_workspace_bytes(gu, 2), mmoe::linear_workspace_bytes(&dn, 1)});
         hip_ok(hipMalloc(&lin_ws, wb), "linear workspace");
         hip_ok(hipMemset(lin_ws, 0, wb), "linear workspace");
     }
@@ -805,7 +812,8 @@ void Engine::Impl::reserve_workspace(unsigned bound_rows) {
         add(m.u, in_of(m.u.cols), out_of(m.u.rows), T);
         add(m.d, in_of(m.d.cols), out_of(m.d.rows), T);
     };
-    for (const Layer& y : layers) {
+    for (unsigned layer = resident.layer_begin; layer < resident.layer_end; ++layer) {
+        const Layer& y = layers[layer];
         for (const Lin* l : {&y.q, &y.k, &y.v, &y.o}) add(*l, in_of(l->cols), out_of(l->rows), T);
         add_mlp(y.dense);
         add_mlp(y.shared);
@@ -826,7 +834,8 @@ void Engine::Impl::reserve_workspace(unsigned bound_rows) {
 void Engine::Impl::load_sp4_decode() {
     namespace sa = sp4attn;
     namespace w = strix::weight;
-    const auto want = sa::parse_request(defaults::prefill_policy(strix::envcfg::text).decode_sp4);
+    auto want = sa::parse_request(defaults::prefill_policy(strix::envcfg::text).decode_sp4);
+    want.head = want.head && resident.head;
     if (!want.any()) return;
     const sa::Dims d{kHidden, kQ, kKV, kVocab, kVocabPad, kLayers, opt.world};
     const char* pe = strix::envcfg::text("STRIX_MM_SP4_PACK");
@@ -834,7 +843,7 @@ void Engine::Impl::load_sp4_decode() {
     const char* pin_env = strix::envcfg::text("STRIX_MM_SP4_PACK_ID");
     const std::string pin = pin_env != nullptr ? pin_env : "";
     // The shared rank-pack rule (strix/weight/sp4_rank_pack.hpp): this rank's needs, the pack facts, one decision.
-    const auto needs = sa::needs(want, opt.rank, d, kP);
+    const auto needs = sa::needs(want, opt.rank, d, kP, resident.layer_begin, resident.layer_end);
     w::LowbitPack pk;
     std::error_code ec;
     const bool exists = std::filesystem::exists(path, ec);
@@ -869,7 +878,7 @@ void Engine::Impl::load_sp4_decode() {
     };
     if (want.attention) {
         sp4_layers.resize(kLayers);
-        for (unsigned L = 0; L < kLayers; ++L) {
+        for (unsigned L = resident.layer_begin; L < resident.layer_end; ++L) {
             sp4_layers[L].q = place(L, sa::Site::q);
             sp4_layers[L].k = place(L, sa::Site::k);
             sp4_layers[L].v = place(L, sa::Site::v);
@@ -888,6 +897,8 @@ void Engine::Impl::load_sp4_decode() {
 }
 
 Engine::Engine(Options options, dist::Communicator& comm) : impl_(std::make_unique<Impl>(std::move(options), comm)) {}
+Engine::Engine(Options options, dist::Communicator& comm, const pair::TpBinding& stage)
+    : impl_(std::make_unique<Impl>(std::move(options), comm, &stage)) {}
 Engine::~Engine() = default;
 LoadReport Engine::load() {
     try {
@@ -1065,6 +1076,7 @@ std::vector<float> Engine::gate_logits(std::span<const std::uint32_t> tokens, st
 std::uint32_t Engine::agree(std::uint32_t value) { return impl_->agree(value); }
 std::uint32_t Engine::peer(std::uint32_t value) { return impl_->peer(value); }
 std::vector<float> Engine::last_logits(std::size_t rows) const {
+    if (!impl_->resident.head) throw std::logic_error("MiniMax front has no logits");
     if (rows == 0 || rows > impl_->opt.step_rows) throw std::invalid_argument("last_logits: target row capacity");
     std::vector<float> out(rows * impl_->vn);
     hip_ok(hipMemcpy(out.data(), impl_->logits, out.size() * 4, hipMemcpyDeviceToHost), "last logits");

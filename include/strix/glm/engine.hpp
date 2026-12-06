@@ -419,6 +419,8 @@ void set_decode_producer_publish(int mode);
 class Engine {
 public:
     Engine(Options options, dist::Communicator* comm);  // comm may be null when world == 1
+    // The plan supplies the local rank, width and resident layer segment for grouped decode.
+    Engine(Options options, dist::Communicator* comm, const pair::TpBinding& stage);
     ~Engine();
     Engine(const Engine&) = delete;
     Engine& operator=(const Engine&) = delete;
@@ -452,8 +454,8 @@ public:
     // One target forward within the loaded workspace; returns each row's merged greedy token.
     [[nodiscard]] std::uint32_t max_step_rows() const;
     std::vector<std::uint32_t> step(std::span<const Row> rows);
-    // The front pair writes its FP32 HC streams to seam; the tail pair reads
-    // the same streams and returns the head's decisions. See pair::bind_tp.
+    // Both ranks use the binding passed at construction. The front writes FP32
+    // [rows][HC][hidden] to seam. The tail reads it and returns the head's decisions.
     std::vector<std::uint32_t> step_group(std::span<const Row> rows, const pair::TpBinding& stage, std::span<float> seam);
     void with_decode_overlap(::strix::serve::DecodeOverlap& overlap, const std::function<void()>& forward);
     // Reset a slot (sequence start): token caches emptied, KDA / conv state zeroed.

@@ -82,6 +82,8 @@ class Engine {
 public:
     using PrefillTapSink = std::function<void(const float* taps, std::size_t n, std::uint32_t slot, std::uint64_t pos0)>;
     Engine(Options options, dist::Communicator& comm);
+    // The plan supplies the local rank, width and resident layer segment for grouped decode.
+    Engine(Options options, dist::Communicator& comm, const pair::TpBinding& stage);
     ~Engine();
     Engine(const Engine&) = delete;
     Engine& operator=(const Engine&) = delete;
@@ -110,8 +112,9 @@ public:
     // One decode step of up to 8 rows; rows of one slot must have consecutive ascending positions (a verify window:
     // each row sees the rows before it, exactly as if they had been decoded one by one). Returns each row's greedy token.
     std::vector<std::uint32_t> step(std::span<const Row> rows);
-    // Both ranks call this with a binding from pair::bind_tp. The front pair
-    // writes the FP32 residual to seam; the tail pair reads it and runs the head.
+    // Both ranks use the binding passed at construction. The front writes two FP32
+    // [rows][hidden] matrices to seam (residual first, normalized input second).
+    // The tail consumes those same bits and returns the head's decisions.
     std::vector<std::uint32_t> step_group(std::span<const Row> rows, const pair::TpBinding& stage, std::span<float> seam);
     // Resumable prefill (serve scheduler, qualification notes): prefill()'s chunks / groups paused between two layers.
     // begin opens it (one active plus one explicitly parked parent); resume runs at most `layers` (>= 1) more layers and returns true with *next = the

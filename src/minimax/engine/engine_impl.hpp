@@ -2,6 +2,7 @@
 
 // Internal state of the native MiniMax engine, shared by its execution phases.
 #include "strix/exec/cohort_limits.hpp"
+#include "strix/pair/tp_binding.hpp"
 #include "strix/serve/slot_windows.hpp"
 #include "strix/serve/forward_graphs.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
@@ -574,6 +575,7 @@ using namespace engine_detail;
 
 struct Engine::Impl {
     Options opt;
+    const pair::TpBinding resident;
     const unsigned kQLocal, kKVLocal, kIdxLocal, kDenseLocal, kExpertLocal;
     dist::Communicator& comm;
     PackReader pack;
@@ -931,7 +933,7 @@ struct Engine::Impl {
     std::uint32_t f32_jobs_used = 0;
     std::uint32_t *f32_map_h = nullptr, *f32_map_d = nullptr;  // [pair source rows][row slots n x 4][row weights n x 4]
 
-    Impl(Options o, dist::Communicator& c);
+    Impl(Options o, dist::Communicator& c, const pair::TpBinding* stage = nullptr);
 
     std::uint16_t* cache_rows(unsigned plane, std::uint32_t slot, unsigned layer, std::uint64_t position = 0) const {
         return cache[plane] + kv::plane_offset(plane, slot, layer, opt.capacity, position);
@@ -1178,8 +1180,8 @@ struct Engine::Impl {
         if (!mmoe::prefill_order_invariant()) return;
         const char* unmet = nullptr;
         if (!linears_loaded || !moe_opt) unmet = "STRIX_MMX_PF_ORDER=invariant requires STRIX_MM_LINEARS!=off and STRIX_MM_MOE!=off";
-        for (const auto& y : layers) {
-            if (unmet != nullptr) break;
+        for (unsigned l = resident.layer_begin; l < resident.layer_end && !unmet; ++l) {
+            const auto& y = layers[l];
             const mmoe::PrefillDenseJob qkv[3] = {{y.rq, q}, {y.rk, k}, {y.rv, v}};
             const mmoe::PrefillDenseJob o1[1] = {{y.ro, part}};
             if (!dense_available(opt.max_rows, qkv) || !dense_available(opt.max_rows, o1))

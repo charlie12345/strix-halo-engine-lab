@@ -6,7 +6,6 @@
 #include "strix/uma_owner_inventory.hpp"
 
 #include <memory>
-#include <optional>
 #include <vector>
 
 namespace strix {
@@ -30,11 +29,8 @@ public:
 };
 [[nodiscard]] std::shared_ptr<const HipQwenRouterBf16> load_hip_qwen_router_bf16(
     const MappedModelFile&, const ModelManifest&, const ModelRuntimeBinding&, bool enabled, bool shared_gate = false);
-struct HipSharedRouterGateCopy {
-    const void* coefficients;
-    const float* shared_gate;
-};
-[[nodiscard]] std::optional<HipSharedRouterGateCopy> find_hip_shared_router_gate(
-    const void* original, const void* selected_coefficients);
+// The F32 scalar gate row (hidden_size floats) indexed by the router tensor's
+// original address; nullptr when no live owner holds a row of that width.
+[[nodiscard]] const float* find_hip_shared_router_gate(const void* original, std::uint32_t hidden_size);
 [[nodiscard]] std::uint64_t hip_shared_router_gate_reservation(const ModelManifest&);
 } // namespace strix

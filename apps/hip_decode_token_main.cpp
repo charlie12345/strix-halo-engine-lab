@@ -2470,13 +2470,12 @@ static int run_decode_entry(
     buffer_request.moe_route_validation = !options.baseline &&
         strix::envcfg::flag("STRIX_MOE_ROUTE_VALIDATE_FUSED", false);
     const auto shared_gate_tier = options.product_profile.profile;
-    namespace shared_gate_model = strix::model_data::qwen4_35b_a3b;
+    // Geometry comes from the manifest: a router with its F32 scalar gate row of the
+    // same width. The staged one-row router declines other widths at launch.
     buffer_request.shared_router_gate = !options.baseline && options.parallel_moe_router &&
-        model.gguf_architecture == shared_gate_model::source::architecture &&
-        model.hidden_size == static_cast<std::uint64_t>(shared_gate_model::dims::hidden) &&
-        model.num_experts == static_cast<std::uint64_t>(shared_gate_model::moe::experts) &&
         (shared_gate_tier == strix::profile::Name::fast || shared_gate_tier == strix::profile::Name::turbo) &&
-        strix::envcfg::flag("STRIX_ROUTER_SHARED_GATE", false);
+        strix::envcfg::flag("STRIX_ROUTER_SHARED_GATE", false) &&
+        strix::hip_shared_router_gate_reservation(manifest) != 0U;
     buffer_request.q4k_a8g32_gate_up = options.q4k_a8g32_gate_up;
     buffer_request.grouped_exact_q51_down = options.grouped_exact_q51_down;
     buffer_request.moe_wave_rows = options.moe_wave_rows;
@@ -2973,9 +2972,13 @@ static int run_decode_entry(
         "  \"qwen_router_bf16_tensors\":" + std::to_string(router_bf16_owner->copies.size()) + ",\n" +
         "  \"qwen_router_bf16_skipped\":" + std::to_string(router_bf16_owner->skipped) + ",\n" +
         "  \"qwen_router_bf16_reused\":" + std::to_string(router_bf16_owner->reused) + ",\n";
-    if (buffer_request.shared_router_gate)
-        optimization_profile_receipt += "  \"qwen_router_shared_gate_packs\":" +
-            std::to_string(router_bf16_owner->shared_gate_copies.size()) + ",\n";
+    if (buffer_request.shared_router_gate) {
+        std::uint64_t gate_row_bytes = 0;
+        for (const auto& row : router_bf16_owner->shared_gate_copies) gate_row_bytes += row.bytes;
+        optimization_profile_receipt += "  \"qwen_router_shared_gate_rows\":" +
+            std::to_string(router_bf16_owner->shared_gate_copies.size()) + ",\n" +
+            "  \"qwen_router_shared_gate_bytes\":" + std::to_string(gate_row_bytes) + ",\n";
+    }
     std::shared_ptr<const strix::HipDenseTrellisPack> dense_trellis_pack;
     std::string dense_trellis_configuration_receipt;
 #if defined(STRIX_HAS_EXPERIMENTAL_DENSE_TRELLIS)

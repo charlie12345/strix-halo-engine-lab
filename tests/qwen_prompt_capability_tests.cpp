@@ -566,8 +566,9 @@ int main() try {
                     auto master = prompt;
                     master.prefill_exact_fp16 = true;
                     const auto off = resolve_effective_config({master, {}, false}, q4, info, file, "other-content", caps, memory);
-                    expect((off.options.capability_prompt_f16 & kFastPrefillCapHcInjectNorm) == 0U,
-                        "master off restores the incumbent HC schedule: " + what);
+                    expect(off.options.capability_prompt_f16 == 0U &&
+                        off.options.capability_prompt_f16_receipt.find("hc_inject_norm=declined:master-off") != std::string::npos,
+                        "master off declines the capability WMMA settings and HC schedule: " + what);
                 }
                 expect(numerical_profile_pair_admitted(pair) &&
                     ((pair.fast_components & kFastPrefillCapQ8Bf16) != 0U) == bf16_on &&

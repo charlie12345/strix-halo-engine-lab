@@ -4488,19 +4488,21 @@ inline OptimizationProfileResolution resolve_capability_profile(
         // Capability prompt WMMA is opt-in in FAST and TURBO until separately qualified.
         options.capability_prompt_f16 = 0;
         options.capability_prompt_f16_receipt.clear();
-        const bool q8_bf16 = options.capability_prompt_q8_bf16_request &&
-            qwen_lever::prompt_f16(options.capability_prompt_f16_request.value_or(true), tier) &&
-            !options.prefill_exact_fp16 &&
-            !strix::envcfg::flag("STRIX_PREFILL_EXACT_FP16", false, strix::EnvFlagMatch::exact);
-        if ((qwen_lever::prompt_f16(options.capability_prompt_f16_request, tier) || q8_bf16) && options.prompt_rows_admitted) {
+        const bool prefill_master_off = options.prefill_exact_fp16 ||
+            strix::envcfg::flag("STRIX_PREFILL_EXACT_FP16", false, strix::EnvFlagMatch::exact);
+        const bool q8_bf16 = !prefill_master_off && options.capability_prompt_q8_bf16_request &&
+            qwen_lever::prompt_f16(options.capability_prompt_f16_request.value_or(true), tier);
+        if (!prefill_master_off && options.prompt_rows_admitted &&
+            (qwen_lever::prompt_f16(options.capability_prompt_f16_request, tier) || q8_bf16)) {
             const auto f16 = qwen_lever::prompt_f16_families(model, prompt, cap);
             options.capability_prompt_f16 = f16.families;
             options.capability_prompt_f16_receipt = "prompt_f16=explicit" + f16.receipt;
-        } else if (options.capability_prompt_f16_request == false && tier == qwen_lever::Tier::turbo)
+        } else if (options.capability_prompt_f16_request == false) {
             options.capability_prompt_f16_receipt = "prompt_f16=off-explicit";
-        else if (options.capability_prompt_f16_request == true)
-            options.capability_prompt_f16_receipt = options.prompt_rows_admitted ? "prompt_f16=declined-tier" :
-                "prompt_f16=declined-prompt-rows";
+        } else if (options.capability_prompt_f16_request == true) {
+            options.capability_prompt_f16_receipt = prefill_master_off ? "prompt_f16=declined-master-off" :
+                options.prompt_rows_admitted ? "prompt_f16=declined-tier" : "prompt_f16=declined-prompt-rows";
+        }
         if (q8_bf16 && options.capability_prompt_f16 != 0U) {
             options.capability_prompt_f16 |= strix::kFastPrefillCapQ8Bf16;
             options.capability_prompt_f16_receipt += " q8_operand=bf16-code-k32-v1";
@@ -4509,13 +4511,11 @@ inline OptimizationProfileResolution resolve_capability_profile(
             options.capability_prompt_f16_receipt += "q8_operand=declined";
         }
         if (options.capability_prompt_hc_inject_norm_request) {
-            const bool enabled = (options.capability_prompt_f16 & strix::kFastPrefillCapHc) &&
-                !options.prefill_exact_fp16 &&
-                !strix::envcfg::flag("STRIX_PREFILL_EXACT_FP16", false, strix::EnvFlagMatch::exact);
+            const bool enabled = (options.capability_prompt_f16 & strix::kFastPrefillCapHc) != 0U;
             if (enabled) options.capability_prompt_f16 |= strix::kFastPrefillCapHcInjectNorm;
             if (!options.capability_prompt_f16_receipt.empty()) options.capability_prompt_f16_receipt += " ";
             options.capability_prompt_f16_receipt += enabled ? "hc_inject_norm=launcher-gated:hc-inject-norm-v1" :
-                "hc_inject_norm=declined:requires-capability-hc-and-no-master-off";
+                prefill_master_off ? "hc_inject_norm=declined:master-off" : "hc_inject_norm=declined:requires-capability-hc";
         }
         if (!options.capability_prompt_f16_receipt.empty())
             result.prompt_capability_receipt += " " + options.capability_prompt_f16_receipt;

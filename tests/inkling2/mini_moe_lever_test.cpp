@@ -136,35 +136,39 @@ void test_controller_planes() {
 
 void test_hip_grouped_fp16() {
     namespace lp = strix::lowprec;
+    using enum lp::HipGroupedFp16;
     for (const auto name : {profile::Name::standard, profile::Name::fast, profile::Name::quality, profile::Name::turbo}) {
         auto args = inputs(name);
         args.env = [](const char* key) -> const char* {
             return std::string_view(key) == lp::kHipGroupedFp16Lever.env ? "0" : nullptr;
         };
-        auto off = profile::resolve(mini::kMiniProfile, args);
+        auto disabled = profile::resolve(mini::kMiniProfile, args);
         std::ostringstream receipt;
-        require(!lp::request_hip_grouped_fp16(off, "hip", receipt) && receipt.str().empty(), "FP16 off is silent");
-        args.env = [](const char* key) -> const char* {
-            return std::string_view(key) == lp::kHipGroupedFp16Lever.env ? "1" : nullptr;
-        };
-        auto candidate = profile::resolve(mini::kMiniProfile, args);
-        const bool active = lp::request_hip_grouped_fp16(candidate, "hip", receipt);
-        require(active == (name == profile::Name::turbo), "only TURBO can request FP16 grouped MoE");
-        if (active) {
-            require(candidate.fingerprint() != off.fingerprint() && receipt.str().empty(),
-                    "FP16 request has its versioned identity");
-            require(lp::bind_hip_grouped_fp16({}, active, "gfx1151:xnack-", receipt).hip_fp16,
-                    "gfx1151 accepts the independent FP16 trait");
-            require(!lp::bind_hip_grouped_fp16({}, active, "gfx1150", receipt).hip_fp16 &&
-                    receipt.str().find("requires HIP gfx1151") != std::string::npos, "other architectures decline");
-            require(!lp::request_hip_grouped_fp16(candidate, "cuda", receipt), "CUDA declines the HIP request");
-        } else {
-            require(candidate.fingerprint() == off.fingerprint(), "tier refusal preserves the numerical fingerprint");
-            const auto declines = candidate.declines();
-            require(std::ranges::any_of(declines, [](const auto& row) {
-                return row.lever == lp::kHipGroupedFp16DecodeIdentity && row.effective == "0" &&
-                       row.reason == "requires --profile turbo";
-            }), "tier refusal appears in the structured receipt");
+        require(lp::request_hip_grouped_fp16(disabled, "hip", receipt) == off && receipt.str().empty(), "FP16 off is silent");
+        auto previous = disabled.fingerprint();
+        for (const auto mode : {preweighted, postweighted}) {
+            args.env = [mode](const char* key) -> const char* {
+                return std::string_view(key) == lp::kHipGroupedFp16Lever.env ? lp::hip_grouped_fp16_value(mode).data() : nullptr;
+            };
+            auto candidate = profile::resolve(mini::kMiniProfile, args);
+            const auto active = lp::request_hip_grouped_fp16(candidate, "hip", receipt);
+            require(active == (name == profile::Name::turbo ? mode : off), "only TURBO can request FP16 grouped MoE");
+            if (active != off) {
+                require(candidate.fingerprint() != previous, "each FP16 policy has a distinct versioned identity");
+                previous = candidate.fingerprint();
+                require(lp::bind_hip_grouped_fp16({}, active, "gfx1151:xnack-", receipt).hip_fp16 == mode,
+                        "gfx1151 accepts the requested FP16 policy");
+                require(!lp::bind_hip_grouped_fp16({}, active, "gfx1150", receipt).uses_hip_fp16() &&
+                        receipt.str().find("requires HIP gfx1151") != std::string::npos, "other architectures decline");
+                require(lp::request_hip_grouped_fp16(candidate, "cuda", receipt) == off, "CUDA declines the HIP request");
+            } else {
+                require(candidate.fingerprint() == disabled.fingerprint(), "tier refusal preserves the numerical fingerprint");
+                const auto declines = candidate.declines();
+                require(std::ranges::any_of(declines, [](const auto& row) {
+                    return row.lever == lp::kHipGroupedFp16DecodeIdentity && row.effective == "0" &&
+                           row.reason == "requires --profile turbo";
+                }), "tier refusal appears in the structured receipt");
+            }
         }
     }
 }

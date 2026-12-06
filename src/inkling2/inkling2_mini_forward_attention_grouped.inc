@@ -51,7 +51,7 @@
 #else
         const bool row_split = step_attention_split_.row_split() && chunk_kind_ != MiniAppendKind::prefill;
 #endif
-        auto kv_write = attn_core::bind_prepared_kv_write(visits.front().state.kv, chunk_kind_,
+        auto kv_write = attn_core::bind_prepared_kv_write(visits.front().state.kv, kHeadWidth, chunk_kind_,
             rows, visits.front().chunk.first_position, failure, row_split || !single || single->kv_pages ||
                 programs_.active_cohort_lanes() || programs_.active_window_lanes());
         const auto image_of = [&](const MiniResidentAttentionGroup& group, std::size_t base) {

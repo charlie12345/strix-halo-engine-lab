@@ -3,6 +3,7 @@
 // C1 grouped MoE (routed and single expert) bit for bit. Exit 0 = every case equal.
 #include "cuda/core/moe_trellis.cuh"
 #include "cuda/core/dense/trellis_row_mma.cuh"
+#include "strix/model_data/minimax_m3_1_flash.hpp"
 #include <cutlass/gemm/device/gemm_grouped.h>
 #include <cutlass/gemm/kernel/default_gemm_grouped.h>
 #include <cutlass/epilogue/thread/linear_combination.h>
@@ -77,24 +78,24 @@ static void fp32_case(unsigned in,unsigned out,unsigned rows,bool ord){
     cudaFree(w);cudaFree(x);cudaFree(a);cudaFree(y1);cudaFree(y2);
 }
 
-static void moe_case(unsigned experts,unsigned hidden,unsigned inter,unsigned rows,CutlassExecution& exec,cudaStream_t s){
+static void moe_case(unsigned experts,unsigned top_k,unsigned hidden,unsigned inter,unsigned rows,CutlassExecution& exec,cudaStream_t s){
     std::vector<Expert> ex(experts);
     for(unsigned e=0;e<experts;++e){unsigned b=3+(e+rows)%4;ex[e]={random_matrix(hidden,inter,b),random_matrix(hidden,inter,b==6?3:b+1),random_matrix(inter,hidden,b)};}
     auto dex=upload(ex);
     std::uniform_real_distribution<float> u(-1.f,1.f);std::vector<float> x(std::size_t(rows)*hidden);for(auto& v:x)v=u(rng);
     std::vector<U32> ids;std::vector<float> wts;
     for(unsigned r=0;r<rows&&experts>1;++r){std::vector<U32> all(experts);for(unsigned j=0;j<experts;++j)all[j]=j;std::shuffle(all.begin(),all.end(),rng);
-        for(unsigned j=0;j<8;++j){ids.push_back(all[j]);wts.push_back(0.05f+0.3f*std::abs(u(rng)));}}
+        for(unsigned j=0;j<top_k;++j){ids.push_back(all[j]);wts.push_back(0.05f+0.3f*std::abs(u(rng)));}}
     auto dx=upload(x);U32* dids=experts>1?upload(ids):nullptr;float* dw=experts>1?upload(wts):nullptr;
-    std::size_t bytes=workspace_bytes_cutlass(rows,experts,hidden,inter);void* ws;ck(cudaMalloc(&ws,bytes),"ws");
+    std::size_t bytes=workspace_bytes_cutlass(rows,experts,hidden,inter,top_k);void* ws;ck(cudaMalloc(&ws,bytes),"ws");
     float *y1,*y2;ck(cudaMalloc(&y1,x.size()*4),"y");ck(cudaMalloc(&y2,x.size()*4),"y");
-    Call v{rows,experts,hidden,inter,dx,dids,dw,dex,y1};
+    Call v{rows,experts,hidden,inter,top_k,dx,dids,dw,dex,y1};
     ck(enqueue_cutlass(v,ws,bytes,s,exec),"grouped");ck(cudaStreamSynchronize(s),"sync");
     std::vector<float> a(x.size()),b(x.size());ck(cudaMemcpy(a.data(),y1,a.size()*4,cudaMemcpyDeviceToHost),"d2h");
     for(bool r2:{false,true}){
         v.y=y2;v.row_gemv=true;v.row_r2=r2?r2_all:0u;ck(enqueue_cutlass(v,ws,bytes,s,exec),"row");ck(cudaStreamSynchronize(s),"sync");
         ck(cudaMemcpy(b.data(),y2,b.size()*4,cudaMemcpyDeviceToHost),"d2h");
-        char name[128];std::snprintf(name,sizeof name,"moe%s experts %u %ux%u rows %u",r2?" r2":"",experts,hidden,inter,rows);verdict(name,a,b);}
+        char name[128];std::snprintf(name,sizeof name,"moe%s experts %u top_k %u %ux%u rows %u",r2?" r2":"",experts,top_k,hidden,inter,rows);verdict(name,a,b);}
     for(auto& e:ex)for(const Matrix* m:{&e.gate,&e.up,&e.down}){cudaFree((void*)m->packed);cudaFree((void*)m->suh);cudaFree((void*)m->svh);}
     cudaFree(dex);cudaFree(dx);if(dids)cudaFree(dids);if(dw)cudaFree(dw);cudaFree(ws);cudaFree(y1);cudaFree(y2);
 }
@@ -110,10 +111,14 @@ int main(){
     cudaStream_t s,d;ck(cudaStreamCreateWithFlags(&s,cudaStreamNonBlocking),"stream");ck(cudaStreamCreateWithFlags(&d,cudaStreamNonBlocking),"stream");
     CutlassExecution exec{};exec.decode_stream=d;
     auto ev=[](){cudaEvent_t e;ck(cudaEventCreateWithFlags(&e,cudaEventDisableTiming),"event");return e;};
-    exec.dispatch=ev();for(unsigned i=0;i<18;++i){exec.ready[i]=ev();exec.retired[i]=ev();}
+    exec.dispatch=ev();for(unsigned i=0;i<event_groups;++i){exec.ready[i]=ev();exec.retired[i]=ev();}
     ck(prepare_cutlass(exec),"prepare");
-    for(unsigned rows=1;rows<=4;++rows){moe_case(16,512,256,rows,exec,s);moe_case(1,512,256,rows,exec,s);}
-    moe_case(24,4096,2048,1,exec,s);moe_case(1,4096,12288,1,exec,s);moe_case(1,4096,2048,1,exec,s);
+    namespace glm=strix::model_data::glm_5_3_flash::moe;namespace mm=strix::model_data::minimax_m3_1_flash::moe;
+    const unsigned k=strix::model::narrow<unsigned>(glm::top_k);
+    for(unsigned rows=1;rows<=4;++rows){moe_case(16,k,512,256,rows,exec,s);moe_case(1,1,512,256,rows,exec,s);}
+    moe_case(24,k,4096,2048,1,exec,s);moe_case(1,1,4096,12288,1,exec,s);moe_case(1,1,4096,2048,1,exec,s);
+    // Descriptor top_k other than GLM's (MiniMax moe.experts / moe.top_k): the same kernels with the routes honored.
+    for(unsigned rows=1;rows<=4;++rows)moe_case(strix::model::narrow<unsigned>(mm::experts),strix::model::narrow<unsigned>(mm::top_k),512,256,rows,exec,s);
     std::printf("%s: %u of %u cases equal\n",failures?"FAIL":"PASS",cases-failures,cases);
     return failures?1:0;
 }

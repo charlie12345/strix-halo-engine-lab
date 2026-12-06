@@ -246,6 +246,49 @@ bool verify_wide_dense(hipStream_t stream) {
     return pass;
 }
 
+template <unsigned Inputs>
+bool verify_indexed_resident_dense(hipStream_t stream) {
+    namespace dl = strix::core::dense_linear;
+    constexpr unsigned live = 19U, outputs = 37U;
+    struct Buffers {
+        alignas(16) std::array<float, (live + 1U) * Inputs> input;
+        alignas(16) std::array<std::array<std::uint16_t, Inputs * outputs>, 2> weights;
+        std::array<std::array<std::uint32_t, live>, 2> indices;
+        std::array<float, (live + 1U) * outputs> actual, reference;
+    };
+    Buffers* data = nullptr;
+    require_hip(hipMallocManaged(&data, sizeof(Buffers)));
+    std::construct_at(data);
+    for (std::size_t i = 0; i < data->input.size(); ++i) data->input[i] = sample(i * 3U) + 0x1p-10F;
+    std::array<dl::View, 2> images{};
+    for (unsigned phase = 0; phase < images.size(); ++phase) {
+        auto& weights = data->weights[phase];
+        for (std::size_t i = 0; i < weights.size(); ++i) weights[i] = bf16::bf16_encode(sample(i * 7U + phase));
+        images[phase] = {reinterpret_cast<const std::uint8_t*>(weights.data()), Inputs, outputs,
+                         Inputs * sizeof(std::uint16_t)};
+    }
+    std::array<unsigned, 2> counts{};
+    for (unsigned row = 0; row < live; ++row) data->indices[row % 2U][counts[row % 2U]++] = row;
+    const auto run = [&]<bool Round>() {
+        data->actual.fill(sentinel);
+        data->reference.fill(sentinel);
+        for (unsigned row = 0; row < live; ++row)
+            require_hip(dl::enqueue_bf16_tight_rows<Round>(images[row % 2U], data->input.data() + row * Inputs,
+                                                         data->reference.data() + row * outputs, 1U, stream));
+        require_hip(hipStreamSynchronize(stream));
+        float* output = data->actual.data();
+        for (unsigned phase = 0; phase < images.size(); ++phase)
+            require_hip(dl::enqueue_bf16_indexed_resident_rows<Round>(&images[phase], &output, 1U, data->input.data(),
+                counts[phase], data->indices[phase].data(), stream));
+        require_hip(hipStreamSynchronize(stream));
+        return std::memcmp(data->actual.data(), data->reference.data(), data->actual.size() * sizeof(float)) == 0;
+    };
+    const bool pass = run.template operator()<false>() && run.template operator()<true>();
+    std::destroy_at(data);
+    require_hip(hipFree(data));
+    return pass;
+}
+
 bool projection_pass(std::span<const float> in, std::span<const std::uint16_t> weights, std::span<const float> out,
                      unsigned in_width) {
     const auto outputs = weights.size() / in_width;
@@ -346,7 +389,8 @@ int main() {
         wide_projection_pass(3072U, down_outputs, false, stream) &&
         wide_projection_pass(48U, tail_outputs, true, stream);
     const bool verify_pass = verify_wide_dense(stream);
-    const bool pass = verify_pass && wide_pass && compact_pass &&
+    const bool indexed_pass = verify_indexed_resident_dense<96U>(stream) && verify_indexed_resident_dense<3072U>(stream);
+    const bool pass = indexed_pass && verify_pass && wide_pass && compact_pass &&
         projection_pass(fixture->input, fixture->first_weight, fixture->first, width) &&
         projection_pass(fixture->input, fixture->second_weight, fixture->second, width) &&
         projection_pass(fixture->relative_input, fixture->relative_weight, fixture->relative, relative_width) &&

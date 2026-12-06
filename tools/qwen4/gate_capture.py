@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""FAST gate v2 of a Qwen4 engine pack against the BF16 reference forward (README "FAST gate v2").
+"""FAST gate v2 captures for a Qwen4 engine pack, with a native EXACT or external BF16 reference.
 
 The engine cannot hold the BF16 file with its KV on one node, so the reference arms come from the CPU reference
 (tools/qwen4/ref_forward.py) and are written in the engine's own capture formats; the engine arms replay the
@@ -25,6 +25,9 @@ reference's expert routes exactly as for an engine-vs-engine gate:
   engine  --bin BIN --model PACK --manifest M --out OUT [--head-rows R] [--cases ...] [--extra ARGS]
           prints the engine command of each candidate arm (Q4/Q4F: --profile exact, FAST/FASTF: --profile fast;
           Q4 and FAST replay REF's routes, Q4F and FASTF record their own).
+          --prompt-route uses the automatic tiled scorer with all-row heads.
+          --native-reference uses the same pack for REF, NULL and NULLF and emits the complete native FAST gate.
+          Set the same prompt capability and lever environment on the server and on the emitted commands.
   check   OUT --case C --arm ARM   call structure of an engine route file vs REF and the per-row weight sums.
 
 Then: python3 tools/strix-gate/gate_v2.py qual OUT --format spool-tail --manifest M --head-rows R --ref REF \
@@ -331,16 +334,32 @@ def rechunk(records, template):
 def engine_commands(a, manifest, cases):
     out = pathlib.Path(a.out).resolve()
     lines = []
+    if a.native_reference:
+        arms = {"REF": ("exact", False), "NULL": ("exact", True), "NULLF": ("exact", False),
+                "FAST": ENGINE_ARMS["FAST"], "FASTF": ENGINE_ARMS["FASTF"]}
+        layer, seed, unit = parse_null(a.null, default_unit="f32")
+        if unit != "f32":
+            raise ValueError("the native route nudge requires unit f32")
+    else:
+        arms = ENGINE_ARMS
+    score = "--teacher-forced-score=prompt" if a.prompt_route or a.native_reference else "--teacher-forced-score"
     for case in cases:
         n = int(manifest[case].size)
-        for arm, (profile, replay) in ENGINE_ARMS.items():
+        context = a.context if a.context is not None else max(n, 4096)
+        if context < n:
+            raise ValueError(f"{case}: context {context} is shorter than the {n}-token window")
+        for arm, (profile, replay) in arms.items():
             env = {"STRIX_MTP": "0"}
+            if a.native_reference:
+                env.update(STRIX_MOE_ROUTES_IN="", STRIX_MOE_ROUTES_OUT="", STRIX_MOE_ROUTE_NULL="")
+                if arm in ("NULL", "NULLF"):
+                    env["STRIX_MOE_ROUTE_NULL"] = f"{layer}:{seed}"
             if replay:
                 env["STRIX_MOE_ROUTES_IN"] = str(out / "routes" / f"{case}.REF.rte")
             else:
                 env["STRIX_MOE_ROUTES_OUT"] = str(out / "routes" / f"{case}.{arm}.rte")
-            argv = [a.bin, a.model, "--prompt-ids", str(out / "ids" / f"{case}.ids"), "--context", str(max(n, 4096)),
-                    "--profile", profile, "--teacher-forced-score", "--generate", "1", "--teacher-logits-file", str(out / "logits" / f"{case}.{arm}.bin"),
+            argv = [a.bin, a.model, "--prompt-ids", str(out / "ids" / f"{case}.ids"), "--context", str(context),
+                    "--profile", profile, score, "--generate", "1", "--teacher-logits-file", str(out / "logits" / f"{case}.{arm}.bin"),
                     "--teacher-logits-rows", str(out / "positions" / f"{case}.positions"), *shlex.split(a.extra)]
             lines.append(" ".join(f"{k}={shlex.quote(v)}" for k, v in env.items()) + " " + shlex.join(argv)
                          + f" 2> {shlex.quote(str(out / 'log' / f'{case}.{arm}.stderr'))}")
@@ -386,7 +405,11 @@ def main(argv=None):
     e.add_argument("--out", required=True)
     e.add_argument("--cases", nargs="*")
     e.add_argument("--extra", default="")
+    e.add_argument("--prompt-route", action="store_true", help="score the shared automatic tiled prompt route")
+    e.add_argument("--native-reference", action="store_true", help="generate REF/NULL/NULLF from the same pack and use the tiled scorer")
+    e.add_argument("--null", default="0:1", help="native-reference route nudge LAYER[:SEED] in FP32")
     e.add_argument("--head-rows", type=int, default=64)
+    e.add_argument("--context", type=int, help="match the context of the server being qualified")
     k = sub.add_parser("check")
     k.add_argument("out")
     k.add_argument("--case", required=True)

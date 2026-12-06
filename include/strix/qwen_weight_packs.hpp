@@ -115,13 +115,32 @@ inline constexpr std::array<weight_pack::Rule, 9> qwen4_udplus_rules{{
     {"embedding", "token_embd", udplus_q8}, {"indexer", ".indexer.", indexer},
     {"dense", "attn_output", udplus_dense}, {"lm head", "output.weight", udplus_q8},
     {"dense", "", udplus_dense}}};
-inline constexpr std::string_view qwen4_turbo_pack_id = "qwen4-udplus-q5ple-v1";
+inline constexpr std::string_view qwen4_udplus_pack_id = "qwen4-udplus-q5ple-v1";
 inline constexpr weight_pack::Decl qwen4_udplus_pack{
-    qwen4_turbo_pack_id, "turbo:qwen4-udplus-native-v1",
+    qwen4_udplus_pack_id, "turbo:qwen4-udplus-native-v1",
     "Q8_0 dense/embedding/head + UD routed experts + Q5_1 PLE; HIP generic families (unqualified TURBO: 1/52 gate windows)",
     qwen4_udplus_rules};
-// The explicit Qwen4 4-bit packs (disjoint: UD keeps an IQ4_NL embedding and a Q6_K head, UD+5 Q8_0 for both).
-inline constexpr std::array<weight_pack::Decl, 2> qwen4_explicit{{qwen4_ud_pack, qwen4_udplus_pack}};
+// Qwen4-35B-A3B G5 (tools/qwen4/convert.py --reuse UD+5 --expert-raise gate_up:q5_k@0-23): UD+5 with every routed
+// gate/up tensor at Q5_K (UD keeps Q4_K in blocks 0-23), 41.47 GB. The Qwen4 TURBO pack (USER 12-06): gate v2 TURBO
+// passes 52/52 (code8-a-o3 free-running KL 0.0906); FAST fails like UD+5 (flip ratio 2.05). Same kernels and
+// arithmetic as UD+5. Its rules are UD+5's with gate/up narrowed to Q5_K, so it is declared first: a UD+5 file (Q4_K
+// gate/up) never matches it, and G5 never falls through to the UD+5 label.
+inline constexpr std::array<std::uint32_t, 1> g5_routed_gate{t::q5_k};
+inline constexpr std::array<weight_pack::Rule, 9> qwen4_g5_rules{{
+    {"routed gate/up", "_gate_exps", g5_routed_gate}, {"routed gate/up", "_up_exps", g5_routed_gate},
+    {"routed down", "_down_exps", ud_routed_down}, {"PLE table", "per_layer_token_embd", udplus_ple},
+    {"embedding", "token_embd", udplus_q8}, {"indexer", ".indexer.", indexer},
+    {"dense", "attn_output", udplus_dense}, {"lm head", "output.weight", udplus_q8},
+    {"dense", "", udplus_dense}}};
+inline constexpr std::string_view qwen4_g5_pack_id = "qwen4-udplus-g5-q5ple-v1";
+inline constexpr weight_pack::Decl qwen4_g5_pack{
+    qwen4_g5_pack_id, "turbo:qwen4-udplus-native-v1",
+    "UD+5 with routed gate/up Q5_K in every block; HIP generic families (TURBO: gate v2 52/52)", qwen4_g5_rules};
+// The Qwen4 TURBO pack: models/qwen4-35b-a3b.toml [presets.turbo.hip] model_pack names it.
+inline constexpr std::string_view qwen4_turbo_pack_id = qwen4_g5_pack_id;
+// The explicit Qwen4 4-bit packs (UD keeps an IQ4_NL embedding and a Q6_K head, UD+5 and G5 Q8_0 for both; G5 is the
+// narrower of the last two and comes first).
+inline constexpr std::array<weight_pack::Decl, 3> qwen4_explicit{{qwen4_ud_pack, qwen4_g5_pack, qwen4_udplus_pack}};
 inline weight_pack::Admission admit_qwen4_pack(const gguf::FileInfo& info) {
     std::vector<weight_pack::Tensor> v;
     v.reserve(info.tensors.size());

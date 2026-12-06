@@ -88,11 +88,13 @@ struct ResidentCudaDecodeAttention {
 
 // The paged row split is the contiguous one: the same flash_row_split_decode_tiles body, GQA-packed tiles and merge;
 // only the K/V tile loader reads pages (the same BF16 shared tile, so the same bits for the same K/V values;
-// step_lanes_fixture --paged-c1). Paged decode and verify therefore take it wherever the split lever resolves, not
-// only under the resident decode step: without it the paged step ran unsplit (one CTA per KV head scanning the window).
-[[nodiscard]] constexpr bool resident_cuda_row_split_kv(kv::Form form, bool paged, bool host_tail) noexcept {
+// step_lanes_fixture --paged-c1). Paged BF16 decode and verify therefore take it wherever the split lever resolves,
+// not only under the resident decode step: without it the paged step ran unsplit (one CTA per KV head scanning the
+// window). Paged NVFP4 keeps the decode-step candidate until its own paged == contiguous check exists.
+[[nodiscard]] constexpr bool resident_cuda_row_split_kv(kv::Form form, bool paged, bool host_tail,
+                                                         bool paged_candidate = false) noexcept {
     if (host_tail) return false;
-    return form == kv::Form::bf16 || (paged && form == kv::Form::nvfp4_g16_paged);
+    return form == kv::Form::bf16 || (paged && paged_candidate && form == kv::Form::nvfp4_g16_paged);
 }
 
 inline ResidentCudaDecodeAttention resolve_resident_cuda_decode_attention(profile::Name tier, bool supports_row_split,

@@ -198,13 +198,18 @@ struct FixedServeDepth {
         }
         return rows >= min_band_rows && rows < every_width ? static_cast<std::uint32_t>(rows) : 0U;
     }
-    // The band a round is measured against: the explicit setting, else the engine's rows.
+    // The band a round is measured against: the explicit setting (empty is off, like any value that is neither "1"
+    // nor a band), else the engine's rows.
     [[nodiscard]] static constexpr std::uint32_t resolve_band(const char* value, std::uint32_t engine_rows) noexcept {
-        return value == nullptr || *value == '\0' ? engine_rows : setting_band(value);
+        return value == nullptr ? engine_rows : setting_band(value);
     }
+    // Read once and kept as an owned copy: a later change of the process environment cannot leave it dangling.
     [[nodiscard]] static const char* setting() {
-        static const char* const value = envcfg::text(control);
-        return value;
+        static const std::optional<std::string> value = [] {
+            const char* text = envcfg::text(control);
+            return text != nullptr ? std::optional<std::string>(text) : std::optional<std::string>();
+        }();
+        return value ? value->c_str() : nullptr;
     }
     // Explicitly on: at every width ("1") or inside an explicit band.
     [[nodiscard]] static bool requested() {
@@ -212,14 +217,16 @@ struct FixedServeDepth {
         return on;
     }
     [[nodiscard]] static bool overridden() {
-        static const bool set = setting() != nullptr && *setting() != '\0';
+        static const bool set = setting() != nullptr;
         return set;
     }
-    // A fixed round of an explicit setting keeps its K rows against the per-lane acceptance trim.
+    // A fixed round of an explicit row band keeps its K rows against the per-lane acceptance trim. "1" (every width,
+    // bound by other presets) keeps the trim, so only a program that names its band changes that schedule.
     [[nodiscard]] static constexpr bool bypasses_trim(bool fixed_round, const char* value) noexcept {
-        return fixed_round && setting_band(value) != 0U;
+        const auto band = setting_band(value);
+        return fixed_round && band != 0U && band != every_width;
     }
-    [[nodiscard]] static bool bypasses_trim(bool fixed_round) { return fixed_round && requested(); }
+    [[nodiscard]] static bool bypasses_trim(bool fixed_round) { return bypasses_trim(fixed_round, setting()); }
     // Whether a round of `width` live lanes runs the fixed depth inside `band_rows` (every_width: always).
     [[nodiscard]] static constexpr bool in_band(std::uint32_t width, std::uint32_t band_rows) noexcept {
         return band_rows != 0U && static_cast<std::uint64_t>(width) * (depth + 1U) <= band_rows;
@@ -229,7 +236,7 @@ struct FixedServeDepth {
     }
     [[nodiscard]] static std::string band_receipt(const char* value, std::uint32_t engine_rows) {
         const auto rows = resolve_band(value, engine_rows);
-        const bool set = value != nullptr && *value != '\0';
+        const bool set = value != nullptr;
         const auto shown = rows == every_width ? std::string("all") : std::to_string(rows);
         const auto width = rows == every_width ? std::string("all") : std::to_string(rows / (depth + 1U));
         return std::string("strix-fixed-depth-band/v1 depth=") + std::to_string(depth) + " band_rows=" + shown +

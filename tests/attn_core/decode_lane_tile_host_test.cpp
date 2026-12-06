@@ -425,7 +425,8 @@ void step_split_startup_default() {
     using strix::kv::Form;
     static_assert(strix::serve::resident_cuda_row_split_kv(Form::bf16, false, false));
     static_assert(strix::serve::resident_cuda_row_split_kv(Form::bf16, true, false));
-    static_assert(strix::serve::resident_cuda_row_split_kv(Form::nvfp4_g16_paged, true, false));
+    static_assert(strix::serve::resident_cuda_row_split_kv(Form::nvfp4_g16_paged, true, false, true));
+    static_assert(!strix::serve::resident_cuda_row_split_kv(Form::nvfp4_g16_paged, true, false));
     static_assert(!strix::serve::resident_cuda_row_split_kv(Form::bf16, true, true));
     static_assert(!strix::serve::resident_cuda_row_split_kv(Form::int8_token, true, false));
     static_assert(!strix::serve::resident_cuda_row_split_kv(Form::nvfp4_g16_paged, false, false));

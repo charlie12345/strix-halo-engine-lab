@@ -60,7 +60,7 @@ int main() {
     }
     // Explicit setting (pure resolver, environment independent): the program's band replaces the engine's.
     constexpr auto every = FixedServeDepth::every_width;
-    static_assert(FixedServeDepth::resolve_band(nullptr, 256U) == 256U && FixedServeDepth::resolve_band("", 256U) == 256U);
+    static_assert(FixedServeDepth::resolve_band(nullptr, 256U) == 256U && FixedServeDepth::resolve_band("", 256U) == 0U);
     static_assert(FixedServeDepth::resolve_band("1", 256U) == every && FixedServeDepth::resolve_band("0", 256U) == 0U);
     static_assert(FixedServeDepth::resolve_band("512", 256U) == 512U && FixedServeDepth::resolve_band("512", 0U) == 512U);
     static_assert(FixedServeDepth::resolve_band("16", 256U) == 16U && FixedServeDepth::resolve_band("15", 256U) == 0U);
@@ -68,7 +68,7 @@ int main() {
     static_assert(FixedServeDepth::resolve_band("51x", 256U) == 0U && FixedServeDepth::resolve_band("-512", 256U) == 0U);
     static_assert(FixedServeDepth::resolve_band("99999999999", 256U) == 0U, "overflow is off, not a wrapped band");
     // The acceptance trim: bypassed only by an explicit setting's fixed round; the engine band keeps it (defaults).
-    static_assert(FixedServeDepth::bypasses_trim(true, "512") && FixedServeDepth::bypasses_trim(true, "1"));
+    static_assert(FixedServeDepth::bypasses_trim(true, "512") && !FixedServeDepth::bypasses_trim(true, "1"));
     static_assert(!FixedServeDepth::bypasses_trim(true, nullptr) && !FixedServeDepth::bypasses_trim(true, ""));
     static_assert(!FixedServeDepth::bypasses_trim(false, "512") && !FixedServeDepth::bypasses_trim(true, "0"));
     if (!FixedServeDepth::overridden()) require(!FixedServeDepth::bypasses_trim(true), "unset: the trim stays");

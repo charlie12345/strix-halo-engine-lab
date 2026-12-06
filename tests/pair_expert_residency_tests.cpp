@@ -6,8 +6,8 @@
 //   steps acc = acc + w * raw) == one rank computing every slot, on every rank;
 // - the hypergeometric count: mass 1, mean T K / E, a whole-bank draw is deterministic, E[max] of a 10-of-512 route
 //   over two halves = 6.23 slots;
-// - split_plan prices a resident stage above the count split (route imbalance), refuses a malformed resident stage or
-//   more than two ranks, and split weights make the single form inadmissible.
+// - split_plan prices a resident stage above the count split (route imbalance), refuses a malformed resident stage,
+//   prices more than two ranks with the marginal barrier bound, and split weights make the single form inadmissible.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -181,7 +181,12 @@ static void test_plan_pricing() {
     bad.join = split::Join::gather;
     check(throws([&] { (void)split::tensor(std::vector<split::Stage>{bad}, decode, c); }), "resident without slots join refused");
     const split::Costs three{{200e6, 200e6, 200e6}, strix::pair::tp::TripCost{0.04, 0.0}, 0.0, false, false};
-    check(throws([&] { (void)split::tensor(kept_slots, decode, three); }), "resident over three ranks refused");
+    // Three ranks: the barrier is the marginal upper bound, never below the largest rank's own expectation, and a mesh
+    // join takes three exchanges in series.
+    const auto t3 = split::tensor(kept_slots, decode, three);
+    const auto t2 = split::tensor(kept_slots, decode, c);
+    check(t3.ranks == 3U && t3.trips == 3U * t2.trips && std::isfinite(t3.compute_ms), "resident over three ranks: priced");
+    check(t3.compute_ms >= 10.0 / 3.0 * slot_ms - 1e-9 && t3.compute_ms <= 10.0 * slot_ms + 1e-9, "three ranks: between the mean share and every slot");
     const split::Costs one{{200e6}, strix::pair::tp::TripCost{0.04, 0.0}, 0.0, false, true};
     check(std::fabs(split::tensor(kept_slots, decode, one).compute_ms - 10.0 * slot_ms) < 1e-9, "one rank keeps every slot");
     // Split weights: the single form is not admissible even when it is the cheapest.

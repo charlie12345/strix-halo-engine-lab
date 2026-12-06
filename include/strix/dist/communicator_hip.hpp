@@ -5,7 +5,7 @@
 
 namespace strix::dist {
 
-// One per rank. Collective calls are made in the same order on both ranks.
+// One per link. Both endpoints make exchange calls in the same order.
 class Communicator {
 public:
     Communicator(Group group, std::unique_ptr<Transport> transport, std::size_t max_bytes);

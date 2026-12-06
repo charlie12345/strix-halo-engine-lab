@@ -11,7 +11,7 @@
 // src/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
-{"CMakeLists.txt", 0xfb44d7609ef06461ULL},
+{"CMakeLists.txt", 0x503cd238a130950cULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0x7cf94b000cebd6dfULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -158,7 +158,7 @@
 {"src/cuda/models/minimax/mm_rtx_weights.cpp", 0x6b3d0433e41315e9ULL},
 {"src/cuda/models/minimax/mm_rtx_weights.hpp", 0x443da877ca24bdecULL},
 {"src/cuda/models/minimax/ptxas.bat", 0x1bed18cc1bcf4a37ULL},
-{"src/dist_communicator.cpp", 0xd799acf009244f03ULL},
+{"src/dist_communicator.cpp", 0x40bf842c9c6c83d9ULL},
 {"src/dspark_common/markov_cand_kernels.hpp", 0xd186ac15adad6c98ULL},
 {"src/dspark_common/tap_mean_device.hpp", 0x18d17fdbcf126b0cULL},
 {"src/ernie/hip/dspark/ernie_dspark_binding.hpp", 0xd2bdd179225988b7ULL},
@@ -422,7 +422,7 @@
 {"src/xport/kvshard_channel_hip.hpp", 0xe1b3cbb887978c39ULL},
 {"src/xport/kvshard_oracle.hpp", 0x4d697e20834544d7ULL},
 {"src/xport/kvshard_traits.hpp", 0x839a6f64dd19d5d0ULL},
-{"src/xport/pair_device_link.hpp", 0xfaa72dcf8f342cb1ULL},
+{"src/xport/pair_device_link.hpp", 0xbd78ac3b5764f7f9ULL},
 {"src/xport/row_fold.hpp", 0x98aa973c89eb0872ULL},
 {"src/xport/row_slabs.hpp", 0x08e45a62635209f3ULL},
 {"src/xport/run_ahead.cpp", 0x5b347f8347ee56e7ULL},
@@ -431,8 +431,8 @@
 {"src/xport/staging.hpp", 0x8d7ac900d9b462ebULL},
 {"src/xport/stats.hpp", 0x841fa6efafbae522ULL},
 {"src/xport/stream_retirement.hpp", 0x59bf9e2878598668ULL},
-{"src/xport/tp_gather.hip", 0xb83760ccdebb8567ULL},
-{"src/xport/tp_gather_hip.hpp", 0xc0d925cd8cf718d5ULL},
+{"src/xport/tp_gather.hip", 0x17383c8a7c78778aULL},
+{"src/xport/tp_gather_hip.hpp", 0x93be199b3b4c86c2ULL},
 {"src/xport/tp_gather_traits.hpp", 0x105f318f2c4d9df0ULL},
 {"src/xport/tp_join_bf16_hip.hpp", 0xef83cb55c4715d3eULL},
 {"src/xport/tp_join_exec_hip.hpp", 0x9d4544b937bbf992ULL},

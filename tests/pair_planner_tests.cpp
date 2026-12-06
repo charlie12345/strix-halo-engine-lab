@@ -336,6 +336,92 @@ void test_split_phase() {
     p = pl::split_phase(c, q, option, prefill, decode);
     check(!p.admissible && has(p.reason, "single-device gain bar"), "handoff cost can erase prefill savings");
 }
+
+// More than two units: a unit list of two is the pair request bit for bit; a third unit extends the line and the mesh.
+dv::Set three_units(bool mesh) {
+    dv::Set s = two_units(243.0, "usb4", 4.58);
+    dv::Unit u = s.units[1];
+    u.id = "c";
+    u.host = "host-c";
+    u.rank = 2U;
+    s.units.push_back(u);
+    dv::SetLink l = s.links[0];
+    l.name = "bc";
+    l.a = 1U;
+    l.b = 2U;
+    s.links.push_back(l);
+    if (mesh) {
+        l.name = "ac";
+        l.a = 0U;
+        l.b = 2U;
+        s.links.insert(s.links.begin() + 1, l);
+    }
+    return s;
+}
+void test_many_units() {
+    const auto m = qwen_dense();
+    pl::Request q;
+    q.regime = pl::Regime::prefill;
+    q.rows = 512U;
+    q.windows = 16U;
+    q.hop_bytes_per_row = 5120.0 * 4.0;
+    {
+        dv::Set s = two_units(243.0, "usb4", 4.58);
+        pl::Costs c;
+        c.set = &s;
+        const auto pair = pl::plan(m, c, q);
+        pl::Request listed = q;
+        listed.units = {0U, 1U};
+        const auto same = pl::plan(m, c, listed);
+        check(same.hash == pair.hash && same.line == pair.line && same.chosen.ms == pair.chosen.ms, "a list of two units is the pair request");
+        check(pair.chosen.cuts.empty() && !has(pair.line, "cuts="), "pair receipt line unchanged");
+    }
+    for (const bool mesh : {false, true}) {
+        dv::Set s = three_units(mesh);
+        pl::Costs c;
+        c.set = &s;
+        const auto pair = pl::plan(m, c, q);     // a, b of a three-unit set: still the pair
+        pl::Request all = q;
+        all.units = {0U, 1U, 2U};
+        const auto p = pl::plan(m, c, all);
+        const auto& l = form(p, pl::Form::layers);
+        check(p.chosen.form == pl::Form::layers && l.units.size() == 3U && l.cuts.size() == 2U && l.cut == l.cuts[0], "three units: a line of three stages");
+        check(l.cuts[0] > 0U && l.cuts[0] < l.cuts[1] && l.cuts[1] < 64U && l.trips == 2U * 16U, "three stages: ordered cuts, two hops per window");
+        check(l.ms < form(pair, pl::Form::layers).ms && p.hash != pair.hash, "three stages beat the pair line on a long prompt");
+        check(has(p.line, "units=a,b,c") && has(p.line, " cuts="), "receipt line names the units and every cut");
+        // Byte-bound windows: the joins of three units cost more than they divide, the pair candidate stays.
+        const auto& t = form(p, pl::Form::tensor);
+        check(t.units.size() == 2U && t.ms == form(pair, pl::Form::tensor).ms, "a slower three-unit tensor leaves the pair candidate");
+        // One row per pass, latency-bound joins: with one link at a time the extra exchanges cost more than the third
+        // unit divides and the pair stays; with links that run together all three units win.
+        pl::Request row = all;
+        row.rows = 1U;
+        row.windows = 1U;
+        pl::Request row_pair = row;
+        row_pair.units.clear();
+        const auto t2 = form(pl::plan(m, c, row_pair), pl::Form::tensor);
+        const auto serial = form(pl::plan(m, c, row), pl::Form::tensor);
+        check(serial.units.size() == 2U && serial.ms == t2.ms && serial.trips == t2.trips, "one row, links in turn: the pair tensor stays");
+        pl::Request together = row;
+        together.links_concurrent = true;
+        const auto tc = form(pl::plan(m, c, together), pl::Form::tensor);
+        check(tc.units.size() == 3U && tc.ms < t2.ms && tc.compute_ms < t2.compute_ms, "one row, links together: the tensor form over three units is faster");
+        check(tc.trips == (mesh ? 1U : 2U) * t2.trips, "tensor joins: one exchange on a mesh, two relay rounds on a line");
+    }
+    {
+        dv::Set s = three_units(true);
+        s.links.erase(s.links.begin() + 2);   // no b-c link: not a line in this order
+        pl::Costs c;
+        c.set = &s;
+        pl::Request all = q;
+        all.units = {0U, 1U, 2U};
+        const auto p = pl::plan(m, c, all);
+        check(form(p, pl::Form::layers).units.size() == 2U, "a missing line link keeps the pair line");
+        check(form(p, pl::Form::tensor).units.size() <= 2U, "a missing line link keeps the pair tensor candidate");
+        all.units = {0U, 0U, 1U};
+        check(has(form(pl::plan(m, c, all), pl::Form::tensor).reason, "repeated"), "a repeated unit is refused by name");
+    }
+}
 }  // namespace
 
 int main() {
@@ -349,6 +435,7 @@ int main() {
         test_does_not_fit();
         test_calibrated_qwen_dense();
         test_split_phase();
+        test_many_units();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: exception %s\n", e.what());
         return 1;

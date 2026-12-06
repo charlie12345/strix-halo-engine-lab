@@ -1327,6 +1327,8 @@ std::string describe(const Hello& h) {
 // afterwards.
 struct Handshake {
     std::uint32_t rank;
+    std::uint32_t peer;
+    std::uint32_t role;
     std::uint16_t version = pairing_version;
     std::uint64_t nonce;
     std::string host;
@@ -1389,21 +1391,21 @@ bool handshake_step(Candidate& c, std::uint32_t index, const Handshake& hs) {
     }
     const auto lost = [&](const std::string& why) {
         close_stream(c, why);
-        if (hs.rank == 0U) open_stream(c);
+        if (hs.role == 0U) open_stream(c);
         else c.reopen_at = std::chrono::steady_clock::now() + hs.closed_wait;
         return true;
     };
     bool moved = false;
     // Rank 1: hellos until rank 0 answers, then a fresh open if it does not.
-    if (hs.rank == 1U && !(c.hello_ok && c.ack_ok)) {
+    if (hs.role == 1U && !(c.hello_ok && c.ack_ok)) {
         if (now - c.opened_at > hs.answer) return lost("no answer within " + std::to_string(hs.answer.count()) + " ms");
         if (c.out_done == c.out_size && now - c.last_hello >= hs.resend) {
             queue(c, make(hs, c, index, 1U));
             c.last_hello = now;
         }
     }
-    if (c.out_done == c.out_size && c.hello_ok && !c.reply_queued && (hs.rank == 1U ? c.ack_ok : true)) {
-        if (hs.rank == 0U) {
+    if (c.out_done == c.out_size && c.hello_ok && !c.reply_queued && (hs.role == 1U ? c.ack_ok : true)) {
+        if (hs.role == 0U) {
             const auto hello = make(hs, c, index, 1U), ack = make(hs, c, index, 2U);
             queue(c, hello, &ack);
         } else {
@@ -1417,7 +1419,7 @@ bool handshake_step(Candidate& c, std::uint32_t index, const Handshake& hs) {
             c.out_done += static_cast<std::size_t>(n);
             moved = true;
             if (c.out_done == c.out_size) {
-                if (c.reply_queued && !c.reply_written) { c.reply_written = true; note(c, hs.rank == 0U ? "wrote hello + ack" : "wrote ack"); }
+                if (c.reply_queued && !c.reply_written) { c.reply_written = true; note(c, hs.role == 0U ? "wrote hello + ack" : "wrote ack"); }
                 else note(c, "wrote hello");
             }
         } else if (n < 0 && errno != EAGAIN && errno != EINTR) {
@@ -1438,10 +1440,12 @@ bool handshake_step(Candidate& c, std::uint32_t index, const Handshake& hs) {
         if (h.magic != hello_magic || h.crc != body_crc(h)) {
             ++c.garbage; // stale bytes of an earlier session (whole 64-byte units)
             note(c, "read garbage unit");
+        } else if (hs.peer != unspecified_peer && h.rank != hs.peer) {
+            note(c, "ignored hello from rank " + std::to_string(h.rank));
         } else if (h.version != hs.version) {
             // Send our hello before refusing so rank 1 also names the mismatch.
             // Drain it through the normal nonblocking handshake write path.
-            if (hs.rank == 0U && h.kind == 1U) {
+            if (hs.role == 0U && h.kind == 1U) {
                 c.capability_refused = true;
                 c.refused_version = h.version;
                 queue(c, make(hs, c, index, 1U));
@@ -1452,7 +1456,7 @@ bool handshake_step(Candidate& c, std::uint32_t index, const Handshake& hs) {
             if (fresh) {
                 c.peer = h;
                 c.hello_ok = true;
-                if (hs.rank == 0U) { c.reply_queued = c.reply_written = c.ack_ok = false; }
+                if (hs.role == 0U) { c.reply_queued = c.reply_written = c.ack_ok = false; }
             }
         } else if (h.kind == 2U && c.hello_ok && h.nonce == c.peer.nonce && h.generation == c.peer.generation &&
                    h.peer_nonce == hs.nonce && h.peer_stream == index && h.peer_generation == c.generation) {
@@ -1823,6 +1827,9 @@ std::vector<Usb4LayoutStream> usb4_layout_streams(const Usb4AutoOptions& options
         st.service = key.substr(0, slash);
         st.stream = key.substr(slash + 1U);
         if (const auto* d = entry.find("device"); d && d->is_string()) st.device = d->as_string();
+        if (options.peer != unspecified_peer &&
+            (std::find(options.exclude.begin(), options.exclude.end(), key) != options.exclude.end() ||
+             std::find(options.exclude.begin(), options.exclude.end(), st.device) != options.exclude.end())) continue;
         if (const auto* cfg = entry.find("configfs"); cfg && cfg->is_string()) st.configfs = cfg->as_string();
         const auto dot = st.service.rfind('.');
         st.xdomain = dot == std::string::npos ? st.service : st.service.substr(0, dot);
@@ -1854,13 +1861,16 @@ std::string Usb4Topology::receipt() const {
 }
 
 std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions& options, Usb4Topology* topology) {
-    if (options.rank > 1U) fail("usb4 pairing: rank must be 0 or 1");
+    if (options.peer == unspecified_peer && options.rank > 1U) fail("usb4 pairing: rank must be 0 or 1");
+    if (options.rank == unspecified_peer || options.peer_rank() == options.rank) fail("usb4 pairing: invalid link ranks");
     Usb4Topology topo;
     topo.local_host = host_name();
     auto candidates = layout_candidates(options, topo.rejected);
     std::random_device random;
     Handshake hs;
     hs.rank = options.rank;
+    hs.peer = options.peer;
+    hs.role = options.link_rank();
     hs.version = transport_pairing_version(options.transport_capabilities);
     hs.host = topo.local_host;
     hs.nonce = (static_cast<std::uint64_t>(random()) << 32U) ^ random() ^
@@ -1874,12 +1884,12 @@ std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions& options, Usb4To
         for (std::size_t i = 0; i < candidates.size(); ++i) {
             auto& c = candidates[i];
             if (c.dead) continue;
-            if (!handshake_done(c, hs.rank)) {
+            if (!handshake_done(c, hs.role)) {
                 try { moved = handshake_step(c, static_cast<std::uint32_t>(i), hs) || moved; }
                 catch (...) { close_all(); throw; }
             }
             if (c.dead) continue;
-            if (handshake_done(c, hs.rank)) { if (first_done == std::chrono::steady_clock::time_point{}) first_done = std::chrono::steady_clock::now(); }
+            if (handshake_done(c, hs.role)) { if (first_done == std::chrono::steady_clock::time_point{}) first_done = std::chrono::steady_clock::now(); }
             else all = false;
         }
         const auto now = std::chrono::steady_clock::now();
@@ -1906,7 +1916,7 @@ std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions& options, Usb4To
     for (std::size_t i = 0; i < candidates.size(); ++i) {
         auto& c = candidates[i];
         if (c.fd < 0 && (c.dead || c.open_retries)) { reject(c, "could not be opened"); continue; }
-        if (handshake_done(c, hs.rank)) { accepted.push_back(i); continue; }
+        if (handshake_done(c, hs.role)) { accepted.push_back(i); continue; }
         reject(c, !c.hello_ok ? "no answer from the peer"
                   : "the peer's hello arrived but the handshake did not complete (one direction only?)");
     }
@@ -1920,7 +1930,7 @@ std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions& options, Usb4To
     const auto& first_peer = candidates[accepted[0]].peer;
     for (const auto i : accepted) {
         const auto& p = candidates[i].peer;
-        if (p.nonce != first_peer.nonce || p.rank != 1U - options.rank || p.nonce == hs.nonce)
+        if (p.nonce != first_peer.nonce || p.rank != options.peer_rank() || p.nonce == hs.nonce)
             fail_all("stream " + candidates[i].info.key + " leads to " +
                      (p.rank == options.rank ? std::string("a process with the same rank") : std::string("a different peer process")) +
                      "; check the ranks and that only one job uses the streams");
@@ -1929,7 +1939,7 @@ std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions& options, Usb4To
     topo.remote_unique_id = read_text(options.sysfs + "/" + candidates[accepted[0]].info.xdomain + "/unique_id");
     for (const auto i : accepted) {
         auto& c = candidates[i];
-        c.info.rank0_index = options.rank == 0U ? static_cast<std::uint32_t>(i) : c.peer.stream;
+        c.info.rank0_index = hs.role == 0U ? static_cast<std::uint32_t>(i) : c.peer.stream;
         c.info.remote_index = c.peer.stream;
         c.info.remote_device = c.peer.device;
     }
@@ -1943,7 +1953,7 @@ std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions& options, Usb4To
         Plan plan;
         plan.version = hs.version;
         std::size_t plan_stream = accepted[0];
-        if (options.rank == 0U) {
+        if (hs.role == 0U) {
             plan.count = static_cast<std::uint32_t>(accepted.size());
             for (std::size_t k = 0; k < accepted.size(); ++k) plan.index[k] = candidates[accepted[k]].info.rank0_index;
             if (plan.version != 2U && !usb4_integrity_wanted()) plan.flags |= plan_integrity_off;  // v2 plans carry no flags
@@ -2053,11 +2063,11 @@ std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions& options, Usb4To
                 const auto barrier = [&] { token_exchange(cable_fds[0], "usb4 probe barrier"); };
                 const auto cable_links = links_for(cable_fds);
                 barrier();
-                (void)probe_exchange(cable_fds, std::min<std::size_t>(options.probe_bytes, 256U * 1024U), options.rank, cable_links); // warm-up
+                (void)probe_exchange(cable_fds, std::min<std::size_t>(options.probe_bytes, 256U * 1024U), hs.role, cable_links); // warm-up
                 std::vector<double> times;
                 for (int rep = 0; rep < 5; ++rep) {
                     barrier();
-                    times.push_back(probe_exchange(cable_fds, options.probe_bytes, options.rank, cable_links));
+                    times.push_back(probe_exchange(cable_fds, options.probe_bytes, hs.role, cable_links));
                 }
                 std::sort(times.begin(), times.end());
                 gbps = static_cast<double>((options.probe_bytes / cable_fds.size()) & ~std::size_t{63}) * static_cast<double>(cable_fds.size()) * 8.0 / times[2] / 1e9;
@@ -2082,7 +2092,7 @@ std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions& options, Usb4To
         // cable's streams get less than the Gen3 ones, so per-cable weights leave the faster cable idle at the end of a
         // bulk message (transport measurements).
         bool explicit_weights = false;
-        if (options.rank == 0U) {
+        if (hs.role == 0U) {
             if (const char* w = strix::envcfg::text("STRIX_DIST_USB4_WEIGHTS"); w && *w) {
                 std::stringstream input(w);
                 std::size_t k = 0;
@@ -2100,7 +2110,7 @@ std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions& options, Usb4To
                 weights.flags |= plan_joint;
         }
         link::Link* plan_link = integrity ? link_of.at(fds[0]) : nullptr;
-        agree(fds[0], options.rank, weights, plan_link);
+        agree(fds[0], hs.role, weights, plan_link);
         if (weights.flags & plan_joint) {
             const std::size_t total = std::max<std::size_t>(options.probe_bytes, std::size_t{16} << 20U) * order.size();
             const auto barrier = [&] { token_exchange(fds[0], "usb4 joint probe barrier"); };
@@ -2113,7 +2123,7 @@ std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions& options, Usb4To
                 std::vector<std::vector<double>> times(accepted.size());
                 for (int rep = 0; rep < 3; ++rep) {
                     barrier();
-                    const auto t = probe_joint(fds, parts, options.rank, all_links);
+                    const auto t = probe_joint(fds, parts, hs.role, all_links);
                     for (std::size_t k = 0; k < t.size(); ++k) times[k].push_back(t[k]);
                 }
                 for (std::size_t k = 0; k < accepted.size(); ++k) {
@@ -2121,7 +2131,7 @@ std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions& options, Usb4To
                     const double gbps = static_cast<double>(parts[k]) * 8.0 / times[k][1] / 1e9;  // median of 3, one direction
                     weights.weight[k] = std::max<std::uint32_t>(1U, static_cast<std::uint32_t>(gbps * 1000.0));
                 }
-                agree(fds[0], options.rank, weights, plan_link);  // rank 0's measurement decides
+                agree(fds[0], hs.role, weights, plan_link);  // rank 0's measurement decides
             }
         }
         std::vector<std::string> names;
@@ -2285,8 +2295,8 @@ public:
 
 Communicator::Communicator(Group group, std::unique_ptr<Transport> transport, std::size_t max_bytes)
     : group_(group), transport_(std::move(transport)), max_bytes_(max_bytes), progress_(std::make_unique<Progress>()) {
-    if (group_.world != 2U || group_.rank > 1U || !transport_ || max_bytes_ == 0U)
-        throw std::invalid_argument("dist communicator needs two ranks, a transport and a size bound");
+    if (!group_.valid_link() || !transport_ || max_bytes_ == 0U)
+        throw std::invalid_argument("dist communicator needs a valid peer, a transport and a size bound");
     if (const char* c = strix::envcfg::text("STRIX_DIST_PROGRESS_CPU"); c && *c) {
         progress_->worker.pin(std::stoi(c));
         progress_->worker.name("u4-progress");
@@ -2379,7 +2389,8 @@ Communicator::Communicator(Group group, std::unique_ptr<Transport> transport, st
         if (chunk && max_bytes_ > chunk) pipeline_ = std::make_unique<Pipeline>(max_bytes_, chunk, transport_has(group_.transport_capabilities, host_crc_overlap_default));
     }
     if (const char* t = strix::envcfg::text("STRIX_DIST_TRACE"); t && *t) {
-        const auto path = std::string(t) + ".r" + std::to_string(group_.rank);
+        auto path = std::string(t) + ".r" + std::to_string(group_.rank);
+        if (group_.world > 2U) path += ".p" + std::to_string(group_.peer_rank());
         trace_ = std::fopen(path.c_str(), "w");
         if (!trace_) throw std::runtime_error("dist trace: cannot open " + path);
         std::fprintf(trace_, "# H seq bytes tag layer entry produced staged peer_staged received validated consumer (host path)\n"
@@ -2553,14 +2564,14 @@ void Communicator::configure_routes() {
     (void)hipFree(local);
     (void)hipFree(remote);
     (void)hipStreamDestroy(s);
-    // Rank 0's table, as a fixed-size message (both ranks send the same size).
+    // The lower endpoint's table, as a fixed-size message (both endpoints send the same size).
     std::vector<std::byte> out(1024), in(1024);
     const auto mine = table.str();
     if (mine.size() >= out.size()) throw std::logic_error("route table too long");
     std::memcpy(out.data(), mine.data(), mine.size());
     transport_->exchange(out, in);
     const auto* peer = reinterpret_cast<const char*>(in.data());
-    routes_ = parse_routes(group_.rank == 0U ? mine : std::string(peer, strnlen(peer, in.size())));
+    routes_ = parse_routes(group_.link_rank() == 0U ? mine : std::string(peer, strnlen(peer, in.size())));
     for (const auto& r : routes_)
         if (!r.direct && r.up_to > max_bytes_) throw std::runtime_error("route table sends " + std::to_string(r.up_to) + " B over the host path (max " +
                                                                          std::to_string(max_bytes_) + ")");
@@ -2590,7 +2601,7 @@ void Communicator::cancel_pending(const std::string& reason) noexcept {
     if (terminal_.empty()) terminal_ = reason;
     cancel_.store(true, std::memory_order_release);
     if (pipeline_) pipeline_->fail();
-    try { transport_->abort_pair({group_.rank, pair::FailureReason::worker}, reason); } catch (...) {}
+    try { transport_->abort_pair({group_.link_rank(), pair::FailureReason::worker}, reason); } catch (...) {}
     // Worker destruction joins even after a timeout/error. No host job may submit
     // another HIP operation against caller-owned events after this returns.
     progress_.reset();
@@ -2981,7 +2992,7 @@ void Communicator::start_pipeline(hipStream_t stream, const void* local, std::si
         std::memcpy(&sent, q.send + slot + n, sizeof(sent));
         std::memcpy(&peer, q.receive + slot + n, sizeof(peer));
         if (peer.magic != trailer_magic || peer.epoch != sent.epoch || peer.plan != sent.plan || peer.sequence != sent.sequence ||
-            peer.request != sent.request || peer.bytes != n || peer.rank != 1U - group_.rank || peer.tag != sent.tag || peer.layer != sent.layer ||
+            peer.request != sent.request || peer.bytes != n || peer.rank != group_.peer_rank() || peer.tag != sent.tag || peer.layer != sent.layer ||
             !std::equal(std::begin(peer.reserved), std::end(peer.reserved), std::begin(sent.reserved)))
             throw std::runtime_error("dist pipeline: peer chunk identity/offset/geometry mismatch");
         if (peer.crc32c != crc32c({q.receive + slot, n})) throw std::runtime_error("dist pipeline: payload CRC mismatch");
@@ -3368,7 +3379,7 @@ void Communicator::stop(const std::string& why, pair::FailureReason reason) {
         if (pipeline_started_) pipeline_->fail();
         std::fprintf(stderr, "%s\n%s\n", terminal_.c_str(), state.c_str());
         std::fflush(stderr);
-        transport_->abort_pair({group_.rank, reason}, terminal_);
+        transport_->abort_pair({group_.link_rank(), reason}, terminal_);
     }
     throw std::runtime_error(why + tuple);
 }
@@ -3401,7 +3412,7 @@ Trailer Communicator::make_trailer(std::size_t bytes, const Tag& tag, std::uint3
 
 void Communicator::check_peer_trailer(const Trailer& peer, std::size_t bytes, const Tag& tag, bool deferred) {
     if (peer.magic != trailer_magic || peer.epoch != group_.epoch || peer.plan != group_.plan || peer.sequence != sequence_ ||
-        peer.request != tag.request || peer.bytes != bytes || peer.rank != 1U - group_.rank || peer.tag != tag.kind ||
+        peer.request != tag.request || peer.bytes != bytes || peer.rank != group_.peer_rank() || peer.tag != tag.kind ||
         peer.layer != tag.layer)
         throw std::runtime_error("dist exchange: the peer's trailer does not match this collective");
     // The previous deferred message's CRC (computed here after it was delivered) against the one the peer carries now.

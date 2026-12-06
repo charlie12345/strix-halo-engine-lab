@@ -139,4 +139,55 @@ private:
     double link_ms_ = 0.0;
 };
 
+// Stream-ordered collectives over the declared mesh. Existing pair bindings use GatherLink for its
+// staged/direct/channel routes and counters. The mesh uses each Communicator's staged/direct route.
+template<class Ops, class Peers>
+class MeshGatherLink {
+public:
+    using Stream = typename Ops::Stream;
+
+    explicit MeshGatherLink(Peers& peers) noexcept : peers_(peers) {}
+    MeshGatherLink(const MeshGatherLink&) = delete;
+    MeshGatherLink& operator=(const MeshGatherLink&) = delete;
+
+    void gather(Stream stream, void* slots, std::size_t stride, std::size_t bytes) {
+        peers_.all_gather(stream, slots, stride, bytes, Ops::tag(calls_));
+        ++calls_;
+    }
+
+    static void fn(void* ctx, void* stream, void* slots, std::size_t stride, std::size_t bytes) {
+        static_cast<MeshGatherLink*>(ctx)->gather(Ops::stream(stream), slots, stride, bytes);
+    }
+
+    // FP32 reduce is its own numerical contract. Each device folds rank 0 through rank N-1.
+    // out has count floats and can alias one whole slot (never a shifted slice).
+    void reduce(Stream stream, float* slots, std::size_t stride, std::size_t count, float* out) {
+        if (stride % sizeof(float) || count > stride / sizeof(float) || (count && !out)) {
+            peers_.cancel_pending("dist peers: invalid reduction slots");
+            throw std::invalid_argument("gather link: invalid reduction slots");
+        }
+        gather(stream, slots, stride, count * sizeof(float));
+        try {
+            if (count) Ops::fold(stream, slots, stride / sizeof(float), count, peers_.world(), out);
+        } catch (...) {
+            peers_.cancel_pending("dist peers: fold failed");
+            throw;
+        }
+    }
+
+    void finish(Stream stream) {
+        try {
+            Ops::sync(stream);
+            peers_.check_exchanges();
+        } catch (...) {
+            peers_.cancel_pending("dist peers: collective failed");
+            throw;
+        }
+    }
+
+private:
+    Peers& peers_;
+    std::uint64_t calls_ = 0;
+};
+
 }  // namespace strix::pair

@@ -19,6 +19,7 @@
 #include "strix/dist/communicator_hip.hpp"
 #include "strix/dist/link_cost.hpp"
 #include "strix/dist/open_transport.hpp"
+#include "strix/dist/peer_set.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/pair/gather_link.hpp"
 #include "channel_hip.hpp"
@@ -38,7 +39,11 @@ struct HipOps {
     static Stream stream(void* s) noexcept { return static_cast<hipStream_t>(s); }
     static void sync(Stream s) { ::strix::hip_check_message(hipStreamSynchronize(s), "tp gather: stream error"); }
     static dist::Tag tag(std::uint64_t call) noexcept { return dist::Tag{std::uint32_t(dist::TagKind::raw_slots), 0U, call}; }
+    static void fold(Stream stream, const float* slots, std::size_t stride, std::size_t count, std::uint32_t world, float* out);
 };
+
+// The PeerSet and its device buffers outlive all stream work. Existing TP2 callers keep HipPairGather.
+using HipMeshGather = pair::MeshGatherLink<HipOps, dist::PeerSet>;
 // The wire identity's Kind mirrors dist::TagKind by value (the Runtime converts a dist::Tag by value).
 static_assert(std::uint32_t(Kind::control) == std::uint32_t(dist::TagKind::control) &&
               std::uint32_t(Kind::half_sum) == std::uint32_t(dist::TagKind::half_sum) &&

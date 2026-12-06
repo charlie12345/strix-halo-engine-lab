@@ -17,6 +17,9 @@
 //     ("does not fit"); a pair-only model then has no single bar and the fastest admissible two-unit form wins;
 //   - a GAIN BAR: a multi-device form is admissible only if ms x (1 + uncertainty) < single x (1 - margin);
 //   - a reason string on every refusal and one receipt line with counts and bytes, so prediction and measurement compare.
+// More than two units (Request::units, line order): the tensor form runs over all of them, a join costing as many
+// exchanges in series as the declared links allow (a mesh, a ring or a line; the slowest used link prices every trip),
+// and the layers form takes the fastest line of 2 .. N stages. Two units keep every number, hash and line.
 // Prints only: callers still choose their form (an engine binds the chosen form in its own change, with its measurement).
 // Host test: tests/pair_planner_tests.cpp.
 // Home: shared (host shared). Bound by: the qwen35 dense HIP tensor-parallel decode placement (measured trip + measured
@@ -76,6 +79,11 @@ struct Request {
     overlap::Acceptance acceptance{};   // fresh windows (drafted after the true ids and hidden rows)
     overlap::Acceptance speculative{};  // windows drafted on the guess; empty = same as fresh (ids-only drafter)
     bool forced = false; Form force = Form::single;   // override: still printed with its prediction
+    // More than two units, in line order (empty: the pair a, b; the first two entries then replace a and b). The tensor
+    // form runs over all of them when that is admissible and faster than over the first two, the layers form over the
+    // best prefix of the line (2 .. all), the overlapped windows over the first two. Two units never read these fields.
+    std::vector<std::uint32_t> units{};
+    bool links_concurrent = false;  // every unit drives all of its links at the same time (one cable and stream set per peer)
 };
 
 struct Candidate {
@@ -85,6 +93,7 @@ struct Candidate {
     std::string reason;             // always set when !admissible; notes (priced class) when admissible
     std::vector<std::uint32_t> units;
     std::uint32_t cut = 0;          // layers forms: first layer of the second stage
+    std::vector<std::uint32_t> cuts{}; // layers over more than two units: first layer of stage 1, 2, ... (cuts[0] == cut)
     double ms = std::numeric_limits<double>::infinity();   // whole request (prefill) / per pass or window (decode)
     double compute_ms = 0.0, link_ms = 0.0, gap_ms = 0.0;
     std::uint32_t trips = 0;
@@ -166,20 +175,25 @@ inline std::string make_line(const Plan& p, Regime regime, const device::Set& se
     const auto& c = p.chosen;
     std::string units;
     for (const auto u : c.units) units += (units.empty() ? "" : ",") + set.units.at(u).id;
+    std::string more_cuts;   // a line of more than two stages names every cut (a pair line is unchanged)
+    for (std::size_t i = 0; c.cuts.size() > 1U && i < c.cuts.size(); ++i) more_cuts += (i ? "," : " cuts=") + std::to_string(c.cuts[i]);
     char hash[24];
     std::snprintf(hash, sizeof hash, "%016llx", static_cast<unsigned long long>(p.hash));
     return std::string("plan: regime=") + regime_name(regime) + " form=" + form_name(c.form) + " units=" + units +
            " exact=" + (c.exact ? "E0" : "FAST") + detail::fmt(" pred_ms=%.1f", c.ms) + detail::fmt(" single_ms=%.1f", p.single_ms) +
            detail::fmt(" ratio=%.2f", std::isfinite(p.single_ms) && c.ms > 0.0 ? p.single_ms / c.ms : 0.0) +
            detail::fmt(" compute_ms=%.1f", c.compute_ms) + detail::fmt(" link_ms=%.1f", c.link_ms) + detail::fmt(" gap_ms=%.1f", c.gap_ms) +
-           " trips=" + std::to_string(c.trips) + detail::fmt(" link_bytes=%.0f", c.link_bytes) +
+           " trips=" + std::to_string(c.trips) + detail::fmt(" link_bytes=%.0f", c.link_bytes) + more_cuts +
            (c.form == Form::tensor ? std::string(" route=") + (route == GatherRoute::staged ? "staged" : route == GatherRoute::device_direct ? "device_direct" : "channel") : "") +
            " hash=" + hash + (c.reason.empty() ? "" : " note=\"" + c.reason + "\"");
 }
 }  // namespace detail
 
 // Every form for this request over the units of `costs.set`; the fastest admissible wins, ties keep the simpler form.
-[[nodiscard]] inline Plan plan(std::span<const split::Stage> model, const Costs& costs, const Request& q) {
+[[nodiscard]] inline Plan plan(std::span<const split::Stage> model, const Costs& costs, const Request& request) {
+    Request q = request;
+    if (q.units.size() >= 2U) { q.a = q.units[0]; q.b = q.units[1]; }
+    else if (!q.units.empty()) throw std::invalid_argument("planner: a unit list needs at least two units");
     if (costs.set == nullptr || costs.set->units.empty()) throw std::invalid_argument("planner: no device set");
     if (model.empty()) throw std::invalid_argument("planner: empty model description");
     const auto& set = *costs.set;
@@ -280,6 +294,127 @@ inline std::string make_line(const Plan& p, Regime regime, const device::Set& se
         }
     }
 
+    // More than two units: the tensor form over all of them and the layers form over a longer line.
+    if (q.units.size() > 2U) {
+        const auto& units = q.units;
+        const std::size_t n = units.size();
+        std::string many_reason;
+        std::vector<double> all_rates;
+        for (std::size_t i = 0; i < n && many_reason.empty(); ++i) {
+            if (units[i] >= set.units.size() || std::count(units.begin(), units.end(), units[i]) != 1) many_reason = "units not in the set or repeated";
+            else if (set.units[units[i]].read_bytes_per_ms <= 0.0) many_reason = "needs nodes." + set.units[units[i]].id + ".memory_gbytes_ps";
+            else all_rates.push_back(set.units[units[i]].read_bytes_per_ms);
+        }
+        std::size_t line = 0;   // boundaries of the line that have a link, from unit 0
+        bool mesh = many_reason.empty();
+        if (many_reason.empty()) {
+            while (line + 1U < n && set.link(units[line], units[line + 1U]) != nullptr) ++line;
+            for (std::size_t i = 0; i < n; ++i)
+                for (std::size_t j = i + 1U; j < n; ++j) mesh = mesh && set.link(units[i], units[j]) != nullptr;
+        }
+        // The slowest of the links a form uses prices its trips (largest latency, lowest rate, largest uncertainty).
+        const auto worst = [&](std::span<const device::SetLink* const> links, device::GapClass gap, std::string& why) {
+            detail::Trip w;
+            for (const auto* l : links) {
+                const auto t = detail::trip_for(*l, gap, decode);
+                if (!t.known) { why = "needs links." + l->name + " measured trip cost (" + device::gap_class_name(gap) + ")"; return detail::Trip{}; }
+                if (!w.known) { w = t; continue; }
+                w.cost.latency_ms = std::max(w.cost.latency_ms, t.cost.latency_ms);
+                w.cost.bytes_per_ms = w.cost.bytes_per_ms > 0.0 && t.cost.bytes_per_ms > 0.0 ? std::min(w.cost.bytes_per_ms, t.cost.bytes_per_ms)
+                                                                                           : std::max(w.cost.bytes_per_ms, t.cost.bytes_per_ms);
+                w.uncertainty = std::max(w.uncertainty, t.uncertainty);
+                if (w.note.empty()) w.note = t.note;
+            }
+            return w;
+        };
+
+        // The tensor form over every unit replaces the pair candidate only when it is admissible and faster; a refused
+        // one leaves the pair candidate and, when that is refused too, its own reason.
+        const Candidate pair_tensor = ten;
+        ten = Candidate{};
+        ten.form = Form::tensor;
+        const auto ri = static_cast<std::size_t>(costs.route);
+        if (!many_reason.empty()) ten.reason = many_reason;
+        else if (!mesh && line + 1U < n) ten.reason = "needs links between consecutive units (a line, a ring or a mesh)";
+        else if (decode && route_waits_on_host(costs.route) && !costs.gap_measured[ri])
+            ten.reason = std::string("needs the measured host gap per join segment of route ") + gather_route_name(costs.route);
+        else {
+            std::vector<const device::SetLink*> used;
+            const bool ring = !mesh && set.link(units[n - 1U], units[0]) != nullptr;
+            if (mesh) { for (std::size_t i = 0; i < n; ++i) for (std::size_t j = i + 1U; j < n; ++j) used.push_back(set.link(units[i], units[j])); }
+            else {
+                for (std::size_t i = 0; i + 1U < n; ++i) used.push_back(set.link(units[i], units[i + 1U]));
+                if (ring) used.push_back(set.link(units[n - 1U], units[0]));
+            }
+            split::Costs c{all_rates, tp::TripCost{}, 0.0, true};
+            // Exchanges in series per join: a mesh whose links run together needs one, else every pair in turn; a ring
+            // or a line relays through neighbours (half the ring, or the whole line), twice that when a unit drives one
+            // link at a time.
+            if (mesh) c.join_rounds = q.links_concurrent ? 1U : 0U;
+            else {
+                c.join_relay = true;
+                c.join_rounds = static_cast<std::uint32_t>(ring ? n / 2U : n - 1U) * (q.links_concurrent ? 1U : 2U);
+            }
+            const auto free_est = split::tensor(model, pass, c);
+            const std::uint32_t joins = free_est.trips / split::detail::join_rounds(n, c);   // the compute gap precedes a join's first round
+            const double seg_us = joins > 0U ? 1000.0 * free_est.compute_ms / double(joins * pass.windows) : 0.0;
+            std::string why;
+            const auto tr = worst(used, device::gap_class(seg_us), why);
+            if (!tr.known) ten.reason = why;
+            else {
+                c.link = tr.cost;
+                c.allow_fast = costs.allow_fast;
+                const auto e = split::tensor(model, pass, c);
+                ten.units = units;
+                ten.exact = e.exact;
+                ten.trips = e.trips * pass.windows;
+                ten.compute_ms = e.compute_ms + draft;
+                ten.link_ms = e.link_ms;
+                ten.gap_ms = route_waits_on_host(costs.route) ? double(ten.trips) * costs.segment_gap_us[ri] / 1000.0 : 0.0;
+                ten.ms = ten.compute_ms + ten.link_ms + ten.gap_ms;
+                ten.link_bytes = detail::bytes_of(e, tr.cost, pass.windows);
+                ten.uncertainty = tr.uncertainty;
+                ten.reason = tr.note;
+                ten.admissible = e.admissible;
+                if (!e.admissible) ten.reason = "bit-changing join (reduce) needs allow_fast";
+            }
+        }
+        if (pair_tensor.admissible && (!ten.admissible || pair_tensor.ms <= ten.ms)) ten = pair_tensor;
+
+        // layers: a line of 3 .. n stages replaces the pair candidate only when it is strictly faster
+        for (std::uint32_t k = 3; many_reason.empty() && k <= n && k <= line + 1U; ++k) {
+            std::vector<const device::SetLink*> used;
+            for (std::uint32_t i = 0; i + 1U < k; ++i) used.push_back(set.link(units[i], units[i + 1U]));
+            std::string why;
+            const auto gap = decode ? device::GapClass::in_token : device::GapClass::back_to_back;
+            const auto tr = worst(used, gap, why);
+            if (!tr.known) break;
+            split::Costs c{all_rates, tr.cost, q.hop_bytes_per_row, costs.allow_fast};
+            for (const auto* l : used) {
+                std::string unused;
+                c.hops.push_back(worst(std::span<const device::SetLink* const>(&l, 1U), gap, unused).cost);
+            }
+            const auto e = split::layers_chain(model, pass, c, k);
+            if (!e.admissible) break;   // fewer layers than stages
+            const double ms = e.ms + draft;
+            if (decode && ms >= one.ms) continue;
+            if (lay.admissible && lay.ms <= ms) continue;
+            lay = Candidate{};
+            lay.form = Form::layers;
+            lay.admissible = true;
+            lay.units.assign(units.begin(), units.begin() + static_cast<std::ptrdiff_t>(k));
+            lay.cut = e.cut;
+            lay.cuts = e.cuts;
+            lay.trips = e.trips * pass.windows;
+            lay.compute_ms = e.compute_ms + draft;
+            lay.link_ms = e.link_ms;
+            lay.ms = ms;
+            lay.link_bytes = q.hop_bytes_per_row * double(pass.rows) * double(pass.windows) * double(k - 1U);
+            lay.uncertainty = tr.uncertainty;
+            lay.reason = tr.note;
+        }
+    }
+
     // layers_overlap: speculative windows on a layer split (decode_spec with a drafter and its statistics only)
     Candidate& ovl = out.all[static_cast<std::size_t>(Form::layers_overlap)];
     if (!spec) ovl.reason = "speculative decode only";
@@ -333,6 +468,7 @@ inline std::string make_line(const Plan& p, Regime regime, const device::Set& se
     std::uint64_t h = out.device_hash;
     h = detail::mix(h, static_cast<std::uint64_t>(out.chosen.form));
     h = detail::mix(h, out.chosen.cut);
+    for (std::size_t i = 1; i < out.chosen.cuts.size(); ++i) h = detail::mix(h, out.chosen.cuts[i]);
     for (const auto u : out.chosen.units) h = detail::mix(h, u);
     h = detail::mix(h, out.chosen.exact ? 1U : 0U);
     out.hash = h;

@@ -13,6 +13,7 @@
 #include "strix/hip_known_prefix_window.hpp"
 #include "strix/hip_qwen_rotary_table.hpp"
 #include "strix/hip_moe_q4k_a8_known_rows.hpp"
+#include "hip_hc_geometries.hpp"
 #include "hip_prefill_pool.hpp"
 #include "strix/dispatch_fuse.hpp"
 #include "strix/qpf2k_defaults.hpp"
@@ -369,7 +370,10 @@ struct HipKnownPrefixWindow::Impl {
 #if defined(STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME)
             moe_q4k_a8::known_rows::reserve_prefill_pools(prefill->logical_rows);
 #endif
-            reserve_hyper_mix_prefill_pools(prefill->logical_rows);
+            // The Q8_0 injection expansion is taken by a prompt-only WMMA HC geometry alone (hc_prompt_wmma_rows).
+            reserve_hyper_mix_prefill_pools(prefill->logical_rows,
+                hc_geometries::prompt_wmma(model.hidden_size, model.hc_count, model.hc_lowrank) &&
+                !hc_geometries::fast(model.hidden_size, model.hc_count, model.hc_lowrank));
             reserve_indexed_attention_prefill_pools(prefill->logical_rows,
                 original_state_layout.context_tokens, u32(model.indexer_compress_ratio), prefill->qsa_score_ring_workspace_bytes != 0U);
         }
@@ -1175,8 +1179,9 @@ struct HipKnownPrefixWindow::Impl {
         // Fast prefill profile (prefill catalog only): FP16 WMMA dense projections in 32..256-row prompt launches.
         // The capability prompt route's FP16 families (capability_prefill_f16) take the same launcher flags, on a
         // prefill owner only (a decode/verify window keeps its decode arithmetic).
+        shared_config.capability_prompt_f16 = capability_f16(kFastPrefillCapShared);
         shared_config.dense_f16_prefill = (config.fast_prefill_components & kFastPrefillDense) != 0U ||
-            capability_f16(kFastPrefillCapShared);
+            shared_config.capability_prompt_f16;
         shared_config.dense_g64_prefill = (config.fast_prefill_components & kFastPrefillDense8) != 0U;
         shared_fallback = shared_config;
         shared_fallback.prefetch_q8 = false; shared_fallback.prefetch_eligible_layers.clear();
@@ -1188,8 +1193,9 @@ struct HipKnownPrefixWindow::Impl {
         gdn_config.wave8_q8_output_projection = config.wave8_q8_gdn_output;
         gdn_config.dense_a8_projections = config.dense_a8;
         gdn_config.dense_trellis_projections = numerical_profile_dense_trellis(config.numerical_profile);
+        gdn_config.capability_prompt_f16 = capability_f16(kFastPrefillCapGdn);
         gdn_config.dense_f16_prefill = (config.fast_prefill_components & kFastPrefillDense) != 0U ||
-            capability_f16(kFastPrefillCapGdn);
+            gdn_config.capability_prompt_f16;
         gdn_config.dense_g64_prefill = (config.fast_prefill_components & kFastPrefillDense8) != 0U;
         r2_entries[0] = {KnownWindowR2Variant::shared_q8_virtual256_r2_v1, this,
             [](std::span<const ExecutionDispatchContext, 2> rows, void* object) {
@@ -1392,8 +1398,9 @@ struct HipKnownPrefixWindow::Impl {
         qsa_config.wave8_q8_output=config.wave8_q8_qsa_output;
         qsa_config.dense_a8_projections=config.dense_a8;
         qsa_config.dense_trellis_projections=numerical_profile_dense_trellis(config.numerical_profile);
+        qsa_config.capability_prompt_f16=capability_f16(kFastPrefillCapQsa);
         qsa_config.dense_f16_prefill=(config.fast_prefill_components & kFastPrefillDense) != 0U ||
-            capability_f16(kFastPrefillCapQsa);
+            qsa_config.capability_prompt_f16;
         qsa_config.dense_g64_prefill=(config.fast_prefill_components & kFastPrefillDense8) != 0U;
         qsa_config.qsa_fast_prefill=(config.fast_prefill_components & kFastPrefillQsa) != 0U;
         if(!prefill) {

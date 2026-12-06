@@ -12,6 +12,8 @@
 #include "strix/known_window_geometry.hpp"
 #include "strix/lane_chain_hyper_output.hpp"
 #include "strix/model_contract.hpp"
+#include "strix/model_data/qwen3_8_flash_next.hpp"
+#include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "strix/model_manifest.hpp"
 #include "strix/moe_q4k_a8_runtime.hpp"
 #include "strix/q8_projection_manifest.hpp"
@@ -484,11 +486,32 @@ inline void require(bool ok, const std::string& what) { if (!ok) throw std::inva
         (p.first_missing.empty() ? std::string("none") : p.first_missing);
 }
 
-// Per-family admission of the FP16 WMMA prompt arithmetic (prompt_f16 selected) at the contract geometry: a launcher
-// family is engaged only when its rows family is on the prompt route and every one of its dense widths is one the
-// q8_rows FP16 forms take (launch_dense_f16 refuses any other width; q8_rows::dense_a8_width: a positive multiple of
-// 64, at most 8192). The HC family is handed to its launcher, which keeps its own fast-geometry list and split-K wide
-// rows admission (hip_hyper_mix_launcher.hip hc_fast_geometry, wide_hyper_rows) and otherwise runs its generic path.
+// The wide HC geometry forms of the HIP hyper-mix launcher (src/hip_hc_geometries.hpp, bound from the same model
+// descriptions; strix-qwen-prompt-capability-tests checks the two lists agree): the fast path (split-K + lane-chain wide
+// rows and their FP16 WMMA prompt forms) or a prompt-only WMMA geometry (the WMMA projection and outputs alone).
+enum class HcPromptForm : std::uint8_t { none, fast_path, prompt_wmma };
+[[nodiscard]] constexpr HcPromptForm hc_prompt_form(std::uint64_t hidden, std::uint64_t streams, std::uint64_t rank) noexcept {
+    namespace fn = model_data::qwen3_8_flash_next;
+    namespace q4 = model_data::qwen4_35b_a3b;
+    const auto is = [&](std::int64_t h, std::int64_t c, std::int64_t r) {
+        return hidden == static_cast<std::uint64_t>(h) && streams == static_cast<std::uint64_t>(c) &&
+            rank == static_cast<std::uint64_t>(r);
+    };
+    if (is(fn::dims::hidden, fn::hc::count, fn::hc::lowrank)) return HcPromptForm::fast_path;
+    if (is(q4::dims::hidden, q4::hc::count, q4::hc::lowrank)) return HcPromptForm::prompt_wmma;
+    return HcPromptForm::none;
+}
+
+// Per-family admission of the FP16 WMMA prompt arithmetic (prompt_f16 selected) at the contract geometry. A dense
+// launcher family (GDN, QSA, shared expert) is engaged only when its rows family is on the prompt route, every one of
+// its dense widths is one launch_dense_f16 takes (q8_rows::dense_a8_width: a positive multiple of 64, at most 8192) and
+// each of its sites reaches that form on this route (no dense A8): the QSA output needs the decode wave8 Q8_0 output
+// organization (otherwise its rows run the 8-row exact slices). An engaged family runs launch_dense_f16 (or the
+// same-bits STRIX_QPF2K_DENSE tiled form) on every whole 32-row group of the prompt at any row count, whatever the dense
+// A8 row width or STRIX_QPF2K_DENSE; the 8..24-row remainder keeps the exact rows, as in the fast prefill profile. The
+// HC family is admitted for the geometries the launcher compiles WMMA forms for (hc_prompt_form), which then gates it
+// at run time (fast path: split-K + lane-chain wide rows; prompt-only: hc_prompt_wmma_rows) and otherwise runs its
+// generic path.
 struct PromptF16 {
     std::uint32_t families = 0;  // kFastPrefillCap* bits
     std::string receipt;         // one "family=engaged|declined:reason" entry per dense site, then HC
@@ -496,25 +519,33 @@ struct PromptF16 {
 [[nodiscard]] constexpr bool prompt_f16_width(std::uint64_t width) noexcept {
     return width != 0U && width % 64U == 0U && width <= 8192U;
 }
-[[nodiscard]] inline PromptF16 prompt_f16_families(const ModelContract& model, const PromptCapability& p) {
+[[nodiscard]] inline PromptF16 prompt_f16_families(const ModelContract& model, const PromptCapability& p,
+    const Capability& decode) {
     PromptF16 r;
     const auto g = KnownWindowGeometry::of(model);
-    struct Site { const char* name; std::uint64_t width; };
+    // missing: the site's own route requirement that is not met (nullptr = none).
+    struct Site { const char* name; std::uint64_t width; const char* missing = nullptr; };
     const auto family = [&](std::uint32_t bit, bool rows, const char* rows_name, std::initializer_list<Site> sites) {
-        bool widths = true;
-        for (const auto& s : sites) widths = widths && prompt_f16_width(s.width);
-        if (rows && widths) r.families |= bit;
+        bool widths = true, reached = true;
+        for (const auto& s : sites) { widths = widths && prompt_f16_width(s.width); reached = reached && !s.missing; }
+        if (rows && widths && reached) r.families |= bit;
         for (const auto& s : sites)
             r.receipt += std::string(" ") + s.name + "=" + (!rows ? std::string("declined:") + rows_name + "-not-admitted" :
                 !prompt_f16_width(s.width) ? "declined:width-" + std::to_string(s.width) :
-                !widths ? std::string("declined:family-width") : std::string("engaged"));
+                s.missing ? std::string("declined:") + s.missing : !widths ? std::string("declined:family-width") :
+                !reached ? std::string("declined:family-site") : std::string("engaged"));
     };
     family(kFastPrefillCapGdn, p.gdn_rows, "gdn-rows", {{"gdn_in", g.hidden}, {"gdn_out", g.gdn_value_width()}});
-    family(kFastPrefillCapQsa, p.qsa_rows, "qsa-rows", {{"qsa_qkv", g.hidden}, {"qsa_out", g.qsa_out_width()}});
+    family(kFastPrefillCapQsa, p.qsa_rows, "qsa-rows", {{"qsa_qkv", g.hidden},
+        {"qsa_out", g.qsa_out_width(), decode.qsa_output_wave8 ? nullptr : "qsa-out-wave8-not-admitted"}});
     family(kFastPrefillCapShared, p.shared_rows, "shared-rows",
         {{"shared_gate_up", g.hidden}, {"shared_down", g.shared_intermediate}});
-    if (p.hyper_rows) r.families |= kFastPrefillCapHc;
-    r.receipt += p.hyper_rows ? " hc=launcher-gated:hc-fast-geometry+split-k" : " hc=declined:hyper-rows-not-admitted";
+    const auto hc = hc_prompt_form(model.hidden_size, model.hc_count, model.hc_lowrank);
+    if (p.hyper_rows && hc != HcPromptForm::none) r.families |= kFastPrefillCapHc;
+    r.receipt += !p.hyper_rows ? " hc=declined:hyper-rows-not-admitted" :
+        hc == HcPromptForm::fast_path ? " hc=launcher-gated:fast-path-geometry+split-k+lane-chain" :
+        hc == HcPromptForm::prompt_wmma ? " hc=launcher-gated:prompt-wmma-geometry+q8-packs+out16-or-output2" :
+        " hc=declined:no-wmma-geometry";
     return r;
 }
 

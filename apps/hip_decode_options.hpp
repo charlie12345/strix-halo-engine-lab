@@ -4484,7 +4484,7 @@ inline OptimizationProfileResolution resolve_capability_profile(
         options.capability_prompt_f16 = 0;
         options.capability_prompt_f16_receipt.clear();
         if (qwen_lever::prompt_f16(options.capability_prompt_f16_request, tier) && options.prompt_rows_admitted) {
-            const auto f16 = qwen_lever::prompt_f16_families(model, prompt);
+            const auto f16 = qwen_lever::prompt_f16_families(model, prompt, cap);
             options.capability_prompt_f16 = f16.families;
             options.capability_prompt_f16_receipt = std::string("prompt_f16=") +
                 (options.capability_prompt_f16_request ? "explicit" : "turbo") + f16.receipt;

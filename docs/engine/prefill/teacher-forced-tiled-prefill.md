@@ -41,12 +41,19 @@ both FAST arms, and the normal route-file replay evidence.
 On the same capability prompt route, `--profile turbo` (or
 `STRIX_QWEN_CAPABILITY_PROMPT_F16=1` under FAST; `=0` turns it off) runs the
 dense projections (GDN in/out, QSA q|k|v/out, shared expert) on the FP16
-WMMA tiled forms for each family whose widths those kernels take, and hands
-HC its fast WMMA forms where the HC launcher admits the geometry. EXACT and
-quality never take it. The `qwen prompt capability` stderr line and the
-`qwen.capability_prompt_f16` route-receipt lever list every family as
-`engaged` or `declined:<reason>`; the arithmetic has its own profile-pair
-identity.
+WMMA forms (`launch_dense_f16`, or its same-bits `STRIX_QPF2K_DENSE` tiled
+form) for each family whose widths those kernels take and whose sites reach
+them without dense A8 (the QSA output needs the decode wave8 Q8_0 output
+organization). An engaged family runs FP16 on every whole 32-row group of the
+prompt at any row count, independent of `STRIX_QPF2K_DENSE` and the dense A8
+row width; the 8..24-row remainder keeps the exact rows, as in the fast
+prefill profile. HC is admitted only for a geometry the HC launcher compiles
+WMMA forms for, and the launcher gates it at run time (fast path: split-K +
+lane-chain wide rows; prompt-only geometry: Q8_0 packs and the out16 or
+output-2 WMMA output). EXACT and quality never take it. The `qwen prompt
+capability` stderr line and the `qwen.capability_prompt_f16` route-receipt
+lever list every family as `engaged`, `launcher-gated:<gate>` (HC) or
+`declined:<reason>`; the arithmetic has its own profile-pair identity.
 
 ## Execution
 

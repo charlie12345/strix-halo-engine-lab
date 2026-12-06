@@ -7496,23 +7496,31 @@ void enqueue_qsa_prefill_rows(const std::vector<QsaKnownRows<8U>>& tiles, const 
             const auto left = tiles.size() - t;
             // STRIX_PREFILL_DENSE_A8_ROWS=64 keeps the dense A8 input projections at 64 rows per launch.
             static const bool dense_wide = [] { const char* v = std::getenv("STRIX_PREFILL_DENSE_A8_ROWS"); return !v || std::atoi(v) != 64; }();
+            // The capability FP16 family takes its 256 (128)-row input launches whatever that dense A8 setting asks.
+            const bool wide_rows = dense_wide || config.capability_prompt_f16;
             // The Q8_0 input matrices of 256 (128) rows in one launch; the others keep their 64-row groups.
-            // Part 1 only (the pool is part 2's).
+            // Part 1 only (the pool is part 2's). The capability FP16 family also takes 64 / 32-row input launches
+            // (launch_dense_f16), so every 32-row group of its rows has FP16 inputs.
             const auto wide_inputs = [&]<unsigned W>() {
                 const auto mask = enqueue_qsa_prefill_dense_inputs<W>(tiles, t, config);
                 if (!mask) return false;
-                if (mask != 0x1fU)
-                    for (unsigned g = 0; g < W / 64U; ++g) enqueue_qsa_prefill_projection<64U>(tiles, t + 8U * g, config, part, nullptr, mask);
+                if (mask != 0x1fU) {
+                    if constexpr (W >= 64U)
+                        for (unsigned g = 0; g < W / 64U; ++g) enqueue_qsa_prefill_projection<64U>(tiles, t + 8U * g, config, part, nullptr, mask);
+                    else enqueue_qsa_prefill_projection<W>(tiles, t, config, part, nullptr, mask);
+                }
                 t += W / 8U;
                 return true;
             };
             // STRIX_QPF2K_DENSE=1: one tiled launch for the rows of the 256/128-row input launches / >= 32-row output groups.
-            if (t == 0U && part == 1U && dense_wide)
+            if (t == 0U && part == 1U && wide_rows)
                 if (const auto done = enqueue_qsa_prefill_tiled_inputs(tiles, config)) { t = done / 8U; continue; }
             if (t == 0U && part == 4U)
                 if (const auto done = enqueue_qsa_prefill_tiled_output(tiles, config)) { t = done / 8U; continue; }
-            if (part == 1U && dense_wide && left >= 32U && wide_inputs.template operator()<256U>()) continue;
-            if (part == 1U && dense_wide && left >= 16U && wide_inputs.template operator()<128U>()) continue;
+            if (part == 1U && wide_rows && left >= 32U && wide_inputs.template operator()<256U>()) continue;
+            if (part == 1U && wide_rows && left >= 16U && wide_inputs.template operator()<128U>()) continue;
+            if (part == 1U && config.capability_prompt_f16 && left >= 8U && wide_inputs.template operator()<64U>()) continue;
+            if (part == 1U && config.capability_prompt_f16 && left >= 4U && wide_inputs.template operator()<32U>()) continue;
             // Cache-only part 2: no pool, staged scores or score source (the groups stop after their appends).
             const bool stores = cache_only && part == 2U;
             QsaPrefillPool* const group_pool = part == 2U && !stores ? pool : nullptr;

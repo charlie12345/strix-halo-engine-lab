@@ -14,6 +14,7 @@
 #include "strix/decode_numerical_profile.hpp"
 #include "strix/known_window_geometry.hpp"
 #include "strix/shared_serving_geometry.hpp"
+#include "hip_hc_geometries.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -183,24 +184,65 @@ int main() try {
         expect((strix::kFastPrefillCapF16 & (strix::kFastPrefillKnown | strix::kFastPrefillMoeKQuant)) == 0U,
             "the capability FP16 families have no --prefill-fast-components spelling");
         // Qwen4 geometry: every dense width (2048, 4096, 512) is one the FP16 forms take; HC goes to its launcher.
-        const auto f16 = qwen_lever::prompt_f16_families(q4, p);
+        const auto f16 = qwen_lever::prompt_f16_families(q4, p, full_decode());
         expect(f16.families == strix::kFastPrefillCapF16, "Qwen4: GDN, QSA, shared and HC families handed over");
         for (const char* site : {" gdn_in=engaged", " gdn_out=engaged", " qsa_qkv=engaged", " qsa_out=engaged",
-                 " shared_gate_up=engaged", " shared_down=engaged", " hc=launcher-gated"})
+                 " shared_gate_up=engaged", " shared_down=engaged",
+                 " hc=launcher-gated:prompt-wmma-geometry+q8-packs+out16-or-output2"})
             expect(f16.receipt.find(site) != std::string::npos, std::string("receipt names") + site + ": " + f16.receipt);
         expect(qwen_lever::prompt_f16_width(64U) && qwen_lever::prompt_f16_width(8192U) && !qwen_lever::prompt_f16_width(0U) &&
             !qwen_lever::prompt_f16_width(96U) && !qwen_lever::prompt_f16_width(8256U), "FP16 form width rule");
         auto narrow = p; narrow.qsa_rows = false;
-        const auto nf = qwen_lever::prompt_f16_families(q4, narrow);
+        const auto nf = qwen_lever::prompt_f16_families(q4, narrow, full_decode());
         expect(!(nf.families & strix::kFastPrefillCapQsa) && (nf.families & strix::kFastPrefillCapGdn) &&
             nf.receipt.find(" qsa_qkv=declined:qsa-rows-not-admitted") != std::string::npos,
             "a rows family off the route is declined with its reason: " + nf.receipt);
         auto odd = q4; odd.shared_expert_intermediate_size = 544U;
-        const auto of = qwen_lever::prompt_f16_families(odd, p);
+        const auto of = qwen_lever::prompt_f16_families(odd, p, full_decode());
         expect(!(of.families & strix::kFastPrefillCapShared) && (of.families & strix::kFastPrefillCapGdn) &&
             of.receipt.find(" shared_down=declined:width-544") != std::string::npos &&
             of.receipt.find(" shared_gate_up=declined:family-width") != std::string::npos,
             "a width the FP16 forms refuse declines the whole launcher family: " + of.receipt);
+        // The QSA output reaches launch_dense_f16 on this route only through the decode wave8 Q8_0 output organization
+        // (no dense A8): without it the QSA family is declined, so neither receipt nor identity claims FP16 rows.
+        auto no_wave8 = full_decode(); no_wave8.qsa_output_wave8 = false;
+        const auto qf = qwen_lever::prompt_f16_families(q4, p, no_wave8);
+        expect(qf.families == (strix::kFastPrefillCapF16 & ~strix::kFastPrefillCapQsa) &&
+            qf.receipt.find(" qsa_out=declined:qsa-out-wave8-not-admitted") != std::string::npos &&
+            qf.receipt.find(" qsa_qkv=declined:family-site") != std::string::npos,
+            "QSA output without the wave8 organization declines the QSA family: " + qf.receipt);
+        // HC: admitted only where the launcher compiles WMMA forms (the two lists agree), with the gate it applies.
+        using qwen_lever::HcPromptForm;
+        const auto form = [](const ModelContract& m) { return qwen_lever::hc_prompt_form(m.hidden_size, m.hc_count, m.hc_lowrank); };
+        expect(form(q4) == HcPromptForm::prompt_wmma && form(fn) == HcPromptForm::fast_path, "HC prompt form per geometry");
+        for (const auto& m : {fn, q4}) {
+            const auto x = form(m);
+            expect((x == HcPromptForm::fast_path) == strix::hc_geometries::fast(m.hidden_size, m.hc_count, m.hc_lowrank) &&
+                (x != HcPromptForm::none) == strix::hc_geometries::prompt_wmma(m.hidden_size, m.hc_count, m.hc_lowrank),
+                "HC prompt form agrees with the launcher's compiled geometry lists");
+        }
+        auto other_hc = q4; other_hc.hc_lowrank = 128U;
+        expect(form(other_hc) == HcPromptForm::none &&
+            !strix::hc_geometries::prompt_wmma(other_hc.hidden_size, other_hc.hc_count, other_hc.hc_lowrank),
+            "an uncompiled HC geometry has no prompt form");
+        const auto hf = qwen_lever::prompt_f16_families(other_hc, p, full_decode());
+        expect(!(hf.families & strix::kFastPrefillCapHc) && hf.receipt.find(" hc=declined:no-wmma-geometry") != std::string::npos,
+            "HC declined without a compiled WMMA geometry: " + hf.receipt);
+        const auto ff = qwen_lever::prompt_f16_families(fn, p, full_decode());
+        expect((ff.families & strix::kFastPrefillCapHc) &&
+            ff.receipt.find(" hc=launcher-gated:fast-path-geometry+split-k+lane-chain") != std::string::npos,
+            "fast-path HC geometry names its split-K lane-chain gate: " + ff.receipt);
+        // HC alone selects the FP16 route arithmetic too (no exact-prompt fallback named while HC is admitted).
+        {
+            Options hc_only;
+            hc_only.lever_capability_applied = true;
+            hc_only.capability_prompt_f16 = strix::kFastPrefillCapHc;
+            const auto route = resolve_prompt_route(hc_only, {}, PrefillCapabilities{true, true, true}, {8192U});
+            expect(route.arithmetic_fallback.empty(), "HC-only FP16 family: no capability-exact-prompt fallback");
+            hc_only.capability_prompt_f16 = 0U;
+            expect(resolve_prompt_route(hc_only, {}, PrefillCapabilities{true, true, true}, {8192U}).arithmetic_fallback == "capability-exact-prompt",
+                "no FP16 family: capability-exact-prompt fallback");
+        }
         // The families ride the unsplit decode profile with their own identity; without them nothing changes.
         const strix::NumericalProfilePair plain{}, kq{DecodeNumericalProfile::exact_v5, DecodeNumericalProfile::exact_v5,
             strix::kFastPrefillMoeKQuant};

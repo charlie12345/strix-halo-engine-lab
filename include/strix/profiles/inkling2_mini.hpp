@@ -691,11 +691,20 @@ inline constexpr std::array<profile::switch_set::Member, 5> kMiniServePresetMemb
 inline constexpr profile::switch_set::Set kMiniServePreset{"STRIX_SERVE_PRESET", "wide", "serve-preset",
                                                            kMiniServePresetMembers};
 inline constexpr std::string_view kMiniServePresetKv = "nvfp4-recip";
-// TURBO members of the same set (bound only under --profile turbo; HIP only): W6 register-B K64 decode projection
-// on the tiled W6 attention images it requires. CUDA skips them (switch_set member backend).
-inline constexpr std::array<profile::switch_set::Member, 2> kMiniServePresetTurboMembers{{
+// TURBO members of the same set (bound only under --profile turbo). HIP: W6 register-B K64 decode projection on the
+// tiled W6 attention images it requires. CUDA (the CUDA TURBO decode program, one switch: --profile turbo +
+// STRIX_SERVE_PRESET=wide): every live request drafts the fixed depth 7 up to 512 verify rows (64 requests) with no
+// cost gate or floor guard inside that band (STRIX_SERVE_FIXED_DEPTH=512, serve/fixed_kv_cohort.hpp), and the wide
+// rows (M > 16) of the per-row E4M3 attention projections and the per-row INT8 head run the row-band W8A8 tensor-core
+// body with per-row quantised activations (STRIX_INK_TENSOR_W8A8=band, cuda/core/lowprec/row_weight_mma.cuh). With
+// the wide set above (paged K/V on the row-split decode path, INT8 head, E4M3 attention, INT8 drafter, wide mixed
+// graphs) and the CUDA set below (block-scaled NVFP4 / MXFP8 experts with quantised activations), this is the whole
+// decode program; each member keeps its own tier column, identity and receipt. Members a backend skips stay unbound.
+inline constexpr std::array<profile::switch_set::Member, 4> kMiniServePresetTurboMembers{{
     {"STRIX_INK_W6_TILED_ATTENTION", "1", "hip"},  // register-B runs on the tiled W6 attention images
     {"STRIX_INK_W6_REGISTER_B", "1", "hip"},       // HIP gfx1151 body only (profile/tensor_w6.hpp)
+    {"STRIX_INK_TENSOR_W8A8", "band", "cuda"},     // row-band W8A8 tensor-core body for M > 16 (sm_120)
+    {"STRIX_SERVE_FIXED_DEPTH", "512", "cuda"},    // fixed depth 7 for every live request up to 512 verify rows
 }};
 inline constexpr profile::switch_set::Set kMiniServePresetTurbo{"STRIX_SERVE_PRESET", "wide", "serve-preset-turbo",
                                                                 kMiniServePresetTurboMembers};

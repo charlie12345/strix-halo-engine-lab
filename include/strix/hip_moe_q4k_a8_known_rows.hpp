@@ -206,7 +206,8 @@ void reserve_prefill_pools(unsigned rows);
 void reserve_prefill_pools(unsigned rows, unsigned image_width);
 // Prompt rows of a routed-expert step on the K-quant envelope (FAST, lossy vs the serial row loop: FP16 operands): the
 // caller's row views (row r = base + r * stride bytes) in, BF16 routed sum per row out (sum over slots ascending of route
-// weight x raw slot dot, FP32, one BF16 rounding). Weights per layer: kquant_f16_weights_supported, geometry:
+// weight x slot dot, FP32, then BF16). Compact BF16 mode rounds each slot before the merge. Weights per layer:
+// kquant_f16_weights_supported, geometry:
 // kquant_f16_geometry_supported. The adapter owns its scratch (CSR, h, raw slot dots) and runs the rows in passes of
 // kquant_prompt_pass_rows() rows (each a multiple of 8, >= 16; plan in strix/moe_prompt_pass_plan.hpp). rows: >= 16,
 // multiple of 8.
@@ -230,7 +231,8 @@ struct KQuantPromptRows {
 // Supported and reserved for its geometry and row count (what enqueue_kquant_prompt requires).
 [[nodiscard]] bool kquant_prompt_ready(const KQuantPromptRows&) noexcept;
 // Before the first enqueue (setup, eager): pools and scratch for up to `rows` rows of this geometry.
-void reserve_kquant_prompt(unsigned rows, unsigned hidden, unsigned intermediate, unsigned experts, unsigned top_k);
+void reserve_kquant_prompt(unsigned rows, unsigned hidden, unsigned intermediate, unsigned experts, unsigned top_k,
+    bool compact_bf16 = false);
 void enqueue_kquant_prompt(const KQuantPromptRows&, hipStream_t);
 std::array<std::uint64_t, 2> prefill_test_image_generations();
 void prefill_test_poison_da16(hipStream_t stream, unsigned rows);

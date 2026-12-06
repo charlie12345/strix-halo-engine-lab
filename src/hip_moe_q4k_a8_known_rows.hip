@@ -1785,8 +1785,8 @@ unsigned prefill_effective_tune(const Request& request,unsigned count,unsigned d
 // the plain f16x schedule (prologue with the FP16 A image, shared CSR, gate/up, K-quant down; tune 82, or 80 below 96
 // assignments per expert, the rule of prefill_effective_tune). The qpf2k schedule levers (ROUTE, DA16, certificate, core2,
 // SMALL, DIRECT_B, tiers, TILE64, P1) size LDS, images or tables by max_rows / max_top_k (:2644, :1984, :2238) or are qualified
-// on the Qwen geometry only: they are not applied here (witness line); bit-changing view levers (route BF16 / I8, route
-// prune) are refused. The caller merges the raw slot dots (rawdots[r][slot*hidden + o]) as for every other form. CSR capacity
+// on the Qwen geometry only: the unsupported organizations emit a witness. Route I8 and route pruning are refused.
+// The caller merges slot dots (rawdots[r][slot*hidden + o]), in FP32 or from the compact BF16 epilogue. CSR capacity
 // is reserve_prefill_pools(rows) x 10 assignments: a top-16 caller reserves ceil(rows * 16 / 10).
 static void enqueue_prefill_kquant(const Request& request,const PrefillRows& rows,unsigned count,unsigned clear_words,
     const unsigned char* gate,const unsigned char* up,unsigned down_type,const unsigned char* down_weights,hipStream_t stream,int form) {
@@ -2960,6 +2960,7 @@ struct KQuantPromptScratch {
     std::size_t bytes=0;
     unsigned rows=0,hidden=0,intermediate=0,experts=0,top_k=0;
     unsigned pass_rows=0;  // the pass the scratch was reserved for (kquant_prompt_pass_rows() at reserve)
+    bool compact_bf16=false;
 };
 KQuantPromptScratch& kquant_prompt_scratch(){static KQuantPromptScratch s;return s;}
 struct KQuantPromptLayout {
@@ -2993,11 +2994,11 @@ __global__ __launch_bounds__(256) void kquant_prompt_merge(const Dot* rawdots,co
     unsigned char* output,std::uint64_t output_stride,unsigned hidden,unsigned top_k,const unsigned* status,unsigned* status_or,
     const unsigned* csr_status) {
     const unsigned r=blockIdx.y,p=blockIdx.x*blockDim.x+threadIdx.x;
-    const unsigned error=H32?(status[64U*r]|*csr_status):status[64U*r];
+    const unsigned error=(H32||CompactBF16)?(status[64U*r]|*csr_status):status[64U*r];
     if(status_or&&p==0U&&error)atomicOr(status_or,error);
     if(2U*p>=hidden)return;
     auto* out=reinterpret_cast<unsigned*>(output+r*output_stride)+p;
-    if constexpr(H32) {
+    if constexpr(H32||CompactBF16) {
         // A failed shared projection can suppress all down writes in this chunk.
         if(error) { *out=0U; return; }
     }
@@ -3012,7 +3013,7 @@ __global__ __launch_bounds__(256) void kquant_prompt_merge(const Dot* rawdots,co
         else v=*reinterpret_cast<const float2*>(slot);
         a=fmaf(w[k],v.x,a);b=fmaf(w[k],v.y,b);
     }
-    if constexpr(H32) {
+    if constexpr(H32||CompactBF16) {
         if(!isfinite(a)||!isfinite(b)) {
             if(status_or)atomicOr(status_or,projection_nonfinite);
             *out=0U;
@@ -3030,7 +3031,7 @@ bool kquant_prompt_supported(const KQuantPromptRows& p) noexcept {
     const bool h32=moe_core::h32::paired(p.gate_type,p.up_type,p.down_type);
     const bool weights=h32 ? p.intermediate<=max_rows && p.top_k<=max_top_k :
         kquant_f16_weights_supported(p.gate_type,p.up_type,p.down_type);
-    return weights&&
+    return weights&&!(h32&&p.compact_rawdots)&&
         kquant_f16_geometry_supported({p.hidden,p.intermediate,p.experts,p.top_k})&&p.intermediate%64U==0U&&
         p.top_k<=q51_known_rows::prefill_max_top_k&&p.rows>=16U&&p.rows%8U==0U&&p.gate&&p.up&&p.down&&
         p.input.base&&p.routes.base&&p.route_weights.base&&p.output.base&&p.input.stride>=2ULL*p.hidden&&
@@ -3041,31 +3042,36 @@ bool kquant_prompt_supported(const KQuantPromptRows& p) noexcept {
 bool kquant_prompt_ready(const KQuantPromptRows& p) noexcept {
     const auto& s=kquant_prompt_scratch();
     return kquant_prompt_supported(p)&&s.base&&s.hidden==p.hidden&&s.intermediate==p.intermediate&&s.experts==p.experts&&
-        s.top_k==p.top_k&&s.pass_rows!=0U&&moe_prompt_pass::reserved_rows(p.rows,s.pass_rows)<=s.rows;
+        s.top_k==p.top_k&&s.compact_bf16==p.compact_rawdots&&s.pass_rows!=0U&&
+        moe_prompt_pass::reserved_rows(p.rows,s.pass_rows)<=s.rows;
 }
 unsigned kquant_prompt_pass_rows() {
     static const unsigned rows=moe_prompt_pass::rows_for_choice(static_cast<unsigned>(
         envcfg::choice("STRIX_MOE_PROMPT_PASS_ROWS",{"2048","4096","8192"},static_cast<int>(moe_prompt_pass::kDefaultChoice))));
     return rows;
 }
-void reserve_kquant_prompt(unsigned rows,unsigned hidden,unsigned intermediate,unsigned experts,unsigned top_k) {
+void reserve_kquant_prompt(unsigned rows,unsigned hidden,unsigned intermediate,unsigned experts,unsigned top_k,
+    bool compact_bf16) {
     if(!kquant_f16_geometry_supported({hidden,intermediate,experts,top_k})||rows<16U)
         throw std::invalid_argument("K-quant prompt rows: geometry outside the envelope contract");
     // One pass: at most kquant_prompt_pass_rows() rows plus 16 rows of slack for a joined tail.
     const unsigned pass=kquant_prompt_pass_rows();
     const unsigned chunk=moe_prompt_pass::reserved_rows(rows,pass);
-    const auto layout=kquant_prompt_layout(chunk,hidden,intermediate,experts,top_k);
+    const auto layout=kquant_prompt_layout(chunk,hidden,intermediate,experts,top_k,compact_bf16);
     auto& s=kquant_prompt_scratch();
+    const bool same_geometry=s.hidden==hidden&&s.intermediate==intermediate&&s.experts==experts&&s.top_k==top_k&&
+        s.compact_bf16==compact_bf16;
     if(layout.bytes>s.bytes) {
         if(s.base)hip_check(hipFree(s.base),"K-quant prompt scratch free");
         s.base=nullptr;s.bytes=0;
         hip_check(hipMalloc(reinterpret_cast<void**>(&s.base),layout.bytes),"K-quant prompt scratch");
         s.bytes=layout.bytes;
     }
-    s.rows=std::max(s.rows,chunk);s.pass_rows=pass;s.hidden=hidden;s.intermediate=intermediate;s.experts=experts;s.top_k=top_k;
     // Pool rows: at least the chunk's rows (prologue image, pool_owner().rows(count)) and its chunk x top_k assignments at
     // the 10-per-row CSR capacity; the DA16 image is sized for I.
     reserve_prefill_pools(std::max(chunk,((chunk*top_k+9U)/10U+7U)/8U*8U),intermediate);
+    s.rows=same_geometry?std::max(s.rows,chunk):chunk;
+    s.pass_rows=pass;s.hidden=hidden;s.intermediate=intermediate;s.experts=experts;s.top_k=top_k;s.compact_bf16=compact_bf16;
 }
 void enqueue_kquant_prompt(const KQuantPromptRows& p,hipStream_t stream) {
     if(!kquant_prompt_ready(p))

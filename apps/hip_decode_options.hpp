@@ -64,6 +64,7 @@
 #include <vector>
 #include <span>
 #include <utility>
+#include "strix/qsa_shape.hpp"
 #include "strix/qwen_lever_capability.hpp"
 #include "strix/hc_split_geometry.hpp"
 #include "strix/qwen_weight_packs.hpp"
@@ -434,6 +435,8 @@ struct Options {
     // WMMA envelope instead of the exact chain (fast component kFastPrefillMoeKQuant). Never on EXACT/quality.
     bool prompt_moe_wmma = false;
     // STRIX_QWEN_CAPABILITY_PROMPT_F16 (absent or 0 = off, 1 = on) and its
+    bool prompt_qsa_eight_heads_request = false;
+    bool prompt_qsa_eight_heads = false;
     // resolution (resolve_capability_profile): the kFastPrefillCap* families whose kernels admit the contract geometry
     // run the FP16 WMMA prompt arithmetic on explicit request in FAST or TURBO.
     std::optional<bool> capability_prompt_f16_request;
@@ -1061,6 +1064,11 @@ inline std::uint32_t prompt_moe_components(const Options& options) noexcept {
         (options.prompt_moe_wmma && options.prompt_moe_wmma_bf16 ? strix::kFastPrefillMoeKQuantBF16 : 0U);
 }
 
+// prompt_moe_components plus the FP16 eight-head prefill attention bit.
+inline std::uint32_t capability_prompt_components(const Options& options) noexcept {
+    return prompt_moe_components(options) | (options.prompt_qsa_eight_heads ? strix::kFastPrefillQsaEightHeads : 0U);
+}
+
 // The resolved prefill/decode arithmetic pair. Without --prefill-numerical-profile the prefill
 // runs the decode profile, so every existing route keeps its single-profile behaviour.
 inline strix::NumericalProfilePair numerical_profile_pair(const Options& options) noexcept {
@@ -1068,7 +1076,7 @@ inline strix::NumericalProfilePair numerical_profile_pair(const Options& options
     return {prefill, options.numerical_profile,
         (strix::numerical_profile_fast_prefill(prefill) ? (options.prefill_fast_components.value_or(strix::kFastPrefillAll) |
             (options.prefill_moe_route_bf16 ? strix::kFastPrefillMoeRouteBF16 : 0U)) : 0U) |
-        prompt_moe_components(options) |
+        capability_prompt_components(options) |
         (options.capability_prompt_f16 & strix::kFastPrefillCapWmma)};
 }
 
@@ -4444,6 +4452,8 @@ inline Options parse_options(
         strix::envcfg::flag("STRIX_QWEN_PROMPT_MOE_WMMA", false, strix::EnvFlagMatch::exact);
     options.prompt_moe_bf16_code_request =
         strix::envcfg::flag("STRIX_PREFILL_MOE_BF16_CODE", false, strix::EnvFlagMatch::exact);
+    options.prompt_qsa_eight_heads_request =
+        strix::envcfg::flag("STRIX_PREFILL_QSA_EIGHT_HEADS", false, strix::EnvFlagMatch::exact);
     options.capability_prompt_f16_request =
         qwen_lever::parse_prompt_f16_switch(strix::envcfg::text("STRIX_QWEN_CAPABILITY_PROMPT_F16"));
     options.capability_prompt_q8_bf16_request =
@@ -4452,8 +4462,10 @@ inline Options parse_options(
         strix::envcfg::flag("STRIX_PREFILL_HC_DOWN_I8", false, strix::EnvFlagMatch::exact);
     options.capability_prompt_hc_inject_norm_request =
         strix::envcfg::flag("STRIX_PREFILL_HC_INJECT_NORM", false, strix::EnvFlagMatch::exact);
+    // STRIX_PREFILL_MOE_KQUANT_BF16 names the same compact BF16 slot dots (one lever, two spellings).
     options.prompt_moe_wmma_bf16_request =
-        strix::envcfg::flag("STRIX_QWEN_PROMPT_MOE_WMMA_BF16", false, strix::EnvFlagMatch::exact);
+        strix::envcfg::flag("STRIX_QWEN_PROMPT_MOE_WMMA_BF16", false, strix::EnvFlagMatch::exact) ||
+        strix::envcfg::flag("STRIX_PREFILL_MOE_KQUANT_BF16", false, strix::EnvFlagMatch::exact);
     // EXACT stays exact by construction: the explicit A8 set under --profile exact/quality is refused here, once.
     qwen_lever::check_switch_tier(options.lever_capability, lever_tier(options.product_profile.profile));
     return options;
@@ -4592,6 +4604,10 @@ inline OptimizationProfileResolution resolve_capability_profile(
             options.prompt_moe_bf16_code_request && !prefill_master_off && !h32, tier);   // BF16 codes: K-quant only
         options.prompt_moe_wmma_bf16 = options.prompt_moe_wmma && options.prompt_moe_wmma_bf16_request &&
             !prefill_master_off && !h32;
+        options.prompt_qsa_eight_heads = options.prompt_qsa_eight_heads_request && options.prompt_rows_admitted &&
+            (tier == qwen_lever::Tier::fast || tier == qwen_lever::Tier::turbo) && !prefill_master_off &&
+            options.attention_kv_storage == AttentionKvStorage::bf16 &&
+            qsa_shape::prefill_eight_heads(model.attention_heads, model.kv_heads, model.head_dim);
         result.prompt_capability_receipt = qwen_lever::prompt_receipt(true, prompt, options.prompt_grouped_moe);
         if (requested_wmma)
             result.prompt_capability_receipt += options.prompt_moe_wmma ?
@@ -4601,6 +4617,9 @@ inline OptimizationProfileResolution resolve_capability_profile(
             result.prompt_capability_receipt += (options.prompt_moe_components & strix::kFastPrefillMoeBf16Code)
                 ? " moe_operand=moe-kquant-bf16-code-v1" : " moe_operand=declined";
         // FP16 WMMA prompt arithmetic of dense and HC families is explicit on this route.
+        if (options.prompt_qsa_eight_heads_request)
+            result.prompt_capability_receipt += options.prompt_qsa_eight_heads ?
+                " qsa_eight_heads=fp16-v1-candidate" : " qsa_eight_heads=declined";
         options.capability_prompt_f16 = 0;
         options.capability_prompt_f16_receipt.clear();
         const bool q8_bf16 = !prefill_master_off && options.capability_prompt_q8_bf16_request &&

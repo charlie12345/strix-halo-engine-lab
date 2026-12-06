@@ -900,7 +900,9 @@ inline PromptRoute resolve_prompt_route(Options& candidate, const Environment& r
         // rides the same decode profile: its receipt names every family engaged or declined. Any admitted family selects
         // it, HC included (admitted only for a geometry the launcher compiles WMMA forms for; its receipt names the
         // launcher's run-time gate).
-        const bool f16 = (candidate.capability_prompt_f16 & kFastPrefillCapF16) != 0U;
+        // Each other admitted prompt candidate (capability_prompt_components) adds its own identity component too.
+        const bool f16 = (candidate.capability_prompt_f16 & kFastPrefillCapF16) != 0U ||
+            capability_prompt_components(candidate) != 0U;
         route.arithmetic_fallback = f16 ? std::string() : std::string("capability-exact-prompt");
         return route;
     }

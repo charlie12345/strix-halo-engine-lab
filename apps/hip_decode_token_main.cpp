@@ -2306,7 +2306,7 @@ static int run_decode_entry(
     catalog_config.prefetch_hc_projection_next_tile = options.prefetch_hc_projection_next_tile;
     catalog_config.numerical_profile = options.numerical_profile;
     // The capability prompt route's WMMA MoE rides the unsplit decode profile: its component reaches the window here.
-    catalog_config.fast_prefill_components |= strix::decode_cli::prompt_moe_components(options);
+    catalog_config.fast_prefill_components |= strix::decode_cli::capability_prompt_components(options);
     catalog_config.capability_prefill_f16 = options.capability_prompt_f16 & strix::kFastPrefillCapWmma;
     // The HC split-K numerical profiles, or the FAST capability lever (eager only: the split-K launcher is not graph safe).
     const bool hc_splitk_projection = hc_splitk_f32 || (options.hc_splitk_capability && !graph_mode);

@@ -1441,6 +1441,8 @@ struct HipKnownPrefixWindow::Impl {
         qsa_config.dense_f16_prefill=(config.fast_prefill_components & kFastPrefillDense) != 0U ||
             qsa_config.capability_prompt_f16;
         qsa_config.dense_g64_prefill=(config.fast_prefill_components & kFastPrefillDense8) != 0U;
+        qsa_config.qsa_prefill_eight_heads=(config.fast_prefill_components & kFastPrefillQsaEightHeads) != 0U &&
+            model.attention_kv_storage == AttentionKvStorage::bf16;
         qsa_config.qsa_fast_prefill=(config.fast_prefill_components & kFastPrefillQsa) != 0U;
         if(!prefill) {
             qsa_config.committed_pool=resources.qsa_committed_pool;
@@ -1530,7 +1532,8 @@ struct HipKnownPrefixWindow::Impl {
            moe_q4k_a8::kquant_f16_geometry_supported({routed_config.hidden_size,routed_config.intermediate_size,
                routed_config.expert_count,routed_config.top_k}))
             guard.run([&] { moe_q4k_a8::known_rows::reserve_kquant_prompt(prefill->logical_rows,routed_config.hidden_size,
-                routed_config.intermediate_size,routed_config.expert_count,routed_config.top_k); });
+                routed_config.intermediate_size,routed_config.expert_count,routed_config.top_k,
+                routed_config.prompt_kquant_wmma_bf16); });
 #endif
         routed_config.prefill_moe_route_prune=prefill_route_prune_active();
         routed_config.q4k_a8_stats=config.q4k_a8_stats;

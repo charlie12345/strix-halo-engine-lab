@@ -165,6 +165,14 @@ inline bool short_wmma_enabled() {
     return forced >= 0 ? forced == 1 : wide_pretile_enabled();
 }
 
+// SP3 format trait of the short program (TURBO, STRIX_HIP_MOE_SP3_SHORT=1): SP3 expert banks get their own N128 image
+// at load (core::microscaled_pretile::Sp3WideOperand) and decode on the short register-WMMA program with BF16
+// arithmetic. Off (default): SP3 experts keep their packed-rows route. NVFP4 / MXFP8 banks are untouched either way.
+inline bool sp3_short_enabled() {
+    static const bool on = envcfg::flag("STRIX_HIP_MOE_SP3_SHORT", false, EnvFlagMatch::exact);
+    return on;
+}
+
 // Schedule::pretile_m128 binds where the BF16 wide program binds pretile_m64 (STRIX_HIP_MOE_PRETILE_M128=0 disables).
 // Default ON (12-04: b8 prefill -5.8 %, C1/C32/C64 tie, ids equal). EXACT: each row keeps the pretile_m64 operand words and K16 chain. One startup receipt; down
 // programs on N % 256 outputs take the N256 panel (register_wmma::launch_wide_pretile).

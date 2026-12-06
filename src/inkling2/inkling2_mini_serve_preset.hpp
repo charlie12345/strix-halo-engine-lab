@@ -89,12 +89,15 @@ inline constexpr std::array<sp::Member, 23> kTurboWideMembers{{
 // tok/s, while the speculative round loses with SP4 attention (94.5 -> 81.1 tok/s), so only the plain set binds it.
 // The SP4 projections refill their weight ring after the stage's WMMAs, and the SP4 output projection carries its round,
 // post convolution, residual add and next readout (+ RMS) as one launch (both bit-equal to the separate schedule).
-inline constexpr std::array<sp::Member, 5> kTurboWidePlainMembers{{
+// sp3-short: SP3 experts (when STRIX_MOE_EXPERTS_SP3=1 selects them) decode on the short register-WMMA program with
+// their own N128 image; a no-op on NVFP4 experts.
+inline constexpr std::array<sp::Member, 6> kTurboWidePlainMembers{{
     {"w6-tiled-attention", "STRIX_INK_W6_TILED_ATTENTION", "0"},
     {"w6-register-b", "STRIX_INK_W6_REGISTER_B", "0"},
     {"sp4-attn-gate", "STRIX_INK_LOWBIT_HEAD", "sp4t-attn-gate"},
     {"sp4-refill-after", "STRIX_HIP_SP4_REFILL_AFTER", "1"},
     {"sp4-row-tail", "STRIX_HIP_SP4_ROW_TAIL", "1"},
+    {"sp3-short", "STRIX_HIP_MOE_SP3_SHORT", "1"},
 }};
 inline constexpr std::string_view kTurboWideLowBitHead = "sp4t";
 // The SP4 gate arm: when a preset binds it, the load checks its measured band and requires its pack (preset_gate).

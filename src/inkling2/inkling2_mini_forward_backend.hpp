@@ -686,6 +686,15 @@ public:
                 return {};
             return weights_.experts(layer, alternate);
         };
+        // SP3 format trait of the short program (STRIX_HIP_MOE_SP3_SHORT): SP3 banks get the SP3 N128 image instead.
+        const bool sp3_image = weights_.sp3_experts() && moe_core::grouped_microscaled::register_wmma::sp3_short_enabled();
+        const auto image_format = sp3_image ? weight::microscaled::MatrixFormat::sp3 : weight::microscaled::MatrixFormat::nvfp4;
+        const auto image_bank = [this, image_format](unsigned image) -> std::span<const MiniMoeExpert> {
+            const unsigned layer = image % kPhysicalLayers;
+            const bool alternate = image >= kPhysicalLayers;
+            if (weights_.expert_format(layer, alternate) != image_format) return {};
+            return weights_.experts(layer, alternate);
+        };
         const unsigned banks = kPhysicalLayers * (weights_.has_alternate_experts() ? 2U : 1U);
         if (!register_scales_ && mini_grouped::needs_register_scales(caps))
             register_scales_.emplace(banks, bank, stream_);
@@ -697,8 +706,9 @@ public:
             serve::HipGroupedMoeInputs in;
             in.explicit_pretile = serve::explicit_switch(envcfg::text(serve::kHipPretileSwitch.data()));
             in.pretile_bytes = moe_core::grouped_dispatch::SparsePretileBank::resident_bytes(
-                banks, bank, kExperts,
-                caps.uses_hip_fp16() || moe_core::grouped_microscaled::register_wmma::wide_pretile_planned());
+                banks, image_bank, kExperts,
+                sp3_image || caps.uses_hip_fp16() || moe_core::grouped_microscaled::register_wmma::wide_pretile_planned(),
+                image_format);
             in.reserve_bytes = kv_reserve_bytes;
             const auto memory = mini_gpu::memory_info();
             in.lazy_budget = lazy_budget;
@@ -723,8 +733,9 @@ public:
         }
         // Lazy: a refused image is never allocated. OFF: the eager incumbent's process-identity rule alone.
         if ((pretile_budgeted || !lazy_budget) && !sparse_pretile_ &&
-            mini_grouped::needs_sparse_pretile(caps, stable_weights()))
-            sparse_pretile_.emplace(banks, bank, matrices_.span(), kExperts, stream_, mini_grouped::uses_wide_pretile(caps));
+            (mini_grouped::needs_sparse_pretile(caps, stable_weights()) || (sp3_image && stable_weights())))
+            sparse_pretile_.emplace(banks, image_bank, matrices_.span(), kExperts, stream_,
+                                    sp3_image || mini_grouped::uses_wide_pretile(caps), image_format);
         caps = mini_grouped::bind_resident_fp16_pretile(caps, sparse_pretile_ ? &*sparse_pretile_ : nullptr,
                                                       banks, std::cerr);
         const auto capacity = mini_grouped::pretile_tile_capacity(max_rows_, kExpertsPerToken, kExperts,

@@ -3,6 +3,7 @@
 #include <array>
 #include <iostream>
 #include <map>
+#include <memory>
 #ifndef _WIN32
 #include <sys/wait.h>
 #include <unistd.h>
@@ -53,6 +54,36 @@ dc::Options parse(std::vector<std::string> args) {
 void product() {
     const Env empty;
     pr::Inputs inputs{{}, lookup(empty), false};
+    for (const auto tier : {pr::Name::standard, pr::Name::fast, pr::Name::turbo, pr::Name::quality}) {
+        for (const char* value : {"0", "1"}) {
+            const Env env{{"STRIX_QSA_DECODE_SPLIT_K", value}};
+            // Heap copies: GCC 15 -Wmaybe-uninitialized misreads the by-value copy of the large Options aggregate.
+            const auto cli_owner = std::make_unique<dc::Options>();
+            auto& cli = *cli_owner;
+            cli.product_profile = pr::resolve(tier, {{}, lookup(env), false});
+            const auto http_owner = std::make_unique<dc::Options>(cli);
+            auto& http = *http_owner;
+            http.http_serve = http.http_batch_explicit = true;
+            std::string cli_error, http_error;
+            dc::resolve_qsa_decode_split_k(cli, true, false, cli_error);
+            dc::resolve_qsa_decode_split_k(http, true, false, http_error);
+            const bool admits = value[0] == '1' && (tier == pr::Name::fast || tier == pr::Name::turbo);
+            check(cli.qsa_decode_split_k == admits && http.qsa_decode_split_k == admits && cli_error == http_error,
+                "QSA split-K tier and single-request CLI/HTTP parity");
+            check(cli_error.empty() == (admits || value[0] == '0'), "QSA split-K opt-in requires FAST/TURBO");
+            if (admits) {
+                http.mtp.enabled = true;
+                dc::resolve_qsa_decode_split_k(http, true, false, http_error);
+                check(!http.qsa_decode_split_k && !http_error.empty(), "QSA split-K refuses the speculative route");
+            }
+        }
+        const auto off_owner = std::make_unique<dc::Options>();
+        auto& off = *off_owner;
+        off.product_profile = pr::resolve(tier, inputs);
+        std::string error;
+        dc::resolve_qsa_decode_split_k(off, true, false, error);
+        check(!off.qsa_decode_split_k && error.empty(), "QSA split-K defaults to off");
+    }
     check(pr::parse("default") == pr::Name::standard && pr::parse("fast") == pr::Name::fast &&
         pr::parse("quality") == pr::Name::quality, "three profile names");
     refuses([] { (void)pr::parse("turbbo"); }, "exact (default), fast, quality or turbo");
@@ -134,7 +165,7 @@ void product() {
         check(exact_off ? lever.value[0] == lever.off && lever.value[2] == lever.off : lever.value[0].empty() && lever.value[2].empty(),
             "default and quality leave every lever alone except the FP16 WMMA prefill rows, which they switch off");
         check((exact_off ? lever.ready[1] && lever.value[1] == lever.builtin : !lever.ready[1]) && lever.runnable[1] == (lever.name == "qsa_budget" || lever.name == "moe_route_bf16" || lever.name == "gdn_fp16_chunk" ||
-                lever.name == "moe_route_prune" || lever.name == "decode_q6p" || lever.name == "moe_decode_dot2" || exact_off),
+                lever.name == "moe_route_prune" || lever.name == "decode_q6p" || lever.name == "moe_decode_dot2" || lever.name == "qsa_decode_split_k" || exact_off),
             "FAST table lists runnable prefill and decode candidates");
         check(!lever.provisional[0] && !lever.provisional[2] &&
             lever.provisional[1] == (lever.name == "qsa_budget" || lever.name == "moe_route_bf16" || lever.name == "gdn_fp16_chunk"),

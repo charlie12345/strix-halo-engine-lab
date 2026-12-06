@@ -184,6 +184,8 @@ inline constexpr std::array yarn_environment_rules{
     YarnEnvironmentRule{"STRIX_PLE_DIRECT_IO_STATS", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_MTP_DRAFT_Q4_ALL", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_MTP_DRAFT_WORTH", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_MTP_DEPTH_POLICY", YarnEnvironmentClass::nonrotary,
+        "adaptive|fixed:1|fixed:2|fixed:3|fixed:4|fixed:5|fixed:6|fixed:7|fixed:8"},
     YarnEnvironmentRule{"STRIX_MTP_CHAIN_SHADOW", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_MTP_DRAFT_POLL", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_MTP_DRAFT_TOP2", YarnEnvironmentClass::nonrotary, "0|1"},
@@ -257,6 +259,7 @@ inline constexpr std::array yarn_environment_rules{
     YarnEnvironmentRule{"STRIX_HCW_NORM16", YarnEnvironmentClass::refused, "", "changes HC norm arithmetic"},
     YarnEnvironmentRule{"STRIX_HCW_NORMFREE", YarnEnvironmentClass::refused, "", "HC norm route not qualified on YaRN"},
     YarnEnvironmentRule{"STRIX_QSA_FAST_TILE", YarnEnvironmentClass::refused, "", "QSA attend tiling not qualified on YaRN"},
+    YarnEnvironmentRule{"STRIX_QSA_DECODE_SPLIT_K", YarnEnvironmentClass::refused, "", "changes the decode attention split combine"},
     YarnEnvironmentRule{"STRIX_QSA_FAST_SPLITS", YarnEnvironmentClass::refused, "", "changes the QSA attend split combine"},
     YarnEnvironmentRule{"STRIX_QPF2K_GDN_PARTS", YarnEnvironmentClass::refused, "", "selects unqualified GDN parts"},
     YarnEnvironmentRule{"STRIX_QPF2K_QSA_TRACE", YarnEnvironmentClass::refused, "", "device trace not audited for YaRN"},
@@ -335,8 +338,12 @@ inline std::string yarn_environment_refusal(const Environment& environment, unsi
 }
 // Environment values that are classified per variable but only safe off the MTP route.
 inline std::string yarn_mtp_environment_refusal(const Options& o, const Environment& environment) {
-    if (o.mtp.enabled && env_is(environment, "STRIX_MTP_DEVICE_HANDOFF", "1"))
-        return "YaRN MTP with STRIX_MTP_DEVICE_HANDOFF=1 is not audited (the rotary reader ticket must outlive the deferred completion); set it to 0";
+    // A fixed depth policy turns the handoff on by default (spec::device_handoff_default).
+    const auto policy = environment.find("STRIX_MTP_DEPTH_POLICY");
+    const bool fixed_policy = policy != environment.end() && std::string_view(policy->second).starts_with("fixed:");
+    if (o.mtp.enabled && (env_is(environment, "STRIX_MTP_DEVICE_HANDOFF", "1") ||
+                          (fixed_policy && !env_is(environment, "STRIX_MTP_DEVICE_HANDOFF", "0"))))
+        return "YaRN MTP with STRIX_MTP_DEVICE_HANDOFF=1 (the default under STRIX_MTP_DEPTH_POLICY=fixed:N) is not audited (the rotary reader ticket must outlive the deferred completion); set it to 0";
     if (o.mtp.enabled && env_is(environment, "STRIX_MTP_CONTROLLER", "depth") &&
         product_profile_prefill_f16_off(o))
         return "YaRN MTP depth controller is a candidate for FAST and TURBO";

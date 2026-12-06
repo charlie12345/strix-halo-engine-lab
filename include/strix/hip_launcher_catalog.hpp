@@ -68,6 +68,7 @@ struct HipLauncherCatalogConfig {
     std::vector<std::uint32_t> shared_expert_prefetch_layers;
     std::shared_ptr<shared_expert_prefetch::RuntimeDispatchStats> shared_expert_prefetch_stats;
     HipGdnRecurrentLayout gdn_recurrent_layout = HipGdnRecurrentLayout::baseline;
+    bool qsa_decode_split_k = false;
     bool qsa_hierarchical_selection = false;
     std::uint32_t qsa_gqa_heads_per_block = 1;
     std::shared_ptr<QsaHierarchicalSelectionStats> qsa_selection_stats;

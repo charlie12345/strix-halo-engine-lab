@@ -2626,12 +2626,45 @@ struct HipPleKnownWindow::Impl {
     }
     bool project_rows(const PreparedPleLaunch& p, const std::uint16_t* gathered, std::uint32_t count, std::uint32_t first = 0U) const {
         const auto width = static_cast<std::uint32_t>(config.model.ple_embed_dim);
-        if (weight_kind(p.tensors.key.manifest->ggml_type) != WeightKind::q8_0 ||
-            weight_kind(p.tensors.value.manifest->ggml_type) != WeightKind::q8_0 || width % 32U) return false;
         const auto expanded = static_cast<std::uint32_t>(p.expanded), hidden = static_cast<std::uint32_t>(config.model.hidden_size);
         const auto in_stride = static_cast<std::uint32_t>(stride / sizeof(std::uint16_t));
         float* keys = projections + static_cast<std::uint64_t>(first) * expanded;
         float* values = projections + static_cast<std::uint64_t>(max_rows) * expanded + static_cast<std::uint64_t>(first) * hidden;
+        const auto key_kind = weight_kind(p.tensors.key.manifest->ggml_type), value_kind = weight_kind(p.tensors.value.manifest->ggml_type);
+        if (key_kind == value_kind && (key_kind == WeightKind::bf16 || key_kind == WeightKind::f16 || key_kind == WeightKind::f32)) {
+            // Dense key/value weights: the per-row projection's tree GEMV (rows_kernel<ProjectBf16ToFp32<Kind>>) over up
+            // to four rows per weight pass (gemv_tree::multi_rows_kernel; each row's leaves and tree unchanged).
+            const auto dense = [&]<WeightKind Kind>() {
+                for (std::uint32_t done = 0; done < count;) {
+                    const auto n = std::min<std::uint32_t>(4U, count - done);
+                    const auto* in = gathered + static_cast<std::uint64_t>(done) * in_stride;
+                    const auto pass = [&]<unsigned R>() {
+                        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(core::gemv_tree::multi_rows_kernel<ProjectBf16ToFp32<Kind>, R>),
+                            dim3(expanded), dim3(kThreads), 0, hip_execution_stream(), in, in_stride,
+                            reinterpret_cast<const void*>(p.tensors.key.runtime->address), width, expanded,
+                            keys + static_cast<std::uint64_t>(done) * expanded, expanded);
+                        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(core::gemv_tree::multi_rows_kernel<ProjectBf16ToFp32<Kind>, R>),
+                            dim3(hidden), dim3(kThreads), 0, hip_execution_stream(), in, in_stride,
+                            reinterpret_cast<const void*>(p.tensors.value.runtime->address), width, hidden,
+                            values + static_cast<std::uint64_t>(done) * hidden, hidden);
+                    };
+                    switch (n) {
+                    case 1: pass.template operator()<1U>(); break;
+                    case 2: pass.template operator()<2U>(); break;
+                    case 3: pass.template operator()<3U>(); break;
+                    default: pass.template operator()<4U>(); break;
+                    }
+                    done += n;
+                }
+            };
+            if (count == 0U || count > 8U) return false;
+            if (key_kind == WeightKind::bf16) dense.template operator()<WeightKind::bf16>();
+            else if (key_kind == WeightKind::f16) dense.template operator()<WeightKind::f16>();
+            else dense.template operator()<WeightKind::f32>();
+            check_hip(hipGetLastError(), "known-window PLE dense rows projection launch");
+            return true;
+        }
+        if (key_kind != WeightKind::q8_0 || value_kind != WeightKind::q8_0 || width % 32U) return false;
         const auto launch = [&](auto rows) {
             constexpr unsigned R = decltype(rows)::value;
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_wave8_q8_bf16_to_fp32_rows_kernel<R>), dim3((expanded + 7U) / 8U), dim3(256), 0,

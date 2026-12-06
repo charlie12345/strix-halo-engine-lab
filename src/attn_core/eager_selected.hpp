@@ -5,8 +5,8 @@
 // indices of the keys; scores / probabilities live at scores[head * maximum_selected + slot].
 //
 // Contract (bits depend on exactly this; host rule eager_selected_rule.hpp):
-//   score_slot   one block of Threads lanes per (head, slot): flat block x = head * D + slot with D = maximum_selected
-//                when control.padded() (graph-padded grid), else count. Lane f takes the single product
+//   score_slot   one block of Threads lanes per (head, slot): flat block x = head * D + slot, where D is
+//                the launch count (an upper bound for a graph replay). Lane f takes the single product
 //                query(head, f) * K(f) (+0 for f >= head_dim); the products meet in the LDS halving
 //                tree over Threads lanes (level h = Threads/2 .. 1, lane f < h: s[f] += s[f + h], one barrier per
 //                level); lane 0 calls fail() if checks() and the root is not finite, then stores root / sqrtf(head_dim).
@@ -23,9 +23,10 @@
 //     V value_reader(const Geometry&, std::uint32_t kv_width, std::uint32_t kv_head, std::uint32_t f) const;
 //                                                                       V(token) -> float (value feature f)
 //     float gate(const Geometry&, std::uint32_t head, std::uint32_t f) const;           (GatedRoundedOutput only)
-//   Control: the eager_softmax.hpp Control (count, checks, fail, round) plus bool padded() const.
+//   Control: the eager_softmax.hpp Control (count, checks, fail, round).
 // LDS: the caller owns `scratch` (Threads floats), so each kernel keeps its LDS layout.
 // Home: shared (attn_core): no model names, no layout constants; Threads is a template parameter.
+#include "attn_core/eager_selected_split_plan.hpp"
 #include "strix/attn/decode_kv.hpp"
 
 #include <cstdint>
@@ -46,10 +47,11 @@ __device__ __forceinline__ void score_slot(float* scratch, const std::uint32_t* 
                                            std::uint32_t maximum_selected, const Geometry& g, float* scores,
                                            const Ops& ops, const Control& control) {
     static_assert(Threads >= 1U && (Threads & (Threads - 1U)) == 0U, "eager_selected: Threads must be a power of two");
+    const auto launch_count = selected_count;
     if (!control.count(selected_count)) return;
     const auto flat = static_cast<std::uint32_t>(blockIdx.x);
-    const auto head = flat / (control.padded() ? maximum_selected : selected_count);
-    const auto selected_slot = flat % (control.padded() ? maximum_selected : selected_count);
+    const auto head = flat / launch_count;
+    const auto selected_slot = flat % launch_count;
     if (head >= g.attention_heads || selected_slot >= selected_count) {
         return;
     }
@@ -145,5 +147,136 @@ struct GatedRoundedOutput {
         if (control.checks() && !isfinite(control.round(attn * gate))) control.fail();
     }
 };
+
+// Score policy for wave32: lane-local 128/64/32 levels, then the 16..1 levels in the wave.
+// Both score publication and split-K use this tree, with four adjacent slots per wave in split-K.
+template <unsigned Slots, class Ops, class Publish>
+__device__ __forceinline__ void wave_scores(const std::uint32_t* selected, unsigned first, unsigned end,
+    const Geometry& g, unsigned head, const Ops& ops, const float (&query)[8], const Publish& publish) {
+#pragma clang fp contract(off)
+    const auto lane = threadIdx.x % SplitK::lanes;
+    const auto kv_head = head / (g.attention_heads / g.kv_heads);
+    float products[Slots][8];
+#pragma unroll
+    for (unsigned i = 0; i < Slots; ++i) {
+        const auto token = selected[first + i < end ? first + i : first];
+        const auto key_at = ops.key_reader(g, g.kv_width(), token, kv_head);
+#pragma unroll
+        for (unsigned j = 0; j < 8U; ++j) {
+            const auto feature = lane + SplitK::lanes * j;
+            products[i][j] = feature < g.head_dim ? query[j] * key_at(feature) : 0.0F;
+        }
+    }
+#pragma unroll
+    for (unsigned i = 0; i < Slots; ++i) {
+#pragma unroll
+        for (unsigned j = 0; j < 4U; ++j) products[i][j] += products[i][j + 4U];
+        products[i][0] += products[i][2];
+        products[i][1] += products[i][3];
+        float score = products[i][0] + products[i][1];
+#pragma unroll
+        for (unsigned stride = 16U; stride != 0U; stride >>= 1U)
+            score += __shfl_down(score, stride, 32);
+        if (lane == 0U && first + i < end)
+            publish(i, score / sqrtf(static_cast<float>(g.head_dim)));
+    }
+}
+
+template <class Ops>
+__device__ __forceinline__ void wave_query(const Geometry& g, unsigned head, const Ops& ops, float (&query)[8]) {
+    const auto lane = threadIdx.x % SplitK::lanes;
+#pragma unroll
+    for (unsigned j = 0; j < 8U; ++j) {
+        const auto feature = lane + SplitK::lanes * j;
+        query[j] = feature < g.head_dim ? ops.query(g, head, feature) : 0.0F;
+    }
+}
+
+template <class Ops>
+__device__ __forceinline__ void split_partial(const std::uint32_t* selected, unsigned count, const Geometry& g,
+    const Ops& ops, float* partials, float* statistics) {
+    const unsigned head = blockIdx.x, split = blockIdx.y, splits = gridDim.y;
+    const unsigned feature = threadIdx.x, wave = feature / SplitK::lanes, lane = feature % SplitK::lanes;
+    const unsigned begin = SplitK::boundary(count, splits, split);
+    const unsigned end = SplitK::boundary(count, splits, split + 1U);
+    const auto kv_head = head / (g.attention_heads / g.kv_heads);
+    const auto value_at = ops.value_reader(g, g.kv_width(), kv_head, feature);
+    float query[8];
+    wave_query(g, head, ops, query);
+
+    __shared__ float weights[SplitK::tile];
+    __shared__ float carry;
+    float maximum = -INFINITY, denominator = 0.0F, numerator = 0.0F;
+    for (unsigned start = begin; start < end;) {
+        const auto live = min(SplitK::tile, end - start);
+        const auto wave_slot = wave * SplitK::slots_per_wave;
+        if (wave_slot < live)
+            wave_scores<SplitK::slots_per_wave>(selected, start + wave_slot, start + live, g, head, ops, query,
+                [&](unsigned i, float score) { weights[wave_slot + i] = score; });
+        __syncthreads();
+
+        if (wave == 0U) {
+            const float score = lane < live ? weights[lane] : -INFINITY;
+            float next_max = score;
+#pragma unroll
+            for (int d = 16; d != 0; d >>= 1) next_max = fmaxf(next_max, __shfl_xor(next_max, d, 32));
+            next_max = fmaxf(maximum, next_max);
+            const float scale = split_rescale(denominator, maximum, next_max);
+            const float weight = lane < live ? split_weight(score, next_max) : 0.0F;
+            weights[lane] = weight;
+            float sum = weight;
+#pragma unroll
+            for (int d = 16; d != 0; d >>= 1) sum += __shfl_xor(sum, d, 32);
+            // Use one lane's total for the online state and the final record.
+            denominator = split_add(scale, denominator, __shfl(sum, 0, 32));
+            maximum = next_max;
+            if (lane == 0U) carry = scale;
+        }
+        __syncthreads();
+
+        if (feature < g.head_dim) {
+            numerator *= carry;
+            for (unsigned i = 0; i < live; ++i)
+                numerator = split_add(weights[i], value_at(selected[start + i]), numerator);
+        }
+        __syncthreads();
+        start += live;
+    }
+
+    const auto row = static_cast<std::uint64_t>(head) * g.head_dim;
+    if (feature == 0U) {
+        statistics[row + 2U * split] = maximum;
+        statistics[row + 2U * split + 1U] = denominator;
+    }
+    if (feature < g.head_dim)
+        partials[(static_cast<std::uint64_t>(head) * splits + split) * g.head_dim + feature] = numerator;
+}
+
+template <class Epilogue, class Control>
+__device__ __forceinline__ void split_merge(unsigned splits, const Geometry& g, const float* partials,
+    const float* statistics, const Epilogue& epilogue, const Control& control) {
+    const unsigned head = blockIdx.x, lane = threadIdx.x;
+    const auto row = static_cast<std::uint64_t>(head) * g.head_dim;
+    const float local_max = lane < splits ? statistics[row + 2U * lane] : -INFINITY;
+    const float local_sum = lane < splits ? statistics[row + 2U * lane + 1U] : 0.0F;
+    float maximum = local_max;
+#pragma unroll
+    for (int d = 16; d != 0; d >>= 1) maximum = fmaxf(maximum, __shfl_xor(maximum, d, 32));
+    const float weight = lane < splits ? split_weight(local_max, maximum) : 0.0F;
+    float denominator = weight * local_sum;
+#pragma unroll
+    for (int d = 16; d != 0; d >>= 1) denominator += __shfl_xor(denominator, d, 32);
+    denominator = __shfl(denominator, 0, 32);
+
+    // FP32 statistics occupy the beginning of each output head until all lanes have read them.
+    __syncthreads();
+    for (unsigned feature = lane; feature < g.head_dim; feature += SplitK::lanes) {
+        float numerator = 0.0F;
+        const auto* part = partials + static_cast<std::uint64_t>(head) * splits * g.head_dim + feature;
+        for (unsigned split = 0; split < splits; ++split)
+            numerator = split_add(__shfl(weight, static_cast<int>(split), 32), part[split * g.head_dim], numerator);
+        epilogue.store(g, head, feature, numerator / denominator, control);
+    }
+}
 
 }  // namespace strix::attn_core::eager_selected

@@ -11,9 +11,12 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -522,6 +525,75 @@ void test_chain_startup_calibration() {
         return std::pair{curve, trace};
     };
     check(replay(lane_config) == replay(other_cold), "cold outliers preserve the table and request trace");
+}
+
+// The cost-table directory of the test process ("" clears it).
+void set_cost_table_dir(const char* value) {
+#ifdef _WIN32
+    _putenv_s("STRIX_COST_TABLE_DIR", value);
+#else
+    if (*value) setenv("STRIX_COST_TABLE_DIR", value, 1);
+    else unsetenv("STRIX_COST_TABLE_DIR");
+#endif
+}
+
+// A stall during the startup verify stage (widths 7 and 8 far above width 6, width 7 above width 8) contradicts the
+// verify curve: the stage is measured again and each width keeps its cheaper median. Only a curve that no longer
+// contradicts itself goes to the cost-table cache, which every later start with the same key reuses.
+void test_chain_startup_verify_stall() {
+    constexpr std::array verify{26.3, 37.3, 45.7, 54.0, 62.9, 69.5, 77.4, 109.2};
+    const auto directory = std::filesystem::temp_directory_path() / ("strix-verify-stall-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    set_cost_table_dir(directory.string().c_str());
+    strix::device::Visible device;
+    device.pci = "0000:c5:00.0";
+    device.arch = "host";
+    const auto run = [&](std::string_view model, unsigned stalled_visits) {
+        double clock = 0.0;
+        HookBackend backend(1U, 8U);
+        backend.verify_clock = &clock;
+        backend.verify_prices = verify;
+        std::array<unsigned, 8> visits{};
+        backend.verify_price_sample = [&](std::size_t rows, double price) {
+            if (rows < 7U || ++visits[rows - 1U] > stalled_visits) return price;
+            return rows == 7U ? 290.0 : 178.0;
+        };
+        CalibratedChain synthetic({}, &clock, 9.2, 0U);
+        backend.chain_arms = {{&synthetic, "model"}, {nullptr, "lookup"}};
+        CohortConfig config;
+        config.lane_speculation.enabled = true;
+        config.lane_speculation.arm_selector.clock_ms = [&] { return clock; };
+        config.lane_speculation.startup_depth_calibration =
+            lane_depth_calibration(65536U, "stall-fixture", device, {}, model);
+        calibrate_lane_depth(backend, config.lane_speculation, 8U, 64U);
+        return config.lane_speculation.startup_depth_costs;
+    };
+    // The verify price of one width in the stored cost table (0 when no table holds it).
+    const auto stored_verify = [&](std::size_t rows) {
+        if (!std::filesystem::exists(directory)) return 0.0;
+        const auto key = "entry v." + std::to_string(rows) + " ";
+        for (const auto& file : std::filesystem::recursive_directory_iterator(directory)) {
+            if (!file.is_regular_file() || file.path().extension() == ".lock") continue;
+            std::ifstream in(file.path());
+            for (std::string line; std::getline(in, line);)
+                if (line.starts_with(key)) return std::stod(line.substr(key.size()));
+        }
+        return 0.0;
+    };
+
+    // The stall covers every visit of the first stage only: the second stage restores widths 7 and 8.
+    const auto recovered = run("stall-once", 5U);
+    check(recovered != nullptr && stored_verify(6U) == 70.0 && stored_verify(7U) == 78.0 && stored_verify(8U) == 110.0,
+          "a stalled verify stage is measured again, keeps the cheaper medians and is stored");
+    std::filesystem::remove_all(directory);
+
+    // A stall that outlasts both stages leaves the contradiction: this process prices with it, the cache never sees it.
+    const auto stalled = run("stall-always", 1000U);
+    check(stalled != nullptr, "a persistent contradiction is still this process's measured curve");
+    check(stored_verify(1U) == 0.0 && stored_verify(8U) == 0.0,
+          "a contradicting verify curve is not stored in the cost-table cache");
+    std::filesystem::remove_all(directory);
+    set_cost_table_dir("");
 }
 
 void test_chain_cold_start_and_request_evidence() {
@@ -1302,6 +1374,7 @@ void test_selection_refusal() {
 
 int main() {
     test_chain_startup_calibration();
+    test_chain_startup_verify_stall();
     test_chain_cold_start_and_request_evidence();
     test_chain_plain_floor_serving();
     test_chain_plain_floor_recheck_serving();

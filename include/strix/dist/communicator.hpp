@@ -5,8 +5,7 @@
 #include "strix/dist/host_wait.hpp"
 #include "strix/dist/transport.hpp"
 
-// Two-rank communicator for the distributed runtime: whole-message transports between two ranks and a
-// device-buffer exchange on top of them.
+// One communicator per link in a distributed group: whole-message transport and device-buffer exchange.
 //
 // Wire format: a message is its payload followed by a 128-byte trailer, so the trailer is the last
 // thing to arrive; its sequence number tells a receiver (or, later, a device poll on the receive window)
@@ -107,6 +106,8 @@ void arm_usb4_integrity_fault(Transport& transport, Usb4IntegrityFault fault);
 //      re-measure them with every cable at once (STRIX_DIST_USB4_CALIBRATE=joint, two rounds) and set the
 //      streams per message size (STRIX_DIST_USB4_STREAMS=UP_TO:N,...); the plan carries all of it to rank 1.
 // The detected topology is returned in `topology` (and its receipt() is the log line).
+inline constexpr std::uint32_t unspecified_peer = ~std::uint32_t{0};
+
 struct Usb4AutoOptions {
     std::uint32_t rank = 0;
     std::string layout;                          // empty: $STRIX_DIST_USB4_LAYOUT or /run/usb4stream-layout.json
@@ -123,6 +124,11 @@ struct Usb4AutoOptions {
     std::chrono::milliseconds io_timeout{120000};
     // Exact set agreed by both ranks in the existing startup handshake.
     std::uint16_t transport_capabilities = all_transport_capabilities;
+    // Global peer for this link. Keep the candidate streams scoped to the link through layout/exclude.
+    // Omitting the peer keeps the original pair handshake.
+    std::uint32_t peer = unspecified_peer;
+    [[nodiscard]] std::uint32_t peer_rank() const noexcept { return peer == unspecified_peer ? 1U - rank : peer; }
+    [[nodiscard]] std::uint32_t link_rank() const noexcept { return rank < peer_rank() ? 0U : 1U; }
 };
 struct Usb4StreamPair {
     std::string key;           // layout key of the local stream
@@ -174,6 +180,16 @@ struct Group {
     std::uint64_t epoch = 0;
     std::uint64_t plan = 0;
     std::uint16_t transport_capabilities = all_transport_capabilities;
+    // Global rank at the other end of this communicator. Legacy two-rank callers infer the peer.
+    std::uint32_t peer = unspecified_peer;
+    [[nodiscard]] std::uint32_t peer_rank() const noexcept {
+        return peer == unspecified_peer && world == 2U && rank < world ? 1U - rank : peer;
+    }
+    [[nodiscard]] bool valid_link() const noexcept {
+        return rank < world && peer_rank() < world && peer_rank() != rank;
+    }
+    // Link protocols (calibration authority and failure notices) still have just two endpoints.
+    [[nodiscard]] std::uint32_t link_rank() const noexcept { return rank < peer_rank() ? 0U : 1U; }
 };
 struct Tag {
     std::uint32_t kind = 0;

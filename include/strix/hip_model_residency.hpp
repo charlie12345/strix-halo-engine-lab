@@ -139,11 +139,16 @@ public:
 
     // Setup-only, after host admission and before any capture/consumer.
     void prepare_qwen_moe_direct_b(const MappedModelFile&, const ModelManifest&);
-    // Setup-only, same point: the integer W4A4 g64 images of the routed experts of every layer of the plan
-    // (strix/moe_w4a4_images.hpp: the model's a4_policy recipe, the arm, an optional explicit activation variant),
-    // bound as binding().moe_w4a4.
+    // Setup-only, same point: the integer W4A4 images of the routed experts of every layer of the plan
+    // (strix/moe_w4a4_images.hpp: the model's a4_policy recipe, the arm, an optional explicit form), bound as
+    // binding().moe_w4a4. smooth_prefix: the calibration moments of the smoothing folds (PREFIX.L<layer>.moments), read
+    // when the recipe folds one (arm p3 or a calibrated policy).
     void prepare_moe_w4a4(const MappedModelFile&, const ModelManifest&, moe_core::expert_gemm::W4a4Arm arm,
-                          bool activation_given, moe_core::expert_gemm::W4a4Activation activation);
+                          bool activation_given, moe_core::expert_gemm::W4a4Activation activation,
+                          const std::string& smooth_prefix = {});
+    // Setup-only: opens the calibration tap at `dir` (STRIX_IU4_TAP_DIR) and names the routed-expert tensors of every
+    // layer of a class geometry; returns the layers named. Empty dir: nothing.
+    std::uint32_t prepare_moe_tap(const ModelManifest&, const std::string& dir);
 
     [[nodiscard]] HipModelResidencyMode
     mode() const noexcept {

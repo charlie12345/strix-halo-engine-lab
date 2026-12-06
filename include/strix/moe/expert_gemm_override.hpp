@@ -19,28 +19,37 @@ inline constexpr std::string_view kOverrideEnv = "STRIX_MOE_EXPERT_GEMM";
     return value;
 }
 
-// Activation variant of the integer W4A4 body (Body::grouped_iu4a4): h128 = each 128-input block of the activation rows
-// is rotated by the engine's Hadamard transform (core/hadamard.hpp; "h32" is accepted as the same word, the transform's
-// wave-32 name) before the per-row K64 group quantiser, and the weight image is stored rotated along K, so the product
-// is preserved while outliers spread over the block; plain = the same quantiser on the unrotated values with the
-// unrotated image. STRIX_MOE_W4A4_ACT = policy (default: the model's [moe.a4_policy] rotation) | h128 | h32 | plain.
-// The variant is fixed at load (it selects the image).
-enum class W4a4Activation : std::uint8_t { h128, plain };
+// Form of the integer W4A4 body (Body::grouped_iu4a4), fixed at load because it selects the weight image:
+//   rot    the rotated class of core/iu4a4_rot.hpp (grouped-iu4a4-rot): each 128-input block of the activation rows and of
+//          the weight rows is rotated by the Hadamard transform; activations carry one integer relative scale per 32
+//          inputs (one integer multiply-add per output and group, one convert + FMA per 128 inputs), weights one FP32
+//          step per 128 inputs. This is what a policy of rotation 128 / group 32 selects ("g32" is the same word);
+//   h128   the same rotation with FP32 scales per 64 inputs on both operands (the tiled core chain; "h32" is accepted
+//          as the same word, the transform's wave-32 name);
+//   plain  the 64-input form on the unrotated values and the unrotated image.
+// STRIX_MOE_W4A4_ACT = policy (default: the model's [moe.a4_policy] rotation and group) | rot | g32 | h128 | h32 | plain.
+enum class W4a4Activation : std::uint8_t { h128, plain, rot };
 inline constexpr std::string_view kW4a4ActivationEnv = "STRIX_MOE_W4A4_ACT";
 // given = false: no explicit variant (empty or "policy"), the model's policy decides.
 [[nodiscard]] constexpr W4a4Activation parse_w4a4_activation(std::string_view value, bool& ok, bool& given) noexcept {
-    given = value == "h128" || value == "h32" || value == "plain";
+    given = value == "h128" || value == "h32" || value == "plain" || value == "rot" || value == "g32";
     ok = given || value.empty() || value == "policy";
-    return value == "plain" ? W4a4Activation::plain : W4a4Activation::h128;
+    return value == "plain" ? W4a4Activation::plain : value == "rot" || value == "g32" ? W4a4Activation::rot : W4a4Activation::h128;
 }
 // Arm of the W4A4 quality plan (STRIX_MOE_W4A4_ARM): p1 (default) = gate / up and down at A4 on every layer the model's
-// policy leaves at A4; p2 = gate / up at A4, the down on the incumbent kernel of the layer (its FP16 / A8 class) on
-// every layer. A layer whose gate / up the policy keeps at A8 runs its incumbent kernels in both arms.
-enum class W4a4Arm : std::uint8_t { p1, p2 };
+// policy leaves at A4; p3 = p1 with the calibrated down smoothing folded into the up rows and the down columns at load
+// (lowprec::a4::fold_down_smoothing; needs STRIX_MOE_W4A4_SMOOTH); p2 = gate / up at A4, the down on the incumbent
+// kernel of the layer (its FP16 / A8 class) on every layer. A layer whose gate / up the policy keeps at A8 runs its
+// incumbent kernels in every arm.
+enum class W4a4Arm : std::uint8_t { p1, p2, p3 };
 inline constexpr std::string_view kW4a4ArmEnv = "STRIX_MOE_W4A4_ARM";
 [[nodiscard]] constexpr W4a4Arm parse_w4a4_arm(std::string_view value, bool& ok) noexcept {
-    ok = value.empty() || value == "p1" || value == "p2";
-    return value == "p2" ? W4a4Arm::p2 : W4a4Arm::p1;
+    ok = value.empty() || value == "p1" || value == "p2" || value == "p3";
+    return value == "p2" ? W4a4Arm::p2 : value == "p3" ? W4a4Arm::p3 : W4a4Arm::p1;
 }
+// STRIX_MOE_W4A4_SMOOTH = PREFIX: the calibration moments of the smoothing folds, one file PREFIX.L<layer>.moments per
+// layer (strix-calib-moments-from-rows --layout diagonal over STRIX_IU4_TAP_DIR rows). Read at load by arm p3 and by a
+// policy that asks for calibrated smoothing; a layer without a file keeps its unsmoothed image (named on the load line).
+inline constexpr std::string_view kW4a4SmoothEnv = "STRIX_MOE_W4A4_SMOOTH";
 
 }  // namespace strix::moe_core::expert_gemm

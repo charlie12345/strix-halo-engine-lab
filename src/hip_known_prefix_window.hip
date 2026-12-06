@@ -1491,13 +1491,20 @@ struct HipKnownPrefixWindow::Impl {
            moe_q4k_a8::kquant_f16_geometry_supported({routed_config.hidden_size,routed_config.intermediate_size,
                routed_config.expert_count,routed_config.top_k}))
             guard.run([&] { moe_q4k_a8::known_rows::reserve_kquant_prompt(prefill->logical_rows,routed_config.hidden_size,
-                routed_config.intermediate_size,routed_config.expert_count,routed_config.top_k); });
+                routed_config.intermediate_size,routed_config.expert_count,routed_config.top_k,
+                // The full integer W4A4 pass carries larger chunks (kquant_prompt_chunk).
+                moe_q4k_a8::known_rows::kquant_prompt_chunk((config.fast_prefill_components & kFastPrefillMoeW4a4Variant) != 0U &&
+                    (config.fast_prefill_components & kFastPrefillMoeW4a4P2) == 0U)); });
         // The integer W4A4 body of that step (shared expert GEMM table): its workspace for one chunk of prompt rows.
-        routed_config.prompt_moe_w4a4=routed_config.prompt_kquant_wmma&&(config.fast_prefill_components & kFastPrefillMoeW4a4Variant) != 0U;
+        // The same body rides the fast-prefill MoE (prefill_f16wmma), whose calls carry up to the whole block of rows.
+        routed_config.prompt_moe_w4a4=(routed_config.prompt_kquant_wmma||routed_config.prefill_f16wmma)&&
+            (config.fast_prefill_components & kFastPrefillMoeW4a4Variant) != 0U;
         if(strix::q4k_a8_runtime_enabled() && routed_config.prompt_moe_w4a4 && prefill && prefill->logical_rows>=16U &&
            moe_core::grouped_iu4_g64::supported(routed_config.hidden_size,routed_config.intermediate_size))
             guard.run([&] { moe_q4k_a8::known_rows::reserve_prefill_w4a4(
-                std::min(moe_q4k_a8::known_rows::kquant_prompt_chunk_rows+16U,(prefill->logical_rows+7U)/8U*8U),
+                routed_config.prefill_f16wmma ? (prefill->logical_rows+7U)/8U*8U :
+                std::min(moe_q4k_a8::known_rows::kquant_prompt_chunk((config.fast_prefill_components & kFastPrefillMoeW4a4P2) == 0U)+16U,
+                    (prefill->logical_rows+7U)/8U*8U),
                 routed_config.hidden_size,routed_config.intermediate_size,routed_config.expert_count,routed_config.top_k); });
 #endif
         routed_config.prefill_moe_route_prune=prefill_route_prune_active();

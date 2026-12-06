@@ -2247,6 +2247,16 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
     o.prefill_moe_direct_b=direct.effective;
     o.prefill_moe_direct_b_reason=direct.reason;
     o.prefill_moe_direct_b_bytes=direct.effective?direct.bytes:0;
+    // The integer W4A4 expert body on the fast-prefill MoE of the qualified route (the capability route resolved its own
+    // in resolve_capability_profile): same switch, same plan, same loader.
+    if(o.prompt_moe_w4a4_request&&!o.prompt_capability) {
+        const auto pair=numerical_profile_pair(o);
+        const bool fast_moe=numerical_profile_fast_prefill(pair.prefill)&&(pair.fast_components&kFastPrefillMoe)!=0U&&
+            o.known_prefix_window&&o.known_prefix_full_rows&&!o.prefill_moe_route_bf16&&capabilities.fp16_operands;
+        const auto receipt=resolve_prompt_moe_w4a4(o,manifest,fast_moe,"no-fast-prefill-moe");
+        static const bool noted=[&]{std::cerr<<"fast-prefill MoE:"<<receipt<<"\n";return true;}();
+        (void)noted;
+    }
     {   // all-on record (one process-once site per lever)
         static const bool noted = [&] {
             strix::profile::all_on::engaged("STRIX_QPF2K_MOE_DIRECT_B", direct.effective, direct.reason, std::cerr);
@@ -2658,6 +2668,7 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
         << "\",\"prefill_profile\":\"" << numerical_profile_name(numerical_profile_pair(o).prefill) << "\",\"numerical_profile_pair_identity\":" << numerical_profile_pair_identity(numerical_profile_pair(o))
         << (o.prefill_moe_direct_b_requested ? ",\"prefill_moe_direct_b\":"+moe_direct_b_json(true,o.prefill_moe_direct_b,
             o.prefill_moe_direct_b_reason,o.prefill_moe_direct_b_bytes) : std::string{})
+        << (o.prompt_moe_w4a4_request ? ",\"prompt_moe_w4a4\":"+serve::Json(o.prompt_moe_w4a4_receipt).dump() : std::string{})
         << (o.moe_decode_dot2 ? ",\"moe_decode_dot2\":true" : "")
         << ",\"prefill_moe_route_bf16\":" << (o.prefill_moe_route_bf16 ? "true" : "false")
         << ",\"prefill_storage_identity\":" << ((numerical_profile_pair(o).fast_components & kFastPrefillMoe) ?

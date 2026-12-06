@@ -3,6 +3,7 @@
 // an exact integer / double product), plus the product-preservation and outlier properties of the h32 variant, the
 // image layout, the manifest admission and the numerical identity of the two variants.
 #include "moe_core/expert_gemm_select.hpp"
+#include "moe_core/grouped_iu4a4_csr.hpp"
 #include "moe_core/grouped_iu4_g64.hpp"
 #include "strix/decode_numerical_profile.hpp"
 #include "strix/moe_w4a4_images.hpp"
@@ -263,7 +264,7 @@ void test_class_tables() {
         check(g::select(weights, rdna35, 2048U, g::Tier::fast, g::Override::incumbent) == g::Body::incumbent, "override incumbent");
         check(g::select(weights, sm120, 2048U, g::Tier::fast, g::Override::w4a4) == g::Body::incumbent, "no row off RDNA");
     }
-    check(g::name(g::Body::grouped_iu4a4) == "grouped-iu4a4-g64-v1", "body name");
+    check(g::name(g::Body::grouped_iu4a4) == "grouped-iu4a4", "body name");
     check(i4::identity(Activation::h128) != i4::identity(Activation::plain), "one identity per variant");
     bool ok = false;
     bool given = true;
@@ -273,9 +274,12 @@ void test_class_tables() {
     check(g::parse_w4a4_activation("h32", ok, given) == Activation::h128 && ok && given, "h32 names the h128 variant");
     (void)g::parse_w4a4_activation("h64", ok, given);
     check(!ok, "unknown variant refused");
-    check(g::parse_w4a4_arm("", ok) == i4::Arm::p1 && ok && g::parse_w4a4_arm("p2", ok) == i4::Arm::p2 && ok, "arms");
-    (void)g::parse_w4a4_arm("p3", ok);
-    check(!ok, "arm p3 (calibrated smoothing) is not offered");
+    check(g::parse_w4a4_activation("rot", ok, given) == Activation::rot && ok && given &&
+              g::parse_w4a4_activation("g32", ok, given) == Activation::rot && ok && given, "rot / g32 name the rotated g32 form");
+    check(g::parse_w4a4_arm("", ok) == i4::Arm::p1 && ok && g::parse_w4a4_arm("p2", ok) == i4::Arm::p2 && ok &&
+              g::parse_w4a4_arm("p3", ok) == i4::Arm::p3 && ok, "arms");
+    (void)g::parse_w4a4_arm("p4", ok);
+    check(!ok, "unknown arm refused");
 }
 
 // The body consumes the model's W4A4 policy (strix/lowprec/a4_policy.hpp).
@@ -283,10 +287,25 @@ void test_policy() {
     namespace a4 = strix::lowprec::a4;
     constexpr auto qwen4 = strix::moe_w4a4::policy(2048U, 512U);
     const auto r = i4::recipe(qwen4, false, Activation::plain);
-    check(r.ok && r.activation == Activation::h128 && r.weight == a4::WeightRule::mse_clip && r.group_differs,
-          "qwen4 policy: h128, mse_clip; its g32 is reported as not honoured");
-    check(std::string_view(a4::identity(i4::effective(r)).data()) == "h128.g64.mse.s0", "effective recipe word");
+    check(r.ok && r.activation == Activation::rot && r.weight == a4::WeightRule::mse_clip && !r.group_differs && !r.smooth_down,
+          "qwen4 policy (h128, g32, mse_clip): the rot form, group honoured");
+    check(std::string_view(a4::identity(i4::effective(r)).data()) == "h128.g32.mse.s0", "effective recipe word");
+    check(i4::identity(r.activation, r.weight) == "grouped-iu4a4-rot-v2" && i4::identity(Activation::rot) == "grouped-iu4a4-rot-v1",
+          "rot identities follow the weight rule");
+    const auto g64 = i4::recipe(qwen4, true, Activation::h128);
+    check(g64.ok && g64.group_differs && std::string_view(a4::identity(i4::effective(g64)).data()) == "h128.g64.mse.s0",
+          "explicit h128: the 64-input chain form, the policy group reported as not honoured");
     check(i4::recipe(qwen4, true, Activation::plain).activation == Activation::plain, "explicit variant replaces the rotation");
+    a4::Policy wide = qwen4;
+    wide.gate_up.group = wide.down.group = 64U;
+    check(i4::recipe(wide, false, Activation::plain).activation == Activation::h128, "a policy group of 64 selects the chain form");
+    // Arms and smoothing: p3 folds the down smoothing on any form, p2 never does; gate/up smoothing needs the rot form.
+    const auto p3 = i4::recipe(qwen4, false, Activation::plain, i4::Arm::p3);
+    check(p3.ok && p3.smooth_down && !p3.smooth_gate_up &&
+              std::string_view(a4::identity(i4::effective(p3, a4::Projection::down)).data()) == "h128.g32.mse.s1" &&
+              std::string_view(a4::identity(i4::effective(p3, a4::Projection::gate_up)).data()) == "h128.g32.mse.s0",
+          "arm p3: calibrated down smoothing in the down recipe word only");
+    check(i4::layer_mode(qwen4, 7U, i4::Arm::p3) == i4::LayerMode::full, "arm p3 runs both projections at A4");
     // qwen4: a8_layers = 0:all and 39:all.
     check(i4::layer_mode(qwen4, 0U, i4::Arm::p1) == i4::LayerMode::none && i4::layer_mode(qwen4, 39U, i4::Arm::p2) == i4::LayerMode::none,
           "a8 layers keep their incumbent kernels");
@@ -299,22 +318,85 @@ void test_policy() {
           "a down-only A8 layer runs gate/up at A4");
     a4::Policy smooth = qwen4;
     smooth.down.smooth = a4::Smooth::calibrated;
-    check(!i4::recipe(smooth, false, Activation::h128).ok, "calibrated smoothing is outside the class");
+    check(i4::recipe(smooth, false, Activation::h128).smooth_down && !i4::recipe(smooth, false, Activation::h128, i4::Arm::p2).smooth_down,
+          "a calibrated down policy folds at load, except in arm p2 (its down keeps the stored tensor)");
+    smooth.gate_up.smooth = a4::Smooth::calibrated;
+    check(i4::recipe(smooth, false, Activation::h128).ok && !i4::recipe(smooth, true, Activation::h128).ok,
+          "gate/up smoothing: the rot form only");
     a4::Policy h32 = qwen4;
     h32.gate_up.rotation = h32.down.rotation = 32U;
     check(!i4::recipe(h32, false, Activation::h128).ok && i4::recipe(h32, true, Activation::h128).ok, "rotation 32 needs an explicit variant");
+}
+
+// Rot form: the host image (paired column order, staged step order) against iu4a4_rot directly, and the quantised
+// product against the FP32 product.
+void test_rot_image(std::mt19937& rng) {
+    namespace r4 = strix::moe_core::grouped_iu4a4_csr;
+    namespace rot = r4::rot;
+    constexpr unsigned in = 256U, half = 32U, n = 2U * half;
+    std::normal_distribution<float> dist(0.0F, 0.05F);
+    std::vector<float> w(std::size_t{n} * in), x(in);
+    for (auto& v : w) v = dist(rng);
+    for (auto& v : x) v = dist(rng) * 20.0F;
+    x[77] = 30.0F;
+    for (const auto rule : {rot::WeightRule::amax, rot::WeightRule::mse_clip}) {
+        std::vector<std::uint8_t> codes(std::size_t{in} * n / 2U, 0), direct(codes.size(), 0);
+        std::vector<float> steps(std::size_t{n} * (in / 128U)), wstep(steps.size());
+        r4::build_matrix([&](unsigned r, float* out) { std::copy_n(w.data() + std::size_t{r} * in, in, out); }, in, n, half, rule,
+                         codes.data(), steps.data());
+        bool same = true;
+        for (unsigned c = 0; c < n; ++c) {
+            const unsigned source = rot::paired_column(c, half);
+            for (unsigned b = 0; b < in / 128U; ++b) {
+                const float* block = w.data() + std::size_t{source} * in + b * 128U;
+                wstep[std::size_t{c} * (in / 128U) + b] = rot::requantise_values([block](unsigned i) { return block[i]; }, b, c, n, direct.data(), rule);
+                same = same && wstep[std::size_t{c} * (in / 128U) + b] == steps[r4::step_index(b, c, n)];
+            }
+        }
+        check(same && codes == direct, "rot image: codes and steps of iu4a4_rot::requantise_values in the paired column order");
+        std::vector<float> y = x;
+        std::vector<std::int8_t> aq(in);
+        std::vector<std::uint8_t> au(in / 32U);
+        const float base = rot::quantise_row(y.data(), in, aq.data(), au.data());
+        double err = 0.0, ref = 0.0;
+        bool bits = true;
+        for (unsigned c = 0; c < n; ++c) {
+            const float got = r4::dot(aq.data(), au.data(), base, codes.data(), steps.data(), in, n, c);
+            const float contract = rot::dot(aq.data(), au.data(), base, codes.data(), wstep.data(), in, n, c);
+            bits = bits && std::memcmp(&got, &contract, sizeof(float)) == 0;
+            double exact = 0.0;
+            const unsigned source = rot::paired_column(c, half);
+            for (unsigned k = 0; k < in; ++k) exact += double{x[k]} * double{w[std::size_t{source} * in + k]};
+            err += (got - exact) * (got - exact);
+            ref += exact * exact;
+        }
+        check(bits, "rot reference dot: the bits of iu4a4_rot::dot");
+        check(std::sqrt(err / ref) < 0.25, "rot product: close to the FP32 product of the stored rows");
+    }
+    check(r4::supported(2048U, 512U) && r4::supported(2560U, 640U) && !r4::supported(2048U, 500U), "rot shapes");
+    const auto ws = r4::workspace(2064U, 2064U * 8U, 2048U, 512U);
+    check(ws.bytes % 256U == 0U && ws.h % 256U == 0U && ws.map + 2064U * 8U * 4U <= ws.bytes, "rot workspace layout");
+    check(r4::max_tiles(16512U, 256U) == 256U + 129U && r4::max_tiles(10U, 256U) == 10U, "rot tile bound");
 }
 
 void test_identity() {
     using namespace strix;
     const auto base = DecodeNumericalProfile::exact_v5;
     const NumericalProfilePair plain{base, base, 0U}, kq{base, base, kFastPrefillMoeKQuant},
-        h{base, base, kFastPrefillMoeKQuant | kFastPrefillMoeW4a4H128}, p{base, base, kFastPrefillMoeKQuant | kFastPrefillMoeW4a4Plain};
+        h{base, base, kFastPrefillMoeKQuant | kFastPrefillMoeW4a4H128}, p{base, base, kFastPrefillMoeKQuant | kFastPrefillMoeW4a4Plain},
+        rot{base, base, kFastPrefillMoeKQuant | kFastPrefillMoeW4a4Rot},
+        rot3{base, base, kFastPrefillMoeKQuant | kFastPrefillMoeW4a4Rot | kFastPrefillMoeW4a4P3};
     const auto id = [](NumericalProfilePair v) { return numerical_profile_pair_identity(v); };
     check(id(h) != id(kq) && id(p) != id(kq) && id(h) != id(p) && id(kq) != id(plain), "each W4A4 variant has its own pair identity");
     check(numerical_profile_pair_admitted(h) && numerical_profile_pair_admitted(p), "variant on the WMMA prompt MoE is admitted");
     check(!numerical_profile_pair_admitted({base, base, kFastPrefillMoeW4a4H128}), "W4A4 without the WMMA prompt MoE is refused");
-    check(!numerical_profile_pair_admitted({base, base, kFastPrefillMoeKQuant | kFastPrefillMoeW4a4Variant}), "both variants at once are refused");
+    check(!numerical_profile_pair_admitted({base, base, kFastPrefillMoeKQuant | kFastPrefillMoeW4a4Variant}) &&
+              !numerical_profile_pair_admitted({base, base, kFastPrefillMoeKQuant | kFastPrefillMoeW4a4Rot | kFastPrefillMoeW4a4Plain}),
+          "two forms at once are refused");
+    check(numerical_profile_pair_admitted(rot) && numerical_profile_pair_admitted(rot3) && id(rot) != id(h) && id(rot) != id(p) &&
+              id(rot3) != id(rot), "the rot form and arm p3 have their own identities");
+    check(!numerical_profile_pair_admitted({base, base, kFastPrefillMoeKQuant | kFastPrefillMoeW4a4Rot | kFastPrefillMoeW4a4Arm}),
+          "two arms at once are refused");
     const NumericalProfilePair p2{base, base, kFastPrefillMoeKQuant | kFastPrefillMoeW4a4H128 | kFastPrefillMoeW4a4P2};
     check(numerical_profile_pair_admitted(p2) && id(p2) != id(h), "arm p2 has its own identity");
     check(!numerical_profile_pair_admitted({base, base, kFastPrefillMoeKQuant | kFastPrefillMoeW4a4P2}), "an arm without a variant is refused");
@@ -345,13 +427,22 @@ void test_admission() {
     const auto p1 = moe_w4a4::plan(manifest, {});
     check(p1.layers.size() == 2U && p1.policy_layers == 2U && p1.layers[0].layer == 1U && p1.layers[1].layer == 2U &&
               p1.layers[0].gate == 3U && p1.layers[0].up == 4U && p1.layers[0].down == 5U && p1.layers[0].mode == i4::LayerMode::full &&
-              p1.recipe.activation == Activation::h128 && !p1.refusal,
+              p1.recipe.activation == Activation::rot && !p1.refusal,
           "plan p1: policy layers at A4 in full mode, a8 layers left out");
-    check(p1.bytes == 2U * (i4::layer_bytes(2048U, 512U, 256U) + 768U), "plan p1 bytes");
+    check(p1.bytes == 2U * (i4::layer_bytes(2048U, 512U, 256U, i4::LayerMode::full, Activation::rot) + 768U) &&
+              i4::layer_bytes(2048U, 512U, 256U, i4::LayerMode::full, Activation::rot) == i4::layer_bytes(2048U, 512U, 256U),
+          "plan p1 bytes: the rot image costs what the 64-input image costs (4.25 bits per weight)");
     const auto p2 = moe_w4a4::plan(manifest, {i4::Arm::p2, false, Activation::h128});
     check(p2.layers.size() == 2U && p2.layers[0].mode == i4::LayerMode::gate_up &&
-              p2.bytes == 2U * (i4::layer_bytes(2048U, 512U, 256U, i4::LayerMode::gate_up) + 768U),
+              p2.bytes == 2U * (i4::layer_bytes(2048U, 512U, 256U, i4::LayerMode::gate_up, Activation::rot) + 768U),
           "plan p2: gate/up images only");
+    const auto p3 = moe_w4a4::plan(manifest, {i4::Arm::p3, false, Activation::h128});
+    check(p3.layers.empty() && p3.refusal && std::string_view(p3.refusal).find("STRIX_MOE_W4A4_SMOOTH") != std::string_view::npos,
+          "arm p3 without calibration moments is declined by name");
+    const auto p3m = moe_w4a4::plan(manifest, {i4::Arm::p3, false, Activation::h128, true});
+    check(p3m.layers.size() == 2U && p3m.recipe.smooth_down && p3m.bytes == p1.bytes, "arm p3 with moments: the p1 layers, same bytes");
+    check(moe_w4a4::plan(manifest, {i4::Arm::p1, true, Activation::plain, false}, true).layers.size() == 4U,
+          "the calibration tap names every layer of the class geometry");
     check(moe_w4a4::plan(manifest, {i4::Arm::p1, true, Activation::plain}).recipe.activation == Activation::plain, "explicit variant");
     manifest.tensors[5].byte_size -= 1U;
     check(moe_w4a4::plan(manifest, {}).layers.size() == 1U, "a tensor whose size differs from its type and shape is refused");
@@ -369,6 +460,7 @@ int main() {
     test_products(rng);
     test_class_tables();
     test_policy();
+    test_rot_image(rng);
     test_identity();
     test_admission();
     if (failures != 0) return 1;

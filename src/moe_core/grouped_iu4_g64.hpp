@@ -1,5 +1,6 @@
 #pragma once
-// Integer W4A4 g64 operand class of the grouped expert projections (Home: shared moe_core contract, SDK-free; the HIP
+// Integer W4A4 g64 operand class of the grouped expert projections, the chain forms h128 / plain of Body::grouped_iu4a4 (the
+// rot form is moe_core/grouped_iu4a4_csr.hpp; both share the image registry at the end of this header). (Home: shared moe_core contract, SDK-free; the HIP
 // body is moe_core/hip_grouped_iu4_g64.hpp, a direct binding of the paired chain of core/moe_i4_chain.hpp on the tiled
 // WMMA core, v_wmma_i32_16x16x16_iu4). Selected by the shared expert GEMM table (expert_gemm_select.hpp,
 // Body::grouped_iu4a4): FAST / TURBO class only, bits differ from every FP16 form. Tier is decided by gate v2.
@@ -115,14 +116,21 @@ inline void build_matrix(const Row& row, unsigned k, unsigned n, Activation acti
     return total;
 }
 
-// Resident images of one layer's experts (device addresses): matrix m = 0 gate, 1 up (K = hidden, N = intermediate),
-// 2 down (K = intermediate, N = hidden); expert e at codes[m] + e * code_bytes, scales[m] + e * scale_count.
+// Resident images of one layer's experts (device addresses).
+// Chain forms (h128 / plain): matrix m = 0 gate, 1 up (K = hidden, N = intermediate), 2 down (K = intermediate,
+// N = hidden); expert e at codes[m] + e * code_bytes, scales[m] + e * scale_count.
+// Rot form (moe_core/grouped_iu4a4_csr.hpp): codes[0] / steps[0] = the paired gate / up image (K = hidden, N = 2 x
+// intermediate), codes[2] / steps[1] = down; expert e at codes + e * code_bytes, steps + e * rot_step_count. gate_inv_s:
+// optional [hidden], the 1 / s of a gate / up smoothing fold.
 struct LayerImage {
     const std::uint8_t* codes[3]{};
     const std::uint16_t* scales[3]{};
+    const float* steps[2]{};
+    const float* gate_inv_s{};
     unsigned experts{}, hidden{}, intermediate{};
     Activation activation{};
-    bool down_a4{};  // false: gate / up only (LayerMode::gate_up), codes[2] / scales[2] are null
+    bool down_a4{};  // false: gate / up only (LayerMode::gate_up), the down members are null
+    bool smooth_down{};  // the calibrated down smoothing is folded into the up rows and the down columns of this image
 };
 // The images of a model, found by the resident addresses of the stored tensors they were built from.
 struct Model {
@@ -134,6 +142,7 @@ struct Model {
     lowprec::a4::WeightRule weight{};
     Arm arm{};
     std::uint64_t bytes{};
+    std::uint32_t smoothed_down{}, smoothed_gate_up{};  // layers whose image carries a calibrated smoothing fold
     std::vector<Layer> layers;
     std::vector<std::shared_ptr<void>> owners;  // device allocations
     [[nodiscard]] const LayerImage* find(std::uintptr_t gate, std::uintptr_t up, std::uintptr_t down, unsigned experts,

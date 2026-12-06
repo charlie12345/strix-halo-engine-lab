@@ -119,6 +119,10 @@ void enqueue_prefill(const Request&, const PrefillRows&, unsigned rows, unsigned
     const unsigned char* gate, const unsigned char* up, unsigned down_type, const unsigned char* down_weights, hipStream_t,
     int form = -1, DirectBOperands direct = {}, const ::strix::moe_core::grouped_iu4_g64::LayerImage* w4a4 = nullptr);
 [[nodiscard]] bool prefill_w4a4_supported(const Request&, unsigned rows) noexcept;
+// Whether enqueue_prefill takes a W4A4 image for this call: a full image (down_a4) wherever the class is supported; a
+// gate / up only image only where the call runs the K-quant envelope (form 3 with a K-quant down, top_k > 10, wide
+// experts or a SwiGLU clamp, on weights and a geometry that envelope admits), whose down then reads the FP32 h.
+[[nodiscard]] bool prefill_w4a4_route(const Request&, unsigned rows, unsigned down_type, int form, bool down_a4) noexcept;
 // Setup (eager): the W4A4 body's workspace for calls of up to `rows` rows of this geometry.
 void reserve_prefill_w4a4(unsigned rows, unsigned hidden, unsigned intermediate, unsigned experts, unsigned top_k);
 // Diagnostic: MoE tune bit 6 (short exact FP16 dequantization) against the base conversion on random scales and every
@@ -217,6 +221,12 @@ void reserve_prefill_pools(unsigned rows, unsigned image_width);
 // kquant_f16_geometry_supported. The adapter owns its scratch (CSR, h, raw slot dots) and runs the rows in chunks of at
 // most kquant_prompt_chunk_rows (each a multiple of 8, >= 16). rows: >= 16, multiple of 8.
 inline constexpr unsigned kquant_prompt_chunk_rows = 2048U;
+// Chunk of a call whose routed experts run the full integer W4A4 pass (KQuantPromptRows::w4a4 with a down image): more
+// rows per expert tile (256 experts, top 8: 64 rows per expert at 2,048 rows, 128 at 4,096), so each 128-row CTA of the
+// grouped GEMM stages its weight block for more live rows. STRIX_MOE_W4A4_CHUNK = 2048 | 4096 (default) | 8192; the
+// scratch grows with it (raw slot dots: rows x top_k x hidden x 4 bytes).
+inline constexpr unsigned kquant_prompt_w4a4_chunk_rows = 4096U;
+[[nodiscard]] unsigned kquant_prompt_chunk(bool w4a4_full);
 struct KQuantPromptRows {
     unsigned rows = 0, hidden = 0, intermediate = 0, experts = 0, top_k = 0;
     unsigned gate_type = 0, up_type = 0, down_type = 0;
@@ -233,7 +243,9 @@ struct KQuantPromptRows {
 // Supported and reserved for its geometry and row count (what enqueue_kquant_prompt requires).
 [[nodiscard]] bool kquant_prompt_ready(const KQuantPromptRows&) noexcept;
 // Before the first enqueue (setup, eager): pools and scratch for up to `rows` rows of this geometry.
-void reserve_kquant_prompt(unsigned rows, unsigned hidden, unsigned intermediate, unsigned experts, unsigned top_k);
+// chunk_rows: the largest chunk a call may carry (kquant_prompt_chunk of the forms the caller runs).
+void reserve_kquant_prompt(unsigned rows, unsigned hidden, unsigned intermediate, unsigned experts, unsigned top_k,
+    unsigned chunk_rows = kquant_prompt_chunk_rows);
 void enqueue_kquant_prompt(const KQuantPromptRows&, hipStream_t);
 std::array<std::uint64_t, 2> prefill_test_image_generations();
 void prefill_test_poison_da16(hipStream_t stream, unsigned rows);

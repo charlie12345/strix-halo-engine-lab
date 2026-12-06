@@ -2302,7 +2302,7 @@ static int run_decode_entry(
     catalog_config.numerical_profile = options.numerical_profile;
     // The capability prompt route's WMMA MoE rides the unsplit decode profile: its component reaches the window here.
     if (options.prompt_moe_wmma) catalog_config.fast_prefill_components |= strix::kFastPrefillMoeKQuant;
-    catalog_config.fast_prefill_components |= strix::decode_cli::prompt_moe_w4a4_components(options);
+    if (options.prompt_moe_wmma) catalog_config.fast_prefill_components |= strix::decode_cli::prompt_moe_w4a4_components(options);
     catalog_config.capability_prefill_f16 = options.capability_prompt_f16 & strix::kFastPrefillCapF16;
     // The HC split-K numerical profiles, or the FAST capability lever (eager only: the split-K launcher is not graph safe).
     const bool hc_splitk_projection = hc_splitk_f32 || (options.hc_splitk_capability && !graph_mode);
@@ -2760,12 +2760,15 @@ static int run_decode_entry(
         strix::HipModelResidency::create(mapped_owner, manifest, generations, residency_policy));
     auto& model_residency = *model_owner;
     if(options.prefill_moe_direct_b)model_residency.prepare_qwen_moe_direct_b(mapped,manifest);
-    // Integer W4A4 g64 expert images of the grouped WMMA prompt MoE (STRIX_MOE_EXPERT_GEMM=w4a4), in the resolved variant.
+    // Integer W4A4 expert images of the routed prompt MoE (STRIX_MOE_EXPERT_GEMM=w4a4), in the resolved form and arm.
     if(options.prompt_moe_w4a4) {
-        // The resolver stored the resolved variant: pass it as given so the loader builds exactly that image.
+        // The resolver stored the resolved form: pass it as given so the loader builds exactly that image.
         const auto request=strix::decode_cli::prompt_moe_w4a4_plan_request(options);
-        model_residency.prepare_moe_w4a4(mapped,manifest,request.arm,true,request.activation);
+        model_residency.prepare_moe_w4a4(mapped,manifest,request.arm,true,request.activation,options.prompt_moe_w4a4_smooth);
     }
+    // Calibration tap of the routed experts (STRIX_IU4_TAP_DIR): names the expert tensors; the grouped WMMA prompt MoE
+    // records the rows (and does not run the W4A4 body while the tap is open).
+    if(const char* tap=strix::envcfg::text("STRIX_IU4_TAP_DIR");tap&&*tap)model_residency.prepare_moe_tap(manifest,tap);
     const auto direct_b_completed_receipt=[&]() {
         if(!options.prefill_moe_direct_b_requested)return std::string{};
         const auto& p=model_residency.binding().qwen_moe_prepared;

@@ -426,11 +426,15 @@ struct Options {
     // STRIX_QWEN_PROMPT_MOE_WMMA=1 (FAST/TURBO tier only, unqualified): the grouped prompt MoE runs on the K-quant FP16
     // WMMA envelope instead of the exact chain (fast component kFastPrefillMoeKQuant). Never on EXACT/quality.
     bool prompt_moe_wmma = false;
-    // STRIX_MOE_EXPERT_GEMM=w4a4 on that grouped WMMA prompt MoE: the shared expert GEMM table's integer W4A4 g64 body
-    // (Body::grouped_iu4a4) on load-time images of the routed experts, under the model's [moe.a4_policy] recipe.
-    // STRIX_MOE_W4A4_ARM=p1 (default) | p2 picks the arm, STRIX_MOE_W4A4_ACT=policy (default) | h128 | plain the activation
-    // variant (fast components kFastPrefillMoeW4a4H128 / Plain / P2). Never on EXACT/quality.
-    bool prompt_moe_w4a4_request = false, prompt_moe_w4a4_act_given = false, prompt_moe_w4a4_plain = false, prompt_moe_w4a4_p2 = false;
+    // STRIX_MOE_EXPERT_GEMM=w4a4 on the routed prompt MoE (the grouped WMMA prompt MoE of the capability route, or the
+    // fast-prefill MoE of the qualified route): the shared expert GEMM table's integer W4A4 body (Body::grouped_iu4a4) on
+    // load-time images of the routed experts, under the model's [moe.a4_policy] recipe. STRIX_MOE_W4A4_ARM=p1 (default) |
+    // p3 | p2 picks the arm, STRIX_MOE_W4A4_ACT=policy (default) | rot | h128 | plain the form, STRIX_MOE_W4A4_SMOOTH
+    // the calibration moments of the smoothing folds (fast components kFastPrefillMoeW4a4*). Never on EXACT/quality.
+    bool prompt_moe_w4a4_request = false, prompt_moe_w4a4_act_given = false;
+    strix::moe_core::expert_gemm::W4a4Activation prompt_moe_w4a4_form = strix::moe_core::expert_gemm::W4a4Activation::h128;
+    strix::moe_core::expert_gemm::W4a4Arm prompt_moe_w4a4_arm = strix::moe_core::expert_gemm::W4a4Arm::p1;
+    std::string prompt_moe_w4a4_smooth, prompt_moe_w4a4_receipt;
     bool prompt_moe_w4a4 = false;
     // STRIX_QWEN_CAPABILITY_PROMPT_F16 (read once by parse_options: absent = the tier default, 1 = on, 0 = off) and its
     // resolution (resolve_capability_profile): the kFastPrefillCap* families whose kernels admit the contract geometry
@@ -1052,21 +1056,45 @@ inline void validate_numerical_profile_cli(const Options& options) {
 // The resolved prefill/decode arithmetic pair. Without --prefill-numerical-profile the prefill
 // runs the decode profile, so every existing route keeps its single-profile behaviour.
 inline strix::moe_w4a4::Request prompt_moe_w4a4_plan_request(const Options& options) noexcept {
-    namespace g = strix::moe_core::expert_gemm;
-    return {options.prompt_moe_w4a4_p2 ? g::W4a4Arm::p2 : g::W4a4Arm::p1, options.prompt_moe_w4a4_act_given,
-            options.prompt_moe_w4a4_plain ? g::W4a4Activation::plain : g::W4a4Activation::h128};
+    return {options.prompt_moe_w4a4_arm, options.prompt_moe_w4a4_act_given, options.prompt_moe_w4a4_form,
+            !options.prompt_moe_w4a4_smooth.empty()};
 }
+// The identity bits of the resolved body: its form and arm (prompt_moe_w4a4 is set by the resolver of the route that
+// runs it: resolve_capability_profile for the grouped WMMA prompt MoE, resolve_fast_prefill_moe_w4a4 for the fast-prefill MoE).
 inline std::uint32_t prompt_moe_w4a4_components(const Options& options) noexcept {
-    return !options.prompt_moe_w4a4 || !options.prompt_moe_wmma ? 0U :
-        (options.prompt_moe_w4a4_plain ? strix::kFastPrefillMoeW4a4Plain : strix::kFastPrefillMoeW4a4H128) |
-        (options.prompt_moe_w4a4_p2 ? strix::kFastPrefillMoeW4a4P2 : 0U);
+    namespace g = strix::moe_core::expert_gemm;
+    return !options.prompt_moe_w4a4 ? 0U :
+        (options.prompt_moe_w4a4_form == g::W4a4Activation::plain ? strix::kFastPrefillMoeW4a4Plain :
+         options.prompt_moe_w4a4_form == g::W4a4Activation::rot ? strix::kFastPrefillMoeW4a4Rot : strix::kFastPrefillMoeW4a4H128) |
+        (options.prompt_moe_w4a4_arm == g::W4a4Arm::p2 ? strix::kFastPrefillMoeW4a4P2 :
+         options.prompt_moe_w4a4_arm == g::W4a4Arm::p3 ? strix::kFastPrefillMoeW4a4P3 : 0U);
+}
+// Resolution shared by both routes: the plan of the manifest under the request decides; the resolved form (the policy's
+// unless one was typed) is what the identity and the loader use. Returns the receipt word.
+inline std::string resolve_prompt_moe_w4a4(Options& options, const ModelManifest& manifest, bool route_runs_it, const char* no_route) {
+    options.prompt_moe_w4a4 = false;
+    if (!options.prompt_moe_w4a4_request) return {};
+    const auto plan = strix::moe_w4a4::plan(manifest, prompt_moe_w4a4_plan_request(options));
+    options.prompt_moe_w4a4 = route_runs_it && !plan.layers.empty();
+    if (options.prompt_moe_w4a4) options.prompt_moe_w4a4_form = plan.recipe.activation;
+    namespace a4 = strix::lowprec::a4;
+    options.prompt_moe_w4a4_receipt = options.prompt_moe_w4a4 ?
+        std::string(" moe_w4a4=") + std::string(strix::moe_w4a4::i4::word(options.prompt_moe_w4a4_arm)) + "-" +
+            a4::identity(strix::moe_w4a4::i4::effective(plan.recipe, a4::Projection::gate_up)).data() + "/" +
+            a4::identity(strix::moe_w4a4::i4::effective(plan.recipe, a4::Projection::down)).data() + "-unqualified" :
+        !route_runs_it ? std::string(" moe_w4a4=declined-") + no_route : std::string(" moe_w4a4=declined (") + plan.refusal + ")";
+    return options.prompt_moe_w4a4_receipt;
 }
 inline strix::NumericalProfilePair numerical_profile_pair(const Options& options) noexcept {
     const auto prefill = options.prefill_numerical_profile.value_or(options.numerical_profile);
     return {prefill, options.numerical_profile,
         (strix::numerical_profile_fast_prefill(prefill) ? (options.prefill_fast_components.value_or(strix::kFastPrefillAll) |
             (options.prefill_moe_route_bf16 ? strix::kFastPrefillMoeRouteBF16 : 0U)) : 0U) |
-        (options.prompt_moe_wmma ? strix::kFastPrefillMoeKQuant : 0U) | prompt_moe_w4a4_components(options) |
+        (options.prompt_moe_wmma ? strix::kFastPrefillMoeKQuant : 0U) |
+        // The W4A4 body needs the route it rides in the same set (fast_prefill_moe_w4a4_admitted).
+        (options.prompt_moe_wmma || (strix::numerical_profile_fast_prefill(prefill) &&
+            (options.prefill_fast_components.value_or(strix::kFastPrefillAll) & strix::kFastPrefillMoe) != 0U)
+            ? prompt_moe_w4a4_components(options) : 0U) |
         (options.capability_prompt_f16 & strix::kFastPrefillCapF16)};
 }
 
@@ -4453,13 +4481,14 @@ inline Options parse_options(
         options.prompt_moe_w4a4_request = body != nullptr && std::string_view(body) == "w4a4";
         const char* act = strix::envcfg::lookup_unrecorded("STRIX_MOE_W4A4_ACT");
         bool ok = true;
-        options.prompt_moe_w4a4_plain = strix::moe_core::expert_gemm::parse_w4a4_activation(act ? act : "", ok,
-            options.prompt_moe_w4a4_act_given) == strix::moe_core::expert_gemm::W4a4Activation::plain;
-        if (!ok) throw std::invalid_argument("STRIX_MOE_W4A4_ACT must be policy, h128 (or h32) or plain");
+        options.prompt_moe_w4a4_form = strix::moe_core::expert_gemm::parse_w4a4_activation(act ? act : "", ok,
+            options.prompt_moe_w4a4_act_given);
+        if (!ok) throw std::invalid_argument("STRIX_MOE_W4A4_ACT must be policy, rot (or g32), h128 (or h32) or plain");
         const char* arm = strix::envcfg::lookup_unrecorded("STRIX_MOE_W4A4_ARM");
-        options.prompt_moe_w4a4_p2 = strix::moe_core::expert_gemm::parse_w4a4_arm(arm ? arm : "", ok) ==
-            strix::moe_core::expert_gemm::W4a4Arm::p2;
-        if (!ok) throw std::invalid_argument("STRIX_MOE_W4A4_ARM must be p1 or p2");
+        options.prompt_moe_w4a4_arm = strix::moe_core::expert_gemm::parse_w4a4_arm(arm ? arm : "", ok);
+        if (!ok) throw std::invalid_argument("STRIX_MOE_W4A4_ARM must be p1, p2 or p3");
+        const char* smooth = strix::envcfg::lookup_unrecorded("STRIX_MOE_W4A4_SMOOTH");
+        options.prompt_moe_w4a4_smooth = smooth ? smooth : "";
     }
     options.capability_prompt_f16_request =
         qwen_lever::parse_prompt_f16_switch(strix::envcfg::text("STRIX_QWEN_CAPABILITY_PROMPT_F16"));
@@ -4566,18 +4595,7 @@ inline OptimizationProfileResolution resolve_capability_profile(
             result.prompt_capability_receipt += options.prompt_moe_wmma ? " moe_wmma=kquant-f16-fast-unqualified" :
                 tier_admits_wmma ? " moe_wmma=declined-no-grouped-moe" : " moe_wmma=declined-tier";
         // The integer W4A4 body rides that route: same tiers, and only where the loader will build images.
-        options.prompt_moe_w4a4 = false;
-        if (options.prompt_moe_w4a4_request) {
-            const auto plan = strix::moe_w4a4::plan(manifest, prompt_moe_w4a4_plan_request(options));
-            options.prompt_moe_w4a4 = options.prompt_moe_wmma && !plan.layers.empty();
-            // The resolved variant (the policy's unless one was typed) is what the identity and the loader use.
-            if (options.prompt_moe_w4a4) options.prompt_moe_w4a4_plain = plan.recipe.activation == strix::moe_core::expert_gemm::W4a4Activation::plain;
-            result.prompt_capability_receipt += options.prompt_moe_w4a4 ?
-                std::string(" moe_w4a4=") + (options.prompt_moe_w4a4_p2 ? "p2-" : "p1-") +
-                    strix::lowprec::a4::identity(strix::moe_w4a4::i4::effective(plan.recipe)).data() + "-unqualified" :
-                !options.prompt_moe_wmma ? std::string(" moe_w4a4=declined-no-wmma-prompt-moe") :
-                    std::string(" moe_w4a4=declined (") + plan.refusal + ")";
-        }
+        result.prompt_capability_receipt += resolve_prompt_moe_w4a4(options, manifest, options.prompt_moe_wmma, "no-wmma-prompt-moe");
         // FP16 WMMA prompt arithmetic of the dense (and HC) families on this route: TURBO default, FAST explicit opt-in.
         options.capability_prompt_f16 = 0;
         options.capability_prompt_f16_receipt.clear();

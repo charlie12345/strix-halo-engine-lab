@@ -162,18 +162,25 @@ inline constexpr std::uint32_t kFastPrefillMoeKQuant = 128U;
 inline constexpr std::uint32_t kFastPrefillCapGdn = 256U, kFastPrefillCapQsa = 512U, kFastPrefillCapShared = 1024U,
     kFastPrefillCapHc = 2048U,
     kFastPrefillCapF16 = kFastPrefillCapGdn | kFastPrefillCapQsa | kFastPrefillCapShared | kFastPrefillCapHc;
-// moew4a4: the routed experts of the grouped WMMA prompt MoE (moekquant) on the integer W4A4 g64 body of the shared expert
-// GEMM table (moe_core/expert_gemm_select.hpp Body::grouped_iu4a4, STRIX_MOE_EXPERT_GEMM=w4a4), one bit per activation
-// variant (h128 | plain; exclusive), plus the arm bit (STRIX_MOE_W4A4_ARM=p2: down on the incumbent kernel). Requires
-// moekquant; outside kFastPrefillKnown; own identity per variant and arm.
+// moew4a4: the routed experts of the grouped WMMA prompt MoE (moekquant) or of the fast-prefill MoE (moe) on the integer
+// W4A4 body of the shared expert GEMM table (moe_core/expert_gemm_select.hpp Body::grouped_iu4a4,
+// STRIX_MOE_EXPERT_GEMM=w4a4), one bit per form (rot | h128 | plain; exclusive), plus the arm bit (STRIX_MOE_W4A4_ARM: p2 =
+// down on the incumbent kernel, p3 = calibrated down smoothing folded at load). Requires moekquant or moe; outside
+// kFastPrefillKnown; own identity per form and arm. The calibration moments of a smoothing fold are not part of the
+// identity: a receipt names their prefix.
 inline constexpr std::uint32_t kFastPrefillMoeW4a4H128 = 4096U, kFastPrefillMoeW4a4Plain = 8192U, kFastPrefillMoeW4a4P2 = 16384U,
-    kFastPrefillMoeW4a4Variant = kFastPrefillMoeW4a4H128 | kFastPrefillMoeW4a4Plain,
-    kFastPrefillMoeW4a4 = kFastPrefillMoeW4a4Variant | kFastPrefillMoeW4a4P2;
+    kFastPrefillMoeW4a4Rot = 32768U, kFastPrefillMoeW4a4P3 = 65536U,
+    kFastPrefillMoeW4a4Variant = kFastPrefillMoeW4a4H128 | kFastPrefillMoeW4a4Plain | kFastPrefillMoeW4a4Rot,
+    kFastPrefillMoeW4a4Arm = kFastPrefillMoeW4a4P2 | kFastPrefillMoeW4a4P3,
+    kFastPrefillMoeW4a4 = kFastPrefillMoeW4a4Variant | kFastPrefillMoeW4a4Arm;
 // Components the capability prompt route may carry on a non-fast profile.
 inline constexpr std::uint32_t kFastPrefillCapabilityRoute = kFastPrefillMoeKQuant | kFastPrefillCapF16 | kFastPrefillMoeW4a4;
 [[nodiscard]] constexpr bool fast_prefill_moe_w4a4_admitted(std::uint32_t components) noexcept {
     const std::uint32_t w4a4 = components & kFastPrefillMoeW4a4, variant = components & kFastPrefillMoeW4a4Variant;
-    return w4a4 == 0U || (variant != 0U && variant != kFastPrefillMoeW4a4Variant && (components & kFastPrefillMoeKQuant) != 0U);
+    // One form, at most one arm bit, on a route that runs it: the grouped WMMA prompt MoE or the fast-prefill MoE.
+    return w4a4 == 0U || ((variant & (variant - 1U)) == 0U && variant != 0U &&
+                          (components & kFastPrefillMoeW4a4Arm) != kFastPrefillMoeW4a4Arm &&
+                          (components & (kFastPrefillMoeKQuant | kFastPrefillMoe)) != 0U);
 }
 
 // Prefill/decode arithmetic pair. The prompt prefill may run a different (prefill) profile from
@@ -196,7 +203,7 @@ inline constexpr bool numerical_profile_pair_admitted(NumericalProfilePair pair)
     if (numerical_profile_fast_prefill(pair.prefill))
         return numerical_profile_fast_prefill_decode(pair.prefill) == (numerical_profile_dense_trellis(pair.decode)
                 ? DecodeNumericalProfile::hc_splitk_f32_q51_q80_a8_down_q5k_a8_gateup_dense_a8_v1 : pair.decode) && pair.fast_components != 0U &&
-            (pair.fast_components & ~kFastPrefillKnown) == 0U &&
+            (pair.fast_components & ~(kFastPrefillKnown | kFastPrefillMoeW4a4)) == 0U &&
             (!(pair.fast_components & kFastPrefillMoeRouteBF16) || (pair.fast_components & kFastPrefillMoe)) &&
             (pair.fast_components & (kFastPrefillDense | kFastPrefillDense8)) != (kFastPrefillDense | kFastPrefillDense8);
     return (pair.fast_components & ~kFastPrefillCapabilityRoute) == 0U &&

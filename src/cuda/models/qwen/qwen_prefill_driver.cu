@@ -141,6 +141,7 @@ gguf::FileInfo read_gguf_split(const std::string& path, const std::string& metad
 }
 // The parts of a split GGUF ("...-00001-of-00002.gguf"): every part in order; otherwise the file itself.
 std::vector<std::string> model_parts(const std::string& path) { return weight_pack::gguf_parts(path); }
+#if !defined(__CUDA_ARCH__)
 // This build of the engine is compiled for one described shape (qwen_exp::kShape, STRIX_QWEN_EXP_SHAPE). A pack of
 // another shape (another architecture name or width/depth/experts) is refused here instead of being read with these
 // shapes, naming the build that reads it; keys absent from a part are not invented.
@@ -183,6 +184,7 @@ void refuse_foreign_geometry(const gguf::FileInfo& info, const std::string& part
                    : ": no CUDA build describes it, use the HIP engine"));
     }
 }
+#endif
 // Geometry the engine derives from the build's shape (qwen_exp::kShape); each static_assert pins the Flash Next value
 // (shape 0), so the default build keeps its integers.
 constexpr std::uint32_t kQsaLayers = ::strix::cuda::qwen_exp::kShape.qsa_layers();
@@ -250,6 +252,7 @@ std::uint64_t elements_of(const gguf::TensorInfo& t) {
 }
 
 using QsaOutputLaunch = decltype(&dn::quantize_project);
+#if !defined(__CUDA_ARCH__)
 QsaOutputLaunch bind_qsa_output_launch(const weight::TensorLaunchPlan& plan) {
     if (plan.launch.selected.strategy != weight::Strategy::native ||
         plan.launch.selected.kernel != kDenseA8ImmaKernel)
@@ -257,6 +260,7 @@ QsaOutputLaunch bind_qsa_output_launch(const weight::TensorLaunchPlan& plan) {
     return &dn::quantize_project;
 }
 
+#endif
 // Per-layer tensors the step loop reads, resolved once after the upload (no name lookups per step).
 enum LayerTensor : std::uint32_t { k_attn_gate_weight, k_attn_k_weight, k_attn_k_norm_weight, k_attn_output_weight, k_attn_q_weight, k_attn_q_norm_weight, k_attn_qkv_weight, k_attn_v_weight, k_ffn_down_exps_weight, k_ffn_down_shexp_weight, k_ffn_gate_exps_weight, k_ffn_gate_inp_weight, k_ffn_gate_inp_shexp_weight, k_ffn_gate_shexp_weight, k_ffn_up_exps_weight, k_ffn_up_shexp_weight, k_indexer_k_norm_weight, k_indexer_k_proj_weight, k_indexer_q_norm_weight, k_indexer_q_proj_weight, k_ssm_a, k_ssm_alpha_weight, k_ssm_beta_weight, k_ssm_conv1d_weight, k_ssm_dt_bias, k_ssm_norm_weight, k_ssm_out_weight, k_hc_attn_norm, k_hc_attn_inject, k_hc_ffn_norm, k_hc_ffn_inject, kLayerTensors };
 constexpr const char* kLayerTensorSuffix[] = {".attn_gate.weight", ".attn_k.weight", ".attn_k_norm.weight", ".attn_output.weight", ".attn_q.weight", ".attn_q_norm.weight", ".attn_qkv.weight", ".attn_v.weight", ".ffn_down_exps.weight", ".ffn_down_shexp.weight", ".ffn_gate_exps.weight", ".ffn_gate_inp.weight", ".ffn_gate_inp_shexp.weight", ".ffn_gate_shexp.weight", ".ffn_up_exps.weight", ".ffn_up_shexp.weight", ".indexer.k_norm.weight", ".indexer.k_proj.weight", ".indexer.q_norm.weight", ".indexer.q_proj.weight", ".ssm_a", ".ssm_alpha.weight", ".ssm_beta.weight", ".ssm_conv1d.weight", ".ssm_dt.bias", ".ssm_norm.weight", ".ssm_out.weight", ".hc_attn_norm.weight", ".hc_attn_inject.weight", ".hc_ffn_norm.weight", ".hc_ffn_inject.weight"};

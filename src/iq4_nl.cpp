@@ -119,7 +119,7 @@ void dequantize_block(
     constexpr std::size_t half = block_elements / 2U;
     const float scale = fp16_bits_to_float(scale_bits(block));
     for (std::size_t i = 0; i < half; ++i) {
-        const auto packed = byte_at(block, 2U + i);
+        const unsigned packed = byte_at(block, 2U + i);
         output[i] = scale * static_cast<float>(codebook[packed & 0x0fU]);
         output[i + half] = scale * static_cast<float>(codebook[packed >> 4U]);
     }

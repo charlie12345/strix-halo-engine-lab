@@ -314,7 +314,7 @@ struct PackedSoftcap {
 };
 
 template <candidates::Format Format, bool Pdl>
-__global__ void __launch_bounds__(128) packed_pass2_kernel(HeadSpec head, const float* x, float* y,
+__global__ void __launch_bounds__(plan::kPackedPass2Threads) packed_pass2_kernel(HeadSpec head, const float* x, float* y,
     const std::uint32_t* ids, const State* state, unsigned capacity, Strides strides) {
     enter_stage<Pdl>();
     const std::size_t row = blockIdx.y;
@@ -555,16 +555,51 @@ inline const State* lane_state(const Launch& a, unsigned lane = 0U) {
     return reinterpret_cast<const State*>(a.scratch) + lane;
 }
 
-// The five launches in order (TopTwo: the runner-up pick, which needs a.runner_up).
+// Where an enqueue stopped (diagnostics; the status is unchanged). plan: the host launch contract rejected the record
+// (plan_fault names the condition, no device call ran). Otherwise device is the stage's launch status; pending is the
+// runtime error already recorded on this thread before prep (a launch status read with cudaGetLastError reports it too,
+// so a stage named with pending != cudaSuccess may not be the first failure).
+enum class Stage : std::uint8_t { none, plan, prep, pass1, compact, pass2, pick };
+struct EnqueueFault {
+    Stage stage = Stage::none;
+    plan::LaunchFault plan_fault = plan::LaunchFault::none;
+    cudaError_t device = cudaSuccess;
+    cudaError_t pending = cudaSuccess;
+};
+inline const char* stage_name(Stage stage) noexcept {
+    constexpr const char* names[] = {"none", "plan", "prep", "pass1", "compact", "pass2", "pick"};
+    return names[static_cast<unsigned>(stage)];
+}
+// "plan (host): <condition>" or "device stage <name>: <error> (pending before enqueue: <error>)".
+inline std::string describe(const EnqueueFault& f) {
+    if (f.stage == Stage::none) return "no fault";
+    if (f.stage == Stage::plan) {
+        if (f.plan_fault == plan::LaunchFault::none) return "plan (host): runner-up pick without a runner-up launch";
+        return "plan (host): " + std::string(plan::launch_fault_name(f.plan_fault));
+    }
+    return std::string("device stage ") + stage_name(f.stage) + ": " + cudaGetErrorString(f.device) +
+           " (pending before enqueue: " + cudaGetErrorString(f.pending) + ")";
+}
+
+// The five launches in order (TopTwo: the runner-up pick, which needs a.runner_up). fault (optional, diagnostics): the
+// stage that returned the status; with fault == nullptr no extra runtime call runs.
 template <bool TopTwo = false, class Emit>
-cudaError_t enqueue(const Launch& a, Emit emit, cudaStream_t stream) {
-    if (!plan::launch_valid(a) || (TopTwo && !a.runner_up)) return cudaErrorInvalidValue;
-    if (const auto e = launch_prep(a, stream); e != cudaSuccess) return e;
-    if (const auto e = launch_pass1(a, stream); e != cudaSuccess) return e;
-    if (const auto e = launch_compact(a, stream); e != cudaSuccess) return e;
-    if (const auto e = launch_pass2(a, stream); e != cudaSuccess) return e;
-    if constexpr (TopTwo) return launch_pick2(a, emit, stream);
-    else return launch_pick(a, emit, stream);
+cudaError_t enqueue(const Launch& a, Emit emit, cudaStream_t stream, EnqueueFault* fault = nullptr) {
+    if (const auto rejected = plan::launch_fault(a); rejected != plan::LaunchFault::none || (TopTwo && !a.runner_up)) {
+        if (fault) *fault = {Stage::plan, rejected, cudaErrorInvalidValue, cudaSuccess};
+        return cudaErrorInvalidValue;
+    }
+    const cudaError_t pending = fault ? cudaPeekAtLastError() : cudaSuccess;
+    const auto stage = [&](Stage s, cudaError_t e) {
+        if (fault && e != cudaSuccess) *fault = {s, plan::LaunchFault::none, e, pending};
+        return e;
+    };
+    if (const auto e = stage(Stage::prep, launch_prep(a, stream)); e != cudaSuccess) return e;
+    if (const auto e = stage(Stage::pass1, launch_pass1(a, stream)); e != cudaSuccess) return e;
+    if (const auto e = stage(Stage::compact, launch_compact(a, stream)); e != cudaSuccess) return e;
+    if (const auto e = stage(Stage::pass2, launch_pass2(a, stream)); e != cudaSuccess) return e;
+    if constexpr (TopTwo) return stage(Stage::pick, launch_pick2(a, emit, stream));
+    else return stage(Stage::pick, launch_pick(a, emit, stream));
 }
 
 // Grids from the device: pass 1 / compact / pass 2 blocks as multiples of the SM count (no laboratory value compiled in).
@@ -679,11 +714,17 @@ public:
 
     // x: FP32 [width] (or lanes rows at x_stride floats) on the device. Same Pick per lane as the full head
     // (dense_bf16_fp32_r1 softcap + head_argmax) over the same rows.
+    // fault (optional): where a failing enqueue stopped (head_screened::describe); a lane count outside
+    // [1, max_lanes()] is a plan fault (lanes).
     template <class Emit>
-    cudaError_t enqueue(const float* x, Emit emit, cudaStream_t stream, unsigned lanes = 1U, unsigned x_stride = 0U) const {
+    cudaError_t enqueue(const float* x, Emit emit, cudaStream_t stream, unsigned lanes = 1U, unsigned x_stride = 0U,
+                        EnqueueFault* fault = nullptr) const {
         if (!usable()) return cudaErrorNotReady;
-        if (lanes == 0U || lanes > max_lanes_) return cudaErrorInvalidValue;
-        return head_screened::enqueue(launch(x, lanes, x_stride), emit, stream);
+        if (lanes == 0U || lanes > max_lanes_) {
+            if (fault) *fault = {Stage::plan, plan::LaunchFault::lanes, cudaErrorInvalidValue, cudaSuccess};
+            return cudaErrorInvalidValue;
+        }
+        return head_screened::enqueue(launch(x, lanes, x_stride), emit, stream, fault);
     }
 
     // Runner-up form: emit(lane, ha::Pick2) == the shared top-2 of the full head, per lane.

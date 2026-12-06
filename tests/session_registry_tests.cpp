@@ -56,10 +56,10 @@ int main(int argc, char** argv) {
             int mode = 0;  // 0 serve once, 1 return without serving (follower / check-only), 2 serve twice
             sv::ServiceFactories natives;
             natives.install("deepseek41", sv::native_entry_factory("strix-family-serve",
-                [&](int argc, char** argv, const sv::ServiceFactory::ServeScoped* scoped) {
+                [&](int family_argc, char** family_argv, const sv::ServiceFactory::ServeScoped* scoped) {
                     ++seen.entries;
-                    seen.argv.assign(argv, argv + argc);
-                    CHECK(argv[argc] == nullptr);
+                    seen.argv.assign(family_argv, family_argv + family_argc);
+                    CHECK(family_argv[family_argc] == nullptr);
                     if (mode == 1) return 0;
                     CHECK(scoped != nullptr);
                     sv::GenerationQueue queue;

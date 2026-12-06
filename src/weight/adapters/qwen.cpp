@@ -4,6 +4,7 @@
 #include "strix/cuda/dense_kernel_ids.hpp"
 #include "strix/hip_indexed_attention_launcher.hpp"
 #include "strix/qwen/qsa_output_weight_plan.hpp"
+#include "strix/weight/registry.hpp"
 #include <algorithm>
 #include <iterator>
 #include <utility>

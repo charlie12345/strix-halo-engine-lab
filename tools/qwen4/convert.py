@@ -650,6 +650,8 @@ def take_from(p, paths, pattern=None, allowed_types=None):
         if hit is None:
             raise Refused("--take-from: %s is not in %s" % (name, ", ".join(paths)))
         src_type, src_shape, off, path, size = hit
+        if src_type == q8_planes4.GGUF_TYPE and not GDN_PLANES4_NAME.fullmatch(name):
+            raise Refused("--take-from: planes4 requires a GDN projection: " + name)
         if src_type == GGML_H32_IQ4_NL:
             raise Refused("--take-from: H32 experts require --pack h32_iq4_nl (use --reuse for H32 tensors)")
         if src_shape != tuple(shape):

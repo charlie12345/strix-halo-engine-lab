@@ -43,7 +43,8 @@ static_assert(strix::kDenseTrellisStagedInputs == 2560U);
 
 role::Roles roles_of(const ModelContract& m) {
     return {static_cast<std::uint32_t>(m.hidden_size), static_cast<std::uint32_t>(m.gdn_value_heads * m.gdn_value_head_dim),
-        static_cast<std::uint32_t>(m.attention_heads * m.head_dim)};
+        static_cast<std::uint32_t>(m.attention_heads * m.head_dim),
+        static_cast<std::uint32_t>(m.gdn_key_heads * m.gdn_key_head_dim)};
 }
 
 void q8_stepped_policy() {

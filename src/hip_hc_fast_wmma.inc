@@ -460,7 +460,7 @@ __device__ __forceinline__ void hcw_projection(const HyperWideRows& rows, const 
             for (unsigned e = 0; e < 8U; ++e) {
                 const unsigned r = row0 + 16U * t + 2U * e + lane / 16U, col = cb * kHcwProjCols + 16U * c + lane % 16U;
                 if (r >= rows.count) continue;
-                const float scaled = acc[t][c][e] / divisor, low = scaled * sigmoid(scaled);
+                const float projected = acc[t][c][e] / divisor, low = projected * sigmoid(projected);
                 wide_row(rows.normalized, rows.normalized_stride, r)[H::width + col] = low;
                 low16[static_cast<std::uint64_t>(r) * H::rank + col] = static_cast<_Float16>(low);
                 // Transposed FP32 copy for the lane-chain output kernel (wide2_hyper_output_kernel).

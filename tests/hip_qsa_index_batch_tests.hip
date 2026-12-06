@@ -273,8 +273,7 @@ void mapping_oracle(hipStream_t stream, unsigned pattern, const strix::qsa_shape
             try { operand_diagnostics(captured, captured_steps, x, w, width, 0U, 4U, expected[4U]); }
             catch (const std::exception& e) {
                 ++mapping_failures;
-                std::cerr << e.what() << '
-';
+                std::cerr << e.what() << '\n';
                 std::cout << "QSA_MAPPING_CASE model=" << shape.name << " pattern=0 route=wmma_trace r=0 o=4 FAIL" << std::endl;
             }
         }
@@ -294,8 +293,7 @@ void mapping_oracle(hipStream_t stream, unsigned pattern, const strix::qsa_shape
         const char* route = native ? "wmma" : "exact_batch";
         bool passed = true;
         try { mapping_diagnostics(result, expected, Rows, outputs, route, pattern); }
-        catch (const std::exception& e) { passed = false; ++mapping_failures; std::cerr << e.what() << '
-'; }
+        catch (const std::exception& e) { passed = false; ++mapping_failures; std::cerr << e.what() << '\n'; }
         std::cout << "QSA_MAPPING_CASE model=" << shape.name << " pattern=" << pattern << " route=" << route
             << " rows=64 outputs=" << outputs << " width=" << width << " digest=" << std::hex << std::setw(16)
             << std::setfill('0') << strix::test::qsa_index_mapping::expected_digest(cell) << std::dec << std::setfill(' ')

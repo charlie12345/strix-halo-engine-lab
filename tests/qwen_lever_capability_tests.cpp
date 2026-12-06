@@ -109,7 +109,7 @@ struct Levers {
         return true;
     }
 };
-Levers levers(const Options& o) {
+Levers lever_bits(const Options& o) {
     return {{o.parallel_hyper_mix, o.staged_hyper_projections, o.fused_staged_hyper_mix, o.typed_hyper_projection,
         o.prefetch_typed_hyper_rows, o.prefetch_q8_hyper_output, o.lane_chain_hyper_output, o.parallel_moe_router,
         o.wave_moe_router_topk, o.deferred_moe_status, o.virtual_q8_lm_head, o.virtual_q8_gdn_input,
@@ -295,7 +295,7 @@ int main() try {
         auto f = parse({"decoder", "m", "1"});
         const auto re = resolve_optimization_profile(e, q4, info, q4k, "qwen4-content", true);
         const auto rf = resolve_optimization_profile(f, q4, info, q4k, "qwen4-content", true);
-        expect(levers(e) == levers(f) && re.selected == "capability-exact-v1" && re.selected == rf.selected,
+        expect(lever_bits(e) == lever_bits(f) && re.selected == "capability-exact-v1" && re.selected == rf.selected,
             "EXACT tier == FAST tier before gate v2");
         auto t = parse({"decoder", "m", "1"});
         t.product_profile.profile = strix::profile::Name::turbo;
@@ -339,7 +339,7 @@ int main() try {
             const auto ra = resolve_optimization_profile(a, fn, info, empty_manifest, validated_model_content_identity, true);
             b.lever_capability = qwen_lever::Mode::fast;
             const auto rb = resolve_optimization_profile(b, fn, info, empty_manifest, validated_model_content_identity, true);
-            expect(levers(a) == levers(b) && ra.selected == rb.selected && ra.reason == rb.reason &&
+            expect(lever_bits(a) == lever_bits(b) && ra.selected == rb.selected && ra.reason == rb.reason &&
                 a.context_tokens == b.context_tokens && rb.capability_receipt.empty(),
                 "flash next qualified path identical under the switch (" + ra.selected + " / " + rb.selected + ")");
         }
@@ -375,7 +375,7 @@ int main() try {
             http.http_serve = true;
             const auto rc = resolve_optimization_profile(cli, q4, info, q4k, "qwen4-content", true);
             const auto rh = resolve_optimization_profile(http, q4, info, q4k, "qwen4-content", true);
-            expect(levers(cli) == levers(http) && rc.selected == rh.selected && rc.capability_receipt == rh.capability_receipt,
+            expect(lever_bits(cli) == lever_bits(http) && rc.selected == rh.selected && rc.capability_receipt == rh.capability_receipt,
                 std::string("CLI == HTTP lever set (") + mode + ", " + rc.selected + " / " + rh.selected + ")");
         }
     }

@@ -13,6 +13,8 @@
 #include "strix/profiles/inkling2_mini.hpp"
 #include "strix/serve/hip_grouped_moe_default.hpp"
 #include "moe_core/expert_gemm_select.hpp"
+#include "strix/lowprec/a4_policy.hpp"
+#include "strix/model_data/inkling2_mini.hpp"
 #include "moe_core/grouped_plan_tile.hpp"
 #include "strix/device_allocation_error.hpp"
 #include "strix/device/runtime.hpp"
@@ -470,7 +472,13 @@ public:
             const auto caps = lowprec::capabilities(lowprec::device_for_gfx(properties.gcnArchName));
             if (!lowprec::has_prefill_gemm(lowprec::PrefillGemm::grouped_iu4a4, caps))
                 throw std::invalid_argument("no native grouped IU4A4 prefill body on this device");
-            build_iu4_images();
+            // Selected through the shared expert GEMM table (STRIX_MOE_EXPERT_GEMM=w4a4): the model's a4_policy gives the
+            // weight rule and the layers that keep the BF16 tile. The model's own switch keeps its v1 image.
+            namespace gemm = moe_core::expert_gemm;
+            const bool table = gemm::override_from_env() == gemm::Override::w4a4 &&
+                gemm::select(gemm::ExpertWeights::nvfp4, caps, kMiniPolicyPrefillRows, gemm::Tier::fast, gemm::Override::w4a4) ==
+                    gemm::Body::grouped_iu4a4;
+            build_iu4_images(table);
         }
         iu4_on_ = iu4 && moe_iu4_;
 #else
@@ -1977,8 +1985,19 @@ private:
 
     // Rotated images of both expert projections of every admitted layer (gate/up in the paired column order), built once
     // from the resident matrices; a layer whose matrices do not sit at one code stride keeps the BF16 tile.
-    void build_iu4_images() {
+    static constexpr unsigned kMiniPolicyPrefillRows = 128U;  // a row count of the table's prefill regime
+    void build_iu4_images(bool policy_recipe) {
         namespace gi = moe_core::grouped_iu4a4;
+        namespace a4 = lowprec::a4;
+        static constexpr a4::Policy policy = STRIX_A4_POLICY(model_data::inkling2_mini::moe);
+        // The class runs both projections of a layer or neither, with H128 and activation groups of 32: a policy layer
+        // with either projection at A8 keeps the BF16 tile.
+        static_assert(policy.gate_up.rotation == 128U && policy.gate_up.group == 32U && policy.down.rotation == 128U &&
+                      policy.down.group == 32U && policy.gate_up.smooth == a4::Smooth::off && policy.down.smooth == a4::Smooth::off,
+                      "the inkling2-mini a4_policy must stay inside grouped-iu4a4-rot");
+        const auto rule = policy_recipe && policy.gate_up.weight == a4::WeightRule::mse_clip ? gi::rot::WeightRule::mse_clip
+                                                                                             : gi::rot::WeightRule::amax;
+        unsigned policy_kept = 0U;
         using weight::microscaled::MatrixFormat;
         constexpr unsigned gate_width = 2U * kExpertWidth;
         const std::size_t gate_codes = gi::image_code_bytes(kHiddenWidth, gate_width);
@@ -1989,6 +2008,11 @@ private:
         for (unsigned layer = 0; layer < kPhysicalLayers; ++layer) {
             const auto experts = weights_.experts(layer);
             if (experts.size() != kExperts || kExperts < 2U) continue;
+            if (policy_recipe && (policy.act_class(layer, a4::Projection::gate_up) != a4::ActClass::a4 ||
+                                  policy.act_class(layer, a4::Projection::down) != a4::ActClass::a4)) {
+                ++policy_kept;
+                continue;
+            }
             std::array<weight::microscaled::PackedMatrix, kExperts> gate{}, down{};
             for (unsigned e = 0; e < kExperts; ++e) gate[e] = experts[e].gate_up, down[e] = experts[e].down;
             const auto stride = [](const auto& m) { return static_cast<std::size_t>(m[1].codes - m[0].codes); };
@@ -2008,9 +2032,9 @@ private:
             for (unsigned e = 0; e < kExperts; ++e) {
                 const auto run = [&]<MatrixFormat F>() {
                     gi::enqueue_requantise_expert<F>(gate[e], kExpertWidth, kHiddenWidth, gate_width,
-                                                     im.gate_up.codes + e * gate_codes, im.gate_up.steps + e * gate_steps, stream_);
+                                                     im.gate_up.codes + e * gate_codes, im.gate_up.steps + e * gate_steps, stream_, rule);
                     gi::enqueue_requantise_expert<F>(down[e], 0U, kExpertWidth, kHiddenWidth,
-                                                     im.down.codes + e * down_codes, im.down.steps + e * down_steps, stream_);
+                                                     im.down.codes + e * down_codes, im.down.steps + e * down_steps, stream_, rule);
                 };
                 if (MiniMoeConfig::format(layer) == MatrixFormat::nvfp4) run.template operator()<MatrixFormat::nvfp4>();
                 else run.template operator()<MatrixFormat::mxfp8>();
@@ -2022,7 +2046,12 @@ private:
         moe_iu4_ = built > 0U;
         const auto act = gi::act_bytes(max_rows_, max_rows_ * kExpertsPerToken, kHiddenWidth, kExpertWidth);
         if (moe_iu4_ && !moe_nvfp4_) moe_nvfp4_.emplace(act);
-        std::fprintf(stderr, "strix-moe-iu4a4 %s layers %u/%u (rotated expert images %.2f GB)\n", moe_core::grouped_iu4a4::kArithmeticId,
+        if (policy_recipe)
+            std::fprintf(stderr, "strix-moe-iu4a4 selected by the shared expert GEMM table: a4_policy recipe gate/up %s down %s, "
+                                 "%u layers kept on the BF16 tile by a8_layers\n",
+                         a4::identity(policy.gate_up).data(), a4::identity(policy.down).data(), policy_kept);
+        std::fprintf(stderr, "strix-moe-iu4a4 %s layers %u/%u (rotated expert images %.2f GB)\n",
+                     rule == gi::rot::WeightRule::mse_clip ? "grouped-iu4a4-rot-v2" : moe_core::grouped_iu4a4::kArithmeticId,
                      built, kPhysicalLayers, double(built) * double(kExperts) * double(gate_codes + down_codes + 4U * (gate_steps + down_steps)) / 1e9);
     }
 #endif

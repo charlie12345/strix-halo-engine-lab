@@ -806,10 +806,20 @@ inline moe_core::grouped_w4a4::Activations admit_mini_moe_w4a4(moe_core::grouped
     return activations;
 }
 
+// The shared expert GEMM switch (STRIX_MOE_EXPERT_GEMM=w4a4, moe_core/expert_gemm_select.hpp) on the HIP backend: the
+// table's body for NVFP4 / MXFP8 banks on RDNA prefill launches is the rotated integer class, under the model's a4_policy
+// recipe (Decoder::set_moe_w4a4 reads the policy when the switch is set). It selects the class wherever the model's own
+// lever (STRIX_INK_MOE_W4A4) resolves to the BF16 tile; a class that lever selects is kept.
+inline bool mini_table_iu4(std::string_view backend) {
+    return backend == "hip" && moe_core::expert_gemm::override_from_env() == moe_core::expert_gemm::Override::w4a4;
+}
 inline moe_core::grouped_w4a4::Activations admit_mini_moe_w4a4(const profile::Resolution& tier, std::string_view backend) {
     if (mini_prompt_fp8_attention(tier) && backend != "cuda")
         throw std::invalid_argument("STRIX_INK_PREFILL_FP8=attn requires CUDA sm120");
-    return admit_mini_moe_w4a4(mini_moe_w4a4_class(tier), backend);
+    const auto selected = mini_moe_w4a4_class(tier);
+    if (selected == moe_core::grouped_w4a4::Activations::bf16 && mini_table_iu4(backend))
+        return admit_mini_moe_w4a4(moe_core::grouped_w4a4::Activations::iu4_rot, backend);
+    return admit_mini_moe_w4a4(selected, backend);
 }
 
 // The charged re-probe episodes this backend's build runs: the model TOML's [drafter.policy.probe_loss] row for it
@@ -1138,6 +1148,8 @@ inline moe_core::grouped_w4a4::Activations mini_prompt_moe(const MiniWeightOptio
 inline bool mini_prompt_moe_may_select(const MiniWeightOptions& options, std::string_view device,
                                        moe_core::grouped_w4a4::Activations wanted, const MiniPromptExecution& run = {}) {
     if (mini_moe_w4a4_class(profile::resolve(kMiniProfile, options.tier)) == wanted) return true;
+    if (wanted == moe_core::grouped_w4a4::Activations::iu4_rot && mini_table_iu4(run.backend))
+        return true;
     // Probe at the row's effective lower edge (a narrowed band starts above min_context); a row with no usable edge
     // (ladder_min_context 0) selects nothing.
     for (const auto& row : kMiniProfile.ladder) {

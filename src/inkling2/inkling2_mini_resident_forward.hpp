@@ -512,7 +512,7 @@ private:
                                                             visit_state_.tape[path], residual_,
                                                             block_start ? MiniConstRows{} : MiniConstRows(hidden_),
                                                             block_start ? nullptr : &readout);
-                    mlp_read = mlp_normed = readout.done;
+                    mlp_read_ = mlp_normed_ = readout.done;
                     attended = true;
                 }
             }
@@ -771,7 +771,6 @@ private:
     unsigned visit_first_ = 0U, visit_last_ = kLogicalVisits;
 
 public:
-public:
     struct StageProgram {
         unsigned first_row;
         unsigned rows;
@@ -876,7 +875,6 @@ public:
         dispatch(end);
     }
 
-private:
     // Contiguous appends run visits [first, last) only (a pair prefill stage on a visit cut; packed batches stay whole).
     void set_visits(unsigned first, unsigned last) {
         if (first >= last || last > kLogicalVisits) throw std::invalid_argument("invalid Mini visit range");

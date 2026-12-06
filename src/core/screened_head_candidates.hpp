@@ -46,8 +46,12 @@ STRIX_HEAD_CANDIDATE_HD int int8_code(std::uint8_t bits) noexcept {
 
 #undef STRIX_HEAD_CANDIDATE_HD
 
+// Warps of one rescore block: each warp rescores one candidate row at a time. The launch geometry of both backends
+// (screened_head_plan::kPackedPass2Threads) and the kernels' launch bounds come from this value.
+inline constexpr unsigned kRescoreWaves = 4U;
+
 #if defined(__CUDACC__) || defined(__HIPCC__)
-// Four waves per block, one candidate per wave. Overflow replays the
+// kRescoreWaves waves per block, one candidate per wave. Overflow replays the
 // complete packed image through the same arithmetic and the usual pick.
 template <Format Kind, bool Tiled = false, class Sum, class Transform>
 __device__ __forceinline__ void rescore(View view, unsigned width, unsigned rows, unsigned capacity,
@@ -55,7 +59,7 @@ __device__ __forceinline__ void rescore(View view, unsigned width, unsigned rows
     const bool all = count > capacity;
     const unsigned n = all ? rows : count;
     const unsigned lane = threadIdx.x % 32U;
-    for (unsigned i = blockIdx.x * 4U + threadIdx.x / 32U; i < n; i += gridDim.x * 4U) {
+    for (unsigned i = blockIdx.x * kRescoreWaves + threadIdx.x / 32U; i < n; i += gridDim.x * kRescoreWaves) {
         const unsigned row = all ? i : ids[i];
         float dot = 0.0F;
         if constexpr (Kind == Format::int8_row) {

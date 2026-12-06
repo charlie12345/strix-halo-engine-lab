@@ -84,7 +84,7 @@ struct HipMtpGreedyRuntime::Impl {
     std::unique_ptr<QualifiedMtpDraftBackend> backend;
     bool busy=false,failed=false,cycled=false;
     float min_probability=0.0F;
-    spec::MtpDepthPolicy depth_policy;
+    spec::MtpConfidenceDepth confidence_depth;
     bool group_by_depth=false;
     // The drafts of the cycle in progress (between begin_cycle_draft and finish_cycle).
     std::vector<std::uint32_t> candidates;
@@ -227,9 +227,9 @@ void HipMtpGreedyRuntime::set_draft_min_probability(float p) {
     auto& i=*impl_;require(!i.busy && !i.cycled && p>=0.0F && p<=1.0F,"MTP draft minimum probability is set once in [0, 1] before cycles");
     i.min_probability=p;
 }
-void HipMtpGreedyRuntime::set_draft_depth_policy(spec::MtpDepthPolicy policy) {
+void HipMtpGreedyRuntime::set_draft_confidence_depth(spec::MtpConfidenceDepth policy) {
     auto& i=*impl_;require(!i.busy && !i.cycled,"MTP draft depth policy must be set before cycles");
-    i.depth_policy=policy;
+    i.confidence_depth=policy;
 }
 void HipMtpGreedyRuntime::set_depth_grouping(bool enabled) noexcept {impl_->group_by_depth=enabled;}
 bool HipMtpGreedyRuntime::depth_grouping() const noexcept {return impl_->group_by_depth;}
@@ -305,8 +305,8 @@ std::uint32_t HipMtpGreedyRuntime::draft_begin(const HipMtpTargetHiddenTicket& i
     // the window and context rows may still fill it.
     if(i.depth_max)limit=std::min(limit,i.depth_max);
     const auto sampler=i.target->token_sampler();
-    const auto depth_policy=sampler?spec::MtpDepthPolicy{}:i.depth_policy;
-    const auto depth=depth_policy.limit(static_cast<std::uint32_t>(std::min<std::uint64_t>(
+    const auto confidence_depth=sampler?spec::MtpConfidenceDepth{}:i.confidence_depth;
+    const auto depth=confidence_depth.limit(static_cast<std::uint32_t>(std::min<std::uint64_t>(
         std::min(limit,budget-1),std::min<std::uint64_t>(remaining-1,i.target->retained_rows()-3))));
     i.candidates.clear();i.probabilities.clear();i.lookup_drafts.clear();i.external_first=SIZE_MAX;
     if(sampler) i.ngram_acceptance.clear();
@@ -359,9 +359,9 @@ std::uint32_t HipMtpGreedyRuntime::draft_begin(const HipMtpTargetHiddenTicket& i
             i.ds.open=i.mtp->propose_chain_begin(i.plan,i.activation,*i.session,i.draft,0U,i.min_probability,{});
             for(const auto p:i.ngram_acceptance)i.probabilities.push_back(static_cast<float>(p));
         } else if(i.mtp->draft_head()) {
-            if(!sampler && (depth_policy.enabled() || !i.candidates.empty()) && !survival && !full_chain) {
+            if(!sampler && (confidence_depth.enabled() || !i.candidates.empty()) && !survival && !full_chain) {
                 i.ds.open=i.mtp->propose_chain_begin(i.plan,i.activation,*i.session,i.draft,depth,
-                    depth_policy.enabled()?0.0F:i.min_probability,{},i.candidates,depth_policy);
+                    confidence_depth.enabled()?0.0F:i.min_probability,{},i.candidates,confidence_depth);
             } else i.ds.open=i.mtp->propose_chain_begin(i.plan,i.activation,*i.session,i.draft,depth,
                 full_chain || survival?0.0F:i.min_probability,keep);
         } else i.candidates=i.backend->propose_candidates(*i.session,i.draft,depth);
@@ -394,7 +394,7 @@ void HipMtpGreedyRuntime::draft_end() {
         if(i.ds.open) {i.candidates=i.mtp->propose_chain_finish();i.ds.open=false;}
         else if(i.mtp->draft_head() && !i.ds.copy_first) i.candidates.clear();
         if(survival || (i.window && i.window->depth_controller())) {
-            const auto steps=i.context_first || i.depth_policy.enabled()
+            const auto steps=i.context_first || i.confidence_depth.enabled()
                 ? i.mtp->execution_stats().full_forward_rows-i.ds.forward_start
                 : i.ds.copy_first?0U:i.candidates.size();
             i.window->note_draft(static_cast<std::uint32_t>(steps),

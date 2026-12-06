@@ -441,7 +441,7 @@ struct HipMtpRuntime::Impl {
         std::uint32_t requested=0,depth=0,k=0;float min_probability=0.0F;
         std::function<bool(std::span<const float>)> keep;
         std::span<const std::uint32_t> lookup_prefix;
-        spec::MtpDepthPolicy depth_policy;
+        spec::MtpConfidenceDepth confidence_depth;
         bool device_draft=false,stop=false;
         const std::uint16_t* hidden=nullptr;
     } cs;
@@ -453,12 +453,12 @@ struct HipMtpRuntime::Impl {
     }
     // False: nothing to draft (depth 0).
     bool chain_begin(std::uint32_t depth,float min_probability,const std::function<bool(std::span<const float>)>& keep_drafting,
-        std::span<const std::uint32_t> lookup_prefix={},spec::MtpDepthPolicy depth_policy={}) {
+        std::span<const std::uint32_t> lookup_prefix={},spec::MtpConfidenceDepth confidence_depth={}) {
         require(draft && checkpoint.live() && !active && !validation && candidates.empty() &&
             depth<=owner->budget().maximum_candidate_depth,"MTP draft chain requires a fresh bounded proposal");
         require(lookup_prefix.empty() || (lookup_prefix.size()<depth && !sampler),
             "MTP lookup prefix needs a remaining greedy head step");
-        require(!depth_policy.enabled() || (!sampler && depth<=depth_policy.limit(depth)),
+        require(!confidence_depth.enabled() || (!sampler && depth<=confidence_depth.limit(depth)),
             "MTP confidence depth requires a bounded greedy head chain");
         sampled.clear();
         if(!depth) {owner->settle_deferred();return false;}
@@ -478,7 +478,7 @@ struct HipMtpRuntime::Impl {
         try {
             void* stream=owner->stream();
             cs=ChainState{};cs.requested=cs.depth=depth;cs.min_probability=min_probability;cs.keep=keep_drafting;
-            cs.lookup_prefix=lookup_prefix;cs.depth_policy=depth_policy;
+            cs.lookup_prefix=lookup_prefix;cs.confidence_depth=confidence_depth;
             cs.hidden=reinterpret_cast<const std::uint16_t*>(owner->view(HipMtpBuffer::hidden0).address);
             copy(owner->view(HipMtpBuffer::wide_current),checkpoint.anchor->view());
             draft->begin_chain();
@@ -555,9 +555,9 @@ struct HipMtpRuntime::Impl {
         try {
             const auto k=cs.k++;
             if(k<cs.lookup_prefix.size()) return true;
-            if(cs.depth_policy.enabled()) {
+            if(cs.confidence_depth.enabled()) {
                 draft->wait_step(k,batch_stream?static_cast<void*>(batch_stream):owner->stream());
-                if(!cs.depth_policy.accepts(draft->probability(k))) {
+                if(!cs.confidence_depth.accepts(draft->probability(k))) {
                     cs.depth=k;cs.stop=true;return false;
                 }
             }
@@ -990,11 +990,11 @@ std::vector<std::uint32_t> HipMtpRuntime::propose_chain(const QualifiedMtpDraftP
 bool HipMtpRuntime::propose_chain_begin(const QualifiedMtpDraftPlan& plan,const ActivatedMtpDraftPlan& activated,
     const SerialSessionContext& target,const DraftProposalStateContext& proposal,std::uint32_t depth,float min_probability,
     const std::function<bool(std::span<const float>)>& keep_drafting,
-    std::span<const std::uint32_t> lookup_prefix,spec::MtpDepthPolicy depth_policy) {
+    std::span<const std::uint32_t> lookup_prefix,spec::MtpConfidenceDepth confidence_depth) {
     auto& p=*impl_;p.qualification(plan,activated);
     validate_mtp_draft_proposal_phase(p.owner->binding(),proposal,target,DraftProposalStatePhase::proposal_active);
     require(p.checkpoint.live() && same_session(target,p.checkpoint.anchor->committed_session()),"MTP draft chain does not match its native cycle");
-    return p.chain_begin(depth,min_probability,keep_drafting,lookup_prefix,depth_policy);
+    return p.chain_begin(depth,min_probability,keep_drafting,lookup_prefix,confidence_depth);
 }
 namespace {
 bool draft_batch_env_branches() {

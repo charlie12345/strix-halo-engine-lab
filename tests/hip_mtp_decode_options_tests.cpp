@@ -351,7 +351,7 @@ void campaign_defaults_contract(){
     const auto first=parse(mode).mtp;
     const auto batch_first=mtp_batch_lookup(first,nullptr,true);
     require(first.ngram_lookup_first && first.ngram_context && !first.ngram_copy_edit && !first.ngram_wide_only &&
-        batch_first.on && !batch_first.default_context && !first.depth_policy.enabled(),
+        batch_first.on && !batch_first.default_context && !first.confidence_depth.enabled(),
         "lookup-first is the explicit CLI and HTTP context source, independent of confidence depth");
     auto depth=mode;
     depth.push_back("--mtp-confidence-cut=0.9");
@@ -359,10 +359,10 @@ void campaign_defaults_contract(){
     depth.insert(depth.end(),{"--profile","exact"});
     reject_as(depth,"MTP confidence depth requires --profile fast or turbo","confidence depth refuses EXACT");
     depth.back()="fast";
-    require(parse(depth).mtp.depth_policy.enabled() && !parse(depth).mtp.depth_policy.accepts(0.8F),
+    require(parse(depth).mtp.confidence_depth.enabled() && !parse(depth).mtp.confidence_depth.accepts(0.8F),
         "FAST resolves the explicit confidence depth");
     depth.back()="turbo";
-    require(parse(depth).mtp.depth_policy.enabled(),"TURBO resolves the same explicit confidence depth");
+    require(parse(depth).mtp.confidence_depth.enabled(),"TURBO resolves the same explicit confidence depth");
     depth.push_back("--mtp-confidence-cut=0.8");
     reject(depth,"confidence depth cannot be specified twice");
     mode=request();mode.push_back("--mtp-ngram-draft=maybe");

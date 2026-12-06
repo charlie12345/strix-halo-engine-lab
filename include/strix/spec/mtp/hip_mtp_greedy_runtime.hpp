@@ -46,7 +46,7 @@ public:
     // Draft chains stop after the first draft below this max softmax probability
     // (0 = full depth); the verifier receives every draft probability.
     void set_draft_min_probability(float);
-    void set_draft_depth_policy(spec::MtpDepthPolicy);
+    void set_draft_confidence_depth(spec::MtpConfidenceDepth);
     // At most this many predictor drafts per cycle (0 = no cap; default STRIX_MTP_DRAFT_DEPTH_MAX): drafts only.
     void set_depth_grouping(bool enabled) noexcept;
     [[nodiscard]] bool depth_grouping() const noexcept;

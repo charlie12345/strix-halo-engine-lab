@@ -2669,7 +2669,7 @@ private:
             if (s.window) s.greedy->use_window_verifier(s.window);
             if (m.draft_chain) {
                 s.greedy->set_draft_min_probability(mtp_draft_min_probability(m));
-                if (!s.request.constraint) s.greedy->set_draft_depth_policy(m.depth_policy);
+                if (!s.request.constraint) s.greedy->set_draft_confidence_depth(m.confidence_depth);
                 s.greedy->set_depth_grouping(!s.request.sampler && m.shared_decode_policy.group_by_depth);
             }
             s.wide_ok = !wide_rows.empty() && enable_wide && !s.request.constraint && !s.request.sampler && s.window &&
@@ -3173,7 +3173,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
         const auto ngram_wanted=[&](bool forced){
             return forced || (mtp_ngram_draft_admissible(m) && window && !window->survival_controller());
         };
-        if((m.ngram_lookup_first || m.depth_policy.enabled()) &&
+        if((m.ngram_lookup_first || m.confidence_depth.enabled()) &&
            (hip_mtp_survival_controller() || hip_mtp_full_chain_diagnostic()))
             throw std::invalid_argument("MTP lookup-first and confidence depth exclude survival and full-chain diagnostics");
         const auto ngram_config=[]{
@@ -3385,7 +3385,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                         if(q.constraint)q.constraint->set_execution(route.mtp?"mtp-host":"serial-host",route.fallback?route.fallback:"");
                         if((!q.constraint || route.mtp) && window)greedy.use_window_verifier(window);
                         if(m.draft_chain)greedy.set_draft_min_probability(mtp_draft_min_probability(m));
-                        if(!q.constraint)greedy.set_draft_depth_policy(m.depth_policy);
+                        if(!q.constraint)greedy.set_draft_confidence_depth(m.confidence_depth);
                         // n-gram extension per request (D-055): the request's "ngram_draft" (true = on where admissible,
                         // false = off), else the engine's mode.
                         if(!q.constraint && window && !window->survival_controller() && m.draft_chain) {
@@ -3961,7 +3961,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
         HipMtpGreedyRuntime greedy(runtime,qualified,activated,target,session,r,dispatcher,parents);
         if(window && !qualify)greedy.use_window_verifier(window);
         if(m.draft_chain)greedy.set_draft_min_probability(mtp_draft_min_probability(m));
-        greedy.set_draft_depth_policy(m.depth_policy);
+        greedy.set_draft_confidence_depth(m.confidence_depth);
         if(!qualify && !m.ngram_off && (!sampler ? ngram_wanted(m.ngram_draft) :
             !sampler->coupled() && m.ngram_draft && m.sample_speculation)) enable_ngram(greedy,options.tokens);
         if(!qualify && sampler && !sampler->coupled() && m.sample_speculation &&

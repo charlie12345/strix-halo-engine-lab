@@ -11,10 +11,10 @@
 namespace strix::spec {
 
 // Proposal scheduling only. The target still decides every emitted token.
-class MtpDepthPolicy {
+class MtpConfidenceDepth {
 public:
-    static MtpDepthPolicy resolve(profile::Name tier, std::optional<double> threshold) {
-        MtpDepthPolicy policy;
+    static MtpConfidenceDepth resolve(profile::Name tier, std::optional<double> threshold) {
+        MtpConfidenceDepth policy;
         if (!threshold) return policy;
         if (!std::isfinite(*threshold) || *threshold < 0.0 || *threshold > 1.0)
             throw std::invalid_argument("MTP confidence threshold must be in [0, 1]");

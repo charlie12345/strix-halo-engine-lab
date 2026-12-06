@@ -1,7 +1,7 @@
 #include "strix/mtp_depth_window_controller.hpp"
 #include "strix/serial_request.hpp"
 #include "strix/spec/mtp/mtp_decode_policy.hpp"
-#include "strix/spec/mtp/mtp_depth_policy.hpp"
+#include "strix/spec/mtp/mtp_confidence_depth.hpp"
 #include <array>
 #include <cmath>
 #include <cstdlib>
@@ -48,12 +48,12 @@ int main() {
     const std::array<std::uint8_t,3> all{1,1,1};
     {
         using strix::profile::Name;
-        using strix::spec::MtpDepthPolicy;
-        const auto disabled=MtpDepthPolicy::resolve(Name::standard,{});
+        using strix::spec::MtpConfidenceDepth;
+        const auto disabled=MtpConfidenceDepth::resolve(Name::standard,{});
         expect(!disabled.enabled() && disabled.limit(8U)==8U && disabled.accepts(0.1F),
             "disabled policy preserves incumbent proposal depth and acceptance");
         for(const auto tier:{Name::fast,Name::turbo}) {
-            const auto cut=MtpDepthPolicy::resolve(tier,0.9);
+            const auto cut=MtpConfidenceDepth::resolve(tier,0.9);
             expect(cut.enabled() && cut.limit(8U)==7U && cut.limit(3U)==3U && cut.limit(0U)==0U,
                 "confidence depth honors remaining room and caps at seven");
             expect(cut.accepts(0.9F) && !cut.accepts(std::nextafter(0.9F,0.0F)) &&
@@ -61,11 +61,11 @@ int main() {
                 "the first probability below threshold ends the proposal");
         }
         bool rejected=false;
-        try { static_cast<void>(MtpDepthPolicy::resolve(Name::standard,0.9)); }
+        try { static_cast<void>(MtpConfidenceDepth::resolve(Name::standard,0.9)); }
         catch(const std::invalid_argument&) { rejected=true; }
         expect(rejected,"EXACT refuses an explicit experimental confidence cut");
         rejected=false;
-        try { static_cast<void>(MtpDepthPolicy::resolve(Name::fast,1.01)); }
+        try { static_cast<void>(MtpConfidenceDepth::resolve(Name::fast,1.01)); }
         catch(const std::invalid_argument&) { rejected=true; }
         expect(rejected,"the confidence threshold must be a probability");
     }

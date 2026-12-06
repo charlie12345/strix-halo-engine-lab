@@ -44,7 +44,7 @@
 #include "strix/spec/wide_window.hpp"
 #include "strix/mtp_depth_window_controller.hpp"
 #include "strix/spec/mtp/mtp_decode_policy.hpp"
-#include "strix/spec/mtp/mtp_depth_policy.hpp"
+#include "strix/spec/mtp/mtp_confidence_depth.hpp"
 #include "strix/spec/mtp/hip_mtp_draft_head.hpp"
 #include <cerrno>
 #include <charconv>
@@ -162,7 +162,7 @@ struct MtpCliOptions {
     std::vector<std::uint32_t> window_rows_set;
     double spec_min_p=-1.0;
     std::optional<double> confidence_cut;
-    spec::MtpDepthPolicy depth_policy;
+    spec::MtpConfidenceDepth confidence_depth;
     spec::MtpDecodePolicy decode_policy, shared_decode_policy;
     std::uint64_t window_arena_bytes=0,window_capture_bytes=0,window_checkpoint_bytes=0,window_total_bytes=0,window_history_intervals=0;
     double max_hidden_error=0.0,max_logit_error=0.0;
@@ -4390,7 +4390,7 @@ inline Options parse_options(
     } else {
         options.product_profile = resolve_request_product_profile(options, options.tokens.size());
     }
-    options.mtp.depth_policy=spec::MtpDepthPolicy::resolve(
+    options.mtp.confidence_depth=spec::MtpConfidenceDepth::resolve(
         options.product_profile_requested.value_or(profile::Name::standard),options.mtp.confidence_cut);
     // KV precision: native BF16 in every tier (no FP8 here, so turbo keeps BF16 with a note); only --kv changes it.
     options.kv = strix::session::kv_precision::resolve(options.product_profile.profile, options.kv_request,

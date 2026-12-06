@@ -3,6 +3,7 @@
 #include "strix/numeric/bf16_bits.hpp"
 #include "core/gemv_tree.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/levers.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include <iostream>
 #include "strix/hip_qwen_dpp_reduce.hpp"
@@ -114,7 +115,7 @@ struct Warmer {
         window_rows = 0, matched_rows = 0, pending_at_window = 0;
     double warm_ms = 0, ahead_ms = 0, warm_wait_ms = 0;
     unsigned long long ahead_n = 0;
-    bool timing = std::getenv("STRIX_CYCLE_TIMING") != nullptr;
+    bool timing = ::strix::levers::raw("STRIX_CYCLE_TIMING") != nullptr;
     ~Warmer() {
         {
             const std::lock_guard lock(mutex);
@@ -188,7 +189,7 @@ Warmer& warmer() {
 
 bool enabled() noexcept {
     static const bool on = qpf2k::ple_window_warm_switch(
-        std::getenv("STRIX_PLE_WINDOW_WARM"), std::getenv("STRIX_QPF2K_DEFAULTS"), std::getenv("STRIX_BASELINE"));
+        ::strix::levers::raw("STRIX_PLE_WINDOW_WARM"), ::strix::levers::raw("STRIX_QPF2K_DEFAULTS"), ::strix::levers::raw("STRIX_BASELINE"));
     return on;
 }
 void begin(std::uint32_t token) noexcept {
@@ -3095,7 +3096,7 @@ void HipPleKnownWindow::stage_serve(std::span<const ExecutionDispatchContext> ro
     if(!enabled || !w.prefill || rows.size()<32U || ple_reclaim::active() || w.stage.active) return;
     const auto workers=ple_detail::serve_stage_workers(std::thread::hardware_concurrency());
     if(!workers) return;
-    const char* copy=std::getenv("STRIX_MODEL_COPY_ALL");
+    const char* copy=::strix::levers::raw("STRIX_MODEL_COPY_ALL");
     if(copy && copy[0] && copy[0]!='0') return;
     auto* backend=dynamic_cast<FileMappedPleLookupBackend*>(rows[0].resources->ple_lookup);
     if(!backend || backend->residency() || (rows[0].resources->ple_prefetch && rows[0].resources->ple_prefetch->active)) return;
@@ -3391,7 +3392,7 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
     }
     if (!w.prefill) {
         // STRIX_CYCLE_TIMING=1: host time of a window's PLE prepare + hash + gather, printed at exit.
-        struct Totals { double ms = 0, prep = 0; unsigned long long n = 0; bool on = std::getenv("STRIX_CYCLE_TIMING") != nullptr;
+        struct Totals { double ms = 0, prep = 0; unsigned long long n = 0; bool on = ::strix::levers::raw("STRIX_CYCLE_TIMING") != nullptr;
             ~Totals() { if (on && n) std::fprintf(stderr, "window PLE host prepare+gather: %llu x %.4f ms (prepare %.4f ms)\n", n,
                 ms / static_cast<double>(n), prep / static_cast<double>(n)); } };
         static Totals totals;

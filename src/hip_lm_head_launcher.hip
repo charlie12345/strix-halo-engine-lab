@@ -3,6 +3,7 @@
 #include "strix/numeric/bf16_bits.hpp"
 #include "core/gemv_tree.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/levers.hpp"
 #include "strix/hip_qwen_dpp_reduce.hpp"
 #include "strix/qpf2k_defaults.hpp"
 #include "strix/hip_mtp_native_validation.hpp"
@@ -939,7 +940,7 @@ void launch_lean_lm_head_rows(const LmHeadRowsViews& views, const void* weights,
 
 int lm_head_rows_wide_mode() {
     static const int wide = [] {
-        const char* v = std::getenv("STRIX_LM_HEAD_ROWS_WIDE");
+        const char* v = ::strix::levers::raw("STRIX_LM_HEAD_ROWS_WIDE");
         return !v ? 0 : std::string_view(v) == "w16" ? 1 : std::string_view(v) == "direct" ? 2 : 0;
     }();
     return wide;
@@ -1758,7 +1759,7 @@ void lm_head_known_window_rows_launch(std::span<const ExecutionDispatchContext> 
 // cover the head rows in order; anything else takes the separate launches.
 bool lm_head_rows_with_greedy_fused(std::span<const ExecutionDispatchContext> rows,
     const HipLmHeadLauncherConfig& config, std::span<const HipLmHeadGreedyRows> greedy) {
-    static const bool enabled = [] { const char* v = std::getenv("STRIX_LM_HEAD_FUSED_GREEDY"); return !v || v[0] != '0'; }();
+    static const bool enabled = [] { const char* v = ::strix::levers::raw("STRIX_LM_HEAD_FUSED_GREEDY"); return !v || v[0] != '0'; }();
     const auto h = config.hidden_size, v = config.vocab_size;
     // In-process A/B: STRIX_COHORT_AB_OFF=headgreedy.
     if (!enabled || known_window_cohort_feature_off("headgreedy") || rows.size() < 5U || rows.size() > lm_head_cohort_max_rows || lean_rows_admitted(config, rows.size())) return false;

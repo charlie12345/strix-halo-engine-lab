@@ -190,7 +190,7 @@
 {"src/minimax/engine/deployment.hpp", 0xa8eb8e035ac39158ULL},
 {"src/minimax/engine/draft_lin.hip", 0xbc7d9442e8c99485ULL},
 {"src/minimax/engine/draft_lin.hpp", 0x2194ef9f2d43e066ULL},
-{"src/minimax/engine/engine.hip", 0x4edb53daa2b2c63bULL},
+{"src/minimax/engine/engine.hip", 0x07d8ef68ff68ad54ULL},
 {"src/minimax/engine/engine_decode.hip", 0x9aaee91471bcddd1ULL},
 {"src/minimax/engine/engine_impl.hpp", 0x24b87613535d0702ULL},
 {"src/minimax/engine/engine_prefill.hip", 0x7b533c0d1830f8a4ULL},

@@ -1,8 +1,8 @@
 #pragma once
 // Candidate FAST_I4 chain. Bindings name model geometry, row maps and nonlinear arithmetic;
 // all gather/transform/quantise, paired mainloops and output accumulation live on this core.
-#include "strix/levers.hpp"
 #include "tiled_core.hpp"
+#include "strix/levers.hpp"
 #include "activation_quant.hpp"
 #include "linear_plan.hpp"
 #include "strix/hip/legacy_launch.hpp"

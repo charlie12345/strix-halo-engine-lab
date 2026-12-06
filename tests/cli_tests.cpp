@@ -345,11 +345,19 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
         std::vector<std::string> args;
         q4turbo.append_options(args);
         require(q4turbo.model_file == "qwen4fix4-g5.gguf" && q4turbo.model_pack == "qwen4-udplus-g5-q5ple-v1" &&
-                    args == std::vector<std::string>{"--profile", "fast", std::string(profile::turbo::kProfileModelOption),
+                    args == std::vector<std::string>{"--profile", "turbo", std::string(profile::turbo::kProfileModelOption),
                                                      "qwen4fix4-g5.gguf", std::string(profile::turbo::kProfileModelPackOption),
                                                      "qwen4-udplus-g5-q5ple-v1"},
                 "Qwen4 HIP TURBO projects the G5 model file and its pack id as a default");
         require(q4turbo.config.find("model_file") != nullptr, "the receipt configuration states the TURBO model file");
+        for (const auto* backend : {"hip", "cuda"}) {
+            std::vector<std::string> fast_args, implicit_args;
+            profile::resolve_model_preset(qwen4, Name::fast, backend).append_options(fast_args);
+            profile::resolve_model_preset(qwen4, std::nullopt, backend).append_options(implicit_args);
+            require(fast_args == std::vector<std::string>{"--profile", "fast"} &&
+                    implicit_args == std::vector<std::string>{"--profile", "exact"},
+                    "Qwen4 keeps its FAST and implicit EXACT presets");
+        }
         for (const auto* option : {"--turbo-weights-pack", "--turbo-weights-profile-pack", "--turbo-weights"}) {
             std::vector<std::string> explicit_weights{option, "x"};
             q4turbo.append_options(explicit_weights);

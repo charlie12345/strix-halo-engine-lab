@@ -45,17 +45,30 @@ struct Env {
 int main() {
     const std::array<std::uint8_t,3> all{1,1,1};
     {
-        using strix::spec::flash_mtp_decode_policy;
-        const auto solo = flash_mtp_decode_policy("gfx1151:xnack-", 1U, true, true);
-        const auto shared = flash_mtp_decode_policy("gfx1150", 4U, true, true);
+        using strix::spec::mtp_decode_declaration;
+        using strix::spec::mtp_decode_policy;
+        const auto flash = mtp_decode_declaration("qwen3.8-flash-next");
+        const auto qwen4 = mtp_decode_declaration("qwen4-35b-a3b");
+        expect(!qwen4.empty() && qwen4 != flash && mtp_decode_declaration("qwen3.8-27b").empty(),
+            "declarations are selected by model name and unknown models have no candidate");
+        const auto solo = mtp_decode_policy(flash, "gfx1151:xnack-", 1U, true, true);
+        const auto shared = mtp_decode_policy(flash, "gfx1150", 4U, true, true);
         expect(solo.confidence_cut == .8F && !solo.group_by_depth && solo.require_width_identity,
             "solo gfx115x resolves the declared 0.8 cut and its identity requirement");
         expect(!shared.confidence_cut && shared.group_by_depth && shared.proposal_vocabulary_rows == 32768U,
             "shared gfx115x groups by depth with a capped proposal vocabulary");
-        expect(!flash_mtp_decode_policy("gfx11510", 1U, true, true).confidence_cut &&
-            !flash_mtp_decode_policy("gfx1201", 4U, true, true).group_by_depth &&
-            !flash_mtp_decode_policy("gfx1151", 4U, false, true).group_by_depth &&
-            !flash_mtp_decode_policy("gfx1151", 4U, true, false).group_by_depth,
+        const auto qwen4_solo = mtp_decode_policy(qwen4, "gfx1151", 1U, true, true);
+        const auto qwen4_shared = mtp_decode_policy(qwen4, "gfx1151", 4U, true, true);
+        expect(qwen4_solo.confidence_cut == .8F && !qwen4_solo.group_by_depth &&
+            qwen4_solo.proposal_vocabulary_rows == 32768U && qwen4_solo.require_width_identity &&
+            !qwen4_shared.confidence_cut && qwen4_shared.group_by_depth &&
+            qwen4_shared.proposal_vocabulary_rows == 32768U && qwen4_shared.require_width_identity,
+            "Qwen4 binds its own solo and shared decode rows");
+        expect(!mtp_decode_policy(flash, "gfx11510", 1U, true, true).confidence_cut &&
+            !mtp_decode_policy(qwen4, "gfx1201", 4U, true, true).group_by_depth &&
+            !mtp_decode_policy(qwen4, "gfx1151", 4U, false, true).group_by_depth &&
+            !mtp_decode_policy(qwen4, "gfx1151", 4U, true, false).group_by_depth &&
+            !mtp_decode_policy({}, "gfx1151", 4U, true, true).group_by_depth,
             "wrong devices, sampled lanes and the off switch keep the baseline policy");
 
         C c({2,4,8}, solo.confidence_cut.value());

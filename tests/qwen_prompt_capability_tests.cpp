@@ -10,6 +10,7 @@
 // 5. The served shared-expert cohort staging layout follows the contract (Flash Next = former literals, Qwen4 own).
 #include "../apps/qwen_prompt_organization.hpp"
 #include "strix/decode_numerical_profile.hpp"
+#include "strix/env_arms.hpp"
 #include "strix/known_window_geometry.hpp"
 #include "strix/shared_serving_geometry.hpp"
 
@@ -96,6 +97,39 @@ int main() try {
     const auto q4 = ModelContract::qwen4_35b_a3b();
     expect(q4.validate().empty(), "qwen4 contract validates");
 
+    {
+        const auto arms = env_arms::parse(
+            "off:STRIX_MTP_DECODE_POLICY=0+STRIX_MTP_FLASH_POLICY=0;"
+            "on:STRIX_MTP_DECODE_POLICY=1+STRIX_MTP_FLASH_POLICY=0+STRIX_MTP_DECODE_CONFIDENCE=1+STRIX_MTP_DECODE_VOCAB=1");
+        Options cli;
+        cli.mtp.enabled = cli.mtp.draft_chain = cli.mtp.window_prefix = true;
+        cli.profile_device_class = "gfx1151";
+        cli.product_profile_requested = profile::Name::fast;
+        env_arms::apply(arms, arms.arms[0]);
+        resolve_mtp_decode_policies(cli, q4);
+        expect(!cli.mtp.decode_policy.confidence_cut && cli.mtp.decode_policy.proposal_vocabulary_rows == 0U,
+            "per-model draft decode policy is opt-in");
+        env_arms::apply(arms, arms.arms[1]);
+        resolve_mtp_decode_policies(cli, q4);
+        auto server = cli;
+        server.http_serve = true;
+        resolve_mtp_decode_policies(server, q4);
+        expect(cli.mtp.decode_policy.confidence_cut == .8F &&
+            cli.mtp.decode_policy.confidence_cut == server.mtp.decode_policy.confidence_cut &&
+            cli.mtp.decode_policy.proposal_vocabulary_rows == server.mtp.decode_policy.proposal_vocabulary_rows &&
+            cli.mtp.decode_policy.require_width_identity && server.mtp.decode_policy.require_width_identity,
+            "Qwen4 CLI and single-slot HTTP resolve the same candidate draft policy");
+        server.http_batch = 4;
+        resolve_mtp_decode_policies(server, q4);
+        expect(server.mtp.decode_policy.group_by_depth && !server.mtp.decode_policy.confidence_cut,
+            "batched HTTP resolves Qwen4's shared row");
+        cli.product_profile_requested = profile::Name::standard;
+        resolve_mtp_decode_policies(cli, q4);
+        expect(!cli.mtp.decode_policy.require_width_identity && cli.mtp.decode_policy.proposal_vocabulary_rows == 0U,
+            "the generic switch keeps EXACT's incumbent drafter policy");
+        env_arms::restore(arms);
+    }
+
     // 1. Geometry: Flash Next == the planner's former literals.
     {
         const auto g = KnownWindowGeometry::of(fn);
@@ -164,8 +198,11 @@ int main() try {
             !qwen_lever::prompt_moe_wmma(true, true, Tier::exact) && !qwen_lever::prompt_moe_wmma(true, true, Tier::quality) &&
             !qwen_lever::prompt_moe_wmma(false, true, Tier::fast) && !qwen_lever::prompt_moe_wmma(true, false, Tier::turbo),
             "STRIX_QWEN_PROMPT_MOE_WMMA: FAST/TURBO with the grouped MoE only, never EXACT/quality");
-        expect((strix::kFastPrefillMoeKQuant & strix::kFastPrefillKnown) == 0U,
+        expect((strix::kFastPrefillPromptMoe & strix::kFastPrefillKnown) == 0U,
             "the prompt MoE WMMA component has no --prefill-fast-components spelling");
+        NumericalProfilePair pair;
+        pair.fast_components = kFastPrefillMoeKQuantBF16;
+        expect(!numerical_profile_pair_admitted(pair), "BF16 slot dots need the K-quant prompt route");
         // Flash Next-shaped beta/alpha (48 heads) inside a Qwen4 file: GDN rows refused with the reason.
         const auto wrong = prompt_manifest(q4, 48U);
         const auto w = qwen_lever::prompt_capability(q4, wrong, full_decode());
@@ -316,6 +353,23 @@ int main() try {
                 const auto scored = resolve_effective_config({score, {}, false}, q4, info, file, "other-content", caps, memory);
                 const auto served = resolve_effective_config({server, {}, false}, q4, info, file, "other-content", caps, memory);
                 const auto cli = resolve_effective_config({prompt, {}, false}, q4, info, file, "other-content", caps, memory);
+                prompt.prompt_moe_wmma_bf16_request = server.prompt_moe_wmma_bf16_request = true;
+                const auto bf16_cli = resolve_effective_config({prompt, {}, false}, q4, info, file, "other-content", caps, memory);
+                const auto bf16_served = resolve_effective_config({server, {}, false}, q4, info, file, "other-content", caps, memory);
+                const auto bf16_pair = numerical_profile_pair(bf16_cli.options);
+                const auto base_pair = numerical_profile_pair(cli.options);
+                const bool compact = wmma && tier != "exact";
+                expect(!cli.options.prompt_moe_wmma_bf16 && bf16_cli.options.prompt_moe_wmma_bf16 == compact &&
+                    bf16_served.options.prompt_moe_wmma_bf16 == compact &&
+                    numerical_profile_pair_admitted(bf16_pair) &&
+                    numerical_profile_pair_identity(bf16_pair) == numerical_profile_pair_identity(numerical_profile_pair(bf16_served.options)) &&
+                    (numerical_profile_pair_identity(bf16_pair) != numerical_profile_pair_identity(base_pair)) == compact,
+                    "BF16 raw dots are opt-in, tier-gated and have a shared CLI/server identity for " + std::string(tier));
+                if (compact) {
+                    prompt.prefill_exact_fp16 = true;
+                    const auto master_off = resolve_effective_config({prompt, {}, false}, q4, info, file, "other-content", caps, memory);
+                    expect(!master_off.options.prompt_moe_wmma_bf16, "exact FP16 master switch disables BF16 raw dots");
+                }
                 expect(scored.admitted && scored.error.empty() && teacher_forced_tiled(scored.options),
                     "teacher scorer admits the capability prompt: " + scored.reason + " " + scored.error);
                 expect(served.options.automatic_prefill && cli.options.automatic_prefill &&

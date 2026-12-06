@@ -2899,7 +2899,8 @@ KQuantPromptScratch& kquant_prompt_scratch(){static KQuantPromptScratch s;return
 struct KQuantPromptLayout {
     std::size_t codes,deltas,sums,status,output,clear,down_codes,down_deltas,down_sums,rawdots,csr,bytes;
 };
-KQuantPromptLayout kquant_prompt_layout(unsigned rows,unsigned hidden,unsigned inter,unsigned experts,unsigned top_k) {
+KQuantPromptLayout kquant_prompt_layout(unsigned rows,unsigned hidden,unsigned inter,unsigned experts,unsigned top_k,
+    bool compact_rawdots=false) {
     const auto align=[](std::size_t n){return (n+255U)/256U*256U;};
     const std::size_t R=rows,H=hidden,I=inter,K=top_k;
     KQuantPromptLayout l{};
@@ -2908,7 +2909,7 @@ KQuantPromptLayout kquant_prompt_layout(unsigned rows,unsigned hidden,unsigned i
     l.codes=take(R*H);l.deltas=take(R*(H/32U)*4U);l.sums=take(R*(H/32U)*4U);l.status=take(R*256U);
     l.output=take(R*K*2U*I*4U);l.clear=take(R*H*4U);
     l.down_codes=take(R*K*I);l.down_deltas=take(R*K*(I/32U)*4U);l.down_sums=take(R*K*(I/32U)*4U);
-    l.rawdots=take(R*K*H*4U);
+    l.rawdots=take(R*strix::moe_route_row_bytes(hidden,top_k,compact_rawdots));
     l.csr=take(q51_known_rows::scratch_layout(rows,experts,top_k,true).bytes);
     l.bytes=at;
     return l;
@@ -2921,16 +2922,21 @@ __device__ __forceinline__ unsigned kquant_prompt_bf16(float x) {
 }
 // out[r][2p..2p+1] = BF16(sum over k ascending of w[r][k] * raw[r][k][2p..2p+1]), an FP32 fmaf chain from 0.
 // status_or (optional): the OR of every row's envelope status word (row r at status + 64r).
-__global__ __launch_bounds__(256) void kquant_prompt_merge(const float* rawdots,const float* weights,std::uint64_t weight_stride,
+template<class Dot>
+__global__ __launch_bounds__(256) void kquant_prompt_merge(const Dot* rawdots,const float* weights,std::uint64_t weight_stride,
     unsigned char* output,std::uint64_t output_stride,unsigned hidden,unsigned top_k,const unsigned* status,unsigned* status_or) {
     const unsigned r=blockIdx.y,p=blockIdx.x*blockDim.x+threadIdx.x;
     if(status_or&&p==0U&&status[64U*r])atomicOr(status_or,status[64U*r]);
     if(2U*p>=hidden)return;
     const auto* w=reinterpret_cast<const float*>(reinterpret_cast<const unsigned char*>(weights)+r*weight_stride);
-    const float* raw=rawdots+static_cast<std::uint64_t>(r)*top_k*hidden+2U*p;
+    const Dot* raw=rawdots+static_cast<std::uint64_t>(r)*top_k*hidden+2U*p;
     float a=0.0F,b=0.0F;
     for(unsigned k=0;k<top_k;++k) {
-        const float2 v=*reinterpret_cast<const float2*>(raw+static_cast<std::uint64_t>(k)*hidden);
+        const auto* slot=raw+static_cast<std::uint64_t>(k)*hidden;
+        float2 v;
+        if constexpr(std::is_same_v<Dot,std::uint16_t>)
+            v=make_float2(strix::moe_route_bf16_load(slot,0U),strix::moe_route_bf16_load(slot,1U));
+        else v=*reinterpret_cast<const float2*>(slot);
         a=fmaf(w[k],v.x,a);b=fmaf(w[k],v.y,b);
     }
     auto* out=reinterpret_cast<unsigned*>(output+r*output_stride)+p;
@@ -2990,7 +2996,7 @@ void enqueue_kquant_prompt(const KQuantPromptRows& p,hipStream_t stream) {
         const unsigned left=p.rows-r0;
         const unsigned n=left<=kquant_prompt_chunk_rows+15U?left:kquant_prompt_chunk_rows;
         if(n>s.rows)throw std::invalid_argument("K-quant prompt rows: chunk exceeds the reserved rows");
-        const auto l=kquant_prompt_layout(n,p.hidden,p.intermediate,p.experts,p.top_k);
+        const auto l=kquant_prompt_layout(n,p.hidden,p.intermediate,p.experts,p.top_k,p.compact_rawdots);
         if(l.bytes>s.bytes)throw std::invalid_argument("K-quant prompt rows: chunk exceeds the reserved scratch");
         const std::uint64_t H=p.hidden,I=p.intermediate,K=p.top_k;
         const auto at=[&](std::size_t off){return s.base+off;};
@@ -3008,16 +3014,23 @@ void enqueue_kquant_prompt(const KQuantPromptRows& p,hipStream_t stream) {
         v.down_codes={reinterpret_cast<signed char*>(at(l.down_codes)),K*I};
         v.down_deltas={reinterpret_cast<float*>(at(l.down_deltas)),K*I/32U*4U};
         v.down_sums={reinterpret_cast<int*>(at(l.down_sums)),K*I/32U*4U};
-        v.rawdots={reinterpret_cast<float*>(at(l.rawdots)),K*H*4U};
+        v.route_bf16=p.compact_rawdots;
+        v.rawdots={reinterpret_cast<float*>(at(l.rawdots)),strix::moe_route_row_bytes(p.hidden,p.top_k,v.route_bf16)};
         const auto lay=q51_known_rows::scratch_layout(n,p.experts,p.top_k,true);
         const auto csr=[&](std::uint64_t off){return reinterpret_cast<unsigned*>(at(l.csr+off));};
         v.csr={csr(lay.header),csr(lay.offsets),csr(lay.touched),csr(lay.rows),csr(lay.slots),csr(lay.batch_experts),
             csr(lay.batch_begins)};
         enqueue_prefill(rq,v,n,p.hidden,p.gate,p.up,p.down_type,p.down,stream,3);
         const auto out=kquant_prompt_offset(p.output,r0);
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kquant_prompt_merge,dim3((p.hidden/2U+255U)/256U,n),dim3(256),0,stream,
-            static_cast<const float*>(v.rawdots.base),v.route_weights.base,v.route_weights.stride,
-            static_cast<unsigned char*>(out.base),out.stride,p.hidden,p.top_k,static_cast<const unsigned*>(v.status.base),p.status_or);
+        const auto merge=[&]<class Dot>() {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(kquant_prompt_merge<Dot>),
+                dim3((p.hidden/2U+255U)/256U,n),dim3(256),0,stream,
+                static_cast<const Dot*>(v.rawdots.base),v.route_weights.base,v.route_weights.stride,
+                static_cast<unsigned char*>(out.base),out.stride,p.hidden,p.top_k,
+                static_cast<const unsigned*>(v.status.base),p.status_or);
+        };
+        if(v.route_bf16)merge.template operator()<std::uint16_t>();
+        else merge.template operator()<float>();
         hip_check(hipGetLastError(),"K-quant prompt rows merge");
         r0+=n;
     }

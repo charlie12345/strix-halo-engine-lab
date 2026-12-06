@@ -1,8 +1,0 @@
-#pragma once
-#include <string_view>
-
-namespace strix::qwen::profile {
-inline constexpr std::string_view flash_mtp_model = R"strix_toml(
-@STRIX_FLASH_MTP_MODEL@
-)strix_toml";
-}

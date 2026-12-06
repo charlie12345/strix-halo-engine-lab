@@ -361,10 +361,13 @@ void validate_numerical_catalog_config(const ModelContract& model, const HipLaun
         throw std::invalid_argument("HIP catalog Q5K or HC deferred recipe differs from typed numerical profile");
     if (config.dense_a8 != numerical_profile_dense_a8(config.numerical_profile))
         throw std::invalid_argument("HIP catalog dense A8 recipe differs from typed numerical profile");
-    const std::uint32_t fast_profile_components = config.fast_prefill_components & ~kFastPrefillMoeKQuant;
+    const std::uint32_t fast_profile_components = config.fast_prefill_components & ~kFastPrefillPromptMoe;
     if ((fast_profile_components != 0U) != numerical_profile_fast_prefill(config.numerical_profile) ||
         (fast_profile_components & ~kFastPrefillKnown) != 0U)
         throw std::invalid_argument("HIP catalog fast prefill components differ from typed numerical profile");
+    if ((config.fast_prefill_components & kFastPrefillMoeKQuantBF16) &&
+        !(config.fast_prefill_components & kFastPrefillMoeKQuant))
+        throw std::invalid_argument("HIP catalog BF16 K-quant slot dots require K-quant prompt MoE");
     if (config.dense_a8 && (!config.wave8_q8_gdn_input || !config.wave8_q8_gdn_output || !config.wave8_q8_qsa_output ||
                             !config.prefetch_q8_qsa_input || !config.prefetch_q8_shared_expert))
         throw std::invalid_argument("HIP catalog dense A8 requires the wave8/prefetch Q8 organizations it replaces");

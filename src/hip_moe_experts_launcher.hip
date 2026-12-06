@@ -3685,6 +3685,7 @@ static moe_q4k_a8::known_rows::KQuantPromptRows kquant_prompt_rows(const HipMoeE
     p.routes = {x.routes.base, x.routes.row * sizeof(std::uint32_t)};
     p.route_weights = {x.weights.base, x.weights.row * sizeof(float)};
     p.output = {x.output.base, x.output.row * sizeof(std::uint16_t)};
+    p.compact_rawdots = config.prompt_kquant_wmma_bf16;
     return p;
 }
 // One decision for preflight and launch: the envelope runs only when its contract, the reservation made at window setup

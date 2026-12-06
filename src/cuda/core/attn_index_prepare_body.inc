@@ -116,8 +116,9 @@ __device__ __forceinline__ void norm_rope_kernel_body(float* __restrict__ values
     if (f < kRotaryDim) {
         const auto pair = f % kRotaryPairs;
         const float2 c = cs[position * kRotaryPairs + pair];
-        const float ac = __fmul_rn(y, c.x);
-        result = f < kRotaryPairs ? __fmaf_rn(-source[f + kRotaryPairs], c.y, ac) : __fmaf_rn(source[f - kRotaryPairs], c.y, ac);
+        result = f < kRotaryPairs
+                      ? core::row_math::rotate_half_fma<false>(y, source[f + kRotaryPairs], c.x, c.y)
+                      : core::row_math::rotate_half_fma<true>(y, source[f - kRotaryPairs], c.x, c.y);
     }
     v[f] = round_bf16(result);
 }
@@ -186,8 +187,9 @@ __device__ __forceinline__ void block_pool_kernel_body(const std::uint16_t* __re
     if (f < kRotaryDim) {
         const auto pair = f % kRotaryPairs;
         const float2 c = cs[token_start * kRotaryPairs + pair];
-        const float ac = __fmul_rn(y, c.x);
-        rotated = f < kRotaryPairs ? __fmaf_rn(-pooled[f + kRotaryPairs], c.y, ac) : __fmaf_rn(pooled[f - kRotaryPairs], c.y, ac);
+        rotated = f < kRotaryPairs
+                      ? core::row_math::rotate_half_fma<false>(y, pooled[f + kRotaryPairs], c.x, c.y)
+                      : core::row_math::rotate_half_fma<true>(y, pooled[f - kRotaryPairs], c.x, c.y);
     }
     pooled_keys[static_cast<std::uint64_t>(block) * kIndexDim + f] = round_bf16(rotated);
 }

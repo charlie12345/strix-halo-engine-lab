@@ -2,6 +2,7 @@
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "h3/te/te_gpu.hpp"
+#include "ops/norm/row_reduction.hpp"
 
 #include "h3/te/te_pack_reader.hpp"
 #include "h3/te/te_tokenizer.hpp"
@@ -234,13 +235,8 @@ __global__ __launch_bounds__(256) void rmsnorm_panels(const float* x, const floa
     const float* xr = x + std::size_t(r) * kHidden;
     float s = 0.0F;
     for (unsigned c = t; c < kHidden; c += 256) s += xr[c] * xr[c];
-    part[t] = s;
-    __syncthreads();
-    for (unsigned d = 128; d; d >>= 1U) {
-        if (t < d) part[t] += part[t + d];
-        __syncthreads();
-    }
-    const float inv = 1.0F / sqrtf(part[0] / float(kHidden) + kEps);
+    const float sum = ops::norm::lds_halving_sum<256, ops::norm::BlockBarrier, false>(part, s);
+    const float inv = 1.0F / sqrtf(sum / float(kHidden) + kEps);
     for (unsigned c = t; c < kHidden; c += 256)
         put(out, (std::size_t(c / 16U) * rows + r) * 16U + c % 16U, xr[c] * inv * w[c], plane);
 }
@@ -258,13 +254,8 @@ __global__ __launch_bounds__(128) void qk_norm_rope(const float* qkv, const floa
         put_att(v, (std::size_t(h - kHeads - kKvHeads) * padded + r) * kHeadDim + d, x, kvplane);
         return;
     }
-    part[d] = x * x;
-    __syncthreads();
-    for (unsigned s = 64; s; s >>= 1U) {
-        if (d < s) part[d] += part[d + s];
-        __syncthreads();
-    }
-    const float inv = 1.0F / sqrtf(part[0] / float(kHeadDim) + kEps);
+    const float sum = ops::norm::lds_halving_sum<kHeadDim, ops::norm::BlockBarrier, false>(part, x * x);
+    const float inv = 1.0F / sqrtf(sum / float(kHeadDim) + kEps);
     const float* w = h < kHeads ? qn : kn;
     y[d] = x * inv * w[d];
     __syncthreads();

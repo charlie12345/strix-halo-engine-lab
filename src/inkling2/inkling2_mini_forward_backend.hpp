@@ -271,7 +271,15 @@ public:
 #endif
     void check(mini_gpu::Status status) const {
 #if !defined(__HIPCC__)
-        if (status != cudaSuccess) visit_barrier_stale_ = true;
+        if (status != cudaSuccess) {
+            visit_barrier_stale_ = true;
+            // A failed stage inside an open controller site: nothing stays held (a later layer_input outside a
+            // batch would otherwise take a slice and its tail would never launch).
+            cuda_controller_site_.open = false;
+            cuda_controller_site_.held = {};
+            cuda_controller_site_.slices = 0U;
+            held_layer_input_ = {};  // never launched: the failed chunk is abandoned
+        }
 #endif
         mini_gpu::check(status, "Inkling 2 Mini stage");
     }
@@ -410,6 +418,9 @@ public:
         force_wide_verify_ = core::fma_rows::wide_bf16_verify_candidate(tier);
 #else
         cuda_small_moe_union_ = moe_core::grouped_decode::cuda_small_union_selected(tier);
+        // Lever moe-route-fold: FAST / TURBO by request, never the EXACT tier.
+        moe_route_fold_ = exec::visit_cut::route_fold_admitted(exec::visit_cut::route_fold_requested(),
+                                                               tier == lowprec::Tier::exact);
 #endif
     }
 
@@ -674,6 +685,16 @@ public:
     }
 
     void start_chunk(unsigned rows, MiniAppendKind kind, unsigned decode_cohort_width = 0U, unsigned live_rows = 0U) {
+#if !defined(__HIPCC__)
+        // A failure this thread's runtime still reports (a graph replay that failed outside check(), any stage of
+        // the previous chunk): the next persistent launch zeroes the barrier words first. Best effort on top of
+        // the launches' epochs (cuda/core/visit_barrier.cuh), which already keep a launch from counting another
+        // launch's arrivals; an open controller site of a chunk that did not finish is dropped too.
+        if (cudaPeekAtLastError() != cudaSuccess) visit_barrier_stale_ = true;
+        cuda_controller_site_.open = false;
+        cuda_controller_site_.held = {};
+        held_layer_input_ = {};
+#endif
         // Route capture/replay reads or writes host data synchronously. The step graph itself is
         // decided by try_step_graph; the route only picks the row geometry here.
         select_route(rows, kind, decode_cohort_width, live_rows);
@@ -984,10 +1005,22 @@ public:
 #else
         args.norm_epsilon = kMiniController.epsilon;
         const bool wide = dense_policy_.prefers_cuda_controller(chunk_kind_, args.rows);
-        if (!cuda_core::controller_block_admits(args, wide)) return false;
+        // Banks form (visit cut, site controller_read): the narrow down launch computes the readout itself, so the
+        // controller has no readout launch. Declined (the caller then issues the readout and calls again with the
+        // message) wherever the site is off or the form does not admit.
+        const bool banks = cuda_core::controller_block_banks_form(args);
+        if (banks) {
+            if (wide || !controller_read_site_enabled(args.rows) || !cuda_core::controller_block_banks_admits(args))
+                return false;
+        } else if (!cuda_core::controller_block_admits(args, wide)) {
+            return false;
+        }
         // A controller of the open site (visit cut, site controller_site): held on its own scratch slice (layer_input
         // gave it one, with its message) and launched by end_controller_batch with the site's other controllers.
+        // One form per site launch: a controller of the other form launches on its own.
         if (!wide && cuda_controller_site_.open && cuda_controller_site_.held.count < core::controller_block::kMaxStreams &&
+            (cuda_controller_site_.held.count == 0U ||
+             cuda_core::controller_block_banks_form(cuda_controller_site_.held.args[0]) == banks) &&
             cuda_controller_site_.owns(args.scratch)) {
             cuda_controller_site_.held.args[cuda_controller_site_.held.count++] = args;
             return true;
@@ -1034,7 +1067,7 @@ public:
         const core::controller_block::Streams site = cuda_controller_site_.held;
         cuda_controller_site_.held = {};
         if (site.count == 0U) return;
-        if (site.count > 1U && cuda_core::controller_block_site_admits(site)) {
+        if (site.count > 1U && cuda_core::controller_block_site_narrow_admits(site)) {
             check(cuda_core::controller_block_down(site, stream_));
             check(cuda_core::controller_block_gate(site, stream_));
             return;
@@ -1114,6 +1147,8 @@ public:
         }
 #endif
 #if !defined(__HIPCC__)
+        // Site norm_join: the pass-0 norm of a decode window's q / k / v input is held for the join's launch.
+        if (visit.pass == 0U && path != MessagePath::moe && hold_layer_norm(visit, path, input, output)) return;
         // An open controller site: this controller's message and tail scratch on its own slice, so the held tail
         // still reads its own message when the site launches (the next controller's readout would overwrite it).
         if (const auto slice = cuda_controller_site_.slice(visit.pass != 0U ? rows_of(input) : 0U); !slice.empty()) {
@@ -1142,6 +1177,11 @@ public:
             gains[q] = weights_.bf16(mini_layer_parameter(
                 visit.physical_layer, mini_input_norm_suffix(visit, path))).data();
         }
+#if !defined(__HIPCC__)
+        if (first_path == MessagePath::query &&
+            hold_layer_read_norm(blocks, current, site, raw, normalized, std::span(gains).first(raw.size())))
+            return true;
+#endif
         return try_residual_read_norm(blocks, current, site, raw, normalized, std::span(gains).first(raw.size()));
     }
 
@@ -1476,11 +1516,126 @@ public:
         return !kBackendHip && exec::visit_cut::admitted(exec::visit_cut::enabled(),
             chunk_kind_ == serve::ResidentAppendKind::prefill, exec::visit_cut::plan_rows(rows));
     }
+    // Visit cut, sites expert_prologue and gather_gate_up (CUDA): the expert stage of a decode window's grouped MoE.
+    [[nodiscard]] bool moe_expert_stage_site_enabled(unsigned rows) const {
+        return !kBackendHip && calibration_ == nullptr &&
+            exec::visit_cut::admitted(exec::visit_cut::enabled(), chunk_kind_ == serve::ResidentAppendKind::prefill,
+                                      exec::visit_cut::window_rows(rows));
+    }
+    bool moe_route_fold_ = false;  // set_integer_projection: FAST class lever, requested and not the EXACT tier
     // Visit cut, site qkv_join (CUDA): the projection groups of a decode window's attention prologue issue as one
     // grouped rows launch (the batch of the one-row decode: the same rows tile, K chains and epilogue per job).
+    // Only on the dense routes whose separate launches run that tile's text (exec::visit_cut::join_route_admitted;
+    // review P2-2): the ordinary short projection (automatic) and the rows planner of a packed verify window. The
+    // tensor route (another kernel family) and the wide packed route keep their own launches.
     [[nodiscard]] bool qkv_join_site_enabled(unsigned rows) const {
-        return !kBackendHip && exec::visit_cut::admitted(exec::visit_cut::enabled(),
+#if defined(__HIPCC__)
+        (void)rows;
+        return false;
+#else
+        const auto route = cuda_dense_rows();
+        const auto join = route == serve::ResidentDenseRows::automatic ? exec::visit_cut::JoinRoute::short_rows :
+            route == serve::ResidentDenseRows::packed_window ? exec::visit_cut::JoinRoute::planner_window :
+            exec::visit_cut::JoinRoute::other;
+        return exec::visit_cut::join_route_admitted(join) && exec::visit_cut::admitted(exec::visit_cut::enabled(),
             chunk_kind_ == serve::ResidentAppendKind::prefill, exec::visit_cut::join_rows(rows));
+#endif
+    }
+#if !defined(__HIPCC__)
+    // Sites norm_join and read_norm_join (CUDA, decode windows of 2..8 rows on a join route): the producer of the
+    // q / k / v input rows of the attention() call that follows is held here instead of launched. The join's batch
+    // takes it (bind_join_input) and either binds it into its one launch or calls flush_layer_inputs() first; every
+    // other path of attention_grouped flushes before its first launch, so the held rows are always produced before
+    // anything reads them. A producer still held when another one arrives is a sequencing error (it throws).
+    struct HeldLayerInput {
+        cuda_core::Bf16JoinSite site{};
+        core::residual_mix::TransitionArgs transition{};  // storage of site.read_norm
+        unsigned rows = 0U;
+        bool read_norm = false;
+        [[nodiscard]] bool held() const noexcept { return read_norm || site.count != 0U; }
+    };
+    mutable HeldLayerInput held_layer_input_{};
+    [[nodiscard]] bool join_input_site_enabled(unsigned rows) const {
+        return calibration_ == nullptr && rows_profile_.has_value() && qkv_join_site_enabled(rows);
+    }
+    bool hold_layer_norm(LayerVisit visit, MessagePath path, MiniConstRows input, MiniMutableRows output) {
+        const auto rows = rows_of(input);
+        auto& held = held_layer_input_;
+        if (!join_input_site_enabled(rows) || input.size() != output.size() || held.read_norm ||
+            held.site.count >= cuda_core::kBf16JoinMaxNorms || (held.site.count != 0U && held.rows != rows))
+            return false;
+        held.rows = rows;
+        held.site.epsilon = kMiniCudaRmsEpsilon;
+        held.site.norms[held.site.count++] = {input.data(), output.data(), weights_.bf16(mini_layer_parameter(
+            visit.physical_layer, mini_input_norm_suffix(visit, path))).data()};
+        return true;
+    }
+    // The persistent form, only where it was chosen by measured cost (exec::visit_cut::persistent()).
+    bool hold_layer_read_norm(std::span<const MiniConstRows> blocks, MiniConstRows current, std::string_view site,
+                              std::span<const MiniMutableRows> raw, std::span<const MiniMutableRows> normalized,
+                              std::span<const std::uint16_t* const> gains) {
+        const auto rows = static_cast<unsigned>(current.size() / kHiddenWidth);
+        auto& held = held_layer_input_;
+        if (held.held()) throw std::logic_error("Inkling 2 Mini: a held layer input was not consumed");
+        if (!join_input_site_enabled(rows) || !exec::visit_cut::persistent_chosen(exec::visit_cut::persistent()))
+            return false;
+        core::residual_mix::TransitionArgs args{};
+        if (!core::residual_mix::bind_residual_read_norm(args, blocks, current, weights_.f32(site), raw, normalized,
+                                                         gains, kHiddenWidth, 1e-6F, kMiniCudaRmsEpsilon,
+                                                         std::min(rows, core::residual_mix::kTransitionMaxRows)) ||
+            !core::residual_mix::read_norm_rows_admits(args))
+            return false;
+        held.transition = args;
+        held.rows = rows;
+        held.read_norm = true;
+        return true;
+    }
+    // The held producer's own launches (the split chain), in the order it was held; nothing held: nothing.
+    void flush_layer_inputs() {
+        const HeldLayerInput held = std::exchange(held_layer_input_, {});
+        if (held.read_norm) {
+            const auto status = cuda::mix::enqueue_read_norm(held.transition, stream_);
+            if (status == cudaSuccess) {
+                exec::record_fusion_site(exec::FusionSite::read_norm);
+                exec::record_fusion_site(exec::FusionSite::read_norm_queries, core::residual_mix::norm_count(held.transition));
+            }
+            check(status);
+        }
+        for (unsigned n = 0; n < held.site.count; ++n)
+            rms(held.site.norms[n].raw, held.site.norms[n].gain, held.site.norms[n].normalized, held.rows);
+    }
+    void joined_layer_inputs() { held_layer_input_ = {}; }
+    // Binds the held producer for the join's batch; false: nothing held (or another window's rows: flushed).
+    bool bind_join_input(detail::MiniJoinInput& join, unsigned rows) {
+        auto& held = held_layer_input_;
+        if (!held.held()) return false;
+        if (held.rows != rows) {
+            flush_layer_inputs();
+            return false;
+        }
+        join.site = held.site;
+        if (held.read_norm) {
+            if (visit_barrier_stale_) {
+                mini_gpu::clear(visit_barrier_.data(), visit_barrier_.span().size_bytes(), stream_);
+                visit_barrier_stale_ = false;
+            }
+            join.site.read_norm = &held.transition;
+            join.site.barrier = visit_barrier_.data();
+        }
+        join.context = this;
+        join.separate = [](void* self) -> cudaError_t {
+            static_cast<MiniForwardBackend*>(self)->flush_layer_inputs();
+            return cudaSuccess;
+        };
+        return true;
+    }
+#endif
+    // Visit cut, site controller_read (CUDA): a pass 1-2 controller of a decode window computes its readout in its
+    // down launch (cuda_core::controller_block_banks_admits), so the readout launch disappears.
+    [[nodiscard]] bool controller_read_site_enabled(unsigned rows) const {
+        return !kBackendHip && calibration_ == nullptr &&
+            exec::visit_cut::admitted(exec::visit_cut::enabled(), chunk_kind_ == serve::ResidentAppendKind::prefill,
+                                      rows >= 2U && rows <= core::controller_block::kMaxRows);
     }
     // moe(), with the tail bound for its combine: sum = residual + convolved rows, BF16-rounded (the incumbent
     // add(residual, conv, sum, true)). `tape` empty: no tape. false: the visit's route has no grouped combine or did
@@ -1702,10 +1857,12 @@ public:
         bool ran = false;
     };
     WindowTail* window_tail_ = nullptr;
-    mini_gpu::Buffer<unsigned> visit_barrier_{2U};
+    // Epoch-tagged barrier words of the persistent visit kernels (cuda/core/visit_barrier.cuh ClearingWords: two
+    // 64-bit words per barrier; every persistent kernel of this backend uses barrier 0 of its own launch).
+    mini_gpu::Buffer<unsigned long long> visit_barrier_{2U};
     // Releases this backend's claim on the process's barrier kernels (cuda/core/visit_barrier.cuh) with the words.
     struct BarrierClaim {
-        const unsigned* words;
+        const void* words;
         ~BarrierClaim() { cuda_core::release_persistent_visit(words); }
     } visit_barrier_claim_{visit_barrier_.data()};
     // Site controller_site of the visit cut: the held controller tails of the open site and one scratch slice per
@@ -1731,9 +1888,11 @@ public:
             if (!open || rows < 2U || rows > kRows || slices >= core::controller_block::kMaxStreams) return {};
             return {scratch + std::size_t{slices++} * kStride, kStride};
         }
-    } cuda_controller_site_{};
-    // Set by a failed stage: the next persistent launch zeroes the barrier words first (a launch that did not
-    // finish may have left a partial count).
+    };
+    mutable CudaControllerSite cuda_controller_site_{};  // check() drops it on a failed stage
+    // Set by a failed stage (check(), or an error start_chunk still finds on the runtime, e.g. a failed graph
+    // replay): the next persistent launch zeroes the barrier words first. Best effort: the launches' epochs are what
+    // keeps a launch from passing on another launch's partial count.
     mutable bool visit_barrier_stale_ = false;
     [[nodiscard]] bool attention_window_tail_enabled(unsigned rows) const {
         return exec::visit_cut::admitted(exec::visit_cut::enabled(), chunk_kind_ == serve::ResidentAppendKind::prefill,

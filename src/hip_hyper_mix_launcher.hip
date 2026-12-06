@@ -5924,8 +5924,8 @@ bool hc_prompt_wmma_rows(const PreparedHyperRows& prepared, const HipHyperMixLau
         !hc_prompt_wmma_geometry(config.hidden_size, config.hc_count, config.lowrank))
         return false;
     static const bool other_forms = [] {
-        const auto on = [](const char* n) { const char* v = std::getenv(n); return v && v[0] != '0'; };
-        return on("STRIX_HCW_NORM16") || on("STRIX_HCW_NORMFREE") || on("STRIX_HCW_NORMFREE_CHECK");
+        return strix::envcfg::flag("STRIX_HCW_NORM16", false) || strix::envcfg::flag("STRIX_HCW_NORMFREE", false) ||
+            strix::envcfg::flag("STRIX_HCW_NORMFREE_CHECK", false);
     }();
     const unsigned output = fast_output_kernel();
     if (other_forms || qpf2k_hc_check() || !(output == 2U || (output == 1U && qpf2k_hc_out16()))) return false;

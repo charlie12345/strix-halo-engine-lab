@@ -544,7 +544,7 @@ FileMappedPleLookupBackend::start(
     }
     const auto stored_row_bytes = ple_stored_row_bytes(manifest.ggml_type, manifest.dimensions[0]);
     if (!stored_row_bytes)
-        throw std::invalid_argument("PLE lookup requires complete BF16, IQ4_NL or Q5_1 table rows");
+        throw std::invalid_argument("PLE lookup requires complete BF16, IQ4_NL, Q5_1 or Q8_0 table rows");
     if (request.row_bytes != checked_mul_lookup(manifest.dimensions[0], 2ULL))
         throw std::invalid_argument("PLE lookup output row size does not match BF16 activation geometry");
     if (runtime.storage !=
@@ -680,15 +680,15 @@ void FileMappedPleLookupBackend::finish(
             std::memcpy(output, input, static_cast<std::size_t>(pending_.row_bytes));
             continue;
         }
-        if (pending_.ggml_type == 7U) {
+        if (pending_.ggml_type == 7U || pending_.ggml_type == 8U) {  // Q5_1 / Q8_0: ggml reference decode, BF16 RNE
             thread_local std::vector<std::uint16_t> decoded_row;
             decoded_row.resize(static_cast<std::size_t>(pending_.row_bytes / 2U));
             thread_local std::vector<float> values;
             values.resize(decoded_row.size());
-            ggml_dequant::dequantize_row(7U, {input, static_cast<std::size_t>(pending_.stored_row_bytes)}, values);
+            ggml_dequant::dequantize_row(pending_.ggml_type, {input, static_cast<std::size_t>(pending_.stored_row_bytes)}, values);
             for (std::size_t i = 0; i < values.size(); ++i) {
                 if (!std::isfinite(values[i]))
-                    throw std::invalid_argument("Q5_1 PLE scale and minimum must be finite");
+                    throw std::invalid_argument("Q5_1 / Q8_0 PLE scale and minimum must be finite");
                 const auto bits = std::bit_cast<std::uint32_t>(values[i]);
                 decoded_row[i] = static_cast<std::uint16_t>((bits + 0x7fffU + ((bits >> 16U) & 1U)) >> 16U);
             }

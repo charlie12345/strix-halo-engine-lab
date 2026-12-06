@@ -1,4 +1,5 @@
 #include "strix/lowprec/capability.hpp"
+#include "strix/q4k_a8_runtime.hpp"
 #include "strix/qwen/prefill_allocation.hpp"
 #include "strix/qwen_fused_rows.hpp"
 #include "strix/qwen_weight_packs.hpp"
@@ -1535,11 +1536,8 @@ static int run_decode_entry(
         ? strix::session_cached_file_hash(options.model_path, mapped.file_sha256())
         : strix::ModelContentIdentity{};
 
-#ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
-    constexpr bool has_auto_a8_runtime = true;
-#else
-    constexpr bool has_auto_a8_runtime = false;
-#endif
+    // Built in every HIP runtime build; STRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME selects it (default: the build option).
+    const bool has_auto_a8_runtime = strix::q4k_a8_runtime_enabled();
     // A dense Q6P32 pack built from the validated checkpoint admits its emulated
     // derivative (the pinned file) under the validated content's profiles.
     auto admitted_content = strix::model_content_identity_hex(mapped.content_identity());

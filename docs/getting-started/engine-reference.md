@@ -89,7 +89,7 @@ ninja -C build strix-hip-decode-token
 | Option | Default | Purpose |
 |---|---|---|
 | `STRIX_ENABLE_HIP_RUNTIME` | OFF | Build the HIP runtime and the GPU executables, including `strix-hip-decode-token`. Without it only the host tools build. |
-| `STRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME` | OFF | Native Q4K/Q5K A8G32 MoE gate/up integration used by the A8 numerical profiles. |
+| `STRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME` | OFF | Default of the run-time switch of the same name (`0`/`1` at launch) that selects the native Q4K/Q5K A8G32 MoE gate/up integration used by the A8 numerical profiles; the kernels are in every HIP runtime build. |
 | `STRIX_BUILD_EXPERIMENTAL_Q4K_A8_PROBE` | OFF | Standalone Q4K A8G32 HIP probe and its tests. |
 | `STRIX_USE_OPENSSL_SHA256` | OFF | Use OpenSSL for full-file SHA-256 verification. |
 | `STRIX_WARNINGS_AS_ERRORS` | ON | Treat compiler warnings as errors. |

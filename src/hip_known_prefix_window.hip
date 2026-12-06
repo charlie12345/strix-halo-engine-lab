@@ -22,6 +22,7 @@
 #if defined(STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME)
 #include "strix/hip_moe_q4k_a8_known_rows.hpp"
 #endif
+#include "strix/q4k_a8_runtime.hpp"
 
 #include "strix/deferred_moe_status.hpp"
 #include "strix/hip_hyper_mix_launcher.hpp"
@@ -368,7 +369,7 @@ struct HipKnownPrefixWindow::Impl {
             if (attributes.device != hip_prefill_device())
                 throw std::invalid_argument("prefill setup requires the window's owning device");
 #if defined(STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME)
-            moe_q4k_a8::known_rows::reserve_prefill_pools(prefill->logical_rows);
+            if (strix::q4k_a8_runtime_enabled()) moe_q4k_a8::known_rows::reserve_prefill_pools(prefill->logical_rows);
 #endif
             reserve_hyper_mix_prefill_pools(prefill->logical_rows);
             reserve_indexed_attention_prefill_pools(prefill->logical_rows,
@@ -652,7 +653,7 @@ struct HipKnownPrefixWindow::Impl {
         if (late_shared_due) {
 #if defined(STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME)
             // The layer's routed step: its enqueue forks the shared expert after the chosen stage (stage 3 at the latest).
-            if (step.op == SerialOp::moe_experts && layer == late_shared_layer) {
+            if (strix::q4k_a8_runtime_enabled() && step.op == SerialOp::moe_experts && layer == late_shared_layer) {
                 moe_q4k_a8::known_rows::set_prefill_stage_hook(&Impl::late_shared_hook, this, late_fork_stage());
                 late_shared_due = false;
                 late_shared_pending = true;
@@ -1471,7 +1472,7 @@ struct HipKnownPrefixWindow::Impl {
         routed_config.prompt_kquant_wmma=(config.fast_prefill_components & kFastPrefillMoeKQuant) != 0U;
 #if defined(STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME)
         // Its scratch and pools for the full-T rows, reserved here under the setup guard (the steps only check them).
-        if(routed_config.prompt_kquant_wmma && prefill && prefill->logical_rows>=16U &&
+        if(strix::q4k_a8_runtime_enabled() && routed_config.prompt_kquant_wmma && prefill && prefill->logical_rows>=16U &&
            moe_q4k_a8::kquant_f16_geometry_supported({routed_config.hidden_size,routed_config.intermediate_size,
                routed_config.expert_count,routed_config.top_k}))
             guard.run([&] { moe_q4k_a8::known_rows::reserve_kquant_prompt(prefill->logical_rows,routed_config.hidden_size,

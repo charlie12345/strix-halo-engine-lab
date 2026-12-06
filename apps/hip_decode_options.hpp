@@ -1,4 +1,5 @@
 #include "strix/ctx_exact_memory.hpp"
+#include "strix/q4k_a8_runtime.hpp"
 #include "strix/deploy/binding.hpp"
 #include "strix/serve/serve_config.hpp"
 #pragma once
@@ -3599,6 +3600,7 @@ inline Options parse_options(
 #ifndef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
             throw std::invalid_argument("--qsa-hierarchical-selection requires the experimental runtime build capability");
 #else
+            strix::require_q4k_a8_runtime("--qsa-hierarchical-selection requires the experimental runtime build capability");
             if (options.qsa_hierarchical_selection) throw std::invalid_argument("duplicate hierarchical QSA option");
             options.qsa_hierarchical_selection = true;
             continue;
@@ -3608,6 +3610,7 @@ inline Options parse_options(
 #ifndef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
             throw std::invalid_argument("--gdn-islands requires the experimental runtime build capability");
 #else
+            strix::require_q4k_a8_runtime("--gdn-islands requires the experimental runtime build capability");
             if (options.gdn_islands) throw std::invalid_argument("duplicate GDN islands option");
             options.gdn_islands = true;
             continue;
@@ -3617,6 +3620,7 @@ inline Options parse_options(
 #ifndef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
             throw std::invalid_argument("--batched-moe-activation requires the experimental runtime build capability");
 #else
+            strix::require_q4k_a8_runtime("--batched-moe-activation requires the experimental runtime build capability");
             if (options.batched_moe_activation)
                 throw std::invalid_argument("duplicate batched MoE activation option");
             options.batched_moe_activation = true;
@@ -3688,6 +3692,7 @@ inline Options parse_options(
 #ifndef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
             throw std::invalid_argument("--grouped-exact-q51-down requires the experimental runtime build capability");
 #else
+            strix::require_q4k_a8_runtime("--grouped-exact-q51-down requires the experimental runtime build capability");
             if(options.grouped_exact_q51_down) throw std::invalid_argument("duplicate grouped exact Q5_1 down option");
             options.grouped_exact_q51_down=true;
             continue;
@@ -3697,6 +3702,7 @@ inline Options parse_options(
 #ifndef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
             throw std::invalid_argument("--q4k-a8g32-gate-up requires the experimental runtime build capability");
 #else
+            strix::require_q4k_a8_runtime("--q4k-a8g32-gate-up requires the experimental runtime build capability");
             if (options.q4k_a8g32_gate_up) throw std::invalid_argument("duplicate Q4K A8G32 gate/up option");
             options.q4k_a8g32_gate_up = true;
             continue;

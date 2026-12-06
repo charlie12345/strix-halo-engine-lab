@@ -34,6 +34,7 @@
 #include "strix/hip_moe_a8_down.hpp"
 #endif
 #include "strix/moe_slot_merge.hpp"
+#include "strix/q4k_a8_runtime.hpp"
 // Self-contained format headers (STRIX_GGML_KINDS_GSQ, hip_ggml, gsq_a8) are needed with the A8 runtime OFF too.
 #include "strix/hip_ggml_weight_formats.hpp"
 #include "strix/gsq_a8_groups.hpp"
@@ -175,6 +176,7 @@ void validate_config(
 #ifndef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
         throw std::invalid_argument("Q4K A8 runtime capability is not built");
 #else
+        strix::require_q4k_a8_runtime("Q4K A8 runtime capability is not built");
         (void)moe_q4k_a8::build_runtime_workspace(config.hidden_size,
             config.intermediate_size, config.expert_count, config.top_k, config.q51_slot_parallel_down,
             config.a8_down_q51 || config.a8_down_q80);
@@ -3684,7 +3686,7 @@ void moe_experts_known_prefill_exact_rows_launch(std::span<const ExecutionDispat
     const auto x = prepare_exact_known_rows(rows, config, window, serial, true);
 #ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
     auto p = kquant_prompt_rows(config, x, count);
-    if (!config.prompt_kquant_wmma || !kquant_prompt_selected(config, p)) { exact_known_rows_enqueue(config, x, count, 0U); return; }
+    if (!strix::q4k_a8_runtime_enabled() || !config.prompt_kquant_wmma || !kquant_prompt_selected(config, p)) { exact_known_rows_enqueue(config, x, count, 0U); return; }
     const auto stream = hip_execution_stream();
     check_hip(hipPeekAtLastError(), "prompt MoE WMMA stale error");
     const std::uint32_t E = config.expert_count, K = config.top_k;
@@ -3709,6 +3711,7 @@ void moe_experts_known_window_rows_preflight(std::span<const ExecutionDispatchCo
     const HipMoeExpertsLauncherConfig& config, const q51_known_rows::Workspace& workspace, MoeExactSerialScratch serial) {
     if (moe_exact_window_rows_profile(config)) { (void)prepare_exact_known_rows(rows,config,workspace,serial,false); return; }
 #ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
+    strix::require_q4k_a8_runtime("known-window routed rows require built A8 runtime");
     (void)prepare_known_moe_rows(rows,config,workspace);
 #else
     (void)rows; (void)config; (void)workspace;
@@ -3724,6 +3727,7 @@ void moe_experts_known_window_rows_launch(std::span<const ExecutionDispatchConte
         return;
     }
 #ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
+    strix::require_q4k_a8_runtime("known-window routed rows require built A8 runtime");
     const auto prepared=prepare_known_moe_rows(rows,config,workspace);
     known_moe_rows_enqueue(rows,config,prepared,nullptr,nullptr,active_rows);
 #else
@@ -3737,6 +3741,7 @@ bool moe_experts_known_window_rows_launch_combined(std::span<const ExecutionDisp
     std::span<void* const> combine_output, const std::function<void()>& before_commit, std::uint32_t active_rows) {
     if (moe_exact_window_rows_profile(config)) return false;  // the exact rows keep their separate commit
 #ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
+    strix::require_q4k_a8_runtime("known-window routed rows require built A8 runtime");
     const auto prepared=prepare_known_moe_rows(rows,config,workspace);
     const auto count=static_cast<std::uint32_t>(rows.size());
     const auto decline=[](const char* why) {
@@ -3778,6 +3783,7 @@ bool moe_experts_known_window_rows_launch_combined(std::span<const ExecutionDisp
 void moe_experts_known_prefill_rows_preflight(std::span<const ExecutionDispatchContext> rows,
     const HipMoeExpertsLauncherConfig& config, const q51_known_rows::Workspace& window, const q51_known_rows::Workspace& prefill) {
 #ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
+    strix::require_q4k_a8_runtime("known prefill routed rows require built A8 runtime");
     (void)prepare_known_moe_prefill(rows,config,window,prefill);
 #else
     (void)rows; (void)config; (void)window; (void)prefill;
@@ -3787,6 +3793,7 @@ void moe_experts_known_prefill_rows_preflight(std::span<const ExecutionDispatchC
 void moe_experts_known_prefill_rows_launch(std::span<const ExecutionDispatchContext> rows,
     const HipMoeExpertsLauncherConfig& config, const q51_known_rows::Workspace& window, const q51_known_rows::Workspace& prefill) {
 #ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
+    strix::require_q4k_a8_runtime("known prefill routed rows require built A8 runtime");
     const auto prepared=prepare_known_moe_prefill(rows,config,window,prefill);
     known_moe_prefill_enqueue(static_cast<std::uint32_t>(rows.size()),config,prepared);
 #else
@@ -3796,6 +3803,7 @@ void moe_experts_known_prefill_rows_launch(std::span<const ExecutionDispatchCont
 }
 std::array<double, 2> known_moe_commit_combine_selftest(std::uint32_t rows, std::uint32_t flavor, std::uint32_t seed) {
 #ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
+    strix::require_q4k_a8_runtime("commit + combine self-test requires built A8 runtime");
     constexpr std::uint32_t hidden = 2560U, header_words = 64U, half = hidden / 2U;
     if (rows == 0U || rows > 8U || flavor > 8U) throw std::invalid_argument("commit + combine self-test: rows or flavor");
     std::uint64_t state = 0x9e3779b97f4a7c15ULL ^ (static_cast<std::uint64_t>(seed) << 19U) ^ (static_cast<std::uint64_t>(flavor) << 3U);

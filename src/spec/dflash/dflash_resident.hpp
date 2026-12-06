@@ -407,7 +407,7 @@ template <bool Indirect>
 struct StoreBlockLanes {
     const float* keys;
     const float* values;
-    attn::lanes::LaneBlock block;
+    attn::lanes::BlockLaneBlock block;
     attn::lanes::DeviceLanePositions positions;
     attn::lanes::DeviceLaneCaches caches;
     unsigned rows, width;
@@ -430,7 +430,9 @@ inline void attend_blocks(unsigned heads, unsigned kv_heads, unsigned window, bo
     float* output, const std::uint16_t* zeros, unsigned* failure, gpu::Stream stream,
     attn::lanes::DeviceLanePositions positions = {}, attn::lanes::DeviceLaneCaches caches = {},
     const LaneInput* inputs = nullptr, std::span<float> window_workspace = {}) {
-    const auto launches = attn::lanes::launch_count(lanes.size());
+    // One store launch per block lane band, the band of the flash below (attention_prefill_prepared_bf16_blocks).
+    constexpr auto band = attn::lanes::kMaxPreparedBf16BlockLanes;
+    const auto launches = attn::lanes::launch_count(lanes.size(), band);
     const unsigned width = kv_heads * kHeadDim;
 #if defined(__HIPCC__)
     auto* store_failure = failure;
@@ -438,7 +440,7 @@ inline void attend_blocks(unsigned heads, unsigned kv_heads, unsigned window, bo
     unsigned* store_failure = nullptr;
 #endif
     for (unsigned i = 0; i < launches; ++i) {
-        const auto block = attn::lanes::make_block(lanes, i);
+        const auto block = attn::lanes::make_block<band>(lanes, i);
         const auto elements = std::size_t{block.count} * rows * width;
         if (caches.directory) {
             transform(elements, StoreBlockLanes<true>{k, v, block, positions, caches, rows, width, store_failure, inputs},
@@ -813,7 +815,8 @@ private:
         : target_(std::move(target)), stream_(target_.stream()), vocab_out_(target_.vocab_out()),
           // Retain the measured anchored path by default. The query-relative path uses the host mask.
           plan_(asset.config, vocab_out_, target_.max_rows(), device_ops::kMaxTopK,
-                envcfg::flag("STRIX_DFLASH_ROW_WINDOW", false, EnvFlagMatch::exact)),
+                envcfg::flag("STRIX_DFLASH_ROW_WINDOW", false, EnvFlagMatch::exact),
+                profile::drafter::context_rows(tier, env)),
           w6_options_(device_ops::w6_options(target_, tier)),
           weights_(std::move(asset), stream_, w6_options_.layers, draft_tensor_format(target_, tier),
                    draft_tensor_schedule(target_, tier), context_bf16_requested(tier), draft_w8a8_band(target_, tier)),
@@ -2206,6 +2209,7 @@ private:
     template <class Pass>
     void tap_blocks(std::span<const LaneTapSlice> slices, std::span<const LaneRequest> lanes, Pass pass) {
         constexpr auto cap = device_ops::TapBlock::capacity;
+        static_assert(cap == ResidentPlan::lane_band, "ResidentPlan::context_passes counts tap launches of this band");
         for (std::size_t first = 0U; first < slices.size(); first += cap) {
             const auto part = slices.subspan(first, std::min<std::size_t>(cap, slices.size() - first));
             device_ops::TapBlock layout{};

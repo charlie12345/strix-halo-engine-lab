@@ -2432,7 +2432,7 @@ __global__ void __launch_bounds__(256, 1)
 template <bool RowWindow, bool Indirect>
 __global__ void __launch_bounds__(256, 1)
 flash_prepared_blocks_kernel(AttentionDims dims, PreparedBf16Flash shape, PreparedBf16LaneImages image,
-                             attn::lanes::LaneBlock block, unsigned rows, unsigned tiles,
+                             attn::lanes::BlockLaneBlock block, unsigned rows, unsigned tiles,
                              attn::lanes::DeviceLanePositions positions, attn::lanes::DeviceLaneCaches caches,
                              bool overlap) {
     resident_tail::enter_if(overlap);
@@ -2801,9 +2801,10 @@ cudaError_t attention_prefill_prepared_bf16_blocks(const AttentionDims& dims, co
         : (shape.row_window ? flash_prepared_blocks_kernel<true, false> : flash_prepared_blocks_kernel<false, false>);
     if (const auto status = flash_smem::reserve<smem_bytes<Layout>()>(kernel); status != cudaSuccess) return status;
     const auto tiles = (rows + QB - 1U) / QB;
-    const auto launches = attn::lanes::launch_count(lanes.size());
+    constexpr auto band = attn::lanes::kMaxPreparedBf16BlockLanes;
+    const auto launches = attn::lanes::launch_count(lanes.size(), band);
     for (unsigned i = 0; i < launches; ++i) {
-        const auto block = attn::lanes::make_block(lanes, i);
+        const auto block = attn::lanes::make_block<band>(lanes, i);
         if (const auto status = resident_tail::launch_step(kernel, dim3(tiles * dims.heads, block.count), 256, smem_bytes<Layout>(), stream,
             dims, shape, image, block, rows, tiles, positions, caches); status != cudaSuccess) return status;
     }

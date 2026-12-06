@@ -68,6 +68,40 @@ void blocks_carry_descriptors_and_rows() {
     static_assert(sizeof(lanes::LaneBlock) <= 1024U, "lane block is a kernel argument");
 }
 
+// The block family's band: 16 / 17 / 64 / 65 lanes take 1 / 1 / 1 / 2 launches (1 / 2 / 4 / 5 at the decode band),
+// every lane once in caller order, and the wide block still carries each descriptor at its packed row.
+void block_band_covers_lanes_in_order() {
+    constexpr auto band = lanes::kMaxPreparedBf16BlockLanes;
+    static_assert(band == 64U && band % lanes::kMaxPreparedBf16Lanes == 0U);
+    static_assert(sizeof(lanes::BlockLaneBlock) + 512U <= lanes::kLaunchArgumentBytes, "block band is a kernel argument");
+    CHECK(lanes::launch_count(0, band) == 0U);
+    const std::pair<std::size_t, unsigned> cases[] = {{1U, 1U}, {16U, 1U}, {17U, 1U}, {63U, 1U}, {64U, 1U},
+                                                      {65U, 2U}, {128U, 2U}, {129U, 3U}};
+    for (const auto& [n, expected] : cases) {
+        const auto launches = lanes::launch_count(n, band);
+        CHECK(launches == expected);
+        std::size_t next = 0;
+        for (unsigned i = 0; i < launches; ++i) {
+            const auto r = lanes::launch_range(n, i, band);
+            CHECK(r.first == next && r.count >= 1U && r.count <= band);
+            next += r.count;
+        }
+        CHECK(next == n && lanes::launch_range(n, launches, band).count == 0U);
+    }
+    CHECK(lanes::launch_count(16) == 1U && lanes::launch_count(17) == 2U && lanes::launch_count(64) == 4U);
+    std::vector<std::uint16_t> arena;
+    const auto all = make_lanes(arena, 67, 8);
+    const std::span<const Lane> span(all);
+    const auto first = lanes::make_block<band>(span, 0);
+    const auto second = lanes::make_block<band>(span, 1);
+    CHECK(first.count == 64U && first.first_row == 0U && second.count == 3U && second.first_row == 64U);
+    for (unsigned i = 0; i < first.count; ++i)
+        CHECK(first.lane[i].keys == all[i].keys && first.lane[i].first_position == all[i].first_position);
+    for (unsigned i = 0; i < second.count; ++i)
+        CHECK(second.lane[i].values == all[64U + i].values && second.lane[i].wrapped == all[64U + i].wrapped);
+    CHECK(lanes::make_block<band>(span, 2).count == 0U);
+}
+
 void lanes_own_their_caches() {
     std::vector<std::uint16_t> arena;
     auto all = make_lanes(arena, 4, 8);
@@ -132,6 +166,7 @@ void sequence_runs_share_one_cache() {
 int main() {
     blocks_cover_lanes_in_order();
     blocks_carry_descriptors_and_rows();
+    block_band_covers_lanes_in_order();
     lanes_own_their_caches();
     sequence_runs_share_one_cache();
     if (failures != 0) {

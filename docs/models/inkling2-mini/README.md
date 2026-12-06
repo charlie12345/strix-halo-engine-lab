@@ -177,6 +177,15 @@ It is off by default on both backends (the drafter's packed projection)
 until a measured receipt decides a default. EXACT uses BF16 for both.
 [Default drafting by route](../../architecture/09-speculative-decoding.md#default-drafting-by-route).
 
+The drafter's block K/V store and flash launch once per 64 lanes, and its
+committed-tap passes widen, rotate and store up to 64 lane slices per launch
+(`include/strix/attn/prepared_lanes.hpp`, block lane band); each lane keeps its
+one-lane arithmetic. In FAST and TURBO, `STRIX_DRAFT_CONTEXT_ROWS=<rows>`
+(a whole number of at least 256) widens the drafter's 256-row context
+projection pass up to the target's dense rows, so a wide cohort's committed
+taps project in one pass. It is off by default and refused under EXACT until a
+device receipt decides it.
+
 Set `STRIX_DFLASH_ROW_WINDOW=1` to use the DFlash 2 host reference's
 sliding context on CUDA and HIP. For anchor `A`, block length `R`, and
 nonzero window `W`, row `r` sees keys in

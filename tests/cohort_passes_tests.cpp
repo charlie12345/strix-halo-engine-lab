@@ -1,5 +1,6 @@
 #include "strix/exec/graph_submission.hpp"
 #include "strix/serve/cohort_passes.hpp"
+#include "strix/serve/cohort_regimes.hpp"
 #include "strix/serve/pair_forward_graph.hpp"
 
 #include <array>
@@ -238,6 +239,55 @@ void chunk_coverage() {
     check(rejects(chunks, passes, 19), "missing members", 19, 16);
 }
 
+void served_regimes() {
+    using strix::serve::CohortRegime;
+    using strix::serve::CohortRegimes;
+    const auto forced = CohortRegimes::resolve("on", {});
+    for (unsigned width = 0; width <= 65U; ++width) {
+        const auto expected = width < 2U || width > 64U ? CohortRegime::incumbent
+            : width <= 8U ? CohortRegime::speculative : width <= 16U ? CohortRegime::batched : CohortRegime::wide;
+        check(forced.select(width) == expected, "forced width chooses the intended regime", width, 64);
+    }
+    const auto measured = CohortRegimes::resolve("auto", "4:102:83,8:90:80,9:91:96,16:89:89,17:104:90,64:106:74");
+    check(measured.select(4) == CohortRegime::speculative && measured.select(8) == CohortRegime::speculative,
+          "measured speculative wins", 8, 64);
+    check(measured.select(5) == CohortRegime::incumbent && measured.select(9) == CohortRegime::incumbent &&
+              measured.select(16) == CohortRegime::incumbent, "missing, slower and tied widths keep the incumbent", 16, 64);
+    check(measured.select(17) == CohortRegime::wide && measured.select(64) == CohortRegime::wide,
+          "only measured wide wins select the wide pass", 64, 64);
+    check(CohortRegimes::resolve("auto", "9:95:70").select(9) == CohortRegime::batched, "measured batching wins", 9, 64);
+    check(CohortRegimes::resolve("auto", {}).select(8) == CohortRegime::incumbent &&
+              CohortRegimes::resolve({}, "8:95:70").select(8) == CohortRegime::incumbent,
+          "no calibration and no opt-in both preserve the incumbent", 8, 64);
+    for (const auto* invalid : {"8:1", "8:2:0", "8:-2:1", "8:2:1,", "8:2:1,8:3:2",
+                               "65:2:1", "8:2:18446744073709551616", "8:2:1:0"}) {
+        bool rejected = false;
+        try { static_cast<void>(CohortRegimes::resolve("auto", invalid)); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        check(rejected, "reject malformed, duplicate or unrepresentable cost", 0, 64);
+    }
+}
+
+void wide_operator_tiles() {
+    using strix::serve::plan_cohort_operator_tiles;
+    const std::size_t chunks[]{8, 8, 8, 8, 8, 8, 8, 8};
+    const std::uint32_t rows[]{16, 16, 16, 16, 16, 16, 16, 16};
+    const auto tiles = plan_cohort_operator_tiles(chunks, rows, 64, 32);
+    check(tiles.size() == 4U, "C64 uses four bounded operator tiles inside one traversal", 64, 32);
+    for (std::size_t i = 0; i < tiles.size(); ++i)
+        check(tiles[i].first_chunk == i * 2U && tiles[i].chunks == 2U &&
+                  tiles[i].first_member == i * 16U && tiles[i].members == 16U,
+              "each C64 tile retains whole chunks in lane order", 64, 32);
+    const auto tail = plan_cohort_operator_tiles(std::array<std::size_t, 3>{8, 8, 1},
+                                                 std::array<std::uint32_t, 3>{16, 16, 2}, 17, 32);
+    check(tail.size() == 2U && tail.back().first_member == 16U && tail.back().members == 1U,
+          "C17 submits its tail in the same traversal", 17, 32);
+    bool rejected = false;
+    try { static_cast<void>(plan_cohort_operator_tiles(chunks, rows, 64, 15)); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    check(rejected, "a chunk above the launcher's row capacity is refused", 64, 15);
+}
+
 void active_row_coverage() {
     using strix::serve::CohortRowPrefix;
     using strix::serve::plan_cohort_row_order;
@@ -273,6 +323,8 @@ int main() {
     pair_forward_capture();
     chunk_coverage();
     active_row_coverage();
+    served_regimes();
+    wide_operator_tiles();
     if (failures) {
         std::fprintf(stderr, "cohort passes tests: %d failures\n", failures);
         return 1;

@@ -181,10 +181,11 @@ public:
     // Several cohorts in one stream of steps: chunk c is chunk_members[c] consecutive members, run as a
     // cohort on primaries[c] (an idle owner of the chunk's total rows) when it has two or more members, or
     // as the member's own window (primaries[c] null) when it has one. Step i of every chunk is enqueued
-    // before step i + 1 of any; each member's arithmetic is exactly its window alone.
+    // before step i + 1 of any; each member's arithmetic is exactly its window alone. With tiled_wide, the
+    // existing cohort operators run on bounded tiles inside the same step traversal and publication fence.
     [[nodiscard]] static std::vector<HipMtpTargetWindowExecution> execute_mtp_cohort_chunks(
         std::span<HipKnownPrefixWindow* const> primaries, std::span<const std::size_t> chunk_members,
-        std::span<const HipKnownPrefixCohortMember> members);
+        std::span<const HipKnownPrefixCohortMember> members, bool tiled_wide = false);
     // Segmented tiled prefill (several requests' prompt blocks in one run): segment s is a block of
     // members[s].tokens rows of members[s].session: the rows of members[s].own, or the first 16..T rows of it in
     // multiples of 8 (a partial block, as execute_partial runs alone); own is that

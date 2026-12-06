@@ -4425,6 +4425,9 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         draft_cap = width == startup_trial->width && batch_speculate && prompt_rows == 0U && riders.empty()
             ? std::min({draft_cap, startup_trial->depth, spec::round_depth_limit(width, verify_budget, physical)}) : 0U;
     }
+    draft_cap = std::min(draft_cap, backend_.bind_decode_round(
+        (startup_trial || !riders.empty()) ? std::span<const std::uint32_t>{} : std::span<const std::uint32_t>(decode_ids),
+        draft_cap));
     // The structural cap is final here; a price below may only pick a depth, or plain under the live loss guard
     // (speculation_grant.hpp). Wide rounds keep their measured wide decision: never floored.
     const auto fixed_cap = fixed_serve

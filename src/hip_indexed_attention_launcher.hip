@@ -6313,7 +6313,7 @@ bool qsa_norm_group_enabled() {
 // and retain the existing schedule until the device identity and timing gates pass.
 bool qsa_norm_append_enabled(const ModelContract& model) {
     static const bool enabled = strix::envcfg::flag("STRIX_QSA_NORM_APPEND", false);
-    return enabled && model.attention_kv_storage == AttentionKvStorage::bf16 &&
+    return enabled && !qpf2k::baseline && model.attention_kv_storage == AttentionKvStorage::bf16 &&
         !model.qwen_rotary_table && model.rotary_identity().descriptor().mode() == RotaryMode::native;
 }
 // Known-window rows (Rows <= 8): one norm/RoPE launch for the index-q, q and k heads and, with int8 KV storage, one

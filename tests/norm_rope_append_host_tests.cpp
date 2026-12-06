@@ -60,7 +60,7 @@ int main() {
     if (!check_cache_coverage(28U, 2U, 256U) ||
         !check_cache_coverage(7U, 3U, 128U) ||
         !check_cache_coverage(0U, 1U, 64U)) {
-        std::fputs("incorrect norm/RoPE append coverage\n", stderr);
+        std::fputs("wrong norm/RoPE append coverage\n", stderr);
         return 1;
     }
     return 0;

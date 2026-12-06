@@ -36,9 +36,11 @@ private:
     };
 
     struct Event {
+        // Default release scope: a polled reply still takes the native wait.
+        static constexpr unsigned flags = hipEventDisableTiming;
         hipEvent_t handle{};
         Event() {
-            device::native::check(hipEventCreateWithFlags(&handle, hipEventDisableTiming), "allocate decode event");
+            device::native::check(hipEventCreateWithFlags(&handle, flags), "allocate decode event");
         }
         ~Event() { (void)hipEventDestroy(handle); }
         Event(const Event&) = delete;
@@ -75,7 +77,7 @@ public:
         counts_[slot] = steps;
     }
     [[nodiscard]] std::span<const std::uint32_t> wait(std::uint32_t slot) {
-        device::native::check(device::hip_wait_event(events_[slot].handle), "wait for decode reply");
+        device::native::check(device::hip_wait_event(events_[slot].handle, device::hip_event_visibility(Event::flags)), "wait for decode reply");
         const auto count = counts_[slot];
         counts_[slot] = 0;
         pending_ = counts_[0] != 0U || counts_[1] != 0U;

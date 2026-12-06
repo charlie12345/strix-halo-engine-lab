@@ -43,6 +43,20 @@ Configure and build both ranks identically, run the same profile on both ranks, 
 For DeepSeek, [`scripts/pair/ds41-pair`](pair-setup.md) does all of this from a fresh checkout: preflight, driver,
 build, verified weights, launch and an exact smoke test.
 
+### USB4 kernel support
+
+| Running kernel and stream driver | Pair transport |
+|---|---|
+| Stock distribution kernel with `thunderbolt_stream`, including the reported Linux 7.2.15 build | Host USB4 streams when `gpu_direct` is absent. `ds41-pair driver` uses the installed module and sets up the stream layout. |
+| Linux 7.3-rc5 with the pinned USB4 driver series and `CONFIG_USB4_GPU_STREAM=y` | Each stream exposes `gpu_direct`. It defaults to `0` (host). Enable GPU-direct on matching data channels on both nodes and retain host control channels. |
+| Stock distribution kernel with compatible headers and the [USB4 DKMS module set](usb4-dkms.md) | The same optional `gpu_direct` attribute when the replacement modules build and load successfully. |
+
+The [pinned series](https://github.com/hyukudan/strix-halo-usb4-driver/tree/4668b95451cddd613c1268a0c85eedf0c7ae2898)
+adds the GPU-direct extension out of tree. There is no minimum mainline version to select for this attribute.
+Run `ds41-pair check` (also `doctor`) on each node after stream setup to see which existing channels expose it and
+how many have it enabled. Use the same layout on both ranks. A kernel without `thunderbolt_stream` needs the
+module set or the patched kernel before it can create USB4 stream devices.
+
 Kernel/IOMMU settings belong to the machine owner. Keep USB4 controllers translated; never disable
 IOMMU for speed. Record the running kernel and `amdgpu.iommu_perfopt` in timing receipts and compare
 PerfOpt on/off only on the same kernel.

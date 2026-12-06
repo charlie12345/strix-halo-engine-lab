@@ -262,6 +262,26 @@ void mapping_oracle(hipStream_t stream, unsigned pattern, const strix::qsa_shape
     float traced = 0.0F;
     // Check the unchanged exact route first, even if native WMMA subsequently fails.
     for (bool native : {false, true}) {
+        auto& ib = qpf2k_index_batch();
+        require(!ib.active && ib.groups.empty(), "pending batch before mapping oracle");
+        check(hipMemsetAsync(out.p, 0xff, result.size() * sizeof(float), stream));
+        ib.active = true; ib.wmma = native;
+        const auto launched = qpf2k_launch_index_wmma.load();
+        const auto batches = qpf2k_launch_index_batch.load();
+        launch_qsa_rows_input<WeightKind::bf16, Rows>(false, false, v, width, stream);
+        qpf2k_index_flush(stream); ib.active = false; ib.wmma = false;
+        require(qpf2k_launch_index_wmma.load() == launched + (native ? 1U : 0U), "mapping oracle WMMA route mismatch");
+        require(qpf2k_launch_index_batch.load() == batches + 1U, "mapping oracle batch launch mismatch");
+        check(hipStreamSynchronize(stream));
+        check(hipMemcpy(result.data(), out.p, result.size() * sizeof(float), hipMemcpyDeviceToHost));
+        // Production verdict first, so the Trace diagnostic below can never leave
+        // the production WMMA result undecided (it aborted before it once).
+        const char* route = native ? "wmma" : "exact_batch";
+        bool production_ok = true;
+        try { mapping_diagnostics(result, expected, Rows, outputs, route, pattern); }
+        catch (const std::exception& e) { production_ok = false; std::cerr << e.what() << '\n'; }
+        std::cout << "INDEX_PRODUCTION_VERDICT route=" << route << " pattern=" << pattern << " width=" << width
+            << " model=" << shape.name << (production_ok ? " PASS" : " FAIL") << std::endl;
         if (native && pattern == 0U) {
             // Same body, staging, lane loads and stores as production. Extra
             // native-C chain is diagnostic only; never used in timed launches.
@@ -279,6 +299,9 @@ void mapping_oracle(hipStream_t stream, unsigned pattern, const strix::qsa_shape
             check(hipMemcpy(captured.data(), operands.p, captured.size() * sizeof(captured[0]), hipMemcpyDeviceToHost));
             check(hipMemcpy(captured_steps.data(), steps.p, captured_steps.size() * sizeof(float), hipMemcpyDeviceToHost));
             check(hipMemcpy(&traced, static_cast<float*>(out.p) + 4U, sizeof(float), hipMemcpyDeviceToHost));
+            // Instrumentation contract: the Trace body is the production body plus
+            // stores, so its output must equal the production result just copied.
+            require(traced == result[4U], "traced/production WMMA mismatch");
             // Uninstrumented old feedback identity: detect a trace that masks a
             // scheduling-sensitive failure instead of blaming arithmetic.
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, mapping_feedback_control_kernel, dim3(outputs / 64U), dim3(128), 0, stream,
@@ -290,20 +313,7 @@ void mapping_oracle(hipStream_t stream, unsigned pattern, const strix::qsa_shape
                 << " traced=" << captured_steps.back() << " expected=" << expected[4U] << '\n';
             operand_diagnostics(captured, captured_steps, x, w, width, 0U, 4U, expected[4U]);
         }
-        auto& ib = qpf2k_index_batch();
-        require(!ib.active && ib.groups.empty(), "pending batch before mapping oracle");
-        check(hipMemsetAsync(out.p, 0xff, result.size() * sizeof(float), stream));
-        ib.active = true; ib.wmma = native;
-        const auto launched = qpf2k_launch_index_wmma.load();
-        const auto batches = qpf2k_launch_index_batch.load();
-        launch_qsa_rows_input<WeightKind::bf16, Rows>(false, false, v, width, stream);
-        qpf2k_index_flush(stream); ib.active = false; ib.wmma = false;
-        require(qpf2k_launch_index_wmma.load() == launched + (native ? 1U : 0U), "mapping oracle WMMA route mismatch");
-        require(qpf2k_launch_index_batch.load() == batches + 1U, "mapping oracle batch launch mismatch");
-        check(hipStreamSynchronize(stream));
-        check(hipMemcpy(result.data(), out.p, result.size() * sizeof(float), hipMemcpyDeviceToHost));
-        if (native && pattern == 0U) require(result[4U] == traced, "traced/production WMMA mismatch");
-        mapping_diagnostics(result, expected, Rows, outputs, native ? "wmma" : "exact_batch", pattern);
+        require(production_ok, "sparse integer mapping oracle mismatch (see INDEX_PRODUCTION_VERDICT)");
         std::cout << (native ? "WMMA_MAPPING_EXACT" : "BATCH_MAPPING_EXACT")
             << " pattern=" << pattern << " rows=64 outputs=" << outputs << " width=" << width
             << " model=" << shape.name << std::endl;

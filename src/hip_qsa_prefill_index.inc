@@ -241,6 +241,8 @@ __device__ __forceinline__ index_bf16x16 index_wmma_fragment(const std::uint16_t
 // Trace is instantiated only by the same-TU fixture. Capture the actual operand
 // vectors, including both replicated half-waves, before issuing WMMA. No trace
 // branch, storage or feedback accumulator exists in the production instantiation.
+// Trace panels read an opaque +0 C (same value, same zero-C WMMA per panel as
+// production); production keeps the literal zero C and its machine code.
 // FeedbackControl retains the old uninstrumented identity for the fixture only.
 template <bool Trace = false, bool FeedbackControl = false>
 __device__ __forceinline__ void rows_wmma_body(
@@ -306,7 +308,13 @@ __device__ __forceinline__ void rows_wmma_body(
                         // Feeding the running sum back through native BF16 WMMA is
                         // a different arithmetic identity; do not hide its residuals
                         // with a tolerance or a near-zero clamp in the fixture.
-                        const f32x8 panel = STRIX_HIP_WMMA_BF16(av[i], bv, f32x8{});
+                        // Trace: hide the +0 C from the compiler so every traced
+                        // panel is its own zero-C WMMA, as in production; otherwise
+                        // the instrumented body may share or chain C registers and
+                        // record a panel production never computes.
+                        f32x8 zero_c{};
+                        if constexpr (Trace) asm volatile("" : "+v"(zero_c));
+                        const f32x8 panel = STRIX_HIP_WMMA_BF16(av[i], bv, zero_c);
                         acc[i][j] += panel;
                         if constexpr (Trace) {
                             feedback[i][j] = STRIX_HIP_WMMA_BF16(av[i], bv, feedback[i][j]);

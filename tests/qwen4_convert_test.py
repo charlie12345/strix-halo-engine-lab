@@ -274,6 +274,12 @@ def test_layout(tmp):
           "embedding and head keep Q8_0")
     check(all(TD[n] == T4[n] for n in T4 if n not in dense), "only the dense matrices change")
     try:
+        cv.convert(hf, os.path.join(tmp, "x.gguf"), "q4_k", plan_only=True, dense_bf16=True,
+                   take=([out4], r"attn_q\.weight$"))
+        raise AssertionError("--take-from of a dense matrix accepted with --dense-bf16")
+    except cv.Refused as e:
+        check("--dense-bf16 matrix" in str(e), "dense take refusal: %s" % e)
+    try:
         cv.convert(hf, os.path.join(tmp, "x.gguf"), "bf16", plan_only=True, ple_type="iq4_nl")
         raise AssertionError("lossy PLE accepted for the bf16 reference")
     except cv.Refused as e:

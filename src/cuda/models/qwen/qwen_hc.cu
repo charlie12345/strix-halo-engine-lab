@@ -119,6 +119,16 @@ __device__ __forceinline__ void amd_sigmoid_batch(const am::Tables& t, const flo
     for (unsigned i = 0; i < N; ++i) y[i] = __fdiv_rn(1.0F, __fadd_rn(1.0F, y[i]));
 }
 
+// Only HC streams and the router input widen. Dense sublayer activations retain their BF16 storage.
+__device__ __forceinline__ float activation_value(std::uint16_t v) { return bf16_to_float(v); }
+__device__ __forceinline__ float activation_value(float v) { return v; }
+
+template <class Stream>
+__device__ __forceinline__ Stream stream_value(float v) {
+    if constexpr (std::is_same_v<Stream, float>) return v;
+    else return float_to_bf16(v);
+}
+
 #include "cuda/core/hc_wide_low_rank_body.inc"
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -137,11 +147,12 @@ __global__ void embedding_kernel(const unsigned char* __restrict__ table, const 
             float_to_bf16(__fmul_rn(scale, static_cast<float>(weight::Q8Block::code(block, f % 32U))));
     }
 }
-__global__ void expand_kernel(const std::uint16_t* __restrict__ in, std::uint16_t* __restrict__ out, std::size_t total) {
+template <class Stream>
+__global__ void expand_kernel(const std::uint16_t* __restrict__ in, Stream* __restrict__ out, std::size_t total) {
     const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= total) return;
     const std::size_t row = i / kWide, f = i % kHidden;
-    out[i] = float_to_bf16(bf16_to_float(in[row * kHidden + f]));  // BF16 -> FP32 -> BF16: the identity
+    out[i] = stream_value<Stream>(bf16_to_float(in[row * kHidden + f]));
 }
 // Same per-element arithmetic as inject_kernel, 8 elements (16 B) per thread, row = blockIdx.y (lever qwen_hc_inject_vec,
 // bitwise: one fma + one BF16 rounding per element as before; 2560 % 8 == 0 so the 8 elements share one stream).
@@ -163,12 +174,19 @@ __global__ __launch_bounds__(256) void inject_vec_kernel(const std::uint16_t* __
     }
     *reinterpret_cast<uint4*>(out + row * kWide + within) = make_uint4(o[0], o[1], o[2], o[3]);
 }
-__global__ void inject_kernel(const std::uint16_t* __restrict__ hyper, const std::uint16_t* __restrict__ hidden,
-    const float* __restrict__ weights, std::uint16_t* __restrict__ out, std::size_t total) {
+template <class Stream>
+__global__ void inject_kernel(const Stream* __restrict__ hyper, const std::uint16_t* __restrict__ hidden,
+    const float* __restrict__ weights, Stream* __restrict__ out, std::size_t total) {
     const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= total) return;
     const std::size_t row = i / kWide, within = i % kWide, s = within / kHidden, f = within % kHidden;
-    out[i] = float_to_bf16(__fmaf_rn(bf16_to_float(hidden[row * kHidden + f]), weights[row * kStreams + s], bf16_to_float(hyper[i])));
+    out[i] = stream_value<Stream>(__fmaf_rn(bf16_to_float(hidden[row * kHidden + f]), weights[row * kStreams + s],
+                                            activation_value(hyper[i])));
+}
+// The separate draft adapter consumes a BF16 tap. Its rounded copy never feeds the target HC streams.
+__global__ void draft_tap_kernel(const float* __restrict__ input, std::uint16_t* __restrict__ output, std::size_t count) {
+    const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < count) output[i] = float_to_bf16(input[i]);
 }
 __global__ void combine_kernel(const std::uint16_t* __restrict__ a, const std::uint16_t* __restrict__ b,
     std::uint16_t* __restrict__ out, std::size_t total) {
@@ -341,6 +359,25 @@ void hc_mix(const HcMixArgs& a, const am::Tables& tables, cudaStream_t stream, u
     check(cudaGetLastError(), "output launch");
 }
 
+void hc_mix_f32(const HcMixArgs& a, const float* input, float* router_input, const am::Tables& tables, cudaStream_t stream) {
+    if (!a.rows) return;
+    if (a.rows > 65535U * kProjRows) throw std::invalid_argument("qwen_hc mix: too many rows");
+    const unsigned blocks = kProjLowBlocks + (a.inject ? 1U : 0U);
+    hc_norm_kernel<false, float><<<dim3(a.rows, kStreams), 256U, 0, stream>>>(input, a.norm, a.epsilon, a.normalized, tables);
+    check(cudaGetLastError(), "FP32 stream norm launch");
+    hc_projection_kernel<<<dim3(blocks, (a.rows + kProjRows - 1U) / kProjRows), 256U, 0, stream>>>(a.normalized, a.rows,
+        a.packed.down_codes, a.packed.down_scales, a.inject, a.normalized, a.injection, tables);
+    check(cudaGetLastError(), "FP32 stream projection launch");
+    const dim3 grid((a.rows + kOutRows - 1U) / kOutRows, kHidden / kOutThreads);
+    if (router_input)
+        hc_output_kernel<true, false, false, true><<<grid, kOutThreads, 0, stream>>>(a.normalized, a.rows,
+            a.packed.up_codes, a.packed.up_scales, a.output, nullptr, tables, nullptr, nullptr, router_input);
+    else
+        hc_output_kernel<true><<<grid, kOutThreads, 0, stream>>>(a.normalized, a.rows,
+            a.packed.up_codes, a.packed.up_scales, a.output, nullptr, tables);
+    check(cudaGetLastError(), "FP32 stream output launch");
+}
+
 void token_embedding(const void* table, const std::uint32_t* ids, std::uint32_t rows, std::uint16_t* out, cudaStream_t stream) {
     if (!rows) return;
     const core::lookup::View view{{table, kVocab, kHidden}, core::lookup::Form::q8_0_to_bf16, out, rows};
@@ -351,6 +388,12 @@ void hyper_expand(const std::uint16_t* in, std::uint32_t rows, std::uint16_t* ou
     if (!total) return;
     expand_kernel<<<blocks_for(total, 256U), 256U, 0, stream>>>(in, out, total);
     check(cudaGetLastError(), "expand launch");
+}
+void hyper_expand(const std::uint16_t* in, std::uint32_t rows, float* out, cudaStream_t stream) {
+    const std::size_t total = std::size_t{rows} * kWide;
+    if (!total) return;
+    expand_kernel<<<blocks_for(total, 256U), 256U, 0, stream>>>(in, out, total);
+    check(cudaGetLastError(), "FP32 stream expand launch");
 }
 void inject(const std::uint16_t* hyper, const std::uint16_t* hidden, const float* injection, std::uint32_t rows,
     std::uint16_t* out, cudaStream_t stream) {
@@ -363,6 +406,19 @@ void inject(const std::uint16_t* hyper, const std::uint16_t* hidden, const float
     else
         inject_kernel<<<blocks_for(total, 256U), 256U, 0, stream>>>(hyper, hidden, injection, out, total);
     check(cudaGetLastError(), "inject launch");
+}
+void inject(const float* hyper, const std::uint16_t* hidden, const float* injection, std::uint32_t rows,
+    float* out, cudaStream_t stream) {
+    const std::size_t total = std::size_t{rows} * kWide;
+    if (!total) return;
+    inject_kernel<<<blocks_for(total, 256U), 256U, 0, stream>>>(hyper, hidden, injection, out, total);
+    check(cudaGetLastError(), "FP32 stream inject launch");
+}
+void draft_tap(const float* in, std::uint32_t rows, std::uint16_t* out, cudaStream_t stream) {
+    const std::size_t total = std::size_t{rows} * kWide;
+    if (!total) return;
+    draft_tap_kernel<<<blocks_for(total, 256U), 256U, 0, stream>>>(in, out, total);
+    check(cudaGetLastError(), "FP32 stream draft tap launch");
 }
 void combine(const std::uint16_t* shared, const std::uint16_t* routed, std::uint32_t rows, std::uint16_t* out, cudaStream_t stream) {
     const std::size_t total = std::size_t{rows} * kHidden;
@@ -395,6 +451,11 @@ void route_logits(const std::uint16_t* hidden, const float* gate_inp, std::uint3
     }
     route_logits_kernel<<<dim3((rows + kRtRows - 1U) / kRtRows, kExperts / kRtExperts), 256U, 0, stream>>>(hidden, gate_inp, rows, logits);
     check(cudaGetLastError(), "route logits launch");
+}
+void route_logits(const float* hidden, const float* gate_inp, std::uint32_t rows, float* logits, cudaStream_t stream) {
+    if (!rows) return;
+    route_logits_kernel<<<dim3((rows + kRtRows - 1U) / kRtRows, kExperts / kRtExperts), 256U, 0, stream>>>(hidden, gate_inp, rows, logits);
+    check(cudaGetLastError(), "FP32 input route logits launch");
 }
 void route_select(const float* logits, std::uint32_t rows, std::uint32_t top_k, bool normalize, const am::Tables& tables,
     std::uint32_t* ids, float* weights, cudaStream_t stream) {

@@ -65,6 +65,7 @@
 #include <nvtx3/nvToolsExt.h>
 
 #include <algorithm>
+#include <type_traits>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -140,6 +141,7 @@ gguf::FileInfo read_gguf_split(const std::string& path, const std::string& metad
 }
 // The parts of a split GGUF ("...-00001-of-00002.gguf"): every part in order; otherwise the file itself.
 std::vector<std::string> model_parts(const std::string& path) { return weight_pack::gguf_parts(path); }
+#if !defined(__CUDA_ARCH__)
 // This build of the engine is compiled for one described shape (qwen_exp::kShape, STRIX_QWEN_EXP_SHAPE). A pack of
 // another shape (another architecture name or width/depth/experts) is refused here instead of being read with these
 // shapes, naming the build that reads it; keys absent from a part are not invented.
@@ -182,6 +184,7 @@ void refuse_foreign_geometry(const gguf::FileInfo& info, const std::string& part
                    : ": no CUDA build describes it, use the HIP engine"));
     }
 }
+#endif
 // Geometry the engine derives from the build's shape (qwen_exp::kShape); each static_assert pins the Flash Next value
 // (shape 0), so the default build keeps its integers.
 constexpr std::uint32_t kQsaLayers = ::strix::cuda::qwen_exp::kShape.qsa_layers();
@@ -249,6 +252,7 @@ std::uint64_t elements_of(const gguf::TensorInfo& t) {
 }
 
 using QsaOutputLaunch = decltype(&dn::quantize_project);
+#if !defined(__CUDA_ARCH__)
 QsaOutputLaunch bind_qsa_output_launch(const weight::TensorLaunchPlan& plan) {
     if (plan.launch.selected.strategy != weight::Strategy::native ||
         plan.launch.selected.kernel != kDenseA8ImmaKernel)
@@ -256,6 +260,7 @@ QsaOutputLaunch bind_qsa_output_launch(const weight::TensorLaunchPlan& plan) {
     return &dn::quantize_project;
 }
 
+#endif
 // Per-layer tensors the step loop reads, resolved once after the upload (no name lookups per step).
 enum LayerTensor : std::uint32_t { k_attn_gate_weight, k_attn_k_weight, k_attn_k_norm_weight, k_attn_output_weight, k_attn_q_weight, k_attn_q_norm_weight, k_attn_qkv_weight, k_attn_v_weight, k_ffn_down_exps_weight, k_ffn_down_shexp_weight, k_ffn_gate_exps_weight, k_ffn_gate_inp_weight, k_ffn_gate_inp_shexp_weight, k_ffn_gate_shexp_weight, k_ffn_up_exps_weight, k_ffn_up_shexp_weight, k_indexer_k_norm_weight, k_indexer_k_proj_weight, k_indexer_q_norm_weight, k_indexer_q_proj_weight, k_ssm_a, k_ssm_alpha_weight, k_ssm_beta_weight, k_ssm_conv1d_weight, k_ssm_dt_bias, k_ssm_norm_weight, k_ssm_out_weight, k_hc_attn_norm, k_hc_attn_inject, k_hc_ffn_norm, k_hc_ffn_inject, kLayerTensors };
 constexpr const char* kLayerTensorSuffix[] = {".attn_gate.weight", ".attn_k.weight", ".attn_k_norm.weight", ".attn_output.weight", ".attn_q.weight", ".attn_q_norm.weight", ".attn_qkv.weight", ".attn_v.weight", ".ffn_down_exps.weight", ".ffn_down_shexp.weight", ".ffn_gate_exps.weight", ".ffn_gate_inp.weight", ".ffn_gate_inp_shexp.weight", ".ffn_gate_shexp.weight", ".ffn_up_exps.weight", ".ffn_up_shexp.weight", ".indexer.k_norm.weight", ".indexer.k_proj.weight", ".indexer.q_norm.weight", ".indexer.q_proj.weight", ".ssm_a", ".ssm_alpha.weight", ".ssm_beta.weight", ".ssm_conv1d.weight", ".ssm_dt.bias", ".ssm_norm.weight", ".ssm_out.weight", ".hc_attn_norm.weight", ".hc_attn_inject.weight", ".hc_ffn_norm.weight", ".hc_ffn_inject.weight"};
@@ -398,6 +403,8 @@ __global__ void copy_slot_kernel(std::uint16_t* const* src_slot, std::uint16_t* 
 struct BlockFields {
     cudaStream_t stream = nullptr;
     std::uint32_t cap = 0;                     // rows per block (padded capacity)
+    float* final_wide_f32 = nullptr;
+    float *wide_a_f32 = nullptr, *wide_b_f32 = nullptr, *router_f32 = nullptr;
     std::uint16_t* final_wide = nullptr;       // wide rows after the last layer of the last run_block
     std::uint32_t* ids = nullptr;
     std::uint16_t *emb = nullptr, *wide_a = nullptr, *wide_b = nullptr, *hidden = nullptr, *step_out = nullptr;
@@ -1220,6 +1227,12 @@ void Prefill::Impl::allocate_block(std::uint32_t rows, std::uint32_t qsa_chunk, 
     emb = dev_zero<std::uint16_t>(R * kHidden, "emb");
     wide_a = dev_zero<std::uint16_t>(R * kWide, "wide a");
     wide_b = dev_zero<std::uint16_t>(R * kWide, "wide b");
+    if (engine_set && cfg.decode_f32_residual) {
+        const auto decode_rows = std::min(cap, kMaxWindowRows);
+        wide_a_f32 = dev_zero<float>(std::uint64_t{decode_rows} * kWide, "FP32 wide a");
+        wide_b_f32 = dev_zero<float>(std::uint64_t{decode_rows} * kWide, "FP32 wide b");
+        router_f32 = dev_zero<float>(std::uint64_t{decode_rows} * kHidden, "FP32 router input");
+    }
     tap = dev_zero<std::uint16_t>(qmd::tap_rows(kMaxWindowRows, cap) * kWide, "tap");  // window rows, then the block's (block_tap)
     hidden = dev_zero<std::uint16_t>(R * kHidden, "hidden");
     step_out = dev_zero<std::uint16_t>(R * kHidden, "step out");
@@ -1561,7 +1574,8 @@ ResidencyPlan plan_residency(const Config& config) {
     s.sessions = 1;
     s.positions = config.max_positions;
     const std::uint32_t full_rows = round_up(*std::max_element(config.block_schedule.begin(), config.block_schedule.end()), 16U);
-    s.scratch = scratch_estimate(full_rows);
+    const auto residual_bytes = config.decode_f32_residual ? std::uint64_t{kMaxWindowRows} * (2U * kWide + kHidden) * sizeof(float) : 0U;
+    s.scratch = scratch_estimate(full_rows) + residual_bytes;
     r.block_rows = full_rows;
     s.position_scratch = [full_rows](std::uint32_t positions) {
         return qsa::workspace_bytes(std::min(full_rows, 1024U), positions) +
@@ -1583,7 +1597,7 @@ ResidencyPlan plan_residency(const Config& config) {
     r.decision = resolve(r.options);
     if (r.decision.mode == strix::residency::Mode::tiered) {
         // the tiered route runs blocks of the exchange's rows: its scratch is smaller, so the pool is re-sized with it
-        s.scratch = scratch_estimate(kTierRows);
+        s.scratch = scratch_estimate(kTierRows) + residual_bytes;
         s.position_scratch = [](std::uint32_t positions) {
             return qsa::workspace_bytes(kTierRows, positions) +
                 std::uint64_t{positions} * qsa::kRotaryPairs * sizeof(qsa::RopeTable);
@@ -1936,11 +1950,15 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
     if (image_rows.active())  // image prompt: the rows of the positions inside a span replace the looked-up rows
         for (std::uint32_t i = 0; i < count; ++i)
             image_rows.apply(seg[i].p0, seg[i].rows, seg[i].tokens, emb + seg[i].offset * kHidden, stream);
-    hc::hyper_expand(emb, pad, wide_a, stream);
+    const bool f32_residual = window && cfg.decode_f32_residual;
+    if (f32_residual) hc::hyper_expand(emb, pad, wide_a_f32, stream);
+    else hc::hyper_expand(emb, pad, wide_a, stream);
     nv.pop();
     std::uint16_t* wide = wide_a;
     std::uint16_t* wide_next = wide_b;
-    const auto mix = [&](const void* norm, const void* inject_w, const hc::HcPacked& packed) {
+    float* wide_f32 = wide_a_f32;
+    float* wide_next_f32 = wide_b_f32;
+    const auto mix = [&](const void* norm, const void* inject_w, const hc::HcPacked& packed, float* router_input = nullptr) {
         hc::HcMixArgs a;
         a.input = wide;
         a.norm = static_cast<const float*>(norm);
@@ -1953,12 +1971,18 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
         a.mma = cfg.forms.hc_mma && !window;  // FAST form on run()'s prefill blocks only; verify/step windows stay exact
         a.inject_exp = hc_inject_exp;
         a.workspace_layout = hc::HcWorkspaceLayout::automatic;
-        hc::hc_mix(a, tables, stream);
+        if (f32_residual) hc::hc_mix_f32(a, wide_f32, router_input, tables, stream);
+        else hc::hc_mix(a, tables, stream);
         executed_forms.hc_mma |= a.mma;
     };
     const auto inject = [&](const std::uint16_t* value) {
-        hc::inject(wide, value, injection, pad, wide_next, stream);
-        std::swap(wide, wide_next);
+        if (f32_residual) {
+            hc::inject(wide_f32, value, injection, pad, wide_next_f32, stream);
+            std::swap(wide_f32, wide_next_f32);
+        } else {
+            hc::inject(wide, value, injection, pad, wide_next, stream);
+            std::swap(wide, wide_next);
+        }
     };
     for (std::uint32_t l = 0; l < kLayers; ++l) {
         if (l == 1) {
@@ -1989,21 +2013,26 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
             // the tail carries the session's PLE conv history: per session, on its rows
             for (std::uint32_t i = 0; i < count; ++i) {
                 const std::uint64_t off = seg[i].offset;
-                pm::PleTailArgs ta{};
-                ta.keys = ple_keys + off * pm::kExpanded; ta.key_stride = pm::kExpanded;
-                ta.values = ple_values + off * pm::kHidden; ta.value_stride = pm::kHidden;
-                ta.input = wide + off * kWide; ta.input_stride = kWide;
-                ta.output = wide + off * kWide; ta.output_stride = kWide;
-                ta.conv_state = seg[i].s->ple_conv;
-                if (table_mode) { ta.conv_state = nullptr; ta.conv_state_slot = &seg_table[i].ple_conv; }
-                ta.norm_key = static_cast<const float*>(w.get("blk.1.ple_norm_key.weight"));
-                ta.norm_query = static_cast<const float*>(w.get("blk.1.ple_norm_query.weight"));
-                ta.norm_conv = static_cast<const float*>(w.get("blk.1.ple_norm_conv.weight"));
-                ta.conv = static_cast<const float*>(w.get("blk.1.ple_conv1d.weight"));
-                ta.gates = ple_gates + off * 4;
-                ta.rows = seg[i].rows;
-                ta.epsilon = 1e-6F;
-                pm::launch_ple_tail(ta, tables, stream);
+                const auto tail = [&](auto* residual) {
+                    using Stream = std::remove_pointer_t<decltype(residual)>;
+                    pm::PleTailArgsT<Stream> ta{};
+                    ta.keys = ple_keys + off * pm::kExpanded; ta.key_stride = pm::kExpanded;
+                    ta.values = ple_values + off * pm::kHidden; ta.value_stride = pm::kHidden;
+                    ta.input = residual + off * kWide; ta.input_stride = kWide;
+                    ta.output = residual + off * kWide; ta.output_stride = kWide;
+                    ta.conv_state = seg[i].s->ple_conv;
+                    if (table_mode) { ta.conv_state = nullptr; ta.conv_state_slot = &seg_table[i].ple_conv; }
+                    ta.norm_key = static_cast<const float*>(w.get("blk.1.ple_norm_key.weight"));
+                    ta.norm_query = static_cast<const float*>(w.get("blk.1.ple_norm_query.weight"));
+                    ta.norm_conv = static_cast<const float*>(w.get("blk.1.ple_norm_conv.weight"));
+                    ta.conv = static_cast<const float*>(w.get("blk.1.ple_conv1d.weight"));
+                    ta.gates = ple_gates + off * 4;
+                    ta.rows = seg[i].rows;
+                    ta.epsilon = 1e-6F;
+                    pm::launch_ple_tail(ta, tables, stream);
+                };
+                if (f32_residual) tail(wide_f32);
+                else tail(wide);
             }
         }
         nv.push("hc");
@@ -2121,10 +2150,12 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
         }
         nv.push("hc");
         inject(step_out);
-        mix(lw[l].p[k_hc_ffn_norm], lw[l].p[k_hc_ffn_inject], hc_ffn[l]);
+        mix(lw[l].p[k_hc_ffn_norm], lw[l].p[k_hc_ffn_inject], hc_ffn[l], f32_residual ? router_f32 : nullptr);
         nv.pop();
         nv.push("moe_route");
-        hc::route_logits(hidden, static_cast<const float*>(lw[l].p[k_ffn_gate_inp_weight]), moe_rows, logits, stream);
+        const auto* router_weights = static_cast<const float*>(lw[l].p[k_ffn_gate_inp_weight]);
+        if (f32_residual) hc::route_logits(router_f32, router_weights, moe_rows, logits, stream);
+        else hc::route_logits(hidden, router_weights, moe_rows, logits, stream);
         hc::route_select(logits, moe_rows, kTopK, true, tables, routes, route_w, stream);
         strix::cuda::core::route_tap(l, moe_rows, kTopK, kExperts, routes, route_w, stream);  // inactive: one cached test
         nv.pop();
@@ -2218,11 +2249,15 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
         hc::combine(shared_out, routed_out, pad, combined, stream);
         inject(combined);
         nv.pop();
-        if (l == kLayers - 1U)
-            ck(cudaMemcpyAsync(window ? tap : block_tap(), wide, std::uint64_t{pad} * kWide * 2, cudaMemcpyDeviceToDevice, stream), "tap");
+        if (l == kLayers - 1U) {
+            if (f32_residual) hc::draft_tap(wide_f32, pad, tap, stream);
+            else ck(cudaMemcpyAsync(window ? tap : block_tap(), wide, std::uint64_t{pad} * kWide * 2,
+                                    cudaMemcpyDeviceToDevice, stream), "tap");
+        }
         if (after_layer) after_layer(l);
     }
     final_wide = wide;
+    final_wide_f32 = f32_residual ? wide_f32 : nullptr;
     ck(cudaGetLastError(), "block launches");
     if (trace_file) {
         ck(cudaStreamSynchronize(stream), "expert trace sync");
@@ -2714,7 +2749,8 @@ void Prefill::Impl::step_tail(std::uint32_t rows) {
     a.injection = injection;
     a.output = hidden;
     a.workspace_layout = hc::HcWorkspaceLayout::automatic;
-    hc::hc_mix(a, tables, stream);
+    if (final_wide_f32) hc::hc_mix_f32(a, final_wide_f32, nullptr, tables, stream);
+    else hc::hc_mix(a, tables, stream);
     const void* head = w.get("output.weight");
     static const bool head1 = strix::envcfg::flag("STRIX_QRTX_HEAD1", false);
     if (head1)  // reference seam: the one-row kernel per row
@@ -3531,6 +3567,9 @@ void Prefill::Impl::free_block(BlockFields& b) noexcept {
                    b.csr.slots, b.csr.batch_experts, b.csr.batch_begins, b.csr.tile_count, b.csr.tile_experts, b.csr.tile_begins, b.tap,
                    b.ple_ids, b.ple_rows, b.ple_keys, b.ple_values, b.ple_gates, b.ple_status, b.mtp_ws, b.mtp_next, b.mtp_status};
     for (void* d : dev) if (d) cudaFree(d);
+    if (b.wide_a_f32) cudaFree(b.wide_a_f32);
+    if (b.wide_b_f32) cudaFree(b.wide_b_f32);
+    if (b.router_f32) cudaFree(b.router_f32);
     void* host[] = {b.ple_ids_host, b.tok_pinned, b.next_pinned};
     for (void* h : host) if (h) cudaFreeHost(h);
     if (b.qws.pooled_keys || b.qws.block_scores || b.qws.selected || b.qws.scores) qsa::free_workspace(b.qws);

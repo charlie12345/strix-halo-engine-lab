@@ -160,7 +160,7 @@ model-kernel src/hip_qsa_fast_prefill_shadow.inc 4
 model-kernel src/hip_qsa_index_band.inc 1
 model-kernel src/hip_qsa_index_score_wmma.inc 1
 model-kernel src/hip_qsa_pooled_score.inc 2
-model-kernel src/hip_qsa_prefill_flash.inc 11
+model-kernel src/hip_qsa_prefill_flash.inc 10
 model-kernel src/hip_qsa_prefill_index.inc 6
 model-kernel src/hip_qsa_prefill_stages.inc 2
 model-kernel src/minimax/attn/index_proj_tests.hip 2

@@ -128,11 +128,17 @@ template <unsigned G, unsigned Cc, unsigned W, unsigned Chunk> struct ColsStageT
 // 32 keys, 2 columns per lane, 4 waves = 64 columns per block, chunks of 8 rows, SGPR beta (Opt 2), pinned decay (Nan 3).
 struct ColsDefault { static constexpr unsigned G = 4U, C = 2U, W = 4U, Chunk = 8U, Opt = 2U; };
 // Rows: per-tensor row strides (include/strix/gdn_recurrence_rows.hpp); addresses only, the values are the same.
-template <GdnRecurrentStorage Storage, unsigned G, unsigned Cc, unsigned W, unsigned Chunk, unsigned Opt = 2U, unsigned Nan = 3U>
+template <GdnRecurrentStorage Storage, unsigned G, unsigned Cc, unsigned W, unsigned Chunk, unsigned Opt = 2U, unsigned Nan = 3U,
+    class Rows = gdn_recurrence::Rows>
 __global__ __launch_bounds__(W * 32U)
-void gdn_qpf2k_cols_kernel(gdn_recurrence::Rows rows, std::uint32_t count, float* state, std::uint32_t key_heads, const unsigned* decay_nan) {
+void gdn_qpf2k_cols_kernel(Rows view, std::uint32_t count, float* state, std::uint32_t key_heads, const unsigned* decay_nan) {
 #pragma clang fp contract(off)
     if (decay_nan_skip<Nan>(decay_nan)) return;
+    constexpr bool Compact = std::is_same_v<Rows, GdnCompactRecurrenceRows>;
+    const auto& rows = [&]() -> const gdn_recurrence::Rows& {
+        if constexpr (Compact) return view.base;
+        else return view;
+    }();
     using Shape = ColsShape<G, Cc, W>;
     constexpr unsigned Threads = Shape::threads, Columns = Shape::columns, K = Shape::keys;
     static_assert(128U % Columns == 0U && K % 4U == 0U && 2U * Chunk <= Threads);
@@ -162,9 +168,13 @@ void gdn_qpf2k_cols_kernel(gdn_recurrence::Rows rows, std::uint32_t count, float
 #pragma unroll
         for (unsigned i = 0; i < ValueQuads; ++i) {
             const auto q = thread + i * Threads, row = q / (Columns / 4U);
-            if (q < Chunk * Columns / 4U)
-                values[i] = *reinterpret_cast<const float4*>(rows.qkv + (first + row) * rows.qkv_stride + value_offset +
-                    q % (Columns / 4U) * 4U);
+            if (q < Chunk * Columns / 4U) {
+                const auto channel = value_offset + q % (Columns / 4U) * 4U;
+                if constexpr (Compact)
+                    values[i] = gdn_prefill_widen4(view.compact.qkv_row(first + row) + channel);
+                else
+                    values[i] = *reinterpret_cast<const float4*>(rows.qkv + (first + row) * rows.qkv_stride + channel);
+            }
         }
         if (thread < 2U * Chunk)
             scalar = (thread < Chunk ? rows.beta : rows.gate)[(first + thread % Chunk) * rows.scalar_stride + value_head];
@@ -568,7 +578,7 @@ void gdn_qk_boundary_kernel(GdnPrefillRows rows, std::uint32_t seg_rows, std::ui
         const auto r = i / qk_channels, c = i % qk_channels;
         side[(static_cast<std::uint64_t>(s) * 3U + r) * qk_channels + c] = s == 0U
             ? conv_state[static_cast<std::uint64_t>(c) * kGdnWindowKernel + 1U + r]
-            : float_to_bf16(rows.qkv[(s * seg_rows - 3U + r) * rows.stride + c]);
+            : rows.raw(s * seg_rows - 3U + r, c);
     }
 }
 // (2) gdn_prefill_conv_kernel<Waves, Chunk> restricted to the q/k heads and to rows [s L, s L + L) of segment s =
@@ -602,7 +612,7 @@ void gdn_qk_conv_kernel(GdnPrefillRows rows, std::uint32_t count, std::uint32_t 
     for (std::uint32_t first = begin; first < end; first += Chunk) {
         for (auto i = thread; i < Chunk * 128U; i += Waves * 32U) {
             const auto row = first + i / 128U;
-            if (row < end) raw[(row - begin) % Ring][i % 128U] = float_to_bf16(rows.qkv[row * rows.stride + base + i % 128U]);
+            if (row < end) raw[(row - begin) % Ring][i % 128U] = rows.raw(row, base + i % 128U);
         }
         __syncthreads();
         for (auto row = first + wave; row < first + Chunk && row < end; row += Waves) {
@@ -678,8 +688,10 @@ __device__ __forceinline__ float gdn_v_conv_silu(const std::uint16_t (&vraw)[Rin
 // Opt bit 2048: unpadded key / query rows (bank layout only). Same per-row arithmetic, norm order and stores.
 // LDS (G 4, Cc 2, W 4): Chunk 16 25,600 B padded (ColsStageTight), 24,064 B unpadded; Chunk 8 25,216 B.
 // Cc 4 / W 2 / Chunk 4: 13,888 B; compact witness (G 4/8/16): 23,168 B. The ticket reuses stage[0].beta[0].
+// Compact: rows.compact holds the raw v and z rows (BF16 workspace). A trait, so the FP32 forms carry no compact state;
+// the launcher instantiates it for the decay-NaN dispatch cores only. Both forms write the same BF16 v ring and gates.
 template <GdnRecurrentStorage Storage, unsigned G, unsigned Cc, unsigned W, unsigned Chunk, unsigned Opt, bool Pipe = false,
-    unsigned Lean = 0U, unsigned Nan = 3U, bool F16 = false>
+    unsigned Lean = 0U, unsigned Nan = 3U, bool F16 = false, bool Compact = false>
 __global__ __launch_bounds__(W * 32U) __attribute__((amdgpu_waves_per_eu(5, 16)))
 void gdn_core_kernel(GdnPrefillRows rows, std::uint32_t count, float* state, std::uint32_t key_heads, std::uint16_t* conv_state,
     const void* conv_weights, SmallWeightKind conv_kind, const void* norm_weights, SmallWeightKind norm_kind, float epsilon,
@@ -732,6 +744,11 @@ void gdn_core_kernel(GdnPrefillRows rows, std::uint32_t count, float* state, std
     const auto column_of = [&](unsigned lc) { return lc < 32U ? 32U * half + lc : 64U + 32U * half + (lc - 32U); };
     const auto column = column_of(local);
     const auto key_width = key_heads * 128U, key_offset = value_head % key_heads * 128U;
+    // Compact only: z of this head from the BF16 workspace (compact.z is set together with compact.qkv).
+    [[maybe_unused]] const auto z_offset = value_head * 128U;
+    [[maybe_unused]] const auto compact_z = [&](std::uint32_t row, unsigned channel) {
+        return bf16_to_float(rows.compact.z_row(row)[z_offset + channel]);
+    };
     const auto value_offset = key_width * 2U + value_head * 128U;   // conv channel of value column c: value_offset + c
     for (auto i = thread; i < Columns * kGdnWindowKernel; i += Threads) {
         const auto lc = i / kGdnWindowKernel, t = i % kGdnWindowKernel;
@@ -740,7 +757,8 @@ void gdn_core_kernel(GdnPrefillRows rows, std::uint32_t count, float* state, std
     for (auto i = thread; i < 3U * Columns; i += Threads)
         vraw[Ring - 3U + i / Columns][i % Columns] =
             conv_state[static_cast<std::uint64_t>(value_offset + column_of(i % Columns)) * kGdnWindowKernel + 1U + i / Columns];
-    float4 key_query[KeyQuads], values[ValueQuads];
+    float4 key_query[KeyQuads];
+    std::conditional_t<Compact, ushort4, float4> values[ValueQuads];
     float scalar = 0.0F;
     const auto fetch = [&](std::uint32_t first) {
 #pragma unroll
@@ -755,9 +773,14 @@ void gdn_core_kernel(GdnPrefillRows rows, std::uint32_t count, float* state, std
 #pragma unroll
         for (unsigned i = 0; i < ValueQuads; ++i) {
             const auto q = thread + i * Threads, row = q / (Columns / 4U);
-            if (q < Chunk * Columns / 4U)
-                values[i] = *reinterpret_cast<const float4*>(rows.qkv + (first + row) * rows.stride + value_offset +
-                    column_of(q % (Columns / 4U) * 4U));
+            if (q < Chunk * Columns / 4U) {
+                if constexpr (Compact)
+                    values[i] = *reinterpret_cast<const ushort4*>(rows.compact.qkv_row(first + row) + value_offset +
+                        column_of(q % (Columns / 4U) * 4U));
+                else
+                    values[i] = *reinterpret_cast<const float4*>(rows.qkv + (first + row) * rows.stride + value_offset +
+                        column_of(q % (Columns / 4U) * 4U));
+            }
         }
         if (thread < 2U * Chunk)
             scalar = (thread < Chunk ? rows.beta : rows.gate)[(first + thread % Chunk) * rows.stride + value_head];
@@ -788,8 +811,13 @@ void gdn_core_kernel(GdnPrefillRows rows, std::uint32_t count, float* state, std
             const auto q = thread + i * Threads;
             if (q < Chunk * Columns / 4U) {
                 const auto row = q / (Columns / 4U), lc = q % (Columns / 4U) * 4U, slot = (first + row) % Ring;
-                vraw[slot][lc] = float_to_bf16(values[i].x); vraw[slot][lc + 1U] = float_to_bf16(values[i].y);
-                vraw[slot][lc + 2U] = float_to_bf16(values[i].z); vraw[slot][lc + 3U] = float_to_bf16(values[i].w);
+                if constexpr (Compact) {
+                    vraw[slot][lc] = values[i].x; vraw[slot][lc + 1U] = values[i].y;
+                    vraw[slot][lc + 2U] = values[i].z; vraw[slot][lc + 3U] = values[i].w;
+                } else {
+                    vraw[slot][lc] = float_to_bf16(values[i].x); vraw[slot][lc + 1U] = float_to_bf16(values[i].y);
+                    vraw[slot][lc + 2U] = float_to_bf16(values[i].z); vraw[slot][lc + 3U] = float_to_bf16(values[i].w);
+                }
             }
         }
         if (thread < Chunk) s.beta[thread] = scalar;
@@ -846,7 +874,10 @@ void gdn_core_kernel(GdnPrefillRows rows, std::uint32_t count, float* state, std
 #pragma unroll
             for (unsigned part = 0; part < 2U; ++part) {
                 const auto channel = part * 64U + 32U * half + lane;
-                const float gate_value = 1.0F / (1.0F + expf(-rows.z[base + channel]));
+                float gate_in;
+                if constexpr (Compact) gate_in = compact_z(first + r, channel);
+                else gate_in = rows.z[base + channel];
+                const float gate_value = 1.0F / (1.0F + expf(-gate_in));
                 rows.core[base + channel] = gated_norm_product(outs[r][part * 32U + lane], inv, load_small(norm_weights, norm_kind, channel), gate_value);
             }
         }
@@ -867,7 +898,8 @@ void gdn_core_kernel(GdnPrefillRows rows, std::uint32_t count, float* state, std
             pending_nw[part] = load_small(norm_weights, norm_kind, channel);
 #pragma unroll
             for (unsigned i = 0; i < PendingRows; ++i)
-                pending_z[i][part] = rows.z[static_cast<std::uint64_t>(first + wave + i * W) * rows.stride + value_head * 128U + channel];
+                if constexpr (Compact) pending_z[i][part] = compact_z(first + wave + i * W, channel);
+                else pending_z[i][part] = rows.z[static_cast<std::uint64_t>(first + wave + i * W) * rows.stride + value_head * 128U + channel];
         }
         if (n >= kNormRing && thread == 0U)
             while (load_acquire(peer_con) < xch.base + n - kNormRing + 1U) __builtin_amdgcn_s_sleep(1);
@@ -1172,7 +1204,8 @@ void gdn_core_kernel(GdnPrefillRows rows, std::uint32_t count, float* state, std
                 nw[part] = load_small(norm_weights, norm_kind, channel);
 #pragma unroll
                 for (unsigned i = 0; i < PerWave; ++i)
-                    zv[i][part] = rows.z[static_cast<std::uint64_t>(first + wave + i * W) * rows.stride + value_head * 128U + channel];
+                    if constexpr (Compact) zv[i][part] = compact_z(first + wave + i * W, channel);
+                    else zv[i][part] = rows.z[static_cast<std::uint64_t>(first + wave + i * W) * rows.stride + value_head * 128U + channel];
             }
             if constexpr (Single) {
                 // One stage (buffer 0): the lean sequence with the commit after a barrier and the conv after the outputs

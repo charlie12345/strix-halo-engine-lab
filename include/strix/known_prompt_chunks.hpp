@@ -71,6 +71,7 @@ struct KnownPromptChunkRequest {
     // The configured tail ladder (descending) for the S3 eligibility check; empty: the set tail backends' sizes.
     std::vector<std::uint32_t> ladder_tail_rows{};
     GreedyEmissionHook emission_hook{};
+    bool score_prompt_schedule = false; // Observe every head without changing the served block boundaries.
     // Set by the cursor at the first unit: S3 balanced blocks apply to this prompt (bitwise equal to the ladder).
 };
 struct KnownPromptChunkProgress {

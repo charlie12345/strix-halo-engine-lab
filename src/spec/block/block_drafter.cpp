@@ -48,6 +48,7 @@ double BlockDrafter::now_ms() const { return config_.clock_ms(); }
 void BlockDrafter::set_row_rule(const RowRule& rule) {
     if (sampled_ != rule.sampled()) {
         arbiter_.reset_observations();  // keeps the verify seed table: the observations are what the rule owns
+        adaptive_acceptance_ = {};
         ext_ = {};
         sib_q_ = {};
         gap_q_ = {};
@@ -147,7 +148,8 @@ BlockDrafter::Plan BlockDrafter::plan(const StepParams& params, bool price_draft
         b.decision = Decision{Source::serial, 0, 0, false, 0.0, 0.0, false};
         return plan;
     }
-    const std::uint32_t max_rows = std::min(params.max_rows, config_.max_block);
+    const auto max_rows = config_.adaptive_draft.verify_rows(std::min(params.max_rows, config_.max_block),
+                                                             params.live_lanes, adaptive_acceptance_);
     if (proposer_) proposer_->propose(proposal_, {}, config_.max_block - 1);
     else proposal_.tokens.clear();
     StepInput in;
@@ -534,6 +536,8 @@ void BlockDrafter::observe(const Block& b, std::uint32_t accepted, double verify
         }
     }
     stats_.record(o, std::uint32_t(emitted.size()));
+    if (config_.adaptive_draft.enabled())
+        adaptive_acceptance_.observe(static_cast<std::uint32_t>(b.drafts.size()), accepted);
     arbiter_.observe(oa, emitted);
     stats_.cost_fit = arbiter_.cost_fit();  // printed in strix-spec-stats (context cost mode and coefficients)
     stats_.has_cost_fit = true;

@@ -1,6 +1,7 @@
 #pragma once
 #include "strix/device/decode_geometry.hpp"
 #include "strix/attn/fp8_plan.hpp"
+#include "strix/attn/head_shapes.hpp"
 #include "strix/attn/kv_grouped_rows.hpp"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -108,7 +109,8 @@ cudaError_t attention_decode_row_phase(const AttentionDims& d, const float* q, c
 // Live slices of the prepared / planned forms (scheduling only, SAME bits): a warp whose 16 rows all lie at or past `rows`
 // (one-row step, verify-row, lane and planned calls; a prompt's last tile) only copies K/V and meets the barriers, so a one-row
 // call does 1/8 of the tile's mma work.
-inline constexpr std::uint32_t kPrefillFlashHeadDim = 256;     // the plain prompt flash (both pipes); the prepared forms serve 128
+// The plain prompt flash (both pipes) serves the native-path users; the prepared forms serve head_shapes::kPreparedHeadDim.
+inline constexpr std::uint32_t kPrefillFlashHeadDim = ::strix::attn::head_shapes::kNativeHeadDim;
 inline constexpr std::uint32_t kPrefillFlashRowsPerTile = 128;  // query rows per CTA tile (8 warps x 16 rows)
 inline constexpr std::uint32_t kPrefillFlashKeysPerTile = 32;   // keys per K/V tile
 // Host shape validation of attention_prefill_flash (no CUDA call, overflow-safe). The launch returns cudaErrorInvalidValue

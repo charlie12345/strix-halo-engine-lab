@@ -144,6 +144,32 @@ Registration remains explicit, for example
 referenced by its program so its registration code is linked. Model description
 registry rows are not substitutes for this admission call.
 
+### Weight packs and the TURBO model file
+
+A model file is also admitted against declared weight packs
+(`include/strix/weight_pack.hpp`, per family in for example
+`include/strix/qwen_weight_packs.hpp`). A pack declaration is a list of rules
+(tensor role, name pattern, admitted GGUF types). The first declaration whose rules
+admit every tensor names the pack. The decision comes from tensor types only, never
+from a file hash. A run on a TURBO-class pack prints `weight-pack: <id> <arithmetic>`.
+
+A model whose TURBO pack is a whole model file declares it in its TOML:
+`[presets.turbo.<backend>] model_file` (a file name beside the model) and
+`model_pack` (the pack id that file must admit as). The launcher's turbo preset
+passes them to the engine as `--turbo-profile-model` / `--turbo-profile-model-pack`.
+The engine then loads that file in place of the given one. It refuses to run if
+the file admits as any other pack. When the file is absent, the given model is
+kept and a note is printed. An explicit weight request (`--turbo-weights`,
+`--turbo-weight-bits`, `--turbo-weights-pack`) also keeps the given model.
+
+| Model | TURBO pack (preset) | Pack id | Evidence |
+|---|---|---|---|
+| Qwen4-35B-A3B (HIP) | `qwen4fix4-g5.gguf`, 41.47 GB: UD+5 with every routed gate/up at Q5_K | `qwen4-udplus-g5-q5ple-v1` | gate v2 TURBO 52/52 windows; no speed claim |
+
+UD+5 (`qwen4-udplus-q5ple-v1`, gate/up Q4_K in blocks 0-23) is still admitted when
+it is loaded explicitly, under its own label. It is unqualified (gate v2 TURBO fails
+1 of 52 windows). See `docs/optimizations.json` for both entries.
+
 ## Adding or changing a family
 
 1. **Contract and admission.** Define geometry, tensor manifest and validation

@@ -1742,8 +1742,9 @@ void grouped_moe_prefill_budget_tests() {
         return strix::compile_known_prefix_prefill(model, fixture.serial, fixture.manifest, fixture.access, request);
     };
     const auto incumbent = compile();
-    expect(incumbent.tile8.routed_expert_union_steps == 0U && incumbent.exact_grouped_moe.bytes == 0U,
-        "Qwen4 UD defaults to its serial MoE row loop");
+    // k-q4wave admits Q6_K down to the wave rows, so the Qwen4 UD union may run without grouped scratch.
+    expect(incumbent.exact_grouped_moe.bytes == 0U,
+        "Qwen4 UD defaults take no exact grouped MoE scratch");
     request.exact_grouped_moe = true;
     const auto full = compile();
     strix::validate_compiled_known_prefix_prefill(full, fixture.serial);

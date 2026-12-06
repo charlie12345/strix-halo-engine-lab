@@ -51,6 +51,8 @@ inline std::string without_added_prefill_reports(std::string text) {
             "prefill_moe_route_bf16_reason", "prefill_fast_components",
             // Reported for native weights too since the IU4 row-decode/reduction resolver report (additive).
             "turbo_weights",
+            // Recurrent state type and paged PLE reader cap (cx-q4misc2, additive reports).
+            "gdn_recurrent_state", "ple_paged_inflight_ios",
             // Explicit-only QSA index band request report (default off; additive).
             "qsa_index_band",
             // Shared KV precision receipt (strix/session/kv_precision.hpp; always printed, additive).

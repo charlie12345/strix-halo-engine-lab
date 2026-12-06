@@ -1003,7 +1003,7 @@ void launch_tile_epilogue(const Site& site, std::uint32_t rows, hipStream_t stre
     auto* overflow = dense_f16_overflow_counter();
     const auto project = [&]<unsigned Mode>(const _Float16* input) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_kernel<Site, Mode>),
-            dim3(tiles), dim3(Shape::threads), 0, stream, site, input, raster(Mode), overflow);
+            dim3(tiles), dim3(Shape::threads), 0, stream, site, rows, input, raster(Mode), overflow);
     };
     if constexpr (sizeof(typename Site::Input) == 4U) project.template operator()<kF32>(nullptr);
     else if (mode == kPre) {

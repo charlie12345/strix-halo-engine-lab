@@ -426,7 +426,7 @@ void check_sp4_grouping() {
                           P{compact, 1U, output + 4U}};
     const auto run = [&](bool admit_group) {
         unsigned calls = 0;
-        const auto result = co::dispatch_resident_rows<list.size()>(input, width, 1U, list, 0, 1,
+        const auto result = co::dispatch_resident_rows<std::tuple_size_v<decltype(list)>>(input, width, 1U, list, 0, 1,
             [&](auto group) {
                 check(calls++ == 1U && group.size() == 1U && group.front().output == output + 1U,
                       "SP4 grouping preserves the intervening BF16 projection");

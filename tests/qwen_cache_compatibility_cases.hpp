@@ -55,6 +55,8 @@ inline std::string without_added_prefill_reports(std::string text) {
             "turbo_weights",
             // Recurrent state type and paged PLE reader cap (cx-q4misc2, additive reports).
             "gdn_recurrent_state", "ple_paged_inflight_ios",
+            // Resident Q8 planes4 decode layout report (additive).
+            "q8_decode_layout", "q8_planes4_tensors",
             // Explicit-only QSA index band request report (default off; additive).
             "qsa_index_band",
             // Shared KV precision receipt (strix/session/kv_precision.hpp; always printed, additive).

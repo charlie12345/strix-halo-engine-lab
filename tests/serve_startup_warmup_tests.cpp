@@ -137,10 +137,14 @@ int main() {
         (void)lever::select(startup_warmup_lever, {}, "yes");
     } catch (const std::invalid_argument&) { refused = true; }
     require(refused, "switch values other than 0/1 refused");
-    const auto off = plan_startup_warmup(lever::select(startup_warmup_lever, {}, "0").on, 8192U, 40960U);
-    const auto unset = plan_startup_warmup(lever::select(startup_warmup_lever, {}, nullptr).on, 8192U, 40960U);
-    const auto enabled = plan_startup_warmup(lever::select(startup_warmup_lever, {}, "1").on, 8192U, 40960U);
-    require(off.rows == 0U && off.reason == "off", "disabled: no synthetic request");
+    // The switch reads first, then the plans (MSVC 19.44 fails internally on the nested form).
+    const bool off_on = lever::select(startup_warmup_lever, {}, "0").on;
+    const bool unset_on = lever::select(startup_warmup_lever, {}, nullptr).on;
+    const bool enabled_on = lever::select(startup_warmup_lever, {}, "1").on;
+    const StartupWarmupPlan off = plan_startup_warmup(off_on, 8192U, 40960U);
+    const StartupWarmupPlan unset = plan_startup_warmup(unset_on, 8192U, 40960U);
+    const StartupWarmupPlan enabled = plan_startup_warmup(enabled_on, 8192U, 40960U);
+    require(off.rows == 0U && off.reason == std::string_view{"off"}, "disabled: no synthetic request");
     require(unset.rows == 8192U && unset.outputs == 1U && unset.reason == "tile", "default: tile warm-up");
     require(enabled.rows == 8192U && enabled.outputs == 1U, "explicit warm-up");
 

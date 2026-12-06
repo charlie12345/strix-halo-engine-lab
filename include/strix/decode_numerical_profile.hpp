@@ -199,7 +199,8 @@ inline constexpr std::uint32_t kFastPrefillQsaEightHeads = 1U << 21U;
 inline constexpr std::uint32_t kFastPrefillCapabilityRoute =
     kFastPrefillCapabilityMoe | kFastPrefillCapWmma | kFastPrefillQsaEightHeads | kFastPrefillMoeW4a4;
 inline constexpr bool moe_kquant_prefill_components_admitted(std::uint32_t components) noexcept {
-    return !(components & kFastPrefillMoeKQuantBF16) || (components & kFastPrefillMoeKQuant);
+    return !(components & kFastPrefillMoeKQuantBF16) ||
+           ((components & kFastPrefillMoeKQuant) && !(components & kFastPrefillMoeBf16Code));  // the code operand keeps FP32 slot dots
 }
 [[nodiscard]] constexpr bool fast_prefill_moe_w4a4_admitted(std::uint32_t components) noexcept {
     const std::uint32_t w4a4 = components & kFastPrefillMoeW4a4, variant = components & kFastPrefillMoeW4a4Variant;
@@ -237,7 +238,7 @@ inline constexpr bool numerical_profile_pair_admitted(NumericalProfilePair pair)
         (!(pair.fast_components & kFastPrefillMoeBf16Code) || (pair.fast_components & kFastPrefillMoeKQuant)) &&
         (!(pair.fast_components & kFastPrefillCapHcDownI8) || (pair.fast_components & kFastPrefillCapHc)) &&
         (!(pair.fast_components & kFastPrefillCapHcInjectNorm) || (pair.fast_components & kFastPrefillCapHc)) &&
-        (!(pair.fast_components & kFastPrefillMoeKQuantBF16) || (pair.fast_components & kFastPrefillMoeKQuant)) &&
+        moe_kquant_prefill_components_admitted(pair.fast_components) &&
         (!(pair.fast_components & kFastPrefillCapTailMask32) || (pair.fast_components & kFastPrefillCapF16)) &&
         (!pair.split() || numerical_profile_dense_a8_sibling(pair.decode) == pair.prefill);
 }

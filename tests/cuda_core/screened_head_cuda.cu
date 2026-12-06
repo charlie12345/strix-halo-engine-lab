@@ -35,6 +35,11 @@
 #include "cuda/core/dense/rows_bf16_epilogue.cuh"
 #include "strix/weight/formats/scalar_float.hpp"
 
+// POSIX test control, backed by the MSVC process environment on host builds.
+#ifdef _WIN32
+inline int setenv(const char* name, const char* value, int) { return _putenv_s(name, value); }  // callers overwrite
+#endif
+
 namespace {
 
 namespace hs = strix::cuda::core::head_screened;

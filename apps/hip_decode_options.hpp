@@ -4846,7 +4846,7 @@ inline OptimizationProfileResolution resolve_capability_profile(
         options.prompt_moe_components = qwen_lever::prompt_moe_components(options.prompt_moe_wmma,
             options.prompt_moe_bf16_code_request && !prefill_master_off && !h32, tier);   // BF16 codes: K-quant only
         options.prompt_moe_wmma_bf16 = options.prompt_moe_wmma && options.prompt_moe_wmma_bf16_request &&
-            !prefill_master_off && !h32;
+            !prefill_master_off && !h32 && !(options.prompt_moe_components & strix::kFastPrefillMoeBf16Code);
         options.prompt_qsa_eight_heads = options.prompt_qsa_eight_heads_request && options.prompt_rows_admitted &&
             (tier == qwen_lever::Tier::fast || tier == qwen_lever::Tier::turbo) && !prefill_master_off &&
             options.attention_kv_storage == AttentionKvStorage::bf16 &&

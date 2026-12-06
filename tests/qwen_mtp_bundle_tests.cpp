@@ -368,26 +368,26 @@ int main(int argc,char** argv) try {
                 "registry bundle equals the recipe option");
         }
         // Qwen4-35B-A3B verifies in the batched window (HC rows: Q8_0 injection trait; routed union: the exact grouped
-        // profile without A8) with the full Q8 draft head and draft depth 1 (window rows 2).
+        // profile without A8) at draft depth 1 (window rows 2). Its draft head is the static prefix vocabulary (the
+        // 98304 most frequent BPE ids plus the 33 added ids 248044..248076) plus the context head over Q8_0 rows.
         inputs.sidecar="qwen4-35b-a3b-mtp-q8_0.gguf";inputs.vocabulary_dir.clear();
         const auto q4=profile_mtp_bundle_arguments(*find_mtp_draft_profile("qwen4-base"),inputs);
-        bool union_rows=false,hyper_rows=false,context_head=false,chain=false,pinned=false;
+        bool union_rows=false,hyper_rows=false,q4_rows=false,chain=false,pinned=false;
         std::map<std::string,std::string> q4_map;
         for(std::size_t k=0;k<q4.argv.size();++k) {
             const auto& argument=q4.argv[k];
             union_rows|=argument=="--mtp-window-expert-union";
             hyper_rows|=argument=="--mtp-window-hyper-mix";
-            context_head|=argument=="--mtp-draft-context-vocab" || argument=="--mtp-draft-q4";
+            q4_rows|=argument=="--mtp-draft-q4";
             chain|=argument=="--mtp-draft-chain";
             pinned|=argument==std::string(find_mtp_draft_profile("qwen4-base")->sidecar_sha256);
             if(argument.starts_with("--") && k+1<q4.argv.size() && !q4.argv[k+1].starts_with("--")) q4_map[argument]=q4.argv[k+1];
         }
-        // kept: the union (Qwen4 window rows on the exact grouped profile) and the HC rows (Q8_0 injection trait);
-        // dropped: the draft vocabulary (2 words) and the context head (context vocab 2 words, Q4 head switch 1 or 2
-        // words): the full Q8 draft head
-        require(union_rows && hyper_rows && !context_head && chain && pinned &&
-                (q4.argv.size()+5U==built.argv.size() || q4.argv.size()+6U==built.argv.size()),
-            "the Qwen4 registry bundle drops exactly the draft vocabulary and context head options");
+        // kept: the union, the HC rows, the context head; the draft vocabulary is the prefix spec; dropped: the Q4 copy
+        require(union_rows && hyper_rows && !q4_rows && chain && pinned && q4.argv.size()+1U==built.argv.size(),
+            "the Qwen4 registry bundle drops exactly the Q4 draft head switch");
+        require(q4_map["--mtp-draft-vocab"]=="prefix:98304,controls:248044-248077" &&
+                q4_map["--mtp-draft-context-vocab"]=="4096", "the Qwen4 registry bundle carries the prefix vocabulary");
         require(q4_map["--mtp-candidate-depth"]=="1" && q4_map["--mtp-target-window-rows"]=="2" &&
                 q4_map["--mtp-target-window-rows-set"]=="2", "the Qwen4 registry bundle drafts at depth 1 (2-row window)");
         constexpr auto control = "STRIX_MTP_PROFILE_DRAFT_DEPTH";

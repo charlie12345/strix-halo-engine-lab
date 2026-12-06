@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <string_view>
 #include <vector>
@@ -130,7 +131,7 @@ int main(int argc, char** argv) {
             check(cudaMemcpy(out.data(), dout, out.size() * 4U, cudaMemcpyDeviceToHost), "out copy");
             for (std::size_t i = 0; i < out.size(); ++i) {
                 const double e = std::fabs(static_cast<double>(out[i]) - ref[i]);
-                if (!(e == e)) { result[p].max_err = INFINITY; continue; }
+                if (!(e == e)) { result[p].max_err = std::numeric_limits<double>::infinity(); continue; }
                 result[p].max_err = std::fmax(result[p].max_err, e);
                 result[p].mean_err += e;
             }

@@ -629,7 +629,7 @@ int main() try {
                 const auto bf16_served = resolve_effective_config({server, {}, false}, q4, info, file, "other-content", caps, memory);
                 const auto bf16_pair = numerical_profile_pair(bf16_cli.options);
                 const auto base_pair = numerical_profile_pair(cli.options);
-                const bool compact = wmma && tier != "exact";
+                const bool compact = wmma && tier != "exact" && !moe_code;  // the code operand keeps the FP32 slot image
                 expect(!cli.options.prompt_moe_wmma_bf16 && bf16_cli.options.prompt_moe_wmma_bf16 == compact &&
                     bf16_served.options.prompt_moe_wmma_bf16 == compact &&
                     numerical_profile_pair_admitted(bf16_pair) &&
@@ -674,7 +674,7 @@ int main() try {
                 master.prefill_exact_fp16 = true;
                 const auto off = resolve_effective_config({master, {}, false}, q4, info, file, "other-content", caps, memory);
                 auto master_pair = f16_moe;
-                master_pair.fast_components &= ~kFastPrefillQsaEightHeads;
+                master_pair.fast_components &= ~(kFastPrefillQsaEightHeads | kFastPrefillCapWmma);
                 expect(numerical_profile_pair(off.options) == master_pair, "master off restores the incumbent MoE operand");
                 score.prompt_grouped_moe_request.reset();
                 const auto incumbent = resolve_effective_config({score, {}, false}, q4, info, file, "other-content", caps, memory);

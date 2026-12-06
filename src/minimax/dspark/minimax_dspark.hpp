@@ -1,6 +1,7 @@
 #pragma once
 #include "strix/model_data/minimax_m3_1_flash.hpp"
 #include "strix/file_snapshot.hpp"
+#include "strix/msvc_math_builtins.hpp"
 
 // MiniMax M3.1 Flash DSpark drafter: host reference of the draft model in the declared arithmetic of the device
 // kernels (hip_minimax_dspark.hpp), so host and device drafts are bitwise comparable, plus the greedy verify protocol.

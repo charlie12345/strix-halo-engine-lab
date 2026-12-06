@@ -436,11 +436,11 @@ int main() {
                 last.offset + last.bytes <= physical.offset + physical.bytes && last.bytes == aligned.allocations[i].bytes,
                 "T16384 final row keeps exact serial payload and aligned stripe bounds");
         }
-        for (const auto rows : {16385U,32768U}) {
+        for (const auto rows : {32769U,65536U}) {
             bool rejected = false;
             try { (void)strix::build_known_prefill_arena(aligned, aligned.alignment, rows); }
             catch (const std::invalid_argument&) { rejected = true; }
-            expect(rejected, "arena rejects rows beyond the T16384 capacity contract");
+            expect(rejected, "arena rejects rows beyond the T32768 capacity contract");
         }
     }
     if (failures == 0) {

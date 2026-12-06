@@ -3,6 +3,8 @@
 // chains, the 256-lane halving tree, the binary-counter evaluation of that tree used by obar_lanes_kernel and the
 // lane-major probability layout written by softmax_kernel<S, true>. Scalar code in the device code's order. Used by
 // the CPU test to show the counter form and the tree form give the same bits, and that the layout is a bijection.
+#include "strix/msvc_math_builtins.hpp"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>

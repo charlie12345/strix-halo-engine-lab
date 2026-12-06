@@ -882,7 +882,9 @@ inline int split_slot_lanes(const char* checkpoint, weight::FormatId storage, bo
 }
 
 inline int decode_advance_identity(const char* checkpoint, unsigned lanes, std::string_view form) {
-    if (!kFixtureHip || (lanes != 1U && lanes != 32U && lanes != 64U))
+    bool refused = lanes != 1U && lanes != 32U && lanes != 64U;
+    if constexpr (!kFixtureHip) refused = true;
+    if (refused)
         throw std::invalid_argument("advance identity requires HIP and 1, 32 or 64 lanes");
     const auto kv_form = form == "int8" ? kv::Form::int8_token : form == "int4" ? kv::Form::int4_g16 : kv::Form::bf16;
     if (form != "bf16" && form != "bf16-paged" && form != "int8" && form != "int4")

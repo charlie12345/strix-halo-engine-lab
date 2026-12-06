@@ -1233,11 +1233,12 @@ inline typename Backend::Status enqueue_small_m(const DevicePlan& plan, std::spa
     const auto rule = mx ? grouped_w4a4::ScaleRule::nearest : grouped_w4a4::scale_rule(plan.activations);
     float gate_cap = 0.0F, up_cap = 0.0F;  // the softcapped SwiGLU caps of the configuration (0: another form)
     if constexpr (requires { Config::Activation::form; Config::Activation::gate_cap; Config::Activation::up_cap; }) {
-        if (Config::Activation::form == expert_activation::Form::softcapped_swiglu &&
-            expert_activation::fits_form(expert_activation::Form::softcapped_swiglu, Config::Activation::gate_cap,
-                                         Config::Activation::up_cap)) {
-            gate_cap = Config::Activation::gate_cap;
-            up_cap = Config::Activation::up_cap;
+        if constexpr (Config::Activation::form == expert_activation::Form::softcapped_swiglu) {
+            if (expert_activation::fits_form(expert_activation::Form::softcapped_swiglu, Config::Activation::gate_cap,
+                                             Config::Activation::up_cap)) {
+                gate_cap = Config::Activation::gate_cap;
+                up_cap = Config::Activation::up_cap;
+            }
         }
     }
     // Fused-body form admission (expert_small_m::fused_decline) before anything is enqueued: a form the fused body does not

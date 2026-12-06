@@ -33,7 +33,8 @@ constexpr Threshold radix_threshold(const std::uint32_t* keys, std::uint32_t n, 
         while (cum + hist[d] < rem) cum += hist[d--];   // the bin holding the rem-th largest remaining key
         const std::uint32_t low = prefix | (static_cast<std::uint32_t>(d) << shift);
         mask |= 255U << shift;
-        if (WholeBinEnd && hist[d] == rem - cum && low != 0U) return {low - 1U, 0U};
+        if constexpr (WholeBinEnd)
+            if (hist[d] == rem - cum && low != 0U) return {low - 1U, 0U};
         prefix = low;
         rem -= cum;
     }

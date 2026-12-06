@@ -275,7 +275,7 @@ void test_binding() {
     CHECK(lm.hidden == 2048 && lm.vocab == 248320);
     CHECK(lm.image_token == 248056 && lm.vision_start == 248053 && lm.vision_end == 248054);
     CHECK(lm.mrope.sections[0] == 11 && lm.mrope.sections[1] == 11 && lm.mrope.sections[2] == 10 && lm.mrope.interleaved);
-    CHECK(md::vision::hidden_size / md::vision::num_heads == 72);  // the head width the shared device towers take
+    static_assert(md::vision::hidden_size / md::vision::num_heads == 72);  // the head width the shared device towers take
     qwen_vision::VisionConfig v;
     v.layers = 27;
     v.width = 1152;

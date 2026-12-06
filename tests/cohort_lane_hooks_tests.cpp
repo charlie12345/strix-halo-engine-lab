@@ -26,6 +26,11 @@
 #include <sstream>
 #include <string>
 #include <vector>
+// POSIX test controls, backed by the MSVC process environment on host builds.
+#ifdef _WIN32
+inline int setenv(const char* name, const char* value, int) { return _putenv_s(name, value); }  // callers overwrite
+inline int unsetenv(const char* name) { return _putenv_s(name, ""); }
+#endif
 
 using namespace strix::serve;
 

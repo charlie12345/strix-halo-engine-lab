@@ -240,9 +240,9 @@ void schedule_tests() {
     expect(csr.slots - csr.rows == UINT64_C(16384) * 10U * 4U && csr.bytes > csr.batch_begins,
         "T16384 CSR reserves all 163840 row/slot assignments");
     bool rejected = false;
-    try { (void)q51_known_rows::scratch_layout(32768U,512U,10U,true); }
+    try { (void)q51_known_rows::scratch_layout(32776U,512U,10U,true); }
     catch (const std::invalid_argument&) { rejected = true; }
-    expect(rejected, "T32768 remains outside the capacity contract");
+    expect(rejected, "T32776 (beyond T32768) remains outside the capacity contract");
 #ifdef _WIN32
     expect(_putenv_s("STRIX_QPF2K_SCHED", "12") == 0, "set schedule fixture");
 #else

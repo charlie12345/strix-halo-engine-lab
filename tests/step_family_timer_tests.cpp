@@ -112,7 +112,7 @@ void cohort_round() {
     for (std::size_t i = 0; i < sv::kStepFamilies; ++i)
         for (std::size_t j = i + 1U; j < sv::kStepFamilies; ++j)
             CHECK(std::string(sv::step_family_names[i]) != sv::step_family_names[j]);
-    CHECK(sv::kStepFamilies < 255U);  // the packed family field is 8 bits holding family + 1
+    static_assert(sv::kStepFamilies < 255U);  // the packed family field is 8 bits holding family + 1
 }
 
 int window_reads = 0;

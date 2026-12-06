@@ -14,6 +14,14 @@
 #define STRIX_PACKED_ROW_FN inline
 #endif
 
+// 16-byte aligned copy of a row slice. MSVC hosts (cl.exe, and nvcc with cl.exe) have neither __builtin_memcpy nor
+// __builtin_assume_aligned; memcpy is host and CUDA device callable there.
+#if defined(_MSC_VER) && !defined(__clang__)
+#define STRIX_PACKED_ROW_COPY16(dst, src, n) ::memcpy(dst, src, n)
+#else
+#define STRIX_PACKED_ROW_COPY16(dst, src, n) __builtin_memcpy(dst, __builtin_assume_aligned(src, 16), n)
+#endif
+
 namespace strix::attn_core::packed_row {
 
 // out[i] = bf16 value of row[column + i] as float, 0.0F when column + i >= Width. column % 8 == 0.
@@ -25,7 +33,7 @@ STRIX_PACKED_ROW_FN void load8(const std::uint16_t* row, unsigned column, float*
         return;
     }
     std::uint32_t w[4];
-    __builtin_memcpy(w, __builtin_assume_aligned(row + column, 16), sizeof w);  // host and device (std::memcpy is host-only under HIP)
+    STRIX_PACKED_ROW_COPY16(w, row + column, sizeof w);  // host and device (std::memcpy is host-only under HIP)
     for (unsigned i = 0; i < 4U; ++i)
         attn::decode_kv::unpack16<attn::decode_kv::Word16::bf16>(w[i], out + 2U * i);
 }
@@ -39,6 +47,6 @@ STRIX_PACKED_ROW_FN void load8_raw(const std::uint16_t* row, unsigned column, st
         for (unsigned i = 0; i < 8U; ++i) out[i] = 0U;
         return;
     }
-    __builtin_memcpy(out, __builtin_assume_aligned(row + column, 16), 8U * sizeof(std::uint16_t));  // as load8
+    STRIX_PACKED_ROW_COPY16(out, row + column, 8U * sizeof(std::uint16_t));  // as load8
 }
 }  // namespace strix::attn_core::packed_row

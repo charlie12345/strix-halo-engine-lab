@@ -675,20 +675,24 @@ public:
 
     void reserve_history() { (void)histories_.device_data(); }
 
-#if defined(__HIPCC__)
+    // Optional staging (HIP full-step replay, CUDA chained rounds): a refused reservation is remembered and the
+    // caller keeps its per-slot repair.
     [[nodiscard]] bool try_reserve_history() noexcept {
         if (history_unavailable_) return false;
         try {
             reserve_history();
             return true;
         } catch (const std::exception&) {
+#if defined(__HIPCC__)
             (void)hipGetLastError();
+#else
+            (void)cudaGetLastError();
+#endif
             histories_.reset();
             history_unavailable_ = true;
             return false;
         }
     }
-#endif
 
     void stage_history(std::span<const RoundHistoryView> views, std::size_t capacity = 0U) {
         if (capacity == 0U) capacity = views.size();
@@ -988,8 +992,8 @@ private:
     std::uint64_t launch_epoch_ = 0U;
 #if defined(__HIPCC__)
     HipFullStepReceipt full_step_receipt_;
-    bool history_unavailable_ = false;
 #endif
+    bool history_unavailable_ = false;
     using PhaseEvents = std::array<SpeculativeReplyFence, static_cast<unsigned>(Phase::count)>;
     std::unique_ptr<PhaseEvents> phases_;
     std::unique_ptr<NativeReply> native_reply_;

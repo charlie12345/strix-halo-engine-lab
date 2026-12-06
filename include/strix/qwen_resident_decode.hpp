@@ -94,7 +94,7 @@ private:
         position_ = static_cast<std::uint64_t>(prompt.size());
         for (;;) {
             const bool stop = rank_ == 0 && (!emit || !emit(token) || position_ == context_);
-            if (!session_.step(stop)) return;
+            if (!session_.coordinator_step(stop, send_, receive_)) return;
             token = prediction(decode_(token));
             ++position_;
         }

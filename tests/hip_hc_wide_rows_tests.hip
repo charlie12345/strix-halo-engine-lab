@@ -854,6 +854,36 @@ void fixtures_v3(hipStream_t stream) {
 // RMS), not the kernel's; `fp16-low` prints the host RNE of the exact lows through the same FP16 up pack. Forms 4
 // and 2 of the projection write equal bytes (as on the fast-path geometry); the Q8_0 injection (expanded to FP32
 // per call) equals the FP32 injection of the same effective weights bitwise.
+// --time-out16: the out16 output form alone (projection skipped; the lows come from one full projection 4 / output 14
+// call) at 8192 rows, hipEvent per call: the first call, then the median and minimum of 21 after 3 warmups.
+void time_out16(const char* geometry, strix::HipHyperMixLauncherConfig c, strix::testing::WideHyperRowsTestViews v,
+    hipStream_t stream) {
+    c.fast_prefill_wmma = true;
+    hipEvent_t a, b;
+    check(hipEventCreate(&a), "event"); check(hipEventCreate(&b), "event");
+    const auto timed = [&](unsigned projection) {
+        check(hipEventRecord(a, stream), "record");
+        strix::testing::enqueue_wide_hyper_rows_test(c, v, projection, 14U, stream);
+        check(hipEventRecord(b, stream), "record");
+        check(hipEventSynchronize(b), "sync");
+        float ms = 0;
+        check(hipEventElapsedTime(&ms, a, b), "elapsed");
+        return ms;
+    };
+    const float full_first = timed(4U), first = timed(255U);
+    std::vector<float> out16, full;
+    for (unsigned it = 0; it < 24U; ++it) {
+        const float o = timed(255U), t = timed(4U);
+        if (it >= 3U) { out16.push_back(o); full.push_back(t); }
+    }
+    std::sort(out16.begin(), out16.end());
+    std::sort(full.begin(), full.end());
+    std::cout << "time-out16 " << geometry << " rows " << v.rows << " out16 first_ms " << first << " median_ms "
+              << out16[out16.size() / 2U] << " min_ms " << out16.front() << " | projection+out16 first_ms " << full_first
+              << " median_ms " << full[full.size() / 2U] << '\n';
+    check(hipEventDestroy(a), "event"); check(hipEventDestroy(b), "event");
+}
+
 namespace prompt_geometry {
 constexpr std::uint32_t kHidden = 2048U, kStreams = 4U, kRank = 256U, kWidth = kHidden * kStreams;
 constexpr std::uint64_t kNormalizedStride = (kWidth + kRank + 64U) * 4U, kInjectionStride = 64U;
@@ -1066,7 +1096,7 @@ void fixtures(hipStream_t stream) {
 }  // namespace
 
 int main(int argc, char** argv) try {
-    bool recompute = false, timing = false, trace = false, arm = false, reuse = false, prompt_geometry_only = false;
+    bool recompute = false, timing = false, trace = false, arm = false, reuse = false, prompt_geometry_only = false, time_out16_only = false;
     unsigned site = 1U, output = 14U;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -1075,6 +1105,7 @@ int main(int argc, char** argv) try {
         else if (arg == "--inverse-reuse-trace") { recompute = true; reuse = true; trace = true; }
         else if (arg == "--recompute-norm") recompute = true;
         else if (arg == "--prompt-geometry") prompt_geometry_only = true;
+        else if (arg == "--time-out16") time_out16_only = true;
         else if (arg == "--time") { recompute = true; timing = true; }
         else if (arg == "--trace") { recompute = true; trace = true; }
         else if (arg == "--site" && i + 1 < argc) site = static_cast<unsigned>(std::stoul(argv[++i]));
@@ -1092,6 +1123,14 @@ int main(int argc, char** argv) try {
     strix::reserve_hyper_mix_prefill_pools(std::max(recompute ? 16384U : 8224U, pool_rows));
     hipStream_t stream = nullptr;
     check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "stream");
+    if (time_out16_only) {
+        const Fixture flash(8192U, true, 4U, 99U);
+        time_out16("flash-next 2560/4/320", config(true), flash.views(), stream);
+        const prompt_geometry::Fixture qwen(8192U, true, 0U, 4242U);
+        time_out16("prompt 2048/4/256", prompt_geometry::config(true), qwen.views(false), stream);
+        check(hipStreamDestroy(stream), "stream");
+        return 0;
+    }
     // --prompt-geometry: only the prompt-only WMMA geometry fixtures (hidden 2048, 4 streams, rank 256).
     if (prompt_geometry_only) {
         // The Flash-Next fast forms (projection 2, output 2) on the same metric (norm-wise RMS relative, against the

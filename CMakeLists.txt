@@ -7520,6 +7520,7 @@ if(BUILD_TESTING AND NOT STRIX_CUDA_DS41_ONLY)
     set(STRIX_DS41_CHECKPOINT_REFERENCE_DIR "" CACHE PATH "Optional independent DS41 host checkpoint entry files")
     add_test(NAME strix-deepseek41-session-cache-tests COMMAND strix-deepseek41-session-cache-tests "${STRIX_DS41_CHECKPOINT_REFERENCE_DIR}")
     set_tests_properties(strix-deepseek41-session-cache-tests PROPERTIES TIMEOUT 120)
+    add_test(NAME strix-deepseek41-session-ram-retention-tests COMMAND strix-deepseek41-session-cache-tests --ram-retention)
     find_package(Python3 COMPONENTS Interpreter QUIET)
     if(Python3_Interpreter_FOUND)
         add_test(NAME strix-deepseek41-session-cache-restart-tests COMMAND ${Python3_EXECUTABLE}

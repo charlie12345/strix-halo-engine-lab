@@ -987,6 +987,47 @@ void generation_and_temp_pressure(const std::filesystem::path& root) {
     std::cout<<"PASS duplicate-generation conflicts per rank and both temporary spellings under asymmetric quota pressure\n";
 }
 
+// Golden retention trace: replacement, byte bound, entry bound, touch by resume and erase.
+// Expected lists and counters were recorded on the private RAM tier before it moved to the shared core.
+void lru_trace() {
+    const auto n = serialize_session(sample(0)).size();
+    struct Step { std::vector<std::string> list; std::uint64_t bytes, evictions; };
+    for (const auto bound : {0, 1}) {
+        // bound 0: three entries by bytes; bound 1: two entries by max_parked with an ample byte budget.
+        std::array<std::unique_ptr<Sessions>, 2> c;
+        for (unsigned r = 0; r < 2; ++r)
+            c[r] = bound == 0 ? std::make_unique<Sessions>(compat(r), r, 3 * n)
+                              : std::make_unique<Sessions>(compat(r), r, 100 * n, std::filesystem::path{}, 2);
+        Pair pair;
+        const auto capture = [&](const char *id) { pair.run([&](unsigned r, const auto &ex) { c[r]->capture(sample(r, id), ex); }); };
+        const auto resume = [&](const char *id) { pair.run([&](unsigned r, const auto &ex) { (void)c[r]->resume(id, false, ex); }); };
+        const auto check = [&](const Step &s, const char *what) {
+            for (unsigned r = 0; r < 2; ++r) {
+                const auto st = c[r]->stats();
+                require(c[r]->list() == s.list && st.bytes == s.bytes * n && st.evictions == s.evictions &&
+                        st.entries == s.list.size(), what);
+            }
+        };
+        capture("aa"); capture("bb");
+        if (bound == 0) {
+            capture("cc");                       check({{"aa", "bb", "cc"}, 3, 0}, "trace fill");
+            resume("aa"); capture("dd");         check({{"aa", "cc", "dd"}, 3, 1}, "trace evicts bb");
+            capture("cc");                       check({{"aa", "cc", "dd"}, 3, 1}, "trace replacement keeps count");
+            capture("ee");                       check({{"cc", "dd", "ee"}, 3, 2}, "trace evicts aa");
+            pair.run([&](unsigned r, const auto &ex) { c[r]->erase("dd", ex); });
+                                                 check({{"cc", "ee"}, 2, 2}, "trace erase");
+            resume("cc"); capture("ff"); capture("gg");
+                                                 check({{"cc", "ff", "gg"}, 3, 3}, "trace evicts ee after cc touch");
+        } else {
+            resume("aa"); capture("cc");         check({{"aa", "cc"}, 2, 1}, "trace max_parked evicts bb");
+            capture("aa");                       check({{"aa", "cc"}, 2, 1}, "trace max_parked replacement");
+            capture("dd");                       check({{"aa", "dd"}, 2, 2}, "trace max_parked evicts cc");
+        }
+        pair.run([&](unsigned r, const auto &ex) { (void)c[r]->resume(bound == 0 ? "bb" : "cc", false, ex); }, false);
+    }
+    std::cout << "PASS RAM retention golden trace (bytes and max_parked)\n";
+}
+
 void lru() {
     const auto n = serialize_session(sample(0)).size();
     std::array<std::unique_ptr<Sessions>, 2> c;
@@ -1036,6 +1077,11 @@ int main(int argc, char** argv) {
         std::cout << c.key() << '\n';
         return 0;
     }
+    if (argc == 2 && std::string_view(argv[1]) == "--ram-retention") {
+        // RAM tier only: no files, so the retention gate runs on every host.
+        try { lru(); lru_trace(); } catch (const std::exception &e) { std::cerr << "FAIL " << e.what() << "\n"; return 1; }
+        return 0;
+    }
     const auto dir = std::filesystem::temp_directory_path() / ("ds41-session-tests-" + session_generation());
     try {
         std::filesystem::create_directories(dir);
@@ -1051,6 +1097,7 @@ int main(int argc, char** argv) {
         full_hash(dir);
         group_tests(dir);
         lru();
+        lru_trace();
         quota_tests(dir);
         incompatible_tests(dir);
         production_faults(dir);

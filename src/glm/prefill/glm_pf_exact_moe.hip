@@ -9,6 +9,7 @@
 #include "strix/env_flags.hpp"
 #include "glm/prefill/glm_pf_exact_x.hpp"
 #include "glm/prefill/glm_pf_wmma_x.hpp"
+#include "strix/levers.hpp"
 #ifndef STRIX_GLM_PF_IU4_LIB
 #define STRIX_GLM_PF_IU4_LIB 0
 #endif
@@ -779,7 +780,7 @@ const float* pair_output(void* ws, unsigned rows, unsigned pair) {
 }
 unsigned x_auto_rows() {
     // STRIX_GLM_PF_EXACTMOE_X_MIN_ROWS overrides the auto threshold (rows per MoE call).
-    const char* p = std::getenv("STRIX_GLM_PF_EXACTMOE_X_MIN_ROWS");
+    const char* p = ::strix::levers::raw("STRIX_GLM_PF_EXACTMOE_X_MIN_ROWS");
     if (!p) return 128;
     char* end = nullptr;
     const unsigned long n = std::strtoul(p, &end, 10);
@@ -787,20 +788,20 @@ unsigned x_auto_rows() {
     return static_cast<unsigned>(n);
 }
 unsigned tm_env() {
-    const char* s = std::getenv("STRIX_GLM_PF_EXACTMOE_TM");
+    const char* s = ::strix::levers::raw("STRIX_GLM_PF_EXACTMOE_TM");
     if (!s || std::string(s) == "16") return 16;
     if (std::string(s) == "32") return 32;
     throw std::invalid_argument("STRIX_GLM_PF_EXACTMOE_TM must be 16 or 32");
 }
 bool v3_row_buckets() {
     // Default on: v3 tiles compute only the smallest power-of-two row bucket covering their rows (same bits).
-    const char* p = std::getenv("STRIX_GLM_PF_EXACTMOE_V3_RCAP");
+    const char* p = ::strix::levers::raw("STRIX_GLM_PF_EXACTMOE_V3_RCAP");
     if (!p || std::string(p) == "1") return true;
     if (std::string(p) == "0") return false;
     throw std::invalid_argument("STRIX_GLM_PF_EXACTMOE_V3_RCAP must be 0 or 1");
 }
 unsigned selected_variant(unsigned rows) {
-    const char* variant = std::getenv("STRIX_GLM_PF_EXACTMOE_V");
+    const char* variant = ::strix::levers::raw("STRIX_GLM_PF_EXACTMOE_V");
     // v3 is the measured default (real pair, 1K/8K/32K TTFT logits bitwise == v1 on both ranks, -10..-11 % ms/token);
     // STRIX_GLM_PF_EXACTMOE_V=1 restores v1. auto: v14 (X3 core, row-bucketed tiles, remainders above 32 rows as one
     // padded 64-row tile) for calls >= x_auto_rows() rows, v3 below (both exact;
@@ -901,7 +902,7 @@ moe::ExpertSlices* workspace_table(void* ws) {
 }
 bool device_plan(unsigned rows, unsigned tm) {
     // STRIX_GLM_PF_EXACTMOE_PLAN=host keeps the host plan (route download, host grouping, upload).
-    const char* p = std::getenv("STRIX_GLM_PF_EXACTMOE_PLAN");
+    const char* p = ::strix::levers::raw("STRIX_GLM_PF_EXACTMOE_PLAN");
     if (p && std::string(p) == "host") return false;
     if (p && std::string(p) != "device") throw std::invalid_argument("STRIX_GLM_PF_EXACTMOE_PLAN must be device or host");
     const unsigned s = selected_variant(rows);

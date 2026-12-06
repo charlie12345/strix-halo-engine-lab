@@ -7,6 +7,7 @@
 #include "ds41_dspark_model.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_driver.hpp"
 #include "strix/session/stream_readback.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -778,9 +779,9 @@ int main() {
     test_driver();
     test_controller();
     test_batch_controller();
-    const char* q2 = std::getenv("STRIX_DS41_Q2_GGUF");
-    const char* dspark = std::getenv("STRIX_DS41_DSPARK_GGUF");
-    const char* dir = std::getenv("STRIX_DS41_DSPARK_DUMP");
+    const char* q2 = ::strix::levers::raw("STRIX_DS41_Q2_GGUF");
+    const char* dspark = ::strix::levers::raw("STRIX_DS41_DSPARK_GGUF");
+    const char* dir = ::strix::levers::raw("STRIX_DS41_DSPARK_DUMP");
     if (q2 && *q2 && dspark && *dspark) run_real_host(q2, dspark, dir ? dir : "");
     if (failures) {
         std::cerr << failures << " failure(s)\n";

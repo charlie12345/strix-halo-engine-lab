@@ -13,6 +13,7 @@
 #include "strix/hip_ds41_layer.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -1318,16 +1319,16 @@ void f16_bench(std::uint32_t rows) {
 }
 
 int main() {
-    if (const char* b = std::getenv("STRIX_DS41_F16_BENCH")) {
+    if (const char* b = ::strix::levers::raw("STRIX_DS41_F16_BENCH")) {
         f16_bench(static_cast<std::uint32_t>(std::stoul(b)));
         return 0;
     }
     std::mt19937 rng(20261019);
-    if (std::getenv("STRIX_DS41_F8_ROWS16_ONLY")) f8_rows16(rng);
+    if (::strix::levers::raw("STRIX_DS41_F8_ROWS16_ONLY")) f8_rows16(rng);
     else {
         synthetic(rng);
         f8_rows16(rng);
-        if (const char* path = std::getenv("STRIX_DEEPSEEK41_GGUF")) real_chain(path);
+        if (const char* path = ::strix::levers::raw("STRIX_DEEPSEEK41_GGUF")) real_chain(path);
     }
     if (failures) {
         std::cerr << failures << " failure(s)\n";

@@ -537,7 +537,7 @@ void enqueue_qsa_cohort_part2(const QsaCohortPrepared& prepared, std::span<const
     Qsa2StoreArgs store{}; Qsa2IndexArgs index{}; Qsa2SelectArgs select{}; Qsa2AttentionArgs attention{};
     unsigned build_blocks = 0U, raw_blocks = 0U, pool_blocks = 0U;
     static const unsigned pooled_rows = [] {
-        const char* v = std::getenv("STRIX_QSA_POOLED_ROWS"); const int n = v ? std::atoi(v) : 4;
+        const char* v = ::strix::levers::raw("STRIX_QSA_POOLED_ROWS"); const int n = v ? std::atoi(v) : 4;
         return n == 1 || n == 2 || n == 8 ? static_cast<unsigned>(n) : 4U;
     }();
     for (unsigned s = 0; s < sessions; ++s) std::visit([&](const auto& p) {
@@ -629,7 +629,7 @@ void enqueue_qsa_cohort_part2(const QsaCohortPrepared& prepared, std::span<const
     hipLaunchKernelGGL(qsa2_select_kernel, dim3(count), dim3(kSelectThreads), 0, stream, select);
     check_hip(hipGetLastError(), "QSA2 cohort selection launch");
     static const int head_group_requested = strix::envcfg::integer("STRIX_QSA_PREFILL_GROUP", -1);
-    static const unsigned window_slots = [] { const char* v = std::getenv("STRIX_QSA_WINDOW_SLOTS"); const int n = v ? std::atoi(v) : 8;
+    static const unsigned window_slots = [] { const char* v = ::strix::levers::raw("STRIX_QSA_WINDOW_SLOTS"); const int n = v ? std::atoi(v) : 8;
         return n == 4 || n == 16 ? static_cast<unsigned>(n) : 8U; }();
     const auto per_kv = a.kv_heads && a.attention_heads % a.kv_heads == 0U ? a.attention_heads / a.kv_heads : 0U;
     const unsigned head_group = qsa_head_group(head_group_requested, per_kv);
@@ -653,8 +653,8 @@ void enqueue_qsa_cohort_part2(const QsaCohortPrepared& prepared, std::span<const
         if (a.head_dim > kThreads) hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa2_score_block_kernel<Int8>), dim3(score_blocks, count),
             dim3(kThreads), 0, stream, attention, a.attention_heads, a.kv_heads, a.head_dim);
         else if (grouped) {
-            static const bool scatter = [] { const char* v = std::getenv("STRIX_QSA_PREFILL_SCATTER"); return !v || v[0] != '0'; }();
-            static const bool prefetch = [] { const char* v = std::getenv("STRIX_QSA_SCORE_PREFETCH"); return !v || v[0] != '0'; }();
+            static const bool scatter = [] { const char* v = ::strix::levers::raw("STRIX_QSA_PREFILL_SCATTER"); return !v || v[0] != '0'; }();
+            static const bool prefetch = [] { const char* v = ::strix::levers::raw("STRIX_QSA_SCORE_PREFETCH"); return !v || v[0] != '0'; }();
             const auto launch = [&]<unsigned G, unsigned S>() {
                 const auto run = [&]<bool Scatter, bool Prefetch>() {
                     hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa2_score_group_kernel<G, S, Scatter, Prefetch, Int8>), dim3(score_blocks, sessions),

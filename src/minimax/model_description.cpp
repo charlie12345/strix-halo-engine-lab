@@ -10,6 +10,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <tuple>
+#include "strix/levers.hpp"
 
 namespace strix::minimax::description {
 namespace {
@@ -324,7 +325,7 @@ bool check_enabled() {
     std::free(value);
     return !off;
 #else
-    const char* value = std::getenv("STRIX_MM_MODEL_DESCRIPTION_CHECK");
+    const char* value = ::strix::levers::raw("STRIX_MM_MODEL_DESCRIPTION_CHECK");
     return value == nullptr || std::string_view(value) != "0";
 #endif
 }

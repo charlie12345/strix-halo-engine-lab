@@ -4,6 +4,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "strix/levers.hpp"
 
 #include <stdexcept>
 #include <cstdlib>
@@ -56,7 +57,7 @@ static void launch_core_version(const GroupedCall& c, float* xt, float* raw, cud
     } else if (c.tiles) dev::core_kernel<64, Version><<<c.tiles, 256, 0, stream>>>(jobs, c.jobs, xt, raw);
 }
 static void launch_grouped_core(const GroupedCall& c, float* xt, float* raw, cudaStream_t stream) {
-    if (resolve_core_version(c.core_version, std::getenv("STRIX_MM_FP32_CORE")) == 3)
+    if (resolve_core_version(c.core_version, ::strix::levers::raw("STRIX_MM_FP32_CORE")) == 3)
         launch_core_version<3>(c, xt, raw, stream);
     else launch_core_version<31>(c, xt, raw, stream);
 }

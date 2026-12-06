@@ -7,6 +7,7 @@
 #include "../../../src/minimax/dspark/hip_minimax_dspark.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -341,8 +342,8 @@ void test_real(DeviceDrafter& dd, const std::string& cases) {
 
 int main() {
     try {
-        const char* dir = std::getenv("STRIX_MM_DSPARK_DIR");
-        const char* cases = std::getenv("STRIX_MM_DSPARK_CASE");
+        const char* dir = ::strix::levers::raw("STRIX_MM_DSPARK_DIR");
+        const char* cases = ::strix::levers::raw("STRIX_MM_DSPARK_CASE");
         std::unique_ptr<DraftFile> file;
         Weights w{};
         if (dir != nullptr) {

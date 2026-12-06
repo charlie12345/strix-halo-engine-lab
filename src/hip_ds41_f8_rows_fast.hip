@@ -6,6 +6,7 @@
 #include "strix/lever_cache.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -427,7 +428,7 @@ namespace {
 // Internal mode: 0 off, 1 round-1 kernel, 2 compact kernel.
 unsigned fast_mode() noexcept {
     static strix::lever_cache<unsigned> m{[] {
-        const char* e = std::getenv("STRIX_DS41_ENGRAM_FAST");
+        const char* e = ::strix::levers::raw("STRIX_DS41_ENGRAM_FAST");
         // default 2 (compact kernel) since P15 (approved after P14: R1 -0.6 ms, same bits); =1 the round-1 kernel
         return e && e[0] == '0' ? 0U : e && e[0] == '1' ? 1U : 2U;
     }};

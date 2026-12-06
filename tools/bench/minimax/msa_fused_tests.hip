@@ -8,6 +8,7 @@
 // the 32 MB MALL, plus a per-kernel breakdown. STRIX_MMATTN_BENCH_CELLS=ctx:seqs:W,... restricts the cells.
 #include "../../../src/minimax/attn/msa_fused.hpp"
 #include "strix/hip_minimax_msa.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -1067,7 +1068,7 @@ void prefill_batch_cases(std::mt19937& rng) {
         prefill_batch_case(pos0, 17, rng, true);
     for (std::uint32_t pos0 : {0U, 2040U, 4096U, 8190U, 30000U})
         prefill_batch_case(pos0, 100, rng, true);
-    if (std::getenv("STRIX_MMATTN_REWORK_LONG") != nullptr) {
+    if (::strix::levers::raw("STRIX_MMATTN_REWORK_LONG") != nullptr) {
         prefill_batch_case(0, 8192, rng);
         prefill_batch_case(0, 32768, rng);
     }
@@ -1291,9 +1292,9 @@ void bench_cell(std::uint64_t ctx, unsigned seqs, unsigned W, std::mt19937& rng)
     // 5 dense v4 2 heads/wave (<= 2K) else v3-8. Experiment mode keeps its own meaning for arm 4 (v3 presel).
     // STRIX_MMATTN_BENCH_DIET=1 (sparse cells): arm 5 = v3-16 with lds_diet instead of v3-8, so v3 42 KB (arm 2),
     // v3 32 KB (5), v4-h1 (4) and v4-h2 (3) share one process, cache rotation and bracket order.
-    const char* diet_env = std::getenv("STRIX_MMATTN_BENCH_DIET");
+    const char* diet_env = ::strix::levers::raw("STRIX_MMATTN_BENCH_DIET");
     // STRIX_MMATTN_BENCH_SELONCE=1 (sparse cells): arm 5 = v3-16 with select_once (selection launch + attend select = false).
-    const char* selonce_env = std::getenv("STRIX_MMATTN_BENCH_SELONCE");
+    const char* selonce_env = ::strix::levers::raw("STRIX_MMATTN_BENCH_SELONCE");
     const bool selonce_arm = !g_exp && !dense_ok && selonce_env != nullptr && std::string(selonce_env) == "1";
     const bool diet_arm = !selonce_arm && !g_exp && !dense_ok && diet_env != nullptr && std::string(diet_env) == "1";
     const unsigned arm_hw[6] = {0, 16, 16, 16, 16, diet_arm || selonce_arm ? 16U : 8U}, arm_ver[6] = {0, 3, 3, 4, dense_ok ? 3U : 4U, dense_ok ? 4U : 3U};
@@ -1656,7 +1657,7 @@ int main() {
     std::mt19937 rng(20261024);
     // FAST flash kernel vs the exact in-block kernel: dense rows, the dense/sparse boundary, sparse rows with a
     // partial last block (masked tail), a dominant key, all-equal scores.
-    if (const char* flash = std::getenv("STRIX_MSA_TEST_FLASH"); flash != nullptr && std::strcmp(flash, "1") == 0) {
+    if (const char* flash = ::strix::levers::raw("STRIX_MSA_TEST_FLASH"); flash != nullptr && std::strcmp(flash, "1") == 0) {
         for (unsigned mode : {11U, 12U}) {
             for (int kind : {0, 1, 2}) {
                 prefill_flash_case(0, 300, rng, kind, mode);
@@ -1673,8 +1674,8 @@ int main() {
     }
     // Focused producer/index byte checks; omit the unrelated decode suite
     // and the exhaustive complete-prefill matrix. Optional list: pos0:n,pos0:n.
-    if (const char* quick = std::getenv("STRIX_MSA_TEST_QUICK"); quick != nullptr && std::strcmp(quick, "1") == 0) {
-        if (const char* list = std::getenv("STRIX_MSA_TEST_CASES")) {
+    if (const char* quick = ::strix::levers::raw("STRIX_MSA_TEST_QUICK"); quick != nullptr && std::strcmp(quick, "1") == 0) {
+        if (const char* list = ::strix::levers::raw("STRIX_MSA_TEST_CASES")) {
             const std::string cells = list;
             for (std::size_t at = 0; at < cells.size();) {
                 const std::size_t end = cells.find(',', at);
@@ -1702,7 +1703,7 @@ int main() {
         std::printf("strix-mmattn-fused-tests: quick producer/index cases, %d failure(s)\n", g_fail);
         return g_fail != 0 ? 1 : 0;
     }
-    const char* only_bench = std::getenv("STRIX_MMATTN_BENCH_ONLY");
+    const char* only_bench = ::strix::levers::raw("STRIX_MMATTN_BENCH_ONLY");
     if (only_bench == nullptr || std::strcmp(only_bench, "1") != 0) {
         const std::vector<Case> cases = {
             {1, 1, 32, 2, 2, {0}, false, "pos0"},
@@ -1730,7 +1731,7 @@ int main() {
             {2, 8, 32, 2, 2, {8200, 65000}, false, "n2w8"},
         };
         // STRIX_MSA_TEST_DECODE_ONLY=1: the decode cases only (the prefill matrices take several minutes)
-        const char* decode_only = std::getenv("STRIX_MSA_TEST_DECODE_ONLY");
+        const char* decode_only = ::strix::levers::raw("STRIX_MSA_TEST_DECODE_ONLY");
         const bool prefill = decode_only == nullptr || std::strcmp(decode_only, "1") != 0;
         if (prefill) {
             prefill_batch_cases(rng);
@@ -1745,12 +1746,12 @@ int main() {
         }
         std::printf("strix-mmattn-fused-tests: all passed\n");
     }
-    const char* b = std::getenv("STRIX_MMATTN_BENCH");
+    const char* b = ::strix::levers::raw("STRIX_MMATTN_BENCH");
     if (b != nullptr && std::strcmp(b, "1") == 0) {
         launch_probe();
-        if (const char* e = std::getenv("STRIX_MMATTN_EXP"); e != nullptr && std::strcmp(e, "1") == 0) g_exp = true;
+        if (const char* e = ::strix::levers::raw("STRIX_MMATTN_EXP"); e != nullptr && std::strcmp(e, "1") == 0) g_exp = true;
         std::vector<std::array<unsigned long long, 3>> cells;
-        if (const char* sel = std::getenv("STRIX_MMATTN_BENCH_CELLS"); sel != nullptr) {
+        if (const char* sel = ::strix::levers::raw("STRIX_MMATTN_BENCH_CELLS"); sel != nullptr) {
             std::string s(sel);
             std::size_t at = 0;
             while (at < s.size()) {
@@ -1766,7 +1767,7 @@ int main() {
             }
         }
         for (const auto& cell : cells) bench_cell(cell[0], static_cast<unsigned>(cell[1]), static_cast<unsigned>(cell[2]), rng);
-        if (std::getenv("STRIX_MMATTN_BENCH_CELLS") == nullptr && !g_exp)
+        if (::strix::levers::raw("STRIX_MMATTN_BENCH_CELLS") == nullptr && !g_exp)
             for (std::uint64_t T : {1024ULL, 8192ULL}) prefill_case(T, rng, true);
     }
     return g_fail != 0 ? 1 : 0;

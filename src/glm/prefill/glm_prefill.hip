@@ -23,6 +23,7 @@
 #include "core/hc_expand_rows.hpp"
 #include "core/hc_prompt_wmma.hpp"
 #include "strix/route_receipt.hpp"
+#include "strix/levers.hpp"
 
 #include <cstdlib>
 #include <cstdio>
@@ -2531,7 +2532,7 @@ __global__ __launch_bounds__(2 * Rows) void hc_chain_rows_v2_kernel(const float*
 }
 bool hc_cols8() {  // STRIX_GLM_PF_HC_COLS = 8 (opt-in, same bits): three output groups per row tile; default 24
     static const bool on = [] {
-        const char* e = std::getenv("STRIX_GLM_PF_HC_COLS");
+        const char* e = ::strix::levers::raw("STRIX_GLM_PF_HC_COLS");
         if (e == nullptr || *e == '\0' || std::string(e) == "24") return false;
         if (std::string(e) != "8") throw std::invalid_argument("STRIX_GLM_PF_HC_COLS must be 24 or 8");
         return true;
@@ -2546,7 +2547,7 @@ void hc_chain_launch(const float* F, const float* fn, float* z, unsigned rows, c
 }
 unsigned hc_rows_tile() {  // STRIX_GLM_PF_HC_TILE = 64 | 32 | 16 (same bits), default 32
     static const unsigned t = [] {
-        const char* e = std::getenv("STRIX_GLM_PF_HC_TILE");
+        const char* e = ::strix::levers::raw("STRIX_GLM_PF_HC_TILE");
         if (e && std::string(e) == "64") return 64U;
         if (e && std::string(e) == "16") return 16U;
         return 32U;
@@ -3085,7 +3086,7 @@ void hc_pre_rows(const float* X, const float* fn, const float* base, const float
 
 bool hc_mix_norm_enabled() {
     static const bool on = [] {
-        const char* e = std::getenv("STRIX_GLM_PF_MIXNORM");
+        const char* e = ::strix::levers::raw("STRIX_GLM_PF_MIXNORM");
         if (e == nullptr || *e == '\0') return true;
         const std::string v(e);
         if (v != "0" && v != "1") throw std::invalid_argument("STRIX_GLM_PF_MIXNORM must be 0 or 1");
@@ -3121,7 +3122,7 @@ void hc_pre_rows_v2(const float* X, const float* fn, const float* base, const fl
 namespace {
 unsigned hc_fuse_mode() {
     static const unsigned m = [] {
-        const char* e = std::getenv("STRIX_GLM_PF_HC_FUSE");
+        const char* e = ::strix::levers::raw("STRIX_GLM_PF_HC_FUSE");
         if (e == nullptr || *e == '\0') return 1U;  // default on: exact, pair ABBA -1.0 % 1K / -1.4 % 8K; 0 restores the unfused sites
         const std::string v(e);
         if (v != "0" && v != "1" && v != "2") throw std::invalid_argument("STRIX_GLM_PF_HC_FUSE must be 0, 1 or 2");
@@ -3153,7 +3154,7 @@ void launch_expand_norm(unsigned hoist, const float* X, const float* mix, const 
 
 unsigned hc_expand_hoist() {
     static const unsigned h = [] {
-        const char* e = std::getenv("STRIX_GLM_PF_HC_HOIST");
+        const char* e = ::strix::levers::raw("STRIX_GLM_PF_HC_HOIST");
         if (e == nullptr || *e == '\0') return 1U;  // default 1; load placement only (exact by construction); 0 = loads inside each step
         const std::string v(e);
         if (v != "0" && v != "1" && v != "2") throw std::invalid_argument("STRIX_GLM_PF_HC_HOIST must be 0, 1 or 2");
@@ -3209,7 +3210,7 @@ void hc_sum_expand_norm_rows(const float* X, const float* mix, const float* y0, 
 
 bool hc_sum_expand_enabled() {
     static const bool on = [] {
-        const char* e = std::getenv("STRIX_GLM_PF_SUMEXP");
+        const char* e = ::strix::levers::raw("STRIX_GLM_PF_SUMEXP");
         if (e == nullptr || *e == '\0') return true;  // default on: exact (same sum, same expand); 0 restores sum2 + expand
         const std::string v(e);
         if (v != "0" && v != "1") throw std::invalid_argument("STRIX_GLM_PF_SUMEXP must be 0 or 1");

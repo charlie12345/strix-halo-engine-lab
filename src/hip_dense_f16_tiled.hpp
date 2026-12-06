@@ -29,6 +29,7 @@
 #include <mutex>
 #include "strix/qpf2k_defaults.hpp"
 #include "core/glu_pair.hpp"
+#include "strix/levers.hpp"
 
 namespace strix::q8_rows::tiled {
 
@@ -57,7 +58,7 @@ inline bool enabled() {
 // Bit mask of sites (STRIX_QPF2K_DENSE_SITES, default all): 1 GDN in, 2 GDN out, 4 QSA q/k/v, 8 QSA out,
 // 16 shared gate+up, 32 shared down.
 inline bool site_enabled(unsigned bit) {
-    static const unsigned mask = [] { const char* v = std::getenv("STRIX_QPF2K_DENSE_SITES"); return v ? static_cast<unsigned>(std::strtoul(v, nullptr, 0)) : 63U; }();
+    static const unsigned mask = [] { const char* v = ::strix::levers::raw("STRIX_QPF2K_DENSE_SITES"); return v ? static_cast<unsigned>(std::strtoul(v, nullptr, 0)) : 63U; }();
     return enabled() && (mask & bit) != 0U;
 }
 // Fewest rows a call must have to take the tiled form (STRIX_QPF2K_DENSE_MIN_ROWS overrides every site, default 512).
@@ -73,7 +74,7 @@ inline unsigned min_rows(unsigned bit = 0U) {
 // resident blocks share one A row tile in L2 and stream weight rows), inline A best at 2 (its FP32/BF16 A rows are 2x
 // the bytes). STRIX_QPF2K_DENSE_RASTER overrides both (0 = these defaults).
 inline unsigned raster(unsigned mode) {
-    static const unsigned n = [] { const char* v = std::getenv("STRIX_QPF2K_DENSE_RASTER"); const int r = v ? std::atoi(v) : 0; return r >= 1 && r <= 64 ? static_cast<unsigned>(r) : 0U; }();
+    static const unsigned n = [] { const char* v = ::strix::levers::raw("STRIX_QPF2K_DENSE_RASTER"); const int r = v ? std::atoi(v) : 0; return r >= 1 && r <= 64 ? static_cast<unsigned>(r) : 0U; }();
     return n ? n : mode == 0U ? 1U : 2U;
 }
 
@@ -169,7 +170,7 @@ inline bool wmma_pin() {
     return on;
 }
 inline bool gdn_vec_epilogue() {
-    static const bool on = [] { const char* v = std::getenv("STRIX_QPF2K_GDN_VEC_EPILOGUE"); return !v || v[0] != '0' || v[1] != '\0'; }();
+    static const bool on = [] { const char* v = ::strix::levers::raw("STRIX_QPF2K_GDN_VEC_EPILOGUE"); return !v || v[0] != '0' || v[1] != '\0'; }();
     return on;
 }
 // Vector epilogue as a site trait. A site opts in with `static constexpr unsigned dense_vector_store = <bit>`, a host

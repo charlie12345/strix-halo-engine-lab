@@ -23,6 +23,7 @@
 #include <memory>
 namespace strix { namespace {
 #include "../src/hip_qsa_stage_score.inc"
+#include "strix/levers.hpp"
 } }
 using namespace strix;
 static void check(hipError_t e, const char* what) {
@@ -229,7 +230,7 @@ int main(int argc,char** argv) {
     try {
         std::vector<unsigned> rows{1024U,2048U,4096U,8192U},blocks{4096U,4097U,65535U,65536U,65537U,131072U,262144U};
         bool packed=false,edges=false;
-        unsigned ring_rows=qsa_score_ring_rows_override(std::getenv("STRIX_QSA_SCORE_RING_ROWS"));
+        unsigned ring_rows=qsa_score_ring_rows_override(::strix::levers::raw("STRIX_QSA_SCORE_RING_ROWS"));
         for(int i=1;i<argc;++i) {
             const std::string arg=argv[i];
             if(arg=="--rows" && i+1<argc) rows={static_cast<unsigned>(std::stoul(argv[++i]))};

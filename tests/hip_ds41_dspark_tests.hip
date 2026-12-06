@@ -11,6 +11,7 @@
 #include "strix/deepseek41/dspark/ds41_dspark_vocab.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -220,7 +221,7 @@ void test_real(const Files& f) {
     DeviceDrafter device(w);
     std::cout << "real weights loaded and uploaded in "
               << std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() << " s\n";
-    const char* dump_env = std::getenv("STRIX_DS41_DSPARK_DUMP");
+    const char* dump_env = ::strix::levers::raw("STRIX_DS41_DSPARK_DUMP");
     const std::string dir = dump_env ? dump_env : "";
 
     // Main rows: 130 committed rows of synthetic target hidden states (positions 0..129).
@@ -295,7 +296,7 @@ void test_real(const Files& f) {
         compare_drafts(device.draft(42U, true), draft(w, s7, 42U, true, v), "draft at position 7, vocabulary 32768 + 3");
         // The real draft vocabulary (STRIX_DS41_DSPARK_VOCAB_DIR): automatic choice for a prompt made of
         // pack-es tokens (core32k + pack-es + context rows), then context rows added during generation.
-        if (const char* vocab_dir = std::getenv("STRIX_DS41_DSPARK_VOCAB_DIR"); vocab_dir && *vocab_dir) {
+        if (const char* vocab_dir = ::strix::levers::raw("STRIX_DS41_DSPARK_VOCAB_DIR"); vocab_dir && *vocab_dir) {
             const auto es = read_vocabulary_file(std::string(vocab_dir) + "/pack-es16k.bin");
             const std::vector<std::uint32_t> prompt(es.begin(), es.begin() + 40);
             auto choice = choose_vocabulary(std::string("auto:") + vocab_dir, prompt);
@@ -477,10 +478,10 @@ void test_cand(const Files& f) {
 void bench(const Files& f) {
     const auto model = load_model(f);
     DeviceDrafter device(model->w);
-    if (const char* v = std::getenv("STRIX_DS41_DSPARK_VOCAB"); v && *v) {
+    if (const char* v = ::strix::levers::raw("STRIX_DS41_DSPARK_VOCAB"); v && *v) {
         // auto: specs see a prompt of pack-es tokens when STRIX_DS41_DSPARK_BENCH_LANG=es, else none.
         std::vector<std::uint32_t> prompt;
-        if (const char* lang = std::getenv("STRIX_DS41_DSPARK_BENCH_LANG"); lang && *lang && std::string(v).rfind("auto:", 0) == 0) {
+        if (const char* lang = ::strix::levers::raw("STRIX_DS41_DSPARK_BENCH_LANG"); lang && *lang && std::string(v).rfind("auto:", 0) == 0) {
             const auto pack = read_vocabulary_file(std::string(v).substr(5) + "/pack-" + lang + "16k.bin");
             prompt.assign(pack.begin(), pack.begin() + 64);
         }
@@ -511,9 +512,9 @@ void bench(const Files& f) {
 
 int main() try {
     Files f;
-    if (const char* q2 = std::getenv("STRIX_DS41_Q2_GGUF")) f.q2 = q2;
-    if (const char* d = std::getenv("STRIX_DS41_DSPARK_GGUF")) f.dspark = d;
-    if (const char* b = std::getenv("STRIX_DS41_DSPARK_BENCH"); b && *b == '1' && !f.q2.empty() && !f.dspark.empty()) {
+    if (const char* q2 = ::strix::levers::raw("STRIX_DS41_Q2_GGUF")) f.q2 = q2;
+    if (const char* d = ::strix::levers::raw("STRIX_DS41_DSPARK_GGUF")) f.dspark = d;
+    if (const char* b = ::strix::levers::raw("STRIX_DS41_DSPARK_BENCH"); b && *b == '1' && !f.q2.empty() && !f.dspark.empty()) {
         bench(f);
         return 0;
     }

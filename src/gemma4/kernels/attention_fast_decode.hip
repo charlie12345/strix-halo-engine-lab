@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include "strix/levers.hpp"
 
 namespace strix::gemma4::gpu {
 namespace {
@@ -91,7 +92,7 @@ const char* fast_decode_attention_name(MirrorFormat format) {
 }
 MirrorFormat fast_decode_attention_format() {
     static const MirrorFormat format = [] {
-        const auto* p = std::getenv("STRIX_G4_DECODE_ATTN");
+        const auto* p = ::strix::levers::raw("STRIX_G4_DECODE_ATTN");
         if (!p || !*p || std::string_view(p) == "exact" || std::string_view(p) == "0" || std::string_view(p) == "off")
             return MirrorFormat::none;
         if (std::string_view(p) == fast_decode_attention_f16)

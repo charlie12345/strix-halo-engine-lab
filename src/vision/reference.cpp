@@ -1,6 +1,7 @@
 // Host side of the shared vision encoder: config/shape validation, default positions, the device plan and the FP32
 // reference tower (the fixture oracle; slow by design: double accumulation, no approximation anywhere).
 #include "strix/vision/encoder.hpp"
+#include "strix/levers.hpp"
 
 #include "../attn_core/two_term_model.hpp"
 #include "encoder_layout.hpp"
@@ -293,7 +294,7 @@ unsigned attention_terms_from_env() {
 }
 
 bool resident_from_env() {
-    const char* v = std::getenv("STRIX_VISION_RESIDENT");
+    const char* v = ::strix::levers::raw("STRIX_VISION_RESIDENT");
     return !v || !*v || std::strcmp(v, "0") != 0;
 }
 

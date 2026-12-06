@@ -1,5 +1,6 @@
 #include "strix/lowprec/integer_projection.hpp"
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "core/bf16_lm_head.hpp"
@@ -214,7 +215,7 @@ void w6_selector_identity(hipStream_t stream) {
 
 // Test arm of the TURBO register-B W6 kernel (the engine binds it through the profile lever only).
 bool register_b_arm() {
-    const char* value = std::getenv("STRIX_W6_REGISTER_B");
+    const char* value = ::strix::levers::raw("STRIX_W6_REGISTER_B");
     return value != nullptr && std::string_view(value) == "1";
 }
 
@@ -344,7 +345,7 @@ void w6_projection_bench(hipStream_t stream, lp::TensorSchedule override_schedul
             hip_check(hipStreamSynchronize(stream), "finish W6 projection");
             hip_check(hipMemcpy(out.data(), y.data(), out.size() * sizeof(float), hipMemcpyDeviceToHost), "read W6 output");
             std::uint64_t digest = 1469598103934665603ULL;
-            if (const char* dump = std::getenv("STRIX_W6_DUMP")) {
+            if (const char* dump = ::strix::levers::raw("STRIX_W6_DUMP")) {
                 // Raw FP32 outputs for an offline A/B of operand classes (e.g. STRIX_W6_REGISTER_B vs incumbent).
                 const auto path = std::string(dump) + "/" + name + "_r" + std::to_string(rows) + ".f32";
                 if (std::FILE* file = std::fopen(path.c_str(), "wb")) {

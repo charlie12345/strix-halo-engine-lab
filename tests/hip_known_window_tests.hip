@@ -26,6 +26,7 @@
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -995,7 +996,7 @@ void qsa_rows_family(bool prefetch, bool wave8, bool bf16_indexer) {
     QsaFixture f(prefetch, wave8, bf16_indexer, 2304U);
     f.config.window_pool = make_hip_qsa_window_pool();
     const std::uint64_t prefetched = bf16_indexer ? 3U : 5U; // BF16 indexer stays on the legacy256 tree
-    const char* skip_env = std::getenv("STRIX_QSA_SKIP_INDEX_Q");
+    const char* skip_env = ::strix::levers::raw("STRIX_QSA_SKIP_INDEX_Q");
     const bool skip_index_q = !skip_env || skip_env[0] != '0';
     const auto qsa_layout = build_indexed_attention_workspace_layout(f.model);
     // STRIX_QSA_SKIP_INDEX_Q (default ON): a step whose complete blocks fit block_topk never projects the index
@@ -1161,7 +1162,7 @@ void qsa_rows_family(bool prefetch, bool wave8, bool bf16_indexer) {
     std::cout << "QSA rows prefetch=" << prefetch << " wave8=" << wave8 << " bf16_indexer=" << bf16_indexer << ": " << compared
               << " bit-exact windows, " << commits << " tail commits\n";
 
-    if (!std::getenv("STRIX_QSA_ROWS_BENCH")) return;
+    if (!::strix::levers::raw("STRIX_QSA_ROWS_BENCH")) return;
     hipEvent_t begin{}, end{};
     check(hipEventCreate(&begin), "bench event"); check(hipEventCreate(&end), "bench event");
     const auto time = [&](auto&& work) {
@@ -1257,7 +1258,7 @@ void qsa_pool_idle_owner() {
 // cohort launch against each session's own rows launch from the same state and inputs.
 void qsa_cohort_family(bool dense, bool bf16_indexer) {
     QsaFixture f(!dense, true, bf16_indexer, 2304U, dense);
-    const char* skip_env = std::getenv("STRIX_QSA_SKIP_INDEX_Q");
+    const char* skip_env = ::strix::levers::raw("STRIX_QSA_SKIP_INDEX_Q");
     const bool skip_index_q = !skip_env || skip_env[0] != '0';
     const auto qsa_layout = build_indexed_attention_workspace_layout(f.model);
     // Each session: its own window arena (the fixture's layout and inputs), state and resources.
@@ -2304,13 +2305,13 @@ void bench_hyper_rows_uc(std::uint32_t count, std::uint32_t sets) {
     f.runtime.tensors = original;
     f.owner.finish();
     std::string phases;
-    if (std::getenv("STRIX_HC_PERSISTENT_TRACE")) {
+    if (::strix::levers::raw("STRIX_HC_PERSISTENT_TRACE")) {
         // Last launch: per phase, min / median / max over blocks, us after the earliest block start.
         const auto trace = hip_hyper_mix_testing_persistent_trace();
         std::uint64_t first = UINT64_MAX;
         for (std::size_t b = 0; b < 40U; ++b) first = std::min(first, trace[b * 8U]);
         // Per block: the last wave's unit end minus the first wave's (static form), and the block's B end.
-        if (std::getenv("STRIX_HC_UC_WAVES")) {
+        if (::strix::levers::raw("STRIX_HC_UC_WAVES")) {
             std::string blocks = " waves(block: first-last-Bdone us)";
             for (std::size_t b = 0; b < 40U; ++b) {
                 std::uint64_t lo = UINT64_MAX, hi = 0;
@@ -2336,8 +2337,8 @@ void bench_hyper_rows_uc(std::uint32_t count, std::uint32_t sets) {
     check(hipHostUnregister(host), "unregister UC bench weights");
     std::free(host);
     std::sort(samples.begin(), samples.end());
-    const char* b = std::getenv("STRIX_HC_PERSISTENT_B");
-    const char* p = std::getenv("STRIX_HC_PERSISTENT");
+    const char* b = ::strix::levers::raw("STRIX_HC_PERSISTENT_B");
+    const char* p = ::strix::levers::raw("STRIX_HC_PERSISTENT");
     std::cout << "hc-uc-bench T=" << count << " sets=" << sets << " persistent=" << (p ? p : "-") << " B=" << (b ? b : "queue")
         << " us/mix min/med/max=" << samples.front() << '/' << samples[samples.size() / 2U] << '/' << samples.back()
         << " floor_us=" << static_cast<double>(set_bytes) / 236e3 << phases << '\n';
@@ -2920,7 +2921,7 @@ int main(int argc, char** argv) try {
         qsa_pool_idle_owner();
         return 0;
     }
-    if (std::getenv("STRIX_QSA_LONG_BENCH")) { bench_qsa_long_context(); return 0; }
+    if (::strix::levers::raw("STRIX_QSA_LONG_BENCH")) { bench_qsa_long_context(); return 0; }
     if (argc > 1 && std::string_view(argv[1]) == "--rows-bench") { rows_bench(); return 0; }
     if (argc > 1 && std::string_view(argv[1]) == "--exact-moe-grouped") {
         // q4pf-P1: grouped exact routed experts == serial row loop, every output byte (argv[2] rows, default 512).
@@ -3053,10 +3054,10 @@ int main(int argc, char** argv) try {
             std::cout << "persistent HC, NaN corpora: " << nan_pairs << " pairs equal the separate launches (" << nan_fused
                       << " with the inject folded)\n";
         }
-        if (std::getenv("STRIX_HC_ROWS_BENCH"))
+        if (::strix::levers::raw("STRIX_HC_ROWS_BENCH"))
             for (bool cold : {false, true}) for (std::uint32_t rows : {2U, 4U, 8U}) {
                 bench_hyper_rows(true, true, rows, cold);
-                if (!std::getenv("STRIX_HC_PERSISTENT_TRACE")) continue;
+                if (!::strix::levers::raw("STRIX_HC_PERSISTENT_TRACE")) continue;
                 // Last launch: per phase, min / median / max over blocks, us after the earliest block start.
                 const auto trace = hip_hyper_mix_testing_persistent_trace();
                 std::uint64_t start = UINT64_MAX;
@@ -3089,7 +3090,7 @@ int main(int argc, char** argv) try {
     hc_cases += family_hyper_rows_q8_inject();
     hc_cases += family_hyper_rows_split_geometry();
     std::cout << "known-window HC rows bit-exact cases passed: " << hc_cases << '\n';
-    if (std::getenv("STRIX_HC_ROWS_BENCH"))
+    if (::strix::levers::raw("STRIX_HC_ROWS_BENCH"))
         for (bool cold : {false, true}) for (bool splitk : {false, true}) for (bool lane : {false, true})
             for (std::uint32_t rows : {2U, 4U, 8U}) bench_hyper_rows(splitk, lane, rows, cold);
     qsa_rows_family(true, true, true); // real checkpoint formats

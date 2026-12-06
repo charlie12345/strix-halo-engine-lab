@@ -9,6 +9,7 @@
 #include "core/wmma_tiled.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -577,7 +578,7 @@ void shared_down_r8_cases(hipStream_t stream) {
         }
     }
     std::cout << "shared down R8 A8 narrow bitwise PASS " << cases << " cases x3 repeats\n";
-    if (std::getenv("STRIX_Q8_ROWS_BENCH")) {
+    if (::strix::levers::raw("STRIX_Q8_ROWS_BENCH")) {
         Buffer flush(256ULL << 20U);
         check(hipMemset(reinterpret_cast<void*>(flush.address), 1, flush.bytes), "init flush");
         Fixture f(Site::shared_down, 8U, 640U, 2560U); f.prepare(0);
@@ -620,8 +621,8 @@ void wide_bench(hipStream_t stream) {
     check(hipMemset(reinterpret_cast<void*>(flush.address), 1, flush.bytes), "init flush");
     // STRIX_Q8_ROWS_BENCH_ROWS=64 restricts the row counts, STRIX_Q8_ROWS_BENCH_COLD=1 skips warm runs.
     std::vector<unsigned> counts{8U, 16U, 32U, 64U};
-    if (const char* v = std::getenv("STRIX_Q8_ROWS_BENCH_ROWS")) counts = {static_cast<unsigned>(std::atoi(v))};
-    const bool cold_only = std::getenv("STRIX_Q8_ROWS_BENCH_COLD") != nullptr;
+    if (const char* v = ::strix::levers::raw("STRIX_Q8_ROWS_BENCH_ROWS")) counts = {static_cast<unsigned>(std::atoi(v))};
+    const bool cold_only = ::strix::levers::raw("STRIX_Q8_ROWS_BENCH_COLD") != nullptr;
     for (const bool cold : {false, true})
         for (const auto site : sites) {
             if (cold_only && !cold) continue;
@@ -665,17 +666,17 @@ int main() try {
     }
     std::uint32_t cases = 0;
     shared_down_r8_cases(stream);
-    if (std::getenv("STRIX_SHARED_DOWN_R8_ONLY")) {
+    if (::strix::levers::raw("STRIX_SHARED_DOWN_R8_ONLY")) {
         check(hipStreamDestroy(stream), "destroy stream");
         return 0;
     }
     // STRIX_Q8_ROWS_WIDE_ONLY=1: only the T = 16/32/64 checks (and their benchmark).
-    if (std::getenv("STRIX_Q8_ROWS_WIDE_ONLY")) {
-        if (!std::getenv("STRIX_Q8_ROWS_BENCH_ONLY")) {
+    if (::strix::levers::raw("STRIX_Q8_ROWS_WIDE_ONLY")) {
+        if (!::strix::levers::raw("STRIX_Q8_ROWS_BENCH_ONLY")) {
             wide_cases(stream, cases);
             std::cout << "q8_rows T=16/32/64 payloads equal the R1 kernels bitwise: " << cases << " cases\n";
         }
-        if (std::getenv("STRIX_Q8_ROWS_BENCH")) wide_bench(stream);
+        if (::strix::levers::raw("STRIX_Q8_ROWS_BENCH")) wide_bench(stream);
         check(hipStreamDestroy(stream), "destroy stream");
         return 0;
     }
@@ -708,7 +709,7 @@ int main() try {
         return 0;
     }
     // STRIX_Q8_ROWS_DECODE_BENCH=1: only cold/warm timings of the T = 1/2/4/8 window shapes.
-    if (std::getenv("STRIX_Q8_ROWS_DECODE_BENCH")) {
+    if (::strix::levers::raw("STRIX_Q8_ROWS_DECODE_BENCH")) {
         Buffer flush(256ULL << 20U);
         check(hipMemset(reinterpret_cast<void*>(flush.address), 1, flush.bytes), "init flush");
         for (const bool cold : {false, true})
@@ -790,7 +791,7 @@ int main() try {
                       << "% of max |out|)\n";
             require(relative < 0.05, "A8 error exceeds 5% of the output range");
         }
-    if (std::getenv("STRIX_Q8_ROWS_BENCH")) {
+    if (::strix::levers::raw("STRIX_Q8_ROWS_BENCH")) {
         Buffer flush(256ULL << 20U);
         check(hipMemset(reinterpret_cast<void*>(flush.address), 1, flush.bytes), "init flush");
         for (const bool cold : {false, true})

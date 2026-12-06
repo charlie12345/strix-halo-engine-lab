@@ -5,6 +5,7 @@
 #include "strix/minimax/session_startup.hpp"
 #include "strix/minimax/model_assets.hpp"
 #include "strix/model_content_hash.hpp"
+#include "strix/levers.hpp"
 #ifndef _WIN32
 #include "minimax/engine/mm_common.hpp"
 #endif
@@ -643,7 +644,7 @@ int main() {
                 << sha(Bytes(original.begin(), original.end())) << " loaded_key="
                 << sha(Bytes(loaded_two.begin(), loaded_two.end())) << " closed_path=refused\n";
       // A cold cache must reject opening one to hash a snapshot of two.
-      const char* hash_setting = std::getenv("STRIX_HASH_CACHE");
+      const char* hash_setting = ::strix::levers::raw("STRIX_HASH_CACHE");
       const bool had_hash_setting = hash_setting != nullptr;
       const std::string previous_hash_setting = hash_setting ? hash_setting : "";
       setenv("STRIX_HASH_CACHE", "0", 1);
@@ -695,7 +696,7 @@ int main() {
       check(before_collision.find(expected_root) != std::string::npos,
             "inventory must retain both references to the same real shard");
       {
-        const char* value = std::getenv("STRIX_MM_LOAD_DIRECT");
+        const char* value = ::strix::levers::raw("STRIX_MM_LOAD_DIRECT");
         const bool had_setting = value != nullptr;
         const std::string previous = value ? value : "";
         Bytes baseline(sizeof(float));

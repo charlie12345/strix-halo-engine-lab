@@ -8,6 +8,7 @@
 #include "strix/ds41_fast_profile.hpp"
 #include "strix/lever_cache.hpp"
 #include "strix/profile/promotion_scope.hpp"
+#include "strix/levers.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -544,8 +545,8 @@ inline void DevicePrefill::resolve_option_levers(PrefillOptions& opts, const Pre
     opts.fp16_keep_a8 = req.fp16_keep_a8;
     opts.fp16_fast = req.fp16_fast;
     opts.fp16_wsplit = req.fp16_wsplit;
-    if(const char* e=std::getenv("STRIX_DS41_PREFILL_FP16_DENSE");e && std::string(e)=="1")opts.fp16_dense=true;
-    if(const char* e=std::getenv("STRIX_DS41_PREFILL_BF16_ATTN");e && std::string(e)=="1")opts.bf16_attention=true;
+    if(const char* e=::strix::levers::raw("STRIX_DS41_PREFILL_FP16_DENSE");e && std::string(e)=="1")opts.fp16_dense=true;
+    if(const char* e=::strix::levers::raw("STRIX_DS41_PREFILL_BF16_ATTN");e && std::string(e)=="1")opts.bf16_attention=true;
     if (const char* e = ds41::fast_profile::attention(); ds41::fast_profile::attention_on()) {  // the lever or STRIX_DS41_FAST_PREFILL
         opts.fast_attention = true;
         if (e[0] == '2') opts.fast_attention_flash = true;  // ds41-attn-bf16flash-v1
@@ -559,7 +560,7 @@ inline void DevicePrefill::resolve_option_levers(PrefillOptions& opts, const Pre
     // Per-shape selector of the FP16 backend: STRIX_DS41_PREFILL_FP16_PROJ (comma list of q_a, kv, q_b, o_a, o_b),
     // STRIX_DS41_PREFILL_FP16_MIN_ROWS (calls of at least that many rows), STRIX_DS41_PREFILL_APPROX_LAYERS=first-end,
     // STRIX_DS41_PREFILL_FP16_A8=1 (operands from the A8 codes)
-    if (const char* e = std::getenv("STRIX_DS41_PREFILL_FP16_PROJ"); e != nullptr && *e != 0) {
+    if (const char* e = ::strix::levers::raw("STRIX_DS41_PREFILL_FP16_PROJ"); e != nullptr && *e != 0) {
         std::uint32_t mask = 0;
         std::stringstream ss(e);
         for (std::string t; std::getline(ss, t, ',');) {
@@ -572,17 +573,17 @@ inline void DevicePrefill::resolve_option_levers(PrefillOptions& opts, const Pre
         }
         opts.fp16_projections = mask;
     }
-    if (const char* e = std::getenv("STRIX_DS41_PREFILL_FP16_MIN_ROWS"); e != nullptr && *e != 0)
+    if (const char* e = ::strix::levers::raw("STRIX_DS41_PREFILL_FP16_MIN_ROWS"); e != nullptr && *e != 0)
         opts.fp16_min_rows = static_cast<std::uint32_t>(std::strtoul(e, nullptr, 10));
-    if (const char* e = std::getenv("STRIX_DS41_PREFILL_APPROX_LAYERS"); e != nullptr && *e != 0) {
+    if (const char* e = ::strix::levers::raw("STRIX_DS41_PREFILL_APPROX_LAYERS"); e != nullptr && *e != 0) {
         char* end = nullptr;
         opts.approx_layer_first = static_cast<std::uint32_t>(std::strtoul(e, &end, 10));
         if (end == nullptr || *end != '-') throw std::invalid_argument("STRIX_DS41_PREFILL_APPROX_LAYERS: first-end");
         opts.approx_layer_end = static_cast<std::uint32_t>(std::strtoul(end + 1, nullptr, 10));
     }
-    if (const char* e = std::getenv("STRIX_DS41_PREFILL_FP16_A8"); e != nullptr && std::string(e) == "1") opts.fp16_keep_a8 = true;
-    if (const char* e = std::getenv("STRIX_DS41_PREFILL_FP16_FAST"); e != nullptr && std::string(e) == "1") opts.fp16_fast = true;
-    if (const char* e = std::getenv("STRIX_DS41_PREFILL_FP16_WSPLIT"); e != nullptr && std::string(e) == "1") opts.fp16_wsplit = true;
+    if (const char* e = ::strix::levers::raw("STRIX_DS41_PREFILL_FP16_A8"); e != nullptr && std::string(e) == "1") opts.fp16_keep_a8 = true;
+    if (const char* e = ::strix::levers::raw("STRIX_DS41_PREFILL_FP16_FAST"); e != nullptr && std::string(e) == "1") opts.fp16_fast = true;
+    if (const char* e = ::strix::levers::raw("STRIX_DS41_PREFILL_FP16_WSPLIT"); e != nullptr && std::string(e) == "1") opts.fp16_wsplit = true;
 }
 
 }  // namespace strix::deepseek41

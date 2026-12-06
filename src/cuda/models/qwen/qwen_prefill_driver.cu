@@ -62,6 +62,7 @@
 #include "strix/cuda/amd_math_tables.hpp"
 
 #include <cuda_runtime.h>
+#include "strix/levers.hpp"
 #include <nvtx3/nvToolsExt.h>
 
 #include <algorithm>
@@ -1621,7 +1622,7 @@ Prefill::Prefill(const Config& config) : impl_(std::make_unique<Impl>()) {
     // cache setup until rounding is independent of scheduling and prefix history.
     require_f32_recurrent_state(m.state_type, "CUDA application (schedule-independent prefill and prefix reuse unqualified)");
     m.state_layer_floats = recurrent_state_bytes(gdn::kMatrixFloats, m.state_type) / sizeof(float);
-    const auto* diagnostic_graphs = std::getenv("STRIX_QRTX_GRAPHS");
+    const auto* diagnostic_graphs = ::strix::levers::raw("STRIX_QRTX_GRAPHS");
     qwen_mtp_diagnostic::admission(config.diagnostic_bf16_mtp, m.route_policy.enabled,
         config.decode, config.export_state, !config.mtp_sidecar_gguf.empty(),
         !(diagnostic_graphs && diagnostic_graphs[0] == '0'));
@@ -1629,7 +1630,7 @@ Prefill::Prefill(const Config& config) : impl_(std::make_unique<Impl>()) {
         if (config.export_state) qwen_route::require_composition(true, qwen_route::Composition::node_handoff);
         if ((!config.mtp_sidecar_gguf.empty() || !config.draft_vocab.empty()) && !config.diagnostic_bf16_mtp)
             qwen_route::require_composition(true, qwen_route::Composition::mtp_sidecar);
-        const auto* graphs = std::getenv("STRIX_QRTX_GRAPHS");
+        const auto* graphs = ::strix::levers::raw("STRIX_QRTX_GRAPHS");
         if (config.decode && !(graphs && graphs[0] == '0'))
             qwen_route::require_composition(true, qwen_route::Composition::graphs);
     }
@@ -1697,7 +1698,7 @@ Prefill::Prefill(const Config& config) : impl_(std::make_unique<Impl>()) {
     }
     if (config.decode) {
         m.commit_tail.enabled = strix::envcfg::flag("STRIX_QRTX_COMMIT_ASYNC", false);
-        const char* v = std::getenv("STRIX_QRTX_SIDE_SHARED");
+        const char* v = ::strix::levers::raw("STRIX_QRTX_SIDE_SHARED");
         if (!(v && v[0] == '0')) {
             ck(cudaStreamCreateWithPriority(&m.side_stream, cudaStreamNonBlocking, m.stream_priority_high), "side stream");
             ck(cudaEventCreateWithFlags(&m.side_fork, cudaEventDisableTiming), "side event");
@@ -1734,12 +1735,12 @@ Prefill::Prefill(const Config& config) : impl_(std::make_unique<Impl>()) {
       m.new_session(config.session_positions ? config.session_positions : config.max_positions); }  // session 0: the single-session API
     if (m.cfg.block_fit) m.allocate_fitted_block();  // last: the block capacity takes what the fixed buffers left
     {
-        const char* v = std::getenv("STRIX_QRTX_GRAPHS");
+        const char* v = ::strix::levers::raw("STRIX_QRTX_GRAPHS");
         m.use_graphs = !(v && v[0] == '0');
-        if (const char* c = std::getenv("STRIX_QRTX_GRAPH_CACHE")) m.graph_cap = std::max<std::size_t>(1, std::strtoul(c, nullptr, 10));
-        const char* t = std::getenv("STRIX_QRTX_GRAPH_TABLE");
+        if (const char* c = ::strix::levers::raw("STRIX_QRTX_GRAPH_CACHE")) m.graph_cap = std::max<std::size_t>(1, std::strtoul(c, nullptr, 10));
+        const char* t = ::strix::levers::raw("STRIX_QRTX_GRAPH_TABLE");
         m.graph_table = !(t && t[0] == '0');
-        const char* ms = std::getenv("STRIX_QRTX_MULTISEG");
+        const char* ms = ::strix::levers::raw("STRIX_QRTX_MULTISEG");
         m.multiseg = !(ms && ms[0] == '0');
         m.qsa_graph = strix::envcfg::flag("STRIX_QRTX_QSA_GRAPH", true);
         m.draft_graph = strix::envcfg::flag("STRIX_QRTX_DRAFT_GRAPH", true);

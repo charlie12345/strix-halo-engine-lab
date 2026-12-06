@@ -92,7 +92,7 @@ def helper_type(helper: str) -> str:
         h = h[len("envcfg::"):]
         return {"flag": "flag", "integer": "integer", "number": "number", "text": "text",
                 "choice": "choice"}.get(h, "text")
-    if h == "levers::raw":
+    if h in ("levers::raw", "levers::process_raw"):
         return "text"
     if h.startswith("env_flag"):
         return "flag"

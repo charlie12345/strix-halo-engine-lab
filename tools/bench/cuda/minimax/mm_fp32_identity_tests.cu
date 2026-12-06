@@ -1,6 +1,7 @@
 // RTX PRO driver of the FP32 prefill identity tests (tools/bench/minimax/fp32_identity_tests.inc).
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "strix/levers.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -62,7 +63,7 @@ int main() {
     for (const auto& c : cases) {
         if (_putenv_s("STRIX_MM_FP32_CORE", c.env) != 0) return 2;
         test_core_version = c.explicit_version;
-        bad += strix::minimax::rtxpf::resolve_core_version(test_core_version, std::getenv("STRIX_MM_FP32_CORE")) != c.expected;
+        bad += strix::minimax::rtxpf::resolve_core_version(test_core_version, ::strix::levers::raw("STRIX_MM_FP32_CORE")) != c.expected;
         std::printf("%s vs host reference\n", c.name);
         status |= fp32_identity_tests::run_all();
     }

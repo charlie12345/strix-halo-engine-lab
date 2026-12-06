@@ -9,6 +9,11 @@
 #include "strix/qwen35/decode_attn_core.hpp"
 #include "strix/qwen35/hip_spec_defaults.hpp"
 
+#ifdef STRIX_PARITY_SHARED_QUEUE
+#include "strix/serve/engine.hpp"
+#include <thread>
+#endif
+
 #include <array>
 #include <span>
 
@@ -68,6 +73,74 @@ void check(bool ok, const std::string& what) {
     ++g_failures;
     std::cerr << "FAIL: " << what << "\n";
 }
+
+namespace lv = strix::levers;
+
+template <class Resolution>
+lv::LeverSet profile_levers(const Resolution& resolution) {
+    lv::LeverSet set;
+    for (const auto& entry : resolution.entries)
+        if (entry.lever && !entry.lever->env.empty())
+            set.set(std::string(entry.lever->env), entry.value);
+    return set;
+}
+
+void gate_request_levers(const std::string& family, const lv::LeverSet& cli, const lv::LeverSet& server) {
+    const auto differences = lv::differences(cli, server);
+    check(!cli.entries.empty() && differences.empty(), family + " CLI / request levers" +
+          (differences.empty() ? "" : ": " + differences.front()));
+    for (const auto& entry : cli.entries) {
+        const auto environment = [&entry]() -> std::optional<std::string> {
+            const char* value = strix::envcfg::lookup_unrecorded(entry.name.c_str());
+            return value ? std::optional<std::string>(value) : std::nullopt;
+        };
+        const auto process = environment();
+        const lv::RequestScope scope(server, lv::RequestScope::Layer::startup);
+        const char* const effective = lv::raw(entry.name.c_str());
+        check(effective && effective == entry.value && environment() == process &&
+              lv::request_raw(entry.name) == nullptr, family + " executes " + entry.name + " with request values");
+    }
+}
+
+#ifdef STRIX_PARITY_SHARED_QUEUE
+void queue_levers() {
+    namespace sv = strix::serve;
+    constexpr const char* key = "STRIX_BASELINE";
+    const auto env = [] {
+        const char* value = strix::envcfg::lookup_unrecorded(key);
+        return value ? std::optional<std::string>(value) : std::nullopt;
+    };
+    const auto previous = env();
+    sv::GenerationQueue queue;
+    strix::env_arms::set_env(key, std::string("1"));
+    const auto ticket = queue.submit(sv::GenerationJob{});
+    check(bool(ticket), "queue accepts the lever parity request");
+    if (!ticket) {
+        strix::env_arms::set_env(key, previous);
+        return;
+    }
+    strix::env_arms::set_env(key, std::string("0"));
+
+    class Engine final : public sv::GenerationEngine {
+    public:
+        sv::GenerationStats generate(sv::GenerationJob& job) override {
+            const auto* entry = job.levers ? job.levers->get("STRIX_BASELINE") : nullptr;
+            const auto* value = lv::raw("STRIX_BASELINE");
+            const auto* process = strix::envcfg::lookup_unrecorded("STRIX_BASELINE");
+            scoped = entry && entry->value == "1" && value && std::string_view(value) == "1" &&
+                     process && std::string_view(process) == "0" &&
+                     lv::request_raw("STRIX_BASELINE") == nullptr;
+            return {};
+        }
+        bool scoped = false;
+    } engine;
+    std::thread worker([&] { queue.run(engine, [&](const sv::GenerationStats&) { queue.shutdown(); }); });
+    worker.join();
+    const auto after = env();
+    strix::env_arms::set_env(key, previous);
+    check(engine.scoped && after == std::optional<std::string>("0"), "queued generation binds startup values on its worker");
+}
+#endif
 
 void gate(const std::string& family, const sp::Config& cli, const sp::Config& server, std::span<const sp::Allowed> allowed) {
     const auto report = sp::compare(cli, server, allowed, g_require_output_parity);
@@ -210,6 +283,10 @@ void qwen27() {
         const auto cli = q::decode_attn_core::resolve_entry(strix::profile::Name::fast, env);
         const auto server = q::decode_attn_core::resolve_entry(std::nullopt, env);
         gate("qwen27/hip/decode-attn-core", value(cli), value(server), {});
+        const auto levers = [](const q::decode_attn_core::Resolved& r) -> lv::LeverSet {
+            return {{{std::string(q::decode_attn_core::kEnv), r.admission.on ? "1" : "0"}}};
+        };
+        gate_request_levers("qwen27", levers(cli), levers(server));
         const bool on = raw && std::string_view(raw) == "1";
         check(cli.admission.on == on && server.admission.on == on, "Qwen decode attention core: only \"1\" turns it on");
         const auto exact = q::decode_attn_core::resolve_entry(strix::profile::Name::standard, env);
@@ -249,6 +326,7 @@ void ernie() {
         ep::resolve_settings(cli);
         const auto srv = e::parse_options(args);
         ep::resolve_settings(srv.pair);
+        gate_request_levers("ernie", profile_levers(cli.product), profile_levers(srv.pair.product));
         for (const auto prompt : {2048U, 4096U, 8190U}) {
             const auto values = [prompt](const ep::Settings& p) -> sp::Config {
                 return {{"profile", std::string(strix::profile::name(p.product.profile))}, {"context", std::to_string(p.context)},
@@ -280,6 +358,7 @@ void hy4() {
             const hp::Regime regime{hp::Device::gfx1151, hp::Topology::one_node, 2048U};
             const auto rank = hp::resolve(regime, cli);
             const auto server = hp::resolve(regime, http.profile);
+            gate_request_levers("hy4", profile_levers(rank->resolution), profile_levers(server->resolution));
             const auto values = [](const hp::Resolved& r, const h::ProfileOverrides& overrides) -> sp::Config {
                 const auto load = h::forward_profile(r.resolution);
                 return {{"rows", std::to_string(overrides.prompt_rows.value_or(load.prompt_rows.value_or(0U)))},
@@ -302,6 +381,12 @@ void hy4() {
 // rd::resolve_serve, including normal decode and startup adjustment (apps/glm_serve_main.cpp).
 void glm() {
     namespace rd = strix::glm::rank_defaults;
+    {
+        const lv::LeverSet startup{{{"STRIX_GLM_PF_KDA_WMMA", "0"}, {"STRIX_GLM_PF_WMMA", "1"}}};
+        const lv::RequestScope scope(startup, lv::RequestScope::Layer::startup);
+        check(strix::glm::pf::wmma_x::configured() && !strix::glm::pf::wmma_x::profile_enabled() &&
+              !strix::glm::pf::kda_wmma::enabled(), "GLM keeps explicit KDA opt-out with startup WMMA");
+    }
     const rd::EnvGet none = [](const char*) -> const char* { return nullptr; };
     const std::vector<std::string> request{"--world", "2"};
     // Nothing is allowed to differ: max-rows auto is admitted at load by the same function on both entry points
@@ -336,10 +421,7 @@ void glm() {
             return set;
         };
         const auto cli_set = lever_set(cli), server_set = lever_set(server);
-        const auto lever_diff = strix::levers::differences(cli_set, server_set);
-        check(lever_diff.empty() && !cli_set.entries.empty(),
-              std::string("GLM CLI and server publish the same LeverSet (") + profile + "): " +
-                  (lever_diff.empty() ? std::string("empty set") : lever_diff.front()));
+        gate_request_levers(std::string("glm/") + profile, cli_set, server_set);
         const std::string_view expected_wmma = "0";  // no device or prompt known
         for (const auto* lever : {"pf_wmma", "mla_wmma", "kda_wmma", "attn_wmma"}) {
             const auto* cli_cell = cli.product->find(lever);
@@ -830,6 +912,13 @@ void minimax() {
         };
         const auto c = sp::from_lines(md::effective_config(md::parse_cli("rank", {}), env));
         const auto s = sp::from_lines(md::effective_config(md::parse_cli("serve", {}), env));
+        const auto levers = [](const sp::Config& config) {
+            lv::LeverSet set;
+            for (const auto& [key, value] : config)
+                if (key.starts_with("STRIX_")) set.set(key, value);
+            return set;
+        };
+        gate_request_levers("minimax", levers(c), levers(s));
         const bool selected = keys.size() == 1U;
         const auto profile_line = [](const auto& lines) {
             const auto it = lines.find("prefill.fast_profile");
@@ -1055,15 +1144,16 @@ void ds41() {
             [](const char*) -> const char* { return nullptr; }, probe, pd::Build{true});
         const auto result = pd::resolve_prefill_profile(*startup.profile, measured, prompt, lanes,
                                                        "gfx1151|AMD Radeon 8060S Graphics|fixture", true).value_or(*startup.profile);
-        return sp::Config{{"d1_prefill", result.find("d1_prefill")->value},
+        return std::pair{profile_levers(result), sp::Config{{"d1_prefill", result.find("d1_prefill")->value},
                           {"decoder_replay", result.find("decoder_replay")->value},
-                          {"fingerprint", pr::hex_identity(result.fingerprint())}};
+                          {"fingerprint", pr::hex_identity(result.fingerprint())}}};
     };
     measured.max_positions = 32768;
     for (const auto prompt : {4095U, 8128U, 8193U, 32768U, 32769U}) {
-        const auto cli = request(pd::App::prefill, "0", prompt);
-        const auto server = request(pd::App::serve, "1", prompt);
+        const auto [cli_levers, cli] = request(pd::App::prefill, "0", prompt);
+        const auto [server_levers, server] = request(pd::App::serve, "1", prompt);
         gate("ds41+prompt+" + std::to_string(prompt), cli, server, {});
+        gate_request_levers("ds41+prompt+" + std::to_string(prompt), cli_levers, server_levers);
         const bool banded = prompt >= 4096U && prompt <= 32768U, replay = prompt >= 8128U && prompt <= 8192U;
         check(cli.at("d1_prefill") == (banded ? "1" : "0") && cli.at("decoder_replay") == (replay ? "512" : "0"),
               "ds41: both ranks use D1 inside the measured bands, R512 only in 8,128..8,192");
@@ -1342,6 +1432,7 @@ void gemma() {
         const auto* attention = native.profile.find("decode_attention");
         check(attention && attention->value == "exact", "gemma: " + tier + " keeps qualified exact decode attention");
         gate(model_name + "/" + tier, config(native), config(server.options), {});
+        gate_request_levers(model_name + "/" + tier, profile_levers(native.profile), profile_levers(server.options.profile));
     }
 
     namespace fs = std::filesystem;
@@ -1384,6 +1475,9 @@ int main(int argc, char** argv) {
     }
     try {
         helper_tests();
+#ifdef STRIX_PARITY_SHARED_QUEUE
+        queue_levers();
+#endif
         if (g_strict_gemma) {
 #if defined(STRIX_PARITY_GEMMA4)
             g_require_output_parity = true;

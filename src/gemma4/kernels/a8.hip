@@ -7,6 +7,7 @@
 #include "a8_device.hpp"
 #include <cstdlib>
 #include <string_view>
+#include "strix/levers.hpp"
 
 namespace strix::gemma4::gpu {
 namespace {
@@ -478,14 +479,14 @@ __global__ void __launch_bounds__(256) a8_quantize_kernel(const float* x, unsign
 }
 bool split_tree_enabled() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_A8_SPLIT_TREE");
+        const auto* p = ::strix::levers::raw("STRIX_G4_A8_SPLIT_TREE");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;
 }
 bool hardware_half() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_HARDWARE_HALF");
+        const auto* p = ::strix::levers::raw("STRIX_G4_HARDWARE_HALF");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;
@@ -493,7 +494,7 @@ bool hardware_half() {
 // Opt-in half-group schedule (same bytes): one output per wave instead of two.
 bool half_groups() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_A8_HALF");
+        const auto* p = ::strix::levers::raw("STRIX_G4_A8_HALF");
         return p && std::string_view(p) == "1";
     }();
     return enabled;
@@ -502,8 +503,8 @@ bool half_groups() {
 // 2 = nontemporal weight loads (STRIX_G4_A8_STREAM=1). Measured: pipe C1 -2 %, C8 -2.4 %; stream C1 -13 %.
 unsigned pair_mode() {
     static const unsigned mode = [] {
-        const auto* p = std::getenv("STRIX_G4_A8_PIPE");
-        const auto* s = std::getenv("STRIX_G4_A8_STREAM");
+        const auto* p = ::strix::levers::raw("STRIX_G4_A8_PIPE");
+        const auto* s = ::strix::levers::raw("STRIX_G4_A8_STREAM");
         return (p && std::string_view(p) == "1" ? 1U : 0U) | (s && std::string_view(s) == "1" ? 2U : 0U);
     }();
     return mode;
@@ -635,7 +636,7 @@ bool a8_ffn_ple_gate(const float* branch, LinearView norm, float* residual, Line
         const auto* v = std::getenv(name);
         return !v || std::string_view(v) != "0";
     };
-    const auto* early = std::getenv("STRIX_G4_EPILOGUE_EARLY_LOADS");
+    const auto* early = ::strix::levers::raw("STRIX_G4_EPILOGUE_EARLY_LOADS");
     const auto overlap = [](const void* a, std::size_t na, const void* b, std::size_t nb) {
         const auto x = reinterpret_cast<std::uintptr_t>(a), y = reinterpret_cast<std::uintptr_t>(b);
         return x < y + nb && y < x + na;
@@ -661,7 +662,7 @@ bool a8_ffn_ple_gate(const float* branch, LinearView norm, float* residual, Line
     ep.product_stride = product_stride;
     ep.hardware_half = hardware_half();
     ep.split_tree = split_tree_enabled();
-    const auto* intervals = std::getenv("STRIX_G4_NORM_INTERVALS");
+    const auto* intervals = ::strix::levers::raw("STRIX_G4_NORM_INTERVALS");
     const FfnPrologue p{branch, norm, residual, ticket, on("STRIX_G4_NORM_PREFETCH"), on("STRIX_G4_NORM_BOUNDS"),
                          intervals && std::string_view(intervals) == "1", on("STRIX_G4_SEEDED_RSQRT")};
     return quant.codes ? dispatch_ffn<true>(gate, input, rows, out, failure, ep, q, quant, p)

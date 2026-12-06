@@ -3,6 +3,7 @@
 #include "strix/deepseek41/dspark/ds41_dspark_vocab.hpp"
 #include "strix/spec/verify/prefix_acceptance.hpp"
 #include "strix/spec/window_rate.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -452,13 +453,13 @@ void WindowPolicy::observe(const Draft& d, std::uint32_t verified, std::uint32_t
 }
 
 bool dspark_enabled_from_env() {
-    const char* v = std::getenv("STRIX_DS41_DSPARK");
+    const char* v = ::strix::levers::raw("STRIX_DS41_DSPARK");
     return v && v[0] == '1';
 }
 
 WindowPolicy window_policy_from_env() {
     WindowPolicy p;
-    const char* v = std::getenv("STRIX_DS41_DSPARK_WINDOW");
+    const char* v = ::strix::levers::raw("STRIX_DS41_DSPARK_WINDOW");
     if (!v || !*v) return p;
     const std::string s(v);
     if (s == "controller") {

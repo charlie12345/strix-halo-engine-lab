@@ -4,6 +4,7 @@
 // GLM-5.3-Flash chunked prefill seam (see glm_pf_path.hpp). Build with -ffp-contract=off -fno-fast-math
 // -fno-gpu-flush-denormals-to-zero (the Tier A kernels it calls are bitwise to src/glm/host).
 #include "glm/prefill/glm_pf_path.hpp"
+#include "strix/levers.hpp"
 
 #include "attn_core/flash_pf_policy.hpp"
 #include "core/trellis_tile_policy.hpp"
@@ -88,7 +89,7 @@ std::uint64_t align256(std::uint64_t v) { return (v + 255) & ~std::uint64_t{255}
 constexpr unsigned kPinnedSplits = 1;
 bool exact_moe_enabled() {
     static const bool enabled = [] {
-        const char* s = std::getenv("STRIX_GLM_PF_EXACT_MOE");
+        const char* s = ::strix::levers::raw("STRIX_GLM_PF_EXACT_MOE");
         // default ON (measurement: real TP2 pair, gemv-chunked with it == reference prefill bitwise, 3000 tokens)
         if (!s || std::string(s) == "1") return true;
         if (std::string(s) == "0") return false;
@@ -118,7 +119,7 @@ __global__ void scatter_rows_kernel(const float* y, const std::uint32_t* dst, fl
 }
 
 bool stored_i4_format() {
-    const char* f = std::getenv("STRIX_GLM_MODEL_FORMAT");
+    const char* f = ::strix::levers::raw("STRIX_GLM_MODEL_FORMAT");
     return f != nullptr && std::string(f) == "fast_i4";
 }
 
@@ -170,11 +171,11 @@ public:
         // disabled: no allocation if the exact linear switch is enabled.
         exact_wsb_ = exact_workspace_bytes(Hk_, Hm_, Rmax_);
         exact_ws_ = own_.alloc<unsigned char>(exact_wsb_);
-        const char* ex = std::getenv("STRIX_GLM_PF_EXACT_LIN");
+        const char* ex = ::strix::levers::raw("STRIX_GLM_PF_EXACT_LIN");
         if (ex && std::string(ex) != "0" && std::string(ex) != "1")
             throw std::invalid_argument("STRIX_GLM_PF_EXACT_LIN must be 0 or 1");
         exact_on_ = !(ex && std::string(ex) == "0");  // default ON (exact, gated 6322/0 + synthetic 6-layer engine gate; 0 = strix_gemv blocks)
-        const char* kp = std::getenv("STRIX_GLM_PF_KDA_PACK");
+        const char* kp = ::strix::levers::raw("STRIX_GLM_PF_KDA_PACK");
         if (kp && std::string(kp) != "0" && std::string(kp) != "1")
             throw std::invalid_argument("STRIX_GLM_PF_KDA_PACK must be 0 or 1");
         kda_pack_ = kp && std::string(kp) == "1";  // 1 = contiguous KDA projections + pack_qkv (the pre-strided form)
@@ -675,7 +676,7 @@ private:
 }  // namespace
 
 TierB tierb_from_env() {
-    const char* e = std::getenv("STRIX_GLM_PF_TIERB");
+    const char* e = ::strix::levers::raw("STRIX_GLM_PF_TIERB");
     if (e == nullptr || std::string(e) == "gemv") return TierB::gemv;
     if (std::string(e) == "wmma") return TierB::wmma;
     throw std::invalid_argument("STRIX_GLM_PF_TIERB must be wmma or gemv");
@@ -683,7 +684,7 @@ TierB tierb_from_env() {
 
 unsigned gemv_block() {
     static const unsigned b = [] {
-        const char* e = std::getenv("STRIX_GLM_PF_GEMV_BLOCK");
+        const char* e = ::strix::levers::raw("STRIX_GLM_PF_GEMV_BLOCK");
         if (e == nullptr || *e == '\0') return 8U;
         const std::string v(e);
         if (v.size() != 1 || v[0] < '1' || v[0] > '8') throw std::invalid_argument("STRIX_GLM_PF_GEMV_BLOCK must be 1..8");
@@ -721,7 +722,7 @@ std::uint64_t mem_available_bytes() {  // /proc/meminfo MemAvailable; refuses wh
 }
 }  // namespace
 std::uint64_t admission_margin_bytes() {  // STRIX_GLM_PF_MARGIN_GIB: finite, 0 .. 1024 GiB; default 1
-    const char* m = std::getenv("STRIX_GLM_PF_MARGIN_GIB");
+    const char* m = ::strix::levers::raw("STRIX_GLM_PF_MARGIN_GIB");
     if (m == nullptr) return kPrefillSafetyBytes;
     char* end = nullptr;
     const double g = std::strtod(m, &end);

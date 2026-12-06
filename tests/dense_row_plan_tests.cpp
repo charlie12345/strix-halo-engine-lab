@@ -12,6 +12,7 @@
 #include "strix/serve/fixed_weight_image.hpp"
 #include "strix/serve/resident_dense_policy.hpp"
 #include "strix/serve/resident_lowbit_calibration.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1271,7 +1272,7 @@ static bool check_fixed_wmma_bindings() {
                   tile::Bf16RegisterRowsShape::pitch % 8U == 4U);
     static_assert(tile::Bf16RegisterRowsShape::panel ==
                   16U * tile::Bf16RegisterRowsShape::wave_col_tiles * tile::Bf16RegisterRowsShape::waves);
-    if (std::getenv("STRIX_HIP_BF16_FIXED_REGISTER") == nullptr &&
+    if (::strix::levers::raw("STRIX_HIP_BF16_FIXED_REGISTER") == nullptr &&
         strix::core::fma_rows::bf16_fixed_register_enabled()) {
         std::cerr << "STRIX_HIP_BF16_FIXED_REGISTER default must be OFF\n";
         return false;

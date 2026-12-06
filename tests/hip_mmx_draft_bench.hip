@@ -21,6 +21,7 @@
 #include <strix_trellis.h>
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -242,7 +243,7 @@ int main(int argc, char** argv) try {
                      argv[0]);
         return 2;
     }
-    const char* lv = std::getenv("STRIX_MMX_LINEAR_V");
+    const char* lv = ::strix::levers::raw("STRIX_MMX_LINEAR_V");
     std::printf("draft bench: exl3 %s, STRIX_MMX_LINEAR_V=%s\n", exl3.c_str(), lv ? lv : "(unset: schedule)");
     RefLib ref(exl3);
     DraftLinears prod(exl3, DraftLinears::Mode::opt);

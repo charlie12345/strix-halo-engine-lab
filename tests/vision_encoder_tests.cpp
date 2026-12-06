@@ -2,6 +2,7 @@
 // invariants), default positions, the device plan, the embed cache and the row splice. No GPU, no checkpoint.
 #include "strix/vision/embed_cache.hpp"
 #include "strix/vision/host_math.hpp"
+#include "strix/levers.hpp"
 
 #include "../src/attn_core/two_term_model.hpp"
 #include "../src/vision/encoder_layout.hpp"
@@ -851,7 +852,7 @@ void test_cache() {
     CHECK(cache.stats().entries == 0 && cache.stats().bytes == 0);
     EmbedCache off(0);
     CHECK(off.insert("m", a, rows_of(1, 8, 1)) && !off.find("m", a));
-    CHECK(EmbedCache::budget_from_env() == EmbedCache::kDefaultBudget || std::getenv("STRIX_VISION_CACHE_MIB"));
+    CHECK(EmbedCache::budget_from_env() == EmbedCache::kDefaultBudget || ::strix::levers::raw("STRIX_VISION_CACHE_MIB"));
 }
 
 void test_encode_cached() {

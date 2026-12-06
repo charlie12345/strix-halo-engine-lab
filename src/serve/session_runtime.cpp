@@ -1,4 +1,5 @@
 #include "strix/serve/session_runtime.hpp"
+#include "strix/levers.hpp"
 #include "../core/byte_budget.hpp"
 
 #include <algorithm>
@@ -639,6 +640,9 @@ struct SessionRuntime::Impl {
         }
     }
     bool step(bool wait) {
+        // A joint forward can serve several lanes. The queue guarantees that all
+        // of them carry this same immutable set.
+        const levers::RequestScope scope(*queue.request_levers(), levers::RequestScope::Layer::startup);
         if (hooks.control_turn) {
             std::erase_if(lanes, [](const auto& l) { return l->done; });
             // An external owner stop closes native work/protocol first. The

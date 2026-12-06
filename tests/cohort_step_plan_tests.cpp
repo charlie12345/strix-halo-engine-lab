@@ -13,6 +13,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <utility>
+#include "strix/levers.hpp"
 
 namespace {
 void require(bool pass, std::source_location at = std::source_location::current()) {
@@ -258,7 +259,7 @@ void check_joint_plan() {
     // Its table equals the joint table up to 4 live lanes; from 5 lanes a full round holds at most one step of rows.
     {
         const auto priced = strix::cohort_priced_rows();
-        if (std::getenv("STRIX_COHORT_ROWS") == nullptr) require(priced == strix::cohort_step_rows());
+        if (::strix::levers::raw("STRIX_COHORT_ROWS") == nullptr) require(priced == strix::cohort_step_rows());
         else require(priced == strix::cohort_joint_rows());
         const auto table = strix::cohort_draft_rows_by_live(std::max(priced, 16U), 8U, 8U);
         const auto joint = strix::cohort_draft_rows_by_live(32U, 8U, 8U);

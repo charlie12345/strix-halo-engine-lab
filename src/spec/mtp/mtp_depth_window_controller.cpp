@@ -220,7 +220,7 @@ const char* mtp_depth_domain() {
 }
 float mtp_depth_domain_min_probability(float fallback) {
     if(!mtp_depth_controller_enabled())return fallback;
-    const auto key=std::string("STRIX_MTP_MINP_")+domain_suffix();const char* v=std::getenv(key.c_str());
+    const auto key=std::string("STRIX_MTP_MINP_")+domain_suffix();const char* v=levers::raw(key.c_str());
     if(!v || !*v)return fallback;
     char* end=nullptr;const float p=std::strtof(v,&end);
     require(end!=v && !*end && std::isfinite(p) && p>=0 && p<=1,"domain min-p must be a probability");
@@ -228,7 +228,7 @@ float mtp_depth_domain_min_probability(float fallback) {
 }
 MtpDepthWindowController::Prior mtp_depth_domain_prior() {
     MtpDepthWindowController::Prior out{.5,.5,.5,.5,.5,.5,.5};
-    const auto key=std::string("STRIX_MTP_DEPTH_PRIOR_")+domain_suffix();const char* v=std::getenv(key.c_str());
+    const auto key=std::string("STRIX_MTP_DEPTH_PRIOR_")+domain_suffix();const char* v=levers::raw(key.c_str());
     if(!v || !*v)return out;
     for(std::size_t k=0;k<out.size();++k) {
         char* end=nullptr;out[k]=std::strtod(v,&end);

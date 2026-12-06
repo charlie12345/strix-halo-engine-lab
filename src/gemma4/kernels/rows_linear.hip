@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <string_view>
+#include "strix/levers.hpp"
 
 namespace strix::gemma4::gpu {
 namespace {
@@ -218,7 +219,7 @@ __global__ void __launch_bounds__(256) shared_rows_kernel(LinearView w, const fl
 }
 bool hardware_half() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_HARDWARE_HALF");
+        const auto* p = ::strix::levers::raw("STRIX_G4_HARDWARE_HALF");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;
@@ -232,7 +233,7 @@ bool hardware_half() {
 // first table. STRIX_G4_ROWS_TILE forces one variant everywhere.
 int default_variant(WeightFormat format, unsigned outputs, unsigned rows) {
     static const int forced = [] {
-        const auto* p = std::getenv("STRIX_G4_ROWS_TILE");
+        const auto* p = ::strix::levers::raw("STRIX_G4_ROWS_TILE");
         const int v = p ? std::atoi(p) : -1;
         return v >= 0 && v < rows_linear_variants ? v : -1;
     }();
@@ -347,20 +348,20 @@ bool many_rows(LinearView w, LinearView up, const float* x, unsigned rows, float
 }
 } // namespace
 bool shared_q6() {
-    const auto* p = std::getenv("STRIX_G4_PREFILL_SHARED_Q6");
+    const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_SHARED_Q6");
     return !p || std::string_view(p) != "0";
 }
 bool decode24() {
-    const auto* p = std::getenv("STRIX_G4_PREFILL_DECODE24");
+    const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_DECODE24");
     return !p || std::string_view(p) != "0";
 }
 bool rows_tile_v2() {
-    const auto* p = std::getenv("STRIX_G4_PREFILL_ROWS_TILE_V2");
+    const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_ROWS_TILE_V2");
     return !p || std::string_view(p) != "0";
 }
 bool rows_linear_enabled() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_PREFILL_EXACT_MANYROW");
+        const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_EXACT_MANYROW");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;
@@ -392,7 +393,7 @@ void gate_up_rows(LinearView gate, LinearView up, const float* x, unsigned rows,
     // the GELU product on all 32 lanes (+4-5 % exact prefill at 512/2K over the
     // split schedule). STRIX_G4_ROWS_GATE_SPLIT=1 restores the split schedule.
     static const bool split_default = [] {
-        const auto* p = std::getenv("STRIX_G4_ROWS_GATE_SPLIT");
+        const auto* p = ::strix::levers::raw("STRIX_G4_ROWS_GATE_SPLIT");
         return p && std::string_view(p) == "1";
     }();
     if (many && scratch && rows > 8U && (split < 0 ? split_default : split != 0)) {

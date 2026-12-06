@@ -3,6 +3,7 @@
 // g4-wmma-pf-v1 is a distinct prefill identity. Decode remains g4-v1 relative
 // to its committed state. Admission requires native arithmetic and fidelity gates.
 #include "gemma4/contracts/g4_types.hpp"
+#include "strix/levers.hpp"
 #include "strix/weight/formats/ieee_half.hpp"
 #include <cstdlib>
 #include <string_view>
@@ -90,7 +91,7 @@ template <class F> void for_each_attention_piece(std::uint64_t start, unsigned r
 [[nodiscard]] inline bool lever_enabled(Lever bit) {
     for (const auto& l : lever_names)
         if (l.bit == bit) {
-            const auto* p = std::getenv(l.toggle);
+            const auto* p = levers::raw(l.toggle);
             if (bit == lever_chunk_1024) return p && *p && std::string_view(p) != "0";
             return !p || std::string_view(p) != "0";
         }

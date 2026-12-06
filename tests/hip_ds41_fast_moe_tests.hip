@@ -9,6 +9,7 @@
 #include "strix/hip_ds41_prefill.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -522,8 +523,8 @@ int main(int argc, char** argv) try {
         }
         for(unsigned rows:{2048U,4096U,8192U}) if(!checks_only && (!only_rows || only_rows==rows)) run_case(x,rows,6U,0.0,"synthetic");
     }
-    if (const char* path = std::getenv("STRIX_DS41_Q2_GGUF"); path && *path) {
-        const char* l = std::getenv("STRIX_DS41_FAST_MOE_LAYER");
+    if (const char* path = ::strix::levers::raw("STRIX_DS41_Q2_GGUF"); path && *path) {
+        const char* l = ::strix::levers::raw("STRIX_DS41_FAST_MOE_LAYER");
         const std::string p = "blk." + std::string(l && *l ? l : "20") + ".";
         const auto f = file_experts(path, p + "ffn_gate_exps.weight", p + "ffn_up_exps.weight", p + "ffn_down_exps.weight");
         const DeviceExperts x(f);

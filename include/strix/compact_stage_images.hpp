@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <string_view>
+#include "strix/levers.hpp"
 
 namespace strix {
 
@@ -14,9 +15,9 @@ constexpr bool compact_stage_images_requested(const char* value) noexcept {
     return !value || value[0] != '0';
 }
 inline bool compact_stage_images_enabled() {
-    static const bool enabled = compact_stage_images_requested(std::getenv("STRIX_QPF2K_COMPACT_IMAGES")) &&
-        compact_stage_images_requested(std::getenv("STRIX_QPF2K_DEFAULTS")) &&
-        !(std::getenv("STRIX_BASELINE") && std::string_view(std::getenv("STRIX_BASELINE")) == "1");
+    static const bool enabled = compact_stage_images_requested(::strix::levers::raw("STRIX_QPF2K_COMPACT_IMAGES")) &&
+        compact_stage_images_requested(::strix::levers::raw("STRIX_QPF2K_DEFAULTS")) &&
+        !(::strix::levers::raw("STRIX_BASELINE") && std::string_view(::strix::levers::raw("STRIX_BASELINE")) == "1");
     return enabled && !qpf2k::baseline;
 }
 

@@ -1,5 +1,6 @@
 #include "engine_impl.hpp"
 #include "core/hc_prompt_wmma.hpp"
+#include "strix/levers.hpp"
 
 namespace strix::glm::engine {
 
@@ -50,7 +51,7 @@ __global__ void stage_copy_kernel(const float4* __restrict__ src, float4* __rest
 // stream only gets between the long prefill kernels. Same p0 + p1 adds in rank order, same bits.
 bool pf_staged_enabled() {
     static const bool on = [] {
-        const char* v = std::getenv("STRIX_GLM_PF_STAGED");
+        const char* v = ::strix::levers::raw("STRIX_GLM_PF_STAGED");
         if (v == nullptr || *v == '\0') return true;
         const std::string s(v);
         if (s != "0" && s != "1") throw std::invalid_argument("STRIX_GLM_PF_STAGED must be 0 or 1");
@@ -470,7 +471,7 @@ Engine::Impl::Impl(Options o, dist::Communicator* c, const pair::TpBinding* stag
       }()),
       resident(stage ? *stage : pair::TpBinding{opt.rank, opt.world, 0, opt.layers, false, true}),
       comm(c), pack(opt.model_dir), lib(pack, opt.raw_linears) {
-    const char* shard_env = std::getenv("STRIX_GLM_KV_SHARD");
+    const char* shard_env = ::strix::levers::raw("STRIX_GLM_KV_SHARD");
     const std::string shard_policy = shard_env == nullptr ? "0" : shard_env;
     if (shard_policy != "0" && shard_policy != "1" && shard_policy != "auto")
         throw std::invalid_argument("STRIX_GLM_KV_SHARD must be 0, 1 or auto");
@@ -483,7 +484,7 @@ Engine::Impl::Impl(Options o, dist::Communicator* c, const pair::TpBinding* stag
         (void)kvshard::storage_tokens(opt.capacity);
         if (shard_requested) kv_shard = std::make_unique<KvShard>(*c, opt.rank);
     }
-    opt.pf_pipeline = xfer::prefill_pipeline(opt.pf_pipeline, std::getenv("STRIX_GLM_PF_PIPELINE"));
+    opt.pf_pipeline = xfer::prefill_pipeline(opt.pf_pipeline, ::strix::levers::raw("STRIX_GLM_PF_PIPELINE"));
     if ((kv_shard || kv_shard_auto) && opt.pf_pipeline != 1) throw std::invalid_argument("kvshard: prefill pipeline 1 required");
     // STRIX_GLM_PF_SEQPAR: auto (default) | 1 | 0. auto = on for ordinary TP2 replicated attention ownership,
     // off (declined, legacy path) for TP1, external exchange or any KV-shard policy; 1 refuses those cases.
@@ -493,7 +494,7 @@ Engine::Impl::Impl(Options o, dist::Communicator* c, const pair::TpBinding* stag
     pf_seqpar = profile::admit_pair_collective(seqpar_mode, seqpar_eligible,
         "glm seqpar: requires TP2 communicator and ordinary attention cache ownership");
     pf_seqpar_auto_eligible = seqpar_mode == profile::PairCollectiveMode::automatic && seqpar_eligible;
-    if (const char* value = std::getenv("STRIX_GLM_PF_STREAMS")) pf_streams = xfer::seqpar_compute_streams(value);
+    if (const char* value = ::strix::levers::raw("STRIX_GLM_PF_STREAMS")) pf_streams = xfer::seqpar_compute_streams(value);
     if (pf_streams == 1 && !pf_seqpar)
         throw std::invalid_argument("STRIX_GLM_PF_STREAMS=1 requires seqpar TP2 prefill");
     if (seqpar_mode == profile::PairCollectiveMode::automatic && !seqpar_eligible && opt.world == 2)
@@ -504,12 +505,12 @@ Engine::Impl::Impl(Options o, dist::Communicator* c, const pair::TpBinding* stag
                                   (comm->group().world != opt.world || comm->group().rank != opt.rank)))
         throw std::invalid_argument("GLM needs a matching TP rank and communicator");
     // STRIX_GLM_LOAD_TEST=1: one rank's slice loaded without a peer (load timing only; any forward throws).
-    load_test = opt.world == 2 && comm == nullptr && std::getenv("STRIX_GLM_LOAD_TEST") != nullptr &&
-                std::string(std::getenv("STRIX_GLM_LOAD_TEST")) == "1";
+    load_test = opt.world == 2 && comm == nullptr && ::strix::levers::raw("STRIX_GLM_LOAD_TEST") != nullptr &&
+                std::string(::strix::levers::raw("STRIX_GLM_LOAD_TEST")) == "1";
     if (opt.world == 2 && comm == nullptr && !load_test && !opt.external_exchange)
         throw std::invalid_argument("world 2 needs a communicator (or Options::external_exchange + set_exchange)");
     if (opt.capacity % kKpool != 0) throw std::invalid_argument("capacity must be a multiple of 4");
-    if (const char* env = std::getenv("STRIX_GLM_IDENTITY")) {
+    if (const char* env = ::strix::levers::raw("STRIX_GLM_IDENTITY")) {
         const std::string mode(env);
         if (mode == "r1") identity = IdentityMode::kR1;
         else if (mode == "r1b") identity = IdentityMode::kR1b;
@@ -525,7 +526,7 @@ Engine::Impl::Impl(Options o, dist::Communicator* c, const pair::TpBinding* stag
     dense_i = kDenseI / opt.world;
     vocab_n = kVocab / opt.world;
     vocab0 = opt.rank * vocab_n;
-    const char* attn_env = std::getenv("STRIX_GLM_ATTN");
+    const char* attn_env = ::strix::levers::raw("STRIX_GLM_ATTN");
     if ((kv_shard || kv_shard_auto) && attn_env != nullptr && std::string(attn_env) == "ref")
         throw std::invalid_argument("kvshard: fast attention seam required");
     if (attn_env != nullptr && std::string(attn_env) == "ref") attn = std::make_shared<DefaultAttn>(scr);
@@ -544,7 +545,7 @@ Engine::Impl::Impl(Options o, dist::Communicator* c, const pair::TpBinding* stag
         const char* why = nullptr;
         if (!moe_fast) why = "needs --world 2 and the MoE kernels (STRIX_GLM_MOE=ref refused)";
         else if (!glm::pf::exact_moe::iu4::built() || !moe::fast_i4_built()) why = "this build has no IU4 / W4A16 core (shared stored INT4 core)";
-        else if (std::getenv("STRIX_GLM_PF_IU4") != nullptr && std::string(std::getenv("STRIX_GLM_PF_IU4")) == "1")
+        else if (::strix::levers::raw("STRIX_GLM_PF_IU4") != nullptr && std::string(::strix::levers::raw("STRIX_GLM_PF_IU4")) == "1")
             why = "replaces STRIX_GLM_PF_IU4=1 (the duplicate-copy opt-in): unset it";
         else if (kv_shard || kv_shard_auto) why = "is not qualified with STRIX_GLM_KV_SHARD";
         if (why) throw std::invalid_argument(std::string("STRIX_GLM_MODEL_FORMAT=fast_i4 ") + why);
@@ -557,7 +558,7 @@ Engine::Impl::Impl(Options o, dist::Communicator* c, const pair::TpBinding* stag
           : opt.external_exchange   ? std::shared_ptr<Exchange>(std::make_shared<MissingExchange>())
                                     : std::shared_ptr<Exchange>(std::make_shared<CommExchange>(*comm, opt.rank, std::max(8U, opt.exchange_rows ? opt.exchange_rows : opt.max_rows)));  // decode / verify calls carry up to 8 rows
     fallback_xch = xch;
-    if (const char* v = std::getenv("STRIX_GLM_DECODE_XCH"); v != nullptr) {
+    if (const char* v = ::strix::levers::raw("STRIX_GLM_DECODE_XCH"); v != nullptr) {
         const std::string kind(v);
         if (kind != "comm" && kind != "xfer") throw std::invalid_argument("STRIX_GLM_DECODE_XCH must be comm or xfer");
         opt.decode_xfer = kind == "xfer";
@@ -1036,7 +1037,7 @@ void Engine::Impl::load_layer(unsigned l) {
 // STRIX_GLM_MEMTRACE=FILE ('-' = stderr): one memory line per second for the engine's lifetime (load + forwards).
 // Watchdog (default ON, STRIX_GLM_WATCHDOG=0 off): aborts the process (exit 86) near the OOM line (glm_mem.hpp).
 void Engine::Impl::start_monitor() {
-    const char* tp = std::getenv("STRIX_GLM_MEMTRACE");
+    const char* tp = ::strix::levers::raw("STRIX_GLM_MEMTRACE");
     monitor = std::make_unique<mem::Monitor>(probe, tp ? std::string(tp) : std::string(), mem::Watchdog::from_env(opt.host_budget));
     monitor->phase("plan");
 }
@@ -1046,7 +1047,7 @@ void Engine::Impl::start_monitor() {
 // skips the measurement; no counters -> 2 MiB assumed.
 void Engine::Impl::calibrate() {
     const std::uint64_t size = plan.dominant_size();
-    if (const char* e = std::getenv("STRIX_GLM_ALLOC_GRANULE"); e != nullptr && *e) {
+    if (const char* e = ::strix::levers::raw("STRIX_GLM_ALLOC_GRANULE"); e != nullptr && *e) {
         amodel = mem::AllocModel{};
         amodel.granule = std::strtoull(e, nullptr, 10);
         if (amodel.granule == 0) throw std::invalid_argument("STRIX_GLM_ALLOC_GRANULE must be > 0 bytes");
@@ -1148,7 +1149,7 @@ LoadReport Engine::Impl::load_checked(const std::function<unsigned(const mem::Lo
     }
     // STRIX_GLM_SMOKE_HEAD=1 (test only): the head on a truncated stack, allowed only for a synthetic model
     // (tools/glm/make_synth_model.py writes "synthetic": true into the index metadata); refused for any other model.
-    if (const char* e = std::getenv("STRIX_GLM_SMOKE_HEAD"); e != nullptr && std::string(e) == "1" && opt.layers != kLayers) {
+    if (const char* e = ::strix::levers::raw("STRIX_GLM_SMOKE_HEAD"); e != nullptr && std::string(e) == "1" && opt.layers != kLayers) {
         std::ifstream f(opt.model_dir + "/model.safetensors.index.json");
         const std::string idx((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
         if (idx.find("\"synthetic\": true") == std::string::npos)
@@ -1298,7 +1299,7 @@ LoadReport Engine::Impl::load_checked(const std::function<unsigned(const mem::Lo
     const std::uint64_t phys = plan.physical(amodel);
     mem::Snapshot s0 = probe.read();
     std::fprintf(stderr, "mem: rank %u %s\nmem: node %s\n", opt.rank, plan.summary(amodel).c_str(), mem::describe(s0).c_str());
-    if (const char* e = std::getenv("STRIX_GLM_MEM_ADMIT"); e != nullptr && std::string(e) == "0") {
+    if (const char* e = ::strix::levers::raw("STRIX_GLM_MEM_ADMIT"); e != nullptr && std::string(e) == "0") {
         std::fprintf(stderr, "mem: WARNING admission check disabled (STRIX_GLM_MEM_ADMIT=0); the watchdog stays on\n");
     } else {
         // A node that is short may still be getting memory back from a process that is exiting (the previous run):
@@ -1316,7 +1317,7 @@ LoadReport Engine::Impl::load_checked(const std::function<unsigned(const mem::Lo
                    terms,
                    s0, margins);
     }
-    if (const char* e = std::getenv("STRIX_GLM_MEM_PLAN_ONLY"); e != nullptr && std::string(e) == "1") {  // --mem-plan
+    if (const char* e = ::strix::levers::raw("STRIX_GLM_MEM_PLAN_ONLY"); e != nullptr && std::string(e) == "1") {  // --mem-plan
         monitor->phase("plan-only");
         LoadReport rep;
         rep.seconds = std::chrono::duration<double>(Clock::now() - t0).count();
@@ -1402,7 +1403,7 @@ void Engine::Impl::check_step(const std::string& name, std::size_t i, Clock::tim
         throw mem::BudgetError("memory budget: STOPPED at " + name + ": device memory used grew " + std::to_string(measured >> 20) +
                                " MiB but the plan predicts " + std::to_string(pred >> 20) + " MiB (" + amodel.str() +
                                "): the allocation model is wrong; nothing more is allocated. node: " + mem::describe(s));
-    if (std::getenv("STRIX_GLM_MEM_ADMIT") == nullptr || std::string(std::getenv("STRIX_GLM_MEM_ADMIT")) != "0")
+    if (::strix::levers::raw("STRIX_GLM_MEM_ADMIT") == nullptr || std::string(::strix::levers::raw("STRIX_GLM_MEM_ADMIT")) != "0")
         mem::admit("rest of the load after " + name, {{"device plan still to allocate", total > pred ? total - pred : 0, 0},
                                                       {"first-forward reserve", fwd_reserve(), 0},
                                                       {"pageable whole-tensor reads", 0, plan.whole_max}},
@@ -1593,7 +1594,7 @@ void Engine::Impl::layers_forward_pipeline(std::span<const Row> rows, unsigned n
     const bool hc_fuse = glm::pf::hc_expand_norm_enabled();
     const bool mixnorm = glm::pf::hc_mix_norm_enabled();
     CommExchange* async_xch = nullptr;
-    if (const char* v = std::getenv("STRIX_DIST_ASYNC_START"); v && std::string(v) == "1")
+    if (const char* v = ::strix::levers::raw("STRIX_DIST_ASYNC_START"); v && std::string(v) == "1")
         async_xch = dynamic_cast<CommExchange*>(xch.get());
     // Every Comm rank votes (the async start is part of the vote: only its half regions use the staging views).
     if (auto* cx = dynamic_cast<CommExchange*>(xch.get())) cx->agree_staged(stream, async_xch != nullptr);

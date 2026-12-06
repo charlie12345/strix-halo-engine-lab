@@ -3,6 +3,7 @@
 #include "strix/hip_check.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -22,7 +23,7 @@ namespace strix::ds41 {
 
 int trellis_oa_group_mode() {
     // default 1 (=0 off): same bits as the per-group calls; with a grouped library GEMV it is one dispatch per layer
-    const char* e = std::getenv("STRIX_DS41_TRELLIS_OA_GROUP");
+    const char* e = ::strix::levers::raw("STRIX_DS41_TRELLIS_OA_GROUP");
     if (e == nullptr || *e == 0) return 1;
     if (std::strcmp(e, "0") == 0) return 0;
     if (std::strcmp(e, "1") == 0) return 1;
@@ -264,7 +265,7 @@ TrellisGroupRunner::TrellisGroupRunner(const std::vector<const TrellisSite*>& si
         for (auto& e : m.events) check(hipEventCreateWithFlags(&e, hipEventDisableTiming), "event");
     }
 #if defined(STRIX_TRELLIS_HAS_GROUPED_GEMV)
-    if (const char* e = std::getenv("STRIX_DS41_TRELLIS_OA_GROUP_LIB"); e != nullptr && std::strcmp(e, "0") == 0) {
+    if (const char* e = ::strix::levers::raw("STRIX_DS41_TRELLIS_OA_GROUP_LIB"); e != nullptr && std::strcmp(e, "0") == 0) {
         m.why_not_grouped = "STRIX_DS41_TRELLIS_OA_GROUP_LIB=0";
     } else {
         // feature check: the query must accept the shape at R = 1..8, then the grouped rows must equal the staged rows

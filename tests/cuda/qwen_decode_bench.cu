@@ -6,6 +6,7 @@
 #include "strix/cuda/qwen_prefill.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/residency/residency_cli.hpp"
+#include "strix/levers.hpp"
 
 #include <cuda_profiler_api.h>
 
@@ -55,9 +56,9 @@ static int bench_main(int argc, char** argv) {
     if (prefill_only && greedy_only) { std::fprintf(stderr, "--prefill-only and --greedy-only are exclusive\n"); return 1; }
     qp::Config c;
     c.moe_real_rows = strix::lever::select(qp::moe_real_rows_lever, {}).on;  // STRIX_QRTX_MOE_REAL_ROWS (process arms)
-    c.model_gguf = std::getenv("STRIX_QWEN_GGUF") ? std::getenv("STRIX_QWEN_GGUF") : "Qwen3.8-Flash-Next-UD-Q4_K_XL-merged.gguf";
-    if (const char* s = std::getenv("STRIX_QWEN_MTP")) c.mtp_sidecar_gguf = s;
-    if (const char* v = std::getenv("STRIX_QWEN_DRAFT_VOCAB")) c.draft_vocab = v;
+    c.model_gguf = ::strix::levers::raw("STRIX_QWEN_GGUF") ? ::strix::levers::raw("STRIX_QWEN_GGUF") : "Qwen3.8-Flash-Next-UD-Q4_K_XL-merged.gguf";
+    if (const char* s = ::strix::levers::raw("STRIX_QWEN_MTP")) c.mtp_sidecar_gguf = s;
+    if (const char* v = ::strix::levers::raw("STRIX_QWEN_DRAFT_VOCAB")) c.draft_vocab = v;
     if (const char* v = strix::envcfg::text("STRIX_QWEN_EXPERT_TRACE")) c.expert_trace = v;  // EXTR01 router trace
     c.tables_dir = argv[1];
     c.rope_table = argv[2];
@@ -94,7 +95,7 @@ static int bench_main(int argc, char** argv) {
     // STRIX_QWEN_PROFILE_T="8,16": the profiler range covers only those windows' loops (one range each; nsys
     // --capture-range=cudaProfilerApi --capture-range-end=repeat); unset: everything after the prefill
     std::vector<std::uint32_t> prof_t;
-    if (const char* v = std::getenv("STRIX_QWEN_PROFILE_T")) {
+    if (const char* v = ::strix::levers::raw("STRIX_QWEN_PROFILE_T")) {
         std::stringstream ss(v);
         for (std::string x; std::getline(ss, x, ',');) if (!x.empty()) prof_t.push_back(static_cast<std::uint32_t>(std::atoi(x.c_str())));
     }
@@ -165,7 +166,7 @@ static int bench_main(int argc, char** argv) {
         std::printf("window T=%u: median %.2f ms\n", t, med(w));
     }
     if (p.has_mtp()) {
-        const float min_p = std::getenv("STRIX_QWEN_MIN_P") ? static_cast<float>(std::atof(std::getenv("STRIX_QWEN_MIN_P"))) : 0.7F;
+        const float min_p = ::strix::levers::raw("STRIX_QWEN_MIN_P") ? static_cast<float>(std::atof(::strix::levers::raw("STRIX_QWEN_MIN_P"))) : 0.7F;
         std::vector<std::uint32_t> pre(seq.begin(), seq.begin() + static_cast<std::ptrdiff_t>(n));
         p.run(pre, n - 1, drop);
         std::uint32_t pending = seq[n - 1], produced = 0, windows = 0;

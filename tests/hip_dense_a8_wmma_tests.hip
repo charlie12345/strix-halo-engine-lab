@@ -4,6 +4,7 @@
 #include "../src/hip_q8_rows_sites.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -835,7 +836,7 @@ void schedule_shape(const Shape& shape, hipStream_t stream, unsigned flavor) {
         if constexpr (Tune == 0U) baseline = tuned;
         else require(tuned == baseline, "dense FP16 schedule changed bytes");
         // STRIX_INTPREFILL_SCHED_BENCH=1: kernel time of this tile and tune (median of 30, warm L2/MALL).
-        if (std::getenv("STRIX_INTPREFILL_SCHED_BENCH") && flavor == 0U) {
+        if (::strix::levers::raw("STRIX_INTPREFILL_SCHED_BENCH") && flavor == 0U) {
             const float us = median_us([&] {
                 STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, dim3(Rows / BM * ((shape.outputs + BN-1U) / BN)), dim3(256), 0, stream, s16, halves.as<_Float16>());
             }, stream);
@@ -1250,7 +1251,7 @@ void group_bench(const std::string& spec, hipStream_t stream) {
 int main() try {
     hipStream_t stream = nullptr;
     check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "create stream");
-    if (const char* groups = std::getenv("STRIX_Q8_ROWS_GROUP_BENCH")) {
+    if (const char* groups = ::strix::levers::raw("STRIX_Q8_ROWS_GROUP_BENCH")) {
         group_bench(groups, stream);
         check(hipStreamDestroy(stream), "destroy stream");
         return 0;
@@ -1267,8 +1268,8 @@ int main() try {
         }
         std::cout << "small quantized WMMA == dot4 == serial reference; canaries intact: 84 cases\n";
     }
-    if (std::getenv("STRIX_DENSE_F16_ROWS_BENCH")) { rows_bench(stream); return 0; }
-    if (std::getenv("STRIX_INTPREFILL_GATES")) {
+    if (::strix::levers::raw("STRIX_DENSE_F16_ROWS_BENCH")) { rows_bench(stream); return 0; }
+    if (::strix::levers::raw("STRIX_INTPREFILL_GATES")) {
         for (const auto& shape : shapes) {
             const auto run = [&]<class In>() {
                 schedule_shape<In,32U>(shape,stream,0U);
@@ -1283,7 +1284,7 @@ int main() try {
         check(hipStreamDestroy(stream), "destroy schedule stream");
         return 0;
     }
-    if (!std::getenv("STRIX_DENSE_A8_BENCH_ONLY")) {
+    if (!::strix::levers::raw("STRIX_DENSE_A8_BENCH_ONLY")) {
         std::uint32_t engine_cases = 0;
         for (const auto& shape : shapes) {
             for (unsigned flavor = 0; flavor < 3U; ++flavor) engine_case(stream, shape, flavor, shape.outputs, engine_cases);
@@ -1294,7 +1295,7 @@ int main() try {
         }
         std::cout << "dense A8 engine forms (rows 1..8, 16, 32, 64, 128, 256) == serial reference: " << engine_cases << " cases\n";
     }
-    if (!std::getenv("STRIX_DENSE_A8_BENCH_ONLY") && !std::getenv("STRIX_DENSE_A8_ENGINE_ONLY")) {
+    if (!::strix::levers::raw("STRIX_DENSE_A8_BENCH_ONLY") && !::strix::levers::raw("STRIX_DENSE_A8_ENGINE_ONLY")) {
         std::uint32_t cases = 0;
         for (const auto& shape : shapes) {
             for (const std::uint32_t rows : {64U, 128U, 256U})
@@ -1308,11 +1309,11 @@ int main() try {
         }
         std::cout << "dense A8: quantizer == reference, WMMA == dot4 == serial reference bitwise: " << cases << " cases\n";
     }
-    if (std::getenv("STRIX_DENSE_F16")) f16_bench(stream, std::getenv("STRIX_DENSE_F16")[0] == '2');
-    if (std::getenv("STRIX_DENSE_A8_PROMPT_BENCH")) prompt_bench(stream);
-    if (std::getenv("STRIX_DENSE_A8_EXACT_BENCH")) exact_bench(stream);
-    if (std::getenv("STRIX_DENSE_A8_BENCH")) engine_bench(stream);
-    if (std::getenv("STRIX_DENSE_A8_BENCH") && !std::getenv("STRIX_DENSE_A8_ENGINE_ONLY")) bench(stream);
+    if (::strix::levers::raw("STRIX_DENSE_F16")) f16_bench(stream, ::strix::levers::raw("STRIX_DENSE_F16")[0] == '2');
+    if (::strix::levers::raw("STRIX_DENSE_A8_PROMPT_BENCH")) prompt_bench(stream);
+    if (::strix::levers::raw("STRIX_DENSE_A8_EXACT_BENCH")) exact_bench(stream);
+    if (::strix::levers::raw("STRIX_DENSE_A8_BENCH")) engine_bench(stream);
+    if (::strix::levers::raw("STRIX_DENSE_A8_BENCH") && !::strix::levers::raw("STRIX_DENSE_A8_ENGINE_ONLY")) bench(stream);
     check(hipStreamDestroy(stream), "destroy stream");
     return 0;
 } catch (const std::exception& error) {

@@ -92,7 +92,7 @@ inline void ple_batch_launch(const PleRowsSite<64>& site, q8_rows::LaneWeights w
 }
 
 inline bool ple_tile_requested() {
-    static const bool on = ple_tile::requested(std::getenv("STRIX_QPF2K_PLE_TILE"));
+    static const bool on = ple_tile::requested(::strix::levers::raw("STRIX_QPF2K_PLE_TILE"));
     return on;
 }
 

@@ -16,6 +16,7 @@
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -1105,7 +1106,7 @@ int main() try {
         greedy_rows_case(rows, 300U);
     }
     greedy_rows_case(8U, 1U);
-    if (const auto* bench = std::getenv("STRIX_LM_HEAD_ROWS_BENCH"); bench && *bench == '1') bench_rows();
+    if (const auto* bench = ::strix::levers::raw("STRIX_LM_HEAD_ROWS_BENCH"); bench && *bench == '1') bench_rows();
     if (failures == 0) {
         std::cout
             << "HIP LM-head launcher tests passed\n";

@@ -13,16 +13,16 @@ inline HipMtpTargetHiddenTicket run_pair_tiled_mtp_prompt(std::span<const std::u
        !resources.model_weights || !tiled.block_owner ||
        tiled.block_owner->output_policy()==KnownWindowOutputPolicy::state_only)
         throw std::invalid_argument("pair handoff MTP requires fresh tiled prefill without prefix/session restore");
-    const char* tiled_start=std::getenv("STRIX_MTP_TILED_START");
+    const char* tiled_start=::strix::levers::raw("STRIX_MTP_TILED_START");
     if(tiled_start && tiled_start[0]=='0') throw std::invalid_argument("pair handoff MTP requires tiled start");
-    const unsigned rank=std::getenv("STRIX_QWEN_PF_PIPE_RANK")[0]=='0'?0U:1U;
+    const unsigned rank=::strix::levers::raw("STRIX_QWEN_PF_PIPE_RANK")[0]=='0'?0U:1U;
     // A half-layer cut leaves the attention state of the cut layer with stage A.
     const auto state_begin=cut.state_begin();
     // Respect the ordinary MTP owner's tail ladder, rather than inventing a
     // partial-T numerical route for rows that single-node MTP runs serially.
     auto route_plan=tiled.numerical_plan;
     route_plan.rows=tiled.rows;
-    route_plan.schedule=qwen_bridge_plan_schedule(std::getenv("STRIX_QPF2K_SCHED"));
+    route_plan.schedule=qwen_bridge_plan_schedule(::strix::levers::raw("STRIX_QPF2K_SCHED"));
     route_plan.suppressed=qpf2k::suppressed(qpf2k::Item::sched,tiled.blocks->gsq_model());
     route_plan.tiled_start=true;
     route_plan.ladder=tiled.ladder_tail_rows;
@@ -88,7 +88,7 @@ inline HipMtpTargetHiddenTicket run_pair_tiled_mtp_prompt(std::span<const std::u
 #endif
         }
     };
-    const char* previous_range=std::getenv("STRIX_QWEN_PF_LAYER_RANGE");
+    const char* previous_range=::strix::levers::raw("STRIX_QWEN_PF_LAYER_RANGE");
     RestoreRange restore{previous_range?previous_range:"",previous_range!=nullptr};
 #ifdef _WIN32
     if(_putenv_s("STRIX_QWEN_PF_LAYER_RANGE",range.c_str())!=0)

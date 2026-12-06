@@ -2,6 +2,7 @@
 
 #include "strix/cuda/qwen_exp_shape.hpp"
 #include "strix/moe_route_bf16.hpp"
+#include "strix/levers.hpp"
 
 #include <cstdint>
 #include <atomic>
@@ -34,9 +35,9 @@ inline Policy resolve(std::optional<bool> option, const char* request,
     return {true, true, "explicit-unqualified-cuda-a8-storage"};
 }
 inline Policy environment(std::optional<bool> option = {}) {
-    return resolve(option, std::getenv("STRIX_QPF2K_MOE_ROUTE_BF16"),
-                   std::getenv("STRIX_BASELINE"), std::getenv("STRIX_QPF2K_DEFAULTS"),
-                   std::getenv("STRIX_PREFILL_EXACT_FP16"));
+    return resolve(option, ::strix::levers::raw("STRIX_QPF2K_MOE_ROUTE_BF16"),
+                   ::strix::levers::raw("STRIX_BASELINE"), ::strix::levers::raw("STRIX_QPF2K_DEFAULTS"),
+                   ::strix::levers::raw("STRIX_PREFILL_EXACT_FP16"));
 }
 
 inline constexpr std::uint64_t hash_part(std::uint64_t h, std::string_view text) {

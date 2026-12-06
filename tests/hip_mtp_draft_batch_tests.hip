@@ -20,6 +20,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "strix/levers.hpp"
 namespace {
 void require(bool x,const std::string& m){if(!x)throw std::runtime_error(m);}
 void check(hipError_t e){if(e!=hipSuccess)throw std::runtime_error(hipGetErrorString(e));}
@@ -304,7 +305,7 @@ void prime_fusion_cases(){
             }
         }
     }
-    const char* mode=std::getenv("STRIX_MTP_PRIME_PROJ_ROWS");
+    const char* mode=::strix::levers::raw("STRIX_MTP_PRIME_PROJ_ROWS");
     ok(std::string("prime-rows input fusion == one-token draft fusion per row (both roundings, 2..64 rows, permuted, rows/wave ")+
         (mode && std::string(mode)=="1"?"1":"4")+")",all);
 }

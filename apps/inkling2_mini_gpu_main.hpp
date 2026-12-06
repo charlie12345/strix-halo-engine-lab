@@ -210,7 +210,7 @@ public:
         const auto levers = configure_mini_decoder(decoder_, moe_w4a4, combine_image, prepared_round_fold,
                                                    attn_projected_bias, screened_head, verify_rows, route_prune,
                                                    dense_a4w4, fp8_attention, block_scaled_moe_decode,
-                                                   false, route_ksplit);
+                                                   block_scaled_moe_decode && mini_fused_expert_gemm(tier), route_ksplit);
         std::cerr << "Inkling dense_a4w4 " << (levers.dense_a4w4 ? dense_a4w4 : 0U) << '\n';
         if (route_prune) std::cerr << "Inkling route_prune " << kMiniRoutePrune << '\n';
         require_mini_calibrated_cli_slot(lowbit, decoder_.slot_bytes());
@@ -635,7 +635,7 @@ inline void run_gate(const char* checkpoint, Options& options, std::span<const s
         options.kv_paged, host_tail, options.generation.packed_decode,
         mini_block_scaled_moe_decode(options.tier, kMiniBuildBackend), step_grouped,
         decoder.cohort_programs().enabled && decoder.step_program_backend().programs().cohort_step_graphs(),
-        false, options.dflash != nullptr};
+        false, options.dflash != nullptr, mini_fused_expert_gemm_identity(options.tier.profile)};
     if (options.decode_step.enabled) options.decode_step.report(std::cerr, step_members, "gate");
 #endif
     if (calibration) {

@@ -44,14 +44,19 @@ struct SmallMArgs {
     const float* input{};                  // rows x hidden FP32 token rows
     std::uint8_t* token_image{};           // NVFP4: rows x hidden one-term image (Workspace::nvfp4)
     moe_core::grouped_w4a4::ScaleRule rule{moe_core::grouped_w4a4::ScaleRule::nearest};
-    // NVFP4 gate-up epilogue (softcapped SwiGLU, BF16 activation rows in the arena): both caps finite and positive.
+    // Gate-up epilogue (softcapped SwiGLU; NVFP4: BF16 activation rows in the arena, MXFP8 with a 64-output tile: the down
+    // projection's quantized image): both caps finite and positive.
     float gate_cap{}, up_cap{};
 };
 // small_m_gate: the tile plan, one prologue launch (sorted-row map, token quantization, NVFP4 gate-up and down descriptors
 // or the MXFP8 expert table), then the gate-up projection; small_m_down reads the prologue's descriptors, so it follows
 // small_m_gate of the same arguments on the same stream.
-// Sets *fused when the gate-up stored the BF16 activation rows (no activation launch needed).
+// Sets *fused when the gate-up stored the activation (NVFP4: BF16 rows; MXFP8: the quantized image, and small_m_down then
+// skips its quantizer; STRIX_CUDA_MOE_MXFP8_GATE_QUANTIZE=0 keeps the separate launches): no activation launch needed.
 cudaError_t small_m_gate(const SmallMArgs& args, bool* fused, cudaStream_t stream);
 cudaError_t small_m_down(const SmallMArgs& args, cudaStream_t stream);
+// Plan and prologue, followed by two projections with quantizing and weighted-combine epilogues.
+// The workspace must include expert_small_m::layout(..., true)'s arrival counters.
+cudaError_t small_m_fused(const SmallMArgs& args, float* output, cudaStream_t stream);
 
 }  // namespace strix::cuda::core::grouped_w4a4

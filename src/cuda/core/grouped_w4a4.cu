@@ -324,13 +324,23 @@ struct SmallMPrologue {
     unsigned expert_blocks{};
     mx8::QuantizeArgs<float> mx{};
     unsigned mx_x{};
+    unsigned* arrivals{};
+    unsigned arrival_count{}, arrival_blocks{};
 };
 constexpr unsigned kPrologueThreads = 256U;
 
-template <bool Mx, bool Mse>
+template <bool Mx, bool Mse, bool Fused>
 __global__ void __launch_bounds__(kPrologueThreads) small_m_prologue(const SmallMPrologue a, bool overlap) {
     step::enter_if(overlap);
     unsigned b = blockIdx.x;
+    if constexpr (Fused) {
+        if (b < a.arrival_blocks) {
+            const unsigned i = b * kPrologueThreads + threadIdx.x;
+            if (i < a.arrival_count) a.arrivals[i] = 0U;
+            return;
+        }
+        b -= a.arrival_blocks;
+    }
     if (b < a.map_blocks) return small_m_map(a.map, b * kPrologueThreads + threadIdx.x);
     b -= a.map_blocks;
     if constexpr (Mx) {
@@ -371,9 +381,10 @@ struct SmallMView {
     std::uint16_t* bf16;
     std::uint8_t* image;
     std::uint8_t* token_image;
+    unsigned* arrivals;
 };
-SmallMView view(const SmallMArgs& a) {
-    const auto l = small::layout(a.rows, a.top_k, a.experts, a.hidden, a.intermediate);
+SmallMView view(const SmallMArgs& a, bool fused = false) {
+    const auto l = small::layout(a.rows, a.top_k, a.experts, a.hidden, a.intermediate, fused);
     auto* b = a.arena;
     return {l, reinterpret_cast<unsigned*>(b + l.plan_words), reinterpret_cast<unsigned*>(b + l.sorted),
             reinterpret_cast<unsigned*>(b + l.token_of), reinterpret_cast<std::uint32_t*>(b + l.combine_rows),
@@ -382,7 +393,7 @@ SmallMView view(const SmallMArgs& a) {
             reinterpret_cast<mx8::Expert*>(b + l.mx_experts),
             reinterpret_cast<mx8::Expert*>(b + l.mx_experts + small::kMxExpertBytes * a.experts),
             reinterpret_cast<float*>(b + l.fp32), reinterpret_cast<std::uint16_t*>(b + l.bf16), b + l.image,
-            b + l.token_image};
+            b + l.token_image, fused ? reinterpret_cast<unsigned*>(b + l.arrivals) : nullptr};
 }
 bool admitted(const SmallMArgs& a) {
     return a.ids && a.csr_combine_rows && a.csr_weights && a.matrices && a.arena && a.input && a.rows != 0U &&
@@ -394,13 +405,21 @@ bool admitted(const SmallMArgs& a) {
 std::uint8_t* mx_scales(std::uint8_t* image, std::size_t rows, unsigned width) {
     return image + small::align256(rows * width);
 }
-}  // namespace
 
-cudaError_t small_m_gate(const SmallMArgs& a, bool* fused, cudaStream_t stream) {
-    if (!admitted(a) || !fused) return cudaErrorInvalidValue;
-    if (const auto e = arch::native_nvfp4_status(); e != cudaSuccess) return e;
-    *fused = false;
-    const auto v = view(a);
+// The split MXFP8 gate-up stores the down projection's activation image itself (SwiGLU, then the per-32 UE8M0 quantizer from
+// registers) when its tile owns whole MX blocks (64 outputs: grouped_mxfp8_layout.hpp gate_quantize_tile) and the
+// configuration's activation is the softcapped SwiGLU. small_m_gate and small_m_down share this rule: the gate stores the
+// image, the down skips quantize_rows. Same codes and scales as the activation launch + quantize_rows, in the same sorted-row
+// image. STRIX_CUDA_MOE_MXFP8_GATE_QUANTIZE=0 keeps the separate activation and quantizer launches (A/B in one binary).
+bool mx_gate_quantizes(const SmallMArgs& a, unsigned plan_tile) {
+    static const bool enabled = ::strix::env_flag_default_on("STRIX_CUDA_MOE_MXFP8_GATE_QUANTIZE");
+    return enabled && a.mxfp8 && mx8::gate_quantize_tile(mx8::select_small_m_tile(plan_tile, a.hidden)) &&
+           a.intermediate % mx8::kBlock == 0U &&
+           ::strix::moe_core::expert_activation::fits_form(::strix::moe_core::expert_activation::Form::softcapped_swiglu,
+                                                           a.gate_cap, a.up_cap);
+}
+
+cudaError_t prepare_small_m(const SmallMArgs& a, const SmallMView& v, unsigned arrival_count, cudaStream_t stream) {
     const auto& p = v.l.plan;
     const unsigned padded = p.rows, max_ctas = p.max_ctas, tile = p.tile;
     const unsigned gate_width = 2U * a.intermediate;
@@ -413,7 +432,10 @@ cudaError_t small_m_gate(const SmallMArgs& a, bool* fused, cudaStream_t stream) 
     pro.map = SmallMMap{a.ids, a.top_k, a.experts, padded, v.sorted, a.csr_combine_rows, a.csr_weights, v.token_of,
                         v.combine, v.weights, a.failure};
     pro.map_blocks = sm120::cdiv(padded, kPrologueThreads);
-    unsigned blocks = pro.map_blocks;
+    pro.arrivals = v.arrivals;
+    pro.arrival_count = arrival_count;
+    pro.arrival_blocks = sm120::cdiv(arrival_count, kPrologueThreads);
+    unsigned blocks = pro.map_blocks + pro.arrival_blocks;
     if (a.mxfp8) {
         if (a.hidden % mx8::kBlock != 0U) return cudaErrorInvalidValue;
         pro.matrices = a.matrices;
@@ -436,19 +458,45 @@ cudaError_t small_m_gate(const SmallMArgs& a, bool* fused, cudaStream_t stream) 
         pro.descriptor_blocks = sm120::cdiv(max_ctas, kPrologueThreads);
         blocks += pro.nv_blocks + 2U * pro.descriptor_blocks;
     }
-    const auto prologue = a.mxfp8 ? small_m_prologue<true, false>
-                                  : (a.rule == contract::ScaleRule::mse ? small_m_prologue<false, true>
-                                                                        : small_m_prologue<false, false>);
-    status = step::launch_step(prologue, blocks, kPrologueThreads, 0, stream, pro);
-    if (status != cudaSuccess) return status;
+    const auto submit = [&]<bool Fused>() {
+        const auto kernel = a.mxfp8 ? small_m_prologue<true, false, Fused>
+                                    : (a.rule == contract::ScaleRule::mse ? small_m_prologue<false, true, Fused>
+                                                                          : small_m_prologue<false, false, Fused>);
+        return step::launch_step(kernel, blocks, kPrologueThreads, 0, stream, pro);
+    };
+    return arrival_count != 0U ? submit.template operator()<true>() : submit.template operator()<false>();
+}
+}  // namespace
+
+cudaError_t small_m_gate(const SmallMArgs& a, bool* fused, cudaStream_t stream) {
+    if (!admitted(a) || !fused) return cudaErrorInvalidValue;
+    if (const auto e = arch::native_nvfp4_status(); e != cudaSuccess) return e;
+    *fused = false;
+    const auto v = view(a);
+    const auto& p = v.l.plan;
+    const unsigned max_ctas = p.max_ctas, tile = p.tile;
+    const unsigned gate_width = 2U * a.intermediate;
+    if (const auto e = prepare_small_m(a, v, 0U, stream); e != cudaSuccess) return e;
     if (a.mxfp8) {
         const mx8::Args gate{v.plan, v.mx_gate, v.token_image, mx_scales(v.token_image, a.rows, a.hidden), v.token_of,
                              nullptr, v.fp32, gate_width, a.hidden, gate_width};
+        if (mx_gate_quantizes(a, tile)) {
+            // Rows of the image = sorted rows (padded plan rows), as quantize_rows over the BF16 activation rows writes them.
+            const mx8::FusedGateArgs quantized{gate, {v.image, mx_scales(v.image, p.rows, a.intermediate), a.failure,
+                                                      a.gate_cap, a.up_cap}};
+            *fused = true;
+            return with_policy(sm120::select_small_m_tile(tile, a.hidden), [&]<class P>() {
+                if constexpr (P::kBN == mx8::kGateQuantizeOutputs)
+                    return mx8::launch_small_m<P>(quantized, max_ctas, tile, stream);
+                else return cudaErrorInvalidValue;
+            });
+        }
         return with_policy(sm120::select_small_m_tile(tile, a.hidden), [&]<class P>() {
             return mx8::launch_small_m<P>(gate, max_ctas, tile, stream);
         });
     }
-    contract::Args args{{v.gate_tiles, max_ctas, a.hidden, gate_width, v.tile_count, a.failure, tile}, row_base, pro.nv.output};
+    contract::Args args{{v.gate_tiles, max_ctas, a.hidden, gate_width, v.tile_count, a.failure, tile},
+                         v.bf16, contract::make_image(a.token_image, a.rows, a.hidden)};
     args.row_index = v.token_of;
     args.adaptive_decode_rows = true;
     const auto selected = sm120::select_small_m_tile(tile, a.hidden);
@@ -475,10 +523,14 @@ cudaError_t small_m_down(const SmallMArgs& a, cudaStream_t stream) {
     const unsigned padded = p.rows, max_ctas = p.max_ctas, tile = p.tile;
     const auto selected = sm120::select_small_m_tile(tile, a.intermediate);
     if (a.mxfp8) {
-        auto status = mx8::quantize(mx8::QuantizeArgs<std::uint16_t>{v.bf16, a.intermediate, nullptr, padded, a.intermediate,
-                                                                     v.image, mx_scales(v.image, padded, a.intermediate)},
-                                    stream);
-        if (status != cudaSuccess) return status;
+        // The gate-up already stored the image (mx_gate_quantizes): no quantizer launch.
+        if (!mx_gate_quantizes(a, tile)) {
+            const auto status = mx8::quantize(
+                mx8::QuantizeArgs<std::uint16_t>{v.bf16, a.intermediate, nullptr, padded, a.intermediate, v.image,
+                                                 mx_scales(v.image, padded, a.intermediate)},
+                stream);
+            if (status != cudaSuccess) return status;
+        }
         const mx8::Args down{v.plan, v.mx_down, v.image, mx_scales(v.image, padded, a.intermediate), nullptr, nullptr,
                              v.fp32, a.hidden, a.intermediate, a.hidden};
         return with_policy(selected, [&]<class P>() { return mx8::launch_small_m<P>(down, max_ctas, tile, stream); });
@@ -491,6 +543,59 @@ cudaError_t small_m_down(const SmallMArgs& a, cudaStream_t stream) {
     contract::Args args{{v.down_tiles, max_ctas, a.intermediate, a.hidden, v.tile_count + 1, a.failure, tile}, v.bf16, image};
     args.adaptive_decode_rows = true;
     return with_policy(selected, [&]<class P>() { return sm120::launch_small_m<P>(args, max_ctas, tile, stream); });
+}
+
+cudaError_t small_m_fused(const SmallMArgs& a, float* output, cudaStream_t stream) {
+    const float row_scale = (a.gate_cap * a.up_cap) / contract::kRowScaleDiv;
+    if (!admitted(a) || !output || a.hidden == 0U || a.intermediate == 0U ||
+        !::strix::moe_core::expert_activation::fits_form(::strix::moe_core::expert_activation::Form::softcapped_swiglu,
+                                                        a.gate_cap, a.up_cap) ||
+        (!a.mxfp8 && (a.rule != contract::ScaleRule::nearest || !std::isfinite(row_scale) || row_scale <= 0.0F)))
+        return cudaErrorInvalidValue;
+    if (const auto e = arch::native_nvfp4_status(); e != cudaSuccess) return e;
+    const auto v = view(a, true);
+    const auto& p = v.l.plan;
+    const unsigned tile = p.tile, max_ctas = p.max_ctas, gate_width = 2U * a.intermediate;
+    // Gate and up must share a 64-output tile even when K normally picks the narrow 32-output policy.
+    const auto gate_policy = sm120::select_small_m_tile(tile, sm120::kSmallMNarrowK + 1U);
+    const auto down_policy = sm120::select_small_m_tile(tile, a.intermediate);
+    const unsigned arrivals = a.rows * (a.hidden / down_policy.outputs);
+    if (const auto e = prepare_small_m(a, v, arrivals, stream); e != cudaSuccess) return e;
+    const expert_fused::DownTail combine{{v.fp32, a.hidden, v.combine, v.weights, a.rows, a.top_k, a.hidden,
+                                          output, a.hidden, a.failure}, v.token_of, v.arrivals};
+    if (a.mxfp8) {
+        auto* const scales = mx_scales(v.image, p.rows, a.intermediate);
+        const mx8::FusedGateArgs gate{{v.plan, v.mx_gate, v.token_image,
+                                     mx_scales(v.token_image, a.rows, a.hidden), v.token_of,
+                                     nullptr, nullptr, gate_width, a.hidden, gate_width},
+                                    {v.image, scales, a.failure, a.gate_cap, a.up_cap}};
+        const auto status = with_policy(gate_policy, [&]<class P>() {
+            if constexpr (P::kBN == 64U) return mx8::launch_small_m<P>(gate, max_ctas, tile, stream);
+            else return cudaErrorInvalidValue;
+        });
+        if (status != cudaSuccess) return status;
+        const mx8::FusedDownArgs down{{v.plan, v.mx_down, v.image, scales, nullptr, nullptr,
+                                      v.fp32, a.hidden, a.intermediate, a.hidden}, combine};
+        return with_policy(down_policy, [&]<class P>() { return mx8::launch_small_m<P>(down, max_ctas, tile, stream); });
+    }
+
+    const auto token_image = contract::make_image(a.token_image, a.rows, a.hidden);
+    const auto down_image = contract::make_image(v.image, p.rows, a.intermediate);
+    sm120::FusedGateArgs gate{{{v.gate_tiles, max_ctas, a.hidden, gate_width, v.tile_count, a.failure, tile},
+                               v.bf16, token_image}, {down_image, row_scale}};
+    gate.row_index = v.token_of;
+    gate.adaptive_decode_rows = true;
+    gate.tiles.gate_cap = a.gate_cap;
+    gate.tiles.up_cap = a.up_cap;
+    const auto status = with_policy(gate_policy, [&]<class P>() {
+        if constexpr (P::kBN == 64U) return sm120::launch_small_m<P, false, true>(gate, max_ctas, tile, stream);
+        else return cudaErrorInvalidValue;
+    });
+    if (status != cudaSuccess) return status;
+    sm120::FusedDownArgs down{{{v.down_tiles, max_ctas, a.intermediate, a.hidden, v.tile_count + 1, a.failure, tile},
+                               v.bf16, down_image}, combine};
+    down.adaptive_decode_rows = true;
+    return with_policy(down_policy, [&]<class P>() { return sm120::launch_small_m<P>(down, max_ctas, tile, stream); });
 }
 
 }  // namespace strix::cuda::core::grouped_w4a4

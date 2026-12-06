@@ -533,8 +533,10 @@ public:
     // Arena of the shared small-M decode / verify path (moe_core/expert_small_m.hpp), sized for this decoder's launch rows.
     void reserve_small_m_arena() {
         if (small_m_arena_ || !moe_decode_image_) return;
+        namespace gemm = moe_core::expert_gemm;
+        const bool fused = expert_gemm_turbo_ && gemm::override_from_env() == gemm::Override::fused;
         const auto bytes = moe_core::expert_small_m::bytes(max_rows_, kExpertsPerToken, kExperts, MiniMoeConfig::hidden,
-                                                           MiniMoeConfig::intermediate);
+                                                           MiniMoeConfig::intermediate, fused);
         if (bytes == 0U) return;
         small_m_arena_ = std::make_unique<mini_gpu::Buffer<std::uint8_t>>(bytes);
         programs_.reset_step_graph();
@@ -775,8 +777,7 @@ public:
         return receipt;
     }
 
-    // The profile tier of the shared expert GEMM table: true only for the TURBO column default of the block-scaled decode
-    // image (provisional). Set before enable_block_scaled_moe_decode / set_moe_w4a4; FAST and explicit settings keep false.
+    // The profile tier of the shared expert GEMM table. Bind before enabling the block-scaled image.
     void set_expert_gemm_turbo(bool turbo) noexcept { expert_gemm_turbo_ = turbo; }
 
     void enable_block_scaled_moe_decode() {
@@ -799,8 +800,11 @@ public:
         small_m_ready_ = binding.small_m_ready;
         if (w4a4_decode_rows_selected(false) || w4a4_decode_rows_selected(true)) reserve_small_m_arena();
         programs_.reset_step_graph();
+        namespace gemm = moe_core::expert_gemm;
+        const auto identity = expert_gemm_turbo_ && gemm::override_from_env() == gemm::Override::fused
+            ? gemm::kFusedIdentity : lowprec::kBlockScaledDecodeIdentity;
         std::fprintf(stderr, "strix-moe-block-scaled-decode %s nvfp4=%u mxfp8=%u workspace=%zu descriptor_capacity=%u\n",
-                     lowprec::kBlockScaledDecodeIdentity.data(), binding.nvfp4_layers, binding.mxfp8_layers,
+                     identity.data(), binding.nvfp4_layers, binding.mxfp8_layers,
                      binding.workspace_bytes, tiles_);
 #endif
     }

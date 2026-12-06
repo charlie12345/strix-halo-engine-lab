@@ -12,7 +12,7 @@ from batch_service_gpu_gate import completion, require, signature, tokens
 from http_slots_gpu_gate import server
 
 SEEDS = (1, 17, 42, 99)
-CLASSES = ("code-copy", "agent-copy", "no-copy")
+CLASSES = ("code-copy", "agent-copy", "code-control", "agent-control")
 
 
 def prompt_for(workload, seed):
@@ -32,8 +32,11 @@ def prompt_for(workload, seed):
             '{"encoding":"utf-8","start":1,"count":20},"next":"summarize the result"}\n'
         )
         return f"Repeat this safe tool-call record verbatim. Return only the record.\n{block}\nRecord:\n" + block[:21]
-    return (f"In one paragraph, explain why lighthouse #{seed} could use different flash patterns "
-            "on a foggy night. Give three distinct reasons using fresh wording, with no quotation or copying.\n")
+    if workload == "code-control":
+        return (f"Invent a Python function named lighthouse_{seed}. It should assign distinct flash "
+                "patterns to three invented destinations and return the most urgent one. Output only code.\n")
+    return (f"Write one new JSON planning record, run {seed}, for a gardener deciding whether to water an orchard. "
+            "Invent three distinct checks and name the next action. Output only the record.\n")
 
 
 def capture(args):
@@ -50,7 +53,7 @@ def capture(args):
     mode = "0" if args.concurrency == 1 else str(args.concurrency)
     result = {"concurrency": args.concurrency, "arm": args.arm, "timing": args.timing, "cells": {}}
     with server(args, label, mode, overrides=overrides):
-        completion(args.port, prompts["no-copy"][SEEDS[0]], 8, require_done=True)
+        completion(args.port, prompts["agent-control"][SEEDS[0]], 8, require_done=True)
         for workload in CLASSES:
             cells = result["cells"][workload] = []
             for _ in range(args.rounds):
@@ -108,11 +111,18 @@ def main():
     parser.add_argument("--startup-timeout", type=int, default=180)
     parser.add_argument("--ids", type=Path, help="directory of pinned <workload>-<seed>.ids prompts")
     parser.add_argument("--out", type=Path)
+    parser.add_argument("--write-prompts", type=Path, help="write the fixed text prompts without starting a server")
     parser.add_argument("--timing", action="store_true", help="omit state digest diagnostics")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if args.compare:
         compare(args.compare)
+    elif args.write_prompts:
+        args.write_prompts.mkdir(parents=True, exist_ok=False)
+        for workload in CLASSES:
+            for seed in SEEDS:
+                (args.write_prompts / f"{workload}-{seed}.txt").write_text(
+                    prompt_for(workload, seed), encoding="utf-8", newline="\n")
     else:
         if args.command and args.command[0] == "--":
             args.command.pop(0)

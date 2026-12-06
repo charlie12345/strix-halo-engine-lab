@@ -52,7 +52,7 @@ void check_hc_down_i8() {
         !select_down_prefill(2048U, false, true, true, true) &&
         !select_down_prefill(2048U, true, false, true, true) &&
         !select_down_prefill(2048U, true, true, false, true) &&
-        !select_down_prefill(2048U, true, true, true, false), "HC INT8 falls back on missing operands or incompatible shapes");
+        !select_down_prefill(2048U, true, true, true, false), "HC INT8 falls back on missing operands or mismatched shapes");
     const auto layout = []<class G>() {
         using L = DownI8Layout<G>;
         expect(L::block(0U, 0U) == 0U && L::block(1U, 0U) == G::rank &&

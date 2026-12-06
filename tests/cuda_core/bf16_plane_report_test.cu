@@ -65,7 +65,9 @@ struct Case {
 // One dispatch of `test` with the declared operand class (and an optional device profile); `result` receives each
 // projection's output so a caller can compare two declarations bit by bit.
 Outcome dispatch(const Case& test, core::Bf16Operand operand, const strix::device::Profile* profile,
-                 std::vector<std::vector<float>>& result) {
+                 std::vector<std::vector<float>>& result,
+                 strix::serve::ResidentDenseRows route = strix::serve::ResidentDenseRows::automatic,
+                 bool with_context = true) {
     std::unique_ptr<cc::BigCtx, decltype(&cc::dense_big_ctx_destroy)> context(cc::dense_big_ctx_create(),
                                                                           cc::dense_big_ctx_destroy);
     if (!context) throw std::runtime_error("dense context");
@@ -86,7 +88,8 @@ Outcome dispatch(const Case& test, core::Bf16Operand operand, const strix::devic
     }
     int planes = kStale;
     const auto status = cc::enqueue_bf16_dense_rows(input.data, test.width, test.rows, projections, nullptr,
-                                                    cc::DenseArith::mma3, context.get(), profile, operand, &planes);
+                                                    cc::DenseArith::mma3, with_context ? context.get() : nullptr,
+                                                    profile, operand, &planes, route);
     check(cudaDeviceSynchronize());
     // The status and the plane observation come first; a rejected dispatch wrote no output, so none is read.
     result.clear();
@@ -135,6 +138,18 @@ bool run() {
     strix::device::Profile profile{};
     profile.units = static_cast<unsigned>(units);
     expect("short rows device profile", {64, 8, {32}}, exact, 0, &profile);
+    // Wide decode rows with a member that is not a whole tile (an attention sink of 24 outputs): the tile members
+    // take the wide kernel, the sink keeps its chunked call, and every output equals the short chunked dispatch.
+    for (const unsigned rows : {33U, 47U, 64U}) {
+        const Case mixed{256, rows, {48, 24, 32, 8}};
+        const auto wide = dispatch(mixed, fp32, nullptr, a, strix::serve::ResidentDenseRows::packed, false);
+        const auto chunked = dispatch(mixed, fp32, nullptr, b, strix::serve::ResidentDenseRows::automatic, false);
+        bool same = wide.status == cudaSuccess && chunked.status == cudaSuccess && a.size() == b.size();
+        for (std::size_t i = 0; same && i < a.size(); ++i)
+            same = a[i].size() == b[i].size() && !std::memcmp(a[i].data(), b[i].data(), a[i].size() * sizeof(float));
+        std::printf("bf16 wide rows %u tile + sink members equal the short chunks %s\n", rows, same ? "ok" : "FAIL");
+        ok &= same;
+    }
     // A rejected dispatch (input width not a multiple of 8) reports 0, not the stale value.
     const auto rejected = dispatch({36, 64, {32}}, exact, nullptr, a);
     const bool rejected_ok = rejected.status != cudaSuccess && rejected.planes == 0;

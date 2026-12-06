@@ -10,6 +10,7 @@
 // 5. The served shared-expert cohort staging layout follows the contract (Flash Next = former literals, Qwen4 own).
 // 6. STRIX_QWEN_CAPABILITY_PROMPT_F16 / --profile turbo: per-family FP16 admission at the contract geometry, its tier rule
 //    and its numerical identity, end to end on the CLI, server and scorer routes.
+// 7. STRIX_PREFILL_TAIL_MASK32: the masked 32-row prompt tail (tail-mask32-v1), TURBO only, same on every entry point.
 #include "../apps/qwen_prompt_organization.hpp"
 #include "strix/decode_numerical_profile.hpp"
 #include "strix/known_window_geometry.hpp"
@@ -575,6 +576,48 @@ int main() try {
                     "receipt names the engaged families: " + what + " '" + cli.organization.prompt_capability_receipt + "'");
             }
         }
+        // 7. STRIX_PREFILL_TAIL_MASK32 (tail-mask32-v1): TURBO only, the same on the CLI, server and scorer routes, its
+        // own identity; FAST / EXACT decline by tier, the FP16 master declines it, and without the request nothing moves.
+        for (const std::string_view tier : {"exact", "fast", "turbo"})
+            for (const bool master : {false, true}) {
+                Options prompt;
+                prompt.tokens.resize(1024, 1U);
+                prompt.generate_tokens = 1;
+                prompt.context_tokens = 4096;
+                prompt.context_explicit = true;
+                prompt.prompt_capability = true;
+                prompt.prefill_exact_fp16 = master;
+                prompt.product_profile_requested = qwen::profile::parse(tier);
+                prompt.product_profile = resolve_request_product_profile(prompt, prompt.tokens.size());
+                Options requested = prompt;
+                requested.capability_prompt_tail_mask32_request = true;
+                Options server = requested;
+                server.tokens.clear();
+                server.http_serve = true;
+                Options score = requested;
+                score.teacher_forced_score = score.teacher_prompt_route = true;
+                const auto base = resolve_effective_config({prompt, {}, false}, q4, info, file, "other-content", caps, memory);
+                const auto cli = resolve_effective_config({requested, {}, false}, q4, info, file, "other-content", caps, memory);
+                const auto served = resolve_effective_config({server, {}, false}, q4, info, file, "other-content", caps, memory);
+                const auto scored = resolve_effective_config({score, {}, false}, q4, info, file, "other-content", caps, memory);
+                const bool on = tier == "turbo" && !master && (base.options.capability_prompt_f16 & dense) != 0U;
+                const auto what = std::string(tier) + (master ? " master" : "");
+                expect(((cli.options.capability_prompt_f16 & kFastPrefillCapTailMask32) != 0U) == on &&
+                        served.options.capability_prompt_f16 == cli.options.capability_prompt_f16 &&
+                        scored.options.capability_prompt_f16 == cli.options.capability_prompt_f16,
+                    "masked tail admission is the same on every entry point: " + what);
+                expect((cli.options.capability_prompt_f16 & ~kFastPrefillCapTailMask32) == base.options.capability_prompt_f16 &&
+                        (base.options.capability_prompt_f16 & kFastPrefillCapTailMask32) == 0U,
+                    "the tail request changes only its own bit; unrequested it stays off: " + what);
+                const auto receipt = cli.options.capability_prompt_f16_receipt;
+                expect(receipt.find(on ? "prompt_tail=tail-mask32-v1" : "prompt_tail=declined") != std::string::npos,
+                    "tail receipt: " + what + " '" + receipt + "'");
+                const auto pair = numerical_profile_pair(cli.options);
+                expect(numerical_profile_pair_admitted(pair) &&
+                        (numerical_profile_pair_identity(pair) != numerical_profile_pair_identity(numerical_profile_pair(base.options))) == on &&
+                        numerical_profile_pair_identity(pair) == numerical_profile_pair_identity(numerical_profile_pair(served.options)),
+                    "masked tail cache identity: " + what);
+            }
     }
 
     check_q8_operand_error();

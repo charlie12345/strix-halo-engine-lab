@@ -56,6 +56,12 @@ inline constexpr Lever table[] = {
      .source = "opt-in capability prompt operand; FAST gate and timing pending",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "q8-bf16-code-k32-v1"}}},
      .omit_builtin_ladder = true},
+    {.name = "tail_mask32", .env = "STRIX_PREFILL_TAIL_MASK32", .option = "", .value = {},
+     .builtin = "0", .kind = Kind::bit_changing, .ready = {true, false, true, false},
+     .runnable = {false, false, false, true}, .target = "masked 32-row FP16 WMMA prompt tail of 8..24 rows", .off = "0",
+     .source = "opt-in TURBO capability prompt tail (strix/prompt_tail_plan.hpp); TURBO gate and timing pending",
+     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "tail-mask32-v1"}}},
+     .omit_builtin_ladder = true},
     // TURBO prefill candidates (include/strix/prefill_identity.hpp). Explicit switches remain available while timing is pending.
     {.name = "index_proj_wmma", .env = "STRIX_PREFILL_INDEX_PROJ_WMMA", .option = "",
      .value = {"", "", "", "1"}, .builtin = "0",

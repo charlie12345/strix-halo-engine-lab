@@ -55,6 +55,16 @@ capability` stderr line and the `qwen.capability_prompt_f16` route-receipt
 lever list every family as `engaged`, `launcher-gated:<gate>` (HC) or
 `declined:<reason>`; the arithmetic has its own profile-pair identity.
 
+Under `--profile turbo`, `STRIX_PREFILL_TAIL_MASK32=1` (explicit opt-in, off by
+default; `tail-mask32-v1`) runs that 8..24-row remainder of the GDN and shared
+expert projections as one FP16 WMMA launch on the nominal 32-row layout: the
+missing rows read the last valid row again and are never stored (row mask), so
+no row outside the remainder is written. The row ladder and its tail policy
+live in `include/strix/prompt_tail_plan.hpp`; the receipt adds
+`prompt_tail=tail-mask32-v1` (or `prompt_tail=declined-<reason>` under FAST,
+EXACT or the FP16 master) and the pair takes its own identity. QSA keeps its
+exact-row remainder. The TURBO gate and timing are pending.
+
 ## Execution
 
 - Every complete T-row block runs with every row's LM head (no block is headless). The head of a block

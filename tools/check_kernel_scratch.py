@@ -288,11 +288,14 @@ def known_growth(known, base):
     """['name: reason'] of the entries a change added to the known list or raised above the base commit's.
 
     A line with from=OLD is a rename: it is measured against OLD's base record, OLD must be in the base list and gone
-    from this one, and no two lines may claim the same OLD (one record never funds two kernels)."""
+    from this one, and no two lines may claim the same OLD (one record never funds two kernels). A rename line the
+    base already carries (same name, same from=) is an unchanged entry and is held to its own base record."""
     out = []
     claims = {}
     for name, values in sorted(known.items()):
         old = values.get("from")
+        if old is not None and name in base and base[name].get("from") == old:
+            old = None  # the base already holds this rename line: an unchanged entry, held to its own base record
         if old is None:
             if name not in base:
                 out.append("%s: not in the base list" % name)

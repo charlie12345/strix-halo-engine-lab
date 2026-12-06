@@ -1929,7 +1929,8 @@ void known_shared_engine_projection(bool down, const KnownSharedR2Views& views, 
             site.output[r] = reinterpret_cast<std::uint16_t*>(row(views.output, s.output_stride_bytes, r));
         }
         if constexpr (Rows <= 8U) launch_shared_down_rows(site, config.dense_a8_projections, stream);
-        else q8_rows::launch_prefill(site, config.dense_a8_projections, config.dense_f16_prefill, stream, false, config.dense_g64_prefill);
+        else q8_rows::launch_prefill(site, config.dense_a8_projections, config.dense_f16_prefill, stream, false, config.dense_g64_prefill,
+            q8_rows::prefill_operand_form(config.prefill_q8_bf16));
     } else {
         SharedGateUpRowsSite<Rows> site{};
         site.segments = q8_rows::segments({{reinterpret_cast<const void*>(views.weights.gate_q8.address), s.intermediate},
@@ -1945,7 +1946,8 @@ void known_shared_engine_projection(bool down, const KnownSharedR2Views& views, 
         // workspace, independent of the router's top-k selection queued just before it.
         static const bool any_order_enabled = strix_any_order_enabled();
         const bool any_order = any_order_enabled && allow_any_order;
-        q8_rows::launch_prefill(site, config.dense_a8_projections, config.dense_f16_prefill, stream, any_order, config.dense_g64_prefill);
+        q8_rows::launch_prefill(site, config.dense_a8_projections, config.dense_f16_prefill, stream, any_order, config.dense_g64_prefill,
+            q8_rows::prefill_operand_form(config.prefill_q8_bf16));
     }
     check_hip(hipGetLastError(), "known-window shared rows projection launch");
     if (config.prefetch_q8 && config.prefetch_stats)
@@ -2145,10 +2147,11 @@ bool known_shared_prefill_enqueue(std::span<const ExecutionDispatchContext> rows
         const int n = v ? std::atoi(v) : 256;
         return n == 64 || n == 128 ? static_cast<std::uint32_t>(n) : 256U;
     }();
-    const std::uint32_t dense_wide = config.dense_a8_projections ? dense_env : 0U;
+    // The capability FP16 family (no dense A8) takes the same 256 (128)-row launches, run by launch_dense_f16.
+    const std::uint32_t dense_wide = config.dense_a8_projections || config.capability_prompt_f16 ? dense_env : 0U;
     // STRIX_QPF2K_DENSE=1: the rows of the >= 32-row stripes (launch_dense_f16 when dense_f16_prefill and not g64) in one
     // q8_rows::tiled launch per projection, same bits; the 16/8-row remainder keeps its launches.
-    const std::uint64_t tiled_rows = config.dense_f16_prefill && !config.dense_g64_prefill && rows.size() / 32U * 32U >= q8_rows::tiled::min_rows()
+    const std::uint64_t tiled_rows = config.dense_f16_prefill && !config.prefill_q8_bf16 && !config.dense_g64_prefill && rows.size() / 32U * 32U >= q8_rows::tiled::min_rows()
         ? rows.size() / 32U * 32U : 0U;
     static const bool shared_pre_env = strix::envcfg::flag("STRIX_QPF2K_SHARED_PRE", false, strix::EnvFlagMatch::exact);
     SharedDownTiledSite pre_site{};

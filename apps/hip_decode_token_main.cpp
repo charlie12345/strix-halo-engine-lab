@@ -1782,6 +1782,13 @@ static int run_decode_entry(
                   options.known_prefix_prefill_rows ? rr::Reason::selected : rr::Reason::disabled, true, effective.serve_prefill_notice);
         if (!effective.arithmetic_fallback.empty())
             rr::lever("qwen.prefill_arithmetic", "auto", "fallback", rr::Reason::no_match, true, effective.arithmetic_fallback);
+        // Capability prompt route FP16 WMMA families (STRIX_QWEN_CAPABILITY_PROMPT_F16 / --profile turbo): each family
+        // engaged or declined with its reason.
+        if (!options.capability_prompt_f16_receipt.empty())
+            rr::lever("qwen.capability_prompt_f16", options.capability_prompt_f16_request ? "explicit" : "tier",
+                      options.capability_prompt_f16 ? "families=" + std::to_string(options.capability_prompt_f16) : "off",
+                      options.capability_prompt_f16 ? rr::Reason::selected : rr::Reason::disabled, true,
+                      options.capability_prompt_f16_receipt);
         if (!effective.tile_fallback.empty())
             rr::lever("qwen.prefill_tile", "auto", "fallback", rr::Reason::no_match, true, effective.tile_fallback);
     }
@@ -2285,6 +2292,7 @@ static int run_decode_entry(
     catalog_config.numerical_profile = options.numerical_profile;
     // The capability prompt route's WMMA MoE rides the unsplit decode profile: its component reaches the window here.
     if (options.prompt_moe_wmma) catalog_config.fast_prefill_components |= strix::kFastPrefillMoeKQuant;
+    catalog_config.capability_prefill_f16 = options.capability_prompt_f16 & strix::kFastPrefillCapWmma;
     catalog_config.splitk_hyper_projection = hc_splitk_f32;
     catalog_config.splitk_deferred_norm = hc_deferred_norm;
     catalog_config.splitk_hyper_projection_fp64 = false;

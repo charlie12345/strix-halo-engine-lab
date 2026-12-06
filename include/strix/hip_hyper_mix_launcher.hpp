@@ -14,8 +14,9 @@
 
 namespace strix {
 
-// Process scratch: reserve the largest compiled T on the owning device before launches.
-void reserve_hyper_mix_prefill_pools(std::uint32_t rows);
+// Process scratch: reserve the largest compiled T on the owning device before launches. q8_injection: also the FP32
+// expansion of a Q8_0 HC injection (taken only by a prompt-only WMMA geometry's rows; 160 KiB at the largest geometry).
+void reserve_hyper_mix_prefill_pools(std::uint32_t rows, bool q8_injection = true);
 
 inline constexpr std::string_view hc_projection_next_tile_suffix = ".prefetch-next-tile-v1";
 
@@ -58,6 +59,7 @@ struct HipHyperMixLauncherConfig {
     bool prefetch_hc_projection_next_tile = false;
     // fast-prefill-f16wmma-v1: the wide prefill rows run the FP16 WMMA projection/output kernels (prefill only).
     bool fast_prefill_wmma = false;
+    bool prefill_q8_bf16 = false;
     HipActivationStorage activation =
         HipActivationStorage::bf16;
     std::shared_ptr<HipHyperMixArithmeticStats> arithmetic_stats;

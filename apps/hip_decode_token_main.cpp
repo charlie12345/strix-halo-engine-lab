@@ -2291,30 +2291,17 @@ static int run_decode_entry(
     catalog_config.splitk_deferred_norm = hc_deferred_norm;
     catalog_config.splitk_hyper_projection_fp64 = false;
     // FAST residual precision (row decode_f32_residual): FP32 HC streams and FP32 router input in the serial C1
-    // decode. Organizations whose kernels read the raw BF16 streams keep the canonical layout (declined, noted).
+    // decode. The CLI, the server and MTP resolve their route shape through one resolver (residual_precision_route.hpp):
+    // the serial decode and the serial MTP verify carry it; organisations that read the raw BF16 streams or decode
+    // several rows at once keep the canonical layout (declined, noted, row recorded off).
     if (options.qwen_decode_f32_residual) {
-        const char* declined = !options.parallel_hyper_mix ? "the serial HC mixer" :
-            hc_deferred_norm ? "the deferred HC normalisation" :
-            options.prefetch_hc_projection_next_tile ? "the HC next-tile prefetch" :
-            catalog_config.fast_prefill_components != 0U ? "the fast prompt components" :
-            options.known_prefix_window ? "the known-prefix window" :
-            options.known_prefix_prefill_rows ? "the known-prefix prefill rows" :
-            options.prompt_lookup ? "prompt-lookup windows" :
-            options.http_serve ? "the HTTP serving route" :
-            options.mtp.enabled ? "MTP decode" : nullptr;
-        if (declined) {
-            std::cerr << "decode_f32_residual declined: " << declined << " keeps the canonical BF16 streams\n";
-            options.qwen_decode_f32_residual = false;
-            // The receipt names the declined row as off, not the requested FP32 identity.
-            for (auto& entry : options.product_profile.entries)
-                if (entry.lever && entry.lever->name == "decode_f32_residual") {
-                    entry.target = entry.value;
-                    entry.value = std::string(entry.lever->builtin);
-                    entry.status = strix::profile::Status::off;
-                }
-        } else {
+        const auto decision = strix::decode_cli::resolve_decode_f32_residual(options, hc_deferred_norm,
+            catalog_config.fast_prefill_components != 0U);
+        if (decision.fp32())
             catalog_config.residual_precision = {strix::HipActivationStorage::fp32, true};
-        }
+        else
+            std::cerr << "decode_f32_residual declined on " << decision.route << ": " << decision.reason
+                      << " keeps the canonical BF16 streams\n";
     }
     catalog_config.arithmetic_stats = hyper_arithmetic_stats;
     binding_request.prefetch_hc_projection_next_tile = options.prefetch_hc_projection_next_tile;
@@ -7254,6 +7241,10 @@ static int run_decode_entry(
               << "  \"ranked_moe_router_topk\": " << (options.ranked_moe_router_topk ? "true" : "false") << ",\n"
               << "  \"parallel_moe_router\": " << (options.parallel_moe_router ? "true" : "false") << ",\n"
               << "  \"decode_f32_residual\": " << (options.qwen_decode_f32_residual ? "true" : "false") << ",\n"
+              // Present only when the row was requested: the route that decided and, when declined, the reason.
+              << (options.qwen_decode_f32_residual_route.empty() ? std::string() :
+                  "  \"decode_f32_residual_route\": \"" + options.qwen_decode_f32_residual_route + "\",\n"
+                  "  \"decode_f32_residual_reason\": \"" + options.qwen_decode_f32_residual_reason + "\",\n")
               << "  \"launch_plan_identity\": "
               << launch_plan.plan_identity
               << ',' << '\n'

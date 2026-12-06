@@ -86,8 +86,10 @@ inline hipError_t enqueue_mini_hip_resident_moe_for(
             return status;
         }
         // The deferred router/top-k carrying the sparse plan (nullopt: the dispatch runs select + materialize).
+        // A route tap (the gate's or the process one) needs the select hook: the fused plan would skip its call.
         std::optional<hipError_t> sparse_plan(const moe_core::device_grouped::Args& args, hipStream_t stream) const {
-            if (!deferred || tap || args.ids != deferred->ids || args.weights != deferred->weights ||
+            if (!deferred || tap || moe_core::route_tap_active() || args.ids != deferred->ids ||
+                args.weights != deferred->weights ||
                 (args.route_status && args.route_status != deferred->status) || args.rows != deferred->rows ||
                 (args.sparse_token_input && args.sparse_token_input != deferred->input))
                 return std::nullopt;

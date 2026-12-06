@@ -87,6 +87,22 @@
         if (!block_scaled_decode && !prefill_phase)
             mini_grouped::trace_incumbent_decode(layer, rows, route_.packed_moe && !grouped_decode);
 #endif
+        // Route statistics (STRIX_MOE_ROUTE_STATS): the router calls below count under this visit, image and route
+        // state over the chunk's live rows. Built only while a route tap is active; off, nothing is read or waited.
+        std::optional<strix::moe::RouteViewScope> route_view;
+        if (process_route_tap_ || gate_route_tap_) {
+            const bool packed_route = route_.packed_moe && !grouped_decode;
+#if defined(__HIPCC__)
+            const char* const grouped_name = program.fp16() ? "grouped_fp16" : "grouped";
+#else
+            const char* const grouped_name = "grouped";
+#endif
+            const char* const route_name = !packed_route ? grouped_name
+                : mini_route_prune_for_visit(route_prune_, chunk_kind_, visit.logical_layer).active() ? "packed_prune"
+                : "packed";
+            route_view.emplace(moe_route_view(rows, visit.logical_layer, image_layer, format,
+                                              weights_.experts(layer, alternate), route_name));
+        }
         std::optional<mini_grouped::ExpertCalibration> calibration;
         if (expert_calibration_ && calibration_window_ &&
             mini_expert_format(layer) == weight::microscaled::MatrixFormat::mxfp8) {

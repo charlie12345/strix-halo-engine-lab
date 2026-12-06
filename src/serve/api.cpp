@@ -10,6 +10,7 @@
 #include "strix/serve/constraint_selection.hpp"
 #include "strix/serve/cycle_receipt.hpp"
 #include "strix/power/sampler.hpp"
+#include "strix/moe/route_file.hpp"
 #include "strix/route_receipt.hpp"
 #include "strix/serve/json_constraint.hpp"
 #include "strix/serve/media.hpp"
@@ -3070,6 +3071,10 @@ void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_resp
             if (keyed && data.is_object() && power::sampler_enabled()) data.set("power", parse_json(power::status_json()));
             // Shared route receipt (process totals, levers, explicitly set switches): same view, same access rule as power.
             if (keyed && data.is_object() && ::strix::route::enabled()) data.set("route", parse_json(::strix::route::json()));
+            // STRIX_MOE_ROUTE_STATS=1: the MoE route tap's receipt so far (union per visit and image, bytes), same access rule.
+            if (keyed && data.is_object())
+                if (const auto moe_route = ::strix::moe::route_stats_status(); !moe_route.empty())
+                    data.set("moe_route", parse_json(moe_route));
             response.send(200, "application/json", data.dump());
             return;
         }

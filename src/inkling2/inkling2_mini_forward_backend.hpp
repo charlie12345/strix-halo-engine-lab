@@ -17,6 +17,8 @@
 #include "strix/device_allocation_error.hpp"
 #include "strix/device/runtime.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/moe/route_file.hpp"
+#include "strix/weight/formats/microscaled.hpp"
 #include "inkling2_mini_row_weights.hpp"
 #include "strix/lowprec/prefill_gemm.hpp"
 #include "inkling2_mini_calibration.hpp"
@@ -1797,6 +1799,7 @@ private:
                               rows > 1U && rows <= moe::expert_union::max_rows;
         route_flag_rows_ = route_.packed_moe ? rows : 1U;
         chunk_rows_ = rows;
+        chunk_live_rows_ = live_rows;
         attention_weights_.select(weight_kind, rows, live_rows ? live_rows : rows);
     }
 
@@ -1968,6 +1971,7 @@ private:
             throw std::runtime_error("Inkling 2 Mini: device rejected a route or an attention row");
     }
     unsigned chunk_rows_ = 0U;
+    unsigned chunk_live_rows_ = 0U;  // rows of the chunk that belong to a request (0: every row)
 #if defined(__HIPCC__)
     // Fused decode transitions (HIP), read once: the residual bank batch of each pass's controller messages
     // (STRIX_RESIDUAL_BANK_BATCH=0 keeps one readout per controller) and the MoE tail (STRIX_MOE_TAIL=0).
@@ -2019,7 +2023,37 @@ private:
     bool expert_calibration_{};
     std::optional<std::size_t> calibration_window_;
     std::vector<float> calibration_rows_;
-    [[nodiscard]] bool host_taps_off() const noexcept { return !gate_route_tap_ && !gate_order_null_ && !calibration_; }
+    // The process route tap (STRIX_MOE_ROUTES_OUT / _IN / _ROUTE_NULL / _ROUTE_STATS through route_tap_config_from_env,
+    // the resolver the CLI and the server share; read once). It copies and waits per router call, so every captured
+    // program declines while it is active (a captured router call would refuse it). Statistics only keep the eager
+    // lane passes: their router runs once over the cohort rows, the union the experts read.
+    bool process_route_tap_ = strix::moe::RouteTap::instance().active();
+    bool process_route_stats_only_ = strix::moe::RouteTap::instance().config().stats_only();
+    [[nodiscard]] bool lane_taps_off() const noexcept {
+        return !gate_route_tap_ && !gate_order_null_ && !calibration_ && (!process_route_tap_ || process_route_stats_only_);
+    }
+    [[nodiscard]] bool host_taps_off() const noexcept { return lane_taps_off() && !process_route_tap_; }
+    // The call view of one MoE dispatch for the route statistics (RouteViewScope; built only while a tap is active):
+    // live rows of the chunk (cohort padding excluded), the layer visit, the expert image and its format-exact bytes per
+    // expert, and the route state (phase, packed / grouped form, prune).
+    [[nodiscard]] strix::moe::RouteCallView moe_route_view(unsigned rows, unsigned visit, unsigned image,
+                                                           weight::microscaled::MatrixFormat format,
+                                                           std::span<const MiniMoeExpert> host_matrices,
+                                                           const char* route) const {
+        strix::moe::RouteCallView view;
+        view.live_rows = std::min(chunk_live_rows_ ? chunk_live_rows_ : rows, rows);
+        view.keyed = true;
+        view.visit = visit;
+        view.image = image;
+        view.expert_bytes = host_matrices.empty() ? 0U  // host descriptors (matrices_ is the device copy)
+            : weight::microscaled::packed_matrix_bytes(format, host_matrices.front().gate_up) +
+              weight::microscaled::packed_matrix_bytes(format, host_matrices.front().down);
+        view.format = weight::microscaled::matrix_format_name(format);
+        view.phase = chunk_kind_ == MiniAppendKind::prefill ? "prefill"
+            : chunk_kind_ == MiniAppendKind::verify ? "verify" : "decode";
+        view.route = route;
+        return view;
+    }
     unsigned tiles_;
     bool narrow_decode_expert_tiles_ = false;
     bool expert_gemm_turbo_ = false;

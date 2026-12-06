@@ -49,6 +49,25 @@ int main() {
         check(!route_tap_exchange(tap, c, 0, 2, 3, 10, ids.data(), w.data()), "inactive tap reports no change");
         check(c.to_host_calls == 0 && c.to_device_calls == 0 && c.waits == 0, "inactive tap issues no copy and no wait");
     }
+    {  // statistics only: reads the ids alone (one copy + one wait per call), never the weights, never writes back
+        RouteTapConfig cfg;
+        cfg.stats_on = true;
+        RouteTap tap(cfg);
+        FakeCopier c;
+        auto ids = ref_ids;
+        auto w = ref_w;
+        strix::moe::RouteCallView view;
+        view.live_rows = 1;
+        view.keyed = true;
+        view.expert_bytes = 10;
+        const strix::moe::RouteViewScope scope(view);
+        check(!route_tap_exchange(tap, c, 0, 2, 3, 10, ids.data(), w.data()), "stats only reports no change");
+        check(!route_tap_exchange(tap, c, 0, 2, 3, 10, ids.data(), nullptr), "stats only never reads the weights");
+        check(c.to_host_calls == 2 && c.to_device_calls == 0 && c.waits == 2, "stats only: 1 read + 1 wait per call");
+        check(ids == ref_ids && w == ref_w, "stats only leaves the device routes untouched");
+        check(tap.stats().layers.at(0).u_sum == 6 && tap.stats().union_bytes == 60 && tap.stats().padding_rows == 2,
+              "stats only through the exchange: live row union and bytes");
+    }
     {  // record: two layers; reads, never writes back
         RouteTapConfig cfg;
         cfg.out_path = path;

@@ -217,7 +217,8 @@ public:
     }
 
 #if defined(__HIPCC__)
-    [[nodiscard]] bool admits_eager_lanes() const { return model_.host_taps_off(); }
+    // Eager lanes run one router call over the cohort rows: a statistics-only route tap keeps them (lane_taps_off).
+    [[nodiscard]] bool admits_eager_lanes() const { return model_.lane_taps_off(); }
 
     template <class Work>
     void run_eager_lanes(const exec::StepBlock& block, const ResidentCohortLanes& lanes, Work&& work) {

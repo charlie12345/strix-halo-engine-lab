@@ -539,7 +539,14 @@ its router writes the selected ids and weights. Three environment switches drive
   or down by a seeded hash.
 - `STRIX_MOE_ROUTE_STATS=1` is a statistics mode that never changes ids or weights. It counts, per layer and per call
   width, the calls, rows, assignments and distinct experts per call, and the rows a one-expert-per-tile grouped GEMM
-  pads at tile heights 16 and 64. The exit line gains a `"stats"` object.
+  pads at tile heights 16 and 64. The exit line gains a `"stats"` object. It reads only the ids. An engine that
+  publishes call views (`RouteViewScope`; the Inkling 2 Mini HIP and CUDA forward does) counts only the live rows of a
+  call, so empty or not admitted cohort slots and width padding never count. It also adds `"padding_rows"`,
+  `"union_bytes"` and a `"visits"` table: per layer visit, expert image, phase and route form, the format, the weight
+  bytes per expert, `u_sum` and `union_bytes = u x expert bytes`. The tap waits on every router call, so while it is on,
+  the server declines its captured programs and runs eagerly. A stats-only tap keeps the eager cohort lanes, which
+  route the cohort rows in one call. The server returns the receipt so far as `"moe_route"` in `GET /api/status`, under
+  the same access rule as `"route"`.
 
 At exit the process prints one `strix-route-file/v1 {json}` line on stderr. It holds the records written and consumed,
 the local flips per layer (the arm's own picks against the replayed ones) and the null's nudge count. With no switch

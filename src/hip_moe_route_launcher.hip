@@ -2058,7 +2058,7 @@ void moe_route_known_window_rows_launch(std::span<const ExecutionDispatchContext
 }
 void moe_route_known_window_cohort_launch(std::span<const std::span<const ExecutionDispatchContext>> segments,
     const HipMoeRouteLauncherConfig& config) {
-    if(segments.size()<2U || segments.size()>kCohortWideMaxSessions || config.hidden_size%kWaveRowsChunk || !config.wave_topk)
+    if(segments.size()<2U || segments.size()>kCohortOperatorMaxSessions || config.hidden_size%kWaveRowsChunk || !config.wave_topk)
         throw std::invalid_argument("wide router cohort geometry or topology differs");
     RouterCohortRowsArgs args{};
     const auto lead=prepare_router_rows(segments[0],config);

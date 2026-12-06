@@ -5263,7 +5263,7 @@ void hyper_mix_known_window_rows_launch(std::span<const ExecutionDispatchContext
 }
 void hyper_mix_known_window_cohort_launch(std::span<const std::span<const ExecutionDispatchContext>> segments,
     const HipHyperMixLauncherConfig& config) {
-    if(segments.size()<2U || segments.size()>kCohortWideMaxSessions || !config.splitk_projection || !config.lane_chain_output)
+    if(segments.size()<2U || segments.size()>kCohortOperatorMaxSessions || !config.splitk_projection || !config.lane_chain_output)
         throw std::invalid_argument("wide HC cohort requires split-K and lane-chain output");
     auto lead=prepare_hyper_rows(segments[0],config);
     HyperCohortRows rows{};

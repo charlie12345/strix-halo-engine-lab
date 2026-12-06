@@ -2544,10 +2544,10 @@ void known_shared_cohort_enqueue(std::span<const KnownSharedR2Views> segments, s
 void shared_expert_known_window_cohort_launch(std::span<const std::span<const ExecutionDispatchContext>> segments,
     const HipSharedExpertLauncherConfig& config, void* raw_stream, std::uintptr_t workspace, std::uint64_t workspace_bytes) {
     const auto stream = static_cast<hipStream_t>(raw_stream);
-    if (segments.size() < 2U || segments.size() > kCohortWideMaxSessions || !stream)
+    if (segments.size() < 2U || segments.size() > kCohortOperatorMaxSessions || !stream)
         throw std::invalid_argument("known-window cohort shared rows require two to sixteen sessions and a stream");
-    std::array<KnownSharedR2Views, kCohortWideMaxSessions> views{};
-    std::array<unsigned, kCohortWideMaxSessions> counts{};
+    std::array<KnownSharedR2Views, kCohortOperatorMaxSessions> views{};
+    std::array<unsigned, kCohortOperatorMaxSessions> counts{};
     unsigned total = 0;
     std::uint64_t workspace_extent = 0;
     for (std::size_t k = 0; k < segments.size(); ++k) {

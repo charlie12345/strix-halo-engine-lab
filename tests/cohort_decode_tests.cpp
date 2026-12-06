@@ -334,6 +334,64 @@ std::array<std::uint64_t, 2> run_proposal_depth(std::uint32_t lanes, bool dynami
     return backend.proposed;
 }
 
+void test_decode_regime_draft_cap() {
+    struct RegimeBackend final : ProposalDepthFixture {
+        RegimeBackend(std::uint32_t width, bool scale_drafts) : ProposalDepthFixture(width, 0U), scaled(scale_drafts) {}
+        std::uint32_t draft_cap_by_width(std::span<const std::uint32_t> active,
+                                         std::uint32_t incumbent) const override {
+            return scaled && active.size() > 16U ? 3U : incumbent;
+        }
+        std::uint32_t bind_decode_round(std::span<const std::uint32_t> active, std::uint32_t offered) override {
+            round_width = active.size();
+            widest = std::max(widest, round_width);
+            if (round_width == lanes()) full_width_offer = std::max(full_width_offer, offered);
+            return active.size() > 8U && !(scaled && active.size() > 16U) ? 0U : offered;
+        }
+        void propose_round(std::span<const CohortProposal> proposals) override {
+            if (round_width == lanes()) full_width_proposals += proposals.size();
+            ProposalDepthFixture::propose_round(proposals);
+        }
+        void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
+                    std::span<std::uint32_t> top) override {
+            if (groups.size() > 8U && !(scaled && groups.size() > 16U))
+                check(tokens.size() == groups.size(), "a target-only regime offers one row per lane");
+            ProposalDepthFixture::verify(groups, tokens, top);
+        }
+        std::size_t round_width = 0U, widest = 0U, full_width_proposals = 0U;
+        std::uint32_t full_width_offer = 0U;
+        bool scaled;
+    };
+    for (const auto& [width, scaled] : std::array{std::pair{8U, false}, std::pair{9U, false}, std::pair{16U, false},
+            std::pair{17U, false}, std::pair{64U, false}, std::pair{17U, true}, std::pair{64U, true}}) {
+        RegimeBackend backend(width, scaled);
+        CohortConfig cfg;
+        cfg.burst_admission = true;
+        cfg.prompt_group.max_members = width;
+        cfg.context_draft = false;
+        cfg.learn_cost = false;
+        cfg.round_arms.enabled = false;
+        cfg.max_draft = 2U;
+        if (scaled) cfg.max_draft_by_live.assign(width, 1U);
+        cfg.verify_first_device_draft = true;
+        cfg.prior = {32.0, 0.1, 0.0, 0.0};
+        CohortDecoder decoder(backend, cfg);
+        std::vector<CohortRequest> requests;
+        for (std::uint32_t i = 0; i < width; ++i) {
+            requests.push_back({i, {i + 1U}, 24U, {}});
+            decoder.submit(requests.back());
+        }
+        decoder.run();
+        const auto results = decoder.take_finished();
+        check(results.size() == width && backend.max_groups == width && backend.widest == width,
+              "target-only or speculative rounds see the full decode cohort");
+        for (const auto& result : results)
+            check(result.error.empty() && result.ids == solo(requests.at(result.id), 97U),
+                  "the per-round draft cap preserves every request's greedy IDs");
+        check((backend.full_width_proposals != 0U) == (width == 8U || scaled), "regime controls full-width proposals");
+        if (scaled) check(backend.full_width_offer == 2U, "the width cap raises the offer within the configured maximum");
+    }
+}
+
 void test_proposal_depth() {
     for (const auto width : {8U, 64U}) {
         const auto control = run_proposal_depth(width, false);
@@ -3943,6 +4001,7 @@ int main(int argc, char** argv) {
     test_lane_spec_regime();
     test_deterministic_mixed_rounds();
     test_proposal_depth();
+    test_decode_regime_draft_cap();
     test_resident_width_prices();
     test_resident_round_inputs();
     test_lagged_commit();

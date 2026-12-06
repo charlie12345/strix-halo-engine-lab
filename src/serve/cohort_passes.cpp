@@ -67,4 +67,24 @@ std::vector<CohortChunkPass> plan_cohort_chunk_passes(
     return out;
 }
 
+std::vector<CohortChunkPass> plan_cohort_operator_tiles(
+    std::span<const std::size_t> chunk_sizes, std::span<const std::uint32_t> chunk_rows,
+    std::size_t member_count, std::uint32_t row_cap) {
+    if (chunk_sizes.size() != chunk_rows.size())
+        throw std::invalid_argument("cohort operator tiles need a row count for each chunk");
+    std::vector<std::size_t> tiles;
+    std::uint32_t rows = 0U;
+    for (const auto count : chunk_rows) {
+        if (count == 0U || count > row_cap)
+            throw std::invalid_argument("cohort operator tile cannot fit a chunk");
+        if (tiles.empty() || count > row_cap - rows) {
+            tiles.push_back(0U);
+            rows = 0U;
+        }
+        ++tiles.back();
+        rows += count;
+    }
+    return plan_cohort_chunk_passes(chunk_sizes, tiles, member_count);
+}
+
 }  // namespace strix::serve

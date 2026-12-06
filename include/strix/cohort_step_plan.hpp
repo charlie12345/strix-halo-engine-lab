@@ -11,10 +11,30 @@
 #include <vector>
 
 namespace strix {
-// Sessions one wide cohort step may span (each with 2, 4 or 8 rows, at most 32 rows in all). Every wide launcher's
-// segment table holds this many entries and the window admits a wide step only up to it, so a served joint group of
-// 9..16 requests (kMtpJointGroupLanesMax) reads the weights once instead of throwing in the launcher.
-inline constexpr std::uint32_t kCohortWideMaxSessions = 16U;
+// Native operator tiles have their own physical limits. A wide forward runs
+// several tiles per operator while keeping every session window intact.
+inline constexpr std::uint32_t kCohortOperatorMaxSessions = 16U;
+inline constexpr std::uint32_t kCohortOperatorMaxRows = 32U;
+
+struct CohortWidthLimits {
+    std::uint32_t max_sessions;
+    std::uint32_t step_rows;
+    std::uint32_t joint_rows;
+    std::uint32_t draft_rows_per_lane;  // physical rows including the anchor, when drafting is enabled
+};
+
+inline constexpr std::array<CohortWidthLimits, 3> kCohortWidthLimits{{
+    {kCohortOperatorMaxSessions, 16U, kCohortOperatorMaxRows, 0U},
+    {32U, 32U, 64U, 4U},
+    {64U, 64U, 128U, 4U},
+}};
+
+// Widths outside the extended bands keep the legacy configuration.
+[[nodiscard]] constexpr const CohortWidthLimits& cohort_width_limits(std::size_t lanes) noexcept {
+    for (const auto& limits : kCohortWidthLimits)
+        if (lanes <= limits.max_sessions) return limits;
+    return kCohortWidthLimits.front();
+}
 
 // The producer and combine may use different scopes. Order every detached
 // producer before selecting the wide, chunk or member combine on their common stream.
@@ -31,7 +51,7 @@ struct CohortRowLaunch {
 };
 // For 0..32 rows; zero-row entries are unused. Split only if >=2 pad rows are saved to amortize extra launches.
 constexpr std::array<CohortRowLaunch, 3> cohort_row_split(std::size_t count) {
-    if (count > 32U) throw std::invalid_argument("cohort row split requires 0..32 rows");
+    if (count > kCohortOperatorMaxRows) throw std::invalid_argument("cohort row split requires 0..32 rows");
     std::array<CohortRowLaunch, 3> plan{};
     if (count == 15U || count == 31U) {
         plan[0] = {0U, count + 1U};
@@ -75,7 +95,7 @@ inline std::uint32_t cohort_step_rows() {
     static const std::uint32_t rows = [] {
         char buffer[8]{};
         const char* value = detail::cohort_setting("STRIX_COHORT_STEP_ROWS", buffer);
-        if (!value) return cohort_auto() ? 16U : 8U;
+        if (!value) return cohort_auto() ? kCohortWidthLimits.front().step_rows : 8U;
         return std::string_view(value) == "16" ? 16U : 8U;
     }();
     return rows;
@@ -86,7 +106,7 @@ inline std::uint32_t cohort_joint_rows() {
     static const std::uint32_t rows = [] {
         char buffer[8]{};
         const char* value = detail::cohort_setting("STRIX_COHORT_ROWS", buffer);
-        return value && std::atoi(value) == 16 ? 16U : 32U;
+        return value && std::atoi(value) == 16 ? 16U : kCohortWidthLimits.front().joint_rows;
     }();
     return rows;
 }
@@ -113,6 +133,8 @@ inline bool cohort_small_default() {
     return enabled;
 }
 // Input is already in stable descending window order; a session is never split.
+// The narrow owner path keeps its original specialized sums. Wider steps
+// accept any sum and form their native owner chunks separately.
 inline std::vector<std::vector<std::size_t>> cohort_step_plan(
     std::span<const std::uint32_t> rows, std::uint32_t cap) {
     std::vector<std::vector<std::size_t>> bins;
@@ -120,12 +142,13 @@ inline std::vector<std::vector<std::size_t>> cohort_step_plan(
     for (std::size_t index = 0; index < rows.size(); ++index) {
         bool placed = false;
         for (std::size_t bin = 0; bin < bins.size(); ++bin) {
-            if (sums[bin] + rows[index] <= cap) {
+            if (sums[bin] <= cap && rows[index] <= cap - sums[bin]) {
                 bins[bin].push_back(index); sums[bin] += rows[index]; placed = true; break;
             }
         }
         if (!placed) { bins.push_back({index}); sums.push_back(rows[index]); }
     }
+    if (cap > kCohortWidthLimits.front().step_rows) return bins;
     std::vector<std::vector<std::size_t>> result;
     for (std::size_t bin = 0; bin < bins.size(); ++bin) {
         auto& entries = bins[bin];
@@ -169,13 +192,30 @@ struct CohortStepChunk {
 // rows (cohort_step_plan). owner(k, rows) is member k's prefix owner of `rows` rows (null: none). The owners the
 // members verify with this cycle (owner(k, rows[k]), asked once per member in order) are busy; each chunk of two or
 // more takes the first idle owner(k, min(total, owner_rows)) over the members in order.
+// Nonzero wide_step additionally bounds the logical bins before forming physical chunks.
 template <class Owner, class OwnerOf>
 std::vector<CohortStepChunk<Owner>> cohort_step_chunks(std::span<const std::uint32_t> rows, std::uint32_t step,
-                                                       std::uint32_t owner_rows, OwnerOf&& owner) {
+                                                       std::uint32_t owner_rows, OwnerOf&& owner,
+                                                       std::uint32_t wide_step = 0U) {
+    auto plan = [&] {
+        if (wide_step == 0U) return cohort_step_plan(rows, step);
+        // Keep arbitrary sums in the wide step. Within it, use the existing
+        // physical chunks so that operators can still fall back to their owners.
+        std::vector<std::vector<std::size_t>> chunks;
+        for (const auto& bin : cohort_step_plan(rows, wide_step)) {
+            std::vector<std::uint32_t> counts;
+            for (const auto j : bin) counts.push_back(rows[j]);
+            for (auto& chunk : cohort_step_plan(counts, step)) {
+                for (auto& j : chunk) j = bin[j];
+                chunks.push_back(std::move(chunk));
+            }
+        }
+        return chunks;
+    }();
     std::vector<const Owner*> used;
     for (std::size_t k = 0; k < rows.size(); ++k) used.push_back(owner(k, rows[k]).get());
     std::vector<CohortStepChunk<Owner>> out;
-    for (auto& indices : cohort_step_plan(rows, step)) {
+    for (auto& indices : plan) {
         CohortStepChunk<Owner> chunk{std::move(indices), nullptr};
         if (chunk.members.size() >= 2U) {
             std::uint32_t total = 0;
@@ -194,13 +234,15 @@ std::vector<CohortStepChunk<Owner>> cohort_step_chunks(std::span<const std::uint
 // The draft rows per lane by live lanes of a cohort route whose cycle holds `budget` rows on prefix owners of at most
 // `owner_rows` rows. A shared step runs on an owner no member verifies with (cohort_step_chunks), so a lane that
 // shares holds fewer rows than the largest owner: at n >= 2 live lanes a lane gets the largest power of two
-// <= min(owner_rows / 2, budget / n) rows, alone (n = 1) up to owner_rows; minus its certain row. Entry n - 1 is the cap
+// <= min(owner_rows / 2, max(budget / n, rows_per_lane)) rows, alone (n = 1) up to owner_rows; minus its certain row.
+// A selected width may supply a per-lane floor, pricing a budget that grows in proportion to live lanes. Entry n - 1 is the cap
 // at n live lanes (serve::CohortConfig::max_draft_by_live), n = 1..max_lanes. Budget 8 gives {7, 3, 1, ...}.
 [[nodiscard]] inline std::uint32_t cohort_draft_rows_for_width(std::uint32_t budget, std::uint32_t owner_rows,
-                                                              std::uint32_t lanes) {
+                                                              std::uint32_t lanes,
+                                                              std::uint32_t rows_per_lane = 0U) {
     if (lanes == 0U) return 0U;
     const auto largest = lanes == 1U ? owner_rows : owner_rows / 2U;
-    const auto room = std::min(largest, budget / lanes);
+    const auto room = std::min(largest, std::max(budget / lanes, rows_per_lane));
     std::uint32_t rows = 1U;
     while (rows <= room / 2U) rows *= 2U;
     return rows - 1U;

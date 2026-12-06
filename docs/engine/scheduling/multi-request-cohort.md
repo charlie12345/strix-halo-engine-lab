@@ -46,8 +46,39 @@ runs draft step k of every open lane as one multi-row launch by default. This us
 multi-session draft batch, whose rows are bitwise equal to each lane's own chain. Before this,
 each lane drafted alone on its own stream and every lane read the draft layer and head again.
 A lane the batch cannot run (sampled drafts, another kernel branch) drafts alone, and the
-shared-execution witness records why (`draft_declines`). Use `STRIX_COHORT_DRAFT_BATCH=0` to
-restore per-lane chains. `STRIX_MTP_DRAFT_BATCH=0|1` still decides every route.
+shared-execution witness records why (`draft_declines`). Use `STRIX_COHORT_DRAFT_BATCH=1` to
+request batched draft chains. `STRIX_MTP_DRAFT_BATCH=0|1` still decides every route.
+
+On the Qwen4-35B-A3B HIP shared HTTP cohort, `STRIX_SERVE_COHORT_REGIMES=on` forces
+the candidate policy for measurement. For the synthesized Qwen4 bundle, set
+`STRIX_MTP_PROFILE_DRAFT_DEPTH=adaptive` to admit the 2/4/8 verify windows required
+by the shared batched HTTP route. The same setting applies to the CLI bundle.
+The candidate offers batched MTP proposals at 2–8 greedy
+decode lanes, batches one target token per lane at 9–16 lanes, and runs one target
+forward through all lanes at 17–64. In that forward, every operator finishes all its
+tiles before the next operator starts. Current HIP operator limits still apply
+(16 sessions or 32 physical R2 rows per tile), so a C64 forward can launch four tiles
+per operator. The R2 padding never becomes a committed token.
+
+The wide policy uses 32-row steps and a 64-row joint budget at 17–32 live lanes,
+and 64-row steps and a 128-row joint budget at 33–64. A wide step can hold any
+sum within its cap. Member windows stay intact and still use the native
+chunk and tile limits. Setting `STRIX_SERVE_WIDE_VERIFY=1` also allows the
+selected wide regime to price up to four physical rows per live lane, including
+the anchor. This can require multiple joint passes. Supply separate `auto`
+costs for that lever value. The legacy caps and bins still apply at up to 16 lanes.
+
+`STRIX_SERVE_COHORT_REGIMES=auto` uses `STRIX_SERVE_COHORT_REGIME_COSTS`, a comma-separated
+list of `width:incumbent_ns:candidate_ns` pairs. Supply conservative paired whole-decode
+costs per committed token for the same device, model, profile, context/workload and levers.
+Auto selects the candidate only if its cost is strictly lower at the exact live width.
+Unlisted widths and ties use the incumbent. This policy is opt-in in FAST and
+TURBO. Baseline, cohorts
+containing sampled or constrained requests, the explicit HIP packed-slots path,
+and plain cohorts that cannot bind every R2 window use the incumbent route.
+`STRIX_COHORT_TRACE_STEPS=1` shows the selected regime on the pass line.
+`STRIX_COHORT_WIDE_LOG=2` shows the operator tiles. The HTTP slot and context limits
+still come from memory admission.
 
 The lane selector handles bindings whose speculative windows run one lane per forward.
 On bindings that expose the cap, set `STRIX_SERVE_LANE_SPEC_MAX_LIVE` at server start. Above the cap it runs a cohort
@@ -227,7 +258,7 @@ tokens are compared with its own single-request run.
 | `STRIX_COHORT_ROWS=16\|32` | Global row budget per cycle: chunks of up to 8 rows in one stream of steps. |
 | `STRIX_COHORT_WIDE=gdn,qsa,head,moe,combine,inject\|all` | With a budget: the listed steps once for all chunks' rows (9..32). |
 | `STRIX_COHORT_GDN_SEGMENTS=0`, `STRIX_COHORT_DRAFT_INTERLEAVE=0` | Per-session GDN prepare/recurrence; one draft chain after another. |
-| `STRIX_COHORT_DRAFT_BATCH=0` | Served cohort route: each lane's MTP draft chain runs alone on its own stream. By default, a round of two or more lanes runs as one multi-row draft launch per step, bitwise equal per lane. |
+| `STRIX_COHORT_DRAFT_BATCH=1` | Served cohort route: request one multi-row MTP draft launch per draft step for two or more lanes. |
 | `STRIX_COHORT_SHARED_ACT_MERGED=0` | Shared-expert activation and scalar gate as one launch per session instead of one launch for the rows of every session (default; bitwise equal per row, measured 5.4 ms per cycle at 8 sessions, 1 ms at 2). A/B name `sharedact`. |
 | `STRIX_COHORT_QSA_SEGMENTS=1` | State-free QSA sub-parts once for all rows (neutral). |
 | `STRIX_COHORT_AB=1`, `STRIX_COHORT_AB_OFF=gdnseg,qsaseg,combine,draft,gdn,...` | Measurement: odd cohort cycles run without the listed features (wide families by name); mean cycle ms, tokens and tok/s per parity at exit. |

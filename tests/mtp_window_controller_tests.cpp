@@ -213,7 +213,7 @@ int main() {
                 strix::mtp_serve_joint_group_lanes(round) : 8U), "budget rule cap follows the switch above the lane bound");
             expect(strix::mtp_serve_joint_group_lanes(round) == strix::kMtpJointGroupLanesMax,
                 "default: one forward per sixteen requests above the lane bound");
-            expect(strix::kMtpJointGroupLanesMax <= strix::kCohortWideMaxSessions, "a group fits one wide cohort step");
+            expect(strix::kMtpJointGroupLanesMax <= strix::kCohortOperatorMaxSessions, "a group fits one wide cohort step");
             std::vector<unsigned> seen(count, 0U);
             const auto groups = strix::mtp_cohort_partition(count, round, cap);
             expect(groups.size() == (count + cap - 1U) / cap, "fewest groups for the cap");

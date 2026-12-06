@@ -12,6 +12,7 @@
 #include "hip_mtp_decode_bridge.hpp"
 #include "hip_mtp_cohort_backend.hpp"
 #include "strix/spec/mtp/resident_causal.hpp"
+#include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "rtx_state_import_routes.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/co_forward_policy.hpp"
@@ -559,8 +560,18 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
     const bool drafts = !strix::envcfg::flag("STRIX_QWEN_FLASH_SPEC_OFF", false);
     const bool lane_spec = serve::bind_lane_spec_opt_in("STRIX_QWEN_LANE_SPEC",
         !drafts ? "drafts-disabled" : options.baseline ? "baseline-route" : nullptr);
+    const auto env_text = [](const char* name) -> std::string_view {
+        if (const auto* value = strix::envcfg::text(name)) return value;
+        return {};
+    };
+    const auto tier = options.product_profile.profile;
+    const bool regime_eligible = !options.baseline && (tier == profile::Name::fast || tier == profile::Name::turbo) &&
+        runner.model_name() == model_data::qwen4_35b_a3b::name;
+    const auto regime_mode = regime_eligible ? std::string(env_text("STRIX_SERVE_COHORT_REGIMES")) : std::string{};
+    const auto regimes = serve::CohortRegimes::resolve(regime_mode,
+        regime_mode == "auto" ? env_text("STRIX_SERVE_COHORT_REGIME_COSTS") : std::string_view{});
     HipMtpCohortBackend backend(runner, static_cast<std::uint32_t>(options.context_tokens), wide_verify,
-                                [table](std::uint64_t id) { return table->find(id); }, lane_spec);
+                                [table](std::uint64_t id) { return table->find(id); }, lane_spec, regimes);
     serve::CohortConfig cohort;
     cohort.context_draft = false;                  // the lanes draft on the device (MTP), never the host n-gram drafter
     cohort.max_draft = drafts ? HipMtpCohortBackend::kOwnerRows - 1U : 0U;
@@ -653,10 +664,11 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
     };
     const auto extra = config.capabilities_extra;
     const bool resident_runtime = drafts && spec::causal_resident_runtime_enabled();
-    config.capabilities_extra = [extra, wide_verify, lane_spec, drafts, resident_runtime](serve::Json& out) {
+    config.capabilities_extra = [extra, wide_verify, lane_spec, drafts, resident_runtime, regime_mode](serve::Json& out) {
         if (extra) extra(out);
         out.set("scheduler", "cohort");
         out.set("wide_verify", wide_verify);
+        out.set("cohort_regimes", std::string(regime_mode.empty() ? "off" : regime_mode));
         out.set("lane_speculation", lane_spec);
         out.set("resident_draft_runtime", resident_runtime);
         out.set("speculation", drafts);

@@ -1522,6 +1522,7 @@ public:
         return slots_.empty() || !slots_.front()->parents ? 0U : slots_.front()->parents->tiled.rows;
     }
     [[nodiscard]] std::uint64_t vocabulary() const noexcept { return model_.vocab_size; }
+    [[nodiscard]] std::string_view model_name() const noexcept { return model_.name; }
     // Queue protection over the prefix store every slot shares (slot 0's session supplies the lookup identity
     // and block rows). Resolved at each call: the automatic cache attaches only after the late fit, and a
     // declined or absent cache makes both calls no-ops. The HTTP owner binds it; default OFF (envcfg lever).

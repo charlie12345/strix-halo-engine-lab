@@ -4,18 +4,18 @@
 // strix/levers_registry.inc, docs/levers/README.md), the resolved LeverSet the one profile resolver produces, and the
 // accessor launchers read instead of getenv.
 //
-// Layers, highest first:
-//   1. the environment the user started the process with (an input layer: an explicit value always wins);
-//   2. the LeverSet published by the resolver (strix::profile::apply / adapters' apply_env -> publish()).
+// Outside a request, launchers read the environment first and then the process LeverSet.
+// A request scope supplies the values already admitted for its submission. Startup-only settings stay in
+// the process layers.
 // Compatibility shim: until every read site is converted, publishing also exports the value to the process
-// environment (export_environment), so unconverted getenv sites read identical values. raw() returns the
-// environment value when one is present (identical to getenv) and the published value otherwise.
+// environment (export_environment), so unconverted getenv sites read identical values.
 //
 // Header-only, host-only, no device types.
 
 #include "strix/env_flags.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <functional>
 #include <map>
@@ -30,7 +30,8 @@
 namespace strix::levers {
 
 // One registry row (generated). type: flag|integer|number|bytes|choice|text|mixed; default: on|off|site;
-// tier: profile|diagnostic|unclassified; doc: first reference file, empty = undocumented.
+// tier: profile|exact|fast|turbo|operational|diagnostic|unclassified.
+// doc: first reference file, empty = undocumented.
 struct Desc {
     std::string_view name, type, default_value, tier, doc;
 };
@@ -111,25 +112,57 @@ struct LeverSet {
 }
 
 namespace detail {
+inline thread_local const LeverSet* request = nullptr;
+inline std::atomic<bool> has_process_values{false};
+
 struct Store {
     std::mutex mutex;
     LeverSet set;
-    // Values handed out by raw() stay valid for the process: a republished value gets a new string, the old one is
-    // kept (levers are published a handful of times per process).
-    std::map<std::string, std::vector<std::unique_ptr<const std::string>>> strings;
+    // Process values handed out by raw() stay valid across publication. A null last item marks a shim export
+    // whose value is read from the environment, including any subsequent unset.
+    std::map<std::string, std::vector<std::unique_ptr<const std::string>>, std::less<>> strings;
 };
 inline Store& store() {
     static Store s;
     return s;
 }
+inline void record(std::string_view name, std::string_view value, Source source, bool in_process) {
+    auto& s = store();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    s.set.set(std::string(name), std::string(value), source);
+    if (in_process) {
+        s.strings[std::string(name)].push_back(std::make_unique<const std::string>(value));
+        has_process_values.store(true, std::memory_order_release);
+    } else if (const auto it = s.strings.find(name); it != s.strings.end()) {
+        it->second.push_back(nullptr);
+    }
+}
 }  // namespace detail
+
+// Bind an immutable set on the submission thread. The caller owns it for the duration of the scope;
+// any pointer returned for a request value is valid only for that lifetime.
+class RequestScope {
+public:
+    explicit RequestScope(const LeverSet& set) noexcept : previous_(detail::request) {
+        detail::request = &set;
+    }
+    RequestScope(const LeverSet&&) = delete;
+    RequestScope(const RequestScope&) = delete;
+    RequestScope& operator=(const RequestScope&) = delete;
+    ~RequestScope() { detail::request = previous_; }
+
+private:
+    const LeverSet* previous_;
+};
+
+[[nodiscard]] inline const char* request_raw(std::string_view name) noexcept {
+    const auto* entry = detail::request ? detail::request->get(name) : nullptr;
+    return entry ? entry->value.c_str() : nullptr;
+}
 
 // Records one resolved value in the process LeverSet (no environment change).
 inline void publish(std::string_view name, std::string_view value, Source source = Source::resolver) {
-    auto& s = detail::store();
-    std::lock_guard<std::mutex> lock(s.mutex);
-    s.set.set(std::string(name), std::string(value), source);
-    s.strings[std::string(name)].push_back(std::make_unique<const std::string>(value));
+    detail::record(name, value, source, true);
 }
 
 // Snapshot of the process LeverSet.
@@ -148,28 +181,30 @@ inline bool export_environment(const char* key, const char* value) {
 #endif
 }
 
-// The resolver's export: publish, then (shim) export. Same signature as strix::profile::Export.
+// The resolver's compatibility export. Record the selection for receipts; launchers observe the live env.
 inline bool publish_and_export(const char* key, const char* value) {
-    publish(key, value, Source::resolver);
+    detail::record(key, value, Source::resolver, false);
     return export_environment(key, value);
 }
 
 // An adapter default applied only when the user left the switch unset (explicit environment always wins).
 inline void publish_if_unset(const char* key, const char* value) {
     if (envcfg::lookup_unrecorded(key) != nullptr) return;
-    publish(key, value, Source::adapter);
+    detail::record(key, value, Source::adapter, false);
     (void)export_environment(key, value);
 }
 
-// The accessor launchers use instead of getenv(name): nullptr when unset, like getenv. The environment value wins
-// when present (identical to getenv); otherwise the published value. Not recorded in the effective config (use the
-// envcfg helpers for recorded, validated reads).
+// The accessor launchers use instead of getenv(name): nullptr when unset. Request values override the process
+// layers for converted readers. Use envcfg helpers for recorded, validated process reads.
 [[nodiscard]] inline const char* raw(const char* name) noexcept {
+    if (const char* value = request_raw(name)) return value;
     if (const char* env = envcfg::lookup_unrecorded(name)) return env;
+    if (!detail::has_process_values.load(std::memory_order_acquire)) return nullptr;
     auto& s = detail::store();
     std::lock_guard<std::mutex> lock(s.mutex);
     const auto it = s.strings.find(name);
-    return it == s.strings.end() || it->second.empty() ? nullptr : it->second.back()->c_str();
+    if (it == s.strings.end() || it->second.empty() || !it->second.back()) return nullptr;
+    return it->second.back()->c_str();
 }
 
 }  // namespace strix::levers

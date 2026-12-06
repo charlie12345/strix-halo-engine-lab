@@ -11,6 +11,7 @@
 #include "core/short_convolution.hpp"
 #include "core/short_convolution_ring.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/levers.hpp"
 #include "strix/hip_qwen_dpp_reduce.hpp"
 #include "strix/qpf2k_defaults.hpp"
 #include "strix/cohort_step_plan.hpp"
@@ -3987,9 +3988,9 @@ void qpf2k_gdn_witness(const char* what, std::uint32_t rows) {
 }
 unsigned qpf2k_gdn_parts() {
     static const unsigned parts = [] {
-        const char* v = std::getenv("STRIX_QPF2K_GDN");
+        const char* v = ::strix::levers::raw("STRIX_QPF2K_GDN");
         if (!v || v[0] != '1') return 0U;
-        const char* p = std::getenv("STRIX_QPF2K_GDN_PARTS");
+        const char* p = ::strix::levers::raw("STRIX_QPF2K_GDN_PARTS");
         // default 55 = 23 | 32 (decay-NaN dispatch ON: exact, t5 in-engine 32K core 1434.8 -> 1287.2 + 3.7 ms flag; 32K ABA never slower)
         return p ? static_cast<unsigned>(std::atoi(p)) & 255U : 55U;
     }();
@@ -4002,7 +4003,7 @@ unsigned qpf2k_gdn_parts() {
 // cannot take keep the exact route.
 bool gdn_fp16_chunk_enabled(const GdnKnownWindowRow& first, const GdnPrefillRows& rows) {
     static const bool requested = [] {
-        const auto on = [](const char* name) { const char* v = std::getenv(name); return v && v[0] == '1'; };
+        const auto on = [](const char* name) { const char* v = ::strix::levers::raw(name); return v && v[0] == '1'; };
         return strix::prefill_option_enabled(strix::PrefillOption::gdn_fp16_chunk) && !on("STRIX_QPF2K_GDN_CHECK") &&
             !on("STRIX_GDN_PREFILL_CHECK");
     }();
@@ -4091,7 +4092,7 @@ Qpf2kWitnessScratch qpf2k_witness_scratch(hipStream_t stream, std::uint64_t stat
 // decay-NaN dispatch) + bit 256 by default (Opt 374, qpf2k_kr_opt); G 8 / 16 run Opt 6 (bench: slower).
 unsigned qpf2k_kr_g() {
     static const unsigned g = [] {
-        const char* v = std::getenv("STRIX_QPF2K_GDN_KR_G");
+        const char* v = ::strix::levers::raw("STRIX_QPF2K_GDN_KR_G");
         const int x = v ? std::atoi(v) : 4;
         return x == 16 ? 16U : x == 8 ? 8U : 4U;
     }();
@@ -4102,7 +4103,7 @@ template <unsigned G> constexpr unsigned kQpf2kKrOpt = G == 4U ? 118U : 6U;
 // alternating pairs, receipts == BASE); STRIX_QPF2K_GDN_KR_OPT=118 restores Opt 118; 886 / 1398 are NO-GAIN variants.
 unsigned qpf2k_kr_opt() {
     static const unsigned opt = [] {
-        const char* v = std::getenv("STRIX_QPF2K_GDN_KR_OPT");
+        const char* v = ::strix::levers::raw("STRIX_QPF2K_GDN_KR_OPT");
         return v && std::strcmp(v, "1398") == 0 ? 1398U : v && std::strcmp(v, "886") == 0 ? 886U : v && std::strcmp(v, "118") == 0 ? 118U : 374U;
     }();
     return opt;
@@ -4381,7 +4382,7 @@ void enqueue_gdn_prefill_core_rows(const std::vector<std::array<GdnKnownWindowRo
             static const bool chunk16_on = qpf2k::long_context_item_enabled("STRIX_QPF2K_GDN_CHUNK16", false);
             static const bool chunk16_forced = strix::envcfg::flag("STRIX_QPF2K_GDN_CHUNK16", false);
             static const std::uint32_t chunk16_max_rows = [] {
-                const char* v = std::getenv("STRIX_QPF2K_GDN_CHUNK16_MAX_ROWS");
+                const char* v = ::strix::levers::raw("STRIX_QPF2K_GDN_CHUNK16_MAX_ROWS");
                 const long long n = v ? std::atoll(v) : static_cast<long long>(kQpf2kChunk16MaxRows);
                 return n >= 0 && n <= 0xffffffffLL ? static_cast<std::uint32_t>(n) : kQpf2kChunk16MaxRows;
             }();
@@ -4718,7 +4719,7 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
     // Q8 projections run W rows per launch (64/32/16, R1-exact wide q8_rows; each weight byte is
     // read from DRAM about once per launch). STRIX_PREFILL_GDN_WIDE=8 keeps 8-row projections.
     static const std::uint32_t wide_env = [] {
-        const char* v = std::getenv("STRIX_PREFILL_GDN_WIDE");
+        const char* v = ::strix::levers::raw("STRIX_PREFILL_GDN_WIDE");
         const int n = v ? std::atoi(v) : 64;
         return n == 8 || n == 16 || n == 32 ? static_cast<std::uint32_t>(n) : 64U;
     }();
@@ -4727,7 +4728,7 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
     const auto wide = config.capability_prompt_f16 ? 64U : wide_env;
     // STRIX_PREFILL_DENSE_A8_ROWS = 64 / 128 / 256 (default): rows per dense A8 projection launch.
     static const std::uint32_t dense_env = [] {
-        const char* v = std::getenv("STRIX_PREFILL_DENSE_A8_ROWS");
+        const char* v = ::strix::levers::raw("STRIX_PREFILL_DENSE_A8_ROWS");
         const int n = v ? std::atoi(v) : 256;
         return n == 64 || n == 128 ? static_cast<std::uint32_t>(n) : 256U;
     }();
@@ -4804,7 +4805,7 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
         check_hip(hipGetLastError(), "GDN prefill Q8 output projection launch");
     };
     static const std::uint32_t dense_rows_env = [] {
-        const char* v = std::getenv("STRIX_INTPREFILL_DENSE_ROWS");
+        const char* v = ::strix::levers::raw("STRIX_INTPREFILL_DENSE_ROWS");
         const int n = v ? std::atoi(v) : 0;
         return n == 512 || n == 1024 ? static_cast<std::uint32_t>(n) : 0U;
     }();
@@ -4910,7 +4911,7 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
     Qpf2kCore16Route core16;
     const auto prepare_core16 = [&]() {
         static const auto minimum = [] {
-            const char* v = std::getenv("STRIX_QPF2K_GDN_CORE16_MIN_ROWS");
+            const char* v = ::strix::levers::raw("STRIX_QPF2K_GDN_CORE16_MIN_ROWS");
             const int n = v ? std::atoi(v) : 2048;
             return n >= 0 ? static_cast<std::uint32_t>(n) : 2048U;
         }();
@@ -4930,7 +4931,7 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
         if (!q8_rows::tiled::supported(out, count, q8_rows::tiled::kPre)) return false;
         core16.form = static_cast<decltype(core16.form)>(strix::env_choice("STRIX_QPF2K_GDN_CORE16_FORM", 4, {"0", "1", "2", "3", "4"}));
         static const auto raster = [] {
-            const char* v = std::getenv("STRIX_QPF2K_GDN_CORE16_RASTER");
+            const char* v = ::strix::levers::raw("STRIX_QPF2K_GDN_CORE16_RASTER");
             const int n = v ? std::atoi(v) : 2;
             return n >= 1 && n <= 64 ? static_cast<unsigned>(n) : 2U;
         }();
@@ -5173,7 +5174,7 @@ void enqueue_gdn_window(const GdnWindowLayer& layer, std::span<const GdnWindowRo
         // just before and write only beta/gate, so they may run alongside it. STRIX_GDN_GATES_ANYORDER=0|1
         // (measurement) sets this launch alone.
         static const bool any_order = [] {
-            const char* v = std::getenv("STRIX_GDN_GATES_ANYORDER");
+            const char* v = ::strix::levers::raw("STRIX_GDN_GATES_ANYORDER");
             return v && (v[0] == '0' || v[0] == '1') ? v[0] == '1' : strix_any_order_enabled();
         }();
         const auto gates = [&]<class Weight>() {
@@ -5203,7 +5204,7 @@ void enqueue_gdn_window(const GdnWindowLayer& layer, std::span<const GdnWindowRo
     check_hip(hipGetLastError(), "GDN window prepare launch");
     // STRIX_GDN_WINDOW_COLUMNS=4|2: fewer value columns per wave (more waves, shorter serial chains; same sums).
     static const std::uint32_t window_columns = [] {
-        const char* v = std::getenv("STRIX_GDN_WINDOW_COLUMNS");
+        const char* v = ::strix::levers::raw("STRIX_GDN_WINDOW_COLUMNS");
         const int n = v ? std::atoi(v) : 8;
         return static_cast<std::uint32_t>(n == 4 || n == 2 ? n : 8);
     }();
@@ -5212,7 +5213,7 @@ void enqueue_gdn_window(const GdnWindowLayer& layer, std::span<const GdnWindowRo
             // Alternate recurrence organizations retain their own mapping.
             static const bool alternate = [] {
                 const bool tiled = gdn_window_tiled_enabled();
-                const char* scatter = std::getenv("STRIX_QKERN_GDN_SCATTER");
+                const char* scatter = ::strix::levers::raw("STRIX_QKERN_GDN_SCATTER");
                 return tiled || (scatter && scatter[0] == '1');
             }();
             if (!alternate) {
@@ -5528,7 +5529,7 @@ static void enqueue_gdn_window_segments(std::span<const GdnWindowCohortSegment> 
         small_weight_kind(layer.a_type), shape.key_heads, shape.value_heads, shape.head_dim, config.model.gdn_qk_l2_epsilon);
     check_hip(hipGetLastError(), "GDN cohort segments prepare launch");
     static const std::uint32_t window_columns = [] {
-        const char* v = std::getenv("STRIX_GDN_WINDOW_COLUMNS");
+        const char* v = ::strix::levers::raw("STRIX_GDN_WINDOW_COLUMNS");
         const int n = v ? std::atoi(v) : 8;
         return static_cast<std::uint32_t>(n == 4 || n == 2 ? n : 8);
     }();
@@ -5585,7 +5586,7 @@ void gdn_window_cohort_enqueue(std::span<const GdnWindowCohortSegment> segments,
     // STRIX_COHORT_GDN_SPLIT=1 selects the split; the default stays the padded 16 / 32-row launch until a served
     // cohort of 9..15 / 17..31 rows has passed the bitwise gate (the lockstep CLI cohorts never exceed 8 rows per
     // call). In-process A/B: STRIX_COHORT_AB_OFF=gdnsplit.
-    static const bool split = [] { const char* v = std::getenv("STRIX_COHORT_GDN_SPLIT"); return v && v[0] == '1'; }();
+    static const bool split = [] { const char* v = ::strix::levers::raw("STRIX_COHORT_GDN_SPLIT"); return v && v[0] == '1'; }();
     if (count > gdn_window_max_rows && (!split || known_window_cohort_feature_off("gdnsplit")))
         plan = {{{0U, count <= 16U ? 16U : 32U}}};
     const auto padded = plan[0].rows > count ? plan[0].rows : count;

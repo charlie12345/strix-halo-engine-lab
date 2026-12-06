@@ -4,6 +4,7 @@
 #include "strix/numeric/bf16_bits.hpp"
 #include "core/gemv_tree.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/levers.hpp"
 #include "core/row_layout.hpp"
 #include "strix/hip_qwen_dpp_reduce.hpp"
 #include "strix/moe_route_bf16.hpp"
@@ -3002,7 +3003,7 @@ __global__ void known_moe_prefill_finish_kernel(KnownMoePrefillDevice view, std:
 // STRIX_QPF2K_MOE_MC: 0/unset base merge + commit, 1 merge+commit (decoder default), 2 also writes the accumulation.
 unsigned prefill_merge_commit(bool gsq) {
     static const unsigned mode = [] {
-        const char* v = std::getenv("STRIX_QPF2K_MOE_MC");
+        const char* v = ::strix::levers::raw("STRIX_QPF2K_MOE_MC");
         const unsigned m = v && (v[0] == '1' || v[0] == '2') && v[1] == '\0' ? static_cast<unsigned>(v[0] - '0') : 0U;
         return m;
     }();
@@ -3768,7 +3769,7 @@ bool moe_experts_known_window_rows_launch_combined(std::span<const ExecutionDisp
     const auto prepared=prepare_known_moe_rows(rows,config,workspace);
     const auto count=static_cast<std::uint32_t>(rows.size());
     const auto decline=[](const char* why) {
-        if (std::getenv("STRIX_WINDOW_FOLD_VERBOSE")) std::fprintf(stderr, "window commit + combine fold declined: %s\n", why);
+        if (::strix::levers::raw("STRIX_WINDOW_FOLD_VERBOSE")) std::fprintf(stderr, "window commit + combine fold declined: %s\n", why);
         return false;
     };
     if (combine_shared.size()!=count || combine_routed.size()!=count || combine_output.size()!=count)

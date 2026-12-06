@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 
 namespace {
 int failures = 0;
@@ -32,11 +33,14 @@ int main() {
     for (const auto& d : reg) {
         check(d.name.starts_with("STRIX_"), "registry names are STRIX_*");
         check(d.default_value == "on" || d.default_value == "off" || d.default_value == "site", "default column");
-        check(d.tier == "profile" || d.tier == "diagnostic" || d.tier == "unclassified", "tier column");
+        check(d.tier == "profile" || d.tier == "exact" || d.tier == "fast" || d.tier == "turbo" ||
+              d.tier == "operational" || d.tier == "diagnostic" || d.tier == "unclassified", "tier column");
         if (failures) break;
     }
     check(lv::find("STRIX_BASELINE") != nullptr, "find a known switch");
     check(lv::find("STRIX_NO_SUCH_SWITCH_EVER") == nullptr, "find an unknown switch");
+    const auto* grouped_qsa = lv::find("STRIX_QSA_WINDOW_ATTN_V2");
+    check(grouped_qsa && grouped_qsa->tier == "exact", "site-default grouped QSA has an EXACT identity");
 
     lv::LeverSet a, b;
     a.set("STRIX_B", "1");
@@ -67,8 +71,32 @@ int main() {
     (void)::setenv(key, "5", 1);
 #endif
     check(std::strcmp(lv::raw(key), "5") == 0, "environment wins");
-    // Published value is served when the environment no longer carries it (the state after the shim is removed).
+
+    lv::LeverSet request, nested;
+    request.set(key, "9");
+    nested.set(key, "");
+    {
+        const lv::RequestScope scope(request);
+        check(lv::raw(key) && std::strcmp(lv::raw(key), "9") == 0, "request value wins on the submission thread");
+        bool worker_unchanged = false;
+        std::thread worker([&] {
+            const char* value = lv::raw(key);
+            worker_unchanged = value && std::strcmp(value, "5") == 0;
+        });
+        worker.join();
+        check(worker_unchanged, "another submission thread retains the process value");
+        check(std::strcmp(std::getenv(key), "5") == 0, "request scope leaves the environment alone");
+        {
+            const lv::RequestScope inner(nested);
+            check(lv::raw(key) && *lv::raw(key) == '\0', "explicit empty request value stays present");
+        }
+        check(lv::raw(key) && std::strcmp(lv::raw(key), "9") == 0, "nested scope restores its caller");
+    }
+    check(lv::request_raw(key) == nullptr && std::strcmp(lv::raw(key), "5") == 0, "scope restores the process view");
+    // Scoped legacy arms can erase an earlier export. Only a value published directly supplies a fallback.
     unset(key);
+    check(lv::raw(key) == nullptr, "unset of a compatibility export stays unset");
+    lv::publish(key, "7");
     check(lv::raw(key) && std::strcmp(lv::raw(key), "7") == 0, "published value without environment");
     if (failures == 0) std::puts("levers tests: ok");
     return failures == 0 ? 0 : 1;

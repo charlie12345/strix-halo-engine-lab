@@ -21,6 +21,7 @@ class PleHostExposureTest(unittest.TestCase):
         self.assertEqual(result["upper_idle_intervals_ns"], [(1009, 1031), (1059, 1060), (1084, 1092)])
         self.assertEqual(result["upper_ns"], 31)
         self.assertEqual(result["copy_overlap_with_upper_ns"], 2)
+        self.assertEqual(result["host_ns_by_phase"]["staged-gather"], 30)
 
     def test_overlap_and_threshold(self):
         def run(gather_end):
@@ -42,6 +43,9 @@ class PleHostExposureTest(unittest.TestCase):
     def test_no_kernels_or_wrong_clock_window(self):
         with self.assertRaisesRegex(ValueError, "no kernel activity"):
             exposure([], [(5, 15)], [], 50, 100, 1, 0, 0)
+        host = [("inline-hash", 0, 1, 0, 1), ("inline-gather", 0, 1, 1, 2)]
+        with self.assertRaisesRegex(ValueError, "after clock alignment"):
+            exposure(host, [(3, 10)], [], 0, 10, 1, 100, 1)
 
 
 if __name__ == "__main__":

@@ -85,6 +85,7 @@ def exposure(host, kernels, copies, start, end, rows, offset, uncertainty):
     copy_busy = list(intersection(union(copies), window))
 
     hash_coverage, gather_coverage, work, candidate = [], [], [], []
+    stages = {}
     staged = {}
     joins = []
     for phase, first, count, begin, finish in host:
@@ -95,6 +96,7 @@ def exposure(host, kernels, copies, start, end, rows, offset, uncertainty):
         if phase in ("inline-gather", "staged-gather"):
             gather_coverage.append((first, first + count))
         shifted = (begin + offset, finish + offset)
+        stages.setdefault(phase, []).append(shifted)
         if phase in ("inline-hash", "inline-gather", "stage-join"):
             work.append((shifted[0] - uncertainty, shifted[1] + uncertainty))
         if phase in ("inline-hash", "inline-gather"):
@@ -108,6 +110,9 @@ def exposure(host, kernels, copies, start, end, rows, offset, uncertainty):
         candidate.extend(intersection([join], union(staged.get(block, []))))
     if union(hash_coverage) != [(0, rows)] or union(gather_coverage) != [(0, rows)]:
         raise ValueError("PLE hash/gather intervals do not cover the full prompt")
+    aligned = union((a - uncertainty, b + uncertainty) for intervals in stages.values() for a, b in intervals)
+    if not any(intersection(aligned, window)):
+        raise ValueError("no PLE host intervals overlap the prefill window after clock alignment")
     upper = list(intersection(union(work), kernel_idle))
     candidate = list(intersection(union(candidate), kernel_idle))
     duration = end - start
@@ -117,6 +122,8 @@ def exposure(host, kernels, copies, start, end, rows, offset, uncertainty):
         "kernel_busy_ns": sum(b - a for a, b in kernel_busy),
         "kernel_idle_ns": sum(b - a for a, b in kernel_idle),
         "copy_overlap_with_upper_ns": sum(b - a for a, b in intersection(upper, copy_busy)),
+        "host_ns_by_phase": {phase: sum(b - a for a, b in union(intervals))
+                             for phase, intervals in sorted(stages.items())},
         "upper_ns": total_upper,
         "upper_pct": 100 * total_upper / duration,
         "upper_below_two_percent": 50 * total_upper < duration,

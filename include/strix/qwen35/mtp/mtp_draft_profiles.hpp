@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 
 #include "strix/model_data/qwen4_35b_a3b.hpp"
@@ -43,14 +44,37 @@ struct MtpDraftTarget {
     // and window rows). Measured on Qwen4 C1: depth 1 beats plain, depth 3 does not until the window rows are
     // weight-shared (per-row Q5_1 down, rows projections); the controller still runs inside this cap.
     std::uint32_t default_draft_depth = 0;
+    // Static draft vocabulary of a target without a shipped draft-vocab directory (0 = none: the full head or the
+    // context head above). BPE ids are merge-rank ordered, so the ids below draft_prefix_rows are the frequent ones;
+    // [draft_control_first, draft_control_end) are the tokenizer's added/control ids (rows from draft_control_end to
+    // the head's padded row count are padding, not ids). The bundle passes them as the --mtp-draft-vocab spec
+    // "prefix:P,controls:C-E" (mtp_draft_prefix_vocabulary_spec) together with the context head (prompt and output
+    // ids outside the base set); the rows keep the target's Q8_0 head (no Q4 copy). Drafts are verified by the
+    // target, so this changes acceptance and draft cost, never the emitted tokens.
+    std::uint32_t draft_prefix_rows = 0, draft_control_first = 0, draft_control_end = 0;
 };
+// The --mtp-draft-vocab spec of a target's static prefix vocabulary (empty when the target has none).
+[[nodiscard]] inline std::string mtp_draft_prefix_vocabulary_spec(const MtpDraftTarget& target) {
+    if (!target.draft_prefix_rows) return {};
+    auto spec = "prefix:" + std::to_string(target.draft_prefix_rows);
+    if (target.draft_control_end > target.draft_control_first)
+        spec += ",controls:" + std::to_string(target.draft_control_first) + "-" + std::to_string(target.draft_control_end);
+    return spec;
+}
 inline constexpr MtpDraftTarget mtp_flash_next_target{"qwen4exp", 48U, 2560U, true};  // models/qwen3.8-flash-next.toml
 // models/qwen4-35b-a3b.toml (same pack architecture, its own geometry: drafts never cross targets). Its drafted rows
 // are verified in the same compiled window once the capability prompt route admits the contract's rows families
 // (qwen_lever::prompt_capability); that route is on by default (STRIX_QWEN_PROMPT_CAPABILITY=0 = off, hip_decode_options).
+// Draft vocabulary: the 98304 most frequent BPE ids plus the 33 added tokens 248044 (<|endoftext|>, also eos) ..
+// 248076 (<|audio_pad|>) of the official tokenizer_config.json added_tokens_decoder; the head's rows
+// 248077..248319 are padding to the 248320-row vocab. Base set: 98337 Q8_0 rows (of 248320).
 inline constexpr MtpDraftTarget mtp_qwen4_35b_a3b_target{"qwen4exp",
     static_cast<std::uint64_t>(model_data::qwen4_35b_a3b::dims::layers),
-    static_cast<std::uint64_t>(model_data::qwen4_35b_a3b::dims::hidden), true, true, false, 1U};
+    static_cast<std::uint64_t>(model_data::qwen4_35b_a3b::dims::hidden), true, true, false, 1U,
+    98304U, 248044U, 248077U};
+static_assert(mtp_qwen4_35b_a3b_target.draft_control_end <= model_data::qwen4_35b_a3b::dims::vocab &&
+              mtp_qwen4_35b_a3b_target.draft_prefix_rows < mtp_qwen4_35b_a3b_target.draft_control_first,
+              "the Qwen4 draft vocabulary ids lie inside the target vocabulary");
 
 struct MtpDraftProfile {
     std::string_view name;

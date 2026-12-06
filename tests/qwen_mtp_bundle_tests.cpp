@@ -366,29 +366,65 @@ int main(int argc,char** argv) try {
             require(built_map.count(key) && (key=="--mtp-draft-vocab"?built_map[key]=="auto:draft-vocab":built_map[key]==expected),
                 "registry bundle equals the recipe option");
         }
+        // Flash-Next without a shipped directory: the same bundle minus the draft vocabulary (2 words), context head kept.
+        {
+            auto bare=inputs;bare.vocabulary_dir.clear();
+            const auto flash=profile_mtp_bundle_arguments(*find_mtp_draft_profile("distill-g"),bare);
+            auto expected=built.argv;
+            const auto at=std::find(expected.begin(),expected.end(),std::string("--mtp-draft-vocab"));
+            require(at!=expected.end() && at+1!=expected.end() && *(at+1)=="auto:draft-vocab","Flash-Next bundle names its directory");
+            expected.erase(at,at+2);
+            require(flash.argv==expected && flash.path==built.path,"Flash-Next bundle without a directory is unchanged");
+            require(mtp_draft_prefix_vocabulary_spec(mtp_flash_next_target).empty(),"Flash-Next has no prefix vocabulary");
+        }
         // Qwen4-35B-A3B verifies in the batched window (HC rows: Q8_0 injection trait; routed union: the exact grouped
-        // profile without A8) with the full Q8 draft head and draft depth 1 (window rows 2).
+        // profile without A8) at draft depth 1 (window rows 2). Its draft head is the static prefix vocabulary (the
+        // 98304 most frequent BPE ids plus the 33 added ids 248044..248076) plus the context head over Q8_0 rows.
         inputs.sidecar="qwen4-35b-a3b-mtp-q8_0.gguf";inputs.vocabulary_dir.clear();
         const auto q4=profile_mtp_bundle_arguments(*find_mtp_draft_profile("qwen4-base"),inputs);
-        bool union_rows=false,hyper_rows=false,context_head=false,chain=false,pinned=false;
+        bool union_rows=false,hyper_rows=false,q4_rows=false,chain=false,pinned=false;
         std::map<std::string,std::string> q4_map;
         for(std::size_t k=0;k<q4.argv.size();++k) {
             const auto& argument=q4.argv[k];
             union_rows|=argument=="--mtp-window-expert-union";
             hyper_rows|=argument=="--mtp-window-hyper-mix";
-            context_head|=argument=="--mtp-draft-context-vocab" || argument=="--mtp-draft-q4";
+            q4_rows|=argument=="--mtp-draft-q4";
             chain|=argument=="--mtp-draft-chain";
             pinned|=argument==std::string(find_mtp_draft_profile("qwen4-base")->sidecar_sha256);
             if(argument.starts_with("--") && k+1<q4.argv.size() && !q4.argv[k+1].starts_with("--")) q4_map[argument]=q4.argv[k+1];
         }
-        // kept: the union (Qwen4 window rows on the exact grouped profile) and the HC rows (Q8_0 injection trait);
-        // dropped: the draft vocabulary (2 words) and the context head (context vocab 2 words, Q4 head switch 1 or 2
-        // words): the full Q8 draft head
-        require(union_rows && hyper_rows && !context_head && chain && pinned &&
-                (q4.argv.size()+5U==built.argv.size() || q4.argv.size()+6U==built.argv.size()),
-            "the Qwen4 registry bundle drops exactly the draft vocabulary and context head options");
+        // kept: the union, the HC rows, the context head; the draft vocabulary is the prefix spec; dropped: the Q4 copy
+        require(union_rows && hyper_rows && !q4_rows && chain && pinned && q4.argv.size()+1U==built.argv.size(),
+            "the Qwen4 registry bundle drops exactly the Q4 draft head switch");
+        require(q4_map["--mtp-draft-vocab"]=="prefix:98304,controls:248044-248077" &&
+                q4_map["--mtp-draft-context-vocab"]=="4096", "the Qwen4 registry bundle carries the prefix vocabulary");
         require(q4_map["--mtp-candidate-depth"]=="1" && q4_map["--mtp-target-window-rows"]=="2" &&
                 q4_map["--mtp-target-window-rows-set"]=="2", "the Qwen4 registry bundle drafts at depth 1 (2-row window)");
+        // The resolved base set: [0,98304) then [248044,248077), sorted and unique; the padding rows are not ids.
+        {
+            const auto vocabulary=static_cast<std::uint32_t>(model_data::qwen4_35b_a3b::dims::vocab);
+            std::string chosen;
+            const auto spec=HipMtpDraftHead::resolve_vocabulary_spec(q4_map["--mtp-draft-vocab"],std::vector<std::uint32_t>{1U,2U},
+                vocabulary,chosen);
+            require(spec==q4_map["--mtp-draft-vocab"] && chosen==spec,"a range spec resolves to itself");
+            const auto ids=HipMtpDraftHead::read_token_file(spec,vocabulary);
+            bool exact=ids.size()==98337U && std::is_sorted(ids.begin(),ids.end()) &&
+                std::adjacent_find(ids.begin(),ids.end())==ids.end();
+            for(std::uint32_t i=0;exact && i<98304U;++i) exact=ids[i]==i;
+            for(std::uint32_t i=0;exact && i<33U;++i) exact=ids[98304U+i]==248044U+i;
+            require(exact,"the Qwen4 base set is [0,98304) U [248044,248077)");
+            require(HipMtpDraftHead::read_token_file("prefix:4,controls:2-6,prefix:3",vocabulary)==
+                    std::vector<std::uint32_t>{0U,1U,2U,3U,4U,5U},"ranges union in list order");
+            require(HipMtpDraftHead::read_token_file("controls:248318",vocabulary)==
+                    std::vector<std::uint32_t>{248318U,248319U},"an open control range runs to the vocabulary");
+            refuses([&]{(void)HipMtpDraftHead::read_token_file("prefix:248321",vocabulary);});
+            refuses([&]{(void)HipMtpDraftHead::read_token_file("controls:9-9",vocabulary);});
+            refuses([&]{(void)HipMtpDraftHead::read_token_file("prefix:12x",vocabulary);});
+            refuses([&]{(void)HipMtpDraftHead::read_token_file("prefix:",vocabulary);});
+            require(mtp_draft_vocabulary_ranges_only(spec) && !mtp_draft_vocabulary_ranges_only("prefix:4,core32k.bin") &&
+                    !mtp_draft_vocabulary_ranges_only("") && !mtp_draft_vocabulary_ranges_only("auto:draft-vocab"),
+                "range-only vocabulary lists are recognised");
+        }
     }
     write(sidecar,"bad");refuses([&]{parse(base);});
     const auto cache=dir/"cache";int dumps=0;

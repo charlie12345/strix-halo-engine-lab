@@ -154,6 +154,7 @@ struct PreparedEagerExecution::Impl {
         result.state = request.state;
         result.completion_order = order;
         ExecutionSharedGate shared_gate;
+        ExecutionRouteValidation route_validation;
         for (const auto& step : compiled.execution.steps) {
             const auto& binding = compiled.bindings.bindings[step.id];
             const auto& io = compiled.io.steps[step.id];
@@ -180,6 +181,7 @@ struct PreparedEagerExecution::Impl {
             context.input_tokens = request.input_tokens;
             context.position = request.position;
             context.shared_gate = &shared_gate;
+            context.route_validation = &route_validation;
             if (binding.host_or_runtime_step) {
                 dispatcher.dispatch_runtime_step(context);
                 ++result.runtime_steps;

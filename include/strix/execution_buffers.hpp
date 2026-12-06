@@ -31,6 +31,7 @@ struct ExecutionBufferRequest {
     // then sized for FP32 elements).
     std::uint32_t stream_element_bytes = 0;
     bool fp32_router_input = false;
+    bool moe_route_validation = false;
 };
 
 struct ExecutionBufferPlan {

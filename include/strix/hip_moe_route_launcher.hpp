@@ -94,6 +94,9 @@ std::array<double, 4> router_prefill_select_selftest(std::uint32_t flavor, std::
     std::uint32_t top_k, bool normalize, std::uint32_t seed, std::uint32_t bench_reps);
 
 // Layer fixture arms use the production staged router and scalar kernel.
+// Compare the incumbent wave selection with its validated serial trait.
+void router_validation_fixture_select(const float* logits, std::uint32_t experts, std::uint32_t top_k,
+    std::uint32_t* ids, float* selected, std::uint32_t* local, std::uint32_t* aggregate, void* stream);
 void router_shared_gate_fixture_step(const std::uint16_t*, const void*, bool bf16, float* logits,
     std::uint32_t width, std::uint32_t experts, std::uint32_t top_k,
     std::uint32_t* ids, float* selected, const float* extra_row, float* shared_gate);

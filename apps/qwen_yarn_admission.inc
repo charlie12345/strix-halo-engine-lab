@@ -152,6 +152,7 @@ inline constexpr std::array yarn_environment_rules{
     // R1 GDN preparation has no rotary arithmetic; QSA norm/RoPE is unchanged.
     YarnEnvironmentRule{"STRIX_QWEN_DECODE_FUSE", YarnEnvironmentClass::nonrotary, "0|1"},
     // Serial MoE glue launches (clear, route checks, quantizer, merge, scan, commit, status) perform no rotation.
+    YarnEnvironmentRule{"STRIX_MOE_ROUTE_VALIDATE_FUSED", YarnEnvironmentClass::nonrotary, ""},
     YarnEnvironmentRule{"STRIX_MOE_R1_GLUE_FUSE", YarnEnvironmentClass::nonrotary, ""},
     // Last-layer cache-only QSA step (strix/qsa_cache_only.hpp): its only rotary site is the k norm/rope of the
     // full step (norm_rope group/wave/per-set kernels under with_qwen_rotary) with the q / index-query heads left out.

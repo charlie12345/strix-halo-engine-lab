@@ -2824,11 +2824,56 @@ struct HipPleKnownWindow::Impl {
         return launch_wave8_rows_count<Kind>(count, gathered, in_stride, key_weights, width, expanded, keys, hip_execution_stream()) &&
             launch_wave8_rows_count<Kind>(count, gathered, in_stride, value_weights, width, hidden, values, hip_execution_stream());
     }
+    // Dense key/value weights the wave8 rows path does not admit (F16, F32, or BF16 operands off its
+    // alignment): count <= 8 rows; false for other kinds (rows project one by one).
+    bool project_rows_dense(const PreparedPleLaunch& p, const std::uint16_t* gathered, std::uint32_t count, std::uint32_t first) const {
+        const auto width = static_cast<std::uint32_t>(config.model.ple_embed_dim);
+        const auto expanded = static_cast<std::uint32_t>(p.expanded), hidden = static_cast<std::uint32_t>(config.model.hidden_size);
+        const auto in_stride = static_cast<std::uint32_t>(stride / sizeof(std::uint16_t));
+        float* keys = projections + static_cast<std::uint64_t>(first) * expanded;
+        float* values = projections + static_cast<std::uint64_t>(max_rows) * expanded + static_cast<std::uint64_t>(first) * hidden;
+        const auto key_kind = weight_kind(p.tensors.key.manifest->ggml_type), value_kind = weight_kind(p.tensors.value.manifest->ggml_type);
+        if (key_kind == value_kind && (key_kind == WeightKind::bf16 || key_kind == WeightKind::f16 || key_kind == WeightKind::f32)) {
+            // Dense key/value weights: the per-row projection's tree GEMV (rows_kernel<ProjectBf16ToFp32<Kind>>) over up
+            // to four rows per weight pass (gemv_tree::multi_rows_kernel; each row's leaves and tree unchanged).
+            const auto dense = [&]<WeightKind Kind>() {
+                for (std::uint32_t done = 0; done < count;) {
+                    const auto n = std::min<std::uint32_t>(4U, count - done);
+                    const auto* in = gathered + static_cast<std::uint64_t>(done) * in_stride;
+                    const auto pass = [&]<unsigned R>() {
+                        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(core::gemv_tree::multi_rows_kernel<ProjectBf16ToFp32<Kind>, R>),
+                            dim3(expanded), dim3(kThreads), 0, hip_execution_stream(), in, in_stride,
+                            reinterpret_cast<const void*>(p.tensors.key.runtime->address), width, expanded,
+                            keys + static_cast<std::uint64_t>(done) * expanded, expanded);
+                        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(core::gemv_tree::multi_rows_kernel<ProjectBf16ToFp32<Kind>, R>),
+                            dim3(hidden), dim3(kThreads), 0, hip_execution_stream(), in, in_stride,
+                            reinterpret_cast<const void*>(p.tensors.value.runtime->address), width, hidden,
+                            values + static_cast<std::uint64_t>(done) * hidden, hidden);
+                    };
+                    switch (n) {
+                    case 1: pass.template operator()<1U>(); break;
+                    case 2: pass.template operator()<2U>(); break;
+                    case 3: pass.template operator()<3U>(); break;
+                    default: pass.template operator()<4U>(); break;
+                    }
+                    done += n;
+                }
+            };
+            if (count == 0U || count > 8U) return false;
+            if (key_kind == WeightKind::bf16) dense.template operator()<WeightKind::bf16>();
+            else if (key_kind == WeightKind::f16) dense.template operator()<WeightKind::f16>();
+            else dense.template operator()<WeightKind::f32>();
+            check_hip(hipGetLastError(), "known-window PLE dense rows projection launch");
+            return true;
+        }
+        return false;
+    }
     // Key and value projections of count <= 8 rows (Q8_0 or BF16 key/value weights), each weight row
     // read once per launch; false when the weights or operands do not fit (rows project one by one).
     bool project_rows(const PreparedPleLaunch& p, const std::uint16_t* gathered, std::uint32_t count, std::uint32_t first = 0U) const {
         const auto kind = wave8_rows_kind(p, gathered);
-        if (!kind || count == 0U || count > 8U) return false;
+        if (count == 0U || count > 8U) return false;
+        if (!kind) return project_rows_dense(p, gathered, count, first);
         if (*kind == WeightKind::bf16) project_rows_wave8<WeightKind::bf16>(p, gathered, count, false, first);
         else project_rows_wave8<WeightKind::q8_0>(p, gathered, count, false, first);
         check_hip(hipGetLastError(), "known-window PLE rows projection launch");

@@ -25,6 +25,7 @@
 namespace strix {
 namespace {
 void require(bool ok,const char* msg){if(!ok)throw std::invalid_argument(msg);}
+bool draft_batch_verify();
 // STRIX_SERVE_RECEIPT=1: wall time this thread spent proposing drafts since the last hip_mtp_take_serve_draft_ms().
 // The outermost scope counts; with the switch unset no clock is read.
 double& serve_draft_ms(){thread_local double ms=0.0;return ms;}
@@ -114,6 +115,10 @@ struct HipMtpGreedyRuntime::Impl {
     // STRIX_MTP_DRAFT_DEPTH_MAX=N (opt-in, drafts only) or set_draft_depth_max: predictor drafts per cycle at most.
     std::uint32_t depth_max=[]{const char* v=envcfg::lookup_unrecorded("STRIX_MTP_DRAFT_DEPTH_MAX");
         const auto n=v?std::atoi(v):0;return n>0?static_cast<std::uint32_t>(n):0U;}();
+    const spec::MtpDepthPolicy depth_policy=spec::configured_mtp_depth_policy();
+    [[nodiscard]] spec::MtpDepthPolicy cycle_depth_policy() const noexcept {
+        return depth_policy.fixed() && mtp->draft_head() && !target->token_sampler()?depth_policy:spec::MtpDepthPolicy{};
+    }
     Impl(std::shared_ptr<HipMtpRuntime> m,QualifiedMtpDraftPlan q,ActivatedMtpDraftPlan a,
          std::shared_ptr<HipMtpTargetHidden> t,SerialSessionContext& s,const ExecutionRuntimeResources& r,
          DirectLaunchDispatcher& d,std::shared_ptr<const void> o)
@@ -201,7 +206,11 @@ void HipMtpGreedyRuntime::set_draft_depth_max(std::uint32_t n) {
     auto& i=*impl_;require(!i.busy,"MTP draft depth cap is set between cycles");
     i.depth_max=n;
 }
-std::uint32_t HipMtpGreedyRuntime::draft_depth_max() const noexcept {return impl_->depth_max;}
+std::uint32_t HipMtpGreedyRuntime::draft_depth_max() const noexcept {
+    const auto& i=*impl_;
+    const auto policy=i.cycle_depth_policy();
+    return i.depth_max?policy.cap(i.depth_max):policy.fixed_depth;
+}
 void HipMtpGreedyRuntime::prime_prompt(std::span<const HipMtpReplayRow> rows) {
     auto& i=*impl_;require(!i.busy && !failed(),"MTP greedy consumer is busy or failed");
     i.busy=true;
@@ -267,6 +276,8 @@ std::uint32_t HipMtpGreedyRuntime::draft_begin(const HipMtpTargetHiddenTicket& i
     // At most depth_max predictor drafts per cycle (the "MTP depth N" policy); the window controller still sizes
     // the window and context rows may still fill it.
     if(i.depth_max)limit=std::min(limit,i.depth_max);
+    const auto depth_policy=i.cycle_depth_policy();
+    limit=depth_policy.cap(limit);
     const auto depth=static_cast<std::uint32_t>(std::min<std::uint64_t>(
         std::min(limit,budget-1),std::min<std::uint64_t>(remaining-1,i.target->retained_rows()-3)));
     i.candidates.clear();i.probabilities.clear();i.external_first=SIZE_MAX;
@@ -274,6 +285,8 @@ std::uint32_t HipMtpGreedyRuntime::draft_begin(const HipMtpTargetHiddenTicket& i
     if(std::find(eos.begin(),eos.end(),pending)!=eos.end()) {i.mtp->settle_deferred();return depth;}
     i.busy=true;
     try {
+        require(!depth_policy.fixed() || !draft_batch_verify(),
+            "fixed MTP depth excludes the draft batch readback diagnostic");
         host_phase_mark("0 cycle start",true);
         validate_draft_proposal_state(i.draft,*i.session);
         i.cycled=true;
@@ -285,8 +298,8 @@ std::uint32_t HipMtpGreedyRuntime::draft_begin(const HipMtpTargetHiddenTicket& i
         // STRIX_MTP_DRAFT_WORTH=0: draft until min_probability only, without asking the window cost model.
         static const bool worth=strix::envcfg::flag("STRIX_MTP_DRAFT_WORTH", true);
         // The survival controller owns the chain cut (no min-p stop) and sees runner-up probabilities.
-        // STRIX_MTP_DIAG_FULL_CHAIN=1 drafts the full depth without any cut.
-        const bool full_chain=hip_mtp_full_chain_diagnostic();
+        // Fixed policy and the full-chain diagnostic run every admitted predictor step.
+        const bool full_chain=depth_policy.fixed() || hip_mtp_full_chain_diagnostic();
         const bool survival=cost_model && i.window && i.window->survival_controller() && !full_chain;
         // Without a min-p cut (and without the survival controller) the chain runs sync-free: no keep test.
         const std::function<bool(std::span<const float>)> keep=((worth && i.min_probability>0.0F) || survival) && cost_model && i.window && !full_chain?
@@ -315,7 +328,7 @@ std::uint32_t HipMtpGreedyRuntime::draft_begin(const HipMtpTargetHiddenTicket& i
             for(const auto p:i.ngram_acceptance)i.probabilities.push_back(static_cast<float>(p));
         } else if(i.mtp->draft_head())
             i.ds.open=i.mtp->propose_chain_begin(i.plan,i.activation,*i.session,i.draft,depth,
-                full_chain || survival?0.0F:i.min_probability,keep);
+                full_chain || survival?0.0F:i.min_probability,keep,depth_policy);
         else i.candidates=i.backend->propose_candidates(*i.session,i.draft,depth);
     } catch(...) {fail_cycle();throw;}
     return depth;
@@ -461,7 +474,7 @@ void HipMtpGreedyRuntime::draft_end() {
             }
         }
         host_phase_mark("2 draft chain");
-        if(full_chain && envcfg::lookup_unrecorded("STRIX_CYCLE_LOG"))
+        if(full_chain && hip_mtp_full_chain_diagnostic() && envcfg::lookup_unrecorded("STRIX_CYCLE_LOG"))
             std::fprintf(stderr,"draft_cost at=%llu depth=%zu ms=%.6f\n",
                 static_cast<unsigned long long>(i.session->next_position-1U),i.candidates.size(),
                 std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-i.ds.start).count());
@@ -626,6 +639,7 @@ std::vector<std::uint32_t> HipMtpGreedyRuntime::propose_wide(const HipMtpTargetH
         "MTP wide cycle requires exact current committed target ticket");
     initial.admit_rotary_reader(i.target->model().rotary_identity());
     require(forced.empty() || forced.size()+1U==rows,"MTP forced wide proposal must fill the wide rows");
+    if(i.cycle_depth_policy().fixed()) return {};
     i.mtp->settle_deferred();
     const auto pending=initial.predicted_token();
     if(budget<rows || std::find(eos.begin(),eos.end(),pending)!=eos.end() || !i.resources.session_state_layout ||
@@ -1482,8 +1496,11 @@ std::vector<HipMtpServeLever> hip_mtp_serve_levers() {
     const bool interleave=strix::envcfg::flag("STRIX_COHORT_DRAFT_INTERLEAVE", true);
     const bool joint=strix::envcfg::flag("STRIX_MTP_BATCH_JOINT", false);
     const bool resident_runtime=spec::causal_resident_runtime_enabled();
+    const auto depth_policy=spec::configured_mtp_depth_policy();
     return {
         {"resident_draft_runtime","STRIX_SPEC_RESIDENT_RUNTIME",resident_runtime,resident_runtime?"1":"0"},
+        {"mtp_depth_policy",spec::mtp_depth_policy_env,depth_policy.fixed(),
+            depth_policy.fixed()?"fixed:"+std::to_string(depth_policy.fixed_depth):"adaptive"},
         {"cohort_rows","STRIX_COHORT_ROWS",cohort_budget_rows()!=0U,std::to_string(cohort_budget_rows())},
         {"cohort_max_rows","STRIX_COHORT_MAX_ROWS",cohort_max_rows_override()!=0U,std::to_string(cohort_max_rows_override())},
         {"cohort_step_rows","STRIX_COHORT_STEP_ROWS",envcfg::lookup_unrecorded("STRIX_COHORT_STEP_ROWS")!=nullptr,raw("STRIX_COHORT_STEP_ROWS")},

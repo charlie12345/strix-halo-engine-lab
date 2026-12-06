@@ -104,6 +104,10 @@ ExecutionBufferPlan build_serial_execution_buffer_plan(
             model.num_experts_per_token,
             request.control_element_bytes);
 
+    if (request.shared_router_gate && request.logical_rows == 1U && request.parallel_moe_router &&
+        request.control_element_bytes == sizeof(float))
+        plan.route_weight_bytes = checked_add(plan.route_weight_bytes, sizeof(float));
+
     plan.logits_bytes =
         product(
             request.logical_rows,

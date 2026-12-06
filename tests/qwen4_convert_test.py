@@ -242,10 +242,15 @@ def test_layout(tmp):
         check(rel < 0.12, "ple %s relative rms error %g" % (name, rel))
         if name == "q8_0":
             check(rel < 0.01, "ple q8_0 relative rms error %g" % rel)
-            import ref_forward
-            pp = ref_forward.PackPle(outp)
-            check(pp.type == "Q8_0" and all(np.array_equal(pp.row(r).numpy(), y[r]) for r in (0, 1, table.shape[0] - 1)),
-                  "reference PackPle reads the Q8_0 rows the pack stores")
+            try:
+                import torch  # noqa: F401  (tools/qwen4/ref_forward.py needs it)
+            except ImportError:
+                print("SKIP reference PackPle Q8_0 rows: torch is not installed")
+            else:
+                import ref_forward
+                pp = ref_forward.PackPle(outp)
+                check(pp.type == "Q8_0" and all(np.array_equal(pp.row(r).numpy(), y[r]) for r in (0, 1, table.shape[0] - 1)),
+                      "reference PackPle reads the Q8_0 rows the pack stores")
         if name == "iq4_nl":
             check(all(TP[n] == T4[n] for n in T4), "explicit iq4_nl = the q4_k default")
         # --repack-ple: the BF16-PLE q4_k pack re-stored gives the converter's bytes, without the release

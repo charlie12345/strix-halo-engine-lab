@@ -624,7 +624,7 @@ int main() try {
                 expect(((pair.fast_components & kFastPrefillCapHcInjectNorm) != 0U) == fold_on &&
                     (numerical_profile_pair_identity(pair) != numerical_profile_pair_identity(no_fold)) == fold_on &&
                     (!fold_on || !numerical_profile_pair_admitted(no_hc)),
-                    "HC fold requires admitted HC and has its own identity: " + what);
+                    "HC fold requires admitted HC and has its own identity: " + what + " (" + cli.options.capability_prompt_f16_receipt + ")");
                 if (fold) {
                     const auto& receipt = cli.options.capability_prompt_f16_receipt;
                     expect(receipt.find(fold_on ? "hc_inject_norm=launcher-gated" : "hc_inject_norm=declined") != std::string::npos,
@@ -649,7 +649,7 @@ int main() try {
                     numerical_profile_pair_identity(pair) == numerical_profile_pair_identity(numerical_profile_pair(served.options)) &&
                     numerical_profile_pair_identity(pair) == numerical_profile_pair_identity(numerical_profile_pair(scored.options)) &&
                     (numerical_profile_pair_identity(pair) != numerical_profile_pair_identity(hc_incumbent)) == hc_on,
-                    "HC INT8 tier, incumbent identity and CLI/server/teacher parity: " + what);
+                    "HC INT8 tier, incumbent identity and CLI/server/teacher parity: " + what + " (" + cli.options.capability_prompt_f16_receipt + ")");
                 if (hc_down_i8) {
                     auto master = prompt;
                     master.prefill_exact_fp16 = true;

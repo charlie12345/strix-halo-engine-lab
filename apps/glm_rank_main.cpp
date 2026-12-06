@@ -548,6 +548,8 @@ int main(int argc, char** argv) {
             mtp_spec_on = false;
             std::printf("rank %u mtp-spec: unavailable (head or precondition); using plain decode\n", opt.rank);
         }
+        opt.prefill_hc_wmma = eff.prefill_hc_wmma;
+        opt.prefill_hc_bank = eff.prefill_hc_bank;
         opt.prefill_iu4 = rd::prefill_iu4(eff, rd::process_env());
         if (opt.prefill_iu4 && prefill_mode != "gemv")
             throw std::invalid_argument("STRIX_GLM_PF_IU4=1 requires --prefill gemv with STRIX_GLM_PF_WMMA=1");
@@ -1248,17 +1250,21 @@ int main(int argc, char** argv) {
                             static_cast<unsigned long long>(fnv(lg.data(), lg.size() * 4)), static_cast<unsigned long long>(fnv(st.data(), st.size())),
                             st.size());
                 // Identity witness (quality kit): executed arithmetic of this prefill = linear calls that ran on the WMMA
-                // core (dense X3 calls, MoE V11 calls); FAST only when at least one did. Otherwise the route's own
+                // core (dense X3, MoE V11, or mHC prompt projections). Without a witness, report the route's
                 // identity: exact for ref/gemv, the --prefill wmma route's for wmma.
                 const char* wm = std::getenv("STRIX_GLM_PF_WMMA");
                 namespace W = strix::glm::pf::wmma_x;
                 const auto wd = W::dense_calls.exchange(0), wmo = W::moe_calls.exchange(0), wq = W::iu4_moe_calls.exchange(0);
+                const auto whc = strix::glm::pf::hc_wmma::calls.exchange(0);
+                const auto whb = strix::glm::pf::hc_wmma::bank_calls.exchange(0);
                 std::printf("rank %u prefill identity %s (STRIX_GLM_PF_WMMA=%s, prefill %s, wmma calls dense %llu moe %llu)",
                             opt.rank, eng.model_fast_i4() ? "glm-fast-i4 FAST (routed W4A4 g64)" :
                             wd + wmo ? (turbo && request.product.profile == strix::profile::Name::turbo ? "glm-pf-wmma-x TURBO" : wq ? "glm-pf-wmma-x+iu4 FAST" : "glm-pf-wmma-x FAST") :
-                                prefill_mode == "wmma" ? "prefill-wmma route" : "exact",
+                            whc ? rd::kHcWmmaIdentity.data() : prefill_mode == "wmma" ? "prefill-wmma route" : "exact",
                             wm ? wm : "unset", prefill_mode.c_str(), static_cast<unsigned long long>(wd), static_cast<unsigned long long>(wmo));
                 if (wq) std::printf(" iu4 moe %llu", static_cast<unsigned long long>(wq));  // STRIX_GLM_PF_IU4=1 only
+                if (whc) std::printf(" mHC WMMA calls %llu", static_cast<unsigned long long>(whc));
+                if (whb) std::printf(" resident fp16 %llu", static_cast<unsigned long long>(whb));  // STRIX_GLM_PF_HC_BANK=1
                 std::printf("\n");
                 if (const auto ac = strix::glm::pf::attn_wmma::calls.exchange(0); ac != 0)
                     std::printf("rank %u prefill identity glm-pf-attn-wmma FAST (fused bf16 WMMA MLA/DSA core, "

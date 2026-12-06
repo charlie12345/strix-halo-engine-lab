@@ -42,6 +42,11 @@ inline bool enabled() { return profile_enabled() || configured(); }
 inline std::atomic<std::uint64_t> dense_calls{0}, moe_calls{0}, iu4_moe_calls{0};
 }  // namespace strix::glm::pf::wmma_x
 
+namespace strix::glm::pf::hc_wmma {
+inline std::atomic<std::uint64_t> calls{0};
+inline std::atomic<std::uint64_t> bank_calls{0};  // of calls: read the resident FP16 coefficient image
+}  // namespace strix::glm::pf::hc_wmma
+
 namespace strix::glm::pf::kda_wmma {
 // FAST identity glm-pf-kda-wmma-v1 (glm_pf_kda_wmma.hpp): on by default when the FAST prefill route is selected
 // (STRIX_GLM_PF_WMMA=1); STRIX_GLM_PF_KDA_WMMA=0 opts out, =1 forces it. The exact route (FAST not selected,

@@ -1,4 +1,5 @@
 #include "engine_impl.hpp"
+#include "core/hc_prompt_wmma.hpp"
 
 namespace strix::glm::engine {
 
@@ -605,6 +606,59 @@ void Engine::Impl::load_hc(LayerW& w, unsigned l) {
         h.base = static_cast<float*>(lib.upload_rows(n + "base"));
         h.scale = static_cast<float*>(lib.upload_rows(n + "scale"));
     }
+}
+
+// STRIX_GLM_PF_HC_BANK=1: narrow every mHC site's FP32 fn once into a resident FP16 image for the explicit prompt mHC
+// WMMA projection (the FP32 fn stay; same operands and bits as the per-CTA narrowing). Admitted after the planned load
+// against the free device memory like the other later owners; any decline keeps the per-CTA narrowing source.
+void Engine::Impl::bind_hc_bank() {
+    namespace cb = strix::hc::coeff_bank;
+    if (!opt.prefill_hc_bank) return;
+    constexpr std::uint64_t elements = std::uint64_t{kHcMix} * kHc * kHidden;
+    std::vector<cb::Source> sources;
+    for (const auto& lw : layers) {
+        if (lw.mtp) continue;
+        for (const HcSite* h : {&lw.hc_attn, &lw.hc_ffn})
+            if (h->fn != nullptr) sources.push_back({h->fn, elements});
+    }
+    const auto t0 = Clock::now();
+    const cb::Plan plan = cb::plan(sources);
+    std::size_t free_bytes = 0, total_bytes = 0;
+    if (hipMemGetInfo(&free_bytes, &total_bytes) != hipSuccess) {
+        (void)hipGetLastError();
+        free_bytes = 0;
+    }
+    cb::Outcome outcome = cb::admit(true, opt.prefill_hc_wmma, plan, free_bytes);
+    if (outcome == cb::Outcome::on && hipMalloc(&hc_bank_arena.ptr, plan.bytes) != hipSuccess) {
+        (void)hipGetLastError();
+        hc_bank_arena.ptr = nullptr;
+        outcome = cb::Outcome::allocation;
+    }
+    if (outcome != cb::Outcome::on) {
+        std::printf("rank %u: prefill mHC bank %s (sites %zu, %llu bytes; %s)\n", opt.rank, cb::outcome_text(outcome).data(),
+                    sources.size(), static_cast<unsigned long long>(plan.bytes), plan.ok() ? "fp32 narrowing kept" : plan.error.c_str());
+        std::fflush(stdout);
+        return;
+    }
+    hc_bank.prepare(plan, hc_bank_arena.ptr, [&](const void* f32, void* f16, std::uint64_t n) {
+        core::hc::prompt_wmma::narrow_bank(static_cast<const float*>(f32), static_cast<std::uint16_t*>(f16), n, stream);
+        hip_ok(hipGetLastError(), "glm hc bank narrow");
+    });
+    hip_ok(hipStreamSynchronize(stream), "glm hc bank sync");
+    std::size_t bound = 0;
+    for (auto& lw : layers) {
+        if (lw.mtp) continue;
+        for (HcSite* h : {&lw.hc_attn, &lw.hc_ffn}) {
+            h->fn16 = h->fn != nullptr ? hc_bank.find(h->fn, elements) : nullptr;
+            if (h->fn != nullptr && h->fn16 == nullptr) throw std::logic_error("glm hc bank: a planned site has no slot");
+            bound += h->fn16 != nullptr ? 1U : 0U;
+        }
+    }
+    std::printf("rank %u: prefill mHC bank on (%s; sites %zu, slots %zu, %llu bytes resident, fp32 %llu bytes kept, setup %.2f ms)\n",
+                opt.rank, cb::kResidencyIdentity.data(), bound, hc_bank.slots(), static_cast<unsigned long long>(hc_bank.bytes()),
+                static_cast<unsigned long long>(plan.source_bytes),
+                std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+    std::fflush(stdout);
 }
 
 // STRIX_GLM_DECODE_SP4: place this rank's slices of the transcoded SP4 pack beside the trellis image and bind them to the
@@ -1317,6 +1371,7 @@ LoadReport Engine::Impl::load_checked(const std::function<unsigned(const mem::Lo
     // allocations; the RAM headroom / swap / PSI / RSS thresholds stay on
     if (load_limit) monitor->set_max_gtt_used(0);
     bind_sp4_decode();
+    bind_hc_bank();
     monitor->phase("ready");
     loaded = true;
     if (make_prefill || (pf_installed && pf)) vote_prefill_install([&] {
@@ -1558,14 +1613,14 @@ void Engine::Impl::layers_forward_pipeline(std::span<const Row> rows, unsigned n
         const std::size_t q = h.offset;
         if (mixnorm) {
             if (h.normed) glm::pf::hc_pre_rows_normed(h.x, site.fn, site.base, site.scale, hrr + q,
-                                                      hz + q * kHcMix, mix + q * kHcMix, norm, xn + q * kHidden, h.count, stream);
+                                                      hz + q * kHcMix, mix + q * kHcMix, norm, xn + q * kHidden, h.count, stream, hc_projection(site));
             else glm::pf::hc_pre_rows_v2(h.x, site.fn, site.base, site.scale, F + q * kHc * kHidden,
-                                         hz + q * kHcMix, mix + q * kHcMix, norm, xn + q * kHidden, h.count, stream);
+                                         hz + q * kHcMix, mix + q * kHcMix, norm, xn + q * kHidden, h.count, stream, hc_projection(site));
         } else {
             if (h.normed) glm::pf::hc_pre_rows_normed(h.x, site.fn, site.base, site.scale, hrr + q,
-                                                      hz + q * kHcMix, mix + q * kHcMix, xc + q * kHidden, h.count, stream);
+                                                      hz + q * kHcMix, mix + q * kHcMix, xc + q * kHidden, h.count, stream, hc_projection(site));
             else glm::pf::hc_pre_rows(h.x, site.fn, site.base, site.scale, F + q * kHc * kHidden,
-                                      hz + q * kHcMix, mix + q * kHcMix, xc + q * kHidden, h.count, stream);
+                                      hz + q * kHcMix, mix + q * kHcMix, xc + q * kHidden, h.count, stream, hc_projection(site));
             D::GlmNorm::run(xc + q * kHidden, norm, D::WType::BF16, kHidden, kEps, xn + q * kHidden, h.count, stream);
         }
         h.normed = false;

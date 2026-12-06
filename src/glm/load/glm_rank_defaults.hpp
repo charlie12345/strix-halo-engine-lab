@@ -18,6 +18,7 @@
 #include "strix/engine_profile.hpp"
 #include "strix/profile/promotion_scope.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/hc/hc_coeff_bank.hpp"
 #include "strix/session/kv_precision.hpp"
 #include "strix/glm_pair_profile_table.hpp"
 #include "strix/spec/draft/speculation_default.hpp"
@@ -279,6 +280,8 @@ struct SampledMtpPolicy {
     return nullptr;
 }
 
+inline constexpr std::string_view kHcWmmaIdentity = "glm-pf-hc-proj-f16-v1";
+
 struct Effective {
     std::optional<strix::profile::Resolution> product;
     bool baseline = false;
@@ -296,6 +299,8 @@ struct Effective {
     bool adaptive = true;
     bool spec_arbiter = false;  // STRIX_SPEC_ARBITER (env_items row; MTP decode only)
     SampledMtpPolicy sampled_mtp;  // row serve_sampled_mtp (resolve_sampled_mtp)
+    bool prefill_hc_wmma = false;
+    bool prefill_hc_bank = false;  // STRIX_GLM_PF_HC_BANK=1: resident FP16 fn for that projection (residency, same bits)
     std::string prefill;  // resolved: gemv | ref | wmma
     std::string xch;
     std::map<std::string, Value> env;  // env name -> effective value
@@ -487,6 +492,7 @@ inline bool ordinary_lossy_prefill(const Request& r, const Effective& e) {
 }
 
 inline bool measured_prefill_switches(const Effective& e, const EnvGet& env) {
+    if (e.prefill_hc_wmma) return false;  // different numerical composition from the qualified rows
     for (const auto& row : env_items()) {
         const std::string_view name = row.name;
         // These three controls are priced by the admitted layout/row count, not the request.
@@ -590,6 +596,29 @@ inline Effective resolve(const Request& r, const EnvGet& env, const ModelFacts& 
                     ? e.prefill_requested.value
                     : resolve_prefill_auto(e.mtp.value == "1", r.spec, g3_only, smoke_head, r.mem_plan,
                                            e.identity.value == "r1b-all", r.idcheck, r.reference_gate, enabled);
+    if (const char* hc_projection = env("STRIX_GLM_PF_HC_WMMA"); hc_projection && *hc_projection) {
+        const std::string_view value = hc_projection;
+        if (value != "0" && value != "1")
+            throw std::invalid_argument("STRIX_GLM_PF_HC_WMMA must be 0 or 1");
+        if (value == "1") {
+            if (e.baseline || e.prefill != "gemv" ||
+                (r.product.profile != strix::profile::Name::fast && r.product.profile != strix::profile::Name::turbo))
+                throw std::invalid_argument("STRIX_GLM_PF_HC_WMMA=1 requires --profile fast or turbo, chunked gemv prefill and baseline off");
+            e.prefill_hc_wmma = true;
+        }
+    }
+    // Opt-in residency of the explicit projection above (strix/hc/hc_coeff_bank.hpp): the FP16 image of every site's fn
+    // is narrowed once at load instead of in every CTA. Same operands and output bits, so the numerical route identity
+    // (kHcWmmaIdentity) is unchanged; the engine admits its bytes after the load and declines to the FP32 source.
+    if (const char* bank = env("STRIX_GLM_PF_HC_BANK"); bank && *bank) {
+        const std::string_view value = bank;
+        if (value != "0" && value != "1") throw std::invalid_argument("STRIX_GLM_PF_HC_BANK must be 0 or 1");
+        if (value == "1") {
+            if (!e.prefill_hc_wmma)
+                throw std::invalid_argument("STRIX_GLM_PF_HC_BANK=1 requires STRIX_GLM_PF_HC_WMMA=1");
+            e.prefill_hc_bank = true;
+        }
+    }
     // Reference prefill does not use chunk rows. Otherwise startup admits the host-independent
     // 8192 candidate only when both ranks have enough usable memory.
     if (r.max_rows) e.max_rows = {std::to_string(*r.max_rows), "explicit"};
@@ -717,6 +746,9 @@ inline std::string print(const Effective& e, bool include_asset_receipt = true) 
     if (e.kv_shard_auto) s += "effective kv-shard-policy=auto (pending calibrated load + unified prefill admission and rank vote)\n";
     if (e.kv_shard) s += std::string("effective kv-shard=") + kvshard::numerical_identity + " (draft; owned pools; bounded temporary prefill)\n";
     if (prefill_iu4(e, process_env())) s += "effective prefill-iu4=glm-pf-iu4-g64-gate-up-l44-v1 (explicit)\n";
+    if (e.prefill_hc_wmma) line("prefill-hc-proj", {std::string(kHcWmmaIdentity), "explicit"});
+    if (e.prefill_hc_bank)
+        line("prefill-hc-bank", {std::string(strix::hc::coeff_bank::kResidencyIdentity) + " (resident fp16 fn; same bits)", "explicit"});
     line("mtp", e.mtp);
     line("mtp-spec", e.mtp_spec);
     line("spec", e.spec);

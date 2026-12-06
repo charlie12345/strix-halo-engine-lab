@@ -399,6 +399,8 @@ struct Options {
                                          // added to the watchdog's default RSS limit (STRIX_GLM_WD_RSS_GIB overrides)
     unsigned pf_pipeline = 1;           // 1: current schedule; 2: half-row whole-layer overlap
                                          // STRIX_GLM_PF_PIPELINE=1|2 overrides this option on both ranks.
+    bool prefill_hc_wmma = false;        // Explicit FAST/TURBO mHC projection for chunked prefill
+    bool prefill_hc_bank = false;        // STRIX_GLM_PF_HC_BANK=1: resident FP16 fn image for that projection (same bits)
 };
 struct LoadReport {
     double seconds = 0, gib_read = 0, device_gib = 0;

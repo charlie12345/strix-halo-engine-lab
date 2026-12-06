@@ -86,6 +86,7 @@
 #include "strix/serve/prefill_interleave.hpp"
 #include "strix/session/speculation_default.hpp"
 #include "strix/serve/http_server.hpp"
+#include "strix/serve/native_loop_service.hpp"
 #include "strix/serve/request_fields.hpp"
 #include "strix/serve/startup_phases.hpp"
 
@@ -98,6 +99,7 @@
 #include "glm/serve/glm_cohort_decoder.hpp"
 #include "glm/serve/glm_serve_control.hpp"
 #include "glm/serve/glm_serve_import.hpp"
+#include "glm/serve/serve_entry.hpp"
 #include "glm/serve/glm_serve_lead.hpp"
 #include "glm/serve/glm_serve_selftest.hpp"
 #include "glm/prefill/glm_pf_aux.hpp"
@@ -1226,7 +1228,7 @@ static int import_gate_empty(const std::string& list) {
     return 4;
 }
 
-int main(int argc, char** argv) {
+int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::ServiceFactory::ServeScoped* scoped) {
     // Start gate: resolves the declared device (--devices FILE, --device-id ID, STRIX_DEVICES, STRIX_DEVICE), refuses an
     // excluded or undeclared one and prints the "device:" receipt line. Without a declaration the single integrated
     // GPU of a node keeps working (declared=implicit).
@@ -1248,6 +1250,7 @@ int main(int argc, char** argv) {
         GlmDeployment deployment;
         opt.model_dir = argv[1];
         opt.slots = 8;
+        bool host_given = false, port_given = false;  // explicit bind flags override the listener defaults of a hosting shell
         std::string transport_spec, host = "127.0.0.1", model_id = "glm-5.3-flash", api_key_file;
         unsigned port = 8080, selftest = 0, selftest_tokens = 128, heartbeat_ms = 1000, mtp_cycles = 1;
         // --prefill-chunk: resolved after the engine options (strix::glm::record_prefill_chunk, the shared resolver).
@@ -1335,8 +1338,8 @@ int main(int argc, char** argv) {
             else if (a == "--selftest-long") selftest_long = static_cast<unsigned>(std::stoul(next()));
             else if (a == "--selftest-skip-basic") selftest_skip_basic = true;
             else if (a == "--heartbeat-ms") heartbeat_ms = static_cast<unsigned>(std::stoul(next()));
-            else if (a == "--host") host = next();
-            else if (a == "--port") port = static_cast<unsigned>(std::stoul(next()));
+            else if (a == "--host") { host = next(); host_given = true; }
+            else if (a == "--port") { port = static_cast<unsigned>(std::stoul(next())); port_given = true; }
             else if (a == "--model-id") model_id = next();
             else if (a == "--max-tokens") max_tokens = static_cast<std::uint32_t>(std::stoul(next()));
             else if (a == "--api-key-file") api_key_file = next();
@@ -1583,7 +1586,9 @@ int main(int argc, char** argv) {
                 comm->transport().note_peer_response();
             };
         }
+        std::atomic<bool> turn_failed{false};  // set by the channel when a control turn fails
         gs::Channel ch(std::move(wire), opt.rank, [&](const char* reason) {
+            turn_failed.store(true);
             if (comm) comm->cancel_pending(reason);
         });
         gs::Hello hello;
@@ -1926,35 +1931,48 @@ int main(int argc, char** argv) {
                 prefill_capabilities(out);
             };
             sv::ApiService api(config, tokenizer, queue, opt.capacity, cc.sampled_windows);
-            sv::HttpServerConfig hc;
-            hc.bind_address = host;
-            hc.port = static_cast<std::uint16_t>(port);
-            sv::HttpServer http(hc, [&](const sv::HttpRequest& r, sv::HttpResponseWriter& w) { api.handle(r, w); });
-            http.listen();
-            std::thread http_thread([&] { http.serve(); });
             std::atomic<bool> done{false};
-            std::thread stopper([&] {
-                while (!done.load() && !g_stop.load()) std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                queue.shutdown();
-            });
-            api.set_state("ready");
-            std::printf("READY rank 0 http://%s:%u model %s slots %u context %llu route cohort\n", host.c_str(), http.port(),
-                        model_id.c_str(), opt.slots, static_cast<unsigned long long>(opt.capacity));
-            try {
-                cohort.runtime().run();
-            } catch (...) {
+            std::thread stopper;
+            std::once_flag retire_once;
+            // The queue closes once the run ended or a stop was requested; the stopper is retired before the listener stops.
+            const auto retire_stopper = [&] {
+                std::call_once(retire_once, [&] {
+                    done.store(true);
+                    if (stopper.joinable()) stopper.join();
+                });
+            };
+            sv::NativeLoopService::Bindings bindings;
+            bindings.handle = [&](const sv::HttpRequest& r, sv::HttpResponseWriter& w) { api.handle(r, w); };
+            bindings.configure = [&](sv::HttpServerConfig& hc) {
+                if (host_given) hc.bind_address = host;
+                if (port_given) hc.port = static_cast<std::uint16_t>(port);
+            };
+            bindings.listening = [&](const sv::HttpServerConfig& hc, std::uint16_t bound) {
+                stopper = std::thread([&] {
+                    while (!done.load() && !g_stop.load()) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    queue.shutdown();
+                });
+                api.set_state("ready");
+                std::printf("READY rank 0 http://%s:%u model %s slots %u context %llu route cohort\n", hc.bind_address.c_str(), bound,
+                            model_id.c_str(), opt.slots, static_cast<unsigned long long>(opt.capacity));
+            };
+            bindings.shutdown = retire_stopper;
+            bindings.failed = [&] {
                 api.set_state("failed");
-                done.store(true);
-                stopper.join();
-                http.stop();
-                http_thread.join();
+                retire_stopper();
+            };
+            sv::NativeLoopService service(cohort.runtime(), std::move(bindings));
+            sv::HttpServerConfig serve_defaults;
+            serve_defaults.bind_address = host;
+            serve_defaults.port = static_cast<std::uint16_t>(port);
+            try {
+                sv::serve_native_loop(serve_defaults, service, scoped);
+            } catch (...) {
+                retire_stopper();
                 throw;
             }
-            done.store(true);
-            stopper.join();
+            retire_stopper();
             if (pair) pair->close();
-            http.stop();
-            http_thread.join();
             ops.report_packed_mtp();
             std::printf("rank 0: STOPPED (cohort route)\n");
             return 0;
@@ -2482,27 +2500,46 @@ int main(int argc, char** argv) {
             return m.str();
         };
         sv::ApiService api(config, tokenizer, queue, opt.capacity, lead.supports_sampling());
-        sv::HttpServerConfig hc;
-        hc.bind_address = host;
-        hc.port = static_cast<std::uint16_t>(port);
-        sv::HttpServer http(hc, [&](const sv::HttpRequest& r, sv::HttpResponseWriter& w) { api.handle(r, w); });
-        http.listen();
-        std::thread http_thread([&] { http.serve(); });
-        api.set_state("ready");
-        std::printf("READY rank 0 http://%s:%u model %s slots %u context %llu batch %s short-first %s\n", host.c_str(), http.port(), model_id.c_str(),
-                    opt.slots, static_cast<unsigned long long>(opt.capacity), serial ? "serial" : "on", short_first ? "on" : "off");
+        // A failed control turn is noticed by the channel inside the turn (before the runtime unwinds it). The teardown
+        // runs once, ahead of the listener stop (Bindings.shutdown), so the failed health answer can still be served.
         std::exception_ptr lead_failure;
+        std::once_flag teardown_once;
+        const auto teardown_failed = [&] {
+            std::call_once(teardown_once, [&] {
+                if (comm) comm->transport().abort_pair({opt.rank, strix::pair::FailureReason::worker}, "GLM leader failed");
+                api.set_state("failed");
+                queue.shutdown();
+                api.wait_for_failed_health(std::chrono::seconds(2));
+            });
+        };
+        sv::NativeLoopService::Bindings bindings;
+        bindings.handle = [&](const sv::HttpRequest& r, sv::HttpResponseWriter& w) { api.handle(r, w); };
+        bindings.configure = [&](sv::HttpServerConfig& hc) {
+            if (host_given) hc.bind_address = host;
+            if (port_given) hc.port = static_cast<std::uint16_t>(port);
+        };
+        bindings.listening = [&](const sv::HttpServerConfig& hc, std::uint16_t bound) {
+            api.set_state("ready");
+            std::printf("READY rank 0 http://%s:%u model %s slots %u context %llu batch %s short-first %s\n", hc.bind_address.c_str(), bound, model_id.c_str(),
+                        opt.slots, static_cast<unsigned long long>(opt.capacity), serial ? "serial" : "on", short_first ? "on" : "off");
+            lead.begin_serving();
+        };
+        bindings.shutdown = [&] {
+            if (turn_failed.load() || lead.failing()) teardown_failed();
+            queue.shutdown();
+        };
+        bindings.failed = teardown_failed;
+        sv::NativeLoopService service(lead.runtime(), std::move(bindings));
+        sv::HttpServerConfig serve_defaults;
+        serve_defaults.bind_address = host;
+        serve_defaults.port = static_cast<std::uint16_t>(port);
         try {
-            lead.loop();
+            sv::serve_native_loop(serve_defaults, service, scoped);
         } catch (...) {
             lead_failure = std::current_exception();
-            if (comm) comm->transport().abort_pair({opt.rank, strix::pair::FailureReason::worker}, "GLM leader failed");
-            api.set_state("failed");
         }
+        if (lead_failure) teardown_failed();
         queue.shutdown();
-        if (lead_failure) api.wait_for_failed_health(std::chrono::seconds(2));
-        http.stop();
-        http_thread.join();
         if (lead_failure) std::rethrow_exception(lead_failure);
         std::printf("rank 0: STOPPED\n");
         return 0;
@@ -2510,4 +2547,9 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strix-glm5-serve error: %s\n", e.what());
         return 2;
     }
+}
+
+// Engine row of the shared serve shell: the same entry strix-glm5-serve runs, hosted under the shell's lifecycle.
+void strix::glm::serve::install_session_service(strix::serve::ServiceFactories& factories) {
+    factories.install("glm5", strix::serve::native_entry_factory("strix-glm5-serve", run_serve, {}, strix::SampledAcceptance::rejection));
 }

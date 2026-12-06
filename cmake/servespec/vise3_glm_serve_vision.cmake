@@ -1,10 +1,10 @@
 # Included after vise2e_media.cmake (name order), which defines the shared media bridge.
 # --vision FILE of the GLM pair server: the family adapter, the weight reader and the shared media bridge. The host
 # half (glm_serve_vision.hpp: the stack and the per-prompt embed frame / splice resolution) has its own host test.
-if(TARGET strix-glm5-serve)
+if(TARGET strix_glm5_serve_entry)
     foreach(strix_glm_vision_lib strix_glm5_vision strix_vision_api_media)
         if(TARGET ${strix_glm_vision_lib})
-            target_link_libraries(strix-glm5-serve PRIVATE ${strix_glm_vision_lib})
+            target_link_libraries(strix_glm5_serve_entry PRIVATE ${strix_glm_vision_lib})
         endif()
     endforeach()
 endif()

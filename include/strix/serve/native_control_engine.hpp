@@ -8,18 +8,26 @@ namespace strix::serve {
 // request generations, so a logical lease cannot execute or restore state.
 class NativeControlEngine final : public session::Engine {
 public:
-    NativeControlEngine(std::uint64_t context, std::uint32_t slots, std::string error, bool sampling = false)
+    // batch: rows the native loop steps together (1 = one request per step).
+    // embed_rows: the native turns read GenerationJob::embeds themselves, so jobs with virtual ids are admitted.
+    NativeControlEngine(std::uint64_t context, std::uint32_t slots, std::string error, bool sampling = false,
+                        std::uint32_t batch = 1, bool embed_rows = false)
         : error_(std::move(error)) {
         caps_.max_context = context;
         caps_.max_slots = slots;
-        caps_.max_batch = 1;
+        caps_.max_batch = batch;
         caps_.owner_control = true;
+        caps_.embed_rows = embed_rows;
         caps_.temperature = caps_.top_k = caps_.top_p = caps_.min_p = caps_.seed = sampling;
     }
 
     void prefill(std::span<const std::uint32_t>, session::KvHandle&) override { unsupported(); }
     session::StepResult decode(session::KvHandle&, const session::SamplerState&) override { unsupported(); }
     session::Capabilities caps() const override { return caps_; }
+    // The lane only records the table; the native turns resolve each piece.
+    void bind_embeds(session::KvHandle&, std::shared_ptr<const session::EmbedTable> table) override {
+        if (table && !caps_.embed_rows) throw std::invalid_argument("engine does not support embedding rows");
+    }
     profile::ExecutionReceipt receipt() const override { return {}; }
 
     [[nodiscard]] session::Hooks logical_hooks() const {

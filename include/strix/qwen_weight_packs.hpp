@@ -409,7 +409,6 @@ inline gguf::FileInfo read_model_parts(const std::string& path) {
     for (const auto& p : weight_pack::gguf_parts(path)) {
         auto part = gguf::read_file(p);
         if (all.metadata.empty()) all.metadata = std::move(part.metadata);
-        if (declares_qwen4_mixpack(part)) return admit_file(part, requested_arithmetic);
         for (auto& t : part.tensors) all.tensors.push_back(std::move(t));
     }
     return all;

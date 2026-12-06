@@ -10,6 +10,7 @@
 
 namespace {
 using strix::attn_core::kv_head_group;
+using strix::attn_core::relative_prefill_kv_group;
 constexpr int kUnset = -1;
 
 void require(bool ok, const std::string& message) {
@@ -23,6 +24,11 @@ void expect(int requested, unsigned per_kv, unsigned want) {
 
 static_assert(kv_head_group(kUnset, 12U) == 12U);
 static_assert(kv_head_group(kUnset, 8U) == 8U);
+static_assert(relative_prefill_kv_group(false, true, 128U, 3U) == 1U);
+static_assert(relative_prefill_kv_group(true, true, 128U, 3U) == 3U);
+static_assert(relative_prefill_kv_group(true, false, 128U, 3U) == 1U);
+static_assert(relative_prefill_kv_group(true, true, 256U, 3U) == 1U);
+static_assert(relative_prefill_kv_group(true, true, 128U, 4U) == 1U);
 } // namespace
 
 int main() {

@@ -781,17 +781,9 @@ inline constexpr bool kPreparedGqaPostConvolutionRound = true;
 #if defined(__HIPCC__) || defined(__CUDACC__)
 namespace detail {
 
+// The residual add of a post convolution store (one definition: core::causal_conv::ResidualStore).
 template <bool ConvolutionFirst, bool RoundSum>
-struct PostConvolutionResidual {
-    const float* residual;
-
-    __device__ void operator()(float* output, std::size_t index, float value) const {
-        const float carry = residual[index];
-        const auto sum = ConvolutionFirst ? __fadd_rn(value, carry) : __fadd_rn(carry, value);
-        if constexpr (RoundSum) output[index] = attn::group_indexer::bf16_round(sum);
-        else output[index] = sum;
-    }
-};
+using PostConvolutionResidual = core::causal_conv::ResidualStore<ConvolutionFirst, RoundSum>;
 
 }  // namespace detail
 
@@ -815,6 +807,40 @@ std::optional<core::pointwise::Status> try_prepared_gqa_prefill_post_residual(
     const auto launch = [&]<bool ConvolutionFirst, bool RoundSum>() {
         return core::causal_conv::launch_prefill_store<kPreparedGqaPostConvolutionRound, core::causal_conv::OrderedOps>(
             plan, args, detail::PostConvolutionResidual<ConvolutionFirst, RoundSum>{residual.data()}, stream);
+    };
+    if (convolution_first)
+        return round_sum ? launch.template operator()<true, true>() : launch.template operator()<true, false>();
+    return round_sum ? launch.template operator()<false, true>() : launch.template operator()<false, false>();
+}
+
+// Visit cut, site conv_window (exec/visit_cut_switch.hpp): the post convolution of a decode window of one sequence
+// with its row-local neighbours as ONE launch (core::causal_conv::launch_window_store): the tape copy of the input
+// rows (`tape`, empty = none), the convolution with the stage's rounded store, the history commit and, with a
+// `residual`, the residual add of the split chain (operand order and rounding of PostConvolutionResidual = the
+// separate add). The same inline functions in the same per-element order as enqueue_prepared_gqa_post_convolution
+// followed by the add, so the stored bits are those of the separate launches. nullopt: not admitted, nothing enqueued.
+template <class Shape>
+std::optional<core::pointwise::Status> try_prepared_gqa_window_post_convolution(
+    bool admitted, const float* weights, std::span<const float> input, std::span<float> history, std::span<float> tape,
+    std::span<const float> residual, std::span<float> output, bool convolution_first, bool round_sum,
+    core::pointwise::Stream stream) {
+    constexpr auto plan = prepared_gqa_post_convolution_plan<Shape>();
+    if (!admitted || plan.dynamic_groups != 0U || input.size() % plan.channels != 0U) return std::nullopt;
+    const auto rows = input.size() / plan.channels;
+    if (rows < 2U || rows > Shape::kMaxContext) return std::nullopt;
+    if (!weights || history.size() != (plan.taps - 1U) * plan.channels || output.size() != input.size() ||
+        (!tape.empty() && tape.size() != input.size()) || (!residual.empty() && residual.size() != input.size()))
+        return core::pointwise::invalid;
+    const core::causal_conv::Args args{rows, input.data(), weights, nullptr, history.data(), output.data()};
+    float* const taped = tape.empty() ? nullptr : tape.data();
+    using Ops = core::causal_conv::OrderedOps;
+    constexpr bool round = kPreparedGqaPostConvolutionRound;
+    if (residual.empty())
+        return core::causal_conv::launch_window_store<round, Ops>(plan, args, taped,
+                                                                  core::causal_conv::detail::StoreOutput{}, stream);
+    const auto launch = [&]<bool ConvolutionFirst, bool RoundSum>() {
+        return core::causal_conv::launch_window_store<round, Ops>(
+            plan, args, taped, detail::PostConvolutionResidual<ConvolutionFirst, RoundSum>{residual.data()}, stream);
     };
     if (convolution_first)
         return round_sum ? launch.template operator()<true, true>() : launch.template operator()<true, false>();

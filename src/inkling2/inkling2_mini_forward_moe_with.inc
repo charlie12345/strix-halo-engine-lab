@@ -61,6 +61,8 @@
                                          activations != A::bf16 ? image->span() : std::span<std::uint8_t>{}};
         if (block_scaled_decode) workspace.small_m = small_m_workspace();
 #endif
+        workspace.combine_tail = combine_tail_;
+        workspace.combine_tail_done = combine_tail_done_;
         const MiniMoeResidentRouteBuffers buffers{{ids, assignments}, {status, max_rows_},
                                                   route_scratch_.span(), route_weights};
         const bool alternate = expert_route_.alternate(integer_kind_);

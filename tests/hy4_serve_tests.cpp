@@ -250,6 +250,18 @@ void shell_tests(const std::filesystem::path& root) {
             (void)hp::resolve({hp::Device::gfx1151, hp::Topology::pair, 8192}, dense);
             check(false, "layer pair verify-row server does not admit the tiled Q8 candidate");
         } catch (const std::invalid_argument&) {}
+        auto tensor = regime;
+        tensor.tensor_split = true;
+        try {
+            (void)hp::resolve(tensor, dense);
+            check(false, "TP ranks (CLI --tp-rank and server --tp2) refuse the tiled Q8 candidate in the resolver");
+        } catch (const std::invalid_argument&) {}
+        {
+            sp::Inputs plain;
+            plain.profile = sp::Name::fast;
+            check(hp::resolve(tensor, plain)->resolution.fingerprint() == hp::resolve(regime, plain)->resolution.fingerprint(),
+                  "the TP flag leaves the incumbent FAST resolution unchanged");
+        }
         dense.profile = sp::Name::standard;
         try {
             (void)hp::resolve(regime, dense);

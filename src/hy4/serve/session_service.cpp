@@ -294,7 +294,9 @@ sv::Json effective_config(const Options& options, const PackFacts& pack) {
     out.set("request", std::move(request));
     out.set("serve_only", std::move(serve_only));
     const auto topology = options.pair_cut ? profile::Topology::pair : profile::Topology::one_node;
-    const auto resolved = profile::resolve({profile::Device::unknown, topology, ctx}, options.profile);
+    profile::Regime regime{profile::Device::unknown, topology, ctx};
+    regime.tensor_split = options.tensor_pair;
+    const auto resolved = profile::resolve(regime, options.profile);
     out.set("profile", sv::parse_json(resolved->resolution.json()));
     // The decode route the native rank resolves for a whole-model request (one node): the same shared decision.
     ::strix::hy4::SpeculationRun run;

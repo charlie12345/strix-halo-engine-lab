@@ -456,7 +456,9 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
     namespace hp = ::strix::hy4::profile;
     // Price the largest admitted prompt when sizing a persistent forward.
     const auto topology = options.pair_cut ? hp::Topology::pair : hp::Topology::one_node;
-    const auto resolved = hp::resolve({hp::device_of(prop.gcnArchName), topology, context - 1U}, options.profile);
+    hp::Regime regime{hp::device_of(prop.gcnArchName), topology, context - 1U};
+    regime.tensor_split = options.tensor_pair;  // the same admission as the native rank's --tp-rank
+    const auto resolved = hp::resolve(regime, options.profile);
     hb::ForwardOptions native;
     native.context = static_cast<std::uint32_t>(context);
     native.verify_rows = rows::kMaxVerifyRows;

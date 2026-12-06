@@ -850,6 +850,9 @@ and nonblocking. See the
 
 **Engine:** `qwen` (HIP). **Control:** `STRIX_QPF2K_COMPACT_INPUTS`. **Default:** `0` in every tier pending native checks.
 
+The BF16 kernel forms are built only with `-DSTRIX_HIP_COMPACT_PREFILL_STORAGE=ON`; a default build refuses
+`STRIX_QPF2K_COMPACT_INPUTS=1` when the launch is prepared, and its FP32 kernels keep their previous registers and scratch.
+
 Set `1` before startup to store the already BF16-rounded Q/gate, K and V in
 BF16 for eligible full-T score-ring workspaces. Readers widen the same bits.
 The calculated workspace saving is 208 MiB at T8192 for the Flash Next fixture.
@@ -871,6 +874,9 @@ an interleaved timing check covers launch count and prefill time.
 ### Compact GDN prefill projection workspace
 
 **Engine:** `qwen` (HIP). **Control:** `STRIX_GDN_PREFILL_BF16_WORKSPACE`. **Default:** `0` in every tier pending native checks.
+
+The BF16 kernel forms are built only with `-DSTRIX_HIP_COMPACT_PREFILL_STORAGE=ON`; a default build refuses
+`STRIX_GDN_PREFILL_BF16_WORKSPACE=1` at the first GDN prefill, and its FP32 kernels keep their previous registers and scratch.
 
 Set `1` before startup to store T-row GDN QKV and Z projections in BF16 while
 retaining FP32 normalized Q/K and recurrent state. On all-Q8 known prefill,

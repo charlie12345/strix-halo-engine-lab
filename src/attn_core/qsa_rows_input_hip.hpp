@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/attn/rounded_stage_image.hpp"
+#include "strix/compact_prefill_storage.hpp"
 
 namespace strix {
 
@@ -12,7 +13,7 @@ template <unsigned Rows> struct QsaRowsInputViews {
     std::uint32_t count;
     unsigned compact_segments = 0;
     __device__ __forceinline__ RoundedStageImage image(unsigned m, unsigned r) const {
-        return {output[m][r], (compact_segments & (1U << m)) != 0U};
+        return {output[m][r], compact_prefill_segment(compact_segments, m)};
     }
 };
 template <unsigned Rows>

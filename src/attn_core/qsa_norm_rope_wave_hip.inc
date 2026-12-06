@@ -44,7 +44,7 @@ __device__ __forceinline__ void norm_rope_wave(const qsa_index::NormGroupViews<R
     unsigned s = 0;
     while (s < 2U && head >= views.heads[s]) head -= views.heads[s++];
     const auto head_dim = views.dim[s];
-    const RoundedStageImage values{views.values[s][row], views.compact_qk && s != 0U};
+    const RoundedStageImage values{views.values[s][row], strix::kCompactPrefillStorage && views.compact_qk && s != 0U};
     const auto base = static_cast<std::uint64_t>(head) * views.stride[s];
     const unsigned J = head_dim / 32U; // 1 .. 8 (head_dim a power of two, 32 .. 256; checked by the caller)
     float input[8];
@@ -136,7 +136,7 @@ __global__ __launch_bounds__(256) void norm_rope_append_kernel(qsa_index::NormGr
     const auto position = views.position[row];
     norm_rope_wave<Kind>(views, row, head, lane, epsilon, rotary_dim,
         views.table + static_cast<std::uint64_t>(row) * (rotary_dim / 2U),
-        AppendNormKv{kv_state + append::kv_row_offset(position, kv_width), {store.v[row], store.compact_kv}, kv_width});
+        AppendNormKv{kv_state + append::kv_row_offset(position, kv_width), {store.v[row], strix::kCompactPrefillStorage && store.compact_kv}, kv_width});
     if (head == 0U)
         for (unsigned feature = lane; feature < index_dim; feature += append::lanes)
             qsa_store_raw_key<Rows>(store.index_key[row], raw_state, store.journal, position, row, index_dim, feature);

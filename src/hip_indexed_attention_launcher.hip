@@ -2837,6 +2837,8 @@ PreparedIndexedLaunch prepare_indexed_attention_launch(
 
     auto workspace_layout = build_indexed_attention_workspace_layout(
         model, 256, config.qsa_hierarchical_selection, config.qsa_gqa_heads_per_block);
+    if (!kCompactPrefillStorage && compact_qsa_inputs_enabled())
+        throw std::invalid_argument("STRIX_QPF2K_COMPACT_INPUTS=1 needs a build with -DSTRIX_HIP_COMPACT_PREFILL_STORAGE=ON");
     if (!config.qsa_hierarchical_selection && config.qsa_gqa_heads_per_block==1 && !config.enable_device_graph_inputs) {
         const auto compact=build_indexed_attention_workspace_layout(model,256,false,1,true);
         if(temporary.bytes==compact.total_bytes) workspace_layout=compact;
@@ -3707,7 +3709,7 @@ template <unsigned Rows> struct QsaInputRowsSite {
     __device__ void store(std::uint32_t out, unsigned r, float value) const {
         unsigned m; std::uint32_t row;
         static_cast<void>(q8_rows::segment_row(segments, out, width, m, row));
-        RoundedStageImage{output[m][r], (compact_segments & (1U << m)) != 0U}[row] = round_bf16(value);
+        RoundedStageImage{output[m][r], compact_prefill_segment(compact_segments, m)}[row] = round_bf16(value);
     }
 };
 template <unsigned Rows, class InputType = float> struct QsaOutputRowsSite {
@@ -3739,7 +3741,7 @@ struct QsaInputTiledSite {
     __device__ void store(std::uint32_t out, std::uint32_t r, float value) const {
         unsigned m; std::uint32_t row;
         static_cast<void>(q8_rows::segment_row(segments, out, width, m, row));
-        RoundedStageImage{output0[m] + r * output_stride, (compact_segments & (1U << m)) != 0U}[row] = round_bf16(value);
+        RoundedStageImage{output0[m] + r * output_stride, compact_prefill_segment(compact_segments, m)}[row] = round_bf16(value);
     }
     // Vector epilogue (STRIX_QPF2K_DENSE_VEC_SITES bit 4): four rounded values from one segment.
     static constexpr unsigned dense_vector_store = 4U;
@@ -3752,7 +3754,7 @@ struct QsaInputTiledSite {
     __device__ void store4(std::uint32_t out, std::uint32_t r, q8_rows::tiled::f4 value) const {
         unsigned m; std::uint32_t row;
         static_cast<void>(q8_rows::segment_row(segments, out, width, m, row));
-        if (compact_segments & (1U << m)) {
+        if (compact_prefill_segment(compact_segments, m)) {
             q8_rows::tiled::store4_u16(reinterpret_cast<std::uint16_t*>(output0[m] + r * output_stride) + row,
                 float_to_bf16(value.x), float_to_bf16(value.y), float_to_bf16(value.z), float_to_bf16(value.w));
             return;
@@ -3924,7 +3926,7 @@ __global__ void norm_rope_rows_sets_kernel(QsaRowsNormSetViews<Rows> views, floa
     Source... rotary_source) {
     const auto block = static_cast<std::uint32_t>(blockIdx.x);
     const unsigned set = block < views.first[1] ? 0U : block < views.first[2] ? 1U : 2U;
-    norm_rope_head_body<Kind, Source...>(block - views.first[set], {views.values[set][blockIdx.y], views.compact_qk && set != 0U},
+    norm_rope_head_body<Kind, Source...>(block - views.first[set], {views.values[set][blockIdx.y], strix::kCompactPrefillStorage && views.compact_qk && set != 0U},
         views.first[set + 1U] - views.first[set], views.dim[set], views.stride[set], views.weights[set], epsilon, rotary_dim,
         theta, views.position[blockIdx.y], GraphPositionKernelArguments{}, rotary_source...);
 }
@@ -3947,7 +3949,7 @@ __global__ void store_rows_index_kv_int8_kernel(QsaRowsStoreViews<Rows> views, s
         return;
     }
     const auto slot = block - index_blocks, half = slot / kv_heads;
-    kv_int8_store_head({half ? views.v[r] : views.k[r], views.compact_kv}, kv_state, views.position[r], kv_width, kv_heads, half, slot % kv_heads,
+    kv_int8_store_head({half ? views.v[r] : views.k[r], strix::kCompactPrefillStorage && views.compact_kv}, kv_state, views.position[r], kv_width, kv_heads, half, slot % kv_heads,
         head_dim);
 }
 
@@ -3957,7 +3959,7 @@ template <unsigned Rows>
 __global__ void store_rows_kv_int8_kernel(QsaRowsStoreViews<Rows> views, void* kv_state, std::uint32_t kv_width,
     std::uint32_t kv_heads, std::uint32_t head_dim) {
     const auto r = blockIdx.z, half = static_cast<std::uint32_t>(blockIdx.y);
-    kv_int8_store_head({half ? views.v[r] : views.k[r], views.compact_kv}, kv_state, views.position[r], kv_width, kv_heads, half,
+    kv_int8_store_head({half ? views.v[r] : views.k[r], strix::kCompactPrefillStorage && views.compact_kv}, kv_state, views.position[r], kv_width, kv_heads, half,
         static_cast<std::uint32_t>(blockIdx.x), head_dim);
 }
 
@@ -4070,7 +4072,7 @@ template <unsigned Rows> struct QsaRowsAttentionViews {
     std::uint32_t count[Rows];
     bool compact_output = false;
     bool compact_query = false;
-    __device__ __forceinline__ ConstRoundedStageImage query(unsigned r) const { return {q_gate[r], compact_query}; }
+    __device__ __forceinline__ ConstRoundedStageImage query(unsigned r) const { return {q_gate[r], kCompactPrefillStorage && compact_query}; }
     __device__ __forceinline__ RoundedStageImage image(unsigned r) const { return {output[r], compact_output}; }
 };
 template <unsigned Rows, bool Int8 = false>

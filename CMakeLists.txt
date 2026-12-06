@@ -167,6 +167,10 @@ function(strix_check_kernel_scratch target)
             --known ${CMAKE_SOURCE_DIR}/tools/kernel_scratch_known.txt $<TARGET_FILE:${target}>
         COMMENT "Kernel scratch/spill check: ${target}" VERBATIM)
 endfunction()
+option(STRIX_HIP_COMPACT_PREFILL_STORAGE "Build the opt-in BF16 prefill workspace kernel forms (STRIX_QPF2K_COMPACT_INPUTS, STRIX_GDN_PREFILL_BF16_WORKSPACE; strix/compact_prefill_storage.hpp)" OFF)
+if(STRIX_HIP_COMPACT_PREFILL_STORAGE)
+    add_compile_definitions(STRIX_HIP_COMPACT_PREFILL_STORAGE=1)
+endif()
 option(STRIX_ENABLE_EXPERIMENTAL_DENSE_TRELLIS "Build the explicit experimental dense trellis pack route" OFF)
 option(STRIX_BUILD_EXPERIMENTAL_Q4K_A8_PROBE "Build standalone experimental Q4K A8G32 HIP probe" OFF)
 # OFF by default: with the Qwen 3.5 family its known-rows prefill kernels exceed the scratch budget (CI kernel scratch

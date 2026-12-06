@@ -3,6 +3,7 @@
 // Qwen4 (H 2048, I 512: Q4_K/Q5_1 whole-chunk paths), Q5_K and Q8_0 packs, widths not % 256, BF16 and FP32 input.
 // Each case runs twice: rows=1 (one output row per wave) and rows=2 (STRIX_QWEN_MOE_WAVE_PAIR, two rows per wave).
 #include "strix/hip_moe_experts_launcher.hpp"
+#include "strix/moe/h32.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -12,6 +13,7 @@
 
 int main() {
     using strix::moe_wave_rows_probe::Case;
+    constexpr auto h32 = strix::moe_core::h32::gguf_type;
     const Case cases[] = {
         {12U, 7U, 2560U, 640U, 16U, 10U, true},
         {12U, 7U, 2560U, 640U, 16U, 10U, false},
@@ -23,6 +25,8 @@ int main() {
         {8U, 8U, 2080U, 544U, 12U, 4U, false},
         {8U, 7U, 1056U, 160U, 12U, 6U, true},
         {8U, 13U, 1056U, 768U, 12U, 3U, false},
+        {h32, h32, 2048U, 512U, 16U, 8U, true},
+        {h32, h32, 1056U, 160U, 12U, 3U, false},
     };
     int failures = 0;
     std::uint64_t seed = 0x5741564552535052ULL;

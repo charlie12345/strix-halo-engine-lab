@@ -67,7 +67,7 @@ __global__ __launch_bounds__(32U * kExactWaves) void exact_grouped_projection_ke
                     w[o] = load_weight<Kind>(weights, width, static_cast<std::uint64_t>(expert) * outputs + o0 + o, feature);
 #pragma unroll
                 for (std::uint32_t q = 0; q < kExactPairs; ++q) {
-                    const float a = load_activation(&in[q][feature]);
+                    const float a = load_expert_activation<Kind>(in[q], feature);
 #pragma unroll
                     for (std::uint32_t o = 0; o < kExactOut; ++o) acc[o][q][j] += a * w[o];
                 }

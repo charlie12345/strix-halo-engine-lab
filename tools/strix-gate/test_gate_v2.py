@@ -2,6 +2,7 @@
 import contextlib
 import hashlib
 import copy
+import errno
 import io
 import json
 import math
@@ -20,6 +21,81 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import gate_v2 as v2  # noqa: E402
 import fast_logit_gate as sealed  # noqa: E402
 import test_fast_logit_gate as tfg  # noqa: E402
+
+
+def _pipe_mode_api():
+    """(set_blocking, get_blocking) for a pipe fd, or None when this platform cannot switch it.
+
+    os.set_blocking covers POSIX and Windows pipes from Python 3.12; older Windows Pythons lack it,
+    so switch the anonymous pipe handle between PIPE_WAIT and PIPE_NOWAIT directly.
+    """
+    if hasattr(os, "set_blocking") and hasattr(os, "get_blocking"):
+        return os.set_blocking, os.get_blocking
+    if os.name != "nt":
+        return None
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    set_state = kernel32.SetNamedPipeHandleState
+    set_state.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p, ctypes.c_void_p)
+    set_state.restype = wintypes.BOOL
+    get_state = kernel32.GetNamedPipeHandleStateW
+    get_state.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p, ctypes.c_void_p,
+                          ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD)
+    get_state.restype = wintypes.BOOL
+    nowait = 0x1  # PIPE_NOWAIT; PIPE_WAIT is 0 and byte read mode is 0.
+
+    def handle(fd):
+        return wintypes.HANDLE(msvcrt.get_osfhandle(fd))
+
+    def set_blocking(fd, blocking):
+        mode = wintypes.DWORD(0 if blocking else nowait)
+        if not set_state(handle(fd), ctypes.byref(mode), None, None):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def get_blocking(fd):
+        state = wintypes.DWORD(0)
+        if not get_state(handle(fd), ctypes.byref(state), None, None, None, None, 0):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return not state.value & nowait
+
+    return set_blocking, get_blocking
+
+
+def fill_pipe(test, write_fd):
+    """Fill the pipe behind write_fd and leave it blocking; return the byte count written.
+
+    Nonblocking writes stop at the first short or refused write, so no writer is left pending.
+    Skips the test when the platform cannot switch the pipe mode.
+    """
+    api = _pipe_mode_api()
+    if api is None:
+        test.skipTest("requires switchable pipe blocking mode to fill the fixture")
+    set_blocking, get_blocking = api
+    try:
+        set_blocking(write_fd, False)
+    except OSError:
+        test.skipTest("requires nonblocking pipes to fill the fixture")
+    filled = 0
+    try:
+        for size in (512, 1):
+            while True:
+                try:
+                    written = os.write(write_fd, b"x" * size)
+                except BlockingIOError:
+                    break
+                except OSError as e:
+                    if e.errno != errno.ENOSPC:  # The C runtime maps a zero-byte PIPE_NOWAIT write to ENOSPC.
+                        raise
+                    break
+                if not written:
+                    break
+                filled += written
+    finally:
+        set_blocking(write_fd, True)
+    test.assertTrue(get_blocking(write_fd))
+    return filled
 
 
 def write_routes(path, calls):
@@ -1084,6 +1160,67 @@ class HeadFormat(unittest.TestCase):
             self.assertIn("candidate trace layers (0, 1, 3, 7) differ from null layers (0, 1, 2, 3)", out)
 
 
+class FullPipeFixture(unittest.TestCase):
+    """The full-pipe fixture used by the R4 diagnostic tests, on POSIX and Windows alike."""
+
+    WRITER = "import os, sys\ntry: os.write(2, sys.argv[1].encode('ascii'))\nexcept OSError: sys.exit(3)\n"
+
+    def writer(self, fd, text):
+        return subprocess.Popen([sys.executable, "-I", "-S", "-c", self.WRITER, text],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=fd)
+
+    def read_exactly(self, fd, count, timeout=5):
+        got = []
+
+        def drain():
+            data = b""
+            while len(data) < count:
+                chunk = os.read(fd, count - len(data))
+                if not chunk:
+                    break
+                data += chunk
+            got.append(data)
+
+        thread = threading.Thread(target=drain, daemon=True)
+        thread.start()
+        thread.join(timeout)
+        self.assertFalse(thread.is_alive(), "pipe drain did not finish in time")
+        return got[0]
+
+    def test_child_blocks_on_full_pipe_then_exits_after_drain(self):
+        read_fd, write_fd = os.pipe()
+        try:
+            filled = fill_pipe(self, write_fd)
+            self.assertGreater(filled, 0)
+            blocked = self.writer(write_fd, "y")
+            try:
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    blocked.wait(timeout=0.5)
+            finally:
+                blocked.kill()
+                blocked.wait(timeout=5)
+            self.assertEqual(self.read_exactly(read_fd, filled), b"x" * filled)
+            done = self.writer(write_fd, "z")
+            self.assertEqual(done.wait(timeout=5), 0)
+            self.assertIn(self.read_exactly(read_fd, 1), (b"y", b"z"))
+        finally:
+            os.close(write_fd)
+            os.close(read_fd)
+
+    def test_child_reports_error_on_pipe_without_reader(self):
+        read_fd, write_fd = os.pipe()
+        try:
+            fill_pipe(self, write_fd)
+            os.close(read_fd)
+            read_fd = None
+            failed = self.writer(write_fd, "e")
+            self.assertNotEqual(failed.wait(timeout=5), 0)
+        finally:
+            os.close(write_fd)
+            if read_fd is not None:
+                os.close(read_fd)
+
+
 class FrozenR4Diagnostic(unittest.TestCase):
     kit, gate = HeadFormat.kit, HeadFormat.gate
     gate_args = staticmethod(HeadFormat.gate_args)
@@ -1498,20 +1635,9 @@ class FrozenR4Diagnostic(unittest.TestCase):
             self.assertIn(b"R4 DIAGNOSTIC ONLY: frozen-bar assessment would be ", assessed.stderr)
             read_fd, write_fd = os.pipe()
             try:
-                try:
-                    os.set_blocking(write_fd, False)
-                except OSError:
-                    self.skipTest("requires nonblocking pipes to fill the fixture")
-                for size in (512, 1):
-                    while True:
-                        try:
-                            if not os.write(write_fd, b"x" * size):
-                                break
-                        except BlockingIOError:
-                            break
-                os.set_blocking(write_fd, True)
+                fill_pipe(self, write_fd)
                 assessed = subprocess.run(diagnostic, stdout=subprocess.PIPE, stderr=write_fd, timeout=5)
-                self.assertTrue(os.get_blocking(write_fd))
+                self.assertTrue(_pipe_mode_api()[1](write_fd))
             finally:
                 os.close(write_fd)
                 os.close(read_fd)
@@ -1525,21 +1651,7 @@ class FrozenR4Diagnostic(unittest.TestCase):
             receipt = (d / "g.json").read_bytes()
             read_fd, write_fd = os.pipe()
             with os.fdopen(read_fd, "rb", buffering=0) as reader, os.fdopen(write_fd, "wb", buffering=0) as stderr:
-                try:
-                    os.set_blocking(write_fd, False)
-                except OSError:
-                    self.skipTest("requires nonblocking pipes to fill the fixture")
-                filled = 0
-                for size in (512, 1):
-                    while True:
-                        try:
-                            written = os.write(write_fd, b"x" * size)
-                        except BlockingIOError:
-                            break
-                        if not written:
-                            break
-                        filled += written
-                os.set_blocking(write_fd, True)
+                filled = fill_pipe(self, write_fd)
                 with contextlib.redirect_stderr(stderr):
                     assessed = self.gate(d, *args, "--r4-assess", str(original))
                 # Keep the calling process alive and drain only after qual() returns.

@@ -113,6 +113,7 @@ constexpr std::uint32_t kMaxWindowRows = 16; // rows of a whole cohort window (9
 constexpr std::uint32_t kLayers = ::strix::cuda::qwen_exp::kShape.layers, kHidden = ::strix::cuda::qwen_exp::kShape.hidden, kWide = ::strix::cuda::qwen_exp::kShape.expanded(), kTopK = ::strix::cuda::qwen_exp::kShape.top_k,
                         kExperts = ::strix::cuda::qwen_exp::kShape.experts;
 constexpr std::uint32_t kInterval = ::strix::cuda::qwen_exp::kShape.full_interval;  // every kInterval-th block is QSA
+constexpr std::uint32_t kFfn = moe::ffn; // routed expert intermediate
 constexpr auto kGdnReplayShape = gdn::replay_shape_for(
     {kHidden, gdn::kKeyHeads, gdn::kValueHeads, gdn::kHeadDim, gdn::kConvKernel, gdn::kA8Pitch});
 constexpr bool is_qsa(std::uint32_t layer) { return layer % kInterval == kInterval - 1U; }
@@ -142,7 +143,6 @@ gguf::FileInfo read_gguf_split(const std::string& path, const std::string& metad
 }
 // The parts of a split GGUF ("...-00001-of-00002.gguf"): every part in order; otherwise the file itself.
 std::vector<std::string> model_parts(const std::string& path) { return weight_pack::gguf_parts(path); }
-#if !defined(__CUDA_ARCH__)
 // This build of the engine is compiled for one described shape (qwen_exp::kShape, STRIX_QWEN_EXP_SHAPE). A pack of
 // another shape (another architecture name or width/depth/experts) is refused here instead of being read with these
 // shapes, naming the build that reads it; keys absent from a part are not invented.
@@ -185,12 +185,10 @@ void refuse_foreign_geometry(const gguf::FileInfo& info, const std::string& part
                    : ": no CUDA build describes it, use the HIP engine"));
     }
 }
-#endif
 // Geometry the engine derives from the build's shape (qwen_exp::kShape); each static_assert pins the Flash Next value
 // (shape 0), so the default build keeps its integers.
 constexpr std::uint32_t kQsaLayers = ::strix::cuda::qwen_exp::kShape.qsa_layers();
 constexpr std::uint32_t kGdnLayers = ::strix::cuda::qwen_exp::kShape.gdn_layers();
-constexpr std::uint32_t kFfn = moe::ffn;                                           // routed expert intermediate
 constexpr std::uint32_t kSharedFfn = ::strix::cuda::qwen_exp::kShape.shared_ffn;   // shared expert intermediate
 constexpr std::uint32_t kVocab = ::strix::cuda::qwen_exp::kShape.vocab;
 constexpr std::uint32_t kPleConvChannels = pm::kExpanded;                          // PLE conv history channels (wide width)

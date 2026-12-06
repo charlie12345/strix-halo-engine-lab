@@ -771,7 +771,6 @@ private:
     unsigned visit_first_ = 0U, visit_last_ = kLogicalVisits;
 
 public:
-public:
     struct StageProgram {
         unsigned first_row;
         unsigned rows;

@@ -119,7 +119,7 @@
 {"include/strix/spec/selector/block_setup.hpp", 0x8dfb78400db08345ULL},
 {"include/strix/spec/selector/drafting.hpp", 0xe968a744ccad9df4ULL},
 {"include/strix/spec/verify/draft_verify_runner.hpp", 0x44207000964ea718ULL},
-{"include/strix/spec/verify/greedy_prefix.hpp", 0x1ccec93744b6fb20ULL},
+{"include/strix/spec/verify/greedy_prefix.hpp", 0x38e6be011c9db480ULL},
 {"include/strix/spec/verify/linear_verify_step.hpp", 0xc21d57177066446fULL},
 {"include/strix/spec/verify/pair_round.hpp", 0x7bb7671f7d6c66dbULL},
 {"include/strix/weight/shard_integrity.hpp", 0x1ebaf2502105baa6ULL},

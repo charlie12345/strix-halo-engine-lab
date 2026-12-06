@@ -824,8 +824,14 @@ inline PromptRoute resolve_prompt_route(Options& candidate, const Environment& r
     apply_measured_prompt_organization(candidate);
     if (candidate.lever_capability_applied) {
         // The dense-A8 and FP16 prompt arithmetics are admitted only at the qualified geometry (launcher catalog): the
-        // capability route keeps the resolved decode arithmetic (exact_v5), so tiled == untiled bit for bit.
-        route.arithmetic_fallback = "capability-exact-prompt";
+        // capability route keeps the resolved decode arithmetic (exact_v5), so tiled == untiled bit for bit. The one
+        // exception is the TURBO-class FP16 WMMA prompt arithmetic of the families whose kernels admit the contract
+        // geometry (resolve_capability_profile: capability_prompt_f16; TURBO default, FAST explicit opt-in), which
+        // rides the same decode profile: its receipt names every family engaged or declined. Any admitted family selects
+        // it, HC included (admitted only for a geometry the launcher compiles WMMA forms for; its receipt names the
+        // launcher's run-time gate).
+        const bool f16 = (candidate.capability_prompt_f16 & kFastPrefillCapF16) != 0U;
+        route.arithmetic_fallback = f16 ? std::string() : std::string("capability-exact-prompt");
         return route;
     }
     if (!candidate.numerical_profile_explicit && !shape.keep_decode_profile) candidate.numerical_profile = dense_a8_profile;

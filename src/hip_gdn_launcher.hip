@@ -4714,14 +4714,17 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
         const int n = v ? std::atoi(v) : 64;
         return n == 8 || n == 16 || n == 32 ? static_cast<std::uint32_t>(n) : 64U;
     }();
-    const auto wide = wide_env;
+    // The capability FP16 family takes 64-row (and wider) launches whatever STRIX_PREFILL_GDN_WIDE asks: narrower
+    // launches would run exact rows under the family's FP16 identity.
+    const auto wide = config.capability_prompt_f16 ? 64U : wide_env;
     // STRIX_PREFILL_DENSE_A8_ROWS = 64 / 128 / 256 (default): rows per dense A8 projection launch.
     static const std::uint32_t dense_env = [] {
         const char* v = std::getenv("STRIX_PREFILL_DENSE_A8_ROWS");
         const int n = v ? std::atoi(v) : 256;
         return n == 64 || n == 128 ? static_cast<std::uint32_t>(n) : 256U;
     }();
-    const std::uint32_t dense_wide = config.dense_a8_projections && wide >= 64U ? dense_env : 0U;
+    // The capability FP16 family (no dense A8) takes the same 256 (128)-row launches, run by launch_dense_f16.
+    const std::uint32_t dense_wide = (config.dense_a8_projections || config.capability_prompt_f16) && wide >= 64U ? dense_env : 0U;
     const auto project_in = [&]<class Output, std::uint32_t W>(std::size_t first_tile) {
         GdnInputRowsSite<W, Output> in{};
         in.segments = q8_rows::segments({{reinterpret_cast<const void*>(first.tensors.qkv.runtime->address), first.conv_width},

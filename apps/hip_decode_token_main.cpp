@@ -1519,8 +1519,9 @@ static int run_decode_entry(
                   << "weight-pack: " << (pack.pack ? std::string(pack.pack->id) + " " + std::string(pack.pack->arithmetic)
                                                    : "undeclared (" + pack.reason + ")") << "\n";
     } else if (const auto pack = strix::qwen_packs::admit_qwen4_pack(info);
-               pack.pack != nullptr && strix::qwen_packs::turbo_class(*pack.pack)) {
-        // Split-layout TURBO-class pack (G5, UD+5): the same receipt line, so a run on lossy bits is always labelled.
+               pack.pack != nullptr && (strix::qwen_packs::turbo_class(*pack.pack) ||
+                                        pack.pack->id == strix::qwen_packs::qwen4_q8hc_pack_id)) {
+        // Report declared split-layout packs selected by their tensor inventory.
         std::cerr << "weight-pack: " << pack.pack->id << " " << pack.pack->arithmetic << "\n";
     }
     if (!options.turbo_profile_model.empty()) {

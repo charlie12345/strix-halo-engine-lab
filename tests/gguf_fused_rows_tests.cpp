@@ -261,6 +261,22 @@ int main() {
                   strix::qwen_packs::qwen4_turbo_pack_id == strix::qwen_packs::qwen4_g5_pack_id &&
                   g5_pack.pack->arithmetic == "turbo:qwen4-udplus-native-v1" && strix::qwen_packs::turbo_class(*g5_pack.pack),
               "G5 inventory (Q5_K gate/up everywhere) admitted as the Qwen4 TURBO pack");
+        auto quality = g5.info;
+        for (auto& tensor : quality.tensors)
+            if (tensor.ggml_type != f32) tensor.ggml_type = q8_0;
+        auto hc = quality.tensors.front();
+        hc.name = "blk.0.hc_attn_down.weight";
+        hc.ggml_type = strix::qwen_packs::t::bf16;
+        quality.tensors.push_back(hc);
+        hc.name = "blk.0.hc_attn_norm.weight";
+        hc.ggml_type = f32;
+        quality.tensors.push_back(hc);
+        const auto quality_pack = strix::qwen_packs::admit_qwen4_pack(quality);
+        check(quality_pack.pack && quality_pack.pack->id == strix::qwen_packs::qwen4_q8hc_pack_id,
+              "Q8 PLE and BF16 HC identify the Qwen4 Q8HC pack");
+        quality.tensors[quality.tensors.size() - 2].ggml_type = q8_0;
+        check(!strix::qwen_packs::admit_qwen4_pack(quality).pack, "Q8HC refuses quantized HC projections");
+
         auto g5_one_q4 = g5;  // a single Q4_K gate/up block is UD+5, never G5
         for (auto& t : g5_one_q4.info.tensors)
             if (t.name == "blk.0.ffn_gate_exps.weight" || t.name == "blk.0.ffn_up_exps.weight") t.ggml_type = q4_k;

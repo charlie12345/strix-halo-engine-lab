@@ -173,6 +173,8 @@ public:
 // a row count of at least one two-lane fixed round (16) replaces the engine's band with that band, so a serve program
 // binds its own width limit with one value ("512": every round of up to 64 live lanes drafts K, wider rounds keep the
 // price). The floor guard is never consulted by a fixed round, so inside the band it cannot suspend speculation.
+// An explicit setting ("1" or a band) also bypasses the per-lane acceptance trim (AdaptiveDraftPolicy::depth,
+// cohort_decode.cpp rooms), which otherwise cut a K = 7 grant to 2-3 drafts per lane; the engine band keeps the trim.
 // Every live lane of a batched served
 // round (two or more lanes, not a wide round) is offered depth min(max_draft, K) capped only by the structural
 // limits (verify budget, physical rows, the lane's window/positions/tokens); the measured lane-cost policy, the
@@ -213,6 +215,11 @@ struct FixedServeDepth {
         static const bool set = setting() != nullptr && *setting() != '\0';
         return set;
     }
+    // A fixed round of an explicit setting keeps its K rows against the per-lane acceptance trim.
+    [[nodiscard]] static constexpr bool bypasses_trim(bool fixed_round, const char* value) noexcept {
+        return fixed_round && setting_band(value) != 0U;
+    }
+    [[nodiscard]] static bool bypasses_trim(bool fixed_round) { return fixed_round && requested(); }
     // Whether a round of `width` live lanes runs the fixed depth inside `band_rows` (every_width: always).
     [[nodiscard]] static constexpr bool in_band(std::uint32_t width, std::uint32_t band_rows) noexcept {
         return band_rows != 0U && static_cast<std::uint64_t>(width) * (depth + 1U) <= band_rows;

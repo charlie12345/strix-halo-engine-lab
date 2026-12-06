@@ -67,6 +67,11 @@ int main() {
     static_assert(FixedServeDepth::resolve_band("8", 256U) == 0U && FixedServeDepth::resolve_band("on", 256U) == 0U);
     static_assert(FixedServeDepth::resolve_band("51x", 256U) == 0U && FixedServeDepth::resolve_band("-512", 256U) == 0U);
     static_assert(FixedServeDepth::resolve_band("99999999999", 256U) == 0U, "overflow is off, not a wrapped band");
+    // The acceptance trim: bypassed only by an explicit setting's fixed round; the engine band keeps it (defaults).
+    static_assert(FixedServeDepth::bypasses_trim(true, "512") && FixedServeDepth::bypasses_trim(true, "1"));
+    static_assert(!FixedServeDepth::bypasses_trim(true, nullptr) && !FixedServeDepth::bypasses_trim(true, ""));
+    static_assert(!FixedServeDepth::bypasses_trim(false, "512") && !FixedServeDepth::bypasses_trim(true, "0"));
+    if (!FixedServeDepth::overridden()) require(!FixedServeDepth::bypasses_trim(true), "unset: the trim stays");
     const auto program = FixedServeDepth::resolve_band("512", 256U);
     for (std::uint32_t width = 2U; width <= 64U; ++width) {
         require(FixedServeDepth::in_band(width, program), "512-row program: every width up to C64 drafts K");

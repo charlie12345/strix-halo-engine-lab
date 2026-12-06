@@ -1,6 +1,7 @@
 #include "microscaled_r1_cuda_candidate.cuh"
 #include "microscaled_r1_cuda_fixture.cuh"
 #ifdef STRIX_MOE_R1_PIPE_FIXTURE
+#include "cuda/core/moe_r1_bound.hpp"
 #include "cuda/core/moe_r1_pipe.cuh"
 #endif
 
@@ -160,12 +161,12 @@ bool routed(unsigned h, unsigned n, unsigned offset, cudaStream_t stream) {
             return false;
         }
 #ifdef STRIX_MOE_R1_PIPE_FIXTURE
-        if constexpr (TopK == r1::pipe::kTop) {
+        if constexpr (::strix::cuda::core::r1_bound::StepTopK::admits(TopK)) {
             activation.fill(activation_sentinel);
             output.fill(output_sentinel);
             const auto args = route.bind<r1::Args>(activation.data, output.data);
-            check(r1::pipe::launch_gate_up<Format>(args, stream));
-            check(r1::pipe::launch_down_combine<Format>(args, stream));
+            check(r1::pipe::launch_gate_up<Format, TopK>(args, stream));
+            check(r1::pipe::launch_down_combine<Format, TopK>(args, stream));
             check(cudaStreamSynchronize(stream));
             if (!activation.same(ref_activation) || !output.same(reference)) {
                 std::cerr << "MOER pipe differs at H=" << h << " I=" << n << " offset=" << offset

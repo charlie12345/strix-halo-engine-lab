@@ -11,6 +11,15 @@ namespace strix::cuda::core::select {
 namespace detail {
 
 inline constexpr unsigned score_threads = 128;
+// Compiled index shapes (attn_core/select_index_shape.hpp).
+inline constexpr unsigned score_dim = index_shape::dim;
+inline constexpr unsigned weighted_heads = index_shape::weighted.heads;
+// 1/sqrt(heads) and 1/sqrt(dim) of the weighted fold.
+inline constexpr float weighted_head_scale = index_shape::inverse_sqrt(weighted_heads);
+inline constexpr float score_dim_scale = index_shape::inverse_sqrt(score_dim);
+static_assert(weighted_head_scale == 0.17677669529663687F && score_dim_scale == 0.088388347648318F);
+static_assert(score_dim == 32U * 4U, "tree_dot reduces 32 terms of 4 products");
+static_assert(score_dim == 128U, "fp4 entries are 64 E2M1 bytes and 4 E8M0 bytes; the BF16 and FP8 tiles cover 128");
 inline constexpr unsigned warp_mask = 0xffffffffU;
 namespace codec = ::strix::weight::scalar_float;
 
@@ -45,8 +54,8 @@ __device__ __forceinline__ float tree_dot(const float* query, Load key) {
 }
 
 __device__ __forceinline__ float fold_weighted(float sum, float dot, float weight) {
-    return __fmaf_rn(__fmul_rn(weight, 0.17677669529663687F),
-                     fmaxf(0.0F, __fmul_rn(dot, 0.088388347648318F)), sum);
+    return __fmaf_rn(__fmul_rn(weight, weighted_head_scale),
+                     fmaxf(0.0F, __fmul_rn(dot, score_dim_scale)), sum);
 }
 
 __device__ __forceinline__ void store_score(const ScoreRow& row, unsigned index, float value) {
@@ -115,7 +124,7 @@ __device__ inline void fp8_scores(const ScoreRow& row, unsigned base) {
         ptx::ldsm_x4(a[k], &keys[lane & 15U][8U * k + 4U * (lane >> 4U)]);
     const unsigned q_col = lane & 3U, group = lane >> 2U;
     float lo = 0.0F, hi = 0.0F;
-    for (unsigned h = 0; h < 32; h += 8) {
+    for (unsigned h = 0; h < weighted_heads; h += 8) {
         const auto* q = reinterpret_cast<const unsigned*>(row.fp8_query->codes[h + group]);
         float c[4] = {};
         for (unsigned k = 0; k < 4; ++k) mma_fp8(c, a[k], q[8U * k + q_col], q[8U * k + 4U + q_col]);
@@ -143,9 +152,9 @@ __device__ void bf16_scores(const ScoreRow& row, unsigned base) {
     namespace w = nvcuda::wmma;
     using BF = __nv_bfloat16;
     __shared__ __align__(32) BF query[256], key[256], qlow[256], klow[256];
-    __shared__ __align__(32) float dots[32 * 16];
+    __shared__ __align__(32) float dots[weighted_heads * 16];
     const unsigned lane = threadIdx.x;
-    for (unsigned h = 0; h < 32; h += 16) {
+    for (unsigned h = 0; h < weighted_heads; h += 16) {
         w::fragment<w::accumulator, 16, 16, 16, float> accum;
         w::fill_fragment(accum, 0.0F);
         for (unsigned k = 0; k < 128; k += 16) {
@@ -181,7 +190,7 @@ __device__ void bf16_scores(const ScoreRow& row, unsigned base) {
     __syncwarp();
     if (lane >= 16 || base + lane >= row.visible) return;
     float sum = 0;
-    for (unsigned h = 0; h < 32; ++h) sum = fold_weighted(sum, dots[h * 16 + lane], row.weights[h]);
+    for (unsigned h = 0; h < weighted_heads; ++h) sum = fold_weighted(sum, dots[h * 16 + lane], row.weights[h]);
     store_score(row, base + lane, sum);
 }
 
@@ -231,19 +240,20 @@ __device__ __forceinline__ void score_row(const ScoreRow& row, ScoreSpec spec) {
         if constexpr (Form == ScoreForm::weighted_fp4) {
             sum = fp4_score(row, spec.heads, i);
         } else {
-            const auto* key = row.keys + std::size_t{i} * 128U;
+            const auto* key = row.keys + std::size_t{i} * score_dim;
             for (unsigned h = 0; h < spec.heads; ++h) {
-                const auto* query = row.query + h * 128U;
+                const auto* query = row.query + h * score_dim;
                 if constexpr (Form == ScoreForm::relu_tree) {
                     const float dot = tree_dot<true>(query, [&](unsigned j) { return key[j]; });
                     sum = __fadd_rn(sum, fmaxf(dot, 0.0F));
                 } else {
                     float dot = 0;
-                    for (unsigned j = 0; j < 128; ++j) dot = __fmaf_rn(query[j], key[j], dot);
+                    for (unsigned j = 0; j < score_dim; ++j) dot = __fmaf_rn(query[j], key[j], dot);
                     sum = fold_weighted(sum, dot, row.weights[h]);
                 }
             }
-            if constexpr (Form == ScoreForm::relu_tree) sum = __fdiv_rn(sum, __fsqrt_rn(128.0F));
+            if constexpr (Form == ScoreForm::relu_tree)
+                sum = __fdiv_rn(sum, __fsqrt_rn(static_cast<float>(index_shape::relu.dim)));
         }
         store_score(row, i, sum);
     }
@@ -375,12 +385,13 @@ void score_strided_kernel(StridedScoreArgs args, unsigned heads, unsigned top_k)
 template <ScoreForm Form>
 cudaError_t enqueue_scores(const ScoreRow* rows, unsigned row_count, unsigned max_groups, ScoreSpec spec, cudaStream_t stream) {
     if (row_count == 0 || max_groups == 0) return cudaSuccess;
-    if (!rows || row_count > 65535U || spec.dim != 128 || spec.heads == 0 || spec.block_width == 0)
+    if (!rows || row_count > 65535U || spec.dim != detail::score_dim || spec.heads == 0 || spec.block_width == 0)
         return cudaErrorInvalidValue;
     constexpr bool block_max = Form == ScoreForm::block_max || Form == ScoreForm::block_max_tiled;
     constexpr bool tensor = Form == ScoreForm::weighted_bf16 || Form == ScoreForm::weighted_bf16x3 ||
                             Form == ScoreForm::weighted_fp8;
-    if constexpr (Form == ScoreForm::weighted_fp4 || tensor) if (spec.heads != 32) return cudaErrorInvalidValue;
+    if constexpr (Form == ScoreForm::weighted_fp4 || tensor)
+        if (!weighted_index_spec(spec)) return cudaErrorInvalidValue;
     if constexpr (block_max) if (max_groups > 2147483647U / spec.heads) return cudaErrorInvalidValue;
     constexpr unsigned group_tile = tensor ? 16U : detail::score_threads;
     const unsigned x = block_max ? max_groups * spec.heads : 1U + (max_groups - 1U) / group_tile;

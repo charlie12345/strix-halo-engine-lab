@@ -9,9 +9,26 @@
 #include <cmath>
 
 #include "recur_math.cuh"
+#include "../../ops/recur/recur_decode_plan.hpp"
 
 namespace strix::cuda_core {
 namespace {
+
+// Head geometry of the window / replay / parity kernels below: the per-head shape every compiled GDN decode shape shares
+// (descriptor-generated, ops::recur::shape::compiled). The kernel bodies bind one thread per key/value channel of a head
+// (128-thread blocks, backend policy) and the 4-tap conv in registers (w0..w3, three carried taps); a runtime GdnDims of
+// another head width or tap count is declined at every entry (compiled_heads).
+struct WindowHeads {
+    static constexpr ::strix::ops::recur::GdnDecodeShape shape = ::strix::ops::recur::shape::compiled_heads();
+    static constexpr std::uint32_t head_dim = shape.head_dim, taps = shape.taps;
+    static constexpr std::uint32_t kBlockThreads = 128, kBodyTaps = 4;
+    static_assert(head_dim == kBlockThreads && taps == kBodyTaps,
+                  "the compiled GDN shapes must share the head width and tap count these kernel bodies are written for");
+};
+
+bool compiled_heads(const GdnDims& d) {
+    return d.key_dim == WindowHeads::head_dim && d.value_dim == WindowHeads::head_dim && d.conv_kernel == WindowHeads::taps;
+}
 
 // 128-thread block sum with the documented 256-thread order (warps 4..7 would hold zeros): butterfly per warp, then 0..3.
 __device__ __forceinline__ float block_sum128(float v, float* smem) {
@@ -169,7 +186,7 @@ template <bool OUT, bool TREE = false>
 __device__ __forceinline__ void delta_body(const DeltaArgs& a, const GdnDims& d, std::uint32_t rows, std::uint32_t parity,
                                            std::uint32_t h, float eps, std::uint32_t leaf = 0,
                                            const std::uint32_t* leafp = nullptr, float* bk = nullptr) {
-    constexpr int K = 128;
+    constexpr int K = static_cast<int>(WindowHeads::head_dim);
     __shared__ float ks[K], qs[K];
     __shared__ float red[4];
     const std::uint32_t t = threadIdx.x;
@@ -245,7 +262,7 @@ __device__ __forceinline__ void delta_body(const DeltaArgs& a, const GdnDims& d,
                 acc = cuda::recur::add_product(acc, S[k], qs[k]);
             }
             const float ss = block_sum128(__fmul_rn(acc, acc), red);
-            const float inv = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(ss, 128.0f), eps)));
+            const float inv = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(ss, static_cast<float>(WindowHeads::head_dim)), eps)));
             float v = __fmul_rn(acc, inv);
             v = __fmul_rn(v, a.gain[t]);
             v = __fmul_rn(v, cc_silu(zv));
@@ -369,7 +386,7 @@ __global__ void __launch_bounds__(128) conv_commit_kernel(CommitBatch b, std::ui
 __global__ void flip_kernel(std::uint32_t* p) { *p ^= 1u; }
 
 bool valid_window(const GdnDims& d, std::uint32_t rows) {
-    return d.key_dim == 128 && d.value_dim == 128 && d.conv_kernel == 4 && rows > 0 && rows <= kMaxShortRows;
+    return compiled_heads(d) && rows > 0 && rows <= kMaxShortRows;
 }
 
 }  // namespace
@@ -418,7 +435,7 @@ using namespace strix::cuda_core;
 
 cudaError_t enqueue(const GdnDims& d, const GdnLayer& layer, const GdnState& state, const GdnWindow& win, const float* z,
                     float* out, float eps, std::uint32_t groups, const GdnSlotTable& t, cudaStream_t stream) {
-    if (d.key_dim != 128 || d.value_dim != 128 || d.conv_kernel != 4 || groups == 0 || groups > kMaxRows || !t.row0) return cudaErrorInvalidValue;
+    if (!compiled_heads(d) || groups == 0 || groups > kMaxRows || !t.row0) return cudaErrorInvalidValue;
     const std::uint32_t C = d.conv_channels();
     const float qscale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(d.key_dim)));
     if (auto e = launch_pdl(conv_pre_kernel<false>, dim3(C / 128, groups), dim3(128), stream, layer.conv_w, state.conv, win.raw, win.qkv_c, C,
@@ -485,7 +502,7 @@ cudaError_t enqueue_commit(const GdnDims& d, const GdnCommitLayer* layers, std::
 cudaError_t enqueue_prefill(const GdnDims& d, const GdnLayer& layer, const GdnState& state, const GdnWindow& win, const float* z,
                             float* out, std::uint32_t rows, float eps, const std::uint32_t* parity_dev, const GdnChunkWork& chunk,
                             cudaStream_t stream) {
-    if (d.key_dim != 128 || d.value_dim != 128 || d.conv_kernel != 4 || rows == 0) return cudaErrorInvalidValue;
+    if (!compiled_heads(d) || rows == 0) return cudaErrorInvalidValue;
     if (chunk.defer_norm && chunk.ws == nullptr) return cudaErrorInvalidValue;  // the serial kernel always applies the norm itself
     const std::uint32_t C = d.conv_channels();
     const float qscale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(d.key_dim)));

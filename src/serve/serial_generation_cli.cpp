@@ -678,10 +678,12 @@ void run_serial_generation(const std::string& checkpoint, SerialGenerationOption
             return scl_decoder->step(input, position);
         }, emit);
     } else if (resident_speculation) {
+        spec::DraftAcceptance acceptance;
         generated = execute_window_token_continuation(request, max_rows,
             [&](std::uint32_t anchor, std::uint64_t position, std::uint32_t room, std::vector<std::uint32_t>& ready) {
+                const auto width = family.adaptive_draft.verify_rows(room, 1U, acceptance);
                 const auto pass = decoder->resident_speculation_step(anchor, static_cast<std::uint32_t>(position),
-                                                                     room, request.eos_token_id, sample);
+                                                                     width, request.eos_token_id, sample);
                 if (pass.keep == 0U) {
                     ready.push_back(plain_step(anchor, position));
                     return;
@@ -689,6 +691,7 @@ void run_serial_generation(const std::string& checkpoint, SerialGenerationOption
                 if (pass.status != exec::ResidentDraftVerifyStatus::committed || pass.keep > room ||
                     pass.keep > exec::kResidentDraftVerifyRows || pass.frontier != position + pass.keep)
                     throw std::logic_error("invalid resident draft verify publication");
+                acceptance.observe(pass.proposed, pass.accepted);
                 resident_accepted += pass.accepted;
                 resident_drafted += pass.proposed;
                 resident_emitted += pass.keep;
@@ -702,7 +705,11 @@ void run_serial_generation(const std::string& checkpoint, SerialGenerationOption
         setup.max_rows = max_rows;
         setup.probe_loss = family.speculation_probe_loss;
         if (options.speculation != CliSpeculation::verify)
-            setup.tune = [&](spec::BlockConfig& config) { decoder->tune_speculation(config); };
+            setup.tune = [&](spec::BlockConfig& config) {
+                decoder->tune_speculation(config);
+                if (options.speculation == CliSpeculation::automatic)
+                    config.adaptive_draft = family.adaptive_draft;
+            };
         // Several drafters (greedy auto): one BlockDrafter per arm under the shared per-regime selector.
         auto arms = options.speculation == CliSpeculation::automatic && !row_rule.sampled()
             ? decoder->chain_arms(next, prompt_size) : std::vector<SerialGenerationDecoder::ChainArm>{};
@@ -771,6 +778,7 @@ void run_serial_generation(const std::string& checkpoint, SerialGenerationOption
                 if (offered.base) selector.set_base(index);
                 if (!offered.base && (offered.retired || offered.expired)) selector.on_retire(index, offered.retired, offered.expired);
             }
+            selector.bind_context_drafters(family.adaptive_draft, arms);
             generated = spec::execute_block_token_continuation(request, options.prompt, selector, *verify, max_rows, emit,
                                                                row_rule, round_log ? &*round_log : nullptr);
             // The selector's receipt (printed after the run's speculation summary): passes / tokens / probes / wall per arm.

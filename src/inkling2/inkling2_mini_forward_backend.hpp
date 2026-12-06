@@ -156,7 +156,7 @@ public:
                                                                          Moe::rows_per_tile)),
           controller_(std::max(mini_controller_elements(max_rows_), kMiniStepControllerElements)), attention_(attention_elements(max_rows_)),
 #if defined(__HIPCC__)
-          attention_partials_(attn_core::dense::key_split_workspace_floats(max_rows_, kQueryHeads, kHeadWidth)),
+          attention_partials_(attn_core::dense::step_lane_workspace_floats(max_rows_, kQueryHeads, kHeadWidth)),
           sp4_split_k_partials_(core::sp4_split_k_workspace_floats(max_rows_,
               2U * core::sp4_projection_panels(kQueryWidth) + 2U * core::sp4_projection_panels(kKvWidth),
               weights.sp4_split_k_units())),
@@ -698,7 +698,7 @@ public:
             in.explicit_pretile = serve::explicit_switch(envcfg::text(serve::kHipPretileSwitch.data()));
             in.pretile_bytes = moe_core::grouped_dispatch::SparsePretileBank::resident_bytes(
                 banks, bank, kExperts,
-                caps.hip_fp16 || moe_core::grouped_microscaled::register_wmma::wide_pretile_planned());
+                caps.uses_hip_fp16() || moe_core::grouped_microscaled::register_wmma::wide_pretile_planned());
             in.reserve_bytes = kv_reserve_bytes;
             const auto memory = mini_gpu::memory_info();
             in.lazy_budget = lazy_budget;
@@ -1395,7 +1395,7 @@ public:
     // MoE post-convolution and residual add inside the R1 down-combine launch (moe_core/r1_tail.hpp): one routed row on
     // the packed decode route. Read once at construction; STRIX_MOE_TAIL=0 keeps the separate convolution and add.
     [[nodiscard]] bool packed_moe_tail() const noexcept {
-        return route_.packed_moe && !wide_grouped_decode_.hip_fp16 &&
+        return route_.packed_moe && !wide_grouped_decode_.uses_hip_fp16() &&
                !wide_grouped_decode_.admits_target(chunk_rows_, integer_kind_ == MiniAppendKind::decode,
                                                   chunk_kind_ == MiniAppendKind::prefill);
     }

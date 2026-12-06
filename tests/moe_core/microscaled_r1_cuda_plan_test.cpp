@@ -1,4 +1,5 @@
 #include "cuda/core/mma_tile.cuh"
+#include "cuda/core/moe_r1_bound.hpp"
 #include "moe_core/grouped_decode_plan.hpp"
 #include "moe_core/microscaled_r1_cuda_plan.hpp"
 #include "moe_core/microscaled_r1_pipe_plan.hpp"
@@ -155,8 +156,10 @@ int main() {
     static_assert(r1::gate_blocks(2304U, small.down_columns, waves) == 144U);
     static_assert(r1::gate_first_column(143U, 3U, small.gate_columns, waves) == 1150U);
     static_assert(r1::gate_first_column(143U, 3U, small.down_columns, waves) == 2300U);
-    static_assert(r1::pipe::gate_up_launch(1152U) == Geometry{{288, 8, 1}, {128, 1, 1}, 0});
-    static_assert(r1::pipe::down_combine_launch(2304U) == Geometry{{1152, 1, 1}, {256, 1, 1}, 0});
+    // The pipe instantiated for the bound model's top_k keeps the pre-descriptor geometry.
+    constexpr unsigned bound_top_k = strix::cuda::core::r1_bound::kInklingTopK;
+    static_assert(r1::pipe::gate_up_launch<bound_top_k>(1152U) == Geometry{{288, 8, 1}, {128, 1, 1}, 0});
+    static_assert(r1::pipe::down_combine_launch<bound_top_k>(2304U) == Geometry{{1152, 1, 1}, {256, 1, 1}, 0});
     static_assert(strix::moe_core::grouped_rows::row_launch(257, 65536) == Geometry{{2, 65535, 1}, {256, 1, 1}, 0});
     namespace mma = strix::cuda::core::mma::microscaled;
     mma::view::Args grouped{};

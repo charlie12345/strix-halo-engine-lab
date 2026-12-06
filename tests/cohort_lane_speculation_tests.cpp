@@ -45,6 +45,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -1574,7 +1575,7 @@ void test_measured_round_prices() {
     check(watch.captured(), "nested capture observation reaches the outer calibration");
 }
 
-void test_round_proposer(unsigned width, bool exact, bool expensive = false) {
+void test_round_proposer(unsigned width, bool exact, bool expensive = false, bool adaptive = false) {
     SpecBackend engine(width, false, false);
     engine.native_drafts = true;
     engine.physical_rows = engine.mixed_rows = 16U;
@@ -1588,7 +1589,9 @@ void test_round_proposer(unsigned width, bool exact, bool expensive = false) {
     config.lane_speculation.cost_policy = LaneCostPolicy::measured;
     config.lane_speculation.round_proposer = true;
     config.exact_schedule = exact;
-    config.trace_steps = width == 8U && !exact;
+    config.trace_steps = width == 8U && !exact && !adaptive;
+    if (adaptive)
+        config.lane_speculation.adaptive_draft = spec::resolve_adaptive_draft("auto", !exact, 8, 24, {7U, 1U});
     CohortDecoder decoder(engine, config);
     decoder.set_fake_clock(0.01);
     engine.measured_decoder = &decoder;
@@ -1623,6 +1626,12 @@ void test_round_proposer(unsigned width, bool exact, bool expensive = false) {
     check(engine.native_rounds.size() < engine.shared_rounds && engine.batch_keeps.size() > 1U &&
           engine.batch_keeps[1].front() == 1U && engine.batch_keeps[1].back() == 2U,
           label + ": plain probe and independent prefix commits");
+    if (adaptive) {
+        check(std::ranges::all_of(engine.native_rooms, [](const auto& rooms) {
+                  return std::ranges::all_of(rooms, [](auto room) { return room <= 1U; });
+              }), label + ": adaptive policy caps every proposal grant");
+        return;
+    }
     if (expensive) {
         check(engine.native_rounds.size() <= 4U, label + ": losing probes are bounded over 96 tokens");
         check(engine.group_rows.size() >= 16U &&
@@ -3538,7 +3547,36 @@ void test_speculation_floor_startup_unquoted(unsigned capacity, bool ragged) {
 // fell back under the old 5 s default. Keep at least 4x headroom.
 static_assert(strix::serve::kChainCalibrationBudgetMs >= 4U * 4780U);
 
-int main() {
+void test_adaptive_draft_rounds() {
+    const ScopedEnv floor_off("STRIX_SERVE_SPEC_FLOOR", "0");
+    const ScopedEnv fixed_plan("STRIX_SERVE_FIXED_COHORT_PLAN", "1");
+    test_round_proposer(8U, false, false, true);
+    test_round_proposer(8U, true, false, true);
+
+    const ScopedLaneLimit limit(8U);
+    const ScopedEnv calibration("STRIX_SERVE_ROUND_STARTUP_CALIBRATION", "1");
+    const ScopedEnv prompt("STRIX_SERVE_ROUND_CALIBRATION_CONTEXT", "32");
+    SpecBackend engine(8U, false, false);
+    engine.native_drafts = true;
+    engine.physical_rows = engine.mixed_rows = 16U;
+    auto config = batch_config(2U);
+    config.deterministic_mixed_rounds = true;
+    config.round_calibration_vocabulary = kVocab;
+    config.lane_speculation.max_live = 8U;
+    config.lane_speculation.round_proposer = true;
+    config.lane_speculation.cost_policy = LaneCostPolicy::measured;
+    config.lane_speculation.adaptive_draft = spec::resolve_adaptive_draft("auto", true, 8, 49152, {7U, 0U});
+    CohortDecoder decoder(engine, config);
+    check(std::ranges::any_of(engine.native_rooms, [](const auto& rooms) {
+              return rooms.size() == 8U && std::ranges::all_of(rooms, [](auto room) { return room == 1U; });
+          }), "C8 calibration measures its requested K1 even when live adaptive depth is zero");
+}
+
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--adaptive-draft") {
+        test_adaptive_draft_rounds();
+        return failures != 0;
+    }
     test_speculation_floor_resolver();
     test_speculation_floor_keeps_probe();
     test_speculation_floor_guard();
@@ -3653,6 +3691,7 @@ int main() {
     test_measured_round_prices();
     test_round_proposer(8U, false);
     test_round_proposer(8U, false, true);
+    test_adaptive_draft_rounds();
     test_round_proposer(64U, false);
     test_round_proposer(64U, true);
     test_round_proposer_persistent_width_limit();

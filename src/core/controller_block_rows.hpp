@@ -339,8 +339,8 @@ inline hipError_t enqueue_site(const Streams& s, unsigned* counters, hipStream_t
     if (!one_launch_admits(s, counters, row_limit)) return hipErrorInvalidValue;
     const Args& a = s.args[0];
     switch (row_regs(a.width)) {
-    case 9U:
-        detail::controller_site_kernel<9U><<<dim3(kDownBlocks + a.width / kGateOutputs, 1U, s.count), kThreads, 0,
+    case InstantiatedShape::regs:
+        detail::controller_site_kernel<InstantiatedShape::regs><<<dim3(kDownBlocks + a.width / kGateOutputs, 1U, s.count), kThreads, 0,
                                              stream>>>(s, counters);
         break;
     default: return hipErrorInvalidValue;
@@ -353,11 +353,11 @@ inline hipError_t enqueue_site(const Streams& s, unsigned* counters, hipStream_t
 inline hipError_t enqueue(const Args& a, hipStream_t stream, unsigned row_limit = kMaxRows) {
     if (!admits(a, row_limit)) return hipErrorInvalidValue;
     switch (row_regs(a.width)) {
-    case 9U: {
-        detail::controller_down_kernel<9U><<<dim3(kDownBlocks, a.rows), kThreads, 0, stream>>>(a);
+    case InstantiatedShape::regs: {
+        detail::controller_down_kernel<InstantiatedShape::regs><<<dim3(kDownBlocks, a.rows), kThreads, 0, stream>>>(a);
         const hipError_t status = hipGetLastError();
         if (status != hipSuccess) return status;
-        detail::controller_gate_kernel<9U><<<dim3(a.width / kGateOutputs, a.rows), kThreads, 0, stream>>>(a);
+        detail::controller_gate_kernel<InstantiatedShape::regs><<<dim3(a.width / kGateOutputs, a.rows), kThreads, 0, stream>>>(a);
         break;
     }
     default: return hipErrorInvalidValue;

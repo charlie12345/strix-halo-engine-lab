@@ -69,10 +69,17 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// Host callback before each step's submit (token fed, its position): the spec binders' HipStepHost and the position
+// words the step programs read are filled here (hip_stage_binders.hpp).
+using HipStepHook = std::function<void(std::uint32_t token, std::uint32_t position)>;
+// Picks the step program of a position (the position regimes of ProgramKey::pos). Null: `step` for every position.
+using HipStepPicker = std::function<const Program&(std::uint32_t position)>;
+
 // Greedy decode of one sequence (rows = 1): feeds `token` at `position`, runs the step, feeds the pick back.
 // Stops after `steps` tokens or on a pick with a nonzero status. Returns the picked tokens.
 [[nodiscard]] std::vector<std::uint32_t> hip_greedy_decode(HipExecutor& executor, const Program& step,
                                                            std::uint32_t token, std::uint32_t position,
-                                                           std::uint32_t steps, const HipProgramBinding& binding = {});
+                                                           std::uint32_t steps, const HipProgramBinding& binding = {},
+                                                           const HipStepHook& on_step = {}, const HipStepPicker& pick = {});
 
 } // namespace strix::exec

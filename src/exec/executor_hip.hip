@@ -178,7 +178,8 @@ void HipExecutor::wait(HipTicket ticket, std::span<HipStepOut> out) {
 
 std::vector<std::uint32_t> hip_greedy_decode(HipExecutor& executor, const Program& step, std::uint32_t token,
                                              std::uint32_t position, std::uint32_t steps,
-                                             const HipProgramBinding& binding) {
+                                             const HipProgramBinding& binding, const HipStepHook& on_step,
+                                             const HipStepPicker& pick) {
     if (step.key.rows != 1) throw std::invalid_argument("HIP greedy decode runs one row");
     std::vector<std::uint32_t> picks;
     picks.reserve(steps);
@@ -187,8 +188,11 @@ std::vector<std::uint32_t> hip_greedy_decode(HipExecutor& executor, const Progra
         row.input = {position + i, token};
         row.flags = session::step_replay_valid;
         const HipStepIn input{std::span(&row, 1), 0U, i, 0U};
+        if (on_step) on_step(token, position + i);
+        const Program& program = pick ? pick(position + i) : step;
+        if (program.key.rows != 1) throw std::invalid_argument("HIP greedy decode runs one row");
         HipStepOut out{};
-        executor.wait(executor.submit(step, input, binding), std::span(&out, 1));
+        executor.wait(executor.submit(program, input, binding), std::span(&out, 1));
         if (out.status != 0U) break;
         picks.push_back(out.id);
         token = out.id;

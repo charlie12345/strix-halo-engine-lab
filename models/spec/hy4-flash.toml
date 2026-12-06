@@ -158,7 +158,7 @@ stage = [
 
     { id = "q_absorb_dsa", op = "linear", in = ["q"], out = "qfull", entry = "rows.heads", site = "attn", weight = "attn_k_b", operand = { rows = "kv_lora", cols = "qk_nope", items = "dsa_heads", read = "dsa_heads" }, when = "dsa" },
     { id = "q_absorb_swa", op = "linear", in = ["q"], out = "qfull", entry = "rows.heads", site = "attn", weight = "attn_k_b", operand = { rows = "kv_lora", cols = "qk_nope", items = "swa_heads", read = "swa_heads" }, when = "swa" },
-    { id = "q_rope_tail", op = "copy", in = ["q"], out = "qfull", site = "attn" },
+    { id = "q_rope_tail", op = "copy", in = ["q", "qfull"], out = "qfull", site = "attn" },
     { id = "q_image", op = "store", in = ["qfull"], entry = "cache_rows", site = "attn", state = "query_image" },
 
     { id = "index_q", op = "linear", in = ["qa"], out = "iq", site = "attn", weight = "indexer_attn_q_b", operand = { rows = "index_heads*index_dim", cols = "q_lora" }, pos = "prefix_select", when = "dsa" },

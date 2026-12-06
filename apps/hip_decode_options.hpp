@@ -2428,6 +2428,23 @@ inline Options parse_options(
             return parse_options(static_cast<int>(pointers.size()), pointers.data(), defer_qpf2k_defaults, bundle_path, assets, device_class, device_product);
         }
     }
+    // The turbo preset's model file replaces the given model before anything reads it (drafter discovery below hashes
+    // argv[1]); the parse loop sees the option again, finds the file already given and keeps it.
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        const auto key = arg.substr(0, arg.find('='));
+        if (key != strix::profile::turbo::kProfileModelOption) continue;
+        const std::string_view name = arg.size() > key.size() ? arg.substr(key.size() + 1U) :
+            (i + 1 < argc ? std::string_view(argv[i + 1]) : std::string_view{});
+        if (name.empty() || name.starts_with("--")) break;  // the parse loop refuses it
+        const auto resolved = strix::profile::turbo::resolve_profile_model(argv[1], name);
+        if (!resolved.applied) break;
+        std::string path = resolved.path;
+        std::vector<char*> pointers(argv, argv + argc);
+        pointers[1] = path.data();
+        return parse_options(argc, pointers.data(), defer_qpf2k_defaults, std::move(bundle_path), assets, device_class,
+                             device_product);
+    }
     if (argc>=2 && bundle_path.empty()) {
         std::string bundle;
         const char* inherited_yarn=std::getenv("STRIX_QWEN_ROPE_YARN");

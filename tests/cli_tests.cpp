@@ -350,10 +350,12 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
                                                      "qwen4-udplus-g5-q5ple-v1"},
                 "Qwen4 HIP TURBO projects the G5 model file and its pack id as a default");
         require(q4turbo.config.find("model_file") != nullptr, "the receipt configuration states the TURBO model file");
-        std::vector<std::string> explicit_weights{"--turbo-weights-pack", "x.pack"};
-        q4turbo.append_options(explicit_weights);
-        require(std::ranges::count(explicit_weights, std::string(profile::turbo::kProfileModelOption)) == 0,
-                "an explicit weight request keeps the given model");
+        for (const auto* option : {"--turbo-weights-pack", "--turbo-weights-profile-pack", "--turbo-weights"}) {
+            std::vector<std::string> explicit_weights{option, "x"};
+            q4turbo.append_options(explicit_weights);
+            require(std::ranges::count(explicit_weights, std::string(profile::turbo::kProfileModelOption)) == 0,
+                    "an explicit weight request keeps the given model");
+        }
         for (const auto& [tier, backend] : {std::pair{Name::fast, "hip"}, std::pair{Name::standard, "hip"},
                                             std::pair{Name::turbo, "cuda"}}) {
             std::vector<std::string> other;

@@ -16,6 +16,13 @@ namespace strix::pair {
     return prompt / rows;
 }
 
+// The pair owns complete native frames. The decoder owns the untouched
+// suffix, provided the engine's solo cursor confirms the same boundary.
+[[nodiscard]] inline std::uint64_t native_prefill_prefix(std::uint64_t prompt, std::uint32_t rows) {
+    if (rows == 0U) throw std::invalid_argument("pair prefill requires a native tile");
+    return prompt / rows < 2U ? 0U : prompt - prompt % rows;
+}
+
 // A frame is a physical tiled unit. A serial row contributes to the cursor
 // position but has no seam. Keep its count so callers can reject such a plan
 // before either rank starts the pipe.

@@ -560,6 +560,7 @@ struct Options {
     // Qwen pair: the CLI resolves the stage boundary and prompt route before creating the tiled owners.
     strix::pair::StageCut qwen_pair_cut;
     bool qwen_pair_fixed_tiles = false;
+    bool qwen_pair_native_tail = false;
     // The prompt prefix qwen_pp::resolve_pair_route chose (with its reason
     // literal); the MTP hand-off runs this route instead of deciding again.
     std::uint64_t qwen_pair_prefix = 0;

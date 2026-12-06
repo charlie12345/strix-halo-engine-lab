@@ -836,6 +836,12 @@ void fixed_tile_route_checks() {
     require(rejects(8192U, "2048", PairExecution::prefill_only));
     require(rejects(8191U, "2048", PairExecution::handoff));
     require(rejects(2048U, "legacy", PairExecution::handoff));
+    const auto tail = resolve_pair_route(4103U, tile, "2048", nullptr, cut, false, true, PairExecution::handoff, true, true);
+    const auto full = resolve_pair_route(4096U, tile, "2048", nullptr, cut, false, true, PairExecution::handoff, true);
+    require(tail.route.prefix == full.route.prefix && tail.chunks == full.chunks && tail.tile_rows == full.tile_rows);
+    require(std::string_view(tail.route.reason) == "pipeline-native-tiles-serial-suffix");
+    const auto short_tail = resolve_pair_route(2049U, tile, "2048", nullptr, cut, false, true, PairExecution::handoff, true, true);
+    require(short_tail.route.prefix == 0U && short_tail.chunks == 0U && short_tail.tile_rows == tile);
 }
 
 // Qwen4-35B-A3B (40 layers, hidden 2048, 4 HC streams) on the shared pair core; Flash Next numbers unchanged.

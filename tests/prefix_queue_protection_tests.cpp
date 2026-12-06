@@ -105,10 +105,12 @@ std::size_t burst(bool protect, bool cancel_one) {
     const auto admit = [&] {
         auto taken = queue.take(false);
         require(taken.has_value(), "take");
-        auto handle = protector.take(taken->ticket);
-        require(!protect || handle, "admitted job carries its protection");
+        strix::serve::QueuedPrefixProtection::Prepared prepared;
+        auto handle = protector.take(taken->ticket, &prepared);
+        require(!protect || (handle && prepared), "admitted job carries its preparation and protection");
         const auto& p = taken->job.prompt;
-        const auto hit = cache->find_longest(id, p, rows, p.size() - 1);
+        const auto hit = prepared ? cache->find_longest(*std::static_pointer_cast<const strix::PrefixLookupTicket>(prepared))
+                                  : cache->find_longest(id, p, rows, p.size() - 1);
         if (!hit || hit->position != blocks * rows) ++lost;
         handle.reset();  // restore done
         running.push_back(std::move(*taken));

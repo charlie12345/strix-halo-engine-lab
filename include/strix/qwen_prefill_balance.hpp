@@ -333,6 +333,7 @@ inline constexpr lever::Decl half_cut_lever{
     "pair receipts 17-nov (exact / FAST ms, 23 vs 23.5): 8K 3,320 / 3,051 vs 3,285 / 3,003; 32K 11,176 / 10,111 vs "
     "11,105 / 10,023 (5 / 4 pairs); 64K 21,604 / 19,634 vs 21,512 / 19,369; 128K 42,489 / 38,123 vs 42,714 / 38,404"};
 inline constexpr char force_pipeline_env[] = "STRIX_QWEN_PAIR_FORCE_PIPELINE";
+inline constexpr char native_tail_env[] = "STRIX_QWEN_PAIR_NATIVE_TAIL";
 enum class PairExecution { handoff, prefill_only };
 struct PairPolicy {
     lever::Choice chunk_policy;
@@ -341,6 +342,7 @@ struct PairPolicy {
     bool baseline = false;
     lever::Choice half_cut;
     bool force_pipeline = false;
+    bool native_tail = false;
 };
 // Select once before read-only inspection and retain these choices for execution.
 inline PairPolicy resolve_pair_policy(std::uint64_t prompt, PairExecution execution, bool baseline) {
@@ -350,8 +352,12 @@ inline PairPolicy resolve_pair_policy(std::uint64_t prompt, PairExecution execut
         if (baseline) { row.default_on = false; row.regime = {}; }
         return lever::select(row, inputs);
     };
+    const bool force = envcfg::flag(force_pipeline_env, false);
+    const bool native_tail = envcfg::flag(native_tail_env, false);
+    if (native_tail && (!force || execution != PairExecution::handoff))
+        throw std::invalid_argument("STRIX_QWEN_PAIR_NATIVE_TAIL requires forced native-tile handoff");
     return {select(chunk_policy_lever), select(single_tiles_lever), execution, baseline, select(half_cut_lever),
-        envcfg::flag(force_pipeline_env, false)};
+        force, native_tail};
 }
 // The stage cut without a cost file: an explicit STRIX_QWEN_PF_PIPE_CUT wins, else the measured default 23, or
 // 23.5 where qwen.pair_half_cut is on and layer 23 can carry a feed-forward seam.
@@ -377,6 +383,7 @@ inline std::string inspect_pair_policy(std::string_view config, const PairPolicy
         {std::string(single_tiles_lever.env), control(policy.single_tiles)},
         {std::string(half_cut_lever.env), control(policy.half_cut)},
         {force_pipeline_env, policy.force_pipeline},
+        {native_tail_env, policy.native_tail},
         {"execution", policy.execution == PairExecution::handoff ? "handoff" : "prefill-only"},
         {"route", "pending-device-admission"}, {"tile_rows", nullptr}});
     return out.dump();
@@ -394,19 +401,29 @@ struct PairRoute {
 // but use the calibrated length route when enabled. An explicit chunk is its only candidate.
 inline PairRoute resolve_pair_route(std::uint64_t prompt, std::uint32_t legacy, const char* chunk_value,
     const LayerCosts* costs, const CutPrediction& prediction, bool length_policy, bool single_tiles,
-    PairExecution execution = PairExecution::handoff, bool force_pipeline = false) {
+    PairExecution execution = PairExecution::handoff, bool force_pipeline = false, bool native_tail = false) {
     PairRoute out;
+    if (native_tail && !force_pipeline)
+        throw std::invalid_argument("native pair tail requires forced native tiles");
     if (force_pipeline) {
-        if (execution != PairExecution::handoff || !valid_chunk(legacy, prompt) ||
+        const auto prefix = native_tail ? pair::native_prefill_prefix(prompt, legacy) : prompt;
+        const auto geometry_rows = native_tail && prefix == 0U ? legacy : prefix;
+        if (execution != PairExecution::handoff || prompt == 0U || !valid_chunk(legacy, geometry_rows) ||
             (chunk_value && std::string_view(chunk_value) == "auto"))
             throw std::invalid_argument("forced pair prefill requires handoff and a fixed native tile");
-        out.chunk = choose_chunk(chunk_value ? chunk_value : "legacy", legacy, prompt, costs, prediction);
+        out.chunk = choose_chunk(chunk_value ? chunk_value : "legacy", legacy, geometry_rows, costs, prediction);
         if (out.chunk.rows != legacy)
             throw std::invalid_argument("forced pair prefill chunk must match the one-node tile");
-        out.chunks = pair::fixed_prefill_windows(prompt, legacy);
-        out.route = {prompt, "pipeline-explicit-native-tiles"};
-        out.policy = "explicit-native-tiles";
         out.tile_rows = legacy;
+        if (native_tail && prefix == 0U) {
+            out.route = {0U, "single-native-short-prompt"};
+            out.policy = "native-tiles-serial-suffix";
+            return out;
+        }
+        out.chunks = pair::fixed_prefill_windows(prefix, legacy);
+        const bool suffix = prefix != prompt;
+        out.route = {prefix, suffix ? "pipeline-native-tiles-serial-suffix" : "pipeline-explicit-native-tiles"};
+        out.policy = suffix ? "native-tiles-serial-suffix" : "explicit-native-tiles";
         return out;
     }
     out.chunk = choose_chunk(chunk_value, legacy, prompt, costs, prediction);

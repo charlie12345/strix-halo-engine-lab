@@ -116,6 +116,25 @@ double elapsed_ms(std::chrono::steady_clock::time_point start) {
 
 }  // namespace
 
+namespace {
+bool checkpoint_matches(const PrefixCacheCheckpoint& checkpoint, std::span<const std::uint32_t> prefix) {
+    const auto consume = [&](const PrefixCacheSegment& segment) {
+        const auto count = segment.tokens.size();
+        if (count > prefix.size() || !std::ranges::equal(segment.tokens, prefix.last(count))) return false;
+        prefix = prefix.first(prefix.size() - count);
+        return true;
+    };
+    if (checkpoint.chain_retention && checkpoint.segments.size() == 1U) {
+        for (auto* segment = checkpoint.segments.front().get(); segment; segment = segment->ancestor.get())
+            if (!consume(*segment)) return false;
+    } else {
+        for (auto it = checkpoint.segments.rbegin(); it != checkpoint.segments.rend(); ++it)
+            if (!*it || !consume(**it)) return false;
+    }
+    return prefix.empty();
+}
+}  // namespace
+
 std::vector<std::uint32_t> PrefixCacheCheckpoint::tokens() const {
     std::vector<std::uint32_t> out;
     out.reserve(static_cast<std::size_t>(position));
@@ -143,9 +162,14 @@ std::vector<ModelContentIdentity> prefix_cache_block_digests(const ModelContentI
     const auto blocks = std::min<std::uint64_t>(max_blocks, tokens.size() / block_rows);
     std::vector<ModelContentIdentity> digests;
     digests.reserve(static_cast<std::size_t>(blocks));
+    if (blocks == 0U) return digests;
     auto previous = identity;
+    std::vector<std::byte> input(previous.bytes.size() + std::size_t{block_rows} * sizeof(std::uint32_t));
     for (std::uint64_t k = 0; k < blocks; ++k) {
-        previous = prefix_cache_block_digest(previous, tokens.subspan(static_cast<std::size_t>(k * block_rows), block_rows));
+        const auto block = tokens.subspan(static_cast<std::size_t>(k * block_rows), block_rows);
+        std::memcpy(input.data(), previous.bytes.data(), previous.bytes.size());
+        std::memcpy(input.data() + previous.bytes.size(), block.data(), block.size_bytes());
+        previous = sha256_bytes(input);
         digests.push_back(previous);
     }
     return digests;
@@ -223,8 +247,7 @@ PrefixStateCache::QueueProtection PrefixStateCache::protect_longest(const Prefix
         // The same exact check the restore lookup applies; a collision is left for that lookup to erase.
         if (c.retention.scope || !(c.identity == ticket.identity) || c.block_rows != ticket.block_rows ||
             c.position != position) continue;
-        if (const auto stored = c.tokens(); stored.size() != position ||
-            !std::equal(stored.begin(), stored.end(), ticket.tokens.begin())) continue;
+        if (!checkpoint_matches(c, ticket.tokens.first(static_cast<std::size_t>(position)))) continue;
         if (!it->second.queue_refs) {
             std::uint64_t bytes = c.fixed.bytes;
             for (const auto& seg : c.segments) if (seg) bytes += seg->payload.bytes;
@@ -310,7 +333,13 @@ std::shared_ptr<const PrefixCacheCheckpoint> PrefixStateCache::query(std::uint64
     std::lock_guard lock(mutex_);
     auto best = entries_.end();
     std::uint64_t score = 0;
-    for (auto i = entries_.begin(); i != entries_.end(); ++i) {
+    // Scoped session entries are keyed by scope then insertion serial.
+    // Chain scopes use content digests and still walk the full directory.
+    const bool keyed_scope = scope != 0U && !chain_stats_.contains(scope);
+    ModelContentIdentity first;
+    std::memcpy(first.bytes.data(), &scope, sizeof(scope));
+    for (auto i = keyed_scope ? entries_.lower_bound(first) : entries_.begin(); i != entries_.end(); ++i) {
+        if (keyed_scope && std::memcmp(i->first.bytes.data(), first.bytes.data(), sizeof(scope)) != 0) break;
         if (i->second.checkpoint->retention.scope != scope) continue;
         const auto n = rank(*i->second.checkpoint);
         if (n > score) { score = n; best = i; }
@@ -1455,9 +1484,8 @@ std::shared_ptr<const PrefixCacheCheckpoint> PrefixStateCache::find_longest(cons
                 if (!read_disk) candidate = probe_host_locked();
                 continue;
             }
-            const auto stored = found->tokens();
             if (found->identity == identity && found->block_rows == block_rows && found->position == position &&
-                stored.size() == position && std::equal(stored.begin(), stored.end(), tokens.begin())) {
+                checkpoint_matches(*found, tokens.first(static_cast<std::size_t>(position)))) {
                 std::lock_guard lock(mutex_);
                 if (auto it=entries_.find(digest); it!=entries_.end() && it->second.checkpoint == found) {
                     touch_locked(it->second,true);

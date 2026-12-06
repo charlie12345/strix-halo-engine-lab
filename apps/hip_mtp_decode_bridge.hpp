@@ -366,7 +366,7 @@ public:
         DirectLaunchDispatcher& dispatcher,std::byte* held,std::shared_ptr<TokenSampler> final_sampler={},
         HipMtpHostRowSelector final_selector={},std::function<void(serve::GenerationProgress)> progress={}, bool session_resume=false, bool tiled_suffix=true, bool batch=false, BatchCertContext batch_cert={}, bool defer_cache_lookup=false,
         std::uint32_t stable_prefix=0, std::optional<std::uint64_t> intermediate_limit={},
-        std::span<const std::uint32_t> message_starts={})
+        std::span<const std::uint32_t> message_starts={}, std::shared_ptr<const PrefixLookupTicket> lookup={})
         :tokens_(tokens.begin(),tokens.end()),tiled_(tiled),session_(session),target_(target),runtime_(runtime),qualified_(qualified),
          activated_(activated),resources_(resources),dispatcher_(dispatcher),held_(held),final_sampler_(std::move(final_sampler)),final_selector_(std::move(final_selector)),progress_(std::move(progress)) {
         producer_rotary_=model.rotary_identity();
@@ -433,6 +433,7 @@ public:
         }
         if(tiled_.cache) tiled_.cache->set_policy_selection(!!final_selector_);
         deferred_lookup_=defer_cache_lookup && tiled_.cache && tiled_.cache->joining_allowed() && !session_resume;
+        if (deferred_lookup_) prepared_lookup_ = std::move(lookup);
         start_=std::chrono::steady_clock::now();
         stable_prefix_=stable_prefix;
         intermediate_limit_=intermediate_limit;
@@ -442,7 +443,7 @@ public:
             if(!restored_ || restored_>=n_ || runtime_.next_source_position()+1U!=restored_)
                 throw std::invalid_argument("MTP session suffix frontier differs");
         } else if(tiled_.cache && !deferred_lookup_) {
-            restored_=tiled_.cache->begin_request(session_,tokens_);
+            restored_=tiled_.cache->begin_request(session_,tokens_,lookup.get());
             request_root_capture();
         }
         pos_=restored_;
@@ -485,7 +486,8 @@ public:
         if(!deferred_lookup_ || pos_ || restored_ || !certified_request_ || !tiled_.cache || !tiled_.cache->joining_allowed())
             throw std::logic_error("prefix join retry requires an untouched certified prompt");
         deferred_lookup_=false;
-        restored_=tiled_.cache->begin_request(session_,tokens_);
+        const auto lookup = std::exchange(prepared_lookup_, {});
+        restored_=tiled_.cache->begin_request(session_,tokens_,lookup.get());
         request_root_capture();
         pos_=restored_;
         if(restored_) {
@@ -980,6 +982,7 @@ private:
     QwenTiledPlanConfig plan_config_;
     bool certified_request_=false,batch_=false;
     bool deferred_lookup_=false;
+    std::shared_ptr<const PrefixLookupTicket> prepared_lookup_;
     std::uint32_t stable_prefix_=0;
     std::optional<std::uint64_t> intermediate_limit_;
     std::vector<std::uint32_t> message_starts_;
@@ -1350,6 +1353,7 @@ struct MtpBatchRequest {
     std::function<void(serve::GenerationProgress)> on_progress;
     std::function<void(const MtpServeResult&)> on_finish;
     std::function<bool()> cancelled;
+    std::shared_ptr<const PrefixLookupTicket> prepared_prefix{};
 };
 struct MtpBatchSlotSetup {
     std::shared_ptr<MtpDecodeTargetParents> parents; // parents->tiled bound to this slot's state and session
@@ -1792,7 +1796,7 @@ private:
             s.request.constraint?HipMtpHostRowSelector{[state=s.request.constraint](auto row){return state->select(row);}}:HipMtpHostRowSelector{},
             s.request.on_progress,false,true,true,batch_cert_context(s),
             options_.prefix_cache_inflight && interleave_ && !service_mode_,s.request.stable_prefix,
-            s.request.prefix_intermediate_limit,s.request.message_starts);
+            s.request.prefix_intermediate_limit,s.request.message_starts,std::move(s.request.prepared_prefix));
         static_cast<void>(m);
         ++stats_.admitted;
         s.order = stats_.admitted;
@@ -3896,7 +3900,8 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
             }
             if(qwen_pp::pipe_enabled()) {
                 pending=run_pair_tiled_mtp_prompt(options.tokens,{options.qwen_pair_prefix,options.qwen_pair_reason},
-                    options.qwen_pair_cut,options.qwen_pair_fixed_tiles,model,compiled,parents->tiled,session,*target,*runtime,
+                    options.qwen_pair_cut,options.qwen_pair_fixed_tiles,options.qwen_pair_native_tail,
+                    model,compiled,parents->tiled,session,*target,*runtime,
                     qualified,activated,r,dispatcher,tiled_held,tiled_receipt);
                 if(std::getenv("STRIX_QWEN_PF_PIPE_RANK")[0]=='1') return;
             } else {

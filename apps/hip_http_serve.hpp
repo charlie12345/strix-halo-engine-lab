@@ -728,6 +728,7 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
                 return;
             }
             request.cache_retention = job.cache_retention;
+            request.prepared_prefix = std::static_pointer_cast<const PrefixLookupTicket>(std::move(callbacks.prepared_prefix));
             request.prompt = job.prompt;
             request.stable_prefix = job.stable_prefix;
             request.prefix_intermediate_limit = job.prefix_intermediate_limit;

@@ -776,7 +776,8 @@ public:
         return qwen_prefix_join_boundary(producer.plan_,producer.plan_n_,plan_,plan_n_,common,from,
             batch_config_,nesting_possible_);
     }
-    std::uint64_t begin_request(SerialSessionContext& session, std::span<const std::uint32_t> prompt) {
+    std::uint64_t begin_request(SerialSessionContext& session, std::span<const std::uint32_t> prompt,
+                                const PrefixLookupTicket* prepared = nullptr) {
         PrefixAsyncCapture::reap();
         used_ = true;
         request_ = std::make_shared<PrefixStateCacheRequestStats>();
@@ -854,7 +855,12 @@ public:
             if(!continuation_) certificate_decline(PrefixCertificateDecline::prefix_continuation_unsupported);
             return continuation_.has_value();
         };
-        const auto checkpoint = store_->find_longest(active_identity(), prompt, block_rows_, prompt.size() - 1U, retain_, conversation_,eligible);
+        const auto identity = active_identity();
+        const auto limit = prompt.size() - 1U;
+        const bool compatible = prepared && prepared->identity == identity && prepared->block_rows == block_rows_ &&
+            prepared->lookup_tokens == limit && std::ranges::equal(prepared->tokens, prompt);
+        const auto checkpoint = compatible ? store_->find_longest(*prepared, retain_, conversation_, eligible)
+            : store_->find_longest(identity, prompt, block_rows_, limit, retain_, conversation_, eligible);
         request_->lookup_ms = ms(start);
         if (!checkpoint) {
             if(request_->certificate_declines.empty())

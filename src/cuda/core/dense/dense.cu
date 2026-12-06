@@ -655,6 +655,21 @@ cudaError_t argmax2_rows(const float* logits, std::uint32_t vocab, std::uint32_t
 cudaError_t dense_fp32_rows_grid(const DenseWeight& w, const float* x, float* y, std::uint32_t rows,
                                 cudaStream_t stream) {
     if (w.format != WeightFormat::bf16 && w.format != WeightFormat::f32) return cudaErrorInvalidValue;
+    // Few BF16 outputs (the 128-expert router): one row per CTA row, the grid form of this entry. The short-row
+    // bucket puts an 8-row router on 4 CTAs (32 warp groups of ORO 4), so 4 SMs stream the whole matrix; the split
+    // gives 16 x rows CTAs. dot_bf16 keeps each (output, row) on its one-row chain: the stored bits do not change.
+    // STRIX_CUDA_ROUTER_ROWS_SPLIT=0 keeps the bucket (serve::router_rows_split_enabled, the leave-one-out switch).
+    if (w.format == WeightFormat::bf16 && rows <= kMaxShortRows && serve::router_rows_split_enabled() &&
+        device::decode_geometry::dense_fma_rows_split(w.out, rows)) {
+        if (!valid(w, rows) || !x || !y) return cudaErrorInvalidValue;
+        MultiArgs ma{};
+        ma.n = 1;
+        ma.w[0] = w.data;
+        ma.y[0] = y;
+        ma.out[0] = w.out;
+        for (auto& end : ma.row_end) end = w.out;
+        return launch<WeightFormat::bf16, 1, false, 1, true>(ma, nullptr, x, nullptr, w.in, rows, stream);
+    }
     if (rows <= kMaxShortRows) return dense_rows(w, x, y, rows, nullptr, stream, DenseArith::fp32);
     if (rows > kFp32GridMaxRows || !valid(w, 1) || w.in == 0 || !x || !y) return cudaErrorInvalidValue;
     MultiArgs ma{};

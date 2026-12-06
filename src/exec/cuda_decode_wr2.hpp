@@ -32,6 +32,7 @@ template <bool GateUp>
 struct StepPackedProjection {
     moe_core::microscaled_r1::StepArgs args;
     weight::microscaled::MatrixFormat format;
+    unsigned top_k; // the bound model's moe top_k (cuda/core/moe_r1_bound.hpp StepTopK); others are refused
 };
 
 using StepPackedGateUp = StepPackedProjection<true>;

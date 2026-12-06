@@ -14,6 +14,21 @@ inline constexpr std::uint16_t moe_route_bf16_bits(std::uint32_t bits) {
         return static_cast<std::uint16_t>((bits >> 16U) | 0x40U);
     return static_cast<std::uint16_t>((bits + 0x7fffU + ((bits >> 16U) & 1U)) >> 16U);
 }
+// The same slot image is used by the DA16, K-quant and CUDA down/merge pairs.
+inline constexpr std::uint64_t moe_route_row_bytes(unsigned width, unsigned top_k, bool bf16) {
+    return std::uint64_t{width} * top_k * (bf16 ? sizeof(std::uint16_t) : sizeof(float));
+}
+#if defined(__HIPCC__) || defined(__CUDACC__)
+__device__ __forceinline__ float moe_route_bf16_load(const std::uint16_t* base, std::uint64_t slot_column) {
+    return __uint_as_float(static_cast<std::uint32_t>(base[slot_column]) << 16U);
+}
+
+__device__ __forceinline__ float moe_route_bf16_store(std::uint16_t* base, std::uint64_t slot_column, float dot) {
+    const auto bits = moe_route_bf16_bits(__float_as_uint(dot));
+    base[slot_column] = bits;
+    return __uint_as_float(static_cast<std::uint32_t>(bits) << 16U);
+}
+#endif
 inline bool moe_route_bf16_environment_requested(const char* request, const char* baseline, const char* defaults) {
     return request && request[0] && request[0] != '0' &&
         !(baseline && std::string_view(baseline) == "1") && !(defaults && defaults[0] == '0');

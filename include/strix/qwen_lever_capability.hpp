@@ -92,11 +92,11 @@ enum class Tier : std::uint8_t { exact, quality, fast, turbo };
     if (std::string_view(value) == "0") return false;
     throw std::invalid_argument("STRIX_QWEN_PROMPT_CAPABILITY must be 0 or 1");
 }
-// STRIX_QWEN_PROMPT_GROUPED_MOE (unset or 1 = on, 0 = off): on the EXACT capability prompt route (no A8 arithmetic) the
-// routed experts run as the known-window exact union (the q4pf-P1 grouped chain, bitwise the serial row loop); 0 keeps
-// the serial row loop (the A/B reference).
-[[nodiscard]] inline bool parse_grouped_moe_switch(const char* value) {
-    if (!value || !*value || std::string_view(value) == "1") return true;
+// STRIX_QWEN_PROMPT_GROUPED_MOE (1 = grouped exact union, 0 = serial row loop).
+// Absent (unset/empty) = no override; the resolver then takes the default (on). An explicit 0 also suppresses WMMA.
+[[nodiscard]] inline std::optional<bool> parse_grouped_moe_switch(const char* value) {
+    if (!value || !*value) return std::nullopt;
+    if (std::string_view(value) == "1") return true;
     if (std::string_view(value) == "0") return false;
     throw std::invalid_argument("STRIX_QWEN_PROMPT_GROUPED_MOE must be 0 or 1");
 }

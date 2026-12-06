@@ -29,7 +29,7 @@ struct ScoreSegmentInput {
 
 namespace detail {
 
-inline constexpr unsigned relu_heads = 4, relu_dim = 128;
+inline constexpr unsigned relu_heads = index_shape::relu.heads, relu_dim = index_shape::relu.dim;
 inline constexpr unsigned shuffle_rows = 4, shuffle_groups = 32, warps_per_cta = 8;
 inline constexpr unsigned tree_rows = 64, tree_groups = 256;
 
@@ -42,7 +42,7 @@ STRIX_SELECT_SEGMENT_HD constexpr std::uint64_t shuffle_waves(unsigned rows, uns
 }
 
 constexpr bool tiled_relu_spec(ScoreSpec spec) {
-    return spec.heads == relu_heads && spec.dim == relu_dim && spec.block_width != 0;
+    return relu_index_spec(spec) && spec.block_width != 0;
 }
 
 struct ScoreSegment {

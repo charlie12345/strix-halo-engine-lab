@@ -174,7 +174,9 @@ bool tile_forms(Cuda::Stream stream) {
 }  // namespace
 
 int main() {
-    if (!check_router_bits(33U) || !check_router_bits(2048U)) return 1;
+    // 2 / 8 / 32 rows take the per-row grid of the FP32 entry; expected is the short-row bucket form.
+    for (const unsigned rows : {1U, 2U, 8U, 32U, 33U, 2048U})
+        if (!check_router_bits(rows)) return 1;
     const auto verify_stream = Cuda::create_stream();
     const bool verified = fixture::verify_dispatch<CudaDispatch>(verify_stream) &&
                           fixture::run_resident<CudaServed<false>, 512U>(verify_stream) &&

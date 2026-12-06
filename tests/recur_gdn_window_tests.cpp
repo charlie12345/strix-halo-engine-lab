@@ -9,9 +9,12 @@
 //    own rows) leaves the state and the outputs of a serial row-by-row run.
 // Build: -ffp-contract=off -fno-fast-math (device contraction is proven by ISA comparison of the binders, not here).
 #include "ops/recur/gated_delta_policy.hpp"
+#include "strix/gdn_prefill_activations.hpp"
 
 #include <array>
+#include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -31,6 +34,70 @@ void check(bool ok, const char* what) {
     }
 }
 bool same(float a, float b) { return std::memcmp(&a, &b, sizeof a) == 0; }
+
+void check_prefill_activations() {
+    namespace act = strix::gdn_prefill;
+    constexpr std::array low_bits{0U, 1U, 0x7fffU, 0x8000U, 0x8001U, 0xffffU};
+    bool codec_identity = true;
+    for (std::uint32_t hi = 0; hi < 0x10000U; ++hi) {
+        for (auto lo : low_bits) {
+            const auto x = std::bit_cast<float>((hi << 16U) | lo);
+            float incumbent = 0.0F;
+            std::uint16_t compact = 0;
+            act::store_activation(incumbent, x);
+            act::store_activation(compact, x);
+            codec_identity &= act::bf16::float_to_bf16(incumbent) == compact;
+            codec_identity &= same(incumbent, act::bf16::bf16_to_float(compact));
+        }
+    }
+    check(codec_identity, "QKV conv inputs and Z FP32 inputs match across BF16 rounding boundaries");
+
+    constexpr std::size_t rows = 3, qk = 16, values = 24, qkv = qk + values, stride = qkv + values * 2U + 8U;
+    std::array<float, rows * stride> incumbent{};
+    alignas(16) std::array<std::byte, rows * stride * sizeof(float)> packed{};
+    auto* workspace = reinterpret_cast<float*>(packed.data());
+    const act::StridedRows old{incumbent.data(), incumbent.data() + qkv, incumbent.data() + qkv + values,
+        incumbent.data() + qkv + values + 4U, incumbent.data() + qkv + values + 8U, stride};
+    const act::StridedRows now{workspace, workspace + qkv, workspace + qkv + values, workspace + qkv + values + 4U,
+        workspace + qkv + values + 8U, stride, act::compact_activations(workspace, stride, qk, qkv, values)};
+    check(now.compact.qkv != nullptr && now.compact.z != nullptr, "compact GDN layout fits the R1 projection region");
+    if (!now.compact.qkv) return;
+    check(act::compact_activations(workspace, stride, qk * 4U, qkv, values).qkv == nullptr,
+        "compact GDN requires space for both normalized Q/K and packed projections");
+    for (std::size_t r = 0; r < rows; ++r) {
+        now.beta[r * stride] = 17.0F;
+        now.gate[r * stride] = -2.0F;
+        now.core[r * stride] = -13.0F;
+        for (std::size_t c = 0; c < qkv + values; ++c) {
+            const auto x = std::bit_cast<float>(0x3f008001U ^ static_cast<std::uint32_t>((r * (qkv + values) + c) << 16U));
+            if (c < qkv) {
+                act::store_activation(old.qkv[r * stride + c], x);
+                act::store_activation(now.compact.qkv_row(r)[c], x);
+            } else {
+                act::store_activation(old.z[r * stride + c - qkv], x);
+                act::store_activation(now.compact.z_row(r)[c - qkv], x);
+            }
+        }
+    }
+    bool qkv_identity = true, z_identity = true, conv_identity = true, neighbors_intact = true;
+    for (std::size_t r = 0; r < rows; ++r) {
+        for (std::size_t c = 0; c < qkv; ++c) {
+            qkv_identity &= old.raw(r, c) == now.raw(r, c);
+            // Normalized Q/K have full-precision values. Convolved V is already BF16-rounded.
+            const auto normalized = std::bit_cast<float>(0x3ec00001U + static_cast<std::uint32_t>(r * qkv + c));
+            const auto convolved = c < qk ? normalized : act::bf16::round_bf16(old.qkv[r * stride + c]);
+            old.store_conv(r, c, convolved, c < qk);
+            now.store_conv(r, c, convolved, c < qk);
+            if (c < qk) conv_identity &= same(old.qkv[r * stride + c], now.qkv[r * stride + c]);
+            else conv_identity &= same(old.value(r, c), now.value(r, c));
+        }
+        for (std::size_t c = 0; c < values; ++c) z_identity &= same(old.gate_z(r, c), now.gate_z(r, c));
+        neighbors_intact &= now.beta[r * stride] == 17.0F && now.gate[r * stride] == -2.0F && now.core[r * stride] == -13.0F;
+    }
+    check(qkv_identity && z_identity, "strided Q/K/V convolution limbs and Z epilogue inputs match");
+    check(conv_identity, "recurrence inputs preserve normalized FP32 Q/K and widened BF16 V");
+    check(neighbors_intact, "packed projection and convolution stores preserve beta, gate and core");
+}
 
 float halving_tree(std::array<float, kD> p) {
     for (std::uint32_t h = kD / 2U; h > 0; h >>= 1U)
@@ -125,6 +192,7 @@ void window_step(std::vector<float>& state, const Row& r, float* out) {
 }  // namespace
 
 int main() {
+    check_prefill_activations();
     std::mt19937 rng(20261122U);
     std::normal_distribution<float> normal(0.0F, 1.0F);
     for (int trial = 0; trial < 2000; ++trial) {

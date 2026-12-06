@@ -9,7 +9,7 @@ struct MtpArena {
         z=hidden();xn=hidden();part=hidden();residual=hidden();routed=hidden();shared=hidden();
         logits=(float*)take(std::size_t(rows)*288*4);rates=(float*)take(std::size_t(rows)*8*4);ids=(U32*)take(std::size_t(rows)*8*4);
         dsa_bytes=dsa_workspace_bytes(rows,cap);dsa=take(dsa_bytes);
-        moe_bytes=std::max({workspace_bytes_cutlass(rows,288,4096,2048),workspace_bytes_cutlass(rows,1,4096,2048),workspace_bytes(rows,288,4096,2048),workspace_bytes_dense(rows,4096,2048)});moe=take(moe_bytes);size=off;
+        moe_bytes=std::max({workspace_bytes_cutlass(rows,288,4096,2048,mtp_moe_top_k),workspace_bytes_cutlass(rows,1,4096,2048,1),workspace_bytes(rows,288,4096,2048,mtp_moe_top_k),workspace_bytes_dense(rows,4096,2048)});moe=take(moe_bytes);size=off;
     }
 };
 __global__ void mtp_cat(const float* e,const float* h,float* cat,unsigned rows) {auto j=std::size_t(blockIdx.x)*256+threadIdx.x;if(j<std::size_t(rows)*4096){unsigned r=j/4096,d=j%4096;cat[std::size_t(r)*8192+d]=e[j];cat[std::size_t(r)*8192+4096+d]=h[j];}}

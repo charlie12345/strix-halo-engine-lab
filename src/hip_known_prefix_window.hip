@@ -235,7 +235,6 @@ struct HipKnownPrefixWindow::Impl {
     HipElementwiseLauncherConfig elementwise_config;
     q51_known_rows::Workspace routed_workspace;
     q51_known_rows::Workspace prefill_routed_workspace; // all T rows of a prefill step (STRIX_PREFILL_FULL_MOE)
-    std::shared_ptr<void> exact_serial_owner;          // q4pf-moe block-GEMV chain scratch (exact profile)
     MoeExactSerialScratch exact_serial{};
     // Segmented prefill blocks of fewer than T rows: the CSR of their full union per row count (allocated at admission).
     std::map<std::uint32_t, q51_known_rows::Workspace> prefill_union_workspace;
@@ -1320,7 +1319,7 @@ struct HipKnownPrefixWindow::Impl {
                 }});
         } else if(moe && window.routed_expert_union_steps && exact_serial.base) {
             // q4pf-moe: exact profile on the block-GEMV chain: all T rows of a routed step through the q4pf-P1
-            // grouped chain (one launch set per chunk of moe_exact_serial_chunk_rows rows), bitwise the serial rows;
+            // grouped chain (one launch set per budgeted chunk), bitwise the serial rows;
             // the 8-row union workspace keeps the last tile's completion Summary.
             prefill_entries.push_back({KnownWindowR2Variant::routed_q51_union_rows8_v1,this,
                 [](std::span<const ExecutionDispatchContext> rows,void* object) {
@@ -1429,7 +1428,10 @@ struct HipKnownPrefixWindow::Impl {
         probe.q5k_a8g32_gate_up=config.q5k_a8g32_gate_up; probe.a8_down_q51=config.a8_down_q51; probe.a8_down_q80=config.a8_down_q80;
         probe.grouped_exact_q51_down=config.grouped_exact_q51_down; probe.q51_slot_parallel_down=config.q51_slot_parallel_down;
         probe.wave_rows=config.moe_wave_rows; probe.deferred_moe_status=config.deferred_moe_status;
-        const bool exact=moe_exact_window_rows_profile(probe);
+        const bool grouped=prefill && prefill->exact_grouped_moe.chunk_rows;
+        const bool exact=moe_exact_window_rows_profile(probe) && (config.moe_wave_rows || grouped);
+        if (grouped && (!exact || config.moe_wave_rows))
+            throw std::invalid_argument("known prefill grouped MoE workspace requires the exact block-GEMV profile");
         if((!exact && (!config.q4k_a8g32_gate_up || !config.grouped_exact_q51_down ||
             !config.q51_slot_parallel_down)) || !config.deferred_moe_status || !routed_workspace.owner ||
             workspace.execution_identity!=execution_identity() ||
@@ -1453,17 +1455,13 @@ struct HipKnownPrefixWindow::Impl {
         routed_config.a8_down_q80=config.a8_down_q80;
         routed_config.q5k_a8g32_gate_up=config.q5k_a8g32_gate_up;
         routed_config.wave_rows=config.moe_wave_rows;
-        // q4pf-moe: block-GEMV chain layers of the exact profile (no moe-wave-rows) run the q4pf-P1 grouped chain in an
-        // owned serial scratch sized for one chunk of the window's (or the full-T step's) rows.
-        if(exact && !routed_config.wave_rows) {
-            const auto bytes=moe_exact_serial_scratch_bytes(prefill?prefill->logical_rows:window.logical_rows,routed_config);
-            void* memory=nullptr;
-            guard.run([&] { hip_check(hipMalloc(&memory,bytes),"allocate known-window exact routed serial scratch"); });
-            exact_serial_owner=std::shared_ptr<void>(memory,[](void* p){ if(p) (void)hipFree(p); });
-            const auto base=reinterpret_cast<std::uintptr_t>(memory);
-            if(base%256U) throw std::runtime_error("known-window exact routed serial scratch is not 256-byte aligned");
-            status_disjoint(base,bytes);
-            exact_serial={base,bytes};
+        if (grouped) {
+            const auto& layout = prefill->exact_grouped_moe;
+            const auto offset = prefill->arena.physical.total_bytes - layout.bytes;
+            const auto base = scratch.arena_base + offset;
+            if (base % moe_core::exact_grouped_workspace_alignment)
+                throw std::invalid_argument("known prefill grouped MoE workspace is not aligned");
+            exact_serial = {base, layout.bytes, layout.chunk_rows};
         }
         // fast-prefill-f16wmma-v1 moe component: T-row prefill blocks run the routed MoE in FP16 WMMA.
         routed_config.prefill_f16wmma=(config.fast_prefill_components & kFastPrefillMoe) != 0U;
@@ -2665,8 +2663,8 @@ struct HipKnownPrefixWindow::Impl {
             // STRIX_QPF2K_SCHED bit 4: a partial tiled block (the first rows of the T arena).
             const bool partial=partial_current;
             partial_current=false;
-            if(partial ? (!prefill || capture || tokens.size()<16U || tokens.size()%8U || tokens.size()>logical_rows() ||
-                    prefill->output_policy==KnownWindowOutputPolicy::all_rows) : tokens.size()!=logical_rows())
+            if(partial ? (!prefill || capture || tokens.size()<16U || tokens.size()%8U || tokens.size()>logical_rows()) :
+                    tokens.size()!=logical_rows())
                 throw std::invalid_argument("known-window native input row count differs from its compiled window");
             block_rows=static_cast<std::uint32_t>(tokens.size());
             if (current_hip_launch_context())

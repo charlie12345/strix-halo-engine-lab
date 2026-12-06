@@ -142,8 +142,10 @@ struct PhaseProgramDecoder : LogitsDecoder {
     std::vector<std::array<float, 4>> scores;
     unsigned prompt_groups = 0;
     std::uint64_t prompt_scope_rows = 0;
+    bool co_forward = true;
 
     [[nodiscard]] strix::serve::ForwardPromptRows co_forward_limits() const {
+        if (!co_forward) return {};
         return {.rows = 72U, .lane_rows = 64U, .prompt_rows = 256U, .co_forward_rows = 74U,
                 .members = 4U, .phase_programs = true};
     }
@@ -152,7 +154,9 @@ struct PhaseProgramDecoder : LogitsDecoder {
     [[nodiscard]] strix::serve::PrefillGroupCapacity prefill_group_capacity() const {
         return {.members = 3U, .rows = 72U, .member_rows = 64U, .max_rows_per_pass = 72U, .max_members_per_pass = 3U};
     }
-    [[nodiscard]] std::uint32_t prefill_route_class(std::uint64_t, std::uint64_t = 0U) const { return 0U; }
+    [[nodiscard]] std::uint32_t prefill_route_class(std::uint64_t, std::uint64_t positions = 0U) const {
+        return positions > 100U ? 1U : 0U;
+    }
     void prefill_group_first(std::span<const strix::serve::CohortPrompt> chunks, std::span<unsigned> top) {
         prefill_group_chunks(chunks, top);
     }
@@ -196,9 +200,11 @@ struct PhaseProgramDecoder : LogitsDecoder {
 
 void test_phase_programs() {
     using strix::serve::CohortPrompt;
-    const auto run = [](bool mixed) {
+    enum class Path { solo, mixed, packed };
+    const auto run = [](Path path) {
         auto decoder = std::make_unique<PhaseProgramDecoder>();
         auto& engine = *decoder;
+        engine.co_forward = path == Path::mixed;
         FixedKvCohort<PhaseProgramDecoder> cohort(std::move(decoder), 128U, 4U, 4U,
             [](auto& resident, const auto& scope, bool) {
                 resident.prompt_scope_rows = scope.prompt_rows;
@@ -225,13 +231,29 @@ void test_phase_programs() {
                 {3U, short_prompt, true, 80U, true, 2U, true}};
             const auto work = first ? std::span(prompts).first(2U) : std::span<const CohortPrompt>(prompts);
             const unsigned pending[] = {first ? initial_pending[0] : top[0]};
-            if (mixed) {
+            if (path == Path::mixed) {
                 cohort.verify_with_prompts(work, groups, pending, top);
                 for (const auto& member : work)
                     if (member.final) copy(member.lane, cohort.prefill_top(member.lane));
                 check(cohort.verify_work().physical_rows == (first ? 65U : 67U), "both phase widths are counted");
             } else {
-                for (const auto& member : work) {
+                std::size_t packed = 0U;
+                if (path == Path::packed) {
+                    if (first) {
+                        auto incompatible = std::array{work[0], work[1]};
+                        incompatible[1].positions = 101U;
+                        check(cohort.packable_prompt_prefix(incompatible) == 1U,
+                              "members of a packed pass must use the same scoped prompt route");
+                    }
+                    packed = cohort.packable_prompt_prefix(work);
+                    check(packed == 2U, "tight pieces stay outside the packed prefill pass");
+                    cohort.prefill_packed_prompts(work.first(packed));
+                    check(cohort.verify_work().passes == 1U && cohort.verify_work().physical_rows == 64U,
+                          "two prompt chunks use one physical prefill pass");
+                    for (const auto& member : work.first(packed))
+                        if (member.final) copy(member.lane, cohort.prefill_top(member.lane));
+                }
+                for (const auto& member : work.subspan(packed)) {
                     cohort.prefill_request(member.lane, member.tokens, member.first,
                         {member.prompt_rows, member.positions, member.final});
                     if (member.final) copy(member.lane, cohort.prefill_top(member.lane));
@@ -241,10 +263,12 @@ void test_phase_programs() {
             copy(0U, top[0]);
             cohort.commit(keep);
         }
-        check(engine.prompt_groups == (mixed ? 2U : 0U), "only compatible long chunks share prompt work");
+        check(engine.prompt_groups == (path == Path::solo ? 0U : 2U), "only compatible long chunks share prompt work");
         return std::pair{engine.states, bytes};
     };
-    check(run(false) == run(true), "mixed and separate phase programs preserve per-lane logits, picks, KV and history");
+    const auto solo = run(Path::solo);
+    check(solo == run(Path::mixed) && solo == run(Path::packed),
+          "mixed, packed and solo phase programs preserve per-lane logits, picks, KV and history");
 }
 
 void test_co_forward() {

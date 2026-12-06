@@ -120,7 +120,8 @@ static std::string numerical_config(std::string_view cli, const RotaryIdentity& 
         if (value.starts_with("STRIX_QPF2K_T16K=") || value.starts_with("STRIX_QPF2K_INDEX_BATCH=") ||
             value.starts_with("STRIX_EAGER_CODE_LOAD=") || value.starts_with("HIP_ENABLE_DEFERRED_LOADING=") ||
             value.starts_with("STRIX_QPF2K_EARLY_SETUP=") || value.starts_with("STRIX_QPF2K_HC_LOWBAND=") ||
-            value.starts_with("STRIX_QPF2K_COMPACT_IMAGES=")) continue;
+            value.starts_with("STRIX_QPF2K_COMPACT_IMAGES=") ||
+            value.starts_with("STRIX_QPF2K_COMPACT_INPUTS=")) continue;
         // The last-layer cache-only QSA step writes the same persistent state as the full step.
         if (value.starts_with("STRIX_QSA_CACHE_ONLY=")) continue;
         // The final-block cone skips rows nothing reads; the host wait policy only changes how the host waits.

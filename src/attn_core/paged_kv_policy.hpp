@@ -1,5 +1,6 @@
 #pragma once
 
+#include "attn_core/head_shape_members.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/kv_storage.hpp"
 
@@ -20,6 +21,20 @@ inline constexpr bool hip_paged_4bit(kv::Form form) {
     return form == kv::Form::int4_g16 || form == kv::Form::nvfp4_g16_paged;
 }
 
+// The packed HIP per-head store (paged_prepared_kv.hpp store_hip_head128) is written for one wave32 that owns four
+// adjacent columns per lane. Its compiled head widths are the descriptor members of head_members::HipPackedKvStore;
+// the fused-visit admission, the fused-append dispatch, the prepared glue's paged store and the attention's
+// fused-written admission all ask this one predicate.
+inline constexpr unsigned kHipPackedStoreLanes = 32U, kHipPackedStoreLaneColumns = 4U;
+static_assert(head_members::HipPackedKvStore::all([](head_members::HeadShape shape) {
+                  return shape.dim == kHipPackedStoreLanes * kHipPackedStoreLaneColumns;
+              }),
+              "every packed HIP store member fills one wave32 at four columns per lane");
+#if defined(__HIPCC__) || defined(__CUDACC__)
+__host__ __device__
+#endif
+inline constexpr bool hip_packed_store(unsigned dim) { return head_members::HipPackedKvStore::contains_dim(dim); }
+
 inline bool hip_paged_4bit_store_enabled() {
     static const bool enabled = envcfg::flag("STRIX_HIP_PAGED_4BIT_STORE", true, EnvFlagMatch::exact);
     return enabled;
@@ -27,7 +42,7 @@ inline bool hip_paged_4bit_store_enabled() {
 
 inline bool hip_visit_store_enabled(kv::Form form, unsigned dim) {
     return (form == kv::Form::int8_token ||
-            (hip_paged_4bit(form) && dim == 128U && hip_paged_4bit_store_enabled())) &&
+            (hip_paged_4bit(form) && hip_packed_store(dim) && hip_paged_4bit_store_enabled())) &&
            fused_store_enabled();
 }
 

@@ -53,7 +53,7 @@ KnownPromptChunkCursor::KnownPromptChunkCursor(KnownPromptChunkRequest request,
 
 void KnownPromptChunkCursor::set_tail_backend(KnownPromptWindowBackend& tail) {
     const auto limit=tails_.empty()?request_.logical_rows:tails_.back()->logical_rows();
-    if(progress_.consumed_prompt_tokens || progress_.failed || !request_.tiled_prefill || request_.all_row_heads ||
+    if(progress_.consumed_prompt_tokens || progress_.failed || !request_.tiled_prefill || (request_.all_row_heads && !request_.score_prompt_schedule) ||
        !tail.supports_tiled_prefill() || tail.logical_rows()<16U || tail.logical_rows()>=limit ||
        tail.output_policy()!=request_.output_policy || request_.output_policy==KnownWindowOutputPolicy::state_only)
         throw std::invalid_argument("known prompt tail backend must be a smaller tiled backend set before the first chunk");
@@ -101,8 +101,10 @@ bool KnownPromptChunkCursor::advance() {
         balanced_=balanced_env&&known_prefill_balanced_eligible(remaining,request_.logical_rows,ladder)?1:0;
         if(balanced_env && !planning_only_) std::fprintf(stderr,"qpf2k sched balanced %s for %zu rows\n",balanced_?"on":"off (ladder differs)",remaining);
     }
-    const bool balanced=balanced_==1&&request_.schedule_extensions&&request_.tiled_prefill&&!request_.all_row_heads&&!state_only&&
-        windows_.supports_tiled_prefill()&&windows_.output_policy()!=KnownWindowOutputPolicy::all_rows&&
+    const bool partial_blocks = request_.schedule_extensions && request_.tiled_prefill && !state_only &&
+        windows_.supports_tiled_prefill() && (request_.score_prompt_schedule ||
+        (!request_.all_row_heads && windows_.output_policy()!=KnownWindowOutputPolicy::all_rows));
+    const bool balanced=balanced_==1&&partial_blocks&&
         known_prefill_balanced_rows(remaining,request_.logical_rows)!=0U;
     bool partial=false,merged_unit=false;
     if(balanced) {
@@ -110,8 +112,7 @@ bool KnownPromptChunkCursor::advance() {
         window=true;tail=false;backend=&windows_;block=static_cast<std::uint32_t>(size);partial=block!=request_.logical_rows;
     }
     // Bit 4 (not balanced): merge the ladder's leading multiple-of-128 tail units into one partial block of the T owner.
-    if(!window&&merged_env&&balanced_==0&&request_.schedule_extensions&&request_.tiled_prefill&&!request_.all_row_heads&&!state_only&&
-       windows_.supports_tiled_prefill()&&windows_.output_policy()!=KnownWindowOutputPolicy::all_rows) {
+    if(!window&&merged_env&&balanced_==0&&partial_blocks) {
         std::vector<std::uint32_t> ladder=request_.ladder_tail_rows;
         if(ladder.empty()) for(auto* t:tails_) ladder.push_back(t->logical_rows());
         if(const auto merged=known_prefill_merged_tail_rows(remaining,request_.logical_rows,ladder)) {

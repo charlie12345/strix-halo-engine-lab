@@ -5,14 +5,18 @@
 #include <limits>
 #include <optional>
 
+#include "strix/attn/head_shapes.hpp"
+
 namespace strix::attn::fp8 {
 
 // Head-major E4M3 K, transposed E4M3 V, one FP32 scale per head and token for each.
 // QK and PV use E4M3 operands and accumulate in FP32 around an FP32 online softmax.
-inline constexpr std::uint32_t head_dim = 256;
+// The native-path users' width (strix/attn/head_shapes.hpp): storage sizing below and the attn_flash8.cu body.
+inline constexpr std::uint32_t head_dim = head_shapes::kNativeHeadDim;
 inline constexpr std::uint32_t capacity_alignment = 64;
 inline constexpr std::uint32_t split_keys = 2048;
 inline constexpr std::uint32_t max_group = 8;
+static_assert(head_shapes::detail::groups_within(head_shapes::kNativeUsers, max_group));
 
 // The aligned shadow allocation may include stale positions. Limit the tile
 // before reading its bytes or scales, and use the causal end for per-query work.

@@ -9,6 +9,7 @@
 // With --bench-sparse: the two gfx1151 sparse WMMA geometries.
 // With --bench-sparse-v4: resident CSR/image, gate/up, down and combine on fixed routes.
 // With --bench-pretile-fp16: same-bank BF16/FP16 ABBA and singleton identity, decode and prefill heights 1 .. 257.
+// With --check-pretile-fp16-post-down: same-bank numerical check for the post-down policy.
 // With --bench-pretile-wide: resident NVFP4 at 16/32/64 decode rows and 257 prefill rows. Use a kernel trace to split
 // each visit's time by stage. The first call of each shape compares complete results to the staged BF16 reference.
 #include <hip/hip_runtime.h>
@@ -488,7 +489,8 @@ struct SparseConfig {
 };
 
 template<Format F, bool Wide>
-bool bench_sparse_resident(const Experts& expert_bank, const Device& d, std::mt19937& rng, bool fp16_bench) {
+bool bench_sparse_resident(const Experts& expert_bank, const Device& d, std::mt19937& rng,
+                           strix::lowprec::HipGroupedFp16 fp16_mode) {
     namespace device = strix::device::native;
     using C = SparseConfig<F, Wide>;
     using Planner = csr::Planner<kExperts, kTopK>;
@@ -525,7 +527,7 @@ bool bench_sparse_resident(const Experts& expert_bank, const Device& d, std::mt1
             scale_bank.emplace(1U, source, nullptr);
             scales = scale_bank->view(0U);
         }
-        const bool wide = fp16_bench || dispatch::uses_wide_pretile();
+        const bool wide = fp16_mode != strix::lowprec::HipGroupedFp16::off || dispatch::uses_wide_pretile();
         if (wide || grouped::register_wmma::sparse_pretile()) {
             prepacked.emplace(1U, source, matrices.span(), kExperts, nullptr, wide);
             pretile = prepacked->view(0U);
@@ -552,10 +554,11 @@ bool bench_sparse_resident(const Experts& expert_bank, const Device& d, std::mt1
     require_hip(hipEventCreate(&start), "resident sparse start");
     require_hip(hipEventCreate(&stop), "resident sparse stop");
     bool ok = true;
-    if (fp16_bench) {
+    if (fp16_mode != strix::lowprec::HipGroupedFp16::off) {
         const auto routes = draw(C::max_rows, rng, true);
         constexpr auto bf16 = grouped::Arithmetic::bf16;
-        constexpr auto fp16 = grouped::Arithmetic::pretile_fp16;
+        const bool post_down = fp16_mode == strix::lowprec::HipGroupedFp16::postweighted;
+        const auto fp16 = post_down ? grouped::Arithmetic::pretile_fp16_post_down : grouped::Arithmetic::pretile_fp16;
         bool differed = false;
         // Decode (verify) passes above kPretileDecodeRows stay on FP16 too: a served pass height depends on request
         // timing, so an FP16/BF16 cliff there made a row's bits depend on its neighbours. Heights 65 and 257 run
@@ -573,8 +576,8 @@ bool bench_sparse_resident(const Experts& expert_bank, const Device& d, std::mt1
                 prefill ? grouped::Schedule::automatic : grouped::Schedule::sparse_decode, n, F,
                 {.bf16 = {}, .fp32 = {}, .activation = {d.act, std::size_t{assignments} * kInter}, .sparse_pretile = pretile},
                 {.activation = strix::lowprec::MatrixClass::bf16, .min_rows = 1U, .max_rows = 64U,
-                 .register_wmma = false, .includes_verify = true, .hip_fp16 = true}, prefill, false);
-            if (!program.fp16() || program.schedule != schedule) {
+                 .register_wmma = false, .includes_verify = true, .hip_fp16 = fp16_mode}, prefill, false);
+            if (program.arithmetic != fp16 || program.schedule != schedule) {
                 std::cerr << "FP16 pretile admission failed at " << n << " rows prefill=" << prefill << '\n';
                 ok = false;
                 break;
@@ -655,6 +658,21 @@ bool bench_sparse_resident(const Experts& expert_bank, const Device& d, std::mt1
                 std::cerr << "BF16 control failed at " << n << " rows\n";
                 ok = false;
                 break;
+            }
+            if (post_down) {
+                double err2 = 0.0, ref2 = 0.0;
+                for (std::size_t i = 0U; i < actual.size(); ++i) {
+                    const double ref = control[i], err = actual[i] - ref;
+                    err2 += err * err;
+                    ref2 += ref * ref;
+                }
+                const double rel_l2 = std::sqrt(err2 / ref2);
+                std::cout << "FP16 post-down vs BF16 rows=" << n << " rel_l2=" << rel_l2 << '\n';
+                if (!(rel_l2 < 0.02)) {
+                    ok = false;
+                    break;
+                }
+                continue;
             }
             std::array<std::vector<float>, 2> timings;
             for (unsigned repeat = 0U; repeat < 3U; ++repeat) {
@@ -751,7 +769,8 @@ bool bench_sparse_resident(const Experts& expert_bank, const Device& d, std::mt1
 }
 
 template <Format F, bool Wide = false>
-bool run_format(const Device& d, std::mt19937& rng, bool timed, bool sparse, bool resident, unsigned assignments, bool fp16_bench = false) {
+bool run_format(const Device& d, std::mt19937& rng, bool timed, bool sparse, bool resident, unsigned assignments,
+                strix::lowprec::HipGroupedFp16 fp16_mode = strix::lowprec::HipGroupedFp16::off) {
     const auto experts = make_experts(F, rng);
     std::normal_distribution<float> nd(0.0F, 1.0F);
     std::vector<std::uint16_t> xg(std::size_t{assignments} * kHidden), xd(std::size_t{assignments} * kInter);
@@ -759,7 +778,7 @@ bool run_format(const Device& d, std::mt19937& rng, bool timed, bool sparse, boo
     for (auto& v : xd) v = bf16(nd(rng));
     require_hip(hipMemcpy(d.gu_in, xg.data(), xg.size() * 2U, hipMemcpyHostToDevice), "x");
     require_hip(hipMemcpy(d.dn_in, xd.data(), xd.size() * 2U, hipMemcpyHostToDevice), "x");
-    const bool ok = resident ? bench_sparse_resident<F, Wide>(experts, d, rng, fp16_bench)
+    const bool ok = resident ? bench_sparse_resident<F, Wide>(experts, d, rng, fp16_mode)
                              : sparse ? bench_sparse<F>(experts, d, rng) : check<F>(experts, d, rng);
     if (timed) bench<F>(experts, d, rng);
     for (const auto& e : experts.host) {
@@ -778,8 +797,10 @@ int main(int argc, char** argv) {
     const bool timed = mode == "--bench";
     const bool sparse = mode == "--bench-sparse";
     const bool resident = mode == "--bench-sparse-v4";
-    const bool fp16 = mode == "--bench-pretile-fp16";
-    const bool wide = fp16 || mode == "--bench-pretile-wide";
+    using enum strix::lowprec::HipGroupedFp16;
+    const auto fp16 = mode == "--bench-pretile-fp16" ? preweighted :
+                      mode == "--check-pretile-fp16-post-down" ? postweighted : off;
+    const bool wide = fp16 != off || mode == "--bench-pretile-wide";
     if ((sparse || resident || wide) && !grouped::register_wmma::sparse_device()) {
         std::cerr << mode << " requires gfx1151\n";
         return 2;

@@ -1502,7 +1502,15 @@ static int run_decode_entry(
     // sub-ranges of the same file (strix/qwen_fused_rows.hpp); a split-layout file is returned unchanged.
     strix::gguf::FusedRowReceipt fused_rows;
     const auto info = strix::qwen_fused::read_model_header(options.model_path, &fused_rows);
-    if (!fused_rows.splits.empty()) {
+    if (const auto* projection_pack = info.find_metadata("qwen4exp.ple.projection_pack")) {
+        if (!projection_pack->string_value || *projection_pack->string_value != "turbo:qwen4-ple-proj-q8-v1")
+            throw std::invalid_argument("unknown Qwen4 PLE projection pack");
+        if (options.product_profile.profile != strix::qwen::profile::Name::turbo)
+            throw std::invalid_argument("the Qwen4 Q8_0 PLE projection pack requires --profile turbo");
+        if (!options.turbo_profile_model.empty() && options.turbo_profile_model_note.empty())
+            throw std::invalid_argument("select the Qwen4 Q8_0 PLE projection pack by explicit model path");
+        std::cerr << "weight-pack: " << *projection_pack->string_value << " (candidate)\n";
+    } else if (!fused_rows.splits.empty()) {
         // Startup receipt of a published fused-layout file: the split census and the declared pack it matches.
         const auto pack = strix::qwen_packs::admit_qwen4_ud(info);
         std::cerr << fused_rows.line() << "\n"

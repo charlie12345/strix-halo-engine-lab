@@ -56,6 +56,12 @@ inline constexpr Lever table[] = {
      .source = "opt-in capability prompt operand; FAST gate and timing pending",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "q8-bf16-code-k32-v1"}}},
      .omit_builtin_ladder = true},
+    {.name = "hc_down_i8", .env = "STRIX_PREFILL_HC_DOWN_I8", .option = "", .value = {},
+     .builtin = "0", .kind = Kind::bit_changing, .ready = {true, false, true, false},
+     .runnable = {false, true, false, true}, .target = "HC down Q8 x A8 WMMA with K32 scales", .off = "0",
+     .source = "opt-in capability HC prompt operand; FAST/TURBO gate and timing pending",
+     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "hc-down-q8-a8-k32-v1"}}},
+     .omit_builtin_ladder = true},
     // TURBO prefill candidates (include/strix/prefill_identity.hpp). Explicit switches remain available while timing is pending.
     {.name = "index_proj_wmma", .env = "STRIX_PREFILL_INDEX_PROJ_WMMA", .option = "",
      .value = {"", "", "", "1"}, .builtin = "0",

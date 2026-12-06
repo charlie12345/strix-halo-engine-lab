@@ -412,6 +412,7 @@ struct Options {
     // run the FP16 WMMA prompt arithmetic. TURBO takes it by default; FAST only on the explicit 1; never EXACT/quality.
     std::optional<bool> capability_prompt_f16_request;
     bool capability_prompt_q8_bf16_request = false;
+    bool capability_prompt_hc_down_i8_request = false;
     std::uint32_t capability_prompt_f16 = 0;
     std::string capability_prompt_f16_receipt;
     bool capability_wave8_lm_head = false;
@@ -4390,6 +4391,8 @@ inline Options parse_options(
         qwen_lever::parse_prompt_f16_switch(strix::envcfg::text("STRIX_QWEN_CAPABILITY_PROMPT_F16"));
     options.capability_prompt_q8_bf16_request =
         strix::envcfg::flag("STRIX_PREFILL_Q8_BF16", false, strix::EnvFlagMatch::exact);
+    options.capability_prompt_hc_down_i8_request =
+        strix::envcfg::flag("STRIX_PREFILL_HC_DOWN_I8", false, strix::EnvFlagMatch::exact);
     // EXACT stays exact by construction: the explicit A8 set under --profile exact/quality is refused here, once.
     qwen_lever::check_switch_tier(options.lever_capability, lever_tier(options.product_profile.profile));
     return options;
@@ -4506,6 +4509,15 @@ inline OptimizationProfileResolution resolve_capability_profile(
         } else if (options.capability_prompt_q8_bf16_request) {
             if (!options.capability_prompt_f16_receipt.empty()) options.capability_prompt_f16_receipt += " ";
             options.capability_prompt_f16_receipt += "q8_operand=declined";
+        }
+        if (options.capability_prompt_hc_down_i8_request) {
+            const bool admitted = (options.capability_prompt_f16 & strix::kFastPrefillCapHc) &&
+                !options.prefill_exact_fp16 &&
+                !strix::envcfg::flag("STRIX_PREFILL_EXACT_FP16", false, strix::EnvFlagMatch::exact);
+            if (admitted) options.capability_prompt_f16 |= strix::kFastPrefillCapHcDownI8;
+            if (!options.capability_prompt_f16_receipt.empty()) options.capability_prompt_f16_receipt += " ";
+            options.capability_prompt_f16_receipt += admitted ? "hc_down=hc-down-q8-a8-k32-v1:launcher-gated" :
+                "hc_down=declined:requires-capability-hc-wmma-and-master-on";
         }
         if (!options.capability_prompt_f16_receipt.empty())
             result.prompt_capability_receipt += " " + options.capability_prompt_f16_receipt;

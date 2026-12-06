@@ -209,6 +209,8 @@ inline Environment requested_prefill_environment(Get get) {
         if(const char* value=get(name); value && value[0]!='0') env.emplace(name,value);
     for (const auto& option : kPrefillOptions)
         if (const char* value = get(option.env.data())) env.emplace(option.env, value);
+    if (const char* value = get("STRIX_PREFILL_HC_DOWN_I8"); value && std::string_view(value) == "1")
+        env.emplace("STRIX_PREFILL_HC_DOWN_I8", value);
     return env;
 }
 inline Environment requested_prefill_environment() {

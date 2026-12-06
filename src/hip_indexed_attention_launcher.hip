@@ -1,3 +1,4 @@
+#include "strix/weight/decoder_format.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/numeric/bf16_bits.hpp"
@@ -228,22 +229,9 @@ bool qsa_cohort_tail_enabled() { static const bool on = strix::env_flag_default_
 using hip_ggml::Q8Block;
 using hip_ggml::IQ4XSBlock;
 
-enum class WeightKind {
-    f32,
-    f16,
-    bf16,
-    q8_0,
-    iq4_xs,
-#define STRIX_GGML_KIND_ENUM(kind, type) kind,
-    STRIX_GGML_KINDS_K(STRIX_GGML_KIND_ENUM) STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_ENUM) STRIX_GGML_KIND_ENUM(iq4_nl, 20)
-#undef STRIX_GGML_KIND_ENUM
-};
+using WeightKind = ::strix::weight::DecoderFormat;
 
-enum class SmallWeightKind {
-    f32,
-    f16,
-    bf16,
-};
+using SmallWeightKind = ::strix::weight::DecoderFormat;
 
 struct GraphPositionKernelArguments {
     const std::uint64_t* position = nullptr;
@@ -691,6 +679,7 @@ std::uint64_t required_small_weight_bytes(
     case SmallWeightKind::f16:
     case SmallWeightKind::bf16:
         return elements * 2ULL;
+        default: break;
     }
     throw std::logic_error(
         "unreachable indexed-attention norm kind");
@@ -2335,6 +2324,7 @@ void launch_linear_to_float(
         return;
     STRIX_GGML_KINDS_K(STRIX_GGML_KIND_CASE) STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_CASE) STRIX_GGML_KIND_CASE(iq4_nl, 20)
 #undef STRIX_GGML_KIND_CASE
+        default: break;
     }
     throw std::logic_error(
         "unreachable indexed projection kind");
@@ -2435,6 +2425,7 @@ void launch_linear_float_to_bf16(
         return;
     STRIX_GGML_KINDS_K(STRIX_GGML_KIND_CASE) STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_CASE) STRIX_GGML_KIND_CASE(iq4_nl, 20)
 #undef STRIX_GGML_KIND_CASE
+        default: break;
     }
     throw std::logic_error(
         "unreachable indexed output projection kind");
@@ -2514,6 +2505,7 @@ void launch_norm_rope(
                 head_stride, *norm.runtime,
                 model, position, graph_position_arguments(), hip_execution_stream());
         return;
+        default: break;
     }
     throw std::logic_error(
         "unreachable indexed norm kind");
@@ -2597,6 +2589,7 @@ void launch_block_scores(
                 k_norm, model,
                 complete_blocks, dynamic);
         return;
+        default: break;
     }
     throw std::logic_error(
         "unreachable indexed k-norm kind");
@@ -5770,6 +5763,7 @@ void dispatch_weight_kind(std::uint32_t type, Launch&& launch) {
 #define STRIX_GGML_KIND_CASE(KIND, type) case WeightKind::KIND: launch(std::integral_constant<WeightKind, WeightKind::KIND>{}); return;
     STRIX_GGML_KINDS_K(STRIX_GGML_KIND_CASE) STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_CASE) STRIX_GGML_KIND_CASE(iq4_nl, 20)
 #undef STRIX_GGML_KIND_CASE
+        default: break;
     }
 }
 template <class Launch>
@@ -5778,6 +5772,7 @@ void dispatch_small_kind(std::uint32_t type, Launch&& launch) {
     case SmallWeightKind::f32: launch(std::integral_constant<SmallWeightKind, SmallWeightKind::f32>{}); return;
     case SmallWeightKind::f16: launch(std::integral_constant<SmallWeightKind, SmallWeightKind::f16>{}); return;
     case SmallWeightKind::bf16: launch(std::integral_constant<SmallWeightKind, SmallWeightKind::bf16>{}); return;
+        default: break;
     }
 }
 
@@ -9070,6 +9065,7 @@ void launch_hip_graph_attention_state(const GraphAttentionStatePlan& plan,
     case SmallWeightKind::f32: launch_graph_attention_state_typed<SmallWeightKind::f32>(plan, scalar_control_position, stream); return;
     case SmallWeightKind::f16: launch_graph_attention_state_typed<SmallWeightKind::f16>(plan, scalar_control_position, stream); return;
     case SmallWeightKind::bf16: launch_graph_attention_state_typed<SmallWeightKind::bf16>(plan, scalar_control_position, stream); return;
+        default: break;
     }
     throw std::logic_error("unreachable attention norm encoding");
 }

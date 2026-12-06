@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/weight/decoder_format.hpp"
 #include "strix/weight/formats/exl3_transport.hpp"
 
 #include "strix/weight/types.hpp"
@@ -83,15 +84,6 @@ enum class ScaleLayout : std::uint8_t {
     token_head_f32,             // F32 per token, KV head and K/V half.
 };
 
-enum class DecoderFormat : std::uint8_t {
-    f32, f16, bf16,
-    q8_0, q4_0, q5_0, q5_1, q3_k, q4_k, q5_k, q6_k,
-    iq2_s, iq3_xxs, iq3_s, iq4_nl, iq4_xs, q2_0, iq2_xxs, q2_k, mxfp4,
-    fp8_block, nvfp4, mxfp8, exl3, exl3_transport,
-    iu4_g64, q6p32, cb4, u5, u6, int8_channel, w4a8_grouped,
-    kv_e4m3, kv_int8, count,
-};
-
 struct DecoderFormatInfo {
     FormatId id;
     unsigned block_elements;
@@ -168,13 +160,21 @@ inline constexpr DecoderFormatInfo kDecoderFormats[] = {
     {{"kv-int8-tok-v1", 1},             1,   1,  0, ScaleLayout::token_head_f32, DecoderProtocol::a},
 };
 
-static_assert(sizeof(kDecoderFormats) / sizeof(*kDecoderFormats) == static_cast<unsigned>(DecoderFormat::count));
+static_assert(sizeof(kDecoderFormats) / sizeof(*kDecoderFormats) == static_cast<unsigned>(DecoderFormat::kv_int8) + 1U);
+
+inline constexpr DecoderFormatInfo kNvfp4TileDecoder{
+    {"gguf.nvfp4_tile.strix", 1}, 128, 72, 16, ScaleLayout::group_e4m3_outer_f32, detail::ab};
+inline constexpr DecoderFormatInfo kNoDecoder{};
 
 constexpr const DecoderFormatInfo& decoder_format(DecoderFormat format) noexcept {
-    return kDecoderFormats[static_cast<unsigned>(format)];
+    if (format == DecoderFormat::nvfp4_tile) return kNvfp4TileDecoder;
+    const auto index = static_cast<unsigned>(format);
+    return index < sizeof(kDecoderFormats) / sizeof(*kDecoderFormats) ? kDecoderFormats[index] : kNoDecoder;
 }
 
 constexpr const DecoderFormatInfo* find_decoder_format(FormatId id) noexcept {
+    if (id.name == kNvfp4TileDecoder.id.name && id.revision == kNvfp4TileDecoder.id.revision)
+        return &kNvfp4TileDecoder;
     for (const auto& format : kDecoderFormats) {
         if (format.id.name == id.name && format.id.revision == id.revision) return &format;
     }

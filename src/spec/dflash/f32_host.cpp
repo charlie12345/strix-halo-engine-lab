@@ -167,6 +167,7 @@ std::size_t row_bytes(WeightFormat format, std::uint32_t width) {
     case WeightFormat::q4_k: require(width % 256 == 0, "Q4 row alignment"); return std::size_t{width / 256} * 144;
     case WeightFormat::q6_k: require(width % 256 == 0, "Q6 row alignment"); return std::size_t{width / 256} * 210;
     case WeightFormat::exl3_mul1: break;
+        default: break;
     }
     throw std::runtime_error("dflash: unsupported target weight format");
 }
@@ -190,6 +191,7 @@ float coefficient(LinearView view, std::uint32_t row, std::uint32_t i) {
     case WeightFormat::q4_k: return gemma4::q4_k_value(p + std::size_t{i / 256} * 144, i % 256);
     case WeightFormat::q6_k: return gemma4::q6_k_value(p + std::size_t{i / 256} * 210, i % 256);
     case WeightFormat::exl3_mul1: break;
+        default: break;
     }
     throw std::runtime_error("dflash: unsupported coefficient format");
 }

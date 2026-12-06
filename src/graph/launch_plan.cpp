@@ -943,7 +943,11 @@ std::uint64_t plan_identity(const LaunchPlan& plan) {
             name(stage.decl->out);
             name(stage.decl->operand.tensor);
             number(static_cast<std::uint32_t>(stage.layer));
-            byte(static_cast<std::uint8_t>(stage.format));
+            // The launch-plan digest records the version-one stage format codes.
+            constexpr Format formats[]{Format::none, Format::f32, Format::f16, Format::bf16, Format::q8_0,
+                                       Format::q4_k, Format::q6_k, Format::iu4, Format::nvfp4, Format::mxfp8};
+            const auto code = std::find(std::begin(formats), std::end(formats), stage.format);
+            byte(static_cast<std::uint8_t>(code - std::begin(formats)));
         }
     };
     number(plan.launches.size());

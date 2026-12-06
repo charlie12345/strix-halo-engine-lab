@@ -1,6 +1,7 @@
 // The HIP runtime comes first: <cstring> (reached through the headers below) binds std::memcpy to the overloads
 // visible at that point, and the device helpers need the device overload.
 #include <hip/hip_runtime.h>
+#include "strix/weight/decoder_format.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/numeric/bf16_bits.hpp"
@@ -116,25 +117,11 @@ using hip_ggml::Q8Block;
 using hip_ggml::IQ4NLBlock;
 using hip_ggml::IQ4XSBlock;
 
-enum class WeightKind {
-    f32,
-    f16,
-    bf16,
-    q8_0,
-    iq4_nl,
-    iq4_xs,
-#define STRIX_GGML_KIND_ENUM(kind, type) kind,
-    STRIX_GGML_KINDS_K(STRIX_GGML_KIND_ENUM) STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_ENUM)
-#undef STRIX_GGML_KIND_ENUM
-};
+using WeightKind = ::strix::weight::DecoderFormat;
 
 enum class ProjectionMode { legacy256, virtual_stream, prefetch8, prefetch8_wave8 };
 
-enum class SmallWeightKind : std::uint32_t {
-    f32 = 0,
-    f16 = 1,
-    bf16 = 2,
-};
+using SmallWeightKind = ::strix::weight::DecoderFormat;
 
 struct TensorPair {
     const ManifestTensor* manifest = nullptr;
@@ -425,6 +412,7 @@ __device__ float load_small(
             static_cast<
                 const std::uint16_t*>(
                     values)[index]);
+        default: break;
     }
     return 0.0F;
 }
@@ -507,6 +495,7 @@ std::uint64_t small_weight_bytes(
     case SmallWeightKind::f16:
     case SmallWeightKind::bf16:
         return elements * 2ULL;
+        default: break;
     }
     throw std::logic_error(
         "unreachable GDN small weight kind");
@@ -2216,6 +2205,7 @@ void launch_projection_by_kind(
         return;
     STRIX_GGML_KINDS_K(STRIX_GGML_KIND_CASE) STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_CASE)
 #undef STRIX_GGML_KIND_CASE
+        default: break;
     }
 }
 
@@ -2315,6 +2305,7 @@ void launch_output_by_kind(
         return;
     STRIX_GGML_KINDS_K(STRIX_GGML_KIND_CASE) STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_CASE)
 #undef STRIX_GGML_KIND_CASE
+        default: break;
     }
 }
 
@@ -6175,6 +6166,7 @@ const void* wave8_island_input_symbol(std::uint32_t ggml_type) {
 #define STRIX_GGML_KIND_CASE(KIND, type) case WeightKind::KIND: return reinterpret_cast<const void*>(core::gemv_tree::rows_kernel<ProjectBf16ToFp32<WeightKind::KIND>>);
     STRIX_GGML_KINDS_K(STRIX_GGML_KIND_CASE) STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_CASE)
 #undef STRIX_GGML_KIND_CASE
+        default: break;
     }
     throw std::invalid_argument("GDN island input projection type is unsupported");
 }

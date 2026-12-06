@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/weight/decoder_format.hpp"
 #include "strix/low_precision.hpp"
 #include <array>
 #include <cstddef>
@@ -9,7 +10,7 @@
 #include <vector>
 
 namespace strix::integer_projection {
-enum class WeightEncoding { q4_0, iq4_xs };
+using WeightEncoding = ::strix::weight::DecoderFormat;
 enum class Instruction { iu8, iu4 };
 struct Shape { std::size_t rows; std::size_t columns; std::size_t inner; };
 // Deliberately bounded laboratory staging/result footprint, not a production

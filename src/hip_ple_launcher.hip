@@ -1,3 +1,4 @@
+#include "strix/weight/decoder_format.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/numeric/bf16_bits.hpp"
@@ -259,22 +260,9 @@ constexpr std::uint64_t fnv_prime =
 using hip_ggml::Q8Block;
 using hip_ggml::IQ4XSBlock;
 
-enum class WeightKind {
-    f32,
-    f16,
-    bf16,
-    q8_0,
-    iq4_xs,
-#define STRIX_GGML_KIND_ENUM(kind, type) kind,
-    STRIX_GGML_KINDS_K(STRIX_GGML_KIND_ENUM) STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_ENUM) STRIX_GGML_KIND_ENUM(iq4_nl, 20)
-#undef STRIX_GGML_KIND_ENUM
-};
+using WeightKind = ::strix::weight::DecoderFormat;
 
-enum class SmallWeightKind {
-    f32,
-    f16,
-    bf16,
-};
+using SmallWeightKind = ::strix::weight::DecoderFormat;
 
 struct TensorPair {
     const ManifestTensor* manifest = nullptr;
@@ -453,6 +441,7 @@ __device__ float load_small(
             static_cast<
                 const std::uint16_t*>(
                     values)[index]);
+        default: break;
     }
     return 0.0F;
 }
@@ -532,6 +521,7 @@ std::uint64_t small_weight_bytes(
     case SmallWeightKind::f16:
     case SmallWeightKind::bf16:
         return elements * 2ULL;
+        default: break;
     }
     throw std::logic_error(
         "unreachable PLE small weight kind");
@@ -1232,6 +1222,7 @@ void launch_projection_by_kind(
         return;
     STRIX_GGML_KINDS_K(STRIX_GGML_KIND_CASE) STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_CASE) STRIX_GGML_KIND_CASE(iq4_nl, 20)
 #undef STRIX_GGML_KIND_CASE
+        default: break;
     }
 }
 

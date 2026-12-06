@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/weight/decoder_format.hpp"
 #include "strix/exec/cohort_limits.hpp"
 // CUDA core v0: model-agnostic device building blocks. No model names here; callers pass views, dims and a stream.
 // Numeric identity rule (Home: shared, backend core CUDA): every reduction has ONE documented fixed order that does not
@@ -33,12 +34,7 @@ public:
     T* put() noexcept { reset(); return &value_; }
 };
 
-enum class WeightFormat : std::uint8_t {
-    bf16,  // 2 bytes per element, row-major [out][in]
-    q8_0,  // GGUF Q8_0: per 32 elements {f16 d, int8 q[32]} = 34 bytes, row-major [out][in/32 blocks]
-    f32,   // 4 bytes per element (small tensors)
-    nvfp4, // TURBO: e2m1 + e4m3 scale per 16 + FP32 global scale (gscale); tile layout in nvfp4.hpp (rows 1..32)
-};
+using WeightFormat = ::strix::weight::DecoderFormat;
 
 // A 2-D weight [out][in] in device memory (no ownership).
 struct DenseWeight {

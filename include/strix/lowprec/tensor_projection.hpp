@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/weight/decoder_format.hpp"
 #include "strix/exec/cuda_width_band.hpp"
 #include "strix/lowprec/row_weight_plan.hpp"
 #include "strix/lowprec/resolver.hpp"
@@ -14,7 +15,7 @@ namespace strix::lowprec {
 
 // The images contain weights only. Activation conversion and the FP32
 // accumulator are shared across the head, attention and draft projections.
-enum class TensorWeight : std::uint8_t { bf16, int8_row, e4m3_row, w6_group32, w8_group32 };
+using TensorWeight = ::strix::weight::DecoderFormat;
 enum class TensorEpilogue : std::uint8_t { raw, bf16, bf16_softcap };
 enum class TensorSchedule : std::uint8_t {
     incumbent, w6_decode, w6_attention_output, attention, w6_tiled_attention, w6_draft_split_k4,

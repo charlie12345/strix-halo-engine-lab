@@ -179,13 +179,16 @@ void or_status(u32* status, u32 bits) {
     std::atomic_ref<u32>(*status).fetch_or(bits, std::memory_order_relaxed);
 }
 
+unsigned gate_index(GateFormat format) { return format == GateFormat::q5_k ? 1U : 0U; }
+unsigned down_index(DownFormat format) { return format == DownFormat::q8_0 ? 1U : 0U; }
+
 std::size_t gate_row_offset(const LayerWeights& w, u32 expert, u32 o) {
     const u32 blocks = w.shape.hidden / 256;
-    return (static_cast<std::size_t>(expert) * w.shape.ffn + o) * blocks * detail::kGateBlockBytes[static_cast<int>(w.gate_format)];
+    return (static_cast<std::size_t>(expert) * w.shape.ffn + o) * blocks * detail::kGateBlockBytes[gate_index(w.gate_format)];
 }
 std::size_t down_row_offset(const LayerWeights& w, u32 expert, u32 o) {
     const u32 groups = w.shape.ffn / 32;
-    return (static_cast<std::size_t>(expert) * w.shape.hidden + o) * groups * detail::kDownBlockBytes[static_cast<int>(w.down_format)];
+    return (static_cast<std::size_t>(expert) * w.shape.hidden + o) * groups * detail::kDownBlockBytes[down_index(w.down_format)];
 }
 
 }  // namespace
@@ -263,8 +266,8 @@ void reference_run(const Job& job, const Gfx1151Exp& exp) {
             float g[32], u[32];
             for (u32 l = 0; l < 32; ++l) {
                 const u32 o = grp * 32 + l;
-                k.gate[static_cast<int>(w.gate_format)](w.gate + gate_row_offset(w, as.expert, o), blocks, &row, 1, &g[l]);
-                k.gate[static_cast<int>(w.gate_format)](w.up + gate_row_offset(w, as.expert, o), blocks, &row, 1, &u[l]);
+                k.gate[gate_index(w.gate_format)](w.gate + gate_row_offset(w, as.expert, o), blocks, &row, 1, &g[l]);
+                k.gate[gate_index(w.gate_format)](w.up + gate_row_offset(w, as.expert, o), blocks, &row, 1, &u[l]);
             }
             if (!swiglu_quantize(exp, g, u, hc.data() + static_cast<std::size_t>(a) * ffn + grp * 32,
                                  hd.data() + static_cast<std::size_t>(a) * groups + grp,
@@ -282,7 +285,7 @@ void reference_run(const Job& job, const Gfx1151Exp& exp) {
         const i32* s = hs.data() + static_cast<std::size_t>(a) * groups;
         float* out = job.rawdots + static_cast<std::size_t>(as.row) * job.rawdot_row_stride + static_cast<std::size_t>(as.slot) * hidden;
         for (u32 o = 0; o < hidden; ++o)
-            k.down[static_cast<int>(w.down_format)](w.down + down_row_offset(w, as.expert, o), groups, &c, &d, &s, 1, &out[o]);
+            k.down[down_index(w.down_format)](w.down + down_row_offset(w, as.expert, o), groups, &c, &d, &s, 1, &out[o]);
     }
 }
 
@@ -476,7 +479,7 @@ struct Executor::Impl {
         const LayerWeights& w = job->weights;
         const u32 e = item / groups, grp = item % groups, expert = ex_id[e];
         const u32 begin = ex_begin[e], count = ex_begin[e + 1] - begin;
-        const int gf = static_cast<int>(w.gate_format);
+        const unsigned gf = gate_index(w.gate_format);
         float g[detail::kMaxAssign][kGateItemOutputs], u[detail::kMaxAssign][kGateItemOutputs];
         for (u32 c0 = 0; c0 < count; c0 += detail::kMaxAssign) {
             const u32 na = std::min(detail::kMaxAssign, count - c0), first = begin + c0;
@@ -503,7 +506,7 @@ struct Executor::Impl {
         const u32 per = hidden / kDownItemOutputs;
         const u32 e = item / per, o0 = (item % per) * kDownItemOutputs, expert = ex_id[e];
         const u32 begin = ex_begin[e], count = ex_begin[e + 1] - begin;
-        const int df = static_cast<int>(w.down_format);
+        const unsigned df = down_index(w.down_format);
         for (u32 c0 = 0; c0 < count; c0 += detail::kMaxAssign) {
             const u32 na = std::min(detail::kMaxAssign, count - c0), first = begin + c0;
             for (u32 l = 0; l < kDownItemOutputs; ++l) {

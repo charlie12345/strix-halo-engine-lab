@@ -71,6 +71,12 @@ struct HcPackedMath {
 using HcPackedPlan = HcOperationPlan<HcPackedMath>;
 using HcProjection = strix::core::hc::NormalizedProjection<256, 256, kHc * HcPackedPlan::hidden / 256>;
 static_assert(HcPackedPlan::Form::streams == kHc && HcPackedPlan::Form::mixes == kHcMix && HcProjection::columns == kHc * HcPackedPlan::hidden);
+// Engine binding of the shared trellis MoE (cuda/core/moe_trellis_plan.hpp) and MTP block (cuda/core/indexed_mtp.cuh):
+// the routed experts fit the compiled one-CTA capacity and the routed top_k is the compiled MTP router width.
+static_assert(::strix::model_data::glm_5_3_flash::moe::experts > 0 &&
+              ::strix::model_data::glm_5_3_flash::moe::experts <= std::int64_t{expert_capacity} &&
+              ::strix::model_data::glm_5_3_flash::moe::top_k == std::int64_t{mtp_moe_top_k},
+              "GLM MoE dims are outside the shared trellis / MTP members");
 __global__ void norm(const float* x,const U16* w,float* y,unsigned rows){
     __shared__ float s[256];unsigned r=blockIdx.x,l=threadIdx.x;float a=0;
     for(unsigned d=l;d<4096;d+=256){float v=x[std::size_t(r)*4096+d];a=__fmaf_rn(v,v,a);}

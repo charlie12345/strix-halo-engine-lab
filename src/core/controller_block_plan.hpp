@@ -3,7 +3,6 @@
 // projection, the [forget, gain] gate pair, the controller and the final norm that enqueue_low_rank_controller issues as
 // six launches, as two launches with the bits of those launches. Host-side shapes only (no device header):
 // the device bodies are in core/controller_block_rows.hpp.
-#include "strix/model_data/inkling2_mini.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -34,8 +33,9 @@ struct Shape {
                   "rows split into whole thread values and gate blocks");
     static_assert(rank == kGateLaneChunk * kGateGroupLanes, "the gate pair's K is one chunk per lane of a group");
 };
-// The controller of models/inkling2-mini.toml (strix/model_data/inkling2_mini.hpp: dims.hidden, dims.rank).
-using InstantiatedShape = Shape<model_data::inkling2_mini::dims::hidden, model_data::inkling2_mini::dims::rank>;
+// The compiled controller shape (width 2304, rank 64). A model binds it from its engine adapter by checking its own
+// descriptor (hidden, rank) against admits_shape (bound today by src/inkling2/inkling2_mini_config.hpp).
+using InstantiatedShape = Shape<2304, 64>;
 inline constexpr unsigned kRank = InstantiatedShape::rank;
 // The down launch: one latent per wave of a 256-thread block, so kRank / 8 blocks per row.
 inline constexpr unsigned kDownBlocks = kRank / (kThreads / 32U);
@@ -52,6 +52,8 @@ constexpr bool preferred(unsigned rows) noexcept { return rows >= 1U && rows <= 
 constexpr unsigned row_regs(unsigned width) noexcept {
     return width == InstantiatedShape::width ? InstantiatedShape::regs : 0U;
 }
+// A described controller (hidden width, rank) is the compiled shape.
+constexpr bool admits_shape(unsigned width, unsigned rank) noexcept { return row_regs(width) != 0U && rank == kRank; }
 
 struct Args {
     const float* raw{};       // [rows][width] residual rows (may be the output rows: read before they are stored)

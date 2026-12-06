@@ -1,5 +1,11 @@
 #include "cuda/core/select_segments.hpp"
+#include "strix/model/bind.hpp"
+#include "strix/model_data/deepseek_v4_1_flash.hpp"
 #include "strix/model_data/ernie_5_5_flash_preview.hpp"
+#include "strix/model_data/glm_5_3_flash.hpp"
+#include "strix/model_data/minimax_m3_1_flash.hpp"
+#include "strix/model_data/qwen3_8_flash_next.hpp"
+#include "strix/model_data/qwen4_35b_a3b.hpp"
 
 #include <array>
 #include <cstdio>

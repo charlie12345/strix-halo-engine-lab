@@ -45,7 +45,9 @@ void need(bool ok, const char* what) {
     }
 }
 
-constexpr unsigned top_k = bound::kInklingTopK;
+constexpr unsigned top_k = bound::kStepTopK;
+static_assert(top_k == narrow<unsigned>(ink::top_k) && bound::StepTopK::admits(narrow<unsigned>(ink::top_k)),
+              "the bound model's descriptor top_k is the instantiated member");
 constexpr unsigned hidden = narrow<unsigned>(ink::hidden), inter = narrow<unsigned>(ink::ffn);
 
 r1::StepArgs step_args() {

@@ -1,5 +1,9 @@
 #pragma once
 
+#include "attn_core/head_shape_members.hpp"
+#include "core/controller_block_plan.hpp"
+#include "cuda/core/moe_r1_bound.hpp"
+#include "strix/attn/head_shapes.hpp"
 #include "strix/model/bind.hpp"
 #include "strix/model_data/inkling2_mini.hpp"
 
@@ -32,6 +36,22 @@ inline constexpr float kMlpGateSoftcap = model::exact_float(model_data::inkling2
 inline constexpr float kMlpUpSoftcap = model::exact_float(model_data::inkling2_mini::moe::up_softcap);
 
 static_assert(kQueryWidth == kQueryHeads * kHeadWidth && kKvWidth == kKvHeads * kHeadWidth);
+
+// Engine binding of the shared core members this program takes (compiled shapes are the shared core's; the descriptor
+// row above is this model's): the prepared CUDA attention width and packed-query group (strix/attn/head_shapes.hpp),
+// the prepared HIP attention members (attn_core/head_shape_members.hpp), the fused low-rank controller shape
+// (core/controller_block_plan.hpp) and the microscaled R1 top_k (cuda/core/moe_r1_bound.hpp).
+static_assert(::strix::attn::head_shapes::prepared_admits(kHeadWidth, kQueryHeads, kKvHeads) &&
+                  kQueryHeads / kKvHeads == ::strix::attn::head_shapes::kPackedQueryGroup,
+              "Inkling2 Mini attention is outside the shared prepared CUDA path");
+static_assert(::strix::attn_core::head_members::SingleQueryAccumulator::contains(kHeadWidth, kQueryHeads / kKvHeads) &&
+                  ::strix::attn_core::head_members::HipDecodeWmma::contains_dim(kHeadWidth) &&
+                  ::strix::attn_core::head_members::HipPackedKvStore::contains_dim(kHeadWidth),
+              "Inkling2 Mini attention is outside the shared prepared HIP members");
+static_assert(::strix::core::controller_block::admits_shape(kHiddenWidth, kControllerRank),
+              "Inkling2 Mini controller is outside the compiled controller shape");
+static_assert(::strix::cuda::core::r1_bound::StepTopK::admits(kExpertsPerToken),
+              "Inkling2 Mini top_k is outside the microscaled R1 members");
 
 enum class MiniExpertProjection { gate_up, down };
 

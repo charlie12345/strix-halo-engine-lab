@@ -1,13 +1,11 @@
 #pragma once
 #include "compressed_index_attention.cuh"
 #include "moe_trellis.cuh"
-#include "strix/model/bind.hpp"
-#include "strix/model_data/glm_5_3_flash.hpp"
 namespace strix::cuda::core::trellis_ops {
-// Routes per row of the MTP block's routed MoE: the model descriptor's moe.top_k.
-inline constexpr unsigned mtp_moe_top_k=::strix::model::narrow<unsigned>(::strix::model_data::glm_5_3_flash::moe::top_k);
-// The MTP router (router_select, 8 lanes per row) and its rates/ids buffers (rows * 8) are 8-wide.
-static_assert(mtp_moe_top_k==8U,"GLM MTP router buffers are sized for top_k 8");
+// Routes per row of the MTP block's routed MoE: the MTP router (router_select, 8 lanes per row) and its rates/ids
+// buffers (rows * 8) are compiled 8-wide. A model binds the MTP block from its engine adapter by checking its
+// descriptor's moe.top_k against this width (bound today by cuda/models/glm/producer/runtime.cu).
+inline constexpr unsigned mtp_moe_top_k=8U;
 struct MtpWeights {
     Matrix eh;
     DsaWeights attention;

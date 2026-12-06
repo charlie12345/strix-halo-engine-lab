@@ -3,10 +3,16 @@
 #include "attn_core/head_shape_members.hpp"
 #include "attn_core/indexed_key_walk.hpp"
 #include "attn_core/paged_kv_policy.hpp"
+#include "attn_core/select_index_shape.hpp"
+#include "strix/model/bind.hpp"
 #include "strix/model_data/deepseek_v4_1_flash.hpp"
 #include "strix/model_data/ernie_5_5_flash_preview.hpp"
+#include "strix/model_data/glm_5_3_flash.hpp"
+#include "strix/model_data/inkling2_mini.hpp"
 #include "strix/model_data/minimax_m3_1_flash.hpp"
+#include "strix/model_data/nemotron_3_5_bolt_e4b.hpp"
 #include "strix/model_data/qwen3_8_27b.hpp"
+#include "strix/model_data/qwen3_8_flash_next.hpp"
 #include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "moe_core/grouped_f16_skew.hpp"
 
@@ -226,6 +232,29 @@ void descriptor_members() {
     }
 }
 
+// Index score forms (attn_core/select_index_shape.hpp): the compiled shapes against every described index.
+void descriptor_index_shapes() {
+    namespace md = strix::model_data;
+    namespace si = strix::attn_core::select_index;
+    using strix::model::narrow;
+    struct Index { const char* name; std::int64_t heads, dim; bool relu, weighted; };
+    const Index rows[] = {
+        {"qwen3.8-flash-next", md::qwen3_8_flash_next::indexer::n_heads, md::qwen3_8_flash_next::indexer::head_dim, true, false},
+        {"qwen4-35b-a3b", md::qwen4_35b_a3b::indexer::n_heads, md::qwen4_35b_a3b::indexer::head_dim, true, false},
+        {"deepseek-v4.1-flash", md::deepseek_v4_1_flash::attention::index_n_heads,
+         md::deepseek_v4_1_flash::attention::index_head_dim, false, true},
+        {"glm-5.3-flash", md::glm_5_3_flash::attention::select::heads, md::glm_5_3_flash::attention::select::head_dim,
+         false, true},
+    };
+    for (const auto& r : rows) {
+        const unsigned h = narrow<unsigned>(r.heads), d = narrow<unsigned>(r.dim);
+        require(si::relu_member(h, d) == r.relu && si::weighted_member(h, d) == r.weighted, "index form membership");
+        std::printf("index %s H%u D%u relu=%d weighted=%d\n", r.name, h, d, int(r.relu), int(r.weighted));
+    }
+    namespace mm = md::minimax_m3_1_flash::dims;
+    require(si::block_max_member(narrow<unsigned>(mm::index_q / mm::index_heads)), "MiniMax block-max key dim");
+}
+
 void moe() {
     using strix::moe_core::GroupedF16Skew128;
     using Ring = GroupedF16Skew128::Ring;
@@ -268,6 +297,7 @@ int main() try {
     band_and_double_buffer();
     walk();
     descriptor_members();
+    descriptor_index_shapes();
     moe();
     std::puts("PASS flash tiles score/index bytes, band cuts, WMMA banks, d256 key walk, descriptor head members, "
               "MoE K16 order");

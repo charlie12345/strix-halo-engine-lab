@@ -2609,7 +2609,7 @@ void enqueue_engram_f16_pf(const F16RowsView& v, void* stream) {
 }
 
 #if STRIX_DS41_ENGRAM_DIAG
-// Test-enabled builds only (hip_ds41_engram_diag.hpp).
+// Test-enabled builds only (tests/hip_ds41_engram_diag.hpp).
 bool engram_f16_pf_x_exact(const F16RowsView& v) {
     require(engram_f16_pf_supported(v), "Engram F16 prefetch tile view");
     unsigned* flag = nullptr;

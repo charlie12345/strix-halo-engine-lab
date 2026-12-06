@@ -3,7 +3,7 @@
 // --bench [--rows N] [--iters N] [--copies N]: gate first, then old / pf event medians.
 // Without --iters, use one timed launch per arm/round at rows >=1024; five balanced rounds.
 #include "strix/hip_ds41_layer.hpp"
-#include "../src/hip_ds41_engram_diag.hpp"
+#include "hip_ds41_engram_diag.hpp"
 
 #include <hip/hip_runtime.h>
 

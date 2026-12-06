@@ -123,7 +123,7 @@ this publication merge does not establish a new device qualification.
 
 Approximate BF16 attention and FP16 dense prefill remain opt-in. Their projection, layer range, row threshold,
 A8, fast and split-workspace controls are part of the prefix-cache namespace, so incompatible states do not share
-cache entries. The optional FP16 dense backend requires CMake `STRIX_DS41_PREFILL_FP16_LT=ON`.
+cache entries. The optional FP16 dense route uses hipBLASLt when its library and headers were found at configure time.
 
 ## Default invocation = the measured production command (2026-10-26)
 
@@ -137,7 +137,7 @@ strix-deepseek41-serve MODEL.gguf --rank R --transport usb4auto      # rank / ba
 runs what the 2026-10-26 qualification measured, when the binaries were built with the trellis library:
 
 ```
-cmake ... -DSTRIX_DS41_TRELLIS=ON -DSTRIX_DS41_TRELLIS_LIBRARY=<trellis archive> \
+cmake ... -DSTRIX_DS41_TRELLIS_LIBRARY=<trellis archive> \
   -DSTRIX_DS41_TRELLIS_INCLUDE_DIR=<dir with strix_trellis.h>    # STRIX_DS41_TRELLIS_API defaults to dense_r1
 ```
 

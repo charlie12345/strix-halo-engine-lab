@@ -1483,11 +1483,8 @@ template <unsigned Rows> struct SharedDownRowsSite {
     static constexpr unsigned turbo_group = strix::onfly_i4::shared_expert;  // TURBO+ onfly INT4 g64 decode (q8_rows/iu4)
     using Input = float;
     static constexpr unsigned rows = Rows;
-#if defined(STRIX_EXPERIMENTAL_MALL_SHARED_DOWN_NT)
-    // The routed expert rows overlap this dense stream and have reuse across window rows.
-    // Select only this site's Q8_0 dense-A8 weight loads; arithmetic and inputs stay unchanged.
-    static constexpr bool mall_nontemporal = true;
-#endif
+    // The routed expert rows overlap this stream and reuse weights across window rows.
+    static constexpr bool allow_mall_nontemporal = true;
     static constexpr bool fused_fma = true;  // Site::fma compiles to v_fmac_f32 (wide VOPD rows)
     static constexpr bool tree_upper_src0 = true;  // add(lower, upper) reads upper as src0 (lane VOPD tree)
     const void* input[Rows];

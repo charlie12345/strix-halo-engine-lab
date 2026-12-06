@@ -252,7 +252,7 @@ Environment variables whose names contain `TRACE`, `DUMP`, `DEBUG`, `LOG`, `PROB
 | `STRIX_FAMILY_GEMMA4` | OFF | Builds the Nemotron 3.5 Bolt family. | - |
 | `STRIX_FAMILY_H3` | OFF | Builds the H3 family. | - |
 | `STRIX_DS41_TRELLIS`, `STRIX_DS41_TRELLIS_LIBRARY`, `STRIX_DS41_TRELLIS_INCLUDE_DIR` | OFF | Links the trellis library for DeepSeek dense packs. Without it the packs are skipped. | Most useful when bandwidth limits decode. |
-| `STRIX_DS41_PREFILL_FP16_LT` | OFF | Dense FP16 prefill backend (with `STRIX_DS41_PREFILL_FP16_DENSE=1`). | GPUs with fast FP16 matrix cores. |
+| `STRIX_DS41_PREFILL_FP16_DENSE` | OFF | Dense FP16 prefill when the hipBLASLt backend is available. | GPUs with fast FP16 matrix cores. |
 | `STRIX_DPP_REDUCE` | OFF | Exact DPP exchanges in guarded Qwen reductions. | Try ON on RDNA GPUs with DPP; leave OFF elsewhere. |
 | `STRIX_MINIMAX_GU4_SCALAR` | ON | Exact MiniMax gu4 MoE expert addressing. OFF builds the former reader. | - |
 

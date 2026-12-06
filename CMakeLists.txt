@@ -148,13 +148,6 @@ endif()
 if(STRIX_ENABLE_CUDA_TRELLIS AND (NOT STRIX_ENABLE_CUDA_DS41 OR NOT STRIX_FAMILY_DEEPSEEK41))
     message(FATAL_ERROR "STRIX_ENABLE_CUDA_TRELLIS requires STRIX_ENABLE_CUDA_DS41 and STRIX_FAMILY_DEEPSEEK41")
 endif()
-option(STRIX_EXPERIMENTAL_MALL_SHARED_DOWN_NT "Use non-temporal Q8_0 weight loads in shared-expert dense-A8 decode down projections" OFF)
-if(STRIX_EXPERIMENTAL_MALL_SHARED_DOWN_NT)
-    if(NOT STRIX_ENABLE_HIP_RUNTIME)
-        message(FATAL_ERROR "MALL shared down pilot requires HIP runtime support")
-    endif()
-    set_property(SOURCE src/hip_shared_expert_launcher.hip APPEND PROPERTY COMPILE_DEFINITIONS STRIX_EXPERIMENTAL_MALL_SHARED_DOWN_NT=1)
-endif()
 option(STRIX_BACKEND_CPU "Build the CPU backend scaffold (src/cpu) and its host tests" OFF)
 option(STRIX_USE_OPENSSL_SHA256 "Use OpenSSL for full-file SHA-256 verification" OFF)
 option(STRIX_CHECK_KERNEL_SCRATCH "Fail the build when a kernel's private scratch/spills exceed tools/kernel_scratch_allowance.txt (known kernels: their record in tools/kernel_scratch_known.txt)" OFF)
@@ -7631,37 +7624,51 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         add_test(NAME strix-hip-ds41-fast-dense-tests COMMAND strix-hip-ds41-fast-dense-tests --no-timing)
         list(APPEND strix_ds41_hip_targets strix-hip-ds41-fast-dense-tests)
     endif()
-    option(STRIX_DS41_PREFILL_FP16_LT "Build optional FP16 dense prefill backend" OFF)
-    if(STRIX_DS41_PREFILL_FP16_LT)
-        # Same toolkit as the HIP compiler: ROCM_PATH, then the compiler's ROCm root, then the system default.
+    # hipBLASLt availability is a build capability. The registered
+    # STRIX_DS41_PREFILL_FP16_DENSE runtime lever still defaults to off.
+    if(UNIX)
         find_library(STRIX_HIPBLASLT_LIBRARY NAMES hipblaslt
-            HINTS "$ENV{ROCM_PATH}" "${CMAKE_HIP_COMPILER_ROCM_ROOT}" PATH_SUFFIXES lib lib64
-            PATHS /opt/rocm /opt/rocm/core-10.1 REQUIRED)
+            HINTS "$ENV{ROCM_PATH}" "${CMAKE_HIP_COMPILER_ROCM_ROOT}"
+            PATHS /opt/rocm /opt/rocm/core-10.1 PATH_SUFFIXES lib lib64)
+        find_path(STRIX_HIPBLASLT_INCLUDE_DIR NAMES hipblaslt/hipblaslt-ext.hpp
+            HINTS "$ENV{ROCM_PATH}" "${CMAKE_HIP_COMPILER_ROCM_ROOT}" "${STRIX_HIP_INCLUDE_DIR}"
+            PATHS /opt/rocm /opt/rocm/core-10.1 PATH_SUFFIXES include)
+    endif()
+    if(UNIX AND STRIX_HIPBLASLT_LIBRARY AND EXISTS "${STRIX_HIPBLASLT_LIBRARY}" AND
+       EXISTS "${STRIX_HIPBLASLT_INCLUDE_DIR}/hipblaslt/hipblaslt.h" AND
+       EXISTS "${STRIX_HIPBLASLT_INCLUDE_DIR}/hipblaslt/hipblaslt-ext.hpp")
         target_sources(strix_ds41_layer_hip PRIVATE src/hip_ds41_dense_fp16.hip)
+        target_include_directories(strix_ds41_layer_hip SYSTEM PRIVATE "${STRIX_HIPBLASLT_INCLUDE_DIR}")
         target_link_libraries(strix_ds41_layer_hip PUBLIC "${STRIX_HIPBLASLT_LIBRARY}")
         get_filename_component(strix_hipblaslt_real "${STRIX_HIPBLASLT_LIBRARY}" REALPATH)
         get_filename_component(strix_hipblaslt_dir "${strix_hipblaslt_real}" DIRECTORY)
         target_link_options(strix_ds41_layer_hip INTERFACE "-Wl,-rpath,${strix_hipblaslt_dir}")
 
-        set_property(SOURCE src/hip_deepseek41_prefill.hip APPEND PROPERTY COMPILE_DEFINITIONS STRIX_DS41_PREFILL_FP16_LT=1)
-        add_executable(strix-hip-ds41-approx-prefill-tests tests/hip_ds41_approx_prefill_tests.hip)
-        target_link_libraries(strix-hip-ds41-approx-prefill-tests PRIVATE strix_ds41_layer_hip strix_ds41_attention_hip)
-        list(APPEND strix_ds41_hip_targets strix-hip-ds41-approx-prefill-tests)
-
+        set_property(SOURCE src/hip_deepseek41_prefill.hip APPEND PROPERTY COMPILE_DEFINITIONS STRIX_HAS_DS41_PREFILL_FP16_LT=1)
+        if(BUILD_TESTING OR STRIX_DS41_PREFILL_FP16_LT)
+            add_executable(strix-hip-ds41-approx-prefill-tests tests/hip_ds41_approx_prefill_tests.hip)
+            target_link_libraries(strix-hip-ds41-approx-prefill-tests PRIVATE strix_ds41_layer_hip strix_ds41_attention_hip)
+            list(APPEND strix_ds41_hip_targets strix-hip-ds41-approx-prefill-tests)
+        endif()
+    elseif(STRIX_DS41_PREFILL_FP16_LT)
+        # A legacy explicit ON still diagnoses a missing dependency.
+        message(FATAL_ERROR "The requested DS41 FP16 prefill backend requires the hipBLASLt library and headers")
     endif()
     # Trellis dense sites (ds41_trellis.hpp): device side on the external trellis library (C ABI 1, a static archive
     # checked by its SHA256). No default location: pass -DSTRIX_DS41_TRELLIS_LIBRARY=<archive> and
-    # -DSTRIX_DS41_TRELLIS_INCLUDE_DIR=<dir with strix_trellis.h>. ON by default only where both are given and exist;
-    # OFF builds a stub that refuses STRIX_DS41_TRELLIS at load time, so every other build keeps working.
+    # -DSTRIX_DS41_TRELLIS_INCLUDE_DIR=<dir with strix_trellis.h>. Link when both are available; pack selection is
+    # controlled at runtime by STRIX_DS41_TRELLIS and STRIX_DS41_TRELLIS_MIX.
     set(STRIX_DS41_TRELLIS_LIBRARY "" CACHE FILEPATH "Trellis library archive (with the dense-r1 and grouped GEMV APIs for the default dense_r1 adapter)")
     set(STRIX_DS41_TRELLIS_INCLUDE_DIR "" CACHE PATH "Directory with strix_trellis.h")
+    set(strix_ds41_trellis_available OFF)
     if(STRIX_DS41_TRELLIS_LIBRARY AND STRIX_DS41_TRELLIS_INCLUDE_DIR AND EXISTS "${STRIX_DS41_TRELLIS_LIBRARY}"
        AND EXISTS "${STRIX_DS41_TRELLIS_INCLUDE_DIR}/strix_trellis.h")
-        set(strix_ds41_trellis_default ON)
-    else()
-        set(strix_ds41_trellis_default OFF)
+        set(strix_ds41_trellis_available ON)
+    elseif(STRIX_DS41_TRELLIS)
+        # A legacy explicit ON still diagnoses a missing dependency.
+        message(FATAL_ERROR "The requested DS41 trellis backend requires STRIX_DS41_TRELLIS_LIBRARY (archive) and "
+                            "STRIX_DS41_TRELLIS_INCLUDE_DIR (with strix_trellis.h)")
     endif()
-    option(STRIX_DS41_TRELLIS "Link the trellis library for the deepseek41 dense sites" ${strix_ds41_trellis_default})
     set(STRIX_DS41_TRELLIS_API "dense_r1" CACHE STRING "Trellis adapter: dense_r1 (qualified production identity), v12, tp03, splitk04")
     set_property(CACHE STRIX_DS41_TRELLIS_API PROPERTY STRINGS v12 tp03 splitk04 dense_r1)
     if(NOT STRIX_DS41_TRELLIS_API MATCHES "^(v12|tp03|splitk04|dense_r1)$")
@@ -7670,11 +7677,7 @@ if(STRIX_ENABLE_HIP_RUNTIME)
     add_library(strix_ds41_trellis_hip STATIC src/hip_ds41_trellis.hip src/hip_ds41_trellis_group.hip src/hip_ds41_shexp_tp.hip)
     target_link_libraries(strix_ds41_trellis_hip PUBLIC strix_ds41_trellis strix_ds41_formats "${STRIX_HIP_RUNTIME_LIBRARY}")
     target_include_directories(strix_ds41_trellis_hip PUBLIC include "${STRIX_HIP_INCLUDE_DIR}" PRIVATE src)
-    if(STRIX_DS41_TRELLIS)
-        if(NOT EXISTS "${STRIX_DS41_TRELLIS_LIBRARY}" OR NOT EXISTS "${STRIX_DS41_TRELLIS_INCLUDE_DIR}/strix_trellis.h")
-            message(FATAL_ERROR "STRIX_DS41_TRELLIS=ON needs STRIX_DS41_TRELLIS_LIBRARY (archive) and "
-                                "STRIX_DS41_TRELLIS_INCLUDE_DIR (with strix_trellis.h)")
-        endif()
+    if(strix_ds41_trellis_available)
         if(NOT STRIX_DS41_TRELLIS_API STREQUAL "v12")
             target_compile_definitions(strix_ds41_trellis_hip PRIVATE STRIX_DS41_TRELLIS_PREPARED=1)
         endif()
@@ -7692,7 +7695,7 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         target_link_libraries(strix_ds41_trellis_hip PUBLIC "${STRIX_DS41_TRELLIS_LIBRARY}")
     endif()
     list(APPEND strix_ds41_hip_targets strix_ds41_trellis_hip)
-    if(BUILD_TESTING AND STRIX_DS41_TRELLIS)
+    if(BUILD_TESTING AND strix_ds41_trellis_available)
         # R-invariance of the library rows (GEMV R = 1..8, GEMM, the chunked linear) on real pack tensors; run explicitly on a GPU
         add_executable(strix-hip-ds41-trellis-tests tests/hip_ds41_trellis_tests.hip)
         target_link_libraries(strix-hip-ds41-trellis-tests PRIVATE strix_ds41_trellis_hip)
@@ -7797,8 +7800,8 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         add_executable(strix-hip-ds41-rn-sel-bench tests/hip_ds41_rn_sel_bench.hip)
         target_link_libraries(strix-hip-ds41-rn-sel-bench PRIVATE strix_ds41_layer_hip)
         list(APPEND strix_ds41_hip_targets strix-hip-ds41-rn-sel-bench)
-        # Trellis attention projections bench (needs the trellis library, see STRIX_DS41_TRELLIS above).
-        if(STRIX_DS41_TRELLIS)
+        # Trellis attention projections bench needs the linked trellis library.
+        if(strix_ds41_trellis_available)
             add_executable(strix-hip-ds41-trellis-attn-bench tests/hip_ds41_trellis_attn_bench.hip)
             target_include_directories(strix-hip-ds41-trellis-attn-bench SYSTEM PRIVATE "${STRIX_DS41_TRELLIS_INCLUDE_DIR}")
             target_link_libraries(strix-hip-ds41-trellis-attn-bench PRIVATE strix_ds41_layer_hip "${STRIX_DS41_TRELLIS_LIBRARY}")

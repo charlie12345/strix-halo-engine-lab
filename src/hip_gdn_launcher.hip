@@ -1915,7 +1915,9 @@ void gdn_prefill_lanes_kernel(GdnPrefillRows rows, std::uint32_t count, float* s
     const auto column_base = static_cast<std::uint32_t>(blockIdx.x) % blocks * Columns, column = column_base + local;
     const auto key_width = key_heads * 128U, key_offset = value_head % key_heads * 128U;
     const auto value_offset = key_width * 2U + value_head * 128U + column_base;
-    float4 key_query[KeyQuads], values[ValueQuads];
+    // Compact keeps the prefetched value rows as BF16 bits (half the registers) and widens them at the commit.
+    float4 key_query[KeyQuads];
+    std::conditional_t<Compact, ushort4, float4> values[ValueQuads];
     float scalar = 0.0F;
     const auto fetch = [&](std::uint32_t first) {
 #pragma unroll
@@ -1931,7 +1933,7 @@ void gdn_prefill_lanes_kernel(GdnPrefillRows rows, std::uint32_t count, float* s
             if (q < Chunk * Columns / 4U) {
                 // FP32 form: the incumbent address expression (same schedule and register allocation as before Compact).
                 if constexpr (Compact)
-                    values[i] = gdn_prefill_widen4(rows.compact.qkv_row(first + row) + value_offset + q % (Columns / 4U) * 4U);
+                    values[i] = *reinterpret_cast<const ushort4*>(rows.compact.qkv_row(first + row) + value_offset + q % (Columns / 4U) * 4U);
                 else
                     values[i] = *reinterpret_cast<const float4*>(rows.qkv + (first + row) * rows.stride + value_offset +
                         q % (Columns / 4U) * 4U);
@@ -1953,8 +1955,13 @@ void gdn_prefill_lanes_kernel(GdnPrefillRows rows, std::uint32_t count, float* s
 #pragma unroll
         for (unsigned i = 0; i < ValueQuads; ++i) {
             const auto q = thread + i * Threads;
-            if (q < Chunk * Columns / 4U)
-                *reinterpret_cast<float4*>(&s.value[q / (Columns / 4U)][q % (Columns / 4U) * 4U]) = values[i];
+            if (q < Chunk * Columns / 4U) {
+                if constexpr (Compact)
+                    *reinterpret_cast<float4*>(&s.value[q / (Columns / 4U)][q % (Columns / 4U) * 4U]) = make_float4(
+                        bf16_to_float(values[i].x), bf16_to_float(values[i].y), bf16_to_float(values[i].z), bf16_to_float(values[i].w));
+                else
+                    *reinterpret_cast<float4*>(&s.value[q / (Columns / 4U)][q % (Columns / 4U) * 4U]) = values[i];
+            }
         }
         if (thread < Chunk) s.beta[thread] = scalar;
         else if (thread < 2U * Chunk) s.decay[thread - Chunk] = expf(scalar);

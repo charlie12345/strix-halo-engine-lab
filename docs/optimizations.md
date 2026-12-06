@@ -38,6 +38,8 @@ in the same order, so the stored rows equal the one-block launch bitwise (HIP tr
 The turbo-wide plain set binds it (same token ids as off); `=0` restores the one-block launches. Being bit-equal, it
 may also serve FAST and EXACT once their identity runs are recorded.
 
+Opt-in, bitwise schedule (pending its device identity and timing check): `STRIX_HIP_CONTROLLER_ROW_TILE=2|4|8` runs the HIP fused controller of a multi-row visit (up to 64 rows) over row tiles: each down and gate block loads its weights once per tile and runs the rows of the tile in order, the last tile holding the remainder. Every row keeps the per-row chains and final norm, so the stored values are those of the per-row launches. Unset or `1` keeps the per-row launches.
+
 ### FP8 attention tail guard
 
 The shared `live_tile_keys` guard bounds valid positions before reading an aligned E4M3 shadow tile. Its host oracle covers stale finite scales and nonfinite tail bytes. Device conformance and binding to the launched attention paths are pending.

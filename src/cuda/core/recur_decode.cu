@@ -363,15 +363,18 @@ cudaError_t enqueue_step(unsigned width, const DecodeWeights& w, const Binding& 
 }
 
 // One TU serves every described GDN geometry (it is also compiled into strix_cuda_core, so it must not depend on the
-// build's model shape): each named shape has its own instantiation and the call's shape picks it at run time. The
-// Flash Next instantiation is the one this file always compiled.
-struct CompiledLayout : StripedLayout<shape::gdn_2560_16x48x128> {};
-struct Layout2048 : StripedLayout<shape::gdn_2048_16x32x128> {};
+// build's model shape): each descriptor-generated entry of shape::compiled has its own instantiation and the call's
+// shape picks it at run time; any other shape is declined.
+template <unsigned I>
+struct CompiledLayout : StripedLayout<shape::compiled[I]> {};
 
-template <class F> cudaError_t with_layout(GdnDecodeShape s, F&& f) {
-    if (s == CompiledLayout::geometry) return f(CompiledLayout{});
-    if (s == Layout2048::geometry) return f(Layout2048{});
-    return cudaErrorInvalidValue;
+template <unsigned I = 0U, class F> cudaError_t with_layout(GdnDecodeShape s, F&& f) {
+    if constexpr (I == shape::compiled_count) {
+        return cudaErrorInvalidValue;
+    } else {
+        if (s == CompiledLayout<I>::geometry) return f(CompiledLayout<I>{});
+        return with_layout<I + 1U>(s, static_cast<F&&>(f));
+    }
 }
 
 }  // namespace

@@ -263,8 +263,18 @@ bool run_case(const Bank& bank, Buffers& b, unsigned rows, Mode mode, unsigned v
     std::uint64_t h = fnv(0xCBF29CE484222325ULL, out.data(), sizeof(float) * live_output);
     h = fnv(h, act.data(), sizeof(std::uint16_t) * live_activation);
     all = fnv(all, &h, sizeof(h));
-    std::printf("digest %s rows %u mode %-7s variant %u %016llx\n", name, rows, mode_name(mode), variant,
-                static_cast<unsigned long long>(h));
+    // The same words with every NaN replaced by one quiet NaN: equal across trees whose NaN payloads differ.
+    auto finite_out = out;
+    auto finite_act = act;
+    for (std::size_t i = 0; i < live_output; ++i)
+        if (std::isnan(finite_out[i])) finite_out[i] = std::numeric_limits<float>::quiet_NaN();
+    for (std::size_t i = 0; i < live_activation; ++i)
+        if ((finite_act[i] & 0x7F80U) == 0x7F80U && (finite_act[i] & 0x007FU) != 0U)
+            finite_act[i] = static_cast<std::uint16_t>(0x7FC0U);
+    std::uint64_t f = fnv(0xCBF29CE484222325ULL, finite_out.data(), sizeof(float) * live_output);
+    f = fnv(f, finite_act.data(), sizeof(std::uint16_t) * live_activation);
+    std::printf("digest %s rows %u mode %-7s variant %u %016llx finite %016llx\n", name, rows, mode_name(mode),
+                variant, static_cast<unsigned long long>(h), static_cast<unsigned long long>(f));
     // Sentinels: the rows launch stores nothing for a failed row (output and activation) nor for an invalid id
     // (its row's output and its slot's activation).
     const std::size_t slice = kFfn;

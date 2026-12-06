@@ -218,7 +218,7 @@ __device__ __forceinline__ void store_fused_head(Bf16Source source, LaneOf lane,
     auto* row = lane().write(ring, value, layout.bytes());
 #if defined(__HIPCC__)
     if constexpr (HipFast || Form == kv::Form::int8_token) {
-        if (HipFast || dim == 128U) {
+        if (HipFast || hip_packed_store(dim)) {
             store_hip_head128<Form>(source, layout.codes(row, head), layout.scales(row, head), failure);
             return;
         }
@@ -311,7 +311,7 @@ Error enqueue_quantized(Append a, const Lanes& block, Stream stream, bool fused)
             };
 #if defined(__HIPCC__)
             if constexpr (hip_paged_4bit(Form)) {
-                if (a.dim == 128U && hip_paged_4bit_store_enabled())
+                if (hip_packed_store(a.dim) && hip_paged_4bit_store_enabled())
                     return launch.template operator()<StorePass::hip_fused_4bit>();
             }
 #endif

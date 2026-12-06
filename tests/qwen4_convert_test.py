@@ -288,6 +288,19 @@ def test_ref_quantizers(tmp):
     e0 = (W * (rng_[:, None] / 15 * L0 + lo[:, None] - X) ** 2).sum(1)
     e1 = (W * (sc[:, None] * L - mn[:, None] - X) ** 2).sum(1)
     check(np.all(e1 <= e0 + 1e-4), "make_qkx2 search does not lose to its start")
+    # Q5_K / Q6_K (--expert-raise): valid streams for the scalar-checked dequantizers, error halves per bit
+    rels = {}
+    for name, bpb in (("q5_k", 176), ("q6_k", 210)):
+        raw = getattr(gq_quant, "quant_" + name)(x)
+        check(len(raw) == 8 * 2 * bpb, name + " size")
+        y = getattr(gq_quant, "dequant_" + name)(raw, 8, 512)
+        check(np.all(y[1] == 0), name + " flat block is zero")
+        rels[name] = np.sqrt(((y - x) ** 2).mean()) / np.sqrt((x ** 2).mean())
+    check(rels["q5_k"] < 0.6 * rel and rels["q6_k"] < 0.6 * rels["q5_k"], "k-quant errors %g %g %g" % (rel, rels["q5_k"], rels["q6_k"]))
+    g = np.round(rng.standard_normal((1, 256)) * 10).astype(np.float32)  # integers in [-31, 31] x d: Q6_K exact
+    g = np.clip(g, -31, 31) * np.float32(0.5)
+    g[0, ::16] = np.float32(-16.0)  # each 16-group's max magnitude -32 x 0.5: iscale -128 / max, scale 4 x 0.125
+    check(np.array_equal(gq_quant.dequant_q6_k(gq_quant.quant_q6_k(g), 1, 256), g), "q6_k exact on its own grid")
 
 
 def _iq4nl_scalar(xb):
@@ -562,6 +575,40 @@ def test_kquant_dequant(tmp):
     check(np.allclose(q.dequant_q8_0(b.tobytes(), 2, 32).reshape(-1), np.float32(want)), "q8_0 dequant == ggml scalar")
 
 
+def test_expert_raise(tmp):
+    """--expert-raise gate_up:q5_k@1-1 with --take-from: block 1 gate and up are Q5_K from the release (one type),
+    its down and every other expert tensor the take pack's bytes; a down Q6_K at K % 256 != 0 and bad terms refuse."""
+    hf = os.path.join(tmp, "hf")
+    cv.synthetic_hf(hf)
+    q4, q8 = os.path.join(tmp, "q4.gguf"), os.path.join(tmp, "q8.gguf")
+    cv.convert(hf, q4, "q4_k")
+    cv.convert(hf, q8, "q8_0")
+    out = os.path.join(tmp, "raise.gguf")
+    raises = cv.parse_expert_raise("gate_up:q5_k@1-1", 4)
+    check(raises == (("gate_up", cv.GGML_Q5_K, (1,)),), "parse %r" % (raises,))
+    rec = cv.convert(hf, out, "q4_k", take=([q4], cv.re.escape("_exps.weight") + "$"), raises=raises)
+    check(rec["main"]["raised_experts"]["names"] == [["blk.1.ffn_gate_exps.weight", "Q5_K"],
+                                                     ["blk.1.ffn_up_exps.weight", "Q5_K"]], "raised names")
+    check(rec["main"]["taken"]["tensors"] == 10, "10 taken")
+    im, i4, i8 = cv.gguf_index(out), cv.gguf_index(q4), cv.gguf_index(q8)
+    raw = lambda path, ix, n: open(path, "rb").read()[ix[n][2]:ix[n][2] + cv.nbytes(ix[n][1], ix[n][0])]
+    for n in im:
+        if n in ("blk.1.ffn_gate_exps.weight", "blk.1.ffn_up_exps.weight"):
+            check(im[n][0] == cv.GGML_Q5_K, n + " Q5_K")
+            r, k = int(np.prod(im[n][1][:-1])), im[n][1][-1]
+            y, ref = gq_quant.dequant_q5_k(raw(out, im, n), r, k), gq_quant.dequant_q8_0(raw(q8, i8, n), r, k)
+            check(np.sqrt(((y - ref) ** 2).mean() / (ref ** 2).mean()) < 0.06, n + " near the release")
+        else:
+            check(im[n][0] == i4[n][0] and raw(out, im, n) == raw(q4, i4, n), "bytes of " + n)
+    for bad, q8l in (("down:q6_k", ()), ("gate:q5_k", ()), ("down:q4_k@0-1", ()), ("down:q6_k@0", ()),
+                     ("gate_up:q5_k@3-1", ()), ("gate_up:q5_k,gate_up:q8_0@1-1", ()), ("gate_up:q5_k@1-1", (1,))):
+        try:
+            cv.convert(hf, out + "x", "q4_k", plan_only=True, raises=cv.parse_expert_raise(bad, 4), q8_expert_layers=q8l)
+            check(False, "refuse " + bad)
+        except cv.Refused:
+            pass
+
+
 def test_q8_expert_layers(tmp):
     """--q8-expert-layers with --take-from: the raised block's experts are the q8_0 pack's bytes, every other tensor
     the take pack's; expert_attr resumes bit-exactly and its pack reader agrees with the release on a Q8_0 pack."""
@@ -646,7 +693,7 @@ def test_pack_ref_q8_0(tmp):
 
 
 def main():
-    for fn in (test_kquant_dequant, test_pack_ref_q8_0, test_q8_expert_layers, test_take_from, test_ref_tools, test_golden_compare, test_ref_quantizers, test_iq4_nl, test_layout, test_refusals, test_tokenizer_merge_rule):
+    for fn in (test_kquant_dequant, test_pack_ref_q8_0, test_expert_raise, test_q8_expert_layers, test_take_from, test_ref_tools, test_golden_compare, test_ref_quantizers, test_iq4_nl, test_layout, test_refusals, test_tokenizer_merge_rule):
         with tempfile.TemporaryDirectory() as tmp:
             fn(tmp)
         print("PASS", fn.__name__)

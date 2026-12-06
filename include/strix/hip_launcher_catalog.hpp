@@ -12,6 +12,7 @@
 #include "strix/hip_runtime_launchers.hpp"
 #include "strix/launch_dispatch.hpp"
 #include "strix/model_contract.hpp"
+#include "strix/hc_tile_geometry.hpp"
 #include "strix/lowprec/prefill_projection_selection.hpp"
 #include "strix/decode_numerical_profile.hpp"
 #include <memory>
@@ -35,6 +36,7 @@ struct HipLauncherCatalogConfig {
     bool hc_q8_injection = false;
     bool hc_lane_chain_projection = false;
     bool moe_wave_rows = false;
+    bool moe_decode_dot2 = false;
     bool moe_wave_pair = false;  // STRIX_QWEN_MOE_WAVE_PAIR: two output rows per wave-row wave
     bool prefetch_hc_projection_next_tile = false;
     bool splitk_hyper_projection = false;
@@ -81,6 +83,9 @@ struct HipLauncherCatalogConfig {
     // Fast prefill profile components (kFastPrefill* bits; zero for every other profile): the prefill
     // launchers' HC (hyper_mix), dense (GDN/QSA/shared expert) and routed MoE arithmetic.
     std::uint32_t fast_prefill_components = 0;
+    // Capability prompt route FP16 WMMA families (kFastPrefillCap* bits, STRIX_QWEN_CAPABILITY_PROMPT_F16): they ride the
+    // unsplit decode profile, so they are not fast prefill profile components; only a known-prefix prefill owner reads them.
+    std::uint32_t capability_prefill_f16 = 0;
     // Empty keeps the incumbent; otherwise one entry per layer for known-prefix prefill.
     std::vector<lowprec::PrefillProjectionSelection> prefill_projections;
     // HipIndexedAttentionLauncherConfig::decode_pool for the runtime's QSA launcher (plain append-only serial decode).
@@ -136,6 +141,7 @@ private:
     bool device_graph_inputs_ = false;
     bool deferred_moe_status_ = false;
     bool splitk_deferred_norm_ = false;
+    hc_tile::Geometry hc_geometry_;  // HC tile geometry of the bound model (deferred-norm admission)
     std::shared_ptr<integer_projection::HipIntegerProjectionRuntimeBundle> alternate_lm_head_;
     HipElementwiseLauncherBundle elementwise_;
     HipPleLauncherBundle ple_;

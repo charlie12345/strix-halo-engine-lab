@@ -158,6 +158,28 @@ inline constexpr unsigned kTensorW8A8MaxRows = 512U;
 [[nodiscard]] constexpr unsigned tensor_projection_chunk_rows(TensorActivation activation) noexcept {
     return activation == TensorActivation::bf16 ? kTensorProjectionMaxRows : kTensorW8A8MaxRows;
 }
+
+// Rows one prepared BF16 image takes in a single launch of a tiled W6 HIP projection whose K split is 1 at every height.
+// Its launch covers any height with ceil(rows / tile rows) row blocks, and every f16_tile_gemm schedule form stores the
+// same bits per row (TileSchedule), so a taller chunk changes no row. An 80-row served round (8 lanes) then runs one
+// launch with two concurrent row blocks instead of a 64-row launch followed by a 16-row launch, each latency-bound.
+inline constexpr unsigned kTensorW6TiledMaxRows = 2U * kTensorW6HipTile;
+
+[[nodiscard]] constexpr bool tensor_projection_split_free(TensorSchedule schedule, unsigned inputs,
+    unsigned incumbent, bool attention_candidate) noexcept {
+    // tensor_projection_live_splits branches on rows <= kTensorW6SmallRows only: these heights cover every case.
+    for (const unsigned rows : {1U, kTensorW6SmallRows, kTensorW6SmallRows + 1U, kTensorW6TiledMaxRows})
+        if (tensor_projection_live_splits(schedule, rows, inputs, incumbent, attention_candidate) != 1U) return false;
+    return true;
+}
+
+[[nodiscard]] constexpr unsigned tensor_projection_image_chunk_rows(TensorActivation activation, bool tiled_w6,
+    TensorSchedule schedule, unsigned inputs, unsigned incumbent, bool attention_candidate) noexcept {
+    const auto limit = tensor_projection_chunk_rows(activation);
+    if (activation != TensorActivation::bf16 || !tiled_w6 ||
+        !tensor_projection_split_free(schedule, inputs, incumbent, attention_candidate)) return limit;
+    return kTensorW6TiledMaxRows;
+}
 [[nodiscard]] constexpr unsigned tensor_projection_splits(
     unsigned n, unsigned k, unsigned units, unsigned output_tile) noexcept {
     if (output_tile == 0U || n == 0U || k < 1024U || units == 0U) return 1U;

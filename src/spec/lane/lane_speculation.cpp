@@ -818,6 +818,7 @@ void LaneSpeculator::build_arms(const std::vector<spec::ChainArm>& offered) {
         if (!offer.base && (offer.retired || offer.expired)) selector_->on_retire(index, offer.retired, offer.expired);
     };
     for (const auto& offer : offered) add(offer);
+    if (!row_rule_.sampled()) selector_->bind_context_drafters(config_.adaptive_draft, offered);
     if (calibrated) add(spec::ChainArm{.name = "plain", .copy = false, .base = true});
     speculator_.emplace(*selector_, target_, row_rule_);
 }

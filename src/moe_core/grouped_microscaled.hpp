@@ -27,7 +27,7 @@ namespace gemm = strix::core::f16_tile_gemm;
 inline constexpr unsigned kRowsPerTile = 256U;
 
 inline bool fits(const Args& args) {
-    const bool fp16 = args.arithmetic == Arithmetic::pretile_fp16;
+    const bool fp16 = is_fp16(args.arithmetic);
     const bool wide = pretile_descriptor_rows(args.schedule) != 0U;
     if ((fp16 || args.schedule == Schedule::register_decode || args.register_selected || wide) &&
         (args.form != Form::bf16_tile || args.inputs % kRegisterDecodeStageK != 0U)) return false;
@@ -442,7 +442,6 @@ struct HistogramBinding : Binding {
 
 template <class Binding, class A>
 inline hipError_t launch_tiles(const A& args, hipStream_t stream) {
-    const bool fp16 = args.arithmetic == Arithmetic::pretile_fp16;
     const bool adaptive = args.schedule == Schedule::histogram && args.register_selected;
     if (args.schedule == Schedule::register_decode || adaptive) {
         using Operand = decltype(std::declval<typename Binding::Tile>().weights);
@@ -465,8 +464,7 @@ inline hipError_t launch_tiles(const A& args, hipStream_t stream) {
                 args.max_tile_rows != 0U && args.max_tile_rows <= rows &&
                 core::microscaled_pretile::matrix_bytes(args.inputs, args.outputs,
                     core::microscaled_pretile::kWideColumns) != 0U && register_wmma::sparse_device())
-                return fp16 ? register_wmma::launch_wide_pretile<Binding, true>(args, stream)
-                            : register_wmma::launch_wide_pretile<Binding>(args, stream);
+                return register_wmma::launch_wide_pretile<Binding>(args, stream);
         }
         return hipErrorInvalidValue;
     }
@@ -475,7 +473,7 @@ inline hipError_t launch_tiles(const A& args, hipStream_t stream) {
         if constexpr (std::is_same_v<Operand, packed::PackedOperand<packed::MatrixFormat::nvfp4>> ||
                       std::is_same_v<Operand, packed::PackedOperand<packed::MatrixFormat::mxfp8>>) {
             if constexpr (!Operand::kNvfp4)
-                if (fp16) return hipErrorInvalidValue;
+                if (is_fp16(args.arithmetic)) return hipErrorInvalidValue;
             if (k64 && args.outputs % core::microscaled_pretile::kWideColumns == 0U &&
                 args.max_tile_rows != 0U && args.max_tile_rows <= kSparseDecodeRows &&
                 register_wmma::sparse_device())
@@ -544,7 +542,7 @@ inline bool admits_image_combine(const DownImageCombineArgs& args) {
         !c.grouped || !c.exact || !c.nan_seen || !c.combine_rows || !c.output || c.top_k == 0U || c.rows == 0U ||
         c.width != args.outputs || c.grouped_stride < args.outputs || c.output_stride < args.outputs ||
         c.grouped != args.image || c.exact != args.image_from || c.nan_seen != args.nan_seen || c.failure != args.failure ||
-        (args.arithmetic != Arithmetic::pretile_fp16 && !c.assignment_weights) || c.rows > kSparseDecodeRows)
+        (!folds_router_weight(args.arithmetic) && !c.assignment_weights) || c.rows > kSparseDecodeRows)
         return false;
     if (!args.has_tail) return true;
     if (c.rows != 1U || !r1_tail::admits(args.tail, 1U, args.outputs)) return false;
@@ -579,7 +577,7 @@ inline hipError_t launch_image_combine(const DownImageCombineArgs& args, hipStre
     if (!fits(args) || !args.image_from || !args.image || !args.nan_seen ||
         reinterpret_cast<std::uintptr_t>(args.image) % alignof(std::uint32_t) != 0U || !admits_image_combine(args))
         return hipErrorInvalidValue;
-    if (args.arithmetic == Arithmetic::pretile_fp16) return launch_tiles<ImageCombineBinding<Format, false>>(args, stream);
+    if (folds_router_weight(args.arithmetic)) return launch_tiles<ImageCombineBinding<Format, false>>(args, stream);
     return launch_tiles<ImageCombineBinding<Format, true>>(args, stream);
 }
 
@@ -606,7 +604,7 @@ inline hipError_t launch_down_combine(const DownCombineArgs& args, hipStream_t s
 // multiple of 64 (one CTA per 64 gate columns: outputs / kBN CTAs).
 template <packed::MatrixFormat Format>
 inline hipError_t launch_activated(const Args& args, hipStream_t stream) {
-    if (args.arithmetic == Arithmetic::pretile_fp16 && (!args.activation_weights || !args.activation_begins))
+    if (folds_router_weight(args.arithmetic) && (!args.activation_weights || !args.activation_begins))
         return hipErrorInvalidValue;
     if (!fits(args) || !args.pair_rows || !args.rebase_from || !args.rebase_to || (args.outputs / 2U) % 64U != 0U ||
         !fits_activated_form(args) || args.form != Form::bf16_tile)
@@ -631,7 +629,7 @@ inline hipError_t launch_indirect(const IndirectArgs& args, hipStream_t stream) 
 
 template <packed::MatrixFormat Format>
 inline hipError_t launch_activated_indirect(const IndirectArgs& args, hipStream_t stream) {
-    if (args.arithmetic == Arithmetic::pretile_fp16 && (!args.activation_weights || !args.activation_begins))
+    if (folds_router_weight(args.arithmetic) && (!args.activation_weights || !args.activation_begins))
         return hipErrorInvalidValue;
     if (!fits_indirect(args) || !args.pair_rows || !args.rebase_from || !args.rebase_to || (args.outputs / 2U) % 64U != 0U ||
         !fits_activated_form(args) || args.form != Form::bf16_tile)

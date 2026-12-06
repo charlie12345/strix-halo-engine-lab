@@ -38,8 +38,8 @@ The WMMA switch applies only to admitted FAST or TURBO routes. Pass
 window, matching tile and row coverage across arms, an execution witness in
 both FAST arms, and the normal route-file replay evidence.
 
-On the same capability prompt route, `--profile turbo` (or
-`STRIX_QWEN_CAPABILITY_PROMPT_F16=1` under FAST; `=0` turns it off) runs the
+On the same capability prompt route, `STRIX_QWEN_CAPABILITY_PROMPT_F16=1`
+under FAST or TURBO runs the
 dense projections (GDN in/out, QSA q|k|v/out, shared expert) on the FP16
 WMMA forms (`launch_dense_f16`, or its same-bits `STRIX_QPF2K_DENSE` tiled
 form) for each family whose widths those kernels take and whose sites reach

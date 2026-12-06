@@ -409,7 +409,7 @@ struct Options {
     bool prompt_moe_wmma = false;
     // STRIX_QWEN_CAPABILITY_PROMPT_F16 (read once by parse_options: absent = the tier default, 1 = on, 0 = off) and its
     // resolution (resolve_capability_profile): the kFastPrefillCap* families whose kernels admit the contract geometry
-    // run the FP16 WMMA prompt arithmetic. TURBO takes it by default; FAST only on the explicit 1; never EXACT/quality.
+    // run the FP16 WMMA prompt arithmetic. FAST and TURBO require explicit opt-in.
     std::optional<bool> capability_prompt_f16_request;
     std::uint32_t capability_prompt_f16 = 0;
     std::string capability_prompt_f16_receipt;
@@ -4480,7 +4480,7 @@ inline OptimizationProfileResolution resolve_capability_profile(
         if (requested_wmma)
             result.prompt_capability_receipt += options.prompt_moe_wmma ? " moe_wmma=kquant-f16-fast-unqualified" :
                 tier_admits_wmma ? " moe_wmma=declined-no-grouped-moe" : " moe_wmma=declined-tier";
-        // FP16 WMMA prompt arithmetic of the dense (and HC) families on this route: TURBO default, FAST explicit opt-in.
+        // FP16 WMMA prompt arithmetic of the dense (and HC) families on this route: FAST/TURBO explicit opt-in.
         options.capability_prompt_f16 = 0;
         options.capability_prompt_f16_receipt.clear();
         if (qwen_lever::prompt_f16(options.capability_prompt_f16_request, tier) && options.prompt_rows_admitted) {

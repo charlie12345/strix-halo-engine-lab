@@ -874,7 +874,7 @@ an interleaved timing check covers launch count and prefill time.
 
 Set `1` before startup to store T-row GDN QKV and Z projections in BF16 while
 retaining FP32 normalized Q/K and recurrent state. On all-Q8 known prefill,
-`STRIX_PREFILL_GDN_Q8_ROWS=1` also selects the wide entry. `0` restores FP32
+The all-Q8 known-prefill route selects the wide entry by default. `STRIX_PREFILL_GDN_Q8_ROWS=0` restores FP32
 projection storage. Qualification requires a run that exercises the compact
 consumer and checks identity, register usage, scratch and timing.
 

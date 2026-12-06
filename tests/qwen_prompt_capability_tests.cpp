@@ -176,7 +176,7 @@ int main() try {
         refused = false;
         try { (void)qwen_lever::parse_prompt_f16_switch("on"); } catch (const std::invalid_argument&) { refused = true; }
         expect(refused, "STRIX_QWEN_CAPABILITY_PROMPT_F16 refuses other values");
-        expect(qwen_lever::prompt_f16(std::nullopt, Tier::turbo) && !qwen_lever::prompt_f16(std::nullopt, Tier::fast) &&
+        expect(!qwen_lever::prompt_f16(std::nullopt, Tier::turbo) && !qwen_lever::prompt_f16(std::nullopt, Tier::fast) &&
             !qwen_lever::prompt_f16(std::nullopt, Tier::exact) && !qwen_lever::prompt_f16(std::nullopt, Tier::quality) &&
             qwen_lever::prompt_f16(true, Tier::fast) && !qwen_lever::prompt_f16(true, Tier::exact) &&
             !qwen_lever::prompt_f16(true, Tier::quality) && !qwen_lever::prompt_f16(false, Tier::turbo),
@@ -476,7 +476,7 @@ int main() try {
                 const auto cli = resolve_effective_config({prompt, {}, false}, q4, info, file, "other-content", caps, memory);
                 const auto served = resolve_effective_config({server, {}, false}, q4, info, file, "other-content", caps, memory);
                 const auto scored = resolve_effective_config({score, {}, false}, q4, info, file, "other-content", caps, memory);
-                const bool on = tier != "exact" && request.value_or(tier == "turbo");
+                const bool on = tier != "exact" && request.value_or(false);
                 const auto what = std::string(tier) + " request " + (request ? (*request ? "1" : "0") : "unset");
                 expect(cli.admitted && cli.options.automatic_prefill, "capability prompt admitted: " + what + " " + cli.reason);
                 expect((cli.options.capability_prompt_f16 & dense) == (on ? dense : 0U) &&

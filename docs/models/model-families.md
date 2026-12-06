@@ -162,7 +162,7 @@ the file admits as any other pack. When the file is absent, the given model is
 kept and a note is printed. An explicit weight request (`--turbo-weights`,
 `--turbo-weight-bits`, `--turbo-weights-pack`) also keeps the given model.
 
-| Model | TURBO pack (preset) | Pack id | Evidence |
+| Model | TURBO pack (explicit selection) | Pack id | Evidence |
 |---|---|---|---|
 | Qwen4-35B-A3B (HIP) | `qwen4fix4-g5.gguf`, 41.47 GB: UD+5 with every routed gate/up at Q5_K | `qwen4-udplus-g5-q5ple-v1` | gate v2 TURBO 52/52 windows; no speed claim |
 

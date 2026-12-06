@@ -127,7 +127,7 @@ lookup = true
 # the arm was retired for the request (37.9 tok/s, the sidecar then serial for 60+ passes).
 probe_drafts = true
 
-# FAST/TURBO adaptive draft policy. The block contains the anchor and up to seven proposals.
+# FAST/TURBO adaptive draft policy with STRIX_SPEC_ADAPTIVE_DRAFT=auto. The block contains the anchor and up to seven proposals.
 [drafter.policy.adaptive]
 block_rows = 8
 sidecar_from = 49152

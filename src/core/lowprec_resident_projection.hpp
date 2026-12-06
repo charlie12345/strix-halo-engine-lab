@@ -17,6 +17,7 @@
 #include "core/lowprec_hip/q6p32_register_b.hpp"
 #else
 #include "cuda/core/lowprec/row_weight.cuh"
+#include "cuda/core/lowprec/row_weight_mma.cuh"
 #endif
 
 #include <algorithm>
@@ -265,6 +266,22 @@ public:
         return tensor_projection_activation(wide_activation_, rows, native_fp8_attention_, activation_policy_);
     }
 
+    // TURBO W8A8 row band (W8A8 lever value kTensorW8A8BandValue): rows above kTensorW8A16MaxRows of a by-rows image
+    // whose wide activation is 8-bit run the shared row-band body; narrower rows keep their bound bodies.
+    bool bind_w8a8_band([[maybe_unused]] const Device& device) {
+#if defined(__HIPCC__)
+        return false;
+#else
+        if (wide_activation_ == TensorActivation::bf16 || activation_policy_ != TensorActivationPolicy::by_rows)
+            return false;
+        const auto operand = format_ == TensorWeight::int8_row ? int8_row_weight : e4m3_row_weight;
+        if (body::prepare_row_weight_band(operand, inputs_, device.units, launch_.pdl || wide_launch_.pdl,
+                                          band_launch_) != success)
+            band_launch_ = {};
+        return static_cast<bool>(band_launch_);
+#endif
+    }
+
     [[nodiscard]] bool fused_w8a16() const noexcept {
 #if defined(__HIPCC__)
         return false;
@@ -431,6 +448,9 @@ public:
         if (wide) {
             const auto narrowed = work.narrow();
             args.a = {.data = narrowed.codes, .scales = narrowed.scales};
+            if (auto band = args; band_launch_ && rows > kTensorW8A16MaxRows &&
+                body::bind_row_weight_band_args(band_launch_, band))
+                return body::enqueue_row_weight_band(band_launch_, band, stream, tail, softcap);
             if (native_fp8_attention_) {
                 auto launch = launch_;
                 launch.plan = row_weight_plan(rows, outputs_, inputs_, splits(rows));
@@ -880,6 +900,7 @@ private:
     body::RowWeightLaunch fused_launch_;
     body::RowWeightLaunch local_group_launch_;
     body::RowWeightA8Launch wide_launch_;
+    body::RowWeightBandLaunch band_launch_;
     Resolution<GemmQContract> resolution_;
 #endif
     OperandView packed_{};

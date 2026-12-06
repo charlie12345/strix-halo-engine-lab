@@ -57,6 +57,7 @@ public:
         lowprec::w6::Pack w6_pack(formats.w6_head || formats.w6_attention
             ? envcfg::text("STRIX_TENSOR_W6_TARGET_PACK") : nullptr);
         std::size_t packed_bytes = 0U, source_bytes = 0U;
+        unsigned band_images = 0U;
         const auto load = [&](std::string_view name, lowprec::TensorWeight format, unsigned n, unsigned k,
                               unsigned projection_rows, lowprec::TensorSchedule schedule, bool activation8,
                               bool attention_candidate, lowprec::TensorActivationPolicy activation_policy,
@@ -77,6 +78,7 @@ public:
                                      attention_candidate, activation_policy, false, false, formats.w6_post_scale,
                                      formats.w6_register_b && schedule == lowprec::TensorSchedule::w6_tiled_attention);
             image->include_workspace(workspace_shape, projection_rows);
+            band_images += static_cast<unsigned>(formats.w8a8_band && image->bind_w8a8_band(device));
             packed_bytes += image->bytes();
             source_bytes += tensor->payload.range.bytes;
             return image;
@@ -136,6 +138,8 @@ public:
                   << " attention_schedule " << (formats.w6_tiled_attention ? lowprec::kW6TiledAttentionIdentity :
                       formats.attention_candidate ? lowprec::kTensorAttentionIdentity : "incumbent")
                   << " attention_single_activation " << (native_fp8_attention ? "e4m3" : "bf16");
+        if (formats.w8a8_band)
+            std::cerr << " wide_rows_body " << lowprec::kTensorW8A8BandIdentity << " band_images " << band_images;
         // Only tensors actually bound to the register-B kernel are named (count of bound attention images).
         if (register_b_images != 0U)
             std::cerr << " attention_kernel " << lowprec::w6::kRegisterBIdentity << " bound " << register_b_images;

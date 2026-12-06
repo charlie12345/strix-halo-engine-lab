@@ -640,7 +640,7 @@ inline constexpr std::array<profile::Lever, 49> kMiniLevers{{
      .source = "Startup receipt for resident DFlash2 INT8 draft weights",
      .omit_builtin_fingerprint = true,
      .identity = {{{"0", "v1"}, {"1", kMiniTensorDraftIdentity}}}, .omit_builtin_ladder = true},
-    profile::tensor_weight_lever(kMiniTensorW8A8, "STRIX_INK_TENSOR_W8A8", lowprec::kTensorW8A8Identity,
+    profile::tensor_w8a8_lever(kMiniTensorW8A8, "STRIX_INK_TENSOR_W8A8", lowprec::kTensorW8A8Identity,
                                 kMiniTensorFormatBands),
     profile::tensor_w6_lever(kMiniW6Head, "STRIX_INK_W6_HEAD", kMiniTensorFormatBands,
                              "tensor-q6p32-head-screened@1"),

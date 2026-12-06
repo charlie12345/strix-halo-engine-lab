@@ -374,7 +374,7 @@ if(BUILD_TESTING)
     target_include_directories(strix-cuda-kv-pack-variants-test PRIVATE ${_cc_root}/include ${_cc_root}/src)
     target_compile_options(strix-cuda-kv-pack-variants-test PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false>)
-    foreach(_lp_case lowprec-gemm kv-q-read kv-q-resident row-weight kv-nvfp4-decode w6-post-scale)
+    foreach(_lp_case lowprec-gemm kv-q-read kv-q-resident row-weight row-weight-mma kv-nvfp4-decode w6-post-scale)
         if(_lp_case STREQUAL "lowprec-gemm")
             set(_lp_src ${_cc_root}/tests/cuda_lowprec_tests.cu)
         elseif(_lp_case STREQUAL "kv-q-read")
@@ -386,6 +386,9 @@ if(BUILD_TESTING)
         elseif(_lp_case STREQUAL "w6-post-scale")
             # W6 q6p32 pre (EXACT) vs post-scale against FP64; sm_120 only (skip = 77). --bench is for tk_runner tickets.
             set(_lp_src ${_cc_root}/tests/cuda_core/w6_post_scale_cuda.cu)
+        elseif(_lp_case STREQUAL "row-weight-mma")
+            # Row-band W8A8 tensor-core body: quantiser bytes, FP64 host reference, bits vs the staged tile; sm_120 only.
+            set(_lp_src ${_cc_root}/tests/cuda_core/row_weight_mma_cuda.cu)
         else()
             set(_lp_src ${_cc_root}/tests/cuda_core/row_weight_cuda.cu)
         endif()

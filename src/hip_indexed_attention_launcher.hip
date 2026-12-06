@@ -7,6 +7,7 @@
 #include "strix/attn/staged_value_chain.hpp"
 #include <type_traits>
 #include "strix/env_flags.hpp"
+#include "strix/levers.hpp"
 #include "attn_core/index_score_wmma.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include <iostream>
@@ -5024,7 +5025,7 @@ void launch_draft_attention_tail(DraftTailVariant variant, const float* q_gate, 
 // with an explicit STRIX_QSA_WINDOW_GROUPED=1 or STRIX_QSA_SCORE_SLOTS other than 4 (the explicit selection wins).
 // Off with STRIX_QSA_WINDOW_ATTN_V2=0|off|false, under the baseline and under STRIX_QPF2K_DEFAULTS=0.
 bool qsa_window_attn_v2_enabled() {
-    static const bool on = qpf2k::window_attn_v2_switch(std::getenv("STRIX_QSA_WINDOW_ATTN_V2"), std::getenv("STRIX_QPF2K_DEFAULTS"), false);
+    static const bool on = qpf2k::window_attn_v2_switch(::strix::levers::raw("STRIX_QSA_WINDOW_ATTN_V2"), ::strix::levers::raw("STRIX_QPF2K_DEFAULTS"), false);
     return on && !qpf2k::baseline;
 }
 // STRIX_QSA_WINDOW_GROUPED=1 (opt-in KV-head-grouped window score) and STRIX_QSA_SCORE_SLOTS=1|2|4|8 (default 4).
@@ -5034,7 +5035,7 @@ bool qsa_window_grouped_requested() {
 }
 unsigned qsa_score_slots_per_wave() {
     static const unsigned per_wave = [] {
-        const char* v = std::getenv("STRIX_QSA_SCORE_SLOTS");
+        const char* v = ::strix::levers::raw("STRIX_QSA_SCORE_SLOTS");
         const int n = v ? std::atoi(v) : 4;
         return n == 2 || n == 4 || n == 8 ? static_cast<unsigned>(n) : 1U;
     }();
@@ -5503,7 +5504,7 @@ void qpf2k_index_flush(hipStream_t stream) {
     // workgroup computes it changes): 0 = OW 2 W 16 (rows_kernel's), 1 = OW 4 W 16, 2 = OW 4 W 8, 3 = OW 2 W 8,
     // 4 = RB 8 OW 2 W 16 (8 rows per workgroup staged as BF16 bits: half the weight re-reads; rows_body).
     static const unsigned shape = [] {
-        const char* v = std::getenv("STRIX_QPF2K_QSA_INDEX_SHAPE");
+        const char* v = ::strix::levers::raw("STRIX_QPF2K_QSA_INDEX_SHAPE");
         const unsigned s = v ? static_cast<unsigned>(std::atoi(v)) : 0U;
         return s == 4U ? 4U : s & 3U;
     }();
@@ -5576,9 +5577,9 @@ void qpf2k_trace_rows(unsigned kind, const std::array<std::uint64_t, Rows>& posi
 }
 unsigned qpf2k_qsa_mask() {
     static const unsigned mask = [] {
-        const char* v = std::getenv("STRIX_QPF2K_QSA");
+        const char* v = ::strix::levers::raw("STRIX_QPF2K_QSA");
         if (!v || v[0] != '1') return 0U;
-        const char* m = std::getenv("STRIX_QPF2K_QSA_MASK");
+        const char* m = ::strix::levers::raw("STRIX_QPF2K_QSA_MASK");
         unsigned bits = m ? static_cast<unsigned>(std::strtoul(m, nullptr, 0)) : 0x3U; // default: the qualified parts (scorer, selection)
         // Bit 5 (global FP16 KV shadow attend) is declined: at 32K its logits differed from the default attend and
         // between runs, so it is not an exact variant. The default attend dispatch runs instead.
@@ -5605,7 +5606,7 @@ bool qsa_norm_group_enabled() {
 // Known-window rows (Rows <= 8): one norm/RoPE launch for the index-q, q and k heads and, with int8 KV storage, one
 // append launch (same values). STRIX_QSA_WINDOW_FUSED=0 restores the separate launches.
 bool qsa_window_fused_enabled() {
-    static const bool enabled = [] { const char* v = std::getenv("STRIX_QSA_WINDOW_FUSED"); return !(v && v[0] == '0'); }();
+    static const bool enabled = [] { const char* v = ::strix::levers::raw("STRIX_QSA_WINDOW_FUSED"); return !(v && v[0] == '0'); }();
     return enabled && !known_window_cohort_feature_off("qsafused"); // in-process A/B: STRIX_COHORT_AB_OFF=qsafused
 }
 // ggml type of a weight kind (GSQ dense A8 typed segments).
@@ -5672,7 +5673,7 @@ void launch_qsa_rows_input(bool prefetch, bool a8, const QsaRowsInputViews<Rows>
         // launches of linear_to_float_rows_kernel (per row the same feature order and tree as
         // the 8-row window kernel). STRIX_QSA_INPUT_SLICE=8|16|32 (default 16).
         static const unsigned slice_rows = [] {
-            const char* v = std::getenv("STRIX_QSA_INPUT_SLICE");
+            const char* v = ::strix::levers::raw("STRIX_QSA_INPUT_SLICE");
             const int n = v ? std::atoi(v) : 16;
             return n == 8 || n == 32 ? static_cast<unsigned>(n) : 16U;
         }();
@@ -5965,7 +5966,7 @@ void qsa_fast_batch_flush(hipStream_t stream) {
     // (default 131072) and only if at least 2 GiB of device memory stay free; otherwise the BF16 attend runs.
     void* shadow = nullptr;
     if (qpf2k_qsa_mask() & 32U) {
-        static const std::uint64_t cap = [] { const char* v = std::getenv("STRIX_QPF2K_SHADOW_MAX_TOKENS");
+        static const std::uint64_t cap = [] { const char* v = ::strix::levers::raw("STRIX_QPF2K_SHADOW_MAX_TOKENS");
             return v ? std::strtoull(v, nullptr, 0) : std::uint64_t{131072}; }();
         std::uint64_t tokens = 0;
         for (const auto& g : b.groups) for (unsigned r = 0; r < 64U; ++r) tokens = std::max<std::uint64_t>(tokens, g.visible[r]);
@@ -6048,9 +6049,9 @@ void qsa_fast_batch_flush(hipStream_t stream) {
 template <unsigned Rows, bool Int8 = false>
 bool launch_qsa_fast_prefill(const QsaKnownRows<Rows>& prepared, const PreparedIndexedLaunch& a, std::uint32_t maximum_selected,
     hipStream_t stream) {
-    static const unsigned tile = [] { const char* v = std::getenv("STRIX_QSA_FAST_TILE"); const int n = v ? std::atoi(v) : 4;
+    static const unsigned tile = [] { const char* v = ::strix::levers::raw("STRIX_QSA_FAST_TILE"); const int n = v ? std::atoi(v) : 4;
         return n == 8 || n == 16 ? static_cast<unsigned>(n) : 4U; }();
-    static const unsigned forced_splits = [] { const char* v = std::getenv("STRIX_QSA_FAST_SPLITS"); const int n = v ? std::atoi(v) : 0;
+    static const unsigned forced_splits = [] { const char* v = ::strix::levers::raw("STRIX_QSA_FAST_SPLITS"); const int n = v ? std::atoi(v) : 0;
         return n >= 1 && n <= 8 ? static_cast<unsigned>(n) : 0U; }();
     const auto cap = qsa_union_cap_active();
     if (cap && tile != 4U) throw std::invalid_argument("QSA union cap requires STRIX_QSA_FAST_TILE=4");
@@ -6424,7 +6425,7 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
             }
             // STRIX_QSA_POOLED_ROWS=1|2|4|8: rows per scoring wave (default 4).
             static const unsigned rows_per_wave = [] {
-                const char* v = std::getenv("STRIX_QSA_POOLED_ROWS");
+                const char* v = ::strix::levers::raw("STRIX_QSA_POOLED_ROWS");
                 const int n = v ? std::atoi(v) : 4;
                 return n == 1 || n == 2 || n == 8 ? static_cast<unsigned>(n) : 4U;
             }();
@@ -6725,14 +6726,14 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
         // STRIX_QSA_PREFILL_SLOTS=4|8|16 slots per wave (default 16); STRIX_QSA_PREFILL_OUT_GROUP=
         // 2|3|4|6|12 heads per output block (default 12). Measured at T = 256 (1032-token prompt).
         const auto env_choice = [](const char* name, int fallback) {
-            const char* v = std::getenv(name);
+            const char* v = ::strix::levers::raw(name);
             const int n = v ? std::atoi(v) : fallback;
             return n == 0 || n == 2 || n == 3 || n == 4 || n == 6 || n == 12 ? static_cast<unsigned>(n) : static_cast<unsigned>(fallback);
         };
         static const unsigned head_group = env_choice("STRIX_QSA_PREFILL_GROUP", 12);
         static const unsigned out_group = env_choice("STRIX_QSA_PREFILL_OUT_GROUP", 12);
         static const unsigned group_slots = [] {
-            const char* v = std::getenv("STRIX_QSA_PREFILL_SLOTS");
+            const char* v = ::strix::levers::raw("STRIX_QSA_PREFILL_SLOTS");
             const int n = v ? std::atoi(v) : 16;
             return n == 4 || n == 8 ? static_cast<unsigned>(n) : 16U;
         }();
@@ -6756,7 +6757,7 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
             grouped_score = qsa_window_grouped_requested() && head_group != 0U && a.head_dim <= kThreads && per_kv && per_kv % head_group == 0U;
         }
         static const unsigned window_slots = [] {
-            const char* v = std::getenv("STRIX_QSA_WINDOW_SLOTS");
+            const char* v = ::strix::levers::raw("STRIX_QSA_WINDOW_SLOTS");
             const int n = v ? std::atoi(v) : 8;
             return n == 4 || n == 16 ? static_cast<unsigned>(n) : 8U;
         }();
@@ -6774,7 +6775,7 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
         static const unsigned window_out_group_choice = env_choice("STRIX_QSA_WINDOW_OUT_GROUP", 4);
         static const bool window_out_group_on = qpf2k::long_context_item_enabled("STRIX_QSA_WINDOW_OUT_GROUP", false);
         static const bool window_out_table = window_out_group_on && qpf2k::long_context_item_enabled("STRIX_QSA_WINDOW_OUT_TABLE", false);
-        static const bool window_out_default = window_out_table && !std::getenv("STRIX_QSA_WINDOW_OUT_GROUP");
+        static const bool window_out_default = window_out_table && !::strix::levers::raw("STRIX_QSA_WINDOW_OUT_GROUP");
         const unsigned window_out_group = !verify_window || !window_out_group_on ? 0U
             : Rows == 8U ? window_out_group_choice : Rows == 4U && window_out_table ? 2U : 0U;
         const unsigned window_out_split = Rows == 8U && window_out_default ? 2U : Rows == 4U && window_out_table ? 4U : 1U;
@@ -7374,9 +7375,9 @@ void enqueue_qsa_prefill_rows(const std::vector<QsaKnownRows<8U>>& tiles, const 
         clear_qsa_pending(qsa_fast_batch(),qpf2k_select_batch(),qpf2k_index_batch(),qsa_exact_maxima,qsa_exact_maxima_stride);
     });
     static const unsigned mode = [] {
-        if (const char* v = std::getenv("STRIX_QSA_PREFILL_SELFCHECK"); v && v[0] == '1') return 2U;
-        if (const char* v = std::getenv("STRIX_QSA_PREFILL_SELFCHECK"); v && v[0] == '2') return 3U;
-        if (const char* v = std::getenv("STRIX_QSA_PREFILL_TILES"); v && v[0] == '1') return 1U;
+        if (const char* v = ::strix::levers::raw("STRIX_QSA_PREFILL_SELFCHECK"); v && v[0] == '1') return 2U;
+        if (const char* v = ::strix::levers::raw("STRIX_QSA_PREFILL_SELFCHECK"); v && v[0] == '2') return 3U;
+        if (const char* v = ::strix::levers::raw("STRIX_QSA_PREFILL_TILES"); v && v[0] == '1') return 1U;
         return 0U;
     }();
     // STRIX_QSA_CACHE_ONLY (see strix/qsa_cache_only.hpp): the input projections exactly as below (their launch routes
@@ -7421,7 +7422,7 @@ void enqueue_qsa_prefill_rows(const std::vector<QsaKnownRows<8U>>& tiles, const 
         for (std::size_t t = 0; t < tiles.size();) {
             const auto left = tiles.size() - t;
             // STRIX_PREFILL_DENSE_A8_ROWS=64 keeps the dense A8 input projections at 64 rows per launch.
-            static const bool dense_wide = [] { const char* v = std::getenv("STRIX_PREFILL_DENSE_A8_ROWS"); return !v || std::atoi(v) != 64; }();
+            static const bool dense_wide = [] { const char* v = ::strix::levers::raw("STRIX_PREFILL_DENSE_A8_ROWS"); return !v || std::atoi(v) != 64; }();
             // The Q8_0 input matrices of 256 (128) rows in one launch; the others keep their 64-row groups.
             // Part 1 only (the pool is part 2's).
             const auto wide_inputs = [&]<unsigned W>() {
@@ -7820,7 +7821,7 @@ bool qsa_decode_fused_maxima_enabled() {
     // scoring, so the maxima are then formed from the rewritten scores by row_maxima_kernel as before.
     static const bool on = qpf2k::long_context_item_enabled("STRIX_QSA_DECODE_FUSED_MAXIMA", false) &&
         qpf2k::long_context_item_enabled("STRIX_QSA_DECODE_SELECT", false) &&
-        !(std::getenv("STRIX_QSA_DECODE_POOL_CHECK") && std::getenv("STRIX_QSA_DECODE_POOL_CHECK")[0] == '1');
+        !(::strix::levers::raw("STRIX_QSA_DECODE_POOL_CHECK") && ::strix::levers::raw("STRIX_QSA_DECODE_POOL_CHECK")[0] == '1');
     return on && !qpf2k::baseline && !qpf2k::gsq_model;
 }
 bool qsa_decode_pool_scores(const PreparedIndexedLaunch& a, const HipIndexedAttentionLauncherConfig& config, std::uint64_t position,
@@ -8180,14 +8181,14 @@ void indexed_attention_known_window_cohort_launch(std::span<const HipQsaCohortSe
     // four, -4.0 at six, -8.0 at eight); with two sessions of four rows the per-session kernels win by 1.6 ms.
     // STRIX_COHORT_QSA2_MERGED=1 forces it for every cohort, =0 turns it off.
     static const int merge_part2_setting = [] {
-        const char* v = std::getenv("STRIX_COHORT_QSA2_MERGED");
+        const char* v = ::strix::levers::raw("STRIX_COHORT_QSA2_MERGED");
         return !v || !*v ? -1 : v[0] == '1' && v[1] == '\0' ? 1 : 0;
     }();
     const bool merge_part2 = merge_part2_setting < 0 ? segments.size() >= 3U : merge_part2_setting == 1;
     // Keep the diagnostic scorer/selection witnesses on their established route.
     const bool pool_checks = [] {
         for (const char* name : {"STRIX_QSA_POOLED_CHECK", "STRIX_QSA_MTP_POOL_CHECK"}) {
-            const char* v = std::getenv(name); if (v && v[0] == '1') return true;
+            const char* v = ::strix::levers::raw(name); if (v && v[0] == '1') return true;
         }
         return false;
     }();
@@ -9666,7 +9667,7 @@ void mtp_sparse_attention(const MtpNativeContext& c,void* raw_stream,bool draft)
     // flags): draft only; draft_exact / teacher forward (draft == false) keep the incumbent kernels below.
     bool exact = false;
     static const auto choice = resolve_draft_attention(qpersist_draft_attention_setting(),
-        std::getenv("STRIX_QPERSIST_DRAFT_ATTN_SCORE"), std::getenv("STRIX_QPERSIST_DRAFT_ATTN_TAIL"));
+        ::strix::levers::raw("STRIX_QPERSIST_DRAFT_ATTN_SCORE"), ::strix::levers::raw("STRIX_QPERSIST_DRAFT_ATTN_TAIL"));
     if (draft && choice.on && qpersist_draft_score_enabled() && qpersist_qsa_tail_enabled()) {
         const auto score_variant = choice.score;
         const auto tail_variant = choice.tail;

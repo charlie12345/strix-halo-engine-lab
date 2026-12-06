@@ -1,4 +1,5 @@
 #include "engine_impl.hpp"
+#include "strix/levers.hpp"
 
 namespace strix::minimax::engine {
 
@@ -104,7 +105,7 @@ Engine::Impl::Impl(Options o, dist::Communicator& c) : opt(std::move(o)), comm(c
     // kernels. An explicit value wins (STRIX_MMX_MOE_WIDE=0 = 4-column CTAs at every N).
     // Exported defaults are noted so later reads record them as default (receipt "set" = user values only).
     for (const auto& [sw, dv] : {std::pair{"STRIX_MMX_LINEAR_V", "4"}, std::pair{"STRIX_MMX_MOE_WIDE", "2"}})
-        if (std::getenv(sw) == nullptr && ::setenv(sw, dv, 0) == 0) strix::envcfg::note_default_export(sw, dv);
+        if (strix::envcfg::lookup_unrecorded(sw) == nullptr && ::setenv(sw, dv, 0) == 0) strix::envcfg::note_default_export(sw, dv);
     if (opt.rank >= kWorld) throw std::invalid_argument("rank must be 0 or 1");
     if (opt.max_rows < kMaxStepRows) throw std::invalid_argument("max_rows < 8");
     if (opt.step_rows < kMaxStepRows || opt.step_rows > std::min(opt.max_rows, exec::kCohortTableMaxRows))
@@ -118,10 +119,10 @@ Engine::Impl::Impl(Options o, dist::Communicator& c) : opt(std::move(o)), comm(c
     moe::opt::set_prefill_gufuse(-1);
     profiling = env_flag("STRIX_MM_PROFILE", false);
     pf_table_stats = profiling || env_flag("STRIX_MM_PF_TABLE_STATS", false);
-    const char* staging = std::getenv("STRIX_MM_STAGING");
+    const char* staging = ::strix::levers::raw("STRIX_MM_STAGING");
     fused = staging != nullptr && std::string(staging) == "fused";
     shared_first = env_flag("STRIX_MM_SHARED_FIRST", false);
-    const char* at = std::getenv("STRIX_MM_ATTN");
+    const char* at = ::strix::levers::raw("STRIX_MM_ATTN");
     attn_fused = at == nullptr || std::string(at) != "off";  // ON by default (measurement: bitwise, ABA x3 never slower); =off
     const auto index_policy = route::resolve_index_projection(strix::envcfg::text("STRIX_MM_INDEX_PROJ"),
                                                              env_flag("STRIX_MM_INDEX_DECODE", true));
@@ -138,12 +139,12 @@ Engine::Impl::Impl(Options o, dist::Communicator& c) : opt(std::move(o)), comm(c
     xb_prep = env_flag("STRIX_MM_XB_PREP", false);        // OFF (decode: not part of the measured default set)
     xb_pub = env_flag("STRIX_MM_XB_PUBLISH", true);       // ON (exchange boundary 0f1d0818: exact, 1K 48.56 -> 44.40 ms/token with the set); =0 disables; needs XB_INPLACE
     xb_postilp = true;  // mode 2 (LDS-staged partials) ON by default (exchange boundary set); STRIX_MM_XB_POSTILP=0 disables
-    if (const char* pi = std::getenv("STRIX_MM_XB_POSTILP")) {  // value = mode
+    if (const char* pi = ::strix::levers::raw("STRIX_MM_XB_POSTILP")) {  // value = mode
         const unsigned m = static_cast<unsigned>(std::strtoul(pi, nullptr, 10));
         xb_postilp = m != 0;
         if (m == 1 || m == 2) xb_postilp_mode = m;
     }
-    if (const char* pm = std::getenv("STRIX_MM_XB_POSTILP_MODE")) xb_postilp_mode = std::strtoul(pm, nullptr, 10) == 1 ? 1U : 2U;
+    if (const char* pm = ::strix::levers::raw("STRIX_MM_XB_POSTILP_MODE")) xb_postilp_mode = std::strtoul(pm, nullptr, 10) == 1 ? 1U : 2U;
     if (xb_pub && !mmoe::producer_publish_supported()) {  // default ON falls back with other cores; explicit =1 fails
         if (!defaults::from_defaults("STRIX_MM_XB_PUBLISH"))
             throw std::invalid_argument("STRIX_MM_XB_PUBLISH=1 needs the v4 linear core and the decode MoE overlap form (STRIX_MMX_LINEAR_V=4, MOE defaults)");
@@ -151,11 +152,11 @@ Engine::Impl::Impl(Options o, dist::Communicator& c) : opt(std::move(o)), comm(c
         xb_pub = false;
     }
     split_policy = defaults::split_frame_policy();  // the one resolution shared with the CLI / serve entry points
-    if (const char* wm = std::getenv("STRIX_MM_XB_WARM")) xb_warm_mb = static_cast<unsigned>(std::strtoul(wm, nullptr, 10));
-    if (const char* wo = std::getenv("STRIX_MM_XB_WARM_O")) xb_warm_o_mb = static_cast<unsigned>(std::strtoul(wo, nullptr, 10));
-    const char* apf = std::getenv("STRIX_MM_ATTN_PREFILL");
+    if (const char* wm = ::strix::levers::raw("STRIX_MM_XB_WARM")) xb_warm_mb = static_cast<unsigned>(std::strtoul(wm, nullptr, 10));
+    if (const char* wo = ::strix::levers::raw("STRIX_MM_XB_WARM_O")) xb_warm_o_mb = static_cast<unsigned>(std::strtoul(wo, nullptr, 10));
+    const char* apf = ::strix::levers::raw("STRIX_MM_ATTN_PREFILL");
     attn_prefill_fused = apf == nullptr || std::string(apf) != "off";  // ON by default (measurement: bitwise, TTFT -5.5 %); =off
-    if (const char* rework = std::getenv("STRIX_MM_PF_MSA_REWORK")) {
+    if (const char* rework = ::strix::levers::raw("STRIX_MM_PF_MSA_REWORK")) {
         const std::string mode = rework;
         if (mode != "10" && (mode.size() != 1 || mode[0] < '0' || mode[0] > '9'))
             throw std::invalid_argument("STRIX_MM_PF_MSA_REWORK must be 0..10");
@@ -177,44 +178,44 @@ Engine::Impl::Impl(Options o, dist::Communicator& c) : opt(std::move(o)), comm(c
     }
     pf_dense_mlp = env_flag("STRIX_MM_PF_DENSE_MLP", true);
     pf_dense_tail_fixed = defaults::dense_tail_fixed(strix::envcfg::text);
-    if (const char* value = std::getenv("STRIX_MM_PF_IDX_CONC")) {
+    if (const char* value = ::strix::levers::raw("STRIX_MM_PF_IDX_CONC")) {
         const std::string mode(value);
         if (mode != "0" && mode != "1" && mode != "2")
             throw std::invalid_argument("STRIX_MM_PF_IDX_CONC must be 0, 1 or 2");
         pf_idx_conc = mode == "2" ? 2 : mode == "1" ? 1 : 0;
     }
-    if (const char* value = std::getenv("STRIX_MM_PF_KV_TILE"))
+    if (const char* value = ::strix::levers::raw("STRIX_MM_PF_KV_TILE"))
         pf_kv_tile = core::trellis_tile::parse(value, "STRIX_MM_PF_KV_TILE");
     if (pf_kv_tile != -1) (void)kv_tile_available();
     pf_idx_tile = env_flag("STRIX_MM_PF_IDX_TILE", false);
     pf_dense_qkv = env_flag("STRIX_MM_PF_DENSE_QKV", true);
     pf_dense_o = env_flag("STRIX_MM_PF_DENSE_O", true);
-    if (const char* sm = std::getenv("STRIX_MM_PF_MSA_SCRATCH_MB"); sm != nullptr && *sm != '\0') {
+    if (const char* sm = ::strix::levers::raw("STRIX_MM_PF_MSA_SCRATCH_MB"); sm != nullptr && *sm != '\0') {
         const unsigned long mb = std::strtoul(sm, nullptr, 10);
         if (mb < 64 || mb > 8192) throw std::invalid_argument("STRIX_MM_PF_MSA_SCRATCH_MB must be 64..8192");
         pf_msa_scratch_mb = static_cast<unsigned>(mb);
     }
-    if (const char* ir = std::getenv("STRIX_MM_PF_IDX_ROWS")) {
+    if (const char* ir = ::strix::levers::raw("STRIX_MM_PF_IDX_ROWS")) {
         const std::string value(ir);
         if (value != "16" && value != "32" && value != "64")
             throw std::invalid_argument("STRIX_MM_PF_IDX_ROWS must be 16, 32 or 64");
         pf_idx_rows = static_cast<unsigned>(std::strtoul(ir, nullptr, 10));
     }
-    const char* lin = std::getenv("STRIX_MM_LINEARS");
+    const char* lin = ::strix::levers::raw("STRIX_MM_LINEARS");
     linears_loaded = lin == nullptr || std::string(lin) != "off";  // default ON (measurement: bitwise, ABA x3 never slower); =off
     linears_opt = lin == nullptr || std::string(lin) == "opt" || std::string(lin) == "on";  // =load: loaded, switched off
-    const char* moe = std::getenv("STRIX_MM_MOE");
+    const char* moe = ::strix::levers::raw("STRIX_MM_MOE");
     moe_opt = moe == nullptr || std::string(moe) != "off";  // default ON (measurement: bitwise, decode -15.5 %, TTFT -10.5 %); =off
     if (!linears_opt || !moe_opt || strix::moe_core::route_tap_active())
         opt.step_rows = kMaxStepRows;
-    if (const char* async_mode = std::getenv("STRIX_MM_PF_ASYNC_START")) pf_async_start = std::string(async_mode) != "0";
-    if (const char* late_fence = std::getenv("STRIX_MM_PF_LATE_SRC_FENCE")) pf_late_src_fence = std::string(late_fence) != "0";
-    pf_async_min_rows = defaults::pf_async_min_rows(std::getenv("STRIX_MM_PF_ASYNC_MIN_ROWS"));
+    if (const char* async_mode = ::strix::levers::raw("STRIX_MM_PF_ASYNC_START")) pf_async_start = std::string(async_mode) != "0";
+    if (const char* late_fence = ::strix::levers::raw("STRIX_MM_PF_LATE_SRC_FENCE")) pf_late_src_fence = std::string(late_fence) != "0";
+    pf_async_min_rows = defaults::pf_async_min_rows(::strix::levers::raw("STRIX_MM_PF_ASYNC_MIN_ROWS"));
     if (pf_async_start) comm.enable_async_start();
     // STRIX_MM_PF_INTERLEAVE: unset / 1 / on = chunk interleave over the module when it is on, else over the
     // communicator (default; measurement: tokens + K/V/IK state + final rows identical, 8K TTFT 40.0 -> 35.4 s, 1K inert);
     // comm = the communicator even with the module loaded; 0 / off = chunk-serial.
-    if (const char* il = std::getenv("STRIX_MM_PF_INTERLEAVE"); il != nullptr && *il != '\0') {
+    if (const char* il = ::strix::levers::raw("STRIX_MM_PF_INTERLEAVE"); il != nullptr && *il != '\0') {
         const std::string mode(il);
         if (mode == "0" || mode == "off") pf_interleave = false;
         else if (mode != "1" && mode != "on" && mode != "comm") throw std::invalid_argument("STRIX_MM_PF_INTERLEAVE must be 0|off|1|on|comm");
@@ -222,7 +223,7 @@ Engine::Impl::Impl(Options o, dist::Communicator& c) : opt(std::move(o)), comm(c
     }
     pf_router_batch = env_flag("STRIX_MM_PF_ROUTER_BATCH", true);
     pf_slabs = strix::env_number<unsigned>("STRIX_MM_PFX_SLABS", 0U, 0U, strix::xport::kMaxRowSlabs);
-    if (const char* rr = std::getenv("STRIX_MM_PF_ROUTER_ROWS"); rr != nullptr && *rr != '\0') {
+    if (const char* rr = ::strix::levers::raw("STRIX_MM_PF_ROUTER_ROWS"); rr != nullptr && *rr != '\0') {
         const std::string mode(rr);
         if (mode != "4" && mode != "8" && mode != "32") throw std::invalid_argument("STRIX_MM_PF_ROUTER_ROWS must be 4, 8 or 32");
         pf_router_rows = mode == "4" ? 4U : mode == "8" ? 8U : 32U;
@@ -232,10 +233,10 @@ Engine::Impl::Impl(Options o, dist::Communicator& c) : opt(std::move(o)), comm(c
     // Default 4 (was 2): the FAST_I4 slots convert a layer once per group, so a 32K prompt pays 2 instead of
     // 4 conversion episodes per layer (group 4 vs 2: 32K TTFT -5.1 %, bitwise; 8 is not better than 4). The
     // width is clamped to the prompt's chunk count at run time; an explicit value is honoured as given.
-    pf_group_explicit = std::getenv("STRIX_MM_PF_GROUP") != nullptr && *std::getenv("STRIX_MM_PF_GROUP") != '\0';
-    pf_group = strix::pair::prefill_group::width_from_env(std::getenv("STRIX_MM_PF_GROUP"), "STRIX_MM_PF_GROUP");
-    pf_moe_group = strix::pair::prefill_group::moe_width_from_env(std::getenv("STRIX_MM_PF_MOE_GROUP"), "STRIX_MM_PF_MOE_GROUP");
-    const char* pid = std::getenv("STRIX_MM_PREFILL_IDENTITY");
+    pf_group_explicit = ::strix::levers::raw("STRIX_MM_PF_GROUP") != nullptr && *::strix::levers::raw("STRIX_MM_PF_GROUP") != '\0';
+    pf_group = strix::pair::prefill_group::width_from_env(::strix::levers::raw("STRIX_MM_PF_GROUP"), "STRIX_MM_PF_GROUP");
+    pf_moe_group = strix::pair::prefill_group::moe_width_from_env(::strix::levers::raw("STRIX_MM_PF_MOE_GROUP"), "STRIX_MM_PF_MOE_GROUP");
+    const char* pid = ::strix::levers::raw("STRIX_MM_PREFILL_IDENTITY");
     fp32_prefill = route::fp32_profile(pid);
     if (fp32_prefill && (!linears_loaded || !moe_opt)) throw std::invalid_argument("STRIX_MM_PREFILL_IDENTITY=fp32 needs STRIX_MM_LINEARS and STRIX_MM_MOE on");
     // FAST_I4 is opt-in and lossy: EXL3 stays resident, with per-layer conversion into two
@@ -274,16 +275,16 @@ Engine::Impl::Impl(Options o, dist::Communicator& c) : opt(std::move(o)), comm(c
     if (i4_shadow && !model_fast_i4)
         throw std::invalid_argument("STRIX_MMX_FAST_I4_SHADOW needs STRIX_MMX_MODEL_FORMAT=fast_i4");
     if (model_fast_i4) {
-        const char* base0 = std::getenv("STRIX_MM_BASELINE");
+        const char* base0 = ::strix::levers::raw("STRIX_MM_BASELINE");
         const char* why = nullptr;
         if (!moe_opt) why = "needs the MoE kernels (STRIX_MM_MOE=off refused)";
         else if (fp32_prefill) why = "is a FAST identity (STRIX_MM_PREFILL_IDENTITY=fp32 refused)";
         else if (base0 != nullptr && *base0 != '\0' && std::strcmp(base0, "0") != 0) why = "is a FAST identity (STRIX_MM_BASELINE refused)";
         else if (!mmoe::iu4_built()) why = "needs a build with the IU4 core (strix_tiled_core)";
         if (why != nullptr) throw std::invalid_argument(std::string("STRIX_MMX_MODEL_FORMAT=fast_i4 ") + why);
-        i4_scope = fast_i4::scope(std::getenv("STRIX_MMX_FAST_I4_SCOPE"));
+        i4_scope = fast_i4::scope(::strix::levers::raw("STRIX_MMX_FAST_I4_SCOPE"));
         {
-            const char* a8 = std::getenv("STRIX_MMX_FAST_I4_A8");
+            const char* a8 = ::strix::levers::raw("STRIX_MMX_FAST_I4_A8");
             const std::string_view s = a8 == nullptr ? "" : a8;
             if (s.empty() || s == "0") i4_a8 = 0U;
             else if (s == "gate_up") i4_a8 = 1U;
@@ -291,11 +292,11 @@ Engine::Impl::Impl(Options o, dist::Communicator& c) : opt(std::move(o)), comm(c
             else if (s == "all") i4_a8 = 3U;
             else throw std::invalid_argument("STRIX_MMX_FAST_I4_A8 must be 0, gate_up, down or all");
             if (i4_scope != fast_i4::Scope::all) i4_a8 &= 1U;
-            const char* al = std::getenv("STRIX_MMX_FAST_I4_A8_LAYERS");
+            const char* al = ::strix::levers::raw("STRIX_MMX_FAST_I4_A8_LAYERS");
             i4_a8_layers = strix::core::parse_layer_set(al == nullptr || al[0] == 0 ? "!" : al, kFirstMoe, kLayers,
                                                         "STRIX_MMX_FAST_I4_A8_LAYERS");
         }
-        i4_min_rows = fast_i4::min_rows(std::getenv("STRIX_MMX_FAST_I4_MIN_ROWS"));
+        i4_min_rows = fast_i4::min_rows(::strix::levers::raw("STRIX_MMX_FAST_I4_MIN_ROWS"));
         jit_prefetch = env_flag("STRIX_MMX_FAST_I4_PREFETCH", false);
         jit_stats = env_flag("STRIX_MMX_FAST_I4_STATS", false);
     }

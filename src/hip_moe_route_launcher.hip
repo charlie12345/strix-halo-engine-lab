@@ -4,6 +4,7 @@
 #include "strix/hip_ggml_weight_formats.hpp"
 #include "strix/cohort_step_plan.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/levers.hpp"
 #include "moe_core/route.hpp"
 #include "strix/hip_qwen_dpp_reduce.hpp"
 #include "strix/hip_mtp_native_validation.hpp"
@@ -1841,7 +1842,7 @@ void launch_router_rows_typed(const PreparedRouterRows& p, const HipMoeRouteLaun
         const bool aligned = config.hidden_size % kWaveRowsChunk == 0U;
         // STRIX_ROUTER_ROWS_CHUNK=64|128|256 (the hidden size must be a multiple): same chains; 128 measured best.
         static const std::uint32_t chunk = [] {
-            const char* v = std::getenv("STRIX_ROUTER_ROWS_CHUNK");
+            const char* v = ::strix::levers::raw("STRIX_ROUTER_ROWS_CHUNK");
             const auto n = v ? static_cast<std::uint32_t>(std::atoi(v)) : 128U;
             return n == 64U || n == 256U ? n : 128U;
         }();
@@ -1872,7 +1873,7 @@ void launch_router_rows_typed(const PreparedRouterRows& p, const HipMoeRouteLaun
                 constexpr std::uint32_t experts = 16U, loaders = 8U;
                 // STRIX_ROUTER_STAGE_ACT=1: one-row launches; =2: also the 2- and 4-row window launches (in-situ test).
                 // Default (unset) = 2 (measured in the engine: R1 38.9 -> 30.0 us, R2 35.9 -> 32.6, R4 36.5 -> 35.8; R8 stays unstaged); =0 off.
-                static const unsigned stage_mode = [] { const char* v = std::getenv("STRIX_ROUTER_STAGE_ACT"); return !v || !*v ? 2U :
+                static const unsigned stage_mode = [] { const char* v = ::strix::levers::raw("STRIX_ROUTER_STAGE_ACT"); return !v || !*v ? 2U :
                     v[0] == '1' || v[0] == '2' ? static_cast<unsigned>(v[0] - '0') : 0U; }();
                 const bool stage_act = stage_mode == 1U ? R == 1U : stage_mode == 2U && R <= 4U;
                 static const bool chunk256 = strix::envcfg::flag("STRIX_ROUTER_CHUNK256", false);
@@ -2074,9 +2075,9 @@ void route_prefill(std::span<const ExecutionDispatchContext> rows, const HipMoeR
     // (1: the window kernel per tile). STRIX_ROUTER_PREFILL_CHUNK=32|64: coefficients in flight.
     // Measured at T = 256: 359 us per call (one tile per lane, 128 in flight), 323 us (2 tiles, 64);
     // 4 or 8 tiles and an LDS-staged 32 x 32 block were slower (latency, not bandwidth, bound).
-    static const unsigned tiles_per_lane = [] { const char* v = std::getenv("STRIX_ROUTER_PREFILL_TILES");
+    static const unsigned tiles_per_lane = [] { const char* v = ::strix::levers::raw("STRIX_ROUTER_PREFILL_TILES");
         const unsigned n = v ? static_cast<unsigned>(std::atoi(v)) : 2U; return n == 1U || n == 4U || n == 8U ? n : 2U; }();
-    static const unsigned chunk = [] { const char* v = std::getenv("STRIX_ROUTER_PREFILL_CHUNK");
+    static const unsigned chunk = [] { const char* v = ::strix::levers::raw("STRIX_ROUTER_PREFILL_CHUNK");
         const unsigned n = v ? static_cast<unsigned>(std::atoi(v)) : 64U; return n == 32U ? 32U : 64U; }();
     const bool hidden_aligned = config.hidden_size % 64U == 0U;
     const auto tiled = [&]<typename Activation, unsigned T, unsigned C>() {
@@ -2100,7 +2101,7 @@ void route_prefill(std::span<const ExecutionDispatchContext> rows, const HipMoeR
         // 64 below (as many workgroups as logits_kernel<2>); 0 runs logits_kernel<2>.
         // STRIX_PREFILL_ROUTER_CHECK=1 (diagnostic, synchronizes): also runs logits_kernel<2> on the same rows and prints the
         // number of logits whose bits differ.
-        static const unsigned router_tune = [] { const char* v = std::getenv("STRIX_PREFILL_ROUTER_TUNE"); return v ? static_cast<unsigned>(std::atoi(v)) : 2U; }();
+        static const unsigned router_tune = [] { const char* v = ::strix::levers::raw("STRIX_PREFILL_ROUTER_TUNE"); return v ? static_cast<unsigned>(std::atoi(v)) : 2U; }();
         static const bool router_check = strix::envcfg::flag("STRIX_PREFILL_ROUTER_CHECK", false);
         const std::uint32_t total = tiles * 8U, experts = config.expert_count;
         const dim3 grid((total + router_fast::kM - 1U) / router_fast::kM, experts / router_fast::kN);

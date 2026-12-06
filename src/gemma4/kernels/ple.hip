@@ -1,4 +1,5 @@
 #include "internal.hpp"
+#include "strix/levers.hpp"
 #include "a8_device.hpp"
 #include "chunk.hpp"
 #include "core/head_argmax_ordered_hip.hpp"
@@ -10,35 +11,35 @@ namespace strix::gemma4::gpu {
 namespace {
 bool stage_norm(unsigned width) {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_NORM_STAGE");
+        const auto* p = ::strix::levers::raw("STRIX_G4_NORM_STAGE");
         return !p || std::string_view(p) != "0";
     }();
     return enabled && width <= 4096U;
 }
 bool register_heads() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_HEAD_REGISTERS");
+        const auto* p = ::strix::levers::raw("STRIX_G4_HEAD_REGISTERS");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;
 }
 bool prefetch_norm() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_NORM_PREFETCH");
+        const auto* p = ::strix::levers::raw("STRIX_G4_NORM_PREFETCH");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;
 }
 bool parallel_search() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_NORM_SEARCH");
+        const auto* p = ::strix::levers::raw("STRIX_G4_NORM_SEARCH");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;
 }
 bool bounded_search() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_NORM_BOUNDS");
+        const auto* p = ::strix::levers::raw("STRIX_G4_NORM_BOUNDS");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;
@@ -46,14 +47,14 @@ bool bounded_search() {
 // Default on: seeded exact rsqrt in the fast epilogue and attention kernels.
 bool seeded_rsqrt() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_SEEDED_RSQRT");
+        const auto* p = ::strix::levers::raw("STRIX_G4_SEEDED_RSQRT");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;
 }
 bool interval_search() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_NORM_INTERVALS");
+        const auto* p = ::strix::levers::raw("STRIX_G4_NORM_INTERVALS");
         return p && std::string_view(p) == "1";
     }();
     return enabled;
@@ -571,7 +572,7 @@ __global__ void finite_kernel(const float* x, std::size_t n, unsigned* failure) 
 }
 bool fast_epilogue() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_FAST_EPILOGUE");
+        const auto* p = ::strix::levers::raw("STRIX_G4_FAST_EPILOGUE");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;
@@ -677,11 +678,11 @@ bool norm(const float* x, LinearView w, float* out, unsigned vectors, unsigned w
     if (!vectors || !width || (w.data && (w.outputs != 1 || w.inputs != width)))
         throw std::runtime_error("device norm geometry");
     static const bool grouped = [] {
-        const auto* p = std::getenv("STRIX_G4_NORM_GROUP");
+        const auto* p = ::strix::levers::raw("STRIX_G4_NORM_GROUP");
         return !p || std::string_view(p) != "0";
     }();
     static const bool parallel = [] {
-        const auto* p = std::getenv("STRIX_G4_NORM_SEARCH");
+        const auto* p = ::strix::levers::raw("STRIX_G4_NORM_SEARCH");
         return !p || std::string_view(p) != "0";
     }();
     // Quantized output only from the staged parallel schedule; otherwise the plain norm runs and the caller
@@ -737,12 +738,12 @@ bool norm_residual(const float* branch, LinearView w, float* residual, unsigned 
         (next && (!next_weight.data || next_weight.outputs != 1 || next_weight.inputs != width)))
         throw std::runtime_error("device norm residual geometry");
     static const bool parallel = [] {
-        const auto* p = std::getenv("STRIX_G4_NORM_SEARCH");
+        const auto* p = ::strix::levers::raw("STRIX_G4_NORM_SEARCH");
         return !p || std::string_view(p) != "0";
     }();
     static const bool early = [] {
         // Opt-in: measured neutral to slightly slower at C1.
-        const auto* p = std::getenv("STRIX_G4_EPILOGUE_EARLY_LOADS");
+        const auto* p = ::strix::levers::raw("STRIX_G4_EPILOGUE_EARLY_LOADS");
         return p && std::string_view(p) == "1";
     }();
     if (!early && stage_norm(width) && parallel && fast_epilogue() &&
@@ -788,7 +789,7 @@ bool norm_residual_rows(const float* branch, LinearView w, float* residual, unsi
         throw std::runtime_error("device norm residual rows geometry");
     // The schedule norm() selects for these widths: grouped, staged and parallel.
     static const bool grouped = [] {
-        const auto* p = std::getenv("STRIX_G4_NORM_GROUP");
+        const auto* p = ::strix::levers::raw("STRIX_G4_NORM_GROUP");
         return !p || std::string_view(p) != "0";
     }();
     if (!grouped || !parallel_search() || !stage_norm(width))
@@ -809,20 +810,20 @@ bool ffn_ple_gate(const float* branch, LinearView w, float* residual, LinearView
                   unsigned* ticket, Queue q) {
     valid_rows(rows);
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_FFN_PLE_GATE");
-        const auto* fast = std::getenv("STRIX_G4_FAST_EPILOGUE");
-        const auto* early = std::getenv("STRIX_G4_EPILOGUE_EARLY_LOADS");
-        const auto* header = std::getenv("STRIX_G4_PACKED_HEADER");
-        const auto* chunks = std::getenv("STRIX_G4_CHUNK_DECODE");
+        const auto* p = ::strix::levers::raw("STRIX_G4_FFN_PLE_GATE");
+        const auto* fast = ::strix::levers::raw("STRIX_G4_FAST_EPILOGUE");
+        const auto* early = ::strix::levers::raw("STRIX_G4_EPILOGUE_EARLY_LOADS");
+        const auto* header = ::strix::levers::raw("STRIX_G4_PACKED_HEADER");
+        const auto* chunks = ::strix::levers::raw("STRIX_G4_CHUNK_DECODE");
         const auto off = [](const char* v) { return v && std::string_view(v) == "0"; };
         return !off(p) && !off(fast) && !off(header) && !off(chunks) && !(early && std::string_view(early) == "1");
     }();
     static const bool hardware_half = [] {
-        const auto* p = std::getenv("STRIX_G4_HARDWARE_HALF");
+        const auto* p = ::strix::levers::raw("STRIX_G4_HARDWARE_HALF");
         return !p || std::string_view(p) != "0";
     }();
     static const bool parallel = [] {
-        const auto* p = std::getenv("STRIX_G4_NORM_SEARCH");
+        const auto* p = ::strix::levers::raw("STRIX_G4_NORM_SEARCH");
         return !p || std::string_view(p) != "0";
     }();
     const auto format = norm_weights(w);
@@ -899,7 +900,7 @@ void argmax(const float* x, unsigned rows, unsigned vocabulary, Candidate* scrat
     if (!vocabulary)
         throw std::runtime_error("empty device vocabulary");
     static const bool parallel = [] {
-        const auto* p = std::getenv("STRIX_G4_FAST_ARGMAX");
+        const auto* p = ::strix::levers::raw("STRIX_G4_FAST_ARGMAX");
         return !p || std::string_view(p) != "0";
     }();
     if (parallel) {

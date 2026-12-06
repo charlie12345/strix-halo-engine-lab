@@ -4,6 +4,7 @@
 #include "core/gemv_tree.hpp"
 #include "strix/cohort_step_plan.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/levers.hpp"
 #include "strix/shared_expert_fused_policy.hpp"
 #include "core/row_layout.hpp"
 #include "core/ordered_reduce.hpp"
@@ -2121,7 +2122,7 @@ bool known_shared_prefill_enqueue(std::span<const ExecutionDispatchContext> rows
     };
     // STRIX_PREFILL_DENSE_A8_ROWS=64 keeps the dense A8 projections at 64 rows per launch.
     static const std::uint32_t dense_env = [] {
-        const char* v = std::getenv("STRIX_PREFILL_DENSE_A8_ROWS");
+        const char* v = ::strix::levers::raw("STRIX_PREFILL_DENSE_A8_ROWS");
         const int n = v ? std::atoi(v) : 256;
         return n == 64 || n == 128 ? static_cast<std::uint32_t>(n) : 256U;
     }();

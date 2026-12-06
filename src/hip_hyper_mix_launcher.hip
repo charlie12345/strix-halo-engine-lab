@@ -16,6 +16,7 @@
 #include "strix/cohort_step_plan.hpp"
 #include "strix/hip_mtp_prime_rows.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/levers.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include <iostream>
 #include "strix/hip_qwen_dpp_reduce.hpp"
@@ -4667,7 +4668,7 @@ bool persistent_kernel_resident() {
             attributes.localSizeBytes == 0U && 2U * attributes.sharedSizeBytes <= 128U * 1024U;
         const bool fits = static_cast<long>(per_cu) * properties.multiProcessorCount >= static_cast<long>(kPersistBlocks) ||
             (wgp_pair && 2L * properties.multiProcessorCount >= static_cast<long>(kPersistBlocks));
-        if (std::getenv("STRIX_HC_PERSISTENT_VERBOSE"))
+        if (::strix::levers::raw("STRIX_HC_PERSISTENT_VERBOSE"))
             std::fprintf(stderr, "persistent HC rows=%u inject=%d: %d blocks/CU x %d CUs, %d VGPRs, %zu B LDS, %zu B scratch -> %s\n",
                 Count, Inject ? 1 : 0, per_cu, properties.multiProcessorCount, attributes.numRegs, attributes.sharedSizeBytes,
                 attributes.localSizeBytes, fits ? "persistent" : "three-kernel form");
@@ -4680,7 +4681,7 @@ bool persistent_hyper_resident() {
     return persistent_kernel_resident<rows_persistent_hyper_mix_kernel<Storage, Count, Inject>, Count, Inject>();
 }
 void register_persistent_trace_report() {
-    if (std::getenv("STRIX_HC_PERSISTENT_TRACE")) {
+    if (::strix::levers::raw("STRIX_HC_PERSISTENT_TRACE")) {
         static const bool registered = [] {
             std::atexit([] {
                 const auto* trace = persistent_hyper_last_trace.load();
@@ -4704,7 +4705,7 @@ void register_persistent_trace_report() {
 constexpr std::array<std::string_view, 13> kStaticVariants{"1", "2", "4", "2e", "4e", "4u", "4eu", "1c", "2c", "2ec", "1cw", "2ecw", "1w"};
 unsigned persistent_static_variant() {
     static const unsigned variant = [] {
-        const char* v = std::getenv("STRIX_HC_PERSISTENT_B");
+        const char* v = ::strix::levers::raw("STRIX_HC_PERSISTENT_B");
         if (!v || !*v || std::string_view(v) == "0") return 0U;
         for (unsigned i = 0; i < kStaticVariants.size(); ++i) if (kStaticVariants[i] == v) return i + 1U;
         std::fprintf(stderr, "STRIX_HC_PERSISTENT_B=%s is not a variant: work-queue form\n", v);
@@ -4725,7 +4726,7 @@ bool launch_static_hyper_rows(const PreparedHyperMix& p, const HyperRows& rows, 
         stream, rows, reinterpret_cast<const void*>(p.norm_runtime->address), p.norm_manifest->ggml_type, config.rms_epsilon,
         config.hidden_size, reinterpret_cast<const unsigned char*>(p.down_runtime->address), inject,
         reinterpret_cast<const unsigned char*>(p.up_runtime->address), barrier.counter, barrier.issued, injected,
-        std::getenv("STRIX_HC_PERSISTENT_TRACE") ? barrier.trace : nullptr);
+        ::strix::levers::raw("STRIX_HC_PERSISTENT_TRACE") ? barrier.trace : nullptr);
     persistent_hyper_last_trace.store(barrier.trace);
     register_persistent_trace_report();
     check_hip(hipGetLastError(), "known-window static persistent HC rows launch");
@@ -4760,7 +4761,7 @@ bool launch_persistent_hyper_rows(const PreparedHyperMix& p, const HyperRows& ro
         stream, rows, reinterpret_cast<const void*>(p.norm_runtime->address), p.norm_manifest->ggml_type, config.rms_epsilon,
         config.hidden_size, reinterpret_cast<const unsigned char*>(p.down_runtime->address), inject,
         reinterpret_cast<const unsigned char*>(p.up_runtime->address), barrier.counter, barrier.issued, barrier.counter + 16, barrier.queued, injected,
-        std::getenv("STRIX_HC_PERSISTENT_TRACE") ? barrier.trace : nullptr, persistent_up_late());
+        ::strix::levers::raw("STRIX_HC_PERSISTENT_TRACE") ? barrier.trace : nullptr, persistent_up_late());
     persistent_hyper_last_trace.store(barrier.trace);
     register_persistent_trace_report();
     check_hip(hipGetLastError(), "known-window persistent HC rows launch");
@@ -4814,9 +4815,9 @@ bool launch_persistent_hyper_draft(const std::uint16_t* input, const float* norm
 // persistent split-K phase costs more than the two dispatches it removes (kernel trace, 2026-10-21).
 bool persistent_hyper_rows_size(std::uint32_t count) {
     static const unsigned mask = [] {
-        const char* v = std::getenv("STRIX_HC_PERSISTENT_ROWS");
+        const char* v = ::strix::levers::raw("STRIX_HC_PERSISTENT_ROWS");
         if (!v || !*v) {
-            const char* p = std::getenv("STRIX_HC_PERSISTENT");
+            const char* p = ::strix::levers::raw("STRIX_HC_PERSISTENT");
             return p && *p ? ~0U : (1U << 2U) | (1U << 4U);
         }
         unsigned m = 0;
@@ -4832,13 +4833,13 @@ bool persistent_hyper_rows_size(std::uint32_t count) {
     return count < 32U && ((mask >> count) & 1U) != 0U;
 }
 bool persistent_decline(const char* why) {
-    if (std::getenv("STRIX_HC_PERSISTENT_VERBOSE")) std::fprintf(stderr, "persistent HC inject fold declined: %s\n", why);
+    if (::strix::levers::raw("STRIX_HC_PERSISTENT_VERBOSE")) std::fprintf(stderr, "persistent HC inject fold declined: %s\n", why);
     return false;
 }
 bool persistent_hyper_rows_eligible(const PreparedHyperRows& prepared, const HipHyperMixLauncherConfig& config) {
     const auto& p = prepared.first;
     const auto count = prepared.count;
-    return persistent_hyper_rows_enabled() && !std::getenv("STRIX_HC_ROWS_FUSED_NORM") && config.splitk_projection &&
+    return persistent_hyper_rows_enabled() && !::strix::levers::raw("STRIX_HC_ROWS_FUSED_NORM") && config.splitk_projection &&
         config.lane_chain_output && config.hidden_size == kPersistHidden && config.hc_count == kPersistStreams &&
         config.lowrank == kPersistRank && p.down_manifest->ggml_type == 8U && p.up_manifest->ggml_type == 8U &&
         (!p.inject_runtime || p.inject_manifest->ggml_type == 0U) && (count == 2U || count == 4U || count == 8U) &&
@@ -4875,7 +4876,7 @@ void launch_hyper_rows(const PreparedHyperRows& prepared, const Rows& rows, cons
     const auto* inject = p.inject_runtime ? reinterpret_cast<const void*>(p.inject_runtime->address) : nullptr;
     const auto invoke = [&]<typename Storage>() {
         // STRIX_HC_ROWS_FUSED_NORM=1: the split-K projection also builds the normalisation.
-        static const bool fused_norm = std::getenv("STRIX_HC_ROWS_FUSED_NORM") != nullptr;
+        static const bool fused_norm = ::strix::levers::raw("STRIX_HC_ROWS_FUSED_NORM") != nullptr;
         const bool fused = !normalized_ready && fused_norm && config.splitk_projection && config.hc_count <= 8U &&
             config.hidden_size % 4U == 0U && count * config.hc_count <= 64U;
         if (!fused && !normalized_ready) {
@@ -4886,7 +4887,7 @@ void launch_hyper_rows(const PreparedHyperRows& prepared, const Rows& rows, cons
         }
         if (fused) {
             static const unsigned fused_per_block = [] {
-                const char* v = std::getenv("STRIX_HC_ROWS_SPLITK_OUTPUTS");
+                const char* v = ::strix::levers::raw("STRIX_HC_ROWS_SPLITK_OUTPUTS");
                 const unsigned n = v ? static_cast<unsigned>(std::atoi(v)) : 2U;
                 return n == 4U ? 4U : 2U;
             }();
@@ -4903,7 +4904,7 @@ void launch_hyper_rows(const PreparedHyperRows& prepared, const Rows& rows, cons
             // Outputs per block only regroups independent output chains (bit-identical);
             // STRIX_HC_ROWS_SPLITK_OUTPUTS=1|2|4|8 trades blocks in flight against input re-reads (2 measured best).
             static const unsigned per_block = [] {
-                const char* v = std::getenv("STRIX_HC_ROWS_SPLITK_OUTPUTS");
+                const char* v = ::strix::levers::raw("STRIX_HC_ROWS_SPLITK_OUTPUTS");
                 const unsigned n = v ? static_cast<unsigned>(std::atoi(v)) : 2U;
                 return n == 1U || n == 4U || n == 8U ? n : 2U;
             }();
@@ -5142,7 +5143,7 @@ float* folded_hc_workspace(hipStream_t stream, std::uint64_t bytes) {
     return static_cast<float*>(b.memory);
 }
 bool folded_decline(const char* why) {
-    if (std::getenv("STRIX_WINDOW_FOLD_VERBOSE")) std::fprintf(stderr, "window HC fold declined: %s\n", why);
+    if (::strix::levers::raw("STRIX_WINDOW_FOLD_VERBOSE")) std::fprintf(stderr, "window HC fold declined: %s\n", why);
     return false;
 }
 } // namespace
@@ -5190,7 +5191,7 @@ bool hyper_mix_known_window_rows_launch_folded(const ElementwiseRowsViews* combi
                 // With the combine, a row's shared and routed inputs are read (by stream 0) before the block
                 // barrier that precedes every stream store of that row.
                 if (overlap(streams, x) && !(combine && o == t && k < 2U)) {
-                    if (std::getenv("STRIX_WINDOW_FOLD_VERBOSE"))
+                    if (::strix::levers::raw("STRIX_WINDOW_FOLD_VERBOSE"))
                         std::fprintf(stderr, "window HC fold: streams of row %u [%#lx, %#lx) overlap input %zu of row %u [%#lx, %#lx)\n",
                             t, static_cast<unsigned long>(streams.low), static_cast<unsigned long>(streams.high), k, o,
                             static_cast<unsigned long>(x.low), static_cast<unsigned long>(x.high));
@@ -5304,7 +5305,7 @@ PreparedHyperRows prepare_hyper_prefill_rows(std::span<const ExecutionDispatchCo
 bool wide_hyper_rows(const PreparedHyperRows& prepared, const HipHyperMixLauncherConfig& config, std::uint32_t tiles,
     HyperWideRows& wide) {
     static const bool enabled = strix::envcfg::flag("STRIX_HC_WIDE", true);
-    static const bool fused_norm = std::getenv("STRIX_HC_ROWS_FUSED_NORM") != nullptr;
+    static const bool fused_norm = ::strix::levers::raw("STRIX_HC_ROWS_FUSED_NORM") != nullptr;
     if (!enabled || fused_norm || !config.splitk_projection || !config.lane_chain_output ||
         config.hidden_size * config.hc_count != kHcWidth || config.lowrank != kHcRank ||
         config.hc_count != kWideStreams || config.hidden_size % (32U * kWideOutputWaves) ||
@@ -5438,8 +5439,8 @@ void launch_wide_hyper_kernels_impl(const HyperWideRows& wide_in, const void* do
     }
     if (wide.inverse && !wide.low_t) throw std::invalid_argument("HC norm-free rows require the lane-chain output");
     // STRIX_HC_WIDE2_OUTPUT_ROWS / _ORDER of the lane-chain output below (read here: the low layout depends on its route).
-    static const unsigned output_rows16 = [] { const char* v = std::getenv("STRIX_HC_WIDE2_OUTPUT_ROWS"); return v && std::atoi(v) == 16; }();
-    static const bool output_rows_first = [] { const char* v = std::getenv("STRIX_HC_WIDE2_OUTPUT_ORDER"); return !v || v[0] != 'f'; }();
+    static const unsigned output_rows16 = [] { const char* v = ::strix::levers::raw("STRIX_HC_WIDE2_OUTPUT_ROWS"); return v && std::atoi(v) == 16; }();
+    static const bool output_rows_first = [] { const char* v = ::strix::levers::raw("STRIX_HC_WIDE2_OUTPUT_ORDER"); return !v || v[0] != 'f'; }();
     const unsigned output3_band_used = qpf2k_output3_form == 0U || qpf2k_output3_form == 7U ?
         (output3_band == UINT32_MAX ? qpf2k_hc_output3_band() : output3_band) : 0U;
     // STRIX_QPF2K_HC_LOWBAND (test seam: low_band): only on the engine's qpf2k projection -> output v3 band 16 route.
@@ -5465,11 +5466,11 @@ void launch_wide_hyper_kernels_impl(const HyperWideRows& wide_in, const void* do
             std::fprintf(stderr, "qpf2k HC lowband mode %u active (rows %u, low pitch %u)\n", low_mode, wide.count, wide.low_t_pitch);
     }
     static const unsigned projection_rows = [] {
-        const char* v = std::getenv("STRIX_HC_WIDE_PROJECTION_ROWS"); return v ? static_cast<unsigned>(std::atoi(v)) : 0U; }();
+        const char* v = ::strix::levers::raw("STRIX_HC_WIDE_PROJECTION_ROWS"); return v ? static_cast<unsigned>(std::atoi(v)) : 0U; }();
     static const unsigned projection_waves = [] {
-        const char* v = std::getenv("STRIX_HC_WIDE_PROJECTION_WAVES"); return v ? static_cast<unsigned>(std::atoi(v)) : 0U; }();
+        const char* v = ::strix::levers::raw("STRIX_HC_WIDE_PROJECTION_WAVES"); return v ? static_cast<unsigned>(std::atoi(v)) : 0U; }();
     static const unsigned output_rows = [] {
-        const char* v = std::getenv("STRIX_HC_WIDE_OUTPUT_ROWS"); return v ? static_cast<unsigned>(std::atoi(v)) : 0U; }();
+        const char* v = ::strix::levers::raw("STRIX_HC_WIDE_OUTPUT_ROWS"); return v ? static_cast<unsigned>(std::atoi(v)) : 0U; }();
     const bool large = wide.count >= 128U;
     // Kernels 2 (fast-prefill-f16wmma-v1): FP16 WMMA projection and output over per-call FP16 weight packs;
     // output kernel 2 reads the FP16 low values projection kernel 2 writes; output kernel 1 (the FP32 lane-chain
@@ -5614,7 +5615,7 @@ void launch_wide_hyper_kernels_impl(const HyperWideRows& wide_in, const void* do
     } else if (projection_kernel == 1U) {
         // STRIX_HC_WIDE2_WAVES (8 default, 4): waves per block. STRIX_HC_WIDE2_VOPD=0: the C++ FMA loop
         // instead of the hand-paired VOPD chunk.
-        static const unsigned waves = [] { const char* v = std::getenv("STRIX_HC_WIDE2_WAVES"); return v && std::atoi(v) == 4 ? 4U : 8U; }();
+        static const unsigned waves = [] { const char* v = ::strix::levers::raw("STRIX_HC_WIDE2_WAVES"); return v && std::atoi(v) == 4 ? 4U : 8U; }();
         static const bool vopd = strix::envcfg::flag("STRIX_HC_WIDE2_VOPD", true);
         auto* scratch = wide2_pack_scratch();
         const auto* pack_codes = reinterpret_cast<const uint4*>(scratch);
@@ -5622,7 +5623,7 @@ void launch_wide_hyper_kernels_impl(const HyperWideRows& wide_in, const void* do
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, wide2_pack_down_kernel, dim3(kWide2Chunks * kWide2Groups), dim3(32U), 0, stream,
             static_cast<const unsigned char*>(down), reinterpret_cast<uint4*>(scratch), reinterpret_cast<float*>(scratch + kWide2PackCodeBytes));
         // STRIX_HC_WIDE2_PROJECTION_ORDER=rows: row blocks fastest in the grid (output blocks fastest by default).
-        static const bool rows_first = [] { const char* v = std::getenv("STRIX_HC_WIDE2_PROJECTION_ORDER"); return v && v[0] == 'r'; }();
+        static const bool rows_first = [] { const char* v = ::strix::levers::raw("STRIX_HC_WIDE2_PROJECTION_ORDER"); return v && v[0] == 'r'; }();
         const auto run = [&]<unsigned Waves, bool Vopd>() {
             constexpr unsigned per_block = Waves * kWide2Outputs;
             const unsigned low_blocks = (config.lowrank + per_block - 1U) / per_block;
@@ -5817,17 +5818,17 @@ void launch_wide_hyper_kernels(const HyperWideRows& wide, const void* down, cons
 }
 // STRIX_HC_WIDE_PROJECTION_KERNEL / STRIX_HC_WIDE_OUTPUT_KERNEL (default 1 each): the kernels above.
 unsigned wide_projection_kernel() {
-    static const unsigned k = [] { const char* v = std::getenv("STRIX_HC_WIDE_PROJECTION_KERNEL"); return v ? static_cast<unsigned>(std::atoi(v)) : 1U; }();
+    static const unsigned k = [] { const char* v = ::strix::levers::raw("STRIX_HC_WIDE_PROJECTION_KERNEL"); return v ? static_cast<unsigned>(std::atoi(v)) : 1U; }();
     return k;
 }
 // Fast prefill profile HC output: 1 (default, the FP32 lane-chain output on the WMMA projection's FP32 low
 // values) or STRIX_HCW_OUTPUT=2 (the FP16 WMMA output).
 unsigned fast_output_kernel() {
-    static const unsigned k = [] { const char* v = std::getenv("STRIX_HCW_OUTPUT"); return v && std::atoi(v) == 2 ? 2U : 1U; }();
+    static const unsigned k = [] { const char* v = ::strix::levers::raw("STRIX_HCW_OUTPUT"); return v && std::atoi(v) == 2 ? 2U : 1U; }();
     return strix::governed_hc_output_kernel(k, strix::prefill_options_active());
 }
 unsigned wide_output_kernel() {
-    static const unsigned k = [] { const char* v = std::getenv("STRIX_HC_WIDE_OUTPUT_KERNEL"); return v ? static_cast<unsigned>(std::atoi(v)) : 1U; }();
+    static const unsigned k = [] { const char* v = ::strix::levers::raw("STRIX_HC_WIDE_OUTPUT_KERNEL"); return v ? static_cast<unsigned>(std::atoi(v)) : 1U; }();
     return k;
 }
 
@@ -5846,9 +5847,9 @@ bool qpf2k_hc_recompute_view(const PreparedHyperRows& prepared, HyperWideRows& w
     };
     if (!qpf2k_hc_recompute_norm(qpf2k_hc_out16())) return declined("output form is not the WMMA out16");
     const auto& p = prepared.first;
-    const auto on = [](const char* name) { const char* v = std::getenv(name); return v && v[0] != '0'; };
-    const char* output_rows = std::getenv("STRIX_HC_WIDE2_OUTPUT_ROWS");
-    const char* output_order = std::getenv("STRIX_HC_WIDE2_OUTPUT_ORDER");
+    const auto on = [](const char* name) { const char* v = ::strix::levers::raw(name); return v && v[0] != '0'; };
+    const char* output_rows = ::strix::levers::raw("STRIX_HC_WIDE2_OUTPUT_ROWS");
+    const char* output_order = ::strix::levers::raw("STRIX_HC_WIDE2_OUTPUT_ORDER");
     if (!config.fast_prefill_wmma || config.activation != HipActivationStorage::bf16 ||
         config.hidden_size != kHcHidden || config.hc_count != kHcStreams || config.lowrank != kHcRank ||
         wide.count > kHcwLowRows || p.norm_manifest->ggml_type != 0U || fast_output_kernel() != 1U ||
@@ -5873,7 +5874,7 @@ bool qpf2k_hc_recompute_view(const PreparedHyperRows& prepared, HyperWideRows& w
     wide.recompute_stride = stride;
     wide.recompute_inverse = hcw_inverse_scratch(wide.count);
     wide.recompute_norm = reinterpret_cast<const float*>(p.norm_runtime->address);
-    if (std::getenv("STRIX_QPF2K_HC_VERBOSE")) {
+    if (::strix::levers::raw("STRIX_QPF2K_HC_VERBOSE")) {
         static std::atomic<unsigned> shown{0U};
         if (shown.fetch_add(1U) < 3U)
             std::fprintf(stderr, "qpf2k HC recompute view rows %u stream %p stride %llu normalized %p stride %llu inverse %p norm %p\n",
@@ -5916,7 +5917,7 @@ void launch_wide_hyper_rows(const PreparedHyperRows& prepared, const HyperTileRo
     // Fast prefill profile, STRIX_HCW_NORM16: 1 = the norm also writes the FP16 rows the WMMA projection reads (FP32 rows
     // kept for the output's mix); 2 = the norm writes only the FP16 rows and the lane-chain output's mix reads them too.
     // Mode 1 measured no net gain in the engine (16K, T=8192 trace: projection -2 %, norm +25 %).
-    static const unsigned norm16_env = [] { const char* v = std::getenv("STRIX_HCW_NORM16"); return v ? static_cast<unsigned>(std::atoi(v)) : 0U; }();
+    static const unsigned norm16_env = [] { const char* v = ::strix::levers::raw("STRIX_HCW_NORM16"); return v ? static_cast<unsigned>(std::atoi(v)) : 0U; }();
     HyperWideRows rows = wide;
     if (norm && !norm_launched && allow_normfree) (void)qpf2k_hc_recompute_view(prepared, rows, config);
     const bool norm16 = norm && config.fast_prefill_wmma && (norm16_env == 1U || norm16_env == 2U) && wide.count <= kHcwLowRows;
@@ -6005,7 +6006,7 @@ void hyper_mix_known_prefill_rows_launch(std::span<const ExecutionDispatchContex
     static_cast<HyperRows&>(tile_rows) = prepared.rows;
     // STRIX_HC_TILES_PER_BLOCK: 8-row tiles one lane-chain block runs on its staged weights.
     static const std::uint32_t per_block = [] {
-        const char* v = std::getenv("STRIX_HC_TILES_PER_BLOCK");
+        const char* v = ::strix::levers::raw("STRIX_HC_TILES_PER_BLOCK");
         const int n = v ? std::atoi(v) : 4;
         return n == 1 || n == 2 || n == 4 || n == 8 ? static_cast<std::uint32_t>(n) : 4U;
     }();
@@ -6070,7 +6071,7 @@ float* qpf2k_hc_workspace(hipStream_t stream, std::uint64_t bytes) {
     return static_cast<float*>(b.memory);
 }
 bool qpf2k_decline(const char* why) {
-    if (std::getenv("STRIX_QPF2K_HC_VERBOSE")) std::fprintf(stderr, "qpf2k HC fold declined: %s\n", why);
+    if (::strix::levers::raw("STRIX_QPF2K_HC_VERBOSE")) std::fprintf(stderr, "qpf2k HC fold declined: %s\n", why);
     return false;
 }
 // Check mode: device copy of `rows` rows of `bytes` bytes one `stride` apart (inputs the reference launches overwrite).
@@ -6108,8 +6109,8 @@ bool hyper_mix_known_prefill_rows_launch_folded(std::span<const ExecutionDispatc
         return qpf2k_decline("configuration");
     // The fold replaces the plain FP32 norm only (no other norm form or self-check of the separate launches).
     static const bool other_forms = [] {
-        const auto on = [](const char* n) { const char* v = std::getenv(n); return v && v[0] == '1'; };
-        const char* n16 = std::getenv("STRIX_HCW_NORM16");
+        const auto on = [](const char* n) { const char* v = ::strix::levers::raw(n); return v && v[0] == '1'; };
+        const char* n16 = ::strix::levers::raw("STRIX_HCW_NORM16");
         return on("STRIX_HCW_NORMFREE") || on("STRIX_HCW_NORMFREE_CHECK") || on("STRIX_HC_WIDE_CHECK") || (n16 && std::atoi(n16) != 0);
     }();
     if (other_forms) return qpf2k_decline("other HC norm forms or checks requested");
@@ -6154,7 +6155,7 @@ bool hyper_mix_known_prefill_rows_launch_folded(std::span<const ExecutionDispatc
     const bool in_place = at(in.first) == at(in.output) && in.first_stride == in.output_stride;
     if (overlap(streams, hyper) && !in_place) return qpf2k_decline("streams alias the input streams");
     if (overlap(streams, shared) || overlap(streams, routed) || overlap(streams, gates)) {
-        if (std::getenv("STRIX_QPF2K_HC_VERBOSE"))
+        if (::strix::levers::raw("STRIX_QPF2K_HC_VERBOSE"))
             std::fprintf(stderr, "qpf2k HC fold streams [%#lx,%#lx) shared %d routed %d gates %d (combine %d)\n", static_cast<unsigned long>(streams.low),
                 static_cast<unsigned long>(streams.high), overlap(streams, shared) ? 1 : 0, overlap(streams, routed) ? 1 : 0, overlap(streams, gates) ? 1 : 0,
                 combine ? 1 : 0);
@@ -6179,7 +6180,7 @@ bool hyper_mix_known_prefill_rows_launch_folded(std::span<const ExecutionDispatc
         wide.normalized = qpf2k_hc_workspace(hip_execution_stream(), pitch * count);
         wide.normalized_stride = pitch;
         qpf2k_private_workspaces.fetch_add(1U, std::memory_order_relaxed);
-        if (std::getenv("STRIX_QPF2K_HC_VERBOSE")) std::fprintf(stderr, "qpf2k HC fold private workspace rows %u\n", count);
+        if (::strix::levers::raw("STRIX_QPF2K_HC_VERBOSE")) std::fprintf(stderr, "qpf2k HC fold private workspace rows %u\n", count);
     }
     Qpf2kInjectNormRows a{};
     a.hyper = static_cast<const std::uint16_t*>(in.first); a.hyper_stride = in.first_stride;
@@ -6211,7 +6212,7 @@ bool hyper_mix_known_prefill_rows_launch_folded(std::span<const ExecutionDispatc
     if (!qpf2k_hc_check()) {
         run();
         qpf2k_folds.fetch_add(1U, std::memory_order_relaxed);
-        if (std::getenv("STRIX_QPF2K_HC_VERBOSE")) std::fprintf(stderr, "qpf2k HC fold %s rows %u\n", combine ? "combine+inject+norm" : "inject+norm", count);
+        if (::strix::levers::raw("STRIX_QPF2K_HC_VERBOSE")) std::fprintf(stderr, "qpf2k HC fold %s rows %u\n", combine ? "combine+inject+norm" : "inject+norm", count);
         return true;
     }
     // Check: the separate launches first (their overwritten inputs saved, then restored), then the fold; every written
@@ -6251,7 +6252,7 @@ bool hyper_mix_known_prefill_rows_launch_folded(std::span<const ExecutionDispatc
         std::fprintf(stderr, "qpf2k HC check call fold: rows %u all destinations equal\n", count);
     }
     qpf2k_folds.fetch_add(1U, std::memory_order_relaxed);
-    if (std::getenv("STRIX_QPF2K_HC_VERBOSE")) std::fprintf(stderr, "qpf2k HC fold %s rows %u (checked)\n", combine ? "combine+inject+norm" : "inject+norm", count);
+    if (::strix::levers::raw("STRIX_QPF2K_HC_VERBOSE")) std::fprintf(stderr, "qpf2k HC fold %s rows %u (checked)\n", combine ? "combine+inject+norm" : "inject+norm", count);
     return true;
 }
 std::uint64_t hip_hyper_mix_testing_prefill_folds() { return qpf2k_folds.load(); }

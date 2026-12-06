@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "row_fixture_stride.hpp"
+#include "ops/recur/gated_delta_projection_tile.hpp"
 #include "ops/recur/gated_delta_window.hpp"
 
 // Production definitions the route uses (copied from hip_gdn_launcher.hip; trees and layout from the shared form).

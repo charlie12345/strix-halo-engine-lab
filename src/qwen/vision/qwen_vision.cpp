@@ -419,6 +419,15 @@ std::vector<std::pair<vision::Tensor, vision::Tensor>> VisionAdapter::projector_
 
 void VisionAdapter::project(vision::EncoderOutput& hidden, const vision::PatchGrid& grid, vision::DenseOps& dense,
                             vision::ProjectedRows& out) {
+    const std::vector<float> rows = project_f32(hidden, grid, dense);
+    out = {};
+    out.rows = static_cast<unsigned>(rows.size() / config_.projection);
+    out.width = config_.projection;
+    out.bf16 = vision::to_bf16_rows(rows.data(), rows.size());
+}
+
+std::vector<float> VisionAdapter::project_f32(const vision::EncoderOutput& hidden, const vision::PatchGrid& grid,
+                                              vision::DenseOps& dense) const {
     if (!fc1_w_) bad("project() before bind()");
     const vision::MergedGrid merged = checked_grid(grid);
     const unsigned m = config_.merge, cell = m * m;
@@ -440,10 +449,7 @@ void VisionAdapter::project(vision::EncoderOutput& hidden, const vision::PatchGr
     dense.merge_project(hidden, grid.grid_h, grid.grid_w, projector, rows.data());
     for (const float v : rows)
         if (!std::isfinite(v)) throw std::runtime_error("qwen vision: non-finite image rows");
-    out = {};
-    out.rows = merged.tokens;
-    out.width = config_.projection;
-    out.bf16 = vision::to_bf16_rows(rows.data(), rows.size());
+    return rows;
 }
 
 vision::SpanLayout VisionAdapter::layout(const vision::PatchGrid& grid) const {

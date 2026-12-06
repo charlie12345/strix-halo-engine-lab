@@ -88,6 +88,9 @@ public:
                                      const vision::PatchGrid& g) const override;
     void project(vision::EncoderOutput& hidden, const vision::PatchGrid& grid, vision::DenseOps& dense,
                  vision::ProjectedRows& out) override;
+    // The rows project() stores, before their BF16 rounding: [image rows][projection] FP32 (gates).
+    [[nodiscard]] std::vector<float> project_f32(const vision::EncoderOutput& hidden, const vision::PatchGrid& grid,
+                                                 vision::DenseOps& dense) const;
     // Image rows only (the start and end markers are vocabulary tokens of the prompt); lm_pos = (0, row, column) of
     // the merged grid, the M-RoPE coordinates of the span.
     vision::SpanLayout layout(const vision::PatchGrid& grid) const override;

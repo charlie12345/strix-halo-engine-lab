@@ -9,6 +9,10 @@ if(TARGET strix_vision_gguf AND TARGET strix_vision_preprocess AND TARGET strix_
         target_compile_options(strix_qwen_vision PRIVATE -ffp-contract=off -fno-fast-math)
     endif()
     strix_target_warnings(strix_qwen_vision)
+
+    add_executable(strix-qwen4-vision "${CMAKE_SOURCE_DIR}/apps/qwen_vision_main.cpp")
+    target_link_libraries(strix-qwen4-vision PRIVATE strix_qwen_vision)
+    strix_target_warnings(strix-qwen4-vision)
 endif()
 
 strix_servespec_host_test(NAME qwen-vision

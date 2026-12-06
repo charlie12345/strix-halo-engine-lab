@@ -3348,7 +3348,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         const std::uint64_t passes = wide ? capacity.passes : 1U;
         const std::uint64_t wanted = group_window != 0U ? group_window : burst_follow && wide
             ? std::uint64_t{full_slice} * passes : decoding_group
-            ? std::min<std::uint64_t>(units[0] * passes, config_.decoding_group_rows)
+            ? capacity.decoding_group_rows(units[0], config_.decoding_group_rows)
             : std::min<std::uint64_t>(units[0] * passes, gap_room);
         const auto want = token_limited ? std::min<std::uint64_t>(wanted, prompt_room) : wanted;
         // One-pass burst: nothing decodes, so the group may fill one certified physical pass with every waiting prompt.

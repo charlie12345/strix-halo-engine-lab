@@ -178,10 +178,8 @@ struct PrefillGroupCapacity {
     std::uint32_t rejected_class_mask = 0;
     const char* reason = "eligible-routes-only";
     bool fast = false;  // the owner runs non-exact levers (a FAST profile): see qualify_fast
-    // Sub-passes one group work may run (default 1: the group is one pass). With passes > 1 the scheduler offers a group
-    // up to passes x one slice unit of rows while no lane decodes (a burst of waiting prompts then starts decoding
-    // together); beside a decoding lane the group stays within one slice unit (and the priced gap). The owner splits the
-    // members into its sub-passes; `rows` still bounds the whole group.
+    // Sub-passes the executor can run for one admitted group. The scheduler accounts for the decode gap and
+    // requested budget. The owner splits the members into sub-passes; `rows` still bounds the whole group.
     std::uint32_t passes = 1;
     // Scheduling window for a burst. The executor may split it into multiple passes.
     std::uint32_t burst_rows = 0;
@@ -230,6 +228,12 @@ struct PrefillGroupCapacity {
         if (burst_requires_group_request)
             capacity.burst_rows = requested_grouping ? std::min(capacity.burst_rows, policy_rows) : 0U;
         return capacity;
+    }
+
+    // An unpriced decoding group with several admitted passes can use their physical row budget.
+    // The usual single-pass path still shares one scheduler slice with decode.
+    [[nodiscard]] constexpr std::uint64_t decoding_group_rows(std::uint64_t slice, std::uint32_t requested) const noexcept {
+        return std::min<std::uint64_t>(requested, passes > 1U ? rows : std::min(rows, slice));
     }
 
     [[nodiscard]] constexpr PrefillGroupCapacity single_pass() const noexcept {

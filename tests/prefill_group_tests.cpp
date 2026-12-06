@@ -175,6 +175,10 @@ void one_pass_burst() {
     cap.member_rows = 8192U;
     cap.max_rows_per_pass = 8192U;
     cap.max_members_per_pass = 64U;
+    check(cap.decoding_group_rows(128U, 8192U) == 8192U, "decoding group uses the admitted multi-pass row budget");
+    check(cap.decoding_group_rows(128U, 0U) == 0U, "disabled decoding group has no rows");
+    check(cap.decoding_group_rows(128U, 65536U) == cap.rows, "decoding group fits the physical capacity");
+    check(cap.single_pass().decoding_group_rows(128U, 8192U) == 128U, "one pass still shares a slice with decode");
     const auto wide = policy.widened_for_burst(cap);
     check(policy.max_members == 8U && wide.max_members == 64U && wide.max_rows == 8192U && wide.short_rows == 8193U,
           "burst widens members to the certified pass and rows to ONE physical pass");

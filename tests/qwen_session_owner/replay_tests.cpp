@@ -19,6 +19,7 @@
 #include <thread>
 
 #define CHECK(x) do { if (!(x)) throw std::runtime_error(std::string("check: ") + #x); } while (false)
+namespace strix { struct PrefixLookupTicket; }  // the binding forwards the prepared prefix lookup opaquely
 namespace strix::decode_cli {
 namespace serve = strix::serve;
 static std::vector<std::string> events;
@@ -60,6 +61,7 @@ struct MtpBatchRequest {
     std::uint32_t stable_prefix=0;
     std::optional<std::uint64_t> prefix_intermediate_limit;
     std::vector<std::uint32_t> message_starts;
+    std::shared_ptr<const PrefixLookupTicket> prepared_prefix{};
     std::uint64_t max_tokens=0;
     std::shared_ptr<TokenSampler> sampler;
     std::optional<bool> ngram_draft,tool_draft,ngram_peers;

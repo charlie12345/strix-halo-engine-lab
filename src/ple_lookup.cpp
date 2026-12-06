@@ -296,11 +296,6 @@ void hash_ple_tokens(const PleHashContract& contract, std::span<const std::uint3
                 out[r] = hash_ple_token(contract, tokens[r], std::span<const std::uint32_t>(context.data(), previous.size()));
                 std::copy_n(out[r].next_context.begin(), previous.size(), context.begin());
             }
-#if defined(__linux__)
-            rusage usage{};
-            if (major_faults && getrusage(RUSAGE_THREAD, &usage) == 0)
-                faults[worker] = static_cast<std::uint64_t>(usage.ru_majflt);
-#endif
         } catch (...) { errors[worker] = std::current_exception(); }
     };
     // The guard also joins partial construction if thread creation refuses (no std::jthread: node libstdc++ lacks its
@@ -634,6 +629,11 @@ bool gather_file_mapped_iq4_nl_unique(const PleLookupRequest& request, std::size
                 const auto handle = backend.start(selected);
                 backend.finish(handle, std::span(decoded).subspan(first * row_bytes, selected.row_ids.size() * row_bytes));
             }
+#if defined(__linux__)
+            rusage usage{};
+            if (major_faults && getrusage(RUSAGE_THREAD, &usage) == 0)
+                faults[worker] = static_cast<std::uint64_t>(usage.ru_majflt);
+#endif
         } catch (...) { errors[worker] = std::current_exception(); }
     };
     {

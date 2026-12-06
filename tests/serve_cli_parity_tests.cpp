@@ -1168,9 +1168,10 @@ void ds41() {
     // The live lane count reaches the band rows (max_lanes 1): a pass of two sequences declines on both entries.
     lanes = 2;
     for (const auto prompt : {8128U, 32768U}) {
-        const auto cli = request(pd::App::prefill, "0", prompt);
-        const auto server = request(pd::App::serve, "1", prompt);
+        const auto [cli_levers, cli] = request(pd::App::prefill, "0", prompt);
+        const auto [server_levers, server] = request(pd::App::serve, "1", prompt);
         gate("ds41+lanes2+" + std::to_string(prompt), cli, server, {});
+        gate_request_levers("ds41+lanes2+" + std::to_string(prompt), cli_levers, server_levers);
         check(cli.at("d1_prefill") == "0" && cli.at("decoder_replay") == "0", "ds41: two lanes leave the measured bands");
     }
     lanes = 1;

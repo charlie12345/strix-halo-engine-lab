@@ -864,11 +864,11 @@ void Cache::checkpoint(Checkpoint c) {
     return std::move(oldest).victim();
   };
   const auto remove = [&](const std::string& victim) { erase_locked(victim); ++evictions_; };
-  const auto peer = ::strix::session::disk_quota_peer(rank_ == 0,
+  const auto disk_peer = ::strix::session::disk_quota_peer(rank_ == 0,
       ::strix::session::DiskQuotaWire::lead_scan_before_fit,
       {"session_budget: disk-scan", "session_budget: peer-disk-scan"},
       exchange_, [&](bool success, const char* phase) { agree(success, exchange_, phase); });
-  require(::strix::session::paired_disk_reserve(fits, scan, remove, peer), "session_budget: no disk LRU victim");
+  require(::strix::session::paired_disk_reserve(fits, scan, remove, disk_peer), "session_budget: no disk LRU victim");
   ok = true;
   try {
     const auto write_start = std::chrono::steady_clock::now();

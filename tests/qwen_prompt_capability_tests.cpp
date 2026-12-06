@@ -950,7 +950,7 @@ int main() try {
         struct Session { std::uint64_t next_position = 0; bool copy = false; };
         struct Owner {
             int prepared = 0;
-            void prepare_prefill_geometry(const Session& s) { ++prepared; expect(s.copy, "cold start: admission runs on the copy"); }
+            bool prepare_prefill_geometry(const Session& s) { ++prepared; expect(s.copy, "cold start: admission runs on the copy"); return true; }
         };
         Owner owner;
         Session live;

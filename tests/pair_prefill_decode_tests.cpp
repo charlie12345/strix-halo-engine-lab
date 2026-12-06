@@ -220,7 +220,7 @@ void plan_and_budget() {
 
 void landing_pause_and_retry() {
     const pd::Plan plan(whole, windows, early, logits.size(), 13);
-    auto incoming = request;
+    auto incoming = kRequest;
     incoming.lookahead_rows = 5U;
     Mailboxes boxes;
     End producer(boxes, 0U), decoder(boxes, 1U);

@@ -243,7 +243,7 @@
 {"src/minimax/serve/session_service.hpp", 0xdbbee1a20f19aaafULL},
 {"src/minimax/session/runtime.cpp", 0x3decdad4782e3240ULL},
 {"src/minimax/session/runtime.hpp", 0xf7803c283094e894ULL},
-{"src/minimax/session/session_cache.cpp", 0x3610ddc11168e1b6ULL},
+{"src/minimax/session/session_cache.cpp", 0x57e46c0acd57c776ULL},
 {"src/minimax/xfer/minimax_traits.hpp", 0x2a6e57f15d3fb7e3ULL},
 {"src/minimax/xfer/minimax_xfer.hip", 0x00a6f54cc509c468ULL},
 {"src/minimax/xfer/minimax_xfer.hpp", 0xafd3381152760995ULL},

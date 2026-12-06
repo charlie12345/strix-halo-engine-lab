@@ -3328,6 +3328,7 @@ template<bool H32,class Dot>
 __global__ __launch_bounds__(256) void kquant_prompt_merge(const Dot* rawdots,const float* weights,std::uint64_t weight_stride,
     unsigned char* output,std::uint64_t output_stride,unsigned hidden,unsigned top_k,const unsigned* status,unsigned* status_or,
     const unsigned* csr_status) {
+    constexpr bool CompactBF16=std::is_same_v<Dot,std::uint16_t>;  // BF16 route slots (compact raw dots)
     const unsigned r=blockIdx.y,p=blockIdx.x*blockDim.x+threadIdx.x;
     const unsigned error=(H32||CompactBF16)?(status[64U*r]|*csr_status):status[64U*r];
     if(status_or&&p==0U&&error)atomicOr(status_or,error);
@@ -3526,7 +3527,7 @@ void enqueue_kquant_prompt(const KQuantPromptRows& p,hipStream_t stream) {
         const auto merge=[&]<bool H32,class Dot>() {
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(kquant_prompt_merge<H32,Dot>),
                 dim3((p.hidden/2U+255U)/256U,n),dim3(256),0,stream,
-                static_cast<const Dot*>(v.rawdots.base),v.route_weights.base,v.route_weights.stride,
+                reinterpret_cast<const Dot*>(v.rawdots.base),v.route_weights.base,v.route_weights.stride,
                 static_cast<unsigned char*>(out.base),out.stride,p.hidden,p.top_k,
                 static_cast<const unsigned*>(v.status.base),p.status_or,v.csr.summary);
         };

@@ -14,6 +14,8 @@ NATIVE_HEADERS = {
     "include/strix/device/hip_completion_wait.hpp",  # HIP event and stream completion wait.
     "include/strix/spec/mtp/hip_mtp_target_window.hpp",  # HIP event of the native MTP target window.
     "src/moe_core/hip_h32.hpp",  # HIP body of the H32 IQ4_NL expert operand.
+    "src/moe_core/grouped_iu4a4_csr.hpp",  # HIP CSR binding of the rotated integer W4A4 expert class.
+    "src/moe_core/hip_grouped_iu4_g64.hpp",  # HIP body of the grouped integer W4A4 g64 expert GEMM.
     "src/hip_ds41_carry_restore.hpp",  # HIP-only carry restoration kernel.
     "include/strix/cuda_core/attention.hpp",
     "include/strix/cuda_core/attention_step_lanes.hpp",

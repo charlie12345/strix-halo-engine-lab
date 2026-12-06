@@ -14,6 +14,7 @@
 #include "strix/serve/prompt_piece.hpp"
 #include "strix/serve/row_budget.hpp"
 #include "strix/serve/short_first.hpp"
+#include "strix/session/slot_rows.hpp"
 #include "strix/serve/spec_lagged_commit.hpp"
 #include "strix/serve/step_planner.hpp"
 #include "strix/spec/arm_selector.hpp"
@@ -413,6 +414,10 @@ public:
     // proposal, using submission metadata alone. A successful offer is
     // consumed by the corresponding resident verify hook.
     virtual bool reserve_resident_round(std::span<CohortProposal>, std::size_t /*stop_ids*/) { return false; }
+    // STRIX_SERVE_ROUND_CHAIN (strix/serve/round_chain.hpp): a managed fixed-depth round of these verify windows (lane
+    // slot, K + 1 rows) is settled and chains with device-resident proposals, so the cohort may grant it resident
+    // inputs although its depth is managed. Default: false (the round keeps host-fed proposals).
+    [[nodiscard]] virtual bool chains_resident_round(std::span<const session::SlotRows> /*windows*/) const { return false; }
     virtual void verify_resident_greedy(std::span<const CohortGroup>, std::span<const std::uint32_t>,
         std::span<std::uint32_t>, std::span<const std::span<const std::uint32_t>>, std::span<std::uint32_t>,
         std::span<std::uint32_t>) {

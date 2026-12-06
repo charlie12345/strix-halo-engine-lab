@@ -33,6 +33,15 @@ namespace strix::serve {
 // drafter context of every lane of that round, so each settled stretch ends with one wasted successor and one full
 // context projection: the chain pays on cohorts whose lanes stay together, not on staggered ones.
 //
+// One program per lane count, not per lane set: when the drafter binds its successor through slot-indirect replay
+// rings (serve::is_indirect_draft_shape) and the round stages its history repair through the device view table
+// (resident_decoder.hpp, slot_free_round), nothing in the round program names a slot. The gate then settles on the
+// program shape (lane count and rows per lane) instead of the slot list, and a missed successor keeps the settled
+// shape: a lane that ends and a lane that joins at the same width replay the same program.
+// Resident inputs: a settled managed round may also take its proposals from the device (would_chain, resident_admitted),
+// so the host neither reads the drafts back nor builds the verify rows; with STRIX_SPEC_LAGGED_COMMIT the cohort can then
+// enqueue round N+1 before it reads round N.
+//
 // Scheduling only: the verify rows run the same target program and the drafts are proposals, so generated ids do not
 // depend on the switch where verify rows are width-invariant (EXACT is never chained: FAST/TURBO only).
 struct RoundChain {
@@ -87,6 +96,20 @@ struct RoundChain {
         }
         return hash != 0U ? hash : 1U;
     }
+
+    // Slot-free digest (lane count and rows per lane, in order): the key of a round program that binds no slot.
+    [[nodiscard]] static constexpr std::uint64_t program_shape(std::span<const session::SlotRows> windows) noexcept {
+        std::uint64_t hash = 0x84222325cbf29ce4ULL;
+        const auto mix = [&](std::uint32_t word) {
+            for (unsigned byte = 0U; byte < 4U; ++byte) {
+                hash ^= (word >> (8U * byte)) & 0xffU;
+                hash *= 0x100000001b3ULL;
+            }
+        };
+        mix(static_cast<std::uint32_t>(windows.size()));
+        for (const auto& window : windows) mix(window.rows);
+        return hash != 0U ? hash : 1U;
+    }
 };
 
 // One gate per served proposer. observe() is called once for every whole host-fed drafted round, before its program
@@ -102,6 +125,8 @@ public:
         std::uint64_t reused = 0U;      // successors the next grant consumed
         std::uint64_t missed = 0U;      // successors the next grant could not use (foreground draft ran)
         std::uint64_t shapes = 0U;      // distinct settled stretches (one program capture each, at most)
+        std::uint64_t resident = 0U;    // chained rounds that took their proposals from the device (no readback)
+        std::uint64_t kept = 0U;        // misses that kept a settled slot-free shape (no new settle, no capture)
         std::array<std::uint64_t, static_cast<std::size_t>(RoundChain::Decision::count)> declined{};
     };
 
@@ -126,21 +151,14 @@ public:
     constexpr RoundChain::Decision observe(std::span<const session::SlotRows> windows) noexcept {
         using Decision = RoundChain::Decision;
         ++counters_.rounds;
-        auto decision = bound();
-        if (decision == Decision::chain) {
-            if (windows.size() < 2U) decision = Decision::single_lane;
-            else if (!RoundChain::in_band(windows.size(), band_rows_)) decision = Decision::not_fixed_depth;
-            // A fixed-depth round verifies K + 1 rows on every lane; a plain or trimmed round is not one.
-            for (const auto& window : windows)
-                if (window.rows != RoundChain::fixed_lane_rows) decision = Decision::not_fixed_depth;
-        }
+        const auto decision = shape_decision(windows);
         if (decision != Decision::chain) {
             // A round outside the chain breaks the stretch: the next shape settles again from its first round.
             shape_ = 0U;
             streak_ = 0U;
             return declined(decision);
         }
-        const auto shape = RoundChain::shape(windows);
+        const auto shape = digest(windows);
         if (shape != shape_) {
             shape_ = shape;
             streak_ = 1U;
@@ -157,6 +175,27 @@ public:
         return Decision::chain;
     }
 
+    // Whether observe(windows) would admit this round now (no state change): the cohort asks before it grants
+    // device-resident proposals, so a round it grants resident is one the proposer then chains.
+    [[nodiscard]] constexpr bool would_chain(std::span<const session::SlotRows> windows) const noexcept {
+        if (shape_decision(windows) != RoundChain::Decision::chain) return false;
+        const auto shape = digest(windows);
+        const unsigned streak = shape != shape_ ? 1U : streak_ < settle_ ? streak_ + 1U : streak_;
+        return streak >= settle_;
+    }
+
+    // The drafter's successor binding names no slot (an indirect replay shape): settle on the program shape.
+    constexpr void bind_slot_free(bool slot_free) noexcept {
+        if (slot_free == slot_free_) return;
+        slot_free_ = slot_free;
+        shape_ = 0U;
+        streak_ = 0U;
+        in_stretch_ = false;
+    }
+    [[nodiscard]] constexpr bool slot_free() const noexcept { return slot_free_; }
+    // A chained round admitted with device-resident proposals.
+    constexpr void resident_admitted() noexcept { ++counters_.resident; }
+
     // The drafter bound (or declined) the successor of the round observe() just admitted.
     constexpr void prepared(bool successor_bound) noexcept {
         if (successor_bound) ++counters_.prepared;
@@ -167,6 +206,11 @@ public:
     constexpr void reused() noexcept { ++counters_.reused; }
     constexpr void missed() noexcept {
         ++counters_.missed;
+        if (slot_free_) {
+            // The program of this shape stays captured; the next round of the same shape chains again.
+            ++counters_.kept;
+            return;
+        }
         // The lanes moved under a settled shape (a lane ended, stopped or was re-leased): settle again.
         shape_ = 0U;
         streak_ = 0U;
@@ -193,10 +237,27 @@ public:
                std::to_string(counters_.chained) + " prepared=" + std::to_string(counters_.prepared) + " launched=" + std::to_string(counters_.launched) + " reused=" +
                std::to_string(counters_.reused) + " missed=" + std::to_string(counters_.missed) + " stretches=" +
                std::to_string(counters_.shapes) + " unsettled=" + at(Decision::unsettled) + " not_fixed_depth=" +
-               at(Decision::not_fixed_depth) + " single_lane=" + at(Decision::single_lane);
+               at(Decision::not_fixed_depth) + " single_lane=" + at(Decision::single_lane) + " resident=" +
+               std::to_string(counters_.resident) + " kept=" + std::to_string(counters_.kept) + " slot_free=" +
+               (slot_free_ ? "1" : "0");
     }
 
 private:
+    [[nodiscard]] constexpr RoundChain::Decision shape_decision(std::span<const session::SlotRows> windows) const noexcept {
+        using Decision = RoundChain::Decision;
+        auto decision = bound();
+        if (decision != Decision::chain) return decision;
+        // A fixed-depth round verifies K + 1 rows on every lane; a plain or trimmed round is not one.
+        for (const auto& window : windows)
+            if (window.rows != RoundChain::fixed_lane_rows) return Decision::not_fixed_depth;
+        if (windows.size() < 2U) return Decision::single_lane;
+        if (!RoundChain::in_band(windows.size(), band_rows_)) return Decision::not_fixed_depth;
+        return Decision::chain;
+    }
+    [[nodiscard]] constexpr std::uint64_t digest(std::span<const session::SlotRows> windows) const noexcept {
+        return slot_free_ ? RoundChain::program_shape(windows) : RoundChain::shape(windows);
+    }
+
     constexpr RoundChain::Decision declined(RoundChain::Decision decision) noexcept {
         ++counters_.declined[static_cast<std::size_t>(decision)];
         if (decision != RoundChain::Decision::unsettled) in_stretch_ = false;
@@ -212,6 +273,7 @@ private:
     std::uint64_t shape_ = 0U;
     unsigned streak_ = 0U;
     bool in_stretch_ = false;
+    bool slot_free_ = false;
     Counters counters_{};
 };
 

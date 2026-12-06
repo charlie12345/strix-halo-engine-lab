@@ -2803,6 +2803,7 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
     constexpr bool host_fed_full_step = false;
 #endif
     bool speculative_ready = false;
+    speculative_round_slot_free_ = false;
     bool round_foreground = false;
     bool optional_host_setup = false;
     if (admits_draft || host_fed_full_step) {
@@ -2840,7 +2841,12 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
                                                      storage.chained, storage.native);
                 }
                 if (speculative_round_graph_->native_reply()) greedy_.reserve_device_only();
-                if (draft_key != 0U && !resident_sampled) repair_tapes = prepare_speculative_histories(lanes, wide_bucket != 0U);
+                // A chained round whose successor binds no slot stages its history views per launch (one program
+                // per lane count, strix/serve/round_chain.hpp); every other round keeps its incumbent repair.
+                speculative_round_slot_free_ = draft_key != 0U && wide_bucket == 0U && !resident_sampled &&
+                    draft->stages_slot_free_round();
+                if (draft_key != 0U && !resident_sampled)
+                    repair_tapes = prepare_speculative_histories(lanes, wide_bucket != 0U, speculative_round_slot_free_);
                 speculative_ready = true;
             }
         } catch (const std::runtime_error& error) {
@@ -3159,7 +3165,7 @@ bool ResidentDecoder<Binding>::enqueue_mixed_history_repair(
 
 template <class Binding>
 bool ResidentDecoder<Binding>::prepare_speculative_histories(std::span<const ::strix::session::SlotRows> lanes,
-                                                                bool wide) {
+                                                                bool wide, [[maybe_unused]] bool slot_free) {
     for (const auto& group : staged_groups_)
         if (!group.state->admits_resident_tape(group.chunk, group.history_checkpoint, group.kv_checkpoint))
             return false;
@@ -3187,8 +3193,12 @@ bool ResidentDecoder<Binding>::prepare_speculative_histories(std::span<const ::s
     if (wide) {
         speculative_round_graph_->reserve_history();
         speculative_round_history_views_.resize(lanes.size());
+    } else if (slot_free && !staged) {
+        // Optional staging: a refused reservation keeps the per-slot repair and the slot epoch in the program key.
+        if (speculative_round_graph_->try_reserve_history()) speculative_round_history_views_.resize(lanes.size());
+        else slot_free = speculative_round_slot_free_ = false;
     }
-    const bool stage_history_views = staged || wide;
+    const bool stage_history_views = staged || wide || slot_free;
 #endif
     bool rebind = false;
     if (!stages_speculative_bucket()) {

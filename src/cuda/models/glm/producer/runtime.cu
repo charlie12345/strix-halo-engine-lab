@@ -2,6 +2,7 @@
 // Shared CUDA bodies first: <windows.h> (below) defines `small`, a name the shared numeric headers use.
 #include "cuda/core/route_project_serial.cuh"
 #include "cuda/core/hc_serial_projection.cuh"
+#include "cuda/core/norms/bf16_halving.cuh"
 #include "strix/device/graph_inspection.hpp"
 #include "cuda/core/kda.cuh"
 #include "cuda/core/indexed_mtp.cuh"
@@ -78,10 +79,8 @@ static_assert(::strix::model_data::glm_5_3_flash::moe::experts > 0 &&
               ::strix::model_data::glm_5_3_flash::moe::top_k == std::int64_t{mtp_moe_top_k},
               "GLM MoE dims are outside the shared trellis / MTP members");
 __global__ void norm(const float* x,const U16* w,float* y,unsigned rows){
-    __shared__ float s[256];unsigned r=blockIdx.x,l=threadIdx.x;float a=0;
-    for(unsigned d=l;d<4096;d+=256){float v=x[std::size_t(r)*4096+d];a=__fmaf_rn(v,v,a);}
-    float rr=inv_sqrt(lds_tree<256>(s,a)/4096+1.e-5f);
-    for(unsigned d=l;d<4096;d+=256)y[std::size_t(r)*4096+d]=(x[std::size_t(r)*4096+d]*rr)*bf16_to_float(w[d]);
+    __shared__ float squares[256];
+    ::strix::cuda::core::row_math::rms_bf16_halving_row<true>(x, w, y, 4096U, 1.e-5F, false, squares);
 }
 __global__ void embed(const U16* e,const U32* ids,float* x,unsigned rows,unsigned streams){
     auto j=std::size_t(blockIdx.x)*256+threadIdx.x;if(j>=std::size_t(rows)*streams*4096)return;

@@ -1,7 +1,7 @@
 // Row-band W8A8 tensor-core body (cuda/core/lowprec/row_weight_mma.cuh) on sm_120: the per-row activation quantiser
 // feeding it is checked byte for byte against the host rule, the band output against an FP64 host reference of the
-// same quantised operands (INT8: FP32 epilogue rounding only; e4m3: 2^-7 (|ref| + sum |terms|), the tensor-core
-// chain adds below FP32 width), and every band height, PDL setting and
+// same quantised operands (INT8: FP32 epilogue rounding only; e4m3: 2^-20 |ref| + 2^-21 sum |terms|, about 8x the
+// measured worst ratio 6.3e-8 on the RTX PRO 6000), and every band height, PDL setting and
 // epilogue bitwise against the 32 x 32 staged W8A8 tile. Skips (77) without an sm_120 device.
 #include "core/row_weight_activations.hpp"
 #include "cuda/core/lowprec/row_weight.cuh"
@@ -172,15 +172,15 @@ void exercise(lp::Operand weights, unsigned k, cudaStream_t stream) {
                             const double scale = double{scales[r]} * double{pack.scales[c]};
                             const double ref = dot * scale;
                             // INT8 sums exactly in INT32, so only the FP32 scale epilogue rounds. The e4m3 m16n8k32
-                            // chain does not round like an FP32 sum: its products are aligned and added at the tensor
-                            // core's internal width, below FP32. That bound catches a wrong fragment layout or operand
-                            // type (error ~ sum |terms| / sqrt(K) or worse), and the bitwise check against the staged
-                            // tile above pins the bits. The worst ratio is printed as the receipt.
+                            // chain measured a worst |y - ref| / sum |terms| of 6.3e-8 (K96) and 3.5e-8 (K2304) on the
+                            // RTX PRO 6000, i.e. FP32-like; the bound is about 8x that. It catches a wrong fragment
+                            // layout or operand type (error ~ sum |terms| / sqrt(K) or worse), and the bitwise check
+                            // against the staged tile above pins the bits. The worst ratio is printed as the receipt.
                             const double error = std::fabs(double{actual[cell]} - ref);
                             const double sum = magnitude * scale;
                             if (sum > 0.0) worst = std::fmax(worst, error / sum);
                             const double tolerance = int8 ? std::ldexp(std::fabs(ref), -20) + std::ldexp(sum, -24)
-                                                          : std::ldexp(std::fabs(ref), -7) + std::ldexp(sum, -7);
+                                                          : std::ldexp(std::fabs(ref), -20) + std::ldexp(sum, -21);
                             if (error > tolerance) {
                                 std::ostringstream text;
                                 text << std::scientific << where << ": host reference of the quantised operands (cell "

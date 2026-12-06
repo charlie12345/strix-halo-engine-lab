@@ -102,8 +102,9 @@ __global__ void apply_tail(Conv tail, const float* value, unsigned n) {
     tail.finish(staged, 0U, i, value[i]);
 }
 
-template <class Kernel>
-std::vector<float> launch_rows(Kernel kernel, dim3 grid, unsigned threads, const float* x, unsigned k,
+using RowsKernel = void (*)(const float*, unsigned, unsigned, std::size_t, core::f16_tile_gemm::Q8ProjectionGroup<1U>,
+                            small::OuterScales<1U>, small::SharedInput);
+std::vector<float> launch_rows(RowsKernel kernel, dim3 grid, unsigned threads, const float* x, unsigned k,
                                const core::f16_tile_gemm::Q8ProjectionGroup<1U>& group, float outer, float* y,
                                unsigned n) {
     check(hipMemset(y, 0xFF, n * sizeof(float)), "poison");
@@ -184,7 +185,7 @@ bool check_tail(const TailCase& test, std::mt19937& rng) {
     unsigned* counter{};
     check(hipMalloc(&counter, sizeof(unsigned)), "allocate");
     check(hipMemset(counter, 0, sizeof(unsigned)), "zero");
-    const core::ShortConvolution plan{n, 4U, 0U, 1.0F, 4U};
+    const core::ShortConvolution plan{n, 4U, 0U, 1.0F, 4.0F};
     const auto conv = [&](unsigned i) { return Conv{plan, dconv, hist[i], nullptr, dres, sum[i], true, false}; };
     const auto bind = [&](unsigned i) {
         mix::MixArgs args{};

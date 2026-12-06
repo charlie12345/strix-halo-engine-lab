@@ -64,7 +64,7 @@ packed weights and, from 2,048 rows, x pre-rounded into k-tile-major FP16 tiles.
 the index projections (`STRIX_MM_PF_IDX_WMMA=1`, layers `STRIX_MM_PF_IDX_WMMA_LAYERS`, default 40-59, opt-in until its
 gate), GLM for the WMMA groups of x in `kda_wmma::dense_group` (KDA f_a | g_a | b; `STRIX_GLM_PF_X16=0` = direct form)
 and its FAST indexer projections `glm-pf-idxproj-wmma-v1` (`STRIX_GLM_PF_IDXPROJ_WMMA=1`, opt-in until its gate). Kit:
-`STRIX_MMATTN_BENCH=wmma` on `src/minimax/attn/index_proj_tests.hip` (strict ABAB, series `x16` / `diag` / `orders`
+`STRIX_MMATTN_BENCH=wmma` on `tools/bench/minimax/index_proj_tests.hip` (strict ABAB, series `x16` / `diag` / `orders`
 in `STRIX_MMATTN_WMMA_SERIES`; build line in the file header).
 
 **Tiled core and integer mainloops** ([`src/core/tiled_core.hpp`](../../src/core/tiled_core.hpp)). The library

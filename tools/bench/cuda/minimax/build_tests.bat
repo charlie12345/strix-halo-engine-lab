@@ -4,5 +4,5 @@ cd /d %~dp0
 set "out=%~1"
 if not defined out set "out=%CD%"
 if not exist "%out%" mkdir "%out%"
-nvcc -O3 -arch=sm_120 --fmad=false -prec-div=true -prec-sqrt=true -std=c++17 -Xcompiler "/fp:strict /EHsc /O2" -I..\..\.. mm_fp32_identity_tests.cu -o "%out%\mm_fp32_identity_tests.exe"
+nvcc -O3 -arch=sm_120 --fmad=false -prec-div=true -prec-sqrt=true -std=c++17 -Xcompiler "/fp:strict /EHsc /O2" -I..\..\..\..\src mm_fp32_identity_tests.cu -o "%out%\mm_fp32_identity_tests.exe"
 exit /b %errorlevel%

@@ -1,5 +1,5 @@
 #include "cuda/core/moe_trellis.cuh"
-#include "../operation_spec.hpp"
+#include "../../../../src/cuda/models/glm/operation_spec.hpp"
 #include "reference.hpp"
 #include <fstream>
 #include <random>

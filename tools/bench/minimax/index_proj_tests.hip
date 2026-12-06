@@ -5,8 +5,8 @@
 // rotated (cold, like the real layer loop). FAST minimax-index-proj-wmma-v1: contract / drift / same-bits checks
 // always; STRIX_MMATTN_BENCH=wmma its strict ABAB bench (STRIX_MMATTN_WMMA_SERIES = x16 | diag | orders).
 // Build (gfx1151): clang++ -x hip --offload-arch=gfx1151 -mno-wavefrontsize64 --rocm-path=<rocm> -O3 -std=c++20
-//   -Isrc -Iinclude --hip-link src/minimax/attn/index_proj.hip src/minimax/attn/index_proj_tests.hip -o index-proj-tests
-#include "index_proj.hpp"
+//   -Isrc -Iinclude --hip-link src/minimax/attn/index_proj.hip tools/bench/minimax/index_proj_tests.hip -o index-proj-tests
+#include "../../../src/minimax/attn/index_proj.hpp"
 #include "strix/env_flags.hpp"
 
 #include <algorithm>

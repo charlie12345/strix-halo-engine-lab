@@ -12,7 +12,7 @@ if(NOT STRIX_ENABLE_HIP_RUNTIME AND TARGET strix_gemma4_ref)
     # Compile public device headers, CLI and test host code with the native host compiler.
     # This object-only target deliberately neither links nor invokes the device runtime.
     add_library(strix_gemma4_device_host_compile OBJECT EXCLUDE_FROM_ALL
-        src/gemma4/kernels/bench_main.cpp tests/gemma4_gpu/rows.cpp tests/gemma4_a8/device.cpp
+        tools/bench/gemma4/kernels/bench_main.cpp tests/gemma4_gpu/rows.cpp tests/gemma4_a8/device.cpp
         src/gemma4/kernels/a8_teacher_main.cpp)
     target_link_libraries(strix_gemma4_device_host_compile PRIVATE strix_gemma4_b_contracts strix_gemma4_ref)
     strix_target_warnings(strix_gemma4_device_host_compile)
@@ -44,7 +44,7 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         add_library(strix_gemma4_device STATIC src/gemma4/kernels/target.hip)
         target_link_libraries(strix_gemma4_device PUBLIC strix_gemma4_device_primitives strix_gemma4_ref)
         list(APPEND gemma4_b_hip_targets strix_gemma4_device)
-        add_executable(strix-gemma4-bench src/gemma4/kernels/bench_main.cpp)
+        add_executable(strix-gemma4-bench tools/bench/gemma4/kernels/bench_main.cpp)
         target_link_libraries(strix-gemma4-bench PRIVATE strix_gemma4_device)
         strix_target_warnings(strix-gemma4-bench)
         # g4-a8-v1 teacher-forced fidelity receipts (explicit full-model CLI, not a ctest).

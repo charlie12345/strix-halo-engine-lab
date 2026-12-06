@@ -1,6 +1,6 @@
-#include "device.hpp"
+#include "../../../../src/gemma4/kernels/device.hpp"
 #include "strix/profiles/gemma4.hpp"
-#include "a8_host.hpp"
+#include "../../../../src/gemma4/kernels/a8_host.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstring>

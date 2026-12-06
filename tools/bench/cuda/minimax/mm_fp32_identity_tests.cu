@@ -1,11 +1,11 @@
-// RTX PRO driver of the FP32 prefill identity tests (src/minimax/rtxpf/fp32_identity_tests.inc).
+// RTX PRO driver of the FP32 prefill identity tests (tools/bench/minimax/fp32_identity_tests.inc).
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cstdio>
 #include <cstdlib>
 
-#include "fp32_identity.cu"
+#include "../../../../src/cuda/models/minimax/fp32_identity.cu"
 
 static unsigned test_core_version = 0;
 #define FP32_TEST_CONFIGURE_CORE(c) ((c).core_version = test_core_version)
@@ -18,7 +18,7 @@ static void cu_check(cudaError_t e, const char* what) {
 #define GPU_H2D(d, h, n) cu_check(cudaMemcpy((d), (h), (n), cudaMemcpyHostToDevice), "h2d")
 #define GPU_D2H(h, d, n) cu_check(cudaMemcpy((h), (d), (n), cudaMemcpyDeviceToHost), "d2h")
 #define GPU_SYNC() cu_check(cudaDeviceSynchronize(), "sync")
-#include "minimax/rtxpf/fp32_identity_tests.inc"
+#include "../../minimax/fp32_identity_tests.inc"
 
 __global__ void check_mul1(float* out) {
     const unsigned state = blockIdx.x * blockDim.x + threadIdx.x;

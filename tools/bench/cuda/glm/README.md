@@ -8,9 +8,9 @@ disassembly in a private build directory.
 Build offline from a Visual Studio 2022/CUDA 13 installation:
 
 ```powershell
-./src/cuda/models/glm/bench/build.ps1 -BuildDir BUILD_DIR
+./tools/bench/cuda/glm/build.ps1 -BuildDir BUILD_DIR
 & BUILD_DIR/host_tests.exe
-python src/cuda/models/glm/bench/test_export.py --build-dir BUILD_DIR
+python tools/bench/cuda/glm/test_export.py --build-dir BUILD_DIR
 ```
 
 `host_tests.exe` is built with MSVC and CUDA's header-only half conversion;
@@ -23,7 +23,7 @@ FP contraction off, subnormals on, precise division/sqrt and host strict FP.
 For real weights, export a complete full-width EXL3 layer before the GPU window:
 
 ```powershell
-python src/cuda/models/glm/bench/export_model.py --model MODEL_DIR --layer 3 --kind experts --out BUILD_DIR/experts.native
+python tools/bench/cuda/glm/export_model.py --model MODEL_DIR --layer 3 --kind experts --out BUILD_DIR/experts.native
 ```
 
 The exporter validates each matrix's codebook, rate, dtype, shape, byte extent,
@@ -40,7 +40,7 @@ An explicitly authorized GPU window uses:
 ```powershell
 $env:CUDA_DEVICE_ORDER='PCI_BUS_ID'
 $env:CUDA_VISIBLE_DEVICES='GPU_UUID'
-./src/cuda/models/glm/bench/window.ps1 -BuildDir BUILD_DIR -Weights BUILD_DIR/experts.native -Path both
+./tools/bench/cuda/glm/window.ps1 -BuildDir BUILD_DIR -Weights BUILD_DIR/experts.native -Path both
 ```
 
 The launcher has a 570-second aggregate deadline including setup and CPU
@@ -140,8 +140,8 @@ Build also emits `glm_kda_bench.exe`, `kda_host_tests.exe` and KDA SASS/PTX.
 Run `kda_host_tests.exe` and the CPU archive tests explicitly:
 
 ```powershell
-python -B src/cuda/models/glm/bench/test_attention_export.py --build-dir BUILD_DIR
-python -B src/cuda/models/glm/bench/export_model.py --model MODEL_DIR --out BUILD_DIR/kda.native --layer L --kind kda
+python -B tools/bench/cuda/glm/test_attention_export.py --build-dir BUILD_DIR
+python -B tools/bench/cuda/glm/export_model.py --model MODEL_DIR --out BUILD_DIR/kda.native --layer L --kind kda
 ```
 
 `config.json` selects the layer type. `--kind attention` also supports exporting
@@ -166,7 +166,7 @@ Set `CUDA_DEVICE_ORDER=PCI_BUS_ID` and `CUDA_VISIBLE_DEVICES` to the authorized
 single GPU UUID, then use:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File src/cuda/models/glm/bench/kda_window.ps1 -BuildDir BUILD_DIR -Weights BUILD_DIR/kda.native
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/bench/cuda/glm/kda_window.ps1 -BuildDir BUILD_DIR -Weights BUILD_DIR/kda.native
 ```
 
 The launcher verifies the archive hash, records executable/archive hashes, and
@@ -191,9 +191,9 @@ DSA/MTP SASS/PTX evidence. Run CPU checks explicitly:
 
 ```powershell
 BUILD_DIR/dsa_host_tests.exe
-python -B src/cuda/models/glm/bench/test_dsa_export.py --build-dir BUILD_DIR
-powershell -NoProfile -ExecutionPolicy Bypass -File src/cuda/models/glm/bench/test_dsa_window.ps1 -BuildDir BUILD_DIR
-python -B src/cuda/models/glm/bench/export_model.py --model MODEL_DIR --out BUILD_DIR/dsa.native --layer 7 --kind attention
+python -B tools/bench/cuda/glm/test_dsa_export.py --build-dir BUILD_DIR
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/bench/cuda/glm/test_dsa_window.ps1 -BuildDir BUILD_DIR
+python -B tools/bench/cuda/glm/export_model.py --model MODEL_DIR --out BUILD_DIR/dsa.native --layer 7 --kind attention
 ```
 
 The layer-7 export requires all 29 original tensors, even across shard
@@ -218,7 +218,7 @@ Numerical identity remains a draft.
 Set the authorized device environment and execute the bounded window:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File src/cuda/models/glm/bench/dsa_window.ps1 -BuildDir BUILD_DIR -Weights BUILD_DIR/dsa.native
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/bench/cuda/glm/dsa_window.ps1 -BuildDir BUILD_DIR -Weights BUILD_DIR/dsa.native
 ```
 
 This runs 1024/8192/32768 rows, one timed native repetition each, plus warmup and
@@ -238,9 +238,9 @@ references/router and no local loads/stores in native MMA kernels.
 has a scalar reference arm. To prepare its full layer-45 assets separately:
 
 ```powershell
-python -B src/cuda/models/glm/bench/export_model.py --model MODEL_DIR --out BUILD_DIR/mtp.native --layer 45 --kind mtp
-python -B src/cuda/models/glm/bench/export_model.py --model MODEL_DIR --out BUILD_DIR/mtp-experts.native --layer 45 --kind experts
-python -B src/cuda/models/glm/bench/export_model.py --model MODEL_DIR --out BUILD_DIR/mtp-shared.native --layer 45 --kind shared
+python -B tools/bench/cuda/glm/export_model.py --model MODEL_DIR --out BUILD_DIR/mtp.native --layer 45 --kind mtp
+python -B tools/bench/cuda/glm/export_model.py --model MODEL_DIR --out BUILD_DIR/mtp-experts.native --layer 45 --kind experts
+python -B tools/bench/cuda/glm/export_model.py --model MODEL_DIR --out BUILD_DIR/mtp-shared.native --layer 45 --kind shared
 ```
 
 The MTP attention/fusion archive has 40 tensors; self-attention records retain
@@ -263,9 +263,9 @@ layer reference, with the same stated near-tie policy.
 
 ```powershell
 # Offline plan; no CUDA APIs or device execution.
-powershell -NoProfile -ExecutionPolicy Bypass -File src/cuda/models/glm/bench/dsa_window.ps1 -BuildDir BUILD_DIR -Weights BUILD_DIR/dsa.native -VariantSweep -PlanOnly
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/bench/cuda/glm/dsa_window.ps1 -BuildDir BUILD_DIR -Weights BUILD_DIR/dsa.native -VariantSweep -PlanOnly
 # Authorized GPU window only, after setting the device environment:
-powershell -NoProfile -ExecutionPolicy Bypass -File src/cuda/models/glm/bench/dsa_window.ps1 -BuildDir BUILD_DIR -Weights BUILD_DIR/dsa.native -VariantSweep -Iterations 1
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/bench/cuda/glm/dsa_window.ps1 -BuildDir BUILD_DIR -Weights BUILD_DIR/dsa.native -VariantSweep -Iterations 1
 ```
 
 The sweep includes `fp32`, `mma`, `mma-proj-fp32-score`,

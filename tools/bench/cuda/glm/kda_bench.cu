@@ -1,5 +1,5 @@
 #include "cuda/core/kda.cuh"
-#include "../operation_spec.hpp"
+#include "../../../../src/cuda/models/glm/operation_spec.hpp"
 #include "reference.hpp"
 #include <fstream>
 #include <map>

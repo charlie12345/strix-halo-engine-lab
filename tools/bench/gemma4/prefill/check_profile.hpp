@@ -1,6 +1,6 @@
 #pragma once
 
-#include "prefill.hpp"
+#include "../../../../src/gemma4/prefill/prefill.hpp"
 #include "strix/profiles/gemma4.hpp"
 
 namespace strix::gemma4::prefill {

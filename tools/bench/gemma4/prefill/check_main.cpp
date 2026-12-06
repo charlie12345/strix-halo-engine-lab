@@ -2,8 +2,8 @@
 #include "strix/env_flags.hpp"
 #include <array>
 #include "check_profile.hpp"
-#include "device.hpp"
-#include "qualification.hpp"
+#include "../../../../src/gemma4/prefill/device.hpp"
+#include "../../../../src/gemma4/prefill/qualification.hpp"
 #include "gemma4/ref/npz.hpp"
 #include "strix/serve/json.hpp"
 #include <algorithm>

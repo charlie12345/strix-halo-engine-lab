@@ -1,5 +1,5 @@
 // No CUDA runtime API calls or cudart linkage. Runs on the CPU only.
-#include "../../../core/trellis_layout.cuh"
+#include "../../../../src/cuda/core/trellis_layout.cuh"
 #include <array>
 #include <cstdio>
 #include <cstdlib>

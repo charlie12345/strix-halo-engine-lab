@@ -26,11 +26,11 @@
 //       Reported cost = NET PATH OVERHEAD: token(arm) - token(its local baseline). The baseline computes both ranks'
 //       partials and both head slices (90 extra producer launches + one head slice per token, timed in `boundary` as
 //       "producer (1 rank)" and "head slice logits+argmax"); the report adds that work back to bound the exchange cost.
-#include "glm_post_exchange.hpp"
-#include "glm_post_fast.hpp"
-#include "glm_xfer.hpp"
-#include "glm_xfer_device.hpp"
-#include "glm_xfer_exchange.hpp"
+#include "../../../src/glm/xfer/glm_post_exchange.hpp"
+#include "../../../src/glm/xfer/glm_post_fast.hpp"
+#include "../../../src/glm/xfer/glm_xfer.hpp"
+#include "../../../src/glm/xfer/glm_xfer_device.hpp"
+#include "../../../src/glm/xfer/glm_xfer_exchange.hpp"
 
 #include "glm/common/glm_math.hpp"
 #include "glm/host/glm_host.hpp"

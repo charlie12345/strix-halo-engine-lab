@@ -1,5 +1,5 @@
 #pragma once
-#include "../../../core/trellis_math.cuh"
+#include "../../../../src/cuda/core/trellis_math.cuh"
 #include <vector>
 #include <cstring>
 #include <stdexcept>

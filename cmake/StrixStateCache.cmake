@@ -7,7 +7,7 @@ add_library(strix_state_cache STATIC
     "${_strix_state_cache_root}/src/prefix_state_cache.cpp"
     "${_strix_state_cache_root}/src/session_state_cache.cpp"
     "${_strix_state_cache_root}/src/rotary_descriptor.cpp"
-    "${_strix_state_cache_root}/src/prompt_terminal_diagnostics.cpp"
+    "${_strix_state_cache_root}/tools/bench/prompt_terminal_diagnostics.cpp"
     "${_strix_state_cache_root}/src/model_content_hash.cpp"
     "${_strix_state_cache_root}/src/model_runtime_binding.cpp")
 # The common writer is supplied with real family adapters. A missing concurrent

@@ -8,10 +8,10 @@
 // src/prefix_state_cache.cpp; include/strix/session_state_cache.hpp;
 // src/session_state_cache.cpp; include/strix/rotary_descriptor.hpp;
 // src/rotary_descriptor.cpp; include/strix/prompt_terminal_diagnostics.hpp;
-// src/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
+// tools/bench/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
-{"CMakeLists.txt", 0x267cd7ec66f5efc4ULL},
+{"CMakeLists.txt", 0xa53dc73e85cafd68ULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0x7cf94b000cebd6dfULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -138,13 +138,8 @@
 {"src/core/trellis_wmma_tile.hpp", 0xec0f93162bb7dc13ULL},
 {"src/core/trellis_wmma_tile_scope.hpp", 0xc6186fd9259d9c39ULL},
 {"src/cuda/models/minimax/.gitignore", 0xd062357af638be02ULL},
-{"src/cuda/models/minimax/bench/core_bench.cu", 0x185db9091dce85fcULL},
-{"src/cuda/models/minimax/bench/count_core_sass.py", 0xbb04ee428e87cc51ULL},
-{"src/cuda/models/minimax/build_bench.bat", 0x960318998afb8adfULL},
 {"src/cuda/models/minimax/build_prefill.bat", 0x1be8f38707a07757ULL},
-{"src/cuda/models/minimax/build_tests.bat", 0x638a46cb48aebdadULL},
 {"src/cuda/models/minimax/fp32_identity.cu", 0xabec23a0c7eedf6bULL},
-{"src/cuda/models/minimax/mm_fp32_identity_tests.cu", 0x67cd22a4dee8daa9ULL},
 {"src/cuda/models/minimax/mm_rtx_attn.hpp", 0x91aaa5ae5e5d0819ULL},
 {"src/cuda/models/minimax/mm_rtx_index.hpp", 0xfb15082357d3ae82ULL},
 {"src/cuda/models/minimax/mm_rtx_kernels.cu", 0xacd026235ebe560fULL},
@@ -168,11 +163,9 @@
 {"src/hip_minimax_msa.hip", 0x033e1129cca207edULL},
 {"src/minimax/attn/index_proj.hip", 0xd1e8ffae650cfad3ULL},
 {"src/minimax/attn/index_proj.hpp", 0x8fce81f520e8dbafULL},
-{"src/minimax/attn/index_proj_tests.hip", 0x93d9638d93efd5baULL},
 {"src/minimax/attn/msa_flash_policy.hpp", 0x39c564d7e143094eULL},
 {"src/minimax/attn/msa_fused.hip", 0x6e857b90199e3c60ULL},
-{"src/minimax/attn/msa_fused.hpp", 0xcf905cb1ea1e55c4ULL},
-{"src/minimax/attn/msa_fused_tests.hip", 0x638638dff9689cd0ULL},
+{"src/minimax/attn/msa_fused.hpp", 0x2094e7a3f282fc24ULL},
 {"src/minimax/attn/msa_inblock_layout.hpp", 0x617784020ff4b04fULL},
 {"src/minimax/attn/msa_norm_rope.hpp", 0x07a0f8bdff73ba39ULL},
 {"src/minimax/attn/msa_select_dump.hpp", 0x4dbfd12e5fbd97c7ULL},
@@ -228,7 +221,6 @@
 {"src/minimax/rtxpf/fp32_identity.hpp", 0x9f32626d24743cd1ULL},
 {"src/minimax/rtxpf/fp32_identity_device.inc", 0xbf14d0d63036a622ULL},
 {"src/minimax/rtxpf/fp32_identity_ref.hpp", 0x0a4c42b5bc11e092ULL},
-{"src/minimax/rtxpf/fp32_identity_tests.inc", 0xe4124d32ea82844cULL},
 {"src/minimax/serve/fixtures/minimax_tokenizer_fixtures.json", 0x9ddf67438eb479f7ULL},
 {"src/minimax/serve/minimax_api.cpp", 0xaa0759a7828e7977ULL},
 {"src/minimax/serve/minimax_api.hpp", 0x50da1794a3e2f9c3ULL},
@@ -442,6 +434,14 @@
 {"tests/minimax/dspark/hip_markov_cand_tests.hip", 0x7f0fe1f40f23a4deULL},
 {"tests/minimax/dspark/hip_minimax_dspark_tests.hip", 0xc53c6ee275f94df2ULL},
 {"tests/minimax/dspark/minimax_dspark_tests.cpp", 0xe4528a720d46c3cfULL},
+{"tools/bench/cuda/minimax/bench/core_bench.cu", 0x185db9091dce85fcULL},
+{"tools/bench/cuda/minimax/bench/count_core_sass.py", 0xbb04ee428e87cc51ULL},
+{"tools/bench/cuda/minimax/build_bench.bat", 0xf4f936b735e901fbULL},
+{"tools/bench/cuda/minimax/build_tests.bat", 0xc84513f19eb8e0c7ULL},
+{"tools/bench/cuda/minimax/mm_fp32_identity_tests.cu", 0x84efa410df6b5fabULL},
+{"tools/bench/minimax/fp32_identity_tests.inc", 0xe4124d32ea82844cULL},
+{"tools/bench/minimax/index_proj_tests.hip", 0x825a978a98768f94ULL},
+{"tools/bench/minimax/msa_fused_tests.hip", 0xcfa45287ebf3122cULL},
 {"tools/minimax/dspark/ref/accept_eval.py", 0xd932265ca4b7e3c9ULL},
 {"tools/minimax/dspark/ref/dspark_reference.py", 0x0d5d4240d18fd331ULL},
 {"tools/minimax/dspark/ref/quant_draft.py", 0xe097f32797c62fb8ULL},

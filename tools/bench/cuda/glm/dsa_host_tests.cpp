@@ -1,5 +1,5 @@
-#include "../dsa_semantics.hpp"
-#include "../../../core/paired_half_dot.hpp"
+#include "../../../../src/cuda/models/glm/dsa_semantics.hpp"
+#include "../../../../src/cuda/core/paired_half_dot.hpp"
 #include <array>
 #include <bit>
 #include <cstdio>

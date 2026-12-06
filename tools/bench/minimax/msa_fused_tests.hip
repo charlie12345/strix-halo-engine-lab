@@ -6,7 +6,7 @@
 // STRIX_MMATTN_BENCH=1: microbench, per cell (context x users/window) ABA x3 of A = current kernels (5 launches per
 // sequence) vs B = fused (2 launches per call), in stream and graph mode, caches rotated over enough layers to miss
 // the 32 MB MALL, plus a per-kernel breakdown. STRIX_MMATTN_BENCH_CELLS=ctx:seqs:W,... restricts the cells.
-#include "msa_fused.hpp"
+#include "../../../src/minimax/attn/msa_fused.hpp"
 #include "strix/hip_minimax_msa.hpp"
 
 #include <algorithm>

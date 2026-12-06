@@ -1,4 +1,4 @@
-#include "cuda/core/moe_r1_pipe_bench.cuh"
+#include "moe_r1_pipe_bench.cuh"
 
 #include "cuda/core/moe_r1_pipe.cuh"
 #include "exec/executor_cuda.hpp"

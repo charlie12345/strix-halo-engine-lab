@@ -5,7 +5,7 @@
 #include "glm/serve/glm_serve_control.hpp"
 #include "glm/serve/glm_serve_lead.hpp"
 #include "glm/serve/glm_serve_import.hpp"
-#include "glm/serve/glm_serve_selftest.hpp"
+#include "../tools/bench/glm/glm_serve_selftest.hpp"
 #include "glm/serve/glm_serve_vision.hpp"
 #include "glm/rtxpf/import/glm_import_socket.hpp"
 

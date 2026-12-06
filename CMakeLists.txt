@@ -5489,7 +5489,7 @@ int main() { return 0; }"
 
     if(STRIX_BUILD_EXPERIMENTAL_Q4K_A8_PROBE OR STRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME)
         # Only these isolated arithmetic TUs receive the strict experimental flags.
-        add_library(strix_q4k_a8_hip_probe STATIC src/hip_moe_q4k_a8_probe.hip src/hip_moe_q4k_a8_known_rows.hip)
+        add_library(strix_q4k_a8_hip_probe STATIC tools/bench/hip/hip_moe_q4k_a8_probe.hip src/hip_moe_q4k_a8_known_rows.hip)
         target_compile_definitions(strix_q4k_a8_hip_probe PUBLIC STRIX_DPP_REDUCE=$<BOOL:${STRIX_DPP_REDUCE}>)
         target_link_libraries(strix_q4k_a8_hip_probe PUBLIC strix_q4k_a8_contract "${STRIX_HIP_RUNTIME_LIBRARY}")
         foreach(target strix_q4k_a8_hip_probe)
@@ -5629,7 +5629,7 @@ int main() { return 0; }"
         src/hip_hyper_mix_launcher.hip
         src/hip_qwen_rotary_table.hip
         src/hip_indexed_attention_launcher.hip
-        src/hip_qsa_selection_diagnostic.hip
+        tools/bench/hip/hip_qsa_selection_diagnostic.hip
         src/hip_serial_graph.hip
         src/hip_direct_transport_gpu_export.cpp
         src/hip_direct_gpu_pool_allocator.cpp
@@ -5711,7 +5711,7 @@ int main() { return 0; }"
         target_link_libraries(strix_hip_runtime PUBLIC strix_q4k_a8_hip_probe)
         target_compile_definitions(strix_hip_runtime PUBLIC STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME=1)
     endif()
-    set_source_files_properties(src/hip_qsa_selection_diagnostic.hip
+    set_source_files_properties(tools/bench/hip/hip_qsa_selection_diagnostic.hip
         PROPERTIES COMPILE_OPTIONS "${STRIX_HIP_WAVE32_FLAG};-fno-fast-math")
     set_source_files_properties(src/hip_dense_trellis.hip
         PROPERTIES COMPILE_OPTIONS "${STRIX_HIP_WAVE32_FLAG};-fno-fast-math;-ffp-contract=off;-fdenormal-fp-math=ieee")
@@ -6197,7 +6197,7 @@ int main() { return 0; }"
         target_link_libraries(strix-hip-lane-chain-hyper-projection-tests PRIVATE strix_hip_runtime)
         strix_target_warnings(strix-hip-lane-chain-hyper-projection-tests)
         add_test(NAME strix-hip-lane-chain-hyper-projection-tests COMMAND strix-hip-lane-chain-hyper-projection-tests)
-        add_library(strix_hc_repacked_diagnostic STATIC src/hip_hc_repacked_diagnostic.hip)
+        add_library(strix_hc_repacked_diagnostic STATIC tools/bench/hip/hip_hc_repacked_diagnostic.hip)
         target_include_directories(strix_hc_repacked_diagnostic PUBLIC include)
         set_target_properties(strix_hc_repacked_diagnostic PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
         target_link_libraries(strix_hc_repacked_diagnostic PUBLIC strix_core "${STRIX_HIP_RUNTIME_LIBRARY}")

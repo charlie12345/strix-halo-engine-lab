@@ -167,7 +167,10 @@ inline constexpr std::uint32_t kFastPrefillCapGdn = 256U, kFastPrefillCapQsa = 5
 // The optional Q8 operand form qualifies the admitted WMMA families under a distinct numerical identity.
 inline constexpr std::uint32_t kFastPrefillCapQ8Bf16 = 4096U;
 inline constexpr std::uint32_t kFastPrefillCapHcDownI8 = 1U << 15U;
-inline constexpr std::uint32_t kFastPrefillCapWmma = kFastPrefillCapF16 | kFastPrefillCapQ8Bf16 | kFastPrefillCapHcDownI8;
+// The HC fold keeps the WMMA family and adds a separately identified schedule pending device identity.
+inline constexpr std::uint32_t kFastPrefillCapHcInjectNorm = 1U << 16U;
+inline constexpr std::uint32_t kFastPrefillCapWmma =
+    kFastPrefillCapF16 | kFastPrefillCapQ8Bf16 | kFastPrefillCapHcDownI8 | kFastPrefillCapHcInjectNorm;
 // Components the capability prompt route may carry on a non-fast profile.
 inline constexpr std::uint32_t kFastPrefillCapabilityRoute = kFastPrefillCapabilityMoe | kFastPrefillCapWmma;
 
@@ -197,6 +200,7 @@ inline constexpr bool numerical_profile_pair_admitted(NumericalProfilePair pair)
         (!(pair.fast_components & kFastPrefillCapQ8Bf16) || (pair.fast_components & kFastPrefillCapF16)) &&
         (!(pair.fast_components & kFastPrefillMoeBf16Code) || (pair.fast_components & kFastPrefillMoeKQuant)) &&
         (!(pair.fast_components & kFastPrefillCapHcDownI8) || (pair.fast_components & kFastPrefillCapHc)) &&
+        (!(pair.fast_components & kFastPrefillCapHcInjectNorm) || (pair.fast_components & kFastPrefillCapHc)) &&
         (!pair.split() || numerical_profile_dense_a8_sibling(pair.decode) == pair.prefill);
 }
 // Identity of a pair. A pure pair keeps the identity of its single profile, so records that
@@ -238,6 +242,11 @@ inline constexpr std::uint64_t numerical_profile_pair_identity(NumericalProfileP
                 hash ^= (word >> (8U * i)) & 0xffU;
                 hash *= 0x100000001b3ULL;
             }
+    if (pair.fast_components & kFastPrefillCapHcInjectNorm)
+        for (unsigned i = 0; i < 8; ++i) {
+            hash ^= (std::uint64_t{0x31304d524f4e4348ULL} /* HCNORM01 */ >> (8U * i)) & 0xffU;
+            hash *= 0x100000001b3ULL;
+        }
     if (pair.fast_components & kFastPrefillCapQ8Bf16)
         for (unsigned i = 0; i < 8; ++i) {
             hash ^= (std::uint64_t{0x3132334b38465150ULL} /* PQF8K321 */ >> (8U * i)) & 0xffU;

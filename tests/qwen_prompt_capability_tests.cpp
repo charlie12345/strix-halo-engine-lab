@@ -566,7 +566,7 @@ int main() try {
         }
     }
 
-    // 6. CLI, server and scorer choose the same explicit FAST/TURBO FP16 switch and route identity.
+    // 6. CLI, server and scorer admit FP16 and the HC fold only on their explicit switches in FAST/TURBO.
     {
         constexpr std::uint64_t gib = 1ULL << 30U;
         PrefillMemory memory;
@@ -584,7 +584,7 @@ int main() try {
         for (const std::string_view tier : {"exact", "fast", "turbo"}) {
             for (const std::optional<bool> request : {std::optional<bool>{}, std::optional<bool>{true}, std::optional<bool>{false}})
             for (const bool bf16 : {false, true})
-            for (const bool hc_down_i8 : {false, true}) {
+            for (const bool hc_down_i8 : {false, true}) for (const bool fold : {false, true}) {
                 Options prompt;
                 prompt.tokens.resize(1024, 1U);
                 prompt.generate_tokens = 1;
@@ -594,6 +594,7 @@ int main() try {
                 prompt.capability_prompt_f16_request = request;
                 prompt.capability_prompt_q8_bf16_request = bf16;
                 prompt.capability_prompt_hc_down_i8_request = hc_down_i8;
+                prompt.capability_prompt_hc_inject_norm_request = fold;
                 prompt.product_profile_requested = qwen::profile::parse(tier);
                 prompt.product_profile = resolve_request_product_profile(prompt, prompt.tokens.size());
                 Options server = prompt;
@@ -606,6 +607,7 @@ int main() try {
                 const auto scored = resolve_effective_config({score, {}, false}, q4, info, file, "other-content", caps, memory);
                 const bool bf16_on = tier != "exact" && bf16 && request.value_or(true);
                 const bool on = tier != "exact" && (request.value_or(false) || bf16_on);
+                const bool fold_on = on && fold;
                 const auto what = std::string(tier) + " request " + (request ? (*request ? "1" : "0") : "unset");
                 expect(cli.admitted && cli.options.automatic_prefill, "capability prompt admitted: " + what + " " + cli.reason);
                 expect((cli.options.capability_prompt_f16 & dense) == (on ? dense : 0U) &&
@@ -615,6 +617,27 @@ int main() try {
                 const auto pair = numerical_profile_pair(cli.options);
                 auto f16_pair = pair;
                 f16_pair.fast_components &= ~kFastPrefillCapQ8Bf16;
+                auto no_fold = pair;
+                no_fold.fast_components &= ~kFastPrefillCapHcInjectNorm;
+                auto no_hc = pair;
+                no_hc.fast_components &= ~kFastPrefillCapHc;
+                expect(((pair.fast_components & kFastPrefillCapHcInjectNorm) != 0U) == fold_on &&
+                    (numerical_profile_pair_identity(pair) != numerical_profile_pair_identity(no_fold)) == fold_on &&
+                    (!fold_on || !numerical_profile_pair_admitted(no_hc)),
+                    "HC fold requires admitted HC and has its own identity: " + what);
+                if (fold) {
+                    const auto& receipt = cli.options.capability_prompt_f16_receipt;
+                    expect(receipt.find(fold_on ? "hc_inject_norm=launcher-gated" : "hc_inject_norm=declined") != std::string::npos,
+                        "HC fold receipt reports admission or decline: " + what);
+                }
+                if (fold_on) {
+                    auto master = prompt;
+                    master.prefill_exact_fp16 = true;
+                    const auto off = resolve_effective_config({master, {}, false}, q4, info, file, "other-content", caps, memory);
+                    expect(off.options.capability_prompt_f16 == 0U &&
+                        off.options.capability_prompt_f16_receipt.find("hc_inject_norm=declined:master-off") != std::string::npos,
+                        "master off declines the capability WMMA settings and HC schedule: " + what);
+                }
                 expect(numerical_profile_pair_admitted(pair) &&
                     ((pair.fast_components & kFastPrefillCapQ8Bf16) != 0U) == bf16_on &&
                     (numerical_profile_pair_identity(pair) != numerical_profile_pair_identity(f16_pair)) == bf16_on,

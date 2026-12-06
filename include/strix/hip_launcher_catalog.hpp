@@ -89,7 +89,7 @@ struct HipLauncherCatalogConfig {
     // Fast prefill profile components (kFastPrefill* bits; zero for every other profile): the prefill
     // launchers' HC (hyper_mix), dense (GDN/QSA/shared expert) and routed MoE arithmetic.
     std::uint32_t fast_prefill_components = 0;
-    // Capability prompt WMMA families and operand selector (kFastPrefillCap* bits). They ride the unsplit
+    // Capability prompt WMMA families, operand and HC schedule (kFastPrefillCap* bits). They ride the unsplit
     // decode profile; only a known-prefix prefill owner reads them.
     std::uint32_t capability_prefill_f16 = 0;
     // Empty keeps the incumbent; otherwise one entry per layer for known-prefix prefill.

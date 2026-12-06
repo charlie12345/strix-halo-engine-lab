@@ -1794,7 +1794,7 @@ static int run_decode_entry(
                   options.known_prefix_prefill_rows ? rr::Reason::selected : rr::Reason::disabled, true, effective.serve_prefill_notice);
         if (!effective.arithmetic_fallback.empty())
             rr::lever("qwen.prefill_arithmetic", "auto", "fallback", rr::Reason::no_match, true, effective.arithmetic_fallback);
-        // Capability prompt route FP16 WMMA families (STRIX_QWEN_CAPABILITY_PROMPT_F16 / --profile turbo): each family
+        // Capability prompt route FP16 WMMA families (STRIX_QWEN_CAPABILITY_PROMPT_F16=1): each family
         // engaged or declined with its reason.
         if (!options.capability_prompt_f16_receipt.empty())
             rr::lever("qwen.capability_prompt_f16", options.capability_prompt_f16_request ? "explicit" : "tier",

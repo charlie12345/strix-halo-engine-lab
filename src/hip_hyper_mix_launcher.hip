@@ -37,6 +37,7 @@
 #include "core/hc_geometry.hpp"
 #include "core/hc_prefill_down.hpp"
 #include "core/lowprec_hip/iu8_wmma.hpp"
+#include "core/hc_prefill_fold.hpp"
 #include "hip_hc_geometries.hpp"
 #include "core/hc_lane_chain.hpp"
 #include "strix/model/bind.hpp"
@@ -6549,15 +6550,17 @@ struct Qpf2kSaved {
 
 bool hyper_mix_known_prefill_rows_launch_folded(std::span<const ExecutionDispatchContext> combine_rows,
     std::span<const ExecutionDispatchContext> inject_rows, std::span<const ExecutionDispatchContext> rows,
-    const HipHyperMixLauncherConfig& config, const HipElementwiseLauncherConfig& elementwise) {
+    const HipHyperMixLauncherConfig& config, const HipElementwiseLauncherConfig& elementwise,
+    const std::function<float*(std::uint64_t)>& reserve_workspace) {
     require_canonical_residual(config, "folded prefill rows");
-    const bool combine = !combine_rows.empty();
+    const bool combine = !combine_rows.empty(), capability = static_cast<bool>(reserve_workspace);
+    const bool supported_form = capability ? hc_prompt_wmma_geometry(config.hidden_size, config.hc_count, config.lowrank) :
+        (config.hidden_size == kInjectNormHidden && config.hc_count == kInjectNormStreams && fast_output_kernel() == 1U);
     // Partial blocks (STRIX_QPF2K_SCHED bit 4: the first tokens.size() rows of the T arena, a multiple of 8) fold like
     // full ones; the prefill elementwise admission needs 16 rows or more.
-    if (rows.size() < 16U || rows.size() % 8U || !config.fast_prefill_wmma || config.activation != HipActivationStorage::bf16 || elementwise.activation != config.activation ||
-        elementwise.hidden_size != config.hidden_size || elementwise.hc_count != config.hc_count || config.hidden_size != kInjectNormHidden ||
-        config.hc_count != kInjectNormStreams || inject_rows.size() != rows.size() || (combine && combine_rows.size() != rows.size()) ||
-        fast_output_kernel() != 1U)
+    if (!core::hc::prefill_fold_rows(rows.size()) || !config.fast_prefill_wmma || config.activation != HipActivationStorage::bf16 || elementwise.activation != config.activation ||
+        elementwise.hidden_size != config.hidden_size || elementwise.hc_count != config.hc_count || !supported_form ||
+        inject_rows.size() != rows.size() || (combine && combine_rows.size() != rows.size()))
         return qpf2k_decline("configuration");
     // The fold replaces the plain FP32 norm only (no other norm form or self-check of the separate launches).
     static const bool other_forms = [] {
@@ -6586,7 +6589,11 @@ bool hyper_mix_known_prefill_rows_launch_folded(std::span<const ExecutionDispatc
     if (at(in.output) != at(r.input[0]) || in.output_stride != input_stride) return qpf2k_decline("the HC step does not read the injected streams");
     if (combine && (at(cb.output) != at(in.second) || cb.output_stride != in.second_stride))
         return qpf2k_decline("the inject does not read the combined rows");
-    constexpr std::uint64_t width = kHcWidth * 2U, hidden = kHcHidden * 2U, workspace = (kHcWidth + kHcRank) * 4U;
+    if (p.norm_manifest->ggml_type != 0U || p.norm_runtime->address % 16U)
+        return qpf2k_decline("HC norm weights not 16-byte aligned FP32");
+    const std::uint64_t hidden = std::uint64_t{config.hidden_size} * 2U, width = hidden * config.hc_count;
+    const std::uint64_t workspace = (width / 2U + config.lowrank) * sizeof(float);
+    const std::uint64_t gate_bytes = std::uint64_t{config.hc_count} * sizeof(float);
     const auto aligned = [&](const void* x, std::uint64_t stride) { return at(x) % 16U == 0U && stride % 16U == 0U; };
     if (!aligned(in.first, in.first_stride) || !aligned(in.second, in.second_stride) || !aligned(in.output, in.output_stride) ||
         !aligned(wide.normalized, wide.normalized_stride) || at(in.weights) % 4U || in.weights_stride % 4U ||
@@ -6600,7 +6607,7 @@ bool hyper_mix_known_prefill_rows_launch_folded(std::span<const ExecutionDispatc
     };
     const auto overlap = [](Extent x, Extent y) { return x.low < y.high && y.low < x.high; };
     const Extent streams = extent(in.output, in.output_stride, width), hyper = extent(in.first, in.first_stride, width),
-        gates = extent(in.weights, in.weights_stride, 16U), normalized = extent(wide.normalized, wide.normalized_stride, workspace);
+        gates = extent(in.weights, in.weights_stride, gate_bytes), normalized = extent(wide.normalized, wide.normalized_stride, workspace);
     const Extent shared = combine ? extent(cb.first, cb.first_stride, hidden) : extent(in.second, in.second_stride, hidden);
     const Extent routed = combine ? extent(cb.second, cb.second_stride, hidden) : Extent{0U, 0U};
     const Extent combined = combine ? extent(cb.output, cb.output_stride, hidden) : Extent{0U, 0U};
@@ -6628,9 +6635,10 @@ bool hyper_mix_known_prefill_rows_launch_folded(std::span<const ExecutionDispatc
         private_workspace = private_workspace || overlap(normalized, x);
     const HyperWideRows arena_wide = wide;
     if (private_workspace) {
-        constexpr std::uint64_t pitch = workspace;  // 42,240 bytes, a multiple of 16
-        wide.normalized = qpf2k_hc_workspace(hip_execution_stream(), pitch * count);
-        wide.normalized_stride = pitch;
+        wide.normalized = capability ? reserve_workspace(workspace * count) :
+            qpf2k_hc_workspace(hip_execution_stream(), workspace * count);
+        if (!wide.normalized) return qpf2k_decline("owner HC workspace unavailable");
+        wide.normalized_stride = workspace;
         qpf2k_private_workspaces.fetch_add(1U, std::memory_order_relaxed);
         if (std::getenv("STRIX_QPF2K_HC_VERBOSE")) std::fprintf(stderr, "qpf2k HC fold private workspace rows %u\n", count);
     }
@@ -6642,7 +6650,6 @@ bool hyper_mix_known_prefill_rows_launch_folded(std::span<const ExecutionDispatc
     a.combined = combine ? static_cast<std::uint16_t*>(cb.output) : nullptr; a.combined_stride = combine ? cb.output_stride : 0U;
     a.streams = static_cast<std::uint16_t*>(in.output); a.streams_stride = in.output_stride;
     a.normalized = wide.normalized; a.normalized_stride = wide.normalized_stride;
-    if (p.norm_manifest->ggml_type != 0U || p.norm_runtime->address % 16U) return qpf2k_decline("HC norm weights not 16-byte aligned FP32");
     a.norm = reinterpret_cast<const float*>(p.norm_runtime->address);
     a.count = count; a.hidden_size = config.hidden_size; a.epsilon = config.rms_epsilon;
     if (qpf2k_hc_recompute_view(prepared, wide, config, true)) {
@@ -6657,7 +6664,7 @@ bool hyper_mix_known_prefill_rows_launch_folded(std::span<const ExecutionDispatc
     tile_rows.tiles = 1U;
     const auto stream = hip_execution_stream();
     const auto run = [&] {
-        qpf2k_launch_inject_norm(a, combine, stream);
+        qpf2k_launch_inject_norm(a, combine, config, stream);
         check_hip(hipGetLastError(), "qpf2k HC folded inject + norm launch");
         launch_wide_hyper_rows(prepared, tile_rows, wide, config, tiles, true, true, true);
     };
@@ -6807,8 +6814,9 @@ const void* testing::wide_hyper_rows_test_low16() { return hcw_scratch().low16; 
 
 void testing::enqueue_qpf2k_inject_norm_test(const HipHyperMixLauncherConfig& config, const Qpf2kInjectNormTestViews& v, bool reference,
     hipStream_t stream) {
-    if (config.hidden_size != kInjectNormHidden || config.hc_count != kInjectNormStreams || !v.rows ||
-        !v.hyper || !v.streams || !v.hidden || !v.gates || !v.normalized || !v.norm || (v.routed && !v.combined))
+    if (!hc_prompt_wmma_geometry(config.hidden_size, config.hc_count, config.lowrank) || !v.rows ||
+        !v.hyper || !v.streams || !v.hidden || !v.gates || !v.normalized || !v.norm || (v.routed && !v.combined) ||
+        (v.recompute_inverse && !hc_fast_geometry(config.hidden_size, config.hc_count, config.lowrank)))
         throw std::invalid_argument("qpf2k inject norm test views invalid");
     const bool combine = v.routed != nullptr;
     const auto row = [](const void* base, std::uint64_t stride, std::uint32_t r) {
@@ -6828,7 +6836,7 @@ void testing::enqueue_qpf2k_inject_norm_test(const HipHyperMixLauncherConfig& co
             a.mirror = reinterpret_cast<std::uint16_t*>(a.normalized); a.mirror_stride = a.normalized_stride;
         }
         a.norm = v.norm; a.count = v.rows; a.hidden_size = config.hidden_size; a.epsilon = config.rms_epsilon;
-        qpf2k_launch_inject_norm(a, combine, stream);
+        qpf2k_launch_inject_norm(a, combine, config, stream);
         check_hip(hipGetLastError(), "qpf2k inject norm test launch");
         return;
     }

@@ -38,8 +38,8 @@ The WMMA switch applies only to admitted FAST or TURBO routes. Pass
 window, matching tile and row coverage across arms, an execution witness in
 both FAST arms, and the normal route-file replay evidence.
 
-On the same capability prompt route, `--profile turbo` (or
-`STRIX_QWEN_CAPABILITY_PROMPT_F16=1` under FAST; `=0` turns it off) runs the
+On the same capability prompt route, `STRIX_QWEN_CAPABILITY_PROMPT_F16=1`
+under FAST or TURBO runs the
 dense projections (GDN in/out, QSA q|k|v/out, shared expert) on the FP16
 WMMA forms (`launch_dense_f16`, or its same-bits `STRIX_QPF2K_DENSE` tiled
 form) for each family whose widths those kernels take and whose sites reach
@@ -54,6 +54,15 @@ output-2 WMMA output). EXACT and quality never take it. The `qwen prompt
 capability` stderr line and the `qwen.capability_prompt_f16` route-receipt
 lever list every family as `engaged`, `launcher-gated:<gate>` (HC) or
 `declined:<reason>`; the arithmetic has its own profile-pair identity.
+
+With a capability HC family admitted, `STRIX_PREFILL_HC_INJECT_NORM=1`
+requests the fused MoE combine, residual injection and next HC RMS normalization.
+It defaults to 0. The fused kernel writes the BF16 residual streams and FP32
+normalized rows for the existing down, injection-dot and up forms. The owner
+provides stream-local scratch when the arena's workspace overlaps a live
+input. It submits the separate launches for small or nonuniform chunks, observable
+intermediate steps, unavailable scratch, other norm forms and split or segmented
+prefill. Device identity and launch-time qualification are pending.
 
 ## Execution
 

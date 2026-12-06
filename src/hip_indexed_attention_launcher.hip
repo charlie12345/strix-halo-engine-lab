@@ -3702,15 +3702,17 @@ template <unsigned Rows> struct QsaInputRowsSite {
     q8_rows::Segments segments;
     std::uint32_t width, outputs;
     float* output[5][Rows];
-    unsigned compact_segments = 0;
     __device__ static float coefficient(unsigned scale, std::int8_t code) { return qsa_rows_coefficient(scale, code); }
     __device__ static void fma(float& acc, float c, float x) { acc += x * c; }
     __device__ static float add(float lower, float upper) { return qsa_rows_tree_add(lower, upper); }
-    __device__ void store(std::uint32_t out, unsigned r, float value) const {
+    // Storage trait: Compact=false (this FP32 form) has no BF16 branch; QsaCompactInputSite passes true and its mask.
+    template <bool Compact>
+    __device__ void store_form(std::uint32_t out, unsigned r, float value, unsigned compact_segments) const {
         unsigned m; std::uint32_t row;
         static_cast<void>(q8_rows::segment_row(segments, out, width, m, row));
-        RoundedStageImage{output[m][r], compact_prefill_segment(compact_segments, m)}[row] = round_bf16(value);
+        RoundedStageImage{output[m][r], Compact && compact_prefill_segment(compact_segments, m)}[row] = round_bf16(value);
     }
+    __device__ void store(std::uint32_t out, unsigned r, float value) const { store_form<false>(out, r, value, 0U); }
 };
 template <unsigned Rows, class InputType = float> struct QsaOutputRowsSite {
     static constexpr unsigned turbo_group = strix::onfly_i4::qsa_io;  // TURBO+ onfly INT4 g64 decode (q8_rows/iu4)
@@ -3737,12 +3739,14 @@ struct QsaInputTiledSite {
     std::uint32_t width, outputs;
     unsigned char* output0[5];
     std::uint64_t output_stride;
-    unsigned compact_segments = 0;
-    __device__ void store(std::uint32_t out, std::uint32_t r, float value) const {
+    // Storage trait as QsaInputRowsSite::store_form.
+    template <bool Compact>
+    __device__ void store_form(std::uint32_t out, std::uint32_t r, float value, unsigned compact_segments) const {
         unsigned m; std::uint32_t row;
         static_cast<void>(q8_rows::segment_row(segments, out, width, m, row));
-        RoundedStageImage{output0[m] + r * output_stride, compact_prefill_segment(compact_segments, m)}[row] = round_bf16(value);
+        RoundedStageImage{output0[m] + r * output_stride, Compact && compact_prefill_segment(compact_segments, m)}[row] = round_bf16(value);
     }
+    __device__ void store(std::uint32_t out, std::uint32_t r, float value) const { store_form<false>(out, r, value, 0U); }
     // Vector epilogue (STRIX_QPF2K_DENSE_VEC_SITES bit 4): four rounded values from one segment.
     static constexpr unsigned dense_vector_store = 4U;
     bool vector_store_supported() const {
@@ -3751,10 +3755,11 @@ struct QsaInputTiledSite {
             if (reinterpret_cast<std::uintptr_t>(output0[m]) % 16U || segments.first[m] % 4U) return false;
         return true;
     }
-    __device__ void store4(std::uint32_t out, std::uint32_t r, q8_rows::tiled::f4 value) const {
+    template <bool Compact>
+    __device__ void store4_form(std::uint32_t out, std::uint32_t r, q8_rows::tiled::f4 value, unsigned compact_segments) const {
         unsigned m; std::uint32_t row;
         static_cast<void>(q8_rows::segment_row(segments, out, width, m, row));
-        if (compact_prefill_segment(compact_segments, m)) {
+        if (Compact && compact_prefill_segment(compact_segments, m)) {
             q8_rows::tiled::store4_u16(reinterpret_cast<std::uint16_t*>(output0[m] + r * output_stride) + row,
                 float_to_bf16(value.x), float_to_bf16(value.y), float_to_bf16(value.z), float_to_bf16(value.w));
             return;
@@ -3762,7 +3767,37 @@ struct QsaInputTiledSite {
         const q8_rows::tiled::f4 rounded{round_bf16(value.x), round_bf16(value.y), round_bf16(value.z), round_bf16(value.w)};
         *reinterpret_cast<q8_rows::tiled::f4*>(output0[m] + r * output_stride + 4ULL * row) = rounded;
     }
+    __device__ void store4(std::uint32_t out, std::uint32_t r, q8_rows::tiled::f4 value) const { store4_form<false>(out, r, value, 0U); }
 };
+// BF16 storage form of a QSA input site (STRIX_QPF2K_COMPACT_INPUTS): the same site with Compact=true and the per-segment
+// BF16 mask. Instantiated only in builds with STRIX_HIP_COMPACT_PREFILL_STORAGE (launch_qsa_input_site), so the FP32
+// forms keep their own registers and scratch in every build, and a build with both forms adds these as new instances.
+template <class Base> struct QsaCompactInputSite : Base {
+    unsigned compact_segments = 0U;
+    __device__ void store(std::uint32_t out, std::uint32_t r, float value) const {
+        this->template store_form<true>(out, r, value, compact_segments);
+    }
+    __device__ void store4(std::uint32_t out, std::uint32_t r, q8_rows::tiled::f4 value) const
+        requires requires { Base::dense_vector_store; }
+    {
+        this->template store4_form<true>(out, r, value, compact_segments);
+    }
+};
+// Launches `site` in its FP32 form, or its BF16 storage form when a segment holds BF16 images.
+template <class Site, class Launch> void launch_qsa_input_site(const Site& site, unsigned compact_segments, Launch&& launch) {
+    if (compact_segments) {
+        if constexpr (kCompactPrefillStorage) {
+            auto compact = std::make_unique<QsaCompactInputSite<Site>>();
+            static_cast<Site&>(*compact) = site;
+            compact->compact_segments = compact_segments;
+            launch(static_cast<const QsaCompactInputSite<Site>&>(*compact));
+            return;
+        } else {
+            throw std::invalid_argument(std::string("STRIX_QPF2K_COMPACT_INPUTS=1 needs a build with ") + kCompactPrefillStorageOption);
+        }
+    }
+    launch(site);
+}
 template <class InputType = float> struct QsaOutputTiledSite {
     using Input = InputType;
     // STRIX_QPF2K_DENSE_VEC_SITES bit 8 / STRIX_QPF2K_DENSE_LEAN_SITES bit 8 (lean pinned form 4; BF16 input rows only).
@@ -5664,10 +5699,9 @@ void launch_qsa_rows_input(bool prefetch, bool a8, const QsaRowsInputViews<Rows>
             for (unsigned r = 0; r < Rows; ++r) site.output[m][r] = views.output[m][r];
         }
         site.segments.count = views.count;
-        site.compact_segments = views.compact_segments;
         for (unsigned r = 0; r < Rows; ++r) site.input[r] = views.input[r];
         site.width = hidden; site.outputs = views.first[views.count];
-        q8_rows::launch(site, true, stream, any_order);
+        launch_qsa_input_site(site, views.compact_segments, [&](const auto& form) { q8_rows::launch(form, true, stream, any_order); });
         return;
     }
     if constexpr (Rows > 8U) if (Kind != WeightKind::q8_0 || !(prefetch || a8)) {
@@ -5748,10 +5782,9 @@ void launch_qsa_rows_input(bool prefetch, bool a8, const QsaRowsInputViews<Rows>
             for (unsigned r = 0; r < Rows; ++r) site.output[m][r] = views.output[m][r];
         }
         site.segments.count = views.count;
-        site.compact_segments = views.compact_segments;
         for (unsigned r = 0; r < Rows; ++r) site.input[r] = views.input[r];
         site.width = hidden; site.outputs = views.first[views.count];
-        q8_rows::launch(site, a8, stream, any_order);
+        launch_qsa_input_site(site, views.compact_segments, [&](const auto& form) { q8_rows::launch(form, a8, stream, any_order); });
         return;
     }
     if (any_order)
@@ -7196,11 +7229,11 @@ unsigned enqueue_qsa_prefill_dense_inputs(const std::vector<QsaKnownRows<8U>>& t
         &WorkspacePointers::q_gate, &WorkspacePointers::current_k, &WorkspacePointers::current_v};
     const auto launch = [&](unsigned begin, unsigned end, bool g64) {
         auto site = std::make_unique<QsaInputRowsSite<W>>();
-        unsigned mask = 0U;
+        unsigned mask = 0U, compact_segments = 0U;
         for (unsigned m = begin; m < end; ++m) {
             if (matrices[m]->manifest->ggml_type != 8U) continue;
             const auto g = site->segments.count++;
-            if (a.workspace.compact_qsa_inputs && m >= 2U) site->compact_segments |= 1U << g;
+            if (a.workspace.compact_qsa_inputs && m >= 2U) compact_segments |= 1U << g;
             site->segments.weights[g] = reinterpret_cast<const unsigned char*>(matrices[m]->runtime->address);
             site->segments.first[g + 1U] = site->segments.first[g] + outputs[m];
             for (unsigned r = 0; r < W; ++r) site->output[g][r] = tiles[first + r / 8U].row[r % 8U].workspace.*targets[m];
@@ -7209,7 +7242,9 @@ unsigned enqueue_qsa_prefill_dense_inputs(const std::vector<QsaKnownRows<8U>>& t
         if (!mask) return 0U;
         for (unsigned r = 0; r < W; ++r) site->input[r] = reinterpret_cast<const void*>(tiles[first + r / 8U].row[r % 8U].input.address);
         site->width = a.hidden; site->outputs = site->segments.first[site->segments.count];
-        q8_rows::launch_prefill(*site, true, config.dense_f16_prefill, hip_execution_stream(), false, g64);
+        launch_qsa_input_site(*site, compact_segments, [&](const auto& form) {
+            q8_rows::launch_prefill(form, true, config.dense_f16_prefill, hip_execution_stream(), false, g64);
+        });
         check_hip(hipGetLastError(), "QSA prefill dense A8 input projection launch");
         return mask;
     };
@@ -7254,6 +7289,7 @@ std::uint32_t enqueue_qsa_prefill_tiled_inputs(const std::vector<QsaKnownRows<8U
     const std::array<float* WorkspacePointers::*, 5> targets{&WorkspacePointers::index_query, &WorkspacePointers::current_index_key,
         &WorkspacePointers::q_gate, &WorkspacePointers::current_k, &WorkspacePointers::current_v};
     QsaInputTiledSite site{};
+    unsigned compact_segments = 0U;
     std::uint64_t si = 0, so = 0;
     if (!qsa_prefill_uniform(tiles, rows, [](const auto& row) { return reinterpret_cast<const void*>(row.input.address); }, si)) return 0U;
     unsigned mask = 0U;
@@ -7269,14 +7305,14 @@ std::uint32_t enqueue_qsa_prefill_tiled_inputs(const std::vector<QsaKnownRows<8U
         site.segments.weights[g] = reinterpret_cast<const unsigned char*>(matrices[m]->runtime->address);
         site.segments.first[g + 1U] = site.segments.first[g] + outputs[m];
         site.output0[g] = reinterpret_cast<unsigned char*>(a.workspace.*target);
-        if (a.workspace.compact_qsa_inputs && m >= 2U) site.compact_segments |= 1U << g;
+        if (a.workspace.compact_qsa_inputs && m >= 2U) compact_segments |= 1U << g;
         mask |= 1U << m;
     }
     if (!mask) return 0U;
     site.input0 = reinterpret_cast<const unsigned char*>(a.input.address); site.input_stride = si; site.output_stride = so;
     site.width = a.hidden; site.outputs = site.segments.first[site.segments.count];
     if (!q8_rows::tiled::supported(site, rows)) return 0U;
-    q8_rows::tiled::launch(site, rows, hip_execution_stream());
+    launch_qsa_input_site(site, compact_segments, [&](const auto& form) { q8_rows::tiled::launch(form, rows, hip_execution_stream()); });
     check_hip(hipGetLastError(), "QSA prefill tiled input projection launch");
     if (mask != 0x1fU)
         for (std::uint32_t r = 0; r < rows; r += 64U) enqueue_qsa_prefill_projection<64U>(tiles, r / 8U, config, 1U, nullptr, mask);

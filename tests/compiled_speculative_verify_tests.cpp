@@ -621,7 +621,7 @@ void known_prefix_prefill_tests(const strix::ModelContract& model) {
         for(bool partial:{false,true}) for(bool early:{false,true}) {
         if(partial && (rows%8U || policy==P::all_rows)) continue;
         KnownRuntimeFixture f(model,true,mixed);
-        strix::KnownPrefillRequest request;request.logical_rows=partial?rows+16U:rows;request.r2_shared_expert=true;request.r2_gdn=true;
+        strix::KnownPrefillRequest request;request.compact_prefill_storage_built=true;request.logical_rows=partial?rows+16U:rows;request.r2_shared_expert=true;request.r2_gdn=true;
         request.r2_gdn_f32_gates=mixed;request.output_policy=policy;
         request.workspace_budget_bytes=UINT64_MAX;request.host_metadata_payload_budget_bytes=UINT64_MAX;
         const auto prefill=strix::compile_known_prefix_prefill(model,f.source.serial,f.source.manifest,f.source.access,request);
@@ -712,7 +712,7 @@ void known_prefix_prefill_tests(const strix::ModelContract& model) {
     }
     {
         KnownRuntimeFixture f(model,true,true);
-        strix::KnownPrefillRequest request;request.logical_rows=16;request.r2_shared_expert=true;request.r2_gdn=true;request.r2_gdn_f32_gates=true;
+        strix::KnownPrefillRequest request;request.compact_prefill_storage_built=true;request.logical_rows=16;request.r2_shared_expert=true;request.r2_gdn=true;request.r2_gdn_f32_gates=true;
         request.workspace_budget_bytes=UINT64_MAX;request.host_metadata_payload_budget_bytes=UINT64_MAX;
         const auto good=strix::compile_known_prefix_prefill(model,f.source.serial,f.source.manifest,f.source.access,request);
         for(unsigned fault=0;fault<6;++fault) {
@@ -790,7 +790,7 @@ void known_prefix_prefill_segment_tests(const strix::ModelContract& model) {
     const std::vector<std::uint32_t> sizes{16U,32U,24U};
     const std::vector<std::uint32_t> lead_in{0U,3U,5U};
     const auto request_for=[&](std::uint32_t rows,P policy) {
-        strix::KnownPrefillRequest request;request.logical_rows=rows;request.r2_shared_expert=true;request.r2_gdn=true;
+        strix::KnownPrefillRequest request;request.compact_prefill_storage_built=true;request.logical_rows=rows;request.r2_shared_expert=true;request.r2_gdn=true;
         request.r2_gdn_f32_gates=true;request.output_policy=policy;request.exact_memory=false;
         request.workspace_budget_bytes=UINT64_MAX;request.host_metadata_payload_budget_bytes=UINT64_MAX;
         return request;
@@ -1618,7 +1618,7 @@ void known_window_trellis_profile_tests(const strix::ModelContract& model) {
 void grouped_moe_prefill_budget_tests() {
     const auto model = strix::ModelContract::qwen4_35b_a3b();
     const auto fixture = make_known_fixture(model, 0U, true, false, false, 8U, 0xffffffffU, true);
-    strix::KnownPrefillRequest request;
+    strix::KnownPrefillRequest request;request.compact_prefill_storage_built=true;
     request.logical_rows = 48U;
     request.r2_shared_expert = true;
     request.routed_expert_union = true;
@@ -1705,7 +1705,7 @@ void known_window_qsa_tests(const strix::ModelContract& model) {
         bool rejected=false;try{operation();}catch(const std::invalid_argument&){rejected=true;}expect(rejected,message);
     };
     {
-        strix::KnownPrefillRequest request;request.logical_rows=64;request.r2_shared_expert=true;request.r2_gdn=true;
+        strix::KnownPrefillRequest request;request.compact_prefill_storage_built=true;request.logical_rows=64;request.r2_shared_expert=true;request.r2_gdn=true;
         request.qsa_rows=true;request.full_qsa_score_ring_entry=true;request.output_policy=strix::KnownWindowOutputPolicy::terminal_row;
         request.workspace_budget_bytes=UINT64_MAX;request.host_metadata_payload_budget_bytes=UINT64_MAX;
         const auto plan=strix::compile_known_prefix_prefill(model,fixture.serial,fixture.manifest,fixture.access,request);
@@ -1719,6 +1719,29 @@ void known_window_qsa_tests(const strix::ModelContract& model) {
         expect(plan.compact_qsa_output_savings==(strix::compact_stage_images_enabled()?12288U:0U),"compact output follows its startup switch");
         expect(plan.compact_qsa_input_savings==(strix::compact_qsa_inputs_enabled()?26624U:0U),
             "compact inputs follow their explicit startup switch");
+        {   // Plan-time admission against the build capability, independent of this binary's option.
+            using A=strix::CompactPrefillAdmission;
+            static_assert(strix::compact_prefill_admission(false,false)==A::off && strix::compact_prefill_admission(false,true)==A::off);
+            static_assert(strix::compact_prefill_admission(true,true)==A::admitted && strix::compact_prefill_admission(true,false)==A::refused_build);
+            const bool images=strix::compact_stage_images_enabled();
+            expect(strix::compact_qsa_input_savings(model,images,A::off)==0U,"QSA input storage off saves nothing");
+            expect(strix::compact_qsa_input_savings(model,images,A::admitted)==26624U,"capability present: full-T input images save their rows");
+            expect(strix::compact_qsa_input_savings(model,false,A::admitted)!=0U,"input images do not depend on the output image switch");
+            reject([&]{static_cast<void>(strix::compact_qsa_input_savings(model,images,A::refused_build));},
+                "capability absent: the plan refuses the explicit request");
+            expect(strix::compact_qsa_inputs_admission(true)!=A::refused_build && strix::compact_qsa_inputs_admission(false)!=A::admitted,
+                "the startup switch resolves through the shared admission");
+            auto absent=request;absent.compact_prefill_storage_built=false;
+            if(strix::compact_qsa_inputs_enabled())
+                reject([&]{static_cast<void>(strix::compile_known_prefix_prefill(model,fixture.serial,fixture.manifest,fixture.access,absent));},
+                    "capability absent: compile_known_prefix_prefill refuses the explicit request before any arena");
+            else expect(strix::compile_known_prefix_prefill(model,fixture.serial,fixture.manifest,fixture.access,absent).prefill_execution_identity==
+                    plan.prefill_execution_identity,"capability absent without the request: the default plan is unchanged");
+            auto closed=request;closed.full_qsa_score_ring_entry=false;
+            const auto closed_plan=strix::compile_known_prefix_prefill(model,fixture.serial,fixture.manifest,fixture.access,closed);
+            expect(closed_plan.compact_qsa_input_savings==0U && closed_plan.compact_qsa_output_savings==0U,
+                "only the full-T score-ring owner binds compact QSA images");
+        }
         const auto savings = plan.compact_qsa_output_savings + plan.compact_qsa_input_savings;
         expect(plan.prefill_kernel_plan_identity==fp32_images.prefill_kernel_plan_identity,
             "compact storage does not change numerical identity");
@@ -1831,7 +1854,7 @@ void known_window_qsa_tests(const strix::ModelContract& model) {
     }
     {
         KnownRuntimeFixture f(model,true,true,8U,false,strix::KnownWindowOutputPolicy::terminal_row,false,true);
-        strix::KnownPrefillRequest request;request.logical_rows=16;request.r2_shared_expert=true;request.r2_gdn=true;
+        strix::KnownPrefillRequest request;request.compact_prefill_storage_built=true;request.logical_rows=16;request.r2_shared_expert=true;request.r2_gdn=true;
         request.r2_gdn_f32_gates=true;request.qsa_rows=true;request.full_qsa_score_ring_entry=true;
         request.output_policy=strix::KnownWindowOutputPolicy::terminal_row;
         request.workspace_budget_bytes=UINT64_MAX;request.host_metadata_payload_budget_bytes=UINT64_MAX;

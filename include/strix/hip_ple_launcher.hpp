@@ -126,6 +126,12 @@ bool enqueue_ple_projection_pair(int mode, const std::uint16_t* input, const voi
 // 256-leaf summation tree); width % 32 == 0 for wave8. Bit-exactness fixture only.
 void enqueue_ple_q8_projection(bool wave8,const std::uint16_t* input,const void* q8,std::uint32_t input_width,
     std::uint32_t output_width,float* output,void* stream);
+// Raw PLE BF16 projection of rows inputs (input_stride elements apart; 16-byte aligned rows,
+// input_width % 8 == 0) to rows x output_width FP32 (row stride output_width). rows_form binds the
+// launcher's BF16 rows shapes (wide groups of 64 rows, then groups of up to 8 rows); otherwise one
+// launch_projection_by_kind per row (the production per-row path). Bit-exactness fixture only.
+void enqueue_ple_bf16_projection_rows(bool rows_form, const std::uint16_t* input, std::uint32_t input_stride,
+    const void* bf16, std::uint32_t input_width, std::uint32_t output_width, std::uint32_t rows, float* output, void* stream);
 // PLE tail (key/query gate, gated value, grouped norm, causal convolution and residual) of `rows`
 // consecutive rows. keys: rows x hidden*hc FP32 (overwritten); values: rows x hidden FP32; input and
 // output: rows of hidden*hc BF16 at their element strides; conv_state: hidden*hc x history BF16,

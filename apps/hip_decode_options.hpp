@@ -409,6 +409,12 @@ struct Options {
     // STRIX_QWEN_PROMPT_MOE_WMMA=1 (FAST/TURBO tier only, unqualified): the grouped prompt MoE runs on the K-quant FP16
     // WMMA envelope instead of the exact chain (fast component kFastPrefillMoeKQuant). Never on EXACT/quality.
     bool prompt_moe_wmma = false;
+    // STRIX_QWEN_CAPABILITY_PROMPT_F16 (read once by parse_options: absent = the tier default, 1 = on, 0 = off) and its
+    // resolution (resolve_capability_profile): the kFastPrefillCap* families whose kernels admit the contract geometry
+    // run the FP16 WMMA prompt arithmetic. TURBO takes it by default; FAST only on the explicit 1; never EXACT/quality.
+    std::optional<bool> capability_prompt_f16_request;
+    std::uint32_t capability_prompt_f16 = 0;
+    std::string capability_prompt_f16_receipt;
     bool capability_wave8_lm_head = false;
     bool capability_wave8_qsa_output = false;
     strix::DecodeNumericalProfile numerical_profile = strix::DecodeNumericalProfile::exact_v5;
@@ -1015,7 +1021,8 @@ inline strix::NumericalProfilePair numerical_profile_pair(const Options& options
     return {prefill, options.numerical_profile,
         (strix::numerical_profile_fast_prefill(prefill) ? (options.prefill_fast_components.value_or(strix::kFastPrefillAll) |
             (options.prefill_moe_route_bf16 ? strix::kFastPrefillMoeRouteBF16 : 0U)) : 0U) |
-        (options.prompt_moe_wmma ? strix::kFastPrefillMoeKQuant : 0U)};
+        (options.prompt_moe_wmma ? strix::kFastPrefillMoeKQuant : 0U) |
+        (options.capability_prompt_f16 & strix::kFastPrefillCapF16)};
 }
 
 // A split pair is admitted only where the code runs it: the tiled known-prefix prefill
@@ -4380,6 +4387,8 @@ inline Options parse_options(
         qwen_lever::parse_grouped_moe_switch(strix::envcfg::lookup_unrecorded("STRIX_QWEN_PROMPT_GROUPED_MOE"));
     options.prompt_moe_wmma_request =
         strix::envcfg::flag("STRIX_QWEN_PROMPT_MOE_WMMA", false, strix::EnvFlagMatch::exact);
+    options.capability_prompt_f16_request =
+        qwen_lever::parse_prompt_f16_switch(strix::envcfg::text("STRIX_QWEN_CAPABILITY_PROMPT_F16"));
     // EXACT stays exact by construction: the explicit A8 set under --profile exact/quality is refused here, once.
     qwen_lever::check_switch_tier(options.lever_capability, lever_tier(options.product_profile.profile));
     return options;
@@ -4473,6 +4482,21 @@ inline OptimizationProfileResolution resolve_capability_profile(
         if (requested_wmma)
             result.prompt_capability_receipt += options.prompt_moe_wmma ? " moe_wmma=kquant-f16-fast-unqualified" :
                 tier_admits_wmma ? " moe_wmma=declined-no-grouped-moe" : " moe_wmma=declined-tier";
+        // FP16 WMMA prompt arithmetic of the dense (and HC) families on this route: TURBO default, FAST explicit opt-in.
+        options.capability_prompt_f16 = 0;
+        options.capability_prompt_f16_receipt.clear();
+        if (qwen_lever::prompt_f16(options.capability_prompt_f16_request, tier) && options.prompt_rows_admitted) {
+            const auto f16 = qwen_lever::prompt_f16_families(model, prompt, cap);
+            options.capability_prompt_f16 = f16.families;
+            options.capability_prompt_f16_receipt = std::string("prompt_f16=") +
+                (options.capability_prompt_f16_request ? "explicit" : "turbo") + f16.receipt;
+        } else if (options.capability_prompt_f16_request == false && tier == qwen_lever::Tier::turbo)
+            options.capability_prompt_f16_receipt = "prompt_f16=off-explicit";
+        else if (options.capability_prompt_f16_request == true)
+            options.capability_prompt_f16_receipt = options.prompt_rows_admitted ? "prompt_f16=declined-tier" :
+                "prompt_f16=declined-prompt-rows";
+        if (!options.capability_prompt_f16_receipt.empty())
+            result.prompt_capability_receipt += " " + options.capability_prompt_f16_receipt;
     }
     result.automatic_applied = true;
     const std::string base = fast ? "capability-fast-a8-v1" : "capability-exact-v1";

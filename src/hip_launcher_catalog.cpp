@@ -5,7 +5,7 @@
 #include "strix/execution_tensor_access.hpp"
 #include "strix/lane_chain_hyper_output.hpp"
 #include "strix/model/bind.hpp"
-#include "strix/model_data/qwen3_8_flash_next.hpp"
+#include "hip_hc_geometries.hpp"
 #include "strix/moe_q4k_a8_contract.hpp"
 #include "strix/q51_grouped_down_contract.hpp"
 
@@ -160,7 +160,10 @@ hyper_mix_config(
     config.prefetch_rows = prefetch_rows;
     config.prefetch_q8_output = prefetch_output;
     config.lane_chain_output = lane_chain;
-    config.splitk_projection = splitk;
+    // The split-K FP32 bodies of the HC routes are compiled for the fast-path geometries; a prompt-only WMMA geometry
+    // admitted under a split-K profile (validate_numerical_catalog_config) keeps its HC launcher on the non-split route
+    // and takes the split-K profile's prefill HC through the WMMA rows (fast_prefill).
+    config.splitk_projection = splitk && hc_geometries::fast(model.hidden_size, model.hc_count, model.hc_lowrank);
     config.splitk_deferred_norm = deferred_norm;
     config.splitk_projection_fp64 = splitk_fp64;
     config.arithmetic_stats = std::move(arithmetic_stats);
@@ -352,11 +355,8 @@ void validate_deferred_hc_catalog_model(const CompiledSerialExecution& compiled,
         throw std::invalid_argument("HC deferred normalization requires every canonical mixer without fallback");
 }
 
-// Wide HC geometry the split-K HC projection kernels are instantiated for (the same description the HIP
-// hyper-mix launcher binds: models/qwen3.8-flash-next.toml).
-constexpr std::uint32_t kHcSplitkHidden = model::narrow<std::uint32_t>(model_data::qwen3_8_flash_next::dims::hidden);
-constexpr std::uint32_t kHcSplitkStreams = model::narrow<std::uint32_t>(model_data::qwen3_8_flash_next::hc::count);
-constexpr std::uint32_t kHcSplitkRank = model::narrow<std::uint32_t>(model_data::qwen3_8_flash_next::hc::lowrank);
+// Wide HC geometries the HC kernels are instantiated for: the lists the HIP hyper-mix launcher compiles
+// (hip_hc_geometries.hpp, bound from models/<model>.toml).
 
 // A contract value wider than 32 bits saturates, so it fails every 32-bit envelope below.
 constexpr std::uint32_t dim32(std::uint64_t value) {
@@ -410,8 +410,14 @@ void validate_numerical_catalog_config(const ModelContract& model, const HipLaun
     // Each requested component is admitted against the model's own shape. The HC split-K/deferred kernels are
     // compiled for the wide HC geometry of a model description; the routed A8 recipes take runtime H/I/E/K inside
     // the shared C1 A8 and Q5_1 grouped-down contracts (their weight content is admitted at load and launch).
-    if ((config.splitk_hyper_projection || config.splitk_deferred_norm) &&
-        (model.hidden_size != kHcSplitkHidden || model.hc_count != kHcSplitkStreams || model.hc_lowrank != kHcSplitkRank))
+    // Split-K / deferred RMS: the fast-path geometries. A fast prefill profile (split-K FP32 HC decode sibling) also
+    // admits a prompt-only WMMA HC geometry: its prompt HC runs the WMMA rows and its HC launcher stays on the
+    // non-split route (hyper_mix_config), so no split-K body runs on a geometry it is not compiled for.
+    const bool hc_fast = hc_geometries::fast(model.hidden_size, model.hc_count, model.hc_lowrank);
+    const bool hc_prompt_wmma = numerical_profile_fast_prefill(config.numerical_profile) &&
+        (config.fast_prefill_components & kFastPrefillHc) != 0U &&
+        hc_geometries::prompt_wmma(model.hidden_size, model.hc_count, model.hc_lowrank);
+    if ((config.splitk_deferred_norm && !hc_fast) || (config.splitk_hyper_projection && !hc_fast && !hc_prompt_wmma))
         throw std::invalid_argument("HIP catalog HC split-K profile requires the compiled wide HC geometry");
     if (config.a8_down_q51 || config.a8_down_q80 || config.q5k_a8g32_gate_up) {
         const auto h = dim32(model.hidden_size), i = dim32(model.moe_intermediate_size),

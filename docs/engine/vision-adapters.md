@@ -335,6 +335,40 @@ images whose padded grids exceed 4096 tokens. The standalone tower gate requires
 at most 0.02 by default for both hidden and projected rows. It reports the worst row cosine for each. The CLI
 workload also covers media admission, prompt IDs and language-model logits on CPU, HIP and CUDA.
 
+## Qwen4 35B-A3B
+
+`src/qwen/vision/qwen_vision.{hpp,cpp}`, validator `qwen_vision::validate_vision`, host test `qwen-vision`. The
+geometry is the `[vision]` table of `models/qwen4-35b-a3b.toml` (the checkpoint's `config.json` `vision_config`);
+`qwen_model_description` checks the file against the generated header, and `require_qwen4_35b_a3b_tower` refuses a
+projector file of another tower before any weight is read.
+
+The tower ships as a separate GGUF projector file (`general.architecture = clip`, `clip.projector_type =
+qwen3vl_merger`, FP32 / FP16 / BF16). Read from the file: 27 blocks, width 1152, 16 heads (head dimension 72, which
+the HIP and CUDA towers take), LayerNorm with bias (epsilon 1e-6), fused qkv, out and MLP linears with bias, GELU
+(tanh) MLP 4304, patch 16 over two frames (two patch kernels, the image fills both), a learned 48 x 48 position table,
+the merger's LayerNorm (`v.post_ln`) as the tower's final norm, merger `mm.0` (4608 to 4608) and `mm.2` (4608 to
+2048). A DeepStack layer or tensor is refused.
+
+| Stage | Shared component | Model-specific code |
+|---|---|---|
+| Canvas and resample | `vision::smart_resize`, `vision::resize` (bicubic, antialias) | factor 32, 65,536 to 16,777,216 pixels, aspect ratio at most 200, no padding |
+| Normalise, patchify | `vision::normalize_div255`, `vision::patchify` (2 frames, 2x2 block order) | mean and standard deviation from the file |
+| Positions | `EncoderConfig::Pos::rope2d_plus_learned` | the learned table at `linspace(0, 47, n)` per axis (FP32 as the framework forms it), rotary `1 / 10000^(2 i / 36)`, row angles then column angles |
+| Blocks | shared encoder (host, HIP, CUDA) | tensor names; the two patch kernels joined as one `[width][channel][frame][y][x]` weight |
+| Merger | `MergeProjector` with `packed_cells` (four consecutive rows, feature `slot * 1152 + c`), GELU (exact) | the two linears |
+| Span | `SpanLayout` | image rows only; `<\|vision_start\|>` (248053) and `<\|vision_end\|>` (248054) are prompt tokens, one `<\|image_pad\|>` (248056) per row; `lm_pos = (0, row, column)` of the merged grid |
+| Prompt positions | `vision::mrope_positions`, `vision::mrope_axis`, `vision::mrope_angles` (`include/strix/vision/mrope.hpp`) | sections `[11, 11, 10]` interleaved, from `[rope]` |
+
+M-RoPE: a text token takes the next position on all three axes; an image span starting at position `p` gives its row
+`(p, p + row, p + column)`; the text after it continues at `p + max(rows, columns)`. A prompt without images keeps the
+1D positions, so the text path is unchanged. Generated tokens sit at `index + delta` (delta = next position - prompt
+length). The host test compares these with the reference rope-index formula on a two-image prompt.
+
+Open: the language model does not yet rotate with per-row (t, h, w) positions (the HIP and CUDA rotary tables are
+indexed by one position per row), so the splice, the `strix-hip-decode-token` CLI and the server's `image_url` parts
+are not wired; the Qwen4 projector file is not on the nodes (the `Qwen3.8-Flash-Next` file there has projection 2560
+and is refused).
+
 ## Image rows in the language model prefill
 
 An encoded image reaches the language model as rows of its hidden width that replace the embedding-table rows of

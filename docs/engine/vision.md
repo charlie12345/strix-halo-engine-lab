@@ -10,7 +10,8 @@ has an image tower adapter, a command-line path and a server path that are writt
 |---|---|
 | DeepSeek V4.1 | yes, on the pair, behind `--vision` |
 | GLM-5.3 Flash | draft: `strix-glm5-rank --embed-rows` and `strix-glm5-serve --vision`, tower on the CPU; the server runs on the pair (two images answered correctly), `--embed-rows` not yet run |
-| Qwen, MiniMax, Gemma | not yet |
+| Qwen4 35B-A3B | adapter and M-RoPE positions on the host (`qwen-vision` test); language-model splice, CLI and server not yet wired; projector file not on the nodes ([adapter](vision-adapters.md#qwen4-35b-a3b)) |
+| MiniMax, Gemma | not yet |
 
 ## Use
 

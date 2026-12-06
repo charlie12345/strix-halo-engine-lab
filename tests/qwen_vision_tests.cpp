@@ -388,7 +388,7 @@ void test_tower_and_span() {
             const unsigned y0 = static_cast<unsigned>(fy), x0 = static_cast<unsigned>(fx);
             const unsigned y1 = std::min<unsigned>(y0 + (fy > static_cast<float>(y0) ? 1U : 0U), kGrid - 1);
             const unsigned x1 = std::min<unsigned>(x0 + (fx > static_cast<float>(x0) ? 1U : 0U), kGrid - 1);
-            const double dy = fy - y0, dx = fx - x0;
+            const double dy = static_cast<double>(fy) - y0, dx = static_cast<double>(fx) - x0;
             for (unsigned k = 0; k < kW; ++k) {
                 const double e = w.pos_embed.at((y0 * kGrid + x0) * kW + k) * (1 - dy) * (1 - dx) +
                                  w.pos_embed.at((y0 * kGrid + x1) * kW + k) * (1 - dy) * dx +
@@ -415,8 +415,8 @@ void test_tower_and_span() {
     CHECK(rows.rows == 24 && rows.width == kP && rows.bf16.size() == 24U * kP);
     {
         const auto at = [](const std::vector<TensorData>& ts, const std::string& n) -> const std::vector<float>& {
-            for (const auto& t : ts)
-                if (t.name == n) return t.data;
+            for (const auto& td : ts)
+                if (td.name == n) return td.data;
             throw std::logic_error(n);
         };
         const auto& w1 = at(f.tensors, "mm.0.weight");

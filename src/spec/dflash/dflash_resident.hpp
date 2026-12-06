@@ -528,11 +528,12 @@ lowprec::TensorSchedule draft_tensor_schedule(const Target& target, profile::Nam
 
 // TURBO only, as the target's band: the drafter's 8-bit layer images run rows above kTensorW8A16MaxRows on the shared
 // row-band W8A8 body, so a wide lane pass projects each call as one chunk (not one per kTensorProjectionMaxRows rows).
-// The drafter proposes; target ids do not depend on its arithmetic.
+// The drafter proposes; target ids do not depend on its arithmetic. STRIX_DRAFT_W8A8_BAND=0 keeps the 64-row chunks.
 template <class Target>
 bool draft_w8a8_band(const Target& target, profile::Name tier) {
     if constexpr (requires { target.draft_w8a8_band(); })
-        return tier == profile::Name::turbo && target.draft_w8a8_band();
+        return tier == profile::Name::turbo && target.draft_w8a8_band() &&
+               envcfg::flag("STRIX_DRAFT_W8A8_BAND", true, EnvFlagMatch::exact);
     return false;
 }
 

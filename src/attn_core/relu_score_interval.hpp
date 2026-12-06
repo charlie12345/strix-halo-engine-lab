@@ -2,6 +2,8 @@
 
 #include <cstdint>
 
+#include "attn_core/select_index_shape.hpp"
+
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #define STRIX_SCORE_HD __host__ __device__
 #else
@@ -10,8 +12,9 @@
 
 namespace strix::attn_core::relu_interval {
 
-inline constexpr unsigned dimensions = 128;
-inline constexpr unsigned heads = 4;
+// The ReLU index shape of the described models (attn_core/select_index_shape.hpp).
+inline constexpr unsigned dimensions = select_index::relu.dim;
+inline constexpr unsigned heads = select_index::relu.heads;
 inline constexpr unsigned words = dimensions / 4;
 
 struct Vector {

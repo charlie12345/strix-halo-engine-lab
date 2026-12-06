@@ -45,13 +45,34 @@ __device__ __forceinline__ void lane_chunks(unsigned width, unsigned lane, const
     for (unsigned k = Chunk * lane; k < width; k += Chunk * wave_size) visit(k);
 }
 
+#if defined(__HIP__) || defined(__HIPCC__)
+// peer + own with the partner lane's value as src0 on gfx1151. A plain add is
+// commutative to the compiler, which picks the operand order per kernel (VOPD
+// pairing, register allocation; the xor 1 exchange does not always fold into a
+// DPP add). On NaN + NaN the hardware keeps one operand's payload, so that order
+// decides the result bits. Finite and infinite sums are unchanged (IEEE add
+// commutes). EXACT non-finite canonicalisation:
+// docs/architecture/06-quantization-and-numerics.md.
+__device__ __forceinline__ float add_peer_first(float peer, float own) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1151__)
+    float sum;
+    asm("v_add_f32 %0, %1, %2" : "=v"(sum) : "v"(peer), "v"(own));
+    return sum;
+#else
+    return peer + own;
+#endif
+}
+#endif
+
+// Lane sum xor 16, 8, 4, 2, 1; every kernel that binds it keeps the same bits,
+// NaN payloads included (add_peer_first).
 __device__ __forceinline__ float butterfly_sum(float value) {
 #if defined(__HIP__) || defined(__HIPCC__)
-    value += hip_wave32_dpp::xor32<16>(value);
-    value += hip_wave32_dpp::xor32<8>(value);
-    value += hip_wave32_dpp::xor32<4>(value);
-    value += hip_wave32_dpp::xor32<2>(value);
-    return value + hip_wave32_dpp::xor32<1>(value);
+    value = add_peer_first(hip_wave32_dpp::xor32<16>(value), value);
+    value = add_peer_first(hip_wave32_dpp::xor32<8>(value), value);
+    value = add_peer_first(hip_wave32_dpp::xor32<4>(value), value);
+    value = add_peer_first(hip_wave32_dpp::xor32<2>(value), value);
+    return add_peer_first(hip_wave32_dpp::xor32<1>(value), value);
 #else
     return cuda::core::butterfly(value);
 #endif

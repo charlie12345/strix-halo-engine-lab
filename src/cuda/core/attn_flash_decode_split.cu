@@ -22,7 +22,9 @@ namespace strix::cuda_core {
 namespace decode_split {
 
 constexpr unsigned kThreads = attn_split::kUnit;  // one key per thread in the score pass
-constexpr unsigned kDim = 128, kMaxGroup = 4, kWarps = kThreads / 32;
+// Width and group capacity of this body: the prepared-path users (strix/attn/head_shapes.hpp).
+constexpr unsigned kDim = ::strix::attn::head_shapes::kPreparedHeadDim;
+constexpr unsigned kMaxGroup = ::strix::attn::head_shapes::kPreparedSplitGroupCapacity, kWarps = kThreads / 32;
 constexpr unsigned kPairs = kDim / 2, kQuarters = kThreads / kPairs;
 constexpr unsigned kRecord = 2U + kDim;  // floats per (kv head, split, group row): m (log2 domain), l, o[kDim]
 static_assert(kThreads % kPairs == 0 && kQuarters >= 1 && kRecord % 2 == 0);

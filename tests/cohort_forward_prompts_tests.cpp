@@ -70,6 +70,22 @@ public:
 
     ForwardPromptRows forward_prompt_rows() const override { return limits_; }
     PromptPieceRule prompt_piece_rule() const override { return pieces; }
+    PrefillGroupCapacity prompt_group_capacity() const override { return packed_capacity; }
+    std::size_t packable_prompt_prefix(std::span<const CohortPrompt> members) const override {
+        return packs_prompts ? members.size() : 0U;
+    }
+    void prefill_packed_prompts(std::span<const CohortPrompt> members) override {
+        check(members.size() > 1U && members.size() <= packed_capacity.max_members_per_pass, "packed member budget");
+        std::size_t rows = 0U;
+        for (const auto& member : members) {
+            append(member.lane, member.tokens, member.first);
+            rows += member.tokens.size();
+        }
+        check(rows <= packed_capacity.max_rows_per_pass, "packed physical row budget");
+        if (reject_forward) throw std::runtime_error("injected packed prefill failure");
+        ++packed_passes;
+        packed_rows += rows;
+    }
     void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
         check(window_.empty(), "prefill with an open window");
         append(lane, tokens, first);
@@ -80,6 +96,19 @@ public:
     void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
                 std::span<std::uint32_t> top) override {
         check(window_.empty(), "verify with an open window");
+        if (std::exchange(phase_open_, false) && !groups.empty()) {
+            // The decode program of a phase step: the prompt program ran just before it (the step's first ids are
+            // published between them), and both programs share the step's physical rows and members.
+            const auto cap = limits_.co_forward_rows != 0U ? limits_.co_forward_rows : rows_;
+            check(phase_prompt_rows_ + tokens.size() <= cap, "phase step within its physical row limit");
+            check(limits_.members == 0U || phase_members_ + groups.size() <= limits_.members,
+                  "phase step within its member limit");
+            last_mixed_verify_rows = tokens.size();
+            last_mixed_decode_lanes = groups.size();
+            max_mixed_rows = std::max(max_mixed_rows, phase_prompt_rows_ + tokens.size());
+            ++mixed_with_groups;
+            if (std::exchange(reject_phase_verify, false)) throw std::runtime_error("injected decode program failure");
+        }
         run_groups(groups, tokens, top);
         check(tokens.size() <= rows_, "verify within rows_per_forward");
         for (const auto& group : groups) max_verify_rows = std::max(max_verify_rows, group.rows);
@@ -117,6 +146,9 @@ public:
         ++forwards;
         ++mixed_forwards;
         mixed_with_groups += groups.empty() ? 0U : 1U;
+        phase_open_ = limits_.phase_programs && groups.empty();
+        phase_prompt_rows_ = prompt;
+        phase_members_ = prompts.size();
     }
     bool device_drafts() const override { return offer_drafts; }
     void propose(const CohortProposal& offer, std::vector<std::uint32_t>& ids, std::vector<double>& probability) override {
@@ -148,7 +180,10 @@ public:
     }
     void release(std::uint32_t lane) override { ctx_.at(lane).clear(); }
 
-    bool reject_forward = false, offer_drafts = false;
+    bool reject_forward = false, offer_drafts = false, reject_phase_verify = false;
+    bool packs_prompts = false;
+    PrefillGroupCapacity packed_capacity{};
+    std::size_t packed_passes = 0U, packed_rows = 0U;
     PromptPieceRule pieces{};
     std::size_t last_mixed_verify_rows = 0, last_mixed_decode_lanes = 0;
     std::size_t max_members = 0, max_mixed_rows = 0;
@@ -180,6 +215,8 @@ private:
     std::uint32_t lanes_, rows_;
     ForwardPromptRows limits_;
     bool whole_;
+    bool phase_open_ = false;  // a phase step's prompt program ran; its decode program comes next
+    std::size_t phase_prompt_rows_ = 0, phase_members_ = 0;
     std::vector<std::vector<std::uint32_t>> ctx_;
     std::vector<std::pair<std::uint32_t, std::vector<std::uint32_t>>> window_;
     std::map<std::uint32_t, std::uint32_t> final_;
@@ -579,6 +616,58 @@ void phase_program_fixed_pieces() {
           ample.second == std::vector<std::uint64_t>{64U, 112U}, "cuts stay 32-aligned and avoid a 16-row tail");
 }
 
+void cold_prompt_packing() {
+    const auto run = [](bool enabled, bool supported, std::uint32_t budget, bool fail = false) {
+        MixBackend be(8U, 8U, {}, true);
+        be.packs_prompts = supported;
+        be.packed_capacity = {.members = 8U, .rows = 256U, .member_rows = 32U,
+                              .max_rows_per_pass = 128U, .max_members_per_pass = 4U};
+        CohortConfig cfg;
+        cfg.pack_prompt_chunks = enabled;
+        cfg.forward_prompts = false;
+        cfg.prompt_slice = 32U;
+        cfg.max_num_batched_tokens = budget;
+        CohortDecoder dec(be, cfg);
+        std::array<std::vector<std::uint64_t>, 8> cuts;
+        std::vector<CohortRequest> requests;
+        for (std::uint32_t i = 0; i < cuts.size(); ++i) {
+            auto req = request(i, 70U + i, 5U, i + 1U);
+            req.prefilled = [&, i](std::uint64_t rows) { cuts[i].push_back(rows); };
+            requests.push_back(req);
+            dec.submit(std::move(req));
+        }
+        be.reject_forward = fail;
+        dec.step();
+        if (fail) {
+            const auto failed = dec.take_finished();
+            check(failed.size() == 3U && std::ranges::all_of(failed, [](const auto& r) {
+                return !r.error.empty() && r.ids.empty();
+            }), "packed failure retires only the participants before publishing IDs");
+            check(std::ranges::all_of(cuts, [](const auto& c) { return c.empty(); }), "failed rows are unpublished");
+            for (const auto& r : failed) dec.submit(requests.at(r.id));
+            be.reject_forward = false;
+        } else if (enabled && supported && budget >= 64U) {
+            const auto expected = std::min(budget / 32U, 4U);
+            check(be.packed_passes == 1U && be.packed_rows == expected * 32U && dec.prompt_groups() == 1U &&
+                  dec.grouped_prompts() == expected, "one cold pass uses the tighter row cap and publishes its receipt");
+            check(static_cast<std::size_t>(std::ranges::count_if(cuts, [](const auto& c) { return !c.empty(); })) == expected,
+                  "only packed lanes advance, with no first token yet");
+        } else {
+            check(be.packed_passes == 0U && dec.prefill_rows() == 32U, "single-piece fallback keeps making progress");
+        }
+        dec.run();
+        const auto results = dec.take_finished();
+        check(results.size() == requests.size(), "every concurrent request drains");
+        for (const auto& result : results)
+            check(result.error.empty() && result.ids == solo(requests.at(result.id)), "packed IDs equal solo");
+        return cuts;
+    };
+    const auto solo_cuts = run(false, true, 96U);
+    check(solo_cuts == run(true, true, 96U) && solo_cuts == run(true, true, 256U) &&
+          solo_cuts == run(true, false, 96U) && solo_cuts == run(true, true, 48U) &&
+          solo_cuts == run(true, true, 96U, true), "budget, support and retry preserve the solo piece boundaries");
+}
+
 void chunked_sampled_identity() {
     auto anchor = request(1U, 5U, 36U, 1U);
     auto prompt = request(2U, 17U, 7U, 2U);
@@ -633,6 +722,34 @@ void chunked_prompt_only_and_failure() {
     dec.run();
     const auto recovered = dec.take_finished();
     check(recovered.size() == 1U && recovered.front().ids == solo(a), "the next request reuses the failed lanes safely");
+}
+
+// A phase step whose decode program fails after its prompt program published: the rider keeps its committed piece
+// and finishes as solo; only the decode lane fails with the round.
+void phase_program_decode_failure() {
+    MixBackend be(5U, 5U, {.rows = 192U, .lane_rows = 192U, .prompt_rows = 4096U,
+        .co_forward_rows = 197U, .members = 5U, .phase_programs = true}, true);
+    be.pieces = {16U, 16U};
+    CohortConfig cfg;
+    cfg.prompt_slice = 192U;
+    cfg.prompt_slice_decoding = 96U;
+    cfg.short_first_rows = 0U;
+    cfg.prompt_share = 0.0;
+    CohortDecoder dec(be, cfg);
+    const auto anchor = request(1U, 20U, 32U, 1U);
+    dec.submit(anchor);
+    while (be.prompt_pass_rows + be.riding_rows < 20U) dec.step();
+    const auto rider = request(10U, 145U, 2U, 19U);
+    dec.submit(rider);
+    be.reject_phase_verify = true;
+    dec.run();
+    check(!be.reject_phase_verify, "phase decode failure: the decode program failed after a prompt program");
+    const auto results = dec.take_finished();
+    check(results.size() == 2U, "phase decode failure: both requests end");
+    for (const auto& r : results) {
+        if (r.id == rider.id) check(r.error.empty() && r.ids == solo(rider), "phase decode failure: the rider finishes as solo");
+        else check(!r.error.empty(), "phase decode failure: the decode lane fails with its round");
+    }
 }
 
 // No decoding lane: a fresh prompt never rides (prompt passes as today); the hook changes nothing for a lone request.
@@ -874,6 +991,7 @@ public:
         scratch_lane_ = lane;
         scratch_pick_ = next_id(ctx_[lane]);
         ++prompt_calls;
+        verifies_since_prompt = 0;
         max_piece = std::max<std::size_t>(max_piece, tokens.size());
     }
     std::uint32_t prefill_top(std::uint32_t lane) override {
@@ -884,6 +1002,7 @@ public:
                 std::span<std::uint32_t> top) override {
         check(window_.empty(), "phase lane: verify with an open window");
         scratch_lane_ = kNoLane;  // the decode program reuses the prefill scratch
+        ++verifies_since_prompt;
         std::size_t base = 0;
         for (const auto& g : groups) {
             auto c = ctx_.at(g.lane);
@@ -899,7 +1018,7 @@ public:
     }
     void verify_with_prompts(std::span<const CohortPrompt> prompts, std::span<const CohortGroup> groups,
                              std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top) override {
-        if (!prompts.empty() && !groups.empty()) ++mixed_steps;
+        if (!prompts.empty()) ++rider_calls;
         CohortBackend::verify_with_prompts(prompts, groups, tokens, top);
     }
     void commit(std::span<const std::uint32_t> keep) override {
@@ -913,7 +1032,7 @@ public:
     void release(std::uint32_t lane) override { ctx_.at(lane).clear(); }
 
     PhaseProgram program{};
-    std::uint64_t prompt_calls = 0, mixed_steps = 0;
+    std::uint64_t prompt_calls = 0, rider_calls = 0, verifies_since_prompt = 0;
     std::size_t max_piece = 0;
 
 private:
@@ -979,12 +1098,28 @@ void phase_program_staggered(int kind, bool on) {
     CohortConfig cfg;
     cfg.prompt_slice = 8U;
     CohortDecoder dec(be, cfg);
+    // A late prompt's first id is published before any decode program runs after its last piece (the decode rows
+    // of its step are not on its first-token path).
+    std::uint64_t late_firsts = 0, late_firsts_after_verify = 0;
+    const auto first_watch = [&](CohortRequest& r) {
+        r.publish = [&, seen = false](std::span<const std::uint32_t>) mutable {
+            if (!std::exchange(seen, true)) {
+                ++late_firsts;
+                if (kind == 0 && lane_be.verifies_since_prompt != 0U) ++late_firsts_after_verify;
+            }
+            return true;
+        };
+    };
+    auto b_watched = b, c_watched = c;
+    first_watch(b_watched);
+    first_watch(c_watched);
     dec.submit(a);
     for (int i = 0; i < 3; ++i) dec.step();
-    dec.submit(b);
+    dec.submit(b_watched);
     dec.step();
-    dec.submit(c);
+    dec.submit(c_watched);
     dec.run();
+    check(late_firsts == 2U && late_firsts_after_verify == 0U, name + ": a late first id precedes the decode program");
     const auto results = dec.take_finished();
     check(results.size() == 3U, name + ": every request finishes");
     for (const auto& r : results) {
@@ -992,11 +1127,11 @@ void phase_program_staggered(int kind, bool on) {
         check(r.error.empty() && r.ids == solo(q), name + ": ids == solo for " + std::to_string(r.id));
     }
     if (on) {
-        const bool mixed = kind == 2 || lane_be.mixed_steps != 0U;  // packed: forward_prompt_passes counts its phase steps
+        const bool mixed = kind == 2 || lane_be.rider_calls != 0U;  // packed: forward_prompt_passes counts its phase steps
         check(dec.forward_prompt_passes() >= 4U && mixed, name + ": prompt pieces ran in decode steps");
         if (kind != 2) check(lane_be.max_piece <= 8U, name + ": a piece is one solo prefill call");
     } else {
-        check(dec.forward_prompt_passes() == 0U && lane_be.mixed_steps == 0U,
+        check(dec.forward_prompt_passes() == 0U && lane_be.rider_calls == 0U,
               name + ": off: prompts keep passes of their own");
     }
 }
@@ -1065,10 +1200,12 @@ int main() {
     chunked_prompt_only_and_failure();
     chunked_sampled_identity();
     phase_program_fixed_pieces();
+    phase_program_decode_failure();
     for (const int kind : {0, 1, 2})
         for (const bool on : {true, false}) phase_program_staggered(kind, on);
     phase_program_identity_helper();
     co_forward_switch();
+    cold_prompt_packing();
     for (bool whole : {false, true}) {
         pressure_recomputes_committed_rows(whole);
         pressure_recomputes_committed_rows(whole, true);

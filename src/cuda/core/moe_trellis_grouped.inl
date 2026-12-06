@@ -170,16 +170,16 @@ __global__ __launch_bounds__(128) void row_gemv(const Expert* ex,const U32* offs
 
 __global__ void compact_serial(const U32* counts,U32* act,unsigned e){if(threadIdx.x==0&&blockIdx.x==0)c1_compact(counts,act,e);}
 // Row-kernels round 2 (opt-in, Call::row_r2 & r2_par): prefix and c1_compact with one thread per expert, same results.
-// prefix's offsets/cursor (exclusive sums of counts, offsets[e] = total), one thread per expert (e <= 288).
-__global__ __launch_bounds__(288) void prefix_par(const U32* counts,U32* offsets,U32* cursor,unsigned e){
-    __shared__ U32 c[288];const unsigned j=threadIdx.x;
+// prefix's offsets/cursor (exclusive sums of counts, offsets[e] = total), one thread per expert (e <= expert_capacity).
+__global__ __launch_bounds__(expert_capacity) void prefix_par(const U32* counts,U32* offsets,U32* cursor,unsigned e){
+    __shared__ U32 c[expert_capacity];const unsigned j=threadIdx.x;
     if(j<e)c[j]=counts[j];__syncthreads();
     if(j<e){unsigned n=0;for(unsigned k=0;k<j;++k)n+=c[k];offsets[j]=n;cursor[j]=n;if(j==e-1)offsets[e]=n+c[j];}
 }
 // c1_compact's permutation (routed experts ascending, then the empty ones ascending), one thread per expert
-// (e <= 288 = blockDim): each finds its place by counting the experts before it.
-__global__ __launch_bounds__(288) void compact_active(const U32* counts,U32* act,unsigned e){
-    __shared__ U32 on[288];const unsigned j=threadIdx.x;
+// (e <= expert_capacity = blockDim): each finds its place by counting the experts before it.
+__global__ __launch_bounds__(expert_capacity) void compact_active(const U32* counts,U32* act,unsigned e){
+    __shared__ U32 on[expert_capacity];const unsigned j=threadIdx.x;
     if(j<e)on[j]=counts[j]?1u:0u;__syncthreads();if(j>=e)return;
     unsigned before=0,total=0;for(unsigned k=0;k<e;++k){total+=on[k];before+=k<j?on[k]:0u;}
     act[on[j]?before:total+(j-before)]=j;
@@ -193,9 +193,9 @@ cudaError_t decode_one_expert(const Expert* x,unsigned h,unsigned i,U16* qg,U16*
 }
 cudaError_t launch_cutlass(const Call& v,void* ws,std::size_t bytes,cudaStream_t s,
     const CutlassExecution& exec,Profile* prof) {
-    unsigned routes=v.experts==1?1:8;
-    if(!shape(v.rows,v.experts,v.hidden,v.inter)||!ws||!v.x||!v.y||!v.matrices||
-        (routes==8&&(v.experts<8||!v.ids||!v.weights))||!exec.decode_stream||
+    const bool dense=v.experts==1; const unsigned routes=v.top_k;
+    if(!admits(v.rows,v.experts,v.hidden,v.inter,routes)||!ws||!v.x||!v.y||!v.matrices||
+        (!dense&&(!v.ids||!v.weights))||!exec.decode_stream||
         exec.decode_stream==s||exec.hot_blocks<=0||exec.cold_blocks<=0||exec.decode_blocks<=0) return cudaErrorInvalidValue;
     Layout l(ws,v.rows,v.experts,v.hidden,v.inter,routes,true);
     if(bytes<l.size||reinterpret_cast<std::uintptr_t>(ws)%256)return cudaErrorInvalidValue;
@@ -205,19 +205,19 @@ cudaError_t launch_cutlass(const Call& v,void* ws,std::size_t bytes,cudaStream_t
     cudaError_t err;
     #define C1_CHECK(call) do { err=(call); if(err!=cudaSuccess)return err; } while(0)
     C1_CHECK(cudaMemsetAsync(l.counts,0,v.experts*4,s));
-    auto compact=[&](const U32* counts,U32* act){if(v.row_r2&r2_par)compact_active<<<1,288,0,s>>>(counts,act,v.experts);else compact_serial<<<1,1,0,s>>>(counts,act,v.experts);};
+    auto compact=[&](const U32* counts,U32* act){if(v.row_r2&r2_par)compact_active<<<1,expert_capacity,0,s>>>(counts,act,v.experts);else compact_serial<<<1,1,0,s>>>(counts,act,v.experts);};
     unsigned entries=v.rows*routes;
-    if(routes==1) dense_dispatch<<<(entries+255)/256,256,0,s>>>(l.counts,l.offsets,l.map,entries);
+    if(dense) dense_dispatch<<<(entries+255)/256,256,0,s>>>(l.counts,l.offsets,l.map,entries);
     else {
         histogram<<<(entries+255)/256,256,0,s>>>(v.ids,l.counts,entries,v.experts);
-        if(v.row_r2&r2_par)prefix_par<<<1,288,0,s>>>(l.counts,l.offsets,l.cursor,v.experts);else prefix<<<1,1,0,s>>>(l.counts,l.offsets,l.cursor,v.experts);
+        if(v.row_r2&r2_par)prefix_par<<<1,expert_capacity,0,s>>>(l.counts,l.offsets,l.cursor,v.experts);else prefix<<<1,1,0,s>>>(l.counts,l.offsets,l.cursor,v.experts);
         scatter<<<(entries+255)/256,256,0,s>>>(v.ids,l.cursor,l.map,entries,v.experts);
     }
     if(v.row_gemv&&v.rows<=4&&v.hidden%64==0&&v.inter%64==0) {
         // The routed experts listed first (compact_active), or the one expert; same transforms,
         // epilogues and merge as the grouped path, on the stream, with fewer idle CTAs.
         const U32* act=nullptr; const unsigned count=std::min(v.experts,v.rows*routes);
-        if(routes!=1){compact(l.counts,l.cursor);act=l.cursor;}
+        if(!dense){compact(l.counts,l.cursor);act=l.cursor;}
         auto ctas=[&](unsigned width){return (v.rows*(width/128)+7)/8;};
         transform<<<dim3(ctas(v.hidden),count),256,0,s>>>(v.matrices,v.x,l.activation,l.offsets,l.map,l.ag,l.au,l.ad,0,count,v.hidden,routes,false,act);
         unsigned warps=count*2*(v.inter/16);
@@ -228,20 +228,20 @@ cudaError_t launch_cutlass(const Call& v,void* ws,std::size_t bytes,cudaStream_t
         warps=count*(v.hidden/16);
         gemv(v.matrices,l.offsets,l.ad,static_cast<const U16*>(nullptr),l.scratch_g,static_cast<float*>(nullptr),count,v.inter,v.hidden,false,act);
         c1_epilogue<false><<<dim3(ctas(v.hidden),count),256,0,s>>>(v.matrices,l.offsets,l.map,l.scratch_g,nullptr,l.ad,l.contribution,0,count,v.hidden,act);
-        if(v.combine) merge<<<unsigned((std::size_t(v.rows)*v.hidden+255)/256),256,0,s>>>(l.contribution,routes==1?nullptr:v.weights,v.y,v.rows,v.hidden,routes);
+        if(v.combine) merge<<<unsigned((std::size_t(v.rows)*v.hidden+255)/256),256,0,s>>>(l.contribution,dense?nullptr:v.weights,v.y,v.rows,v.hidden,routes);
         return cudaGetLastError();
     }
     // Decode, routed: the routed experts first (cursor is free after the scatter), and only the
     // groups that can hold them (c1_schedule.hpp); the slot -> expert list is the only change.
     const U32* act=nullptr;
-    if(v.compact_groups&&routes!=1){compact(l.counts,l.cursor);act=l.cursor;}
+    if(v.compact_groups&&!dense){compact(l.counts,l.cursor);act=l.cursor;}
     const unsigned groups=c1_groups(v.experts,v.rows,routes,act!=nullptr);
     // One expert with startup-decoded operands: no decode window (same FP16 values).
-    const bool pre=routes==1&&v.fp16_gate&&v.fp16_up&&v.fp16_down;
+    const bool pre=dense&&v.fp16_gate&&v.fp16_up&&v.fp16_down;
     C1_CHECK(cudaEventRecord(exec.dispatch,s));
     C1_CHECK(cudaStreamWaitEvent(exec.decode_stream,exec.dispatch,0));
-    for(unsigned first=0;first<v.experts&&first/16<groups;first+=16) {
-        unsigned n=std::min(16u,v.experts-first),g=first/16;
+    for(unsigned first=0;first<v.experts&&first/group_size<groups;first+=group_size) {
+        unsigned n=std::min(group_size,v.experts-first),g=first/group_size;
         if(prof) C1_CHECK(cudaEventRecord(prof->begin[g],s));
         U16 *qg=g%2?l.qg2:l.qg,*qu=g%2?l.qu2:l.qu,*qd=g%2?l.qd2:l.qd;
         if(pre){qg=const_cast<U16*>(v.fp16_gate);qu=const_cast<U16*>(v.fp16_up);qd=const_cast<U16*>(v.fp16_down);}
@@ -276,7 +276,7 @@ cudaError_t launch_cutlass(const Call& v,void* ws,std::size_t bytes,cudaStream_t
     }
     if(v.combine){ // a non-last expert batch leaves the merge to the last one
     if(prof) C1_CHECK(cudaEventRecord(prof->merge_begin,s));
-    merge<<<unsigned((std::size_t(v.rows)*v.hidden+255)/256),256,0,s>>>(l.contribution,routes==1?nullptr:v.weights,v.y,v.rows,v.hidden,routes);
+    merge<<<unsigned((std::size_t(v.rows)*v.hidden+255)/256),256,0,s>>>(l.contribution,dense?nullptr:v.weights,v.y,v.rows,v.hidden,routes);
     if(prof) C1_CHECK(cudaEventRecord(prof->merge_end,s));
     }
     #undef C1_CHECK

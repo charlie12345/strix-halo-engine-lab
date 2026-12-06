@@ -104,6 +104,23 @@ inline constexpr double route_scale = 0x1p+3 /* 8 */;
 inline constexpr std::int64_t shared_experts = 0;
 inline constexpr double up_softcap = 0x1.9p+4 /* 25 */;
 } // namespace moe
+namespace multi_device {
+namespace partition {
+inline constexpr std::int64_t dense_units = 1;
+inline constexpr bool drafter = true;
+inline constexpr std::string_view expert_join = "slots";
+inline constexpr std::int64_t experts = 384;
+inline constexpr std::string_view join = "gather";
+inline constexpr std::int64_t join_bytes_per_row = 18432;
+inline constexpr std::int64_t layers = 48;
+inline constexpr std::int64_t mixer_units = 48;
+inline constexpr std::int64_t reduce_reference_world = 0;
+inline constexpr std::int64_t seam_bytes_per_row = 18432;
+inline constexpr std::int64_t top_k = 8;
+inline constexpr std::int64_t vocab_units = 200058;
+inline constexpr std::int64_t width = 4608;
+} // namespace partition
+} // namespace multi_device
 inline constexpr std::string_view name = "inkling2-small";
 namespace presets {
 inline constexpr std::string_view default_ = "fast";

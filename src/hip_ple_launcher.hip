@@ -738,10 +738,10 @@ void launch_wave8_rows_wide(std::uint32_t rows, const std::uint16_t* input, std:
 
 // Select the wave8 rows form for a key/value pair and a strided input. Scalar uses the per-row projection.
 ple_projection::Rows wave8_rows_admit(std::uint32_t key, std::uint32_t value, const void* key_weights, const void* value_weights,
-    std::uint32_t width, const void* input, std::uint64_t stride) {
+    std::uint32_t width, const void* input, std::uint64_t stride, bool bf16_rows) {
     const auto aligned = (reinterpret_cast<std::uintptr_t>(key_weights) | reinterpret_cast<std::uintptr_t>(value_weights) |
                           reinterpret_cast<std::uintptr_t>(input) | stride) % 16U == 0U;
-    return ple_projection::rows(key, value, width, aligned, stride / 2U <= UINT32_MAX);
+    return ple_projection::rows(key, value, width, aligned, stride / 2U <= UINT32_MAX, bf16_rows);
 }
 
 __device__ __forceinline__ void grouped_norm_lane(
@@ -2542,7 +2542,7 @@ void testing::enqueue_ple_bf16_projection_rows(bool rows_form, const std::uint16
     std::uint32_t first = 0;
     if (rows_form) {
         if (wave8_rows_admit(ple_projection::ggml_bf16, ple_projection::ggml_bf16, bf16, bf16, input_width, input,
-                std::uint64_t{input_stride} * sizeof(std::uint16_t)) != ple_projection::Rows::bf16)
+                std::uint64_t{input_stride} * sizeof(std::uint16_t), true) != ple_projection::Rows::bf16)
             throw std::invalid_argument("PLE BF16 rows fixture: operands outside the rows admission");
         for (; rows - first >= kPleWideRows; first += kPleWideRows)
             launch_wave8_rows_wide<WeightKind::bf16>(kPleWideRows, input + std::uint64_t{first} * input_stride, input_stride, bf16,
@@ -2886,9 +2886,10 @@ struct HipPleKnownWindow::Impl {
     }
     // The wave8 rows kind of this launch's key/value pair for input rows at gathered (stride bytes apart).
     ple_projection::Rows wave8_rows_kind(const PreparedPleLaunch& p, const std::uint16_t* gathered) const {
+        static const bool bf16_rows = strix::envcfg::flag("STRIX_PLE_BF16_ROWS", true, strix::EnvFlagMatch::exact);
         return wave8_rows_admit(p.tensors.key.manifest->ggml_type, p.tensors.value.manifest->ggml_type,
             reinterpret_cast<const void*>(p.tensors.key.runtime->address), reinterpret_cast<const void*>(p.tensors.value.runtime->address),
-            static_cast<std::uint32_t>(config.model.ple_embed_dim), gathered, stride);
+            static_cast<std::uint32_t>(config.model.ple_embed_dim), gathered, stride, bf16_rows);
     }
     // Key and value projections of the rows from gathered into the projection rows from first on: count
     // <= 8 rows (launch_wave8_rows_count), or wide (kPleWideRows rows, launch_wave8_rows_wide).

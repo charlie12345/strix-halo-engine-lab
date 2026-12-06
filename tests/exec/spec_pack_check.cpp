@@ -2,7 +2,8 @@
 // only, no tensor bytes are read) and runs graph::load_model_decl, which refuses any missing, unknown, misshaped or
 // misformatted tensor, then lowers the admitted declaration onto the HIP catalogue.
 // A part may be preceded by --drop PREFIX (repeatable): tensors whose name starts with PREFIX belong to another spec
-// (the hy4 next-token drafter block blk.42.) and are left out of the index.
+// and are left out of the index. A spec can claim them itself instead ([source.ignore], quoted tensor-name keys:
+// hy4-flash ignores its drafter block "blk.42.*").
 // usage: strix-exec-spec-pack-check ROOT SPEC [--drop PREFIX]... PART [PART...]
 #include "strix/exec/lowering.hpp"
 #include "strix/graph/model_decl.hpp"

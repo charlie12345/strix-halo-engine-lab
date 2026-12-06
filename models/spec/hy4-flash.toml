@@ -27,6 +27,9 @@ architecture = "hy_v4_flash"
 tokenizer = "gguf"
 chat = "hy4"
 
+[source.ignore]
+"blk.42.*" = "drafter block of the pack (MTP head), declared by its own spec"
+
 [source.names]
 attn_gate = "blk.{L}.attn_gate.weight"
 attn_k_b = "blk.{L}.attn_k_b.weight"

@@ -2776,6 +2776,13 @@ void mtp_shared_prepare(const MtpNativeContext& c){
     }
 }
 }
+void shared_gate_fixture_scalar(const std::uint16_t* hidden, const float* gate,
+    std::uint32_t width, float* output) {
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(scalar_projection_kernel<std::uint16_t, WeightKind::f32>),
+        dim3(1U), dim3(kThreads), 0, nullptr, hidden, gate, width, output);
+    check_hip(hipGetLastError(), "router gate fixture scalar");
+}
+
 void preflight_hip_mtp_shared_expert(const MtpNativeContext& c){mtp_shared_prepare(c);}
 void launch_hip_mtp_shared_expert(const MtpNativeContext& c,void* raw_stream){
     mtp_shared_prepare(c);

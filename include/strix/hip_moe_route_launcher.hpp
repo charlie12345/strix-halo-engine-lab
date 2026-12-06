@@ -93,6 +93,12 @@ std::array<double, 4> router_staged_logits_selftest(std::uint32_t rows_count, bo
 std::array<double, 4> router_prefill_select_selftest(std::uint32_t flavor, std::uint32_t tiles, std::uint32_t experts,
     std::uint32_t top_k, bool normalize, std::uint32_t seed, std::uint32_t bench_reps);
 
+// Layer fixture arms use the production staged router and scalar kernel.
+void router_shared_gate_fixture_step(const std::uint16_t*, const void*, bool bf16, float* logits,
+    std::uint32_t width, std::uint32_t experts, std::uint32_t top_k,
+    std::uint32_t* ids, float* selected, const float* extra_row, float* shared_gate);
+void shared_gate_fixture_scalar(const std::uint16_t*, const float*, std::uint32_t width, float* output);
+
 // Source-only native MTP entry points; qualification is separate.
 struct MtpNativeContext;
 void preflight_hip_mtp_route(const MtpNativeContext&);

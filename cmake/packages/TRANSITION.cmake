@@ -86,3 +86,23 @@ if(TARGET strix_cuda_core_kernels)
         # Device execution is an operator task. Never register this binary with CTest.
     endif()
 endif()
+
+# Device fixture of the visit cut (operator task, never registered with CTest): the decode-window convolution against
+# the launches it replaces, bitwise, and the launch / grid-barrier costs that decide the persistent visit.
+if(TARGET strix_cuda_core_kernels)
+    option(STRIX_VISIT_CUT_CUDA_FIXTURE "Build the sm_120a visit cut fixture" OFF)
+    if(STRIX_VISIT_CUT_CUDA_FIXTURE)
+        add_executable(strix-visit-cut-cuda-fixture tests/cuda_core/visit_cut_cuda_fixture.cu)
+        target_include_directories(strix-visit-cut-cuda-fixture PRIVATE include src)
+        target_link_libraries(strix-visit-cut-cuda-fixture PRIVATE strix_cuda_core_kernels)
+        set_target_properties(strix-visit-cut-cuda-fixture PROPERTIES
+            CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON CUDA_ARCHITECTURES 120a-real)
+        target_compile_options(strix-visit-cut-cuda-fixture PRIVATE --fmad=false --prec-div=true --prec-sqrt=true
+            --ftz=false --expt-relaxed-constexpr)
+        if(MSVC)
+            target_compile_options(strix-visit-cut-cuda-fixture PRIVATE -Xcompiler=/W4,/WX,/EHsc,/Zc:preprocessor,/utf-8)
+        else()
+            target_compile_options(strix-visit-cut-cuda-fixture PRIVATE -Xcompiler=-Wall,-Wextra,-Wconversion,-Wshadow,-Werror)
+        endif()
+    endif()
+endif()

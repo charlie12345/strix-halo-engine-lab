@@ -20,6 +20,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/session/kv_precision.hpp"
 #include "strix/glm_pair_profile_table.hpp"
+#include "strix/glm/pair_collectives.hpp"
 #include "strix/spec/draft/speculation_default.hpp"
 #include "strix/token_sampling.hpp"
 #include "xport/split_frame.hpp"
@@ -64,8 +65,7 @@ inline const std::vector<EnvItem>& env_items() {
          "Candidate: joint grouped MoE across both sequence-parallel tiles on the two-stream pipeline", false, false},
         {"pf-short-index-query", "STRIX_GLM_PF_SHORT_INDEX_QUERY", "0", "0",
          "Candidate: skip prefill index query projections when every visible pool is retained", false, false},
-        {"pf-seqpar", "STRIX_GLM_PF_SEQPAR", "auto", "0",
-         "Guard: ordinary TP2 ownership, pipeline-capable prefill and at least two rows; auto declines to legacy", false, true},
+        kOwnerNorm,
         {"pf-aux-combine", "STRIX_GLM_PF_AUX_COMBINE", "1", "0",
          "Guard: exact MoE epilogue; off restores the separate auxiliary combine", false, true},
         {"pf-in-token", "STRIX_GLM_PF_IN_TOKEN", "1", "0",
@@ -639,9 +639,7 @@ inline Effective resolve(const Request& r, const EnvGet& env, const ModelFacts& 
         if (e.kv_shard && e.decode_xch.source != "explicit")
             e.decode_xch = {"xfer", "kv-shard-draft"};  // device 11-08: Xfer TP is faster under sharding (8K 41.8 vs 43.9 ms/token with comm)
     }
-    const auto& seqpar = e.env.at("STRIX_GLM_PF_SEQPAR").value;
-    if (seqpar != "0" && seqpar != "1" && seqpar != "auto")
-        throw std::invalid_argument("STRIX_GLM_PF_SEQPAR must be 0, 1 or auto");
+    (void)strix::profile::pair_collective_mode(kOwnerNorm, e.env.at(kOwnerNorm.env).value, true);
     (void)strix::glm::pf::parse_scratch_policy(e.env.at("STRIX_GLM_PF_SCRATCH").value.c_str());
     (void)strix::glm::pf::parse_query_window_policy(e.env.at("STRIX_GLM_PF_ATTN_QWIN").value.c_str());
     const auto& arbiter = e.env.at("STRIX_SPEC_ARBITER").value;

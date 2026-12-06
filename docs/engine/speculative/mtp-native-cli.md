@@ -97,6 +97,19 @@ that candidate. The threshold is inclusive and accepts values in `[0, 1]`.
 It can be combined with lookup-first and applies only to MTP head candidates.
 Omitting the flag keeps the incumbent depth policy. Sampled and constrained
 requests use their existing proposal paths.
+On a greedy head without a cost-model keep callback the cut is decided on the
+device: the draft head's argmax applies the same rule (and the minimum
+probability after it) to the probability it stores, sets a device word, and
+the head launches of later steps exit at entry. The host enqueues the chain
+without a wait per step and reads the final depth once when the chain
+completes; it stops enqueuing early when the published cut is already
+visible. `STRIX_MTP_DEVICE_CUT=0` restores the host wait per step. Proposed
+tokens and depths are the same on both paths.
+
+`STRIX_PLE_IO_STATS=1` counts the paged PLE readers' row copies (latency
+histogram, peak concurrent copies, reader cap) and the callers' waits, and
+prints one `ple-paged-io/v1` line on stderr at exit. Use it to pick
+`--ple-max-inflight-ios` from cold and warm runs at the served concurrency.
 
 `--mtp-ngram-draft[=on|off|auto]` lets the context continue a draft chain that stopped early. The default is
 `auto` (D-055): it runs wherever it is admissible (`--mtp-draft-chain`, prefix target windows, greedy

@@ -28,6 +28,8 @@ public:
     [[nodiscard]] std::uint32_t limit(std::uint32_t requested) const noexcept {
         return enabled() ? std::min(requested, max_candidates) : requested;
     }
+    // The threshold accepts() compares against (0 when disabled; check enabled()).
+    [[nodiscard]] float threshold() const noexcept { return threshold_.value_or(0.0F); }
     [[nodiscard]] bool accepts(float probability) const noexcept {
         return !enabled() || probability >= *threshold_;
     }

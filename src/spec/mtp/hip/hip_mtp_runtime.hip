@@ -443,6 +443,9 @@ struct HipMtpRuntime::Impl {
         std::span<const std::uint32_t> lookup_prefix;
         spec::MtpDepthPolicy depth_policy;
         bool device_draft=false,stop=false;
+        // The confidence cut runs in the draft head (arm_cut): no host wait per step, one read at chain_finish.
+        bool device_cut=false;
+        spec::MtpDraftCut cut{};
         const std::uint16_t* hidden=nullptr;
     } cs;
     std::vector<std::uint32_t> chain(std::uint32_t depth,float min_probability,
@@ -482,6 +485,15 @@ struct HipMtpRuntime::Impl {
             cs.hidden=reinterpret_cast<const std::uint16_t*>(owner->view(HipMtpBuffer::hidden0).address);
             copy(owner->view(HipMtpBuffer::wide_current),checkpoint.anchor->view());
             draft->begin_chain();
+            // FAST/TURBO confidence depth on a greedy head without a host keep callback: the head decides the
+            // cut on the device (same rule and order as chain_after_step's host branch, MtpDraftCut).
+            // STRIX_MTP_DEVICE_CUT=0 keeps the host wait per step.
+            static const bool device_cut=envcfg::flag("STRIX_MTP_DEVICE_CUT",true);
+            cs.device_cut=device_cut && depth_policy.enabled() && !sampler && !keep_drafting;
+            if(cs.device_cut) {
+                cs.cut=spec::make_mtp_draft_cut(true,depth_policy.threshold(),min_probability,depth);
+                draft->arm_cut(cs.cut,stream);
+            }
             cs.device_draft=sampler && device_draft_sampling_enabled(sampler->policy());
             if(cs.device_draft) {
                 if(!draft_device) draft_device=std::make_unique<HipTokenDraftSamplerDevice>(draft->capacity(),
@@ -555,6 +567,12 @@ struct HipMtpRuntime::Impl {
         try {
             const auto k=cs.k++;
             if(k<cs.lookup_prefix.size()) return true;
+            if(cs.device_cut) {
+                // Non-blocking: a cut already published by the head stops further launches; later launched steps
+                // exit on the device word. chain_finish reads the final depth once.
+                if(draft->cut()) {cs.stop=true;return false;}
+                return cs.k<cs.requested;
+            }
             if(cs.depth_policy.enabled()) {
                 draft->wait_step(k,batch_stream?static_cast<void*>(batch_stream):owner->stream());
                 if(!cs.depth_policy.accepts(draft->probability(k))) {
@@ -581,6 +599,11 @@ struct HipMtpRuntime::Impl {
             auto depth=cs.depth;
             const bool device_draft=cs.device_draft;
             owner->complete();
+            // The one host read of the device cut (chain depth plus one; 0: the chain ran to its requested depth).
+            if(cs.device_cut) if(const auto cut=draft->cut()) {
+                require(cut-1U<=cs.k,"MTP device cut exceeds the launched chain");
+                depth=cs.depth=cut-1U;
+            }
             if(device_draft) {
                 draft_device->finish(*sampler,depth,sampled);
                 for(std::uint32_t k=0;k<depth;++k) draft->record_token(k,sampled[k].token);
@@ -1179,6 +1202,9 @@ void HipMtpRuntime::draft_batch_verify_cap(std::uint32_t requested) {
     auto& p=*impl_;
     require(draft_batch_open() && p.cs.k==0U && requested,"MTP draft batch depth cap needs a freshly begun chain");
     if(requested<p.cs.requested) p.cs.requested=p.cs.depth=requested;
+    if(p.cs.device_cut && p.cs.cut.requested!=p.cs.requested) {
+        p.cs.cut.requested=p.cs.requested;p.draft->arm_cut(p.cs.cut,p.owner->stream());
+    }
 }
 void HipMtpRuntime::draft_batch_verify_reference(std::span<HipMtpRuntime* const> members) {
     auto& coverage=verify_coverage();
@@ -1206,6 +1232,7 @@ void HipMtpRuntime::draft_batch_verify_reference(std::span<HipMtpRuntime* const>
             try {while(p.chain_launch_step() && p.chain_after_step()) {}} catch(...) {p.stage_hook=nullptr;throw;}
             p.stage_hook=nullptr;
             hip_check_message(hipStreamSynchronize(stream),"MTP draft batch verify reference");
+            if(p.cs.device_cut) if(const auto cut=p.draft->cut()) p.cs.depth=cut-1U;
             ref.depth=p.cs.depth;ref.steps=p.cs.k;
             ref.tokens=p.draft->read(ref.steps);
             for(std::uint32_t k=0;k<ref.steps;++k) {
@@ -1229,6 +1256,8 @@ void HipMtpRuntime::draft_batch_verify_reference(std::span<HipMtpRuntime* const>
             ref.kv=read_device(kv.address+ref.first*kv_row,ref.steps*kv_row);
             ref.index=read_device(ix.address+ref.first*ix_row,ref.steps*ix_row);
             p.cs=saved;
+            // The reference consumed the armed cut (reply and device word): the batch starts from a fresh one.
+            if(saved.device_cut) {p.draft->begin_chain();p.draft->arm_cut(saved.cut,stream);}
             p.batch_verify_poison(ref.first,rows,ref.guard_rows);
             p.verify_previous_first=ref.first;p.verify_previous_steps=ref.steps;
             p.batch_reference=std::move(ref);

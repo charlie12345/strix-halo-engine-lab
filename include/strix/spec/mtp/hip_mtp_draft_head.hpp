@@ -1,4 +1,6 @@
 #pragma once
+#include "strix/spec/mtp/mtp_draft_cut.hpp"
+
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -44,8 +46,16 @@ public:
     HipMtpDraftHead& operator=(const HipMtpDraftHead&)=delete;
     // Admits unseen context ids (up to the cap) and enqueues their row gather.
     void observe(std::span<const std::uint32_t> tokens);
-    // Clears mapped status/tokens; the previous chain must have completed.
+    // Clears mapped status/tokens and disarms the device cut; the previous chain must have completed.
     void begin_chain();
+    // After begin_chain: evaluate `cut` on the device as each step's probability is produced. A cut
+    // stores the chain depth (plus one) in a device word and in the mapped reply; later head steps of
+    // this chain exit at entry (no logits, no argmax, no completion count), so the caller must not
+    // wait_step() past the cut. `stream` must be the head's stream (orders the word's reset).
+    void arm_cut(const spec::MtpDraftCut& cut,void* stream);
+    // Non-blocking read of the mapped cut: 0 while no step has cut, else the chain depth plus one.
+    // Final once the chain's stream has completed.
+    [[nodiscard]] std::uint32_t cut() const;
     // Head over the active rows for hidden BF16[hidden], then argmax into the
     // device token slot(step) and mapped token[step].
     void launch(const std::uint16_t* hidden,std::uint32_t step,void* stream);

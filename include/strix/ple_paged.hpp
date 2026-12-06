@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <span>
+#include <string>
 
 namespace strix {
 
@@ -14,6 +15,30 @@ struct RuntimeTensorBinding;
 
 inline constexpr char ple_paged_switch[] = "STRIX_PLE_PAGED";
 inline constexpr unsigned ple_paged_max_readers = 64U;
+
+// STRIX_PLE_IO_STATS=1: the paged readers count their row copies (each copy is the page-fault IO
+// of a cold row) and the callers' waits, and print one "ple-paged-io/v1" line on stderr at exit.
+// The data for choosing --ple-max-inflight-ios: compare cold/warm row latency and caller wait
+// across reader caps at the served concurrency. Off: no clock reads, no counters.
+inline constexpr char ple_paged_io_stats_switch[] = "STRIX_PLE_IO_STATS";
+inline constexpr unsigned ple_paged_io_latency_buckets = 24U;
+struct PagedPleIoStats {
+    std::uint64_t batches = 0, rows = 0, bytes = 0;
+    std::uint64_t row_ns_total = 0, row_ns_max = 0;
+    // Caller time blocked on a batch that had not finished (finish/cancel); waits = such blocks.
+    std::uint64_t wait_ns_total = 0, waits = 0;
+    // Most row copies running at the same time, and the reader cap of the latest batch.
+    std::uint64_t peak_inflight = 0, readers = 0;
+    // Row copy latency: bucket b counts copies in [2^b, 2^(b+1)) ns (b = 0 also holds 0 ns; the last is open).
+    std::uint64_t row_ns_log2[ple_paged_io_latency_buckets] = {};
+};
+[[nodiscard]] bool ple_paged_io_stats_from(const char* value);
+[[nodiscard]] bool ple_paged_io_stats_enabled();
+[[nodiscard]] PagedPleIoStats paged_ple_io_stats();
+void reset_paged_ple_io_stats();
+// Counts under an explicit switch (tests; the run-time switch is read once).
+void force_paged_ple_io_stats(bool enabled);
+[[nodiscard]] std::string format_paged_ple_io_stats(const PagedPleIoStats& stats);
 
 [[nodiscard]] bool ple_paged_from(const char* value);
 [[nodiscard]] bool ple_paged_enabled();

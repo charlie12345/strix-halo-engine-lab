@@ -2,6 +2,9 @@
 // --http-serve: the OpenAI/Anthropic-compatible HTTP front end (strix_serve) over the MTP bridge's
 // request runner. The bridge thread executes the generation queue; HTTP connections run on their
 // own threads and only exchange tokens with it through tickets (docs/engine/serving/serving.md).
+#if defined(STRIX_QWEN_VISION_SERVE)
+#include "qwen/vision/qwen_serve_vision.hpp"
+#endif
 #include "hip_decode_options.hpp"
 #include "http_session_completion.hpp"
 #include "qwen_effective_config.hpp"
@@ -301,6 +304,38 @@ private:
     std::function<bool()> engine_failed_;
 };
 
+// Image prompts of the serial route (--vision): wraps the bridge engine. A job with GenerationJob::embeds resolves its
+// virtual ids to vocabulary ids, opens the backend's image hooks (rows splice, per-row rotary) for that request only
+// and runs as a fresh, uncached request; every other job passes through unchanged.
+class ImagePromptEngine final : public serve::GenerationEngine {
+public:
+    ImagePromptEngine(MtpBridgeEngine& inner, ImageRequestScope scope) : inner_(inner), scope_(std::move(scope)) {}
+    serve::GenerationStats generate(serve::GenerationJob& job) override {
+        if (!job.embeds) return inner_.generate(job);
+        if (!scope_) throw std::invalid_argument("unsupported or invalid request field: embeds");
+        serve::GenerationJob image = job;
+        std::vector<std::uint32_t> tokens;
+        const std::shared_ptr<void> hooks = scope_(job.prompt, job.embeds, tokens);
+        image.prompt = std::move(tokens);
+        image.embeds = nullptr;
+        image.cache_retention = serve::CacheRetention::no_store;
+        image.ngram_draft = false;
+        return inner_.generate(image);
+    }
+    [[nodiscard]] std::uint64_t context_tokens() const override { return inner_.context_tokens(); }
+    [[nodiscard]] bool supports_sampling() const override { return inner_.supports_sampling(); }
+    [[nodiscard]] bool supports_thinking_budget() const override { return inner_.supports_thinking_budget(); }
+    [[nodiscard]] bool supports_constraints() const override { return inner_.supports_constraints(); }
+    [[nodiscard]] std::vector<std::string> constraint_execution_routes() const override { return inner_.constraint_execution_routes(); }
+    [[nodiscard]] bool supports_embed_rows() const override { return static_cast<bool>(scope_); }
+    [[nodiscard]] bool failed() const noexcept { return inner_.failed(); }
+    void set_scope(ImageRequestScope scope) { scope_ = std::move(scope); }
+
+private:
+    MtpBridgeEngine& inner_;
+    ImageRequestScope scope_;
+};
+
 inline void run_http_service(const Options& options, QwenHttpService& service,
     const std::function<void()>& before_listen, const serve::ServiceFactory::ServeScoped* scoped) {
     if (before_listen) before_listen();
@@ -395,9 +430,26 @@ inline MtpDecodeServe make_http_serve(const Options& options, std::string engine
             queue.set_idle_control([&] { probe.boundary(serve::BackendProof::control_only); });
             config.health_provider = [&] { return probe.snapshot(); };
         }
-        MtpBridgeEngine engine(run, options.context_tokens, constraints, config.engine_constraints, config.engine_thinking_budget,
+        MtpBridgeEngine bridge(run, options.context_tokens, constraints, config.engine_constraints, config.engine_thinking_budget,
             selection_mtp_available, probing ? &probe : nullptr, options.product_profile,
             options.http_sampling_policy == "sample", options.mtp.sampler_options);
+        ImagePromptEngine engine(bridge, {});
+        // --vision: image_url content parts (shared media bridge on the Qwen adapter), one image request at a time.
+#if defined(STRIX_QWEN_VISION_SERVE)
+        std::unique_ptr<qwen_vision::ServeVisionStack> vision_stack;
+        if (!options.vision_projector.empty()) {
+            if (!options.image_request_scope) throw std::invalid_argument("--vision: this serving route takes no image rows");
+            vision_stack = qwen_vision::make_serve_vision_stack(options.vision_projector,
+                [&tokenizer](const std::string& text) { return tokenizer->encode(text); }, options.image_hidden,
+                config.vision.media.limits, options.image_tower_backend);
+            config.vision.adapters = {vision_stack->bridge};
+            config.vision.on_epoch = [](std::uint64_t) {};  // image requests store nothing in the prefix caches
+            engine.set_scope(options.image_request_scope);
+            std::fprintf(stderr, "vision: Qwen image input on (%s tower)\n", vision_stack->encoder->arithmetic());
+        }
+#else
+        if (!options.vision_projector.empty()) throw std::invalid_argument("--vision: built without the Qwen vision serving libraries");
+#endif
         // Serial native-control binding begin.
         serve::SerialSessionOwner owner(queue, engine);
         // Serial native-control binding end.

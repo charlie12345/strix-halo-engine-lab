@@ -77,6 +77,11 @@
 #include <vector>
 
 #include "strix/preflight.hpp"
+#include "strix/cuda/qwen_image_prompt.hpp"
+#if defined(STRIX_QWEN_VISION_SERVE)
+#include "qwen/vision/qwen_serve_vision.hpp"
+#include "strix/vision/encoder_cuda.hpp"
+#endif
 #include "strix/qwen_weight_packs.hpp"
 
 // The node's preflight (src/preflight.cpp) is POSIX-only; it is reached only through ApiConfig::health_record, which this
@@ -140,6 +145,7 @@ struct Options {
     std::string effective_config;               // --print-effective-config: JSON, printed instead of serving
     px::Settings prefix;
     std::string bind = "127.0.0.1", api_key_file, model_id = "qwen3.8-flash-next";
+    std::string vision;  // --vision MMPROJ.gguf: image_url content parts (Qwen4 projector, shared media bridge)
     int port = 8090;
     std::uint32_t mtp_depth = 7, max_queue = 64;
     float min_p = 0.7F;                         // resolved draft min-p (strix/mtp_draft_profiles.hpp, CUDA)
@@ -264,6 +270,7 @@ Options parse(int argc, char** argv) {
         }
         else if (strix::residency::consume_cli_arg(a, next, residency_cli)) {}
         else if (a == "--slot-margin-mib") o.slot_margin_mib = static_cast<std::uint32_t>(std::stoul(next()));
+        else if (a == "--vision") o.vision = next();
         else throw std::invalid_argument("unknown option " + a);
     }
     {
@@ -390,6 +397,13 @@ std::string read_key(const std::string& path) {
 }
 
 class CudaQwenEngine final : public serve::GenerationEngine {
+    static std::array<std::uint8_t, 32> image_axis() {
+#if defined(STRIX_QWEN_VISION_SERVE)
+        return strix::qwen_vision::qwen4_rotary_axis();
+#else
+        return {};
+#endif
+    }
 public:
     CudaQwenEngine(qp::Prefill& engine, const Options& o, px::Cache& cache, serve::ArgmaxConstraintRequests& constraints)
         : e_(engine), o_(o), cache_(cache), constraints_(constraints) {}
@@ -397,6 +411,25 @@ public:
     serve::GenerationStats generate(serve::GenerationJob& job) override {
         serve::GenerationStats st;
         st.prompt_tokens = job.prompt.size();
+        // Image prompts (--vision): the virtual ids resolve to vocabulary ids and the shared CUDA image hooks (rows
+        // splice, per-row rotary) live for this request only; the prefix cache is off with --vision.
+        strix::vision::ImagePromptPlan image_plan;
+        if (job.embeds) {
+#if defined(STRIX_QWEN_VISION_SERVE)
+            try {
+                image_plan = strix::vision::plan_image_prompt(job.prompt, job.embeds, strix::qwen_vision::qwen4_image_prompt_binding(),
+                                                              o_.engine.max_positions);
+            } catch (const std::invalid_argument& ex) {
+                st.error_status = 400; st.error_code = "invalid_request_error";
+                throw serve::GenerationRequestError(st, ex.what());
+            }
+            job.prompt = image_plan.tokens;
+#else
+            st.error_status = 400; st.error_code = "invalid_request_error";
+            throw serve::GenerationRequestError(st, "image input is not built into this server");
+#endif
+        }
+        const qp::ScopedImagePrompt image_scope(e_, image_plan, image_axis());
         std::optional<strix::TokenSampler> sampler;
         if (job.sampling.temperature != 0.0) {
             if (!supports_sampling()) {
@@ -1525,6 +1558,28 @@ int main(int argc, char** argv) {
                     throw serve::RequestFieldError(field, std::string(field) + " is unavailable with sampling");
             };
         }
+#if defined(STRIX_QWEN_VISION_SERVE)
+        std::unique_ptr<strix::qwen_vision::ServeVisionStack> vision_stack;
+        if (!o.vision.empty()) {
+            if (o.http_slots != 1 || o.prefix.enabled)
+                throw std::invalid_argument("--vision serves on one slot without the prefix cache (--http-slots 1 --prefix-cache off)");
+            vision_stack = strix::qwen_vision::make_serve_vision_stack(o.vision,
+                [&tokenizer](const std::string& text) { return tokenizer->encode(text); }, static_cast<std::uint32_t>(engine.hidden_size()),
+                config.vision.media.limits,
+                [](const strix::vision::EncoderConfig& c, const strix::vision::EncoderWeights& w) -> std::unique_ptr<strix::vision::EncoderBackend> {
+                    std::string why;
+                    if (!strix::vision::cuda_supported(c, &why)) throw std::runtime_error("--vision: tower not supported on the device: " + why);
+                    auto e = std::make_unique<strix::vision::CudaEncoder>(c);
+                    e->load(w);
+                    return e;
+                });
+            config.vision.adapters = {vision_stack->bridge};
+            config.vision.on_epoch = [](std::uint64_t) {};  // image requests store nothing in a cache
+            std::cerr << "strix-cuda-qwen-serve: vision on (" << vision_stack->encoder->arithmetic() << " tower)" << std::endl;
+        }
+#else
+        if (!o.vision.empty()) throw std::invalid_argument("--vision: built without the Qwen vision serving libraries");
+#endif
         serve::ApiService api(config, tokenizer, queue, o.engine.max_positions, adapter.supports_sampling());
         serve::HttpServerConfig http;
         http.bind_address = o.bind;

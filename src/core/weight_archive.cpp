@@ -86,7 +86,7 @@ SafeFile read_safetensors(const std::filesystem::path& path) {
     const auto source = weight::view_source(
         std::as_bytes(std::span(out.storage->data(), out.storage->size())), out.storage,
         path.filename().generic_string());
-    const auto status = weight::index_safetensors(source, out.index);
+    const auto status = weight::load_safetensors(source, out.index);
     if (!status) throw std::runtime_error(status.detail);
     for (const auto& raw : out.index.tensors) {
         SafeTensor t; t.name = raw.name; t.dtype = raw.wire_dtype;

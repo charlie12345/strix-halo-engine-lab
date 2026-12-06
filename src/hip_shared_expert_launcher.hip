@@ -336,6 +336,9 @@ struct ProjectionToFp32 {
     static __device__ __forceinline__ Output finish(float sum) { return sum; }
 };
 
+// The rows kernels' scalar gate tree adds in the operand order of the serial scalar_projection_kernel
+// (core/gemv_tree.inc), so a row with two NaN partials keeps the serial NaN payload bit for bit.
+constexpr auto kSerialGateOrder = ::strix::core::ordered_reduce::AddOrder::upper_src0;
 __global__ void gated_activation_kernel(
     float* workspace,
     std::uint32_t intermediate_size) {
@@ -403,7 +406,7 @@ __global__ void __launch_bounds__(kThreads) rows_shared_activation_scalar_kernel
     for (std::uint32_t feature = static_cast<std::uint32_t>(threadIdx.x); feature < input_width; feature += kThreads)
         sum += load_activation(&input[feature]) * load_weight<WeightKind::f32>(scalar_weights, input_width, 0, feature);
     // The scratch halving tree, levels 16..1 in wave 0 registers (same pairing and bits, 3 barriers instead of 9).
-    const float dot = ::strix::core::ordered_reduce::tree_to_lane0<kThreads>(scratch, sum, threadIdx.x);
+    const float dot = ::strix::core::ordered_reduce::tree_to_lane0<kThreads, kSerialGateOrder>(scratch, sum, threadIdx.x);
     if (threadIdx.x == 0) workspace[intermediate_size] = 1.0F / (1.0F + expf(-dot));
 }
 
@@ -430,7 +433,7 @@ __global__ void __launch_bounds__(kThreads) rows_shared_activation_scalar_site_k
     for (std::uint32_t feature = static_cast<std::uint32_t>(threadIdx.x); feature < input_width; feature += kThreads)
         sum += load_activation(&input[feature]) * load_weight<WeightKind::f32>(scalar_weights, input_width, 0, feature);
     // The scratch halving tree, levels 16..1 in wave 0 registers (same pairing and bits, 3 barriers instead of 9).
-    const float dot = ::strix::core::ordered_reduce::tree_to_lane0<kThreads>(scratch, sum, threadIdx.x);
+    const float dot = ::strix::core::ordered_reduce::tree_to_lane0<kThreads, kSerialGateOrder>(scratch, sum, threadIdx.x);
     if (threadIdx.x == 0) workspace[intermediate_size] = 1.0F / (1.0F + expf(-dot));
 }
 
@@ -444,7 +447,7 @@ __device__ __forceinline__ void shared_gate_dot(float* workspace, const std::uin
     for (std::uint32_t feature = static_cast<std::uint32_t>(threadIdx.x); feature < input_width; feature += kThreads)
         sum += load_activation(&input[feature]) * load_weight<WeightKind::f32>(scalar_weights, input_width, 0, feature);
     // The scratch halving tree, levels 16..1 in wave 0 registers (same pairing and bits, 3 barriers instead of 9).
-    const float dot = ::strix::core::ordered_reduce::tree_to_lane0<kThreads>(scratch, sum, threadIdx.x);
+    const float dot = ::strix::core::ordered_reduce::tree_to_lane0<kThreads, kSerialGateOrder>(scratch, sum, threadIdx.x);
     if (threadIdx.x == 0) workspace[intermediate_size] = 1.0F / (1.0F + expf(-dot));
 }
 // Paired route (core/glu_pair.hpp): the gate|up epilogue already wrote act16, only the shared gate remains (one CTA per row).

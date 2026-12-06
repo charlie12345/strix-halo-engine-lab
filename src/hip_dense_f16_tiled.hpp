@@ -908,14 +908,27 @@ void launch(const Site& site, std::uint32_t rows, hipStream_t stream, bool any_o
     else launch_projection<Site, kBf16, Probe>(site, rows, stream, any_order, form_id, raster_m, nullptr, effective_form);
 }
 
-// Block epilogues bind their row span and reuse the inline BF16 projection's K16 chain.
+// Block epilogues bind their row span and keep the site's input staging mode.
 template <class Site>
 void launch_tile_epilogue(const Site& site, std::uint32_t rows, hipStream_t stream) {
     constexpr unsigned BM = Site::dense_epilogue_rows;
     using Shape = TileShape<kBN, BM>;
     const auto tiles = ((rows + BM - 1U) / BM) * ((site.outputs + kBN - 1U) / kBN);
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_kernel<Site, kBf16>),
-        dim3(tiles), dim3(Shape::threads), 0, stream, site, nullptr, raster(kBf16), dense_f16_overflow_counter());
+    const unsigned mode = mode_of(site);
+    auto* overflow = dense_f16_overflow_counter();
+    const auto project = [&]<unsigned Mode>(const _Float16* input) {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_kernel<Site, Mode>),
+            dim3(tiles), dim3(Shape::threads), 0, stream, site, input, raster(Mode), overflow);
+    };
+    if constexpr (sizeof(typename Site::Input) == 4U) project.template operator()<kF32>(nullptr);
+    else if (mode == kPre) {
+        const auto padded_rows = (static_cast<std::uint64_t>(rows) + BM - 1U) / BM * BM;
+        auto* input = scratch(stream, padded_rows * scratch_pitch(site.width));
+        const auto groups = static_cast<std::uint64_t>(rows) * (site.width / 8U);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(convert_kernel<Site>),
+            dim3(static_cast<unsigned>((groups + 255U) / 256U)), dim3(256U), 0, stream, site, rows, input, overflow);
+        project.template operator()<kPre>(input);
+    } else project.template operator()<kBf16>(nullptr);
 }
 
 }  // namespace strix::q8_rows::tiled

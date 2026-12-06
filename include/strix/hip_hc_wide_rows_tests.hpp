@@ -71,6 +71,8 @@ struct Qpf2kInjectNormTestViews {
     std::uint32_t rows = 0;
     float* recompute_inverse = nullptr; // null = image; otherwise [rows][4]
     bool norm_only = false;            // norm existing streams, without inject/combine
+    std::int8_t* down_codes = nullptr;
+    float* down_deltas = nullptr;
 };
 void enqueue_qpf2k_inject_norm_test(const HipHyperMixLauncherConfig& config, const Qpf2kInjectNormTestViews& views, bool reference,
     hipStream_t stream);

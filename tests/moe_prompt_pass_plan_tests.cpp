@@ -73,6 +73,10 @@ int main() {
     const auto compact_bytes = 4096U * strix::moe_route_row_bytes(2048U, 8U, true);
     expect(full_bytes == 256U * 1024U * 1024U && compact_bytes == full_bytes / 2U,
         "compact down slots halve the active 4096-row slot image");
+    expect(pp::code_tile_rows(4096U, 8U, 256U) == 128U && pp::code_tile_rows(4096U, 10U, 512U) == 128U,
+        "full BF16 code passes share a 128-route tile");
+    expect(pp::code_tile_rows(4088U, 8U, 256U) == 32U && pp::code_tile_rows(4096U, 4U, 512U) == 32U &&
+        pp::code_tile_rows(4096U, 8U, 0U) == 32U, "short or sparse BF16 code passes keep the 32-route tile");
 
     if (failures != 0) return EXIT_FAILURE;
     std::puts("moe prompt pass plan: PASS");

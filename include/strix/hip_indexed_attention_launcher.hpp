@@ -212,7 +212,7 @@ void launch_hip_qsa_output_projection_probe(HipQsaOutputProjectionMode,
 // or wave8 output (FP32 -> BF16) Q8_0 projection: the q8_rows engine (exact or
 // A8) or the C1 kernel once per row. Same ownership rules as the probes above.
 enum class HipQsaRowsProjection { input, output };
-enum class HipQsaRowsProbeMode { rows, rows_a8, row_loop };
+enum class HipQsaRowsProbeMode { rows, rows_a8, row_loop, decode_native, decode_planes4 };
 void launch_hip_qsa_rows_projection_probe(HipQsaRowsProjection, HipQsaRowsProbeMode,
     std::span<const HipQsaInputProjectionView> input, HipQsaInputProjectionView weights,
     std::span<const HipQsaInputProjectionView> output, std::uint32_t width, std::uint32_t outputs, void* stream);

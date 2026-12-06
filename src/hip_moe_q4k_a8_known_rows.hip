@@ -30,6 +30,7 @@
 #include "core/wmma_tiled_panel_hip.hpp"
 #include "ops/glu/glu.hpp"  // epilogue<Round::bf16>: the K-quant down's rounded raw-dot store (PrefillRows::rawdots_bf16)
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <array>
 #include <type_traits>
@@ -1848,6 +1849,18 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
     using Gate128=F16GroupedPanel<gate_class,wide>;
     constexpr unsigned CodeTune=64U; // BF16 source, no FP16 row or DA16 image
     using CodeGate=Bf16CodeGroupedPanel<gate_class,small>;
+    const bool wide_code=code_operand&&[] {
+        static const bool enabled=strix::envcfg::choice("STRIX_PREFILL_MOE_BF16_CODE_TILE",{"32","128"},0)==1;
+        return enabled;
+    }();
+    const unsigned code_routes=wide_code?moe_prompt_pass::code_tile_rows(count,shape.top_k,shape.experts):CodeGate::Batch;
+    if(wide_code) {
+        static std::atomic<unsigned> witnessed{0U};
+        const unsigned bit=code_routes==128U?2U:1U;
+        if(!(witnessed.fetch_or(bit,std::memory_order_relaxed)&bit))
+            std::fprintf(stderr,"MoE BF16 code tile: requested=128 effective=%u rows=%u experts=%u top_k=%u\n",
+                code_routes,count,shape.experts,shape.top_k);
+    }
     Width gate_panel=code_operand?small:Width::legacy,down_panel=gate_panel;
     if(code_operand) {
         static const bool witness=[] {
@@ -1903,7 +1916,8 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
     const auto run=[&]<unsigned Tune>() {
         using Tile=F16Tile<Tune>;
         constexpr unsigned Threads=Tile::Threads,Outs=Tile::Columns/2U;
-        const unsigned cap=gate_panel==Width::legacy&&down_panel==Width::legacy?Tile::Batch:Gate64::Batch;
+        const unsigned cap=code_operand?code_routes:
+            gate_panel==Width::legacy&&down_panel==Width::legacy?Tile::Batch:Gate64::Batch;
         prefill_last_tune_value()=code_operand?CodeTune:Tune;
         uint4* a16=nullptr;
         if(gate_a8) {
@@ -1961,12 +1975,18 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
             else project.template operator()<true>();
         }
         else if(code_operand) {
-            const dim3 grid(shape.rows/CodeGate::outputs,batches);
-            const auto launch_code=[&]<bool Q5K>() {
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout,HIP_KERNEL_NAME(project_prefill_f16x<Q5K,CodeTune,0U,false,CodeGate>),
-                    grid,dim3(CodeGate::Threads),0,stream,gate,up,rows,shape.hidden,shape.rows,a16);
+            const auto code=[&]<bool Q5K,unsigned Routes>() {
+                using Panel=Bf16CodeGroupedPanel<gate_class,small,Routes>;
+                const dim3 grid(shape.rows/Panel::outputs,batches);
+                prefill_resources<project_prefill_f16x<Q5K,CodeTune,0U,false,Panel>,Panel::Threads>("gate_up_bf16_code",Routes);
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout,HIP_KERNEL_NAME(project_prefill_f16x<Q5K,CodeTune,0U,false,Panel>),
+                    grid,dim3(Panel::Threads),0,stream,gate,up,rows,shape.hidden,shape.rows,a16);
             };
-            if(gate_q5k)launch_code.template operator()<true>();else launch_code.template operator()<false>();
+            const auto launch_code=[&]<unsigned Routes>() {
+                if(gate_q5k)code.template operator()<true,Routes>();else code.template operator()<false,Routes>();
+            };
+            if(code_routes==128U)launch_code.template operator()<128U>();
+            else launch_code.template operator()<CodeGate::Batch>();
         }
         else if(gate_panel==wide) launch_gate_panel.template operator()<Gate128>();
         else if(gate_panel==small) launch_gate_panel.template operator()<Gate64>();
@@ -2026,10 +2046,15 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
                 }
             };
             if constexpr(!Round&&!Compact) if(code_operand) {
-                using Panel=Bf16CodeGroupedPanel<weight,small>;
-                const dim3 grid(shape.hidden/Panel::outputs,batches);
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout,HIP_KERNEL_NAME(down_prefill_f16x_kq<Type,CodeTune,Round,false,Panel,Compact>),
-                    grid,dim3(Panel::Threads),0,stream,down_weights,rows,shape.hidden,shape.rows,static_cast<const uint4*>(nullptr));
+                const auto code=[&]<unsigned Routes>() {
+                    using Panel=Bf16CodeGroupedPanel<weight,small,Routes>;
+                    const dim3 grid(shape.hidden/Panel::outputs,batches);
+                    prefill_resources<down_prefill_f16x_kq<Type,CodeTune,Round,false,Panel,Compact>,Panel::Threads>(name,Routes);
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout,HIP_KERNEL_NAME(down_prefill_f16x_kq<Type,CodeTune,Round,false,Panel,Compact>),
+                        grid,dim3(Panel::Threads),0,stream,down_weights,rows,shape.hidden,shape.rows,static_cast<const uint4*>(nullptr));
+                };
+                if(code_routes==128U)code.template operator()<128U>();
+                else code.template operator()<CodeGate::Batch>();
                 return;
             }
             if(down_panel==wide) return launch_panel.template operator()<wide>();

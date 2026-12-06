@@ -418,9 +418,9 @@ template <class T> struct TailBuffer {
     }
 };
 
-void ple_tail_rows_cases(bool fuse_value_norm = false) {
+void ple_tail_rows_cases(bool fuse_value_norm = false, bool fuse_history = false) {
     constexpr std::uint32_t streams = 4, taps = 4, ngram = 3, history = (taps - 1U) * ngram;
-    const std::uint32_t hidden = fuse_value_norm ? 2048U : 2560U;
+    const std::uint32_t hidden = (fuse_value_norm || fuse_history) ? 2048U : 2560U;
     const std::uint32_t expanded = hidden * streams, max_rows = fuse_value_norm ? 2U : 300U;
     const auto row_counts = fuse_value_norm ? std::vector<std::uint32_t>{1U, 2U, 1U}
         : std::vector<std::uint32_t>{1U, 2U, 9U, 10U, 300U};
@@ -459,13 +459,15 @@ void ple_tail_rows_cases(bool fuse_value_norm = false) {
             TailBuffer<std::uint16_t> in_a(std::size_t{max_rows} * in_stride), in_b(in_a.n);
             TailBuffer<std::uint16_t> out_a(std::size_t{max_rows} * out_stride), out_b(out_a.n);
             TailBuffer<std::uint16_t> state_a(std::size_t{expanded} * history), state_b(state_a.n);
+            TailBuffer<std::uint16_t> snapshot(state_a.n);
             const auto state = bf16(state_a.n, 2.0F);
             state_a.put(state); state_b.put(state);
             bool same = true;
             std::size_t compared = 0;
             if (!fuse_value_norm) {
                 strix::testing::enqueue_ple_tail(true, keys_b.p, values.p, in_b.p, in_stride, out_b.p, out_stride,
-                    state_b.p, nk, nq, nc, cv, bf16_weights, 0U, hidden, streams, taps, ngram, 1e-6F, scratch_b.p, stream);
+                    state_b.p, nk, nq, nc, cv, bf16_weights, 0U, hidden, streams, taps, ngram, 1e-6F, scratch_b.p, stream,
+                    false, fuse_history ? snapshot.p : nullptr);
                 check(hipStreamSynchronize(stream), "empty PLE tail synchronize");
                 expect(state_b.read() == state, "empty PLE tail preserves state");
             }
@@ -480,7 +482,8 @@ void ple_tail_rows_cases(bool fuse_value_norm = false) {
                 strix::testing::enqueue_ple_tail(false, keys_a.p, values.p, in_a.p, in_stride, oa, out_stride, state_a.p, nk, nq, nc,
                     cv, bf16_weights, rows, hidden, streams, taps, ngram, 1e-6F, scratch_a.p, stream);
                 strix::testing::enqueue_ple_tail(!fuse_value_norm, keys_b.p, values.p, in_b.p, in_stride, ob, out_stride, state_b.p, nk, nq, nc,
-                    cv, bf16_weights, rows, hidden, streams, taps, ngram, 1e-6F, scratch_b.p, stream, fuse_value_norm);
+                    cv, bf16_weights, rows, hidden, streams, taps, ngram, 1e-6F, scratch_b.p, stream, fuse_value_norm,
+                    fuse_history ? snapshot.p : nullptr);
                 check(hipStreamSynchronize(stream), "PLE tail synchronize");
                 const auto ra = in_place ? in_a.read() : out_a.read();
                 const auto rb = in_place ? in_b.read() : out_b.read();
@@ -491,7 +494,8 @@ void ple_tail_rows_cases(bool fuse_value_norm = false) {
                 same = same && sa == sb;
                 compared += std::size_t{rows} * expanded + sa.size();
             }
-            std::cout << (fuse_value_norm ? "PLE fused decode " : "PLE tail rows ") << (bf16_weights ? "BF16" : "F32") << " weights, "
+            std::cout << (fuse_value_norm ? "PLE fused decode " : fuse_history ? "PLE fused history " : "PLE tail rows ")
+                      << (bf16_weights ? "BF16" : "F32") << " weights, "
                       << (in_place ? "in place" : "separate output") << ": " << compared << " values "
                       << (same ? "identical" : "DIFFER") << '\n';
             expect(same, "PLE scheduled form is bit-exact against the separate kernels");
@@ -567,6 +571,10 @@ void ple_bf16_rows_cases() {
 }  // namespace
 
 int main(int argc, char** argv) try {
+    if (argc == 2 && std::string(argv[1]) == "--ple-tail-prefill-history") {
+        ple_tail_rows_cases(false, true);
+        return failures == 0 ? 0 : 1;
+    }
     if (argc == 2 && std::string(argv[1]) == "--ple-tail-decode") {
         ple_tail_rows_cases(true);
         return failures == 0 ? 0 : 1;

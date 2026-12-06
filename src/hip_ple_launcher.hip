@@ -1096,10 +1096,12 @@ __global__ void conv_residual_kernel(
 // gate, gated product, norm and convolution tap order. The convolution state of every row is
 // the bf16 of the previous rows' normalized values, so a row's taps read either the old state
 // (lag beyond the block's start) or the bf16 of an earlier row's normalized value; the state
-// after the block is written by a separate kernel once every row has read the old state.
+// after the block is written either by a separate kernel or by the last row
+// of the convolution using a snapshot of the old state.
 // Gate (normalize_key_and_gate_kernel) and grouped norm of the gated value (gated_value_kernel,
 // grouped_norm_kernel) of one row's stream; the normalized values overwrite the row's key, which
 // the per-row path does not read after the gate.
+template <bool Snapshot>
 __global__ void ple_rows_gate_norm_kernel(
     float* key, std::uint32_t key_stride,
     const float* value, std::uint32_t value_stride,
@@ -1107,7 +1109,8 @@ __global__ void ple_rows_gate_norm_kernel(
     const void* key_norm, SmallWeightKind key_norm_kind,
     const void* query_norm, SmallWeightKind query_norm_kind,
     const void* conv_norm, SmallWeightKind conv_norm_kind,
-    float* gates, std::uint32_t hidden_size, std::uint32_t hc_count, float epsilon) {
+    float* gates, std::uint32_t hidden_size, std::uint32_t hc_count, float epsilon,
+    const std::uint16_t* conv_state, std::uint16_t* snapshot, std::uint32_t history) {
     const auto stream = static_cast<std::uint32_t>(blockIdx.x);
     const auto row = static_cast<std::uint32_t>(blockIdx.y);
     const auto lane = static_cast<std::uint32_t>(threadIdx.x);
@@ -1126,6 +1129,13 @@ __global__ void ple_rows_gate_norm_kernel(
     float key_square = 0.0F;
     float query_square = 0.0F;
     const auto base = static_cast<std::uint64_t>(stream) * hidden_size;
+    if constexpr (Snapshot) {
+        if (row == 0U) {
+            const auto first = base * history;
+            const auto count = static_cast<std::uint64_t>(hidden_size) * history;
+            for (std::uint64_t i = lane; i < count; i += kThreads) snapshot[first + i] = conv_state[first + i];
+        }
+    }
     for (std::uint32_t feature = lane; feature < hidden_size; feature += kThreads) {
         const float k = key[base + feature];
         const float q = bf16_to_float(query[base + feature]);
@@ -1178,7 +1188,17 @@ __global__ void ple_rows_gate_norm_kernel(
     }
 }
 
-// conv_residual_kernel for every row of the block; the old state is only read.
+// The convolution state after `rows` rows is the last `history` entries of old state ++ bf16(rows).
+__device__ __forceinline__ void ple_rows_write_history(const float* normalized, std::uint32_t stride,
+    const std::uint16_t* old, std::uint16_t* next, std::uint32_t channel, std::uint32_t history, std::uint32_t rows) {
+    for (std::uint32_t index = 0; index < history; ++index) {
+        const auto source = rows + index;  // ascending also permits old == next
+        next[index] = source < history ? old[source]
+            : float_to_bf16(normalized[static_cast<std::uint64_t>(source - history) * stride + channel]);
+    }
+}
+
+template <bool CommitHistory>
 __global__ void ple_rows_conv_residual_kernel(
     const std::uint16_t* hidden, std::uint32_t hidden_stride,
     const float* value, std::uint32_t value_stride,
@@ -1187,7 +1207,7 @@ __global__ void ple_rows_conv_residual_kernel(
     const std::uint16_t* conv_state, const void* conv_weight, SmallWeightKind conv_kind,
     std::uint16_t* output, std::uint32_t output_stride,
     std::uint32_t hidden_size, std::uint32_t hc_count, std::uint32_t history, std::uint32_t kernel_size,
-    std::uint32_t dilation, std::uint32_t* graph_status) {
+    std::uint32_t dilation, std::uint32_t* graph_status, std::uint16_t* next_state) {
     if (graph_status && atomicAdd(graph_status, 0U) != 0U) return;
     const auto channel = static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const auto row = static_cast<std::uint32_t>(blockIdx.y);
@@ -1212,6 +1232,11 @@ __global__ void ple_rows_conv_residual_kernel(
     const float silu = conv / (1.0F + expf(-conv));
     output[static_cast<std::uint64_t>(row) * output_stride + channel] =
         float_to_bf16(bf16_to_float(hidden[static_cast<std::uint64_t>(row) * hidden_stride + channel]) + gated + silu);
+    if constexpr (CommitHistory) {
+        if (row + 1U == gridDim.y)
+            ple_rows_write_history(normalized, normalized_stride, state, next_state + static_cast<std::uint64_t>(channel) * history,
+                channel, history, gridDim.y);
+    }
 }
 
 // The convolution state after `rows` rows: the last `history` entries of old state ++ bf16(rows).
@@ -1222,11 +1247,7 @@ __global__ void ple_rows_conv_state_kernel(
     const auto channel = static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (channel >= channels) return;
     auto* state = conv_state + static_cast<std::uint64_t>(channel) * history;
-    for (std::uint32_t index = 0; index < history; ++index) {
-        const auto source = rows + index;  // ascending: reads only entries not yet rewritten
-        state[index] = source < history ? state[source]
-            : float_to_bf16(normalized[static_cast<std::uint64_t>(source - history) * normalized_stride + channel]);
-    }
+    ple_rows_write_history(normalized, normalized_stride, state, state, channel, history, rows);
 }
 
 // Arguments of the rows-form PLE tail (prefill rows and the test fixture).
@@ -1242,6 +1263,11 @@ struct PleTailRows {
     std::uint32_t rows, hidden_size, hc_count, kernel_size, ngram_size;
     float epsilon;
 };
+bool ple_fused_decode_tail() {
+    static const bool enabled = strix::envcfg::flag("STRIX_DECODE_PLE_FUSED", false);
+    return enabled;
+}
+
 void enqueue_ple_tail_one(const PleTailRows& t, float* gated, float* normalized,
     bool fuse_value_norm, std::uint32_t* graph_status, hipStream_t stream) {
     const auto channels = t.hidden_size * t.hc_count;
@@ -1272,21 +1298,31 @@ void enqueue_ple_tail_one(const PleTailRows& t, float* gated, float* normalized,
     check_hip(hipGetLastError(), "HIP PLE convolution launch");
 }
 
-void enqueue_ple_tail_rows(const PleTailRows& t, std::uint32_t* graph_status, hipStream_t stream) {
+void enqueue_ple_tail_rows(const PleTailRows& t, std::uint32_t* graph_status, hipStream_t stream,
+    std::uint16_t* history_snapshot = nullptr) {
     // An empty row span has no output and must leave the convolution history alone.
     if (t.rows == 0U) return;
     const auto channels = t.hidden_size * t.hc_count;
     const auto history = (t.kernel_size - 1U) * t.ngram_size;
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, ple_rows_gate_norm_kernel, dim3(t.hc_count, t.rows), dim3(kThreads), 0, stream,
-        t.keys, t.key_stride, t.values, t.value_stride, t.input, t.input_stride, t.norm_key, t.norm_key_kind,
-        t.norm_query, t.norm_query_kind, t.norm_conv, t.norm_conv_kind, t.gates, t.hidden_size, t.hc_count, t.epsilon);
-    check_hip(hipGetLastError(), "HIP PLE rows gate/norm launch");
     const auto blocks = (channels + kThreads - 1U) / kThreads;
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, ple_rows_conv_residual_kernel, dim3(blocks, t.rows), dim3(kThreads), 0, stream,
-        t.input, t.input_stride, t.values, t.value_stride, t.gates, t.keys, t.key_stride, t.conv_state, t.conv,
-        t.conv_kind, t.output, t.output_stride, t.hidden_size, t.hc_count, history, t.kernel_size, t.ngram_size,
-        graph_status);
-    check_hip(hipGetLastError(), "HIP PLE rows convolution launch");
+    const auto launch = [&]<bool CommitHistory>() {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(ple_rows_gate_norm_kernel<CommitHistory>),
+            dim3(t.hc_count, t.rows), dim3(kThreads), 0, stream, t.keys, t.key_stride, t.values, t.value_stride,
+            t.input, t.input_stride, t.norm_key, t.norm_key_kind, t.norm_query, t.norm_query_kind, t.norm_conv,
+            t.norm_conv_kind, t.gates, t.hidden_size, t.hc_count, t.epsilon, t.conv_state, history_snapshot, history);
+        check_hip(hipGetLastError(), "HIP PLE rows gate/norm launch");
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(ple_rows_conv_residual_kernel<CommitHistory>),
+            dim3(blocks, t.rows), dim3(kThreads), 0, stream, t.input, t.input_stride, t.values, t.value_stride,
+            t.gates, t.keys, t.key_stride, CommitHistory ? history_snapshot : t.conv_state, t.conv, t.conv_kind,
+            t.output, t.output_stride, t.hidden_size, t.hc_count, history, t.kernel_size, t.ngram_size,
+            graph_status, t.conv_state);
+        check_hip(hipGetLastError(), "HIP PLE rows convolution launch");
+    };
+    if (history_snapshot) {
+        launch.template operator()<true>();
+        return;
+    }
+    launch.template operator()<false>();
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, ple_rows_conv_state_kernel, dim3(blocks), dim3(kThreads), 0, stream,
         t.keys, t.key_stride, t.conv_state, channels, history, t.rows, graph_status);
     check_hip(hipGetLastError(), "HIP PLE rows convolution state launch");
@@ -2243,8 +2279,7 @@ void launch_ple(const ExecutionDispatchContext& context, void* user_data) {
     }
     }
 
-    static const bool fuse_value_norm = strix::envcfg::flag("STRIX_DECODE_PLE_FUSED", false);
-    enqueue_ple_device(prepared, gathered, nullptr, nullptr, fuse_value_norm);
+    enqueue_ple_device(prepared, gathered, nullptr, nullptr, ple_fused_decode_tail());
 
     if (graph && graph->graph_capture) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, graph_ple_history_kernel, dim3(1), dim3(1), 0, graph->stream,
@@ -2343,14 +2378,15 @@ void testing::enqueue_ple_q8_projection(bool wave8,const std::uint16_t* input,co
 void testing::enqueue_ple_tail(bool rows_form,float* keys,const float* values,const std::uint16_t* input,std::uint32_t input_stride,
     std::uint16_t* output,std::uint32_t output_stride,std::uint16_t* conv_state,const void* norm_key,const void* norm_query,
     const void* norm_conv,const void* conv,bool bf16_weights,std::uint32_t rows,std::uint32_t hidden_size,std::uint32_t hc_count,
-    std::uint32_t kernel_size,std::uint32_t ngram_size,float epsilon,float* scratch,void* stream,bool fuse_value_norm) {
+    std::uint32_t kernel_size,std::uint32_t ngram_size,float epsilon,float* scratch,void* stream,bool fuse_value_norm,
+    std::uint16_t* history_snapshot) {
     const auto s=static_cast<hipStream_t>(stream);
     const auto kind=bf16_weights?SmallWeightKind::bf16:SmallWeightKind::f32;
     const auto expanded = hidden_size * hc_count;
     if(rows_form){
         const PleTailRows t{keys,expanded,values,hidden_size,input,input_stride,output,output_stride,conv_state,norm_key,norm_query,
             norm_conv,conv,kind,kind,kind,kind,scratch,rows,hidden_size,hc_count,kernel_size,ngram_size,epsilon};
-        enqueue_ple_tail_rows(t,nullptr,s);
+        enqueue_ple_tail_rows(t,nullptr,s,history_snapshot);
         return;
     }
     float* gated = scratch + hc_count;
@@ -3145,24 +3181,37 @@ void HipPleKnownWindow::stage_serve(std::span<const ExecutionDispatchContext> ro
     st.source={st.first,st.rows,st.row_bytes,st.table_runtime->allocation_generation,
         st.table_runtime,p.tensors.table.manifest,st.table_runtime->address};
     try {
-        const bool timing = prefill_ple_timing_enabled();
-        const auto hash_begin = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        static const bool async_hash = strix::envcfg::flag("STRIX_PREFILL_PLE_STAGE_HASH_ASYNC", false);
         const auto context_count=static_cast<std::size_t>(w.config.model.ngram_size-1ULL);
         std::array<std::uint32_t,PleHashContract::maximum_ngram-1> previous{};
         if(!st.first) std::fill_n(previous.begin(),context_count,static_cast<std::uint32_t>(w.config.model.ple_eos_token_id));
         else std::memcpy(previous.data(),reinterpret_cast<const void*>(p.ngram_state.address),context_count*sizeof(std::uint32_t));
-        st.row_ids.clear();st.row_ids.reserve(rows.size()*PleHashContract::maximum_heads);
-        for(const auto& row:rows) {
-            const auto hash=hash_ple_token(p.hash_contract,row.input_token_id,
-                std::span<const std::uint32_t>(previous.data(),context_count));
-            st.heads=hash.row_count;
-            for(std::uint32_t h=0;h<hash.row_count;++h) st.row_ids.push_back(static_cast<std::uint32_t>(hash.row_ids[h]));
-            std::copy_n(hash.next_context.begin(),context_count,previous.begin());
+        auto hash_rows = [&st, previous, context_count, contract = p.hash_contract](const auto& token_at) mutable {
+            const bool timing = prefill_ple_timing_enabled();
+            const auto hash_begin = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            st.row_ids.clear();
+            st.row_ids.reserve(st.rows * PleHashContract::maximum_heads);
+            for (std::size_t r = 0; r < st.rows; ++r) {
+                const auto hash = hash_ple_token(contract, token_at(r), std::span<const std::uint32_t>(previous.data(), context_count));
+                st.heads = hash.row_count;
+                for (std::uint32_t h = 0; h < hash.row_count; ++h)
+                    st.row_ids.push_back(static_cast<std::uint32_t>(hash.row_ids[h]));
+                std::copy_n(hash.next_context.begin(), context_count, previous.begin());
+            }
+            if (timing) report_prefill_ple_host_span("serve-hash", st.first, st.rows, hash_begin, std::chrono::steady_clock::now());
+        };
+        std::vector<std::uint32_t> tokens;
+        if (async_hash) {
+            tokens.reserve(rows.size());
+            for (const auto& row : rows) tokens.push_back(row.input_token_id);
+        } else {
+            hash_rows([&](std::size_t r) { return rows[r].input_token_id; });
         }
-        if (timing) report_prefill_ple_host_span("serve-hash", st.first, st.rows, hash_begin, std::chrono::steady_clock::now());
         st.thread=std::thread([&st,destination=w.staging[st.slot],event=w.released[st.slot],
-            wait=w.recorded[st.slot],stride=w.stride,table=p.tensors.table] {
+            wait=w.recorded[st.slot],stride=w.stride,table=p.tensors.table,
+            hash_rows=std::move(hash_rows), tokens=std::move(tokens)]() mutable {
             try {
+                if (!tokens.empty()) hash_rows([&](std::size_t r) { return tokens[r]; });
                 const auto t0=std::chrono::steady_clock::now();
                 if(wait) check_hip(hipEventSynchronize(event),"PLE serve staged slot reuse");
                 gather_staged_rows(destination, stride, st.first, st.row_ids, st.heads, st.row_bytes,
@@ -3510,10 +3559,12 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
     // from the same inputs and state and compares every output and the final state bitwise.
     static const bool tail_rows = strix::envcfg::flag("STRIX_PREFILL_PLE_ROWS", true);
     static const bool tail_check = strix::envcfg::flag("STRIX_PREFILL_PLE_ROWS_CHECK", false);
+    static const bool fuse_history = strix::envcfg::flag("STRIX_PREFILL_PLE_FUSED_HISTORY", false);
     PleTailRows tail{};
     if (w.prefill && projected && tail_rows && w.tail_rows(prepared, tail)) {
         const auto n = static_cast<std::uint32_t>(rows.size());
-        if (!tail_check) enqueue_ple_tail_rows(tail, hip_graph_status(), stream);
+        auto* snapshot = fuse_history ? reinterpret_cast<std::uint16_t*>(w.snapshots) : nullptr;
+        if (!tail_check) enqueue_ple_tail_rows(tail, hip_graph_status(), stream, snapshot);
         else {
             const auto key_bytes = static_cast<std::size_t>(n) * expanded * 4U;
             const auto in_bytes = static_cast<std::size_t>(n - 1U) * tail.input_stride * 2U + expanded * 2U;
@@ -3534,7 +3585,7 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
                 check_hip(hipStreamSynchronize(stream), "PLE rows check read");
                 return out;
             };
-            enqueue_ple_tail_rows(tail, hip_graph_status(), stream);
+            enqueue_ple_tail_rows(tail, hip_graph_status(), stream, snapshot);
             const auto rows_values = read();
             copy(tail.keys, keys.data(), key_bytes, hipMemcpyHostToDevice);
             copy(tail.conv_state, conv.data(), w.conv_bytes, hipMemcpyHostToDevice);
@@ -3549,10 +3600,11 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
         }
     } else for (std::size_t r = 0; r < rows.size(); ++r) {
         auto* gathered = reinterpret_cast<std::uint16_t*>(static_cast<std::byte*>(device) + r * w.stride);
+        const bool fuse_value_norm = !w.prefill && ple_fused_decode_tail();
         if (projected)
             enqueue_ple_device(prepared[r], gathered, w.projections + r * expanded,
-                w.projections + w.max_rows * expanded + r * hidden);
-        else enqueue_ple_device(prepared[r], gathered);
+                w.projections + w.max_rows * expanded + r * hidden, fuse_value_norm);
+        else enqueue_ple_device(prepared[r], gathered, nullptr, nullptr, fuse_value_norm);
         if (w.prefill) continue;
         check_hip(hipMemcpyAsync(w.snapshots + r * w.conv_bytes, reinterpret_cast<const void*>(prepared[r].conv_state.address),
             w.conv_bytes, hipMemcpyDeviceToDevice, stream), "known-window PLE convolution snapshot");

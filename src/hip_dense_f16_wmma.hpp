@@ -120,7 +120,6 @@ __device__ __forceinline__ void project_rows_dense_wmma(const Site& site, const 
     __shared__ __align__(16) _Float16 as[BM * Pitch];
     __shared__ __align__(16) _Float16 bs[BN * Pitch];
     constexpr bool scaled = Form == OperandForm::Bf16CodeScaleK32;
-    static_assert(!scaled || (Tune & 1U) == 0U);
     __shared__ float scales[scaled ? BN * 2U : 1U];
     const unsigned lane = threadIdx.x % 32U, wave = threadIdx.x / 32U, wr = wave / WC, wc = wave % WC;
     const std::uint32_t width = site.width, outputs = site.outputs, stages = width / 64U;
@@ -193,6 +192,7 @@ __device__ __forceinline__ void project_rows_dense_wmma(const Site& site, const 
         __syncthreads();
         if (stage + 1U < stages) load(stage + 1U);
         if constexpr (scaled) {
+            const unsigned key = (Tune & 1U) ? (lane % 8U) * 8U : 0U;
 #pragma unroll
             for (unsigned block = 0; block < 2U; ++block) {
 #pragma unroll
@@ -201,13 +201,13 @@ __device__ __forceinline__ void project_rows_dense_wmma(const Site& site, const 
                     const float scale = scales[block * BN + col];
                     const unsigned k = 32U * block;
                     const auto* b = bs + col * Pitch;
-                    const auto b0 = dense_f16_pair(b, k, k + 8U);
-                    const auto b1 = dense_f16_pair(b, k + 16U, k + 24U);
+                    const auto b0 = dense_f16_pair(b, k ^ key, (k + 8U) ^ key);
+                    const auto b1 = dense_f16_pair(b, (k + 16U) ^ key, (k + 24U) ^ key);
 #pragma unroll
                     for (unsigned t = 0; t < TM; ++t) {
                         const auto* a = as + (wr * WM + 16U * t + lane % 16U) * Pitch;
-                        auto partial = q8_wmma::dot<Form>(dense_f16_pair(a, k, k + 8U), b0, {});
-                        partial = q8_wmma::dot<Form>(dense_f16_pair(a, k + 16U, k + 24U), b1, partial);
+                        auto partial = q8_wmma::dot<Form>(dense_f16_pair(a, k ^ key, (k + 8U) ^ key), b0, {});
+                        partial = q8_wmma::dot<Form>(dense_f16_pair(a, (k + 16U) ^ key, (k + 24U) ^ key), b1, partial);
                         acc[t][u] = q8_wmma::scale_k32(scale, partial, acc[t][u]);
                     }
                 }
@@ -250,7 +250,7 @@ __global__ __launch_bounds__(256) void project_rows_dense_f16_wmma_kernel(Site s
 
 template <class Site, unsigned BM>
 __global__ __launch_bounds__(256) void project_rows_dense_q8_bf16_kernel(Site site, const _Float16* __restrict__ a16) {
-    project_rows_dense_wmma<Site, BM, 64U, BM / 2U, 16U, 0U, OperandForm::Bf16CodeScaleK32>(site, a16);
+    project_rows_dense_wmma<Site, BM, 64U, BM / 2U, 16U, 1U, OperandForm::Bf16CodeScaleK32>(site, a16);
 }
 
 // Tune bit 2 (value 4..7): the same tile, operands and K order as project_rows_dense_f16_wmma_kernel, pipelined:

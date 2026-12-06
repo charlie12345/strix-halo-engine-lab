@@ -346,6 +346,32 @@ template <> struct RowsFormat<true> : ::strix::weight::hip::Q6RowsSource {
     }
 };
 
+// The resident planes4 source changes only weight addresses. The project's leaf
+// chains, reduction and store remain those of project_rows_kernel.
+struct RowsPlanes4Format : ::strix::weight::hip::Q8RowsSource {
+    using Row = ::strix::weight::hip::Q8Planes4Row;
+    template<unsigned Outs> using Fetch = ::strix::weight::hip::Q8Planes4Fetch<Outs>;
+    template<unsigned Outs> __device__ static std::uint64_t codes(const Fetch<Outs>& f, unsigned o, std::uint32_t) {
+        return f.codes[o];
+    }
+    template<unsigned Outs> __device__ static unsigned scale(const Fetch<Outs>& f, unsigned o) {
+        return f.scale[o];
+    }
+    template<unsigned Outs> __device__ static void rows(const Segments& s, std::uint32_t g, std::uint32_t outputs,
+        std::uint32_t width, Row (&w)[Outs]) {
+#pragma unroll
+        for (unsigned o = 0; o < Outs; ++o) {
+            unsigned m; std::uint32_t row;
+            ::strix::decode::locate(s.first, s.count, min(g * Outs + o, outputs - 1U), m, row);
+            const q8_decode::Matrix matrix{width / 32U, s.first[m + 1U] - s.first[m]};
+            const auto offsets = matrix.planes_block(row, 0U);
+            const unsigned first = row & ~(q8_decode::Matrix::tile_rows - 1U);
+            w[o] = {s.weights[m] + offsets.codes, s.weights[m] + offsets.scale,
+                    min(q8_decode::Matrix::tile_rows, matrix.rows - first)};
+        }
+    }
+};
+
 // Head input (strix/decode_head_rows.hpp): a Site with head_input reads, for the output group that starts at
 // first_out, the input row of its head; every other Site reads site.input[r] (the same load as before).
 template <class Site> constexpr bool head_input_of() { return requires { Site::head_input; }; }
@@ -369,13 +395,18 @@ template <class Site> constexpr bool paired_store_of() {
 
 // Staged: every block copies all rows to LDS once, then loops over output groups.
 // Direct: one output group per wave.
+template <class Site>
+struct RowsPlanes4Site : Site {
+    static constexpr bool planes4 = true;
+};
+
 template <class Site, unsigned Outs, bool Staged, bool Q6 = false>
 __global__ __launch_bounds__(kThreads) void project_rows_kernel(Site site) {
     static_assert(!head_input_of<Site>() || (!Staged && !Q6), "head input: direct non-Q6 form only");
     static_assert(!paired_store_of<Site>() || (!Staged && !Q6 && Outs % 2U == 0U),
                   "paired store: direct Q8_0 form, an even number of outputs per wave");
     using Input = typename Site::Input;
-    using Format = RowsFormat<Q6>;
+    using Format = std::conditional_t<requires { Site::planes4; }, RowsPlanes4Format, RowsFormat<Q6>>;
     constexpr unsigned Rows = Site::rows, Pairs = Outs * Rows, N = pow2u(Pairs) * 8U, Depth = prefetch_of<Site, Staged>();
     const unsigned lane = threadIdx.x & 31U;
     const std::uint32_t width = site.width, groups = (site.outputs + Outs - 1U) / Outs;
@@ -437,6 +468,21 @@ __global__ __launch_bounds__(kThreads) void project_rows_kernel(Site site) {
             });
     }
 }
+
+#ifdef STRIX_BUILD_KNOWN_WINDOW_DIAGNOSTIC
+template <class Site>
+void launch_decode_layout_probe(const Site& site, q8_decode::Layout layout, hipStream_t stream) {
+    constexpr unsigned outs = outs_of<Site, false>();
+    const dim3 grid((site.outputs + outs * kWaves - 1U) / (outs * kWaves)), block(kThreads);
+    if (layout == q8_decode::Layout::planes4) {
+        const RowsPlanes4Site<Site> packed{site};
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_rows_kernel<RowsPlanes4Site<Site>, outs, false>),
+            grid, block, 0, stream, packed);
+    } else
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_rows_kernel<Site, outs, false>),
+            grid, block, 0, stream, site);
+}
+#endif
 
 // Stepped: the block stages the rows in LDS one window of 256 * Span columns at
 // a time (core/gemv_rows.hpp: stage_window + stepped, double buffered), and its

@@ -3639,6 +3639,12 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-hc-repacked-down-pack-tests)
     add_test(NAME strix-hc-repacked-down-pack-tests COMMAND strix-hc-repacked-down-pack-tests)
 
+    add_executable(strix-q8-decode-layout-tests tests/q8_decode_layout_tests.cpp)
+    target_include_directories(strix-q8-decode-layout-tests PRIVATE include)
+    target_compile_features(strix-q8-decode-layout-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-q8-decode-layout-tests)
+    add_test(NAME strix-q8-decode-layout-tests COMMAND strix-q8-decode-layout-tests)
+    set_tests_properties(strix-q8-decode-layout-tests PROPERTIES LABELS "cpu")
     add_executable(strix-q8-projection-organization-tests tests/q8_projection_organization_tests.cpp)
     target_link_libraries(strix-q8-projection-organization-tests PRIVATE strix_core)
     strix_target_warnings(strix-q8-projection-organization-tests)
@@ -6707,6 +6713,9 @@ int main() { return 0; }"
         strix_target_warnings(strix-hip-known-window-tests)
         add_test(NAME strix-hip-known-window-tests COMMAND strix-hip-known-window-tests)
         set_tests_properties(strix-hip-known-window-tests PROPERTIES ENVIRONMENT "STRIX_HIP_SHARED_GATE_SERIAL_ORDER=1")
+        add_test(NAME strix-hip-q8-decode-layout-tests
+            COMMAND strix-hip-known-window-tests --q8-decode-layout compare)
+        set_tests_properties(strix-hip-q8-decode-layout-tests PROPERTIES LABELS "gpu" RUN_SERIAL TRUE TIMEOUT 120)
         add_test(NAME strix-hip-qwen-router-bf16-tests COMMAND strix-hip-known-window-tests --router-bf16)
         set_tests_properties(strix-hip-qwen-router-bf16-tests PROPERTIES LABELS "gpu" RUN_SERIAL TRUE
             ENVIRONMENT "STRIX_Q6P=1;STRIX_QWEN_ROUTER_BF16=1")

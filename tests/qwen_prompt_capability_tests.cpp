@@ -684,10 +684,12 @@ int main() try {
                 const auto scored = resolve_effective_config({score, {}, false}, q4, info, file, "other-content", caps, memory);
                 const bool bf16_on = tier != "exact" && bf16 && request.value_or(true);
                 const bool on = tier != "exact" && (request.value_or(false) || bf16_on);
-                const bool fold_on = on && fold;
+                const bool hc_family = on || (tier != "exact" && request.value_or(true) && (hc_down_i8 || fold));
+                const bool fold_on = hc_family && fold;
                 const auto what = std::string(tier) + " request " + (request ? (*request ? "1" : "0") : "unset");
                 expect(cli.admitted && cli.options.automatic_prefill, "capability prompt admitted: " + what + " " + cli.reason);
                 expect((cli.options.capability_prompt_f16 & dense) == (on ? dense : 0U) &&
+                    ((cli.options.capability_prompt_f16 & kFastPrefillCapHc) != 0U) == hc_family &&
                     served.options.capability_prompt_f16 == cli.options.capability_prompt_f16 &&
                     scored.options.capability_prompt_f16 == cli.options.capability_prompt_f16,
                     "FP16 families follow the tier rule on every entry point: " + what);
@@ -719,7 +721,7 @@ int main() try {
                     ((pair.fast_components & kFastPrefillCapQ8Bf16) != 0U) == bf16_on &&
                     (numerical_profile_pair_identity(pair) != numerical_profile_pair_identity(f16_pair)) == bf16_on,
                     "Q8 operand admission and cache identity: " + what);
-                const bool hc_on = hc_down_i8 && on;
+                const bool hc_on = hc_down_i8 && hc_family;
                 auto hc_incumbent = pair;
                 hc_incumbent.fast_components &= ~kFastPrefillCapHcDownI8;
                 expect(((pair.fast_components & kFastPrefillCapHcDownI8) != 0U) == hc_on &&

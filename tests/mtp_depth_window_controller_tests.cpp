@@ -1,10 +1,12 @@
 #include "strix/mtp_depth_window_controller.hpp"
 #include "strix/serial_request.hpp"
 #include "strix/spec/mtp/mtp_decode_policy.hpp"
+#include "strix/spec/mtp/mtp_depth_policy.hpp"
 #include <array>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -44,6 +46,42 @@ struct Env {
 }
 int main() {
     const std::array<std::uint8_t,3> all{1,1,1};
+    {
+        using strix::profile::Name;
+        using strix::spec::MtpDepthPolicy;
+        const auto disabled=MtpDepthPolicy::resolve(Name::standard,{});
+        expect(!disabled.enabled() && disabled.limit(8U)==8U && disabled.accepts(0.1F),
+            "disabled policy preserves incumbent proposal depth and acceptance");
+        for(const auto tier:{Name::fast,Name::turbo}) {
+            const auto cut=MtpDepthPolicy::resolve(tier,0.9);
+            expect(cut.enabled() && cut.limit(8U)==7U && cut.limit(3U)==3U && cut.limit(0U)==0U,
+                "confidence depth honors remaining room and caps at seven");
+            expect(cut.accepts(0.9F) && !cut.accepts(std::nextafter(0.9F,0.0F)) &&
+                !cut.accepts(std::numeric_limits<float>::quiet_NaN()),
+                "the first probability below threshold ends the proposal");
+        }
+        bool rejected=false;
+        try { static_cast<void>(MtpDepthPolicy::resolve(Name::standard,0.9)); }
+        catch(const std::invalid_argument&) { rejected=true; }
+        expect(rejected,"EXACT refuses an explicit experimental confidence cut");
+        rejected=false;
+        try { static_cast<void>(MtpDepthPolicy::resolve(Name::fast,1.01)); }
+        catch(const std::invalid_argument&) { rejected=true; }
+        expect(rejected,"the confidence threshold must be a probability");
+    }
+    {
+        C c({2,4,8},.7F);
+        const std::array copy{.75};
+        const std::array p{.75F,.95F,.92F};
+        c.set_external_rows(0,copy);
+        expect(c.choose(p,p.size(),all)==1U,"the predictor can fill the window after a short context prefix");
+        c.calibrate(p,0U,p.size());
+        expect(c.depth_acceptance(1).tested==0,"a rejected copy censors the predictor suffix");
+        c.calibrate(p,2U,p.size());
+        expect(c.depth_acceptance(0).tested==0 && c.depth_acceptance(1).accepted==1 &&
+            c.depth_acceptance(2).tested==1 && c.depth_acceptance(2).accepted==0,
+            "calibration credits only predictor rows reached beyond the copy");
+    }
     {
         using strix::spec::flash_mtp_decode_policy;
         const auto solo = flash_mtp_decode_policy("gfx1151:xnack-", 1U, true, true);

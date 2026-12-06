@@ -83,6 +83,10 @@ public:
     std::vector<std::uint32_t> begin_cycle(std::uint32_t pending, std::span<const std::uint32_t> drafts,
         std::size_t confident, std::size_t room, std::vector<double>& acceptance,
         double min_probability = 0.0, double kept_expected = -1.0);
+    // Propose before the model runs. Any unused room can be drafted from the
+    // returned prefix. Only finish_cycle adds verified target output to history.
+    std::vector<std::uint32_t> begin_lookup_first(std::uint32_t pending, std::size_t room,
+        std::vector<double>& acceptance);
     // Borrow the selected rows until the next drafter mutation so callers can reuse their own staging.
     std::span<const std::uint32_t> begin_cycle_view(std::uint32_t pending, std::span<const std::uint32_t> drafts,
         std::size_t confident, std::size_t room, std::vector<double>& acceptance,

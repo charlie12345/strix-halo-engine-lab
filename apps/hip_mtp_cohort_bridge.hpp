@@ -157,6 +157,7 @@ inline void run_mtp_cohort_bridge(const Options& options, const ModelContract& m
                 *request.dispatcher, parents);
             l.greedy->use_window_verifier(l.window);
             l.greedy->set_draft_min_probability(mtp_draft_min_probability(m));
+            l.greedy->set_draft_depth_policy(m.depth_policy);
             l.greedy->set_depth_grouping(m.shared_decode_policy.group_by_depth);
             l.generated.reserve(static_cast<std::size_t>(options.generate_tokens));
             l.generated.push_back(l.pending.predicted_token());

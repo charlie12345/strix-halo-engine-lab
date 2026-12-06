@@ -1,0 +1,41 @@
+#pragma once
+
+#include "strix/engine_profile.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <optional>
+#include <stdexcept>
+
+namespace strix::spec {
+
+// Proposal scheduling only. The target still decides every emitted token.
+class MtpDepthPolicy {
+public:
+    static MtpDepthPolicy resolve(profile::Name tier, std::optional<double> threshold) {
+        MtpDepthPolicy policy;
+        if (!threshold) return policy;
+        if (!std::isfinite(*threshold) || *threshold < 0.0 || *threshold > 1.0)
+            throw std::invalid_argument("MTP confidence threshold must be in [0, 1]");
+        if (tier != profile::Name::fast && tier != profile::Name::turbo)
+            throw std::invalid_argument("MTP confidence depth requires --profile fast or turbo");
+        policy.threshold_ = static_cast<float>(*threshold);
+        return policy;
+    }
+
+    [[nodiscard]] bool enabled() const noexcept { return threshold_.has_value(); }
+    [[nodiscard]] std::uint32_t limit(std::uint32_t requested) const noexcept {
+        return enabled() ? std::min(requested, max_candidates) : requested;
+    }
+    [[nodiscard]] bool accepts(float probability) const noexcept {
+        return !enabled() || probability >= *threshold_;
+    }
+
+    static constexpr std::uint32_t max_candidates = 7;
+
+private:
+    std::optional<float> threshold_;
+};
+
+}  // namespace strix::spec

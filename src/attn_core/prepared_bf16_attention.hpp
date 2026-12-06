@@ -1039,7 +1039,7 @@ hipError_t append_prepared_bf16_step_lanes(unsigned kv_heads, unsigned window, u
         // launch route runs WMMA: the packed non-WMMA flash tiles rows in fixed segments of the launch.
         const bool packed = packed_hip_decode_attention_enabled(packed_decode::lowbit_paged<Policy>);
         row_mode = packed && wmma.independent_rows && wmma.admits(packed_decode::wmma_kv_form<Policy>);
-        packed_wmma = packed && !wmma.independent_rows &&
+        packed_wmma = wide_verify_lanes_enabled() && packed && !wmma.independent_rows &&
                       wmma.for_window(image.count, visible).admits(packed_decode::wmma_kv_form<Policy>);
     }
     const auto per_launch = row_mode ? step_row_lanes_per_launch(image.count, splits, workspace.size(), heads, dim)

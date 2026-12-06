@@ -156,7 +156,9 @@ public:
                                                                          Moe::rows_per_tile)),
           controller_(std::max(mini_controller_elements(max_rows_), kMiniStepControllerElements)), attention_(attention_elements(max_rows_)),
 #if defined(__HIPCC__)
-          attention_partials_(attn_core::dense::step_lane_workspace_floats(max_rows_, kQueryHeads, kHeadWidth)),
+          attention_partials_(attn_core::dense::wide_verify_lanes_enabled()
+              ? attn_core::dense::step_lane_workspace_floats(max_rows_, kQueryHeads, kHeadWidth)
+              : attn_core::dense::key_split_workspace_floats(max_rows_, kQueryHeads, kHeadWidth)),
           sp4_split_k_partials_(core::sp4_split_k_workspace_floats(max_rows_,
               2U * core::sp4_projection_panels(kQueryWidth) + 2U * core::sp4_projection_panels(kKvWidth),
               weights.sp4_split_k_units())),

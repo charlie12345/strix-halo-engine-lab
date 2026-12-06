@@ -627,7 +627,7 @@ void known_prefix_prefill_tests(const strix::ModelContract& model) {
         const auto prefill=strix::compile_known_prefix_prefill(model,f.source.serial,f.source.manifest,f.source.access,request);
         strix::validate_compiled_known_prefix_prefill(prefill,f.source.serial);
         if(!mixed && rows==16U && policy==P::all_rows && !partial && !early) {
-            // All-Q8 GDN requires both the wide-entry promise and the explicit opt-in.
+            // All-Q8 GDN uses the wide-entry promise and obeys the explicit R2 fallback switch.
             auto wide=request;wide.r2_gdn_f32_gates=true;
             const auto q8=strix::compile_known_prefix_prefill(model,f.source.serial,f.source.manifest,f.source.access,wide);
             strix::validate_compiled_known_prefix_prefill(q8,f.source.serial);
@@ -635,9 +635,9 @@ void known_prefix_prefill_tests(const strix::ModelContract& model) {
             const auto count=[](const auto& plan,V v){return std::count(plan.tile8.r2_variant.begin(),plan.tile8.r2_variant.end(),v);};
             const auto paired=count(prefill,V::gdn_q8_virtual256_r2_v1);
             expect(paired>0 && count(prefill,V::gdn_q8_rows8_q8_gates_r1_v1)==0,"all-Q8 GDN keeps pairs without the wide promise");
-            const bool enabled=strix::envcfg::flag("STRIX_PREFILL_GDN_Q8_ROWS",false);
+            const bool enabled=strix::envcfg::flag("STRIX_PREFILL_GDN_Q8_ROWS",true);
             expect(count(q8,V::gdn_q8_rows8_q8_gates_r1_v1)==(enabled ? paired : 0) &&
-                count(q8,V::gdn_q8_virtual256_r2_v1)==(enabled ? 0 : paired),"all-Q8 GDN prefill selects the rows8 Q8-gates entry only on opt-in");
+                count(q8,V::gdn_q8_virtual256_r2_v1)==(enabled ? 0 : paired),"all-Q8 GDN prefill selects the rows8 Q8-gates entry when enabled");
         }
         std::vector<std::uint32_t> tokens(rows);for(std::uint32_t r=0;r<rows;++r) tokens[r]=7U+r*3U;
         std::vector<std::uint64_t> expected_heads;

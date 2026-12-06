@@ -15,6 +15,7 @@
 #include "cohort_decode_tiles.hpp"
 #include "dense_flash_keysplit.hpp"
 #include "strix/attn/prepared_lanes.hpp"
+#include "strix/env_flags.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -46,6 +47,11 @@ constexpr unsigned lanes_per_launch(std::size_t workspace, unsigned heads, unsig
 // decode_key_partition(position) on the device and its own workspace region, and a launch wider than the 16-lane
 // set keeps that set's query tiles (step_lane_tile_period), so the launch size changes only the launch count.
 inline constexpr unsigned kStepLaneLaunchRows = 64U;
+
+inline bool wide_verify_lanes_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_HIP_ATTN_WIDE_VERIFY_LANES", false, EnvFlagMatch::exact);
+    return enabled;
+}
 
 // Row mode (independent rows, one-row tiles) keeps its incumbent plan: every row when it does not split, otherwise
 // the lanes whose regions fit in the incumbent 16-lane workspace (a wider workspace does not widen it).

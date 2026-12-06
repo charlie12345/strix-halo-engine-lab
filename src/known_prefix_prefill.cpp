@@ -110,8 +110,8 @@ CompiledKnownPrefixPrefill compile_known_prefix_prefill(const ModelContract& mod
     tile.r2_gdn=request.r2_gdn;tile.r2_gdn_f32_gates=request.r2_gdn_f32_gates;
     // All-Q8 GDN layers run the T-row entry (64-row Q8 sites + one core launch per chunk) instead of R2 pair tiles.
     // r2_gdn_f32_gates is the owner's promise of the wide GDN entries (the HIP owner installs the F32-gate and the
-    // all-Q8 rows8/T-row entries together). Opt in with STRIX_PREFILL_GDN_Q8_ROWS=1 pending device identity.
-    static const bool gdn_q8_rows=strix::envcfg::flag("STRIX_PREFILL_GDN_Q8_ROWS",false);
+    // all-Q8 rows8/T-row entries together). STRIX_PREFILL_GDN_Q8_ROWS=0 explicitly uses the R2 pair tiles.
+    static const bool gdn_q8_rows=strix::envcfg::flag("STRIX_PREFILL_GDN_Q8_ROWS",true);
     tile.r2_gdn_q8_gate_rows=request.r2_gdn&&request.r2_gdn_f32_gates&&gdn_q8_rows;tile.routed_expert_union=request.routed_expert_union;
     tile.router_rows=request.router_rows;tile.combine_inject_rows=request.combine_inject_rows;
     tile.rows_hyper_mix=request.rows_hyper_mix;tile.qsa_rows=request.qsa_rows;tile.rows_ple=request.rows_ple;

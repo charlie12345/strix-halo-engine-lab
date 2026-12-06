@@ -195,6 +195,8 @@ compile_speculative_verify_execution(
     if(binding_request.prefetch_q8_shared_expert)throw std::invalid_argument("shared prefetch runtime does not support speculative verify");
     if (buffer_request.q4k_a8g32_gate_up || buffer_request.grouped_exact_q51_down)
         throw std::invalid_argument("Q4K A8 runtime does not support speculative verify");
+    if (buffer_request.fp32_router_input || buffer_request.stream_element_bytes > buffer_request.activation_element_bytes)
+        throw std::invalid_argument("speculative verify keeps the canonical BF16 residual streams");
     if (candidate_depth == 0) {
         throw std::invalid_argument(
             "compiled speculative verify requires positive depth");

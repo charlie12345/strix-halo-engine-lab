@@ -40,6 +40,12 @@ __global__ void ple_gather_kernel(const std::uint8_t* __restrict__ table, std::u
             const auto d = quant::detail::u16(block), m = quant::detail::u16(block + 2);
             if (status && ((d & 0x7c00U) == 0x7c00U || (m & 0x7c00U) == 0x7c00U)) atomicOr(status, 1U);
             value = ple_bf16(quant::detail::q5_1_element(block, e % 32U));
+        } else if constexpr (Type == quant::t_q8_0) {
+            const auto* block = row + (e / 32U) * BlockBytes;
+            const auto scale = quant::detail::u16(block);
+            if (status && (scale & 0x7c00U) == 0x7c00U) atomicOr(status, 1U);
+            const float d = __half2float(__ushort_as_half(scale));   // exact widening; int8 x fp16 is exact in f32
+            value = ple_bf16(__fmul_rn(d, static_cast<float>(static_cast<std::int8_t>(block[2U + e % 32U]))));
         } else {
             const std::uint8_t* blk = row + (e / 32U) * 18U;
             const std::uint32_t w = e % 32U;
@@ -73,6 +79,7 @@ cudaError_t enqueue_ple_heads(std::uint32_t type, const std::uint8_t* table, std
     switch (type) {
     case quant::t_iq4_nl: launch.template operator()<quant::t_iq4_nl>(); break;
     case quant::t_q5_1: launch.template operator()<quant::t_q5_1>(); break;
+    case quant::t_q8_0: launch.template operator()<quant::t_q8_0>(); break;
     case quant::t_bf16: launch.template operator()<quant::t_bf16>(); break;
     default: return cudaErrorInvalidValue;
     }

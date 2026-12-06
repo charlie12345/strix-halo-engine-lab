@@ -225,7 +225,11 @@ def test_layout(tmp):
     check(err4 < 0.06, "q4_k dequant close (%g)" % err4)
     # --ple-type: the PLE table in another gather type, everything else byte-equal to the default (IQ4_NL) q4_k pack
     table = np.concatenate(shards).astype(np.float32)
-    for name, gt, deq in (("q5_1", cv.GGML_Q5_1, gq_quant.dequant_q5_1), ("iq4_nl", cv.GGML_IQ4_NL, gq_quant.dequant_iq4_nl)):
+    def deq_q8_0(raw, rows, k):
+        b = np.frombuffer(raw, np.uint8).reshape(-1, 34)
+        return (b[:, 2:].view(np.int8).astype(np.float32) * b[:, :2].copy().view(np.float16).astype(np.float32)).reshape(rows, k)
+    for name, gt, deq in (("q5_1", cv.GGML_Q5_1, gq_quant.dequant_q5_1), ("q8_0", cv.GGML_Q8_0, deq_q8_0),
+                          ("iq4_nl", cv.GGML_IQ4_NL, gq_quant.dequant_iq4_nl)):
         outp = os.path.join(tmp, "m4-%s.gguf" % name)
         recp = cv.convert(hf, outp, "q4_k", ple_type=name)
         _, TP = read_gguf(outp)
@@ -235,6 +239,12 @@ def test_layout(tmp):
         y = deq(pt[2], table.shape[0], table.shape[1])
         rel = np.sqrt(((y - table) ** 2).mean()) / np.sqrt((table ** 2).mean())
         check(rel < 0.12, "ple %s relative rms error %g" % (name, rel))
+        if name == "q8_0":
+            check(rel < 0.01, "ple q8_0 relative rms error %g" % rel)
+            import ref_forward
+            pp = ref_forward.PackPle(outp)
+            check(pp.type == "Q8_0" and all(np.array_equal(pp.row(r).numpy(), y[r]) for r in (0, 1, table.shape[0] - 1)),
+                  "reference PackPle reads the Q8_0 rows the pack stores")
         if name == "iq4_nl":
             check(all(TP[n] == T4[n] for n in T4), "explicit iq4_nl = the q4_k default")
         # --repack-ple: the BF16-PLE q4_k pack re-stored gives the converter's bytes, without the release

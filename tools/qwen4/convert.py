@@ -54,7 +54,7 @@ PACKS = ("bf16", "q8_0", "q4_k", "h32_iq4_nl")
 # PLE n-gram table storage: the types the engine's PLE gathers read (include/strix/ple_table.hpp). The family's
 # product rules store it IQ4_NL (include/strix/qwen_weight_packs.hpp `ple`), so the Strix packs (q8_0, q4_k) default
 # to IQ4_NL; only the bf16 reference file keeps the release BF16 values. --ple-type overrides (judged by gate v2).
-PLE_TYPES = {"bf16": GGML_BF16, "q5_1": GGML_Q5_1, "iq4_nl": GGML_IQ4_NL}
+PLE_TYPES = {"bf16": GGML_BF16, "q5_1": GGML_Q5_1, "q8_0": GGML_Q8_0, "iq4_nl": GGML_IQ4_NL}
 PLE_DEFAULT = {"bf16": "bf16", "q8_0": "iq4_nl", "q4_k": "iq4_nl", "h32_iq4_nl": "bf16"}
 U32, I32, F32, BOOL, STR, ARR, U64 = base.U32, base.I32, base.F32, base.BOOL, base.STR, base.ARR, base.U64
 ARCH = "qwen4exp"
@@ -637,7 +637,7 @@ def repack_ple(src, out, ple_type):
     for name, ne, _, new_gt, _, _, _, o in plan:
         hdr += base._s(name) + struct.pack("<I", len(ne)) + struct.pack("<%dQ" % len(ne), *ne) + struct.pack("<IQ", new_gt, o)
     hdr += b"\0" * ((-len(hdr)) % base.ALIGN)
-    q = Writer.quantizers.get(gt_new)
+    q = base.quant_q8_0 if gt_new == GGML_Q8_0 else Writer.quantizers.get(gt_new)  # Q8_0: the base writer's quantizer
     with open(src, "rb") as fi, open(out, "wb") as fo:
         fo.write(hdr)
         for name, ne, gt, new_gt, at, nb_old, nb_new, _ in plan:

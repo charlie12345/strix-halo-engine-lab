@@ -3905,7 +3905,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             const std::uint64_t window = std::max<std::uint32_t>(backend_.max_window(id), 1U);
             const auto available = use_native ? native_rows : std::min(lane_spec_rows_, spec_rows);
             auto room = static_cast<std::uint32_t>(std::min({left, room_pos, window, std::uint64_t{available}}));
-            if (!use_native && !l.request.selection)
+            // A forced fixed depth (STRIX_SPEC_FIXED_DEPTH) turns every trim off; the acceptance cap is one of them.
+            if (!use_native && !l.request.selection && spec::draft::forced_fixed_depth() == 0U)
                 room = lane_speculation.adaptive_draft.verify_rows(room, live_lanes, l.adaptive_acceptance);
             exec::ResidentDraftVerifyOutput native{};
             if (!use_native && try_resident && room > 1U) {
@@ -4660,7 +4661,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         rooms[k] = spec::round_proposal_room({left, room_pos, window_cap, draft_cap, one_row || !ready});
         // A startup trial measures its requested shape. Apply request-level
         // acceptance caps only when spending a quote on live text.
-        if (!startup_trial && !l.request.selection)
+        // A forced fixed depth keeps its K rows (trim=off), so the acceptance cap does not shrink it either.
+        if (!startup_trial && !l.request.selection && spec::draft::forced_fixed_depth() == 0U)
             rooms[k] = lane_speculation.adaptive_draft.depth(rooms[k], live_lanes, l.adaptive_acceptance);
         if (wide_round) rooms[k] = std::min(rooms[k], round.wide_verify.draft_room(l.position));
     }

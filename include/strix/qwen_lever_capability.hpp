@@ -203,13 +203,13 @@ struct Capability {
     }
 };
 
-// moe-wave-rows kind set as ggml-type bit masks over all trunk layers (mirrors wave_rows_kinds of the HIP launcher):
-// gate/up kinds in {Q4_K 12, Q5_K 13, Q8_0 8} with the same set for gate and up, down kinds in {Q5_1 7, Q8_0 8,
-// Q5_K 13}. A layer whose own gate and up kinds differ keeps the incumbent launches (the launcher checks per layer).
+// moe-wave-rows kind set as ggml-type bit masks (mirrors wave_rows_kinds of the HIP launcher): gate/up kinds in
+// {Q4_K 12, Q5_K 13, Q8_0 8} with the same set for gate and up, down kinds in {Q5_1 7, Q8_0 8, Q5_K 13, Q6_K 14}.
+// The capability applies it to each layer's own kinds; layers outside the set keep the incumbent launches.
 [[nodiscard]] constexpr bool moe_wave_rows_kinds(std::uint32_t gate_mask, std::uint32_t up_mask,
     std::uint32_t down_mask) noexcept {
     constexpr std::uint32_t gate_up_set = (1U << 12U) | (1U << 13U) | (1U << 8U);
-    constexpr std::uint32_t down_set = (1U << 7U) | (1U << 8U) | (1U << 13U);
+    constexpr std::uint32_t down_set = (1U << 7U) | (1U << 8U) | (1U << 13U) | (1U << 14U);
     return gate_mask != 0U && gate_mask == up_mask && (gate_mask & gate_up_set) == gate_mask && down_mask != 0U &&
         (down_mask & down_set) == down_mask;
 }
@@ -280,26 +280,31 @@ inline bool hc_tensor(std::string_view name, std::string_view kind) {
         if ((model.hidden_size * model.hc_count) % 256U) throw std::invalid_argument("hc width % 256");
     }, miss, "hc-lane-proj");
     c.moe_wave_rows = ext.moe_wave_rows && detail::admits([&] {
-        std::uint64_t gate = 0, up = 0, down = 0;
-        std::uint32_t layers = 0;
-        // The private type may alias a native type in the legacy 32-bit mask.
-        constexpr auto mask = [](std::uint32_t type) {
-            return std::uint64_t{1} << (type == moe_core::h32::gguf_type ? 32U : (type & 31U));
-        };
+        // Per layer, as the launcher decides (wave_rows_kinds / H32 paired on each layer's own tensors): a layer whose
+        // kinds are in the wave set (or all three the rotated H32 basis) runs the wave chain, the other layers keep the
+        // incumbent launches. The lever is admitted when at least one trunk layer qualifies.
+        struct Kinds { std::uint32_t gate = ~0U, up = ~0U, down = ~0U; };
+        std::vector<Kinds> layers(model.hidden_layers);
         for (const auto& t : manifest.tensors) {
-            if (!trunk(t)) continue;
-            if (t.name.ends_with(".ffn_gate_exps.weight")) {
-                gate |= mask(t.ggml_type);
-                ++layers;
-            } else if (t.name.ends_with(".ffn_up_exps.weight")) up |= mask(t.ggml_type);
-            else if (t.name.ends_with(".ffn_down_exps.weight")) down |= mask(t.ggml_type);
+            if (!t.layer || *t.layer >= model.hidden_layers) continue;
+            auto& k = layers[*t.layer];
+            if (t.name.ends_with(".ffn_gate_exps.weight")) k.gate = t.ggml_type;
+            else if (t.name.ends_with(".ffn_up_exps.weight")) k.up = t.ggml_type;
+            else if (t.name.ends_with(".ffn_down_exps.weight")) k.down = t.ggml_type;
         }
-        if (layers == 0U) throw std::invalid_argument("no separate routed gate/up tensors");
-        const auto rotated = mask(moe_core::h32::gguf_type);
-        if (gate == rotated && gate == up && gate == down) return;
-        if (((gate | up | down) & rotated) != 0U ||
-            !moe_wave_rows_kinds(static_cast<std::uint32_t>(gate), static_cast<std::uint32_t>(up),
-                                 static_cast<std::uint32_t>(down))) throw std::invalid_argument("routed kinds outside the wave set");
+        constexpr auto rotated = moe_core::h32::gguf_type;
+        std::uint32_t separate = 0, admitted = 0;
+        for (const auto& k : layers) {
+            if (k.gate == ~0U) continue;
+            ++separate;
+            if (k.up == ~0U || k.down == ~0U) continue;
+            const bool h32 = k.gate == rotated && k.up == rotated && k.down == rotated;
+            const bool native = k.gate < 32U && k.up < 32U && k.down < 32U && k.gate != rotated && k.up != rotated &&
+                k.down != rotated && moe_wave_rows_kinds(1U << k.gate, 1U << k.up, 1U << k.down);
+            if (h32 || native) ++admitted;
+        }
+        if (separate == 0U) throw std::invalid_argument("no separate routed gate/up tensors");
+        if (admitted == 0U) throw std::invalid_argument("routed kinds outside the wave set");
     }, miss, "moe-wave-rows");
     // Router: parallel bounds (E <= 512, K <= 16), then the wave contract.
     c.router_parallel = detail::admits([&] {

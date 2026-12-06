@@ -13,10 +13,12 @@
 #include "strix/hip_launch_context.hpp"
 #include "strix/hip_moe_route_launcher.hpp"
 #include "strix/hip_qwen_router_bf16.hpp"
+#include "moe_core/shared_router_gate.hpp"
 #include "strix/known_window_cohort.hpp"
 #include "strix/moe/route_file.hpp"
 #include "strix/q6p_registry.hpp"
 #include "strix/wave_router_contract.hpp"
+#include "strix/spec/mtp/hip_mtp_stage_gate.hpp"
 
 #include "strix/dispatch_resources.hpp"
 
@@ -60,9 +62,16 @@ struct RouterRowsArgs {
 // Prefill tiles: blockIdx.y selects the 8-row tile, each view shifted by its own stride.
 // Window kernels take RouterRowsArgs and compile without tile arithmetic.
 struct RouterTileRowsArgs : RouterRowsArgs {};
+// Shared gate as one extra router output row (STRIX_ROUTER_SHARED_GATE): row r's sigmoid lands in
+// shared_gate_output[r]; block (grid - 1 - r) computes it (moe_core::SharedRouterGateRows::block_row).
 struct RouterSharedGateArgs : RouterRowsArgs {
     const float* shared_gate_row;
-    float* shared_gate_output;
+    float* shared_gate_output[kRouterMaxRows];
+};
+// MTP draft-step rows: RouterRowsArgs plus the per-row cut words of an armed chain (nullptr = ungated). Only the
+// draft-step launches use it, so every other instantiation keeps its RouterRowsArgs kernel unchanged.
+struct RouterGatedRowsArgs : RouterRowsArgs {
+    const std::uint32_t* halt[kRouterMaxRows] = {};
 };
 struct RouterCohortRowsArgs {
     const void* hidden[32];float* workspace[32];
@@ -373,7 +382,8 @@ __device__ __forceinline__ float router_dot_ascending(
 template <typename Activation, RouterWeightKind WeightKind>
 __global__ void parallel_moe_route_logits_kernel(
     const Activation* hidden, const void* weights, std::uint32_t hidden_size,
-    std::uint32_t expert_count, float* workspace) {
+    std::uint32_t expert_count, float* workspace, const std::uint32_t* halt) {
+    if (mtp_stage_halted(halt)) return;
     const auto row = static_cast<std::uint32_t>(blockIdx.y);
     const auto lane = static_cast<std::uint32_t>(threadIdx.x);
     const auto expert_base = static_cast<std::uint32_t>(blockIdx.x) * kRouterExpertsPerBlock;
@@ -761,7 +771,9 @@ __global__ void ranked_parallel_moe_route_select_kernel(const float* workspace, 
         selected_indices + row * top_k, selected_weights + row * top_k);
 }
 __global__ void wave_parallel_moe_route_select_kernel(const float* workspace, std::uint32_t expert_count,
-    std::uint32_t top_k, bool normalize_selected, std::uint32_t* selected_indices, float* selected_weights) {
+    std::uint32_t top_k, bool normalize_selected, std::uint32_t* selected_indices, float* selected_weights,
+    const std::uint32_t* halt) {
+    if (mtp_stage_halted(halt)) return;
     const auto row = static_cast<std::uint64_t>(blockIdx.x);
     wave_parallel_moe_route_select_row(workspace + row * expert_count, expert_count, top_k, normalize_selected,
         selected_indices + row * top_k, selected_weights + row * top_k);
@@ -790,6 +802,9 @@ __global__ void select_validated_moe_route_kernel(const float* workspace, std::u
 template <RouterSelect Mode, class Args = RouterRowsArgs>
 __global__ void rows_moe_route_select_kernel(Args rows, std::uint32_t expert_count,
     std::uint32_t top_k, bool normalize_selected) {
+    // Stage gate: one block per row, so a cut row exits alone (cohort args carry no cut words).
+    if constexpr (requires { rows.halt; })
+        if (mtp_stage_halted(rows.halt[blockIdx.x])) return;
     const auto r = blockIdx.x;
     if constexpr (Mode == RouterSelect::wave)
         wave_parallel_moe_route_select_row(route_tiled(rows.workspace[r], rows.tile_workspace, rows), expert_count, top_k, normalize_selected, route_tiled(rows.indices[r], rows.tile_indices, rows), route_tiled(rows.weights[r], rows.tile_weights, rows));
@@ -1049,6 +1064,9 @@ template <typename Activation, std::uint32_t Rows, std::uint32_t Steps, std::uin
     bool StageAct = false, std::uint32_t Chunk = 128U, typename Args = RouterRowsArgs>
 __global__ void __launch_bounds__(32U * (staged_router_chain_waves<Rows, Experts>() + Loaders)) staged_rows_moe_route_logits_kernel(
     Args rows, const void* __restrict__ weights, std::uint32_t expert_count) {
+    // Stage gate (RouterGatedRowsArgs): every block reads all Rows rows, so it exits only when every row has cut.
+    if constexpr (requires { rows.halt; })
+        if (mtp_stage_rows_halted(rows.halt, Rows)) return;
     static_assert(Rows == 1U || Rows == 2U || Rows == 4U || Rows == 8U);
     // Chunk 256 (STRIX_ROUTER_CHUNK256=1, needs StageAct): half the staging rendezvous; the chains stream their activations
     // from the LDS copy per float4 (no register pack arrays). Same coefficients, same ascending fused chain.
@@ -1071,12 +1089,15 @@ __global__ void __launch_bounds__(32U * (staged_router_chain_waves<Rows, Experts
     const auto wave = threadIdx.x / 32U, lane = threadIdx.x % 32U;
     const auto first_expert = static_cast<std::uint32_t>(blockIdx.x) * experts;
     if constexpr (std::is_same_v<Args, RouterSharedGateArgs>) {
-        static_assert(Rows == 1U && StageAct && 32U * (chains + Loaders) >= kThreads);
-        if (expert_count - first_expert <= experts) {
+        static_assert(StageAct && 32U * (chains + Loaders) >= kThreads);
+        // The last blocks take one row each (one row: the last block, as before); a grid
+        // shorter than the window loops. The bound is uniform per block, so every barrier is too.
+        const auto blocks = static_cast<std::uint32_t>(gridDim.x);
+        for (std::uint32_t gate_row = blocks - 1U - static_cast<std::uint32_t>(blockIdx.x); gate_row < Rows; gate_row += blocks) {
             __shared__ float scratch[32U * (chains + Loaders)];
             const auto activation = [&](std::uint32_t feature) {
                 Activation value;
-                const auto* staged = reinterpret_cast<const unsigned char*>(act[0]);
+                const auto* staged = reinterpret_cast<const unsigned char*>(act[gate_row]);
                 __builtin_memcpy(&value, staged + feature * sizeof(value), sizeof(value));
                 return load_activation(&value, 0U);
             };
@@ -1089,7 +1110,7 @@ __global__ void __launch_bounds__(32U * (staged_router_chain_waves<Rows, Experts
 #define GEMV_TREE_WEIGHT(feature) rows.shared_gate_row[feature]
 #include "core/gemv_tree.inc"
             if (threadIdx.x == 0U)
-                *rows.shared_gate_output = 1.0F / (1.0F + expf(-scratch[0]));
+                *rows.shared_gate_output[gate_row] = 1.0F / (1.0F + expf(-scratch[0]));
         }
     }
     if (wave < chains) {
@@ -1418,7 +1439,7 @@ ExecutionBufferAddress prepare_parallel_router_workspace(
 template <typename Activation>
 bool launch_staged_router_one_row(const void* hidden, const float* f32, const void* bf16,
     std::uint32_t hidden_size, std::uint32_t expert_count, float* workspace, hipStream_t stream,
-    const float* shared_gate_row = nullptr, float* shared_gate_output = nullptr) {
+    const float* shared_gate_row = nullptr, float* shared_gate_output = nullptr, const std::uint32_t* halt = nullptr) {
     static const bool staged = strix::envcfg::flag("STRIX_ROUTER_STAGED", true);
     static const bool steps16 = strix::envcfg::flag("STRIX_ROUTER_STAGED_STEPS16", true);
     const auto weights = bf16 ? reinterpret_cast<std::uintptr_t>(bf16) : reinterpret_cast<std::uintptr_t>(f32);
@@ -1426,30 +1447,68 @@ bool launch_staged_router_one_row(const void* hidden, const float* f32, const vo
         reinterpret_cast<std::uintptr_t>(hidden), weights, steps16);
     if (!staged || workspace == nullptr || steps == 0U)
         return false;
-    RouterRowsArgs args{};
-    args.hidden[0] = hidden;
-    args.workspace[0] = workspace;
     constexpr std::uint32_t experts = 16U, loaders = 8U;
     const dim3 grid((expert_count + experts - 1U) / experts), block(32U * (staged_router_chain_waves<1U>() + loaders));
-    // Steps is the trait of the one staged kernel, hidden / 128 of a one_row geometry (Qwen3.8 Flash Next 20, Qwen4-35B-A3B
-    // 16); same chain order.
-    return dispatch_staged_router_geometry<&StagedRouterGeometry::one_row>(steps, [&]<std::size_t G>() {
-        constexpr std::uint32_t Steps = staged_router_geometries[G].steps();
-        if (shared_gate_output) {
-            const RouterSharedGateArgs gate_args{args, shared_gate_row, shared_gate_output};
+    // Shared gate row (STRIX_ROUTER_SHARED_GATE): its own args form; it runs ungated (a stage gate only skips work
+    // whose results the cut discards).
+    if (shared_gate_output) {
+        RouterRowsArgs args{};
+        args.hidden[0] = hidden;
+        args.workspace[0] = workspace;
+        const RouterSharedGateArgs gate_args{args, shared_gate_row, {shared_gate_output}};
+        return dispatch_staged_router_geometry<&StagedRouterGeometry::one_row>(steps, [&]<std::size_t G>() {
+            constexpr std::uint32_t Steps = staged_router_geometries[G].steps();
             if (bf16)
                 STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<Activation, 1U, Steps, loaders, true, experts, true, 128U, RouterSharedGateArgs>),
                     grid, block, 0, stream, gate_args, bf16, expert_count);
             else
                 STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<Activation, 1U, Steps, loaders, false, experts, true, 128U, RouterSharedGateArgs>),
                     grid, block, 0, stream, gate_args, f32, expert_count);
-        } else if (bf16)
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<Activation, 1U, Steps, loaders, true, experts, true>),
-                grid, block, 0, stream, args, bf16, expert_count);
-        else
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<Activation, 1U, Steps, loaders, false, experts, true>),
-                grid, block, 0, stream, args, f32, expert_count);
-    });
+        });
+    }
+    // A gated draft step (armed cut word) takes the RouterGatedRowsArgs form; every other caller the RouterRowsArgs one.
+    const auto launch = [&](auto args) {
+        using Args = decltype(args);
+        args.hidden[0] = hidden;
+        args.workspace[0] = workspace;
+        // Steps is the trait of the one staged kernel, hidden / 128 of a one_row geometry (Qwen3.8 Flash Next 20,
+        // Qwen4-35B-A3B 16); same chain order.
+        return dispatch_staged_router_geometry<&StagedRouterGeometry::one_row>(steps, [&]<std::size_t G>() {
+            constexpr std::uint32_t Steps = staged_router_geometries[G].steps();
+            if (bf16)
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<Activation, 1U, Steps, loaders, true, experts, true, 128U, Args>),
+                    grid, block, 0, stream, args, bf16, expert_count);
+            else
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<Activation, 1U, Steps, loaders, false, experts, true, 128U, Args>),
+                    grid, block, 0, stream, args, f32, expert_count);
+        });
+    };
+    if (halt) {
+        RouterGatedRowsArgs gated{};
+        gated.halt[0] = halt;
+        return launch(gated);
+    }
+    return launch(RouterRowsArgs{});
+}
+
+// The staged-activation window kernel (16 experts, 8 loaders per block) with the shared gate trait: the window rows'
+// logits as without it, plus row r's gate sigmoid in slots[r] (gate_row: the F32 row after the packed coefficients).
+template <typename Activation, std::uint32_t R, std::uint32_t Steps>
+void launch_staged_router_rows_shared_gate(const RouterRowsArgs& args, const void* coefficients, bool bf16,
+    std::uint32_t expert_count, const float* gate_row, float* const* slots, hipStream_t stream) {
+    static_assert(R <= kRouterMaxRows);
+    constexpr std::uint32_t experts = 16U, loaders = 8U;
+    RouterSharedGateArgs gate_args{};
+    static_cast<RouterRowsArgs&>(gate_args) = args;
+    gate_args.shared_gate_row = gate_row;
+    for (std::uint32_t r = 0; r < R; ++r) gate_args.shared_gate_output[r] = slots[r];
+    const dim3 grid((expert_count + experts - 1U) / experts), block(32U * (staged_router_chain_waves<R, experts>() + loaders));
+    if (bf16)
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<Activation, R, Steps, loaders, true, experts, true, 128U, RouterSharedGateArgs>),
+            grid, block, 0, stream, gate_args, coefficients, expert_count);
+    else
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<Activation, R, Steps, loaders, false, experts, true, 128U, RouterSharedGateArgs>),
+            grid, block, 0, stream, gate_args, coefficients, expert_count);
 }
 
 template <typename Activation, RouterWeightKind WeightKind>
@@ -1497,13 +1556,13 @@ void launch_typed(
             dim3((config.expert_count + kRouterExpertsPerBlock - 1U) / kRouterExpertsPerBlock, context.logical_rows),
             dim3(kRouterProjectionThreads), 0, hip_execution_stream(),
             reinterpret_cast<const Activation*>(hidden.address), reinterpret_cast<const void*>(bf16->base),
-            config.hidden_size, config.expert_count, reinterpret_cast<float*>(workspace.address));
+            config.hidden_size, config.expert_count, reinterpret_cast<float*>(workspace.address), nullptr);
     } else {
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(parallel_moe_route_logits_kernel<Activation, WeightKind>),
         dim3((config.expert_count + kRouterExpertsPerBlock - 1U) / kRouterExpertsPerBlock, context.logical_rows),
         dim3(kRouterProjectionThreads), 0, hip_execution_stream(),
         reinterpret_cast<const Activation*>(hidden.address), reinterpret_cast<const void*>(weight.address),
-        config.hidden_size, config.expert_count, reinterpret_cast<float*>(workspace.address));
+        config.hidden_size, config.expert_count, reinterpret_cast<float*>(workspace.address), nullptr);
     }
     check_hip(hipGetLastError(), "HIP parallel MoE route logits launch");
     if (one_row && gate)
@@ -1534,7 +1593,7 @@ void launch_typed(
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, wave_parallel_moe_route_select_kernel, dim3(context.logical_rows), dim3(kThreads),
             0, hip_execution_stream(), reinterpret_cast<const float*>(workspace.address),
             config.expert_count, config.top_k, config.normalize_selected,
-            reinterpret_cast<std::uint32_t*>(indices.address), reinterpret_cast<float*>(weights.address));
+            reinterpret_cast<std::uint32_t*>(indices.address), reinterpret_cast<float*>(weights.address), nullptr);
     } else if (config.ranked_topk) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, ranked_parallel_moe_route_select_kernel, dim3(context.logical_rows), dim3(kThreads),
             0, hip_execution_stream(), reinterpret_cast<const float*>(workspace.address),
@@ -1892,6 +1951,11 @@ struct PreparedRouterRows {
     const RuntimeTensorBinding* tensor = nullptr;
     RouterWeightKind kind = RouterWeightKind::f32;
     bool wave_logits = false;
+    // STRIX_ROUTER_SHARED_GATE: every row has a record and the F32 slot after its top-k weights
+    // (the opt-in buffer plan); the launch decides whether its kernel form writes them.
+    std::array<float*, kRouterMaxRows> gate_slots{};
+    std::array<ExecutionSharedGate*, kRouterMaxRows> gate_records{};
+    bool gate_admitted = false;
 };
 // Every row passes the complete serial admission; rows add only the window
 // shape (one step, consecutive positions, one weight) and cross-row aliasing.
@@ -1908,6 +1972,8 @@ PreparedRouterRows prepare_router_rows(std::span<const ExecutionDispatchContext>
     std::array<Range, kRouterMaxRows> reads{};
     const auto& first = rows.front();
     auto* user = const_cast<HipMoeRouteLauncherConfig*>(&config);
+    using GateRows = moe_core::SharedRouterGateRows;
+    out.gate_admitted = GateRows::admits_rows(out.rows) && config.activation == HipActivationStorage::bf16;
     for (std::size_t r = 0; r < rows.size(); ++r) {
         const auto& row = rows[r];
         // A cohort window starts a new session segment (its own window identity) at row r.
@@ -1925,10 +1991,16 @@ PreparedRouterRows prepare_router_rows(std::span<const ExecutionDispatchContext>
         out.args.workspace[r] = reinterpret_cast<float*>(workspace.address);
         out.args.indices[r] = reinterpret_cast<std::uint32_t*>(prepared.indices.address);
         out.args.weights[r] = reinterpret_cast<float*>(prepared.route_weights.address);
+        const bool row_gate = row.shared_gate && GateRows::admits_route_bytes(prepared.route_weights.bytes, config.top_k);
+        out.gate_admitted = out.gate_admitted && row_gate;
+        out.gate_records[r] = row.shared_gate;
+        out.gate_slots[r] = reinterpret_cast<float*>(prepared.route_weights.address + GateRows::slot_offset(config.top_k));
         reads[r] = {prepared.hidden.address, static_cast<std::uint64_t>(config.hidden_size) *
             (config.activation == HipActivationStorage::bf16 ? 2U : 4U)};
         writes[3U * r] = {prepared.indices.address, config.top_k * 4ULL};
-        writes[3U * r + 1U] = {prepared.route_weights.address, config.top_k * 4ULL};
+        // The opt-in plan's gate slot belongs to the weights' range (the planner sized it so).
+        writes[3U * r + 1U] = {prepared.route_weights.address,
+            row_gate ? GateRows::slot_offset(config.top_k) + sizeof(float) : config.top_k * 4ULL};
         writes[3U * r + 2U] = {workspace.address, config.expert_count * 4ULL};
     }
     const auto per_vector = config.activation == HipActivationStorage::bf16 ? 8U : 4U;
@@ -1947,11 +2019,13 @@ PreparedRouterRows prepare_router_rows(std::span<const ExecutionDispatchContext>
     return out;
 }
 
+// Returns true when the logits kernel also wrote every row's shared gate slot.
 template <typename Activation, RouterWeightKind WeightKind>
-void launch_router_rows_typed(const PreparedRouterRows& p, const HipMoeRouteLauncherConfig& config) {
+bool launch_router_rows_typed(const PreparedRouterRows& p, const HipMoeRouteLauncherConfig& config) {
     const dim3 grid((config.expert_count + kRowsExpertsPerBlock - 1U) / kRowsExpertsPerBlock);
     const auto* weights = reinterpret_cast<const void*>(p.tensor->address);
     const auto stream = hip_execution_stream();
+    bool gate_written = false;
     if (WeightKind == RouterWeightKind::f32 && p.wave_logits) {
         const auto* f32 = static_cast<const float*>(weights);
         // 8 waves per block; each wave holds 32 / rows experts.
@@ -2010,6 +2084,17 @@ void launch_router_rows_typed(const PreparedRouterRows& p, const HipMoeRouteLaun
                     return;
                 }
                 if constexpr (R <= 4U && (sizeof(Activation) == 2U || R <= 2U)) if (stage_act) {
+                    // STRIX_ROUTER_SHARED_GATE: the same kernel with the shared gate trait (one extra output row per
+                    // window row) on the packed coefficients, as the one-row decode form.
+                    if constexpr (sizeof(Activation) == 2U) if (p.gate_admitted) {
+                        const auto* selected = half ? static_cast<const void*>(bf16->base) : weights;
+                        if (const auto pack = find_hip_shared_router_gate(weights, selected)) {
+                            launch_staged_router_rows_shared_gate<Activation, R, Steps>(p.args, pack->coefficients, half,
+                                config.expert_count, pack->shared_gate, p.gate_slots.data(), stream);
+                            gate_written = true;
+                            return;
+                        }
+                    }
                     if (half)
                         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<Activation, R, Steps, loaders, true, experts, true>),
                             dim3((config.expert_count + experts - 1U) / experts), dim3(32U * (staged_router_chain_waves<R>() + loaders)),
@@ -2075,14 +2160,15 @@ void launch_router_rows_typed(const PreparedRouterRows& p, const HipMoeRouteLaun
     else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_moe_route_select_kernel<RouterSelect::sorted>),
         dim3(p.rows), dim3(kThreads), 0, stream, p.args, config.expert_count, config.top_k, config.normalize_selected);
     check_hip(hipGetLastError(), "known-window router rows selection launch");
+    return gate_written;
 }
 template <typename Activation>
-void launch_router_rows_by_weight(const PreparedRouterRows& p, const HipMoeRouteLauncherConfig& config) {
+bool launch_router_rows_by_weight(const PreparedRouterRows& p, const HipMoeRouteLauncherConfig& config) {
     switch (p.kind) {
-    case RouterWeightKind::f32: launch_router_rows_typed<Activation, RouterWeightKind::f32>(p, config); return;
-    case RouterWeightKind::f16: launch_router_rows_typed<Activation, RouterWeightKind::f16>(p, config); return;
-    case RouterWeightKind::bf16: launch_router_rows_typed<Activation, RouterWeightKind::bf16>(p, config); return;
-    case RouterWeightKind::q8_0: launch_router_rows_typed<Activation, RouterWeightKind::q8_0>(p, config); return;
+    case RouterWeightKind::f32: return launch_router_rows_typed<Activation, RouterWeightKind::f32>(p, config);
+    case RouterWeightKind::f16: return launch_router_rows_typed<Activation, RouterWeightKind::f16>(p, config);
+    case RouterWeightKind::bf16: return launch_router_rows_typed<Activation, RouterWeightKind::bf16>(p, config);
+    case RouterWeightKind::q8_0: return launch_router_rows_typed<Activation, RouterWeightKind::q8_0>(p, config);
         default: break;
     }
     throw std::logic_error("unreachable router weight kind");
@@ -2099,8 +2185,14 @@ void moe_route_known_window_rows_launch(std::span<const ExecutionDispatchContext
     const HipMoeRouteLauncherConfig& config) {
     if (rows.empty()) return;
     const auto prepared = prepare_router_rows(rows, config);
-    if (config.activation == HipActivationStorage::bf16) launch_router_rows_by_weight<std::uint16_t>(prepared, config);
-    else launch_router_rows_by_weight<float>(prepared, config);
+    const bool gate = config.activation == HipActivationStorage::bf16 ?
+        launch_router_rows_by_weight<std::uint16_t>(prepared, config) : launch_router_rows_by_weight<float>(prepared, config);
+    // Every row's record is rewritten: a gate-less launch leaves no record a later shared step could take.
+    for (std::uint32_t r = 0; r < prepared.rows; ++r)
+        if (auto* record = prepared.gate_records[r])
+            *record = gate ? ExecutionSharedGate{reinterpret_cast<std::uintptr_t>(prepared.args.hidden[r]),
+                reinterpret_cast<std::uintptr_t>(prepared.gate_slots[r]), hip_execution_stream(), rows[r].step_id} :
+                ExecutionSharedGate{};
     tap_routes(rows.front().layer.value_or(0xFFFFFFFFU), config.top_k, prepared.args.indices, prepared.args.weights,
                prepared.rows, 1U, 0U, 0U);
 }
@@ -2567,6 +2659,34 @@ void router_shared_gate_fixture_step(const std::uint16_t* hidden, const void* co
     check_hip(hipGetLastError(), "router gate fixture selection");
 }
 
+void router_shared_gate_rows_fixture_step(const std::uint16_t* hidden, std::uint32_t rows, const void* coefficients,
+    bool bf16, float* logits, std::uint32_t width, std::uint32_t experts, const float* extra_row, float* shared_gates) {
+    if (rows != 4U)
+        throw std::invalid_argument("router gate rows fixture covers the four-row window");
+    RouterRowsArgs args{};
+    std::array<float*, kRouterMaxRows> slots{};
+    for (std::uint32_t r = 0; r < rows; ++r) {
+        args.hidden[r] = hidden + static_cast<std::uint64_t>(r) * width;
+        args.workspace[r] = logits + static_cast<std::uint64_t>(r) * experts;
+        slots[r] = shared_gates + r;
+    }
+    const bool launched = dispatch_staged_router_geometry<&StagedRouterGeometry::rows>(staged_router_rows_steps(width), [&]<std::size_t G>() {
+        constexpr std::uint32_t Steps = staged_router_geometries[G].steps();
+        constexpr std::uint32_t block_experts = 16U, loaders = 8U;
+        const dim3 grid((experts + block_experts - 1U) / block_experts), block(32U * (staged_router_chain_waves<4U>() + loaders));
+        if (extra_row)
+            launch_staged_router_rows_shared_gate<std::uint16_t, 4U, Steps>(args, coefficients, bf16, experts, extra_row, slots.data(), nullptr);
+        else if (bf16)
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<std::uint16_t, 4U, Steps, loaders, true, block_experts, true>),
+                grid, block, 0, nullptr, args, coefficients, experts);
+        else
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<std::uint16_t, 4U, Steps, loaders, false, block_experts, true>),
+                grid, block, 0, nullptr, args, coefficients, experts);
+    });
+    if (!launched) throw std::invalid_argument("router gate rows fixture requires a staged rows geometry");
+    check_hip(hipGetLastError(), "router gate rows fixture projection");
+}
+
 void preflight_hip_mtp_route(const MtpNativeContext& c) {
     mtp_native::context(c);
     const auto h=c.model->hidden_size,e=c.model->num_experts,k=c.model->num_experts_per_token;
@@ -2582,12 +2702,13 @@ void preflight_hip_mtp_route(const MtpNativeContext& c) {
     mtp_native::disjoint({input,indices,weights,workspace,
         {t.runtime->address,t.runtime->bytes,t.runtime->allocation_generation}});
 }
-void launch_hip_mtp_route(const MtpNativeContext& c,void* stream) {
-    preflight_hip_mtp_route(c); mtp_native::stream(c,stream);
-    check_hip(hipGetLastError(),"MTP router pending HIP error");
+namespace {
+// The one-row MTP router logits of a context into its router workspace on `stream` (staged one-row / rows chains or
+// the parallel form; all the same bits). The one-token router and the draft batch rows of a width without a rows
+// router geometry both run it.
+void enqueue_mtp_route_logits_one_row(const MtpNativeContext& c,void* stream) {
     const auto h=static_cast<std::uint32_t>(c.model->hidden_size);
     const auto e=static_cast<std::uint32_t>(c.model->num_experts);
-    const auto k=static_cast<std::uint32_t>(c.model->num_experts_per_token);
     auto workspace=reinterpret_cast<float*>(c.resources->view(HipMtpBuffer::router_workspace).address);
     const auto hidden0=c.resources->view(HipMtpBuffer::hidden0).address;
     // The one-row staged chains (same bits as parallel_moe_route_logits_kernel); STRIX_ROUTER_STAGED=0: off.
@@ -2595,36 +2716,36 @@ void launch_hip_mtp_route(const MtpNativeContext& c,void* stream) {
     const auto* bf16 = q6p::find(reinterpret_cast<const void*>(c.tensors->router.runtime->address));
     const bool half = bf16 && bf16->kind == q6p::Kind::bf16 && bf16->rows == e && bf16->cols == h;
     if (half && launch_staged_router_one_row<std::uint16_t>(reinterpret_cast<const void*>(hidden0), nullptr, bf16->base,
-            h, e, workspace, reinterpret_cast<hipStream_t>(stream))) {
+            h, e, workspace, reinterpret_cast<hipStream_t>(stream), nullptr, nullptr, c.halt)) {
         // The BF16 copy on the staged rows form (same chains as the parallel form below).
     } else if (half) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(parallel_moe_route_logits_kernel<std::uint16_t,RouterWeightKind::bf16>),
             dim3((e+kRouterExpertsPerBlock-1)/kRouterExpertsPerBlock),dim3(kRouterProjectionThreads),0,
             reinterpret_cast<hipStream_t>(stream),reinterpret_cast<const std::uint16_t*>(hidden0),
-            bf16->base,h,e,workspace);
+            bf16->base,h,e,workspace,c.halt);
     } else if(staged && hidden0%16U==0U && c.tensors->router.runtime->address%16U==0U &&
         // Steps of a rows geometry of this width (staged_router_rows_steps); none: the parallel form below.
         dispatch_staged_router_geometry<&StagedRouterGeometry::rows>(staged_router_rows_steps(h), [&]<std::size_t G>() {
         constexpr std::uint32_t Steps = staged_router_geometries[G].steps();
-            RouterRowsArgs args{};args.hidden[0]=reinterpret_cast<const void*>(hidden0);args.workspace[0]=workspace;
+            RouterGatedRowsArgs args{};args.hidden[0]=reinterpret_cast<const void*>(hidden0);args.workspace[0]=workspace;args.halt[0]=c.halt;
             static const bool stage_act=strix::envcfg::flag("STRIX_ROUTER_STAGE_ACT", true);   // default ON
             static const bool chunk256=strix::envcfg::flag("STRIX_ROUTER_CHUNK256", false);
             // STRIX_ROUTER_LOADERS16=1 (with STAGE_ACT=1): 16 loader waves, ring depth 16 (4 MiB lookahead).
             static const bool loaders16=strix::envcfg::flag("STRIX_ROUTER_LOADERS16", false);
             if(stage_act&&loaders16)
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<std::uint16_t,1U,Steps,16U,false,16U,true>),dim3((e+15U)/16U),
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<std::uint16_t,1U,Steps,16U,false,16U,true,128U,RouterGatedRowsArgs>),dim3((e+15U)/16U),
                 dim3(32U*(staged_router_chain_waves<1U>()+16U)),0,reinterpret_cast<hipStream_t>(stream),args,
                 reinterpret_cast<const float*>(c.tensors->router.runtime->address),e);
             else if(stage_act&&chunk256)
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<std::uint16_t,1U,Steps*staged_router_chunk/256U,8U,false,16U,true,256U>),dim3((e+15U)/16U),
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<std::uint16_t,1U,Steps*staged_router_chunk/256U,8U,false,16U,true,256U,RouterGatedRowsArgs>),dim3((e+15U)/16U),
                 dim3(32U*(staged_router_chain_waves<1U>()+8U)),0,reinterpret_cast<hipStream_t>(stream),args,
                 reinterpret_cast<const float*>(c.tensors->router.runtime->address),e);
             else if(stage_act)
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<std::uint16_t,1U,Steps,8U,false,16U,true>),dim3((e+15U)/16U),
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<std::uint16_t,1U,Steps,8U,false,16U,true,128U,RouterGatedRowsArgs>),dim3((e+15U)/16U),
                 dim3(32U*(staged_router_chain_waves<1U>()+8U)),0,reinterpret_cast<hipStream_t>(stream),args,
                 reinterpret_cast<const float*>(c.tensors->router.runtime->address),e);
             else
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<std::uint16_t,1U,Steps,8U>),dim3((e+15U)/16U),
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<std::uint16_t,1U,Steps,8U,false,16U,false,128U,RouterGatedRowsArgs>),dim3((e+15U)/16U),
                 dim3(32U*(staged_router_chain_waves<1U>()+8U)),0,reinterpret_cast<hipStream_t>(stream),args,
                 reinterpret_cast<const float*>(c.tensors->router.runtime->address),e);
         })) {
@@ -2633,18 +2754,29 @@ void launch_hip_mtp_route(const MtpNativeContext& c,void* stream) {
         dim3((e+kRouterExpertsPerBlock-1)/kRouterExpertsPerBlock),dim3(kRouterProjectionThreads),0,
         reinterpret_cast<hipStream_t>(stream),
         reinterpret_cast<const std::uint16_t*>(hidden0),
-        reinterpret_cast<const void*>(c.tensors->router.runtime->address),h,e,workspace);
+        reinterpret_cast<const void*>(c.tensors->router.runtime->address),h,e,workspace,c.halt);
     check_hip(hipGetLastError(),"MTP native parallel route projection launch");
+}
+}
+void launch_hip_mtp_route(const MtpNativeContext& c,void* stream) {
+    preflight_hip_mtp_route(c); mtp_native::stream(c,stream);
+    check_hip(hipGetLastError(),"MTP router pending HIP error");
+    const auto e=static_cast<std::uint32_t>(c.model->num_experts);
+    const auto k=static_cast<std::uint32_t>(c.model->num_experts_per_token);
+    auto workspace=reinterpret_cast<float*>(c.resources->view(HipMtpBuffer::router_workspace).address);
+    enqueue_mtp_route_logits_one_row(c,stream);
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, wave_parallel_moe_route_select_kernel,dim3(1),dim3(kThreads),0,
         reinterpret_cast<hipStream_t>(stream),workspace,e,k,c.model->norm_topk_probability,
         reinterpret_cast<std::uint32_t*>(c.resources->view(HipMtpBuffer::routes).address),
-        reinterpret_cast<float*>(c.resources->view(HipMtpBuffer::route_weights).address));
+        reinterpret_cast<float*>(c.resources->view(HipMtpBuffer::route_weights).address),c.halt);
     check_hip(hipGetLastError(),"MTP native parallel route selection launch");
 }
 // Multi-session draft batch: launch_hip_mtp_route of every context on `stream`. The staged logits kernel exists
 // for 1, 2, 4 and 8 rows (same ascending FMA chain per expert and row at every row count; rows never reduce
 // across each other), so the live rows run as groups of 8, 4, 2 and 1; the selection runs once per row with
-// the one-token kernel's row body (rows_moe_route_select_kernel<wave>). Only the staged production branch.
+// the one-token kernel's row body (rows_moe_route_select_kernel<wave>). Only the staged production branch. A width
+// without a rows router geometry (staged_router_geometries: Qwen4), or an unaligned row, runs each row's one-token
+// logits (enqueue_mtp_route_logits_one_row: the per-lane draft's launches and bits) before the batched selection.
 bool hip_mtp_route_rows_supported() {
     static const bool staged=strix::envcfg::flag("STRIX_ROUTER_STAGED", true);
     return staged;
@@ -2659,29 +2791,35 @@ void launch_hip_mtp_route_rows(std::span<const MtpNativeContext> contexts,void* 
     const auto e=static_cast<std::uint32_t>(c0.model->num_experts);
     const auto k=static_cast<std::uint32_t>(c0.model->num_experts_per_token);
     const auto* router=reinterpret_cast<const float*>(c0.tensors->router.runtime->address);
-    RouterRowsArgs args{};
+    RouterGatedRowsArgs args{};
+    bool rows_form=staged && staged_router_rows_steps(h)!=0U;
     for(std::size_t t=0;t<contexts.size();++t) {
         const auto& c=contexts[t];
         preflight_hip_mtp_route(c);
         const auto hidden0=c.resources->view(HipMtpBuffer::hidden0).address;
-        if(!staged || staged_router_rows_steps(h)==0U || hidden0%16U || c.tensors->router.runtime->address%16U ||
-           reinterpret_cast<const float*>(c.tensors->router.runtime->address)!=router ||
+        rows_form=rows_form && hidden0%16U==0U && c.tensors->router.runtime->address%16U==0U;
+        if(reinterpret_cast<const float*>(c.tensors->router.runtime->address)!=router ||
            c.model->hidden_size!=h || c.model->num_experts!=e || c.model->num_experts_per_token!=k ||
            c.model->norm_topk_probability!=c0.model->norm_topk_probability)
-            throw std::invalid_argument("MTP router batch needs the staged branch and one shared router");
+            throw std::invalid_argument("MTP router batch needs one shared router");
         args.hidden[t]=reinterpret_cast<const void*>(hidden0);
         args.workspace[t]=reinterpret_cast<float*>(c.resources->view(HipMtpBuffer::router_workspace).address);
         args.indices[t]=reinterpret_cast<std::uint32_t*>(c.resources->view(HipMtpBuffer::routes).address);
         args.weights[t]=reinterpret_cast<float*>(c.resources->view(HipMtpBuffer::route_weights).address);
+        args.halt[t]=c.halt;
     }
     const auto stream=reinterpret_cast<hipStream_t>(raw_stream);
     check_hip(hipGetLastError(),"MTP router batch pending HIP error");
     const auto* bf16 = q6p::find(router);
     const bool half = bf16 && bf16->kind == q6p::Kind::bf16 && bf16->rows == e && bf16->cols == h;
     std::uint32_t first=0;const auto count=static_cast<std::uint32_t>(contexts.size());
+    if(!rows_form) {
+        for(const auto& c:contexts) enqueue_mtp_route_logits_one_row(c,raw_stream);
+        first=count;
+    }
     const auto group=[&]<std::uint32_t R>() {
-        RouterRowsArgs g{};
-        for(std::uint32_t r=0;r<R;++r){g.hidden[r]=args.hidden[first+r];g.workspace[r]=args.workspace[first+r];}
+        RouterGatedRowsArgs g{};
+        for(std::uint32_t r=0;r<R;++r){g.hidden[r]=args.hidden[first+r];g.workspace[r]=args.workspace[first+r];g.halt[r]=args.halt[first+r];}
         // The rows geometry of this width (admitted above).
         dispatch_staged_router_geometry<&StagedRouterGeometry::rows>(staged_router_rows_steps(h), [&]<std::size_t G>() {
         constexpr std::uint32_t Steps = staged_router_geometries[G].steps();
@@ -2689,12 +2827,12 @@ void launch_hip_mtp_route_rows(std::span<const MtpNativeContext> contexts,void* 
             if constexpr (R == 1U)
                 STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(parallel_moe_route_logits_kernel<std::uint16_t,RouterWeightKind::bf16>),
                     dim3((e+kRouterExpertsPerBlock-1)/kRouterExpertsPerBlock),dim3(kRouterProjectionThreads),0,stream,
-                    static_cast<const std::uint16_t*>(g.hidden[0]),bf16->base,h,e,g.workspace[0]);
+                    static_cast<const std::uint16_t*>(g.hidden[0]),bf16->base,h,e,g.workspace[0],g.halt[0]);
             else
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<std::uint16_t,R,Steps,8U,true>),dim3((e+15U)/16U),
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<std::uint16_t,R,Steps,8U,true,16U,false,128U,RouterGatedRowsArgs>),dim3((e+15U)/16U),
                     dim3(32U*(staged_router_chain_waves<R>()+8U)),0,stream,g,bf16->base,e);
         } else
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<std::uint16_t,R,Steps,8U>),dim3((e+15U)/16U),
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<std::uint16_t,R,Steps,8U,false,16U,false,128U,RouterGatedRowsArgs>),dim3((e+15U)/16U),
             dim3(32U*(staged_router_chain_waves<R>()+8U)),0,stream,g,router,e);
         });
         check_hip(hipGetLastError(),"MTP router batch logits launch");
@@ -2707,7 +2845,7 @@ void launch_hip_mtp_route_rows(std::span<const MtpNativeContext> contexts,void* 
         else if(left>=2U) group.template operator()<2U>();
         else group.template operator()<1U>();
     }
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_moe_route_select_kernel<RouterSelect::wave>),dim3(count),dim3(kThreads),0,stream,
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_moe_route_select_kernel<RouterSelect::wave,RouterGatedRowsArgs>),dim3(count),dim3(kThreads),0,stream,
         args,e,k,c0.model->norm_topk_probability);
     check_hip(hipGetLastError(),"MTP router batch selection launch");
 }

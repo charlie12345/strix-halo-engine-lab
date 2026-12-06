@@ -37,6 +37,12 @@ struct PleHashContract {
     std::uint64_t minimum_table_rows = 0;
 };
 
+[[nodiscard]] inline std::uint64_t ple_window_staging_stride(const ModelContract& model, bool paged) noexcept {
+    // Both projection row paths require 16-byte alignment.
+    return paged ? ((model.ple_embed_dim * model.bytes_bf16 + 15U) & ~UINT64_C(15))
+                 : PleHashContract::maximum_heads * 512ULL;
+}
+
 [[nodiscard]] PleHashContract build_ple_hash_contract(
     const ModelContract& model);
 
@@ -85,7 +91,10 @@ class FileMappedPleLookupBackend final
     : public PleLookupBackend {
 public:
     FileMappedPleLookupBackend();   // out of line: the helper type is complete only in ple_lookup.cpp
-    // Drains the pre-issue helper before any member or captured source can go away.
+    // Prompt staging already spreads independent token rows across workers.
+    explicit FileMappedPleLookupBackend(bool page_heads, unsigned inflight_ios = 0);
+    // The mapping owner must outlive the backend or finish/cancel of its lookup.
+    // Destruction drains workers before returning to that owner.
     ~FileMappedPleLookupBackend() override;
     // Exclusive helper ownership: a copy or move would share or orphan an in-flight pre-issue.
     FileMappedPleLookupBackend(const FileMappedPleLookupBackend&) = delete;
@@ -97,6 +106,7 @@ public:
         residency_ = std::move(turn);
     }
     [[nodiscard]] auto residency() const { return residency_; }
+    [[nodiscard]] unsigned paged_inflight_ios() const noexcept { return inflight_ios_; }
     void bind_prompt_source(std::shared_ptr<const ple_reclaim::DirectPageCache::View> view,
         std::uintptr_t table, std::uint64_t offset) {
         if (pending_.active) throw std::logic_error("PLE prompt view requires an idle helper");
@@ -145,11 +155,15 @@ private:
     };
 
     struct PreissueWorker;
+    struct PagedRead;
     void join_preissue() noexcept;
 
     PleLookupHandle next_handle_ = 1;
     Pending pending_;
     std::unique_ptr<PreissueWorker> preissue_;
+    std::shared_ptr<PagedRead> paged_read_;
+    bool page_heads_ = false;
+    unsigned inflight_ios_ = 0;
     bool preissue_route_ = false;
     std::shared_ptr<ple_reclaim::ResidencyManager::Turn> residency_;
     std::shared_ptr<const ple_reclaim::DirectPageCache::View> prompt_view_;

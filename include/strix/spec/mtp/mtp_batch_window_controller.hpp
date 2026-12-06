@@ -64,8 +64,13 @@ public:
     struct Request {
         std::uint32_t slot=0, limit=8;
         std::span<const float> probabilities;
-        // Candidates from this index on come from another source (context rows): never calibrated as predictor.
+        // Context rows use their own acceptance. The default count covers the
+        // legacy context suffix. Lookup-first can mark a bounded prefix.
         std::size_t external_first=SIZE_MAX;
+        std::size_t external_count=SIZE_MAX;
+        [[nodiscard]] bool external(std::size_t row) const noexcept {
+            return row>=external_first && row-external_first<external_count;
+        }
     };
     using Rule=MtpBatchPlanRule;
     // Unset: calibrated-c3, or production under baseline. Explicit rules win over that default.

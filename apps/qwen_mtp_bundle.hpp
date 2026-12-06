@@ -6,6 +6,7 @@
 #include "strix/qwen35/mtp/mtp_draft_profiles.hpp"
 #include "strix/spec/draft/drafter_discovery.hpp"
 #include "strix/spec/mtp/hip_mtp_draft_head.hpp"
+#include "strix/spec/mtp/mtp_depth_policy.hpp"
 #include "strix/model_content_hash.hpp"
 #include "strix/prefill_identity.hpp"
 #include "strix/qpf2k_defaults.hpp"
@@ -262,7 +263,10 @@ inline MtpBundleArguments profile_mtp_bundle_arguments(const MtpDraftProfile& pr
     put("--mtp-sidecar-bytes",std::to_string(profile.sidecar_bytes));
     put("--mtp-spec-min-p",min_p);
     // A shipped draft-vocab directory wins over the target's static prefix vocabulary.
-    const auto prefix_vocabulary=in.vocabulary_dir.empty()?mtp_draft_prefix_vocabulary_spec(profile.target):std::string{};
+    // STRIX_MTP_PROFILE_DRAFT_VOCAB=0 (alias STRIX_MTP_PROFILE_PREFIX_VOCAB=0) keeps the full draft vocabulary (A/B switch).
+    const auto prefix_vocabulary=in.vocabulary_dir.empty() &&
+        strix::envcfg::flag("STRIX_MTP_PROFILE_DRAFT_VOCAB",true) && strix::envcfg::flag("STRIX_MTP_PROFILE_PREFIX_VOCAB",true)
+        ?mtp_draft_prefix_vocabulary_spec(profile.target):std::string{};
     for (const auto& [key,value]:mtp_production_bundle_options) {
         // A target without the batched verify window verifies row by row: no window options.
         if (!profile.target.batched_verify && (key.starts_with("--mtp-target-window") || key.starts_with("--mtp-window")))
@@ -280,8 +284,9 @@ inline MtpBundleArguments profile_mtp_bundle_arguments(const MtpDraftProfile& pr
             const int n = depth_env && !adaptive ? std::atoi(depth_env) : 0;
             return n >= 1 && n <= 7 ? static_cast<std::uint32_t>(n) : 0U;
         }();
-        if (const auto depth = profile.target.default_draft_depth && !adaptive ? (depth_override ? depth_override :
-                profile.target.default_draft_depth) : 0U) {
+        // A fixed STRIX_MTP_DEPTH_POLICY=fixed:N without the profile key also replaces the default depth.
+        if (const auto depth = spec::bundle_draft_depth(profile.target.default_draft_depth, adaptive, depth_override,
+                spec::configured_mtp_depth_policy())) {
             // depth d verifies d+1 rows: one window of d+1 rows (2, 4 or 8)
             const auto rows = depth + 1U <= 2U ? 2U : depth + 1U <= 4U ? 4U : 8U;
             if (key=="--mtp-candidate-depth") {put(key,std::to_string(depth));continue;}

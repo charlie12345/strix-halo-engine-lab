@@ -107,7 +107,7 @@ std::vector<unsigned> continue_decode(const Image& image, std::span<const std::b
     return out;
 }
 
-enum class Fault { none, request, layout, crc, producer, restore, publish };
+enum class Fault { none, request_fault, layout, crc, producer, restore, publish };
 
 void loopback(Fault fault) {
     const pd::Plan producer(whole, windows, early, logits.size(), 13);
@@ -126,7 +126,7 @@ void loopback(Fault fault) {
     std::thread consumer([&] {
         try {
             auto remote = kRequest;
-            if (fault == Fault::request) ++remote.id;
+            if (fault == Fault::request_fault) ++remote.id;
             pd::receive(dest, decoder, remote, [&](const pd::Range& r, std::span<const std::byte> data) {
                 require(commits == 0, "restore after publication");
                 if (fault == Fault::restore) throw std::runtime_error("injected restore failure");
@@ -176,7 +176,7 @@ void loopback(Fault fault) {
                 "resumed tokens differ from serial decode");
     } else {
         require(send_error && receive_error && commits == 0 && ids.empty(), "failed transfer became visible or blocked peer");
-        if (fault == Fault::request || fault == Fault::layout)
+        if (fault == Fault::request_fault || fault == Fault::layout)
             require(windows_run == 0, "mismatched transaction reached prefill");
         if (fault == Fault::crc) require(!streamed, "unchecked bytes reached the private slot");
     }
@@ -218,7 +218,7 @@ void plan_and_budget() {
 int main() {
     try {
         plan_and_budget();
-        for (const auto fault : {Fault::request, Fault::layout, Fault::crc, Fault::producer, Fault::restore, Fault::publish,
+        for (const auto fault : {Fault::request_fault, Fault::layout, Fault::crc, Fault::producer, Fault::restore, Fault::publish,
                                  Fault::none}) loopback(fault);
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

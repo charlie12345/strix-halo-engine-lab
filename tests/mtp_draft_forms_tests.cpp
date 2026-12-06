@@ -1,6 +1,6 @@
-// Per-family MTP draft forms (hip_mtp_draft_forms_for): Flash Next admits every family, Qwen4 runs fast MoE,
-// fast fusion, fast attention and the one-row split-K HC draft form (its width is a compiled split-K geometry),
-// but not the canonical HC row / batch kernels, so it is not the full fast chain.
+// Per-family MTP draft forms (hip_mtp_draft_forms_for): Flash Next and Qwen4 admit every family. The HC draft forms
+// (one row and the row / batch / prompt-priming kernels) are geometry traits of the core HC list
+// (strix/hc_split_geometry.hpp), so Qwen4 2048 x 4 x 256 runs the full fast chain (multi-session draft batch, prime rows).
 #include "strix/spec/mtp/hip_mtp_fast_draft.hpp"
 
 
@@ -19,7 +19,7 @@ static_assert(hip_mtp_draft_forms_for(flash_next).all());
 static_assert(strix::hip_mtp_fast_moe_workspace_floats_for(strix::hip_mtp_flash_next_ffn)==strix::hip_mtp_fast_moe_workspace_floats);
 
 constexpr auto q4=hip_mtp_draft_forms_for(qwen4);
-static_assert(q4.moe && q4.hyper && !q4.hyper_rows && q4.fusion && q4.attention && q4.any() && !q4.all());
+static_assert(q4.moe && q4.hyper && q4.hyper_rows && q4.fusion && q4.attention && q4.any() && q4.all());
 static_assert(hip_mtp_draft_forms_for(flash_next).hyper_rows);
 
 constexpr HipMtpDraftShape with(HipMtpDraftShape s,std::uint64_t HipMtpDraftShape::* field,std::uint64_t value) {
@@ -34,6 +34,10 @@ static_assert(!hip_mtp_draft_forms_for(with(flash_next,&HipMtpDraftShape::hc_low
 static_assert(!hip_mtp_draft_forms_for(with(flash_next,&HipMtpDraftShape::hc_lowrank,256U)).hyper_rows);
 // The one-row HC form needs the exact split-K geometry (hidden, streams and lowrank).
 static_assert(!hip_mtp_draft_forms_for(with(qwen4,&HipMtpDraftShape::hc_lowrank,320U)).hyper);
+static_assert(!hip_mtp_draft_forms_for(with(qwen4,&HipMtpDraftShape::hc_lowrank,320U)).hyper_rows);
+// The Q4G64 HC-down copy follows the same list: [rank][hidden * streams] of each entry.
+static_assert(strix::hc_split::admits_down(10240U,320U) && strix::hc_split::admits_down(8192U,256U) &&
+              !strix::hc_split::admits_down(8192U,320U) && !strix::hc_split::admits_down(10240U,256U));
 static_assert(!hip_mtp_draft_forms_for(with(qwen4,&HipMtpDraftShape::hc_count,2U)).hyper);
 static_assert(!hip_mtp_draft_forms_for(with(qwen4,&HipMtpDraftShape::hidden,4096U)).hyper);
 // Input fusion: hc in {2,4}, hidden in [32,4096] multiple of 32.
@@ -48,7 +52,7 @@ static_assert(!strix::HipMtpDraftForms{}.any());
 
 int main() {
     const auto f=hip_mtp_draft_forms_for(qwen4);
-    if(!f.moe || !f.hyper || f.hyper_rows || f.all() || !f.fusion || !f.attention || !hip_mtp_draft_forms_for(flash_next).all()) {
+    if(!f.moe || !f.hyper || !f.hyper_rows || !f.all() || !f.fusion || !f.attention || !hip_mtp_draft_forms_for(flash_next).all()) {
         std::fprintf(stderr,"mtp draft forms mismatch\n");
         return 1;
     }

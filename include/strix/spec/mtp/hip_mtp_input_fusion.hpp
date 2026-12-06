@@ -26,6 +26,7 @@ struct HipMtpInputFusionRequest {
     std::uint64_t projection_row_stride_bytes=0;
     // Each scratch is F32[H+HC*H], even when values have explicit BF16 rounding.
     HipMtpInputFusionView normalized_scratch,projection_scratch,output;
+    const std::uint32_t* halt=nullptr; // stage gate (MtpNativeContext::halt), nullptr = ungated
 };
 // Pure checked payload geometry. Scope: H multiple32 within32..4096, HC2/4.
 [[nodiscard]] std::uint64_t hip_mtp_input_fusion_scratch_bytes(std::uint32_t hidden,std::uint32_t hc);
@@ -37,6 +38,7 @@ void launch_hip_mtp_input_fusion_draft(const HipMtpInputFusionRequest&,void* str
 // Multi-session draft batch: per-session addresses of the views that differ between sessions.
 struct HipMtpInputFusionRows {
     std::uintptr_t embedding[8]{},wide_hidden[8]{},normalized[8]{},output[8]{};
+    const std::uint32_t* halt[8]{}; // per-row stage gate (requests[t].halt), nullptr = ungated
 };
 // Batched launch_hip_mtp_input_fusion_draft (production branch: Q4 copy, HC 4): token t's output equals the
 // one-token draft launcher on requests[t] alone, bit for bit. Requests may differ only in their per-session

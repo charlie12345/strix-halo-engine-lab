@@ -2055,6 +2055,11 @@ void yarn_lever_admission_tests(const gguf::FileInfo& info, const ModelManifest&
             yarn_mtp_environment_refusal(mtp, Environment{}).empty(), "YaRN device handoff is inert off MTP and admitted off");
         expect(yarn_mtp_environment_refusal(mtp, on).find("STRIX_MTP_DEVICE_HANDOFF=1") != std::string::npos,
             "YaRN MTP refuses the unaudited device handoff by name");
+        const Environment fixed{{"STRIX_MTP_DEPTH_POLICY", "fixed:3"}},
+            fixed_off{{"STRIX_MTP_DEPTH_POLICY", "fixed:3"}, {"STRIX_MTP_DEVICE_HANDOFF", "0"}};
+        expect(!yarn_mtp_environment_refusal(mtp, fixed).empty() && yarn_mtp_environment_refusal(mtp, fixed_off).empty() &&
+            yarn_mtp_environment_refusal(plain, fixed).empty(),
+            "YaRN MTP refuses the handoff a fixed depth policy turns on by default, and admits it set to 0");
     }
     {
         // STRIX_QPF2K_T16K=1 on plain YaRN prefill: T16384 first with the native fallback to T8192, budgets taken from the plan.
@@ -4335,6 +4340,43 @@ int main(int argc, char** arguments) {
     const auto resolve = [&](const RequestedOptions& value, const PrefillMemory& observation) {
         return resolve_w7_case(value,model,info,manifest,validated_model_content_identity,capabilities,observation);
     };
+    {
+        auto paged = request;
+        paged.environment[ple_paged_switch] = "1";
+        const auto config = resolve(paged, memory);
+        expect(config.options.ple_paged && config.ple_reclaim_credit == 0 &&
+            !config.options.ple_rolling_explicit_opt_in, "paged PLE excludes rolling credit");
+        auto sized = config.options;
+        sized.known_prefix_prefill_rows = 2048U;
+        sized.known_prefix_tail_rows.clear();
+        const auto compact = prefill_native_pools(sized, model).bytes.at("native_ple_staging");
+        sized.ple_paged = false;
+        const auto incumbent = prefill_native_pools(sized, model).bytes.at("native_ple_staging");
+        expect(compact == 2U * 2048U * model.ple_embed_dim * model.bytes_bf16 && compact < incumbent,
+            "paged PLE prices both compact device-visible slots in prefill admission");
+
+        paged.environment["STRIX_PLE_RECLAIMABLE"] = "1";
+        bool rejected = false;
+        try { (void)resolve(paged, memory); } catch (const std::invalid_argument&) { rejected = true; }
+        expect(rejected, "the CLI rolling reclaimer and paged route are mutually exclusive");
+        paged.options.http_serve = true;
+        paged.environment.erase(ple_paged_switch);
+        auto resident = resolve_paged_ple(paged);
+        expect(resident.enabled && resident.resident_reclaim && resident.inflight_ios == 0U,
+            "explicit resident reclamation admits paging with the incumbent automatic reader limit");
+        paged.options.supplied_options.emplace("--ple-max-inflight-ios");
+        paged.options.ple_max_inflight_ios = 12U;
+        resident = resolve_paged_ple(paged);
+        expect(resident.inflight_ios == 12U, "resident paging uses the requested cap");
+        paged.environment["STRIX_PLE_RECLAIMABLE"] = "auto";
+        resident = resolve_paged_ple(paged);
+        expect(!resident.enabled && !resident.resident_reclaim, "automatic resident reclaim keeps resident backing");
+        paged.environment["STRIX_PLE_RECLAIMABLE"] = "1";
+        paged.environment[ple_paged_switch] = "0";
+        rejected = false;
+        try { (void)resolve_paged_ple(paged); } catch (const std::invalid_argument&) { rejected = true; }
+        expect(rejected, "required resident reclaim refuses explicit paging off");
+    }
     {
         namespace p = strix::profile;
         namespace q = strix::qwen::profile;

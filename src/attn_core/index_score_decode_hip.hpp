@@ -20,6 +20,8 @@ __global__ __launch_bounds__(kDecodeWaves * 32U) void decode_score_tile_kernel(
     constexpr unsigned query_width = Heads * kDecodeDim;
     static_assert(Heads != 0U && Heads <= 32U && (Heads & (Heads - 1U)) == 0U);
     static_assert(Rows * query_width * sizeof(float) <= 16U * 1024U);
+    if constexpr (requires { views.halt; })
+        if (views.halt && *views.halt) return; // draft-step stage gate of views that carry one (nullptr = ungated)
     const unsigned first = blockIdx.x * kDecodeKeys;
     if (first >= scored_blocks) return;
     const unsigned remaining = scored_blocks - first;

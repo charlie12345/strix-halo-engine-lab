@@ -203,6 +203,9 @@ struct HipMtpRuntime::Impl {
         r.output=device(owner->view(HipMtpBuffer::fused_wide));return r;
     }
     MtpNativeContext context(std::uint64_t position) const {return {&owner->model(),&owner->plan(),&owner->tensors(),owner.get(),position};}
+    // Stage gate of the current chain step: the head's cut word while this chain armed a device cut, else nullptr.
+    // Only chain steps carry it (verify, prime and cache rows of the same session stay ungated).
+    const std::uint32_t* step_halt() const {return cs.device_cut && draft?draft->armed_halt():nullptr;}
     void preflight(std::uint64_t position,std::uint32_t token,bool already_admitted=false,bool cache_only=false) const {
         require(!broken && !active && !current_hip_launch_context(),"MTP native input requires one healthy idle host protocol");
         std::optional<HipMtpResources::NativeValidationScope> local_validation;
@@ -438,11 +441,18 @@ struct HipMtpRuntime::Impl {
     // Each draft completes before the next when min_probability > 0 or keep_drafting is set.
     // The draft chain in phases (chain() runs them in order; a cohort interleaves the phases of several
     // sessions, each on its own stream): begin, then per step launch and decide, then finish.
-    struct ChainState {
-        std::uint32_t requested=0,depth=0,k=0;float min_probability=0.0F;
+    // requested, depth, k, stop and policy: spec::MtpDraftChainSteps (include/strix/spec/mtp/mtp_depth_policy.hpp).
+    struct ChainState : spec::MtpDraftChainSteps {
+        float min_probability=0.0F;
         std::function<bool(std::span<const float>)> keep;
-        spec::MtpDepthPolicy policy;
-        bool device_draft=false,stop=false;
+        std::span<const std::uint32_t> lookup_prefix;
+        spec::MtpConfidenceDepth confidence_depth;
+        bool device_draft=false;
+        // The confidence cut runs in the draft head (arm_cut): no host wait per step, one read at chain_finish.
+        bool device_cut=false;
+        spec::MtpDraftCut cut{};
+        // Steps launched past the last one whose cut the host has checked (device cut only).
+        std::uint32_t cut_ahead=0;
         const std::uint16_t* hidden=nullptr;
     } cs;
     std::vector<std::uint32_t> chain(std::uint32_t depth,float min_probability,
@@ -452,10 +462,14 @@ struct HipMtpRuntime::Impl {
         return chain_finish();
     }
     // False: nothing to draft (depth 0).
-    bool chain_begin(std::uint32_t depth,float min_probability,
-        const std::function<bool(std::span<const float>)>& keep_drafting,spec::MtpDepthPolicy policy={}) {
+    bool chain_begin(std::uint32_t depth,float min_probability,const std::function<bool(std::span<const float>)>& keep_drafting,
+        std::span<const std::uint32_t> lookup_prefix={},spec::MtpConfidenceDepth confidence_depth={},spec::MtpDepthPolicy policy={}) {
         require(draft && checkpoint.live() && !active && !validation && candidates.empty() &&
             depth<=owner->budget().maximum_candidate_depth,"MTP draft chain requires a fresh bounded proposal");
+        require(lookup_prefix.empty() || (lookup_prefix.size()<depth && !sampler),
+            "MTP lookup prefix needs a remaining greedy head step");
+        require(!confidence_depth.enabled() || (!sampler && depth<=confidence_depth.limit(depth)),
+            "MTP confidence depth requires a bounded greedy head chain");
         sampled.clear();
         if(!depth) {owner->settle_deferred();return false;}
         if(policy.fixed()) {
@@ -468,7 +482,10 @@ struct HipMtpRuntime::Impl {
         // completion reads their first-error status with its own.
         validation.emplace(owner->admit_native_entry(true));
         try {
-            for(std::uint32_t k=0;k<depth;++k) preflight(next_source+k,k?0U:checkpoint.pending,true);
+            for(std::uint32_t k=0;k<depth;++k) {
+                const auto input=k==0U?checkpoint.pending:k<=lookup_prefix.size()?lookup_prefix[k-1U]:0U;
+                preflight(next_source+k,input,true);
+            }
             validate_ticket(*checkpoint.anchor);owner->mark_submitted();
         } catch(...) {validation.reset();throw;}
         ++epoch;active=true;
@@ -476,9 +493,25 @@ struct HipMtpRuntime::Impl {
             void* stream=owner->stream();
             if(device_seed.packet) device_seed.feedback->wait_for_packet(stream,device_seed.target_event.get());
             cs=ChainState{};cs.requested=cs.depth=depth;cs.min_probability=min_probability;cs.keep=keep_drafting;cs.policy=policy;
+            cs.lookup_prefix=lookup_prefix;cs.confidence_depth=confidence_depth;
             cs.hidden=reinterpret_cast<const std::uint16_t*>(owner->view(HipMtpBuffer::hidden0).address);
             copy(owner->view(HipMtpBuffer::wide_current),checkpoint.anchor->view());
             draft->begin_chain();
+            // FAST/TURBO confidence depth on a greedy head without a host keep callback: the head decides the
+            // cut on the device (same rule and order as chain_after_step's host branch, MtpDraftCut).
+            // STRIX_MTP_DEVICE_CUT=0 keeps the host wait per step. Every stage of the steps after a cut exits at entry
+            // on the cut word (step_halt), so queued steps past a cut cost only their launches.
+            // STRIX_MTP_DEVICE_CUT_AHEAD: after launching step k the host waits for step k - ahead (or a cut) only.
+            // Default (0): the chain depth, i.e. no wait inside the chain and one read at chain_finish; 1..16 keeps a
+            // bounded lookahead.
+            static const bool device_cut=envcfg::flag("STRIX_MTP_DEVICE_CUT",true);
+            static const auto cut_ahead_setting=envcfg::integer("STRIX_MTP_DEVICE_CUT_AHEAD",0);
+            cs.device_cut=device_cut && confidence_depth.enabled() && !sampler && !keep_drafting;
+            cs.cut_ahead=spec::mtp_device_cut_ahead(cut_ahead_setting,depth);
+            if(cs.device_cut) {
+                cs.cut=spec::make_mtp_draft_cut(true,confidence_depth.threshold(),min_probability,depth);
+                draft->arm_cut(cs.cut,stream);
+            }
             cs.device_draft=sampler && device_draft_sampling_enabled(sampler->policy());
             if(cs.device_draft) {
                 if(!draft_device) draft_device=std::make_unique<HipTokenDraftSamplerDevice>(draft->capacity(),
@@ -498,16 +531,18 @@ struct HipMtpRuntime::Impl {
             const bool device_draft=cs.device_draft;
             const auto k=cs.k;
             {
-                auto c=context(next_source+k);
-                if(k) launch_hip_mtp_embedding_device(c,draft->device_token(k-1U),stream);
+                auto c=context(next_source+k);c.halt=step_halt();
+                if(k && k<=cs.lookup_prefix.size()) launch_hip_mtp_embedding(c,cs.lookup_prefix[k-1U],stream);
+                else if(k) launch_hip_mtp_embedding_device(c,draft->device_token(k-1U),stream);
                 else if(device_seed.packet) {
                     c.continuation=device_seed.continuation();
                     const std::uint32_t* token=nullptr;
                     launch_hip_mtp_embedding_rows({&c,1U},{&token,1U},{&checkpoint.pending,1U},stream);
                 } else if(device_seed.input) launch_hip_mtp_embedding_device(c,device_seed.input.get(),stream);
                 else launch_hip_mtp_embedding(c,checkpoint.pending,stream);
-                if(!forms.fusion) launch_hip_mtp_input_fusion(fusion(),stream);
-                else launch_hip_mtp_input_fusion_draft(fusion(),stream);
+                auto input=fusion();input.halt=c.halt;
+                if(!forms.fusion) launch_hip_mtp_input_fusion(input,stream);
+                else launch_hip_mtp_input_fusion_draft(input,stream);
                 stage_mark(0);
                 hyper(c,MtpHyperRole::attention,stream);stage_mark(1);
                 launch_hip_mtp_indexer(c,stream);stage_mark(2);
@@ -518,10 +553,18 @@ struct HipMtpRuntime::Impl {
                 launch_hip_mtp_route(c,stream);stage_mark(6);
                 if(!forms.moe) {
                     launch_hip_mtp_shared_expert(c,stream);launch_hip_mtp_routed_experts(c,stream);launch_hip_mtp_moe_combine(c,stream);
-                } else launch_hip_mtp_fast_moe(fast_moe(),stream);
+                } else {auto moe=fast_moe();moe.halt=c.halt;launch_hip_mtp_fast_moe(moe,stream);}
                 stage_mark(7);
                 launch_hip_mtp_inject(c,MtpInjectRole::mlp,stream);stage_mark(8);
-                copy(owner->view(HipMtpBuffer::wide_current),owner->view(HipMtpBuffer::wide_next));stage_mark(9);
+                // Armed: the gated publish kernel (same bytes); unarmed keeps the stream copy.
+                if(c.halt) launch_hip_mtp_publish_next_rows(std::span<const MtpNativeContext>(&c,1),stream);
+                else copy(owner->view(HipMtpBuffer::wide_current),owner->view(HipMtpBuffer::wide_next));
+                stage_mark(9);
+                if(k<cs.lookup_prefix.size()) {
+                    // This step only builds the causal state for the next input.
+                    draft->record_token(k,cs.lookup_prefix[k]);
+                    return true;
+                }
                 hyper(c,MtpHyperRole::head,stream);stage_mark(10);
                 draft->launch(hidden,k,stream);stage_mark(11);
                 if(device_draft) {
@@ -549,19 +592,41 @@ struct HipMtpRuntime::Impl {
     // After step k: the minimum-probability / keep test (waits for the step when one applies); false stops.
     bool chain_after_step() {
         try {
-            const auto k=cs.k++;
-            if(cs.policy.needs_step_reply(k+1U,cs.requested,cs.min_probability>0.0F || bool(cs.keep))) {
+            const auto k=cs.k;
+            if(k<cs.lookup_prefix.size()) {++cs.k;return true;}
+            if(cs.device_cut) {
+                ++cs.k;
+                // A cut published by the head stops further launches; launched steps past it exit on the device
+                // word. With steps 0..k launched, the host waits for step k - ahead (a head step) or a cut before
+                // launching step k + 1, while steps up to k stay queued. chain_finish folds the final depth in.
+                if(spec::mtp_device_cut_waits(cs.cut_ahead,cs.k,cs.requested)) {
+                    const auto checked=cs.k-1U-cs.cut_ahead;
+                    if(checked>=cs.lookup_prefix.size())
+                        draft->wait_step_or_cut(checked,batch_stream?static_cast<void*>(batch_stream):owner->stream());
+                }
+                if(draft->cut()) {cs.stop=true;return false;}
+                return cs.k<cs.requested;
+            }
+            if(cs.confidence_depth.enabled()) {
+                draft->wait_step(k,batch_stream?static_cast<void*>(batch_stream):owner->stream());
+                if(!cs.confidence_depth.accepts(draft->probability(k))) {
+                    ++cs.k;cs.depth=k;cs.stop=true;return false;
+                }
+            }
+            // The wait placement is spec::mtp_draft_chain_after_step's (driven by the host fixture too).
+            return spec::mtp_draft_chain_after_step(cs,cs.min_probability>0.0F || bool(cs.keep),[&](std::uint32_t k) {
                 if(!sampler || cs.device_draft) draft->wait_step(k,batch_stream?static_cast<void*>(batch_stream):owner->stream());
                 host_phase_mark("2w draft step wait");
                 if(ple_window_warm::enabled()) ple_window_warm::draft(k,draft->step_token(k)); // verify row k + 1
-                if(cs.min_probability>0.0F && draft->probability(k)<cs.min_probability) {cs.depth=k+1U;cs.stop=true;return false;}
+            },[&](std::uint32_t k) {
+                if(cs.min_probability>0.0F && draft->probability(k)<cs.min_probability) return false;
                 if(cs.keep) {
                     probabilities.resize(k+1U);runner_ups.resize(k+1U);
                     for(std::uint32_t j=0;j<=k;++j) {probabilities[j]=draft->probability(j);runner_ups[j]=draft->runner_up_probability(j);}
-                    if(!cs.keep(probabilities)) {cs.depth=k+1U;cs.stop=true;return false;}
+                    if(!cs.keep(probabilities)) return false;
                 }
-            }
-            return cs.k<cs.requested;
+                return true;
+            });
         } catch(...) {failure();throw;}
     }
     HipMtpWindowGraph fixed_graph;
@@ -633,11 +698,17 @@ struct HipMtpRuntime::Impl {
             require(joined==joined_pending,"MTP chain completion does not match its submission");
             if(joined) owner->complete_joined(joined_status.get()); else owner->complete();
             joined_pending=false;
+            // The one host read of the device cut (chain depth plus one; 0: the chain ran to its requested depth).
+            if(cs.device_cut) if(const auto cut=draft->cut()) {
+                require(cut-1U<=cs.k,"MTP device cut exceeds the launched chain");
+                depth=cs.depth=cut-1U;
+            }
             if(device_draft) {
                 draft_device->finish(*sampler,depth,sampled);
                 for(std::uint32_t k=0;k<depth;++k) draft->record_token(k,sampled[k].token);
             }
-            auto tokens=draft->read(depth);
+            auto tokens=draft->read(cs.k);
+            tokens.resize(depth);
             for(std::uint32_t k=0;k<depth;++k) ple_window_warm::draft(k,tokens[k]); // rows not warmed per step
             probabilities.resize(depth);runner_ups.resize(depth);
             for(std::uint32_t k=0;k<depth;++k) {probabilities[k]=draft->probability(k);runner_ups[k]=draft->runner_up_probability(k);}
@@ -652,7 +723,7 @@ struct HipMtpRuntime::Impl {
                     static_cast<unsigned long long>(next_source),k,tokens[k],bits,bits2,second,q,probabilities[k]);
                 else std::fprintf(stderr,"draft at=%llu k=%u token=%u p=%08x p2=%08x\n",static_cast<unsigned long long>(next_source),k,tokens[k],bits,bits2);
             }
-            active=false;next_source+=depth;stats.full_forward_rows+=depth;validation.reset();
+            active=false;next_source+=cs.k;stats.full_forward_rows+=cs.k;validation.reset();
             // Row zero is the pending cycle input at base_source, as in read_greedy_token.
             checkpoint.first_cache_reusable=true;candidates=tokens;return tokens;
         } catch(...) {failure();throw;}
@@ -666,6 +737,11 @@ struct HipMtpRuntime::Impl {
         if(!on || !draft || !forms.all() || !hc_inject || owner->model().hc_count!=4U || !hip_mtp_hyper_mix_draft_rows_supported() ||
            owner->view(HipMtpBuffer::hyper_workspace).address%16U)return false;
         return hip_mtp_draft_q4(reinterpret_cast<const void*>(owner->tensors().eh_projection.runtime->address))!=nullptr;
+    }
+    // The draft HC geometry of the owner's model (an entry of the core HC geometry list once forms.all() holds).
+    HipMtpHyperGeometry hyper_geometry() const {
+        const auto& m=owner->model();
+        return {static_cast<std::uint32_t>(m.hidden_size),static_cast<std::uint32_t>(m.hc_count),static_cast<std::uint32_t>(m.hc_lowrank)};
     }
     struct PrimeSlot {std::uint64_t embedding,normalized,fused,hyper,hidden,injection,index_key,key,value,bytes;};
     PrimeSlot prime_layout() const {
@@ -721,7 +797,7 @@ struct HipMtpRuntime::Impl {
             const auto& t=owner->tensors();
             const HipMtpHyperPrimeRows mix{{at(0,l.fused),prime_slot},{at(0,l.hidden),prime_slot},
                 {at(0,l.hyper),prime_slot},{at(0,l.injection),prime_slot}};
-            enqueue_hip_mtp_hyper_mix_q8_prime_rows(mix,static_cast<std::uint32_t>(n),
+            enqueue_hip_mtp_hyper_mix_q8_prime_rows(hyper_geometry(),mix,static_cast<std::uint32_t>(n),
                 reinterpret_cast<const float*>(t.attention_hc_norm.runtime->address),
                 reinterpret_cast<const void*>(t.attention_hc_down.runtime->address),hc_inject.get(),
                 reinterpret_cast<const void*>(t.attention_hc_up.runtime->address),owner->model().rms_norm_epsilon,stream);
@@ -735,7 +811,7 @@ struct HipMtpRuntime::Impl {
             mix.workspace[t]=reinterpret_cast<float*>(at(t,l.hyper));mix.injection[t]=reinterpret_cast<float*>(at(t,l.injection));
         }
         const auto& t=owner->tensors();
-        enqueue_hip_mtp_hyper_mix_q8_rows(mix,static_cast<std::uint32_t>(n),reinterpret_cast<const float*>(t.attention_hc_norm.runtime->address),
+        enqueue_hip_mtp_hyper_mix_q8_rows(hyper_geometry(),mix,static_cast<std::uint32_t>(n),reinterpret_cast<const float*>(t.attention_hc_norm.runtime->address),
             reinterpret_cast<const void*>(t.attention_hc_down.runtime->address),hc_inject.get(),
             reinterpret_cast<const void*>(t.attention_hc_up.runtime->address),owner->model().rms_norm_epsilon,stream);
         HipMtpCacheRowsBatch cache{};
@@ -1046,11 +1122,12 @@ std::vector<std::uint32_t> HipMtpRuntime::propose_chain(const QualifiedMtpDraftP
 }
 bool HipMtpRuntime::propose_chain_begin(const QualifiedMtpDraftPlan& plan,const ActivatedMtpDraftPlan& activated,
     const SerialSessionContext& target,const DraftProposalStateContext& proposal,std::uint32_t depth,float min_probability,
-    const std::function<bool(std::span<const float>)>& keep_drafting,spec::MtpDepthPolicy policy) {
+    const std::function<bool(std::span<const float>)>& keep_drafting,
+    std::span<const std::uint32_t> lookup_prefix,spec::MtpConfidenceDepth confidence_depth,spec::MtpDepthPolicy policy) {
     auto& p=*impl_;p.qualification(plan,activated);
     validate_mtp_draft_proposal_phase(p.owner->binding(),proposal,target,DraftProposalStatePhase::proposal_active);
     require(p.checkpoint.live() && same_session(target,p.checkpoint.anchor->committed_session()),"MTP draft chain does not match its native cycle");
-    return p.chain_begin(depth,min_probability,keep_drafting,policy);
+    return p.chain_begin(depth,min_probability,keep_drafting,lookup_prefix,confidence_depth,policy);
 }
 namespace {
 bool draft_batch_env_branches() {
@@ -1079,7 +1156,7 @@ MtpDraftBatchDecline HipMtpRuntime::draft_batch_decline() const noexcept {
     if(p.sampler) return D::sampled;
     if(p.cs.device_draft) return D::device_draft;
     // A keep callback (cost-model chain cut, ordinary cycles only) is never batched.
-    if(p.cs.keep) return D::keep;
+    if(p.cs.keep || !p.cs.lookup_prefix.empty()) return D::keep;
     if(p.cs.stop) return D::stopped;
     if(p.cs.k>=p.cs.requested) return D::depth;
     if(p.batch_stream) return D::busy;
@@ -1229,12 +1306,16 @@ void HipMtpRuntime::Impl::batch_verify_poison(std::uint64_t first,std::uint64_t 
     poison(kv.address+first*kv_row,(rows+guard)*kv_row);poison(ix.address+first*ix_row,(rows+guard)*ix_row);
     copy(owner->view(HipMtpBuffer::wide_current),checkpoint.anchor->view());
     draft->begin_chain();
+    if(cs.device_cut) draft->arm_cut(cs.cut,stream); // begin_chain disarms; the chain (or its replay) keeps its cut
     hip_check_message(hipStreamSynchronize(stream),"MTP draft batch verify poison");
 }
 void HipMtpRuntime::draft_batch_verify_cap(std::uint32_t requested) {
     auto& p=*impl_;
     require(draft_batch_open() && p.cs.k==0U && requested,"MTP draft batch depth cap needs a freshly begun chain");
     if(requested<p.cs.requested) p.cs.requested=p.cs.depth=requested;
+    if(p.cs.device_cut && p.cs.cut.requested!=p.cs.requested) {
+        p.cs.cut.requested=p.cs.requested;p.draft->arm_cut(p.cs.cut,p.owner->stream());
+    }
 }
 void HipMtpRuntime::draft_batch_verify_reference(std::span<HipMtpRuntime* const> members) {
     auto& coverage=verify_coverage();
@@ -1262,6 +1343,7 @@ void HipMtpRuntime::draft_batch_verify_reference(std::span<HipMtpRuntime* const>
             try {while(p.chain_launch_step() && p.chain_after_step()) {}} catch(...) {p.stage_hook=nullptr;throw;}
             p.stage_hook=nullptr;
             hip_check_message(hipStreamSynchronize(stream),"MTP draft batch verify reference");
+            if(p.cs.device_cut) if(const auto cut=p.draft->cut()) p.cs.depth=cut-1U;
             ref.depth=p.cs.depth;ref.steps=p.cs.k;
             ref.tokens=p.draft->read(ref.steps);
             for(std::uint32_t k=0;k<ref.steps;++k) {
@@ -1285,6 +1367,7 @@ void HipMtpRuntime::draft_batch_verify_reference(std::span<HipMtpRuntime* const>
             ref.kv=read_device(kv.address+ref.first*kv_row,ref.steps*kv_row);
             ref.index=read_device(ix.address+ref.first*ix_row,ref.steps*ix_row);
             p.cs=saved;
+            // The poison resets the reply and re-arms the saved cut: the batch starts from a fresh one.
             p.batch_verify_poison(ref.first,rows,ref.guard_rows);
             p.verify_previous_first=ref.first;p.verify_previous_steps=ref.steps;
             p.batch_reference=std::move(ref);
@@ -1331,7 +1414,9 @@ std::uint32_t HipMtpRuntime::draft_batch_verify_check(std::span<HipMtpRuntime* c
             const auto capacity=p.owner->context_capacity();
             const auto kv=p.owner->view(HipMtpBuffer::kv);const auto ix=p.owner->view(HipMtpBuffer::raw_index);
             const auto kv_row=kv.bytes/capacity,ix_row=ix.bytes/capacity;
-            if(p.cs.depth!=ref.depth || p.cs.k!=ref.steps) what+=" depth/steps";
+            // A device cut is folded into cs.depth only by chain_finish, which runs after this check.
+            const auto cut=p.cs.device_cut?p.draft->cut():0U;
+            if((cut?cut-1U:p.cs.depth)!=ref.depth || p.cs.k!=ref.steps) what+=" depth/steps";
             else {
                 if(p.draft->read(ref.steps)!=ref.tokens) what+=" tokens";
                 for(std::uint32_t k=0;k<ref.steps;++k) {
@@ -1381,9 +1466,10 @@ void HipMtpRuntime::draft_batch_launch(std::span<HipMtpRuntime* const> rows,void
             auto& p=*rows[r]->impl_;
             require(p.active && p.batch_stream==static_cast<hipStream_t>(stream) && p.draft && p.forms.all() && !p.sampler &&
                 !p.cs.device_draft && !p.cs.stop && p.cs.k<p.cs.requested && p.cs.k==k,"MTP draft batch row is not an entered open chain at this step");
-            contexts.push_back(p.context(p.next_source+k));
+            contexts.push_back(p.context(p.next_source+k));contexts.back().halt=p.step_halt();
+            fusion.push_back(p.fusion());fusion.back().halt=contexts.back().halt;
+            moe.push_back(p.fast_moe());moe.back().halt=contexts.back().halt;
             if(!k) contexts.back().continuation=p.device_seed.continuation();
-            fusion.push_back(p.fusion());moe.push_back(p.fast_moe());
             if(k) tokens[r]=p.draft->device_token(k-1U);
             else if(p.device_seed.input) tokens[r]=p.device_seed.input.get();
             else values[r]=p.checkpoint.pending;

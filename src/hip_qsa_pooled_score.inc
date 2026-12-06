@@ -78,6 +78,7 @@ __device__ __forceinline__ void block_score_pooled_rows_body(const Views& views,
 template <unsigned Rows, unsigned RowsPerWave, class Key = float>
 __global__ __launch_bounds__(256) void block_score_pooled_rows_kernel(QsaRowsScoreViews<Rows> views, const Key* pooled_keys,
     std::uint32_t scored_blocks, std::uint32_t head_dim) {
+    if (mtp_stage_halted(views.halt)) return; // draft-step stage gate (nullptr = ungated)
     block_score_pooled_rows_body<Rows, RowsPerWave, Key, false>(views, pooled_keys, scored_blocks, head_dim, nullptr);
 }
 template <class Key = float>

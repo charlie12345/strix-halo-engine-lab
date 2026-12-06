@@ -83,6 +83,38 @@ greedy selection. They are described in [sampled-decoding.md](../decode/sampled-
 
 ### Context n-gram extension of the draft chain
 
+The HIP CLI and HTTP server also accept `--mtp-ngram-draft=first` with
+greedy MTP prefix windows. The request's prompt and committed output are
+searched before drafting. A full match supplies all candidates. For a short
+match, the MTP chain consumes the copied tokens and predicts the remaining
+candidates. A miss leaves the usual MTP chain available. The target verifies
+the entire proposed prefix, including the copied tokens.
+
+`--mtp-confidence-cut=0.9` is an independent opt-in for `--profile fast`
+and `--profile turbo`. It bounds the proposal to seven candidates and stops
+the head at the first top-token probability below the threshold, discarding
+that candidate. The threshold is inclusive and accepts values in `[0, 1]`.
+It can be combined with lookup-first and applies only to MTP head candidates.
+Omitting the flag keeps the incumbent depth policy. Sampled and constrained
+requests use their existing proposal paths.
+On a greedy head without a cost-model keep callback the cut is decided on the
+device: the draft head's argmax applies the same rule (and the minimum
+probability after it) to the probability it stores, sets a device word, and
+every kernel of the later steps (embedding, input fusion, hyper mix,
+indexer, sparse attention, injection, route, MoE, state publish, head and
+argmax) exits at entry on that word. By default the host launches the whole
+chain without waiting and reads the final depth once when the chain
+completes. `STRIX_MTP_DEVICE_CUT_AHEAD=N` (1 to 16) keeps a bounded
+lookahead instead: with steps up to `k` launched the host waits for step
+`k - N` (or any cut) before launching `k + 1`. `STRIX_MTP_DEVICE_CUT=0`
+restores the host wait per step. Proposed tokens and depths are the same on
+every setting.
+
+`STRIX_PLE_IO_STATS=1` counts the paged PLE readers' row copies (latency
+histogram, peak concurrent copies, reader cap) and the callers' waits, and
+prints one `ple-paged-io/v1` line on stderr at exit. Use it to pick
+`--ple-max-inflight-ios` from cold and warm runs at the served concurrency.
+
 `--mtp-ngram-draft[=on|off|auto]` lets the context continue a draft chain that stopped early. The default is
 `auto` (D-055): it runs wherever it is admissible (`--mtp-draft-chain`, prefix target windows, greedy
 selection, one request, the D-022 controller; in the HTTP server per request) and stays off elsewhere (sampling,
@@ -278,3 +310,18 @@ is never written. Dump or cache write failure
 restarts a fresh serial YaRN session with a notice. Calibration is draft-side
 self-generated evidence, not an independent target reference; it changes no target
 arithmetic or output tokens. Native commands retain their existing routes.
+
+### History proposals with sampling
+
+On native prefix-window MTP, set `STRIX_MTP_SAMPLED_ACCEPT=rejection` and
+select a lookup source with `--mtp-ngram-draft=on|ctx|copy|first`. HTTP
+requests can also select the configured source with `ngram_draft: true`.
+Strict tool frames use `tool_draft: true` over HTTP or
+`STRIX_BATCH_TOOL_DRAFT=1` for CLI and HTTP. The model's tokenizer must name
+both frame markers.
+
+The runtime selects a history proposal before drawing from the MTP head.
+Each deterministic candidate has proposal mass one. The verifier applies
+the same acceptance and residual draw as it uses for predictor proposals.
+If there is no history match the predictor drafts normally. Automatic
+sampling continues to use the incumbent source policy.

@@ -90,6 +90,7 @@
 #include "strix/wave_router_contract.hpp"
 #include "strix/model_tensor_index.hpp"
 #include "strix/ple_lookup.hpp"
+#include "strix/ple_paged.hpp"
 #include "strix/ple_serve_policy.hpp"
 #if defined(__linux__)
 #include <sys/mman.h>
@@ -184,6 +185,11 @@ namespace {
 // Another process can evict them, turning those reads into random disk I/O while the GPU waits
 // (and every fault pulls a whole readahead window for a ~100-byte row). Mark them random-access
 // and populate them once, after the model registration. STRIX_PLE_WARM=0 skips it.
+bool warm_file_backed_tensor(const strix::ManifestTensor& tensor, bool paged_ple) {
+    return tensor.residency == strix::ResidencyPolicy::file_backed_candidate && tensor.byte_size &&
+        !(paged_ple && tensor.role == strix::TensorRole::ngram_table);
+}
+
 std::uint64_t warm_file_backed_tensors(const strix::MappedModelFile& mapped, const strix::ModelManifest& manifest,
     bool before_listening = false) {
 #if defined(__linux__)
@@ -191,6 +197,7 @@ std::uint64_t warm_file_backed_tensors(const strix::MappedModelFile& mapped, con
     if (v && v[0] == '0') return 0;
     const auto page = static_cast<std::uintptr_t>(sysconf(_SC_PAGESIZE));
     const auto t0 = std::chrono::steady_clock::now();
+    const bool paged_ple = strix::ple_paged_enabled();
     std::uint64_t bytes = 0, reserved = 0;
     // Cold page cache (another model's turn evicted the table): one random-access populate reads 4 KiB per fault,
     // 0.2 GB/s for the 28.8 GB table. First read the table from several threads with normal readahead; the
@@ -200,14 +207,16 @@ std::uint64_t warm_file_backed_tensors(const strix::MappedModelFile& mapped, con
     if (!before_listening && !strix::hip_model_copy_all_mode() && !(parallel_env && parallel_env[0] == '0')) {
         std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
         for (const auto& tensor : manifest.tensors)
-            if (tensor.residency == strix::ResidencyPolicy::file_backed_candidate && tensor.byte_size)
+            if (warm_file_backed_tensor(tensor, paged_ple))
                 ranges.emplace_back(tensor.absolute_offset, tensor.byte_size);
-        const auto populated = mapped.prefault_parallel(ranges);
-        std::fprintf(stderr, "file-backed tensors: parallel prefault of %zu 64 MiB chunks in %.1f s\n", populated,
+        if (!ranges.empty() || !paged_ple) {
+            const auto populated = mapped.prefault_parallel(ranges);
+            std::fprintf(stderr, "file-backed tensors: parallel prefault of %zu 64 MiB chunks in %.1f s\n", populated,
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        }
     }
     for (const auto& tensor : manifest.tensors) {
-        if (tensor.residency != strix::ResidencyPolicy::file_backed_candidate || !tensor.byte_size) continue;
+        if (!warm_file_backed_tensor(tensor, paged_ple)) continue;
         if (tensor.absolute_offset > mapped.bytes() || tensor.byte_size > mapped.bytes() - tensor.absolute_offset) continue;
         const auto begin = (mapped.base_address() + tensor.absolute_offset) & ~(page - 1U);
         const auto end = mapped.base_address() + tensor.absolute_offset + tensor.byte_size;
@@ -247,11 +256,12 @@ std::uint64_t warm_file_backed_tensors(const strix::MappedModelFile& mapped, con
 // Bytes of the file-backed tensors not resident in the page cache now (mincore); nullopt when unknown.
 std::optional<std::uint64_t> file_backed_missing_bytes(const strix::MappedModelFile& mapped, const strix::ModelManifest& manifest) {
 #if defined(__linux__)
+    const bool paged_ple = strix::ple_paged_enabled();
     const auto page = static_cast<std::uintptr_t>(sysconf(_SC_PAGESIZE));
     std::uint64_t missing = 0;
     std::vector<unsigned char> resident;
     for (const auto& tensor : manifest.tensors) {
-        if (tensor.residency != strix::ResidencyPolicy::file_backed_candidate || !tensor.byte_size) continue;
+        if (!warm_file_backed_tensor(tensor, paged_ple)) continue;
         if (tensor.absolute_offset > mapped.bytes() || tensor.byte_size > mapped.bytes() - tensor.absolute_offset) continue;
         const auto begin = (mapped.base_address() + tensor.absolute_offset) & ~(page - 1U);
         const auto end = mapped.base_address() + tensor.absolute_offset + tensor.byte_size;
@@ -271,13 +281,14 @@ std::optional<std::uint64_t> file_backed_missing_bytes(const strix::MappedModelF
 std::uint64_t rewarm_file_backed_capped(const strix::MappedModelFile& mapped, const strix::ModelManifest& manifest,
     std::uint64_t budget) {
 #if defined(__linux__)
+    const bool paged_ple = strix::ple_paged_enabled();
     const auto page = static_cast<std::uint64_t>(sysconf(_SC_PAGESIZE));
     constexpr std::uint64_t chunk = std::uint64_t{64} << 20;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> selected, tables;
     std::vector<unsigned char> resident;
     std::uint64_t taken = 0;
     for (const auto& tensor : manifest.tensors) {
-        if (tensor.residency != strix::ResidencyPolicy::file_backed_candidate || !tensor.byte_size) continue;
+        if (!warm_file_backed_tensor(tensor, paged_ple)) continue;
         if (tensor.absolute_offset > mapped.bytes() || tensor.byte_size > mapped.bytes() - tensor.absolute_offset) continue;
         const auto first = tensor.absolute_offset / page * page, last = tensor.absolute_offset + tensor.byte_size;
         tables.emplace_back(first, last - first);
@@ -757,13 +768,13 @@ public:
         strix::ModelContract model, strix::CompiledSerialExecution compiled,
         strix::ModelManifest manifest, std::shared_ptr<const strix::WaveRouterManifestAdmission> admitted_manifest,
         strix::ExecutionTensorAccessPlan access, strix::SerialSessionStateLayout layout, strix::PlannedPleLookupPolicy ple_policy,
-        bool planned, std::uint64_t epoch, std::uint64_t request_id,
+        bool planned, bool paged, unsigned paged_inflight, std::uint64_t epoch, std::uint64_t request_id,
         bool telemetry, bool trace)
         : mapped_(std::move(mapped)), weights_(std::move(weights)), guard_(std::move(guard)),
           compiled_(std::move(compiled)), manifest_(std::move(manifest)), admitted_manifest_(std::move(admitted_manifest)),
           access_(std::move(access)),
           layout_(std::move(layout)), generations_(epoch), mapped_io_(*mapped_),
-          ple_policy_(ple_policy),
+          mapped_lookup_(paged,paged_inflight), ple_policy_(ple_policy),
           planned_lookup_(mapped_io_, {ple_policy.max_rows_per_io, ple_policy.max_inflight_ios, ple_policy.cpu_helper_threads}),
           hash_(strix::build_ple_hash_contract(model)),
           planned_(planned), epoch_(epoch), request_id_(request_id), telemetry_(telemetry) {
@@ -1162,6 +1173,8 @@ static strix::decode_cli::CacheFamilyIdentity resolved_cache_family(
         cache_family.build_family=std::string(__VERSION__)+":"+std::to_string(runtime)+":"+std::to_string(driver);
     cache_family.kv_precision=std::to_string(static_cast<unsigned>(options.attention_kv_storage));
     cache_family.recurrent_precision=std::to_string(static_cast<unsigned>(options.gdn_recurrent_storage));
+    if(model.recurrent_state!=strix::RecurrentStateType::f32)
+        cache_family.recurrent_precision += std::string(":") + strix::recurrent_state_contract(model.recurrent_state);
     const auto profiles=numerical_profile_pair(options);
     cache_family.prefill_profile=numerical_profile_name(profiles.prefill);
     cache_family.decode_profile=numerical_profile_name(profiles.decode);
@@ -2040,6 +2053,7 @@ static int run_decode_entry(
         : std::string{};
     std::string optimization_profile_receipt =
         "  \"profile\":" + options.product_profile.json() + ",\n" +
+        "  \"gdn_recurrent_state\": \"" + std::string(strix::recurrent_state_type_name(model.recurrent_state)) + "\",\n" +
         "  \"kv\":" + options.kv.json() + ",\n" +  // KV precision of every run (strix/session/kv_precision.hpp)
         strix::decode_cli::prefill_identity_fields(effective.prefill_option_mask) + ",\n" +
         "  \"optimization_profile_requested\": \"" + optimization_profile.requested + "\",\n" +
@@ -3000,9 +3014,26 @@ static int run_decode_entry(
     };
     // Auto tries the same admission as =1, falling back silently to the warm path if setup cannot establish it.
     // Admitted runs retain =1's data path, credit, diagnostics and receipt (src/ple_reclaim.cpp).
-    const auto ple_reclaim_mode = strix::decode_cli::ple_reclaim_mode(options, residency_policy, graph_mode);
+    std::uint64_t paged_ple_interior_bytes = 0;
+    if (options.ple_paged) {
+        const auto& table = strix::paged_ple_table(manifest);
+        const auto index = static_cast<std::uint32_t>(&table - manifest.tensors.data());
+        const auto* binding = strix::find_runtime_tensor_binding(model_residency.binding(), index);
+        if (!binding) throw std::invalid_argument("STRIX_PLE_PAGED requires a bound n-gram table");
+        auto registered = model_residency.registered_file_backings();
+        if (dense_q6p_pack) {
+            const auto other = dense_q6p_pack->residency->registered_file_backings();
+            registered.insert(registered.end(), other.begin(), other.end());
+        }
+        paged_ple_interior_bytes = strix::prepare_paged_ple_table(mapped, table, *binding, registered);
+        std::cerr << "ple-paged: file-cache rows, " << paged_ple_interior_bytes << " table bytes advised away\n";
+        optimization_profile_receipt += "  \"ple_paged_table_interior_bytes\":" +
+            std::to_string(paged_ple_interior_bytes) + ",\n";
+    }
+    const auto ple_reclaim_mode = options.ple_paged ? strix::ple_reclaim::Mode::off :
+        strix::decode_cli::ple_reclaim_mode(options, residency_policy, graph_mode);
     const bool ple_reclaim_requested = ple_reclaim_mode != strix::ple_reclaim::Mode::off;
-    if (!ple_reclaim_requested && strix::ple_reclaim::requested() != strix::ple_reclaim::Mode::off) {
+    if (!options.ple_paged && !ple_reclaim_requested && strix::ple_reclaim::requested() != strix::ple_reclaim::Mode::off) {
         const char* rolling = std::getenv("STRIX_PLE_ROLLING"), *exact = std::getenv("STRIX_CTX_EXACT_MEMORY");
         if ((!rolling || rolling[0] != '0') && (!exact || exact[0] != '0')) {
             const auto witness = strix::decode_cli::ple_reclaim_inactive_witness(options, residency_policy, graph_mode);
@@ -3371,7 +3402,7 @@ static int run_decode_entry(
             auto owner = std::make_shared<ServingSessionOwner>(mapped_owner, model_owner, original_work_device,
                 model, compiled, manifest, wave_router_admission, tensor_access, state_layout,
                 requested_ple_policy,
-                options.planned_ple_io, epoch, static_cast<std::uint64_t>(i) + 1U,
+                options.planned_ple_io, options.ple_paged, options.ple_paged_inflight_ios, epoch, static_cast<std::uint64_t>(i) + 1U,
                 options.host_dispatch_telemetry, options.execution_telemetry_trace);
             strix::SerialGreedyRequest serve_request{prefixes[i], model.vocab_size, options.context_tokens,
                 options.generate_tokens, generation_eos};
@@ -3538,10 +3569,10 @@ static int run_decode_entry(
         memory.state());
 
     strix::FileMappedPleLookupBackend
-        mapped_ple_lookup;
+        mapped_ple_lookup(options.ple_paged,options.ple_paged_inflight_ios);
     // Only the explicit MTP request needs an independently retained PLE parent.
     auto mtp_mapped_ple_owner = options.mtp.enabled
-        ? std::make_shared<strix::FileMappedPleLookupBackend>() : std::shared_ptr<strix::FileMappedPleLookupBackend>{};
+        ? std::make_shared<strix::FileMappedPleLookupBackend>(options.ple_paged,options.ple_paged_inflight_ios) : std::shared_ptr<strix::FileMappedPleLookupBackend>{};
     auto ple_turn = ple_reclaimer && options.mtp.enabled ? ple_reclaimer->begin_turn() : nullptr;
     if (mtp_mapped_ple_owner) mtp_mapped_ple_owner->bind_residency(ple_turn);
     MappedModelIoSource
@@ -4159,12 +4190,13 @@ static int run_decode_entry(
                 effective.options.session_ram_bytes=options.session_ram_bytes;
                 setup_growth=known_prefill_runtime_payload;
             } else {
+                const auto mapping_credit = ple_reclaimer ? ple_reclaimer->credit_bytes() : paged_ple_interior_bytes;
                 if (options.http_serve && !deployment.plan) {
                     // Refit against the actual retained ledger before enforcing
                     // its unchanged limits. A default cap is never a hard owner.
                     const auto actual = strix::decode_cli::plan_known_prefill_reservation(
                         prefill_live, growth, known_prefill_runtime_payload, {},
-                        ple_reclaimer ? ple_reclaimer->credit_bytes() : 0U, rolling_metadata, mtp_growth);
+                        mapping_credit, rolling_metadata, mtp_growth);
                     strix::decode_cli::fit_http_session_ram(options,actual.setup_peak_reserved_bytes,
                         options.known_prefill_uma_budget);
                     effective.options.session_ram_bytes=options.session_ram_bytes;
@@ -4172,7 +4204,7 @@ static int run_decode_entry(
                 known_prefill_reservation = strix::decode_cli::plan_known_prefill_reservation(
                     prefill_live, growth, known_prefill_runtime_payload,
                     {options.known_prefill_uma_budget, options.known_prefill_uma_budget},
-                    ple_reclaimer ? ple_reclaimer->credit_bytes() : 0U, rolling_metadata, mtp_growth);
+                    mapping_credit, rolling_metadata, mtp_growth);
                 growth=add(growth,add(rolling_metadata,mtp_growth.retained));
                 setup_growth=add(known_prefill_runtime_payload,mtp_growth.temporary);
             }
@@ -4715,7 +4747,7 @@ static int run_decode_entry(
             std::shared_ptr<strix::PleLookupBackend> request_ple = options.planned_ple_io
                 ? std::static_pointer_cast<strix::PleLookupBackend>(std::make_shared<strix::PlannedPleLookupBackend>(
                     *retained_ple_source, planned_ple_policy, retained_ple_source))
-                : std::static_pointer_cast<strix::PleLookupBackend>(std::make_shared<strix::FileMappedPleLookupBackend>());
+                : std::static_pointer_cast<strix::PleLookupBackend>(std::make_shared<strix::FileMappedPleLookupBackend>(options.ple_paged,options.ple_paged_inflight_ios));
             auto request_catalog = std::make_shared<strix::HipLauncherCatalog>(model, catalog_config);
             stack->parents = std::make_shared<strix::decode_cli::MtpDecodeTargetParents>(
                 request_experiment, request_catalog, std::move(request_ple), ple_hash_contract);
@@ -4872,7 +4904,7 @@ static int run_decode_entry(
             const auto unlocked_registered = model_residency.registered_bytes() - model_residency.registered_locked_bytes();
             const auto reserve_env = std::getenv("STRIX_PLE_SERVE_RESERVE");
             // Opt-in: reserving the table can cost T8192 and slots on a full node.
-            const bool reserve_ple = !strix::hip_model_copy_all_mode() && reserve_env && reserve_env[0] == '1';
+            const bool reserve_ple = !options.ple_paged && !strix::hip_model_copy_all_mode() && reserve_env && reserve_env[0] == '1';
             std::uint64_t reserved_table_bytes = 0;
             if (reserve_ple && warmed_file_backed_bytes) {
                 strix::HipModelResidencyPolicy policy;

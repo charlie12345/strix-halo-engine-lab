@@ -47,6 +47,7 @@ public:
     // Draft chains stop after the first draft below this max softmax probability
     // (0 = full depth); the verifier receives every draft probability.
     void set_draft_min_probability(float);
+    void set_draft_confidence_depth(spec::MtpConfidenceDepth);
     // At most this many predictor drafts per cycle (0 = no cap; default STRIX_MTP_DRAFT_DEPTH_MAX): drafts only.
     void set_depth_grouping(bool enabled) noexcept;
     [[nodiscard]] bool depth_grouping() const noexcept;
@@ -61,7 +62,8 @@ public:
     // same prerequisites; it may also replace the chain with a gated context span before any predictor forward.
     // observe_only (after enable_ngram_draft): ordinary cycles keep the extension above unchanged; the context
     // drafter only learns from host shadows of each cycle and supplies propose_wide.
-    void enable_context_draft(std::span<const std::uint32_t> prompt,MtpContextDraftConfig config={},bool observe_only=false);
+    void enable_context_draft(std::span<const std::uint32_t> prompt,MtpContextDraftConfig config={},bool observe_only=false,
+        bool lookup_first=false);
     [[nodiscard]] const MtpContextDraftStats* context_stats() const noexcept;
     // Opt-in strict tool-call frame proposals (strix/mtp_frame_draft.hpp): inside a tool call, the common
     // continuation of the request's earlier frames extends the confident chain like the n-gram extension (and
@@ -121,6 +123,7 @@ public:
     // Candidates from this index on came from a context source (the n-gram extension or the context drafter),
     // SIZE_MAX when none did: their probabilities are learned acceptances, not predictor probabilities.
     [[nodiscard]] std::size_t drafted_external_first() const noexcept;
+    [[nodiscard]] std::size_t drafted_external_count() const noexcept;
     // Cohort cycles (opt-in, after draft_end): the context source of the request (enable_ngram_draft or
     // enable_context_draft) continues the confident predictor prefix up to `rows`-1 candidates, keeping only the
     // leading context rows whose learned acceptance is at least `gate` (the chain gate). Returns the context rows

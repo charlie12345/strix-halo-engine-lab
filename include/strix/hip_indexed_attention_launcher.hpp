@@ -129,6 +129,9 @@ struct HipIndexedAttentionLauncherConfig {
     // fast-prefill-f16wmma-v1, qsa component: prefill groups run the fused union attention (hip_qsa_fast_prefill.inc).
     bool qsa_fast_prefill = false;
     bool qsa_prefill_eight_heads = false;
+    [[nodiscard]] bool fast_prefill_attention() const noexcept {
+        return qsa_fast_prefill || qsa_prefill_eight_heads;
+    }
     std::shared_ptr<HipQsaWindowPool> window_pool;
     std::shared_ptr<HipQsaCommittedPool> committed_pool;
     // Eager serial decode of an append-only session (the plain CLI route; set through HipLauncherCatalogConfig::

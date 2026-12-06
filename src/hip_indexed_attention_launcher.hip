@@ -6477,7 +6477,7 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
 
     QsaRowsScoreViews<Rows> scores{};
     QsaRowsSelectViews<Rows> select{};
-    select.preserve_scores = Rows > 8U && config.qsa_fast_prefill && qsa_union_cap_active();
+    select.preserve_scores = Rows > 8U && config.fast_prefill_attention() && qsa_union_cap_active();
     std::uint32_t scored_blocks = 0;
     const auto& s0 = prepared.selection[0];
     for (unsigned r = 0; r < Rows; ++r) {
@@ -6494,7 +6494,7 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
     bool band_scored = staged && qsa_flash::index_band();
     // Deferred (batched) selection only where nothing reads this group's selections before the call's flush: 64-row
     // groups of the fast prefill profile with BF16 KV, whose union / attend go to the call's attend batch.
-    const bool qpf2k_defer = Rows == 64U && !cohort_slot && qpf2k_select_batch().active && config.qsa_fast_prefill &&
+    const bool qpf2k_defer = Rows == 64U && !cohort_slot && qpf2k_select_batch().active && config.fast_prefill_attention() &&
         model.attention_kv_storage == AttentionKvStorage::bf16;
     // Prefill groups (Rows > 8) and, with STRIX_QSA_WINDOW_POOLED=1, verify windows of 2/4/8 rows
     // (indexed_attention_known_window_rows_launch passes a pool then).
@@ -6839,7 +6839,7 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
         // Fast prefill profile, qsa component: the fused union attention replaces score, softmax and value/gate.
         bool fast = false;
         // STRIX_QSA_FAST_INT8=1 (opt-in): kv-int8-tok-v1 prefill groups also run the fast kernels (int8 loaders).
-        if constexpr (Rows > 8U) if ((!Int8 || qsa_fast_int8_enabled()) && config.qsa_fast_prefill)
+        if constexpr (Rows > 8U) if ((!Int8 || qsa_fast_int8_enabled()) && config.fast_prefill_attention())
             fast = launch_qsa_fast_prefill<Rows, Int8>(prepared, a, maximum_selected, stream,
                 config.qsa_prefill_eight_heads);
         bool grouped = false, grouped_score = false;
@@ -7606,7 +7606,7 @@ void enqueue_qsa_prefill_rows(const std::vector<QsaKnownRows<8U>>& tiles, const 
         return;
     }
     // STRIX_QSA_ATTEND_BATCH=1: every group's union/attend of part 2 in one launch pair (see QsaFastBatch).
-    const bool union_stats = config.qsa_fast_prefill && qsa_union_stats_enabled();
+    const bool union_stats = config.fast_prefill_attention() && qsa_union_stats_enabled();
     if (union_stats) qsa_union_stats_begin(hip_execution_stream());
     QsaPendingGuard union_stats_guard([] {}, [] { qsa_union_diagnostic().active = false; });
     const auto part2 = [&] {
@@ -7698,7 +7698,7 @@ void enqueue_qsa_prefill_rows(const std::vector<QsaKnownRows<8U>>& tiles, const 
             projections(1U);
             for (const auto& tile : tiles) enqueue_qsa_known_rows<8U>(tile, config, 2U);
             const auto serial = qsa_prefill_attention_outputs(tiles);
-            if (config.qsa_fast_prefill) {
+            if (config.fast_prefill_attention()) {
                 // The fast (qsa) attention differs from the exact one by design: report its error against
                 // the serial tiles (BF16 values) instead of requiring equality.
                 const auto count = serial.size() / sizeof(float);

@@ -1425,8 +1425,7 @@ struct HipKnownPrefixWindow::Impl {
         qsa_config.dense_g64_prefill=(config.fast_prefill_components & kFastPrefillDense8) != 0U;
         qsa_config.qsa_prefill_eight_heads=(config.fast_prefill_components & kFastPrefillQsaEightHeads) != 0U &&
             model.attention_kv_storage == AttentionKvStorage::bf16;
-        qsa_config.qsa_fast_prefill=(config.fast_prefill_components & kFastPrefillQsa) != 0U ||
-            qsa_config.qsa_prefill_eight_heads;
+        qsa_config.qsa_fast_prefill=(config.fast_prefill_components & kFastPrefillQsa) != 0U;
         if(!prefill) {
             qsa_config.committed_pool=resources.qsa_committed_pool;
             const char* pool=std::getenv("STRIX_QKERN_QSA_PERSISTENT");

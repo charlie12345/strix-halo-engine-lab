@@ -1,5 +1,6 @@
 #pragma once
 
+#include "minimax/engine/mm_defaults.hpp"
 #include "minimax/pfx/pf_exchange.hpp"
 #include "minimax/xfer/minimax_traits.hpp"
 #include "strix/env_flags.hpp"
@@ -18,6 +19,10 @@ inline Startup open(dist::Transport& transport, std::uint32_t rank, unsigned row
                     bool load_by_default, bool enable_by_default) {
     const char* requested = envcfg::text("STRIX_MM_PFX");
     const std::string_view mode = requested ? requested : "";
+    if (envcfg::text(xport::kExchangeFormatEnv) != nullptr) {
+        const auto format = defaults::prefill_policy(envcfg::text).exchange_fmt;
+        if (xport::exchange_block_bits(format) != 0) load_by_default = enable_by_default = true;
+    }
     if (requested ? mode == "off" : !load_by_default) return {};
     Options options;
     options.rank = rank;

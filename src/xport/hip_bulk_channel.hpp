@@ -59,8 +59,8 @@ public:
     void send(std::size_t bytes, const Tag& tag);
     // Rounds `elems` (multiple of 8) FP32 values of device memory `local` to the selected 16-bit format into
     // the next TX slot (one kernel; its last block publishes) and sends elems * 2 bytes. Never blocks the CPU.
-    void send_pack_half(const float* local, std::size_t elems, const Tag& tag, ExchangeFormat format);
-    // Finite FP32 inputs of send_pack_half that rounded to an infinity since construction (nonzero: fail closed).
+    void send_packed(const float* local, std::size_t elems, const Tag& tag, ExchangeFormat format);
+    // Pack errors since construction (16-bit finite overflow or nonfinite block-format input).
     [[nodiscard]] std::uint64_t pack_overflows() const;
     // The stream waits for the oldest exchange not yet received; returns {local TX slot, peer RX slot} (device).
     struct View {

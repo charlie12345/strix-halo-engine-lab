@@ -287,6 +287,10 @@ PrefixStateCache::RetentionLease::~RetentionLease() {
     ledger->exempt -= exempt;
     reap_immutable_locked(*ledger);
 }
+const void* PrefixCacheCheckpoint::owned_payload() const noexcept {
+    if (!opaque_payload || !snapshot || snapshot->state.ranks.size() != 1) return nullptr;
+    return snapshot->state.ranks.front().owner.get();
+}
 std::uint64_t PrefixStateCache::new_scope() {
     std::lock_guard lock(mutex_);
     if (next_scope_ == UINT64_MAX) throw std::overflow_error("cache scope exhausted");
@@ -360,7 +364,8 @@ bool PrefixStateCache::retention_room(const PrefixEntryPolicy& p, std::uint64_t 
     std::lock_guard lock(mutex_);
     return retention_room_locked(p, n, replacement, keep);
 }
-bool PrefixStateCache::reclaim_one_locked(std::optional<std::uint64_t> scope, std::string_view protected_name) {
+bool PrefixStateCache::reclaim_one_locked(std::optional<std::uint64_t> scope, std::string_view protected_name,
+    std::vector<std::string>* victims) {
     for (const auto& d : lru_) {
         auto i = entries_.find(d);
         const auto& c = *i->second.checkpoint;
@@ -371,6 +376,7 @@ bool PrefixStateCache::reclaim_one_locked(std::optional<std::uint64_t> scope, st
         // Generic lookups may be evicted: their lease stays charged in the ledger.
         if (!c.retention.scope && payload_pool_ && i->second.checkpoint.use_count() != 1) continue;
         const auto owner = c.retention.scope;
+        if (victims) victims->push_back(c.name);
         erase_locked(d, true);
         ++stats_.evicted; ++stats_.evictions_space;
         if (owner) ++scope_evictions_.at(owner);
@@ -411,7 +417,9 @@ bool PrefixStateCache::reclaim(std::uint64_t scope, const std::function<bool(std
         if (!reclaim_one_locked(scope, protected_name.value_or(""))) return false;
     }
 }
-bool PrefixStateCache::retain(std::shared_ptr<PrefixCacheCheckpoint> value, bool replace, Reservation* credit) {
+bool PrefixStateCache::retain(std::shared_ptr<PrefixCacheCheckpoint> value, bool replace, Reservation* credit,
+    std::vector<std::string>* victims) {
+    if (victims) victims->clear();
     if (!value || value->chain_retention) return false;
     value = std::make_shared<PrefixCacheCheckpoint>(*value);
     std::lock_guard lock(mutex_);
@@ -427,6 +435,8 @@ bool PrefixStateCache::retain(std::shared_ptr<PrefixCacheCheckpoint> value, bool
     // Freeze/allocate incoming control storage before deleting any old value.
     auto lease = std::make_shared<RetentionLease>(); lease->ledger = ledger_;
     lease->value = value;
+    if (value->opaque_payload && (!value->owned_payload() || value->encoded || value->resident ||
+        value->snapshot->state.ranks.front().bytes != value->snapshot->state.bytes)) return false;
     const auto payload = value->snapshot ? value->snapshot->state.bytes : value->encoded ? value->fixed.bytes : 0;
     if (payload > value->charge) return false;
     const auto certificate_bytes = value->resident ? sizeof(session::ResidentState) +
@@ -499,7 +509,7 @@ bool PrefixStateCache::retain(std::shared_ptr<PrefixCacheCheckpoint> value, bool
             n += e.checkpoint->charge; ++count;
         }
         if (count < p.max_entries && (value->charge > p.max_bytes ? count == 0 : n <= p.max_bytes - value->charge)) break;
-        if (!reclaim_one_locked(p.scope)) return false;
+        if (!reclaim_one_locked(p.scope, {}, victims)) return false;
     }
     // The legacy limit governs retained entries. A sole oversize prompt can
     // replace an evicted capture whose backing is still borrowed by the active

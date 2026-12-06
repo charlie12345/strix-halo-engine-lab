@@ -8353,7 +8353,7 @@ if(STRIX_ENABLE_CUDA_DS41)
         target_link_libraries(strix_ds41_cuda_tier PUBLIC strix_ds41_cuda_hot_residency strix_tierstream)
         list(APPEND strix_ds41_cuda_targets strix_ds41_cuda_tier)
         add_executable(strix-cuda-ds41-replica apps/cuda_ds41_replica.cu)
-        target_link_libraries(strix-cuda-ds41-replica PRIVATE strix_ds41_cuda_tier strix_ds41_cuda_prefill strix_ds41_cuda_dspark
+        target_link_libraries(strix-cuda-ds41-replica PRIVATE strix_session strix_ds41_cuda_tier strix_ds41_cuda_prefill strix_ds41_cuda_dspark
                               strix_ds41_rtx_profile strix_spec)
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${STRIX_TIERSTREAM_LIBRARY}")
         file(SHA256 "${STRIX_TIERSTREAM_LIBRARY}" strix_tierstream_sha256)
@@ -9205,7 +9205,7 @@ if(BUILD_TESTING AND STRIX_FAMILY_DEEPSEEK41)
     add_test(NAME strix-ds41-session-cache-tests COMMAND strix-ds41-session-cache-tests
         "${CMAKE_CURRENT_BINARY_DIR}/session-test-${CMAKE_BUILD_TYPE}")
     add_executable(strix-ds41-session-admission-tests tests/ds41_session_admission_test.cpp)
-    target_link_libraries(strix-ds41-session-admission-tests PRIVATE strix_core)
+    target_link_libraries(strix-ds41-session-admission-tests PRIVATE strix_session)
     target_include_directories(strix-ds41-session-admission-tests PRIVATE include)
     target_compile_features(strix-ds41-session-admission-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-ds41-session-admission-tests)

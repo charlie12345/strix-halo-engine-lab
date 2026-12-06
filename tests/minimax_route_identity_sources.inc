@@ -11,7 +11,7 @@
 // src/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
-{"CMakeLists.txt", 0x1a9bb843d2d0127aULL},
+{"CMakeLists.txt", 0x58b027f190bbbf9cULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0x7cf94b000cebd6dfULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -93,7 +93,7 @@
 {"include/strix/session/parallel_job.hpp", 0x5e9c6b068d0d049dULL},
 {"include/strix/session/prefill_arena.hpp", 0x767cd9b76030a9cdULL},
 {"include/strix/session/prefill_session.hpp", 0xd9400674b65acd88ULL},
-{"include/strix/session/prefix_cache.hpp", 0xb58d24d004a1db1aULL},
+{"include/strix/session/prefix_cache.hpp", 0x3f4e15687393a964ULL},
 {"include/strix/session/prompt_windows.hpp", 0x8b56d72dbee23e53ULL},
 {"include/strix/session/recurrent_round.hpp", 0x8d7eab57d536309fULL},
 {"include/strix/session/recurrent_slot_state.hpp", 0x47336e175c85d3caULL},
@@ -376,7 +376,7 @@
 {"src/session/kv.cpp", 0x2308f9f91f730d3aULL},
 {"src/session/kv_capacity.cpp", 0x0a851b5731a4d913ULL},
 {"src/session/parallel_job.cpp", 0x54ba14db5361338cULL},
-{"src/session/prefix_cache.cpp", 0xff9970da2411680cULL},
+{"src/session/prefix_cache.cpp", 0x428f0c11006dd274ULL},
 {"src/spec/block/block_drafter.cpp", 0x71ddbf868eeee4a3ULL},
 {"src/spec/dspark/device/markov_cand_kernels.hpp", 0xf20c7f91a631cbc1ULL},
 {"src/spec/dspark/device/tap_mean_device.hpp", 0x0858e4fda4d679e5ULL},

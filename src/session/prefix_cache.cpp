@@ -8,6 +8,15 @@
 
 namespace strix::session {
 namespace {
+void attach_owned(PrefixCacheCheckpoint& entry, std::shared_ptr<const void> owner, std::uint64_t bytes) {
+  auto snapshot = std::make_shared<PrefixSnapshot>();
+  snapshot->state.bytes = bytes;
+  snapshot->state.ranks.push_back({std::move(owner), bytes});
+  entry.charge = bytes;
+  entry.opaque_payload = true;
+  entry.snapshot = std::move(snapshot);
+}
+
 bool safe_checkpoint(const PrefixSnapshot& snapshot) {
   const auto& state = snapshot.state;
   if (!snapshot.identity.known() || state.pending || state.ranks.size() != snapshot.identity.ranks ||
@@ -267,6 +276,12 @@ std::shared_ptr<const PrefixCacheCheckpoint> NamedStateCache::lease(const std::s
 const NamedStateCache::Bytes* NamedStateCache::find(const std::string& id) const noexcept {
   const auto c = lease(id); return c ? c->encoded.get() : nullptr;
 }
+std::vector<std::string> NamedStateCache::names() const {
+  std::vector<std::string> result;
+  for (const auto& entry : owner_->inspect(policy_.scope)) result.push_back(entry->name);
+  std::sort(result.begin(), result.end());
+  return result;
+}
 void NamedStateCache::touch(const std::string& id) {
   (void)owner_->query(policy_.scope, [&](const auto& c) -> std::uint64_t { return c.name == id ? 1 : 0; });
 }
@@ -276,6 +291,17 @@ bool NamedStateCache::put(const std::string& id, Bytes value, PrefixStateCache::
   auto c = std::make_shared<PrefixCacheCheckpoint>();
   c->retention = policy_; c->name = id; c->replacement = id;
   return owner_->retain_encoded(std::move(c), std::move(value), staging);
+}
+bool NamedStateCache::put_owned(const std::string& id, std::shared_ptr<const void> value,
+    std::uint64_t charge, std::vector<std::string>* victims) {
+  if (victims) victims->clear();
+  if (!value || !policy_.max_entries || charge > policy_.max_bytes) return false;
+  auto c = std::make_shared<PrefixCacheCheckpoint>();
+  c->retention = policy_; c->name = id; c->replacement = id;
+  attach_owned(*c, std::move(value), charge);
+  // Retain replaces before enforcing the budget; this path never needs the
+  // pre-admission reservation used by the encoded codec.
+  return owner_->retain(std::move(c), true, nullptr, victims);
 }
 bool NamedStateCache::evict_until(const std::function<bool(std::uint64_t)>& fits, const std::optional<std::string>& protected_id) {
   return owner_->reclaim(policy_.scope, fits, protected_id);

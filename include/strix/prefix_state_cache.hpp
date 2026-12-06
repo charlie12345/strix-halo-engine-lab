@@ -92,10 +92,14 @@ struct PrefixCacheCheckpoint {
     std::uint64_t charge = 0, declared_metadata = 0;
     bool legacy_index_exemption = false;
     bool chain_retention = false;
+    bool opaque_payload = false;
     std::string name, replacement, keep;
     std::shared_ptr<const session::PrefixSnapshot> snapshot;
     std::shared_ptr<const session::ResidentPrefix> resident;
     std::shared_ptr<const std::vector<std::uint8_t>> encoded;
+    // A native adopter can use the existing single-rank immutable owner
+    // without synthesizing token/identity metadata.
+    [[nodiscard]] const void* owned_payload() const noexcept;
     // Copy of every token of the prefix, checked on lookup.
     [[nodiscard]] std::vector<std::uint32_t> tokens() const;
 };
@@ -340,7 +344,8 @@ public:
     [[nodiscard]] std::shared_ptr<const PrefixCacheCheckpoint> query(std::uint64_t scope,
         const EntryRank&, bool touch = true);
     [[nodiscard]] std::vector<std::shared_ptr<const PrefixCacheCheckpoint>> inspect(std::uint64_t scope) const;
-    bool retain(std::shared_ptr<PrefixCacheCheckpoint>, bool replace, Reservation* = nullptr);
+    bool retain(std::shared_ptr<PrefixCacheCheckpoint>, bool replace, Reservation* = nullptr,
+        std::vector<std::string>* victims = nullptr);
     bool retention_room(const PrefixEntryPolicy&, std::uint64_t, std::string_view replacement = {}, std::string_view keep = {}) const;
     void remove(std::uint64_t scope, const EntryPredicate&) noexcept;
     bool unpin(std::uint64_t scope, const std::string&);
@@ -533,7 +538,8 @@ private:
     void prune_chain_locked(const ModelContentIdentity&, bool eviction);
     std::map<std::uint64_t, std::map<std::string, NamedView>> named_views_;
     bool retention_room_locked(const PrefixEntryPolicy&, std::uint64_t, std::string_view, std::string_view) const;
-    bool reclaim_one_locked(std::optional<std::uint64_t> scope = {}, std::string_view protected_name = {});
+    bool reclaim_one_locked(std::optional<std::uint64_t> scope = {}, std::string_view protected_name = {},
+        std::vector<std::string>* victims = nullptr);
     mutable std::map<const std::byte*, std::weak_ptr<Receipt>> receipts_;
     void prune_receipts_locked() const noexcept;
     void register_buffer_locked(const PrefixCacheBuffer&, bool segment);

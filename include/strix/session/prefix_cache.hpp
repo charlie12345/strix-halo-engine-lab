@@ -150,7 +150,7 @@ private:
 // are adopted on demand, with physical credits held through the common ledger.
 std::shared_ptr<PrefixStateCache> make_cache_owner(std::uint64_t budget);
 
-// Named, opaque, immutable encoded checkpoints. Physical codecs, paired
+// Named, opaque, immutable checkpoints. Physical codecs, paired
 // agreement and durable manifests stay with the family. This owner supplies
 // RAM retention/replacement, protected restore peaks and deterministic LRU.
 // It never admits a checkpoint larger than its configured budget.
@@ -169,11 +169,16 @@ public:
   // Borrowed nonowning directory; the core removes descriptors before eviction.
   [[nodiscard]] const std::map<std::string, Entry>& entries() const noexcept;
   [[nodiscard]] const Bytes* find(const std::string&) const noexcept;
+  [[nodiscard]] std::vector<std::string> names() const;
   // Concurrent/restore readers retain this immutable lease across eviction.
   [[nodiscard]] std::shared_ptr<const PrefixCacheCheckpoint> lease(const std::string&) const;
   void touch(const std::string&);
   void erase(const std::string&);
   bool put(const std::string&, Bytes, PrefixStateCache::Reservation* = nullptr);
+  // Adopt a structured snapshot with its family-declared charge. The report
+  // lists scoped capacity victims in eviction order, excluding replacement.
+  bool put_owned(const std::string&, std::shared_ptr<const void>, std::uint64_t charge,
+      std::vector<std::string>* victims = nullptr);
   bool evict_until(const std::function<bool(std::uint64_t)>& fits, const std::optional<std::string>& protected_id = {});
 private:
   std::shared_ptr<PrefixStateCache> owner_;

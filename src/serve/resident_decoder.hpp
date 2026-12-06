@@ -2929,8 +2929,9 @@ private:
     bool prefill_token_upload_attempted_{};
     Weights weights_;
 #if defined(__HIPCC__)
-    // One immutable target image for consumers of the raw proposal head.
+    // Keep borrowed proposal-head views valid for the lifetime of the drafter.
     std::unique_ptr<lowprec::hip_backend::w6::ResidentImage> selector_w6_head_;
+    std::unique_ptr<lowprec::hip_backend::w6::ResidentImage> selector_w6_tiled_head_;
 #endif
     ResidentHeadScreenPolicy head_screen_policy_;
     TensorFormats tensor_formats_{};

@@ -3,6 +3,7 @@
 #include "core/dense_row_plan.hpp"
 #include "core/resident_row_plan.hpp"
 #include "core/short_convolution.hpp"
+#include "paged_kv_policy.hpp"
 #include "prepared_gqa_glue.hpp"
 #include "strix/attn/group_pool.hpp"
 #include "strix/state/lane_view.hpp"
@@ -566,7 +567,7 @@ typename Backend::Status enqueue_prepared_gqa(
             if constexpr (requires { { backend.relative_bias_in_attention(rows) } -> std::convertible_to<bool>; })
                 image = !backend.relative_bias_in_attention(rows);
             auto glue = bind_glue(image, backend.value_rms_epsilon());
-            if constexpr (Shape::kHeadWidth == 128U &&
+            if constexpr (paged_kv::hip_packed_store(Shape::kHeadWidth) &&
                           requires(PreparedPagedKvDestination paged) { backend.decode_glue(glue, paged); }) {
                 if (kv_write && kv_write->paged) {
                     glue.kv = kv_write->destination;

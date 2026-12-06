@@ -33,9 +33,9 @@ inline PrefillExternalMemory qwen_prefill_external_memory(const Options& o, cons
     const auto saved=align(add(align(mul(add(mul(2U,key),value),2U)),
         mul(add(add(key,value),mul(2U,model.gdn_value_heads)),4U)));
     const auto owner=[&](std::uint64_t rows) {
-        // Conservative full-MoE/A8 bound even if a runtime off switch disables
-        // this allocation. Include every retained partial-row CSR variant.
-        if(q51_known_rows::prefill_csr_enabled(true,o.known_prefix_expert_union,true,false,
+        // The exact grouped route's lists live in the compiled arena. The A8
+        // bound includes every retained partial-row CSR variant.
+        if(!o.prompt_grouped_moe && q51_known_rows::prefill_csr_enabled(true,o.known_prefix_expert_union,true,false,
                 static_cast<std::uint32_t>(rows))) {
             const auto csr=q51_known_rows::prefill_csr_inventory(static_cast<std::uint32_t>(rows),
                 static_cast<std::uint32_t>(model.num_experts),static_cast<std::uint32_t>(model.num_experts_per_token));

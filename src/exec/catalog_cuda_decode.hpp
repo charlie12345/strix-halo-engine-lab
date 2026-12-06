@@ -187,6 +187,9 @@ struct R1Forms {
     bool transition = false;    // residual.transition: residual add + bank readout + input norms in one row-owner launch
     bool bank_batch = false;    // residual.bank.batch: the single-query readouts of one captured bank in one launch
     bool controller = false;    // residual.controller.down / .gate_norm: the controller tail after its message in two launches
+    // residual.controller.site.*: with bank_batch and controller, the q / k / v controller tails of one visit as one
+    // launch per leaf (grid z = controller; same bodies, same bits). On by default; false keeps a launch pair each.
+    bool controller_site = true;
 
     auto operator<=>(const R1Forms&) const = default;
 };
@@ -210,6 +213,14 @@ struct ControllerTailDown {
 struct ControllerTailGate {
     core::controller_block::Args args;
 };
+// The independent controllers of one site (the q / k / v layer inputs of a visit) as one launch per leaf: the same
+// bodies with each stream on its own grid z slice, so each stream stores the values of its own tail leaves above.
+struct ControllerSiteDown {
+    core::controller_block::Streams site;
+};
+struct ControllerSiteGate {
+    core::controller_block::Streams site;
+};
 
 struct PackedGateUpPipe {
     moe_core::microscaled_r1::Args args;
@@ -227,6 +238,12 @@ struct PackedDownCombinePipe {
 }
 [[nodiscard]] inline bool fits(const ControllerTailDown& a) noexcept { return cuda_core::controller_block_admits(a.args); }
 [[nodiscard]] inline bool fits(const ControllerTailGate& a) noexcept { return cuda_core::controller_block_admits(a.args); }
+[[nodiscard]] inline bool fits(const ControllerSiteDown& a) noexcept {
+    return a.site.count > 1U && cuda_core::controller_block_site_admits(a.site);
+}
+[[nodiscard]] inline bool fits(const ControllerSiteGate& a) noexcept {
+    return a.site.count > 1U && cuda_core::controller_block_site_admits(a.site);
+}
 [[nodiscard]] inline bool fits(const Bf16OutputSplitRound& a) noexcept {
     return a.weight && a.input && a.output && static_cast<const void*>(a.input) != static_cast<const void*>(a.output) &&
            cuda_core::bf16_narrow_blocks(a.input_width, a.outputs) != 0U;
@@ -330,6 +347,8 @@ struct ScreenedHeadPickRows {
 [[nodiscard]] KernelBinding bind(const Bf16OutputSplitRound&);
 [[nodiscard]] KernelBinding bind(const ControllerTailDown&);
 [[nodiscard]] KernelBinding bind(const ControllerTailGate&);
+[[nodiscard]] KernelBinding bind(const ControllerSiteDown&);
+[[nodiscard]] KernelBinding bind(const ControllerSiteGate&);
 [[nodiscard]] KernelBinding bind(const PackedGateUpPipe&);
 [[nodiscard]] KernelBinding bind(const PackedDownCombinePipe&);
 [[nodiscard]] KernelBinding bind(const PackedDownCombineTail&);

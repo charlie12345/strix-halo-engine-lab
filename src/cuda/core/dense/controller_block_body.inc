@@ -32,10 +32,10 @@ controller_down_kernel(const __grid_constant__ core::controller_block::Args a) {
     const unsigned row = blockIdx.y;
     const auto offset = std::size_t{row} * kWidth;
     using BankNorm = core::residual_mix::detail::BankNorm;
-    ops::norm::rmsnorm_row_regs<BankNorm, plan::kThreads, false, 9U>(scratch, a.raw + offset, nullptr, nullptr, nullptr, true,
+    ops::norm::rmsnorm_row_regs<BankNorm, plan::kThreads, false, kControllerRegs>(scratch, a.raw + offset, nullptr, nullptr, nullptr, true,
         kWidth, a.operand_epsilon, stage, 0, ops::norm::NoStore{});
     __syncthreads();
-    ops::norm::rmsnorm_row_regs<BankNorm, plan::kThreads, false, 9U>(scratch, a.message + offset, nullptr, nullptr, nullptr, true,
+    ops::norm::rmsnorm_row_regs<BankNorm, plan::kThreads, false, kControllerRegs>(scratch, a.message + offset, nullptr, nullptr, nullptr, true,
         kWidth, a.operand_epsilon, stage + kWidth, 0, ops::norm::NoStore{});
     __syncthreads();
     const auto state = plan::split_rows(a);
@@ -57,7 +57,7 @@ __global__ void __launch_bounds__(core::controller_block::kThreads)
 controller_gate_kernel(const __grid_constant__ core::controller_block::Args a) {
     namespace plan = core::controller_block;
     constexpr unsigned kWidth = kControllerWidth, kNreg = kWidth / plan::kThreads;
-    static_assert(kWidth % plan::kThreads == 0U && kNreg == 9U);
+    static_assert(kWidth % plan::kThreads == 0U && kNreg == kControllerRegs);
     __shared__ float reduction[8];
     __shared__ bool last;
     pdl_trigger();

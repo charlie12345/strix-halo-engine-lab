@@ -298,7 +298,10 @@ moe_route_config(
 // Metadata-only admission. Physical ranges and generations are checked by
 // the HC bundle before publishing its first launcher or enqueueing any work.
 void validate_deferred_hc_catalog_model(const CompiledSerialExecution& compiled,
-    const ExecutionRuntimeResources* resources) {
+    const ExecutionRuntimeResources* resources, const hc_tile::Geometry& geometry) {
+    if (!hc_tile::kernel_admits(geometry))
+        throw std::invalid_argument(
+            "HC deferred normalization requires the HC tile geometry its kernels are built for");
     if (!resources || !resources->model_manifest || !resources->tensor_access ||
         compiled.logical_rows != 1U || compiled.request_concurrency != 1U || compiled.device_graph_inputs ||
         compiled.bindings.bindings.size() != compiled.execution.steps.size() ||
@@ -324,13 +327,14 @@ void validate_deferred_hc_catalog_model(const CompiledSerialExecution& compiled,
             return resources->model_manifest->tensors[access->tensor_indices.front()];
         };
         const auto& norm = tensor(0U);const auto& up = tensor(2U);
-        if (norm.ggml_type != 0U || norm.dimensions != std::vector<std::uint64_t>{10240U} ||
-            norm.byte_size != 40960U || !lane_chain_hyper_output_eligible(up,2560U,4U,320U,0U))
+        if (norm.ggml_type != 0U || norm.dimensions != std::vector<std::uint64_t>{geometry.width()} ||
+            norm.byte_size != geometry.normalized_bytes() ||
+            !lane_chain_hyper_output_eligible(up,geometry.hidden,geometry.streams,geometry.rank,0U))
             throw std::invalid_argument("HC deferred normalization requires F32 wide norm and eligible Q8 up for every mixer");
         ++count;
     }
-    if (count != 97U)
-        throw std::invalid_argument("HC deferred normalization requires all 97 canonical mixers without fallback");
+    if (count != geometry.mixers())
+        throw std::invalid_argument("HC deferred normalization requires every canonical mixer without fallback");
 }
 
 // Wide HC geometry the split-K HC projection kernels are instantiated for (the same description the HIP
@@ -473,8 +477,7 @@ void register_complete_hip_kernel_catalog(
         (!config.parallel_hyper_mix || !config.staged_hyper_projections || !config.fused_staged_hyper_mix ||
          !config.typed_hyper_projection || !config.prefetch_typed_hyper_rows ||
          config.splitk_hyper_projection || config.splitk_hyper_projection_fp64 ||
-         config.activation != HipActivationStorage::bf16 || model.hidden_size != 2560 ||
-         model.hc_count != 4 || model.hc_lowrank != 320 || model.hidden_layers != 48 ||
+         config.activation != HipActivationStorage::bf16 || !hc_tile::kernel_admits(hc_tile::of(model)) ||
          model.bytes_bf16 != 2 || model.bytes_fp32 != 4 ||
          config.enable_device_graph_inputs || request.device_graph_inputs || request.require_graph_safe ||
          request.logical_rows != 1 || request.request_concurrency != 1))
@@ -640,7 +643,7 @@ HipLauncherCatalog::HipLauncherCatalog(
     const ModelContract& model,
     HipLauncherCatalogConfig config,
     std::shared_ptr<integer_projection::HipIntegerProjectionRuntimeBundle> alternate_lm_head)
-    : device_graph_inputs_(config.enable_device_graph_inputs), deferred_moe_status_(config.deferred_moe_status), splitk_deferred_norm_(config.splitk_deferred_norm), alternate_lm_head_(std::move(alternate_lm_head)), elementwise_(
+    : device_graph_inputs_(config.enable_device_graph_inputs), deferred_moe_status_(config.deferred_moe_status), splitk_deferred_norm_(config.splitk_deferred_norm), hc_geometry_(hc_tile::of(model)), alternate_lm_head_(std::move(alternate_lm_head)), elementwise_(
           elementwise_config(
               model,
               config.activation)),
@@ -730,7 +733,7 @@ register_for_compiled_execution(
     ExecutionLauncherRegistry& registry,
     const ExecutionRuntimeResources* resources,
     std::shared_ptr<HipGdnIslands> gdn_islands, bool perform_device_setup) {
-    if (splitk_deferred_norm_) validate_deferred_hc_catalog_model(compiled,resources);
+    if (splitk_deferred_norm_) validate_deferred_hc_catalog_model(compiled,resources,hc_geometry_);
     if (gdn_islands && (device_graph_inputs_ || alternate_lm_head_ || !deferred_moe_status_ || !resources ||
         (gdn_config_.wave8_q8_input_projections != gdn_config_.wave8_q8_output_projection) ||
         !gdn_island_recurrent_layout_admitted(gdn_config_.recurrent_layout)))

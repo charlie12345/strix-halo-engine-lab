@@ -19,7 +19,8 @@
 // plain IEEE adds hidden from contraction (`add`).
 //
 // Binder B (engine hooks): B::Codec (Slot, encode, decode, round), B::Load (Kind, load), B::Gate (gate prologue policy),
-// B::Control (pending_rows, pending_slot), B::max_rows (saved slot rows, segment table size), B::taps (conv taps).
+// B::Control (pending_rows, pending_slot), B::max_rows (saved slot rows, segment table size), B::taps (conv taps);
+// the tiled recurrence also takes B::key_head_dim (state tile rows, from the engine's descriptor head-dim trait).
 // Shapes: head_dim 128 per wave (4 keys per lane), Columns value columns per wave (8 default; 4/2 or scatter variants).
 #include <hip/hip_runtime.h>
 
@@ -427,8 +428,9 @@ __global__ __launch_bounds__(32U * (kTiledColumns / Columns))
 void recurrent_tiled_kernel(RowSet<Rows> rows, float* state, SavedRows saved,
     const typename B::Control* control, std::uint32_t key_heads, std::uint32_t head_dim) {
     constexpr std::uint32_t max_rows = B::max_rows;
-    constexpr std::uint32_t threads = 32U * (kTiledColumns / Columns);
-    __shared__ float tile[128][kTiledColumns + 1U];
+    constexpr std::uint32_t threads = 32U * (kTiledColumns / Columns), keys = B::key_head_dim;
+    static_assert(keys == 4U * 32U, "tiled recurrence: 4 keys per lane x 32 lanes per state tile");
+    __shared__ float tile[keys][kTiledColumns + 1U];
     const auto lane = static_cast<std::uint32_t>(threadIdx.x) & 31U, wave = static_cast<std::uint32_t>(threadIdx.x) / 32U;
     const auto blocks = head_dim / kTiledColumns;
     const auto value_head = static_cast<std::uint32_t>(blockIdx.x) / blocks;
@@ -463,7 +465,7 @@ void recurrent_tiled_kernel(RowSet<Rows> rows, float* state, SavedRows saved,
     }
     // Coalesced slice read: key k, 16-byte chunk c of the 32 columns (key-value storage: row k is contiguous).
     float* const slice = state + static_cast<std::uint64_t>(value_head) * head_dim * head_dim + block_base;
-    for (std::uint32_t i = threadIdx.x; i < 128U * (kTiledColumns / 4U); i += threads) {
+    for (std::uint32_t i = threadIdx.x; i < keys * (kTiledColumns / 4U); i += threads) {
         const auto key = i / (kTiledColumns / 4U), chunk = i % (kTiledColumns / 4U);
         const float4 v = *reinterpret_cast<const float4*>(slice + static_cast<std::uint64_t>(key) * head_dim + chunk * 4U);
         tile[key][chunk * 4U] = v.x; tile[key][chunk * 4U + 1U] = v.y; tile[key][chunk * 4U + 2U] = v.z; tile[key][chunk * 4U + 3U] = v.w;
@@ -488,7 +490,7 @@ void recurrent_tiled_kernel(RowSet<Rows> rows, float* state, SavedRows saved,
 #pragma unroll
             for (std::uint32_t column = 0; column < Columns; ++column) tile[part * 32U + lane][local + column] = retained[part][column];
         __syncthreads();
-        for (std::uint32_t i = threadIdx.x; i < 128U * (kTiledColumns / 4U); i += threads) {
+        for (std::uint32_t i = threadIdx.x; i < keys * (kTiledColumns / 4U); i += threads) {
             const auto key = i / (kTiledColumns / 4U), chunk = i % (kTiledColumns / 4U);
             *reinterpret_cast<float4*>(slice + static_cast<std::uint64_t>(key) * head_dim + chunk * 4U) =
                 float4{tile[key][chunk * 4U], tile[key][chunk * 4U + 1U], tile[key][chunk * 4U + 2U], tile[key][chunk * 4U + 3U]};

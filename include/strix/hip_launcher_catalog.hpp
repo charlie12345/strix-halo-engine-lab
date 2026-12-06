@@ -12,6 +12,7 @@
 #include "strix/hip_runtime_launchers.hpp"
 #include "strix/launch_dispatch.hpp"
 #include "strix/model_contract.hpp"
+#include "strix/hc_tile_geometry.hpp"
 #include "strix/lowprec/prefill_projection_selection.hpp"
 #include "strix/decode_numerical_profile.hpp"
 #include <memory>
@@ -136,6 +137,7 @@ private:
     bool device_graph_inputs_ = false;
     bool deferred_moe_status_ = false;
     bool splitk_deferred_norm_ = false;
+    hc_tile::Geometry hc_geometry_;  // HC tile geometry of the bound model (deferred-norm admission)
     std::shared_ptr<integer_projection::HipIntegerProjectionRuntimeBundle> alternate_lm_head_;
     HipElementwiseLauncherBundle elementwise_;
     HipPleLauncherBundle ple_;

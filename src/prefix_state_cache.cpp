@@ -1413,33 +1413,53 @@ std::shared_ptr<const PrefixCacheCheckpoint> PrefixStateCache::find_longest(cons
     const auto block_rows = ticket.block_rows;
     const auto tokens = ticket.tokens;
     const auto& digests = ticket.digests;
-    // One acquisition for the bookkeeping and the host-tier probe of every block of the prompt.
-    std::vector<std::shared_ptr<const PrefixCacheCheckpoint>> host(digests.size());
+    const bool read_disk = !policy_.disk_directory.empty() && (!eligible || (policy_.certified_disk && !policy_.legacy));
+    // Disk lookup interleaves host and filesystem candidates in exact length order.
+    // A host-only lookup can stop at its first candidate, with one lease instead of
+    // allocating a slot and retaining an entry for every block of the prompt.
+    std::vector<std::shared_ptr<const PrefixCacheCheckpoint>> host(read_disk ? digests.size() : 0U);
+    std::shared_ptr<const PrefixCacheCheckpoint> candidate;
+    auto k = digests.size();
+    const auto probe_host_locked = [&]() -> std::shared_ptr<const PrefixCacheCheckpoint> {
+        while (k != 0U) {
+            if (const auto it = entries_.find(digests[k - 1]); it != entries_.end()) return it->second.checkpoint;
+            --k;
+        }
+        return {};
+    };
     {
         std::lock_guard lock(mutex_);
         for (auto it=receipts_.begin(); it!=receipts_.end();)
             if (it->second.expired()) it=receipts_.erase(it); else ++it;
         ++stats_.lookups;
         stats_.lookup_tokens += ticket.lookup_tokens;
-        for (std::size_t k = 0; k < digests.size(); ++k)
-            if (const auto it = entries_.find(digests[k]); it != entries_.end()) host[k] = it->second.checkpoint;
+        if (read_disk) {
+            for (std::size_t i = 0; i < digests.size(); ++i)
+                if (const auto it = entries_.find(digests[i]); it != entries_.end()) host[i] = it->second.checkpoint;
+        } else {
+            candidate = probe_host_locked();
+        }
     }
     // Prepared disk metadata is used only if no checkpoint file was published or removed since it was read.
     const bool prepared_disk = ticket.disk.size() == digests.size() &&
         ticket.disk_epoch == disk_epoch_.load(std::memory_order_acquire);
-    for (auto k = digests.size(); k > 0; --k) {
-        const auto& digest = digests[k - 1];
-        const std::shared_ptr<const PrefixCacheCheckpoint> found = std::move(host[k - 1]);
+    while (k != 0U) {
+        const auto position = static_cast<std::uint64_t>(k) * block_rows;
+        const auto index = --k;
+        const auto& digest = digests[index];
+        const auto found = read_disk ? std::move(host[index]) : std::move(candidate);
         if (found) {
             if (eligible && !eligible(*found)) {
-                std::lock_guard lock(mutex_); ++stats_.plan_misses; continue;
+                std::lock_guard lock(mutex_);
+                ++stats_.plan_misses;
+                if (!read_disk) candidate = probe_host_locked();
+                continue;
             }
-            const auto position = static_cast<std::uint64_t>(k) * block_rows;
             const auto stored = found->tokens();
             if (found->identity == identity && found->block_rows == block_rows && found->position == position &&
                 stored.size() == position && std::equal(stored.begin(), stored.end(), tokens.begin())) {
                 std::lock_guard lock(mutex_);
-                if (auto it=entries_.find(digest); it!=entries_.end()) {
+                if (auto it=entries_.find(digest); it!=entries_.end() && it->second.checkpoint == found) {
                     touch_locked(it->second,true);
                     if (promote && !conversation.empty() && conversation.size()<=128 && it->second.conversations.size()<16)
                         associate_locked(it->second, std::string(conversation), true);
@@ -1447,12 +1467,17 @@ std::shared_ptr<const PrefixCacheCheckpoint> PrefixStateCache::find_longest(cons
                 ++stats_.host_hits; stats_.hit_tokens += position; stats_.restored_tokens += position;
                 return found;
             }
-            { std::lock_guard lock(mutex_); erase_locked(digest); ++stats_.evicted; ++stats_.evictions_invalid; }
+            std::lock_guard lock(mutex_);
+            if (const auto it = entries_.find(digest); it != entries_.end() && it->second.checkpoint == found) {
+                erase_locked(digest);
+                ++stats_.evicted;
+                ++stats_.evictions_invalid;
+            }
+            if (!read_disk) candidate = probe_host_locked();
             continue;  // digest collision or corrupt entry: never used
         }
-        if (policy_.disk_directory.empty() || (eligible && (!policy_.certified_disk || policy_.legacy))) continue;
         std::error_code error;
-        const std::uint8_t known = prepared_disk ? ticket.disk[k - 1] : std::uint8_t{PrefixLookupTicket::disk_unknown};
+        const std::uint8_t known = prepared_disk ? ticket.disk[index] : std::uint8_t{PrefixLookupTicket::disk_unknown};
         if (known == PrefixLookupTicket::disk_absent) continue;
         if (known == PrefixLookupTicket::disk_unknown &&
             !std::filesystem::exists(checkpoint_path(policy_.disk_directory, digest), error)) continue;
@@ -1465,7 +1490,7 @@ std::shared_ptr<const PrefixCacheCheckpoint> PrefixStateCache::find_longest(cons
                 probe.read(&candidate, sizeof(candidate));
                 if (candidate.reserved != (eligible ? 1U : 0U)) continue;
             } else if ((known == PrefixLookupTicket::disk_certified) != static_cast<bool>(eligible)) continue;
-            if (auto loaded = load_from_disk(identity, digest, tokens.first(static_cast<std::size_t>(k * block_rows)), block_rows)) {
+            if (auto loaded = load_from_disk(identity, digest, tokens.first(static_cast<std::size_t>(position)), block_rows)) {
                 if (eligible && (loaded->producer_certificate.empty() || !eligible(*loaded))) {
                     std::lock_guard lock(mutex_); ++stats_.plan_misses; continue;
                 }

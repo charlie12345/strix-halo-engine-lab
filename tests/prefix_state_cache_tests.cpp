@@ -1064,10 +1064,11 @@ int main(int argc, char** argv) {
             const auto stats=named.counters();
             require(stats.evicted==0 && stats.evictions_explicit==1,"explicit reason does not change legacy evicted");
         }
-        {
+        for (const bool with_disk : {false, true}) {
             // Candidate validation owns a physical lease and runs outside the store mutex.
             // Refusal neither promotes/touches nor counts a hit; continue to shorter prefixes.
-            strix::PrefixStateCache cache({1U<<20,dir/"certified",0},heap);
+            const auto directory = with_disk ? dir / "certified" : std::filesystem::path{};
+            strix::PrefixStateCache cache({1U<<20,directory,0},heap);
             std::vector<std::uint32_t> candidate_tokens(21,7);
             auto checkpoints=build(cache,id,candidate_tokens);
             for(const auto& cp:checkpoints) {
@@ -1088,7 +1089,7 @@ int main(int argc, char** argv) {
             require(!hit && stats.plan_misses==6 && stats.host_hits==1 && stats.misses==1 && stats.restored_tokens==16,
                 "all refused is a miss, never a false restore");
             cache.flush();
-            require(cache.counters().disk_writes==5,"certified checkpoints persist in v1 store");
+            require(cache.counters().disk_writes == (with_disk ? 5U : 0U), "certified checkpoints persist only with disk enabled");
         }
         {
             // Restart: reconstruct the store, require the certificate before accounting a hit.

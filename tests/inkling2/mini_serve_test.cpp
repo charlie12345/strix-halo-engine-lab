@@ -2624,6 +2624,25 @@ void preset_members_admitted() {
     }
 }
 
+void small_specification_does_not_bind_mini(const std::string& root) {
+    sv::ServiceFactories factories;
+    mini::install_mini_service(factories, {});
+    const auto run = [&](std::vector<std::string> args, std::ostream& out, std::ostream& err) {
+        std::vector<char*> argv;
+        for (auto& arg : args) argv.push_back(arg.data());
+        return sv::run(static_cast<int>(argv.size()), argv.data(), factories, out, err);
+    };
+    std::ostringstream alias, alias_error;
+    require(run({"strix-serve", "--registry-root", root, "--model", "inkling2", "--inspect"}, alias, alias_error) == 0 &&
+            alias.str().starts_with("inkling2_mini\tinkling2-mini\t"), "the Inkling family alias selects Mini");
+
+    std::ostringstream out, error;
+    require(run({"strix-serve", "--registry-root", root, "--model", "inkling2-small",
+                 "--checkpoint", "MODEL.safetensors"}, out, error) == 2 &&
+            error.str().find("Inkling 2 Small provides host inspection and planning only") != std::string::npos,
+            "Small refuses the Mini serve adapter before resolving its assets");
+}
+
 int main(int argc, char** argv) try {
     preset_members_admitted();
     preset_gate_band();
@@ -2648,6 +2667,7 @@ int main(int argc, char** argv) try {
         return 0;
     }
     require(argc == 2, "expected repository root");
+    small_specification_does_not_bind_mini(argv[1]);
     set_image_env(nullptr);
     // The wiring matrix pins the round fold off (its own switch); its default (on) is checked below.
     set_round_fold_env("0");

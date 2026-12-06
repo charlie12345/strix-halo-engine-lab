@@ -11,7 +11,7 @@
 // tools/bench/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
-{"CMakeLists.txt", 0xef621ebf122b5e01ULL},
+{"CMakeLists.txt", 0x632ef3bf96b3956fULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0xd317bdce3dc95618ULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},

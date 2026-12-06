@@ -1,5 +1,6 @@
 #include "cuda/core/moe_r1_pipe_bench.cuh"
 
+#include "cuda/core/moe_r1_bound.hpp"
 #include "cuda/core/moe_r1_pipe.cuh"
 #include "exec/executor_cuda.hpp"
 #include "strix/device/gate.hpp"
@@ -18,15 +19,17 @@ namespace r1 = moe_core::microscaled_r1;
 namespace pipe = r1::pipe;
 namespace native = device::native;
 using r1::packed::MatrixFormat;
+// The bound model's top_k (cuda/core/moe_r1_bound.hpp): pipe and reference rows run the same routes.
+constexpr unsigned kTopK = ::strix::cuda::core::r1_bound::kStepTopK;
 
 template <MatrixFormat Format, bool Gate, bool Pipe>
 int enqueue(void* binding, void* queue) {
     const auto& args = *static_cast<const r1::Args*>(binding);
     const auto stream = static_cast<cudaStream_t>(queue);
-    if constexpr (Gate && Pipe) return pipe::launch_gate_up<Format>(args, stream);
-    if constexpr (Gate && !Pipe) return r1::launch_gate_up<Format, pipe::kTop>(args, stream);
-    if constexpr (!Gate && Pipe) return pipe::launch_down_combine<Format>(args, stream);
-    if constexpr (!Gate && !Pipe) return r1::launch_down_combine<Format, pipe::kTop>(args, stream);
+    if constexpr (Gate && Pipe) return pipe::launch_gate_up<Format, kTopK>(args, stream);
+    if constexpr (Gate && !Pipe) return r1::launch_gate_up<Format, kTopK>(args, stream);
+    if constexpr (!Gate && Pipe) return pipe::launch_down_combine<Format, kTopK>(args, stream);
+    if constexpr (!Gate && !Pipe) return r1::launch_down_combine<Format, kTopK>(args, stream);
 }
 
 template <MatrixFormat Format, bool Gate>
@@ -54,7 +57,7 @@ StepProfile profile_entry(const Options& options, const KernelEntry& entry, cons
     using Expert = moe_core::device_grouped::ExpertWeights;
     using r1::packed::RowOrder;
     // This diagnostic deliberately fixes the Inkling-shaped workload for incumbent/candidate parity.
-    constexpr unsigned h = 2304U, n = 1152U, top = pipe::kTop;
+    constexpr unsigned h = 2304U, n = 1152U, top = kTopK;
     if (options.rows != 1U || options.width != h) throw std::invalid_argument("MoE R1 entry requires --rows 1 --width 2304");
     constexpr unsigned rows = Gate ? 2U * n : h;
     constexpr unsigned width = Gate ? h : n;

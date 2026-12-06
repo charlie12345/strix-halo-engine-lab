@@ -1,5 +1,7 @@
 #pragma once
 
+#include "strix/model_data/qwen3_8_flash_next.hpp"
+#include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "strix/recurrent_state_type.hpp"
 
 #include <cstdint>
@@ -38,8 +40,55 @@ struct GdnDecodeShape {
 
 namespace shape {
 
-inline constexpr GdnDecodeShape gdn_2560_16x48x128{2560, 16, 48, 128, 4, 256};
-inline constexpr GdnDecodeShape gdn_2048_16x32x128{2048, 16, 32, 128, 4, 256};
+// Backend policy, not a model dimension: rows of the A8 delta table (the dense A8 GEMV row capacity).
+inline constexpr unsigned kA8Pitch = 256;
+
+// The decode shape of a model descriptor's GDN block (models/*.toml -> strix/model_data). The recurrence is square per
+// head, so a descriptor whose key and value head widths differ (or with a non-positive or out-of-range value) yields an
+// invalid shape, which no layout is compiled for.
+[[nodiscard]] constexpr GdnDecodeShape from_descriptor(std::int64_t hidden, std::int64_t key_heads, std::int64_t value_heads,
+                                                       std::int64_t key_head_dim, std::int64_t value_head_dim,
+                                                       std::int64_t conv_kernel, unsigned a8_pitch = kA8Pitch) noexcept {
+    constexpr auto limit = static_cast<std::int64_t>(std::numeric_limits<unsigned>::max());
+    const auto in_range = [](std::int64_t v) { return v > 0 && v <= limit; };
+    if (key_head_dim != value_head_dim || !in_range(hidden) || !in_range(key_heads) || !in_range(value_heads) ||
+        !in_range(key_head_dim) || !in_range(conv_kernel))
+        return GdnDecodeShape{0, 0, 0, 0, 0, 0};
+    return {static_cast<unsigned>(hidden), static_cast<unsigned>(key_heads), static_cast<unsigned>(value_heads),
+            static_cast<unsigned>(key_head_dim), static_cast<unsigned>(conv_kernel), a8_pitch};
+}
+
+inline constexpr GdnDecodeShape qwen3_8_flash_next = from_descriptor(
+    model_data::qwen3_8_flash_next::dims::hidden, model_data::qwen3_8_flash_next::gdn::key_heads,
+    model_data::qwen3_8_flash_next::gdn::value_heads, model_data::qwen3_8_flash_next::gdn::key_head_dim,
+    model_data::qwen3_8_flash_next::gdn::value_head_dim, model_data::qwen3_8_flash_next::gdn::conv_kernel);
+inline constexpr GdnDecodeShape qwen4_35b_a3b = from_descriptor(
+    model_data::qwen4_35b_a3b::dims::hidden, model_data::qwen4_35b_a3b::gdn::key_heads,
+    model_data::qwen4_35b_a3b::gdn::value_heads, model_data::qwen4_35b_a3b::gdn::key_head_dim,
+    model_data::qwen4_35b_a3b::gdn::value_head_dim, model_data::qwen4_35b_a3b::gdn::conv_kernel);
+
+// Every shape the shared CUDA GDN kernels are compiled for. A call's runtime shape selects its entry
+// (recur_decode.cu with_layout); any other shape is declined.
+inline constexpr GdnDecodeShape compiled[] = {qwen3_8_flash_next, qwen4_35b_a3b};
+inline constexpr unsigned compiled_count = sizeof(compiled) / sizeof(compiled[0]);
+
+[[nodiscard]] constexpr bool is_compiled(const GdnDecodeShape& s) noexcept {
+    for (const auto& c : compiled)
+        if (c == s) return true;
+    return false;
+}
+
+// The per-head geometry (head width, taps) every compiled shape shares; the window kernels with one fixed head layout
+// (recur_parity.cu) bind it. Zero when the compiled shapes disagree.
+[[nodiscard]] constexpr GdnDecodeShape compiled_heads() noexcept {
+    for (const auto& c : compiled)
+        if (!c.valid() || c.head_dim != compiled[0].head_dim || c.taps != compiled[0].taps) return GdnDecodeShape{0, 0, 0, 0, 0, 0};
+    return compiled[0];
+}
+
+// Former names of the compiled entries (the same descriptor-generated values).
+inline constexpr GdnDecodeShape gdn_2560_16x48x128 = qwen3_8_flash_next;
+inline constexpr GdnDecodeShape gdn_2048_16x32x128 = qwen4_35b_a3b;
 
 }  // namespace shape
 

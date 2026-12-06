@@ -21,7 +21,7 @@ namespace qsa_fast {
 typedef _Float16 f16x16 __attribute__((ext_vector_type(16)));
 typedef float f32x8 __attribute__((ext_vector_type(8)));
 typedef unsigned u32x4 __attribute__((ext_vector_type(4)));
-constexpr unsigned kDim = 256U, kPitch = kDim + 8U, kChunk = 16U, kRangeBlocks = 8192U, kPartial = kDim + 2U;
+constexpr unsigned kDim = qsa_shape::kHeadDim, kPitch = kDim + 8U, kChunk = 16U, kRangeBlocks = 8192U, kPartial = kDim + 2U;
 
 template <unsigned Rows> struct Views {
     const float* q_gate[Rows];
@@ -31,10 +31,19 @@ template <unsigned Rows> struct Views {
     std::uint32_t count[Rows];
     std::uint32_t visible[Rows];
     bool compact_output = false;
+    bool compact_query = false;
     const float* block_scores[Rows]{}; // cap only: valid until the score-ring lease ends
     std::uint32_t score_blocks[Rows]{}; // dense rows were not scored; their score ties at -inf
+    __device__ __forceinline__ ConstRoundedStageImage query(unsigned r) const { return {q_gate[r], kCompactPrefillStorage && compact_query}; }
     __device__ __forceinline__ RoundedStageImage image(unsigned r) const { return {output[r], compact_output}; }
 };
+// The tuned query readers consume four adjacent values at a time.
+__device__ __forceinline__ float4 query4(ConstRoundedStageImage q, std::uint64_t i) {
+    if (!q.compact) return *reinterpret_cast<const float4*>(static_cast<const float*>(q.data) + i);
+    using U16x4 = std::uint16_t __attribute__((ext_vector_type(4)));
+    const auto bits = *reinterpret_cast<const U16x4*>(static_cast<const std::uint16_t*>(q.data) + i);
+    return make_float4(bf16_to_float(bits[0]), bf16_to_float(bits[1]), bf16_to_float(bits[2]), bf16_to_float(bits[3]));
+}
 // Floats of a row's scratch the fast path needs (union_at + union) for TR-row tiles.
 inline std::uint64_t scratch_floats(unsigned tile_rows, unsigned splits, unsigned heads, unsigned maximum_selected) {
     const auto blocks = static_cast<std::uint64_t>(tile_rows) * (maximum_selected / 4U + 2U) + 4U;
@@ -62,6 +71,21 @@ __device__ __forceinline__ int q_exponent(float peak) {
     if (!(peak > 0.0F) || !isfinite(peak)) return 0;
     int e; (void)frexpf(peak, &e);
     return min(120, max(-120, 14 - e));
+}
+// The same value through an empty assembly statement (no instruction). Called after the key loop: values derived from
+// it are formed there, instead of being kept from the query load across the loop in vector registers the loop needs.
+// Not for use inside the loop (the statement would order the loop's schedule).
+__device__ __forceinline__ unsigned rederive_here(unsigned x) {
+    asm volatile("" : "+v"(x));
+    return x;
+}
+// A pointer every lane of the wave holds (the block's row group), read into scalar registers so it crosses the key loop
+// there rather than in vector registers. The same address.
+template <class T> __device__ __forceinline__ const T* wave_uniform_pointer(const T* p) {
+    const auto bits = reinterpret_cast<std::uintptr_t>(p);
+    const auto lo = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<int>(static_cast<unsigned>(bits))));
+    const auto hi = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<int>(static_cast<unsigned>(bits >> 32U))));
+    return reinterpret_cast<const T*>((static_cast<std::uintptr_t>(hi) << 32U) | lo);
 }
 [[maybe_unused]] __device__ unsigned block_exclusive(unsigned v, unsigned* waves, unsigned& total) {
     const unsigned lane = threadIdx.x % 32U, wave = threadIdx.x / 32U;
@@ -607,10 +631,10 @@ __device__ __forceinline__ void attend_body(const Views<Rows>& v, const std::uin
     float score_scale;
     f16x16 qf[8];
     {
-        const float* q = v.q_gate[r] + static_cast<std::uint64_t>(head) * 2U * kDim;
+        const auto q = v.query(r) + static_cast<std::uint64_t>(head) * 2U * kDim;
         float peak = 0.0F;
         for (unsigned i = half * (kDim / 2U); i < (half + 1U) * (kDim / 2U); i += 4U) {
-            const float4 x = *reinterpret_cast<const float4*>(q + i);
+            const float4 x = query4(q, i);
             peak = fmaxf(peak, fmaxf(fmaxf(fabsf(x.x), fabsf(x.y)), fmaxf(fabsf(x.z), fabsf(x.w))));
         }
         peak = fmaxf(peak, swap16(peak));
@@ -622,7 +646,7 @@ __device__ __forceinline__ void attend_body(const Views<Rows>& v, const std::uin
         for (unsigned k = 0; k < 8U; ++k)
 #pragma unroll
             for (unsigned i = 0; i < 16U; i += 4U) {
-                const float4 x = *reinterpret_cast<const float4*>(q + fh * (kDim / 2U) + 16U * k + i);
+                const float4 x = query4(q, fh * (kDim / 2U) + 16U * k + i);
                 qf[k][i] = static_cast<_Float16>(x.x * scale); qf[k][i + 1U] = static_cast<_Float16>(x.y * scale);
                 qf[k][i + 2U] = static_cast<_Float16>(x.z * scale); qf[k][i + 3U] = static_cast<_Float16>(x.w * scale);
             }
@@ -652,7 +676,7 @@ __device__ __forceinline__ void attend_body(const Views<Rows>& v, const std::uin
     }
     if (splits == 1U) {
         // One slice: combine_kernel's arithmetic for one split, in place.
-        const float* gate_in = v.q_gate[r] + static_cast<std::uint64_t>(head) * 2U * kDim + kDim;
+        const auto gate_in = v.query(r) + static_cast<std::uint64_t>(head) * 2U * kDim + kDim;
         auto out = v.image(r) + static_cast<std::uint64_t>(head) * kDim;
 #pragma unroll
         for (unsigned n = 0; n < 8U; ++n)
@@ -861,6 +885,7 @@ __device__ __forceinline__ void attend_occ_body(const Views<Rows>& v, const std:
         return;
     }
 
+    const Views<Rows>& rows = *wave_uniform_pointer(&v); // the epilogue's row-group pointer
     const unsigned grp = w / 2U, fh = w % 2U; // column group, feature half
     const unsigned row = col % TR, head = kvh * per_kv + hg * HG + grp * HPW + col / TR, r = r0 + row;
     // Q of this lane's column: a power-of-two scale from the largest |q| of the 256 features (the lane pair
@@ -868,10 +893,10 @@ __device__ __forceinline__ void attend_occ_body(const Views<Rows>& v, const std:
     float score_scale;
     f16x16 qf[8];
     {
-        const float* q = v.q_gate[r] + static_cast<std::uint64_t>(head) * 2U * kDim;
+        const auto q = v.query(r) + static_cast<std::uint64_t>(head) * 2U * kDim;
         float peak = 0.0F;
         for (unsigned i = half * (kDim / 2U); i < (half + 1U) * (kDim / 2U); i += 4U) {
-            const float4 x = *reinterpret_cast<const float4*>(q + i);
+            const float4 x = query4(q, i);
             peak = fmaxf(peak, fmaxf(fmaxf(fabsf(x.x), fabsf(x.y)), fmaxf(fabsf(x.z), fabsf(x.w))));
         }
         peak = fmaxf(peak, swap16(peak));
@@ -883,7 +908,7 @@ __device__ __forceinline__ void attend_occ_body(const Views<Rows>& v, const std:
         for (unsigned k = 0; k < 8U; ++k) {
 #pragma unroll
             for (unsigned i = 0; i < 16U; i += 4U) {
-                const float4 x = *reinterpret_cast<const float4*>(q + fh * (kDim / 2U) + 16U * k + i);
+                const float4 x = query4(q, fh * (kDim / 2U) + 16U * k + i);
                 qf[k][i] = static_cast<_Float16>(x.x * scale); qf[k][i + 1U] = static_cast<_Float16>(x.y * scale);
                 qf[k][i + 2U] = static_cast<_Float16>(x.z * scale); qf[k][i + 3U] = static_cast<_Float16>(x.w * scale);
             }
@@ -909,10 +934,13 @@ __device__ __forceinline__ void attend_occ_body(const Views<Rows>& v, const std:
         strix::attn_core::selected_flash_step<SelectedFlashPolicy<Int8>, Share>(qf, acc, k_lds[buf], v_lds[buf], xch[grp], col, half,
             fh, lane, m_run, l_run, SelectedFlashPolicy<Int8>{meta, bit, visible, weights, half, score_scale, scale_lds[Int8 ? buf : 0U]});
     }
+    // r and head again from col (live in the loop) and wave-uniform terms: nothing else is held across the loop.
+    const unsigned out_col = rederive_here(col);
+    const unsigned out_r = r0 + out_col % TR, out_head = kvh * per_kv + hg * HG + grp * HPW + out_col / TR;
     if (splits == 1U) {
         // One slice: combine_kernel's arithmetic for one split, in place.
-        const float* gate_in = v.q_gate[r] + static_cast<std::uint64_t>(head) * 2U * kDim + kDim;
-        auto out = v.image(r) + static_cast<std::uint64_t>(head) * kDim;
+        const auto gate_in = rows.query(out_r) + static_cast<std::uint64_t>(out_head) * 2U * kDim + kDim;
+        auto out = rows.image(out_r) + static_cast<std::uint64_t>(out_head) * kDim;
 #pragma unroll
         for (unsigned n = 0; n < 8U; ++n)
 #pragma unroll
@@ -924,7 +952,7 @@ __device__ __forceinline__ void attend_occ_body(const Views<Rows>& v, const std:
             }
         return;
     }
-    float* partial = v.scratch[r] + (static_cast<std::uint64_t>(split) * heads + head) * kPartial;
+    float* partial = rows.scratch[out_r] + (static_cast<std::uint64_t>(split) * heads + out_head) * kPartial;
     if (fh == 0U && half == 0U) { partial[0] = m_run; partial[1] = l_run; }
 #pragma unroll
     for (unsigned n = 0; n < 8U; ++n)
@@ -962,7 +990,7 @@ __global__ __launch_bounds__(256) void combine_kernel(Views<Rows> v, std::uint32
             o += partial[s * stride + 2U + d] * f;
         }
     const float attn = round_bf16(l > 0.0F ? o / l : 0.0F);
-    const float gate = round_bf16(1.0F / (1.0F + expf(-v.q_gate[r][static_cast<std::uint64_t>(head) * 2U * kDim + kDim + d])));
+    const float gate = round_bf16(1.0F / (1.0F + expf(-v.query(r)[static_cast<std::uint64_t>(head) * 2U * kDim + kDim + d])));
     v.image(r)[static_cast<std::uint64_t>(head) * kDim + d] = round_bf16(attn * gate);
 }
 } // namespace qsa_fast

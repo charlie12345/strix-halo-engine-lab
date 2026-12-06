@@ -1,4 +1,6 @@
 #include "cuda/core/moe_trellis.cuh"
+#include "strix/model/bind.hpp"
+#include "strix/model_data/glm_5_3_flash.hpp"
 #include "../operation_spec.hpp"
 #include "reference.hpp"
 #include <fstream>
@@ -13,6 +15,7 @@ namespace n = strix::cuda::core::trellis_ops;
 using strix::glm::rtxpf::cutlass_identity;
 using strix::glm::rtxpf::identity;
 using namespace n;
+static constexpr unsigned glm_top_k=strix::model::narrow<unsigned>(strix::model_data::glm_5_3_flash::moe::top_k);
 using namespace strix::glm::rtxpf::bench;
 void ck(cudaError_t e) { if(e!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(e)); }
 void need(bool b,const char* s) { if(!b)throw std::runtime_error(s); }
@@ -41,7 +44,7 @@ struct Weights {
             file.open(path,std::ios::binary);need(bool(file),"weights archive open");char magic[8];read(file,magic,8);need(std::string(magic,8)=="GLMNAT01","archive magic");
             read(file,&e,1);read(file,&h,1);read(file,&i,1);
         } else { e=kind=="routed"?288:1;i=kind=="dense"?12288:2048;if(smoke){e=kind=="routed"?33:1;h=i=128;} }
-        need((e==1||(e>=8&&e<=288))&&h>=128&&h<=16384&&i>=128&&i<=16384&&h%128==0&&i%128==0,"archive dimensions");
+        need((e==1||(e>=glm_top_k&&e<=expert_capacity))&&h>=128&&h<=16384&&i>=128&&i<=16384&&h%128==0&&i%128==0,"archive dimensions");
         std::mt19937 rng(20261027);
         auto make=[&](unsigned in,unsigned out) {
             unsigned bits=kind=="dense"?5:kind=="shared"?6:4;
@@ -63,7 +66,7 @@ struct Weights {
 };
 struct Events {
     Profile p{};cudaEvent_t begin,end;unsigned groups;
-    explicit Events(unsigned e):groups((e+15)/16) {
+    explicit Events(unsigned e):groups((e+group_size-1)/group_size) {
         ck(cudaEventCreate(&begin));ck(cudaEventCreate(&end));
         for(unsigned j=0;j<groups;++j)for(auto ptr:{&p.begin[j],&p.decoded[j],&p.gate_up[j],&p.down[j],
             &p.decode_start[j],&p.ready[j],&p.input[j],&p.gu_start[j],&p.gu_gemm[j],&p.swiglu[j],&p.down_input[j],&p.down_start[j],&p.down_gemm[j]})ck(cudaEventCreate(ptr));
@@ -78,11 +81,11 @@ struct Execution {
         if(!enabled)return;
         ck(cudaStreamCreateWithFlags(&e.decode_stream,cudaStreamNonBlocking));
         ck(cudaEventCreate(&e.dispatch));
-        for(unsigned j=0;j<18;++j){ck(cudaEventCreate(&e.ready[j]));ck(cudaEventCreate(&e.retired[j]));}
+        for(unsigned j=0;j<event_groups;++j){ck(cudaEventCreate(&e.ready[j]));ck(cudaEventCreate(&e.retired[j]));}
         ck(prepare_cutlass(e));
     }
     ~Execution(){if(e.decode_stream){cudaStreamDestroy(e.decode_stream);cudaEventDestroy(e.dispatch);
-        for(unsigned j=0;j<18;++j){cudaEventDestroy(e.ready[j]);cudaEventDestroy(e.retired[j]);}}}
+        for(unsigned j=0;j<event_groups;++j){cudaEventDestroy(e.ready[j]);cudaEventDestroy(e.retired[j]);}}}
 };
 struct Opt {
     std::string weights,histogram,routes,input,kind="routed",path="legacy";
@@ -91,16 +94,16 @@ struct Opt {
 void run_bench(const Opt& o) {
     Weights w(o.weights,o.kind,o.smoke);
     bool c1=o.path=="cutlass"; Execution execution(c1);
-    need(o.kind=="routed"?w.e>=8:w.e==1,"archive expert count differs from requested kind");
+    need(o.kind=="routed"?w.e>=glm_top_k:w.e==1,"archive expert count differs from requested kind");
     std::printf("source=%s kind=%s experts=%u H=%u I=%u identity=%s reference=scalar-FP32-fma exact-decoded-FP16\n",o.weights.empty()?"synthetic":"model-archive",o.kind.c_str(),w.e,w.h,w.i,c1?cutlass_identity:identity);
-    unsigned routes=w.e==1?1:8;
+    unsigned routes=w.e==1?1:glm_top_k;
     std::mt19937 rng(20261027);
     for(unsigned C:o.smoke?std::vector<unsigned>{1,17,257}:o.rows?std::vector<unsigned>{o.rows}:std::vector<unsigned>{1024,8192,32768}) {
         std::vector<float> x(std::size_t(C)*w.h);
         std::normal_distribution<float> normal(0,0.05f);for(auto& v:x)v=normal(rng);
         if(!o.input.empty()){std::ifstream f(o.input,std::ios::binary);read(f,x.data(),x.size());need(f.peek()==EOF,"input trailing bytes (use one shape per file)");}
         Buffer xd(x.size()*4),yd(x.size()*4);upload(xd.as<float>(),x);
-        std::size_t bytes=c1?workspace_bytes_cutlass(C,w.e,w.h,w.i):routes==1?workspace_bytes_dense(C,w.h,w.i):workspace_bytes(C,w.e,w.h,w.i);Buffer ws(bytes);
+        std::size_t bytes=c1?workspace_bytes_cutlass(C,w.e,w.h,w.i,routes):routes==1?workspace_bytes_dense(C,w.h,w.i):workspace_bytes(C,w.e,w.h,w.i,routes);Buffer ws(bytes);
         Buffer idd(std::size_t(C)*routes*4),wd(std::size_t(C)*routes*4);
         std::vector<float> weights(std::size_t(C)*routes,routes==1?1.f:2.5f/routes);
         std::vector<U32> ids(std::size_t(C)*routes);
@@ -118,7 +121,7 @@ void run_bench(const Opt& o) {
             if(!o.routes.empty()){std::ifstream f(o.routes,std::ios::binary);read(f,ids.data(),ids.size());read(f,weights.data(),weights.size());need(f.peek()==EOF,"routes trailing bytes");}
             for(unsigned r=0;r<C;++r)for(unsigned s=0;s<routes;++s){need(ids[r*routes+s]<w.e && std::isfinite(weights[r*routes+s]),"invalid route");for(unsigned t=0;t<s;++t)need(ids[r*routes+s]!=ids[r*routes+t],"duplicate route");}
             upload(idd.as<U32>(),ids);upload(wd.as<float>(),weights);
-            Call call{C,w.e,w.h,w.i,xd.as<float>(),idd.as<U32>(),wd.as<float>(),w.descriptors->as<Expert>(),yd.as<float>()};
+            Call call{C,w.e,w.h,w.i,routes,xd.as<float>(),idd.as<U32>(),wd.as<float>(),w.descriptors->as<Expert>(),yd.as<float>()};
             Events ev(w.e);
             auto enqueue_call=[&](bool profile){if(c1)ck(enqueue_cutlass(call,ws.p,bytes,0,execution.e,profile?&ev.p:nullptr));else if(routes==1)ck(enqueue_dense(C,w.h,w.i,call.x,call.matrices,call.y,ws.p,bytes,0,profile?&ev.p:nullptr));else ck(enqueue(call,ws.p,bytes,0,profile?&ev.p:nullptr));};
             enqueue_call(false);ck(cudaDeviceSynchronize());
@@ -210,7 +213,7 @@ void run_bench(const Opt& o) {
             }
             std::vector<float> y(x.size()),input(x.begin(),x.begin()+w.h);
             ck(cudaMemcpy(y.data(),yd.p,y.size()*4,cudaMemcpyDeviceToHost));
-            auto ref=moe(input,w.host,routes==8?ids.data():nullptr,routes==8?weights.data():nullptr,routes);
+            auto ref=moe(input,w.host,w.e!=1?ids.data():nullptr,w.e!=1?weights.data():nullptr,routes);
             metrics(y.data(),ref.data(),w.h,"CPU-scalar-full-row-0");
             // Same inputs twice: a deterministic-merge diagnostic, independent
             // of the statistical comparison with the scalar arithmetic.

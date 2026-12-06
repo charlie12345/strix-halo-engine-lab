@@ -1,6 +1,19 @@
 #include "attn_core/index_score_band.hpp"
 #include "attn_core/index_score_tile.hpp"
+#include "attn_core/head_shape_members.hpp"
 #include "attn_core/indexed_key_walk.hpp"
+#include "attn_core/paged_kv_policy.hpp"
+#include "attn_core/select_index_shape.hpp"
+#include "strix/model/bind.hpp"
+#include "strix/model_data/deepseek_v4_1_flash.hpp"
+#include "strix/model_data/ernie_5_5_flash_preview.hpp"
+#include "strix/model_data/glm_5_3_flash.hpp"
+#include "strix/model_data/inkling2_mini.hpp"
+#include "strix/model_data/minimax_m3_1_flash.hpp"
+#include "strix/model_data/nemotron_3_5_bolt_e4b.hpp"
+#include "strix/model_data/qwen3_8_27b.hpp"
+#include "strix/model_data/qwen3_8_flash_next.hpp"
+#include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "moe_core/grouped_f16_skew.hpp"
 
 #include <algorithm>
@@ -166,6 +179,82 @@ void walk() {
     }
 }
 
+// Every described GQA head shape against the compiled shared-attention members (head_shape_members.hpp): the set
+// predicate admits exactly the shapes the former literal gates admitted (D128 G3 single-query accumulator, D128 WMMA
+// decode and packed HIP KV store, D512 G4 grouped split-K body, D256 long key walk), so no model's route changes.
+// GLM (KDA / MLA / selected heads, no KV-head group) and HY4 (no dimension table) describe no GQA shape here.
+void descriptor_members() {
+    namespace md = strix::model_data;
+    namespace hm = strix::attn_core::head_members;
+    struct Row {
+        const char* name;
+        hm::HeadShape shape;
+        bool single, wmma, store, split, walk; // admitted by the former literal gates
+    };
+    const auto gqa = [](std::int64_t head_dim, std::int64_t query_heads, std::int64_t kv_heads) {
+        return hm::HeadShape{unsigned(head_dim), unsigned(query_heads / kv_heads)};
+    };
+    const Row rows[] = {
+        {"qwen3.8-flash-next", gqa(md::qwen3_8_flash_next::dims::head_dim, md::qwen3_8_flash_next::dims::n_heads,
+                                   md::qwen3_8_flash_next::dims::n_kv_heads), false, false, false, false, true},
+        {"qwen4-35b-a3b", gqa(md::qwen4_35b_a3b::dims::head_dim, md::qwen4_35b_a3b::dims::n_heads,
+                              md::qwen4_35b_a3b::dims::n_kv_heads), false, false, false, false, true},
+        {"qwen3.8-27b", gqa(md::qwen3_8_27b::attention::full::head_dim, md::qwen3_8_27b::attention::full::heads,
+                            md::qwen3_8_27b::attention::full::kv_heads), false, false, false, false, true},
+        {"inkling2-mini", gqa(md::inkling2_mini::dims::head_dim, md::inkling2_mini::dims::heads,
+                              md::inkling2_mini::dims::kv_heads), true, true, true, false, false},
+        {"minimax-m3.1-flash", gqa(md::minimax_m3_1_flash::dims::head_dim, md::minimax_m3_1_flash::dims::n_heads,
+                                   md::minimax_m3_1_flash::dims::n_kv_heads), false, true, true, false, false},
+        {"deepseek-v4.1-flash", gqa(md::deepseek_v4_1_flash::dims::head_dim, md::deepseek_v4_1_flash::dims::n_heads,
+                                    md::deepseek_v4_1_flash::dims::n_kv_heads), false, false, false, false, false},
+        {"ernie-5.5-flash-preview", gqa(md::ernie_5_5_flash_preview::dims::head_dim,
+                                        md::ernie_5_5_flash_preview::dims::n_heads,
+                                        md::ernie_5_5_flash_preview::dims::n_kv_heads), false, false, false, false, false},
+        {"nemotron-3.5-bolt-e4b sliding", gqa(md::nemotron_3_5_bolt_e4b::dims::head_dim,
+                                              md::nemotron_3_5_bolt_e4b::dims::n_heads,
+                                              md::nemotron_3_5_bolt_e4b::dims::n_kv_heads), false, false, false, false, true},
+        {"nemotron-3.5-bolt-e4b global", {unsigned(md::nemotron_3_5_bolt_e4b::dims::global_head_dim),
+                                          unsigned(md::nemotron_3_5_bolt_e4b::attention::group)},
+         false, false, false, true, false},
+    };
+    for (const auto& r : rows) {
+        const unsigned d = r.shape.dim, g = r.shape.group;
+        const bool single = hm::SingleQueryAccumulator::contains(d, g), wmma = hm::HipDecodeWmma::contains_dim(d);
+        const bool store = paged_kv::hip_packed_store(d), split = hm::GroupedSplitDecode::contains(d, g);
+        const bool walk = long_key_walk(true, d, kLongKeyWalkContext);
+        // The former literals, evaluated on the same descriptor values.
+        require(single == (d == 128U && g == 3U) && wmma == (d == 128U) && store == (d == 128U) &&
+                    split == (d == 512U && g == 4U) && walk == (d == 256U), "member set differs from the former gate");
+        require(single == r.single && wmma == r.wmma && store == r.store && split == r.split && walk == r.walk,
+                "descriptor admission changed");
+        std::printf("members %s D%u G%u single=%d wmma=%d store=%d split=%d walk=%d\n", r.name, d, g,
+                    int(single), int(wmma), int(store), int(split), int(walk));
+    }
+}
+
+// Index score forms (attn_core/select_index_shape.hpp): the compiled shapes against every described index.
+void descriptor_index_shapes() {
+    namespace md = strix::model_data;
+    namespace si = strix::attn_core::select_index;
+    using strix::model::narrow;
+    struct Index { const char* name; std::int64_t heads, dim; bool relu, weighted; };
+    const Index rows[] = {
+        {"qwen3.8-flash-next", md::qwen3_8_flash_next::indexer::n_heads, md::qwen3_8_flash_next::indexer::head_dim, true, false},
+        {"qwen4-35b-a3b", md::qwen4_35b_a3b::indexer::n_heads, md::qwen4_35b_a3b::indexer::head_dim, true, false},
+        {"deepseek-v4.1-flash", md::deepseek_v4_1_flash::attention::index_n_heads,
+         md::deepseek_v4_1_flash::attention::index_head_dim, false, true},
+        {"glm-5.3-flash", md::glm_5_3_flash::attention::select::heads, md::glm_5_3_flash::attention::select::head_dim,
+         false, true},
+    };
+    for (const auto& r : rows) {
+        const unsigned h = narrow<unsigned>(r.heads), d = narrow<unsigned>(r.dim);
+        require(si::relu_member(h, d) == r.relu && si::weighted_member(h, d) == r.weighted, "index form membership");
+        std::printf("index %s H%u D%u relu=%d weighted=%d\n", r.name, h, d, int(r.relu), int(r.weighted));
+    }
+    namespace mm = md::minimax_m3_1_flash::dims;
+    require(si::block_max_member(narrow<unsigned>(mm::index_q / mm::index_heads)), "MiniMax block-max key dim");
+}
+
 void moe() {
     using strix::moe_core::GroupedF16Skew128;
     using Ring = GroupedF16Skew128::Ring;
@@ -207,8 +296,11 @@ int main() try {
     scores_and_indices<8>({0U, 1U, 31U, 32U, 33U, 63U, 64U, 97U});
     band_and_double_buffer();
     walk();
+    descriptor_members();
+    descriptor_index_shapes();
     moe();
-    std::puts("PASS flash tiles score/index bytes, band cuts, WMMA banks, d256 key walk, MoE K16 order");
+    std::puts("PASS flash tiles score/index bytes, band cuts, WMMA banks, d256 key walk, descriptor head members, "
+              "MoE K16 order");
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr, "FAIL flash tiles: %s\n", e.what());

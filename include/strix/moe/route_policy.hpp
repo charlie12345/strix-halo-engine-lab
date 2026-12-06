@@ -52,7 +52,8 @@ inline constexpr unsigned kGfx1151RouteMaxTopK = 16U;
 
 // Experts per lane of the gfx1151 route tree: the 256 lanes own `Experts / 256` experts each (lane, lane + 256). 2 = the
 // 512-expert instance (kGfx1151RouteExperts, every existing engine); 1 = a 256-expert model (Qwen4-35B-A3B). The existing
-// constants and validate(policy) stay 512-only; validate(policy, experts) admits the other instance.
+// constants and validate(policy) stay 512-only (kernels bound to that instance); validate(policy, experts) admits the
+// other instance, validate_instance(policy) the instance of the policy's own expert count (the host references).
 template <unsigned Experts>
 struct Gfx1151RouteShape {
     static constexpr unsigned lanes = kGfx1151RouteLanes, experts = Experts, per_lane = Experts / kGfx1151RouteLanes;
@@ -105,6 +106,17 @@ constexpr const char* validate(const RoutePolicy& p, unsigned gfx1151_experts) {
     return nullptr;
 }
 constexpr const char* validate(const RoutePolicy& p) { return validate(p, kGfx1151RouteExperts); }
+// The gfx1151 route tree instance a policy's own expert count binds (Gfx1151RouteShape: one or two experts per lane),
+// else 0 (no instance: a gfx1151_v1 policy is rejected).
+constexpr unsigned gfx1151_route_instance_experts(std::uint32_t experts) {
+    return experts == kGfx1151RouteExperts || experts == kGfx1151RouteExpertsOnePerLane ? experts : 0U;
+}
+// Validation of the host references: the expert count and top_k come from the policy (the model descriptor), so a
+// gfx1151_v1 policy is checked against the tree instance of its own expert count. Kernels bound to one instance keep
+// validate(policy, Experts) / validate(policy).
+constexpr const char* validate_instance(const RoutePolicy& p) {
+    return validate(p, gfx1151_route_instance_experts(p.experts));
+}
 
 namespace detail {
 inline void route_word_is_not_an_enumerator() {}  // not constexpr on purpose: reaching it is a compile error
@@ -290,7 +302,7 @@ void route_score_planes_ref(RouteScorePlanes<Stride> planes, std::span<std::uint
 
 inline void validate_route_row(const RoutePolicy& p, std::size_t scores, std::size_t bias,
                                std::size_t ids, std::size_t weights) {
-    if (const char* why = validate(p)) throw std::invalid_argument(why);
+    if (const char* why = validate_instance(p)) throw std::invalid_argument(why);
     if (scores < p.experts || (p.selection_bias && bias < p.experts) || ids < p.top_k || weights < p.top_k)
         throw std::invalid_argument("route policy: row spans are smaller than the policy");
 }
@@ -410,23 +422,34 @@ void route_split_logits_ref(const RoutePolicy& policy,
     route_select_split_ref(policy, first, first, bias, gains, ids, weights, summed_renorm_floor);
 }
 
-// CPU oracle for the gfx1151 softmax tree. The callable binds the engine's exp
-// implementation and tables.
-template <class Exp>
-void route_gfx1151_scores_ref(std::span<const float, kGfx1151RouteExperts> logits,
-                             std::span<float, kGfx1151RouteExperts> scores, const Exp& exp) {
+// CPU oracle for the gfx1151 softmax tree of the Experts instance (Gfx1151RouteShape): lane l folds its experts
+// l, l + 256 (two per lane) into (0 + p[l]) + p[l + 256], or 0 + p[l] (one per lane), then the 128-to-1 halving sum over
+// the lanes. The callable binds the engine's exp implementation and tables.
+template <unsigned Experts, class Exp>
+void route_gfx1151_shape_scores_ref(std::span<const float, Experts> logits, std::span<float, Experts> scores,
+                                    const Exp& exp) {
+    constexpr unsigned per_lane = Gfx1151RouteShape<Experts>::per_lane;
     float maximum = -std::numeric_limits<float>::infinity();
     for (const float z : logits) maximum = std::fmax(maximum, z);
     std::array<float, kGfx1151RouteLanes> partial{};
     for (unsigned lane = 0; lane < kGfx1151RouteLanes; ++lane) {
-        const auto upper = lane + kGfx1151RouteLanes;
         scores[lane] = exp(logits[lane] - maximum);
-        scores[upper] = exp(logits[upper] - maximum);
-        partial[lane] = (0.0F + scores[lane]) + scores[upper];
+        if constexpr (per_lane == 2U) {
+            const auto upper = lane + kGfx1151RouteLanes;
+            scores[upper] = exp(logits[upper] - maximum);
+            partial[lane] = (0.0F + scores[lane]) + scores[upper];
+        } else {
+            partial[lane] = 0.0F + scores[lane];
+        }
     }
     for (unsigned stride = kGfx1151RouteLanes / 2U; stride != 0U; stride >>= 1U)
         for (unsigned lane = 0; lane < stride; ++lane) partial[lane] = partial[lane] + partial[lane + stride];
     for (float& score : scores) score = score / partial[0];
+}
+template <class Exp>
+void route_gfx1151_scores_ref(std::span<const float, kGfx1151RouteExperts> logits,
+                             std::span<float, kGfx1151RouteExperts> scores, const Exp& exp) {
+    route_gfx1151_shape_scores_ref<kGfx1151RouteExperts>(logits, scores, exp);
 }
 
 // Reuse one score buffer over token-major rows. Weights retain the order and
@@ -434,7 +457,7 @@ void route_gfx1151_scores_ref(std::span<const float, kGfx1151RouteExperts> logit
 template <class Math>
 void route_rows_ref(const RoutePolicy& policy, std::span<const float> logits, std::span<const float> bias,
                     std::span<std::uint32_t> ids, std::span<float> weights) {
-    if (const char* why = validate(policy)) throw std::invalid_argument(why);
+    if (const char* why = validate_instance(policy)) throw std::invalid_argument(why);
     const auto rows = logits.size() / policy.experts;
     if (logits.size() % policy.experts != 0 || (policy.selection_bias && bias.size() != policy.experts) ||
         ids.size() % policy.top_k != 0 || ids.size() / policy.top_k != rows || weights.size() != ids.size()) {
@@ -445,10 +468,14 @@ void route_rows_ref(const RoutePolicy& policy, std::span<const float> logits, st
     for (std::size_t row = 0; row < rows; ++row) {
         const auto first = row * policy.top_k;
         const auto input = logits.subspan(row * policy.experts, policy.experts);
-        if (policy.math == RouteMath::gfx1151_v1)
-            route_gfx1151_scores_ref(input.first<kGfx1151RouteExperts>(),
-                                     std::span{scores}.first<kGfx1151RouteExperts>(),
-                                     [](float z) { return Math::exp(z); });
+        const auto exp = [](float z) { return Math::exp(z); };
+        // The tree instance of the policy's expert count (validate_instance admitted it).
+        if (policy.math == RouteMath::gfx1151_v1 && policy.experts == kGfx1151RouteExperts)
+            route_gfx1151_shape_scores_ref<kGfx1151RouteExperts>(input.first<kGfx1151RouteExperts>(),
+                                                                 std::span{scores}.first<kGfx1151RouteExperts>(), exp);
+        else if (policy.math == RouteMath::gfx1151_v1)
+            route_gfx1151_shape_scores_ref<kGfx1151RouteExpertsOnePerLane>(
+                input.first<kGfx1151RouteExpertsOnePerLane>(), std::span{scores}.first<kGfx1151RouteExpertsOnePerLane>(), exp);
         else route_scores_ref<Math>(policy.score, input, scores);
         route_select_ref(policy, scores, bias, ids.subspan(first, policy.top_k), weights.subspan(first, policy.top_k));
     }

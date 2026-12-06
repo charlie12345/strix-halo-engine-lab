@@ -1,4 +1,5 @@
 #include "exec/cuda_decode_wr2.hpp"
+#include "cuda/core/moe_r1_bound.hpp"
 #include "strix/cuda_core/attention.hpp"
 
 #include <algorithm>
@@ -261,7 +262,7 @@ void state_fixture(const exec::StepBlock& step, const exec::StepBlock* device_st
     require(changed, "FP16 query residual did not reach the output");
 }
 
-constexpr unsigned experts = 32U, top = packed::kStepTopK;
+constexpr unsigned experts = 32U, top = strix::cuda::core::r1_bound::kStepTopK;
 
 struct RoutePolicy {
     static constexpr moe::RoutePolicy value{moe::RouteScore::sigmoid, true, moe::RouteKey::ordered_bits,
@@ -321,8 +322,8 @@ void moe_fixture(const exec::StepBlock& step, const exec::StepBlock* device_step
         "cuda-sm120-checked-wave-route-fixture"), rows, stream);
     const packed::StepArgs args{device_step, {matrices.data, ids.wide.data, weights.wide.data, status.wide.data,
         input.data, activation.wide.data, output.wide.data, experts, width, width, 3.0F, 2.0F}};
-    launch(bind_step(StepPackedGateUp{args, Format}, rows), rows, stream);
-    launch(bind_step(StepPackedDownCombine{args, Format}, rows), rows, stream);
+    launch(bind_step(StepPackedGateUp{args, Format, top}, rows), rows, stream);
+    launch(bind_step(StepPackedDownCombine{args, Format, top}, rows), rows, stream);
     for (unsigned r = 0; r < rows; ++r) {
         if (!exec::step_row_valid(step, r)) continue;
         auto* row_ids = ids.serial.data + r * top;

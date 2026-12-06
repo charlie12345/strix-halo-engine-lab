@@ -7,6 +7,7 @@
 #include "strix/hip_runtime_launchers.hpp"
 #include "strix/launch_dispatch.hpp"
 #include "strix/model_contract.hpp"
+#include "strix/model_data/qwen3_8_flash_next.hpp"
 #include "strix/recurrent_state_type.hpp"
 
 #include <cstdint>
@@ -16,6 +17,25 @@
 namespace strix {
 
 class HipGdnIslands;
+
+// Compiled GDN head geometry of the prepared-window, prefill-row and known-window kernels: their lane mapping (4 keys per
+// lane x 32 lanes), the 128-row state tile staging and the register conv window are instantiated from it. A contract
+// whose gdn key/value head dim or conv taps differ declines those routes through admits(); the dense value width (out
+// projection K, CORE16 scratch row) is value_heads x value_head_dim.
+template <std::uint32_t KeyHeadDim, std::uint32_t ValueHeadDim, std::uint32_t ConvKernel>
+struct HipGdnHeadDims {
+    static constexpr std::uint32_t key_head_dim = KeyHeadDim, value_head_dim = ValueHeadDim, conv_kernel = ConvKernel;
+    [[nodiscard]] static constexpr bool admits(std::uint64_t key, std::uint64_t value, std::uint64_t taps) {
+        return key == key_head_dim && value == value_head_dim && taps == conv_kernel;
+    }
+    [[nodiscard]] static constexpr std::uint64_t value_width(std::uint64_t value_heads) { return value_heads * value_head_dim; }
+};
+// Instantiated from the descriptor (models/qwen3.8-flash-next.toml -> strix/model_data). Every descriptor that reaches
+// these routes today uses the same instance (tests/gdn_dims_trait_tests.cpp pins Qwen3.8 Flash Next, Qwen4-35B-A3B and
+// Qwen3.8-27B against it), so one compiled instance serves them all.
+using HipGdnWindowDims = HipGdnHeadDims<static_cast<std::uint32_t>(model_data::qwen3_8_flash_next::gdn::key_head_dim),
+    static_cast<std::uint32_t>(model_data::qwen3_8_flash_next::gdn::value_head_dim),
+    static_cast<std::uint32_t>(model_data::qwen3_8_flash_next::gdn::conv_kernel)>;
 
 struct HipGdnLauncherConfig {
     ModelContract model =

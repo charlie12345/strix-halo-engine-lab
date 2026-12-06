@@ -19,7 +19,19 @@ template <unsigned Rows> struct QsaRowsStoreViews {
     const float* v[Rows];
     std::uint64_t position[Rows];
     std::uint16_t* journal; // optional [Rows][index_dim] raw keys for the tail commit
+    bool compact_kv = false;
 };
+template <unsigned Rows>
+__device__ __forceinline__ void qsa_store_raw_key(const float* key, std::uint16_t* raw_state,
+    std::uint16_t* journal, std::uint64_t position, unsigned row, unsigned index_dim, unsigned feature) {
+    const auto bits = float_to_bf16(key[feature]);
+    raw_state[position * static_cast<std::uint64_t>(index_dim) + feature] = bits;
+    // The last tile replaces previous index keys in the prefill tail journal.
+    const auto tail = attn::norm_rope_append::journal_row<Rows>(row);
+    if (journal && tail != attn::norm_rope_append::no_journal_row)
+        journal[static_cast<std::uint64_t>(tail) * index_dim + feature] = bits;
+}
+
 template <unsigned Rows, bool Batch = false>
 __global__ void store_rows_kernel(QsaRowsStoreViews<Rows> single, std::uint16_t* raw_state,
     std::uint16_t* kv_state, std::uint32_t index_dim, std::uint32_t kv_width, const QsaRowsStoreViews<Rows>* groups = nullptr) {
@@ -31,20 +43,12 @@ __global__ void store_rows_kernel(QsaRowsStoreViews<Rows> single, std::uint16_t*
     const auto feature = static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const auto position = views.position[r];
     if (feature < index_dim) {
-        const auto bits = float_to_bf16(views.index_key[r][feature]);
-        raw_state[position * static_cast<std::uint64_t>(index_dim) + feature] = bits;
-        if constexpr (Rows <= 8U) {
-            if (views.journal) views.journal[static_cast<std::uint64_t>(r) * index_dim + feature] = bits;
-        } else {
-            // Prefill groups: the journal holds 8 row keys; the group's last 8-row tile writes
-            // them, as the last serial tile would (earlier tiles' keys are overwritten there).
-            if (views.journal && r >= Rows - 8U) views.journal[static_cast<std::uint64_t>(r - (Rows - 8U)) * index_dim + feature] = bits;
-        }
+        qsa_store_raw_key<Rows>(views.index_key[r], raw_state, views.journal, position, r, index_dim, feature);
     }
     if (feature < kv_width) {
-        const auto row = position * static_cast<std::uint64_t>(kv_width) * 2ULL;
-        kv_state[row + feature] = float_to_bf16(views.k[r][feature]);
-        kv_state[row + kv_width + feature] = float_to_bf16(views.v[r][feature]);
+        const auto row = attn::norm_rope_append::kv_row_offset(position, kv_width);
+        kv_state[row + feature] = float_to_bf16(strix::ConstRoundedStageImage{views.k[r], strix::kCompactPrefillStorage && views.compact_kv}[feature]);
+        kv_state[row + kv_width + feature] = float_to_bf16(strix::ConstRoundedStageImage{views.v[r], strix::kCompactPrefillStorage && views.compact_kv}[feature]);
     }
 }
 

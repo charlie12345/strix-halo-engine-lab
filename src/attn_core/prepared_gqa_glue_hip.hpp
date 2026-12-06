@@ -40,7 +40,7 @@ __device__ __forceinline__ void store_prepared_head(const PreparedGqaGlueArgs& a
 
 template <class Shape, kv::Form Form>
 __device__ __forceinline__ void store_paged_head(const PagedGlueArgs<Form>& args, unsigned head, bool key) {
-    static_assert(Shape::kHeadWidth == 128U);
+    static_assert(paged_kv::hip_packed_store(Shape::kHeadWidth));
     if (threadIdx.x >= 32U || paged_kv::failed_append(args.kv.failure)) return;
     const unsigned position = args.device_position ? *args.device_position : args.position;
     if (!prepared_kv_position_valid(args.kv, position)) return;
@@ -129,7 +129,7 @@ hipError_t enqueue_prepared_gqa_glue(const PreparedGqaGlueArgs& args, hipStream_
         return hipErrorInvalidValue;
     const bool wide = args.relative_image && prepared_gqa_glue_wide<Shape>(args);
     if (destination) {
-        if constexpr (Shape::kHeadWidth == 128U) {
+        if constexpr (paged_kv::hip_packed_store(Shape::kHeadWidth)) {
             if (!args.failure || !args.kv.failure || args.kv.slots == 0U ||
                 destination.pages.block_rows != attn::kv_grouped_rows::page_rows_for(destination.form))
                 return hipErrorInvalidValue;

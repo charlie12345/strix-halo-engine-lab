@@ -863,8 +863,14 @@ inline void validate_serving_prefix_cache_limits(const Options& options) {
 // (route_owned_beyond_mtp stays false). Every other --mtp* option of the parser (golden dump, metadata only,
 // sampling, n-gram modes, copy-wide rows, calibration rows, cohorts, draft profile/exact, bundle, prefill gate,
 // adaptive/k/spec) owns a route of its own.
-inline bool mtp_window_organization_option(std::string_view argument) {
+inline bool mtp_native_history_option(std::string_view argument,const char* acceptance) noexcept {
     if (argument=="--mtp-ngram-draft=first") return true;
+    if (!acceptance || std::string_view(acceptance)!="rejection") return false;
+    return argument=="--mtp-ngram-draft" || argument=="--mtp-ngram-draft=on" ||
+        argument=="--mtp-ngram-draft=ctx" || argument=="--mtp-ngram-draft=copy";
+}
+inline bool mtp_window_organization_option(std::string_view argument) {
+    if (mtp_native_history_option(argument,envcfg::lookup_unrecorded("STRIX_MTP_SAMPLED_ACCEPT"))) return true;
     const auto key = argument.substr(0, argument.find('='));
     for (const std::string_view option : {
         // 3. MTP sidecar, provenance and budgets.
@@ -2492,12 +2498,13 @@ inline Options parse_options(
         std::size_t prompt_tokens=0, leading_tokens=0;
         std::string prompt_ids_path;
         std::uint64_t generate=0;
+        const auto* acceptance=envcfg::lookup_unrecorded("STRIX_MTP_SAMPLED_ACCEPT");
         for (int i=0;i<argc;++i) {
             const std::string arg=argv[i];
             const auto eq=arg.find('=');
             const auto flag=std::string_view(arg).substr(0,eq);
             const bool sample_flag=serve::SamplingCli::matches(flag) || flag=="--mtp-sample-speculation";
-            const bool draft_policy_flag=arg=="--mtp-ngram-draft=first" || arg.starts_with("--mtp-confidence-cut=");
+            const bool draft_policy_flag=mtp_native_history_option(arg,acceptance) || arg.starts_with("--mtp-confidence-cut=");
             if (strix::session::speculation_opt_out_argument(arg)) {no_mtp=true;continue;}
             if (i>=2) {
                 if (value_next) {

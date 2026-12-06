@@ -280,6 +280,11 @@ void campaign_defaults_contract(){
     n.sampler_options.acceptance=strix::SampledAcceptance::coupled;
     require(!mtp_ngram_draft_admissible(n),"sampled coupled lookup is outside this admission");
     n.ngram_draft=false;
+    require(mtp_native_history_option("--mtp-ngram-draft=on","rejection") &&
+        mtp_native_history_option("--mtp-ngram-draft=ctx","rejection") &&
+        mtp_native_history_option("--mtp-ngram-draft=copy","rejection") &&
+        !mtp_native_history_option("--mtp-ngram-draft=ctx",nullptr),
+        "sampled history options can use the native MTP bundle without changing the prior greedy route");
     n.sample_options=false;n.cohort.push_back({});require(!mtp_ngram_draft_requested(n),"auto stays off with cohort requests");
     n.cohort.clear();n.golden_dump="g";require(!mtp_ngram_draft_requested(n),"auto stays off when dumping a golden");
     n.golden_dump.clear();

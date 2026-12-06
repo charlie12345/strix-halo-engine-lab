@@ -233,6 +233,86 @@ __device__ inline void store_mixed(lp::GemmQArgs args, lp::GemmQContract contrac
     }
 }
 
+// The fused W8A16 activation word: FP32 row pair -> BF16x2 with the same round-to-nearest-even as the separate
+// activation producer for finite input; rows past m read nothing.
+__device__ __forceinline__ std::uint32_t fused_a16_word(const lp::GemmQArgs& args, std::size_t row, std::size_t column) {
+    if (row >= args.m) return 0U;
+    const auto* activation = static_cast<const std::uint8_t*>(args.a.data) + row * args.a.row_stride_bytes;
+    const auto values = *reinterpret_cast<const float2*>(reinterpret_cast<const float*>(activation) + column);
+    return pack_bf16_pair(values.x, values.y);
+}
+
+// Fused W8A16 short-row pass (rows <= kTensorW8A16MaxRows: one M tile, grid.y = K partition). The four warps of a CTA
+// own four consecutive N tiles = 32 consecutive weight rows, so every K stage is ONE coalesced 32 x 256-byte code tile
+// staged by 16-byte cp.async into a kFusedStages ring (rows padded by 16 bytes: the fragment reads hit 16 distinct
+// banks). Each warp then runs exactly the MMA sequence of row_weight_dot<..., TightMixed> (same K order, B words built
+// from the same bytes by mixed_word, same activation words), so the output bits equal the unstaged body's. The code
+// image is immutable while resident: the first stages are issued before the PDL wait, the activation only after it.
+inline constexpr unsigned kFusedRows = kWarpsPerBlock * kTileN;
+inline constexpr unsigned kFusedStageK = 256U;
+inline constexpr unsigned kFusedPitch = kFusedStageK + 16U;
+inline constexpr unsigned kFusedStages = 3U;
+
+template <lp::Format A, lp::Format W>
+__device__ __forceinline__ void fused_a16_staged_dot(WarpTile tile, lp::GemmQArgs args, lp::RowWeightRange range,
+                                                     std::size_t cta_row, bool live, float (&acc)[1][4]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    static_assert(A == lp::Format::fp32 && kFusedStages >= 2U && kFusedStageK % 16U == 0U);
+    __shared__ __align__(16) std::uint8_t stage[kFusedStages][kFusedRows * kFusedPitch];
+    const auto* codes = static_cast<const std::uint8_t*>(args.b.data);
+    const auto stages = (range.end - range.first + kFusedStageK - 1U) / kFusedStageK;
+    const auto issue = [&](std::size_t s) {
+        if (s < stages) {
+            const auto k0 = range.first + s * kFusedStageK;
+            auto* slot = stage[s % kFusedStages];
+            constexpr unsigned chunks_per_row = kFusedStageK / 16U;
+            for (unsigned c = threadIdx.x; c < kFusedRows * chunks_per_row; c += kWarpsPerBlock * kWarpSize) {
+                const unsigned r = c / chunks_per_row, column = (c % chunks_per_row) * 16U;
+                const auto row = cta_row + r;
+                // range widths are multiples of 16: a chunk is wholly inside or outside the partition.
+                const bool valid = row < args.n && k0 + column < range.end;
+                cuda_core::cp_async_16(slot + r * kFusedPitch + column,
+                                       valid ? codes + row * args.b.row_stride_bytes + k0 + column : codes, valid);
+            }
+        }
+        cuda_core::cp_async_commit();  // an empty group keeps the pending count uniform
+    };
+    for (unsigned s = 0U; s + 1U < kFusedStages; ++s) issue(s);
+    cuda_core::pdl_wait();
+    const auto local = (threadIdx.x / kWarpSize) * kTileN + tile.group;
+    const bool row_live = tile.n + tile.group < args.n;
+    for (std::size_t s = 0U; s < stages; ++s) {
+        cuda_core::cp_async_wait_pending<static_cast<int>(kFusedStages) - 2>();
+        __syncthreads();
+        issue(s + kFusedStages - 1U);
+        if (!live) continue;
+        const auto* row_bytes = stage[s % kFusedStages] + local * kFusedPitch;
+        const auto k0 = range.first + s * kFusedStageK;
+        const auto end = k0 + kFusedStageK < range.end ? k0 + kFusedStageK : range.end;
+        for (auto base = k0; base < end; base += 16U) {
+            std::uint32_t b[2];
+            tile.weights<2U>(b, [&](std::size_t, unsigned j) {
+                if (!row_live) return std::uint32_t{0U};
+                const auto pair = *reinterpret_cast<const std::uint16_t*>(row_bytes + (base - k0) + j);
+                return mixed_word<A, W, true>(pair);
+            });
+            std::uint32_t a[4];
+            tile.activation<2U>(a, [&](std::size_t row, unsigned j) { return fused_a16_word(args, row, base + j); });
+            ptx::mma_bf16(acc[0], a[0], a[1], a[2], a[3], b[0], b[1]);
+        }
+    }
+    cuda_core::cp_async_wait_pending<0>();
+#else
+    (void)tile;
+    (void)args;
+    (void)range;
+    (void)cta_row;
+    (void)live;
+    (void)acc;
+    __trap();
+#endif
+}
+
 template <lp::Format A, lp::Format W, unsigned TilesM, bool Group6, bool TightMixed = false, bool PostScale = false>
 __device__ __forceinline__ void row_weight_dot(WarpTile tile, lp::GemmQArgs args, lp::RowWeightRange range,
                                                float (&acc)[TilesM][4]) {
@@ -280,18 +360,14 @@ __device__ __forceinline__ void row_weight_dot(WarpTile tile, lp::GemmQArgs args
                 next.m += m * kTileM;
                 std::uint32_t a[4];
                 next.activation<2U>(a, [&](std::size_t row, unsigned j) {
-                    if constexpr (A == lp::Format::fp32) {
+                    if constexpr (A == lp::Format::fp32 && TightMixed) {
+                        return fused_a16_word(args, row, base + j);
+                    } else if constexpr (A == lp::Format::fp32) {
                         if (row >= args.m) return std::uint32_t{0U};
                         const auto* activation = static_cast<const std::uint8_t*>(args.a.data) + row * args.a.row_stride_bytes;
                         const auto* pair = reinterpret_cast<const float*>(activation) + base + j;
-                        if constexpr (TightMixed) {
-                            // Same BF16 round-to-nearest-even as the separate activation producer for finite input.
-                            const auto values = *reinterpret_cast<const float2*>(pair);
-                            return pack_bf16_pair(values.x, values.y);
-                        } else {
-                            using ::strix::attn::cache_rows::encode;
-                            return std::uint32_t{encode(pair[0])} | (std::uint32_t{encode(pair[1])} << 16U);
-                        }
+                        using ::strix::attn::cache_rows::encode;
+                        return std::uint32_t{encode(pair[0])} | (std::uint32_t{encode(pair[1])} << 16U);
                     } else if constexpr (TilesM == 1U && !TightMixed) {
                         return read_native<A>(args.a, row, args.m, base + j, range.end);
                     } else {
@@ -325,7 +401,9 @@ __global__ void row_weight_produce(lp::GemmQArgs args, lp::GemmQContract contrac
     constexpr bool fused_a16 = TightMixed && A == lp::Format::fp32;
     const auto work = std::size_t{blockIdx.x} * kWarpsPerBlock + threadIdx.x / kWarpSize;
     const auto split = fused_a16 ? blockIdx.y : work / tiles_or_split_width;
-    if (split >= splits || (fused_a16 && work >= n_tiles)) return;
+    // The fused body stages per CTA (block barriers): its exits are CTA-uniform, and a warp past n_tiles still copies.
+    if (split >= splits) return;
+    const bool live = !fused_a16 || work < n_tiles;
     const auto index = fused_a16 ? work : work % tiles_or_split_width;
     const auto lane = threadIdx.x % kWarpSize;
     const WarpTile tile{fused_a16 ? 0U : (index / n_tiles) * (TilesM * kTileM),
@@ -335,9 +413,15 @@ __global__ void row_weight_produce(lp::GemmQArgs args, lp::GemmQContract contrac
         ? lp::RowWeightRange{split * tiles_or_split_width, (split + 1U) * tiles_or_split_width}
         : plan.range(split);
     cuda_core::pdl_trigger();
-    cuda_core::pdl_wait();
     float acc[TilesM][4]{};
-    row_weight_dot<A, W, TilesM, Group6, TightMixed, PostScale>(tile, args, range, acc);
+    if constexpr (fused_a16 && TilesM == 1U && !Group6 && !PostScale) {
+        fused_a16_staged_dot<A, W>(tile, args, range, std::size_t{blockIdx.x} * kFusedRows, live, acc);
+        if (!live) return;
+    } else {
+        if (!live) return;
+        cuda_core::pdl_wait();
+        row_weight_dot<A, W, TilesM, Group6, TightMixed, PostScale>(tile, args, range, acc);
+    }
     constexpr bool fp8_activation = A == lp::Format::fp8_e4m3;
 #pragma unroll
     for (unsigned m = 0U; m < TilesM; ++m) {
@@ -553,8 +637,11 @@ inline cudaError_t prepare_row_weight(const lp::GemmQContract& contract, lp::Row
 
 // Resident row images have naturally aligned codes, activation storage and
 // FP32 scales. The generic launch continues to accept strided operands.
+// reuse_min_blocks != 0 also binds the TilesM = 2 producer on the staged (BF16 activation) launch: 17..32 rows read
+// each code row once per M-tile pair instead of once per M tile, with every row's K loop, MMA and epilogue unchanged.
 inline cudaError_t prepare_tight_row_weight(const lp::GemmQContract& contract, lp::RowWeightPlan plan,
-    lp::DeviceCaps caps, bool request_pdl, RowWeightLaunch& output, unsigned local_min_blocks) {
+    lp::DeviceCaps caps, bool request_pdl, RowWeightLaunch& output, unsigned local_min_blocks,
+    unsigned reuse_min_blocks = 0U) {
     using enum lp::Format;
     const bool fused = contract.a == lp::Operand{fp32};
     if ((!fused && contract.a != lp::Operand{bf16}) || contract.output != fp32 ||
@@ -565,8 +652,10 @@ inline cudaError_t prepare_tight_row_weight(const lp::GemmQContract& contract, l
         (fused && (plan.m > lp::kTensorW8A16MaxRows || plan.splits > lp::kTensorAttentionMaxSplits)))
         return cudaErrorInvalidValue;
     const auto bind = [&]<lp::Format A, lp::Format W>() {
-        return detail::bind_row_weight_kernels(contract, plan, caps, request_pdl, output, 0U,
-            detail::row_weight_produce<A, W, 1U, false, true>, nullptr, false, false,
+        RowWeightLaunch::Producer reuse = nullptr;
+        if constexpr (A == bf16) reuse = reuse_min_blocks != 0U ? detail::row_weight_produce<A, W, 2U, false, true> : nullptr;
+        return detail::bind_row_weight_kernels(contract, plan, caps, request_pdl, output, reuse ? reuse_min_blocks : 0U,
+            detail::row_weight_produce<A, W, 1U, false, true>, reuse, false, false,
             local_min_blocks == 0U ? nullptr : detail::row_weight_local_split<A, W, false, true>,
             local_min_blocks, true);
     };
@@ -802,10 +891,14 @@ inline bool bind_tight_row_weight_args(const RowWeightLaunch& launch, lp::RowWei
     const auto aligned = [](const void* ptr, unsigned bytes) {
         return reinterpret_cast<std::uintptr_t>(ptr) % bytes == 0U;
     };
-    const unsigned pair_bytes = launch.contract.a.format == lp::Format::fp32 ? sizeof(float2) : sizeof(std::uint32_t);
+    const bool fused = launch.contract.a.format == lp::Format::fp32;
+    const unsigned pair_bytes = fused ? sizeof(float2) : sizeof(std::uint32_t);
+    // The fused body stages 16-byte code chunks (detail::fused_a16_staged_dot).
+    const unsigned code_bytes = fused ? 16U : 2U;
     return args.a.column_stride_bytes == pair_bytes / 2U && args.a.row_stride_bytes % pair_bytes == 0U &&
-        aligned(args.a.data, pair_bytes) && args.b.column_stride_bytes == 1U && args.b.row_stride_bytes % 2U == 0U &&
-        aligned(args.b.data, 2U) && args.b.scale_row_stride_bytes % 4U == 0U && aligned(args.b.scales, 4U) &&
+        aligned(args.a.data, pair_bytes) && args.b.column_stride_bytes == 1U &&
+        args.b.row_stride_bytes % code_bytes == 0U && aligned(args.b.data, code_bytes) &&
+        args.b.scale_row_stride_bytes % 4U == 0U && aligned(args.b.scales, 4U) &&
         args.output.row_stride_bytes % 4U == 0U && aligned(args.output.data, 4U);
 }
 

@@ -4,7 +4,8 @@
 #include <cstdint>
 namespace strix::testing {
 // Test-only seam for the prefill wide HC kernels (projection + output of one HC step over `rows`
-// rows; hidden 2560, 4 streams, rank 320). Row r of each view sits at base + r * stride bytes:
+// rows; hidden 2560, 4 streams, rank 320; a prompt-only WMMA geometry such as hidden 2048, 4 streams, rank 256 runs
+// the WMMA forms only: projection 2 / 4, output 2 / 14, extents scaled by its hidden size and rank). Row r of each view sits at base + r * stride bytes:
 // normalized = 10240 normalized FP32 values followed by the 320 low values the projection writes;
 // injection = 4 FP32 values (when `inject` is set); output = hidden values in the config's
 // activation storage. down: Q8_0 [rank][10240]; inject: F32 [4][10240]; up: Q8_0 [4 * hidden][rank].
@@ -39,6 +40,8 @@ struct WideHyperRowsTestViews {
     // use until stream completion. Any intervening projection invalidates
     // the receipt (including another view or recompute specialization).
     std::uint64_t* low_generation = nullptr;
+    // Injection weight type: 0 = F32 [4][width]; 8 = Q8_0 [4][width] (prompt-only WMMA geometry; expanded to FP32 per call).
+    std::uint32_t inject_type = 0;
 };
 // Output form 15: experimental OUT16 inverse reuse, wide-rows only; without inverses restores form14.
 // Output form 14: qpf2k OUT16 (HCW2 arithmetic), paired with projection 4 or output-only 255.

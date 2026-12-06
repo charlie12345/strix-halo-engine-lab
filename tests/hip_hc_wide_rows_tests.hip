@@ -1,7 +1,8 @@
 // Prefill wide HC kernels: every projection/output kernel form against the reference forms
 // (projection kernel 0, output kernel 0) on the same inputs, bitwise over every written byte
 // (low values, injection, output) plus guard bytes, for BF16 and FP32 outputs, several row counts
-// and input flavors. STRIX_HC_WIDE_BENCH=1 adds per-kernel timings at 2048 rows.
+// and input flavors. STRIX_HC_WIDE_BENCH=1 adds per-kernel timings at 2048 rows. --prompt-geometry runs only the
+// WMMA forms on the prompt-only geometry (hidden 2048, 4 streams, rank 256) against a host FP64 reference.
 #include "strix/hip_hc_wide_rows_tests.hpp"
 #include "strix/prefill_identity.hpp"
 #include "strix/env_flags.hpp"
@@ -837,10 +838,207 @@ void fixtures_v3(hipStream_t stream) {
 }
 #include "hip_hc_recompute_norm_fixtures.inc"
 #include "hip_hc_inverse_reuse_fixtures.inc"
+// Prompt-only WMMA geometry (Qwen4 35B-A3B: hidden 2048, 4 streams, rank 256): the WMMA projection (kernel 2, and the
+// prefetching form 4) with the WMMA outputs (kernel 2, out16 form 14) on that geometry's extents, against a host FP64
+// reference of the HC step (Q8_0 effective weights scale * code): low = silu(n . down_k / 4), injection =
+// 2 sigmoid(n . inject_s / 4), output_f = sum_s n_s,f sigmoid(low . up_s,f) / 4. Not bitwise (FP16 operands): RMS
+// relative error per value family under 2e-2, no non-finite value, every padding byte untouched. Forms 4 and 2 of the
+// projection write equal bytes (as on the fast-path geometry); the Q8_0 injection (expanded to FP32 per call) equals
+// the FP32 injection of the same effective weights bitwise.
+namespace prompt_geometry {
+constexpr std::uint32_t kHidden = 2048U, kStreams = 4U, kRank = 256U, kWidth = kHidden * kStreams;
+constexpr std::uint64_t kNormalizedStride = (kWidth + kRank + 64U) * 4U, kInjectionStride = 64U;
+float q8_value(const std::vector<std::uint8_t>& w, std::size_t block, unsigned k) {
+    const std::uint16_t bits = static_cast<std::uint16_t>(w[block * 34U] | (w[block * 34U + 1U] << 8U));
+    const _Float16 scale = std::bit_cast<_Float16>(bits);
+    return static_cast<float>(scale) * static_cast<float>(static_cast<std::int8_t>(w[block * 34U + 2U + k]));
+}
+std::vector<float> dequant(const std::vector<std::uint8_t>& w, std::uint32_t rows, std::uint32_t cols) {
+    std::vector<float> out(static_cast<std::size_t>(rows) * cols);
+    for (std::size_t i = 0; i < out.size(); ++i) out[i] = q8_value(w, i / 32U, static_cast<unsigned>(i % 32U));
+    return out;
+}
+struct Fixture {
+    std::uint32_t rows;
+    bool bf16;
+    std::uint64_t output_stride;
+    Buffer normalized, injection, output, down, inject, inject_q8, up;
+    std::vector<float> n, down_f, inject_f, up_f;
+    Fixture(std::uint32_t r, bool bf, unsigned flavor, std::uint32_t seed)
+        : rows(r), bf16(bf), output_stride((kHidden + 32U) * (bf ? 2U : 4U)),
+          normalized(static_cast<std::size_t>(r) * kNormalizedStride), injection(static_cast<std::size_t>(r) * kInjectionStride),
+          output(static_cast<std::size_t>(r) * output_stride), down(static_cast<std::size_t>(kRank) * (kWidth / 32U) * 34U),
+          inject(static_cast<std::size_t>(kStreams) * kWidth * 4U), inject_q8(static_cast<std::size_t>(kStreams) * (kWidth / 32U) * 34U),
+          up(static_cast<std::size_t>(kStreams) * kHidden * (kRank / 32U) * 34U) {
+        std::mt19937 rng(seed);
+        std::normal_distribution<float> normal(0.0F, 1.0F);
+        n.assign(static_cast<std::size_t>(r) * kNormalizedStride / 4U, 0.0F);
+        for (std::uint32_t row = 0; row < r; ++row)
+            for (std::uint32_t i = 0; i < kWidth; ++i) {
+                float v = normal(rng);
+                if (flavor == 2U) v *= (i % 512U < 4U) ? 300.0F : 1.0F;  // outlier channels
+                n[static_cast<std::size_t>(row) * kNormalizedStride / 4U + i] = v;
+            }
+        normalized.upload(n);
+        const auto dw = q8_weights(kRank, kWidth, flavor, rng), uw = q8_weights(kStreams * kHidden, kRank, flavor, rng);
+        down.upload(dw);
+        up.upload(uw);
+        down_f = dequant(dw, kRank, kWidth);
+        up_f = dequant(uw, kStreams * kHidden, kRank);
+        // Small injection weights as Q8_0 (scale 2^-10 .. 2^-9): the FP32 tensor holds the same effective values.
+        std::vector<std::uint8_t> iw(inject_q8.n);
+        std::uniform_int_distribution<int> code(-128, 127), mant(0, 1023);
+        for (std::size_t b = 0; b < iw.size() / 34U; ++b) {
+            const auto scale = static_cast<std::uint16_t>((5U << 10U) | static_cast<unsigned>(mant(rng)));
+            iw[b * 34U] = static_cast<std::uint8_t>(scale & 255U);
+            iw[b * 34U + 1U] = static_cast<std::uint8_t>(scale >> 8U);
+            for (unsigned k = 0; k < 32U; ++k) iw[b * 34U + 2U + k] = static_cast<std::uint8_t>(code(rng));
+        }
+        inject_q8.upload(iw);
+        inject_f = dequant(iw, kStreams, kWidth);
+        inject.upload(inject_f);
+    }
+    strix::testing::WideHyperRowsTestViews views(bool q8_injection) const {
+        strix::testing::WideHyperRowsTestViews v;
+        v.normalized = static_cast<float*>(normalized.p); v.normalized_stride = kNormalizedStride;
+        v.injection = static_cast<float*>(injection.p); v.injection_stride = kInjectionStride;
+        v.output = output.p; v.output_stride = output_stride;
+        v.rows = rows; v.down = down.p; v.up = up.p;
+        v.inject = q8_injection ? inject_q8.p : inject.p;
+        v.inject_type = q8_injection ? 8U : 0U;
+        return v;
+    }
+    void reset(unsigned char poison) {
+        std::vector<float> x = n;
+        std::vector<unsigned char> bytes(x.size() * 4U);
+        std::memcpy(bytes.data(), x.data(), bytes.size());
+        for (std::uint32_t row = 0; row < rows; ++row)
+            std::memset(bytes.data() + row * kNormalizedStride + kWidth * 4U, poison, kNormalizedStride - kWidth * 4U);
+        normalized.upload(bytes);
+        check(hipMemset(injection.p, poison, injection.n), "poison injection");
+        check(hipMemset(output.p, poison, output.n), "poison output");
+        check(hipDeviceSynchronize(), "poison drain");
+    }
+    std::vector<unsigned char> written() const {
+        auto a = normalized.download(), b = injection.download(), c = output.download();
+        a.insert(a.end(), b.begin(), b.end());
+        a.insert(a.end(), c.begin(), c.end());
+        return a;
+    }
+};
+strix::HipHyperMixLauncherConfig config(bool bf16) {
+    strix::HipHyperMixLauncherConfig c;
+    c.hidden_size = kHidden; c.hc_count = kStreams; c.lowrank = kRank; c.rms_epsilon = 1e-6F;
+    c.parallel = true; c.fast_prefill_wmma = true;
+    c.activation = bf16 ? strix::HipActivationStorage::bf16 : strix::HipActivationStorage::fp32;
+    return c;
+}
+double sigmoid(double v) { return 1.0 / (1.0 + std::exp(-v)); }
+// One HC step: projection `projection` (2 | 4) and output `output` (2 | 14) against the FP64 reference.
+void compare_reference(std::uint32_t rows, bool bf16, unsigned flavor, unsigned projection, unsigned output, bool q8_injection,
+    hipStream_t stream) {
+    Fixture f(rows, bf16, flavor, 777U + rows + flavor * 31U + (bf16 ? 1U : 0U));
+    f.reset(0xa5);
+    strix::testing::enqueue_wide_hyper_rows_test(config(bf16), f.views(q8_injection), projection, output, stream);
+    check(hipStreamSynchronize(stream), "prompt geometry candidate");
+    const auto an = f.normalized.download(), ai = f.injection.download(), ao = f.output.download();
+    // Out16 calls with the prefetching projection skip the FP32 low tail (LowMode 4): their low values are read from
+    // the FP16 low copy, and the tail keeps its poison.
+    const bool tail_skipped = projection == 4U && output == 14U && !strix::envcfg::flag("STRIX_QPF2K_HC_LOW32", false);
+    std::vector<_Float16> low16(static_cast<std::size_t>(rows) * kRank);
+    check(hipMemcpy(low16.data(), strix::testing::wide_hyper_rows_test_low16(), low16.size() * 2U, hipMemcpyDeviceToHost), "low16");
+    struct Err { double sq = 0, ref = 0; std::size_t n = 0, nonfinite = 0; };
+    const auto add = [](Err& e, double ref, double got) {
+        if (!std::isfinite(got) || !std::isfinite(ref)) { ++e.nonfinite; return; }
+        e.sq += (got - ref) * (got - ref); e.ref += ref * ref; ++e.n;
+    };
+    Err low, inj, out;
+    std::size_t pad = 0;
+    std::vector<double> lows(kRank);
+    for (std::uint32_t r = 0; r < rows; ++r) {
+        const float* x = f.n.data() + static_cast<std::size_t>(r) * kNormalizedStride / 4U;
+        const std::size_t base = static_cast<std::size_t>(r) * kNormalizedStride;
+        for (std::uint32_t k = 0; k < kRank; ++k) {
+            double dot = 0.0;
+            for (std::uint32_t j = 0; j < kWidth; ++j) dot += static_cast<double>(x[j]) * f.down_f[static_cast<std::size_t>(k) * kWidth + j];
+            const double scaled = dot / kStreams;
+            lows[k] = scaled * sigmoid(scaled);
+            float got = 0.0F;
+            if (tail_skipped) got = static_cast<float>(low16[static_cast<std::size_t>(r) * kRank + k]);
+            else std::memcpy(&got, &an[base + (kWidth + k) * 4U], 4U);
+            add(low, lows[k], got);
+        }
+        // Bytes past the low values (past the features when the FP32 low tail is skipped) keep their poison.
+        for (std::size_t b = base + (kWidth + (tail_skipped ? 0U : kRank)) * 4U; b < base + kNormalizedStride; ++b) pad += an[b] != 0xa5U;
+        for (std::uint32_t s = 0; s < kStreams; ++s) {
+            double dot = 0.0;
+            for (std::uint32_t j = 0; j < kWidth; ++j) dot += static_cast<double>(x[j]) * f.inject_f[static_cast<std::size_t>(s) * kWidth + j];
+            float got = 0.0F;
+            std::memcpy(&got, &ai[r * kInjectionStride + s * 4U], 4U);
+            add(inj, 2.0 * sigmoid(dot / kStreams), got);
+        }
+        for (std::size_t b = r * kInjectionStride + kStreams * 4U; b < (r + 1U) * kInjectionStride; ++b) pad += ai[b] != 0xa5U;
+        const std::size_t e = bf16 ? 2U : 4U;
+        for (std::uint32_t h = 0; h < kHidden; ++h) {
+            double mixed = 0.0;
+            for (std::uint32_t s = 0; s < kStreams; ++s) {
+                double dot = 0.0;
+                const float* u = f.up_f.data() + (static_cast<std::size_t>(s) * kHidden + h) * kRank;
+                for (std::uint32_t k = 0; k < kRank; ++k) dot += lows[k] * u[k];
+                mixed += static_cast<double>(x[s * kHidden + h]) * sigmoid(dot);
+            }
+            add(out, mixed / kStreams, to_float(&ao[r * f.output_stride + h * e], bf16));
+        }
+        for (std::size_t b = r * f.output_stride + kHidden * e; b < (r + 1U) * f.output_stride; ++b) pad += ao[b] != 0xa5U;
+    }
+    const auto rel = [](const Err& e) { return e.ref > 0 ? std::sqrt(e.sq / e.ref) : std::sqrt(e.sq); };
+    std::cout << "prompt geometry rows " << rows << (bf16 ? " bf16" : " fp32") << " flavor " << flavor << " projection " << projection
+              << " output " << output << (q8_injection ? " q8-injection" : " f32-injection") << ": low rel " << rel(low)
+              << " | injection rel " << rel(inj) << " | output rel " << rel(out) << " | nonfinite "
+              << low.nonfinite + inj.nonfinite + out.nonfinite << " padding " << pad << '\n';
+    if (pad || low.nonfinite + inj.nonfinite + out.nonfinite || !low.n || !inj.n || !out.n || rel(low) > 2e-2 || rel(inj) > 2e-2 ||
+        rel(out) > 2e-2)
+        throw std::runtime_error("prompt-geometry WMMA HC kernels outside the error bound or touched padding");
+}
+// Two forms on the same inputs: every written byte equal.
+void compare_forms(std::uint32_t rows, bool bf16, unsigned flavor, std::pair<unsigned, unsigned> a, bool a_q8,
+    std::pair<unsigned, unsigned> b, bool b_q8, hipStream_t stream) {
+    Fixture f(rows, bf16, flavor, 4242U + rows + flavor);
+    f.reset(0xa5);
+    strix::testing::enqueue_wide_hyper_rows_test(config(bf16), f.views(a_q8), a.first, a.second, stream);
+    check(hipStreamSynchronize(stream), "prompt geometry form a");
+    const auto expected = f.written();
+    f.reset(0xa5);
+    strix::testing::enqueue_wide_hyper_rows_test(config(bf16), f.views(b_q8), b.first, b.second, stream);
+    check(hipStreamSynchronize(stream), "prompt geometry form b");
+    const auto actual = f.written();
+    std::size_t differ = 0;
+    for (std::size_t i = 0; i < expected.size(); ++i) differ += expected[i] != actual[i];
+    std::cout << "prompt geometry rows " << rows << (bf16 ? " bf16" : " fp32") << " flavor " << flavor << " forms " << a.first << '/'
+              << a.second << (a_q8 ? " q8" : "") << " vs " << b.first << '/' << b.second << (b_q8 ? " q8" : "") << ": "
+              << expected.size() << " bytes, differ " << differ << '\n';
+    if (differ) throw std::runtime_error("prompt-geometry WMMA HC forms differ");
+}
+void fixtures(hipStream_t stream) {
+    for (const bool bf16 : {true, false})
+        for (const std::uint32_t rows : {8U, 40U, 264U})
+            for (const unsigned flavor : {0U, 2U}) {
+                compare_reference(rows, bf16, flavor, 2U, 2U, false, stream);
+                compare_reference(rows, bf16, flavor, 4U, 14U, false, stream);
+                compare_reference(rows, bf16, flavor, 4U, 14U, true, stream);
+            }
+    for (const std::uint32_t rows : {40U, 2048U}) {
+        compare_forms(rows, true, 0U, {2U, 2U}, false, {4U, 2U}, false, stream);
+        compare_forms(rows, true, 0U, {4U, 2U}, false, {4U, 2U}, true, stream);
+        compare_forms(rows, false, 2U, {2U, 2U}, false, {4U, 2U}, true, stream);
+    }
+    std::cout << "prompt-geometry WMMA HC kernels within the error bound: ok\n";
+}
+}  // namespace prompt_geometry
 }  // namespace
 
 int main(int argc, char** argv) try {
-    bool recompute = false, timing = false, trace = false, arm = false, reuse = false;
+    bool recompute = false, timing = false, trace = false, arm = false, reuse = false, prompt_geometry_only = false;
     unsigned site = 1U, output = 14U;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -848,6 +1046,7 @@ int main(int argc, char** argv) try {
         else if (arg == "--inverse-reuse-time") { recompute = true; reuse = true; timing = true; }
         else if (arg == "--inverse-reuse-trace") { recompute = true; reuse = true; trace = true; }
         else if (arg == "--recompute-norm") recompute = true;
+        else if (arg == "--prompt-geometry") prompt_geometry_only = true;
         else if (arg == "--time") { recompute = true; timing = true; }
         else if (arg == "--trace") { recompute = true; trace = true; }
         else if (arg == "--site" && i + 1 < argc) site = static_cast<unsigned>(std::stoul(argv[++i]));
@@ -865,6 +1064,12 @@ int main(int argc, char** argv) try {
     strix::reserve_hyper_mix_prefill_pools(std::max(recompute ? 16384U : 8224U, pool_rows));
     hipStream_t stream = nullptr;
     check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "stream");
+    // --prompt-geometry: only the prompt-only WMMA geometry fixtures (hidden 2048, 4 streams, rank 256).
+    if (prompt_geometry_only) {
+        prompt_geometry::fixtures(stream);
+        check(hipStreamDestroy(stream), "stream");
+        return 0;
+    }
     if (reuse) {
         std::cout << std::setprecision(9);
         if (output != 14U) throw std::invalid_argument("inverse reuse requires --output 14");
@@ -976,6 +1181,7 @@ int main(int argc, char** argv) try {
         compare_half(264U, false, 2U, stream);
         compare_fast(8192U, true, 0U, stream, 1U);
         std::cout << "FP16-input HC projection == FP32-input form: ok\n";
+        prompt_geometry::fixtures(stream);
     }
     if (std::getenv("STRIX_HC_WIDE_BENCH") || std::getenv("STRIX_HC_WIDE_BENCH_ONLY")) bench(stream);
     check(hipStreamDestroy(stream), "stream");

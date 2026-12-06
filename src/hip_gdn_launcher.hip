@@ -4134,8 +4134,9 @@ bool qpf2k_kr_fits(std::uint32_t blocks) {
 }
 // Both launch modes retain whole-grid capacity admission, decided before any q/k row is rewritten.
 // Rows: chunk rows (0 = the column count's default: 4 for 4 columns, else 8); OptBits: added to Opt.
+// Compact: the BF16 workspace form of the kernel (decay-NaN dispatch cores only, see qpf2k_dispatch_core).
 template <GdnRecurrentStorage S, unsigned Lean = 0U, unsigned Cc = 2U, unsigned Nan = 3U, bool F16 = false, unsigned Rows = 0U,
-    unsigned OptBits = 0U>
+    unsigned OptBits = 0U, bool Compact = false>
 bool qpf2k_core_fits(std::uint32_t blocks) {
     // Opt 6 (post-order tree) for the 4-column core and for the dispatched kernels (Nan 1 / 2); Opt 2 for the default Nan 3
     constexpr unsigned Waves = Cc == 4U ? 2U : kQpf2kCoreWaves, Chunk = Rows != 0U ? Rows : Cc == 4U ? 4U : 8U,
@@ -4146,16 +4147,25 @@ bool qpf2k_core_fits(std::uint32_t blocks) {
         if (hipDeviceGetAttribute(&cooperative, hipDeviceAttributeCooperativeLaunch, device) != hipSuccess || !cooperative) return false;
         if (hipDeviceGetAttribute(&units, hipDeviceAttributeMultiprocessorCount, device) != hipSuccess) return false;
         if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_unit,
-                reinterpret_cast<const void*>(&qpf2k_gdn::gdn_core_kernel<S, 4U, Cc, Waves, Chunk, Opt, false, Lean, Nan, F16>),
+                reinterpret_cast<const void*>(&qpf2k_gdn::gdn_core_kernel<S, 4U, Cc, Waves, Chunk, Opt, false, Lean, Nan, F16, Compact>),
                 static_cast<int>(Waves * 32U), 0) != hipSuccess) return false;
         if (units < 1 || per_unit < 1) return false;
         const bool ok = static_cast<std::uint64_t>(units) * static_cast<std::uint64_t>(per_unit) >= blocks;
-        std::fprintf(stderr, "QPF2K GDN core residency (%u columns per lane group, nan %u%s): units %d blocks/unit %d need %u -> %s\n", Cc,
+        std::fprintf(stderr, "QPF2K GDN core residency (%u columns per lane group, nan %u%s%s): units %d blocks/unit %d need %u -> %s\n", Cc,
             Nan, Rows != 16U ? "" : (OptBits & 2048U) != 0U ? ", chunk 16 single stage unpadded" : ", chunk 16 single stage",
-            units, per_unit, blocks, ok ? "fused core" : Rows == 16U ? "not this variant" : "unfused kernels");
+            Compact ? ", BF16 workspace" : "", units, per_unit, blocks, ok ? "fused core" : Rows == 16U ? "not this variant" : "unfused kernels");
         return ok;
     }();
     return fits;
+}
+// The decay-NaN dispatch core (lean, 2 columns, Nan 1 / 2) in the workspace format of the call. The BF16 workspace
+// (STRIX_GDN_PREFILL_BF16_WORKSPACE, opt-in) is instantiated for these cores only, the default parts route; under it
+// every other fused core form gives way to the unfused row kernels, which read both formats.
+template <GdnRecurrentStorage S, unsigned Chunk, unsigned Opt, unsigned Nan, bool F16>
+const void* qpf2k_dispatch_core(bool compact) {
+    static_assert(Nan == 1U || Nan == 2U);
+    if (compact) return reinterpret_cast<const void*>(&qpf2k_gdn::gdn_core_kernel<S, 4U, 2U, kQpf2kCoreWaves, Chunk, Opt, false, 1U, Nan, F16, true>);
+    return reinterpret_cast<const void*>(&qpf2k_gdn::gdn_core_kernel<S, 4U, 2U, kQpf2kCoreWaves, Chunk, Opt, false, 1U, Nan, F16>);
 }
 // The projection must not borrow tiled::scratch: another projection can grow and release it.
 // Calls on a stream reuse these owned rows only after that stream's preceding projection.
@@ -4285,14 +4295,21 @@ void enqueue_gdn_prefill_core_rows(const std::vector<std::array<GdnKnownWindowRo
         // bits 32 / 64 (gdn-dense): decay-NaN dispatch / 4 columns per lane group, lean epilogue only. Both launch modes
         // check capacity for every kernel (Nan 1 and 2 with dispatch, else Nan 3); a 4-column core that does not
         // fit falls back to the 2-column core.
+        // BF16 workspace: only the 2-column decay-NaN dispatch cores (qpf2k_dispatch_core); every other form runs unfused.
+        const bool compact = strided.compact.qkv != nullptr;
         const auto fits_of = [&]<unsigned Cc, unsigned Nan>() {
+            if constexpr (Cc == 2U && (Nan == 1U || Nan == 2U)) {
+                if (compact)
+                    return vk ? qpf2k_core_fits<GdnRecurrentStorage::value_key, 1U, Cc, Nan, false, 0U, 0U, true>(blocks)
+                              : qpf2k_core_fits<GdnRecurrentStorage::key_value, 1U, Cc, Nan, false, 0U, 0U, true>(blocks);
+            }
             return vk ? qpf2k_core_fits<GdnRecurrentStorage::value_key, 1U, Cc, Nan>(blocks) : qpf2k_core_fits<GdnRecurrentStorage::key_value, 1U, Cc, Nan>(blocks);
         };
         const bool dispatch_bit = lean && (qpf2k & 32U);
         // bit 128: witness core (Nan 4, G-lane layout) + pinned Nan 2 fallback guarded by the witness;
         // both launch modes check the 2-column Nan 2 kernel's capacity too.
         const unsigned kr_g = qpf2k_kr_g(), kr_opt = qpf2k_kr_opt();
-        const bool witness = lean && (qpf2k & 128U) && !(qpf2k & 64U) &&
+        const bool witness = !compact && lean && (qpf2k & 128U) && !(qpf2k & 64U) &&
             (vk ? (kr_g == 16U ? qpf2k_kr_fits<GdnRecurrentStorage::value_key, 16U>(blocks) : kr_g == 8U ? qpf2k_kr_fits<GdnRecurrentStorage::value_key, 8U>(blocks)
                                  : (kr_opt == 1398U ? qpf2k_kr_fits<GdnRecurrentStorage::value_key, 4U, 1398U>(blocks)
                                  : kr_opt == 886U ? qpf2k_kr_fits<GdnRecurrentStorage::value_key, 4U, 886U>(blocks)
@@ -4310,16 +4327,21 @@ void enqueue_gdn_prefill_core_rows(const std::vector<std::array<GdnKnownWindowRo
             catch (const std::exception&) { witness_scratch = {}; (void)hipGetLastError(); }   // clear the failed allocation
         }
         const bool witness_ok = witness && witness_scratch.state != nullptr;
-        const bool four = lean && (qpf2k & 64U) &&
+        const bool four = !compact && lean && (qpf2k & 64U) &&
             (dispatch_bit ? fits_of.template operator()<4U, 1U>() && fits_of.template operator()<4U, 2U>() : fits_of.template operator()<4U, 3U>());
         const bool dispatch = !witness_ok && dispatch_bit &&
             (four || (fits_of.template operator()<2U, 1U>() && fits_of.template operator()<2U, 2U>()));
         const bool fits = witness_ok || four || dispatch
-                        || (lean ? (vk ? qpf2k_core_fits<GdnRecurrentStorage::value_key, 1U>(blocks) : qpf2k_core_fits<GdnRecurrentStorage::key_value, 1U>(blocks))
-                                 : (vk ? qpf2k_core_fits<GdnRecurrentStorage::value_key>(blocks) : qpf2k_core_fits<GdnRecurrentStorage::key_value>(blocks)));
+                        || (!compact && (lean ? (vk ? qpf2k_core_fits<GdnRecurrentStorage::value_key, 1U>(blocks) : qpf2k_core_fits<GdnRecurrentStorage::key_value, 1U>(blocks))
+                                 : (vk ? qpf2k_core_fits<GdnRecurrentStorage::value_key>(blocks) : qpf2k_core_fits<GdnRecurrentStorage::key_value>(blocks))));
         if ((qpf2k & 4U) && !fused_a8 && count % 8U == 0U && count >= 8U && first.head_dim == GdnHeadDims::value_head_dim && fits) {
             // Check the actual FP16 variants in both launch modes before replacing any FP32 stores.
             const auto fits16 = [&]<unsigned Cc, unsigned Nan>() {
+                if constexpr (Cc == 2U && (Nan == 1U || Nan == 2U)) {
+                    if (compact)
+                        return vk ? qpf2k_core_fits<GdnRecurrentStorage::value_key, 1U, Cc, Nan, true, 0U, 0U, true>(blocks)
+                                  : qpf2k_core_fits<GdnRecurrentStorage::key_value, 1U, Cc, Nan, true, 0U, 0U, true>(blocks);
+                }
                 return vk ? qpf2k_core_fits<GdnRecurrentStorage::value_key, 1U, Cc, Nan, true>(blocks)
                           : qpf2k_core_fits<GdnRecurrentStorage::key_value, 1U, Cc, Nan, true>(blocks);
             };
@@ -4351,10 +4373,17 @@ void enqueue_gdn_prefill_core_rows(const std::vector<std::array<GdnKnownWindowRo
                 const long long n = v ? std::atoll(v) : static_cast<long long>(kQpf2kChunk16MaxRows);
                 return n >= 0 && n <= 0xffffffffLL ? static_cast<std::uint32_t>(n) : kQpf2kChunk16MaxRows;
             }();
-            const auto chunk16_fits = [&]<GdnRecurrentStorage S, bool F16, unsigned Bits>() {
-                return qpf2k_core_fits<S, 1U, 2U, 1U, F16, 16U, Bits>(blocks) && qpf2k_core_fits<S, 1U, 2U, 2U, F16, 16U, Bits>(blocks);
+            const auto chunk16_fits = [&]<GdnRecurrentStorage S, bool F16, unsigned Bits, bool Compact = false>() {
+                return qpf2k_core_fits<S, 1U, 2U, 1U, F16, 16U, Bits, Compact>(blocks) && qpf2k_core_fits<S, 1U, 2U, 2U, F16, 16U, Bits, Compact>(blocks);
             };
             const auto chunk16_fits_of = [&]<unsigned Bits>() {
+                if constexpr (Bits == 0U) {   // BF16 workspace: padded rows only
+                    if (compact)
+                        return vk ? (f16 ? chunk16_fits.template operator()<GdnRecurrentStorage::value_key, true, Bits, true>()
+                                         : chunk16_fits.template operator()<GdnRecurrentStorage::value_key, false, Bits, true>())
+                                  : (f16 ? chunk16_fits.template operator()<GdnRecurrentStorage::key_value, true, Bits, true>()
+                                         : chunk16_fits.template operator()<GdnRecurrentStorage::key_value, false, Bits, true>());
+                }
                 return vk ? (f16 ? chunk16_fits.template operator()<GdnRecurrentStorage::value_key, true, Bits>()
                                  : chunk16_fits.template operator()<GdnRecurrentStorage::value_key, false, Bits>())
                           : (f16 ? chunk16_fits.template operator()<GdnRecurrentStorage::key_value, true, Bits>()
@@ -4364,7 +4393,7 @@ void enqueue_gdn_prefill_core_rows(const std::vector<std::array<GdnKnownWindowRo
                 !witness_ok && lean && count % 16U == 0U && (chunk16_forced || count <= chunk16_max_rows);
             const bool chunk16_padded = chunk16_route && chunk16_fits_of.template operator()<0U>();
             // the unpadded rows (bank conflicts) measured slower than the 8-row kernels: only when forced (STRIX_QPF2K_GDN_CHUNK16=1)
-            const bool chunk16_unpadded = chunk16_route && chunk16_forced && !chunk16_padded && chunk16_fits_of.template operator()<2048U>();
+            const bool chunk16_unpadded = chunk16_route && chunk16_forced && !compact && !chunk16_padded && chunk16_fits_of.template operator()<2048U>();
             const bool chunk16 = chunk16_padded || chunk16_unpadded;
             const auto qk_channels = first.key_heads * 2U * 128U;
             const unsigned segs = count >= 64U * kQpf2kSegments ? kQpf2kSegments : 1U;
@@ -4414,9 +4443,11 @@ void enqueue_gdn_prefill_core_rows(const std::vector<std::array<GdnKnownWindowRo
             const auto variant = [&]<GdnRecurrentStorage S, unsigned Nan>() -> const void* {
                 if (f16) {
                     if (four) return reinterpret_cast<const void*>(&qpf2k_gdn::gdn_core_kernel<S, 4U, 4U, 2U, 4U, 6U, false, 1U, Nan, true>);
+                    if constexpr (Nan != 3U) return qpf2k_dispatch_core<S, 8U, 6U, Nan, true>(compact);
                     return reinterpret_cast<const void*>(&qpf2k_gdn::gdn_core_kernel<S, 4U, 2U, kQpf2kCoreWaves, 8U, 6U, false, 1U, Nan, true>);
                 }
                 if (four) return reinterpret_cast<const void*>(&qpf2k_gdn::gdn_core_kernel<S, 4U, 4U, 2U, 4U, 6U, false, 1U, Nan>);
+                if constexpr (Nan != 3U) return qpf2k_dispatch_core<S, 8U, 6U, Nan, false>(compact);
                 // t1 (bench): the post-order tree (Opt 6, 201 VGPRs) is faster than Opt 2 at 2 columns too (9.92 vs 10.10 ms per 8K call)
                 return reinterpret_cast<const void*>(&qpf2k_gdn::gdn_core_kernel<S, 4U, 2U, kQpf2kCoreWaves, 8U, 6U, false, 1U, Nan>);
             };
@@ -4425,8 +4456,8 @@ void enqueue_gdn_prefill_core_rows(const std::vector<std::array<GdnKnownWindowRo
                     if (f16) return reinterpret_cast<const void*>(&qpf2k_gdn::gdn_core_kernel<S, 4U, 2U, kQpf2kCoreWaves, 16U, 2054U, false, 1U, Nan, true>);
                     return reinterpret_cast<const void*>(&qpf2k_gdn::gdn_core_kernel<S, 4U, 2U, kQpf2kCoreWaves, 16U, 2054U, false, 1U, Nan>);
                 }
-                if (f16) return reinterpret_cast<const void*>(&qpf2k_gdn::gdn_core_kernel<S, 4U, 2U, kQpf2kCoreWaves, 16U, 6U, false, 1U, Nan, true>);
-                return reinterpret_cast<const void*>(&qpf2k_gdn::gdn_core_kernel<S, 4U, 2U, kQpf2kCoreWaves, 16U, 6U, false, 1U, Nan>);
+                if (f16) return qpf2k_dispatch_core<S, 16U, 6U, Nan, true>(compact);
+                return qpf2k_dispatch_core<S, 16U, 6U, Nan, false>(compact);
             };
             const unsigned threads = four ? 64U : kQpf2kCoreWaves * 32U;
             if (witness_ok) {

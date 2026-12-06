@@ -5,6 +5,12 @@
 // compiler, native execution, model fidelity and complete-workload gates.
 // Provisional selects runnable code ahead of qualification without marking it ready.
 inline constexpr Lever table[] = {
+    {.name = "q8_decode_layout", .env = "", .option = "--q8-decode-layout",
+     .value = {}, .builtin = "native", .kind = Kind::exact,
+     .runnable = {true, true, true, true}, .target = "resident Q8 planes4 GDN projections", .off = "native",
+     .source = "HIP load-time opt-in for GGUF type 202; device identity and timing pending",
+     .native_option = true, .identity = {{{"native", "q8-native-v1"}, {"planes4", "q8-planes4-resident-v1"}}},
+     .omit_builtin_ladder = true},
     {.name = "qsa_budget", .env = "STRIX_QPF2K_QSA_BUDGET", .option = "--qsa-budget",
      .value = {"", "1536", ""}, .builtin = "default",
      .kind = Kind::bit_changing, .ready = {true, false, true}, .runnable = {false, true, false},

@@ -1,6 +1,15 @@
 #include "catalog.hpp"
 #include "strix/ggml_dequant.hpp"
+#include "strix/gguf_reader.hpp"
 namespace strix::weight::detail {
+namespace {
+Status planes4_geometry(const Parameters& parameters, Geometry& geometry) {
+    const auto status = fixed<32,34>(parameters, geometry);
+    geometry.tile_n = 4;
+    geometry.row_addressable = false;
+    return status;
+}
+}
 std::span<const FormatDescriptor> ggml_formats() {
  static const FormatDescriptor formats[] = {
   descriptor({"gguf.q4_0",1},"GGUF:2",quantized_linear,true,fixed<32,18>),
@@ -30,12 +39,22 @@ std::span<const FormatDescriptor> ggml_formats() {
   // Private IU4 g64 dense pack (core/iu4.hpp): container geometry only, no ggml semantic decoder.
   descriptor({"gguf.iu4_g64.strix",1},"GGUF:200",quantized_linear,false,fixed<64,34>),
   // Private H32 IQ4_NL: the expert operand is in a transformed input basis.
-  descriptor({"gguf.h32_iq4_nl.strix",1},"GGUF:201",quantized_linear,false,fixed<32,18>)
+  descriptor({"gguf.h32_iq4_nl.strix",1},"GGUF:201",quantized_linear,false,fixed<32,18>),
+  descriptor(kQ8Planes4WeightStorage,"GGUF:202",quantized_linear,true,planes4_geometry)
  };
  return formats;
 }
-Status decode_ggml(const WeightView& view,const std::vector<Byte>& raw,std::vector<float>& out) {
- ggml_dequant::dequantize_row(gguf_type(view.storage),raw,out);
+Status decode_ggml(const WeightView& view,std::vector<Byte>& raw,std::vector<float>& out) {
+ auto type = gguf_type(view.storage);
+ if (type == gguf::type_strix_q8_0_planes4) {
+    const auto matrix = q8_decode::Matrix::from_shape(static_cast<std::uint32_t>(view.shape.dims[1]),
+        static_cast<std::uint32_t>(view.shape.dims[0]));
+    auto image = std::span(reinterpret_cast<std::uint8_t*>(raw.data()), raw.size());
+    std::vector<std::uint8_t> scratch(matrix.staging_bytes());
+    q8_decode::repack_in_place(matrix, image, scratch, q8_decode::Layout::native);
+    type = 8U;
+ }
+ ggml_dequant::dequantize_row(type,raw,out);
  return {Error::ok,{}};
 }
 }

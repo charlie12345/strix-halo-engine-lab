@@ -326,6 +326,29 @@ void check_q8_operand(hipStream_t stream, unsigned width) {
             "Q8 operand excess error or padding overwrite");
     }
 }
+template <class In>
+void check_q8_code_epoch(hipStream_t stream, unsigned flavor) {
+    constexpr unsigned rows = 264U;
+    const Shape shape{"BF16 code epoch", 640U, {128U, 130U}, sizeof(In) == 2U, 256U};
+    const auto p = make_problem(shape, rows, flavor, 194U);
+    Buffer ref(p.out->bytes);
+    for (unsigned r = 0; r < p.rows_up; r += 256U) {
+        const RefSite<In, 256U> site{p.input->as<unsigned char>() + r * p.stride(), p.stride(), p.segments(),
+            p.width, p.outputs, ref.as<float>() + static_cast<std::size_t>(r) * p.outputs};
+        q8_rows::launch_dense_f16(site, stream, false, q8_rows::OperandForm::Bf16CodeScaleK32);
+    }
+    check(hipMemsetAsync(p.out->p, 0xa5, p.out->bytes, stream), "poison full-span output");
+    q8_rows::tiled::launch_bf16_code_epoch(tiled_site<In>(p, p.out->as<float>()), rows, stream);
+    check(hipGetLastError(), "BF16 code epoch launch");
+    check(hipStreamSynchronize(stream), "BF16 code epoch sync");
+    std::vector<std::uint32_t> expected(rows * p.outputs), actual(p.rows_up * p.outputs);
+    check(hipMemcpy(expected.data(), ref.p, expected.size() * sizeof(float), hipMemcpyDeviceToHost), "striped BF16 code result");
+    check(hipMemcpy(actual.data(), p.out->p, p.out->bytes, hipMemcpyDeviceToHost), "full-span BF16 code result");
+    require(std::equal(expected.begin(), expected.end(), actual.begin()), "BF16 code epoch differs from the striped K32 chain");
+    require(std::all_of(actual.begin() + static_cast<std::ptrdiff_t>(expected.size()), actual.end(),
+            [](std::uint32_t word) { return word == 0xa5a5a5a5U; }), "BF16 code epoch wrote padded rows");
+}
+
 unsigned overflow_now() { return q8_rows::dense_f16_overflow_count(); }
 
 std::vector<std::uint32_t> download_u32(const Buffer& b, std::size_t n) {
@@ -1148,6 +1171,10 @@ int main(int argc, char** argv) try {
     if (q8_operand) {
         check_q8_operand<std::uint16_t, 64U>(stream, 2048U);
         check_q8_operand<float, 32U>(stream, 512U);
+        for (unsigned flavor = 0; flavor < 2U; ++flavor) {
+            check_q8_code_epoch<std::uint16_t>(stream, flavor);
+            check_q8_code_epoch<float>(stream, flavor);
+        }
         check(hipStreamDestroy(stream), "destroy stream");
         return 0;
     }

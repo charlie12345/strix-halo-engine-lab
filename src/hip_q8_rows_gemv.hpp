@@ -55,6 +55,7 @@
 #include "core/lowprec_hip/q8_wmma_operand.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -360,12 +361,16 @@ struct RowsPlanes4Format : ::strix::weight::hip::Q8RowsSource {
         return f.scale[o];
     }
     template<unsigned Outs> __device__ static void rows(const Segments& s, std::uint32_t g, std::uint32_t outputs,
-        std::uint32_t width, Row (&w)[Outs]) {
+        std::uint32_t width, Row (&w)[Outs], unsigned packed_segments) {
 #pragma unroll
         for (unsigned o = 0; o < Outs; ++o) {
             unsigned m; std::uint32_t row;
             ::strix::decode::locate(s.first, s.count, min(g * Outs + o, outputs - 1U), m, row);
             const q8_decode::Matrix matrix{width / 32U, s.first[m + 1U] - s.first[m]};
+            if (!(packed_segments & (1U << m))) {
+                w[o] = {s.weights[m] + static_cast<std::uint64_t>(row) * matrix.blocks * 34U, nullptr, 0U};
+                continue;
+            }
             const auto offsets = matrix.planes_block(row, 0U);
             const unsigned first = row & ~(q8_decode::Matrix::tile_rows - 1U);
             w[o] = {s.weights[m] + offsets.codes, s.weights[m] + offsets.scale,
@@ -463,6 +468,7 @@ __device__ __forceinline__ void project_short_q8_rows(const Site& site) {
 template <class Site>
 struct RowsPlanes4Site : Site {
     static constexpr bool planes4 = true;
+    unsigned packed_segments;
 };
 
 template <class Site, unsigned Outs, bool Staged, bool Q6 = false>
@@ -495,6 +501,8 @@ __global__ __launch_bounds__(rows_threads_of<Site>()) void project_rows_kernel(S
                 w[o] = segment_row(site.segments, ::strix::decode::pair_unit(min(g * Outs + o, site.outputs - 1U), site.pair_first,
                     site.pair_half), width, m, row);
             }
+        } else if constexpr (requires { Site::planes4; }) {
+            Format::rows(site.segments, g, site.outputs, width, w, site.packed_segments);
         } else Format::rows(site.segments, g, site.outputs, width, w);
         float v[N]{};
         typename Format::template Fetch<Outs> next[Depth];
@@ -539,15 +547,21 @@ __global__ __launch_bounds__(rows_threads_of<Site>()) void project_rows_kernel(S
     }
 }
 
+template <class Site>
+void launch_planes4_rows(const RowsPlanes4Site<Site>& site, hipStream_t stream) {
+    constexpr unsigned outs = outs_of<Site, false>();
+    const dim3 grid((site.outputs + outs * kWaves - 1U) / (outs * kWaves));
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_rows_kernel<RowsPlanes4Site<Site>, outs, false>),
+        grid, dim3(kThreads), 0, stream, site);
+}
+
 #ifdef STRIX_BUILD_KNOWN_WINDOW_DIAGNOSTIC
 template <class Site>
 void launch_decode_layout_probe(const Site& site, q8_decode::Layout layout, hipStream_t stream) {
     constexpr unsigned outs = outs_of<Site, false>();
     const dim3 grid((site.outputs + outs * kWaves - 1U) / (outs * kWaves)), block(kThreads);
     if (layout == q8_decode::Layout::planes4) {
-        const RowsPlanes4Site<Site> packed{site};
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_rows_kernel<RowsPlanes4Site<Site>, outs, false>),
-            grid, block, 0, stream, packed);
+        launch_planes4_rows(RowsPlanes4Site<Site>{site, (1U << site.segments.count) - 1U}, stream);
     } else
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_rows_kernel<Site, outs, false>),
             grid, block, 0, stream, site);
@@ -1495,11 +1509,16 @@ __global__ __launch_bounds__(kThreads) void project_rows_dense_a8_kernel(Site si
     // Block 32s + l has the parity of l: byte selectors and scale half of the nine dwords.
     const unsigned odd = lane & 1U, select = odd ? 0x07060504U : 0x05040302U, shift = odd ? 16U : 0U;
     // Lanes past the last block repeat it; the chain never reads their slots.
-    using Weights = std::conditional_t<Q6, DenseA8Q6Weights<Outs>, DenseA8Weights<Outs, mall_nontemporal_of<Site>()>>;
+    constexpr bool planes4 = requires { Site::planes4; };
+    using Weights = std::conditional_t<planes4, ::strix::weight::hip::Q8Planes4SignedWeights<Outs>,
+        std::conditional_t<Q6, DenseA8Q6Weights<Outs>, DenseA8Weights<Outs, mall_nontemporal_of<Site>()>>>;
     const auto fetch = [&](std::uint32_t t, Weights& into) {
         const std::uint32_t g = first + t / supers * step;
-        typename RowsFormat<Q6>::Row w[Outs];
-        if constexpr (Q6) {
+        using Format = std::conditional_t<planes4, RowsPlanes4Format, RowsFormat<Q6>>;
+        typename Format::Row w[Outs];
+        if constexpr (planes4) {
+            Format::rows(site.segments, g, site.outputs, width, w, site.packed_segments);
+        } else if constexpr (Q6) {
             // Rows straight from the kernel argument (global pointers; each lane reads its own block).
 #pragma unroll
             for (unsigned o = 0; o < Outs; ++o) w[o] = segment_row_q6(site.segments, std::min<std::uint32_t>(g * Outs + o, site.outputs - 1U), width);
@@ -1546,7 +1565,7 @@ __global__ __launch_bounds__(kThreads) void project_rows_dense_a8_kernel(Site si
         for (unsigned o = 0; o < Outs; ++o) {
             int q[8];
             float dw;
-            if constexpr (Q6) {
+            if constexpr (Q6 || planes4) {
                 current.codes(o, q);
                 dw = __half2float(__ushort_as_half(static_cast<unsigned short>(current.d[o])));
             } else {
@@ -2187,6 +2206,43 @@ template <class Site> void launch(const Site& site, bool a8, hipStream_t stream,
             if (!stepped) start(project_rows_kernel<Site, Outs, false>, groups_for(Outs, kWaves), kThreads, 0U, site);
         }
     }
+}
+
+// Prefer the alternate weight view for narrow decode. Other schedules and
+// externally prepared weights keep the ordinary operands and launch policy.
+template <class Site>
+void launch_resident_q8_rows(const Site& site, const std::array<std::uintptr_t, kMaxSegments>& planes4,
+    bool a8, hipStream_t stream, const DenseA8Slot* quantized = nullptr) {
+    if constexpr (Site::rows <= 2U) {
+        if ((!a8 || Site::rows == 1U) && std::ranges::any_of(planes4, [](auto address) { return address != 0U; }) &&
+            !q6p::registered_count() && !q6p::iu4::count() &&
+            !q6p::iu4::tap_active() && !gsq_segments(site.segments)) {
+#if defined(STRIX_HAS_EXPERIMENTAL_DENSE_TRELLIS)
+            if constexpr (requires { Site::dense_trellis_inputs; }) {
+                if (hip_dense_trellis_active() && hip_dense_trellis_permitted()) {
+                    launch(site, a8, stream);
+                    return;
+                }
+            }
+#endif
+            RowsPlanes4Site<Site> packed{site, 0U};
+            for (unsigned segment = 0U; segment < site.segments.count; ++segment) {
+                const auto address = planes4[segment];
+                if (address) {
+                    packed.segments.weights[segment] = reinterpret_cast<const unsigned char*>(address);
+                    packed.packed_segments |= 1U << segment;
+                }
+            }
+            if (packed.packed_segments) {
+                if (quantized) launch_dense_a8_quantized(packed, *quantized, stream);
+                else if (a8) launch_dense_a8(packed, stream, false);
+                else launch_planes4_rows(packed, stream);
+                return;
+            }
+        }
+    }
+    if (quantized) launch_dense_a8_quantized(site, *quantized, stream);
+    else launch(site, a8, stream);
 }
 
 // Head rows (strix/decode_head_rows.hpp): the H GEMVs of a head-input Site in ONE launch of the direct kernel (no

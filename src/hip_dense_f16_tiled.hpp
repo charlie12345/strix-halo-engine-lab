@@ -30,6 +30,7 @@
 #include "strix/qpf2k_defaults.hpp"
 #include "core/glu_pair.hpp"
 #include "strix/levers.hpp"
+#include "core/lowprec_hip/q8_wmma_operand.hpp"
 
 namespace strix::q8_rows::tiled {
 
@@ -57,6 +58,10 @@ inline bool enabled() {
 }
 // Bit mask of sites (STRIX_QPF2K_DENSE_SITES, default all): 1 GDN in, 2 GDN out, 4 QSA q/k/v, 8 QSA out,
 // 16 shared gate+up, 32 shared down.
+inline bool bf16_code_epoch(bool bf16_code) {
+    static const bool on = strix::envcfg::flag("STRIX_PREFILL_Q8_BF16_EPOCH", false, strix::EnvFlagMatch::exact);
+    return bf16_code && on;
+}
 inline bool site_enabled(unsigned bit) {
     static const unsigned mask = [] { const char* v = ::strix::levers::raw("STRIX_QPF2K_DENSE_SITES"); return v ? static_cast<unsigned>(std::strtoul(v, nullptr, 0)) : 63U; }();
     return enabled() && (mask & bit) != 0U;
@@ -212,10 +217,14 @@ template <unsigned BSlot> __device__ __forceinline__ f8 wmma_pinned(Frag a, Frag
     else STRIX_HIP_RDNA3_ASM(asm("v_wmma_f32_16x16x16_f16 %0, %1, %2, %0" : "+&v"(c) : "{v[183:190]}"(a), "{v[158:165]}"(b)));
     return c;
 }
-template <class Site, unsigned AMode, unsigned ProbeIn = 0U, unsigned BN = 128U, bool Lean = false, bool Pin = false>
+template <class Site, unsigned AMode, unsigned ProbeIn = 0U, unsigned BN = 128U, bool Lean = false,
+          bool Pin = false, bool CodeScale = false>
 __global__ __attribute__((amdgpu_flat_work_group_size(1, TileShape<BN>::threads), amdgpu_waves_per_eu(Lean ? 8U : 1U))) void project_kernel(Site site,
     std::uint32_t rows, const _Float16* __restrict__ a16, std::uint32_t raster_m, unsigned* __restrict__ overflow) {
     static_assert(!Lean || BN == 256U);
+    static_assert(!CodeScale || (BN == 128U && AMode != kPre && ProbeIn == 0U));
+    namespace operand = ::strix::core::q8_wmma;
+    constexpr auto code_form = operand::OperandForm::Bf16CodeScaleK32;
     constexpr unsigned Probe = ProbeIn == 5U ? 3U : ProbeIn == 4U ? 0U : ProbeIn;
     constexpr bool NoStores = ProbeIn >= 4U;
     constexpr bool TileEpilogue = requires { Site::dense_epilogue_rows; };
@@ -227,6 +236,7 @@ __global__ __attribute__((amdgpu_flat_work_group_size(1, TileShape<BN>::threads)
     constexpr unsigned Threads = TS::threads, WavesN = TS::waves_n, StageH = TS::stage_halves;
     constexpr unsigned WM = BM * WavesN / (Threads / 32U), MT = WM / 16U;
     __shared__ __align__(16) _Float16 lds[2U * StageH];
+    __shared__ float weight_scales[CodeScale ? 2U * BN : 1U];
     const unsigned thread = threadIdx.x, lane = thread % 32U;
     const unsigned wave = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<int>(thread / 32U)));
     const unsigned wm = wave / WavesN, wn = wave % WavesN;
@@ -259,7 +269,7 @@ __global__ __attribute__((amdgpu_flat_work_group_size(1, TileShape<BN>::threads)
     }
     // Overflow counting (inline modes): blocks of output tile 0 count each group of 8 values (aligned at 8) holding a
     // finite value beyond the FP16 range, once per real row, as convert_kernel does per item.
-    const bool count = Inline && overflow != nullptr && n0 == 0U;
+    const bool count = !CodeScale && Inline && overflow != nullptr && n0 == 0U;
     // B: thread t dequantizes K values 16 h .. 16 h + 15 of the stage's Q8_0 block of output n0 + t / 2. The block's
     // outputs lie in one segment (boundaries are multiples of 128, checked by supported()): uniform segment base.
     static_assert(Threads == 2U * BN);
@@ -315,6 +325,10 @@ __global__ __attribute__((amdgpu_flat_work_group_size(1, TileShape<BN>::threads)
             const auto pack = [](_Float16 a, _Float16 b) {
                 return static_cast<unsigned>(__builtin_bit_cast(unsigned short, a)) | static_cast<unsigned>(__builtin_bit_cast(unsigned short, b)) << 16U;
             };
+            const auto convert = [](float value) {
+                if constexpr (CodeScale) return operand::operand<code_form>(value);
+                else return static_cast<_Float16>(value);
+            };
             const auto beyond = [](float v) { return isfinite(v) && !(fabsf(v) <= 65504.0F); };
             if constexpr (AMode == kF32) {
                 const f4 x = __builtin_bit_cast(f4, areg[2U * i]), y = __builtin_bit_cast(f4, areg[2U * i + 1U]);
@@ -325,8 +339,8 @@ __global__ __attribute__((amdgpu_flat_work_group_size(1, TileShape<BN>::threads)
                     // Rows past the end repeat the last row: count real rows only.
                     if (bad && m0 + arow + ARowStep * i < rows) atomicAdd(overflow, 1U);
                 }
-                const u32x4 v{pack(static_cast<_Float16>(x.x), static_cast<_Float16>(x.y)), pack(static_cast<_Float16>(x.z), static_cast<_Float16>(x.w)),
-                    pack(static_cast<_Float16>(y.x), static_cast<_Float16>(y.y)), pack(static_cast<_Float16>(y.z), static_cast<_Float16>(y.w))};
+                const u32x4 v{pack(convert(x.x), convert(x.y)), pack(convert(x.z), convert(x.w)),
+                    pack(convert(y.x), convert(y.y)), pack(convert(y.z), convert(y.w))};
                 *reinterpret_cast<u32x4*>(as + TS::at(arow + ARowStep * i, 8U * apart)) = v;
             } else if constexpr (AMode == kBf16) {
                 // BF16 -> FP32 (exact) -> FP16 (RNE), the convert kernel's load8 + static_cast.
@@ -341,7 +355,7 @@ __global__ __attribute__((amdgpu_flat_work_group_size(1, TileShape<BN>::threads)
                 }
                 u32x4 v;
 #pragma unroll
-                for (unsigned j = 0; j < 4U; ++j) v[j] = pack(static_cast<_Float16>(x[2U * j]), static_cast<_Float16>(x[2U * j + 1U]));
+                for (unsigned j = 0; j < 4U; ++j) v[j] = pack(convert(x[2U * j]), convert(x[2U * j + 1U]));
                 *reinterpret_cast<u32x4*>(as + TS::at(arow + ARowStep * i, 8U * apart)) = v;
             } else *reinterpret_cast<u32x4*>(as + TS::at(arow + ARowStep * i, 8U * apart)) = areg[i];
         }
@@ -356,7 +370,22 @@ __global__ __attribute__((amdgpu_flat_work_group_size(1, TileShape<BN>::threads)
         const h2 scale{sh, sh};
         u32x4 lo, hi;
         if constexpr (Probe == 1U) { lo = u32x4{w[0], w[1], w[2], w[3]}; hi = lo ^ bscale; }
-        else {
+        else if constexpr (CodeScale) {
+            if (bh == 0U) weight_scales[buffer * BN + bo] = static_cast<float>(sh);
+            u32x4 halves[2];
+#pragma unroll
+            for (unsigned word = 0; word < 4U; ++word) {
+                const auto code = [&](unsigned byte) {
+                    return operand::weight<code_form>(0.0F, static_cast<signed char>((w[word] >> (8U * byte)) & 255U));
+                };
+                const auto pair = [&](unsigned first) {
+                    return __builtin_bit_cast(unsigned, h2{code(first), code(first + 1U)});
+                };
+                halves[word / 2U][2U * (word % 2U)] = pair(0U);
+                halves[word / 2U][2U * (word % 2U) + 1U] = pair(2U);
+            }
+            lo = halves[0]; hi = halves[1];
+        } else {
             const u32x2 d0 = dequant4(w[0], scale), d1 = dequant4(w[1], scale), d2 = dequant4(w[2], scale), d3 = dequant4(w[3], scale);
             lo = u32x4{d0.x, d0.y, d1.x, d1.y}; hi = u32x4{d2.x, d2.y, d3.x, d3.y};
         }
@@ -379,6 +408,23 @@ __global__ __attribute__((amdgpu_flat_work_group_size(1, TileShape<BN>::threads)
                 return Frag{lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
             } else return *reinterpret_cast<const Frag*>(base + TS::at(row, 16U * kt));
         };
+        if constexpr (CodeScale) {
+#pragma unroll
+            for (unsigned u = 0; u < kNT; ++u) {
+                const unsigned col = wn * kWN + 16U * u + lane % 16U;
+                const auto b0 = __builtin_bit_cast(h16, frag(bs, col, 0U));
+                const auto b1 = __builtin_bit_cast(h16, frag(bs, col, 1U));
+                const float scale = weight_scales[buffer * BN + col];
+#pragma unroll
+                for (unsigned t = 0; t < MT; ++t) {
+                    const unsigned row = wm * WM + 16U * t + lane % 16U;
+                    auto partial = operand::dot<code_form>(__builtin_bit_cast(h16, frag(as, row, 0U)), b0, {});
+                    partial = operand::dot<code_form>(__builtin_bit_cast(h16, frag(as, row, 1U)), b1, partial);
+                    acc[t][u] = operand::scale_k32(scale, partial, acc[t][u]);
+                }
+            }
+            return;
+        }
         if constexpr (Lean) {
             // Two B fragments per group, a scheduling fence after each group: without it the scheduler hoists the
             // fragment reads of later groups and spills accumulators at 192 VGPRs.
@@ -907,6 +953,44 @@ void launch(const Site& site, std::uint32_t rows, hipStream_t stream, bool any_o
     }
     if constexpr (sizeof(typename Site::Input) == 4U) launch_projection<Site, kF32, Probe>(site, rows, stream, any_order, form_id, raster_m, nullptr, effective_form);
     else launch_projection<Site, kBf16, Probe>(site, rows, stream, any_order, form_id, raster_m, nullptr, effective_form);
+}
+
+// The code/scale form consumes the same BF16 operands and ascending K32 chain
+// as the striped prefill kernel, using inline A and one grid for the full span.
+template <class Site>
+void launch_bf16_code_epoch(const Site& site, std::uint32_t rows, hipStream_t stream, bool any_order = false) {
+    constexpr unsigned mode = sizeof(typename Site::Input) == 4U ? kF32 : kBf16;
+    constexpr unsigned block_rows = [] {
+        if constexpr (requires { Site::dense_epilogue_rows; }) return Site::dense_epilogue_rows;
+        else return kBM;
+    }();
+    if (!supported(site, rows, mode)) throw std::invalid_argument("q8_rows tiled: unsupported BF16 code projection");
+    const auto tiles = ((rows + block_rows - 1U) / block_rows) * ((site.outputs + kBN - 1U) / kBN);
+    static const bool trace = strix::envcfg::flag("STRIX_QPF2K_DENSE_TRACE", false);
+    static std::atomic<bool> witnessed{false};
+    if (trace && !witnessed.exchange(true, std::memory_order_relaxed))
+        std::fprintf(stderr, "qpf2k dense BF16 code epoch: rows %u width %u outputs %u tiles %u\n",
+            rows, site.width, site.outputs, tiles);
+    constexpr auto kernel = project_kernel<Site, mode, 0U, kBN, false, false, true>;
+    const auto raster_m = raster(mode);
+    if (any_order)
+        STRIX_HIP_EXT_LAUNCH_GGL(Rdna3Layout, kernel, dim3(tiles), dim3(kThreadsT), 0, stream,
+            nullptr, nullptr, hipExtAnyOrderLaunch, site, rows, nullptr, raster_m, nullptr);
+    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, dim3(tiles), dim3(kThreadsT), 0, stream,
+        site, rows, nullptr, raster_m, nullptr);
+}
+
+template <class Site>
+bool supports_prefill_operand(const Site& site, std::uint32_t rows, bool code_epoch) {
+    if (code_epoch) return supported(site, rows, sizeof(typename Site::Input) == 4U ? kF32 : kBf16);
+    return supported(site, rows);
+}
+
+template <class Site>
+void launch_prefill_operand(const Site& site, std::uint32_t rows, hipStream_t stream,
+                            bool code_epoch, bool any_order = false) {
+    if (code_epoch) launch_bf16_code_epoch(site, rows, stream, any_order);
+    else launch(site, rows, stream, any_order);
 }
 
 // Block epilogues bind their row span and keep the site's input staging mode.

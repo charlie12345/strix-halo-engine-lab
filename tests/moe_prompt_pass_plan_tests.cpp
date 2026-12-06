@@ -78,6 +78,17 @@ int main() {
     expect(pp::code_tile_rows(4088U, 8U, 256U) == 32U && pp::code_tile_rows(4096U, 4U, 512U) == 32U &&
         pp::code_tile_rows(4096U, 8U, 0U) == 32U, "short or sparse BF16 code passes keep the 32-route tile");
 
+    expect(pp::persistent_batch_workers(512U, 12U, 40U) == 4U, "worker count follows device processors");
+    expect(pp::persistent_batch_workers(3U, 1U, 40U) == 3U, "short grid keeps the incumbent schedule");
+    expect(pp::persistent_batch_workers(512U, 12U, 0U) == 512U, "unknown processor count keeps the schedule");
+    for (unsigned n : {1U, 7U, 128U, 512U}) {
+        const unsigned workers = pp::persistent_batch_workers(n, 12U, 40U);
+        unsigned visits = 0U;
+        for (unsigned worker = 0; worker < workers; ++worker)
+            for (unsigned batch = worker; batch < n; batch += workers) ++visits;
+        expect(visits == n, "workers cover complete and partial groups");
+    }
+
     if (failures != 0) return EXIT_FAILURE;
     std::puts("moe prompt pass plan: PASS");
     return EXIT_SUCCESS;

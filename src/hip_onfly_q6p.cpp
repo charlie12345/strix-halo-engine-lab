@@ -57,7 +57,7 @@ std::shared_ptr<const HipOnflyQ6p> load_hip_onfly_q6p(const MappedModelFile& map
     mapped.validate_unchanged();
     const auto begin = std::chrono::steady_clock::now();
     const unsigned threads = std::max(1U, std::min(32U, std::thread::hardware_concurrency()));  // host conversion: ~10 MB/s per thread
-    std::vector<std::uint8_t> requantised, rows_q6;
+    std::vector<std::uint8_t> requantised, rows_q6, native_q8, planes4_scratch;
     for (std::size_t i = 0; i < manifest.tensors.size(); ++i) {
         const auto& t = manifest.tensors[i];
         if (!select(t) || !onfly_q6p_shape(t)) continue;
@@ -71,6 +71,14 @@ std::shared_ptr<const HipOnflyQ6p> load_hip_onfly_q6p(const MappedModelFile& map
         const std::uint64_t cols = t.dimensions[0], rows = t.dimensions[1];
         const std::uint64_t q8_row = cols / 32U * 34U, q6_row = cols / 32U * 26U, bytes = q6p::q6p32_bytes(rows, cols);
         const auto* source = reinterpret_cast<const std::uint8_t*>(mapped.base_address() + t.absolute_offset);
+        if (t.source_q8_layout == q8_decode::Layout::planes4) {
+            const auto matrix = q8_decode::Matrix::from_shape(static_cast<std::uint32_t>(cols),
+                static_cast<std::uint32_t>(rows));
+            native_q8.assign(source, source + matrix.bytes());
+            planes4_scratch.resize(matrix.staging_bytes());
+            q8_decode::repack_in_place(matrix, native_q8, planes4_scratch, q8_decode::Layout::native);
+            source = native_q8.data();
+        }
         requantised.resize(rows * q8_row);
         rows_q6.resize(bytes);
         std::atomic<std::uint64_t> verbatim{0};

@@ -387,6 +387,7 @@ struct Options {
     strix::RotaryDescriptor rotary = strix::RotaryDescriptor::native();
     bool prefill_exact_fp16 = false;
     unsigned prefill_disabled = 0U;
+    std::size_t q8_planes4_tensors = 0U;
     std::optional<unsigned> resolved_prefill_option_mask;
     std::optional<std::uint32_t> resolved_qsa_prefill_budget;
     bool automatic_prefill = false;
@@ -2430,11 +2431,13 @@ inline std::span<const strix::serve::config_file::Option> hip_serve_config_optio
     using strix::serve::config_file::Kind;
     static constexpr strix::serve::config_file::Option table[] = {
         {"context", "--context", Kind::value}, {"deploy", "--deploy", Kind::value}, {"pair_form", "--pair-form", Kind::value},
+        {"residency", "--residency", Kind::value},
         {"mtp_bundle", "--mtp-bundle", Kind::path}, {"release_manifest", "--release-manifest", Kind::path},
         {"model_retained_budget", "--model-retained-budget", Kind::value}, {"model_setup_peak_budget", "--model-setup-peak-budget", Kind::value},
         {"prefill.exact_fp16", "--prefill-exact-fp16", Kind::flag, 0, "--config"},
         {"prefill.disable", "--prefill-disable", Kind::list, ',', "--config"},
         {"http.serve", "--http-serve", Kind::flag}, {"http.port", "--http-port", Kind::value}, {"http.bind", "--http-bind", Kind::value},
+        {"http.q8_decode_layout", "--q8-decode-layout", Kind::value},
         {"http.model_id", "--http-model-id", Kind::value}, {"http.api_key_file", "--http-api-key-file", Kind::path},
         {"http.batch", "--http-batch", Kind::value}, {"http.slot_build", "--http-slot-build", Kind::value},
         {"http.max_queue", "--http-max-queue", Kind::value},
@@ -2892,6 +2895,15 @@ inline Options parse_options(
         }
         if (strix::qwen::profile::take_option(argc, argv, index,
                 options.product_profile_requested, options.product_profile_inputs)) continue;
+        if (argument == "--q8-decode-layout" || argument.starts_with("--q8-decode-layout=")) {
+            const auto value = equals != std::string_view::npos ? argument.substr(equals + 1U) :
+                (index + 1 < argc ? std::string_view(argv[++index]) : std::string_view{});
+            if (value.empty()) throw std::invalid_argument("--q8-decode-layout requires native or planes4");
+            const auto layout = q8_projection_organization::resolve_decode_layout(value);
+            options.product_profile_inputs.cli.emplace_back("q8_decode_layout",
+                q8_projection_organization::decode_layout_name(layout));
+            continue;
+        }
         // These switches alter arithmetic only; they must not claim an explicit
         // organization route or prevent automatic prefill admission.
         if (argument == "--no-early-setup") { options.early_setup = false; continue; }

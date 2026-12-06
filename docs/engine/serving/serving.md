@@ -460,6 +460,13 @@ Batch-certificate staging is a shared reserve derived from the target registry a
 MTP budget ceilings are limits, not simultaneous allocations; their sum is never charged.
 Automatic T declines target `--residency copy`, selective `--model-copy-tier` and
 `STRIX_MODEL_COPY_ALL` with a notice; preserve those requests and supply an explicit tiled route.
+For a labeled Qwen4 HIP pack, start the server with `--residency copy --q8-decode-layout planes4`
+and an explicit tiled route. In `--serve-config`, the equivalent settings are top-level
+`residency = "copy"` and `q8_decode_layout = "planes4"` under `[http]`. The server and CLI
+resolve the same model-load setting. `GET /v1/capabilities` reports `q8_decode_layout` and
+`q8_planes4_tensors`. A generation request can pin the expected layout with the optional
+`q8_decode_layout` field. A different value returns HTTP 400. Restart with the intended layout
+to change the resident bank.
 The workspace limit applies to each compiled arena. The automatic limit is bounded by the compiled
 primary-plus-tail requirement and the bytes left in both memory pools after reserving the other owners.
 Serving retains uniform logits storage and all tail owners, and charges their combined storage to

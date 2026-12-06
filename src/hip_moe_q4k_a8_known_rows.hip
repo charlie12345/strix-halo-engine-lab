@@ -1268,10 +1268,13 @@ __device__ __forceinline__ void f16_pipeline(unsigned steps,const Fetch& fetch,c
 // The 256-row depth-4 core2 form (97) holds four 256-row register stages: it cannot fit the 8-wave budget without spilling,
 // so it keeps the HIP default bound (one 16-wave CTA per WGP at its register count).
 constexpr unsigned prefill_core2_project_min_waves(unsigned tune,unsigned core){return core==97U?1U:prefill_core2_min_waves(tune,core);}
-template<bool Q5K,unsigned Tune,unsigned Core=0U,bool HdrReuse=false,class Tile=F16TileX<Tune,Core>>
+template<bool Q5K,unsigned Tune,unsigned Core=0U,bool HdrReuse=false,class Tile=F16TileX<Tune,Core>,bool Persistent=false>
 __global__ __launch_bounds__((Tile::Threads),prefill_core2_project_min_waves(Tune,Core)) void project_prefill_f16x(const unsigned char* gate,const unsigned char* up,PrefillRows view,
     unsigned hidden,unsigned outputs,const uint4* a16) {
-#define STRIX_F16X_BATCH_TILE const unsigned batch=blockIdx.y,tile=blockIdx.x;
+    static_assert(!Persistent || (Core == 0U && f16_code_operand<Tile>));
+    unsigned worker_batch = blockIdx.y;
+    do {
+#define STRIX_F16X_BATCH_TILE const unsigned batch=worker_batch,tile=blockIdx.x;
 #define STRIX_F16X_LDS(S,R) __shared__ __align__(16) S sb[1]; __shared__ R rows;
 #define STRIX_F16X_HDR_REUSE HdrReuse
 #define STRIX_F16X_TILE Tile
@@ -1280,6 +1283,8 @@ __global__ __launch_bounds__((Tile::Threads),prefill_core2_project_min_waves(Tun
 #undef STRIX_F16X_HDR_REUSE
 #undef STRIX_F16X_BATCH_TILE
 #undef STRIX_F16X_LDS
+        if constexpr (Persistent) { __syncthreads(); worker_batch += gridDim.y; }
+    } while (Persistent && worker_batch < view.csr.summary[2]);
 }
 // Clamp trait entry of the same body (clamped routed experts, e.g. limit 10): h = silu(min(g, L)) * clamp(u, -L, L), the
 // non-finite check on the raw g / u. Only the K-quant envelope of enqueue_prefill launches it (with the header reuse above).
@@ -1369,13 +1374,17 @@ __global__ __launch_bounds__(F16Tile<Tune>::Threads,prefill_core2_min_waves(Tune
 // RoundDots (PrefillRows::rawdots_bf16): each raw slot dot is stored as ops::glu::epilogue<Round::bf16> of the same value.
 // A16 (DA16 image trait): A is staged as a copy of the batch's FP16 image (project_prefill_f16x_*da16 wrote it from the same
 // FP32 h with the same scale and f16_from_f32), not converted per column tile: the same halves in LDS, the same bits.
-template<unsigned Type,unsigned Tune,bool RoundDots,bool A16=false,class Tile=F16Tile<Tune>,bool CompactDots=false>
+template<unsigned Type,unsigned Tune,bool RoundDots,bool A16=false,class Tile=F16Tile<Tune>,
+         bool CompactDots=false,bool Persistent=false>
 __global__ __launch_bounds__(Tile::Threads,prefill_core2_min_waves(Tune,0U)) void down_prefill_f16x_kq(const unsigned char* weights,
     PrefillRows view,unsigned hidden,unsigned width,const uint4* image=nullptr) {
+    static_assert(!Persistent || (f16_code_operand<Tile> && !A16 && !RoundDots && !CompactDots));
     constexpr unsigned Core=0U;
     using KQ=F16xKQuantDown<Type>;
     const FuseArgT<0U> fuse{};
-#define STRIX_F16X_BATCH_TILE const unsigned batch=blockIdx.y,tile=blockIdx.x;
+    unsigned worker_batch = blockIdx.y;
+    do {
+#define STRIX_F16X_BATCH_TILE const unsigned batch=worker_batch,tile=blockIdx.x;
 #define STRIX_F16X_LDS(S,R) __shared__ __align__(16) S sb[1]; __shared__ R rows;
 #define STRIX_F16X_DOWN_GUARD if(csr.summary[0]||batch>=csr.summary[2])return;
 #define STRIX_F16X_DOWN_KQ 1
@@ -1392,6 +1401,8 @@ __global__ __launch_bounds__(Tile::Threads,prefill_core2_min_waves(Tune,0U)) voi
 #undef STRIX_F16X_BATCH_TILE
 #undef STRIX_F16X_LDS
 #undef STRIX_F16X_DOWN_GUARD
+        if constexpr (Persistent) { __syncthreads(); worker_batch += gridDim.y; }
+    } while (Persistent && worker_batch < view.csr.summary[2]);
 }
 #include "moe_core/hip_moe_gsq_weights.inc"
 #include "moe_core/hip_moe_gsq_f16_prefill.inc"
@@ -1850,7 +1861,11 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
     constexpr unsigned CodeTune=64U; // BF16 source, no FP16 row or DA16 image
     using CodeGate=Bf16CodeGroupedPanel<gate_class,small>;
     const bool wide_code=code_operand&&[] {
-        static const bool enabled=strix::envcfg::choice("STRIX_PREFILL_MOE_BF16_CODE_TILE",{"32","128"},0)==1;
+        static const bool enabled = [] {
+            const auto* legacy = strix::envcfg::lookup_unrecorded("STRIX_PREFILL_MOE_BF16_CODE_TILE");
+            const bool select_wide = strix::envcfg::flag("STRIX_PREFILL_MOE_BF16_CODE_TILE_128", false, strix::EnvFlagMatch::exact);
+            return legacy && *legacy ? strix::envcfg::choice("STRIX_PREFILL_MOE_BF16_CODE_TILE", {"32", "128"}, 0) == 1 : select_wide;
+        }();
         return enabled;
     }();
     const unsigned code_routes=wide_code?moe_prompt_pass::code_tile_rows(count,shape.top_k,shape.experts):CodeGate::Batch;
@@ -1860,6 +1875,23 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
         if(!(witnessed.fetch_or(bit,std::memory_order_relaxed)&bit))
             std::fprintf(stderr,"MoE BF16 code tile: requested=128 effective=%u rows=%u experts=%u top_k=%u\n",
                 code_routes,count,shape.experts,shape.top_k);
+    }
+    unsigned code_processors = 0U;
+    if (code_operand) {
+        static const bool persistent = strix::envcfg::flag("STRIX_PREFILL_MOE_BF16_CODE_PERSISTENT", false, strix::EnvFlagMatch::exact);
+        if (persistent) {
+            struct DeviceProcessors { int device = -1; unsigned count = 0U; };
+            static thread_local DeviceProcessors cached;
+            int device_id = -1;
+            hip_check(hipGetDevice(&device_id), "MoE persistent schedule device");
+            if (cached.device != device_id) {
+                int processors = 0;
+                hip_check(hipDeviceGetAttribute(&processors, hipDeviceAttributeMultiprocessorCount, device_id),
+                          "MoE persistent schedule processor count");
+                cached = {device_id, processors > 0 ? static_cast<unsigned>(processors) : 0U};
+            }
+            code_processors = cached.count;
+        }
     }
     Width gate_panel=code_operand?small:Width::legacy,down_panel=gate_panel;
     if(code_operand) {
@@ -1977,7 +2009,16 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
         else if(code_operand) {
             const auto code=[&]<bool Q5K,unsigned Routes>() {
                 using Panel=Bf16CodeGroupedPanel<gate_class,small,Routes>;
-                const dim3 grid(shape.rows/Panel::outputs,batches);
+                const unsigned column_tiles = shape.rows / Panel::outputs;
+                const unsigned workers = moe_prompt_pass::persistent_batch_workers(batches, column_tiles, code_processors);
+                const dim3 grid(column_tiles, workers);
+                if (workers < batches) {
+                    constexpr auto kernel = project_prefill_f16x<Q5K,CodeTune,0U,false,Panel,true>;
+                    prefill_resources<kernel,Panel::Threads>("gate_up_bf16_code_persistent",Routes);
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, grid, dim3(Panel::Threads), 0, stream,
+                        gate,up,rows,shape.hidden,shape.rows,a16);
+                    return;
+                }
                 prefill_resources<project_prefill_f16x<Q5K,CodeTune,0U,false,Panel>,Panel::Threads>("gate_up_bf16_code",Routes);
                 STRIX_HIP_LAUNCH_GGL(Rdna3Layout,HIP_KERNEL_NAME(project_prefill_f16x<Q5K,CodeTune,0U,false,Panel>),
                     grid,dim3(Panel::Threads),0,stream,gate,up,rows,shape.hidden,shape.rows,a16);
@@ -2048,7 +2089,16 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
             if constexpr(!Round&&!Compact) if(code_operand) {
                 const auto code=[&]<unsigned Routes>() {
                     using Panel=Bf16CodeGroupedPanel<weight,small,Routes>;
-                    const dim3 grid(shape.hidden/Panel::outputs,batches);
+                    const unsigned column_tiles = shape.hidden / Panel::outputs;
+                    const unsigned workers = moe_prompt_pass::persistent_batch_workers(batches, column_tiles, code_processors);
+                    const dim3 grid(column_tiles, workers);
+                    if (workers < batches) {
+                        constexpr auto kernel = down_prefill_f16x_kq<Type,CodeTune,Round,false,Panel,Compact,true>;
+                        prefill_resources<kernel,Panel::Threads>("down_bf16_code_persistent",Routes);
+                        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, grid, dim3(Panel::Threads), 0, stream,
+                            down_weights,rows,shape.hidden,shape.rows,static_cast<const uint4*>(nullptr));
+                        return;
+                    }
                     prefill_resources<down_prefill_f16x_kq<Type,CodeTune,Round,false,Panel,Compact>,Panel::Threads>(name,Routes);
                     STRIX_HIP_LAUNCH_GGL(Rdna3Layout,HIP_KERNEL_NAME(down_prefill_f16x_kq<Type,CodeTune,Round,false,Panel,Compact>),
                         grid,dim3(Panel::Threads),0,stream,down_weights,rows,shape.hidden,shape.rows,static_cast<const uint4*>(nullptr));
@@ -3143,7 +3193,10 @@ void enqueue_kquant_prompt(const KQuantPromptRows& p,hipStream_t stream) {
         v.deltas={reinterpret_cast<float*>(at(l.deltas)),H/32U*4U};
         v.sums={reinterpret_cast<int*>(at(l.sums)),H/32U*4U};
         v.status={reinterpret_cast<unsigned*>(at(l.status)),256U};
-        v.output={reinterpret_cast<float*>(at(l.output)),K*2U*I*4U};
+        static const bool store_code_bf16 = strix::envcfg::flag("STRIX_PREFILL_MOE_BF16_CODE_ACTIVATION", false,
+                                                                   strix::EnvFlagMatch::exact);
+        v.code_activation_bf16 = code_operand && store_code_bf16;
+        v.output={reinterpret_cast<float*>(at(l.output)),K*I*(v.code_activation_bf16 ? 2U : 8U)};
         v.clear={reinterpret_cast<float*>(at(l.clear)),H*4U};
         v.down_codes={reinterpret_cast<signed char*>(at(l.down_codes)),K*I};
         v.down_deltas={reinterpret_cast<float*>(at(l.down_deltas)),K*I/32U*4U};

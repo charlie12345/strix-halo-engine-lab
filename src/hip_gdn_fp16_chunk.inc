@@ -355,6 +355,45 @@ struct RawCore {
     __device__ void operator()(std::uint64_t, unsigned, const float (&)[4], const float (&)[4], const float (&)[4]) const {}
 };
 
+// Pack the last four projection rows into the history for one channel.
+template <bool B16, bool Projected = false>
+__device__ __forceinline__ void commit_conv_history_channel(GdnPrefillRows rows, std::uint32_t count, Conv conv,
+    std::uint16_t* conv_state, std::uint64_t channel) {
+    std::uint16_t* history = conv_state + channel * kGdnWindowKernel;
+    const std::uint16_t old[3] = {history[1], history[2], history[3]};
+    std::uint16_t next[kGdnWindowKernel];
+#pragma unroll
+    for (unsigned i = 0; i < kGdnWindowKernel; ++i) {
+        const auto row = static_cast<std::int64_t>(count) - static_cast<std::int64_t>(kGdnWindowKernel) + i;
+        next[i] = row >= 0 ? float_to_bf16(in_qkv<B16, Projected>(rows, conv, static_cast<std::uint32_t>(row), channel, count))
+                           : old[static_cast<unsigned>(row + 3)];
+    }
+#pragma unroll
+    for (unsigned i = 0; i < kGdnWindowKernel; ++i) history[i] = next[i];
+}
+
+template <class Epilogue>
+struct ProjectedHistoryEpilogue : Epilogue {
+    Conv input;
+    std::uint16_t* output;
+
+    __device__ void commit_history(GdnPrefillRows rows, std::uint32_t count, unsigned head, unsigned key_heads,
+        unsigned thread) const {
+        static_assert(2U * kD == 256U);
+        // All old-history readers ran in prep. Every CTA publishes its V channels.
+        // The first key_heads CTAs also publish Q and K, with disjoint channel ownership.
+        if (thread < kD) {
+            const auto v = (std::uint64_t{2U} * key_heads + head) * kD + thread;
+            commit_conv_history_channel<true, true>(rows, count, input, output, v);
+            if (head < key_heads)
+                commit_conv_history_channel<true, true>(rows, count, input, output, std::uint64_t{head} * kD + thread);
+        } else if (head < key_heads) {
+            const auto k = (std::uint64_t{key_heads} + head) * kD + (thread - kD);
+            commit_conv_history_channel<true, true>(rows, count, input, output, k);
+        }
+    }
+};
+
 // Row epilogues opt into scalar wave rows with `static constexpr bool kWaveRows = true` (they then form their output
 // pointers with strix::core::wave_row); without it rows stay per-lane.
 template <class E> inline constexpr bool kEpilogueWaveRows = false;
@@ -377,6 +416,8 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6))) void s
     auto* Ks = Qs + kC * kSQ;
     auto* Os = reinterpret_cast<float*>(qk_raw);
     const unsigned head = blockIdx.x, tid = threadIdx.x, lane = tid % 32U, w = tid / 32U, l16 = lane % 16U, rh = lane / 16U;
+    if constexpr (requires { epilogue.commit_history(rows, count, head, key_heads, tid); })
+        epilogue.commit_history(rows, count, head, key_heads, tid);
     const unsigned col = 16U * w + l16;
     // Row policy of the epilogue: with kWaveRows the wave's row index is a scalar, so z and epilogue rows w + 8 i get
     // scalar address bases (core/wave_uniform.hpp) and no per-lane row pointers stay live across the chunk loop beside
@@ -551,18 +592,8 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6))) void s
 // both readers of the old history.
 template <bool B16, bool Projected = false>
 __device__ __forceinline__ void conv_history_body(GdnPrefillRows rows, std::uint32_t count, Conv conv, std::uint16_t* conv_state) {
-    const unsigned ch = threadIdx.x, base = blockIdx.x * kD;
-    std::uint16_t* history = conv_state + static_cast<std::uint64_t>(base + ch) * kGdnWindowKernel;
-    const std::uint16_t old[3] = {history[1], history[2], history[3]};
-    std::uint16_t next[kGdnWindowKernel];
-#pragma unroll
-    for (unsigned i = 0; i < kGdnWindowKernel; ++i) {
-        const auto row = static_cast<std::int64_t>(count) - static_cast<std::int64_t>(kGdnWindowKernel) + i;
-        next[i] = row >= 0 ? float_to_bf16(in_qkv<B16, Projected>(rows, conv, static_cast<std::uint32_t>(row), base + ch, count))
-                           : old[static_cast<unsigned>(row + 3)];
-    }
-#pragma unroll
-    for (unsigned i = 0; i < kGdnWindowKernel; ++i) history[i] = next[i];
+    const unsigned channel = blockIdx.x * kD + threadIdx.x;
+    commit_conv_history_channel<B16, Projected>(rows, count, conv, conv_state, channel);
 }
 template <bool B16>
 __global__ __launch_bounds__(128) void conv_history_kernel(GdnPrefillRows rows, std::uint32_t count, Conv conv, std::uint16_t* conv_state) {
@@ -624,6 +655,13 @@ void launch_gdn_fp16_chunk_conv_fast(GdnPrefillRows rows, std::uint32_t count, f
     const auto edge_width = (2U * key_heads + value_heads) * kD;
     const Conv prep_conv = projection_edges ? Conv{conv_state, conv_weights, conv_kind, projection_edges, edge_width} : conv;
     enqueue_gdn_fp16_chunk_prep(scratch, rows, count, prep_conv, key_heads, value_heads, epsilon, stream, projection_edges != nullptr);
+    static const bool scan_history = strix::envcfg::flag("STRIX_PREFILL_GDN_SCAN_HISTORY", false, strix::EnvFlagMatch::exact);
+    if (projection_edges && x16 && scan_history) {
+        enqueue_gdn_fp16_chunk_scan<Storage>(scratch, rows, count, state, conv, key_heads, value_heads, stream,
+            ProjectedHistoryEpilogue<Epilogue>{epilogue, prep_conv, conv_state});
+        if (hipGetLastError() != hipSuccess) throw std::runtime_error("GDN fp16 chunk: scan with history launch failed");
+        return;
+    }
     enqueue_gdn_fp16_chunk_scan<Storage, Epilogue>(scratch, rows, count, state, conv, key_heads, value_heads, stream, epilogue);
     if (projection_edges) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, projected_conv_history_kernel, dim3(2U * key_heads + value_heads), dim3(128), 0, stream,
         rows, count, prep_conv, conv_state);

@@ -64,7 +64,7 @@ Status validate_binding(const Registry&, const WeightMapEntry&);
 std::string describe_admission(const WeightMap&);
 std::uint64_t safetensors_dtype_bytes(std::string_view) noexcept;
 FormatId safetensors_format(std::string_view) noexcept;
-Status bind_qwen(const TensorIndex&, WeightMap&);
+Status bind_qwen(const TensorIndex&, WeightMap&, bool prepare_q8_planes4 = false);
 Status bind_ds41(const TensorIndex&, WeightMap&);
 Status bind_minimax(const TensorIndex&, WeightMap&);
 Status bind_glm(const TensorIndex&, WeightMap&);

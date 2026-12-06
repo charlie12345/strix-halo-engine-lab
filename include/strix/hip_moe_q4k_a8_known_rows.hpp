@@ -88,6 +88,7 @@ struct PrefillRows {
     // (ops::glu::epilogue<Round::bf16>, the stored output of a BF16 Linear) by the down kernel itself. Same bits as the
     // FP32 store followed by a separate bf16 epilogue pass over rawdots (the rounding is idempotent); saves that pass.
     bool rawdots_bf16 = false;
+    bool code_activation_bf16 = false;  // [slot][intermediate] BF16 in the existing output arena.
 };
 // T CTAs: each row's clear, route checks and quantizer exactly as the window prologue.
 void enqueue_prefill_prologue(const Request&, const PrefillRows&, unsigned rows, unsigned clear_words, hipStream_t,

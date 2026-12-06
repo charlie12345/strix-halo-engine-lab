@@ -517,6 +517,15 @@ struct ProjectBf16ToFp32 {
     static __device__ __forceinline__ Output finish(float sum) { return round_bf16(sum); }
 };
 
+template <class Binding>
+struct GdnPlanes4Projection : Binding {
+    static __device__ __forceinline__ float weight(const void* weights, std::uint32_t width,
+        std::uint32_t outputs, std::uint32_t row, std::uint32_t feature) {
+        const auto block = ::strix::weight::hip::q8_planes4_block(weights, width, outputs, row, feature / 32U);
+        return __half2float(__ushort_as_half(block.scale)) * static_cast<float>(block.codes[feature % 32U]);
+    }
+};
+
 // Eight ascending virtual leaves per physical lane preserve the original
 // 256-leaf tree, including its operand order and BF16-in-FP32 epilogue.
 __global__ __launch_bounds__(32)
@@ -2292,6 +2301,14 @@ void launch_projection_by_kind(
             check_hip(hipGetLastError(), "HIP GDN Q6P32 input projection launch");
             return;
         }
+        if (mode == ProjectionMode::prefetch8_wave8 && !ledger && weights.q8_planes4_address) {
+            GdnInputRowsSite<1> site{};
+            site.segments = q8_rows::segments({{reinterpret_cast<const void*>(weights.q8_planes4_address), output_width}});
+            site.width = input_width; site.outputs = output_width; site.input[0] = input; site.output[0][0] = output;
+            q8_rows::launch_planes4_rows(q8_rows::RowsPlanes4Site<GdnInputRowsSite<1>>{site, 1U}, stream);
+            check_hip(hipGetLastError(), "HIP GDN planes4 wave8 input projection launch");
+            return;
+        }
         if (mode == ProjectionMode::prefetch8_wave8) {
             record_gdn_kernel(ledger, reinterpret_cast<const void*>(project_prefetch8_wave8_q8_bf16_to_fp32_kernel), dim3((output_width + 7U) / 8U), dim3(256));
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, project_prefetch8_wave8_q8_bf16_to_fp32_kernel,
@@ -2317,6 +2334,14 @@ void launch_projection_by_kind(
                 input, reinterpret_cast<const void*>(weights.address),
                 input_width, output_width, output);
             check_hip(hipGetLastError(), "HIP GDN virtual Q8 input projection launch");
+            return;
+        }
+        if (!ledger && weights.q8_planes4_address) {
+            using Binding = GdnPlanes4Projection<ProjectBf16ToFp32<WeightKind::q8_0>>;
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, core::gemv_tree::rows_kernel<Binding>, dim3(output_width),
+                dim3(kProjectionThreads), 0, stream, input, reinterpret_cast<const void*>(weights.q8_planes4_address),
+                input_width, output_width, output);
+            check_hip(hipGetLastError(), "HIP GDN planes4 input projection launch");
             return;
         }
         launch_projection<WeightKind::q8_0>(
@@ -2391,6 +2416,14 @@ void launch_output_by_kind(
             check_hip(hipGetLastError(), "HIP GDN Q6P32 output projection launch");
             return;
         }
+        if (!ledger && weights.q8_planes4_address) {
+            GdnOutputRowsSite<1> site{};
+            site.segments = q8_rows::segments({{reinterpret_cast<const void*>(weights.q8_planes4_address), output_width}});
+            site.width = input_width; site.outputs = output_width; site.input[0] = input; site.output[0] = output;
+            q8_rows::launch_planes4_rows(q8_rows::RowsPlanes4Site<GdnOutputRowsSite<1>>{site, 1U}, stream);
+            check_hip(hipGetLastError(), "HIP GDN planes4 wave8 output projection launch");
+            return;
+        }
         record_gdn_kernel(ledger, reinterpret_cast<const void*>(project_prefetch8_wave8_q8_fp32_to_bf16_kernel), dim3((output_width + 7U) / 8U), dim3(256));
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, project_prefetch8_wave8_q8_fp32_to_bf16_kernel, dim3((output_width + 7U) / 8U), dim3(256), 0,
             stream, input, reinterpret_cast<const void*>(weights.address), input_width, output_width, output);
@@ -2419,6 +2452,14 @@ void launch_output_by_kind(
             input, weights, input_width, output_width, output, stream, ledger);
         return;
     case WeightKind::q8_0:
+        if (!ledger && weights.q8_planes4_address) {
+            using Binding = GdnPlanes4Projection<ProjectFp32ToBf16<WeightKind::q8_0>>;
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, core::gemv_tree::rows_kernel<Binding>, dim3(output_width),
+                dim3(kProjectionThreads), 0, stream, input, reinterpret_cast<const void*>(weights.q8_planes4_address),
+                input_width, output_width, output);
+            check_hip(hipGetLastError(), "HIP GDN planes4 output projection launch");
+            return;
+        }
         launch_output_projection<WeightKind::q8_0>(
             input, weights, input_width, output_width, output, stream, ledger);
         return;
@@ -3144,11 +3185,13 @@ void emit_gdn_recurrent_layout(const PreparedGdnLaunch& row, HipGdnRecurrentLayo
 // launch (the rows contract of the window and prompt sites, so R1 rows match them).
 void launch_gdn_dense_a8_inputs(const PreparedGdnLaunch& prepared, hipStream_t stream) {
     GdnInputRowsSite<1U> in{};
+    std::array<std::uintptr_t, q8_rows::kMaxSegments> planes4{};
     const auto add = [&](const TensorPair& tensor, std::uint32_t outputs, float* target) {
         if (!q8_rows::dense_a8_type(tensor.manifest->ggml_type)) return;
         const auto m = in.segments.count++;
         in.segments.types[m] = q8_rows::segment_type(tensor.manifest->ggml_type);
         in.segments.weights[m] = reinterpret_cast<const unsigned char*>(tensor.runtime->address);
+        planes4[m] = tensor.runtime->q8_planes4_address;
         in.segments.first[m + 1U] = in.segments.first[m] + outputs;
         in.output[m][0] = target;
     };
@@ -3160,7 +3203,7 @@ void launch_gdn_dense_a8_inputs(const PreparedGdnLaunch& prepared, hipStream_t s
     if (!in.segments.count) return;
     in.input[0] = reinterpret_cast<const void*>(prepared.input.address);
     in.width = prepared.hidden; in.outputs = in.segments.first[in.segments.count];
-    q8_rows::launch(in, true, stream);
+    q8_rows::launch_resident_q8_rows(in, planes4, true, stream);
     check_hip(hipGetLastError(), "HIP GDN dense A8 input projection launch");
 }
 
@@ -3406,7 +3449,7 @@ void emit_gdn_sequence(const PreparedGdnLaunch& prepared, const HipGdnLauncherCo
         out.width = value_width; out.outputs = hidden;
         out.input[0] = workspace.core;
         out.output[0] = reinterpret_cast<std::uint16_t*>(output.address);
-        q8_rows::launch(out, true, target.stream);
+        q8_rows::launch_resident_q8_rows(out, {tensors.out.runtime->q8_planes4_address}, true, target.stream);
         check_hip(hipGetLastError(), "HIP GDN dense A8 output projection launch");
     } else launch_output_by_kind(
         weight_kind(
@@ -3745,7 +3788,8 @@ void enqueue_gdn_known_window_inputs(const std::array<GdnKnownWindowRow, 2>& pre
         in.input[r] = reinterpret_cast<const void*>(prepared[r].input.address);
         in.output[0][r] = w.qkv; in.output[1][r] = w.z; in.output[2][r] = w.beta; in.output[3][r] = w.gate;
     }
-    q8_rows::launch(in, config.dense_a8_projections, hip_execution_stream());
+    q8_rows::launch_resident_q8_rows(in, {a.tensors.qkv.runtime->q8_planes4_address, a.tensors.z.runtime->q8_planes4_address},
+        config.dense_a8_projections, hip_execution_stream());
     check_hip(hipGetLastError(), "GDN known-window R2 input projection launch");
     if (!q8_gates) {
         for (const auto& row : prepared) {
@@ -3775,7 +3819,8 @@ void enqueue_gdn_known_window_completion(const std::array<GdnKnownWindowRow, 2>&
         out.input[r] = prepared[r].workspace.core;
         out.output[r] = reinterpret_cast<std::uint16_t*>(prepared[r].output.address);
     }
-    q8_rows::launch(out, config.dense_a8_projections, hip_execution_stream());
+    q8_rows::launch_resident_q8_rows(out, {a.tensors.out.runtime->q8_planes4_address},
+        config.dense_a8_projections, hip_execution_stream());
     check_hip(hipGetLastError(), "GDN known-window R2 output projection launch");
 }
 
@@ -4930,7 +4975,9 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
     // STRIX_QPF2K_DENSE=1: every row the launches below would give to launch_dense_f16 (launches of >= 32 rows: all rows
     // when the count is a multiple of 32 and the widths reach 32) runs in one q8_rows::tiled launch per projection, same
     // bits; anything else keeps the launches below.
-    const bool tiled_rows = config.dense_f16_prefill && !config.prefill_q8_bf16 && !config.dense_g64_prefill && wide >= 32U && count % 32U == 0U &&
+    const bool code_epoch = q8_rows::tiled::bf16_code_epoch(config.prefill_q8_bf16);
+    const bool tiled_rows = config.dense_f16_prefill && (!config.prefill_q8_bf16 || code_epoch) &&
+        !config.dense_g64_prefill && wide >= 32U && count % 32U == 0U &&
         count >= q8_rows::tiled::min_rows();
     // Causal core. STRIX_GDN_PREFILL_ROWS=0 keeps the per-tile gates and the serial prepare/recurrence/norm
     // kernels; STRIX_GDN_PREFILL_CHECK=1 runs both on the same inputs and compares every written byte.
@@ -4959,6 +5006,8 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
             !uniform(0U, count, [](const auto& row) { return static_cast<const void*>(row.workspace.qkv); }, sq) ||
             !uniform(0U, count, [](const auto& row) { return static_cast<const void*>(row.workspace.z); }, sz) || sq != sz)
             return false;
+        if (code_epoch && (first.tensors.qkv.manifest->ggml_type != 8U || first.tensors.z.manifest->ggml_type != 8U))
+            return false;
         if (fast16) {
             // FAST route: the same values as BF16 rows only (its kernels are the only readers of qkv / z).
             GdnInputTiled16Site in16{};
@@ -4967,7 +5016,7 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
             in16.width = first.hidden; in16.outputs = first.conv_width + first.value_width;
             in16.input0 = reinterpret_cast<const unsigned char*>(tiles[0][0].input.address); in16.input_stride = si;
             in16.output_stride = in16.outputs; in16.z_offset = first.conv_width;
-            if (q8_rows::tiled::supported(in16, count)) {
+            if (q8_rows::tiled::supports_prefill_operand(in16, count, code_epoch)) {
                 using namespace gdn_fp16_chunk;
                 static const bool project_conv = strix::envcfg::flag("STRIX_QPF2K_GDN_PROJECTION_CONV", false);
                 hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
@@ -4988,7 +5037,8 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
                     site.kind = small_weight_kind(first.tensors.conv.manifest->ggml_type);
                     site.key_heads = first.key_heads;
                     site.epsilon = config.model.gdn_qk_l2_epsilon;
-                    q8_rows::tiled::launch_tile_epilogue(site, count, stream);
+                    if (code_epoch) q8_rows::tiled::launch_bf16_code_epoch(site, count, stream);
+                    else q8_rows::tiled::launch_tile_epilogue(site, count, stream);
                     check_hip(hipGetLastError(), "GDN prefill tiled projection convolution launch");
                     static std::once_flag projection_once;
                     std::call_once(projection_once, [&] {
@@ -4999,7 +5049,7 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
                     return true;
                 }
                 in16.output = gdn_fp16_chunk_input16(stream, count, in16.outputs);
-                q8_rows::tiled::launch(in16, count, stream);
+                q8_rows::tiled::launch_prefill_operand(in16, count, stream, code_epoch);
                 check_hip(hipGetLastError(), "GDN prefill tiled BF16 input projection launch");
                 x16 = in16.output;
                 return true;
@@ -5018,8 +5068,8 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
             in.output0[1] = reinterpret_cast<unsigned char*>(strided.compact.z);
         }
         in.output_stride = sq;
-        if (!q8_rows::tiled::supported(in, count)) return false;
-        q8_rows::tiled::launch(in, count, stream);
+        if (!q8_rows::tiled::supports_prefill_operand(in, count, code_epoch)) return false;
+        q8_rows::tiled::launch_prefill_operand(in, count, stream, code_epoch);
         check_hip(hipGetLastError(), "GDN prefill tiled input projection launch");
         return true;
     };
@@ -5030,7 +5080,7 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
             const int n = v ? std::atoi(v) : 2048;
             return n >= 0 ? static_cast<std::uint32_t>(n) : 2048U;
         }();
-        if (!tiled_rows || config.prefill_g64_out || !q8_rows::tiled::site_enabled(2U) || count < minimum ||
+        if (!tiled_rows || code_epoch || config.prefill_g64_out || !q8_rows::tiled::site_enabled(2U) || count < minimum ||
             first.head_dim != GdnHeadDims::value_head_dim || first.value_width != GdnHeadDims::value_width(first.value_heads))
             return false;  // CORE16 writers stage value_heads x value_head_dim per row (any head count) at qpf2k_core16_pitch
         hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
@@ -5072,13 +5122,14 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
         if (!uniform(0U, count, [](const auto& row) { return static_cast<const void*>(row.workspace.core); }, si) ||
             !uniform(0U, count, [](const auto& row) { return reinterpret_cast<const void*>(row.output.address); }, so))
             return false;
+        if (code_epoch && first.tensors.out.manifest->ggml_type != 8U) return false;
         GdnOutputTiledSite out{};
         out.segments = q8_rows::segments({{reinterpret_cast<const void*>(first.tensors.out.runtime->address), first.hidden}});
         out.width = first.value_width; out.outputs = first.hidden;
         out.input0 = reinterpret_cast<const unsigned char*>(tiles[0][0].workspace.core); out.input_stride = si;
         out.output0 = reinterpret_cast<unsigned char*>(tiles[0][0].output.address); out.output_stride = so;
-        if (!q8_rows::tiled::supported(out, count)) return false;
-        q8_rows::tiled::launch(out, count, stream);
+        if (!q8_rows::tiled::supports_prefill_operand(out, count, code_epoch)) return false;
+        q8_rows::tiled::launch_prefill_operand(out, count, stream, code_epoch);
         check_hip(hipGetLastError(), "GDN prefill tiled output projection launch");
         return true;
     };
@@ -5288,7 +5339,7 @@ void enqueue_gdn_window(const GdnWindowLayer& layer, std::span<const GdnWindowRo
         in.input[r] = input[r].input;
         in.output[0][r] = rows.qkv[r]; in.output[1][r] = rows.z[r]; in.output[2][r] = rows.beta[r]; in.output[3][r] = rows.gate[r];
     }
-    q8_rows::launch(in, config.dense_a8_projections, stream);
+    q8_rows::launch_resident_q8_rows(in, {layer.qkv_planes4, layer.z_planes4}, config.dense_a8_projections, stream);
     check_hip(hipGetLastError(), "GDN window Q8 input projection launch");
     if (!q8_gates) {
         // Any-order (STRIX_ANYORDER=0 disables): the F32 gates read the same inputs as the Q8 projection queued
@@ -5420,8 +5471,7 @@ void enqueue_gdn_window(const GdnWindowLayer& layer, std::span<const GdnWindowRo
     out.segments.types[0] = q8_rows::segment_type(layer.out_type);
     out.width = shape.value_width; out.outputs = shape.hidden;
     for (unsigned r = 0; r < Rows; ++r) { out.input[r] = rows.core[r]; out.output[r] = static_cast<std::uint16_t*>(input[r].output); }
-    if (dense) q8_rows::launch_dense_a8_quantized(out, slot, stream);
-    else q8_rows::launch(out, false, stream);
+    q8_rows::launch_resident_q8_rows(out, {layer.out_planes4}, dense, stream, dense ? &slot : nullptr);
     check_hip(hipGetLastError(), "GDN window Q8 output projection launch");
 }
 } // namespace
@@ -5516,6 +5566,9 @@ GdnWindowBinding bind_gdn_window(std::span<const ExecutionDispatchContext> rows,
     auto& out = result.layer;
     out.qkv = address(tensors.qkv); out.z = address(tensors.z); out.beta = address(tensors.beta);
     out.alpha = address(tensors.alpha); out.out = address(tensors.out); out.conv = address(tensors.conv);
+    out.qkv_planes4 = tensors.qkv.runtime->q8_planes4_address;
+    out.z_planes4 = tensors.z.runtime->q8_planes4_address;
+    out.out_planes4 = tensors.out.runtime->q8_planes4_address;
     out.dt = address(tensors.dt); out.a = address(tensors.a); out.norm = address(tensors.norm);
     out.gate_type = tensors.beta.manifest->ggml_type; out.conv_type = tensors.conv.manifest->ggml_type;
     out.qkv_type = tensors.qkv.manifest->ggml_type; out.z_type = tensors.z.manifest->ggml_type;

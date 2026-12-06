@@ -48,6 +48,9 @@ struct HipModelResidencyPolicy {
     HipModelCopyTier copy_tier = HipModelCopyTier::none;
     // Exact selected tensor payload pin, independent of page-padded backing.
     std::optional<std::uint64_t> copy_payload_bytes;
+    // Keep an extra packed view for explicitly labeled Q8 tensors. The
+    // ordinary runtime binding always points to the native Q8 image.
+    bool keep_q8_planes4 = false;
 };
 
 struct HipModelResidencyReservation {
@@ -60,6 +63,7 @@ struct HipModelResidencyReservation {
     std::uint64_t setup_peak_reserved_bytes = 0;
     std::uint64_t setup_staging_reserved_bytes = 0;
     std::uint64_t copy_payload_bytes = 0, copy_tensor_count = 0, copy_range_count = 0;
+    std::uint64_t q8_planes4_reserved_bytes = 0;
 };
 [[nodiscard]] HipModelResidencyReservation plan_hip_model_residency_reservation(
     const MappedModelFile&, const ModelManifest&, HipModelResidencyPolicy = {});

@@ -2610,6 +2610,8 @@ inline std::string effective_config_notice(const EffectiveConfig& config) {
 }
 inline std::vector<std::string> effective_prefill_argv(const Options& o) {
     std::vector<std::string> args{"--context", std::to_string(o.context_tokens)};
+    if (const auto* row = o.product_profile.find("q8_decode_layout"))
+        args.insert(args.end(), {"--q8-decode-layout", row->value});
     if (o.rotary.mode() == RotaryMode::yarn) args.insert(args.end(), {"--rope-yarn",std::to_string(o.rotary.factor())});
     if (o.prefill_exact_fp16) args.emplace_back("--prefill-exact-fp16");
     for (unsigned i = 0; i < kPrefillOptions.size(); ++i)
@@ -2732,6 +2734,8 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
     out << "\"profile\":" << o.product_profile.json() << ',';
     out << "\"gdn_recurrent_state\":\"" << recurrent_state_type_name(config.recurrent_state) << "\",";
     out << "\"ple_paged_inflight_ios\":" << o.ple_paged_inflight_ios << ',';
+    out << "\"q8_decode_layout\":\"" << q8_projection_organization::decode_layout_name(qwen::profile::q8_layout(o.product_profile))
+        << "\",\"q8_planes4_tensors\":" << o.q8_planes4_tensors << ',';
     out << "\"kv\":" << o.kv.json() << ',';
     if (o.mtp.ngram_lookup_first) out << "\"mtp_ngram_draft_mode\":\"first\",";
     if (o.mtp.confidence_depth.enabled())

@@ -83,6 +83,8 @@ FusedRowReceipt split_fused_rows(FileInfo& info, const FileInfo& metadata_source
             arch = *entry->string_value;
         }
         if (tensor.dimensions.size() != 2U) refuse(tensor.name, "a fused-row tensor must be 2-D");
+        if (tensor.ggml_type == type_strix_q8_0_planes4)
+            refuse(tensor.name, "Q8 planes4 does not carry independent rows");
         const auto geometry = tensor_type_geometry(tensor.ggml_type);
         if (!geometry.has_value() || geometry->block_elements == 0U)
             refuse(tensor.name, "type " + std::to_string(tensor.ggml_type) + " has no row geometry");

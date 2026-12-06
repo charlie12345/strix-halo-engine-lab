@@ -7622,7 +7622,9 @@ template <class View> bool qsa_prefill_uniform(const std::vector<QsaKnownRows<8U
 // (FP16 when dense_f16_prefill and not g64) in one tiled launch; then the 64-row groups of those rows run the other
 // (BF16 indexer) matrices with the Q8_0 ones skipped, as after the 256-row launches. Returns the rows done (0: not taken).
 std::uint32_t enqueue_qsa_prefill_tiled_inputs(const std::vector<QsaKnownRows<8U>>& tiles, const HipIndexedAttentionLauncherConfig& config) {
-    if (config.prefill_q8_bf16 || !q8_rows::tiled::site_enabled(4U) || !config.dense_f16_prefill || config.dense_g64_prefill || config.prefill_g64_in) return 0U;
+    const bool code_epoch = q8_rows::tiled::bf16_code_epoch(config.prefill_q8_bf16);
+    if ((config.prefill_q8_bf16 && !code_epoch) || !q8_rows::tiled::site_enabled(4U) ||
+        !config.dense_f16_prefill || config.dense_g64_prefill || config.prefill_g64_in) return 0U;
     const auto n = static_cast<std::uint32_t>(tiles.size() * 8U);
     const std::uint32_t rows = n / 256U * 256U + (n % 256U >= 128U ? 128U : 0U);
     if (rows < q8_rows::tiled::min_rows() || rows < 128U) return 0U;
@@ -7655,8 +7657,10 @@ std::uint32_t enqueue_qsa_prefill_tiled_inputs(const std::vector<QsaKnownRows<8U
     if (!mask) return 0U;
     site.input0 = reinterpret_cast<const unsigned char*>(a.input.address); site.input_stride = si; site.output_stride = so;
     site.width = a.hidden; site.outputs = site.segments.first[site.segments.count];
-    if (!q8_rows::tiled::supported(site, rows)) return 0U;
-    launch_qsa_input_site(site, compact_segments, [&](const auto& form) { q8_rows::tiled::launch(form, rows, hip_execution_stream()); });
+    if (!q8_rows::tiled::supports_prefill_operand(site, rows, code_epoch)) return 0U;
+    launch_qsa_input_site(site, compact_segments, [&](const auto& form) {
+        q8_rows::tiled::launch_prefill_operand(form, rows, hip_execution_stream(), code_epoch);
+    });
     check_hip(hipGetLastError(), "QSA prefill tiled input projection launch");
     if (mask != 0x1fU)
         for (std::uint32_t r = 0; r < rows; r += 64U) enqueue_qsa_prefill_projection<64U>(tiles, r / 8U, config, 1U, nullptr, mask);
@@ -7667,7 +7671,8 @@ std::uint32_t enqueue_qsa_prefill_tiled_inputs(const std::vector<QsaKnownRows<8U
 template <class InputType>
 std::uint32_t enqueue_qsa_prefill_tiled_output_storage(const std::vector<QsaKnownRows<8U>>& tiles, const HipIndexedAttentionLauncherConfig& config) {
     // (Every route with dense_f16_prefill but the capability FP16 families is dense A8, so the FP16 flag alone admits.)
-    if (config.prefill_q8_bf16 || !q8_rows::tiled::site_enabled(8U) || !config.dense_f16_prefill ||
+    const bool code_epoch = q8_rows::tiled::bf16_code_epoch(config.prefill_q8_bf16);
+    if ((config.prefill_q8_bf16 && !code_epoch) || !q8_rows::tiled::site_enabled(8U) || !config.dense_f16_prefill ||
         (config.dense_g64_prefill || config.prefill_g64_out))
         return 0U;
     const auto& a = tiles[0].row[0];
@@ -7701,11 +7706,12 @@ std::uint32_t enqueue_qsa_prefill_tiled_output_storage(const std::vector<QsaKnow
     if (chunk < 256U && chunk < rows) return 0U;
     const auto last = static_cast<std::uint32_t>(rows - (rows - 1U) / chunk * chunk);
     site.input0 = in0; site.output0 = out0;
-    if (!q8_rows::tiled::supported(site, static_cast<std::uint32_t>(chunk)) || !q8_rows::tiled::supported(site, last)) return 0U;
+    if (!q8_rows::tiled::supports_prefill_operand(site, static_cast<std::uint32_t>(chunk), code_epoch) ||
+        !q8_rows::tiled::supports_prefill_operand(site, last, code_epoch)) return 0U;
     for (std::uint32_t r0 = 0; r0 < rows;) {
         const auto n = static_cast<std::uint32_t>(std::min<std::uint64_t>(chunk, rows - r0));
         site.input0 = in0 + static_cast<std::uint64_t>(r0) * si; site.output0 = out0 + static_cast<std::uint64_t>(r0) * so;
-        q8_rows::tiled::launch(site, n, hip_execution_stream());
+        q8_rows::tiled::launch_prefill_operand(site, n, hip_execution_stream(), code_epoch);
         check_hip(hipGetLastError(), "QSA prefill tiled output projection launch");
         r0 += n;
     }

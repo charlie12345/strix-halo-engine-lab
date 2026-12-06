@@ -71,11 +71,21 @@ void check_layout(std::uint32_t width, std::uint32_t rows) {
 int main() try {
     using namespace strix::q8_decode;
     using strix::q8_projection_organization::resolve_decode_layout;
+    using strix::q8_projection_organization::validate_decode_layout;
     require(resolve_decode_layout("") == Layout::native && resolve_decode_layout("native") == Layout::native &&
             resolve_decode_layout("planes4") == Layout::planes4, "explicit layout control");
     bool refused = false;
     try { (void)resolve_decode_layout("auto"); } catch (const std::invalid_argument&) { refused = true; }
     require(refused, "unknown layout");
+    validate_decode_layout(Layout::native, 0U, false);
+    validate_decode_layout(Layout::native, 1U, true);
+    validate_decode_layout(Layout::planes4, 1U, true);
+    refused = false;
+    try { validate_decode_layout(Layout::planes4, 0U, true); } catch (const std::invalid_argument&) { refused = true; }
+    require(refused, "planes4 is explicit and requires a labeled tensor");
+    refused = false;
+    try { validate_decode_layout(Layout::native, 1U, false); } catch (const std::invalid_argument&) { refused = true; }
+    require(refused, "labeled tensor needs a resident native copy even with planes4 off");
     refused = false;
     try { (void)Matrix::from_shape(33U, 4U); } catch (const std::invalid_argument&) { refused = true; }
     require(refused, "partial Q8 block");

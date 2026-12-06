@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1874. Undocumented: 953. Unreferenced candidates: 204.
+Switches: 1882. Undocumented: 961. Unreferenced candidates: 207.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -139,6 +139,7 @@ Removal candidates, not proven dead.
 - `STRIX_MTP_DIAG_ROWS`
 - `STRIX_MTP_FLASH_CONFIDENCE`
 - `STRIX_MTP_FLASH_VOCAB`
+- `STRIX_MTP_VERIFY_WIDTH_PROOF`
 - `STRIX_MTP_WIDE_ANCHOR`
 - `STRIX_PAGED_KV_FUSED_STORE`
 - `STRIX_PAIR_FAILURE_NOTICE`
@@ -177,6 +178,7 @@ Removal candidates, not proven dead.
 - `STRIX_QWEN_PACKED_GDN_GROUPED`
 - `STRIX_QWEN_PAIR_LOGITS_DIGEST`
 - `STRIX_QWEN_PF_PIPE_PEER`
+- `STRIX_QWEN_PF_PIPE_RANK`
 - `STRIX_QWEN_PREFILL_LOWBIT_PLAN`
 - `STRIX_RESIDENT_ATTENTION_WEIGHT_RECEIPT`
 - `STRIX_RESIDENT_BATCHED_HEAD`
@@ -190,6 +192,7 @@ Removal candidates, not proven dead.
 - `STRIX_RESIDENT_PREFILL_PINNED`
 - `STRIX_RESIDENT_PREFILL_RECEIPT`
 - `STRIX_RESIDENT_VERIFY_HEAD_ROWS`
+- `STRIX_RTX_IMPORT_PARKED`
 - `STRIX_SERVE_BATCH_SAMPLE_ROWS`
 - `STRIX_SERVE_BLOCK_VERIFY_DENSE`
 - `STRIX_SERVE_BLOCK_VERIFY_HEAD`
@@ -1509,9 +1512,11 @@ Removal candidates, not proven dead.
 | `STRIX_PREFILL_FULL_SHARED` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_PREFILL_GDN_GATES_F16` | text | site | profile | **UNDOCUMENTED** |
 | `STRIX_PREFILL_GDN_Q8_ROWS` | flag | off | unclassified | `docs/optimizations.json` |
+| `STRIX_PREFILL_GDN_SCAN_HISTORY` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_PREFILL_GDN_WIDE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_PREFILL_HC_DOWN_I8` | flag | off | profile | **UNDOCUMENTED** |
 | `STRIX_PREFILL_HC_INJECT_NORM` | flag | off | profile | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
+| `STRIX_PREFILL_HC_NEXT_INJECT` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_PREFILL_HC_OUTPUT_WMMA` | text | site | profile | `docs/engine/prefill/hc-output-wmma-qualification.md` |
 | `STRIX_PREFILL_HEADLESS` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_PREFILL_INDEX_PROJ_WMMA` | text | site | profile | `docs/engine/optimization-table.md` |
@@ -1521,7 +1526,10 @@ Removal candidates, not proven dead.
 | `STRIX_PREFILL_LONGEST_FIRST` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_PREFILL_MOE_BATCH` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_PREFILL_MOE_BF16_CODE` | flag | off | profile | **UNDOCUMENTED** |
+| `STRIX_PREFILL_MOE_BF16_CODE_ACTIVATION` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_PREFILL_MOE_BF16_CODE_PERSISTENT` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_PREFILL_MOE_BF16_CODE_TILE` | choice | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_PREFILL_MOE_BF16_CODE_TILE_128` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_PREFILL_MOE_CSR_DUMP` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_PREFILL_MOE_KQUANT_BF16` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_PREFILL_MOE_ROUTE_I8` | flag | off | fast | `docs/engine/optimization-table.md` |
@@ -1529,7 +1537,9 @@ Removal candidates, not proven dead.
 | `STRIX_PREFILL_MOE_WMMA` | integer | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_PREFILL_PIPE` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_PREFILL_PLE_BATCH` | flag | off | unclassified | `docs/engine/optimization-table.md` |
+| `STRIX_PREFILL_PLE_DEDUP_IQ4` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_PREFILL_PLE_FUSED_HISTORY` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_PREFILL_PLE_RAW_GPU` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_PREFILL_PLE_ROWS` | flag | on | unclassified | `docs/engine/prefill/tiled-prefill.md` |
 | `STRIX_PREFILL_PLE_ROWS_CHECK` | flag | off | diagnostic | `docs/engine/prefill/tiled-prefill.md` |
 | `STRIX_PREFILL_PLE_ROWS_F16` | text | site | profile | **UNDOCUMENTED** |
@@ -1538,6 +1548,7 @@ Removal candidates, not proven dead.
 | `STRIX_PREFILL_PLE_WIDE_CHECK` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_PREFILL_POST_CONV_RESIDUAL` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_PREFILL_Q8_BF16` | flag | off | profile | **UNDOCUMENTED** |
+| `STRIX_PREFILL_Q8_BF16_EPOCH` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_PREFILL_QSA_EIGHT_HEADS` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_PREFILL_ROUTER_CHECK` | flag | off | diagnostic | `docs/optimizations.md` |
 | `STRIX_PREFILL_ROUTER_FUSE` | flag | off | unclassified | **UNDOCUMENTED** |

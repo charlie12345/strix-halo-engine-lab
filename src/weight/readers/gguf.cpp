@@ -28,7 +28,8 @@ Status index_gguf_tensor(const gguf::FileInfo& parsed, const gguf::TensorInfo& t
         return status;
     raw.id = tensor_id(*source, tensor.name, header);
     raw.name = tensor.name;
-    raw.wire_type = tensor.ggml_type;
+    raw.wire_type = tensor.source_q8_layout == q8_decode::Layout::planes4
+        ? gguf::type_strix_q8_0_planes4 : tensor.ggml_type;
     if (parsed.is_f8_e4m3(tensor)) raw.wire_dtype = "F8_E4M3";
     raw.shape.rank = static_cast<std::uint8_t>(tensor.dimensions.size());
     // The logical shape is row-major [N,K]. GGUF stores contiguous K first.

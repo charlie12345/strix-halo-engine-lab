@@ -2677,14 +2677,48 @@ static void report_prefill_ple_host_span(const char* phase, std::uint64_t first,
         std::chrono::duration<double, std::milli>(end - begin).count());
 }
 
+// A stage owns one output slot per head. The lookup places each unique raw
+// row at its first occurrence. Unpack those anchors in place, then copy from
+// anchors to the repeated slots. No GPU write targets an anchor in the scatter.
+template <bool Scatter>
+__global__ void ple_raw_iq4_stage_kernel(unsigned char* base, std::uint64_t stride, unsigned heads, unsigned width) {
+    const unsigned slot = blockIdx.x, row = slot / heads, head = slot % heads;
+    auto* staging = base + row * stride;
+    const unsigned row_bytes = 2U * width;
+    const unsigned anchor = reinterpret_cast<const unsigned*>(staging + heads * row_bytes)[head];
+    if ((anchor != slot) != Scatter) return;
+    auto* values = reinterpret_cast<std::uint16_t*>(staging + head * row_bytes);
+    const unsigned column = threadIdx.x;
+    if constexpr (Scatter) {
+        const auto* source = reinterpret_cast<const std::uint16_t*>(base + (anchor / heads) * stride +
+            (anchor % heads) * row_bytes);
+        if (column < width) values[column] = source[column];
+    } else {
+        const float value = column < width ? hip_ggml::iq4_nl_value(values, width, 0U, column) : 0.0F;
+        // Every raw byte in the head is read before a BF16 store may overwrite it.
+        __syncthreads();
+        if (column < width) values[column] = numeric::bf16_bits::float_to_bf16(value);
+    }
+}
+
+static bool prefill_ple_raw_gpu() {
+    static const bool enabled = strix::envcfg::flag("STRIX_PREFILL_PLE_RAW_GPU", false, strix::EnvFlagMatch::exact);
+    return enabled;
+}
+
+static bool prefill_ple_dedup_iq4() {
+    static const bool enabled = strix::envcfg::flag("STRIX_PREFILL_PLE_DEDUP_IQ4", false, strix::EnvFlagMatch::exact);
+    return enabled;
+}
+
 // Gathers rows (heads row ids each) from the file-mapped table into staging + r * stride on up to 8 threads, each with
 // its own stateless FileMappedPleLookupBackend: the same calls as the launch path's deferred gather.
-static void gather_staged_rows(std::byte* staging, std::uint64_t stride, std::uint64_t first,
+static bool gather_staged_rows(std::byte* staging, std::uint64_t stride, std::uint64_t first,
     std::span<const std::uint32_t> row_ids, std::uint32_t heads,
     std::uint64_t row_bytes, TensorPair table, std::uint64_t* majflt,
     const ple_reclaim::Prefetcher::PromptSource* source = nullptr,
     const std::shared_ptr<ple_reclaim::ResidencyManager::Turn>& turn = {},
-    std::size_t worker_limit = 0) {
+    std::size_t worker_limit = 0, bool allow_raw = false) {
     if (!heads || heads > PleHashContract::maximum_heads || row_ids.size() % heads || heads * row_bytes > stride)
         throw std::invalid_argument("PLE staged gather geometry is invalid");
     const auto rows = row_ids.size() / heads;
@@ -2693,6 +2727,21 @@ static void gather_staged_rows(std::byte* staging, std::uint64_t stride, std::ui
     const auto workers = worker_limit ? worker_limit
         : static_cast<std::size_t>(std::min(8U, std::max(1U, std::thread::hardware_concurrency())));
     std::vector<std::exception_ptr> errors(workers);
+    if (((allow_raw && prefill_ple_raw_gpu()) || prefill_ple_dedup_iq4()) && !source && !turn && table.manifest->ggml_type == 20U) {
+        const std::vector<std::uint64_t> ids(row_ids.begin(), row_ids.end());
+        const PleLookupRequest lookup{ids, row_bytes, table.manifest, table.runtime};
+        const std::span<std::byte> destination(staging, static_cast<std::size_t>(rows * stride));
+        if (allow_raw && prefill_ple_raw_gpu() &&
+            stage_file_mapped_iq4_nl_raw(lookup, heads, static_cast<std::size_t>(stride), destination)) {
+            if (timing) report_prefill_ple_host_span("staged-raw-gather", first, rows, gather_begin, std::chrono::steady_clock::now());
+            return true;
+        }
+        if (prefill_ple_dedup_iq4() && gather_file_mapped_iq4_nl_unique(lookup, heads,
+            static_cast<std::size_t>(stride), destination, workers, majflt)) {
+            if (timing) report_prefill_ple_host_span("staged-unique-gather", first, rows, gather_begin, std::chrono::steady_clock::now());
+            return false;
+        }
+    }
     std::vector<std::uint64_t> faults(workers, 0);
     const auto gather = [&](std::size_t worker) {
         try {
@@ -2728,6 +2777,7 @@ static void gather_staged_rows(std::byte* staging, std::uint64_t stride, std::ui
     for (const auto& error : errors) if (error) std::rethrow_exception(error);
     if (majflt) for (const auto f : faults) *majflt += f;   // worker threads are fresh: their totals are this gather's
     if (timing) report_prefill_ple_host_span("staged-gather", first, rows, gather_begin, std::chrono::steady_clock::now());
+    return false;
 }
 
 struct HipPleKnownWindow::Impl {
@@ -2758,6 +2808,7 @@ struct HipPleKnownWindow::Impl {
         std::exception_ptr error;
         bool active = false;
         bool serve = false;
+        bool raw = false;
         unsigned workers = 0;
         ple_detail::StageSource source;
     } stage;
@@ -2771,7 +2822,7 @@ struct HipPleKnownWindow::Impl {
         // window's capacity (clipped to the prompt); the next launch uses its first rows.size() rows.
         if (const auto staged = reclaim->stage_rows(next, max_rows, ids)) {
             auto& st = stage;
-            st.serve = false;
+            st.serve = false; st.raw = false;
             st.first = next; st.rows = staged; st.slot = slot ^ 1U; st.heads = reclaim->heads();
             st.row_ids = std::move(ids); st.error = nullptr; st.ns = 0; st.majflt = 0; st.copy_ns = 0; st.activity = {}; st.active = true;
             st.row_bytes = row_bytes; st.table_runtime = table.runtime;
@@ -3175,7 +3226,7 @@ void HipPleKnownWindow::stage_serve(std::span<const ExecutionDispatchContext> ro
     auto& st=w.stage;
     // Called before the predecessor launch: it flips to slot^1, and the
     // successor flips back to slot. Never fill the predecessor's inline slot.
-    st.serve=true;st.active=true;st.error=nullptr;st.slot=w.slot;st.workers=workers;
+    st.serve=true;st.raw=false;st.active=true;st.error=nullptr;st.slot=w.slot;st.workers=workers;
     st.first=rows[0].position;st.rows=rows.size();st.row_bytes=p.hash_contract.row_bytes;
     st.table_runtime=p.tensors.table.runtime;st.turn_id=0;st.epoch=0;
     st.ns=0;st.majflt=0;st.copy_ns=0;st.activity={};
@@ -3215,8 +3266,8 @@ void HipPleKnownWindow::stage_serve(std::span<const ExecutionDispatchContext> ro
                 if (!tokens.empty()) hash_rows([&](std::size_t r) { return tokens[r]; });
                 const auto t0=std::chrono::steady_clock::now();
                 if(wait) check_hip(hipEventSynchronize(event),"PLE serve staged slot reuse");
-                gather_staged_rows(destination, stride, st.first, st.row_ids, st.heads, st.row_bytes,
-                    table, &st.majflt, nullptr, {}, st.workers);
+                st.raw = gather_staged_rows(destination, stride, st.first, st.row_ids, st.heads, st.row_bytes,
+                    table, &st.majflt, nullptr, {}, st.workers, true);
                 st.ns=static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now()-t0).count());
             } catch(...) { st.error=std::current_exception(); }
@@ -3290,6 +3341,7 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
         : w.stage.turn_id == 0U;
     const bool stage_candidate = join_stage && same_stage_turn && !w.stage.error && w.stage.slot == (w.slot ^ 1U) &&
         (!w.stage.serve || stage_action==ple_detail::ServeStageAction::consume) &&
+        (!w.stage.raw || !(prefetch && prefetch->active)) &&
         w.stage.first == rows[0].position && rows.size() <= w.stage.rows;   // any plan block size that fits
     if (join_stage) w.stage.active = false;
     w.slot ^= 1U;
@@ -3437,6 +3489,7 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
         if (block_stats) reclaim_receipt.copy_ns += static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - copy0).count());
     };
+    unsigned raw_gpu_heads = stage_candidate && w.stage.raw && reclaim_receipt.staged_rows ? w.stage.heads : 0U;
     if (leased_prompt && !reclaim_receipt.staged_rows) {
         source_turn->gather_prompt(rows[0].position, rows.size(), [&](auto first, auto count) {
             const auto offset = static_cast<std::size_t>(first - rows[0].position);
@@ -3456,7 +3509,32 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
             const auto offset = static_cast<std::size_t>(first - rows[0].position);
             gather_chunk(offset, offset + static_cast<std::size_t>(count));
         });
-    } else if (!deferred.empty()) gather_chunk(0, rows.size());
+    } else if (!deferred.empty()) {
+        bool gathered = false;
+        const bool raw_gpu = w.prefill && prefill_ple_raw_gpu();
+        if (w.prefill && (raw_gpu || prefill_ple_dedup_iq4()) && deferred.size() == rows.size() &&
+            prepared[0].tensors.table.manifest->ggml_type == 20U) {
+            const auto table = prepared[0].tensors.table;
+            const auto heads = w.hashes[0].row_count;
+            std::vector<std::uint64_t> ids;
+            ids.reserve(rows.size() * heads);
+            for (std::size_t r = 0; r < rows.size(); ++r)
+                ids.insert(ids.end(), w.hashes[r].row_ids.begin(), w.hashes[r].row_ids.begin() + heads);
+            const auto hardware = std::max(1U, std::thread::hardware_concurrency());
+            const auto available = w.stage.active && w.stage.serve ? hardware - w.stage.workers : hardware;
+            const PleLookupRequest lookup{ids, contract.row_bytes, table.manifest, table.runtime};
+            const std::span<std::byte> destination(staging, static_cast<std::size_t>(rows.size() * w.stride));
+            if (raw_gpu && !reclaim_receipt.staged_rows && !source_turn &&
+                stage_file_mapped_iq4_nl_raw(lookup, heads, static_cast<std::size_t>(w.stride), destination)) {
+                gathered = true;
+                raw_gpu_heads = heads;
+            } else if (prefill_ple_dedup_iq4()) {
+                gathered = gather_file_mapped_iq4_nl_unique(lookup, heads, static_cast<std::size_t>(w.stride),
+                    destination, std::min(8U, std::max(1U, available)));
+            }
+        }
+        if (!gathered) gather_chunk(0, rows.size());
+    }
     const auto host_gather_end = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     lap("gather");
     if (timing) {
@@ -3504,6 +3582,17 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
     void* device = nullptr;
     check_hip(hipHostGetDevicePointer(&device, staging, 0), "known-window PLE staging device view");
     const auto stream = hip_execution_stream();
+    if (raw_gpu_heads) {
+        const auto width = static_cast<unsigned>(contract.row_bytes / 2U);
+        const dim3 grid(static_cast<unsigned>(rows.size()) * raw_gpu_heads), block(width);
+        auto* const image = static_cast<unsigned char*>(device);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, ple_raw_iq4_stage_kernel<false>, grid, block, 0, stream,
+            image, w.stride, raw_gpu_heads, width);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, ple_raw_iq4_stage_kernel<true>, grid, block, 0, stream,
+            image, w.stride, raw_gpu_heads, width);
+        check_hip(hipGetLastError(), "PLE IQ4_NL device unpack and scatter");
+        if (timing) std::fprintf(stderr, "prefill ple raw device unpack rows=%zu heads=%u\n", rows.size(), raw_gpu_heads);
+    }
     bool projected = true;
     if (w.prefill) {
         // 64-row wide projections, then eight-row groups for the rest (the window path's arithmetic
@@ -3623,7 +3712,7 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
         // window's capacity (clipped to the prompt); the next launch uses its first rows.size() rows.
         if (const auto staged = reclaim->stage_rows(next, w.max_rows, ids)) {
             auto& st = w.stage;
-            st.first = next; st.rows = staged; st.slot = w.slot ^ 1U; st.heads = reclaim->heads();
+            st.raw = false; st.first = next; st.rows = staged; st.slot = w.slot ^ 1U; st.heads = reclaim->heads();
             st.row_ids = std::move(ids); st.error = nullptr; st.ns = 0; st.majflt = 0; st.active = true;
             st.row_bytes = contract.row_bytes; st.table_runtime = prepared[0].tensors.table.runtime;
             const bool tracked_stage = reclaim->rolling();

@@ -7,6 +7,7 @@
 #include "strix/serve/fixed_spec_round.hpp"
 #include "strix/serve/proposal_depth.hpp"
 #include "strix/serve/resident_append_kind.hpp"
+#include "strix/serve/round_chain.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -16,9 +17,11 @@
 
 namespace strix::serve {
 
+// The chained served round (STRIX_SERVE_ROUND_CHAIN) implies it too: its successor then binds through slot-indirect
+// replay rings, so its round program is one per lane count instead of one per lane set (an explicit 0 still wins).
 [[nodiscard]] inline bool speculative_replay_enabled(profile::Name tier) {
     static const ImpliedSwitch control("STRIX_SERVE_SPECULATIVE_REPLAY");
-    return control.value(FixedSpecRound::implied(tier)) && (tier == profile::Name::fast || tier == profile::Name::turbo);
+    return control.value(FixedSpecRound::implied(tier) || RoundChain::requested()) && (tier == profile::Name::fast || tier == profile::Name::turbo);
 }
 
 [[nodiscard]] inline bool speculative_replay_trace() {

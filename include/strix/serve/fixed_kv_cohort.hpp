@@ -143,6 +143,8 @@ public:
     [[nodiscard]] virtual bool round_draft_ready(std::uint32_t, std::uint64_t) const { return true; }
     [[nodiscard]] virtual bool wide_draft_eligible(std::uint64_t) const { return true; }
     virtual bool reserve_resident_round(std::span<CohortProposal>) { return false; }
+    // STRIX_SERVE_ROUND_CHAIN: a settled fixed-depth round of these windows chains with device-resident proposals.
+    [[nodiscard]] virtual bool chains_resident_round(std::span<const session::SlotRows>) const { return false; }
     virtual void propose_round(std::span<const CohortProposal>) {}
     virtual void propose(std::uint32_t, std::uint32_t, std::vector<std::uint32_t>&, std::vector<double>&) {}
 };
@@ -1488,6 +1490,9 @@ public:
             propose(lane.lane, lane.room, tokens, probability);
         }
     }
+    [[nodiscard]] bool chains_resident_round(std::span<const session::SlotRows> windows) const override {
+        return !kProposes && lanes_binding_ && lanes_binding_->chains_resident_round(windows);
+    }
     [[nodiscard]] bool proposes_in_round() const override {
         if constexpr (kRoundProposes && requires(const Decoder& view) { { view.proposes_in_round() } -> std::convertible_to<bool>; })
             return std::as_const(*decoder_).proposes_in_round();
@@ -2389,7 +2394,8 @@ private:
                 windows_.push_back({group.lane, group.lane, static_cast<std::uint32_t>(offset), group.rows, group.reads_scores});
                 mixed_lanes_.push_back({group.lane, group.rows});
                 mixed_prompt_windows_.push_back(static_cast<std::uint8_t>(group.prompt_window));
-                if (kMixedScoreReaderSet || !usable.empty()) mixed_score_readers_.push_back(group.reads_scores);
+                if constexpr (kMixedScoreReaderSet) mixed_score_readers_.push_back(group.reads_scores);
+                else if (!usable.empty()) mixed_score_readers_.push_back(group.reads_scores);
                 const auto rows = tokens.subspan(offset, group.rows);
                 window_tokens_.insert(window_tokens_.end(), rows.begin(), rows.end());
                 staged_rows += group.rows;

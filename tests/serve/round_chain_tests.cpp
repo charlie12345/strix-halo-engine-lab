@@ -242,8 +242,60 @@ int main() {
         on.launched();
         on.settle_successor(true);
         require(on.final_receipt() == "strix-round-chain/v1 rounds=4 chained=2 prepared=1 launched=1 reused=1 missed=0 "
-                                      "stretches=1 unsettled=2 not_fixed_depth=0 single_lane=0",
+                                      "stretches=1 unsettled=2 not_fixed_depth=0 single_lane=0 resident=0 kept=0 "
+                                      "slot_free=0",
                 "final receipt");
+    }
+    // would_chain is observe() without the state change: it answers what the next observe of the same windows returns.
+    {
+        RoundChainGate gate(true, Name::turbo, false, 512U);
+        const auto c8 = cohort(8U);
+        for (unsigned round = 0U; round < 6U; ++round) {
+            const bool peek = gate.would_chain(c8);
+            require(peek == (gate.observe(c8) == Decision::chain), "peek matches observe");
+        }
+        require(!gate.would_chain(cohort(8U, 4U)) && !gate.would_chain(cohort(1U)), "peek declines unfixed shapes");
+        require(!gate.would_chain(cohort(8U, 8U, 16U)), "slot-keyed: another lane set is a new shape");
+        RoundChainGate off(false, Name::turbo, false, 512U);
+        require(!off.would_chain(c8), "peek off");
+    }
+    // Slot-free programs: once the successor binds no slot, the gate settles on lane count and rows. A lane that
+    // ends and one that joins at the same width keep the chain, and a miss keeps the settled shape.
+    {
+        RoundChainGate gate(true, Name::turbo, false, 512U);
+        const auto c8 = cohort(8U);
+        for (unsigned round = 0U; round < 3U; ++round) (void)gate.observe(c8);
+        gate.prepared(true);
+        gate.bind_slot_free(true);  // learnt from the first successor: settles again on the program shape
+        require(gate.slot_free(), "slot free bound");
+        require(gate.observe(c8) == Decision::unsettled, "slot-free settles once");
+        (void)gate.observe(c8);
+        require(gate.observe(c8) == Decision::chain, "slot-free settled");
+        auto moved = c8;
+        moved[3].slot = 40U;  // lane 3 ended, a new request took slot 40
+        require(gate.would_chain(moved) && gate.observe(moved) == Decision::chain, "same width chains across lanes");
+        gate.launched();
+        gate.settle_successor(false);
+        require(gate.counters().kept == 1U, "miss kept the shape");
+        require(gate.observe(moved) == Decision::chain, "chain continues after a slot-free miss");
+        require(gate.observe(cohort(7U)) == Decision::unsettled, "another lane count settles again");
+        gate.resident_admitted();
+        require(gate.counters().resident == 1U, "resident counted");
+        gate.launched_resident();
+        require(!gate.successor_pending(), "a resident successor waits for no grant");
+        gate.bind_slot_free(false);
+        require(!gate.slot_free() && gate.observe(moved) == Decision::unsettled, "slot-keyed again settles");
+        const auto receipt = gate.final_receipt();
+        require(receipt.find(" resident=1 kept=1 slot_free=0") != std::string::npos, "receipt tail");
+    }
+    // Slot-keyed miss still settles again (unchanged rule).
+    {
+        RoundChainGate gate(true, Name::turbo, false, 512U);
+        const auto c8 = cohort(8U);
+        for (unsigned round = 0U; round < 3U; ++round) (void)gate.observe(c8);
+        gate.launched();
+        gate.settle_successor(false);
+        require(gate.counters().kept == 0U && gate.observe(c8) == Decision::unsettled, "slot-keyed miss settles again");
     }
     if (failures == 0) std::printf("round chain tests PASS\n");
     return failures == 0 ? 0 : 1;

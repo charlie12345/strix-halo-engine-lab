@@ -6,6 +6,7 @@
 // commit and residual add). The tile keeps the rows kernel's K chains and warp fold (dense_mma.cu, mma_dot); the
 // prologue and the tail run the inline functions of their separate launches, so every stored byte is the split
 // chain's. Host-compilable (admission only); the launch is in dense_mma.cu.
+#include "../visit_barrier.cuh"
 #include "core/residual_mix.hpp"
 #include "core/short_convolution.hpp"
 #include "strix/core/rows.hpp"
@@ -113,16 +114,19 @@ namespace detail {
 // owns row r), which may read the rows the tail stored.
 struct Bf16TailReadNorm {
     core::residual_mix::TransitionArgs transition{};
-    unsigned* barrier = nullptr;  // two device words of this stream, zero before the first launch
+    // visit_barrier::ClearingWords of one barrier: two 64-bit device words of this stream, 8-byte aligned, zero
+    // before the first launch. The launch tags its counts with its own epoch (visit_barrier::next_epoch).
+    unsigned long long* barrier = nullptr;
 };
 
 [[nodiscard]] inline bool bf16_tail_read_norm_admits(const Bf16GatedTailRows& a, const Bf16TailReadNorm& phase) {
     return bf16_gated_tail_rows_admits(a) && a.rows <= kBf16TailReadNormMaxRows && phase.barrier != nullptr &&
+           reinterpret_cast<std::uintptr_t>(phase.barrier) % alignof(unsigned long long) == 0U &&
            core::residual_mix::read_norm_rows_admits(phase.transition) && phase.transition.mix.rows == a.rows &&
            phase.transition.mix.rows <= a.out / core::rows::kTileOut;
 }
 
-void release_persistent_visit(const unsigned* barrier) noexcept;
+void release_persistent_visit(const void* barrier) noexcept;
 
 #if defined(__CUDACC__)
 // cudaErrorInvalidValue: not admitted, nothing enqueued.

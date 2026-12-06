@@ -410,9 +410,9 @@ std::uint8_t* mx_scales(std::uint8_t* image, std::size_t rows, unsigned width) {
 // registers) when its tile owns whole MX blocks (64 outputs: grouped_mxfp8_layout.hpp gate_quantize_tile) and the
 // configuration's activation is the softcapped SwiGLU. small_m_gate and small_m_down share this rule: the gate stores the
 // image, the down skips quantize_rows. Same codes and scales as the activation launch + quantize_rows, in the same sorted-row
-// image. STRIX_CUDA_MOE_MXFP8_GATE_QUANTIZE=0 keeps the separate activation and quantizer launches (A/B in one binary).
+// image. STRIX_CUDA_MOE_MXFP8_GATE_QUANTIZE=1 enables this epilogue for a same-build A/B.
 bool mx_gate_quantizes(const SmallMArgs& a, unsigned plan_tile) {
-    static const bool enabled = ::strix::env_flag_default_on("STRIX_CUDA_MOE_MXFP8_GATE_QUANTIZE");
+    static const bool enabled = ::strix::env_flag_default_off(kMxfp8GateQuantizeEnv);
     return enabled && a.mxfp8 && mx8::gate_quantize_tile(mx8::select_small_m_tile(plan_tile, a.hidden)) &&
            a.intermediate % mx8::kBlock == 0U &&
            ::strix::moe_core::expert_activation::fits_form(::strix::moe_core::expert_activation::Form::softcapped_swiglu,

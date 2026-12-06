@@ -69,6 +69,7 @@ std::set<std::string> diff(const qp::Config& a, const qp::Config& b) {
     ne("ple_host_pinned", a.ple_host_pinned != b.ple_host_pinned);
     ne("release_by_layer", a.release_by_layer != b.release_by_layer);
     ne("decode", a.decode != b.decode);
+    ne("decode_f32_residual", a.decode_f32_residual != b.decode_f32_residual);
     ne("draft_vocab", a.draft_vocab != b.draft_vocab);
     ne("export_state", a.export_state != b.export_state);
     ne("defer_prompt_mtp", a.defer_prompt_mtp != b.defer_prompt_mtp);
@@ -406,6 +407,15 @@ void identities() {
         for (const auto& [k, v] : on) found |= k.rfind("form.", 0) == 0 && v == cp::form_identities(cp::Choice{false, which == 0, which == 1, which == 2, which == 3});
         check(found, "prefix identity field carries the form identity string");
     }
+    auto residual = c;
+    residual.decode_f32_residual = true;
+    const auto residual_fields = fields(residual);
+    check(residual_fields.size() == off.size() + 1 && keys.insert(px::canonical_identity(residual_fields)).second &&
+          std::ranges::any_of(residual_fields, [](const auto& field) {
+              return field.first == "target.residual" && field.second == strix::residual_precision::kIdentity;
+          }), "FP32 decode uses a distinct prefix-cache identity");
+    residual.decode_f32_residual = false;
+    check(fields(residual) == off, "OFF restores the original prefix-cache identity bytes");
     fs::remove_all(dir);
     // Receipt.
     const auto receipt = cp::receipt({false, true, false, true}).json();
@@ -756,6 +766,42 @@ void drafter_opt_out() {
     }
 }
 
+void fp32_residual_binding() {
+    const Env on{{"STRIX_QWEN_DECODE_F32_RESIDUAL", "1"}};
+    const Env off{{"STRIX_QWEN_DECODE_F32_RESIDUAL", "0"}};
+    for (const std::string tier : {"fast", "turbo"}) {
+        const Args args{"--profile", tier};
+        auto request = parse(with_paths(args), on);
+        request.engine.decode = true;
+        request.engine.export_state = false;
+        const auto cli = qo::resolve(request, qo::Entry::cli);
+        const auto http = one(args, qo::Entry::serve, on);
+        const auto prefill = one(args, qo::Entry::prefill_service, on);
+        const auto ordinary = one(args, qo::Entry::serve);
+        const auto disabled = one(args, qo::Entry::serve, off);
+        const auto* refused = prefill.resolution.find("decode_f32_residual");
+        check(http.config.decode_f32_residual && cli.config.decode_f32_residual && http.contract == cli.contract,
+              "CUDA target decode uses the same FP32 row in CLI and HTTP");
+        check(http.contract == qo::config_arithmetic_contract(http.config), "running and effective configuration contracts agree");
+        check(!prefill.config.decode_f32_residual && refused && refused->target == "1" && refused->value == "0" &&
+              refused->reason.find("prefill-only") != std::string::npos, "CUDA prefill-only entry reports its decline");
+        const auto enabled_id = qo::numerical_identity(http.config);
+        const auto ordinary_id = qo::numerical_identity(ordinary.config);
+        check(enabled_id.decode == strix::residual_precision::kIdentity && enabled_id.hash != ordinary_id.hash &&
+              enabled_id.prefill == ordinary_id.prefill && enabled_id.storage == ordinary_id.storage,
+              "FP32 decode isolates snapshots while preserving prefill and persistent storage formats");
+        check(!ordinary.config.decode_f32_residual && !disabled.config.decode_f32_residual &&
+              ordinary_id.hash == qo::numerical_identity(disabled.config).hash && ordinary.contract == disabled.contract,
+              "explicit OFF restores the incumbent numerical identity");
+    }
+    for (const std::string tier : {"exact", "quality"}) {
+        bool rejected = false;
+        try { (void)one({"--profile", tier}, qo::Entry::serve, on); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        check(rejected, "CUDA forbids FP32 residual under " + tier);
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc == 2) {
         qo::Request r;
@@ -784,6 +830,7 @@ int main(int argc, char** argv) {
               cli.contract == serve.contract && !cli.config.expert_narrow && !serve.config.expert_narrow,
               "CLI and serve bind the same H32 arithmetic in every regime");
     }
+    fp32_residual_binding();
     drafter_opt_out();
     try {
         const Args expert={"--expert-arithmetic","gsq-iq3s-a8-dot4-cuda-v1"};

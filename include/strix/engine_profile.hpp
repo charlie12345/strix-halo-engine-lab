@@ -131,8 +131,10 @@ inline constexpr std::uint32_t kNoLaneBound = ~std::uint32_t{0};
 // completed quality and workload timing evidence for the band.
 struct DecodeWidthBand {
     std::string_view image, device;
-    std::uint32_t first_lane_count, last_lane_count;
-    bool qualified;
+    // Member initializers keep an empty constexpr std::array of bands a constant expression on every
+    // standard library (nvcc with the MSVC library reads the zero-size array's placeholder element).
+    std::uint32_t first_lane_count = 0, last_lane_count = 0;
+    bool qualified = false;
 
     constexpr bool admits(Name tier, std::string_view device_class, std::uint32_t lanes,
                           bool explicit_trial = false) const noexcept {

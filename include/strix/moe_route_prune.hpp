@@ -21,9 +21,13 @@
 
 namespace strix::moe_core {
 
-#if defined(__HIPCC__) || defined(__CUDACC__)
+#if defined(__HIPCC__)
 #define STRIX_ROUTE_PRUNE_HD __host__ __device__
 #define STRIX_ROUTE_PRUNE_INLINE __host__ __device__ inline __attribute__((always_inline))  // = __forceinline__, no runtime header
+#elif defined(__CUDACC__)
+// nvcc always provides __forceinline__ (host_defines.h): GNU always_inline on GCC/Clang hosts, __forceinline on MSVC.
+#define STRIX_ROUTE_PRUNE_HD __host__ __device__
+#define STRIX_ROUTE_PRUNE_INLINE __host__ __device__ __forceinline__
 #else
 #define STRIX_ROUTE_PRUNE_HD
 #define STRIX_ROUTE_PRUNE_INLINE inline

@@ -95,12 +95,24 @@ inline MiniPreparedCudaBackend mini_attention_backend(cudaStream_t stream, cuda_
             planes_report, e4m3, dense_rows, rows_profile, rows_split};
 }
 
+// The producer of a decode window's q / k / v input rows held for the join (visit cut, sites norm_join and
+// read_norm_join: cuda/core/dense/bf16_rows_join.hpp). `separate` issues the producer's own launches (the split
+// chain); the batch calls it exactly when the join does not take the site, before any projection is enqueued.
+struct MiniJoinInput {
+    cuda_core::Bf16JoinSite site{};
+    cudaError_t (*separate)(void* context) = nullptr;
+    void* context = nullptr;
+    bool settled = false;  // joined or issued separately
+    bool joined = false;
+};
+
 // The shared preparation issues all linear calls before the first round,
 // which consumes raw K. Retain the projection descriptors until that boundary.
 struct MiniPreparedCudaProjectionBatch : MiniPreparedCudaBackend {
     unsigned row_count;
     const device::Profile& profile;
     std::span<float> split_scratch{};
+    MiniJoinInput* join_input = nullptr;
     mutable std::array<MiniAttentionLinear, core::rows::kMaxJobs> projections{};
     mutable std::array<cuda_core::Bf16DenseRowGroup, core::rows::kMaxJobs> groups{};
     mutable std::size_t projection_count = 0, group_count = 0;
@@ -124,6 +136,22 @@ struct MiniPreparedCudaProjectionBatch : MiniPreparedCudaBackend {
     }
 
     Status finish_projections() const {
+        if (join_input && !join_input->settled) {
+            join_input->settled = true;
+            if (group_count != 0 && split_scratch.empty()) {
+                const auto status = cuda_core::enqueue_bf16_dense_row_groups(
+                    std::span(groups).first(group_count), row_count, profile, stream, false, {}, nullptr,
+                    cuda_core::Bf16KChainPolicy::automatic, &join_input->site);
+                if (status == success) {
+                    join_input->joined = true;
+                    group_count = 0;
+                    projection_count = 0;
+                    return success;
+                }
+                if (status != cudaErrorNotSupported) return status;
+            }
+            if (const auto status = join_input->separate(join_input->context); status != success) return status;
+        }
         if (group_count != 0) {
             const auto status = cuda_core::enqueue_bf16_dense_row_groups(
                 std::span(groups).first(group_count), row_count, profile, stream, !split_scratch.empty(), split_scratch);

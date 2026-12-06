@@ -602,6 +602,7 @@ int main(int argc, char** argv) try {
     lp::DeviceCaps caps{};
     check(gpu::gemm_q_device(caps));
     if (!caps.supports(lp::MatrixClass::bf16)) return 77;
+    if (argc > 1 && caps.device != lp::Device::sm_120) return 77;  // the fixture modes are sm_120 forms
     if (caps.device == lp::Device::sm_120) {
         const Graph fixture;
         if (argc > 1) {

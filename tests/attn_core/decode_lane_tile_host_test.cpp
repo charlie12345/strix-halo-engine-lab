@@ -2,6 +2,8 @@
 #include "attn_core/dense_flash_keysplit.hpp"
 #include "strix/attn/decode_plan.hpp"
 #include "serve/resident_attention_layout.hpp"
+#include "strix/serve/resident_kv_format.hpp"
+#include "strix/session/kv_form_matrix.hpp"
 
 #include <algorithm>
 #include <array>
@@ -464,10 +466,192 @@ void row_split_scratch_rows() {
     static_assert(strix::serve::row_split_workspace_rows(4096U) == strix::exec::kCohortTableMaxRows);
 }
 
+// The decode attention reservation follows the selector chain the CLI and the server both call
+// (resident_cuda_row_split_kv -> resolve_resident_cuda_decode_attention -> plan_resident_cuda_decode_attention):
+// paged / contiguous, BF16 / NVFP4 (with and without its decode-step candidate), split ON / OFF, packed queries
+// ON / OFF, the host-tail and INT8 fallbacks, every tier. Paged K/V never plans request tiles: without the split it
+// reserves nothing (TURBO + split 0 + packed queries used to reserve the contiguous request-tile plan).
+void decode_attention_cli_request() {
+    using strix::attn_core::kDecodeLaneRows8Env;
+    using strix::attn_core::kDecodeStepSplitEnv;
+    using strix::profile::Name;
+    using strix::serve::resident_cuda_decode_attention_requested;
+    const auto no = [](const char*) { return static_cast<const char*>(nullptr); };
+    const auto off = [](const char*) { return "0"; };
+    const auto split = [](const char* key) { return std::string_view(key) == kDecodeStepSplitEnv ? "1" : nullptr; };
+    const auto rows = [](const char* key) { return std::string_view(key) == kDecodeLaneRows8Env ? "1" : nullptr; };
+    assert(!resident_cuda_decode_attention_requested(Name::fast, no));
+    assert(!resident_cuda_decode_attention_requested(Name::turbo, off));
+    assert(!resident_cuda_decode_attention_requested(Name::quality, split));
+    assert(!resident_cuda_decode_attention_requested(Name::quality, rows));
+    assert(!resident_cuda_decode_attention_requested(Name::standard, split));
+    assert(resident_cuda_decode_attention_requested(Name::fast, split));
+    assert(resident_cuda_decode_attention_requested(Name::turbo, rows));
+}
+
+void decode_attention_workspace_plan() {
+    using strix::cuda_core::PreparedDecodeLanes;
+    using strix::kv::Form;
+    using strix::profile::Name;
+    using strix::serve::ResidentCudaAttentionWorkspace;
+    using Row = strix::attn::DecodeRowSplit;
+    constexpr unsigned heads = 24U, dim = 128U;
+    struct Kv {
+        Form form;
+        bool paged, host_tail, candidate;
+    };
+    constexpr std::array<Kv, 8> kvs{{
+        {Form::bf16, false, false, false}, {Form::bf16, true, false, false}, {Form::bf16, true, false, true},
+        {Form::nvfp4_g16_paged, true, false, false}, {Form::nvfp4_g16_paged, true, false, true},
+        {Form::bf16, false, true, false}, {Form::bf16, true, true, true}, {Form::int8_token, true, false, true},
+    }};
+    unsigned paged_packed_unsplit = 0U, contiguous_packed_unsplit = 0U, split_cells = 0U;
+    for (const auto& kv : kvs) {
+        const bool supported = strix::serve::resident_cuda_row_split_kv(kv.form, kv.paged, kv.host_tail, kv.candidate);
+        for (const auto tier : {Name::standard, Name::quality, Name::fast, Name::turbo}) {
+            for (const char* split : std::array<const char*, 3>{nullptr, "0", "1"}) {
+                for (const char* rows8 : std::array<const char*, 2>{"0", "1"}) {
+                    const strix::profile::Lookup env = [&](const char* key) -> const char* {
+                        const std::string_view name(key);
+                        if (name == strix::attn_core::kDecodeStepSplitEnv) return split;
+                        return name == strix::attn_core::kDecodeLaneRows8Env ? rows8 : nullptr;
+                    };
+                    const auto choice = strix::serve::resolve_resident_cuda_decode_attention(tier, supported, env);
+                    for (const unsigned context : {300U, 1100U, 4096U}) {
+                        const auto plan = strix::serve::plan_resident_cuda_decode_attention(supported, kv.paged, choice,
+                                                                                            1U, context);
+                        if (!supported) {
+                            assert(plan.workspace == ResidentCudaAttentionWorkspace::none && plan.bytes(heads, dim) == 0U);
+                            assert(!choice.row_split);
+                            continue;
+                        }
+                        if (choice.row_split) {
+                            ++split_cells;
+                            assert(plan.workspace == ResidentCudaAttentionWorkspace::row_split && !plan.request_planning());
+                            assert(plan.rows == 64U && plan.splits == Row::capacity(context));
+                            assert(plan.bytes(heads, dim) == Row::workspace_floats(64U, Row::capacity(context), heads, dim) *
+                                                                 sizeof(float));
+                            continue;
+                        }
+                        const bool packed = choice.layout == PreparedDecodeLanes::packed_queries;
+                        if (kv.paged) {
+                            paged_packed_unsplit += packed ? 1U : 0U;
+                            assert(plan.workspace == ResidentCudaAttentionWorkspace::none && !plan.request_planning());
+                            assert(plan.bytes(heads, dim) == 0U);
+                        } else if (packed) {
+                            ++contiguous_packed_unsplit;
+                            assert(plan.request_planning() && plan.bytes(heads, dim) ==
+                                   std::size_t{strix::exec::kCohortTableMaxRows} * sizeof(strix::attn::DecodeRequestTile));
+                        } else {
+                            assert(plan.workspace == ResidentCudaAttentionWorkspace::none);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // TURBO + split 0 + packed queries: three paged rows (BF16, BF16 with candidate, NVFP4 with candidate) x 3 contexts
+    // reserve nothing; the contiguous BF16 row keeps its request-tile plan. FAST declines packed without the split.
+    assert(paged_packed_unsplit == 9U && contiguous_packed_unsplit == 3U && split_cells != 0U);
+    // Literal reservation bytes (Inkling 2 Mini attention: 24 query heads, width 128): one decode row, 64 scratch rows.
+    constexpr strix::serve::ResidentCudaDecodeAttention split_on{PreparedDecodeLanes::packed_queries, true};
+    constexpr strix::serve::ResidentCudaDecodeAttention split_off{PreparedDecodeLanes::packed_queries, false};
+    static_assert(strix::serve::plan_resident_cuda_decode_attention(true, true, split_on, 1U, 300U).bytes(heads, dim) ==
+                  798720U);
+    static_assert(strix::serve::plan_resident_cuda_decode_attention(true, true, split_on, 1U, 1100U).bytes(heads, dim) ==
+                  6389760U);
+    static_assert(strix::serve::plan_resident_cuda_decode_attention(true, true, split_off, 1U, 1100U).bytes(heads, dim) ==
+                  0U);
+    static_assert(strix::serve::plan_resident_cuda_decode_attention(true, false, split_off, 1U, 1100U).bytes(heads, dim) ==
+                  8192U);
+    // The plan never changes the selected identity: the receipt names what the selector resolved.
+    assert(split_off.identity() == "decode-gqa3-m16-m32-strided@4");
+}
+
+// Paged FP8 KV in the decode row split (kv-e4m3-e8m0-g32-token-rows-v1). Shape: the row split reads exactly the paged
+// forms whose 8-column pieces decode into its BF16 tile (BF16, scaled FP8, paged16 NVFP4), one predicate for the
+// admission, the launch switch and the resident binder. Bytes: an Inkling CUDA row (8 KV heads x 128) is 1024 E4M3
+// codes + 32 E8M0 scales = 1056 bytes per plane (BF16 2048), 2112 per token for K and V (BF16 4096), so one KV byte
+// budget holds 4096 / 2112 = 1.94x the slots. Capabilities: the Inkling CUDA row lists fp8 with the scaled identity and
+// the KV word resolves to it in FAST and TURBO; the unit-scale variant stays linear only. Identity: the resident binder
+// takes the row split only under the resident decode step's attention member (no default moves), and the route identity is
+// the row split's; the KV form identity travels in the strix-kv receipt.
+void fp8_paged_row_split() {
+    namespace rows = strix::attn::kv_grouped_rows;
+    namespace forms = strix::session::kv_forms;
+    namespace kvp = strix::session::kv_precision;
+    using strix::kv::Form;
+    using strix::profile::Name;
+    using strix::serve::resident_cuda_row_split_kv;
+
+    // Shape.
+    static_assert(rows::row_split_paged_form(Form::bf16));
+    static_assert(rows::row_split_paged_form(Form::e4m3_e8m0_g32));
+    static_assert(rows::row_split_paged_form(Form::nvfp4_g16_paged));
+    static_assert(!rows::row_split_paged_form(Form::int8_token));
+    static_assert(!rows::row_split_paged_form(Form::int4_g16));
+    static_assert(!rows::row_split_paged_form(Form::nvfp4_g16_row));
+    for (const auto form : {Form::bf16, Form::e4m3_e8m0_g32, Form::nvfp4_g16_paged})
+        assert(rows::supported(form));
+    static_assert(rows::Row<Form::e4m3_e8m0_g32>::group == 32U && 128U % rows::Row<Form::e4m3_e8m0_g32>::group == 0U);
+    static_assert(rows::Row<Form::e4m3_e8m0_g32>::group % 8U == 0U, "an 8-column tile piece reads one scale");
+    static_assert(resident_cuda_row_split_kv(Form::e4m3_e8m0_g32, true, false, true));
+    static_assert(!resident_cuda_row_split_kv(Form::e4m3_e8m0_g32, true, false));        // no explicit request
+    static_assert(!resident_cuda_row_split_kv(Form::e4m3_e8m0_g32, false, false, true));  // contiguous FP8: no lane reader
+    static_assert(!resident_cuda_row_split_kv(Form::e4m3_e8m0_g32, true, true, true));    // host tail
+
+    // Bytes.
+    constexpr unsigned kv_heads = 8U, dim = 128U;
+    const rows::Row<Form::e4m3_e8m0_g32> fp8{kv_heads, dim};
+    const rows::Row<Form::bf16> bf16{kv_heads, dim};
+    assert(fp8.bytes() == 1056U && bf16.bytes() == 2048U);
+    assert(rows::stride(Form::e4m3_e8m0_g32, kv_heads * dim, dim) == fp8.bytes());
+    assert(strix::kv::bytes_per_token(Form::e4m3_e8m0_g32, {kv_heads, dim}) == 2112U);
+    assert(strix::kv::bytes_per_token(Form::bf16, {kv_heads, dim}) == 4096U);
+    static_assert(rows::page_rows_for(Form::e4m3_e8m0_g32) == rows::page_rows_for(Form::bf16));
+
+    // Capabilities.
+    const auto& cuda = forms::row(forms::Engine::inkling, forms::Backend::cuda);
+    const auto caps = forms::caps(cuda);
+    assert(caps.supports(kvp::Precision::fp8) && caps.supports(kvp::Precision::bf16) &&
+           caps.supports(kvp::Precision::nvfp4));
+    assert(cuda.fp8_form == std::string_view(rows::Fp8::identity));
+    kvp::Request request;
+    request.value = kvp::Precision::fp8;
+    request.spelling = "--kv";
+    for (const auto tier : {Name::fast, Name::turbo}) {
+        const auto paged = forms::resolve(forms::Engine::inkling, forms::Backend::cuda, tier, request, true);
+        assert(paged.precision == kvp::Precision::fp8 && paged.form == rows::Fp8::identity);
+        assert(strix::serve::resident_kv_writer(paged) == strix::kv::Writer::standard);
+        bool refused = false;
+        try {
+            static_cast<void>(forms::resolve_variant(forms::Engine::inkling, forms::Backend::cuda, tier, "fp8-e4m3", true));
+        } catch (const kvp::RequestError&) {
+            refused = true;
+        }
+        assert(refused);  // unit-scale E4M3 never reaches a page
+    }
+
+    // Identity.
+    const strix::profile::Lookup none = [](const char*) -> const char* { return nullptr; };
+    for (const auto tier : {Name::fast, Name::turbo}) {
+        const auto explicit_split = strix::serve::resolve_resident_cuda_decode_attention(
+            tier, resident_cuda_row_split_kv(Form::e4m3_e8m0_g32, true, false, true), none, true);
+        assert(explicit_split.row_split && explicit_split.identity() == strix::serve::kResidentRowSplitIdentity);
+        const auto incumbent = strix::serve::resolve_resident_cuda_decode_attention(
+            tier, resident_cuda_row_split_kv(Form::e4m3_e8m0_g32, true, false), none);
+        assert(!incumbent.row_split);
+    }
+    std::puts("paged FP8 row split: shape, bytes, capabilities and identity PASS");
+}
+
 }  // namespace
 
 int main() {
+    fp8_paged_row_split();
     step_split_startup_default();
+    decode_attention_cli_request();
+    decode_attention_workspace_plan();
     query_panels();
     sliding_split_rows();
     windows();

@@ -745,11 +745,26 @@ inline void packed_head_fixture(lowprec::TensorWeight format, device::native::St
                 return screen.enqueue_lanes(x.data(), lanes, width, replies, stream, true);
             });
 #else
+            // A failing enqueue names the host plan condition or the device stage (and the error already pending).
+            cuda::core::head_screened::EnqueueFault fault{};
             screened.enqueue_produced_rows(lanes, [&](std::uint32_t* tokens) {
-                return screen.enqueue(x.data(), cuda::core::head_argmax::EmitIndexOrNone{tokens}, stream, lanes, width);
+                const auto status = screen.enqueue(x.data(), cuda::core::head_argmax::EmitIndexOrNone{tokens}, stream,
+                                                   lanes, width, &fault);
+                if (status != cudaSuccess)
+                    throw std::runtime_error("packed head screen lanes=" + std::to_string(lanes) + ": " +
+                                             cuda::core::head_screened::describe(fault));
+                return status;
             }, stream);
 #endif
         };
+#if !defined(__HIPCC__)
+        if (bench) {
+            const auto launch = screen.launch(x.data(), lanes, width);
+            const std::string fault(plan::launch_fault_name(plan::launch_fault(launch)));
+            std::printf("packed-head plan lanes=%u pass1_lanes=%u pass2_threads=%u fault=%s\n", lanes,
+                launch.pass1_lanes, plan::pass2_grid(launch).block<dim3>().x, fault.c_str());
+        }
+#endif
         project();
         shortlist();
         gpu::synchronize(stream);

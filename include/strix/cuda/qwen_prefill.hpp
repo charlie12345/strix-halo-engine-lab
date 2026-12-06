@@ -128,6 +128,7 @@ struct Config {
         bool moe_mma = false;  // routed-MoE prefill project/down: int8 IMMA block dots, ONE FP32 FMA chain per output (not the HIP four)
         bool ple_a8 = false;   // PLE key/value projections on the shared dense A8 projection (qwen_dense, int8 tensor cores)
     } forms;
+    bool decode_f32_residual = false;  // FAST/TURBO opt-in for resident target decode and verify windows
     qwen_packs::ExpertArithmetic expert_arithmetic=qwen_packs::ExpertArithmetic::incumbent;
     // Per-regime experts (TURBO, profile rows expert_turbo + expert_turbo_rows): when set, expert_arithmetic runs only on
     // prefill blocks of at least expert_regime_min_rows rows; every other MoE call (step/verify windows, smaller blocks)

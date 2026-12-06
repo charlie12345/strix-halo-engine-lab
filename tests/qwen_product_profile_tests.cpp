@@ -665,8 +665,13 @@ void residual_precision_routes() {
     check(rp::resolve(true, mixer).reason == "the serial HC mixer", "serial HC mixer keeps its earlier reason");
     auto cuda = serial;
     cuda.backend = rp::Backend::cuda;
-    check(rp::resolve(true, cuda).outcome == rp::Outcome::declined && rp::resolve(true, cuda).route == "cuda-cli",
-          "CUDA declines until its HC/router stream trait exists");
+    check(rp::resolve(true, cuda).reason.find("prefill-only") != std::string_view::npos,
+          "CUDA prefill-only entry declines with its own reason");
+    cuda.cuda_resident_decode = true;
+    check(rp::resolve(true, cuda).fp32() && rp::resolve(true, cuda).route == "cuda-cli", "CUDA admits resident target decode");
+    cuda.http_serve = cuda.http_batch_slots = cuda.mtp_target_windows = cuda.mtp_cohort = true;
+    check(rp::resolve(true, cuda).fp32() && rp::resolve(true, cuda).route == "cuda-http",
+          "CUDA batch and MTP verification use the same FP32 resident target windows");
 
     // Options binding (the entry both the command line and the server run).
     const Env on{{"STRIX_QWEN_DECODE_F32_RESIDUAL", "1"}};
@@ -700,7 +705,7 @@ void residual_precision_routes() {
     served.known_prefix_window = true;  // the server route always builds the known-prefix windows
     auto cli_windowed = mtp_o;
     cli_windowed.known_prefix_window = true;
-    check(run(served).first.reason == run(cli_windowed).first.reason && run(served).first.reason == "the known-prefix window",
+    check(run(served).first.reason == run(cli_windowed).first.reason && run(served).first.reason.starts_with("the known-prefix window"),
           "the server and the CLI tiled route decline with the same reason");
     auto batch = base;
     batch.http_serve = true;
@@ -724,11 +729,11 @@ void residual_precision_routes() {
           std::find(argv_on.begin(), argv_on.end(), "fp32-residual-router-v1") != argv_on.end(),
           "the cache argv never mixes the canonical and the FP32 residual layout");
 
-    // CUDA lists the row and never runs it.
+    // CUDA keeps the row opt-in in the two allowed tiers.
     const pr::Lever* cuda_row = nullptr;
     for (const auto& lever : strix::qwen::cuda_profile::levers()) if (lever.name == "decode_f32_residual") cuda_row = &lever;
-    check(cuda_row && cuda_row->builtin == "0" && !cuda_row->runnable[0] && !cuda_row->runnable[1] && !cuda_row->runnable[2] &&
-          !cuda_row->runnable[3], "the CUDA table lists decode_f32_residual as not runnable");
+    check(cuda_row && cuda_row->builtin == "0" && !cuda_row->runnable[0] && cuda_row->runnable[1] && !cuda_row->runnable[2] &&
+          cuda_row->runnable[3], "the CUDA table lists decode_f32_residual as FAST/TURBO opt-in");
 }
 int main(int argc, char** argv) try {
 #ifndef _WIN32

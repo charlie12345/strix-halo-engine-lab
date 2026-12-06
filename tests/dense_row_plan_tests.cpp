@@ -1140,6 +1140,15 @@ static bool check_resident_dense_rows() {
     static_assert(qualified.graph_width(63U, 64U) == 63U && qualified.graph_width(128U, 192U) == 128U);
     static_assert(default_band(Tier::turbo, false, "fixture").prefers_cuda_tensor(64U));
     static_assert(!default_band(Tier::fast, false, "unmatched").cuda_candidate());
+    // Zero bands (the shape of a profile with no sealed CUDA receipt yet) stay a constant expression and admit no
+    // CUDA tensor width; a value-initialized band admits nothing without an explicit trial.
+    static constexpr std::array<strix::profile::DecodeWidthBand, 0> no_receipts{};
+    static_assert(!ResidentDensePolicy::resolve(Tier::fast, false, true, false, ResidentCudaDenseBand::automatic,
+                                                no_receipts, "fixture").cuda_candidate());
+    static_assert(!ResidentDensePolicy::resolve(Tier::turbo, false, true, false, ResidentCudaDenseBand::automatic,
+                                                no_receipts, "fixture").prefers_cuda_tensor(64U));
+    static_assert(!strix::profile::DecodeWidthBand{}.admits(strix::profile::Name::turbo, {}, 0U));
+    static_assert(strix::profile::DecodeWidthBand{}.first_lane_count == 0U && !strix::profile::DecodeWidthBand{}.qualified);
     static_assert(!default_band(Tier::fast, true, "fixture").cuda_candidate());
     static_assert(!default_band(Tier::exact, false, "fixture").cuda_candidate());
     static_assert(exact.packed_route(ResidentAppendKind::verify, true, 8U, true) == ResidentDenseRows::packed_window);

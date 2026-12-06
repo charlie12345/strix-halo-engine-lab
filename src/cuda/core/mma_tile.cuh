@@ -467,22 +467,47 @@ __global__ __launch_bounds__(TileShape<MBlocks, OutputTile>::kThreads, Shift ? 4
 // The same tile with the expert activation as its row prologue (visit cut, site expert_prologue): the activation pair
 // is computed from the gate-up projection's FP32 [gate | up] rows with the function of the activation launch
 // (expert_activation::encode: BF16 round of both operands, softcapped SwiGLU, BF16 store), instead of read from the
-// BF16 rows that launch stored. The tile's output rows are the descriptor's output rows moved to `out` (the gate-up
-// rows live where the descriptor's outputs point, and other CTAs still read them). Same K16 steps, same BF16 A pairs.
-template<packed::MatrixFormat Format, unsigned MBlocks, unsigned OutputTile, bool Shift = false>
+// BF16 rows that launch stored. The [gate | up] row is the one of the assignment the descriptor's INPUT addresses
+// (view::ActivatedDown), whatever row its output is. The tile's output rows are the descriptor's output rows moved to
+// `out` (the gate-up rows live where the descriptor's outputs point, and other CTAs still read them). Same K16 steps,
+// same BF16 A pairs. Launched without the PDL attribute: the prologue reads rows the gate-up launch must have finished.
+// Weighted (FAST class, lever moe-route-fold; never an EXACT instance): the route weight of the row's assignment
+// multiplies the activation before its BF16 store (expert_activation::encode<.., Weighted>, view::ActivatedDown).
+template<packed::MatrixFormat Format, unsigned MBlocks, unsigned OutputTile, bool Shift = false, bool Weighted = false>
 __global__ __launch_bounds__(TileShape<MBlocks, OutputTile>::kThreads, Shift ? 4 : 0)
 void projection_activated(view::Args args, view::ActivatedDown prologue) {
 #define STRIX_TILE_ROWS_BIND \
-    const float* const gate_up_rows = rows.output; \
+    const std::size_t first_assignment = static_cast<std::size_t>(rows.input - prologue.image) / rows.input_row; \
+    const float* const gate_up_rows = prologue.gate_up + first_assignment * prologue.gate_up_row; \
     rows.output = prologue.out + (rows.output - prologue.gate_up);
 #define STRIX_TILE_ACTIVATION_PAIR(dst, row, k) \
-    const float* const gate = gate_up_rows + std::size_t{row} * rows.output_row + k; \
+    const float* const gate = gate_up_rows + std::size_t{row} * prologue.gate_up_row + k; \
     const float* const up = gate + args.inputs; \
     namespace act = ::strix::moe_core::expert_activation; \
-    const std::uint32_t lo = act::encode<act::Form::softcapped_swiglu, act::detail::DeviceMath>( \
-        gate[0], up[0], prologue.gate_cap, prologue.up_cap); \
-    const std::uint32_t hi = act::encode<act::Form::softcapped_swiglu, act::detail::DeviceMath>( \
-        gate[1], up[1], prologue.gate_cap, prologue.up_cap); \
+    const float gamma = Weighted ? prologue.weights[first_assignment + row] : 1.0F; \
+    const std::uint32_t lo = act::encode<act::Form::softcapped_swiglu, act::detail::DeviceMath, Weighted>( \
+        gate[0], up[0], prologue.gate_cap, prologue.up_cap, gamma); \
+    const std::uint32_t hi = act::encode<act::Form::softcapped_swiglu, act::detail::DeviceMath, Weighted>( \
+        gate[1], up[1], prologue.gate_cap, prologue.up_cap, gamma); \
+    dst = lo | (hi << 16U);
+#include "mma_tile_projection_body.inc"
+#undef STRIX_TILE_ROWS_BIND
+#undef STRIX_TILE_ACTIVATION_PAIR
+}
+
+// The same tile with the gather as its row prologue (visit cut, site gather_gate_up): the activation pair is the BF16
+// encode of two FP32 elements of the token row the row's assignment names (grouped_rows::gather's function on the
+// element it would have copied), instead of a read of the gathered copy. Same K16 steps, same BF16 A pairs.
+template<packed::MatrixFormat Format, unsigned MBlocks, unsigned OutputTile, bool Shift = false>
+__global__ __launch_bounds__(TileShape<MBlocks, OutputTile>::kThreads, Shift ? 4 : 0)
+void projection_gathered(view::Args args, view::GatheredGateUp source_rows) {
+#define STRIX_TILE_ROWS_BIND \
+    const std::uint32_t* const tokens_of = source_rows.assignment_rows + \
+        static_cast<std::size_t>(rows.input - source_rows.image) / rows.input_row;
+#define STRIX_TILE_ACTIVATION_PAIR(dst, row, k) \
+    const float* const values = source_rows.input + std::size_t{tokens_of[row]} * source_rows.input_stride + k; \
+    const std::uint32_t lo = ::strix::weight::scalar_float::bf16_encode(values[0]); \
+    const std::uint32_t hi = ::strix::weight::scalar_float::bf16_encode(values[1]); \
     dst = lo | (hi << 16U);
 #include "mma_tile_projection_body.inc"
 #undef STRIX_TILE_ROWS_BIND
@@ -506,13 +531,31 @@ template<packed::MatrixFormat Format>
 inline cudaError_t launch_activated_form(const view::Args& args, const view::ActivatedDown& source, cudaStream_t stream) {
     if (!fits(args) || !view::activated_down_admits(args, source, kDecodeRows, kDecodeOutputs)) return cudaErrorInvalidValue;
     const auto shape = projection_launch<native_mma::kDecodeMBlocks, kDecodeOutputs>(args);
+    const auto launch = [&]<bool Shift, bool Weighted>() {
+        projection_activated<Format, native_mma::kDecodeMBlocks, kDecodeOutputs, Shift, Weighted>
+            <<<shape.template grid<dim3>(), shape.template block<dim3>(), shape.shared_bytes, stream>>>(args, source);
+        return cudaGetLastError();
+    };
+    const bool weighted = source.weights != nullptr;  // FAST class (lever moe-route-fold)
+    if constexpr (Format == packed::MatrixFormat::nvfp4) {
+        if (args.decode == view::Decode::shift)
+            return weighted ? launch.template operator()<true, true>() : launch.template operator()<true, false>();
+    }
+    return weighted ? launch.template operator()<false, true>() : launch.template operator()<false, false>();
+}
+
+// The decode-form gate-up tile with the gather prologue. cudaErrorInvalidValue: not admitted, nothing enqueued.
+template<packed::MatrixFormat Format>
+inline cudaError_t launch_gathered_form(const view::Args& args, const view::GatheredGateUp& source, cudaStream_t stream) {
+    if (!fits(args) || !view::gathered_gate_up_admits(args, source, kDecodeRows, kDecodeOutputs)) return cudaErrorInvalidValue;
+    const auto shape = projection_launch<native_mma::kDecodeMBlocks, kDecodeOutputs>(args);
     if constexpr (Format == packed::MatrixFormat::nvfp4) {
         if (args.decode == view::Decode::shift) {
-            projection_activated<Format, native_mma::kDecodeMBlocks, kDecodeOutputs, true><<<shape.template grid<dim3>(), shape.template block<dim3>(), shape.shared_bytes, stream>>>(args, source);
+            projection_gathered<Format, native_mma::kDecodeMBlocks, kDecodeOutputs, true><<<shape.template grid<dim3>(), shape.template block<dim3>(), shape.shared_bytes, stream>>>(args, source);
             return cudaGetLastError();
         }
     }
-    projection_activated<Format, native_mma::kDecodeMBlocks, kDecodeOutputs><<<shape.template grid<dim3>(), shape.template block<dim3>(), shape.shared_bytes, stream>>>(args, source);
+    projection_gathered<Format, native_mma::kDecodeMBlocks, kDecodeOutputs><<<shape.template grid<dim3>(), shape.template block<dim3>(), shape.shared_bytes, stream>>>(args, source);
     return cudaGetLastError();
 }
 
@@ -1034,6 +1077,12 @@ inline cudaError_t launch(const view::Args& args, cudaStream_t stream) {
 template<packed::MatrixFormat Format>
 inline cudaError_t launch_activated_down(const view::Args& args, const view::ActivatedDown& source, cudaStream_t stream) {
     return detail::launch_activated_form<Format>(args, source, stream);
+}
+
+// The gate-up projection with the gather as its row prologue (decode-form tile, view::GatheredGateUp).
+template<packed::MatrixFormat Format>
+inline cudaError_t launch_gathered_gate_up(const view::Args& args, const view::GatheredGateUp& source, cudaStream_t stream) {
+    return detail::launch_gathered_form<Format>(args, source, stream);
 }
 #endif
 

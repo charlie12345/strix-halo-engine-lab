@@ -783,6 +783,7 @@ struct CohortDecoder::StepScratch {
     std::vector<spec::MeasuredRoundDepth::Candidate> depth_candidates;
     std::vector<RoundWorkCalibration> round_work_calibration;
     std::vector<CohortChainDraft> chain_jobs;
+    std::vector<::strix::session::SlotRows> chain_windows;  // STRIX_SERVE_ROUND_CHAIN: the windows a resident chained grant would verify
     std::vector<CohortProposal> proposals;  // the round's device proposal (CohortBackend::propose_round)
     std::vector<CohortSample> samples;      // the round's sampled lanes (CohortBackend::sample_round)
     std::vector<std::uint32_t> sampled;     // per decoding lane: index into samples + 1 (0 = not a round sample)
@@ -3373,7 +3374,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         const std::uint64_t passes = wide ? capacity.passes : 1U;
         const std::uint64_t wanted = group_window != 0U ? group_window : burst_follow && wide
             ? std::uint64_t{full_slice} * passes : decoding_group
-            ? std::min<std::uint64_t>(units[0] * passes, config_.decoding_group_rows)
+            ? capacity.decoding_group_rows(units[0], config_.decoding_group_rows)
             : std::min<std::uint64_t>(units[0] * passes, gap_room);
         const auto want = token_limited ? std::min<std::uint64_t>(wanted, prompt_room) : wanted;
         // One-pass burst: nothing decodes, so the group may fill one certified physical pass with every waiting prompt.
@@ -5090,7 +5091,18 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     // Managed drafts run after admission and return before the target starts.
     // The resident path can produce draft inputs inside the verify graph.
     const bool windows_to_merge = windows_waiting && !windows_alone_done && !wide_round;
-    const bool resident_drafts = (!model_round || wide_round) && dynamic_depth_available && config_.device_greedy_prefix &&
+    // STRIX_SERVE_ROUND_CHAIN: a managed fixed-depth round has no price to wait for; once its shape is settled the
+    // proposer chains it with device-resident proposals (no draft readback, no host-built verify rows).
+    const auto chains_resident = [&] {
+        if (!fixed_serve || wide_round || !model_round || n < 2U) return false;
+        auto& windows = round.chain_windows;
+        windows.clear();
+        for (std::size_t k = 0; k < n; ++k)
+            windows.push_back({decode_ids[k], static_cast<std::uint32_t>(rooms[k] + 1U)});
+        return backend_.chains_resident_round(windows);
+    };
+    const bool resident_drafts = (!model_round || wide_round || chains_resident()) && dynamic_depth_available &&
+        config_.device_greedy_prefix &&
         n > 1U && !proposals.empty() && !windows_to_merge &&
         !co_forward && !block_offers && resident_round_inputs_enabled() &&
         resident_round_fits(rooms, physical) &&

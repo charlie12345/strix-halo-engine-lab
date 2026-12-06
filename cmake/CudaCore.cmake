@@ -249,7 +249,9 @@ add_executable(gguf_pack_writer_test ${_cc_root}/tests/gguf_pack_writer_test.cpp
 target_include_directories(gguf_pack_writer_test PRIVATE ${_cc_root}/include)
 
 if(MSVC)
-    set(_cc_mini_warnings -Xcompiler=/W4)
+    # The host pass keeps the root MSVC exemptions of CXX targets (CMakeLists.txt: C4702 after inlined constant
+    # branches, conversions enforced by the GCC -Werror build); every other /W4 warning stays an error.
+    set(_cc_mini_warnings -Xcompiler=/W4,/wd4068,/wd4324,/wd4702,/wd4244,/wd4267,/wd4389,/wd4459)
     set(_cc_mini_host_werror -Xcompiler=/WX)
 else()
     # nvcc emits GNU line markers in its generated host C++; -Wpedantic rejects that output.
@@ -329,6 +331,9 @@ if(BUILD_TESTING)
         if(MSVC)
             target_compile_options(strix-cuda-grouped-w4a4-small-m-test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8>)
         endif()
+        add_test(NAME strix-cuda-mxfp8-gate-quantize-test COMMAND strix-cuda-grouped-w4a4-small-m-test --fused-only)
+        set_tests_properties(strix-cuda-mxfp8-gate-quantize-test PROPERTIES LABELS "gpu;cuda;moe;exactness"
+            ENVIRONMENT "STRIX_CUDA_MOE_MXFP8_GATE_QUANTIZE=1" SKIP_RETURN_CODE 77 TIMEOUT 120)
         # Device vs host expert tile plan (moeport D): build kernel bytes == expert_tile_plan::build_host. Skip = 77.
         add_executable(strix-cuda-expert-tile-plan-test ${_cc_root}/tests/moe_core/expert_tile_plan_cuda.cu)
         target_include_directories(strix-cuda-expert-tile-plan-test PRIVATE ${_cc_root}/src ${_cc_root}/include)
@@ -413,6 +418,13 @@ if(BUILD_TESTING)
         endif()
         add_test(NAME strix-cuda-${_lp_case}-test COMMAND strix-cuda-${_lp_case}-test)
         set_tests_properties(strix-cuda-${_lp_case}-test PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu;cuda;lowprec;exactness")
+        if(_lp_case STREQUAL "row-weight")
+            # The packed INT8 candidate screen through the five screened-head stages (the bench runs the same path
+            # at the 200058 x 2304 head shape).
+            add_test(NAME strix-cuda-row-weight-packed-head-test COMMAND strix-cuda-${_lp_case}-test --packed-head)
+            set_tests_properties(strix-cuda-row-weight-packed-head-test PROPERTIES SKIP_RETURN_CODE 77
+                LABELS "gpu;cuda;lowprec;exactness")
+        endif()
     endforeach()
 endif()
 if(BUILD_TESTING)

@@ -6,6 +6,7 @@
 // call the shared binder (no private copy of the set binding).
 #include "inkling2/inkling2_mini_serve_preset.hpp"
 #include "inkling2/inkling2_mini_weight_options.hpp"
+#include "strix/env_arms.hpp"
 #include "strix/profiles/inkling2_mini.hpp"
 #include "strix/profile/drafter.hpp"
 #include "strix/serve/resident_kv.hpp"
@@ -55,8 +56,8 @@ using Env = std::map<std::string, std::string>;
 profile::Lookup lookup_of(const Env& env) {
     // Each case is one process start: the CUDA TURBO program exports its fixed depth band, so drop a value a
     // previous case exported (an explicit value in `env` is still read through the lookup).
-    unsetenv("STRIX_SERVE_FIXED_DEPTH");
-    unsetenv("STRIX_SERVE_DECODING_GROUP_ROWS");
+    env_arms::set_env("STRIX_SERVE_FIXED_DEPTH", std::nullopt);
+    env_arms::set_env("STRIX_SERVE_DECODING_GROUP_ROWS", std::nullopt);
     return [&env](const char* key) -> const char* {
         const auto it = env.find(key);
         return it == env.end() ? nullptr : it->second.c_str();
@@ -272,8 +273,7 @@ int main() {
     const std::string_view backends[] = {"cuda", "hip"};
     unsigned cases = 0;
     for (const char* pe : paged_env) {
-        if (pe) setenv("STRIX_INK_KV_PAGED", pe, 1);
-        else unsetenv("STRIX_INK_KV_PAGED");
+        env_arms::set_env("STRIX_INK_KV_PAGED", pe ? std::optional<std::string>{pe} : std::nullopt);
         for (const auto& env : envs)
             for (const auto& kv : kvs)
                 for (const auto tier : tiers)
@@ -365,7 +365,7 @@ int main() {
                    profile_at = text.find("resolve_mini_profile(");
         check(step != std::string::npos && step < preset && preset < profile_at, std::string("bind order in ") + rel);
     }
-    unsetenv("STRIX_INK_KV_PAGED");
+    env_arms::set_env("STRIX_INK_KV_PAGED", std::nullopt);
     // turbo-wide all-low-bit members through the option stage, the command line's and the server's call shape (the
     // launcher's --kv request and the dispatcher's preset_gate): SP4 head (one format per role: W6 tiled attention keeps
     // the attention roles) + NVFP4 experts bound, no preset K/V word (the shared resolver keeps native BF16: compact KV is

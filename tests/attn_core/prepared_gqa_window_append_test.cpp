@@ -47,17 +47,18 @@ ac::PreparedGqaWindowAppendFacts facts_of(unsigned bits) {
     f.cache_lanes_bound = (bits & 32U) != 0U;
     f.taped = (bits & 64U) != 0U;
     f.tape_planes_bound = (bits & 128U) != 0U;
+    f.multiple_rows = (bits & 256U) != 0U;
     return f;
 }
 
 void ownership() {
     using W = ac::PreparedGqaWindowAppend;
     unsigned admitted = 0;
-    for (unsigned bits = 0; bits < 256U; ++bits) {
+    for (unsigned bits = 0; bits < 512U; ++bits) {
         const auto f = facts_of(bits);
         const auto answer = ac::prepared_gqa_window_append(f);
         const bool expect = f.lever && f.prologue && f.window_replay && !f.cohort_replay && f.lane_store_backend &&
-                            f.cache_lanes_bound && (!f.taped || f.tape_planes_bound);
+                            f.multiple_rows && f.cache_lanes_bound && (!f.taped || f.tape_planes_bound);
         check((answer == W::prologue) == expect, "the prologue owns the store exactly when every fact admits it");
         if (answer == W::prologue) ++admitted;
         if (f.cohort_replay) check(answer != W::prologue, "a cohort replay keeps its own binding");
@@ -78,6 +79,8 @@ void ownership() {
     f.cohort_replay = false;
     check(ac::prepared_gqa_window_append(f) == W::backend, "lane store backend");
     f.lane_store_backend = true;
+    check(ac::prepared_gqa_window_append(f) == W::one_row, "one-row replay");
+    f.multiple_rows = true;
     check(ac::prepared_gqa_window_append(f) == W::cache_unbound, "cache lanes");
     f.cache_lanes_bound = true;
     f.taped = true;

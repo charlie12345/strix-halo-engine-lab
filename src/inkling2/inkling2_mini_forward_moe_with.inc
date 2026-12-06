@@ -65,7 +65,12 @@
         workspace.combine_tail_done = combine_tail_done_;
 #if !defined(__HIPCC__)
         workspace.sparse_plan = moe_plan_site_enabled(rows);
-        workspace.activation_prologue = workspace.sparse_plan;  // site expert_prologue: the same windows
+        // Sites expert_prologue and gather_gate_up: any decode window (they do not depend on the one-launch plan),
+        // each form only where its own measurement chose it (exec::visit_cut::form_chosen).
+        const bool expert_stage = moe_expert_stage_site_enabled(rows);
+        workspace.activation_prologue = expert_stage && exec::visit_cut::form_chosen(exec::visit_cut::expert_prologue());
+        workspace.gather_prologue = expert_stage && exec::visit_cut::form_chosen(exec::visit_cut::expert_gather());
+        workspace.route_fold = workspace.activation_prologue && moe_route_fold_;  // FAST class, never EXACT
 #endif
         const MiniMoeResidentRouteBuffers buffers{{ids, assignments}, {status, max_rows_},
                                                   route_scratch_.span(), route_weights};

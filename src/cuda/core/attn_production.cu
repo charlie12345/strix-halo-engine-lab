@@ -1003,7 +1003,7 @@ bool admits_paged_row_split(const AttentionDims& d, const PreparedBf16Flash& sha
                             PreparedPagedRowSplit split) {
     if (split.workspace.empty()) return true;
     const unsigned splits = attn::DecodeRowSplit::capacity(shape.window == 0U ? d.max_positions : shape.window);
-    return (form == kv::Form::bf16 || form == kv::Form::nvfp4_g16_paged) &&
+    return attn::kv_grouped_rows::row_split_paged_form(form) &&
         lanes_detail::row_split_slice_rows(d, split.workspace, splits) != 0U;
 }
 

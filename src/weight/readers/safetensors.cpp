@@ -14,9 +14,17 @@ std::uint64_t integer(const serve::Json& j) {
 }
 }
 Status index_safetensors(std::shared_ptr<const Source> source,TensorIndex& out) {
-    return index_safetensors(std::move(source), out, {});
+    return load_safetensors(std::move(source), out);
 }
 Status index_safetensors(std::shared_ptr<const Source> source, TensorIndex& out, const SafetensorsIndexLimits& limits) {
+    return load_safetensors(std::move(source), out, limits);
+}
+Status load_safetensors(const std::filesystem::path& path, TensorIndex& out, const SafetensorsIndexLimits& limits) {
+    std::shared_ptr<const Source> source;
+    if (auto status = open_source_path(path, source); !status) return status;
+    return load_safetensors(std::move(source), out, limits);
+}
+Status load_safetensors(std::shared_ptr<const Source> source, TensorIndex& out, const SafetensorsIndexLimits& limits) {
     if(!source)return {Error::stale_source,"safetensors source is absent"};
     try {
         if(source->size()<8)return {Error::malformed,"truncated safetensors prefix"};

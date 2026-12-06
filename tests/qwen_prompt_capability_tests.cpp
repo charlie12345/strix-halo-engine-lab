@@ -388,7 +388,7 @@ int main() try {
         refused = false;
         try { (void)qwen_lever::parse_prompt_f16_switch("on"); } catch (const std::invalid_argument&) { refused = true; }
         expect(refused, "STRIX_QWEN_CAPABILITY_PROMPT_F16 refuses other values");
-        expect(!qwen_lever::prompt_f16(std::nullopt, Tier::turbo) && !qwen_lever::prompt_f16(std::nullopt, Tier::fast) &&
+        expect(qwen_lever::prompt_f16(std::nullopt, Tier::turbo) && !qwen_lever::prompt_f16(std::nullopt, Tier::fast) &&
             !qwen_lever::prompt_f16(std::nullopt, Tier::exact) && !qwen_lever::prompt_f16(std::nullopt, Tier::quality) &&
             qwen_lever::prompt_f16(true, Tier::fast) && qwen_lever::prompt_f16(true, Tier::turbo) && !qwen_lever::prompt_f16(true, Tier::exact) &&
             !qwen_lever::prompt_f16(true, Tier::quality) && !qwen_lever::prompt_f16(false, Tier::turbo),
@@ -706,7 +706,7 @@ int main() try {
         }
     }
 
-    // 6. CLI, server and scorer admit FP16 and the HC fold only on their explicit switches in FAST/TURBO.
+    // 6. CLI, server and scorer admit FP16 by default in TURBO and on the explicit switch in FAST; the HC fold only on its switch.
     {
         constexpr std::uint64_t gib = 1ULL << 30U;
         PrefillMemory memory;
@@ -746,7 +746,7 @@ int main() try {
                 const auto served = resolve_effective_config({server, {}, false}, q4, info, file, "other-content", caps, memory);
                 const auto scored = resolve_effective_config({score, {}, false}, q4, info, file, "other-content", caps, memory);
                 const bool bf16_on = tier != "exact" && bf16 && request.value_or(true);
-                const bool on = tier != "exact" && (request.value_or(false) || bf16_on);
+                const bool on = tier != "exact" && (request.value_or(tier == "turbo") || bf16_on);
                 const bool hc_family = on || (tier != "exact" && request.value_or(true) && (hc_down_i8 || fold));
                 const bool fold_on = hc_family && fold;
                 const auto what = std::string(tier) + " request " + (request ? (*request ? "1" : "0") : "unset");

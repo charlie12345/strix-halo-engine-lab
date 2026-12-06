@@ -133,7 +133,7 @@ inline constexpr std::uint64_t kPromptMoeWmmaAutoMinTokens = 8192U;
     return kFastPrefillMoeKQuant | (code ? kFastPrefillMoeBf16Code : 0U);
 }
 
-// STRIX_QWEN_CAPABILITY_PROMPT_F16 (1 = on, 0 = off; unset/empty = off). Any other value is refused.
+// STRIX_QWEN_CAPABILITY_PROMPT_F16 (1 = on, 0 = off; unset/empty = the tier default). Any other value is refused.
 [[nodiscard]] inline std::optional<bool> parse_prompt_f16_switch(const char* value) {
     if (!value || !*value) return std::nullopt;
     if (std::string_view(value) == "1") return true;
@@ -141,10 +141,11 @@ inline constexpr std::uint64_t kPromptMoeWmmaAutoMinTokens = 8192U;
     throw std::invalid_argument("STRIX_QWEN_CAPABILITY_PROMPT_F16 must be 0 or 1");
 }
 // The capability prompt route's FP16 WMMA prompt arithmetic (FP16 operand rounding, lossy vs the serial rows: a
-// separate numerical identity, unqualified). FAST and TURBO require an explicit 1.
+// TURBO-class numerical identity, unqualified). TURBO takes it by default (record value), FAST only on the explicit 1,
+// EXACT and quality never (their explicit 1 is declined in the receipt); an explicit 0 turns it off under every tier.
 [[nodiscard]] constexpr bool prompt_f16(std::optional<bool> requested, Tier tier) noexcept {
     if (tier == Tier::exact || tier == Tier::quality) return false;
-    return requested.value_or(false);
+    return requested.value_or(tier == Tier::turbo);
 }
 
 [[nodiscard]] constexpr Mode tier_mode(Tier tier, bool fast_gate_v2) noexcept {

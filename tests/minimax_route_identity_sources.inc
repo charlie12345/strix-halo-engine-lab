@@ -8,7 +8,7 @@
 // src/prefix_state_cache.cpp; include/strix/session_state_cache.hpp;
 // src/session_state_cache.cpp; include/strix/rotary_descriptor.hpp;
 // src/rotary_descriptor.cpp; include/strix/prompt_terminal_diagnostics.hpp;
-// src/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
+// tools/bench/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
 {"CMakeLists.txt", 0x7417ffbd5c344713ULL},

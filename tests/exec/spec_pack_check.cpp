@@ -71,7 +71,7 @@ int main(int argc, char** argv) try {
               << " (" << bytes_classes << " with a format)\n";
     const auto lowering = strix::exec::lower(decl, strix::exec::Backend::hip, strix::device::ArchMask::gfx1151);
     for (const auto& miss : lowering.missing) std::cout << "  missing " << miss << '\n';
-    if (!lowering.complete()) throw std::runtime_error("lowering of the admitted spec is incomplete");
+    if (!lowering.complete()) throw std::runtime_error("lowering of the admitted spec left ops unlowered");
     std::cout << "SPECPACK PASS " << lowering.stages.size() << " stage keys\n";
     return 0;
 } catch (const std::exception& e) {

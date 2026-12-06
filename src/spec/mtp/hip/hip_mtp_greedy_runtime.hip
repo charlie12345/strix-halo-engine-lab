@@ -10,6 +10,7 @@
 #include "strix/spec/mtp/hip_mtp_greedy_runtime.hpp"
 #include "strix/spec/mtp/mtp_sidecar_binding.hpp"
 #include "strix/spec/mtp/hip_mtp_window_verifier.hpp"
+#include "strix/spec/mtp/mtp_batch_window_controller.hpp"
 #include "strix/spec/mtp/mtp_window_schedule.hpp"
 #include "strix/spec/mtp/mtp_batch_window_controller.hpp"
 #include "strix/spec/mtp/hip_mtp_fast_draft.hpp"

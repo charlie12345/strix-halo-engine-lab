@@ -66,7 +66,7 @@ model-kernel src/cuda/models/ds41/ds41_router_v2.cu 1
 model-kernel src/cuda/models/glm/dsa.cu 7
 model-kernel src/cuda/models/glm/producer/runtime.cu 8
 model-kernel src/cuda/models/qwen/qwen_dense.cu 2
-model-kernel src/cuda/models/qwen/qwen_hc.cu 5
+model-kernel src/cuda/models/qwen/qwen_hc.cu 6
 model-kernel src/cuda/models/qwen/qwen_moe.cu 4
 model-kernel src/cuda/models/qwen/qwen_mtp_draft.cu 8
 model-kernel src/cuda/models/qwen/qwen_plemtp.cu 21
@@ -205,7 +205,6 @@ raw-getenv apps/qwen_effective_config.hpp 2
 raw-getenv apps/qwen_http_memory.hpp 1
 raw-getenv apps/qwen_model_description_hook.hpp 2
 raw-getenv apps/qwen_mtp_bundle.hpp 2
-raw-getenv apps/qwen_pair_transport.hpp 2
 raw-getenv apps/qwen_prefill_options.hpp 1
 raw-getenv apps/qwen_prefill_plan.hpp 1
 raw-getenv apps/qwen_service_health.hpp 1

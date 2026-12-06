@@ -357,12 +357,13 @@ public:
         packed_paged_attention_.configure(selected, kQueryHeads, kHeadWidth);
     }
 
-    void bind_cuda_decode_attention(serve::ResidentCudaDecodeAttention choice, bool supported_kv,
+    // paged_kv: this decoder's K/V is paged (the packed request-tile plan has no paged consumer).
+    void bind_cuda_decode_attention(serve::ResidentCudaDecodeAttention choice, bool supported_kv, bool paged_kv,
                                     unsigned mixed_rows, unsigned context) {
         cuda_decode_lanes_ = choice.layout;
-        programs_.set_decode_attention_planning(
-            step_attention_split_.configure(supported_kv, choice.row_split, choice.layout, kQueryHeads, kHeadWidth,
-                                             mixed_rows, context));
+        programs_.set_decode_attention_planning(step_attention_split_.configure(
+            serve::plan_resident_cuda_decode_attention(supported_kv, paged_kv, choice, mixed_rows, context),
+            kQueryHeads, kHeadWidth));
     }
 #endif
 
@@ -657,11 +658,14 @@ public:
         unsigned decode_cohort_width = 0U) const noexcept {
         static_assert(kMiniWideVerifyRows <= kMiniLowBitStepBand);
         bool fixed_sp4 = kBackendHip ? sp4_decode_bound() : cuda_sp4_decode_bound();
-        if (kBackendHip && weights_.compact() && weights_.bf16_bound()) {
-            // The SP4 gate pack keeps the fixed SP4 accumulator for every row count.
-            const auto& gate = weights_.compact_attention(0U).matrix[static_cast<unsigned>(MiniAttentionProjection::output_gate)];
-            const auto* compact = std::get_if<weight::ResidentMatrixView>(&gate);
-            if (compact && compact->storage == weight::kSP4TWeightStorage) fixed_sp4 = true;
+        if constexpr (kBackendHip) {
+            if (weights_.compact() && weights_.bf16_bound()) {
+                // The SP4 gate pack keeps the fixed SP4 accumulator for every row count.
+                const auto& gate =
+                    weights_.compact_attention(0U).matrix[static_cast<unsigned>(MiniAttentionProjection::output_gate)];
+                const auto* compact = std::get_if<weight::ResidentMatrixView>(&gate);
+                if (compact && compact->storage == weight::kSP4TWeightStorage) fixed_sp4 = true;
+            }
         }
         return serve::resident_compact_weight_pass(weights_.compact() || weights_.compact_head_bound(),
             weights_.bf16_bound(), serve::ResidentCompactWeights::all, fixed_sp4, kind, rows,

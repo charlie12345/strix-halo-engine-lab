@@ -5,7 +5,8 @@
 // chain sum = fma(x_f, w_f, sum), f = 0..2559 ascending from 0. CUDA: 64 rows x 64 experts per block, 4 x 4 outputs
 // per thread, K staged 32 at a time in shared memory; each output keeps its own sequential chain.
 constexpr unsigned kRtRows = 64U, kRtExperts = 64U, kRtK = 32U;
-__global__ __launch_bounds__(256) void route_logits_kernel(const std::uint16_t* __restrict__ hidden, const float* __restrict__ w,
+template <class Input>
+__global__ __launch_bounds__(256) void route_logits_kernel(const Input* __restrict__ hidden, const float* __restrict__ w,
     std::uint32_t rows, float* __restrict__ logits) {
     __shared__ __align__(16) float xs[kRtK][kRtRows + 4U];  // +4: fewer bank conflicts on the transposing stores
     __shared__ __align__(16) float ws[kRtK][kRtExperts + 4U];
@@ -20,7 +21,7 @@ __global__ __launch_bounds__(256) void route_logits_kernel(const std::uint16_t* 
 #pragma unroll
         for (unsigned m = 0; m < 8U; ++m) {
             const unsigned idx = threadIdx.x + 256U * m, r = idx / kRtK, k = idx % kRtK;
-            xs[k][r] = row0 + r < rows ? bf16_to_float(hidden[static_cast<std::size_t>(row0 + r) * kHidden + k0 + k]) : 0.0F;
+            xs[k][r] = row0 + r < rows ? activation_value(hidden[static_cast<std::size_t>(row0 + r) * kHidden + k0 + k]) : 0.0F;
             ws[k][r] = w[static_cast<std::size_t>(e0 + r) * kHidden + k0 + k];
         }
         __syncthreads();

@@ -42,6 +42,16 @@ struct AfterContract {
     }
     static constexpr std::uint32_t rows(std::uint64_t h) { return strix::staged_router_rows_steps(h); }
 };
+// The contract under the staged router opt-in levers (StagedRouterOptIn: STRIX_ROUTER_STAGED_PAIR_OPTIN,
+// STRIX_ROUTER_STAGED_ROWS_OPTIN), one template argument per lever.
+template <bool Pair, bool Rows>
+struct LeverContract : AfterContract {
+    static constexpr bool logits(std::uint64_t h, std::uint64_t e, std::uint32_t t, std::uintptr_t w) {
+        return strix::staged_router_logits_eligible(h, e, t, w, Pair);
+    }
+    static constexpr std::uint32_t lds(std::uint64_t h, std::uint64_t e) { return strix::staged_router_logits_lds_bytes(h, e, Pair); }
+    static constexpr std::uint32_t rows(std::uint64_t h) { return strix::staged_router_rows_steps(h, Rows); }
+};
 // The launcher's selected forms and kernel template parameters (src/hip_moe_route_launcher.hip) for one shape, as
 // words: pair-logits <Hidden, Experts> (items per thread, grid x, block, LDS); one-row <1, Steps, 8 loaders, 16 experts,
 // StageAct, Chunk>; window rows R = 2/4/8 <R, Steps, loaders, experts, StageAct>; MTP one-row forms (+ chunk 256).
@@ -75,17 +85,31 @@ std::uint64_t fnv(const std::vector<std::uint64_t>& words) {
         for (const char* c = id; *c; ++c) byte(static_cast<unsigned char>(*c));
     return x;
 }
+// Plan words of one hidden width over the sweep of expert counts, weight formats, addresses and the opt-out flag.
+template <class C> void width_words(std::vector<std::uint64_t>& words, std::uint64_t h) {
+    for (const std::uint64_t e : {0U, 128U, 256U, 511U, 512U, 1024U})
+        for (const std::uint32_t t : {0U, 1U, 8U, 30U})
+            for (const std::uintptr_t addr : {std::uintptr_t{0}, std::uintptr_t{0x1000}, std::uintptr_t{0x1004}, std::uintptr_t{0x1008}})
+                for (const bool s16 : {false, true}) {
+                    plan_words<C>(words, h, e, t, 0x2000U, addr, s16);
+                    plan_words<C>(words, h, e, t, addr, 0x1000U, s16);
+                }
+}
 template <class C> std::uint64_t sweep_digest() {
     std::vector<std::uint64_t> words;
-    for (const std::uint64_t h : {0U, 128U, 2048U, 2559U, 2560U, 2688U, 4096U})
-        for (const std::uint64_t e : {0U, 128U, 256U, 511U, 512U, 1024U})
-            for (const std::uint32_t t : {0U, 1U, 8U, 30U})
-                for (const std::uintptr_t addr : {std::uintptr_t{0}, std::uintptr_t{0x1000}, std::uintptr_t{0x1004}, std::uintptr_t{0x1008}})
-                    for (const bool s16 : {false, true}) {
-                        plan_words<C>(words, h, e, t, 0x2000U, addr, s16);
-                        plan_words<C>(words, h, e, t, addr, 0x1000U, s16);
-                    }
+    for (const std::uint64_t h : {0U, 128U, 2048U, 2559U, 2560U, 2688U, 4096U}) width_words<C>(words, h);
     return fnv(words);
+}
+// Every width but `only` selects the same plan under contract C as under the default contract.
+template <class C> bool same_plan_except(std::uint64_t only) {
+    for (const std::uint64_t h : {0U, 128U, 1920U, 2047U, 2049U, 2176U, 2304U, 2559U, 2560U, 2688U, 4096U}) {
+        if (h == only) continue;
+        std::vector<std::uint64_t> a, b;
+        width_words<AfterContract>(a, h);
+        width_words<C>(b, h);
+        if (a != b) return false;
+    }
+    return true;
 }
 template <class C> std::uint64_t geometry_digest(const strix::RouterGeometry& g) {
     std::vector<std::uint64_t> words{g.hidden, g.experts, g.top_k};
@@ -276,8 +300,9 @@ int main() try {
         strix::staged_router_rows_steps(flash.hidden) != flash.hidden / 128U)
         throw std::runtime_error("Qwen3.8 Flash Next staged router forms");
     // staged_router_qwen4_35b_a3b_fixture: the newly described geometry (H2048 E256 K8) takes the one-row staged form
-    // (Steps 16, withdrawn by STRIX_ROUTER_STAGED_STEPS16=0) and declines the pair-logits and window-rows forms (no
-    // instance of its width: the caller keeps the parallel / lanes forms); its declared LDS stays the admitted one.
+    // (Steps 16, withdrawn by STRIX_ROUTER_STAGED_STEPS16=0) and, without the opt-in levers (the default), declines the
+    // pair-logits and window-rows forms (the caller keeps the parallel / lanes forms); its declared LDS stays the
+    // admitted one.
     constexpr auto qwen4 = strix::router_geometry::qwen4_35b_a3b;
     static_assert(qwen4.hidden == q4::dims::hidden && qwen4.experts == q4::moe::experts && qwen4.top_k == q4::moe::top_k);
     if (strix::staged_router_one_row_steps(qwen4.hidden, qwen4.experts, 0x2000U, 0x1000U, true) != qwen4.hidden / 128U ||
@@ -294,6 +319,57 @@ int main() try {
         std::cerr << std::hex << "qwen4 digest 0x" << geometry_digest<AfterContract>(qwen4) << std::dec << '\n';
         throw std::runtime_error("Qwen4-35B-A3B staged router plan changed");
     }
+    // staged_router_qwen4_opt_in_fixture: the pair-logits and window-rows forms of the Qwen4-35B-A3B geometry are admitted
+    // only by their own lever (pair <2048, 256>: items 4, grid x 128, LDS 3 x 2048 x 4; rows: Steps 16, chunk-256 Steps 8).
+    // Default levers keep the incumbent plan of every width; a lever changes the plan of width 2048 only, and only its form.
+    if (sweep_digest<LeverContract<false, false>>() != kSweepDigest ||
+        geometry_digest<LeverContract<false, false>>(qwen4) != kQwen4Digest)
+        throw std::runtime_error("staged router opt-in levers off changed the incumbent plan");
+    if (!same_plan_except<LeverContract<true, false>>(qwen4.hidden) ||
+        !same_plan_except<LeverContract<false, true>>(qwen4.hidden) ||
+        !same_plan_except<LeverContract<true, true>>(qwen4.hidden) ||
+        geometry_digest<LeverContract<true, true>>(flash) != kFlashDigest)
+        throw std::runtime_error("staged router opt-in changed the plan of another width");
+    constexpr std::uint32_t qwen4_pair_lds = 3U * qwen4.hidden * 4U, flash_pair_lds = 3U * flash.hidden * 4U;
+    // Pair lever alone: pair-logits admitted (F32, 16-byte aligned, exactly E256), window rows still declined.
+    if (!strix::staged_router_logits_eligible(qwen4.hidden, qwen4.experts, strix::staged_router_f32_ggml_type, 0x1000U, true) ||
+        strix::staged_router_logits_lds_bytes(qwen4.hidden, qwen4.experts, true) != qwen4_pair_lds ||
+        strix::staged_router_rows_steps(qwen4.hidden, false) != 0U ||
+        strix::staged_router_logits_eligible(qwen4.hidden, qwen4.experts, 1U, 0x1000U, true) ||
+        strix::staged_router_logits_eligible(qwen4.hidden, qwen4.experts, strix::staged_router_f32_ggml_type, 0x1008U, true) ||
+        strix::staged_router_logits_eligible(qwen4.hidden, qwen4.experts, strix::staged_router_f32_ggml_type, 0U, true) ||
+        strix::staged_router_logits_eligible(qwen4.hidden, 512U, strix::staged_router_f32_ggml_type, 0x1000U, true) ||
+        strix::staged_router_logits_eligible(qwen4.hidden, 255U, strix::staged_router_f32_ggml_type, 0x1000U, true) ||
+        strix::staged_router_logits_lds_bytes(flash.hidden, flash.experts, true) != flash_pair_lds ||
+        strix::staged_router_logits_lds_bytes(qwen4.hidden, 512U, true) != flash_pair_lds)
+        throw std::runtime_error("Qwen4-35B-A3B pair-logits opt-in");
+    // Rows lever alone: window / MTP rows on Steps 16, pair-logits still declined.
+    if (strix::staged_router_rows_steps(qwen4.hidden, true) != qwen4.hidden / 128U ||
+        strix::staged_router_logits_eligible(qwen4.hidden, qwen4.experts, strix::staged_router_f32_ggml_type, 0x1000U, false) ||
+        strix::staged_router_logits_lds_bytes(qwen4.hidden, qwen4.experts, false) != flash_pair_lds ||
+        strix::staged_router_rows_steps(flash.hidden, true) != flash.hidden / 128U)
+        throw std::runtime_error("Qwen4-35B-A3B window rows opt-in");
+    // Unsupported widths stay declined under both levers.
+    for (const std::uint64_t h : {std::uint64_t{1920}, std::uint64_t{2047}, std::uint64_t{2049}, std::uint64_t{2176}, std::uint64_t{4096}})
+        for (const std::uint64_t e : {std::uint64_t{256}, std::uint64_t{512}})
+            if (strix::staged_router_logits_eligible(h, e, strix::staged_router_f32_ggml_type, 0x1000U, true) ||
+                strix::staged_router_rows_steps(h, true) != 0U)
+                throw std::runtime_error("staged router opt-in admitted an unsupported width");
+    constexpr std::uint64_t kQwen4PairDigest = 0xd927cc323b78e1c7ULL, kQwen4RowsDigest = 0x4222fc2084ee05d3ULL,
+                            kQwen4BothDigest = 0x7880d737472fd70fULL;
+    const auto pair_digest = geometry_digest<LeverContract<true, false>>(qwen4);
+    const auto rows_digest = geometry_digest<LeverContract<false, true>>(qwen4);
+    const auto both_digest = geometry_digest<LeverContract<true, true>>(qwen4);
+    if (pair_digest != kQwen4PairDigest || rows_digest != kQwen4RowsDigest || both_digest != kQwen4BothDigest) {
+        std::cerr << std::hex << "qwen4 opt-in digests pair 0x" << pair_digest << " rows 0x" << rows_digest << " both 0x"
+                  << both_digest << std::dec << '\n';
+        throw std::runtime_error("Qwen4-35B-A3B opt-in staged router plan changed");
+    }
+    // Decode receipt of the pair-logits admission: the incumbent string without the lever, the admitted geometries with it.
+    if (strix::staged_router_logits_admission(false) != "runtime-F32-H2560-E512-weight16B-otherwise-original-logits" ||
+        strix::staged_router_logits_admission(true) !=
+            "runtime-F32-H2560-E512+H2048-E256-weight16B-otherwise-original-logits")
+        throw std::runtime_error("staged router admission receipt");
     strix::validate_wave_router_selection_contract(512,32,true,false);
     rejects([]{strix::validate_wave_router_selection_contract(512,33,true,false);});
     rejects([]{strix::validate_wave_router_selection_contract(512,10,false,false);});

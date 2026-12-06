@@ -3,6 +3,7 @@
 #include "strix/model_runtime_binding.hpp"
 #include "strix/pair/handshake.hpp"
 #include "strix/pair/prefill_frame_plan.hpp"
+#include "strix/levers.hpp"
 #include "../src/xport/pair_device_link.hpp"
 #include <cstdlib>
 
@@ -36,10 +37,10 @@ private:
         dist::OpenTransportOptions options;
         options.usb.rank = rank;
         options.spellings = {"usb4auto", "usb4gpu", "usb4-auto", false, false, false};
-        const char* value = transport ? transport : std::getenv("STRIX_QWEN_PF_PIPE_TRANSPORT");
+        const char* value = transport ? transport : ::strix::levers::raw("STRIX_QWEN_PF_PIPE_TRANSPORT");
         std::string spec = value ? value : "usb4gpu";
         if (spec == "tcp") {
-            const char* peer = std::getenv("STRIX_QWEN_PF_PIPE_PEER");
+            const char* peer = ::strix::levers::raw("STRIX_QWEN_PF_PIPE_PEER");
             if (rank == 1U && !peer) throw std::invalid_argument("pair prefill TCP rank 1 requires --peer HOST (port 29872)");
             spec = rank == 0U ? "tcp-listen:29872" : "tcp-connect:" + std::string(peer) + ":29872";
             options.spellings.tcp = true;

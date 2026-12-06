@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 # SPDX-License-Identifier: GPL-2.0-only
-# Adapted from strix-halo-usb4-driver tools/lab/setup-usb4stream-lab at 4668b95451cd.
+# Adapted from tools/lab/setup-usb4stream-lab of the pinned USB4 driver series (DRIVER_GIT / DRIVER_COMMIT in ds41-pair, 4668b95451cd).
 """Prepare two USB4STREAM channels per USB4 port and publish the layout.
 
 Run as root by usb4stream-lab.service. Configures the same configfs groups as

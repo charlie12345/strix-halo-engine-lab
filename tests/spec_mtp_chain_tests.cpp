@@ -2,6 +2,8 @@
 // catch-up bookkeeping (position / successor token / hidden row pairing of every mtp_forward call, chunking, carry hidden of
 // chain steps, accept() after a partial verify) without any GPU, and that the device-fed chain (engine feed hooks) issues the
 // same calls and proposes the same ids as the host-fed chain with at most one synchronizing read per draft.
+#include "strix/spec/mtp/mtp_chain.hpp"
+#include "strix/spec/draft/draft_reference.hpp"
 #include "strix/spec/mtp/mtp_window_schedule.hpp"
 #include "strix/spec/verify/greedy_prefix.hpp"
 #include "strix/spec/mtp/mtp_chain.hpp"

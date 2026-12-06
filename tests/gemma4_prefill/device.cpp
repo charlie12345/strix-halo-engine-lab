@@ -114,6 +114,44 @@ void tile_tests() {
     }
     std::puts("prefill shared/prepared/reference tile equality PASS");
 }
+void packed_ple_tests() {
+    if (!pf::tiled_enabled()) return;
+    const ModelConfig config;
+    for (const auto format : {WeightFormat::q4_k, WeightFormat::q6_k}) {
+        for (const auto& [width, outputs, rows] : {std::tuple{config.hidden, config.layers * config.ple_dim, 17U},
+                                                   std::tuple{config.hidden, config.ple_dim, 129U},
+                                                   std::tuple{config.ple_dim, config.hidden, 128U}}) {
+            const auto packed = fixture::packed(format, outputs, width, width + 91U);
+            gpu::Buffer weights(packed.size()), input(std::size_t(rows) * width * sizeof(float));
+            gpu::Buffer output(std::size_t(rows) * outputs * sizeof(float));
+            gpu::Buffer scratch(std::size_t(rows) * width * sizeof(std::uint16_t));
+            gpu::Buffer failure(sizeof(unsigned)), maximum(sizeof(unsigned));
+            weights.upload(packed.data(), packed.size());
+            std::vector<float> x(std::size_t(rows) * width);
+            std::mt19937 rng(width + rows);
+            for (auto& value : x) value = float(int(rng() % 4095U) - 2047) * 0.0009765625F;
+            input.upload(x.data(), input.size());
+            const LinearView w{weights.as<std::uint8_t>(), outputs, width, packed_row_bytes(format, width), format};
+            const pf::PreparedLinear prepared(w);
+            const auto project = [&](bool use_packed) {
+                failure.zero(); maximum.zero();
+                pf::linear(w, input.as<float>(), rows, output.as<float>(), scratch.data(), failure.as<unsigned>(),
+                           maximum.as<unsigned>(), nullptr, true, use_packed ? nullptr : &prepared, nullptr, false,
+                           pf::LinearPrecision::fp16, use_packed);
+                gpu::synchronize();
+                unsigned flag = 0U;
+                failure.download(&flag, sizeof(flag)); CHECK(flag == 0U);
+                std::vector<float> result(std::size_t(rows) * outputs);
+                output.download(result.data(), output.size());
+                return result;
+            };
+            const auto reference = project(false);
+            const auto observed = project(true);
+            bytes(observed, reference);
+        }
+    }
+    std::puts("prefill PLE packed/prepared tile equality PASS");
+}
 ForwardResult decode(gpu::DeviceTarget& target, gpu::DeviceStream& stream, std::span<const unsigned> tokens) {
     auto tx = stream.begin();
     std::vector<RowPlan> rows;
@@ -479,5 +517,5 @@ void v2_case(WeightFormat format, unsigned width, unsigned rows, unsigned output
     bytes(actual, pf::emulate_linear_v2(host_weights, x, rows, precision == pf::LinearPrecision::hilo_k128));
 }
 } // namespace
-int main() try { conversion_tests(); layout_tests(); tile_tests(); v2_tests(); v2_pair_tests(); pinned_absent_taps_tests(); split_tests(); pinned_views_tests(); batch_tests(); alias_tests(); c4_tests(); context_callback_tests(); overflow_test(); return 0; }
+int main() try { conversion_tests(); layout_tests(); tile_tests(); packed_ple_tests(); v2_tests(); v2_pair_tests(); pinned_absent_taps_tests(); split_tests(); pinned_views_tests(); batch_tests(); alias_tests(); c4_tests(); context_callback_tests(); overflow_test(); return 0; }
 catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

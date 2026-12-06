@@ -69,7 +69,7 @@ private:
 class DeviceBackend final : public Backend {
 public:
     DeviceBackend(const ModelManifest& model, RopeTables tables, bool inspect, NativeInputContinuation continuation,
-                  DecodeAttentionBands bands, prefill::LowBit low_bit)
+                  DecodeAttentionBands bands, prefill::LowBit low_bit, bool packed_ple)
         : bands_(bands ? std::make_shared<const DecodeAttentionBands>(std::move(bands)) : nullptr),
           config_(model.config), host_embedding_(bind_host_weights(model).embedding), host_head_(bind_host_weights(model).head), metadata_(strix::serve::Json::object()) {
         metadata_.set("backend","gfx1151-device"); metadata_.set("identity",model.identity);
@@ -128,6 +128,8 @@ public:
         const bool a8_route = many_row && route == "a8";
         const bool wmma_route = many_row && !exl3_wmma && (route == "v1" || route == "v2");
         const bool v2 = wmma_route && route == "v2";
+        if (packed_ple && (!wmma_route || v2 || pair_enabled()))
+            throw std::invalid_argument("Gemma4 packed PLE requires single-device v1 WMMA prefill");
         // WMMA prefill routes only: STRIX_G4_PREFILL_ATTN=canonical|wmma|flash picks the prompt attention (the fast
         // profile exports flash: g4-flash-attn-v1, the shared dense flash core). Exact, a8 and EXL3 routes keep canonical attention
         // whatever the switch says, so the default and quality profiles stay byte-identical.
@@ -141,8 +143,10 @@ public:
         if (wmma_route) metadata_.set("prefill_attention",prefill::attention_name(attention));
         metadata_.set("prefill_route",exl3_wmma ? exl3::prefill_identity : v2 ? prefill::v2_identity : wmma_route ? prefill::identity
                                        : a8_route ? "a8-many-row" : many_row ? "many-row" : "rows8");
-        metadata_.set("prefill_identity",exl3_wmma ? exl3::prefill_identity : v2 ? prefill::v2_identity : wmma_route ? prefill::identity
+        metadata_.set("prefill_identity",packed_ple ? profile::packed_ple_identity :
+                                          exl3_wmma ? exl3::prefill_identity : v2 ? prefill::v2_identity : wmma_route ? prefill::identity
                                           : a8_route ? "prefill-a8" : "prefill-exact");
+        if (packed_ple && inspect) metadata_.set("prefill_packed_ple_admission","pending-device");
         if (a8_route) std::cerr << "gemma4 prefill route a8-many-row (g4-a8-v1 linears, 512-row chunks)\n";
         // Exact and a8 linears match their decode identity; WMMA routes never do.
         const auto linears = exl3_wmma || wmma_route ? prefill::Linears::wmma : a8_route ? prefill::Linears::a8 : prefill::Linears::exact;
@@ -167,8 +171,12 @@ public:
                 throw std::logic_error("a8 prefill requires g4-a8-v1 decode");
             if (many_row) {
                 prefill_ = std::make_unique<prefill::DevicePrefill>(target_->borrow_device_weights(),tables,
-                    prefill::Residency::device,false,attention,linears,low_bit);
+                    prefill::Residency::device,false,attention,linears,low_bit,packed_ple);
                 if (low_bit_requested) metadata_.set("prefill_low_bit_matrices",std::uint64_t(prefill_->stats().low_bit_matrices));
+                if (packed_ple) {
+                    metadata_.set("prefill_packed_ple_matrices",std::uint64_t(prefill_->stats().packed_ple_matrices));
+                    metadata_.set("prefill_prepared_bytes",std::uint64_t(prefill_->stats().prepared_bytes));
+                }
                 // The decode tail evaluates the prompt's last rows (prefill_rows never asks for a head): a pass's rows
                 // stop at the last K/V-owning or tapped layer (LAST_KV, off: STRIX_G4_PREFILL_LAST_KV=0).
                 prefill_->keep_last_row(false);
@@ -452,8 +460,8 @@ private:
 };
 }
 std::unique_ptr<Backend> make_device_backend(const ModelManifest& model, RopeTables tables, bool inspect, NativeInputContinuation continuation,
-    DecodeAttentionBands bands, prefill::LowBit low_bit) {
-    return std::make_unique<DeviceBackend>(model,tables,inspect,continuation,std::move(bands),low_bit);
+    DecodeAttentionBands bands, prefill::LowBit low_bit, bool packed_ple) {
+    return std::make_unique<DeviceBackend>(model,tables,inspect,continuation,std::move(bands),low_bit,packed_ple);
 }
 DraftFactory device_drafts(const dflash::Weights& weights, dflash::RopeView rope, LinearView embedding,
     Backend* backend, bool prepare, LinearView head) {

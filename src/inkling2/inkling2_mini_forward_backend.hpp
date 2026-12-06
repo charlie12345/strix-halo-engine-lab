@@ -199,6 +199,8 @@ public:
 #if defined(__HIPCC__)
         // ReadoutTail's block counter starts at zero; every launch returns it to zero.
         check(hipMemset(tail_readout_counter_.data(), 0, sizeof(unsigned)));
+        // The split residual schedule's counter starts at zero; every launch returns it to zero.
+        check(hipMemset(residual_split_counter_.data(), 0, sizeof(unsigned)));
 #endif
         try {
             for (unsigned layer = 0; layer < kPhysicalLayers; ++layer) {
@@ -1093,6 +1095,14 @@ public:
 
     void residual_read(std::span<const MiniConstRows> blocks, MiniConstRows current, std::string_view site,
                        std::span<const MiniMutableRows> output) {
+#if defined(__HIPCC__)
+        if (residual_split_switch_ && chunk_kind_ != serve::ResidentAppendKind::prefill) {
+            check(core::residual_mix::launch_residual_read_split(blocks, current, weights_.f32(site), output,
+                                                                 kHiddenWidth, kMaxContext, 1e-6F, residual_split(),
+                                                                 stream_));
+            return;
+        }
+#endif
         check(launch_mini_residual_read(weights_, blocks, current, site, output, stream_));
     }
 
@@ -1260,10 +1270,11 @@ private:
                                 std::span<const MiniMutableRows> raw, std::span<const MiniMutableRows> normalized,
                                 std::span<const std::uint16_t* const> gains) {
         // A prefill chunk binds all its rows (one transition block per row); decode keeps its one row.
+        const bool prefill = chunk_kind_ == serve::ResidentAppendKind::prefill;
         const auto rows = static_cast<unsigned>(current.size() / kHiddenWidth);
         const auto result = core::residual_mix::try_launch_residual_read_norm(
             blocks, current, weights_.f32(site), raw, normalized, gains, kHiddenWidth, 1e-6F, kMiniHipRmsEpsilon,
-            stream_, rows);
+            stream_, rows, prefill ? core::residual_mix::SplitScratch{} : residual_split());
         if (!result) return false;
         check(*result);
         return true;
@@ -2034,6 +2045,15 @@ private:
     core::controller_block::Streams controller_batch_{};
     mini_gpu::Buffer<float> controller_site_scratch_{core::controller_block::kMaxStreams * kControllerSiteStride};
     mini_gpu::Buffer<unsigned> controller_site_counters_{core::controller_block::kMaxStreams};
+    // TURBO plain preset (residual-split): one-row decode readouts and read+norm transitions on the split schedule
+    // (core::residual_mix::launch_transition_split, the same bits on kSplitGroups workgroups). Off: the one-block launch.
+    bool residual_split_switch_ = envcfg::flag("STRIX_HIP_RESIDUAL_SPLIT", false);
+    mini_gpu::Buffer<unsigned> residual_split_counter_{1U};
+    mini_gpu::Buffer<float> residual_split_partials_{core::residual_mix::kSplitPartials};
+    core::residual_mix::SplitScratch residual_split() {
+        if (!residual_split_switch_) return {};
+        return {residual_split_counter_.data(), residual_split_partials_.data()};
+    }
 #endif
     MiniResidentRoute route_{};
     serve::ResidentExpertRoute expert_route_{weights_.has_alternate_experts()};

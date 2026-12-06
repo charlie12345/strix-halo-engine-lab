@@ -257,6 +257,9 @@ void test_decode_overlap(std::uint32_t live, std::uint32_t max_draft) {
         scheduling.round_arms.enabled = false;
         scheduling.trace_steps = supported && strix::env_flag_default_off("STRIX_SERVE_STEP_TRACE");
         CohortDecoder dec(*backend, scheduling);
+        // Timed decisions (the draft premium gate) read the decoder clock; a fixed step per read makes both runs
+        // take the same decisions, so the step, verify and rollback counts compare the overlap path alone.
+        dec.set_fake_clock(1e-3);
         for (std::uint32_t i = 0; i < live; ++i)
             dec.submit(request(i + 1U, prompt_of(16U, i), 24U + i % 3U));
         dec.run();

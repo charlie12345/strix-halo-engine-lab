@@ -1,5 +1,6 @@
 #include "strix/ple_lookup.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -70,9 +71,84 @@ template<class Exception, class Action> bool rejects(Action action) {
     try { action(); } catch (const Exception&) { return true; }
     return false;
 }
+void qualify_batched_iq4_lookup() {
+    // Small disjoint head vocabularies force distinct n-grams to collide.
+    strix::PleHashContract contract;
+    contract.ngram_size = 3;
+    contract.heads_per_ngram = 2;
+    contract.head_count = 4;
+    contract.head_dim = 160;
+    contract.eos_token_id = 99;
+    contract.row_bytes = 320;
+    contract.multipliers = {0xffffffffffffffc5ULL, 37, 71};
+    contract.head_offsets = {0, 3, 8, 15};
+    contract.head_vocab_sizes = {3, 5, 7, 11};
+    contract.minimum_table_rows = 26;
+
+    std::array<std::uint32_t, 257> tokens{};
+    std::uint32_t seed = 0x5da83b19U;
+    for (std::size_t row = 0; row < tokens.size(); ++row) {
+        seed = seed * 1664525U + 1013904223U;
+        tokens[row] = row % 31U == 0 ? contract.eos_token_id : seed;
+    }
+    const std::array<std::uint32_t, 2> initial{11, contract.eos_token_id};
+    std::vector<strix::PleHashResult> batch(tokens.size());
+    strix::hash_ple_tokens(contract, tokens, initial, batch);
+    auto history = initial;
+    std::vector<std::uint64_t> rows;
+    for (std::size_t row = 0; row < tokens.size(); ++row) {
+        const auto serial = strix::hash_ple_token(contract, tokens[row], history);
+        expect(batch[row].row_ids == serial.row_ids && batch[row].row_count == serial.row_count &&
+               batch[row].next_context == serial.next_context && batch[row].context_count == serial.context_count,
+               "batched hash preserves serial head order and EOS-padded history across worker boundaries");
+        rows.insert(rows.end(), batch[row].row_ids.begin(), batch[row].row_ids.begin() + contract.head_count);
+        std::copy_n(serial.next_context.begin(), history.size(), history.begin());
+    }
+
+    // Fetch distinct rows in table order, then restore the original positions.
+    auto unique_rows = rows;
+    std::sort(unique_rows.begin(), unique_rows.end());
+    unique_rows.erase(std::unique(unique_rows.begin(), unique_rows.end()), unique_rows.end());
+    expect(unique_rows.size() == contract.minimum_table_rows && unique_rows.size() < rows.size(),
+           "deterministic prompt hits every table row and forces collisions");
+
+    constexpr std::size_t stored_row_bytes = 5 * 18;
+    constexpr std::array<std::uint16_t, 5> scales{0x3c01, 0xbc01, 0x0001, 0x7bff, 0x3555};
+    std::vector<std::byte> table(contract.minimum_table_rows * stored_row_bytes);
+    for (unsigned row = 0; row < contract.minimum_table_rows; ++row)
+        for (std::size_t block = 0; block < scales.size(); ++block)
+            write_block(table.data() + row * stored_row_bytes + block * 18U, scales[block], row);
+    auto tensor = manifest(contract.head_dim, contract.minimum_table_rows, table.size());
+    auto runtime = mapping(table);
+    strix::FileMappedPleLookupBackend backend;
+    const auto gather = [&](std::span<const std::uint64_t> order) {
+        std::vector<std::byte> out(order.size() * contract.row_bytes);
+        const auto handle = backend.start({order, contract.row_bytes, &tensor, &runtime});
+        backend.finish(handle, out);
+        return out;
+    };
+    const auto incumbent = gather(rows);
+    const auto packed = gather(unique_rows);
+    bool equal = true;
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const auto found = std::lower_bound(unique_rows.begin(), unique_rows.end(), rows[i]);
+        const auto slot = static_cast<std::size_t>(found - unique_rows.begin());
+        equal = equal && std::memcmp(incumbent.data() + i * contract.row_bytes,
+                                     packed.data() + slot * contract.row_bytes, contract.row_bytes) == 0;
+    }
+    expect(equal, "unique IQ4_NL gather and ordered scatter preserve every BF16 byte");
+
+    const std::array<std::uint64_t, 1> outside{contract.minimum_table_rows};
+    expect(rejects<std::out_of_range>([&] { (void)gather(outside); }), "batched lookup rejects an out-of-range hash");
+    --runtime.bytes;
+    expect(rejects<std::invalid_argument>([&] { (void)gather(unique_rows); }), "batched lookup rejects a short table");
+    ++runtime.bytes;
+    expect(gather(unique_rows) == packed, "rejected lookup leaves the backend available for fallback");
+}
 }
 
 int main() {
+    qualify_batched_iq4_lookup();
     {
         // Distinct rows and blocks ensure storage addressing uses 24-byte blocks,
         // while the destination continues to use the BF16 activation stride.

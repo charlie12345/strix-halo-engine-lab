@@ -3,6 +3,12 @@
 #include <atomic>
 #include <cstddef>
 
+#if defined(__CUDACC__)
+#define STRIX_VISIT_BARRIER_HD __host__ __device__
+#else
+#define STRIX_VISIT_BARRIER_HD
+#endif
+
 namespace strix::cuda::core::visit_barrier {
 
 // Grid barrier of a persistent visit kernel (exec::plan_persistent_visits: one kernel per layer visit, its cut groups
@@ -88,12 +94,12 @@ inline constexpr unsigned kClearingWordsPerBarrier = 2U;  // 64-bit words
     return value;
 }
 // The tagged count a word holds after `count` blocks of launch `epoch` counted themselves on it.
-[[nodiscard]] constexpr unsigned long long tagged(unsigned epoch, unsigned count) noexcept {
+[[nodiscard]] STRIX_VISIT_BARRIER_HD constexpr unsigned long long tagged(unsigned epoch, unsigned count) noexcept {
     return (static_cast<unsigned long long>(epoch) << 32U) | count;
 }
 // One counting step (the device's compare-and-swap computes exactly this from the word it read): continue this
 // epoch's count, or restart it at one over anything else.
-[[nodiscard]] constexpr unsigned long long counted(unsigned long long word, unsigned epoch) noexcept {
+[[nodiscard]] STRIX_VISIT_BARRIER_HD constexpr unsigned long long counted(unsigned long long word, unsigned epoch) noexcept {
     return static_cast<unsigned>(word >> 32U) == epoch ? word + 1U : tagged(epoch, 1U);
 }
 

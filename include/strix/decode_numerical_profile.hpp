@@ -164,7 +164,7 @@ inline constexpr std::uint32_t kFastPrefillCapGdn = 256U, kFastPrefillCapQsa = 5
     kFastPrefillCapF16 = kFastPrefillCapGdn | kFastPrefillCapQsa | kFastPrefillCapShared | kFastPrefillCapHc;
 // The optional Q8 operand form qualifies the admitted WMMA families under a distinct numerical identity.
 inline constexpr std::uint32_t kFastPrefillCapQ8Bf16 = 4096U;
-inline constexpr std::uint32_t kFastPrefillCapHcDownI8 = 8192U;
+inline constexpr std::uint32_t kFastPrefillCapHcDownI8 = 1U << 15U;
 inline constexpr std::uint32_t kFastPrefillCapWmma = kFastPrefillCapF16 | kFastPrefillCapQ8Bf16 | kFastPrefillCapHcDownI8;
 // Components the capability prompt route may carry on a non-fast profile.
 inline constexpr std::uint32_t kFastPrefillCapabilityRoute = kFastPrefillMoeKQuant | kFastPrefillCapWmma;

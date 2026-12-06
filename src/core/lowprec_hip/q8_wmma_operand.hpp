@@ -39,10 +39,14 @@ __device__ __forceinline__ Accumulator dot(HalfFragment a, HalfFragment b, Accum
         return STRIX_HIP_WMMA_F16(a, b, acc);
 }
 
-__device__ __forceinline__ Accumulator scale_k32(float scale, Accumulator block, Accumulator total) {
+__device__ __forceinline__ Accumulator scale_dot(float scale, Accumulator block, Accumulator total) {
 #pragma unroll
     for (unsigned e = 0; e < 8U; ++e) total[e] = __builtin_fmaf(scale, block[e], total[e]);
     return total;
+}
+
+__device__ __forceinline__ Accumulator scale_k32(float scale, Accumulator block, Accumulator total) {
+    return scale_dot(scale, block, total);
 }
 
 }  // namespace strix::core::q8_wmma

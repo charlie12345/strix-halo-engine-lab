@@ -5059,7 +5059,11 @@ bool qsa_window_grouped_requested() {
 }
 // Query heads per wave / block of the KV-head-grouped score and output kernels (host policy in
 // attn_core/kv_head_group.hpp: unset = all query heads of a KV head, 0 = the per-head kernels).
-unsigned qsa_head_group(int requested, unsigned per_kv) { return strix::attn_core::kv_head_group(requested, per_kv); }
+unsigned qsa_head_group(int requested, unsigned per_kv) {
+    if (requested == -1 || requested == 0 || strix::attn_core::kv_head_group_admitted(requested))
+        return strix::attn_core::kv_head_group(requested, per_kv);
+    return 12U;
+}
 unsigned qsa_score_slots_per_wave() {
     static const unsigned per_wave = [] {
         const char* v = std::getenv("STRIX_QSA_SCORE_SLOTS");
@@ -6787,12 +6791,12 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
     const auto attend = [&]<bool Int8>() {
         const auto* kv = reinterpret_cast<const std::uint16_t*>(a.kv_state.address);
         // Prefill groups: KV-head-grouped score / output kernels. STRIX_QSA_PREFILL_GROUP=0 keeps the
-        // window kernels; =2|3|4|6|8|12 query heads per score wave (default: all query heads of a KV head,
-        // qsa_head_group) with STRIX_QSA_PREFILL_SLOTS=4|8|16 slots per wave (default 16);
-        // STRIX_QSA_PREFILL_OUT_GROUP=2|3|4|6|8|12 heads per output block (same default). Measured at T = 256
+        // window kernels; =2|3|4|6|8|12 query heads per score wave (default 12); -1 selects the largest
+        // admitted divisor. STRIX_QSA_PREFILL_SLOTS=4|8|16 defaults to 16. STRIX_QSA_PREFILL_OUT_GROUP has
+        // the same group values for the output block. Measured at T = 256
         // (1032-token prompt).
-        static const int head_group_requested = strix::envcfg::integer("STRIX_QSA_PREFILL_GROUP", -1);
-        static const int out_group_requested = strix::envcfg::integer("STRIX_QSA_PREFILL_OUT_GROUP", -1);
+        static const int head_group_requested = strix::envcfg::integer("STRIX_QSA_PREFILL_GROUP", 12);
+        static const int out_group_requested = strix::envcfg::integer("STRIX_QSA_PREFILL_OUT_GROUP", 12);
         static const unsigned group_slots = [] {
             const char* v = std::getenv("STRIX_QSA_PREFILL_SLOTS");
             const int n = v ? std::atoi(v) : 16;

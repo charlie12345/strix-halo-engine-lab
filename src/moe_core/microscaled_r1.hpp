@@ -82,6 +82,7 @@ struct Args {
     float gate_cap, up_cap;
     expert_activation::Form activation_form = expert_activation::Form::softcapped_swiglu;
     bool stream_weights = false;
+    bool ordered_gate_sum = false;
 };
 
 struct StepArgs {
@@ -1150,7 +1151,8 @@ __device__ __forceinline__ void dot_rows_with(const packed::PackedMatrix& matrix
                                               unsigned live, const Input* input, unsigned width, unsigned lane,
                                               float (&out)[Outputs], [[maybe_unused]] const float* staged,
                                               [[maybe_unused]] TailInput tail_input = nullptr,
-                                              [[maybe_unused]] bool stream_weights = false) {
+                                              [[maybe_unused]] bool stream_weights = false,
+                                              [[maybe_unused]] bool ordered_gate_sum = false) {
 #if defined(STRIX_MOE_R1_CUDA_PACKED_DOT)
     cuda_body::dot_rows<Format, Columns>(matrix, col, stride, live, input, width, lane, out, stream_weights);
 #else
@@ -1194,7 +1196,15 @@ __device__ __forceinline__ void dot_rows_with(const packed::PackedMatrix& matrix
         });
     }
 #pragma unroll
-    for (unsigned i = 0; i < Outputs; ++i) out[i] = gemv::butterfly_sum(out[i]);
+    for (unsigned i = 0; i < Outputs; ++i) {
+#if defined(__HIPCC__)
+        if (ordered_gate_sum) {
+            out[i] = gemv::butterfly_sum_peer_first(out[i]);
+            continue;
+        }
+#endif
+        out[i] = gemv::butterfly_sum(out[i]);
+    }
 #endif
 }
 
@@ -1205,7 +1215,7 @@ template <packed::MatrixFormat Format, unsigned Columns, bool TailAhead, bool Tr
 __device__ __forceinline__ void dot_rows_with(const packed::PackedMatrix& matrix, unsigned col, unsigned stride,
                                               unsigned live, const Input* input, unsigned width, unsigned lane,
                                               float (&out)[Outputs], const float*, std::nullptr_t = nullptr,
-                                              bool = false) {
+                                              bool = false, bool = false) {
     const Input* const inputs[]{input};
     float sums[1][Outputs];
     dot_table_packed<Format, Columns>(matrix, col, stride, live, inputs, 1U, width, lane, sums);
@@ -1217,9 +1227,9 @@ __device__ __forceinline__ void dot_rows_with(const packed::PackedMatrix& matrix
 template <packed::MatrixFormat Format, unsigned Columns, unsigned Outputs, class Input>
 __device__ __forceinline__ void dot_rows(const packed::PackedMatrix& matrix, unsigned col, unsigned stride,
                                          unsigned live, const Input* input, unsigned width, unsigned lane,
-                                         float (&out)[Outputs], bool stream_weights = false) {
+                                         float (&out)[Outputs], bool stream_weights = false, bool ordered_gate_sum = false) {
     dot_rows_with<Format, Columns, false>(matrix, col, stride, live, input, width, lane, out, nullptr, nullptr,
-                                          stream_weights);
+                                          stream_weights, ordered_gate_sum);
 }
 
 #if defined(__HIPCC__)
@@ -1228,7 +1238,8 @@ __device__ __forceinline__ void dot_rows(const packed::PackedMatrix& matrix, uns
 template <packed::MatrixFormat Format, unsigned Columns, unsigned Inputs, unsigned Outputs, class View>
 __device__ __forceinline__ void dot_inputs_streamed(const packed::PackedMatrix& matrix, unsigned col, unsigned stride,
                                                     unsigned live, const View (&inputs)[Inputs], unsigned count,
-                                                    unsigned width, unsigned lane, float (&out)[Inputs][Outputs]) {
+                                                    unsigned width, unsigned lane, float (&out)[Inputs][Outputs],
+                                                    bool ordered_gate_sum = false) {
     // Table-indexed operands consume the original input rows without LDS staging.
     if constexpr (!kTablePacked<Format>) {
         using Operand = packed::PackedOperand<Format>;
@@ -1247,7 +1258,8 @@ __device__ __forceinline__ void dot_inputs_streamed(const packed::PackedMatrix& 
         for (unsigned n = 0; n < Inputs; ++n) {
             if (n >= count) break;
 #pragma unroll
-            for (unsigned i = 0; i < Outputs; ++i) out[n][i] = gemv::butterfly_sum(out[n][i]);
+            for (unsigned i = 0; i < Outputs; ++i)
+                out[n][i] = ordered_gate_sum ? gemv::butterfly_sum_peer_first(out[n][i]) : gemv::butterfly_sum(out[n][i]);
         }
     }
 }
@@ -1270,7 +1282,8 @@ template <packed::MatrixFormat Format, unsigned Columns, unsigned Inputs, unsign
 #endif
 __device__ __forceinline__ void dot_inputs(const packed::PackedMatrix& matrix, unsigned col, unsigned stride,
                                            unsigned live, const Input* const (&inputs)[Inputs], unsigned count,
-                                           unsigned width, unsigned lane, float (&out)[Inputs][Outputs]) {
+                                           unsigned width, unsigned lane, float (&out)[Inputs][Outputs],
+                                           [[maybe_unused]] bool ordered_gate_sum = false) {
 #if defined(STRIX_MOE_R1_CUDA_PACKED_DOT)
     cuda_body::dot_inputs<Format, Columns>(matrix, col, stride, live, inputs, count, width, lane, out);
 #else
@@ -1280,13 +1293,13 @@ __device__ __forceinline__ void dot_inputs(const packed::PackedMatrix& matrix, u
 #pragma unroll
     for (unsigned n = 0; n < Inputs; ++n) streamed &= n >= count || streams<Operand>(matrix, inputs[n], width);
     if (streamed) {
-        dot_inputs_streamed<Format, Columns>(matrix, col, stride, live, inputs, count, width, lane, out);
+        dot_inputs_streamed<Format, Columns>(matrix, col, stride, live, inputs, count, width, lane, out, ordered_gate_sum);
         return;
     }
 #endif
 #pragma unroll
     for (unsigned n = 0; n < Inputs; ++n) {
-        if (n < count) dot_rows<Format, Columns>(matrix, col, stride, live, inputs[n], width, lane, out[n]);
+        if (n < count) dot_rows<Format, Columns>(matrix, col, stride, live, inputs[n], width, lane, out[n], false, ordered_gate_sum);
     }
 #endif
 }
@@ -1296,7 +1309,7 @@ template <packed::MatrixFormat Format, unsigned Columns, unsigned Inputs, unsign
     requires (kTablePacked<Format>)
 __device__ __forceinline__ void dot_inputs(const packed::PackedMatrix& matrix, unsigned col, unsigned stride,
                                           unsigned live, const Input* const (&inputs)[Inputs], unsigned count,
-                                          unsigned width, unsigned lane, float (&out)[Inputs][Outputs]) {
+                                          unsigned width, unsigned lane, float (&out)[Inputs][Outputs], bool = false) {
     dot_table_packed<Format, Columns>(matrix, col, stride, live, inputs, count, width, lane, out);
 }
 #endif
@@ -1387,7 +1400,7 @@ __device__ __forceinline__ void gate_up_assignment(Args args, unsigned assignmen
 #if defined(__HIPCC__)
     dot_rows_with<Format, GateColumns, TailAhead, Trim>(args.matrices[expert].gate_up, col, args.intermediate, live,
                                                         input, args.hidden, lane, pair, staged, nullptr,
-                                                        args.stream_weights);
+                                                        args.stream_weights, args.ordered_gate_sum);
 #else
     dot_rows<Format, GateColumns>(args.matrices[expert].gate_up, col, args.intermediate, live,
                                   input, args.hidden, lane, pair, args.stream_weights);
@@ -1855,16 +1868,16 @@ __device__ __forceinline__ void project_grouped_gate_up(Args args, unsigned expe
 #pragma unroll
                 for (unsigned n = 0; n < kInputs; ++n) views[n] = {codes + n * slots};
                 dot_inputs_streamed<Format, GateColumns>(matrix, col, args.intermediate, live, views, count,
-                                                         args.hidden, lane, pair);
+                                                         args.hidden, lane, pair, args.ordered_gate_sum);
             } else {
                 dot_inputs<Format, GateColumns>(matrix, col, args.intermediate, live, inputs, count, args.hidden, lane,
-                                                pair);
+                                                pair, args.ordered_gate_sum);
             }
         } else
 #endif
         {
             dot_inputs<Format, GateColumns>(args.matrices[expert].gate_up, col, args.intermediate, live, inputs, count,
-                                            args.hidden, lane, pair);
+                                            args.hidden, lane, pair, args.ordered_gate_sum);
         }
 #endif
         if (lane == 0U) {
@@ -2370,6 +2383,11 @@ template <packed::MatrixFormat Format>
 inline constexpr bool kHipReferenceRows =
     Format == packed::MatrixFormat::nvfp4 || Format == packed::MatrixFormat::mxfp8;
 
+inline bool hip_ordered_gate_sum_selected() {
+    static const bool enabled = envcfg::flag("STRIX_HIP_MOE_R1_ORDERED_GATE_SUM", false, EnvFlagMatch::exact);
+    return enabled;
+}
+
 inline bool hip_whole_expert_selected() {
     static const bool enabled = envcfg::flag("STRIX_MOE_R1_WHOLE_EXPERT", false, EnvFlagMatch::exact);
     return enabled;
@@ -2462,7 +2480,7 @@ template <packed::MatrixFormat Format, unsigned TopK>
 inline hipError_t enqueue_gate_up(const Args& args, hipStream_t stream, unsigned rows) {
     const unsigned columns = gate_blocks(args.intermediate, kGateColumns);
     const unsigned staged = staged_input_bytes<Format>(args.hidden);
-    if (rows > 1U) {
+    if (rows > 1U && (!kHipReferenceRows<Format> || args.ordered_gate_sum)) {
         const auto budget = current_rows_cache_bytes(Format, args, TopK, rows);
         const auto order = gate_up_rows_order<Format>(args.intermediate, args.hidden, rows, TopK,
                                                      kGateColumns, budget);
@@ -2834,6 +2852,10 @@ inline cudaError_t launch(const Args& source, cudaStream_t stream, unsigned rows
     // Both downs read the same activation layout. Select the capacity and format policy in this plan for either backend.
     bool union_gate = false;
     args.stream_weights = serve::resident_tail_overlap_enabled();
+#if defined(__HIPCC__)
+    if constexpr (detail::kHipReferenceRows<Format>)
+        args.ordered_gate_sum = detail::hip_ordered_gate_sum_selected();
+#endif
 #if defined(__HIPCC__) || defined(STRIX_MOE_R1_CUDA_PACKED_DOT)
     if constexpr (TopK <= 256U / kMaxLaunchRows) {
 #if defined(__HIPCC__)
@@ -2850,6 +2872,9 @@ inline cudaError_t launch(const Args& source, cudaStream_t stream, unsigned rows
             if constexpr (union_down) return launch_down_union<Format, TopK, Capacity>(args, rows, stream);
             else return success;  // one return per instantiation (MSVC C4702 under /WX)
         };
+#if defined(__HIPCC__)
+        expert_union = expert_union && (!detail::kHipReferenceRows<Format> || args.ordered_gate_sum);
+#endif
         const unsigned capacity = decode_union_capacity(expert_union, rows, wide_rows);
         auto status = success;
         if (capacity == 8U) status = try_union.template operator()<8U>();

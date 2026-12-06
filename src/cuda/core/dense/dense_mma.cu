@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include "strix/device/decode_geometry.hpp"
+#include "strix/env_flags.hpp"
 #include "dense_mma.hpp"
 #include "rows_bf16_narrow.cuh"
 #include "core/dense_bf16_narrow_plan.hpp"
@@ -529,7 +530,8 @@ template <WeightFormat F, int NT, int TERMS, bool FUSED, bool RoundBf16 = false>
 cudaError_t go(const MmaCall& c, const MmaArgs& ma, std::uint32_t tiles, cudaStream_t s) {
     if constexpr (F == WeightFormat::bf16 && !FUSED && NT == 8) {
         constexpr std::uint32_t kPair = 2;
-        const std::uint32_t wave = resident_ctas<F, NT, TERMS, FUSED, RoundBf16>();
+        static const bool pair_tiles = envcfg::flag("STRIX_CUDA_DENSE_MMA_TILE_PAIRS", false, EnvFlagMatch::exact);
+        const std::uint32_t wave = pair_tiles ? resident_ctas<F, NT, TERMS, FUSED, RoundBf16>() : 0U;
         if (wave != 0 && tiles > wave &&
             std::all_of(ma.tile_end, ma.tile_end + kMmaMaxMulti, [](std::uint32_t end) { return end % kPair == 0; })) {
             const device::LaunchGeometry geometry = device::decode_geometry::dense_mma(tiles / kPair);

@@ -120,18 +120,9 @@ levers = "exact"
 [presets.fast]
 levers = "fast"
 
-# TURBO pack (USER 12-06): G5 (qwen4fix4-g5.gguf, qwen_packs::qwen4_g5_pack, 41.47 GB): UD+5 with every routed
-# gate/up at Q5_K. Gate v2 TURBO passes 52/52 (code8-a-o3 free KL 0.0906); FAST fails like UD+5. On the HIP backend the
-# turbo preset loads it beside the given model file (the launcher projects --turbo-profile-model; an explicit weight
-# request or an absent file keeps the given model); the engine refuses the file unless its admission returns
-# model_pack. UD+5 (qwen4-35b-a3b-udplus-q5ple.gguf, qwen4-udplus-q5ple-v1) stays an explicit TURBO-class file.
-# docs/optimizations.json has both entries.
+# G5 is available by explicit model selection or --turbo-profile-model with its pack id.
 [presets.turbo]
 levers = "fast"
-
-[presets.turbo.hip]
-model_file = "qwen4fix4-g5.gguf"
-model_pack = "qwen4-udplus-g5-q5ple-v1"
 
 [multi_device]
 version = 1

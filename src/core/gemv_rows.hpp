@@ -51,7 +51,7 @@ __device__ __forceinline__ void lane_chunks(unsigned width, unsigned lane, const
 // pairing, register allocation; the xor 1 exchange does not always fold into a
 // DPP add). On NaN + NaN the hardware keeps one operand's payload, so that order
 // decides the result bits. Finite and infinite sums are unchanged (IEEE add
-// commutes). EXACT non-finite canonicalisation:
+// commutes). Opt-in non-finite canonicalisation:
 // docs/architecture/06-quantization-and-numerics.md.
 __device__ __forceinline__ float add_peer_first(float peer, float own) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1151__)
@@ -64,18 +64,28 @@ __device__ __forceinline__ float add_peer_first(float peer, float own) {
 }
 #endif
 
-// Lane sum xor 16, 8, 4, 2, 1; every kernel that binds it keeps the same bits,
-// NaN payloads included (add_peer_first).
+// The incumbent lane sum (xor 16, 8, 4, 2, 1).
 __device__ __forceinline__ float butterfly_sum(float value) {
 #if defined(__HIP__) || defined(__HIPCC__)
+    value += hip_wave32_dpp::xor32<16>(value);
+    value += hip_wave32_dpp::xor32<8>(value);
+    value += hip_wave32_dpp::xor32<4>(value);
+    value += hip_wave32_dpp::xor32<2>(value);
+    return value + hip_wave32_dpp::xor32<1>(value);
+#else
+    return cuda::core::butterfly(value);
+#endif
+}
+
+#if defined(__HIP__) || defined(__HIPCC__)
+// Opt-in for the HIP R1 grouped gate-up schedule. This pins NaN payload
+// selection to the same lane operand across its single-row and union bodies.
+__device__ __forceinline__ float butterfly_sum_peer_first(float value) {
     value = add_peer_first(hip_wave32_dpp::xor32<16>(value), value);
     value = add_peer_first(hip_wave32_dpp::xor32<8>(value), value);
     value = add_peer_first(hip_wave32_dpp::xor32<4>(value), value);
     value = add_peer_first(hip_wave32_dpp::xor32<2>(value), value);
     return add_peer_first(hip_wave32_dpp::xor32<1>(value), value);
-#else
-    return cuda::core::butterfly(value);
-#endif
 }
 #endif
 

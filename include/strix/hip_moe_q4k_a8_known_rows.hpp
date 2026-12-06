@@ -209,6 +209,8 @@ void reserve_prefill_pools(unsigned rows, unsigned image_width);
 // kquant_f16_geometry_supported. The adapter owns its scratch (CSR, h, raw slot dots) and runs the rows in chunks of at
 // most kquant_prompt_chunk_rows (each a multiple of 8, >= 16). rows: >= 16, multiple of 8.
 inline constexpr unsigned kquant_prompt_chunk_rows = 2048U;
+enum class KQuantPromptOperand { F16Product, Bf16CodeScale };
+
 struct KQuantPromptRows {
     unsigned rows = 0, hidden = 0, intermediate = 0, experts = 0, top_k = 0;
     unsigned gate_type = 0, up_type = 0, down_type = 0;
@@ -218,6 +220,7 @@ struct KQuantPromptRows {
     StridedRows<const float> route_weights;
     StridedRows<void> output;       // BF16 [hidden]
     unsigned* status_or = nullptr;  // optional: OR of the rows' envelope status words (caller clears it; nonzero = failed)
+    KQuantPromptOperand operand = KQuantPromptOperand::F16Product;
 };
 [[nodiscard]] bool kquant_prompt_supported(const KQuantPromptRows&) noexcept;
 // Supported and reserved for its geometry and row count (what enqueue_kquant_prompt requires).

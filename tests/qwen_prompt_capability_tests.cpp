@@ -228,16 +228,16 @@ int main() try {
             "STRIX_QWEN_PROMPT_MOE_WMMA: FAST/TURBO with the grouped MoE only, never EXACT/quality");
         expect((strix::kFastPrefillMoeKQuant & strix::kFastPrefillKnown) == 0U,
             "the prompt MoE WMMA component has no --prefill-fast-components spelling");
-        // STRIX_QWEN_CAPABILITY_PROMPT_F16: TURBO default, FAST explicit opt-in, never EXACT/quality; 0 wins everywhere.
+        // STRIX_QWEN_CAPABILITY_PROMPT_F16: FAST/TURBO explicit opt-in, never EXACT/quality.
         expect(!qwen_lever::parse_prompt_f16_switch(nullptr).has_value() && !qwen_lever::parse_prompt_f16_switch("").has_value() &&
             qwen_lever::parse_prompt_f16_switch("1") == true && qwen_lever::parse_prompt_f16_switch("0") == false,
-            "STRIX_QWEN_CAPABILITY_PROMPT_F16: explicit on/off and absent tier default");
+            "STRIX_QWEN_CAPABILITY_PROMPT_F16: explicit on/off and absent incumbent");
         refused = false;
         try { (void)qwen_lever::parse_prompt_f16_switch("on"); } catch (const std::invalid_argument&) { refused = true; }
         expect(refused, "STRIX_QWEN_CAPABILITY_PROMPT_F16 refuses other values");
-        expect(qwen_lever::prompt_f16(std::nullopt, Tier::turbo) && !qwen_lever::prompt_f16(std::nullopt, Tier::fast) &&
+        expect(!qwen_lever::prompt_f16(std::nullopt, Tier::turbo) && !qwen_lever::prompt_f16(std::nullopt, Tier::fast) &&
             !qwen_lever::prompt_f16(std::nullopt, Tier::exact) && !qwen_lever::prompt_f16(std::nullopt, Tier::quality) &&
-            qwen_lever::prompt_f16(true, Tier::fast) && !qwen_lever::prompt_f16(true, Tier::exact) &&
+            qwen_lever::prompt_f16(true, Tier::fast) && qwen_lever::prompt_f16(true, Tier::turbo) && !qwen_lever::prompt_f16(true, Tier::exact) &&
             !qwen_lever::prompt_f16(true, Tier::quality) && !qwen_lever::prompt_f16(false, Tier::turbo),
             "prompt FP16 tier rule");
         expect((strix::kFastPrefillCapF16 & (strix::kFastPrefillKnown | strix::kFastPrefillMoeKQuant)) == 0U,
@@ -445,7 +445,8 @@ int main() try {
         const auto file = prompt_manifest(q4);
         const PrefillCapabilities caps{true, true, true};
         for (const std::string_view tier : {"exact", "fast", "turbo"}) {
-            for (const bool wmma : {false, true}) {
+            for (const bool wmma : {false, true})
+            for (const bool moe_code : {false, true}) {
                 Options prompt;
                 prompt.tokens.resize(1024, 1U);
                 prompt.generate_tokens = 1;
@@ -454,6 +455,7 @@ int main() try {
                 prompt.prompt_capability = true;
                 prompt.prompt_grouped_moe_request = true;
                 prompt.prompt_moe_wmma_request = wmma;
+                prompt.prompt_moe_bf16_code_request = moe_code;
                 prompt.product_profile_requested = qwen::profile::parse(tier);
                 prompt.product_profile = resolve_request_product_profile(prompt, prompt.tokens.size());
                 Options score = prompt;
@@ -482,6 +484,18 @@ int main() try {
                     numerical_profile_pair_identity(numerical_profile_pair(scored.options)) ==
                         numerical_profile_pair_identity(numerical_profile_pair(cli.options)),
                     "CLI/server/scorer agree on grouped routing and numerical identity for " + std::string(tier));
+                const auto pair = numerical_profile_pair(cli.options);
+                auto f16_moe = pair;
+                f16_moe.fast_components &= ~kFastPrefillMoeBf16Code;
+                const bool on = wmma && tier != "exact" && moe_code;
+                expect(numerical_profile_pair_admitted(pair) &&
+                    ((pair.fast_components & kFastPrefillMoeBf16Code) != 0U) == on &&
+                    (numerical_profile_pair_identity(pair) != numerical_profile_pair_identity(f16_moe)) == on,
+                    "MoE code requires the grouped envelope and has its own identity");
+                auto master = prompt;
+                master.prefill_exact_fp16 = true;
+                const auto off = resolve_effective_config({master, {}, false}, q4, info, file, "other-content", caps, memory);
+                expect(numerical_profile_pair(off.options) == f16_moe, "master off restores the incumbent MoE operand");
                 score.prompt_grouped_moe_request.reset();
                 const auto incumbent = resolve_effective_config({score, {}, false}, q4, info, file, "other-content", caps, memory);
                 expect(incumbent.admitted &&
@@ -500,8 +514,7 @@ int main() try {
         }
     }
 
-    // 6. The tier switch end to end (CLI, server, scorer): TURBO engages the FP16 families by default, FAST only on the
-    // explicit switch, EXACT never; the route arithmetic receipt follows.
+    // 6. CLI, server and scorer choose the same explicit FAST/TURBO FP16 switch and route identity.
     {
         constexpr std::uint64_t gib = 1ULL << 30U;
         PrefillMemory memory;
@@ -538,7 +551,7 @@ int main() try {
                 const auto served = resolve_effective_config({server, {}, false}, q4, info, file, "other-content", caps, memory);
                 const auto scored = resolve_effective_config({score, {}, false}, q4, info, file, "other-content", caps, memory);
                 const bool bf16_on = tier != "exact" && bf16 && request.value_or(true);
-                const bool on = tier != "exact" && (request.value_or(tier == "turbo") || bf16_on);
+                const bool on = tier != "exact" && (request.value_or(false) || bf16_on);
                 const auto what = std::string(tier) + " request " + (request ? (*request ? "1" : "0") : "unset");
                 expect(cli.admitted && cli.options.automatic_prefill, "capability prompt admitted: " + what + " " + cli.reason);
                 expect((cli.options.capability_prompt_f16 & dense) == (on ? dense : 0U) &&

@@ -7,3 +7,8 @@ __pycache__/
 /.s17/
 /S17-REPORT.md
 *.log
+
+# Private coordination material (never public)
+/wave4/
+/census-test-*/
+/ds41-coord*.md

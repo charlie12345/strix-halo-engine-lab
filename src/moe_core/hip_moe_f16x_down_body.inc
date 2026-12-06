@@ -234,6 +234,15 @@
         const unsigned a=rbase+16U*mi+2U*e+h;
         if(a>=count)continue;
         const float unscale=ldexpf(1.0F,-exp_of(a));
+#ifdef STRIX_F16X_DOWN_COMPACT
+        if constexpr(STRIX_F16X_DOWN_COMPACT) {
+            auto* const dots=reinterpret_cast<std::uint16_t*>(at(view.rawdots,row_of(a)));
+            const auto column=std::uint64_t{slot_of(a)}*hidden+tile*Columns+32U*cg+i;
+            ::strix::moe_route_bf16_store(dots,column,acc[mi][0][e]*unscale);
+            ::strix::moe_route_bf16_store(dots,column+16U,acc[mi][1][e]*unscale);
+            continue;
+        }
+#endif
         float* out=at(view.rawdots,row_of(a))+slot_of(a)*hidden+tile*Columns+32U*cg+i;
         if constexpr((Tune&32768U)!=0U) { // probe: raw-dot stores skipped (data-dependent, never taken in practice)
             if(__float_as_uint(acc[mi][0][e])==0x7fc12345U)out[0]=acc[mi][0][e]*unscale;

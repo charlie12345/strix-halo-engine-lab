@@ -14,9 +14,11 @@ namespace cs = strix::attn::cache_shadow;
 namespace sd = strix::attn_core::split_decode::grouped;
 static_assert(kv8_group == cs::group);
 // The global layers' split-K row plan as data (strix/attn/split_decode_plan.hpp); every count below reads it.
-constexpr strix::attn::SplitDecodePlan fd_plan{.dim = 512, .tile = 128, .threads = 256, .group = group, .heads = heads,
+// The head dimension is the descriptor's global_head_dim; the tile and lanes are the split body's policy.
+constexpr strix::attn::SplitDecodePlan fd_plan{.dim = narrow<std::uint32_t>(toml::dims::global_head_dim), .tile = 128,
+                                               .threads = sd::kThreads, .group = group, .heads = heads,
                                                .kv_heads = kv_heads, .max_positions = max_positions};
-static_assert(fd_plan.valid());
+static_assert(sd::admits(fd_plan), "the global head shape is a compiled grouped split-K member");
 constexpr unsigned fd_dim = fd_plan.dim, fd_tile = fd_plan.tile, fd_threads = fd_plan.threads;
 // Per (row, KV head, tile): maxima[group], denominators[group], values[group][fd_dim].
 constexpr unsigned fd_partial = fd_plan.partial_floats();

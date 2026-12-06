@@ -1,6 +1,7 @@
 // Host invariants of the decode-lane plan for the prepared BF16 flash (src/attn_core/prepared_bf16_lanes_plan.hpp):
 // a lane's split count, workspace region and image rows depend only on the lane itself, never on the cohort width.
 #include "attn_core/cohort_decode_tiles.hpp"
+#include "attn_core/hip_decode_wmma_plan.hpp"
 #include "attn_core/prepared_bf16_lanes_plan.hpp"
 #include "strix/attn/kv_page_rows.hpp"
 #include "strix/lowprec/contract.hpp"
@@ -89,6 +90,72 @@ void workspace_regions_are_disjoint_and_complete() {
         check(dense::lanes_per_launch(ws, kHeads, kDim) == expect, "lanes per launch from the decoder workspace");
     }
     check(dense::lanes_per_launch(per - 1U, kHeads, kDim) == 0U, "a short workspace holds no lane");
+}
+
+// Device-descriptor step lanes on the packed WMMA kernel: a C8 depth-7 round (64 rows) is one launch set per visit
+// when the decoder sizes its workspace with step_lane_workspace_floats; the non-WMMA route keeps 16-lane sets.
+void step_lanes_cover_the_round_in_one_launch() {
+    const std::size_t per = dense::lane_workspace_floats(kHeads, kDim);
+    for (unsigned rows = 1; rows <= 600U; rows += rows < 80U ? 1U : 37U) {
+        const auto ws = dense::step_lane_workspace_floats(rows, kHeads, kDim);
+        check(ws >= dense::key_split_workspace_floats(rows, kHeads, kDim), "step workspace holds the incumbent one");
+        const unsigned cap = rows < dense::kStepLaneLaunchRows ? rows : dense::kStepLaneLaunchRows;
+        check(ws / per >= cap, "step workspace holds one region per launch row");
+        for (unsigned splits : {1U, 2U, 8U, 16U}) {
+            const unsigned wmma = dense::step_lanes_per_launch(rows, splits, ws, kHeads, kDim, true);
+            check(wmma == (splits <= 1U ? rows : cap), "WMMA step: one launch up to the launch rows");
+            check(std::size_t{wmma} * (splits > 1U ? per : 0U) <= ws, "every launched lane owns a region");
+            const unsigned flash = dense::step_lanes_per_launch(rows, splits, ws, kHeads, kDim, false);
+            const unsigned incumbent = splits > 1U ? dense::lanes_per_launch(ws, kHeads, kDim)
+                                                   : dense::kMaxPreparedBf16Lanes;
+            check(flash == incumbent, "non-WMMA step keeps the incumbent 16-lane sets");
+        }
+    }
+    // The C8 round: 4 launch sets of 16 rows before, 1 of 64 now; an incumbent-sized workspace still gives 16.
+    const auto c8 = dense::step_lane_workspace_floats(64U, kHeads, kDim);
+    check(dense::step_lanes_per_launch(64U, 8U, c8, kHeads, kDim, true) == 64U, "C8 round: one launch");
+    check(dense::step_lanes_per_launch(64U, 8U, dense::key_split_workspace_floats(64U, kHeads, kDim), kHeads, kDim, true)
+              == 16U, "incumbent workspace: 16-lane launches");
+    check(dense::step_lanes_per_launch(64U, 8U, per - 1U, kHeads, kDim, true) == 0U, "a short workspace holds no lane");
+}
+
+// A wide step launch keeps the incumbent's query tiles: with step_lane_tile_period, every lane of one launch gets the
+// tile rows (HipDecodeWmmaTile::count) and the short-row tail test it had as a lane of its own 16-lane set, for windows
+// of every depth (1..10 rows, straddling set boundaries or not), so the rows keep their bits.
+void wide_step_launch_keeps_the_set_tiles() {
+    using Tile = strix::attn_core::HipDecodeWmmaTile<3U>;
+    check(dense::step_lane_tile_period(16U) == 0U && dense::step_lane_tile_period(64U) == 16U, "tile period");
+    const std::size_t per = dense::lane_workspace_floats(kHeads, kDim);
+    check(dense::step_lanes_per_launch(128U, 8U, 40U * per, kHeads, kDim, true) == 32U, "a partial launch ends on a set");
+    check(dense::step_lanes_per_launch(40U, 8U, 40U * per, kHeads, kDim, true) == 40U, "a whole round is one launch");
+    check(dense::step_row_lanes_per_launch(64U, 8U, 64U * per, kHeads, kDim) == 16U &&
+          dense::step_row_lanes_per_launch(64U, 1U, 64U * per, kHeads, kDim) == 64U &&
+          dense::step_row_lanes_per_launch(64U, 8U, 8U * per, kHeads, kDim) == 8U, "row mode keeps its incumbent plan");
+    check(dense::step_lane_launch_count(49U, 0U, 49U, true) == 48U && dense::step_lane_launch_count(49U, 48U, 49U, true) == 1U,
+          "a lone tail lane keeps its own launch");
+    check(dense::step_lane_launch_count(49U, 0U, 49U, false) == 49U, "same route: the tail lane joins the launch");
+    check(dense::step_lane_launch_count(17U, 0U, 17U, true) == 16U && dense::step_lane_launch_count(16U, 0U, 16U, true) == 16U &&
+          dense::step_lane_launch_count(50U, 0U, 50U, true) == 50U, "only a one-lane tail set splits");
+    std::uint32_t seed = 12345U;
+    for (unsigned trial = 0; trial < 400U; ++trial) {
+        std::vector<bool> continues;  // continues[l]: lane l continues the window of lane l - 1
+        while (continues.size() < 64U) {
+            seed = seed * 1664525U + 1013904223U;
+            const unsigned depth = trial < 10U ? trial + 1U : 1U + (seed >> 8U) % 10U;
+            for (unsigned r = 0; r < depth && continues.size() < 128U; ++r) continues.push_back(r != 0U);
+        }
+        const auto count = static_cast<unsigned>(continues.size());
+        const unsigned period = dense::step_lane_tile_period(count);
+        const auto wide = [&](unsigned l) { return (period == 0U || l % period != 0U) && continues[l]; };
+        for (unsigned set = 0; set < count; set += dense::kMaxPreparedBf16Lanes) {
+            const unsigned size = count - set < dense::kMaxPreparedBf16Lanes ? count - set : dense::kMaxPreparedBf16Lanes;
+            const auto own = [&](unsigned l) { return static_cast<bool>(continues[set + l]); };
+            for (unsigned l = 0; l < size; ++l) {
+                check(Tile::count(set + l, count, wide) == Tile::count(l, size, own), "wide launch keeps the set tile");
+                check((set + l != 0U && wide(set + l)) == (l != 0U && own(l)), "wide launch keeps the short-row tail");
+            }
+        }
+    }
 }
 
 void lane_arguments_address_their_own_rows() {
@@ -283,7 +350,9 @@ void paged_bf16_matches_contiguous_rows() {
 int main() {
     splits_follow_the_lane_position();
     workspace_regions_are_disjoint_and_complete();
+    step_lanes_cover_the_round_in_one_launch();
     lane_arguments_address_their_own_rows();
+    wide_step_launch_keeps_the_set_tiles();
     lanes_write_distinct_caches();
     one_sequence_lanes_share_a_ring_that_holds_them();
     cohort_loads_each_tile_once();

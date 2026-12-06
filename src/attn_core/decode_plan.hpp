@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/attn/fp8_plan.hpp"
+#include "strix/attn/head_shapes.hpp"
 
 #include <cmath>
 #include <cstddef>
@@ -32,6 +33,11 @@ inline constexpr unsigned kSplitKeys = 256;
 inline constexpr unsigned kFlashKeys = 32;
 inline constexpr unsigned kMaxGroup = 8;
 inline constexpr unsigned kMaxHeadDim = 512;
+static_assert([] {
+    for (const auto d : strix::attn::head_shapes::kDecodeDimClasses)
+        if (d == 0U || d > kMaxHeadDim) return false;
+    return true;
+}(), "every compiled decode dimension fits the plan's head-dimension bound");
 
 // The native split ABI uses the same extent for the K/V plane and the score
 // workspace. Its key walk always starts at absolute key zero.
@@ -78,11 +84,8 @@ struct DecodePlan {
         default: return std::nullopt;
     }
 
-    std::uint32_t dim_class = 0;
-    switch (s.head_dim) {
-        case 64: case 96: case 128: case 192: case 256: case 512: dim_class = s.head_dim; break;
-        default: break;
-    }
+    // Register-tiled widths (head_shapes::kDecodeDimClasses, the same predicate as the launch<Dim> dispatch).
+    const std::uint32_t dim_class = strix::attn::head_shapes::decode_dim_class(s.head_dim);
     const auto group = s.heads / s.kv_heads;
     if (s.order == DecodeOrder::online_bf16) {
         if (s.layout == KvLayout::head_major || dim_class == 0 ||

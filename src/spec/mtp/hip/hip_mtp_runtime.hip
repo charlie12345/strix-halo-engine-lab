@@ -143,6 +143,7 @@ struct HipMtpRuntime::Impl {
     bool active=false,broken=false,cache_only_active=false;
     // STRIX_MTP_DEVICE_HANDOFF: the next reconciliation leaves its teacher cache rows queued (owner->defer_completion).
     bool defer_reconcile=false;
+    std::shared_ptr<const std::uint32_t> device_seed;
     // Rows of a submitted, not yet completed prime_hidden_rows_submit (STRIX_PREFILL_PIPE).
     std::size_t primed_rows=0;
     // STRIX_MTP_PRIME_ROWS (default on; "0" restores one row at a time): per-row scratch of the batched prompt priming.
@@ -492,6 +493,7 @@ struct HipMtpRuntime::Impl {
             {
                 const auto c=context(next_source+k);
                 if(k) launch_hip_mtp_embedding_device(c,draft->device_token(k-1U),stream);
+                else if(device_seed) launch_hip_mtp_embedding_device(c,device_seed.get(),stream);
                 else launch_hip_mtp_embedding(c,checkpoint.pending,stream);
                 if(!forms.fusion) launch_hip_mtp_input_fusion(fusion(),stream);
                 else launch_hip_mtp_input_fusion_draft(fusion(),stream);
@@ -833,6 +835,10 @@ void HipMtpRuntime::restore_cache_frontier(const QualifiedMtpDraftPlan& plan,con
     p.next_source=source;p.ticketless_frontier=source;p.checkpoint.first_cache_reusable=false;
 }
 void HipMtpRuntime::begin_cycle(std::uint32_t token,const HipMtpTargetHiddenTicket& ticket) {
+    begin_cycle(token,ticket,{});
+}
+void HipMtpRuntime::begin_cycle(std::uint32_t token,const HipMtpTargetHiddenTicket& ticket,
+    std::shared_ptr<const std::uint32_t> device_seed) {
     auto& p=*impl_;p.validate_ticket(ticket);require(!p.checkpoint.live() && !p.active && ticket.source_position()==p.next_source &&
         ticket.source_position()+1U==ticket.committed_session().next_position &&
         token==ticket.predicted_token(),"MTP cycle requires the actual pending target selection/frontier");
@@ -847,6 +853,7 @@ void HipMtpRuntime::begin_cycle(std::uint32_t token,const HipMtpTargetHiddenTick
     // bounded by its current source position after that row was overwritten.
     // The first proposal input always copies the authoritative cycle ticket.
     p.checkpoint.begin(ticket, p.next_source, token, p.last_target, p.last_teacher_next_input);
+    p.device_seed=std::move(device_seed);
     p.candidates.clear();p.probabilities.clear();p.runner_ups.clear();
 }
 void HipMtpRuntime::enable_draft_chain(HipMtpDraftHeadConfig config,bool exact) {
@@ -1301,7 +1308,9 @@ void HipMtpRuntime::draft_batch_launch(std::span<HipMtpRuntime* const> rows,void
                 !p.cs.device_draft && !p.cs.stop && p.cs.k<p.cs.requested && p.cs.k==k,"MTP draft batch row is not an entered open chain at this step");
             contexts.push_back(p.context(p.next_source+k));
             fusion.push_back(p.fusion());moe.push_back(p.fast_moe());
-            if(k) tokens[r]=p.draft->device_token(k-1U); else values[r]=p.checkpoint.pending;
+            if(k) tokens[r]=p.draft->device_token(k-1U);
+            else if(p.device_seed) tokens[r]=p.device_seed.get();
+            else values[r]=p.checkpoint.pending;
             heads[r]=p.draft.get();hidden[r]=p.cs.hidden;
         }
         const auto& lead=*rows.front()->impl_;

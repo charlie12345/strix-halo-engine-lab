@@ -2,6 +2,7 @@
 #include <memory>
 #include <string>
 #include "strix/spec/mtp/hip_mtp_target_hidden.hpp"
+#include "strix/spec/mtp/hip_mtp_device_accept.hpp"
 #include "strix/mtp_depth_window_controller.hpp"
 #include "strix/spec/mtp/mtp_decode_policy.hpp"
 #include "strix/spec/mtp/hip_mtp_target_window.hpp"
@@ -41,6 +42,7 @@ struct HipMtpVerifiedTargetRows {
     // Shared cohort execution is counted once by the caller, not per member.
     std::uint64_t target_forwards=0;
     std::uint32_t chosen_rows=1; // window owner rows, 1 = serial target steps
+    HipMtpDeviceSeed device_seed;
 };
 // Min-p controller cost samples per owner (rows 1 = serial, per emitted token); cycle_ms_ema is the current
 // estimate (EMA with STRIX_MTP_WINDOW_COST=legacy, else robust, D-042); probes = re-probe choices.

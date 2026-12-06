@@ -1585,11 +1585,14 @@ struct HipKnownPrefixWindow::Impl {
     }
     // The forward already applied any previously kept GDN operands. Publish only
     // this window's retained prefix for the next forward or flush_deferred.
-    void commit_prefix(std::uint32_t n_keep) {
+    void commit_prefix(std::uint32_t n_keep,const GdnWindowControl* planned) {
         if(n_keep>window.logical_rows || (n_keep==0U && !supports_empty_slot_commit()))
             throw std::invalid_argument("known-window prefix commit outside the window");
         if(gdn_deferred) {
-            *gdn_control()=recur::commit_gdn_slot_prefix(*gdn_control(),n_keep);
+            const auto expected=recur::commit_gdn_slot_prefix(*gdn_control(),n_keep);
+            if(planned && (planned->pending_rows!=expected.pending_rows || planned->pending_slot!=expected.pending_slot))
+                throw std::logic_error("MTP device acceptance GDN plan differs from the current retained bank");
+            *gdn_control()=planned?*planned:expected;
             gdn_deferred->pending=n_keep!=0U;
         }
         if(ple_window) ple_window->commit(n_keep,scope.stream);
@@ -2515,6 +2518,7 @@ struct HipKnownPrefixWindow::Impl {
             // STRIX_SERVE_CYCLE_PACK: every owner of the cycle runs on the lead stream (checked at launch), so the
             // records each owner's complete() reads with its own copy and fence are gathered by one kernel and
             // fenced once; the owners then check them in the same order as below.
+            for(auto& m:members) m.capture->enqueue_device_acceptance(m.impl->gdn_window_config.control);
             host_phase_mark("7a cohort launch");
             const bool pack = [&] {
                 if (!session::serve_cycle_pack_choice(members.size()).on) return false;
@@ -2686,7 +2690,12 @@ struct HipKnownPrefixWindow::Impl {
                 hooks.bundle_closed=[this]{return prefill_bundle_closed();};
                 hooks.yield_point=[this](std::size_t){service_boundary();};
             }
-            hooks.complete = [&] { complete(); if(capture) capture->completed_before_publish(); if(before_publish) before_publish(); };
+            hooks.complete = [&] {
+                if(capture) capture->enqueue_device_acceptance(gdn_window_config.control);
+                complete();
+                if(capture) capture->completed_before_publish();
+                if(before_publish) before_publish();
+            };
             hooks.quiesce_or_fail_stop = [&] {
                 failed = true;
                 if (shared_detach && shared_detach->side) (void)hipStreamSynchronize(shared_detach->side);
@@ -3151,7 +3160,9 @@ bool HipKnownPrefixWindow::defers_state() const noexcept {
 bool HipKnownPrefixWindow::supports_empty_slot_commit() const noexcept {
     return impl_->supports_empty_slot_commit();
 }
-void HipKnownPrefixWindow::commit_prefix(std::uint32_t n_keep) { impl_->commit_prefix(n_keep); }
+void HipKnownPrefixWindow::commit_prefix(std::uint32_t n_keep,const GdnWindowControl* planned) {
+    impl_->commit_prefix(n_keep,planned);
+}
 bool HipKnownPrefixWindow::deferred_pending() const noexcept {
     return impl_->gdn_deferred && impl_->gdn_deferred->pending;
 }

@@ -1,5 +1,6 @@
 #pragma once
 #include "qwen_yarn_memory.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/mtp_bundle_defaults.hpp"
 #include "strix/gguf_reader.hpp"
 #include "strix/mtp_draft_profiles.hpp"
@@ -247,6 +248,14 @@ inline MtpBundleArguments profile_mtp_bundle_arguments(const MtpDraftProfile& pr
     put("--mtp-converter-revision",std::string(profile.converter_revision));
     put("--mtp-sidecar-bytes",std::to_string(profile.sidecar_bytes));
     put("--mtp-spec-min-p",min_p);
+    auto depth = profile.target.default_draft_depth;
+    if (depth != 0U) {
+        constexpr auto control = "STRIX_MTP_PROFILE_DRAFT_DEPTH";
+        const char* requested = strix::envcfg::text(control);
+        // Adaptive uses the shared 2/4/8 owner set required by HTTP cohorts.
+        depth = requested && std::string_view(requested) == "adaptive" ? 0U
+            : strix::envcfg::number<std::uint32_t>(control, depth, 1U, 7U);
+    }
     for (const auto& [key,value]:mtp_production_bundle_options) {
         // A target without the batched verify window verifies row by row: no window options.
         if (!profile.target.batched_verify && (key.starts_with("--mtp-target-window") || key.starts_with("--mtp-window")))
@@ -254,7 +263,7 @@ inline MtpBundleArguments profile_mtp_bundle_arguments(const MtpDraftProfile& pr
         if (!profile.target.window_expert_union && key.starts_with("--mtp-window-expert-union")) continue;
         if (!profile.target.context_draft_vocab && in.vocabulary_dir.empty() &&
             (key=="--mtp-draft-context-vocab" || key=="--mtp-draft-q4")) continue;
-        if (const auto depth = profile.target.default_draft_depth) {
+        if (depth != 0U) {
             // depth d verifies d+1 rows: one window of d+1 rows (2, 4 or 8)
             const auto rows = depth + 1U <= 2U ? 2U : depth + 1U <= 4U ? 4U : 8U;
             if (key=="--mtp-candidate-depth") {put(key,std::to_string(depth));continue;}

@@ -45,7 +45,10 @@ shared-execution witness records why (`draft_declines`). Use `STRIX_COHORT_DRAFT
 request batched draft chains. `STRIX_MTP_DRAFT_BATCH=0|1` still decides every route.
 
 On the Qwen4-35B-A3B HIP shared HTTP cohort, `STRIX_SERVE_COHORT_REGIMES=on` forces
-the candidate policy for measurement. It offers batched MTP proposals at 2–8 greedy
+the candidate policy for measurement. For the synthesized Qwen4 bundle, set
+`STRIX_MTP_PROFILE_DRAFT_DEPTH=adaptive` to admit the 2/4/8 verify windows required
+by the shared batched HTTP route. The same setting applies to the CLI bundle.
+The candidate offers batched MTP proposals at 2–8 greedy
 decode lanes, batches one target token per lane at 9–16 lanes, and runs one target
 forward through all lanes at 17–64. In that forward, every operator finishes all its
 tiles before the next operator starts. Current HIP operator limits still apply

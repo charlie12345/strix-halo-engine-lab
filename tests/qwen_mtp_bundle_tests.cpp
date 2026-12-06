@@ -389,6 +389,22 @@ int main(int argc,char** argv) try {
             "the Qwen4 registry bundle drops exactly the draft vocabulary and context head options");
         require(q4_map["--mtp-candidate-depth"]=="1" && q4_map["--mtp-target-window-rows"]=="2" &&
                 q4_map["--mtp-target-window-rows-set"]=="2", "the Qwen4 registry bundle drafts at depth 1 (2-row window)");
+        constexpr auto control = "STRIX_MTP_PROFILE_DRAFT_DEPTH";
+        const auto option = [&](std::string_view key) {
+            const auto plan = profile_mtp_bundle_arguments(*find_mtp_draft_profile("qwen4-base"), inputs);
+            const auto it = std::ranges::find(plan.argv, key);
+            require(it != plan.argv.end() && std::next(it) != plan.argv.end(), "Qwen4 bundle option is present");
+            return *std::next(it);
+        };
+        env(control, "adaptive");
+        require(option("--mtp-candidate-depth") == "7" && option("--mtp-target-window-rows") == "8" &&
+                    option("--mtp-target-window-rows-set") == "2,4,8", "adaptive Qwen4 admits the HTTP cohort owner set");
+        env(control, "3");
+        require(option("--mtp-candidate-depth") == "3" && option("--mtp-target-window-rows-set") == "4",
+                "explicit depth chooses one compatible owner");
+        env(control, "3tail");
+        refuses([&] { (void)option("--mtp-candidate-depth"); });
+        env(control, "");
     }
     write(sidecar,"bad");refuses([&]{parse(base);});
     const auto cache=dir/"cache";int dumps=0;

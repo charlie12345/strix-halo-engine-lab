@@ -393,7 +393,7 @@ struct Runtime::Impl {
         need(!init.admit_layers||!require_file_tier||file_tier_covered(file_count,1,file_ring_mask,both_file_rings),"requested file tier requires admitted file layers and both ring parities");
         exec.decode_stream=decode.s;ck(prepare_cutlass(exec));
         auto ev=[&](){cudaEvent_t e{};ck(cudaEventCreateWithFlags(&e,cudaEventDisableTiming));exec_events.push_back(e);return e;};
-        exec.dispatch=ev();for(unsigned i=0;i<18;++i){exec.ready[i]=ev();exec.retired[i]=ev();}
+        exec.dispatch=ev();for(unsigned i=0;i<event_groups;++i){exec.ready[i]=ev();exec.retired[i]=ev();}
         ck(prepare_kda());ck(prepare_dsa());
         for(unsigned l=0;l<46;++l){auto w=std::make_unique<Layer>();auto p=layer_name(l);w->input=u16(p+"input_layernorm.weight");w->post=u16(p+"post_attention_layernorm.weight");
             if(l<45){auto hc=[&](const char* site){auto n=p+site;return Hc{f32(n+"fn"),f32(n+"base"),f32(n+"scale")};};w->attn=hc("hc_attn_");w->ffn=hc("hc_ffn_");}
@@ -574,10 +574,10 @@ struct Runtime::Impl {
                     else {DsaCall v{};v.rows=n;v.first=first;v.w=w.d;v.state=dstate(l);v.x=normalized.as<float>();v.y=part.as<float>();v.nonfinite=flag.as<unsigned>();v.index=mode;v.legacy_fp32_index=legacy_index;ck(enqueue_dsa(v,workspace.p,ws_bytes,compute.s));pm(int(l),DecodePhase::dsa);}
                     post(X.as<float>()+off*4,part.as<float>(),X2.as<float>(),n);pm(int(l),DecodePhase::hc_post_attn);
                     pre(w.ffn,w.post,X2.as<float>(),normalized.as<float>(),n);pm(int(l),DecodePhase::hc_pre_ffn);
-                    if(l<3){Call v{n,1,4096,12288,normalized.as<float>(),nullptr,nullptr,w.shared_descriptor.as<Expert>(),part.as<float>()};predecoded(v,w);ck(enqueue_cutlass(v,workspace.p,ws_bytes,compute.s,exec));pm(int(l),DecodePhase::dense_ffn);}
+                    if(l<3){Call v{n,1,4096,12288,1,normalized.as<float>(),nullptr,nullptr,w.shared_descriptor.as<Expert>(),part.as<float>()};predecoded(v,w);ck(enqueue_cutlass(v,workspace.p,ws_bytes,compute.s,exec));pm(int(l),DecodePhase::dense_ffn);}
                     else {ck(route_rows(normalized.as<float>(),w.router,w.bias,shared.as<float>(),reinterpret_cast<U32*>(shared.as<float>()+std::size_t(n)*288),ids.as<U32>(),rates.as<float>(),flag.as<unsigned>(),n,compute.s));pm(int(l),DecodePhase::router);
-                        Call v{n,288,4096,2048,normalized.as<float>(),ids.as<U32>(),rates.as<float>(),w.descriptors.as<Expert>(),routed.as<float>()};ck(enqueue_cutlass(v,workspace.p,ws_bytes,compute.s,exec,prof?moe_pool.next(int(l),n):nullptr));pm(int(l),DecodePhase::routed_moe);
-                        Call sh{n,1,4096,2048,normalized.as<float>(),nullptr,nullptr,w.shared_descriptor.as<Expert>(),shared.as<float>()};predecoded(sh,w);ck(enqueue_cutlass(sh,workspace.p,ws_bytes,compute.s,exec));pm(int(l),DecodePhase::shared_expert);
+                        Call v{n,288,4096,2048,moe_top_k,normalized.as<float>(),ids.as<U32>(),rates.as<float>(),w.descriptors.as<Expert>(),routed.as<float>()};ck(enqueue_cutlass(v,workspace.p,ws_bytes,compute.s,exec,prof?moe_pool.next(int(l),n):nullptr));pm(int(l),DecodePhase::routed_moe);
+                        Call sh{n,1,4096,2048,1,normalized.as<float>(),nullptr,nullptr,w.shared_descriptor.as<Expert>(),shared.as<float>()};predecoded(sh,w);ck(enqueue_cutlass(sh,workspace.p,ws_bytes,compute.s,exec));pm(int(l),DecodePhase::shared_expert);
                         add<<<unsigned((std::size_t(n)*4096+255)/256),256,0,compute.s>>>(routed.as<float>(),shared.as<float>(),part.as<float>(),std::size_t(n)*4096,flag.as<unsigned>());pm(int(l),DecodePhase::combine);
                     }
                     post(X2.as<float>(),part.as<float>(),X.as<float>()+off*4,n);pm(int(l),DecodePhase::hc_post_ffn);
@@ -671,7 +671,7 @@ struct Runtime::Impl {
     struct MoeProfilePool {
         std::vector<std::unique_ptr<Profile>> p;std::vector<std::pair<int,unsigned>> at;
         static void each(Profile& x,const std::function<void(cudaEvent_t&)>& f){
-            for(auto* a:{x.begin,x.decoded,x.gate_up,x.down,x.decode_start,x.ready,x.input,x.gu_start,x.gu_gemm,x.swiglu,x.down_input,x.down_start,x.down_gemm})for(unsigned g=0;g<18;++g)f(a[g]);
+            for(auto* a:{x.begin,x.decoded,x.gate_up,x.down,x.decode_start,x.ready,x.input,x.gu_start,x.gu_gemm,x.swiglu,x.down_input,x.down_start,x.down_gemm})for(unsigned g=0;g<event_groups;++g)f(a[g]);
             f(x.merge_begin);f(x.merge_end);}
         void reset(){for(auto& x:p)each(*x,[](cudaEvent_t& e){if(e)cudaEventDestroy(e);e=nullptr;});p.clear();at.clear();}
         ~MoeProfilePool(){reset();}
@@ -681,7 +681,7 @@ struct Runtime::Impl {
         Json collect(unsigned topk,unsigned hidden,unsigned inter){std::vector<MoeCallTimes> calls;
             auto el=[](cudaEvent_t a,cudaEvent_t b,double& acc){float ms=0;if(cudaEventElapsedTime(&ms,a,b)!=cudaSuccess){cudaGetLastError();return false;}acc+=ms;return true;};
             for(std::size_t i=0;i<p.size();++i){const auto& x=*p[i];MoeCallTimes t;t.layer=at[i].first;t.rows=at[i].second;
-                for(unsigned g=0;g<18;++g){if(!el(x.begin[g],x.input[g],t.transform_ms))break;++t.groups;
+                for(unsigned g=0;g<event_groups;++g){if(!el(x.begin[g],x.input[g],t.transform_ms))break;++t.groups;
                     el(x.decode_start[g],x.decoded[g],t.decode_ms);el(x.input[g],x.ready[g],t.decode_wait_ms);el(x.ready[g],x.gu_start[g],t.setup_ms);el(x.gu_start[g],x.gu_gemm[g],t.gate_up_ms);
                     el(x.gu_gemm[g],x.down_input[g],t.epilogue_ms);el(x.down_input[g],x.down_start[g],t.setup_ms);el(x.down_start[g],x.down_gemm[g],t.down_ms);el(x.down_gemm[g],x.down[g],t.epilogue_ms);}
                 el(x.merge_begin,x.merge_end,t.merge_ms);calls.push_back(t);}
@@ -729,7 +729,7 @@ struct Runtime::Impl {
     static void check_device(){
         int count=0;ck(cudaGetDeviceCount(&count));need(count==1,"one visible device required");cudaDeviceProp prop{};ck(cudaGetDeviceProperties(&prop,0));
         need(prop.major==12&&prop.minor==0&&std::string(prop.name).find("PRO")!=std::string::npos,"requires sm_120 PRO");}
-    static std::uint64_t workspace_for(unsigned rows,unsigned cap){return std::max({workspace_bytes_cutlass(rows,288,4096,2048),workspace_bytes_cutlass(rows,1,4096,12288),kda_workspace_bytes(rows,4096,64),dsa_workspace_bytes(rows,cap),mtp_workspace_bytes(mtp_row_tile(rows),cap)});}
+    static std::uint64_t workspace_for(unsigned rows,unsigned cap){return std::max({workspace_bytes_cutlass(rows,288,4096,2048,moe_top_k),workspace_bytes_cutlass(rows,1,4096,12288,1),kda_workspace_bytes(rows,4096,64),dsa_workspace_bytes(rows,cap),mtp_workspace_bytes(mtp_row_tile(rows),cap)});}
     static std::uint64_t prefill_fixed_bytes(unsigned cap,unsigned tile,std::uint64_t ws,std::uint64_t base,std::uint64_t largest,std::uint64_t decode_fixed){
         return activation_bytes(cap,tile)+64*128*128*4+3*64*128*3*4+std::uint64_t(cap)*1664+ws+base+2*largest+(4ULL<<20)+decode_fixed;}
     // Component names: the budget plan's fixed parts and the ledger's Charge labels.
@@ -852,7 +852,7 @@ struct Runtime::Impl {
     static Json tile_components(unsigned cap){auto a=Json::array();
         for(unsigned t:{2048u,4096u,8192u,32768u}){if(t>cap)continue;auto j=Json::object();j.set("row_tile",int(t));
             j.set("activations_residual_bytes",std::uint64_t(cap)*4096*4*5);j.set("activations_tile_bytes",activation_bytes(cap,t)-std::uint64_t(cap)*4096*4*5);
-            j.set("workspace_cutlass_routed_bytes",std::uint64_t(workspace_bytes_cutlass(t,288,4096,2048)));j.set("workspace_cutlass_dense_bytes",std::uint64_t(workspace_bytes_cutlass(t,1,4096,12288)));
+            j.set("workspace_cutlass_routed_bytes",std::uint64_t(workspace_bytes_cutlass(t,288,4096,2048,moe_top_k)));j.set("workspace_cutlass_dense_bytes",std::uint64_t(workspace_bytes_cutlass(t,1,4096,12288,1)));
             j.set("workspace_kda_bytes",std::uint64_t(kda_workspace_bytes(t,4096,64)));j.set("workspace_dsa_bytes",std::uint64_t(dsa_workspace_bytes(t,cap)));j.set("workspace_mtp_bytes",std::uint64_t(mtp_workspace_bytes(mtp_row_tile(t),cap)));j.set("mtp_row_tile",int(mtp_row_tile(t)));
             j.set("workspace_bytes (max of the above)",workspace_for(t,cap));j.set("tile_dependent_total_bytes",tile_cost(cap,t));a.push(j);}
         return a;}
@@ -1296,8 +1296,8 @@ struct Runtime::Impl {
         tier->acquire(l,ids.as<U32>(),8*rows,compute.s);timeline.mark(int(l),DecodePhase::export_wait,compute.s);
         if(ts_tier&&tier.get()==ts_tier&&ts_tier->predict){ts_tier->predict_next(l,x,compute.s,rows);timeline.mark(int(l),DecodePhase::predict,compute.s);}
         auto* d=static_cast<const Expert*>(tier->bind_selected_descriptors(l,compute.s));
-        Call v{rows,288,4096,2048,x,ids.as<U32>(),rates.as<float>(),d,routed.as<float>()};v.compact_groups=dopt.skip_empty_expert_groups;v.row_gemv=dopt.row_moe;v.row_r2=dopt.row_r2;ck(enqueue_cutlass(v,workspace.p,ws_bytes,compute.s,exec));timeline.mark(int(l),DecodePhase::routed_moe,compute.s);
-        Call sh{rows,1,4096,2048,x,nullptr,nullptr,w.shared_descriptor.as<Expert>(),shared.as<float>()};predecoded(sh,w);sh.row_gemv=dopt.row_moe;sh.row_r2=dopt.row_r2;ck(enqueue_cutlass(sh,workspace.p,ws_bytes,compute.s,exec));timeline.mark(int(l),DecodePhase::shared_expert,compute.s);
+        Call v{rows,288,4096,2048,moe_top_k,x,ids.as<U32>(),rates.as<float>(),d,routed.as<float>()};v.compact_groups=dopt.skip_empty_expert_groups;v.row_gemv=dopt.row_moe;v.row_r2=dopt.row_r2;ck(enqueue_cutlass(v,workspace.p,ws_bytes,compute.s,exec));timeline.mark(int(l),DecodePhase::routed_moe,compute.s);
+        Call sh{rows,1,4096,2048,1,x,nullptr,nullptr,w.shared_descriptor.as<Expert>(),shared.as<float>()};predecoded(sh,w);sh.row_gemv=dopt.row_moe;sh.row_r2=dopt.row_r2;ck(enqueue_cutlass(sh,workspace.p,ws_bytes,compute.s,exec));timeline.mark(int(l),DecodePhase::shared_expert,compute.s);
         add<<<16*rows,256,0,compute.s>>>(routed.as<float>(),shared.as<float>(),y,std::size_t(4096)*rows,flag.as<unsigned>());tier->release(l,compute.s);timeline.mark(int(l),DecodePhase::combine,compute.s);
     }
     // Session working KDA state (export/replay target); the prefill writes it through kst/kcv.
@@ -1322,7 +1322,7 @@ struct Runtime::Impl {
             }else{DsaCall v{};v.rows=rows;v.first=P;v.w=w.d;v.state=sdstate(l);v.x=normalized.as<float>();v.y=part.as<float>();v.nonfinite=flag.as<unsigned>();v.index=DsaIndex::fp32;v.row_kernels=dopt.row_dsa;v.row_r2=dopt.row_r2;v.short_skip=dopt.dsa_short_skip;if(timeline.on)v.index_query_profile=index_query_pool.next(false,dsa_short_skip_eligible(v.short_skip,v.rows,v.first));ck(enqueue_dsa(v,workspace.p,ws_bytes,compute.s));timeline.mark(int(l),DecodePhase::dsa,compute.s);}
             post(rx.as<float>(),yrow,rx2.as<float>(),rows);timeline.mark(int(l),DecodePhase::hc_post_attn,compute.s);
             pre(w.ffn,w.post,rx2.as<float>(),normalized.as<float>(),rows);timeline.mark(int(l),DecodePhase::hc_pre_ffn,compute.s);
-            if(l<3){Call v{rows,1,4096,12288,normalized.as<float>(),nullptr,nullptr,w.shared_descriptor.as<Expert>(),part.as<float>()};predecoded(v,w);v.row_gemv=dopt.row_moe;v.row_r2=dopt.row_r2;ck(enqueue_cutlass(v,workspace.p,ws_bytes,compute.s,exec));timeline.mark(int(l),DecodePhase::dense_ffn,compute.s);}
+            if(l<3){Call v{rows,1,4096,12288,1,normalized.as<float>(),nullptr,nullptr,w.shared_descriptor.as<Expert>(),part.as<float>()};predecoded(v,w);v.row_gemv=dopt.row_moe;v.row_r2=dopt.row_r2;ck(enqueue_cutlass(v,workspace.p,ws_bytes,compute.s,exec));timeline.mark(int(l),DecodePhase::dense_ffn,compute.s);}
             else moe(l,w,normalized.as<float>(),part.as<float>(),rows);
             post(rx2.as<float>(),part.as<float>(),rx.as<float>(),rows);timeline.mark(int(l),DecodePhase::hc_post_ffn,compute.s);
         }

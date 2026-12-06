@@ -666,6 +666,9 @@ struct Options {
     bool rtx_state_import = false;
     std::uint64_t rtx_state_import_position = 0; // CPU-validated CLI prefix boundary.
     std::string rtx_state_import_file;  // CLI canonical JSON/bin pair; shares the import registry.
+    // --image-rows FILE: one image of the prompt (embed rows file of strix-qwen4-vision; the prompt holds its image
+    // placeholder run, see strix-qwen4-vision expand). Eager execution; multi-axis rotary rows (strix/vision/mrope.hpp).
+    std::string image_rows;
     // --rtx-state-import-decode-threads N: background workers that decode X-Chunk-Encoding: bp-v1 chunks (the
     // connection thread decodes too; created on the first encoded chunk).
     std::uint32_t rtx_state_import_decode_threads = 4;
@@ -1315,7 +1318,7 @@ inline void validate_resolved_teacher_forced_score(const Options& options, std::
     static constexpr std::string_view skip[]{"--prompt-ids", "--seqs-file", "--json", "--qual-dump", "--session-dump",
         "--state-out", "--logprob-token", "--chat-logits", "--http-api-key-file", "--http-bind", "--http-model-id",
         "--http-max-connections", "--http-max-queue", "--http-sse-keepalive", "--http-sse-progress-interval",
-        "--http-stream-receipts", "--mtp-ngram-draft", "--mtp-copy-wide-rows"};
+        "--http-stream-receipts", "--mtp-ngram-draft", "--mtp-copy-wide-rows", "--image-rows"};
     for (const auto s : skip) if (s == name) return false;
     return true;
 }
@@ -2741,6 +2744,12 @@ inline Options parse_options(
             const auto value = equal != std::string_view::npos ? argument.substr(equal + 1) :
                 (index + 1 < argc ? std::string_view(argv[++index]) : std::string_view{});
             yarn_cli = value;
+            continue;
+        }
+        if (argument == "--image-rows") {
+            if (!options.image_rows.empty() || index + 1 >= argc) throw std::invalid_argument("duplicate or missing --image-rows value");
+            options.image_rows = argv[++index];
+            if (options.image_rows.empty()) throw std::invalid_argument("empty --image-rows");
             continue;
         }
         if (argument == "--rtx-state-import-file") {

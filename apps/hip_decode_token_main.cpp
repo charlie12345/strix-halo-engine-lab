@@ -140,6 +140,7 @@
 #include "ple_reclaim_mapping.hpp"
 
 #include <hip/hip_runtime.h>
+#include "qwen_image_prompt.hpp"
 
 #include <algorithm>
 #include <array>
@@ -3662,6 +3663,15 @@ static int run_decode_entry(
         graph_memory.capture_peak_bytes = options.execution.graph_capture_peak_bytes;
         graph_memory.budget_bytes = options.execution.graph_budget_bytes;
         graph = std::make_unique<strix::HipSerialGraph>(compiled, launcher_catalog, experiment_owner, graph_memory);
+    }
+    // --image-rows: one image of the prompt for the whole run (apps/qwen_image_prompt.hpp).
+    std::unique_ptr<strix::decode_cli::QwenImagePrompt> image_prompt;
+    if (!options.image_rows.empty()) {
+        if (graph_mode) throw std::invalid_argument("--image-rows runs with --execution-mode eager");
+        if (model.qwen_rotary_table) throw std::invalid_argument("--image-rows needs the native rotary (no YaRN)");
+        image_prompt = std::make_unique<strix::decode_cli::QwenImagePrompt>(options.image_rows, options.tokens,
+            static_cast<std::uint32_t>(model.hidden_size), options.context_tokens, model.rope_theta,
+            static_cast<std::uint32_t>(model.rotary_dim()));
     }
 
     const auto identities =

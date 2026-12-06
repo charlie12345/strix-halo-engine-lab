@@ -6,6 +6,7 @@
 //       IMAGE: PNG or JPEG. --f32: the rows before their BF16 rounding, [rows][2048] FP32. --patches: the tower input,
 //       [patches][3 * 2 * 16 * 16] FP32 in merge-block order. --hidden: the tower output after the merger norm,
 //       [patches][1152] FP32. --grid: two uint32 (patch grid height, width).
+//   strix-qwen4-vision expand IN.ids OUT.ids IMAGE.rows   (text ids; the image placeholder becomes one token per row)
 #include "qwen/vision/qwen_vision.hpp"
 
 #include "strix/model_content_hash.hpp"
@@ -119,10 +120,37 @@ int encode(int argc, char** argv) {
     sha.update(std::span<const std::byte>(file));
     const strix::session::EmbedRows rows = vis::span_embed_rows(layout, projected, sha.finalize().bytes);
     strix::session::write_embed_rows_file(argv[4], rows);
+    {   // The merged grid beside the rows (the rows file holds 1D spans): strix-hip-decode-token --image-rows reads it.
+        std::ofstream g(std::string(argv[4]) + ".grid", std::ios::trunc);
+        g << layout.grid_h << ' ' << layout.grid_w << '\n';
+        if (!g) throw std::runtime_error("cannot write the grid file");
+    }
     if (!f32_out.empty()) write_values(f32_out, wide);
     std::printf("rows %u width %u grid %ux%u token %u -> %s (load %.2f s, preprocess %.2f s, encode %.2f s)\n", rows.rows, rows.width,
                 layout.grid_w, layout.grid_h, rows.real_token_id, argv[4], seconds(t0, t1), seconds(t1, t2), seconds(t2, t3));
     std::printf("identity %s\n", producer.c_str());
+    return 0;
+}
+
+// Text token ids (whitespace separated, as --prompt-ids reads them): the one image placeholder becomes the rows of the
+// file (one image token per row); the vision start / end markers stay where the chat template put them.
+int expand(int argc, char** argv) {
+    if (argc != 5) throw std::invalid_argument("expand IN.ids OUT.ids IMAGE.rows");
+    const auto lm = qv::qwen4_35b_a3b_binding();
+    const auto rows = strix::session::read_embed_rows_file(argv[4], lm.hidden);
+    if (rows.real_token_id != lm.image_token) throw std::invalid_argument("the rows file was made for another image token");
+    std::ifstream in(argv[2]);
+    if (!in) throw std::runtime_error(std::string("cannot open ") + argv[2]);
+    std::vector<std::uint32_t> ids;
+    for (unsigned long long v = 0; in >> v;) {
+        if (v > 0xffffffffULL) throw std::invalid_argument("token id out of range");
+        ids.push_back(static_cast<std::uint32_t>(v));
+    }
+    const auto out = qv::expand_image_placeholders(ids, lm.image_token, {rows.rows});
+    std::ofstream o(argv[3], std::ios::trunc);
+    for (const auto id : out.ids) o << id << '\n';
+    if (!o) throw std::runtime_error(std::string("cannot write ") + argv[3]);
+    std::printf("prompt %zu -> %zu tokens, image rows at %zu\n", ids.size(), out.ids.size(), out.span_first[0]);
     return 0;
 }
 
@@ -133,6 +161,7 @@ int main(int argc, char** argv) {
         const std::string mode = argc > 1 ? argv[1] : "";
         if (mode == "describe" && argc == 3) return describe(argv[2]);
         if (mode == "encode") return encode(argc, argv);
+        if (mode == "expand") return expand(argc, argv);
         std::fprintf(stderr, "usage: %s describe MMPROJ.gguf\n       %s encode MMPROJ.gguf IMAGE OUT.rows [--f32 F] [--patches F] [--hidden F] [--grid F]\n",
                      argv[0], argv[0]);
         return 2;

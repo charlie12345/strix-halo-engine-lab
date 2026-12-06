@@ -298,9 +298,14 @@ public:
     // Image prompts (strix/vision/mrope.hpp): while set, the QSA rotary sites read positions [0, positions.size())
     // at these KV-aligned multi-axis positions, gathered from the native table on the device (out[p][j] =
     // native[positions[p][axis[j]]][j]); every later position reads its native row. Text rows are the native rows bit
-    // for bit. Eager only and without MTP rows: refused while graphs are on or an MTP sidecar is loaded. An empty span
-    // clears it (the native table again).
+    // for bit. Eager only: refused while graphs are on. MTP stays bound (its rows keep the native table). An empty span
+    // clears it (the native table again). Both settings apply to every session of the engine (one image request at a
+    // time).
     void set_mrope_rows(std::span<const std::array<std::int64_t, 3>> positions, const std::array<std::uint8_t, 32>& axis);
+    // Image prompts: positions [first_position, first_position + count) of every later run()/step() take these rows
+    // (host BF16 [count][hidden], copied to the device) in place of the token embedding; each must carry `token`. A zero
+    // count clears them. Text rows are unchanged.
+    void set_image_rows(const std::uint16_t* rows, std::uint32_t count, std::uint64_t first_position, std::uint32_t token);
 
     // Decode step (Config::decode): computes rows [position, position + rows) of the session, 1 <= rows <= 8,
     // and their next-token logits. position must equal the session length (run()'s position plus the

@@ -3,6 +3,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/host_phase_timing.hpp"
 #include "strix/spec/mtp/hip_mtp_window_verifier.hpp"
+#include "strix/spec/mtp/mtp_window_schedule.hpp"
 #include "strix/spec/mtp/hip_mtp_head_spec.hpp"
 #include "strix/mtp_payload_geometry.hpp"
 #include "strix/mtp_target_window_policy.hpp"
@@ -166,10 +167,11 @@ struct HipMtpWindowVerifier::Impl {
     std::array<std::shared_ptr<HipMtpDeviceAccept>, 2> continuation_slots;
     DeviceAccept arm_device_accept(Owner& owner,HipMtpTargetWindowCapture& capture,
         std::uint64_t position,std::uint32_t pending,std::span<const std::uint32_t> candidates,std::uint32_t rows,
-        std::uint32_t budget,std::span<const std::uint32_t> eos) {
+        std::uint32_t budget,std::span<const std::uint32_t> eos,const HipMtpResidentDraft* resident=nullptr) {
         const bool overlap=hip_mtp_continuation_enabled();
+        const auto drafts=resident ? rows-1U : candidates.size();
         if((!overlap && !hip_mtp_device_accept_enabled()) || !owner.greedy_replies ||
-            !HipMtpDeviceAccept::fits(candidates.size(),eos.size())) return {};
+            !HipMtpDeviceAccept::fits(drafts,eos.size())) return {};
         DeviceAccept accept;
         if(overlap) {
             const auto occupied=[](const auto& slot) { return slot && (slot.use_count()!=1 || !slot->ready_for_reuse()); };
@@ -183,7 +185,9 @@ struct HipMtpWindowVerifier::Impl {
             accept={owner.device_accept.get(),0U};
         }
         capture.set_device_acceptance([=](const auto* replies,const auto* control,void* stream) {
-            accept.owner->enqueue(replies,control,stream,position,pending,candidates,rows,budget,eos,accept.epoch);
+            if(resident) accept.owner->enqueue_resident(replies,control,stream,position,pending,resident->tokens,
+                rows-1U,rows,budget,eos,accept.epoch);
+            else accept.owner->enqueue(replies,control,stream,position,pending,candidates,rows,budget,eos,accept.epoch);
         });
         return accept;
     }
@@ -1185,10 +1189,26 @@ std::vector<HipMtpWindowOptionStats> HipMtpWindowVerifier::option_stats() const 
 bool HipMtpWindowVerifier::policy_selection_admitted() const noexcept {
     return std::all_of(impl_->owners.begin(),impl_->owners.end(),[](const auto& o){return o.window->policy_selection_admitted();});
 }
+std::uint32_t HipMtpWindowVerifier::resident_rows(const SerialSessionContext& session,std::uint32_t drafts,
+    std::uint32_t budget) const noexcept {
+    const auto& i=*impl_;
+    if(!i.prefix || i.target->token_sampler() || hip_mtp_full_chain_diagnostic() || i.survival) return 0U;
+    const auto capacity=std::min(i.resources.session_state_layout->context_tokens,i.target->model().effective_max_positions());
+    const spec::MtpResidentWindowLimits limits{drafts,budget,session.next_position,capacity,
+        session.arithmetic_lineage.intervals.size()<i.maximum_history_intervals};
+    for(auto at=i.owners.rbegin();at!=i.owners.rend();++at)
+        if(spec::mtp_resident_window_fits(at->rows,limits) && i.width_admitted(at->rows) &&
+            at->window->supports_mtp_resident_inputs() && std::any_of(at->captures.begin(),at->captures.end(),
+                [](const auto& capture){return capture->ready_for_reuse();}))
+            return at->rows;
+    return 0U;
+}
+
 HipMtpVerifiedTargetRows HipMtpWindowVerifier::verify(SerialSessionContext& session,DirectLaunchDispatcher& dispatcher,
     const HipMtpTargetHiddenTicket& initial,std::span<const std::uint32_t> candidates,
     std::uint32_t budget,std::span<const std::uint32_t> eos,std::span<const float> probabilities,
-    std::span<const TokenDraft> drafts,std::span<const float> runner_ups,MtpSelectionTransaction* transaction) {
+    std::span<const TokenDraft> drafts,std::span<const float> runner_ups,MtpSelectionTransaction* transaction,
+    const HipMtpResidentDraft* resident) {
     auto& i=*impl_;
     struct DiscardAttempt {MtpSelectionTransaction* t;~DiscardAttempt(){if(t)t->discard();}} discard_attempt{transaction};
     // Matched-position diagnostics: execute a physical owner, but commit only one
@@ -1227,7 +1247,12 @@ HipMtpVerifiedTargetRows HipMtpWindowVerifier::verify(SerialSessionContext& sess
     const bool history=session.arithmetic_lineage.intervals.size()<i.maximum_history_intervals;
     const bool survival=i.survival && probabilities.size()==candidates.size();
     Impl::Option* option=nullptr;Impl::Owner* owner=nullptr;
-    if(survival) {
+    if(resident) {
+        require(!transaction && candidates.empty() && resident->position==session.next_position,
+            "MTP resident verify requires the fixed greedy frontier");
+        owner=i.owner_of(resident_rows(session,resident->count,budget));
+        require(owner,"MTP resident window lost admission");
+    } else if(survival) {
         option=i.survival_choose(probabilities,runner_ups,candidates.size(),[&](const Impl::Option& o){
             return i.width_admitted(o.owner->rows) && budget>=o.active && room>=o.owner->rows && history && !candidates.empty();});
         owner=option?option->owner:nullptr;
@@ -1286,15 +1311,25 @@ HipMtpVerifiedTargetRows HipMtpWindowVerifier::verify(SerialSessionContext& sess
     i.busy=true;bool attempted_target=false;
     try {
         if(use_window && i.prefix) {
-            i.fence_previous_owner(owner);
-            std::vector<std::uint32_t> inputs;inputs.reserve(rows);inputs.push_back(pending);
-            for(std::uint32_t r=1;r<rows;++r) inputs.push_back(candidates[std::min<std::size_t>(r-1U,candidates.size()-1U)]);
+            // Resident admission excludes PLE. The previous window completed
+            // before commit and its deferred GDN bank is shared by the owners.
+            if(!resident) i.fence_previous_owner(owner);
             auto& previous=i.window_base;previous=session;
             const auto accept=!transaction && !sampler && !diagnostic
-                ? i.arm_device_accept(*owner,*capture,previous.next_position,pending,candidates,active,budget,eos) : Impl::DeviceAccept{};
+                ? i.arm_device_accept(*owner,*capture,previous.next_position,pending,candidates,active,budget,eos,resident) : Impl::DeviceAccept{};
             host_phase_mark("4 verify prologue");
             ++out.target_forwards;
-            auto native=owner->window->execute_mtp_captured(session,inputs,capture,{},active);
+            std::array<std::uint32_t,8> completed_inputs{};
+            auto native=[&] {
+                if(resident) return owner->window->execute_mtp_resident(session,pending,*resident,capture);
+                std::vector<std::uint32_t> inputs;inputs.reserve(rows);inputs.push_back(pending);
+                for(std::uint32_t r=1;r<rows;++r) inputs.push_back(candidates[std::min<std::size_t>(r-1U,candidates.size()-1U)]);
+                return owner->window->execute_mtp_captured(session,inputs,capture,{},active);
+            }();
+            if(resident) {
+                for(std::uint32_t r=1;r<rows;++r) completed_inputs[r-1U]=native.batch.input_token(r);
+                candidates=std::span<const std::uint32_t>(completed_inputs).first(rows-1U);
+            }
             host_phase_mark("7 window launch+wait");
             attempted_target=true;out.attempted_window=true;
             out.verified_candidates=static_cast<std::uint32_t>(std::min<std::size_t>(candidates.size(),active-1U));
@@ -1320,6 +1355,8 @@ HipMtpVerifiedTargetRows HipMtpWindowVerifier::verify(SerialSessionContext& sess
             i.commit_window_prefix(owner,session,previous,rows,n_keep,false,plan?&plan->commit:nullptr);
             host_phase_mark("7b commit prefix+lineage");
             if(n_keep)out.committed_rows=i.target->accept_verified_prefix(provisional,initial,session,n_keep);
+            if(resident) out.target_completion=HipMtpTargetWindowCompletion{
+                *provisional,previous.next_position,std::move(native.completion_event)};
             host_phase_mark("7d accept prefix");
             out.emitted_tokens.assign(selected.begin(),selected.begin()+n_keep);
             out.accepted_candidates=a;out.accepted_window=n_keep==active;

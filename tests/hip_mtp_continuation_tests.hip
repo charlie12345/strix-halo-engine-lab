@@ -66,14 +66,24 @@ int main() {
         }
 
         const std::array<std::uint32_t,3> drafts{4U,5U,6U};
+        void* resident = nullptr;
+        hip_check(hipMalloc(&resident,sizeof(drafts)),"continuation resident draft words");
+        const std::unique_ptr<void,decltype(free_device)> device_drafts(resident,free_device);
+        hip_check(hipMemcpy(resident,drafts.data(),sizeof(drafts),hipMemcpyHostToDevice),"upload continuation draft words");
         constexpr std::uint64_t start = (1ULL<<32U)+17U;
         std::array slots{std::make_shared<strix::HipMtpDeviceAccept>(),std::make_shared<strix::HipMtpDeviceAccept>()};
         const auto enqueue = [&](std::size_t slot, std::uint64_t epoch, std::uint64_t position,
                                  std::array<strix::HipGreedyRowsReply,4> replies, std::uint32_t bank,
                                  std::span<const std::uint32_t> stops = {}) {
             *rows[slot] = {replies,{2U,bank}};
-            slots[slot]->enqueue(rows[slot]->replies.data(),&mapped[slot]->gdn,streams.producer,
-                position,3U,drafts,4U,5U,stops,epoch);
+            if (slot == 1U) {
+                slots[slot]->enqueue_resident(rows[slot]->replies.data(),&mapped[slot]->gdn,streams.producer,
+                    position,3U,static_cast<const std::uint32_t*>(resident),static_cast<std::uint32_t>(drafts.size()),
+                    4U,5U,stops,epoch);
+            } else {
+                slots[slot]->enqueue(rows[slot]->replies.data(),&mapped[slot]->gdn,streams.producer,
+                    position,3U,drafts,4U,5U,stops,epoch);
+            }
         };
         enqueue(0U,UINT64_MAX,start,{{{4U,0U},{9U,0U},{6U,0U},{1U,0U}}},0U);
         enqueue(1U,1U,start+2U,{{{4U,0U},{5U,0U},{6U,0U},{2U,0U}}},1U);

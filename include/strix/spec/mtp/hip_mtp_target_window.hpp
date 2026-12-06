@@ -51,9 +51,27 @@ private:
     using Lease = MtpTargetWindowLease;
     std::shared_ptr<const Lease> lease_;
 };
+// Borrowed draft words through target completion. The callback validates and
+// returns the actual proposals after the target fence, before any publication.
+struct HipMtpResidentDraft {
+    const std::uint32_t* tokens = nullptr;
+    std::uint32_t count = 0;
+    std::uint64_t position = 0;
+    hipEvent_t ready = nullptr;
+    std::function<std::span<const std::uint32_t>()> collect;
+};
+
+// The event is unique to this submission and the batch pins its target rows.
+struct HipMtpTargetWindowCompletion {
+    HipMtpTargetWindowBatch handle;
+    std::uint64_t position = 0;
+    std::shared_ptr<void> event;
+};
+
 struct HipMtpTargetWindowExecution {
     KnownWindowResult execution;
     HipMtpTargetWindowBatch batch;
+    std::shared_ptr<void> completion_event;
 };
 // Fixed GPU slots and finite-firstmax pools allocated BEFORE target execution.
 // Reusable only after the previous batch/tickets release their lease. Batch
@@ -98,7 +116,9 @@ private:
     void begin(const void* source_owner,const SerialSessionContext&,std::span<const std::uint32_t>);
     void preflight_row(const ExecutionDispatchContext&) const;
     void record_row(const ExecutionDispatchContext&);
+    void mark_graph_rows(bool submitted);
     void completed_before_publish();
+    void set_completed_inputs(std::uint32_t pending,std::span<const std::uint32_t> drafts);
     void enqueue_device_acceptance(const GdnWindowControl*);
     // Host-mapped replies the window head rows fill (null: per-row selectors).
     void use_device_greedy(const HipGreedyRowsReply* replies) noexcept;

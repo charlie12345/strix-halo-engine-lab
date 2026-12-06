@@ -117,6 +117,9 @@ public:
     [[nodiscard]] HipMtpTargetWindowExecution execute_mtp_captured(SerialSessionContext&,
         std::span<const std::uint32_t>,std::shared_ptr<HipMtpTargetWindowCapture>,
         const std::function<void()>& before_publish = {},std::uint32_t active_rows = 0);
+    [[nodiscard]] bool supports_mtp_resident_inputs() const noexcept;
+    [[nodiscard]] HipMtpTargetWindowExecution execute_mtp_resident(SerialSessionContext&,
+        std::uint32_t pending,const HipMtpResidentDraft&,std::shared_ptr<HipMtpTargetWindowCapture>);
     // active_rows (2..logical_rows, 0 = all): rows from active_rows on are padding. They run the dense
     // projections but stay out of the routed expert union (zero routed output), so the caller must not
     // accept them; every committed prefix must end before active_rows.

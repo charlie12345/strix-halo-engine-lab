@@ -16,6 +16,7 @@ struct HipMtpDeviceSeed {
     std::uint32_t token = 0;
     std::shared_ptr<const spec::MtpContinuationPacket> packet;
     std::shared_ptr<HipMtpDeviceAccept> feedback;
+    std::shared_ptr<void> target_event;
     spec::MtpContinuationPacket expected{};
     bool check_bank = false;
 
@@ -48,15 +49,22 @@ public:
     void enqueue(const HipGreedyRowsReply*, const GdnWindowControl*, void* stream,
         std::uint64_t position, std::uint32_t pending, std::span<const std::uint32_t> drafts,
         std::uint32_t rows, std::uint32_t budget, std::span<const std::uint32_t> stops, std::uint64_t epoch = 0);
+    // Resident proposals use the target completion fence unless a continuation epoch is active.
+    void enqueue_resident(const HipGreedyRowsReply*,const GdnWindowControl*,void* stream,
+        std::uint64_t position,std::uint32_t pending,const std::uint32_t* drafts,std::uint32_t draft_count,
+        std::uint32_t rows,std::uint32_t budget,std::span<const std::uint32_t> stops, std::uint64_t epoch = 0);
     [[nodiscard]] const spec::DeviceWindowAcceptPlan& collect();
     [[nodiscard]] HipMtpDeviceSeed seed(std::uint32_t keep);
     [[nodiscard]] bool ready_for_reuse();
-    void wait_for_packet(void* stream) const;
+    void wait_for_packet(void* stream, void* target_event = nullptr) const;
     [[nodiscard]] HipMtpDeviceSeed continuation(spec::MtpContinuationPacket expected,
         std::uint32_t keep, bool check_bank);
     [[nodiscard]] const spec::MtpContinuationPacket& collect_packet();
 
 private:
+    void enqueue_impl(const HipGreedyRowsReply*,const GdnWindowControl*,void*,std::uint64_t,
+        std::uint32_t,std::span<const std::uint32_t>,const std::uint32_t*,std::uint32_t,
+        std::uint32_t,std::uint32_t,std::span<const std::uint32_t>,std::uint64_t epoch);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

@@ -11,6 +11,7 @@
 #include "strix/qwen_allon.hpp"
 #include "strix/batch_nested_prefill.hpp"
 #include "strix/hip_known_prefix_window.hpp"
+#include "spec/mtp/hip/hip_mtp_window_graph.hpp"
 #include "strix/hip_qwen_rotary_table.hpp"
 #include "strix/hip_moe_q4k_a8_known_rows.hpp"
 #include "hip_prefill_pool.hpp"
@@ -1933,6 +1934,9 @@ struct HipKnownPrefixWindow::Impl {
     };
     std::vector<std::unique_ptr<PreparedCapture>> prepared_captures;
     bool executing=false;
+    HipMtpWindowGraph resident_graph;
+    std::weak_ptr<HipMtpTargetWindowCapture> resident_graph_capture;
+    KnownWindowResult resident_graph_receipt;
     void prepare_capture(const std::shared_ptr<HipMtpTargetWindowCapture>& capture) {
         if(executing)throw std::logic_error("MTP target capture preparation requires an idle known-window owner");
         // Expired entries are reclaimed only during idle setup, never on token execution.
@@ -2635,7 +2639,8 @@ struct HipKnownPrefixWindow::Impl {
     KnownWindowResult execute(SerialSessionContext& session, std::span<const std::uint32_t> tokens,
         const std::function<void()>& before_publish = {},
         const std::shared_ptr<HipMtpTargetWindowCapture>& capture = {},HipMtpTargetWindowBatch* batch=nullptr,
-        bool skip_head=false) {
+        bool skip_head=false,const HipMtpResidentDraft* resident=nullptr,
+        hipEvent_t completion_event=nullptr) {
         // STRIX_QPF2K_SCHED bit 2: any exception of this call while a previous block of this owner is still unchecked
         // poisons the session (that block's results were published before their checks) and drains the stream.
         struct PendingGuard {
@@ -2681,7 +2686,14 @@ struct HipKnownPrefixWindow::Impl {
                 capture->begin(this,session,tokens);
             }
             owned_eager_scope_admitted=true;
-            const HipLaunchScope active(scope);
+            auto execution_scope=scope;
+            if(resident) {
+                execution_scope.mtp_device_drafts=resident->tokens;
+                execution_scope.mtp_window_begin=resident->position;
+                execution_scope.mtp_window_rows=block_rows;
+                hip_check(hipStreamWaitEvent(scope.stream,resident->ready,0),"join MTP resident drafts");
+            }
+            const HipLaunchScope active(execution_scope);
             lap("scope");
             KnownWindowExecutionHooks hooks;
             hooks.preflight_scope = [&] { validate_scope(); };
@@ -2692,7 +2704,13 @@ struct HipKnownPrefixWindow::Impl {
             }
             hooks.complete = [&] {
                 if(capture) capture->enqueue_device_acceptance(gdn_window_config.control);
+                if(completion_event) hip_check(hipEventRecord(completion_event,scope.stream),"record MTP target completion");
                 complete();
+                if(resident) {
+                    const auto proposals=resident->collect();
+                    if(proposals.size()!=resident->count) throw std::logic_error("MTP resident draft count changed");
+                    capture->set_completed_inputs(tokens.front(),proposals.first(block_rows-1U));
+                }
                 if(capture) capture->completed_before_publish();
                 if(before_publish) before_publish();
             };
@@ -2793,7 +2811,43 @@ struct HipKnownPrefixWindow::Impl {
             if(!prefill && window_observer) hooks.after_step=window_observer;
             if(!prefill) hooks.run_cache = &run_cache;
             const auto first_position=session.next_position;
-            auto result=prefill ? execute_known_prefix_prefill_eager(*prefill,serial,resources,scratch,session,tokens,
+            const auto execute_resident_graph=[&] {
+                KnownWindowRun run(window,serial,resources,scratch,session,tokens,
+                    observed->pointers,observed->recorded_r2,observed->recorded_rows,hooks);
+                const auto work=[&] {for(std::size_t step=0;step<run.steps();++step)run.launch_step(step);};
+                try {
+                    const spec::MtpWindowGraphKey key{block_rows,0U,first_position,
+                        resources.session_state_layout->context_tokens,window.window_execution_identity,
+                        window.window_kernel_plan_identity,scratch.allocation_generation,
+                        {scratch.arena_base,reinterpret_cast<std::uintptr_t>(resident->tokens),
+                            reinterpret_cast<std::uintptr_t>(capture.get()),
+                            resources.session_state_memory->device_base,
+                            current_execution_telemetry()?1U:0U},
+                        tokens.front()};
+                    const auto action=resident_graph.action(key);
+                    if(action==spec::MtpWindowGraphAction::replay && resident_graph_capture.lock()==capture) {
+                        run.replay_launch_receipt(resident_graph_receipt);
+                        resident_graph.launch(scope.stream);
+                        capture->mark_graph_rows(true);
+                    } else if(action==spec::MtpWindowGraphAction::capture) {
+                        auto initial_receipt=run.launch_receipt();
+                        if(resident_graph.record(key,scope.stream,work)) {
+                            resident_graph_receipt=run.launch_receipt();
+                            resident_graph_capture=capture;
+                            resident_graph.launch(scope.stream);
+                        } else {
+                            run.restore_launch_receipt(std::move(initial_receipt));
+                            capture->mark_graph_rows(false);
+                            work();
+                        }
+                    } else work();
+                    run.complete();
+                } catch(...) {run.fail();throw;}
+                return run.publish();
+            };
+            const bool graph=resident && spec::mtp_window_graph_enabled() && !hooks.before_step &&
+                !resources.qsa_committed_pool && !qsa_config.window_pool;
+            auto result=graph ? execute_resident_graph() : prefill ? execute_known_prefix_prefill_eager(*prefill,serial,resources,scratch,session,tokens,
                 launch_plans.front(),r2_entries,rows_entries,hooks,prefill_entries) :
                 execute_known_prefix_window_eager(window, serial, resources, scratch, session, tokens,
                     capture?std::span<const CompiledLaunchPlan* const>(observed->pointers):std::span<const CompiledLaunchPlan* const>(launch_pointers),
@@ -3021,6 +3075,30 @@ HipMtpTargetWindowExecution HipKnownPrefixWindow::execute_mtp_captured(SerialSes
         ~ActiveRows(){value=0;}
     } scoped(impl_->active_rows,active_rows==logical_rows()?0U:active_rows);
     HipMtpTargetWindowExecution out;out.execution=impl_->execute(session,tokens,before_publish,capture,&out.batch);return out;
+}
+bool HipKnownPrefixWindow::supports_mtp_resident_inputs() const noexcept {
+    const auto& i=*impl_;
+    return !i.prefill && !i.ple_window && !i.resources.ple_lookup && !i.resources.distributed_stage &&
+        !i.window_observer && i.greedy_replies &&
+        std::none_of(i.serial.execution.steps.begin(),i.serial.execution.steps.end(),
+            [](const auto& step){return step.op==SerialOp::ple;});
+}
+HipMtpTargetWindowExecution HipKnownPrefixWindow::execute_mtp_resident(SerialSessionContext& session,
+    std::uint32_t pending,const HipMtpResidentDraft& draft,std::shared_ptr<HipMtpTargetWindowCapture> capture) {
+    if(!supports_mtp_resident_inputs() || !capture || !draft.tokens || !draft.ready || !draft.collect ||
+        draft.position!=session.next_position || draft.count<logical_rows()-1U || logical_rows()>8U)
+        throw std::invalid_argument("MTP resident input requires an admitted closed target window");
+    hipEvent_t event=nullptr;
+    hip_check(hipEventCreateWithFlags(&event,hipEventDisableTiming),"create MTP target completion event");
+    HipMtpTargetWindowExecution out;
+    out.completion_event={event,[](void* p){(void)hipEventDestroy(static_cast<hipEvent_t>(p));}};
+    // The metadata path admits the actual seed and neutral values for rows
+    // whose embedding reads exclusively from device proposal slots. Capture
+    // replaces the metadata with the validated actual IDs before publishing.
+    const std::array<std::uint32_t,8> metadata{pending};
+    out.execution=impl_->execute(session,std::span<const std::uint32_t>(metadata).first(logical_rows()),
+        {},capture,&out.batch,false,&draft,event);
+    return out;
 }
 ExecutionMemoryBinding HipKnownPrefixWindow::execution_scratch() const noexcept {return impl_->scratch;}
 bool HipKnownPrefixWindow::aliases_prefill_storage(const ExecutionMemoryBinding& other) const noexcept {

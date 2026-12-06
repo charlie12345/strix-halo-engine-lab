@@ -43,6 +43,7 @@ struct HipMtpVerifiedTargetRows {
     std::uint64_t target_forwards=0;
     std::uint32_t chosen_rows=1; // window owner rows, 1 = serial target steps
     HipMtpDeviceSeed device_seed;
+    std::optional<HipMtpTargetWindowCompletion> target_completion;
 };
 // Min-p controller cost samples per owner (rows 1 = serial, per emitted token); cycle_ms_ema is the current
 // estimate (EMA with STRIX_MTP_WINDOW_COST=legacy, else robust, D-042); probes = re-probe choices.
@@ -114,7 +115,10 @@ public:
         const HipMtpTargetHiddenTicket& initial,std::span<const std::uint32_t> candidates,
         std::uint32_t output_budget,std::span<const std::uint32_t> eos_tokens,
         std::span<const float> candidate_probabilities={},std::span<const TokenDraft> sampled_drafts={},
-        std::span<const float> candidate_runner_ups={},MtpSelectionTransaction* transaction=nullptr);
+        std::span<const float> candidate_runner_ups={},MtpSelectionTransaction* transaction=nullptr,
+        const HipMtpResidentDraft* resident=nullptr);
+    [[nodiscard]] std::uint32_t resident_rows(const SerialSessionContext&,std::uint32_t drafts,
+        std::uint32_t budget) const noexcept;
     [[nodiscard]] bool policy_selection_admitted() const noexcept;
     // Whether one more draft can still pay off. Min-p controller: the next larger window, with the remaining
     // drafts assumed as likely as the last one, beats the best window the current drafts already allow.

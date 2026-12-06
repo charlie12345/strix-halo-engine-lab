@@ -16,6 +16,7 @@ constexpr std::size_t max_stops = 16U;
 
 struct AcceptArgs {
     std::uint64_t position, epoch;
+    const std::uint32_t* resident_drafts;
     std::uint32_t drafts[hip_greedy_rows_max];
     std::uint32_t stops[max_stops];
     std::uint32_t pending, draft_count, stop_count, rows, budget;
@@ -28,7 +29,7 @@ struct AcceptRows {
     struct Pair { std::uint32_t first, second; };
 
     __host__ __device__ Pair operator()(std::size_t row) const {
-        return {args.drafts[row], target[row].token};
+        return {args.resident_drafts ? args.resident_drafts[row] : args.drafts[row],target[row].token};
     }
 };
 
@@ -49,9 +50,10 @@ struct HipMtpDeviceAccept::Impl {
     spec::MtpContinuationPacket* host = nullptr;
     AcceptArgs* host_args = nullptr;
     const AcceptArgs* device_args = nullptr;
-    bool queued = false;
+    bool queued = false, joined = false;
 
     ~Impl() {
+        if (joined && queued) (void)hipEventSynchronize(transferred);
         if (transfer) (void)hipStreamSynchronize(transfer);
         if (transferred) (void)hipEventDestroy(transferred);
         if (produced) (void)hipEventDestroy(produced);
@@ -96,9 +98,22 @@ bool HipMtpDeviceAccept::fits(std::size_t drafts, std::size_t stops) noexcept {
 void HipMtpDeviceAccept::enqueue(const HipGreedyRowsReply* replies, const GdnWindowControl* gdn,
     void* stream, std::uint64_t position, std::uint32_t pending, std::span<const std::uint32_t> drafts,
     std::uint32_t rows, std::uint32_t budget, std::span<const std::uint32_t> stops, std::uint64_t epoch) {
+    enqueue_impl(replies,gdn,stream,position,pending,drafts,nullptr,static_cast<std::uint32_t>(drafts.size()),
+        rows,budget,stops,epoch);
+}
+void HipMtpDeviceAccept::enqueue_resident(const HipGreedyRowsReply* replies,const GdnWindowControl* gdn,
+    void* stream,std::uint64_t position,std::uint32_t pending,const std::uint32_t* drafts,std::uint32_t count,
+    std::uint32_t rows,std::uint32_t budget,std::span<const std::uint32_t> stops, std::uint64_t epoch) {
+    if(!drafts) throw std::invalid_argument("MTP resident acceptance needs device proposals");
+    enqueue_impl(replies,gdn,stream,position,pending,{},drafts,count,rows,budget,stops,epoch);
+}
+void HipMtpDeviceAccept::enqueue_impl(const HipGreedyRowsReply* replies,const GdnWindowControl* gdn,
+    void* stream,std::uint64_t position,std::uint32_t pending,std::span<const std::uint32_t> drafts,
+    const std::uint32_t* resident,std::uint32_t count,std::uint32_t rows,std::uint32_t budget,
+    std::span<const std::uint32_t> stops, std::uint64_t epoch) {
     auto& p = *impl_;
     if (p.queued || !replies || !stream || rows == 0U || rows > hip_greedy_rows_max ||
-        budget == 0U || !fits(drafts.size(), stops.size()))
+        budget == 0U || !fits(count, stops.size()) || (!resident && count!=drafts.size()))
         throw std::invalid_argument("MTP device acceptance requires a fresh bounded greedy window");
     auto& args = *p.host_args;
     args = {};
@@ -107,7 +122,8 @@ void HipMtpDeviceAccept::enqueue(const HipGreedyRowsReply* replies, const GdnWin
     args.pending = pending;
     args.rows = rows;
     args.budget = budget;
-    args.draft_count = static_cast<std::uint32_t>(drafts.size());
+    args.resident_drafts = resident;
+    args.draft_count = count;
     args.stop_count = static_cast<std::uint32_t>(stops.size());
     std::copy(drafts.begin(), drafts.end(), args.drafts);
     std::copy(stops.begin(), stops.end(), args.stops);
@@ -119,11 +135,15 @@ void HipMtpDeviceAccept::enqueue(const HipGreedyRowsReply* replies, const GdnWin
         hipLaunchKernelGGL(mtp_accept_greedy_window, dim3(1), dim3(1), 0, work, p.device_args,
             static_cast<const HipGreedyRowsReply*>(device_replies), gdn, p.device);
         hip_check(hipGetLastError(), "MTP acceptance kernel");
-        hip_check(hipEventRecord(p.produced, work), "record MTP acceptance production");
-        hip_check(hipStreamWaitEvent(p.transfer, p.produced, 0), "wait for MTP acceptance production");
-        hip_check(hipMemcpyAsync(p.host, p.device, sizeof(*p.host), hipMemcpyDeviceToHost, p.transfer),
+        p.joined = resident && !epoch;
+        const auto readback = p.joined ? work : p.transfer;
+        if (!p.joined) {
+            hip_check(hipEventRecord(p.produced, work), "record MTP acceptance production");
+            hip_check(hipStreamWaitEvent(readback, p.produced, 0), "wait for MTP acceptance production");
+        }
+        hip_check(hipMemcpyAsync(p.host, p.device, sizeof(*p.host), hipMemcpyDeviceToHost, readback),
             "transfer MTP acceptance plan");
-        hip_check(hipEventRecord(p.transferred, p.transfer), "record MTP acceptance transfer");
+        hip_check(hipEventRecord(p.transferred, readback), "record MTP acceptance transfer");
         p.queued = true;
         if (epoch) host_phase_mark("7a MTP epoch D2H submitted");
     } catch (...) {
@@ -145,8 +165,9 @@ bool HipMtpDeviceAccept::ready_for_reuse() {
     return true;
 }
 
-void HipMtpDeviceAccept::wait_for_packet(void* stream) const {
-    hip_check(hipStreamWaitEvent(static_cast<hipStream_t>(stream), impl_->produced, 0),
+void HipMtpDeviceAccept::wait_for_packet(void* stream, void* target_event) const {
+    const auto event = target_event ? static_cast<hipEvent_t>(target_event) : impl_->produced;
+    hip_check(hipStreamWaitEvent(static_cast<hipStream_t>(stream), event, 0),
         "wait for MTP continuation packet");
 }
 
@@ -155,7 +176,7 @@ const spec::DeviceWindowAcceptPlan& HipMtpDeviceAccept::collect() { return colle
 const spec::MtpContinuationPacket& HipMtpDeviceAccept::collect_packet() {
     auto& p = *impl_;
     if (!p.queued) throw std::logic_error("MTP device acceptance has no pending plan");
-    hip_check(hipEventSynchronize(p.transferred), "complete MTP acceptance transfer");
+    if (!p.joined) hip_check(hipEventSynchronize(p.transferred), "complete MTP acceptance transfer");
     p.queued = false;
     return *p.host;
 }

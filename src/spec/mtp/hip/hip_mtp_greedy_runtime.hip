@@ -10,6 +10,7 @@
 #include "strix/spec/mtp/hip_mtp_greedy_runtime.hpp"
 #include "strix/spec/mtp/mtp_sidecar_binding.hpp"
 #include "strix/spec/mtp/hip_mtp_window_verifier.hpp"
+#include "strix/spec/mtp/mtp_window_schedule.hpp"
 #include "strix/mtp_batch_window_controller.hpp"
 #include "strix/spec/mtp/hip_mtp_fast_draft.hpp"
 #include "strix/serve/cycle_receipt.hpp"
@@ -633,6 +634,13 @@ HipMtpGreedyCycleResult HipMtpGreedyRuntime::finish_cycle(const HipMtpTargetHidd
         host_phase_mark("9 cycle bookkeeping");
         i.mtp->set_reconciliation_rows(replay,out.final_target);
         i.next_device_seed=std::move(verified.device_seed);
+        if(i.next_device_seed.packet && verified.target_completion) {
+            auto& target=*verified.target_completion;
+            require(target.event && target.handle.valid() && target.position==initial.committed_session().next_position &&
+                target.handle.chunk_begin()==target.position,"MTP continuation target completion has a different frontier");
+            // The promoted tickets in replay/checkpoint pin the completed rows.
+            i.next_device_seed.target_event=std::move(target.event);
+        }
         if(out.eos || out.terminal_budget) std::exchange(i.next_device_seed,{}).collect_feedback();
         i.mtp->defer_next_reconcile_completion(!verified.discarded_slot &&
             (((i.next_device_seed.input || i.next_device_seed.packet || mtp_device_handoff()) && !out.eos && !out.terminal_budget) || i.pack_reconcile));
@@ -745,7 +753,24 @@ HipMtpGreedyCycleResult HipMtpGreedyRuntime::cycle(const HipMtpTargetHiddenTicke
     auto is_eos=[&](std::uint32_t t){return std::find(eos.begin(),eos.end(),t)!=eos.end();};
     require(!transaction || (!i.target->token_sampler() && (!i.window || i.window->policy_selection_admitted())),
         "MTP transaction requires serial-equivalent greedy target execution");
-    const auto depth=begin_cycle_draft(initial,max_candidates,budget,eos,true);
+    std::optional<HipMtpResidentDraft> resident;
+    std::uint32_t depth=0;
+    if(spec::mtp_resident_window_enabled() && !transaction && i.window && i.cycle_depth_policy().fixed() &&
+        !envcfg::lookup_unrecorded("STRIX_MTP_DRAFT_LOG")) {
+        ServeDraftScope serve_draft;
+        depth=draft_begin(initial,max_candidates,budget,eos,true);
+        if(i.busy && i.ds.open && i.window->resident_rows(*i.session,depth,budget)) {
+            try {
+                i.mtp->enqueue_resident_fixed_chain();
+                resident=i.mtp->propose_chain_resident();
+                resident->collect=[&]() -> std::span<const std::uint32_t> {
+                    i.candidates=i.mtp->propose_chain_finish_joined();
+                    i.ds.open=false;
+                    return i.candidates;
+                };
+            } catch(...) { fail_cycle();throw; }
+        } else spec::run_resident_draft_chain(*this);
+    } else depth=begin_cycle_draft(initial,max_candidates,budget,eos,true);
     if(!i.busy){HipMtpGreedyCycleResult out;out.final_target=initial;out.eos=true;return out;}
     using Clock = std::chrono::steady_clock;
     const bool measure_verify = strix::serve::cycle_receipt_enabled();
@@ -755,7 +780,8 @@ HipMtpGreedyCycleResult HipMtpGreedyRuntime::cycle(const HipMtpTargetHiddenTicke
             return i.window->verify(*i.session,*i.dispatcher,initial,i.candidates,budget,eos,
                 i.mtp->draft_head()?std::span<const float>(i.probabilities):std::span<const float>{},
                 i.target->token_sampler()?i.mtp->sampled_drafts():std::span<const TokenDraft>{},
-                i.mtp->draft_head()?std::span<const float>(i.runner_ups):std::span<const float>{},transaction);
+                !resident && i.mtp->draft_head()?std::span<const float>(i.runner_ups):std::span<const float>{},
+                transaction,resident?&*resident:nullptr);
         };
         const auto commit = [&](HipMtpVerifiedTargetRows verified) {
             std::optional<double> verify_ms;
@@ -1527,6 +1553,10 @@ std::vector<HipMtpServeLever> hip_mtp_serve_levers() {
     return {
         {"mtp_device_accept","STRIX_MTP_DEVICE_ACCEPT",hip_mtp_device_accept_enabled(),hip_mtp_device_accept_enabled()?"1":"0"},
         {"mtp_continuation",std::string(hip_mtp_continuation_lever.env),hip_mtp_continuation_enabled(),hip_mtp_continuation_enabled()?"1":"0"},
+        {"mtp_resident_window",spec::mtp_resident_window_env,spec::mtp_resident_window_enabled(),
+            spec::mtp_resident_window_enabled()?"1":"0"},
+        {"mtp_window_graph",spec::mtp_window_graph_env,spec::mtp_window_graph_enabled(),
+            spec::mtp_window_graph_enabled()?"1":"0"},
         {"resident_draft_runtime","STRIX_SPEC_RESIDENT_RUNTIME",resident_runtime,resident_runtime?"1":"0"},
         {"mtp_depth_policy",spec::mtp_depth_policy_env,depth_policy.fixed(),
             depth_policy.fixed()?"fixed:"+std::to_string(depth_policy.fixed_depth):"adaptive"},

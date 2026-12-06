@@ -836,6 +836,30 @@ void KnownWindowRun::launch_step(std::size_t i) {
     observe();
 }
 
+const KnownWindowResult& KnownWindowRun::launch_receipt() const noexcept {
+    return state_->result;
+}
+void KnownWindowRun::restore_launch_receipt(KnownWindowResult receipt) {
+    auto& st=*state_;
+    if(st.admission_only || st.completed || st.failed)
+        throw std::logic_error("known window graph receipt requires an admitted window");
+    st.result=std::move(receipt);
+}
+void KnownWindowRun::replay_launch_receipt(const KnownWindowResult& receipt) {
+    auto& st=*state_;
+    auto generations=st.result.execution.state;
+    if(receipt.logical_row_steps!=st.result.logical_row_steps || receipt.omitted_lm_heads ||
+        st.result.omitted_lm_heads || st.result.execution.completed_steps)
+        throw std::invalid_argument("known window replay receipt differs from the admitted all-head window");
+    for(const auto& step:st.serial.execution.steps) {
+        if(!generations.contains(step.reads_state))
+            throw std::logic_error("known window replay requires its recorded state dependencies");
+        for(std::uint32_t row=0;row<st.rows;++row) generations.publish_write(step.writes_state);
+    }
+    restore_launch_receipt(receipt);
+    st.result.execution.state=generations;
+}
+
 void KnownWindowRun::record_external_step(std::size_t i) {
     auto& st = *state_;
     if (st.admission_only || st.completed || st.failed || i >= st.steps || (!st.selected_rows[i] && !st.selected[i]))

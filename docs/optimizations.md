@@ -7747,7 +7747,7 @@ Sites bound today on a resident decode or verify window:
   (`core::causal_conv::launch_window_store`), at the attention site and at the MoE site of a visit.
   The residual add is part of that launch on both backends (`core::causal_conv::ResidualStore` keeps the
   operand order of the separate add).
-- `attention_tail` (CUDA, windows of 2 to 8 rows): the output projection of the attention stage computes
+- `attention_tail` (CUDA, windows of 2 to 32 rows; a CTA holds eight rows per row tile, one to four tiles): the output projection of the attention stage computes
   its sigmoid gate as the prologue of the BF16 MMA3 rows tile, stores its rounded rows and runs the
   `conv_window` body for its sixteen channels in the same launch
   (`cuda_core::dense_bf16_mma3_rows_gated_tail`). Gate, projection, round, tape copy, convolution, commit
@@ -7755,6 +7755,21 @@ Sites bound today on a resident decode or verify window:
 - `moe_tail` (both backends, grouped combine): the thread that combines a channel of the window's rows
   then runs the `conv_window` body for that channel (`moe_core::grouped_rows::combine_window`). Combine,
   tape copy, convolution, commit and add are one launch.
+- `moe_plan` (CUDA, windows of 2 to 8 rows and at most 64 assignments): the CSR tables, the two
+  permutations and the tile descriptors of the grouped route come from one launch
+  (`moe_core::device_grouped::enqueue_sparse`) instead of the scratch clear, count, scan, scatter and
+  materialize launches. The tables are integers and copied weights, the same words.
+- `expert_prologue` (CUDA, BF16 operands, same windows): the expert down projection computes its BF16
+  activation pairs from the gate-up FP32 rows with the function of the activation launch
+  (`cuda::core::mma::microscaled::launch_activated_down`, the decode-form tile), so the activation
+  launch is gone. The route weights stay in the combine: scaling the activation instead would change
+  the down sums.
+- `qkv_join` (CUDA, windows of 2 to 8 rows): every projection group of the attention prologue (six
+  projections on a local visit, eight on a full one) is one grouped rows launch
+  (`cuda_core::enqueue_bf16_dense_row_groups`) instead of one launch per group of four.
+- `controller_site` (CUDA, windows of 2 to 16 rows, pass 1 and 2): the q / k / v controllers keep their
+  readouts and share one down and one gate launch (`cuda_core::controller_block_down` / `_gate` over
+  the site's streams), each on its own scratch slice.
 - `read_norm` and `conv_add` (CUDA): the bank readout with the layer-input norm of a pass-0 site, and
   the lane post convolution with its residual add, each as one launch for any row count (the bodies
   of `STRIX_CUDA_DECODE_RESIDUAL_FUSION`).
@@ -7778,7 +7793,10 @@ MoE-site bank readout with its layer-input norm are two phases of one kernel
 every CTA crossed the barrier. The barrier words clear themselves, so a captured graph replays the
 kernel without a clearing node. The launch is refused, and the two launches stay, when the device
 cannot hold the whole grid at once. Two barrier kernels of different streams must not run on one
-device at the same time. The other stages of a visit keep their own launches.
+device at the same time: the first backend to launch one owns them for the process until it is
+destroyed (`visit_barrier::claim`), and any other stream keeps its two launches. After a failed stage
+the backend zeroes the barrier words before the next persistent launch. The other stages of a visit
+keep their own launches.
 
 ## Experimental shared attention and expert candidates
 

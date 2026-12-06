@@ -269,7 +269,12 @@ public:
         return rows_profile_ ? &*rows_profile_ : nullptr;
     }
 #endif
-    void check(mini_gpu::Status status) const { mini_gpu::check(status, "Inkling 2 Mini stage"); }
+    void check(mini_gpu::Status status) const {
+#if !defined(__HIPCC__)
+        if (status != cudaSuccess) visit_barrier_stale_ = true;
+#endif
+        mini_gpu::check(status, "Inkling 2 Mini stage");
+    }
     void set_gate_route_tap(strix::moe::RouteTap* tap) {
         programs_.invalidate_step_graph();
         programs_.invalidate_width_graphs();
@@ -980,6 +985,13 @@ public:
         args.norm_epsilon = kMiniController.epsilon;
         const bool wide = dense_policy_.prefers_cuda_controller(chunk_kind_, args.rows);
         if (!cuda_core::controller_block_admits(args, wide)) return false;
+        // A controller of the open site (visit cut, site controller_site): held on its own scratch slice (layer_input
+        // gave it one, with its message) and launched by end_controller_batch with the site's other controllers.
+        if (!wide && cuda_controller_site_.open && cuda_controller_site_.held.count < core::controller_block::kMaxStreams &&
+            cuda_controller_site_.owns(args.scratch)) {
+            cuda_controller_site_.held.args[cuda_controller_site_.held.count++] = args;
+            return true;
+        }
         check(cuda_core::enqueue_controller_block(args, stream_, wide));
 #endif
         return true;
@@ -993,6 +1005,14 @@ public:
 #if defined(__HIPCC__)
         controller_batch_ = {};
         controller_batch_open_ = controller_site_switch_;
+#else
+        // CUDA (visit cut, site controller_site): the narrow tails of a decode window's q / k / v controllers launch as
+        // one down and one gate launch (cuda_core::controller_block_down / _gate over Streams: grid z = controller,
+        // every stream the values of its own two launches).
+        cuda_controller_site_.held = {};
+        cuda_controller_site_.slices = 0U;
+        cuda_controller_site_.open = cuda_controller_site_.scratch != nullptr &&
+            exec::visit_cut::admitted(exec::visit_cut::enabled(), chunk_kind_ == serve::ResidentAppendKind::prefill, true);
 #endif
     }
 
@@ -1009,6 +1029,17 @@ public:
             return;
         }
         for (unsigned i = 0; i < site.count; ++i) check(block::enqueue(site.args[i], stream_, row_limit));
+#else
+        cuda_controller_site_.open = false;
+        const core::controller_block::Streams site = cuda_controller_site_.held;
+        cuda_controller_site_.held = {};
+        if (site.count == 0U) return;
+        if (site.count > 1U && cuda_core::controller_block_site_admits(site)) {
+            check(cuda_core::controller_block_down(site, stream_));
+            check(cuda_core::controller_block_gate(site, stream_));
+            return;
+        }
+        for (unsigned i = 0; i < site.count; ++i) check(cuda_core::enqueue_controller_block(site.args[i], stream_));
 #endif
     }
 
@@ -1079,6 +1110,14 @@ public:
                 MiniConstRows(controller.subspan(kMiniController.scratch_elements_per_row() +
                                                      std::size_t{row} * kHiddenWidth, kHiddenWidth)),
                 output, controller.first(kMiniController.scratch_elements_per_row()), *this);
+            return;
+        }
+#endif
+#if !defined(__HIPCC__)
+        // An open controller site: this controller's message and tail scratch on its own slice, so the held tail
+        // still reads its own message when the site launches (the next controller's readout would overwrite it).
+        if (const auto slice = cuda_controller_site_.slice(visit.pass != 0U ? rows_of(input) : 0U); !slice.empty()) {
+            enqueue_mini_layer_input(weights_, visit, path, rows_of(input), input, previous_bank, output, slice, *this);
             return;
         }
 #endif
@@ -1429,17 +1468,32 @@ public:
     bool* combine_tail_done_ = nullptr;
     [[nodiscard]] bool moe_window_tail_enabled(unsigned rows) const {
         return exec::visit_cut::admitted(exec::visit_cut::enabled(), chunk_kind_ == serve::ResidentAppendKind::prefill,
-                                         exec::visit_cut::window_rows(rows));
+                                         exec::visit_cut::window_rows(rows)) && calibration_ == nullptr;
+    }
+    // Visit cut, site moe_plan (CUDA): the grouped plan of a decode window from one launch
+    // (moe_core::device_grouped::enqueue_sparse; grouped_dispatch admits it per visit, else the five launches run).
+    [[nodiscard]] bool moe_plan_site_enabled(unsigned rows) const {
+        return !kBackendHip && exec::visit_cut::admitted(exec::visit_cut::enabled(),
+            chunk_kind_ == serve::ResidentAppendKind::prefill, exec::visit_cut::plan_rows(rows));
+    }
+    // Visit cut, site qkv_join (CUDA): the projection groups of a decode window's attention prologue issue as one
+    // grouped rows launch (the batch of the one-row decode: the same rows tile, K chains and epilogue per job).
+    [[nodiscard]] bool qkv_join_site_enabled(unsigned rows) const {
+        return !kBackendHip && exec::visit_cut::admitted(exec::visit_cut::enabled(),
+            chunk_kind_ == serve::ResidentAppendKind::prefill, exec::visit_cut::join_rows(rows));
     }
     // moe(), with the tail bound for its combine: sum = residual + convolved rows, BF16-rounded (the incumbent
     // add(residual, conv, sum, true)). `tape` empty: no tape. false: the visit's route has no grouped combine or did
     // not admit the tail; moe() ran unchanged and the caller convolves and adds.
     bool moe_window_tail(LayerVisit visit, MiniConstRows input, MiniMutableRows moe_output, MiniMutableRows history,
                          MiniMutableRows tape, MiniConstRows residual, MiniMutableRows sum) {
+        // A shape the tail does not admit keeps the split chain (the site rule): moe() runs unchanged.
         if (!moe_window_tail_enabled(rows_of(input)) || history.size() != (kConvTaps - 1U) * kHiddenWidth ||
             moe_output.size() != input.size() || residual.size() != input.size() || sum.size() != input.size() ||
-            (!tape.empty() && tape.size() != input.size()))
-            throw std::invalid_argument("Inkling 2 Mini: incompatible MoE window tail rows");
+            (!tape.empty() && tape.size() != input.size())) {
+            moe(visit, input, moe_output);
+            return false;
+        }
         const moe_core::grouped_rows::CombineWindowTail tail{
             attn_core::prepared_gqa_post_convolution_plan<MiniPreparedGqaShape>(),
             mini_post_convolution_weights(lag_weights_.data(), visit, true), history.data(), tape_rows(tape),
@@ -1649,6 +1703,38 @@ public:
     };
     WindowTail* window_tail_ = nullptr;
     mini_gpu::Buffer<unsigned> visit_barrier_{2U};
+    // Releases this backend's claim on the process's barrier kernels (cuda/core/visit_barrier.cuh) with the words.
+    struct BarrierClaim {
+        const unsigned* words;
+        ~BarrierClaim() { cuda_core::release_persistent_visit(words); }
+    } visit_barrier_claim_{visit_barrier_.data()};
+    // Site controller_site of the visit cut: the held controller tails of the open site and one scratch slice per
+    // controller (message + tail scratch of a window of at most kRows rows). No buffer with the switch off.
+    struct CudaControllerSite {
+        static constexpr unsigned kRows = core::controller_block::kMaxRows;
+        static constexpr std::size_t kStride = (kMiniController.scratch_elements(kRows) + 3U) / 4U * 4U;
+        std::optional<mini_gpu::Buffer<float>> buffer;
+        float* scratch = nullptr;
+        core::controller_block::Streams held{};
+        unsigned slices = 0U;
+        bool open = false;
+        CudaControllerSite() {
+            if (!exec::visit_cut::enabled()) return;
+            buffer.emplace(core::controller_block::kMaxStreams * kStride);
+            scratch = buffer->data();
+        }
+        [[nodiscard]] bool owns(const float* p) const noexcept {
+            return scratch != nullptr && p >= scratch && p < scratch + core::controller_block::kMaxStreams * kStride;
+        }
+        // The next slice of the open site for a window of `rows` rows (2..kRows); empty: the shared scratch.
+        [[nodiscard]] std::span<float> slice(unsigned rows) noexcept {
+            if (!open || rows < 2U || rows > kRows || slices >= core::controller_block::kMaxStreams) return {};
+            return {scratch + std::size_t{slices++} * kStride, kStride};
+        }
+    } cuda_controller_site_{};
+    // Set by a failed stage: the next persistent launch zeroes the barrier words first (a launch that did not
+    // finish may have left a partial count).
+    mutable bool visit_barrier_stale_ = false;
     [[nodiscard]] bool attention_window_tail_enabled(unsigned rows) const {
         return exec::visit_cut::admitted(exec::visit_cut::enabled(), chunk_kind_ == serve::ResidentAppendKind::prefill,
                                          exec::visit_cut::tail_rows(rows)) && calibration_ == nullptr;
@@ -1662,10 +1748,13 @@ public:
                                MiniMutableRows history, MiniMutableRows tape, MiniMutableRows tail_output,
                                MiniConstRows addend, WindowReadout* readout = nullptr) {
         if (readout) readout->done = false;
+        // A shape the tail does not admit keeps the split chain (the site rule): attention() runs unchanged.
         if (!attention_window_tail_enabled(rows_of(query)) || history.size() != (kConvTaps - 1U) * kHiddenWidth ||
             output.size() != query.size() || tail_output.size() != output.size() ||
-            (!tape.empty() && tape.size() != output.size()) || (!addend.empty() && addend.size() != output.size()))
-            throw std::invalid_argument("Inkling 2 Mini: incompatible attention window tail rows");
+            (!tape.empty() && tape.size() != output.size()) || (!addend.empty() && addend.size() != output.size())) {
+            attention(visit, chunk, query, key, value, state, output);
+            return false;
+        }
         WindowTail tail{mini_post_convolution_weights(lag_weights_.data(), visit, false), history.data(),
                         tape_rows(tape), tail_output.data(), addend.empty() ? nullptr : addend.data(),
                         addend.empty() ? nullptr : readout};

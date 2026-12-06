@@ -63,6 +63,10 @@
 #endif
         workspace.combine_tail = combine_tail_;
         workspace.combine_tail_done = combine_tail_done_;
+#if !defined(__HIPCC__)
+        workspace.sparse_plan = moe_plan_site_enabled(rows);
+        workspace.activation_prologue = workspace.sparse_plan;  // site expert_prologue: the same windows
+#endif
         const MiniMoeResidentRouteBuffers buffers{{ids, assignments}, {status, max_rows_},
                                                   route_scratch_.span(), route_weights};
         const bool alternate = expert_route_.alternate(integer_kind_);

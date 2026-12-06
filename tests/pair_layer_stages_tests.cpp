@@ -1,5 +1,5 @@
 // Interleaved virtual stages of the shared layer pipeline (include/strix/pair/layer_pipeline.hpp prefill / decode over a
-// StageMap): two ranks over loopback transports run 2v alternating stages of a toy engine whose every layer keeps its
+// StageMap): ranks over loopback transports run interleaved stages of a toy engine whose every layer keeps its
 // own sequence state; the head logits and the greedy ids must be BITWISE those of the single-rank loop at the same
 // window width, for v = 1..3, uneven cuts and 1..9 chunks (more than one StagePipes group). Also: a half cut and a
 // missing range hook are refused, and a seam from another model/plan identity stops both ranks.
@@ -148,7 +148,9 @@ std::vector<Result> run_pair(const Weights& m, const std::vector<std::uint32_t>&
                              const StageMap& map, unsigned bad_identity_rank = 2U, bool muxed = false,
                              std::span<const std::uint32_t> guesses = {}) {
     Channel forward, reverse;
-    std::vector<Result> out(2);
+    std::vector<std::unique_ptr<Channel>> links;
+    for (unsigned rank = 0; rank < map.world; ++rank) links.push_back(std::make_unique<Channel>());
+    std::vector<Result> out(map.world);
     const auto chunks = layers::windows(prompt.size(), width).size();
     const std::size_t row_bytes = H * 4U;
     const auto body = [&](unsigned rank) {
@@ -172,7 +174,9 @@ std::vector<Result> run_pair(const Weights& m, const std::vector<std::uint32_t>&
                     l.abort = [&mux] { mux->abort("stage pipe abort"); };
                 }
             }
-            auto pipes = std::make_unique<StagePipes>(rank, map, chunks, fl, rl, options);
+            const auto previous = rank == 0U ? map.world - 1U : rank - 1U;
+            auto pipes = map.world == 2U ? std::make_unique<StagePipes>(rank, map, chunks, fl, rl, options)
+                : std::make_unique<StagePipes>(rank, map, chunks, StagePipeLinks{links[rank]->end(0U), links[previous]->end(1U)}, options);
             layers::StageOps ops;
             ops.row_bytes = row_bytes;
             ops.range = [&](std::span<const std::uint32_t> tok, const layers::Window& w, std::uint32_t a, std::uint32_t b, bool head) {
@@ -208,7 +212,9 @@ std::vector<Result> run_pair(const Weights& m, const std::vector<std::uint32_t>&
                     t.committed = committed;
                 };
             }
-            const auto decoded = layers::decode(map, rank, head_rank ? t.top() : 0U, gen, forward.link(rank), d);
+            const auto up = links[previous]->link(1U), down = links[rank]->link(0U);
+            const auto decoded = map.world == 2U ? layers::decode(map, rank, head_rank ? t.top() : 0U, gen, forward.link(rank), d)
+                : layers::decode(map, rank, head_rank ? t.top() : 0U, gen, &up, &down, d);
             out[rank].ids = decoded.ids;
             out[rank].guesses = decoded.guesses;
             out[rank].hits = decoded.hits;
@@ -217,11 +223,12 @@ std::vector<Result> run_pair(const Weights& m, const std::vector<std::uint32_t>&
             out[rank].error = e.what();
             forward.abort();
             reverse.abort();
+            for (const auto& link : links) link->abort();
         }
     };
-    std::thread r0(body, 0U), r1(body, 1U);
-    r0.join();
-    r1.join();
+    std::vector<std::thread> ranks;
+    for (unsigned rank = 0; rank < map.world; ++rank) ranks.emplace_back(body, rank);
+    for (auto& rank : ranks) rank.join();
     return out;
 }
 
@@ -235,6 +242,19 @@ std::vector<std::uint32_t> make_prompt(std::size_t n, std::uint32_t seed) {
 int main() {
     constexpr unsigned L = 12, gen = 6;
     const Weights m(L);
+    for (const auto* cuts : {"0,4,8,12", "0,1,3,6,8,11,12"}) {
+        const auto map = StageMap::parse(cuts, L, 3U);
+        const auto prompt = make_prompt(37U, 9U);
+        const auto ref = reference(m, prompt, 8U, gen);
+        const auto got = run_pair(m, prompt, 8U, gen, map, map.world);
+        for (const auto& rank : got) expect(rank.error.empty() && rank.ids == ref.ids, "three ranks match serial IDs");
+        const auto& head = got.back();
+        const auto equal = [](const auto& lhs, const auto& rhs) {
+            return lhs.size() == rhs.size() && std::memcmp(lhs.data(), rhs.data(), lhs.size() * sizeof(float)) == 0;
+        };
+        expect(equal(head.logits, ref.logits) && equal(head.decode_logits, ref.decode_logits),
+               "three ranks match serial prefill and decode logits bitwise");
+    }
     const char* maps[] = {"0,6,12", "0,2,7,9,12", "0,1,3,6,8,11,12", "0,5,6,7,8,11,12"};
     struct Case { std::size_t prompt; unsigned width; };
     const Case cases[] = {{5, 8}, {37, 8}, {64, 16}, {70, 8}, {33, 4}};

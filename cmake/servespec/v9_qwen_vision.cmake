@@ -13,6 +13,22 @@ if(TARGET strix_vision_gguf AND TARGET strix_vision_preprocess AND TARGET strix_
     add_executable(strix-qwen4-vision "${CMAKE_SOURCE_DIR}/apps/qwen_vision_main.cpp")
     target_link_libraries(strix-qwen4-vision PRIVATE strix_qwen_vision)
     strix_target_warnings(strix-qwen4-vision)
+    # Device tower gate (strix-qwen4-vision-{hip,cuda} gate): the same tool with the device encoder against the host.
+    if(TARGET strix_vision_encoder_hip)
+        add_executable(strix-qwen4-vision-hip "${CMAKE_SOURCE_DIR}/apps/qwen_vision_main.cpp")
+        target_link_libraries(strix-qwen4-vision-hip PRIVATE strix_qwen_vision strix_vision_encoder_hip)
+        target_compile_definitions(strix-qwen4-vision-hip PRIVATE STRIX_QWEN_VISION_HIP=1)
+        strix_target_warnings(strix-qwen4-vision-hip)
+    endif()
+    if(TARGET strix_vision_encoder_cuda)
+        add_executable(strix-qwen4-vision-cuda "${CMAKE_SOURCE_DIR}/apps/qwen_vision_main.cpp")
+        target_link_libraries(strix-qwen4-vision-cuda PRIVATE strix_qwen_vision strix_vision_encoder_cuda)
+        target_compile_definitions(strix-qwen4-vision-cuda PRIVATE STRIX_QWEN_VISION_CUDA=1)
+        if(MSVC)
+            target_compile_definitions(strix-qwen4-vision-cuda PRIVATE _CRT_SECURE_NO_WARNINGS)
+        endif()
+        strix_target_warnings(strix-qwen4-vision-cuda)
+    endif()
 endif()
 
 strix_servespec_host_test(NAME qwen-vision

@@ -7,6 +7,9 @@
 //       [patches][3 * 2 * 16 * 16] FP32 in merge-block order. --hidden: the tower output after the merger norm,
 //       [patches][1152] FP32. --grid: two uint32 (patch grid height, width).
 //   strix-qwen4-vision expand IN.ids OUT.ids IMAGE.rows   (text ids; the image placeholder becomes one token per row)
+//   strix-qwen4-vision-{hip,cuda} gate MMPROJ.gguf IMAGE [--cos-min C] [--rel-max R]
+//       device tower gate: the device encoder (HIP Encoder / CudaEncoder) and the host reference on the same patches;
+//       tower output and projected rows compared (per-row cosine minimum, relative L2). Exit 0 = PASS.
 #include "qwen/vision/qwen_vision.hpp"
 
 #include "strix/model_content_hash.hpp"
@@ -16,7 +19,16 @@
 #include "strix/vision/gguf_weights.hpp"
 #include "strix/vision/image.hpp"
 
+#if defined(STRIX_QWEN_VISION_HIP)
+#include "strix/vision/encoder.hpp"
+#endif
+#if defined(STRIX_QWEN_VISION_CUDA)
+#include "strix/vision/encoder_cuda.hpp"
+#endif
+
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
@@ -154,6 +166,79 @@ int expand(int argc, char** argv) {
     return 0;
 }
 
+#if defined(STRIX_QWEN_VISION_HIP) || defined(STRIX_QWEN_VISION_CUDA)
+struct Agreement {
+    double cos_min = 1.0, rel_l2 = 0.0;
+};
+Agreement compare(const std::vector<float>& device, const std::vector<float>& host, std::size_t width) {
+    if (device.size() != host.size() || width == 0 || host.size() % width != 0) throw std::runtime_error("gate: extents differ");
+    Agreement a;
+    double diff = 0.0, norm = 0.0;
+    for (std::size_t r = 0; r < host.size() / width; ++r) {
+        double dot = 0.0, dd = 0.0, hh = 0.0;
+        for (std::size_t j = r * width; j < (r + 1) * width; ++j) {
+            const double d = device[j], h = host[j];
+            dot += d * h; dd += d * d; hh += h * h;
+            diff += (d - h) * (d - h); norm += h * h;
+        }
+        a.cos_min = std::min(a.cos_min, dd > 0.0 && hh > 0.0 ? dot / std::sqrt(dd * hh) : (dd == hh ? 1.0 : 0.0));
+    }
+    a.rel_l2 = norm > 0.0 ? std::sqrt(diff / norm) : std::sqrt(diff);
+    return a;
+}
+
+int gate(int argc, char** argv) {
+    if (argc < 4) throw std::invalid_argument("gate MMPROJ.gguf IMAGE [--cos-min C] [--rel-max R]");
+    double cos_min = 0.999, rel_max = 0.02;
+    for (int i = 4; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--cos-min" && i + 1 < argc) cos_min = std::stod(argv[++i]);
+        else if (a == "--rel-max" && i + 1 < argc) rel_max = std::stod(argv[++i]);
+        else throw std::invalid_argument("unknown option " + a);
+    }
+    Tower tower(argv[2]);
+    qv::VisionAdapter adapter(tower.model, tower.sha, qv::qwen4_35b_a3b_binding());
+    vis::EncoderWeights weights;
+    adapter.bind(tower.source, weights);
+    const vis::EncoderConfig config = adapter.config();
+    const vis::DecodeLimits limits;
+    const std::vector<std::byte> file = read_bytes(argv[3], limits.max_bytes);
+    const vis::Image image = vis::decode(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(file.data()), file.size()), limits);
+    const vis::PatchGrid grid = adapter.patches(image);
+    const vis::PositionInputs positions = adapter.positions(config, weights, grid);
+    std::string why;
+#if defined(STRIX_QWEN_VISION_HIP)
+    if (!vis::hip_supported(config, &why)) throw std::runtime_error("gate: the HIP tower does not take this shape: " + why);
+    vis::Encoder device(config);
+    const char* backend = "hip";
+#else
+    if (!vis::cuda_supported(config, &why)) throw std::runtime_error("gate: the CUDA tower does not take this shape: " + why);
+    vis::CudaEncoder device(config);
+    const char* backend = "cuda";
+#endif
+    using clock = std::chrono::steady_clock;
+    const auto t0 = clock::now();
+    device.load(weights);
+    const auto t1 = clock::now();
+    const vis::EncoderOutput dev_hidden = device.encode(grid, positions);
+    const std::vector<float> dev_rows = adapter.project_f32(dev_hidden, grid, device);
+    const auto t2 = clock::now();
+    vis::ReferenceEncoder host(config, weights);
+    const vis::EncoderOutput host_hidden = host.encode(grid, positions);
+    const std::vector<float> host_rows = adapter.project_f32(host_hidden, grid, host);
+    const auto t3 = clock::now();
+    const Agreement h = compare(dev_hidden.hidden, host_hidden.hidden, tower.model.width);
+    const Agreement r = compare(dev_rows, host_rows, tower.model.projection);
+    const bool pass = r.cos_min >= cos_min && r.rel_l2 <= rel_max;
+    const auto ms = [](clock::time_point a, clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    std::printf("qwen4 vision gate %s: image %dx%d, %ux%u patches, %zu rows | tower cos_min %.7f rel_l2 %.3e | rows cos_min %.7f rel_l2 %.3e"
+                " | load %.0f ms, device encode %.0f ms, host %.0f ms | arithmetic %s | %s (cos >= %g, rel <= %g)\n",
+                backend, image.width, image.height, grid.grid_w, grid.grid_h, host_rows.size() / tower.model.projection, h.cos_min, h.rel_l2,
+                r.cos_min, r.rel_l2, ms(t0, t1), ms(t1, t2), ms(t2, t3), device.arithmetic(), pass ? "PASS" : "FAIL", cos_min, rel_max);
+    return pass ? 0 : 3;
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -162,6 +247,9 @@ int main(int argc, char** argv) {
         if (mode == "describe" && argc == 3) return describe(argv[2]);
         if (mode == "encode") return encode(argc, argv);
         if (mode == "expand") return expand(argc, argv);
+#if defined(STRIX_QWEN_VISION_HIP) || defined(STRIX_QWEN_VISION_CUDA)
+        if (mode == "gate") return gate(argc, argv);
+#endif
         std::fprintf(stderr, "usage: %s describe MMPROJ.gguf\n       %s encode MMPROJ.gguf IMAGE OUT.rows [--f32 F] [--patches F] [--hidden F] [--grid F]\n",
                      argv[0], argv[0]);
         return 2;

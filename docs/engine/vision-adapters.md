@@ -364,10 +364,24 @@ M-RoPE: a text token takes the next position on all three axes; an image span st
 1D positions, so the text path is unchanged. Generated tokens sit at `index + delta` (delta = next position - prompt
 length). The host test compares these with the reference rope-index formula on a two-image prompt.
 
-Open: the language model does not yet rotate with per-row (t, h, w) positions (the HIP and CUDA rotary tables are
-indexed by one position per row), so the splice, the `strix-hip-decode-token` CLI and the server's `image_url` parts
-are not wired; the Qwen4 projector file is not on the nodes (the `Qwen3.8-Flash-Next` file there has projection 2560
-and is refused).
+Engine side (shared hooks, any family; Qwen binds them from its spec in `src/qwen/vision/qwen_image_binding.hpp`):
+
+| Piece | Shared home |
+| --- | --- |
+| Prompt plan (vocabulary ids, rows, spans, KV-aligned (t, h, w) positions) | `include/strix/vision/image_prompt.hpp` (`plan_image_prompt`: API virtual ids + `EmbedTable`, or rows files) |
+| Embedding-stage rows splice | HIP `ScopedHipEmbedRows` (`strix/hip_embedding_launcher.hpp`), CUDA `cuda_core::ImageRowSplice` (`strix/cuda/image_rows.hpp`) |
+| Per-row rotary table | HIP `HipRotaryRows` (`strix/hip_rotary_rows.hpp`, read by the existing rotary table interface), CUDA `cuda_core::gather_rotary_rows` |
+| Run helpers | HIP `HipImagePrompt` (`strix/hip_image_prompt.hpp`), CUDA `qwen_prefill::ScopedImagePrompt` |
+| Server bridge | `qwen_vision::make_serve_vision_stack` on `vision::ApiMediaBridge` (axes 3) |
+
+Entry points: `strix-hip-decode-token --image-rows FILE` (repeatable), `strix-cuda-qwen-logits ... --image-rows FILE`,
+`strix-hip-decode-token --http-serve --vision MMPROJ` and `strix-cuda-qwen-serve --vision MMPROJ` (OpenAI `image_url`
+parts, base64 / data URLs; remote URLs follow the shared fetch policy, off by default). Image requests run eager, one
+at a time, outside the prefix and session caches. Device tower gate: `strix-qwen4-vision-{hip,cuda} gate MMPROJ IMAGE`.
+
+Compressed index-key pool: the model pools each group of `compress_ratio` KV rows (mean, norm) and rotates the pooled
+key with the cos / sin of the group's first row at its full (t, h, w) position. Both engines' pool kernels rotate a group
+at table row `group * ratio`, so the per-row table gives that rule unchanged (host test `qwen-vision`).
 
 ## Image rows in the language model prefill
 

@@ -438,6 +438,8 @@ struct HipMtpRuntime::Impl {
         std::uint32_t requested=0,depth=0,k=0;float min_probability=0.0F;
         std::function<bool(std::span<const float>)> keep;
         spec::MtpDepthPolicy policy;
+        std::span<const std::uint32_t> lookup_prefix;
+        spec::MtpConfidenceDepth confidence;
         bool device_draft=false,stop=false;
         const std::uint16_t* hidden=nullptr;
     } cs;
@@ -449,9 +451,14 @@ struct HipMtpRuntime::Impl {
     }
     // False: nothing to draft (depth 0).
     bool chain_begin(std::uint32_t depth,float min_probability,
-        const std::function<bool(std::span<const float>)>& keep_drafting,spec::MtpDepthPolicy policy={}) {
+        const std::function<bool(std::span<const float>)>& keep_drafting,spec::MtpDepthPolicy policy={},
+        std::span<const std::uint32_t> lookup_prefix={},spec::MtpConfidenceDepth confidence={}) {
         require(draft && checkpoint.live() && !active && !validation && candidates.empty() &&
             depth<=owner->budget().maximum_candidate_depth,"MTP draft chain requires a fresh bounded proposal");
+        require(lookup_prefix.empty() || (lookup_prefix.size()<depth && !sampler),
+            "MTP lookup prefix needs a remaining greedy head step");
+        require(!confidence.enabled() || (!sampler && depth<=confidence.limit(depth)),
+            "MTP confidence depth requires a bounded greedy head chain");
         sampled.clear();
         if(!depth) {owner->settle_deferred();return false;}
         if(policy.fixed()) {
@@ -464,13 +471,17 @@ struct HipMtpRuntime::Impl {
         // completion reads their first-error status with its own.
         validation.emplace(owner->admit_native_entry(true));
         try {
-            for(std::uint32_t k=0;k<depth;++k) preflight(next_source+k,k?0U:checkpoint.pending,true);
+            for(std::uint32_t k=0;k<depth;++k) {
+                const auto input=k==0U?checkpoint.pending:k<=lookup_prefix.size()?lookup_prefix[k-1U]:0U;
+                preflight(next_source+k,input,true);
+            }
             validate_ticket(*checkpoint.anchor);owner->mark_submitted();
         } catch(...) {validation.reset();throw;}
         ++epoch;active=true;
         try {
             void* stream=owner->stream();
             cs=ChainState{};cs.requested=cs.depth=depth;cs.min_probability=min_probability;cs.keep=keep_drafting;cs.policy=policy;
+            cs.lookup_prefix=lookup_prefix;cs.confidence=confidence;
             cs.hidden=reinterpret_cast<const std::uint16_t*>(owner->view(HipMtpBuffer::hidden0).address);
             copy(owner->view(HipMtpBuffer::wide_current),checkpoint.anchor->view());
             draft->begin_chain();
@@ -494,8 +505,9 @@ struct HipMtpRuntime::Impl {
             const auto k=cs.k;
             {
                 const auto c=context(next_source+k);
-                if(k) launch_hip_mtp_embedding_device(c,draft->device_token(k-1U),stream);
-                else launch_hip_mtp_embedding(c,checkpoint.pending,stream);
+                if(!k) launch_hip_mtp_embedding(c,checkpoint.pending,stream);
+                else if(k<=cs.lookup_prefix.size()) launch_hip_mtp_embedding(c,cs.lookup_prefix[k-1U],stream);
+                else launch_hip_mtp_embedding_device(c,draft->device_token(k-1U),stream);
                 if(!forms.fusion) launch_hip_mtp_input_fusion(fusion(),stream);
                 else launch_hip_mtp_input_fusion_draft(fusion(),stream);
                 stage_mark(0);
@@ -512,6 +524,11 @@ struct HipMtpRuntime::Impl {
                 stage_mark(7);
                 launch_hip_mtp_inject(c,MtpInjectRole::mlp,stream);stage_mark(8);
                 copy(owner->view(HipMtpBuffer::wide_current),owner->view(HipMtpBuffer::wide_next));stage_mark(9);
+                if(k<cs.lookup_prefix.size()) {
+                    // This step only builds the causal state for the next input.
+                    draft->record_token(k,cs.lookup_prefix[k]);
+                    return true;
+                }
                 hyper(c,MtpHyperRole::head,stream);stage_mark(10);
                 draft->launch(hidden,k,stream);stage_mark(11);
                 if(device_draft) {
@@ -540,6 +557,13 @@ struct HipMtpRuntime::Impl {
     bool chain_after_step() {
         try {
             const auto k=cs.k++;
+            if(k<cs.lookup_prefix.size()) return true;
+            if(cs.confidence.enabled()) {
+                draft->wait_step(k,batch_stream?static_cast<void*>(batch_stream):owner->stream());
+                if(!cs.confidence.accepts(draft->probability(k))) {
+                    cs.depth=k;cs.stop=true;return false;
+                }
+            }
             if(cs.policy.needs_step_reply(k+1U,cs.requested,cs.min_probability>0.0F || bool(cs.keep))) {
                 if(!sampler || cs.device_draft) draft->wait_step(k,batch_stream?static_cast<void*>(batch_stream):owner->stream());
                 host_phase_mark("2w draft step wait");
@@ -564,7 +588,8 @@ struct HipMtpRuntime::Impl {
                 draft_device->finish(*sampler,depth,sampled);
                 for(std::uint32_t k=0;k<depth;++k) draft->record_token(k,sampled[k].token);
             }
-            auto tokens=draft->read(depth);
+            auto tokens=draft->read(cs.k);
+            tokens.resize(depth);
             for(std::uint32_t k=0;k<depth;++k) ple_window_warm::draft(k,tokens[k]); // rows not warmed per step
             probabilities.resize(depth);runner_ups.resize(depth);
             for(std::uint32_t k=0;k<depth;++k) {probabilities[k]=draft->probability(k);runner_ups[k]=draft->runner_up_probability(k);}
@@ -579,7 +604,7 @@ struct HipMtpRuntime::Impl {
                     static_cast<unsigned long long>(next_source),k,tokens[k],bits,bits2,second,q,probabilities[k]);
                 else std::fprintf(stderr,"draft at=%llu k=%u token=%u p=%08x p2=%08x\n",static_cast<unsigned long long>(next_source),k,tokens[k],bits,bits2);
             }
-            active=false;next_source+=depth;stats.full_forward_rows+=depth;validation.reset();
+            active=false;next_source+=cs.k;stats.full_forward_rows+=cs.k;validation.reset();
             // Row zero is the pending cycle input at base_source, as in read_greedy_token.
             checkpoint.first_cache_reusable=true;candidates=tokens;return tokens;
         } catch(...) {failure();throw;}
@@ -968,11 +993,12 @@ std::vector<std::uint32_t> HipMtpRuntime::propose_chain(const QualifiedMtpDraftP
 }
 bool HipMtpRuntime::propose_chain_begin(const QualifiedMtpDraftPlan& plan,const ActivatedMtpDraftPlan& activated,
     const SerialSessionContext& target,const DraftProposalStateContext& proposal,std::uint32_t depth,float min_probability,
-    const std::function<bool(std::span<const float>)>& keep_drafting,spec::MtpDepthPolicy policy) {
+    const std::function<bool(std::span<const float>)>& keep_drafting,spec::MtpDepthPolicy policy,
+    std::span<const std::uint32_t> lookup_prefix,spec::MtpConfidenceDepth confidence) {
     auto& p=*impl_;p.qualification(plan,activated);
     validate_mtp_draft_proposal_phase(p.owner->binding(),proposal,target,DraftProposalStatePhase::proposal_active);
     require(p.checkpoint.live() && same_session(target,p.checkpoint.anchor->committed_session()),"MTP draft chain does not match its native cycle");
-    return p.chain_begin(depth,min_probability,keep_drafting,policy);
+    return p.chain_begin(depth,min_probability,keep_drafting,policy,lookup_prefix,confidence);
 }
 namespace {
 bool draft_batch_env_branches() {
@@ -1001,7 +1027,7 @@ MtpDraftBatchDecline HipMtpRuntime::draft_batch_decline() const noexcept {
     if(p.sampler) return D::sampled;
     if(p.cs.device_draft) return D::device_draft;
     // A keep callback (cost-model chain cut, ordinary cycles only) is never batched.
-    if(p.cs.keep) return D::keep;
+    if(p.cs.keep || !p.cs.lookup_prefix.empty()) return D::keep;
     if(p.cs.stop) return D::stopped;
     if(p.cs.k>=p.cs.requested) return D::depth;
     if(p.batch_stream) return D::busy;

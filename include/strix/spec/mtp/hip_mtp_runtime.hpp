@@ -129,9 +129,13 @@ public:
     // and after_step() (false: the chain stops), then finish() for the drafts. Each session's launches and
     // waits are exactly those of propose_chain for the adaptive policy. Fixed
     // greedy chains feed the device slots and collect their replies at finish.
+    // An opt-in lookup prefix is borrowed until finish; its known tokens seed
+    // the unused head steps. An enabled confidence depth stops at the first
+    // head step below its threshold.
     [[nodiscard]] bool propose_chain_begin(const QualifiedMtpDraftPlan&,const ActivatedMtpDraftPlan&,
         const SerialSessionContext&,const DraftProposalStateContext&,std::uint32_t depth,float min_probability=0.0F,
-        const std::function<bool(std::span<const float>)>& keep_drafting={},spec::MtpDepthPolicy={});
+        const std::function<bool(std::span<const float>)>& keep_drafting={},spec::MtpDepthPolicy={},
+        std::span<const std::uint32_t> lookup_prefix={},spec::MtpConfidenceDepth confidence={});
     [[nodiscard]] bool propose_chain_launch_step();
     [[nodiscard]] bool propose_chain_after_step();
     [[nodiscard]] std::vector<std::uint32_t> propose_chain_finish();

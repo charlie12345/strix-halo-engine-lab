@@ -83,6 +83,21 @@ greedy selection. They are described in [sampled-decoding.md](../decode/sampled-
 
 ### Context n-gram extension of the draft chain
 
+The HIP CLI and HTTP server also accept `--mtp-ngram-draft=first` with
+greedy MTP prefix windows. The request's prompt and committed output are
+searched before drafting. A full match supplies all candidates. For a short
+match, the MTP chain consumes the copied tokens and predicts the remaining
+candidates. A miss leaves the usual MTP chain available. The target verifies
+the entire proposed prefix, including the copied tokens.
+
+`--mtp-confidence-cut=0.9` is an independent opt-in for `--profile fast`
+and `--profile turbo`. It bounds the proposal to seven candidates and stops
+the head at the first top-token probability below the threshold, discarding
+that candidate. The threshold is inclusive and accepts values in `[0, 1]`.
+It can be combined with lookup-first and applies only to MTP head candidates.
+Omitting the flag keeps the incumbent depth policy. Sampled and constrained
+requests use their existing proposal paths.
+
 `--mtp-ngram-draft[=on|off|auto]` lets the context continue a draft chain that stopped early. The default is
 `auto` (D-055): it runs wherever it is admissible (`--mtp-draft-chain`, prefix target windows, greedy
 selection, one request, the D-022 controller; in the HTTP server per request) and stays off elsewhere (sampling,

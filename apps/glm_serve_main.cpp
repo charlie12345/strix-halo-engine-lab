@@ -589,7 +589,8 @@ struct EngineOps {
     std::uint32_t prefill_turbo(std::uint32_t slot, std::span<const std::uint32_t> tokens) {
         if (!turbo_prefill_pair)
             throw gs::ProtocolError("control channel: TURBO prefill without pair agreement");
-        const strix::glm::pf::wmma_x::ProfileScope scope(true);
+        const auto& levers = strix::glm::pf::wmma_x::request_levers(true);
+        const strix::levers::RequestScope scope(levers);
         return prefill_mtp(slot, tokens, 0, true);
     }
 

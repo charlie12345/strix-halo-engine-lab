@@ -60,7 +60,7 @@ class HipPrefillPool {
     int device_ = -1;
 public:
     // Only setup may allocate. Execution always checks the existing reservation.
-    void* get(std::uint64_t need, const char* label, bool setup = false, bool zero = false) {
+    void* get(std::uint64_t need, const char* label, bool setup = false, bool zero = false, bool allow_oom = false) {
         const std::lock_guard lock(mutex_);
         const auto device = hip_prefill_device();
         if (data_ && (device != device_ || (need > bytes_ && !setup)))
@@ -71,7 +71,9 @@ public:
                 if (status != hipSuccess) throw std::runtime_error(std::string(label) + ": " + hipGetErrorString(status));
             };
             void* allocation = nullptr;
-            check(hipMalloc(&allocation, need));
+            const auto allocation_status = hipMalloc(&allocation, need);
+            if (allow_oom && allocation_status == hipErrorOutOfMemory) return nullptr;
+            check(allocation_status);
             if (zero) {
                 const auto status = hipMemset(allocation, 0, need);
                 if (status != hipSuccess) { (void)hipFree(allocation); check(status); }

@@ -36,6 +36,21 @@ arms bound by the backend and target-only decode. Qwen dense CUDA can batch MTP
 catch-up and each draft depth across lanes with the shared round proposal hook.
 Bindings without the batched hook can still propose per lane.
 
+On the HIP MTP cohort route (Qwen Flash-family targets), a draft round of two or more lanes
+runs draft step k of every open lane as one multi-row launch by default. This uses the
+multi-session draft batch, whose rows are bitwise equal to each lane's own chain. Before this,
+each lane drafted alone on its own stream and every lane read the draft layer and head again.
+A lane the batch cannot run (sampled drafts, another kernel branch) drafts alone, and the
+shared-execution witness records why (`draft_declines`). Use `STRIX_COHORT_DRAFT_BATCH=0` to
+restore per-lane chains. `STRIX_MTP_DRAFT_BATCH=0|1` still decides every route.
+
+`STRIX_MTP_CONTINUATION=1` opts in to two alternating acceptance slots per session in
+greedy known-prefix windows, including served cohorts. The next draft reads the
+device packet after its producer event and after predictor reconciliation. The host
+collects the earlier packet during the next cycle's commit. The cohort scheduler's
+keep still controls which rows can commit and whether a packet can seed a later draft.
+Qualify device identity and overlap before changing the default.
+
 The lane selector handles bindings whose speculative windows run one lane per forward.
 On bindings that expose the cap, set `STRIX_SERVE_LANE_SPEC_MAX_LIVE` at server start. Above the cap it runs a cohort
 round. With `CohortConfig::LaneSpeculation::select_by_live`, it measures
@@ -214,6 +229,7 @@ tokens are compared with its own single-request run.
 | `STRIX_COHORT_ROWS=16\|32` | Global row budget per cycle: chunks of up to 8 rows in one stream of steps. |
 | `STRIX_COHORT_WIDE=gdn,qsa,head,moe,combine,inject\|all` | With a budget: the listed steps once for all chunks' rows (9..32). |
 | `STRIX_COHORT_GDN_SEGMENTS=0`, `STRIX_COHORT_DRAFT_INTERLEAVE=0` | Per-session GDN prepare/recurrence; one draft chain after another. |
+| `STRIX_COHORT_DRAFT_BATCH=0` | Served cohort route: each lane's MTP draft chain runs alone on its own stream. By default, a round of two or more lanes runs as one multi-row draft launch per step, bitwise equal per lane. |
 | `STRIX_COHORT_SHARED_ACT_MERGED=0` | Shared-expert activation and scalar gate as one launch per session instead of one launch for the rows of every session (default; bitwise equal per row, measured 5.4 ms per cycle at 8 sessions, 1 ms at 2). A/B name `sharedact`. |
 | `STRIX_COHORT_QSA_SEGMENTS=1` | State-free QSA sub-parts once for all rows (neutral). |
 | `STRIX_COHORT_AB=1`, `STRIX_COHORT_AB_OFF=gdnseg,qsaseg,combine,draft,gdn,...` | Measurement: odd cohort cycles run without the listed features (wide families by name); mean cycle ms, tokens and tok/s per parity at exit. |

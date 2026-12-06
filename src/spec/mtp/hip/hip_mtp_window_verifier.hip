@@ -3,6 +3,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/host_phase_timing.hpp"
 #include "strix/spec/mtp/hip_mtp_window_verifier.hpp"
+#include "strix/spec/mtp/mtp_window_schedule.hpp"
 #include "strix/spec/mtp/hip_mtp_head_spec.hpp"
 #include "strix/spec/mtp/mtp_payload_geometry.hpp"
 #include "strix/spec/verify/mtp_target_window_policy.hpp"
@@ -135,6 +136,7 @@ struct HipMtpWindowVerifier::Impl {
         std::array<std::shared_ptr<HipMtpTargetWindowCapture>,4> captures;
         std::uint32_t rows=0;
         std::shared_ptr<void> greedy_partials,greedy_replies;
+        std::shared_ptr<HipMtpDeviceAccept> device_accept;
         bool warmed=false; // first window of an owner pays one-time admission and first-touch costs
     };
     std::shared_ptr<HipMtpTargetHidden> target;
@@ -157,6 +159,65 @@ struct HipMtpWindowVerifier::Impl {
     std::vector<double> external;
     bool timing_independent=false;
     std::vector<float> sampled_logits;
+    struct DeviceAccept {
+        HipMtpDeviceAccept* owner = nullptr;
+        std::uint64_t epoch = 0;
+    };
+    spec::MtpContinuationEpochs continuation_epochs;
+    std::array<std::shared_ptr<HipMtpDeviceAccept>, 2> continuation_slots;
+    DeviceAccept arm_device_accept(Owner& owner,HipMtpTargetWindowCapture& capture,
+        std::uint64_t position,std::uint32_t pending,std::span<const std::uint32_t> candidates,std::uint32_t rows,
+        std::uint32_t budget,std::span<const std::uint32_t> eos,const HipMtpResidentDraft* resident=nullptr) {
+        const bool overlap=hip_mtp_continuation_enabled();
+        const auto drafts=resident ? rows-1U : candidates.size();
+        if((!overlap && !hip_mtp_device_accept_enabled()) || !owner.greedy_replies ||
+            !HipMtpDeviceAccept::fits(drafts,eos.size())) return {};
+        DeviceAccept accept;
+        if(overlap) {
+            const auto occupied=[](const auto& slot) { return slot && (slot.use_count()!=1 || !slot->ready_for_reuse()); };
+            const auto reservation=continuation_epochs.reserve({occupied(continuation_slots[0]),occupied(continuation_slots[1])});
+            if(!reservation.epoch) return {};
+            auto& slot=continuation_slots[reservation.slot];
+            if(!slot) slot=std::make_shared<HipMtpDeviceAccept>();
+            accept={slot.get(),reservation.epoch};
+        } else {
+            if(!owner.device_accept) owner.device_accept=std::make_shared<HipMtpDeviceAccept>();
+            accept={owner.device_accept.get(),0U};
+        }
+        capture.set_device_acceptance([=](const auto* replies,const auto* control,void* stream) {
+            if(resident) accept.owner->enqueue_resident(replies,control,stream,position,pending,resident->tokens,
+                rows-1U,rows,budget,eos,accept.epoch);
+            else accept.owner->enqueue(replies,control,stream,position,pending,candidates,rows,budget,eos,accept.epoch);
+        });
+        return accept;
+    }
+    // The target window already provides checked mapped greedy replies. Its
+    // authoritative host keep can commit while the independent packet copies.
+    static HipMtpDeviceSeed continue_device_accept(DeviceAccept accept,const Owner& owner,
+        std::uint64_t position,std::span<const std::uint32_t> candidates,std::span<const std::uint32_t> selected,
+        std::uint32_t active,std::uint32_t budget,std::span<const std::uint32_t> eos,std::uint32_t keep) {
+        const auto verified=static_cast<std::uint32_t>(spec::greedy_verified_rows(
+            candidates,selected,std::min(active,budget),eos));
+        require(verified!=0U,"MTP continuation requires a verified greedy prefix");
+        const auto input=selected[verified-1U];
+        const spec::DeviceWindowAcceptPlan plan{position+verified,input,verified-1U,
+            recur::commit_gdn_slot_prefix(owner.window->deferred_gdn_control(),verified),
+            verified==budget || std::find(eos.begin(),eos.end(),input)!=eos.end()};
+        auto seed=accept.owner->continuation({plan,accept.epoch,plan.next_position-1U},keep,true);
+        if(!seed.packet) {
+            seed.collect_feedback();
+            return {};
+        }
+        return seed;
+    }
+    static void validate_device_accept(const spec::DeviceWindowAcceptPlan& plan,std::uint64_t position,
+        std::span<const std::uint32_t> selected,std::uint32_t budget,std::span<const std::uint32_t> eos) {
+        const auto n=plan.commit.pending_rows;
+        require(n && n<=selected.size() && n<=budget && plan.accepted==n-1U &&
+            plan.next_position==position+n && plan.next_input==selected[n-1U] &&
+            plan.terminal==(n==budget || std::find(eos.begin(),eos.end(),plan.next_input)!=eos.end()),
+            "MTP device acceptance plan disagrees with the verified frontier");
+    }
     HipMtpTargetWindowCapture::TransactionSelection transaction_selection(MtpSelectionTransaction& transaction,
         void* stream,std::span<const std::uint32_t> candidates,std::uint32_t rows,std::uint32_t budget,
         std::span<const std::uint32_t> eos) {
@@ -230,9 +291,10 @@ struct HipMtpWindowVerifier::Impl {
     // Legacy selection refusal consumes its row zero. Packed slot windows can also
     // discard the whole tentative suffix and keep the exact previous frontier.
     std::uint32_t commit_window_prefix(Owner* owner,SerialSessionContext& session,const SerialSessionContext& previous,
-                                       std::uint32_t rows,std::uint32_t n_keep,bool allow_empty=false) {
+                                       std::uint32_t rows,std::uint32_t n_keep,bool allow_empty=false,
+                                       const GdnWindowControl* planned=nullptr) {
         const auto committed=allow_empty?n_keep:std::max(1U,n_keep);
-        owner->window->commit_prefix(committed);last=owner;
+        owner->window->commit_prefix(committed,planned);last=owner;
         if(resources.qsa_committed_pool) resources.qsa_committed_pool->commit(false,previous.next_position+committed);
         if(committed==0U) {
             session=previous;
@@ -326,7 +388,7 @@ struct HipMtpWindowVerifier::Impl {
                     "YaRN MTP verifier arithmetic is not serial equivalent; refused before mutation");
             if(target->model().rotary_identity().descriptor().mode()==RotaryMode::yarn)
                 std::fprintf(stderr,"mtp-window-arms %s\n",candidate->arithmetic_witness().c_str());
-            owners.push_back({candidate,{},candidate->logical_rows(),{},{},false});
+            owners.push_back({candidate,{},candidate->logical_rows(),{},{},{},false});
         }
         window=owners.back().window;
         prefix=window->defers_state();
@@ -677,6 +739,8 @@ public:
         std::vector<std::uint32_t> inputs;
         SerialSessionContext previous;
         std::shared_ptr<HipMtpTargetWindowCapture> capture;
+        Impl::DeviceAccept accept;
+        const spec::DeviceWindowAcceptPlan* plan=nullptr;
     };
     explicit CohortPass(std::span<const HipMtpCohortVerifyRequest> q):requests(q),prepared(q.size()) {}
     CohortPass(const CohortPass&)=delete;
@@ -684,7 +748,9 @@ public:
     ~CohortPass() {
         if(pending) try {fail();} catch(...) {} // released before its commit
         // The selections borrow the requests' spans: never leave them attached past the pass.
-        for(auto& x:prepared) if(x.capture) {x.capture->set_row_selection({});x.capture->set_transaction_selection({});}
+        for(auto& x:prepared) if(x.capture) {
+            x.capture->set_row_selection({});x.capture->set_transaction_selection({});x.capture->set_device_acceptance({});
+        }
         for(const auto& q:requests) if(q.transaction) q.transaction->discard();
     }
     // Every member of a failed pass: as an exception inside verify_cohort.
@@ -715,6 +781,7 @@ std::vector<HipMtpVerifiedTargetRows> HipMtpWindowVerifier::verify_cohort(std::s
     for(std::size_t a=0;a<requests.size();++a) {
         const auto& q=requests[a];
         keep[a] = q.transaction ? static_cast<std::uint32_t>(pass->provisional[a]->selection_prefix()->decided_rows)
+            : pass->prepared[a].plan ? pass->prepared[a].plan->commit.pending_rows
             : std::max(1U, static_cast<std::uint32_t>(spec::greedy_verified_rows(
                 q.candidates, pass->selected[a], std::min(q.rows, q.budget), q.eos)));
     }
@@ -789,6 +856,10 @@ std::shared_ptr<HipMtpWindowVerifier::CohortPass> HipMtpWindowVerifier::forward_
         }
         if(sampler) p.capture->set_row_selection(i.sampled_selection(sampler,session.next_position+1U,p.capture->source_stream(),
             q.rows,std::min(q.rows,q.budget),q.drafts,q.eos));
+        if(!sampler && !q.transaction) {
+            const auto rows=q.active_rows?q.active_rows:(q.slot_rows?q.slot_rows:q.rows);
+            p.accept=i.arm_device_accept(*owner,*p.capture,session.next_position,pending,q.candidates,rows,q.budget,q.eos);
+        }
     }
     for(const auto& p:prepared) p.impl->fence_previous_owner(p.owner);
     for(std::size_t a=0;a<requests.size();++a){prepared[a].previous=*requests[a].session;prepared[a].impl->busy=true;}
@@ -818,6 +889,11 @@ std::shared_ptr<HipMtpWindowVerifier::CohortPass> HipMtpWindowVerifier::forward_
             auto& selected=pass->selected[a];selected.reserve(rows);
             for(std::uint32_t row=0;row<(provisional->selection_prefix()?provisional->selection_prefix()->decided_rows:rows);++row)selected.push_back(provisional->predicted_token(row));
             i.limit_to_sampled_rows(i.target->token_sampler(),selected);
+            auto& p=prepared[a];
+            if(p.accept.owner && !p.accept.epoch) {
+                p.plan=&p.accept.owner->collect();
+                Impl::validate_device_accept(*p.plan,p.previous.next_position,selected,q.budget,q.eos);
+            }
             pass->provisional[a]=std::move(provisional);
         }
     } catch(...) {
@@ -858,10 +934,16 @@ std::vector<HipMtpVerifiedTargetRows> HipMtpWindowVerifier::commit_cohort(std::s
             log_verification_rows(q.initial->source_position(),rows,active,q.candidates,selected,q.probabilities,k,q.eos,q.budget);
             // Never promote a ticket or emit an ID for an undecided row-zero failure (n_keep 0).
             if(q.transaction)result.selection_failure=provisional->selection_prefix()->selection_failure;
-            i.commit_window_prefix(p.owner,session,p.previous,rows,n_keep,q.slot_rows!=0U);
+            const auto* plan=p.plan && n_keep==p.plan->commit.pending_rows?&p.plan->commit:nullptr;
+            // The outer scheduler's keep is authoritative, including a zero
+            // keep on a cancelled lane. Authorize a handoff only on equality.
+            if(p.accept.epoch) result.device_seed=Impl::continue_device_accept(p.accept,*p.owner,
+                p.previous.next_position,q.candidates,selected,active,q.budget,q.eos,n_keep);
+            i.commit_window_prefix(p.owner,session,p.previous,rows,n_keep,q.slot_rows!=0U,plan);
             if(n_keep)result.committed_rows=i.target->accept_verified_prefix(provisional,*q.initial,session,n_keep);
             result.emitted_tokens.assign(selected.begin(),selected.begin()+n_keep);
             result.accepted_candidates=k;result.accepted_window=n_keep==rows;
+            if(plan) result.device_seed=p.accept.owner->seed(n_keep);
             if(q.transaction) {result.selection_receipt=q.transaction->seal();
                 require(result.selection_receipt->size()==n_keep && result.committed_rows.size()==n_keep,"MTP cohort receipt lengths differ");}
             if(!q.transaction && !result.discarded_slot && q.probabilities.size()==q.candidates.size())
@@ -871,7 +953,7 @@ std::vector<HipMtpVerifiedTargetRows> HipMtpWindowVerifier::commit_cohort(std::s
             if(i.costs) i.costs->exclude();
             provisional.reset();
             natives[a]={};
-            p.capture->set_row_selection({});p.capture->set_transaction_selection({});
+            p.capture->set_row_selection({});p.capture->set_transaction_selection({});p.capture->set_device_acceptance({});
             p.capture.reset();
             i.busy=false;
         }
@@ -1107,10 +1189,26 @@ std::vector<HipMtpWindowOptionStats> HipMtpWindowVerifier::option_stats() const 
 bool HipMtpWindowVerifier::policy_selection_admitted() const noexcept {
     return std::all_of(impl_->owners.begin(),impl_->owners.end(),[](const auto& o){return o.window->policy_selection_admitted();});
 }
+std::uint32_t HipMtpWindowVerifier::resident_rows(const SerialSessionContext& session,std::uint32_t drafts,
+    std::uint32_t budget) const noexcept {
+    const auto& i=*impl_;
+    if(!i.prefix || i.target->token_sampler() || hip_mtp_full_chain_diagnostic() || i.survival) return 0U;
+    const auto capacity=std::min(i.resources.session_state_layout->context_tokens,i.target->model().effective_max_positions());
+    const spec::MtpResidentWindowLimits limits{drafts,budget,session.next_position,capacity,
+        session.arithmetic_lineage.intervals.size()<i.maximum_history_intervals};
+    for(auto at=i.owners.rbegin();at!=i.owners.rend();++at)
+        if(spec::mtp_resident_window_fits(at->rows,limits) && i.width_admitted(at->rows) &&
+            at->window->supports_mtp_resident_inputs() && std::any_of(at->captures.begin(),at->captures.end(),
+                [](const auto& capture){return capture->ready_for_reuse();}))
+            return at->rows;
+    return 0U;
+}
+
 HipMtpVerifiedTargetRows HipMtpWindowVerifier::verify(SerialSessionContext& session,DirectLaunchDispatcher& dispatcher,
     const HipMtpTargetHiddenTicket& initial,std::span<const std::uint32_t> candidates,
     std::uint32_t budget,std::span<const std::uint32_t> eos,std::span<const float> probabilities,
-    std::span<const TokenDraft> drafts,std::span<const float> runner_ups,MtpSelectionTransaction* transaction) {
+    std::span<const TokenDraft> drafts,std::span<const float> runner_ups,MtpSelectionTransaction* transaction,
+    const HipMtpResidentDraft* resident) {
     auto& i=*impl_;
     struct DiscardAttempt {MtpSelectionTransaction* t;~DiscardAttempt(){if(t)t->discard();}} discard_attempt{transaction};
     // Matched-position diagnostics: execute a physical owner, but commit only one
@@ -1149,7 +1247,12 @@ HipMtpVerifiedTargetRows HipMtpWindowVerifier::verify(SerialSessionContext& sess
     const bool history=session.arithmetic_lineage.intervals.size()<i.maximum_history_intervals;
     const bool survival=i.survival && probabilities.size()==candidates.size();
     Impl::Option* option=nullptr;Impl::Owner* owner=nullptr;
-    if(survival) {
+    if(resident) {
+        require(!transaction && candidates.empty() && resident->position==session.next_position,
+            "MTP resident verify requires the fixed greedy frontier");
+        owner=i.owner_of(resident_rows(session,resident->count,budget));
+        require(owner,"MTP resident window lost admission");
+    } else if(survival) {
         option=i.survival_choose(probabilities,runner_ups,candidates.size(),[&](const Impl::Option& o){
             return i.width_admitted(o.owner->rows) && budget>=o.active && room>=o.owner->rows && history && !candidates.empty();});
         owner=option?option->owner:nullptr;
@@ -1183,7 +1286,9 @@ HipMtpVerifiedTargetRows HipMtpWindowVerifier::verify(SerialSessionContext& sess
         else i.observe(window?owner:nullptr,emitted);
     };
     std::shared_ptr<HipMtpTargetWindowCapture> capture;
-    struct ClearSelection {std::shared_ptr<HipMtpTargetWindowCapture>& c;~ClearSelection(){if(c){c->set_row_selection({});c->set_transaction_selection({});}}} clear_selection{capture};
+    struct ClearSelection {std::shared_ptr<HipMtpTargetWindowCapture>& c;~ClearSelection(){if(c){
+        c->set_row_selection({});c->set_transaction_selection({});c->set_device_acceptance({});
+    }}} clear_selection{capture};
     if(transaction) {require(!sampler && policy_selection_admitted(),"MTP policy route is not serial equivalent");transaction->reset();transaction->expect(candidates);}
     if(use_window) {
         for(const auto& pool:owner->captures)if(pool->ready_for_reuse()){capture=pool;break;}
@@ -1206,13 +1311,25 @@ HipMtpVerifiedTargetRows HipMtpWindowVerifier::verify(SerialSessionContext& sess
     i.busy=true;bool attempted_target=false;
     try {
         if(use_window && i.prefix) {
-            i.fence_previous_owner(owner);
-            std::vector<std::uint32_t> inputs;inputs.reserve(rows);inputs.push_back(pending);
-            for(std::uint32_t r=1;r<rows;++r) inputs.push_back(candidates[std::min<std::size_t>(r-1U,candidates.size()-1U)]);
+            // Resident admission excludes PLE. The previous window completed
+            // before commit and its deferred GDN bank is shared by the owners.
+            if(!resident) i.fence_previous_owner(owner);
             auto& previous=i.window_base;previous=session;
+            const auto accept=!transaction && !sampler && !diagnostic
+                ? i.arm_device_accept(*owner,*capture,previous.next_position,pending,candidates,active,budget,eos,resident) : Impl::DeviceAccept{};
             host_phase_mark("4 verify prologue");
             ++out.target_forwards;
-            auto native=owner->window->execute_mtp_captured(session,inputs,capture,{},active);
+            std::array<std::uint32_t,8> completed_inputs{};
+            auto native=[&] {
+                if(resident) return owner->window->execute_mtp_resident(session,pending,*resident,capture);
+                std::vector<std::uint32_t> inputs;inputs.reserve(rows);inputs.push_back(pending);
+                for(std::uint32_t r=1;r<rows;++r) inputs.push_back(candidates[std::min<std::size_t>(r-1U,candidates.size()-1U)]);
+                return owner->window->execute_mtp_captured(session,inputs,capture,{},active);
+            }();
+            if(resident) {
+                for(std::uint32_t r=1;r<rows;++r) completed_inputs[r-1U]=native.batch.input_token(r);
+                candidates=std::span<const std::uint32_t>(completed_inputs).first(rows-1U);
+            }
             host_phase_mark("7 window launch+wait");
             attempted_target=true;out.attempted_window=true;
             out.verified_candidates=static_cast<std::uint32_t>(std::min<std::size_t>(candidates.size(),active-1U));
@@ -1222,8 +1339,10 @@ HipMtpVerifiedTargetRows HipMtpWindowVerifier::verify(SerialSessionContext& sess
             std::vector<std::uint32_t> selected;selected.reserve(rows);
             for(std::uint32_t row=0;row<(provisional->selection_prefix()?provisional->selection_prefix()->decided_rows:rows);++row)selected.push_back(provisional->predicted_token(row));
             i.limit_to_sampled_rows(i.target->token_sampler(),selected);
+            const auto* plan=accept.owner && !accept.epoch?&accept.owner->collect():nullptr;
+            if(plan) Impl::validate_device_accept(*plan,previous.next_position,selected,budget,eos);
             const auto n_keep = transaction ? static_cast<std::uint32_t>(provisional->selection_prefix()->decided_rows)
-                : diagnostic ? 1U : std::max(1U, static_cast<std::uint32_t>(spec::greedy_verified_rows(
+                : plan ? plan->commit.pending_rows : diagnostic ? 1U : std::max(1U, static_cast<std::uint32_t>(spec::greedy_verified_rows(
                     candidates, selected, std::min(active, budget), eos)));
             const auto a = transaction ? static_cast<std::uint32_t>(provisional->selection_prefix()->accepted_draft_inputs)
                 : n_keep - 1U;
@@ -1231,12 +1350,17 @@ HipMtpVerifiedTargetRows HipMtpWindowVerifier::verify(SerialSessionContext& sess
             host_phase_mark("7a select/accept");
             // Never promote a ticket or emit an ID for an undecided row-zero failure (n_keep 0).
             if(transaction)out.selection_failure=provisional->selection_prefix()->selection_failure;
-            i.commit_window_prefix(owner,session,previous,rows,n_keep);
+            if(accept.epoch) out.device_seed=Impl::continue_device_accept(accept,*owner,
+                previous.next_position,candidates,selected,active,budget,eos,n_keep);
+            i.commit_window_prefix(owner,session,previous,rows,n_keep,false,plan?&plan->commit:nullptr);
             host_phase_mark("7b commit prefix+lineage");
             if(n_keep)out.committed_rows=i.target->accept_verified_prefix(provisional,initial,session,n_keep);
+            if(resident) out.target_completion=HipMtpTargetWindowCompletion{
+                *provisional,previous.next_position,std::move(native.completion_event)};
             host_phase_mark("7d accept prefix");
             out.emitted_tokens.assign(selected.begin(),selected.begin()+n_keep);
             out.accepted_candidates=a;out.accepted_window=n_keep==active;
+            if(plan) out.device_seed=accept.owner->seed(n_keep);
             calibrate(a,active-1U);
             observe(true,n_keep);
             host_phase_mark("7e calibrate/observe");
@@ -1244,7 +1368,7 @@ HipMtpVerifiedTargetRows HipMtpWindowVerifier::verify(SerialSessionContext& sess
             host_phase_mark("7f release provisional");
             {auto done=std::move(native);}
             host_phase_mark("7g release native");
-            capture->set_transaction_selection({});capture->set_row_selection({});capture.reset();
+            capture->set_transaction_selection({});capture->set_row_selection({});capture->set_device_acceptance({});capture.reset();
             host_phase_mark("7h release capture");
             seal();i.busy=false;return out;
         }

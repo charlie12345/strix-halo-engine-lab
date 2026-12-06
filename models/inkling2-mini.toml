@@ -246,6 +246,14 @@ objective = "throughput"
 
 # Two or more requests ready at once (strix-serve --concurrency N, strix-router with N endpoints): each request runs on
 # one node with the single-node identity, so both nodes work instead of one. A single request keeps the default.
+# Explicit experimental placement exposed for inspection pending the native adapter.
+[multi_device.forms.hybrid_ep_tp]
+ranks = 2
+components = ["moe"]
+expert_partition = "expert_ids"
+expert_schedule = "route-balanced"
+wire = "reference"
+
 [multi_device.regimes.concurrent]
 phase = "request"
 min_ready_requests = 2

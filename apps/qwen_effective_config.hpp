@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/spec/mtp/hip_mtp_device_accept.hpp"
 #include <strix/weight/family.hpp>
 
 #include "strix/ple_table.hpp"
@@ -11,6 +12,7 @@
 #include "strix/qwen_onfly_i4.hpp"
 #include "strix/hip_onfly_q6p.hpp"
 #include "strix/qwen_allon.hpp"
+#include "strix/residual_precision_route.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include <iostream>
 #include "hip_decode_options.hpp"
@@ -189,7 +191,7 @@ inline Environment requested_prefill_environment(Get get) {
             "STRIX_QSA_UNION_MERGE", "STRIX_QSA_SCORE_ROWS64", "STRIX_QSA_SCORE_SPLIT_LOADS", "STRIX_QSA_INDEX_BAND", "STRIX_QSA_POOL_PACKED", "STRIX_QSA_DECODE_POOL",
             "STRIX_QSA_DECODE_SELECT", "STRIX_QSA_DECODE_POOL_BF16", "STRIX_QSA_DECODE_POOL_CHECK", "STRIX_PREFILL_MOE_MERGE_VEC", "STRIX_QSA_CACHE_ONLY", "STRIX_PREFILL_FINAL_CONE", "STRIX_HOST_WAIT", "STRIX_QWEN_ROUTER_BF16", "STRIX_Q6P",
             "STRIX_QPF2K_GDN_CHUNK16", "STRIX_QPF2K_GDN_CHUNK16_MAX_ROWS", "STRIX_QPF2K_GDN_COOP_LAUNCH",
-            "STRIX_QSA_DECODE_FUSED_MAXIMA", "STRIX_QSA_DECODE_ATTN_V2", "STRIX_QSA_DECODE_VALUE_V2", "STRIX_MOE_R1_GLUE_FUSE", "STRIX_MOE_R1_TAIL_FOLD", "STRIX_QWEN_DECODE_FUSE",
+            "STRIX_QSA_DECODE_FUSED_MAXIMA", "STRIX_QSA_DECODE_ATTN_V2", "STRIX_QSA_DECODE_VALUE_V2", "STRIX_MOE_ROUTE_VALIDATE_FUSED", "STRIX_MOE_R1_GLUE_FUSE", "STRIX_MOE_R1_TAIL_FOLD", "STRIX_QWEN_DECODE_FUSE",
             "STRIX_QPF2K_COMPACT_IMAGES", "STRIX_QPF2K_COMPACT_INPUTS", "STRIX_QSA_NORM_APPEND", "STRIX_GDN_PREFILL_BF16_WORKSPACE", "STRIX_QPF2K_INDEX_BATCH", "STRIX_EAGER_CODE_LOAD", "HIP_ENABLE_DEFERRED_LOADING", "STRIX_QPF2K_EARLY_SETUP", "STRIX_CTX_EXACT_MEMORY", "STRIX_QSA_SCORE_RING", "STRIX_QSA_SCORE_RING_ROWS", "STRIX_TERMINAL_LOGITS_ARENA",
             "STRIX_SESSION_CACHE", "STRIX_SESSION_DISK", "XDG_CACHE_HOME", "HOME",
             "STRIX_MTP_CONTROLLER", "STRIX_MTP_SERVE_WIDE",
@@ -209,6 +211,8 @@ inline Environment requested_prefill_environment(Get get) {
         if(const char* value=get(name); value && value[0]!='0') env.emplace(name,value);
     for (const auto& option : kPrefillOptions)
         if (const char* value = get(option.env.data())) env.emplace(option.env, value);
+    if (const char* value = get("STRIX_PREFILL_HC_DOWN_I8"); value && std::string_view(value) == "1")
+        env.emplace("STRIX_PREFILL_HC_DOWN_I8", value);
     return env;
 }
 inline Environment requested_prefill_environment() {
@@ -528,6 +532,57 @@ inline void validate_effective_options(const Options& o, const ModelContract& mo
     validate_resolved_requested_logprobs(o, model.vocab_size);
     validate_resolved_teacher_forced_score(o, model.vocab_size);
 }
+// Route shape of the decode these options run, for the row decode_f32_residual. The CLI and the server describe their
+// route with the same fields, so equal shapes give equal decisions (strix::residual_precision::resolve). The entry
+// passes the two organisations it resolves from the numerical profile.
+inline residual_precision::RouteShape residual_precision_shape(const Options& o, bool deferred_hc_norm,
+                                                               bool fast_prompt_components) {
+    residual_precision::RouteShape s;
+    s.parallel_hyper_mix = o.parallel_hyper_mix;
+    s.deferred_hc_norm = deferred_hc_norm;
+    s.hc_next_tile_prefetch = o.prefetch_hc_projection_next_tile;
+    s.fast_prompt_components = fast_prompt_components;
+    s.known_prefix_window = o.known_prefix_window;
+    s.known_prefix_prefill_rows = o.known_prefix_prefill_rows != 0U;
+    s.prompt_lookup = o.prompt_lookup;
+    s.http_serve = o.http_serve;
+    s.http_batch_slots = ordinary_http_batch_slots(o) != 0U;
+    s.mtp = o.mtp.enabled;
+    s.mtp_target_windows = mtp_builds_target_windows(o);
+    s.mtp_cohort = o.mtp.enabled && !o.mtp.cohort.empty();
+    return s;
+}
+// Applies the route decision of decode_f32_residual. A declined row is recorded off in the profile receipt (its target
+// keeps the requested value) and the reason is kept for the run receipt; an off row leaves every field untouched.
+inline residual_precision::Decision resolve_decode_f32_residual(Options& o, bool deferred_hc_norm,
+                                                                bool fast_prompt_components) {
+    const auto decision = residual_precision::resolve(o.qwen_decode_f32_residual,
+        residual_precision_shape(o, deferred_hc_norm, fast_prompt_components));
+    if (decision.outcome == residual_precision::Outcome::off) return decision;
+    o.qwen_decode_f32_residual_route = std::string(decision.route);
+    o.qwen_decode_f32_residual_reason = std::string(decision.reason);
+    if (decision.outcome == residual_precision::Outcome::declined) {
+        o.qwen_decode_f32_residual = false;
+        for (auto& entry : o.product_profile.entries)
+            if (entry.lever && entry.lever->name == residual_precision::kRow) {
+                entry.target = entry.value;
+                entry.value = std::string(entry.lever->builtin);
+                entry.status = strix::qwen::profile::Status::off;
+            }
+    }
+    return decision;
+}
+// Tags of the decode levers resolved outside the numerical profile that change the target hidden bits. Appended to
+// identities only when one is on, so EXACT and default identities keep their bytes.
+inline std::string decode_lever_identity_tags(const Options& options) {
+    std::string levers;
+    for (const auto& [on, name] : {std::pair{options.q4k_a8g32_gate_up, "a8"}, std::pair{options.grouped_exact_q51_down, "q51g"},
+             std::pair{options.q51_slot_parallel_down, "q51s"}, std::pair{options.hc_splitk_capability, "hcsk"},
+             std::pair{options.moe_wave_pair, "wpair"},
+             std::pair{options.qwen_decode_f32_residual, residual_precision::kIdentityTag.data()}})
+        if (on) levers += std::string(":") + name;
+    return levers;
+}
 // Cache identity includes the resolved geometry, profiles and calibration chain.
 inline std::string mtp_bundle_golden_identity(const Options& options, const ModelContract& model) {
     std::string identity_text=options.mtp_bundle_synthesized;
@@ -542,13 +597,9 @@ inline std::string mtp_bundle_golden_identity(const Options& options, const Mode
     // FAST-identity decode levers resolved outside the numerical profile (capability TURBO: A8 gate/up, Q5_1 down
     // forms, split-K HC, paired wave rows) change the target hidden bits, so a golden dumped without them must not be
     // reused with them (that aborted with "actual completed target hidden differs"). Appended only when one is on:
-    // EXACT and default identities keep their bytes and their cached goldens.
-    std::string levers;
-    for (const auto& [on, name] : {std::pair{options.q4k_a8g32_gate_up, "a8"}, std::pair{options.grouped_exact_q51_down, "q51g"},
-             std::pair{options.q51_slot_parallel_down, "q51s"}, std::pair{options.hc_splitk_capability, "hcsk"},
-             std::pair{options.moe_wave_pair, "wpair"}})
-        if (on) levers += std::string(":") + name;
-    if (!levers.empty()) identity_text += ":levers" + levers;
+    // EXACT and default identities keep their bytes and their cached goldens. The FP32 residual layout (decode_f32_residual,
+    // admitted on the serial MTP verify) changes the target hidden the same way.
+    if (const auto levers = decode_lever_identity_tags(options); !levers.empty()) identity_text += ":levers" + levers;
     const auto calibration_tokens=mtp_tiled_prompt(options)
         ? mtp_calibration_rows(options)+1U : options.tokens.size();
     for (std::size_t i=0;i<calibration_tokens;++i) identity_text += ":"+std::to_string(options.tokens[i]);
@@ -845,7 +896,7 @@ inline PromptRoute resolve_prompt_route(Options& candidate, const Environment& r
         // The dense-A8 and FP16 prompt arithmetics are admitted only at the qualified geometry (launcher catalog): the
         // capability route keeps the resolved decode arithmetic (exact_v5), so tiled == untiled bit for bit. The one
         // exception is the TURBO-class FP16 WMMA prompt arithmetic of the families whose kernels admit the contract
-        // geometry (resolve_capability_profile: capability_prompt_f16; TURBO default, FAST explicit opt-in), which
+        // geometry (resolve_capability_profile: capability_prompt_f16; FAST/TURBO explicit opt-in), which
         // rides the same decode profile: its receipt names every family engaged or declined. Any admitted family selects
         // it, HC included (admitted only for a geometry the launcher compiles WMMA forms for; its receipt names the
         // launcher's run-time gate).
@@ -2129,6 +2180,24 @@ inline void resolve_moe_decode_dot2(Options& o, bool gfx1151, bool paired, std::
     if (!o.moe_decode_dot2)
         error = "STRIX_MOE_DECODE_DOT2=1 requires FAST/TURBO serial wave-row decode on gfx1151 without MTP";
 }
+inline void resolve_qsa_decode_split_k(Options& o, bool gfx1151, bool paired, std::string& error) {
+    o.qsa_decode_split_k = false;
+    const auto* entry = o.product_profile.find("qsa_decode_split_k");
+    if (!entry || entry->value == "0") return;
+    if (entry->value != "1") {
+        error = "STRIX_QSA_DECODE_SPLIT_K expects 0 or 1";
+        return;
+    }
+    const auto tier = o.product_profile.profile;
+    o.qsa_decode_split_k = (tier == profile::Name::fast || tier == profile::Name::turbo) && !o.baseline &&
+        gfx1151 && !paired && o.execution.mode == DecodeExecutionMode::eager && !o.mtp.enabled &&
+        (!o.http_serve || pinned_http_single_route(o)) && !o.http_batch &&
+        o.serving_tensor_cohort_rows == 1U && o.serving_concurrency == 1U &&
+        !o.qsa_hierarchical_selection && o.qsa_gqa_heads_per_block == 1U;
+    if (!o.qsa_decode_split_k)
+        error = "STRIX_QSA_DECODE_SPLIT_K=1 requires FAST/TURBO eager single-request decode on gfx1151 without MTP or grouped QSA";
+}
+
 inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
     const ModelContract& model, const gguf::FileInfo& info, const ModelManifest& manifest,
     std::string_view content, const PrefillCapabilities& capabilities, const PrefillMemory& memory) {
@@ -2156,6 +2225,18 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
     resolve_prefix_defaults(result.options,model,request.environment,memory.available);
     resolve_http_session_ram(result,memory);
     auto& o = result.options;
+    for (auto& entry : o.product_profile.entries) {
+        if (entry.value != "1") continue;
+        const auto name = entry.lever->name;
+        const bool moe_declined = name == "moe_bf16_code" && !(o.prompt_moe_components & kFastPrefillMoeBf16Code);
+        const bool q8_declined = name == "q8_bf16" && !(o.capability_prompt_f16 & kFastPrefillCapQ8Bf16);
+        if (!moe_declined && !q8_declined) continue;
+        entry.status = qwen::profile::Status::pending;
+        entry.value = std::string(entry.lever->builtin);
+        entry.target = std::string(entry.lever->target);
+        entry.reason = moe_declined ? "requires FAST/TURBO K-quant grouped WMMA prompt with the prefill master enabled" :
+            "requires an admitted FAST/TURBO Q8 WMMA prompt family with the prefill master enabled";
+    }
     // A profile proposal may fall back to builtin storage. Explicit requests
     // retain the hard-refusal contract, including native CLI precedence.
     const bool profile_route = moe_route_bf16_profile_owned(o);
@@ -2228,6 +2309,7 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
         break;
     }
     resolve_moe_decode_dot2(o, capabilities.target_qualified, request.paired_prefill, result.error);
+    if (result.error.empty()) resolve_qsa_decode_split_k(o, capabilities.target_qualified, request.paired_prefill, result.error);
     const auto direct=moe_direct_b_policy(o,result.environment,manifest,capabilities.fp16_operands);
     o.prefill_moe_direct_b_requested=direct.requested;
     o.prefill_moe_direct_b=direct.effective;
@@ -2237,6 +2319,7 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
         static const bool noted = [&] {
             strix::profile::all_on::engaged("STRIX_QPF2K_MOE_DIRECT_B", direct.effective, direct.reason, std::cerr);
             strix::profile::all_on::engaged("STRIX_MTP_DEVICE_HANDOFF", o.mtp.enabled, "no MTP route", std::cerr);
+            static_cast<void>(hip_mtp_continuation_enabled());
             strix::profile::all_on::engaged("STRIX_MTP_SAMPLED_ACCEPT", o.http_serve || (o.mtp.enabled && o.mtp.sample_temperature > 0.0),
                 o.mtp.enabled ? "greedy decoding has no sampled acceptance" : "no MTP route", std::cerr);
             return true;
@@ -2429,6 +2512,9 @@ inline std::vector<std::string> effective_prefill_argv(const Options& o) {
     if (o.prefetch_q8_qsa_input) args.emplace_back("--prefetch-q8-qsa-input");
     // Cache identity: caches never mix native and TURBO+ onfly weights (decode projections differ numerically).
     if (o.turbo.active()) args.insert(args.end(), {"--turbo-weights-identity", o.turbo.identity()});
+    // Caches never mix the canonical and the FP32 residual layout (decode_f32_residual changes decode bits); absent when off.
+    if (o.qwen_decode_f32_residual)
+        args.insert(args.end(), {"--residual-precision-identity", std::string(residual_precision::kIdentity)});
     if (o.parallel_moe_router) args.emplace_back("--parallel-moe-router");
     if (o.wave_moe_router_topk) args.emplace_back("--wave-moe-router-topk");
     if (o.virtual_q8_gdn_input) args.emplace_back("--virtual-q8-gdn-input");
@@ -2570,6 +2656,8 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
         }
         out << "},";
     }
+    if (o.mtp.history_copy!=lookup::HistoryCopyMode::off)
+        out << "\"mtp_history_copy\":" << mtp_history_copy_policy(o).dump() << ',';
     out << "\"measurement\":{\"logits_capture\":"
         << (config.environment.contains("STRIX_BITCALC_LOGITS_OUT") ? "true" : "false")
         << ",\"forced_tokens\":"
@@ -2645,6 +2733,7 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
         << (o.prefill_moe_direct_b_requested ? ",\"prefill_moe_direct_b\":"+moe_direct_b_json(true,o.prefill_moe_direct_b,
             o.prefill_moe_direct_b_reason,o.prefill_moe_direct_b_bytes) : std::string{})
         << (o.moe_decode_dot2 ? ",\"moe_decode_dot2\":true" : "")
+        << (o.qsa_decode_split_k ? ",\"qsa_decode_split_k\":true" : "")
         << ",\"prefill_moe_route_bf16\":" << (o.prefill_moe_route_bf16 ? "true" : "false")
         << ",\"prefill_storage_identity\":" << ((numerical_profile_pair(o).fast_components & kFastPrefillMoe) ?
             serve::Json(moe_prefill_storage_name(o.prefill_moe_route_bf16)).dump() : "null")
@@ -2756,7 +2845,8 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
         config.environment.at("STRIX_QPF2K_COMPACT_IMAGES").c_str() : nullptr) ? "true" : "false");
     if (const auto it = config.environment.find("STRIX_QPF2K_COMPACT_INPUTS");
         it != config.environment.end() && compact_qsa_inputs_requested(it->second.c_str()))
-        out << ",\"compact_qsa_inputs_requested\":true";
+        out << ",\"compact_qsa_inputs_requested\":true,\"compact_qsa_inputs_admission\":\""
+            << compact_prefill_admission_name(compact_prefill_admission(true)) << '"';
     out << ",\"qwen_router_bf16\":{\"enabled\":" << (o.qwen_router_bf16 ? "true" : "false")
         << ",\"source\":\"" << (o.baseline || env_is(config.environment,"STRIX_BASELINE","1") ? "baseline" :
             config.environment.contains("STRIX_QWEN_ROUTER_BF16") ? "explicit" : "default")

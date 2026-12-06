@@ -1,4 +1,5 @@
 #include "moe_core/hip_bf16_dot2.hpp"
+#include "moe_core/hip_h32.hpp"
 #include "strix/weight/decoder_format.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
@@ -17,6 +18,7 @@
 #include "strix/spec/mtp/hip_mtp_projection.hpp"
 #include "strix/hip_launch_context.hpp"
 #include "strix/hip_moe_experts_launcher.hpp"
+#include "moe_core/route_validation.hpp"
 #include "strix/moe/exact_grouped_workspace.hpp"
 #include "strix/hip_qwen_moe_prepared.hpp"
 #include "strix/deferred_moe_status.hpp"
@@ -223,6 +225,7 @@ WeightKind weight_kind(
     case 12: return WeightKind::q4_k;
     case 13: return WeightKind::q5_k;
     case 20: return WeightKind::iq4_nl;
+    case moe_core::h32::gguf_type: return WeightKind::h32_iq4_nl;
     case 23: return WeightKind::iq4_xs;
     case 30: return WeightKind::bf16;
 #define STRIX_GGML_KIND_MAP(kind, type) case type: return WeightKind::kind;
@@ -387,6 +390,19 @@ __device__ float load_weight<WeightKind::q5_k>(
     return load_k_weight(static_cast<const Q5KBlock*>(weights), row_width, row, feature);
 }
 
+template <>
+__device__ float load_weight<WeightKind::h32_iq4_nl>(
+    const void* weights, std::uint32_t width, std::uint64_t row, std::uint32_t feature) {
+    return load_weight<WeightKind::iq4_nl>(weights, width, row, feature);
+}
+
+template <WeightKind Kind, typename Input>
+__device__ __forceinline__ float load_expert_activation(const Input* input, unsigned feature) {
+    const float value = load_activation(input + feature);
+    if constexpr (Kind == WeightKind::h32_iq4_nl) return moe_core::h32::lane_value(value, feature);
+    else return value;
+}
+
 #define STRIX_GGML_KIND_LOAD(kind, type)                                                              template <>                                                                                       __device__ float load_weight<WeightKind::kind>(                                                       const void* weights, std::uint32_t row_width, std::uint64_t row, std::uint32_t feature) {         return hip_ggml::element<type>(weights, row_width, row, feature);                            }
 STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_LOAD)
 #undef STRIX_GGML_KIND_LOAD
@@ -436,6 +452,7 @@ std::uint64_t required_weight_bytes(
                 input / 256U) *
             sizeof(IQ4XSBlock);
         break;
+    case WeightKind::h32_iq4_nl:
     case WeightKind::iq4_nl:
         if (input % 32U != 0) {
             throw std::invalid_argument(
@@ -505,7 +522,7 @@ __global__ void selected_projection_kernel(
 #define GEMV_TREE_THREADS kThreads
 #define GEMV_TREE_SCRATCH scratch
 #define GEMV_TREE_WIDTH input_width
-#define GEMV_TREE_ACTIVATION(feature) load_activation(&input[feature])
+#define GEMV_TREE_ACTIVATION(feature) load_expert_activation<Kind>(input, feature)
 #define GEMV_TREE_WEIGHT(feature) load_weight<Kind>(weights, input_width, row, feature)
 #include "core/gemv_tree.inc"
 
@@ -568,9 +585,9 @@ __global__ void validate_routes_kernel(
     std::uint32_t count, std::uint32_t experts,
     std::uint32_t* status, std::uint32_t* graph_status) {
     for (std::uint32_t slot = threadIdx.x; slot < count; slot += blockDim.x) {
-        if (routes[slot] >= experts || !isfinite(weights[slot])) {
-            atomicOr(status, 1U);
-            if (graph_status) atomicOr(graph_status, 16U);
+        if (moe_core::route_slot_status(routes[slot], weights[slot], experts) != 0U) {
+            atomicOr(status, moe_core::invalid_route);
+            if (graph_status) atomicOr(graph_status, moe_core::graph_invalid_route);
         }
     }
 }
@@ -619,7 +636,7 @@ __global__ void selected_down_accumulate_kernel(
 #define GEMV_TREE_THREADS kThreads
 #define GEMV_TREE_SCRATCH scratch
 #define GEMV_TREE_WIDTH intermediate_size
-#define GEMV_TREE_ACTIVATION(feature) intermediate[feature]
+#define GEMV_TREE_ACTIVATION(feature) load_expert_activation<Kind>(intermediate, feature)
 #define GEMV_TREE_WEIGHT(feature) load_weight<Kind>(weights, intermediate_size, row, feature)
 #include "core/gemv_tree.inc"
 
@@ -849,6 +866,7 @@ void launch_projection_by_kind(
     case WeightKind::bf16: STRIX_PROJECT_CASE(bf16); break;
     case WeightKind::q8_0: STRIX_PROJECT_CASE(q8_0); break;
     case WeightKind::iq4_nl: STRIX_PROJECT_CASE(iq4_nl); break;
+    case WeightKind::h32_iq4_nl: STRIX_PROJECT_CASE(h32_iq4_nl); break;
     case WeightKind::iq4_xs: STRIX_PROJECT_CASE(iq4_xs); break;
     case WeightKind::q5_1: STRIX_PROJECT_CASE(q5_1); break;
     case WeightKind::q4_k: STRIX_PROJECT_CASE(q4_k); break;
@@ -883,6 +901,7 @@ void launch_down_by_kind(
     case WeightKind::bf16: STRIX_DOWN_CASE(bf16); break;
     case WeightKind::q8_0: STRIX_DOWN_CASE(q8_0); break;
     case WeightKind::iq4_nl: STRIX_DOWN_CASE(iq4_nl); break;
+    case WeightKind::h32_iq4_nl: STRIX_DOWN_CASE(h32_iq4_nl); break;
     case WeightKind::iq4_xs: STRIX_DOWN_CASE(iq4_xs); break;
     case WeightKind::q5_1: STRIX_DOWN_CASE(q5_1); break;
     case WeightKind::q4_k: STRIX_DOWN_CASE(q4_k); break;
@@ -936,6 +955,10 @@ void launch_wave_rows_gate_up(WeightKind kind, const Input* input, const std::ui
     case WeightKind::q4_k: STRIX_WAVE_GATE_UP_CASE(q4_k); break;
     case WeightKind::q5_k: STRIX_WAVE_GATE_UP_CASE(q5_k); break;
     case WeightKind::q8_0: STRIX_WAVE_GATE_UP_CASE(q8_0); break;
+    case WeightKind::h32_iq4_nl:
+        if (pair) STRIX_WAVE_GATE_UP_LAUNCH(2U, h32_iq4_nl, false);
+        else STRIX_WAVE_GATE_UP_LAUNCH(1U, h32_iq4_nl, false);
+        break;
     default: throw std::logic_error("moe-wave-rows gate/up kind outside wave_rows_kinds");
     }
 #undef STRIX_WAVE_GATE_UP_CASE
@@ -960,6 +983,10 @@ void launch_wave_rows_down(WeightKind kind, const float* slots, const std::uint3
     switch (kind) {
     case WeightKind::q5_1: STRIX_WAVE_DOWN_CASE(q5_1); break;
     case WeightKind::q8_0: STRIX_WAVE_DOWN_CASE(q8_0); break;
+    case WeightKind::h32_iq4_nl:
+        if (pair) STRIX_WAVE_DOWN_LAUNCH(2U, h32_iq4_nl, false);
+        else STRIX_WAVE_DOWN_LAUNCH(1U, h32_iq4_nl, false);
+        break;
     case WeightKind::q5_k: STRIX_WAVE_DOWN_CASE(q5_k); break;
     default: throw std::logic_error("moe-wave-rows down kind outside wave_rows_kinds");
     }
@@ -989,7 +1016,7 @@ void launch_typed(
     const ExecutionBufferAddress& route_weights,
     const ExecutionBufferAddress& output,
     const ExecutionBufferAddress& temporary,
-    const RoutedTensors& tensors) {
+    const RoutedTensors& tensors, const std::uint32_t* producer_status = nullptr) {
     const auto* input =
         reinterpret_cast<const Storage*>(
             hidden.address);
@@ -1003,7 +1030,8 @@ void launch_typed(
         reinterpret_cast<float*>(
             temporary.address);
     auto* accumulation = workspace + 2ULL * config.intermediate_size;
-    auto* status = reinterpret_cast<std::uint32_t*>(accumulation + config.hidden_size);
+    auto* local_status = reinterpret_cast<std::uint32_t*>(accumulation + config.hidden_size);
+    const auto* status = producer_status ? producer_status : local_status;
 
     check_hip(
         hipMemsetAsync(
@@ -1012,15 +1040,18 @@ void launch_typed(
             static_cast<std::size_t>(config.hidden_size) * sizeof(float) + sizeof(std::uint32_t),
             hip_execution_stream()),
         "clear routed-expert FP32 accumulation and status");
-    STRIX_HIP_LAUNCH_GGL(Wave32, validate_routes_kernel, dim3(1), dim3(kThreads), 0,
-        hip_execution_stream(), routes, weights, config.top_k,
-        config.expert_count, status, hip_graph_status());
-    check_hip(hipGetLastError(), "validate routed-expert routes");
+    if (!producer_status) {
+        STRIX_HIP_LAUNCH_GGL(Wave32, validate_routes_kernel, dim3(1), dim3(kThreads), 0,
+            hip_execution_stream(), routes, weights, config.top_k,
+            config.expert_count, local_status, hip_graph_status());
+        check_hip(hipGetLastError(), "validate routed-expert routes");
+    }
 
     // moe-wave-rows: the per-slot sequence as three launches over all slots (gate+up, activation, ordered down);
     // the slot workspace follows the incumbent's [2I gate/up | H accumulation | status] block (wave_rows_slots_offset).
     const bool wave_rows = config.wave_rows && !tensors.fused_gate_up &&
-        wave_rows_kinds(tensors.gate.manifest->ggml_type, tensors.up.manifest->ggml_type, tensors.down.manifest->ggml_type);
+        (moe_core::h32::paired(tensors.gate.manifest->ggml_type, tensors.up.manifest->ggml_type,
+                               tensors.down.manifest->ggml_type) || wave_rows_kinds(tensors.gate.manifest->ggml_type, tensors.up.manifest->ggml_type, tensors.down.manifest->ggml_type));
     if (wave_rows) {
         const bool dot2 = wave_rows_dot2(config, tensors);
         auto* slots = reinterpret_cast<float*>(temporary.address +
@@ -1187,6 +1218,7 @@ void exact_grouped_project(WeightKind kind, ExactAddr<const In> input, std::uint
     case WeightKind::bf16: STRIX_EXACT_CASE(bf16); break;
     case WeightKind::q8_0: STRIX_EXACT_CASE(q8_0); break;
     case WeightKind::iq4_nl: STRIX_EXACT_CASE(iq4_nl); break;
+    case WeightKind::h32_iq4_nl: STRIX_EXACT_CASE(h32_iq4_nl); break;
     case WeightKind::iq4_xs: STRIX_EXACT_CASE(iq4_xs); break;
     case WeightKind::q5_1: STRIX_EXACT_CASE(q5_1); break;
     case WeightKind::q4_k: STRIX_EXACT_CASE(q4_k); break;
@@ -1449,7 +1481,7 @@ struct PreparedQ4kA8 {
     moe_q4k_a8::RuntimeWorkspace layout;
     moe_q4k_a8::Request request;
     moe_q4k_a8::Bindings bindings;
-    bool grouped_q51, slot_parallel_q51;
+    bool grouped_q51, slot_parallel_q51, glue_fuse;
     std::optional<moe_q4k_a8::DownRequest> a8_down_request;
     moe_q4k_a8::DownBindings a8_down_bindings;
 };
@@ -1457,7 +1489,8 @@ struct PreparedQ4kA8 {
 PreparedQ4kA8 prepare_q4k_a8(const HipMoeExpertsLauncherConfig& config,
     const ExecutionBufferAddress& hidden, const ExecutionBufferAddress& route_indices,
     const ExecutionBufferAddress& route_weights, const ExecutionBufferAddress& output,
-    const ExecutionBufferAddress& temporary, const RoutedTensors& tensors) {
+    const ExecutionBufferAddress& temporary, const RoutedTensors& tensors,
+    const std::uint32_t* producer_status) {
     if (!config.q4k_a8_quiescence)
         throw std::invalid_argument("Q4K A8 runtime requires setup completion guard");
     const auto layout = moe_q4k_a8::build_runtime_workspace(config.hidden_size,
@@ -1489,18 +1522,26 @@ PreparedQ4kA8 prepare_q4k_a8(const HipMoeExpertsLauncherConfig& config,
     const auto slice = [&](std::uint64_t offset, std::uint64_t bytes) {
         return moe_q4k_a8::DeviceBytes{temporary.address + static_cast<std::uintptr_t>(offset), bytes};
     };
+    const auto down_type = tensors.down.manifest->ggml_type;
+    const bool integer_down = weight::hip::gsq_integer_down(down_type, config.a8_down_q51, config.a8_down_q80,
+        moe_q4k_a8::q20_a8_enabled());
+    // The q4_prof prologue already folds validation into the quantizer and owns
+    // adjacent ticket storage. Preserve that plan when it is admitted.
+    const bool glue_fuse = integer_down && config.deferred_moe_status && hip_graph_status() == nullptr &&
+        layout.status_offset == layout.accumulation_offset + layout.accumulation_bytes &&
+        layout.accumulation_bytes % 4U == 0U && moe_r1_glue_fuse_enabled();
+    const auto status = producer_status && !glue_fuse
+        ? moe_q4k_a8::DeviceBytes{reinterpret_cast<std::uintptr_t>(producer_status), sizeof(std::uint32_t)}
+        : slice(layout.status_offset, sizeof(std::uint32_t));
     const moe_q4k_a8::Bindings bindings{
         {hidden.address, static_cast<std::uint64_t>(config.hidden_size) * static_cast<std::uint32_t>(config.activation)},
         {tensors.gate.runtime->address,gate_bytes}, {tensors.up.runtime->address,gate_bytes},
         {route_indices.address, static_cast<std::uint64_t>(config.top_k) * sizeof(std::uint32_t)},
         slice(layout.codes_offset,layout.codes_bytes), slice(layout.deltas_offset,layout.deltas_bytes),
-        slice(layout.sums_offset,layout.sums_bytes), slice(layout.status_offset,4),
+        slice(layout.sums_offset,layout.sums_bytes), status,
         slice(layout.gate_up_offset,layout.gate_up_bytes)};
     // All admission is complete before even the initial clear is submitted.
     moe_q4k_a8::validate(request,bindings);
-    const auto down_type = tensors.down.manifest->ggml_type;
-    const bool integer_down = weight::hip::gsq_integer_down(down_type, config.a8_down_q51, config.a8_down_q80,
-        moe_q4k_a8::q20_a8_enabled());
     if (const auto gsq_plan = weight::hip::gsq_gate_needs_integer_down(gate_type, integer_down); !gsq_plan)
         throw std::invalid_argument(gsq_plan.reason);
     const bool grouped_q51=config.grouped_exact_q51_down && down_type==7U && !integer_down;
@@ -1522,7 +1563,7 @@ PreparedQ4kA8 prepare_q4k_a8(const HipMoeExpertsLauncherConfig& config,
                 {temporary.address+layout.rawdots_offset,layout.rawdots_bytes}});
         }
     }
-    PreparedQ4kA8 result{layout, request, bindings, grouped_q51, slot_parallel_q51, std::nullopt, {}};
+    PreparedQ4kA8 result{layout, request, bindings, grouped_q51, slot_parallel_q51, glue_fuse, std::nullopt, {}};
     if (integer_down) {
         const moe_q4k_a8::DownRequest down_request{true,moe_q4k_a8::down_numerical_identity(down_type),
             {config.hidden_size,config.intermediate_size,config.expert_count,config.top_k},down_type};
@@ -1561,9 +1602,8 @@ void launch_q4k_a8_typed(const HipMoeExpertsLauncherConfig& config,
     check_hip(hipPeekAtLastError(), "Q4K A8 runtime pre-enqueue stale error");
     // The accumulation's status word directly follows it (moe_q4k_a8_runtime.cpp layout), so the fused prologue's
     // accumulation clear plus its status write cover the bytes of the clear below.
-    const bool glue_fuse = prepared.a8_down_request && config.deferred_moe_status && aggregate == nullptr &&
-        layout.status_offset == layout.accumulation_offset + layout.accumulation_bytes && layout.accumulation_bytes % 4U == 0U &&
-        moe_r1_glue_fuse_enabled();
+    const bool producer_status = bindings.status.address != temporary.address + layout.status_offset;
+    const bool glue_fuse = prepared.glue_fuse;
     // The slot-merge tickets directly follow the status word, so the same prologue clear zeroes them.
     const bool tail_fold = glue_fuse && layout.ticket_offset == layout.status_offset + 4U &&
         layout.ticket_bytes == 4ULL * moe_slot_merge::ticket_words(config.hidden_size) &&
@@ -1573,13 +1613,15 @@ void launch_q4k_a8_typed(const HipMoeExpertsLauncherConfig& config,
             static_cast<unsigned>((layout.accumulation_bytes + (tail_fold ? 4U + layout.ticket_bytes : 0U)) / 4U),
             weights,hip_execution_stream());
     } else {
-    check_hip(hipMemsetAsync(accumulation,0,
-        static_cast<std::size_t>(layout.accumulation_bytes + 4),hip_execution_stream()),
-        "clear Q4K A8 runtime accumulation/status");
-    STRIX_HIP_LAUNCH_GGL(Wave32, validate_routes_kernel,dim3(1),dim3(kThreads),0,hip_execution_stream(),
-        routes,weights,config.top_k,config.expert_count,status,aggregate);
-    check_hip(hipGetLastError(),"Q4K A8 route/weight validation");
-    moe_q4k_a8::enqueue_probe(request,bindings,hip_execution_stream());
+        check_hip(hipMemsetAsync(accumulation,0,
+            static_cast<std::size_t>(layout.accumulation_bytes + (producer_status ? 0U : sizeof(std::uint32_t))),
+            hip_execution_stream()), "clear Q4K A8 runtime accumulation/status");
+        if (!producer_status) {
+            STRIX_HIP_LAUNCH_GGL(Wave32, validate_routes_kernel,dim3(1),dim3(kThreads),0,hip_execution_stream(),
+                routes,weights,config.top_k,config.expert_count,status,aggregate);
+            check_hip(hipGetLastError(),"Q4K A8 route/weight validation");
+        }
+        moe_q4k_a8::enqueue_probe(request,bindings,hip_execution_stream());
     }
     const auto scan = [&](const float* values,std::uint32_t count,bool bf16_commit=false) {
         STRIX_HIP_LAUNCH_GGL(Wave32, q4k_a8_validate_finite_kernel,
@@ -1723,6 +1765,7 @@ struct PreparedMoeExperts {
     const HipMoeExpertsLauncherConfig* config;
     ExecutionBufferAddress hidden, route_indices, route_weights, output, temporary;
     RoutedTensors tensors;
+    const std::uint32_t* producer_status;
 #ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
     std::optional<PreparedQ4kA8> quantized;
 #endif
@@ -1732,7 +1775,7 @@ void validate_q51_slot_kernel_id(std::string_view id, const HipMoeExpertsLaunche
 
 PreparedMoeExperts prepare_moe_experts(
     const ExecutionDispatchContext& context,
-    void* user_data) {
+    void* user_data, bool consume_producer_status = false) {
     if (context.op !=
         SerialOp::moe_experts) {
         throw std::invalid_argument(
@@ -1909,6 +1952,14 @@ PreparedMoeExperts prepare_moe_experts(
         }
     }
 
+    const auto* validation = context.route_validation;
+    const auto status_offset = moe_core::route_status_offset(config.top_k);
+    const bool validated = consume_producer_status && validation && context.layer &&
+        validation->layer == *context.layer && validation->indices == route_indices.address &&
+        validation->weights == route_weights.address && validation->stream == hip_execution_stream() &&
+        route_indices.bytes == status_offset + moe_core::route_status_bytes;
+    const auto* producer_status = validated
+        ? reinterpret_cast<const std::uint32_t*>(route_indices.address + status_offset) : nullptr;
 #ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
     std::optional<PreparedQ4kA8> quantized;
 #endif
@@ -1920,10 +1971,10 @@ PreparedMoeExperts prepare_moe_experts(
             throw std::invalid_argument("Q4K A8 runtime requires separate paired Q4K or Q5K gate/up");
         if (!wave_rows_dot2(config, tensors) &&
             (tensors.gate.manifest->ggml_type == 12 || config.q5k_a8g32_gate_up || q20))
-            quantized = prepare_q4k_a8(config, hidden, route_indices, route_weights, output, temporary, tensors);
+            quantized = prepare_q4k_a8(config, hidden, route_indices, route_weights, output, temporary, tensors, producer_status);
 #endif
     }
-    return {&config, hidden, route_indices, route_weights, output, temporary, tensors
+    return {&config, hidden, route_indices, route_weights, output, temporary, tensors, producer_status
 #ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
         , quantized
 #endif
@@ -1931,11 +1982,13 @@ PreparedMoeExperts prepare_moe_experts(
 }
 
 void preflight_moe_experts(const ExecutionDispatchContext& context, void* user_data) {
+    if (context.logical_rows == 0U) return;
     (void)prepare_moe_experts(context, user_data);
 }
 
 void launch_moe_experts(const ExecutionDispatchContext& context, void* user_data) {
-    const auto prepared = prepare_moe_experts(context, user_data);
+    if (context.logical_rows == 0U) return;
+    const auto prepared = prepare_moe_experts(context, user_data, true);
     const auto& config = *prepared.config;
 #ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
     if (prepared.quantized) {
@@ -1951,7 +2004,7 @@ void launch_moe_experts(const ExecutionDispatchContext& context, void* user_data
 #endif
     const auto invoke = [&]<typename Storage>() {
         launch_typed<Storage>(config, prepared.hidden, prepared.route_indices,
-            prepared.route_weights, prepared.output, prepared.temporary, prepared.tensors);
+            prepared.route_weights, prepared.output, prepared.temporary, prepared.tensors, prepared.producer_status);
     };
     switch (config.activation) {
     case HipActivationStorage::bf16: invoke.template operator()<std::uint16_t>(); return;
@@ -3721,6 +3774,8 @@ void moe_experts_known_prefill_exact_rows_launch(std::span<const ExecutionDispat
         E, K, summary_rows, summary_rows, status, reinterpret_cast<q51_known_rows::Summary*>(x.arena), counts);
     check_hip(hipGetLastError(), "prompt MoE WMMA summary");
     p.status_or = status;
+    if (config.prompt_kquant_bf16_code)
+        p.operand = moe_q4k_a8::known_rows::KQuantPromptOperand::Bf16CodeScale;
     moe_q4k_a8::known_rows::enqueue_kquant_prompt(p, stream);
     enqueue_deferred_moe_status(status, DeferredMoeDomain::legacy);
 #else
@@ -4155,6 +4210,7 @@ struct Rng {
 std::uint32_t block_bytes(WeightKind k) {
     switch (k) {
     case WeightKind::q8_0: return static_cast<std::uint32_t>(sizeof(Q8Block));
+    case WeightKind::h32_iq4_nl: return static_cast<std::uint32_t>(sizeof(IQ4NLBlock));
     case WeightKind::q5_1: return static_cast<std::uint32_t>(sizeof(Q51Block));
     case WeightKind::q4_k: return static_cast<std::uint32_t>(sizeof(Q4KBlock));
     case WeightKind::q5_k: return static_cast<std::uint32_t>(sizeof(Q5KBlock));
@@ -4167,7 +4223,7 @@ std::vector<std::uint8_t> random_weights(WeightKind k, std::uint64_t bytes, Rng&
     std::vector<std::uint8_t> w(static_cast<std::size_t>(bytes));
     for (auto& b : w) b = static_cast<std::uint8_t>(rng.next() & 0xFFU);
     const auto block = block_bytes(k);
-    const auto halves = k == WeightKind::q8_0 ? 1U : 2U;
+    const auto halves = k == WeightKind::q8_0 || k == WeightKind::h32_iq4_nl ? 1U : 2U;
     for (std::uint64_t o = 0; o + block <= bytes; o += block)
         for (std::uint32_t h = 0; h < halves; ++h) {
             const auto bits = static_cast<std::uint16_t>(((rng.next() & 1U) << 15U) | (0x2C00U + (rng.next() % 0x0C00U)));
@@ -4192,7 +4248,9 @@ std::uint64_t differing(const std::vector<std::uint8_t>& a, const std::vector<st
 }
 template <typename Input>
 Result run_typed(const Case& c, Rng& rng) {
-    if (!wave_rows_kinds(c.gate_up_type, c.gate_up_type, c.down_type) || c.top_k == 0 || c.top_k > c.experts)
+    const bool rotated = moe_core::h32::paired(c.gate_up_type, c.gate_up_type, c.down_type);
+    if ((!rotated && !wave_rows_kinds(c.gate_up_type, c.gate_up_type, c.down_type)) ||
+        c.top_k == 0 || c.top_k > c.experts)
         throw std::invalid_argument("moe-wave-rows probe case outside the wave set");
     const auto gk = weight_kind(c.gate_up_type), dk = weight_kind(c.down_type);
     const auto gate_bytes = required_weight_bytes(gk, c.hidden, c.intermediate, c.experts);

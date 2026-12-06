@@ -4,9 +4,28 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <utility>
 #include <vector>
 
+#if defined(__HIPCC__) || defined(__CUDACC__)
+#define STRIX_GREEDY_HD __host__ __device__
+#else
+#define STRIX_GREEDY_HD
+#endif
+
 namespace strix::spec {
+
+// Select receives a verified row index. Keeping its input emits its target
+// selection even when the selection is a correction, EOS or the final bonus.
+template<class Select, class Stop>
+STRIX_GREEDY_HD constexpr std::size_t greedy_verified_row_count(
+    std::size_t drafts, std::size_t limit, Select select, Stop stop) {
+    if (limit == 0U) return 0U;
+    std::size_t row = 0;
+    for (; row < drafts && row + 1U < limit; ++row)
+        if (const auto token = select(row); token.first != token.second || stop(token.second)) break;
+    return row + 1U;
+}
 
 // Candidate i is compared with the target selection preceding its input row.
 // The first nonmatching selection remains pending, as does the bonus
@@ -24,11 +43,9 @@ inline std::size_t greedy_verified_rows(std::span<const std::uint32_t> candidate
                                        std::span<const std::uint32_t> target, std::size_t limit,
                                        std::span<const std::uint32_t> stops = {}) {
     limit = std::min(limit, target.size());
-    if (limit == 0U) return 0U;
-    const auto matched = greedy_matching_prefix(candidates, target.first(limit - 1U));
-    for (std::size_t row = 0; !stops.empty() && row < matched; ++row)
-        if (std::find(stops.begin(), stops.end(), target[row]) != stops.end()) return row + 1U;
-    return matched + 1U;
+    return greedy_verified_row_count(candidates.size(), limit,
+        [&](std::size_t row) { return std::pair{candidates[row], target[row]}; },
+        [&](std::uint32_t token) { return std::find(stops.begin(), stops.end(), token) != stops.end(); });
 }
 
 // Read selections lazily. The backend may validate each row as it is read; no
@@ -64,3 +81,5 @@ inline std::size_t greedy_matching_prefix(std::span<const Row> candidates, std::
 }
 
 }  // namespace strix::spec
+
+#undef STRIX_GREEDY_HD

@@ -294,6 +294,15 @@ Options parse(int argc, char** argv) {
             const auto admission = strix::qwen_packs::admit_model(o.engine.model_gguf,
                 strix::qwen_packs::expert_arithmetic_name(o.engine.expert_arithmetic));
             config.set("weight_pack", strix::weight_pack::to_json(admission));
+            if (const auto ple_projection = strix::qwen_packs::read_model_ple_projection_label(o.engine.model_gguf);
+                ple_projection.labelled) {
+                auto label = serve::Json::object();
+                label.set("label", ple_projection.label);
+                label.set("pairs", static_cast<std::uint64_t>(ple_projection.pairs));
+                label.set("refused", strix::qwen_packs::ple_projection_refusal(
+                                         ple_projection, {!o.engine.turbo_namespace.empty(), false}));
+                config.set("ple_projection_pack", std::move(label));
+            }
         }
         o.effective_config = config.dump();
     }

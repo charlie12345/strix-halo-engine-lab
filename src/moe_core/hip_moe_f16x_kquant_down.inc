@@ -26,19 +26,21 @@ template<> struct F16xKQuantDown<12U> {
         r.lo=f16_load(blk+q4::qs_from_block(step));
         r.hi=f16_load(blk+q4::qs_from_block(step)+16U);
     }
-    template<unsigned Tune>
-    __device__ __forceinline__ static void decode(const Raw& r,unsigned step,unsigned half,uint4 (&out)[4]) {
+    template<unsigned Tune,bool Code=false>
+    __device__ __forceinline__ static void decode(const Raw& r,unsigned step,unsigned half,uint4 (&out)[4],
+        kquant_code::Affine* coeff=nullptr) {
         const unsigned g=2U*(step%4U)+half,shift=4U*half,mask=0x0f0f0f0fU;
         const float d=__half2float(__ushort_as_half(static_cast<unsigned short>(r.head.x&65535U)));
         const float dm=__half2float(__ushort_as_half(static_cast<unsigned short>(r.head.x>>16U)));
         const float a=d*static_cast<float>(factor(r.head,g,false)),b=-(dm*static_cast<float>(factor(r.head,g,true)));
-        const bool fast=(Tune&64U)!=0U&&__all(QwenKDecode::f16_affine_exact(r.head.x&65535U,63U*15U,r.head.x>>16U,63U));
+        if constexpr(Code) *coeff={a,b};
+        const bool fast=!Code&&(Tune&64U)!=0U&&__all(QwenKDecode::f16_affine_exact(r.head.x&65535U,63U*15U,r.head.x>>16U,63U));
         const unsigned q[8]{r.lo.x,r.lo.y,r.lo.z,r.lo.w,r.hi.x,r.hi.y,r.hi.z,r.hi.w};
 #pragma unroll
         for(unsigned w=0;w<4U;++w) {
             const unsigned l0=(q[2U*w]>>shift)&mask,l1=(q[2U*w+1U]>>shift)&mask;
-            const uint2 x0=fast?QwenKDecode::f16_affine_u8_fast(l0,a*16777216.0F,b):QwenKScalarDecode::f16_affine_u8(l0,a,b);
-            const uint2 x1=fast?QwenKDecode::f16_affine_u8_fast(l1,a*16777216.0F,b):QwenKScalarDecode::f16_affine_u8(l1,a,b);
+            const uint2 x0=Code?bf16_code_bytes(l0):fast?QwenKDecode::f16_affine_u8_fast(l0,a*16777216.0F,b):QwenKScalarDecode::f16_affine_u8(l0,a,b);
+            const uint2 x1=Code?bf16_code_bytes(l1):fast?QwenKDecode::f16_affine_u8_fast(l1,a*16777216.0F,b):QwenKScalarDecode::f16_affine_u8(l1,a,b);
             out[w]={x0.x,x0.y,x1.x,x1.y};
         }
     }
@@ -63,21 +65,23 @@ template<> struct F16xKQuantDown<13U> {
         r.lo=f16_load(blk+q5::qs_from_block(step));
         r.hi=f16_load(blk+q5::qs_from_block(step)+16U);
     }
-    template<unsigned Tune>
-    __device__ __forceinline__ static void decode(const Raw& r,unsigned step,unsigned half,uint4 (&out)[4]) {
+    template<unsigned Tune,bool Code=false>
+    __device__ __forceinline__ static void decode(const Raw& r,unsigned step,unsigned half,uint4 (&out)[4],
+        kquant_code::Affine* coeff=nullptr) {
         const unsigned g=2U*(step%4U)+half,shift=4U*half,mask=0x0f0f0f0fU;
         const float d=__half2float(__ushort_as_half(static_cast<unsigned short>(r.head.x&65535U)));
         const float dm=__half2float(__ushort_as_half(static_cast<unsigned short>(r.head.x>>16U)));
         const float a=d*static_cast<float>(factor(r.head,g,false)),b=-(dm*static_cast<float>(factor(r.head,g,true)));
-        const bool fast=(Tune&64U)!=0U&&__all(QwenKDecode::f16_affine_exact(r.head.x&65535U,63U*31U,r.head.x>>16U,63U));
+        if constexpr(Code) *coeff={a,b};
+        const bool fast=!Code&&(Tune&64U)!=0U&&__all(QwenKDecode::f16_affine_exact(r.head.x&65535U,63U*31U,r.head.x>>16U,63U));
         const unsigned q[8]{r.lo.x,r.lo.y,r.lo.z,r.lo.w,r.hi.x,r.hi.y,r.hi.z,r.hi.w};
         const unsigned h[8]{r.qh0.x,r.qh0.y,r.qh0.z,r.qh0.w,r.qh1.x,r.qh1.y,r.qh1.z,r.qh1.w};
 #pragma unroll
         for(unsigned w=0;w<4U;++w) {
             const unsigned l0=((q[2U*w]>>shift)&mask)|(((h[2U*w]>>g)&0x01010101U)<<4U);
             const unsigned l1=((q[2U*w+1U]>>shift)&mask)|(((h[2U*w+1U]>>g)&0x01010101U)<<4U);
-            const uint2 x0=fast?QwenKDecode::f16_affine_u8_fast(l0,a*16777216.0F,b):QwenKScalarDecode::f16_affine_u8(l0,a,b);
-            const uint2 x1=fast?QwenKDecode::f16_affine_u8_fast(l1,a*16777216.0F,b):QwenKScalarDecode::f16_affine_u8(l1,a,b);
+            const uint2 x0=Code?bf16_code_bytes(l0):fast?QwenKDecode::f16_affine_u8_fast(l0,a*16777216.0F,b):QwenKScalarDecode::f16_affine_u8(l0,a,b);
+            const uint2 x1=Code?bf16_code_bytes(l1):fast?QwenKDecode::f16_affine_u8_fast(l1,a*16777216.0F,b):QwenKScalarDecode::f16_affine_u8(l1,a,b);
             out[w]={x0.x,x0.y,x1.x,x1.y};
         }
     }
@@ -122,9 +126,9 @@ template<> struct F16xKQuantDown<14U> {
         r.odd=odd;
         return r;
     }
-    template<unsigned Tune,unsigned Halves>
+    template<unsigned Tune,unsigned Halves,bool Code=false>
     __device__ __forceinline__ static void decode_pair(const Pair<Halves>& r,unsigned first,uint4 (&even)[Halves][4],
-        uint4 (&odd)[Halves][4]) {
+        uint4 (&odd)[Halves][4],kquant_code::Affine* even_coeff=nullptr,kquant_code::Affine* odd_coeff=nullptr) {
         const unsigned sh=8U*r.odd;
         const float d=__half2float(__ushort_as_half(static_cast<unsigned short>(r.d)));
         const unsigned sc[2]{__builtin_amdgcn_alignbit(r.sc[1],r.sc[0],sh),__builtin_amdgcn_alignbit(r.sc[2],r.sc[1],sh)};
@@ -140,13 +144,14 @@ template<> struct F16xKQuantDown<14U> {
 #pragma unroll
             for(unsigned p=0;p<2U;++p) {  // step parity: nibble 4p, bit pair j = 2p + half, scale bytes 2j and 2j + 1
                 const unsigned j=2U*p+half,nib=4U*p,s=sc[p]>>(16U*(half&1U));
-                const float a0=d*static_cast<float>(static_cast<signed char>(s&255U))*0.25F;
-                const float a1=d*static_cast<float>(static_cast<signed char>((s>>8U)&255U))*0.25F;
+                const float a0=kquant_code::q6_scale(d,static_cast<signed char>(s&255U));
+                const float a1=kquant_code::q6_scale(d,static_cast<signed char>((s>>8U)&255U));
+                if constexpr(Code) (p?odd_coeff:even_coeff)[k]={a0,a1};
                 uint2 v[8];
 #pragma unroll
                 for(unsigned w=0;w<8U;++w) {
                     const unsigned code=((((lo[w]>>nib)&0x0f0f0f0fU)|(((hi[w]>>(2U*j))&0x03030303U)<<4U))<<2U)^0x80808080U;
-                    v[w]=f16_scaled_s8(code,w<4U?a0:a1);
+                    v[w]=Code?bf16_code_bytes(code,true):f16_scaled_s8(code,w<4U?a0:a1);
                 }
                 uint4 (&out)[Halves][4]=p?odd:even;
 #pragma unroll

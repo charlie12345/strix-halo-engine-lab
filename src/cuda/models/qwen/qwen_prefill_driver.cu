@@ -751,6 +751,15 @@ void Prefill::Impl::upload_model() {
     if(cfg.expert_arithmetic!=qwen_packs::ExpertArithmetic::incumbent && cfg.forms.moe_mma)
         throw std::invalid_argument("explicit GSQ expert arithmetic: single-chain moe_mma composition unqualified");
     if (!admission.pack) throw std::runtime_error("Qwen weight pack not admitted: " + admission.reason);
+    // A PLE projection label (Qwen4 --ple-proj-q8) is held by the file once admitted; the shared tier rule decides the
+    // profile (turbo_namespace is non-empty exactly under the TURBO profile). The stored Q8_0 projections load as they
+    // are (transcode_target: type 8 is native).
+    if (const auto ple_projection = qwen_packs::read_model_ple_projection_label(cfg.model_gguf); ple_projection.labelled) {
+        if (const auto refusal = qwen_packs::ple_projection_refusal(ple_projection, {!cfg.turbo_namespace.empty(), false});
+            !refusal.empty())
+            throw std::invalid_argument(refusal);
+        std::fprintf(stderr, "%s\n", ple_projection.line().c_str());
+    }
     if (cfg.expert_narrow) {  // per-regime experts: the arithmetic outside the regime must be admitted for this pack too
         const auto narrow = qwen_packs::admit_model(cfg.model_gguf, qwen_packs::expert_arithmetic_name(*cfg.expert_narrow));
         if (!narrow.pack) throw std::runtime_error("Qwen weight pack not admitted outside the expert_turbo regime: " + narrow.reason);

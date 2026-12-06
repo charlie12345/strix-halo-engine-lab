@@ -4168,6 +4168,25 @@ void pair_deploy_context_tests(const ModelContract& model, const gguf::FileInfo&
 }
 
 int main(int argc, char** arguments) {
+    {
+        Options cli;
+        cli.mtp.enabled = cli.mtp.draft_chain = cli.mtp.window_prefix = true;
+        cli.mtp.window_rows = 8U;
+        cli.product_profile.profile = strix::qwen::profile::Name::fast;
+        Options http = cli;
+        http.http_serve = true;
+        using strix::lookup::HistoryCopyAdmission;
+        using strix::lookup::HistoryCopyMode;
+        expect(mtp_history_copy_admission(cli)==HistoryCopyAdmission::off, "MTP history copy defaults off");
+        cli.mtp.history_copy = http.mtp.history_copy = HistoryCopyMode::gpu;
+        expect(mtp_history_copy_admission(cli)==HistoryCopyAdmission::gpu &&
+            mtp_history_copy_policy(cli).dump()==mtp_history_copy_policy(http).dump(),
+            "MTP history copy resolves the same model, profile and lever in CLI and HTTP");
+        cli.product_profile.profile = strix::qwen::profile::Name::standard;
+        expect(mtp_history_copy_admission(cli)==HistoryCopyAdmission::tier, "MTP history copy declines EXACT");
+        http.mtp.sample_temperature = 0.8;
+        expect(mtp_history_copy_admission(http)==HistoryCopyAdmission::selection, "MTP history copy declines sampling");
+    }
     {   // all-on record: routed-MoE organisations declined by route control / route I8 / tune / alignment
         setenv("STRIX_ALL_ON_LEVERS", "qwen_moe_tiers:STRIX_QPF2K_MOE_TIERS,qwen_moe_down_lds_epilogue:STRIX_QPF2K_MOE_DOWN_LDS_EPI", 1);
         const auto policy = [](bool ctrl, const char* tiers, const char* lds) {
@@ -5503,6 +5522,9 @@ int main(int argc, char** arguments) {
         expect(enabled.environment.at("STRIX_QPF2K_COMPACT_INPUTS") == "1" &&
             effective_config_json(enabled).find("\"compact_qsa_inputs_requested\":true") != std::string::npos,
             "explicit QSA input storage reaches the shared resolver and receipt");
+        expect(effective_config_json(enabled).find(std::string("\"compact_qsa_inputs_admission\":\"") +
+                (strix::kCompactPrefillStorage ? "admitted" : "refused_build") + '"') != std::string::npos,
+            "the receipt publishes the plan-time admission of the explicit request against this build");
         compact.environment["STRIX_QPF2K_DEFAULTS"] = "0";
         const auto disabled = resolve(compact, memory);
         expect(disabled.environment.at("STRIX_QPF2K_COMPACT_INPUTS") == "0" &&

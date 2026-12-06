@@ -63,6 +63,14 @@ strix_servespec_host_test(NAME strix-cohort-lane-hooks-tests
 strix_servespec_host_test(NAME strix-cohort-forward-prompts-tests
     SOURCES tests/cohort_forward_prompts_tests.cpp
     LIBS strix_serve)
+if(TARGET strix-cohort-forward-prompts-tests)
+    add_test(NAME strix-cohort-phase-receipt-tests COMMAND strix-cohort-forward-prompts-tests --phase-receipt)
+    set_tests_properties(strix-cohort-phase-receipt-tests PROPERTIES
+        TIMEOUT 60
+        ENVIRONMENT "STRIX_SERVE_RECEIPT=1"
+        FAIL_REGULAR_EXPRESSION "FAIL:"
+        PASS_REGULAR_EXPRESSION "verify_ms=10[.]000000 host_ms=3[0-9][0-9][0-9][.][0-9]+ ms=3[0-9][0-9][0-9][.][0-9]+ prompt=1")
+endif()
 if(TARGET strix_backend_cpu)
     strix_servespec_host_test(NAME strix-mixed-forward-reference-tests
         SOURCES tests/mixed_forward_reference_tests.cpp

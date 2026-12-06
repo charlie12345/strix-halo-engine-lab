@@ -65,6 +65,7 @@ struct HipGdnLauncherConfig {
     // without dense A8): every prompt launch of 32..256 rows runs launch_dense_f16, whatever the dense A8 row width and
     // the STRIX_QPF2K_DENSE tiled forms (same bits), so the family is FP16 at every 32-row group of any row count.
     bool capability_prompt_f16 = false;
+    bool prefill_q8_bf16 = false;
     // fast-prefill component dense8: prompt launches of 64..256 rows run q8_rows::launch_dense_g64 (prefill only).
     bool dense_g64_prefill = false;
     // Select either projection independently for a mixed allocation.
@@ -210,7 +211,7 @@ void gdn_known_window_r2_projection_probe(GdnKnownWindowProjectionDirection,
     GdnKnownWindowProjectionView weights, std::span<const GdnKnownWindowProjectionView, 2> output,
     std::uint32_t width, std::uint32_t outputs, void* stream);
 // T = 1..8, 16, 32 or 64 rows: the q8_rows engine (exact or A8) or the R1 kernel per row.
-enum class GdnKnownWindowRowsProbeMode { rows, rows_a8, row_loop };
+enum class GdnKnownWindowRowsProbeMode { rows, rows_a8, row_loop, decode_native, decode_planes4 };
 void gdn_known_window_rows_projection_probe(GdnKnownWindowProjectionDirection,
     std::span<const GdnKnownWindowProjectionView> input, GdnKnownWindowProjectionView weights,
     std::span<const GdnKnownWindowProjectionView> output,

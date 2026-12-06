@@ -93,11 +93,24 @@ std::pair<std::uint64_t,std::uint64_t> identities(const CompiledKnownPrefixPrefi
         "known prefill identity is zero or collides with the closed window");return {execution,numerical};
 }
 }
+std::uint64_t compact_qsa_input_savings(const ModelContract& model, bool compact_output, CompactPrefillAdmission admission) {
+    require_compact_qsa_inputs_admitted(admission);
+    if (admission != CompactPrefillAdmission::admitted || model.bytes_fp32 != sizeof(float)) return 0U;
+    const auto output = build_indexed_attention_workspace_layout(model, 256, false, 1, true, compact_output);
+    const auto compact = build_indexed_attention_workspace_layout(model, 256, false, 1, true, compact_output, true);
+    const auto output_only = compact_output ? output : build_indexed_attention_workspace_layout(model, 256, false, 1, true, true);
+    // The row allocation size encodes the physical layout. It must not alias an incumbent layout.
+    return compact.total_bytes < output.total_bytes && compact.total_bytes != output_only.total_bytes ?
+        output.total_bytes - compact.total_bytes : 0U;
+}
 CompiledKnownPrefixPrefill compile_known_prefix_prefill(const ModelContract& model,const CompiledSerialExecution& serial,
     const ModelManifest& manifest,const ExecutionTensorAccessPlan& access,const KnownPrefillRequest& request) {
     require(request.logical_rows>=16U&&request.logical_rows<=known_prefill_max_rows,("known prefill rows must be within "+known_prefill_rows_range()).c_str());
     require(request.workspace_budget_bytes&&request.host_metadata_payload_budget_bytes,"known prefill requires explicit workspace and host metadata budgets");
     validate_known_window_output_policy(request.output_policy);
+    // Refuse a lever the binary cannot serve here, before any arena or launch is prepared (any T, any entry).
+    const auto input_admission=compact_qsa_inputs_admission(request.compact_prefill_storage_built);
+    require_compact_qsa_inputs_admitted(input_admission);
     const auto payload=metadata_payload(request.logical_rows,serial.arena.allocations.size());
     if(payload>request.host_metadata_payload_budget_bytes)
         throw KnownPrefillBudgetExceeded("known prefill host metadata payload exceeds its budget: T = "+std::to_string(request.logical_rows)+
@@ -140,13 +153,7 @@ CompiledKnownPrefixPrefill compile_known_prefix_prefill(const ModelContract& mod
         const auto full = build_indexed_attention_workspace_layout(model, 256, false, 1, true);
         const auto output = compact_output ? build_indexed_attention_workspace_layout(model, 256, false, 1, true, true) : full;
         plan.compact_qsa_output_savings = full.total_bytes - output.total_bytes;
-        if (compact_qsa_inputs_enabled()) {
-            const auto compact = build_indexed_attention_workspace_layout(model, 256, false, 1, true, compact_output, true);
-            const auto output_only = compact_output ? output : build_indexed_attention_workspace_layout(model, 256, false, 1, true, true);
-            // The row allocation size encodes the physical layout. It must not alias an incumbent layout.
-            if (compact.total_bytes < output.total_bytes && compact.total_bytes != output_only.total_bytes)
-                plan.compact_qsa_input_savings = output.total_bytes - compact.total_bytes;
-        }
+        plan.compact_qsa_input_savings = compact_qsa_input_savings(model, compact_output, input_admission);
     }
     static const char* const dump=std::getenv("STRIX_QRTX_STEP_DUMP"); // R2-13: read once
     plan.terminal_logits_arena=request.exact_memory && !serial.device_graph_inputs &&

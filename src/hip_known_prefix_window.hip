@@ -1,3 +1,4 @@
+#include "core/hc_prefill_fold.hpp"
 #include "strix/hip_check.hpp"
 #include "core/row_layout.hpp"
 #include "moe_core/decode_schedule.hpp"
@@ -11,10 +12,13 @@
 #include "strix/qwen_allon.hpp"
 #include "strix/batch_nested_prefill.hpp"
 #include "strix/hip_known_prefix_window.hpp"
+#include "spec/mtp/hip/hip_mtp_window_graph.hpp"
 #include "strix/hip_qwen_rotary_table.hpp"
 #include "strix/hip_moe_q4k_a8_known_rows.hpp"
 #include "hip_hc_geometries.hpp"
 #include "hip_prefill_pool.hpp"
+#include "strix/device/hip_completion_wait.hpp"
+#include "serve/prefill_scratch_arena.hpp"
 #include "strix/dispatch_fuse.hpp"
 #include "strix/qpf2k_defaults.hpp"
 #include "strix/prefill_identity.hpp"
@@ -238,8 +242,11 @@ struct HipKnownPrefixWindow::Impl {
     q51_known_rows::Workspace routed_workspace;
     q51_known_rows::Workspace prefill_routed_workspace; // all T rows of a prefill step (STRIX_PREFILL_FULL_MOE)
     MoeExactSerialScratch exact_serial{};
-    // Segmented prefill blocks of fewer than T rows: the CSR of their full union per row count (allocated at admission).
+    // Partial-row CSR bindings, created at admission for each row count.
     std::map<std::uint32_t, q51_known_rows::Workspace> prefill_union_workspace;
+    serve::PrefillScratchArena prefill_csr_arena;
+    std::uint64_t prefill_csr_bytes = 0;
+    bool lazy_prefill_csr = false;
     std::uint32_t prefill_union_rows = 0; // rows of the last full prefill union (0: T)
     std::map<std::uint32_t, q51_known_rows::Workspace> cohort_union_workspace; // wide cohort unions per row count (on first use)
     q51_known_rows::Summary pending_union_summary;
@@ -441,7 +448,19 @@ struct HipKnownPrefixWindow::Impl {
         if (deferred_slots) (void)hipHostFree(deferred_slots);
         if (wide_union_host) (void)hipHostFree(wide_union_host);
     }
-    bool full_prefill_union() const noexcept {return prefill&&prefill_routed_workspace.owner;}
+    bool full_prefill_union() const noexcept { return prefill_csr_bytes != 0U; }
+
+    void prepare_prefill_union() {
+        if (!full_prefill_union() || prefill_routed_workspace.owner) return;
+        std::shared_ptr<void> owner;
+        guard.run([&] { owner = prefill_csr_arena.reserve(scope.stream, prefill_csr_bytes); });
+        const auto base = reinterpret_cast<std::uintptr_t>(owner.get());
+        if (base % 256U) throw std::runtime_error("known prefill routed CSR allocation is not 256-byte aligned");
+        status_disjoint(base, prefill_csr_bytes);
+        const auto full = prefill_csr_arena.view(routed_workspace.memory.allocation_generation,
+            prefill->logical_rows, prefill->logical_rows, prefill_csr_bytes);
+        prefill_routed_workspace = {{execution_identity(), full.base, full.bytes, full.generation}, std::move(owner)};
+    }
     // The CSR workspace of a wide cohort union of 9..32 rows enqueued on this owner's stream.
     const q51_known_rows::Workspace& cohort_union(std::uint32_t rows) {
         auto& slot = cohort_union_workspace[rows];
@@ -456,22 +475,31 @@ struct HipKnownPrefixWindow::Impl {
         slot = {{execution_identity(), base, bytes, routed_workspace.memory.allocation_generation ^ (static_cast<std::uint64_t>(rows) << 56U)}, owner};
         return slot;
     }
-    // The CSR workspace of a full prefill union of `rows` rows: the owner's own for T, else one per row count.
     const q51_known_rows::Workspace& prefill_union(std::uint32_t rows) {
-        if (!prefill || rows == prefill->logical_rows) return prefill_routed_workspace;
+        if (!prefill_routed_workspace.owner)
+            throw std::logic_error("known prefill CSR used before reservation");
+        if (rows == prefill->logical_rows) return prefill_routed_workspace;
         if (!rows || rows % 8U || rows > prefill->logical_rows)
             throw std::invalid_argument("known prefill union rows must be a multiple of 8 within T");
         auto& slot = prefill_union_workspace[rows];
         if (slot.owner) return slot;
         const auto bytes = q51_known_rows::prefill_scratch_bytes(rows, u32(model.num_experts), u32(model.num_experts_per_token));
+        if (lazy_prefill_csr) {
+            // Deferred summary copies precede the next block on scope.stream.
+            // The view shares the slab but keeps the identity of an eager slot of these rows.
+            const auto view = prefill_csr_arena.view(routed_workspace.memory.allocation_generation,
+                rows, prefill->logical_rows, bytes);
+            slot = {{execution_identity(), view.base, view.bytes, view.generation}, prefill_routed_workspace.owner};
+            return slot;
+        }
         void* memory = nullptr;
         guard.run([&] { hip_check(hipMalloc(&memory, bytes), "allocate known prefill segmented routed CSR"); });
         std::shared_ptr<void> owner(memory, [](void* p) { if (p) (void)hipFree(p); });
         const auto base = reinterpret_cast<std::uintptr_t>(memory);
         if (base % 256U) throw std::runtime_error("known prefill segmented routed CSR allocation is not 256-byte aligned");
         status_disjoint(base, bytes);
-        slot = {{execution_identity(), base, bytes,
-            routed_workspace.memory.allocation_generation ^ (1ULL << 63U) ^ (static_cast<std::uint64_t>(rows) << 40U)}, owner};
+        slot = {{execution_identity(), base, bytes, serve::prefill_csr_generation(
+            routed_workspace.memory.allocation_generation, rows, prefill->logical_rows)}, owner};
         return slot;
     }
     std::uint64_t execution_identity() const noexcept {return prefill?prefill->prefill_execution_identity:window.window_execution_identity;}
@@ -827,6 +855,26 @@ struct HipKnownPrefixWindow::Impl {
     // streams (bit 1), or a MoE combine, the MLP inject and that HC step (bit 2), run as the folded inject + norm kernel
     // and the HC projection / output at the first step; the later steps are then recorded without a launch.
     std::vector<std::size_t> prefill_folded;
+    std::unique_ptr<void, HipFree> hc_fold_workspace;
+    std::uint64_t hc_fold_workspace_bytes = 0U, hc_fold_declined_bytes = UINT64_MAX;
+
+    float* reserve_hc_fold_workspace(std::uint64_t bytes) {
+        if (hc_fold_workspace_bytes >= bytes) return static_cast<float*>(hc_fold_workspace.get());
+        if (bytes >= hc_fold_declined_bytes) return nullptr;
+        void* memory = nullptr;
+        const auto status = hipMalloc(&memory, bytes);
+        if (status == hipErrorOutOfMemory) {
+            (void)hipGetLastError();
+            hc_fold_declined_bytes = bytes;
+            return nullptr;
+        }
+        hip_check(status, "allocate capability HC fold workspace");
+        std::unique_ptr<void, HipFree> next(memory);
+        if (hc_fold_workspace) hip_check(hipStreamSynchronize(scope.stream), "drain capability HC fold workspace");
+        hc_fold_workspace = std::move(next);
+        hc_fold_workspace_bytes = bytes;
+        return static_cast<float*>(hc_fold_workspace.get());
+    }
     std::vector<std::byte> pp_seam_bytes;
     std::vector<std::uint32_t> pp_seam_tokens;
     std::uint64_t pp_seam_position = 0;
@@ -1061,32 +1109,24 @@ struct HipKnownPrefixWindow::Impl {
     }
 
     bool prefill_fold(std::size_t i, std::span<const ExecutionDispatchContext> rows, const std::function<bool(std::size_t)>& full,
-        const std::function<std::vector<ExecutionDispatchContext>(std::size_t)>& contexts_of) {
+        const std::function<std::vector<ExecutionDispatchContext>(std::size_t)>& contexts_of, bool capability) {
         if (!prefill_folded.empty() && prefill_folded.front() == i) { prefill_folded.erase(prefill_folded.begin()); return true; }
         if (!prefill_folded.empty()) throw std::logic_error("known prefill folded step was not reached in order");
-        const auto& st = serial.execution.steps;
-        const auto inject_step = [&](std::size_t s) {
-            return s < st.size() && (st[s].op == SerialOp::attn_inject || st[s].op == SerialOp::mlp_inject) && full(s);
-        };
-        const auto hc_step = [&](std::size_t s) {
-            return s < st.size() && (st[s].op == SerialOp::attn_hyper_mix || st[s].op == SerialOp::mlp_hyper_mix ||
-                st[s].op == SerialOp::final_hyper_mix) && full(s);
-        };
-        if (st[i].op == SerialOp::moe_combine && hyper_mix_prefill_fold_enabled(true) && inject_step(i + 1U) && hc_step(i + 2U)) {
-            const auto inject = contexts_of(i + 1U), hc = contexts_of(i + 2U);
-            if (hyper_mix_known_prefill_rows_launch_folded(rows, inject, hc, hyper_for(hc), elementwise_config)) {
-                prefill_folded = {i + 1U, i + 2U};
-                return true;
-            }
-        }
-        if (inject_step(i) && hyper_mix_prefill_fold_enabled(false) && hc_step(i + 1U)) {
-            const auto hc = contexts_of(i + 1U);
-            if (hyper_mix_known_prefill_rows_launch_folded({}, rows, hc, hyper_for(hc), elementwise_config)) {
-                prefill_folded = {i + 1U};
-                return true;
-            }
-        }
-        return false;
+        if (!core::hc::prefill_fold_rows(rows.size())) return false;
+        const auto following = core::hc::prefill_fold_steps(serial.execution.steps, i,
+            capability || hyper_mix_prefill_fold_enabled(true), capability || hyper_mix_prefill_fold_enabled(false), full);
+        if (!following) return false;
+        const auto hc = contexts_of(i + following);
+        const auto inject = following == 2U ? contexts_of(i + 1U) : std::vector<ExecutionDispatchContext>{};
+        const auto combine_rows = following == 2U ? rows : std::span<const ExecutionDispatchContext>{};
+        const auto inject_rows = following == 2U ? std::span<const ExecutionDispatchContext>(inject) : rows;
+        std::function<float*(std::uint64_t)> workspace;
+        if (capability) workspace = [this](std::uint64_t bytes) { return reserve_hc_fold_workspace(bytes); };
+        prefill_folded.reserve(following);
+        if (!hyper_mix_known_prefill_rows_launch_folded(combine_rows, inject_rows, hc, hyper_for(hc),
+                elementwise_config, workspace)) return false;
+        for (std::size_t offset = 1U; offset <= following; ++offset) prefill_folded.push_back(i + offset);
+        return true;
     }
     // STRIX_HC_PERSISTENT=1 STRIX_HC_PERSISTENT_INJECT=1: an inject rows step followed by its HC rows step
     // (attn inject -> MLP mix, MLP inject -> next attention mix or the final mix) runs as one persistent HC
@@ -1181,6 +1221,7 @@ struct HipKnownPrefixWindow::Impl {
         // The capability prompt route's FP16 families (capability_prefill_f16) take the same launcher flags, on a
         // prefill owner only (a decode/verify window keeps its decode arithmetic).
         shared_config.capability_prompt_f16 = capability_f16(kFastPrefillCapShared);
+        shared_config.prefill_q8_bf16 = shared_config.capability_prompt_f16 && capability_f16(kFastPrefillCapQ8Bf16);
         shared_config.dense_f16_prefill = (config.fast_prefill_components & kFastPrefillDense) != 0U ||
             shared_config.capability_prompt_f16;
         shared_config.dense_g64_prefill = (config.fast_prefill_components & kFastPrefillDense8) != 0U;
@@ -1195,6 +1236,7 @@ struct HipKnownPrefixWindow::Impl {
         gdn_config.dense_a8_projections = config.dense_a8;
         gdn_config.dense_trellis_projections = numerical_profile_dense_trellis(config.numerical_profile);
         gdn_config.capability_prompt_f16 = capability_f16(kFastPrefillCapGdn);
+        gdn_config.prefill_q8_bf16 = gdn_config.capability_prompt_f16 && capability_f16(kFastPrefillCapQ8Bf16);
         gdn_config.dense_f16_prefill = (config.fast_prefill_components & kFastPrefillDense) != 0U ||
             gdn_config.capability_prompt_f16;
         gdn_config.dense_g64_prefill = (config.fast_prefill_components & kFastPrefillDense8) != 0U;
@@ -1311,15 +1353,11 @@ struct HipKnownPrefixWindow::Impl {
         static const bool moe=strix::envcfg::flag("STRIX_PREFILL_FULL_MOE", true);
         if(q51_known_rows::prefill_csr_enabled(moe,window.routed_expert_union_steps,
             config.a8_down_q51,config.a8_down_q80,prefill->logical_rows)) {
-            const auto bytes=q51_known_rows::prefill_csr_inventory(prefill->logical_rows,
-                u32(model.num_experts),u32(model.num_experts_per_token)).fixed;
-            void* memory=nullptr;
-            guard.run([&] { hip_check(hipMalloc(&memory,bytes),"allocate known prefill routed CSR"); });
-            std::shared_ptr<void> owner(memory,[](void* p){ if(p) (void)hipFree(p); });
-            const auto base=reinterpret_cast<std::uintptr_t>(memory);
-            if(base%256U) throw std::runtime_error("known prefill routed CSR allocation is not 256-byte aligned");
-            status_disjoint(base,bytes);
-            prefill_routed_workspace={{execution_identity(),base,bytes,routed_workspace.memory.allocation_generation^(1ULL<<63U)},owner};
+            prefill_csr_bytes = q51_known_rows::prefill_scratch_bytes(prefill->logical_rows,
+                u32(model.num_experts), u32(model.num_experts_per_token));
+            static const bool lazy = envcfg::flag("STRIX_HIP_PREFILL_CSR_ARENA", false, EnvFlagMatch::exact);
+            lazy_prefill_csr = lazy;
+            if (!lazy_prefill_csr) prepare_prefill_union();
             prefill_entries.push_back({KnownWindowR2Variant::routed_a8_union_rows8_v1,this,
                 [](std::span<const ExecutionDispatchContext> rows,void* object) {
                     auto& self=*static_cast<Impl*>(object);
@@ -1400,6 +1438,7 @@ struct HipKnownPrefixWindow::Impl {
         qsa_config.dense_a8_projections=config.dense_a8;
         qsa_config.dense_trellis_projections=numerical_profile_dense_trellis(config.numerical_profile);
         qsa_config.capability_prompt_f16=capability_f16(kFastPrefillCapQsa);
+        qsa_config.prefill_q8_bf16 = qsa_config.capability_prompt_f16 && capability_f16(kFastPrefillCapQ8Bf16);
         qsa_config.dense_f16_prefill=(config.fast_prefill_components & kFastPrefillDense) != 0U ||
             qsa_config.capability_prompt_f16;
         qsa_config.dense_g64_prefill=(config.fast_prefill_components & kFastPrefillDense8) != 0U;
@@ -1484,6 +1523,7 @@ struct HipKnownPrefixWindow::Impl {
         routed_config.prefill_f16wmma=(config.fast_prefill_components & kFastPrefillMoe) != 0U;
         routed_config.prefill_moe_route_bf16=(config.fast_prefill_components & kFastPrefillMoeRouteBF16) != 0U;
         routed_config.prompt_kquant_wmma=(config.fast_prefill_components & kFastPrefillMoeKQuant) != 0U;
+        routed_config.prompt_kquant_bf16_code=(config.fast_prefill_components & kFastPrefillMoeBf16Code) != 0U;
 #if defined(STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME)
         // Its scratch and pools for the full-T rows, reserved here under the setup guard (the steps only check them).
         if(strix::q4k_a8_runtime_enabled() && routed_config.prompt_kquant_wmma && prefill && prefill->logical_rows>=16U &&
@@ -1534,6 +1574,11 @@ struct HipKnownPrefixWindow::Impl {
         // fast-geometry list and split-K wide rows (else the generic HC path, unchanged).
         hyper_config.fast_prefill_wmma=(config.fast_prefill_components & kFastPrefillHc) != 0U ||
             capability_f16(kFastPrefillCapHc);
+        hyper_config.prefill_q8_bf16 = capability_f16(kFastPrefillCapHc) && capability_f16(kFastPrefillCapQ8Bf16);
+        if (capability_f16(kFastPrefillCapHcDownI8) && hyper_config.fast_prefill_wmma) {
+            HipLaunchScope launch_scope(scope);
+            hyper_config.prefill_down_i8 = prepare_hyper_mix_down_i8(resources, hyper_config, prefill->logical_rows);
+        }
         hyper_fallback=hyper_config; hyper_fallback.lane_chain_output=false;
         rows_entries.push_back({window.logical_rows==2U?KnownWindowR2Variant::hyper_mix_rows2_v1:
             window.logical_rows==4U?KnownWindowR2Variant::hyper_mix_rows4_v1:KnownWindowR2Variant::hyper_mix_rows8_v1,this,
@@ -1605,11 +1650,14 @@ struct HipKnownPrefixWindow::Impl {
     }
     // The forward already applied any previously kept GDN operands. Publish only
     // this window's retained prefix for the next forward or flush_deferred.
-    void commit_prefix(std::uint32_t n_keep) {
+    void commit_prefix(std::uint32_t n_keep,const GdnWindowControl* planned) {
         if(n_keep>window.logical_rows || (n_keep==0U && !supports_empty_slot_commit()))
             throw std::invalid_argument("known-window prefix commit outside the window");
         if(gdn_deferred) {
-            *gdn_control()=recur::commit_gdn_slot_prefix(*gdn_control(),n_keep);
+            const auto expected=recur::commit_gdn_slot_prefix(*gdn_control(),n_keep);
+            if(planned && (planned->pending_rows!=expected.pending_rows || planned->pending_slot!=expected.pending_slot))
+                throw std::logic_error("MTP device acceptance GDN plan differs from the current retained bank");
+            *gdn_control()=planned?*planned:expected;
             gdn_deferred->pending=n_keep!=0U;
         }
         if(ple_window) ple_window->commit(n_keep,scope.stream);
@@ -1726,6 +1774,8 @@ struct HipKnownPrefixWindow::Impl {
     q51_known_rows::Summary* wide_union_host = nullptr;
     // STRIX_SERVE_CYCLE_PACK: the lead owner's per-cycle completion pack (created on first packed cycle).
     std::unique_ptr<session::CyclePack> cycle_pack;
+    // Default release scope: a polled deferred block still takes the native wait.
+    static constexpr unsigned deferred_event_flags = hipEventDisableTiming;
     std::array<hipEvent_t, 2> deferred_events{};
     int deferred_pending = -1;
     unsigned deferred_next = 0;
@@ -1770,7 +1820,7 @@ struct HipKnownPrefixWindow::Impl {
     void finish_deferred_completion() {
         if (deferred_pending < 0) return;
         const auto slot = static_cast<unsigned>(deferred_pending);
-        hip_check(hipEventSynchronize(deferred_events[slot]), "complete deferred known prefill block");
+        hip_check(device::hip_wait_event(deferred_events[slot], device::hip_event_visibility(deferred_event_flags)), "complete deferred known prefill block");
         deferred_pending = -1; ++deferred_checked;
         guard.require_original();
         pending_union_summary = deferred_slots[slot].summary; completion_status = deferred_slots[slot].status;
@@ -1814,7 +1864,7 @@ struct HipKnownPrefixWindow::Impl {
                 void* p=nullptr;
                 hip_check(hipHostMalloc(&p,2U*sizeof(DeferredCompletion),hipHostMallocDefault),"allocate deferred known prefill slots");
                 deferred_slots=static_cast<DeferredCompletion*>(p);
-                for(auto& e:deferred_events) hip_check(hipEventCreateWithFlags(&e,hipEventDisableTiming),"create deferred known prefill event");
+                for(auto& e:deferred_events) hip_check(hipEventCreateWithFlags(&e,deferred_event_flags),"create deferred known prefill event");
             }
             // The previous deferred block's checks first (its event precedes this block on the stream).
             finish_deferred_completion();
@@ -1826,7 +1876,7 @@ struct HipKnownPrefixWindow::Impl {
             return;
         }
         enqueue_completion_reads(&pending_union_summary,&completion_status,prefill_rows_done);
-        hip_check(hipStreamSynchronize(scope.stream), "complete known-window native stream");
+        hip_check(device::hip_wait_stream(scope.stream), "complete known-window native stream");
         guard.require_original();
         // A deferred previous block of this owner: its event precedes this block, so it is complete; check it first.
         if (deferred_pending >= 0) {
@@ -1950,6 +2000,9 @@ struct HipKnownPrefixWindow::Impl {
     };
     std::vector<std::unique_ptr<PreparedCapture>> prepared_captures;
     bool executing=false;
+    HipMtpWindowGraph resident_graph;
+    std::weak_ptr<HipMtpTargetWindowCapture> resident_graph_capture;
+    KnownWindowResult resident_graph_receipt;
     void prepare_capture(const std::shared_ptr<HipMtpTargetWindowCapture>& capture) {
         if(executing)throw std::logic_error("MTP target capture preparation requires an idle known-window owner");
         // Expired entries are reclaimed only during idle setup, never on token execution.
@@ -2000,6 +2053,7 @@ struct HipKnownPrefixWindow::Impl {
             hooks.arena_index=&arena_index;
             hooks.preflight_only = true;
             if(static_only) {
+                prepare_prefill_union();
                 hooks.static_preflight_only=true;
                 hooks.static_preflight_memo=&static_preflight_memo;
                 (void)execute_known_prefix_prefill_eager(*prefill,serial,resources,scratch,session,{},
@@ -2535,6 +2589,7 @@ struct HipKnownPrefixWindow::Impl {
             // STRIX_SERVE_CYCLE_PACK: every owner of the cycle runs on the lead stream (checked at launch), so the
             // records each owner's complete() reads with its own copy and fence are gathered by one kernel and
             // fenced once; the owners then check them in the same order as below.
+            for(auto& m:members) m.capture->enqueue_device_acceptance(m.impl->gdn_window_config.control);
             host_phase_mark("7a cohort launch");
             const bool pack = [&] {
                 if (!session::serve_cycle_pack_choice(members.size()).on) return false;
@@ -2651,7 +2706,8 @@ struct HipKnownPrefixWindow::Impl {
     KnownWindowResult execute(SerialSessionContext& session, std::span<const std::uint32_t> tokens,
         const std::function<void()>& before_publish = {},
         const std::shared_ptr<HipMtpTargetWindowCapture>& capture = {},HipMtpTargetWindowBatch* batch=nullptr,
-        bool skip_head=false) {
+        bool skip_head=false,const HipMtpResidentDraft* resident=nullptr,
+        hipEvent_t completion_event=nullptr) {
         // STRIX_QPF2K_SCHED bit 2: any exception of this call while a previous block of this owner is still unchecked
         // poisons the session (that block's results were published before their checks) and drains the stream.
         struct PendingGuard {
@@ -2691,13 +2747,21 @@ struct HipKnownPrefixWindow::Impl {
                 throw std::invalid_argument("known-window native owner cannot nest a HIP launch scope");
             validate_metadata();
             lap("metadata");
+            prepare_prefill_union();
             if(capture){
                 if(prefill || !batch)throw std::invalid_argument("MTP typed target capture supports closed windows only");
                 observed=&prepared_capture(capture);
                 capture->begin(this,session,tokens);
             }
             owned_eager_scope_admitted=true;
-            const HipLaunchScope active(scope);
+            auto execution_scope=scope;
+            if(resident) {
+                execution_scope.mtp_device_drafts=resident->tokens;
+                execution_scope.mtp_window_begin=resident->position;
+                execution_scope.mtp_window_rows=block_rows;
+                hip_check(hipStreamWaitEvent(scope.stream,resident->ready,0),"join MTP resident drafts");
+            }
+            const HipLaunchScope active(execution_scope);
             lap("scope");
             KnownWindowExecutionHooks hooks;
             hooks.preflight_scope = [&] { validate_scope(); };
@@ -2706,7 +2770,18 @@ struct HipKnownPrefixWindow::Impl {
                 hooks.bundle_closed=[this]{return prefill_bundle_closed();};
                 hooks.yield_point=[this](std::size_t){service_boundary();};
             }
-            hooks.complete = [&] { complete(); if(capture) capture->completed_before_publish(); if(before_publish) before_publish(); };
+            hooks.complete = [&] {
+                if(capture) capture->enqueue_device_acceptance(gdn_window_config.control);
+                if(completion_event) hip_check(hipEventRecord(completion_event,scope.stream),"record MTP target completion");
+                complete();
+                if(resident) {
+                    const auto proposals=resident->collect();
+                    if(proposals.size()!=resident->count) throw std::logic_error("MTP resident draft count changed");
+                    capture->set_completed_inputs(tokens.front(),proposals.first(block_rows-1U));
+                }
+                if(capture) capture->completed_before_publish();
+                if(before_publish) before_publish();
+            };
             hooks.quiesce_or_fail_stop = [&] {
                 failed = true;
                 if (shared_detach && shared_detach->side) (void)hipStreamSynchronize(shared_detach->side);
@@ -2761,10 +2836,13 @@ struct HipKnownPrefixWindow::Impl {
                         pp_dump_layer_input(pp_step, pp_rows, pp_context);
                     };
             }
-            if(prefill&&(hyper_mix_prefill_fold_enabled(false)||hyper_mix_prefill_fold_enabled(true)))
-                hooks.prefill_before_step=[this](std::size_t i,std::span<const ExecutionDispatchContext> rows,
-                    const std::function<bool(std::size_t)>& full,const std::function<std::vector<ExecutionDispatchContext>(std::size_t)>& contexts_of) {
-                    return prefill_fold(i,rows,full,contexts_of);
+            // Rank-split seams have their own folded-marker protocol. Keep their existing policy.
+            const bool capability_hc_fold = !pp_native_range.enabled && capability_f16(kFastPrefillCapHcInjectNorm);
+            hc_fold_declined_bytes = UINT64_MAX;
+            if (prefill && (capability_hc_fold || hyper_mix_prefill_fold_enabled(false) || hyper_mix_prefill_fold_enabled(true)))
+                hooks.prefill_before_step = [this, capability_hc_fold](std::size_t i, std::span<const ExecutionDispatchContext> rows,
+                    const std::function<bool(std::size_t)>& full, const std::function<std::vector<ExecutionDispatchContext>(std::size_t)>& contexts_of) {
+                    return prefill_fold(i, rows, full, contexts_of, capability_hc_fold);
                 };
             hooks.preflight_memo=&preflight_memo;hooks.recipe_memo=&recipe_memo;hooks.preflight_slots=&preflight_slots;
             hooks.rows_binding_cache=&rows_binding_cache;
@@ -2804,7 +2882,43 @@ struct HipKnownPrefixWindow::Impl {
             if(!prefill && window_observer) hooks.after_step=window_observer;
             if(!prefill) hooks.run_cache = &run_cache;
             const auto first_position=session.next_position;
-            auto result=prefill ? execute_known_prefix_prefill_eager(*prefill,serial,resources,scratch,session,tokens,
+            const auto execute_resident_graph=[&] {
+                KnownWindowRun run(window,serial,resources,scratch,session,tokens,
+                    observed->pointers,observed->recorded_r2,observed->recorded_rows,hooks);
+                const auto work=[&] {for(std::size_t step=0;step<run.steps();++step)run.launch_step(step);};
+                try {
+                    const spec::MtpWindowGraphKey key{block_rows,0U,first_position,
+                        resources.session_state_layout->context_tokens,window.window_execution_identity,
+                        window.window_kernel_plan_identity,scratch.allocation_generation,
+                        {scratch.arena_base,reinterpret_cast<std::uintptr_t>(resident->tokens),
+                            reinterpret_cast<std::uintptr_t>(capture.get()),
+                            resources.session_state_memory->device_base,
+                            current_execution_telemetry()?1U:0U},
+                        tokens.front()};
+                    const auto action=resident_graph.action(key);
+                    if(action==spec::MtpWindowGraphAction::replay && resident_graph_capture.lock()==capture) {
+                        run.replay_launch_receipt(resident_graph_receipt);
+                        resident_graph.launch(scope.stream);
+                        capture->mark_graph_rows(true);
+                    } else if(action==spec::MtpWindowGraphAction::capture) {
+                        auto initial_receipt=run.launch_receipt();
+                        if(resident_graph.record(key,scope.stream,work)) {
+                            resident_graph_receipt=run.launch_receipt();
+                            resident_graph_capture=capture;
+                            resident_graph.launch(scope.stream);
+                        } else {
+                            run.restore_launch_receipt(std::move(initial_receipt));
+                            capture->mark_graph_rows(false);
+                            work();
+                        }
+                    } else work();
+                    run.complete();
+                } catch(...) {run.fail();throw;}
+                return run.publish();
+            };
+            const bool graph=resident && spec::mtp_window_graph_enabled() && !hooks.before_step &&
+                !resources.qsa_committed_pool && !qsa_config.window_pool;
+            auto result=graph ? execute_resident_graph() : prefill ? execute_known_prefix_prefill_eager(*prefill,serial,resources,scratch,session,tokens,
                 launch_plans.front(),r2_entries,rows_entries,hooks,prefill_entries) :
                 execute_known_prefix_window_eager(window, serial, resources, scratch, session, tokens,
                     capture?std::span<const CompiledLaunchPlan* const>(observed->pointers):std::span<const CompiledLaunchPlan* const>(launch_pointers),
@@ -2903,7 +3017,8 @@ struct HipKnownPrefixWindow::Impl {
             }
             if (total > prefill->logical_rows) throw std::invalid_argument("segmented prefill rows exceed this owner's T");
             validate_metadata();
-            // The full union's CSR for these rows is allocated before anything is enqueued.
+            // Reserve the CSR before launching any segment.
+            prepare_prefill_union();
             if (full_prefill_union()) (void)prefill_union(total);
             owned_eager_scope_admitted = true;
             const HipLaunchScope active(scope);
@@ -2981,8 +3096,10 @@ KnownWindowResult HipKnownPrefixWindow::execute(SerialSessionContext& session, s
 KnownWindowResult HipKnownPrefixWindow::execute(SerialSessionContext& session, std::span<const std::uint32_t> tokens) {
     return impl_->execute(session,tokens);
 }
-void HipKnownPrefixWindow::prepare_prefill_geometry(const SerialSessionContext& session) {
+bool HipKnownPrefixWindow::prepare_prefill_geometry(const SerialSessionContext& session) {
+    if (impl_->lazy_prefill_csr && !impl_->prefill_routed_workspace.owner) return false;
     impl_->preflight_admission(session, {}, true);
+    return true;
 }
 void HipKnownPrefixWindow::preflight_admission(const SerialSessionContext& session, std::span<const std::uint32_t> tokens) {
     impl_->preflight_admission(session, tokens);
@@ -3042,6 +3159,30 @@ HipMtpTargetWindowExecution HipKnownPrefixWindow::execute_mtp_captured(SerialSes
     } scoped(impl_->active_rows,active_rows==logical_rows()?0U:active_rows);
     HipMtpTargetWindowExecution out;out.execution=impl_->execute(session,tokens,before_publish,capture,&out.batch);return out;
 }
+bool HipKnownPrefixWindow::supports_mtp_resident_inputs() const noexcept {
+    const auto& i=*impl_;
+    return !i.prefill && !i.ple_window && !i.resources.ple_lookup && !i.resources.distributed_stage &&
+        !i.window_observer && i.greedy_replies &&
+        std::none_of(i.serial.execution.steps.begin(),i.serial.execution.steps.end(),
+            [](const auto& step){return step.op==SerialOp::ple;});
+}
+HipMtpTargetWindowExecution HipKnownPrefixWindow::execute_mtp_resident(SerialSessionContext& session,
+    std::uint32_t pending,const HipMtpResidentDraft& draft,std::shared_ptr<HipMtpTargetWindowCapture> capture) {
+    if(!supports_mtp_resident_inputs() || !capture || !draft.tokens || !draft.ready || !draft.collect ||
+        draft.position!=session.next_position || draft.count<logical_rows()-1U || logical_rows()>8U)
+        throw std::invalid_argument("MTP resident input requires an admitted closed target window");
+    hipEvent_t event=nullptr;
+    hip_check(hipEventCreateWithFlags(&event,hipEventDisableTiming),"create MTP target completion event");
+    HipMtpTargetWindowExecution out;
+    out.completion_event={event,[](void* p){(void)hipEventDestroy(static_cast<hipEvent_t>(p));}};
+    // The metadata path admits the actual seed and neutral values for rows
+    // whose embedding reads exclusively from device proposal slots. Capture
+    // replaces the metadata with the validated actual IDs before publishing.
+    const std::array<std::uint32_t,8> metadata{pending};
+    out.execution=impl_->execute(session,std::span<const std::uint32_t>(metadata).first(logical_rows()),
+        {},capture,&out.batch,false,&draft,event);
+    return out;
+}
 ExecutionMemoryBinding HipKnownPrefixWindow::execution_scratch() const noexcept {return impl_->scratch;}
 bool HipKnownPrefixWindow::aliases_prefill_storage(const ExecutionMemoryBinding& other) const noexcept {
     const auto overlap=[&](const ExecutionMemoryBinding& x) {return batch_storage_overlap(x,other);};
@@ -3068,7 +3209,9 @@ void HipKnownPrefixWindow::reset_cancelled_prefill() {
     const auto clear=[&](const q51_known_rows::Workspace& w) {
         if(w.owner) hip_check(hipMemsetAsync(reinterpret_cast<void*>(w.memory.arena_base),0,static_cast<std::size_t>(w.memory.arena_bytes),s.scope.stream),"reset private prefill union");
     };
-    clear(s.prefill_routed_workspace);for(const auto& entry:s.prefill_union_workspace) clear(entry.second);
+    clear(s.prefill_routed_workspace);
+    if (!s.lazy_prefill_csr)
+        for (const auto& entry : s.prefill_union_workspace) clear(entry.second);
     hip_check(hipStreamSynchronize(s.scope.stream),"complete cancelled prefill reset");
     s.prefill_union_rows=0;s.last_union_observation.reset();s.pending_union_summary={};s.completion_status={};
 }
@@ -3180,7 +3323,12 @@ bool HipKnownPrefixWindow::defers_state() const noexcept {
 bool HipKnownPrefixWindow::supports_empty_slot_commit() const noexcept {
     return impl_->supports_empty_slot_commit();
 }
-void HipKnownPrefixWindow::commit_prefix(std::uint32_t n_keep) { impl_->commit_prefix(n_keep); }
+GdnWindowControl HipKnownPrefixWindow::deferred_gdn_control() const noexcept {
+    return impl_->gdn_deferred ? *impl_->gdn_control() : GdnWindowControl{};
+}
+void HipKnownPrefixWindow::commit_prefix(std::uint32_t n_keep,const GdnWindowControl* planned) {
+    impl_->commit_prefix(n_keep,planned);
+}
 bool HipKnownPrefixWindow::deferred_pending() const noexcept {
     return impl_->gdn_deferred && impl_->gdn_deferred->pending;
 }

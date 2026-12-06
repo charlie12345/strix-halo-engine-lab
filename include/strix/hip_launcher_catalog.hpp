@@ -73,6 +73,7 @@ struct HipLauncherCatalogConfig {
     std::vector<std::uint32_t> shared_expert_prefetch_layers;
     std::shared_ptr<shared_expert_prefetch::RuntimeDispatchStats> shared_expert_prefetch_stats;
     HipGdnRecurrentLayout gdn_recurrent_layout = HipGdnRecurrentLayout::baseline;
+    bool qsa_decode_split_k = false;
     bool qsa_hierarchical_selection = false;
     std::uint32_t qsa_gqa_heads_per_block = 1;
     std::shared_ptr<QsaHierarchicalSelectionStats> qsa_selection_stats;
@@ -88,8 +89,8 @@ struct HipLauncherCatalogConfig {
     // Fast prefill profile components (kFastPrefill* bits; zero for every other profile): the prefill
     // launchers' HC (hyper_mix), dense (GDN/QSA/shared expert) and routed MoE arithmetic.
     std::uint32_t fast_prefill_components = 0;
-    // Capability prompt route FP16 WMMA families (kFastPrefillCap* bits, STRIX_QWEN_CAPABILITY_PROMPT_F16): they ride the
-    // unsplit decode profile, so they are not fast prefill profile components; only a known-prefix prefill owner reads them.
+    // Capability prompt WMMA families, operand and HC schedule (kFastPrefillCap* bits). They ride the unsplit
+    // decode profile; only a known-prefix prefill owner reads them.
     std::uint32_t capability_prefill_f16 = 0;
     // Empty keeps the incumbent; otherwise one entry per layer for known-prefix prefill.
     std::vector<lowprec::PrefillProjectionSelection> prefill_projections;

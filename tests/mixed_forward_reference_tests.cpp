@@ -136,11 +136,23 @@ public:
     unsigned max_slot_window() const { return 3U; }
     unsigned max_mixed_rows() const { return 8U; }
     bool co_forward_prompt_eligible(const CohortPrefillScope&) const { return true; }
+    bool phase_programs = false;
+    bool retry_in_phases = false;
     ForwardPromptRows co_forward_limits() const {
-        return {.rows = 8U, .prompt_rows = 64U, .co_forward_rows = 12U, .members = 4U, .unified_verify_rows = 8U};
+        return {.rows = 8U, .prompt_rows = 64U, .co_forward_rows = 12U, .members = 4U,
+                .unified_verify_rows = 8U, .phase_programs = phase_programs};
+    }
+    bool admits_staged_programs(std::span<const CohortPrompt> prompts, std::span<const CohortGroup> target,
+                                std::size_t) const {
+        return phase_programs && !prompts.empty() && !target.empty();
+    }
+    bool can_group_co_forward_piece(std::size_t) const { return false; }
+    void prefill_group_chunks(std::span<const CohortPrompt>, std::span<unsigned>) {
+        throw std::logic_error("unexpected packed prompt in the phase fallback fixture");
     }
 
-    void forward_slots_mixed(const MixedForwardBatch& batch, std::span<unsigned> top) {
+    bool forward_slots_mixed(const MixedForwardBatch& batch, std::span<unsigned> top) {
+        if (retry_in_phases) return false;
         auto working = states;
         for (const auto& member : batch.members()) if (member.first) working.at(member.lane) = {};
         std::vector<Row> activations;
@@ -176,6 +188,7 @@ public:
         scores = std::move(next_scores);
         std::ranges::transform(scores, top.begin(), pick);
         if (batch.rows().front().role != Role::prompt && batch.rows().back().role == Role::prompt) ++mixed_steps;
+        return true;
     }
 
 private:
@@ -297,10 +310,33 @@ void verify_reference() {
     }
 }
 
+void phase_packet_fallback() {
+    const auto run = [](bool fallback) {
+        auto decoder = std::make_unique<ReferenceDecoder>();
+        decoder->phase_programs = true;
+        decoder->retry_in_phases = fallback;
+        FixedKvCohort<ReferenceDecoder> cohort(std::move(decoder), 64U, 3U, 2U, {}, 8U);
+        const std::array seed{3U, 5U};
+        cohort.prefill(0U, seed, true);
+        const std::array prompt_ids{7U, 11U, 13U};
+        const CohortPrompt prompts[] = {{1U, prompt_ids, true, 0U, true, prompt_ids.size(), true}};
+        const CohortGroup groups[] = {{0U, 1U, true}};
+        const unsigned tokens[] = {cohort.prefill_top(0U)}, keep[] = {1U};
+        unsigned picks[1]{};
+        cohort.verify_with_prompts(prompts, groups, tokens, picks);
+        require(cohort.verify_work().passes == (fallback ? 2U : 1U), "mixed retry used the wrong number of programs");
+        std::array result{bytes(cohort.read_final_logits(0U)), bytes(cohort.read_final_logits(1U))};
+        cohort.commit(keep);
+        cohort.release(1U);
+        return result;
+    };
+    require(run(false) == run(true), "the phase retry changed the prompt or decode scores");
+}
+
 }  // namespace
 
 int main() {
-    try { verify_reference(); scheduled_reference(); }
+    try { verify_reference(); scheduled_reference(); phase_packet_fallback(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return 0;
 }

@@ -34,6 +34,7 @@ static_assert(qwen_geometry.intermediate <= max_rows && qwen_geometry.top_k <= m
            g.experts > 0U && g.top_k > 0U && g.top_k <= g.experts;
 }
 inline constexpr int kquant_gate_a8_form = 67;
+inline constexpr int kquant_bf16_code_form = 68;
 inline constexpr std::string_view kquant_gate_a8_identity = "moe-q4k-a8g32-iu8-kquant-prefill-v1";
 [[nodiscard]] constexpr bool kquant_down_uses_a8(unsigned down) noexcept { return down == 12U; }
 [[nodiscard]] constexpr bool kquant_gate_a8_supported(unsigned hidden, unsigned intermediate, unsigned experts,

@@ -3,7 +3,9 @@
 #include "attn_core/decode_lane_tile.hpp"
 #include "strix/cuda_core/attention_policy.hpp"
 #include "strix/engine_profile.hpp"
+#include "strix/exec/cohort_limits.hpp"
 
+#include <algorithm>
 #include <array>
 #include <iostream>
 #include <ostream>
@@ -72,10 +74,20 @@ inline bool step_attention_split_candidate(profile::Name tier, const profile::Lo
     return entry && entry->value == "1";
 }
 
+// Rows of the row-split record scratch. A launch covers scratch / (records per
+// row at the launch's split bound) rows (lanes_detail::row_split_slice_rows),
+// and every further slice is one more serial work + merge launch pair. The
+// scratch therefore covers the decoder's widest mixed pass (the wide verify
+// band reaches 512 rows), up to the cohort table bound; a wider cohort round
+// still slices (cost only, never an overflow). Slices change no bits: each row
+// keeps its shards and merge order, only launch boundaries move.
+[[nodiscard]] constexpr unsigned row_split_workspace_rows(unsigned mixed_rows) noexcept {
+    return std::clamp<unsigned>(mixed_rows, 64U, exec::kCohortTableMaxRows);
+}
+
 struct ResidentCudaDecodeAttention {
     cuda_core::PreparedDecodeLanes layout;
     bool row_split;
-    unsigned workspace_rows = 128U;
 
     [[nodiscard]] constexpr std::string_view identity() const noexcept {
         if (row_split) return kResidentRowSplitIdentity;

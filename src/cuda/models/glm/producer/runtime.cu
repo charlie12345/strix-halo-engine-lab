@@ -3,6 +3,7 @@
 #include "cuda/core/route_project_serial.cuh"
 #include "cuda/core/hc_serial_projection.cuh"
 #include "cuda/core/norms/bf16_halving.cuh"
+#include "ops/topk/key_rank.hpp"
 #include "strix/device/graph_inspection.hpp"
 #include "cuda/core/kda.cuh"
 #include "cuda/core/indexed_mtp.cuh"
@@ -99,7 +100,7 @@ struct RouteScore{
 __global__ __launch_bounds__(288) void router_select(const float* sg,const U32* keys,U32* ids,float* rates){
     __shared__ U32 k[288];__shared__ unsigned chosen[288];__shared__ unsigned pick[8];
     const unsigned e=threadIdx.x,r=blockIdx.x;sg+=std::size_t(r)*288;keys+=std::size_t(r)*288;ids+=std::size_t(r)*8;rates+=std::size_t(r)*8;k[e]=keys[e];__syncthreads();
-    unsigned rank=0;for(unsigned j=0;j<288;++j)rank+=k[j]>k[e]||(k[j]==k[e]&&j<e);
+    const unsigned rank = ops::topk::descending_key_rank(k, 288, e, ops::topk::IndexId{});
     chosen[e]=rank<8;__syncthreads();
     if(chosen[e]){unsigned pos=0;for(unsigned j=0;j<e;++j)pos+=chosen[j];pick[pos]=e;}
     __syncthreads();if(e)return;

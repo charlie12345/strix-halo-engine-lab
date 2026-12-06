@@ -1354,9 +1354,6 @@ constexpr unsigned router_fast_depth = 4U, router_fast_x = 6144U;
 // block's threads l + 32 i (i = 0..7), virtual thread t scans experts t, t + 256, ... in that order, the reduction
 // pairs t with t + stride for strides 128, 64, 32 (inside the lane) and 16 .. 1 (across lanes), so the chosen ids are
 // the block's for every input (NaN included); the weight sum is taken in selection order as there.
-__device__ __forceinline__ bool router_better(float ov, unsigned oi, float bv, unsigned bi, unsigned experts) {
-    return oi != experts && (bi == experts || ov > bv || (ov == bv && oi < bi));
-}
 __device__ void router_select_wave(const RouterView& view, unsigned r, unsigned lane) {
     const unsigned experts = view.experts, top_k = view.top_k;
     const float* scores = view.scores + static_cast<unsigned long long>(r) * experts;
@@ -1385,14 +1382,14 @@ __device__ void router_select_wave(const RouterView& view, unsigned r, unsigned 
         for (unsigned s = 4U; s; s /= 2U)  // strides 128, 64, 32
 #pragma unroll
             for (unsigned i = 0; i < s; ++i)
-                if (router_better(v[i + s], index[i + s], v[i], index[i], experts)) { v[i] = v[i + s]; index[i] = index[i + s]; }
+                if (moe_core::route_block_better(v[i + s], index[i + s], v[i], index[i], experts)) { v[i] = v[i + s]; index[i] = index[i + s]; }
         float bv = v[0];
         unsigned bi = index[0];
 #pragma unroll
         for (unsigned d = 16U; d; d /= 2U) {  // strides 16 .. 1
             const float ov = __shfl(bv, static_cast<int>(lane + d), 32);
             const unsigned oi = static_cast<unsigned>(__shfl(static_cast<int>(bi), static_cast<int>(lane + d), 32));
-            if (lane < d && router_better(ov, oi, bv, bi, experts)) { bv = ov; bi = oi; }
+            if (lane < d && moe_core::route_block_better(ov, oi, bv, bi, experts)) { bv = ov; bi = oi; }
         }
         const unsigned c = static_cast<unsigned>(__shfl(static_cast<int>(bi), 0, 32));
         if (lane == c % 32U) taken |= 1U << (c / 32U);

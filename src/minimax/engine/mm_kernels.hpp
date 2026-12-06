@@ -2,6 +2,7 @@
 // Small FP32 kernels of the MiniMax engine. The first six are copied verbatim from the minimax-m3 layer gates
 // (tests/minimax_gate_common.hpp) so the engine reproduces the G4 harness bit for bit; used by the native phase bindings.
 #include "mm_common.hpp"
+#include "ops/norm/row_reduction.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -19,13 +20,8 @@ namespace {
     float* yr = y + static_cast<std::size_t>(blockIdx.x) * d;
     float s = 0.0F;
     for (unsigned i = threadIdx.x; i < d; i += 256) s = __builtin_fmaf(xr[i], xr[i], s);
-    red[threadIdx.x] = s;
-    __syncthreads();
-    for (unsigned k = 128; k > 0; k >>= 1U) {
-        if (threadIdx.x < k) red[threadIdx.x] += red[threadIdx.x + k];
-        __syncthreads();
-    }
-    const float r = 1.0F / __builtin_sqrtf(red[0] / static_cast<float>(d) + kEps);
+    const float sum = ops::norm::lds_halving_sum<256, ops::norm::BlockBarrier, false>(red, s);
+    const float r = 1.0F / __builtin_sqrtf(sum / static_cast<float>(d) + kEps);
     for (unsigned i = threadIdx.x; i < d; i += 256) yr[i] = (xr[i] * r) * (1.0F + w[i]);
 }
 // y[t][o] = sum_d x[t][d] * wt[d][o]; wt is the transposed weight [d][n] in FP32. Block: one token, 128 outputs.

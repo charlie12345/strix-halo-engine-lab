@@ -10,6 +10,10 @@ HEADER_SUFFIXES = {".h", ".hpp", ".cuh", ".hh", ".hxx", ".inl"}
 NATIVE_PREFIXES = ("include/strix/cuda/", "include/strix/hip_", "src/core/lowprec_hip/")  # HIP low-precision bodies
 # Native bindings and kernel bodies sharing directories with neutral contracts.
 NATIVE_HEADERS = {
+    "include/strix/attn/rounded_stage_image.hpp",  # __HIPCC__-guarded HIP runtime include for __forceinline__.
+    "include/strix/device/hip_completion_wait.hpp",  # HIP event and stream completion wait.
+    "include/strix/spec/mtp/hip_mtp_target_window.hpp",  # HIP event of the native MTP target window.
+    "src/moe_core/hip_h32.hpp",  # HIP body of the H32 IQ4_NL expert operand.
     "src/hip_ds41_carry_restore.hpp",  # HIP-only carry restoration kernel.
     "include/strix/cuda_core/attention.hpp",
     "include/strix/cuda_core/attention_step_lanes.hpp",

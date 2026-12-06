@@ -311,15 +311,21 @@ struct Calibration {
 // Layers form over the first two ranks of `c.rates`: rank 0 runs the stages of layers [0, cut), rank 1 the rest; the
 // cut minimises the slower stage (ties: the earliest cut). A row of one stream visits both stages in order; prompt
 // windows overlap as a two-stage flow shop: a + b + (windows - 1) x max(a, b) + windows x hop.
-[[nodiscard]] inline Estimate layers(std::span<const Stage> stages, const Pass& p, const Costs& c) {
+[[nodiscard]] inline Estimate layers(std::span<const Stage> stages, const Pass& p, const Costs& c, std::uint32_t pinned_cut = 0U) {
     detail::check(stages, c);
     Estimate e;
     e.form = Form::layers;
     if (c.rates.size() < 2U) { e.admissible = false; return e; }
     e.ranks = 2U;
     const std::uint32_t last = stages.back().layer;
+    if (pinned_cut && (pinned_cut <= stages.front().layer || pinned_cut > last)) {
+        e.admissible = false;
+        return e;
+    }
     double best = std::numeric_limits<double>::infinity();
-    for (std::uint32_t cut = stages.front().layer + 1U; cut <= last; ++cut) {
+    const auto first_cut = pinned_cut ? pinned_cut : stages.front().layer + 1U;
+    const auto last_cut = pinned_cut ? pinned_cut : last;
+    for (std::uint32_t cut = first_cut; cut <= last_cut; ++cut) {
         double a = 0.0, b = 0.0;
         for (const auto& s : stages) {
             const double t = detail::stage_ms(s, detail::alone_bytes(s, p.rows), s.ms_per_row * static_cast<double>(p.rows),

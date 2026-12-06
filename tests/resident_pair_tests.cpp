@@ -77,6 +77,50 @@ template<class F0, class F1> void both(F0 r0, F1 r1) {
     t.join();
 }
 
+void test_three_stages() {
+    namespace pt = strix::pair::partition;
+    const std::optional<rs::Form> explicit_auto = rs::parse_form("auto");
+    check(explicit_auto == rs::Form::automatic && !rs::split_state(*explicit_auto), "explicit auto remains a request choice");
+    const auto cli = rs::from_cli({"--pair-form", "layer-pair-serve", "--context", "32768", "--slots", "4"});
+    const auto http = rs::from_fields({{"pair_form", "layer-pair-serve"}, {"context", "32768"}, {"slots", "4"}});
+    const rs::Costs costs{5e9, 20000.0, {1048576.0, 2097152.0, 1048576.0}};
+    const auto inv = qwen4();
+    const auto devices = nodes(3);
+    const auto a = rs::admit(cli, devices, inv, costs);
+    const auto b = rs::admit(http, devices, inv, costs);
+    check(a.admitted && b.admitted && a.digest == b.digest, "three stages: CLI and HTTP admit the same route");
+    check(a.form == pt::Form::layers && a.placement.exact && a.placement.state == pt::StateOwner::layer_owner,
+          "layer-pair-serve selects the exact layer partition with persistent ownership");
+    check(cli.form == rs::Form::layer_pair_serve && rs::parse_form("tp2-resident") == pt::Form::tensor,
+          "legacy option names map to the shared partition forms");
+    check(a.step_link_bytes == 2ULL * (inv.seam_row_bytes + 8U) * cli.slots && a.placement.trips == 2U,
+          "three stages charge the seam and the token return across both cuts");
+    check(a.placement.groups.size() == 3U && a.plan.ranks.size() == 3U, "each device receives a stage and a budget");
+    if (a.placement.groups.size() != 3U || a.plan.ranks.size() != 3U) return;
+    const std::uint32_t bounds[] = {0, 9, 31, 40};
+    check(a.cut == 9U && a.plan.route_json.find("\"cuts\":[9,31]") != std::string::npos, "the receipt lists both costed cuts");
+    for (std::uint32_t rank = 0; rank < 3U; ++rank) {
+        const auto& g = a.placement.groups[rank];
+        check(g.layer_begin == bounds[rank] && g.layer_end == bounds[rank + 1U] && g.ranks == std::vector<std::uint32_t>{rank},
+              "the partition gives each rank its contiguous range");
+        std::uint64_t weights = rank == 0 ? inv.embed_weights : rank == 2 ? inv.head_weights : 0U;
+        std::uint64_t kv = 0;
+        for (auto layer = bounds[rank]; layer < bounds[rank + 1U]; ++layer) {
+            weights += inv.layer_weights[layer];
+            kv += inv.layer_state(layer, cli.context);
+        }
+        check(a.plan.ranks[rank].footprint.weights == weights && a.plan.ranks[rank].kv_bytes == kv * cli.slots,
+              "the stage budget charges only its own weights and all its slot state");
+    }
+    auto cramped = devices;
+    cramped[1].mem_free_bytes = 8ULL << 30;
+    check(!rs::admit(cli, cramped, inv, costs).admitted, "the middle stage needs its measured memory budget");
+    auto tight_link = costs;
+    tight_link.single_step_us = 25.0;
+    check(!rs::admit(cli, devices, inv, tight_link).admitted, "two cuts exceed the measured one-node step");
+    check(rs::admit(cli, nodes(2), inv, {5e9, 25.0}).admitted, "one cut clears the same budget");
+}
+
 }  // namespace
 
 int main() {
@@ -182,6 +226,7 @@ int main() {
         bool threw = false;
         try { (void)rs::from_fields({{"pair_form", "tp3"}}); } catch (const std::invalid_argument&) { threw = true; }
         check(threw, "unknown form refused at parse");
+        test_three_stages();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: exception %s\n", e.what());
         return 1;

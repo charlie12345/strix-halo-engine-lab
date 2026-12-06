@@ -1,6 +1,5 @@
 #pragma once
-// Resident pair forms for described models: the two explicit ways a pair keeps one session's state split between two
-// ranks after the prefill, next to the incumbents that keep it whole.
+// Resident deployment aliases for partition forms, alongside the incumbents that keep the model whole.
 //   single            incumbent: one node holds the whole model and the whole state.
 //   replica           incumbent: two independent whole-model replicas (C4 HTTP: requests are spread, nothing crosses).
 //   tp2-resident      explicit: both ranks keep the model and the session for its whole life; every decode step joins
@@ -9,16 +8,19 @@
 //   layer-pair-serve  explicit: the layer-pair prefill keeps its layer ownership through decode and HTTP; each step
 //                     sends one seam row forward and one token id back. Every layer runs whole on its owner, so the
 //                     arithmetic is the one-node arithmetic and EXACT may use it.
-// Admission is shared: memory through the layer-pair provider (strix/deploy/layer_pair.hpp: tp2 / pipeline
-// footprints), cost through the declared or measured link rate against the one-node step. `auto` never picks a
+// Admission uses partition::resolve for placement and the shared layer-pair provider for the resulting footprints.
+// The link cost in B/step is checked against the measured one-node step. `auto` never picks a
 // resident form: it keeps single (one node) or replica (two nodes). The command line and the server parse their
 // fields through one function (apply_field), so the same values give the same route digest.
 // The session protocol (open / step / cancel / return / reopen) runs over the pair's symmetric Exchange
 // (strix/deploy/binding.hpp), the same channel the deployment facts and plan agreement use.
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -30,25 +32,37 @@
 
 namespace strix::deploy::resident {
 
-enum class Form : std::uint32_t { automatic = 0, single = 1, replica = 2, tp2_resident = 3, layer_pair_serve = 4 };
+namespace partition = pair::partition;
 
-[[nodiscard]] constexpr std::string_view name(Form f) {
-    switch (f) {
-    case Form::automatic: return "auto";
-    case Form::single: return "single";
-    case Form::replica: return "replica";
-    case Form::tp2_resident: return "tp2-resident";
-    case Form::layer_pair_serve: return "layer-pair-serve";
-    }
-    return "auto";
+// Request selection. An unset form means auto, which resolves to either single or replica.
+struct Form {
+    std::optional<partition::Form> requested;
+    constexpr Form() = default;
+    constexpr Form(partition::Form f) : requested(f) {}
+    constexpr bool operator==(const Form&) const = default;
+    static const Form automatic;
+    static constexpr auto single = partition::Form::single;
+    static constexpr auto replica = partition::Form::replica;
+    static constexpr auto tp2_resident = partition::Form::tensor;
+    static constexpr auto layer_pair_serve = partition::Form::layers;
+};
+inline constexpr Form Form::automatic{};
+
+[[nodiscard]] constexpr std::string_view name(partition::Form f) {
+    if (f == partition::Form::tensor) return "tp2-resident";
+    if (f == partition::Form::layers) return "layer-pair-serve";
+    return partition::form_name(f);
 }
+[[nodiscard]] constexpr std::string_view name(Form f) { return f.requested ? name(*f.requested) : "auto"; }
 [[nodiscard]] inline Form parse_form(std::string_view text) {
-    for (const auto f : {Form::automatic, Form::single, Form::replica, Form::tp2_resident, Form::layer_pair_serve})
+    if (text == name(Form::automatic)) return Form::automatic;
+    for (const auto f : {Form::single, Form::replica, Form::tp2_resident, Form::layer_pair_serve})
         if (text == name(f)) return f;
     if (text == "replicas") return Form::replica;
     throw std::invalid_argument("pair form must be auto|single|replica|tp2-resident|layer-pair-serve, got " + std::string(text));
 }
-[[nodiscard]] constexpr bool split_state(Form f) { return f == Form::tp2_resident || f == Form::layer_pair_serve; }
+[[nodiscard]] constexpr bool split_state(partition::Form f) { return f == partition::Form::tensor || f == partition::Form::layers; }
+[[nodiscard]] constexpr bool split_state(Form f) { return f.requested && split_state(*f.requested); }
 
 // One request, whatever its entry point.
 struct Request {
@@ -99,10 +113,11 @@ inline void apply_field(Request& r, std::string_view key, std::string_view value
 struct Costs {
     double link_bytes_per_s = 0.0;  // declared or measured pair rate; 0 = unprofiled (resident forms refuse)
     double single_step_us = 0.0;    // one-node decode step at this context and width; 0 = no bound
+    std::vector<double> rank_read_bytes_per_ms{};  // line order; empty balances cuts as equally fast ranks
 };
 
 struct Admission {
-    Form form = Form::automatic;
+    partition::Form form = partition::Form::single;
     bool admitted = false;
     std::string reason;                  // why it was admitted or refused (logged on both entry points)
     Plan plan;                           // memory plan of the resident form (empty for incumbents)
@@ -110,13 +125,16 @@ struct Admission {
     double step_link_us = 0.0;
     std::uint32_t cut = 0, layers = 0;
     std::string digest;                  // route identity both ranks and both entry points must agree on
+    partition::Partition placement;      // layer Groups for the footprint and stage owners
 };
 
 // Bytes one decode step moves over the link. tp2: two row joins per layer and slot (attention/recurrence, then the
-// expert block). layer-pair-serve: one seam row forward and one 8-byte token id back per slot.
-[[nodiscard]] inline std::uint64_t step_link_bytes(Form f, const LayerInventory& inv, std::uint32_t slots) {
-    if (f == Form::tp2_resident) return checked_mul(checked_mul(2ULL * inv.layers(), inv.tp_gather_bytes / 2U), slots);
-    if (f == Form::layer_pair_serve) return checked_mul(checked_add(inv.seam_row_bytes, 8U), slots);
+// expert block). Layer serving passes one seam row forward and one 8-byte token id back per slot across each cut.
+[[nodiscard]] inline std::uint64_t step_link_bytes(partition::Form f, const LayerInventory& inv, std::uint32_t slots,
+                                                   std::uint32_t stages = 2U) {
+    if (f == partition::Form::tensor) return checked_mul(checked_mul(2ULL * inv.layers(), inv.tp_gather_bytes / 2U), slots);
+    if (f == partition::Form::layers && stages >= 2U)
+        return checked_mul(checked_mul(checked_add(inv.decode_seam_bytes(), 8U), slots), stages - 1U);
     return 0;
 }
 
@@ -125,7 +143,7 @@ struct Admission {
         std::to_string(r.context) + "|" + std::to_string(r.slots) + "|" + r.link + "|" + std::to_string(a.cut) + "|" +
         (a.plan.refused ? std::string("-") : a.plan.hash());
     std::uint64_t h = 1469598103934665603ULL;
-    for (const unsigned char c : canonical) { h ^= c; h *= 1099511628211ULL; }
+    for (const char c : canonical) { h ^= static_cast<unsigned char>(c); h *= 1099511628211ULL; }
     static constexpr char hex[] = "0123456789abcdef";
     std::string out(16, '0');
     for (int i = 15; i >= 0; --i, h >>= 4) out[static_cast<std::size_t>(i)] = hex[h & 15U];
@@ -138,32 +156,70 @@ struct Admission {
     Admission a;
     a.layers = inv.layers();
     a.cut = inv.layers() >= 2 ? inv.pipeline_cut() : 0;
-    a.form = r.form;
+    a.form = r.form.requested.value_or(devices.size() >= 2U ? Form::replica : Form::single);
     const auto finish = [&](bool ok, std::string why) {
         a.admitted = ok;
         a.reason = std::move(why);
         a.digest = route_digest(r, a, inv.model);
         return a;
     };
-    if (r.form == Form::automatic) {
-        a.form = devices.size() >= 2 ? Form::replica : Form::single;
+    if (!r.form.requested) {
         return finish(true, "auto keeps the incumbent " + std::string(name(a.form)) + "; resident forms are explicit only");
     }
-    if (r.form == Form::single || r.form == Form::replica) {
-        if (r.form == Form::replica && devices.size() < 2) return finish(false, "replica needs two nodes");
-        return finish(true, "incumbent " + std::string(name(r.form)) + " requested");
+    if (!split_state(a.form)) {
+        if (a.form == Form::replica && devices.size() < 2) return finish(false, "replica needs two nodes");
+        const bool incumbent = a.form == Form::single || a.form == Form::replica;
+        return finish(incumbent, incumbent ? "incumbent " + std::string(name(a.form)) + " requested" : "unsupported resident form");
     }
-    if (devices.size() != 2) return finish(false, std::string(name(r.form)) + " needs exactly two measured nodes");
-    if (r.form == Form::tp2_resident && r.profile == "exact")
+    const bool tensor = a.form == partition::Form::tensor;
+    if (devices.size() < 2U || (tensor && devices.size() != 2U))
+        return finish(false, std::string(name(r.form)) + " needs " + (tensor ? "exactly two" : "at least two") + " measured nodes");
+    if (tensor && r.profile == "exact")
         return finish(false, "tp2-resident joins expert and head partials across ranks (accumulation order changes); "
                              "EXACT keeps one node, replica or layer-pair-serve");
-    const auto topology = r.form == Form::tp2_resident ? std::string("tp2") : std::string("pipeline");
+    const auto topology = tensor ? std::string("tp2") : std::string("pipeline");
     if (std::find(inv.topologies.begin(), inv.topologies.end(), topology) == inv.topologies.end())
         return finish(false, std::string(name(r.form)) + " has no " + topology + " executor in this binary");
-    if (costs.link_bytes_per_s <= 0.0)
+    if (!std::isfinite(costs.link_bytes_per_s) || costs.link_bytes_per_s <= 0.0)
         return finish(false, std::string(name(r.form)) + " needs a declared or measured link rate (cost unprofiled)");
-    a.step_link_bytes = step_link_bytes(r.form, inv, r.slots);
-    a.step_link_us = static_cast<double>(a.step_link_bytes) / costs.link_bytes_per_s * 1e6;
+    if (devices.size() > inv.layers()) return finish(false, "fewer layers than measured nodes");
+    const auto ranks = static_cast<std::uint32_t>(devices.size());
+    partition::Cluster cluster;
+    cluster.rates = costs.rank_read_bytes_per_ms;
+    if (cluster.rates.empty()) cluster.rates.assign(ranks, 1.0);  // equal relative weights for cut selection
+    if (cluster.rates.size() != ranks || std::any_of(cluster.rates.begin(), cluster.rates.end(), [](double rate) {
+            return !std::isfinite(rate) || rate <= 0.0;
+        })) return finish(false, "resident read rates must be positive and supplied for every rank");
+    cluster.link.bytes_per_ms = costs.link_bytes_per_s / 1000.0;
+    cluster.graph = partition::Graph::line;
+
+    // The census supplies a per-layer read estimate. The provider below still checks each actual layer's footprint.
+    partition::Spec model{};
+    model.name = inv.model;
+    model.layers = inv.layers();
+    model.mixer_bytes = std::accumulate(inv.layer_weights.begin(), inv.layer_weights.end(), 0.0) / model.layers;
+    model.head_bytes = static_cast<double>(inv.head_weights);
+    model.seam_bytes_per_row = static_cast<double>(checked_add(inv.decode_seam_bytes(), 8U));
+    if (tensor) {
+        model.mixer_units = model.dense_units = 2U;
+        model.join = pair::split::Join::reduce;
+        model.join_bytes_per_row = static_cast<double>(inv.tp_gather_bytes / 2U);
+    }
+    partition::Query query;
+    query.ready_requests = std::max(r.slots, 1U);
+    query.context_rows = r.context;
+    query.allow_fast = r.profile != "exact";
+    query.decode_keeps_layers = !tensor;
+    query.require_gain = false;  // resident placements keep the measured link-only admission budget
+    query.layer_stages = ranks;
+    if (ranks == 2U) query.pair_cut = a.cut;  // preserve a bound or uniform pair cut
+    auto placement = partition::resolve(model, cluster, query, ranks);
+    a.placement = std::move(placement.all[static_cast<std::size_t>(a.form)]);
+    if (!a.placement.admissible) return finish(false, a.placement.reason);
+    if (!tensor) a.cut = a.placement.groups.front().layer_end;
+    a.step_link_bytes = step_link_bytes(a.form, inv, r.slots, ranks);
+    a.step_link_us = ranks == 2U ? static_cast<double>(a.step_link_bytes) / costs.link_bytes_per_s * 1e6
+                                : a.placement.link_ms * 1000.0;
     if (costs.single_step_us > 0.0 && a.step_link_us >= costs.single_step_us)
         return finish(false, std::string(name(r.form)) + " link time per step " + std::to_string(a.step_link_us) +
                                  " us reaches the one-node step " + std::to_string(costs.single_step_us) + " us");
@@ -172,11 +228,12 @@ struct Admission {
     spec.model = inv.model;
     spec.topology = topology;
     spec.link = r.link;
-    spec.nodes = 2;
+    spec.nodes = ranks;
     spec.context = r.context;
     spec.slots = r.slots;
     spec.profile = r.profile;
-    a.plan = resolve_layer_pair(spec, devices, inv);
+    const auto groups = tensor ? std::span<const partition::Group>{} : std::span<const partition::Group>{a.placement.groups};
+    a.plan = resolve_layer_pair(spec, devices, inv, groups);
     if (a.plan.refused) return finish(false, std::string(name(r.form)) + " memory: " + a.plan.refusal);
     return finish(true, std::string(name(r.form)) + " admitted: " + std::to_string(a.step_link_bytes) + " B/step on the link");
 }
@@ -184,7 +241,7 @@ struct Admission {
 // Owner of one layer's session state under a form. `both` = each rank keeps the whole layer state (tp2 replicates
 // the recurrent and cache state; only the row partials cross).
 enum class Owner : std::uint32_t { rank0 = 0, rank1 = 1, both = 2 };
-[[nodiscard]] inline Owner owner(Form f, std::uint32_t layer, std::uint32_t cut, bool returned) {
+[[nodiscard]] inline Owner owner(partition::Form f, std::uint32_t layer, std::uint32_t cut, bool returned) {
     if (returned || !split_state(f)) return Owner::rank0;
     if (f == Form::tp2_resident) return Owner::both;
     return layer < cut ? Owner::rank0 : Owner::rank1;
@@ -197,6 +254,7 @@ public:
     Session(unsigned rank, Admission admission, Exchange exchange)
         : rank_(rank), a_(std::move(admission)), x_(std::move(exchange)) {
         if (rank_ > 1) throw std::invalid_argument("resident pair rank must be 0 or 1");
+        if (a_.placement.groups.size() > 2U) throw std::invalid_argument("resident pair session requires two stages at most");
         if (!split_state(a_.form)) throw std::invalid_argument("resident session needs tp2-resident or layer-pair-serve");
     }
     // Both ranks present the route digest and epoch; any difference refuses the session on both ranks.

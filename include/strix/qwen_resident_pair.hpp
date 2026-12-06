@@ -1,7 +1,8 @@
 #pragma once
 // Qwen described-model binding of the resident pair forms (strix/deploy/resident_pair.hpp). The model supplies only
-// its contract dimensions and the checkpoint census per layer; admission, ownership and the session protocol are
-// shared. Layout (models/qwen4-35b-a3b.toml): every `full_attention_interval`-th layer is QSA (KV cache plus the
+// its contract dimensions and the checkpoint census per layer; the shared partition resolver selects the stage
+// ranges and the provider accounts for each range's state. Layout (models/qwen4-35b-a3b.toml): every
+// `full_attention_interval`-th layer is QSA (KV cache plus the
 // compressed index rows), the others GDN (FP32 recurrent matrix plus BF16 conv history). The seam row is the HC
 // residual streams plus the layer input in BF16 and one FP32 word per stream, the same row the pair prefill sends
 // (cx-q4pair: 20,496 B per row for Qwen4).
@@ -23,6 +24,7 @@ struct Shape {
     std::uint64_t index_kv_heads = 0, index_head_dim = 0, index_ratio = 1;
     [[nodiscard]] bool attention(std::uint32_t l) const { return interval && (l + 1U) % interval == 0U; }
     [[nodiscard]] std::uint64_t seam_row_bytes() const { return (hc_count + 1U) * hidden * 2U + hc_count * 4U; }
+    [[nodiscard]] std::uint64_t decode_seam_row_bytes() const { return hc_count * hidden * 2U; }
     [[nodiscard]] std::uint64_t gdn_fixed_bytes() const {
         const auto channels = 2U * gdn_key_heads * gdn_key_dim + gdn_value_heads * gdn_value_dim;
         return gdn_value_heads * gdn_key_dim * gdn_value_dim * 4U + channels * gdn_conv_kernel * 2U;
@@ -55,7 +57,8 @@ template<class Contract> [[nodiscard]] Shape shape_of(const Contract& c) {
 }
 
 // Inventory for the shared provider. `layer_weights` comes from the checkpoint census (one entry per trunk layer);
-// `topologies` lists the executors this binary links ("pipeline" for layer-pair-serve, "tp2" for tp2-resident).
+// `topologies` lists the executors this binary links ("pipeline" for layers, "tp2" for tensor).
+// `cut` pins the existing two-stage layout. For longer pipelines the resolver supplies all stage ranges.
 [[nodiscard]] inline deploy::LayerInventory inventory(const Shape& s, std::vector<std::uint64_t> layer_weights,
                                                       std::uint64_t embed, std::uint64_t head, std::uint64_t mtp,
                                                       std::uint32_t prefill_rows, std::vector<std::string> topologies,

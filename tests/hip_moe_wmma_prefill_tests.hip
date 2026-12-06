@@ -2331,6 +2331,34 @@ int main(int argc, char** argv) {
                     ++cases;
                 }
             }
+            // Route BF16 storage on the GSQ FP16 down: every tensor but the raw slot dots is byte-identical to the FP32
+            // run, and each raw dot word is moe_route_bf16_bits of the FP32 run's dot (rows that did not fail).
+            for (const auto [g, d] : {std::pair{42U, 42U}, std::pair{21U, 20U}, std::pair{22U, 20U}, std::pair{23U, 42U}})
+            for (const unsigned flavor : {0U, 2U}) {
+                Fixture f({"GSQ FP16 route BF16", 40U, 136U, g, d, flavor, true, true, false});
+                const auto base = f.run(3);
+                f.view.route_bf16 = true;
+                const auto got = f.run(3);
+                f.view.route_bf16 = false;
+                bool ok = base.size() == got.size();
+                for (std::size_t n = 0; ok && n < base.size(); ++n) if (n != 9U) ok = base[n] == got[n];
+                const auto& st = base[3];
+                unsigned words = 0U, differing = 0U;
+                for (unsigned t = 0; ok && t < 136U; ++t) {
+                    std::uint32_t status; std::memcpy(&status, st.data() + static_cast<std::size_t>(t) * f.status.stride, 4);
+                    if (status) continue;
+                    for (unsigned i = 0; i < Fixture::K * Fixture::H; ++i) {
+                        std::uint32_t bits; std::uint16_t word;
+                        std::memcpy(&bits, base[9].data() + static_cast<std::size_t>(t) * f.rawdots.stride + 4U * i, 4);
+                        std::memcpy(&word, got[9].data() + static_cast<std::size_t>(t) * f.rawdots.stride + 2U * i, 2);
+                        ++words; differing += word != strix::moe_route_bf16_bits(bits) ? 1U : 0U;
+                    }
+                }
+                ok = ok && words > 0U && differing == 0U;
+                std::printf("GSQ FP16 route BF16 gate %u down %u flavor %u: %s (%u words, %u differing)\n", g, d, flavor,
+                    ok ? "PASS" : "FAIL", words, differing);
+                failed += ok ? 0U : 1U;
+            }
             std::printf("GSQ FP16 schedules: %u cases\ngsq: %u failed\n", cases, failed);
             return failed ? 1 : 0;
         }

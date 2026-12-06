@@ -2326,8 +2326,27 @@ void yarn_admission_tests(const gguf::FileInfo& info, const ModelManifest& manif
             std::string yarn_error,native_error;
             resolve_moe_route_bf16(yarn,env,route==8U,route!=9U,yarn_error);
             resolve_moe_route_bf16(native,env,route==8U,route!=9U,native_error);
+            if(route==8U) {
+                expect(yarn.prefill_moe_route_bf16 && native.prefill_moe_route_bf16 && yarn_error.empty() && native_error.empty() &&
+                    yarn.prefill_moe_route_bf16_reason.find("GSQ FP16 WMMA down")!=std::string_view::npos,
+                    "GSQ owners admit BF16 route storage on the GSQ FP16 down");
+                continue;
+            }
             expect(!yarn.prefill_moe_route_bf16 && !yarn_error.empty() && yarn_error==native_error,
-                "YaRN unsupported controllers, tails, GSQ and backend keep native decline reasons");
+                "YaRN unsupported controllers, tails and backend keep native decline reasons");
+        }
+        // GSQ: the A8 forms (STRIX_GSQ_PREFILL_F16=0) and the I8 plane have no GSQ writer; pruning stays DA16-only.
+        for (const auto& [name,value] : Environment{{"STRIX_GSQ_PREFILL_F16","0"},{"STRIX_PREFILL_MOE_ROUTE_I8","1"}}) {
+            auto env=off.environment; env[key]="1"; env[name]=value;
+            auto gsq=off.options; std::string error;
+            resolve_moe_route_bf16(gsq,env,true,true,error);
+            expect(!gsq.prefill_moe_route_bf16 && error.find("GSQ route storage")!=std::string::npos,
+                "GSQ route storage declines the A8 forms and the I8 plane");
+        }
+        {
+            auto env=off.environment; env[key]="1";
+            expect(moe_da16_route_refusal(off.options,env,true,true)=="GSQ writers are unsupported",
+                "GSQ owners keep the DA16-only pruning refusal");
         }
     }
     {
@@ -4596,6 +4615,10 @@ int main(int argc, char** arguments) {
             if(route==4U)o.prefill_fast_components=kFastPrefillDense;
             if(route==5U)o.serving_concurrency=2;
             resolve_moe_route_bf16(o,env,route==6U,route!=7U,error);
+            if(route==6U) { // GSQ owner: BF16 storage on the GSQ FP16 down; pruning stays DA16-only
+                expect(o.prefill_moe_route_bf16 && error.empty(),"GSQ owner admits BF16 route storage");
+                continue;
+            }
             expect(!o.prefill_moe_route_bf16 && !error.empty(),"excluded controller/writer/backend declines");
         }
         {

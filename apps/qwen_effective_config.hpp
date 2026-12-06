@@ -3,6 +3,7 @@
 #include <strix/weight/family.hpp>
 
 #include "strix/ple_table.hpp"
+#include "strix/gsq_a8_groups.hpp"
 #include "strix/deploy/device.hpp"
 #include "strix/deploy/footprint.hpp"
 #include "qwen_yarn_memory.hpp"
@@ -2168,6 +2169,16 @@ inline bool moe_da16_writer_supported(const ModelContract& model, const ModelMan
     }
     return geometry && formats;
 }
+// GSQ owners: the GSQ FP16 WMMA down writes the BF16 slot image (Q2_0 or IQ4_NL down, top-k <= 10: the merge's chain).
+inline bool moe_gsq_route_writer_supported(const ModelContract& model, const ModelManifest& manifest) {
+    bool formats = true, down = false;
+    for (const auto& t : manifest.tensors)
+        if (t.name.ends_with(".ffn_down_exps.weight")) {
+            down = true;
+            formats = formats && (t.ggml_type == strix::gsq_a8::type_q2_0 || t.ggml_type == strix::gsq_a8::type_iq4_nl);
+        }
+    return down && formats && model.num_experts_per_token > 0U && model.num_experts_per_token <= 10U;
+}
 inline void resolve_moe_decode_dot2(Options& o, bool gfx1151, bool paired, std::string& error) {
     o.moe_decode_dot2 = false;
     const auto* dot2 = o.product_profile.find("moe_decode_dot2");
@@ -2242,9 +2253,11 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
     const bool profile_route = moe_route_bf16_profile_owned(o);
     std::string route_error;
     resolve_moe_route_bf16(o, result.environment, result.gsq_owner, capabilities.fp16_operands, route_error);
-    if (o.prefill_moe_route_bf16 && !moe_da16_writer_supported(model, manifest)) {
+    if (o.prefill_moe_route_bf16 && !(result.gsq_owner ? moe_gsq_route_writer_supported(model, manifest) :
+                                                         moe_da16_writer_supported(model, manifest))) {
         o.prefill_moe_route_bf16 = false;
-        o.prefill_moe_route_bf16_reason = "unsupported DA16 geometry or writer format";
+        o.prefill_moe_route_bf16_reason = result.gsq_owner ? "unsupported GSQ down writer format" :
+                                                             "unsupported DA16 geometry or writer format";
         route_error = "MoE route BF16 candidate declined: " + o.prefill_moe_route_bf16_reason;
     }
     {   // all-on record: BF16 route storage (and with it I8) needs the certified DA16 merge+commit tail

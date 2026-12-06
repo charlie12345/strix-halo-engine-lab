@@ -2984,6 +2984,12 @@ __global__ void known_moe_prefill_merge_kernel_z(KnownMoePrefillDevice view, std
     moe_prefill_merge_z_body(view, header, hidden_size, experts, top_k,
         [](auto v, unsigned r) { return known_moe_prefill_row(v, r); });
 }
+// GSQ FP16 down with the BF16 slot image (route BF16, FAST): the same scalar chain over the BF16-widened dots.
+__global__ void known_moe_prefill_merge_bf16_kernel(KnownMoePrefillDevice view, std::uint32_t* header,
+    std::uint32_t hidden_size, std::uint32_t experts, std::uint32_t top_k) {
+    moe_prefill_merge_z_body<false, false, true>(view, header, hidden_size, experts, top_k,
+        [](auto v, unsigned r) { return known_moe_prefill_row(v, r); });
+}
 __global__ void known_moe_prefill_commit_kernel(KnownMoePrefillDevice view, std::uint32_t* header,
     std::uint32_t row_count, std::uint32_t hidden_size, std::uint32_t* record) {
     moe_prefill_commit_body(view, header, row_count, hidden_size, record, blockIdx.x, blockIdx.y,
@@ -3313,8 +3319,14 @@ void known_moe_prefill_enqueue(std::uint32_t count, const HipMoeExpertsLauncherC
     bool committed = false;
     auto rows = p.rows;
     rows.route_bf16 = config.prefill_moe_route_bf16;
-    rows.route_i8 = rows.route_bf16 && strix::moe_route_i8_enabled();
-    if (rows.route_bf16 && (!config.prefill_f16wmma || gsq || prefill_merge_commit(gsq)!=1U ||
+    // GSQ experts: the GSQ FP16 WMMA down stores the same BF16 slot image and the base ordered merge reads it
+    // (known_moe_prefill_merge_bf16_kernel). The one-byte I8 plane stays a DA16-writer format.
+    const bool gsq_route = rows.route_bf16 && gsq;
+    rows.route_i8 = rows.route_bf16 && !gsq && strix::moe_route_i8_enabled();
+    if (gsq_route && (!config.prefill_f16wmma || !moe_q4k_a8::gsq_prefill_f16_enabled() ||
+        (p.down_type != strix::hip_ggml::type_q2_0 && p.down_type != strix::hip_ggml::type_iq4_nl)))
+        throw std::invalid_argument("MoE route BF16 on GSQ experts requires the GSQ FP16 WMMA down (Q2_0 / IQ4_NL)");
+    if (rows.route_bf16 && !gsq && (!config.prefill_f16wmma || prefill_merge_commit(gsq)!=1U ||
         (p.down_type != 7U && p.down_type != 8U)))
         throw std::invalid_argument("MoE route BF16 requires the Q5_1/Q8_0 DA16 writer and MC=1");
     if (prefill_merge_commit(gsq)) rows.unsafe = prefill_admission_word(stream);
@@ -3366,7 +3378,7 @@ void known_moe_prefill_enqueue(std::uint32_t count, const HipMoeExpertsLauncherC
     // flag run here instead (same accumulation, status and header bits).
     if (prune && (moe_q4k_a8::known_rows::prefill_fused_merge() || !moe_q4k_a8::known_rows::prefill_certificate_produced()))
         throw std::invalid_argument("MoE route prune: this call did not take the certified merge+commit tail");
-    if (rows.route_bf16 && !moe_q4k_a8::known_rows::prefill_certificate_produced())
+    if (rows.route_bf16 && !gsq_route && !moe_q4k_a8::known_rows::prefill_certificate_produced())
         throw std::invalid_argument("MoE route BF16 requires the certified merge+commit tail");
     if (moe_q4k_a8::known_rows::prefill_fused_merge()) {
         // The fused tail writes PrefillRows::clear; the commit reads the accumulation view: they must be the same rows.
@@ -3435,7 +3447,10 @@ void known_moe_prefill_enqueue(std::uint32_t count, const HipMoeExpertsLauncherC
         static const bool witness=[] { std::fprintf(stderr,"qpf2k moe MC base tail (certificate not produced)\n"); return true; }();
         (void)witness;
     }
-    if (moe_q4k_a8::known_rows::prefill_clear_skipped()) // qpf2k/moe-mi ROUTE bit 8: the zeros move into the merge
+    if (gsq_route) // GSQ BF16 slot image: the scalar ordered merge reading BF16 words (skip paths store the prologue's zeros)
+        STRIX_HIP_LAUNCH_GGL(Wave32, known_moe_prefill_merge_bf16_kernel, dim3((config.hidden_size + 255U) / 256U, count), dim3(256), 0, stream,
+            p.device, p.rows.csr.summary, config.hidden_size, config.expert_count, config.top_k);
+    else if (moe_q4k_a8::known_rows::prefill_clear_skipped()) // qpf2k/moe-mi ROUTE bit 8: the zeros move into the merge
         STRIX_HIP_LAUNCH_GGL(Wave32, known_moe_prefill_merge_kernel_z, dim3((config.hidden_size + 255U) / 256U, count), dim3(256), 0, stream,
             p.device, p.rows.csr.summary, config.hidden_size, config.expert_count, config.top_k);
     else

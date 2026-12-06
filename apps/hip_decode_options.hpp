@@ -396,6 +396,7 @@ struct Options {
     bool moe_wave_pair_request = false;
     bool moe_wave_pair = false;
     bool moe_decode_dot2 = false;
+    bool qsa_decode_split_k = false;
     // Set by resolve_capability_profile when the capability set applied: widens the Q5_1 slot-parallel admission from
     // the Flash Next layer map to the contract envelope (moe_q4k_a8::validate_slot_parallel_manifest).
     bool lever_capability_applied = false;

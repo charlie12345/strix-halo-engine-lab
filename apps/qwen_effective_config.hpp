@@ -800,9 +800,10 @@ inline PromptRoute resolve_prompt_route(Options& candidate, const Environment& r
     candidate.automatic_prefill = true;
     candidate.known_prefix_window = true;
     candidate.known_prefix_full_rows = true;
-    // Capability route: the routed-expert union is the A8 identity (gate v2 pending for every capability pack), so MoE
-    // runs its serial kernel per row there; the qualified route keeps the union.
-    candidate.known_prefix_expert_union = !candidate.lever_capability_applied;
+    // Capability route: the A8 routed-expert union is gate v2 pending for every capability pack; the EXACT capability
+    // profile takes the exact union instead (prompt_grouped_moe: the q4pf-P1 grouped chain, bitwise the serial row
+    // loop), else MoE runs its serial kernel per row. The qualified route keeps its union.
+    candidate.known_prefix_expert_union = !candidate.lever_capability_applied || candidate.prompt_grouped_moe;
     candidate.known_window_router_rows = true;
     candidate.known_prefix_output_policy = KnownWindowOutputPolicy::terminal_row;
     for (const auto rows : prompt_route_ladder)

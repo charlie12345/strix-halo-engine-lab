@@ -190,6 +190,9 @@ public:
     void prefill_group(std::span<const CohortPrompt> members) override;
     // Prompt rows inside the decode forward: the limits are rank 0's backend's; the mixed forward runs on both ranks.
     [[nodiscard]] ForwardPromptRows forward_prompt_rows() const override;
+    // Generic phase programs of rank 0 (PhaseProgram) replay as the solo calls they are: prefill_scoped per piece and
+    // verify, so rank 1 needs no program of its own and the wire carries no new op.
+    [[nodiscard]] PhaseProgram phase_program() const override { return local_.phase_program(); }
     [[nodiscard]] bool co_forward_prompt_eligible(const CohortPrefillScope& scope) const override {
         return local_.co_forward_prompt_eligible(scope);
     }

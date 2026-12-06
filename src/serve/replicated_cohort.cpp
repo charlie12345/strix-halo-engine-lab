@@ -358,6 +358,10 @@ void ReplicatedCohort::verify_with_prompts(std::span<const CohortPrompt> prompts
         if (!groups.empty()) verify(groups, tokens, top);
         return;
     }
+    if (local_.phase_program().enabled) {
+        run_phase_programs(prompts, groups, tokens, top);  // replicated prefill_scoped calls, then a replicated verify
+        return;
+    }
     std::uint64_t rows = 0;
     body_.clear();
     for (const auto& g : groups) {

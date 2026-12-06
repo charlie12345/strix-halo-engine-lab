@@ -127,6 +127,7 @@
 #include "strix/deepseek41_prefill.hpp"
 #include "strix/deepseek41_prefix_cache.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"  // mixed_row_cost_enabled: the shared pricing switch
+#include "strix/serve/co_forward_policy.hpp"
 #include "strix/serve/prefill_group.hpp"
 #include "strix/serve/row_budget.hpp"
 #include "strix/serve/batch_sampling.hpp"
@@ -4541,6 +4542,10 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
     cc.group = group_pair.capacity;
     cc.group_policy = group_pair.policy;
     auto local = dsv::make_ds41_cohort(ops, cc);
+    // Co-forward (STRIX_SERVE_CO_FORWARD=1, FAST / TURBO): a later prompt rides the step where the lanes verify.
+    const auto phase = serve::co_forward_phase_program(strix::deepseek41::pair_defaults::profile_resolution().profile, {});
+    local->set_phase_program(phase);
+    serve::print_co_forward_receipt(stderr, "deepseek41", phase, local->forward_prompt_rows().phase_programs);
     serve::ReplicaOptions replica;
     replica.local_ops = true;          // commit and release touch rank-local state only (positions, slot room)
     replica.collective_reads = true;  // sampling and split-owner DSpark proposals use both ranks

@@ -398,6 +398,13 @@ struct Options {
     // Set by resolve_capability_profile: the prompt capability admitted this file (switch on), and the two EXACT
     // prompt-organization items the decode capability admitted (wave8 LM head pair, wave8 QSA output).
     bool prompt_rows_admitted = false;
+    // STRIX_QWEN_PROMPT_GROUPED_MOE (read once by parse_options; default on) and its resolution on the EXACT capability
+    // profile (no A8 arithmetic): the prompt route plans the routed experts as the exact known-window union.
+    bool prompt_grouped_moe_request = true;
+    bool prompt_grouped_moe = false;
+    // STRIX_QWEN_PROMPT_MOE_WMMA=1 (FAST/TURBO tier only, unqualified): the grouped prompt MoE runs on the K-quant FP16
+    // WMMA envelope instead of the exact chain (fast component kFastPrefillMoeKQuant). Never on EXACT/quality.
+    bool prompt_moe_wmma = false;
     bool capability_wave8_lm_head = false;
     bool capability_wave8_qsa_output = false;
     strix::DecodeNumericalProfile numerical_profile = strix::DecodeNumericalProfile::exact_v5;
@@ -998,8 +1005,9 @@ inline void validate_numerical_profile_cli(const Options& options) {
 inline strix::NumericalProfilePair numerical_profile_pair(const Options& options) noexcept {
     const auto prefill = options.prefill_numerical_profile.value_or(options.numerical_profile);
     return {prefill, options.numerical_profile,
-        strix::numerical_profile_fast_prefill(prefill) ? (options.prefill_fast_components.value_or(strix::kFastPrefillAll) |
-            (options.prefill_moe_route_bf16 ? strix::kFastPrefillMoeRouteBF16 : 0U)) : 0U};
+        (strix::numerical_profile_fast_prefill(prefill) ? (options.prefill_fast_components.value_or(strix::kFastPrefillAll) |
+            (options.prefill_moe_route_bf16 ? strix::kFastPrefillMoeRouteBF16 : 0U)) : 0U) |
+        (options.prompt_moe_wmma ? strix::kFastPrefillMoeKQuant : 0U)};
 }
 
 // A split pair is admitted only where the code runs it: the tiled known-prefix prefill
@@ -1624,8 +1632,11 @@ inline void validate_resolved_known_prefix_window(const Options& options) {
         return;
     }
     if (options.prompt_lookup) throw std::invalid_argument("known prefix and prompt lookup are separate request routes");
-    if (options.known_prefix_expert_union && (!options.q4k_a8g32_gate_up || !options.grouped_exact_q51_down ||
-        !options.q51_slot_parallel_down || !options.deferred_moe_status))
+    // Without any A8 / Q5_1 arithmetic the union is the exact profile (moe_exact_window_rows_profile): D1 is all it needs.
+    const bool exact_prefix_union = !options.q4k_a8g32_gate_up && !options.grouped_exact_q51_down &&
+        !options.q51_slot_parallel_down && options.deferred_moe_status;
+    if (options.known_prefix_expert_union && !exact_prefix_union && (!options.q4k_a8g32_gate_up ||
+        !options.grouped_exact_q51_down || !options.q51_slot_parallel_down || !options.deferred_moe_status))
         throw std::invalid_argument("known-prefix expert union requires resolved A8/grouped Q5_1/slot-parallel/D1");
     if ((!options.generate_tokens && !(options.known_prefix_prefill_rows &&
           options.known_prefix_output_policy == strix::KnownWindowOutputPolicy::state_only)) ||
@@ -4316,6 +4327,8 @@ inline Options parse_options(
     // that route's window); STRIX_QWEN_PROMPT_CAPABILITY=0 turns it off. The resolver still admits it only for a
     // contract whose rows families qualify (capability_prompt_candidate); the qualified Flash Next content never enters.
     options.prompt_capability = qwen_lever::parse_prompt_switch(strix::envcfg::lookup_unrecorded("STRIX_QWEN_PROMPT_CAPABILITY"));
+    options.prompt_grouped_moe_request =
+        qwen_lever::parse_grouped_moe_switch(strix::envcfg::lookup_unrecorded("STRIX_QWEN_PROMPT_GROUPED_MOE"));
     // EXACT stays exact by construction: the explicit A8 set under --profile exact/quality is refused here, once.
     qwen_lever::check_switch_tier(options.lever_capability, lever_tier(options.product_profile.profile));
     return options;
@@ -4399,7 +4412,14 @@ inline OptimizationProfileResolution resolve_capability_profile(
     if (options.prompt_capability) {
         const auto prompt = qwen_lever::prompt_capability(model, manifest, cap);
         options.prompt_rows_admitted = prompt.admitted();
-        result.prompt_capability_receipt = qwen_lever::prompt_receipt(true, prompt);
+        options.prompt_grouped_moe = options.prompt_rows_admitted && options.prompt_grouped_moe_request && !a8 && !a8_down;
+        result.prompt_capability_receipt = qwen_lever::prompt_receipt(true, prompt, options.prompt_grouped_moe);
+        const auto tier = lever_tier(options.product_profile.profile);
+        const bool wmma_switch = strix::envcfg::flag("STRIX_QWEN_PROMPT_MOE_WMMA", false, strix::EnvFlagMatch::exact);
+        options.prompt_moe_wmma = qwen_lever::prompt_moe_wmma(wmma_switch, options.prompt_grouped_moe, tier);
+        if (wmma_switch)
+            result.prompt_capability_receipt += options.prompt_moe_wmma ? " moe_wmma=kquant-f16-fast-unqualified" :
+                options.prompt_grouped_moe ? " moe_wmma=declined-tier" : " moe_wmma=declined-no-grouped-moe";
     }
     result.automatic_applied = true;
     const std::string base = fast ? "capability-fast-a8-v1" : "capability-exact-v1";

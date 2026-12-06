@@ -129,6 +129,51 @@ void window_union(std::uint32_t rows, std::uint32_t active, std::uint32_t expert
         unique_assignments + s.duplicate_assignments == assignments, "exact window summary passes the completion check");
     ++window_cases;
 }
+// q4pf-moe full-T step: rows [first, first + n) chunk by chunk (n <= chunk), each chunk's per-expert lists filled in a
+// shuffled (atomics) order; the status word is sticky (only the first chunk clears it); the completion Summary covers
+// the last min(T, 8) rows. Every (row, slot) is evaluated exactly once and every row's merge runs slots 0..K-1.
+std::uint64_t chunk_cases = 0;
+void chunked_step(std::uint32_t total, std::uint32_t chunk, std::uint32_t experts, std::uint32_t top_k, bool invalid) {
+    std::vector<std::uint32_t> routes(static_cast<std::size_t>(total) * top_k);
+    for (auto& e : routes) e = static_cast<std::uint32_t>(next() % experts);
+    const std::uint32_t bad_row = invalid ? static_cast<std::uint32_t>(next() % total) : total;
+    if (invalid) routes[static_cast<std::size_t>(bad_row) * top_k] = experts;  // out of range
+    std::vector<std::uint32_t> seen(routes.size(), 0U);
+    std::uint32_t status = 0, launch_sets = 0;
+    for (std::uint32_t first = 0; first < total; first += chunk) {
+        const auto n = std::min(chunk, total - first);
+        ++launch_sets;
+        std::vector<std::uint32_t> counts(experts, 0U), offsets(experts + 1U, 0U);
+        for (std::uint32_t p = 0; p < n * top_k; ++p) {  // count kernel
+            const auto e = routes[static_cast<std::size_t>(first) * top_k + p];
+            if (e >= experts) { status |= 1U; continue; }
+            ++counts[e];
+        }
+        for (std::uint32_t e = 0; e < experts; ++e) offsets[e + 1U] = offsets[e] + counts[e];
+        if (status) continue;  // fill and every later kernel stand down
+        std::vector<std::uint32_t> order(n * top_k), cursor(offsets.begin(), offsets.end() - 1), pairs(n * top_k);
+        for (std::uint32_t p = 0; p < order.size(); ++p) order[p] = p;
+        for (std::size_t i = order.size(); i > 1U; --i) std::swap(order[i - 1U], order[next() % i]);
+        for (const auto p : order) pairs[cursor[routes[static_cast<std::size_t>(first) * top_k + p]]++] = p;
+        for (std::uint32_t e = 0; e < experts; ++e)
+            for (auto i = offsets[e]; i < offsets[e + 1U]; ++i) {
+                const auto global = static_cast<std::size_t>(first) * top_k + pairs[i];
+                require(routes[global] == e, "chunk pair lists hold their expert's pairs");
+                ++seen[global];
+            }
+    }
+    require(launch_sets == (total + chunk - 1U) / chunk, "one launch set per chunk");
+    if (invalid) require(status != 0U, "an invalid route in any chunk leaves the sticky status set");
+    else {
+        require(status == 0U, "valid routes keep the status clear");
+        require(std::all_of(seen.begin(), seen.end(), [](std::uint32_t v) { return v == 1U; }),
+            "every (row, slot) evaluated exactly once across the chunks");
+    }
+    const std::uint32_t summary_first = total > 8U ? total - 8U : 0U;
+    require(total - summary_first == std::min(total, 8U) && summary_first % 8U == 0U,
+        "the Summary covers the last 8-row tile of the step");
+    ++chunk_cases;
+}
 } // namespace
 
 int main() {
@@ -162,6 +207,12 @@ int main() {
                 if (top_k > experts) continue;
                 for (std::uint32_t active = 1; active <= rows; ++active) window_union(rows, active, experts, top_k);
             }
+    // Full-T steps: the launcher's moe_exact_serial_chunk_rows (1024) and small chunks across tail boundaries.
+    for (const std::uint32_t total : {8U, 16U, 1024U, 1032U, 2048U, 2504U})
+        for (const std::uint32_t chunk : {1024U, 16U, 24U})
+            for (const bool invalid : {false, true}) chunked_step(total, chunk, 256U, 8U, invalid);
+    std::printf("moe exact full-T steps: %llu chunked steps pass the once-per-pair, status and Summary checks\n",
+        static_cast<unsigned long long>(chunk_cases));
     std::printf("moe exact window rows: %llu unions pass layout, list and completion checks\n", static_cast<unsigned long long>(window_cases));
     std::printf("moe exact grouped order: %llu dots and %llu merges bit-equal; wrong mapping differs in %llu of %llu\n",
         static_cast<unsigned long long>(dots), static_cast<unsigned long long>(merges),

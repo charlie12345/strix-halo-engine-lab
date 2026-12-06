@@ -6,6 +6,7 @@
 // per-slot verify windows serves one drafted lane per verify (the kept prefix committed, a released lane's window
 // discarded), and a cohort that drafts through it under the live-lane rule emits the ids of one-row decode.
 #include "strix/serve/fixed_kv_cohort.hpp"
+#include "strix/serve/phase_program_identity.hpp"
 #include "strix/spec/block_drafter.hpp"
 
 #include <algorithm>
@@ -2230,7 +2231,51 @@ void test_generation_and_split_capacity() {
     cohort.commit(one);
 }
 
+// Generic phase programs on a decoder WITHOUT the co-forward trait (FixedKvCohort::set_phase_program): the step equals
+// its programs called one by one, the first id of a prompt finished in the step survives the verify pass, and a
+// released lane keeps no reply.
+struct GenericFirstDecoder : GreedyDecoder {
+    std::uint32_t prefill_slot_first(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool) {
+        last_slots = {lane};
+        return 500U + lane * 7U + tokens.back();
+    }
+};
+
+void fixed_kv_generic_phase_programs() {
+    const auto make = [] {
+        auto cohort = std::make_unique<FixedKvCohort<GenericFirstDecoder>>(std::make_unique<GenericFirstDecoder>(), 64U,
+                                                                           4U, 3U);
+        cohort->set_phase_program({.enabled = true});
+        const std::array<std::uint32_t, 2> seed{4U, 9U};
+        cohort->prefill(0U, seed, true);
+        (void)cohort->prefill_top(0U);
+        const std::array<CohortGroup, 1> groups{{{0U, 1U}}};
+        const std::array<std::uint32_t, 1> tokens{9U};
+        std::array<std::uint32_t, 1> top{};
+        cohort->verify(groups, tokens, top);
+        cohort->commit(std::array<std::uint32_t, 1>{1U});
+        return cohort;
+    };
+    auto solo = make(), step = make();
+    check(step->forward_prompt_rows().phase_programs, "fixed KV generic: the phase program sets the step limits");
+    const std::array<std::uint32_t, 3> prompt{3U, 1U, 4U};
+    const std::array<strix::serve::CohortPrompt, 1> prompts{{{1U, prompt, true, 64U, true, 3U}}};
+    const std::array<CohortGroup, 1> groups{{{0U, 1U}}};
+    const std::array<std::uint32_t, 1> tokens{5U};
+    const auto identity = strix::serve::phase_program_identity(*solo, *step, prompts, groups, tokens);
+    check(identity.equal() && identity.step_firsts == std::vector<std::uint32_t>{500U + 7U + 4U},
+          "fixed KV generic: step == solo programs, first id kept over the verify pass");
+    check(step->prefill_top(1U) == 511U, "fixed KV generic: the kept first id serves before commit");
+    step->commit(std::array<std::uint32_t, 1>{1U});
+    step->release(1U);
+    check(throws([&] { (void)step->prefill_top(1U); }), "fixed KV generic: a released lane keeps no reply");
+    auto off = std::make_unique<FixedKvCohort<GenericFirstDecoder>>(std::make_unique<GenericFirstDecoder>(), 64U, 4U, 3U);
+    check(!off->forward_prompt_rows().enabled() && !off->co_forward_prompt_eligible({}),
+          "fixed KV generic: no phase program, no co-forward");
+}
+
 int main() {
+    fixed_kv_generic_phase_programs();
     test_settle_releases_startup_drafter_lanes();
     test_prefill_arena_fence_error();
     test_shared_prefill_arena();

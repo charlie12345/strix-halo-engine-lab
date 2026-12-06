@@ -10,6 +10,7 @@
 #include "strix/spec/mtp/resident_causal.hpp"
 #include "rtx_state_import_routes.hpp"
 #include "strix/serve/api.hpp"
+#include "strix/serve/co_forward_policy.hpp"
 #include "strix/serve/session_api.hpp"
 #include "strix/serve/native_batch_owner.hpp"
 #include "qwen/session_service.hpp"
@@ -487,7 +488,12 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
     cohort.price_mixed_rows = lane_spec;
     cohort.prompt_slice = static_cast<std::uint32_t>(options.context_tokens);  // one tiled prompt run per request
     cohort.prompt_share = 0;
-    cohort.forward_prompts = false;
+    // Co-forward (STRIX_SERVE_CO_FORWARD=1, FAST / TURBO): a later prompt runs its tiled run in the step where the
+    // other lanes verify, instead of a pass of its own. Off: prompts never ride (the incumbent schedule).
+    const auto phase = serve::co_forward_phase_program(options.product_profile.profile, {});
+    backend.set_phase_program(phase);
+    cohort.forward_prompts = phase.enabled;
+    serve::print_co_forward_receipt(stderr, "qwen-hip-mtp", phase, backend.forward_prompt_rows().phase_programs);
     // Whole prompts ready together run as the runner's prompt groups (prefill_group): the family's short limit is
     // the context (the runner bounds each segmented pass by its block owner). STRIX_SERVE_PREFILL_GROUP=0 runs alone.
     cohort.prompt_group = serve::PrefillGroupPolicy::from_env(

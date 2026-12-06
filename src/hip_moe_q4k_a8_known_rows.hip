@@ -1783,16 +1783,20 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
     const unsigned char* gate,const unsigned char* up,unsigned down_type,const unsigned char* down_weights,hipStream_t stream,int form) {
     const auto& shape=request.shape;
     const bool clamp=std::isfinite(request.swiglu_limit);
-    if(request.gate_type!=12U||request.up_type!=12U||(down_type!=12U&&down_type!=14U))
-        throw std::invalid_argument("A8 prefill K-quant envelope: Q4_K gate/up with Q4_K / Q6_K down only");
+    // Weight traits: gate/up Q4_K or Q5_K (one type for both), down Q4_K / Q5_K / Q6_K, any layer mix of them.
+    if(!kquant_f16_weights_supported(request.gate_type,request.up_type,down_type))
+        throw std::invalid_argument("A8 prefill K-quant envelope: Q4_K / Q5_K gate/up with Q4_K / Q5_K / Q6_K down only");
+    const bool gate_q5k=request.gate_type==13U;
     if(!gate||!up||!down_weights||count<16U||count%8U||count>q51_known_rows::prefill_max_rows||
-       shape.top_k==0U||shape.top_k>c1_max_top_k||shape.experts==0U||shape.experts>max_experts||shape.top_k>shape.experts||
-       shape.hidden==0U||shape.hidden>max_hidden||shape.hidden%256U||shape.rows==0U||shape.rows>c1_max_rows||shape.rows%256U||
+       !kquant_f16_geometry_supported({shape.hidden,shape.rows,shape.experts,shape.top_k})||
        std::isnan(request.swiglu_limit)||(clamp&&!(request.swiglu_limit>0.0F))||clear_words>shape.hidden)
         throw std::invalid_argument("A8 prefill K-quant envelope geometry is invalid");
     if(request.input!=InputKind::bf16)throw std::invalid_argument("A8 prefill K-quant envelope requires BF16 input rows");
     const bool gate_a8=form==kquant_gate_a8_form;
     if(form!=3&&!gate_a8)throw std::invalid_argument("A8 prefill K-quant envelope: unsupported form");
+    // The Q5_K gate/up trait is bound on the unclamped f16x entries (plain and DA16); the clamped entries are Q4_K only.
+    if(gate_q5k&&(gate_a8||clamp))
+        throw std::invalid_argument("A8 prefill K-quant envelope: Q5_K gate/up runs the unclamped FP16 form only");
     if(gate_a8&&!kquant_gate_a8_supported(shape.hidden,shape.rows,shape.experts,shape.top_k,count,
         request.gate_type,request.up_type,down_type))
         throw std::invalid_argument("A8 prefill K-quant envelope: unsupported A8 gate/up geometry");
@@ -1829,11 +1833,12 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
     using Gate128=F16GroupedPanel<gate_class,wide>;
     Width gate_panel=Width::legacy,down_panel=Width::legacy;
     const auto select_down=[&]<unsigned Type,bool Round,bool Image>() {
-        constexpr auto weight=Type==14U?WeightClass::down_q6k:WeightClass::down_q4k;
+        constexpr auto weight=Type==14U?WeightClass::down_q6k:WeightClass::down_q4k;  // Q5_K: the Q4_K panel class
         using Small=F16GroupedPanel<weight,small>;
         using Wide=F16GroupedPanel<weight,wide>;
         return panels::hip::select<weight,down_prefill_f16x_kq<Type,PanelTune,Round,Image,Small>,
-            down_prefill_f16x_kq<Type,PanelTune,Round,Image,Wide>>(Type==14U?"down_q6k":"down_q4k",shape.hidden,shape.rows,count);
+            down_prefill_f16x_kq<Type,PanelTune,Round,Image,Wide>>(Type==14U?"down_q6k":Type==13U?"down_q5k":"down_q4k",
+            shape.hidden,shape.rows,count);
     };
     const auto select_down_store=[&]<unsigned Type>() {
         if(da16)
@@ -1846,15 +1851,20 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
         if(da16) {
             if(clamp) gate_panel=panels::hip::select<gate_class,project_prefill_f16x_clamped_da16<PanelTune,Gate64>,
                 project_prefill_f16x_clamped_da16<PanelTune,Gate128>>("gate_up_q4k_clamped_da16",shape.rows,shape.hidden,count);
+            else if(gate_q5k) gate_panel=panels::hip::select<gate_class,project_prefill_f16x_da16_mg<true,PanelTune,Gate64>,
+                project_prefill_f16x_da16_mg<true,PanelTune,Gate128>>("gate_up_q5k_da16",shape.rows,shape.hidden,count);
             else gate_panel=panels::hip::select<gate_class,project_prefill_f16x_da16_mg<false,PanelTune,Gate64>,
                 project_prefill_f16x_da16_mg<false,PanelTune,Gate128>>("gate_up_q4k_da16",shape.rows,shape.hidden,count);
         } else {
             if(clamp) gate_panel=panels::hip::select<gate_class,project_prefill_f16x_clamped<false,PanelTune,Gate64>,
                 project_prefill_f16x_clamped<false,PanelTune,Gate128>>("gate_up_q4k_clamped",shape.rows,shape.hidden,count);
+            else if(gate_q5k) gate_panel=panels::hip::select<gate_class,project_prefill_f16x<true,PanelTune,0U,true,Gate64>,
+                project_prefill_f16x<true,PanelTune,0U,true,Gate128>>("gate_up_q5k",shape.rows,shape.hidden,count);
             else gate_panel=panels::hip::select<gate_class,project_prefill_f16x<false,PanelTune,0U,true,Gate64>,
                 project_prefill_f16x<false,PanelTune,0U,true,Gate128>>("gate_up_q4k",shape.rows,shape.hidden,count);
         }
-        down_panel=down_type==14U?select_down_store.template operator()<14U>():select_down_store.template operator()<12U>();
+        down_panel=down_type==14U?select_down_store.template operator()<14U>():
+            down_type==13U?select_down_store.template operator()<13U>():select_down_store.template operator()<12U>();
     }
     const auto run=[&]<unsigned Tune>() {
         using Tile=F16Tile<Tune>;
@@ -1893,15 +1903,17 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
             if(da16&&clamp) {
                 STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16x_clamped_da16<PanelTune,Panel>),
                     grid,dim3(Panel::Threads),0,stream,gate,up,rows,shape.hidden,shape.rows,a16,arrive,image,request.swiglu_limit);
-            } else if(da16) {
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16x_da16_mg<false,PanelTune,Panel>),
-                    grid,dim3(Panel::Threads),0,stream,gate,up,rows,shape.hidden,shape.rows,a16,arrive,image);
             } else if(clamp) {
                 STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16x_clamped<false,PanelTune,Panel>),
                     grid,dim3(Panel::Threads),0,stream,gate,up,rows,shape.hidden,shape.rows,a16,request.swiglu_limit);
             } else {
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16x<false,PanelTune,0U,true,Panel>),
-                    grid,dim3(Panel::Threads),0,stream,gate,up,rows,shape.hidden,shape.rows,a16);
+                const auto launch=[&]<bool Q5K>() {
+                    if(da16) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16x_da16_mg<Q5K,PanelTune,Panel>),
+                        grid,dim3(Panel::Threads),0,stream,gate,up,rows,shape.hidden,shape.rows,a16,arrive,image);
+                    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16x<Q5K,PanelTune,0U,true,Panel>),
+                        grid,dim3(Panel::Threads),0,stream,gate,up,rows,shape.hidden,shape.rows,a16);
+                };
+                if(gate_q5k)launch.template operator()<true>();else launch.template operator()<false>();
             }
         };
         if(gate_a8) {
@@ -1920,20 +1932,26 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
             prefill_resources<project_prefill_f16x_clamped_da16<Tune>,Threads>("gate_up_q4k_clamped_da16",Tune);
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16x_clamped_da16<Tune>),project_grid,dim3(Threads),0,stream,
                 gate,up,rows,shape.hidden,shape.rows,a16,arrive,image,request.swiglu_limit);
-        } else if(da16) {
-            // project_prefill_f16x_da16_mg: the base body with the header reuse (= the plain envelope's) + the image.
-            prefill_resources<project_prefill_f16x_da16_mg<false,Tune>,Threads>("gate_up_q4k_da16",Tune);
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16x_da16_mg<false,Tune>),project_grid,dim3(Threads),0,stream,
-                gate,up,rows,shape.hidden,shape.rows,a16,arrive,image);
         } else if(clamp) {
             prefill_resources<project_prefill_f16x_clamped<false,Tune>,Threads>("gate_up_q4k_clamped",Tune);
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16x_clamped<false,Tune>),project_grid,dim3(Threads),0,stream,
                 gate,up,rows,shape.hidden,shape.rows,a16,request.swiglu_limit);
         } else {
-            // Header reuse (template flag HdrReuse): the same body and bytes as the clamped entry's.
-            prefill_resources<project_prefill_f16x<false,Tune,0U,true>,Threads>("gate_up_q4k",Tune);
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16x<false,Tune,0U,true>),project_grid,dim3(Threads),0,stream,
-                gate,up,rows,shape.hidden,shape.rows,a16);
+            // Q5K: the gate/up weight trait of the same body (qh fifth bit; header reuse covers the qh words).
+            const auto launch=[&]<bool Q5K>() {
+                if(da16) {
+                    // project_prefill_f16x_da16_mg: the base body with the header reuse (= the plain envelope's) + the image.
+                    prefill_resources<project_prefill_f16x_da16_mg<Q5K,Tune>,Threads>(Q5K?"gate_up_q5k_da16":"gate_up_q4k_da16",Tune);
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16x_da16_mg<Q5K,Tune>),project_grid,dim3(Threads),0,stream,
+                        gate,up,rows,shape.hidden,shape.rows,a16,arrive,image);
+                    return;
+                }
+                // Header reuse (template flag HdrReuse): the same body and bytes as the clamped entry's.
+                prefill_resources<project_prefill_f16x<Q5K,Tune,0U,true>,Threads>(Q5K?"gate_up_q5k":"gate_up_q4k",Tune);
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16x<Q5K,Tune,0U,true>),project_grid,dim3(Threads),0,stream,
+                    gate,up,rows,shape.hidden,shape.rows,a16);
+            };
+            if(gate_q5k)launch.template operator()<true>();else launch.template operator()<false>();
         }
         hip_check(hipGetLastError(),"FP16 prefill WMMA gate/up projection (K-quant envelope)");
         prefill_stage_reached(2U,stream);
@@ -1951,6 +1969,7 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
         }
         // rows.rawdots_bf16: the same kernel stores each raw slot dot once-rounded to BF16 (the caller's epilogue pass goes).
         const auto down=[&]<unsigned Type,bool Round>(const char* name) {
+            // Q5_K (13) shares the Q4_K panel class: 16-B aligned superblocks, the same tile geometry.
             constexpr auto weight=Type==14U?WeightClass::down_q6k:WeightClass::down_q4k;
             const auto launch_panel=[&]<Width W>() {
                 using Panel=F16GroupedPanel<weight,W>;
@@ -1978,6 +1997,9 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
         if(down_type==14U) {
             if(rows.rawdots_bf16)down.template operator()<14U,true>("down_q6k_bf16");
             else down.template operator()<14U,false>("down_q6k");
+        } else if(down_type==13U) {
+            if(rows.rawdots_bf16)down.template operator()<13U,true>("down_q5k_bf16");
+            else down.template operator()<13U,false>("down_q5k");
         } else {
             if(rows.rawdots_bf16)down.template operator()<12U,true>("down_q4k_bf16");
             else down.template operator()<12U,false>("down_q4k");
@@ -1997,7 +2019,7 @@ void enqueue_prefill(const Request& request,const PrefillRows& rows,unsigned cou
     prefill_certificate_flag()=false;prefill_tiers_flag()=0;prefill_down_lds_flag()=false;
     prefill_fused_flag()=false;prefill_da16_flag()=false;prefill_tile64_flag()=false;prefill_small_flag()=false;prefill_clear_skipped_flag()=false;
     // K-quant down, top_k > 10, expert rows > 640 or a SwiGLU clamp: the K-quant envelope (plain f16x schedule).
-    if(form==kquant_gate_a8_form||down_type==12U||down_type==14U||request.shape.top_k>10U||request.shape.rows>max_rows||std::isfinite(request.swiglu_limit)) {
+    if(form==kquant_gate_a8_form||down_type==12U||down_type==13U||down_type==14U||request.shape.top_k>10U||request.shape.rows>max_rows||std::isfinite(request.swiglu_limit)) {
         enqueue_prefill_kquant(request,rows,count,clear_words,gate,up,down_type,down_weights,stream,form);
         return;
     }
@@ -2852,5 +2874,139 @@ DirectBFragmentResult direct_b_fragment_test(const unsigned char* raw,const unsi
         out.replica=coordinate%2U;coordinate/=2U;out.lane=coordinate%16U;out.unit=static_cast<unsigned>(coordinate/16U);
     }
     return out;
+}
+// Prompt rows adapter of the K-quant envelope (KQuantPromptRows, header): owned scratch, chunks, ordered BF16 merge.
+namespace {
+struct KQuantPromptScratch {
+    unsigned char* base=nullptr;
+    std::size_t bytes=0;
+    unsigned rows=0,hidden=0,intermediate=0,experts=0,top_k=0;
+};
+KQuantPromptScratch& kquant_prompt_scratch(){static KQuantPromptScratch s;return s;}
+struct KQuantPromptLayout {
+    std::size_t codes,deltas,sums,status,output,clear,down_codes,down_deltas,down_sums,rawdots,csr,bytes;
+};
+KQuantPromptLayout kquant_prompt_layout(unsigned rows,unsigned hidden,unsigned inter,unsigned experts,unsigned top_k) {
+    const auto align=[](std::size_t n){return (n+255U)/256U*256U;};
+    const std::size_t R=rows,H=hidden,I=inter,K=top_k;
+    KQuantPromptLayout l{};
+    std::size_t at=0;
+    const auto take=[&](std::size_t n){const std::size_t p=at;at+=align(n);return p;};
+    l.codes=take(R*H);l.deltas=take(R*(H/32U)*4U);l.sums=take(R*(H/32U)*4U);l.status=take(R*256U);
+    l.output=take(R*K*2U*I*4U);l.clear=take(R*H*4U);
+    l.down_codes=take(R*K*I);l.down_deltas=take(R*K*(I/32U)*4U);l.down_sums=take(R*K*(I/32U)*4U);
+    l.rawdots=take(R*K*H*4U);
+    l.csr=take(q51_known_rows::scratch_layout(rows,experts,top_k,true).bytes);
+    l.bytes=at;
+    return l;
+}
+// BF16 round to nearest even of an FP32 value (NaN stays NaN).
+__device__ __forceinline__ unsigned kquant_prompt_bf16(float x) {
+    const unsigned u=__float_as_uint(x);
+    if((u&0x7f800000U)==0x7f800000U)return (u>>16U)|((u&0xffffU)?0x40U:0U);
+    return (u+0x7fffU+((u>>16U)&1U))>>16U;
+}
+// out[r][2p..2p+1] = BF16(sum over k ascending of w[r][k] * raw[r][k][2p..2p+1]), an FP32 fmaf chain from 0.
+// status_or (optional): the OR of every row's envelope status word (row r at status + 64r).
+__global__ __launch_bounds__(256) void kquant_prompt_merge(const float* rawdots,const float* weights,std::uint64_t weight_stride,
+    unsigned char* output,std::uint64_t output_stride,unsigned hidden,unsigned top_k,const unsigned* status,unsigned* status_or) {
+    const unsigned r=blockIdx.y,p=blockIdx.x*blockDim.x+threadIdx.x;
+    if(status_or&&p==0U&&status[64U*r])atomicOr(status_or,status[64U*r]);
+    if(2U*p>=hidden)return;
+    const auto* w=reinterpret_cast<const float*>(reinterpret_cast<const unsigned char*>(weights)+r*weight_stride);
+    const float* raw=rawdots+static_cast<std::uint64_t>(r)*top_k*hidden+2U*p;
+    float a=0.0F,b=0.0F;
+    for(unsigned k=0;k<top_k;++k) {
+        const float2 v=*reinterpret_cast<const float2*>(raw+static_cast<std::uint64_t>(k)*hidden);
+        a=fmaf(w[k],v.x,a);b=fmaf(w[k],v.y,b);
+    }
+    auto* out=reinterpret_cast<unsigned*>(output+r*output_stride)+p;
+    *out=kquant_prompt_bf16(a)|(kquant_prompt_bf16(b)<<16U);
+}
+template<class T> StridedRows<T> kquant_prompt_offset(StridedRows<T> v,unsigned r0) {
+    using Byte=std::conditional_t<std::is_const_v<T>,const unsigned char,unsigned char>;
+    return {reinterpret_cast<T*>(reinterpret_cast<Byte*>(v.base)+static_cast<std::uint64_t>(r0)*v.stride),v.stride};
+}
+}  // namespace
+bool kquant_prompt_supported(const KQuantPromptRows& p) noexcept {
+    return kquant_f16_weights_supported(p.gate_type,p.up_type,p.down_type)&&
+        kquant_f16_geometry_supported({p.hidden,p.intermediate,p.experts,p.top_k})&&p.intermediate%64U==0U&&
+        p.top_k<=q51_known_rows::prefill_max_top_k&&p.rows>=16U&&p.rows%8U==0U&&p.gate&&p.up&&p.down&&
+        p.input.base&&p.routes.base&&p.route_weights.base&&p.output.base&&p.input.stride>=2ULL*p.hidden&&
+        p.output.stride>=2ULL*p.hidden&&p.routes.stride>=4ULL*p.top_k&&p.route_weights.stride>=4ULL*p.top_k&&
+        p.input.stride%16U==0U&&p.output.stride%4U==0U&&p.route_weights.stride%4U==0U&&p.routes.stride%4U==0U&&
+        reinterpret_cast<std::uintptr_t>(p.input.base)%16U==0U&&reinterpret_cast<std::uintptr_t>(p.output.base)%4U==0U;
+}
+bool kquant_prompt_ready(const KQuantPromptRows& p) noexcept {
+    const auto& s=kquant_prompt_scratch();
+    return kquant_prompt_supported(p)&&s.base&&s.hidden==p.hidden&&s.intermediate==p.intermediate&&s.experts==p.experts&&
+        s.top_k==p.top_k&&std::min(p.rows,kquant_prompt_chunk_rows+15U)<=s.rows;
+}
+void reserve_kquant_prompt(unsigned rows,unsigned hidden,unsigned intermediate,unsigned experts,unsigned top_k) {
+    if(!kquant_f16_geometry_supported({hidden,intermediate,experts,top_k})||rows<16U)
+        throw std::invalid_argument("K-quant prompt rows: geometry outside the envelope contract");
+    // One chunk: at most kquant_prompt_chunk_rows rows plus 16 rows of slack for a joined tail.
+    const unsigned chunk=std::min(kquant_prompt_chunk_rows+16U,(rows+7U)/8U*8U);
+    const auto layout=kquant_prompt_layout(chunk,hidden,intermediate,experts,top_k);
+    auto& s=kquant_prompt_scratch();
+    if(layout.bytes>s.bytes) {
+        if(s.base)hip_check(hipFree(s.base),"K-quant prompt scratch free");
+        s.base=nullptr;s.bytes=0;
+        hip_check(hipMalloc(reinterpret_cast<void**>(&s.base),layout.bytes),"K-quant prompt scratch");
+        s.bytes=layout.bytes;
+    }
+    s.rows=std::max(s.rows,chunk);s.hidden=hidden;s.intermediate=intermediate;s.experts=experts;s.top_k=top_k;
+    // Pool rows: at least the chunk's rows (prologue image, pool_owner().rows(count)) and its chunk x top_k assignments at
+    // the 10-per-row CSR capacity; the DA16 image is sized for I.
+    reserve_prefill_pools(std::max(chunk,((chunk*top_k+9U)/10U+7U)/8U*8U),intermediate);
+}
+void enqueue_kquant_prompt(const KQuantPromptRows& p,hipStream_t stream) {
+    if(!kquant_prompt_ready(p))
+        throw std::invalid_argument("K-quant prompt rows: not admitted or not reserved for this geometry (reserve_kquant_prompt)");
+    auto& s=kquant_prompt_scratch();
+    static const bool witness=[]{
+        std::fprintf(stderr,"MoE prompt rows: grouped FP16 WMMA K-quant envelope (FAST, unqualified)\n");return true;}();
+    (void)witness;
+    Request rq;
+    rq.enabled=true;
+    rq.input=InputKind::bf16;
+    rq.gate_type=p.gate_type;
+    rq.up_type=p.up_type;
+    for(unsigned r0=0;r0<p.rows;) {
+        // Chunks of kquant_prompt_chunk_rows rows; a remainder under 16 rows joins this chunk (16 rows of slack).
+        const unsigned left=p.rows-r0;
+        const unsigned n=left<=kquant_prompt_chunk_rows+15U?left:kquant_prompt_chunk_rows;
+        if(n>s.rows)throw std::invalid_argument("K-quant prompt rows: chunk exceeds the reserved rows");
+        const auto l=kquant_prompt_layout(n,p.hidden,p.intermediate,p.experts,p.top_k);
+        if(l.bytes>s.bytes)throw std::invalid_argument("K-quant prompt rows: chunk exceeds the reserved scratch");
+        const std::uint64_t H=p.hidden,I=p.intermediate,K=p.top_k;
+        const auto at=[&](std::size_t off){return s.base+off;};
+        rq.shape={p.hidden,p.intermediate,p.experts,p.top_k,n};
+        PrefillRows v;
+        v.input=kquant_prompt_offset(p.input,r0);
+        v.routes=kquant_prompt_offset(p.routes,r0);
+        v.route_weights=kquant_prompt_offset(p.route_weights,r0);
+        v.codes={reinterpret_cast<signed char*>(at(l.codes)),H};
+        v.deltas={reinterpret_cast<float*>(at(l.deltas)),H/32U*4U};
+        v.sums={reinterpret_cast<int*>(at(l.sums)),H/32U*4U};
+        v.status={reinterpret_cast<unsigned*>(at(l.status)),256U};
+        v.output={reinterpret_cast<float*>(at(l.output)),K*2U*I*4U};
+        v.clear={reinterpret_cast<float*>(at(l.clear)),H*4U};
+        v.down_codes={reinterpret_cast<signed char*>(at(l.down_codes)),K*I};
+        v.down_deltas={reinterpret_cast<float*>(at(l.down_deltas)),K*I/32U*4U};
+        v.down_sums={reinterpret_cast<int*>(at(l.down_sums)),K*I/32U*4U};
+        v.rawdots={reinterpret_cast<float*>(at(l.rawdots)),K*H*4U};
+        const auto lay=q51_known_rows::scratch_layout(n,p.experts,p.top_k,true);
+        const auto csr=[&](std::uint64_t off){return reinterpret_cast<unsigned*>(at(l.csr+off));};
+        v.csr={csr(lay.header),csr(lay.offsets),csr(lay.touched),csr(lay.rows),csr(lay.slots),csr(lay.batch_experts),
+            csr(lay.batch_begins)};
+        enqueue_prefill(rq,v,n,p.hidden,p.gate,p.up,p.down_type,p.down,stream,3);
+        const auto out=kquant_prompt_offset(p.output,r0);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kquant_prompt_merge,dim3((p.hidden/2U+255U)/256U,n),dim3(256),0,stream,
+            static_cast<const float*>(v.rawdots.base),v.route_weights.base,v.route_weights.stride,
+            static_cast<unsigned char*>(out.base),out.stride,p.hidden,p.top_k,static_cast<const unsigned*>(v.status.base),p.status_or);
+        hip_check(hipGetLastError(),"K-quant prompt rows merge");
+        r0+=n;
+    }
 }
 } // namespace strix::moe_q4k_a8::known_rows

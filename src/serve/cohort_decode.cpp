@@ -450,7 +450,29 @@ void CohortBackend::prefill_group(std::span<const CohortPrompt> members) {
 
 void CohortBackend::verify_with_prompts(std::span<const CohortPrompt> prompts, std::span<const CohortGroup> groups,
                                         std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top) {
+    if (phase_program().enabled) {
+        run_phase_programs(prompts, groups, tokens, top);
+        return;
+    }
     for (const auto& m : prompts) prefill(m.lane, m.tokens, m.first);
+    if (!groups.empty()) verify(groups, tokens, top);
+}
+
+void CohortBackend::run_phase_programs(std::span<const CohortPrompt> prompts, std::span<const CohortGroup> groups,
+                                       std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top) {
+    phase_replies_.clear();
+    const bool emits_first = prefill_emits_first();
+    for (const auto& m : prompts) {
+        prefill_request(m.lane, m.tokens, m.first,
+                        CohortPrefillScope{m.prompt_rows != 0U ? m.prompt_rows : m.tokens.size(), m.positions, m.final});
+        if (!m.final || !emits_first) continue;
+        CohortPhaseReply reply{m.lane, prefill_top(m.lane), {}};
+        if (m.reads_scores && supports_final_logits()) {
+            const auto scores = read_final_logits(m.lane);
+            reply.logits.assign(scores.begin(), scores.end());
+        }
+        phase_replies_.push_back(std::move(reply));
+    }
     if (!groups.empty()) verify(groups, tokens, top);
 }
 
@@ -2813,7 +2835,9 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     // policy, the sampler on its final logits, or its greedy id). The id is not committed: it is the lane's pending row.
     auto& first_done = round.done;
     first_done.clear();
-    const auto emit_first = [&](std::uint32_t index, std::optional<std::uint32_t> known = std::nullopt) {
+    // known / known_logits: the first id and final logits a phase-program step kept (CohortBackend::phase_reply).
+    const auto emit_first = [&](std::uint32_t index, std::optional<std::uint32_t> known = std::nullopt,
+                                std::span<const float> known_logits = {}) {
         Lane& l = *lanes_[index];
         if (!l.whole || l.prompt_left() != 0) {
             if (l.prompt_left() == 0) l.pending = l.request.prompt.back();
@@ -2828,10 +2852,10 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                 selection->reset();
                 std::unique_ptr<MtpSelectionReceipt> selection_receipt;
                 if (l.request.selection_reads_logits) {
-                    id = selection->select(backend_.read_final_logits(index));
+                    id = selection->select(known_logits.empty() ? backend_.read_final_logits(index) : known_logits);
                     selection_receipt = selection->seal();
                 } else {
-                    const std::uint32_t top[1] = {backend_.prefill_top(index)};
+                    const std::uint32_t top[1] = {known ? *known : backend_.prefill_top(index)};
                     selection->expect(std::span<const std::uint32_t>());
                     auto window = select_greedy_window(*selection, std::span<const std::uint32_t>(),
                                                        std::span<const std::uint32_t>(top));
@@ -2894,7 +2918,10 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     const bool chunked_capable = fwd.enabled() && mixed_budget != 0U;
     const auto active_lanes = chunked_capable ? live() : 0U;
     const auto mixed_prompt_eligible = [&](const Lane& lane) {
-        if (phase_programs && (!lane.whole || lane.sampler || lane.pass_selects || lane.prompt_start != 0U))
+        // A phase-program piece is a solo prefill call: a lane whose last prompt token is its first decode row
+        // (no prefill_emits_first) rides as well, its first id coming from the decode program as solo.
+        if (phase_programs && ((!lane.whole && backend_.prefill_emits_first()) || lane.sampler || lane.pass_selects ||
+                               lane.prompt_start != 0U))
             return false;
         return (phase_programs || !mixed_prompt_admission_ || lane.riding || lane.prompt_read == lane.prompt_start) &&
             !lane.needs_prefix_checkpoint() && lane.prompt_left() <= fwd.prompt_rows &&
@@ -4098,7 +4125,11 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         forward_prompt_rows_ += rider_rows;
         prefill_rows_ += rider_rows;
         ++forward_prompt_passes_;
-        for (const auto& m : riders) emit_first(m.lane);
+        for (const auto& m : riders) {
+            const CohortPhaseReply* reply = phase_programs ? backend_.phase_reply(m.lane) : nullptr;
+            if (reply) emit_first(m.lane, reply->pick, reply->logits);
+            else emit_first(m.lane);
+        }
     };
     // trace_steps: one line per step, after its accounting (debt_ms is the decode still owed after this step).
     CohortVerifyWork work;

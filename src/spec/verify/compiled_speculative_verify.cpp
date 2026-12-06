@@ -556,6 +556,9 @@ const ManifestTensor& window_tensor(const ModelManifest& manifest,
     window_require(matches == 1, "known window promoted tensor is not selected exactly once");
     return *selected;
 }
+// Block-GEMV chain kinds of the exact union: the q4pf-P1 grouped chain's device-tested kinds (moe_exact_grouped_selftest:
+// Q4_K, Q5_K, Q6_K), next to the moe-wave-rows set.
+constexpr bool routed_exact_grouped_kind(std::uint32_t type) noexcept { return type==12U || type==13U || type==14U; }
 bool window_routed_union_types(const KnownWindowGeometry& g, const ModelManifest& manifest, const ExecutionTensorAccessPlan& access,
     const ExecutionStep& step, RoutedUnionProfile profile) {
     bool eligible=true;
@@ -570,10 +573,12 @@ bool window_routed_union_types(const KnownWindowGeometry& g, const ModelManifest
         // STRIX_GSQ_WINDOW_EXPERTS=0 (diagnostic): GSQ routed experts stay out of windows (per-op serial fallback).
         static const bool gsq_window_experts=strix::envcfg::flag("STRIX_GSQ_WINDOW_EXPERTS", true);
         const bool q20=profile.a8 && moe_q4k_a8::q20_a8_enabled() && gsq_window_experts;
-        // Exact profile: gate == up in the grouped projection's wave set (Q4_K, Q5_K, Q8_0), down in the per-row
-        // wave-rows set (Q5_K, Q5_1, Q8_0; a Q4_K down layer keeps the serial row loop).
-        const bool admitted=profile.exact ?
-            (down ? (type==13U || type==7U || type==8U) : ((type==12U || type==13U || type==8U) && (!gate_type || type==gate_type))) :
+        // Exact profile: the moe-wave-rows set (gate == up in Q4_K, Q5_K, Q8_0; down Q5_K, Q5_1, Q8_0) or a
+        // device-tested grouped kind. The launcher runs a layer on the wave chain when configured and its kinds admit
+        // it, else on the block-GEMV chain (q4pf-P1 grouped), as launch_typed does.
+        const bool wave_kind=down ? (type==13U || type==7U || type==8U) :
+            ((type==12U || type==13U || type==8U) && (!gate_type || type==gate_type));
+        const bool admitted=profile.exact ? wave_kind || routed_exact_grouped_kind(type) :
             bool(strix::weight::hip::gsq_window_expert(down,type,gate_type,{profile.q80,profile.q5k,q20}));
         if(!down) gate_type=type;
         if(!admitted) {eligible=false;continue;}
@@ -799,10 +804,12 @@ std::pair<std::uint64_t, std::uint64_t> known_window_identities(
         } else if (mode == KnownWindowStepMode::gdn_rows) {
             window_require(step.op==SerialOp::gated_delta_net && binding.kernel_id && known_gdn_id(g,*binding.kernel_id) &&
                 ((window.logical_rows==4U && variant==KnownWindowR2Variant::gdn_q8_rows4_f32_gates_r1_v1) ||
-                 (window.logical_rows==8U && variant==KnownWindowR2Variant::gdn_q8_rows8_f32_gates_r1_v1)),
+                 (window.logical_rows==8U && (variant==KnownWindowR2Variant::gdn_q8_rows8_f32_gates_r1_v1 ||
+                                              variant==KnownWindowR2Variant::gdn_q8_rows8_q8_gates_r1_v1))),
                 "known window GDN rows variant/source ID mismatch");
-            ++gdn_rows; avoided+=g.gdn_q8_large_projection_bytes()*(window.logical_rows-1U);
-            launches+=3U*(window.logical_rows-1U);
+            const bool q8_gates=variant==KnownWindowR2Variant::gdn_q8_rows8_q8_gates_r1_v1;
+            ++gdn_rows; avoided+=(q8_gates ? g.gdn_projection_bytes() : g.gdn_q8_large_projection_bytes())*(window.logical_rows-1U);
+            launches+=(q8_gates ? 5U : 3U)*(window.logical_rows-1U);
         } else if (mode==KnownWindowStepMode::routed_expert_union) {
             const auto profile=binding.kernel_id?routed_union_profile(g,*binding.kernel_id):std::nullopt;
             window_require(step.op==SerialOp::moe_experts && profile &&
@@ -975,9 +982,10 @@ CompiledKnownPrefixWindow compile_known_prefix_window(
             const auto format = window_gdn_format(g,manifest, tensor_access, step, request.r2_gdn_f32_gates);
             if (format != WindowGdnFormat::unsupported) {
                 const bool mixed = format == WindowGdnFormat::q8_large_f32_gates;
-                const bool wide = mixed && output.logical_rows!=2U;
+                const bool q8_rows = format == WindowGdnFormat::all_q8 && request.r2_gdn_q8_gate_rows && output.logical_rows==8U;
+                const bool wide = (mixed && output.logical_rows!=2U) || q8_rows;
                 output.mode[i] = wide ? KnownWindowStepMode::gdn_rows : KnownWindowStepMode::r2_gdn_staged;
-                output.r2_variant[i] = wide ? (output.logical_rows==4U ?
+                output.r2_variant[i] = q8_rows ? KnownWindowR2Variant::gdn_q8_rows8_q8_gates_r1_v1 : wide ? (output.logical_rows==4U ?
                     KnownWindowR2Variant::gdn_q8_rows4_f32_gates_r1_v1 : KnownWindowR2Variant::gdn_q8_rows8_f32_gates_r1_v1) :
                     mixed ? KnownWindowR2Variant::gdn_q8_rows2_f32_gates_r1_v1 : KnownWindowR2Variant::gdn_q8_virtual256_r2_v1;
                 const auto saved_copies = wide ? output.logical_rows-1U : output.logical_rows/2U;
@@ -1005,7 +1013,7 @@ CompiledKnownPrefixWindow compile_known_prefix_window(
             if(output.mode[i]==KnownWindowStepMode::r2_gdn_staged || output.mode[i]==KnownWindowStepMode::gdn_rows) {
                 // Replace the checkpointed wide GDN entry and its claimed savings.
                 const bool mixed=window_gdn_format(g,manifest,tensor_access,step,request.r2_gdn_f32_gates)==WindowGdnFormat::q8_large_f32_gates;
-                const bool wide=mixed && output.logical_rows!=2U;
+                const bool wide=output.mode[i]==KnownWindowStepMode::gdn_rows;
                 const auto saved=wide ? output.logical_rows-1U : output.logical_rows/2U;
                 for(const auto suffix:{"attn_qkv.weight","attn_gate.weight","ssm_beta.weight","ssm_alpha.weight","ssm_out.weight"}) {
                     if(mixed && (std::string_view(suffix)=="ssm_beta.weight" || std::string_view(suffix)=="ssm_alpha.weight")) continue;
@@ -1159,7 +1167,8 @@ void validate_known_prefix_window_formats(
             window_require(window_gdn_format(g,manifest,tensor_access,step,true)!=WindowGdnFormat::unsupported,
                 "known window deferred GDN differs from the selected tensor formats");
         } else if (window.mode[i] == KnownWindowStepMode::r2_gdn_staged || window.mode[i] == KnownWindowStepMode::gdn_rows) {
-            const auto expected = window.r2_variant[i] == KnownWindowR2Variant::gdn_q8_virtual256_r2_v1 ?
+            const auto expected = window.r2_variant[i] == KnownWindowR2Variant::gdn_q8_virtual256_r2_v1 ||
+                window.r2_variant[i] == KnownWindowR2Variant::gdn_q8_rows8_q8_gates_r1_v1 ?
                 WindowGdnFormat::all_q8 : WindowGdnFormat::q8_large_f32_gates;
             window_require(window_gdn_format(g,manifest, tensor_access, step, true) == expected,
                 "known window GDN variant differs from the selected tensor formats");
@@ -1203,6 +1212,7 @@ std::string known_window_arithmetic_witness(const CompiledKnownPrefixWindow& win
         "routed_a8_union_rows2_v1",
         "routed_a8_union_rows4_v1",
         "routed_a8_union_rows8_v1",
+        "gdn_q8_rows8_q8_gates_r1_v1",
     };
     std::array<std::uint32_t, known_window_r2_variant_slots> counts{};
     std::uint32_t unknown=0;

@@ -94,3 +94,14 @@ inline constexpr unsigned block_bytes = 144U, header_bytes = 16U;
 static_assert(headers_held(4U) && headers_held(24U) && headers_held(64U), "Q4_K header reuse decodes a stale header");
 
 }  // namespace strix::moe_core::q4k_reads
+
+// Q5_K reads of the same envelope (down trait F16xKQuantDown<13>): a 176-byte superblock is the Q4_K 16-byte header, 32 qh
+// bytes (bit 2(s%4)+h of byte l = fifth bit of weight l of sub-block 2(s%4)+h) and 128 qs bytes laid out as Q4_K's. The
+// header and qh are per superblock, loaded with the header (q4k_reads::header_load: the same stage-reuse replay holds).
+namespace strix::moe_core::q5k_reads {
+inline constexpr unsigned block_bytes = 176U, header_bytes = 16U, qh_from_block = 16U, qh_bytes = 32U;
+[[nodiscard]] constexpr unsigned qs_from_block(unsigned step) { return header_bytes + qh_bytes + 32U * (step % 4U); }
+static_assert(block_bytes % 16U == 0U, "Q5_K superblocks must stay 16-byte aligned for the 16-byte loads");
+static_assert(qs_from_block(3U) + 32U == block_bytes && qh_from_block + qh_bytes == qs_from_block(0U),
+              "Q5_K down decode reads outside its block");
+}  // namespace strix::moe_core::q5k_reads

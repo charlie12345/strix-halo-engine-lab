@@ -4,6 +4,7 @@
 // the reads byte for byte on a tensor whose last byte is the last byte before an inaccessible page.
 // Q4_K header reuse (q4k_reads): the K loop's two register stages are replayed on a row of random superblocks; every step
 // must decode its own superblock's header and qs bytes, with the header requested only on steps s%4 < 2.
+// Q5_K (q5k_reads): the same replay with the qh plane, and the down trait's code expression against the ggml layout.
 #include "../src/moe_core/kquant_block_reads.hpp"
 
 #include <cstddef>
@@ -175,6 +176,69 @@ void q4k_replay_tests() {
         check(qs_bytes == 128U * blocks, "Q4_K qs bytes not read exactly once");
     }
 }
+
+// Q5_K down trait (F16xKQuantDown<13>): the stage replay of q4k_replay_tests with the qh plane loaded with the header, and the
+// trait's code expression (nibble | ((qh >> g) & 1) << 4 per byte lane, g = 2(s%4)+h, lane order of decode) checked against
+// the ggml Q5_K layout (dequantize_row_q5_K: 64-weight step j, qs[32j + l] low/high nibble, qh[l] bits 2j / 2j+1).
+struct Q5Stage { unsigned char head[16], qh[32], qs[32]; };
+void q5k_tests() {
+    namespace q4 = strix::moe_core::q4k_reads;
+    namespace q5 = strix::moe_core::q5k_reads;
+    std::mt19937 rng(11U);
+    for (unsigned blocks = 1U; blocks <= 9U; ++blocks) {
+        std::string row(static_cast<std::size_t>(blocks) * q5::block_bytes, '\0');
+        for (auto& c : row) c = static_cast<char>(rng() & 255U);
+        const auto* base = reinterpret_cast<const unsigned char*>(row.data());
+        Q5Stage stage[2];
+        std::memset(stage, 0xA5, sizeof(stage));
+        unsigned header_loads = 0U, qs_bytes = 0U, codes = 0U;
+        const auto fetch = [&](unsigned s) {
+            const unsigned char* blk = base + static_cast<std::size_t>(s / 4U) * q5::block_bytes;
+            Q5Stage& r = stage[s % 2U];
+            if (q4::header_load(s)) {
+                std::memcpy(r.head, blk, q5::header_bytes);
+                std::memcpy(r.qh, blk + q5::qh_from_block, q5::qh_bytes);
+                ++header_loads;
+            }
+            std::memcpy(r.qs, blk + q5::qs_from_block(s), 32U);
+            qs_bytes += 32U;
+        };
+        const auto decode = [&](unsigned s) {
+            const unsigned char* blk = base + static_cast<std::size_t>(s / 4U) * q5::block_bytes;
+            const Q5Stage& r = stage[s % 2U];
+            check(std::memcmp(r.head, blk, 16U) == 0 && std::memcmp(r.qh, blk + 16U, 32U) == 0,
+                  "Q5_K stage holds another superblock's header / qh");
+            for (unsigned half = 0U; half < 2U; ++half) {
+                const unsigned g = 2U * (s % 4U) + half;
+                for (unsigned w = 0U; w < 4U; ++w)
+                    for (unsigned word = 0U; word < 2U; ++word) {
+                        unsigned qv = 0U, hv = 0U;
+                        std::memcpy(&qv, r.qs + 4U * (2U * w + word), 4U);
+                        std::memcpy(&hv, r.qh + 4U * (2U * w + word), 4U);
+                        const unsigned code = ((qv >> (4U * half)) & 0x0f0f0f0fU) | (((hv >> g) & 0x01010101U) << 4U);
+                        for (unsigned lane = 0U; lane < 4U; ++lane) {
+                            const unsigned l = 8U * w + 4U * word + lane;  // weight l of sub-block g = out half 8w+4word+lane
+                            const unsigned char* qs = blk + 48U + 32U * (s % 4U);
+                            const unsigned ref = (half ? (qs[l] >> 4U) : (qs[l] & 15U)) + ((blk[16U + l] >> g) & 1U ? 16U : 0U);
+                            check(((code >> (8U * lane)) & 255U) == ref, "Q5_K code differs from the ggml layout");
+                            ++codes;
+                        }
+                    }
+            }
+        };
+        const unsigned steps = 4U * blocks;
+        fetch(0U);
+        fetch(1U);
+        for (unsigned s = 0U; s < steps; s += 2U) {
+            decode(s);
+            if (s + 2U < steps) fetch(s + 2U);
+            decode(s + 1U);
+            if (s + 3U < steps) fetch(s + 3U);
+        }
+        check(header_loads == 2U * blocks, "Q5_K header requested other than twice per superblock");
+        check(qs_bytes == 128U * blocks && codes == 256U * blocks, "Q5_K qs bytes / codes not covered exactly once");
+    }
+}
 }  // namespace
 
 int main() {
@@ -185,7 +249,8 @@ int main() {
         span_tests();
         guarded_page_tests();
         q4k_replay_tests();
-        std::puts("Q6_K down block reads + Q4_K header reuse replay PASS");
+        q5k_tests();
+        std::puts("Q6_K down block reads + Q4_K header reuse replay + Q5_K down layout PASS");
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());

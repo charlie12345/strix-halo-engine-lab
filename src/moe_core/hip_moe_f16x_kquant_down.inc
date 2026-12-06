@@ -1,5 +1,5 @@
 // K-quant FP16 down operands of the f16x down body (moe_core/hip_moe_f16x_down_body.inc with STRIX_F16X_DOWN_KQ, entry
-// down_prefill_f16x_kq in hip_moe_q4k_a8_known_rows.hip; Q4_K 12 / Q6_K 14). Included
+// down_prefill_f16x_kq in hip_moe_q4k_a8_known_rows.hip; Q4_K 12 / Q5_K 13 / Q6_K 14). Included
 // inside that file's anonymous namespace after factor, f16_load, f16_scaled_s8 and the Qwen K decoders.
 // A row is width/256 superblocks. The 64-K step s covers sub-blocks 2(s%4) and 2(s%4)+1 of superblock s/4; half h (32
 // weights, K 32h..32h+31 of the step) is sub-block 2(s%4)+h. Each FP16 weight is ONE rounding of an FP32 value:
@@ -37,6 +37,45 @@ template<> struct F16xKQuantDown<12U> {
 #pragma unroll
         for(unsigned w=0;w<4U;++w) {
             const unsigned l0=(q[2U*w]>>shift)&mask,l1=(q[2U*w+1U]>>shift)&mask;
+            const uint2 x0=fast?QwenKDecode::f16_affine_u8_fast(l0,a*16777216.0F,b):QwenKScalarDecode::f16_affine_u8(l0,a,b);
+            const uint2 x1=fast?QwenKDecode::f16_affine_u8_fast(l1,a*16777216.0F,b):QwenKScalarDecode::f16_affine_u8(l1,a,b);
+            out[w]={x0.x,x0.y,x1.x,x1.y};
+        }
+    }
+};
+// Q5_K (176-B superblocks: the Q4_K 16-B header, qh 32 at 16, qs 128 at 48; 16-B aligned): the Q4_K decode of the same
+// header and qs nibbles with the fifth bit from qh, bit g = 2(s%4)+h of byte l for weight l of sub-block g (the gate/up
+// body's Q5K decode, hip_moe_f16x_project_body.inc). The header and the 32 qh bytes are shared by the superblock's four
+// steps, so the stage reuse of Q4_K applies to both (kquant_block_reads.hpp q5k_reads); q <= 31 in the exact-form check.
+template<> struct F16xKQuantDown<13U> {
+    static constexpr unsigned block_bytes=176U;
+    static constexpr bool pair=false;
+    struct Raw { uint4 head,qh0,qh1,lo,hi; };
+    template<bool Fresh=false>
+    __device__ __forceinline__ static void load(Raw& r,const unsigned char* row,unsigned step,unsigned) {
+        namespace q5=strix::moe_core::q5k_reads;
+        const unsigned char* blk=row+(step/4U)*block_bytes;
+        if(Fresh||strix::moe_core::q4k_reads::header_load(step)) {
+            r.head=f16_load(blk);
+            r.qh0=f16_load(blk+q5::qh_from_block);
+            r.qh1=f16_load(blk+q5::qh_from_block+16U);
+        }
+        r.lo=f16_load(blk+q5::qs_from_block(step));
+        r.hi=f16_load(blk+q5::qs_from_block(step)+16U);
+    }
+    template<unsigned Tune>
+    __device__ __forceinline__ static void decode(const Raw& r,unsigned step,unsigned half,uint4 (&out)[4]) {
+        const unsigned g=2U*(step%4U)+half,shift=4U*half,mask=0x0f0f0f0fU;
+        const float d=__half2float(__ushort_as_half(static_cast<unsigned short>(r.head.x&65535U)));
+        const float dm=__half2float(__ushort_as_half(static_cast<unsigned short>(r.head.x>>16U)));
+        const float a=d*static_cast<float>(factor(r.head,g,false)),b=-(dm*static_cast<float>(factor(r.head,g,true)));
+        const bool fast=(Tune&64U)!=0U&&__all(QwenKDecode::f16_affine_exact(r.head.x&65535U,63U*31U,r.head.x>>16U,63U));
+        const unsigned q[8]{r.lo.x,r.lo.y,r.lo.z,r.lo.w,r.hi.x,r.hi.y,r.hi.z,r.hi.w};
+        const unsigned h[8]{r.qh0.x,r.qh0.y,r.qh0.z,r.qh0.w,r.qh1.x,r.qh1.y,r.qh1.z,r.qh1.w};
+#pragma unroll
+        for(unsigned w=0;w<4U;++w) {
+            const unsigned l0=((q[2U*w]>>shift)&mask)|(((h[2U*w]>>g)&0x01010101U)<<4U);
+            const unsigned l1=((q[2U*w+1U]>>shift)&mask)|(((h[2U*w+1U]>>g)&0x01010101U)<<4U);
             const uint2 x0=fast?QwenKDecode::f16_affine_u8_fast(l0,a*16777216.0F,b):QwenKScalarDecode::f16_affine_u8(l0,a,b);
             const uint2 x1=fast?QwenKDecode::f16_affine_u8_fast(l1,a*16777216.0F,b):QwenKScalarDecode::f16_affine_u8(l1,a,b);
             out[w]={x0.x,x0.y,x1.x,x1.y};

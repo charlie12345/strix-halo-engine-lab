@@ -68,12 +68,16 @@ void gdn_known_window_r2_f32_gates_launch(std::span<const ExecutionDispatchConte
 // ascending R1 order. No padding rows, capture, storage conversion or commit.
 // Known-prompt prefill: T rows (multiple of 8, >= 16) of one GDN layer at consecutive positions, committed in
 // order (no deferral). Same per-row arithmetic as the window kernels; conv history and state written once.
-void gdn_known_prefill_rows_preflight(std::span<const ExecutionDispatchContext> rows, const HipGdnLauncherConfig& config);
-void gdn_known_prefill_rows_launch(std::span<const ExecutionDispatchContext> rows, const HipGdnLauncherConfig& config);
+// q8_gates: all five projections Q8_0 (beta/alpha projected in the Q8 input rows site, as the all-Q8 R2 pair
+// entry does) instead of Q8 qkv/z/out with F32 beta/alpha.
+void gdn_known_prefill_rows_preflight(std::span<const ExecutionDispatchContext> rows, const HipGdnLauncherConfig& config,
+    bool q8_gates = false);
+void gdn_known_prefill_rows_launch(std::span<const ExecutionDispatchContext> rows, const HipGdnLauncherConfig& config,
+    bool q8_gates = false);
 void gdn_known_window_rows_preflight(std::span<const ExecutionDispatchContext> rows,
-    const HipGdnLauncherConfig& config);
+    const HipGdnLauncherConfig& config, bool q8_gates = false);
 void gdn_known_window_rows_launch(std::span<const ExecutionDispatchContext> rows,
-    const HipGdnLauncherConfig& config);
+    const HipGdnLauncherConfig& config, bool q8_gates = false);
 
 // Deferred-commit GDN window: one GDN layer, T = 1..8 consecutive rows.
 // A window never commits its own rows. It first applies the `pending_rows`

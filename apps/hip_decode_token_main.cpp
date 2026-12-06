@@ -2265,6 +2265,8 @@ static int run_decode_entry(
     catalog_config.prefetch_typed_hyper_rows = options.prefetch_typed_hyper_rows;
     catalog_config.prefetch_hc_projection_next_tile = options.prefetch_hc_projection_next_tile;
     catalog_config.numerical_profile = options.numerical_profile;
+    // The capability prompt route's WMMA MoE rides the unsplit decode profile: its component reaches the window here.
+    if (options.prompt_moe_wmma) catalog_config.fast_prefill_components |= strix::kFastPrefillMoeKQuant;
     catalog_config.splitk_hyper_projection = hc_splitk_f32;
     catalog_config.splitk_deferred_norm = hc_deferred_norm;
     catalog_config.splitk_hyper_projection_fp64 = false;

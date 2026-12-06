@@ -1,6 +1,7 @@
 #include "gemma4/engine/cohort_service.hpp"
 
 #include "strix/env_flags.hpp"
+#include "strix/serve/co_forward_policy.hpp"
 #include "strix/serve/cohort_session_cli.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/serve/request_fields.hpp"
@@ -225,6 +226,10 @@ public:
           session_(queue_, backend_, schedule(backend_.max_positions()), request_hooks(assets_.backend->config().vocab)),
           api_(configure(), sv::ApiTokenizerBinding(gemma4::serve::api_tokenizer(assets_.tokenizer)), queue_,
                backend_.max_positions(), backend_.supports_final_logits()) {
+        // Co-forward (STRIX_SERVE_CO_FORWARD=1, FAST / TURBO): a later prompt rides the step where the lanes verify.
+        const auto phase = sv::co_forward_phase_program(p.options.profile.name, {});
+        backend_.set_phase_program(phase);
+        sv::print_co_forward_receipt(stderr, "gemma4", phase, backend_.forward_prompt_rows().phase_programs);
         if (!input.empty()) {
             std::cout << sv::run_token_cli(runtime(), queue_, input,
                 static_cast<std::uint32_t>(p.options.request.max_tokens), stops_).dump() << '\n';

@@ -73,6 +73,7 @@
 #include "strix/glm/engine.hpp"
 #include "strix/serve/pair_forward_graph.hpp"
 #include "strix/serve/cohort_pair_hello.hpp"
+#include "strix/serve/co_forward_policy.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/prefill_admission.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
@@ -1831,6 +1832,10 @@ int main(int argc, char** argv) {
             cc.step_rows = eng.max_step_rows();
             cc.mtp_rows = ge::Engine::kMtpRows;
             auto local = gs::make_glm_cohort(ops, cc);
+            // Co-forward (STRIX_SERVE_CO_FORWARD=1, FAST / TURBO): a later prompt rides the step where the lanes verify.
+            const auto phase = sv::co_forward_phase_program(tier, {});
+            local->set_phase_program(phase);
+            sv::print_co_forward_receipt(stderr, "glm", phase, local->forward_prompt_rows().phase_programs);
             sv::ReplicaOptions replica;
             // commit is rank-local bookkeeping: its engine work (kept rows + drafter catch-up) is settled by the next
             // engine call, which both ranks make (rank 1 applies the commit record carried by that call's frame)

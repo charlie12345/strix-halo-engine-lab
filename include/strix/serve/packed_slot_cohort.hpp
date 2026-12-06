@@ -144,7 +144,18 @@ public:
         if constexpr (kDeviceSamples) return engine_.sample_slot_row(row(lane, offset), sampler, position);
         return CohortBackend::sample_row(lane, offset, sampler, position);
     }
+    // Phase-program co-forward (PhaseProgram): a prompt piece runs as the lone prompt pass prefill() runs, the
+    // decode rows as verify() runs, one after the other in one step. It replaces the fused ride while enabled; the
+    // piece bound defaults to the widest lone prompt pass.
+    void set_phase_program(PhaseProgram program) {
+        if (program.enabled && program.piece_rows == 0U) program.piece_rows = prompt_rows_;
+        if (program.piece_rows > prompt_rows_)
+            throw std::invalid_argument("packed cohort phase piece above its prompt pass");
+        phase_ = program;
+    }
+    [[nodiscard]] PhaseProgram phase_program() const override { return phase_; }
     [[nodiscard]] ForwardPromptRows forward_prompt_rows() const override {
+        if (phase_.enabled) return CohortBackend::forward_prompt_rows();
         if (!ride_) return {};
         return {row_limit_, 0, 0, context_, chunked_ ? row_limit_ : 0U};
     }
@@ -176,6 +187,10 @@ public:
 
     void verify_with_prompts(std::span<const CohortPrompt> prompts, std::span<const CohortGroup> groups,
                              std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top) override {
+        if (phase_.enabled && !prompts.empty()) {
+            run_phase_programs(prompts, groups, tokens, top);
+            return;
+        }
         // A mixed round can lose its final decode lane to speculation or cancellation.
         // Its riders still have the ordinary packed geometry.
         forward(prompts, groups, tokens, top, row_limit_);
@@ -310,6 +325,7 @@ private:
     const char* group_reason_ = "packed-slot-rows";
     bool ride_ = true, emits_first_ = true, chunked_ = false;
     PromptPieceRule pieces_{};
+    PhaseProgram phase_{};
     std::vector<std::uint32_t> starts_, widths_, picks_, ids_;
     std::vector<float> logits_;
     std::vector<session::SlotRows> groups_;

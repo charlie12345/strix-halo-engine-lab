@@ -1,6 +1,8 @@
 // Host test of the shared MoE route tap (include/strix/moe/route_file.hpp), the engine side of the FAST gate v2:
-// record -> replay round trip, local flip bookkeeping, mismatch refusals, exhaustion, the one-ulp null.
+// record -> replay round trip, local flip bookkeeping, mismatch refusals, exhaustion, the one-ulp null, the statistics
+// with call views (live rows, union per visit / image / route state and its format-exact bytes).
 #include "strix/moe/route_file.hpp"
+#include "strix/weight/formats/microscaled.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -206,6 +208,107 @@ int main() {
         std::vector<float> bw(big.size(), 1.0F);
         for (std::uint32_t m = 1; m <= big.size(); ++m) cap.on_call(1, m, 1, big.data(), bw.data());
         check(cap.stats().widths.size() == strix::moe::kRouteStatsMaxWidths && cap.stats().other.calls == 3, "width table cap folds the rest");
+        check(js.find("padding_rows") == std::string::npos && js.find("visits") == std::string::npos,
+              "no call view: the incumbent stats object (no union fields)");
+    }
+    {  // Call views (RouteViewScope): live rows only, union per visit / image / route state, bytes per format.
+        using strix::moe::RouteCallView;
+        using strix::moe::RouteViewScope;
+        RouteTapConfig c;
+        c.stats_on = true;
+        check(c.stats_only(), "stats alone is stats only");
+        RouteTap tap(c);
+        check(RouteViewScope::current() == nullptr, "no scope: no view");
+        RouteCallView view;
+        view.keyed = true;
+        view.visit = 3;
+        view.image = 1;
+        view.expert_bytes = 1000;
+        view.format = "nvfp4";
+        view.phase = "verify";
+        view.route = "grouped";
+        // Repeated routes: 4 live rows, top-2, all rows pick {7, 9} (u = 2); 2 padding rows (empty / not admitted slots)
+        // carry other ids that must not count.
+        std::vector<std::uint32_t> ids{7, 9, 9, 7, 7, 9, 9, 7, 1, 2, 3, 4};
+        std::vector<float> w(ids.size(), 0.5F);
+        view.live_rows = 4;
+        {
+            const RouteViewScope scope(view);
+            check(RouteViewScope::current() != nullptr && RouteViewScope::current()->visit == 3, "scope publishes the view");
+            check(!tap.on_call(5, 6, 2, ids.data(), w.data()), "a viewed stats call changes nothing");
+            RouteCallView inner = view;
+            inner.visit = 4;  // the second visit of the same physical layer
+            inner.live_rows = 6;
+            const RouteViewScope nested(inner);
+            check(!tap.on_call(5, 6, 2, ids.data(), w.data()), "nested view call");
+        }
+        check(RouteViewScope::current() == nullptr, "scope restores the outer view");
+        {   // Every slot empty: the call counts with no rows and no union.
+            RouteCallView empty = view;
+            empty.live_rows = 0;
+            const RouteViewScope scope(empty);
+            tap.on_call(5, 6, 2, ids.data(), w.data());
+        }
+        {   // Live rows above the physical rows clamp to the call.
+            RouteCallView wide = view;
+            wide.live_rows = 99;
+            wide.route = "packed";
+            const RouteViewScope scope(wide);
+            tap.on_call(5, 2, 2, ids.data(), w.data());
+        }
+        const auto& s = tap.stats();
+        const auto& layer = s.layers.at(5);
+        check(layer.calls == 4 && layer.rows == 4 + 6 + 0 + 2 && layer.u_sum == 2 + 6 + 0 + 2,
+              "layer sums count live rows only (repeated routes give u = 2)");
+        check(s.padding_rows == 2 + 0 + 6 + 0, "padding rows counted apart, never in the union");
+        check(s.widths.at(4).calls == 1 && s.widths.at(4).u_sum == 2 && s.widths.at(0).calls == 1 &&
+              s.widths.at(0).u_sum == 0 && s.widths.at(2).calls == 1 && s.widths.count(6) == 1,
+              "widths keyed by live rows");
+        const auto& v3 = s.visits.at({3, 1, "verify", "grouped"});
+        check(v3.sums.calls == 2 && v3.sums.rows == 4 && v3.sums.u_sum == 2 && v3.union_bytes == 2000 &&
+              v3.expert_bytes == 1000 && v3.format == "nvfp4", "visit 3: live union and its bytes (empty call adds 0)");
+        const auto& v4 = s.visits.at({4, 1, "verify", "grouped"});
+        check(v4.sums.calls == 1 && v4.sums.u_sum == 6 && v4.union_bytes == 6000, "visit 4: all six rows live");
+        const auto& p = s.visits.at({3, 1, "verify", "packed"});
+        check(p.sums.calls == 1 && p.sums.rows == 2 && p.sums.u_sum == 2, "route state is part of the key");
+        check(s.union_bytes == 2000 + 6000 + 2000 && s.other_visits.sums.calls == 0, "total union bytes");
+        const auto js = tap.receipt();
+        check(js.find("\"padding_rows\":8,\"union_bytes\":10000,\"visits\":[{\"visit\":3,\"image\":1,\"phase\":\"verify\","
+                      "\"route\":\"grouped\",\"format\":\"nvfp4\",\"expert_bytes\":1000,\"calls\":2,\"rows\":4,") !=
+                  std::string::npos, "receipt publishes the union per visit with format and route state");
+        // An unkeyed view only removes padding (no visit rows).
+        RouteTap plain(c);
+        RouteCallView live_only;
+        live_only.live_rows = 1;
+        {
+            const RouteViewScope scope(live_only);
+            plain.on_call(0, 6, 2, ids.data(), w.data());
+        }
+        check(plain.stats().visits.empty() && plain.stats().layers.at(0).u_sum == 2 && plain.stats().padding_rows == 5,
+              "unkeyed view: live rows only, no visit table");
+        // OFF: an inactive tap with a view in scope counts nothing.
+        RouteTap off{RouteTapConfig{}};
+        {
+            const RouteViewScope scope(view);
+            check(!off.on_call(0, 6, 2, ids.data(), w.data()), "inactive tap: nothing");
+        }
+        check(off.stats().layers.empty() && !off.stats().viewed, "inactive tap keeps no stats");
+        // Record / replay / null always see every row (the view is statistics only); not stats only.
+        RouteTapConfig rec;
+        rec.stats_on = true;
+        rec.null_on = true;
+        check(!rec.stats_only(), "null + stats is not stats only");
+    }
+    {  // Format-exact expert bytes (the union receipt prices a visit with them).
+        namespace ms = strix::weight::microscaled;
+        ms::PackedMatrix m;
+        m.rows = 4;
+        m.columns = 32;
+        check(ms::packed_matrix_bytes(ms::MatrixFormat::nvfp4, m) == 4U * (16U + 2U), "nvfp4 bytes: codes + E4M3 scales / 16");
+        check(ms::packed_matrix_bytes(ms::MatrixFormat::mxfp8, m) == 4U * (32U + 1U), "mxfp8 bytes: codes + E8M0 scales / 32");
+        check(ms::packed_matrix_bytes(ms::MatrixFormat::affine4, m) == 4U * (16U + 2U + 2U), "affine4 bytes: + row multiplier");
+        check(ms::packed_matrix_bytes(ms::MatrixFormat::nvfp4, ms::PackedMatrix{}) == 0U, "empty matrix: 0 bytes");
+        check(std::string(ms::matrix_format_name(ms::MatrixFormat::sp3)) == "sp3", "format name");
     }
     {
         RouteTapConfig c = strix::moe::route_tap_config_from_env();

@@ -28,12 +28,14 @@ bool route_tap_exchange(RouteTap& tap, Copier& copier, std::uint32_t layer, std:
     if (top_k == 0 || top_k > kRouteMaxTopK || top_k > experts)
         throw std::invalid_argument("route tap: unsupported top-k for this expert table");
     const std::size_t n = std::size_t{rows} * top_k;
+    // Statistics only: the tap reads the ids and never writes back, so the weights stay on the device.
+    const bool ids_only = tap.config().stats_only();
     std::vector<std::uint32_t> ids(n);
-    std::vector<float> weights(n);
+    std::vector<float> weights(ids_only ? 0U : n);
     copier.to_host(ids.data(), device_ids, n * sizeof(std::uint32_t));
-    copier.to_host(weights.data(), device_weights, n * sizeof(float));
+    if (!ids_only) copier.to_host(weights.data(), device_weights, n * sizeof(float));
     copier.wait();
-    if (!tap.on_call(layer, rows, top_k, ids.data(), weights.data())) return false;
+    if (!tap.on_call(layer, rows, top_k, ids.data(), ids_only ? nullptr : weights.data())) return false;
     for (std::size_t i = 0; i < n; ++i) {
         if (ids[i] >= experts || !std::isfinite(weights[i]))
             throw std::runtime_error("route tap: invalid expert id or weight for this router");

@@ -614,6 +614,31 @@ inline void decode_mxfp8_row(std::span<const std::uint8_t> codes,
     }
 }
 
+// Weight bytes one packed matrix streams: rows x PackedOperand<Format>::row_bytes(columns) (codes plus block scales;
+// Affine4 also its per-row multiplier, SP3 its superblocks). Per-matrix constants (the outer scale, Affine4's pair
+// table) are not counted. Host accounting (route union receipt); 0 for an empty matrix.
+inline std::uint64_t packed_matrix_bytes(MatrixFormat format, const PackedMatrix& matrix) {
+    const auto columns = static_cast<unsigned>(matrix.columns);
+    std::uint64_t row = 0;
+    switch (format) {
+    case MatrixFormat::nvfp4: row = PackedOperand<MatrixFormat::nvfp4>::row_bytes(columns); break;
+    case MatrixFormat::mxfp8: row = PackedOperand<MatrixFormat::mxfp8>::row_bytes(columns); break;
+    case MatrixFormat::sp3: row = PackedOperand<MatrixFormat::sp3>::row_bytes(columns); break;
+    case MatrixFormat::affine4: row = PackedOperand<MatrixFormat::affine4>::row_bytes(columns); break;
+    }
+    return std::uint64_t{matrix.rows} * row;
+}
+
+inline const char* matrix_format_name(MatrixFormat format) {
+    switch (format) {
+    case MatrixFormat::nvfp4: return "nvfp4";
+    case MatrixFormat::mxfp8: return "mxfp8";
+    case MatrixFormat::sp3: return "sp3";
+    case MatrixFormat::affine4: return "affine4";
+    }
+    return "unknown";
+}
+
 } // namespace strix::weight::microscaled
 
 #undef STRIX_MICROSCALED_HD

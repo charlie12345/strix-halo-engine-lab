@@ -131,8 +131,11 @@ Fixture fixture(const char* path) {
 }
 
 void run(const Fixture& data, bool bf16, std::string_view arm) {
-    const auto layout = strix::moe_core::SharedRouterGateLayout::make(width, experts, bf16);
-    std::vector<std::byte> packed(static_cast<std::size_t>(layout.bytes));
+    // The router keeps its own coefficient storage; the gate row is a separate per-load allocation
+    // (SharedRouterGateLayout: the row only), as the launchers' binding publishes it.
+    if (strix::moe_core::SharedRouterGateLayout::make(width).bytes != sizeof(data.gate))
+        throw std::runtime_error("shared gate row layout differs from the fixture gate");
+    std::vector<std::byte> packed(data.router.size() * (bf16 ? sizeof(std::uint16_t) : sizeof(float)));
     if (bf16) {
         for (std::size_t i = 0; i < data.router.size(); ++i) {
             const auto bits = std::bit_cast<std::uint32_t>(data.router[i]);
@@ -143,7 +146,6 @@ void run(const Fixture& data, bool bf16, std::string_view arm) {
     } else {
         std::memcpy(packed.data(), data.router.data(), data.router.size() * sizeof(float));
     }
-    std::memcpy(packed.data() + layout.gate_offset, data.gate.data(), sizeof(data.gate));
     Device<std::byte> weights(packed.size());
     Device<float> scalar(width), logits(experts), picked(tokens * (top_k + 1U));
     Device<std::uint32_t> ids(tokens * top_k);
@@ -151,7 +153,7 @@ void run(const Fixture& data, bool bf16, std::string_view arm) {
     check(hipMemcpy(weights.data, packed.data(), packed.size(), hipMemcpyHostToDevice));
     check(hipMemcpy(scalar.data, data.gate.data(), sizeof(data.gate), hipMemcpyHostToDevice));
     check(hipMemcpy(hidden.data, data.activations.data(), data.activations.size() * sizeof(std::uint16_t), hipMemcpyHostToDevice));
-    const auto* extra = reinterpret_cast<const float*>(weights.data + layout.gate_offset);
+    const float* extra = scalar.data;  // the gate row
 
     const auto capture = [&](bool fused) {
         check(hipMemset(picked.data, 0xA5, tokens * (top_k + 1U) * sizeof(float)));
@@ -190,8 +192,11 @@ void run(const Fixture& data, bool bf16, std::string_view arm) {
 // rows' scalar gate launch it replaces (gate bytes), and against itself without the trait (logits).
 void run_rows(const Fixture& data, bool bf16, std::string_view arm) {
     constexpr std::uint32_t rows = 4U, windows = tokens / rows;
-    const auto layout = strix::moe_core::SharedRouterGateLayout::make(width, experts, bf16);
-    std::vector<std::byte> packed(static_cast<std::size_t>(layout.bytes));
+    // The router keeps its own coefficient storage; the gate row is a separate per-load allocation
+    // (SharedRouterGateLayout: the row only), as the launchers' binding publishes it.
+    if (strix::moe_core::SharedRouterGateLayout::make(width).bytes != sizeof(data.gate))
+        throw std::runtime_error("shared gate row layout differs from the fixture gate");
+    std::vector<std::byte> packed(data.router.size() * (bf16 ? sizeof(std::uint16_t) : sizeof(float)));
     for (std::size_t i = 0; i < data.router.size(); ++i) {
         const auto bits = std::bit_cast<std::uint32_t>(data.router[i]);
         if (!bf16) {
@@ -202,14 +207,13 @@ void run_rows(const Fixture& data, bool bf16, std::string_view arm) {
         const auto stored = static_cast<std::uint16_t>(bits >> 16U);
         std::memcpy(packed.data() + i * sizeof(stored), &stored, sizeof(stored));
     }
-    std::memcpy(packed.data() + layout.gate_offset, data.gate.data(), sizeof(data.gate));
     Device<std::byte> weights(packed.size());
     Device<float> scalar(width), logits(rows * experts), gates(tokens);
     Device<std::uint16_t> hidden(data.activations.size());
     check(hipMemcpy(weights.data, packed.data(), packed.size(), hipMemcpyHostToDevice));
     check(hipMemcpy(scalar.data, data.gate.data(), sizeof(data.gate), hipMemcpyHostToDevice));
     check(hipMemcpy(hidden.data, data.activations.data(), data.activations.size() * sizeof(std::uint16_t), hipMemcpyHostToDevice));
-    const auto* extra = reinterpret_cast<const float*>(weights.data + layout.gate_offset);
+    const float* extra = scalar.data;  // the gate row
     std::vector<float> plain(tokens * experts), fused(tokens * experts);
     const auto capture = [&](bool with_gate, std::vector<float>& out) {
         check(hipMemset(gates.data, 0xA5, tokens * sizeof(float)));

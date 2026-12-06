@@ -6185,7 +6185,7 @@ void launch_wide_hyper_kernels(const HyperWideRows& wide, const void* down, cons
     }
     try {
         if (wide.recompute_inverse) {
-            // Recompute route: fast-path geometry only (qpf2k_hc_recompute_view admits hc_fast_geometry).
+            // Recompute route: fast-path geometry only (qpf2k_hc_recompute_view admits hc_pinned_geometry).
             if (!hc_pinned_geometry(config.hidden_size, config.hc_count, config.lowrank))
                 throw std::invalid_argument("HC recompute rows require the fast-path HC geometry");
             qpf2k_hc_recompute_witness();
@@ -6398,7 +6398,7 @@ void launch_wide_hyper_rows(const PreparedHyperRows& prepared, const HyperTileRo
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_prepare_hyper_norm_kernel<Storage, HyperTileI8Rows>),
                 dim3(config.hc_count, kWindowRows, tiles), dim3(kThreads), 0, hip_execution_stream(), operands,
                 reinterpret_cast<const void*>(p.norm_runtime->address), p.norm_manifest->ggml_type,
-                config.hidden_size, config.rms_epsilon, nullptr);
+                config.hidden_size, config.rms_epsilon, nullptr, HyperRowsHalt<HyperTileI8Rows>{});
             check_hip(hipGetLastError(), "prefill HC wide rows INT8 normalization launch");
         } else if (norm) {
             const auto launch = [&]<bool Recompute>() {
@@ -6782,8 +6782,8 @@ bool hyper_mix_known_prefill_rows_launch_folded(std::span<const ExecutionDispatc
         if (!overlap(next_gates, streams) && !overlap(next_gates, hyper) && !overlap(next_gates, gates) &&
             !overlap(next_gates, shared) && !overlap(next_gates, routed) && !overlap(next_gates, combined) &&
             !overlap(next_gates, extent(wide.normalized, wide.normalized_stride, workspace))) {
-            a.next_inject = hcw_injection_f32(reinterpret_cast<const void*>(p.inject_runtime->address),
-                p.inject_manifest->ggml_type, config.hc_count, width / 2U, stream);
+            a.next_inject = static_cast<const float*>(hcw_injection_f32(reinterpret_cast<const void*>(p.inject_runtime->address),
+                p.inject_manifest->ggml_type, config.hc_count, width / 2U, stream));
             a.next_gates = wide.injection;
             a.next_gates_stride = wide.injection_stride;
             static std::once_flag witness;
@@ -6923,7 +6923,7 @@ void testing::enqueue_wide_hyper_down_i8_test(const HipHyperMixLauncherConfig& c
             }
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_prepare_hyper_norm_kernel<float, HyperTileI8Rows>),
                 dim3(G::streams, kWindowRows, views.rows / kWindowRows), dim3(kThreads), 0, stream, operands,
-                norm, 0U, G::hidden, config.rms_epsilon, nullptr);
+                norm, 0U, G::hidden, config.rms_epsilon, nullptr, HyperRowsHalt<HyperTileI8Rows>{});
             check_hip(hipGetLastError(), "HC down INT8 fixture norm");
             HyperWideRows wide{};
             wide.normalized = views.normalized; wide.normalized_stride = views.normalized_stride;
@@ -6945,7 +6945,7 @@ void testing::enqueue_qpf2k_inject_norm_test(const HipHyperMixLauncherConfig& co
         !v.hyper || !v.streams || !v.hidden || !v.gates || !v.normalized || !v.norm || (v.routed && !v.combined) ||
         ((v.down_codes == nullptr) != (v.down_deltas == nullptr)) ||
         (v.down_codes && (v.recompute_inverse || v.rows % kWindowRows)) ||
-        (v.recompute_inverse && !hc_fast_geometry(config.hidden_size, config.hc_count, config.lowrank)))
+        (v.recompute_inverse && !hc_pinned_geometry(config.hidden_size, config.hc_count, config.lowrank)))
         throw std::invalid_argument("qpf2k inject norm test views invalid");
     const bool combine = v.routed != nullptr;
     const auto row = [](const void* base, std::uint64_t stride, std::uint32_t r) {
@@ -6984,7 +6984,8 @@ void testing::enqueue_qpf2k_inject_norm_test(const HipHyperMixLauncherConfig& co
         const HyperTileI8Rows operands{rows, v.down_codes, v.down_deltas};
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_prepare_hyper_norm_kernel<std::uint16_t, HyperTileI8Rows>),
             dim3(config.hc_count, kWindowRows, v.rows / kWindowRows), dim3(kThreads), 0, stream,
-            operands, static_cast<const void*>(v.norm), 0U, config.hidden_size, config.rms_epsilon, nullptr);
+            operands, static_cast<const void*>(v.norm), 0U, config.hidden_size, config.rms_epsilon, nullptr,
+            HyperRowsHalt<HyperTileI8Rows>{});
         check_hip(hipGetLastError(), "qpf2k inject norm INT8 reference launch");
         return;
     }

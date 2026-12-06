@@ -2852,7 +2852,7 @@ void mtp_shared_prepare(const MtpNativeContext& c){
 void shared_gate_fixture_scalar(const std::uint16_t* hidden, const float* gate,
     std::uint32_t width, float* output) {
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(scalar_projection_kernel<std::uint16_t, WeightKind::f32>),
-        dim3(1U), dim3(kThreads), 0, nullptr, hidden, gate, width, output);
+        dim3(1U), dim3(kThreads), 0, nullptr, hidden, gate, width, output, nullptr);
     check_hip(hipGetLastError(), "router gate fixture scalar");
 }
 
@@ -2863,7 +2863,7 @@ void shared_gate_rows_fixture_scalar(const std::uint16_t* hidden, std::uint32_t 
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, rows_shared_activation_scalar_kernel, dim3(1U, rows), dim3(kThreads), 0, nullptr,
         reinterpret_cast<std::uint64_t>(output), static_cast<std::uint64_t>(sizeof(float)),
         reinterpret_cast<std::uint64_t>(hidden), static_cast<std::uint64_t>(width) * sizeof(std::uint16_t),
-        static_cast<const void*>(gate), 0U, width);
+        static_cast<const void*>(gate), 0U, width, shared_gate_serial_order());
     check_hip(hipGetLastError(), "router gate rows fixture scalar");
 }
 

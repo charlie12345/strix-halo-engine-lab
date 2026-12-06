@@ -1343,7 +1343,7 @@ inline HipMtpTargetHiddenTicket run_tiled_mtp_prompt(std::span<const std::uint32
     std::span<const std::uint32_t> message_starts={},std::span<const std::uint32_t> cache_key={}) {
     TiledMtpPrompt prompt(tokens,model,compiled,tiled,session,target,runtime,qualified,activated,resources,dispatcher,held,
         std::move(final_sampler),std::move(final_selector),std::move(progress),false,true,false,{},false,stable_prefix,
-        intermediate_limit,message_starts,cache_key);
+        intermediate_limit,message_starts,{},cache_key);
     if(deferred) prompt.allow_deferred_priming(whole_prompt,final_block);
     while(!prompt.done()) prompt.step();
     auto ticket=prompt.finish(receipt);
@@ -3967,7 +3967,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                     }
                     {
                     TiledMtpPrompt prompt(full,model,compiled,parents->tiled,session,*target,*runtime,qualified,activated,
-                        r,dispatcher,tiled_held,{},{},{},out.restored_tokens!=0,options.session_tiled_suffix,false,{},false,0,{},{},
+                        r,dispatcher,tiled_held,{},{},{},out.restored_tokens!=0,options.session_tiled_suffix,false,{},false,0,{},{},{},
                         image_turn?full_key:std::span<const std::uint32_t>{});
                     while(!prompt.done())prompt.step();
                     pending=prompt.finish(receipt);

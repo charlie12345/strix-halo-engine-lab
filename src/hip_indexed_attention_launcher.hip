@@ -4280,16 +4280,14 @@ template <unsigned Rows, unsigned PerWave = 1U, bool Int8 = false>
 __global__ __launch_bounds__(256) void attention_score_rows_wave_kernel(QsaRowsAttentionViews<Rows> views,
     const std::uint16_t* kv_state, std::uint32_t maximum_selected, std::uint32_t attention_heads, std::uint32_t kv_heads,
     std::uint32_t head_dim, std::uint32_t slots, const std::uint32_t* halt) {
-    if (mtp_stage_halted(halt)) return;  // MTP draft-step stage gate (cut word); nullptr = ungated
-    attention_score_rows_wave_form<false, Rows, PerWave, Int8>(views, kv_state, maximum_selected, attention_heads, kv_heads, head_dim, slots);
+    attention_score_rows_wave_form<false, Rows, PerWave, Int8>(views, kv_state, maximum_selected, attention_heads, kv_heads, head_dim, slots, halt);
 }
 
 template <unsigned Rows, unsigned PerWave = 1U, bool Int8 = false>
 __global__ __launch_bounds__(256) void attention_score_rows_wave_kernel_compact(QsaRowsAttentionViews<Rows> views,
     const std::uint16_t* kv_state, std::uint32_t maximum_selected, std::uint32_t attention_heads, std::uint32_t kv_heads,
     std::uint32_t head_dim, std::uint32_t slots, const std::uint32_t* halt) {
-    if (mtp_stage_halted(halt)) return;  // MTP draft-step stage gate (cut word); nullptr = ungated
-    attention_score_rows_wave_form<true, Rows, PerWave, Int8>(views, kv_state, maximum_selected, attention_heads, kv_heads, head_dim, slots);
+    attention_score_rows_wave_form<true, Rows, PerWave, Int8>(views, kv_state, maximum_selected, attention_heads, kv_heads, head_dim, slots, halt);
 }
 template <unsigned Rows>
 __global__ void attention_softmax_rows_kernel(QsaRowsAttentionViews<Rows> views, std::uint32_t maximum_selected) {
@@ -4545,16 +4543,14 @@ template <unsigned Rows, unsigned G, unsigned Slots, bool Int8 = false>
 __global__ __launch_bounds__(256) void attention_score_rows_group256_kernel(QsaRowsAttentionViews<Rows> views,
     const std::uint16_t* kv_state, std::uint32_t maximum_selected, std::uint32_t attention_heads, std::uint32_t kv_heads,
     std::uint32_t head_dim, std::uint32_t slots, const std::uint32_t* halt) {
-    if (mtp_stage_halted(halt)) return;  // MTP draft-step stage gate (cut word); nullptr = ungated
-    attention_score_rows_group256_form<false, Rows, G, Slots, Int8>(views, kv_state, maximum_selected, attention_heads, kv_heads, head_dim, slots);
+    attention_score_rows_group256_form<false, Rows, G, Slots, Int8>(views, kv_state, maximum_selected, attention_heads, kv_heads, head_dim, slots, halt);
 }
 
 template <unsigned Rows, unsigned G, unsigned Slots, bool Int8 = false>
 __global__ __launch_bounds__(256) void attention_score_rows_group256_kernel_compact(QsaRowsAttentionViews<Rows> views,
     const std::uint16_t* kv_state, std::uint32_t maximum_selected, std::uint32_t attention_heads, std::uint32_t kv_heads,
     std::uint32_t head_dim, std::uint32_t slots, const std::uint32_t* halt) {
-    if (mtp_stage_halted(halt)) return;  // MTP draft-step stage gate (cut word); nullptr = ungated
-    attention_score_rows_group256_form<true, Rows, G, Slots, Int8>(views, kv_state, maximum_selected, attention_heads, kv_heads, head_dim, slots);
+    attention_score_rows_group256_form<true, Rows, G, Slots, Int8>(views, kv_state, maximum_selected, attention_heads, kv_heads, head_dim, slots, halt);
 }
 template <bool Compact, unsigned Rows, unsigned G, bool Int8>
 __device__ __forceinline__ void attention_output_rows_group_form(const QsaRowsAttentionViews<Rows>& views,
@@ -5182,16 +5178,14 @@ template <unsigned Rows, unsigned G, unsigned Slots, QsaScoreOrder Order, bool L
 __global__ __launch_bounds__(256) void attention_score_rows_pinned_kernel(QsaRowsAttentionViews<Rows> views,
     const std::uint16_t* kv_state, std::uint32_t maximum_selected, std::uint32_t attention_heads, std::uint32_t kv_heads,
     std::uint32_t head_dim, std::uint32_t slots, const std::uint32_t* halt) {
-    if (mtp_stage_halted(halt)) return;  // MTP draft-step stage gate (cut word); nullptr = ungated
-    attention_score_rows_pinned_form<false, Rows, G, Slots, Order, LongWalk>(views, kv_state, maximum_selected, attention_heads, kv_heads, head_dim, slots);
+    attention_score_rows_pinned_form<false, Rows, G, Slots, Order, LongWalk>(views, kv_state, maximum_selected, attention_heads, kv_heads, head_dim, slots, halt);
 }
 
 template <unsigned Rows, unsigned G, unsigned Slots, QsaScoreOrder Order, bool LongWalk = false>
 __global__ __launch_bounds__(256) void attention_score_rows_pinned_kernel_compact(QsaRowsAttentionViews<Rows> views,
     const std::uint16_t* kv_state, std::uint32_t maximum_selected, std::uint32_t attention_heads, std::uint32_t kv_heads,
     std::uint32_t head_dim, std::uint32_t slots, const std::uint32_t* halt) {
-    if (mtp_stage_halted(halt)) return;  // MTP draft-step stage gate (cut word); nullptr = ungated
-    attention_score_rows_pinned_form<true, Rows, G, Slots, Order, LongWalk>(views, kv_state, maximum_selected, attention_heads, kv_heads, head_dim, slots);
+    attention_score_rows_pinned_form<true, Rows, G, Slots, Order, LongWalk>(views, kv_state, maximum_selected, attention_heads, kv_heads, head_dim, slots, halt);
 }
 
 // Draft attention variants (host). Score: the production instantiation (w4) or wider forms that are

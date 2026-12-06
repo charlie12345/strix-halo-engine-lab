@@ -163,10 +163,10 @@ __device__ __forceinline__ void project_compact_nvfp4_gate(Args args, grouped_de
         const auto input = [&](unsigned row) {
             return args.input + std::size_t{routed.slots_for(row) / TopK} * args.hidden;
         };
-        project_hip_whole_expert<format>(matrix, col, args.hidden, routed, partial, input,
+        project_hip_whole_expert<format>(matrix, col, args.hidden, routed, partial, input, args.canonical_lanes,
             [&](unsigned row, unsigned, float sum) { gate[row][wave] = sum; });
         project_hip_whole_expert<format>(matrix, col + args.intermediate, args.hidden, routed, partial, input,
-            [&](unsigned row, unsigned assignment, float up) {
+            args.canonical_lanes, [&](unsigned row, unsigned assignment, float up) {
                 const auto encoded = args.activation_form == expert_activation::Form::gelu_tanh
                     ? expert_activation::encode<expert_activation::Form::gelu_tanh, activation::DeviceMath>(
                           gate[row][wave], up, 0.0F, 0.0F)
@@ -295,7 +295,7 @@ void project_whole_decode_tile(Args args, grouped_decode::CompactOutput plan, st
             return args.input + std::size_t{assignments[r] / TopK} * args.hidden;
         };
         project_hip_expert_rows<Format>(matrices.gate_up, col, args.hidden, lane, partial, each_row, input,
-            [&](unsigned r, float sum) { if (lane == 0U) gate[r][wave] = sum; });
+            [&](unsigned r, float sum) { if (lane == 0U) gate[r][wave] = sum; }, args.canonical_lanes);
         const moe::SoftcappedSwiglu<activation::DeviceMath> swiglu{args.gate_cap, args.up_cap};
         project_hip_expert_rows<Format>(matrices.gate_up, col + args.intermediate, args.hidden, lane, partial,
             each_row, input, [&](unsigned r, float up) {
@@ -306,7 +306,7 @@ void project_whole_decode_tile(Args args, grouped_decode::CompactOutput plan, st
                           g, up, 0.0F, 0.0F)
                     : activation::activate_bf16(swiglu, g, up);
                 args.activation[std::size_t{assignments[r]} * args.intermediate + col] = encoded;
-            });
+            }, args.canonical_lanes);
     } else {
         const auto input = [&](unsigned r) {
             return args.activation + std::size_t{assignments[r]} * args.intermediate;
@@ -314,7 +314,7 @@ void project_whole_decode_tile(Args args, grouped_decode::CompactOutput plan, st
         project_hip_expert_rows<Format>(matrices.down, col, args.intermediate, lane, partial, each_row, input,
             [&](unsigned r, float sum) {
                 if (lane == 0U) projections[std::size_t{assignments[r]} * args.hidden + col] = scalar::bf16_encode(sum);
-            });
+            }, args.canonical_lanes);
     }
 }
 #endif

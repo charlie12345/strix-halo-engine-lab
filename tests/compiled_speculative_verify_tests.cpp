@@ -625,6 +625,17 @@ void prefill_hc_fold_host_test(const strix::ModelContract& model) {
         prefill_fold_rows(16U) && prefill_fold_rows(24U), "HC fold admits only complete rows tiles from 16 rows");
 
     KnownRuntimeFixture f(model, false, false, 8U, false, KnownWindowOutputPolicy::all_rows, true);
+    // The fold reads the elementwise rows entries: bind combine and inject to their HIP kernels (as the YaRN and
+    // elementwise-rows tests do), so combine_inject_rows promotes them.
+    for (std::size_t i = 0; i < f.source.serial.execution.steps.size(); ++i) {
+        const auto op = f.source.serial.execution.steps[i].op;
+        auto& id = f.source.serial.bindings.bindings[i].kernel_id;
+        if (op == SerialOp::attn_inject || op == SerialOp::mlp_inject) id = "hip.inject.bf16.h2560.hc4.r1.c1";
+        else if (op == SerialOp::moe_combine) id = "hip.moe_combine.bf16.h2560.hc4.r1.c1";
+    }
+    for (const char* id : {"hip.inject.bf16.h2560.hc4.r1.c1", "hip.moe_combine.bf16.h2560.hc4.r1.c1"})
+        f.registry.add_kernel_launcher({id, 0x544553544b45524eULL, &recording_window_kernel, &f.trace,
+            &recording_window_preflight});
     KnownPrefillRequest request;
     request.compact_prefill_storage_built = true;  // model the storage build, as the other request fixtures here do
     request.logical_rows = 32U;

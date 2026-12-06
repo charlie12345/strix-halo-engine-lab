@@ -57,10 +57,11 @@ struct PreparedGqaCacheLanes {
 
 // The fused GQA prologue (clip, relative, K/V convolution, RMS and the KV append as one launch instead of 11-13 per
 // visit) keeps the separate leaves' bits. Default ON where it was measured (CUDA: ids equal EXACT and FAST at every
-// width, both orders); HIP keeps it opt-in until it has its own receipt. STRIX_SERVE_PREPARED_GQA_PROLOGUE=0 disables,
-// =1 enables (exact match); any other value keeps the backend default.
+// width, both orders; HIP: the multi-row and lane prologue of a folding backend, ids and speculation counters equal at
+// C1 and C8 on gfx1151, the cache append staying with the attention stage). STRIX_SERVE_PREPARED_GQA_PROLOGUE=0
+// disables, =1 enables (exact match); any other value keeps the backend default.
 #if defined(__HIPCC__)
-inline constexpr bool kPreparedGqaPrologueDefault = false;
+inline constexpr bool kPreparedGqaPrologueDefault = true;
 inline constexpr const char* kPreparedGqaPrologueBackend = "hip";
 #else
 inline constexpr bool kPreparedGqaPrologueDefault = true;

@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -61,12 +62,24 @@ std::vector<std::uint16_t> weights_bf16(std::size_t n, float scale, Rng& rng, bo
 template <class Base>
 struct Arm : Base {
     bool glue{};
+    unsigned* prologue_runs{};
     bool decode_glue_admitted() const { return glue; }
+    // The multi-row prologue (STRIX_SERVE_PREPARED_GQA_PROLOGUE=1) runs in the glue arm only; the other arm keeps the
+    // separate stages it is compared with.
+    std::optional<hipError_t> try_prologue(const gqa::PreparedGqaGlueArgs& args, unsigned rows,
+        std::span<const gqa::PreparedGqaGroup> groups, const gqa::PreparedGqaStepLanes* lanes,
+        gqa::PreparedKvWrite* write) const {
+        if (!glue) return std::nullopt;
+        const auto status = Base::try_prologue(args, rows, groups, lanes, write);
+        if (status && prologue_runs) ++*prologue_runs;
+        return status;
+    }
 };
 
 struct Result {
     std::vector<std::uint32_t> bits;
     std::size_t prepare_nodes = 0;
+    unsigned prologue_runs = 0;
     double us_per_visit = 0.0;
 };
 
@@ -144,6 +157,11 @@ Result run_arm(const Operands& o, bool full, unsigned first_position, std::span<
     float* key_history = device_zeros<float>((kConvTaps - 1U) * kKvWidth);
     float* value_history = device_zeros<float>((kConvTaps - 1U) * kKvWidth);
     const MiniProjectionWorkspace work{raw_keys, raw_values, dyn_keys, dyn_values, features, key_history, value_history};
+    // Multi-row chunks also record the tapes (a one-row visit with a tape is not the solo glue shape).
+    float* key_tape = device_zeros<float>(std::size_t{max_rows} * kKvWidth);
+    float* value_tape = device_zeros<float>(std::size_t{max_rows} * kKvWidth);
+    const MiniProjectionWorkspace taped{raw_keys, raw_values, dyn_keys, dyn_values, features, key_history,
+                                        value_history, key_tape, value_tape};
     float* query = device_zeros<float>(std::size_t{max_rows} * kQueryWidth);
     float* key = device_zeros<float>(std::size_t{max_rows} * kKvWidth);
     float* value = device_zeros<float>(std::size_t{max_rows} * kKvWidth);
@@ -152,17 +170,19 @@ Result run_arm(const Operands& o, bool full, unsigned first_position, std::span<
     float* gate_logits = device_zeros<float>(std::size_t{max_rows} * kQueryWidth);
     const MiniPreparedAttention prepared{query, key, value, logits, sinks, gate_logits};
     unsigned* failure = device_zeros<unsigned>(1);
-    const auto backend = make_backend(glue);
-    constexpr unsigned cache_slots = 5U;
+    Result result;
+    auto backend = make_backend(glue);
+    backend.prologue_runs = &result.prologue_runs;
+    constexpr unsigned cache_slots = 16U;
     auto* key_cache = device_zeros<std::uint16_t>(cache_slots * kKvWidth);
     auto* value_cache = device_zeros<std::uint16_t>(cache_slots * kKvWidth);
     auto* device_position = device_zeros<std::uint32_t>(1U);
-    Result result;
     const auto stage = [&](const MiniProjectionInputs& inputs, unsigned position, unsigned rows,
                            const std::uint32_t* positions) {
         auto* flag = with_failure ? failure : nullptr;
         gqa::PreparedKvWrite write{{key_cache, value_cache, cache_slots, true, flag}};
-        ok(gqa::enqueue_prepared_gqa<MiniPreparedGqaShape>(backend, full, position, rows, inputs, weights, work,
+        ok(gqa::enqueue_prepared_gqa<MiniPreparedGqaShape>(backend, full, position, rows, inputs, weights,
+            rows > 1U ? taped : work,
             prepared, flag, positions, {}, nullptr, &write), "prepare");
         if (!write.written) {
             const strix::attn::cache_rows::Rows layout{kKvWidth, cache_slots};
@@ -189,6 +209,10 @@ Result run_arm(const Operands& o, bool full, unsigned first_position, std::span<
         append(result, sinks, std::size_t{rows} * kQueryHeads);
         append(result, key_history, (kConvTaps - 1U) * kKvWidth);
         append(result, value_history, (kConvTaps - 1U) * kKvWidth);
+        if (rows > 1U) {
+            append(result, key_tape, std::size_t{rows} * kKvWidth);
+            append(result, value_tape, std::size_t{rows} * kKvWidth);
+        }
         std::vector<std::uint16_t> cache(cache_slots * kKvWidth);
         for (const auto* image : {key_cache, value_cache}) {
             ok(hipMemcpy(cache.data(), image, cache.size() * sizeof(std::uint16_t), hipMemcpyDeviceToHost), "cache");
@@ -216,7 +240,8 @@ Result run_arm(const Operands& o, bool full, unsigned first_position, std::span<
                     static_cast<void*>(key_history), static_cast<void*>(value_history), static_cast<void*>(query),
                     static_cast<void*>(key), static_cast<void*>(value), static_cast<void*>(logits),
                     static_cast<void*>(sinks), static_cast<void*>(gate_logits), static_cast<void*>(failure),
-                    static_cast<void*>(key_cache), static_cast<void*>(value_cache), static_cast<void*>(device_position)})
+                    static_cast<void*>(key_cache), static_cast<void*>(value_cache), static_cast<void*>(device_position),
+                    static_cast<void*>(key_tape), static_cast<void*>(value_tape)})
         (void)hipFree(p);
     return result;
 }
@@ -239,7 +264,13 @@ bool compare(const char* variant, const Operands& o, bool full, unsigned first, 
     for (const auto c : chunks) one_row += c == 1U ? 1U : 0U;
     using Plan = gqa::PreparedGqaGluePlan<MiniPreparedGqaShape>;
     const std::size_t saved = Plan::launches_saved(!projected) + 1U;  // the separate KV store
-    const bool counted = off.prepare_nodes == on.prepare_nodes + one_row * saved;
+    // Launches are counted on one-row chunks. With STRIX_SERVE_PREPARED_GQA_PROLOGUE=1 every multi-row chunk of the
+    // glue arm must take the prologue (and none of the separate arm); with it off, none.
+    std::size_t multi_row = 0;
+    for (const auto c : chunks) multi_row += c > 1U ? 1U : 0U;
+    const std::size_t expected_runs = gqa::prepared_gqa_prologue_enabled() ? multi_row : 0U;
+    const bool counted = off.prepare_nodes == on.prepare_nodes + one_row * saved && off.prologue_runs == 0U &&
+                         on.prologue_runs == expected_runs;
     // Equal bits, NaN payloads included: where two activations meet (convolution taps and sums, value RMS tree and
     // product) both arms keep the source operand order (core::ordered_fp), so a NaN met by a NaN of another payload
     // returns the same payload in both. NaN-payload differences are still shown apart, and they fail.
@@ -257,10 +288,10 @@ bool compare(const char* variant, const Operands& o, bool full, unsigned first, 
     const bool reached = !nan || nans != 0U;
     const bool pass = off.bits.size() == on.bits.size() && differing == 0U && counted && reached;
     std::printf("glue-prepared %s %s %s pos=%u chunks=%zu nan=%d failure=%d outputs=%zu differing=%zu "
-                "nan_payload_only=%zu nan_outputs=%zu prepare_launches off=%zu on=%zu expected_saved=%zu\n",
+                "nan_payload_only=%zu nan_outputs=%zu prepare_launches off=%zu on=%zu expected_saved=%zu prologue=%u\n",
                 pass ? "PASS" : "FAIL", variant, full ? "full" : "local", first, chunks.size(), nan ? 1 : 0,
                 with_failure ? 1 : 0, off.bits.size(), differing, payload_only, nans, off.prepare_nodes,
-                on.prepare_nodes, one_row * saved);
+                on.prepare_nodes, one_row * saved, on.prologue_runs);
     return pass;
 }
 
@@ -278,7 +309,7 @@ int main(int argc, char** argv) {
         return Arm<detail_::MiniPreparedHipProjectedBackend>{{{{stream}, true}}, glue};
     };
     const std::vector<std::vector<unsigned>> shapes = {
-        {1U, 1U, 1U, 1U, 1U, 1U, 1U, 1U}, {1U, 1U, 2U, 1U, 1U, 3U, 1U}};
+        {1U, 1U, 1U, 1U, 1U, 1U, 1U, 1U}, {1U, 1U, 2U, 1U, 1U, 3U, 1U}, {5U, 1U, 8U, 2U}};
     for (const bool nan : {false, true}) {
         auto operands = make_operands(rng, nan);
         for (const bool full : {false, true}) {

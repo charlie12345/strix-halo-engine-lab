@@ -4184,6 +4184,11 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-ple-iq4-nl-tests)
     add_test(NAME strix-ple-iq4-nl-tests COMMAND strix-ple-iq4-nl-tests)
 
+    add_executable(strix-ple-gather-fixture-tests tests/ple_gather_fixture_tests.cpp)
+    target_link_libraries(strix-ple-gather-fixture-tests PRIVATE strix_core)
+    strix_target_warnings(strix-ple-gather-fixture-tests)
+    add_test(NAME strix-ple-gather-fixture-tests COMMAND strix-ple-gather-fixture-tests)
+
     add_executable(strix-ple-workspace-tests tests/ple_workspace_tests.cpp)
     target_link_libraries(strix-ple-workspace-tests PRIVATE strix_core)
     strix_target_warnings(strix-ple-workspace-tests)

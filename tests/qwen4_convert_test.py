@@ -803,8 +803,42 @@ def test_g5_recipe(tmp):
         raise AssertionError("recipe accepted an unsupported PLE format")
 
 
+def test_ple_gather_fixture_bytes(tmp):
+    """tests/ple_gather_fixture.hpp holds the bytes the converter stores for one Q8_0 and one Q5_1 PLE row and the BF16
+    RNE of their F32 dequant; the C++ host and CUDA gather tests decode them. Keep the three in step."""
+    import re
+    with open(os.path.join(ROOT, "tests", "ple_gather_fixture.hpp"), encoding="utf-8") as f:
+        src = f.read()
+
+    def hexconst(name):
+        m = re.search(r"%s =\s*((?:\"[0-9a-f]*\"\s*)+);" % name, src)
+        return bytes.fromhex("".join(re.findall(r'"([0-9a-f]*)"', m.group(1))))
+
+    def bf16const(name):
+        m = re.search(r"%s\{([^}]*)\}" % name, src)
+        return [int(v, 16) for v in re.findall(r"0x[0-9a-f]+", m.group(1))]
+
+    i = np.arange(64, dtype=np.int64)
+    x = (((i * 7919) % 1000).astype(np.float32) / np.float32(250) - np.float32(2)).astype(np.float32)
+    x[5], x[40], x[63] = np.float32(0), np.float32(3.75), np.float32(-0.001)
+    x = x.reshape(1, 64)
+
+    def bf16(v):
+        b = np.asarray(v, np.float32).view(np.uint32).astype(np.uint64)
+        return [int(w) for w in ((b + 0x7FFF + ((b >> 16) & 1)) >> 16).ravel()]
+
+    q8, q5 = base.quant_q8_0(x), gq_quant.quant_q5_1(x)
+    check(q8 == hexconst("kConverterQ8_0Hex"), "fixture Q8_0 bytes == converter quant_q8_0")
+    check(q5 == hexconst("kConverterQ5_1Hex"), "fixture Q5_1 bytes == converter quant_q5_1")
+    check(bf16(gq_quant.dequant_q8_0(q8, 1, 64)) == bf16const("kConverterQ8_0Bf16"), "fixture Q8_0 BF16 == converter dequant")
+    check(bf16(gq_quant.dequant_q5_1(q5, 1, 64)) == bf16const("kConverterQ5_1Bf16"), "fixture Q5_1 BF16 == converter dequant")
+    # the converter's PLE writer uses these quantizers for --ple-type q8_0 / q5_1
+    check(cv.PLE_TYPES["q8_0"] == cv.GGML_Q8_0 and cv.PLE_TYPES["q5_1"] == cv.GGML_Q5_1, "PLE table types")
+    check(cv.Writer.quantizers.get(cv.GGML_Q5_1) is not None, "Q5_1 writer quantizer present")
+
+
 def main():
-    for fn in (test_q8hc_recipe, test_g5_recipe, test_kquant_dequant, test_pack_ref_q8_0, test_expert_raise, test_q8_expert_layers, test_take_from, test_ref_tools, test_golden_compare, test_ref_quantizers, test_iq4_nl, test_layout, test_refusals, test_tokenizer_merge_rule):
+    for fn in (test_ple_gather_fixture_bytes, test_q8hc_recipe, test_g5_recipe, test_kquant_dequant, test_pack_ref_q8_0, test_expert_raise, test_q8_expert_layers, test_take_from, test_ref_tools, test_golden_compare, test_ref_quantizers, test_iq4_nl, test_layout, test_refusals, test_tokenizer_merge_rule):
         with tempfile.TemporaryDirectory() as tmp:
             fn(tmp)
         print("PASS", fn.__name__)

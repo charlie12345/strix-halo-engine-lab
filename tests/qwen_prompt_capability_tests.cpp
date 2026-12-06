@@ -10,6 +10,8 @@
 // 5. The served shared-expert cohort staging layout follows the contract (Flash Next = former literals, Qwen4 own).
 // 6. STRIX_QWEN_CAPABILITY_PROMPT_F16 / --profile turbo: per-family FP16 admission at the contract geometry, its tier rule
 //    and its numerical identity, end to end on the CLI, server and scorer routes.
+// 7. Cold first prompt dispatch: the capability route keeps eager code loading and the startup first-block admission
+//    by default on every tier, each OFF control keeps the arithmetic, and the admission runs once or falls back.
 #include "../apps/qwen_prompt_organization.hpp"
 #include "strix/decode_numerical_profile.hpp"
 #include "strix/known_window_geometry.hpp"
@@ -497,6 +499,98 @@ int main() try {
                     "receipt names the engaged families: " + what + " '" + cli.organization.prompt_capability_receipt + "'");
             }
         }
+    }
+
+    // 7. Cold first prompt dispatch on the capability route: eager code loading and the startup first-block admission
+    // are the incumbent defaults on every tier (no explicit switch needed), each OFF control declines only its own item
+    // and keeps the route arithmetic, and the CLI startup admission rule (qpf2k::startup_first_block_decline) takes the
+    // capability owner once, before the request, or names why the admission stays in the first block.
+    {
+        constexpr std::uint64_t gib = 1ULL << 30U;
+        PrefillMemory memory;
+        memory.total = memory.available = memory.gtt_limit = 120U * gib;
+        memory.gtt_used = 0;
+        memory.estimate = [](const Options&) {
+            PrefillRequirements r;
+            r.workspace = r.metadata = 1U << 20U;
+            return r;
+        };
+        const gguf::FileInfo info;
+        const auto file = prompt_manifest(q4);
+        const PrefillCapabilities caps{true, true, true};
+        for (const std::string_view tier : {"exact", "fast", "turbo"}) {
+            Options prompt;
+            prompt.tokens.resize(1024, 1U);
+            prompt.generate_tokens = 1;
+            prompt.context_tokens = 4096;
+            prompt.context_explicit = true;
+            prompt.prompt_capability = true;
+            prompt.product_profile_requested = qwen::profile::parse(tier);
+            prompt.product_profile = resolve_request_product_profile(prompt, prompt.tokens.size());
+            const auto resolve = [&](Environment env) {
+                return resolve_effective_config({prompt, std::move(env), false}, q4, info, file, "other-content", caps, memory);
+            };
+            const auto on = resolve({});
+            const auto what = std::string(tier);
+            expect(on.admitted && on.options.automatic_prefill && on.options.known_prefix_prefill_rows != 0U,
+                "cold start: capability prompt admitted: " + what + " " + on.reason);
+            const auto deferred = on.environment.find("HIP_ENABLE_DEFERRED_LOADING");
+            expect(on.options.eager_code_load && on.options.early_setup &&
+                deferred != on.environment.end() && deferred->second == "0",
+                "cold start: eager code loading and startup admission are the capability route defaults: " + what);
+            for (const char* name : {"STRIX_EAGER_CODE_LOAD", "STRIX_QPF2K_EARLY_SETUP"}) {
+                const auto off = resolve({{name, "0"}});
+                const bool code = std::string_view(name) == "STRIX_EAGER_CODE_LOAD";
+                expect(off.admitted && off.options.eager_code_load == !code && off.options.early_setup == code &&
+                    off.environment.contains("HIP_ENABLE_DEFERRED_LOADING") == !code,
+                    "cold start: " + std::string(name) + "=0 declines only its own item: " + what);
+                expect(off.options.capability_prompt_f16 == on.options.capability_prompt_f16 &&
+                    off.prefill_option_mask == on.prefill_option_mask &&
+                    numerical_profile_pair_identity(numerical_profile_pair(off.options)) ==
+                        numerical_profile_pair_identity(numerical_profile_pair(on.options)) &&
+                    off.arithmetic_fallback == on.arithmetic_fallback,
+                    "cold start: " + std::string(name) + "=0 keeps the route arithmetic: " + what);
+            }
+            // The CLI startup admission rule on this owner (tile = the resolved primary tile).
+            const std::uint64_t tile = on.options.known_prefix_prefill_rows;
+            qpf2k::StartupFirstBlockRequest cli{.early_setup = on.options.early_setup, .tiled_owner = true,
+                .request_timing = true, .prompt_rows = tile, .tile_rows = tile};
+            expect(qpf2k::startup_first_block_decline(cli).empty(), "cold start: CLI capability owner admitted at startup: " + what);
+            const auto declined = [&](auto change, std::string_view reason) {
+                auto r = cli;
+                change(r);
+                expect(qpf2k::startup_first_block_decline(r) == reason,
+                    "cold start: decline '" + std::string(reason) + "': " + what);
+            };
+            declined([](auto& r) { r.early_setup = false; }, "early-setup-off");
+            declined([](auto& r) { r.tiled_owner = false; }, "no-tiled-owner");
+            declined([](auto& r) { r.mtp = true; }, "mtp");
+            declined([](auto& r) { r.http_serve = true; }, "http-serve");
+            declined([](auto& r) { r.session_cache = true; }, "session-cache");
+            declined([](auto& r) { r.prefix_state = true; }, "prefix-state");
+            declined([](auto& r) { r.rtx_state = true; }, "rtx-state");
+            declined([&](auto& r) { r.prompt_rows = tile - 1U; }, "prompt-shorter-than-tile");
+            declined([](auto& r) { r.next_position = 1U; }, "session-not-at-start");
+            declined([](auto& r) { r.request_timing = false; }, "untimed-request");
+        }
+        // Prepared once per owner: a startup construction admits one full tile and leaves the live session untouched;
+        // request-time construction, a started session or the OFF control fall back to the in-block admission.
+        struct Session { std::uint64_t next_position = 0; bool copy = false; };
+        struct Owner {
+            int prepared = 0;
+            void prepare_prefill_geometry(const Session& s) { ++prepared; expect(s.copy, "cold start: admission runs on the copy"); }
+        };
+        Owner owner;
+        Session live;
+        const auto handoff = [](Session& s) { s.copy = true; };
+        expect(qpf2k::prepare_first_block_admission(true, qpf2k::PrefillConstruction::startup, owner, live, handoff) &&
+            owner.prepared == 1 && !live.copy && live.next_position == 0U, "cold start: startup admission once, live session intact");
+        expect(!qpf2k::prepare_first_block_admission(false, qpf2k::PrefillConstruction::startup, owner, live, handoff) &&
+            !qpf2k::prepare_first_block_admission(true, qpf2k::PrefillConstruction::on_demand, owner, live, handoff) &&
+            owner.prepared == 1, "cold start: OFF control and request-time construction fall back");
+        live.next_position = 8U;
+        expect(!qpf2k::prepare_first_block_admission(true, qpf2k::PrefillConstruction::startup, owner, live, handoff) &&
+            owner.prepared == 1, "cold start: a started session falls back");
     }
 
     if (failures) { std::cerr << failures << " failure(s)\n"; return 1; }

@@ -466,6 +466,11 @@ process wall time by itself. Native local CI found 32K last-row logits bitwise
 equal with early setup OFF; three-round interleaved medians were 20.09 s default
 and 20.48 s OFF, a measured request-time gain. Effective config reports
 `early_setup`; eligibility still determines whether the policy executes.
+The capability prompt route (`STRIX_QWEN_PROMPT_CAPABILITY`, every tier including
+TURBO's FP16 families) builds the same tiled owner, so it takes this setup and eager
+code-object loading by default; no extra switch exists. The CLI eligibility rule is
+`qpf2k::startup_first_block_decline` (include/strix/qpf2k_defaults.hpp), which names
+the first condition that keeps the admission in the first block.
 
 ### Eager code-object loading
 

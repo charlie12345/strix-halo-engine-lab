@@ -17,6 +17,7 @@
 #include "core/lowprec_hip/q6p32_register_b.hpp"
 #else
 #include "cuda/core/lowprec/row_weight.cuh"
+#include "cuda/core/lowprec/row_weight_mma.cuh"
 #endif
 
 #include <algorithm>
@@ -232,7 +233,7 @@ public:
                 device.caps.family == InstructionFamily::nv_blackwell)) && inputs % (plan.splits * 16U) == 0U;
             const auto status = tight
                 ? body::prepare_tight_row_weight(contract, plan, device.caps, cap->pdl, image->launch_,
-                                                 cuda_fp8_attention ? device.units : 0U)
+                                                 cuda_fp8_attention ? device.units : 0U, reuse)
                 : body::prepare_row_weight(contract, plan, cap->pdl, image->launch_, reuse);
             gpu::check(status, "bind tensor projection body");
             // Same-input INT8 rows (q/k/v, gate/up) may share one CTA-local launch. The tight body keeps the K
@@ -263,6 +264,41 @@ public:
 
     [[nodiscard]] TensorActivation activation(unsigned rows) const noexcept {
         return tensor_projection_activation(wide_activation_, rows, native_fp8_attention_, activation_policy_);
+    }
+
+    // TURBO W8A8 row band (W8A8 lever value kTensorW8A8BandValue): rows above kTensorW8A16MaxRows of a by-rows image
+    // whose wide activation is 8-bit run the shared row-band body; narrower rows keep their bound bodies.
+    bool bind_w8a8_band([[maybe_unused]] const Device& device) {
+#if defined(__HIPCC__)
+        return false;
+#else
+        if (wide_activation_ == TensorActivation::bf16 || activation_policy_ != TensorActivationPolicy::by_rows)
+            return false;
+        const auto operand = format_ == TensorWeight::int8_row ? int8_row_weight : e4m3_row_weight;
+        if (body::prepare_row_weight_band(operand, inputs_, device.units, launch_.pdl || wide_launch_.pdl,
+                                          band_launch_) != success)
+            band_launch_ = {};
+        return static_cast<bool>(band_launch_);
+#endif
+    }
+
+    [[nodiscard]] bool band_bound() const noexcept {
+#if defined(__HIPCC__)
+        return false;
+#else
+        return static_cast<bool>(band_launch_);
+#endif
+    }
+
+    // A workspace whose images all bind the row band plans its 8-bit codes for the full shared chunk
+    // (tensor_w8a8_workspace_rows), so a wide call is one chunk. The BF16 image and the split partials keep the rows
+    // include_workspace planned: the band reads neither, and the narrow bodies of a band image run at most
+    // kTensorW8A16MaxRows rows of a chunk (chunk_rows).
+    void include_band_workspace(WorkspaceShape& shape) const {
+        if (!band_bound()) return;
+        const auto rows = tensor_w8a8_workspace_rows(true, 0U);
+        shape.a8_codes = std::max(shape.a8_codes, std::size_t{rows} * inputs_);
+        shape.a8_scales = std::max<std::size_t>(shape.a8_scales, rows);
     }
 
     [[nodiscard]] bool fused_w8a16() const noexcept {
@@ -387,8 +423,13 @@ public:
     // particular, attention can bind a 64-row workspace and run long prompts.
     [[nodiscard]] unsigned chunk_rows(TensorActivation format, const Workspace& work, unsigned limit = 0U) const noexcept {
         auto rows = work.shape().chunk_rows(format, inputs_, limit);
-        if (format != TensorActivation::bf16 && native_fp8_attention_ && splits_ > 1U)
-            rows = static_cast<unsigned>(std::min<std::size_t>(rows, work.partials.span().size() / outputs_ / splits_));
+        if (format != TensorActivation::bf16 && native_fp8_attention_ && splits_ > 1U) {
+            // The split partials bound the native body's rows. A bound band runs every chunk above
+            // kTensorW8A16MaxRows rows (project_prepared) without partials, so they bound only the narrow chunks.
+            const auto native = static_cast<unsigned>(std::min<std::size_t>(
+                kTensorW8A8MaxRows, work.partials.span().size() / outputs_ / splits_));
+            if (!band_bound() || native < kTensorW8A16MaxRows) rows = std::min(rows, native);
+        }
         return rows;
     }
 
@@ -431,6 +472,9 @@ public:
         if (wide) {
             const auto narrowed = work.narrow();
             args.a = {.data = narrowed.codes, .scales = narrowed.scales};
+            if (auto band = args; band_launch_ && rows > kTensorW8A16MaxRows &&
+                body::bind_row_weight_band_args(band_launch_, band))
+                return body::enqueue_row_weight_band(band_launch_, band, stream, tail, softcap);
             if (native_fp8_attention_) {
                 auto launch = launch_;
                 launch.plan = row_weight_plan(rows, outputs_, inputs_, splits(rows));
@@ -880,6 +924,7 @@ private:
     body::RowWeightLaunch fused_launch_;
     body::RowWeightLaunch local_group_launch_;
     body::RowWeightA8Launch wide_launch_;
+    body::RowWeightBandLaunch band_launch_;
     Resolution<GemmQContract> resolution_;
 #endif
     OperandView packed_{};

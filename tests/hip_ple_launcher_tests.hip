@@ -542,8 +542,7 @@ void ple_bf16_rows_cases() {
                 std::memcpy(&y, &b[first_differ], 4U);
                 std::cout << "  rows " << rows << ": " << differ << " differ (" << unwritten << " cleared), first row "
                           << first_differ / outputs << " output " << first_differ % outputs << std::hex << " rows 0x" << x
-                          << " row 0x" << y << std::dec << '
-';
+                          << " row 0x" << y << std::dec << '\n';
             }
             same = same && differ == 0;
             compared += values;

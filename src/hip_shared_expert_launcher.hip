@@ -2159,7 +2159,9 @@ bool known_shared_prefill_enqueue(std::span<const ExecutionDispatchContext> rows
     const std::uint32_t dense_wide = config.dense_a8_projections || config.capability_prompt_f16 ? dense_env : 0U;
     // STRIX_QPF2K_DENSE=1: the rows of the >= 32-row stripes (launch_dense_f16 when dense_f16_prefill and not g64) in one
     // q8_rows::tiled launch per projection, same bits; the 16/8-row remainder keeps its launches.
-    const std::uint64_t tiled_rows = config.dense_f16_prefill && !config.prefill_q8_bf16 && !config.dense_g64_prefill && rows.size() / 32U * 32U >= q8_rows::tiled::min_rows()
+    const bool code_epoch = q8_rows::tiled::bf16_code_epoch(config.prefill_q8_bf16);
+    const std::uint64_t tiled_rows = config.dense_f16_prefill && (!config.prefill_q8_bf16 || code_epoch) &&
+        !config.dense_g64_prefill && rows.size() / 32U * 32U >= q8_rows::tiled::min_rows()
         ? rows.size() / 32U * 32U : 0U;
     static const bool shared_pre_env = strix::envcfg::flag("STRIX_QPF2K_SHARED_PRE", false, strix::EnvFlagMatch::exact);
     SharedDownTiledSite pre_site{};
@@ -2168,7 +2170,7 @@ bool known_shared_prefill_enqueue(std::span<const ExecutionDispatchContext> rows
     const auto pre_rows = static_cast<std::uint32_t>(tiled_rows);
     if ((shared_pre_override < 0 ? shared_pre_env : shared_pre_override != 0) &&
         !qpf2k::suppressed(qpf2k::Item::shared_pre) &&
-        !qpf2k::suppressed(qpf2k::Item::dense) && tiled_rows && q8_rows::tiled::site_enabled(32U) &&
+        !qpf2k::suppressed(qpf2k::Item::dense) && !code_epoch && tiled_rows && q8_rows::tiled::site_enabled(32U) &&
         tiled_rows >= q8_rows::tiled::min_rows(32U)) {
         pre_site.segments = q8_rows::segments({{reinterpret_cast<const void*>(views.weights.down_q8.address), s.hidden}});
         pre_site.width = s.intermediate; pre_site.outputs = s.hidden;
@@ -2266,8 +2268,8 @@ bool known_shared_prefill_enqueue(std::span<const ExecutionDispatchContext> rows
             site.width = s.intermediate; site.outputs = s.hidden;
             site.input0 = reinterpret_cast<const unsigned char*>(views.workspace.address); site.input_stride = s.workspace_stride_bytes;
             site.output0 = reinterpret_cast<unsigned char*>(views.output.address); site.output_stride = s.output_stride_bytes;
-            if (!q8_rows::tiled::supported(site, n)) return 0U;
-            q8_rows::tiled::launch(site, n, stream);
+            if (!q8_rows::tiled::supports_prefill_operand(site, n, code_epoch)) return 0U;
+            q8_rows::tiled::launch_prefill_operand(site, n, stream, code_epoch);
         } else {
             SharedGateUpTiledSite site{};
             site.segments = q8_rows::segments({{reinterpret_cast<const void*>(views.weights.gate_q8.address), s.intermediate},
@@ -2275,9 +2277,9 @@ bool known_shared_prefill_enqueue(std::span<const ExecutionDispatchContext> rows
             site.width = s.hidden; site.outputs = 2U * s.intermediate;
             site.input0 = reinterpret_cast<const unsigned char*>(views.input.address); site.input_stride = s.input_stride_bytes;
             site.output0 = reinterpret_cast<unsigned char*>(views.workspace.address); site.output_stride = s.workspace_stride_bytes;
-            if (!q8_rows::tiled::supported(site, n)) return 0U;
-            // Any-order convert as launch_dense_f16's (it reads only the MoE input, independent of the router's top-k).
-            q8_rows::tiled::launch(site, n, stream, strix_any_order_enabled());
+            if (!q8_rows::tiled::supports_prefill_operand(site, n, code_epoch)) return 0U;
+            // Any-order reads only the MoE input, independent of the router's top-k.
+            q8_rows::tiled::launch_prefill_operand(site, n, stream, code_epoch, strix_any_order_enabled());
         }
         check_hip(hipGetLastError(), "known shared prefill tiled projection launch");
         return tiled_rows;

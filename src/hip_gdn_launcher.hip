@@ -4933,7 +4933,9 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
     // STRIX_QPF2K_DENSE=1: every row the launches below would give to launch_dense_f16 (launches of >= 32 rows: all rows
     // when the count is a multiple of 32 and the widths reach 32) runs in one q8_rows::tiled launch per projection, same
     // bits; anything else keeps the launches below.
-    const bool tiled_rows = config.dense_f16_prefill && !config.prefill_q8_bf16 && !config.dense_g64_prefill && wide >= 32U && count % 32U == 0U &&
+    const bool code_epoch = q8_rows::tiled::bf16_code_epoch(config.prefill_q8_bf16);
+    const bool tiled_rows = config.dense_f16_prefill && (!config.prefill_q8_bf16 || code_epoch) &&
+        !config.dense_g64_prefill && wide >= 32U && count % 32U == 0U &&
         count >= q8_rows::tiled::min_rows();
     // Causal core. STRIX_GDN_PREFILL_ROWS=0 keeps the per-tile gates and the serial prepare/recurrence/norm
     // kernels; STRIX_GDN_PREFILL_CHECK=1 runs both on the same inputs and compares every written byte.
@@ -4960,6 +4962,8 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
             !uniform(0U, count, [](const auto& row) { return static_cast<const void*>(row.workspace.qkv); }, sq) ||
             !uniform(0U, count, [](const auto& row) { return static_cast<const void*>(row.workspace.z); }, sz) || sq != sz)
             return false;
+        if (code_epoch && (first.tensors.qkv.manifest->ggml_type != 8U || first.tensors.z.manifest->ggml_type != 8U))
+            return false;
         if (fast16) {
             // FAST route: the same values as BF16 rows only (its kernels are the only readers of qkv / z).
             GdnInputTiled16Site in16{};
@@ -4968,7 +4972,7 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
             in16.width = first.hidden; in16.outputs = first.conv_width + first.value_width;
             in16.input0 = reinterpret_cast<const unsigned char*>(tiles[0][0].input.address); in16.input_stride = si;
             in16.output_stride = in16.outputs; in16.z_offset = first.conv_width;
-            if (q8_rows::tiled::supported(in16, count)) {
+            if (q8_rows::tiled::supports_prefill_operand(in16, count, code_epoch)) {
                 using namespace gdn_fp16_chunk;
                 static const bool project_conv = strix::envcfg::flag("STRIX_QPF2K_GDN_PROJECTION_CONV", false);
                 hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
@@ -4989,7 +4993,8 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
                     site.kind = small_weight_kind(first.tensors.conv.manifest->ggml_type);
                     site.key_heads = first.key_heads;
                     site.epsilon = config.model.gdn_qk_l2_epsilon;
-                    q8_rows::tiled::launch_tile_epilogue(site, count, stream);
+                    if (code_epoch) q8_rows::tiled::launch_bf16_code_epoch(site, count, stream);
+                    else q8_rows::tiled::launch_tile_epilogue(site, count, stream);
                     check_hip(hipGetLastError(), "GDN prefill tiled projection convolution launch");
                     static std::once_flag projection_once;
                     std::call_once(projection_once, [&] {
@@ -5000,7 +5005,7 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
                     return true;
                 }
                 in16.output = gdn_fp16_chunk_input16(stream, count, in16.outputs);
-                q8_rows::tiled::launch(in16, count, stream);
+                q8_rows::tiled::launch_prefill_operand(in16, count, stream, code_epoch);
                 check_hip(hipGetLastError(), "GDN prefill tiled BF16 input projection launch");
                 x16 = in16.output;
                 return true;
@@ -5019,8 +5024,8 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
             in.output0[1] = reinterpret_cast<unsigned char*>(strided.compact.z);
         }
         in.output_stride = sq;
-        if (!q8_rows::tiled::supported(in, count)) return false;
-        q8_rows::tiled::launch(in, count, stream);
+        if (!q8_rows::tiled::supports_prefill_operand(in, count, code_epoch)) return false;
+        q8_rows::tiled::launch_prefill_operand(in, count, stream, code_epoch);
         check_hip(hipGetLastError(), "GDN prefill tiled input projection launch");
         return true;
     };
@@ -5031,7 +5036,7 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
             const int n = v ? std::atoi(v) : 2048;
             return n >= 0 ? static_cast<std::uint32_t>(n) : 2048U;
         }();
-        if (!tiled_rows || config.prefill_g64_out || !q8_rows::tiled::site_enabled(2U) || count < minimum ||
+        if (!tiled_rows || code_epoch || config.prefill_g64_out || !q8_rows::tiled::site_enabled(2U) || count < minimum ||
             first.head_dim != GdnHeadDims::value_head_dim || first.value_width != GdnHeadDims::value_width(first.value_heads))
             return false;  // CORE16 writers stage value_heads x value_head_dim per row (any head count) at qpf2k_core16_pitch
         hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
@@ -5073,13 +5078,14 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
         if (!uniform(0U, count, [](const auto& row) { return static_cast<const void*>(row.workspace.core); }, si) ||
             !uniform(0U, count, [](const auto& row) { return reinterpret_cast<const void*>(row.output.address); }, so))
             return false;
+        if (code_epoch && first.tensors.out.manifest->ggml_type != 8U) return false;
         GdnOutputTiledSite out{};
         out.segments = q8_rows::segments({{reinterpret_cast<const void*>(first.tensors.out.runtime->address), first.hidden}});
         out.width = first.value_width; out.outputs = first.hidden;
         out.input0 = reinterpret_cast<const unsigned char*>(tiles[0][0].workspace.core); out.input_stride = si;
         out.output0 = reinterpret_cast<unsigned char*>(tiles[0][0].output.address); out.output_stride = so;
-        if (!q8_rows::tiled::supported(out, count)) return false;
-        q8_rows::tiled::launch(out, count, stream);
+        if (!q8_rows::tiled::supports_prefill_operand(out, count, code_epoch)) return false;
+        q8_rows::tiled::launch_prefill_operand(out, count, stream, code_epoch);
         check_hip(hipGetLastError(), "GDN prefill tiled output projection launch");
         return true;
     };

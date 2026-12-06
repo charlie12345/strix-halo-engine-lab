@@ -491,6 +491,69 @@ void ple_tail_rows_cases() {
     check(hipStreamDestroy(stream), "destroy PLE tail stream");
 }
 
+// PLE key/value projection rows with BF16 weights at the Qwen4 shapes (2048 -> 8192 key, 2048 -> 2048
+// value): the launcher's rows shapes (64-row wide groups in tiles of four, then groups of up to eight
+// rows) must reproduce the per-row core::gemv_tree launch bit for bit for every row.
+void ple_bf16_rows_cases() {
+    constexpr std::uint32_t width = 2048, in_stride = width + 64U, max_rows = 141;
+    std::uint64_t seed = 0x2545f4914f6cdd1dULL;
+    const auto uniform = [&] {
+        seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<float>(static_cast<std::uint32_t>(seed >> 40U)) / 16777216.0F * 2.0F - 1.0F;
+    };
+    const auto bf16 = [&](std::size_t count, float scale) {
+        std::vector<std::uint16_t> v(count);
+        for (auto& e : v) e = float_to_bf16(uniform() * scale);
+        return v;
+    };
+    hipStream_t stream = nullptr;
+    check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "create PLE BF16 rows stream");
+    TailBuffer<std::uint16_t> input(std::size_t{max_rows} * in_stride);
+    input.put(bf16(input.n, 3.0F));
+    for (const std::uint32_t outputs : {8192U, 2048U}) {
+        TailBuffer<std::uint16_t> weights(std::size_t{outputs} * width);
+        weights.put(bf16(weights.n, 0.05F));
+        TailBuffer<float> rows_out(std::size_t{max_rows} * outputs), row_out(rows_out.n);
+        bool same = true;
+        std::size_t compared = 0;
+        for (const std::uint32_t rows : {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 64U, 141U}) {
+            // Clears on the launch stream: hipMemset runs on the null stream, which does not order
+            // against a non-blocking stream, so a clear could land after the projection's stores.
+            check(hipMemsetAsync(rows_out.p, 0xff, rows_out.n * sizeof(float), stream), "clear PLE BF16 rows output");
+            check(hipMemsetAsync(row_out.p, 0, row_out.n * sizeof(float), stream), "clear PLE BF16 row output");
+            strix::testing::enqueue_ple_bf16_projection_rows(true, input.p, in_stride, weights.p, width, outputs, rows, rows_out.p, stream);
+            strix::testing::enqueue_ple_bf16_projection_rows(false, input.p, in_stride, weights.p, width, outputs, rows, row_out.p, stream);
+            check(hipStreamSynchronize(stream), "PLE BF16 rows synchronize");
+            const auto a = rows_out.read(), b = row_out.read();
+            const auto values = std::size_t{rows} * outputs;
+            std::size_t differ = 0, unwritten = 0, first_differ = values;
+            for (std::size_t i = 0; i < values; ++i) {
+                std::uint32_t x = 0, y = 0;
+                std::memcpy(&x, &a[i], 4U);
+                std::memcpy(&y, &b[i], 4U);
+                if (x == y) continue;
+                if (first_differ == values) first_differ = i;
+                ++differ;
+                unwritten += x == 0xffffffffU || y == 0U;
+            }
+            if (differ) {
+                std::uint32_t x = 0, y = 0;
+                std::memcpy(&x, &a[first_differ], 4U);
+                std::memcpy(&y, &b[first_differ], 4U);
+                std::cout << "  rows " << rows << ": " << differ << " differ (" << unwritten << " cleared), first row "
+                          << first_differ / outputs << " output " << first_differ % outputs << std::hex << " rows 0x" << x
+                          << " row 0x" << y << std::dec << '\n';
+            }
+            same = same && differ == 0;
+            compared += values;
+        }
+        std::cout << "PLE BF16 rows " << width << " -> " << outputs << ": " << compared << " values "
+                  << (same ? "identical" : "DIFFER") << '\n';
+        expect(same, "PLE BF16 rows projection is bit-exact against the per-row gemv_tree launches");
+    }
+    check(hipStreamDestroy(stream), "destroy PLE BF16 rows stream");
+}
+
 #include "ple_tile_device.inc"
 }  // namespace
 
@@ -506,6 +569,11 @@ int main(int argc, char** argv) try {
         ple_tile_case(rows, 2560U, 10240U, 2560U, 8U, 1, true, false, true);
         return 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--ple-bf16-rows") {
+        ple_bf16_rows_cases();
+        return failures == 0 ? 0 : 1;
+    }
+    ple_bf16_rows_cases();
     ple_tail_rows_cases();
     const auto model =
         strix::ModelContract::qwen38_flash_next();

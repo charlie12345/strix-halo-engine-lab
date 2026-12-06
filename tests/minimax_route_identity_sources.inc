@@ -11,7 +11,7 @@
 // src/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
-{"CMakeLists.txt", 0x0f07f2cf6932bfc9ULL},
+{"CMakeLists.txt", 0xb5707542ef510e1cULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0x7cf94b000cebd6dfULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -315,12 +315,12 @@
 {"src/moe_core/hip_microscaled_wmma.hpp", 0x00ddcf04c921a8acULL},
 {"src/moe_core/hip_moe_da16_down_body.inc", 0x40da10934c91c2a6ULL},
 {"src/moe_core/hip_moe_da16_lds_epilogue.inc", 0xfbec15443bfb8050ULL},
-{"src/moe_core/hip_moe_exact_grouped.inc", 0x5d995420eff7790bULL},
+{"src/moe_core/hip_moe_exact_grouped.inc", 0x663140f1e766c05aULL},
 {"src/moe_core/hip_moe_exact_rows.inc", 0x9bb03bc56aa87876ULL},
 {"src/moe_core/hip_moe_f16x_down_body.inc", 0x8cf56634c29f67a0ULL},
 {"src/moe_core/hip_moe_f16x_kquant_down.inc", 0x07e56e002dd9cb61ULL},
 {"src/moe_core/hip_moe_f16x_project_body.inc", 0x951b0adb07838a90ULL},
-{"src/moe_core/hip_moe_gsq_f16_prefill.inc", 0x8c2607af8f600300ULL},
+{"src/moe_core/hip_moe_gsq_f16_prefill.inc", 0xb8f6d2d331e8e3b9ULL},
 {"src/moe_core/hip_moe_gsq_weights.inc", 0xd960fad228155111ULL},
 {"src/moe_core/hip_moe_gsq_wmma_prefill.inc", 0x505d8bf584761a02ULL},
 {"src/moe_core/hip_moe_prefill_core2.inc", 0x405ce03aa2cf07a3ULL},
@@ -328,7 +328,7 @@
 {"src/moe_core/hip_moe_prefill_g3.inc", 0xd907dfa8b0d46c6bULL},
 {"src/moe_core/hip_moe_prefill_p1.inc", 0xc051b9752e9f17e2ULL},
 {"src/moe_core/hip_moe_prefill_p1da16.inc", 0x091be5b8b77cbcb5ULL},
-{"src/moe_core/hip_moe_wave_rows.inc", 0xb9178dd2ad6df2e4ULL},
+{"src/moe_core/hip_moe_wave_rows.inc", 0x0abea82821ebbf80ULL},
 {"src/moe_core/int4_layer_policy.hpp", 0x907bf99b08c9a6d6ULL},
 {"src/moe_core/kquant_block_reads.hpp", 0xdc932a462990fae4ULL},
 {"src/moe_core/latent_experts_reference.hpp", 0x737fbf851cb58f91ULL},

@@ -609,13 +609,21 @@ __device__ __attribute__((always_inline)) inline void bf16_streamed_rows_sweep(c
     }
 }
 
-template <unsigned MaxChunks, Epilogue Ep, bool Streamed = false>
-__global__ __launch_bounds__(core::rows::kResidentWaves * 32U) __attribute__((amdgpu_waves_per_eu(8)))
-void bf16_resident_rows_kernel(TightGroup group, const float* input, unsigned rows) {
+struct ContiguousDenseRows {
+    __device__ unsigned operator()(unsigned row) const { return row; }
+};
+
+struct IndexedDenseRows {
+    const std::uint32_t* indices;
+    __device__ unsigned operator()(unsigned row) const { return indices[row]; }
+};
+
+template <unsigned MaxChunks, Epilogue Ep, bool Streamed, class RowLayout>
+__device__ __forceinline__ void bf16_resident_rows_body(const TightGroup& group, const float* input, unsigned rows,
+    RowLayout layout, float4 (*staged)[core::rows::kResidentStageFloat4]) {
     static_assert(Ep == Epilogue::store_tight_rows || Ep == Epilogue::store_tight_rows_bf16);
     constexpr unsigned Waves = core::rows::kResidentWaves, T = core::rows::kResidentOutputsPerWave, R = core::rows::kResidentStageRows;
     using Chunk = weight_decode::Chunk<weight_decode::Format::bf16>;
-    __shared__ float4 staged[2][core::rows::kResidentStageFloat4];
     unsigned p;
     std::uint32_t local;
     decode::locate(group.blocks.first, group.blocks.count, blockIdx.x, p, local);
@@ -626,6 +634,7 @@ void bf16_resident_rows_kernel(TightGroup group, const float* input, unsigned ro
     const unsigned passes = (rows + R - 1U) / R;
     const bool valid = first < outputs;
     if constexpr (Streamed) {
+        static_assert(std::is_same_v<RowLayout, ContiguousDenseRows>);
         bf16_streamed_rows_sweep<Ep>(w, out, input, rows, first, staged);
         return;
     }
@@ -650,7 +659,7 @@ void bf16_resident_rows_kernel(TightGroup group, const float* input, unsigned ro
         const unsigned fc = (STEP) * 32U + slot.chunk, fr = (PASS) * R + slot.row;                                    \
         fetched = fc < chunks;                                                                                        \
         if (fetched) {                                                                                                \
-            const auto* source = reinterpret_cast<const float4*>(input + std::size_t(fr < rows ? fr : 0U) * inputs +  \
+            const auto* source = reinterpret_cast<const float4*>(input + std::size_t(layout(fr < rows ? fr : 0U)) * inputs + \
                                                                  std::size_t(fc) * 16U);                              \
             p0 = source[0];                                                                                           \
             p1 = source[1];                                                                                           \
@@ -726,7 +735,7 @@ void bf16_resident_rows_kernel(TightGroup group, const float* input, unsigned ro
                     const float sum = wave_sum32(acc[t][r]);
                     const unsigned row = pass * R + r, o = first + t;
                     if (lane == 0 && o < outputs && row < rows)
-                        out[std::size_t(row) * outputs + o] =
+                        out[std::size_t(layout(row)) * outputs + o] =
                             Ep == Epilogue::store_tight_rows_bf16 ? attn::group_indexer::bf16_round(sum) : sum;
                 }
             }
@@ -734,6 +743,20 @@ void bf16_resident_rows_kernel(TightGroup group, const float* input, unsigned ro
     }
 #undef STRIX_RESIDENT_FETCH
 #undef STRIX_RESIDENT_COMMIT
+}
+
+template <unsigned MaxChunks, Epilogue Ep, bool Streamed = false>
+__global__ __launch_bounds__(core::rows::kResidentWaves * 32U) __attribute__((amdgpu_waves_per_eu(8)))
+void bf16_resident_rows_kernel(TightGroup group, const float* input, unsigned rows) {
+    __shared__ float4 staged[2][core::rows::kResidentStageFloat4];
+    bf16_resident_rows_body<MaxChunks, Ep, Streamed>(group, input, rows, ContiguousDenseRows{}, staged);
+}
+
+template <unsigned MaxChunks, Epilogue Ep>
+__global__ __launch_bounds__(core::rows::kResidentWaves * 32U) __attribute__((amdgpu_waves_per_eu(8)))
+void bf16_indexed_resident_rows_kernel(TightGroup group, const float* input, unsigned rows, IndexedDenseRows layout) {
+    __shared__ float4 staged[2][core::rows::kResidentStageFloat4];
+    bf16_resident_rows_body<MaxChunks, Ep, false>(group, input, rows, layout, staged);
 }
 
 // Slot rows (MoE experts selected on the device): launch (slot, projection) pairs, one decode row per slot, each with
@@ -985,9 +1008,10 @@ constexpr core::rows::WideShape bf16_wide_shape(const View* weights, unsigned co
     return s;
 }
 
-template <bool RoundBf16>
+template <bool RoundBf16, class RowLayout = ContiguousDenseRows>
 inline hipError_t launch_bf16_resident_rows(const View* w, float* const* output, unsigned count, const float* input,
-                                            unsigned rows, hipStream_t stream, bool streamed = false) {
+                                            unsigned rows, hipStream_t stream, bool streamed = false,
+                                            RowLayout layout = {}) {
     constexpr auto epilogue = RoundBf16 ? Epilogue::store_tight_rows_bf16 : Epilogue::store_tight_rows;
     TightGroup group{};
     unsigned outputs[kTightGroupMax]{};
@@ -1001,13 +1025,43 @@ inline hipError_t launch_bf16_resident_rows(const View* w, float* const* output,
     const dim3 grid(group.blocks.first[count]), block(core::rows::kResidentWaves * 32U);
     constexpr unsigned narrow = core::rows::kResidentMaxChunksPerLane - 1U, wide = core::rows::kResidentMaxChunksPerLane;
     const bool fits_narrow = core::rows::resident_chunks_per_lane(w[0].inputs) <= narrow;
-    if (streamed) {  // the streamed form holds one step per ring slot: one instantiation covers every admitted K
-        bf16_resident_rows_kernel<wide, epilogue, true><<<grid, block, 0, stream>>>(group, input, rows);
-    } else {
-        if (fits_narrow) bf16_resident_rows_kernel<narrow, epilogue><<<grid, block, 0, stream>>>(group, input, rows);
-        else bf16_resident_rows_kernel<wide, epilogue><<<grid, block, 0, stream>>>(group, input, rows);
+    const auto launch = [&]<unsigned Chunks> {
+        if constexpr (std::is_same_v<RowLayout, ContiguousDenseRows>)
+            bf16_resident_rows_kernel<Chunks, epilogue><<<grid, block, 0, stream>>>(group, input, rows);
+        else
+            bf16_indexed_resident_rows_kernel<Chunks, epilogue><<<grid, block, 0, stream>>>(group, input, rows, layout);
+    };
+    if constexpr (std::is_same_v<RowLayout, ContiguousDenseRows>) {
+        if (streamed) {  // one ring instantiation covers every admitted K
+            bf16_resident_rows_kernel<wide, epilogue, true><<<grid, block, 0, stream>>>(group, input, rows);
+            return hipGetLastError();
+        }
     }
+    if (fits_narrow) launch.template operator()<narrow>();
+    else launch.template operator()<wide>();
     return hipGetLastError();
+}
+
+// Device indices are a unique subset of the caller's activation rows, in the
+// same layout on input and output. One call owns one stage image and sweeps it
+// once across that image's rows. Admission is the tight BF16 arithmetic only.
+template <bool RoundBf16>
+inline hipError_t enqueue_bf16_indexed_resident_rows(const View* weights, float* const* outputs, unsigned count,
+                                                    const float* input, unsigned rows, const std::uint32_t* indices,
+                                                    hipStream_t stream) {
+    if (!weights || !outputs || !input || reinterpret_cast<std::uintptr_t>(input) % alignof(float4) != 0U || !indices ||
+        count == 0U || count > kTightGroupMax || rows == 0U || rows > exec::kCohortTableMaxRows)
+        return hipErrorInvalidValue;
+    const unsigned width = weights[0].inputs;
+    if (width == 0U || width % 16U != 0U || core::rows::resident_chunks_per_lane(width) > core::rows::kResidentMaxChunksPerLane)
+        return hipErrorInvalidValue;
+    for (unsigned p = 0; p < count; ++p) {
+        const auto& weight = weights[p];
+        if (!weight.data || !outputs[p] || weight.inputs != width || weight.row_bytes < std::size_t{width} * sizeof(std::uint16_t) ||
+            reinterpret_cast<std::uintptr_t>(weight.data) % 16U != 0U || weight.row_bytes % 16U != 0U)
+            return hipErrorInvalidValue;
+    }
+    return launch_bf16_resident_rows<RoundBf16>(weights, outputs, count, input, rows, stream, false, IndexedDenseRows{indices});
 }
 
 // A verify pass uses the incumbent tight BF16 reduction across row buckets.

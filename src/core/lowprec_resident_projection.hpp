@@ -818,11 +818,16 @@ private:
         return Binding::launch(bound, x, rows, outputs, pitches, epilogue, softcap, work.partials.data(), stream);
     }
 
+public:
+    // nullopt: no register-B binding (or a height above it); the caller runs the image's tile bodies.
     [[nodiscard]] std::optional<gpu::Status> project_register_b(const float* input, unsigned rows, float* output,
         unsigned output_pitch, TensorEpilogue epilogue, Workspace& work, gpu::Stream stream, float softcap) const {
         using hip_backend::w6_register_b::Binding;
         // Every height, in chunks of at most kMaxRows (launch_rows): a row's bits never depend on its call's height.
         if (!register_b_) return std::nullopt;
+        // Same contract as project_prepared: a softcap epilogue needs a finite positive cap.
+        if (epilogue == TensorEpilogue::bf16_softcap && (!(softcap > 0.0F) || !std::isfinite(softcap)))
+            return core::row_transforms::invalid;
         const Binding* const one[] = {register_b_.get()};
         for (unsigned first = 0U; first < rows;) {
             const unsigned live = Binding::launch_rows(one, rows - first, work.partials.span().size());
@@ -836,6 +841,7 @@ private:
         return success;
     }
 
+private:
     void stage_group8(const weight::Slice& source, gpu::Stream stream) {
         const auto pitch = core::onfly::q8_row_bytes(inputs_);
         constexpr unsigned chunk = 256U;
@@ -954,6 +960,15 @@ template <std::size_t Max, class Find, class Exact>
             for (std::size_t j = begin; j < i; ++j) {
                 const auto& projection = projections[j];
                 auto* y = projection.output + std::size_t{first} * projection.outputs;
+#if defined(__HIPCC__)
+                // A member the group launch declined (a lone image, a mixed group) keeps its bound register-B kernel,
+                // exactly as Image::project does; only images without one reach the tile bodies below.
+                if (const auto register_b = images[j]->project_register_b(x, live, y, projection.outputs, epilogue,
+                        work, stream, 0.0F)) {
+                    if (*register_b != success) return *register_b;
+                    continue;
+                }
+#endif
                 if (images[j]->fuse_activation(x, y, projection.outputs, live) &&
                     images[j]->activation(rows) == TensorActivation::bf16) {
                     const auto status = images[j]->project_fused(x, live, y, projection.outputs,

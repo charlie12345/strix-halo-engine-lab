@@ -255,7 +255,15 @@ STRIX_GROUPED_ROWS_HD constexpr SmallRows small_rows(unsigned max_tile_rows) {
 }
 
 // Grouped N128 keeps its schedule and packed bank when changing arithmetic.
-enum class Arithmetic : std::uint8_t { bf16, pretile_fp16 };
+enum class Arithmetic : std::uint8_t { bf16, pretile_fp16, pretile_fp16_post_down };
+
+STRIX_GROUPED_ROWS_HD constexpr bool is_fp16(Arithmetic mode) {
+    return mode != Arithmetic::bf16;
+}
+
+STRIX_GROUPED_ROWS_HD constexpr bool folds_router_weight(Arithmetic mode) {
+    return mode == Arithmetic::pretile_fp16;
+}
 
 STRIX_GROUPED_ROWS_HD constexpr unsigned pretile_fp16_k16(unsigned step) {
     return 2U * (step % 2U) + step / 2U;

@@ -448,6 +448,10 @@ void CohortBackend::prefill_group(std::span<const CohortPrompt> members) {
     for (const auto& m : members) prefill(m.lane, m.tokens, m.first);
 }
 
+void CohortBackend::prefill_packed_prompts(std::span<const CohortPrompt>) {
+    throw std::logic_error("cohort backend: no packed prompt pass");
+}
+
 void CohortBackend::verify_with_prompts(std::span<const CohortPrompt> prompts, std::span<const CohortGroup> groups,
                                         std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top) {
     if (phase_program().enabled) {
@@ -502,6 +506,7 @@ struct CohortDecoder::Lane {
     std::uint32_t empty_lookups = 0;
     std::shared_ptr<TokenSampler> sampler;  // a sampled request's sampler (shared with the backend: bind_sampler)
     bool sampled_drafts = false;  // a sampled lane that takes device drafts (CohortConfig::sampled_drafts)
+    spec::DraftAcceptance adaptive_acceptance;
     spec::ResidentEscape resident_escape;  // FAST/TURBO resident vs chain route (STRIX_SERVE_RESIDENT_ESCAPE)
     bool pass_selects = false;    // the backend runs the lane's selection inside its forwards (bind_selection)
     // Lone-lane speculation (CohortConfig::lane_speculation): the lane's speculator, made at its first speculator step
@@ -1132,6 +1137,8 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
         envcfg::flag("STRIX_SERVE_RESIDENT_DRAFT_OVER_LOOKUP", true, EnvFlagMatch::exact);
     config_.device_greedy_prefix = envcfg::flag("STRIX_SERVE_DEVICE_GREEDY_PREFIX",
         config_.device_greedy_prefix || backend_.prefers_device_greedy_prefix());
+    config_.pack_prompt_chunks = envcfg::flag("STRIX_SERVE_PACK_PROMPT_CHUNKS", config_.pack_prompt_chunks,
+                                             EnvFlagMatch::exact);
     const bool live_weights = backend_.live_decode_weight_routes();
     const bool stable_prompt_kv = backend_.supports_decode_independent_prompt_kv();
     if (!config_.lane_home && envcfg::flag("STRIX_SERVE_KV_PREEMPTION", true, EnvFlagMatch::exact)) {
@@ -3207,10 +3214,59 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     std::uint64_t head_eligible_rows = 0U;
     const char* prefill_reason = decode_due ? "decode-due" : "no-prompt";
     auto& group = round.group;
+    auto& members = round.members;
     group.clear();
+    members.clear();
     bool burst_tail = false;
     bool burst_pass = false;  // this step's group is a one-pass burst (CohortConfig::burst_one_pass)
-    if (!plan.prompt.empty() && grouping) {
+    bool packed_chunks = false;
+    if (config_.pack_prompt_chunks && !lane_decoding && !plan.prompt.empty() && !windows_waiting &&
+        config_.lane_home == nullptr && !backend_.live_decode_weight_routes() && !startup_trial) {
+        const auto physical = capacity.single_pass();
+        const auto policy = config_.prompt_group.widened_for_burst(physical);
+        auto room = std::min<std::uint64_t>({physical.rows, policy.max_rows, prompt_room});
+        const auto slots = std::min(physical.members, std::uint64_t{policy.max_members});
+        const auto offer = [&](std::uint32_t slot) {
+            Lane& l = *lanes_[slot];
+            if (!l.whole || l.sampler || l.request.selection || l.pass_selects || l.prompt_start != 0U ||
+                l.needs_prefix_checkpoint()) return false;
+            // Pick the same next piece as standalone prefill; room decides admission, never its boundary.
+            const bool fixed = phase_programs && mixed_prompt_eligible(l);
+            if (!fixed && (l.riding || l.prompt_read < l.region_end)) return false;
+            const auto rows = fixed ? phase_piece(l)
+                : prompt_slice_rows(full_slice, full_slice, l.prompt_left(), backend_.prompt_tail_rows());
+            if (rows == 0U || rows > room || rows > physical.member_rows ||
+                (policy.explicit_short_rows && rows >= policy.short_rows) ||
+                (!fixed && backend_.prompt_call_chunk(rows) != rows)) return false;
+            members.push_back({slot, std::span(l.request.prompt).subspan(static_cast<std::size_t>(l.prompt_read),
+                                                                       static_cast<std::size_t>(rows)),
+                               l.prompt_read == 0U, l.result.weight_extent, rows == l.prompt_left(),
+                               l.request.prompt.size()});
+            room -= rows;
+            return true;
+        };
+        const auto head = plan.prompt.front().lane;
+        if (slots >= 2U && offer(head)) {
+            auto& others = round.others;
+            others.clear();
+            for (const auto& entry : step_lanes)
+                if (entry.prompt && entry.lane != head && in_burst(*lanes_[entry.lane])) others.push_back(entry.lane);
+            std::ranges::sort(others, {}, [&](std::uint32_t slot) { return lanes_[slot]->order; });
+            for (const auto slot : others)
+                if (members.size() >= slots || !offer(slot)) break;
+            if (members.size() > 1U) {
+                const auto count = backend_.packable_prompt_prefix(members);
+                if (count > members.size()) throw std::logic_error("cohort decoder: invalid packed prompt prefix");
+                if (count >= 2U) {
+                    members.resize(count);
+                    for (const auto& member : members) group.push_back(member.lane);
+                    packed_chunks = true;
+                }
+            }
+        }
+        if (!packed_chunks) members.clear();
+    }
+    if (!packed_chunks && !plan.prompt.empty() && grouping) {
         const std::uint32_t head = plan.prompt.front().lane;
         Lane& h = *lanes_[head];
         const auto whole_piece = [&](Lane& lane) {
@@ -3338,17 +3394,17 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         fail_lanes(failed, std::string("prefill: ") + ex.what(), retryable_failure(ex));
     };
     if (group.size() > 1) {
-        prefill_reason = rolling_cold ? "rolling-cold" : rolling_wide ? "backlog-arena" : burst_pass ? "burst-one-pass"
-                                                                                                    : "group-slice";
-        auto& members = round.members;
-        members.clear();
-        for (const auto i : group) {
-            const Lane& m = *lanes_[static_cast<std::size_t>(i)];
-            members.push_back({static_cast<std::uint32_t>(i),
-                               std::span<const std::uint32_t>(m.request.prompt.data(), m.prompt_left()), true,
-                               m.result.weight_extent});
-            prompt_rows += m.prompt_left();
+        prefill_reason = packed_chunks ? "packed-chunks" : rolling_cold ? "rolling-cold" : rolling_wide ? "backlog-arena"
+                                              : burst_pass ? "burst-one-pass" : "group-slice";
+        if (!packed_chunks) {
+            for (const auto i : group) {
+                const Lane& m = *lanes_[static_cast<std::size_t>(i)];
+                members.push_back({static_cast<std::uint32_t>(i),
+                                   std::span<const std::uint32_t>(m.request.prompt.data(), m.prompt_left()), true,
+                                   m.result.weight_extent});
+            }
         }
+        for (const auto& member : members) prompt_rows += member.tokens.size();
         // The lever's activity receipt: one line per cold burst (one per idle -> busy transition).
         if (burst_pass)
             std::fprintf(stderr, "strix-burst-one-pass/v1 dispatch members=%zu rows=%llu waiting=%zu\n", group.size(),
@@ -3360,7 +3416,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         prompt_rows = 0;
         const double t0 = now_ms();
         try {
-            backend_.prefill_group(members);
+            if (packed_chunks) backend_.prefill_packed_prompts(members);
+            else backend_.prefill_group(members);
         } catch (const std::exception& ex) {
             if (dynamic_cast<const std::logic_error*>(&ex) != nullptr) {
                 cleanup_keeping_contract_error([&] { fail_prompt(std::span<const std::uint64_t>(group), ex); });
@@ -3387,21 +3444,22 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         ++prefill_passes_;
         ++prompt_groups_;
         grouped_prompts_ += group.size();
-        for (const auto i : group) {
-            Lane& m = *lanes_[static_cast<std::size_t>(i)];
-            const std::uint64_t rows = m.prompt_left();
+        for (const auto& member : members) {
+            Lane& m = *lanes_[member.lane];
+            const std::uint64_t rows = member.tokens.size();
             if (kv_replay_ != KvReplay::none) m.prompt_replay.push_back({static_cast<std::size_t>(rows),
-                {m.request.prompt.size(), m.result.weight_extent, true}});
+                {m.request.prompt.size(), m.result.weight_extent, member.final}});
             prompt_rows += rows;
             prefill_rows_ += rows;
             timeline("prefill", m, rows, t0, prompt_ms);
             m.prompt_read += rows;
             m.position += rows;
             if (m.request.prefilled) m.request.prefilled(m.prompt_read);
-            home_boundary(static_cast<std::size_t>(i));
-            share_boundary(static_cast<std::size_t>(i));  // a group pass reads past any shared boundary
+            home_boundary(member.lane);
+            share_boundary(member.lane);
         }
-        for (const auto i : group) emit_first(static_cast<std::uint32_t>(i));
+        for (const auto& member : members)
+            if (member.final) emit_first(member.lane);
     }
     if (group.size() <= 1U && !plan.prompt.empty()) {
         Lane& l = *lanes_[plan.prompt.front().lane];
@@ -3614,6 +3672,9 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         const auto& lane = *lanes_[id];
         return !lane.sampler && !lane.request.selection;
     };
+    const auto wide_drafter = [&](const Lane& lane) {
+        return !lane_speculation.adaptive_draft.enabled() || lane.sampler || backend_.wide_draft_eligible(lane.position);
+    };
     const auto planned_wide_bucket = round.wide_verify.lane_bucket(static_cast<unsigned>(plan.decode_lanes.size()));
     const bool wide_score_storage = planned_wide_bucket != 0U && backend_.supports_final_logits() &&
         backend_.max_batch_verify_rows() >= planned_wide_bucket;
@@ -3623,7 +3684,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     const bool planned_wide = planned_wide_bucket != 0U && (prompt_rows == 0U || !co_forward) && !any_ride &&
         std::ranges::all_of(plan.decode_lanes, [&](std::uint32_t slot) {
             const auto& lane = *lanes_[slot];
-            return !lane.request.selection && (!lane.sampler || wide_score_storage);
+            return !lane.request.selection && (!lane.sampler || wide_score_storage) && wide_drafter(lane);
         });
     const bool pure_decode = prompt_rows == 0U && !any_ride && live_lanes == plan.decode_lanes.size() && live_lanes != 0U;
     const auto* schedule = [&]() -> const QualifiedCohortSchedule* {
@@ -3843,7 +3904,9 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             const std::uint64_t room_pos = backend_.max_positions() - l.position;
             const std::uint64_t window = std::max<std::uint32_t>(backend_.max_window(id), 1U);
             const auto available = use_native ? native_rows : std::min(lane_spec_rows_, spec_rows);
-            const auto room = static_cast<std::uint32_t>(std::min({left, room_pos, window, std::uint64_t{available}}));
+            auto room = static_cast<std::uint32_t>(std::min({left, room_pos, window, std::uint64_t{available}}));
+            if (!use_native && !l.request.selection)
+                room = lane_speculation.adaptive_draft.verify_rows(room, live_lanes, l.adaptive_acceptance);
             exec::ResidentDraftVerifyOutput native{};
             if (!use_native && try_resident && room > 1U) {
                 try {
@@ -3907,6 +3970,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                 if (receipt_on)
                     for (std::uint32_t depth = 1; depth < record.rows; ++depth) receipt.add_draft_depth(depth);
                 l.result.steps += 1;
+                if (!l.request.selection && lane_speculation.adaptive_draft.enabled())
+                    l.adaptive_acceptance.observe(record.rows - 1U, record.accepted);
                 l.result.drafted += record.rows - 1U;
                 l.result.accepted += record.accepted;
                 const auto position = l.position;
@@ -4240,7 +4305,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     const bool has_sampler = std::ranges::any_of(run, [](const Lane* lane) { return lane->sampler != nullptr; });
     const bool wide_scores = !has_sampler || wide_score_storage;
     const bool wide_eligible = wide_bucket != 0U && (prompt_rows == 0U || !co_forward) && riders.empty() && wide_scores &&
-        std::ranges::none_of(run, [](const Lane* lane) { return lane->request.selection != nullptr; });
+        std::ranges::none_of(run, [](const Lane* lane) { return lane->request.selection != nullptr; }) &&
+        std::ranges::all_of(run, [&](const Lane* lane) { return wide_drafter(*lane); });
     // STRIX_SERVE_WIDE_ARBITER: an eligible round takes the wide route only while its realized yield is at least the
     // narrow route's at this key; startup trials keep the incumbent (wide whenever eligible).
     // Context class of the wide keys (mean lane position): the route arbiter and the wide live price share it.
@@ -4592,6 +4658,10 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         const bool ready = lazy_round_binding || !round_proposer || !batch_speculate || draft_cap == 0U ||
             backend_.round_draft_ready(decode_ids[k], l.position);
         rooms[k] = spec::round_proposal_room({left, room_pos, window_cap, draft_cap, one_row || !ready});
+        // A startup trial measures its requested shape. Apply request-level
+        // acceptance caps only when spending a quote on live text.
+        if (!startup_trial && !l.request.selection)
+            rooms[k] = lane_speculation.adaptive_draft.depth(rooms[k], live_lanes, l.adaptive_acceptance);
         if (wide_round) rooms[k] = std::min(rooms[k], round.wide_verify.draft_room(l.position));
     }
     const auto& work_prior = calibrated_round ? band->prior : config_.prior;
@@ -5170,13 +5240,20 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     // A backend failure of the verify or commit fails every lane of this forward (selections discarded, lanes
     // released, budget returned) and leaves the decoder usable; the next step starts clean. Every lane is retired even
     // when a backend release throws (each finish() frees its lane first); the first such error is rethrown once.
+    // A phase-program step publishes its riders between its two programs (forward below).
+    bool riders_published = false;
+    CohortVerifyWork rider_work{};
     const auto fail_forward = [&](const char* what, const std::exception& ex) {
         for (std::size_t k = 0; k < n; ++k)
             if (auto& selection = run[k]->request.selection) selection->discard();
         verification_ = std::move(scratch);
         cleanup_keeping_contract_error([&] { backend_.discard_verify(); });
-        std::erase_if(done, [&](const auto& entry) { return std::ranges::find(rider_run, entry.first) != rider_run.end(); });
-        run.insert(run.end(), rider_run.begin(), rider_run.end());
+        // Riders published before the decode program failed keep their committed pieces and published ids: they stay
+        // live (one that ended on its first id finishes with `done`); only the decode lanes fail with the round.
+        if (!riders_published) {
+            std::erase_if(done, [&](const auto& entry) { return std::ranges::find(rider_run, entry.first) != rider_run.end(); });
+            run.insert(run.end(), rider_run.begin(), rider_run.end());
+        }
         for (const auto& g : wnd.grants) run.push_back(lanes_[g.lane].get());
         wnd.grants.clear();
         fail_lanes(run, std::string(what) + ": " + ex.what(), retryable_failure(ex));
@@ -5359,7 +5436,18 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                                 (round.greedy_keep[k] == 0U || round.greedy_keep[k] > round.resident_usable[k]));
                     })) throw std::logic_error("cohort backend: invalid resident proposal prefix");
                 device_prefixes = !resident_sampled;
-            } else if (riders.empty()) {
+            } else if (riders.empty() || phase_programs) {
+                // Phase programs run the prompt pieces and the decode rows as two programs in this order (the
+                // prompt program never reads a decode lane). The finished prompts' first ids are published between
+                // them, so the decode program is not on their first-token path; the device work and its order are
+                // those of verify_with_prompts, so every row keeps its bits. A retried forward does not run the
+                // published pieces again.
+                if (!riders.empty() && !riders_published) {
+                    backend_.verify_with_prompts(riders, {}, {}, {});
+                    rider_work = backend_.verify_work();
+                    riders_published = true;
+                    advance_riders(t0, config_.timeline ? timeline_now_ms() - t0 : 0.0);
+                }
                 if (config_.device_greedy_prefix && n > 1U && tokens.size() > n && wnd.grants.empty() &&
                     std::ranges::none_of(run, [](const Lane* lane) { return lane->sampler || lane->request.selection; })) {
                     round.stops.clear();
@@ -5399,6 +5487,17 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         }
         receipt.verify_ms = time_model_round ? now_ms() - measured_verify_begin : millis(stamp() - verify_begin);
         if (riders.empty() || co_forward) work = backend_.verify_work();
+        if (riders_published) {  // the prompt program's passes belong to this step's work
+            work.physical_rows += rider_work.physical_rows;
+            work.max_pass_rows = std::max(work.max_pass_rows, rider_work.max_pass_rows);
+            work.passes += rider_work.passes;
+            work.eager += rider_work.eager;
+            work.captures += rider_work.captures;
+            work.replays += rider_work.replays;
+            work.h2d_bytes += rider_work.h2d_bytes;
+            work.d2h_bytes += rider_work.d2h_bytes;
+            work.d2d_bytes += rider_work.d2d_bytes;
+        }
         if (timing) {
             timing->verify_end = CohortHostStep::now();
             timing->passes = work.passes;
@@ -5408,7 +5507,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             timing->d2h_bytes = work.d2h_bytes;
             timing->prepared = overlap.prepared();
         }
-        if (!riders.empty()) advance_riders(t0, config_.timeline ? timeline_now_ms() - t0 : 0.0);
+        if (!riders.empty() && !riders_published) advance_riders(t0, config_.timeline ? timeline_now_ms() - t0 : 0.0);
     } catch (const std::logic_error& ex) {  // contract violations stay fatal after the cleanup
         cleanup_keeping_contract_error([&] { fail_forward("verify", ex); });
         throw;
@@ -6005,6 +6104,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             if (!resident_drafts && delivered == 0U && !picked.drafts.empty())
                 observe(0U, picked.drafts[0] == emitted[0]);
         }
+        if (!l.request.selection && lane_speculation.adaptive_draft.enabled())
+            l.adaptive_acceptance.observe(delivered, hits);
         l.last_draft_depth = delivered;
         l.result.steps += 1;
         l.result.drafted += delivered;

@@ -21,6 +21,7 @@
 #include "strix/lever.hpp"
 #include "strix/serve/prefill_group.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -293,6 +294,13 @@ public:
     // Computes rows [0, position) of `tokens` (position <= tokens.size()). Pieces go to `sink` in block order; the
     // fixed pieces come last. Returns after every piece was handed over.
     Timing run(const std::vector<std::uint32_t>& tokens, std::uint64_t position, const Sink& sink, const RunOptions& options = {});
+
+    // Image prompts (strix/vision/mrope.hpp): while set, the QSA rotary sites read positions [0, positions.size())
+    // at these KV-aligned multi-axis positions, gathered from the native table on the device (out[p][j] =
+    // native[positions[p][axis[j]]][j]); every later position reads its native row. Text rows are the native rows bit
+    // for bit. Eager only and without MTP rows: refused while graphs are on or an MTP sidecar is loaded. An empty span
+    // clears it (the native table again).
+    void set_mrope_rows(std::span<const std::array<std::int64_t, 3>> positions, const std::array<std::uint8_t, 32>& axis);
 
     // Decode step (Config::decode): computes rows [position, position + rows) of the session, 1 <= rows <= 8,
     // and their next-token logits. position must equal the session length (run()'s position plus the

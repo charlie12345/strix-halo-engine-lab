@@ -168,6 +168,23 @@ inline constexpr std::string_view attention_kv = "bf16";
 inline constexpr std::int64_t bytes_bf16 = 2;
 inline constexpr std::int64_t bytes_fp32 = 4;
 } // namespace storage
+namespace vision {
+inline constexpr std::int64_t depth = 27;
+inline constexpr std::string_view hidden_act = "gelu_pytorch_tanh";
+inline constexpr std::int64_t hidden_size = 1152;
+inline constexpr std::int64_t image_token_id = 248056;
+inline constexpr std::int64_t intermediate_size = 4304;
+inline constexpr std::int64_t num_heads = 16;
+inline constexpr std::int64_t num_position_embeddings = 2304;
+inline constexpr std::int64_t out_hidden_size = 2048;
+inline constexpr std::int64_t patch_size = 16;
+inline constexpr std::string_view projector_type = "qwen3vl_merger";
+inline constexpr std::int64_t spatial_merge_size = 2;
+inline constexpr std::int64_t temporal_patch_size = 2;
+inline constexpr std::int64_t video_token_id = 248057;
+inline constexpr std::int64_t vision_end_token_id = 248054;
+inline constexpr std::int64_t vision_start_token_id = 248053;
+} // namespace vision
 namespace weights {
 namespace role {
 inline constexpr std::string_view dense = "q8_0";

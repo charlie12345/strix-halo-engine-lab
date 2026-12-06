@@ -5696,6 +5696,7 @@ int main() { return 0; }"
         src/hip_event_queue_trace.hip
         src/hip_hyper_mix_launcher.hip
         src/hip_qwen_rotary_table.hip
+        src/hip_qwen_mrope_rows.hip
         src/hip_indexed_attention_launcher.hip
         tools/bench/hip/hip_qsa_selection_diagnostic.hip
         src/hip_serial_graph.hip

@@ -464,6 +464,7 @@ struct Prefill::Impl : BlockFields {
     std::function<void(std::uint32_t)> after_layer;        // called (host) after layer l's launches of a block
     am::Tables tables{};
     qsa::RopeTable* rope = nullptr;
+    qsa::RopeTable* rope_native = nullptr;             // set_mrope_rows: the native table while `rope` is a gathered copy
     weight::WeightMap source_weights;
     std::vector<weight::LegacyConversion> source_conversions;
     weight::TensorLaunchPlans qsa_output_weight_plans;
@@ -519,6 +520,7 @@ struct Prefill::Impl : BlockFields {
         if (mtp_stash_next) cudaFree(mtp_stash_next);
         if (gdn_replay) cudaFree(gdn_replay);
         if (gdn_replay_pinned) cudaFreeHost(gdn_replay_pinned);
+        if (rope_native) { cudaFree(rope); rope = rope_native; }  // set_mrope_rows left a gathered table
     }
     std::size_t graph_cap = 512;                   // layouts up to 16 rows (C8 with 1-draft windows: 256)
     std::uint64_t graph_clock = 0, graph_captures = 0, graph_replays = 0, graph_evictions = 0, eager_windows = 0;
@@ -1803,6 +1805,62 @@ Prefill::Prefill(const Config& config) : impl_(std::make_unique<Impl>()) {
             ",\"turbo_image_bytes\":" + std::to_string(m.onfly_image_bytes) + ",\"turbo_convert_s\":" +
             std::to_string(m.onfly_seconds) + "}";
     }
+}
+
+namespace {
+struct MropeAxis { std::uint8_t axis[32]; };
+// out[p][j] = native[positions[p][axis[j]]][j] for p < rows; native rows elsewhere.
+__global__ void mrope_gather_kernel(const qsa::RopeTable* native, const std::int64_t* positions, std::uint64_t rows,
+                                    std::uint64_t extent, MropeAxis map, qsa::RopeTable* out) {
+    const std::uint64_t p = blockIdx.x;
+    const unsigned j = threadIdx.x;
+    if (p >= extent || j >= 32U) return;
+    const std::uint64_t q = p < rows ? static_cast<std::uint64_t>(positions[p * 3ULL + map.axis[j]]) : p;
+    out[p * 32ULL + j] = native[q * 32ULL + j];
+}
+}  // namespace
+
+void Prefill::set_mrope_rows(std::span<const std::array<std::int64_t, 3>> positions, const std::array<std::uint8_t, 32>& axis) {
+    auto& m = *impl_;
+    if (positions.empty()) {
+        if (m.rope_native) {
+            ck(cudaStreamSynchronize(m.stream), "mrope clear");
+            ck(cudaFree(m.rope), "mrope free");
+            m.rope = m.rope_native;
+            m.rope_native = nullptr;
+        }
+        return;
+    }
+    if (m.use_graphs) throw std::invalid_argument("multi-axis rotary rows run eager only (STRIX_QRTX_GRAPHS=0)");
+    if (!m.cfg.mtp_sidecar_gguf.empty()) throw std::invalid_argument("multi-axis rotary rows: no MTP rows for an image prompt");
+    const std::uint64_t extent = m.cfg.max_positions;
+    if (positions.size() > extent) throw std::invalid_argument("multi-axis rotary rows exceed the rope table");
+    MropeAxis map{};
+    for (unsigned j = 0; j < 32U; ++j) {
+        if (axis[j] > 2U) throw std::invalid_argument("multi-axis rotary rows: axis");
+        map.axis[j] = axis[j];
+    }
+    for (const auto& p : positions)
+        for (const auto v : p)
+            if (v < 0 || static_cast<std::uint64_t>(v) >= extent) throw std::invalid_argument("multi-axis rotary rows: position outside the rope table");
+    set_mrope_rows({}, axis);  // drop a previous gathered table
+    std::int64_t* dev_positions = nullptr;
+    qsa::RopeTable* gathered = nullptr;
+    ck(cudaMalloc(&dev_positions, positions.size_bytes()), "mrope positions");
+    try {
+        ck(cudaMalloc(&gathered, extent * 32ULL * sizeof(qsa::RopeTable)), "mrope table");
+        ck(cudaMemcpyAsync(dev_positions, positions.data(), positions.size_bytes(), cudaMemcpyHostToDevice, m.stream), "mrope upload");
+        mrope_gather_kernel<<<static_cast<unsigned>(extent), 32, 0, m.stream>>>(m.rope, dev_positions, positions.size(), extent, map, gathered);
+        ck(cudaGetLastError(), "mrope gather");
+        ck(cudaStreamSynchronize(m.stream), "mrope gather");
+    } catch (...) {
+        if (gathered) (void)cudaFree(gathered);
+        (void)cudaFree(dev_positions);
+        throw;
+    }
+    (void)cudaFree(dev_positions);
+    m.rope_native = m.rope;
+    m.rope = gathered;
 }
 
 Prefill::~Prefill() = default;

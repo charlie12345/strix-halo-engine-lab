@@ -221,6 +221,18 @@ ModelContract read_contract(const ModelDescription& file, Checks& check, const M
         check.fixed(file, "formats.dense_projection", Value{std::string(f::dense_projection)});
         check.fixed(file, "formats.normalization", Value{std::string(f::normalization)});
         check.fixed(file, "formats.index_projection", Value{std::string(f::index_projection)});
+        // Image tower geometry and vision token ids (src/qwen/vision/qwen_vision.hpp reads the compiled copy).
+        namespace v = model_data::qwen4_35b_a3b::vision;
+        const std::pair<const char*, std::int64_t> vision_ints[] = {
+            {"vision.depth", v::depth}, {"vision.hidden_size", v::hidden_size}, {"vision.num_heads", v::num_heads},
+            {"vision.intermediate_size", v::intermediate_size}, {"vision.patch_size", v::patch_size},
+            {"vision.temporal_patch_size", v::temporal_patch_size}, {"vision.spatial_merge_size", v::spatial_merge_size},
+            {"vision.num_position_embeddings", v::num_position_embeddings}, {"vision.out_hidden_size", v::out_hidden_size},
+            {"vision.image_token_id", v::image_token_id}, {"vision.video_token_id", v::video_token_id},
+            {"vision.vision_start_token_id", v::vision_start_token_id}, {"vision.vision_end_token_id", v::vision_end_token_id}};
+        for (const auto& [key, value] : vision_ints) check.fixed(file, key, Value{value});
+        check.fixed(file, "vision.hidden_act", Value{std::string(v::hidden_act)});
+        check.fixed(file, "vision.projector_type", Value{std::string(v::projector_type)});
     }
     // Residency thresholds and grouped-prefill bands are model data; the generated header is the
     // compiled copy the CUDA hybrid and the qualification registry consume, so the file must equal it.

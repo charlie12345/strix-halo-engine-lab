@@ -160,6 +160,9 @@ struct Regime {
     std::uint64_t prompt_tokens = 0;  // the prompt of this run (an entry point that resolves earlier: the longest it admits)
     std::string_view execution{};     // sp::Regime::execution (caller-owned; empty: no ordinary timing row decides)
     std::string_view promotion_execution{};  // sp::Regime::promotion_execution (rank_promotion_execution; empty: none decides)
+    // Tensor-parallel ranks. The topology stays one_node (TP reads the one-node cells); this only gates the values
+    // whose prompt owner is the one-node window path (prompt_q8_f16), the same way on the CLI and the server.
+    bool tensor_split = false;
 };
 // Legacy rank callers can describe the shape, but cannot match a timed row without a complete execution key.
 inline constexpr std::string_view single_greedy_8k = "hip/rank/single/full/greedy/8384/64";
@@ -398,8 +401,13 @@ struct Resolved {
     if (prompt_f16 != "0" && prompt_f16 != "1")
         throw std::invalid_argument("STRIX_HY4_PROMPT_Q8_F16 expects 0 or 1");
     if (prompt_f16 == "1") {
-        if ((tier != sp::Name::fast && tier != sp::Name::turbo) || regime.topology != Topology::one_node)
-            throw std::invalid_argument("STRIX_HY4_PROMPT_Q8_F16 requires one-node FAST or TURBO");
+        // The value binds the prompt-window owner only (prefill windows); the verify rows stay EXACT. The layer pair
+        // serves its prompt through the verify rows and TP splits the projections across ranks: neither has that owner.
+        if ((tier != sp::Name::fast && tier != sp::Name::turbo) || regime.topology != Topology::one_node ||
+            regime.tensor_split)
+            throw std::invalid_argument(std::string("STRIX_HY4_PROMPT_Q8_F16 requires one-node FAST or TURBO") +
+                                        (regime.topology != Topology::one_node ? " (the layer pair prompt runs the verify rows)"
+                                         : regime.tensor_split ? " (TP has no prompt-window projection owner)" : ""));
         if (sp::last_setting(inputs.cli, "prompt_rows") == nullptr) {
             scoped.cli.emplace_back("prompt_rows", table[0].value[fast]);
             out->resolution = sp::resolve(out->engine, scoped);

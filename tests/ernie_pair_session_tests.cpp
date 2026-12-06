@@ -1235,6 +1235,98 @@ void native_rank_layout() {
     check(refused, "TP rejects out-of-context peer prompts before reading the payload");
 }
 
+// Both rank sides of one agreement over the in-memory pair; true when both refused with `Refusal`.
+template <class Refusal, class Lead, class Follow>
+bool pair_refuses(Lead lead, Follow follow) {
+    const auto to_follow = std::make_shared<Channel>(), to_lead = std::make_shared<Channel>();
+    MemLink a(to_follow, to_lead), b(to_lead, to_follow);
+    bool lead_refused = false, follow_refused = false;
+    {
+        std::jthread other([&] {
+            try { follow(b); } catch (const Refusal&) { follow_refused = true; } catch (...) {}
+        });
+        try { lead(a); } catch (const Refusal&) { lead_refused = true; } catch (...) {}
+    }
+    return lead_refused && follow_refused;
+}
+
+// The explicit E4M3 projection value as one prompt program on both ranks: CLI layout hello (layer cut and TP) and the
+// HTTP layer pair's cohort agreement read the same word from the same resolved settings.
+void prompt_program_pair() {
+    const auto parse = [](std::vector<std::string> args) {
+        pr::Settings s;
+        pr::resolve_profile(args, s, [](const char*) -> const char* { return nullptr; });
+        return s;
+    };
+    const auto incumbent = parse({"--profile", "fast"});
+    const auto dense = parse({"--profile", "fast", "--prompt-e4m3-f16", "1"});
+    const auto dense_turbo = parse({"--profile", "turbo", "--prompt-e4m3-f16", "1"});
+    const auto word = strix::pair::prompt_program_word("e4m3-prompt-f16-v1");
+    check(pr::prompt_program(incumbent) == 0U && pr::prompt_program(parse({"--profile", "exact"})) == 0U &&
+          pr::prompt_program(parse({"--profile", "fast", "--decoded-tile", "1"})) == 0U,
+          "defaults, EXACT and decoded_tile keep the incumbent prompt program word");
+    check(word != 0U && pr::prompt_program(dense) == word && pr::prompt_program(dense_turbo) == word,
+          "the explicit value carries its declared identity word in FAST and TURBO");
+    {
+        const auto env = [](const char* key) -> const char* {
+            return std::string_view(key) == "STRIX_ERNIE_PROMPT_E4M3_F16" ? "1" : nullptr;
+        };
+        std::vector<std::string> args{"--profile", "fast"};
+        pr::Settings s;
+        pr::resolve_profile(args, s, env);
+        check(pr::prompt_program(s) == word, "environment and option spell the same program");
+    }
+
+    pr::RankOptions lead{.context = pr::kContextLimit, .prompt_program = word}, follow = lead;
+    check(pr::resolve_rank_layout(lead, follow).layout == pr::RankLayout::tensor &&
+          pr::resolve_rank_layout(lead, follow).prompt_program == word, "equal programs keep TP eligible");
+    follow.prompt_program = 0U;
+    for (const auto layout : {pr::RankLayout::automatic, pr::RankLayout::layer_cut, pr::RankLayout::tensor}) {
+        lead.layout = follow.layout = layout;
+        bool refused = false;
+        try { (void)pr::resolve_rank_layout(lead, follow); } catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "a pair with different prompt programs is refused in every layout");
+    }
+    lead.layout = follow.layout = pr::RankLayout::automatic;
+    lead.tensor_supported = false;
+    follow.prompt_program = word;
+    check(pr::resolve_rank_layout(lead, follow).layout == pr::RankLayout::layer_cut,
+          "a cut-only rank falls back to the layer cut with the same program");
+    lead.tensor_supported = true;
+
+    std::array<pr::RankOptions, 2> plans;
+    (void)pair_refuses<std::invalid_argument>([&](MemLink& link) { plans[0] = pr::agree_rank_layout(link, 0U, lead); },
+                                              [&](MemLink& link) { plans[1] = pr::agree_rank_layout(link, 1U, follow); });
+    for (const auto& plan : plans)
+        check(plan.layout == pr::RankLayout::tensor && plan.prompt_program == word, "the hello carries the program word");
+    auto other = follow;
+    other.prompt_program = 0U;
+    check(pair_refuses<std::invalid_argument>([&](MemLink& link) { (void)pr::agree_rank_layout(link, 0U, lead); },
+                                                  [&](MemLink& link) { (void)pr::agree_rank_layout(link, 1U, other); }),
+          "both ranks refuse a hello with another program before loading");
+
+    constexpr std::uint32_t slots = 4U;
+    check(!pair_refuses<std::runtime_error>(
+              [&](MemLink& link) { pr::agree_cohort(link, 0U, slots, pr::kContextLimit, true, false, word); },
+              [&](MemLink& link) { pr::agree_cohort(link, 1U, slots, pr::kContextLimit, true, false, word); }),
+          "the HTTP layer pair accepts one program on both ranks");
+    check(pair_refuses<std::runtime_error>(
+              [&](MemLink& link) { pr::agree_cohort(link, 0U, slots, pr::kContextLimit, false, false, word); },
+              [&](MemLink& link) { pr::agree_cohort(link, 1U, slots, pr::kContextLimit); }),
+          "the HTTP layer pair refuses different programs on the two ranks");
+    bool legacy = true;
+    (void)pair_refuses<std::runtime_error>(
+        [&](MemLink& link) { pr::agree_cohort(link, 0U, slots, pr::kContextLimit); },
+        [&](MemLink& link) {
+            const std::array<std::uint32_t, 3> before{pr::kRequestProtocol, slots, pr::kContextLimit};
+            std::array<std::uint32_t, 3> seen{};
+            pr::receive_value(link, seen);
+            pr::send_value(link, before);
+            legacy = seen == before;
+        });
+    check(legacy, "the incumbent program sends the same cohort bytes as before");
+}
+
 void options() {
     const auto parse = [](std::vector<std::string> args) {
         pr::Settings s;
@@ -1338,6 +1430,7 @@ int main() {
         draft_frontier();
         options();
         native_rank_layout();
+        prompt_program_pair();
         served_local_groups();
         prefill_group_geometry();
         served_concurrency();

@@ -911,12 +911,10 @@ int run(int argc, char** argv) {
     const std::string promotion_execution = hp::rank_promotion_execution(rank_run, inputs, promotion);
     // The regime (device, topology, this prompt's length) selects the qualified FAST cells (strix/profiles/hy4.hpp).
     const hp::Regime regime{arch, layer_pair ? hp::Topology::pair : hp::Topology::one_node, prompt.size(), execution,
-                            promotion_execution};
+                            promotion_execution, tp_rank >= 0};
     const auto resolved = hp::resolve(regime, inputs);
     const auto& profile = resolved->resolution;
     const auto load_profile = strix::hy4::forward_profile(profile);
-    if (load_profile.prompt_q8_f16 && tp_rank >= 0)
-        throw std::invalid_argument("STRIX_HY4_PROMPT_Q8_F16 requires one-node FAST or TURBO");
     o.prompt_q8_f16 = load_profile.prompt_q8_f16;
     o.prefill_expert_a8 = resolved->prefill_expert_a8;
     // A run that spells the promotion key prints its profile receipt (levers.LEVER.promotion_reference), the evidence a

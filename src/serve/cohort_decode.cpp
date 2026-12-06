@@ -4402,8 +4402,11 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     const bool fixed_serve = FixedServeDepth::applies(
         FixedServeDepth::active(static_cast<std::uint32_t>(width), config_.fixed_depth_rows), startup_trial != nullptr,
         wide_round, adaptive, batch_speculate, static_cast<std::uint32_t>(width), config_.exact_schedule);
+    const auto regime_lanes = (startup_trial || !riders.empty()) ? std::span<const std::uint32_t>{}
+        : std::span<const std::uint32_t>(decode_ids);
     auto draft_cap = std::min((adaptive && !full_round_price && !priced_depth) || model_round || fixed_serve
-        ? config_.max_draft : max_draft_for_live(config_, live_lanes), spare);
+        ? config_.max_draft : std::min(config_.max_draft, backend_.draft_cap_by_width(regime_lanes,
+            max_draft_for_live(config_, live_lanes))), spare);
     if (wide_round && batch_speculate)
         draft_cap = std::min({config_.max_draft, WideVerifyPlan::max_drafts, spare});
     if (mixed_lane_policy && batch_speculate) {
@@ -4425,9 +4428,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         draft_cap = width == startup_trial->width && batch_speculate && prompt_rows == 0U && riders.empty()
             ? std::min({draft_cap, startup_trial->depth, spec::round_depth_limit(width, verify_budget, physical)}) : 0U;
     }
-    draft_cap = std::min(draft_cap, backend_.bind_decode_round(
-        (startup_trial || !riders.empty()) ? std::span<const std::uint32_t>{} : std::span<const std::uint32_t>(decode_ids),
-        draft_cap));
+    draft_cap = std::min(draft_cap, backend_.bind_decode_round(regime_lanes, draft_cap));
     // The structural cap is final here; a price below may only pick a depth, or plain under the live loss guard
     // (speculation_grant.hpp). Wide rounds keep their measured wide decision: never floored.
     const auto fixed_cap = fixed_serve

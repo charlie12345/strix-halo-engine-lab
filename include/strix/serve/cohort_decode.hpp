@@ -462,6 +462,13 @@ public:
         return offered;
     }
 
+    // A qualified width may replace the ordinary per-live-lane cap before
+    // request, workspace and row-price limits are applied.
+    [[nodiscard]] virtual std::uint32_t draft_cap_by_width(std::span<const std::uint32_t>,
+                                                          std::uint32_t incumbent) const {
+        return incumbent;
+    }
+
     // When device_drafts() is true and the round asks at least one lane, the decoder calls propose_round ONCE per
     // decode round, before that round's propose calls, with every lane it will ask (greedy lanes with room > 0, in
     // the order of the propose calls, each with the room propose will receive). propose(lane, room) then hands out

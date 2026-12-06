@@ -1,5 +1,7 @@
 #pragma once
 
+#include "strix/cohort_step_plan.hpp"
+
 #include <array>
 #include <charconv>
 #include <cstdint>
@@ -25,8 +27,8 @@ enum class CohortRegime { incumbent, speculative, batched, wide };
 class CohortRegimes {
 public:
     static constexpr unsigned max_speculative = 8U;
-    static constexpr unsigned max_batched = 16U;
-    static constexpr unsigned max_wide = 64U;
+    static constexpr unsigned max_batched = kCohortWidthLimits.front().max_sessions;
+    static constexpr unsigned max_wide = kCohortWidthLimits.back().max_sessions;
 
     [[nodiscard]] static CohortRegimes resolve(std::string_view mode, std::string_view measured) {
         CohortRegimes result;

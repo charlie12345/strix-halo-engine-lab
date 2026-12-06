@@ -482,7 +482,9 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
         if (const auto* value = strix::envcfg::text(name)) return value;
         return {};
     };
-    const bool regime_eligible = !options.baseline && runner.model_name() == model_data::qwen4_35b_a3b::name;
+    const auto tier = options.product_profile.profile;
+    const bool regime_eligible = !options.baseline && (tier == profile::Name::fast || tier == profile::Name::turbo) &&
+        runner.model_name() == model_data::qwen4_35b_a3b::name;
     const auto regime_mode = regime_eligible ? std::string(env_text("STRIX_SERVE_COHORT_REGIMES")) : std::string{};
     const auto regimes = serve::CohortRegimes::resolve(regime_mode,
         regime_mode == "auto" ? env_text("STRIX_SERVE_COHORT_REGIME_COSTS") : std::string_view{});

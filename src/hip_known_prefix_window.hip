@@ -2100,7 +2100,7 @@ struct HipKnownPrefixWindow::Impl {
         if (mode == KnownWindowStepMode::routed_expert_union) return round_union;
         // Sessions above the launchers' segment tables would throw mid-cohort (the 9-session stall): such a step
         // runs per chunk instead.
-        if (total < 9U || total > 32U || members.size() > kCohortWideMaxSessions) return false;
+        if (total < 9U || total > kCohortOperatorMaxRows || members.size() > kCohortOperatorMaxSessions) return false;
         static const bool joint=strix::envcfg::flag("STRIX_MTP_BATCH_JOINT", false);
         switch (mode) {
         case KnownWindowStepMode::moe_route_rows:
@@ -2141,8 +2141,8 @@ struct HipKnownPrefixWindow::Impl {
     // Expert rows from all chunks share one CSR, including small rounds split
     // by window shape or by the availability of an idle primary.
     static std::optional<serve::CohortRowOrder> cohort_round_union(std::span<CohortMember> members, std::size_t chunks) {
-        if (!cohort_grouped_moe_enabled() || !cohort_wide_enabled("moe") || members.size() > kCohortWideMaxSessions) return {};
-        std::array<serve::CohortRowPrefix, kCohortWideMaxSessions> windows{};
+        if (!cohort_grouped_moe_enabled() || !cohort_wide_enabled("moe") || members.size() > kCohortOperatorMaxSessions) return {};
+        std::array<serve::CohortRowPrefix, kCohortOperatorMaxSessions> windows{};
         std::uint32_t total = 0;
         for (std::size_t k = 0; k < members.size(); ++k) {
             const auto& m = members[k];
@@ -2152,7 +2152,7 @@ struct HipKnownPrefixWindow::Impl {
             windows[k] = {rows, m.active_rows ? m.active_rows : rows};
             total += rows;
         }
-        if (!moe_core::decode_cohort_union_rows(total, 32U) || (total <= 8U && chunks <= 1U)) return {};
+        if (!moe_core::decode_cohort_union_rows(total, kCohortOperatorMaxRows) || (total <= 8U && chunks <= 1U)) return {};
         return serve::plan_cohort_row_order(std::span(windows).first(members.size()));
     }
     // Only these segment launches are identical for wide and shared cohorts. The
@@ -2395,7 +2395,7 @@ struct HipKnownPrefixWindow::Impl {
                 row_counts.push_back(rows);
             }
             const auto ranges = serve::plan_cohort_operator_tiles(sizes, row_counts, members.size(),
-                2U * kCohortWideMaxSessions);
+                kCohortOperatorMaxRows);
             split.reserve(ranges.size());
             for (const auto& range : ranges)
                 split.push_back({range.first_chunk, range.first_chunk + range.chunks,

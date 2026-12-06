@@ -55,11 +55,20 @@ tiles before the next operator starts. Current HIP operator limits still apply
 (16 sessions or 32 physical R2 rows per tile), so a C64 forward can launch four tiles
 per operator. The R2 padding never becomes a committed token.
 
+The wide policy uses 32-row steps and a 64-row joint budget at 17–32 live lanes,
+and 64-row steps and a 128-row joint budget at 33–64. A wide step can hold any
+sum within its cap. Member windows stay intact and still use the native
+chunk and tile limits. Setting `STRIX_SERVE_WIDE_VERIFY=1` also allows the
+selected wide regime to price up to four physical rows per live lane, including
+the anchor. This can require multiple joint passes. Supply separate `auto`
+costs for that lever value. The legacy caps and bins still apply at up to 16 lanes.
+
 `STRIX_SERVE_COHORT_REGIMES=auto` uses `STRIX_SERVE_COHORT_REGIME_COSTS`, a comma-separated
 list of `width:incumbent_ns:candidate_ns` pairs. Supply conservative paired whole-decode
 costs per committed token for the same device, model, profile, context/workload and levers.
 Auto selects the candidate only if its cost is strictly lower at the exact live width.
-Unlisted widths and ties use the incumbent. The default is `off`. Baseline, cohorts
+Unlisted widths and ties use the incumbent. This policy is opt-in in FAST and
+TURBO. Baseline, cohorts
 containing sampled or constrained requests, the explicit HIP packed-slots path,
 and plain cohorts that cannot bind every R2 window use the incumbent route.
 `STRIX_COHORT_TRACE_STEPS=1` shows the selected regime on the pass line.

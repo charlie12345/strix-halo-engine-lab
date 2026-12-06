@@ -16,12 +16,9 @@
 namespace strix {
 namespace {
 using strix::hip_check;
-struct GateCopy {
-    const void* selected_coefficients;
-    HipSharedRouterGateCopy packed;
-};
+// Non-owning: each resident owner holds and frees its own gate rows.
 std::mutex gate_mutex;
-std::unordered_map<const void*, GateCopy> gate_copies;
+moe_core::SharedRouterGateIndex<HipQwenRouterBf16> gate_index;
 
 const ManifestTensor* shared_gate_for(const ModelManifest& manifest, const ManifestTensor& router) {
     constexpr std::string_view suffix = "ffn_gate_inp.weight";
@@ -53,38 +50,32 @@ void copy_shared_gate_rows(HipQwenRouterBf16& owner, const MappedModelFile& mapp
         if (!runtime || !runtime_tensor_gpu_visible(runtime->storage) || !runtime->address ||
             runtime->bytes < router.byte_size) continue;
         const auto* original = reinterpret_cast<const void*>(runtime->address);
-        const auto* copy = q6p::find(original);
-        const bool bf16 = copy && copy->kind == q6p::Kind::bf16 &&
-            copy->rows == router.dimensions[1] && copy->cols == router.dimensions[0];
-        const auto layout = moe_core::SharedRouterGateLayout::make(router.dimensions[0], router.dimensions[1], bf16);
-        const auto* coefficients = bf16 ? static_cast<const void*>(copy->base) : original;
+        // The gate row only: the router keeps its selected coefficient storage.
+        const auto layout = moe_core::SharedRouterGateLayout::make(router.dimensions[0]);
+        if (!layout.bytes || layout.bytes != gate->byte_size)
+            throw std::logic_error("router shared gate row size differs from its descriptor");
         void* device = nullptr;
-        hip_check(hipMalloc(&device, layout.bytes), "router shared gate pack allocation");
+        hip_check(hipMalloc(&device, layout.bytes), "router shared gate row allocation");
         owner.shared_gate_copies.push_back({original, device, layout.bytes, next_uma_owner_view_identity()});
-        hip_check(hipMemcpy(device, bf16 ? coefficients : mapped_tensor(mapped, router),
-            bf16 ? router.byte_size / 2U : router.byte_size,
-            bf16 ? hipMemcpyDeviceToDevice : hipMemcpyHostToDevice), "router pack coefficient copy");
-        auto* appended = static_cast<unsigned char*>(device) + layout.gate_offset;
-        hip_check(hipMemcpy(appended, mapped_tensor(mapped, *gate), gate->byte_size, hipMemcpyHostToDevice),
-            "router pack shared gate copy");
+        hip_check(hipMemcpy(device, mapped_tensor(mapped, *gate), gate->byte_size, hipMemcpyHostToDevice),
+            "router shared gate row copy");
         std::lock_guard lock(gate_mutex);
-        if (!gate_copies.emplace(original, GateCopy{coefficients, {device, reinterpret_cast<const float*>(appended)}}).second)
-            throw std::logic_error("duplicate router shared gate owner");
+        if (!gate_index.add(original, {&owner, static_cast<const float*>(device),
+                static_cast<std::uint32_t>(router.dimensions[0])}))
+            throw std::logic_error("router shared gate row indexed twice by one owner");
     }
 }
 }
-std::optional<HipSharedRouterGateCopy> find_hip_shared_router_gate(
-    const void* original, const void* selected_coefficients) {
+const float* find_hip_shared_router_gate(const void* original, std::uint32_t hidden_size) {
     std::lock_guard lock(gate_mutex);
-    const auto it = gate_copies.find(original);
-    if (it == gate_copies.end() || it->second.selected_coefficients != selected_coefficients) return std::nullopt;
-    return it->second.packed;
+    const auto entry = gate_index.find(original, hidden_size);
+    return entry ? entry->gate : nullptr;
 }
 
 std::uint64_t hip_shared_router_gate_reservation(const ModelManifest& manifest) {
     std::uint64_t bytes = 0;
     for (const auto& router : manifest.tensors) if (shared_gate_for(manifest, router)) {
-        const auto layout = moe_core::SharedRouterGateLayout::make(router.dimensions[0], router.dimensions[1], false);
+        const auto layout = moe_core::SharedRouterGateLayout::make(router.dimensions[0]);
         if (!layout.bytes || layout.bytes > UINT64_MAX - bytes)
             throw std::overflow_error("router shared gate pack reservation overflow");
         bytes += layout.bytes;
@@ -93,14 +84,11 @@ std::uint64_t hip_shared_router_gate_reservation(const ModelManifest& manifest) 
 }
 
 HipQwenRouterBf16::~HipQwenRouterBf16() {
-    for (const auto& c : shared_gate_copies) {
-        {
-            std::lock_guard lock(gate_mutex);
-            const auto it = gate_copies.find(c.original);
-            if (it != gate_copies.end() && it->second.packed.coefficients == c.device) gate_copies.erase(it);
-        }
-        (void)hipFree(c.device);
+    if (!shared_gate_copies.empty()) {
+        std::lock_guard lock(gate_mutex);
+        gate_index.remove(this);
     }
+    for (const auto& c : shared_gate_copies) (void)hipFree(c.device);
     for (const auto& c : copies) {
         q6p::unregister_tensor(c.original, static_cast<const unsigned char*>(c.device));
         (void)hipFree(c.device);

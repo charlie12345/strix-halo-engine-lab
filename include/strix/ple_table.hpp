@@ -18,4 +18,13 @@ namespace strix {
     return 0;
 }
 
+// Stored row bytes of the table formats the resident (device-gathered, graph-captured) PLE path
+// decodes on the device; zero refuses the format there. BF16 rows are copied; Q8_0 rows decode as
+// fp16 scale x int8 in FP32 with BF16 round-to-nearest-even, the bits the host file lookup produces.
+// A refused format keeps the file-backed host lookup (eager) and captured execution refuses it.
+[[nodiscard]] constexpr std::uint64_t ple_resident_row_bytes(
+    std::uint32_t type, std::uint64_t width) noexcept {
+    return type == 30U || type == 8U ? ple_stored_row_bytes(type, width) : 0;
+}
+
 }  // namespace strix

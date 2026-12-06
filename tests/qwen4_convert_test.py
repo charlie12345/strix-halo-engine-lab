@@ -84,6 +84,45 @@ def f32_of(t):
     return (q[:, 2:].view(np.int8).astype(np.float32) * d).reshape(shape)
 
 
+def test_ple_q8_projections(tmp):
+    hf = os.path.join(tmp, "hf_ple_proj")
+    tc = cv.synthetic_hf(hf)
+    reference, candidate, receipt = (os.path.join(tmp, name) for name in ("ple_bf16.gguf", "ple_q8.gguf", "ple.json"))
+    cv.convert(hf, reference, "q4_k")
+    check(cv.main([hf, candidate, "--pack", "q4_k", "--ple-proj-q8", "--take-from", reference,
+                   "--take", "^blk\\.", "--reuse", reference, "--receipt", receipt]) == 0, "PLE Q8 converter CLI")
+    ref_meta, ref_tensors = read_gguf(reference)
+    meta, tensors = read_gguf(candidate)
+    projection_label = "turbo:qwen4-ple-proj-q8-v1"
+    check(meta.pop("qwen4exp.ple.projection_pack") == projection_label and meta == ref_meta, "PLE pack identity")
+    with open(receipt, encoding="utf-8") as f:
+        check(json.load(f)["main"]["ple_projection_pack"] == projection_label, "PLE projection pack receipt")
+
+    layer = cv.ple_layer(tc)
+    st = base.SafeTensors(hf)
+    for role in ("key", "value"):
+        name = f"blk.{layer}.ple_{role}.weight"
+        old_type, old_shape, _ = ref_tensors.pop(name)
+        ty, shape, raw = tensors.pop(name)
+        check(old_type == cv.GGML_BF16 and ty == cv.GGML_Q8_0 and shape == old_shape, f"{role} projection type")
+        source = f"{LM}layers.{layer}.ple.{role}_proj.weight"
+        block_values = base.as_f32(st.read(source, 0, 3)).reshape(-1, 32)
+        blocks = np.frombuffer(raw, np.uint8).reshape(shape[0], shape[1] // 32, 34)[:3].reshape(-1, 34)
+        expected = []
+        for index, values in enumerate(block_values):
+            scale = np.max(np.abs(values)) / np.float32(127)
+            normalized = values * (np.float32(1) / scale) if scale else np.zeros_like(values)
+            codes = np.copysign(np.floor(np.abs(normalized) + np.float32(0.5)), normalized).astype(np.int8)
+            expected.append(codes.astype(np.float32) * np.float32(np.float16(scale)))
+            check(blocks[index].tobytes() == struct.pack("<e", scale) + codes.tobytes(),
+                  f"{role} Q8_0 block bytes")
+        decoded = f32_of((ty, (3, shape[1]), blocks.tobytes())).reshape(-1, 32)
+        check(np.array_equal(decoded, expected), f"{role} Q8_0 round trip")
+    check(tensors == ref_tensors, "only the PLE projection tensors changed")
+    check(cv.main([hf, candidate, "--pack", "bf16", "--ple-proj-q8", "--plan-only"]) == 2,
+          "BF16 reference refuses the lossy projection pack")
+
+
 def check(ok, what):
     if not ok:
         raise AssertionError(what)
@@ -843,7 +882,7 @@ def test_ple_gather_fixture_bytes(tmp):
 
 
 def main():
-    for fn in (test_ple_gather_fixture_bytes, test_q8hc_recipe, test_g5_recipe, test_kquant_dequant, test_pack_ref_q8_0, test_expert_raise, test_q8_expert_layers, test_take_from, test_ref_tools, test_golden_compare, test_ref_quantizers, test_iq4_nl, test_layout, test_refusals, test_tokenizer_merge_rule):
+    for fn in (test_ple_gather_fixture_bytes, test_q8hc_recipe, test_g5_recipe, test_ple_q8_projections, test_kquant_dequant, test_pack_ref_q8_0, test_expert_raise, test_q8_expert_layers, test_take_from, test_ref_tools, test_golden_compare, test_ref_quantizers, test_iq4_nl, test_layout, test_refusals, test_tokenizer_merge_rule):
         with tempfile.TemporaryDirectory() as tmp:
             fn(tmp)
         print("PASS", fn.__name__)

@@ -13,6 +13,7 @@
 #include "strix/hip_ggml_weight_formats.hpp"
 #include "strix/known_prefill_limits.hpp"
 #include "strix/hip_ple_launcher.hpp"
+#include "strix/ple_projection_format.hpp"
 #include "strix/ple_projection_tile.hpp"
 
 #include "strix/dispatch_resources.hpp"
@@ -340,12 +341,12 @@ WeightKind weight_kind(
     switch (type) {
     case 0: return WeightKind::f32;
     case 1: return WeightKind::f16;
-    case 8: return WeightKind::q8_0;
+    case ple_projection::ggml_q8_0: return WeightKind::q8_0;
     case 23: return WeightKind::iq4_xs;
 #define STRIX_GGML_KIND_MAP(kind, type) case type: return WeightKind::kind;
     STRIX_GGML_KINDS_K(STRIX_GGML_KIND_MAP) STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_MAP) STRIX_GGML_KIND_MAP(iq4_nl, 20)
 #undef STRIX_GGML_KIND_MAP
-    case 30: return WeightKind::bf16;
+    case ple_projection::ggml_bf16: return WeightKind::bf16;
     default:
         throw std::invalid_argument(
             "HIP PLE projection supports F32, F16, BF16, Q8_0 and IQ4_XS");
@@ -732,18 +733,14 @@ void launch_wave8_rows_wide(std::uint32_t rows, const std::uint16_t* input, std:
     launch_wave8_rows<Kind, kWave8WideTile>(input, input_stride, weights, width, outputs, output, rows / kWave8WideTile, stream);
 }
 
-// The weight kind of the wave8 rows kernel for a key/value pair of this kind, input rows at
-// `input` and `stride` bytes apart; none when the pair or its operands do not fit (rows project one
-// by one through launch_projection_by_kind, the same per-row arithmetic).
-std::optional<WeightKind> wave8_rows_admit(WeightKind key, WeightKind value, const void* key_weights, const void* value_weights,
+// Select the wave8 rows form for a key/value pair and a strided input. Scalar uses the per-row projection.
+ple_projection::Rows wave8_rows_admit(std::uint32_t key, std::uint32_t value, const void* key_weights, const void* value_weights,
     std::uint32_t width, const void* input, std::uint64_t stride) {
-    if (key != value) return std::nullopt;
-    if (key == WeightKind::q8_0 && width % 32U == 0U) return key;
     const auto aligned = (reinterpret_cast<std::uintptr_t>(key_weights) | reinterpret_cast<std::uintptr_t>(value_weights) |
                           reinterpret_cast<std::uintptr_t>(input) | stride) % 16U == 0U;
-    if (key == WeightKind::bf16 && width % 8U == 0U && aligned && stride / 2U <= UINT32_MAX) return key;
-    return std::nullopt;
+    return ple_projection::rows(key, value, width, aligned, stride / 2U <= UINT32_MAX);
 }
+
 
 template <typename StreamT = std::uint16_t>
 __global__ void normalize_key_and_gate_kernel(
@@ -1275,13 +1272,13 @@ void launch_projection(
 }
 
 void launch_projection_by_kind(
-    WeightKind kind,
+    std::uint32_t type,
     const std::uint16_t* input,
     const RuntimeTensorBinding& weights,
     std::uint32_t input_width,
     std::uint32_t output_width,
     float* output) {
-    switch (kind) {
+    switch (weight_kind(type)) {
     case WeightKind::f32:
         launch_projection<
             WeightKind::f32>(
@@ -1310,7 +1307,7 @@ void launch_projection_by_kind(
                 output);
         return;
     case WeightKind::q8_0:
-        if (input_width % 32U == 0U) {
+        if (ple_projection::q8_gemv(type, input_width)) {
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, project_wave8_q8_bf16_to_fp32_kernel, dim3((output_width + 7U) / 8U), dim3(256), 0,
                 hip_execution_stream(), input, reinterpret_cast<const void*>(weights.address), input_width, output_width, output);
             check_hip(hipGetLastError(), "HIP PLE wave8 Q8 projection launch");
@@ -1565,7 +1562,13 @@ struct DevicePleHash {
     std::uint32_t ngram, heads_per_ngram, heads, width, eos;
     std::uint64_t multipliers[8], offsets[32], vocabularies[32];
 };
-__global__ void graph_ple_gather_kernel(DevicePleHash h, const std::uint16_t* table,
+// Resident table format of the captured gather (a trait of the one kernel; admission in
+// ple_resident_row_bytes). Q8_0 decodes with the shared Q8_0 element decoder and the BF16 RNE
+// epilogue of the host lookup; a non-finite block scale is refused through the graph status
+// (the host lookup throws for it), so both routes give the same gathered bits or no output.
+inline constexpr std::uint32_t kGraphPleTableScaleStatus = 64U;
+template <std::uint32_t TableType>
+__global__ void graph_ple_gather_kernel(DevicePleHash h, const void* table,
     const std::uint32_t* token, const std::uint64_t* position, const std::uint32_t* previous,
     std::uint16_t* gathered, std::uint32_t vocabulary, std::uint64_t context,
     std::uint32_t* status) {
@@ -1585,7 +1588,16 @@ __global__ void graph_ple_gather_kernel(DevicePleHash h, const std::uint16_t* ta
     auto mixed = values[0] * h.multipliers[0];
     for (std::uint32_t shift = 1; shift < ngram; ++shift) mixed ^= values[shift] * h.multipliers[shift];
     const auto row = mixed % h.vocabularies[head] + h.offsets[head];
-    gathered[element] = table[row * h.width + element % h.width];
+    const auto feature = element % h.width;
+    if constexpr (TableType == 30U) {
+        gathered[element] = static_cast<const std::uint16_t*>(table)[row * h.width + feature];
+    } else {
+        static_assert(TableType == 8U, "resident PLE gather admits BF16 and Q8_0 tables");
+        const auto* blocks = static_cast<const hip_ggml::Q8Block*>(table);
+        const auto scale = __half_as_ushort(blocks[row * (h.width / 32U) + feature / 32U].scale);
+        if ((scale & 0x7c00U) == 0x7c00U) { atomicOr(status, kGraphPleTableScaleStatus); return; }
+        gathered[element] = float_to_bf16(hip_ggml::q8_0_value(table, h.width, row, feature));
+    }
 }
 __global__ void graph_ple_history_kernel(const std::uint32_t* token, const std::uint64_t* position,
     const std::uint32_t* previous, std::uint32_t* next, std::uint32_t count,
@@ -1815,9 +1827,7 @@ void enqueue_ple_device(const PreparedPleLaunch& prepared, std::uint16_t* gather
         key = key_rows; value = value_rows;
     } else {
     launch_projection_by_kind(
-        weight_kind(
-            tensors.key.manifest->
-                ggml_type),
+        tensors.key.manifest->ggml_type,
         gathered,
         *tensors.key.runtime,
         static_cast<std::uint32_t>(
@@ -1827,9 +1837,7 @@ void enqueue_ple_device(const PreparedPleLaunch& prepared, std::uint16_t* gather
         key);
 
     launch_projection_by_kind(
-        weight_kind(
-            tensors.value.manifest->
-                ggml_type),
+        tensors.value.manifest->ggml_type,
         gathered,
         *tensors.value.runtime,
         static_cast<std::uint32_t>(
@@ -1997,8 +2005,8 @@ void launch_ple(const ExecutionDispatchContext& context, void* user_data) {
     const auto* graph = current_hip_launch_context();
     if (graph && graph->graph_capture) {
         if (!config.enable_resident_graph || config.upload_pool || config.enable_owned_event_upload ||
-            tensors.table.manifest->ggml_type != 30)
-            throw std::invalid_argument("captured PLE requires opt-in resident BF16 table without host upload");
+            !ple_resident_row_bytes(tensors.table.manifest->ggml_type, hash_contract.head_dim))
+            throw std::invalid_argument("captured PLE requires opt-in resident BF16 or Q8_0 table without host upload");
         hash.row_count = hash_contract.head_count;
     } else {
     // STRIX_PLE_GAP_WITNESS: bracket this step's host gather on the stream (diagnostic only).
@@ -2132,15 +2140,17 @@ void launch_ple(const ExecutionDispatchContext& context, void* user_data) {
         gathered_view.bytes = workspace_layout.gathered_bytes;
         validate_graph_ple_bindings(hash_contract, graph->vocabulary_size, graph->context_tokens,
             *tensors.table.runtime, graph->arguments, graph->status, gathered_view,
-            graph->ngram_input, graph->ngram_output);
+            graph->ngram_input, graph->ngram_output, tensors.table.manifest->ggml_type);
         DevicePleHash h{};
         h.ngram = hash_contract.ngram_size; h.heads_per_ngram = hash_contract.heads_per_ngram;
         h.heads = hash_contract.head_count; h.width = hash_contract.head_dim; h.eos = hash_contract.eos_token_id;
         std::copy_n(hash_contract.multipliers.begin(), 8, h.multipliers);
         std::copy_n(hash_contract.head_offsets.begin(), 32, h.offsets);
         std::copy_n(hash_contract.head_vocab_sizes.begin(), 32, h.vocabularies);
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, graph_ple_gather_kernel, dim3((h.heads * h.width + 255U) / 256U), dim3(256),
-            0, graph->stream, h, reinterpret_cast<const std::uint16_t*>(tensors.table.runtime->address),
+        auto* const gather = tensors.table.manifest->ggml_type == 8U ? &graph_ple_gather_kernel<8U>
+                                                                       : &graph_ple_gather_kernel<30U>;
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, gather, dim3((h.heads * h.width + 255U) / 256U), dim3(256),
+            0, graph->stream, h, reinterpret_cast<const void*>(tensors.table.runtime->address),
             reinterpret_cast<const std::uint32_t*>(graph->arguments.memory.arena_base + graph->arguments.token_offset),
             hip_graph_position(), reinterpret_cast<const std::uint32_t*>(graph->ngram_input.arena_base),
             gathered, graph->vocabulary_size, graph->context_tokens, hip_graph_status());
@@ -2465,8 +2475,8 @@ void testing::enqueue_ple_bf16_projection_rows(bool rows_form, const std::uint16
     const auto s = static_cast<decltype(hip_execution_stream())>(stream);
     std::uint32_t first = 0;
     if (rows_form) {
-        if (!wave8_rows_admit(WeightKind::bf16, WeightKind::bf16, bf16, bf16, input_width, input,
-                std::uint64_t{input_stride} * sizeof(std::uint16_t)))
+        if (wave8_rows_admit(ple_projection::ggml_bf16, ple_projection::ggml_bf16, bf16, bf16, input_width, input,
+                std::uint64_t{input_stride} * sizeof(std::uint16_t)) != ple_projection::Rows::bf16)
             throw std::invalid_argument("PLE BF16 rows fixture: operands outside the rows admission");
         for (; rows - first >= kPleWideRows; first += kPleWideRows)
             launch_wave8_rows_wide<WeightKind::bf16>(kPleWideRows, input + std::uint64_t{first} * input_stride, input_stride, bf16,
@@ -2483,7 +2493,7 @@ void testing::enqueue_ple_bf16_projection_rows(bool rows_form, const std::uint16
         RuntimeTensorBinding weights;
         weights.address = reinterpret_cast<std::uintptr_t>(bf16);
         for (; first < rows; ++first)
-            launch_projection_by_kind(WeightKind::bf16, input + std::uint64_t{first} * input_stride, weights, input_width,
+            launch_projection_by_kind(ple_projection::ggml_bf16, input + std::uint64_t{first} * input_stride, weights, input_width,
                 output_width, output + std::uint64_t{first} * output_width);
     }
     check_hip(hipGetLastError(), "PLE BF16 rows projection test launch");
@@ -2692,21 +2702,19 @@ struct HipPleKnownWindow::Impl {
         if (gates) (void)hipFree(gates);
         if (batch_rows.base) (void)hipFree(batch_rows.base);
     }
-    // Key and value projections of all rows, each Q8 weight block read once (the per-row
-    // wave8 arithmetic). False when a projection is not wave8 Q8: rows project one by one.
-    // project_rows for kPleWideRows rows at once (prefill); false when the shapes or alignment do not fit.
+    // Key and value projections for kPleWideRows inputs (prefill). The Q8_0 pair uses the shared rows launcher.
     // BF16 weights: one launch per projection over all kPleWideRows rows in tiles of four rows, each
     // weight row read from memory once per launch (the per-row gemv_tree arithmetic, bitwise).
     bool project_rows_wide(const PreparedPleLaunch& p, const std::uint16_t* gathered, std::uint32_t first) const {
         const auto width = static_cast<std::uint32_t>(config.model.ple_embed_dim);
-        if (wave8_rows_kind(p, gathered) == WeightKind::bf16) {
+        const auto kind = wave8_rows_kind(p, gathered);
+        if (kind == ple_projection::Rows::bf16) {
             static_assert(kPleWideRows % kWave8WideTile == 0U);
             project_rows_wave8<WeightKind::bf16>(p, gathered, kPleWideRows, true, first);
             check_hip(hipGetLastError(), "prefill PLE wide BF16 rows projection launch");
             return true;
         }
-        if (weight_kind(p.tensors.key.manifest->ggml_type) != WeightKind::q8_0 ||
-            weight_kind(p.tensors.value.manifest->ggml_type) != WeightKind::q8_0 || width % 32U ||
+        if (kind != ple_projection::Rows::q8_0 ||
             (reinterpret_cast<std::uintptr_t>(gathered) | stride) % 16U) return false;
         const auto expanded = static_cast<std::uint32_t>(p.expanded), hidden = static_cast<std::uint32_t>(config.model.hidden_size);
         const auto project = [&](const void* weights, std::uint32_t outputs, float* out) {
@@ -2725,8 +2733,7 @@ struct HipPleKnownWindow::Impl {
     }
     bool project_rows_batch(const PreparedPleLaunch& p, const std::uint16_t* gathered, std::uint32_t groups) {
         const auto width = static_cast<std::uint32_t>(config.model.ple_embed_dim);
-        if (!groups || weight_kind(p.tensors.key.manifest->ggml_type) != WeightKind::q8_0 ||
-            weight_kind(p.tensors.value.manifest->ggml_type) != WeightKind::q8_0 ||
+        if (!groups || wave8_rows_kind(p, gathered) != ple_projection::Rows::q8_0 ||
             (reinterpret_cast<std::uintptr_t>(gathered) | stride) % 16U || stride / 2U > UINT32_MAX) return false;
         const auto expanded = static_cast<std::uint32_t>(p.expanded), hidden = static_cast<std::uint32_t>(config.model.hidden_size);
         const auto site = [&](const void* weights, std::uint32_t outputs, float* out) {
@@ -2791,8 +2798,8 @@ struct HipPleKnownWindow::Impl {
         return true;
     }
     // The wave8 rows kind of this launch's key/value pair for input rows at gathered (stride bytes apart).
-    std::optional<WeightKind> wave8_rows_kind(const PreparedPleLaunch& p, const std::uint16_t* gathered) const {
-        return wave8_rows_admit(weight_kind(p.tensors.key.manifest->ggml_type), weight_kind(p.tensors.value.manifest->ggml_type),
+    ple_projection::Rows wave8_rows_kind(const PreparedPleLaunch& p, const std::uint16_t* gathered) const {
+        return wave8_rows_admit(p.tensors.key.manifest->ggml_type, p.tensors.value.manifest->ggml_type,
             reinterpret_cast<const void*>(p.tensors.key.runtime->address), reinterpret_cast<const void*>(p.tensors.value.runtime->address),
             static_cast<std::uint32_t>(config.model.ple_embed_dim), gathered, stride);
     }
@@ -2820,8 +2827,8 @@ struct HipPleKnownWindow::Impl {
     // read once per launch; false when the weights or operands do not fit (rows project one by one).
     bool project_rows(const PreparedPleLaunch& p, const std::uint16_t* gathered, std::uint32_t count, std::uint32_t first = 0U) const {
         const auto kind = wave8_rows_kind(p, gathered);
-        if (!kind || count == 0U || count > 8U) return false;
-        if (*kind == WeightKind::bf16) project_rows_wave8<WeightKind::bf16>(p, gathered, count, false, first);
+        if (kind == ple_projection::Rows::scalar || count == 0U || count > 8U) return false;
+        if (kind == ple_projection::Rows::bf16) project_rows_wave8<WeightKind::bf16>(p, gathered, count, false, first);
         else project_rows_wave8<WeightKind::q8_0>(p, gathered, count, false, first);
         check_hip(hipGetLastError(), "known-window PLE rows projection launch");
         return true;

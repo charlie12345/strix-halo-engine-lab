@@ -31,9 +31,11 @@ PromptLinearF32 site(const Q8Rows& v) {
 
 }  // namespace
 
+static_assert(kMinRows == q8_rows::tiled::kBM, "the published admission rows are the tile rows");
+
 bool supports_q8_f16(const Q8Rows& v) {
     namespace tile = q8_rows::tiled;
-    return v.rows >= tile::kBM && view_contract(v) && tile::supported(site(v), v.rows, tile::kF32) &&
+    return v.rows >= kMinRows && view_contract(v) && tile::supported(site(v), v.rows, tile::kF32) &&
            hip::arch::detail::current_device_caps().rdna3_refusal.empty();
 }
 

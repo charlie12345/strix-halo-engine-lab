@@ -445,7 +445,13 @@ public:
     // attention runs on per-member BF16 mirrors, FAST dense keeps each member's solo route per site (the route plan,
     // strix/ds41_dense_plan.hpp: a call's bits depend on its route and K split, never on its rows), the relaxed MoE's
     // products are per row (grouping changes which rows share an expert's weights, not a row's sum); BF16 / f16wmma
-    // attention run per window on the member's own view. Still solo (limits of this implementation, not of the math):
+    // attention run per window on the member's own view. The explicit prompt tile (prompt_q8_f16) groups by the same
+    // plan: a site runs the tile only where every member's solo call took it (route prompt_tile, each member at or above
+    // the tile's 256 rows), and members below the tile share the pass with the tile off at that site; its group
+    // identity is pending on a device (strix::ds41::kGroupPromptTileQualified: explicit group requests only). Still
+    // solo (limits of this implementation, not of the math):
+    //   prompt-tile-rope-image-rows     the prompt tile with FAST dense rows above its 256 tile rows: q_b's RoPE image
+    //                                   (taken first on flash layers) would be chosen by the summed rows
     //   fp16-solver-geometry-unpinned   the hipBLASLt FP16 backend picks its solver by the call's shape
     //   diagnostic-output-not-segmented trace / stream hashes / routing loads / quality head rows / null ULP / embed extras
     //                                   report one sequence's run
@@ -461,9 +467,12 @@ public:
     //                                   per-row flag + the fixture "group member i == solo run i under FAST Engram".
     [[nodiscard]] static const char* group_decline_reason(const PrefillOptions& o) noexcept {
         if (o.fp16_dense) return "fp16-solver-geometry-unpinned";
-        if (o.prompt_q8_f16) return "prompt-q8-f16-row-dispatch";
         if (o.fast_i4 > 0 || (o.fast_i4 < 0 && ds41::fast_profile::moe_i4_on()))
             return "moe-iu4-group-unqualified";
+        // q_b's RoPE image (flash layers, FAST dense) runs ahead of the prompt tile from the FAST dense rows; above the
+        // tile's 256 rows that threshold would split one tile route between image and tile by the summed rows
+        if (o.prompt_q8_f16 && (o.fast_dense || ds41::fast_profile::dense_on()) && ds41::fast_profile::dense_min_rows() > 256U)
+            return "prompt-tile-rope-image-rows";
         if (o.trace || o.stream_hashes || o.routing_loads || o.quality_head_rows > 1U || o.null_ulp_layer >= 0 || o.verify_embed_extras)
             return "diagnostic-output-not-segmented";
         if (o.fast_shared) return "shared-fast-group-unqualified";

@@ -387,6 +387,8 @@ struct PrefillGroupPlan {
     // A site runs with it, never re-selected from the summed rows: dense_exact pins the exact kernels (the FAST form's
     // 128-row threshold would otherwise take summed short members), dense_fast leaves the selector (every member is at
     // or above the threshold, so is the sum), batch_exact keeps the batch kernel (q_b / o_a under dense_min_rows).
+    // prompt_tile hands the explicit prompt tile its weight (every member has the tile's rows, so has the sum); any
+    // other route withholds it, so summed members below the tile keep their solo route.
     std::vector<prefill_plan::DenseRoute> dense;
 };
 
@@ -509,7 +511,12 @@ struct DevicePrefill::Impl {
     // from STRIX_DS41_FAST_DENSE_MIN_ROWS rows. fast_supported
     // stays true: q8a8::supported does not depend on rows, so where a member's route is dense_fast the group's selector over
     // the summed rows decides as the member's did; claiming support can only split a group, never pin a member away from its
-    // solo form. The FP16 backend (fp16_dense) is not planned: a group pass declines it.
+    // solo form. The FP16 backend (fp16_dense) is not planned: a group pass declines it. The explicit prompt tile
+    // (prompt_q8_f16) is planned on q_a / kv / q_b from its tile rows (core::prompt_projection::kMinRows), ahead of the
+    // FAST form as dense() runs it. Its shape refusals (q_b's RoPE image on flash layers, which runs first; a weight
+    // that is not Q8_0) are not planned: they refuse a group call as they refuse the solo call (both at or above the
+    // tile rows), so claiming the tile there can only split a group. Windows below the tile rows (q_b's attention
+    // chunks, cone tails) plan the selector's route, and the group pass withholds the tile there.
     prefill_plan::DensePlan dense_plan(std::uint32_t rows) const {
         const auto& c = model.config;
         const bool split = distributed() && options.row_split && rows >= split_min_rows;
@@ -521,6 +528,9 @@ struct DevicePrefill::Impl {
                 auto& u = rules[std::size_t{r} * ds41::kDenseSites + site];
                 u.fast = options.fast_dense;
                 u.fast_min_rows = ds41::fast_profile::dense_min_rows();
+                u.prompt = options.prompt_q8_f16 && !options.fp16_dense &&
+                           (site == ds41::kDenseQa || site == ds41::kDenseKv || site == ds41::kDenseQb);
+                u.prompt_min_rows = core::prompt_projection::kMinRows;
                 switch (site) {
                 case ds41::kDenseQa: u.dense = dense_q_a, u.k = c.hidden_size; break;
                 case ds41::kDenseKv: u.dense = dense_kv, u.k = c.hidden_size; break;
@@ -2314,7 +2324,15 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     const auto pin_exact = [&](std::uint32_t layer, std::uint32_t site) { return grp_route(layer, site) == prefill_plan::DenseRoute::dense_exact; };
     const auto grp_dense = [&](std::uint32_t layer, std::uint32_t site) {
         const auto r = grp_route(layer, site);
-        return r == prefill_plan::DenseRoute::dense_exact || r == prefill_plan::DenseRoute::dense_fast;
+        return r == prefill_plan::DenseRoute::dense_exact || r == prefill_plan::DenseRoute::dense_fast ||
+               r == prefill_plan::DenseRoute::prompt_tile;
+    };
+    // the weight dense() needs for the explicit prompt tile (nullptr: the tile is off for this call). Solo: the tile's
+    // own admission decides on the call's rows. Group pass: only a site whose members all took the tile.
+    const auto prompt_weight = [&](std::uint32_t layer, std::uint32_t site, const std::string& name) -> const ManifestTensor* {
+        if (!m.prompt_q8_at(layer)) return nullptr;
+        if (grp != nullptr && grp_route(layer, site) != prefill_plan::DenseRoute::prompt_tile) return nullptr;
+        return m.tensors.at(name);
     };
     m.candidates.zero(st);
 
@@ -2842,7 +2860,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 v.out_stride = v.count;
                 v.exact = pin_exact(layer, s.op == Op::q_a ? ds41::kDenseQa : ds41::kDenseKv);
                 m.dense(v, m.x.p + std::size_t{r0} * H, st, fp16,
-                        m.prompt_q8_at(layer) ? m.tensors.at(s.weights[0]) : nullptr);
+                        prompt_weight(layer, s.op == Op::q_a ? ds41::kDenseQa : ds41::kDenseKv, s.weights[0]));
                 break;
             }
             ds41::Q8A8PrefillView v;
@@ -2984,7 +3002,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                             q16_chunk = true;
                         else
                             m.dense(v, m.qr.p + std::size_t{r0} * QA, st, fp16_q_b,
-                                    m.prompt_q8_at(layer) ? m.tensors.at(p + "attn_q_b.weight") : nullptr);
+                                    prompt_weight(layer, ds41::kDenseQb, p + "attn_q_b.weight"));
                     } else {
                         ds41::Q8A8PrefillView v;
                         v.weight = q8_rows(m.dev(p + "attn_q_b.weight"), std::size_t{head0} * c.head_dim, QA);
@@ -4372,6 +4390,8 @@ serve::PrefillGroupCapacity DevicePrefill::group_capacity() const noexcept {
     cap.split_class_mask = 1U;
     cap.rejected_class_mask = kSoloRouteClass;  // the dense route class of every member is represented (bit 2 of #591 retired)
     cap.fast = o.fast_dense || o.fast_moe || o.fast_attention || o.bf16_attention || o.prompt_q8_f16;
+    // the prompt tile's group identity is pending on a device: grouped only on an explicit request (serve::qualify_fast)
+    cap.group_requires_request = o.prompt_q8_f16 && !ds41::kGroupPromptTileQualified;
     cap.reason = declined != nullptr ? declined :
                  cap.members < 2U ? "no-group-storage" : "eligible-routes-only; member-dense-dispatch-mismatch-solo";
     return cap;

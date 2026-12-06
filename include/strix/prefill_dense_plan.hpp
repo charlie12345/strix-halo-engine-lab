@@ -6,8 +6,8 @@
 // as one FP16 WMMA chain) and on its K split (K width, K offset, independent K parts, accumulate into the previous
 // part). They do NOT depend on the rows of the call, the CTA shape, the waves or the tail form: every output row is its
 // own chain of products over K (the kernels document it). The only row-count dependence is the SELECTION: a selector
-// that takes a form from N rows on (FAST dense from 128 rows, the dense entry from 256) gives different bits to a call
-// of N - 1 rows. Work that re-shapes the rows of a call must therefore keep the route each row's solo run selected:
+// that takes a form from N rows on (FAST dense from 128 rows, the dense entry from 256, the explicit prompt tile from its
+// 256-row tile) gives different bits to a call of N - 1 rows. Work that re-shapes the rows of a call must therefore keep the route each row's solo run selected:
 //   - a group pass (several prompts' rows concatenated) runs a site with the members' common route, never re-selected
 //     from the summed rows; members whose solo routes differ at a site that both run cannot share the pass;
 //   - a bounded replay (fewer rows than the prompt) pins the route the full prompt selected.
@@ -24,6 +24,9 @@ enum class DenseRoute : std::uint8_t {
     batch_exact = 1,     // the exact batch kernel (the site's non-dense entry)
     dense_exact = 2,     // the exact dense kernels (their tall / CTA forms: the same bits)
     dense_fast = 3,      // the FAST dense form (e.g. ds41-dense-f16-v1: one FP16 WMMA chain per output)
+    // the explicit prompt tile (e.g. q8-prompt-f16-v1: Q8_0 weights x FP16 activations, one FP16 WMMA chain per output
+    // in a tile of prompt_min_rows rows); it precedes the FAST dense form where both are on
+    prompt_tile = 4,
 };
 
 [[nodiscard]] constexpr const char* route_name(DenseRoute r) noexcept {
@@ -32,6 +35,7 @@ enum class DenseRoute : std::uint8_t {
     case DenseRoute::batch_exact: return "batch_exact";
     case DenseRoute::dense_exact: return "dense_exact";
     case DenseRoute::dense_fast: return "dense_q8a8_f16";
+    case DenseRoute::prompt_tile: return "prompt_q8_f16_tile";
     }
     return "?";
 }
@@ -43,6 +47,12 @@ struct DenseRule {
     bool fast = false;                 // the FAST dense form is on for this site
     std::uint32_t fast_min_rows = 0;   // calls of fewer rows keep the exact dense kernels
     bool fast_supported = true;        // the site's shape is one the FAST form takes (row-independent)
+    // The explicit prompt tile of this site: calls of at least prompt_min_rows rows (its tile rows) that reach the dense
+    // entry take it. A site whose shape the tile refuses for every row count (a RoPE image, a K split, an A8
+    // publication) may still claim it: the claim can only split a group (every member then has prompt_min_rows rows,
+    // so has their sum, and the call refuses alike), never move a member off its solo route.
+    bool prompt = false;
+    std::uint32_t prompt_min_rows = 0;
     std::uint32_t k = 0, k_offset = 0; // K width and K offset of the call in the weight row
     std::uint8_t k_parts = 1;          // independent K parts (each its own chain, summed in order)
     bool accumulate = false;           // the call adds to the previous part's output
@@ -50,6 +60,7 @@ struct DenseRule {
     [[nodiscard]] constexpr DenseRoute route(std::uint32_t rows) const noexcept {
         if (rows == 0U) return DenseRoute::none;
         if (!dense || rows < dense_min_rows) return DenseRoute::batch_exact;
+        if (prompt && rows >= prompt_min_rows) return DenseRoute::prompt_tile;
         return fast && fast_supported && rows >= fast_min_rows ? DenseRoute::dense_fast : DenseRoute::dense_exact;
     }
 };

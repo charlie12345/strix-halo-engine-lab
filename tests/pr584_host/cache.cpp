@@ -30,6 +30,27 @@ int main(int argc, char** argv) {
             env("STRIX_DS41_FAST_DENSE", "0");
             const auto exact = ds::prefix_namespace_from_env(false);
             require(ds::prefix_continuation_decline().empty(), "exact continuation declined");
+            if (std::string(argv[1]) == "prompt-continuation") {
+                // the explicit prompt tile admits a call by the rows of each piece: continuation stays declined (every
+                // cache tier off) and its states carry their own namespace; value 0 restores both
+                env("STRIX_DS41_PROMPT_Q8_F16", "1");
+                const auto why = ds::prefix_continuation_decline();
+                require(why.find("q8-prompt-f16-v1") != std::string::npos && why.find("tile_rows=256") != std::string::npos,
+                        "prompt tile continuation admitted");
+                ds::ServeCachePolicy policy;
+                require(policy.parse("--prefix-cache-mb", "512") && policy.parse("--prefix-session-snapshots"), "parse cache tiers");
+                policy.continuation_decline = why;
+                policy.resolve(true, false, false);
+                require(policy.prefix_cache_mb == 0 && !policy.prefix_session, "prompt tile cache tier stayed active");
+                const auto tile = ds::prefix_namespace_from_env(false);
+                require(tile.tag != exact.tag && tile.text.find("prefill_q8=q8-prompt-f16-v1;") != std::string::npos,
+                        "prompt tile states alias the exact namespace");
+                env("STRIX_DS41_PROMPT_Q8_F16", "0");
+                require(ds::prefix_continuation_decline().empty() && ds::prefix_namespace_from_env(false).tag == exact.tag,
+                        "prompt tile OFF did not restore continuation and namespace");
+                env("STRIX_DS41_PROMPT_Q8_F16", "");
+                return 0;
+            }
             env("STRIX_DS41_FAST_SHARED", "1");
             if (std::string(argv[1]) == "shared-continuation") {
                 const auto why = ds::prefix_continuation_decline();

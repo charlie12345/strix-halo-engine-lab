@@ -51,7 +51,7 @@ build, verified weights, launch and an exact smoke test.
 | Linux 7.3-rc5 with the pinned USB4 driver series and `CONFIG_USB4_GPU_STREAM=y` | Each stream exposes `gpu_direct`. It defaults to `0` (host). Enable GPU-direct on matching data channels on both nodes and retain host control channels. |
 | Stock distribution kernel with compatible headers and the [USB4 DKMS module set](usb4-dkms.md) | The same optional `gpu_direct` attribute when the replacement modules build and load successfully. |
 
-The [pinned series](https://github.com/hyukudan/strix-halo-usb4-driver/tree/4668b95451cddd613c1268a0c85eedf0c7ae2898)
+The pinned series (commit `4668b95451cd` of the USB4 driver series linked above, `DRIVER_COMMIT` in `scripts/pair/ds41-pair`)
 adds the GPU-direct extension out of tree. There is no minimum mainline version to select for this attribute.
 Run `ds41-pair check` (also `doctor`) on each node after stream setup to see which existing channels expose it and
 how many have it enabled. Use the same layout on both ranks. A kernel without `thunderbolt_stream` needs the
@@ -102,27 +102,5 @@ layers (`grouped`). `strix/pair/planner.hpp` accepts a unit list (`Request::unit
 `strix/pair/partition.hpp` turns one declared model (`partition::Spec`) and one declared cluster into the
 partition per phase: layer ranges per rank, the ranks that divide a layer, the head and drafter rank and the
 state owner, with one prediction line to compare with a receipt. Two ranks keep every estimate, hash and
-receipt line bit for bit. The split-phase planner requires both phases to use the same units in the same rank
-order. It checks co-resident memory on every unit and prices serialized hand-off trips with measurements
-from the links along the rank line.
-
-A resident expert stage estimates its barrier from the hypergeometric distribution, exactly on two ranks
-and with an upper bound on more ranks. An expert `reduce` sends one partial output row per rank. An expert
-`slots` join sends its existing slot rows in their reference order.
-
-An interleaved map has `world * v` stages. Stage `s` runs on rank `s % world`. Each directed link has its
-own two-slot pipe, including the link from the last rank back to rank 0 when `v > 1`. The two-rank,
-one-stage-per-rank map uses the original version 3 frames. The host simulator uses the same chunk order
-and link-slot constraints as the pipes.
-
-Layer decode rotates up to one cohort per stage. The next round of a cohort starts after its previous
-reply, and every stage consumes cohort rounds in issue order. Changing the rows that share a pass needs
-the model's row-invariance proof. ERNIE uses the rotation driver for eligible one-row pair lanes within
-each HTTP step. Score and draft barriers use the existing lane scheduler.
-
-The dense Qwen layer-split executable accepts additional `--cohort-prompt-ids @FILE` arguments, one per
-additional lane. Use `--placement cut:A,B` with a three-node line to exercise three stages. Add
-`--serial-cohorts` to run the same batches and slot state with one cohort in flight. Compare the
-`generated lane` lines before comparing the decode rates. Use `--grouped-cohorts` for the
-all-rows batch comparison, which also exercises the row-mix and row-count difference. This entry
-point is explicit and needs native qualification before automatic shape selection.
+receipt line bit for bit. These are host predictions: the transports, the collectives and every engine binder
+still run two ranks, so no launcher selects a form over more than two nodes yet.

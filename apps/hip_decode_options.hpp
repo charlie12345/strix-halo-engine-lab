@@ -46,6 +46,7 @@
 #include "strix/spec/draft/drafter_discovery.hpp"
 #include "strix/spec/draft/speculation_default.hpp"
 #include "strix/spec/verify/wide_window.hpp"
+#include "strix/spec/mtp/mtp_depth_window_controller.hpp"
 #include "strix/spec/lookup/history_copy.hpp"
 #include "strix/spec/mtp/mtp_depth_window_controller.hpp"
 #include "strix/spec/mtp/mtp_decode_policy.hpp"

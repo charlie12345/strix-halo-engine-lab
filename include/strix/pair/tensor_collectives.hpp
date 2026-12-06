@@ -60,7 +60,7 @@ void exchange_norm_rows(const TensorCollectives& desc, unsigned rank, unsigned r
     if (!desc.owner_epilogue || desc.norm_image != image || desc.width == 0 ||
         partial.size() / desc.width != rows || partial.size() % desc.width != 0 ||
         normalized.size() != partial.size() || peer_partial.size() != partial.size() / 2)
-        throw std::invalid_argument("TP2 norm: incompatible site or buffers");
+        throw std::invalid_argument("TP2 norm: site or buffers do not match");
 
     const auto count = peer_partial.size();
     exchange(std::as_bytes(partial.subspan(peer.elements(desc.width), count)),
@@ -92,7 +92,7 @@ void exchange_decode_partials(const TensorCollectives& desc, unsigned rank, unsi
                               dist::Transport& transport, OnWire&& on_wire, Consume&& consume) {
     if (rank > 1 || !rows || !desc.width || partial.size() / desc.width != rows ||
         partial.size() % desc.width != 0 || peer_partial.size() != partial.size())
-        throw std::invalid_argument("TP2 decode: incompatible rank or buffers");
+        throw std::invalid_argument("TP2 decode: rank or buffers do not match");
     auto call = [&on_wire] { on_wire(); };
     transport.exchange_overlapped(std::as_bytes(partial), std::as_writable_bytes(peer_partial),
                                  [](void* arg) { (*static_cast<decltype(call)*>(arg))(); }, &call);

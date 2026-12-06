@@ -803,6 +803,7 @@ void fp32_residual_binding() {
 }
 
 int main(int argc, char** argv) {
+    fp32_residual_binding();
     if (argc == 2) {
         qo::Request r;
         r.engine.model_gguf = argv[1];

@@ -477,6 +477,7 @@ inline gguf::FileInfo read_model_inventory(const std::string& path) {
     }
     return all;
 }
+// The admission of a model path.
 inline weight_pack::Admission admit_model(const std::string& path,std::string_view requested_arithmetic={}) {
     return admit_file(read_model_inventory(path),requested_arithmetic);
 }

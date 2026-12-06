@@ -3,6 +3,7 @@
 #include "strix/model_runtime_binding.hpp"
 #include "strix/pair/handshake.hpp"
 #include "strix/pair/prefill_frame_plan.hpp"
+#include "strix/levers.hpp"
 #include "../src/xport/pair_device_link.hpp"
 #include <cstdlib>
 #include "strix/levers.hpp"

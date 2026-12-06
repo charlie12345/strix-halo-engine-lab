@@ -8,6 +8,10 @@
 #include <memory>
 #include <vector>
 
+namespace strix::moe_core {
+class SharedRouterGateBinding;
+}
+
 namespace strix {
 // Owns only newly generated copies, never the original F32 or pack storage.
 // Registration is retired before freeing its device backing.
@@ -29,8 +33,11 @@ public:
 };
 [[nodiscard]] std::shared_ptr<const HipQwenRouterBf16> load_hip_qwen_router_bf16(
     const MappedModelFile&, const ModelManifest&, const ModelRuntimeBinding&, bool enabled, bool shared_gate = false);
-// The F32 scalar gate row (hidden_size floats) indexed by the router tensor's
-// original address; nullptr when no live owner holds a row of that width.
-[[nodiscard]] const float* find_hip_shared_router_gate(const void* original, std::uint32_t hidden_size);
+// Publishes the owner's F32 scalar gate rows into the binding its route launchers were registered with (once per
+// load, before the first launch). False when the owner holds no gate rows; throws if the binding is already published.
+// The caller creates the binding before it registers its launchers (HipLauncherCatalogConfig::shared_router_gate).
+[[nodiscard]] std::shared_ptr<moe_core::SharedRouterGateBinding> make_hip_shared_router_gate_binding();
+bool bind_hip_shared_router_gate(const std::shared_ptr<moe_core::SharedRouterGateBinding>& binding,
+    const std::shared_ptr<const HipQwenRouterBf16>& owner);
 [[nodiscard]] std::uint64_t hip_shared_router_gate_reservation(const ModelManifest&);
 } // namespace strix

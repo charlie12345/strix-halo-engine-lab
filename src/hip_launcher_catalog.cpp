@@ -636,6 +636,7 @@ void register_complete_hip_kernel_catalog(
         moe_route_config(
             model,
             router_input_storage(config), config.parallel_moe_router, config.ranked_moe_router_topk, config.wave_moe_router_topk, config.wave_router_manifest_admission, config.staged_moe_router_logits);
+    moe_route.shared_router_gate = config.shared_router_gate;
     register_hip_moe_route_kernel_variant(
         model,
         request,

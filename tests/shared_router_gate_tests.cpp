@@ -5,12 +5,13 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
 namespace {
 constexpr std::size_t width = 2048U, lanes = 256U;
-using strix::moe_core::SharedRouterGateIndex;
+using strix::moe_core::SharedRouterGateBinding;
 using strix::moe_core::SharedRouterGateLayout;
 
 void require(bool ok) {
@@ -66,34 +67,53 @@ struct Owner {
     std::vector<float> rows;
 };
 
-void index_contract() {
+// The launchers of one load read the rows published into their own binding; another load (reload) has its own.
+void binding_contract() {
     constexpr std::uint32_t hidden = 2048U;
-    SharedRouterGateIndex<Owner> index;
-    const int routers[2]{};
-    Owner first{std::vector<float>(hidden, 1.0F)}, second{std::vector<float>(hidden, 2.0F)};
-    require(!index.find(&routers[0], hidden));
-    require(!index.add(nullptr, {&first, first.rows.data(), hidden}));
-    require(!index.add(&routers[0], {&first, nullptr, hidden}));
-    require(index.add(&routers[0], {&first, first.rows.data(), hidden}));
-    require(index.add(&routers[1], {&first, first.rows.data(), hidden}));
-    require(!index.add(&routers[0], {&first, first.rows.data(), hidden}));
-    // A second resident owner on the same router (reload before the first is released).
-    require(index.add(&routers[0], {&second, second.rows.data(), hidden}));
-    require(index.size() == 3U);
-    require(index.find(&routers[0], hidden)->gate == second.rows.data());
-    require(index.find(&routers[1], hidden)->owner == &first);
-    require(!index.find(&routers[0], hidden / 2U));
-    // Releasing the old owner leaves the new one answering.
-    index.remove(&first);
-    require(index.find(&routers[0], hidden)->owner == &second);
-    require(!index.find(&routers[1], hidden));
-    // Releasing the new owner first falls back to the still resident old one.
-    require(index.add(&routers[0], {&first, first.rows.data(), hidden}));
-    require(index.find(&routers[0], hidden)->owner == &first);
-    index.remove(&first);
-    require(index.find(&routers[0], hidden)->owner == &second);
-    index.remove(&second);
-    require(index.size() == 0U && !index.find(&routers[0], hidden));
+    const int routers[3]{};
+    auto first = std::make_shared<Owner>(Owner{std::vector<float>(hidden, 1.0F)});
+    auto second = std::make_shared<Owner>(Owner{std::vector<float>(hidden, 2.0F)});
+    SharedRouterGateBinding load_a, load_b;
+    // Registered launchers see nothing until the owner publishes.
+    require(!load_a.find(&routers[0], hidden) && load_a.size() == 0U);
+    // Invalid rows, a null owner and a repeated router publish nothing (the binding stays open).
+    require(!load_a.publish(first, {{nullptr, first->rows.data(), hidden}}));
+    require(!load_a.publish(first, {{&routers[0], nullptr, hidden}}));
+    require(!load_a.publish(first, {{&routers[0], first->rows.data(), 0U}}));
+    require(!load_a.publish(nullptr, {{&routers[0], first->rows.data(), hidden}}));
+    require(!load_a.publish(first, {{&routers[0], first->rows.data(), hidden}, {&routers[0], first->rows.data(), hidden}}));
+    require(load_a.size() == 0U);
+    // Publication order of rows does not matter; lookups answer only at the row's own width.
+    require(load_a.publish(first, {{&routers[2], first->rows.data() + 2, hidden}, {&routers[0], first->rows.data(), hidden}}));
+    require(load_a.size() == 2U);
+    require(load_a.find(&routers[0], hidden) == first->rows.data());
+    require(load_a.find(&routers[2], hidden) == first->rows.data() + 2);
+    require(!load_a.find(&routers[1], hidden));
+    require(!load_a.find(&routers[0], hidden / 2U));
+    // Published once: a second owner cannot take over this load's launchers.
+    require(!load_a.publish(second, {{&routers[0], second->rows.data(), hidden}}));
+    require(load_a.find(&routers[0], hidden) == first->rows.data());
+    // A reload on the same router addresses has its own binding; neither load answers for the other.
+    require(!load_b.find(&routers[0], hidden));
+    require(load_b.publish(second, {{&routers[0], second->rows.data(), hidden}}));
+    require(load_b.find(&routers[0], hidden) == second->rows.data());
+    require(load_a.find(&routers[0], hidden) == first->rows.data());
+    // The binding keeps its owner (and so its rows) alive after the loader drops it.
+    const std::weak_ptr<Owner> watch = first;
+    const float* const kept = first->rows.data();
+    first.reset();
+    require(!watch.expired() && load_a.find(&routers[0], hidden) == kept);
+    // ...and releases it with the last launcher that holds the binding.
+    std::weak_ptr<Owner> released;
+    {
+        SharedRouterGateBinding scoped;
+        auto third = std::make_shared<Owner>(Owner{std::vector<float>(hidden, 3.0F)});
+        released = third;
+        const float* const row = third->rows.data();
+        require(scoped.publish(std::move(third), {{&routers[1], row, hidden}}));
+        require(!released.expired() && scoped.find(&routers[1], hidden) == row);
+    }
+    require(released.expired());
 }
 
 void chain_contract() {
@@ -127,6 +147,6 @@ void chain_contract() {
 
 int main() {
     layout_contract();
-    index_contract();
+    binding_contract();
     chain_contract();
 }

@@ -323,7 +323,7 @@ int main(int argc, char** argv) {
                 [&](const std::function<void(const char*, const char*)>& set) { rd::apply_env(eff, set); })).c_str(), stdout);
             return 0;
         }
-        rd::apply_env(eff, [](const char* k, const char* v) { (void)::setenv(k, v, 0); });
+        rd::apply_env(eff, strix::levers::publish_if_unset);
         // Drafter content identity (r94): read once here, named by the receipt and by the pair identity (print()).
         if (eff.mtp_spec.value == "1") eff.head.mtp_digest = rd::mtp_payload_digest(eff.head);
         std::fputs(rd::mtp_decode_line(eff).c_str(), stderr);

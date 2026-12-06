@@ -1,3 +1,4 @@
+#include "strix/levers.hpp"
 #include "strix/spec/cost/cost_table_cache.hpp"
 #include "../../git_checkout.hpp"
 #include "strix/model_content_hash.hpp"
@@ -237,15 +238,15 @@ const char* cost_table_source_name(CostTableSource s) noexcept {
     return "unknown";
 }
 CostTableDirectory cost_table_directory_resolve(bool baseline) {
-    if(const char* s=std::getenv("STRIX_COST_TABLE"); s && std::string_view(s)=="0") return {std::nullopt,CostTableSource::off};
+    if(const char* s=::strix::levers::raw("STRIX_COST_TABLE"); s && std::string_view(s)=="0") return {std::nullopt,CostTableSource::off};
     CostTableDirectory out;
-    if(const char* v=std::getenv("STRIX_COST_TABLE_DIR")) { // explicit: wins, also under baseline
+    if(const char* v=::strix::levers::raw("STRIX_COST_TABLE_DIR")) { // explicit: wins, also under baseline
         const std::string_view value(v);
         if(value.empty() || value=="off" || value=="0") return {std::nullopt,CostTableSource::off};
         out={std::filesystem::path(v),CostTableSource::explicit_dir};
     } else {
-        const char* b=std::getenv("STRIX_BASELINE");
-        const char* d=std::getenv("STRIX_QPF2K_DEFAULTS");
+        const char* b=::strix::levers::raw("STRIX_BASELINE");
+        const char* d=::strix::levers::raw("STRIX_QPF2K_DEFAULTS");
         if(baseline || (b && std::string_view(b)=="1") || (d && d[0]=='0')) return {std::nullopt,CostTableSource::baseline};
         out={cost_table_default_directory(),CostTableSource::default_dir}; // created on the first store
         if(!out.path) return {std::nullopt,CostTableSource::unavailable};
@@ -261,9 +262,9 @@ std::optional<std::filesystem::path> cost_table_directory_from_env() {return cos
 CostTableOptions cost_table_options_from_env() {
     CostTableOptions out;
     double v=0.0;
-    if(const char* s=std::getenv("STRIX_COST_TABLE_RECHECK"); s && parse(std::string_view(s),v) && v>=0.0 && v<=1.0)
+    if(const char* s=::strix::levers::raw("STRIX_COST_TABLE_RECHECK"); s && parse(std::string_view(s),v) && v>=0.0 && v<=1.0)
         out.recheck_fraction=v;
-    if(const char* s=std::getenv("STRIX_COST_TABLE_DRIFT"); s && parse(std::string_view(s),v) && std::isfinite(v) && v>0.0)
+    if(const char* s=::strix::levers::raw("STRIX_COST_TABLE_DRIFT"); s && parse(std::string_view(s),v) && std::isfinite(v) && v>0.0)
         out.drift_tolerance=v;
     return out;
 }

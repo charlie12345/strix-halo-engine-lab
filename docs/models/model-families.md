@@ -153,7 +153,7 @@ A model file is also admitted against declared weight packs
 admit every tensor names the pack. The decision comes from tensor types only, never
 from a file hash. A run on a TURBO-class pack prints `weight-pack: <id> <arithmetic>`.
 
-A model whose TURBO pack is a whole model file declares it in its TOML:
+A model can declare a whole-file TURBO preset in its TOML:
 `[presets.turbo.<backend>] model_file` (a file name beside the model) and
 `model_pack` (the pack id that file must admit as). The launcher's turbo preset
 passes them to the engine as `--turbo-profile-model` / `--turbo-profile-model-pack`.

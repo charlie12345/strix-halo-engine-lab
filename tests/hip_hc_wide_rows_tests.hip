@@ -1118,7 +1118,7 @@ void fixtures(hipStream_t stream) {
 
 int main(int argc, char** argv) try {
     bool recompute = false, timing = false, trace = false, arm = false, reuse = false, prompt_geometry_only = false, time_out16_only = false;
-    bool q8_operand = false;
+    bool q8_operand = false, inject_norm_only = false;
     unsigned site = 1U, output = 14U;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -1127,6 +1127,7 @@ int main(int argc, char** argv) try {
         else if (arg == "--inverse-reuse-trace") { recompute = true; reuse = true; trace = true; }
         else if (arg == "--recompute-norm") recompute = true;
         else if (arg == "--q8-operand") q8_operand = true;
+        else if (arg == "--inject-norm-fixtures") inject_norm_only = true;
         else if (arg == "--prompt-geometry") prompt_geometry_only = true;
         else if (arg == "--time-out16") time_out16_only = true;
         else if (arg == "--time") { recompute = true; timing = true; }
@@ -1214,7 +1215,7 @@ int main(int argc, char** argv) try {
         check(hipStreamDestroy(stream), "stream");
         return 0;
     }
-    if (std::getenv("STRIX_HC_INJECT_NORM_FIXTURES_ONLY")) {
+    if (inject_norm_only) {
         const auto qwen4 = prompt_geometry::config(true);
         for (const std::uint32_t rows : {16U, 24U, 264U})
             for (const bool combine : {false, true})

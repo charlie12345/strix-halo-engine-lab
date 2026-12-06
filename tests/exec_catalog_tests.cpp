@@ -7,6 +7,7 @@
 #include "strix/device/runtime.hpp"
 #include "strix/weight/registry.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <iostream>
@@ -166,9 +167,14 @@ void check_operation_capabilities() {
 
     const auto hip = lowprec::operation_capabilities(
         {graph::Op::linear, DecoderFormat::q8_0, f32_fma, Tier::exact, Device::gfx1151});
-    require(hip.size() == 1 && hip.front().backend == Backend::hip &&
-            hip.front().identity == "hip-gfx1151-dense-rows-q8-fp32-v1" &&
-            !hip.front().requires_qualification, "EXACT HIP rows identity");
+    // One EXACT form per Q8_0 rows site: the dense rows and the decode head-group rows (rows.heads).
+    const auto rows_form = [&](std::string_view form, std::string_view identity) {
+        return std::ranges::count_if(hip, [&](const auto& c) {
+            return c.backend == Backend::hip && c.form == form && c.identity == identity && !c.requires_qualification;
+        }) == 1;
+    };
+    require(hip.size() == 2 && rows_form("rows", "hip-gfx1151-dense-rows-q8-fp32-v1") &&
+            rows_form("rows.heads", "hip-gfx1151-dense-rows-heads-q8-r1-v1"), "EXACT HIP rows identity");
     require(lowprec::operation_capabilities(
         {graph::Op::linear, DecoderFormat::q8_0, fp4_mma, Tier::exact, Device::gfx1151}).empty(),
         "activation class participates in the capability key");

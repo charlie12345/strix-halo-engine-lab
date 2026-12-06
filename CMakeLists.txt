@@ -9212,6 +9212,9 @@ if(BUILD_TESTING AND STRIX_FAMILY_DEEPSEEK41)
     add_test(NAME strix-ds41-session-admission-tests COMMAND strix-ds41-session-admission-tests
         "${CMAKE_CURRENT_BINARY_DIR}/session-admission-test-${CMAKE_BUILD_TYPE}")
     set_tests_properties(strix-ds41-session-admission-tests PROPERTIES LABELS "cpu;session" TIMEOUT 120)
+    add_test(NAME strix-ds41-session-admission-ram-retention-tests
+        COMMAND strix-ds41-session-admission-tests --ram-retention)
+    set_tests_properties(strix-ds41-session-admission-ram-retention-tests PROPERTIES LABELS "cpu;session")
     foreach(checkpoint_test strix-ds41-session-cache-tests strix-ds41-session-admission-tests)
         if(MSVC)
             target_compile_options(${checkpoint_test} PRIVATE /UNDEBUG)

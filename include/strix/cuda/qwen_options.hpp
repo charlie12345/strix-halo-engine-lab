@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/residual_precision_route.hpp"
 // ONE engine-option parser for every CUDA Qwen entry point (serve, prefill service, gate tools). Host-only.
 // Each app keeps only its own non-engine options and calls take() for the rest; resolve() then turns the request into a
 // Config for its entry, and names every value that differs between entries (serve_differences) with its reason.
@@ -303,8 +304,30 @@ inline Resolved resolve(const Request& r, Entry entry, std::string_view default_
         if(c.forms.moe_mma) throw std::invalid_argument(name+": single-chain moe_mma composition unqualified; use --moe-mma off");
         if(c.route_policy->enabled) throw std::invalid_argument(name+": native IQ RouteBF16 composition unqualified");
     }
+    c.decode_f32_residual = false;
+    for (auto& row : out.resolution.entries) {
+        if (row.lever->name != residual_precision::kRow || row.value != "1") continue;
+        if (profile != pr::Name::fast && profile != pr::Name::turbo)
+            throw std::invalid_argument("decode_f32_residual runs only under --profile fast or turbo");
+        const auto decision = residual_precision::resolve(true, {
+            .backend = residual_precision::Backend::cuda,
+            .http_serve = entry == Entry::serve,
+            .cuda_resident_decode = entry == Entry::serve || (entry == Entry::cli && c.decode),
+        });
+        c.decode_f32_residual = decision.fp32();
+        if (!decision.fp32()) {
+            row.target = row.value;
+            row.value = "0";
+            row.status = pr::Status::off;
+            row.reason = std::string(decision.reason);
+        }
+        out.differences.push_back({std::string(residual_precision::kRow), row.value,
+                                   decision.fp32() ? std::string(decision.route) : std::string(decision.reason)});
+        break;
+    }
     out.contract = with_expert_arithmetic(cp::arithmetic_contract(out.choice), c);
     if (c.qsa_kv_fp16) out.contract += ";kv=" + std::string(cp::kFp16KvIdentity);
+    if (c.decode_f32_residual) out.contract += ";decode=" + std::string(residual_precision::kIdentity);
     {  // once per process: the first resolution is the run's
         static const bool all_on_record = (report_all_on(out.choice, c, std::cerr), true);
         (void)all_on_record;
@@ -503,6 +526,7 @@ inline cp::Choice choice_of(const qp::Config& c) {
 inline std::string config_arithmetic_contract(const qp::Config& c) {
     auto contract = with_expert_arithmetic(cp::arithmetic_contract(choice_of(c)), c);
     if (c.qsa_kv_fp16) contract += ";kv=" + std::string(cp::kFp16KvIdentity);
+    if (c.decode_f32_residual) contract += ";decode=" + std::string(residual_precision::kIdentity);
     return contract;
 }
 // Routed-expert arithmetic classes the loaded engine MAY dispatch (qwen_moe enqueue_routed), from load-time facts only.
@@ -590,6 +614,10 @@ inline ::strix::cuda::qwen_route::Identity numerical_identity(const qp::Config& 
         id.hash=route::hash_part(id.hash,expert_regime(c));
     }
     if (c.qsa_kv_fp16) id.hash = route::hash_part(id.hash, cp::kFp16KvIdentity);
+    if (c.decode_f32_residual) {
+        id.decode = residual_precision::kIdentity;
+        id.hash = route::hash_part(id.hash, residual_precision::kIdentity);
+    }
     if (c.prefill_allocation) {
         id.prefill = "cuda-qwen-prefill-lowbit-allocation-v1";
         id.hash = route::hash_part(id.hash, "prefill-lowbit-allocation-v1");

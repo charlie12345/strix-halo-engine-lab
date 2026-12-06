@@ -2,9 +2,8 @@
 // Route admission of the FP32 residual layout (profile row decode_f32_residual: FP32 hyper-connection streams and an
 // FP32 router input, HipResidualPrecision on HIP). Backend-neutral and host-only: the command line, the HTTP server and
 // MTP describe their decode as a RouteShape and resolve it here, so the same model, tier and lever value give the same
-// decision on every entry. A route admits the layout only when every row it decodes runs the serial single-row
-// organisation that carries it; any organisation that reads the canonical streams itself or decodes several rows at
-// once keeps the canonical storage and names itself as the reason. Off is the default and keeps every byte.
+// decision on every entry. Resident CUDA decode and verify share the FP32 stream trait for every window width.
+// HIP admits its serial FP32 launchers. A HIP window needs compatible stream views and row launchers before admission.
 #include <cstdint>
 #include <string_view>
 
@@ -32,6 +31,7 @@ struct RouteShape {
     bool mtp = false;                     // entry only: serial MTP verify is a serial forward per drafted row
     bool mtp_target_windows = false;      // MTP target verify windows (multi-row verify)
     bool mtp_cohort = false;              // MTP cohort rows
+    bool cuda_resident_decode = false;    // uses the resident target window driver (including width one)
 };
 
 enum class Outcome : std::uint8_t { off, admitted, declined };
@@ -53,17 +53,20 @@ struct Decision {
 // First organisation of the route that keeps the canonical storage, or empty when the route carries the FP32 layout.
 // The first eight reasons keep the words of the earlier decline notes.
 [[nodiscard]] constexpr std::string_view decline_reason(const RouteShape& s) noexcept {
-    if (s.backend == Backend::cuda) return "the CUDA Qwen HC and router kernels (BF16 streams; no FP32 stream trait yet)";
+    if (s.backend == Backend::cuda) {
+        if (!s.cuda_resident_decode) return "the CUDA prefill-only entry (no resident target decode windows)";
+        return {};
+    }
     if (!s.parallel_hyper_mix) return "the serial HC mixer";
     if (s.deferred_hc_norm) return "the deferred HC normalisation";
     if (s.hc_next_tile_prefetch) return "the HC next-tile prefetch";
     if (s.fast_prompt_components) return "the fast prompt components";
-    if (s.known_prefix_window) return "the known-prefix window";
-    if (s.known_prefix_prefill_rows) return "the known-prefix prefill rows";
-    if (s.prompt_lookup) return "prompt-lookup windows";
-    if (s.http_batch_slots) return "the HTTP batch slots (multi-row decode)";
-    if (s.mtp_cohort) return "the MTP cohort rows (multi-row decode)";
-    if (s.mtp_target_windows) return "the MTP target verify windows (multi-row verify)";
+    if (s.known_prefix_window) return "the known-prefix window (BF16 stream launchers and row bindings)";
+    if (s.known_prefix_prefill_rows) return "the known-prefix prefill rows (BF16 HC and PLE bindings)";
+    if (s.prompt_lookup) return "prompt-lookup windows (BF16 target row bindings)";
+    if (s.http_batch_slots) return "the HTTP batch slots (multi-row decode with BF16 stream bindings)";
+    if (s.mtp_cohort) return "the MTP cohort rows (multi-row decode with BF16 stream bindings)";
+    if (s.mtp_target_windows) return "the MTP target verify windows (multi-row verify with BF16 stream bindings)";
     return {};
 }
 

@@ -1,7 +1,6 @@
 #include "catalog.hpp"
 #include "strix/ggml_dequant.hpp"
 #include "strix/gguf_reader.hpp"
-#include "strix/weight/formats/ggml_exact.hpp"
 namespace strix::weight::detail {
 namespace {
 Status planes4_geometry(const Parameters& parameters, Geometry& geometry) {
@@ -45,22 +44,17 @@ std::span<const FormatDescriptor> ggml_formats() {
  };
  return formats;
 }
-Status decode_ggml(const WeightView& view,const std::vector<Byte>& raw,std::vector<float>& out) {
- const auto type = gguf_type(view.storage);
+Status decode_ggml(const WeightView& view,std::vector<Byte>& raw,std::vector<float>& out) {
+ auto type = gguf_type(view.storage);
  if (type == gguf::type_strix_q8_0_planes4) {
     const auto matrix = q8_decode::Matrix::from_shape(static_cast<std::uint32_t>(view.shape.dims[1]),
         static_cast<std::uint32_t>(view.shape.dims[0]));
-    const auto* data = reinterpret_cast<const std::uint8_t*>(raw.data());
-    for (std::uint32_t row = 0; row < matrix.rows; ++row) {
-        for (std::uint32_t block = 0; block < matrix.blocks; ++block) {
-            const auto offsets = matrix.planes_block(row, block);
-            const auto scale_bits = ggml_exact::load16(data + offsets.scale);
-            const auto target = (static_cast<std::size_t>(row) * matrix.blocks + block) * q8_decode::Matrix::codes_per_block;
-            for (std::uint32_t lane = 0; lane < q8_decode::Matrix::codes_per_block; ++lane)
-                out[target + lane] = ggml_exact::q8_value(scale_bits, data[offsets.codes + lane]);
-        }
-    }
- } else ggml_dequant::dequantize_row(type,raw,out);
+    auto image = std::span(reinterpret_cast<std::uint8_t*>(raw.data()), raw.size());
+    std::vector<std::uint8_t> scratch(matrix.staging_bytes());
+    q8_decode::repack_in_place(matrix, image, scratch, q8_decode::Layout::native);
+    type = 8U;
+ }
+ ggml_dequant::dequantize_row(type,raw,out);
  return {Error::ok,{}};
 }
 }

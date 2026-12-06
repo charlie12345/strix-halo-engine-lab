@@ -205,7 +205,8 @@ __device__ __forceinline__ float silu(float x) { return x / (1.0F + expf(-x)); }
 template <weight_decode::Format Format>
 inline constexpr bool kLongDecode = Format == weight_decode::Format::e4m3_b128 ||
                                     Format == weight_decode::Format::mxfp4_b32 ||
-                                    Format == weight_decode::Format::sp2_b32;
+                                    Format == weight_decode::Format::sp2_b32 ||
+                                    Format == weight_decode::Format::bf16_band128;
 template <weight_decode::Format Format, unsigned Rows, unsigned Streams>
 inline constexpr unsigned kRowGroup = kLongDecode<Format> && Rows > 4U ? 4U : Rows > 8U ? (Streams == 2U ? 4U : 8U) : Rows;
 

@@ -597,6 +597,11 @@ if(BUILD_TESTING)
     target_include_directories(weight_mxfp4_rows_tests PRIVATE src include)
     strix_target_warnings(weight_mxfp4_rows_tests)
     add_test(NAME weight-mxfp4-rows COMMAND weight_mxfp4_rows_tests)
+    add_executable(weight_bf16_band_tests tests/weight_bf16_band_tests.cpp)
+    target_link_libraries(weight_bf16_band_tests PRIVATE strix-weight)
+    target_include_directories(weight_bf16_band_tests PRIVATE src include)
+    strix_target_warnings(weight_bf16_band_tests)
+    add_test(NAME weight-bf16-band COMMAND weight_bf16_band_tests)
     add_executable(weight_lowbit_pack_tests tests/weight_lowbit_pack_tests.cpp)
     target_link_libraries(weight_lowbit_pack_tests PRIVATE strix-weight)
     target_include_directories(weight_lowbit_pack_tests PRIVATE src include)
@@ -5074,6 +5079,15 @@ if(STRIX_ENABLE_HIP_RUNTIME)
             -O3 ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee)
         target_link_libraries(strix-hip-dense-lowbit-bench PRIVATE strix-weight "${STRIX_HIP_RUNTIME_LIBRARY}")
         strix_target_warnings(strix-hip-dense-lowbit-bench)
+        # Lossless banded BF16 rows (bf16_band128) against plain BF16 through the same tight-row sweep: bits + GB/s (GPU).
+        add_executable(strix-hip-bf16-band-rows-fixture tests/hip_bf16_band_rows_fixture.hip)
+        set_target_properties(strix-hip-bf16-band-rows-fixture PROPERTIES
+            HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        target_include_directories(strix-hip-bf16-band-rows-fixture PRIVATE include src "${STRIX_HIP_INCLUDE_DIR}")
+        target_compile_options(strix-hip-bf16-band-rows-fixture PRIVATE
+            -O3 ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee)
+        target_link_libraries(strix-hip-bf16-band-rows-fixture PRIVATE strix-weight "${STRIX_HIP_RUNTIME_LIBRARY}")
+        strix_target_warnings(strix-hip-bf16-band-rows-fixture)
         # BK128 panel qualification on synthetic Q8_0 and A8 operands.
         add_executable(strix-hip-wmma-tiled-panel-tests tests/hip_wmma_tiled_panel_tests.hip)
         set_target_properties(strix-hip-wmma-tiled-panel-tests PROPERTIES

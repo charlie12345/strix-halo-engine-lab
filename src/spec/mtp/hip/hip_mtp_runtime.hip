@@ -869,9 +869,9 @@ void HipMtpRuntime::enable_draft_chain(HipMtpDraftHeadConfig config,bool exact) 
         static bool announced=false;
         if(!announced) {
             announced=true;
-            std::fprintf(stderr,"mtp draft kernels: exact for%s%s%s%s (fast draft forms per family; "
+            std::fprintf(stderr,"mtp draft kernels: exact for%s%s%s%s%s (fast draft forms per family; "
                 "this target is H%llu/I%llu/E%llu/K%llu/HC%llux%llu)\n",
-                forms.fusion?"":" fusion",forms.attention?"":" attention",forms.hyper?"":" hyper",forms.moe?"":" moe",
+                forms.fusion?"":" fusion",forms.attention?"":" attention",forms.hyper?"":" hyper",forms.hyper && !forms.hyper_rows?" hyper-rows":"",forms.moe?"":" moe",
                 static_cast<unsigned long long>(m.hidden_size),static_cast<unsigned long long>(m.moe_intermediate_size),
                 static_cast<unsigned long long>(m.num_experts),static_cast<unsigned long long>(m.num_experts_per_token),
                 static_cast<unsigned long long>(m.hc_count),static_cast<unsigned long long>(m.hc_lowrank));
@@ -925,6 +925,7 @@ void HipMtpRuntime::enable_draft_chain(HipMtpDraftHeadConfig config,bool exact) 
             if(!forms.fusion) p.partial_cache_profile+="-fusion";
             if(!forms.attention) p.partial_cache_profile+="-attention";
             if(!forms.hyper) p.partial_cache_profile+="-hyper";
+            else if(!forms.hyper_rows) p.partial_cache_profile+="-hyper-rows";
             if(!forms.moe) p.partial_cache_profile+="-moe";
         }
     }

@@ -2652,6 +2652,7 @@ private:
             if (s.window) s.greedy->use_window_verifier(s.window);
             if (m.draft_chain) {
                 s.greedy->set_draft_min_probability(mtp_draft_min_probability(m));
+                if (!s.request.constraint) s.greedy->set_draft_depth_policy(m.depth_policy);
                 s.greedy->set_depth_grouping(!s.request.sampler && m.shared_decode_policy.group_by_depth);
             }
             s.wide_ok = !wide_rows.empty() && enable_wide && !s.request.constraint && !s.request.sampler && s.window &&
@@ -3162,6 +3163,9 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
         const auto ngram_wanted=[&](bool forced){
             return forced || (mtp_ngram_draft_admissible(m) && window && !window->survival_controller());
         };
+        if((m.ngram_lookup_first || m.depth_policy.enabled()) &&
+           (hip_mtp_survival_controller() || hip_mtp_full_chain_diagnostic()))
+            throw std::invalid_argument("MTP lookup-first and confidence depth exclude survival and full-chain diagnostics");
         const auto ngram_config=[]{
             MtpNgramDraftConfig ngram;
             if(const char* v=std::getenv("STRIX_MTP_NGRAM_FLOOR"))ngram.floor=std::strtod(v,nullptr);
@@ -3186,7 +3190,8 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
             // bundle's active context drafter also proposes inside the packed cohort's window.
             const bool observe_only = m.ngram_wide_only && !active_wide_context;
             if (observe_only) greedy.enable_ngram_draft(prompt, ngram_config());
-            greedy.enable_context_draft(prompt, observe_only ? mtp_context_observe_config(context) : context, observe_only);
+            greedy.enable_context_draft(prompt, observe_only ? mtp_context_observe_config(context) : context, observe_only,
+                m.ngram_lookup_first);
         };
         const auto enable_draft_on=[&](HipMtpRuntime& draft_runtime,std::span<const std::uint32_t> prompt,
             const std::shared_ptr<TokenSampler>& draft_sampler) {
@@ -3370,6 +3375,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                         if(q.constraint)q.constraint->set_execution(route.mtp?"mtp-host":"serial-host",route.fallback?route.fallback:"");
                         if((!q.constraint || route.mtp) && window)greedy.use_window_verifier(window);
                         if(m.draft_chain)greedy.set_draft_min_probability(mtp_draft_min_probability(m));
+                        if(!q.constraint)greedy.set_draft_depth_policy(m.depth_policy);
                         // n-gram extension per request (D-055): the request's "ngram_draft" (true = on where admissible,
                         // false = off), else the engine's mode.
                         if(!q.constraint && !q.sampler && (q.ngram_draft ? *q.ngram_draft && ngram_wanted(false) : !m.ngram_off && ngram_wanted(m.ngram_draft)))
@@ -3938,6 +3944,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
         HipMtpGreedyRuntime greedy(runtime,qualified,activated,target,session,r,dispatcher,parents);
         if(window && !qualify)greedy.use_window_verifier(window);
         if(m.draft_chain)greedy.set_draft_min_probability(mtp_draft_min_probability(m));
+        greedy.set_draft_depth_policy(m.depth_policy);
         if(!qualify && !m.ngram_off && ngram_wanted(m.ngram_draft))enable_ngram(greedy,options.tokens);
         if(qualify){
             settle_deferred_mtp_priming(*runtime,qualified,activated,deferred_priming);
@@ -4136,7 +4143,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
             <<"  \"mtp_draft_q4_head\":"<<(m.draft_q4?"true":"false")<<",\n"
             <<"  \"mtp_ngram_draft\":"<<[&]{
                 if(const auto* c=greedy.context_stats())
-                    return "{\"mode\":\""+std::string(m.ngram_wide_only?"wide":(m.ngram_copy_edit?"copy":"ctx"))+"\",\"proposal_cycles\":"+std::to_string(c->cycles)+
+                    return "{\"mode\":\""+std::string(m.ngram_lookup_first?"first":m.ngram_wide_only?"wide":m.ngram_copy_edit?"copy":"ctx")+"\",\"proposal_cycles\":"+std::to_string(c->cycles)+
                         ",\"selected_cycles\":"+std::to_string(c->selected_cycles)+",\"selected_rows\":"+std::to_string(c->selected_rows)+
                         ",\"copy_first_cycles\":"+std::to_string(c->copy_first_cycles)+",\"replaced_cycles\":"+std::to_string(c->replaced_cycles)+
                         ",\"copy_first_declined\":"+std::to_string(c->copy_first_declined)+

@@ -2504,6 +2504,10 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
     out << "\"weight_plans\":" << serve::Json(strix::weight::family_plan_notice(config.weight_plans)).dump() << ',';
     out << "\"profile\":" << o.product_profile.json() << ',';
     out << "\"kv\":" << o.kv.json() << ',';
+    if (o.mtp.ngram_lookup_first) out << "\"mtp_ngram_draft_mode\":\"first\",";
+    if (o.mtp.depth_policy.enabled())
+        out << "\"mtp_confidence_cut\":" << *o.mtp.confidence_cut << ",\"mtp_confidence_max_candidates\":"
+            << spec::MtpDepthPolicy::max_candidates << ',';
     if (o.mtp.copy_wide_auto || !o.mtp.copy_wide_rows.empty() || !o.mtp.copy_wide_reason.empty()) {
         // The CLI and the server resolve the same sizes; the server uses them only while one request is live
         // (mtp_wide_copy_rows_effective, STRIX_MTP_SERVE_WIDE=0 turns them off there). "default": the served default

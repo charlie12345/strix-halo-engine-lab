@@ -1,5 +1,6 @@
 #include "strix/env_flags.hpp"
 #include "strix/hip_check.hpp"
+#include "core/bf16_residual_device.hpp"
 #include "strix/spec/mtp/hip_mtp_target_hidden.hpp"
 #include "strix/mtp_payload_geometry.hpp"
 #include "strix/hip_indexed_attention_launcher.hpp"
@@ -91,6 +92,7 @@ struct HipMtpTargetHidden::Impl {
     std::vector<Slot> slots;
     std::uint32_t tap_step=0;
     ExecutionBufferUse tap_use;
+    std::uint64_t tap_source_bytes = 0;
     ExecutionBufferAddress logits;
     std::unique_ptr<HipGreedyOutput> selector;
     std::uint64_t epoch=0;
@@ -265,9 +267,11 @@ std::shared_ptr<HipMtpTargetHidden> HipMtpTargetHidden::create(
        std::find(headio->reads.begin(),headio->reads.end(),io->writes[0])==headio->reads.end())
         throw std::invalid_argument("MTP target tap wide producer/consumer IO differs");
     const auto* allocation=find_arena_allocation(c.arena,io->writes[0]);
-    if(!allocation || allocation->bytes!=bytes)
-        throw std::invalid_argument("MTP target capture requires exact BF16 wide activation layout");
+    const auto fp32_bytes = mtp_native::product(bytes, 2U);
+    if(!allocation || (allocation->bytes!=bytes && allocation->bytes!=fp32_bytes))
+        throw std::invalid_argument("MTP target capture requires a BF16 or FP32 wide activation row");
     i.tap_step=producer.id;i.tap_use=io->writes[0];
+    i.tap_source_bytes=allocation->bytes;
     if(c.execution.steps.back().op!=SerialOp::lm_head || c.io.steps.empty() ||
        c.io.steps.back().op!=SerialOp::lm_head || c.io.steps.back().writes.size()!=1)
         throw std::invalid_argument("MTP target producer requires actual terminal target logits");
@@ -361,10 +365,18 @@ HipMtpTargetHiddenTicket HipMtpTargetHidden::execute_serial_unselected(
                c.memory!=memory)
                 throw std::invalid_argument("MTP target capture dispatch producer differs");
             auto source=resolve_dispatch_write(c,0);
-            if(source.bytes!=destination.bytes || !source.allocation_generation)
-                throw std::invalid_argument("MTP target capture source is undersized");
-            hip_check(hipMemcpyAsync(reinterpret_cast<void*>(destination.address),
-                reinterpret_cast<const void*>(source.address),destination.bytes,hipMemcpyDeviceToDevice,owner.stream),"MTP target wide capture");
+            if(source.bytes!=owner.tap_source_bytes || !source.allocation_generation)
+                throw std::invalid_argument("MTP target capture source differs from its admitted layout");
+            if (source.bytes == destination.bytes) {
+                hip_check(hipMemcpyAsync(reinterpret_cast<void*>(destination.address),
+                    reinterpret_cast<const void*>(source.address),destination.bytes,hipMemcpyDeviceToDevice,owner.stream),"MTP target wide capture");
+            } else {
+                const auto elements = destination.bytes / sizeof(std::uint16_t);
+                const auto blocks = static_cast<unsigned>((elements + 255U) / 256U);
+                hipLaunchKernelGGL(core::copy_residual_to_bf16_kernel<>, dim3(blocks), dim3(256U), 0, owner.stream,
+                    reinterpret_cast<const float*>(source.address), reinterpret_cast<std::uint16_t*>(destination.address), elements);
+                hip_check(hipGetLastError(), "MTP target FP32 wide capture");
+            }
             captured=true;
         }
         void dispatch_kernel(const ExecutionDispatchContext& c) override {next.dispatch_kernel(c);after(c);}

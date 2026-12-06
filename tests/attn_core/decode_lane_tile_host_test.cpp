@@ -464,10 +464,95 @@ void row_split_scratch_rows() {
     static_assert(strix::serve::row_split_workspace_rows(4096U) == strix::exec::kCohortTableMaxRows);
 }
 
+// The decode attention reservation follows the selector chain the CLI and the server both call
+// (resident_cuda_row_split_kv -> resolve_resident_cuda_decode_attention -> plan_resident_cuda_decode_attention):
+// paged / contiguous, BF16 / NVFP4 (with and without its decode-step candidate), split ON / OFF, packed queries
+// ON / OFF, the host-tail and INT8 fallbacks, every tier. Paged K/V never plans request tiles: without the split it
+// reserves nothing (TURBO + split 0 + packed queries used to reserve the contiguous request-tile plan).
+void decode_attention_workspace_plan() {
+    using strix::cuda_core::PreparedDecodeLanes;
+    using strix::kv::Form;
+    using strix::profile::Name;
+    using strix::serve::ResidentCudaAttentionWorkspace;
+    using Row = strix::attn::DecodeRowSplit;
+    constexpr unsigned heads = 24U, dim = 64U;
+    struct Kv {
+        Form form;
+        bool paged, host_tail, candidate;
+    };
+    constexpr std::array<Kv, 8> kvs{{
+        {Form::bf16, false, false, false}, {Form::bf16, true, false, false}, {Form::bf16, true, false, true},
+        {Form::nvfp4_g16_paged, true, false, false}, {Form::nvfp4_g16_paged, true, false, true},
+        {Form::bf16, false, true, false}, {Form::bf16, true, true, true}, {Form::int8_token, true, false, true},
+    }};
+    unsigned paged_packed_unsplit = 0U, contiguous_packed_unsplit = 0U, split_cells = 0U;
+    for (const auto& kv : kvs) {
+        const bool supported = strix::serve::resident_cuda_row_split_kv(kv.form, kv.paged, kv.host_tail, kv.candidate);
+        for (const auto tier : {Name::standard, Name::quality, Name::fast, Name::turbo}) {
+            for (const char* split : std::array<const char*, 3>{nullptr, "0", "1"}) {
+                for (const char* rows8 : std::array<const char*, 2>{"0", "1"}) {
+                    const strix::profile::Lookup env = [&](const char* key) -> const char* {
+                        const std::string_view name(key);
+                        if (name == strix::attn_core::kDecodeStepSplitEnv) return split;
+                        return name == strix::attn_core::kDecodeLaneRows8Env ? rows8 : nullptr;
+                    };
+                    const auto choice = strix::serve::resolve_resident_cuda_decode_attention(tier, supported, env);
+                    for (const unsigned context : {300U, 1100U, 4096U}) {
+                        const auto plan = strix::serve::plan_resident_cuda_decode_attention(supported, kv.paged, choice,
+                                                                                            1U, context);
+                        if (!supported) {
+                            assert(plan.workspace == ResidentCudaAttentionWorkspace::none && plan.bytes(heads, dim) == 0U);
+                            assert(!choice.row_split);
+                            continue;
+                        }
+                        if (choice.row_split) {
+                            ++split_cells;
+                            assert(plan.workspace == ResidentCudaAttentionWorkspace::row_split && !plan.request_planning());
+                            assert(plan.rows == 64U && plan.splits == Row::capacity(context));
+                            assert(plan.bytes(heads, dim) == Row::workspace_floats(64U, Row::capacity(context), heads, dim) *
+                                                                 sizeof(float));
+                            continue;
+                        }
+                        const bool packed = choice.layout == PreparedDecodeLanes::packed_queries;
+                        if (kv.paged) {
+                            paged_packed_unsplit += packed ? 1U : 0U;
+                            assert(plan.workspace == ResidentCudaAttentionWorkspace::none && !plan.request_planning());
+                            assert(plan.bytes(heads, dim) == 0U);
+                        } else if (packed) {
+                            ++contiguous_packed_unsplit;
+                            assert(plan.request_planning() && plan.bytes(heads, dim) ==
+                                   std::size_t{strix::exec::kCohortTableMaxRows} * sizeof(strix::attn::DecodeRequestTile));
+                        } else {
+                            assert(plan.workspace == ResidentCudaAttentionWorkspace::none);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // TURBO + split 0 + packed queries: three paged rows (BF16, BF16 with candidate, NVFP4 with candidate) x 3 contexts
+    // reserve nothing; the contiguous BF16 row keeps its request-tile plan. FAST declines packed without the split.
+    assert(paged_packed_unsplit == 9U && contiguous_packed_unsplit == 3U && split_cells != 0U);
+    // Literal reservation bytes (Inkling 2 Mini attention: 24 query heads, width 64): one decode row, 64 scratch rows.
+    constexpr strix::serve::ResidentCudaDecodeAttention split_on{PreparedDecodeLanes::packed_queries, true};
+    constexpr strix::serve::ResidentCudaDecodeAttention split_off{PreparedDecodeLanes::packed_queries, false};
+    static_assert(strix::serve::plan_resident_cuda_decode_attention(true, true, split_on, 1U, 300U).bytes(heads, dim) ==
+                  405504U);
+    static_assert(strix::serve::plan_resident_cuda_decode_attention(true, true, split_on, 1U, 1100U).bytes(heads, dim) ==
+                  3244032U);
+    static_assert(strix::serve::plan_resident_cuda_decode_attention(true, true, split_off, 1U, 1100U).bytes(heads, dim) ==
+                  0U);
+    static_assert(strix::serve::plan_resident_cuda_decode_attention(true, false, split_off, 1U, 1100U).bytes(heads, dim) ==
+                  8192U);
+    // The plan never changes the selected identity: the receipt names what the selector resolved.
+    assert(split_off.identity() == "decode-gqa3-m16-m32-strided@4");
+}
+
 }  // namespace
 
 int main() {
     step_split_startup_default();
+    decode_attention_workspace_plan();
     query_panels();
     sliding_split_rows();
     windows();

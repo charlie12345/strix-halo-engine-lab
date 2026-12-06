@@ -366,7 +366,7 @@ inline MiniServeCohort make_mini_device_cohort(
                 opt.kv_host_tail_rows != 0U, opt.decode_step.attention);
             const auto attention = serve::resolve_resident_cuda_decode_attention(opt.tier, row_split_kv,
                 opt.weight_options.tier.env, opt.decode_step.attention, &std::cerr);
-            decoder->step_program_backend().bind_cuda_decode_attention(attention, row_split_kv,
+            decoder->step_program_backend().bind_cuda_decode_attention(attention, row_split_kv, mode.paged,
                 decoder->max_mixed_rows(), opt.context);
             attention_scan = attention.identity();
 #endif

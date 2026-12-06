@@ -69,19 +69,16 @@ private:
 // same allocation across all step and verify programs owned by this backend.
 class ResidentStepAttentionSplit {
 public:
-    [[nodiscard]] bool configure(bool supported_kv, bool selected, cuda_core::PreparedDecodeLanes layout,
-                                 unsigned heads, unsigned dim, unsigned mixed_rows, unsigned context) {
-        if (!supported_kv) return false;
-        if (selected) {
-            using Row = attn::DecodeRowSplit;
-            // Scratch size controls how many rows the launch covers at once
-            // (row_split_workspace_rows). The context only bounds the
-            // allocation. Replays use row positions.
-            const unsigned rows = row_split_workspace_rows(mixed_rows);
-            workspace_.emplace(Row::workspace_floats(rows, Row::capacity(context), heads, dim));
+    // Reserves what plan_resident_cuda_decode_attention admits; returns whether replays plan request tiles.
+    [[nodiscard]] bool configure(const ResidentCudaAttentionPlan& plan, unsigned heads, unsigned dim) {
+        using enum ResidentCudaAttentionWorkspace;
+        if (plan.workspace == row_split) {
+            // Scratch size controls how many rows the launch covers at once.
+            // The context only bounds the allocation. Replays use row positions.
+            workspace_.emplace(attn::DecodeRowSplit::workspace_floats(plan.rows, plan.splits, heads, dim));
             return false;
         }
-        if (layout != cuda_core::PreparedDecodeLanes::packed_queries) return false;
+        if (!plan.request_planning()) return false;
         if (tiles_) return true;
         int ordinal = 0, sms = 0;
         device::native::check(cudaGetDevice(&ordinal), "read attention device");

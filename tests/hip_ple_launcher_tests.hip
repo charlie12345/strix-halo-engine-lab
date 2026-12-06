@@ -517,14 +517,35 @@ void ple_bf16_rows_cases() {
         bool same = true;
         std::size_t compared = 0;
         for (const std::uint32_t rows : {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 64U, 141U}) {
-            check(hipMemset(rows_out.p, 0xff, rows_out.n * sizeof(float)), "clear PLE BF16 rows output");
-            check(hipMemset(row_out.p, 0, row_out.n * sizeof(float)), "clear PLE BF16 row output");
+            // Clears on the launch stream: hipMemset runs on the null stream, which does not order
+            // against a non-blocking stream, so a clear could land after the projection's stores.
+            check(hipMemsetAsync(rows_out.p, 0xff, rows_out.n * sizeof(float), stream), "clear PLE BF16 rows output");
+            check(hipMemsetAsync(row_out.p, 0, row_out.n * sizeof(float), stream), "clear PLE BF16 row output");
             strix::testing::enqueue_ple_bf16_projection_rows(true, input.p, in_stride, weights.p, width, outputs, rows, rows_out.p, stream);
             strix::testing::enqueue_ple_bf16_projection_rows(false, input.p, in_stride, weights.p, width, outputs, rows, row_out.p, stream);
             check(hipStreamSynchronize(stream), "PLE BF16 rows synchronize");
             const auto a = rows_out.read(), b = row_out.read();
             const auto values = std::size_t{rows} * outputs;
-            same = same && std::memcmp(a.data(), b.data(), values * sizeof(float)) == 0;
+            std::size_t differ = 0, unwritten = 0, first_differ = values;
+            for (std::size_t i = 0; i < values; ++i) {
+                std::uint32_t x = 0, y = 0;
+                std::memcpy(&x, &a[i], 4U);
+                std::memcpy(&y, &b[i], 4U);
+                if (x == y) continue;
+                if (first_differ == values) first_differ = i;
+                ++differ;
+                unwritten += x == 0xffffffffU || y == 0U;
+            }
+            if (differ) {
+                std::uint32_t x = 0, y = 0;
+                std::memcpy(&x, &a[first_differ], 4U);
+                std::memcpy(&y, &b[first_differ], 4U);
+                std::cout << "  rows " << rows << ": " << differ << " differ (" << unwritten << " cleared), first row "
+                          << first_differ / outputs << " output " << first_differ % outputs << std::hex << " rows 0x" << x
+                          << " row 0x" << y << std::dec << '
+';
+            }
+            same = same && differ == 0;
             compared += values;
         }
         std::cout << "PLE BF16 rows " << width << " -> " << outputs << ": " << compared << " values "

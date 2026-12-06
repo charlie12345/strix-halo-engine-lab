@@ -2449,9 +2449,14 @@ void testing::enqueue_ple_bf16_projection_rows(bool rows_form, const std::uint16
                 input + std::uint64_t{first} * input_stride, input_stride, bf16, input_width, output_width,
                 output + std::uint64_t{first} * output_width, s));
     } else {
+        // The production per-row path: the launcher's launch_projection_by_kind on the stream s.
+        HipLaunchContext context;
+        context.stream = s;
+        const HipLaunchScope scope(context);
+        RuntimeTensorBinding weights;
+        weights.address = reinterpret_cast<std::uintptr_t>(bf16);
         for (; first < rows; ++first)
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(core::gemv_tree::rows_kernel<ProjectBf16ToFp32<WeightKind::bf16>>),
-                dim3(output_width), dim3(kThreads), 0, s, input + std::uint64_t{first} * input_stride, bf16, input_width,
+            launch_projection_by_kind(WeightKind::bf16, input + std::uint64_t{first} * input_stride, weights, input_width,
                 output_width, output + std::uint64_t{first} * output_width);
     }
     check_hip(hipGetLastError(), "PLE BF16 rows projection test launch");

@@ -15,6 +15,7 @@
 
 namespace strix {
 struct HipGreedyRowsReply;
+struct GdnWindowControl;
 class HipMtpTargetWindowCapture;
 struct HipMtpTargetWindowCapturePolicy;
 struct HipMtpTargetWindowExecution;
@@ -158,7 +159,7 @@ public:
     [[nodiscard]] bool supports_empty_slot_commit() const noexcept;
     [[nodiscard]] bool policy_selection_admitted() const noexcept;
     [[nodiscard]] std::string arithmetic_witness() const;
-    void commit_prefix(std::uint32_t n_keep);
+    void commit_prefix(std::uint32_t n_keep, const GdnWindowControl* planned = nullptr);
     // Host-only query of the deferred GDN record shared by this session's owners.
     [[nodiscard]] bool deferred_pending() const noexcept;
     // Applies pending GDN rows before any ordinary serial token touches GDN state.

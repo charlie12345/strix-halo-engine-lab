@@ -13,6 +13,7 @@ namespace strix {
 class HipKnownPrefixWindow;
 class HipMtpTargetWindowCapture;
 struct HipGreedyRowsReply;
+struct GdnWindowControl;
 struct HipMtpTargetWindowCapturePolicy {
     std::uint64_t retained_byte_budget=0,maximum_history_intervals=0;
 };
@@ -83,6 +84,9 @@ public:
     // reply (token, status); empty otherwise.
     using TransactionSelection=std::function<MtpSelectionPrefix(std::span<const ExecutionBufferAddress>,std::span<const HipGreedyRowsReply>)>;
     void set_transaction_selection(TransactionSelection);
+    // Called on the eager producer after the last head launch and before its fence.
+    using DeviceAcceptance=std::function<void(const HipGreedyRowsReply*,const GdnWindowControl*,void*)>;
+    void set_device_acceptance(DeviceAcceptance);
 private:
     friend class HipKnownPrefixWindow;
     friend class HipMtpTargetWindowBatch;
@@ -95,6 +99,7 @@ private:
     void preflight_row(const ExecutionDispatchContext&) const;
     void record_row(const ExecutionDispatchContext&);
     void completed_before_publish();
+    void enqueue_device_acceptance(const GdnWindowControl*);
     // Host-mapped replies the window head rows fill (null: per-row selectors).
     void use_device_greedy(const HipGreedyRowsReply* replies) noexcept;
     [[nodiscard]] HipMtpTargetWindowBatch seal(const SerialSessionContext&);

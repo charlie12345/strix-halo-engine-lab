@@ -54,6 +54,7 @@ struct HipMtpTargetWindowCapture::Impl {
     const HipGreedyRowsReply* device_greedy=nullptr;
     HipMtpTargetWindowCapture::RowSelection row_selection;
     HipMtpTargetWindowCapture::TransactionSelection transaction_selection;
+    HipMtpTargetWindowCapture::DeviceAcceptance device_acceptance;
     std::vector<MtpDeviceView> snapshots;
     std::shared_ptr<HipMtpTargetWindowBatch::Lease> active;
     std::weak_ptr<const HipMtpTargetWindowBatch::Lease> previous;
@@ -174,6 +175,13 @@ void HipMtpTargetWindowCapture::record_row(const ExecutionDispatchContext& c){
         static_cast<std::size_t>(i.row_bytes),hipMemcpyDeviceToDevice,i.scope.stream));
 }
 void HipMtpTargetWindowCapture::use_device_greedy(const HipGreedyRowsReply* replies) noexcept {impl_->device_greedy=replies;}
+void HipMtpTargetWindowCapture::set_device_acceptance(DeviceAcceptance acceptance) {
+    impl_->device_acceptance=std::move(acceptance);
+}
+void HipMtpTargetWindowCapture::enqueue_device_acceptance(const GdnWindowControl* control) {
+    auto& i=*impl_;
+    if(i.device_acceptance) i.device_acceptance(i.device_greedy,control,i.scope.stream);
+}
 void HipMtpTargetWindowCapture::completed_before_publish(){
     auto& i=*impl_;i.require_pool();require(i.active && std::all_of(i.active->recorded.begin(),i.active->recorded.end(),[](auto x){return x==1U;}),
         "MTP window completed without every wide snapshot");

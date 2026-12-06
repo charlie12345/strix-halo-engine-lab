@@ -573,7 +573,8 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
                     opt.packed_decode_flag, opt.block_scaled_moe_decode,
                     opt.wide_grouped_moe ? lowprec::grouped_decode_capability(lowprec::capabilities(lowprec::Device::sm_120),
                         opt.cuda_fixed_grouped_moe)
-                        : lowprec::GroupedDecodeCapability{}, graphs, advance, opt.speculation}, "config");
+                        : lowprec::GroupedDecodeCapability{}, graphs, advance, opt.speculation,
+                    mini_fused_expert_gemm_identity(opt.tier)}, "config");
             }
             out << opt.kv.receipt() << '\n';
             out << "kv_layout=" << serve::resident_kv_layout(serve::resident_page_rows(opt.kv_paged, mini_kv_form(opt.kv), true)) << '\n';

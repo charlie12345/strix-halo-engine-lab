@@ -233,7 +233,107 @@ static void test_measured_single() {
     check(threw, "a pass that was not measured is refused");
 }
 
+// More than two ranks: the two-rank forms keep their bits, longer lines and meshes are priced from the same stages.
+static void test_many_ranks() {
+    const auto trunk = latent_moe_trunk();
+    const tp::TripCost link{0.034, 3.5e6};
+    for (const std::uint32_t windows : {1U, 3U, 16U}) {
+        for (const double r1 : {243e6, 121e6, 300e6}) {
+            const split::Pass p{windows == 1U ? split::Regime::decode : split::Regime::prefill, windows == 1U ? 1U : 1024U, windows};
+            const split::Costs c{{243e6, r1}, link, 25616.0, true};
+            const auto pair = split::layers(trunk, p, c);
+            const auto chain = split::layers_chain(trunk, p, c, 2U);
+            check(chain.admissible == pair.admissible && chain.cut == pair.cut && chain.trips == pair.trips, "two-rank chain: the pair's cut");
+            check(chain.ms == pair.ms && chain.compute_ms == pair.compute_ms && chain.link_ms == pair.link_ms, "two-rank chain: the pair's bits");
+            check(chain.cuts.size() == 1U && chain.cuts[0] == pair.cut, "two-rank chain: one cut");
+            const split::Group halves[] = {{pair.cut, {0U}}, {trunk.back().layer + 1U, {1U}}};
+            const auto grouped = split::grouped(trunk, p, c, halves);
+            check(grouped.ms == pair.ms && grouped.compute_ms == pair.compute_ms && grouped.link_ms == pair.link_ms, "groups of one rank: the layers bits");
+            const split::Group all[] = {{trunk.back().layer + 1U, {0U, 1U}}};
+            const auto t = split::tensor(trunk, p, c);
+            const auto g1 = split::grouped(trunk, p, c, all);
+            check(g1.ms == t.ms && g1.compute_ms == t.compute_ms && g1.link_ms == t.link_ms && g1.trips == t.trips, "one group: the tensor bits");
+            const auto pl2 = split::plan(trunk, p, c);
+            check(pl2.layers.ms == pair.ms && pl2.layers.cuts.empty(), "plan on two ranks keeps the pair estimate");
+        }
+    }
+    // Three and four ranks: the chosen cuts reach the brute-force optimum of the slowest stage, earliest cuts on ties.
+    const split::Pass win{split::Regime::prefill, 1024U, 8U};
+    const split::Costs c3{{243e6, 200e6, 243e6}, link, 25616.0, true};
+    const auto e3 = split::layers_chain(trunk, win, c3, 3U);
+    const std::uint32_t first = trunk.front().layer, end = trunk.back().layer + 1U;
+    const auto range_ms = [&](std::uint32_t lo, std::uint32_t hi, double rate) {
+        std::vector<split::Stage> part;
+        for (const auto& s : trunk) if (s.layer >= lo && s.layer < hi) part.push_back(s);
+        return split::single_pass_ms(part, win, rate);
+    };
+    double best = 1e300;
+    std::uint32_t ba = 0, bb = 0;
+    for (std::uint32_t a = first + 1U; a < end; ++a)
+        for (std::uint32_t b = a + 1U; b < end; ++b) {
+            const double worst = std::max({range_ms(first, a, c3.rates[0]), range_ms(a, b, c3.rates[1]), range_ms(b, end, c3.rates[2])});
+            if (worst < best) { best = worst; ba = a; bb = b; }
+        }
+    check(e3.admissible && e3.cuts.size() == 2U && e3.cuts[0] == ba && e3.cuts[1] == bb && e3.cut == ba, "three stages: the brute-force cuts");
+    check(e3.trips == 2U && e3.ranks == 3U, "three stages: two hops");
+    const auto e2 = split::layers_chain(trunk, win, c3, 2U);
+    check(e3.compute_ms < e2.compute_ms, "three stages overlap more of a long prompt than two");
+    check(split::plan(trunk, win, c3).layers.cuts.size() == 2U, "plan keeps the faster longer line");
+    split::Costs slow_far = c3;
+    slow_far.hops = {link, tp::TripCost{5.0, 1e5}};
+    check(split::layers_chain(trunk, win, slow_far, 3U).link_ms > e3.link_ms, "a slow second hop is priced from its own link");
+    check(!split::layers_chain(trunk, win, c3, 4U).admissible, "more stages than declared ranks: refused");
+    // Tensor over three ranks: a mesh join is three exchanges in series, one with links that run together, and a
+    // relay carries more bytes per round. Resident slots are priced with the marginal bound (never below two ranks' mean).
+    const split::Pass dec{split::Regime::decode, 1U, 1U};
+    const auto t2 = split::tensor(trunk, dec, split::Costs{{243e6, 243e6}, link, 0.0, true});
+    const auto t3 = split::tensor(trunk, dec, c3);
+    check(t3.trips == 3U * t2.trips && t3.ranks == 3U, "three-rank mesh: three exchanges per join");
+    split::Costs together = c3;
+    together.join_rounds = 1U;
+    const auto t3c = split::tensor(trunk, dec, together);
+    check(t3c.trips == t2.trips && t3c.link_ms < t3.link_ms && t3c.compute_ms == t3.compute_ms, "links that run together: one exchange per join");
+    split::Costs relay = c3;
+    relay.join_rounds = 2U;
+    relay.join_relay = true;
+    const split::Pass wide{split::Regime::prefill, 1024U, 1U};
+    split::Costs two_rounds = c3;
+    two_rounds.join_rounds = 2U;
+    check(split::tensor(trunk, wide, relay).link_ms > split::tensor(trunk, wide, two_rounds).link_ms, "a relay round carries the earlier shares too");
+    auto resident = trunk;
+    bool any = false;
+    for (auto& s : resident)
+        if (s.axis == split::Axis::slots && s.pool >= s.units && s.pool != 0U && s.join == split::Join::slots) { s.resident = true; any = true; }
+    if (any) {
+        const auto r3 = split::tensor(resident, dec, c3);
+        check(std::isfinite(r3.ms) && r3.ms > 0.0 && r3.ranks == 3U, "resident slots on three ranks are priced");
+    }
+    // The marginal bound is never below the exact expectation (two ranks have both).
+    const std::uint32_t halves[2] = {200U, 312U};
+    const auto slope = [](std::uint32_t r, std::uint32_t x) { return (r == 0U ? 1.0 : 0.7) * double(x); };
+    const double exact2 = strix::pair::experts::expected_max2(512U, 200U, 16U, [&](std::uint32_t x) { return slope(0U, x); },
+                                                              [&](std::uint32_t x) { return slope(1U, x); });
+    const double bound2 = strix::pair::experts::expected_max_bound(512U, halves, 16U, slope);
+    check(bound2 >= exact2 - 1e-9 && bound2 <= exact2 + 1e-6 && bound2 > 0.7 * 16.0 * 312.0 / 512.0, "barrier bound: two complementary ranks: the exact expectation (the bound is tight)");
+    split::Costs relay3 = c3;
+    relay3.join_rounds = 4U;
+    relay3.join_relay = true;
+    split::Costs flat4 = c3;
+    flat4.join_rounds = 4U;
+    std::vector<split::Stage> fold(1);
+    fold[0].axis = split::Axis::columns;
+    fold[0].units = 64U;
+    fold[0].bytes = 1e6;
+    fold[0].join = split::Join::reduce;
+    fold[0].join_bytes_per_row = 4096.0;
+    check(split::tensor(fold, wide, relay3).link_ms == split::tensor(fold, wide, flat4).link_ms, "a folded row keeps its size through a relay");
+    const std::uint32_t owned[3] = {100U, 200U, 212U};
+    const double bound = strix::pair::experts::expected_max_bound(512U, owned, 16U, [](std::uint32_t, std::uint32_t x) { return double(x); });
+    check(bound >= 16.0 * 212.0 / 512.0 && bound <= 16.0, "barrier bound: at least the largest mean, at most every slot");
+}
+
 int main() {
+    test_many_ranks();
     test_dense_binding_equivalence();
     test_assign_slots();
     test_slot_join_bitwise();

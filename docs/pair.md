@@ -78,3 +78,15 @@ before relaying. They are not completion latency or native model/state qualifica
 are not yet driven by the declarations, and prefix transfer is unbound; no shipped family declares row invariance.
 DS41's declaration estimates tensor/token capacity; `ds41_serialized_bytes` uses the actual vectors and serializer
 layout for traffic, including framing and short or absent top-k data.
+
+## More than two nodes
+
+The host planners take any number of ranks. `strix/pair/split_plan.hpp` prices a line of N layer stages
+(`layers_chain`: the cuts that minimise the slowest stage), a tensor split whose joins cost one exchange per
+round of the link graph (`Costs::join_rounds`, `join_relay`), and a line of groups that each divide their own
+layers (`grouped`). `strix/pair/planner.hpp` accepts a unit list (`Request::units`) and
+`strix/pair/partition.hpp` turns one declared model (`partition::Spec`) and one declared cluster into the
+partition per phase: layer ranges per rank, the ranks that divide a layer, the head and drafter rank and the
+state owner, with one prediction line to compare with a receipt. Two ranks keep every estimate, hash and
+receipt line bit for bit. These are host predictions: the transports, the collectives and every engine binder
+still run two ranks, so no launcher selects a form over more than two nodes yet.

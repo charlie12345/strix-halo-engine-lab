@@ -42,4 +42,35 @@ __device__ __forceinline__ void cross(const Words& words, unsigned index) {
 }
 #endif
 
+// Self-clearing barrier of a kernel with ONE barrier that a graph replays: `passed` counts the blocks that left the
+// barrier and the last one zeroes both words, so the next launch finds them zero without a clearing node (a block
+// leaves only after every block arrived, and counts itself only after it left: when the count is complete no block
+// still reads `arrived`). Both words are zero before the first launch. Same residency precondition as above; and the
+// device must not run two barrier kernels of different streams at once (each could hold blocks the other waits for).
+struct ClearingWords {
+    unsigned* arrived;
+    unsigned* passed;
+    unsigned blocks;
+};
+
+#if defined(__CUDACC__)
+__device__ __forceinline__ void cross(const ClearingWords& words) {
+    __syncthreads();
+    if (threadIdx.x == 0U && threadIdx.y == 0U && threadIdx.z == 0U) {
+        __threadfence();
+        atomicAdd(words.arrived, 1U);
+        const volatile unsigned* const arrived = words.arrived;
+        while (*arrived < words.blocks) {
+        }
+        __threadfence();
+        if (atomicAdd(words.passed, 1U) + 1U == words.blocks) {
+            *words.passed = 0U;
+            *words.arrived = 0U;
+            __threadfence();
+        }
+    }
+    __syncthreads();
+}
+#endif
+
 }  // namespace strix::cuda::core::visit_barrier

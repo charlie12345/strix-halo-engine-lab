@@ -9,11 +9,13 @@
 #include <atomic>
 #include "strix/device/decode_geometry.hpp"
 #include "dense_mma.hpp"
+#include "bf16_rows_tail.hpp"
 #include "rows_bf16_narrow.cuh"
 #include "core/dense_bf16_narrow_plan.hpp"
 #include "controller_block_cuda.hpp"
 #include "core/controller_mix.hpp"
 #include "core/residual_mix.hpp"
+#include "core/row_transforms.hpp"
 #include "ops/norm/norm_device.hpp"
 #include "../norms/row_math.cuh"
 #include "strix/attn/group_indexer.hpp"
@@ -22,6 +24,7 @@
 
 #include "../common.cuh"
 #include "../step_rows.cuh"
+#include "../visit_barrier.cuh"
 
 #include <algorithm>
 #include <limits>
@@ -104,6 +107,65 @@ __device__ __forceinline__ void split8(const float* xp, bool valid, std::uint32_
     }
 }
 
+// The same split of eight values a row prologue computed (below), instead of eight stored values. split8 keeps its
+// own text: the incumbent kernels' machine code does not move.
+template <int TERMS>
+__device__ __forceinline__ void split_values(const float (&v)[8], std::uint32_t (&t)[3][4]) {
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        t[0][w] = pack_bf16(v[2 * w], v[2 * w + 1]);
+        t[1][w] = t[2][w] = 0;
+        if constexpr (TERMS > 1) {
+            const float r0 = __fsub_rn(v[2 * w], __uint_as_float(t[0][w] << 16));
+            const float r1 = __fsub_rn(v[2 * w + 1], __uint_as_float(t[0][w] & 0xFFFF0000u));
+            t[1][w] = pack_bf16(r0, r1);
+            if constexpr (TERMS > 2)
+                t[2][w] = pack_bf16(__fsub_rn(r0, __uint_as_float(t[1][w] << 16)), __fsub_rn(r1, __uint_as_float(t[1][w] & 0xFFFF0000u)));
+        }
+    }
+}
+
+// Row-local prologue of the activation (a trait of mma_dot): the tile reads the producer's operands and computes the
+// eight values of element index..index + 7 with the producer's own function, instead of reading rows a separate launch
+// stored. NoRowPrologue: the stored activation (the incumbent load).
+struct NoRowPrologue {};
+
+// The sigmoid gate of an output projection (core::row_transforms::Bf16SigmoidProduct, the function of the gate launch).
+// Input = float: the FP32 rows; Input = std::uint16_t: their BF16 image (Bf16SigmoidProductFromImage).
+template <class Input>
+struct SigmoidGatePrologue {
+    const Input* input;
+    const float* gate_logits;
+    __device__ __forceinline__ void load(const float*, std::size_t index, bool valid, float (&v)[8]) const {
+        if constexpr (std::is_same_v<Input, std::uint16_t>) {
+            // The eight image elements and logits as 16-byte loads (index is a multiple of eight, both planes are
+            // 16-byte aligned): the same function on the same values.
+            std::uint16_t image[8];
+            float logits[8];
+            if (valid) {
+                const uint4 words = *reinterpret_cast<const uint4*>(input + index);
+                const float4 lo = reinterpret_cast<const float4*>(gate_logits + index)[0];
+                const float4 hi = reinterpret_cast<const float4*>(gate_logits + index)[1];
+                const std::uint32_t w[4] = {words.x, words.y, words.z, words.w};
+                const float l[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    image[i] = static_cast<std::uint16_t>(w[i >> 1] >> (16 * (i & 1)));
+                    logits[i] = l[i];
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                v[i] = valid ? core::row_transforms::Bf16SigmoidProduct::value(image, logits, static_cast<std::size_t>(i))
+                             : 0.0f;
+        } else {
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                v[i] = valid ? core::row_transforms::Bf16SigmoidProduct::value(input, gate_logits, index + i) : 0.0f;
+        }
+    }
+};
+
 // Raw weight data of one k32 block for the thread's two rows (g and g + 8).
 template <WeightFormat F>
 struct WLoad {
@@ -181,10 +243,12 @@ __device__ __forceinline__ void wload_sp4(WLoad<WeightFormat::bf16>& load, const
 
 // OT output tiles (16 outputs each, at o0 + 16 * ot) share every split activation fragment, so the CTA reads and splits
 // the activation once for OT tiles. Accumulator tot[ot * NT + nt] sees the same (block, nt, step, term) sequence as OT = 1.
-template <WeightFormat F, int NT, int TERMS, int U, bool SplitOutputs = false, bool Sp4 = false, int OT = 1>
+template <WeightFormat F, int NT, int TERMS, int U, bool SplitOutputs = false, bool Sp4 = false, int OT = 1,
+          class Prologue = NoRowPrologue>
 __device__ __forceinline__ void mma_dot(const void* base, std::uint32_t in, std::uint32_t o0, const float* x, std::uint32_t rows, int warp,
                                         int g, int qd, float (&tot)[OT * NT][4], uint4* stg, int lane, bool upper = false,
-                                        int exponent = 0, unsigned outputs = 0U) {
+                                        int exponent = 0, unsigned outputs = 0U,
+                                        [[maybe_unused]] const Prologue prologue = {}) {
     static_assert(OT == 1 || (F == WeightFormat::bf16 && !SplitOutputs && !Sp4));
     const std::uint32_t nkb = in >> 5;
     const bool staged = F == WeightFormat::q8_0 && (in & 255) == 0;  // rows 16 B aligned: stage 16 rows x 8 blocks (272 B each) through smem
@@ -242,7 +306,13 @@ __device__ __forceinline__ void mma_dot(const void* base, std::uint32_t in, std:
             for (int nt = 0; nt < NT; ++nt) {
                 std::uint32_t t[3][4];
                 const std::uint32_t r = nt * 8 + g;
-                split8<TERMS>(x + static_cast<std::size_t>(r) * in + kb * 32 + 8 * qd, r < rows, t);
+                if constexpr (std::is_same_v<Prologue, NoRowPrologue>) {
+                    split8<TERMS>(x + static_cast<std::size_t>(r) * in + kb * 32 + 8 * qd, r < rows, t);
+                } else {
+                    float v[8];
+                    prologue.load(x, static_cast<std::size_t>(r) * in + kb * 32 + 8 * qd, r < rows, v);
+                    split_values<TERMS>(v, t);
+                }
                 float part[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
                 for (int ot = 0; ot < OT; ++ot) {
@@ -271,6 +341,10 @@ __device__ __forceinline__ int warp_id_of(int t) { return t >> 5; }
 // changed nvcc's thread-index range analysis and the legacy SASS.
 // The staging area is reused for reduction. Element e = nt * 128 + o * 8 + c,
 // where o is the output within the tile and c is the activation row within nt.
+// STRIX_MMA_TILE_PROLOGUE: the row prologue argument of the tile's first mma_dot (empty: the stored activation).
+// STRIX_MMA_TILE_STORE(v): the value the tile stores for a completed sum (the incumbent round of RoundBf16).
+#define STRIX_MMA_TILE_PROLOGUE
+#define STRIX_MMA_TILE_STORE(v) (RoundBf16 ? attn::group_indexer::bf16_round(v) : v)
 #define STRIX_MMA_TILE_BODY_WEIGHT(Sp4, Exponent) \
     static_assert(OT == 1 || !FUSED); \
     float a0[OT * NT][4], a1[NT][4]; \
@@ -288,7 +362,7 @@ _Pragma("unroll") \
         if constexpr (FUSED) prefetch_tile<F>(w1, in, o0); \
     } \
     pdl_wait(); \
-    mma_dot<F, NT, TERMS, U, false, Sp4, OT>(wsel, in, o0, x, rows, warp, g, qd, a0, stg, lane, false, Exponent, out); \
+    mma_dot<F, NT, TERMS, U, false, Sp4, OT>(wsel, in, o0, x, rows, warp, g, qd, a0, stg, lane, false, Exponent, out STRIX_MMA_TILE_PROLOGUE); \
     if constexpr (FUSED) { __syncwarp(); mma_dot<F, NT, TERMS, U>(w1, in, o0, x, rows, warp, g, qd, a1, stg, lane); } \
 _Pragma("unroll") \
     for (int ot = 0; ot < OT; ++ot) { \
@@ -318,7 +392,7 @@ _Pragma("unroll") \
         float v = s; \
         if constexpr (FUSED) v = __fmul_rn(cc_silu(s), u); \
         else if (resid != nullptr) v = __fadd_rn(resid[idx], s); \
-        y[idx] = RoundBf16 ? attn::group_indexer::bf16_round(v) : v; \
+        y[idx] = STRIX_MMA_TILE_STORE(v); \
     } \
     }
 
@@ -392,6 +466,85 @@ __global__ void __launch_bounds__(256) mma_kernel(const __grid_constant__ MmaGro
     const bool RoundBf16 = F == WeightFormat::bf16 && job.round_bf16;
     STRIX_MMA_TILE_BODY
 }
+
+// Tail trait of the site kernel below: the decode window convolution of the tile's stored rows. After the tile's
+// store, thread c of the CTA owns output channel o0 + c for every row: core::causal_conv::detail::convolve_channel,
+// the body of the window kernel (convolve_window_store), with its tape store, rounded store, residual add and history
+// commit. `round` is the projection's store round (the function of the separate BF16 round pass).
+template <bool RoundOutput, class Store>
+struct WindowTail {
+    core::ShortConvolution plan;
+    core::causal_conv::Args args;  // input: the projection's stored rows; output: the tail's rows
+    core::causal_conv::TapedStore<Store> store;
+
+    __device__ static __forceinline__ float round(float value) { return weight::scalar_float::bf16_round(value); }
+    __device__ __forceinline__ void finish(std::uint32_t o0, std::uint32_t out) const {
+        __syncthreads();  // every row of the tile's sixteen channels is stored
+        const std::size_t channel = std::size_t{o0} + threadIdx.x;
+        if (threadIdx.x < rows::kTileOut && channel < out)
+            core::causal_conv::detail::convolve_channel<false, true, RoundOutput, false, core::causal_conv::OrderedOps>(
+                plan, args, 0U, channel, 0U, 1U, store);
+    }
+};
+
+// One projection of up to eight rows with a row prologue and a tail (bf16_rows_tail.hpp): the BF16 MMA3 rows tile of
+// mma_kernel (same K chains, same warp fold), whose activation comes from `prologue` and whose stored rows `tail`
+// consumes in the same CTA.
+#undef STRIX_MMA_TILE_PROLOGUE
+#undef STRIX_MMA_TILE_STORE
+#define STRIX_MMA_TILE_PROLOGUE , prologue
+#define STRIX_MMA_TILE_STORE(v) Tail::round(v)
+template <class Prologue, class Tail>
+__global__ void __launch_bounds__(256) mma_rows_site_kernel(MmaArgs ma, const float* x, std::uint32_t in,
+                                                            std::uint32_t rows, const Prologue prologue,
+                                                            const Tail tail) {
+    constexpr auto F = WeightFormat::bf16;
+    constexpr int NT = 1, TERMS = 3, OT = 1;
+    constexpr bool FUSED = false;
+    constexpr const void* w1 = nullptr;
+    constexpr const float* resid = nullptr;
+#include "rows_mma_body.inc"
+    tail.finish(o0, out);
+}
+
+// Persistent visit kernel, two phases of one grid (bf16_rows_tail.hpp, Bf16TailReadNorm): the site kernel above, a grid
+// barrier, then the row-grid read + norm of the next site in CTA r for row r (the text of mix::detail::bank_softmax_rms:
+// mix_body.inc and its norm epilogue; a CTA beyond the rows runs neither loop). Each phase stores what its own launch
+// stores; the barrier gives phase 1 the ordering of a launch boundary.
+template <class Prologue, class Tail, bool Normalized>
+__global__ void __launch_bounds__(256) mma_rows_site_read_norm_kernel(
+    MmaArgs ma, const float* x, std::uint32_t in, std::uint32_t rows, const Prologue prologue, const Tail tail,
+    const cuda::core::visit_barrier::ClearingWords words, const core::residual_mix::TransitionArgs transition) {
+    {
+        constexpr auto F = WeightFormat::bf16;
+        constexpr int NT = 1, TERMS = 3, OT = 1;
+        constexpr bool FUSED = false;
+        constexpr const void* w1 = nullptr;
+        constexpr const float* resid = nullptr;
+#include "rows_mma_body.inc"
+        tail.finish(o0, out);
+    }
+    cuda::core::visit_barrier::cross(words);
+    {
+        namespace residual = ::strix::core::residual_mix;
+        namespace norm = ::strix::ops::norm;
+        using ::strix::cuda::mix::detail::bank_value;
+        using ::strix::cuda::mix::detail::dot_partial;
+        using ::strix::cuda::mix::detail::kLanes;
+        using ::strix::cuda::mix::detail::kPairedLanes;
+        constexpr unsigned kReadNormRegs = residual::kTransitionMaxWidth / kLanes;  // mix_cuda_read_norm.cuh
+        constexpr bool ParallelBanks = false;
+        constexpr bool Masked = false;
+        [[maybe_unused]] const cuda::core::StepRows<1> binding{};
+        const residual::MixArgs& args = transition.mix;
+#include "../mix_body.inc"
+        if (blockIdx.x < args.rows) {
+#include "../mix_read_norm_epilogue.inc"
+        }
+    }
+}
+#undef STRIX_MMA_TILE_PROLOGUE
+#undef STRIX_MMA_TILE_STORE
 
 #undef STRIX_MMA_TILE_BODY
 #undef STRIX_MMA_TILE_BODY_WEIGHT
@@ -638,6 +791,75 @@ cudaError_t dense_sp4t_mma1_rows(const core::Sp4Mma1Rows& group, cudaStream_t st
     if (group.rows <= 16U) return launch.template operator()<2>();
     if (group.rows <= 24U) return launch.template operator()<3>();
     return launch.template operator()<4>();
+}
+
+cudaError_t dense_bf16_mma3_rows_gated_tail(const Bf16GatedTailRows& a, cudaStream_t stream) {
+    if (!bf16_gated_tail_rows_admits(a)) return cudaErrorInvalidValue;
+    static_assert(kBf16TailMaxRows == 8U, "the site kernel is the NT = 1 tile: one CTA holds every row");
+    MmaArgs ma{};
+    const std::uint32_t tiles = a.out / rows::kTileOut;
+    ma.w[0] = a.weights;
+    ma.y[0] = a.output;
+    ma.out[0] = a.out;
+    for (auto& end : ma.tile_end) end = tiles;
+    const device::LaunchGeometry geometry = device::decode_geometry::dense_mma(tiles);
+    const core::causal_conv::Args window{a.rows, a.output, a.taps, nullptr, a.history, a.tail_output};
+    const auto launch = [&]<class Input, class Store>(const Input* input, Store store) {
+        using Tail = WindowTail<true, Store>;
+        return launch_pdl(mma_rows_site_kernel<SigmoidGatePrologue<Input>, Tail>, geometry.grid<dim3>(),
+                          geometry.block<dim3>(), stream, ma, a.attended, a.in, a.rows,
+                          SigmoidGatePrologue<Input>{input, a.gate_logits},
+                          Tail{a.plan, window, {store, a.output, a.tape}});
+    };
+    const auto gated = [&]<class Store>(Store store) {
+        return a.attended_image ? launch(a.attended_image, store) : launch(a.attended, store);
+    };
+    using core::causal_conv::ResidualStore;
+    if (!a.residual) return gated(core::causal_conv::detail::StoreOutput{});
+    if (a.convolution_first)
+        return a.round_sum ? gated(ResidualStore<true, true>{a.residual}) : gated(ResidualStore<true, false>{a.residual});
+    return a.round_sum ? gated(ResidualStore<false, true>{a.residual}) : gated(ResidualStore<false, false>{a.residual});
+}
+
+cudaError_t dense_bf16_mma3_rows_gated_tail_read_norm(const Bf16GatedTailRows& a, const Bf16TailReadNorm& phase,
+                                                      cudaStream_t stream) {
+    if (!bf16_tail_read_norm_admits(a, phase)) return cudaErrorInvalidValue;
+    MmaArgs ma{};
+    const std::uint32_t tiles = a.out / rows::kTileOut;
+    ma.w[0] = a.weights;
+    ma.y[0] = a.output;
+    ma.out[0] = a.out;
+    for (auto& end : ma.tile_end) end = tiles;
+    const device::LaunchGeometry geometry = device::decode_geometry::dense_mma(tiles);
+    const core::causal_conv::Args window{a.rows, a.output, a.taps, nullptr, a.history, a.tail_output};
+    const cuda::core::visit_barrier::ClearingWords words{phase.barrier, phase.barrier + 1, tiles};
+    const auto launch = [&]<bool Normalized, class Input, class Store>(const Input* input, Store store) {
+        using Tail = WindowTail<true, Store>;
+        const auto kernel = mma_rows_site_read_norm_kernel<SigmoidGatePrologue<Input>, Tail, Normalized>;
+        // The barrier needs every CTA of the grid on the device at once.
+        int device = 0, processors = 0, per_processor = 0;
+        if (cudaGetDevice(&device) != cudaSuccess ||
+            cudaDeviceGetAttribute(&processors, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_processor, kernel, 256, 0) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return cudaErrorNotSupported;
+        }
+        if (processors <= 0 || per_processor <= 0 ||
+            !cuda::core::visit_barrier::resident(tiles, static_cast<unsigned>(processors),
+                                                 static_cast<unsigned>(per_processor)))
+            return cudaErrorNotSupported;
+        return launch_pdl(kernel, geometry.grid<dim3>(), geometry.block<dim3>(), stream, ma, a.attended, a.in, a.rows,
+                          SigmoidGatePrologue<Input>{input, a.gate_logits},
+                          Tail{a.plan, window, {store, a.output, a.tape}}, words, phase.transition);
+    };
+    const auto select = [&]<class Input>(const Input* input) {
+        const core::causal_conv::ResidualStore<true, false> store{a.residual};
+        return phase.transition.mix.normalized ? launch.template operator()<true>(input, store)
+                                               : launch.template operator()<false>(input, store);
+    };
+    // The form of an add visit (convolution + residual, unrounded sum); every other tail keeps its two launches.
+    if (!a.residual || !a.convolution_first || a.round_sum) return cudaErrorNotSupported;
+    return a.attended_image ? select(a.attended_image) : select(a.attended);
 }
 
 bool dense_mma_supported(const MmaCall& c) {

@@ -8,6 +8,7 @@ import os
 import struct
 import sys
 import tempfile
+from pathlib import Path
 
 try:
     import numpy as np
@@ -721,8 +722,78 @@ def test_pack_ref_q8_0(tmp):
     print("ok test_pack_ref_q8_0")
 
 
+
+def test_q8hc_recipe(tmp):
+    recipes = Path(cv.__file__).parent / "recipes"
+    work = Path(tmp)
+    hf = str(work / "hf")
+    cv.synthetic_hf(hf)
+    out, ref, mtp = (str(work / name) for name in ("q8hc.gguf", "bf16.gguf", "mtp.gguf"))
+    receipt = work / "receipt.json"
+    assert cv.main([hf, out, "--recipe", str(recipes / "q8hc.json"), "--receipt", str(receipt),
+                    "--mtp-out", mtp]) == 0
+    cv.convert(hf, ref, "bf16")
+    _, tensors = read_gguf(out)
+    _, reference = read_gguf(ref)
+    assert tensors.keys() == reference.keys()
+    for name, old in reference.items():
+        ty, shape, raw = tensors[name]
+        assert shape == old[1], name
+        hc = name.startswith("output_hc_") or ".hc_attn_" in name or ".hc_ffn_" in name
+        if hc or old[0] == cv.GGML_F32:
+            assert (ty, raw) == (old[0], old[2]), name
+        else:
+            assert ty == cv.GGML_Q8_0 and raw == base.quant_q8_0(f32_of(old).reshape(-1, shape[-1])), name
+    rec = json.loads(receipt.read_text(encoding="utf-8"))
+    assert rec["pack"] == "qwen4-strix-q8hc-v1" and rec["ple_type"] == "q8_0"
+    assert rec["main"]["bytes"] == sum(len(t[2]) for t in tensors.values())
+    legacy_mtp = str(work / "legacy-mtp.gguf")
+    cv.convert(hf, out, "q8_0", mtp_out=legacy_mtp, mtp_only=True)
+    assert Path(mtp).read_bytes() == Path(legacy_mtp).read_bytes()
+
+
+def test_g5_recipe(tmp):
+    work = Path(tmp)
+    hf = str(work / "hf")
+    cv.synthetic_hf(hf, expert_width=256)
+    source, legacy, out = (str(work / name) for name in ("source.gguf", "legacy.gguf", "g5.gguf"))
+    cv.convert(hf, source, "q4_k", ple_type="q5_1", raises=cv.parse_expert_raise(
+        "gate_up:q5_k@2-3,down:q5_k@0-1,down:q6_k@2-3", 4))
+    recipe_path = Path(cv.__file__).parent / "recipes" / "g5.json"
+    recipe = cv.read_recipe(recipe_path)
+    assert recipe.id == "qwen4-udplus-g5-q5ple-v1"
+    plan = cv.convert(hf, out, "bf16", plan_only=True, recipe=recipe, recipe_source=source)
+    assert plan["main"]["taken"]["tensors"] == 4  # only downs are in the copy range of this four-block fixture
+    assert not Path(out).exists()
+    data = json.loads(recipe_path.read_text(encoding="utf-8"))
+    data["formats"]["expert_gate_up"]["copy_from_block"] = 2
+    fixture_recipe = work / "g5.json"
+    fixture_recipe.write_text(json.dumps(data), encoding="utf-8")
+    recipe = cv.read_recipe(fixture_recipe)
+    cv.convert(hf, legacy, "q4_k", ple_type="q5_1", take=([source], r"\.ffn_(gate|up|down)_exps\.weight$"),
+               raises=cv.parse_expert_raise("gate_up:q5_k@0-1", 4))
+    rec = cv.convert(hf, out, "bf16", recipe=recipe, recipe_source=source)
+    assert rec["main"]["taken"]["types"] == {"Q5_K": 6, "Q6_K": 2}
+    assert Path(out).read_bytes() == Path(legacy).read_bytes()
+    for kwargs in ({}, {"recipe_source": source, "ple_type": "bf16"}, {"recipe_source": out}):
+        try:
+            cv.convert(hf, out, "bf16", recipe=recipe, plan_only=True, **kwargs)
+        except cv.Refused:
+            pass
+        else:
+            raise AssertionError("recipe accepted conflicting arguments: %r" % kwargs)
+    data["formats"]["ple_table"] = "Q5_K"
+    fixture_recipe.write_text(json.dumps(data), encoding="utf-8")
+    try:
+        cv.read_recipe(fixture_recipe)
+    except cv.Refused:
+        pass
+    else:
+        raise AssertionError("recipe accepted an unsupported PLE format")
+
+
 def main():
-    for fn in (test_kquant_dequant, test_pack_ref_q8_0, test_expert_raise, test_q8_expert_layers, test_take_from, test_ref_tools, test_golden_compare, test_ref_quantizers, test_iq4_nl, test_layout, test_refusals, test_tokenizer_merge_rule):
+    for fn in (test_q8hc_recipe, test_g5_recipe, test_kquant_dequant, test_pack_ref_q8_0, test_expert_raise, test_q8_expert_layers, test_take_from, test_ref_tools, test_golden_compare, test_ref_quantizers, test_iq4_nl, test_layout, test_refusals, test_tokenizer_merge_rule):
         with tempfile.TemporaryDirectory() as tmp:
             fn(tmp)
         print("PASS", fn.__name__)

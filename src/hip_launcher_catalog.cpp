@@ -261,6 +261,7 @@ HipHyperMixLauncherConfig with_ext(HipHyperMixLauncherConfig hyper, const HipLau
 }
 HipMoeExpertsLauncherConfig with_ext(HipMoeExpertsLauncherConfig experts, const HipLauncherCatalogConfig& catalog) {
     experts.wave_rows = catalog.moe_wave_rows;
+    experts.decode_bf16_dot2 = catalog.moe_decode_dot2;
     experts.wave_pair = catalog.moe_wave_rows && catalog.moe_wave_pair;
     return experts;
 }

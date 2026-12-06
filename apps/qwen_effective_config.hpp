@@ -805,7 +805,9 @@ inline PromptRoute resolve_prompt_route(Options& candidate, const Environment& r
     // loop), else MoE runs its serial kernel per row. The qualified route keeps its union.
     candidate.known_prefix_expert_union = !candidate.lever_capability_applied || candidate.prompt_grouped_moe;
     candidate.known_window_router_rows = true;
-    candidate.known_prefix_output_policy = KnownWindowOutputPolicy::terminal_row;
+    // Scoring observes every row of the same prompt computation.
+    candidate.known_prefix_output_policy = candidate.teacher_prompt_route
+        ? KnownWindowOutputPolicy::all_rows : KnownWindowOutputPolicy::terminal_row;
     for (const auto rows : prompt_route_ladder)
         if (rows <= shape.prompt_rows) { candidate.known_prefix_prefill_rows = rows; break; }
     const bool explicit_t16k = env_is(requested, "STRIX_QPF2K_T16K", "1");
@@ -943,6 +945,10 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
         if (o.mtp_native_bundle && o.mtp.enabled && !o.known_prefix_window && !o.http_serve)
             throw std::invalid_argument("automatic prompt route declined with the drafter bundle (" + reason + ")");
         result.reason = std::move(reason);
+        if (o.teacher_prompt_route) {
+            result.error = "teacher prompt route not admitted: " + result.reason;
+            return result;
+        }
         if (!baseline) inject(qpf2k::Organization{qpf2k::historical_items |
             (single_session_mtp ? qpf2k::bit(qpf2k::Item::dispatch_fuse) : 0U), ~0U});
         if (o.prefill_profile_deferred && !o.numerical_profile_explicit && capabilities.a8_runtime) o.numerical_profile = dense_a8_profile;
@@ -995,8 +1001,10 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
     const bool bundle_default = o.mtp_native_bundle && !o.route_owned_beyond_mtp;
     if ((o.route_owned && !bundle_default) || o.any_low_level_flag || o.known_prefix_window || o.prompt_lookup || o.http_serve ||
         o.prefix_cache_roundtrip || !o.serving_prefix_files.empty() || ((o.mtp.supplied || o.mtp.enabled) && !bundle_default) ||
-        !o.mtp.cohort.empty() || o.teacher_forced_score ||
+        !o.mtp.cohort.empty() || (o.teacher_forced_score && !o.teacher_prompt_route) ||
         !o.raw_recording_path.empty() || !o.validation_final_state_path.empty()) return decline("explicit-route");
+    if (o.teacher_prompt_route && (env_is(request.environment, "STRIX_SERVE_PREFILL", "0") ||
+        env_is(request.environment, "STRIX_SERVE_ROUTE", "0"))) return decline("served-prompt-route-disabled");
     if (explicit_execution_control(request.environment)) return decline("explicit-diagnostic-or-execution-control");
     if (!automatic_prompt_route_disabled(o, request.environment).empty()) return decline("feature-disabled");
     if (o.tokens.size() < 16U || !o.generate_tokens) return decline("prompt-not-eligible");
@@ -1015,7 +1023,14 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
     if (!organization.automatic_applied) return decline(organization.reason);
     if (capability_prompt && !capability_prompt_resolved(candidate)) return decline("capability-prompt-not-applied");
     try {
-        const auto route = resolve_prompt_route(candidate, request.environment, capabilities, {candidate.tokens.size()});
+        // An explicit scoring context sizes the owner as in serving. With no context override, use the
+        // single-request owner; either way use the same tiled arithmetic and retain the actual tile in the receipt.
+        PromptRouteShape shape{candidate.tokens.size()};
+        if (candidate.teacher_prompt_route) {
+            if (candidate.context_explicit) shape.prompt_rows = std::min(candidate.context_tokens, model.max_position_embeddings);
+            shape.t16k_allowed = !env_is(request.environment, "STRIX_SERVE_T16K", "0");
+        }
+        const auto route = resolve_prompt_route(candidate, request.environment, capabilities, shape);
         const bool explicit_t16k = route.t16k_policy_source == OptionSource::explicit_value;
         result.t16k_policy_source = route.t16k_policy_source;
         result.arithmetic_fallback = route.arithmetic_fallback;
@@ -1026,7 +1041,7 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
         constexpr std::uint64_t mib = 1024U * 1024U, gib = 1024U * mib;
         const auto uma = std::min(120U * gib, *memory.available) / mib * mib;
         const auto scale = [&](std::uint64_t ceiling) { return (uma / mib * ceiling / 120U) * mib; };
-        candidate.known_prefill_workspace_budget = scale(8U);
+        candidate.known_prefill_workspace_budget = candidate.teacher_prompt_route ? uma : scale(8U);
         candidate.known_prefill_metadata_budget = scale(1U);
         candidate.known_prefill_uma_budget = uma;
         candidate.known_prefill_host_headroom = std::max(gib, scale(4U));
@@ -1041,7 +1056,7 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
             candidate = primary;
             result.arithmetic_fallback = arithmetic_fallback;
             candidate.known_prefix_prefill_rows = rows;
-            if (rows == 2048U && rows != primary_rows) {
+            if (rows == 2048U && rows != primary_rows && !candidate.teacher_prompt_route) {
                 candidate.known_prefix_tail_rows = {256U,16U};
                 candidate.known_prefix_ladder_tail_rows = candidate.known_prefix_tail_rows;
             }
@@ -1157,7 +1172,7 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
               catch (const std::runtime_error&) { failed_reason = "insufficient-memory"; }
               catch (const std::exception& error) {
                   failed_reason = "candidate-not-admitted";
-                  if (bundle_default) failed_reason += std::string(": ") + error.what();
+                  if (bundle_default || o.teacher_prompt_route) failed_reason += std::string(": ") + error.what();
               }
             if (!result.tile_fallback.empty()) result.tile_fallback += ',';
             result.tile_fallback += "T" + std::to_string(rows) + ':' + failed_reason;
@@ -1166,7 +1181,8 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
     } catch (const std::overflow_error&) { return decline("memory-overflow"); }
       catch (const std::runtime_error&) { return decline("insufficient-memory"); }
       catch (const std::exception& error) {
-          return decline(bundle_default ? std::string("candidate-not-admitted: ") + error.what() : "candidate-not-admitted");
+          return decline(bundle_default || o.teacher_prompt_route ? std::string("candidate-not-admitted: ") + error.what()
+                                                                 : "candidate-not-admitted");
       }
     return result;
 }
@@ -2074,6 +2090,18 @@ inline bool moe_da16_writer_supported(const ModelContract& model, const ModelMan
     }
     return geometry && formats;
 }
+inline void resolve_moe_decode_dot2(Options& o, bool gfx1151, bool paired, std::string& error) {
+    o.moe_decode_dot2 = false;
+    const auto* dot2 = o.product_profile.find("moe_decode_dot2");
+    if (!dot2 || dot2->value != "1" || !(profile::applied(dot2->status) ||
+        dot2->status == profile::Status::explicit_env || dot2->status == profile::Status::explicit_cli)) return;
+    const auto tier = o.product_profile.profile;
+    o.moe_decode_dot2 = (tier == profile::Name::fast || tier == profile::Name::turbo) && !o.baseline &&
+        gfx1151 && o.moe_wave_rows && !o.mtp.enabled && (!o.http_serve || pinned_http_single_route(o)) &&
+        !o.http_batch && o.serving_tensor_cohort_rows == 1U && o.serving_concurrency == 1U && !paired;
+    if (!o.moe_decode_dot2)
+        error = "STRIX_MOE_DECODE_DOT2=1 requires FAST/TURBO serial wave-row decode on gfx1151 without MTP";
+}
 inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
     const ModelContract& model, const gguf::FileInfo& info, const ModelManifest& manifest,
     std::string_view content, const PrefillCapabilities& capabilities, const PrefillMemory& memory) {
@@ -2172,6 +2200,7 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
         result.environment[std::string(profile::turbo::kCacheNamespaceEnv)] = o.product_profile.cache_namespace();
         break;
     }
+    resolve_moe_decode_dot2(o, capabilities.target_qualified, request.paired_prefill, result.error);
     const auto direct=moe_direct_b_policy(o,result.environment,manifest,capabilities.fp16_operands);
     o.prefill_moe_direct_b_requested=direct.requested;
     o.prefill_moe_direct_b=direct.effective;
@@ -2588,6 +2617,7 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
         << "\",\"prefill_profile\":\"" << numerical_profile_name(numerical_profile_pair(o).prefill) << "\",\"numerical_profile_pair_identity\":" << numerical_profile_pair_identity(numerical_profile_pair(o))
         << (o.prefill_moe_direct_b_requested ? ",\"prefill_moe_direct_b\":"+moe_direct_b_json(true,o.prefill_moe_direct_b,
             o.prefill_moe_direct_b_reason,o.prefill_moe_direct_b_bytes) : std::string{})
+        << (o.moe_decode_dot2 ? ",\"moe_decode_dot2\":true" : "")
         << ",\"prefill_moe_route_bf16\":" << (o.prefill_moe_route_bf16 ? "true" : "false")
         << ",\"prefill_storage_identity\":" << ((numerical_profile_pair(o).fast_components & kFastPrefillMoe) ?
             serve::Json(moe_prefill_storage_name(o.prefill_moe_route_bf16)).dump() : "null")

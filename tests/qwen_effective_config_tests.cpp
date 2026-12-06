@@ -29,6 +29,7 @@
 #include "../apps/http_slot_capacity.hpp"
 #include "../apps/qwen_tiled_prompt_plan.hpp"
 #include "strix/moe_route_bf16.hpp"
+#include "../src/moe_core/hip_bf16_dot2.hpp"
 #include "strix/dist/communicator.hpp"
 #include "strix/qwen_prefill_pair.hpp"
 #include "strix/serve/deployment.hpp"
@@ -1543,6 +1544,10 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
     auto no_union=owners; no_union.known_prefix_expert_union=false;
     const auto no_csr=qwen_prefill_external_memory(no_union,model);
     expect(!no_csr.csr_fixed && !no_csr.csr_variants,"non-union owner has no CSR allocation");
+    auto grouped=owners; grouped.prompt_grouped_moe=true;
+    const auto grouped_external=qwen_prefill_external_memory(grouped,model);
+    expect(!grouped_external.csr_fixed && !grouped_external.csr_variants && grouped_external.host==no_csr.host,
+        "exact grouped MoE lists are charged in the physical arena only");
     auto small_owners=owners; small_owners.known_prefix_prefill_rows=4096;
     expect(qwen_prefill_external_memory(small_owners,model).host<with_tails.host,
         "smaller T reduces actual owner storage");
@@ -4373,6 +4378,36 @@ int main(int argc, char** arguments) {
             explicit_config.environment.contains(key), "explicit cap9 still reaches the launcher's hard refusal");
     }
     {
+        static_assert(moe_core::pack_bf16_pair(0x3f80U, 0xbf80U) == 0xbf803f80U);
+        constexpr auto dot2_key = "STRIX_MOE_DECODE_DOT2";
+        for (const auto tier : {profile::Name::standard, profile::Name::fast, profile::Name::turbo}) {
+            for (const bool on : {false, true}) {
+                qwen::profile::Inputs inputs;
+                inputs.env = [=](const char* name) -> const char* {
+                    return std::string_view(name) == dot2_key ? (on ? "1" : "0") : nullptr;
+                };
+                auto cli = request.options;
+                cli.product_profile = qwen::profile::resolve(tier, inputs);
+                cli.moe_wave_rows = true;
+                auto http = cli;
+                http.http_serve = http.http_batch_explicit = true;
+                std::string cli_error, http_error;
+                resolve_moe_decode_dot2(cli, true, false, cli_error);
+                resolve_moe_decode_dot2(http, true, false, http_error);
+                const bool admitted = on && tier != profile::Name::standard;
+                expect(cli.moe_decode_dot2 == admitted && http.moe_decode_dot2 == admitted &&
+                    cli_error == http_error, "decode DOT2 tier, override and single CLI/HTTP parity");
+                if (!admitted) continue;
+                resolve_moe_decode_dot2(http, false, false, http_error);
+                expect(!http.moe_decode_dot2 && !http_error.empty(), "DOT2 requires a gfx1151 binding");
+                http_error.clear();
+                http.mtp.enabled = true;
+                resolve_moe_decode_dot2(http, true, false, http_error);
+                expect(!http.moe_decode_dot2 && !http_error.empty(), "DOT2 refuses speculative verify");
+            }
+        }
+    }
+    {
         constexpr auto candidate_key = "STRIX_QPF2K_MOE_ROUTE_BF16";
         const auto base = resolve(request,memory);
         expect(!base.options.prefill_moe_route_bf16 && base.error.empty(),"route BF16 default off");
@@ -4443,6 +4478,29 @@ int main(int argc, char** arguments) {
                 moe_prefill_storage_identity(true) != moe_prefill_storage_identity(false),"route BF16 distinct composed identity");
             expect(effective_config_json(got).find("\"prefill_moe_route_bf16\":true") != std::string::npos &&
                 effective_config_json(got).find("needs qualification") != std::string::npos,"candidate inspection disclosure");
+        }
+        expect(moe_route_row_bytes(2560U, 10U, true) * 2U == moe_route_row_bytes(2560U, 10U, false) &&
+            moe_route_row_bytes(1536U, 16U, true) == 49152U, "BF16 slot pitch is descriptor-sized");
+        for (const auto tier : {qwen::profile::Name::fast, qwen::profile::Name::turbo}) {
+            qwen::profile::Inputs inputs;
+            inputs.env = [](const char*) -> const char* { return nullptr; };
+            auto cli = base.options;
+            cli.product_profile_requested = tier;
+            cli.product_profile = qwen::profile::resolve(tier, measured_profile(inputs));
+            auto http = cli;
+            http.http_serve = http.http_batch_explicit = true;
+            http.known_prefix_output_policy = KnownWindowOutputPolicy::terminal_row;
+            http.prefix_cache = http.prefix_batch_cert = false;
+            auto env = base.environment;
+            env[candidate_key] = "1";
+            std::string cli_error, http_error;
+            resolve_moe_route_bf16(cli, env, false, true, cli_error);
+            resolve_moe_route_bf16(http, env, false, true, http_error);
+            expect(cli_error.empty() && http_error.empty() && cli.prefill_moe_route_bf16 && http.prefill_moe_route_bf16 &&
+                numerical_profile_pair(cli) == numerical_profile_pair(http), "single CLI and HTTP use the same tier slot image");
+            http.product_profile_requested = qwen::profile::Name::standard;
+            resolve_moe_route_bf16(http, env, false, true, http_error);
+            expect(!http.prefill_moe_route_bf16, "EXACT keeps FP32 raw dots even with explicit storage request");
         }
         for (const char* off : {"0","0anything"}) {
             auto r=request; r.environment[candidate_key]=off; const auto got=resolve(r,memory);
@@ -4714,6 +4772,16 @@ int main(int argc, char** arguments) {
                     automatic_owner.primary_rows==automatic_prompt.primary_rows &&
                     automatic_owner.t16k_policy_source==automatic_prompt.t16k_policy_source,
                     "automatic T16384 threshold is one rule for both callers");
+            }
+            for (const bool grouped : {false, true}) {
+                Options cli, server;
+                cli.lever_capability_applied = server.lever_capability_applied = true;
+                cli.prompt_grouped_moe = server.prompt_grouped_moe = grouped;
+                (void)resolve_prompt_route(cli, Environment{}, capabilities, PromptRouteShape{1024U});
+                (void)resolve_prompt_route(server, Environment{}, capabilities, PromptRouteShape{1024U, true});
+                expect(cli.known_prefix_expert_union == grouped && server.known_prefix_expert_union == grouped &&
+                    numerical_profile_pair(cli) == numerical_profile_pair(server),
+                    "capability prompt routes use the same explicit grouped MoE policy and arithmetic");
             }
             // CLI sizes the primary tile for this prompt. A server sizes its owner for its capacity.
             for (const auto& [rows, tile] : std::array<std::pair<std::uint32_t, std::uint32_t>, 5>{{

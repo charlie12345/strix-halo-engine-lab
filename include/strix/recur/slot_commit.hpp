@@ -18,7 +18,7 @@ namespace recur {
 __host__ __device__
 #endif
 constexpr GdnWindowControl commit_gdn_slot_prefix(GdnWindowControl previous,
-                                                               std::uint32_t keep) noexcept {
+                                                 std::uint32_t keep) noexcept {
     return {keep, previous.pending_slot ^ static_cast<std::uint32_t>(keep != 0U)};
 }
 

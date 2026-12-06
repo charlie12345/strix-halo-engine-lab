@@ -1965,7 +1965,7 @@ __global__ void rows_prepare_hyper_norm_kernel(Rows rows, const void* norm, std:
         for (std::uint32_t feature = lane; feature < hidden; feature += kThreads) {
             const auto offset = base + feature;
             const float value = qpf2k_mul(qpf2k_scale<Storage>(inverse, load_activation(input, offset)),
-                load_norm_weight(norm, norm_type, offset));
+                load_norm_weight(norm, norm_type, static_cast<std::uint32_t>(offset)));
             normalized[offset] = value;
             const float values[]{value};
             store_hc_down_i8_packet(values, row_codes + offset, row_deltas + offset / 32U, lane);

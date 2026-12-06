@@ -16,6 +16,7 @@
 namespace strix {
 struct HipGreedyRowsReply;
 struct GdnWindowControl;
+struct HipMtpResidentDraft;
 class HipMtpTargetWindowCapture;
 struct HipMtpTargetWindowCapturePolicy;
 struct HipMtpResidentDraft;

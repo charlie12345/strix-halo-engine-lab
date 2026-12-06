@@ -95,21 +95,28 @@ inline bool hc_compact_workspace(const HcMixArgs& a, unsigned stages, bool enabl
 // rows_prepare_hyper_norm + wide2_splitk_hyper_projection<8,Vopd> + wide2_hyper_output<u16,32,RowsFirst> (3 launches).
 // stages (test/timing seam): bit 0 norm, bit 1 projection, bit 2 output (gates), bit 3 split epilogue alone.
 void hc_mix(const HcMixArgs& args, const amdmath::Tables& tables, cudaStream_t stream, unsigned stages = 15U);
+// Decode trait: full normalized workspace, exact FMA schedules, optional unrounded router input.
+void hc_mix_f32(const HcMixArgs& args, const float* input, float* router_input, const amdmath::Tables& tables, cudaStream_t stream);
 
 // embedding_kernel<u16, q8_0>: out[r][f] = bf16(scale * code) of row ids[r] of token_embd (Q8_0 [vocab][2560]).
 void token_embedding(const void* token_embd_q8, const std::uint32_t* ids, std::uint32_t rows, std::uint16_t* out,
     cudaStream_t stream);
 // hyper_expand_kernel<u16>: out[r][s*2560+f] = in[r][f].
 void hyper_expand(const std::uint16_t* in, std::uint32_t rows, std::uint16_t* out, cudaStream_t stream);
+void hyper_expand(const std::uint16_t* in, std::uint32_t rows, float* out, cudaStream_t stream);
+void draft_tap(const float* in, std::uint32_t rows, std::uint16_t* out, cudaStream_t stream);
 // inject_rows_kernel / inject_kernel<u16>: out[r][s*2560+f] = bf16(fma(hidden[r][f], injection[r][s], hyper[r][s*2560+f])).
 void inject(const std::uint16_t* hyper, const std::uint16_t* hidden, const float* injection, std::uint32_t rows,
     std::uint16_t* out, cudaStream_t stream);
+void inject(const float* hyper, const std::uint16_t* hidden, const float* injection, std::uint32_t rows,
+    float* out, cudaStream_t stream);
 // combine_rows_kernel<u16>: out[r][f] = bf16(shared + routed).
 void combine(const std::uint16_t* shared, const std::uint16_t* routed, std::uint32_t rows, std::uint16_t* out,
     cudaStream_t stream);
 
 // lanes_tiles_moe_route_logits_kernel<u16,2,64>: logits[r][e] = fma chain over f = 0..2559 ascending from 0.
 void route_logits(const std::uint16_t* hidden, const float* gate_inp, std::uint32_t rows, float* logits, cudaStream_t stream);
+void route_logits(const float* hidden, const float* gate_inp, std::uint32_t rows, float* logits, cudaStream_t stream);
 // rows_moe_route_select_kernel<wave>: softmax, top-k (ties: lower index), optional renormalisation.
 void route_select(const float* logits, std::uint32_t rows, std::uint32_t top_k, bool normalize, const amdmath::Tables& tables,
     std::uint32_t* ids, float* weights, cudaStream_t stream);

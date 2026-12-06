@@ -86,11 +86,12 @@ void launch_ple_gather_iq4nl(const std::uint8_t* table, std::uint64_t table_rows
 void launch_ple_project(const std::uint16_t* input, std::uint32_t in_stride, std::uint32_t rows, const void* weights,
     std::uint32_t width, std::uint32_t outputs, float* out, std::uint32_t out_stride, cudaStream_t stream);
 
-struct PleTailArgs {
+template <class Stream>
+struct PleTailArgsT {
     float* keys; std::uint32_t key_stride;                 // FP32 [rows][10240]; overwritten by the normalized values
     const float* values; std::uint32_t value_stride;       // FP32 [rows][2560]
-    const std::uint16_t* input; std::uint32_t input_stride;    // BF16 wide residual [rows][10240] (the query)
-    std::uint16_t* output; std::uint32_t output_stride;        // BF16 [rows][10240]; may equal input
+    const Stream* input; std::uint32_t input_stride;       // wide residual [rows][10240] (the query)
+    Stream* output; std::uint32_t output_stride;           // [rows][10240]; may equal input
     std::uint16_t* conv_state;                             // BF16 [10240][9], read then rewritten
     std::uint16_t* const* conv_state_slot;                 // non-null: conv_state is read from this device word instead
     const float* norm_key; const float* norm_query; const float* norm_conv;   // F32 [10240]
@@ -99,7 +100,10 @@ struct PleTailArgs {
     std::uint32_t rows;
     float epsilon;                                         // rms_norm_epsilon (1e-6)
 };
+using PleTailArgs = PleTailArgsT<std::uint16_t>;
+using PleTailF32Args = PleTailArgsT<float>;
 void launch_ple_tail(const PleTailArgs& args, const amdmath::Tables& tables, cudaStream_t stream);
+void launch_ple_tail(const PleTailF32Args& args, const amdmath::Tables& tables, cudaStream_t stream);
 // PLE conv history after the first `keep` rows of a tail call: `before` = the history before it, keys = that call's
 // normalized keys (the tail rewrites PleTailArgs::keys in place).
 void launch_ple_conv_rollback(const std::uint16_t* before, const float* keys, std::uint32_t key_stride, std::uint32_t keep,

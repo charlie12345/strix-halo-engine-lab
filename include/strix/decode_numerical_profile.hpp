@@ -154,7 +154,12 @@ inline constexpr std::uint32_t kFastPrefillDense8 = 32U, kFastPrefillMoeRouteBF1
 // is outside kFastPrefillKnown (no --prefill-fast-components spelling) and the catalog admits it on any profile.
 inline constexpr std::uint32_t kFastPrefillMoeKQuant = 128U;
 inline constexpr std::uint32_t kFastPrefillMoeBf16Code = 8192U;
-inline constexpr std::uint32_t kFastPrefillCapabilityMoe = kFastPrefillMoeKQuant | kFastPrefillMoeBf16Code;
+// moekquantroute16: the K-quant envelope's down stores each slot dot once-rounded to BF16 (2 B instead of 4 B per value)
+// and its ordered merge reads that image (same slot order, same FP32 fmaf chain). Requires moekquant; the BF16 code
+// operand keeps the FP32 image (its down panel has no compact store).
+inline constexpr std::uint32_t kFastPrefillMoeKQuantRoute16 = 1U << 17U;
+inline constexpr std::uint32_t kFastPrefillCapabilityMoe =
+    kFastPrefillMoeKQuant | kFastPrefillMoeBf16Code | kFastPrefillMoeKQuantRoute16;
 // capf16: the capability prompt route's opt-in FP16 WMMA prompt arithmetic (STRIX_QWEN_CAPABILITY_PROMPT_F16),
 // one bit per launcher family whose kernels admit the contract geometry: GDN in/out, QSA
 // q|k|v/out and shared expert dense Q8_0 projections on the q8_rows FP16 forms (tiled / launch_dense_f16), and the HC
@@ -199,6 +204,8 @@ inline constexpr bool numerical_profile_pair_admitted(NumericalProfilePair pair)
     return (pair.fast_components & ~kFastPrefillCapabilityRoute) == 0U &&
         (!(pair.fast_components & kFastPrefillCapQ8Bf16) || (pair.fast_components & kFastPrefillCapF16)) &&
         (!(pair.fast_components & kFastPrefillMoeBf16Code) || (pair.fast_components & kFastPrefillMoeKQuant)) &&
+        (!(pair.fast_components & kFastPrefillMoeKQuantRoute16) || ((pair.fast_components & kFastPrefillMoeKQuant) &&
+            !(pair.fast_components & kFastPrefillMoeBf16Code))) &&
         (!(pair.fast_components & kFastPrefillCapHcDownI8) || (pair.fast_components & kFastPrefillCapHc)) &&
         (!(pair.fast_components & kFastPrefillCapHcInjectNorm) || (pair.fast_components & kFastPrefillCapHc)) &&
         (!pair.split() || numerical_profile_dense_a8_sibling(pair.decode) == pair.prefill);
@@ -233,6 +240,11 @@ inline constexpr std::uint64_t numerical_profile_pair_identity(NumericalProfileP
     if (pair.fast_components & kFastPrefillMoeBf16Code)
         for (unsigned i = 0; i < 8; ++i) {
             hash ^= (std::uint64_t{0x31304443454f4d50ULL} /* PMOECD01 */ >> (8U * i)) & 0xffU;
+            hash *= 0x100000001b3ULL;
+        }
+    if (pair.fast_components & kFastPrefillMoeKQuantRoute16)
+        for (unsigned i = 0; i < 8; ++i) {
+            hash ^= (std::uint64_t{0x3631524b454f4d50ULL} /* PMOEKR16 */ >> (8U * i)) & 0xffU;
             hash *= 0x100000001b3ULL;
         }
     // Its FP16 WMMA prompt families (capf16) too, per admitted family set; without them the identity is unchanged.

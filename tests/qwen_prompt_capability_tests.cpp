@@ -307,6 +307,39 @@ int main() try {
             "STRIX_QWEN_PROMPT_MOE_WMMA: FAST/TURBO with the grouped MoE only, never EXACT/quality");
         expect((strix::kFastPrefillMoeKQuant & strix::kFastPrefillKnown) == 0U,
             "the prompt MoE WMMA component has no --prefill-fast-components spelling");
+        // Tri-state switch and the regime auto-select (FAST/TURBO, >= 8,192 prompt tokens, K-quant experts only).
+        expect(!qwen_lever::parse_prompt_moe_wmma_switch(nullptr).has_value() &&
+            !qwen_lever::parse_prompt_moe_wmma_switch("").has_value() &&
+            qwen_lever::parse_prompt_moe_wmma_switch("1") == true && qwen_lever::parse_prompt_moe_wmma_switch("0") == false,
+            "STRIX_QWEN_PROMPT_MOE_WMMA: explicit on/off, absent selects by regime");
+        refused = false;
+        try { (void)qwen_lever::parse_prompt_moe_wmma_switch("on"); } catch (const std::invalid_argument&) { refused = true; }
+        expect(refused, "STRIX_QWEN_PROMPT_MOE_WMMA refuses other values");
+        expect(qwen_lever::prompt_moe_wmma_auto(Tier::fast, 8192U, true) &&
+            qwen_lever::prompt_moe_wmma_auto(Tier::turbo, 32768U, true) &&
+            !qwen_lever::prompt_moe_wmma_auto(Tier::fast, 8191U, true) &&
+            !qwen_lever::prompt_moe_wmma_auto(Tier::exact, 32768U, true) &&
+            !qwen_lever::prompt_moe_wmma_auto(Tier::quality, 32768U, true) &&
+            !qwen_lever::prompt_moe_wmma_auto(Tier::turbo, 32768U, false),
+            "prompt MoE WMMA auto: FAST/TURBO from 8,192 tokens on K-quant experts, never EXACT/quality, GSQ or H32");
+        // K-quant BF16 slot image: rides the K-quant envelope with FP16 operands and has its own identity.
+        {
+            const auto profile = strix::DecodeNumericalProfile::exact_v5;
+            const strix::NumericalProfilePair kq{profile, profile, strix::kFastPrefillMoeKQuant};
+            const strix::NumericalProfilePair kq16{profile, profile,
+                strix::kFastPrefillMoeKQuant | strix::kFastPrefillMoeKQuantRoute16};
+            const strix::NumericalProfilePair alone{profile, profile, strix::kFastPrefillMoeKQuantRoute16};
+            const strix::NumericalProfilePair code{profile, profile, strix::kFastPrefillMoeKQuant |
+                strix::kFastPrefillMoeKQuantRoute16 | strix::kFastPrefillMoeBf16Code};
+            expect(strix::numerical_profile_pair_admitted(kq16) && !strix::numerical_profile_pair_admitted(alone) &&
+                !strix::numerical_profile_pair_admitted(code),
+                "K-quant BF16 slot image requires the envelope and refuses the BF16 code operand");
+            expect(strix::numerical_profile_pair_identity(kq16) != strix::numerical_profile_pair_identity(kq),
+                "K-quant BF16 slot image has its own prefill identity");
+            expect((strix::kFastPrefillMoeKQuantRoute16 & strix::kFastPrefillKnown) == 0U &&
+                (strix::kFastPrefillMoeKQuantRoute16 & strix::kFastPrefillCapabilityMoe) != 0U,
+                "K-quant BF16 slot image is a capability-route component");
+        }
         // STRIX_QWEN_CAPABILITY_PROMPT_F16: FAST/TURBO explicit opt-in, never EXACT/quality.
         expect(!qwen_lever::parse_prompt_f16_switch(nullptr).has_value() && !qwen_lever::parse_prompt_f16_switch("").has_value() &&
             qwen_lever::parse_prompt_f16_switch("1") == true && qwen_lever::parse_prompt_f16_switch("0") == false,

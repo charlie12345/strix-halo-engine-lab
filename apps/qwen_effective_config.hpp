@@ -2260,9 +2260,12 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
                                                              "unsupported DA16 geometry or writer format";
         route_error = "MoE route BF16 candidate declined: " + o.prefill_moe_route_bf16_reason;
     }
+    // The capability prompt route's K-quant envelope has its own writer/merge pair for the same storage request.
+    const bool kquant_route16 = resolve_moe_kquant_route16(o, result.environment, manifest);
+    if (kquant_route16) route_error.clear();
     {   // all-on record: BF16 route storage (and with it I8) needs the certified DA16 merge+commit tail
         static const bool noted = [&] {
-            strix::profile::all_on::engaged("STRIX_QPF2K_MOE_ROUTE_BF16", o.prefill_moe_route_bf16,
+            strix::profile::all_on::engaged("STRIX_QPF2K_MOE_ROUTE_BF16", o.prefill_moe_route_bf16 || kquant_route16,
                 o.prefill_moe_route_bf16_reason, std::cerr);
             strix::profile::all_on::engaged("STRIX_PREFILL_MOE_ROUTE_I8", o.prefill_moe_route_bf16,
                 "needs MoE route BF16 storage", std::cerr);
@@ -2270,7 +2273,7 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
         }();
         (void)noted;
     }
-    if (profile_route && !o.prefill_moe_route_bf16) {
+    if (profile_route && !o.prefill_moe_route_bf16 && !kquant_route16) {
         for (auto& entry : o.product_profile.entries) if (entry.lever->name == "moe_route_bf16") {
             entry.status = qwen::profile::Status::pending;
             entry.target = std::string(entry.lever->target);
@@ -2753,6 +2756,8 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
         << ",\"prefill_storage_identity_hash\":" << ((numerical_profile_pair(o).fast_components & kFastPrefillMoe) ?
             std::to_string(moe_prefill_storage_identity(o.prefill_moe_route_bf16)) : "null")
         << ",\"prefill_moe_route_bf16_reason\":" << serve::Json(o.prefill_moe_route_bf16_reason).dump()
+        << ",\"prompt_moe_kquant_route16\":"
+        << ((o.prompt_moe_components & kFastPrefillMoeKQuantRoute16) ? "true" : "false")
         << ",\"prefill_fast_components\":" << numerical_profile_pair(o).fast_components
         << ",\"tails\":[";
     for (std::size_t i = 0; i < o.known_prefix_tail_rows.size(); ++i) out << (i ? "," : "") << o.known_prefix_tail_rows[i];

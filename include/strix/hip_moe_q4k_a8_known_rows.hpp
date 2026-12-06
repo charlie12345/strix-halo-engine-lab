@@ -124,6 +124,9 @@ PrefillKernelForm prefill_kernel_form(const Request&, unsigned down_type, int fo
 // expert); the GSQ FP16 kernels run it masked with gsq_f16_tune_mask (batch-major bit 1, A16 image bit 4, diagnostics).
 unsigned prefill_effective_tune(const Request&, unsigned count, unsigned down_type, int form);
 inline constexpr unsigned gsq_f16_tune_mask = 2U | 16U | 256U | 512U | 1024U;
+// H32 IQ4_NL (type 201) grouped FP16 kernels: the batch-major bit only. Per-assignment results do not depend on the batch
+// composition, so tune 2 and tune 0 give the same bits; the A16 image (bit 4) would skip the H32 rotation.
+inline constexpr unsigned h32_f16_tune_mask = 2U;
 std::array<unsigned long long,9> fast_dequant_selftest(unsigned long long seed,unsigned blocks);
 // GSQ Q2_0 decoders of the prefill kernels (FP16 TPC 1/2, iu8 operands) against the reference values on rows of 64
 // blocks covering every FP16 scale pattern and every code byte per position: {FP16 words, differing, NaN references,
@@ -137,7 +140,7 @@ std::array<unsigned long long,5> gsq_iq_decode_selftest(std::uint32_t type,unsig
 void set_prefill_core2(int core);
 // qpf2k/moe-mi test hook: overrides STRIX_QPF2K_MOE_ROUTE (bit 1 CSR v2, bit 2 prologue v2; -1 = use the environment).
 void set_prefill_route(int bits);
-// qpf2k/moe-mi test hook: overrides STRIX_QPF2K_MOE_DA16 (1 = FP16 down operand image written by the last gate/up tile; -1 = environment).
+// qpf2k/moe-mi test hook: overrides STRIX_QPF2K_MOE_DA16 (1 = FP16 down operand image written by the last gate/up tile, K-quant and GSQ FP16 prefill; -1 = environment).
 void set_prefill_da16(int on);
 // Test hook: overrides STRIX_QPF2K_MOE_DA16_ISSUE (1 = uniform DA16 activation issue, 0 = masked issue; -1 = environment, automatic when unset).
 void set_prefill_da16_issue(int on);
@@ -224,6 +227,10 @@ struct KQuantPromptRows {
     StridedRows<void> output;       // BF16 [hidden]
     unsigned* status_or = nullptr;  // optional: OR of the rows' envelope status words (caller clears it; nonzero = failed)
     KQuantPromptOperand operand = KQuantPromptOperand::F16Product;
+    // BF16 slot image (FAST/TURBO storage, kFastPrefillMoeKQuantRoute16): the down stores each raw slot dot once-rounded
+    // to BF16 (RNE, NaN kept) in [K][hidden] per row (2 B per value instead of 4 B) and the ordered merge reads it with
+    // the same slot order and FP32 fmaf chain. F16Product operand, non-H32 triplets only (kquant_prompt_supported).
+    bool route_bf16 = false;
 };
 [[nodiscard]] bool kquant_prompt_supported(const KQuantPromptRows&) noexcept;
 // Supported and reserved for its geometry and row count (what enqueue_kquant_prompt requires).

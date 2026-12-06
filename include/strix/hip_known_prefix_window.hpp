@@ -18,6 +18,7 @@ struct HipGreedyRowsReply;
 struct GdnWindowControl;
 class HipMtpTargetWindowCapture;
 struct HipMtpTargetWindowCapturePolicy;
+struct HipMtpResidentDraft;
 struct HipMtpTargetWindowExecution;
 class HipKnownPrefixWindow;
 // One session's window in a cohort: its own idle closed owner of the session's row count, its

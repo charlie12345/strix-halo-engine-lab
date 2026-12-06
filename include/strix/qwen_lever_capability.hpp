@@ -109,6 +109,24 @@ enum class Tier : std::uint8_t { exact, quality, fast, turbo };
 [[nodiscard]] constexpr bool prompt_moe_wmma(bool requested, bool grouped_moe, Tier tier) noexcept {
     return requested && grouped_moe && (tier == Tier::fast || tier == Tier::turbo);
 }
+// STRIX_QWEN_PROMPT_MOE_WMMA: 1 = on, 0 = off, unset/empty = the regime auto-select below. Any other value is refused.
+[[nodiscard]] inline std::optional<bool> parse_prompt_moe_wmma_switch(const char* value) {
+    if (!value || !*value) return std::nullopt;
+    if (std::string_view(value) == "1") return true;
+    if (std::string_view(value) == "0") return false;
+    throw std::invalid_argument("STRIX_QWEN_PROMPT_MOE_WMMA must be 0 or 1");
+}
+// Regime auto-select of the K-quant envelope (no explicit switch): FAST and TURBO prompts (CLI prompt length, or the
+// serving context bound) of at least kPromptMoeWmmaAutoMinTokens on a K-quant expert file (not H32: its WMMA form has
+// no timing receipt and stays an explicit opt-in). Receipt: allin50-q4 (Qwen4 35B-A3B K-quant, gfx1151, p8192 FAST,
+// all-on 14672 ms vs all-on minus the envelope 31935 ms). Longer prompts run the same per-pass kernels in more passes
+// of kquant_prompt_pass_rows() rows; shorter prompts have no receipt and keep the exact grouped chain.
+inline constexpr std::uint64_t kPromptMoeWmmaAutoMinTokens = 8192U;
+// kquant_experts: every routed expert layer is a K-quant triplet the envelope admits (gate == up in Q4_K|Q5_K, down
+// Q4_K|Q5_K|Q6_K); GSQ, Q8 and H32 expert files never auto-select.
+[[nodiscard]] constexpr bool prompt_moe_wmma_auto(Tier tier, std::uint64_t max_prompt_tokens, bool kquant_experts) noexcept {
+    return (tier == Tier::fast || tier == Tier::turbo) && kquant_experts && max_prompt_tokens >= kPromptMoeWmmaAutoMinTokens;
+}
 
 [[nodiscard]] constexpr std::uint32_t prompt_moe_components(bool envelope, bool code, Tier tier) noexcept {
     if (!prompt_moe_wmma(envelope, true, tier)) return 0U;

@@ -3555,13 +3555,21 @@ ExactKnownRows prepare_exact_known_rows(std::span<const ExecutionDispatchContext
         validate_execution_memory_binding(row.execution_identity, *row.arena, *row.resources->scratch);
         p[r] = prepare_moe_experts(row, const_cast<HipMoeExpertsLauncherConfig*>(&config));
         const auto& t = p[r].tensors;
-        // The layer's chain is launch_typed's: moe-wave-rows when configured and its kinds admit the layer.
-        if (r == 0U) out.wave = config.wave_rows && !t.fused_gate_up &&
+        // The layer's chain is launch_typed's: moe-wave-rows when configured and its kinds admit the layer. A full-T H32
+        // union (admitted for the WMMA prompt envelope, no exact grouped scratch) falls back to launch_typed per row:
+        // the per-token wave rows of the serial step, the same kernels and bits as the row loop.
+        const bool h32_prefill = prefill && moe_core::h32::paired(t.gate.manifest->ggml_type, t.up.manifest->ggml_type,
+            t.down.manifest->ggml_type);
+        if (r == 0U) out.wave = config.wave_rows && !t.fused_gate_up && !h32_prefill &&
             wave_rows_kinds(t.gate.manifest->ggml_type, t.up.manifest->ggml_type, t.down.manifest->ggml_type);
         if (t.fused_gate_up || t.gate.runtime->address != p[0].tensors.gate.runtime->address ||
             t.up.runtime->address != p[0].tensors.up.runtime->address ||
             t.down.runtime->address != p[0].tensors.down.runtime->address)
             throw std::invalid_argument("known-window exact routed rows require separate gate/up of one layer");
+        // The H32 per-token fallback runs launch_typed's wave rows on each row's own temporary.
+        if (h32_prefill && config.wave_rows && p[r].temporary.bytes < wave_rows_slots_offset(config.intermediate_size,
+                config.hidden_size) + 2ULL * config.top_k * config.intermediate_size * sizeof(float))
+            throw std::invalid_argument("known-window H32 prefill rows require the wave-rows workspace");
         if (!out.wave) continue;
         if (prefill || t.gate.manifest->ggml_type != t.up.manifest->ggml_type ||
             !exact_rows_down_kind(weight_kind(t.down.manifest->ggml_type)) ||
@@ -3651,7 +3659,9 @@ void exact_serial_rows_enqueue(const HipMoeExpertsLauncherConfig& config, const 
     STRIX_HIP_LAUNCH_GGL(Wave32, exact_rows_summary_kernel, dim3(1), dim3(32), 0, stream, at(x.layout.offsets), at(x.layout.pairs),
         E, K, count - summary_first, summary_active, status, reinterpret_cast<q51_known_rows::Summary*>(x.arena), counts);
     check_hip(hipGetLastError(), "known-window exact routed rows summary");
-    if (x.serial.base) {
+    const auto& t0 = x.rows.front().tensors;
+    const bool h32 = moe_core::h32::paired(t0.gate.manifest->ggml_type, t0.up.manifest->ggml_type, t0.down.manifest->ggml_type);
+    if (x.serial.base && !h32) {
         auto* scratch = reinterpret_cast<void*>(x.serial.base);
         for (std::uint32_t first = 0; first < active; first += x.serial.chunk_rows)
             enqueue_exact_grouped_moe<std::uint16_t>(config, std::min(x.serial.chunk_rows, active - first),
@@ -3757,7 +3767,7 @@ static bool kquant_prompt_selected(const HipMoeExpertsLauncherConfig& config, co
         config.prefill_moe_route_prune.active() ? "route prune" : nullptr;
     if (why) {
         // The process decline log keeps one row per distinct reason (strix-decline/v1).
-        profile::record_decline({"STRIX_QWEN_PROMPT_MOE_WMMA", "1", "exact chain", profile::DeclineOrigin::backend, "",
+        profile::record_decline({"STRIX_QWEN_PROMPT_MOE_WMMA", "on", "exact chain", profile::DeclineOrigin::backend, "",
                                  std::string("phase=prefill ") + why},
                                 std::cerr);
     }
@@ -3791,6 +3801,11 @@ void moe_experts_known_prefill_exact_rows_launch(std::span<const ExecutionDispat
     p.status_or = status;
     if (config.prompt_kquant_bf16_code)
         p.operand = moe_q4k_a8::known_rows::KQuantPromptOperand::Bf16CodeScale;
+    else if (config.prompt_kquant_route16) {
+        // The resolver admitted the storage; a layer outside its contract (H32 triplet) keeps the FP32 image.
+        p.route_bf16 = true;
+        if (!moe_q4k_a8::known_rows::kquant_prompt_supported(p)) p.route_bf16 = false;
+    }
     moe_q4k_a8::known_rows::enqueue_kquant_prompt(p, stream);
     enqueue_deferred_moe_status(status, DeferredMoeDomain::legacy);
 #else

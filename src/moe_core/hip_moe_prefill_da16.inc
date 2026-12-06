@@ -76,7 +76,8 @@ inline unsigned* da16_counters(bool setup = false) {
         "DA16 counters",setup,true));
 }
 // Gate/up: the base body (project_f16x_body, the same source the base kernel includes, Core 0) for (blockIdx.y, blockIdx.x),
-// then the arrival count; the last arriving tile of the batch writes the batch's FP16 image.
+// then the arrival count; the last arriving tile of the batch writes the batch's FP16 image (da16_write_batch_image,
+// moe_core/hip_moe_da16_image_writer.inc, shared with the GSQ f16g gate/up).
 // Reuse (MoE header reuse, STRIX_QPF2K_MOE_HDR): the body skips reloading the superblock header / Q5_K qh words that the
 // register stage already holds (hip_moe_f16x_project_body.inc); the base kernel instantiates Reuse = false.
 // Clamp (K-quant envelope, clamped routed experts): project_prefill_f16x_clamped's body (project_f16x_body_clamped, Q4_K).
@@ -90,36 +91,11 @@ __device__ __forceinline__ void project_prefill_f16x_da16_entry(const unsigned c
     __shared__ unsigned last;
     __shared__ float scale_of[Tile::Batch];
     if constexpr(Listed)if(blockIdx.y>=list[0])return;
-    const unsigned batch=Listed?list[1U+blockIdx.y]:blockIdx.y,t=threadIdx.x;
+    const unsigned batch=Listed?list[1U+blockIdx.y]:blockIdx.y;
     if constexpr(Clamp)project_f16x_body_clamped<Tune,Reuse,Tile>(gate,up,view,hidden,outputs,a16,batch,blockIdx.x,sb,rows,swiglu_limit);
     else{(void)swiglu_limit;project_f16x_body<Q5K,Tune,0U,Reuse,Tag,Tile>(gate,up,view,hidden,outputs,a16,batch,blockIdx.x,sb,rows);}
-    const auto& csr=view.csr;
-    // The body's own guard (bit 8 masked: it may be set by other CTAs meanwhile, the rest is fixed before the launch).
-    if((csr.summary[0]&~projection_nonfinite)||batch>=csr.summary[2])return;
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE,"agent"); // this CTA's h stores and max |h| atomics before its arrival
-    __syncthreads();
-    if(t==0U)last=__hip_atomic_fetch_add(arrive+batch,1U,__ATOMIC_ACQ_REL,__HIP_MEMORY_SCOPE_AGENT)==gridDim.x-1U?1U:0U;
-    __syncthreads();
-    if(!last)return; // CTA-uniform (LDS)
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE,"agent"); // every tile's h and the final max |h| words
     // rows.row / rows.slot: the body's table of this batch (written before its K loop, never overwritten).
-    const unsigned begin=csr.begins[batch],count=csr.begins[batch+1U]-begin,per=outputs/8U,total=count*per;
-    // The down's a_scale of each (row, slot): ldexpf(1, f16_exponent(final max |h|)) (its rows.exponent, then ldexpf).
-    if(t<count)scale_of[t]=ldexpf(1.0F,f16_exponent(__uint_as_float(static_cast<unsigned>(at(view.down_sums,rows.row[t])[rows.slot[t]]))));
-    __syncthreads();
-    // Two words per thread and trip, both loads issued before either store.
-    for(unsigned i=t;i<total;i+=2U*blockDim.x) {
-        const unsigned j=i+blockDim.x;
-        const bool two=j<total;
-        const unsigned a0=i/per,c0=i%per,a1=two?j/per:a0,c1=two?j%per:c0;
-        const float* h0=at(view.output,rows.row[a0])+2ULL*rows.slot[a0]*outputs+8U*c0;
-        const float* h1=at(view.output,rows.row[a1])+2ULL*rows.slot[a1]*outputs+8U*c1;
-        const uint4 lo0=*reinterpret_cast<const uint4*>(h0),hi0=*reinterpret_cast<const uint4*>(h0+4);
-        uint4 lo1{},hi1{};
-        if(two){lo1=*reinterpret_cast<const uint4*>(h1);hi1=*reinterpret_cast<const uint4*>(h1+4);}
-        image[static_cast<std::size_t>(begin+a0)*per+c0]=f16_from_f32(lo0,hi0,scale_of[a0]);
-        if(two)image[static_cast<std::size_t>(begin+a1)*per+c1]=f16_from_f32(lo1,hi1,scale_of[a1]);
-    }
+    da16_write_batch_image<Tile::Batch>(view,batch,rows,outputs,arrive,image,last,scale_of);
 }
 template<bool Q5K,unsigned Tune>
 __global__ __launch_bounds__((F16TileX<Tune,0U>::Threads)) void project_prefill_f16x_da16(const unsigned char* gate,const unsigned char* up,

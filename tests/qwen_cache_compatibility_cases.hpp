@@ -49,6 +49,8 @@ inline std::string without_added_prefill_reports(std::string text) {
             "early_setup", "eager_code_load", "hip_enable_deferred_loading", "t16k_policy", "profile", "prefill_moe_route_bf16",
             "prefill_storage_identity", "prefill_storage_identity_hash",
             "prefill_moe_route_bf16_reason", "prefill_fast_components",
+            // K-quant prompt envelope BF16 slot-image receipt (additive).
+            "prompt_moe_kquant_route16",
             // Reported for native weights too since the IU4 row-decode/reduction resolver report (additive).
             "turbo_weights",
             // Explicit-only QSA index band request report (default off; additive).

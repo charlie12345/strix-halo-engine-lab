@@ -2586,6 +2586,8 @@ static int run_decode_entry(
             "  \"prefill_dense_a8_configured\": " + std::string(prefill_dense_a8 ? "true" : "false") + ",\n" +
             "  \"prefill_fast_components\": " + std::to_string(profile_pair.fast_components) + ",\n" +
             "  \"prefill_moe_route_bf16\": " + std::string(options.prefill_moe_route_bf16 ? "true" : "false") + ",\n" +
+            "  \"prompt_moe_kquant_route16\": " +
+                std::string((profile_pair.fast_components & strix::kFastPrefillMoeKQuantRoute16) ? "true" : "false") + ",\n" +
             "  \"prefill_storage_identity\": " + ((profile_pair.fast_components & strix::kFastPrefillMoe) ?
                 "\"" + std::string(strix::moe_prefill_storage_name(options.prefill_moe_route_bf16)) + "\"" : "null") + ",\n" +
             "  \"prefill_storage_identity_hash\": " + ((profile_pair.fast_components & strix::kFastPrefillMoe) ?

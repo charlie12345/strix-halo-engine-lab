@@ -23,14 +23,28 @@
 // Tunes: bits 1 (batch-major) and 4 (A16 image) as production; diagnostic bits 256 (no WMMA), 512 (raw words
 // staged), 1024 (no global loads). The layout-only bits 0, 2, 3 and the dequantization bit 6 have no GSQ form and
 // map to the default layout (results are the same bytes either way).
+//
+// DA16 (the GSQ form of STRIX_QPF2K_MOE_DA16): the down stages A = h as FP32 words scaled per (row, slot) and rounded to
+// FP16 in every one of its hidden / Columns tile CTAs of a batch (4 B read and one conversion per value per tile). With
+// the trait, the last gate/up tile of the batch writes those halves once into the shared DA16 image
+// (da16_write_batch_image: same FP32 words, same 2^s from f16_exponent(final max |h|), same f16_from_f32 rounding) and the
+// down stages A as a copy of the image (2 B per value, no conversion). Its LDS operands are the base's halves, so h,
+// max |h|, raw slot dots, status and summary are the base's bytes (EXACT). The image is read only when the base down would
+// run (same guard); diagnostic tunes (256 / 512 / 1024) keep the base form.
+template<unsigned Tune> inline constexpr bool gsq_f16_da16_tune=(Tune&(256U|512U|1024U))==0U;
 // Gate/up of one CSR batch for Columns/2 outputs of both matrices (project_prefill_f16x with GSQ weights).
-template<std::uint32_t G,unsigned Tune>
+// DA16: then the arrival count on arrive[batch]; the last tile of the batch writes the batch's FP16 down image.
+template<std::uint32_t G,unsigned Tune,bool DA16=false>
 __global__ __launch_bounds__(F16Tile<Tune>::Threads) void project_prefill_f16g(const unsigned char* gate,const unsigned char* up,PrefillRows view,
-    unsigned hidden,unsigned outputs,const uint4* a16) {
+    unsigned hidden,unsigned outputs,const uint4* a16,unsigned* arrive=nullptr,uint4* image=nullptr) {
+    static_assert(!DA16||gsq_f16_da16_tune<Tune>);
     constexpr bool H32=G==moe_core::h32::gguf_type;
     constexpr auto Storage=H32?gsq_a8::type_iq4_nl:G;
+    static_assert(!(H32&&DA16));  // the DA16 image holds unrotated h halves
     using T=F16Tile<Tune>;
-    static_assert(!H32 || (Tune == 0U));  // transform FP32 activations before staging FP16
+    // H32: the rotation runs on the widened operands before staging FP16, so no A16/DA16 image (bit 4); the batch-major
+    // tile (bit 1, value 2) only changes which assignments share a CTA (lane groups of a row are the same).
+    static_assert(!H32 || (Tune & ~::strix::moe_q4k_a8::known_rows::h32_f16_tune_mask) == 0U);
     // Rotation can increase the peak by sqrt(32). One extra exponent bit
     // of headroom keeps the scaled peak below FP16 overflow.
     constexpr unsigned Batch=T::Batch,Columns=T::Columns,Outputs=Columns/2U,TPC=T::TPC,AChunks=T::AChunks;
@@ -130,17 +144,31 @@ __global__ __launch_bounds__(F16Tile<Tune>::Threads) void project_prefill_f16g(c
         if(live&&i==0U)atomicMax(reinterpret_cast<unsigned*>(at(view.down_sums,r))+slot,__float_as_uint(m));
         if(live&&bad){atomicOr(at(view.status,r),projection_nonfinite);atomicOr(csr.summary,projection_nonfinite);}
     }
+    // The writer's words live in the K-loop stage (dead here): the 128-assignment IQ2_S tile has no 516 spare LDS bytes.
+    if constexpr(DA16) {
+        static_assert(sizeof(Stage)>=4U*(Batch+1U));
+        auto* scratch=reinterpret_cast<unsigned*>(sb);
+        da16_write_batch_image<Batch>(view,batch,rows,outputs,arrive,image,scratch[Batch],reinterpret_cast<float*>(scratch));
+    }
+    else{(void)arrive;(void)image;}
 }
 // Down of one CSR batch for Columns hidden outputs, K = width (down_prefill_f16x with GSQ weights).
 // RouteBf16 (route BF16 storage, FAST): each raw slot dot is stored once as the shared BF16 slot image
 // (strix::moe_route_bf16_store, the word the DA16 / K-quant writers store) at the same slot/column index; the caller's
 // ordered merge widens it back. Every other instruction of the kernel is unchanged.
-template<std::uint32_t D,unsigned Tune,bool RouteBf16=false>
-__global__ __launch_bounds__(F16Tile<Tune>::Threads) void down_prefill_f16g(const unsigned char* weights,PrefillRows view,unsigned hidden,unsigned width) {
+// DA16: A is staged as a copy of the batch's FP16 image (image[(begin + a) * width / 8 + 8 step + 2 part + q], the halves
+// the base converts at this position) instead of the FP32 h words; the K chain, B and the epilogue are unchanged.
+template<std::uint32_t D,unsigned Tune,bool RouteBf16=false,bool DA16=false>
+__global__ __launch_bounds__(F16Tile<Tune>::Threads) void down_prefill_f16g(const unsigned char* weights,PrefillRows view,unsigned hidden,unsigned width,
+    const uint4* image=nullptr) {
+    static_assert(!DA16||gsq_f16_da16_tune<Tune>);
     constexpr bool H32=D==moe_core::h32::gguf_type;
     constexpr auto Storage=H32?gsq_a8::type_iq4_nl:D;
+    static_assert(!(H32&&DA16));  // H32 rotates the FP32 h words before staging
     using T=F16Tile<Tune>;
-    static_assert(!H32 || (Tune == 0U));  // transform FP32 activations before staging FP16
+    // H32: the rotation runs on the widened operands before staging FP16, so no A16/DA16 image (bit 4); the batch-major
+    // tile (bit 1, value 2) only changes which assignments share a CTA (lane groups of a row are the same).
+    static_assert(!H32 || (Tune & ~::strix::moe_q4k_a8::known_rows::h32_f16_tune_mask) == 0U);
     // Rotation can increase the peak by sqrt(32). One extra exponent bit
     // of headroom keeps the scaled peak below FP16 overflow.
     constexpr unsigned Batch=T::Batch,Columns=T::Columns,TPC=T::TPC,AParts=Batch*4U/T::Threads;
@@ -162,32 +190,39 @@ __global__ __launch_bounds__(F16Tile<Tune>::Threads) void down_prefill_f16g(cons
     }
     __syncthreads();
     const unsigned steps=width/64U;
-    const float* a_src[AParts];float a_scale[AParts];bool a_live[AParts];unsigned a_row[AParts],a_part[AParts];
+    // A words per part and step: four FP32 uint4 (16 h values), or with DA16 two image uint4 (the same 16 values as FP16).
+    constexpr unsigned AWords=DA16?2U:4U;
+    using ASrc=std::conditional_t<DA16,const uint4*,const float*>;
+    ASrc a_src[AParts];float a_scale[AParts];bool a_live[AParts];unsigned a_row[AParts],a_part[AParts];
 #pragma unroll
     for(unsigned j=0;j<AParts;++j) {
         const unsigned c=t+T::Threads*j;
         a_row[j]=c/4U;a_part[j]=c%4U;a_live[j]=a_row[j]<count;
         a_scale[j]=ldexpf(1.0F,rows.exponent[a_row[j]]);
-        a_src[j]=at(view.output,rows.row[a_row[j]])+2ULL*rows.slot[a_row[j]]*width+16U*a_part[j];
+        if constexpr(DA16)a_src[j]=image+static_cast<std::size_t>(begin+(a_live[j]?a_row[j]:0U))*(width/8U)+2U*a_part[j];
+        else a_src[j]=at(view.output,rows.row[a_row[j]])+2ULL*rows.slot[a_row[j]]*width+16U*a_part[j];
     }
     const unsigned b_col=t%Columns,b_part=t/Columns;
     constexpr unsigned BChunks=8U/TPC;
     const unsigned char* b_row=weights+(static_cast<unsigned long long>(expert)*hidden+tile*Columns+b_col)*gsq_a8::row_bytes(Storage,width);
-    struct Regs { uint4 a[AParts][4]{}; typename B::Raw b{}; };
+    struct Regs { uint4 a[AParts][AWords]{}; typename B::Raw b{}; };
     struct Cvt { uint4 a[AParts][2],b[BChunks]; };
     const auto fetch=[&](unsigned step,Regs& r) {
         if constexpr((Tune&1024U)!=0U)return;
 #pragma unroll
         for(unsigned j=0;j<AParts;++j)if(a_live[j])
 #pragma unroll
-            for(unsigned q=0;q<4U;++q)r.a[j][q]=f16_load(a_src[j]+64U*step+4U*q);
+            for(unsigned q=0;q<AWords;++q) {
+                if constexpr(DA16)r.a[j][q]=f16_load(a_src[j]+8U*step+q);
+                else r.a[j][q]=f16_load(a_src[j]+64U*step+4U*q);
+            }
         B::fetch(b_row,step,b_part,r.b);
     };
     const auto stage=[&](unsigned step,const Regs& r,unsigned buf) {
         Stage& st=sb[buf];
         if constexpr((Tune&512U)!=0U) {
 #pragma unroll
-            for(unsigned j=0;j<AParts;++j){*st.a16(a_row[j],16U*a_part[j])=r.a[j][0];*st.a16(a_row[j],16U*a_part[j]+8U)=r.a[j][2];}
+            for(unsigned j=0;j<AParts;++j){*st.a16(a_row[j],16U*a_part[j])=r.a[j][0];*st.a16(a_row[j],16U*a_part[j]+8U)=r.a[j][AWords/2U];}
 #pragma unroll
             for(unsigned q=0;q<BChunks;++q)*st.b16(b_col,(64U/TPC)*b_part+8U*q)=B::raw4(r.b);
             return;
@@ -211,7 +246,8 @@ __global__ __launch_bounds__(F16Tile<Tune>::Threads) void down_prefill_f16g(cons
                     cv.a[j][q]={f16_pair(p[0]*s,p[1]*s),f16_pair(p[2]*s,p[3]*s),
                                 f16_pair(p[4]*s,p[5]*s),f16_pair(p[6]*s,p[7]*s)};
                 }
-            } else {
+            } else if constexpr(DA16){cv.a[j][0]=r.a[j][0];cv.a[j][1]=r.a[j][1];(void)a_scale[j];}
+            else {
                 cv.a[j][0]=f16_from_f32(r.a[j][0],r.a[j][1],a_scale[j]);
                 cv.a[j][1]=f16_from_f32(r.a[j][2],r.a[j][3],a_scale[j]);
             }

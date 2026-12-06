@@ -50,6 +50,8 @@ struct HipMoeExpertsLauncherConfig {
     // envelope (known_rows::enqueue_kquant_prompt) on the same rows, admission and status publication.
     bool prompt_kquant_wmma = false;
     bool prompt_kquant_bf16_code = false;
+    // kFastPrefillMoeKQuantRoute16: that envelope keeps its slot dots as the BF16 slot image (KQuantPromptRows::route_bf16).
+    bool prompt_kquant_route16 = false;
     // RoutePrune (FAST, default off): the lowest-weight route assignments leave the prefill route plan (moe_route_prune.hpp).
     moe_core::RoutePrune prefill_moe_route_prune{};
 };

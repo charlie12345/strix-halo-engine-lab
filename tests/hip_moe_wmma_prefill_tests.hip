@@ -820,8 +820,9 @@ void bench(const Case& c, int reps) {
 // With an impulse in column zero and a constant stored K32 block, the dot
 // is -sqrt(32) * impulse * scale. The fixture exercises both rotations
 // through the same CSR prompt entry used by the engine.
-bool h32_prompt_fixture() {
-    constexpr unsigned Rows=16U, Width=256U, DownColumn=17U, RowBytes=Width/32U*18U;
+// Rows >= 96 (one expert, top-1) takes the batch-major tile (tune 2): the same expected values as tune 0.
+bool h32_prompt_fixture(unsigned Rows=16U) {
+    constexpr unsigned Width=256U, DownColumn=17U, RowBytes=Width/32U*18U;
     constexpr auto Type=strix::moe_core::h32::gguf_type;
     Buffer input(Rows,2U*Width),routes(Rows,4U),route_weights(Rows,4U),output(Rows,2U*Width),status(1U,4U);
     Buffer gate(1U,Width*RowBytes),up(1U,Width*RowBytes),down(1U,Width*RowBytes);
@@ -864,7 +865,9 @@ bool h32_prompt_fixture() {
         check(hipDeviceSynchronize(),"H32 fixture drain");
     };
     run();
-    bool ok=status.read()[0]==0U;
+    const unsigned want_tune=Rows>=96U?2U:0U;
+    const bool tune_ok=kr::prefill_last_tune()==want_tune;
+    bool ok=status.read()[0]==0U&&tune_ok;
     const auto got=output.read();
     for(unsigned r=0;r<Rows;++r) {
         const float input_value=(r&1U)?-1.0F:1.0F;
@@ -885,9 +888,86 @@ bool h32_prompt_fixture() {
     const auto refused=output.read();
     const bool fail_closed=status.read()[0]!=0U &&
         std::all_of(refused.begin(),refused.begin()+2U*Width,[](auto byte){return byte==0U;});
-    std::printf("H32 IQ4_NL grouped FP16 prompt fixture %s (invalid route %s)\n",
-        ok?"PASS":"FAIL",fail_closed?"refused":"failed");
+    std::printf("H32 IQ4_NL grouped FP16 prompt fixture rows %u tune %u %s (invalid route %s)\n",
+        Rows,kr::prefill_last_tune(),ok?"PASS":"FAIL",fail_closed?"refused":"failed");
     return ok&&fail_closed;
+}
+// K-quant envelope BF16 slot image (KQuantPromptRows::route_bf16, Q5_K experts as in the G5 pack's first blocks):
+// top-1 with weight 1 writes the same bytes as the FP32 image (the merge's single BF16 rounding of the same dot either
+// way); top-8 stays within the slot rounding of the FP32 result, finite and nonzero.
+bool kquant_route16_fixture() {
+    constexpr unsigned H=512U,I=256U,E=16U,Rows=64U,Kind=13U;
+    const std::uint64_t gate_bytes=static_cast<std::uint64_t>(E)*I*kind_row_bytes(Kind,H);
+    const std::uint64_t down_bytes=static_cast<std::uint64_t>(E)*H*kind_row_bytes(Kind,I);
+    Buffer gate(1U,gate_bytes),up(1U,gate_bytes),down(1U,down_bytes);
+    const auto fill=[&](const Buffer& b,std::uint64_t bytes,std::uint64_t seed) {
+        hipLaunchKernelGGL(fill_blocks,dim3(256),dim3(256),0,nullptr,static_cast<unsigned char*>(b.base),
+            bytes/kind_block_bytes(Kind),Kind,seed,0U);
+    };
+    fill(gate,gate_bytes,11U);fill(up,gate_bytes,12U);fill(down,down_bytes,13U);
+    check(hipDeviceSynchronize(),"route16 fixture fill");
+    bool ok=true;
+    for(const unsigned K:{1U,8U}) {
+        Buffer input(Rows,2U*H),routes(Rows,4U*K),weights(Rows,4U*K),out32(Rows,2U*H),out16(Rows,2U*H),status(1U,4U);
+        std::vector<std::uint16_t> x(input.bytes/2U,0U);
+        std::vector<unsigned> ids(routes.bytes/4U,0U);
+        std::vector<float> w(weights.bytes/4U,0.0F);
+        std::uint64_t seed=0x9e3779b97f4a7c15ULL^K;
+        const auto next=[&]{seed^=seed<<13U;seed^=seed>>7U;seed^=seed<<17U;return seed;};
+        for(unsigned r=0;r<Rows;++r) {
+            for(unsigned c=0;c<H;++c) {
+                const float v=static_cast<float>(static_cast<int>(next()%2001U)-1000)/1000.0F;
+                x[r*input.stride/2U+c]=static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(v)>>16U);
+            }
+            const unsigned first=static_cast<unsigned>(next()%E);
+            for(unsigned k=0;k<K;++k) {
+                ids[r*routes.stride/4U+k]=(first+k)%E;
+                w[r*weights.stride/4U+k]=K==1U?1.0F:static_cast<float>(1U+next()%100U)/400.0F;
+            }
+        }
+        check(hipMemcpy(input.base,x.data(),input.bytes,hipMemcpyHostToDevice),"route16 fixture input");
+        check(hipMemcpy(routes.base,ids.data(),routes.bytes,hipMemcpyHostToDevice),"route16 fixture routes");
+        check(hipMemcpy(weights.base,w.data(),weights.bytes,hipMemcpyHostToDevice),"route16 fixture weights");
+        kr::KQuantPromptRows p;
+        p.rows=Rows;p.hidden=H;p.intermediate=I;p.experts=E;p.top_k=K;
+        p.gate_type=Kind;p.up_type=Kind;p.down_type=Kind;
+        p.gate=static_cast<const unsigned char*>(gate.base);p.up=static_cast<const unsigned char*>(up.base);
+        p.down=static_cast<const unsigned char*>(down.base);
+        p.input=input.rows<const void>();p.routes=routes.rows<const unsigned>();
+        p.route_weights=weights.rows<const float>();
+        p.status_or=static_cast<unsigned*>(status.base);
+        kr::reserve_kquant_prompt(Rows,H,I,E,K);
+        const auto run=[&](bool route16,const Buffer& out) {
+            p.route_bf16=route16;p.output=out.rows<void>();
+            check(hipMemset(status.base,0,4U),"route16 fixture clear status");
+            if(!kr::kquant_prompt_ready(p))return false;
+            kr::enqueue_kquant_prompt(p,nullptr);
+            check(hipDeviceSynchronize(),"route16 fixture drain");
+            const auto st=status.read();
+            return st[0]==0U&&st[1]==0U&&st[2]==0U&&st[3]==0U;
+        };
+        const bool ran=run(false,out32)&&run(true,out16);
+        const auto a=out32.read(),b=out16.read();
+        unsigned bad=0,nonzero=0;
+        double err=0.0,mag=0.0;
+        for(unsigned r=0;r<Rows;++r)for(unsigned c=0;c<H;++c) {
+            std::uint16_t ua=0,ub=0;
+            std::memcpy(&ua,a.data()+r*out32.stride+2U*c,2U);std::memcpy(&ub,b.data()+r*out16.stride+2U*c,2U);
+            const float fa=std::bit_cast<float>(static_cast<std::uint32_t>(ua)<<16U);
+            const float fb=std::bit_cast<float>(static_cast<std::uint32_t>(ub)<<16U);
+            nonzero+=fb!=0.0F?1U:0U;
+            err+=std::abs(static_cast<double>(fa)-fb);mag+=std::abs(static_cast<double>(fa));
+            const bool same=K==1U?ua==ub:std::isfinite(fb);
+            bad+=same?0U:1U;
+        }
+        // Top-8: the mean deviation stays at the BF16 slot rounding scale (2^-8 relative) of the mean magnitude.
+        const bool close=K==1U||err<=mag*(1.0/128.0);
+        const bool pass=ran&&bad==0U&&nonzero>0U&&close;
+        std::printf("K-quant BF16 slot image fixture top-%u %s (ran %d, mismatches %u, nonzero %u)\n",
+            K,pass?"PASS":"FAIL",ran?1:0,bad,nonzero);
+        ok=ok&&pass;
+    }
+    return ok;
 }
 #include "hip_moe_route_bf16_fixture.inc"
 #include "hip_moe_tiers_fixture.inc"
@@ -2198,7 +2278,8 @@ int main(int argc, char** argv) {
             std::printf("f16: %u failed\n", failed);
             return failed ? 1 : 0;
         }
-        if (mode == "h32") return h32_prompt_fixture() ? 0 : 1;
+        if (mode == "h32") return h32_prompt_fixture(16U) && h32_prompt_fixture(128U) ? 0 : 1;
+        if (mode == "kquant-route16") return kquant_route16_fixture() ? 0 : 1;
         if (mode == "gsq") {
             // GSQ Q2_0 experts in the fast prefill profile: (1) byte-equivalence with the production FP16 kernels on
             // weights both formats hold, over FP16 schedule forms; (2) accuracy of the dot4 (form 1) and FP16 (form 3)
@@ -2357,6 +2438,28 @@ int main(int argc, char** argv) {
                 ok = ok && words > 0U && differing == 0U;
                 std::printf("GSQ FP16 route BF16 gate %u down %u flavor %u: %s (%u words, %u differing)\n", g, d, flavor,
                     ok ? "PASS" : "FAIL", words, differing);
+                failed += ok ? 0U : 1U;
+            }
+            // DA16 on the GSQ FP16 prefill: the last gate/up tile writes the FP16 down image once and the down stages it
+            // (poisoned first, so a missing or misplaced write shows); every output tensor equals the base run's bytes,
+            // also with route BF16 storage. T 136 (64-assignment batches) and T 512 (128-assignment batches, tune bit 1).
+            for (const auto [g, d] : {std::pair{42U, 42U}, std::pair{21U, 20U}, std::pair{22U, 20U}, std::pair{23U, 42U}})
+            for (const unsigned T : {136U, 512U})
+            for (const bool route : {false, true}) {
+                Fixture f({"GSQ FP16 DA16", 40U, T, g, d, 0U, T != 512U, T != 512U, false, T == 512U ? 128U : 0U});
+                f.view.route_bf16 = route;
+                kr::set_prefill_da16(0);
+                const auto base = f.run(3);
+                const bool base_da16 = kr::prefill_da16_ran();
+                kr::set_prefill_da16(1);
+                kr::prefill_test_poison_da16(f.stream, T);
+                const auto got = f.run(3);
+                const bool ran = kr::prefill_da16_ran();
+                kr::set_prefill_da16(-1);
+                f.view.route_bf16 = false;
+                const bool ok = !base_da16 && ran && same_outputs(base, got, "GSQ FP16 DA16");
+                std::printf("GSQ FP16 DA16 gate %u down %u T %u route %d: %s (da16 %d)\n", g, d, T, route ? 1 : 0,
+                    ok ? "PASS" : "FAIL", ran ? 1 : 0);
                 failed += ok ? 0U : 1U;
             }
             std::printf("GSQ FP16 schedules: %u cases\ngsq: %u failed\n", cases, failed);

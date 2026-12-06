@@ -147,6 +147,23 @@ enum class RowSplitTier : std::uint8_t { refused, exact, fast };
 
 [[nodiscard]] inline bool row_split_switch() { return envcfg::flag("STRIX_PAIR_ROW_SPLIT", false); }
 
+namespace row_split_wire {
+using Header = std::array<std::uint64_t, 8>;
+inline constexpr std::size_t header_bytes = sizeof(Header);
+
+[[nodiscard]] inline std::uint64_t visit_body_bytes(const RowSplitVisit& visit, std::uint32_t rows) {
+    return static_cast<std::uint64_t>(rows) * visit.row_bytes + visit.state_bytes;
+}
+
+[[nodiscard]] inline std::size_t visit_packet_capacity(const RowSplitGeometry& g, std::uint32_t rows) {
+    std::uint64_t largest = 0;
+    for (const auto& v : g.visits) largest = std::max(largest, visit_body_bytes(v, rows));
+    if (largest > std::numeric_limits<std::size_t>::max() - header_bytes)
+        throw std::length_error("row split: visit packet exceeds addressable size");
+    return static_cast<std::size_t>(largest) + header_bytes;
+}
+}  // namespace row_split_wire
+
 // ---------------------------------------------------------------------------------------------------------------
 // Measured choice.
 //
@@ -154,7 +171,8 @@ enum class RowSplitTier : std::uint8_t { refused, exact, fast };
 // between measured neighbours, never extrapolated). publish_us = the lead's cost to publish one visit packet (the
 // device-to-host copy of its new rows; measured, it runs on the lead's critical path). The split round is a two-stage
 // flow over the visits: the follow starts visit v when its own visit v-1 is done and the lead's packet v has
-// arrived. Per-visit cost is the pass cost spread evenly over the visits. Then one verdict and one commit exchange.
+// arrived. Per-visit cost is the pass cost spread evenly over the visits. The lead waits for each send to hand off
+// the packet. One verdict and one commit follow, each with a header and an optional body.
 struct RowSplitInputs {
     std::span<const double> verify_ms;
     RowSplitGeometry geometry;
@@ -195,18 +213,19 @@ struct RowSplitChoice {
     const auto visits = static_cast<double>(g.visits.size());
     const double a = row_split_measured_ms(in.verify_ms, m) / visits;
     const double b = row_split_measured_ms(in.verify_ms, M - m) / visits;
-    double lead_done = 0.0, follow_done = 0.0;
+    const double header = in.link.exchange_us(row_split_wire::header_bytes) / 1000.0;
+    double lead_done = header + in.link.exchange_us(4ULL * M) / 1000.0;
+    double follow_done = lead_done;
     for (const auto& v : g.visits) {
-        lead_done += a + in.publish_us / 1000.0;
-        const std::uint64_t bytes = static_cast<std::uint64_t>(m) * v.row_bytes + v.state_bytes;
-        const double arrive = lead_done + in.link.exchange_us(bytes) / 1000.0;
-        follow_done = std::max(follow_done, arrive) + b;
+        const auto bytes = row_split_wire::visit_body_bytes(v, m) + row_split_wire::header_bytes;
+        lead_done += a + in.publish_us / 1000.0 + in.link.exchange_us(bytes) / 1000.0;
+        follow_done = std::max(follow_done, lead_done) + b;
     }
     // Verdict (lead ids, worst case with state) overlaps the follow's tail; the commit is exposed on both.
-    const double verdict = lead_done + in.link.exchange_us(4ULL * m + g.state_bytes()) / 1000.0;
+    const double verdict = lead_done + header + in.link.exchange_us(4ULL * m + g.state_bytes()) / 1000.0;
     const std::uint32_t kept = in.expected_kept == 0U ? M : std::clamp(in.expected_kept, 1U, M);
     const std::uint64_t moved = kept > m ? static_cast<std::uint64_t>(kept - m) * (g.row_bytes() + 4U) + g.state_bytes() : 0U;
-    return std::max(verdict, follow_done) + in.link.exchange_us(moved) / 1000.0;
+    return std::max(verdict, follow_done) + header + (moved != 0U ? in.link.exchange_us(moved) / 1000.0 : 0.0);
 }
 
 // Picks m and whether to split. The split replaces the one-node verify only when it saves more than one measured
@@ -238,13 +257,12 @@ struct RowSplitChoice {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Wire. Every message: a fixed header of u64 words, then a body whose size both ranks derive from the header and
-// the agreed geometry. Header words: [0] magic, [1] kind, [2] round, then kind-specific, [7] body CRC32C.
+// Wire. A fixed header of u64 words and a body whose size both ranks derive from the protocol and the agreed geometry.
+// The visit header and body are one transport message because the size is known before receiving.
+// Header words: [0] magic, [1] kind, [2] round, then kind-specific, [7] body CRC32C.
 namespace row_split_wire {
-inline constexpr std::uint64_t magic = 0x5452'4c50'5352'0001ULL;  // version 1
+inline constexpr std::uint64_t magic = 0x5452'4c50'5352'0002ULL;
 enum Kind : std::uint64_t { agree = 1, open = 2, visit = 3, verdict = 4, commit = 5 };
-inline constexpr std::size_t header_words = 8;
-using Header = std::array<std::uint64_t, header_words>;
 
 inline std::uint32_t crc(std::span<const std::byte> bytes) {
     SeamCrc c;
@@ -257,12 +275,15 @@ inline void send(dist::Transport& t, Header h, std::span<const std::byte> body) 
     t.send(std::as_bytes(std::span(h)));
     if (!body.empty()) t.send(body);
 }
-inline Header receive_header(dist::Transport& t, Kind kind, std::uint64_t round) {
-    Header h{};
-    t.receive(std::as_writable_bytes(std::span(h)));
+inline void check_header(const Header& h, Kind kind, std::uint64_t round) {
     if (h[0] != magic) throw std::runtime_error("row split: bad magic");
     if (h[1] != kind) throw std::runtime_error("row split: unexpected message kind " + std::to_string(h[1]));
     if (h[2] != round) throw std::runtime_error("row split: round mismatch");
+}
+inline Header receive_header(dist::Transport& t, Kind kind, std::uint64_t round) {
+    Header h{};
+    t.receive(std::as_writable_bytes(std::span(h)));
+    check_header(h, kind, round);
     return h;
 }
 inline std::vector<std::byte> receive_body(dist::Transport& t, const Header& h, std::uint64_t bytes) {
@@ -346,15 +367,19 @@ inline RowSplitResult row_split_lead_round(dist::Transport& t, const RowSplitGeo
     const std::uint32_t M = static_cast<std::uint32_t>(r.tokens.size()), m = r.lead_rows;
     w::send(t, {0, w::open, r.round, M, m, g.fingerprint(), 0, 0}, w::bytes_of(r.tokens));
     std::uint32_t next_visit = 0;
-    std::vector<std::byte> packet;
+    std::vector<std::byte> packet(w::visit_packet_capacity(g, m));
     h.forward(r, [&](std::uint32_t v, std::span<const std::byte> rows, std::span<const std::byte> state) {
         if (v != next_visit || v >= g.visits.size()) throw std::logic_error("row split: lead published out of order");
         const auto& gv = g.visits[v];
         if (rows.size() != static_cast<std::size_t>(m) * gv.row_bytes || state.size() != gv.state_bytes)
             throw std::logic_error("row split: lead visit bytes do not match the geometry");
-        packet.assign(rows.begin(), rows.end());
-        packet.insert(packet.end(), state.begin(), state.end());
-        w::send(t, {0, w::visit, r.round, v, m, packet.size(), 0, 0}, packet);
+        auto frame = std::span(packet).first(w::header_bytes + rows.size() + state.size());
+        auto body = frame.subspan(w::header_bytes);
+        const auto state_begin = std::copy(rows.begin(), rows.end(), body.begin());
+        std::copy(state.begin(), state.end(), state_begin);
+        const w::Header header{w::magic, w::visit, r.round, v, m, body.size(), 0, w::crc(body)};
+        std::memcpy(frame.data(), header.data(), w::header_bytes);
+        t.send(frame);
         ++next_visit;
     });
     if (next_visit != g.visits.size()) throw std::logic_error("row split: lead did not publish every visit");
@@ -427,17 +452,22 @@ inline RowSplitResult row_split_follow_round(dist::Transport& t, const RowSplitG
     detail::check_round(g, r);
     const std::uint32_t m = r.lead_rows;
     std::uint32_t next_visit = 0;
-    std::vector<std::byte> packet;
+    std::vector<std::byte> packet(w::visit_packet_capacity(g, m));
     h.forward(r, [&](std::uint32_t v) -> RowSplitVisitView {
         if (v != next_visit || v >= g.visits.size()) throw std::logic_error("row split: follow fetched out of order");
         const auto& gv = g.visits[v];
-        const auto ph = w::receive_header(t, w::visit, round);
-        const std::uint64_t bytes = static_cast<std::uint64_t>(m) * gv.row_bytes + gv.state_bytes;
+        const auto bytes = static_cast<std::size_t>(w::visit_body_bytes(gv, m));
+        auto frame = std::span(packet).first(w::header_bytes + bytes);
+        t.receive(frame);
+        w::Header ph{};
+        std::memcpy(ph.data(), frame.data(), w::header_bytes);
+        w::check_header(ph, w::visit, round);
         if (ph[3] != v || ph[4] != m || ph[5] != bytes) throw std::runtime_error("row split: visit packet header");
-        packet = w::receive_body(t, ph, bytes);
+        const auto body = std::span<const std::byte>(frame).subspan(w::header_bytes);
+        if (w::crc(body) != ph[7]) throw std::runtime_error("row split: body checksum mismatch");
         ++next_visit;
-        const std::span<const std::byte> all(packet);
-        return {all.first(static_cast<std::size_t>(m) * gv.row_bytes), all.subspan(static_cast<std::size_t>(m) * gv.row_bytes)};
+        const auto row_bytes = static_cast<std::size_t>(m) * gv.row_bytes;
+        return {body.first(row_bytes), body.subspan(row_bytes)};
     });
     if (next_visit != g.visits.size()) throw std::logic_error("row split: follow did not fetch every visit");
     const auto mine = h.targets();

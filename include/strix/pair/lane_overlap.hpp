@@ -56,6 +56,7 @@
 #include <numeric>
 #include <span>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace strix::pair {
@@ -91,34 +92,49 @@ struct DecodeRow {
 // Two cohorts, each in the input (wire) order.
 using DecodeCohorts = std::array<std::vector<std::uint32_t>, 2>;
 
+namespace detail {
+struct DecodePartition {
+    DecodeCohorts cohorts;
+    std::array<double, 2> state{};
+};
+
 // Splits the rows into two cohorts with balanced state cost, then balanced row count; deterministic (rows are placed
 // largest cost first, ties by input position; a row goes to the cohort with the smaller cost sum, then fewer rows,
 // then cohort 0). Throws on a duplicate lane or a negative / non-finite cost.
-inline DecodeCohorts split_decode_cohorts(std::span<const DecodeRow> rows) {
+inline DecodePartition partition_decode_cohorts(std::span<const DecodeRow> rows) {
     std::vector<std::size_t> order(rows.size());
     std::iota(order.begin(), order.end(), std::size_t{0});
-    for (std::size_t i = 0; i < rows.size(); ++i) {
-        if (!std::isfinite(rows[i].state_cost) || rows[i].state_cost < 0.0)
+    for (const auto& row : rows)
+        if (!std::isfinite(row.state_cost) || row.state_cost < 0.0)
             throw std::invalid_argument("decode cohorts: row state cost must be finite and >= 0");
-        for (std::size_t j = 0; j < i; ++j)
-            if (rows[j].lane == rows[i].lane) throw std::invalid_argument("decode cohorts: duplicate lane");
-    }
-    std::stable_sort(order.begin(), order.end(),
-                     [&](std::size_t x, std::size_t y) { return rows[x].state_cost > rows[y].state_cost; });
+    std::ranges::sort(order, {}, [&](std::size_t i) { return rows[i].lane; });
+    const auto duplicate = std::ranges::adjacent_find(order, {}, [&](std::size_t i) { return rows[i].lane; });
+    if (duplicate != order.end()) throw std::invalid_argument("decode cohorts: duplicate lane");
+    std::ranges::sort(order, [&](std::size_t a, std::size_t b) {
+        return rows[a].state_cost == rows[b].state_cost ? a < b : rows[a].state_cost > rows[b].state_cost;
+    });
     std::array<double, 2> cost{0.0, 0.0};
-    std::array<std::vector<std::size_t>, 2> picked;
+    std::array<std::size_t, 2> count{};
+    std::vector<std::uint8_t> side(rows.size());
     for (const auto i : order) {
-        std::size_t c = 0;
-        if (cost[1] < cost[0] || (cost[1] == cost[0] && picked[1].size() < picked[0].size())) c = 1;
+        const std::uint8_t c = cost[1] < cost[0] || (cost[1] == cost[0] && count[1] < count[0]) ? 1U : 0U;
         cost[c] += rows[i].state_cost;
-        picked[c].push_back(i);
+        ++count[c];
+        side[i] = c;
     }
-    DecodeCohorts out;
-    for (std::size_t c = 0; c < 2; ++c) {
-        std::sort(picked[c].begin(), picked[c].end());
-        for (const auto i : picked[c]) out[c].push_back(rows[i].lane);
+    DecodePartition out;
+    for (std::size_t c = 0; c < 2; ++c) out.cohorts[c].reserve(count[c]);
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const auto c = side[i];
+        out.cohorts[c].push_back(rows[i].lane);
+        out.state[c] += rows[i].state_cost;
     }
     return out;
+}
+}  // namespace detail
+
+inline DecodeCohorts split_decode_cohorts(std::span<const DecodeRow> rows) {
+    return detail::partition_decode_cohorts(rows).cohorts;
 }
 
 struct RotationStats {
@@ -244,7 +260,8 @@ inline DecodeShapeChoice choose_decode_shape(const DecodeShapeInputs& in) {
     if (in.hops_in_stage_costs ? !(std::isfinite(in.margin_ms) && in.margin_ms > 0.0) : !in.link.valid())
         throw std::invalid_argument("decode shape: the link cost (or the measured margin) must be measured");
     DecodeShapeChoice out;
-    out.cohorts = split_decode_cohorts(in.rows);
+    auto partition = detail::partition_decode_cohorts(in.rows);
+    out.cohorts = std::move(partition.cohorts);
     double total_state = 0.0;
     for (const auto& row : in.rows) total_state += row.state_cost;
     const auto all = detail::pass_times(in, in.rows.size(), total_state);
@@ -253,13 +270,9 @@ inline DecodeShapeChoice choose_decode_shape(const DecodeShapeInputs& in) {
     out.rotated_ms = never;
     out.lanes_ms = never;
     if (in.rows_invariant && !out.cohorts[0].empty() && !out.cohorts[1].empty()) {
-        std::array<double, 2> state{};
-        for (std::size_t c = 0; c < 2; ++c)
-            for (const auto lane : out.cohorts[c])
-                for (const auto& row : in.rows)
-                    if (row.lane == lane) state[c] += row.state_cost;
-        const std::array<detail::PassTimes, 2> passes{detail::pass_times(in, out.cohorts[0].size(), state[0]),
-                                                      detail::pass_times(in, out.cohorts[1].size(), state[1])};
+        const std::array<detail::PassTimes, 2> passes{
+            detail::pass_times(in, out.cohorts[0].size(), partition.state[0]),
+            detail::pass_times(in, out.cohorts[1].size(), partition.state[1])};
         out.rotated_ms = in.drained_steps ? lanes_step_ms(passes) : rotated_round_ms(passes[0], passes[1]);
     }
     if (in.rows_invariant && in.lanes_allowed && in.rows.size() > 1U) {

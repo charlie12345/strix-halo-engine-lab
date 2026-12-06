@@ -442,9 +442,10 @@ inline void report_serial_prefill_group(const PrefillGroupPolicy& policy, std::u
 // FAST qualification of a family's group pass (the identity fixture "every member of a FAST group == its solo FAST run",
 // logits and state on every rank, passed on the family's nodes = fast_qualified). Until then a FAST capacity groups only
 // under an explicit STRIX_SERVE_PREFILL_GROUP=auto and otherwise reports pending-group-fast-identity; an explicit 0 always
-// wins. Exact capacities are unchanged.
+// wins. Exact capacities are unchanged. A capacity whose own arms are still pending (group_requires_request) is
+// unqualified whatever the family's value, as in for_schedule.
 [[nodiscard]] inline PrefillGroupCapacity qualify_fast(PrefillGroupCapacity cap, const PrefillGroupPolicy& policy, bool fast_qualified) noexcept {
-    return cap.qualify_fast(policy.explicit_mode, fast_qualified);
+    return cap.qualify_fast(policy.explicit_mode, fast_qualified && !cap.group_requires_request);
 }
 // Accumulates one pass without changing any member's solo row count or route. Owners with already
 // sliced prompts can use the same fit rule while walking their chosen admission order.

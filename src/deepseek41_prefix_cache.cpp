@@ -514,8 +514,13 @@ std::string prefix_continuation_decline() {
     if (fp::shared_on())
         add("FAST shared ds41-shared-f16-v1 selects its route by the locally owned rows of each piece (dense_min_rows=" +
             std::to_string(fp::dense_min_rows()) + "): a cache hit or another cut changes the arithmetic of the same prompt");
+    // core::prompt_projection::try_q8_f16 admits a q_a / kv / q_b call from its 256-row tile, tested on the rows of the
+    // piece: a restored prefix leaves the continued piece fewer rows than the same prompt's cold call, so its rows can
+    // leave the tile (and a stored state can hold tile rows a cold run of a shorter prompt would not). The group pass
+    // pins the route by the members' solo plans; a continuation has no solo plan of the whole prompt to pin to.
     if (strix::envcfg::flag("STRIX_DS41_PROMPT_Q8_F16", false, EnvFlagMatch::exact))
-        add("Q8 FP16 prompt projections depend on the rows of each prefill piece");
+        add("Q8 FP16 prompt tile q8-prompt-f16-v1 (STRIX_DS41_PROMPT_Q8_F16) admits a call by the rows of each piece "
+            "(tile_rows=256): a cache hit or another cut changes the arithmetic of the same prompt");
     return why;
 }
 

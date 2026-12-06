@@ -31,9 +31,11 @@ PromptLinearF32 site(const Q8Rows& v) {
 
 }  // namespace
 
+static_assert(kMinRows == q8_rows::tiled::kBM, "the published admission rows are the tile rows");
+
 bool supports_q8_f16(const Q8Rows& v) {
     namespace tile = q8_rows::tiled;
-    return v.rows >= tile::kBM && v.weights && v.input && v.output &&
+    return v.rows >= kMinRows && v.weights && v.input && v.output &&
            v.input_stride >= v.width && v.input_stride <= UINT32_MAX / sizeof(float) &&
            v.output_stride >= v.outputs && v.input_stride % 4U == 0U &&
            reinterpret_cast<std::uintptr_t>(v.input) % 16U == 0U &&

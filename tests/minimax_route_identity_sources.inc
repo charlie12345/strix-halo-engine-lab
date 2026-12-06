@@ -54,7 +54,7 @@
 {"include/strix/serve/forward_graphs.hpp", 0x5c264afcbc5a1485ULL},
 {"include/strix/serve/mixed_prompt_windows.hpp", 0xe2b659c64bdfa3efULL},
 {"include/strix/serve/pair_lane_spec.hpp", 0x9e0830438d53853eULL},
-{"include/strix/serve/prefill_group.hpp", 0x5d9e44f0f7d6b76cULL},
+{"include/strix/serve/prefill_group.hpp", 0xf09ccdded9c358ecULL},
 {"include/strix/serve/proposal_depth.hpp", 0x473d02a570143f50ULL},
 {"include/strix/serve/replicated_cohort.hpp", 0xb6921aa649ddfc60ULL},
 {"include/strix/serve/session_runtime.hpp", 0xbe264ef19ea006f7ULL},

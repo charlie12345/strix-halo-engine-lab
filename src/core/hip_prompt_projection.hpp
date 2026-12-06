@@ -15,6 +15,10 @@ struct Q8Rows {
     bool round_bf16 = false;
 };
 
+// Rows of one tile: views of fewer rows are declined (the caller keeps its own route). Route plans that must agree
+// with this admission (strix/prefill_dense_plan.hpp DenseRule::prompt_min_rows) read it from here.
+inline constexpr std::uint32_t kMinRows = 256U;
+
 [[nodiscard]] bool supports_q8_f16(const Q8Rows& rows);
 // False means the view was declined and nothing was enqueued.
 [[nodiscard]] bool try_q8_f16(const Q8Rows& rows, void* stream);

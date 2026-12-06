@@ -162,6 +162,36 @@ void qualify_batched_iq4_lookup() {
     expect(std::all_of(destination.begin(), destination.end(), [=](std::byte v) { return v == poison; }),
         "refused unique gather leaves destination untouched");
 
+    const auto gathered_bytes = contract.head_count * contract.row_bytes;
+    const auto raw_stride = gathered_bytes + contract.head_count * sizeof(std::uint32_t) + 16U;
+    std::vector<std::byte> image(tokens.size() * raw_stride, poison);
+    const auto stage = [&](std::span<const std::uint64_t> ids, std::size_t pitch) {
+        return strix::stage_file_mapped_iq4_nl_raw({ids, contract.row_bytes, &tensor, &runtime},
+            contract.head_count, pitch, image);
+    };
+    expect(!stage(rows, gathered_bytes), "raw in-place route needs anchor metadata space");
+    expect(rejects<std::out_of_range>([&] { (void)stage(invalid, raw_stride); }), "raw stage validates every unique ID");
+    expect(std::all_of(image.begin(), image.end(), [=](std::byte v) { return v == poison; }),
+        "refused raw stage leaves destination untouched");
+    expect(stage(rows, raw_stride), "raw stage accepts padded real rows");
+    bool same = true;
+    std::size_t anchors = 0;
+    for (std::size_t slot = 0; slot < rows.size(); ++slot) {
+        const auto row = slot / contract.head_count;
+        const auto head = slot % contract.head_count;
+        std::uint32_t anchor = UINT32_MAX;
+        std::memcpy(&anchor, image.data() + row * raw_stride + gathered_bytes + head * sizeof(anchor), sizeof(anchor));
+        if (anchor > slot || rows[anchor] != rows[slot]) {
+            same = false;
+            continue;
+        }
+        if (anchor == slot) ++anchors;
+        const auto* raw = image.data() + (anchor / contract.head_count) * raw_stride +
+            (anchor % contract.head_count) * contract.row_bytes;
+        same = same && !std::memcmp(raw, table.data() + rows[slot] * stored_row_bytes, stored_row_bytes);
+    }
+    expect(same && anchors == unique_rows.size(), "in-place raw packing stores one first occurrence per ID");
+
     const std::array<std::uint64_t, 1> outside{contract.minimum_table_rows};
     expect(rejects<std::out_of_range>([&] { (void)gather(outside); }), "batched lookup rejects an out-of-range hash");
     --runtime.bytes;

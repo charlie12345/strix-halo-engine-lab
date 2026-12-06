@@ -516,6 +516,67 @@ std::uint64_t checked_mul_lookup(
 
 }  // namespace
 
+bool stage_file_mapped_iq4_nl_raw(const PleLookupRequest& request, std::size_t heads, std::size_t stride,
+                                 std::span<std::byte> destination) {
+    if (!request.table_manifest || !request.table_runtime || request.table_manifest->ggml_type != 20U) return false;
+    const auto& tensor = *request.table_manifest;
+    const auto& runtime = *request.table_runtime;
+    const auto* reclaim = ple_reclaim::active();
+    if ((reclaim && reclaim->rolling()) || runtime.storage != RuntimeTensorStorage::file_mapped) return false;
+    // The device half stores are one element per thread. Keep the source
+    // head and the anchor index within the same existing staging stride.
+    constexpr std::size_t max_slots = 1024U * 1024U;
+    if (!heads || heads > PleHashContract::maximum_heads || request.row_ids.empty() ||
+        request.row_ids.size() > max_slots || request.row_ids.size() % heads ||
+        request.row_bytes < 64U || request.row_bytes > 512U || request.row_bytes % 64U ||
+        stride % alignof(std::uint32_t) || stride < heads * (request.row_bytes + sizeof(std::uint32_t)) ||
+        request.row_ids.size() / heads > destination.size() / stride) return false;
+    if (tensor.role != TensorRole::ngram_table || tensor.dimensions.size() != 2U ||
+        tensor.dimensions[0] != request.row_bytes / 2U || !runtime.address ||
+        runtime.bytes < tensor.byte_size || runtime.bytes > UINTPTR_MAX - runtime.address)
+        throw std::invalid_argument("invalid mapped IQ4_NL staging source");
+    const auto blocks = static_cast<std::size_t>(tensor.dimensions[0] / iq4_nl::block_elements);
+    const auto packed_bytes = blocks * iq4_nl::block_bytes;
+    if (tensor.dimensions[1] > tensor.byte_size / packed_bytes)
+        throw std::invalid_argument("short mapped IQ4_NL staging source");
+
+    std::vector<std::pair<std::uint64_t, std::uint32_t>> order;
+    try {
+        order.reserve(request.row_ids.size());
+        for (std::size_t slot = 0; slot < request.row_ids.size(); ++slot)
+            order.emplace_back(request.row_ids[slot], static_cast<std::uint32_t>(slot));
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+    std::ranges::sort(order);
+    const auto* table = reinterpret_cast<const std::byte*>(runtime.address);
+    const auto validate = [&](std::uint64_t id) {
+        if (id >= tensor.dimensions[1]) throw std::out_of_range("PLE row id exceeds table row count");
+        const auto* source = table + id * packed_bytes;
+        for (std::size_t b = 0; b < blocks; ++b) {
+            const std::span<const std::byte, iq4_nl::block_bytes> packed(source + b * iq4_nl::block_bytes,
+                iq4_nl::block_bytes);
+            if ((iq4_nl::scale_bits(packed) & 0x7c00U) == 0x7c00U)
+                throw std::invalid_argument("IQ4_NL PLE scale must be finite");
+        }
+    };
+    for (std::size_t i = 0; i < order.size(); ++i)
+        if (!i || order[i].first != order[i - 1U].first) validate(order[i].first);
+    const auto row_bytes = static_cast<std::size_t>(request.row_bytes);
+    std::uint32_t anchor = 0U;
+    for (std::size_t i = 0; i < order.size(); ++i) {
+        const auto [id, slot] = order[i];
+        auto* row = destination.data() + slot / heads * stride;
+        const auto head = slot % heads;
+        if (!i || id != order[i - 1U].first) {
+            anchor = slot;
+            std::memcpy(row + head * row_bytes, table + id * packed_bytes, packed_bytes);
+        }
+        std::memcpy(row + heads * row_bytes + head * sizeof(anchor), &anchor, sizeof(anchor));
+    }
+    return true;
+}
+
 bool gather_file_mapped_iq4_nl_unique(const PleLookupRequest& request, std::size_t heads, std::size_t stride,
                                     std::span<std::byte> destination, std::size_t workers, std::uint64_t* major_faults) {
     constexpr std::size_t scratch_limit = 16U * 1024U * 1024U;

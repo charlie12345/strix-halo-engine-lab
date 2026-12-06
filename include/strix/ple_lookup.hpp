@@ -164,6 +164,11 @@ private:
     const PleLookupRequest&, std::size_t heads, std::size_t stride,
     std::span<std::byte> destination, std::size_t workers, std::uint64_t* major_faults = nullptr);
 
+// The first occurrence of each ID owns a packed IQ4_NL row in its output
+// slot. The final words of each staging row hold the anchor slot of each head.
+[[nodiscard]] bool stage_file_mapped_iq4_nl_raw(
+    const PleLookupRequest&, std::size_t heads, std::size_t stride, std::span<std::byte> destination);
+
 struct PlannedPleLookupPolicy {
     std::uint64_t max_rows_per_io = 4;
     std::uint64_t max_inflight_ios = 4;

@@ -1,4 +1,4 @@
-#include "strix/exec/draft_runner.hpp"
+#include "strix/spec/draft/draft_runner.hpp"
 #include "strix/graph/model_decl.hpp"
 
 #include "executor_cpu_binding.hpp"

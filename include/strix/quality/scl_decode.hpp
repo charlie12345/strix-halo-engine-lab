@@ -26,7 +26,7 @@
 #include <vector>
 
 #include "strix/quality/scl.hpp"
-#include "strix/spec/block_drafter.hpp"
+#include "strix/spec/block/block_drafter.hpp"
 
 namespace strix::quality::scl {
 

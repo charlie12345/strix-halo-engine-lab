@@ -1,7 +1,7 @@
 #pragma once
 
 #include "strix/exec/draft_graph.hpp"
-#include "strix/spec/drafter_source.hpp"
+#include "strix/spec/draft/drafter_source.hpp"
 #include "strix/token_sampling_device.hpp"
 
 #include <algorithm>

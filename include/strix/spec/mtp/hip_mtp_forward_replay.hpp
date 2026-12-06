@@ -1,7 +1,7 @@
 #pragma once
 #include "strix/spec/mtp/hip_mtp_runtime.hpp"
 #include "strix/spec/mtp/mtp_forward_golden_file.hpp"
-#include "strix/mtp_forward_replay.hpp"
+#include "strix/spec/mtp/mtp_forward_replay.hpp"
 #include <span>
 #include <functional>
 #include <vector>

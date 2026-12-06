@@ -17,7 +17,7 @@
 #include "moe_core/grouped_policy.hpp"
 #include "minimax/serve/minimax_sched.hpp"
 #include "minimax/dspark/minimax_auto.hpp"
-#include "strix/session/speculation_default.hpp"
+#include "strix/spec/draft/speculation_default.hpp"
 #include "minimax/serve/minimax_dspark_policy.hpp"
 
 #include <array>

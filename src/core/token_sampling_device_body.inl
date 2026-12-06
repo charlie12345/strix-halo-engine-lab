@@ -1,7 +1,7 @@
 // Included by the HIP and CUDA sampling translation units.
 #include "strix/token_sampling_timing.hpp"
 #include "strix/serve/resident_tail.hpp"
-#include "strix/session/draft_verify_runner.hpp"
+#include "strix/spec/verify/draft_verify_runner.hpp"
 
 #include <algorithm>
 #include <cmath>

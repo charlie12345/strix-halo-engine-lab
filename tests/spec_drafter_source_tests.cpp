@@ -1,6 +1,6 @@
 // Sidecar drafter resolution (strix/spec/drafter_source.hpp): explicit file > off > beside the checkpoint under
 // speculation; nothing is looked up without speculation; the receipt names the source and the file.
-#include "strix/spec/drafter_source.hpp"
+#include "strix/spec/draft/drafter_source.hpp"
 
 #include <cstdio>
 #include <cstdlib>

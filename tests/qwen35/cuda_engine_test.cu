@@ -14,7 +14,7 @@
 
 #include "strix/qwen35/cuda_engine.hpp"
 #include "strix/cuda_core/dense_big.hpp"
-#include "strix/spec/tree_window.hpp"
+#include "strix/spec/verify/tree_window.hpp"
 
 namespace q = strix::qwen35;
 static int g_fail = 0;

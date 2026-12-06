@@ -13,9 +13,9 @@
 
 #include "strix/serial_request.hpp"
 #include "strix/token_sampling_device.hpp"
-#include "strix/spec/engine_target.hpp"
-#include "strix/spec/greedy_continuation.hpp"
-#include "strix/spec/mtp_chain.hpp"
+#include "strix/spec/verify/engine_target.hpp"
+#include "strix/spec/verify/greedy_continuation.hpp"
+#include "strix/spec/mtp/mtp_chain.hpp"
 
 namespace sp = strix::spec;
 using strix::TokenSamplingPolicy;

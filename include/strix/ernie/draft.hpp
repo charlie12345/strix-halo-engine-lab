@@ -3,7 +3,7 @@
 #include "strix/model/bind.hpp"
 #include "strix/model_data/ernie_5_5_flash_preview.hpp"
 #include "strix/spec/block_parallel.hpp"
-#include "strix/spec/draft_decl.hpp"
+#include "strix/spec/draft/draft_decl.hpp"
 
 #include <array>
 

@@ -1,5 +1,5 @@
 #pragma once
-#include "strix/mtp_forward_semantics.hpp"
+#include "strix/spec/mtp/mtp_forward_semantics.hpp"
 #include <cstdint>
 #include <span>
 

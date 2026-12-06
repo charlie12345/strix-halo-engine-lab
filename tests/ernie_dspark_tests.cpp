@@ -2,8 +2,8 @@
 // the Markov readout order, the accept rule, the committed-context order, and the whole shared speculation loop
 // (ParallelBlockDrafter + BlockDrafter + BlockSpeculator) emitting exactly the plain greedy ids whatever the drafter gets right.
 #include "strix/ernie/draft.hpp"
-#include "strix/spec/dspark_block_forward.hpp"
-#include "strix/spec/block_drafter.hpp"
+#include "strix/spec/dspark/dspark_block_forward.hpp"
+#include "strix/spec/block/block_drafter.hpp"
 
 #include <array>
 #include <cmath>

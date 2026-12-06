@@ -2,7 +2,7 @@
 #include "qwen_prompt_organization.hpp"
 #include "qwen_yarn_owner_inventory.hpp"
 #include "qwen_mtp_owner_plan.hpp"
-#include "strix/compiled_speculative_verify.hpp"
+#include "strix/spec/verify/compiled_speculative_verify.hpp"
 #include "strix/ple_lookup.hpp"
 namespace strix::decode_cli {
 // Compile and size the admitted prompt before HIP setup or state mutation.

@@ -15,7 +15,7 @@
 #include "strix/serve/slot_windows.hpp"
 #include "strix/session/kv.hpp"
 #include "strix/session/slot_rows.hpp"
-#include "strix/spec/drafter_source.hpp"
+#include "strix/spec/draft/drafter_source.hpp"
 #include "strix/spec/verify/resident_block_policy.hpp"
 
 #include <algorithm>

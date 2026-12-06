@@ -6,8 +6,8 @@
 #include "strix/spec/verify/batched_sampled_window.hpp"
 #include "strix/exec/descriptor.hpp"
 #include "strix/exec/route_counters.hpp"
-#include "strix/mtp_context_draft.hpp"
-#include "strix/mtp_selection_transaction.hpp"
+#include "strix/spec/lookup/mtp_context_draft.hpp"
+#include "strix/spec/verify/mtp_selection_transaction.hpp"
 #include "strix/serve/cycle_receipt.hpp"
 #include "strix/serve/prefill_group.hpp"
 #include "strix/serve/mixed_prompt_windows.hpp"
@@ -16,8 +16,8 @@
 #include "strix/serve/short_first.hpp"
 #include "strix/serve/spec_lagged_commit.hpp"
 #include "strix/serve/step_planner.hpp"
-#include "strix/spec/arm_selector.hpp"
-#include "strix/spec/chain_arm.hpp"
+#include "strix/spec/selector/arm_selector.hpp"
+#include "strix/spec/selector/chain_arm.hpp"
 #include "strix/token_sampling.hpp"
 
 #include <array>

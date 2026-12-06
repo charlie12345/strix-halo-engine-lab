@@ -25,7 +25,7 @@
 #include "strix/serve/resident_kv.hpp"
 #include "strix/serve/paged_prefix.hpp"
 #include "strix/serve/row_budget.hpp"
-#include "strix/spec/drafter_source.hpp"
+#include "strix/spec/draft/drafter_source.hpp"
 
 #include <functional>
 #include <stdexcept>

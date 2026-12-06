@@ -5,8 +5,8 @@
 #include "strix/spec/mtp/hip_mtp_draft_head.hpp"
 #include "strix/spec/mtp/hip_mtp_resources.hpp"
 #include "strix/spec/mtp/hip_mtp_target_hidden.hpp"
-#include "strix/mtp_shared_execution_witness.hpp"
-#include "strix/qualified_mtp_forward_runtime.hpp"
+#include "strix/spec/mtp/mtp_shared_execution_witness.hpp"
+#include "strix/spec/mtp/qualified_mtp_forward_runtime.hpp"
 #include "strix/token_sampling.hpp"
 #include <array>
 #include <functional>

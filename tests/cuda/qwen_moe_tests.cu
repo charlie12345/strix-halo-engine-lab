@@ -21,7 +21,7 @@
 #include <vector>
 
 #include "strix/cuda/qwen_moe.hpp"
-#include "strix/cuda/qwen_quant.cuh"
+#include "../../src/cuda/weight/ggml_sources.cuh"
 #include "strix/cuda/qwen_route_bf16.hpp"
 #include "strix/cuda/amd_math_tables.hpp"
 #include "qwen_fixture.hpp"

@@ -1,9 +1,9 @@
 #pragma once
 #include "qwen_yarn_memory.hpp"
-#include "strix/mtp_bundle_defaults.hpp"
+#include "strix/qwen35/mtp/mtp_bundle_defaults.hpp"
 #include "strix/gguf_reader.hpp"
-#include "strix/mtp_draft_profiles.hpp"
-#include "strix/session/drafter_discovery.hpp"
+#include "strix/qwen35/mtp/mtp_draft_profiles.hpp"
+#include "strix/spec/draft/drafter_discovery.hpp"
 #include "strix/model_content_hash.hpp"
 #include "strix/prefill_identity.hpp"
 #include "strix/qpf2k_defaults.hpp"

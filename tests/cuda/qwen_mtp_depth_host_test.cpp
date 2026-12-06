@@ -1,6 +1,6 @@
 // Host test: the CUDA adapter (MtpDepthHost) and the HIP binding (raw MtpDepthWindowController with the HIP mask)
 // pick the same verified rows for the same inputs; the planner finds depth ~4 at p 0.65 and 7 at p 0.9 on measured costs.
-#include "strix/mtp_depth_host.hpp"
+#include "strix/spec/mtp/mtp_depth_host.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <random>

@@ -2,7 +2,7 @@
 
 #include "minimax/dspark/hip_minimax_dspark.hpp"
 #include "strix/minimax/engine.hpp"
-#include "strix/spec/greedy_prefix.hpp"
+#include "strix/spec/verify/greedy_prefix.hpp"
 
 #include <array>
 #include <bit>

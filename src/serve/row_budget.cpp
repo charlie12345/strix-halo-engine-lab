@@ -3,7 +3,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/exec/descriptor.hpp"
 #include "strix/serve/cohort_pass_limits.hpp"
-#include "strix/spec/arm_selector.hpp"
+#include "strix/spec/selector/arm_selector.hpp"
 
 #include <algorithm>
 #include <cmath>

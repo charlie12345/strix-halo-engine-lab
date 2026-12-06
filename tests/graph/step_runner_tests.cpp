@@ -2,7 +2,7 @@
 #include "strix/exec/graph_runner.hpp"
 #include "strix/exec/step_lanes.hpp"
 #include "strix/exec/width_graph_lru.hpp"
-#include "strix/session/linear_verify_step.hpp"
+#include "strix/spec/verify/linear_verify_step.hpp"
 #include "strix/serve/speculative_replay.hpp"
 
 #include <algorithm>

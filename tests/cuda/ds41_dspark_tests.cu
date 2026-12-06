@@ -3,7 +3,7 @@
 // confidence, logits, every stage's streams), appends from device memory after a verify, restricted and real draft
 // vocabularies (STRIX_DS41_DSPARK_VOCAB_DIR), then a smoke timing. STRIX_DS41_DSPARK_BENCH=1: timing only.
 #include "strix/cuda/ds41_dspark.hpp"
-#include "strix/ds41_dspark_vocab.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark_vocab.hpp"
 #include "../ds41_dspark_model.hpp"
 
 #include <algorithm>

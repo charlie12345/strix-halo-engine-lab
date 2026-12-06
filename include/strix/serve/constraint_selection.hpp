@@ -7,7 +7,7 @@
 #include <span>
 #include <stdexcept>
 #include <unordered_map>
-#include "strix/mtp_selection_transaction.hpp"
+#include "strix/spec/verify/mtp_selection_transaction.hpp"
 #include "strix/serve/engine.hpp"
 #include "strix/serve/json_constraint.hpp"
 #include "strix/token_sampling.hpp"

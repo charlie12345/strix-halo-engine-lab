@@ -84,7 +84,7 @@
 #include "strix/serve/replicated_cohort.hpp"
 #include "strix/serve/glm_chat.hpp"
 #include "strix/serve/prefill_interleave.hpp"
-#include "strix/session/speculation_default.hpp"
+#include "strix/spec/draft/speculation_default.hpp"
 #include "strix/serve/http_server.hpp"
 #include "strix/serve/request_fields.hpp"
 #include "strix/serve/startup_phases.hpp"

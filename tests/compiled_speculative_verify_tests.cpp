@@ -1,6 +1,6 @@
 #include "strix/compact_stage_images.hpp"
 #include "strix/qpf2k_defaults.hpp"
-#include "strix/compiled_speculative_verify.hpp"
+#include "strix/spec/verify/compiled_speculative_verify.hpp"
 #include "strix/known_prefill_limits.hpp"
 #include "../src/hip_gdn_identity.hpp"
 
@@ -9,7 +9,7 @@
 #include "strix/shared_expert_prefetch.hpp"
 #include "strix/dispatch_resources.hpp"
 #include "strix/runtime_launchers.hpp"
-#include "strix/speculative_verify_runtime.hpp"
+#include "strix/spec/verify/speculative_verify_runtime.hpp"
 #include "strix/known_prefix_prefill.hpp"
 
 #include <algorithm>

@@ -23,7 +23,7 @@
 #include "strix/serve/resident_window_policy.hpp"
 #include "strix/serve/row_budget.hpp"
 #include "strix/spec/draft/draft_depth.hpp"
-#include "strix/spec/probe_policy.hpp"
+#include "strix/spec/selector/probe_policy.hpp"
 #include "strix/weight/lowbit_pack.hpp"
 #include "strix/weight/resolve.hpp"
 

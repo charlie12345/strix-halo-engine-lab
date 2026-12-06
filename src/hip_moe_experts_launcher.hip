@@ -10,8 +10,8 @@
 #include "strix/profile/all_on_engaged.hpp"
 #include "strix/profile/decline.hpp"
 #include <iostream>
-#include "strix/hip_mtp_fast_draft.hpp"
-#include "strix/hip_mtp_projection.hpp"
+#include "strix/spec/mtp/hip_mtp_fast_draft.hpp"
+#include "strix/spec/mtp/hip_mtp_projection.hpp"
 #include "strix/hip_launch_context.hpp"
 #include "strix/hip_moe_experts_launcher.hpp"
 #include "strix/hip_qwen_moe_prepared.hpp"

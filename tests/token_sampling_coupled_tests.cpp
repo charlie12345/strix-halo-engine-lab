@@ -5,7 +5,7 @@
 // budget). Also checks that the default options keep the previous identity and uniforms, forced rejection at every
 // depth, an adaptive schedule, cohort permutations against C1 references keyed by seed and request identity, budget
 // tails, dense EOS, the argmax-draft gate and more filter combinations.
-#include "strix/speculation_rng.hpp"
+#include "strix/spec/verify/speculation_rng.hpp"
 #include "strix/token_sampling.hpp"
 
 #include <algorithm>

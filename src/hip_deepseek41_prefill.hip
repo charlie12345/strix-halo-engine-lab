@@ -24,7 +24,7 @@
 #include "core/null_ulp.hpp"
 #include <optional>
 #include "strix/ds41_engram.hpp"
-#include "strix/session/embed_splice_hip.hpp"
+#include "strix/session/embed_splice_device.hpp"
 #include "strix/ds41_expert_tp.hpp"
 #include "strix/hip_ds41_expert_tp.hpp"
 #include "strix/ds41_moe.hpp"

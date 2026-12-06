@@ -3,7 +3,7 @@
 #include "strix/deploy/route.hpp"
 #include "strix/serve/json.hpp"
 #include "../src/cli/detail.hpp"
-#include "strix/session/speculation_default.hpp"
+#include "strix/spec/draft/speculation_default.hpp"
 #include "strix/turbo.hpp"
 #include "../src/hy4/hy4_speculation.hpp"
 

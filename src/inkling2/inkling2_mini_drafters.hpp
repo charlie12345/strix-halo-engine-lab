@@ -3,8 +3,8 @@
 // Inkling tensor validation and model asset names for the shared drafter resolver.
 
 #include "strix/model_data/inkling2_mini.hpp"
-#include "strix/spec/chain_arm.hpp"
-#include "strix/spec/dflash_drafter.hpp"
+#include "strix/spec/selector/chain_arm.hpp"
+#include "strix/spec/dflash/dflash_drafter.hpp"
 #include "inkling2_mini_dspark_taps.hpp"
 #include "inkling2_mini_weight_options.hpp"
 #include "spec/dflash/dflash_rows.hpp"

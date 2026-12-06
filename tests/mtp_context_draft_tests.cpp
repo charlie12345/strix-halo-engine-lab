@@ -1,5 +1,5 @@
-#include "strix/mtp_context_draft.hpp"
-#include "strix/mtp_window_controller.hpp"
+#include "strix/spec/lookup/mtp_context_draft.hpp"
+#include "strix/spec/mtp/mtp_window_controller.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>

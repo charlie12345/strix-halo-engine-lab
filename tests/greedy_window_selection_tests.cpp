@@ -5,7 +5,7 @@
 // equals the serial run; (3) the budget emits exactly reasoning_limit reasoning tokens, then the closure ids, then
 // the answer; (4) a forced token equal to the next draft keeps the window going; (5) admission refuses every
 // policy select_known cannot decide; (6) the end-thinking predicate (one for the API and every engine).
-#include "strix/mtp_selection_transaction.hpp"
+#include "strix/spec/verify/mtp_selection_transaction.hpp"
 #include "strix/serve/constraint_selection.hpp"
 
 #include <algorithm>

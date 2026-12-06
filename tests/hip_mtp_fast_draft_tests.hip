@@ -1,9 +1,9 @@
 // Draft-only MTP kernels: the 2-launch Q8 MoE and the fused input projection
 // against the exact launch sequences and a double host reference at the
 // canonical sidecar geometry, plus a per-draft benchmark (--bench).
-#include "strix/hip_mtp_fast_draft.hpp"
-#include "strix/hip_mtp_input_fusion.hpp"
-#include "strix/hip_mtp_attention.hpp"
+#include "strix/spec/mtp/hip_mtp_fast_draft.hpp"
+#include "strix/spec/mtp/hip_mtp_input_fusion.hpp"
+#include "strix/spec/mtp/hip_mtp_attention.hpp"
 #include "strix/hip_ple_launcher.hpp"
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>

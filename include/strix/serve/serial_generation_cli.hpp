@@ -1,7 +1,7 @@
 #pragma once
 
 #include "strix/exec/descriptor.hpp"
-#include "strix/spec/chain_arm.hpp"
+#include "strix/spec/selector/chain_arm.hpp"
 #include "strix/quality/scl.hpp"
 #include "strix/serve/qgate_runner.hpp"
 #include "strix/token_sampling.hpp"

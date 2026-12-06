@@ -2,7 +2,7 @@
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/numeric/bf16_bits.hpp"
 #include "core/gemv_tree.hpp"
-#include "strix/hip_mtp_prime_rows.hpp"
+#include "strix/spec/mtp/hip_mtp_prime_rows.hpp"
 #include "strix/attn/kv_int8_token.hpp"
 #include "strix/attn/staged_value_chain.hpp"
 #include <type_traits>
@@ -40,11 +40,11 @@
 #include "attn_core/selected_flash_prefill.hpp"
 #include "attn_core/select_radix3.hpp"
 #include "strix/hip_compact_qsa_diagnostic.hpp"
-#include "strix/hip_mtp_attention.hpp"
+#include "strix/spec/mtp/hip_mtp_attention.hpp"
 #include "strix/qpersist.hpp"
 #include "strix/hip_qpersist_diagnostic.hpp"
-#include "strix/hip_mtp_fast_draft.hpp"
-#include "strix/hip_mtp_native_validation.hpp"
+#include "strix/spec/mtp/hip_mtp_fast_draft.hpp"
+#include "strix/spec/mtp/hip_mtp_native_validation.hpp"
 
 #include "strix/dispatch_resources.hpp"
 #include "strix/prepared_tensor_views.hpp"

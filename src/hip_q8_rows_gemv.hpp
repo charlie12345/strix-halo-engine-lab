@@ -1633,7 +1633,7 @@ template <class Site> void launch_dense_a8_gsq(const Site& site, const DenseA8Sl
 // 16/32/64).
 #include "moe_core/dense_a8_small.inc"
 // (hip_q8_rows_iu4.hpp: its core includes are at the top of this file)
-#include "hip_q8_rows_iu4.hpp"
+#include "core/lowprec_hip/bound_w4a16.hpp"
 
 template <class Site> void launch_dense_a8(const Site& site, hipStream_t stream, bool any_order) {
     static_assert(Site::rows <= 8U || (Site::rows % 16U == 0U && Site::rows <= kDenseA8WideRows));
@@ -2051,7 +2051,7 @@ template <class Site> void launch_heads(const Site& site, hipStream_t stream) {
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_rows_kernel<Site, Outs, false>), dim3(blocks), dim3(kThreads), 0, stream, site);
 }
 
-#include "hip_dense_a8g64.hpp"
+#include "core/lowprec_hip/bound_q8_a8_g64.hpp"
 #include "hip_dense_f16_wmma.hpp"
 
 } // namespace strix::q8_rows

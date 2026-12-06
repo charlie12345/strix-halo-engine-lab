@@ -10,8 +10,8 @@
 // Home: shared (serve). A family declares its data only: chain device glue (Dev), widest MTP pass, declared arms.
 
 #include "strix/serve/cohort_decode.hpp"
-#include "strix/spec/declared_arms.hpp"
-#include "strix/spec/mtp_chain.hpp"
+#include "strix/spec/selector/declared_arms.hpp"
+#include "strix/spec/mtp/mtp_chain.hpp"
 
 #include <algorithm>
 #include <cstddef>

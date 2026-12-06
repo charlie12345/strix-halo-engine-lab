@@ -1,5 +1,5 @@
 // Operator fixture for the existing MXFP8 body with declared split trees.
-#include "core/rows_plan.hpp"
+#include "strix/core/rows_plan.hpp"
 #include "cuda/core/dense/rows_fp4.cuh"
 #include "strix/cuda_core/nvfp4.hpp"
 

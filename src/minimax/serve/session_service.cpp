@@ -6,7 +6,7 @@
 #include "minimax/engine/mm_defaults.hpp"
 #include "strix/deploy/minimax_layercut.hpp"
 #include "strix/serve/session_api.hpp"
-#include "strix/session/speculation_default.hpp"
+#include "strix/spec/draft/speculation_default.hpp"
 #include <charconv>
 #include "strix/cli/registry_root.hpp"
 

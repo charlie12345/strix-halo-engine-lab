@@ -2,7 +2,7 @@
 #include "inkling2_mini_serve.hpp"
 #include "inkling2_mini_drafters.hpp"
 #include "inkling2_mini_serve_preset.hpp"
-#include "strix/session/speculation_default.hpp"
+#include "strix/spec/draft/speculation_default.hpp"
 #include "inkling2_mini_config.hpp"
 #include "inkling2_mini_schedule.hpp"
 

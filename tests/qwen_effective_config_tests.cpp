@@ -3,7 +3,7 @@
 #include "../apps/qwen_http_memory.hpp"
 #include "../apps/mtp_asset_verification.hpp"
 #include "../apps/qwen_cache_family_contract.hpp"
-#include "strix/mtp_selection_transaction.hpp"
+#include "strix/spec/verify/mtp_selection_transaction.hpp"
 #include "../apps/qwen_prefill_plan.hpp"
 #include "../apps/prefix_state_cache_identity.hpp"
 #include "qwen_prefill_contract.hpp"

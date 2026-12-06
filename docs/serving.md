@@ -133,6 +133,14 @@ EXACT is never affected; HIP declines it. Startup prints `strix-fixed-round/v2 s
 rows use the same fixed per-row arithmetic as plain decode, so generated ids do not depend on the live width.
 Today only Inkling binds the switch; the bound state is process-wide (one tier per process).
 
+`STRIX_SERVE_FIXED_ROUND=shape` is the same composition with a captured fixed shape
+(`FixedSpecRound::capture`, `include/strix/serve/fixed_spec_round.hpp`): a round takes the padded wide program only
+when two or more live lanes, each with K + 1 rows, fit the verify budget, the physical pass and the admitted plan,
+the resident drafts were admitted and at least one row is drafted. Any other round keeps the narrow round for that
+turn. Startup adds `arm=shape control=round-off+implied-explicit` to the receipt, and each change of decision prints
+`strix-fixed-round-shape/v1 width=... status=captured|narrow reason=...`. The ids control is the same binary with the
+round off and the composed settings bound explicitly. `1` keeps the incumbent behaviour.
+
 ## Fixed served depth
 
 `STRIX_SERVE_FIXED_DEPTH=1` (default off) applies the reference speculation rule to the ordinary served cohort

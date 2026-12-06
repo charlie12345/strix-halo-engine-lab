@@ -106,6 +106,15 @@ primera ronda rellenada de cada cubo imprime `strix-wide-verify-round/v1 ... mis
 imprime `strix-fixed-round/v2 state=... reason=...`. Las filas de verificación usan la misma aritmética fija por fila que
 el decode normal, así que los ids no dependen del ancho vivo.
 
+`STRIX_SERVE_FIXED_ROUND=shape` es la misma composición con una forma fija capturada (`FixedSpecRound::capture`,
+`include/strix/serve/fixed_spec_round.hpp`): una ronda toma el programa ancho rellenado solo si dos o más carriles
+vivos, cada uno con K + 1 filas, caben en el presupuesto de verificación, en la pasada física y en el plan admitido,
+los borradores residentes fueron admitidos y al menos una fila lleva borrador. Cualquier otra ronda sigue con la ronda
+estrecha en ese turno. Al arrancar el recibo añade `arm=shape control=round-off+implied-explicit` y cada cambio de
+decisión imprime `strix-fixed-round-shape/v1 width=... status=captured|narrow reason=...`. El control de ids es el
+mismo binario con la ronda apagada y los ajustes compuestos fijados de forma explícita. `1` conserva el comportamiento
+actual.
+
 ## Profundidad servida fija
 
 `STRIX_SERVE_FIXED_DEPTH=1` (desactivado por defecto) aplica la regla de especulacion de referencia a la ronda

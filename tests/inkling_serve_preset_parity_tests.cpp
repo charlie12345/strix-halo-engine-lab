@@ -9,6 +9,7 @@
 #include "strix/profiles/inkling2_mini.hpp"
 #include "strix/profile/drafter.hpp"
 #include "strix/serve/resident_kv.hpp"
+#include "strix/spec/draft/fixed_depth.hpp"
 
 #include <array>
 #include <cstdlib>
@@ -234,6 +235,26 @@ int main() {
             const char* hip_w8 = profile::environment(lookup, "STRIX_INK_TENSOR_W8A8");
             check(!hip_w8 || std::string_view(hip_w8) != "band", "HIP skips the CUDA W8A8 row band member");
         }
+    }
+    // C1 depth 7 on the CUDA TURBO program is an explicit rehearsal, never a preset member: the 512-row band
+    // (STRIX_SERVE_FIXED_DEPTH) applies from two lanes, so C1 names the chain depth itself (STRIX_SPEC_FIXED_DEPTH=7).
+    // The resolver passes the explicit value through on both paths; without it the preset binds no chain depth.
+    {
+        Env c1 = base_on;
+        c1["STRIX_SPEC_FIXED_DEPTH"] = "7";
+        for (const Env* env : std::array<const Env*, 2>{&base_on, &c1}) {
+            const auto s = server(*env, std::nullopt, "cuda", profile::Name::turbo);
+            const auto c = cli(*env, std::nullopt, "cuda", profile::Name::turbo);
+            check(s == c && !s.refused, "C1 depth rehearsal: CLI = server");
+            profile::Lookup lookup = lookup_of(*env);
+            std::ostringstream receipt;
+            static_cast<void>(bind_mini_serve_preset(profile::Name::turbo, "cuda", lookup, &receipt));
+            const char* chain = profile::environment(lookup, "STRIX_SPEC_FIXED_DEPTH");
+            check(env == &c1 ? (chain && std::string_view(chain) == "7") : chain == nullptr,
+                  "C1 chain depth 7 is explicit only (the CUDA TURBO preset binds none)");
+        }
+        static_assert(spec::draft::fixed_depth_k(7U, {.max_block = 8U, .max_rows = 8U, .remaining = 64U}) == 7U,
+                      "C1: an explicit K = 7 drafts 7 rows in an 8-row block");
     }
     Env base_override = base_on;
     base_override["STRIX_INK_TENSOR_HEAD"] = "0";

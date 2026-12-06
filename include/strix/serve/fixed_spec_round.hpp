@@ -2,8 +2,14 @@
 
 #include "strix/engine_profile.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/spec/verify/greedy_prefix.hpp"
 
+#include <algorithm>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
 #include <ostream>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -29,10 +35,66 @@ namespace strix::serve {
 // with the backend fact, before any implied switch is read; an unbound process (the command line) is inactive.
 // No arithmetic is added: verify rows run the same fixed per-row image as plain decode, so ids do not depend on
 // the live width or on the depth.
+//
+// Arms (one control, exact values): "1" = `composed`, the incumbent composition above; "shape" = the same composition
+// whose padded wide program runs only on a captured fixed shape (FixedRoundShape below): a round whose shape is not
+// whole (a lane without room in the verify budget or the physical pass, refused resident drafts, no draft at all)
+// keeps the incumbent narrow round for that turn instead of padding the bucket around nothing. Unset, "0" or any
+// other value: off. Both arms compose the same switches, so FIXED_ROUND=1 and FIXED_ROUND=shape differ only in which
+// rounds take the padded program; ids do not depend on it (every committed row is a verified target row).
+enum class FixedRoundArm : std::uint8_t { off, composed, shape };
+
+[[nodiscard]] constexpr const char* fixed_round_arm_name(FixedRoundArm arm) noexcept {
+    return arm == FixedRoundArm::shape ? "shape" : arm == FixedRoundArm::composed ? "composed" : "off";
+}
+
+// One lane of a round as the cohort grants it: its physical slot, its draft room (the K it may verify) and whether
+// it is still live (a cancelled or finished lane keeps its slot but takes no rows and commits nothing).
+struct FixedRoundLane {
+    std::uint32_t slot = 0U;
+    std::uint32_t room = 0U;
+    bool live = true;
+};
+
+// The structural facts a fixed shape is captured against: the admitted wide plan rows (the largest program), the
+// round's verify budget and physical pass rows (the same numbers resident_round_fits and the depth cap read), and
+// whether the resident draft reservation admitted this round's proposals.
+struct FixedRoundLimits {
+    std::uint32_t plan_rows = 0U;
+    std::uint32_t verify_budget = 0U;
+    std::uint32_t physical_rows = 0U;
+    bool resident_drafts = true;
+};
+
+// The captured shape of one fixed round: live lanes, their padded rung (the replayed program's lane count, a power
+// of two), the program rows (padded lanes x lane_rows), the deepest room and the drafted rows. `reason` names the
+// first missing piece; "none" is a whole shape.
+struct FixedRoundShape {
+    std::uint32_t lanes = 0U;
+    std::uint32_t padded_lanes = 0U;
+    std::uint32_t rows = 0U;
+    std::uint32_t depth = 0U;
+    std::uint32_t drafted_rows = 0U;
+    const char* reason = "unset";
+
+    [[nodiscard]] constexpr bool valid() const noexcept { return std::string_view(reason) == "none"; }
+};
+
+// One live lane's commit of a fixed round: the rows it keeps (the pending input row through the row whose pick ends
+// the greedy prefix, 1..room+1) and the anchor of its next round (the pick of the last kept row).
+struct FixedRoundCommit {
+    std::uint32_t slot = 0U;
+    std::uint32_t keep = 0U;
+    std::uint32_t anchor = 0U;
+    bool operator==(const FixedRoundCommit&) const = default;
+};
+
 struct FixedSpecRound {
     static constexpr auto control = "STRIX_SERVE_FIXED_ROUND";
     static constexpr unsigned depth = 7U;
     static constexpr unsigned lane_rows = 1U + depth;
+    // The largest program a captured shape can name (exec::kWideVerifyMaxRows, asserted in cohort_pass_limits.hpp).
+    static constexpr unsigned max_rows = 512U;
 
     struct State {
         bool requested = false;
@@ -41,7 +103,78 @@ struct FixedSpecRound {
         bool hip = false;
         profile::Name tier = profile::Name::standard;
         const char* reason = "unbound";
+        FixedRoundArm arm = FixedRoundArm::off;
     };
+
+    // "1" -> composed, "shape" -> shape, anything else (nullptr, "", "0", other words) -> off.
+    [[nodiscard]] static constexpr FixedRoundArm parse_arm(const char* value) noexcept {
+        if (value == nullptr) return FixedRoundArm::off;
+        const std::string_view text(value);
+        return text == "1" ? FixedRoundArm::composed : text == "shape" ? FixedRoundArm::shape : FixedRoundArm::off;
+    }
+
+    // Capture the fixed shape of a round, or name the first piece that keeps it from being whole. Rules, in order:
+    // distinct physical slots among live lanes; each room at most K; two or more live lanes; the padded program fits
+    // the admitted plan; every live lane's K + 1 rows fit the verify budget (the cohort's spare rows at full depth);
+    // the padded program fits the physical pass rows (the round graph's row storage); the resident draft reservation
+    // admitted the proposals; at least one row is drafted.
+    [[nodiscard]] static constexpr FixedRoundShape capture(std::span<const FixedRoundLane> lanes,
+                                                           FixedRoundLimits limits) noexcept {
+        FixedRoundShape shape{};
+        for (std::size_t i = 0; i < lanes.size(); ++i) {
+            if (!lanes[i].live) continue;
+            for (std::size_t j = i + 1U; j < lanes.size(); ++j) {
+                if (lanes[j].live && lanes[j].slot == lanes[i].slot) {
+                    shape.reason = "duplicate-slot";
+                    return shape;
+                }
+            }
+            if (lanes[i].room > depth) {
+                shape.reason = "room-above-depth";
+                return shape;
+            }
+            ++shape.lanes;
+            shape.depth = std::max(shape.depth, lanes[i].room);
+            shape.drafted_rows += lanes[i].room;
+        }
+        if (shape.lanes < 2U) {
+            shape.reason = "single-lane";
+            return shape;
+        }
+        shape.padded_lanes = std::bit_ceil(shape.lanes);
+        shape.rows = shape.padded_lanes * lane_rows;
+        const auto live_rows = shape.lanes * lane_rows;
+        shape.reason = shape.rows > std::min(limits.plan_rows, max_rows) ? "rows-above-plan"
+            : live_rows > limits.verify_budget ? "verify-budget-below-shape"
+            : shape.rows > limits.physical_rows ? "physical-rows-below-shape"
+            : !limits.resident_drafts ? "resident-drafts-refused"
+            : shape.drafted_rows == 0U ? "zero-depth" : "none";
+        return shape;
+    }
+
+    // The shared accept / commit of a captured round (host reference; the device runs the same rule in the round's
+    // greedy prefix pass). Lane i of `lanes` owns rows [i * lane_rows, (i + 1) * lane_rows) of `picks` (the target's
+    // pick at each verify row) and of `drafts` (row r's proposal is the input of row r + 1); rows past the lane's room
+    // and padded lanes are never read. A live lane keeps spec::greedy_verified_rows over its room + 1 rows; a lane
+    // that is not live commits nothing. Returns the number of commits written (live lanes), 0 on an invalid shape.
+    [[nodiscard]] static std::size_t accept(const FixedRoundShape& shape, std::span<const FixedRoundLane> lanes,
+                                            std::span<const std::uint32_t> drafts,
+                                            std::span<const std::uint32_t> picks, std::span<FixedRoundCommit> out,
+                                            std::span<const std::uint32_t> stops = {}) {
+        if (!shape.valid() || lanes.size() > shape.padded_lanes || drafts.size() < std::size_t{shape.rows} ||
+            picks.size() < std::size_t{shape.rows} || out.size() < shape.lanes)
+            return 0U;
+        std::size_t written = 0U;
+        for (std::size_t i = 0; i < lanes.size(); ++i) {
+            if (!lanes[i].live) continue;
+            const auto base = i * lane_rows;
+            const auto rows = std::size_t{lanes[i].room} + 1U;
+            const auto keep = spec::greedy_verified_rows(drafts.subspan(base, lanes[i].room),
+                                                         picks.subspan(base, rows), rows, stops);
+            out[written++] = {lanes[i].slot, static_cast<std::uint32_t>(keep), picks[base + keep - 1U]};
+        }
+        return written;
+    }
 
     // `grouped_regime`: the CUDA FAST MoE regime binds the grouped image at the configured lanes (or it is forced).
     [[nodiscard]] static constexpr State resolve(bool requested, profile::Name tier, bool hip,
@@ -49,13 +182,16 @@ struct FixedSpecRound {
         const bool tier_ok = tier == profile::Name::fast || tier == profile::Name::turbo;
         return {requested, true, requested && tier_ok && !hip && grouped_regime, hip, tier,
                 !requested ? "unset" : !tier_ok ? "requires-fast-or-turbo" : hip ? "hip-priced-wide-round-slower"
-                : !grouped_regime ? "moe-regime-packed" : "none"};
+                : !grouped_regime ? "moe-regime-packed" : "none", FixedRoundArm::off};
     }
 
-    [[nodiscard]] static bool requested() {
-        static const bool on = envcfg::flag(control, false, EnvFlagMatch::exact);
-        return on;
+    // The arm of this process, read once (recorded for the effective config).
+    [[nodiscard]] static FixedRoundArm arm() {
+        static const FixedRoundArm value = parse_arm(envcfg::text(control));
+        return value;
     }
+
+    [[nodiscard]] static bool requested() { return arm() != FixedRoundArm::off; }
 
     [[nodiscard]] static State& bound_state() noexcept {
         static State state{};
@@ -76,21 +212,39 @@ struct FixedSpecRound {
         out += " implies=";
         out += state.active ? "wide-verify,cuda-fast-grouped-moe,draft-replay,full-depth-grant,"
                                  "resident-decode-step,fixed-a16-head" : "none";
+        // The shape arm names itself and its ids control: the same binary with the round off and the composed
+        // arithmetic bound explicitly (resident step, grouped MoE, fixed A16 head), so only the round shape differs.
+        if (state.arm == FixedRoundArm::shape) out += " arm=shape control=round-off+implied-explicit";
         return out;
     }
 
-    static State bind(bool requested_now, profile::Name tier, bool hip, std::ostream* out, bool grouped_regime = true) {
+    // One line per captured-shape decision of the shape arm (the caller prints it when the decision changes).
+    [[nodiscard]] static std::string shape_receipt(const FixedRoundShape& shape, unsigned width) {
+        return "strix-fixed-round-shape/v1 width=" + std::to_string(width) + " lanes=" + std::to_string(shape.lanes) +
+               " padded_lanes=" + std::to_string(shape.padded_lanes) + " rows=" + std::to_string(shape.rows) +
+               " depth=" + std::to_string(shape.depth) + " drafted_rows=" + std::to_string(shape.drafted_rows) +
+               " status=" + (shape.valid() ? "captured" : "narrow") + " reason=" + shape.reason;
+    }
+
+    static State bind(FixedRoundArm chosen, profile::Name tier, bool hip, std::ostream* out, bool grouped_regime = true) {
         auto& state = bound_state();
-        state = resolve(requested_now, tier, hip, grouped_regime);
+        state = resolve(chosen != FixedRoundArm::off, tier, hip, grouped_regime);
+        state.arm = state.active ? chosen : FixedRoundArm::off;
         if (out && state.requested) *out << receipt(state) << '\n';
         return state;
     }
 
+    static State bind(bool requested_now, profile::Name tier, bool hip, std::ostream* out, bool grouped_regime = true) {
+        return bind(requested_now ? FixedRoundArm::composed : FixedRoundArm::off, tier, hip, out, grouped_regime);
+    }
+
     static State bind(profile::Name tier, bool hip, std::ostream* out, bool grouped_regime = true) {
-        return bind(requested(), tier, hip, out, grouped_regime);
+        return bind(arm(), tier, hip, out, grouped_regime);
     }
 
     [[nodiscard]] static bool active() noexcept { return bound_state().active; }
+    // The bound shape arm: a padded wide round needs a captured shape (capture() above), else it runs narrow.
+    [[nodiscard]] static bool shape_guard() noexcept { return bound_state().arm == FixedRoundArm::shape; }
 
     // The implied default of a composed switch for a process of this tier.
     [[nodiscard]] static bool implied(profile::Name tier) noexcept {

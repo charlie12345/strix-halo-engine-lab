@@ -29,7 +29,8 @@ struct WideVerifyPlan {
     static constexpr unsigned max_drafts = 7U;
     static constexpr unsigned lane_rows = 1U + max_drafts;
     static constexpr unsigned max_lanes = max_rows / lane_rows;
-    static_assert(FixedSpecRound::depth == max_drafts && FixedSpecRound::lane_rows == lane_rows);
+    static_assert(FixedSpecRound::depth == max_drafts && FixedSpecRound::lane_rows == lane_rows &&
+                  FixedSpecRound::max_rows == max_rows);
     static constexpr auto control = "STRIX_SERVE_WIDE_VERIFY";
     // Zero-flag default per tier {FAST, TURBO}: data, flipped only by the
     // AB+BA C1/C8/C32/C64 receipt of its own route. With

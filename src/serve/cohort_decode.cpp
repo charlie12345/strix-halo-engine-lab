@@ -699,6 +699,10 @@ struct CohortDecoder::StepScratch {
     bool lazy_first_wave_reported = false;  // strix-lazy-memory/v1 phase=first-wave printed once
     std::map<std::pair<std::uint32_t, std::size_t>, spec::MeasuredRoundDepth> startup_costs;
     WideVerifyPlan wide_verify;
+    // STRIX_SERVE_FIXED_ROUND=shape: the last printed shape decision (width, reason), so the receipt prints on change.
+    std::uint32_t shape_width = 0U;
+    const char* shape_reason = nullptr;
+    std::vector<FixedRoundLane> shape_lanes;
     StartupWorkTable startup_work_prices;
     std::array<StartupWorkTable, wide_context_ends.size()> wide_work_prices;
     std::map<std::pair<std::size_t, std::uint32_t>, WideLivePrice> wide_live;
@@ -4374,7 +4378,27 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     WideRouteArbiter* wide_route = nullptr;
     if (wide_eligible && !startup_trial && config_.wide_route_arbiter)
         wide_route = &round.wide_route[{wide_context, width}];
-    const bool wide_round = wide_eligible && (wide_route == nullptr || wide_route->take_wide(wide_route_probe_period()));
+    // STRIX_SERVE_FIXED_ROUND=shape: an eligible round takes the padded wide program only when its fixed shape is whole
+    // against the round's own limits (FixedSpecRound::capture: plan rows, verify budget, physical pass, a drafted row);
+    // otherwise it keeps the incumbent narrow round for this turn. Arm "1" and every other process skip this test.
+    bool shape_whole = true;
+    if (wide_eligible && FixedSpecRound::shape_guard()) {
+        auto& shape_lanes = round.shape_lanes;
+        shape_lanes.clear();
+        for (std::size_t k = 0; k < n; ++k)
+            shape_lanes.push_back({decode_ids[k], round.wide_verify.draft_room(run[k]->position), true});
+        const auto shape = FixedSpecRound::capture(shape_lanes, {.plan_rows = round.wide_verify.rows,
+            .verify_budget = batch_speculate ? joint_rows : 0U,
+            .physical_rows = backend_.max_batch_verify_rows(), .resident_drafts = true});
+        shape_whole = shape.valid();
+        if (round.shape_width != width || round.shape_reason != shape.reason) {
+            round.shape_width = width;
+            round.shape_reason = shape.reason;
+            std::fprintf(stderr, "%s\n", FixedSpecRound::shape_receipt(shape, width).c_str());
+        }
+    }
+    const bool wide_round = wide_eligible && shape_whole &&
+        (wide_route == nullptr || wide_route->take_wide(wide_route_probe_period()));
     const bool startup_policy = (round.startup_pricing || (wide_round && !startup_trial)) && width > 1U;
     std::size_t startup_context_band = 0U;
     spec::MeasuredRoundDepth* startup_cost = nullptr;

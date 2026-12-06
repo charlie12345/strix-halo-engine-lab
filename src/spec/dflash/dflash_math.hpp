@@ -39,7 +39,7 @@ STRIX_DFLASH_MATH_HD float ordered_dot(unsigned size, Product product) {
 // One element of the per-block causal convolution. The unrounded arithmetic
 // is shared with the host reference. BF16 resident rows narrow at the output.
 template <class Weight, bool RoundBf16 = false>
-struct GroupedConv {
+struct GroupedDeltaConvolution {
     const float* input;     // [block][width]
     const Weight* base;     // [2][taps][width]
     const float* delta;     // [block][2][taps][groups]

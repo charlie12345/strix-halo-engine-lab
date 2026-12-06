@@ -196,7 +196,7 @@ __global__ void __launch_bounds__(256, MB) q8_mma_kernel(MmaArgs a) {
             float* o = a.out + std::size_t{row} * a.out_stride + std::size_t{tile} * 16U + mo;
             const float yo = h ? yprev[ci] + y : a.accumulate ? *o + y : y;
             *o = yo;
-            if (a.hc_out) {  // hc_expand_kernel's arithmetic for (row, i) with sub = yo
+            if (a.hc_out) {  // hc_residual_expand_kernel's arithmetic for (row, i) with sub = yo
                 const std::uint32_t i = tile * 16U + mo;
                 const float* mix = a.hc_mixes + std::size_t{row} * 24U;
                 float res[4];

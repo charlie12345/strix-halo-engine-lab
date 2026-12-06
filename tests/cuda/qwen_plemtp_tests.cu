@@ -1,9 +1,9 @@
 // Bit-exact tests of the CUDA Qwen PLE step and MTP cache rows (src/cuda/models/qwen/qwen_plemtp.cu) against literal host
-// references of the HIP kernels and, for the host PLE code, against the engine's own C++ (src/ple_lookup.cpp).
+// references of the HIP kernels and, for the host PLE code, against the engine's own C++ (src/ple_embedding_lookup.cpp).
 //   qwen_plemtp_tests [--tables DIR] [--gguf PATH] [--fixture DIR]
-// Build: tests\cuda\build_qwen_test.bat <wt> qwen_plemtp_tests <out> <wt>\src\cuda\models\qwen\qwen_plemtp.cu <wt>\src\ple_lookup.cpp
+// Build: tests\cuda\build_qwen_test.bat <wt> qwen_plemtp_tests <out> <wt>\src\cuda\models\qwen\qwen_plemtp.cu <wt>\src\ple_embedding_lookup.cpp
 //        <wt>\src\model_contract.cpp <wt>\src\iq4_nl.cpp <wt>\src\model_runtime_binding.cpp
-//        <wt>\tests\cuda\qwen_ple_lookup_link_stubs.cpp
+//        <wt>\tests\cuda\qwen_ple_embedding_lookup_link_stubs.cpp
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -21,7 +21,7 @@
 #include "strix/iq4_nl.hpp"
 #include "strix/model_manifest.hpp"
 #include "strix/model_runtime_binding.hpp"
-#include "strix/ple_lookup.hpp"
+#include "strix/ple_embedding_lookup.hpp"
 #include "strix/cuda/amd_math_tables.hpp"
 #include "qwen_fixture.hpp"
 #include "qwen_gguf_host.hpp"
@@ -91,10 +91,10 @@ static std::vector<float> oracle(int op, const std::vector<float>& in) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// PLE hashing: the port vs the engine's build_ple_hash_contract / hash_ple_token.
-static void test_ple_hash() {
-    const auto engine = strix::build_ple_hash_contract(strix::ModelContract{});
-    const auto port = pm::ple_hash_contract();
+// PLE hashing: the port vs the engine's build_ple_history_hash_contract / hash_ple_token.
+static void test_ple_history_hash() {
+    const auto engine = strix::build_ple_history_hash_contract(strix::ModelContract{});
+    const auto port = pm::ple_history_hash_contract();
     bool same = engine.minimum_table_rows == port.minimum_table_rows && engine.head_count == 16 && engine.ngram_size == 3 &&
         engine.eos_token_id == pm::kPleEos;
     for (int i = 0; i < 3; ++i) same = same && engine.multipliers[i] == port.multipliers[i];
@@ -123,7 +123,7 @@ static void test_ple_hash() {
         std::uint32_t at = 0;
         while (at < n) {
             const std::uint32_t len = std::min<std::uint32_t>(n - at, 1 + static_cast<std::uint32_t>(rng() % 70));
-            pm::ple_hash_rows(port, tokens.data() + at, len, position0 + at, history, ids.data() + static_cast<size_t>(at) * 16);
+            pm::ple_history_hash_rows(port, tokens.data() + at, len, position0 + at, history, ids.data() + static_cast<size_t>(at) * 16);
             at += len;
         }
         for (std::uint32_t r = 0; r < n; ++r) {
@@ -139,7 +139,7 @@ static void test_ple_hash() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// IQ4_NL gather: port (host threads and device kernel over mapped memory) vs the engine's FileMappedPleLookupBackend.
+// IQ4_NL gather: port (host threads and device kernel over mapped memory) vs the engine's FileMappedPleEmbeddingLookupBackend.
 static std::vector<std::uint16_t> engine_gather(const std::vector<std::uint8_t>& table, std::uint64_t table_rows,
     const std::vector<std::uint64_t>& ids, std::uint32_t rows) {
     strix::ManifestTensor m;
@@ -147,10 +147,10 @@ static std::vector<std::uint16_t> engine_gather(const std::vector<std::uint8_t>&
     m.byte_size = table_rows * 90; m.role = strix::TensorRole::ngram_table;
     strix::RuntimeTensorBinding b;
     b.storage = strix::RuntimeTensorStorage::file_mapped; b.address = reinterpret_cast<std::uintptr_t>(table.data()); b.bytes = table.size();
-    strix::FileMappedPleLookupBackend backend;
+    strix::FileMappedPleEmbeddingLookupBackend backend;
     std::vector<std::uint16_t> out(static_cast<size_t>(rows) * 2560);
     for (std::uint32_t r = 0; r < rows; ++r) {
-        strix::PleLookupRequest q;
+        strix::PleEmbeddingLookupRequest q;
         q.row_ids = std::span<const std::uint64_t>(ids.data() + static_cast<size_t>(r) * 16, 16);
         q.row_bytes = 320; q.table_manifest = &m; q.table_runtime = &b;
         const auto h = backend.start(q);
@@ -200,12 +200,12 @@ static void test_ple_gather(const std::string& gguf_path) {
     try {
         strix::qwen_gguf::Model model(gguf_path);
         const auto& t = model.tensor("per_layer_token_embd.weight");
-        const auto contract = pm::ple_hash_contract();
+        const auto contract = pm::ple_history_hash_contract();
         const std::uint32_t tokens[] = {248044, 9707, 11, 1879, 0, 248319, 314, 314, 314, 248044, 77, 12345, 220, 13, 198, 151643};
         const std::uint32_t n = 16;
         std::uint32_t history[2] = {0, 0};
         std::vector<std::uint64_t> real_ids(static_cast<size_t>(n) * 16);
-        pm::ple_hash_rows(contract, tokens, n, 0, history, real_ids.data());
+        pm::ple_history_hash_rows(contract, tokens, n, 0, history, real_ids.data());
         // compact table of only the referenced rows, ids remapped
         std::vector<std::uint8_t> small(static_cast<size_t>(n) * 16 * 90);
         std::vector<std::uint64_t> local(real_ids.size());
@@ -969,10 +969,10 @@ static void test_fixture(const std::string& dir, const std::string& gguf_path) {
         }
         std::printf("d64 tokens:"); for (auto t : tokens) std::printf(" %u", t); std::printf("\n");
         // host hash + gather (rows read from the GGUF on C:)
-        const auto contract = pm::ple_hash_contract();
+        const auto contract = pm::ple_history_hash_contract();
         std::uint32_t history[2] = {0, 0};
         std::vector<std::uint64_t> ids(static_cast<size_t>(rows) * 16);
-        pm::ple_hash_rows(contract, tokens.data(), rows, position0, history, ids.data());
+        pm::ple_history_hash_rows(contract, tokens.data(), rows, position0, history, ids.data());
         const auto& tt = model.tensor("per_layer_token_embd.weight");
         std::vector<std::uint8_t> small(ids.size() * 90);
         std::vector<std::uint64_t> local(ids.size());
@@ -1039,7 +1039,7 @@ int main(int argc, char** argv) {
         std::printf("qwen_plemtp_tests (mma only): %d passed, %d failed\n", g_pass, g_fail);
         return g_fail ? 1 : 0;
     }
-    test_ple_hash();
+    test_ple_history_hash();
     test_ple_gather(gguf);
     test_ple_project(gguf);
     g_tables = am::load_tables(tables);

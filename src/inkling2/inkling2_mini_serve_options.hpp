@@ -6,7 +6,7 @@
 #include "strix/exec/cohort_programs.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/env_flags.hpp"
-#include "strix/lowprec/grouped_decode.hpp"
+#include "strix/lowprec/expert_batch_decode.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/prefill_group.hpp"
 #include "strix/serve/row_budget.hpp"
@@ -52,7 +52,7 @@ struct MiniServeOptions {
     unsigned prefill_fallback_rows = 0;
     // Admitted explicit decode form, resolved before native loading.
     bool packed_decode_flag = false;
-    bool grouped_decode_flag = false;
+    bool expert_batch_decode_flag = false;
     bool wide_grouped_moe = false;
     bool cuda_fixed_grouped_moe = false;
     bool cuda_fixed_grouped_bound = false;  // the switch (1, or the regime) bound the fixed image: policy fact
@@ -116,7 +116,7 @@ struct MiniServeOptions {
 
 // strix-serve binds the startup rows through the shared helper (mini_bind_hip_startup_device, weight options).
 inline profile::Resolution mini_bind_hip_startup_device(MiniServeOptions& opt, std::string_view arch, std::ostream& log) {
-    const bool overrides = opt.grouped_decode_flag || opt.route_prune ||
+    const bool overrides = opt.expert_batch_decode_flag || opt.route_prune ||
                            opt.integer_projection.decode_moe != MiniIntegerMode::off;
     return mini_bind_hip_startup_device(opt.weight_options, arch,
                                         opt.wide_grouped_moe, overrides, log);
@@ -169,7 +169,7 @@ inline weight::WeightLoadExtent mini_serve_weight_extent(const MiniServeOptions&
 // The served request route resolves the SP4 head column in its measured compact decode leg (one lane): the CLI
 // prefill route with one slot, explicit slots above one or the automatic slot target, in FAST or TURBO.
 [[nodiscard]] inline bool mini_serve_compact_head_leg(const MiniServeOptions& opt, unsigned extent_lanes) noexcept {
-    const bool cohort_route = opt.lane_target != 0U || (opt.slots > 1U && !opt.grouped_decode_flag);
+    const bool cohort_route = opt.lane_target != 0U || (opt.slots > 1U && !opt.expert_batch_decode_flag);
     return opt.served_cli_route && (extent_lanes == 1U || cohort_route) && opt.tier != profile::Name::standard;
 }
 
@@ -200,7 +200,7 @@ inline std::string mini_served_route_startup_field(const MiniServeOptions& opt,
                                                    std::optional<unsigned> effective_tail = std::nullopt) {
     if (!opt.served_cli_route) return mini_down_image_name(false, opt.served_route_requested);
     // The decode form the lever's decoder runs: the CUDA flags (HIP takes none: the default packed form).
-    const bool packed = mini_packed_decode(opt.packed_decode_flag, opt.grouped_decode_flag);
+    const bool packed = mini_packed_decode(opt.packed_decode_flag, opt.expert_batch_decode_flag);
     return "on qualification qualified moe_decode " + std::string(mini_decode_form_name(packed)) +
            " prefill_chunk " + std::to_string(opt.prefill_rows) +
            (effective_tail ? " prefill_tail " + std::to_string(*effective_tail)

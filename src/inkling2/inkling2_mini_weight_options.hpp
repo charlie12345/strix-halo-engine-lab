@@ -1,6 +1,6 @@
 #pragma once
 
-#include "attn_core/turbo_prefill_rel_attn.hpp"
+#include "attn_core/bf16_relative_bias_prefill.hpp"
 #include "strix/serve/resident_arithmetic.hpp"
 #include "strix/serve/resident_decode_step.hpp"
 
@@ -997,11 +997,11 @@ inline bool mini_block_scaled_decode_requested() {
 // and the fingerprint name it. The regime is startup configuration (admitted speculation, configured lanes), never the
 // live width. `route_ok`: no route prune, no integer MoE decode and no grouped decode flag. Returns true when the
 // switch bound the fixed image (the policy's cuda_fixed_grouped fact, ResidentArithmeticPolicy::bound).
-inline bool mini_bind_cuda_fixed_grouped(profile::Resolution& tier, bool cuda, bool grouped_decode_flag,
+inline bool mini_bind_cuda_fixed_grouped(profile::Resolution& tier, bool cuda, bool expert_batch_decode_flag,
                                          serve::ResidentArithmeticPolicy::ServedMoeRegime regime, std::ostream& out) {
     using Policy = serve::ResidentArithmeticPolicy;
     if (!cuda || !profile::includes_fast(tier.profile)) return false;
-    const bool route_ok = !grouped_decode_flag && !mini_route_prune(tier) &&
+    const bool route_ok = !expert_batch_decode_flag && !mini_route_prune(tier) &&
                           mini_integer_selection(tier).decode_moe == MiniIntegerMode::off &&
                           // A block-scaled MoE decode (explicit, review P2, or the TURBO column) keeps its own image:
                           // decline the grouped bind.

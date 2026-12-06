@@ -1,7 +1,7 @@
 #pragma once
 
 #include "strix/engine_profile.hpp"
-#include "strix/lowprec/grouped_decode.hpp"
+#include "strix/lowprec/expert_batch_decode.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/serve/hip_grouped_moe_default.hpp"
 #include "strix/serve/fixed_spec_round.hpp"
@@ -200,14 +200,14 @@ struct ResidentArithmeticPolicy {
     // `explicit_text`: the raw process setting (nullptr: the FAST default, which goes through the shared resolver,
     // declines on CUDA and prints its strix-hip-moe-default line); `route_ok`: no MoE route override. Only the
     // resolved entry selects the fixed image: a raw process text never does (so STEP_MOE=0 stays packed).
-    [[nodiscard]] lowprec::GroupedDecodeCapability bind_cuda_grouped_switch(bool wide, bool explicit_fixed,
+    [[nodiscard]] lowprec::ExpertBatchDecodeCapability bind_cuda_grouped_switch(bool wide, bool explicit_fixed,
         const char* explicit_text, bool route_ok, lowprec::DeviceCaps caps, std::string_view setting,
         std::ostream& out) const {
         (void)setting;
         if (!wide) return {};
         const std::string_view text = explicit_fixed ? lowprec::kCudaFixedGroupedBf16Value
             : explicit_text ? std::string_view{explicit_text} : std::string_view{};
-        const auto grouped = lowprec::grouped_decode_capability(caps, explicit_fixed);
+        const auto grouped = lowprec::expert_batch_decode_capability(caps, explicit_fixed);
         if (text.empty()) {
             const auto decision = resolve_hip_grouped_moe({.profile_default = true, .backend = "cuda",
                 .grouped_device = grouped.min_rows != 0U, .packed_route = route_ok, .cuda_fixed = false});
@@ -236,11 +236,11 @@ struct ResidentArithmeticPolicy {
         return width_trials;
     }
 
-    [[nodiscard]] lowprec::GroupedDecodeCapability bind_grouped_decode(lowprec::GroupedDecodeCapability capability,
+    [[nodiscard]] lowprec::ExpertBatchDecodeCapability bind_expert_batch_decode(lowprec::ExpertBatchDecodeCapability capability,
         std::string_view setting, std::ostream& out) const {
         if (capability.includes_verify) return capability;
         return allow_width_dependent_trial(capability.min_rows != 0U, setting, out)
-            ? capability : lowprec::GroupedDecodeCapability{};
+            ? capability : lowprec::ExpertBatchDecodeCapability{};
     }
 
     // Keep repeated prompt-profile lookups on the same admitted setting.

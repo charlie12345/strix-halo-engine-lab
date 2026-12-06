@@ -149,9 +149,9 @@ inline YarnMtpOwners yarn_mtp_owners(const Options& o,const ModelContract& m,con
     if(!dump) for(const auto& [r,arena]:geometry.window_arenas) {
         (void)arena;
         const auto csr=q51_known_rows::required_scratch_bytes(r,static_cast<std::uint32_t>(m.num_experts),static_cast<std::uint32_t>(m.num_experts_per_token));
-        const auto ple=add(mul(mul(r,PleHashContract::maximum_heads),1024U),
+        const auto ple=add(mul(mul(r,PleHistoryHashContract::maximum_heads),1024U),
             add(mul(mul(r,add(mul(m.hidden_size,add(m.hc_count,1U)),m.hc_count)),4U),
-                add(ple_conv_state_bytes_per_session(m),mul(r,sizeof(PleHashResult)))));
+                add(ple_conv_state_bytes_per_session(m),mul(r,sizeof(PleHistoryHashResult)))));
         external=add(external,add(gdn,add(csr,ple)));
     }
     b["mtp_window_external_ple_csr_gdn"]=external;

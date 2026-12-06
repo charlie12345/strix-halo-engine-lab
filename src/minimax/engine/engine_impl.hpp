@@ -467,7 +467,7 @@ private:
         p.suh = {g.suh, g.suh_bytes};
         p.svh = {g.svh, g.svh_bytes};
         Lin l;
-        lib_ok(strix_weights_prepare_parts(ctx_, &p, &st_, &l.w), "prepare " + what);
+        lib_ok(strix_stage_resident_weights_parts(ctx_, &p, &st_, &l.w), "prepare " + what);
         l.rows = g.rows;
         l.cols = g.cols;
         l.bits = g.bits;

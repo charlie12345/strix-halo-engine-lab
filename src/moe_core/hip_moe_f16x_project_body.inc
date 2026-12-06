@@ -1,4 +1,4 @@
-// qpf2k/moe: the body of project_prefill_f16x, included verbatim by the kernel (hip_moe_q4k_a8_known_rows.hip, identical tokens: the
+// qpf2k/moe: the body of project_quantized_prefill_f16x, included verbatim by the kernel (hip_moe_q4k_a8_known_rows.hip, identical tokens: the
 // macros below expand to the original lines) and by the P1 fused launch (hip_moe_prefill_p1.inc). STRIX_F16X_BATCH_TILE
 // declares batch / tile, STRIX_F16X_LDS(Stage, Rows) the stage `sb` (indexable) and the rows table `rows`.
 #ifdef STRIX_F16X_TILE
@@ -209,7 +209,7 @@ if constexpr(BWords>=4U)
         const float unscale=ldexpf(1.0F,-exp_of(live?a:0U));
         const float g=acc[mi][0][e]*unscale,u=acc[mi][1][e]*unscale;
 #ifdef STRIX_F16X_SWIGLU_LIMIT
-        // Clamp trait (project_prefill_f16x_clamped, strix::moe::swiglu_clamp): the product of the clamped projections; `bad`
+        // Clamp trait (project_quantized_prefill_f16x_clamped, strix::moe::swiglu_clamp): the product of the clamped projections; `bad`
         // below stays on the raw g / u (fail closed, as the C1 trait).
         const auto clamped=strix::moe::swiglu_clamp(g,u,STRIX_F16X_SWIGLU_LIMIT);
         const float hv=(clamped.gate/(1.0F+expf(-clamped.gate)))*clamped.up;

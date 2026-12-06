@@ -915,7 +915,7 @@ ForwardResult DeviceTarget::forward_rows(std::span<const RowPlan> plans) {
                     });
                     if (!stored) {
                         b.run("kv_norm_rope", [&] {
-                            head_norm_rope(b.k.as<float>(), y.k_norm, n, c.kv_heads, dim,
+                            normalize_and_rotate_heads(b.k.as<float>(), y.k_norm, n, c.kv_heads, dim,
                                            b.positions.as<std::uint64_t>(), table, global, b.queue,
                                            b.stats.norm_finite ? b.failure.as<unsigned>() : nullptr);
                             norm(b.v.as<float>(), {}, b.v.as<float>(), n * c.kv_heads, dim, b.queue,
@@ -988,7 +988,7 @@ ForwardResult DeviceTarget::forward_rows(std::span<const RowPlan> plans) {
                     b.a8_produced(0, b.att);
                 if (!attended) {
                     b.run("q_norm_rope", [&] {
-                        head_norm_rope(b.q.as<float>(), y.q_norm, n, c.heads, dim, b.positions.as<std::uint64_t>(),
+                        normalize_and_rotate_heads(b.q.as<float>(), y.q_norm, n, c.heads, dim, b.positions.as<std::uint64_t>(),
                                        table, global, b.queue,
                                        b.stats.norm_finite ? b.failure.as<unsigned>() : nullptr);
                         if (!b.stats.norm_finite)

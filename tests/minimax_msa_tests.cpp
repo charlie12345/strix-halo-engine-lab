@@ -196,7 +196,7 @@ void test_norm_rope() {
             ref[i] = a * std::cos(ang) - b * std::sin(ang);
             ref[i + 32] = b * std::cos(ang) + a * std::sin(ang);
         }
-        msa::head_norm_rope(x.data(), w.data(), rope);
+        msa::normalize_and_rotate_heads(x.data(), w.data(), rope);
         check(rel_err(x, ref) < 2e-6, "norm+rope vs double");
     }
 }
@@ -290,7 +290,7 @@ void test_real_case(const std::string& dir) {
     const auto rope = msa::rope_row(pos[0], theta);
     double worst = 0;
     for (unsigned h = 0; h < 64; ++h) {
-        msa::head_norm_rope(q_raw0.data() + h * 128, qw.data(), rope);
+        msa::normalize_and_rotate_heads(q_raw0.data() + h * 128, qw.data(), rope);
         std::vector<float> got(q_raw0.begin() + h * 128, q_raw0.begin() + (h + 1) * 128);
         std::vector<double> want(q.begin() + h * 128, q.begin() + (h + 1) * 128);
         worst = std::max(worst, rel_err(got, want));

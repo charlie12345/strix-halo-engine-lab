@@ -234,7 +234,7 @@ raw-getenv include/strix/pair/link_flags.hpp 2
 raw-getenv include/strix/ple_gap_witness.hpp 1
 raw-getenv include/strix/prefill_identity.hpp 3
 raw-getenv include/strix/prefill_moe_policy.hpp 2
-raw-getenv include/strix/q8_projection_manifest.hpp 1
+raw-getenv include/strix/q8_weight_projection_manifest.hpp 1
 raw-getenv include/strix/qpersist.hpp 1
 raw-getenv include/strix/qpf2k_defaults.hpp 4
 raw-getenv include/strix/qwen_allon.hpp 2
@@ -376,7 +376,7 @@ raw-getenv src/minimax/serve/session_service.cpp 5
 raw-getenv src/minimax/session/runtime.cpp 1
 raw-getenv src/model_content_hash.cpp 4
 raw-getenv src/model_copy_residency_layout.cpp 1
-raw-getenv src/ple_lookup.cpp 1
+raw-getenv src/ple_embedding_lookup.cpp 1
 raw-getenv src/ple_reclaim.cpp 7
 raw-getenv src/preflight.cpp 1
 raw-getenv src/serve/api.cpp 1

@@ -6,7 +6,7 @@
 #include "strix/indexed_attention_state.hpp"
 #include "strix/spec/mtp/mtp_payload_geometry.hpp"
 #include "strix/q51_known_rows.hpp"
-#include "strix/ple_lookup.hpp"
+#include "strix/ple_embedding_lookup.hpp"
 
 namespace strix::decode_cli {
 // Tap bytes of one tiled MTP prompt: T rows per buffer plus the held row. The prompt allocates two buffers only
@@ -83,7 +83,7 @@ inline HttpServingMemory http_mtp_memory(const Options& o, const ModelContract& 
             if (o.mtp.window_prefix) slot=add(slot,add(mul(mul(16U,saved),model.gdn_layers),8U));
             const auto conv=mul(mul(width,model.ple_conv_kernel_size-1U),model.ngram_size);
             slot=add(slot,add(mul(n,add(conv,mul(mul(model.hidden_size,model.hc_count+1U),4U))),
-                mul(mul(2U,n),PleHashContract::maximum_heads*512U)));
+                mul(mul(2U,n),PleHistoryHashContract::maximum_heads*512U)));
             slot=add(slot,8U<<20U); // known-window shared-expert workspace
             if (!o.mtp.window_prefix) // full checkpoint bounds include alignment
                 slot=add(slot,add(add(state.device_total_bytes,state.host_total_bytes),65536U));

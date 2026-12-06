@@ -61,8 +61,8 @@
 #include "strix/session_state_memory.hpp"
 #include "strix/hip_launch_context.hpp"
 #include "strix/graph_operator_control.hpp"
-#include "strix/q8_projection_organization.hpp"
-#include "strix/hip_qsa_selection_diagnostic.hpp"
+#include "strix/q8_weight_projection_organization.hpp"
+#include "strix/hip_sparse_key_selection_diagnostic.hpp"
 #include "strix/deferred_moe_status.hpp"
 #include "strix/hip_qsa_gqa_reuse_diagnostic.hpp"
 #include "strix/qsa_shape.hpp"
@@ -334,8 +334,8 @@ struct WorkspacePointers {
     float* current_v = nullptr;
     float* attention_scores = nullptr;
     float* attention_output = nullptr;
-    qsa_selection_diagnostic::Item* selection_ping = nullptr;
-    qsa_selection_diagnostic::Item* selection_pong = nullptr;
+    sparse_key_selection_diagnostic::Item* selection_ping = nullptr;
+    sparse_key_selection_diagnostic::Item* selection_pong = nullptr;
     std::uint32_t* selection_status = nullptr;
     std::uint64_t* attention_position = nullptr;
     bool compact_attention_output = false;
@@ -438,7 +438,7 @@ void validate_config(
             throw std::invalid_argument("wave8 QSA output supports eager execution only");
         if (config.model.attention_heads > 10240U / config.model.head_dim)
             throw std::invalid_argument("wave8 QSA output width exceeds admitted bounds");
-        q8_projection_organization::validate_geometry(
+        q8_weight_projection_organization::validate_geometry(
             config.model.attention_heads * config.model.head_dim, config.model.hidden_size);
     }
 }
@@ -1611,14 +1611,14 @@ __global__ void prepare_qsa_gqa_control(std::uint64_t* position, std::uint32_t* 
         if (!preserve_selection_error) *status = 0;
     }
 }
-__global__ void publish_qsa_attention_status(const std::uint32_t* local, DeferredMoeFirstError* first_error) {
-    if (threadIdx.x == 0) merge_deferred_moe_first_error(*first_error, *local, DeferredMoeDomain::qsa_attention);
+__global__ void publish_indexed_key_attention_status(const std::uint32_t* local, DeferredMoeFirstError* first_error) {
+    if (threadIdx.x == 0) merge_deferred_moe_first_error(*first_error, *local, DeferredMoeDomain::indexed_key_attention);
 }
 
 // Local status belongs to this QSA workspace, not to the D1 domain word.
 // Preserve the complete first D1 error and make indices safe even on rejection;
 // the D1 completion fence rejects the token before host publication.
-__global__ void publish_qsa_selection_status(const std::uint32_t* local,
+__global__ void publish_sparse_key_selection_status(const std::uint32_t* local,
     DeferredMoeFirstError* first_error, std::uint32_t* selected, std::uint32_t count) {
     // The existing block-score producer reports nonfinite intermediates as
     // graph arithmetic bit 8, before ReLU can mask NaNs. This eager selector's
@@ -1626,10 +1626,10 @@ __global__ void publish_qsa_selection_status(const std::uint32_t* local,
     // Preserve any other selector bits and the complete earlier D1 first error.
     const auto producer_bits = *local;
     const auto bits = (producer_bits & ~8U) |
-        ((producer_bits & 8U) ? qsa_selection_diagnostic::nonfinite_score : 0U);
+        ((producer_bits & 8U) ? sparse_key_selection_diagnostic::nonfinite_score : 0U);
     const auto index = static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (bits && index < count) selected[index] = 0;
-    if (index == 0) merge_deferred_moe_first_error(*first_error, bits, DeferredMoeDomain::qsa_selection);
+    if (index == 0) merge_deferred_moe_first_error(*first_error, bits, DeferredMoeDomain::sparse_key_selection);
 }
 
 // Single-thread reference selection (diagnostic only; production runs the parallel body below).
@@ -2405,7 +2405,7 @@ void launch_linear_float_to_bf16(
     if (wave8) {
         if (tensor.manifest->ggml_type != 8U || input_width % 32U)
             throw std::invalid_argument("wave8 QSA output requires aligned Q8_0 weights");
-        q8_projection_organization::validate_geometry(input_width, output_width);
+        q8_weight_projection_organization::validate_geometry(input_width, output_width);
         if (qsa_q6_r1_output(input, reinterpret_cast<const void*>(tensor.runtime->address), input_width, output_width,
                 reinterpret_cast<std::uint16_t*>(output.address), hip_execution_stream())) return;
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, linear_prefetch8_wave8_q8_float_to_bf16_kernel,
@@ -2700,8 +2700,8 @@ WorkspacePointers workspace_pointers(
         reinterpret_cast<float*>(
             base +
             layout.attention_output_offset),
-        layout.selection_ping_bytes ? reinterpret_cast<qsa_selection_diagnostic::Item*>(base + layout.selection_ping_offset) : nullptr,
-        layout.selection_pong_bytes ? reinterpret_cast<qsa_selection_diagnostic::Item*>(base + layout.selection_pong_offset) : nullptr,
+        layout.selection_ping_bytes ? reinterpret_cast<sparse_key_selection_diagnostic::Item*>(base + layout.selection_ping_offset) : nullptr,
+        layout.selection_pong_bytes ? reinterpret_cast<sparse_key_selection_diagnostic::Item*>(base + layout.selection_pong_offset) : nullptr,
         layout.selection_status_bytes ? reinterpret_cast<std::uint32_t*>(base + layout.selection_status_offset) : nullptr,
         layout.attention_position_bytes ? reinterpret_cast<std::uint64_t*>(base + layout.attention_position_offset) : nullptr,
         layout.compact_attention_output,
@@ -3047,7 +3047,7 @@ PreparedIndexedLaunch prepare_indexed_attention_launch(
     if (config.wave8_q8_output && !gsq_out) {
         if (tensors.out.manifest->ggml_type != 8U)
             throw std::invalid_argument("wave8 QSA output requires aligned Q8_0 weights");
-        q8_projection_organization::validate_fp32_bf16_views(attention_width, hidden,
+        q8_weight_projection_organization::validate_fp32_bf16_views(attention_width, hidden,
             {reinterpret_cast<std::uintptr_t>(workspace.attention_output),
              static_cast<std::uint64_t>(attention_width) * (workspace.compact_attention_output ? 2U : 4U)},
             {tensors.out.runtime->address, tensors.out.runtime->bytes},
@@ -3185,7 +3185,7 @@ PreparedIndexedLaunch prepare_indexed_attention_launch_like(const PreparedIndexe
     const auto& tensors = p.tensors;
     if (config.wave8_q8_output && !(config.dense_a8_projections && tensors.out.manifest->ggml_type != 8U &&
             q8_rows::dense_a8_type(tensors.out.manifest->ggml_type)))
-        q8_projection_organization::validate_fp32_bf16_views(p.attention_width, p.hidden,
+        q8_weight_projection_organization::validate_fp32_bf16_views(p.attention_width, p.hidden,
             {reinterpret_cast<std::uintptr_t>(p.workspace.attention_output),
              static_cast<std::uint64_t>(p.attention_width) * (p.workspace.compact_attention_output ? 2U : 4U)},
             {tensors.out.runtime->address, tensors.out.runtime->bytes},
@@ -3451,13 +3451,13 @@ void launch_indexed_attention(const ExecutionDispatchContext& context, void* use
         MtpPoolSelectionCheck selection_check(committed_pool,{workspace.index_query,workspace.block_scores,workspace.selected_indices,
             visible,complete_blocks,block_topk,0U,nullptr},hip_execution_stream());
         if (config.qsa_hierarchical_selection) {
-            using namespace qsa_selection_diagnostic;
+            using namespace sparse_key_selection_diagnostic;
             const Shape shape{complete_blocks, visible - complete_blocks * ratio};
             const auto items = scratch_items(shape);
             enqueue(shape, {workspace.block_scores, complete_blocks}, {workspace.selected_indices, selected_count},
                 {workspace.selection_ping, items}, {workspace.selection_pong, items},
                 {workspace.selection_status, 1}, hip_execution_stream());
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, publish_qsa_selection_status, dim3((selected_count + kThreads - 1U) / kThreads),
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, publish_sparse_key_selection_status, dim3((selected_count + kThreads - 1U) / kThreads),
                 dim3(kThreads), 0, hip_execution_stream(), workspace.selection_status,
                 reinterpret_cast<DeferredMoeFirstError*>(hip_deferred_moe_status()), workspace.selected_indices, selected_count);
             check_hip(hipGetLastError(), "HIP hierarchical QSA deferred status publication");
@@ -3565,7 +3565,7 @@ void launch_indexed_attention(const ExecutionDispatchContext& context, void* use
             {reinterpret_cast<std::uintptr_t>(workspace.attention_scores), static_cast<std::uint64_t>(attention_heads) * maximum * sizeof(float)},
             {reinterpret_cast<std::uintptr_t>(workspace.attention_output), static_cast<std::uint64_t>(attention_width) * sizeof(float)}};
         enqueue(shape, views, config.qsa_gqa_heads_per_block == 2 ? Mode::heads2 : Mode::heads4, hip_execution_stream());
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, publish_qsa_attention_status, dim3(1), dim3(1), 0, hip_execution_stream(),
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, publish_indexed_key_attention_status, dim3(1), dim3(1), 0, hip_execution_stream(),
             workspace.selection_status, reinterpret_cast<DeferredMoeFirstError*>(hip_deferred_moe_status()));
         check_hip(hipGetLastError(), "HIP QSA grouped attention deferred publication");
         if (config.gqa_stats) {
@@ -5557,7 +5557,7 @@ QsaKnownRows<Rows> prepare_qsa_known_rows(std::span<const ExecutionDispatchConte
             q8_rows::dense_a8_type(a.tensors.out.manifest->ggml_type))) {
         if (a.tensors.out.manifest->ggml_type != 8U || a.attention_width % 32U)
             throw std::invalid_argument("wave8 QSA output requires aligned Q8_0 weights");
-        q8_projection_organization::validate_geometry(a.attention_width, a.hidden);
+        q8_weight_projection_organization::validate_geometry(a.attention_width, a.hidden);
     }
     if (config.dense_a8_projections && (!q8_rows::dense_a8_width(a.hidden) || !q8_rows::dense_a8_width(a.attention_width)))
         throw std::invalid_argument("QSA known-window dense A8 width is not admitted");
@@ -7394,8 +7394,8 @@ std::string kernel_id(
         std::string(qsa_gqa_organization_marker(config.qsa_gqa_heads_per_block)) +
         (config.qsa_decode_split_k ? ".decode-split-k-v1" : "") +
         (config.qsa_hierarchical_selection ? std::string(qsa_hierarchical_selection_marker) : "") +
-        (config.wave8_q8_output ? std::string(q8_projection_organization::qsa_output_wave8_marker) : "") +
-        (config.dense_a8_projections ? std::string(q8_projection_organization::dense_a8_marker) : "") +
+        (config.wave8_q8_output ? std::string(q8_weight_projection_organization::qsa_output_wave8_marker) : "") +
+        (config.dense_a8_projections ? std::string(q8_weight_projection_organization::dense_a8_marker) : "") +
         (config.dense_trellis_projections ? ".trellis-g1-fp32-s4-v1" : "") +
         (config.prefetch_q8_input ? std::string(qsa_input_prefetch::kernel_suffix) : "");
 }
@@ -9023,7 +9023,7 @@ void launch_hip_qsa_output_projection_probe(HipQsaOutputProjectionMode mode,
     if ((mode != HipQsaOutputProjectionMode::legacy256 && mode != HipQsaOutputProjectionMode::wave8) ||
         !stream || stream == hipStreamPerThread || stream == hipStreamLegacy)
         throw std::invalid_argument("QSA output projection diagnostic requires mode and owned stream");
-    q8_projection_organization::validate_fp32_bf16_views(width, outputs,
+    q8_weight_projection_organization::validate_fp32_bf16_views(width, outputs,
         {input.address, input.bytes}, {weights.address, weights.bytes}, {output.address, output.bytes});
     auto* in = reinterpret_cast<const float*>(input.address);
     auto* out = reinterpret_cast<std::uint16_t*>(output.address);
@@ -9094,10 +9094,10 @@ void launch_hip_qsa_rows_projection_probe(HipQsaRowsProjection projection, HipQs
         return x.address < y.address + y.bytes && y.address < x.address + x.bytes;
     };
     for (unsigned r = 0; r < rows; ++r) {
-        const q8_projection_organization::View x{input[r].address, input[r].bytes}, w{weights.address, weights.bytes},
+        const q8_weight_projection_organization::View x{input[r].address, input[r].bytes}, w{weights.address, weights.bytes},
             y{output[r].address, output[r].bytes};
-        if (input_side) q8_projection_organization::validate_views(width, outputs, x, w, y);
-        else q8_projection_organization::validate_fp32_bf16_views(width, outputs, x, w, y);
+        if (input_side) q8_weight_projection_organization::validate_views(width, outputs, x, w, y);
+        else q8_weight_projection_organization::validate_fp32_bf16_views(width, outputs, x, w, y);
         if (overlap(output[r], weights)) throw std::invalid_argument("QSA rows projection output aliases weights");
         for (unsigned other = 0; other < rows; ++other)
             if (overlap(output[r], input[other]) || (other < r && overlap(output[r], output[other])))
@@ -9319,7 +9319,7 @@ void register_hip_indexed_attention_kernel_variant(
         config.prefetch_q8_input ? "hip-gfx1151-indexed-attention-v3-prefetch8-virtual256-q8-qsa-input" : "hip-gfx1151-indexed-attention-v2";
     if (config.wave8_q8_output) variant.compiler_identity += ":wave8-q8-qsa-output-v1";
     if (config.dense_a8_projections) {
-        variant.numerics.accumulator_precision += ";" + std::string(q8_projection_organization::dense_a8_numerical_identity);
+        variant.numerics.accumulator_precision += ";" + std::string(q8_weight_projection_organization::dense_a8_numerical_identity);
         variant.compiler_identity += ":dense-a8-q80-v1";
     }
     if (config.qsa_hierarchical_selection) variant.compiler_identity += ":hierarchical-top512-v1";
@@ -9346,7 +9346,7 @@ make_hip_indexed_attention_launcher(
     if (config->wave8_q8_output || config->qsa_hierarchical_selection || config->qsa_gqa_heads_per_block != 1 ||
         kernel_id_value.find(".gqa-heads2-v1") != std::string::npos || kernel_id_value.find(".gqa-heads4-v1") != std::string::npos ||
         kernel_id_value.find(qsa_hierarchical_selection_marker) != std::string::npos ||
-        kernel_id_value.find(q8_projection_organization::qsa_output_wave8_marker) != std::string::npos) {
+        kernel_id_value.find(q8_weight_projection_organization::qsa_output_wave8_marker) != std::string::npos) {
         ExecutionBindingRequest request;
         if (kernel_id_value != kernel_id(request, *config))
             throw std::invalid_argument("wave8 QSA output launcher requires its exact eager C1 kernel id");

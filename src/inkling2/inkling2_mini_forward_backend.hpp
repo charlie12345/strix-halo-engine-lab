@@ -30,7 +30,7 @@
 #include "serve/resident_dense_rows.hpp"
 #endif
 #include "inkling2_mini_weight_options.hpp"
-#include "moe_core/microscaled_grouped_decode.hpp"
+#include "moe_core/microscaled_expert_batch_decode.hpp"
 #include "moe_core/route_prune.hpp"
 
 #include <algorithm>
@@ -402,7 +402,7 @@ public:
 #if defined(__HIPCC__)
         force_wide_verify_ = core::fma_rows::wide_bf16_verify_candidate(tier);
 #else
-        cuda_small_moe_union_ = moe_core::grouped_decode::cuda_small_union_selected(tier);
+        cuda_small_moe_union_ = moe_core::expert_batch_decode::cuda_small_union_selected(tier);
 #endif
     }
 
@@ -529,7 +529,7 @@ public:
     [[nodiscard]] mini_grouped::BlockScaledDecodeRequest block_scaled_decode_request() const {
         return {lowprec::block_scaled_decode_capability(mini_integer::device_caps()).available() &&
                     mini_grouped::CudaBackend::native_mxfp8_supported(),
-                wide_grouped_decode_.min_rows != 0U, route_prune_,
+                wide_expert_batch_decode_.min_rows != 0U, route_prune_,
                 integer_ && integer_->moe_active(MiniAppendKind::decode)};
     }
     // Arena of the shared small-M decode / verify path (moe_core/expert_small_m.hpp), sized for this decoder's launch rows.
@@ -693,7 +693,7 @@ public:
 
     // Bind resident expert images and resize the shared CSR arena at startup.
     // kv_reserve_bytes: what the KV/slot plan still needs after the pretile image (serve binding).
-    void set_wide_grouped_decode(lowprec::GroupedDecodeCapability caps,
+    void set_wide_expert_batch_decode(lowprec::ExpertBatchDecodeCapability caps,
         [[maybe_unused]] std::uint64_t kv_reserve_bytes = 0U, [[maybe_unused]] std::uint64_t device_budget = 0U) {
 #if defined(__HIPCC__)
         const auto bank = [this](unsigned image) -> std::span<const MiniMoeExpert> {
@@ -770,9 +770,9 @@ public:
             tiles_ = capacity;
         }
 #endif
-        if (wide_grouped_decode_.hip_fp16 != caps.hip_fp16)
+        if (wide_expert_batch_decode_.hip_fp16 != caps.hip_fp16)
             programs_.invalidate_step_graph();
-        wide_grouped_decode_ = caps;
+        wide_expert_batch_decode_ = caps;
         programs_.invalidate_width_graphs();
     }
 
@@ -781,8 +781,8 @@ public:
     // Binding: what the bound grouped decode runs, for the shared strict receipt (serve and command line).
     [[nodiscard]] serve::HipGroupedMoeReceipt hip_moe_receipt() const {
         serve::HipGroupedMoeReceipt receipt;
-        receipt.grouped = wide_grouped_decode_.min_rows != 0U;
-        receipt.register_wmma = wide_grouped_decode_.register_wmma;
+        receipt.grouped = wide_expert_batch_decode_.min_rows != 0U;
+        receipt.register_wmma = wide_expert_batch_decode_.register_wmma;
         receipt.pretile_decided = serve::hip_pretile_load::enabled();
 #if defined(__HIPCC__)
         if (sparse_pretile_) receipt.pretile_bytes = sparse_pretile_->device_bytes();
@@ -1489,8 +1489,8 @@ public:
     // MoE post-convolution and residual add inside the R1 down-combine launch (moe_core/r1_tail.hpp): one routed row on
     // the packed decode route. Read once at construction; STRIX_MOE_TAIL=0 keeps the separate convolution and add.
     [[nodiscard]] bool packed_moe_tail() const noexcept {
-        return route_.packed_moe && !wide_grouped_decode_.uses_hip_fp16() &&
-               !wide_grouped_decode_.admits_target(chunk_rows_, integer_kind_ == MiniAppendKind::decode,
+        return route_.packed_moe && !wide_expert_batch_decode_.uses_hip_fp16() &&
+               !wide_expert_batch_decode_.admits_target(chunk_rows_, integer_kind_ == MiniAppendKind::decode,
                                                   chunk_kind_ == MiniAppendKind::prefill);
     }
     // The grouped route (short-WMMA image down) takes the same tail as the per-panel epilogue of its down launch
@@ -1919,13 +1919,13 @@ private:
                                MiniMutableRows output, MiniMoeResidentRouteBuffers route,
                                std::span<const MiniMoeExpert> matrices, unsigned* failure, moe_core::RoutePrune prune,
                                unsigned* packed_ids, float* packed_weights, const Tail& tail,
-                               const moe_core::microscaled_r1::GroupedDecodeWorkspace& scratch);
+                               const moe_core::microscaled_r1::ExpertBatchDecodeWorkspace& scratch);
 
     template <unsigned TopK, class Tail>
     void enqueue_packed_experts(unsigned layer, unsigned rows, MiniConstRows input, MiniMutableRows output,
                                 const unsigned* ids, const float* route_weights, std::span<const MiniMoeExpert> matrices,
                                 unsigned* failure, [[maybe_unused]] const Tail& tail,
-                                const moe_core::microscaled_r1::GroupedDecodeWorkspace& scratch);
+                                const moe_core::microscaled_r1::ExpertBatchDecodeWorkspace& scratch);
 #endif
 
 #if defined(__HIPCC__)
@@ -2114,7 +2114,7 @@ private:
     bool packed_prompt_projections_ = false;
     bool route_prune_ = false;
     bool route_ksplit_ = false;
-    lowprec::GroupedDecodeCapability wide_grouped_decode_{};
+    lowprec::ExpertBatchDecodeCapability wide_expert_batch_decode_{};
 #if defined(__HIPCC__)
     moe_core::HipGroupedWidthReceipt wide_grouped_width_receipt_;
 #endif

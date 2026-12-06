@@ -770,7 +770,7 @@ struct SpecStats {
     double t_draft = 0, t_verify = 0, t_append = 0, wall = 0;
     double t_fwd = 0, t_head = 0, t_markov = 0, t_conf = 0;  // STRIX_MM_DSPARK_PROFILE=1 (synchronised)
     // markov detail (always; host clock reads at existing syncs only): cand chain-hash exchange; full path steps executed,
-    // their markov_step_host (step incl. its sync) and peer2 + combine (exchange) time
+    // their apply_transition_bias_host (step incl. its sync) and peer2 + combine (exchange) time
     double t_hash = 0, t_fstep = 0, t_fx = 0;
     double t_rdv = 0;  // STRIX_MM_DSPARK_DESKEW=1 (with PROFILE): rendezvous after the head lap, reported apart
     std::uint64_t draft_fnv = 14695981039346656037ULL;  // every cycle's verify inputs (window size + drafted tokens)
@@ -978,7 +978,7 @@ std::vector<std::uint32_t> spec_session(mm::Engine& eng, ds::DeviceDrafter& dd, 
             for (std::uint32_t i = 0; i < n_steps && !cand_done; ++i) {
                 prev[i] = t;
                 const auto f0 = Clock::now();
-                const ds::Candidate mine = dd.markov_step_host(t, logits + static_cast<std::size_t>(i) * vn, v0, v0 + vn, nullptr);
+                const ds::Candidate mine = dd.apply_transition_bias_host(t, logits + static_cast<std::size_t>(i) * vn, v0, v0 + vn, nullptr);
                 const auto f1 = Clock::now();
                 const auto theirs = eng.peer2(__builtin_bit_cast(std::uint32_t, mine.value), mine.id);
                 t = ds::combine(mine, ds::Candidate{__builtin_bit_cast(float, theirs[0]), theirs[1]}).id;

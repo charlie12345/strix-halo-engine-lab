@@ -18,7 +18,7 @@
 #endif
                                moe_core::RoutePrune prune,
                                unsigned* packed_ids, float* packed_weights, const Tail& tail,
-                               const moe_core::microscaled_r1::GroupedDecodeWorkspace& scratch) {
+                               const moe_core::microscaled_r1::ExpertBatchDecodeWorkspace& scratch) {
 #if defined(__HIPCC__)
         using Traits = moe::RouteWaveTraits<true, true>;
         // The per-visit failure word was cleared with the chunk flags.
@@ -59,7 +59,7 @@
     void STRIX_INK_PACKED_MOE(enqueue_packed_experts)(unsigned layer, unsigned rows, MiniConstRows input, MiniMutableRows output,
                                 const unsigned* ids, const float* route_weights, std::span<const MiniMoeExpert> matrices,
                                 unsigned* failure, [[maybe_unused]] const Tail& tail,
-                                const moe_core::microscaled_r1::GroupedDecodeWorkspace& scratch) {
+                                const moe_core::microscaled_r1::ExpertBatchDecodeWorkspace& scratch) {
         namespace decode = moe_core::microscaled_r1;
         using weight::microscaled::MatrixFormat;
         const auto format = weights_.expert_format(layer, expert_route_.alternate(integer_kind_));
@@ -106,7 +106,7 @@
         constexpr bool grouped_tiles = true;
 #endif
         if (chunk_kind_ != MiniAppendKind::prefill && grouped_tiles) {
-            if (const auto status = moe_core::grouped_decode::try_launch<kExperts, TopK>(
+            if (const auto status = moe_core::expert_batch_decode::try_launch<kExperts, TopK>(
                     format, rows, batch, scratch, stream_, integer_kind_ == MiniAppendKind::verify,
                     cuda_small_moe_union_)) {
                 check(*status);

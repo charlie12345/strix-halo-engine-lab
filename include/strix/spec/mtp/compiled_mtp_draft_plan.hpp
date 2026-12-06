@@ -19,7 +19,7 @@ namespace strix {
 enum class MtpDraftPlanStep {
     input_fusion,
     attention_hyper_mix,
-    qsa_indexer,
+    sparse_index_projection,
     sparse_attention,
     attention_combine,
     mlp_hyper_mix,

@@ -21,7 +21,7 @@ struct Compact {
     std::vector<unsigned> experts, begins, rows, slots;
 };
 
-// Host replica of grouped_decode::build_compact (local_slots = false): experts
+// Host replica of expert_batch_decode::build_compact (local_slots = false): experts
 // ascending, each expert's assignments in slot order, split every `height`.
 Compact incumbent(const std::vector<unsigned>& ids, const std::vector<unsigned>* status, unsigned top_k,
                   unsigned experts, unsigned height) {

@@ -35,7 +35,7 @@ q = k = v = 0, beta = 0 and carry the prefix of row `m - 1`.
   - `Y16 = fp16(fmaf(-e_r, KS, v))`; `U = W(T'16, Y16)`; `U16 = fp16(U)`; `U2_16 = fp16(U * f_r)`.
   - `S^T <- W(K16^T, U2_16, seed eL * S^T)`.
   - `O = W(P16, U16, seed QS * e_r)`.
-- **Output.** O (FP32) goes through the production gated-norm expression: `gdn_window_key_sum` of squares / 128 + eps,
+- **Output.** O (FP32) goes through the production gated-norm expression: `gdn_row_span_key_sum` of squares / 128 + eps,
   `rsqrtf`, times the norm weight and `sigmoid(z)`. The result then goes to CORE16, dense A8 or the FP32 core, as on
   the production route.
 - **Bits.** Results are deterministic run to run. Splits at multiples of 32 are bitwise invariant.

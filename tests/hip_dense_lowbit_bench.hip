@@ -1,5 +1,5 @@
 // No-model fixture of the resident dense routes per weight storage (bf16, q8_0, q4_g64, q6_g64).
-// Checks (through the resident entry points core::enqueue_resident_q8_rows / enqueue_resident_q8_projections):
+// Checks (through the resident entry points core::enqueue_resident_q8_rows / enqueue_resident_q8_weight_projections):
 //   - every storage against the host reference decode (finite, within 1e-4 relative for the FP32 sweep, the FP16
 //     operand bound 2^-10 + K 2^-23 for low-bit), rows past the count untouched:
 //     bf16 / q8_0 at the sweep buckets 1..16, low-bit at 1..129 rows (both routes, every row tile count, two row blocks);
@@ -161,7 +161,7 @@ hipError_t launch(const Packed& p, const std::uint8_t* w, unsigned n, unsigned k
         return lowbit(p.format)
             ? core::enqueue_resident_lowbit_rows(view(p, w, n, k), n, x, rows, y, nullptr, f16_group_scale)
             : core::enqueue_resident_q8_rows(view(p, w, n, k), n, x, rows, y, nullptr);
-    tg::Q8ProjectionGroup<1> group{};
+    tg::Q8WeightProjectionGroup<1> group{};
     group.append({w, n, y});
     const bool q4 = p.format == wd::Format::q4_g64;
     if (route == Route::small) {  // the small schedule with this device's block plan
@@ -305,13 +305,13 @@ const char* name(Arm a) {
 }
 hipError_t launch_arm(Arm arm, const Packed& p, const std::uint8_t* w, unsigned n, unsigned k, const float* x, float* y,
                       unsigned rows) {
-    tg::Q8ProjectionGroup<1> group{};
+    tg::Q8WeightProjectionGroup<1> group{};
     group.append({w, n, y});
     using S = wei::Q4G64Storage;
     switch (arm) {
     case Arm::tile_group: return tg::gemm_lowbit_projections<S, 1U>(x, rows, k, group, nullptr);
     case Arm::tile_folded: return tg::gemm_lowbit_projections<S, 1U, folded>(x, rows, k, group, nullptr);
-    case Arm::tile_q8: return tg::gemm_q8_projections(x, rows, k, group, nullptr);
+    case Arm::tile_q8: return tg::gemm_q8_weight_projections(x, rows, k, group, nullptr);
     case Arm::small_group: return tg::small_m::gemm_lowbit<S, 1U>(x, rows, k, group, nullptr, false);
     case Arm::small_folded: return tg::small_m::gemm_lowbit<S, 1U, folded>(x, rows, k, group, nullptr, false);
     case Arm::sweep: return core::enqueue_resident_q8_rows(view(p, w, n, k), n, x, rows, y, nullptr);
@@ -411,7 +411,7 @@ int fold_ticket(const std::vector<unsigned>& shapes) {
                 float* dz = dy2 + floats;
                 const std::array<core::ResidentRowProjection, 2> list{{{matrix, n, dy2}, {matrix, n, dz}}};
                 ok(strix::test::launch_poisoned_folded_group(dy2, dz, floats, poison, [&] {
-                    return core::enqueue_resident_q8_projections<2>(dx, k, rows, list, nullptr,
+                    return core::enqueue_resident_q8_weight_projections<2>(dx, k, rows, list, nullptr,
                                                                      core::LowBitArithmetic::f16_folded_scale);
                 }), "folded list");
                 const auto both = fetch(dy2, 2U * std::size_t(rows) * n);
@@ -515,7 +515,7 @@ int rows_select_ticket(const std::vector<unsigned>& shapes) {
                 const core::ResidentRowProjection list[2]{{v, n, dy2}, {v, n, dz}};
                 poison(dy2, y_floats);
                 poison(dz, y_floats);
-                const auto status = core::enqueue_resident_q8_projections<2>(dx, k, rows, list, nullptr, select);
+                const auto status = core::enqueue_resident_q8_weight_projections<2>(dx, k, rows, list, nullptr, select);
                 ok(status, "list");
                 const auto diff_list = bit_diff(fetch(dy2, std::size_t(rows) * n), group_want, rows, n) +
                                        bit_diff(fetch(dz, std::size_t(rows) * n), group_want, rows, n);
@@ -724,7 +724,7 @@ int main(int argc, char** argv) {
                     const std::array<core::ResidentRowProjection, 2> pair{{{lowbit_view, n, dy}, {lowbit_view, n, dy2}}};
                     poison(dy, y_floats);
                     poison(dy2, y_floats);
-                    const auto status = core::enqueue_resident_q8_projections<2>(dx, k, rows, pair, nullptr, f16_group_scale);
+                    const auto status = core::enqueue_resident_q8_weight_projections<2>(dx, k, rows, pair, nullptr, f16_group_scale);
                     const auto y1 = fetch(dy, y_floats), y2 = fetch(dy2, y_floats);
                     const auto d1 = bit_diff(y1, base, rows, n), d2 = bit_diff(y2, base, rows, n);
                     const auto past = overwritten(y1, std::size_t(rows) * n) + overwritten(y2, std::size_t(rows) * n);
@@ -754,7 +754,7 @@ int main(int argc, char** argv) {
                             {{tail_view, tail_n, dy3}, {lowbit_view, n, dy}}};
                         poison(dy3, tail_floats);  // a skipped projection keeps poison: both lists must be written
                         poison(dy, y_floats);
-                        const auto status = core::enqueue_resident_q8_projections<2>(dx, k, rows, list, nullptr, f16_group_scale);
+                        const auto status = core::enqueue_resident_q8_weight_projections<2>(dx, k, rows, list, nullptr, f16_group_scale);
                         const auto y3 = fetch(dy3, tail_floats), y1 = fetch(dy, y_floats);
                         const auto d1 = bit_diff(y3, tail_alone, rows, tail_n);
                         const auto d2 = bit_diff(y1, base, rows, n);
@@ -774,7 +774,7 @@ int main(int argc, char** argv) {
                             {lowbit_first ? a : b, lowbit_first ? b : a}};
                         poison(dy, y_floats);
                         poison(dy2, y_floats);
-                        const auto status = core::enqueue_resident_q8_projections<2>(dx, k, rows, list, nullptr, f16_group_scale);
+                        const auto status = core::enqueue_resident_q8_weight_projections<2>(dx, k, rows, list, nullptr, f16_group_scale);
                         const auto d1 = bit_diff(fetch(dy, y_floats), base, rows, n);
                         const auto d2 = bit_diff(fetch(dy2, y_floats), q8_alone, rows, n);
                         report(status == hipSuccess && d1 == 0U && d2 == 0U,
@@ -794,7 +794,7 @@ int main(int argc, char** argv) {
                                 {bad_first ? bad : good, bad_first ? good : bad}};
                             poison(dy, y_floats);
                             poison(dy2, y_floats);
-                            const auto status = core::enqueue_resident_q8_projections<2>(dx, k, rows, list, nullptr, f16_group_scale);
+                            const auto status = core::enqueue_resident_q8_weight_projections<2>(dx, k, rows, list, nullptr, f16_group_scale);
                             const auto written =
                                 overwritten(fetch(dy, y_floats), 0U) + overwritten(fetch(dy2, y_floats), 0U);
                             report(status == core::row_transforms::invalid && written == 0U,
@@ -814,7 +814,7 @@ int main(int argc, char** argv) {
                                 const std::array<core::ResidentRowProjection, 2> list{
                                     {swap ? second : first, swap ? first : second}};
                                 poison(dy, y_floats);
-                                const auto status = core::enqueue_resident_q8_projections<2>(dx, k, rows, list, nullptr, f16_group_scale);
+                                const auto status = core::enqueue_resident_q8_weight_projections<2>(dx, k, rows, list, nullptr, f16_group_scale);
                                 const auto written = overwritten(fetch(dy, y_floats), 0U);
                                 report(status == core::row_transforms::invalid && written == 0U,
                                        tag + " grouped overlap refused " + (cross ? "lowbit+q8_0" : "lowbit+lowbit") +
@@ -842,7 +842,7 @@ int main(int argc, char** argv) {
                                 b{b_view, n, dy};
                             const std::array<core::ResidentRowProjection, 2> list{{swap ? b : a, swap ? a : b}};
                             poison(dy, y_floats);
-                            const auto status = core::enqueue_resident_q8_projections<2>(dx, k, rows, list, nullptr, f16_group_scale);
+                            const auto status = core::enqueue_resident_q8_weight_projections<2>(dx, k, rows, list, nullptr, f16_group_scale);
                             std::vector<std::uint8_t> before(weight_bytes), after(weight_bytes);
                             ok(hipMemcpy(before.data(), read_view.bytes.data(), weight_bytes, hipMemcpyDeviceToHost), "fetch w");
                             ok(hipMemcpy(after.data(), alias, weight_bytes, hipMemcpyDeviceToHost), "fetch alias");
@@ -882,13 +882,13 @@ int main(int argc, char** argv) {
                                 },
                                 [&](std::span<const core::ResidentRowProjection> run) {
                                     ++launched;
-                                    return core::enqueue_resident_q8_projections<2>(dx, k, rows, run, nullptr, f16_group_scale);
+                                    return core::enqueue_resident_q8_weight_projections<2>(dx, k, rows, run, nullptr, f16_group_scale);
                                 },
                                 [&](std::span<const core::Bf16RowProjection> run) {
                                     return strix::inkling2::mini_hip_dense_rows_admitted(dx, k, rows, run);
                                 },
                                 [&](std::span<const core::ResidentRowProjection> run) {
-                                    return core::resident_q8_projections_admitted<2>(dx, k, rows, run, f16_group_scale);
+                                    return core::resident_q8_weight_projections_admitted<2>(dx, k, rows, run, f16_group_scale);
                                 });
                             ok(hipDeviceSynchronize(), "sync mixed");
                             const auto written = overwritten(fetch(dy, y_floats), 0U) + overwritten(fetch(dy2, y_floats), 0U);
@@ -948,9 +948,9 @@ int main(int argc, char** argv) {
             poison(dy_bf16, bad_outputs);
             const auto status = core::dispatch_resident_rows<2>(dx, k, 1U, list, hipSuccess, hipErrorInvalidValue,
                 [&](auto run) { return strix::inkling2::enqueue_mini_hip_dense_rows(dx, k, 1U, run, nullptr); },
-                [&](auto run) { return core::enqueue_resident_q8_projections<2>(dx, k, 1U, run, nullptr, f16_group_scale); },
+                [&](auto run) { return core::enqueue_resident_q8_weight_projections<2>(dx, k, 1U, run, nullptr, f16_group_scale); },
                 [&](auto run) { return strix::inkling2::mini_hip_dense_rows_admitted(dx, k, 1U, run); },
-                [&](auto run) { return core::resident_q8_projections_admitted<2>(dx, k, 1U, run, f16_group_scale); });
+                [&](auto run) { return core::resident_q8_weight_projections_admitted<2>(dx, k, 1U, run, f16_group_scale); });
             const auto written = overwritten(fetch(dy, 1U), 0U) + overwritten(fetch(dy_bf16, bad_outputs), 0U);
             report(status == hipErrorInvalidValue && written == 0U,
                    "mixed malformed BF16 refused with destinations untouched, written=" + std::to_string(written));
@@ -991,7 +991,7 @@ int main(int argc, char** argv) {
                         {{view(pq, w, nq, k), nq, dy},
                          {view(pk, w + at_k, nk, k), nk, dy + std::size_t(rows) * nq},
                          {view(pk, w + at_v, nk, k), nk, dy + std::size_t(rows) * (nq + nk)}}};
-                    return core::enqueue_resident_q8_projections<3>(dx, k, rows, list, nullptr, f16_group_scale);
+                    return core::enqueue_resident_q8_weight_projections<3>(dx, k, rows, list, nullptr, f16_group_scale);
                 });
                 std::cout << "bench fmt=" << name(format) << " qkv N=" << nq + 2U * nk << " K=" << k
                           << " route=entry rows=" << rows << " bytes=" << bytes

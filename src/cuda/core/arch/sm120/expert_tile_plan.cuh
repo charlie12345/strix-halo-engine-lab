@@ -4,7 +4,7 @@
 // (tests/moe_core/expert_tile_plan_cuda.cu). One CTA of 256 threads, dynamic shared memory 4 * experts * sizeof(unsigned).
 // O(A) work for A = rows * top_k assignments (moeport D item e, wave4/merge/moeport-DIFFS.md): shared-memory counts, one
 // prefix pass, then ONE warp places the assignments in ascending order (match_any rank inside each 32-assignment chunk),
-// so the sorted order is expert asc, assignment asc on every run (the reference _route_tokens_kernel ranks by atomic
+// so the sorted order is expert asc, assignment asc on every run (the reference implementation ranks by atomic
 // arrival order). PDL: wait then trigger at entry (resident_tail::enter, the reference route kernel order).
 // Docs: wave4/merge/moeport-SPEC.md
 

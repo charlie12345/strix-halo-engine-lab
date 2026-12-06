@@ -36,7 +36,7 @@ F16Matrix f16(const LoadedWeights& m, const std::string& name, std::uint32_t wid
     const auto& b = m.bytes.at(name);
     return {{reinterpret_cast<const std::uint16_t*>(b.data()), b.size() / 2U}, width, static_cast<std::uint32_t>(b.size() / 2U / width)};
 }
-Q8Matrix q8(const LoadedWeights& m, const std::string& name, std::uint32_t width) {
+Q8WeightGrid q8(const LoadedWeights& m, const std::string& name, std::uint32_t width) {
     const auto& b = m.bytes.at(name);
     const std::uint64_t row = width / 32U * 34U;
     if (b.size() % row != 0U) throw std::runtime_error(name + " is not a Q8_0 matrix of width " + std::to_string(width));
@@ -64,7 +64,7 @@ std::unique_ptr<LoadedWeights> load_weights(const std::string& target, const std
     w.main_proj = q8(L, "mtp.0.main_proj.weight", main_width);
     w.main_norm = f32(L, "mtp.0.main_norm.weight");
     w.final_norm = f32(L, "mtp.2.norm.weight");
-    w.markov_embed = f16(L, "mtp.2.markov_head.embed.weight", markov_rank);
+    w.transition_token_embedding = f16(L, "mtp.2.markov_head.embed.weight", markov_rank);
     w.markov_head = f16(L, "mtp.2.markov_head.head.weight", markov_rank);
     w.confidence = f32(L, "mtp.2.confidence_head.proj.weight");
     w.token_embd = f16(L, "token_embd.weight", hidden);

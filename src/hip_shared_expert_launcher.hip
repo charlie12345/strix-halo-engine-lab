@@ -23,7 +23,7 @@
 #include "strix/hip_shared_serving_cohort.hpp"
 #include "strix/known_window_cohort.hpp"
 #include "strix/known_window_geometry.hpp"
-#include "strix/q8_projection_organization.hpp"
+#include "strix/q8_weight_projection_organization.hpp"
 #include "strix/shared_expert_rows_diagnostic_contract.hpp"
 #if defined(STRIX_BUILD_SHARED_EXPERT_ROWS_DIAGNOSTIC)
 #include "strix/hip_shared_expert_rows_diagnostic.hpp"
@@ -1188,7 +1188,7 @@ std::string kernel_id(
         ".c" +
         std::to_string(
             request.request_concurrency) +
-        (config.dense_a8_projections ? std::string(q8_projection_organization::dense_a8_marker) : "") +
+        (config.dense_a8_projections ? std::string(q8_weight_projection_organization::dense_a8_marker) : "") +
         (config.prefetch_q8?std::string(shared_expert_prefetch::kernel_suffix):"");
 }
 
@@ -1211,24 +1211,24 @@ std::uint64_t implementation_identity(
 
 namespace {
 template<typename Storage>
-void shared_projection_probe_typed(HipSharedQ8ProjectionRole role,HipSharedQ8ProjectionMode mode,HipSharedQ8ProjectionView input,HipSharedQ8ProjectionView weights,HipSharedQ8ProjectionView gate,HipSharedQ8ProjectionView output,unsigned width,unsigned outputs,hipStream_t stream){
+void shared_projection_probe_typed(HipSharedQ8WeightProjectionRole role,HipSharedQ8WeightProjectionMode mode,HipSharedQ8WeightProjectionView input,HipSharedQ8WeightProjectionView weights,HipSharedQ8WeightProjectionView gate,HipSharedQ8WeightProjectionView output,unsigned width,unsigned outputs,hipStream_t stream){
     const auto* w=reinterpret_cast<const void*>(weights.address);const auto* g=reinterpret_cast<const float*>(gate.address);
-    if(role==HipSharedQ8ProjectionRole::gate_up){const auto* in=reinterpret_cast<const Storage*>(input.address);auto* out=reinterpret_cast<float*>(output.address);
-        if(mode==HipSharedQ8ProjectionMode::legacy256)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(core::gemv_tree::rows_kernel<ProjectionToFp32<Storage,WeightKind::q8_0>>),dim3(outputs),dim3(256),0,stream,in,w,width,outputs,out);
-        else if(mode==HipSharedQ8ProjectionMode::virtual256)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_projection_kernel<Storage,false,1>),dim3(outputs),dim3(32),0,stream,in,w,width,outputs,out);
+    if(role==HipSharedQ8WeightProjectionRole::gate_up){const auto* in=reinterpret_cast<const Storage*>(input.address);auto* out=reinterpret_cast<float*>(output.address);
+        if(mode==HipSharedQ8WeightProjectionMode::legacy256)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(core::gemv_tree::rows_kernel<ProjectionToFp32<Storage,WeightKind::q8_0>>),dim3(outputs),dim3(256),0,stream,in,w,width,outputs,out);
+        else if(mode==HipSharedQ8WeightProjectionMode::virtual256)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_projection_kernel<Storage,false,1>),dim3(outputs),dim3(32),0,stream,in,w,width,outputs,out);
         else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_projection_kernel<Storage,true,8>),dim3(outputs/8U+(outputs%8U!=0U)),dim3(256),0,stream,in,w,width,outputs,out);
     }else{const auto* in=reinterpret_cast<const float*>(input.address);auto* out=reinterpret_cast<Storage*>(output.address);
-        if(mode==HipSharedQ8ProjectionMode::legacy256)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_projection_kernel<Storage,WeightKind::q8_0>),dim3(outputs),dim3(256),0,stream,in,g,w,width,outputs,out);
-        else if(mode==HipSharedQ8ProjectionMode::virtual256)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_down_kernel<Storage,false,1>),dim3(outputs),dim3(32),0,stream,in,g,w,width,outputs,out);
+        if(mode==HipSharedQ8WeightProjectionMode::legacy256)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_projection_kernel<Storage,WeightKind::q8_0>),dim3(outputs),dim3(256),0,stream,in,g,w,width,outputs,out);
+        else if(mode==HipSharedQ8WeightProjectionMode::virtual256)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_down_kernel<Storage,false,1>),dim3(outputs),dim3(32),0,stream,in,g,w,width,outputs,out);
         else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_down_kernel<Storage,true,8>),dim3(outputs/8U+(outputs%8U!=0U)),dim3(256),0,stream,in,g,w,width,outputs,out);
     }
 }
 }
-void launch_hip_shared_q8_projection_probe(HipSharedQ8ProjectionRole role,HipSharedQ8ProjectionMode mode,HipActivationStorage storage,HipSharedQ8ProjectionView input,HipSharedQ8ProjectionView weights,HipSharedQ8ProjectionView gate,HipSharedQ8ProjectionView output,std::uint32_t width,std::uint32_t outputs,void* stream){
-    const bool down=role==HipSharedQ8ProjectionRole::down;const auto weight_bytes=shared_expert_prefetch::required_weight_bytes(width,outputs);const auto element_bytes=static_cast<std::uint64_t>(storage);
-    const auto valid=[](HipSharedQ8ProjectionView v,std::uint64_t n){return v.address!=0 && v.address%16U==0 && v.bytes==n && v.bytes<=UINTPTR_MAX-v.address;};
-    if((role!=HipSharedQ8ProjectionRole::gate_up && !down) || (mode!=HipSharedQ8ProjectionMode::legacy256 && mode!=HipSharedQ8ProjectionMode::virtual256 && mode!=HipSharedQ8ProjectionMode::prefetch8) || (storage!=HipActivationStorage::bf16 && storage!=HipActivationStorage::fp32) || !valid(input,static_cast<std::uint64_t>(width)*(down?4U:element_bytes)) || !valid(weights,weight_bytes) || !valid(output,static_cast<std::uint64_t>(outputs)*(down?element_bytes:4U)) || (down?!valid(gate,4U):(gate.address!=0 || gate.bytes!=0)))throw std::invalid_argument("shared projection probe exact views/role invalid");
-    const auto overlap=[](HipSharedQ8ProjectionView x,HipSharedQ8ProjectionView y){return x.address<y.address+y.bytes && y.address<x.address+x.bytes;};if(overlap(output,input)||overlap(output,weights)||(down && overlap(output,gate)))throw std::invalid_argument("shared projection probe writable alias");
+void launch_hip_shared_q8_weight_projection_probe(HipSharedQ8WeightProjectionRole role,HipSharedQ8WeightProjectionMode mode,HipActivationStorage storage,HipSharedQ8WeightProjectionView input,HipSharedQ8WeightProjectionView weights,HipSharedQ8WeightProjectionView gate,HipSharedQ8WeightProjectionView output,std::uint32_t width,std::uint32_t outputs,void* stream){
+    const bool down=role==HipSharedQ8WeightProjectionRole::down;const auto weight_bytes=shared_expert_prefetch::required_weight_bytes(width,outputs);const auto element_bytes=static_cast<std::uint64_t>(storage);
+    const auto valid=[](HipSharedQ8WeightProjectionView v,std::uint64_t n){return v.address!=0 && v.address%16U==0 && v.bytes==n && v.bytes<=UINTPTR_MAX-v.address;};
+    if((role!=HipSharedQ8WeightProjectionRole::gate_up && !down) || (mode!=HipSharedQ8WeightProjectionMode::legacy256 && mode!=HipSharedQ8WeightProjectionMode::virtual256 && mode!=HipSharedQ8WeightProjectionMode::prefetch8) || (storage!=HipActivationStorage::bf16 && storage!=HipActivationStorage::fp32) || !valid(input,static_cast<std::uint64_t>(width)*(down?4U:element_bytes)) || !valid(weights,weight_bytes) || !valid(output,static_cast<std::uint64_t>(outputs)*(down?element_bytes:4U)) || (down?!valid(gate,4U):(gate.address!=0 || gate.bytes!=0)))throw std::invalid_argument("shared projection probe exact views/role invalid");
+    const auto overlap=[](HipSharedQ8WeightProjectionView x,HipSharedQ8WeightProjectionView y){return x.address<y.address+y.bytes && y.address<x.address+x.bytes;};if(overlap(output,input)||overlap(output,weights)||(down && overlap(output,gate)))throw std::invalid_argument("shared projection probe writable alias");
     check_hip(hipPeekAtLastError(),"shared projection probe stale error");
     if(storage==HipActivationStorage::bf16)shared_projection_probe_typed<std::uint16_t>(role,mode,input,weights,gate,output,width,outputs,static_cast<hipStream_t>(stream));else shared_projection_probe_typed<float>(role,mode,input,weights,gate,output,width,outputs,static_cast<hipStream_t>(stream));check_hip(hipGetLastError(),"shared projection probe launch");
 }
@@ -1316,7 +1316,7 @@ void register_hip_shared_expert_kernel_variant(
     variant.compiler_identity =
         config.prefetch_q8?"hip-gfx1151-shared-expert-v2-prefetch8-virtual256-q8":"hip-gfx1151-shared-expert-v1";
     if (config.dense_a8_projections) {
-        variant.numerics.accumulator_precision += ";" + std::string(q8_projection_organization::dense_a8_numerical_identity);
+        variant.numerics.accumulator_precision += ";" + std::string(q8_weight_projection_organization::dense_a8_numerical_identity);
         variant.compiler_identity += ":dense-a8-q80-v1";
     }
     variant.measured_seconds = 0.0;
@@ -1433,7 +1433,7 @@ __device__ __forceinline__ void shared_rows_q8_dot(
     }
 }
 template <unsigned Rows, bool Down>
-__global__ void shared_rows_q8_projection_kernel(
+__global__ void shared_rows_q8_weight_projection_kernel(
     const void* input, std::uint64_t input_stride_bytes, const void* weights,
     std::uint32_t width, std::uint32_t outputs, void* output,
     std::uint64_t output_stride_bytes, const float* shared_gate,
@@ -1471,7 +1471,7 @@ __device__ __forceinline__ float shared_rows_coefficient(unsigned scale, std::in
     return __half2float(__ushort_as_half(static_cast<unsigned short>(scale))) * static_cast<float>(code);
 }
 // gate then up (two segments) into each row's contiguous FP32 workspace.
-template <unsigned Rows> struct SharedGateUpRowsSite {
+template <unsigned Rows> struct SharedExpertGateAndUpRowsSite {
     static constexpr unsigned turbo_group = strix::onfly_i4::shared_expert;  // TURBO+ onfly INT4 g64 decode (q8_rows/iu4)
     using Input = std::uint16_t;
     static constexpr unsigned rows = Rows;
@@ -1510,8 +1510,8 @@ template <unsigned Rows> struct SharedDownRowsSite {
     }
 };
 // STRIX_QPF2K_DENSE=1 (q8_rows::tiled): gate+up / down of all rows of a prefill stripe in one launch each; the same
-// store arithmetic as SharedGateUpRowsSite / SharedDownRowsSite (row r of every view at view(0) + r * stride).
-struct SharedGateUpTiledSite {
+// store arithmetic as SharedExpertGateAndUpRowsSite / SharedDownRowsSite (row r of every view at view(0) + r * stride).
+struct SharedExpertGateAndUpTiledSite {
     using Input = std::uint16_t;
     const unsigned char* input0;
     std::uint64_t input_stride;
@@ -1600,7 +1600,7 @@ void launch_shared_down_rows(const SharedDownRowsSite<Rows>& site, bool a8, hipS
 }
 void launch_shared_dense_a8_gate_up(const SharedTensors& tensors, const std::uint16_t* hidden, float* workspace,
     std::uint32_t hidden_size, std::uint32_t intermediate_size, hipStream_t stream) {
-    SharedGateUpRowsSite<1U> site{};
+    SharedExpertGateAndUpRowsSite<1U> site{};
     site.segments = q8_rows::segments({{reinterpret_cast<const void*>(tensors.gate.runtime->address), intermediate_size},
         {reinterpret_cast<const void*>(tensors.up.runtime->address), intermediate_size}});
     site.segments.types[0] = q8_rows::segment_type(tensors.gate.manifest->ggml_type);
@@ -1630,7 +1630,7 @@ bool shared_q6_r1_registered(const void* weights, std::uint32_t width, std::uint
 bool shared_q6_r1_gate_up(const std::uint16_t* input, const void* weights, std::uint32_t width, std::uint32_t outputs,
     float* output, hipStream_t stream) {
     if (!shared_q6_r1_registered(weights, width, outputs)) return false;
-    SharedGateUpRowsSite<1> site{};
+    SharedExpertGateAndUpRowsSite<1> site{};
     site.segments = q8_rows::segments({{weights, outputs}});
     site.width = width; site.outputs = outputs; site.input[0] = input; site.output[0] = output;
     q8_rows::launch(site, false, stream);
@@ -1660,13 +1660,13 @@ void enqueue_shared_rows_projection(bool down, shared_expert_rows_diagnostic::Sh
     hipStream_t stream) {
     const auto* gate = reinterpret_cast<const float*>(workspace.address) + s.intermediate;
     if (down) {
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_rows_q8_projection_kernel<Rows, true>),
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_rows_q8_weight_projection_kernel<Rows, true>),
             dim3((s.hidden + 7U) / 8U), dim3(256), 0, stream,
             reinterpret_cast<const void*>(workspace.address), s.workspace_stride_bytes,
             reinterpret_cast<const void*>(weights.address), s.intermediate, s.hidden,
             reinterpret_cast<void*>(output.address), s.output_stride_bytes, gate, s.workspace_stride_bytes / 4U);
     } else {
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_rows_q8_projection_kernel<Rows, false>),
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_rows_q8_weight_projection_kernel<Rows, false>),
             dim3((s.intermediate + 7U) / 8U), dim3(256), 0, stream,
             reinterpret_cast<const void*>(input.address), s.input_stride_bytes,
             reinterpret_cast<const void*>(weights.address), s.hidden, s.intermediate,
@@ -1687,8 +1687,8 @@ const void* projection_symbol(Arm arm, std::uint32_t rows, bool down) {
     if (arm != Arm::shared_q8_rows) throw std::invalid_argument("shared rows symbol arm is invalid");
 #define STRIX_SHARED_ROWS_SYMBOL(R) \
     if (rows == R) { \
-        if (down) return reinterpret_cast<const void*>(shared_rows_q8_projection_kernel<R, true>); \
-        return reinterpret_cast<const void*>(shared_rows_q8_projection_kernel<R, false>); \
+        if (down) return reinterpret_cast<const void*>(shared_rows_q8_weight_projection_kernel<R, true>); \
+        return reinterpret_cast<const void*>(shared_rows_q8_weight_projection_kernel<R, false>); \
     }
     STRIX_SHARED_ROWS_SYMBOL(2U)
     STRIX_SHARED_ROWS_SYMBOL(4U)
@@ -1933,7 +1933,7 @@ void known_shared_engine_projection(bool down, const KnownSharedR2Views& views, 
         else q8_rows::launch_prefill(site, config.dense_a8_projections, config.dense_f16_prefill, stream, false, config.dense_g64_prefill,
             q8_rows::prefill_operand_form(config.prefill_q8_bf16));
     } else {
-        SharedGateUpRowsSite<Rows> site{};
+        SharedExpertGateAndUpRowsSite<Rows> site{};
         site.segments = q8_rows::segments({{reinterpret_cast<const void*>(views.weights.gate_q8.address), s.intermediate},
             {reinterpret_cast<const void*>(views.weights.up_q8.address), s.intermediate}});
         site.segments.types[0] = q8_rows::segment_type(views.weights.gate_type);
@@ -2015,8 +2015,8 @@ KnownSharedR2Views known_shared_rows_views(std::span<const ExecutionDispatchCont
         const auto& a = *first.resources; const auto& b = *row.resources;
         if (a.scratch != b.scratch || a.model_manifest != b.model_manifest || a.model_weights != b.model_weights ||
             a.tensor_access != b.tensor_access || a.session_state_layout != b.session_state_layout ||
-            a.session_state_memory != b.session_state_memory || a.ple_lookup != b.ple_lookup ||
-            a.ple_hash_contract != b.ple_hash_contract || a.ple_prefetch != b.ple_prefetch ||
+            a.session_state_memory != b.session_state_memory || a.ple_embedding_lookup != b.ple_embedding_lookup ||
+            a.ple_history_hash_contract != b.ple_history_hash_contract || a.ple_prefetch != b.ple_prefetch ||
             row.session_state_layout != first.session_state_layout || row.session_state_memory != first.session_state_memory)
             throw std::invalid_argument("known-window shared rows retained resource owners differ");
         const auto& memory = known_shared_memory(row);
@@ -2262,7 +2262,7 @@ bool known_shared_prefill_enqueue(std::span<const ExecutionDispatchContext> rows
             if (!q8_rows::tiled::supported(site, n)) return 0U;
             q8_rows::tiled::launch(site, n, stream);
         } else {
-            SharedGateUpTiledSite site{};
+            SharedExpertGateAndUpTiledSite site{};
             site.segments = q8_rows::segments({{reinterpret_cast<const void*>(views.weights.gate_q8.address), s.intermediate},
                 {reinterpret_cast<const void*>(views.weights.up_q8.address), s.intermediate}});
             site.width = s.hidden; site.outputs = 2U * s.intermediate;
@@ -2483,7 +2483,7 @@ void known_shared_cohort_enqueue(std::span<const KnownSharedR2Views> segments, s
     const auto& weights = segments[0].weights;
     const auto at = [](KnownSharedSpan span, std::uint64_t stride, unsigned r) { return span.address + r * stride; };
     {
-        SharedGateUpRowsSite<Rows> site{};
+        SharedExpertGateAndUpRowsSite<Rows> site{};
         site.segments = q8_rows::segments({{reinterpret_cast<const void*>(weights.gate_q8.address), s.intermediate},
             {reinterpret_cast<const void*>(weights.up_q8.address), s.intermediate}});
         site.segments.types[0] = q8_rows::segment_type(weights.gate_type);
@@ -2902,9 +2902,9 @@ std::uint64_t hip_shared_fused_gateup_identity_probe(std::uint32_t hidden, std::
 namespace strix {
 namespace {
 template <unsigned Rows>
-void enqueue_shared_rows_probe(bool down, bool a8, std::span<const HipSharedQ8ProjectionView> input,
-    HipSharedQ8ProjectionView weights, std::span<const HipSharedQ8ProjectionView> gate,
-    std::span<const HipSharedQ8ProjectionView> output, std::uint32_t width, std::uint32_t outputs, hipStream_t stream, int forced = -1) {
+void enqueue_shared_rows_probe(bool down, bool a8, std::span<const HipSharedQ8WeightProjectionView> input,
+    HipSharedQ8WeightProjectionView weights, std::span<const HipSharedQ8WeightProjectionView> gate,
+    std::span<const HipSharedQ8WeightProjectionView> output, std::uint32_t width, std::uint32_t outputs, hipStream_t stream, int forced = -1) {
     const auto segments = q8_rows::segments({{reinterpret_cast<const void*>(weights.address), outputs}});
     if (down) {
         SharedDownRowsSite<Rows> site{};
@@ -2916,7 +2916,7 @@ void enqueue_shared_rows_probe(bool down, bool a8, std::span<const HipSharedQ8Pr
         }
         launch_shared_down_rows(site, a8, stream, forced);
     } else {
-        SharedGateUpRowsSite<Rows> site{};
+        SharedExpertGateAndUpRowsSite<Rows> site{};
         site.segments = segments; site.width = width; site.outputs = outputs;
         for (unsigned r = 0; r < Rows; ++r) {
             site.input[r] = reinterpret_cast<const void*>(input[r].address);
@@ -2926,17 +2926,17 @@ void enqueue_shared_rows_probe(bool down, bool a8, std::span<const HipSharedQ8Pr
     }
 }
 } // namespace
-void launch_hip_shared_rows_projection_probe(HipSharedQ8ProjectionRole role, HipSharedRowsProbeMode mode,
-    std::span<const HipSharedQ8ProjectionView> input, HipSharedQ8ProjectionView weights,
-    std::span<const HipSharedQ8ProjectionView> gate, std::span<const HipSharedQ8ProjectionView> output,
+void launch_hip_shared_rows_projection_probe(HipSharedQ8WeightProjectionRole role, HipSharedRowsProbeMode mode,
+    std::span<const HipSharedQ8WeightProjectionView> input, HipSharedQ8WeightProjectionView weights,
+    std::span<const HipSharedQ8WeightProjectionView> gate, std::span<const HipSharedQ8WeightProjectionView> output,
     std::uint32_t width, std::uint32_t outputs, void* stream) {
     const auto rows = static_cast<std::uint32_t>(input.size());
     // The fixture rewrites weights in place between calls (STRIX_Q8_ROWS_LANE_PROBE_CACHE=1 keeps the
     // lane kernel's repacked weights, for timing one unchanged matrix).
     if (!strix::env_number<unsigned>("STRIX_Q8_ROWS_LANE_PROBE_CACHE", 0U)) q8_rows::invalidate_lane_weights();
-    const bool down = role == HipSharedQ8ProjectionRole::down;
+    const bool down = role == HipSharedQ8WeightProjectionRole::down;
     if ((rows != 1U && rows != 2U && rows != 4U && rows != 8U && rows != 16U && rows != 32U && rows != 64U) || output.size() != rows || gate.size() != (down ? rows : 0U) ||
-        (!down && role != HipSharedQ8ProjectionRole::gate_up) ||
+        (!down && role != HipSharedQ8WeightProjectionRole::gate_up) ||
         (mode != HipSharedRowsProbeMode::rows && mode != HipSharedRowsProbeMode::rows_a8 && mode != HipSharedRowsProbeMode::row_loop &&
          mode != HipSharedRowsProbeMode::rows_a8_reference && mode != HipSharedRowsProbeMode::rows_a8_narrow) ||
         !stream || static_cast<hipStream_t>(stream) == hipStreamLegacy || static_cast<hipStream_t>(stream) == hipStreamPerThread ||
@@ -2946,10 +2946,10 @@ void launch_hip_shared_rows_projection_probe(HipSharedQ8ProjectionRole role, Hip
         if (!down || rows != 8U || !strix::moe::shared_down_narrow_admits(width))
             throw std::invalid_argument("explicit shared down organization requires A8 R8 at a described narrow width");
     }
-    const auto overlap = [](HipSharedQ8ProjectionView x, HipSharedQ8ProjectionView y) {
+    const auto overlap = [](HipSharedQ8WeightProjectionView x, HipSharedQ8WeightProjectionView y) {
         return x.address < y.address + y.bytes && y.address < x.address + x.bytes;
     };
-    const auto exact = [](HipSharedQ8ProjectionView v, std::uint64_t bytes) {
+    const auto exact = [](HipSharedQ8WeightProjectionView v, std::uint64_t bytes) {
         if (!v.address || v.address % 16U || v.bytes != bytes || v.bytes > UINTPTR_MAX - v.address)
             throw std::invalid_argument("shared rows projection diagnostic view has invalid alignment or extent");
     };
@@ -2997,9 +2997,9 @@ void launch_hip_shared_rows_projection_probe(HipSharedQ8ProjectionRole role, Hip
 namespace {
 template <unsigned Rows>
 void enqueue_shared_gsq_rows_probe(bool down, bool narrow, std::span<const std::uint32_t> types,
-    std::span<const HipSharedQ8ProjectionView> weights, std::span<const std::uint32_t> counts,
-    std::span<const HipSharedQ8ProjectionView> input, std::span<const HipSharedQ8ProjectionView> gate,
-    std::span<const HipSharedQ8ProjectionView> output, std::uint32_t width, hipStream_t stream) {
+    std::span<const HipSharedQ8WeightProjectionView> weights, std::span<const std::uint32_t> counts,
+    std::span<const HipSharedQ8WeightProjectionView> input, std::span<const HipSharedQ8WeightProjectionView> gate,
+    std::span<const HipSharedQ8WeightProjectionView> output, std::uint32_t width, hipStream_t stream) {
     q8_rows::Segments segments{};
     for (unsigned m = 0; m < types.size(); ++m) {
         segments.weights[m] = reinterpret_cast<const unsigned char*>(weights[m].address);
@@ -3017,7 +3017,7 @@ void enqueue_shared_gsq_rows_probe(bool down, bool narrow, std::span<const std::
         }
         launch_shared_down_rows(site, true, stream, narrow ? 1 : 0);
     } else {
-        SharedGateUpRowsSite<Rows> site{};
+        SharedExpertGateAndUpRowsSite<Rows> site{};
         site.segments = segments; site.width = width; site.outputs = segments.first[segments.count];
         for (unsigned r = 0; r < Rows; ++r) {
             site.input[r] = reinterpret_cast<const void*>(input[r].address);
@@ -3027,15 +3027,15 @@ void enqueue_shared_gsq_rows_probe(bool down, bool narrow, std::span<const std::
     }
 }
 } // namespace
-void launch_hip_shared_gsq_rows_probe(HipSharedQ8ProjectionRole role, bool narrow, std::span<const std::uint32_t> types,
-    std::span<const HipSharedQ8ProjectionView> weights, std::span<const std::uint32_t> counts,
-    std::span<const HipSharedQ8ProjectionView> input, std::span<const HipSharedQ8ProjectionView> gate,
-    std::span<const HipSharedQ8ProjectionView> output, std::uint32_t width, void* stream) {
+void launch_hip_shared_gsq_rows_probe(HipSharedQ8WeightProjectionRole role, bool narrow, std::span<const std::uint32_t> types,
+    std::span<const HipSharedQ8WeightProjectionView> weights, std::span<const std::uint32_t> counts,
+    std::span<const HipSharedQ8WeightProjectionView> input, std::span<const HipSharedQ8WeightProjectionView> gate,
+    std::span<const HipSharedQ8WeightProjectionView> output, std::uint32_t width, void* stream) {
     const auto rows = static_cast<std::uint32_t>(input.size());
-    const bool down = role == HipSharedQ8ProjectionRole::down;
+    const bool down = role == HipSharedQ8WeightProjectionRole::down;
     if ((rows != 1U && rows != 2U && rows != 4U && rows != 8U) || types.empty() || types.size() > (down ? 1U : 2U) ||
         weights.size() != types.size() || counts.size() != types.size() || output.size() != rows || gate.size() != (down ? rows : 0U) ||
-        (!down && role != HipSharedQ8ProjectionRole::gate_up) || (narrow && (!down || rows != 8U || !strix::moe::shared_down_narrow_admits(width))) ||
+        (!down && role != HipSharedQ8WeightProjectionRole::gate_up) || (narrow && (!down || rows != 8U || !strix::moe::shared_down_narrow_admits(width))) ||
         !q8_rows::dense_a8_width(width) ||
         !stream || static_cast<hipStream_t>(stream) == hipStreamLegacy || static_cast<hipStream_t>(stream) == hipStreamPerThread)
         throw std::invalid_argument("shared GSQ typed rows diagnostic requires 1/2/4/8 rows, 1..2 gate/up (1 down) segments and an owned stream");

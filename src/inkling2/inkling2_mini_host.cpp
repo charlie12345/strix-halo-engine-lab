@@ -261,7 +261,7 @@ struct MiniHostDecoder::Impl {
                 return;
             }
             weight::microscaled::MatrixView view;
-            require_checkpoint(weights.expert_matrix(layer, expert, projection, view));
+            require_checkpoint(weights.expert_weight_view(layer, expert, projection, view));
             weight::microscaled::StagedMatrix matrix;
             require_checkpoint(matrix.load(view, mini_expert_row_order(projection)));
             using weight::microscaled::MatrixFormat;

@@ -93,7 +93,7 @@ void CudaEngine::Impl::trunk(std::uint32_t rows, LogitRows want) {
                 multi(ws, ys, 4, xn, rows);
             }
             const auto& cl = commit_layers[gi++];
-            CK(cc::gdn_window(gd, cl.layer, cl.state, cl.win, z, gout, rows, c.rms_eps, d_parity, s, tree_mode ? d_tree.data() : nullptr));
+            CK(cc::gdn_row_span(gd, cl.layer, cl.state, cl.win, z, gout, rows, c.rms_eps, d_parity, s, tree_mode ? d_tree.data() : nullptr));
             window_project(w.out, recur_output_activation, true, gout, x, rows, x);
         } else {
             Bufs ab{x, xn, d_pos, kc[l], vc[l], {}, decode8_on() ? &pf.sh[l] : nullptr, true};
@@ -412,7 +412,7 @@ void CudaEngine::Impl::trunk_slots(std::uint32_t rows, std::uint32_t groups, Log
                 multi(ws, ys, 4, xn, rows);
             }
             const auto& cl = ss.cl[gi++];
-            CK(cc::gdn_window_slots(gd, cl.layer, cl.state, cl.win, z, gout, groups, tab, c.rms_eps, s));
+            CK(cc::gdn_row_span_slots(gd, cl.layer, cl.state, cl.win, z, gout, groups, tab, c.rms_eps, s));
             CK(cc::dense_rows(w.out, gout, x, rows, x, s, opt.dense_arithmetic));
         } else {
             attn_mixer(w, Bufs{x, xn, nullptr, ss.kc[l], ss.vc[l], rm}, rows);

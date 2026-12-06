@@ -43,7 +43,7 @@ void route(bool tied) {
     std::array<float, b8::experts> scores, choices;
     for (unsigned e = 0; e < b8::experts; ++e) {
         const auto row = std::span{args.weights}.subspan(std::size_t{e} * b8::hidden, b8::hidden);
-        const auto pair = moe::route_project_sigmoid_ref<moe::RouteStridedFmaXor32, b8::Math>(
+        const auto pair = moe::router_logit_projection_sigmoid_ref<moe::RouteStridedFmaXor32, b8::Math>(
             args.input, row, args.bias[e]);
         scores[e] = pair.unbiased;
         choices[e] = pair.biased;

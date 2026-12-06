@@ -62,6 +62,6 @@
    "seconds": 58.8
   }
  ],
- "ple_context": "the token's own EOS does not cut its n-gram context (ref_forward.py, src/ple_lookup.cpp)",
+ "ple_context": "the token's own EOS does not cut its n-gram context (ref_forward.py, src/ple_embedding_lookup.cpp)",
  "prompts_note": "8 q4_ref prompts (user turns cut at 64 ids, no assistant header): continuation of a user turn, low margins; not a free-running top-1 target"
 }

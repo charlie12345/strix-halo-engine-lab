@@ -108,7 +108,7 @@ Route<Selection<Policy>::top_k> reference(const LayerPlan& plan, std::span<const
 
     std::array<float, Select::experts> scores, choices;
     for (std::size_t expert = 0; expert < Select::experts; ++expert) {
-        const auto pair = moe::route_project_sigmoid_ref<Dot, Math>(
+        const auto pair = moe::router_logit_projection_sigmoid_ref<Dot, Math>(
             input, weights.subspan(expert * plan.hidden, plan.hidden), bias[expert]);
         scores[expert] = pair.unbiased;
         choices[expert] = pair.biased;

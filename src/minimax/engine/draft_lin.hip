@@ -115,7 +115,7 @@ DraftLinears::DraftLinears(const std::string& dir, Mode mode) : pack_(dir), mode
                 pd.suh = {h_suh, suh.bytes};
                 pd.svh = {h_svh, svh.bytes};
                 const strix_stream st = lib_stream(nullptr);
-                dl_lib(strix_weights_prepare_parts(ctx_, &pd, &st, &lib_[s]), "prepare " + p);
+                dl_lib(strix_stage_resident_weights_parts(ctx_, &pd, &st, &lib_[s]), "prepare " + p);
                 device_bytes_ += tr.bytes + suh.bytes + svh.bytes;
             }
             if (!fc && mode_ != Mode::lib) {

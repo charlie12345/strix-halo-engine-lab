@@ -70,10 +70,10 @@ bool attention_only_q8(weight::RoleStorage storage) {
 }
 
 // compact_gate: the policy names a storage for the attention output gate (weight::RoleStorage::gate).
-bool compact_attention_projection(MiniAttentionProjection role, bool all_q8_projections, bool compact_gate = false) {
+bool compact_attention_projection(MiniAttentionProjection role, bool all_q8_weight_projections, bool compact_gate = false) {
     using Role = MiniAttentionProjection;
     return role == Role::query || role == Role::key || role == Role::value || role == Role::output ||
-           (compact_gate && role == Role::output_gate) || (all_q8_projections && role != Role::relative_bias);
+           (compact_gate && role == Role::output_gate) || (all_q8_weight_projections && role != Role::relative_bias);
 }
 
 // "layers.<physical>.attn.gate_attn.weight": the attention output gate of the naming map (MiniAttentionProjection::output_gate).

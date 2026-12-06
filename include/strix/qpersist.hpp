@@ -48,7 +48,7 @@ inline bool qpersist_gdn_tail_enabled() noexcept {
 // - QSA softmax + value/gate (STRIX_QPERSIST_QSA_TAIL): 2 and 4 rows.
 // Unset: those sizes, under the decode cycle's dispatch-fuse resolution (STRIX_DISPATCH_FUSE, so the baseline and
 // an explicit STRIX_DISPATCH_FUSE=0 keep the separate launches). 1 = every admitted size, any other value = none.
-inline bool qpersist_gdn_window_tail_admitted(unsigned rows) noexcept {
+inline bool qpersist_gdn_row_span_tail_admitted(unsigned rows) noexcept {
     static const int setting = strix_fuse_raw_switch("STRIX_QPERSIST_GDN_TAIL");
     return setting < 0 ? rows == 2U && strix_dispatch_fuse_enabled() : setting != 0;
 }

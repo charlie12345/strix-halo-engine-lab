@@ -373,7 +373,7 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_PREFILL_PIPE` | qwen | 255 | [qwen-prefill-pipe](optimizations.md#qwen-prefill-pipe) |
 | `STRIX_PREFILL_PLE_BATCH` | qwen | 1 | [qwen-ple-batch](optimizations.md#qwen-ple-batch) |
 | `STRIX_PREFILL_ROUTER_SELECT` | qwen | ON | [qwen-router](optimizations.md#qwen-router) |
-| `STRIX_QPF2K_COMPACT_IMAGES` | qwen | ON for eligible full-T score-ring owners | [exact-compact-qsa-attention-output](optimizations.md#exact-compact-qsa-attention-output) |
+| `STRIX_QPF2K_COMPACT_IMAGES` | qwen | ON for eligible full-T score-ring owners | [exact-compact-indexed-key-attention-output](optimizations.md#exact-compact-indexed-key-attention-output) |
 | `STRIX_QPF2K_DEFAULTS` | qwen | ON | [qwen-defaults](optimizations.md#qwen-defaults) |
 | `STRIX_QPF2K_DENSE` | qwen | 1 | [qwen-dense](optimizations.md#qwen-dense) |
 | `STRIX_QPF2K_EARLY_SETUP` | qwen | ON for eligible fresh plain-command f... | [early-tiled-prefill-geometry-setup](optimizations.md#early-tiled-prefill-geometry-setup) |
@@ -614,7 +614,7 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_PLE_RECLAIMABLE` | qwen | auto | [qwen-l1](optimizations.md#qwen-l1) |
 | `STRIX_PLE_REWARM` | qwen | ON (bounded) | [serving-ple-table-re-warm](optimizations.md#serving-ple-table-re-warm) |
 | `STRIX_PLE_ROLLING` | qwen | table-backed QSA MTP pool and rolling... | [qwen-yarn-mtp](optimizations.md#qwen-yarn-mtp) |
-| `STRIX_PLE_STAGE_SERVE` | qwen | ON | [prompt-group-ple-gather-staging](optimizations.md#prompt-group-ple-gather-staging) |
+| `STRIX_PLE_PREPARED_ROWS_SERVE` | qwen | ON | [prompt-group-ple-gather-staging](optimizations.md#prompt-group-ple-gather-staging) |
 | `STRIX_PLE_WARM_PARALLEL` | qwen | ON | [qwen-ple-warm-parallel](optimizations.md#qwen-ple-warm-parallel) |
 | `STRIX_PLE_WINDOW_WARM` | qwen | ON | [qwen-ple-warm](optimizations.md#qwen-ple-warm) |
 | `STRIX_PREFLIGHT` | qwen | ON | [operations/startup-preflight.md](operations/startup-preflight.md) |

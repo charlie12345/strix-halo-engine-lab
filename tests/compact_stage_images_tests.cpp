@@ -3,7 +3,7 @@
 #include "strix/execution_arena.hpp"
 #include "strix/indexed_attention_workspace.hpp"
 #include "strix/numeric/bf16_bits.hpp"
-#include "strix/q8_projection_organization.hpp"
+#include "strix/q8_weight_projection_organization.hpp"
 
 #include <iostream>
 #include <stdexcept>
@@ -117,7 +117,7 @@ int main() {
     try { (void)build_known_prefill_arena(serial,256,40,0,false,true,UINT64_MAX); }
     catch (const std::exception&) { rejected=true; }
     check(rejected,"invalid savings cannot underflow");
-    using namespace q8_projection_organization;
+    using namespace q8_weight_projection_organization;
     const View input{0x10000U,6144U*2U}, weights{0x100000U,6144U/32U*34U*256U}, output{0x400000U,512U};
     validate_fp32_bf16_views(6144,256,input,weights,output,true);
     rejected=false;

@@ -177,7 +177,7 @@ struct ResidentDensePolicy {
     [[nodiscard]] constexpr bool hip_prompt_image_routes() const noexcept { return !hip_fixed_wmma(); }
 
     // Routed experts of decode / verify rows. The grouped expert tiles start at a row count
-    // (moe_core::grouped_decode::admit_packed_rows, kWidePackedMinRows) and below it the rows take the one-row R1
+    // (moe_core::expert_batch_decode::admit_packed_rows, kWidePackedMinRows) and below it the rows take the one-row R1
     // launches, so a routed row's bits followed the live width (C32 trace @4: first anchored breaks between wo and the
     // next layer at widths 4|16 and 8|7). Under the fixed identity every width keeps the one-row R1 arithmetic (the rows
     // and cohort launches store each row's one-row bits); otherwise the grouped tiles stay as they are.

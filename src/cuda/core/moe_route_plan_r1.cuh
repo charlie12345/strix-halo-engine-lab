@@ -1,6 +1,6 @@
 #pragma once
 
-#include "cuda/core/route_project.cuh"
+#include "cuda/core/router_logit_projection.cuh"
 #include "moe_core/microscaled_r1.hpp"
 #include "moe_core/route_plan_r1.hpp"
 

@@ -267,7 +267,7 @@ struct HipKnownPrefixWindow::Impl {
         bool pending = false;
     };
     std::shared_ptr<DeferredGdn> gdn_deferred;
-    HipGdnWindowConfig gdn_window_config;
+    HipGdnRowSpanConfig gdn_row_span_config;
     std::vector<ExecutionDispatchContext> gdn_commit_rows; // one row context per GDN layer (stable plan views)
     std::deque<ExecutionRuntimeResources> gdn_commit_resources; // owned copies: the window's are call-local
     std::unique_ptr<HipPleKnownWindow> ple_window;
@@ -1590,38 +1590,38 @@ struct HipKnownPrefixWindow::Impl {
                 hyper_mix_known_window_rows_launch(rows,self.hyper_for(rows));
             }});
     }
-    GdnWindowControl* gdn_control() const noexcept { return static_cast<GdnWindowControl*>(gdn_deferred->control.get()); }
+    GdnRowSpanControl* gdn_control() const noexcept { return static_cast<GdnRowSpanControl*>(gdn_deferred->control.get()); }
     void bind_deferred() {
         void* device_control=nullptr;
         hip_check(hipHostGetDevicePointer(&device_control,gdn_deferred->control.get(),0),"deferred GDN control device view");
-        gdn_window_config.retained=gdn_deferred->retained.get();
-        gdn_window_config.control=static_cast<const GdnWindowControl*>(device_control);
+        gdn_row_span_config.retained=gdn_deferred->retained.get();
+        gdn_row_span_config.control=static_cast<const GdnRowSpanControl*>(device_control);
     }
     void setup_deferred() {
         if(window.gdn_deferred_rows_steps) {
-            const auto per_layer=gdn_window_retained_bytes(model);
+            const auto per_layer=gdn_row_span_retained_bytes(model);
             const auto bytes=per_layer*static_cast<std::uint64_t>(model.gdn_layers);
             gdn_deferred=std::make_shared<DeferredGdn>();
             void* retained=nullptr; void* control=nullptr;
             guard.run([&] {
                 hip_check(hipMalloc(&retained,bytes),"allocate deferred GDN retained rows");
                 gdn_deferred->retained.reset(retained);
-                hip_check(hipHostMalloc(&control,sizeof(GdnWindowControl),hipHostMallocMapped|hipHostMallocCoherent),
+                hip_check(hipHostMalloc(&control,sizeof(GdnRowSpanControl),hipHostMallocMapped|hipHostMallocCoherent),
                     "allocate deferred GDN control");
                 gdn_deferred->control.reset(control);
             });
-            *gdn_control()=GdnWindowControl{};
-            gdn_window_config.gdn=gdn_config; gdn_window_config.retained_bytes=bytes;
+            *gdn_control()=GdnRowSpanControl{};
+            gdn_row_span_config.gdn=gdn_config; gdn_row_span_config.retained_bytes=bytes;
             bind_deferred();
             const auto variant=window.logical_rows==2U?KnownWindowR2Variant::gdn_deferred_rows2_v1:
                 window.logical_rows==4U?KnownWindowR2Variant::gdn_deferred_rows4_v1:KnownWindowR2Variant::gdn_deferred_rows8_v1;
             rows_entries.push_back({variant,this,
                 [](std::span<const ExecutionDispatchContext> rows,void* object) {
-                    gdn_window_rows_preflight(rows,static_cast<Impl*>(object)->gdn_window_config);
+                    gdn_row_span_rows_preflight(rows,static_cast<Impl*>(object)->gdn_row_span_config);
                 },
                 [](std::span<const ExecutionDispatchContext> rows,void* object) {
                     auto& self=*static_cast<Impl*>(object);
-                    gdn_window_rows_launch(rows,self.gdn_window_config);
+                    gdn_row_span_rows_launch(rows,self.gdn_row_span_config);
                     self.remember_gdn_layer(rows[0]);
                 }});
         }
@@ -1649,7 +1649,7 @@ struct HipKnownPrefixWindow::Impl {
     }
     // The forward already applied any previously kept GDN operands. Publish only
     // this window's retained prefix for the next forward or flush_deferred.
-    void commit_prefix(std::uint32_t n_keep,const GdnWindowControl* planned) {
+    void commit_prefix(std::uint32_t n_keep,const GdnRowSpanControl* planned) {
         if(n_keep>window.logical_rows || (n_keep==0U && !supports_empty_slot_commit()))
             throw std::invalid_argument("known-window prefix commit outside the window");
         if(gdn_deferred) {
@@ -1669,7 +1669,7 @@ struct HipKnownPrefixWindow::Impl {
             throw std::logic_error("deferred GDN flush has not observed every GDN layer");
         {
             const HipLaunchScope active(scope);
-            for(const auto& row:gdn_commit_rows) gdn_window_commit_launch(row,gdn_window_config);
+            for(const auto& row:gdn_commit_rows) gdn_row_span_commit_launch(row,gdn_row_span_config);
         }
         hip_check(hipStreamSynchronize(scope.stream),"complete deferred GDN commit");
         gdn_control()->pending_rows=0; gdn_deferred->pending=false;
@@ -1683,7 +1683,7 @@ struct HipKnownPrefixWindow::Impl {
     void share_deferred(const Impl& primary) {
         if(!window.gdn_deferred_rows_steps || !primary.gdn_deferred || failed || primary.failed ||
             !gdn_commit_rows.empty() || gdn_deferred->pending ||
-            gdn_window_config.retained_bytes!=primary.gdn_window_config.retained_bytes ||
+            gdn_row_span_config.retained_bytes!=primary.gdn_row_span_config.retained_bytes ||
             primary.resources.session_state_memory!=resources.session_state_memory)
             throw std::invalid_argument("known-window deferred sharing requires fresh deferred owners of one session");
         if(primary.gdn_deferred==gdn_deferred) return;
@@ -1957,7 +1957,7 @@ struct HipKnownPrefixWindow::Impl {
         case KnownWindowR2Variant::qsa_q8_rows8_r1_v1: recipe="hip-qsa-known-wide-q8-append-all-r1-attend-v1";break;
         case KnownWindowR2Variant::gdn_deferred_rows2_v1:
         case KnownWindowR2Variant::gdn_deferred_rows4_v1:
-        case KnownWindowR2Variant::gdn_deferred_rows8_v1: recipe="hip-gdn-window-deferred-commit-r1-tree-v1";break;
+        case KnownWindowR2Variant::gdn_deferred_rows8_v1: recipe="hip-gdn-row-span-deferred-commit-r1-tree-v1";break;
         case KnownWindowR2Variant::ple_rows_host_staged_v1: recipe="hip-ple-window-host-staged-conv-snapshots-v1";break;
         case KnownWindowR2Variant::qsa_q8_bf16idx_rows2_r1_v1:
         case KnownWindowR2Variant::qsa_q8_bf16idx_rows4_r1_v1:
@@ -2194,8 +2194,8 @@ struct HipKnownPrefixWindow::Impl {
             for(const auto& m:members) if(!m.impl->shared_for(m.run->step_rows(i)).dense_a8_projections) return false;
             return true;
         case KnownWindowStepMode::gdn_deferred_rows:
-            // 16 / 32 rows: dense A8 projections only (gdn_window_cohort_enqueue).
-            for (const auto& m : members) if (!m.impl->gdn_window_config.gdn.dense_a8_projections) return false;
+            // 16 / 32 rows: dense A8 projections only (gdn_row_span_cohort_enqueue).
+            for (const auto& m : members) if (!m.impl->gdn_row_span_config.gdn.dense_a8_projections) return false;
             return cohort_wide_enabled("gdn");
         case KnownWindowStepMode::lm_head_rows: return cohort_wide_enabled("head");
         case KnownWindowStepMode::inject_rows: return cohort_wide_enabled("inject");
@@ -2234,9 +2234,9 @@ struct HipKnownPrefixWindow::Impl {
         std::span<const ExecutionDispatchContext> rows = {}) {
         switch (window.mode[i]) {
         case KnownWindowStepMode::gdn_deferred_rows: {
-            std::vector<HipGdnWindowCohortSegment> segments;
-            for (const auto& m : members) segments.push_back({m.run->step_rows(i), &m.impl->gdn_window_config});
-            gdn_window_cohort_rows_launch(segments);
+            std::vector<HipGdnRowSpanCohortSegment> segments;
+            for (const auto& m : members) segments.push_back({m.run->step_rows(i), &m.impl->gdn_row_span_config});
+            gdn_row_span_cohort_rows_launch(segments);
             for (const auto& m : members) m.impl->remember_gdn_layer(m.run->step_rows(i)[0]);
             break;
         }
@@ -2588,7 +2588,7 @@ struct HipKnownPrefixWindow::Impl {
             // STRIX_SERVE_CYCLE_PACK: every owner of the cycle runs on the lead stream (checked at launch), so the
             // records each owner's complete() reads with its own copy and fence are gathered by one kernel and
             // fenced once; the owners then check them in the same order as below.
-            for(auto& m:members) m.capture->enqueue_device_acceptance(m.impl->gdn_window_config.control);
+            for(auto& m:members) m.capture->enqueue_device_acceptance(m.impl->gdn_row_span_config.control);
             host_phase_mark("7a cohort launch");
             const bool pack = [&] {
                 if (!session::serve_cycle_pack_choice(members.size()).on) return false;
@@ -2770,7 +2770,7 @@ struct HipKnownPrefixWindow::Impl {
                 hooks.yield_point=[this](std::size_t){service_boundary();};
             }
             hooks.complete = [&] {
-                if(capture) capture->enqueue_device_acceptance(gdn_window_config.control);
+                if(capture) capture->enqueue_device_acceptance(gdn_row_span_config.control);
                 if(completion_event) hip_check(hipEventRecord(completion_event,scope.stream),"record MTP target completion");
                 complete();
                 if(resident) {
@@ -3039,7 +3039,7 @@ struct HipKnownPrefixWindow::Impl {
             hooks.rows_binding_cache = &rows_binding_cache;
             hooks.arena_index = &arena_index;
             KnownPrefillSegmentHooks segment_hooks;
-            const char* stage_env=std::getenv("STRIX_PLE_STAGE_SERVE");
+            const char* stage_env=std::getenv("STRIX_PLE_PREPARED_ROWS_SERVE");
             segment_hooks.stage_ple = stage_ple && !(stage_env && stage_env[0]=='0');
             segment_hooks.shared = [this](std::size_t i) { return segment_shared_step(i); };
             if (std::any_of(requests.begin(), requests.end(), [](const auto& r) { return static_cast<bool>(r.observer); }))
@@ -3160,7 +3160,7 @@ HipMtpTargetWindowExecution HipKnownPrefixWindow::execute_mtp_captured(SerialSes
 }
 bool HipKnownPrefixWindow::supports_mtp_resident_inputs() const noexcept {
     const auto& i=*impl_;
-    return !i.prefill && !i.ple_window && !i.resources.ple_lookup && !i.resources.distributed_stage &&
+    return !i.prefill && !i.ple_window && !i.resources.ple_embedding_lookup && !i.resources.distributed_stage &&
         !i.window_observer && i.greedy_replies &&
         std::none_of(i.serial.execution.steps.begin(),i.serial.execution.steps.end(),
             [](const auto& step){return step.op==SerialOp::ple;});
@@ -3322,10 +3322,10 @@ bool HipKnownPrefixWindow::defers_state() const noexcept {
 bool HipKnownPrefixWindow::supports_empty_slot_commit() const noexcept {
     return impl_->supports_empty_slot_commit();
 }
-GdnWindowControl HipKnownPrefixWindow::deferred_gdn_control() const noexcept {
-    return impl_->gdn_deferred ? *impl_->gdn_control() : GdnWindowControl{};
+GdnRowSpanControl HipKnownPrefixWindow::deferred_gdn_control() const noexcept {
+    return impl_->gdn_deferred ? *impl_->gdn_control() : GdnRowSpanControl{};
 }
-void HipKnownPrefixWindow::commit_prefix(std::uint32_t n_keep,const GdnWindowControl* planned) {
+void HipKnownPrefixWindow::commit_prefix(std::uint32_t n_keep,const GdnRowSpanControl* planned) {
     impl_->commit_prefix(n_keep,planned);
 }
 bool HipKnownPrefixWindow::deferred_pending() const noexcept {

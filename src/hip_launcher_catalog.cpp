@@ -596,7 +596,7 @@ void register_complete_hip_kernel_catalog(
     auto indexed =
         indexed_attention_config(
             model,
-            config.activation, config.enable_device_graph_inputs, config.prefetch_q8_qsa_input, config.qsa_input_prefetch_layers, config.qsa_input_prefetch_stats, config.wave8_q8_qsa_output, config.qsa_hierarchical_selection, config.qsa_selection_stats, config.qsa_gqa_heads_per_block, config.qsa_gqa_stats, config.dense_a8, false, numerical_profile_dense_trellis(config.numerical_profile));
+            config.activation, config.enable_device_graph_inputs, config.prefetch_q8_qsa_input, config.qsa_input_prefetch_layers, config.qsa_input_prefetch_stats, config.wave8_q8_qsa_output, config.qsa_hierarchical_selection, config.sparse_key_selection_stats, config.qsa_gqa_heads_per_block, config.qsa_gqa_stats, config.dense_a8, false, numerical_profile_dense_trellis(config.numerical_profile));
     indexed.qsa_decode_split_k = config.qsa_decode_split_k;
     if(config.prefetch_q8_qsa_input){auto base=indexed;base.prefetch_q8_input=false;base.prefetch_eligible_layers.clear();auto base_request=request;base_request.prefetch_q8_qsa_input=false;base_request.qsa_input_prefetch_layers.clear();register_hip_indexed_attention_kernel_variant(model,base_request,base,registry,qualification);}
     register_hip_indexed_attention_kernel_variant(
@@ -698,7 +698,7 @@ HipLauncherCatalog::HipLauncherCatalog(
       indexed_attention_(
           indexed_attention_config(
               model,
-              config.activation, config.enable_device_graph_inputs, config.prefetch_q8_qsa_input, config.qsa_input_prefetch_layers, config.qsa_input_prefetch_stats, config.wave8_q8_qsa_output, config.qsa_hierarchical_selection, config.qsa_selection_stats, config.qsa_gqa_heads_per_block, config.qsa_gqa_stats, config.dense_a8,
+              config.activation, config.enable_device_graph_inputs, config.prefetch_q8_qsa_input, config.qsa_input_prefetch_layers, config.qsa_input_prefetch_stats, config.wave8_q8_qsa_output, config.qsa_hierarchical_selection, config.sparse_key_selection_stats, config.qsa_gqa_heads_per_block, config.qsa_gqa_stats, config.dense_a8,
               (config.fast_prefill_components & kFastPrefillDense) != 0U, numerical_profile_dense_trellis(config.numerical_profile),
               config.qsa_decode_pool && !config.enable_device_graph_inputs, config.qsa_decode_pool_bf16,
               config.qsa_output_weight_plans, config.qsa_decode_split_k)),

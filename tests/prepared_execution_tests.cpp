@@ -5,7 +5,7 @@
 #include "strix/prepared_serial_session.hpp"
 #include "strix/dispatch_resources.hpp"
 #include "strix/model_tensor_index.hpp"
-#include "strix/ple_lookup.hpp"
+#include "strix/ple_embedding_lookup.hpp"
 
 #include <algorithm>
 #include <array>
@@ -37,7 +37,7 @@ strix::PersistentState all_state() {
 }
 // Observes the existing protocol without adding a production admission hook.
 // Metadata and implementation identity stay immutable while a call is active.
-struct CountingPle final : strix::PleLookupBackend {
+struct CountingPle final : strix::PleEmbeddingLookupBackend {
     enum class StartFailure { none, throws, zero };
     mutable std::uint64_t identity_calls = 0;
     std::uint64_t start_calls = 0, finish_calls = 0, cancel_calls = 0;
@@ -49,7 +49,7 @@ struct CountingPle final : strix::PleLookupBackend {
         ++identity_calls;
         return 0x505245504c454331ULL;
     }
-    strix::PleLookupHandle start(const strix::PleLookupRequest& request) override {
+    strix::PleEmbeddingLookupHandle start(const strix::PleEmbeddingLookupRequest& request) override {
         ++start_calls;
         require(!active && request.table_manifest && request.table_runtime &&
                 request.table_manifest->ggml_type == 30U && request.row_ids.size() == 1U &&
@@ -62,7 +62,7 @@ struct CountingPle final : strix::PleLookupBackend {
         active = true;
         return 17;
     }
-    void finish(strix::PleLookupHandle handle, std::span<std::byte> destination) override {
+    void finish(strix::PleEmbeddingLookupHandle handle, std::span<std::byte> destination) override {
         ++finish_calls;
         require(active && handle == 17U && destination.size() == pending_bytes,
                 "counting PLE finish lost its active request");
@@ -70,7 +70,7 @@ struct CountingPle final : strix::PleLookupBackend {
         std::fill(destination.begin(), destination.end(), std::byte{0x2a});
         active = false;
     }
-    void cancel(strix::PleLookupHandle handle) noexcept override {
+    void cancel(strix::PleEmbeddingLookupHandle handle) noexcept override {
         ++cancel_calls;
         if (handle == 17U) active = false;
     }
@@ -89,8 +89,8 @@ struct Storage {
     strix::SerialSessionStateLayout layout;
     strix::SessionStateMemoryBinding state;
     CountingPle ple_backend;
-    strix::PleHashContract ple_contract;
-    strix::PleLookupPrefetchState ple_prefetch;
+    strix::PleHistoryHashContract ple_contract;
+    strix::PleEmbeddingLookupPrefetchState ple_prefetch;
     strix::ExecutionRuntimeResources resources;
 };
 std::uintptr_t allocate_aligned(std::vector<std::byte>& storage, std::uint64_t bytes, std::uint64_t alignment) {
@@ -220,8 +220,8 @@ struct PleFixture : Fixture {
             strix::build_model_tensor_index(data.manifest),
             strix::build_serial_execution_tensor_requirements(compiled.execution));
         data.layout.context_tokens = 128; // Repeated accepted tokens and between-call mutation cases.
-        data.resources.ple_lookup = &data.ple_backend;
-        data.resources.ple_hash_contract = &data.ple_contract;
+        data.resources.ple_embedding_lookup = &data.ple_backend;
+        data.resources.ple_history_hash_contract = &data.ple_contract;
         data.resources.ple_prefetch = &data.ple_prefetch;
         request.position = 0;
     }
@@ -274,7 +274,7 @@ struct PleTrace final : strix::EagerExecutionDispatcher {
             std::array<std::byte, 16> bytes{};
             require(context.resources->ple_prefetch->lookup_bytes == 4U,
                     "counting PLE expected exactly one full row");
-            const auto hash = strix::finish_ple_lookup_prefetch(context.input_token_id, context.position,
+            const auto hash = strix::finish_ple_embedding_lookup_prefetch(context.input_token_id, context.position,
                 backend, *context.resources->ple_prefetch, bytes);
             require(hash.row_count == 1U && hash.context_count == 1U &&
                     bytes.front() == std::byte{0x2a}, "counting PLE finish did not consume its row");
@@ -570,14 +570,14 @@ AdmissionCounts admission_counts(const strix::PreparedEagerExecution& prepared,
     const auto validation = backend.identity_calls;
     require(validation != 0U && backend.start_calls == 0U, "dynamic admission did not query PLE identity");
     backend.clear_counts();
-    strix::PleLookupPrefetchState scratch;
+    strix::PleEmbeddingLookupPrefetchState scratch;
     require(prepared.ple_step_id().has_value(), "counting PLE calibration lost its prepared step");
-    strix::start_ple_lookup_prefetch(*resources.ple_hash_contract, *prepared.ple_step_id(),
+    strix::start_ple_embedding_lookup_prefetch(*resources.ple_history_hash_contract, *prepared.ple_step_id(),
         request.input_token_id, request.position, *resources.model_manifest, *resources.model_weights,
         *resources.tensor_access, *resources.session_state_layout, *resources.session_state_memory,
         backend, scratch);
     const auto start = backend.identity_calls;
-    strix::cancel_ple_lookup_prefetch(backend, scratch);
+    strix::cancel_ple_embedding_lookup_prefetch(backend, scratch);
     require(start != 0U && !scratch.active && !backend.active,
             "counting PLE calibration leaked its independent prefetch");
     backend.clear_counts();

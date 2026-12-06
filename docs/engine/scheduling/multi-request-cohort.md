@@ -136,7 +136,7 @@ the window owners of all requests use one stream.
    argmax rows into its own replies), the shared expert projections (on the primary's side stream, joined
    before the MoE combine, as in one window) and the input and output projections of GDN and QSA. Inside
    the GDN and QSA steps the recurrence and the KV append/selection/attention run per request from that
-   request's state (`gdn_window_cohort_enqueue`, `indexed_attention_known_window_cohort_launch`), and the
+   request's state (`gdn_row_span_cohort_enqueue`, `indexed_attention_known_window_cohort_launch`), and the
    shared-expert activation runs per request. Every other step (embedding, PLE, MoE combine, injections,
    the observed last MLP injection) is each request's own launch.
 4. Each request then accepts its longest prefix, commits its deferred GDN rows and PLE snapshot, rewinds

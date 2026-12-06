@@ -3,7 +3,7 @@
 #include "strix/spec/verify/compiled_speculative_verify.hpp"
 #include <sstream>
 #include "strix/qsa_input_prefetch.hpp"
-#include "strix/q8_projection_organization.hpp"
+#include "strix/q8_weight_projection_organization.hpp"
 #include "strix/shared_expert_prefetch.hpp"
 #include "strix/moe_q4k_a8_runtime.hpp"
 #include "strix/moe_q4k_a8_contract.hpp"
@@ -462,7 +462,7 @@ constexpr std::string_view known_trellis_marker = ".trellis-g1-fp32-s4-v1";
 bool known_shared_id(const KnownWindowGeometry& g, std::string_view id) {
     for (const bool dense : {false, true})
         for (const bool prefetch : {false, true})
-            if (id == g.shared_base() + std::string(dense ? q8_projection_organization::dense_a8_marker : "") +
+            if (id == g.shared_base() + std::string(dense ? q8_weight_projection_organization::dense_a8_marker : "") +
                     std::string(prefetch ? shared_expert_prefetch::kernel_suffix : ""))
                 return true;
     return false;
@@ -471,7 +471,7 @@ bool known_gdn_id(const KnownWindowGeometry& g, std::string_view id) {
     for (const bool dense : {false, true})
       for (const bool trellis : {false, true}) {
         if (trellis && !dense) continue;
-        if (id == g.gdn_wave8_head() + std::string(dense ? q8_projection_organization::dense_a8_marker : "") +
+        if (id == g.gdn_wave8_head() + std::string(dense ? q8_weight_projection_organization::dense_a8_marker : "") +
                 std::string(trellis ? known_trellis_marker : "") +
                 std::string(known_gdn_wave8_tail))
             return true;
@@ -506,8 +506,8 @@ bool known_qsa_id(const KnownWindowGeometry& g, std::string_view id) {
     for(const bool wave8:{false,true}) for(const bool dense:{false,true}) for(const bool prefetch:{false,true})
       for(const bool trellis:{false,true}) {
         if (trellis && !dense) continue;
-        if(id==std::string(base)+std::string(wave8?q8_projection_organization::qsa_output_wave8_marker:"")+
-            std::string(dense?q8_projection_organization::dense_a8_marker:"")+
+        if(id==std::string(base)+std::string(wave8?q8_weight_projection_organization::qsa_output_wave8_marker:"")+
+            std::string(dense?q8_weight_projection_organization::dense_a8_marker:"")+
             std::string(trellis?known_trellis_marker:"")+
             std::string(prefetch?qsa_input_prefetch::kernel_suffix:"")) return true;
       }

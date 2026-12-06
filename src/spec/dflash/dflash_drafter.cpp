@@ -466,7 +466,7 @@ namespace {
 // Grouped convolution over the block rows (row r reads rows r - t, t < taps, of the same block).
 void conv(const Config& c, const float* in, std::span<const float> base, const float* delta, std::uint32_t side,
           std::uint32_t rows, float* out) {
-    const row_ops::GroupedConv operation{in, base.data(), delta, out, c.hidden, c.conv_taps, c.conv_group, side};
+    const row_ops::GroupedDeltaConvolution operation{in, base.data(), delta, out, c.hidden, c.conv_taps, c.conv_group, side};
     for (unsigned r = 0; r < rows; ++r)
         for (unsigned channel = 0; channel < c.hidden; ++channel)
             out[std::size_t{r} * c.hidden + channel] = operation.value(r, channel);

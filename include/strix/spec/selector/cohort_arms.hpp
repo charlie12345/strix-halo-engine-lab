@@ -35,11 +35,11 @@ public:
     }
 
     [[nodiscard]] Choice choose(std::uint32_t lanes, std::uint64_t position, std::uint32_t rows,
-                                bool model_ready, std::uint32_t max_copy_drafts) {
+                                bool model_ready, std::uint32_t max_copy_proposed_ids) {
         model_ready_ = model_ready && rows > 1U;
         proposal_.tokens.clear();
         if (copy_ && rows > 1U)
-            copy_->propose(proposal_, {}, std::min(rows - 1U, max_copy_drafts));
+            copy_->propose(proposal_, {}, std::min(rows - 1U, max_copy_proposed_ids));
         auto [it, inserted] = regimes_.try_emplace(lanes, config_);
         auto& regime = it->second;
         if (inserted) {

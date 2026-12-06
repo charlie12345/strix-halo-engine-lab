@@ -6,7 +6,7 @@
 #include "cuda/core/chain/launch.cuh"
 #include "cuda/core/chain/prep.cuh"
 #include "cuda/core/dense/rows_f32_input_major.cuh"
-#include "cuda/core/route_project.cuh"
+#include "cuda/core/router_logit_projection.cuh"
 #include "cuda/core/route_select.cuh"
 #include "cuda/core/select_score.cuh"
 

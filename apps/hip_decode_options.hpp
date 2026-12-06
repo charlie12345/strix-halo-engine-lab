@@ -1132,7 +1132,7 @@ inline void validate_resolved_prefix_roundtrip(const Options& options) {
 
 // New organizations overlay the resolved base; the base's qualification does
 // not qualify the overlay. Manual/fallback modes must supply prerequisites.
-inline void validate_resolved_q8_projection_organization(const Options& options) {
+inline void validate_resolved_q8_weight_projection_organization(const Options& options) {
     if (options.wave8_q8_gdn_output && !options.virtual_q8_gdn_output)
         throw std::invalid_argument("wave8 Q8 GDN output requires virtual Q8 GDN output");
     if (options.prefetch_q8_lm_head && !options.virtual_q8_lm_head)

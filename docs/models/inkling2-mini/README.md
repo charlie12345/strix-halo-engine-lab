@@ -83,7 +83,7 @@ build-cuda/strix-inkling2-mini-cuda MODEL.safetensors \
 ```
 
 Decode runs the experts on the one-row packed form by default on the command
-line (both backends; `--grouped-decode` selects the grouped tile kernel there,
+line (both backends; `--expert-batch-decode` selects the grouped tile kernel there,
 printed as `moe_decode` in `strix-decode-route/v1`). `strix-serve` holds
 the last prompt token back and decodes it. On HIP it keeps its existing
 route in every profile and takes no decode form flag: prompts run in 128-row
@@ -93,7 +93,7 @@ batched forward, whose lane bits depend on the cohort width as before. On
 CUDA it runs the command line's decode form (every decode row takes the
 packed one-row body at any cohort width, so every lane's bits equal its lone
 run, and every prefill row the grouped tile; `--packed-decode` /
-`--grouped-decode` as on the command line) and, without `--prefill-rows`, the command line's prompt chunk:
+`--expert-batch-decode` as on the command line) and, without `--prefill-rows`, the command line's prompt chunk:
 it keeps the largest of 8192, 2048 and 128 rows whose load leaves the slot
 count of the 128-row chunk (startup line `prefill_chunk`), and a prompt
 admitted beside a decoding lane runs in the shared long pieces of 1024 rows

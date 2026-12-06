@@ -5,7 +5,7 @@
 
 int main() try {
     using namespace strix;
-    PleHashContract h;
+    PleHistoryHashContract h;
     h.ngram_size = 3; h.heads_per_ngram = 1; h.head_count = 2;
     h.head_dim = 16; h.row_bytes = 32; h.eos_token_id = 1;
     h.head_offsets[0] = 0; h.head_vocab_sizes[0] = 11;

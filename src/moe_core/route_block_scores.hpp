@@ -1,7 +1,7 @@
 #pragma once
 
 #include "route.hpp"
-#include "strix/moe/route_project.hpp"
+#include "strix/moe/router_logit_projection.hpp"
 
 namespace strix::moe_core {
 namespace detail {

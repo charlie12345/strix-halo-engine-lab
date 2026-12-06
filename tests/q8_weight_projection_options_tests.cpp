@@ -96,18 +96,18 @@ int main() {
             : parse({"decoder", "m", "1", "--prefetch-q8-lm-head"});
         expect(!candidate.any_low_level_flag, "new overlays preserve automatic base selection");
         const auto selected = resolve(candidate, true);
-        validate_resolved_q8_projection_organization(candidate);
+        validate_resolved_q8_weight_projection_organization(candidate);
         expect(selected.automatic_applied && candidate.virtual_q8_lm_head &&
             candidate.prefetch_q8_lm_head && candidate.wave8_q8_lm_head == wave8,
             "explicit overlay composes with automatic base without claiming its qualification");
     }
     auto no_a8 = parse({"decoder", "m", "1", "--prefetch-q8-lm-head"});
     expect(resolve(no_a8, false).reason == "a8-runtime-not-built", "missing capability retains original automatic fallback");
-    rejects([&] { validate_resolved_q8_projection_organization(no_a8); }, "fallback cannot silently supply missing virtual LM prerequisite");
+    rejects([&] { validate_resolved_q8_weight_projection_organization(no_a8); }, "fallback cannot silently supply missing virtual LM prerequisite");
     auto manual = parse({"decoder", "m", "1", "--optimization-profile", "manual", "--virtual-q8-lm-head",
         "--prefetch-q8-lm-head", "--wave8-q8-lm-head", "--virtual-q8-gdn-input", "--prefetch-q8-gdn-input", "--wave8-q8-gdn-input"});
     expect(!resolve(manual, false).automatic_applied, "manual Q8 candidates need no A8 build");
-    validate_resolved_q8_projection_organization(manual);
+    validate_resolved_q8_weight_projection_organization(manual);
     rejects([] { (void)parse({"decoder", "m", "1", "--wave8-q8-lm-head"}); }, "wave8 LM requires explicit prefetch option");
     for (const auto* flag : {"--prefetch-q8-lm-head", "--wave8-q8-lm-head", "--wave8-q8-gdn-input",
                              "--wave8-q8-gdn-output", "--wave8-q8-qsa-output"})
@@ -116,30 +116,30 @@ int main() {
     rejects([] { (void)parse({"decoder", "m", "1", "--wave8-q8-gdn-input", "--integer-lm-head", "a8-iu8"}); }, "integer head excluded before model IO");
     auto missing_gdn = parse({"decoder", "m", "1", "--optimization-profile", "manual", "--wave8-q8-gdn-input"});
     (void)resolve(missing_gdn, false);
-    rejects([&] { validate_resolved_q8_projection_organization(missing_gdn); }, "manual GDN requires both existing input prerequisites");
+    rejects([&] { validate_resolved_q8_weight_projection_organization(missing_gdn); }, "manual GDN requires both existing input prerequisites");
     auto output_auto = parse({"decoder", "m", "1", "--wave8-q8-gdn-output", "--wave8-q8-qsa-output"});
     expect(!output_auto.any_low_level_flag, "output organizations overlay the automatic base");
     expect(resolve(output_auto, true).automatic_applied, "output organizations retain qualified automatic base");
-    validate_resolved_q8_projection_organization(output_auto);
+    validate_resolved_q8_weight_projection_organization(output_auto);
     expect(output_auto.wave8_q8_gdn_output && output_auto.wave8_q8_qsa_output &&
         output_auto.virtual_q8_gdn_output, "automatic GDN prerequisite resolves before output validation");
     auto output_manual = parse({"decoder", "m", "1", "--optimization-profile", "manual",
         "--virtual-q8-gdn-output", "--wave8-q8-gdn-output", "--wave8-q8-qsa-output"});
     expect(!resolve(output_manual, false).automatic_applied, "manual output modes preserve manual selection");
-    validate_resolved_q8_projection_organization(output_manual);
+    validate_resolved_q8_weight_projection_organization(output_manual);
     auto missing_output = parse({"decoder", "m", "1", "--optimization-profile", "manual",
         "--wave8-q8-gdn-output"});
     (void)resolve(missing_output, false);
-    rejects([&] { validate_resolved_q8_projection_organization(missing_output); },
+    rejects([&] { validate_resolved_q8_weight_projection_organization(missing_output); },
         "manual output organization requires explicit virtual output");
     auto output_no_a8 = parse({"decoder", "m", "1", "--wave8-q8-gdn-output"});
     expect(resolve(output_no_a8, false).reason == "a8-runtime-not-built", "output overlay preserves base fallback");
-    rejects([&] { validate_resolved_q8_projection_organization(output_no_a8); },
+    rejects([&] { validate_resolved_q8_weight_projection_organization(output_no_a8); },
         "fallback cannot manufacture GDN output prerequisite");
     auto qsa_manual = parse({"decoder", "m", "1", "--optimization-profile", "manual",
         "--wave8-q8-qsa-output"});
     (void)resolve(qsa_manual, false);
-    validate_resolved_q8_projection_organization(qsa_manual);
+    validate_resolved_q8_weight_projection_organization(qsa_manual);
     for (const auto* flag : {"--wave8-q8-gdn-output", "--wave8-q8-qsa-output"}) {
         rejects([&] { (void)parse({"decoder", "m", "1", flag, "--execution-mode", "graph"}); },
             "output organizations exclude graph before model IO");

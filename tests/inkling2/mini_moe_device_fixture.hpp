@@ -3,7 +3,7 @@
 #include "core/linear_microscaled_reference.hpp"
 #include "inkling2/inkling2_mini_moe.hpp"
 #include "inkling2/inkling2_mini_moe_dispatch.hpp"
-#include "moe_core/microscaled_grouped_decode.hpp"
+#include "moe_core/microscaled_expert_batch_decode.hpp"
 #include "strix/moe/combine.hpp"
 #include "strix/weight/host_lowbit.hpp"
 
@@ -444,7 +444,7 @@ bool run_r1_grouped(typename Device::Stream stream, unsigned rows) {
     }
     args.activation = activation.data;
     args.output = output.data;
-    Device::require(r1::launch_grouped_decode<format, top_k>(args, rows, activation.size, stream));
+    Device::require(r1::launch_expert_batch_decode<format, top_k>(args, rows, activation.size, stream));
     Device::sync(stream);
     if (std::memcmp(reference.data, output.data, output.span().size_bytes()) ||
         std::memcmp(reference_activation.data, activation.data, activation.span().size_bytes())) {
@@ -460,13 +460,13 @@ bool run_r1_grouped(typename Device::Stream stream, unsigned rows) {
     constexpr bool compact_supported = Nvfp4;
 #endif
     if constexpr (compact_supported) {
-        namespace grouped = strix::moe_core::grouped_decode;
+        namespace grouped = strix::moe_core::expert_batch_decode;
         Managed<Device, unsigned> plan(grouped::compact_tile_bytes(rows, top_k, experts) / sizeof(unsigned));
         Managed<Device, float> projections(std::size_t{assignments} * kHiddenWidth / 2U);
-        const r1::GroupedDecodeWorkspace scratch{activation.size, plan.span(), projections.span()};
-        if (r1::try_launch_staged_grouped_decode<format, experts, top_k>(
+        const r1::ExpertBatchDecodeWorkspace scratch{activation.size, plan.span(), projections.span()};
+        if (r1::try_launch_staged_expert_batch_decode<format, experts, top_k>(
                 args, rows, {activation.size, plan.span().first(plan.size - 1U), projections.span()}, stream) ||
-            r1::try_launch_staged_grouped_decode<format, experts, top_k>(
+            r1::try_launch_staged_expert_batch_decode<format, experts, top_k>(
                 args, rows, {activation.size, plan.span(), projections.span().first(projections.size - 1U)}, stream))
             return false;
         std::ranges::fill(output.span(), -171.0F);
@@ -480,7 +480,7 @@ bool run_r1_grouped(typename Device::Stream stream, unsigned rows) {
                 return grouped::try_launch<experts, top_k>(format, rows, args, scratch, stream);
             }
 #endif
-            return r1::try_launch_staged_grouped_decode<format, experts, top_k>(args, rows, scratch, stream);
+            return r1::try_launch_staged_expert_batch_decode<format, experts, top_k>(args, rows, scratch, stream);
         }();
         if (!staged) return false;
         Device::require(*staged);
@@ -514,14 +514,14 @@ bool run_r1_grouped(typename Device::Stream stream, unsigned rows) {
 #endif
     }
 #if defined(__HIPCC__)
-    namespace grouped_decode = strix::moe_core::grouped_decode;
+    namespace expert_batch_decode = strix::moe_core::expert_batch_decode;
     if (rows <= strix::moe::expert_union::max_rows) {
-        const bool test_dispatch = grouped_decode::admit_hip_whole_expert_verify(
-            rows, grouped_decode::packed_rows_mode(), true, grouped_decode::grouped_verify_mode(),
-            grouped_decode::short_hip_batch_selected());
+        const bool test_dispatch = expert_batch_decode::admit_hip_whole_expert_verify(
+            rows, expert_batch_decode::packed_rows_mode(), true, expert_batch_decode::grouped_verify_mode(),
+            expert_batch_decode::short_hip_batch_selected());
         std::ranges::fill(output.span(), -171.0F);
         std::ranges::fill(activation.span(), std::uint16_t{0xDEAD});
-        const auto whole = test_dispatch ? grouped_decode::try_launch<experts, top_k>(
+        const auto whole = test_dispatch ? expert_batch_decode::try_launch<experts, top_k>(
             format, rows, args, {activation.size, {}, {}}, stream, true) :
             r1::try_launch_hip_whole_expert<format, top_k>(args, rows, stream, true);
         if (!whole) return false;

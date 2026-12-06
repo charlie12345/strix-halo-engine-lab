@@ -12,14 +12,14 @@ void check(Range r, std::uint64_t bytes, std::uint64_t alignment) {
         throw std::invalid_argument("graph PLE range is invalid");
 }
 }
-void validate_graph_ple_bindings(const PleHashContract& h, std::uint32_t vocabulary,
+void validate_graph_ple_bindings(const PleHistoryHashContract& h, std::uint32_t vocabulary,
     std::uint64_t context, const RuntimeTensorBinding& table,
     const GraphDynamicArguments& args, const ExecutionMemoryBinding& status,
     const ExecutionBufferAddress& gathered, const ExecutionMemoryBinding& previous,
     const ExecutionMemoryBinding& next) {
-    if (h.ngram_size < 2 || h.ngram_size > PleHashContract::maximum_ngram ||
+    if (h.ngram_size < 2 || h.ngram_size > PleHistoryHashContract::maximum_ngram ||
         !h.heads_per_ngram || h.head_count != (h.ngram_size - 1) * h.heads_per_ngram ||
-        h.head_count > PleHashContract::maximum_heads || !h.head_dim || h.head_dim > 256 ||
+        h.head_count > PleHistoryHashContract::maximum_heads || !h.head_dim || h.head_dim > 256 ||
         h.row_bytes != static_cast<std::uint64_t>(h.head_dim) * 2 || !vocabulary ||
         h.eos_token_id >= vocabulary || !context || !h.minimum_table_rows ||
         h.minimum_table_rows > std::numeric_limits<std::uint64_t>::max() / h.row_bytes)

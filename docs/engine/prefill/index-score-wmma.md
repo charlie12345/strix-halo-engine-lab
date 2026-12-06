@@ -65,20 +65,20 @@ Build this standalone fixture without linking or rebuilding the full engine:
 Build the binary outside the timed GPU turn (no GPU needed):
 
 ```sh
-mkdir -p build-index-score
-c++ -O2 -std=c++20 -ffp-contract=off -Iinclude tests/qsa_index_score_host_tests.cpp -o build-index-score/host
-build-index-score/host
-timeout 180 amdclang++ -O3 -std=gnu++20 -mno-wavefrontsize64 -fno-fast-math -ffp-contract=off -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee --offload-arch=gfx1151 -Iinclude -x hip tests/qsa_index_score_wmma.hip -o build-index-score/device
+mkdir -p score-sparse-index-blocks
+c++ -O2 -std=c++20 -ffp-contract=off -Iinclude tests/qsa_index_score_host_tests.cpp -o score-sparse-index-blocks/host
+score-sparse-index-blocks/host
+timeout 180 amdclang++ -O3 -std=gnu++20 -mno-wavefrontsize64 -fno-fast-math -ffp-contract=off -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee --offload-arch=gfx1151 -Iinclude -x hip tests/qsa_index_score_wmma.hip -o score-sparse-index-blocks/device
 ```
 
 The GPU ticket itself (run by the operator under `timeout -k 10 470`):
 
 ```sh
 uname -r
-sha256sum build-index-score/device
+sha256sum score-sparse-index-blocks/device
 git rev-parse HEAD
-STRIX_QPF2K_SCORE_ROWS=auto timeout -k 5 220 build-index-score/device --time
-STRIX_QPF2K_SCORE_ROWS=auto timeout -k 5 200 build-index-score/device --time --packed
+STRIX_QPF2K_SCORE_ROWS=auto timeout -k 5 220 score-sparse-index-blocks/device --time
+STRIX_QPF2K_SCORE_ROWS=auto timeout -k 5 200 score-sparse-index-blocks/device --time --packed
 ```
 
 `--time` runs every correctness check and prints the `INDEX_SCORE` line before

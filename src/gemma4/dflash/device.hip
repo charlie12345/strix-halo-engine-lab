@@ -40,7 +40,7 @@ struct Ops {
         gpu::norm(in, w, out, rows, width);
     }
     void rotate(float* values, const LinearView& w, unsigned rows, unsigned heads, unsigned dim, const std::uint64_t* positions) {
-        gpu::head_norm_rope(values, w, rows, heads, dim, positions, rope, false);
+        gpu::normalize_and_rotate_heads(values, w, rows, heads, dim, positions, rope, false);
     }
     void residual(float* x, const float* branch, std::size_t count) {
         gpu::residual(x, branch, static_cast<std::uint32_t>(count));

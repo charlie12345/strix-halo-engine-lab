@@ -33,7 +33,7 @@ enum class HipGroupedFp16 { off, preweighted, postweighted };
     }
 }
 
-struct GroupedDecodeCapability {
+struct ExpertBatchDecodeCapability {
     MatrixClass activation = MatrixClass::none;
     unsigned min_rows = 0;
     unsigned max_rows = 0;
@@ -78,7 +78,7 @@ struct GroupedDecodeCapability {
 // A resident program binds one decode/verify arithmetic for every loaded
 // expert image and every physical width it can submit.
 template <class Format>
-[[nodiscard]] inline GroupedDecodeCapability bind_resident_grouped_decode(GroupedDecodeCapability requested,
+[[nodiscard]] inline ExpertBatchDecodeCapability bind_resident_expert_batch_decode(ExpertBatchDecodeCapability requested,
     unsigned max_rows, unsigned images, Format format, std::string_view setting, std::ostream& out) {
     if (!requested.includes_verify) return requested;
     const char* reason = nullptr;
@@ -99,7 +99,7 @@ template <class Format>
 
 // Implementation availability. Per-profile defaults additionally require a
 // model, device and workload receipt for this identity.
-[[nodiscard]] constexpr GroupedDecodeCapability grouped_decode_capability(DeviceCaps caps,
+[[nodiscard]] constexpr ExpertBatchDecodeCapability expert_batch_decode_capability(DeviceCaps caps,
                                                                            bool fixed_cuda = false) noexcept {
     if (!caps.supports(MatrixClass::bf16)) return {};
     if (caps.device == Device::sm_120)
@@ -114,7 +114,7 @@ template <class Format>
 }
 
 // gfx1151 can also request register scheduling for the grouped BF16 target.
-[[nodiscard]] constexpr GroupedDecodeCapability hip_register_decode_capability(std::string_view target) noexcept {
+[[nodiscard]] constexpr ExpertBatchDecodeCapability hip_register_decode_capability(std::string_view target) noexcept {
     const auto arch = target.substr(0, target.find(':'));
     if (arch != "gfx1151") return {};
     return {.activation = MatrixClass::bf16, .min_rows = 1U, .max_rows = exec::kCohortTableMaxRows,

@@ -50,7 +50,7 @@ inline constexpr bool kServeHip = false;
 inline MiniServeCohort make_mini_device_cohort(
     const MiniServeOptions& opt, const device::Bound& device_binding, std::string_view backend,
     unsigned cold_layers = 0U,
-    lowprec::GroupedDecodeCapability wide_grouped_moe = {}) {
+    lowprec::ExpertBatchDecodeCapability wide_grouped_moe = {}) {
     // Lazy resident KV: bind the backend fact (HIP gfx1151 integrated -> default ON; CUDA -> eager) before any
     // budget read, one receipt line with the value and its origin. An explicit STRIX_SERVE_KV_LAZY=0/1 wins.
     const auto kv_lazy = mini_gpu::bind_served_kv_lazy(std::cerr);
@@ -60,11 +60,11 @@ inline MiniServeCohort make_mini_device_cohort(
               << " enabled=" << (serve::wide_mixed_graphs_enabled() ? 1 : 0) << '\n';
     const auto arithmetic = serve::ResidentArithmeticPolicy::bound(opt.tier, kServeHip, opt.cuda_fixed_grouped_bound);
     if (!kServeHip)
-        wide_grouped_moe = arithmetic.bind_grouped_decode(wide_grouped_moe, kMiniWideGroupedMoe, std::cerr);
+        wide_grouped_moe = arithmetic.bind_expert_batch_decode(wide_grouped_moe, kMiniWideGroupedMoe, std::cerr);
     const auto& budget = device_binding.budget;
     // Packed rows preserve the same arithmetic when a logical round is divided into different passes.
     const bool packed_decode =
-        mini_served_packed_decode(kServeHip, opt.served_cli_route, opt.packed_decode_flag, opt.grouped_decode_flag);
+        mini_served_packed_decode(kServeHip, opt.served_cli_route, opt.packed_decode_flag, opt.expert_batch_decode_flag);
     // The TURBO column's block-scaled image declines without resident expert banks; an explicit request refuses.
     const bool block_scaled_moe_decode = opt.block_scaled_moe_decode && !(opt.block_scaled_moe_column && cold_layers != 0U);
     if (opt.block_scaled_moe_decode && !block_scaled_moe_decode)
@@ -310,7 +310,7 @@ inline MiniServeCohort make_mini_device_cohort(
             decoder->set_wide_served_rows(wide_rows);
             decoder->bind_live_cohort_tiles(live_tiles);
             const auto& expert_weights = decoder->step_program_weights();
-            bound_grouped_moe = lowprec::bind_resident_grouped_decode(wide_grouped_moe,
+            bound_grouped_moe = lowprec::bind_resident_expert_batch_decode(wide_grouped_moe,
                 std::max({row_plan.decode_pass, decoder->max_slot_window(), decoder->max_mixed_rows()}),
                 kPhysicalLayers * (expert_weights.has_alternate_experts() ? 2U : 1U),
                 [&](unsigned image) { return expert_weights.expert_format(image % kPhysicalLayers,
@@ -322,13 +322,13 @@ inline MiniServeCohort make_mini_device_cohort(
                 if (bound_grouped_moe.min_rows != 0U) {
                     const auto slot = wide ? decoder->slot_footprint(wants_windows && packed_decode)
                         : serve::ResidentSlotFootprint{decoder->slot_bytes(), mode.paged ? 0U : decoder->slot_bytes()};
-                    decoder->set_wide_grouped_decode(bound_grouped_moe,
+                    decoder->set_wide_expert_batch_decode(bound_grouped_moe,
                         serve::hip_pretile_kv_reserve(slot.bytes, slot.first_resident, slot_cap, opt.kv_bytes));
                     std::cerr << serve::require_hip_moe_arm(decoder->hip_moe_receipt(),
                         envcfg::text(serve::kHipWideGroupedSwitch.data()),
                         serve::explicit_switch(envcfg::text(serve::kHipPretileSwitch.data()))) << '\n';
                 } else {
-                    decoder->set_wide_grouped_decode(bound_grouped_moe);
+                    decoder->set_wide_expert_batch_decode(bound_grouped_moe);
                 }
             }
             if (!mini_decode_only_pack_route_ok(calibrated, decode_only_pack, decoder->prefill_emits_first())) {
@@ -414,7 +414,7 @@ inline MiniServeCohort make_mini_device_cohort(
                 });
             if (lazy_budget) {
                 // Lazy: the image is admitted after windows and taps, against the host-clamped budget.
-                decoder->set_wide_grouped_decode(bound_grouped_moe,
+                decoder->set_wide_expert_batch_decode(bound_grouped_moe,
                     serve::hip_pretile_kv_reserve(footprint(), slot_cap, opt.kv_bytes));
                 if (bound_grouped_moe.min_rows != 0U)
                     std::cerr << serve::require_hip_moe_arm(decoder->hip_moe_receipt(),

@@ -6,7 +6,7 @@
 #include "strix/model_contract.hpp"
 #include "strix/graph_attention_state.hpp"
 #include "strix/qsa_input_prefetch.hpp"
-#include "strix/qsa_selection_plan.hpp"
+#include "strix/sparse_key_selection_plan.hpp"
 #include "strix/session_state_layout.hpp"
 #include "strix/session_state_memory.hpp"
 #include "strix/weight/tensor_launch_plan.hpp"

@@ -1,7 +1,7 @@
 #pragma once
 #include "hip_decode_options.hpp"
 #include "qwen_tiled_prompt_plan.hpp"
-#include "strix/ple_lookup.hpp"
+#include "strix/ple_embedding_lookup.hpp"
 #include "strix/q51_known_rows.hpp"
 #include "strix/session_state_layout.hpp"
 
@@ -28,8 +28,8 @@ inline PrefillExternalMemory qwen_prefill_external_memory(const Options& o, cons
     if(!o.known_prefix_prefill_rows || !o.known_prefix_window || !o.known_prefix_full_rows) return r;
     const auto key=mul(model.gdn_key_heads,model.gdn_key_head_dim);
     const auto value=mul(model.gdn_value_heads,model.gdn_value_head_dim);
-    // gdn_window_saved: aligned BF16 convolution, FP32 k/v/beta/gate;
-    // two banks of eight rows and one mapped GdnWindowControl per owner.
+    // gdn_row_span_saved: aligned BF16 convolution, FP32 k/v/beta/gate;
+    // two banks of eight rows and one mapped GdnRowSpanControl per owner.
     const auto saved=align(add(align(mul(add(mul(2U,key),value),2U)),
         mul(add(add(key,value),mul(2U,model.gdn_value_heads)),4U)));
     const auto owner=[&](std::uint64_t rows) {
@@ -41,12 +41,12 @@ inline PrefillExternalMemory qwen_prefill_external_memory(const Options& o, cons
                 static_cast<std::uint32_t>(model.num_experts),static_cast<std::uint32_t>(model.num_experts_per_token));
             r.csr_fixed=add(r.csr_fixed,csr.fixed); r.csr_variants=add(r.csr_variants,csr.variants);
         }
-        r.staging=add(r.staging,mul(mul(rows,PleHashContract::maximum_heads),1024U));
+        r.staging=add(r.staging,mul(mul(rows,PleHistoryHashContract::maximum_heads),1024U));
         r.projections=add(r.projections,mul(mul(mul(rows,model.hidden_size),model.hc_count+1U),4U));
         r.gates=add(r.gates,mul(mul(rows,model.hc_count),4U));
         r.snapshots=add(r.snapshots,mul(mul(mul(model.hidden_size,model.hc_count),
             model.ple_conv_kernel_size-1U),mul(model.ngram_size,model.bytes_bf16)));
-        r.hashes=add(r.hashes,mul(rows,sizeof(PleHashResult)));
+        r.hashes=add(r.hashes,mul(rows,sizeof(PleHistoryHashResult)));
         r.gdn=add(r.gdn,add(mul(mul(saved,16U),model.gdn_layers),8U));
     };
     owner(o.known_prefix_prefill_rows);

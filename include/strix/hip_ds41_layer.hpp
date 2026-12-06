@@ -239,11 +239,11 @@ void enqueue_swiglu_a8(const float* gate, const float* up, std::uint32_t rows, s
 // the grouped attention output; x_stride = width for a dense site) and out[t * groups * per_group +
 // g * per_group + o]. Routes come from prefill_site_routes(rows, groups, batch_rows), uploaded by the
 // caller. width <= 5120 (the batch kernel's bound), per_group a multiple of 128.
-[[nodiscard]] PrefillRoutes prefill_site_routes(std::uint32_t rows, std::uint32_t groups, std::uint32_t batch_rows = 32);
+[[nodiscard]] PrefillExpertAssignments prefill_site_routes(std::uint32_t rows, std::uint32_t groups, std::uint32_t batch_rows = 32);
 struct Q8A8PrefillView {
     const std::uint8_t* weight = nullptr;
     std::uint32_t width = 0, groups = 1, per_group = 0;
-    PrefillRoutesView routes;
+    PrefillExpertAssignmentsView routes;
     const std::int8_t* codes = nullptr;
     const float* deltas = nullptr;
     float* out = nullptr;

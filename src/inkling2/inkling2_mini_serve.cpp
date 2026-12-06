@@ -80,8 +80,8 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
             decode_by_slots = true;
             continue;
         }
-        if (name == "--packed-decode" || name == "--grouped-decode") {
-            (name == "--packed-decode" ? out.packed_decode_flag : out.grouped_decode_flag) = true;
+        if (name == "--packed-decode" || name == "--expert-batch-decode") {
+            (name == "--packed-decode" ? out.packed_decode_flag : out.expert_batch_decode_flag) = true;
             continue;
         }
         if (name == "--screened-head" || name == profile::kIdentityVariantOption) {
@@ -157,10 +157,10 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     const bool named_packed = std::ranges::any_of(out.weight_options.tier.variants, [](const auto& variant) {
         return variant.id == kMiniPackedVariant;
     });
-    if (decode_by_slots && !out.packed_decode_flag && !out.grouped_decode_flag && !named_packed) {
+    if (decode_by_slots && !out.packed_decode_flag && !out.expert_batch_decode_flag && !named_packed) {
         out.packed_decode_flag =
             out.decode_step.packed_decode(mini_packed_decode_for_slots(resolved.backend == "hip", configured_lanes));
-        out.grouped_decode_flag = !out.packed_decode_flag;
+        out.expert_batch_decode_flag = !out.packed_decode_flag;
     }
     if (resolved.backend == "hip" && out.packed_decode_flag && !named_packed) {
         profile::request_variant(kMiniProfile, out.weight_options.tier, kMiniPackedVariant, profile::VariantOrigin::serve);
@@ -205,7 +205,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
         mini_speculation_policy(explicit_speculation.value_or(mini_speculation(resolution)),
                                 explicit_speculation.has_value()).admitted;
     out.cuda_fixed_grouped_bound = mini_bind_cuda_fixed_grouped(resolution, resolved.backend == "cuda",
-        out.grouped_decode_flag, {.speculation = regime_speculation, .lanes = configured_lanes}, std::cerr);
+        out.expert_batch_decode_flag, {.speculation = regime_speculation, .lanes = configured_lanes}, std::cerr);
     out.wide_grouped_moe = mini_wide_grouped_moe(resolution);
     out.cuda_fixed_grouped_moe = mini_cuda_fixed_grouped_moe(resolution);
     if (out.cuda_fixed_grouped_moe && resolved.backend != "cuda")
@@ -217,7 +217,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     out.block_scaled_moe_decode = mini_block_scaled_moe_decode(resolution, resolved.backend);
     out.block_scaled_moe_column = out.block_scaled_moe_decode && mini_block_scaled_moe_from_column(resolution);
     out.expert_gemm_turbo = out.block_scaled_moe_decode && mini_expert_gemm_turbo(resolution);
-    if (out.wide_grouped_moe && (out.grouped_decode_flag || out.route_prune ||
+    if (out.wide_grouped_moe && (out.expert_batch_decode_flag || out.route_prune ||
                                 out.integer_projection.decode_moe != MiniIntegerMode::off))
         throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE requires packed decode without route or MoE overrides");
     if (out.hip_register_moe) out.packed_decode_flag = true;
@@ -291,7 +291,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     out.served_route_requested = resolution.selected(kMiniServedPrefillVariant) || mini_served_route_request(resolution);
     out.served_cli_route = mini_served_prefill_emits_first(hip, out.served_route_requested);
     require_mini_route_prune_decode(out.route_prune,
-        mini_served_packed_decode(hip, out.served_cli_route, out.packed_decode_flag, out.grouped_decode_flag));
+        mini_served_packed_decode(hip, out.served_cli_route, out.packed_decode_flag, out.expert_batch_decode_flag));
     // The prompt chunk: --prefill-rows, else the route's from the command line's schedule resolver (the held-back
     // route: the command line's chunk where the backend's prefill is chunk-invariant (CUDA), else 128 rows; the lever:
     // the command line's chunk and tail rule), clamped to the context. Lanes: mini_serve_lane_rows.
@@ -308,7 +308,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
         if (explicit_rows) out.lane_rows = out.prefill_rows;
         out.prefill_tail = mini_prefill_tail_capacity(out.prefill_rows, schedule.tail_divisor, out.context);
     }
-    if (hip && out.served_cli_route && !out.grouped_decode_flag && out.slots == 0U && !explicit_rows) {
+    if (hip && out.served_cli_route && !out.expert_batch_decode_flag && out.slots == 0U && !explicit_rows) {
         // Size the offer for one exact decode pass. The resident memory check
         // sets the actual slots. Eight slots cover the expected busy cohort.
         out.lane_rows = core::gemv_rows::max_rows;
@@ -573,9 +573,9 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
                 opt.decode_step.report(out, {tensors, form, attention.identity(), opt.experts_nvfp4 && experts
                         ? std::string_view(experts->value) : "checkpoint", controller, opt.kv_paged, tail,
                     opt.packed_decode_flag, opt.block_scaled_moe_decode,
-                    opt.wide_grouped_moe ? lowprec::grouped_decode_capability(lowprec::capabilities(lowprec::Device::sm_120),
+                    opt.wide_grouped_moe ? lowprec::expert_batch_decode_capability(lowprec::capabilities(lowprec::Device::sm_120),
                         opt.cuda_fixed_grouped_moe)
-                        : lowprec::GroupedDecodeCapability{}, graphs, advance, opt.speculation,
+                        : lowprec::ExpertBatchDecodeCapability{}, graphs, advance, opt.speculation,
                     mini_fused_expert_gemm_identity(opt.tier)}, "config");
             }
             out << opt.kv.receipt() << '\n';
@@ -597,7 +597,7 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
             const auto of_backend = [backend](const weight::WeightLoadDecision& row) { return row.scope.backend == backend; };
             const auto capacity = backend == weight::Backend::cuda
                 ? mini_cuda_cohort_capacity(opt, mini_served_packed_decode(
-                    false, opt.served_cli_route, opt.packed_decode_flag, opt.grouped_decode_flag))
+                    false, opt.served_cli_route, opt.packed_decode_flag, opt.expert_batch_decode_flag))
                 : mini_hip_cohort_capacity(opt);
             if (backend == weight::Backend::cuda)
                 out << " physical_rows_offer " << capacity.rows << " cuda_slot_cap " << capacity.slots

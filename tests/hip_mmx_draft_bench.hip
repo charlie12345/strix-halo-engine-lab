@@ -144,7 +144,7 @@ public:
             st.struct_size = sizeof(st);
             st.abi_version = STRIX_TRELLIS_ABI_VERSION;
             strix_weights w = nullptr;
-            lok(strix_weights_prepare_parts(ctx_, &pd, &st, &w), "prepare " + p);
+            lok(strix_stage_resident_weights_parts(ctx_, &pd, &st, &w), "prepare " + p);
             hok(hipDeviceSynchronize(), "prepare");
             w_.push_back(w);
             rows_.push_back(svh.shape[0]);

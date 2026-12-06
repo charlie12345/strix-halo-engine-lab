@@ -1,8 +1,8 @@
 #pragma once
 // Stage layout, policy and coordinate maps of the sm_120 grouped MXFP8 expert tile (moeport phase 2 part F, the MXFP8 coda body;
 // docs: wave4/merge/moeport-SPEC.md). Host and device: the kernel (grouped_mxfp8.cuh) and the host fixture use the same maps.
-// Tile table, plan form and quantiser rule adapted from vLLM (Apache-2.0), Inkling2 sm_120 overlay moe_sm120.py (_mxfp8_gemm,
-// bmm) and mxfp8.py (_mxfp8_block); the body is ours: mma.sync m16n8k32 kind::mxf8f6f4.block_scale e4m3 x e4m3, ue8m0 per 32.
+// Tile table, plan form and quantiser rule (attribution in src/core/NOTICE.md):
+// The projection uses mma.sync m16n8k32 kind::mxf8f6f4.block_scale e4m3 x e4m3, ue8m0 per 32.
 //
 // Operands. Expert e: weight codes N x K E4M3 row-major (byte o K + k), scales N x K / 32 UE8M0 (byte o K / 32 + k / 32), one
 // FP32 expert scale. Activation image: row i codes at i K, scales at i K / 32 (the quantiser below writes this form).

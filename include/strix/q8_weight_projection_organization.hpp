@@ -7,7 +7,7 @@
 #include <stdexcept>
 #include <string_view>
 
-namespace strix::q8_projection_organization {
+namespace strix::q8_weight_projection_organization {
 
 inline q8_decode::Layout resolve_decode_layout(std::string_view value) {
     if (value.empty() || value == "native") return q8_decode::Layout::native;
@@ -87,4 +87,4 @@ inline void validate_fp32_bf16_views(std::uint32_t width, std::uint32_t outputs,
         throw std::invalid_argument("Q8 FP32 output projection aliases a read-only view");
 }
 
-} // namespace strix::q8_projection_organization
+} // namespace strix::q8_weight_projection_organization

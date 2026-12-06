@@ -314,7 +314,7 @@ cudaError_t enqueue(const PreparedFlashHostBf16& a, cudaStream_t stream) { retur
 cudaError_t enqueue(const grouped_rows::GatherArgs& a, cudaStream_t stream) { return grouped_rows::gather(a, stream); }
 cudaError_t enqueue(const grouped_rows::CombineArgs& a, cudaStream_t stream) { return grouped_rows::combine(a, stream); }
 
-cudaError_t enqueue(const GroupedProjection& a, cudaStream_t stream) {
+cudaError_t enqueue(const BatchedExpertProjection& a, cudaStream_t stream) {
     if (a.format == MatrixFormat::nvfp4) return grouped_mma::launch<MatrixFormat::nvfp4>(a.args, stream);
     if (a.format == MatrixFormat::mxfp8) return grouped_mma::launch<MatrixFormat::mxfp8>(a.args, stream);
     return cudaErrorInvalidValue;
@@ -582,9 +582,9 @@ constexpr KernelEntry catalogue[] = {
         "cuda-sm120-prepared-flash-pad2-d128-host-r1-v1", prepared_flash_host),
     entry<grouped_rows::GatherArgs>(graph::Op::gather, "microscaled.grouped.gather", {},
         "cuda-sm120-grouped-gather-r1-v1", grouped_gather),
-    packed_entry<GroupedProjection, MatrixFormat::nvfp4>(graph::Op::linear, "microscaled.grouped.projection",
+    packed_entry<BatchedExpertProjection, MatrixFormat::nvfp4>(graph::Op::linear, "microscaled.grouped.projection",
         "cuda-sm120-grouped-nvfp4-projection-r1-v1", grouped_project),
-    packed_entry<GroupedProjection, MatrixFormat::mxfp8>(graph::Op::linear, "microscaled.grouped.projection",
+    packed_entry<BatchedExpertProjection, MatrixFormat::mxfp8>(graph::Op::linear, "microscaled.grouped.projection",
         "cuda-sm120-grouped-mxfp8-projection-r1-v1", grouped_project),
     entry<GroupedActivation>(graph::Op::elementwise, "microscaled.grouped.swiglu_bf16", {},
         "cuda-sm120-grouped-swiglu-r1-v1", grouped_activate),
@@ -1237,7 +1237,7 @@ KernelBinding bind(const grouped_rows::GatherArgs& a) {
     return bind_leaf(group_gather, grouped_rows::row_launch(a.width, a.assignments), a);
 }
 
-KernelBinding bind(const GroupedProjection& a) {
+KernelBinding bind(const BatchedExpertProjection& a) {
     if (!grouped_mma::fits(a.args) || a.args.max_tile_rows != 1U ||
         (a.format != MatrixFormat::nvfp4 && a.format != MatrixFormat::mxfp8))
         throw std::invalid_argument("invalid CUDA R1 grouped projection");

@@ -68,7 +68,7 @@ extern const std::array<std::uint64_t, 256> iq2_xxs_grid;
     return static_cast<std::uint8_t>(index | ((parity & 1U) << 7U));
 }
 // E2M1 values times two (the MXFP4 integer form): codes 0-7 positive, 8-15 negative.
-inline constexpr std::array<std::int8_t, 16> e2m1_doubled{0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+inline constexpr std::array<std::int8_t, 16> fp4_e2m1_times_two{0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
 
 // Scalar formats. E8M0: 2^(e - 127), with e = 0 giving 2^-127 and e = 255 giving NaN.
 [[nodiscard]] float e8m0_to_float(std::uint8_t code) noexcept;

@@ -7,7 +7,7 @@
 // rows.beta / rows.gate one value per (row, value head) after the production gates kernel (beta = sigmoid, gate =
 // log-decay); value head h reads key head h % key_heads; the FP32 state stays in its GdnRecurrentStorage layout.
 // The includer provides GdnRecurrentStorage, GdnPrefillRows, gwin (ops/recur/gated_delta_window.hpp), SmallWeightKind, load_small,
-// float_to_bf16, bf16_to_float, round_bf16, kGdnWindowKernel and <hip/hip_runtime.h>,
+// float_to_bf16, bf16_to_float, round_bf16, kGdnRowSpanKernel and <hip/hip_runtime.h>,
 // <cstdint>, <mutex>, <stdexcept>, <vector>.
 //
 // Contract (per value head h, key head kh = h % key_heads, chunks of 32 rows from the call start, m valid rows;
@@ -187,17 +187,17 @@ __global__ __launch_bounds__(256) void prep_kernel(GdnPrefillRows rows, std::uin
         const unsigned h = kh + (block - 2U) * key_heads;
         const std::uint64_t base = (block == 0U ? static_cast<std::uint64_t>(kh)
             : block == 1U ? static_cast<std::uint64_t>(key_heads) + kh : 2U * static_cast<std::uint64_t>(key_heads) + h) * kD;
-        float w4[4][kGdnWindowKernel], x[3][4];
+        float w4[4][kGdnRowSpanKernel], x[3][4];
 #pragma unroll
         for (unsigned p = 0; p < 4U; ++p) {
 #pragma unroll
-            for (unsigned j = 0; j < kGdnWindowKernel; ++j)
-                w4[p][j] = load_small(conv.weights, conv.kind, (base + p * 32U + lane) * kGdnWindowKernel + j);
+            for (unsigned j = 0; j < kGdnRowSpanKernel; ++j)
+                w4[p][j] = load_small(conv.weights, conv.kind, (base + p * 32U + lane) * kGdnRowSpanKernel + j);
 #pragma unroll
             for (unsigned i = 0; i < 3U; ++i) {
                 const auto u = static_cast<std::int64_t>(first + r0) - 3 + i;
                 const std::uint64_t ch = base + p * 32U + lane;
-                x[i][p] = r0 >= m ? 0.0F : u < 0 ? bf16_to_float(conv.history[ch * kGdnWindowKernel + 1U + static_cast<unsigned>(u + 3)])
+                x[i][p] = r0 >= m ? 0.0F : u < 0 ? bf16_to_float(conv.history[ch * kGdnRowSpanKernel + 1U + static_cast<unsigned>(u + 3)])
                     : in_qkv<B16>(rows, conv, static_cast<std::uint64_t>(u), ch);
             }
         }
@@ -530,17 +530,17 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6))) void s
 template <bool B16>
 __global__ __launch_bounds__(128) void conv_history_kernel(GdnPrefillRows rows, std::uint32_t count, Conv conv, std::uint16_t* conv_state) {
     const unsigned ch = threadIdx.x, base = blockIdx.x * kD;
-    std::uint16_t* history = conv_state + static_cast<std::uint64_t>(base + ch) * kGdnWindowKernel;
+    std::uint16_t* history = conv_state + static_cast<std::uint64_t>(base + ch) * kGdnRowSpanKernel;
     const std::uint16_t old[3] = {history[1], history[2], history[3]};
-    std::uint16_t next[kGdnWindowKernel];
+    std::uint16_t next[kGdnRowSpanKernel];
 #pragma unroll
-    for (unsigned i = 0; i < kGdnWindowKernel; ++i) {
-        const auto row = static_cast<std::int64_t>(count) - static_cast<std::int64_t>(kGdnWindowKernel) + i;
+    for (unsigned i = 0; i < kGdnRowSpanKernel; ++i) {
+        const auto row = static_cast<std::int64_t>(count) - static_cast<std::int64_t>(kGdnRowSpanKernel) + i;
         next[i] = row >= 0 ? float_to_bf16(in_qkv<B16>(rows, conv, static_cast<std::uint64_t>(row), base + ch))
                            : old[static_cast<unsigned>(row + 3)];
     }
 #pragma unroll
-    for (unsigned i = 0; i < kGdnWindowKernel; ++i) history[i] = next[i];
+    for (unsigned i = 0; i < kGdnRowSpanKernel; ++i) history[i] = next[i];
 }
 } // namespace gdn_fp16_chunk
 

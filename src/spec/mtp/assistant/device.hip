@@ -519,7 +519,7 @@ struct DeviceDrafter::Impl {
                 const bool full = c.full[l];
                 const auto dim = c.head_dim(l);
                 gpu::linear(L.q, a.as<float>(), 1, q.as<float>(), true, qu, fail()); count();
-                gpu::head_norm_rope(q.as<float>(), L.q_norm, 1, c.heads, dim, pos.as<std::uint64_t>(), full ? m->global : m->sliding,
+                gpu::normalize_and_rotate_heads(q.as<float>(), L.q_norm, 1, c.heads, dim, pos.as<std::uint64_t>(), full ? m->global : m->sliding,
                                     full, qu, fail()); count();
                 if (legacy) {
                     hipLaunchKernelGGL(attention_partial_legacy, dim3(attention_splits, c.heads), dim3(256), 0, stream, q.as<float>(), dim,

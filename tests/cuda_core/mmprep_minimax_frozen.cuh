@@ -46,8 +46,8 @@ __device__ __forceinline__ float butterfly(float v) {
     return v;
 }
 
-// head_norm_rope on one 128 head held by a warp (lane l: dims 4l..4l+3). Returns the lane's 4 values.
-__device__ void head_norm_rope_warp(float (&x)[4], const float* w, const RopeRow& rope, unsigned lane) {
+// normalize_and_rotate_heads on one 128 head held by a warp (lane l: dims 4l..4l+3). Returns the lane's 4 values.
+__device__ void normalize_and_rotate_heads_warp(float (&x)[4], const float* w, const RopeRow& rope, unsigned lane) {
     float acc = 0.0F;
 #pragma unroll
     for (int i = 0; i < 4; ++i) acc = __fmaf_rn(x[i], x[i], acc);
@@ -86,7 +86,7 @@ __global__ void msa_prep_kernel(const SeqView* seqs, const std::uint32_t* row_se
         float* p = q + (row * 64 + head) * 128 + 4 * lane;
 #pragma unroll
         for (int i = 0; i < 4; ++i) x[i] = p[i];
-        head_norm_rope_warp(x, L.q_w, rr, lane);
+        normalize_and_rotate_heads_warp(x, L.q_w, rr, lane);
 #pragma unroll
         for (int i = 0; i < 4; ++i) p[i] = x[i];
     } else if (head < 68) {
@@ -94,7 +94,7 @@ __global__ void msa_prep_kernel(const SeqView* seqs, const std::uint32_t* row_se
         const float* p = k + (row * 4 + g) * 128 + 4 * lane;
 #pragma unroll
         for (int i = 0; i < 4; ++i) x[i] = p[i];
-        head_norm_rope_warp(x, L.k_w, rr, lane);
+        normalize_and_rotate_heads_warp(x, L.k_w, rr, lane);
         std::uint16_t* c = sq.k + ((static_cast<std::size_t>(L.layer) * sq.cap + pos) * 4 + g) * 128 + 4 * lane;
 #pragma unroll
         for (int i = 0; i < 4; ++i) c[i] = float_to_bf16(x[i]);
@@ -106,14 +106,14 @@ __global__ void msa_prep_kernel(const SeqView* seqs, const std::uint32_t* row_se
         float* p = iq + (row * 4 + (head - 68)) * 128 + 4 * lane;
 #pragma unroll
         for (int i = 0; i < 4; ++i) x[i] = p[i];
-        head_norm_rope_warp(x, L.iq_w, rr, lane);
+        normalize_and_rotate_heads_warp(x, L.iq_w, rr, lane);
 #pragma unroll
         for (int i = 0; i < 4; ++i) p[i] = x[i];
     } else {
         const float* p = ik + row * 128 + 4 * lane;
 #pragma unroll
         for (int i = 0; i < 4; ++i) x[i] = p[i];
-        head_norm_rope_warp(x, L.ik_w, rr, lane);
+        normalize_and_rotate_heads_warp(x, L.ik_w, rr, lane);
         std::uint16_t* c = sq.ik + L.layer * L.index_layer_stride + pos * kHeadDim + 4 * lane;
 #pragma unroll
         for (int i = 0; i < 4; ++i) c[i] = float_to_bf16(x[i]);

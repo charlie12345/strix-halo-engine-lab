@@ -56,7 +56,7 @@ stage = [
     { id = "z", after = "qkv", op = "linear", site = "attn", entry = "dense_iu4", in = ["xn"], out = "z", weight = "attn_gate.weight", operand = { rows = "gdn_head_dim*gdn_value_heads", cols = "hidden" }, when = "gdn" },
     { id = "beta", after = "z", op = "linear", site = "attn", entry = "linear", in = ["xn"], out = "beta", weight = "ssm_beta.weight", operand = { rows = "gdn_value_heads", cols = "hidden" }, when = "gdn" },
     { id = "alpha", after = "beta", op = "linear", site = "attn", entry = "linear", in = ["xn"], out = "alpha", weight = "ssm_alpha.weight", operand = { rows = "gdn_value_heads", cols = "hidden" }, when = "gdn" },
-    { id = "gdn", after = "alpha", op = "mix", entry = "gdn_step", site = "attn", in = ["qkv", "z", "beta", "alpha"], out = "core", rows = "cross_row", when = "gdn", state = "gdn_recur" },
+    { id = "gdn", after = "alpha", op = "mix", entry = "gdn_step", site = "attn", in = ["qkv", "z", "beta", "alpha"], out = "core", rows = "cross_row", when = "gdn", state = "gdn_state_update" },
     { id = "gdn_out", after = "gdn", op = "linear", site = "attn", entry = "dense_iu4", in = ["core"], out = "proj", weight = "ssm_out.weight", operand = { rows = "hidden", cols = "gdn_head_dim*gdn_value_heads" }, when = "gdn" },
     { id = "q", entry = "dense_iu4", when = "full", out = [{id = "q", cols = "0:head_dim", split = "by_heads"}, {id = "q_gate", cols = "head_dim:2*head_dim"}], attrs = { output_order = "per_head_q_gate" } },
     { id = "k", entry = "dense_iu4", when = "full" },
@@ -76,7 +76,7 @@ scope = "visit"
 width = "hidden"
 
 [[state]]
-id = "gdn_recur"
+id = "gdn_state_update"
 kind = "recurrent"
 per = "visit"
 dtype = "f32"

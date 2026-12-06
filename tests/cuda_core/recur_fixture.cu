@@ -151,7 +151,7 @@ Result incumbent(rec::Dims dims, const rec::Weights& weights, rec::Rows rows, st
         const auto v_offset = std::size_t{r} * d.v_width();
         const cc::GdnCommitLayer layer{w, {taps.p, matrix.p},
             {rows.raw + qkv_offset, rows.prepared + qkv_offset, rows.a + gates_offset, rows.b + gates_offset}};
-        ck(cc::gdn_window(d, layer.layer, layer.state, layer.win, rows.z + v_offset, rows.out + v_offset,
+        ck(cc::gdn_row_span(d, layer.layer, layer.state, layer.win, rows.z + v_offset, rows.out + v_offset,
                           n, weights.rms_eps, side, nullptr));
         ck(cc::gdn_commit(d, &layer, 1, n, n, side, nullptr));
         r += n;
@@ -341,7 +341,7 @@ void production_linear_tree() {
     const auto launch = [&](const std::uint32_t* mask) {
         for (std::size_t i = 0; i < layers.size(); ++i) {
             const auto& l = bound[i];
-            ck(cc::gdn_window(d, l.layer, l.state, l.win, layers[i]->z.p, layers[i]->out.p, 5, eps, side, nullptr, mask));
+            ck(cc::gdn_row_span(d, l.layer, l.state, l.win, layers[i]->z.p, layers[i]->out.p, 5, eps, side, nullptr, mask));
             compare_abi_state(l.state, initial[i], 1);
         }
         require(word(side) == 1, "window published state");
@@ -408,7 +408,7 @@ void production_slots() {
     ck(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     const auto l = layer.bind(taps.p, matrix.p);
     ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-    ck(cc::gdn_window_slots(d, l.layer, l.state, l.win, layer.z.p, layer.out.p, 3, table, eps, stream));
+    ck(cc::gdn_row_span_slots(d, l.layer, l.state, l.win, layer.z.p, layer.out.p, 3, table, eps, stream));
     ck(cc::gdn_commit_slots(d, &l, 1, 3, table, reinterpret_cast<const std::uint32_t*>(accept.p), true, stream));
     ck(cudaStreamEndCapture(stream, &graph));
     ck(cudaGraphInstantiate(&executable, graph, 0));

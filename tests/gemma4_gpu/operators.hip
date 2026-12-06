@@ -388,7 +388,7 @@ void norm_rope_tests() {
                 Buffer failure(sizeof(unsigned));
                 failure.zero();
                 dx.upload(x.data(), dx.size());
-                head_norm_rope(dx.as<float>(), weighted ? weight : LinearView{}, 8, 8, dim, dp.as<std::uint64_t>(),
+                normalize_and_rotate_heads(dx.as<float>(), weighted ? weight : LinearView{}, 8, 8, dim, dp.as<std::uint64_t>(),
                                g ? global.as<float>() : sliding.as<float>(), g, nullptr, failure.as<unsigned>());
                 synchronize();
                 bytes(read(dx, x.size()), expected);
@@ -398,7 +398,7 @@ void norm_rope_tests() {
                 auto poisoned = x;
                 poisoned.back() = bit_cast<float>(0x7fc01234U);
                 dx.upload(poisoned.data(), dx.size());
-                head_norm_rope(dx.as<float>(), weighted ? weight : LinearView{}, 8, 8, dim, dp.as<std::uint64_t>(),
+                normalize_and_rotate_heads(dx.as<float>(), weighted ? weight : LinearView{}, 8, 8, dim, dp.as<std::uint64_t>(),
                                g ? global.as<float>() : sliding.as<float>(), g, nullptr, failure.as<unsigned>());
                 synchronize();
                 failure.download(&flag, sizeof(flag));

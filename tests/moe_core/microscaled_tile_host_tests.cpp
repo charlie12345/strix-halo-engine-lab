@@ -30,14 +30,14 @@ namespace packed = strix::weight::microscaled;
 using Small = tile::TileShape<native::kDecodeMBlocks, tile::kDecodeOutputs>;
 using Wide = tile::TileShape<native::kTileMBlocks, tile::kTileOutputs>;
 
-bool resident_grouped_decode_admission() {
+bool resident_expert_batch_decode_admission() {
     namespace lp = strix::lowprec;
     using enum packed::MatrixFormat;
-    const auto normal = lp::grouped_decode_capability(lp::capabilities(lp::Device::rdna35));
+    const auto normal = lp::expert_batch_decode_capability(lp::capabilities(lp::Device::rdna35));
     const auto registers = lp::hip_register_decode_capability("gfx1151:xnack-");
     std::array format{nvfp4, mxfp8, nvfp4, mxfp8};
     const auto bind = [&](auto requested, unsigned max_rows, std::ostream& receipt) {
-        return lp::bind_resident_grouped_decode(requested, max_rows, static_cast<unsigned>(format.size()),
+        return lp::bind_resident_expert_batch_decode(requested, max_rows, static_cast<unsigned>(format.size()),
             [&](unsigned image) { return format[image]; }, "STRIX_INK_WIDE_GROUPED_MOE", receipt);
     };
     for (const auto caps : {normal, registers}) {
@@ -1144,7 +1144,7 @@ int main() {
         }
     }
     if (!whole_visit_admission() || !small_scale_admission() || !wide_wmma_admission() ||
-        !resident_grouped_decode_admission()) {
+        !resident_expert_batch_decode_admission()) {
         std::cerr << "small-form visit or scale admission failed\n";
         return 1;
     }

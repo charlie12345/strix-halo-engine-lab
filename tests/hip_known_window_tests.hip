@@ -23,7 +23,7 @@
 #include "strix/q6p_registry.hpp"
 #include "strix/projection_role_policy.hpp"
 #include "strix/model_data/qwen4_35b_a3b.hpp"
-#include "strix/q8_projection_organization.hpp"
+#include "strix/q8_weight_projection_organization.hpp"
 #include "strix/hip_qwen_router_bf16.hpp"
 #include "strix/qwen_router_bf16.hpp"
 #include "strix/session_state_layout.hpp"
@@ -2975,7 +2975,7 @@ void q8_decode_layout_case(bool gdn, bool input_side, unsigned rows, projection_
         run(Layout::native, true);
         run(Layout::planes4, true);
     } else {
-        run(q8_projection_organization::resolve_decode_layout(arm), false);
+        run(q8_weight_projection_organization::resolve_decode_layout(arm), false);
     }
 }
 
@@ -2994,7 +2994,7 @@ void q8_decode_layout_fixture(std::string_view arm, bool cold) {
                         ? (input_side ? roles.gdn_qkv() : roles.gdn_output())
                         : (input_side ? roles.attention_query_gate() : roles.attention_output());
                     q8_decode_layout_case(gdn, input_side, rows, shape, arm, cold);
-                    if (gdn && input_side) q8_decode_layout_case(true, true, rows, roles.gdn_gate(), arm, cold);
+                    if (gdn && input_side) q8_decode_layout_case(true, true, rows, roles.gdn_decay_input(), arm, cold);
                 }
             }
         }

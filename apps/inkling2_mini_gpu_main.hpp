@@ -84,7 +84,7 @@ inline serve::ResidentArithmeticPolicy mini_cli_arithmetic(const profile::Resolu
                                                   : serve::ResidentArithmeticPolicy{};
 }
 
-inline lowprec::GroupedDecodeCapability bind_cli_hip_moe_fp16(lowprec::GroupedDecodeCapability grouped,
+inline lowprec::ExpertBatchDecodeCapability bind_cli_hip_moe_fp16(lowprec::ExpertBatchDecodeCapability grouped,
         lowprec::HipGroupedFp16 requested, std::string_view device) {
 #if defined(__HIPCC__)
     if (requested == lowprec::HipGroupedFp16::off) return grouped;
@@ -97,15 +97,15 @@ inline lowprec::GroupedDecodeCapability bind_cli_hip_moe_fp16(lowprec::GroupedDe
 #endif
 }
 
-inline lowprec::GroupedDecodeCapability bind_cli_hip_grouped_moe(MiniResidentDecoder& decoder,
+inline lowprec::ExpertBatchDecodeCapability bind_cli_hip_grouped_moe(MiniResidentDecoder& decoder,
         const CliGroupedMoeRequest& request, bool packed_decode) {
-    lowprec::GroupedDecodeCapability bound_grouped{};
+    lowprec::ExpertBatchDecodeCapability bound_grouped{};
 #if defined(__HIPCC__)
     if (request.wide) {
         const auto* bound = device::hip_bound();
         const auto arch = bound ? bound->visible.arch : request.device;
         const auto grouped = request.register_arm ? lowprec::hip_register_decode_capability(arch)
-            : lowprec::grouped_decode_capability(lowprec::capabilities(lowprec::device_for_gfx(arch)));
+            : lowprec::expert_batch_decode_capability(lowprec::capabilities(lowprec::device_for_gfx(arch)));
         if (request.register_arm && !grouped.register_wmma)
             throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE=wmma requires HIP gfx1151");
         const char* wide_text = envcfg::text(serve::kHipWideGroupedSwitch.data());
@@ -121,7 +121,7 @@ inline lowprec::GroupedDecodeCapability bind_cli_hip_grouped_moe(MiniResidentDec
         if (decision.grouped) {
             // The command line's one session slot is resident before the image: nothing left to reserve.
             const auto slot = decoder.slot_bytes();
-            decoder.set_wide_grouped_decode(grouped, serve::hip_pretile_kv_reserve(slot, slot, 1U, 0U));
+            decoder.set_wide_expert_batch_decode(grouped, serve::hip_pretile_kv_reserve(slot, slot, 1U, 0U));
         }
         std::cerr << serve::require_hip_moe_arm(decoder.hip_moe_receipt(), wide_text,
                                                 serve::explicit_switch(envcfg::text(serve::kHipPretileSwitch.data())))
@@ -135,19 +135,19 @@ inline lowprec::GroupedDecodeCapability bind_cli_hip_grouped_moe(MiniResidentDec
     // strix-serve (serve == CLI identity). Switch off: unchanged (no grouped binding outside the decode-step gate).
     const auto arithmetic = serve::ResidentArithmeticPolicy::bound(request.profile, false, request.cuda_fixed_bound);
     if (!request.step && request.cuda_fixed && arithmetic.cuda_fixed_grouped) {
-        auto grouped = arithmetic.bind_grouped_decode(arithmetic.bind_cuda_grouped_switch(request.wide,
+        auto grouped = arithmetic.bind_expert_batch_decode(arithmetic.bind_cuda_grouped_switch(request.wide,
             request.cuda_fixed, envcfg::text(serve::kHipWideGroupedSwitch.data()), request.route_ok,
             mini_integer::device_caps(), kMiniWideGroupedMoe, std::cerr), kMiniWideGroupedMoe, std::cerr);
         if (grouped.min_rows != 0U) {
             const auto& weights = decoder.step_program_weights();
-            grouped = lowprec::bind_resident_grouped_decode(grouped,
+            grouped = lowprec::bind_resident_expert_batch_decode(grouped,
                 std::max({1U, decoder.max_slot_window(), decoder.max_mixed_rows()}),
                 kPhysicalLayers * (weights.has_alternate_experts() ? 2U : 1U),
                 [&](unsigned image) { return weights.expert_format(image % kPhysicalLayers, image >= kPhysicalLayers); },
                 kMiniWideGroupedMoe, std::cerr);
         }
         if (grouped.min_rows != 0U) {
-            decoder.set_wide_grouped_decode(grouped);
+            decoder.set_wide_expert_batch_decode(grouped);
             // As strix-serve: a one-row prompt chunk or tail stays on the same tile (no packed R1 prefill row).
             if (grouped.cuda_fixed) decoder.keep_prefill_grouped();
             std::cerr << "Inkling grouped MoE " << grouped.identity() << '\n';
@@ -158,7 +158,7 @@ inline lowprec::GroupedDecodeCapability bind_cli_hip_grouped_moe(MiniResidentDec
     // TURBO FP16 trait (off by default): rebinds the bound grouped capability.
     if (const auto fp16 = bind_cli_hip_moe_fp16(bound_grouped, request.fp16, request.device); fp16.uses_hip_fp16()) {
         const auto slot = decoder.slot_bytes();
-        decoder.set_wide_grouped_decode(fp16, serve::hip_pretile_kv_reserve(slot, slot, 1U, 0U));
+        decoder.set_wide_expert_batch_decode(fp16, serve::hip_pretile_kv_reserve(slot, slot, 1U, 0U));
         return fp16;
     }
     return bound_grouped;
@@ -519,7 +519,7 @@ inline void run_gate(const char* checkpoint, Options& options, std::span<const s
         ? serve::ResidentArithmeticPolicy::served(options.tier.profile, kMiniHipSchedule, false,
                                                   serve::ResidentArithmeticPolicy::cuda_fixed_grouped_forced())
         : mini_cli_arithmetic(options.tier, options.cuda_fixed_grouped_bound);
-    lowprec::GroupedDecodeCapability step_grouped;
+    lowprec::ExpertBatchDecodeCapability step_grouped;
     if (options.decode_step.enabled) {
         const auto caps = mini_integer::device_caps();
         options.decode_step.require_native(caps.device == lowprec::Device::sm_120);
@@ -530,7 +530,7 @@ inline void run_gate(const char* checkpoint, Options& options, std::span<const s
         // The shared CUDA rule (strix-serve binds the same): `all`, or the FAST default / 1 under
         // STRIX_CUDA_FAST_GROUPED_MOE=1; switch off and no explicit setting bind nothing.
         const auto step_request = cli_grouped_moe_request(options.tier, lowprec::HipGroupedFp16::off, {}, options.cuda_fixed_grouped_bound);
-        step_grouped = arithmetic.bind_grouped_decode(arithmetic.bind_cuda_grouped_switch(step_request.wide,
+        step_grouped = arithmetic.bind_expert_batch_decode(arithmetic.bind_cuda_grouped_switch(step_request.wide,
             step_request.cuda_fixed, envcfg::text(serve::kHipWideGroupedSwitch.data()), step_request.route_ok, caps,
             kMiniWideGroupedMoe, std::cerr), kMiniWideGroupedMoe, std::cerr);
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
@@ -598,7 +598,7 @@ inline void run_gate(const char* checkpoint, Options& options, std::span<const s
         decoder->set_request_expert_weights(mini_expert_width_trial(options.tier));
         if (options.decode_step.enabled) {
             decoder->bind_decode_step(options.decode_step);
-            decoder->set_wide_grouped_decode(step_grouped);
+            decoder->set_wide_expert_batch_decode(step_grouped);
             decoder->keep_prefill_grouped();
         }
         decoder->set_integer_projection(mini_integer_selection(options.tier), options.tier.profile);
@@ -830,7 +830,7 @@ int main(int argc, char** argv) {
     constexpr auto backend = "HIP";
     constexpr auto executable = "strix-inkling2-mini-hip";
     // Single-token decode runs the experts on the one-row packed GEMV (gfx1151, 128 tokens:
-    // 19.7 tok/s against 16.0 tok/s on the grouped tile kernel); --grouped-decode keeps the tile kernel.
+    // 19.7 tok/s against 16.0 tok/s on the grouped tile kernel); --expert-batch-decode keeps the tile kernel.
 #else
     constexpr auto backend = "CUDA";
     constexpr auto executable = "strix-inkling2-mini-cuda";
@@ -841,7 +841,7 @@ int main(int argc, char** argv) {
     if (argc < 3) {
         std::cerr << "usage: " << executable
                   << " MODEL_FILE_OR_DIR (TOKEN [TOKEN ...] | --prompt TEXT | --messages FILE) [--tokenizer FILE]"
-                     " [--prefill-chunk N] [--packed-decode | --grouped-decode] [--generate N] [--logits FILE]"
+                     " [--prefill-chunk N] [--packed-decode | --expert-batch-decode] [--generate N] [--logits FILE]"
                      " [--speculation off|auto|verify|lookup] [--dspark FILE|off] [--dflash DIR|off]"
                      " [--step-graph | --no-step-graph"
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
@@ -853,7 +853,7 @@ int main(int argc, char** argv) {
 #endif
                      " [--temperature T] [--top-k K] [--top-p P] [--min-p P] [--seed N]\n"
                      "       MODEL.safetensors --gate-manifest FILE --gate-out DIR --gate-arm NAME"
-                     " --gate-rows N --gate-mode prefill|decode [--prefill-chunk N] [--packed-decode | --grouped-decode]"
+                     " --gate-rows N --gate-mode prefill|decode [--prefill-chunk N] [--packed-decode | --expert-batch-decode]"
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
                      " [--no-epilogue-fusion] [--latency-forms[=mix|moe|batch|b3|ctl|site|site-off] | --no-latency-forms]"
 #endif

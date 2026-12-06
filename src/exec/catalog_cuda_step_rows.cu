@@ -65,10 +65,10 @@ cudaError_t enqueue(const Gdn& a, GdnPhase phase, cudaStream_t stream) {
     const cc::GdnDims dims{a.key_heads, a.key_width, a.value_heads, a.value_width, a.conv_taps};
     const cc::GdnLayer layer{a.convolution_weights, a.ssm_a, a.time_bias, a.gain};
     const cc::GdnState state{a.convolution_state, a.recurrent_state};
-    const cc::GdnWindow window{a.raw, a.prepared, a.alpha, a.beta};
+    const cc::GdnRowSpan window{a.raw, a.prepared, a.alpha, a.beta};
     if (phase == GdnPhase::convolution)
-        return cc::gdn_window_convolution(dims, layer, state, window, 1, stream);
-    return cc::gdn_window_recurrence(dims, layer, state, window, a.z, a.output, 1, a.epsilon, a.parity, stream);
+        return cc::gdn_row_span_convolution(dims, layer, state, window, 1, stream);
+    return cc::gdn_row_span_recurrence(dims, layer, state, window, a.z, a.output, 1, a.epsilon, a.parity, stream);
 }
 
 cudaError_t enqueue(const Attention& a, cc::AttentionDecodePhase phase, cudaStream_t stream) {

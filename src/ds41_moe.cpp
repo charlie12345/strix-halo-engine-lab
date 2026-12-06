@@ -1,6 +1,6 @@
 #include "strix/ds41_moe.hpp"
 #include "strix/moe/combine.hpp"
-#include "strix/moe/route_project.hpp"
+#include "strix/moe/router_logit_projection.hpp"
 
 #include <algorithm>
 #include <array>
@@ -78,7 +78,7 @@ RouterOutput reference_router(std::span<const float> x, std::uint32_t rows, std:
         weight.size() < static_cast<std::size_t>(experts) * hidden || bias.size() < experts ||
         (!image_rows.empty() && (image_rows.size() < rows || bias_image.size() < experts)))
         throw std::invalid_argument("ds41 router inputs are inconsistent");
-    // Scores, selection and weights: the shared projected router (include/strix/moe/route_project.hpp: unfused lane
+    // Scores, selection and weights: the shared projected router (include/strix/moe/router_logit_projection.hpp: unfused lane
     // chain, router_score, per-row bias class, policy from the model description).
     struct Math {
         static float exp(float v) { return declared_exp(v); }
@@ -89,7 +89,7 @@ RouterOutput reference_router(std::span<const float> x, std::uint32_t rows, std:
     out.scores.resize(static_cast<std::size_t>(rows) * experts);
     out.ids.resize(static_cast<std::size_t>(rows) * top_k);
     out.weights.resize(static_cast<std::size_t>(rows) * top_k);
-    strix::moe::route_project_rows_ref<strix::moe::RouteLaneDot<strix::moe::RouteAccMulAdd, product_lanes>, Math>(
+    strix::moe::router_logit_projection_rows_ref<strix::moe::RouteLaneDot<strix::moe::RouteAccMulAdd, product_lanes>, Math>(
         route_policy(experts, top_k, route_scale), x, rows, hidden, weight, bias, bias_image, image_rows, out.scores,
         out.ids, out.weights);
     return out;

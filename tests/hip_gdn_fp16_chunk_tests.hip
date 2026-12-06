@@ -39,7 +39,7 @@ __device__ float load_small(const void* values, SmallWeightKind kind, std::uint6
     default: return bf16_to_float(static_cast<const std::uint16_t*>(values)[index]);
     }
 }
-constexpr std::uint32_t kGdnWindowKernel = 4;
+constexpr std::uint32_t kGdnRowSpanKernel = 4;
 
 #include "../src/core/wave_uniform.hpp"
 #include "../src/hip_gdn_fp16_chunk.inc"
@@ -136,9 +136,9 @@ Problem make_problem(std::uint32_t count, std::uint32_t kh, std::uint32_t vh, bo
         if (r < count) for (std::uint32_t h = 0; h < vh; ++h) p.rows[std::size_t{r} * p.g.stride + p.g.gate + h] = -INFINITY;
     for (const auto r : tiny)
         if (r < count) for (std::uint32_t h = 0; h < vh; ++h) p.rows[std::size_t{r} * p.g.stride + p.g.gate + h] = -30.0F;
-    p.weights.resize(p.g.conv * kGdnWindowKernel);
+    p.weights.resize(p.g.conv * kGdnRowSpanKernel);
     for (auto& w : p.weights) w = 0.5F * uni(rng);
-    p.history.resize(p.g.conv * kGdnWindowKernel);
+    p.history.resize(p.g.conv * kGdnRowSpanKernel);
     for (auto& h : p.history) h = bf16_bits(0.7F * normal(rng));
     p.norm.resize(kD);
     for (auto& w : p.norm) w = 1.0F + 0.2F * uni(rng);
@@ -160,7 +160,7 @@ Expect expect(const Problem& p) {
     for (std::uint64_t c = 0; c < g.conv; ++c)
         for (std::uint32_t t = 0; t < T; ++t) {
             float sum = 0.0F;
-            for (std::uint32_t j = 0; j < kGdnWindowKernel; ++j) {
+            for (std::uint32_t j = 0; j < kGdnRowSpanKernel; ++j) {
                 const auto u = static_cast<std::int64_t>(t) - 3 + j;
                 const float x = u < 0 ? from_bits(p.history[c * 4U + 1U + static_cast<unsigned>(u + 3)])
                                       : bf16(p.rows[static_cast<std::size_t>(u) * g.stride + c]);

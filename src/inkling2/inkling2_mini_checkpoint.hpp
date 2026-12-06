@@ -44,7 +44,7 @@ public:
     weight::Status expert_layer(unsigned physical, MiniExpertProjection, MiniExpertLayerView&) const;
     // Source-backed view of a single physical layer/expert/projection. Binding
     // and taking a view issue no weight-payload reads.
-    weight::Status expert_matrix(unsigned physical, unsigned expert, MiniExpertProjection,
+    weight::Status expert_weight_view(unsigned physical, unsigned expert, MiniExpertProjection,
                                  weight::microscaled::MatrixView&) const;
 private:
     weight::TensorLookup tensors_;

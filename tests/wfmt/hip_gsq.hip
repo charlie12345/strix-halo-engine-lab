@@ -1,5 +1,5 @@
 // GSQ IQ MoE window / prefill migration fixture. It launches the incumbent kernels of
-// src/hip_moe_q4k_a8_known_rows.hip (project_window_iq, project_prefill_iq, down_window_iq, down_prefill_iq) over seeded
+// src/hip_moe_q4k_a8_known_rows.hip (project_window_iq, project_quantized_prefill_iq, down_window_iq, down_prefill_iq) over seeded
 // synthetic payloads, same-TU included like the other kernel fixtures. Under STRIX_WFMT_CAPTURE it records weight source
 // bytes, activation codes/scales, the CSR sidecar, per-group partial contributions (gsq_partial_trace.hpp hook inside
 // project_iq_body / down_iq_body) and the outputs. Without it the self-checks still run: the window arm (launcher G / Rows
@@ -302,7 +302,7 @@ std::pair<Words, Words> run_prefill(Case& c) {
     {
         Trace trace(c.csr.batches * (sp.N / 32U) * 256U);
         with_gate(c.type, [&]<std::uint32_t T>() {
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kr::project_prefill_iq<T, 4U>), dim3(c.csr.batches, sp.N / 32U), dim3(256), 0, 0, gate, up, c.pre, sp.H, sp.N);
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kr::project_quantized_prefill_iq<T, 4U>), dim3(c.csr.batches, sp.N / 32U), dim3(256), 0, 0, gate, up, c.pre, sp.H, sp.N);
         });
         check(hipGetLastError()); check(hipDeviceSynchronize());
         traces.first = trace.packed();
@@ -390,7 +390,7 @@ void run_case(std::uint32_t type, const Spec& spec, bool window) {
     c.spec = spec; c.type = type;
     context(name, shape, format);
     build_case(c, name);
-    // Prefill arm: project_prefill_iq<T,4> + down_prefill_iq<IQ4_NL,8> (recorded; the reference of the self-checks).
+    // Prefill arm: project_quantized_prefill_iq<T,4> + down_prefill_iq<IQ4_NL,8> (recorded; the reference of the self-checks).
     context(name + ".prefill", shape, format);
     c.clear();
     emit_partials(run_prefill(c));

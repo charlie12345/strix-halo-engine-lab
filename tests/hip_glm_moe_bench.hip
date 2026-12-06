@@ -211,7 +211,7 @@ public:
         p.suh = {h.suh.data(), h.suh.size() * 2};
         p.svh = {h.svh.data(), h.svh.size() * 2};
         strix_weights w = nullptr;
-        lib_ok(strix_weights_prepare_parts(ctx_, &p, &st_, &w), "prepare");
+        lib_ok(strix_stage_resident_weights_parts(ctx_, &p, &st_, &w), "prepare");
         owned_.push_back(w);
         return w;
     }

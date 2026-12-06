@@ -18,7 +18,7 @@
 #include "strix/known_window_rows_binding.hpp"
 #include "strix/hip_generation_output.hpp"
 #include "strix/hip_argmax_core.hpp"
-#include "strix/q8_projection_organization.hpp"
+#include "strix/q8_weight_projection_organization.hpp"
 
 #include "strix/dispatch_resources.hpp"
 #include "strix/dense_rows_tile.hpp"
@@ -83,7 +83,7 @@ void check_hip(
 
 void validate_config(
     const HipLmHeadLauncherConfig& config) {
-    q8_projection_organization::validate_modes(config.virtual_q8_wave,
+    q8_weight_projection_organization::validate_modes(config.virtual_q8_wave,
         config.prefetch_q8_wave, config.wave8_q8_wave,
         config.input == HipActivationStorage::bf16, config.hidden_size, config.vocab_size);
     if (config.hidden_size == 0 ||
@@ -1302,7 +1302,7 @@ PreparedLmHead prepare_lm_head(
     if (config.prefetch_q8_wave) {
         if (kind != WeightKind::q8_0)
             throw std::invalid_argument("prefetch LM head supports BF16/Q8_0 only");
-        q8_projection_organization::validate_views(config.hidden_size, config.vocab_size,
+        q8_weight_projection_organization::validate_views(config.hidden_size, config.vocab_size,
             {hidden.address, hidden.bytes}, {runtime_tensor.address, runtime_tensor.bytes},
             {logits.address, logits.bytes});
     }
@@ -1373,8 +1373,8 @@ std::string kernel_id(
         ".c" +
         std::to_string(
             request.request_concurrency) +
-        (config.wave8_q8_wave ? std::string(q8_projection_organization::lm_wave8_marker)
-            : config.prefetch_q8_wave ? std::string(q8_projection_organization::lm_prefetch_marker) : "") +
+        (config.wave8_q8_wave ? std::string(q8_weight_projection_organization::lm_wave8_marker)
+            : config.prefetch_q8_wave ? std::string(q8_weight_projection_organization::lm_prefetch_marker) : "") +
         (config.virtual_q8_wave ? ".virtual256.q8" : "");
 }
 
@@ -1601,8 +1601,8 @@ make_hip_lm_head_launcher(
     }
     validate_config(*config);
     if (config->prefetch_q8_wave ||
-        kernel_id_value.find(q8_projection_organization::lm_prefetch_marker) != std::string::npos ||
-        kernel_id_value.find(q8_projection_organization::lm_wave8_marker) != std::string::npos) {
+        kernel_id_value.find(q8_weight_projection_organization::lm_prefetch_marker) != std::string::npos ||
+        kernel_id_value.find(q8_weight_projection_organization::lm_wave8_marker) != std::string::npos) {
         ExecutionBindingRequest request;
         if (kernel_id_value != kernel_id(request, *config))
             throw std::invalid_argument("prefetch LM-head launcher requires its exact eager C1 kernel id");
@@ -1950,7 +1950,7 @@ void preflight_hip_mtp_lm_head(const MtpNativeContext& c) {
     auto out=mtp_native::buffer(c,HipMtpBuffer::logits,mtp_native::product(v,4));
     mtp_native::disjoint({input,out,{t.runtime->address,t.runtime->bytes,t.runtime->allocation_generation}});
     if(recipe==HipMtpLmHeadRecipe::prefetch8_wave8_q8)
-        q8_projection_organization::validate_views(static_cast<std::uint32_t>(h),static_cast<std::uint32_t>(v),
+        q8_weight_projection_organization::validate_views(static_cast<std::uint32_t>(h),static_cast<std::uint32_t>(v),
             {input.address,input.bytes},{t.runtime->address,t.runtime->bytes},{out.address,out.bytes});
 }
 void launch_hip_mtp_lm_head(const MtpNativeContext& c,void* stream) {

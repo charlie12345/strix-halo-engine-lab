@@ -73,8 +73,8 @@ struct WidenRoundTaps {
     }
 };
 
-struct GroupedConvBlocks {
-    GroupedConv<std::uint16_t, true> block;
+struct GroupedDeltaConvolutionBlocks {
+    GroupedDeltaConvolution<std::uint16_t, true> block;
     unsigned rows, delta_width;
 
     STRIX_DFLASH_HD void operator()(std::size_t i) const {

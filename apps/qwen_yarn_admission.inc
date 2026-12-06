@@ -226,7 +226,7 @@ inline constexpr std::array yarn_environment_rules{
     YarnEnvironmentRule{"STRIX_MTP_DOWN_WAVES", YarnEnvironmentClass::nonrotary, "8|16|32"},
     // These source-page scheduling/accounting controls add no rotary work.
     YarnEnvironmentRule{"STRIX_PLE_RECLAIM_STRICT", YarnEnvironmentClass::nonrotary, "0|1"},
-    YarnEnvironmentRule{"STRIX_PLE_STAGE_PREFETCH", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_PLE_PREPARED_ROWS_PREFETCH", YarnEnvironmentClass::nonrotary, "0|1"},
     // OFF switches of code-default exact items (docs/optimizations.json off_switch); "1" is the code default.
     // Each OFF arm is the incumbent launch with the same bits and none adds a rotary site: the union merge
     // orders selections already made (hip_indexed_attention_launcher.hip:5969,6090); SCORE_ROWS64 picks the

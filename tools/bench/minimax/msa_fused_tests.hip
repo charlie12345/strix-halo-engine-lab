@@ -187,20 +187,20 @@ Out host_ref(const Data& d) {
     for (unsigned r = 0; r < R; ++r) {
         const unsigned s = r / c.W;
         const std::uint64_t p = d.pos[r];
-        for (unsigned hd = 0; hd < c.q_heads; ++hd) msa::head_norm_rope(&q[(r * c.q_heads + hd) * 128], qw, d.rope[r]);
+        for (unsigned hd = 0; hd < c.q_heads; ++hd) msa::normalize_and_rotate_heads(&q[(r * c.q_heads + hd) * 128], qw, d.rope[r]);
         for (unsigned g = 0; g < c.kv_heads; ++g) {
             float x[128];
             std::memcpy(x, &d.k[(r * c.kv_heads + g) * 128], sizeof x);
-            msa::head_norm_rope(x, kw, d.rope[r]);
+            msa::normalize_and_rotate_heads(x, kw, d.rope[r]);
             for (unsigned i = 0; i < 128; ++i) {
                 h.kc[s][(p * c.kv_heads + g) * 128 + i] = msa::float_to_bf16(x[i]);
                 h.vc[s][(p * c.kv_heads + g) * 128 + i] = msa::float_to_bf16(d.v[(r * c.kv_heads + g) * 128 + i]);
             }
         }
-        for (unsigned hd = 0; hd < c.idx_heads; ++hd) msa::head_norm_rope(&iq[(r * c.idx_heads + hd) * 128], iqw, d.rope[r]);
+        for (unsigned hd = 0; hd < c.idx_heads; ++hd) msa::normalize_and_rotate_heads(&iq[(r * c.idx_heads + hd) * 128], iqw, d.rope[r]);
         float x[128];
         std::memcpy(x, &d.ik[r * 128], sizeof x);
-        msa::head_norm_rope(x, ikw, d.rope[r]);
+        msa::normalize_and_rotate_heads(x, ikw, d.rope[r]);
         for (unsigned i = 0; i < 128; ++i) h.ikc[s][p * 128 + i] = msa::float_to_bf16(x[i]);
     }
     for (unsigned r = 0; r < R; ++r) {

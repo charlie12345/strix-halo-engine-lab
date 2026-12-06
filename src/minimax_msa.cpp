@@ -15,7 +15,7 @@ RopeRow rope_row(std::uint64_t position, double theta) {
     return row;
 }
 
-void head_norm_rope(float* x, const float* gemma_w, const RopeRow& rope) {
+void normalize_and_rotate_heads(float* x, const float* gemma_w, const RopeRow& rope) {
     float lanes[kLanes];
     for (unsigned l = 0; l < kLanes; ++l) {
         float acc = 0.0F;

@@ -5,7 +5,7 @@
 #include "strix/indexed_attention_workspace.hpp"
 #include "strix/model_contract.hpp"
 #include "strix/model_runtime_binding.hpp"
-#include "strix/q8_projection_organization.hpp"
+#include "strix/q8_weight_projection_organization.hpp"
 #include "strix/gsq_a8_groups.hpp"
 
 #include <algorithm>
@@ -19,7 +19,7 @@
 #include <utility>
 #include <vector>
 
-namespace strix::q8_projection_organization {
+namespace strix::q8_weight_projection_organization {
 struct WeightRequirement {
     std::uint32_t tensor_index;
     std::uint64_t bytes;
@@ -292,4 +292,4 @@ inline void validate_output_steps(const ManifestPlan& plan, const ModelContract&
         throw std::invalid_argument("wave8 output projection weight has no unique compiled step");
 }
 
-} // namespace strix::q8_projection_organization
+} // namespace strix::q8_weight_projection_organization

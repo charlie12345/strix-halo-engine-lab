@@ -670,7 +670,7 @@ act = "f32_fma"
 max_rows = 1
 identity = "cuda-sm120-gdn-convolution-parity-r1-v1"
 source = "src/cuda/core/recur_parity.cu"
-launcher = "strix::cuda_core::gdn_window_convolution"
+launcher = "strix::cuda_core::gdn_row_span_convolution"
 mode = "linear.parity"
 cost = "unpriced_single_launch"
 
@@ -685,7 +685,7 @@ act = "f32_fma"
 max_rows = 1
 identity = "cuda-sm120-gdn-recurrence-parity-r1-v1"
 source = "src/cuda/core/recur_parity.cu"
-launcher = "strix::cuda_core::gdn_window_recurrence"
+launcher = "strix::cuda_core::gdn_row_span_recurrence"
 mode = "linear.parity"
 cost = "unpriced_single_launch"
 

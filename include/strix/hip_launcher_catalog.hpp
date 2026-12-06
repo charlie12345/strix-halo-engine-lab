@@ -76,7 +76,7 @@ struct HipLauncherCatalogConfig {
     bool qsa_decode_split_k = false;
     bool qsa_hierarchical_selection = false;
     std::uint32_t qsa_gqa_heads_per_block = 1;
-    std::shared_ptr<QsaHierarchicalSelectionStats> qsa_selection_stats;
+    std::shared_ptr<QsaHierarchicalSelectionStats> sparse_key_selection_stats;
     std::shared_ptr<QsaHierarchicalSelectionStats> qsa_gqa_stats;
     GdnRecurrentStorage gdn_recurrent_storage = GdnRecurrentStorage::key_value;
     DecodeNumericalProfile numerical_profile = DecodeNumericalProfile::exact_v5;

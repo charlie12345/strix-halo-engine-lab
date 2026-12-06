@@ -14,7 +14,7 @@ Math (engine file:line of the shared family):
 - HC mix  tests/hip_hyper_mix_launcher_tests.hip:417-464, src/cuda/core/hc_wide_low_rank_body.inc:60-104:
   n_s = rms(W_s) * (g+1); t = down . n / hc; low = silu(t); gate = sigmoid(up . low); x = sum_s n_s*gate_s / hc;
   inj = 2 sigmoid(inject . n / hc); after the block W_s += out * inj_s. Final mix (no inject) -> lm_head.
-- PLE  (n-gram context: the token's own EOS does not cut it, an EOS predecessor does) src/ple_lookup.cpp:79-264, src/cuda/models/qwen/qwen_plemtp.cu:279-369 (dilation = ngram_size,
+- PLE  (n-gram context: the token's own EOS does not cut it, an EOS predecessor does) src/ple_embedding_lookup.cpp:79-264, src/cuda/models/qwen/qwen_plemtp.cu:279-369 (dilation = ngram_size,
   src/hip_ple_launcher.hip:1811), before layer ple's attention mix.
 - GDN  tests/hip_gdn_launcher_tests.hip:239-599 (release head order: value head j reads key head j // (v/k)).
 - attention  src/hip_indexed_attention_launcher.hip:880-1038 (q|gate per head, rotate-half RoPE on the first
@@ -164,7 +164,7 @@ class Model:
     # --- PLE ------------------------------------------------------------------------------------------------------
     def ple_rows(self, pos):
         # The token's own EOS does not cut its context; an EOS predecessor (or a position before the start) replaces
-        # itself and every older one (src/ple_lookup.cpp context loop).
+        # itself and every older one (src/ple_embedding_lookup.cpp context loop).
         g = self.c["ngram_size"]
         ctx = [self.tokens[pos]] + [self.tokens[pos - i] if pos - i >= 0 else self.eos for i in range(1, g)]
         for i in range(1, g):

@@ -4,7 +4,7 @@
 // launch through this path when the expert GEMM table (expert_gemm_select.hpp) picks a small-M body for the launch's format,
 // backend and row count, the caller reserved the arena below, and the backend has the small-M bodies (CudaBackend, sm_120).
 //
-// Flow per launch (rows <= kMaxRows): route + CSR as before; expert tile plan (moe_align) built on device from the routed ids
+// Flow per launch (rows <= kMaxRows): route + CSR as before; expert tile plan (expert_tile_assignment) built on device from the routed ids
 // (expert asc, assignment asc); a map pass gives each sorted row its token, and the combine its sorted rows and route weights
 // (copied from the CSR, so the combine reads the same weights); plan -> descriptors -> small-M projection for gate-up and
 // down; the shared combine reads the FP32 down rows (BF16 down rows + a BF16 combine are a separate change: the combine is

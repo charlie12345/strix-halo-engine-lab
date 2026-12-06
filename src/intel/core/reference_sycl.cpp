@@ -313,7 +313,7 @@ private:
 #endif
 
     const std::uint8_t* weights(core::Q8Rows matrix) {
-        const auto bytes = q8_matrix_bytes(matrix);
+        const auto bytes = q8_weight_grid_bytes(matrix);
         if (const auto found = weights_.find(matrix.data); found != weights_.end()) {
             if (found->second.first != bytes) throw std::invalid_argument("inconsistent Intel matrix size");
             return found->second.second->as<std::uint8_t>();

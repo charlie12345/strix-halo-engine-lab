@@ -57,7 +57,7 @@ NATIVE_HEADERS = {
     "src/attn_core/decode_qkv_post_hip.hpp",
     "src/core/bf16_fixed_trace_hip.hpp",  # HIP body of the BF16 fixed WMMA determinism trace (rf_candet7).  # HIP body of the fused decode QKV post kernels.
     "src/core/lds_barrier.hpp",  # HIP LDS-only workgroup barrier body (sdense3).
-    "src/attn_core/turbo_prefill_rel_attn.hpp",  # HIP body of the TURBO prefill attention.
+    "src/attn_core/bf16_relative_bias_prefill.hpp",  # HIP body of the TURBO prefill attention.
     "src/attn_core/split_kv_window_decode.hpp",  # HIP body of the TURBO split-KV window drafter attention.
     "src/attn_core/compressor_pool.hpp",
     "src/attn_core/dense_decode.hpp",
@@ -164,7 +164,7 @@ NATIVE_HEADERS = {
     "src/moe_core/expert_activation.hpp",
     "src/moe_core/expert_rows_plan.hpp",
     "src/moe_core/grouped_a8_f16.hpp",
-    "src/moe_core/microscaled_grouped_decode.hpp",  # HIP/CUDA bodies and launches of the grouped decode.
+    "src/moe_core/microscaled_expert_batch_decode.hpp",  # HIP/CUDA bodies and launches of the grouped decode.
     "src/moe_core/grouped_dispatch.hpp",
     "src/moe_core/grouped_integer_decode.hpp",
     "src/moe_core/grouped_integer_projection.hpp",  # HIP/CUDA launch of the grouped integer expert projections.
@@ -178,7 +178,7 @@ NATIVE_HEADERS = {
     "src/moe_core/route.hpp",
     "src/moe_core/route_prune.hpp",
     "src/moe_core/route_tap_hip.hpp",
-    "src/moe_core/route_project_kernel.hpp",  # HIP-only route projection body; the neutral route_project.hpp remains SDK-free.
+    "src/moe_core/router_logit_projection_kernel.hpp",  # HIP-only route projection body; the neutral router_logit_projection.hpp remains SDK-free.
     "src/moe_core/route_wave_kernel.hpp",
     "src/moe_core/route_wave_split.hpp",
     "src/moe_core/split_trellis_kernels.hpp",  # HIP split-K expert bodies shared from the DeepSeek K2 adapter.

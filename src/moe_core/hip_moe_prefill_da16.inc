@@ -11,7 +11,7 @@
 // base's bytes. Failure paths: a guard-skipped batch (route/prologue failure, batch >= count) neither counts nor converts;
 // the down keeps the base guard (summary[0] != 0 or batch >= count: return), so the image is read only when the base down
 // would have run. The image and the counters are private scratch (not a contract view).
-// MoE header reuse: STRIX_QPF2K_MOE_HDR=1 launches project_prefill_f16x_da16_mg (same bits; unset 0, decoder injects 1).
+// MoE header reuse: STRIX_QPF2K_MOE_HDR=1 launches project_quantized_prefill_f16x_da16_mg (same bits; unset 0, decoder injects 1).
 inline int& prefill_hdr_override(){static int v=-1;return v;}
 inline bool prefill_hdr_reuse(bool gsq) {
     static const bool env=strix::envcfg::flag("STRIX_QPF2K_MOE_HDR", false, strix::EnvFlagMatch::exact);
@@ -79,9 +79,9 @@ inline unsigned* da16_counters(bool setup = false) {
 // then the arrival count; the last arriving tile of the batch writes the batch's FP16 image.
 // Reuse (MoE header reuse, STRIX_QPF2K_MOE_HDR): the body skips reloading the superblock header / Q5_K qh words that the
 // register stage already holds (hip_moe_f16x_project_body.inc); the base kernel instantiates Reuse = false.
-// Clamp (K-quant envelope, clamped routed experts): project_prefill_f16x_clamped's body (project_f16x_body_clamped, Q4_K).
+// Clamp (K-quant envelope, clamped routed experts): project_quantized_prefill_f16x_clamped's body (project_f16x_body_clamped, Q4_K).
 template<bool Q5K,unsigned Tune,bool Reuse,bool Listed=false,unsigned Tag=0U,bool Clamp=false,class Tile=F16TileX<Tune,0U>>
-__device__ __forceinline__ void project_prefill_f16x_da16_entry(const unsigned char* gate,const unsigned char* up,
+__device__ __forceinline__ void project_quantized_prefill_f16x_da16_entry(const unsigned char* gate,const unsigned char* up,
     const PrefillRows& view,unsigned hidden,unsigned outputs,const uint4* a16,unsigned* arrive,uint4* image,const unsigned* list=nullptr,
     float swiglu_limit=0.0F) {
     using L=F16LdsOf<Tile>;
@@ -122,21 +122,21 @@ __device__ __forceinline__ void project_prefill_f16x_da16_entry(const unsigned c
     }
 }
 template<bool Q5K,unsigned Tune>
-__global__ __launch_bounds__((F16TileX<Tune,0U>::Threads)) void project_prefill_f16x_da16(const unsigned char* gate,const unsigned char* up,
+__global__ __launch_bounds__((F16TileX<Tune,0U>::Threads)) void project_quantized_prefill_f16x_da16(const unsigned char* gate,const unsigned char* up,
     PrefillRows view,unsigned hidden,unsigned outputs,const uint4* a16,unsigned* arrive,uint4* image) {
-    project_prefill_f16x_da16_entry<Q5K,Tune,false>(gate,up,view,hidden,outputs,a16,arrive,image);
+    project_quantized_prefill_f16x_da16_entry<Q5K,Tune,false>(gate,up,view,hidden,outputs,a16,arrive,image);
 }
 template<bool Q5K,unsigned Tune,class Tile=F16TileX<Tune,0U>>
-__global__ __launch_bounds__((Tile::Threads)) void project_prefill_f16x_da16_mg(const unsigned char* gate,const unsigned char* up,
+__global__ __launch_bounds__((Tile::Threads)) void project_quantized_prefill_f16x_da16_mg(const unsigned char* gate,const unsigned char* up,
     PrefillRows view,unsigned hidden,unsigned outputs,const uint4* a16,unsigned* arrive,uint4* image) {
-    project_prefill_f16x_da16_entry<Q5K,Tune,true,false,0U,false,Tile>(gate,up,view,hidden,outputs,a16,arrive,image);
+    project_quantized_prefill_f16x_da16_entry<Q5K,Tune,true,false,0U,false,Tile>(gate,up,view,hidden,outputs,a16,arrive,image);
 }
-// K-quant envelope, clamped routed experts: project_prefill_f16x_clamped (header reuse on, same launch bounds) + the image.
+// K-quant envelope, clamped routed experts: project_quantized_prefill_f16x_clamped (header reuse on, same launch bounds) + the image.
 template<unsigned Tune,class Tile=F16TileX<Tune,0U>>
-__global__ __launch_bounds__((Tile::Threads),prefill_core2_min_waves(Tune,0U)) void project_prefill_f16x_clamped_da16(
+__global__ __launch_bounds__((Tile::Threads),prefill_core2_min_waves(Tune,0U)) void project_quantized_prefill_f16x_clamped_da16(
     const unsigned char* gate,const unsigned char* up,PrefillRows view,unsigned hidden,unsigned outputs,const uint4* a16,unsigned* arrive,
     uint4* image,float swiglu_limit) {
-    project_prefill_f16x_da16_entry<false,Tune,true,false,0U,true,Tile>(gate,up,view,hidden,outputs,a16,arrive,image,nullptr,swiglu_limit);
+    project_quantized_prefill_f16x_da16_entry<false,Tune,true,false,0U,true,Tile>(gate,up,view,hidden,outputs,a16,arrive,image,nullptr,swiglu_limit);
 }
 // Down: down_prefill_f16x (Core 0, no probe bits) with A staged from the image. B, the K chain and the epilogue are the base's.
 template<bool Q51,unsigned Tune,bool UniformA>

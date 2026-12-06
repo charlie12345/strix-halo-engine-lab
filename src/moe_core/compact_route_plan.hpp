@@ -6,10 +6,10 @@
 #include "moe_core/device_plan.hpp"
 #endif
 
-namespace strix::moe_core::grouped_decode {
+namespace strix::moe_core::expert_batch_decode {
 
 inline bool selected() {
-    static const bool enabled = envcfg::flag("STRIX_MOE_GROUPED_DECODE", true, EnvFlagMatch::exact);
+    static const bool enabled = envcfg::flag("STRIX_MOE_BATCH_DECODE", true, EnvFlagMatch::exact);
     return enabled;
 }
 
@@ -194,4 +194,4 @@ inline auto enqueue_compact_split(CompactSplitPlan plan, device_plan::detail::St
 
 #endif
 
-}  // namespace strix::moe_core::grouped_decode
+}  // namespace strix::moe_core::expert_batch_decode

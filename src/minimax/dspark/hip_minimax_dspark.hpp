@@ -11,7 +11,7 @@
 //   append(slot, taps, n, pos0)                     committed target rows (taps [n][30720] f32, device)
 //   forward_block(slot, anchor_row, noise_row, P)           y() = the block's final-norm rows [7][6144]
 //   head(y) -> base logits of this rank's vocabulary range (the caller's resident head)
-//   for k in 0..6: markov_step(prev, base + k * stride, v0, v1) -> candidate; exchange; combine -> prev
+//   for k in 0..6: apply_transition_bias(prev, base + k * stride, v0, v1) -> candidate; exchange; combine -> prev
 //   confidence(tokens t_0..t_6)                     per-row survival estimates
 // Everything is enqueued on the given stream; only sample() and the candidate reads synchronize.
 
@@ -104,11 +104,11 @@ public:
     void save_block_logits(std::size_t index, const float* logits, std::size_t width, hipStream_t stream);
     [[nodiscard]] const float* block_logits_row(std::size_t index, std::size_t row, std::size_t width) const;
     // argmax over [v0, v1) of base[v - v0] + W2[v] . W1[prev] into `out` (device, 8 bytes: value, id).
-    void markov_step(std::uint32_t prev, const float* base, std::uint32_t v0, std::uint32_t v1, Candidate* out, hipStream_t stream);
+    void apply_transition_bias(std::uint32_t prev, const float* base, std::uint32_t v0, std::uint32_t v1, Candidate* out, hipStream_t stream);
     // Confidence of the 7 block rows given t_0..t_6 (host values) into out (device [7] f32).
     void confidence(const std::array<std::uint32_t, block>& prev, float* out, hipStream_t stream);
-    // markov_step into the drafter's own buffer, read back to the host (synchronizes).
-    Candidate markov_step_host(std::uint32_t prev, const float* base, std::uint32_t v0, std::uint32_t v1, hipStream_t stream);
+    // apply_transition_bias into the drafter's own buffer, read back to the host (synchronizes).
+    Candidate apply_transition_bias_host(std::uint32_t prev, const float* base, std::uint32_t v0, std::uint32_t v1, hipStream_t stream);
     // confidence() read back to the host (synchronizes).
     std::array<float, block> confidence_host(const std::array<std::uint32_t, block>& prev, hipStream_t stream);
     // One-rank chain over the full vocabulary: base [7][vocab] (device). Synchronizes.
@@ -135,7 +135,7 @@ public:
     void bf16_linear(const Bf16Matrix& w_device, const float* x, std::size_t rows, float* out, hipStream_t stream) const;
     void rms_norm(const float* x, const std::uint16_t* weight, std::size_t rows, float* out, hipStream_t stream) const;
     // Per-head norm + RoPE of `rows` rows of `count` heads (row stride count * 128), row r at position pos0 + r.
-    void head_norm_rope(float* x, std::size_t rows, std::uint32_t count, const std::uint16_t* weight, std::uint64_t pos0,
+    void normalize_and_rotate_heads(float* x, std::size_t rows, std::uint32_t count, const std::uint16_t* weight, std::uint64_t pos0,
                         hipStream_t stream) const;
     [[nodiscard]] const Weights& device_weights() const noexcept { return dev_; }
 

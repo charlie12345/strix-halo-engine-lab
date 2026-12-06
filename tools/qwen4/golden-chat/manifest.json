@@ -62,6 +62,6 @@
    "seconds": 61.5
   }
  ],
- "ple_context": "the token's own EOS does not cut its n-gram context (ref_forward.py, src/ple_lookup.cpp)",
+ "ple_context": "the token's own EOS does not cut its n-gram context (ref_forward.py, src/ple_embedding_lookup.cpp)",
  "prompts_note": "the same 8 prompts closed as chat turns: + <|im_end|>\n<|im_start|>assistant\n<think></think> (think: <think>\n), the release chat template generation prompt"
 }

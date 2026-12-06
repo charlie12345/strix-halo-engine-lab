@@ -75,14 +75,14 @@ sweep_kernel(const std::uint8_t* anchor0, std::size_t pitch, unsigned inputs, un
 
 template <Kind F>
 __global__ void __launch_bounds__(128)
-small_kernel(const float* a, unsigned rows, unsigned K, std::size_t pitch, tg::Q8ProjectionGroup<1> group) {
+small_kernel(const float* a, unsigned rows, unsigned K, std::size_t pitch, tg::Q8WeightProjectionGroup<1> group) {
     const tg::small_m::ProjectionTile tile{a, rows, K, pitch, &group.projections[0]};
     tg::small_m::run<sp::Operand<F>, 1U>(tile, blockIdx.y, blockIdx.x * tg::kProjectionPanel);
 }
 
 template <Kind F, bool Folded>
 __global__ void __launch_bounds__(tg::kThreads)
-tile_kernel(const float* a, unsigned rows, unsigned K, std::size_t pitch, tg::Q8ProjectionGroup<1> group) {
+tile_kernel(const float* a, unsigned rows, unsigned K, std::size_t pitch, tg::Q8WeightProjectionGroup<1> group) {
     const tg::Args p{a, nullptr, K, 0U, nullptr, pitch, 0U, nullptr, 0U, 0U, rows, K, 0U, 1U};
     __shared__ tg::Storage lds;
     if constexpr (Folded) tg::q8_core<1U, sp::StagingFolded<F>>(p, lds, group);
@@ -336,14 +336,14 @@ void launch_sweep(const std::uint8_t* anchor0, std::size_t pitch, unsigned k, un
 }
 template <Kind F>
 void launch_small(const std::uint8_t* anchor0, std::size_t pitch, unsigned k, unsigned n, const float* x, float* y, unsigned rows) {
-    tg::Q8ProjectionGroup<1> group{};
+    tg::Q8WeightProjectionGroup<1> group{};
     group.append({anchor0, n, y});
     const dim3 grid(group.first_panel[group.count], (rows + 15U) / 16U);
     STRIX_HIP_LAUNCH(Rdna3Layout, small_kernel<F><<<grid, 128, 0, nullptr>>>(x, rows, k, pitch, group));
 }
 template <Kind F, bool Folded = false>
 void launch_tile(const std::uint8_t* anchor0, std::size_t pitch, unsigned k, unsigned n, const float* x, float* y, unsigned rows) {
-    tg::Q8ProjectionGroup<1> group{};
+    tg::Q8WeightProjectionGroup<1> group{};
     group.append({anchor0, n, y});
     const dim3 grid((group.first_panel[group.count] + 1U) / 2U, (rows + tg::kBM - 1U) / tg::kBM);
     STRIX_HIP_LAUNCH(Rdna3Layout, tile_kernel<F, Folded><<<grid, tg::kThreads, 0, nullptr>>>(x, rows, k, pitch, group));
@@ -639,15 +639,15 @@ void add_incumbent_arms(std::vector<Arm>& arms, std::vector<DeviceCopies>& owned
                         [=](std::size_t c, unsigned rows) { launch_incumbent_sweep<Format>(w(c), k, n, dx, dy, rows); }});
         if constexpr (Format == wd::Format::q4_g64)
             arms.push_back({name, "small", 16U, bytes, dev.copies, dev.dram(), [=](std::size_t c, unsigned rows) {
-                                tg::Q8ProjectionGroup<1> group{};
+                                tg::Q8WeightProjectionGroup<1> group{};
                                 group.append({w(c), n, dy});
                                 tg::small_m::launch<wei::Q4G64Storage, 1U>(dx, rows, k, group, nullptr);
                             }});
     } else if constexpr (Format != wd::Format::bf16) {
         arms.push_back({name, "tile", 16U, bytes, dev.copies, false, [=](std::size_t c, unsigned rows) {
-                            tg::Q8ProjectionGroup<1> group{};
+                            tg::Q8WeightProjectionGroup<1> group{};
                             group.append({w(c), n, dy});
-                            if constexpr (Format == wd::Format::q8_0) ok(tg::gemm_q8_projections(dx, rows, k, group, nullptr), "q8 tile");
+                            if constexpr (Format == wd::Format::q8_0) ok(tg::gemm_q8_weight_projections(dx, rows, k, group, nullptr), "q8 tile");
                             else ok(tg::gemm_lowbit_projections<wei::Q4G64Storage>(dx, rows, k, group, nullptr), "q4 tile");
                         }});
     }

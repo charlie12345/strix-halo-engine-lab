@@ -230,7 +230,7 @@ inline constexpr unsigned hip_whole_expert_capacity(bool selected, unsigned rows
 }
 
 // launch() admits the whole-expert HIP tile only for a narrow verify window: the same rows < kUnionMinRows bound as
-// grouped_decode::admit_hip_whole_expert_verify (kWidePackedMinRows). Cohort row chunks (launch_rows) keep the
+// expert_batch_decode::admit_hip_whole_expert_verify (kWidePackedMinRows). Cohort row chunks (launch_rows) keep the
 // per-row kernels, so a 9-row C64 chunk never takes the verify tile.
 inline constexpr bool hip_whole_expert_verify_admitted(unsigned rows, bool verify_window) {
     return verify_window && rows < kUnionMinRows;

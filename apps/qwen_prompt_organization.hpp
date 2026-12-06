@@ -121,7 +121,7 @@ inline PromptCompilerRequests prompt_compiler_requests(const Options& options,
     catalog_config.grouped_exact_q51_down = options.grouped_exact_q51_down;
     catalog_config.q51_slot_parallel_down = options.q51_slot_parallel_down;
     catalog_config.qsa_hierarchical_selection = options.qsa_hierarchical_selection;
-    catalog_config.qsa_selection_stats = nullptr;
+    catalog_config.sparse_key_selection_stats = nullptr;
     catalog_config.qsa_gqa_heads_per_block = binding_request.qsa_gqa_heads_per_block = options.qsa_gqa_heads_per_block;
     catalog_config.qsa_gqa_stats = nullptr;
     binding_request.qsa_hierarchical_selection = options.qsa_hierarchical_selection;

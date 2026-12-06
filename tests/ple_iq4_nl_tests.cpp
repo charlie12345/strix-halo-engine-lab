@@ -1,4 +1,4 @@
-#include "strix/ple_lookup.hpp"
+#include "strix/ple_embedding_lookup.hpp"
 
 #include <algorithm>
 #include <array>
@@ -73,7 +73,7 @@ template<class Exception, class Action> bool rejects(Action action) {
 }
 void qualify_batched_iq4_lookup() {
     // Small disjoint head vocabularies force distinct n-grams to collide.
-    strix::PleHashContract contract;
+    strix::PleHistoryHashContract contract;
     contract.ngram_size = 3;
     contract.heads_per_ngram = 2;
     contract.head_count = 4;
@@ -92,7 +92,7 @@ void qualify_batched_iq4_lookup() {
         tokens[row] = row % 31U == 0 ? contract.eos_token_id : seed;
     }
     const std::array<std::uint32_t, 2> initial{11, contract.eos_token_id};
-    std::vector<strix::PleHashResult> batch(tokens.size());
+    std::vector<strix::PleHistoryHashResult> batch(tokens.size());
     strix::hash_ple_tokens(contract, tokens, initial, batch);
     auto history = initial;
     std::vector<std::uint64_t> rows;
@@ -120,13 +120,13 @@ void qualify_batched_iq4_lookup() {
             write_block(table.data() + row * stored_row_bytes + block * 18U, scales[block], row);
     auto tensor = manifest(contract.head_dim, contract.minimum_table_rows, table.size());
     auto runtime = mapping(table);
-    strix::FileMappedPleLookupBackend backend;
+    strix::FileMappedPleEmbeddingLookupBackend backend;
     const auto gather = [&](std::span<const std::uint64_t> order) {
-        // One request carries at most PleHashContract::maximum_heads rows (a token's heads); longer orders go in
+        // One request carries at most PleHistoryHashContract::maximum_heads rows (a token's heads); longer orders go in
         // consecutive requests, as a host batch would issue them.
         std::vector<std::byte> out(order.size() * contract.row_bytes);
-        for (std::size_t first = 0; first < order.size(); first += strix::PleHashContract::maximum_heads) {
-            const auto count = std::min(order.size() - first, strix::PleHashContract::maximum_heads);
+        for (std::size_t first = 0; first < order.size(); first += strix::PleHistoryHashContract::maximum_heads) {
+            const auto count = std::min(order.size() - first, strix::PleHistoryHashContract::maximum_heads);
             const auto handle = backend.start({order.subspan(first, count), contract.row_bytes, &tensor, &runtime});
             backend.finish(handle, std::span<std::byte>(out).subspan(first * contract.row_bytes, count * contract.row_bytes));
         }
@@ -175,9 +175,9 @@ int main() {
         auto tensor = manifest(64, 3, table.size());
         tensor.ggml_type = 7;
         auto runtime = mapping(table);
-        strix::FileMappedPleLookupBackend backend;
+        strix::FileMappedPleEmbeddingLookupBackend backend;
         const std::array<std::uint64_t, 3> ids{2, 0, 2};
-        const strix::PleLookupRequest request{ids, 128, &tensor, &runtime};
+        const strix::PleEmbeddingLookupRequest request{ids, 128, &tensor, &runtime};
         std::array<std::uint16_t, 193> output{};
         output.back() = 0xffffU;
         backend.finish(backend.start(request), std::as_writable_bytes(std::span(output)));
@@ -215,9 +215,9 @@ int main() {
         auto tensor = manifest(64, 3, table.size());
         tensor.ggml_type = 8;
         auto runtime = mapping(table);
-        strix::FileMappedPleLookupBackend backend;
+        strix::FileMappedPleEmbeddingLookupBackend backend;
         const std::array<std::uint64_t, 3> ids{2, 0, 2};
-        const strix::PleLookupRequest request{ids, 128, &tensor, &runtime};
+        const strix::PleEmbeddingLookupRequest request{ids, 128, &tensor, &runtime};
         std::array<std::uint16_t, 193> output{};
         output.back() = 0xffffU;
         backend.finish(backend.start(request), std::as_writable_bytes(std::span(output)));
@@ -248,10 +248,10 @@ int main() {
             write_block(table.data() + bits * 18U, static_cast<std::uint16_t>(bits));
         auto tensor = manifest(32, 65536, table.size());
         auto runtime = mapping(table);
-        strix::FileMappedPleLookupBackend backend;
+        strix::FileMappedPleEmbeddingLookupBackend backend;
         std::array<std::uint64_t, 1> row{};
         std::array<std::uint16_t, 32> output{};
-        strix::PleLookupRequest request{row, 64, &tensor, &runtime};
+        strix::PleEmbeddingLookupRequest request{row, 64, &tensor, &runtime};
         bool all_equal = true;
         for (unsigned int bits = 0; bits < 65536U; ++bits) {
             if ((bits & 0x7c00U) == 0x7c00U) continue;
@@ -286,8 +286,8 @@ int main() {
         auto tensor = manifest(width, rows, table.size());
         auto runtime = mapping(table);
         std::array<std::uint64_t, 3> order{2, 0, 2};
-        strix::PleLookupRequest request{order, output_row, &tensor, &runtime};
-        strix::FileMappedPleLookupBackend backend;
+        strix::PleEmbeddingLookupRequest request{order, output_row, &tensor, &runtime};
+        strix::FileMappedPleEmbeddingLookupBackend backend;
         std::vector<std::byte> guarded(order.size() * output_row + 2, std::byte{0x5a});
         const auto handle = backend.start(request);
         auto destination = std::span(guarded).subspan(1, order.size() * output_row);

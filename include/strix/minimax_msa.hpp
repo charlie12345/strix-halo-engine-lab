@@ -88,7 +88,7 @@ RopeRow rope_row(std::uint64_t position, double theta);
 // In place on one 128 head: Gemma RMS norm with the stored weight w (scale = 1 + w), then neox RoPE.
 //   r = 1 / sqrt(butterfly(lane chain of x*x) / 128 + eps); y_i = (x_i * r) * (1 + w_i);
 //   i < 32: y_i' = fmaf(-y_{i+32}, sin_i, y_i * cos_i), y_{i+32}' = fmaf(y_i, sin_i, y_{i+32} * cos_i).
-void head_norm_rope(float* x, const float* gemma_w, const RopeRow& rope);
+void normalize_and_rotate_heads(float* x, const float* gemma_w, const RopeRow& rope);
 
 // Index block scores of one row at position p (count = p + 1 visible positions): for block b,
 // score_b = max over its visible positions t of dot128(q, k_t) * kScale. keys: [count][128].

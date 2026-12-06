@@ -17,7 +17,7 @@ struct DeviceWindowAcceptPlan {
     std::uint64_t next_position = 0;
     std::uint32_t next_input = 0;
     std::uint32_t accepted = 0;
-    GdnWindowControl commit;
+    GdnRowSpanControl commit;
     bool terminal = true;
 };
 
@@ -37,7 +37,7 @@ struct DeviceWindowStops {
 template<class Select>
 STRIX_WINDOW_ACCEPT_HD constexpr DeviceWindowAcceptPlan plan_device_window_accept(
     std::uint64_t position, std::size_t drafts, std::uint32_t rows, std::uint32_t budget,
-    bool prior_terminal, GdnWindowControl previous, Select select, DeviceWindowStops stop) {
+    bool prior_terminal, GdnRowSpanControl previous, Select select, DeviceWindowStops stop) {
     const auto limit = rows < budget ? rows : budget;
     const auto keep = prior_terminal ? 0U : static_cast<std::uint32_t>(
         greedy_verified_row_count(drafts, limit, select, stop));
@@ -70,7 +70,7 @@ struct MtpContinuationRead {
     const MtpContinuationPacket* packet = nullptr;
     std::uint64_t epoch = 0;
     std::uint32_t token = 0;
-    GdnWindowControl commit{};
+    GdnRowSpanControl commit{};
 };
 
 STRIX_WINDOW_ACCEPT_HD constexpr bool mtp_continuation_matches(

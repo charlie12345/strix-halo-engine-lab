@@ -9,7 +9,7 @@ struct RouteAdapter {
     // next() yields one tile per CTA (iteration 0 only).
     static constexpr bool kSingleTile = true;
     using Tile = IntegerTile;
-    PrefillRoutesView routes;
+    PrefillExpertAssignmentsView routes;
     const signed char* codes;
     const float* deltas;
     unsigned width;

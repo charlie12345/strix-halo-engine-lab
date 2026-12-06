@@ -432,7 +432,7 @@ bool check_weight_reads(HeaderSource& source, const wei::TensorIndex& index) {
 
     wei::microscaled::MatrixView fp4;
     constexpr unsigned expert = 73;
-    if (!expects(text.expert_matrix(19, expert, mini::MiniExpertProjection::gate_up, fp4), wei::Error::ok))
+    if (!expects(text.expert_weight_view(19, expert, mini::MiniExpertProjection::gate_up, fp4), wei::Error::ok))
         return false;
     const auto* fp4_tensor = text.find("model.llm.layers.19.mlp.experts.w13_weight");
     const auto* fp4_scales = text.find("model.llm.layers.19.mlp.experts.w13_weight_scale");
@@ -462,7 +462,7 @@ bool check_weight_reads(HeaderSource& source, const wei::TensorIndex& index) {
     source.stage(fp4.denominator) = {wei::Byte{0}, wei::Byte{0}, wei::Byte{0x80}, wei::Byte{0x40}};  // 4
 
     wei::microscaled::MatrixView fp8;
-    if (!expects(text.expert_matrix(20, expert, mini::MiniExpertProjection::down, fp8), wei::Error::ok))
+    if (!expects(text.expert_weight_view(20, expert, mini::MiniExpertProjection::down, fp8), wei::Error::ok))
         return false;
     const auto* fp8_scales = text.find("model.llm.layers.20.mlp.experts.w2_weight_scale");
     if (!fp8_scales || fp8.format != wei::microscaled::MatrixFormat::mxfp8 ||
@@ -488,9 +488,9 @@ bool check_weight_reads(HeaderSource& source, const wei::TensorIndex& index) {
     if (!expects(packed.load(fp8), wei::Error::ok) || source.payload_reads() != 6 ||
         !expects(packed.decode_row(0, row), wei::Error::ok) || row[0] != 1.0F ||
         !expects(packed.decode_row(1, row), wei::Error::ok) || row[0] != -4.0F ||
-        !expects(text.expert_matrix(24, expert, mini::MiniExpertProjection::down, fp8),
+        !expects(text.expert_weight_view(24, expert, mini::MiniExpertProjection::down, fp8),
                  wei::Error::unsupported_shape) ||
-        !expects(text.expert_matrix(19, 128, mini::MiniExpertProjection::gate_up, fp4),
+        !expects(text.expert_weight_view(19, 128, mini::MiniExpertProjection::gate_up, fp4),
                  wei::Error::unsupported_shape))
         return false;
 

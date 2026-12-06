@@ -84,7 +84,7 @@ def f32_of(t):
     return (q[:, 2:].view(np.int8).astype(np.float32) * d).reshape(shape)
 
 
-def test_ple_q8_projections(tmp):
+def test_ple_q8_weight_projections(tmp):
     hf = os.path.join(tmp, "hf_ple_proj")
     tc = cv.synthetic_hf(hf)
     reference, candidate, receipt = (os.path.join(tmp, name) for name in ("ple_bf16.gguf", "ple_q8.gguf", "ple.json"))
@@ -907,7 +907,7 @@ def test_g5_recipe(tmp):
 
 
 def main():
-    for fn in (test_q8hc_recipe, test_g5_recipe, test_ple_q8_projections, test_kquant_dequant, test_pack_ref_q8_0, test_expert_raise, test_q8_expert_layers, test_take_from, test_ref_tools, test_golden_compare, test_ref_quantizers, test_iq4_nl, test_h32_iq4_nl, test_layout, test_refusals, test_tokenizer_merge_rule):
+    for fn in (test_q8hc_recipe, test_g5_recipe, test_ple_q8_weight_projections, test_kquant_dequant, test_pack_ref_q8_0, test_expert_raise, test_q8_expert_layers, test_take_from, test_ref_tools, test_golden_compare, test_ref_quantizers, test_iq4_nl, test_h32_iq4_nl, test_layout, test_refusals, test_tokenizer_merge_rule):
         with tempfile.TemporaryDirectory() as tmp:
             fn(tmp)
         print("PASS", fn.__name__)

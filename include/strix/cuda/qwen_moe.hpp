@@ -6,8 +6,8 @@
 //
 // Kernels, in stream order (one launch each per layer):
 //   prologue  = prefill_prologue<Bf16=true>        (src/hip_moe_q4k_a8_probe.hip:159, quantize_row :41)
-//   csr       = build_prefill_csr_waves, cap 16     (src/hip_moe_q4k_a8_known_rows.hip:460) + this port's 64-assignment tiles
-//   project   = project_prefill_wmma<Q4K|Q5K,16>    (:860, gate_up_chains :791, SwiGLU + h quantizer :885-909)
+//   csr       = assemble_prefill_row_offsets_waves, cap 16     (src/hip_moe_q4k_a8_known_rows.hip:460) + this port's 64-assignment tiles
+//   project   = project_quantized_prefill_wmma<Q4K|Q5K,16>    (:860, gate_up_chains :791, SwiGLU + h quantizer :885-909)
 //   down      = down_prefill_wmma<Q51|Q80,16>       (:1005, down_chains :957)
 //   merge     = known_moe_prefill_merge_kernel      (src/hip_moe_experts_launcher.hip:2660)
 //   commit    = known_moe_prefill_commit_kernel     (:2684)
@@ -38,7 +38,7 @@ template <class T> struct Strided { T* base = nullptr; std::uint64_t stride = 0;
 
 // CSR workspace (q51_known_rows::scratch_layout equivalent) plus this port's tiles.
 struct Csr {
-    std::uint32_t* summary = nullptr;   // [32] (summary words of build_prefill_csr_waves)
+    std::uint32_t* summary = nullptr;   // [32] (summary words of assemble_prefill_row_offsets_waves)
     std::uint32_t* offsets = nullptr;   // [experts + 1]
     std::uint32_t* touched = nullptr;   // [experts]
     std::uint32_t* rows = nullptr;      // [A]  A = rows * top_k

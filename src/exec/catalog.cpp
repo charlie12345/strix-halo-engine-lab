@@ -231,9 +231,9 @@ constexpr LauncherRef cuda_decode_pick_part_pdl{"strix::cuda::core::head_argmax:
     "src/cuda/core/head_argmax.cuh", "pdl", 1U};
 constexpr LauncherRef cuda_decode_pick_final_pdl_index{"strix::cuda::core::head_argmax::pick_final",
     "src/cuda/core/head_argmax.cuh", "pdl.index", 1U};
-constexpr LauncherRef cuda_decode_gdn_convolution{"strix::cuda_core::gdn_window_convolution",
+constexpr LauncherRef cuda_decode_gdn_convolution{"strix::cuda_core::gdn_row_span_convolution",
     "src/cuda/core/recur_parity.cu", "linear.parity", 1U};
-constexpr LauncherRef cuda_decode_gdn_recurrence{"strix::cuda_core::gdn_window_recurrence",
+constexpr LauncherRef cuda_decode_gdn_recurrence{"strix::cuda_core::gdn_row_span_recurrence",
     "src/cuda/core/recur_parity.cu", "linear.parity", 1U};
 constexpr LauncherRef cuda_decode_attention_scores{"strix::cuda_core::attention_decode_row_phase",
     "src/cuda/core/attn_production.cu", "bf16.linear.scores", 1U};

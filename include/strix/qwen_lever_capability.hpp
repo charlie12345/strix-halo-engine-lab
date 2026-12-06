@@ -17,7 +17,7 @@
 #include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "strix/model_manifest.hpp"
 #include "strix/moe_q4k_a8_runtime.hpp"
-#include "strix/q8_projection_manifest.hpp"
+#include "strix/q8_weight_projection_manifest.hpp"
 #include "strix/qsa_input_prefetch.hpp"
 #include "strix/shared_expert_prefetch.hpp"
 #include "strix/wave_router_contract.hpp"
@@ -323,7 +323,7 @@ inline bool hc_tensor(std::string_view name, std::string_view kind) {
         if (heads != 1U) throw std::invalid_argument("not exactly one output head");
     }, miss, "head-q8");
     c.lm_head_wave8 = c.lm_head_q8 && detail::admits([&] {
-        (void)q8_projection_organization::build_manifest_plan(model, manifest, true, false, false, false);
+        (void)q8_weight_projection_organization::build_manifest_plan(model, manifest, true, false, false, false);
     }, miss, "head-wave8");
     c.gdn_input_q8 = detail::admits([&] {
         if (model.full_attention_interval == 0U || model.hidden_size % 32U)
@@ -336,17 +336,17 @@ inline bool hc_tensor(std::string_view name, std::string_view kind) {
         throw std::invalid_argument("no Q8_0 GDN input projection");
     }, miss, "gdn-in-q8");
     c.gdn_input_wave8 = c.gdn_input_q8 && detail::admits([&] {
-        (void)q8_projection_organization::build_manifest_plan(model, manifest, false, true, false, false);
+        (void)q8_weight_projection_organization::build_manifest_plan(model, manifest, false, true, false, false);
     }, miss, "gdn-in-wave8");
     c.gdn_output_q8 = detail::admits([&] { validate_virtual_q8_gdn_output_manifest(model, manifest); },
         miss, "gdn-out-q8");
     c.gdn_output_wave8 = c.gdn_output_q8 && detail::admits([&] {
-        (void)q8_projection_organization::build_manifest_plan(model, manifest, false, false, true, false);
+        (void)q8_weight_projection_organization::build_manifest_plan(model, manifest, false, false, true, false);
     }, miss, "gdn-out-wave8");
     c.qsa_input_prefetch = detail::admits([&] { (void)qsa_input_prefetch::build_plan(model, manifest); },
         miss, "qsa-in-prefetch");
     c.qsa_output_wave8 = detail::admits([&] {
-        (void)q8_projection_organization::build_manifest_plan(model, manifest, false, false, false, true);
+        (void)q8_weight_projection_organization::build_manifest_plan(model, manifest, false, false, false, true);
     }, miss, "qsa-out-wave8");
     c.shared_expert_prefetch = detail::admits([&] { (void)shared_expert_prefetch::build_plan(model, manifest); },
         miss, "shared-prefetch");
@@ -411,7 +411,7 @@ struct ManifestIndex {
 inline bool shaped(const ManifestTensor* t, std::uint64_t width, std::uint64_t rows) {
     return t && t->dimensions == std::vector<std::uint64_t>{width, rows};
 }
-inline bool q8_matrix(const ManifestTensor* t, std::uint64_t width, std::uint64_t rows) {
+inline bool q8_weight_grid(const ManifestTensor* t, std::uint64_t width, std::uint64_t rows) {
     return shaped(t, width, rows) && t->ggml_type == 8U && width % 32U == 0U &&
         t->byte_size == KnownWindowGeometry::q8_bytes(width, rows);
 }
@@ -437,13 +437,13 @@ inline void require(bool ok, const std::string& what) { if (!ok) throw std::inva
         for (std::uint64_t l = 0; l < model.hidden_layers; ++l) {
             if (!gdn_layer(l)) continue;
             const auto at = "layer " + std::to_string(l);
-            detail::require(detail::q8_matrix(index.find(blk(l, "attn_qkv.weight")), g.hidden, g.gdn_qkv_rows()) &&
-                detail::q8_matrix(index.find(blk(l, "attn_gate.weight")), g.hidden, g.gdn_value_width()) &&
-                detail::q8_matrix(index.find(blk(l, "ssm_out.weight")), g.gdn_value_width(), g.hidden),
+            detail::require(detail::q8_weight_grid(index.find(blk(l, "attn_qkv.weight")), g.hidden, g.gdn_qkv_rows()) &&
+                detail::q8_weight_grid(index.find(blk(l, "attn_gate.weight")), g.hidden, g.gdn_value_width()) &&
+                detail::q8_weight_grid(index.find(blk(l, "ssm_out.weight")), g.gdn_value_width(), g.hidden),
                 at + ": Q8_0 qkv/gate/out at the contract shape");
             for (const char* gate : {"ssm_beta.weight", "ssm_alpha.weight"}) {
                 const auto* t = index.find(blk(l, gate));
-                detail::require(detail::q8_matrix(t, g.hidden, g.gdn_value_heads) ||
+                detail::require(detail::q8_weight_grid(t, g.hidden, g.gdn_value_heads) ||
                     (detail::shaped(t, g.hidden, g.gdn_value_heads) && t->ggml_type == 0U &&
                         t->byte_size == g.gdn_f32_gate_bytes()), at + ": beta/alpha Q8_0 or F32 at the contract shape");
             }
@@ -454,14 +454,14 @@ inline void require(bool ok, const std::string& what) { if (!ok) throw std::inva
         for (std::uint64_t l = 0; l < model.hidden_layers; ++l) {
             if (gdn_layer(l)) continue;
             const auto at = "layer " + std::to_string(l);
-            detail::require(detail::q8_matrix(index.find(blk(l, "attn_q.weight")), g.hidden, g.qsa_q_rows()) &&
-                detail::q8_matrix(index.find(blk(l, "attn_k.weight")), g.hidden, g.qsa_kv_rows()) &&
-                detail::q8_matrix(index.find(blk(l, "attn_v.weight")), g.hidden, g.qsa_kv_rows()) &&
-                detail::q8_matrix(index.find(blk(l, "attn_output.weight")), g.qsa_out_width(), g.hidden),
+            detail::require(detail::q8_weight_grid(index.find(blk(l, "attn_q.weight")), g.hidden, g.qsa_q_rows()) &&
+                detail::q8_weight_grid(index.find(blk(l, "attn_k.weight")), g.hidden, g.qsa_kv_rows()) &&
+                detail::q8_weight_grid(index.find(blk(l, "attn_v.weight")), g.hidden, g.qsa_kv_rows()) &&
+                detail::q8_weight_grid(index.find(blk(l, "attn_output.weight")), g.qsa_out_width(), g.hidden),
                 at + ": Q8_0 attention q/k/v/out at the contract shape");
             const auto* q = index.find(blk(l, "indexer.q_proj.weight"));
             const auto* k = index.find(blk(l, "indexer.k_proj.weight"));
-            const bool q8 = detail::q8_matrix(q, g.hidden, g.index_q_rows()) && detail::q8_matrix(k, g.hidden, g.index_k_rows());
+            const bool q8 = detail::q8_weight_grid(q, g.hidden, g.index_q_rows()) && detail::q8_weight_grid(k, g.hidden, g.index_k_rows());
             const bool bf16 = detail::shaped(q, g.hidden, g.index_q_rows()) && q->ggml_type == 30U &&
                 detail::shaped(k, g.hidden, g.index_k_rows()) && k->ggml_type == 30U;
             detail::require(q8 || bf16, at + ": indexer Q8_0 or BF16 at the contract shape");
@@ -472,9 +472,9 @@ inline void require(bool ok, const std::string& what) { if (!ok) throw std::inva
         for (std::uint64_t l = 0; l < model.hidden_layers; ++l) {
             const auto at = "layer " + std::to_string(l);
             const auto* scalar = index.find(blk(l, "ffn_gate_inp_shexp.weight"));
-            detail::require(detail::q8_matrix(index.find(blk(l, "ffn_gate_shexp.weight")), g.hidden, g.shared_intermediate) &&
-                detail::q8_matrix(index.find(blk(l, "ffn_up_shexp.weight")), g.hidden, g.shared_intermediate) &&
-                detail::q8_matrix(index.find(blk(l, "ffn_down_shexp.weight")), g.shared_intermediate, g.hidden) &&
+            detail::require(detail::q8_weight_grid(index.find(blk(l, "ffn_gate_shexp.weight")), g.hidden, g.shared_intermediate) &&
+                detail::q8_weight_grid(index.find(blk(l, "ffn_up_shexp.weight")), g.hidden, g.shared_intermediate) &&
+                detail::q8_weight_grid(index.find(blk(l, "ffn_down_shexp.weight")), g.shared_intermediate, g.hidden) &&
                 scalar && scalar->dimensions == std::vector<std::uint64_t>{g.hidden} && scalar->ggml_type == 0U &&
                 scalar->byte_size == 4U * g.hidden, at + ": Q8_0 shared expert and F32 scalar gate at the contract shape");
         }
@@ -486,7 +486,7 @@ inline void require(bool ok, const std::string& what) { if (!ok) throw std::inva
     }, p.first_missing, "hyper-rows");
     p.head_rows = detail::admits([&] {
         detail::require(decode.lm_head_q8, "decode virtual Q8 head not admitted");
-        detail::require(detail::q8_matrix(index.find("output.weight"), g.hidden, model.vocab_size),
+        detail::require(detail::q8_weight_grid(index.find("output.weight"), g.hidden, model.vocab_size),
             "Q8_0 head at the contract shape");
     }, p.first_missing, "head-rows");
     return p;
@@ -553,7 +553,7 @@ struct PromptF16 {
     family(kFastPrefillCapQsa, p.qsa_rows, "qsa-rows", {{"qsa_qkv", g.hidden},
         {"qsa_out", g.qsa_out_width(), decode.qsa_output_wave8 ? nullptr : "qsa-out-wave8-not-admitted"}});
     family(kFastPrefillCapShared, p.shared_rows, "shared-rows",
-        {{"shared_gate_up", g.hidden}, {"shared_down", g.shared_intermediate}});
+        {{"shared_expert_gate_and_up", g.hidden}, {"shared_down", g.shared_intermediate}});
     const auto hc = hc_prompt_form(model.hidden_size, model.hc_count, model.hc_lowrank);
     if (p.hyper_rows && hc != HcPromptForm::none) r.families |= kFastPrefillCapHc;
     r.receipt += !p.hyper_rows ? " hc=declined:hyper-rows-not-admitted" :

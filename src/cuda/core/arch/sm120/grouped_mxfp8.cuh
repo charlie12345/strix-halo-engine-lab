@@ -1,8 +1,8 @@
 #pragma once
 // sm_120 body of the grouped MXFP8 expert projection (moeport phase 2 part F, MXFP8 coda layers; docs:
 // wave4/merge/moeport-SPEC.md). Stage layout, policy and coordinate maps: grouped_mxfp8_layout.hpp.
-// Adapted from vLLM (Apache-2.0), Inkling2 sm_120 overlay moe_sm120.py (_mxfp8_gemm: plan-driven grid, BM 16 / 64 / 128 tile
-// table, BK 128, three stages, PDL launch) and mxfp8.py (_mxfp8_block quantiser rule). Our form: mma.sync m16n8k32
+// Plan-driven grid with BM 16 / 64 / 128 tiles (see src/core/NOTICE.md for attribution):
+// BK 128, three stages and PDL launch. The projection uses mma.sync m16n8k32
 // kind::mxf8f6f4.block_scale (E4M3 x E4M3, UE8M0 per 32 inputs, scale_vec::1X) on a cp.async ring, fused epilogue
 // (expert scale x row scale, FP32 or BF16 store), PDL through resident_tail.
 //
@@ -33,7 +33,7 @@ struct Expert {
 // Plan-driven projection. Sorted row s (expert-sorted assignment, plan tile s / tile_rows) reads activation image row
 // row_index[s] (identity when null; padding entries are never read) and writes output + s output_row (FP32 or BF16 elements).
 struct Args {
-    const std::uint32_t* plan{};      // moe_align plan words (grouped_w4a4_layout.hpp plan_*_word), max_ctas tiles
+    const std::uint32_t* plan{};      // expert_tile_assignment plan words (grouped_w4a4_layout.hpp plan_*_word), max_ctas tiles
     const Expert* experts{};
     const std::uint8_t* act_codes{};  // image row i: codes at i K
     const std::uint8_t* act_scales{}; // image row i: scales at i K / 32

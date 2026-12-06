@@ -36,7 +36,7 @@ inline unsigned mini_verify_limit(bool packed) {
 
 // Decode expert form default of the command line (and of a server running its route through the served route lever,
 // kMiniServedCliRoute): the packed one-row form (moe_core::microscaled_r1), whose row bits equal a one-row launch at any
-// cohort width. --grouped-decode selects the grouped tile kernel on the command line and on a CUDA server
+// cohort width. --expert-batch-decode selects the grouped tile kernel on the command line and on a CUDA server
 // (mini_served_packed_decode); a HIP server without the lever or an explicit form keeps its incumbent grouped decode.
 inline constexpr bool kMiniPackedDecodeDefault = true;
 
@@ -52,17 +52,17 @@ constexpr const char* mini_decode_form_name(bool packed_decode) noexcept { retur
 // command line (RTX q36, origin/main: CLI grouped 66.3 vs packed 89.1 tok/s, served C1 66.5 = the grouped form): every
 // decode row runs the packed one-row body at any cohort width (mini_packed_cohort_rows), so every lane's bits equal its
 // lone packed run (cohort-lanes fixture, widths 2..17), and prefill rows keep the grouped tile (mini_resident_chunk_route
-// with grouped_prefill). The CUDA server takes the command line's flags through the same resolver (--grouped-decode = the grouped form for a lone
+// with grouped_prefill). The CUDA server takes the command line's flags through the same resolver (--expert-batch-decode = the grouped form for a lone
 // lane too; naming both is refused). HIP admits an explicit form through the server resolver.
 constexpr bool mini_served_packed_decode(bool hip, bool cli_route, bool packed_flag = false, bool grouped_flag = false) {
     return ::strix::serve::resolve_decode_form(packed_flag, grouped_flag, !hip || cli_route);
 }
 
-inline constexpr auto kMiniGroupedDecodeMinSlots =
-    static_cast<unsigned>(model_data::inkling2_mini::moe::grouped_decode_min_slots);
+inline constexpr auto kMiniExpertBatchDecodeMinSlots =
+    static_cast<unsigned>(model_data::inkling2_mini::moe::expert_batch_decode_min_slots);
 
 constexpr bool mini_packed_decode_for_slots(bool hip, unsigned slots) noexcept {
-    return hip && slots < kMiniGroupedDecodeMinSlots;
+    return hip && slots < kMiniExpertBatchDecodeMinSlots;
 }
 
 using MiniAppendKind = serve::ResidentAppendKind;

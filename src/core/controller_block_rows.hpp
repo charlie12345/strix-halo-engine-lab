@@ -292,7 +292,7 @@ __device__ __forceinline__ void controller_gate_body(const Args& a, unsigned blo
 }
 
 template <unsigned Regs>
-__global__ __launch_bounds__(kThreads) void controller_down_kernel(Args a) {
+__global__ __launch_bounds__(kThreads) void controller_output_projection_kernel(Args a) {
     controller_down_body<Regs>(a, blockIdx.x, nullptr);
 }
 
@@ -354,7 +354,7 @@ inline hipError_t enqueue(const Args& a, hipStream_t stream, unsigned row_limit 
     if (!admits(a, row_limit)) return hipErrorInvalidValue;
     switch (row_regs(a.width)) {
     case InstantiatedShape::regs: {
-        detail::controller_down_kernel<InstantiatedShape::regs><<<dim3(kDownBlocks, a.rows), kThreads, 0, stream>>>(a);
+        detail::controller_output_projection_kernel<InstantiatedShape::regs><<<dim3(kDownBlocks, a.rows), kThreads, 0, stream>>>(a);
         const hipError_t status = hipGetLastError();
         if (status != hipSuccess) return status;
         detail::controller_gate_kernel<InstantiatedShape::regs><<<dim3(a.width / kGateOutputs, a.rows), kThreads, 0, stream>>>(a);

@@ -4,7 +4,7 @@
 //   input norm              engine mm_kernels.hpp rmsnorm_gemma_kernel
 //   post-exchange + router  strix/minimax_moe.hpp post_exchange_row / route_row
 //   index projections       shared MMIDX (per output: fmaf chain over the 6144 inputs, ascending)
-//   MSA                     strix/minimax_msa.hpp head_norm_rope / index_block_scores / select_blocks /
+//   MSA                     strix/minimax_msa.hpp normalize_and_rotate_heads / index_block_scores / select_blocks /
 //                           sparse_attention (K/V/index-key caches BF16, RNE)
 // Build with --fmad=false -prec-div=true -prec-sqrt=true (IEEE division and sqrt, no contraction).
 #include <cuda_runtime.h>

@@ -2795,11 +2795,11 @@ void enqueue_engram_rows_bf16(const std::uint8_t* rows, std::uint32_t row_count,
     hip_check(hipGetLastError(), "Engram bf16 launch");
 }
 
-PrefillRoutes prefill_site_routes(std::uint32_t rows, std::uint32_t groups, std::uint32_t batch_rows) {
+PrefillExpertAssignments prefill_site_routes(std::uint32_t rows, std::uint32_t groups, std::uint32_t batch_rows) {
     require(rows && groups, "prefill site routes");
     std::vector<std::uint32_t> ids(static_cast<std::size_t>(rows) * groups);
     for (std::size_t i = 0; i < ids.size(); ++i) ids[i] = static_cast<std::uint32_t>(i % groups);
-    return build_prefill_routes(ids, rows, groups, groups, groups, batch_rows);
+    return build_prefill_expert_assignments(ids, rows, groups, groups, groups, batch_rows);
 }
 
 void enqueue_q8_0_a8_prefill(const Q8A8PrefillView& v, void* stream) {

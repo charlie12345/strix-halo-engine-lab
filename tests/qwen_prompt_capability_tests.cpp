@@ -252,9 +252,9 @@ int main() try {
             6144ULL / 32ULL * 34ULL * 2560ULL, "FN GDN bytes");
         expect(g.gdn_q8_large_projection_bytes() == 2560ULL / 32ULL * 34ULL * (10240ULL + 6144ULL) +
             6144ULL / 32ULL * 34ULL * 2560ULL, "FN GDN large bytes");
-        const auto qsa_attention = 2560ULL / 32ULL * 34ULL * (12288ULL + 512ULL + 512ULL) + 6144ULL / 32ULL * 34ULL * 2560ULL;
-        expect(g.qsa_projection_bytes() == qsa_attention + 2560ULL / 32ULL * 34ULL * (512ULL + 128ULL), "FN QSA bytes");
-        expect(g.qsa_bf16_indexer_projection_bytes() == qsa_attention + 2560ULL * (512ULL + 128ULL) * 2ULL, "FN QSA bf16 bytes");
+        const auto indexed_key_attention = 2560ULL / 32ULL * 34ULL * (12288ULL + 512ULL + 512ULL) + 6144ULL / 32ULL * 34ULL * 2560ULL;
+        expect(g.qsa_projection_bytes() == indexed_key_attention + 2560ULL / 32ULL * 34ULL * (512ULL + 128ULL), "FN QSA bytes");
+        expect(g.qsa_bf16_indexer_projection_bytes() == indexed_key_attention + 2560ULL * (512ULL + 128ULL) * 2ULL, "FN QSA bf16 bytes");
         expect(g.hyper_projection_bytes(false) == 2ULL * (10240ULL / 32ULL * 34ULL * 320ULL) + 10240ULL * 4ULL * 4ULL &&
             g.hyper_projection_bytes(true) == 2ULL * (10240ULL / 32ULL * 34ULL * 320ULL), "FN hyper bytes");
         expect(g.head_bytes(248320U) == 2560ULL / 32ULL * 34ULL * 248320ULL, "FN head bytes");
@@ -319,7 +319,7 @@ int main() try {
         const auto f16 = qwen_lever::prompt_f16_families(q4, p, full_decode());
         expect(f16.families == strix::kFastPrefillCapF16, "Qwen4: GDN, QSA, shared and HC families handed over");
         for (const char* site : {" gdn_in=engaged", " gdn_out=engaged", " qsa_qkv=engaged", " qsa_out=engaged",
-                 " shared_gate_up=engaged", " shared_down=engaged",
+                 " shared_expert_gate_and_up=engaged", " shared_down=engaged",
                  " hc=launcher-gated:prompt-wmma-geometry+q8-packs+out16-or-output2"})
             expect(f16.receipt.find(site) != std::string::npos, std::string("receipt names") + site + ": " + f16.receipt);
         expect(qwen_lever::prompt_f16_width(64U) && qwen_lever::prompt_f16_width(8192U) && !qwen_lever::prompt_f16_width(0U) &&
@@ -333,7 +333,7 @@ int main() try {
         const auto of = qwen_lever::prompt_f16_families(odd, p, full_decode());
         expect(!(of.families & strix::kFastPrefillCapShared) && (of.families & strix::kFastPrefillCapGdn) &&
             of.receipt.find(" shared_down=declined:width-544") != std::string::npos &&
-            of.receipt.find(" shared_gate_up=declined:family-width") != std::string::npos,
+            of.receipt.find(" shared_expert_gate_and_up=declined:family-width") != std::string::npos,
             "a width the FP16 forms refuse declines the whole launcher family: " + of.receipt);
         // The QSA output reaches launch_dense_f16 on this route only through the decode wave8 Q8_0 output organization
         // (no dense A8): without it the QSA family is declined, so neither receipt nor identity claims FP16 rows.

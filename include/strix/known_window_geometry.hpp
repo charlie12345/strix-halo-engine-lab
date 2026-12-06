@@ -68,14 +68,14 @@ struct KnownWindowGeometry {
     [[nodiscard]] std::uint64_t gdn_q8_large_projection_bytes() const noexcept {
         return q8_bytes(hidden, gdn_qkv_rows() + gdn_value_width()) + q8_bytes(gdn_value_width(), hidden);
     }
-    [[nodiscard]] std::uint64_t qsa_attention_bytes() const noexcept {
+    [[nodiscard]] std::uint64_t indexed_key_attention_bytes() const noexcept {
         return q8_bytes(hidden, qsa_q_rows() + 2U * qsa_kv_rows()) + q8_bytes(qsa_out_width(), hidden);
     }
     [[nodiscard]] std::uint64_t qsa_projection_bytes() const noexcept {
-        return qsa_attention_bytes() + q8_bytes(hidden, index_q_rows() + index_k_rows());
+        return indexed_key_attention_bytes() + q8_bytes(hidden, index_q_rows() + index_k_rows());
     }
     [[nodiscard]] std::uint64_t qsa_bf16_indexer_projection_bytes() const noexcept {
-        return qsa_attention_bytes() + hidden * (index_q_rows() + index_k_rows()) * 2U;
+        return indexed_key_attention_bytes() + hidden * (index_q_rows() + index_k_rows()) * 2U;
     }
     // Q8 down + Q8 up (+ F32 injection unless final) per hyper mixer.
     [[nodiscard]] std::uint64_t hyper_projection_bytes(bool final_mixer) const noexcept {

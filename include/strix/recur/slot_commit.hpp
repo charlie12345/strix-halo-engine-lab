@@ -4,7 +4,7 @@
 
 namespace strix {
 
-struct GdnWindowControl {
+struct GdnRowSpanControl {
     std::uint32_t pending_rows = 0;
     std::uint32_t pending_slot = 0;
 };
@@ -17,7 +17,7 @@ namespace recur {
 #if defined(__HIPCC__) || defined(__CUDACC__)
 __host__ __device__
 #endif
-constexpr GdnWindowControl commit_gdn_slot_prefix(GdnWindowControl previous,
+constexpr GdnRowSpanControl commit_gdn_slot_prefix(GdnRowSpanControl previous,
                                                                std::uint32_t keep) noexcept {
     return {keep, previous.pending_slot ^ static_cast<std::uint32_t>(keep != 0U)};
 }

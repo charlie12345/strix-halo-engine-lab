@@ -51,7 +51,7 @@ struct TensorData {
 TensorData tensors(const strix::ModelContract& m){
     TensorData d;d.manifest.architecture="qwen4_exp";const auto h=m.hidden_size,e=h*m.hc_count,r=m.hc_lowrank;
     d.add("token_embd.weight",strix::TensorRole::embedding,{h,m.vocab_size},{},0.03F);
-    const auto hash=strix::build_ple_hash_contract(m);
+    const auto hash=strix::build_ple_history_hash_contract(m);
     d.add("per_layer_token_embd.weight",strix::TensorRole::ngram_table,{m.ple_head_dim(),hash.minimum_table_rows},{},0.02F,true);
     d.add("blk.0.ple_key.weight",strix::TensorRole::ple_parameter,{m.ple_embed_dim,e},0,0.002F);
     d.add("blk.0.ple_value.weight",strix::TensorRole::ple_parameter,{m.ple_embed_dim,h},0,0.002F);
@@ -120,22 +120,22 @@ struct DeviceModel {
 };
 // Eager control gathers the real resident BF16 table with actual HIP D2H copies;
 // captured execution gathers those same resident bytes directly on the device.
-class ResidentLookup final:public strix::PleLookupBackend {
+class ResidentLookup final:public strix::PleEmbeddingLookupBackend {
 public:
     std::uint64_t implementation_identity()const noexcept override{return 0x47525048544c4f4fULL;}
-    strix::PleLookupHandle start(const strix::PleLookupRequest& r)override{
+    strix::PleEmbeddingLookupHandle start(const strix::PleEmbeddingLookupRequest& r)override{
         expect(!active&&r.table_runtime&&r.table_manifest&&r.table_manifest->ggml_type==30&&r.row_bytes,"resident fixture lookup request");
         table=r.table_runtime->address;row_bytes=r.row_bytes;rows.assign(r.row_ids.begin(),r.row_ids.end());
         for(auto row:rows){expect(row<r.table_runtime->bytes/row_bytes,"resident fixture lookup bounds");}
         active=true;return 1;
     }
-    void finish(strix::PleLookupHandle handle,std::span<std::byte> out)override{
+    void finish(strix::PleEmbeddingLookupHandle handle,std::span<std::byte> out)override{
         expect(active&&handle==1&&out.size()>=rows.size()*row_bytes,"resident fixture lookup completion");
         for(std::size_t i=0;i<rows.size();++i){check(hipMemcpy(out.data()+i*row_bytes,reinterpret_cast<const void*>(table+rows[i]*row_bytes),
             static_cast<std::size_t>(row_bytes),hipMemcpyDeviceToHost),"resident table eager gather");}
         active=false;
     }
-    void cancel(strix::PleLookupHandle)noexcept override{active=false;}
+    void cancel(strix::PleEmbeddingLookupHandle)noexcept override{active=false;}
 private:
     bool active=false;std::uintptr_t table=0;std::uint64_t row_bytes=0;std::vector<std::uint64_t> rows;
 };
@@ -165,7 +165,7 @@ struct Owner final:strix::HipSerialGraphResources {
         access=strix::compile_execution_tensor_access_plan(compiled.execution,manifest,index,requirements);
         resources.scratch=&scratch;resources.model_manifest=&manifest;resources.model_weights=&model_weights->binding;
         resources.tensor_access=&access;resources.session_state_layout=&layout;resources.session_state_memory=&state;
-        if(!graph)resources.ple_lookup=&lookup;
+        if(!graph)resources.ple_embedding_lookup=&lookup;
     }
     const strix::ExecutionRuntimeResources& current()const override{return resources;}
     strix::SerialSessionContext session()const{
@@ -220,7 +220,7 @@ void run(){
     strix::HipSerialGraph graph(captured->compiled,graph_catalog,captured,memory);
     auto es=eager->session(),gs=captured->session();
     expect(eager->device_state()==captured->device_state()&&eager->host_state()==captured->host_state(),"capture must not execute or mutate persistent state");
-    const auto hash=strix::build_ple_hash_contract(m);std::vector<std::uint32_t> history(2,1);
+    const auto hash=strix::build_ple_history_hash_contract(m);std::vector<std::uint32_t> history(2,1);
     const std::array<std::uint32_t,12> tokens{2,3,2,5,1,4,6,6,7,2,3,5};
     std::optional<strix::SerialPrefixCacheEntry> graph_prefix;
     strix::HipSessionSnapshotTransferBackend snapshot_transfer;

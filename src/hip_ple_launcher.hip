@@ -19,7 +19,7 @@
 
 #include "strix/dispatch_resources.hpp"
 #include "strix/prepared_tensor_views.hpp"
-#include "strix/ple_lookup.hpp"
+#include "strix/ple_embedding_lookup.hpp"
 #include "strix/ple_reclaim.hpp"
 #include "strix/ple_gap_witness.hpp"
 #include "strix/ple_staged_gather.hpp"
@@ -101,12 +101,12 @@ struct Warmer {
     std::weak_ptr<ple_reclaim::ResidencyManager::Turn> turn;
     std::uintptr_t table = 0;
     std::uint64_t generation = 0;
-    PleHashContract contract{};
+    PleHistoryHashContract contract{};
     bool source = false, history_valid = false;
-    std::array<std::uint32_t, PleHashContract::maximum_ngram - 1> history{};
+    std::array<std::uint32_t, PleHistoryHashContract::maximum_ngram - 1> history{};
     // The cycle being warmed: row ids of rows [0, rows), queued rows not yet loaded.
-    std::array<std::uint32_t, PleHashContract::maximum_ngram - 1> previous{};
-    std::array<std::uint64_t, 8U * PleHashContract::maximum_heads> ids{};
+    std::array<std::uint32_t, PleHistoryHashContract::maximum_ngram - 1> previous{};
+    std::array<std::uint64_t, 8U * PleHistoryHashContract::maximum_heads> ids{};
     std::uint32_t rows = 0, queued_from = 0, heads = 0;
     bool cycle = false;
     unsigned jobs = 0;   // queued or running warm calls
@@ -201,7 +201,7 @@ void begin(std::uint32_t token) noexcept {
         w.cycle = w.source && w.history_valid && !w.turn.expired();
         if (!w.cycle) return;
         w.previous = w.history; w.rows = 0; w.queued_from = 0; w.heads = w.contract.head_count;
-        if (!w.heads || w.heads > PleHashContract::maximum_heads) { w.cycle = false; return; }
+        if (!w.heads || w.heads > PleHistoryHashContract::maximum_heads) { w.cycle = false; return; }
         ++w.cycles;
         w.add(token);
     } catch (...) { w.cycle = false; }
@@ -216,7 +216,7 @@ void draft(std::uint32_t step, std::uint32_t token) noexcept {
 }
 namespace {
 // launch(): a verify window starts; compares its row ids with the warmed ones and ends the cycle.
-void window(std::span<const PleHashResult> hashes, std::chrono::steady_clock::time_point start) noexcept {
+void window(std::span<const PleHistoryHashResult> hashes, std::chrono::steady_clock::time_point start) noexcept {
     if (!enabled()) return;
     auto& w = warmer();
     const std::lock_guard lock(w.mutex);
@@ -232,7 +232,7 @@ void window(std::span<const PleHashResult> hashes, std::chrono::steady_clock::ti
     w.cycle = false;
 }
 void register_source(const std::shared_ptr<ple_reclaim::ResidencyManager::Turn>& turn, const RuntimeTensorBinding& table,
-    const PleHashContract& contract) noexcept {
+    const PleHistoryHashContract& contract) noexcept {
     if (!enabled()) return;
     auto& w = warmer();
     const std::lock_guard lock(w.mutex);
@@ -240,7 +240,7 @@ void register_source(const std::shared_ptr<ple_reclaim::ResidencyManager::Turn>&
     if (!turn) return;
     w.turn = turn; w.table = table.address; w.generation = table.allocation_generation; w.contract = contract;
 }
-void register_history(const PleHashResult& hash) noexcept {
+void register_history(const PleHistoryHashResult& hash) noexcept {
     if (!enabled()) return;
     auto& w = warmer();
     const std::lock_guard lock(w.mutex);
@@ -1604,11 +1604,11 @@ void validate_small(
     }
 }
 
-struct DevicePleHash {
+struct DevicePleHistoryHash {
     std::uint32_t ngram, heads_per_ngram, heads, width, eos;
     std::uint64_t multipliers[8], offsets[32], vocabularies[32];
 };
-__global__ void graph_ple_gather_kernel(DevicePleHash h, const std::uint16_t* table,
+__global__ void graph_ple_gather_kernel(DevicePleHistoryHash h, const std::uint16_t* table,
     const std::uint32_t* token, const std::uint64_t* position, const std::uint32_t* previous,
     std::uint16_t* gathered, std::uint32_t vocabulary, std::uint64_t context,
     std::uint32_t* status) {
@@ -1645,7 +1645,7 @@ struct PreparedPleLaunch {
     std::uint64_t expanded;
     PleTensors tensors;
     SessionStateAddress ngram_state, conv_state;
-    PleHashContract hash_contract;
+    PleHistoryHashContract hash_contract;
 };
 PreparedPleLaunch prepare_ple_launch(const ExecutionDispatchContext& context, void* user_data) {
     if (context.op !=
@@ -1667,7 +1667,7 @@ PreparedPleLaunch prepare_ple_launch(const ExecutionDispatchContext& context, vo
     if (user_data == nullptr ||
         context.resources == nullptr ||
         ((!current_hip_launch_context() || !current_hip_launch_context()->graph_capture) &&
-        context.resources->ple_lookup == nullptr)) {
+        context.resources->ple_embedding_lookup == nullptr)) {
         throw std::invalid_argument(
             "HIP PLE requires config and lookup backend");
     }
@@ -1776,7 +1776,7 @@ PreparedPleLaunch prepare_ple_launch(const ExecutionDispatchContext& context, vo
     }
 
     const auto hash_contract =
-        build_ple_hash_contract(
+        build_ple_history_hash_contract(
             config.model);
 
     return {&config, input, output, temporary, workspace_layout, expanded, tensors,
@@ -1790,7 +1790,7 @@ void preflight_ple(const ExecutionDispatchContext& context, void* user_data) {
     // finish the single pending backend lookup during metadata admission.
     if (prepared.config->upload_pool || prepared.config->enable_owned_event_upload)
         throw std::invalid_argument("known window PLE requires synchronous upload without an event pool");
-    if (!dynamic_cast<FileMappedPleLookupBackend*>(context.resources->ple_lookup))
+    if (!dynamic_cast<FileMappedPleEmbeddingLookupBackend*>(context.resources->ple_embedding_lookup))
         throw std::invalid_argument("known window PLE currently admits the synchronous file-mapped backend only");
     const auto& table = *prepared.tensors.table.manifest;
     const auto& binding = *prepared.tensors.table.runtime;
@@ -1805,8 +1805,8 @@ void preflight_ple(const ExecutionDispatchContext& context, void* user_data) {
     if (!stored_row_bytes || table.dimensions[1] > std::numeric_limits<std::uint64_t>::max() / stored_row_bytes ||
         table.byte_size < table.dimensions[1] * stored_row_bytes || binding.bytes < table.byte_size)
         throw std::invalid_argument("known window PLE declared table rows exceed the retained mapping");
-    if (context.resources->ple_hash_contract) {
-        const auto& a = *context.resources->ple_hash_contract;
+    if (context.resources->ple_history_hash_contract) {
+        const auto& a = *context.resources->ple_history_hash_contract;
         const auto& b = prepared.hash_contract;
         if (a.ngram_size != b.ngram_size || a.heads_per_ngram != b.heads_per_ngram ||
             a.head_count != b.head_count || a.head_dim != b.head_dim || a.eos_token_id != b.eos_token_id ||
@@ -1815,7 +1815,7 @@ void preflight_ple(const ExecutionDispatchContext& context, void* user_data) {
             throw std::invalid_argument("known window PLE prefetch hash contract differs from the selected launcher");
     }
     const auto bytes = static_cast<std::uint64_t>(prepared.hash_contract.head_count) * prepared.hash_contract.row_bytes;
-    if (bytes != prepared.workspace_layout.gathered_bytes || bytes > PleHashContract::maximum_heads * 512ULL)
+    if (bytes != prepared.workspace_layout.gathered_bytes || bytes > PleHistoryHashContract::maximum_heads * 512ULL)
         throw std::invalid_argument("PLE gathered upload does not match its exact workspace region");
 }
 
@@ -2050,10 +2050,10 @@ void launch_ple(const ExecutionDispatchContext& context, void* user_data) {
     alignas(64)
     std::array<
         std::byte,
-        PleHashContract::maximum_heads * 512>
+        PleHistoryHashContract::maximum_heads * 512>
         host_staging{};
 
-    PleHashResult hash;
+    PleHistoryHashResult hash;
     const auto* graph = current_hip_launch_context();
     if (graph && graph->graph_capture) {
         if (!config.enable_resident_graph || config.upload_pool || config.enable_owned_event_upload ||
@@ -2068,7 +2068,7 @@ void launch_ple(const ExecutionDispatchContext& context, void* user_data) {
     const int gap_pair = ple_gap::eager_site().begin(hip_execution_stream());
     if (gap_pair >= 0) { gap_activity.emplace(); gap_scope.emplace(false, &*gap_activity); }
     auto& backend =
-        *context.resources->ple_lookup;
+        *context.resources->ple_embedding_lookup;
 
     if (context.resources->ple_prefetch != nullptr &&
         context.resources->ple_prefetch->active) {
@@ -2081,7 +2081,7 @@ void launch_ple(const ExecutionDispatchContext& context, void* user_data) {
                 "PLE prefetched lookup exceeds fixed host staging");
         }
         hash =
-            finish_ple_lookup_prefetch(
+            finish_ple_embedding_lookup_prefetch(
                 context.input_token_id,
                 context.position,
                 backend,
@@ -2093,7 +2093,7 @@ void launch_ple(const ExecutionDispatchContext& context, void* user_data) {
     } else {
         std::array<
             std::uint32_t,
-            PleHashContract::maximum_ngram - 1>
+            PleHistoryHashContract::maximum_ngram - 1>
             previous{};
         const auto context_count =
             static_cast<std::size_t>(
@@ -2122,7 +2122,7 @@ void launch_ple(const ExecutionDispatchContext& context, void* user_data) {
                     previous.data(),
                     context_count));
 
-        PleLookupRequest lookup;
+        PleEmbeddingLookupRequest lookup;
         lookup.row_ids =
             std::span<const std::uint64_t>(
                 hash.row_ids.data(),
@@ -2144,7 +2144,7 @@ void launch_ple(const ExecutionDispatchContext& context, void* user_data) {
                 "PLE lookup exceeds fixed host staging");
         }
 
-        PleLookupHandle handle = 0;
+        PleEmbeddingLookupHandle handle = 0;
         try {
             handle =
                 backend.start(
@@ -2193,7 +2193,7 @@ void launch_ple(const ExecutionDispatchContext& context, void* user_data) {
         validate_graph_ple_bindings(hash_contract, graph->vocabulary_size, graph->context_tokens,
             *tensors.table.runtime, graph->arguments, graph->status, gathered_view,
             graph->ngram_input, graph->ngram_output);
-        DevicePleHash h{};
+        DevicePleHistoryHash h{};
         h.ngram = hash_contract.ngram_size; h.heads_per_ngram = hash_contract.heads_per_ngram;
         h.heads = hash_contract.head_count; h.width = hash_contract.head_dim; h.eos = hash_contract.eos_token_id;
         std::copy_n(hash_contract.multipliers.begin(), 8, h.multipliers);
@@ -2315,7 +2315,7 @@ std::uint64_t implementation_identity(
 }
 
 }  // namespace
-void testing::enqueue_ple_q8_projection(bool wave8,const std::uint16_t* input,const void* q8,std::uint32_t input_width,
+void testing::enqueue_ple_q8_weight_projection(bool wave8,const std::uint16_t* input,const void* q8,std::uint32_t input_width,
     std::uint32_t output_width,float* output,void* stream) {
     const auto s=static_cast<hipStream_t>(stream);
     if(wave8) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, project_wave8_q8_bf16_to_fp32_kernel,dim3((output_width+7U)/8U),dim3(256),0,s,input,q8,input_width,output_width,output);
@@ -2597,9 +2597,9 @@ bool testing::enqueue_ple_projection_pair(int mode, const std::uint16_t* input, 
     // Same per-row arithmetic as the production narrow remainder. Leave it out
     // of the candidate; no speculative row padding or masked arithmetic.
     for (; first < rows; ++first) {
-        testing::enqueue_ple_q8_projection(true, input + std::uint64_t{first} * input_stride,
+        testing::enqueue_ple_q8_weight_projection(true, input + std::uint64_t{first} * input_stride,
             key_weights, width, key_outputs, keys + std::uint64_t{first} * key_stride, stream);
-        testing::enqueue_ple_q8_projection(true, input + std::uint64_t{first} * input_stride,
+        testing::enqueue_ple_q8_weight_projection(true, input + std::uint64_t{first} * input_stride,
             value_weights, width, value_outputs, values + std::uint64_t{first} * value_stride, stream);
     }
     check_hip(hipGetLastError(), "PLE pair fixture launch");
@@ -2624,14 +2624,14 @@ static void report_prefill_ple_host_span(const char* phase, std::uint64_t first,
 }
 
 // Gathers rows (heads row ids each) from the file-mapped table into staging + r * stride on up to 8 threads, each with
-// its own stateless FileMappedPleLookupBackend: the same calls as the launch path's deferred gather.
+// its own stateless FileMappedPleEmbeddingLookupBackend: the same calls as the launch path's deferred gather.
 static void gather_staged_rows(std::byte* staging, std::uint64_t stride, std::uint64_t first,
     std::span<const std::uint32_t> row_ids, std::uint32_t heads,
     std::uint64_t row_bytes, TensorPair table, std::uint64_t* majflt,
     const ple_reclaim::Prefetcher::PromptSource* source = nullptr,
     const std::shared_ptr<ple_reclaim::ResidencyManager::Turn>& turn = {},
     std::size_t worker_limit = 0) {
-    if (!heads || heads > PleHashContract::maximum_heads || row_ids.size() % heads || heads * row_bytes > stride)
+    if (!heads || heads > PleHistoryHashContract::maximum_heads || row_ids.size() % heads || heads * row_bytes > stride)
         throw std::invalid_argument("PLE staged gather geometry is invalid");
     const auto rows = row_ids.size() / heads;
     const bool timing = prefill_ple_timing_enabled();
@@ -2642,13 +2642,13 @@ static void gather_staged_rows(std::byte* staging, std::uint64_t stride, std::ui
     std::vector<std::uint64_t> faults(workers, 0);
     const auto gather = [&](std::size_t worker) {
         try {
-            FileMappedPleLookupBackend local;
+            FileMappedPleEmbeddingLookupBackend local;
             local.bind_residency(turn);
             if (source) local.bind_prompt_source(source->view, source->table, source->offset);
-            std::array<std::uint64_t, PleHashContract::maximum_heads> ids{};
+            std::array<std::uint64_t, PleHistoryHashContract::maximum_heads> ids{};
             for (std::size_t r = worker; r < rows; r += workers) {
                 for (std::uint32_t h = 0; h < heads; ++h) ids[h] = row_ids[r * heads + h];
-                PleLookupRequest lookup;
+                PleEmbeddingLookupRequest lookup;
                 lookup.row_ids = std::span<const std::uint64_t>(ids.data(), heads);
                 lookup.row_bytes = row_bytes;
                 lookup.table_manifest = table.manifest;
@@ -2689,7 +2689,7 @@ struct HipPleKnownWindow::Impl {
     q8_rows::LaneBuffer batch_rows; // barrier-ordered scratch owned by this window
     float* gates = nullptr;         // prefill: every row's stream gates (rows-form tail)
     std::uintptr_t conv_address = 0, ngram_address = 0;
-    std::vector<PleHashResult> hashes;
+    std::vector<PleHistoryHashResult> hashes;
     // STRIX_PLE_RECLAIMABLE c1 (src/ple_reclaim.cpp): a worker gathers the next prompt block's rows into the idle
     // staging slot while the GPU runs the current block; the next launch joins it and uses the slot only if every
     // row id it hashes equals the worker's (same rows, same gather, same staging bytes).
@@ -2990,7 +2990,7 @@ struct HipPleKnownWindow::Impl {
     std::vector<PreparedPleLaunch> prepare(std::span<const ExecutionDispatchContext> spans) {
         if (spans.empty() || spans.size() > max_rows)
             throw std::invalid_argument("known-window PLE row count exceeds its staging");
-        if (!spans[0].resources || !spans[0].resources->ple_lookup)
+        if (!spans[0].resources || !spans[0].resources->ple_embedding_lookup)
             throw std::invalid_argument("known-window PLE requires a host lookup backend");
         std::vector<PreparedPleLaunch> out;
         out.reserve(spans.size());
@@ -2999,8 +2999,8 @@ struct HipPleKnownWindow::Impl {
         const auto same_sources = [](const ExecutionRuntimeResources* a, const ExecutionRuntimeResources* b) {
             return a == b || (a && b && a->model_manifest == b->model_manifest && a->model_weights == b->model_weights &&
                 a->tensor_access == b->tensor_access && a->session_state_layout == b->session_state_layout &&
-                a->session_state_memory == b->session_state_memory && a->ple_lookup == b->ple_lookup &&
-                a->ple_hash_contract == b->ple_hash_contract && a->distributed_stage == b->distributed_stage);
+                a->session_state_memory == b->session_state_memory && a->ple_embedding_lookup == b->ple_embedding_lookup &&
+                a->ple_history_hash_contract == b->ple_history_hash_contract && a->distributed_stage == b->distributed_stage);
         };
         for (std::size_t r = 0; r < spans.size(); ++r) {
             const bool shared = r > 0U && (prefill || (same_sources(spans[r].resources, spans[0].resources) &&
@@ -3030,7 +3030,7 @@ struct HipPleKnownWindow::Impl {
             if (spans[r].position != spans[0].position + r || b.conv_state.address != a.conv_state.address ||
                 b.conv_state.bytes != a.conv_state.bytes || b.ngram_state.address != a.ngram_state.address ||
                 b.tensors.table.runtime != a.tensors.table.runtime ||
-                spans[r].resources->ple_lookup != spans[0].resources->ple_lookup)
+                spans[r].resources->ple_embedding_lookup != spans[0].resources->ple_embedding_lookup)
                 throw std::invalid_argument("known-window PLE rows do not share one ordered session");
         }
         if (out[0].conv_state.bytes < conv_bytes)
@@ -3049,7 +3049,7 @@ HipPleKnownWindow::HipPleKnownWindow(const ModelContract& model, HipActivationSt
     w.prefill = prefill;
     w.config.model = model; w.config.activation = activation; validate_config(w.config);
     w.max_rows = max_rows;
-    w.stride = PleHashContract::maximum_heads * 512ULL;
+    w.stride = PleHistoryHashContract::maximum_heads * 512ULL;
     w.conv_bytes = static_cast<std::uint64_t>(model.hidden_size * model.hc_count) *
         (model.ple_conv_kernel_size - 1ULL) * model.ngram_size * model.bytes_bf16;
     for (std::size_t i = 0; i < 2; ++i) {
@@ -3075,12 +3075,12 @@ HipPleKnownWindow::HipPleKnownWindow(const ModelContract& model, HipActivationSt
     // setup task only; the prompt ids and capped direct lookahead already exist.
     auto* reclaim = ple_reclaim::active();
     if (prefill && prime_resources && prime_resources->model_manifest && prime_resources->model_weights &&
-        prime_resources->ple_hash_contract && reclaim && reclaim->claim_stage_prime()) {
+        prime_resources->ple_history_hash_contract && reclaim && reclaim->claim_stage_prime()) {
         const auto& tensors = prime_resources->model_manifest->tensors;
         for (std::size_t i = 0; i < tensors.size(); ++i) if (tensors[i].role == TensorRole::ngram_table) {
             const auto* runtime = find_runtime_tensor_binding(*prime_resources->model_weights, static_cast<std::uint32_t>(i));
             if (!runtime) throw std::invalid_argument("PLE setup prime lacks its actual table binding");
-            w.start_rolling_stage(reclaim, reclaim->prompt_begin(), prime_resources->ple_hash_contract->row_bytes, {&tensors[i], runtime});
+            w.start_rolling_stage(reclaim, reclaim->prompt_begin(), prime_resources->ple_history_hash_contract->row_bytes, {&tensors[i], runtime});
             break;
         }
     }
@@ -3094,7 +3094,7 @@ void HipPleKnownWindow::preflight(std::span<const ExecutionDispatchContext> rows
     // Start its copy while the preflight and earlier GPU steps are still ahead.
     auto* reclaim = ple_reclaim::active();
     if (impl_->prefill && reclaim && rows[0].position == reclaim->prompt_begin() && reclaim->rolling() && !impl_->stage.active) {
-        const auto* backend = dynamic_cast<FileMappedPleLookupBackend*>(rows[0].resources->ple_lookup);
+        const auto* backend = dynamic_cast<FileMappedPleEmbeddingLookupBackend*>(rows[0].resources->ple_embedding_lookup);
         if (backend && !(rows[0].resources->ple_prefetch && rows[0].resources->ple_prefetch->active)) {
             const auto turn = backend->residency();
             impl_->start_rolling_stage(reclaim, reclaim->prompt_begin(), prepared[0].hash_contract.row_bytes, prepared[0].tensors.table, turn);
@@ -3104,13 +3104,13 @@ void HipPleKnownWindow::preflight(std::span<const ExecutionDispatchContext> rows
 
 void HipPleKnownWindow::stage_serve(std::span<const ExecutionDispatchContext> rows) {
     auto& w=*impl_;
-    static const bool enabled=strix::envcfg::flag("STRIX_PLE_STAGE_SERVE", true);
+    static const bool enabled=strix::envcfg::flag("STRIX_PLE_PREPARED_ROWS_SERVE", true);
     if(!enabled || !w.prefill || rows.size()<32U || ple_reclaim::active() || w.stage.active) return;
     const auto workers=ple_detail::serve_stage_workers(std::thread::hardware_concurrency());
     if(!workers) return;
     const char* copy=::strix::levers::raw("STRIX_MODEL_COPY_ALL");
     if(copy && copy[0] && copy[0]!='0') return;
-    auto* backend=dynamic_cast<FileMappedPleLookupBackend*>(rows[0].resources->ple_lookup);
+    auto* backend=dynamic_cast<FileMappedPleEmbeddingLookupBackend*>(rows[0].resources->ple_embedding_lookup);
     if(!backend || backend->residency() || (rows[0].resources->ple_prefetch && rows[0].resources->ple_prefetch->active)) return;
     const auto prepared=w.prepare(rows);
     const auto& p=prepared[0];
@@ -3130,10 +3130,10 @@ void HipPleKnownWindow::stage_serve(std::span<const ExecutionDispatchContext> ro
         const bool timing = prefill_ple_timing_enabled();
         const auto hash_begin = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const auto context_count=static_cast<std::size_t>(w.config.model.ngram_size-1ULL);
-        std::array<std::uint32_t,PleHashContract::maximum_ngram-1> previous{};
+        std::array<std::uint32_t,PleHistoryHashContract::maximum_ngram-1> previous{};
         if(!st.first) std::fill_n(previous.begin(),context_count,static_cast<std::uint32_t>(w.config.model.ple_eos_token_id));
         else std::memcpy(previous.data(),reinterpret_cast<const void*>(p.ngram_state.address),context_count*sizeof(std::uint32_t));
-        st.row_ids.clear();st.row_ids.reserve(rows.size()*PleHashContract::maximum_heads);
+        st.row_ids.clear();st.row_ids.reserve(rows.size()*PleHistoryHashContract::maximum_heads);
         for(const auto& row:rows) {
             const auto hash=hash_ple_token(p.hash_contract,row.input_token_id,
                 std::span<const std::uint32_t>(previous.data(),context_count));
@@ -3171,10 +3171,10 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
     lap("prepare");
     const auto prepared_at = std::chrono::steady_clock::now();
     const auto& contract = prepared[0].hash_contract;
-    auto& backend = *rows[0].resources->ple_lookup;
+    auto& backend = *rows[0].resources->ple_embedding_lookup;
     auto* prefetch = rows[0].resources->ple_prefetch;
     const auto context_count = static_cast<std::size_t>(w.config.model.ngram_size - 1ULL);
-    std::array<std::uint32_t, PleHashContract::maximum_ngram - 1> previous{};
+    std::array<std::uint32_t, PleHistoryHashContract::maximum_ngram - 1> previous{};
     if (rows[0].position == 0)
         std::fill_n(previous.begin(), context_count, static_cast<std::uint32_t>(w.config.model.ple_eos_token_id));
     else
@@ -3216,7 +3216,7 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
             catch (...) { std::fprintf(stderr, "ple-reclaim: staged gather failed; gathering inline\n"); }
         }
     }
-    const auto* staged_backend = dynamic_cast<FileMappedPleLookupBackend*>(&backend);
+    const auto* staged_backend = dynamic_cast<FileMappedPleEmbeddingLookupBackend*>(&backend);
     const auto staged_turn = staged_backend ? staged_backend->residency() : nullptr;
     const bool same_stage_turn = staged_turn ? w.stage.turn_id == staged_turn->id() && w.stage.epoch == staged_turn->epoch()
         : w.stage.turn_id == 0U;
@@ -3237,8 +3237,8 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
     // Prefill blocks on the file-mapped backend: the n-gram hashes chain row to row, but each row's
     // gather (IQ4_NL decode to BF16) is independent, so the rows are hashed in order on this thread and
     // gathered by up to 8 threads, each with its own stateless file-mapped backend.
-    static const std::uint64_t mapped_identity = FileMappedPleLookupBackend{}.implementation_identity();
-    auto* const mapped_backend = dynamic_cast<FileMappedPleLookupBackend*>(&backend);
+    static const std::uint64_t mapped_identity = FileMappedPleEmbeddingLookupBackend{}.implementation_identity();
+    auto* const mapped_backend = dynamic_cast<FileMappedPleEmbeddingLookupBackend*>(&backend);
     const auto source_turn = mapped_backend ? mapped_backend->residency() : nullptr;
     const bool leased_prompt = source_turn && w.prefill && source_turn->prompt();
     const bool leased_verify = source_turn && !w.prefill;
@@ -3266,12 +3266,12 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
         tokens.reserve(rows.size());
         for (const auto& row : rows) tokens.push_back(row.input_token_id);
         hash_ple_tokens(contract, tokens, std::span<const std::uint32_t>(previous.data(), context_count),
-            std::span<PleHashResult>(w.hashes.data(), rows.size()));
+            std::span<PleHistoryHashResult>(w.hashes.data(), rows.size()));
     }
     bool first_row_consumed = false;
     for (std::size_t r = 0; r < rows.size(); ++r) {
         auto* destination = staging + r * w.stride;
-        PleHashResult hash;
+        PleHistoryHashResult hash;
         if ((parallel || leased_verify) && !(r == 0 && prefetch && prefetch->active)) {
             hash = parallel_hash ? w.hashes[r] : hash_ple_token(contract, rows[r].input_token_id,
                 std::span<const std::uint32_t>(previous.data(), context_count));
@@ -3280,7 +3280,7 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
             deferred.push_back(r);
         } else if (r == 0 && prefetch && prefetch->active) {
             if (prefetch->lookup_bytes > w.stride) throw std::overflow_error("PLE prefetched lookup exceeds window staging");
-            hash = finish_ple_lookup_prefetch(rows[0].input_token_id, rows[0].position, backend, *prefetch,
+            hash = finish_ple_embedding_lookup_prefetch(rows[0].input_token_id, rows[0].position, backend, *prefetch,
                 std::span<std::byte>(destination, static_cast<std::size_t>(prefetch->lookup_bytes)));
             first_row_consumed = true;
         } else {
@@ -3288,12 +3288,12 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
                 std::span<const std::uint32_t>(previous.data(), context_count));
             const auto bytes = static_cast<std::uint64_t>(hash.row_count) * contract.row_bytes;
             if (bytes > w.stride) throw std::overflow_error("PLE lookup exceeds window staging");
-            PleLookupRequest lookup;
+            PleEmbeddingLookupRequest lookup;
             lookup.row_ids = std::span<const std::uint64_t>(hash.row_ids.data(), hash.row_count);
             lookup.row_bytes = contract.row_bytes;
             lookup.table_manifest = prepared[r].tensors.table.manifest;
             lookup.table_runtime = prepared[r].tensors.table.runtime;
-            PleLookupHandle handle = 0;
+            PleEmbeddingLookupHandle handle = 0;
             try {
                 handle = backend.start(lookup);
                 backend.finish(handle, std::span<std::byte>(destination, static_cast<std::size_t>(bytes)));
@@ -3307,7 +3307,7 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
     }
     if (stage_candidate && (reclaim || w.stage.serve) && parallel &&
         w.stage.row_bytes == contract.row_bytes && w.stage.table_runtime == prepared[0].tensors.table.runtime) {
-        const auto hashes=std::span<const PleHashResult>(w.hashes.data(),rows.size());
+        const auto hashes=std::span<const PleHistoryHashResult>(w.hashes.data(),rows.size());
         if(w.stage.serve) {
             reclaim_receipt.staged_rows=ple_detail::accept_serve_staged_gather(w.stage.source,needed,
                 hashes,w.stage.heads,w.stage.row_ids,first_row_consumed,deferred);
@@ -3316,7 +3316,7 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
     }
     const auto host_hash_end = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     lap("hash");
-    if (!w.prefill) ple_window_warm::window(std::span<const PleHashResult>(w.hashes.data(), rows.size()), launch_start);
+    if (!w.prefill) ple_window_warm::window(std::span<const PleHistoryHashResult>(w.hashes.data(), rows.size()), launch_start);
     const auto hash_end = block_stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (block_stats) reclaim_receipt.hash_ns = static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(hash_end - reclaim_t0).count());
@@ -3335,14 +3335,14 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
         std::vector<std::exception_ptr> errors(workers);
         const auto gather = [&](std::size_t worker) {
             try {
-                FileMappedPleLookupBackend local;
+                FileMappedPleEmbeddingLookupBackend local;
                 local.bind_residency(source_turn);
                 if (source.view) local.bind_prompt_source(source.view, source.table, source.offset);
                 for (std::size_t i = worker; i < deferred.size(); i += workers) {
                     const auto r = deferred[i];
                     if (r < first || r >= last) continue;
                     const auto& hash = w.hashes[r];
-                    PleLookupRequest lookup;
+                    PleEmbeddingLookupRequest lookup;
                     lookup.row_ids = std::span<const std::uint64_t>(hash.row_ids.data(), hash.row_count);
                     lookup.row_bytes = contract.row_bytes;
                     lookup.table_manifest = prepared[r].tensors.table.manifest;
@@ -3414,7 +3414,7 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
             for (std::size_t r = 0; r < rows.size(); ++r)
                 ids.insert(ids.end(), w.hashes[r].row_ids.begin(), w.hashes[r].row_ids.begin() + w.hashes[r].row_count);
             source_turn->observe(rows[0].position, ids, reclaim_receipt.gather_ns, minflt, majflt);
-        } else reclaim->on_gather(rows[0].position, std::span<const PleHashResult>(w.hashes.data(), rows.size()), reclaim_receipt);
+        } else reclaim->on_gather(rows[0].position, std::span<const PleHistoryHashResult>(w.hashes.data(), rows.size()), reclaim_receipt);
     }
     if (!w.prefill) {
         // STRIX_CYCLE_TIMING=1: host time of a window's PLE prepare + hash + gather, printed at exit.

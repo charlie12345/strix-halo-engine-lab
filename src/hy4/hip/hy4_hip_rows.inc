@@ -109,7 +109,7 @@ void allocate_verify() {
         vr.usums = alloc<std::uint8_t>(R * (L / 32U) * 4U); vr.upout = alloc<std::uint8_t>(R * K * 2U * I * 4U);
         vr.udcodes = alloc<std::uint8_t>(R * K * I); vr.uddeltas = alloc<std::uint8_t>(R * K * (I / 32U) * 4U);
         vr.udsums = alloc<std::uint8_t>(R * K * (I / 32U) * 4U);
-        const auto plan_bytes = strix::moe_core::grouped_decode::selected()
+        const auto plan_bytes = strix::moe_core::expert_batch_decode::selected()
             ? a8::compact_union_plan_bytes(vr.max, c.top_k, c.experts) : 0U;
         vr.uplan = alloc<std::uint8_t>(std::max<std::size_t>(plan_bytes, strix::moe::expert_union::plan_bytes));
     }
@@ -558,7 +558,7 @@ void expert_rows_union(std::uint32_t l, std::uint32_t R, const std::uint32_t* ro
     const std::uint32_t* const sid = row_ids != nullptr ? row_ids : vr.ids;
     float* const raw = raw_out != nullptr ? raw_out : vr.rawdots;
     const std::uint64_t K = nk, I = c.expert_ff, L = c.latent, n = R;
-    const bool compact = strix::moe_core::grouped_decode::selected();
+    const bool compact = strix::moe_core::expert_batch_decode::selected();
     const auto layout = compact ? a8::UnionPlanLayout::compact : a8::UnionPlanLayout::row_mask;
     const auto plan = dev(vr.uplan, compact ? a8::compact_union_plan_bytes(R, nk, c.experts)
                                           : strix::moe::expert_union::plan_bytes);
@@ -638,7 +638,7 @@ void ffn_vrows(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f
                 experts_dense(wg, t(blk(l, "ffn_up_exps.weight")), t(blk(l, "ffn_down_exps.weight")), vr.z + r * L, vr.ids + r * K,
                               vr.rawdots + r * K * L);
         else if (vr.expert_union && R > 1U && wg.type == 12U && kquant_down) {
-            const auto width = strix::moe_core::grouped_decode::selected() ? R : strix::moe::expert_union::max_rows;
+            const auto width = strix::moe_core::expert_batch_decode::selected() ? R : strix::moe::expert_union::max_rows;
             for (std::uint32_t base = 0; base < R; base += width) {
                 const auto at = std::size_t{base};
                 expert_rows_union(l, std::min(width, R - base), vr.ids + at * K, c.top_k,
@@ -824,7 +824,7 @@ void ffn_vrows_tp(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f, this ra
             for (std::uint32_t r = 0; r < R; ++r)
                 experts_dense(wg, t(blk(l, "ffn_up_exps.weight")), wdt, vr.z + r * L, tp.tids + r * Ks, mine + std::size_t{r} * Ks * L, Ks);
         else if (vr.expert_union && R > 1U && wg.type == 12U && kquant_down) {
-            const auto width = strix::moe_core::grouped_decode::selected() ? R : strix::moe::expert_union::max_rows;
+            const auto width = strix::moe_core::expert_batch_decode::selected() ? R : strix::moe::expert_union::max_rows;
             for (std::uint32_t base = 0; base < R; base += width) {
                 const auto at = std::size_t{base};
                 expert_rows_union(l, std::min(width, R - base), tp.tids + at * Ks, Ks,

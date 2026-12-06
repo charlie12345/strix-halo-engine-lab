@@ -1,7 +1,7 @@
 // GSQ routed experts in the fast prefill profile (fast-prefill-f16wmma-v1). Included by
 // hip_moe_q4k_a8_known_rows.hip after hip_moe_gsq_weights.inc (the weight decoders), inside its anonymous namespace.
 //
-// The GSQ gate/up and down weights enter the FP16 WMMA tiles of project_prefill_f16x / down_prefill_f16x under
+// The GSQ gate/up and down weights enter the FP16 WMMA tiles of project_quantized_prefill_f16x / down_prefill_f16x under
 // the profile's rule: each weight value is formed in FP32 as the GSQ group decomposition defines it and rounded
 // once to FP16 inside the kernel. Everything else is those kernels': CSR batches (64, or 128 with tune bit 1),
 // the A staging (BF16 input scaled by 2^s and rounded to FP16, or the prologue's FP16 image with bit 4; h scaled
@@ -23,9 +23,9 @@
 // Tunes: bits 1 (batch-major) and 4 (A16 image) as production; diagnostic bits 256 (no WMMA), 512 (raw words
 // staged), 1024 (no global loads). The layout-only bits 0, 2, 3 and the dequantization bit 6 have no GSQ form and
 // map to the default layout (results are the same bytes either way).
-// Gate/up of one CSR batch for Columns/2 outputs of both matrices (project_prefill_f16x with GSQ weights).
+// Gate/up of one CSR batch for Columns/2 outputs of both matrices (project_quantized_prefill_f16x with GSQ weights).
 template<std::uint32_t G,unsigned Tune>
-__global__ __launch_bounds__(F16Tile<Tune>::Threads) void project_prefill_f16g(const unsigned char* gate,const unsigned char* up,PrefillRows view,
+__global__ __launch_bounds__(F16Tile<Tune>::Threads) void project_quantized_prefill_f16g(const unsigned char* gate,const unsigned char* up,PrefillRows view,
     unsigned hidden,unsigned outputs,const uint4* a16) {
     constexpr bool H32=G==moe_core::h32::gguf_type;
     constexpr auto Storage=H32?gsq_a8::type_iq4_nl:G;

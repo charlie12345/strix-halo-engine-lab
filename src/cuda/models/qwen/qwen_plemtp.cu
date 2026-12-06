@@ -42,7 +42,7 @@ __host__ __device__ __forceinline__ std::uint16_t f2bf(float v) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Host: hash contract and 3-gram hashing (literal port of src/ple_lookup.cpp:15-256)
+// Host: hash contract and 3-gram hashing (literal port of src/ple_embedding_lookup.cpp:15-256)
 constexpr std::uint64_t kGamma = 0x9E3779B97F4A7C15ULL, kM1 = 0xBF58476D1CE4E5B9ULL, kM2 = 0x94D049BB133111EBULL;
 std::uint64_t splitmix64(std::uint64_t v) {
     v = v + kGamma;
@@ -60,9 +60,9 @@ std::uint64_t next_prime(std::uint64_t v) { ++v; while (!is_prime(v)) ++v; retur
 
 }  // namespace
 
-PleHashContract ple_hash_contract() {
-    constexpr std::uint64_t vocab = ::strix::cuda::qwen_exp::kShape.vocab, seed = ::strix::cuda::qwen_exp::kShape.ple_hash_seed, base = ::strix::cuda::qwen_exp::kShape.ple_hash_base;
-    PleHashContract c;
+PleHistoryHashContract ple_history_hash_contract() {
+    constexpr std::uint64_t vocab = ::strix::cuda::qwen_exp::kShape.vocab, seed = ::strix::cuda::qwen_exp::kShape.ple_history_hash_seed, base = ::strix::cuda::qwen_exp::kShape.ple_history_hash_base;
+    PleHistoryHashContract c;
     const auto maximum = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
     const auto half_bound = std::max<std::uint64_t>(1ULL, maximum / vocab / 2ULL);
     for (std::uint32_t i = 0; i < kNgram; ++i)
@@ -76,7 +76,7 @@ PleHashContract ple_hash_contract() {
     return c;
 }
 
-void ple_hash_rows(const PleHashContract& c, const std::uint32_t* tokens, std::uint32_t rows, std::uint64_t position0,
+void ple_history_hash_rows(const PleHistoryHashContract& c, const std::uint32_t* tokens, std::uint32_t rows, std::uint64_t position0,
     std::uint32_t history[2], std::uint64_t* row_ids) {
     // hip_ple_launcher.hip:2493-2497: position 0 starts from {EOS, EOS}, otherwise the n-gram history word.
     std::uint32_t prev[2] = {history[0], history[1]};

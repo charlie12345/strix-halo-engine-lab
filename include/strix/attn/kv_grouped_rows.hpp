@@ -45,8 +45,7 @@ struct Fp8 {
 };
 
 // Unit-scale E4M3 rows (kv-fp8-e4m3-unit-v1): code = e4m3 round-to-nearest-even satfinite cast of the value, no scale;
-// decode = e4m3 value (exact in BF16). Same 16-byte row padding as Fp8; FAST class, explicit only. vLLM's FP8 KV cache
-// (Apache-2.0) stores the same unit-scale form; this is an independent implementation.
+// decode = e4m3 value (exact in BF16). Same 16-byte row padding as Fp8; FAST class, explicit only.
 struct Fp8Unit {
     static constexpr bool scaled = false;
     static constexpr const char* identity = "kv-fp8-e4m3-unit-v1";

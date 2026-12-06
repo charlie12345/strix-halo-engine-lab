@@ -13,7 +13,7 @@
 #include "moe_core/grouped_plan_tile.hpp"
 #include "moe_core/grouped_mxfp8.hpp"
 #include "moe_core/grouped_w4a4.hpp"
-#include "strix/lowprec/grouped_decode.hpp"
+#include "strix/lowprec/expert_batch_decode.hpp"
 #include "strix/profile/decline.hpp"
 #include "strix/profile/moe_prefill.hpp"
 #include "strix/serve/step_family_timer_device.hpp"
@@ -250,18 +250,18 @@ private:
     std::vector<std::unique_ptr<Buffer>> banks_;
 };
 
-inline bool needs_register_scales(lowprec::GroupedDecodeCapability caps) {
+inline bool needs_register_scales(lowprec::ExpertBatchDecodeCapability caps) {
     using namespace grouped_microscaled::register_wmma;
     return (caps.register_wmma && crossover() != 0U) ||
            (caps.includes_verify && !caps.register_wmma && caps.min_rows != 0U && sparse_scale_cache() && sparse_device());
 }
 
-inline bool uses_wide_pretile(lowprec::GroupedDecodeCapability caps = {}) {
+inline bool uses_wide_pretile(lowprec::ExpertBatchDecodeCapability caps = {}) {
     using namespace grouped_microscaled::register_wmma;
     return caps.uses_hip_fp16() || wide_pretile_enabled() || short_wmma_enabled();
 }
 
-inline bool needs_sparse_pretile(lowprec::GroupedDecodeCapability caps, bool stable_weights) {
+inline bool needs_sparse_pretile(lowprec::ExpertBatchDecodeCapability caps, bool stable_weights) {
     using namespace grouped_microscaled::register_wmma;
     return stable_weights && (caps.uses_hip_fp16() ||
         (caps.includes_verify && !caps.register_wmma && caps.min_rows != 0U &&
@@ -269,7 +269,7 @@ inline bool needs_sparse_pretile(lowprec::GroupedDecodeCapability caps, bool sta
 }
 
 inline unsigned pretile_tile_capacity(unsigned rows, unsigned top_k, unsigned experts, bool image_ready,
-                                     lowprec::GroupedDecodeCapability caps = {}) {
+                                     lowprec::ExpertBatchDecodeCapability caps = {}) {
     using namespace grouped_microscaled;
     if (!image_ready || (!caps.uses_hip_fp16() && !register_wmma::wide_pretile_enabled())) return 0U;
     const unsigned short_rows = std::min(rows, kPretileM64MinRows - 1U);
@@ -394,7 +394,7 @@ private:
     std::size_t device_bytes_ = 0U;
 };
 
-inline lowprec::GroupedDecodeCapability bind_resident_fp16_pretile(lowprec::GroupedDecodeCapability caps,
+inline lowprec::ExpertBatchDecodeCapability bind_resident_fp16_pretile(lowprec::ExpertBatchDecodeCapability caps,
         const SparsePretileBank* bank, unsigned banks, std::ostream& receipt) {
     if (!caps.uses_hip_fp16()) return caps;
     for (unsigned i = 0U; bank && i < banks; ++i) {
@@ -617,7 +617,7 @@ inline grouped_microscaled::Schedule bind_short_schedule(grouped_microscaled::Sc
 template<class Config, class Backend = HipBackend>
 inline grouped_microscaled::Schedule bind_pretile_schedule(grouped_microscaled::Schedule schedule,
         unsigned rows, weight::microscaled::MatrixFormat format, const Workspace& workspace,
-        lowprec::GroupedDecodeCapability caps, bool prefill, bool has_projection_override) {
+        lowprec::ExpertBatchDecodeCapability caps, bool prefill, bool has_projection_override) {
     using namespace grouped_microscaled;
     using enum weight::microscaled::MatrixFormat;
     const bool target = (schedule == Schedule::sparse_decode && rows <= kPretileDecodeRows) ||
@@ -639,7 +639,7 @@ inline grouped_microscaled::Schedule bind_pretile_schedule(grouped_microscaled::
 }
 
 // The pretile program binds one arithmetic for both projections of a visit. TURBO's FP16 trait
-// (lowprec::GroupedDecodeCapability::hip_fp16) reuses the incumbent pretile geometry and its refusals.
+// (lowprec::ExpertBatchDecodeCapability::hip_fp16) reuses the incumbent pretile geometry and its refusals.
 struct PretileProgram {
     grouped_microscaled::Schedule schedule;
     grouped_microscaled::Arithmetic arithmetic;
@@ -652,7 +652,7 @@ struct PretileProgram {
 template<class Config, class Backend = HipBackend>
 inline PretileProgram bind_pretile_program(grouped_microscaled::Schedule schedule,
         unsigned rows, weight::microscaled::MatrixFormat format, const Workspace& workspace,
-        lowprec::GroupedDecodeCapability caps, bool prefill, bool has_projection_override) {
+        lowprec::ExpertBatchDecodeCapability caps, bool prefill, bool has_projection_override) {
     using namespace grouped_microscaled;
     // FP16 serves every height. A row's FP16 bits do not depend on the pass height (each schedule runs the same
     // K16 chain), but FP16 and BF16 differ, so a height cliff made a row's bits depend on which rows shared its

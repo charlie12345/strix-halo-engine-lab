@@ -3,6 +3,7 @@
 #include "hip_decode_options.hpp"
 #include "qwen_pair_transport.hpp"
 #include "strix/deploy/device.hpp"
+#include "strix/levers.hpp"
 #include "strix/qwen_resident_pair.hpp"
 #include "strix/serve/json.hpp"
 
@@ -29,9 +30,9 @@ struct Binding {
         request.context = static_cast<std::uint32_t>(o.context_tokens);
         request.slots = o.http_serve ? std::max(1U, o.http_batch) : 1U;
         const bool layer_pair = request.form == rs::Form::layer_pair_serve;
-        const char* transport = std::getenv("STRIX_QWEN_PF_PIPE_TRANSPORT");
+        const char* transport = ::strix::levers::raw("STRIX_QWEN_PF_PIPE_TRANSPORT");
         request.link = transport ? transport : "usb4auto";
-        const char* rank_text = std::getenv("STRIX_QWEN_PF_PIPE_RANK");
+        const char* rank_text = ::strix::levers::raw("STRIX_QWEN_PF_PIPE_RANK");
         if (rank_text) rank = pair::env_rank("STRIX_QWEN_PF_PIPE");
         const auto local = deploy::probe_device();
         const auto* topology = device::resolved_process_topology();
@@ -126,7 +127,7 @@ struct Binding {
 
 private:
     static double positive_env(const char* key, double fallback) {
-        const auto* value = std::getenv(key);
+        const auto* value = ::strix::levers::raw(key);
         if (!value) return fallback;
         char* end = nullptr;
         const auto parsed = std::strtod(value, &end);

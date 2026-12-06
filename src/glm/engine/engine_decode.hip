@@ -289,11 +289,11 @@ void Engine::Impl::enqueue_layer_body(std::span<const Row> rows, unsigned n_laye
     SplitMid split_ctx{xch.get(), R, kSplitHead};
     const auto norm_site = [&](const HcSite& site, const std::uint16_t* norm) {
         if (mixnorm) {
-            glm::pf::hc_pre_rows_v2(X, site.fn, site.base, site.scale, F, hz, mix, norm, xn, R, stream);
+            glm::pf::hc_pre_rows_v2(X, site.fn, site.base, site.scale, F, hz, mix, norm, xn, R, stream, opt.prefill_hc_wmma);
             return;
         }
         if (pfc) {
-            glm::pf::hc_pre_rows(X, site.fn, site.base, site.scale, F, hz, mix, xc, R, stream);
+            glm::pf::hc_pre_rows(X, site.fn, site.base, site.scale, F, hz, mix, xc, R, stream, opt.prefill_hc_wmma);
             D::GlmNorm::run(xc, norm, D::WType::BF16, kHidden, kEps, xn, R, stream);
             return;
         }

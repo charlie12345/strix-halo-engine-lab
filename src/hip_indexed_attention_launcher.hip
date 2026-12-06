@@ -7190,7 +7190,9 @@ unsigned enqueue_qsa_prefill_dense_inputs(const std::vector<QsaKnownRows<8U>>& t
     const auto& a = tiles[first].row[0];
     const auto& tensors = a.tensors;
     const std::array<const TensorPair*, 5> matrices{&tensors.index_q, &tensors.index_k, &tensors.q, &tensors.k, &tensors.v};
-    if (!config.dense_a8_projections) return 0U;
+    // Dense A8, or the FP16 forms alone (the capability prompt route's FP16 families: no dense A8 organization; every
+    // other route with dense_f16_prefill is dense A8).
+    if (!config.dense_a8_projections && !config.dense_f16_prefill) return 0U;
     const std::array<std::uint32_t, 5> outputs{a.index_q_width, a.index_dim, a.q_gate_width, a.kv_width, a.kv_width};
     const std::array<float* WorkspacePointers::*, 5> targets{&WorkspacePointers::index_query, &WorkspacePointers::current_index_key,
         &WorkspacePointers::q_gate, &WorkspacePointers::current_k, &WorkspacePointers::current_v};
@@ -7243,7 +7245,7 @@ template <class View> bool qsa_prefill_uniform(const std::vector<QsaKnownRows<8U
 // (FP16 when dense_f16_prefill and not g64) in one tiled launch; then the 64-row groups of those rows run the other
 // (BF16 indexer) matrices with the Q8_0 ones skipped, as after the 256-row launches. Returns the rows done (0: not taken).
 std::uint32_t enqueue_qsa_prefill_tiled_inputs(const std::vector<QsaKnownRows<8U>>& tiles, const HipIndexedAttentionLauncherConfig& config) {
-    if (!q8_rows::tiled::site_enabled(4U) || !config.dense_a8_projections || !config.dense_f16_prefill || config.dense_g64_prefill || config.prefill_g64_in) return 0U;
+    if (!q8_rows::tiled::site_enabled(4U) || !config.dense_f16_prefill || config.dense_g64_prefill || config.prefill_g64_in) return 0U;
     const auto n = static_cast<std::uint32_t>(tiles.size() * 8U);
     const std::uint32_t rows = n / 256U * 256U + (n % 256U >= 128U ? 128U : 0U);
     if (rows < q8_rows::tiled::min_rows() || rows < 128U) return 0U;
@@ -7286,7 +7288,8 @@ std::uint32_t enqueue_qsa_prefill_tiled_inputs(const std::vector<QsaKnownRows<8U
 // the out matrix is Q8_0, wave8 or dense A8, dense_f16_prefill and not g64) in one tiled launch. Returns the rows done.
 template <class InputType>
 std::uint32_t enqueue_qsa_prefill_tiled_output_storage(const std::vector<QsaKnownRows<8U>>& tiles, const HipIndexedAttentionLauncherConfig& config) {
-    if (!q8_rows::tiled::site_enabled(8U) || !(config.wave8_q8_output || config.dense_a8_projections) || !config.dense_f16_prefill ||
+    // (Every route with dense_f16_prefill but the capability FP16 families is dense A8, so the FP16 flag alone admits.)
+    if (!q8_rows::tiled::site_enabled(8U) || !config.dense_f16_prefill ||
         (config.dense_g64_prefill || config.prefill_g64_out))
         return 0U;
     const auto& a = tiles[0].row[0];
@@ -7495,23 +7498,31 @@ void enqueue_qsa_prefill_rows(const std::vector<QsaKnownRows<8U>>& tiles, const 
             const auto left = tiles.size() - t;
             // STRIX_PREFILL_DENSE_A8_ROWS=64 keeps the dense A8 input projections at 64 rows per launch.
             static const bool dense_wide = [] { const char* v = std::getenv("STRIX_PREFILL_DENSE_A8_ROWS"); return !v || std::atoi(v) != 64; }();
+            // The capability FP16 family takes its 256 (128)-row input launches whatever that dense A8 setting asks.
+            const bool wide_rows = dense_wide || config.capability_prompt_f16;
             // The Q8_0 input matrices of 256 (128) rows in one launch; the others keep their 64-row groups.
-            // Part 1 only (the pool is part 2's).
+            // Part 1 only (the pool is part 2's). The capability FP16 family also takes 32-row input launches
+            // (launch_dense_f16), so every 32-row group of its rows has FP16 inputs.
             const auto wide_inputs = [&]<unsigned W>() {
                 const auto mask = enqueue_qsa_prefill_dense_inputs<W>(tiles, t, config);
                 if (!mask) return false;
-                if (mask != 0x1fU)
-                    for (unsigned g = 0; g < W / 64U; ++g) enqueue_qsa_prefill_projection<64U>(tiles, t + 8U * g, config, part, nullptr, mask);
+                if (mask != 0x1fU) {
+                    if constexpr (W >= 64U)
+                        for (unsigned g = 0; g < W / 64U; ++g) enqueue_qsa_prefill_projection<64U>(tiles, t + 8U * g, config, part, nullptr, mask);
+                    else enqueue_qsa_prefill_projection<W>(tiles, t, config, part, nullptr, mask);
+                }
                 t += W / 8U;
                 return true;
             };
             // STRIX_QPF2K_DENSE=1: one tiled launch for the rows of the 256/128-row input launches / >= 32-row output groups.
-            if (t == 0U && part == 1U && dense_wide)
+            if (t == 0U && part == 1U && wide_rows)
                 if (const auto done = enqueue_qsa_prefill_tiled_inputs(tiles, config)) { t = done / 8U; continue; }
             if (t == 0U && part == 4U)
                 if (const auto done = enqueue_qsa_prefill_tiled_output(tiles, config)) { t = done / 8U; continue; }
-            if (part == 1U && dense_wide && left >= 32U && wide_inputs.template operator()<256U>()) continue;
-            if (part == 1U && dense_wide && left >= 16U && wide_inputs.template operator()<128U>()) continue;
+            if (part == 1U && wide_rows && left >= 32U && wide_inputs.template operator()<256U>()) continue;
+            if (part == 1U && wide_rows && left >= 16U && wide_inputs.template operator()<128U>()) continue;
+            // (32-row launches below 128 rows: the 64-row FP16 input kernels would need private scratch.)
+            if (part == 1U && config.capability_prompt_f16 && left >= 4U && wide_inputs.template operator()<32U>()) continue;
             // Cache-only part 2: no pool, staged scores or score source (the groups stop after their appends).
             const bool stores = cache_only && part == 2U;
             QsaPrefillPool* const group_pool = part == 2U && !stores ? pool : nullptr;

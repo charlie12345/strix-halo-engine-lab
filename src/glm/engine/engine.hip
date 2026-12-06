@@ -1542,14 +1542,14 @@ void Engine::Impl::layers_forward_pipeline(std::span<const Row> rows, unsigned n
         const std::size_t q = h.offset;
         if (mixnorm) {
             if (h.normed) glm::pf::hc_pre_rows_normed(h.x, site.fn, site.base, site.scale, hrr + q,
-                                                      hz + q * kHcMix, mix + q * kHcMix, norm, xn + q * kHidden, h.count, stream);
+                                                      hz + q * kHcMix, mix + q * kHcMix, norm, xn + q * kHidden, h.count, stream, opt.prefill_hc_wmma);
             else glm::pf::hc_pre_rows_v2(h.x, site.fn, site.base, site.scale, F + q * kHc * kHidden,
-                                         hz + q * kHcMix, mix + q * kHcMix, norm, xn + q * kHidden, h.count, stream);
+                                         hz + q * kHcMix, mix + q * kHcMix, norm, xn + q * kHidden, h.count, stream, opt.prefill_hc_wmma);
         } else {
             if (h.normed) glm::pf::hc_pre_rows_normed(h.x, site.fn, site.base, site.scale, hrr + q,
-                                                      hz + q * kHcMix, mix + q * kHcMix, xc + q * kHidden, h.count, stream);
+                                                      hz + q * kHcMix, mix + q * kHcMix, xc + q * kHidden, h.count, stream, opt.prefill_hc_wmma);
             else glm::pf::hc_pre_rows(h.x, site.fn, site.base, site.scale, F + q * kHc * kHidden,
-                                      hz + q * kHcMix, mix + q * kHcMix, xc + q * kHidden, h.count, stream);
+                                      hz + q * kHcMix, mix + q * kHcMix, xc + q * kHidden, h.count, stream, opt.prefill_hc_wmma);
             D::GlmNorm::run(xc + q * kHidden, norm, D::WType::BF16, kHidden, kEps, xn + q * kHidden, h.count, stream);
         }
         h.normed = false;

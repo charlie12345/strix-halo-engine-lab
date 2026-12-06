@@ -1102,6 +1102,44 @@ void test_hc_rows_v2(const std::string& cases, std::mt19937& g) {
     hok(hipGetLastError(), "mHC zero rows");
 }
 
+// One nonzero, exactly representable weight per output, including the last
+// K stage and the second output tile. The padding lanes must leave z untouched.
+void test_hc_prompt_wmma() {
+    constexpr unsigned cols = kHc * kHidden;
+    constexpr unsigned rows = 129;
+    constexpr std::size_t live = std::size_t{rows} * kHcMix;
+    constexpr float guard = -123.0F;
+    const auto* x = up(std::vector<float>(std::size_t{rows} * cols, 1.0F));
+    std::vector<float> fn(std::size_t{kHcMix} * cols);
+    for (unsigned o = 0; o < kHcMix; ++o)
+        fn[std::size_t{o} * cols + cols - 1U - 127U * o] = static_cast<float>(o + 1U);
+    const auto* w = up(fn);
+    const auto* base = zalloc<float>(kHcMix);
+    const auto* scale = up(std::vector<float>{1.0F, 1.0F, 1.0F});
+    auto* f = zalloc<float>(std::size_t{rows} * cols);
+    auto* mix = zalloc<float>(live);
+    auto* xc = zalloc<float>(std::size_t{rows} * kHidden);
+    std::vector<float> rr(rows);
+    for (unsigned r = 0; r < rows; ++r) rr[r] = r % 2U ? 0.25F : 0.5F;
+    const auto* factors = up(rr);
+    for (const bool normed : {false, true}) {
+        auto* z = up(std::vector<float>(live + 16U, guard));
+        if (normed)
+            P::hc_pre_rows_normed(x, w, base, scale, factors, z, mix, xc, rows, nullptr, true);
+        else
+            P::hc_pre_rows_v2(x, w, base, scale, f, z, mix, xc, rows, nullptr, true);
+        const auto host = down(z, live + 16U);
+        bool match = true;
+        for (unsigned r = 0; r < rows; ++r)
+            for (unsigned o = 0; o < kHcMix; ++o)
+                match &= host[std::size_t{r} * kHcMix + o] == static_cast<float>(o + 1U) * (normed ? rr[r] : 1.0F);
+        for (std::size_t i = live; i < host.size(); ++i) match &= host[i] == guard;
+        check(match, normed ? "mHC prompt WMMA with inverse RMS, row and column tails"
+                            : "mHC prompt WMMA materialized RMS, row and column tails");
+    }
+    free_all();
+}
+
 // Strict bitwise comparison of every output, guard and flag. The one allowance: with distinct NaN payloads fed into the
 // shared R6 (stress 2), which payload propagates may differ; NaN positions and all other bits must still match.
 void test_hc_mixnorm(std::mt19937& g) {
@@ -1913,6 +1951,10 @@ int main(int argc, char** argv) {
             catch (const std::invalid_argument& e) { std::fprintf(stderr, "%s\n", e.what()); return 2; }
             return 0;  // no allocation or device work
         }
+        if (mode == "hc-wmma") {
+            test_hc_prompt_wmma();
+            return failures ? 1 : 0;
+        }
         if (mode == "kda") {  // KDA prefill vs decode only, every scan version (bounded single-ticket gate)
             test_kda(argv[1], g);
             std::printf("checks: %d failures: %d\n", checks, failures);
@@ -1960,6 +2002,7 @@ int main(int argc, char** argv) {
     test_dense_rows_v3(g, bench_dense);
     test_hc_rows(argv[1], g);
     test_hc_rows_v2(argv[1], g);
+    test_hc_prompt_wmma();
     test_hc_mixnorm(g);
     test_hc_expand_norm(g);
     if (const char* only = std::getenv("STRIX_GLM_PF_TEST_ONLY"); only != nullptr && std::string(only) == "hc") g_only_hc = true;

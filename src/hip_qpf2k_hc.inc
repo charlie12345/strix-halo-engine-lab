@@ -112,13 +112,14 @@ void qpf2k_compare(const char* what, const std::vector<unsigned char>& reference
 __global__ __launch_bounds__(256) void qpf2k_hc_pack_coef_kernel(const unsigned char* __restrict__ up, float4* __restrict__ coef,
     std::uint32_t hidden) {
     const unsigned index = blockIdx.x * 256U + threadIdx.x;
-    if (index >= hidden * 10U) return;
+    constexpr unsigned kBlocks = HcwGeometry::rank_blocks;  // fast-path geometry only (packed-coefficient output)
+    if (index >= hidden * kBlocks) return;
     const unsigned f = index % hidden, b = index / hidden;
     const unsigned char* block[4];
     float scale[4];
 #pragma unroll
     for (unsigned s = 0; s < 4U; ++s) {
-        block[s] = up + (static_cast<std::uint64_t>(s) * hidden + f) * 340U + b * 34U;
+        block[s] = up + (static_cast<std::uint64_t>(s) * hidden + f) * (kBlocks * 34U) + b * 34U;
         scale[s] = __half2float(__ushort_as_half(static_cast<unsigned short>(block[s][0] | (block[s][1] << 8U))));
     }
 #pragma unroll 4
@@ -317,8 +318,9 @@ unsigned qpf2k_hc_lowband() {
     }();
     return !qpf2k::suppressed(qpf2k::Item::hc_lowband) && qpf2k_hc_mask() != 0U ? mode : 0U;
 }
+template <class G = HcwGeometry>
 __device__ __forceinline__ std::uint64_t qpf2k_low_band_index(std::uint32_t k, std::uint32_t r) {
-    return static_cast<std::uint64_t>(r / kQpf2kLowBandRows) * (kHcwRank * kQpf2kLowBandRows) + k * kQpf2kLowBandRows +
+    return static_cast<std::uint64_t>(r / kQpf2kLowBandRows) * (G::rank * kQpf2kLowBandRows) + k * kQpf2kLowBandRows +
         r % kQpf2kLowBandRows;
 }
 // Bulk scalar-cache prefetch (Q > 0): one s_load_b32 per 64-byte line of the low values of Q rank steps, into a dummy SGPR
@@ -435,9 +437,10 @@ __global__ __launch_bounds__(128) void qpf2k_hc_output3_band_kernel(HyperWideRow
 // LowMode (STRIX_QPF2K_HC_LOWBAND): bit 0 low_t in 512-row bands, bit 1 no low16 stores; the stored values are unchanged.
 // Bit 2 (qpf2k_hc_low32_skip(), out16 calls only): no FP32 low tail normalized[kHcwWidth + col]. Its readers are the FP32
 // outputs (lane-chain / tiled / persist) and the check snapshot, none of which an out16 call runs; low16 is unchanged.
-template <unsigned Depth, unsigned LowMode = 0U, bool Recompute = false>
+template <unsigned Depth, unsigned LowMode = 0U, bool Recompute = false, class G = HcwGeometry>
 __global__ __launch_bounds__(256) void qpf2k_hc_projection_kernel(HyperWideRows rows, const _Float16* __restrict__ pack,
     const float* __restrict__ inject, unsigned streams, _Float16* __restrict__ low16) {
+    using H = HcwShape<G>;
     static_assert(kHcwPitch == 40U, "recompute inverses occupy the eight K32 padding halves");
     __shared__ __align__(16) _Float16 bs[2][kHcwProjCols * kHcwPitch];
     __shared__ __align__(16) _Float16 as[8][32U * kHcwPitch];
@@ -456,8 +459,8 @@ __global__ __launch_bounds__(256) void qpf2k_hc_projection_kernel(HyperWideRows 
 #pragma unroll
     for (unsigned q = 0; q < 8U; ++q) valid |= (row0 + 4U * q + rq < rows.count ? 1U : 0U) << q;
     const bool injecting = inject && cb < streams;
-    const float* w = injecting ? inject + static_cast<std::uint64_t>(cb) * kHcwWidth + 4U * sub : inject;
-    const auto* bsrc = reinterpret_cast<const uint4*>(pack + static_cast<std::uint64_t>(cb) * kHcwStages * kHcwProjCols * 32U) + threadIdx.x;
+    const float* w = injecting ? inject + static_cast<std::uint64_t>(cb) * H::width + 4U * sub : inject;
+    const auto* bsrc = reinterpret_cast<const uint4*>(pack + static_cast<std::uint64_t>(cb) * H::stages * kHcwProjCols * 32U) + threadIdx.x;
     const unsigned bdst = (threadIdx.x / 4U) * kHcwPitch + (threadIdx.x % 4U) * 8U;
     struct ImageStage { float4 xa[8]; uint4 bw; float4 c; };
     struct RecomputeStage { uint2 xa[8]; uint4 bw; float4 c, nw; };
@@ -511,7 +514,7 @@ __global__ __launch_bounds__(256) void qpf2k_hc_projection_kernel(HyperWideRows 
             if constexpr (Recompute) {
                 const float weights[4] = {cur.nw.x, cur.nw.y, cur.nw.z, cur.nw.w};
                 const unsigned words[2] = {cur.xa[q].x, cur.xa[q].y};
-                const float inv = qpf2k_hc_padded_inverse(&as[0][0], kHcwPitch, wave * 32U + 4U * q + rq, stage / HcwGeometry::stream_stages);
+                const float inv = qpf2k_hc_padded_inverse(&as[0][0], kHcwPitch, wave * 32U + 4U * q + rq, stage / H::stream_stages);
                 float n[4];
 #pragma unroll
                 for (unsigned j = 0; j < 4U; ++j) {
@@ -545,7 +548,7 @@ __global__ __launch_bounds__(256) void qpf2k_hc_projection_kernel(HyperWideRows 
         __builtin_amdgcn_s_barrier();
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
         // Unconditional (the last Depth stages reload the final stage, never used): the waits stay countable.
-        load(cur, stage + Depth < kHcwStages ? stage + Depth : kHcwStages - 1U);
+        load(cur, stage + Depth < H::stages ? stage + Depth : H::stages - 1U);
 #pragma unroll
         for (unsigned h = 0; h < 2U; ++h) {
             const hcw_v16h a0 = hcw_lds_fragment(as[wave] + (lane % 16U) * kHcwPitch + 16U * h);
@@ -559,12 +562,12 @@ __global__ __launch_bounds__(256) void qpf2k_hc_projection_kernel(HyperWideRows 
         }
     };
     if constexpr (Depth == 2U) {
-        for (unsigned stage = 0; stage < kHcwStages; stage += 2U) {
+        for (unsigned stage = 0; stage < H::stages; stage += 2U) {
             body(sa, stage);
             body(sb, stage + 1U);
         }
     } else {
-        for (unsigned stage = 0; stage < kHcwStages; ++stage) body(sa, stage);
+        for (unsigned stage = 0; stage < H::stages; ++stage) body(sa, stage);
     }
     const float divisor = static_cast<float>(streams);
 #pragma unroll
@@ -576,9 +579,9 @@ __global__ __launch_bounds__(256) void qpf2k_hc_projection_kernel(HyperWideRows 
                 const unsigned r = row0 + 16U * t + 2U * e + lane / 16U, col = cb * kHcwProjCols + 16U * c + lane % 16U;
                 if (r >= rows.count) continue;
                 const float scaled = acc[t][c][e] / divisor, low = scaled * sigmoid(scaled);
-                if constexpr (!(LowMode & 4U)) wide_row(rows.normalized, rows.normalized_stride, r)[kHcwWidth + col] = low;
-                if constexpr (!(LowMode & 2U)) low16[static_cast<std::uint64_t>(r) * kHcwRank + col] = static_cast<_Float16>(low);
-                if constexpr ((LowMode & 1U) != 0U) rows.low_t[qpf2k_low_band_index(col, r)] = low;
+                if constexpr (!(LowMode & 4U)) wide_row(rows.normalized, rows.normalized_stride, r)[H::width + col] = low;
+                if constexpr (!(LowMode & 2U)) low16[static_cast<std::uint64_t>(r) * H::rank + col] = static_cast<_Float16>(low);
+                if constexpr ((LowMode & 1U) != 0U) rows.low_t[qpf2k_low_band_index<G>(col, r)] = low;
                 else if (rows.low_t) rows.low_t[static_cast<std::uint64_t>(col) * rows.low_t_pitch + r] = low;
             }
     if (!injecting) return;
@@ -770,7 +773,7 @@ struct Qpf2kInjectNormRows {
     float* normalized; std::uint64_t normalized_stride;
     float* recompute_inverse = nullptr; // [row][4], written by the existing norm reduction
     std::uint16_t* mirror = nullptr; std::uint64_t mirror_stride = 0; // recompute route: second copy of the stream rows
-    const float* norm;  // FP32 norm weights [4][2560] (ggml type 0; other types decline the fold)
+    const float* norm;  // FP32 norm weights [4][kInjectNormHidden] (ggml type 0; other types decline the fold)
     std::uint32_t count, hidden_size;
     float epsilon;
 };

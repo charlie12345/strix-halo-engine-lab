@@ -46,16 +46,16 @@ void Engine::Impl::layers_forward_seqpar(std::span<const Row> rows, unsigned n_l
         if (normed[i]) {
             if (mixnorm)
                 glm::pf::hc_pre_rows_normed(local, site.fn, site.base, site.scale, hrr + q, hz + q * kHcMix,
-                                            mix + q * kHcMix, norm, sp_xn + hidden_offset, own.count, half_stream);
+                                            mix + q * kHcMix, norm, sp_xn + hidden_offset, own.count, half_stream, opt.prefill_hc_wmma);
             else
                 glm::pf::hc_pre_rows_normed(local, site.fn, site.base, site.scale, hrr + q, hz + q * kHcMix,
-                                            mix + q * kHcMix, xc + hidden_offset, own.count, half_stream);
+                                            mix + q * kHcMix, xc + hidden_offset, own.count, half_stream, opt.prefill_hc_wmma);
         } else if (mixnorm) {
             glm::pf::hc_pre_rows_v2(local, site.fn, site.base, site.scale, F + residual_offset, hz + q * kHcMix,
-                                   mix + q * kHcMix, norm, sp_xn + hidden_offset, own.count, half_stream);
+                                   mix + q * kHcMix, norm, sp_xn + hidden_offset, own.count, half_stream, opt.prefill_hc_wmma);
         } else {
             glm::pf::hc_pre_rows(local, site.fn, site.base, site.scale, F + residual_offset, hz + q * kHcMix,
-                                mix + q * kHcMix, xc + hidden_offset, own.count, half_stream);
+                                mix + q * kHcMix, xc + hidden_offset, own.count, half_stream, opt.prefill_hc_wmma);
         }
         if (!mixnorm)
             D::GlmNorm::run(xc + hidden_offset, norm, D::WType::BF16, kHidden, kEps, sp_xn + hidden_offset, own.count, half_stream);

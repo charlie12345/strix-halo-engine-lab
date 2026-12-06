@@ -21,6 +21,7 @@
 #include "attn_core/selected_exact_mla.hpp"
 #include "core/fma_rows.hpp"
 #include "core/hc_expand_rows.hpp"
+#include "core/hc_prompt_wmma.hpp"
 #include "strix/route_receipt.hpp"
 
 #include <cstdlib>
@@ -3027,34 +3028,53 @@ void dense_rows_group_versioned(const float* x, dev::WType wt, unsigned in, cons
     ok(hipGetLastError(), "glm pf dense_rows v3");
 }
 
+namespace {
+template <bool Normalize>
+void hc_project_prompt(const float* x, const float* fn, const float* rr, float* z, unsigned rows,
+                       hipStream_t s, bool wmma) {
+    if (wmma) {
+        core::hc::prompt_wmma::launch<kHc * kHidden, kHcMix, Normalize>(x, fn, rr, z, rows, s);
+        ok(hipGetLastError(), "glm pf hc projection wmma");
+        hc_wmma::calls.fetch_add(1, std::memory_order_relaxed);
+        ::strix::route::launched(::strix::route::Product::dense, ::strix::route::Family::f16_wmma, rows);
+        return;
+    }
+    const unsigned t = hc_rows_tile();
+    if (t == 64) hc_chain_launch<64, Normalize>(x, fn, z, rows, rr, hc_cols8(), s);
+    else if (t == 16) hc_chain_launch<16, Normalize>(x, fn, z, rows, rr, hc_cols8(), s);
+    else hc_chain_launch<32, Normalize>(x, fn, z, rows, rr, hc_cols8(), s);
+}
+}  // namespace
+
 void hc_pre_rows_v1(const float* X, const float* fn, const float* base, const float* scale, float* F, float* z, float* mix, float* xc,
-                 unsigned rows, hipStream_t s) {
+                 unsigned rows, hipStream_t s, bool wmma) {
     if (rows == 0) return;
     STRIX_HIP_LAUNCH(Rdna3Layout, hc_norm_rows_kernel<<<rows, 256, 0, s>>>(X, F));
     ok(hipGetLastError(), "glm pf hc_norm_rows");
-    dense_rows(F, fn, dev::WType::F32, kHc * kHidden, 0, kHcMix, z, rows, s);
+    if (wmma) {
+        hc_project_prompt<false>(F, fn, nullptr, z, rows, s, true);
+    } else {
+        dense_rows(F, fn, dev::WType::F32, kHc * kHidden, 0, kHcMix, z, rows, s);
+    }
     STRIX_HIP_LAUNCH(Rdna3Layout, hc_mix_rows_kernel<<<rows, 256, 0, s>>>(X, z, base, scale, mix, xc));
     ok(hipGetLastError(), "glm pf hc_mix_rows");
 }
 
 void hc_pre_rows_v2(const float* X, const float* fn, const float* base, const float* scale, float* F, float* z, float* mix, float* xc,
-                    unsigned rows, hipStream_t s) {
+                    unsigned rows, hipStream_t s, bool wmma) {
     if (rows == 0) return;
     STRIX_HIP_LAUNCH(Rdna3Layout, hc_norm_rows_kernel<<<rows, 256, 0, s>>>(X, F));
     ok(hipGetLastError(), "glm pf hc_norm_rows v2");
-    const unsigned t = hc_rows_tile();
-    if (t == 64) hc_chain_launch<64, false>(F, fn, z, rows, nullptr, hc_cols8(), s);
-    else if (t == 16) hc_chain_launch<16, false>(F, fn, z, rows, nullptr, hc_cols8(), s);
-    else hc_chain_launch<32, false>(F, fn, z, rows, nullptr, hc_cols8(), s);
+    hc_project_prompt<false>(F, fn, nullptr, z, rows, s, wmma);
     ok(hipGetLastError(), "glm pf hc_chain_rows v2");
     STRIX_HIP_LAUNCH(Rdna3Layout, hc_mix_rows_v2_kernel<<<(rows + kHcMixRows - 1) / kHcMixRows, 256, 0, s>>>(X, z, base, scale, mix, xc, rows));
     ok(hipGetLastError(), "glm pf hc_mix_rows v2");
 }
 
 void hc_pre_rows(const float* X, const float* fn, const float* base, const float* scale, float* F, float* z, float* mix, float* xc,
-                 unsigned rows, hipStream_t s) {
-    if (hc_version() == 2) hc_pre_rows_v2(X, fn, base, scale, F, z, mix, xc, rows, s);
-    else hc_pre_rows_v1(X, fn, base, scale, F, z, mix, xc, rows, s);
+                 unsigned rows, hipStream_t s, bool wmma) {
+    if (hc_version() == 2) hc_pre_rows_v2(X, fn, base, scale, F, z, mix, xc, rows, s, wmma);
+    else hc_pre_rows_v1(X, fn, base, scale, F, z, mix, xc, rows, s, wmma);
 }
 
 bool hc_mix_norm_enabled() {
@@ -3083,14 +3103,11 @@ void hc_mix_norm_rows(const float* X, const float* z, const float* base, const f
 }
 
 void hc_pre_rows_v2(const float* X, const float* fn, const float* base, const float* scale, float* F, float* z, float* mix,
-                    const std::uint16_t* norm, float* xn, unsigned rows, hipStream_t s) {
+                    const std::uint16_t* norm, float* xn, unsigned rows, hipStream_t s, bool wmma) {
     if (rows == 0) return;
     STRIX_HIP_LAUNCH(Rdna3Layout, hc_norm_rows_kernel<<<rows, 256, 0, s>>>(X, F));
     ok(hipGetLastError(), "glm pf hc_norm_rows v2 mixnorm");
-    const unsigned t = hc_rows_tile();
-    if (t == 64) hc_chain_launch<64, false>(F, fn, z, rows, nullptr, hc_cols8(), s);
-    else if (t == 16) hc_chain_launch<16, false>(F, fn, z, rows, nullptr, hc_cols8(), s);
-    else hc_chain_launch<32, false>(F, fn, z, rows, nullptr, hc_cols8(), s);
+    hc_project_prompt<false>(F, fn, nullptr, z, rows, s, wmma);
     ok(hipGetLastError(), "glm pf hc_chain_rows v2 mixnorm");
     hc_mix_norm_rows(X, z, base, scale, mix, norm, xn, rows, s);
 }
@@ -3197,26 +3214,20 @@ bool hc_sum_expand_enabled() {
 
 
 void hc_pre_rows_normed(const float* X, const float* fn, const float* base, const float* scale, const float* rr, float* z, float* mix,
-                        float* xc, unsigned rows, hipStream_t s) {
+                        float* xc, unsigned rows, hipStream_t s, bool wmma) {
     if (rows == 0) return;
     if (hc_version() != 2) throw std::logic_error("glm pf hc_pre_rows_normed: v2 sites only");
-    const unsigned t = hc_rows_tile();
-    if (t == 64) hc_chain_launch<64, true>(X, fn, z, rows, rr, hc_cols8(), s);
-    else if (t == 16) hc_chain_launch<16, true>(X, fn, z, rows, rr, hc_cols8(), s);
-    else hc_chain_launch<32, true>(X, fn, z, rows, rr, hc_cols8(), s);
+    hc_project_prompt<true>(X, fn, rr, z, rows, s, wmma);
     ok(hipGetLastError(), "glm pf hc_chain_rows normed");
     STRIX_HIP_LAUNCH(Rdna3Layout, hc_mix_rows_v2_kernel<<<(rows + kHcMixRows - 1) / kHcMixRows, 256, 0, s>>>(X, z, base, scale, mix, xc, rows));
     ok(hipGetLastError(), "glm pf hc_mix_rows normed");
 }
 
 void hc_pre_rows_normed(const float* X, const float* fn, const float* base, const float* scale, const float* rr, float* z, float* mix,
-                        const std::uint16_t* norm, float* xn, unsigned rows, hipStream_t s) {
+                        const std::uint16_t* norm, float* xn, unsigned rows, hipStream_t s, bool wmma) {
     if (rows == 0) return;
     if (hc_version() != 2) throw std::logic_error("glm pf hc_pre_rows_normed: v2 sites only");
-    const unsigned t = hc_rows_tile();
-    if (t == 64) hc_chain_launch<64, true>(X, fn, z, rows, rr, hc_cols8(), s);
-    else if (t == 16) hc_chain_launch<16, true>(X, fn, z, rows, rr, hc_cols8(), s);
-    else hc_chain_launch<32, true>(X, fn, z, rows, rr, hc_cols8(), s);
+    hc_project_prompt<true>(X, fn, rr, z, rows, s, wmma);
     ok(hipGetLastError(), "glm pf hc_chain_rows normed mixnorm");
     hc_mix_norm_rows(X, z, base, scale, mix, norm, xn, rows, s);
 }

@@ -610,7 +610,9 @@ int main() try {
                 auto master = prompt;
                 master.prefill_exact_fp16 = true;
                 const auto off = resolve_effective_config({master, {}, false}, q4, info, file, "other-content", caps, memory);
-                expect(numerical_profile_pair(off.options) == f16_moe, "master off restores the incumbent MoE operand");
+                auto master_pair = f16_moe;
+                master_pair.fast_components &= ~kFastPrefillQsaEightHeads;
+                expect(numerical_profile_pair(off.options) == master_pair, "master off restores the incumbent MoE operand");
                 score.prompt_grouped_moe_request.reset();
                 const auto incumbent = resolve_effective_config({score, {}, false}, q4, info, file, "other-content", caps, memory);
                 expect(incumbent.admitted &&

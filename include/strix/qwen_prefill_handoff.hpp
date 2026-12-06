@@ -17,9 +17,12 @@ struct StatePart { std::uint32_t layer; std::uint32_t component; std::uint64_t b
 // KV/raw-index row strides, numerical profile and relocatable drafter binding.
 using MtpStateDescriptor = std::array<std::uint64_t, 9>;
 inline constexpr std::uint64_t mtp_state_magic = 0x3150544d335050ULL;
-inline constexpr std::uint32_t mtp_state_layer = 49U;
 inline std::array<StatePart, 4> mtp_state_parts(std::uint64_t position,
-    const MtpStateDescriptor& descriptor) {
+    const MtpStateDescriptor& descriptor, std::uint32_t target_layers = PairGeometry::flash_next().layers) {
+    if (target_layers < 2U || target_layers > max_pair_layers)
+        throw std::invalid_argument("pair handoff MTP invalid target layer count");
+    // Reserve target_layers for logits, then use the next wire slot for the MTP state.
+    const auto mtp_state_layer = target_layers + 1U;
     if (descriptor[0] != mtp_state_magic || descriptor[1] != 1U || !position ||
         descriptor[2] != position - 1U || descriptor[3] > std::numeric_limits<std::uint32_t>::max() ||
         !descriptor[4] || !descriptor[5] || !descriptor[6])

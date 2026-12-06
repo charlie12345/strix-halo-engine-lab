@@ -15,7 +15,9 @@ enum class DecoderFormat : std::uint8_t {
     kv_e4m3, kv_int8, count,  // Size of the decoder protocol catalogue.
     // Other in-memory keys used by backend bindings.
     q4_g64, q6_g64, e4m3_b128, mxfp4_b32, sp2, sp3, sp4, e4m3_row, int8_row,
-    w8_group32, q8_0_tiled_16x32_a8, nvfp4_tile, affine4, bf16_band128, h32_iq4_nl,
+    w8_group32, q8_0_tiled_16x32_a8, nvfp4_tile, affine4,
+    bf16_band128,  // lossless exponent-banded BF16 rows (src/core/weight_decode.hpp)
+    h32_iq4_nl,    // IQ4_NL with the H32 lane layout (src/hip_moe_experts_launcher.hip)
     none, unsupported, key_count,
     // Source aliases for the same storage layouts.
     exl3_mul1 = exl3_transport, iu4 = iu4_g64, q8 = q8_0, w6_group32 = q6p32,

@@ -1490,6 +1490,7 @@ template <unsigned Rows> struct SharedDownRowsSite {
     static constexpr unsigned turbo_group = strix::onfly_i4::shared_expert;  // TURBO+ onfly INT4 g64 decode (q8_rows/iu4)
     using Input = float;
     static constexpr unsigned rows = Rows;
+    static constexpr bool short_k_q8 = true;
     // The routed expert rows overlap this stream and reuse weights across window rows.
     static constexpr bool allow_mall_nontemporal = true;
     static constexpr bool fused_fma = true;  // Site::fma compiles to v_fmac_f32 (wide VOPD rows)

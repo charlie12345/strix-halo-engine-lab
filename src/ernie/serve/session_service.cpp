@@ -157,6 +157,11 @@ Options parse_options(std::span<const std::string> arguments) {
             const auto& mode = value();
             if (mode != "on" && mode != "off") throw std::invalid_argument(a + " needs on or off");
             o.pair_decode_batch = mode == "on";
+        } else if (a == "--pair-decode-shape") {
+            const auto& mode = value();
+            if (mode != "grouped" && mode != "rotated" && mode != "auto")
+                throw std::invalid_argument(a + " needs grouped, rotated or auto");
+            o.pair_decode_shape = mode;
         } else if (a == "--session-prompt" || a == "--session-suffix" || a == "--session-save" ||
                    a == "--session-load" || a == "--session-output" || a == "--session-control-output") {
             if (!o.session_cli) o.session_cli.emplace();
@@ -201,6 +206,8 @@ Options parse_options(std::span<const std::string> arguments) {
         o.lane_speculation = false;
     if (o.pair_decode_batch && (o.world != 2U || o.slots < 2U))
         throw std::invalid_argument("--pair-decode-batch on needs --world 2 and at least two slots");
+    if (o.pair_decode_shape != "grouped" && !o.pair_decode_batch)
+        throw std::invalid_argument("--pair-decode-shape rotated|auto needs --pair-decode-batch on");
     if (o.world == 1U) {
         if (o.pair.rank == 1U) throw std::invalid_argument("--world 1 needs rank 0");
         o.pair.rank = 0U;
@@ -251,6 +258,7 @@ sv::Json effective_config(const Options& options) {
                               draft.enabled ? (options.pair.draft_given ? "cli" : "model") : draft.source.data()));
     values.set("http_slots", entry(sv::Json(std::uint64_t{options.slots}), options.slots_given ? "cli" : "builtin"));
     values.set("pair_decode_batch", sv::Json(options.pair_decode_batch));
+    values.set("pair_decode_shape", sv::Json(options.pair_decode_shape));
     values.set("max_tokens", entry(sv::Json(std::uint64_t{options.max_tokens}), options.max_tokens_given ? "cli" : "builtin"));
     values.set("tokenizer", entry(sv::Json(tokenizer_path(options)), options.tokenizer.empty() ? "model dir" : "cli"));
 
@@ -320,9 +328,11 @@ void bind_api(sv::ApiConfig& config, const Options& options, std::shared_ptr<con
     if (!options.model_id.empty()) config.model_id = options.model_id;
     config.default_max_tokens = options.max_tokens;
     config.strict_context_limit = true;
-    config.capabilities_extra = [batch = options.pair_decode_batch, slots = options.slots, world = options.world,
+    config.capabilities_extra = [batch = options.pair_decode_batch, shape = options.pair_decode_shape,
+                                 slots = options.slots, world = options.world,
                                  lane_spec = options.lane_speculation, kv = sv::parse_json(options.kv.json())](sv::Json& out) {
         out.set("pair_decode_batch", sv::Json(batch));
+        out.set("pair_decode_shape", sv::Json(shape));
         out.set("kv", kv);
         if (lane_spec)
             out.set("verify_round_rows", sv::Json(std::uint64_t{pair::serve_verify_rows(slots)}));
@@ -350,6 +360,8 @@ const char* usage() {
            "  --slots N                 resident pair lanes (1..8, auto: 8 through 16K context, else 1); match both ranks\n"
            "  STRIX_ERNIE_LANE_SPEC=1   up to 32 slots with grouped verification on one node or both ranks\n"
            "  --pair-decode-batch on|off  pack decode rows into one forward per rank, match both ranks (default off)\n"
+           "  --pair-decode-shape grouped|rotated|auto  rank 0 with packed rounds: one round (default), two cohorts\n"
+           "                            per step, or chosen from measured stage times\n"
            "  --profile exact|fast|turbo fast is the default\n"
            "  --kv native|bf16         use the native BF16 KV cache\n"
            "  --prefill-window ROWS     fixed width fallback, 2048 by default\n"

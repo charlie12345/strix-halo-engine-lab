@@ -5,9 +5,9 @@
 #include "strix/spec/mtp/mtp_window_schedule.hpp"
 #include "strix/spec/verify/greedy_prefix.hpp"
 #include "strix/spec/mtp/mtp_chain.hpp"
+#include "strix/spec/draft/draft_reference.hpp"
 #include "strix/spec/mtp/mtp_depth_policy.hpp"
 #include "strix/spec/resident_runtime.hpp"
-#include "strix/spec/draft/draft_reference.hpp"
 #include "strix/qwen35/hip_engine.hpp"
 
 #include <cstdio>

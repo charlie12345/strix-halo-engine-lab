@@ -67,6 +67,8 @@ public:
     DeviceLink& operator=(const DeviceLink&) = delete;
     void send(std::span<const std::byte> data) { transport().send(data); }
     void receive(std::span<std::byte> data) { transport().receive(data); }
+    // Use the host channel before a pipe starts consuming its control stream.
+    void exchange_control(std::span<const std::byte> out, std::span<std::byte> in) { transport().exchange(out, in); }
     void abort(const std::string& why) { if (comm_) comm_->cancel_pending(why); else host_->abort(why); }
     // After the pipe joined: retires what the device route still holds and prints the link's byte receipt.
     void finish() {

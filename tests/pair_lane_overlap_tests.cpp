@@ -507,6 +507,111 @@ int main() try {
         try { (void)strix::pair::choose_decode_shape(in); } catch (const std::invalid_argument&) { threw = true; }
         require(threw, "unmeasured link refused");
     }
+    {  // drained steps (one round per cohort per serve step) and stage costs that already hold the hops
+        using P = strix::pair::detail::PassTimes;
+        strix::pair::DecodeShapeInputs in;
+        in.rows_invariant = true;
+        in.lanes_allowed = false;
+        in.drained_steps = true;
+        in.hops_in_stage_costs = true;
+        const std::vector<strix::pair::DecodeRow> rows{{0, 32768.0}, {1, 32768.0}, {2, 32768.0}, {3, 32768.0}};
+        in.rows = rows;
+        in.first = {.fixed_ms = 20.0, .per_row_ms = 0.001, .per_state_ms = 20.0 / 32768.0};
+        in.last = in.first;
+        bool threw = false;
+        try { (void)strix::pair::choose_decode_shape(in); } catch (const std::invalid_argument&) { threw = true; }
+        require(threw, "hops in stage costs need a measured margin");
+        in.margin_ms = 0.5;
+        auto c = strix::pair::choose_decode_shape(in);  // link left unmeasured: unused here
+        const P half{in.first.ms(2U, 65536.0), in.last.ms(2U, 65536.0)};
+        require(near(c.grouped_ms, in.first.ms(4U, 131072.0) + in.last.ms(4U, 131072.0)), "no link term added");
+        require(near(c.rotated_ms, strix::pair::lanes_step_ms(std::vector<P>{half, half})) &&
+                    near(c.rotated_ms, simulated_lanes_step({half, half})),
+                "drained rotation = the step's makespan");
+        require(c.shape == strix::pair::DecodeShape::rotated && std::isinf(c.lanes_ms), "state-bound drained -> rotated");
+        require(c.rotated_ms > strix::pair::rotated_round_ms(half, half), "a drained step costs more than the period");
+        in.first.per_state_ms = in.last.per_state_ms = 0.0;  // weight-bound: two passes cost more than one
+        c = strix::pair::choose_decode_shape(in);
+        require(c.shape == strix::pair::DecodeShape::grouped && c.rotated_ms > c.grouped_ms, "weight-bound -> grouped");
+        in.first = {.fixed_ms = 10.0, .per_row_ms = 0.0, .per_state_ms = 10.0 / 32768.0};
+        in.last = in.first;
+        c = strix::pair::choose_decode_shape(in);
+        in.margin_ms = c.grouped_ms - c.rotated_ms;  // saving == margin: not enough
+        require(strix::pair::choose_decode_shape(in).shape == strix::pair::DecodeShape::grouped,
+                "a shape must save more than the measured margin");
+    }
+    {  // stage cost fit from a binder's own timings
+        strix::pair::StageCostFit fit(16U);
+        require(!fit.fit(3U), "no samples, no fit");
+        const strix::pair::StageDecodeCost truth{.fixed_ms = 3.0, .per_row_ms = 0.5, .per_state_ms = 0.001};
+        for (const std::size_t rows : {2U, 3U, 4U, 6U, 8U})
+            for (const double state : {1000.0, 7000.0, 30000.0}) fit.add(rows, state * static_cast<double>(rows),
+                                                                          truth.ms(rows, state * static_cast<double>(rows)));
+        const auto got = fit.fit(8U);
+        require(got && std::fabs(got->fixed_ms - 3.0) < 1e-4 && std::fabs(got->per_row_ms - 0.5) < 1e-5 &&
+                    std::fabs(got->per_state_ms - 0.001) < 1e-9,
+                "fit recovers fixed, per row and per state");
+        require(fit.noise_ms(*got) < 1e-4, "exact samples have no noise");
+        strix::pair::StageCostFit flat(8U);
+        for (int i = 0; i < 8; ++i) flat.add(4U, 4000.0, 12.0);
+        const auto f = flat.fit(8U);
+        require(f && f->fixed_ms == 12.0 && f->per_row_ms == 0.0 && f->per_state_ms == 0.0,
+                "inseparable terms stay fixed (prices a second pass at full cost)");
+        strix::pair::StageCostFit window(3U);
+        window.add(1U, 0.0, 100.0);
+        for (int i = 0; i < 3; ++i) window.add(2U, 0.0, 5.0);
+        require(window.samples() == 3U && window.fit(3U)->fixed_ms == 5.0, "the window drops the oldest pass");
+        window.add(0U, 1.0, 1.0);
+        require(window.samples() == 3U, "an empty pass is ignored");
+        bool threw = false;
+        try { window.add(1U, -1.0, 1.0); } catch (const std::invalid_argument&) { threw = true; }
+        require(threw, "negative state refused");
+        threw = false;
+        try { strix::pair::StageCostFit tiny(2U); } catch (const std::invalid_argument&) { threw = true; }
+        require(threw, "a window below three passes refused");
+    }
+    {  // shape meter: choose from the fits, demote a losing shape, probe it again after a window of grouped rounds
+        strix::pair::DecodeShapeMeter meter(8U, 4U);
+        strix::pair::DecodeShapeInputs in;
+        in.rows_invariant = true;
+        in.lanes_allowed = false;
+        in.drained_steps = true;
+        const std::vector<strix::pair::DecodeRow> rows{{0, 30000.0}, {1, 20000.0}, {2, 26000.0}, {3, 24000.0}};
+        in.rows = rows;
+        require(!meter.choose(in), "unmeasured until both stages have samples");
+        const strix::pair::StageDecodeCost stage{.fixed_ms = 4.0, .per_row_ms = 0.2, .per_state_ms = 0.0005};
+        double pred = 0.0;
+        for (const std::size_t n : {2U, 4U, 3U, 4U, 2U, 4U}) {
+            const double state = 25000.0 * static_cast<double>(n) + 100.0 * static_cast<double>(n * n);
+            meter.first.add(n, state, stage.ms(n, state));
+            meter.last.add(n, state, stage.ms(n, state));
+            pred = 2.0 * stage.ms(n, state);
+            meter.record(strix::pair::DecodeShape::grouped, pred, pred, pred);  // measured == predicted
+        }
+        auto c = meter.choose(in);
+        require(c && c->shape == strix::pair::DecodeShape::rotated, "state-bound fits -> rotated");
+        require(std::isnan(meter.regret_ms(strix::pair::DecodeShape::rotated)), "no rotated round yet");
+        for (int i = 0; i < 3; ++i) meter.record(strix::pair::DecodeShape::rotated, c->rotated_ms, c->grouped_ms, c->grouped_ms);
+        require(!meter.demoted(strix::pair::DecodeShape::rotated), "not judged before min_samples rounds");
+        meter.record(strix::pair::DecodeShape::rotated, c->rotated_ms, c->grouped_ms, c->grouped_ms + 1.0);
+        require(meter.demoted(strix::pair::DecodeShape::rotated) &&
+                    meter.choose(in)->shape == strix::pair::DecodeShape::grouped,
+                "measured rounds that do not beat grouped demote rotation");
+        for (int i = 0; i < 7; ++i) meter.record(strix::pair::DecodeShape::grouped, pred, pred, pred);
+        require(meter.demoted(strix::pair::DecodeShape::rotated), "demoted for a window of grouped rounds");
+        meter.record(strix::pair::DecodeShape::grouped, pred, pred, pred);
+        require(!meter.demoted(strix::pair::DecodeShape::rotated), "probed again after the window");
+        for (int i = 0; i < 4; ++i)
+            meter.record(strix::pair::DecodeShape::rotated, c->rotated_ms, c->grouped_ms, c->rotated_ms);
+        require(!meter.demoted(strix::pair::DecodeShape::rotated) &&
+                    meter.total(strix::pair::DecodeShape::rotated).rounds == 8U,
+                "a winning shape stays");
+        bool threw = false;
+        try { meter.record(strix::pair::DecodeShape::grouped, 1.0, 1.0, -1.0); } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        require(threw, "negative measured round refused");
+    }
     std::puts("pair lane overlap tests PASS");
     return 0;
 } catch (const std::exception& e) {

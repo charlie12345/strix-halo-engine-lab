@@ -59,6 +59,7 @@ void test(Format format, unsigned inputs, std::size_t bytes) {
         case Format::q8_0: return q8_0_value(row + i / 32U * 34U, i % 32U);
         case Format::q4_k: return q4_k_value(row + i / 256U * 144U, i % 256U);
         case Format::q6_k: return q6_k_value(row + i / 256U * 210U, i % 256U);
+        default: break;
         }
         throw std::logic_error("bad projection fixture format");
     };

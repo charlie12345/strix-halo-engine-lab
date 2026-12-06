@@ -4,12 +4,14 @@
 #include <iostream>
 #include <stdexcept>
 using namespace strix::qwen_pp;
-static void test_mtp_handoff(std::uint64_t position) {
+static void test_mtp_handoff(std::uint64_t position, std::uint32_t layers = PairGeometry::flash_next().layers) {
     const MtpStateDescriptor descriptor{mtp_state_magic,1U,position-1U,123U,20480U,129U,2U,77U,88U};
-    const auto extension=mtp_state_parts(position,descriptor);
+    const auto extension=mtp_state_parts(position,descriptor,layers);
+    for(const auto& part:extension)
+        if(part.layer!=layers+1U) throw std::runtime_error("MTP state slot overlaps target");
     std::vector<StatePart> layout(extension.begin(),extension.end());
     layout.push_back({24U,1U,31U}); // target state still shares the checked stream
-    layout.push_back({48U,0xffffffffU,64U}); // terminal FP32 logits
+    layout.push_back({layers,0xffffffffU,64U}); // terminal FP32 logits
     const auto identity=mtp_state_identity(456U,descriptor);
     std::vector<std::vector<std::byte>> frames;
     const auto pattern=[](std::size_t index,std::uint64_t offset) {
@@ -27,7 +29,7 @@ static void test_mtp_handoff(std::uint64_t position) {
                 const auto header=std::as_bytes(std::span(descriptor)).subspan(static_cast<std::size_t>(offset),data.size());
                 std::copy(header.begin(),header.end(),data.begin());
             } else for(std::size_t byte=0;byte<data.size();++byte) data[byte]=pattern(index,offset+byte);
-        },48U);
+        },layers);
     const auto receive=[&](const auto& wire,const auto& parts,const MtpStateDescriptor& expected,bool reject,bool no_install) {
         std::size_t cursor=0,installed=0;
         bool resumed=false;
@@ -52,7 +54,7 @@ static void test_mtp_handoff(std::uint64_t position) {
                         ++installed;
                     }
                     counts[index]+=data.size();
-                },48U);
+                },layers);
             if(bytes!=sent || cursor!=wire.size()) throw std::runtime_error("MTP completion bytes");
             for(std::size_t index=0;index<parts.size();++index)
                 if(counts[index]!=parts[index].bytes) throw std::runtime_error("MTP missing part");
@@ -233,6 +235,7 @@ int main() {
             if (!refused) throw std::runtime_error("terminal slot 40 accepted a shared state part");
         }
         test_mtp_handoff(32768U);
+        test_mtp_handoff(4096U, 40U);
         test_mtp_handoff(131072U);
         std::cout << "pair handoff MTP framing PASS: tap, cache rows, frontier, identity, corruption, completion\n";
         std::cout << "pair handoff framing PASS: pieces, ordering, per-layer bytes, CRC, completion, ACK\n";

@@ -35,6 +35,32 @@ inline constexpr std::size_t lds_limit = 65536U;
 // LDS bytes of the staged sweep: rows x 4 float4 groups x 32 lanes per buffer.
 constexpr std::size_t stage_bytes(unsigned rows, unsigned buffers) { return std::size_t(buffers) * rows * 4U * 32U * 16U; }
 
+// Two full virtual-256 chunks. One wave owns one output and retains its two
+// coefficient vectors while walking activation row pairs.
+struct ShortQ8 {
+    static constexpr unsigned leaves = 8U, lanes = 32U, chunk = leaves * lanes;
+    static constexpr unsigned chunks = 2U, width = chunks * chunk, waves = 4U, row_batch = 2U;
+
+    static constexpr bool row_count(unsigned rows) {
+        return rows == 1U || rows == 2U || rows == 4U || rows == 8U;
+    }
+
+    template <class Fma>
+#if defined(__HIP__) || defined(__HIPCC__) || defined(__CUDACC__)
+    __device__ __forceinline__
+#endif
+    static void accumulate(float* partial, const float (&coefficient)[chunks][leaves],
+                           const float (&activation)[chunks][leaves], Fma fma) {
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+#pragma unroll
+#endif
+        for (unsigned leaf = 0; leaf < leaves; ++leaf) {
+            fma(partial[leaf], coefficient[0][leaf], activation[0][leaf]);
+            fma(partial[leaf], coefficient[1][leaf], activation[1][leaf]);
+        }
+    }
+};
+
 #if defined(__HIP__) || defined(__HIPCC__) || defined(__CUDACC__)
 inline constexpr unsigned wave_size = 32U;
 

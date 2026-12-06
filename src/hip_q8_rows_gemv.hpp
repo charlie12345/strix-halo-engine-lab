@@ -36,7 +36,8 @@
 // A Site supplies Input (uint16_t BF16 or float), rows, input[] (or
 // row_input(r)), segments, width, outputs, the coefficient/fma/add arithmetic of
 // its R1 kernel and store(out, row, value); it may override outs, sub, prefetch,
-// dense_a8_outs, dense_a8_width (an exact fixed-width contract), and a8_family
+// short_k_q8 (the opt-in direct K=512 schedule), dense_a8_outs,
+// dense_a8_width (an exact fixed-width contract), and a8_family
 // (the dense A8 scratch family). The including
 // translation unit owns the arithmetic flags (the dense A8 kernels disable contraction
 // themselves and use explicit FMAs and round-to-nearest divisions).
@@ -393,6 +394,69 @@ template <class Site> constexpr bool paired_store_of() {
     return requires(const Site& s, std::uint32_t u, float v) { s.pair_first; s.pair_half; s.store_pair(u, 0U, v, v); };
 }
 
+using ShortQ8 = core::gemv_rows::ShortQ8;
+template <class Site> struct ShortQ8Site : Site {
+    static constexpr unsigned short_k_threads = ShortQ8::lanes * ShortQ8::waves;
+};
+template <class Site> constexpr unsigned rows_threads_of() {
+    if constexpr (requires { Site::short_k_threads; }) return Site::short_k_threads;
+    else return kThreads;
+}
+template <class Site> constexpr bool short_k_q8_of() {
+    if constexpr (requires { Site::short_k_q8; }) return Site::short_k_q8 && ShortQ8::row_count(Site::rows);
+    else return false;
+}
+inline bool short_k_q8_enabled() {
+    static const bool enabled = strix::envcfg::flag("STRIX_Q8_ROWS_SHORT_K", false);
+    return enabled;
+}
+
+template <class Site>
+__device__ __forceinline__ void project_short_q8_rows(const Site& site) {
+    using Input = typename Site::Input;
+    constexpr unsigned Batch = Site::rows < ShortQ8::row_batch ? Site::rows : ShortQ8::row_batch;
+    const unsigned lane = threadIdx.x % ShortQ8::lanes;
+    const auto out = blockIdx.x * ShortQ8::waves + threadIdx.x / ShortQ8::lanes;
+    if (out >= site.outputs) return;
+
+    // Admission guarantees a single complete Q8_0 segment. Fetch both chunks
+    // before visiting any activation row and keep the coefficients wave-local.
+    const unsigned char* weights[1]{site.segments.weights[0] +
+        static_cast<std::uint64_t>(out) * (ShortQ8::width / 32U) * 34U};
+    const unsigned base = ShortQ8::leaves * lane;
+    Q8Fetch<1U> packed[ShortQ8::chunks];
+#pragma unroll
+    for (unsigned k = 0; k < ShortQ8::chunks; ++k) packed[k].load(weights, base + k * ShortQ8::chunk);
+    float coefficient[ShortQ8::chunks][ShortQ8::leaves];
+#pragma unroll
+    for (unsigned k = 0; k < ShortQ8::chunks; ++k)
+#pragma unroll
+        for (unsigned leaf = 0; leaf < ShortQ8::leaves; ++leaf)
+            coefficient[k][leaf] = Site::coefficient(packed[k].scale[0], static_cast<std::int8_t>(packed[k].codes[0] >> (8U * leaf)));
+
+    // Unroll pointer indexing so each row pointer remains a direct kernel
+    // parameter. Only a pair's leaves feed each reduction, even for R8.
+#pragma unroll
+    for (unsigned first = 0; first < Site::rows; first += Batch) {
+        float partial[Batch * ShortQ8::leaves]{};
+#pragma unroll
+        for (unsigned r = 0; r < Batch; ++r) {
+            const auto* input = static_cast<const Input*>(site.input[first + r]) + base;
+            float activation[ShortQ8::chunks][ShortQ8::leaves];
+            load8(input, activation[0]);
+            load8(input + ShortQ8::chunk, activation[1]);
+            ShortQ8::accumulate(partial + r * ShortQ8::leaves, coefficient, activation,
+                [](float& acc, float c, float x) { Site::fma(acc, c, x); });
+        }
+        reduce_wide<Site, Batch * ShortQ8::leaves, ShortQ8::leaves>(partial, lane);
+        // The reduce-scatter places each row on its group's first lane. Keep
+        // the gate and output pointers statically indexed in those stores too.
+#pragma unroll
+        for (unsigned r = 0; r < Batch; ++r)
+            if (lane == r * (ShortQ8::lanes / Batch)) site.store(out, first + r, partial[0]);
+    }
+}
+
 // Staged: every block copies all rows to LDS once, then loops over output groups.
 // Direct: one output group per wave.
 template <class Site>
@@ -401,7 +465,12 @@ struct RowsPlanes4Site : Site {
 };
 
 template <class Site, unsigned Outs, bool Staged, bool Q6 = false>
-__global__ __launch_bounds__(kThreads) void project_rows_kernel(Site site) {
+__global__ __launch_bounds__(rows_threads_of<Site>()) void project_rows_kernel(Site site) {
+    if constexpr (requires { Site::short_k_threads; }) {
+        static_assert(Outs == 1U && !Staged && !Q6 && short_k_q8_of<Site>());
+        project_short_q8_rows(site);
+        return;
+    }
     static_assert(!head_input_of<Site>() || (!Staged && !Q6), "head input: direct non-Q6 form only");
     static_assert(!paired_store_of<Site>() || (!Staged && !Q6 && Outs % 2U == 0U),
                   "paired store: direct Q8_0 form, an even number of outputs per wave");
@@ -2024,6 +2093,15 @@ template <class Site> void launch(const Site& site, bool a8, hipStream_t stream,
                 else start(project_wide_rows_coef_kernel<Site, 4U, 4U, 4U, true>, blocks, 32U * waves, 0U, site);
                 return;
             }
+        }
+    }
+    if constexpr (short_k_q8_of<Site>()) {
+        if (site.width == ShortQ8::width && site.segments.count == 1U && site.segments.types[0] == 0U &&
+            site.segments.first[1] == site.outputs && short_k_q8_enabled() && !lossy && !q6_site(site, q6)) {
+            using Short = ShortQ8Site<Site>;
+            start(project_rows_kernel<Short, 1U, false>, groups_for(1U, ShortQ8::waves),
+                  Short::short_k_threads, 0U, Short{site});
+            return;
         }
     }
     // Verify windows of 6 and 7 rows, FP32 inputs from kPaddedMinWidth up: the 8-row VOPD kernel over PaddedRows (the

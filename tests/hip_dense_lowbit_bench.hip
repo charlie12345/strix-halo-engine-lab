@@ -104,7 +104,7 @@ Packed pack(wd::Format format, const std::vector<std::uint16_t>& bits, unsigned 
     case wd::Format::mxfp4_b32:
     case wd::Format::sp2_b32:
     case wd::Format::bf16_band128:  // lossless banded BF16: its own fixture (hip_bf16_band_rows_fixture.hip)
-    default:
+    default:  // every other decoder key of the shared format enum
         std::exit(3);
     }
     return p;

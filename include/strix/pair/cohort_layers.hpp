@@ -29,6 +29,10 @@ public:
         (void)send_verified(link_, header, bytes, link_chunk_bytes);
     }
 
+    // A send does not wait for the peer's acknowledgement (the transport verifies delivery), so a second payload may
+    // be sent while the peer's reply to the first is still unread (the cross-cohort rotation of strix/pair/lane_overlap.hpp).
+    [[nodiscard]] bool one_way() const noexcept { return verifies_delivery_; }
+
     void receive(std::span<std::byte> bytes) {
         if (verifies_delivery_) {
             receive_chunked(link_, bytes);

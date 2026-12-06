@@ -475,6 +475,24 @@ private:
                     attended = true;
                 }
             }
+            // Visit cut, site attention_tail: a decode window whose output projection gates its input, stores its
+            // rounded rows and runs the post convolution (tape store, history commit) and the residual add in its
+            // own launch (the CUDA multi-row mirror of attention_tail).
+            if constexpr (!Batched && requires { backend_.attention_window_tail_enabled(chunk_.rows); }) {
+                const auto path = static_cast<unsigned>(MiniConvolutionStream::attention);
+                if (!attended && backend_.attention_window_tail_enabled(chunk_.rows)) {
+                    // An add visit may also run the MoE-site readout and its norm in the tail launch (readout.done).
+                    typename std::remove_cvref_t<decltype(backend_)>::WindowReadout readout{
+                        blocks(), mlp_site, readout_[0], attention_input_[0]};
+                    tailed = backend_.attention_window_tail(visit, chunk_, query, key, value, visit_state_,
+                                                            operator_output_, visit_state_.history[path],
+                                                            visit_state_.tape[path], residual_,
+                                                            block_start ? MiniConstRows{} : MiniConstRows(hidden_),
+                                                            block_start ? nullptr : &readout);
+                    mlp_read = mlp_normed = readout.done;
+                    attended = true;
+                }
+            }
             if (!attended) {
                 if constexpr (Batched) backend_.attention_batch(visit, visit_groups_, query, key, value, operator_output_);
                 else backend_.attention(visit, chunk_, query, key, value, visit_state_, operator_output_);
@@ -518,7 +536,20 @@ private:
                     return;
                 }
             }
-            backend_.moe(visit, MiniConstRows(attention_input_[0]), operator_output_);
+            // Visit cut, site moe_tail: a decode window whose combine launch also stores the tape, convolves, commits
+            // the history and adds the residual.
+            bool moe_ran = false, moe_tailed = false;
+            if constexpr (!Batched && requires { backend_.moe_window_tail_enabled(chunk_.rows); }) {
+                const auto path = static_cast<unsigned>(MiniConvolutionStream::moe);
+                if (backend_.moe_window_tail_enabled(chunk_.rows)) {
+                    moe_tailed = backend_.moe_window_tail(visit, MiniConstRows(attention_input_[0]), operator_output_,
+                                                          visit_state_.history[path], visit_state_.tape[path],
+                                                          MiniConstRows(residual_), hidden_);
+                    moe_ran = true;
+                }
+            }
+            if (!moe_ran) backend_.moe(visit, MiniConstRows(attention_input_[0]), operator_output_);
+            if (moe_tailed) return;
             stage(serve::StepStage::convolution);
             convolve_add(visit, MiniConvolutionStream::moe, operator_output_, readout_[0], residual_, hidden_,
                          false, true);

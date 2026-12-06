@@ -60,6 +60,7 @@
 #include "exec/cuda_decode_residual_fusion.hpp"
 #include "serve/resident_attention_split.hpp"
 #include "inkling2_mini_attention_cuda.hpp"
+#include "cuda/core/dense/bf16_rows_tail.hpp"
 #include "cuda/core/dense/controller_block_cuda.hpp"
 #include "inkling2_mini_attention_prepare_cuda.hpp"
 #include "inkling2_mini_moe_cuda.hpp"
@@ -214,6 +215,10 @@ public:
             }
             check(bind_mini_convolution_weights(weights_, lag_weights_.data(), stream_));
             mini_gpu::clear(zero_padding_.data(), zero_padding_.span().size_bytes(), stream_);
+#if !defined(__HIPCC__)
+            // The persistent visit kernel's barrier words start at zero; every launch returns them to zero.
+            mini_gpu::clear(visit_barrier_.data(), visit_barrier_.span().size_bytes(), stream_);
+#endif
 #if defined(__HIPCC__)
             // The one-launch controller site's counters start at zero; every launch returns them to zero.
             mini_gpu::clear(controller_site_counters_.data(), controller_site_counters_.span().size_bytes(), stream_);
@@ -1361,11 +1366,6 @@ public:
                              MiniMutableRows history, MiniMutableRows tape, MiniMutableRows output,
                              MiniConstRows residual, bool convolution_first, bool round_sum) {
         if (path != MiniConvolutionStream::attention && path != MiniConvolutionStream::moe) return false;
-#if defined(__HIPCC__)
-        // The HIP window keeps the residual add as its own launch (the caller's add kernel): the same add in two
-        // kernels has no device identity receipt on this backend yet. Tape store, convolution and commit are one launch.
-        if (!residual.empty()) return false;
-#endif
         const bool bound = input.size() % kHiddenWidth == 0U && exec::visit_cut::window_rows(input.size() / kHiddenWidth) &&
                            output.size() == input.size() && history.size() == (kConvTaps - 1U) * kHiddenWidth;
         if (!exec::visit_cut::admitted(exec::visit_cut::enabled(), chunk_kind_ == serve::ResidentAppendKind::prefill,
@@ -1419,6 +1419,44 @@ public:
 #else
     void moe(LayerVisit visit, MiniConstRows input, MiniMutableRows output);
 #endif
+
+    // Visit cut, site moe_tail (both backends, one shared body): a decode window of one sequence whose grouped combine
+    // runs, in its own launch, the MoE post convolution with its tape store, its history commit and the residual add
+    // (moe_core::grouped_rows::combine_window: the thread of a channel combines the window's rows and then convolves
+    // them with the functions of the separate launches, so the stored bytes are the split chain's). Five launches of a
+    // taped window (combine, tape copy, convolution, commit, add) become one.
+    const moe_core::grouped_rows::CombineWindowTail* combine_tail_ = nullptr;  // of the moe() call in flight
+    bool* combine_tail_done_ = nullptr;
+    [[nodiscard]] bool moe_window_tail_enabled(unsigned rows) const {
+        return exec::visit_cut::admitted(exec::visit_cut::enabled(), chunk_kind_ == serve::ResidentAppendKind::prefill,
+                                         exec::visit_cut::window_rows(rows));
+    }
+    // moe(), with the tail bound for its combine: sum = residual + convolved rows, BF16-rounded (the incumbent
+    // add(residual, conv, sum, true)). `tape` empty: no tape. false: the visit's route has no grouped combine or did
+    // not admit the tail; moe() ran unchanged and the caller convolves and adds.
+    bool moe_window_tail(LayerVisit visit, MiniConstRows input, MiniMutableRows moe_output, MiniMutableRows history,
+                         MiniMutableRows tape, MiniConstRows residual, MiniMutableRows sum) {
+        if (!moe_window_tail_enabled(rows_of(input)) || history.size() != (kConvTaps - 1U) * kHiddenWidth ||
+            moe_output.size() != input.size() || residual.size() != input.size() || sum.size() != input.size() ||
+            (!tape.empty() && tape.size() != input.size()))
+            throw std::invalid_argument("Inkling 2 Mini: incompatible MoE window tail rows");
+        const moe_core::grouped_rows::CombineWindowTail tail{
+            attn_core::prepared_gqa_post_convolution_plan<MiniPreparedGqaShape>(),
+            mini_post_convolution_weights(lag_weights_.data(), visit, true), history.data(), tape_rows(tape),
+            sum.data(), residual.data(), false, true, attn_core::kPreparedGqaPostConvolutionRound};
+        bool done = false;
+        combine_tail_ = &tail;
+        combine_tail_done_ = &done;
+        struct Reset {
+            MiniForwardBackend& backend;
+            ~Reset() {
+                backend.combine_tail_ = nullptr;
+                backend.combine_tail_done_ = nullptr;
+            }
+        } reset{*this};
+        moe(visit, input, moe_output);
+        return done;
+    }
 
 #if defined(__HIPCC__)
     // MoE post-convolution and residual add inside the R1 down-combine launch (moe_core/r1_tail.hpp): one routed row on
@@ -1580,6 +1618,61 @@ public:
             }
         }
         return attention_tail_ran_;
+    }
+#else
+    // Visit cut, site attention_tail (exec/visit_cut_switch.hpp): a decode window of 2..8 rows of one sequence whose
+    // output projection runs its sigmoid gate as the tile's prologue and stores its rounded rows, and in the same
+    // launch the attention post convolution with its tape store, its history commit and the residual add
+    // (cuda_core::dense_bf16_mma3_rows_gated_tail: the gate, round, convolution and add functions of the separate
+    // launches on the rows tile's K chains, so the stored bytes are the split chain's). Seven launches of a taped add
+    // visit (gate, projection, round, tape copy, convolution, commit, add) become one.
+    // The residual readout + layer-input norm of the MoE site that follows an add visit's tail (the launch
+    // try_layer_read_norm would run next): with the persistent visit chosen (STRIX_PERSISTENT_VISIT and its measured
+    // costs, exec/visit_cut_switch.hpp) and a pass-0 site, the tail launch runs it as a second phase behind a grid
+    // barrier and sets `done`; otherwise the caller reads and norms as before.
+    struct WindowReadout {
+        std::span<const MiniConstRows> blocks;
+        std::string_view site;
+        MiniMutableRows output;
+        MiniMutableRows normalized;
+        bool done = false;
+    };
+    // The tail bound for the output stage of the attention() call in flight (null: none).
+    struct WindowTail {
+        const float* taps;
+        float* history;
+        float* tape;
+        float* output;
+        const float* residual;
+        WindowReadout* readout;
+        bool ran = false;
+    };
+    WindowTail* window_tail_ = nullptr;
+    mini_gpu::Buffer<unsigned> visit_barrier_{2U};
+    [[nodiscard]] bool attention_window_tail_enabled(unsigned rows) const {
+        return exec::visit_cut::admitted(exec::visit_cut::enabled(), chunk_kind_ == serve::ResidentAppendKind::prefill,
+                                         exec::visit_cut::tail_rows(rows)) && calibration_ == nullptr;
+    }
+    // attention(), with the tail bound for its output stage. `addend` empty: the visit starts a residual block and
+    // tail_output receives the convolved rows; otherwise tail_output receives convolved + addend (the incumbent
+    // add(conv, addend, false)). `tape` empty: no tape. false: the stage did not admit the tail, attention ran
+    // unchanged and the caller convolves and adds.
+    bool attention_window_tail(LayerVisit visit, MiniResidentChunk chunk, MiniConstRows query, MiniConstRows key,
+                               MiniConstRows value, const MiniResidentVisitState& state, MiniMutableRows output,
+                               MiniMutableRows history, MiniMutableRows tape, MiniMutableRows tail_output,
+                               MiniConstRows addend, WindowReadout* readout = nullptr) {
+        if (readout) readout->done = false;
+        if (!attention_window_tail_enabled(rows_of(query)) || history.size() != (kConvTaps - 1U) * kHiddenWidth ||
+            output.size() != query.size() || tail_output.size() != output.size() ||
+            (!tape.empty() && tape.size() != output.size()) || (!addend.empty() && addend.size() != output.size()))
+            throw std::invalid_argument("Inkling 2 Mini: incompatible attention window tail rows");
+        WindowTail tail{mini_post_convolution_weights(lag_weights_.data(), visit, false), history.data(),
+                        tape_rows(tape), tail_output.data(), addend.empty() ? nullptr : addend.data(),
+                        addend.empty() ? nullptr : readout};
+        window_tail_ = &tail;
+        struct Reset { WindowTail*& slot; ~Reset() { slot = nullptr; } } reset{window_tail_};
+        attention(visit, chunk, query, key, value, state, output);
+        return tail.ran;
     }
 #endif
 

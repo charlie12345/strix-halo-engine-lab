@@ -7745,7 +7745,16 @@ Sites bound today on a resident decode or verify window:
 - `conv_window`: on a window of two or more rows of one sequence, the tape copy of the convolution
   input, the post convolution and its history commit are one launch
   (`core::causal_conv::launch_window_store`), at the attention site and at the MoE site of a visit.
-  On CUDA the residual add is part of that launch; on HIP it keeps its own launch.
+  The residual add is part of that launch on both backends (`core::causal_conv::ResidualStore` keeps the
+  operand order of the separate add).
+- `attention_tail` (CUDA, windows of 2 to 8 rows): the output projection of the attention stage computes
+  its sigmoid gate as the prologue of the BF16 MMA3 rows tile, stores its rounded rows and runs the
+  `conv_window` body for its sixteen channels in the same launch
+  (`cuda_core::dense_bf16_mma3_rows_gated_tail`). Gate, projection, round, tape copy, convolution, commit
+  and add are one launch.
+- `moe_tail` (both backends, grouped combine): the thread that combines a channel of the window's rows
+  then runs the `conv_window` body for that channel (`moe_core::grouped_rows::combine_window`). Combine,
+  tape copy, convolution, commit and add are one launch.
 - `read_norm` and `conv_add` (CUDA): the bank readout with the layer-input norm of a pass-0 site, and
   the lane post convolution with its residual add, each as one launch for any row count (the bodies
   of `STRIX_CUDA_DECODE_RESIDUAL_FUSION`).
@@ -7761,7 +7770,15 @@ one keeps its launches. A prefill chunk keeps its own fusions. Device identity a
 phases separated by a grid barrier (`src/cuda/core/visit_barrier.cuh`). It is selected only when
 `STRIX_PERSISTENT_VISIT_LAUNCH_US` and `STRIX_PERSISTENT_VISIT_BARRIER_US` hold the device's measured
 costs and the launch is the dearer one; `strix-persistent-visit/v1` reports the choice. It never applies
-on gfx1151. `strix-visit-cut-cuda-fixture cost` measures both numbers. No visit runs through it yet.
+on gfx1151. `strix-visit-cut-cuda-fixture cost` measures both numbers.
+
+Body bound today: on a pass-0 visit that adds its residual, the `attention_tail` launch and the
+MoE-site bank readout with its layer-input norm are two phases of one kernel
+(`cuda_core::dense_bf16_mma3_rows_gated_tail_read_norm`): CTA r runs the read and norm of row r after
+every CTA crossed the barrier. The barrier words clear themselves, so a captured graph replays the
+kernel without a clearing node. The launch is refused, and the two launches stay, when the device
+cannot hold the whole grid at once. Two barrier kernels of different streams must not run on one
+device at the same time. The other stages of a visit keep their own launches.
 
 ## Experimental shared attention and expert candidates
 

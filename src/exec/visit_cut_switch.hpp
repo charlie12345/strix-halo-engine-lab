@@ -42,6 +42,8 @@ enum class Site : std::uint8_t {
     read_norm,    // CUDA: bank readout + layer-input RMS of a pass-0 site, decode rows of any count
     conv_add,     // CUDA: lane post convolution + residual add of a decode cohort
     conv_window,  // tape store + post convolution + history commit (CUDA: + residual add) of a decode window
+    attention_tail,  // CUDA: gate + output projection + round + conv_window of a decode window, the projection's launch
+    moe_tail,        // grouped combine + conv_window of a decode window, the combine's launch
 };
 
 // Admission of one site: the switch, decode (a prefill chunk keeps its own fusions) and rows bound to the body.
@@ -52,6 +54,29 @@ enum class Site : std::uint8_t {
 // A decode window whose rows one thread per channel convolves in order (the one-row decode, row after row).
 inline constexpr unsigned kWindowMaxRows = 64U;
 [[nodiscard]] constexpr bool window_rows(std::size_t rows) noexcept { return rows >= 2U && rows <= kWindowMaxRows; }
+// A decode window whose rows one CTA of the rows tile holds (eight rows of sixteen outputs): the tail of a projection.
+inline constexpr unsigned kTailMaxRows = 8U;
+[[nodiscard]] constexpr bool tail_rows(std::size_t rows) noexcept { return rows >= 2U && rows <= kTailMaxRows; }
+
+// Launches of the two tail segments of a decode window visit (rows >= 2, one sequence), counted on the code paths:
+// the split chain (switch off), the conv_window site alone, and the tail sites (attention_tail on CUDA, moe_tail).
+//   attention  gate, output projection, round, [tape copy], convolution, history commit, [residual add]
+//   MoE        grouped combine, [tape copy], convolution, history commit, residual add
+// `add`: the visit adds the residual (it does not start a residual block). `taped`: a staged verify window.
+enum class TailLevel : std::uint8_t { split, window, tail };
+[[nodiscard]] constexpr unsigned attention_tail_launches(TailLevel level, bool add, bool taped) noexcept {
+    if (level == TailLevel::tail) return 1U;
+    if (level == TailLevel::window) return 3U + 1U;
+    return 3U + (taped ? 1U : 0U) + 2U + (add ? 1U : 0U);
+}
+[[nodiscard]] constexpr unsigned moe_tail_launches(TailLevel level, bool taped) noexcept {
+    if (level == TailLevel::tail) return 1U;
+    if (level == TailLevel::window) return 1U + 1U;
+    return 1U + (taped ? 1U : 0U) + 2U + 1U;
+}
+// The persistent visit kernel (STRIX_PERSISTENT_VISIT, CUDA): the attention tail of a pass-0 add visit and the
+// MoE-site readout + norm that follows it are two phases of one launch.
+[[nodiscard]] constexpr unsigned persistent_segment_launches(bool persistent) noexcept { return persistent ? 1U : 2U; }
 
 // Resolved once per process (eager execution and graph capture select the same schedule), with its receipt.
 inline bool enabled() {
@@ -59,7 +84,7 @@ inline bool enabled() {
         const char* raw = envcfg::lookup_unrecorded(kSwitch);
         const auto resolved = resolve(raw);
         envcfg::record(kSwitch, raw, resolved.on ? "1" : "0");
-        std::fprintf(stderr, "strix-visit-cut/v1 state=%s source=%s sites=read_norm,conv_add,conv_window class=exact\n",
+        std::fprintf(stderr, "strix-visit-cut/v1 state=%s source=%s sites=read_norm,conv_add,conv_window,attention_tail,moe_tail class=exact\n",
                      resolved.on ? "on" : "off", resolved.from_env ? "env" : "default");
         return resolved.on;
     }();

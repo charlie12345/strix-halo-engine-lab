@@ -13,8 +13,16 @@
 //              row-owned convolution, history commit, residual add), on the shared scalar functions of
 //              core/short_convolution.hpp: tape, history and sum bits, sum in place on the residual included
 //              (order and aliasing; infinities, denormals and signed zeros, no NaN operands on the host).
+//   tails      the two tail sites (attention_tail: gate + output projection + round + window, per tile of sixteen
+//              channels; moe_tail: combine + window, per channel) against the split chain, with a producer that is a
+//              pure function of its operands: output rows, tape, history and sum bits, sum in place on the residual
+//              included; the admission of both launches (shape, alignment, aliasing) and of the persistent phase; the
+//              launches of each segment at the three levels (split chain, conv_window, tail) and of the persistent
+//              segment.
 #include "core/short_convolution.hpp"
+#include "cuda/core/dense/bf16_rows_tail.hpp"
 #include "exec/cuda_program_recipe.hpp"
+#include "moe_core/grouped_rows.hpp"
 #include "exec/visit_cut_switch.hpp"
 
 #include <array>
@@ -326,12 +334,183 @@ void window() {
     std::printf("visit cut backend: window convolution, %u cases bit-identical to the split chain\n", cases);
 }
 
+// A producer whose rows feed the window: element (row, channel) is a pure function of the operands (the gated
+// projection of the attention tail, the combine of the MoE tail). Here: a rounded weighted sum of two operand rows.
+float produced(const std::vector<float>& a, const std::vector<float>& b, std::size_t index) {
+    return conv::round_output(conv::OrderedOps::add(conv::OrderedOps::mul(a[index], 0.75F), b[index]));
+}
+
+struct TailImages {
+    std::vector<float> rows, tape, history, sum;
+};
+
+// order 0: the split chain (producer launch, tape copy, row-owned convolution, commit, add). order 1: per tile of
+// `tile` channels, every row of the tile is produced, then each channel convolves its rows (attention_tail; tile = the
+// whole width with one channel per step is moe_tail: order 2).
+TailImages tail(unsigned order, std::size_t rows, bool residual, bool in_place, bool convolution_first, bool round_sum) {
+    const strix::core::ShortConvolution plan{48U, 4U, 0U, 1.0F, 2.0F};
+    constexpr std::size_t tile = 16U;
+    const auto elements = rows * plan.channels;
+    const auto a = values(elements, 71U + static_cast<std::uint32_t>(rows)), b = values(elements, 83U);
+    const auto weights = values(plan.taps * plan.channels, 17U);
+    auto history = values((plan.taps - 1U) * plan.channels, 29U);
+    auto carry = values(elements, 43U);
+    std::vector<float> made(elements, -3.0F), tape(elements, -1.0F), sum(elements, -2.0F);
+    auto& out = residual && in_place ? carry : sum;
+    const auto channel_tail = [&](std::size_t channel) {
+        for (std::size_t row = 0; row < rows; ++row) {
+            const auto index = row * plan.channels + channel;
+            const float value = convolved(plan, made, weights, history, row, channel);
+            tape[index] = made[index];
+            out[index] = residual ? added(value, carry[index], convolution_first, round_sum) : value;
+        }
+        conv::commit_history(plan.taps - 1, rows, plan.channels, channel, history.data(), made.data(), history.data());
+    };
+    if (order == 0U) {
+        for (std::size_t i = 0; i < elements; ++i) made[i] = produced(a, b, i);
+        tape = made;
+        std::vector<float> scratch(elements);
+        for (std::size_t row = 0; row < rows; ++row)
+            for (std::size_t channel = 0; channel < plan.channels; ++channel)
+                scratch[row * plan.channels + channel] = convolved(plan, made, weights, history, row, channel);
+        for (std::size_t channel = 0; channel < plan.channels; ++channel)
+            conv::commit_history(plan.taps - 1, rows, plan.channels, channel, history.data(), made.data(),
+                                 history.data());
+        for (std::size_t i = 0; i < elements; ++i)
+            out[i] = residual ? added(scratch[i], carry[i], convolution_first, round_sum) : scratch[i];
+    } else if (order == 1U) {
+        for (std::size_t first = 0; first < plan.channels; first += tile) {
+            for (std::size_t row = 0; row < rows; ++row)
+                for (std::size_t channel = first; channel < first + tile; ++channel)
+                    made[row * plan.channels + channel] = produced(a, b, row * plan.channels + channel);
+            for (std::size_t channel = first; channel < first + tile; ++channel) channel_tail(channel);
+        }
+    } else {
+        for (std::size_t channel = 0; channel < plan.channels; ++channel) {
+            for (std::size_t row = 0; row < rows; ++row)
+                made[row * plan.channels + channel] = produced(a, b, row * plan.channels + channel);
+            channel_tail(channel);
+        }
+    }
+    return {std::move(made), std::move(tape), std::move(history), std::move(out)};
+}
+
+void tails() {
+    namespace cut = visit_cut;
+    unsigned cases = 0;
+    for (const std::size_t rows : {2U, 3U, 4U, 8U}) {
+        for (unsigned form = 0; form < 9U; ++form) {
+            const bool residual = form != 0U, in_place = (form & 1U) != 0U, first = form >= 5U, round = form % 3U == 0U;
+            const auto split = tail(0U, rows, residual, in_place, first, round);
+            for (const unsigned order : {1U, 2U}) {
+                const auto fused = tail(order, rows, residual, in_place, first, round);
+                check(same_bits(split.rows, fused.rows) && same_bits(split.tape, fused.tape) &&
+                          same_bits(split.history, fused.history) && same_bits(split.sum, fused.sum),
+                      "tail bits equal the split chain");
+                ++cases;
+            }
+        }
+    }
+    std::printf("visit cut backend: tail sites, %u cases bit-identical to the split chain\n", cases);
+
+    // Launches per segment: split chain, conv_window alone, tail site.
+    using Level = cut::TailLevel;
+    check(cut::attention_tail_launches(Level::split, true, true) == 7U &&
+              cut::attention_tail_launches(Level::split, true, false) == 6U &&
+              cut::attention_tail_launches(Level::split, false, true) == 6U &&
+              cut::attention_tail_launches(Level::window, true, true) == 4U &&
+              cut::attention_tail_launches(Level::tail, true, true) == 1U, "attention tail launches 7 -> 4 -> 1");
+    check(cut::moe_tail_launches(Level::split, true) == 5U && cut::moe_tail_launches(Level::split, false) == 4U &&
+              cut::moe_tail_launches(Level::window, true) == 2U && cut::moe_tail_launches(Level::tail, true) == 1U,
+          "MoE tail launches 5 -> 2 -> 1");
+    check(cut::persistent_segment_launches(false) == 2U && cut::persistent_segment_launches(true) == 1U,
+          "persistent segment: tail + read/norm as one launch");
+    check(!cut::tail_rows(1) && cut::tail_rows(2) && cut::tail_rows(cut::kTailMaxRows) &&
+              !cut::tail_rows(cut::kTailMaxRows + 1U) && cut::kTailMaxRows == strix::cuda_core::kBf16TailMaxRows,
+          "tail rows: one CTA of the rows tile");
+
+    // Admission of the projection tail: 4 rows, K = 64, 32 outputs, 4 taps.
+    constexpr unsigned rows = 4U, in = 64U, out = 128U, taps = 4U;
+    alignas(16) static std::uint16_t weights[out * in];
+    alignas(16) static float attended[rows * in], logits[rows * in], output[rows * out], lag[taps * out],
+        history[(taps - 1U) * out], tape[rows * out], sum[rows * out], carry[rows * out];
+    const strix::core::ShortConvolution plan{out, taps, 0U, 1.0F, 2.0F};
+    using Site = strix::cuda_core::Bf16GatedTailRows;
+    const Site good{weights, in, out, rows, attended, logits, output, plan, lag, history, tape, sum, carry,
+                    true, false, true, nullptr};
+    const auto admits = [](const Site& site) { return strix::cuda_core::bf16_gated_tail_rows_admits(site); };
+    check(admits(good), "tail: admitted");
+    const auto with = [&](auto change) {
+        Site site = good;
+        change(site);
+        return admits(site);
+    };
+    check(with([](Site& s) { s.tape = nullptr; }) && with([](Site& s) { s.residual = nullptr; }) &&
+              with([](Site& s) { s.residual = s.tail_output; }), "tail: no tape, no residual, sum on the residual");
+    check(!with([](Site& s) { s.rows = 1U; }) && !with([](Site& s) { s.rows = 9U; }), "tail: 2..8 rows");
+    alignas(16) static std::uint16_t image[rows * in];
+    check(with([](Site& s) { s.attended = nullptr; s.attended_image = image; }) &&
+              !with([](Site& s) { s.attended_image = image; }) && !with([](Site& s) { s.attended = nullptr; }) &&
+              !with([](Site& s) { s.round_convolution = false; }), "tail: one gate input, rounded convolution");
+    check(!with([](Site& s) { s.in = 48U; }) && !with([](Site& s) { s.out = 24U; }) &&
+              !with([](Site& s) { s.plan.channels = 16U; }) && !with([](Site& s) { s.plan.dynamic_groups = 2U; }),
+          "tail: tile shape and plan");
+    check(!with([](Site& s) { s.weights = reinterpret_cast<const std::uint16_t*>(
+                                  reinterpret_cast<const char*>(s.weights) + 2); }), "tail: weight alignment");
+    check(!with([](Site& s) { s.tail_output = s.output; }) && !with([](Site& s) { s.tape = s.output; }) &&
+              !with([](Site& s) { s.tape = s.tail_output; }) && !with([&](Site& s) { s.residual = s.output; }) &&
+              !with([&](Site& s) { s.residual = s.tail_output + 1; }) &&
+              !with([&](Site& s) { s.tail_output = const_cast<float*>(s.attended); }) &&
+              !with([&](Site& s) { s.tape = const_cast<float*>(s.gate_logits); }) &&
+              !with([&](Site& s) { s.history = s.tail_output; }), "tail: aliasing");
+
+    // Admission of the persistent phase: the read + norm of the rows the tail stores.
+    namespace mix = strix::core::residual_mix;
+    alignas(16) static float block[rows * out], queries[out], raw[rows * out], normalized[rows * out];
+    alignas(16) static std::uint16_t gain[out];
+    static unsigned barrier[2];
+    strix::cuda_core::Bf16TailReadNorm phase{};
+    const std::array<mix::ConstRows, 1> previous{mix::ConstRows(block)};
+    const std::array<mix::MutableRows, 1> raws{mix::MutableRows(raw)}, norms{mix::MutableRows(normalized)};
+    const std::array<const std::uint16_t*, 1> gains{gain};
+    const bool bound = mix::bind_residual_read_norm(phase.transition, previous, mix::ConstRows(sum),
+                                                    mix::ConstRows(queries), raws, norms, gains, out, 1e-6F, 1e-6F, rows);
+    check(bound, "persistent phase: binds");
+    check(!strix::cuda_core::bf16_tail_read_norm_admits(good, phase), "persistent phase: needs barrier words");
+    phase.barrier = barrier;
+    check(strix::cuda_core::bf16_tail_read_norm_admits(good, phase), "persistent phase: admitted");
+    check(!strix::cuda_core::bf16_tail_read_norm_admits(Site{}, phase), "persistent phase: needs an admitted tail");
+
+    // Admission of the combine tail.
+    namespace grouped = strix::moe_core::grouped_rows;
+    constexpr unsigned top_k = 2U;
+    static float down[rows * top_k * out], route[rows * top_k];
+    static std::uint32_t combine_rows[rows * top_k];
+    const grouped::CombineArgs combine{down, out, combine_rows, route, rows, top_k, out, output, out, nullptr};
+    const grouped::CombineWindowTail moe{plan, lag, history, tape, sum, carry, false, true, true};
+    check(grouped::combine_window_admits(combine, moe), "combine tail: admitted");
+    auto one = combine;
+    one.rows = 1U;
+    auto pitched = combine;
+    pitched.output_stride = out + 16U;
+    auto aliased = moe;
+    aliased.output = output;
+    auto on_residual = moe;
+    on_residual.residual = on_residual.output;
+    auto on_down = moe;
+    on_down.tape = down;
+    check(!grouped::combine_window_admits(one, moe) && !grouped::combine_window_admits(pitched, moe) &&
+              !grouped::combine_window_admits(combine, aliased) && grouped::combine_window_admits(combine, on_residual) &&
+              !grouped::combine_window_admits(combine, on_down), "combine tail: rows, pitch, aliasing");
+}
+
 }  // namespace
 
 int main() {
     switches();
     recipe();
     window();
+    tails();
     std::printf("visit cut backend: %s\n", failures == 0 ? "PASS" : "FAIL");
     return failures == 0 ? 0 : 1;
 }

@@ -525,7 +525,58 @@
                 attention_tail_ran_ = true;
             } else
 #else
-            if (direct_bf16) {
+            // attention_window_tail(): gate, projection, round, tape store, post convolution, history commit and
+            // residual add as one launch where the stage would run gate + BF16 MMA3 rows + round on these operands
+            // (the attended rows or their BF16 image, a contiguous BF16 output matrix, no integer / tensor / null-order
+            // route).
+            bool tailed = false;
+            if (window_tail_ && single && !integer_dense && !tensor_layer && !adapter.null_applications &&
+                native.arithmetic == cuda_core::DenseArith::mma3 && weights.output_row_bytes == 0U) {
+                const auto* matrix =
+                    attn_core::detail::bf16_projection(weights.projection(MiniAttentionProjection::output));
+                const std::array wo{MiniAttentionLinear{matrix, kHiddenWidth, output.data()}};
+                const cuda_core::Bf16GatedTailRows site{
+                    matrix, kQueryWidth, kHiddenWidth, rows, direct_bf16 ? nullptr : attended, prep.gate_logits,
+                    output.data(), attn_core::prepared_gqa_post_convolution_plan<MiniPreparedGqaShape>(),
+                    window_tail_->taps, window_tail_->history, window_tail_->tape, window_tail_->output,
+                    window_tail_->residual, true, false, attn_core::kPreparedGqaPostConvolutionRound,
+                    direct_bf16 ? attended_bf16 : nullptr};
+                // The separate projection reads the gated rows through the 16-byte MMA3 rows entry: the same admission.
+                if (matrix && reinterpret_cast<std::uintptr_t>(gated) % 16U == 0U && gated != output.data() &&
+                    cuda_core::detail::valid_bf16_dense_row_group({gated, kQueryWidth, wo}, rows, false) &&
+                    cuda_core::detail::bf16_mma3_tile(kQueryWidth, kHiddenWidth) &&
+                    cuda_core::bf16_gated_tail_rows_admits(site)) {
+                    // Persistent visit: the MoE-site readout + norm as the launch's second phase, where chosen.
+                    bool persistent = false;
+                    if (auto* read = window_tail_->readout;
+                        read && visit.pass == 0U && exec::visit_cut::persistent_chosen(exec::visit_cut::persistent())) {
+                        cuda_core::Bf16TailReadNorm phase{};
+                        const std::array raw{read->output}, normalized{read->normalized};
+                        const std::array<const std::uint16_t*, 1> gains{weights_.bf16(mini_layer_parameter(
+                            visit.physical_layer, mini_input_norm_suffix(visit, MessagePath::moe))).data()};
+                        phase.barrier = visit_barrier_.data();
+                        // The binding of try_layer_read_norm on the rows the tail stores.
+                        if (core::residual_mix::bind_residual_read_norm(
+                                phase.transition, read->blocks, MiniConstRows(window_tail_->output, output.size()),
+                                weights_.f32(read->site), std::span<const MiniMutableRows>(raw),
+                                std::span<const MiniMutableRows>(normalized),
+                                std::span<const std::uint16_t* const>(gains), kHiddenWidth, 1e-6F,
+                                kMiniCudaRmsEpsilon, std::min(rows, core::residual_mix::kTransitionMaxRows)) &&
+                            cuda_core::bf16_tail_read_norm_admits(site, phase)) {
+                            const auto status =
+                                cuda_core::dense_bf16_mma3_rows_gated_tail_read_norm(site, phase, stream_);
+                            if (status != cudaErrorNotSupported) {
+                                check(status);
+                                read->done = persistent = true;
+                            }
+                        }
+                    }
+                    if (!persistent) check(cuda_core::dense_bf16_mma3_rows_gated_tail(site, stream_));
+                    window_tail_->ran = tailed = true;
+                }
+            }
+            if (tailed) {
+            } else if (direct_bf16) {
                 check(attn_core::enqueue_prepared_gqa_output<MiniPreparedGqaShape>(
                     adapter, rows, weights.projection(MiniAttentionProjection::output), attended_bf16, prep.gate_logits,
                     gated, output.data(), weights.output_row_bytes));

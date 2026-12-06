@@ -204,7 +204,6 @@ raw-getenv apps/qwen_effective_config.hpp 2
 raw-getenv apps/qwen_http_memory.hpp 1
 raw-getenv apps/qwen_model_description_hook.hpp 2
 raw-getenv apps/qwen_mtp_bundle.hpp 2
-raw-getenv apps/qwen_pair_transport.hpp 2
 raw-getenv apps/qwen_prefill_options.hpp 1
 raw-getenv apps/qwen_prefill_plan.hpp 1
 raw-getenv apps/qwen_service_health.hpp 1

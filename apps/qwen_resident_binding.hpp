@@ -73,7 +73,7 @@ struct Binding {
                 deploy::Footprint full;
                 for (const auto& [name, bytes] : owners.owners) full.extra.emplace_back(name, bytes);
                 full.staging = route.plan.ranks.front().footprint.staging;
-                if (!owners.model_backing || !owners.state_d1) return "resident pair owner inventory is incomplete";
+                if (!owners.model_backing || !owners.state_d1) return "resident pair owner inventory lacks an owner";
                 for (std::size_t i = 0; i < devices.size(); ++i) {
                     const auto id = static_cast<std::uint32_t>(i);
                     const auto fit = deploy::fit_rank(id, id, devices[i], route.plan.ranks[i].margin_bytes,

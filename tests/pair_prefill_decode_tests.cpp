@@ -159,7 +159,7 @@ void loopback(Fault fault) {
                 require(progress_cv.wait_for(lock, std::chrono::seconds(3), [&] { return streamed; }),
                         "early KV did not reach decode before the next prefill window");
             }
-            if (end == windows[1] && fault == Fault::producer) throw std::runtime_error("injected incomplete prefill");
+            if (end == windows[1] && fault == Fault::producer) throw std::runtime_error("injected partial prefill");
         }, [&](const pd::Range& r, std::span<std::byte> data) {
             require(r.piece < 2U || frontier == windows.back(), "mutable state published before final frontier");
             for (std::size_t b = 0; b < data.size(); ++b)

@@ -50,7 +50,7 @@ std::vector<std::string> unbound_stages(const Lowering& lowering, std::span<cons
 }
 
 KernelResolver hip_stage_resolver(const Lowering& lowering, std::vector<HipStageBinder> binders) {
-    if (!lowering.complete()) throw std::invalid_argument("HIP spec lowering is incomplete: " + lowering.missing.front());
+    if (!lowering.complete()) throw std::invalid_argument("HIP spec lowering left an op unlowered: " + lowering.missing.front());
     return [&lowering, binders = std::move(binders)](const LaunchBindingRequest& request) -> KernelBinding {
         if (request.launch.stages.empty()) throw std::invalid_argument("HIP spec launch without a stage");
         const auto index = request.launch.stages.front().instance;

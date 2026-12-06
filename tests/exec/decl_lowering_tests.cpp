@@ -5,6 +5,7 @@
 #include "exec/hip_stage_binders.hpp"
 #include "strix/exec/lowering.hpp"
 #include "strix/model_description.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -74,7 +75,7 @@ std::size_t lowered(const fs::path& root, std::string_view name, std::size_t min
             check(used, "hy4-flash: binder table row " + std::string(n.symbol) + "/" + std::string(n.mode) + " serves no stage");
         }
     }
-    if (std::getenv("TOMLEXEC_ROWS"))
+    if (::strix::levers::raw("TOMLEXEC_ROWS"))
         for (const auto& s : lowering.stages)
             if (s.kind == ex::LowerKind::entry)
                 std::cout << "ROW " << name << " " << s.stage << " " << s.entry->launcher->symbol << " " << s.entry->launcher->mode << '\n';

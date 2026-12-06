@@ -455,13 +455,13 @@ inline RowSplitResult row_split_follow_round(dist::Transport& t, const RowSplitG
     if (!all) {
         if (lead_kept == 0U || lead_kept > m) throw std::runtime_error("row split: verdict kept rows");
         for (std::uint32_t i = 1; i < lead_kept; ++i)
-            if (r.tokens[i] != lead_ids[i - 1]) throw std::runtime_error("row split: verdict acceptance inconsistent");
+            if (r.tokens[i] != lead_ids[i - 1]) throw std::runtime_error("row split: verdict acceptance does not match the lead ids");
         out.kept = lead_kept;
         out.ids.assign(lead_ids.begin(), lead_ids.begin() + lead_kept);
         h.adopt_state(std::span(vb).subspan(4ULL * m));
     } else {
         for (std::uint32_t i = 1; i <= m; ++i)
-            if (r.tokens[i] != lead_ids[i - 1]) throw std::runtime_error("row split: verdict acceptance inconsistent");
+            if (r.tokens[i] != lead_ids[i - 1]) throw std::runtime_error("row split: verdict acceptance does not match the lead ids");
         std::uint32_t k = M;
         for (std::uint32_t i = m + 1; i < M; ++i)
             if (r.tokens[i] != mine[i - 1 - m]) {

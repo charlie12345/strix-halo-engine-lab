@@ -419,7 +419,7 @@ struct DevicePrefill::Impl {
         if (profile) { auto& p = stats.kernels[name]; ++p.calls; p.ms += elapsed; p.matrix_ms += linear ? elapsed : 0.0; p.flops += flops; }
     }
     void dot(const std::string& name, LinearView matrix, const float* input, float* output, unsigned rows,
-             bool preconverted = false, bool ple = false) {
+             bool preconverted = false, bool pack_ple = false) {
         const auto index = unsigned(ranges.size());
         ranges.push_back({name, 0.0F});
         const auto before = stats.linear_ms;
@@ -456,7 +456,7 @@ struct DevicePrefill::Impl {
             }
             return;
         }
-        const bool packed = ple && packed_ple && packed_f16_supported(matrix);
+        const bool packed = pack_ple && packed_ple && packed_f16_supported(matrix);
         timing(stats.linear_ms, [&] {
             const auto it = prepared.find(matrix.data);
             prefill::linear(matrix, input, rows, output, halves.data(), failure.as<unsigned>(), maximum.as<unsigned>() + index, queue,

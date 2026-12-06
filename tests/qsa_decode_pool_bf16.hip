@@ -1,6 +1,7 @@
 // Standalone production pooled-scorer storage gate and bandwidth timing fixture.
 // Powers of two, boundary counts and seeded random counts span 1..262144 blocks.
 #include "strix/attn/rounded_stage_image.hpp"
+#include "strix/attn/norm_rope_append.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "../src/attn_core/index_score_decode_hip.hpp"

@@ -65,6 +65,7 @@
             return programs_.paged_attention().lanes_for(lanes, paged_attention_group_, lanes.front().paged_first_row,
                 rows, route_.attention_rows == 1U, eager, [](const auto& group) { return group.state.kv.pages; });
         };
+        const ResidentCohortLanes* window_prologue = nullptr;
 #if defined(__HIPCC__)
         const unsigned fixed_chunk = attn_core::dense::fixed_identity_chunk_keys();
         const auto cache_of = [&](const MiniResidentAttentionGroup& group) {
@@ -316,7 +317,6 @@
         const auto* replay = programs_.active_window_lanes() ? programs_.active_window_lanes() : cohort;
         // A replayed verify window may run the prologue in lane mode over its window lanes and store its K/V there
         // (opt-in, attn_core::PreparedGqaWindowAppend): the same producer and planes as the cohort below.
-        const ResidentCohortLanes* window_prologue = nullptr;
         if (replay && replay == cohort) {
             const auto& kv = visits.front().state.kv;
             kv_write.prologue_lanes = attn_core::bind_prepared_gqa_cache_lanes(kv, *replay, failure);

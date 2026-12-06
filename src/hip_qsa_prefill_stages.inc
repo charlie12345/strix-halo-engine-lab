@@ -26,8 +26,8 @@ __device__ __forceinline__ void qsa_store_raw_key(const float* key, std::uint16_
     const auto bits = float_to_bf16(key[feature]);
     raw_state[position * static_cast<std::uint64_t>(index_dim) + feature] = bits;
     // The last tile replaces previous index keys in the prefill tail journal.
-    const auto tail = attn::norm_rope_append::journal_row<Rows>(row);
-    if (journal && tail != attn::norm_rope_append::no_journal_row)
+    const auto tail = strix::attn::norm_rope_append::journal_row<Rows>(row);
+    if (journal && tail != strix::attn::norm_rope_append::no_journal_row)
         journal[static_cast<std::uint64_t>(tail) * index_dim + feature] = bits;
 }
 
@@ -45,7 +45,7 @@ __device__ __forceinline__ void store_rows_form(const QsaRowsStoreViews<Rows>& s
         qsa_store_raw_key<Rows>(views.index_key[r], raw_state, views.journal, position, r, index_dim, feature);
     }
     if (feature < kv_width) {
-        const auto row = attn::norm_rope_append::kv_row_offset(position, kv_width);
+        const auto row = strix::attn::norm_rope_append::kv_row_offset(position, kv_width);
         kv_state[row + feature] = float_to_bf16(strix::ConstRoundedStageImage{views.k[r], Compact}[feature]);
         kv_state[row + kv_width + feature] = float_to_bf16(strix::ConstRoundedStageImage{views.v[r], Compact}[feature]);
     }

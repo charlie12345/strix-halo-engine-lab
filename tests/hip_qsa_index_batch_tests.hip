@@ -242,7 +242,6 @@ void mapping_oracle(hipStream_t stream, unsigned pattern, const strix::qsa_shape
         v.output[1][r] = v.output[0][r] + q;
     }
     std::vector<float> result(Rows * outputs);
-    float traced = 0.0F;
     // Check the unchanged exact route first, even if native WMMA subsequently fails.
     for (bool native : {false, true}) {
         auto& ib = qpf2k_index_batch();
@@ -262,9 +261,13 @@ void mapping_oracle(hipStream_t stream, unsigned pattern, const strix::qsa_shape
         const char* route = native ? "wmma" : "exact_batch";
         bool production_ok = true;
         try { mapping_diagnostics(result, expected, Rows, outputs, route, pattern); }
-        catch (const std::exception& e) { production_ok = false; std::cerr << e.what() << '\n'; }
+        catch (const std::exception& e) { production_ok = false; ++mapping_failures; std::cerr << e.what() << '\n'; }
         std::cout << "INDEX_PRODUCTION_VERDICT route=" << route << " pattern=" << pattern << " width=" << width
             << " model=" << shape.name << (production_ok ? " PASS" : " FAIL") << std::endl;
+        std::cout << "QSA_MAPPING_CASE model=" << shape.name << " pattern=" << pattern << " route=" << route
+            << " rows=64 outputs=" << outputs << " width=" << width << " digest=" << std::hex << std::setw(16)
+            << std::setfill('0') << strix::test::qsa_index_mapping::expected_digest(cell) << std::dec << std::setfill(' ')
+            << (production_ok ? " PASS" : " FAIL") << std::endl;
         if (native && pattern == 0U) {
             // Same body, staging, lane loads and stores as production. Extra
             // native-C chain is diagnostic only; never used in timed launches.
@@ -281,10 +284,8 @@ void mapping_oracle(hipStream_t stream, unsigned pattern, const strix::qsa_shape
             std::vector<float> captured_steps(width / 16U * 3U);
             check(hipMemcpy(captured.data(), operands.p, captured.size() * sizeof(captured[0]), hipMemcpyDeviceToHost));
             check(hipMemcpy(captured_steps.data(), steps.p, captured_steps.size() * sizeof(float), hipMemcpyDeviceToHost));
+            float traced = 0.0F;
             check(hipMemcpy(&traced, static_cast<float*>(out.p) + 4U, sizeof(float), hipMemcpyDeviceToHost));
-            // Instrumentation contract: the Trace body is the production body plus
-            // stores, so its output must equal the production result just copied.
-            require(traced == result[4U], "traced/production WMMA mismatch");
             // Uninstrumented old feedback identity: detect a trace that masks a
             // scheduling-sensitive failure instead of blaming arithmetic.
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, mapping_feedback_control_kernel, dim3(outputs / 64U), dim3(128), 0, stream,
@@ -294,34 +295,16 @@ void mapping_oracle(hipStream_t stream, unsigned pattern, const strix::qsa_shape
             check(hipMemcpy(&control, static_cast<float*>(out.p) + 4U, sizeof(float), hipMemcpyDeviceToHost));
             std::cerr << std::setprecision(17) << "INDEX_FEEDBACK_CONTROL r=0 o=4 uninstrumented=" << control
                 << " traced=" << captured_steps.back() << " expected=" << expected[4U] << '\n';
-            try { operand_diagnostics(captured, captured_steps, x, w, width, 0U, 4U, expected[4U]); }
+            try {
+                require(traced == result[4U], "traced/production WMMA mismatch");
+                operand_diagnostics(captured, captured_steps, x, w, width, 0U, 4U, expected[4U]);
+            }
             catch (const std::exception& e) {
                 ++mapping_failures;
                 std::cerr << e.what() << '\n';
                 std::cout << "QSA_MAPPING_CASE model=" << shape.name << " pattern=0 route=wmma_trace r=0 o=4 FAIL" << std::endl;
             }
         }
-        auto& ib = qpf2k_index_batch();
-        require(!ib.active && ib.groups.empty(), "pending batch before mapping oracle");
-        check(hipMemsetAsync(out.p, 0xff, result.size() * sizeof(float), stream));
-        ib.active = true; ib.wmma = native;
-        const auto launched = qpf2k_launch_index_wmma.load();
-        const auto batches = qpf2k_launch_index_batch.load();
-        launch_qsa_rows_input<WeightKind::bf16, Rows>(false, false, v, width, stream);
-        qpf2k_index_flush(stream); ib.active = false; ib.wmma = false;
-        require(qpf2k_launch_index_wmma.load() == launched + (native ? 1U : 0U), "mapping oracle WMMA route mismatch");
-        require(qpf2k_launch_index_batch.load() == batches + 1U, "mapping oracle batch launch mismatch");
-        check(hipStreamSynchronize(stream));
-        check(hipMemcpy(result.data(), out.p, result.size() * sizeof(float), hipMemcpyDeviceToHost));
-        if (native && pattern == 0U) require(result[4U] == traced, "traced/production WMMA mismatch");
-        const char* route = native ? "wmma" : "exact_batch";
-        bool passed = true;
-        try { mapping_diagnostics(result, expected, Rows, outputs, route, pattern); }
-        catch (const std::exception& e) { passed = false; ++mapping_failures; std::cerr << e.what() << '\n'; }
-        std::cout << "QSA_MAPPING_CASE model=" << shape.name << " pattern=" << pattern << " route=" << route
-            << " rows=64 outputs=" << outputs << " width=" << width << " digest=" << std::hex << std::setw(16)
-            << std::setfill('0') << strix::test::qsa_index_mapping::expected_digest(cell) << std::dec << std::setfill(' ')
-            << (passed ? " PASS" : " FAIL") << std::endl;
     }
 }
 // Compare the governed production scope against the original inactive dispatcher,

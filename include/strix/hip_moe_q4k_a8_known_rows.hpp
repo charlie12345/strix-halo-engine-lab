@@ -224,6 +224,7 @@ struct KQuantPromptRows {
     StridedRows<void> output;       // BF16 [hidden]
     unsigned* status_or = nullptr;  // optional: OR of the rows' envelope status words (caller clears it; nonzero = failed)
     KQuantPromptOperand operand = KQuantPromptOperand::F16Product;
+    bool compact_rawdots = false;  // BF16 rounding of each slot dot before the FP32 weighted sum.
 };
 [[nodiscard]] bool kquant_prompt_supported(const KQuantPromptRows&) noexcept;
 // Supported and reserved for its geometry and row count (what enqueue_kquant_prompt requires).

@@ -402,6 +402,9 @@ void validate_numerical_catalog_config(const ModelContract& model, const HipLaun
     if ((config.fast_prefill_components & kFastPrefillMoeBf16Code) != 0U &&
         (config.fast_prefill_components & kFastPrefillMoeKQuant) == 0U)
         throw std::invalid_argument("HIP catalog BF16 code operands require the K-quant prompt envelope");
+    if ((config.fast_prefill_components & kFastPrefillMoeKQuantBF16) &&
+        !(config.fast_prefill_components & kFastPrefillMoeKQuant))
+        throw std::invalid_argument("HIP catalog BF16 K-quant slot dots require K-quant prompt MoE");
     if (config.dense_a8 && (!config.wave8_q8_gdn_input || !config.wave8_q8_gdn_output || !config.wave8_q8_qsa_output ||
                             !config.prefetch_q8_qsa_input || !config.prefetch_q8_shared_expert))
         throw std::invalid_argument("HIP catalog dense A8 requires the wave8/prefetch Q8 organizations it replaces");

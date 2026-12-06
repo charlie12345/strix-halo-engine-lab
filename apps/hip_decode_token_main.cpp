@@ -1425,6 +1425,7 @@ static int run_decode_entry(
 
     // Described contract from the GGUF header (Flash Next unless another described contract is opted in).
     auto model = strix::qwen_description::resolve_described_model(strix::qwen_fused::read_model_header(options.model_path));
+    strix::decode_cli::resolve_mtp_decode_policies(options, model);
     // Opt-in KV identity: every state size, layout/execution identity and launcher derives from it.
     model.attention_kv_storage = options.attention_kv_storage;
 
@@ -2305,7 +2306,7 @@ static int run_decode_entry(
     catalog_config.prefetch_hc_projection_next_tile = options.prefetch_hc_projection_next_tile;
     catalog_config.numerical_profile = options.numerical_profile;
     // The capability prompt route's WMMA MoE rides the unsplit decode profile: its component reaches the window here.
-    catalog_config.fast_prefill_components |= options.prompt_moe_components;
+    catalog_config.fast_prefill_components |= strix::decode_cli::prompt_moe_components(options);
     catalog_config.capability_prefill_f16 = options.capability_prompt_f16 & strix::kFastPrefillCapWmma;
     // The HC split-K numerical profiles, or the FAST capability lever (eager only: the split-K launcher is not graph safe).
     const bool hc_splitk_projection = hc_splitk_f32 || (options.hc_splitk_capability && !graph_mode);
@@ -7006,7 +7007,8 @@ static int run_decode_entry(
                     << ",\"tiled_rows\":" << tiled_rows << ",\"input_rows\":" << options.tokens.size()
                     << ",\"tier\":\"" << (tier == strix::profile::Name::standard ? "exact" : strix::profile::name(tier))
                     << "\",\"grouped_moe\":" << (options.known_prefix_expert_union ? "true" : "false")
-                    << ",\"moe_wmma\":" << (options.prompt_moe_wmma ? "true" : "false") << "}\n";
+                    << ",\"moe_wmma\":" << (options.prompt_moe_wmma ? "true" : "false")
+                    << ",\"moe_wmma_bf16\":" << (options.prompt_moe_wmma_bf16 ? "true" : "false") << "}\n";
             }
             std::cout << "  \"teacher_forced_route\":\"" << (known_prefill_plan ? "tiled-known-prefix-prefill" : "serial-eager") << "\",\n"
                 << "  \"teacher_forced_tiled_input_rows\":" << tiled_rows << ",\n"

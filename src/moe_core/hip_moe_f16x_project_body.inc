@@ -7,6 +7,7 @@
     using T=F16TileX<Tune,Core>;
 #endif
     constexpr bool Panel=requires { T::RowTiles; };
+    constexpr bool Code=f16_code_operand<T>;
     constexpr unsigned RowTiles=F16StageOf<T>::row_tiles;
     constexpr unsigned Batch=T::Batch,Columns=T::Columns,Outputs=Columns/2U,TPC=T::TPC,AChunks=T::AChunks;
     STRIX_F16X_BATCH_TILE
@@ -35,7 +36,7 @@
     }
     const auto row_of=[&](unsigned a)->unsigned{if constexpr(T::Table)return rows.row[a];else return a<count?csr.rows[begin+a]:0U;};
     const auto slot_of=[&](unsigned a)->unsigned{if constexpr(T::Table)return rows.slot[a];else return a<count?csr.slots[begin+a]:0U;};
-    const auto exp_of=[&](unsigned a)->int{if constexpr(T::Table)return rows.exponent[a];else return a<count?at(view.sums,row_of(a))[0]:0;};
+    const auto exp_of=[&](unsigned a)->int{if constexpr(Code)return 0;else if constexpr(T::Table)return rows.exponent[a];else return a<count?at(view.sums,row_of(a))[0]:0;};
     __syncthreads();
     constexpr unsigned block_bytes=Q5K?176U:144U,qs_at=Q5K?48U:16U,mask=0x0f0f0f0fU;
     // A: chunk c = t + Threads*j is row c/8, halves 8*(c%8)..+8 of the step (rows past the batch stay zero).
@@ -63,7 +64,7 @@
     constexpr unsigned QN=BWords>=4U?BWords/4U:1U;
     using QV=typename f16_qv<(BWords>=4U)>::type;
     struct Regs { uint4 a[AChunks]{},h{}; QV q[QN]{},qh[QN]{}; };
-    struct Cvt { uint4 a[AChunks],b[BWords]; };
+    struct Cvt { uint4 a[AChunks],b[BWords]; kquant_code::Affine coeff[2]; };
     const auto fetch=[&](unsigned step,Regs& r) {
         if constexpr((Tune&1024U)!=0U)return;
         if constexpr((Tune&2048U)==0U)
@@ -102,7 +103,7 @@
     const auto convert=[&](unsigned step,const Regs& r,Cvt& cv) {
 #pragma unroll
         for(unsigned j=0;j<AChunks;++j) {
-            cv.a[j]=(Tune&16U)?r.a[j]:f16_from_bf16(r.a[j],a_scale[j]);
+            cv.a[j]=Code||(Tune&16U)?r.a[j]:f16_from_bf16(r.a[j],a_scale[j]);
             if constexpr(Core!=0U)if(!a_live[j])cv.a[j]=uint4{0U,0U,0U,0U};
         }
         const uint4 rh=r.h;
@@ -113,7 +114,10 @@
         const float a1=d*static_cast<float>(factor(rh,g1,false)),b1=-(dm*static_cast<float>(factor(rh,g1,true)));
         // a = d*sc, b = -dmin*m with sc, m <= 63 and q <= 15 (Q4_K) or 31 (Q5_K): checked once per superblock (the
         // steps 4s..4s+3 convert in order and share the header).
-        if constexpr((Tune&64U)!=0U)if(p==0U)fast_block=__all(QwenKDecode::f16_affine_exact(rh.x&65535U,63U*(Q5K?31U:15U),rh.x>>16U,63U));
+        if constexpr(Code) {
+            cv.coeff[0]=kquant_code::affine(d,dm,factor(rh,g0,false),factor(rh,g0,true));
+            cv.coeff[1]=kquant_code::affine(d,dm,factor(rh,g1,false),factor(rh,g1,true));
+        } else if constexpr((Tune&64U)!=0U)if(p==0U)fast_block=__all(QwenKDecode::f16_affine_exact(rh.x&65535U,63U*(Q5K?31U:15U),rh.x>>16U,63U));
         const bool fast=(Tune&64U)!=0U&&fast_block;
         unsigned q[BWords],qh[BWords];
         if constexpr(BWords>=4U) {
@@ -130,7 +134,11 @@
                 l0|=((qh[k]>>g0)&0x01010101U)<<4U;u0|=((qh[k]>>g1)&0x01010101U)<<4U;
                 l1|=((qh[k+1U]>>g0)&0x01010101U)<<4U;u1|=((qh[k+1U]>>g1)&0x01010101U)<<4U;
             }
-            if(fast) {
+            if constexpr(Code) {
+                const auto x0=bf16_code_bytes(l0),x1=bf16_code_bytes(l1);
+                const auto y0=bf16_code_bytes(u0),y1=bf16_code_bytes(u1);
+                cv.b[k]={x0.x,x0.y,x1.x,x1.y};cv.b[k+1U]={y0.x,y0.y,y1.x,y1.y};
+            } else if(fast) {
                 const uint2 x0=QwenKDecode::f16_affine_u8_fast(l0,a0*16777216.0F,b0),x1=QwenKDecode::f16_affine_u8_fast(l1,a0*16777216.0F,b0);
                 const uint2 y0=QwenKDecode::f16_affine_u8_fast(u0,a1*16777216.0F,b1),y1=QwenKDecode::f16_affine_u8_fast(u1,a1*16777216.0F,b1);
                 cv.b[k]={x0.x,x0.y,x1.x,x1.y};cv.b[k+1U]={y0.x,y0.y,y1.x,y1.y};
@@ -178,6 +186,10 @@ if constexpr(BWords>=4U)
 #pragma unroll
                 for(unsigned k=0;k<BWords;k+=2U)
                     *sb[0].b16(b_col,4U*(BWords*b_part+k))=cv.b[k+Half];
+                if constexpr(Code) if(b_part==0U) {
+                    sb[0].scale[b_col]=cv.coeff[Half].scale;
+                    sb[0].second[b_col]=cv.coeff[Half].bias;
+                }
             });
         });
     } else if constexpr((Core&128U)!=0U) {

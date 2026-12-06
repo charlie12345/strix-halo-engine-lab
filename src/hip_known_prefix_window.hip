@@ -1,3 +1,4 @@
+#include "core/hc_prefill_fold.hpp"
 #include "strix/hip_check.hpp"
 #include "core/row_layout.hpp"
 #include "moe_core/decode_schedule.hpp"
@@ -454,8 +455,9 @@ struct HipKnownPrefixWindow::Impl {
         const auto base = reinterpret_cast<std::uintptr_t>(owner.get());
         if (base % 256U) throw std::runtime_error("known prefill routed CSR allocation is not 256-byte aligned");
         status_disjoint(base, prefill_csr_bytes);
-        prefill_routed_workspace = {{execution_identity(), base, prefill_csr_bytes,
-            routed_workspace.memory.allocation_generation ^ (1ULL << 63U)}, std::move(owner)};
+        const auto full = prefill_csr_arena.view(routed_workspace.memory.allocation_generation,
+            prefill->logical_rows, prefill->logical_rows, prefill_csr_bytes);
+        prefill_routed_workspace = {{execution_identity(), full.base, full.bytes, full.generation}, std::move(owner)};
     }
     // The CSR workspace of a wide cohort union of 9..32 rows enqueued on this owner's stream.
     const q51_known_rows::Workspace& cohort_union(std::uint32_t rows) {
@@ -482,10 +484,10 @@ struct HipKnownPrefixWindow::Impl {
         const auto bytes = q51_known_rows::prefill_scratch_bytes(rows, u32(model.num_experts), u32(model.num_experts_per_token));
         if (lazy_prefill_csr) {
             // Deferred summary copies precede the next block on scope.stream.
-            if (bytes > prefill_routed_workspace.memory.arena_bytes)
-                throw std::logic_error("prefill CSR exceeds its arena");
-            slot = prefill_routed_workspace;
-            slot.memory.arena_bytes = bytes;
+            // The view shares the slab but keeps the identity of an eager slot of these rows.
+            const auto view = prefill_csr_arena.view(routed_workspace.memory.allocation_generation,
+                rows, prefill->logical_rows, bytes);
+            slot = {{execution_identity(), view.base, view.bytes, view.generation}, prefill_routed_workspace.owner};
             return slot;
         }
         void* memory = nullptr;
@@ -494,8 +496,8 @@ struct HipKnownPrefixWindow::Impl {
         const auto base = reinterpret_cast<std::uintptr_t>(memory);
         if (base % 256U) throw std::runtime_error("known prefill segmented routed CSR allocation is not 256-byte aligned");
         status_disjoint(base, bytes);
-        slot = {{execution_identity(), base, bytes,
-            routed_workspace.memory.allocation_generation ^ (1ULL << 63U) ^ (static_cast<std::uint64_t>(rows) << 40U)}, owner};
+        slot = {{execution_identity(), base, bytes, serve::prefill_csr_generation(
+            routed_workspace.memory.allocation_generation, rows, prefill->logical_rows)}, owner};
         return slot;
     }
     std::uint64_t execution_identity() const noexcept {return prefill?prefill->prefill_execution_identity:window.window_execution_identity;}
@@ -851,6 +853,26 @@ struct HipKnownPrefixWindow::Impl {
     // streams (bit 1), or a MoE combine, the MLP inject and that HC step (bit 2), run as the folded inject + norm kernel
     // and the HC projection / output at the first step; the later steps are then recorded without a launch.
     std::vector<std::size_t> prefill_folded;
+    std::unique_ptr<void, HipFree> hc_fold_workspace;
+    std::uint64_t hc_fold_workspace_bytes = 0U, hc_fold_declined_bytes = UINT64_MAX;
+
+    float* reserve_hc_fold_workspace(std::uint64_t bytes) {
+        if (hc_fold_workspace_bytes >= bytes) return static_cast<float*>(hc_fold_workspace.get());
+        if (bytes >= hc_fold_declined_bytes) return nullptr;
+        void* memory = nullptr;
+        const auto status = hipMalloc(&memory, bytes);
+        if (status == hipErrorOutOfMemory) {
+            (void)hipGetLastError();
+            hc_fold_declined_bytes = bytes;
+            return nullptr;
+        }
+        hip_check(status, "allocate capability HC fold workspace");
+        std::unique_ptr<void, HipFree> next(memory);
+        if (hc_fold_workspace) hip_check(hipStreamSynchronize(scope.stream), "drain capability HC fold workspace");
+        hc_fold_workspace = std::move(next);
+        hc_fold_workspace_bytes = bytes;
+        return static_cast<float*>(hc_fold_workspace.get());
+    }
     std::vector<std::byte> pp_seam_bytes;
     std::vector<std::uint32_t> pp_seam_tokens;
     std::uint64_t pp_seam_position = 0;
@@ -1085,32 +1107,24 @@ struct HipKnownPrefixWindow::Impl {
     }
 
     bool prefill_fold(std::size_t i, std::span<const ExecutionDispatchContext> rows, const std::function<bool(std::size_t)>& full,
-        const std::function<std::vector<ExecutionDispatchContext>(std::size_t)>& contexts_of) {
+        const std::function<std::vector<ExecutionDispatchContext>(std::size_t)>& contexts_of, bool capability) {
         if (!prefill_folded.empty() && prefill_folded.front() == i) { prefill_folded.erase(prefill_folded.begin()); return true; }
         if (!prefill_folded.empty()) throw std::logic_error("known prefill folded step was not reached in order");
-        const auto& st = serial.execution.steps;
-        const auto inject_step = [&](std::size_t s) {
-            return s < st.size() && (st[s].op == SerialOp::attn_inject || st[s].op == SerialOp::mlp_inject) && full(s);
-        };
-        const auto hc_step = [&](std::size_t s) {
-            return s < st.size() && (st[s].op == SerialOp::attn_hyper_mix || st[s].op == SerialOp::mlp_hyper_mix ||
-                st[s].op == SerialOp::final_hyper_mix) && full(s);
-        };
-        if (st[i].op == SerialOp::moe_combine && hyper_mix_prefill_fold_enabled(true) && inject_step(i + 1U) && hc_step(i + 2U)) {
-            const auto inject = contexts_of(i + 1U), hc = contexts_of(i + 2U);
-            if (hyper_mix_known_prefill_rows_launch_folded(rows, inject, hc, hyper_for(hc), elementwise_config)) {
-                prefill_folded = {i + 1U, i + 2U};
-                return true;
-            }
-        }
-        if (inject_step(i) && hyper_mix_prefill_fold_enabled(false) && hc_step(i + 1U)) {
-            const auto hc = contexts_of(i + 1U);
-            if (hyper_mix_known_prefill_rows_launch_folded({}, rows, hc, hyper_for(hc), elementwise_config)) {
-                prefill_folded = {i + 1U};
-                return true;
-            }
-        }
-        return false;
+        if (!core::hc::prefill_fold_rows(rows.size())) return false;
+        const auto following = core::hc::prefill_fold_steps(serial.execution.steps, i,
+            capability || hyper_mix_prefill_fold_enabled(true), capability || hyper_mix_prefill_fold_enabled(false), full);
+        if (!following) return false;
+        const auto hc = contexts_of(i + following);
+        const auto inject = following == 2U ? contexts_of(i + 1U) : std::vector<ExecutionDispatchContext>{};
+        const auto combine_rows = following == 2U ? rows : std::span<const ExecutionDispatchContext>{};
+        const auto inject_rows = following == 2U ? std::span<const ExecutionDispatchContext>(inject) : rows;
+        std::function<float*(std::uint64_t)> workspace;
+        if (capability) workspace = [this](std::uint64_t bytes) { return reserve_hc_fold_workspace(bytes); };
+        prefill_folded.reserve(following);
+        if (!hyper_mix_known_prefill_rows_launch_folded(combine_rows, inject_rows, hc, hyper_for(hc),
+                elementwise_config, workspace)) return false;
+        for (std::size_t offset = 1U; offset <= following; ++offset) prefill_folded.push_back(i + offset);
+        return true;
     }
     // STRIX_HC_PERSISTENT=1 STRIX_HC_PERSISTENT_INJECT=1: an inject rows step followed by its HC rows step
     // (attn inject -> MLP mix, MLP inject -> next attention mix or the final mix) runs as one persistent HC
@@ -1205,6 +1219,7 @@ struct HipKnownPrefixWindow::Impl {
         // The capability prompt route's FP16 families (capability_prefill_f16) take the same launcher flags, on a
         // prefill owner only (a decode/verify window keeps its decode arithmetic).
         shared_config.capability_prompt_f16 = capability_f16(kFastPrefillCapShared);
+        shared_config.prefill_q8_bf16 = shared_config.capability_prompt_f16 && capability_f16(kFastPrefillCapQ8Bf16);
         shared_config.dense_f16_prefill = (config.fast_prefill_components & kFastPrefillDense) != 0U ||
             shared_config.capability_prompt_f16;
         shared_config.dense_g64_prefill = (config.fast_prefill_components & kFastPrefillDense8) != 0U;
@@ -1219,6 +1234,7 @@ struct HipKnownPrefixWindow::Impl {
         gdn_config.dense_a8_projections = config.dense_a8;
         gdn_config.dense_trellis_projections = numerical_profile_dense_trellis(config.numerical_profile);
         gdn_config.capability_prompt_f16 = capability_f16(kFastPrefillCapGdn);
+        gdn_config.prefill_q8_bf16 = gdn_config.capability_prompt_f16 && capability_f16(kFastPrefillCapQ8Bf16);
         gdn_config.dense_f16_prefill = (config.fast_prefill_components & kFastPrefillDense) != 0U ||
             gdn_config.capability_prompt_f16;
         gdn_config.dense_g64_prefill = (config.fast_prefill_components & kFastPrefillDense8) != 0U;
@@ -1420,6 +1436,7 @@ struct HipKnownPrefixWindow::Impl {
         qsa_config.dense_a8_projections=config.dense_a8;
         qsa_config.dense_trellis_projections=numerical_profile_dense_trellis(config.numerical_profile);
         qsa_config.capability_prompt_f16=capability_f16(kFastPrefillCapQsa);
+        qsa_config.prefill_q8_bf16 = qsa_config.capability_prompt_f16 && capability_f16(kFastPrefillCapQ8Bf16);
         qsa_config.dense_f16_prefill=(config.fast_prefill_components & kFastPrefillDense) != 0U ||
             qsa_config.capability_prompt_f16;
         qsa_config.dense_g64_prefill=(config.fast_prefill_components & kFastPrefillDense8) != 0U;
@@ -1504,6 +1521,7 @@ struct HipKnownPrefixWindow::Impl {
         routed_config.prefill_f16wmma=(config.fast_prefill_components & kFastPrefillMoe) != 0U;
         routed_config.prefill_moe_route_bf16=(config.fast_prefill_components & kFastPrefillMoeRouteBF16) != 0U;
         routed_config.prompt_kquant_wmma=(config.fast_prefill_components & kFastPrefillMoeKQuant) != 0U;
+        routed_config.prompt_kquant_bf16_code=(config.fast_prefill_components & kFastPrefillMoeBf16Code) != 0U;
 #if defined(STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME)
         // Its scratch and pools for the full-T rows, reserved here under the setup guard (the steps only check them).
         if(routed_config.prompt_kquant_wmma && prefill && prefill->logical_rows>=16U &&
@@ -1554,6 +1572,11 @@ struct HipKnownPrefixWindow::Impl {
         // fast-geometry list and split-K wide rows (else the generic HC path, unchanged).
         hyper_config.fast_prefill_wmma=(config.fast_prefill_components & kFastPrefillHc) != 0U ||
             capability_f16(kFastPrefillCapHc);
+        hyper_config.prefill_q8_bf16 = capability_f16(kFastPrefillCapHc) && capability_f16(kFastPrefillCapQ8Bf16);
+        if (capability_f16(kFastPrefillCapHcDownI8) && hyper_config.fast_prefill_wmma) {
+            HipLaunchScope launch_scope(scope);
+            hyper_config.prefill_down_i8 = prepare_hyper_mix_down_i8(resources, hyper_config, prefill->logical_rows);
+        }
         hyper_fallback=hyper_config; hyper_fallback.lane_chain_output=false;
         rows_entries.push_back({window.logical_rows==2U?KnownWindowR2Variant::hyper_mix_rows2_v1:
             window.logical_rows==4U?KnownWindowR2Variant::hyper_mix_rows4_v1:KnownWindowR2Variant::hyper_mix_rows8_v1,this,
@@ -1746,6 +1769,8 @@ struct HipKnownPrefixWindow::Impl {
     q51_known_rows::Summary* wide_union_host = nullptr;
     // STRIX_SERVE_CYCLE_PACK: the lead owner's per-cycle completion pack (created on first packed cycle).
     std::unique_ptr<session::CyclePack> cycle_pack;
+    // Default release scope: a polled deferred block still takes the native wait.
+    static constexpr unsigned deferred_event_flags = hipEventDisableTiming;
     std::array<hipEvent_t, 2> deferred_events{};
     int deferred_pending = -1;
     unsigned deferred_next = 0;
@@ -1790,7 +1815,7 @@ struct HipKnownPrefixWindow::Impl {
     void finish_deferred_completion() {
         if (deferred_pending < 0) return;
         const auto slot = static_cast<unsigned>(deferred_pending);
-        hip_check(device::hip_wait_event(deferred_events[slot]), "complete deferred known prefill block");
+        hip_check(device::hip_wait_event(deferred_events[slot], device::hip_event_visibility(deferred_event_flags)), "complete deferred known prefill block");
         deferred_pending = -1; ++deferred_checked;
         guard.require_original();
         pending_union_summary = deferred_slots[slot].summary; completion_status = deferred_slots[slot].status;
@@ -1834,7 +1859,7 @@ struct HipKnownPrefixWindow::Impl {
                 void* p=nullptr;
                 hip_check(hipHostMalloc(&p,2U*sizeof(DeferredCompletion),hipHostMallocDefault),"allocate deferred known prefill slots");
                 deferred_slots=static_cast<DeferredCompletion*>(p);
-                for(auto& e:deferred_events) hip_check(hipEventCreateWithFlags(&e,hipEventDisableTiming),"create deferred known prefill event");
+                for(auto& e:deferred_events) hip_check(hipEventCreateWithFlags(&e,deferred_event_flags),"create deferred known prefill event");
             }
             // The previous deferred block's checks first (its event precedes this block on the stream).
             finish_deferred_completion();
@@ -2783,10 +2808,13 @@ struct HipKnownPrefixWindow::Impl {
                         pp_dump_layer_input(pp_step, pp_rows, pp_context);
                     };
             }
-            if(prefill&&(hyper_mix_prefill_fold_enabled(false)||hyper_mix_prefill_fold_enabled(true)))
-                hooks.prefill_before_step=[this](std::size_t i,std::span<const ExecutionDispatchContext> rows,
-                    const std::function<bool(std::size_t)>& full,const std::function<std::vector<ExecutionDispatchContext>(std::size_t)>& contexts_of) {
-                    return prefill_fold(i,rows,full,contexts_of);
+            // Rank-split seams have their own folded-marker protocol. Keep their existing policy.
+            const bool capability_hc_fold = !pp_native_range.enabled && capability_f16(kFastPrefillCapHcInjectNorm);
+            hc_fold_declined_bytes = UINT64_MAX;
+            if (prefill && (capability_hc_fold || hyper_mix_prefill_fold_enabled(false) || hyper_mix_prefill_fold_enabled(true)))
+                hooks.prefill_before_step = [this, capability_hc_fold](std::size_t i, std::span<const ExecutionDispatchContext> rows,
+                    const std::function<bool(std::size_t)>& full, const std::function<std::vector<ExecutionDispatchContext>(std::size_t)>& contexts_of) {
+                    return prefill_fold(i, rows, full, contexts_of, capability_hc_fold);
                 };
             hooks.preflight_memo=&preflight_memo;hooks.recipe_memo=&recipe_memo;hooks.preflight_slots=&preflight_slots;
             hooks.rows_binding_cache=&rows_binding_cache;

@@ -83,8 +83,8 @@ inline PromptCompilerRequests prompt_compiler_requests(const Options& options,
     catalog_config.prefetch_hc_projection_next_tile = options.prefetch_hc_projection_next_tile;
     catalog_config.numerical_profile = options.numerical_profile;
     // The capability prompt route's WMMA MoE rides the unsplit decode profile: its component reaches the window here.
-    if (options.prompt_moe_wmma) catalog_config.fast_prefill_components |= strix::kFastPrefillMoeKQuant;
-    catalog_config.capability_prefill_f16 = options.capability_prompt_f16 & strix::kFastPrefillCapF16;
+    catalog_config.fast_prefill_components |= options.prompt_moe_components;
+    catalog_config.capability_prefill_f16 = options.capability_prompt_f16 & strix::kFastPrefillCapWmma;
     // The HC split-K numerical profiles, or the FAST capability lever (eager only: the split-K launcher is not graph safe).
     const bool hc_splitk_projection = hc_splitk_f32 || (options.hc_splitk_capability && !graph_mode);
     catalog_config.splitk_hyper_projection = hc_splitk_projection;

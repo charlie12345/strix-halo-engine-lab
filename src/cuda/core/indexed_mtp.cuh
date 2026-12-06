@@ -1,17 +1,15 @@
 #pragma once
 #include "compressed_index_attention.cuh"
 #include "moe_trellis.cuh"
+#include "indexed_mtp_shape.hpp"
 namespace strix::cuda::core::trellis_ops {
-// Routes per row of the MTP block's routed MoE: the MTP router (router_select, 8 lanes per row) and its rates/ids
-// buffers (rows * 8) are compiled 8-wide. A model binds the MTP block from its engine adapter by checking its
-// descriptor's moe.top_k against this width (bound today by cuda/models/glm/producer/runtime.cu).
-inline constexpr unsigned mtp_moe_top_k=8U;
+// Geometry (hidden, eh width, experts, intermediate, top_k, route constants) comes from indexed_mtp_shape.hpp.
 struct MtpWeights {
     Matrix eh;
     DsaWeights attention;
     const U16 *enorm,*hnorm,*input_norm,*post_norm,*head_norm,*router;
     const float* router_bias;
-    const Expert *experts,*shared; // 288 and 1 descriptors, full H4096/I2048
+    const Expert *experts,*shared; // mtp_moe_experts and mtp_shared_experts descriptors, full mtp_hidden x mtp_moe_intermediate
 };
 // Embedding rows are supplied for the next-token IDs paired with hidden rows.
 // Output is shared_head.norm(z + attn + MoE), before the vocabulary head.
@@ -22,7 +20,7 @@ struct MtpCall {
     bool legacy_fp32_index=false;
     // 0: complete call (prefill). Decode splits the same sequence around the
     // routed-expert acquisition: 1 runs through router selection and copies
-    // the [rows,8] IDs to route_ids; 2 runs routed/shared FFN and the finish on
+    // the [rows,mtp_moe_top_k] IDs to route_ids; 2 runs routed/shared FFN and the finish on
     // the same workspace, with w.experts rebound to the acquired descriptors.
     unsigned phase=0;
     U32* route_ids=nullptr;

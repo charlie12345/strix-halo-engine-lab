@@ -221,9 +221,9 @@ DeepSeek and GLM bind the HIP option. Inkling, both Qwen engines, MiniMax, Hy4 a
 
 ### HIP completion and prefill scratch
 
-`STRIX_HIP_COMPLETION_SPIN_US` sets the active wait budget for selected HIP reply fences in the CLI and server. The default `0` uses the incumbent blocking wait. An explicit budget from `1` to `1000` polls the recorded event or the submitted stream before falling back to the same blocking wait. Stream replies still take the native synchronization fence before the host reads them. Use a fresh process for each setting.
+`STRIX_HIP_COMPLETION_SPIN_US` sets the active wait budget for selected HIP reply fences in the CLI and server. The default `0` uses the incumbent blocking wait. An explicit budget from `1` to `1000` polls the recorded event or the submitted stream before falling back to the same blocking wait. Stream replies still take the native synchronization fence before the host reads them. An event reply skips that fence only when its event was created with an explicit system-scope release; events with the default, device or disabled system release also take the native event wait after a successful poll. Use a fresh process for each setting.
 
-`STRIX_HIP_PREFILL_CSR_ARENA=1` defers the tiled A8 MoE prefill CSR reservation and its static admission to the first live block. One slab per native prefill owner is sized for its compiled tile and serves subsequent full and partial blocks on that owner's stream. The owner retains it between requests and releases it after draining at teardown. The default `0` retains eager full-tile setup and independent partial-row allocations. The existing prefill memory admission remains conservative on both paths. Native identity and timing qualification are pending for both controls.
+`STRIX_HIP_PREFILL_CSR_ARENA=1` defers the tiled A8 MoE prefill CSR reservation and its static admission to the first live block. One slab per native prefill owner is sized for its compiled tile and serves subsequent full and partial blocks on that owner's stream. Each partial row count gets its own view of the slab, with its own byte count and the same generation as the eager allocation for that row count, so full and partial bindings never share an identity. The owner retains it between requests and releases it after draining at teardown. The default `0` retains eager full-tile setup and independent partial-row allocations. The existing prefill memory admission remains conservative on both paths. Native identity and timing qualification are pending for both controls.
 
 <a id="hy4-engram-request-staging-reuse"></a>
 ### Hy4 Engram request staging reuse
@@ -866,7 +866,10 @@ and nonblocking. See the
 **Engine:** `qwen` (HIP). **Control:** `STRIX_QPF2K_COMPACT_INPUTS`. **Default:** `0` in every tier pending native checks.
 
 The BF16 kernel forms are built only with `-DSTRIX_HIP_COMPACT_PREFILL_STORAGE=ON`; a default build refuses
-`STRIX_QPF2K_COMPACT_INPUTS=1` when the launch is prepared, and its FP32 kernels keep their previous registers and scratch.
+`STRIX_QPF2K_COMPACT_INPUTS=1` at plan time (`compile_known_prefix_prefill`; the effective-config receipt publishes
+`compact_qsa_inputs_admission`: `admitted` or `refused_build`), and its FP32 kernels keep their previous registers and
+scratch. The row and tiled input projection sites carry the storage as a trait: their FP32 forms have no BF16 store in
+any build, and an ON build adds `QsaCompactInputSite<...>` instances (census rows of their own) next to them.
 
 Set `1` before startup to store the already BF16-rounded Q/gate, K and V in
 BF16 for eligible full-T score-ring workspaces. Readers widen the same bits.

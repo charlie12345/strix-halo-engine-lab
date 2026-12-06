@@ -49,6 +49,7 @@ struct HipMoeExpertsLauncherConfig {
     // kFastPrefillMoeKQuant (FAST opt-in, unqualified): the full-T exact prefill rows step runs the K-quant FP16 WMMA
     // envelope (known_rows::enqueue_kquant_prompt) on the same rows, admission and status publication.
     bool prompt_kquant_wmma = false;
+    bool prompt_kquant_bf16_code = false;
     // RoutePrune (FAST, default off): the lowest-weight route assignments leave the prefill route plan (moe_route_prune.hpp).
     moe_core::RoutePrune prefill_moe_route_prune{};
 };

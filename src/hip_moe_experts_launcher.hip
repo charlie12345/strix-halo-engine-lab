@@ -3756,6 +3756,8 @@ void moe_experts_known_prefill_exact_rows_launch(std::span<const ExecutionDispat
         E, K, summary_rows, summary_rows, status, reinterpret_cast<q51_known_rows::Summary*>(x.arena), counts);
     check_hip(hipGetLastError(), "prompt MoE WMMA summary");
     p.status_or = status;
+    if (config.prompt_kquant_bf16_code)
+        p.operand = moe_q4k_a8::known_rows::KQuantPromptOperand::Bf16CodeScale;
     moe_q4k_a8::known_rows::enqueue_kquant_prompt(p, stream);
     enqueue_deferred_moe_status(status, DeferredMoeDomain::legacy);
 #else

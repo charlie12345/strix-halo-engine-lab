@@ -25,26 +25,27 @@ struct KeepNormRows {
     __device__ void operator()(unsigned, std::uint64_t, float) const {}
 };
 
+template <bool Compact>
 struct AppendNormKv {
     std::uint16_t* cache;
-    ConstRoundedStageImage value;
+    const float* value;
     unsigned width;
 
     __device__ void operator()(unsigned set, std::uint64_t feature, float key) const {
         if (set != 2U) return;
         cache[feature] = float_to_bf16(key);
-        cache[width + feature] = float_to_bf16(value[feature]);
+        cache[width + feature] = float_to_bf16(ConstRoundedStageImage{value, Compact}[feature]);
     }
 };
 
-template <SmallWeightKind Kind, unsigned Rows, class Append>
+template <bool Compact, SmallWeightKind Kind, unsigned Rows, class Append>
 __device__ __forceinline__ void norm_rope_wave(const qsa_index::NormGroupViews<Rows>& views,
     unsigned row, unsigned head, unsigned lane, float epsilon, unsigned rotary_dim,
     const float2* coefficients, Append append) {
     unsigned s = 0;
     while (s < 2U && head >= views.heads[s]) head -= views.heads[s++];
     const auto head_dim = views.dim[s];
-    const RoundedStageImage values{views.values[s][row], strix::kCompactPrefillStorage && views.compact_qk && s != 0U};
+    const RoundedStageImage values{views.values[s][row], Compact && s != 0U};
     const auto base = static_cast<std::uint64_t>(head) * views.stride[s];
     const unsigned J = head_dim / 32U; // 1 .. 8 (head_dim a power of two, 32 .. 256; checked by the caller)
     float input[8];
@@ -81,9 +82,9 @@ __device__ __forceinline__ void norm_rope_wave(const qsa_index::NormGroupViews<R
     }
 }
 
-template <SmallWeightKind Kind, unsigned Rows, bool Batch = false>
-__global__ __launch_bounds__(256) void norm_rope_wave_kernel(qsa_index::NormGroupViews<Rows> single, float epsilon, std::uint32_t rotary_dim,
-    const qsa_index::NormGroupViews<Rows>* groups = nullptr) {
+template <bool Compact, SmallWeightKind Kind, unsigned Rows, bool Batch>
+__device__ __forceinline__ void norm_rope_wave_form(const qsa_index::NormGroupViews<Rows>& single, float epsilon, std::uint32_t rotary_dim,
+    const qsa_index::NormGroupViews<Rows>* groups) {
     const auto& views = [&]() -> const qsa_index::NormGroupViews<Rows>& {
         if constexpr (Batch) return groups[blockIdx.y];
         else return single;
@@ -95,8 +96,20 @@ __global__ __launch_bounds__(256) void norm_rope_wave_kernel(qsa_index::NormGrou
     const unsigned row = wave / heads_total;
     const unsigned head = wave % heads_total;
     const auto half = rotary_dim / 2U;
-    norm_rope_wave<Kind>(views, row, head, lane, epsilon, rotary_dim,
+    norm_rope_wave<Compact, Kind>(views, row, head, lane, epsilon, rotary_dim,
         views.table + static_cast<std::uint64_t>(row) * half, KeepNormRows{});
+}
+
+template <SmallWeightKind Kind, unsigned Rows, bool Batch = false>
+__global__ __launch_bounds__(256) void norm_rope_wave_kernel(qsa_index::NormGroupViews<Rows> single, float epsilon, std::uint32_t rotary_dim,
+    const qsa_index::NormGroupViews<Rows>* groups = nullptr) {
+    norm_rope_wave_form<false, Kind, Rows, Batch>(single, epsilon, rotary_dim, groups);
+}
+
+template <SmallWeightKind Kind, unsigned Rows, bool Batch = false>
+__global__ __launch_bounds__(256) void norm_rope_wave_kernel_compact(qsa_index::NormGroupViews<Rows> single, float epsilon, std::uint32_t rotary_dim,
+    const qsa_index::NormGroupViews<Rows>* groups = nullptr) {
+    norm_rope_wave_form<true, Kind, Rows, Batch>(single, epsilon, rotary_dim, groups);
 }
 
 // Single-group launches need only the two untouched inputs in addition to the norm
@@ -105,7 +118,6 @@ template <unsigned Rows> struct NormAppendRows {
     const float* index_key[Rows];
     const float* v[Rows];
     std::uint16_t* journal;
-    bool compact_kv = false;
 };
 
 // One wave per (token, head), the separate wave launch's mapping (wave_blocks: packed across rows),
@@ -113,11 +125,11 @@ template <unsigned Rows> struct NormAppendRows {
 // come from the group's rope_table_kernel table (views.table, launched first on the same stream),
 // the separate path's own source: no per-block trigonometry, no LDS and no workgroup barrier.
 // The (row, head 0) wave stores the row's raw index key after its own norm work.
-template <SmallWeightKind Kind, unsigned Rows, bool Batch = false>
-__global__ __launch_bounds__(256) void norm_rope_append_kernel(qsa_index::NormGroupViews<Rows> single,
-    NormAppendRows<Rows> single_store, float epsilon, unsigned rotary_dim,
+template <bool Compact, SmallWeightKind Kind, unsigned Rows, bool Batch>
+__device__ __forceinline__ void norm_rope_append_form(const qsa_index::NormGroupViews<Rows>& single,
+    const NormAppendRows<Rows>& single_store, float epsilon, unsigned rotary_dim,
     std::uint16_t* raw_state, std::uint16_t* kv_state, unsigned index_dim, unsigned kv_width,
-    const qsa_index::NormGroupViews<Rows>* groups = nullptr, const QsaRowsStoreViews<Rows>* stores = nullptr) {
+    const qsa_index::NormGroupViews<Rows>* groups, const QsaRowsStoreViews<Rows>* stores) {
     namespace append = attn::norm_rope_append;
     const auto& views = [&]() -> const auto& {
         if constexpr (Batch) return groups[blockIdx.y];
@@ -134,10 +146,26 @@ __global__ __launch_bounds__(256) void norm_rope_append_kernel(qsa_index::NormGr
     const unsigned row = wave / heads;
     const unsigned head = wave % heads;
     const auto position = views.position[row];
-    norm_rope_wave<Kind>(views, row, head, lane, epsilon, rotary_dim,
+    norm_rope_wave<Compact, Kind>(views, row, head, lane, epsilon, rotary_dim,
         views.table + static_cast<std::uint64_t>(row) * (rotary_dim / 2U),
-        AppendNormKv{kv_state + append::kv_row_offset(position, kv_width), {store.v[row], strix::kCompactPrefillStorage && store.compact_kv}, kv_width});
+        AppendNormKv<Compact>{kv_state + append::kv_row_offset(position, kv_width), store.v[row], kv_width});
     if (head == 0U)
         for (unsigned feature = lane; feature < index_dim; feature += append::lanes)
             qsa_store_raw_key<Rows>(store.index_key[row], raw_state, store.journal, position, row, index_dim, feature);
+}
+
+template <SmallWeightKind Kind, unsigned Rows, bool Batch = false>
+__global__ __launch_bounds__(256) void norm_rope_append_kernel(qsa_index::NormGroupViews<Rows> single,
+    NormAppendRows<Rows> single_store, float epsilon, unsigned rotary_dim,
+    std::uint16_t* raw_state, std::uint16_t* kv_state, unsigned index_dim, unsigned kv_width,
+    const qsa_index::NormGroupViews<Rows>* groups = nullptr, const QsaRowsStoreViews<Rows>* stores = nullptr) {
+    norm_rope_append_form<false, Kind, Rows, Batch>(single, single_store, epsilon, rotary_dim, raw_state, kv_state, index_dim, kv_width, groups, stores);
+}
+
+template <SmallWeightKind Kind, unsigned Rows, bool Batch = false>
+__global__ __launch_bounds__(256) void norm_rope_append_kernel_compact(qsa_index::NormGroupViews<Rows> single,
+    NormAppendRows<Rows> single_store, float epsilon, unsigned rotary_dim,
+    std::uint16_t* raw_state, std::uint16_t* kv_state, unsigned index_dim, unsigned kv_width,
+    const qsa_index::NormGroupViews<Rows>* groups = nullptr, const QsaRowsStoreViews<Rows>* stores = nullptr) {
+    norm_rope_append_form<true, Kind, Rows, Batch>(single, single_store, epsilon, rotary_dim, raw_state, kv_state, index_dim, kv_width, groups, stores);
 }

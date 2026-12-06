@@ -1505,15 +1505,15 @@ static int run_decode_entry(
     strix::gguf::FusedRowReceipt fused_rows;
     const auto info = strix::qwen_fused::read_model_header(options.model_path, &fused_rows);
     strix::qwen_packs::require_qwen4_h32_pack(info, options.product_profile.profile == strix::profile::Name::turbo);
-    if (const auto* projection_pack = info.find_metadata("qwen4exp.ple.projection_pack")) {
-        if (!projection_pack->string_value || *projection_pack->string_value != "turbo:qwen4-ple-proj-q8-v1")
-            throw std::invalid_argument("unknown Qwen4 PLE projection pack");
-        if (options.product_profile.profile != strix::qwen::profile::Name::turbo)
-            throw std::invalid_argument("the Qwen4 Q8_0 PLE projection pack requires --profile turbo");
-        if (!options.turbo_profile_model.empty() && options.turbo_profile_model_note.empty())
-            throw std::invalid_argument("select the Qwen4 Q8_0 PLE projection pack by explicit model path");
-        std::cerr << "weight-pack: " << *projection_pack->string_value << " (candidate)\n";
-    } else if (!fused_rows.splits.empty()) {
+    // The PLE projection label (shared reader and tier rule, strix/qwen_weight_packs.hpp): checked before any receipt,
+    // printed after the pack census, which stays the census of the tensor types.
+    const auto ple_projection = strix::qwen_packs::read_ple_projection_label(info);
+    if (const auto refusal = strix::qwen_packs::ple_projection_refusal(
+            ple_projection, {options.product_profile.profile == strix::qwen::profile::Name::turbo,
+                             !options.turbo_profile_model.empty() && options.turbo_profile_model_note.empty()});
+        !refusal.empty())
+        throw std::invalid_argument(refusal);
+    if (!fused_rows.splits.empty()) {
         // Startup receipt of a published fused-layout file: the split census and the declared pack it matches.
         const auto pack = strix::qwen_packs::admit_qwen4_ud(info);
         std::cerr << fused_rows.line() << "\n"
@@ -1525,6 +1525,7 @@ static int run_decode_entry(
         // Report declared split-layout packs selected by their tensor inventory.
         std::cerr << "weight-pack: " << pack.pack->id << " " << pack.pack->arithmetic << "\n";
     }
+    if (ple_projection.labelled) std::cerr << ple_projection.line() << "\n";
     if (!options.turbo_profile_model.empty()) {
         // The turbo preset's model file (models/<model>.toml [presets.turbo.hip] model_file / model_pack): the file
         // that is loaded must hold the declared pack, by the shared admission (types), never by a file hash.
@@ -1794,7 +1795,7 @@ static int run_decode_entry(
                   options.known_prefix_prefill_rows ? rr::Reason::selected : rr::Reason::disabled, true, effective.serve_prefill_notice);
         if (!effective.arithmetic_fallback.empty())
             rr::lever("qwen.prefill_arithmetic", "auto", "fallback", rr::Reason::no_match, true, effective.arithmetic_fallback);
-        // Capability prompt route FP16 WMMA families (STRIX_QWEN_CAPABILITY_PROMPT_F16 / --profile turbo): each family
+        // Capability prompt route FP16 WMMA families (STRIX_QWEN_CAPABILITY_PROMPT_F16=1): each family
         // engaged or declined with its reason.
         if (!options.capability_prompt_f16_receipt.empty())
             rr::lever("qwen.capability_prompt_f16", options.capability_prompt_f16_request ? "explicit" : "tier",
@@ -2303,8 +2304,8 @@ static int run_decode_entry(
     catalog_config.prefetch_hc_projection_next_tile = options.prefetch_hc_projection_next_tile;
     catalog_config.numerical_profile = options.numerical_profile;
     // The capability prompt route's WMMA MoE rides the unsplit decode profile: its component reaches the window here.
-    if (options.prompt_moe_wmma) catalog_config.fast_prefill_components |= strix::kFastPrefillMoeKQuant;
-    catalog_config.capability_prefill_f16 = options.capability_prompt_f16 & strix::kFastPrefillCapF16;
+    catalog_config.fast_prefill_components |= options.prompt_moe_components;
+    catalog_config.capability_prefill_f16 = options.capability_prompt_f16 & strix::kFastPrefillCapWmma;
     // The HC split-K numerical profiles, or the FAST capability lever (eager only: the split-K launcher is not graph safe).
     const bool hc_splitk_projection = hc_splitk_f32 || (options.hc_splitk_capability && !graph_mode);
     catalog_config.splitk_hyper_projection = hc_splitk_projection;
@@ -2316,30 +2317,17 @@ static int run_decode_entry(
     catalog_config.splitk_deferred_norm = hc_deferred_norm;
     catalog_config.splitk_hyper_projection_fp64 = false;
     // FAST residual precision (row decode_f32_residual): FP32 HC streams and FP32 router input in the serial C1
-    // decode. Organizations whose kernels read the raw BF16 streams keep the canonical layout (declined, noted).
+    // decode. The CLI, the server and MTP resolve their route shape through one resolver (residual_precision_route.hpp):
+    // the serial decode and the serial MTP verify carry it; organisations that read the raw BF16 streams or decode
+    // several rows at once keep the canonical layout (declined, noted, row recorded off).
     if (options.qwen_decode_f32_residual) {
-        const char* declined = !options.parallel_hyper_mix ? "the serial HC mixer" :
-            hc_deferred_norm ? "the deferred HC normalisation" :
-            options.prefetch_hc_projection_next_tile ? "the HC next-tile prefetch" :
-            catalog_config.fast_prefill_components != 0U ? "the fast prompt components" :
-            options.known_prefix_window ? "the known-prefix window" :
-            options.known_prefix_prefill_rows ? "the known-prefix prefill rows" :
-            options.prompt_lookup ? "prompt-lookup windows" :
-            options.http_serve ? "the HTTP serving route" :
-            options.mtp.enabled ? "MTP decode" : nullptr;
-        if (declined) {
-            std::cerr << "decode_f32_residual declined: " << declined << " keeps the canonical BF16 streams\n";
-            options.qwen_decode_f32_residual = false;
-            // The receipt names the declined row as off, not the requested FP32 identity.
-            for (auto& entry : options.product_profile.entries)
-                if (entry.lever && entry.lever->name == "decode_f32_residual") {
-                    entry.target = entry.value;
-                    entry.value = std::string(entry.lever->builtin);
-                    entry.status = strix::profile::Status::off;
-                }
-        } else {
+        const auto decision = strix::decode_cli::resolve_decode_f32_residual(options, hc_deferred_norm,
+            catalog_config.fast_prefill_components != 0U);
+        if (decision.fp32())
             catalog_config.residual_precision = {strix::HipActivationStorage::fp32, true};
-        }
+        else
+            std::cerr << "decode_f32_residual declined on " << decision.route << ": " << decision.reason
+                      << " keeps the canonical BF16 streams\n";
     }
     catalog_config.arithmetic_stats = hyper_arithmetic_stats;
     binding_request.prefetch_hc_projection_next_tile = options.prefetch_hc_projection_next_tile;
@@ -7298,6 +7286,10 @@ static int run_decode_entry(
               << "  \"ranked_moe_router_topk\": " << (options.ranked_moe_router_topk ? "true" : "false") << ",\n"
               << "  \"parallel_moe_router\": " << (options.parallel_moe_router ? "true" : "false") << ",\n"
               << "  \"decode_f32_residual\": " << (options.qwen_decode_f32_residual ? "true" : "false") << ",\n"
+              // Present only when the row was requested: the route that decided and, when declined, the reason.
+              << (options.qwen_decode_f32_residual_route.empty() ? std::string() :
+                  "  \"decode_f32_residual_route\": \"" + options.qwen_decode_f32_residual_route + "\",\n"
+                  "  \"decode_f32_residual_reason\": \"" + options.qwen_decode_f32_residual_reason + "\",\n")
               << "  \"launch_plan_identity\": "
               << launch_plan.plan_identity
               << ',' << '\n'

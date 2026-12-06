@@ -10,8 +10,8 @@
 // v_wmma_i32_16x16x16_iu8 (K = 16 + 16) on a zero accumulator, then the chain step per D
 // element. Layouts (wave32): A lane i%16 = row i, B lane i%16 = output i, D element e of
 // lane l = (row 2e + l/16, output l%16); the upper half wave repeats A/B.
-typedef int dense_a8_v4i __attribute__((ext_vector_type(4)));
-typedef int dense_a8_v8i __attribute__((ext_vector_type(8)));
+using dense_a8_v4i = ::strix::core::iu8_wmma::Fragment;
+using dense_a8_v8i = ::strix::core::iu8_wmma::Accumulator;
 template <class Site, unsigned TM, unsigned TN>
 __global__ __launch_bounds__(128) void project_rows_dense_a8_wmma_kernel(Site site, const std::int8_t* codes, const float* deltas) {
 #pragma clang fp contract(off)
@@ -114,12 +114,12 @@ __global__ __launch_bounds__(128) void project_rows_dense_a8_wmma_kernel(Site si
             for (unsigned t = 0; t < TM; ++t)
 #pragma unroll
                 for (unsigned u = 0; u < TN; ++u)
-                    c[t][u] = STRIX_HIP_WMMA_IU8(true, ab[s][t][0], true, wb[s][u][0], magic, false);
+                    c[t][u] = ::strix::core::iu8_wmma::signed_k16(ab[s][t][0], wb[s][u][0], magic);
 #pragma unroll
             for (unsigned t = 0; t < TM; ++t)
 #pragma unroll
                 for (unsigned u = 0; u < TN; ++u)
-                    c[t][u] = STRIX_HIP_WMMA_IU8(true, ab[s][t][1], true, wb[s][u][1], c[t][u], false);
+                    c[t][u] = ::strix::core::iu8_wmma::signed_k16(ab[s][t][1], wb[s][u][1], c[t][u]);
 #pragma unroll
             for (unsigned t = 0; t < TM; ++t)
 #pragma unroll
@@ -254,9 +254,9 @@ __global__ __launch_bounds__(32U * Waves) void project_rows_dense_a8_wmma_lds2_k
                     const float da[8]{lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
                     dense_a8_v8i c[TN];
 #pragma unroll
-                    for (unsigned u = 0; u < TN; ++u) c[u] = STRIX_HIP_WMMA_IU8(true, a0, true, wb[s][u][0], magic, false);
+                    for (unsigned u = 0; u < TN; ++u) c[u] = ::strix::core::iu8_wmma::signed_k16(a0, wb[s][u][0], magic);
 #pragma unroll
-                    for (unsigned u = 0; u < TN; ++u) c[u] = STRIX_HIP_WMMA_IU8(true, a1, true, wb[s][u][1], c[u], false);
+                    for (unsigned u = 0; u < TN; ++u) c[u] = ::strix::core::iu8_wmma::signed_k16(a1, wb[s][u][1], c[u]);
 #pragma unroll
                     for (unsigned u = 0; u < TN; ++u)
 #pragma unroll

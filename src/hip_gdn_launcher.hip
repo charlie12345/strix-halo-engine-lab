@@ -4759,7 +4759,8 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
                 in.output[1][r] = strided.compact.z_row(first_tile * 8U + r);
             }
         }
-        q8_rows::launch_prefill(in, config.dense_a8_projections, config.dense_f16_prefill, stream, false, config.dense_g64_prefill || config.prefill_g64_in);
+        q8_rows::launch_prefill(in, config.dense_a8_projections, config.dense_f16_prefill, stream, false, config.dense_g64_prefill || config.prefill_g64_in,
+            q8_rows::prefill_operand_form(config.prefill_q8_bf16));
         check_hip(hipGetLastError(), "GDN prefill Q8 input projection launch");
     };
     // Dense A8 with 256-row output launches over whole 256-row steps: the gated RMSNorm quantizes the out
@@ -4809,7 +4810,8 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
                 return;
             }
         }
-        q8_rows::launch_prefill(out, config.dense_a8_projections, config.dense_f16_prefill, stream, false, config.dense_g64_prefill || config.prefill_g64_out);
+        q8_rows::launch_prefill(out, config.dense_a8_projections, config.dense_f16_prefill, stream, false, config.dense_g64_prefill || config.prefill_g64_out,
+            q8_rows::prefill_operand_form(config.prefill_q8_bf16));
         check_hip(hipGetLastError(), "GDN prefill Q8 output projection launch");
     };
     static const std::uint32_t dense_rows_env = [] {
@@ -4846,7 +4848,7 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
             in.output0[1] = reinterpret_cast<unsigned char*>(strided.compact.z_row(t * 8U));
         }
         in.output_stride = sq;
-        q8_rows::launch_dense_f16(in, stream, false);
+        q8_rows::launch_dense_f16(in, stream, false, q8_rows::prefill_operand_form(config.prefill_q8_bf16));
         check_hip(hipGetLastError(), "GDN prefill strided input projection launch");
         return true;
     };
@@ -4856,7 +4858,7 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
     // STRIX_QPF2K_DENSE=1: every row the launches below would give to launch_dense_f16 (launches of >= 32 rows: all rows
     // when the count is a multiple of 32 and the widths reach 32) runs in one q8_rows::tiled launch per projection, same
     // bits; anything else keeps the launches below.
-    const bool tiled_rows = config.dense_f16_prefill && !config.dense_g64_prefill && wide >= 32U && count % 32U == 0U &&
+    const bool tiled_rows = config.dense_f16_prefill && !config.prefill_q8_bf16 && !config.dense_g64_prefill && wide >= 32U && count % 32U == 0U &&
         count >= q8_rows::tiled::min_rows();
     // Causal core. STRIX_GDN_PREFILL_ROWS=0 keeps the per-tile gates and the serial prepare/recurrence/norm
     // kernels; STRIX_GDN_PREFILL_CHECK=1 runs both on the same inputs and compares every written byte.

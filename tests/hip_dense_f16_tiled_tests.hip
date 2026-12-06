@@ -30,6 +30,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #pragma clang fp contract(off)
@@ -265,6 +266,63 @@ template <class In, unsigned EngineRows> void reference(const Problem& p, float*
         RefSite<In, EngineRows> site{p.input->as<unsigned char>() + r0 * p.stride(), p.stride(), p.segments(), p.width, p.outputs,
             out + static_cast<std::uint64_t>(r0) * p.outputs};
         q8_rows::launch_dense_f16(site, stream, false);
+    }
+}
+// Two packed segments and a partial output tile. Use the same FP32 FMA
+// oracle for both WMMA forms, without a model or the whole-T benchmark.
+template <class In, unsigned Rows>
+void check_q8_operand(hipStream_t stream, unsigned width) {
+    constexpr unsigned outputs = 129U, split = 67U;
+    std::mt19937 rng(4192U);
+    const auto w = make_weights(width, outputs, 0U, rng);
+    const auto x = make_inputs(Rows, width, sizeof(In) == 2U, 0U, rng);
+    std::vector<In> input(x.size());
+    std::transform(x.begin(), x.end(), input.begin(), [](float v) -> In {
+        if constexpr (sizeof(In) == 2U) return bf16(v);
+        else return v;
+    });
+    Buffer weights(w.size()), activation(input.size() * sizeof(In)), output((Rows * outputs + 1U) * sizeof(float));
+    weights.upload(w);
+    activation.upload(input);
+    const auto* packed = weights.as<unsigned char>();
+    RefSite<In, Rows> site{activation.as<unsigned char>(), width * sizeof(In),
+        q8_rows::segments({{packed, split}, {packed + split * (width / 32U) * 34U, outputs - split}}),
+        width, outputs, output.as<float>()};
+    std::vector<float> exact(Rows * outputs);
+    double reference_abs = 0.0;
+    for (unsigned r = 0; r < Rows; ++r)
+        for (unsigned c = 0; c < outputs; ++c) {
+            float sum = 0.0F;
+            for (unsigned j = 0; j < width / 32U; ++j) {
+                const auto* block = w.data() + (c * (width / 32U) + j) * 34U;
+                const auto bits = static_cast<std::uint16_t>(block[0] | (block[1] << 8U));
+                const float scale = std::bit_cast<_Float16>(bits);
+                for (unsigned k = 0; k < 32U; ++k)
+                    sum = std::fma(x[r * width + 32U * j + k], scale * static_cast<float>(static_cast<std::int8_t>(block[2U + k])), sum);
+            }
+            exact[r * outputs + c] = sum;
+            reference_abs += std::fabs(sum);
+        }
+    for (const auto form : {q8_rows::OperandForm::F16Product, q8_rows::OperandForm::Bf16CodeScaleK32}) {
+        check(hipMemsetAsync(output.p, 0xff, output.bytes, stream), "poison output");
+        q8_rows::launch_dense_f16(site, stream, false, form);
+        check(hipGetLastError(), "Q8 operand launch");
+        check(hipStreamSynchronize(stream), "Q8 operand completion");
+        std::vector<float> actual(exact.size() + 1U);
+        check(hipMemcpy(actual.data(), output.p, output.bytes, hipMemcpyDeviceToHost), "Q8 operand download");
+        double sum = 0.0, max = 0.0;
+        for (std::size_t i = 0; i < exact.size(); ++i) {
+            require(std::isfinite(actual[i]), "Q8 operand produced nonfinite output or missed a store");
+            const auto abs = std::fabs(static_cast<double>(exact[i]) - actual[i]);
+            sum += abs;
+            max = std::max(max, abs);
+        }
+        const bool candidate = form == q8_rows::OperandForm::Bf16CodeScaleK32;
+        std::cout << "dense " << Rows << 'x' << width << " " << (sizeof(In) == 2U ? "bf16" : "fp32")
+                  << " " << (candidate ? "Bf16CodeScaleK32" : "F16Product")
+                  << " max_abs=" << max << " mean_abs=" << sum / static_cast<double>(exact.size()) << '\n';
+        require(std::bit_cast<std::uint32_t>(actual.back()) == 0xffffffffU && sum < 0.01 * reference_abs,
+            "Q8 operand excess error or padding overwrite");
     }
 }
 unsigned overflow_now() { return q8_rows::dense_f16_overflow_count(); }
@@ -1081,9 +1139,17 @@ void bench_fixed_bf16_rows(hipStream_t stream) {
 }
 }  // namespace
 
-int main() try {
+int main(int argc, char** argv) try {
+    const bool q8_operand = argc == 2 && std::string_view(argv[1]) == "--q8-operand";
+    require(argc == 1 || q8_operand, "expected --q8-operand or no arguments");
     hipStream_t stream = nullptr;
     check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "create stream");
+    if (q8_operand) {
+        check_q8_operand<std::uint16_t, 64U>(stream, 2048U);
+        check_q8_operand<float, 32U>(stream, 512U);
+        check(hipStreamDestroy(stream), "destroy stream");
+        return 0;
+    }
     if (std::getenv("STRIX_TEST_BF16_FIXED_ROWS")) fixed_bf16_rows(stream);
     else if (std::getenv("STRIX_TEST_BF16_FIXED_CONCURRENT")) fixed_bf16_rows_concurrent(stream);
     else if (std::getenv("STRIX_TEST_BF16_FIXED_BENCH")) bench_fixed_bf16_rows(stream);

@@ -1,3 +1,4 @@
+#include "../src/core/hc_prefill_fold.hpp"
 #include "strix/compact_stage_images.hpp"
 #include "strix/qpf2k_defaults.hpp"
 #include "strix/compiled_speculative_verify.hpp"
@@ -613,6 +614,119 @@ void yarn_serial_window_selection_tests(const strix::ModelContract& native_model
     routed_fixture_profile=0U;
 }
 
+void recording_full_preflight(std::span<const strix::ExecutionDispatchContext> rows, void* opaque);
+
+void prefill_hc_fold_host_test(const strix::ModelContract& model) {
+    using namespace strix;
+    using V = KnownWindowR2Variant;
+    using core::hc::prefill_fold_rows;
+    using core::hc::prefill_fold_steps;
+    expect(!prefill_fold_rows(8U) && !prefill_fold_rows(17U) &&
+        prefill_fold_rows(16U) && prefill_fold_rows(24U), "HC fold admits only complete rows tiles from 16 rows");
+
+    KnownRuntimeFixture f(model, false, false, 8U, false, KnownWindowOutputPolicy::all_rows, true);
+    KnownPrefillRequest request;
+    request.logical_rows = 32U;
+    request.output_policy = KnownWindowOutputPolicy::terminal_row;
+    request.rows_hyper_mix = request.combine_inject_rows = true;
+    request.workspace_budget_bytes = request.host_metadata_payload_budget_bytes = UINT64_MAX;
+    const auto plan = compile_known_prefix_prefill(model, f.source.serial, f.source.manifest, f.source.access, request);
+    f.window_pool.resize(static_cast<std::size_t>((plan.arena.physical.total_bytes + 7U) / 8U));
+    f.window_memory = {plan.prefill_execution_identity, reinterpret_cast<std::uintptr_t>(f.window_pool.data()),
+        plan.arena.physical.total_bytes, 11U};
+    auto compiled = f.source.serial;
+    compiled.execution_identity = plan.prefill_execution_identity;
+    compiled.arena = plan.arena.row_view[0];
+    const auto launch = compile_launch_plan(compiled, f.registry);
+    const auto& steps = f.source.serial.execution.steps;
+    const std::array<KnownWindowRowsEntry, 3> tiles{{
+        {V::hyper_mix_rows8_v1, &f.trace, &recording_rows_preflight, &recording_rows_launch},
+        {V::moe_combine_rows_v1, &f.trace, &recording_rows_preflight, &recording_rows_launch},
+        {V::inject_rows_v1, &f.trace, &recording_rows_preflight, &recording_rows_launch}}};
+    auto full = tiles;
+    for (auto& e : full) e.preflight = &recording_full_preflight;
+    auto stateful = steps;
+    const auto combine = std::find_if(stateful.begin(), stateful.end(), [](const auto& step) {
+        return step.op == SerialOp::moe_combine;
+    });
+    if (combine == stateful.end()) throw std::logic_error("fixture is missing a MoE boundary");
+    const auto first = static_cast<std::size_t>(combine - stateful.begin());
+    const auto all = [](std::size_t) { return true; };
+    expect(prefill_fold_steps(steps, first, true, true, all) == 2U &&
+        prefill_fold_steps(steps, first, true, true, [first](auto i) { return i != first + 2U; }) == 0U,
+        "an eligible layer boundary folds only when the next HC uses the same full rows");
+    stateful[first + 2U].writes_state = PersistentState::attention_kv;
+    expect(prefill_fold_steps(stateful, first, true, true, all) == 0U,
+        "a persistent-state writer cannot move ahead of its logical step");
+
+    std::vector<std::uint64_t> expected_words, expected_state;
+    std::vector<std::uint32_t> expected_order;
+    std::size_t total_folds = 0U;
+    for (const bool candidate : {false, true}) {
+        f.reset();
+        std::vector<std::uint64_t> words;
+        std::vector<std::uint32_t> order;
+        for (const std::uint32_t count : {32U, 24U}) {
+            auto h = f.hooks();
+            h.partial_rows = count != plan.logical_rows;
+            std::vector<std::uint32_t> tokens(count);
+            for (std::uint32_t r = 0; r < count; ++r) tokens[r] = 15U + r + count;
+            std::size_t covered_until = 0U, joins = 0U, yields = 0U, observations = 0U;
+            bool shared_pending = false;
+            h.prefill_step = [&](std::size_t i, std::span<const ExecutionDispatchContext>) {
+                if (steps[i].op == SerialOp::shared_expert) shared_pending = true;
+                if (steps[i].op == SerialOp::moe_combine && shared_pending) { shared_pending = false; ++joins; }
+                return false;
+            };
+            h.bundle_closed = [&] { return covered_until == 0U && !shared_pending; };
+            h.yield_point = [&](std::size_t) {
+                expect(covered_until == 0U && !shared_pending, "service yields only after the HC and shared queues close");
+                ++yields;
+            };
+            h.after_step_observes = [first](std::size_t i) { return i == first + 1U; };
+            h.after_step = [&](std::size_t i, const auto& row) {
+                if (i != first + 1U) return;
+                expect(covered_until == 0U, "residual observation executes outside the fold");
+                words.push_back(read_word(resolve_dispatch_write(row(0), 0).address));
+                ++observations;
+            };
+            if (candidate) h.prefill_before_step = [&](std::size_t i, std::span<const ExecutionDispatchContext> rows,
+                const auto& full_entry, const auto& contexts_of) {
+                if (covered_until) {
+                    if (i == covered_until) covered_until = 0U;
+                    return true;
+                }
+                const auto following = prefill_fold_steps(steps, i, true, true, full_entry);
+                if (!prefill_fold_rows(rows.size()) || !following) return false;
+                expect(!shared_pending, "the owner joins the producer stream before enqueuing the HC fold");
+                recording_rows_launch(rows, &f.trace);
+                for (std::size_t j = 1U; j <= following; ++j) {
+                    const auto next = contexts_of(i + j);
+                    recording_rows_launch(next, &f.trace);
+                }
+                covered_until = i + following;
+                ++total_folds;
+                return true;
+            };
+            const auto result = execute_known_prefix_prefill_eager(plan, f.source.serial, f.resources, f.window_memory,
+                f.session, tokens, launch, {}, tiles, h, full);
+            expect(covered_until == 0U && !shared_pending && joins == model.hidden_layers && yields > 0U && observations == 1U,
+                "every chunk completes its own logical steps, shared joins and residual observation");
+            expect(result.logits.size() == 1U, "HC chunk keeps the terminal output contract");
+            if (!result.logits.empty()) words.push_back(read_word(result.logits[0].address));
+            order.insert(order.end(), result.execution.completion_order.begin(), result.execution.completion_order.end());
+        }
+        expect(f.session.next_position == 56U && f.session.committed_tokens == 56U, "full then partial chunk publishes each token once");
+        words.insert(words.end(), f.session.state.generations.begin(), f.session.state.generations.end());
+        if (!candidate) {
+            expected_words = words; expected_state = f.state_words; expected_order = order;
+        } else {
+            expect(total_folds > 0U && words == expected_words && f.state_words == expected_state && order == expected_order,
+                "folded and separate scheduling preserve residuals, head results, seven state payloads, generations and order");
+        }
+    }
+}
+
 void known_prefix_prefill_tests(const strix::ModelContract& model) {
     using P=strix::KnownWindowOutputPolicy;using V=strix::KnownWindowR2Variant;
     // Host flow/state oracle only. Native projection arithmetic is exercised
@@ -621,7 +735,7 @@ void known_prefix_prefill_tests(const strix::ModelContract& model) {
         for(bool partial:{false,true}) for(bool early:{false,true}) {
         if(partial && (rows%8U || policy==P::all_rows)) continue;
         KnownRuntimeFixture f(model,true,mixed);
-        strix::KnownPrefillRequest request;request.logical_rows=partial?rows+16U:rows;request.r2_shared_expert=true;request.r2_gdn=true;
+        strix::KnownPrefillRequest request;request.compact_prefill_storage_built=true;request.logical_rows=partial?rows+16U:rows;request.r2_shared_expert=true;request.r2_gdn=true;
         request.r2_gdn_f32_gates=mixed;request.output_policy=policy;
         request.workspace_budget_bytes=UINT64_MAX;request.host_metadata_payload_budget_bytes=UINT64_MAX;
         const auto prefill=strix::compile_known_prefix_prefill(model,f.source.serial,f.source.manifest,f.source.access,request);
@@ -712,7 +826,7 @@ void known_prefix_prefill_tests(const strix::ModelContract& model) {
     }
     {
         KnownRuntimeFixture f(model,true,true);
-        strix::KnownPrefillRequest request;request.logical_rows=16;request.r2_shared_expert=true;request.r2_gdn=true;request.r2_gdn_f32_gates=true;
+        strix::KnownPrefillRequest request;request.compact_prefill_storage_built=true;request.logical_rows=16;request.r2_shared_expert=true;request.r2_gdn=true;request.r2_gdn_f32_gates=true;
         request.workspace_budget_bytes=UINT64_MAX;request.host_metadata_payload_budget_bytes=UINT64_MAX;
         const auto good=strix::compile_known_prefix_prefill(model,f.source.serial,f.source.manifest,f.source.access,request);
         for(unsigned fault=0;fault<6;++fault) {
@@ -790,7 +904,7 @@ void known_prefix_prefill_segment_tests(const strix::ModelContract& model) {
     const std::vector<std::uint32_t> sizes{16U,32U,24U};
     const std::vector<std::uint32_t> lead_in{0U,3U,5U};
     const auto request_for=[&](std::uint32_t rows,P policy) {
-        strix::KnownPrefillRequest request;request.logical_rows=rows;request.r2_shared_expert=true;request.r2_gdn=true;
+        strix::KnownPrefillRequest request;request.compact_prefill_storage_built=true;request.logical_rows=rows;request.r2_shared_expert=true;request.r2_gdn=true;
         request.r2_gdn_f32_gates=true;request.output_policy=policy;request.exact_memory=false;
         request.workspace_budget_bytes=UINT64_MAX;request.host_metadata_payload_budget_bytes=UINT64_MAX;
         return request;
@@ -1618,7 +1732,7 @@ void known_window_trellis_profile_tests(const strix::ModelContract& model) {
 void grouped_moe_prefill_budget_tests() {
     const auto model = strix::ModelContract::qwen4_35b_a3b();
     const auto fixture = make_known_fixture(model, 0U, true, false, false, 8U, 0xffffffffU, true);
-    strix::KnownPrefillRequest request;
+    strix::KnownPrefillRequest request;request.compact_prefill_storage_built=true;
     request.logical_rows = 48U;
     request.r2_shared_expert = true;
     request.routed_expert_union = true;
@@ -1705,7 +1819,7 @@ void known_window_qsa_tests(const strix::ModelContract& model) {
         bool rejected=false;try{operation();}catch(const std::invalid_argument&){rejected=true;}expect(rejected,message);
     };
     {
-        strix::KnownPrefillRequest request;request.logical_rows=64;request.r2_shared_expert=true;request.r2_gdn=true;
+        strix::KnownPrefillRequest request;request.compact_prefill_storage_built=true;request.logical_rows=64;request.r2_shared_expert=true;request.r2_gdn=true;
         request.qsa_rows=true;request.full_qsa_score_ring_entry=true;request.output_policy=strix::KnownWindowOutputPolicy::terminal_row;
         request.workspace_budget_bytes=UINT64_MAX;request.host_metadata_payload_budget_bytes=UINT64_MAX;
         const auto plan=strix::compile_known_prefix_prefill(model,fixture.serial,fixture.manifest,fixture.access,request);
@@ -1719,6 +1833,29 @@ void known_window_qsa_tests(const strix::ModelContract& model) {
         expect(plan.compact_qsa_output_savings==(strix::compact_stage_images_enabled()?12288U:0U),"compact output follows its startup switch");
         expect(plan.compact_qsa_input_savings==(strix::compact_qsa_inputs_enabled()?26624U:0U),
             "compact inputs follow their explicit startup switch");
+        {   // Plan-time admission against the build capability, independent of this binary's option.
+            using A=strix::CompactPrefillAdmission;
+            static_assert(strix::compact_prefill_admission(false,false)==A::off && strix::compact_prefill_admission(false,true)==A::off);
+            static_assert(strix::compact_prefill_admission(true,true)==A::admitted && strix::compact_prefill_admission(true,false)==A::refused_build);
+            const bool images=strix::compact_stage_images_enabled();
+            expect(strix::compact_qsa_input_savings(model,images,A::off)==0U,"QSA input storage off saves nothing");
+            expect(strix::compact_qsa_input_savings(model,images,A::admitted)==26624U,"capability present: full-T input images save their rows");
+            expect(strix::compact_qsa_input_savings(model,false,A::admitted)!=0U,"input images do not depend on the output image switch");
+            reject([&]{static_cast<void>(strix::compact_qsa_input_savings(model,images,A::refused_build));},
+                "capability absent: the plan refuses the explicit request");
+            expect(strix::compact_qsa_inputs_admission(true)!=A::refused_build && strix::compact_qsa_inputs_admission(false)!=A::admitted,
+                "the startup switch resolves through the shared admission");
+            auto absent=request;absent.compact_prefill_storage_built=false;
+            if(strix::compact_qsa_inputs_enabled())
+                reject([&]{static_cast<void>(strix::compile_known_prefix_prefill(model,fixture.serial,fixture.manifest,fixture.access,absent));},
+                    "capability absent: compile_known_prefix_prefill refuses the explicit request before any arena");
+            else expect(strix::compile_known_prefix_prefill(model,fixture.serial,fixture.manifest,fixture.access,absent).prefill_execution_identity==
+                    plan.prefill_execution_identity,"capability absent without the request: the default plan is unchanged");
+            auto closed=request;closed.full_qsa_score_ring_entry=false;
+            const auto closed_plan=strix::compile_known_prefix_prefill(model,fixture.serial,fixture.manifest,fixture.access,closed);
+            expect(closed_plan.compact_qsa_input_savings==0U && closed_plan.compact_qsa_output_savings==0U,
+                "only the full-T score-ring owner binds compact QSA images");
+        }
         const auto savings = plan.compact_qsa_output_savings + plan.compact_qsa_input_savings;
         expect(plan.prefill_kernel_plan_identity==fp32_images.prefill_kernel_plan_identity,
             "compact storage does not change numerical identity");
@@ -1831,7 +1968,7 @@ void known_window_qsa_tests(const strix::ModelContract& model) {
     }
     {
         KnownRuntimeFixture f(model,true,true,8U,false,strix::KnownWindowOutputPolicy::terminal_row,false,true);
-        strix::KnownPrefillRequest request;request.logical_rows=16;request.r2_shared_expert=true;request.r2_gdn=true;
+        strix::KnownPrefillRequest request;request.compact_prefill_storage_built=true;request.logical_rows=16;request.r2_shared_expert=true;request.r2_gdn=true;
         request.r2_gdn_f32_gates=true;request.qsa_rows=true;request.full_qsa_score_ring_entry=true;
         request.output_policy=strix::KnownWindowOutputPolicy::terminal_row;
         request.workspace_budget_bytes=UINT64_MAX;request.host_metadata_payload_budget_bytes=UINT64_MAX;
@@ -2752,6 +2889,7 @@ int main() {
     known_window_mixed_format_tests(model);
     known_window_wide_compiler_tests(model);
     known_prefix_prefill_tests(model);
+    prefill_hc_fold_host_test(model);
     known_prefix_prefill_segment_tests(model);
 
     if (failures == 0) {

@@ -481,7 +481,7 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
                 correlation.position=all[0].position;correlation.step_id=source.id;correlation.op=source.op;correlation.layer=source.layer.value_or(UINT32_MAX);
                 correlation.rows=run_rows;correlation.row=UINT32_MAX;correlation.phase=ExecutionPhase::operator_step;
                 ExecutionCorrelationScope observed(correlation);
-                // STRIX_QPF2K_HC: the owner may enqueue this step folded with the full-T steps after it.
+                // The HC owner may enqueue this step folded with the full-row steps after it.
                 // A step the after_step observer reads is never folded (nor folded into an earlier step's fold).
                 const auto step_observed=[&](std::size_t s) {return hooks.after_step&&(!hooks.after_step_observes||hooks.after_step_observes(s));};
                 const auto full_entry=[&](std::size_t s) {

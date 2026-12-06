@@ -2614,9 +2614,27 @@ bool testing::enqueue_ple_projection_pair(int mode, const std::uint16_t* input, 
     return reused;
 }
 
+static bool prefill_ple_timing_enabled() {
+    static const bool enabled = strix::envcfg::flag("STRIX_PREFILL_TIMING", false);
+    return enabled;
+}
+
+// Keep absolute steady-clock bounds as well as elapsed time for correlation with kernel traces.
+static void report_prefill_ple_host_span(const char* phase, std::uint64_t first, std::uint64_t rows,
+    std::chrono::steady_clock::time_point begin, std::chrono::steady_clock::time_point end) noexcept {
+    using std::chrono::duration_cast;
+    using std::chrono::nanoseconds;
+    std::fprintf(stderr, "prefill ple host phase=%s first=%llu rows=%llu begin_ns=%lld end_ns=%lld ms=%.6f\n",
+        phase, static_cast<unsigned long long>(first), static_cast<unsigned long long>(rows),
+        static_cast<long long>(duration_cast<nanoseconds>(begin.time_since_epoch()).count()),
+        static_cast<long long>(duration_cast<nanoseconds>(end.time_since_epoch()).count()),
+        std::chrono::duration<double, std::milli>(end - begin).count());
+}
+
 // Gathers rows (heads row ids each) from the file-mapped table into staging + r * stride on up to 8 threads, each with
 // its own stateless FileMappedPleLookupBackend: the same calls as the launch path's deferred gather.
-static void gather_staged_rows(std::byte* staging, std::uint64_t stride, std::span<const std::uint32_t> row_ids, std::uint32_t heads,
+static void gather_staged_rows(std::byte* staging, std::uint64_t stride, std::uint64_t first,
+    std::span<const std::uint32_t> row_ids, std::uint32_t heads,
     std::uint64_t row_bytes, TensorPair table, std::uint64_t* majflt,
     const ple_reclaim::Prefetcher::PromptSource* source = nullptr,
     const std::shared_ptr<ple_reclaim::ResidencyManager::Turn>& turn = {},
@@ -2624,6 +2642,8 @@ static void gather_staged_rows(std::byte* staging, std::uint64_t stride, std::sp
     if (!heads || heads > PleHashContract::maximum_heads || row_ids.size() % heads || heads * row_bytes > stride)
         throw std::invalid_argument("PLE staged gather geometry is invalid");
     const auto rows = row_ids.size() / heads;
+    const bool timing = prefill_ple_timing_enabled();
+    const auto gather_begin = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const auto workers = worker_limit ? worker_limit
         : static_cast<std::size_t>(std::min(8U, std::max(1U, std::thread::hardware_concurrency())));
     std::vector<std::exception_ptr> errors(workers);
@@ -2661,6 +2681,7 @@ static void gather_staged_rows(std::byte* staging, std::uint64_t stride, std::sp
     for (auto& thread : threads) thread.join();
     for (const auto& error : errors) if (error) std::rethrow_exception(error);
     if (majflt) for (const auto f : faults) *majflt += f;   // worker threads are fresh: their totals are this gather's
+    if (timing) report_prefill_ple_host_span("staged-gather", first, rows, gather_begin, std::chrono::steady_clock::now());
 }
 
 struct HipPleKnownWindow::Impl {
@@ -2729,7 +2750,7 @@ struct HipPleKnownWindow::Impl {
                             auto source = turn ? ple_reclaim::Prefetcher::PromptSource{
                                 turn->prompt_view(first, count), table.runtime->address, table.manifest->absolute_offset}
                                 : reclaim->prompt_source(first, count);
-                            gather_staged_rows(destination + offset * stride, stride,
+                            gather_staged_rows(destination + offset * stride, stride, first,
                                 std::span<const std::uint32_t>(st.row_ids).subspan(offset * st.heads, count * st.heads),
                                 st.heads, row_bytes, table, &st.majflt, &source, turn);
                             if (stats) st.copy_ns += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -3114,6 +3135,8 @@ void HipPleKnownWindow::stage_serve(std::span<const ExecutionDispatchContext> ro
     st.source={st.first,st.rows,st.row_bytes,st.table_runtime->allocation_generation,
         st.table_runtime,p.tensors.table.manifest,st.table_runtime->address};
     try {
+        const bool timing = prefill_ple_timing_enabled();
+        const auto hash_begin = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const auto context_count=static_cast<std::size_t>(w.config.model.ngram_size-1ULL);
         std::array<std::uint32_t,PleHashContract::maximum_ngram-1> previous{};
         if(!st.first) std::fill_n(previous.begin(),context_count,static_cast<std::uint32_t>(w.config.model.ple_eos_token_id));
@@ -3126,12 +3149,14 @@ void HipPleKnownWindow::stage_serve(std::span<const ExecutionDispatchContext> ro
             for(std::uint32_t h=0;h<hash.row_count;++h) st.row_ids.push_back(static_cast<std::uint32_t>(hash.row_ids[h]));
             std::copy_n(hash.next_context.begin(),context_count,previous.begin());
         }
+        if (timing) report_prefill_ple_host_span("serve-hash", st.first, st.rows, hash_begin, std::chrono::steady_clock::now());
         st.thread=std::thread([&st,destination=w.staging[st.slot],event=w.released[st.slot],
             wait=w.recorded[st.slot],stride=w.stride,table=p.tensors.table] {
             try {
                 const auto t0=std::chrono::steady_clock::now();
                 if(wait) check_hip(hipEventSynchronize(event),"PLE serve staged slot reuse");
-                gather_staged_rows(destination,stride,st.row_ids,st.heads,st.row_bytes,table,&st.majflt,nullptr,{},st.workers);
+                gather_staged_rows(destination, stride, st.first, st.row_ids, st.heads, st.row_bytes,
+                    table, &st.majflt, nullptr, {}, st.workers);
                 st.ns=static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now()-t0).count());
             } catch(...) { st.error=std::current_exception(); }
@@ -3142,10 +3167,10 @@ void HipPleKnownWindow::stage_serve(std::span<const ExecutionDispatchContext> ro
 void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
     auto& w = *impl_;
     const auto launch_start = std::chrono::steady_clock::now();
-    static const bool timing = strix::envcfg::flag("STRIX_PREFILL_TIMING", false);
+    const bool timing = prefill_ple_timing_enabled() && w.prefill;
     auto mark = std::chrono::steady_clock::now();
     const auto lap = [&](const char* name) {
-        if (!timing || !w.prefill) return;
+        if (!timing) return;
         const auto now = std::chrono::steady_clock::now();
         std::fprintf(stderr, "prefill ple %-8s %8.2f ms\n", name, std::chrono::duration<double, std::milli>(now - mark).count());
         mark = now;
@@ -3179,9 +3204,11 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
     if (join_stage) {
         const auto wait0 = std::chrono::steady_clock::now();
         w.join_stage();
+        const auto wait_end = std::chrono::steady_clock::now();
+        if (timing) report_prefill_ple_host_span("stage-join", w.stage.first, w.stage.rows, wait0, wait_end);
         reclaim_receipt.stage_attempted = true;
         reclaim_receipt.stage_wait_ns = static_cast<std::uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - wait0).count());
+            std::chrono::duration_cast<std::chrono::nanoseconds>(wait_end - wait0).count());
         reclaim_receipt.stage_ns = w.stage.ns;
         if (block_stats) {
             reclaim_receipt.bytes_read = w.stage.activity.bytes;
@@ -3239,6 +3266,7 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
         }
     }
 #endif
+    const auto hash_begin = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     std::vector<std::size_t> deferred;
     const bool parallel_hash = reclaim && reclaim->rolling() && parallel && !(prefetch && prefetch->active);
     if (parallel_hash) {
@@ -3294,11 +3322,13 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
         } else reclaim_receipt.staged_rows = ple_detail::accept_staged_gather(
             hashes, w.stage.heads, w.stage.row_ids, first_row_consumed, deferred);
     }
+    const auto host_hash_end = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     lap("hash");
     if (!w.prefill) ple_window_warm::window(std::span<const PleHashResult>(w.hashes.data(), rows.size()), launch_start);
     const auto hash_end = block_stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (block_stats) reclaim_receipt.hash_ns = static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(hash_end - reclaim_t0).count());
+    const auto gather_begin = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const auto gather_chunk = [&](std::size_t first, std::size_t last) {
         const auto copy0 = block_stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         ple_reclaim::Prefetcher::PromptSource source;
@@ -3363,7 +3393,12 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
             gather_chunk(offset, offset + static_cast<std::size_t>(count));
         });
     } else if (!deferred.empty()) gather_chunk(0, rows.size());
+    const auto host_gather_end = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     lap("gather");
+    if (timing) {
+        report_prefill_ple_host_span("inline-hash", rows[0].position, rows.size(), hash_begin, host_hash_end);
+        report_prefill_ple_host_span("inline-gather", rows[0].position, rows.size(), gather_begin, host_gather_end);
+    }
     if (gap_pair >= 0)
         ple_gap::window_site().end(gap_pair, hip_execution_stream(), ple_gap::since_ms(gap_t0), activity.wait_ns - gap_wait0,
             gap_fence_ms);
@@ -3537,11 +3572,11 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
                     if (reclaim->rolling()) {
                         reclaim->gather_range(st.first, st.rows, [&](auto first, auto count) {
                             const auto offset = first - st.first;
-                            gather_staged_rows(destination + offset * stride, stride,
+                            gather_staged_rows(destination + offset * stride, stride, first,
                                 std::span<const std::uint32_t>(st.row_ids).subspan(offset * st.heads, count * st.heads),
                                 st.heads, row_bytes, table, &st.majflt);
                         });
-                    } else gather_staged_rows(destination, stride, st.row_ids, st.heads, row_bytes, table, &st.majflt);
+                    } else gather_staged_rows(destination, stride, st.first, st.row_ids, st.heads, row_bytes, table, &st.majflt);
                     st.ns = static_cast<std::uint64_t>(
                         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
                 } catch (...) { st.error = std::current_exception(); }

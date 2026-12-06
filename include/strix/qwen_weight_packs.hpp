@@ -16,8 +16,10 @@
 
 #include <array>
 #include <cstdint>
+#include <map>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace strix::qwen_packs {
@@ -210,6 +212,86 @@ inline void require_qwen4_h32_pack(const gguf::FileInfo& info, bool turbo) {
 // A TURBO-class pack (arithmetic "turbo:...") carries lossy bits: a run on it is labelled TURBO whatever the profile.
 inline constexpr bool turbo_class(const weight_pack::Decl& decl) { return decl.arithmetic.starts_with("turbo:"); }
 
+// Qwen4 PLE projection storage label (tools/qwen4/convert.py --ple-proj-q8): the two per-layer PLE projections
+// (blk.N.ple_key.weight, blk.N.ple_value.weight) stored Q8_0, a TURBO candidate. It is read apart from the pack census
+// above (the census of a file stays what its tensor types say), and the PLE table (per_layer_token_embd) has its own rule:
+// a Q8_0 table never stands for Q8_0 projections. A file without the key (every existing GGUF) is unchanged.
+inline constexpr std::string_view qwen4_ple_projection_key = "qwen4exp.ple.projection_pack";
+inline constexpr std::string_view qwen4_ple_proj_q8_label = "turbo:qwen4-ple-proj-q8-v1";
+struct PleProjectionLabel {
+    bool labelled = false;   // the metadata key is present
+    std::string label;       // its value (string keys only)
+    std::uint32_t pairs = 0; // key/value projection pairs, all Q8_0, of an admitted label
+    std::string refusal;     // non-empty: the label is unknown or the tensors do not hold it
+    [[nodiscard]] std::string line() const {  // startup receipt line of a labelled file
+        return "ple-projection-pack: " + label + " q8_0 pairs " + std::to_string(pairs) + " (candidate)";
+    }
+};
+inline PleProjectionLabel read_ple_projection_label(const gguf::FileInfo& info) {
+    PleProjectionLabel out;
+    const auto* entry = info.find_metadata(std::string(qwen4_ple_projection_key));
+    if (entry == nullptr) return out;
+    out.labelled = true;
+    if (!entry->string_value) {
+        out.refusal = std::string(qwen4_ple_projection_key) + " is not a string";
+        return out;
+    }
+    out.label = *entry->string_value;
+    if (out.label != qwen4_ple_proj_q8_label) {
+        out.refusal = "unknown Qwen4 PLE projection pack '" + out.label + "'";
+        return out;
+    }
+    // Pairs by block prefix ("blk.N."): both roles present, Q8_0, 2-D, one input width of whole Q8_0 blocks (the key
+    // projection's rows are the expanded width, the value projection's the hidden width).
+    struct Pair { const gguf::TensorInfo* key = nullptr; const gguf::TensorInfo* value = nullptr; };
+    std::map<std::string, Pair> pairs;
+    static constexpr std::string_view key_tail = ".ple_key.weight", value_tail = ".ple_value.weight";
+    for (const auto& tensor : info.tensors) {
+        const std::string_view name = tensor.name;
+        if (name.ends_with(key_tail))
+            pairs[std::string(name.substr(0, name.size() - key_tail.size()))].key = &tensor;
+        else if (name.ends_with(value_tail))
+            pairs[std::string(name.substr(0, name.size() - value_tail.size()))].value = &tensor;
+    }
+    if (pairs.empty()) {
+        out.refusal = out.label + " requires the PLE key/value projections";
+        return out;
+    }
+    for (const auto& [block, pair] : pairs) {
+        if (pair.key == nullptr || pair.value == nullptr) {
+            out.refusal = out.label + " requires both PLE projections of " + block;
+            return out;
+        }
+        for (const auto* tensor : {pair.key, pair.value})
+            if (tensor->ggml_type != t::q8_0 || tensor->dimensions.size() != 2U || tensor->dimensions[0] % 32U != 0U) {
+                out.refusal = out.label + " requires " + tensor->name +
+                              " in Q8_0, 2-D, input width a multiple of 32 (type " +
+                              std::to_string(tensor->ggml_type) + ")";
+                return out;
+            }
+        if (pair.key->dimensions[0] != pair.value->dimensions[0]) {
+            out.refusal = out.label + " requires one input width for both PLE projections of " + block;
+            return out;
+        }
+    }
+    out.pairs = static_cast<std::uint32_t>(pairs.size());
+    return out;
+}
+// The tier rule of the label, the same on every backend (HIP CLI and HTTP through one entry, the CUDA loader): TURBO only,
+// and the file named by explicit path (a profile preset never substitutes a candidate pack). Empty: admitted (or no
+// label). The pack census is not changed by the label: a labelled file keeps the pack its tensor types admit.
+struct PleProjectionRequest {
+    bool turbo_profile = false;
+    bool preset_model = false;  // the model path came from a profile preset ([presets.turbo.hip] model_file)
+};
+inline std::string ple_projection_refusal(const PleProjectionLabel& label, PleProjectionRequest request) {
+    if (!label.labelled) return {};
+    if (!label.refusal.empty()) return label.refusal;
+    if (!request.turbo_profile) return "the Qwen4 Q8_0 PLE projection pack requires --profile turbo";
+    if (request.preset_model) return "select the Qwen4 Q8_0 PLE projection pack by explicit model path";
+    return {};
+}
+
 inline constexpr std::array<weight_pack::Decl, 3> family{{
     {"qwen38-ud-q4kxl-a8-v1", "exact", "A8 dense + A8 MoE kernels (cuda-qwen-a8-*)", product_all},
     {"qwen38-gsq-rco-iq3s-v1", "fast:gsq-iq-q8transcode-v1",
@@ -243,16 +325,33 @@ inline weight_pack::Admission admit_file(const gguf::FileInfo& info,std::string_
     std::vector<weight_pack::Tensor> v;
     v.reserve(info.tensors.size());
     for (const auto& t : info.tensors) v.push_back({t.name, t.ggml_type, t.dimensions});
-    return admit(v,requested_arithmetic);
+    auto admission = admit(v,requested_arithmetic);
+    // A file labelled with a PLE projection pack holds it, or no pack admits it (an unknown label is never run as
+    // unlabelled bits). The tier rule of the label belongs to the route (ple_projection_refusal).
+    if (const auto label = read_ple_projection_label(info); !label.refusal.empty()) {
+        admission.pack = nullptr;
+        admission.reason = label.refusal;
+    }
+    return admission;
 }
-// Header-only read of every split part of `path` (no tensor data): the admission of a model path.
-inline weight_pack::Admission admit_model(const std::string& path,std::string_view requested_arithmetic={}) {
+// Header-only read of every split part of `path` (no tensor data): the tensors of every part and the metadata of the
+// first (the split writer keeps the key/value section there).
+inline gguf::FileInfo read_model_parts(const std::string& path) {
     gguf::FileInfo all;
     for (const auto& p : weight_pack::gguf_parts(path)) {
         auto part = gguf::read_file(p);
+        if (all.metadata.empty()) all.metadata = std::move(part.metadata);
         for (auto& t : part.tensors) all.tensors.push_back(std::move(t));
     }
-    return admit_file(all,requested_arithmetic);
+    return all;
+}
+// The admission of a model path.
+inline weight_pack::Admission admit_model(const std::string& path,std::string_view requested_arithmetic={}) {
+    return admit_file(read_model_parts(path),requested_arithmetic);
+}
+// The PLE projection label of a model path.
+inline PleProjectionLabel read_model_ple_projection_label(const std::string& path) {
+    return read_ple_projection_label(read_model_parts(path));
 }
 using weight_pack::hex64;
 

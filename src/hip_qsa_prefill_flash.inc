@@ -538,8 +538,8 @@ __global__ __launch_bounds__(256) void trace_kernel(TraceViews<Rows> views, std:
 // the ascending sum over the 256-feature steps k of the contracted a * w (the same expression as rows_kernel), and the
 // same tree (in-lane strides 128 / 64 / 32, lane_down 16 .. 1) into lane 0. grid (ceil(outputs / W), Rows / RB),
 // block W * 32; width % 512 == 0 and 16-byte aligned rows (checked by the caller).
-template <unsigned Rows, unsigned RB, unsigned W>
-__global__ __launch_bounds__(W * 32U) void index_rows_kernel(QsaRowsInputViews<Rows> views, std::uint32_t width) {
+template <bool Compact, unsigned Rows, unsigned RB, unsigned W>
+__device__ __forceinline__ void index_rows_form(const QsaRowsInputViews<Rows>& views, std::uint32_t width) {
     static_assert(Rows % RB == 0U && RB % 4U == 0U);
     constexpr unsigned Slice = 512U;
     __shared__ __align__(16) float act[Slice * RB];
@@ -597,7 +597,17 @@ __global__ __launch_bounds__(W * 32U) void index_rows_kernel(QsaRowsInputViews<R
         x = x + qsa_index::lane_down<4U>(x);
         x = x + qsa_index::lane_down<2U>(x);
         x = x + qsa_index::lane_down<1U>(x);
-        if (lane == 0U && g < outputs) views.image(m, r0 + r)[mrow] = round_bf16(x);
+        if (lane == 0U && g < outputs) views.template image<Compact>(m, r0 + r)[mrow] = round_bf16(x);
     }
+}
+
+template <unsigned Rows, unsigned RB, unsigned W>
+__global__ __launch_bounds__(W * 32U) void index_rows_kernel(QsaRowsInputViews<Rows> views, std::uint32_t width) {
+    index_rows_form<false, Rows, RB, W>(views, width);
+}
+
+template <unsigned Rows, unsigned RB, unsigned W>
+__global__ __launch_bounds__(W * 32U) void index_rows_kernel_compact(QsaRowsInputViews<Rows> views, std::uint32_t width) {
+    index_rows_form<true, Rows, RB, W>(views, width);
 }
 } // namespace qsa_flash

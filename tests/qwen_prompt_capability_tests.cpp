@@ -13,10 +13,14 @@
 #include "../apps/qwen_prompt_organization.hpp"
 #include "strix/decode_numerical_profile.hpp"
 #include "strix/known_window_geometry.hpp"
+#include "strix/numeric/bf16_bits.hpp"
+#include "strix/numeric/f16_bits.hpp"
 #include "strix/shared_serving_geometry.hpp"
 #include "hip_hc_geometries.hpp"
+#include "core/hc_prefill_down.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <string>
@@ -29,6 +33,113 @@ namespace {
 int failures = 0;
 void expect(bool good, const std::string& message) {
     if (!good) { ++failures; std::cerr << "FAIL: " << message << "\n"; }
+}
+
+void check_hc_down_i8() {
+    using namespace strix::core::hc;
+    for (const unsigned rows : {0U, 120U, 128U, 136U, 2040U, 2048U, 2056U, 8192U, 16384U}) {
+        const auto plan = select_down_prefill(rows, true, true, true, true);
+        if (rows < down_i8_min_rows) {
+            expect(!plan, "short HC rows run the incumbent down");
+            continue;
+        }
+        expect(plan.tile_rows == (rows < down_i8_wide_rows ? 16U : 32U) &&
+            (plan.blocks - 1U) * plan.tile_rows + plan.last_rows == rows &&
+            plan.last_rows > 0U && plan.last_rows <= plan.tile_rows, "HC INT8 tile and tail coverage");
+    }
+    expect(!select_down_prefill(2049U, true, true, true, true) &&
+        !select_down_prefill(16400U, true, true, true, true) &&
+        !select_down_prefill(2048U, false, true, true, true) &&
+        !select_down_prefill(2048U, true, false, true, true) &&
+        !select_down_prefill(2048U, true, true, false, true) &&
+        !select_down_prefill(2048U, true, true, true, false), "HC INT8 falls back on missing operands or mismatched shapes");
+    const auto layout = []<class G>() {
+        using L = DownI8Layout<G>;
+        expect(L::block(0U, 0U) == 0U && L::block(1U, 0U) == G::rank &&
+            L::block(G::stages - 1U, G::rank - 1U) + 1U == L::blocks &&
+            L::bank_bytes == std::uint64_t{G::rank} * G::stages * 36U &&
+            L::activation_bytes(136U) == 136ULL * (G::width + G::stages * sizeof(float)),
+            "HC INT8 activation and resident bank layouts follow the descriptor");
+    };
+    layout.template operator()<strix::hc_geometries::Qwen4>();
+    layout.template operator()<strix::hc_geometries::FlashNext>();
+
+    expect(down_i8_scale(0.0F) == 1.0F && down_i8_scale(0x1p-130F) == 1.0F &&
+        down_i8_scale(15.875F) == 0.125F, "HC INT8 zero, tiny and normal activation scales");
+    const float da = down_i8_scale(15.875F);
+    expect(down_i8_code(std::nearbyint(0.0625F / da)) == 0 &&
+        down_i8_code(std::nearbyint(-0.1875F / da)) == -2 &&
+        down_i8_code(130.0F) == 127 && down_i8_code(-130.0F) == -127, "HC INT8 RNE and symmetric clamp");
+    for (const float dw : {0.5F, -0.25F, 0x1p-24F, 0.0F}) {
+        int dot = 0;
+        float dequantized = 0.0F;
+        for (int k = 0; k < 32; ++k) {
+            const float activation = static_cast<float>(8 * k - 127) * da;
+            const int a = down_i8_code(std::nearbyint(activation / da));
+            const int w = k == 0 ? -128 : 127 - k;
+            dot += a * w;
+            dequantized += activation * (static_cast<float>(w) * dw);
+        }
+        const float result = std::fma(da * dw, static_cast<float>(dot), 0.0F);
+        expect(result == dequantized && (dw == 0.0F || result != da * static_cast<float>(dot)),
+            "HC INT8 applies both K32 scales, including signed Q8 code -128 and negative or subnormal Q8 scales");
+    }
+}
+
+// Host oracle uses ascending scalar FMA chains as a precision comparison. WMMA's
+// internal FP32 addition order is verified separately on the device.
+void check_q8_operand_error() {
+    using namespace strix::numeric;
+    const auto f16 = [](float x) { return f16_bits::f16_bits_to_f32(f16_bits::f32_to_f16_bits(x)); };
+    struct Error {
+        double sum = 0, max = 0;
+        void add(float base, float test) {
+            const double error = std::fabs(static_cast<double>(base) - test);
+            sum += error;
+            max = std::max(max, error);
+        }
+    };
+    for (int c = -128; c <= 127; ++c)
+        expect(bf16_bits::round_bf16(static_cast<float>(c)) == static_cast<float>(c), "all Q8 codes fit in BF16");
+    constexpr unsigned samples = 4096U;
+    for (const bool bf16_input : {true, false}) {
+        Error f16_error, bf16_error, residual_error;
+        std::uint32_t rng = 0xc3b32a90U;
+        const auto next = [&] { rng = 1664525U * rng + 1013904223U; return rng >> 8U; };
+        for (unsigned sample = 0; sample < samples; ++sample) {
+            float exact = 0.0F, rounded = 0.0F, code = 0.0F, two_plane = 0.0F;
+            for (unsigned block = 0; block < 16U; ++block) {
+                const unsigned fraction = next() & 1023U, exponent = 3U + next() % 9U, sign = next() & 1U;
+                const auto bits = static_cast<std::uint16_t>(fraction | (exponent << 10U) | (sign << 15U));
+                const float scale = f16_bits::f16_bits_to_f32(bits);
+                float hi_dot = 0.0F, res_dot = 0.0F;
+                for (unsigned k = 0; k < 32U; ++k) {
+                    const float q = static_cast<float>(static_cast<int>(next() % 256U) - 128);
+                    const float raw = static_cast<float>(next()) * 0x1p-22F - 2.0F;
+                    const float x = bf16_input ? bf16_bits::round_bf16(raw) : raw;
+                    const float high = bf16_bits::round_bf16(x);
+                    exact = std::fma(x, scale * q, exact);
+                    rounded = std::fma(f16(x), f16(scale * q), rounded);
+                    hi_dot = std::fma(high, q, hi_dot);
+                    res_dot = std::fma(bf16_bits::round_bf16(x - high), q, res_dot);
+                }
+                code = std::fma(scale, hi_dot, code);
+                two_plane = std::fma(scale, hi_dot + res_dot, two_plane);
+            }
+            f16_error.add(exact, rounded);
+            bf16_error.add(exact, code);
+            residual_error.add(exact, two_plane);
+        }
+        const auto report = [&](const char* name, Error e) {
+            std::cout << (bf16_input ? "BF16" : "FP32") << " x, " << name << " max_abs=" << e.max
+                << " mean_abs=" << e.sum / samples << '\n';
+        };
+        report("F16Product", f16_error);
+        report("Bf16CodeScaleK32", bf16_error);
+        report("Bf16CodeScaleK32 residual", residual_error);
+        expect(f16_error.sum > 0 && residual_error.sum < f16_error.sum, "two-plane BF16 retains Q8 accuracy");
+        if (bf16_input) expect(bf16_error.sum < f16_error.sum, "exact BF16 inputs and codes retain Q8 accuracy");
+    }
 }
 
 std::uint64_t q8(std::uint64_t width, std::uint64_t rows) { return width / 32U * 34U * rows; }
@@ -169,16 +280,16 @@ int main() try {
             "STRIX_QWEN_PROMPT_MOE_WMMA: FAST/TURBO with the grouped MoE only, never EXACT/quality");
         expect((strix::kFastPrefillMoeKQuant & strix::kFastPrefillKnown) == 0U,
             "the prompt MoE WMMA component has no --prefill-fast-components spelling");
-        // STRIX_QWEN_CAPABILITY_PROMPT_F16: TURBO default, FAST explicit opt-in, never EXACT/quality; 0 wins everywhere.
+        // STRIX_QWEN_CAPABILITY_PROMPT_F16: FAST/TURBO explicit opt-in, never EXACT/quality.
         expect(!qwen_lever::parse_prompt_f16_switch(nullptr).has_value() && !qwen_lever::parse_prompt_f16_switch("").has_value() &&
             qwen_lever::parse_prompt_f16_switch("1") == true && qwen_lever::parse_prompt_f16_switch("0") == false,
-            "STRIX_QWEN_CAPABILITY_PROMPT_F16: explicit on/off and absent tier default");
+            "STRIX_QWEN_CAPABILITY_PROMPT_F16: explicit on/off and absent incumbent");
         refused = false;
         try { (void)qwen_lever::parse_prompt_f16_switch("on"); } catch (const std::invalid_argument&) { refused = true; }
         expect(refused, "STRIX_QWEN_CAPABILITY_PROMPT_F16 refuses other values");
-        expect(qwen_lever::prompt_f16(std::nullopt, Tier::turbo) && !qwen_lever::prompt_f16(std::nullopt, Tier::fast) &&
+        expect(!qwen_lever::prompt_f16(std::nullopt, Tier::turbo) && !qwen_lever::prompt_f16(std::nullopt, Tier::fast) &&
             !qwen_lever::prompt_f16(std::nullopt, Tier::exact) && !qwen_lever::prompt_f16(std::nullopt, Tier::quality) &&
-            qwen_lever::prompt_f16(true, Tier::fast) && !qwen_lever::prompt_f16(true, Tier::exact) &&
+            qwen_lever::prompt_f16(true, Tier::fast) && qwen_lever::prompt_f16(true, Tier::turbo) && !qwen_lever::prompt_f16(true, Tier::exact) &&
             !qwen_lever::prompt_f16(true, Tier::quality) && !qwen_lever::prompt_f16(false, Tier::turbo),
             "prompt FP16 tier rule");
         expect((strix::kFastPrefillCapF16 & (strix::kFastPrefillKnown | strix::kFastPrefillMoeKQuant)) == 0U,
@@ -386,7 +497,8 @@ int main() try {
         const auto file = prompt_manifest(q4);
         const PrefillCapabilities caps{true, true, true};
         for (const std::string_view tier : {"exact", "fast", "turbo"}) {
-            for (const bool wmma : {false, true}) {
+            for (const bool wmma : {false, true})
+            for (const bool moe_code : {false, true}) {
                 Options prompt;
                 prompt.tokens.resize(1024, 1U);
                 prompt.generate_tokens = 1;
@@ -395,6 +507,7 @@ int main() try {
                 prompt.prompt_capability = true;
                 prompt.prompt_grouped_moe_request = true;
                 prompt.prompt_moe_wmma_request = wmma;
+                prompt.prompt_moe_bf16_code_request = moe_code;
                 prompt.product_profile_requested = qwen::profile::parse(tier);
                 prompt.product_profile = resolve_request_product_profile(prompt, prompt.tokens.size());
                 Options score = prompt;
@@ -423,6 +536,18 @@ int main() try {
                     numerical_profile_pair_identity(numerical_profile_pair(scored.options)) ==
                         numerical_profile_pair_identity(numerical_profile_pair(cli.options)),
                     "CLI/server/scorer agree on grouped routing and numerical identity for " + std::string(tier));
+                const auto pair = numerical_profile_pair(cli.options);
+                auto f16_moe = pair;
+                f16_moe.fast_components &= ~kFastPrefillMoeBf16Code;
+                const bool on = wmma && tier != "exact" && moe_code;
+                expect(numerical_profile_pair_admitted(pair) &&
+                    ((pair.fast_components & kFastPrefillMoeBf16Code) != 0U) == on &&
+                    (numerical_profile_pair_identity(pair) != numerical_profile_pair_identity(f16_moe)) == on,
+                    "MoE code requires the grouped envelope and has its own identity");
+                auto master = prompt;
+                master.prefill_exact_fp16 = true;
+                const auto off = resolve_effective_config({master, {}, false}, q4, info, file, "other-content", caps, memory);
+                expect(numerical_profile_pair(off.options) == f16_moe, "master off restores the incumbent MoE operand");
                 score.prompt_grouped_moe_request.reset();
                 const auto incumbent = resolve_effective_config({score, {}, false}, q4, info, file, "other-content", caps, memory);
                 expect(incumbent.admitted &&
@@ -441,8 +566,7 @@ int main() try {
         }
     }
 
-    // 6. The tier switch end to end (CLI, server, scorer): TURBO engages the FP16 families by default, FAST only on the
-    // explicit switch, EXACT never; the route arithmetic receipt follows.
+    // 6. CLI, server and scorer admit FP16 and the HC fold only on their explicit switches in FAST/TURBO.
     {
         constexpr std::uint64_t gib = 1ULL << 30U;
         PrefillMemory memory;
@@ -458,7 +582,9 @@ int main() try {
         const PrefillCapabilities caps{true, true, true};
         constexpr std::uint32_t dense = strix::kFastPrefillCapGdn | strix::kFastPrefillCapQsa | strix::kFastPrefillCapShared;
         for (const std::string_view tier : {"exact", "fast", "turbo"}) {
-            for (const std::optional<bool> request : {std::optional<bool>{}, std::optional<bool>{true}, std::optional<bool>{false}}) {
+            for (const std::optional<bool> request : {std::optional<bool>{}, std::optional<bool>{true}, std::optional<bool>{false}})
+            for (const bool bf16 : {false, true})
+            for (const bool hc_down_i8 : {false, true}) for (const bool fold : {false, true}) {
                 Options prompt;
                 prompt.tokens.resize(1024, 1U);
                 prompt.generate_tokens = 1;
@@ -466,6 +592,9 @@ int main() try {
                 prompt.context_explicit = true;
                 prompt.prompt_capability = true;
                 prompt.capability_prompt_f16_request = request;
+                prompt.capability_prompt_q8_bf16_request = bf16;
+                prompt.capability_prompt_hc_down_i8_request = hc_down_i8;
+                prompt.capability_prompt_hc_inject_norm_request = fold;
                 prompt.product_profile_requested = qwen::profile::parse(tier);
                 prompt.product_profile = resolve_request_product_profile(prompt, prompt.tokens.size());
                 Options server = prompt;
@@ -476,13 +605,70 @@ int main() try {
                 const auto cli = resolve_effective_config({prompt, {}, false}, q4, info, file, "other-content", caps, memory);
                 const auto served = resolve_effective_config({server, {}, false}, q4, info, file, "other-content", caps, memory);
                 const auto scored = resolve_effective_config({score, {}, false}, q4, info, file, "other-content", caps, memory);
-                const bool on = tier != "exact" && request.value_or(tier == "turbo");
+                const bool bf16_on = tier != "exact" && bf16 && request.value_or(true);
+                const bool on = tier != "exact" && (request.value_or(false) || bf16_on);
+                const bool fold_on = on && fold;
                 const auto what = std::string(tier) + " request " + (request ? (*request ? "1" : "0") : "unset");
                 expect(cli.admitted && cli.options.automatic_prefill, "capability prompt admitted: " + what + " " + cli.reason);
                 expect((cli.options.capability_prompt_f16 & dense) == (on ? dense : 0U) &&
                     served.options.capability_prompt_f16 == cli.options.capability_prompt_f16 &&
                     scored.options.capability_prompt_f16 == cli.options.capability_prompt_f16,
                     "FP16 families follow the tier rule on every entry point: " + what);
+                const auto pair = numerical_profile_pair(cli.options);
+                auto f16_pair = pair;
+                f16_pair.fast_components &= ~kFastPrefillCapQ8Bf16;
+                auto no_fold = pair;
+                no_fold.fast_components &= ~kFastPrefillCapHcInjectNorm;
+                auto no_hc = pair;
+                no_hc.fast_components &= ~kFastPrefillCapHc;
+                expect(((pair.fast_components & kFastPrefillCapHcInjectNorm) != 0U) == fold_on &&
+                    (numerical_profile_pair_identity(pair) != numerical_profile_pair_identity(no_fold)) == fold_on &&
+                    (!fold_on || !numerical_profile_pair_admitted(no_hc)),
+                    "HC fold requires admitted HC and has its own identity: " + what);
+                if (fold) {
+                    const auto& receipt = cli.options.capability_prompt_f16_receipt;
+                    expect(receipt.find(fold_on ? "hc_inject_norm=launcher-gated" : "hc_inject_norm=declined") != std::string::npos,
+                        "HC fold receipt reports admission or decline: " + what);
+                }
+                if (fold_on) {
+                    auto master = prompt;
+                    master.prefill_exact_fp16 = true;
+                    const auto off = resolve_effective_config({master, {}, false}, q4, info, file, "other-content", caps, memory);
+                    expect(off.options.capability_prompt_f16 == 0U &&
+                        off.options.capability_prompt_f16_receipt.find("hc_inject_norm=declined:master-off") != std::string::npos,
+                        "master off declines the capability WMMA settings and HC schedule: " + what);
+                }
+                expect(numerical_profile_pair_admitted(pair) &&
+                    ((pair.fast_components & kFastPrefillCapQ8Bf16) != 0U) == bf16_on &&
+                    (numerical_profile_pair_identity(pair) != numerical_profile_pair_identity(f16_pair)) == bf16_on,
+                    "Q8 operand admission and cache identity: " + what);
+                const bool hc_on = hc_down_i8 && on;
+                auto hc_incumbent = pair;
+                hc_incumbent.fast_components &= ~kFastPrefillCapHcDownI8;
+                expect(((pair.fast_components & kFastPrefillCapHcDownI8) != 0U) == hc_on &&
+                    numerical_profile_pair_identity(pair) == numerical_profile_pair_identity(numerical_profile_pair(served.options)) &&
+                    numerical_profile_pair_identity(pair) == numerical_profile_pair_identity(numerical_profile_pair(scored.options)) &&
+                    (numerical_profile_pair_identity(pair) != numerical_profile_pair_identity(hc_incumbent)) == hc_on,
+                    "HC INT8 tier, incumbent identity and CLI/server/teacher parity: " + what);
+                if (hc_down_i8) {
+                    auto master = prompt;
+                    master.prefill_exact_fp16 = true;
+                    const auto off = resolve_effective_config({master, {}, false}, q4, info, file, "other-content", caps, memory);
+                    expect((off.options.capability_prompt_f16 & kFastPrefillCapHcDownI8) == 0U,
+                        "master off restores incumbent HC down: " + what);
+                    auto orphan = pair;
+                    orphan.fast_components = kFastPrefillCapHcDownI8;
+                    expect(!numerical_profile_pair_admitted(orphan), "HC INT8 requires HC WMMA family");
+                }
+                if (bf16_on) {
+                    expect(cli.options.capability_prompt_f16_receipt.find("q8_operand=bf16-code-k32-v1") != std::string::npos,
+                        "candidate identity in the route receipt: " + what);
+                    auto master = prompt;
+                    master.prefill_exact_fp16 = true;
+                    const auto off = resolve_effective_config({master, {}, false}, q4, info, file, "other-content", caps, memory);
+                    expect((off.options.capability_prompt_f16 & kFastPrefillCapQ8Bf16) == 0U,
+                        "master off restores the incumbent operand: " + what);
+                }
                 expect(cli.arithmetic_fallback == (on ? "" : "capability-exact-prompt") &&
                     cli.options.numerical_profile == DecodeNumericalProfile::exact_v5 && !cli.options.prefill_numerical_profile,
                     "route arithmetic receipt and unsplit decode profile: " + what + " fallback '" + cli.arithmetic_fallback + "'");
@@ -499,6 +685,8 @@ int main() try {
         }
     }
 
+    check_hc_down_i8();
+    check_q8_operand_error();
     if (failures) { std::cerr << failures << " failure(s)\n"; return 1; }
     std::cout << "qwen prompt capability tests passed\n";
     return 0;

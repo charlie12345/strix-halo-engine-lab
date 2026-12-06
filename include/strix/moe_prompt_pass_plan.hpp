@@ -3,15 +3,17 @@
 // Pass plan of the routed-expert prompt rows on the grouped FP16 WMMA K-quant envelope (host-pure, no device code).
 //
 // The envelope runs a prompt step's rows in passes. Each pass builds one CSR over its rows x top_k assignments and
-// launches the gate/up and down tiles over at most experts + ceil(assignments / tile_rows) tile batches: every touched
-// expert pads its last tile. With 256 experts, top_k 8 and 64-row tiles, a 2048-row pass gives about 64 routes per
-// expert, so the padding bound equals the useful rows, and every pass streams the whole expert weight set again.
-// A 4096-row pass halves the weight passes and lowers the tile bound per row from 0.25 to 0.1875 (512 batches per
-// 2048 rows -> 768 per 4096 rows).
+// launches the gate/up and down tiles over at most experts + ceil(assignments / tile_rows) tile batches; each tile
+// decodes its expert's weight columns once. The tile is 128 rows when assignments >= 96 x experts, else 64 rows
+// (wide_tile). With 256 experts and top_k 8, a 2048-row pass stays below that threshold: 64-row tiles, 512 batches per
+// 2048 rows, and every pass streams the whole expert weight set again. A 4096-row pass takes the 128-row tile: 512
+// batches per 4096 rows, so the tile batches (weight decodes) per row and the weight passes halve; the padded-row
+// bound per row stays the same (16 per row on both).
 //
 // The per-row arithmetic does not depend on the pass: each row's routed sum is its own slots in ascending order (FP32,
-// one BF16 rounding), and a WMMA tile's K order does not depend on the row's position in the tile. The pass size is a
-// schedule, not a numerics lever.
+// one BF16 rounding), and a WMMA tile's K order does not depend on the row's position in the tile. The pass size is
+// meant as a schedule, not a numerics lever; that the 64-row and 128-row tiles give the same bits at this geometry is
+// a device check (2048 vs 4096 logits), not assumed.
 //
 // STRIX_MOE_PROMPT_PASS_ROWS = 2048 | 4096 | 8192 (unset/empty: 4096). 2048 is the previous fixed schedule.
 
@@ -46,20 +48,29 @@ inline constexpr unsigned kJoinSlack = 15U;     // a remainder under 16 rows joi
     return n;
 }
 
+// The envelope's tile choice: the 128-row tile once a pass averages >= 96 assignments per expert, else 64 rows.
+[[nodiscard]] constexpr bool wide_tile(unsigned rows, unsigned top_k, unsigned experts) noexcept {
+    return std::uint64_t{rows} * top_k >= 96ULL * experts;
+}
+[[nodiscard]] constexpr unsigned tile_rows(unsigned rows, unsigned top_k, unsigned experts) noexcept {
+    return wide_tile(rows, top_k, experts) ? 128U : 64U;
+}
+
 // Tile batches the gate/up and down launches cover for one pass (the grid bound, before empty tiles exit).
-[[nodiscard]] constexpr std::uint64_t tile_bound(unsigned rows, unsigned top_k, unsigned experts, unsigned tile_rows) noexcept {
+[[nodiscard]] constexpr std::uint64_t tile_bound(unsigned rows, unsigned top_k, unsigned experts) noexcept {
+    const unsigned tile = tile_rows(rows, top_k, experts);
     const std::uint64_t assignments = std::uint64_t{rows} * top_k;
-    const std::uint64_t bound = experts + (assignments + tile_rows - 1U) / tile_rows;
+    const std::uint64_t bound = experts + (assignments + tile - 1U) / tile;
     return assignments < bound ? assignments : bound;
 }
 
 // Sum of tile_bound over the passes of a prompt.
-[[nodiscard]] constexpr std::uint64_t prompt_tile_bound(unsigned rows, unsigned pass_rows, unsigned top_k, unsigned experts,
-    unsigned tile_rows) noexcept {
+[[nodiscard]] constexpr std::uint64_t prompt_tile_bound(unsigned rows, unsigned pass_rows, unsigned top_k,
+    unsigned experts) noexcept {
     std::uint64_t total = 0U;
     for (unsigned r0 = 0U; r0 < rows;) {
         const unsigned n = next_pass(rows - r0, pass_rows);
-        total += tile_bound(n, top_k, experts, tile_rows);
+        total += tile_bound(n, top_k, experts);
         r0 += n;
     }
     return total;

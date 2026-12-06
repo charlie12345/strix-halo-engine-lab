@@ -53,16 +53,21 @@ int main() {
     }
     expect(same, "STRIX_MOE_PROMPT_PASS_ROWS=2048 reproduces the previous schedule");
 
-    // Qwen4 MoE geometry (256 experts, top-8, 64-row tiles): the traced 8K TURBO prompt launched grid Y = 512 per pass.
-    expect(pp::tile_bound(2048U, 8U, 256U, 64U) == 512U, "2048-row pass: 512 tile batches");
-    expect(pp::tile_bound(4096U, 8U, 256U, 64U) == 768U, "4096-row pass: 768 tile batches");
-    expect(pp::prompt_tile_bound(8192U, 2048U, 8U, 256U, 64U) == 2048U, "8K prompt at 2048: 2048 batches");
-    expect(pp::prompt_tile_bound(8192U, 4096U, 8U, 256U, 64U) == 1536U, "8K prompt at 4096: 1536 batches");
-    expect(pp::prompt_tile_bound(32768U, 4096U, 8U, 256U, 64U) * 4U == pp::prompt_tile_bound(32768U, 2048U, 8U, 256U, 64U) * 3U,
-        "32K prompt: 4096-row passes cover 3/4 of the 2048-row tile batches");
+    // Qwen4 MoE geometry (256 experts, top-8): the traced 8K TURBO prompt launched grid Y = 512 per 2048-row pass.
+    expect(!pp::wide_tile(2064U, 8U, 256U) && pp::wide_tile(3072U, 8U, 256U) && !pp::wide_tile(3064U, 8U, 256U),
+        "128-row tile from 96 assignments per expert (3072 rows at 256 experts, top-8)");
+    expect(pp::wide_tile(2048U, 8U, 128U), "128 experts: a 2048-row pass already takes the 128-row tile");
+    expect(pp::tile_bound(2048U, 8U, 256U) == 512U, "2048-row pass: 512 batches of 64 rows");
+    expect(pp::tile_bound(4096U, 8U, 256U) == 512U, "4096-row pass: 512 batches of 128 rows");
+    expect(pp::prompt_tile_bound(8192U, 2048U, 8U, 256U) == 2048U, "8K prompt at 2048: 2048 batches");
+    expect(pp::prompt_tile_bound(8192U, 4096U, 8U, 256U) == 1024U, "8K prompt at 4096: 1024 batches");
+    expect(pp::prompt_tile_bound(32768U, 4096U, 8U, 256U) * 2U == pp::prompt_tile_bound(32768U, 2048U, 8U, 256U),
+        "32K prompt: 4096-row passes halve the tile batches (weight decodes)");
+    expect(pp::tile_bound(4096U, 8U, 256U) * 128U == pp::tile_bound(2048U, 8U, 256U) * 64U * 2U,
+        "padded-row bound per row unchanged (16 per row)");
     expect(pp::pass_count(8192U, 4096U) == 2U && pp::pass_count(8200U, 4096U) == 2U && pp::pass_count(8216U, 4096U) == 3U,
         "joined tails under 16 rows");
-    expect(pp::tile_bound(16U, 8U, 256U, 64U) == 128U, "tiny pass: bound by assignments");
+    expect(pp::tile_bound(16U, 8U, 256U) == 128U, "tiny pass: bound by assignments");
 
     if (failures != 0) return EXIT_FAILURE;
     std::puts("moe prompt pass plan: PASS");

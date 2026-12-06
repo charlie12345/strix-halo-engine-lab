@@ -2022,7 +2022,7 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
     // Both stages consume one CSR layout. The legacy 64-capacity body also
     // accepts the smaller panel batches when its partner changes schedule.
     if(gate_panel==Width::legacy&&down_panel==Width::legacy&&
-       static_cast<unsigned long long>(count)*shape.top_k>=96ULL*shape.experts)run.template operator()<82U>();
+       moe_prompt_pass::wide_tile(count,shape.top_k,shape.experts))run.template operator()<82U>();
     else run.template operator()<80U>();
 }
 void enqueue_prefill(const Request& request,const PrefillRows& rows,unsigned count,unsigned clear_words,
@@ -2894,6 +2894,7 @@ struct KQuantPromptScratch {
     unsigned char* base=nullptr;
     std::size_t bytes=0;
     unsigned rows=0,hidden=0,intermediate=0,experts=0,top_k=0;
+    unsigned pass_rows=0;  // the pass the scratch was reserved for (kquant_prompt_pass_rows() at reserve)
 };
 KQuantPromptScratch& kquant_prompt_scratch(){static KQuantPromptScratch s;return s;}
 struct KQuantPromptLayout {
@@ -2953,7 +2954,7 @@ bool kquant_prompt_supported(const KQuantPromptRows& p) noexcept {
 bool kquant_prompt_ready(const KQuantPromptRows& p) noexcept {
     const auto& s=kquant_prompt_scratch();
     return kquant_prompt_supported(p)&&s.base&&s.hidden==p.hidden&&s.intermediate==p.intermediate&&s.experts==p.experts&&
-        s.top_k==p.top_k&&moe_prompt_pass::reserved_rows(p.rows,kquant_prompt_pass_rows())<=s.rows;
+        s.top_k==p.top_k&&s.pass_rows!=0U&&moe_prompt_pass::reserved_rows(p.rows,s.pass_rows)<=s.rows;
 }
 unsigned kquant_prompt_pass_rows() {
     static const unsigned rows=moe_prompt_pass::rows_for_choice(static_cast<unsigned>(
@@ -2964,7 +2965,8 @@ void reserve_kquant_prompt(unsigned rows,unsigned hidden,unsigned intermediate,u
     if(!kquant_f16_geometry_supported({hidden,intermediate,experts,top_k})||rows<16U)
         throw std::invalid_argument("K-quant prompt rows: geometry outside the envelope contract");
     // One pass: at most kquant_prompt_pass_rows() rows plus 16 rows of slack for a joined tail.
-    const unsigned chunk=moe_prompt_pass::reserved_rows(rows,kquant_prompt_pass_rows());
+    const unsigned pass=kquant_prompt_pass_rows();
+    const unsigned chunk=moe_prompt_pass::reserved_rows(rows,pass);
     const auto layout=kquant_prompt_layout(chunk,hidden,intermediate,experts,top_k);
     auto& s=kquant_prompt_scratch();
     if(layout.bytes>s.bytes) {
@@ -2973,7 +2975,7 @@ void reserve_kquant_prompt(unsigned rows,unsigned hidden,unsigned intermediate,u
         hip_check(hipMalloc(reinterpret_cast<void**>(&s.base),layout.bytes),"K-quant prompt scratch");
         s.bytes=layout.bytes;
     }
-    s.rows=std::max(s.rows,chunk);s.hidden=hidden;s.intermediate=intermediate;s.experts=experts;s.top_k=top_k;
+    s.rows=std::max(s.rows,chunk);s.pass_rows=pass;s.hidden=hidden;s.intermediate=intermediate;s.experts=experts;s.top_k=top_k;
     // Pool rows: at least the chunk's rows (prologue image, pool_owner().rows(count)) and its chunk x top_k assignments at
     // the 10-per-row CSR capacity; the DA16 image is sized for I.
     reserve_prefill_pools(std::max(chunk,((chunk*top_k+9U)/10U+7U)/8U*8U),intermediate);
@@ -2992,7 +2994,7 @@ void enqueue_kquant_prompt(const KQuantPromptRows& p,hipStream_t stream) {
     rq.up_type=p.up_type;
     for(unsigned r0=0;r0<p.rows;) {
         // Passes of kquant_prompt_pass_rows() rows; a remainder under 16 rows joins this pass (16 rows of slack).
-        const unsigned n=moe_prompt_pass::next_pass(p.rows-r0,kquant_prompt_pass_rows());
+        const unsigned n=moe_prompt_pass::next_pass(p.rows-r0,s.pass_rows);
         if(n>s.rows)throw std::invalid_argument("K-quant prompt rows: chunk exceeds the reserved rows");
         const auto l=kquant_prompt_layout(n,p.hidden,p.intermediate,p.experts,p.top_k);
         if(l.bytes>s.bytes)throw std::invalid_argument("K-quant prompt rows: chunk exceeds the reserved scratch");

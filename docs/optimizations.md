@@ -1083,8 +1083,8 @@ Uses admitted exact stage implementations and batches independent stages with bi
 Produces the FP16 down operand image once; reduces CSR/prologue work and moves the clear into the ordered merge.
 
 - **Preconditions:** Production Q4_K/Q5_K gate/up, supported down type and fast FP16 prefill tunes 80/82; DA16 uses the admitted gate/up output image.
-- **Automatic selection:** Injected defaults are filtered per GSQ owner for all controlled readers, including DA16/ROUTE; explicit environment values are preserved. Explicitly forcing those combinations is rejected until separately qualified.
-- **Fallback notice:** Defaulted GSQ decline has no separate warning. Explicit GSQ overrides throw STRIX_QPF2K_MOE_ROUTE / STRIX_QPF2K_MOE_DA16 are not qualified with the GSQ prefill profile.
+- **Automatic selection:** Injected defaults are filtered per GSQ owner for all controlled readers, including DA16/ROUTE; explicit environment values are preserved. Explicit ROUTE is rejected until separately qualified; explicit `STRIX_QPF2K_MOE_DA16=1` runs the GSQ form on the GSQ FP16 prefill (the last gate/up tile writes the same FP16 halves the down would convert, the down stages them as a copy: same bytes; diagnostic tunes 256/512/1024 keep the base down).
+- **Fallback notice:** Defaulted GSQ decline has no separate warning. Explicit GSQ ROUTE throws STRIX_QPF2K_MOE_ROUTE is not qualified with the GSQ prefill profile. GSQ DA16 without a reserved image prints `qpf2k MoE GSQ FP16 prefill: DA16 image not reserved for this shape: base down` once.
 - **Exactness evidence:** The qualification campaign compared 1K code and 8K prose receipts, terminal FP32 logits FNV and generated tokens against the unchanged reference. Repeat with the same prefill/decode identity; changing arithmetic profiles is a separate quality comparison. Routed-MoE known-row fixtures check operator equality; do not use diagnostic skip-work tune bits for exactness.
 - **Off switch:** STRIX_QPF2K_MOE_DA16=0 or STRIX_QPF2K_MOE_ROUTE=0, separately
 - **Measured gain:** -

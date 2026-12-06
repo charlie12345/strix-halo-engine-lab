@@ -136,7 +136,7 @@ std::array<unsigned long long,5> gsq_iq_decode_selftest(std::uint32_t type,unsig
 void set_prefill_core2(int core);
 // qpf2k/moe-mi test hook: overrides STRIX_QPF2K_MOE_ROUTE (bit 1 CSR v2, bit 2 prologue v2; -1 = use the environment).
 void set_prefill_route(int bits);
-// qpf2k/moe-mi test hook: overrides STRIX_QPF2K_MOE_DA16 (1 = FP16 down operand image written by the last gate/up tile; -1 = environment).
+// qpf2k/moe-mi test hook: overrides STRIX_QPF2K_MOE_DA16 (1 = FP16 down operand image written by the last gate/up tile, K-quant and GSQ FP16 prefill; -1 = environment).
 void set_prefill_da16(int on);
 // Test hook: overrides STRIX_QPF2K_MOE_DA16_ISSUE (1 = uniform DA16 activation issue, 0 = masked issue; -1 = environment, automatic when unset).
 void set_prefill_da16_issue(int on);

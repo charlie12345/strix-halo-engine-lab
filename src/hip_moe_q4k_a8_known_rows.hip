@@ -1389,6 +1389,7 @@ __global__ __launch_bounds__(Tile::Threads,prefill_core2_min_waves(Tune,0U)) voi
 #undef STRIX_F16X_LDS
 #undef STRIX_F16X_DOWN_GUARD
 }
+#include "moe_core/hip_moe_da16_image_writer.inc"
 #include "moe_core/hip_moe_gsq_weights.inc"
 #include "moe_core/hip_moe_gsq_f16_prefill.inc"
 #include "moe_core/hip_moe_gsq_wmma_prefill.inc"
@@ -2050,16 +2051,17 @@ void enqueue_prefill(const Request& request,const PrefillRows& rows,unsigned cou
        request.shape.hidden%64U)
         throw std::invalid_argument("A8 prefill geometry/format is invalid");
     (void)prefill_pool_owner().rows(count);
-    // qpf2k/moe-mi ROUTE bits and DA16 are gated on the production Q4_K/Q5_K prefill only: with a GSQ gate type they are
-    // refused (fail-closed) until that combination has its own gate.
+    // qpf2k/moe-mi ROUTE bits are gated on the production Q4_K/Q5_K prefill only: with a GSQ gate type they are refused
+    // (fail-closed) until that combination has its own gate. An explicit DA16 runs its GSQ form (project_prefill_f16g /
+    // down_prefill_f16g DA16 trait, hip_moe_gsq_f16_prefill.inc: same halves, same bytes).
     // Defaulted (not explicitly set) ROUTE / DA16 are turned off for a GSQ gate type (STRIX_QPF2K_MOE_DEFAULTED, set by the
     // default-ON initialiser in hip_known_prefix_window.hip); explicit settings are still refused.
     {
         static const unsigned defaulted=[]{const char* v=std::getenv("STRIX_QPF2K_MOE_DEFAULTED");return v?static_cast<unsigned>(std::atoi(v))&3U:0U;}();
         prefill_moe_gsq_off()=q20?defaulted:0U;
     }
-    if(q20&&(prefill_route()!=0U||prefill_da16()))
-        throw std::invalid_argument("STRIX_QPF2K_MOE_ROUTE / STRIX_QPF2K_MOE_DA16 are not qualified with the GSQ prefill profile");
+    if(q20&&prefill_route()!=0U)
+        throw std::invalid_argument("STRIX_QPF2K_MOE_ROUTE is not qualified with the GSQ prefill profile");
     // STRIX_PREFILL_MOE_BATCH: assignments of one expert per CTA (default 8).
     static const unsigned dot4_cap=[]{const char* v=std::getenv("STRIX_PREFILL_MOE_BATCH");const int n=v?std::atoi(v):8;
         return n>=1&&n<=64?static_cast<unsigned>(n):8U;}();
@@ -2180,23 +2182,49 @@ void enqueue_prefill(const Request& request,const PrefillRows& rows,unsigned cou
         // GSQ FP16 kernels: tune bits 1 and 4 and the diagnostic bits (the other bits are layout/dequantization
         // forms of the production kernels with the same bytes).
         const unsigned gtune=tune&gsq_f16_tune_mask;
+        // DA16 (GSQ form, explicit STRIX_QPF2K_MOE_DA16=1 / set_prefill_da16(1)): the shared image and batch counters
+        // (reserve_prefill_pools); without room the base down runs (witness). Diagnostic tunes keep the base form.
+        const std::uint64_t image_halves=static_cast<std::uint64_t>(assignments)*request.shape.rows;
+        const bool want_da16=prefill_da16()&&(gtune&(256U|512U|1024U))==0U;
+        const bool da16=want_da16&&da16_image_width()>=request.shape.rows&&image_halves*2U<=da16_image_bytes()&&
+            batches<=da16_counter_words()&&request.shape.rows%8U==0U;
+        if(want_da16&&!da16) {
+            static const bool witness=[]{std::fprintf(stderr,"qpf2k MoE GSQ FP16 prefill: DA16 image not reserved for this shape: "
+                "base down\n");return true;}();
+            (void)witness;
+        }
+        unsigned* arrive=nullptr;uint4* image=nullptr;
+        if(da16) {
+            prefill_da16_flag()=true;
+            arrive=da16_counters();image=da16_image();
+            hip_check(hipMemsetAsync(arrive,0,static_cast<std::size_t>(batches)*sizeof(unsigned),stream),"GSQ FP16 prefill DA16 counters clear");
+        }
         const auto launch=[&]<unsigned Tune>() {
             using Tile=F16Tile<Tune>;
             constexpr unsigned Threads=Tile::Threads,Outs=Tile::Columns/2U;
             const uint4* a16=(Tune&16U)?f16_prefill_a16():nullptr;
-            const auto gate_up=[&]<std::uint32_t G>() {
-                prefill_resources<project_prefill_f16g<G,Tune>,Threads>("gate_up_gsq",Tune);
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16g<G,Tune>),dim3(request.shape.rows/Outs,batches),dim3(Threads),0,
-                    stream,gate,up,rows,request.shape.hidden,request.shape.rows,a16);
+            const auto gate_up_as=[&]<std::uint32_t G,bool DA16>() {
+                prefill_resources<project_prefill_f16g<G,Tune,DA16>,Threads>(DA16?"gate_up_gsq_da16":"gate_up_gsq",Tune);
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16g<G,Tune,DA16>),dim3(request.shape.rows/Outs,batches),dim3(Threads),0,
+                    stream,gate,up,rows,request.shape.hidden,request.shape.rows,a16,arrive,image);
             };
-            const auto down_as=[&]<std::uint32_t D,bool RouteBf16>(const char* name) {
-                prefill_resources<down_prefill_f16g<D,Tune,RouteBf16>,Threads>(name,Tune);
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_prefill_f16g<D,Tune,RouteBf16>),dim3(request.shape.hidden/Tile::Columns,batches),dim3(Threads),0,
-                    stream,down_weights,rows,request.shape.hidden,request.shape.rows);
+            const auto gate_up=[&]<std::uint32_t G>() {
+                if constexpr(gsq_f16_da16_tune<Tune>) if(da16) return gate_up_as.template operator()<G,true>();
+                gate_up_as.template operator()<G,false>();
+            };
+            const auto down_as=[&]<std::uint32_t D,bool RouteBf16,bool DA16>(const char* name) {
+                prefill_resources<down_prefill_f16g<D,Tune,RouteBf16,DA16>,Threads>(name,Tune);
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_prefill_f16g<D,Tune,RouteBf16,DA16>),dim3(request.shape.hidden/Tile::Columns,batches),dim3(Threads),0,
+                    stream,down_weights,rows,request.shape.hidden,request.shape.rows,static_cast<const uint4*>(image));
             };
             const auto down=[&]<std::uint32_t D>() {
-                if(gsq_route)down_as.template operator()<D,true>("down_gsq_route_bf16");
-                else down_as.template operator()<D,false>("down_gsq");
+                if constexpr(gsq_f16_da16_tune<Tune>) if(da16) {
+                    if(gsq_route)down_as.template operator()<D,true,true>("down_gsq_route_bf16_da16");
+                    else down_as.template operator()<D,false,true>("down_gsq_da16");
+                    return;
+                }
+                if(gsq_route)down_as.template operator()<D,true,false>("down_gsq_route_bf16");
+                else down_as.template operator()<D,false,false>("down_gsq");
             };
             switch(request.gate_type) {
             case gsq_a8::type_q2_0: gate_up.template operator()<gsq_a8::type_q2_0>(); break;

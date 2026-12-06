@@ -2285,6 +2285,28 @@ int main(int argc, char** argv) {
                     ok ? "PASS" : "FAIL", words, differing);
                 failed += ok ? 0U : 1U;
             }
+            // DA16 on the GSQ FP16 prefill: the last gate/up tile writes the FP16 down image once and the down stages it
+            // (poisoned first, so a missing or misplaced write shows); every output tensor equals the base run's bytes,
+            // also with route BF16 storage. T 136 (64-assignment batches) and T 512 (128-assignment batches, tune bit 1).
+            for (const auto [g, d] : {std::pair{42U, 42U}, std::pair{21U, 20U}, std::pair{22U, 20U}, std::pair{23U, 42U}})
+            for (const unsigned T : {136U, 512U})
+            for (const bool route : {false, true}) {
+                Fixture f({"GSQ FP16 DA16", 40U, T, g, d, 0U, T != 512U, T != 512U, false, T == 512U ? 128U : 0U});
+                f.view.route_bf16 = route;
+                kr::set_prefill_da16(0);
+                const auto base = f.run(3);
+                const bool base_da16 = kr::prefill_da16_ran();
+                kr::set_prefill_da16(1);
+                kr::prefill_test_poison_da16(f.stream, T);
+                const auto got = f.run(3);
+                const bool ran = kr::prefill_da16_ran();
+                kr::set_prefill_da16(-1);
+                f.view.route_bf16 = false;
+                const bool ok = !base_da16 && ran && same_outputs(base, got, "GSQ FP16 DA16");
+                std::printf("GSQ FP16 DA16 gate %u down %u T %u route %d: %s (da16 %d)\n", g, d, T, route ? 1 : 0,
+                    ok ? "PASS" : "FAIL", ran ? 1 : 0);
+                failed += ok ? 0U : 1U;
+            }
             std::printf("GSQ FP16 schedules: %u cases\ngsq: %u failed\n", cases, failed);
             return failed ? 1 : 0;
         }

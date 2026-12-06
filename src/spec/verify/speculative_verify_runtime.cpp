@@ -293,6 +293,8 @@ struct KnownWindowRun::State {
     std::vector<ExecutionRuntimeResources> resources;
     std::vector<EagerExecutionRequest> requests;
     std::vector<std::vector<ExecutionDispatchContext>> contexts;
+    // One router-to-shared-expert gate record per row (STRIX_ROUTER_SHARED_GATE), cleared every cycle.
+    std::vector<ExecutionSharedGate> shared_gates;
     std::vector<const KnownWindowR2Entry*> selected;
     std::vector<const KnownWindowRowsEntry*> selected_rows;
     const void* binding_preflight_key = nullptr;
@@ -514,6 +516,7 @@ KnownWindowRun::KnownWindowRun(
     if (!reuse) {
         contexts.resize(steps);
         for (auto& step_rows : contexts) step_rows.resize(rows);
+        st.shared_gates.assign(rows, ExecutionSharedGate{});
         selected.assign(steps, nullptr);
         selected_rows.assign(steps, nullptr);
         std::array<bool, known_window_r2_variant_slots> seen{};
@@ -540,6 +543,8 @@ KnownWindowRun::KnownWindowRun(
     result.logical_row_steps-=result.omitted_lm_heads;
     result.logical_projection_weight_bytes_avoided = window.logical_projection_weight_bytes_avoided;
     result.projection_launches_saved = window.projection_launches_saved;
+    // A record names the router step, its hidden row and its stream; a previous cycle's would match all three.
+    for (auto& gate : st.shared_gates) gate = ExecutionSharedGate{};
     for (std::size_t i = 0; i < steps; ++i) {
         const auto& step = serial.execution.steps[i];
         for (std::size_t flag = 0; flag < window_state_flags.size(); ++flag)
@@ -563,6 +568,7 @@ KnownWindowRun::KnownWindowRun(
             c.session_state_memory = resources[r].session_state_memory;
             c.resources = &resources[r]; c.reads_state = step.reads_state; c.writes_state = step.writes_state;
             if (!binding.host_or_runtime_step) c.kernel_id = std::string_view(*binding.kernel_id);
+            c.shared_gate = &st.shared_gates[r];
         }
         if (!reuse && window.mode[i] != KnownWindowStepMode::r1_row_loop) {
             // QSA rows read each row's own context position, never the host word.

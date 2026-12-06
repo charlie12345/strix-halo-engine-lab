@@ -103,6 +103,7 @@
 {"include/strix/session/state_image.hpp", 0x75fc8f32061849ffULL},
 {"include/strix/session/step_replay.hpp", 0xb32d072d415a3a82ULL},
 {"include/strix/session/stream_readback.hpp", 0x5b1b9d766584296bULL},
+{"include/strix/session/speculation_default.hpp", 0x4f0f7370773bb4caULL},
 {"include/strix/spec/block/block_drafter.hpp", 0x3d02dca3918e7b34ULL},
 {"include/strix/spec/draft/drafter_discovery.hpp", 0xf68692918248568eULL},
 {"include/strix/spec/draft/speculation_default.hpp", 0x54810babf4ae3092ULL},

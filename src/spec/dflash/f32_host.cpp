@@ -2,7 +2,7 @@
 #include "strix/env_flags.hpp"
 #include "gemma4/dflash/dflash.hpp"
 #include "spec/dflash/host_checks.hpp"
-#include "strix/spec/verify/greedy_prefix.hpp"
+#include "strix/spec/greedy_prefix.hpp"
 #include "gemma4/exl3/format.hpp"
 #include "strix/attn/tagged_block_plan.hpp"
 

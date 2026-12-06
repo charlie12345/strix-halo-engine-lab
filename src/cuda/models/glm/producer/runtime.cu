@@ -21,9 +21,9 @@
 #include "strix/serve/json.hpp"
 #include "strix/model_content_hash.hpp"
 #include "strix/model_data/glm_5_3_flash.hpp"
-#include "strix/spec/selector/arm_selector.hpp"
-#include "strix/spec/selector/drafting.hpp"
-#include "strix/spec/verify/greedy_prefix.hpp"
+#include "strix/spec/arm_selector.hpp"
+#include "strix/spec/drafting.hpp"
+#include "strix/spec/greedy_prefix.hpp"
 #include "glm/rtxpf/import/glm_state_layout.hpp"
 #ifndef NOMINMAX
 #define NOMINMAX

@@ -7499,7 +7499,7 @@ void enqueue_qsa_prefill_rows(const std::vector<QsaKnownRows<8U>>& tiles, const 
             // The capability FP16 family takes its 256 (128)-row input launches whatever that dense A8 setting asks.
             const bool wide_rows = dense_wide || config.capability_prompt_f16;
             // The Q8_0 input matrices of 256 (128) rows in one launch; the others keep their 64-row groups.
-            // Part 1 only (the pool is part 2's). The capability FP16 family also takes 64 / 32-row input launches
+            // Part 1 only (the pool is part 2's). The capability FP16 family also takes 32-row input launches
             // (launch_dense_f16), so every 32-row group of its rows has FP16 inputs.
             const auto wide_inputs = [&]<unsigned W>() {
                 const auto mask = enqueue_qsa_prefill_dense_inputs<W>(tiles, t, config);
@@ -7519,7 +7519,7 @@ void enqueue_qsa_prefill_rows(const std::vector<QsaKnownRows<8U>>& tiles, const 
                 if (const auto done = enqueue_qsa_prefill_tiled_output(tiles, config)) { t = done / 8U; continue; }
             if (part == 1U && wide_rows && left >= 32U && wide_inputs.template operator()<256U>()) continue;
             if (part == 1U && wide_rows && left >= 16U && wide_inputs.template operator()<128U>()) continue;
-            if (part == 1U && config.capability_prompt_f16 && left >= 8U && wide_inputs.template operator()<64U>()) continue;
+            // (32-row launches below 128 rows: the 64-row FP16 input kernels would need private scratch.)
             if (part == 1U && config.capability_prompt_f16 && left >= 4U && wide_inputs.template operator()<32U>()) continue;
             // Cache-only part 2: no pool, staged scores or score source (the groups stop after their appends).
             const bool stores = cache_only && part == 2U;

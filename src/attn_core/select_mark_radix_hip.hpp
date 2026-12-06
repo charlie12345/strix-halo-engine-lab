@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ops/topk/key_rank.hpp"
+#include "../ops/topk/key_rank.hpp"
 
 #include <hip/hip_runtime.h>
 

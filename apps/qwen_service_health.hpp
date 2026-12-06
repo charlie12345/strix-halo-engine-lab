@@ -89,11 +89,12 @@ inline serve::Json verify_http_release_assets(const Options& options) {
                 if (ec) throw ReleaseAssetFailure(ReleaseAssetError::io);
             }
         } else {
-            // The explicit vocabulary option accepts a comma-separated file list.
+            // The explicit vocabulary option accepts a comma-separated file list; id ranges name no file.
             std::string_view list = options.mtp.draft_vocab;
             while (!list.empty()) {
                 const auto comma = list.find(',');
-                bound(std::string(list.substr(0, comma)), "vocabulary");
+                if (!HipMtpDraftHead::is_vocabulary_range(list.substr(0, comma)))
+                    bound(std::string(list.substr(0, comma)), "vocabulary");
                 if (comma == std::string_view::npos) break;
                 list.remove_prefix(comma + 1);
             }

@@ -453,6 +453,7 @@ struct Bf16Combine;
 // The visit's combine launch, with the workspace's window tail where it is bound and admitted.
 template <class Config, class Stream>
 inline auto launch_combine(const grouped_rows::CombineArgs& combine, const Workspace& workspace, Stream stream) {
+    (void)workspace;  // read by the device combine-tail form only
 #if defined(__HIPCC__) || defined(__CUDACC__)
     if constexpr (std::is_same_v<typename Config::Combine, Bf16Combine>) {
         if (workspace.combine_tail && grouped_rows::combine_window_admits(combine, *workspace.combine_tail)) {

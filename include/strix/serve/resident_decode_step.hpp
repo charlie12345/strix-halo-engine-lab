@@ -175,6 +175,7 @@ struct ResidentDecodeStepPlan {
             case lowprec::TensorWeight::e4m3_row: return "e4m3-row"sv;
             case lowprec::TensorWeight::w6_group32: return "w6-group32"sv;
             case lowprec::TensorWeight::w8_group32: return "w8-group32"sv;
+            default: break;
             }
             return "unknown"sv;
         };

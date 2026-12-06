@@ -1,7 +1,7 @@
 #pragma once
 
 #include "strix/execution_memory.hpp"
-#include "strix/compiled_speculative_verify.hpp"
+#include "strix/spec/verify/compiled_speculative_verify.hpp"
 #include "strix/serial_request.hpp"
 #include "strix/session_executor_handoff.hpp"
 

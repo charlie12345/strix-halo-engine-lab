@@ -1,4 +1,4 @@
-#include "strix/mtp_attention_contract.hpp"
+#include "strix/spec/mtp/mtp_attention_contract.hpp"
 
 #include <iostream>
 #include <stdexcept>

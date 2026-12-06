@@ -1310,6 +1310,20 @@ template <class Site> constexpr bool mall_nontemporal_of() {
     if constexpr (requires { Site::mall_nontemporal; }) return Site::mall_nontemporal;
     else return false;
 }
+template <class Site> struct MallNontemporalSite : Site {
+    static constexpr bool mall_nontemporal = true;
+};
+template <bool Q6, class Site, class Launch>
+void launch_dense_a8_cache_policy(const Site& site, Launch&& launch) {
+    if constexpr (!Q6 && requires { Site::allow_mall_nontemporal; }) {
+        static const bool enabled = strix::envcfg::flag("STRIX_EXPERIMENTAL_MALL_SHARED_DOWN_NT", false);
+        if (enabled) {
+            launch(MallNontemporalSite<Site>{site});
+            return;
+        }
+    }
+    launch(site);
+}
 template<unsigned Outs,bool Nontemporal=false> using DenseA8Weights=::strix::weight::hip::Q8SignedSource::Weights<Outs,Nontemporal>;
 template<unsigned Outs> using DenseA8Q6Weights=::strix::weight::hip::Q6SignedSource::Weights<Outs>;
 using DenseA8Dword2=::strix::weight::hip::DenseA8Dword2;
@@ -1636,7 +1650,7 @@ template <class Site> void launch_dense_a8_gsq(const Site& site, const DenseA8Sl
 // 16/32/64).
 #include "moe_core/dense_a8_small.inc"
 // (hip_q8_rows_iu4.hpp: its core includes are at the top of this file)
-#include "hip_q8_rows_iu4.hpp"
+#include "core/lowprec_hip/bound_w4a16.hpp"
 
 template <class Site> void launch_dense_a8(const Site& site, hipStream_t stream, bool any_order) {
     static_assert(Site::rows <= 8U || (Site::rows % 16U == 0U && Site::rows <= kDenseA8WideRows));
@@ -1659,7 +1673,7 @@ template <class Site> void launch_dense_a8(const Site& site, hipStream_t stream,
         if (reinterpret_cast<std::uintptr_t>(site.segments.weights[m]) % 4U)
             throw std::invalid_argument("q8_rows: dense A8 requires dword-aligned Q8 weights");
     const auto run = [&](auto kernel, unsigned blocks, unsigned threads, std::uint32_t bytes, bool unordered, const std::int8_t* codes,
-                         const float* deltas, const Site& args) {
+                         const float* deltas, const auto& args) {
         if (unordered)
             STRIX_HIP_EXT_LAUNCH_GGL(Rdna3Layout, kernel, dim3(blocks), dim3(threads), bytes, stream, nullptr, nullptr, hipExtAnyOrderLaunch, args,
                 codes, deltas);
@@ -1691,9 +1705,11 @@ template <class Site> void launch_dense_a8(const Site& site, hipStream_t stream,
         if (mode && stage + chain <= (mode == 2U ? kLdsBytes : kDenseA8StageBytes)) {
             const auto bytes = static_cast<std::uint32_t>(stage);
             const auto staged = [&]<bool Q6>() {
-                constexpr auto kernel = project_rows_dense_a8_kernel<Site, Outs, true, Q6>;
-                run(kernel, std::min((groups + kWaves - 1U) / kWaves, resident_blocks<kernel, kThreads>(bytes)), kThreads, bytes, any_order,
-                    nullptr, nullptr, Q6 ? q6 : site);
+                launch_dense_a8_cache_policy<Q6>(Q6 ? q6 : site, [&]<class ProjectionSite>(const ProjectionSite& args) {
+                    constexpr auto kernel = project_rows_dense_a8_kernel<ProjectionSite, Outs, true, Q6>;
+                    run(kernel, std::min((groups + kWaves - 1U) / kWaves, resident_blocks<kernel, kThreads>(bytes)),
+                        kThreads, bytes, any_order, nullptr, nullptr, args);
+                });
             };
             if (use_q6) staged.template operator()<true>(); else staged.template operator()<false>();
             return;
@@ -1710,9 +1726,11 @@ template <class Site> void launch_dense_a8(const Site& site, hipStream_t stream,
         constexpr unsigned Outs = dense_a8_outs_of<Site>();
         const unsigned groups = (site.outputs + Outs - 1U) / Outs;
         const auto direct = [&]<bool Q6>() {
-            constexpr auto kernel = project_rows_dense_a8_kernel<Site, Outs, false, Q6>;
-            run(kernel, std::min((groups + kWaves - 1U) / kWaves, resident_blocks<kernel, kThreads>(0U)), kThreads, 0U, false, slot.codes,
-                slot.deltas, Q6 ? q6 : site);
+            launch_dense_a8_cache_policy<Q6>(Q6 ? q6 : site, [&]<class ProjectionSite>(const ProjectionSite& args) {
+                constexpr auto kernel = project_rows_dense_a8_kernel<ProjectionSite, Outs, false, Q6>;
+                run(kernel, std::min((groups + kWaves - 1U) / kWaves, resident_blocks<kernel, kThreads>(0U)),
+                    kThreads, 0U, false, slot.codes, slot.deltas, args);
+            });
         };
         if (use_q6) direct.template operator()<true>(); else direct.template operator()<false>();
     } else launch_dense_a8_projection(site, slot, stream);
@@ -1744,10 +1762,13 @@ template <class Site> void launch_dense_a8_quantized(const Site& site, const Den
     if constexpr (Site::rows > 8U) { launch_dense_a8_projection(site, slot, stream); return; } else {
     constexpr unsigned Outs = dense_a8_outs_of<Site>();
     const unsigned groups = (site.outputs + Outs - 1U) / Outs;
-    const auto project = [&]<bool Q6>(const Site& args) {
-        constexpr auto kernel = project_rows_dense_a8_kernel<Site, Outs, false, Q6>;
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, dim3(std::min((groups + kWaves - 1U) / kWaves, resident_blocks<kernel, kThreads>(0U))), dim3(kThreads), 0,
-            stream, args, slot.codes, slot.deltas);
+    const auto project = [&]<bool Q6>(const Site& selected) {
+        launch_dense_a8_cache_policy<Q6>(selected, [&]<class ProjectionSite>(const ProjectionSite& args) {
+            constexpr auto kernel = project_rows_dense_a8_kernel<ProjectionSite, Outs, false, Q6>;
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel,
+                dim3(std::min((groups + kWaves - 1U) / kWaves, resident_blocks<kernel, kThreads>(0U))),
+                dim3(kThreads), 0, stream, args, slot.codes, slot.deltas);
+        });
     };
     Site q6;
     if (q6_site(site, q6)) project.template operator()<true>(q6); else project.template operator()<false>(site);
@@ -2059,7 +2080,7 @@ template <class Site> void launch_heads(const Site& site, hipStream_t stream) {
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_rows_kernel<Site, Outs, false>), dim3(blocks), dim3(kThreads), 0, stream, site);
 }
 
-#include "hip_dense_a8g64.hpp"
+#include "core/lowprec_hip/bound_q8_a8_g64.hpp"
 #include "hip_dense_f16_wmma.hpp"
 
 } // namespace strix::q8_rows

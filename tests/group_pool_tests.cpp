@@ -9,7 +9,7 @@
 //     comparison (equal scores incl. -0 / +0 -> equal keys), which is what select.hpp's "equal key -> lower index" uses.
 #include "strix/attn/group_pool.hpp"
 
-#include "strix/ds41_msvc_builtins.hpp"  // GLM math uses GCC builtins; no-op outside MSVC
+#include "strix/msvc_math_builtins.hpp"  // GLM math uses GCC builtins; no-op outside MSVC
 #include "glm/common/glm_math.hpp"
 
 #include <cstdint>

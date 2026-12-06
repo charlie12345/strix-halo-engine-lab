@@ -2,7 +2,7 @@
 #include <memory>
 #include <string>
 #include "strix/spec/mtp/hip_mtp_target_hidden.hpp"
-#include "strix/mtp_depth_window_controller.hpp"
+#include "strix/spec/mtp/mtp_depth_window_controller.hpp"
 #include "strix/spec/mtp/mtp_decode_policy.hpp"
 #include "strix/spec/mtp/hip_mtp_target_window.hpp"
 #include "strix/spec/mtp/hip_mtp_target_checkpoint.hpp"

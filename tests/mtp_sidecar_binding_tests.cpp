@@ -1,7 +1,7 @@
-#include "strix/mtp_sidecar_binding.hpp"
+#include "strix/spec/mtp/mtp_sidecar_binding.hpp"
 #include "rotary_mock.hpp"
-#include "strix/mtp_output_contract.hpp"
-#include "strix/compiled_mtp_draft_plan.hpp"
+#include "strix/spec/mtp/mtp_output_contract.hpp"
+#include "strix/spec/mtp/compiled_mtp_draft_plan.hpp"
 #include <iostream>
 #include <sstream>
 #include <memory>

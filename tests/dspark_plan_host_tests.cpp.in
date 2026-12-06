@@ -1,6 +1,6 @@
 // Host harness for verbatim production scheduling/lifecycle blocks. Device work is
 // represented by recorded admissions/outcomes; this does not qualify GPU numerics.
-#include "strix/spec/cohort_arms.hpp"
+#include "strix/spec/selector/cohort_arms.hpp"
 #include <algorithm>
 #include <array>
 #include <chrono>

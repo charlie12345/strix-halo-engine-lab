@@ -2,7 +2,7 @@
 #include "strix/exec/descriptor.hpp"
 #include "strix/execution_memory.hpp"
 #include "strix/token_sampling.hpp"
-#include "strix/session/linear_verify_step.hpp"
+#include "strix/spec/verify/linear_verify_step.hpp"
 #include "strix/spec/verify/batched_sampled_window.hpp"
 
 #include <cmath>

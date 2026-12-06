@@ -1,7 +1,7 @@
 #pragma once
 #include "strix/file_snapshot.hpp"
 #include "strix/deepseek41_prefix_cache.hpp"
-#include "strix/ds41_dspark_context.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark_context.hpp"
 #include <cstddef>
 #include <functional>
 #include <map>

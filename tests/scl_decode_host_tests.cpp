@@ -3,7 +3,7 @@
 // stream as the plain decoder's, the contrast and lookahead levels change the pick where the toy model says so, and a
 // missing tap / drafter declines to the plain pick.
 #include "strix/quality/scl_decode.hpp"
-#include "strix/spec/engine_target.hpp"
+#include "strix/spec/verify/engine_target.hpp"
 
 #include <array>
 #include <cmath>

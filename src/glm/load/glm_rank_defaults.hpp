@@ -20,7 +20,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/session/kv_precision.hpp"
 #include "strix/glm_pair_profile_table.hpp"
-#include "strix/session/speculation_default.hpp"
+#include "strix/spec/draft/speculation_default.hpp"
 #include "strix/token_sampling.hpp"
 #include "xport/split_frame.hpp"
 

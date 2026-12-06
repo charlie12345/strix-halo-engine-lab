@@ -1,6 +1,6 @@
 // strix/spec/pair_round.hpp: the follower replays exactly the leader's target calls (verify rows, then the commit before
 // the next round), the end message checks positions, the wire form round-trips and the lockstep refuses a bad peer.
-#include "strix/spec/pair_round.hpp"
+#include "strix/spec/verify/pair_round.hpp"
 
 #include <condition_variable>
 #include <cstdio>

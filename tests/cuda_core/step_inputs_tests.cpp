@@ -1,5 +1,5 @@
 #include "step_inputs_cases.hpp"
-#include "strix/session/linear_verify_step.hpp"
+#include "strix/spec/verify/linear_verify_step.hpp"
 
 #include <algorithm>
 #include <array>

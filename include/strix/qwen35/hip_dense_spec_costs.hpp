@@ -24,8 +24,8 @@
 #include <stdexcept>
 #include <string>
 
-#include "strix/spec/block_drafter.hpp"
-#include "strix/session/speculation_default.hpp"
+#include "strix/spec/block/block_drafter.hpp"
+#include "strix/spec/draft/speculation_default.hpp"
 
 namespace strix::qwen35 {
 

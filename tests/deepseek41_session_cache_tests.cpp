@@ -1,7 +1,7 @@
 #include "strix/model_input.hpp"
 #include "strix/session/checkpoint_io.hpp"
 #include "strix/ds41_file_reader.hpp"
-#include "strix/ds41_dspark_vocab.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark_vocab.hpp"
 #include "strix/gguf_reader.hpp"
 #include "strix/deepseek41_session_cache.hpp"
 #include "strix/serve/session_api.hpp"

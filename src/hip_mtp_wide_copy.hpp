@@ -4,9 +4,9 @@
 #include "strix/hip_generation_output.hpp"
 #include "strix/hip_known_prefix_window.hpp"
 #include "strix/hip_launch_context.hpp"
-#include "strix/hip_mtp_greedy_runtime.hpp"
-#include "strix/hip_mtp_target_hidden.hpp"
-#include "strix/hip_mtp_window_verifier.hpp"
+#include "strix/spec/mtp/hip_mtp_greedy_runtime.hpp"
+#include "strix/spec/mtp/hip_mtp_target_hidden.hpp"
+#include "strix/spec/mtp/hip_mtp_window_verifier.hpp"
 #include "spec/wide_copy_cycle.hpp"
 
 namespace strix::decode_cli {

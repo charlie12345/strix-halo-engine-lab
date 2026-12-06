@@ -59,7 +59,7 @@
 #include "strix/hip_generation_output.hpp"
 #include "strix/hip_ggml_weight_formats.hpp"
 #include "strix/hip_lm_head_launcher.hpp"
-#include "strix/hip_mtp_draft_head.hpp"
+#include "strix/spec/mtp/hip_mtp_draft_head.hpp"
 #include "xport/bf16_wire_hip.hpp"
 #include "xport/tp_join_bf16_hip.hpp"
 #include "../../hip_q8_rows_sites.hpp"

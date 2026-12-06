@@ -1,9 +1,9 @@
 #pragma once
 #include "strix/hip_known_prefix_window.hpp"
 #include "strix/hip_launch_context.hpp"
-#include "strix/prompt_lookup_draft.hpp"
-#include "strix/speculation_executor.hpp"
-#include "strix/speculation_controller.hpp"
+#include "strix/spec/lookup/prompt_lookup_draft.hpp"
+#include "strix/spec/verify/speculation_executor.hpp"
+#include "strix/spec/verify/speculation_controller.hpp"
 #include "strix/session_snapshot.hpp"
 #include <array>
 #include <memory>

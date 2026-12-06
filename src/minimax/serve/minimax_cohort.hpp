@@ -52,7 +52,7 @@
 #include "strix/serve/pair_sampling.hpp"
 #include "strix/serve/pair_lane_spec.hpp"
 #include "strix/serve/replicated_cohort.hpp"
-#include "strix/spec/pair_round.hpp"
+#include "strix/spec/verify/pair_round.hpp"
 
 #include <algorithm>
 #include <array>

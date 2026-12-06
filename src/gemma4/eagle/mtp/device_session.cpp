@@ -1,6 +1,6 @@
 // Device MTP sessions: shared immutable DeviceModel, reusable drafters (no per-request state besides one hidden row).
 #include "strix/env_flags.hpp"
-#include "strix/spec/mtp_defer.hpp"
+#include "strix/spec/mtp/mtp_defer.hpp"
 #include "device.hpp"
 #include "session.hpp"
 

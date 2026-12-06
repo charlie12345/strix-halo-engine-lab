@@ -1565,7 +1565,7 @@ Four exact changes to the one-row (plain, non-MTP) decode step, each with its ow
 - **Exactness evidence:** Byte-identical by construction and fixture: `strix-hip-qsa-window-attn-v2-tests` (score, probabilities and value/gate output vs `attention_score_kernel` + `attention_softmax_kernel` + `attention_output_kernel`, NaN keys and queries), `strix-hip-qsa-decode-pool-bf16-tests` (scores and group maxima vs the scorer plus `row_maxima_kernel`, 1..262,144 blocks, non-finite keys, canaries), `strix-hip-q4k-a8-probe-tests` (serial prologue vs clear + route checks + quantizer for every error class) and `strix-hip-moe-r1-glue-tail-tests` (tail vs merge, finite scan, commit and publication: sticky status, +-inf, NaN payloads, BF16 overflow, invalid route, preset record). Full model: a 2,304-token prompt (576 complete blocks, above the 512-block selection) and a 32,768-token prompt (64 steps) give byte-identical full FP32 logits for every decode step ON vs OFF vs ON, tokens identical at 1K and 32K.
 - **Off switch:** STRIX_QSA_DECODE_ATTN_V2=0, STRIX_QSA_DECODE_VALUE_V2=0, STRIX_QSA_DECODE_FUSED_MAXIMA=0, STRIX_MOE_R1_GLUE_FUSE=0, STRIX_MOE_R1_TAIL_FOLD=0 (the two-launch glue)
 - **Measured gain:** plain decode, prose prompt, 256 tokens, ON vs all four switches off, interleaved ABAB on one node: 1K 43.95 -> 41.59 ms/step (-5.4 %), 32K 46.75 -> 43.92 ms/step (-6.1 %), 262K (explicit YaRN factor 2, default prefill, 128 tokens) 49.46 -> 45.91 ms/step (-7.2 %, 20.2 -> 21.8 tok/s); tokens identical in every pair
-- **Implementation / evidence:** [QSA launcher](../src/hip_indexed_attention_launcher.hip), [pooled scorer](../src/hip_qsa_pooled_score.inc), [MoE experts launcher](../src/hip_moe_experts_launcher.hip), [A8 probe](../src/hip_moe_q4k_a8_probe.hip)
+- **Implementation / evidence:** [QSA launcher](../src/hip_indexed_attention_launcher.hip), [pooled scorer](../src/hip_qsa_pooled_score.inc), [MoE experts launcher](../src/hip_moe_experts_launcher.hip), [A8 probe](../tools/bench/hip/hip_moe_q4k_a8_probe.hip)
 
 <a id="moe-r1-one-row-ahead"></a>
 ### Shared R1 MoE: one-row tail chunk ahead
@@ -2650,7 +2650,7 @@ Enables q_b/o_a dense sites and selects an exact form per call without enabling 
 
 - **Preconditions:** Exact dense prefill, supported site geometry; approximate FP16 dense and BF16 attention remain separate opt-ins.
 - **Automatic selection:** On unless the value is exactly 0. At exact calls with v.tall=0 it requests the auto form; explicit nonzero form settings and approximate FP16 calls keep their configured paths.
-- **Fallback notice:** No general decline log; unsupported exact shapes keep the compatible form. Optional FP16 requests without the build backend fail with FP16 dense prefill requires STRIX_DS41_PREFILL_FP16_LT.
+- **Fallback notice:** No general decline log; unsupported exact shapes keep the compatible form. Optional FP16 requests without the build backend fail with FP16 dense prefill requires the hipBLASLt backend.
 - **Exactness evidence:** The published two-node gates compare both ranks with the reference: prefill logits, decode token IDs, verify rows and batch rows. Keep the same Q2 experts, dense overlay and trellis packs in both arms.
 - **Off switch:** STRIX_DS41_DENSE_SELECT=0 restores loaded STRIX_DS41_DENSE_TALL / STRIX_DS41_PREFILL_DENSE_SITES configuration
 - **Measured gain:** -
@@ -3818,7 +3818,7 @@ Mode 5 evaluates two heads' probabilities in one packed exponential; mode 6 also
 - **Exactness evidence:** Exact: the fused MSA unit suite compares every partial, score, index and output byte of every rework mode (over 10,000 cases, both PV paths, dense and sparse, scratch sizes, graph replay); prefill state and final rows identical on both ranks in an in-process 5-vs-6 PAIR gate.
 - **Off switch:** STRIX_MM_PF_MSA_REWORK=5 (previous default), =3, =0 (original)
 - **Measured gain:** 8K TTFT in-process A/B/A vs mode 5: -1.6 / 0.0 / 0.0 % (not slower); producer fixture within noise at small row counts.
-- **Implementation / evidence:** [kernel](../src/minimax/attn/msa_fused.hip), [tests](../src/minimax/attn/msa_fused_tests.hip)
+- **Implementation / evidence:** [kernel](../src/minimax/attn/msa_fused.hip), [tests](../tools/bench/minimax/msa_fused_tests.hip)
 
 <a id="mm-pf-msa-mode7"></a>
 
@@ -3834,7 +3834,7 @@ Mode 6 writes per-chunk partials and combines them in a second launch; mode 7 ru
 - **Exactness evidence:** Exact: the fused MSA unit suite compares every partial, score, index and output byte of modes 0..7 (both PV paths, dense and sparse, scratch sizes, graph replay); prefill state and final rows identical on both ranks in a 6-vs-7 PAIR A/B.
 - **Off switch:** STRIX_MM_PF_MSA_REWORK=6 (previous default), =5, =3, =0 (original)
 - **Measured gain:** attend call -8.3 % at 28672 rows x 4096 keys (faster at every fixture shape); TTFT bracketed in-process A/B vs mode 6 8K -5.0 % (-0.78 s), 16K -3.0 % (-0.93 s); 32K fresh process 6/7/6 + 7/6/7 -2.4 % (-1.59 s), result hash identical on both ranks.
-- **Implementation / evidence:** [kernel](../src/minimax/attn/msa_fused.hip), [tests](../src/minimax/attn/msa_fused_tests.hip)
+- **Implementation / evidence:** [kernel](../src/minimax/attn/msa_fused.hip), [tests](../tools/bench/minimax/msa_fused_tests.hip)
 
 <a id="mm-pf-msa-mode8"></a>
 
@@ -3850,7 +3850,7 @@ Mode 7 reduces the 16-key tile maximum through LDS; mode 8 keeps everything else
 - **Exactness evidence:** Exact: the fused MSA unit suite compares every partial, score, index and output byte of modes 0..9 (both PV paths, dense and sparse, whole tiles, quad-boundary ties and all -inf K tiles); prefill result hash identical on both ranks in a 7-vs-8 PAIR A/B.
 - **Off switch:** STRIX_MM_PF_MSA_REWORK=7 (previous default), =6, =5, =3, =0 (original)
 - **Measured gain:** TTFT in-process A/B vs mode 7 8K -2.6 %, 16K -0.5 %; 32K fresh process 8/7/8 + 7/8/7 -2.6 % (-1.67 s), result hash identical on both ranks.
-- **Implementation / evidence:** [kernel](../src/minimax/attn/msa_fused.hip), [tests](../src/minimax/attn/msa_fused_tests.hip)
+- **Implementation / evidence:** [kernel](../src/minimax/attn/msa_fused.hip), [tests](../tools/bench/minimax/msa_fused_tests.hip)
 
 <a id="mm-pf-msa-mode10"></a>
 
@@ -3866,7 +3866,7 @@ Mode 10 runs the chunk loop inside each block: the block list and the per-chunk 
 - **Exactness evidence:** Exact: prefill state and final-row hashes identical in every arm on both ranks.
 - **Off switch:** STRIX_MM_PF_MSA_REWORK=8 (previous default), =7, =6, =5, =3, =0 (original)
 - **Measured gain:** Not stated here.
-- **Implementation / evidence:** [kernel](../src/minimax/attn/msa_fused.hip), [tests](../src/minimax/attn/msa_fused_tests.hip)
+- **Implementation / evidence:** [kernel](../src/minimax/attn/msa_fused.hip), [tests](../tools/bench/minimax/msa_fused_tests.hip)
 
 <a id="mm-usb4-caps"></a>
 
@@ -4000,7 +4000,7 @@ On sparse decode calls of four rows or more at 16K positions or more, one select
 - **Exactness evidence:** msa_fused_tests run_case: select_once with v3, the LDS diet and v4 one / two heads per wave bitwise vs the current kernels (attention, caches, scores, selection) on every decode case.
 - **Off switch:** STRIX_MM_SELECT_ONCE=0
 - **Measured gain:** Same-binary bench, index + attend per layer and rank, v3 / select once: 32K N8 455.3 / 436.0 and 453.2 / 433.5, 32K N4 241.5 / 237.1, 32K verify windows of 8 / 4 rows 220.4 / 206.4 and 141.0 / 136.0, 128K N8 1304.7 / 1286.2 us
-- **Implementation / evidence:** [resolver](../src/minimax/engine/mm_defaults.cpp), [MSA tests](../src/minimax/attn/msa_fused_tests.hip)
+- **Implementation / evidence:** [resolver](../src/minimax/engine/mm_defaults.cpp), [MSA tests](../tools/bench/minimax/msa_fused_tests.hip)
 
 <a id="mm-pfx-chunk"></a>
 
@@ -5469,7 +5469,7 @@ max(2^-8 |x|, h); bounds by format and range in `src/attn_core/two_term_model.hp
 - **Exactness evidence:** FAST identity. Device unit (flash vs exact in-block kernel, same caches and selections, dense rows, dense/sparse boundary, sparse rows, masked last block, single-tile rows): row/head rel-L2 max 2.4e-3 (value 1), 4.2e-6 (value 2); all-equal scores 1e-7; one dominant key 8.6e-3 / 1.3e-5. Pair 8K chat prose / code / data, last 256 rows each, both ranks, against the exact run (pooled KL <= 0.02, top-1 >= 93 %, dNLL <= 0.01): value 2 on layer 59 only KL 0.00000, top-1 100 %; layers 40-59 KL 0.0013, top-1 99.7 %, dNLL -0.003 (pass; value 1 on the same layers: KL 0.0012, top-1 99.7 %, dNLL +0.0004, pass); layers 20-59 KL 0.110 (fail); all layers KL 0.589 (value 2) / 0.697 (value 1) (fail). FAST_I4 format, value 1, against the FAST_I4 run: layers 40-59 KL 0.079, top-1 92.7 % (fail); layers 50-59 KL 0.046, top-1 94.5 %, dNLL +0.039 (fail); layers 55-59 KL 0.011, top-1 96.6 %, dNLL +0.013 (fail on dNLL); against the exact run the 40-59 arm is KL 0.084, top-1 92.1 % where FAST_I4 alone is KL 0.099, top-1 90.6 % (same 8K prompts).
 - **Off switch:** STRIX_MM_PF_MSA_FLASH=0 (or exact mode)
 - **Measured gain:** Device unit, 4,096 rows at the 8K position, whole prefill attention call (prep + index + selection + attend), all layers on the flash core: 33.9 -> 16.6 ms (value 1), 23.0 ms (value 2). Pair, FAST_I4 format, layers 40-59, one fresh process per arm, both orders (state hashes repeat per arm): 8K TTFT 12.289 / 12.281 s -> 11.703 / 11.637 s (value 1, -5.0 %), 11.865 / 11.819 s (value 2, -3.6 %); 32K 49.867 / 49.927 s -> 46.270 / 47.440 s (value 1, -6.1 %). Resources (gfx1151): value 1 206 VGPR, 5 waves per SIMD, 25,088 B LDS; value 2 219 VGPR, 4 waves, 29,184 B; no spills, no barrier in the key loop.
-- **Implementation / evidence:** [core](../src/attn_core/sparse_flash_keysplit.hpp), [softmax step](../src/attn_core/online_softmax.hpp), [MiniMax policy](../src/minimax/attn/msa_flash_policy.hpp), [launch](../src/minimax/attn/msa_fused.hip), [test](../src/minimax/attn/msa_fused_tests.hip)
+- **Implementation / evidence:** [core](../src/attn_core/sparse_flash_keysplit.hpp), [softmax step](../src/attn_core/online_softmax.hpp), [MiniMax policy](../src/minimax/attn/msa_flash_policy.hpp), [launch](../src/minimax/attn/msa_fused.hip), [test](../tools/bench/minimax/msa_fused_tests.hip)
 
 <a id="glm-serve-g2"></a>
 
@@ -6409,7 +6409,7 @@ another with the single-row instruction sequence.
 - **Measured gain:** One node, verify window, 10-rep alternated medians: R2 73.7 -> 68.7 ms, R4 111.1 -> 91.6 ms, R8
   187.3 -> 137.5 ms. Speculative decode with the shared copy proposer, 300 ids, code prompt: plain 16.65 -> 20.16 tok/s
   (E 1.37 tokens per pass); prose: no proposals, 17.06 -> 17.06 tok/s.
-- **Implementation / evidence:** [union form](../src/hip_moe_q4k_a8_probe.hip), [plan](../include/strix/moe/expert_union.hpp), [binding](../src/hy4/hip/hy4_hip_rows.inc)
+- **Implementation / evidence:** [union form](../tools/bench/hip/hip_moe_q4k_a8_probe.hip), [plan](../include/strix/moe/expert_union.hpp), [binding](../src/hy4/hip/hy4_hip_rows.inc)
 
 <a id="hy4-pf-store-epilogue"></a>
 

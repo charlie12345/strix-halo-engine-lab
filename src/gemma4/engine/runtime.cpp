@@ -8,9 +8,9 @@
 #include "gemma4/exl3/pack.hpp"
 #include "gemma4/exl3/format.hpp"
 #include "gemma4/features/features.hpp"
-#include "strix/session/speculation_default.hpp"
+#include "strix/spec/draft/speculation_default.hpp"
 #include "strix/model_data/nemotron_3_5_bolt_e4b.hpp"
-#include "strix/spec/drafter_source.hpp"
+#include "strix/spec/draft/drafter_source.hpp"
 #include "strix/serve/sampling_cli.hpp"
 
 #include <charconv>

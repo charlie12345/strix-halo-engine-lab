@@ -1,7 +1,7 @@
 // GLM speculative decoding host reference (see glm_spec_host.hpp). Build with -ffp-contract=off -fno-fast-math.
 #include "glm/spec/glm_spec_host.hpp"
 
-#include "strix/spec/greedy_prefix.hpp"
+#include "strix/spec/verify/greedy_prefix.hpp"
 
 #include <algorithm>
 #include <cmath>

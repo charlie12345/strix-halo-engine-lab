@@ -1,7 +1,7 @@
 #pragma once
 #include "hip_decode_options.hpp"
 #include "strix/model_content_hash.hpp"
-#include "strix/hip_mtp_asset_loader.hpp"
+#include "strix/qwen35/mtp/hip_mtp_asset_loader.hpp"
 namespace strix::decode_cli {
 inline ModelContentIdentity mtp_cli_digest(std::string_view text) {
     if(!mtp_sha256_text(text))throw std::invalid_argument("MTP SHA256 pin is invalid");

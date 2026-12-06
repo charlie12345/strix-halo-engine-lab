@@ -27,7 +27,7 @@
 #include "strix/qwen35/cuda_weight_source.hpp"
 #include "strix/split_k_policy.hpp"
 #include "strix/qwen35/engine_types.hpp"
-#include "strix/spec/tree_window.hpp"
+#include "strix/spec/verify/tree_window.hpp"
 
 namespace strix::spec { class DraftRows; }
 

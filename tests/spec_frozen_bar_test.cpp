@@ -3,7 +3,7 @@
 //      decision equals the one of the same state without a drafter.
 //   2. A barred arm admits no exploration, also while the configured minimum model-pass count is not met.
 //   3. The stop-loss ledger ages on every observed emission: a long serial interval leaves no stale model loss.
-#include "strix/spec/drafting.hpp"
+#include "strix/spec/selector/drafting.hpp"
 
 #include <array>
 #include <cstdint>

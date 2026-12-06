@@ -1,7 +1,7 @@
 #pragma once
 
 #include "ops/recur/recur_decode_step.hpp"
-#include "strix/session/linear_verify_step.hpp"
+#include "strix/spec/verify/linear_verify_step.hpp"
 
 #include <bit>
 #include <cstdint>

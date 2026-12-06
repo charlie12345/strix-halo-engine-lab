@@ -1,11 +1,11 @@
 // Multi-session MTP draft batch (STRIX_MTP_DRAFT_BATCH): every batched draft launcher against the one-token
 // launcher run on each row alone, bit for bit, for 1..8 rows in permuted orders (synthetic canonical-sidecar
 // weights: Q8_0 with registered Q4 copies where production reads them).
-#include "strix/hip_mtp_fast_draft.hpp"
-#include "strix/hip_mtp_input_fusion.hpp"
-#include "strix/hip_mtp_prime_rows.hpp"
-#include "strix/hip_mtp_draft_head.hpp"
-#include "strix/hip_mtp_attention.hpp"
+#include "strix/spec/mtp/hip_mtp_fast_draft.hpp"
+#include "strix/spec/mtp/hip_mtp_input_fusion.hpp"
+#include "strix/spec/mtp/hip_mtp_prime_rows.hpp"
+#include "strix/spec/mtp/hip_mtp_draft_head.hpp"
+#include "strix/spec/mtp/hip_mtp_attention.hpp"
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #include <algorithm>

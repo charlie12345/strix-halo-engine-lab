@@ -2,7 +2,7 @@
 #include "strix/device/hip_completion_wait.hpp"
 #include "strix/spec/mtp/hip_mtp_resources.hpp"
 #include "strix/session/cycle_pack.hpp"
-#include "strix/mtp_payload_geometry.hpp"
+#include "strix/spec/mtp/mtp_payload_geometry.hpp"
 #include "strix/hip_indexed_attention_launcher.hpp"
 #include "strix/spec/mtp/hip_mtp_head_spec.hpp"
 #include "strix/spec/mtp/mtp_sidecar_binding.hpp"

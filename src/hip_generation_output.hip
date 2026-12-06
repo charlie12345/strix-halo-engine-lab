@@ -2,7 +2,7 @@
 #include "strix/device/hip_completion_wait.hpp"
 #include "strix/hip_generation_output.hpp"
 #include "strix/hip_argmax_core.hpp"
-#include "strix/mtp_payload_geometry.hpp"
+#include "strix/spec/mtp/mtp_payload_geometry.hpp"
 #include "strix/hip_setup_quiescence.hpp"
 #if defined(STRIX_BUILD_GREEDY_OUTPUT_DIAGNOSTIC)
 #include "strix/hip_generation_output_diagnostic.hpp"

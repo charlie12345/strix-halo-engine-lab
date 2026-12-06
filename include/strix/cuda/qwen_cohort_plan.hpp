@@ -7,7 +7,7 @@
 // wanted (its pending token, then its first drafts), so shrinking only shortens a draft chain.
 #pragma once
 
-#include "strix/spec/wide_window.hpp"
+#include "strix/spec/verify/wide_window.hpp"
 #include "strix/serve/row_budget.hpp"
 #include <algorithm>
 #include <array>

@@ -8,7 +8,7 @@
 #include "strix/cuda/qwen_plemtp.hpp"
 #include "strix/cuda_core/dense.hpp"
 #include "strix/cuda_core/nvfp4.hpp"
-#include "strix/ds41_dspark.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark.hpp"
 #include "strix/ds41_layer.hpp"
 
 #include "k10c_lookup_incumbents.cuh"

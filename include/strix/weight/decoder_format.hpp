@@ -12,13 +12,14 @@ enum class DecoderFormat : std::uint8_t {
     iq2_s, iq3_xxs, iq3_s, iq4_nl, iq4_xs, q2_0, iq2_xxs, q2_k, mxfp4,
     fp8_block, nvfp4, mxfp8, exl3, exl3_transport,
     iu4_g64, q6p32, cb4, u5, u6, int8_channel, w4a8_grouped,
-    kv_e4m3, kv_int8,
+    kv_e4m3, kv_int8, count,  // Size of the decoder protocol catalogue.
+    // Other in-memory keys used by backend bindings.
     q4_g64, q6_g64, e4m3_b128, mxfp4_b32, sp2, sp3, sp4, e4m3_row, int8_row,
-    w8_group32, q8_0_tiled_16x32_a8, e4m3_e8m0_g16, nvfp4_tile, affine4,
-    none, unsupported, count,
+    w8_group32, q8_0_tiled_16x32_a8, nvfp4_tile, affine4,
+    none, unsupported, key_count,
     // Source aliases for the same storage layouts.
     exl3_mul1 = exl3_transport, iu4 = iu4_g64, q8 = q8_0, w6_group32 = q6p32,
-    sp2_b32 = sp2, F32 = f32, F16 = f16, BF16 = bf16,
+    sp2_b32 = sp2,
 };
 
 } // namespace strix::weight

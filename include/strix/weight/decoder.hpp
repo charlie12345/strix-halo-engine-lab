@@ -160,21 +160,16 @@ inline constexpr DecoderFormatInfo kDecoderFormats[] = {
     {{"kv-int8-tok-v1", 1},             1,   1,  0, ScaleLayout::token_head_f32, DecoderProtocol::a},
 };
 
-static_assert(sizeof(kDecoderFormats) / sizeof(*kDecoderFormats) == static_cast<unsigned>(DecoderFormat::kv_int8) + 1U);
+static_assert(sizeof(kDecoderFormats) / sizeof(*kDecoderFormats) == static_cast<unsigned>(DecoderFormat::count));
 
-inline constexpr DecoderFormatInfo kNvfp4TileDecoder{
-    {"gguf.nvfp4_tile.strix", 1}, 128, 72, 16, ScaleLayout::group_e4m3_outer_f32, detail::ab};
 inline constexpr DecoderFormatInfo kNoDecoder{};
 
 constexpr const DecoderFormatInfo& decoder_format(DecoderFormat format) noexcept {
-    if (format == DecoderFormat::nvfp4_tile) return kNvfp4TileDecoder;
     const auto index = static_cast<unsigned>(format);
     return index < sizeof(kDecoderFormats) / sizeof(*kDecoderFormats) ? kDecoderFormats[index] : kNoDecoder;
 }
 
 constexpr const DecoderFormatInfo* find_decoder_format(FormatId id) noexcept {
-    if (id.name == kNvfp4TileDecoder.id.name && id.revision == kNvfp4TileDecoder.id.revision)
-        return &kNvfp4TileDecoder;
     for (const auto& format : kDecoderFormats) {
         if (format.id.name == id.name && format.id.revision == id.revision) return &format;
     }

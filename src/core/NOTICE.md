@@ -24,7 +24,7 @@ of this repository. They gather, without changing their arithmetic, the ring,
 codebook and reader primitives adopted from the strix-trellis library that were
 previously kept in trellis_device.hpp, trellis_optimized.hpp and
 packed_decoder.hpp here and as copies in src/moe_core/exl3_trellis.hpp and
-src/core/lowprec_hip/exl3_device.hip (whose notices/ directory is retained). Apache
+src/core/lowprec_hip/exl3_device.hip (see src/gemma4/exl3/notices/). Apache
 License 2.0 applies as above. The EXL3 format is defined by exllamav3 (MIT
 License) and QTIP is described by Tseng et al. (NeurIPS 2024); no code from
 either project is included.

@@ -13,7 +13,10 @@
 namespace strix::profile {
 
 struct TensorWeights {
-    lowprec::TensorWeight head{}, qkvr{}, wo{}, drafter{};
+    lowprec::TensorWeight head = lowprec::TensorWeight::bf16;
+    lowprec::TensorWeight qkvr = lowprec::TensorWeight::bf16;
+    lowprec::TensorWeight wo = lowprec::TensorWeight::bf16;
+    lowprec::TensorWeight drafter = lowprec::TensorWeight::bf16;
     bool activation8{};
     bool cuda_head_activation8{};
     bool wide_bf16_head{};

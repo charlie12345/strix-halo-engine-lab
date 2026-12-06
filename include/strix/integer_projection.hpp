@@ -19,7 +19,7 @@ inline constexpr std::size_t max_working_bytes = 256U * 1024U * 1024U;
 // Experimental staging only: each group retains the original nibble codes,
 // lower 16 elements in low nibbles, upper 16 in high nibbles. No file format.
 struct Weights {
-    WeightEncoding encoding;
+    WeightEncoding encoding = WeightEncoding::q4_0;
     std::size_t columns;
     std::size_t inner;
     std::vector<std::uint8_t> packed;

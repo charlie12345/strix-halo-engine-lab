@@ -179,6 +179,12 @@ void or_status(u32* status, u32 bits) {
     std::atomic_ref<u32>(*status).fetch_or(bits, std::memory_order_relaxed);
 }
 
+void validate_formats(const LayerWeights& weights) {
+    if ((weights.gate_format != GateFormat::q4_k && weights.gate_format != GateFormat::q5_k) ||
+        (weights.down_format != DownFormat::q5_1 && weights.down_format != DownFormat::q8_0))
+        throw std::invalid_argument("unsupported routed-expert weight format");
+}
+
 unsigned gate_index(GateFormat format) { return format == GateFormat::q5_k ? 1U : 0U; }
 unsigned down_index(DownFormat format) { return format == DownFormat::q8_0 ? 1U : 0U; }
 
@@ -252,7 +258,9 @@ float Gfx1151Exp::expf(float x) const noexcept {
 
 // ---- reference_run ---------------------------------------------------------------------------------------------------
 void reference_run(const Job& job, const Gfx1151Exp& exp) {
+    if (job.count == 0) return;
     const LayerWeights& w = job.weights;
+    validate_formats(w);
     const u32 hidden = w.shape.hidden, ffn = w.shape.ffn, blocks = hidden / 256, groups = ffn / 32;
     const detail::Kernels& k = detail::scalar_kernels();
     std::vector<i8> hc(static_cast<std::size_t>(job.count) * ffn);
@@ -544,6 +552,7 @@ struct Executor::Impl {
 
     void run(const Job& j) {
         if (j.count == 0) return;
+        validate_formats(j.weights);
         prepare(j);
         {
             std::lock_guard<std::mutex> lk(m);

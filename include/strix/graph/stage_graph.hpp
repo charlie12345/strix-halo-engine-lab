@@ -36,6 +36,28 @@ enum class Op : std::uint8_t {
 enum class Rows : std::uint8_t { per_row, cross_row };
 enum class Split : std::uint8_t { none, replicate, by_heads, by_experts, by_k, by_vocab };
 using Format = ::strix::weight::DecoderFormat;
+
+// Formats present in version-one plans keep their original identity bytes.
+// Further formats use the upper half of the byte.
+[[nodiscard]] constexpr std::uint8_t format_identity_code(Format format) noexcept {
+    static_assert(static_cast<unsigned>(Format::key_count) < 0x7fU);
+    switch (format) {
+        case Format::none: return 0;
+        case Format::f32: return 1;
+        case Format::f16: return 2;
+        case Format::bf16: return 3;
+        case Format::q8_0: return 4;
+        case Format::q4_k: return 5;
+        case Format::q6_k: return 6;
+        case Format::iu4: return 7;
+        case Format::nvfp4: return 8;
+        case Format::mxfp8: return 9;
+        default: {
+            const auto code = static_cast<unsigned>(format);
+            return code < static_cast<unsigned>(Format::key_count) ? static_cast<std::uint8_t>(0x80U + code) : std::uint8_t{0xff};
+        }
+    }
+}
 // Position regime of a stage (sparse selected attention): always; while the causal prefix is dense (slot < select_after);
 // past it; on the slot that closes a pool group ((slot + 1) % group == 0).
 enum class Pos : std::uint8_t { any, prefix_dense, prefix_select, group_close };

@@ -113,7 +113,7 @@ inline constexpr unsigned kTensorInt8DotMaxK =
 
 struct TensorProjectionCapability {
     std::string_view identity;
-    TensorWeight weight;
+    TensorWeight weight = TensorWeight::bf16;
     InstructionFamily family;
     unsigned k_alignment;
     bool split_k;

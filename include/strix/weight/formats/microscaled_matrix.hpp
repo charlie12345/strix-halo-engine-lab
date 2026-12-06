@@ -228,7 +228,7 @@ public:
     }
 
 private:
-    MatrixFormat format_{};
+    MatrixFormat format_ = MatrixFormat::nvfp4;
     RowOrder order_{};
     std::size_t rows_{};
     std::size_t columns_{};

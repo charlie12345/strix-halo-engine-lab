@@ -44,7 +44,8 @@ std::vector<OperationCapability> operation_capabilities(OperationKey key) {
     using weight::DecoderFormat;
 
     if (key.tier != Tier::exact && key.tier != Tier::fast && key.tier != Tier::turbo) return {};
-    const auto storage = weight::decoder_format(key.format).id;
+    const bool tiled_nvfp4 = key.format == DecoderFormat::nvfp4_tile;
+    const auto storage = tiled_nvfp4 ? weight::FormatId{"gguf.nvfp4_tile.strix", 1} : weight::decoder_format(key.format).id;
     if (key.format != DecoderFormat::none && storage.name.empty()) return {};
 
     Backend backend;
@@ -62,7 +63,6 @@ std::vector<OperationCapability> operation_capabilities(OperationKey key) {
             candidate.act != key.activation || candidate.weight.name != storage.name ||
             candidate.weight.revision != storage.revision) continue;
 
-        const bool tiled_nvfp4 = key.format == DecoderFormat::nvfp4_tile;
         const bool gated = tiled_nvfp4 || entry.exact == lever::Exactness::bit_changing;
         if (gated && key.tier == Tier::exact) continue;
         if (tiled_nvfp4 && key.tier != Tier::turbo) continue;

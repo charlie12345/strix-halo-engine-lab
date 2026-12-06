@@ -157,6 +157,13 @@ private:
     std::uint64_t prompt_offset_ = 0;
 };
 
+// One immutable file-mapped IQ4_NL window. Decode each distinct row once
+// and scatter the decoded bytes in the original token/head order. A false
+// result leaves destination untouched and selects ordinary gathering.
+[[nodiscard]] bool gather_file_mapped_iq4_nl_unique(
+    const PleLookupRequest&, std::size_t heads, std::size_t stride,
+    std::span<std::byte> destination, std::size_t workers, std::uint64_t* major_faults = nullptr);
+
 struct PlannedPleLookupPolicy {
     std::uint64_t max_rows_per_io = 4;
     std::uint64_t max_inflight_ios = 4;

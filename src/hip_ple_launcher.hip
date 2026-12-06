@@ -2667,6 +2667,11 @@ static void report_prefill_ple_host_span(const char* phase, std::uint64_t first,
         std::chrono::duration<double, std::milli>(end - begin).count());
 }
 
+static bool prefill_ple_dedup_iq4() {
+    static const bool enabled = strix::envcfg::flag("STRIX_PREFILL_PLE_DEDUP_IQ4", false, strix::EnvFlagMatch::exact);
+    return enabled;
+}
+
 // Gathers rows (heads row ids each) from the file-mapped table into staging + r * stride on up to 8 threads, each with
 // its own stateless FileMappedPleLookupBackend: the same calls as the launch path's deferred gather.
 static void gather_staged_rows(std::byte* staging, std::uint64_t stride, std::uint64_t first,
@@ -2683,6 +2688,14 @@ static void gather_staged_rows(std::byte* staging, std::uint64_t stride, std::ui
     const auto workers = worker_limit ? worker_limit
         : static_cast<std::size_t>(std::min(8U, std::max(1U, std::thread::hardware_concurrency())));
     std::vector<std::exception_ptr> errors(workers);
+    if (prefill_ple_dedup_iq4() && !source && !turn && table.manifest->ggml_type == 20U) {
+        const std::vector<std::uint64_t> ids(row_ids.begin(), row_ids.end());
+        if (gather_file_mapped_iq4_nl_unique({ids, row_bytes, table.manifest, table.runtime}, heads,
+            static_cast<std::size_t>(stride), {staging, static_cast<std::size_t>(rows * stride)}, workers, majflt)) {
+            if (timing) report_prefill_ple_host_span("staged-unique-gather", first, rows, gather_begin, std::chrono::steady_clock::now());
+            return;
+        }
+    }
     std::vector<std::uint64_t> faults(workers, 0);
     const auto gather = [&](std::size_t worker) {
         try {
@@ -3441,7 +3454,24 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
             const auto offset = static_cast<std::size_t>(first - rows[0].position);
             gather_chunk(offset, offset + static_cast<std::size_t>(count));
         });
-    } else if (!deferred.empty()) gather_chunk(0, rows.size());
+    } else if (!deferred.empty()) {
+        bool gathered = false;
+        if (w.prefill && prefill_ple_dedup_iq4() && deferred.size() == rows.size() &&
+            prepared[0].tensors.table.manifest->ggml_type == 20U) {
+            const auto table = prepared[0].tensors.table;
+            const auto heads = w.hashes[0].row_count;
+            std::vector<std::uint64_t> ids;
+            ids.reserve(rows.size() * heads);
+            for (std::size_t r = 0; r < rows.size(); ++r)
+                ids.insert(ids.end(), w.hashes[r].row_ids.begin(), w.hashes[r].row_ids.begin() + heads);
+            const auto hardware = std::max(1U, std::thread::hardware_concurrency());
+            const auto available = w.stage.active && w.stage.serve ? hardware - w.stage.workers : hardware;
+            gathered = gather_file_mapped_iq4_nl_unique({ids, contract.row_bytes, table.manifest, table.runtime}, heads,
+                static_cast<std::size_t>(w.stride), {staging, static_cast<std::size_t>(rows.size() * w.stride)},
+                std::min(8U, std::max(1U, available)));
+        }
+        if (!gathered) gather_chunk(0, rows.size());
+    }
     const auto host_gather_end = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     lap("gather");
     if (timing) {

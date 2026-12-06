@@ -137,6 +137,30 @@ void qualify_batched_iq4_lookup() {
                                      packed.data() + slot * contract.row_bytes, contract.row_bytes) == 0;
     }
     expect(equal, "unique IQ4_NL gather and ordered scatter preserve every BF16 byte");
+    const auto stride = contract.head_count * contract.row_bytes + 17U;
+    const auto poison = std::byte{0xa5};
+    std::vector<std::byte> destination(tokens.size() * stride, poison);
+    const auto execute = [&](std::span<const std::uint64_t> ids) {
+        return strix::gather_file_mapped_iq4_nl_unique({ids, contract.row_bytes, &tensor, &runtime},
+            contract.head_count, stride, destination, 4U);
+    };
+    expect(execute(rows), "production dedup admits repeated file-backed rows");
+    for (std::size_t r = 0; r < tokens.size(); ++r) {
+        const auto row_bytes = contract.head_count * contract.row_bytes;
+        expect(std::memcmp(destination.data() + r * stride, incumbent.data() + r * row_bytes, row_bytes) == 0,
+            "production dedup retains token and head order");
+        expect(std::all_of(destination.begin() + static_cast<std::ptrdiff_t>(r * stride + row_bytes),
+            destination.begin() + static_cast<std::ptrdiff_t>((r + 1U) * stride),
+            [=](std::byte value) { return value == poison; }), "dedup preserves padding");
+    }
+    std::fill(destination.begin(), destination.end(), poison);
+    const std::array<std::uint64_t, 4> distinct{0, 1, 2, 3};
+    expect(!execute(distinct), "no repeats keep the base gather");
+    auto invalid = rows;
+    invalid.back() = contract.minimum_table_rows;
+    expect(rejects<std::out_of_range>([&] { (void)execute(invalid); }), "dedup still validates every distinct ID");
+    expect(std::all_of(destination.begin(), destination.end(), [=](std::byte v) { return v == poison; }),
+        "refused unique gather leaves destination untouched");
 
     const std::array<std::uint64_t, 1> outside{contract.minimum_table_rows};
     expect(rejects<std::out_of_range>([&] { (void)gather(outside); }), "batched lookup rejects an out-of-range hash");

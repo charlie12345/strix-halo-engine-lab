@@ -13,6 +13,10 @@
 #include <cstring>
 #include <vector>
 #include <limits>
+#include <new>
+#if defined(__linux__)
+#include <sys/resource.h>
+#endif
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -280,6 +284,11 @@ void hash_ple_tokens(const PleHashContract& contract, std::span<const std::uint3
                 out[r] = hash_ple_token(contract, tokens[r], std::span<const std::uint32_t>(context.data(), previous.size()));
                 std::copy_n(out[r].next_context.begin(), previous.size(), context.begin());
             }
+#if defined(__linux__)
+            rusage usage{};
+            if (major_faults && getrusage(RUSAGE_THREAD, &usage) == 0)
+                faults[worker] = static_cast<std::uint64_t>(usage.ru_majflt);
+#endif
         } catch (...) { errors[worker] = std::current_exception(); }
     };
     // The guard also joins partial construction if thread creation refuses (no std::jthread: node libstdc++ lacks its
@@ -506,6 +515,68 @@ std::uint64_t checked_mul_lookup(
 }
 
 }  // namespace
+
+bool gather_file_mapped_iq4_nl_unique(const PleLookupRequest& request, std::size_t heads, std::size_t stride,
+                                    std::span<std::byte> destination, std::size_t workers, std::uint64_t* major_faults) {
+    constexpr std::size_t scratch_limit = 16U * 1024U * 1024U;
+    if (!request.table_manifest || request.table_manifest->ggml_type != 20U) return false;
+    const auto* reclaim = ple_reclaim::active();
+    if (reclaim && reclaim->rolling()) return false;
+    if (!heads || heads > PleHashContract::maximum_heads || !request.row_bytes ||
+        request.row_bytes > stride / heads || request.row_ids.size() % heads || !workers || workers > 8U)
+        throw std::invalid_argument("invalid unique PLE gather geometry");
+    const auto rows = request.row_ids.size() / heads;
+    if (rows > destination.size() / stride)
+        throw std::invalid_argument("unique PLE gather destination is undersized");
+    // Bound payload and index storage with the original occurrence count.
+    if (request.row_bytes > scratch_limit || request.row_ids.size() > scratch_limit / (request.row_bytes + 3U * sizeof(std::uint64_t)) ||
+        request.row_ids.empty()) return false;
+    std::vector<std::uint64_t> unique;
+    std::vector<std::size_t> order;
+    std::vector<std::byte> decoded;
+    try {
+        unique.assign(request.row_ids.begin(), request.row_ids.end());
+        std::ranges::sort(unique);
+        unique.erase(std::unique(unique.begin(), unique.end()), unique.end());
+        if (unique.size() == request.row_ids.size()) return false;
+        order.reserve(request.row_ids.size());
+        for (auto id : request.row_ids)
+            order.push_back(static_cast<std::size_t>(std::ranges::lower_bound(unique, id) - unique.begin()));
+        decoded.resize(unique.size() * static_cast<std::size_t>(request.row_bytes));
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+
+    const auto row_bytes = static_cast<std::size_t>(request.row_bytes);
+    constexpr auto batch = static_cast<std::size_t>(PleHashContract::maximum_heads);
+    workers = std::min(workers, (unique.size() + batch - 1U) / batch);
+    std::array<std::exception_ptr, 8> errors{};
+    std::array<std::uint64_t, 8> faults{};
+    const auto gather = [&](std::size_t worker) {
+        try {
+            FileMappedPleLookupBackend backend;
+            for (std::size_t first = worker * batch; first < unique.size(); first += workers * batch) {
+                auto selected = request;
+                selected.row_ids = std::span<const std::uint64_t>(unique).subspan(first, std::min(batch, unique.size() - first));
+                const auto handle = backend.start(selected);
+                backend.finish(handle, std::span(decoded).subspan(first * row_bytes, selected.row_ids.size() * row_bytes));
+            }
+        } catch (...) { errors[worker] = std::current_exception(); }
+    };
+    {
+        std::vector<std::thread> threads;
+        struct Join { std::vector<std::thread>& threads; ~Join() { for (auto& thread : threads) thread.join(); } } join{threads};
+        threads.reserve(workers - 1U);
+        for (std::size_t worker = 1U; worker < workers; ++worker) threads.emplace_back(gather, worker);
+        gather(0U);
+    }
+    for (const auto& error : errors) if (error) std::rethrow_exception(error);
+    if (major_faults) for (const auto count : faults) *major_faults += count;
+    for (std::size_t slot = 0; slot < order.size(); ++slot)
+        std::memcpy(destination.data() + slot / heads * stride + slot % heads * row_bytes,
+                    decoded.data() + order[slot] * row_bytes, row_bytes);
+    return true;
+}
 
 std::uint64_t
 FileMappedPleLookupBackend::implementation_identity() const noexcept {

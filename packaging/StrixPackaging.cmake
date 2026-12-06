@@ -68,7 +68,8 @@ function(_strix_pkg_install_executables component)
             continue()
         endif()
         get_target_property(_type ${_t} TYPE)
-        if(NOT _type STREQUAL "EXECUTABLE")
+        get_target_property(_excluded ${_t} EXCLUDE_FROM_ALL)
+        if(NOT _type STREQUAL "EXECUTABLE" OR _excluded)  # legacy mains outside the default build
             continue()
         endif()
         if(NOT STRIX_PACKAGE_INSTALL_RPATH STREQUAL "" AND component MATCHES "^(hip|cuda)$")
@@ -87,6 +88,9 @@ _strix_pkg_install_executables(cuda ${STRIX_PACKAGE_CUDA_TARGETS})
 if(BUILD_TESTING AND STRIX_PACKAGE_BACKEND STREQUAL "host")
     foreach(_t IN ITEMS strix-gemma4-decode strix-gemma4-serve)
         if(TARGET ${_t})
+            get_target_property(_excluded ${_t} EXCLUDE_FROM_ALL)
+        endif()
+        if(TARGET ${_t} AND NOT _excluded)
             add_test(NAME strix-package-host-${_t}
                 COMMAND "${CMAKE_COMMAND}"
                     "-Dinstall_script=${CMAKE_CURRENT_BINARY_DIR}/cmake_install.cmake"

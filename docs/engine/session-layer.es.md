@@ -89,7 +89,7 @@ modelos reales, rendimiento nativo ni portabilidad universal.
   ejecuciÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â³n nativa.
 - Qwen, DeepSeek, GLM y otras entradas de servicio/rank conservan sus rutas
   actuales. Unificar los ejecutables rank no forma parte de esta etapa.
-- `STRIX_LEGACY_MAINS` estÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¡ activado por defecto para las entradas de
+- `STRIX_LEGACY_MAINS` está desactivado por defecto (los objetivos se compilan si se nombran) para las entradas de
   compatibilidad Gemma4/MiniMax. Desactivarlo conserva bibliotecas de familia,
   servidor nuevo y pruebas; no significa que todos los ejecutables se hayan
   unificado.

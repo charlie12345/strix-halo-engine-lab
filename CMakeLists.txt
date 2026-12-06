@@ -64,7 +64,8 @@ include(cmake/StrixCli.cmake)
 # also in the CUDA-only modes below that return() early.
 cmake_language(DEFER CALL include "${CMAKE_CURRENT_SOURCE_DIR}/packaging/StrixPackaging.cmake")
 
-option(STRIX_LEGACY_MAINS "Build legacy Gemma4 and MiniMax serve executables" ON)
+# OFF: strix-gemma4-serve and strix-minimax-serve stay buildable by name but leave the default build and the packages.
+option(STRIX_LEGACY_MAINS "Build legacy Gemma4 and MiniMax serve executables by default" OFF)
 
 # Sampling policy and reference are also used by the standalone CUDA backends.
 find_package(Threads REQUIRED)
@@ -8813,14 +8814,17 @@ if(STRIX_FAMILY_MINIMAX)
                 set_target_properties(strix-hip-mmx-draft-bench PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
                 target_compile_options(strix-hip-mmx-draft-bench PRIVATE ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off)
             endif()
-            if(STRIX_LEGACY_MAINS)
-                add_executable(strix-minimax-serve apps/minimax_serve_main.cpp)
-                target_link_libraries(strix-minimax-serve PRIVATE strix_session_shell strix_minimax_session_service strix_cli
-                    strix_cli_inspection_bindings)
-                # Use the same installed or build-tree data as the shared launcher.
-                target_compile_definitions(strix-minimax-serve PRIVATE STRIX_MINIMAX_SERVE_SHIPPED_DATA=1)
-                target_compile_features(strix-minimax-serve PRIVATE cxx_std_20)
-                strix_target_warnings(strix-minimax-serve)
+            # Legacy serve main: in the default build only with STRIX_LEGACY_MAINS; otherwise built when named.
+            add_executable(strix-minimax-serve apps/minimax_serve_main.cpp)
+            target_link_libraries(strix-minimax-serve PRIVATE strix_session_shell strix_minimax_session_service strix_cli
+                strix_cli_inspection_bindings)
+            # Use the same installed or build-tree data as the shared launcher.
+            target_compile_definitions(strix-minimax-serve PRIVATE STRIX_MINIMAX_SERVE_SHIPPED_DATA=1)
+            target_compile_features(strix-minimax-serve PRIVATE cxx_std_20)
+            strix_target_warnings(strix-minimax-serve)
+            if(NOT STRIX_LEGACY_MAINS)
+                set_target_properties(strix-minimax-serve PROPERTIES EXCLUDE_FROM_ALL ON)
+            else()
                 if(BUILD_TESTING AND Python3_Interpreter_FOUND)
                     add_test(NAME strix-minimax-prefill-order-startup
                         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/minimax_route_host/startup.py"

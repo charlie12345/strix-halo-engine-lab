@@ -495,6 +495,11 @@ if(BUILD_TESTING)
         add_test(NAME strix-qwen4-join-tests
             COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen4_join_test.py")
         set_tests_properties(strix-qwen4-join-tests PROPERTIES LABELS "cpu;qwen;tools" TIMEOUT 60)
+        # Synthetic width-2048 TRLDNS1 fixture for strix-hip-dense-trellis-tests (host part).
+        add_test(NAME strix-dense-trellis-synthetic-fixture-tests
+            COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/dense_trellis_synthetic_fixture_test.py")
+        set_tests_properties(strix-dense-trellis-synthetic-fixture-tests PROPERTIES
+            LABELS "cpu;trellis;tools" TIMEOUT 300 SKIP_RETURN_CODE 77)
     endif()
 endif()
 if(BUILD_TESTING AND CMAKE_EXPORT_COMPILE_COMMANDS AND CMAKE_GENERATOR MATCHES "Ninja|Makefiles"

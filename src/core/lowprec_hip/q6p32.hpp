@@ -36,7 +36,7 @@ namespace policy = strix::lowprec::w6;
 class ResidentImage {
 public:
     [[nodiscard]] q6p::Tensor view() const noexcept {
-        return {bytes_.data(), outputs_, inputs_, q6p::Kind::q6p32};
+        return {bytes_.data(), outputs_, inputs_, layout_};
     }
 
     [[nodiscard]] static std::unique_ptr<ResidentImage> from_bf16_slice(const weight::Slice& tensor,
@@ -44,7 +44,7 @@ public:
         const auto row_bytes = std::uint64_t{inputs} * sizeof(std::uint16_t);
         if (!tensor.source || !policy::storage_bytes(outputs, inputs) ||
             tensor.range.bytes / row_bytes != outputs || tensor.range.bytes % row_bytes != 0U) return {};
-        return upload<std::uint16_t>(outputs, inputs, inputs, stream,
+        return upload_quantized<std::uint16_t>(outputs, inputs, inputs, stream, q6p::Kind::q6p32,
             [&](unsigned first, std::span<std::uint16_t> host) {
                 auto bytes = std::as_writable_bytes(host);
                 weight::Slice rows;
@@ -60,9 +60,9 @@ public:
     }
 
     [[nodiscard]] static std::unique_ptr<ResidentImage> from_device_bf16(std::span<const std::uint16_t> tensor,
-        unsigned outputs, unsigned inputs, gpu::Stream stream) {
+        unsigned outputs, unsigned inputs, gpu::Stream stream, q6p::Kind layout = q6p::Kind::q6p32) {
         if (inputs == 0U || tensor.size() / inputs < outputs) return {};
-        return upload<std::uint16_t>(outputs, inputs, inputs, stream,
+        return upload_quantized<std::uint16_t>(outputs, inputs, inputs, stream, layout,
             [&](unsigned first, std::span<std::uint16_t> host) {
                 gpu::copy(host.data(), tensor.data() + std::size_t{first} * inputs, host.size_bytes(),
                           gpu::device_to_host, stream);
@@ -71,10 +71,10 @@ public:
     }
 
     [[nodiscard]] static std::unique_ptr<ResidentImage> from_device_q8(std::span<const std::uint8_t> tensor,
-        unsigned outputs, unsigned inputs, gpu::Stream stream) {
+        unsigned outputs, unsigned inputs, gpu::Stream stream, q6p::Kind layout = q6p::Kind::q6p32) {
         const auto row_bytes = std::size_t{inputs / 32U} * 34U;
         if (row_bytes == 0U || tensor.size() / row_bytes < outputs) return {};
-        return upload<std::uint8_t>(outputs, inputs, row_bytes, stream,
+        return upload_quantized<std::uint8_t>(outputs, inputs, row_bytes, stream, layout,
             [&](unsigned first, std::span<std::uint8_t> host) {
                 gpu::copy(host.data(), tensor.data() + std::size_t{first} * row_bytes, host.size_bytes(),
                           gpu::device_to_host, stream);
@@ -82,38 +82,70 @@ public:
             });
     }
 
+    [[nodiscard]] static std::unique_ptr<ResidentImage> tile_device_q6p32(q6p::Tensor source, gpu::Stream stream) {
+        if (source.kind != q6p::Kind::q6p32 || !policy::matches(source, source.rows, source.cols)) return {};
+        const auto row_bytes = policy::storage_bytes(1U, source.cols);
+        return upload(source.rows, source.cols, stream, q6p::Kind::q6p32_tiled,
+            [&](unsigned first, unsigned, std::span<std::uint8_t> packed) {
+                gpu::copy(packed.data(), source.base + std::size_t{first} * row_bytes, packed.size(),
+                          gpu::device_to_host, stream);
+                gpu::synchronize(stream);
+                return true;
+            });
+    }
+
 private:
-    ResidentImage(unsigned outputs, unsigned inputs, std::size_t bytes)
-        : bytes_(bytes), outputs_(outputs), inputs_(inputs) {}
+    ResidentImage(unsigned outputs, unsigned inputs, std::size_t bytes, q6p::Kind layout)
+        : bytes_(bytes), outputs_(outputs), inputs_(inputs), layout_(layout) {}
 
     template <class Scalar, class Read>
+    [[nodiscard]] static std::unique_ptr<ResidentImage> upload_quantized(unsigned outputs, unsigned inputs,
+        std::size_t source_row, gpu::Stream stream, q6p::Kind layout, Read read) {
+        std::vector<Scalar> host;
+        return upload(outputs, inputs, stream, layout,
+            [&](unsigned first, unsigned count, std::span<std::uint8_t> output) {
+                host.resize(count * source_row);
+                const auto input = std::span(host);
+                read(first, input);
+                if constexpr (std::is_same_v<Scalar, std::uint16_t>) {
+                    return q6p::quantize_bf16_q6p32(input, count, inputs, output);
+                } else {
+                    // Nonfinite Q8_0 scales cannot be admitted as proposal weights.
+                    for (std::size_t b = 0U; b < input.size(); b += 34U)
+                        if ((input[b + 1U] & 0x7cU) == 0x7cU) return false;
+                    q6p::requantize_q8_0_q6p32(input.data(), count, inputs, output.data());
+                    return true;
+                }
+            });
+    }
+
+    template <class Pack>
     [[nodiscard]] static std::unique_ptr<ResidentImage> upload(unsigned outputs, unsigned inputs,
-        std::size_t source_row, gpu::Stream stream, Read read) {
-        const auto bytes = policy::storage_bytes(outputs, inputs);
+        gpu::Stream stream, q6p::Kind layout, Pack pack) {
+        if (layout != q6p::Kind::q6p32 && layout != q6p::Kind::q6p32_tiled) return {};
+        const bool tiled = layout == q6p::Kind::q6p32_tiled;
+        const auto bytes = policy::storage_bytes(tiled ? policy::tiled_outputs(outputs) : outputs, inputs);
         if (bytes == 0U) return {};
         std::unique_ptr<ResidentImage> image;
         try {
-            image.reset(new ResidentImage(outputs, inputs, bytes));
+            image.reset(new ResidentImage(outputs, inputs, bytes, layout));
         } catch (const DeviceAllocationError&) {
             return {};
         }
         constexpr unsigned kChunkRows = 512U;
+        static_assert(kChunkRows % policy::kTileOutputs == 0U);
         const auto rows = std::min(kChunkRows, outputs);
-        const auto dest_row = bytes / outputs;
-        std::vector<Scalar> host(rows * source_row);
+        const auto dest_row = policy::storage_bytes(1U, inputs);
         std::vector<std::uint8_t> packed(rows * dest_row);
+        std::vector<std::uint8_t> tiled_buffer(tiled ? policy::tiled_outputs(rows) * dest_row : 0U);
         for (unsigned first = 0U; first < outputs;) {
             const auto count = std::min(rows, outputs - first);
-            const auto input = std::span(host).first(count * source_row);
-            const auto output = std::span(packed).first(count * dest_row);
-            read(first, input);
-            if constexpr (std::is_same_v<Scalar, std::uint16_t>) {
-                if (!q6p::quantize_bf16_q6p32(input, count, inputs, output)) return {};
-            } else {
-                // Nonfinite Q8_0 scales cannot be admitted as proposal weights.
-                for (std::size_t b = 0U; b < input.size(); b += 34U)
-                    if ((input[b + 1U] & 0x7cU) == 0x7cU) return {};
-                q6p::requantize_q8_0_q6p32(input.data(), count, inputs, output.data());
+            auto output = std::span(packed).first(count * dest_row);
+            if (!pack(first, count, output)) return {};
+            if (tiled) {
+                auto panels = std::span(tiled_buffer).first(policy::tiled_outputs(count) * dest_row);
+                if (!policy::tile_rows(output, panels, count, inputs)) return {};
+                output = panels;
             }
             gpu::copy(image->bytes_.data() + first * dest_row, output.data(), output.size(), gpu::host_to_device, stream);
             gpu::synchronize(stream);
@@ -124,6 +156,7 @@ private:
 
     gpu::Buffer<std::uint8_t> bytes_;
     unsigned outputs_, inputs_;
+    q6p::Kind layout_;
 };
 
 // A scalar consumer (such as a one-time affine fold) reads the same

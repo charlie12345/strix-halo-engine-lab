@@ -342,6 +342,8 @@ struct Options {
     bool qwen_decode_q6p = false;
     // FAST decode residual precision (profile row decode_f32_residual): FP32 HC streams and FP32 router input.
     bool qwen_decode_f32_residual = false;
+    // Route decision of that row (strix::residual_precision::resolve): deciding route and, when declined, the reason.
+    std::string qwen_decode_f32_residual_route, qwen_decode_f32_residual_reason;
     std::string qwen_decode_q4_pack, qwen_decode_q4_tap;
     // TURBO+ onfly INT4 weights: as typed (CLI) and as resolved by initialize_prefill_config (CLI + environment).
     strix::onfly_i4::Request turbo_request;

@@ -1,5 +1,7 @@
 #include "../apps/qwen_effective_config.hpp"
 #include "strix/session_state_cache.hpp"
+#include "strix/profiles/qwen_cuda.hpp"
+#include "strix/residual_precision_route.hpp"
 #include <array>
 #include <iostream>
 #include <map>
@@ -625,6 +627,107 @@ void provenance_restart() {
 }
 #endif
 }
+// decode_f32_residual route admission: one resolver for the CLI, the server and MTP (strix/residual_precision_route.hpp).
+void residual_precision_routes() {
+    namespace rp = strix::residual_precision;
+    // Resolver: off is untouched; the serial decode and the serial MTP verify carry the layout; every organisation that
+    // reads the canonical streams or decodes several rows declines with its own reason.
+    rp::RouteShape serial;
+    serial.parallel_hyper_mix = true;
+    check(rp::resolve(false, serial).outcome == rp::Outcome::off && rp::resolve(false, serial).reason.empty(), "off row is untouched");
+    check(rp::resolve(true, serial).fp32() && rp::resolve(true, serial).route == "cli-serial", "serial decode admits FP32");
+    auto mtp = serial;
+    mtp.mtp = true;
+    check(rp::resolve(true, mtp).fp32() && rp::resolve(true, mtp).route == "cli-mtp-serial", "serial MTP verify admits FP32");
+    auto http = mtp;
+    http.http_serve = true;
+    check(rp::resolve(true, http).outcome == rp::resolve(true, mtp).outcome && rp::resolve(true, http).route == "http-mtp-serial",
+          "the same shape decides the same on the server");
+    const std::pair<bool rp::RouteShape::*, std::string_view> organisations[] = {
+        {&rp::RouteShape::deferred_hc_norm, "deferred HC normalisation"}, {&rp::RouteShape::hc_next_tile_prefetch, "next-tile"},
+        {&rp::RouteShape::fast_prompt_components, "fast prompt"}, {&rp::RouteShape::known_prefix_window, "known-prefix window"},
+        {&rp::RouteShape::known_prefix_prefill_rows, "prefill rows"}, {&rp::RouteShape::prompt_lookup, "prompt-lookup"},
+        {&rp::RouteShape::http_batch_slots, "HTTP batch slots"}, {&rp::RouteShape::mtp_cohort, "MTP cohort"},
+        {&rp::RouteShape::mtp_target_windows, "MTP target verify windows"}};
+    for (const auto& [field, needle] : organisations) {
+        auto shape = mtp;
+        shape.*field = true;
+        const auto decision = rp::resolve(true, shape);
+        check(decision.outcome == rp::Outcome::declined && decision.reason.find(needle) != std::string_view::npos,
+              "each canonical-only organisation declines with its own reason");
+        shape.http_serve = true;
+        check(rp::resolve(true, shape).reason == decision.reason, "CLI and server decline with the same reason");
+    }
+    auto mixer = serial;
+    mixer.parallel_hyper_mix = false;
+    check(rp::resolve(true, mixer).reason == "the serial HC mixer", "serial HC mixer keeps its earlier reason");
+    auto cuda = serial;
+    cuda.backend = rp::Backend::cuda;
+    check(rp::resolve(true, cuda).outcome == rp::Outcome::declined && rp::resolve(true, cuda).route == "cuda-cli",
+          "CUDA declines until its HC/router stream trait exists");
+
+    // Options binding (the entry both the command line and the server run).
+    const Env on{{"STRIX_QWEN_DECODE_F32_RESIDUAL", "1"}};
+    pr::Inputs in;
+    in.env = lookup(on);
+    const auto fast = pr::resolve(strix::profile::Name::fast, in);
+    check(fast.find("decode_f32_residual") && fast.find("decode_f32_residual")->value == "1", "fast resolves the opt-in row");
+    auto base = parse({"decoder","model.gguf","1"});
+    base.parallel_hyper_mix = true;
+    base.product_profile = fast;
+    base.qwen_decode_f32_residual = true;
+    const auto run = [](dc::Options o, bool deferred = false) {
+        const auto decision = dc::resolve_decode_f32_residual(o, deferred, false);
+        return std::pair{decision, o};
+    };
+    const auto [cli, cli_o] = run(base);
+    check(cli.fp32() && cli_o.qwen_decode_f32_residual && cli_o.qwen_decode_f32_residual_route == "cli-serial" &&
+          cli_o.qwen_decode_f32_residual_reason.empty() && cli_o.product_profile.find("decode_f32_residual")->value == "1",
+          "CLI serial decode keeps the row on");
+    auto mtp_o = base;
+    mtp_o.mtp.enabled = true;
+    check(run(mtp_o).first.fp32(), "MTP without target windows verifies serially with FP32");
+    mtp_o.mtp.window_rows = 4U;
+    const auto [windows, windows_o] = run(mtp_o);
+    const auto* declined_row = windows_o.product_profile.find("decode_f32_residual");
+    check(!windows.fp32() && !windows_o.qwen_decode_f32_residual && windows_o.qwen_decode_f32_residual_reason.find("verify windows") != std::string::npos &&
+          declined_row->status == strix::profile::Status::off && declined_row->value == "0" && declined_row->target == "1",
+          "MTP target windows decline and the receipt records the row off");
+    auto served = mtp_o;
+    served.http_serve = true;
+    served.known_prefix_window = true;  // the server route always builds the known-prefix windows
+    auto cli_windowed = mtp_o;
+    cli_windowed.known_prefix_window = true;
+    check(run(served).first.reason == run(cli_windowed).first.reason && run(served).first.reason == "the known-prefix window",
+          "the server and the CLI tiled route decline with the same reason");
+    auto batch = base;
+    batch.http_serve = true;
+    batch.http_batch = 4U;
+    check(run(batch).first.reason.find("HTTP batch slots") != std::string_view::npos, "HTTP batch slots decline");
+    check(run(base, true).first.reason == "the deferred HC normalisation", "deferred HC norm declines");
+    auto off = base;
+    off.qwen_decode_f32_residual = false;
+    const auto [none, none_o] = run(off);
+    check(none.outcome == strix::residual_precision::Outcome::off && none_o.qwen_decode_f32_residual_route.empty() &&
+          none_o.product_profile.find("decode_f32_residual")->value == "1", "an off flag leaves the options untouched");
+
+    // Identities: golden tags and cache argv change only while the layout is on.
+    auto plain = parse({"decoder","model.gguf","1"});
+    check(dc::decode_lever_identity_tags(plain).empty(), "default golden identity keeps its bytes");
+    auto tagged = plain;
+    tagged.qwen_decode_f32_residual = true;
+    check(dc::decode_lever_identity_tags(tagged) == ":f32r", "FP32 residual keys the MTP golden");
+    const auto argv_on = dc::effective_prefill_argv(tagged);
+    check(argv_on != dc::effective_prefill_argv(plain) &&
+          std::find(argv_on.begin(), argv_on.end(), "fp32-residual-router-v1") != argv_on.end(),
+          "the cache argv never mixes the canonical and the FP32 residual layout");
+
+    // CUDA lists the row and never runs it.
+    const pr::Lever* cuda_row = nullptr;
+    for (const auto& lever : strix::qwen::cuda_profile::levers()) if (lever.name == "decode_f32_residual") cuda_row = &lever;
+    check(cuda_row && cuda_row->builtin == "0" && !cuda_row->runnable[0] && !cuda_row->runnable[1] && !cuda_row->runnable[2] &&
+          !cuda_row->runnable[3], "the CUDA table lists decode_f32_residual as not runnable");
+}
 int main(int argc, char** argv) try {
 #ifndef _WIN32
     if (argc == 2 && std::string_view(argv[1]) == "--restart-child") return restart_child();
@@ -633,6 +736,7 @@ int main(int argc, char** argv) try {
     (void)argc; (void)argv;
 #endif
     product(); resolver(); provisional_resolution(); cli_and_receipts(); q6p_promotion(); native_switch_and_yarn(); declined_provenance(); identity();
+    residual_precision_routes();
     std::cout << checks << " profile checks passed\n";
     return 0;
 } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

@@ -666,6 +666,10 @@ Its “would be” assessment has no qualification authority. The ordinary gate 
 before diagnostic I/O. The diagnostic reads a regular file and emits at most 4 KiB to stderr on a best-effort basis.
 If stderr aliases a gate input or output, the diagnostic is refused and a one-line notice goes to a separate terminal
 when available.
+The full-stderr-pipe tests fill an OS pipe through `fill_pipe` in `test_gate_v2.py`: `os.set_blocking` where the
+Python provides it for pipes, otherwise the Windows pipe handle mode (`PIPE_NOWAIT`), restored to blocking before the
+gate runs. They run on POSIX and on Windows Python 3.10+; `FullPipeFixture` covers a writer blocked on the full pipe,
+its exit after a bounded drain and its error once the reader is closed.
 The independent frozen R4 ledger uses the [pinned plan and run receipts](#frozen-r4-qualification).
 
 ### TURBO tier: `qual --tier turbo`

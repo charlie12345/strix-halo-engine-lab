@@ -625,6 +625,7 @@ inline std::uint64_t packed_matrix_bytes(MatrixFormat format, const PackedMatrix
     case MatrixFormat::mxfp8: row = PackedOperand<MatrixFormat::mxfp8>::row_bytes(columns); break;
     case MatrixFormat::sp3: row = PackedOperand<MatrixFormat::sp3>::row_bytes(columns); break;
     case MatrixFormat::affine4: row = PackedOperand<MatrixFormat::affine4>::row_bytes(columns); break;
+    default: throw std::invalid_argument("packed_matrix_bytes: not a packed microscaled matrix format");
     }
     return std::uint64_t{matrix.rows} * row;
 }
@@ -635,6 +636,7 @@ inline const char* matrix_format_name(MatrixFormat format) {
     case MatrixFormat::mxfp8: return "mxfp8";
     case MatrixFormat::sp3: return "sp3";
     case MatrixFormat::affine4: return "affine4";
+    default: break;
     }
     return "unknown";
 }

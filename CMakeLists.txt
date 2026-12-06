@@ -159,12 +159,22 @@ option(STRIX_BACKEND_CPU "Build the CPU backend scaffold (src/cpu) and its host 
 option(STRIX_USE_OPENSSL_SHA256 "Use OpenSSL for full-file SHA-256 verification" OFF)
 option(STRIX_CHECK_KERNEL_SCRATCH "Fail the build when a kernel's private scratch/spills exceed tools/kernel_scratch_allowance.txt (known kernels: their record in tools/kernel_scratch_known.txt)" OFF)
 # Post-build check of every amdgcn code object linked into target (tools/check_kernel_scratch.py).
+# Records measured on one toolchain only (e.g. tools/kernel_scratch_known_node.txt for the ROCm node build of the
+# Q4K A8 options): they cover those kernels, never enter the known-list growth check.
+set(STRIX_KERNEL_SCRATCH_TOOLCHAIN_KNOWN "" CACHE STRING "Extra toolchain-only scratch records (list of files)")
 function(strix_check_kernel_scratch target)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    set(toolchain_known)
+    foreach(file IN LISTS STRIX_KERNEL_SCRATCH_TOOLCHAIN_KNOWN)
+        if(NOT IS_ABSOLUTE "${file}")
+            set(file "${CMAKE_SOURCE_DIR}/${file}")
+        endif()
+        list(APPEND toolchain_known --known-toolchain "${file}")
+    endforeach()
     add_custom_command(TARGET ${target} POST_BUILD
         COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_SOURCE_DIR}/tools/check_kernel_scratch.py --quiet
             --allowance ${CMAKE_SOURCE_DIR}/tools/kernel_scratch_allowance.txt
-            --known ${CMAKE_SOURCE_DIR}/tools/kernel_scratch_known.txt $<TARGET_FILE:${target}>
+            --known ${CMAKE_SOURCE_DIR}/tools/kernel_scratch_known.txt ${toolchain_known} $<TARGET_FILE:${target}>
         COMMENT "Kernel scratch/spill check: ${target}" VERBATIM)
 endfunction()
 option(STRIX_HIP_COMPACT_PREFILL_STORAGE "Build the opt-in BF16 prefill workspace kernel forms (STRIX_QPF2K_COMPACT_INPUTS, STRIX_GDN_PREFILL_BF16_WORKSPACE; strix/compact_prefill_storage.hpp)" OFF)

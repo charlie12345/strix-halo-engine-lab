@@ -1,6 +1,7 @@
 A deepseek41-pair fast attention_f16wmma=0 s3
 A deepseek41-pair fast moe_relaxed=0 s3
 A deepseek41-pair fast dense_f16=0 s3
+A deepseek41-pair fast prompt_q8_f16=0 s3
 A deepseek41-pair fast fast_prefill=0 s3
 A deepseek41-pair fast dense_min_rows=128 s3
 A deepseek41-pair fast d1_prefill=0 s4
@@ -15,6 +16,7 @@ A deepseek41-pair fast prefill_fp16_dense_lt=0 s3
 A deepseek41-pair turbo attention_f16wmma=0 s3
 A deepseek41-pair turbo moe_relaxed=0 s3
 A deepseek41-pair turbo dense_f16=0 s3
+A deepseek41-pair turbo prompt_q8_f16=0 s3
 A deepseek41-pair turbo fast_prefill=0 s3
 A deepseek41-pair turbo dense_min_rows=128 s3
 A deepseek41-pair turbo d1_prefill=0 s4
@@ -130,6 +132,7 @@ A hy4-hip fast pf_a8_producer=1 s3
 A hy4-hip fast q8_store_epilogue=1 s3
 A hy4-hip fast moe_route_bf16=0 s4
 A hy4-hip fast pf_store_epilogue=1 s3
+A hy4-hip fast prompt_q8_f16=0 s3
 A hy4-hip turbo prompt_rows=0 s4
 A hy4-hip turbo head_q8=0 s4
 A hy4-hip turbo pf_mha=0 s4
@@ -139,6 +142,7 @@ A hy4-hip turbo pf_a8_producer=1 s3
 A hy4-hip turbo q8_store_epilogue=1 s3
 A hy4-hip turbo moe_route_bf16=0 s4
 A hy4-hip turbo pf_store_epilogue=1 s3
+A hy4-hip turbo prompt_q8_f16=0 s3
 A inkling2-mini fast inkling2-mini-moe-w4a4@1=0 s4
 A inkling2-mini fast inkling2-mini-combine-down-image@1=0 s3
 A inkling2-mini fast inkling2-mini-prepared-round-fold@1=1 s0
@@ -950,6 +954,7 @@ G hy4 fast d0 t0 ctx=0 pf_a8_producer=1 s3
 G hy4 fast d0 t0 ctx=0 q8_store_epilogue=1 s3
 G hy4 fast d0 t0 ctx=0 moe_route_bf16=0 s4
 G hy4 fast d0 t0 ctx=0 pf_store_epilogue=1 s3
+G hy4 fast d0 t0 ctx=0 prompt_q8_f16=0 s3
 G hy4 fast d0 t0 ctx=4096 prompt_rows=0 s4
 G hy4 fast d0 t0 ctx=4096 head_q8=0 s4
 G hy4 fast d0 t0 ctx=4096 pf_mha=0 s4
@@ -959,6 +964,7 @@ G hy4 fast d0 t0 ctx=4096 pf_a8_producer=1 s3
 G hy4 fast d0 t0 ctx=4096 q8_store_epilogue=1 s3
 G hy4 fast d0 t0 ctx=4096 moe_route_bf16=0 s4
 G hy4 fast d0 t0 ctx=4096 pf_store_epilogue=1 s3
+G hy4 fast d0 t0 ctx=4096 prompt_q8_f16=0 s3
 G hy4 fast d0 t0 ctx=8192 prompt_rows=0 s4
 G hy4 fast d0 t0 ctx=8192 head_q8=0 s4
 G hy4 fast d0 t0 ctx=8192 pf_mha=0 s4
@@ -968,6 +974,7 @@ G hy4 fast d0 t0 ctx=8192 pf_a8_producer=1 s3
 G hy4 fast d0 t0 ctx=8192 q8_store_epilogue=1 s3
 G hy4 fast d0 t0 ctx=8192 moe_route_bf16=0 s4
 G hy4 fast d0 t0 ctx=8192 pf_store_epilogue=1 s3
+G hy4 fast d0 t0 ctx=8192 prompt_q8_f16=0 s3
 G hy4 fast d0 t0 ctx=32768 prompt_rows=0 s4
 G hy4 fast d0 t0 ctx=32768 head_q8=0 s4
 G hy4 fast d0 t0 ctx=32768 pf_mha=0 s4
@@ -977,6 +984,7 @@ G hy4 fast d0 t0 ctx=32768 pf_a8_producer=1 s3
 G hy4 fast d0 t0 ctx=32768 q8_store_epilogue=1 s3
 G hy4 fast d0 t0 ctx=32768 moe_route_bf16=0 s4
 G hy4 fast d0 t0 ctx=32768 pf_store_epilogue=1 s3
+G hy4 fast d0 t0 ctx=32768 prompt_q8_f16=0 s3
 G hy4 fast d0 t1 ctx=0 prompt_rows=0 s4
 G hy4 fast d0 t1 ctx=0 head_q8=0 s4
 G hy4 fast d0 t1 ctx=0 pf_mha=0 s4
@@ -986,6 +994,7 @@ G hy4 fast d0 t1 ctx=0 pf_a8_producer=1 s3
 G hy4 fast d0 t1 ctx=0 q8_store_epilogue=1 s3
 G hy4 fast d0 t1 ctx=0 moe_route_bf16=0 s4
 G hy4 fast d0 t1 ctx=0 pf_store_epilogue=1 s3
+G hy4 fast d0 t1 ctx=0 prompt_q8_f16=0 s3
 G hy4 fast d0 t1 ctx=4096 prompt_rows=0 s4
 G hy4 fast d0 t1 ctx=4096 head_q8=0 s4
 G hy4 fast d0 t1 ctx=4096 pf_mha=0 s4
@@ -995,6 +1004,7 @@ G hy4 fast d0 t1 ctx=4096 pf_a8_producer=1 s3
 G hy4 fast d0 t1 ctx=4096 q8_store_epilogue=1 s3
 G hy4 fast d0 t1 ctx=4096 moe_route_bf16=0 s4
 G hy4 fast d0 t1 ctx=4096 pf_store_epilogue=1 s3
+G hy4 fast d0 t1 ctx=4096 prompt_q8_f16=0 s3
 G hy4 fast d0 t1 ctx=8192 prompt_rows=0 s4
 G hy4 fast d0 t1 ctx=8192 head_q8=0 s4
 G hy4 fast d0 t1 ctx=8192 pf_mha=0 s4
@@ -1004,6 +1014,7 @@ G hy4 fast d0 t1 ctx=8192 pf_a8_producer=1 s3
 G hy4 fast d0 t1 ctx=8192 q8_store_epilogue=1 s3
 G hy4 fast d0 t1 ctx=8192 moe_route_bf16=0 s4
 G hy4 fast d0 t1 ctx=8192 pf_store_epilogue=1 s3
+G hy4 fast d0 t1 ctx=8192 prompt_q8_f16=0 s3
 G hy4 fast d0 t1 ctx=32768 prompt_rows=0 s4
 G hy4 fast d0 t1 ctx=32768 head_q8=0 s4
 G hy4 fast d0 t1 ctx=32768 pf_mha=0 s4
@@ -1013,6 +1024,7 @@ G hy4 fast d0 t1 ctx=32768 pf_a8_producer=1 s3
 G hy4 fast d0 t1 ctx=32768 q8_store_epilogue=1 s3
 G hy4 fast d0 t1 ctx=32768 moe_route_bf16=0 s4
 G hy4 fast d0 t1 ctx=32768 pf_store_epilogue=1 s3
+G hy4 fast d0 t1 ctx=32768 prompt_q8_f16=0 s3
 G hy4 fast d1 t0 ctx=0 prompt_rows=4096 s0
 G hy4 fast d1 t0 ctx=0 head_q8=1 s0
 G hy4 fast d1 t0 ctx=0 pf_mha=1 s0
@@ -1022,6 +1034,7 @@ G hy4 fast d1 t0 ctx=0 pf_a8_producer=1 s3
 G hy4 fast d1 t0 ctx=0 q8_store_epilogue=1 s3
 G hy4 fast d1 t0 ctx=0 moe_route_bf16=0 s4
 G hy4 fast d1 t0 ctx=0 pf_store_epilogue=1 s3
+G hy4 fast d1 t0 ctx=0 prompt_q8_f16=0 s3
 G hy4 fast d1 t0 ctx=4096 prompt_rows=4096 s0
 G hy4 fast d1 t0 ctx=4096 head_q8=1 s0
 G hy4 fast d1 t0 ctx=4096 pf_mha=1 s0
@@ -1031,6 +1044,7 @@ G hy4 fast d1 t0 ctx=4096 pf_a8_producer=1 s3
 G hy4 fast d1 t0 ctx=4096 q8_store_epilogue=1 s3
 G hy4 fast d1 t0 ctx=4096 moe_route_bf16=0 s4
 G hy4 fast d1 t0 ctx=4096 pf_store_epilogue=1 s3
+G hy4 fast d1 t0 ctx=4096 prompt_q8_f16=0 s3
 G hy4 fast d1 t0 ctx=8192 prompt_rows=4096 s0
 G hy4 fast d1 t0 ctx=8192 head_q8=1 s0
 G hy4 fast d1 t0 ctx=8192 pf_mha=1 s0
@@ -1040,6 +1054,7 @@ G hy4 fast d1 t0 ctx=8192 pf_a8_producer=1 s3
 G hy4 fast d1 t0 ctx=8192 q8_store_epilogue=1 s3
 G hy4 fast d1 t0 ctx=8192 moe_route_bf16=0 s4
 G hy4 fast d1 t0 ctx=8192 pf_store_epilogue=1 s3
+G hy4 fast d1 t0 ctx=8192 prompt_q8_f16=0 s3
 G hy4 fast d1 t0 ctx=32768 prompt_rows=0 s4
 G hy4 fast d1 t0 ctx=32768 head_q8=1 s0
 G hy4 fast d1 t0 ctx=32768 pf_mha=0 s4
@@ -1049,6 +1064,7 @@ G hy4 fast d1 t0 ctx=32768 pf_a8_producer=1 s3
 G hy4 fast d1 t0 ctx=32768 q8_store_epilogue=1 s3
 G hy4 fast d1 t0 ctx=32768 moe_route_bf16=0 s4
 G hy4 fast d1 t0 ctx=32768 pf_store_epilogue=1 s3
+G hy4 fast d1 t0 ctx=32768 prompt_q8_f16=0 s3
 G hy4 fast d1 t1 ctx=0 prompt_rows=4096 s0
 G hy4 fast d1 t1 ctx=0 head_q8=1 s0
 G hy4 fast d1 t1 ctx=0 pf_mha=0 s4
@@ -1058,6 +1074,7 @@ G hy4 fast d1 t1 ctx=0 pf_a8_producer=1 s3
 G hy4 fast d1 t1 ctx=0 q8_store_epilogue=1 s3
 G hy4 fast d1 t1 ctx=0 moe_route_bf16=0 s4
 G hy4 fast d1 t1 ctx=0 pf_store_epilogue=1 s3
+G hy4 fast d1 t1 ctx=0 prompt_q8_f16=0 s3
 G hy4 fast d1 t1 ctx=4096 prompt_rows=4096 s0
 G hy4 fast d1 t1 ctx=4096 head_q8=1 s0
 G hy4 fast d1 t1 ctx=4096 pf_mha=0 s4
@@ -1067,6 +1084,7 @@ G hy4 fast d1 t1 ctx=4096 pf_a8_producer=1 s3
 G hy4 fast d1 t1 ctx=4096 q8_store_epilogue=1 s3
 G hy4 fast d1 t1 ctx=4096 moe_route_bf16=0 s4
 G hy4 fast d1 t1 ctx=4096 pf_store_epilogue=1 s3
+G hy4 fast d1 t1 ctx=4096 prompt_q8_f16=0 s3
 G hy4 fast d1 t1 ctx=8192 prompt_rows=4096 s0
 G hy4 fast d1 t1 ctx=8192 head_q8=1 s0
 G hy4 fast d1 t1 ctx=8192 pf_mha=0 s4
@@ -1076,6 +1094,7 @@ G hy4 fast d1 t1 ctx=8192 pf_a8_producer=1 s3
 G hy4 fast d1 t1 ctx=8192 q8_store_epilogue=1 s3
 G hy4 fast d1 t1 ctx=8192 moe_route_bf16=0 s4
 G hy4 fast d1 t1 ctx=8192 pf_store_epilogue=1 s3
+G hy4 fast d1 t1 ctx=8192 prompt_q8_f16=0 s3
 G hy4 fast d1 t1 ctx=32768 prompt_rows=0 s4
 G hy4 fast d1 t1 ctx=32768 head_q8=1 s0
 G hy4 fast d1 t1 ctx=32768 pf_mha=0 s4
@@ -1085,6 +1104,7 @@ G hy4 fast d1 t1 ctx=32768 pf_a8_producer=1 s3
 G hy4 fast d1 t1 ctx=32768 q8_store_epilogue=1 s3
 G hy4 fast d1 t1 ctx=32768 moe_route_bf16=0 s4
 G hy4 fast d1 t1 ctx=32768 pf_store_epilogue=1 s3
+G hy4 fast d1 t1 ctx=32768 prompt_q8_f16=0 s3
 G hy4 turbo d0 t0 ctx=0 prompt_rows=0 s4
 G hy4 turbo d0 t0 ctx=0 head_q8=0 s4
 G hy4 turbo d0 t0 ctx=0 pf_mha=0 s4
@@ -1094,6 +1114,7 @@ G hy4 turbo d0 t0 ctx=0 pf_a8_producer=1 s3
 G hy4 turbo d0 t0 ctx=0 q8_store_epilogue=1 s3
 G hy4 turbo d0 t0 ctx=0 moe_route_bf16=0 s4
 G hy4 turbo d0 t0 ctx=0 pf_store_epilogue=1 s3
+G hy4 turbo d0 t0 ctx=0 prompt_q8_f16=0 s3
 G hy4 turbo d0 t0 ctx=4096 prompt_rows=0 s4
 G hy4 turbo d0 t0 ctx=4096 head_q8=0 s4
 G hy4 turbo d0 t0 ctx=4096 pf_mha=0 s4
@@ -1103,6 +1124,7 @@ G hy4 turbo d0 t0 ctx=4096 pf_a8_producer=1 s3
 G hy4 turbo d0 t0 ctx=4096 q8_store_epilogue=1 s3
 G hy4 turbo d0 t0 ctx=4096 moe_route_bf16=0 s4
 G hy4 turbo d0 t0 ctx=4096 pf_store_epilogue=1 s3
+G hy4 turbo d0 t0 ctx=4096 prompt_q8_f16=0 s3
 G hy4 turbo d0 t0 ctx=8192 prompt_rows=0 s4
 G hy4 turbo d0 t0 ctx=8192 head_q8=0 s4
 G hy4 turbo d0 t0 ctx=8192 pf_mha=0 s4
@@ -1112,6 +1134,7 @@ G hy4 turbo d0 t0 ctx=8192 pf_a8_producer=1 s3
 G hy4 turbo d0 t0 ctx=8192 q8_store_epilogue=1 s3
 G hy4 turbo d0 t0 ctx=8192 moe_route_bf16=0 s4
 G hy4 turbo d0 t0 ctx=8192 pf_store_epilogue=1 s3
+G hy4 turbo d0 t0 ctx=8192 prompt_q8_f16=0 s3
 G hy4 turbo d0 t0 ctx=32768 prompt_rows=0 s4
 G hy4 turbo d0 t0 ctx=32768 head_q8=0 s4
 G hy4 turbo d0 t0 ctx=32768 pf_mha=0 s4
@@ -1121,6 +1144,7 @@ G hy4 turbo d0 t0 ctx=32768 pf_a8_producer=1 s3
 G hy4 turbo d0 t0 ctx=32768 q8_store_epilogue=1 s3
 G hy4 turbo d0 t0 ctx=32768 moe_route_bf16=0 s4
 G hy4 turbo d0 t0 ctx=32768 pf_store_epilogue=1 s3
+G hy4 turbo d0 t0 ctx=32768 prompt_q8_f16=0 s3
 G hy4 turbo d0 t1 ctx=0 prompt_rows=0 s4
 G hy4 turbo d0 t1 ctx=0 head_q8=0 s4
 G hy4 turbo d0 t1 ctx=0 pf_mha=0 s4
@@ -1130,6 +1154,7 @@ G hy4 turbo d0 t1 ctx=0 pf_a8_producer=1 s3
 G hy4 turbo d0 t1 ctx=0 q8_store_epilogue=1 s3
 G hy4 turbo d0 t1 ctx=0 moe_route_bf16=0 s4
 G hy4 turbo d0 t1 ctx=0 pf_store_epilogue=1 s3
+G hy4 turbo d0 t1 ctx=0 prompt_q8_f16=0 s3
 G hy4 turbo d0 t1 ctx=4096 prompt_rows=0 s4
 G hy4 turbo d0 t1 ctx=4096 head_q8=0 s4
 G hy4 turbo d0 t1 ctx=4096 pf_mha=0 s4
@@ -1139,6 +1164,7 @@ G hy4 turbo d0 t1 ctx=4096 pf_a8_producer=1 s3
 G hy4 turbo d0 t1 ctx=4096 q8_store_epilogue=1 s3
 G hy4 turbo d0 t1 ctx=4096 moe_route_bf16=0 s4
 G hy4 turbo d0 t1 ctx=4096 pf_store_epilogue=1 s3
+G hy4 turbo d0 t1 ctx=4096 prompt_q8_f16=0 s3
 G hy4 turbo d0 t1 ctx=8192 prompt_rows=0 s4
 G hy4 turbo d0 t1 ctx=8192 head_q8=0 s4
 G hy4 turbo d0 t1 ctx=8192 pf_mha=0 s4
@@ -1148,6 +1174,7 @@ G hy4 turbo d0 t1 ctx=8192 pf_a8_producer=1 s3
 G hy4 turbo d0 t1 ctx=8192 q8_store_epilogue=1 s3
 G hy4 turbo d0 t1 ctx=8192 moe_route_bf16=0 s4
 G hy4 turbo d0 t1 ctx=8192 pf_store_epilogue=1 s3
+G hy4 turbo d0 t1 ctx=8192 prompt_q8_f16=0 s3
 G hy4 turbo d0 t1 ctx=32768 prompt_rows=0 s4
 G hy4 turbo d0 t1 ctx=32768 head_q8=0 s4
 G hy4 turbo d0 t1 ctx=32768 pf_mha=0 s4
@@ -1157,6 +1184,7 @@ G hy4 turbo d0 t1 ctx=32768 pf_a8_producer=1 s3
 G hy4 turbo d0 t1 ctx=32768 q8_store_epilogue=1 s3
 G hy4 turbo d0 t1 ctx=32768 moe_route_bf16=0 s4
 G hy4 turbo d0 t1 ctx=32768 pf_store_epilogue=1 s3
+G hy4 turbo d0 t1 ctx=32768 prompt_q8_f16=0 s3
 G hy4 turbo d1 t0 ctx=0 prompt_rows=4096 s0
 G hy4 turbo d1 t0 ctx=0 head_q8=1 s0
 G hy4 turbo d1 t0 ctx=0 pf_mha=1 s0
@@ -1166,6 +1194,7 @@ G hy4 turbo d1 t0 ctx=0 pf_a8_producer=1 s3
 G hy4 turbo d1 t0 ctx=0 q8_store_epilogue=1 s3
 G hy4 turbo d1 t0 ctx=0 moe_route_bf16=0 s4
 G hy4 turbo d1 t0 ctx=0 pf_store_epilogue=1 s3
+G hy4 turbo d1 t0 ctx=0 prompt_q8_f16=0 s3
 G hy4 turbo d1 t0 ctx=4096 prompt_rows=4096 s0
 G hy4 turbo d1 t0 ctx=4096 head_q8=1 s0
 G hy4 turbo d1 t0 ctx=4096 pf_mha=1 s0
@@ -1175,6 +1204,7 @@ G hy4 turbo d1 t0 ctx=4096 pf_a8_producer=1 s3
 G hy4 turbo d1 t0 ctx=4096 q8_store_epilogue=1 s3
 G hy4 turbo d1 t0 ctx=4096 moe_route_bf16=0 s4
 G hy4 turbo d1 t0 ctx=4096 pf_store_epilogue=1 s3
+G hy4 turbo d1 t0 ctx=4096 prompt_q8_f16=0 s3
 G hy4 turbo d1 t0 ctx=8192 prompt_rows=4096 s0
 G hy4 turbo d1 t0 ctx=8192 head_q8=1 s0
 G hy4 turbo d1 t0 ctx=8192 pf_mha=1 s0
@@ -1184,6 +1214,7 @@ G hy4 turbo d1 t0 ctx=8192 pf_a8_producer=1 s3
 G hy4 turbo d1 t0 ctx=8192 q8_store_epilogue=1 s3
 G hy4 turbo d1 t0 ctx=8192 moe_route_bf16=0 s4
 G hy4 turbo d1 t0 ctx=8192 pf_store_epilogue=1 s3
+G hy4 turbo d1 t0 ctx=8192 prompt_q8_f16=0 s3
 G hy4 turbo d1 t0 ctx=32768 prompt_rows=0 s4
 G hy4 turbo d1 t0 ctx=32768 head_q8=1 s0
 G hy4 turbo d1 t0 ctx=32768 pf_mha=0 s4
@@ -1193,6 +1224,7 @@ G hy4 turbo d1 t0 ctx=32768 pf_a8_producer=1 s3
 G hy4 turbo d1 t0 ctx=32768 q8_store_epilogue=1 s3
 G hy4 turbo d1 t0 ctx=32768 moe_route_bf16=0 s4
 G hy4 turbo d1 t0 ctx=32768 pf_store_epilogue=1 s3
+G hy4 turbo d1 t0 ctx=32768 prompt_q8_f16=0 s3
 G hy4 turbo d1 t1 ctx=0 prompt_rows=4096 s0
 G hy4 turbo d1 t1 ctx=0 head_q8=1 s0
 G hy4 turbo d1 t1 ctx=0 pf_mha=0 s4
@@ -1202,6 +1234,7 @@ G hy4 turbo d1 t1 ctx=0 pf_a8_producer=1 s3
 G hy4 turbo d1 t1 ctx=0 q8_store_epilogue=1 s3
 G hy4 turbo d1 t1 ctx=0 moe_route_bf16=0 s4
 G hy4 turbo d1 t1 ctx=0 pf_store_epilogue=1 s3
+G hy4 turbo d1 t1 ctx=0 prompt_q8_f16=0 s3
 G hy4 turbo d1 t1 ctx=4096 prompt_rows=4096 s0
 G hy4 turbo d1 t1 ctx=4096 head_q8=1 s0
 G hy4 turbo d1 t1 ctx=4096 pf_mha=0 s4
@@ -1211,6 +1244,7 @@ G hy4 turbo d1 t1 ctx=4096 pf_a8_producer=1 s3
 G hy4 turbo d1 t1 ctx=4096 q8_store_epilogue=1 s3
 G hy4 turbo d1 t1 ctx=4096 moe_route_bf16=0 s4
 G hy4 turbo d1 t1 ctx=4096 pf_store_epilogue=1 s3
+G hy4 turbo d1 t1 ctx=4096 prompt_q8_f16=0 s3
 G hy4 turbo d1 t1 ctx=8192 prompt_rows=4096 s0
 G hy4 turbo d1 t1 ctx=8192 head_q8=1 s0
 G hy4 turbo d1 t1 ctx=8192 pf_mha=0 s4
@@ -1220,6 +1254,7 @@ G hy4 turbo d1 t1 ctx=8192 pf_a8_producer=1 s3
 G hy4 turbo d1 t1 ctx=8192 q8_store_epilogue=1 s3
 G hy4 turbo d1 t1 ctx=8192 moe_route_bf16=0 s4
 G hy4 turbo d1 t1 ctx=8192 pf_store_epilogue=1 s3
+G hy4 turbo d1 t1 ctx=8192 prompt_q8_f16=0 s3
 G hy4 turbo d1 t1 ctx=32768 prompt_rows=0 s4
 G hy4 turbo d1 t1 ctx=32768 head_q8=1 s0
 G hy4 turbo d1 t1 ctx=32768 pf_mha=0 s4
@@ -1229,6 +1264,7 @@ G hy4 turbo d1 t1 ctx=32768 pf_a8_producer=1 s3
 G hy4 turbo d1 t1 ctx=32768 q8_store_epilogue=1 s3
 G hy4 turbo d1 t1 ctx=32768 moe_route_bf16=0 s4
 G hy4 turbo d1 t1 ctx=32768 pf_store_epilogue=1 s3
+G hy4 turbo d1 t1 ctx=32768 prompt_q8_f16=0 s3
 H minimax fast msa_flash=1 router_wmma=1 bundle=1 id=prefill_msa=msa-flash-bf16-l40-v1;prefill_router=mm-pf-router-wmma-v1-l40-59;prefill_order=mmx-pf-linear-s1-v1
 H minimax fast msa_flash=1 s0
 H minimax fast msa_flash_layers=40-59 s1

@@ -28,7 +28,7 @@ void geometry() {
     const auto fp8 = r1::make_layer_plan(MatrixFormat::mxfp8, 288U, 160U, {2U, 4U});
     require(fp8 && fp8->format == MatrixFormat::mxfp8 && fp8->columns_gate_up == 2U &&
                 fp8->columns_down == 4U, "different layer descriptor");
-    require(!r1::make_layer_plan(static_cast<MatrixFormat>(-1), 288U, 160U), "invalid format");
+    require(!r1::make_layer_plan(static_cast<MatrixFormat>(0xFFU), 288U, 160U), "invalid format");
     require(!r1::make_layer_plan(MatrixFormat::nvfp4, 0U, 144U), "empty width");
     require(!r1::make_layer_plan(MatrixFormat::nvfp4, 288U, 144U, {3U, 4U}), "invalid device limit");
     require(!r1::valid({MatrixFormat::nvfp4, 288U, 16U, 4U, 1U}), "invalid plan geometry");

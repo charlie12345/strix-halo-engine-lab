@@ -15,6 +15,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include "strix/levers.hpp"
 
 namespace strix {
 namespace {
@@ -438,7 +439,7 @@ void launch_hip_mtp_input_fusion_draft(const HipMtpInputFusionRequest& r,void* r
     const auto* q8=reinterpret_cast<const unsigned char*>(r.packed_projection.address);
     const auto* q4=static_cast<const unsigned char*>(hip_mtp_draft_q4(q8));
     // STRIX_MTP_PROJ_ROWS=1|2|4: output rows per wave (each row's arithmetic is unchanged).
-    static const unsigned rows_per_wave=[]{const char* v=std::getenv("STRIX_MTP_PROJ_ROWS");
+    static const unsigned rows_per_wave=[]{const char* v=::strix::levers::raw("STRIX_MTP_PROJ_ROWS");
         const unsigned n=v?static_cast<unsigned>(std::atoi(v)):2U;return n==1U||n==4U?n:2U;}();
     const auto rows=[&]<unsigned R>(){
         const dim3 grid((r.hidden_size+8U*R-1U)/(8U*R));
@@ -489,7 +490,7 @@ template<class Rows> void launch_mtp_input_fusion_rows(std::span<const HipMtpInp
     hipLaunchKernelGGL(HIP_KERNEL_NAME(mtp_input_norms_rows<1024U,Rows>),dim3(2U,n),dim3(1024U),0U,stream,r,rows);
     hip_check(hipGetLastError(),"MTP input norms batch launch");
     // STRIX_MTP_DRAFT_BATCH_PROJ_GROUP=1|2|4: tokens per block (default 2).
-    static const unsigned group=[]{const char* v=std::getenv("STRIX_MTP_DRAFT_BATCH_PROJ_GROUP");
+    static const unsigned group=[]{const char* v=::strix::levers::raw("STRIX_MTP_DRAFT_BATCH_PROJ_GROUP");
         const unsigned g=v?static_cast<unsigned>(std::atoi(v)):2U;return g==1U||g==4U?g:2U;}();
     // Prompt priming: four output rows per wave on two-token groups (mtp_input_projections_batch R: 80 input and
     // 40 accumulator registers per lane). STRIX_MTP_PRIME_PROJ_ROWS=1 keeps one row per wave (cached, restart).

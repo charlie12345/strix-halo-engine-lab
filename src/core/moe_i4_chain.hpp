@@ -1,6 +1,7 @@
 #pragma once
 // Candidate FAST_I4 chain. Bindings name model geometry, row maps and nonlinear arithmetic;
 // all gather/transform/quantise, paired mainloops and output accumulation live on this core.
+#include "strix/levers.hpp"
 #include "tiled_core.hpp"
 #include "activation_quant.hpp"
 #include "linear_plan.hpp"
@@ -20,7 +21,7 @@ namespace strix::core::moe_i4 {
 inline constexpr unsigned kPlan2Rows = 64;
 // STRIX_MOE_I4_CHAIN=0|1 overrides the engine's default (def).
 inline bool enabled(bool def = false) {
-    const char* p = std::getenv("STRIX_MOE_I4_CHAIN");
+    const char* p = ::strix::levers::raw("STRIX_MOE_I4_CHAIN");
     if (!p || !*p) return def;
     if (std::strcmp(p, "0") == 0) return false;
     if (std::strcmp(p, "1") == 0) return true;
@@ -28,7 +29,7 @@ inline bool enabled(bool def = false) {
 }
 // STRIX_MOE_I4_CHAIN_GSAVE=0|1: paired gate kept in global FP32 scratch (1) or registers (0).
 inline bool gsave_enabled(bool def = true) {
-    const char* p = std::getenv("STRIX_MOE_I4_CHAIN_GSAVE");
+    const char* p = ::strix::levers::raw("STRIX_MOE_I4_CHAIN_GSAVE");
     if (!p || !*p) return def;
     if (std::strcmp(p, "0") == 0) return false;
     if (std::strcmp(p, "1") == 0) return true;

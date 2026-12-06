@@ -1,3 +1,4 @@
+#include "strix/levers.hpp"
 #include "strix/spec/mtp/mtp_window_controller.hpp"
 #include "strix/spec/mtp/mtp_batch_window_controller.hpp"
 #include "strix/serve/row_budget.hpp"
@@ -185,7 +186,7 @@ std::array<std::uint32_t,3> batch_key(std::span<const std::uint32_t> rows) {
 }
 }
 MtpBatchWindowController::Rule MtpBatchWindowController::rule_from_env(bool baseline) {
-    const char* v=std::getenv("STRIX_MTP_JOINT_PLAN");
+    const char* v=::strix::levers::raw("STRIX_MTP_JOINT_PLAN");
     if(!v && !baseline && mtp_serve_row_budget_enabled()) return parse_rule("budget");
     return v?parse_rule(v):parse_rule(baseline?"production":"calibrated-c3");
 }

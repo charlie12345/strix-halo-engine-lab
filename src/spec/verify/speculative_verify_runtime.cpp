@@ -1,3 +1,4 @@
+#include "strix/levers.hpp"
 #include "strix/host_phase_timing.hpp"
 #include <cstdlib>
 #include <cstdio>
@@ -259,7 +260,7 @@ namespace {
 struct WindowHostTiming {
     double admit = 0, preflight = 0, plan = 0, launch = 0, complete = 0; std::uint64_t windows = 0;
     double known_admit = 0, known_preflight = 0, known_plan = 0; std::uint64_t known = 0;
-    bool enabled = std::getenv("STRIX_WINDOW_TIMING") != nullptr;
+    bool enabled = ::strix::levers::raw("STRIX_WINDOW_TIMING") != nullptr;
     ~WindowHostTiming() {
         if (enabled && windows)
             std::fprintf(stderr, "window host timing: %llu windows, per window ms: admit %.3f preflight %.3f plan %.3f launch %.3f complete %.3f\n",
@@ -782,7 +783,7 @@ void KnownWindowRun::launch_step(std::size_t i) {
     // arithmetic, every row admitted as its one-row launch admits it) runs all rows in one launch when the form
     // takes them (buffers at one pitch); otherwise row by row below. Position readers, PLE, runtime steps, the
     // terminal head and a wrapped launcher (the MTP capture tap) stay per row. STRIX_WINDOW_ROW_LOOP_ROWS=0: per row.
-    static const bool rows_loops = [] { const char* v = std::getenv("STRIX_WINDOW_ROW_LOOP_ROWS"); return !v || v[0] != '0'; }();
+    static const bool rows_loops = [] { const char* v = ::strix::levers::raw("STRIX_WINDOW_ROW_LOOP_ROWS"); return !v || v[0] != '0'; }();
     if (rows_loops && !known_window_cohort_feature_off("rowloop") && rows > 1U && i + 1U != steps && !window_reads_position(step.reads_state) && step.op != SerialOp::ple &&
         !current_execution_telemetry()) {
         const CompiledStepLauncher* first = nullptr;

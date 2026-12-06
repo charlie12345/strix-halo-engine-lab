@@ -1550,7 +1550,13 @@ struct DevicePleHash {
     std::uint32_t ngram, heads_per_ngram, heads, width, eos;
     std::uint64_t multipliers[8], offsets[32], vocabularies[32];
 };
-__global__ void graph_ple_gather_kernel(DevicePleHash h, const std::uint16_t* table,
+// Resident table format of the captured gather (a trait of the one kernel; admission in
+// ple_resident_row_bytes). Q8_0 decodes with the shared Q8_0 element decoder and the BF16 RNE
+// epilogue of the host lookup; a non-finite block scale is refused through the graph status
+// (the host lookup throws for it), so both routes give the same gathered bits or no output.
+inline constexpr std::uint32_t kGraphPleTableScaleStatus = 64U;
+template <std::uint32_t TableType>
+__global__ void graph_ple_gather_kernel(DevicePleHash h, const void* table,
     const std::uint32_t* token, const std::uint64_t* position, const std::uint32_t* previous,
     std::uint16_t* gathered, std::uint32_t vocabulary, std::uint64_t context,
     std::uint32_t* status) {
@@ -1570,7 +1576,16 @@ __global__ void graph_ple_gather_kernel(DevicePleHash h, const std::uint16_t* ta
     auto mixed = values[0] * h.multipliers[0];
     for (std::uint32_t shift = 1; shift < ngram; ++shift) mixed ^= values[shift] * h.multipliers[shift];
     const auto row = mixed % h.vocabularies[head] + h.offsets[head];
-    gathered[element] = table[row * h.width + element % h.width];
+    const auto feature = element % h.width;
+    if constexpr (TableType == 30U) {
+        gathered[element] = static_cast<const std::uint16_t*>(table)[row * h.width + feature];
+    } else {
+        static_assert(TableType == 8U, "resident PLE gather admits BF16 and Q8_0 tables");
+        const auto* blocks = static_cast<const hip_ggml::Q8Block*>(table);
+        const auto scale = __half_as_ushort(blocks[row * (h.width / 32U) + feature / 32U].scale);
+        if ((scale & 0x7c00U) == 0x7c00U) { atomicOr(status, kGraphPleTableScaleStatus); return; }
+        gathered[element] = float_to_bf16(hip_ggml::q8_0_value(table, h.width, row, feature));
+    }
 }
 __global__ void graph_ple_history_kernel(const std::uint32_t* token, const std::uint64_t* position,
     const std::uint32_t* previous, std::uint32_t* next, std::uint32_t count,
@@ -1966,8 +1981,8 @@ void launch_ple(const ExecutionDispatchContext& context, void* user_data) {
     const auto* graph = current_hip_launch_context();
     if (graph && graph->graph_capture) {
         if (!config.enable_resident_graph || config.upload_pool || config.enable_owned_event_upload ||
-            tensors.table.manifest->ggml_type != 30)
-            throw std::invalid_argument("captured PLE requires opt-in resident BF16 table without host upload");
+            !ple_resident_row_bytes(tensors.table.manifest->ggml_type, hash_contract.head_dim))
+            throw std::invalid_argument("captured PLE requires opt-in resident BF16 or Q8_0 table without host upload");
         hash.row_count = hash_contract.head_count;
     } else {
     // STRIX_PLE_GAP_WITNESS: bracket this step's host gather on the stream (diagnostic only).
@@ -2101,15 +2116,17 @@ void launch_ple(const ExecutionDispatchContext& context, void* user_data) {
         gathered_view.bytes = workspace_layout.gathered_bytes;
         validate_graph_ple_bindings(hash_contract, graph->vocabulary_size, graph->context_tokens,
             *tensors.table.runtime, graph->arguments, graph->status, gathered_view,
-            graph->ngram_input, graph->ngram_output);
+            graph->ngram_input, graph->ngram_output, tensors.table.manifest->ggml_type);
         DevicePleHash h{};
         h.ngram = hash_contract.ngram_size; h.heads_per_ngram = hash_contract.heads_per_ngram;
         h.heads = hash_contract.head_count; h.width = hash_contract.head_dim; h.eos = hash_contract.eos_token_id;
         std::copy_n(hash_contract.multipliers.begin(), 8, h.multipliers);
         std::copy_n(hash_contract.head_offsets.begin(), 32, h.offsets);
         std::copy_n(hash_contract.head_vocab_sizes.begin(), 32, h.vocabularies);
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, graph_ple_gather_kernel, dim3((h.heads * h.width + 255U) / 256U), dim3(256),
-            0, graph->stream, h, reinterpret_cast<const std::uint16_t*>(tensors.table.runtime->address),
+        auto* const gather = tensors.table.manifest->ggml_type == 8U ? &graph_ple_gather_kernel<8U>
+                                                                       : &graph_ple_gather_kernel<30U>;
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, gather, dim3((h.heads * h.width + 255U) / 256U), dim3(256),
+            0, graph->stream, h, reinterpret_cast<const void*>(tensors.table.runtime->address),
             reinterpret_cast<const std::uint32_t*>(graph->arguments.memory.arena_base + graph->arguments.token_offset),
             hip_graph_position(), reinterpret_cast<const std::uint32_t*>(graph->ngram_input.arena_base),
             gathered, graph->vocabulary_size, graph->context_tokens, hip_graph_status());

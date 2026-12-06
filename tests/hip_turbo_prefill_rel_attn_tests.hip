@@ -9,6 +9,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -86,13 +87,29 @@ int run_case(unsigned first, unsigned rows, unsigned window, unsigned seed) {
     CHECK_HIP(hipMemcpy(kb.data(), ck[1], kb.size() * 2, hipMemcpyDeviceToHost));
     CHECK_HIP(hipMemcpy(&fa, fail[0], 4, hipMemcpyDeviceToHost));
     CHECK_HIP(hipMemcpy(&fb, fail[1], 4, hipMemcpyDeviceToHost));
+    bool grouped_equal = true;
+    if (strix::hip::arch::target_from_name(strix::hip::arch::detail::current_device_caps().arch) ==
+        strix::hip::arch::Target::Gfx1151) {
+        std::vector<float> grouped(q.size());
+        CHECK_HIP(hipMemset(fail[0], 0, sizeof(unsigned)));
+        const tp::Args args{dq, out[0], db, ds, fail[0], rows, kHeads, kExtent, first, window, Policy::kScaleLog2};
+        const dim3 grid(kKvHeads, (rows + tp::kBlockQ - 1U) / tp::kBlockQ);
+        tp::turbo_prefill_rel_attn_kernel<kDim, kGroup, tp::SlotKv, kGroup>
+            <<<grid, tp::kThreads * kGroup>>>(args, tp::SlotKv{ck[1], cv[1], kKvHeads, slots, false});
+        CHECK_HIP(hipGetLastError());
+        CHECK_HIP(hipMemcpy(grouped.data(), out[0], grouped.size() * sizeof(float), hipMemcpyDeviceToHost));
+        unsigned grouped_flag = 0;
+        CHECK_HIP(hipMemcpy(&grouped_flag, fail[0], sizeof(grouped_flag), hipMemcpyDeviceToHost));
+        grouped_equal = grouped_flag == 0U && std::memcmp(grouped.data(), b.data(), b.size() * sizeof(float)) == 0;
+        std::printf("TURBO_PREFILL grouped/per-head bytes: %s\n", grouped_equal ? "equal" : "DIFF");
+    }
     double worst = 0.0, sum = 0.0;
     for (std::size_t i = 0; i < a.size(); ++i) {
         const double d = std::fabs(double(a[i]) - b[i]);
         worst = std::fmax(worst, std::isfinite(d) ? d : 1e30);
         sum += d;
     }
-    const bool ok = fa == 0U && fb == 0U && ka == kb && worst < 3e-2;
+    const bool ok = fa == 0U && fb == 0U && ka == kb && worst < 3e-2 && grouped_equal;
     std::printf("TURBO_PREFILL first=%u rows=%u window=%u: max|turbo-incumbent|=%.3g mean=%.3g fail=%u/%u kv=%s %s\n",
                 first, rows, window, worst, sum / double(a.size()), fa, fb, ka == kb ? "same" : "DIFF",
                 ok ? "PASS" : "FAIL");

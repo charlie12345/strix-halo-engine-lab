@@ -20,7 +20,7 @@ namespace pipe = r1::pipe;
 namespace native = device::native;
 using r1::packed::MatrixFormat;
 // The bound model's top_k (cuda/core/moe_r1_bound.hpp): pipe and reference rows run the same routes.
-constexpr unsigned kTopK = ::strix::cuda::core::r1_bound::kInklingTopK;
+constexpr unsigned kTopK = ::strix::cuda::core::r1_bound::kStepTopK;
 
 template <MatrixFormat Format, bool Gate, bool Pipe>
 int enqueue(void* binding, void* queue) {

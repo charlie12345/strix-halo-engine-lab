@@ -1,4 +1,6 @@
 #include "cuda/core/moe_trellis.cuh"
+#include "strix/model/bind.hpp"
+#include "strix/model_data/glm_5_3_flash.hpp"
 #include "../operation_spec.hpp"
 #include "reference.hpp"
 #include <fstream>

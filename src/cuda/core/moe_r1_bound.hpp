@@ -1,13 +1,11 @@
 #pragma once
 // Top-k values the CUDA microscaled R1 packed step (moe_microscaled_step.cu) and pipe (moe_r1_pipe.cuh) are
-// instantiated for: the moe top_k of the models whose decode binds them, from their descriptors
-// (models/*.toml -> include/strix/model_data). Inkling is the bound model today (dims.top_k; its program checks
-// kExpertsPerToken == exec::cuda_decode::kPackedExpertsPerToken). A model with another top_k joins the set and
-// gets its own instantiation and identity; any other value declines (admits() false), never runs as another k.
+// instantiated for. The set is a kernel decision of the shared core; a model binds it from its engine adapter by
+// checking its descriptor's moe top_k against StepTopK::admits (bound today by src/inkling2/inkling2_mini_config.hpp,
+// whose kExpertsPerToken the decode lowering also checks against exec::cuda_decode::kPackedExpertsPerToken). A model
+// with another top_k joins the set and gets its own instantiation and identity; any other value declines (admits()
+// false), never runs as another k.
 // Host only.
-#include "strix/model/bind.hpp"
-#include "strix/model_data/inkling2_mini.hpp"
-
 #include <cstddef>
 #include <string_view>
 #include <type_traits>
@@ -27,8 +25,9 @@ struct TopKSet {
     }
 };
 
-inline constexpr unsigned kInklingTopK = model::narrow<unsigned>(model_data::inkling2_mini::dims::top_k);
-using StepTopK = TopKSet<kInklingTopK>;
+// The instantiated top_k (one member today).
+inline constexpr unsigned kStepTopK = 8U;
+using StepTopK = TopKSet<kStepTopK>;
 
 // The k of an identity token "k<digits>" delimited by '.' or '-' (for example "r1.k8.pipe",
 // "...-gate-up-r1-k8-pipe-v1"); 0 when absent. Lets a fixed identity string be checked against the bound top_k.

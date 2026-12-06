@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "strix/attn/head_shapes.hpp"
 #include "strix/gguf_reader.hpp"
 #include "strix/model/bind.hpp"
 #include "strix/model_data/qwen3_8_27b.hpp"
@@ -18,6 +19,13 @@ inline constexpr const char* kArchitecture = "qwen35";
 // Default dimensions come from models/qwen3.8-27b.toml (generated header, strix/model/bind.hpp); the loader still
 // checks them against the checkpoint metadata.
 namespace toml = strix::model_data::qwen3_8_27b;
+
+// Engine binding of the shared native CUDA attention path (strix/attn/head_shapes.hpp): the full-attention row of
+// this model is a member of the compiled native width and group capacity.
+static_assert(attn::head_shapes::native_admits(model::narrow<std::uint32_t>(toml::attention::full::head_dim),
+                                               model::narrow<std::uint32_t>(toml::attention::full::heads),
+                                               model::narrow<std::uint32_t>(toml::attention::full::kv_heads)),
+              "Qwen3.8-27B full attention is outside the shared native path");
 
 enum class LayerKind : std::uint8_t { gated_delta_net, full_attention };
 

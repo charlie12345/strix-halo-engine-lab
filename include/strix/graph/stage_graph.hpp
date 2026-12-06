@@ -88,23 +88,39 @@ struct FormatRule {
     std::span<const std::uint32_t> layers = {};  // empty = every layer
 };
 
-struct StageGraph {
-    std::span<const StageDecl> before = {}, layer = {}, after = {};
-    std::vector<Traits> layers = {};              // one trait word per trunk layer
-    std::span<const FormatRule> formats = {};     // later rules win
-    std::uint32_t select_after = 0, group = 0;  // sparse attention position regimes (0 = none)
+// One scheduled visit of the trunk table: physical layer, its pass, and the trait word of THAT visit (looped models
+// repeat a core of layers; a stage guarded on the pass is active on some visits of a layer only).
+struct Visit {
+    std::uint32_t layer = 0, pass = 0;
+    Traits traits = 0;
+    friend bool operator==(const Visit&, const Visit&) = default;
 };
 
-// One instantiated stage: table, index in it, layer (-1 = before / after), resolved format.
+struct StageGraph {
+    std::span<const StageDecl> before = {}, layer = {}, after = {};
+    std::vector<Traits> layers = {};              // one trait word per trunk layer (pass 0)
+    std::span<const FormatRule> formats = {};     // later rules win
+    std::uint32_t select_after = 0, group = 0;  // sparse attention position regimes (0 = none)
+    // Declared visit order (last member: positional initializers stay valid). Empty = identity schedule: each layer
+    // once, pass 0, traits = layers[layer].
+    std::vector<Visit> visits = {};
+};
+
+// One instantiated stage: table, index in it, physical layer (-1 = before / after), its pass, resolved format.
 struct Instance {
     const StageDecl* decl = nullptr;
     std::int32_t layer = -1;
     Format format = Format::none;
+    std::uint32_t pass = 0;  // visit pass of `layer` (0 outside looped schedules and for edge stages)
 };
 
+// The visits one step walks: g.visits, or the identity schedule over g.layers.
+[[nodiscard]] std::vector<Visit> visits(const StageGraph& g);
 [[nodiscard]] bool active(const StageGraph& g, const StageDecl& s, std::int32_t layer, std::uint32_t slot);
+// Guard of one visit (its own trait word; edge stages: traits 0).
+[[nodiscard]] bool active(const StageGraph& g, const StageDecl& s, Traits traits, std::uint32_t slot);
 [[nodiscard]] Format format_of(const StageGraph& g, std::string_view tensor, std::int32_t layer);
-// The stages one decode step at `slot` executes, in declaration order (before, layers, after).
+// The stages one decode step at `slot` executes, in declaration order (before, visits in schedule order, after).
 [[nodiscard]] std::vector<Instance> instances(const StageGraph& g, std::uint32_t slot);
 // Weight bytes read by one launch over `rows` token rows sharing it (items read once per distinct item; rows = 1: step).
 [[nodiscard]] std::uint64_t bytes(const Instance& s);

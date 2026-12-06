@@ -61,6 +61,15 @@ std::uint64_t declaration_identity(const graph::StageGraph& graph, std::string_v
     }
     hash.integer(graph.layers.size());
     for (const auto traits : graph.layers) hash.integer(traits);
+    if (!graph.visits.empty()) {  // looped schedules only: identity schedules keep their hash
+        hash.field("visits");
+        hash.integer(graph.visits.size());
+        for (const auto& visit : graph.visits) {
+            hash.integer(visit.layer);
+            hash.integer(visit.pass);
+            hash.integer(visit.traits);
+        }
+    }
     hash.integer(graph.formats.size());
     for (const auto& format : graph.formats) {
         hash.field(format.tensor);
@@ -93,6 +102,7 @@ std::uint64_t execution_identity(const Program& program, std::uint64_t declarati
         hash.field(stage.id);
         hash.integer(static_cast<std::uint32_t>(stage.layer));
         hash.enumerator(stage.format);
+        if (stage.pass != 0U) hash.integer(stage.pass);
     }
     hash.integer(program.launches.size());
     for (const auto& launch : program.launches) {
@@ -233,7 +243,7 @@ std::vector<StageBinding> bind_stages(const graph::StageGraph& declaration, cons
             program.buffers.push_back({std::string(stage.out), generation, layout});
         }
         bindings.push_back(binding);
-        program.stages.push_back({std::string(stage.id), instance.layer, instance.format});
+        program.stages.push_back({std::string(stage.id), instance.layer, instance.format, instance.pass});
     }
     return bindings;
 }

@@ -47,8 +47,8 @@ struct Inkling2BindState {
 // and `state` outlive the returned binders.
 [[nodiscard]] std::vector<HipStageBinder> inkling2_stage_binders(const HipBindContext& context, const Inkling2BindState& state);
 
-// Visit of the request's first stage: the layer of its instance and the pass, counted as the instances of the same
-// stage and layer before it in the plan (the declaration's schedule repeats the core layers once per pass).
+// Visit of the request's first stage: the layer and pass of its instance (graph::instances walks the declared
+// schedule, so the looped core's layers carry pass 0, 1, 2).
 [[nodiscard]] Inkling2Visit inkling2_visit_of(const LaunchBindingRequest& request);
 
 } // namespace strix::exec

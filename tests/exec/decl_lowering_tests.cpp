@@ -13,7 +13,9 @@
 #include <array>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -107,8 +109,7 @@ struct Recorder final : ex::Inkling2StepCalls {
 };
 
 // The inkling2 plan binds with the production binders into one launch per production call, and running the launches
-// issues the calls of the resident forward's walk in its order (run / run_layer over the physical layers: today's
-// stage graph has no pass > 0 visit, F2).
+// issues the calls of the resident forward's walk in its order (run / run_layer over the 48 scheduled visits).
 void inkling2_program(const fs::path& root) {
     const auto decl = load(root, root / "models/spec/inkling2-mini.toml");
     const auto lowering = ex::lower(decl, ex::Backend::hip, strix::device::ArchMask::gfx1151);
@@ -121,17 +122,17 @@ void inkling2_program(const fs::path& root) {
     const ex::Inkling2BindState state{&calls};
     const auto& g = decl.graphs().front().stages;
     const auto plan = gr::launch_plan(g, 0U, 1U, gr::FusionPolicy{});
-    // F2 (u-tomlhip3 REPORT): the stage graph expands physical layers with pass-0 traits, so the pass > 0 stages are
-    // active on no layer and the Compiler refuses the declaration. Pinned here: this check flips when visits expand.
-    bool refused = false;
-    try {
+    // The stage graph walks the declared schedule (48 visits, per-visit traits): the looped declaration compiles.
+    check(g.visits.size() == decl.schedule.size() && g.visits.size() == 48U, "inkling2: one stage-graph visit per scheduled visit");
+    for (std::size_t i = 0; i < g.visits.size(); ++i)
+        check(g.visits[i].layer == decl.schedule[i].physical_layer && g.visits[i].pass == decl.schedule[i].pass,
+              "inkling2: stage-graph visits follow the schedule");
+    {
         ex::Compiler compiler(g, [](const ex::ProgramKey&, const gr::Instance&) { return ex::BufferLayout{ex::BufferStorage::arena, 16U, 0U}; },
                               ex::hip_stage_resolver(lowering, ex::inkling2_stage_binders(ctx, state)));
-        (void)compiler.compile(ex::ProgramKey{}, plan);
-    } catch (const std::invalid_argument& e) {
-        refused = std::string_view(e.what()).find("restore_core_entry") != std::string_view::npos;
+        const auto program = compiler.compile(ex::ProgramKey{}, plan);
+        check(program.launches.size() == plan.launches.size(), "inkling2: the looped program compiles every launch");
     }
-    check(refused, "inkling2: the compiler still refuses the looped declaration (F2); update this test when visits expand");
     // Bind every planned launch through the production resolver and run it (the arena plays no part: the walk owns
     // the images).
     const auto resolve = ex::hip_stage_resolver(lowering, ex::inkling2_stage_binders(ctx, state));
@@ -148,16 +149,23 @@ void inkling2_program(const fs::path& root) {
         ++launches;
     }
     std::vector<std::string> expected{"embed"};
-    for (std::int32_t l = 0; l < static_cast<std::int32_t>(g.layers.size()); ++l) {
-        const auto at = [&](std::string_view what) { expected.push_back(std::string(what) + " " + std::to_string(l) + ".0"); };
-        if (l == 6) at("save_core_entry");
-        if (l == 12) at("capture_boundary");
+    std::size_t attention_calls = 0;
+    for (const auto& visit : decl.schedule) {
+        const auto l = visit.physical_layer, p = visit.pass;
+        const auto at = [&](std::string_view what) {
+            expected.push_back(std::string(what) + " " + std::to_string(l) + "." + std::to_string(p));
+        };
+        if (l == 6 && p == 0) at("save_core_entry");
+        if (l == 6 && p > 0) at("restore_core_entry");
+        if (l == 12 && p < 2) at("capture_boundary");
         at("attention_input");
         at("attention");
+        ++attention_calls;
         if (l % 6 == 0) at("save_block");
         at("moe");
-        if (l == 17) at("capture_bank");
+        if (l == 17 && p < 2) at("capture_bank");
     }
+    check(attention_calls == 48U, "inkling2: 48 attention visits");
     for (const std::string_view tail : {"final_norm", "head", "pick"}) expected.emplace_back(tail);
     if (calls.log != expected) {
         for (std::size_t i = 0; i < std::max(calls.log.size(), expected.size()); ++i)
@@ -189,6 +197,43 @@ void same_graph(const fs::path& root) {
     check(fixture.stages.layers == spec.stages.layers, "inkling2 spec layer traits drifted from the fixture");
 }
 
+// save_block states the production block hand-over (run_layer, block_start): x goes to the block bank, conv_attn alone
+// becomes the residual (the attention call convolves into it; no add). Malformed `moves` are refused.
+void save_block_moves(const fs::path& root) {
+    const auto decl = load(root, root / "models/spec/inkling2-mini.toml");
+    const auto& rows = decl.graphs().front().rows;
+    const auto row = std::ranges::find_if(rows, [](const gr::StageFields& r) { return r.id == "save_block"; });
+    check(row != rows.end(), "inkling2: save_block declared");
+    const auto* moves = row->fields.find("moves") != row->fields.end() ?
+        std::get_if<md::Value::Table>(&row->fields.at("moves").data) : nullptr;
+    const auto target = [&](const char* from) -> std::string {
+        if (!moves || !moves->contains(from)) return {};
+        const auto* text = std::get_if<std::string>(&moves->at(from).data);
+        return text ? *text : std::string{};
+    };
+    check(moves && moves->size() == 2U && target("x") == "residual_bank" && target("conv_attn") == "residual",
+          "inkling2: save_block moves x -> residual_bank, conv_attn -> residual");
+    std::ifstream file(root / "models/spec/inkling2-mini.toml", std::ios::binary);
+    const std::string text{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+    constexpr std::string_view good = R"(moves = { x = "residual_bank", conv_attn = "residual" })";
+    check(text.find(good) != std::string::npos, "inkling2: save_block moves text");
+    const auto refused = [&](std::string_view replacement) {
+        auto copy = text;
+        copy.replace(copy.find(good), good.size(), replacement);
+        try {
+            (void)gr::inspect_model_decl(md::parse(copy, md::TableSyntax::root_array_tables),
+                                         gr::ModelDeclOptions{root / "data/graph/templates"});
+        } catch (const std::exception&) { return true; }
+        return false;
+    };
+    check(refused(R"(moves = { x = "residual_bank" })"), "moves must name every input");
+    check(refused(R"(moves = { x = "residual_bank", y = "residual" })"), "moves must name declared inputs");
+    check(refused(R"(moves = { x = "residual_bank", conv_attn = "residual_bank" })"), "one move must write out");
+    check(refused(R"(moves = { x = "residual", conv_attn = "residual" })"), "only one move into out");
+    check(!refused(good), "the declared moves load");
+    std::cout << "TOMLEXEC inkling2 save_block: x -> residual_bank, conv_attn -> residual\n";
+}
+
 void models_name_their_spec(const fs::path& root) {
     for (const std::string_view name : {"hy4-flash", "inkling2-mini"}) {
         const auto desc = md::load((root / "models" / (std::string(name) + ".toml")).string());
@@ -208,6 +253,7 @@ int main(int argc, char** argv) try {
     (void)lowered(root, "inkling2-mini", 7);
     inkling2_program(root);
     same_graph(root);
+    save_block_moves(root);
     models_name_their_spec(root);
     std::cout << "TOMLEXEC PASS hy4 + inkling2 specs lower onto the HIP catalogue\n";
     return 0;

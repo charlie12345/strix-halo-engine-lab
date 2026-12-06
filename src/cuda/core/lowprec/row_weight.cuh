@@ -683,7 +683,9 @@ inline cudaError_t prepare_q6p_row_weight(lp::RowWeightPlan plan, lp::DeviceCaps
     using detail::W6Scale;
     const bool post_decode = policy.decode == W6Scale::post, post_wide = policy.wide == W6Scale::post;
     const auto bind = [&]<lp::Format Input>() {
-        constexpr lp::GemmQContract contract{.a = {Input}, .output = fp32};
+        // A runtime constant: MSVC cannot evaluate the defaulted operand scale (Operand::scales) of this contract in a
+        // constant expression (C2131). Same value; the contract is only a host argument.
+        const lp::GemmQContract contract{.a = {Input}, .output = fp32};
         const auto status = detail::bind_row_weight_kernels(contract, plan, caps, request_pdl, output, reuse_min_blocks,
             post_decode ? row_weight_produce<Input, bf16, 1U, true, false, true> : row_weight_produce<Input, bf16, 1U, true>,
             reuse_min_blocks == 0U ? nullptr :
@@ -707,7 +709,7 @@ inline cudaError_t prepare_fp8_attention(lp::RowWeightPlan plan, lp::DeviceCaps 
     if (!caps.supports(lp::MatrixClass::fp8_e4m3)) return cudaErrorNotSupported;
     constexpr lp::GemmQContract contract{.a = lp::e4m3_row_weight, .b = lp::e4m3_row_weight,
                                          .output = lp::Format::fp32};
-    constexpr auto fp8 = lp::Format::fp8_e4m3;
+    [[maybe_unused]] constexpr auto fp8 = lp::Format::fp8_e4m3;  // MSVC C4189: read only as a template argument
     return detail::bind_row_weight_kernels(contract, plan, caps, request_pdl, output, reuse_min_blocks,
         detail::row_weight_produce<fp8, fp8>,
         reuse_min_blocks == 0U ? nullptr : detail::row_weight_produce<fp8, fp8, 2U>, false, true,

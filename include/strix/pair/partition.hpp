@@ -199,21 +199,11 @@ namespace detail {
             ffn.pool = m.experts;
             ffn.bytes = m.expert_bytes;
             ffn.extra_slot_bytes = m.shared_expert_bytes;
-            ffn.resident = expert_resident && m.expert_join == split::Join::slots;
-            if (m.expert_join == split::Join::slots) {
-                ffn.join = split::Join::slots;
-                ffn.join_bytes_per_row = m.join_bytes_per_row;
+            ffn.resident = expert_resident && (m.expert_join == split::Join::slots || m.expert_join == split::Join::reduce);
+            ffn.join = m.expert_join;
+            ffn.join_bytes_per_row = m.join_bytes_per_row;
+            if (m.expert_join == split::Join::slots)
                 ffn.extra_join_bytes = m.shared_expert_bytes > 0.0 ? m.join_bytes_per_row : 0.0;
-            } else {  // the ranks fold their experts' output into one partial row each: the join carries one row per rank
-                s.push_back(ffn);
-                ffn = split::Stage{};
-                ffn.name = "expert fold";
-                ffn.layer = l;
-                ffn.axis = split::Axis::columns;
-                ffn.units = 1U;
-                ffn.join = m.expert_join;
-                ffn.join_bytes_per_row = m.join_bytes_per_row;
-            }
         } else {
             ffn.name = "dense";
             ffn.axis = m.dense_units > 1U ? split::Axis::columns : split::Axis::replicated;

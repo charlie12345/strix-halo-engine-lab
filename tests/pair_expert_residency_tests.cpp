@@ -199,6 +199,34 @@ static void test_plan_pricing() {
     check(!p1.single.admissible && p1.chosen.form != split::Form::single, "split weights: single inadmissible");
 }
 
+static void test_resident_reduce() {
+    auto stage = slot_stage(true);
+    stage.extra_slot_bytes = stage.bytes;
+    stage.extra_join_bytes = stage.join_bytes_per_row;
+    const split::Pass pass{split::Regime::verify, 4U, 1U};
+    split::Costs cost{{200e6, 100e6}, {0.04, 1e6}, 0.0, false, true};
+    const auto slots = split::tensor(std::span{&stage, 1U}, pass, cost);
+    stage.join = split::Join::reduce;
+    const auto strict = split::tensor(std::span{&stage, 1U}, pass, cost);
+    check(!strict.exact && !strict.admissible, "resident reduce changes arithmetic without a reference fold");
+    cost.allow_fast = true;
+    const auto pair = split::tensor(std::span{&stage, 1U}, pass, cost);
+    const double trip = cost.link.ms(pass.rows * stage.join_bytes_per_row);
+    check(pair.admissible && !pair.exact && pair.trips == 1U && pair.link_ms == trip,
+          "resident reduce sends a full partial row per rank with one pair exchange");
+    check(pair.compute_ms == slots.compute_ms && pair.rank_bytes == slots.rank_bytes,
+          "the pair fold uses the same exact hypergeometric barrier and read shares as resident slots");
+    cost.rates.push_back(150e6);
+    cost.join_relay = true;
+    const auto three = split::tensor(std::span{&stage, 1U}, pass, cost);
+    stage.join = split::Join::slots;
+    const auto three_slots = split::tensor(std::span{&stage, 1U}, pass, cost);
+    check(three.admissible && !three.exact && three.trips == 3U && three.link_ms == trip + trip + trip,
+          "a relayed reduce keeps the partial row size through all three rounds");
+    check(three.compute_ms == three_slots.compute_ms && three.rank_bytes == three_slots.rank_bytes,
+          "the N-rank fold shares the marginal barrier bound with resident slots");
+}
+
 // Distinct experts per rank under an assignment (the byte-bound work unit) and whether every expert stays on one rank.
 static std::vector<std::uint32_t> distinct_loads(const std::vector<std::uint32_t>& ids, const std::vector<std::uint32_t>& at,
                                                  std::uint32_t bank, std::uint32_t ranks, bool& one_rank_per_expert) {
@@ -366,6 +394,7 @@ int main() {
     test_split_combine_bitwise();
     test_count_law();
     test_plan_pricing();
+    test_resident_reduce();
     test_hot_replicas();
     test_assign_dual();
     std::printf("%s: expert residency + resident slot plan (%d failure(s))\n", failures == 0 ? "PASS" : "FAIL", failures);

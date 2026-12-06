@@ -60,7 +60,7 @@ struct Stage {
     Join join = Join::none;            // exchange after the stage
     double join_bytes_per_row = 0.0;   // gather / reduce / pick: bytes of the joined row; slots: bytes of ONE slot row
     double extra_join_bytes = 0.0;     // slots: bytes per row of the always-present unit's output
-    bool resident = false;             // slots: each slot runs on the rank keeping its expert (needs pool, Join::slots)
+    bool resident = false;             // slots: each slot runs on the rank keeping its expert (needs pool and slots/reduce join)
 };
 
 enum class Regime : std::uint8_t { decode, verify, prefill };
@@ -153,8 +153,8 @@ inline void check(std::span<const Stage> stages, const Costs& c) {
         if (i && s.layer < stages[i - 1U].layer) throw std::invalid_argument("split: stages must be in layer order");
         if (s.bytes < 0.0 || s.bytes_per_row < 0.0 || s.ms_per_row < 0.0 || s.fixed_ms < 0.0 || s.join_bytes_per_row < 0.0)
             throw std::invalid_argument("split: negative cost");
-        if (s.resident && (s.axis != Axis::slots || s.join != Join::slots || s.pool < s.units || s.pool == 0U))
-            throw std::invalid_argument("split: a resident stage needs the slots axis, a slots join and a pool >= units");
+        if (s.resident && (s.axis != Axis::slots || (s.join != Join::slots && s.join != Join::reduce) || s.pool < s.units || s.pool == 0U))
+            throw std::invalid_argument("split: a resident stage needs the slots axis, a slots or reduce join and a pool >= units");
     }
 }
 // Exchanges in series that one join of `n` ranks costs. Two ranks: one symmetric swap. More: every pair of the mesh in
@@ -215,7 +215,8 @@ struct Calibration {
 // Tensor form over all ranks of `c.rates`: per stage each rank's share (split_units over the axis units; slots by
 // assign_slots), a barrier + exchange at every join. A resident slot stage on two ranks: the pool kept by rate
 // (experts::Residency::by_rates), the barrier = E[max over the ranks] over the hypergeometric count of the touched slots
-// rank 0 keeps; rank_bytes and the exchange use the expected counts. More than two ranks: the barrier is the marginal
+// rank 0 keeps; rank_bytes and slot-row exchanges use the expected counts. A reduce join sends one partial row per
+// input row and rank. More than two ranks: the barrier is the marginal
 // upper bound (expected_max_bound) and every join costs detail::join_rounds exchanges in series.
 [[nodiscard]] inline Estimate tensor(std::span<const Stage> stages, const Pass& p, const Costs& c) {
     detail::check(stages, c);
@@ -255,10 +256,13 @@ struct Calibration {
                 const double share = static_cast<double>(keep.count(static_cast<std::uint32_t>(r))) / static_cast<double>(s.pool);
                 e.rank_bytes[r] += static_cast<double>(touched) * share * s.bytes + (r == 0U ? s.extra_slot_bytes : 0.0) +
                                    s.bytes_per_row * rows * share;
-                sent_max = std::max(sent_max, rows * (static_cast<double>(s.units) * share * s.join_bytes_per_row +
-                                                      (r == 0U ? s.extra_join_bytes : 0.0)));
+                if (s.join == Join::slots)
+                    sent_max = std::max(sent_max, rows * (static_cast<double>(s.units) * share * s.join_bytes_per_row +
+                                                          (r == 0U ? s.extra_join_bytes : 0.0)));
             }
-            pass_link += detail::join_ms(n, c, sent_max, true);
+            const bool shares = s.join == Join::slots;
+            pass_link += detail::join_ms(n, c, shares ? sent_max : rows * s.join_bytes_per_row, shares);
+            if (!exact(s.join)) e.exact = false;
             e.trips += detail::join_rounds(n, c);
             continue;
         } else if (s.axis == Axis::slots) {
@@ -268,8 +272,9 @@ struct Calibration {
                 frac[r] = static_cast<double>(count[r]) / static_cast<double>(touched);
                 bytes[r] = static_cast<double>(count[r]) * s.bytes + (r == 0U ? s.extra_slot_bytes : 0.0) +
                            s.bytes_per_row * rows * frac[r];
-                // rows of the slots this rank computed (each row's selected slots spread like the touched set)
-                sent[r] = rows * (static_cast<double>(s.units) * frac[r] * s.join_bytes_per_row + (r == 0U ? s.extra_join_bytes : 0.0));
+                // Slots send the selected slot rows; a reduce sends this rank's partial output instead.
+                sent[r] = s.join == Join::reduce ? rows * s.join_bytes_per_row
+                    : rows * (static_cast<double>(s.units) * frac[r] * s.join_bytes_per_row + (r == 0U ? s.extra_join_bytes : 0.0));
             }
         } else {
             const auto f = tp::fractions(tp::split_units(s.units, c.rates));

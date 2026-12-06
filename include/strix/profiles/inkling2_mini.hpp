@@ -944,6 +944,8 @@ inline constexpr profile::Engine kMiniProfileWithoutSerialGate = [] {
 // HIP keeps the scheduling trial explicit pending mixed-workload receipts.
 inline constexpr std::string_view kMiniCoForward = "serve.chunked-prefill";
 inline constexpr std::string_view kMiniCoForwardIdentity = "phase-programs@2";
+inline constexpr std::string_view kMiniStageCoForwardIdentity = "stage-programs@1";
+enum class MiniCoForwardMode { off, phases, stages };
 inline constexpr std::array<profile::Lever, 1> kMiniCoForwardLevers{{
     {.name = kMiniCoForward, .env = "STRIX_INK_CO_FORWARD", .option = "",
      .value = {"", "1", "", "1"}, .builtin = "0", .kind = profile::Kind::bit_changing,
@@ -952,7 +954,7 @@ inline constexpr std::array<profile::Lever, 1> kMiniCoForwardLevers{{
                "declines the provisional column with a receipt (explicit =1 still runs); gate v2 mixed-workload "
                "identity pending",
      .provisional = {false, true, false, true},
-     .identity = {{{"0", "alternating@1"}, {"1", kMiniCoForwardIdentity}}}},
+     .identity = {{{"0", "alternating@1"}, {"1", kMiniCoForwardIdentity}, {"2", kMiniStageCoForwardIdentity}}}},
 }};
 inline constexpr std::string_view kMiniCoForwardCudaReceipt =
     "PROVISIONAL (gate v2 mixed-workload identity pending). Served RTX PRO 6000 sm_120, FAST, speculation off, "
@@ -974,10 +976,10 @@ inline constexpr profile::Engine kMiniCoForwardProfile{
 // `regime.backend` names the serving backend: the provisional FAST / TURBO cell binds where its startup row matches
 // (CUDA). On another backend the unset cell declines with a strix-decline/v1 line on `decline` (when given); an explicit
 // STRIX_INK_CO_FORWARD=1 still runs, =0 turns it off, EXACT never runs it.
-inline bool mini_co_forward_requested(profile::Name tier, const profile::Lookup& env = {},
-                                      const profile::Regime& regime = {}, std::ostream* decline = nullptr) {
+inline MiniCoForwardMode mini_co_forward_mode(profile::Name tier, const profile::Lookup& env = {},
+                                                const profile::Regime& regime = {}, std::ostream* decline = nullptr) {
     // bit_changing until the mixed-workload byte-identity receipt: EXACT never runs it, even when set explicitly.
-    if (tier != profile::Name::fast && tier != profile::Name::turbo) return false;
+    if (tier != profile::Name::fast && tier != profile::Name::turbo) return MiniCoForwardMode::off;
     profile::Inputs inputs;
     inputs.profile = tier;
     inputs.regime = regime;
@@ -991,9 +993,20 @@ inline bool mini_co_forward_requested(profile::Name tier, const profile::Lookup&
         (void)profile::record_decline({std::string(kMiniCoForward), "1", "0", profile::DeclineOrigin::backend, {},
                                        "provisional column binds on CUDA only; set STRIX_INK_CO_FORWARD=1 to run"},
                                       *decline);
-    if (!entry || entry->value == "0") return false;
-    if (entry->value != "1") throw std::invalid_argument("STRIX_INK_CO_FORWARD must be 0 or 1");
-    return true;
+    if (!entry || entry->value == "0") return MiniCoForwardMode::off;
+    if (entry->value == "1") return MiniCoForwardMode::phases;
+    if (entry->value == "2") {
+        if (regime.backend != "cuda") return MiniCoForwardMode::stages;
+        if (decline) (void)profile::record_decline({std::string(kMiniCoForward), "2", "1",
+            profile::DeclineOrigin::backend, {}, "stage programs require HIP"}, *decline);
+        return MiniCoForwardMode::phases;
+    }
+    throw std::invalid_argument("STRIX_INK_CO_FORWARD must be 0, 1 or 2");
+}
+
+inline bool mini_co_forward_requested(profile::Name tier, const profile::Lookup& env = {},
+                                      const profile::Regime& regime = {}, std::ostream* decline = nullptr) {
+    return mini_co_forward_mode(tier, env, regime, decline) != MiniCoForwardMode::off;
 }
 
 // An explicit SP3 qualification has its own set of sealed controls. The normal

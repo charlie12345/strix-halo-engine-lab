@@ -5499,7 +5499,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                                 (round.greedy_keep[k] == 0U || round.greedy_keep[k] > round.resident_usable[k]));
                     })) throw std::logic_error("cohort backend: invalid resident proposal prefix");
                 device_prefixes = !resident_sampled;
-            } else if (riders.empty() || phase_programs) {
+            } else if (riders.empty() || (phase_programs && !backend_.admits_staged_programs(riders, groups, tokens.size()))) {
                 // Phase programs run the prompt pieces and the decode rows as two programs in this order (the
                 // prompt program never reads a decode lane). The finished prompts' first ids are published between
                 // them, so the decode program is not on their first-token path; the device work and its order are

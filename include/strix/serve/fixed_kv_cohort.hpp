@@ -814,11 +814,19 @@ public:
         }
     }
 
+    [[nodiscard]] bool admits_staged_programs(std::span<const CohortPrompt> prompts,
+                                               std::span<const CohortGroup> groups, std::size_t rows) const override {
+        if constexpr (kStageMixedForward && requires(const Decoder& decoder) {
+            decoder.admits_staged_programs(prompts, groups, rows);
+        }) return decoder_->admits_staged_programs(prompts, groups, rows);
+        return false;
+    }
+
     void verify_with_prompts(std::span<const CohortPrompt> prompts, std::span<const CohortGroup> groups,
                              std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top) override {
         if constexpr (kPhasePrograms || kGenericPhases) {
             const auto limits = forward_prompt_rows();
-            if (limits.phase_programs && !prompts.empty()) {
+            if (limits.phase_programs && !prompts.empty() && !admits_staged_programs(prompts, groups, tokens.size())) {
                 verify_phase_programs(prompts, groups, tokens, top, limits);
                 return;
             }
@@ -877,14 +885,27 @@ public:
                 if (!decode_first) append_decode();
 
                 co_forward_top_.resize(scores);
-                auto lease = lease_co_forward(prompt_rows + tokens.size());
+                auto lease = limits.phase_programs ? lease_co_forward(prompt_rows) :
+                                                     lease_co_forward(prompt_rows + tokens.size());
                 try {
                     const auto staged_members = staged ? groups.size() : 0U;
                     if constexpr (kStageMixedForward) {
                         // The backend owns the KV transaction until this call returns. On failure it must unwind
                         // any new window or prompt state before the cohort withdraws the unpublished replies.
                         const MixedForwardBatch batch(co_forward_members_, limits.co_forward_rows, scores, staged_members);
-                        decoder_->forward_slots_mixed(batch, co_forward_top_);
+                        if constexpr (std::same_as<decltype(decoder_->forward_slots_mixed(batch, co_forward_top_)), bool>) {
+                            if (!decoder_->forward_slots_mixed(batch, co_forward_top_)) {
+                                if constexpr (kPhasePrograms || kGenericPhases) {
+                                    if (limits.phase_programs) {
+                                        if (lease) lease->complete();
+                                        lease.reset();
+                                        verify_phase_programs(prompts, groups, tokens, top, limits);
+                                        return;
+                                    }
+                                }
+                                throw std::runtime_error("fixed KV cohort: staged program declined without a fallback");
+                            }
+                        } else decoder_->forward_slots_mixed(batch, co_forward_top_);
                     } else {
                         decoder_->forward_slots_with_prompts(co_forward_members_, co_forward_top_, staged_members);
                     }

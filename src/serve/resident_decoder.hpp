@@ -14,6 +14,7 @@
 #include "strix/serve/resident_decode_step.hpp"
 #include "serve/resident_async_decode.hpp"
 #include "serve/resident_forward_programs.hpp"
+#include "strix/serve/mixed_forward.hpp"
 #include "serve/resident_upload.hpp"
 #include "strix/serve/resident_kv.hpp"
 #include "strix/serve/resident_lane_pool.hpp"
@@ -1051,21 +1052,42 @@ public:
     // which decode widths share an iteration) cannot move a row onto another image. A low-bit timing table needs no
     // refusal: each phase pass selects its arithmetic from its own phase, live lanes and rows, as the solo pass does
     // (the fused co-forward pass had one mixed shape).
-    void set_co_forward(bool enabled) {
+    void set_co_forward(bool enabled, [[maybe_unused]] bool stage_programs = false) {
         const auto images = co_forward_phase_images();
         co_forward_enabled_ = enabled && served_cli_route_ && !weights_.has_alternate_experts() &&
             !tensor_formats_.attention_policy().retain_bf16() &&
             decode_rows_ > 1U && prefill_rows_ > 1U && kv_windows_supported() && !backend_.integer_prefill() &&
             images.has_value();
         co_forward_images_ = images.value_or(CoForwardPhaseImages{});
+#if defined(__HIPCC__)
+        stage_programs_enabled_ = co_forward_enabled_ && stage_programs;
+#endif
     }
+
+#if defined(__HIPCC__)
+    [[nodiscard]] const char* stage_program_refusal(std::span<const serve::CohortPrompt> prompts,
+                                                   std::span<const serve::CohortGroup> target, std::size_t rows) const;
+    [[nodiscard]] bool admits_staged_programs(std::span<const serve::CohortPrompt> prompts,
+                                             std::span<const serve::CohortGroup> target, std::size_t rows) const {
+        const auto* reason = stage_program_refusal(prompts, target, rows);
+        if (reason && stage_programs_enabled_ && !prompts.empty() && !target.empty() &&
+            env_flag_default_off("STRIX_SERVE_RECEIPT"))
+            std::fprintf(stderr, "strix-mixed-forward/v1 program=phases reason=%s\n", reason);
+        return reason == nullptr;
+    }
+    bool forward_slots_mixed(const serve::MixedForwardBatch& batch, std::span<unsigned> tops);
+#endif
 
     [[nodiscard]] serve::ForwardPromptRows co_forward_limits() const noexcept {
         if (!co_forward_enabled_) return {};
         return {.rows = prefill_rows_ + tail_rows_, .lane_rows = prefill_rows_ + tail_rows_,
                 .prompt_rows = std::numeric_limits<unsigned>::max(),
                 .co_forward_rows = prefill_rows_ + tail_rows_ + std::max(decode_rows_, mixed_verify_rows_),
-                .members = decode_rows_, .decode_windows = true, .phase_programs = true,
+                .members = decode_rows_, .decode_windows = true,
+#if defined(__HIPCC__)
+                .unified_verify_rows = stage_programs_enabled_ ? std::max(decode_rows_, mixed_verify_rows_) : 0U,
+#endif
+                .phase_programs = true,
                 .prefill_compact = co_forward_images_.prefill, .decode_compact = co_forward_images_.decode};
     }
 
@@ -2959,6 +2981,9 @@ private:
     std::vector<unsigned> pass_picks_;  // decode_slots picks, published after the last pass
     bool co_forward_enabled_ = false;
     CoForwardPhaseImages co_forward_images_{};
+#if defined(__HIPCC__)
+    bool stage_programs_enabled_ = false;
+#endif
     std::optional<device::native::Buffer<float>> group_heads_;  // the last row of each member of the last prompt group
     int group_taps_switch_ = group_taps_switch();
     bool group_taps_bound_ = false;     // unbound residents keep refusing draft taps

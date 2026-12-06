@@ -514,13 +514,14 @@ inline MiniServeCohort make_mini_device_cohort(
 #endif
             profile::Regime co_forward_regime{profile::Phase::prefill, opt.context, lanes, scope.device_class};
             co_forward_regime.backend = kServeHip ? "hip" : "cuda";
-            const bool co_forward = mini_co_forward_requested(opt.tier, opt.weight_options.tier.env, co_forward_regime,
-                                                              &std::cerr);
+            const auto co_forward = mini_co_forward_mode(opt.tier, opt.weight_options.tier.env, co_forward_regime,
+                                                           &std::cerr);
             // HIP: a calibrated pack co-forwards where each phase program reads one image (the decoder checks it:
             // the SP4 head / attention+head images decode on SP4 at every width and prefill on BF16); a dual image
             // whose decode image follows the cohort width, live experts and live-width routes still decline (decoder
             // phase images / alternate experts, cohort live routes). CUDA calibrated packs keep the incumbent rule.
-            decoder->set_co_forward(co_forward && route && (!calibrated || kServeHip) && cold_layers == 0U);
+            decoder->set_co_forward(co_forward != MiniCoForwardMode::off && route &&
+                (!calibrated || kServeHip) && cold_layers == 0U, co_forward == MiniCoForwardMode::stages);
             // HIP packed decode splits a wide round over the resident pass limit. The slot count still
             // sizes the decoder's logical row images. A lone verify window has its own forward budget.
             const auto forward_rows = std::max({row_plan.decode_pass, windows ? decoder->max_slot_window() : 1U,

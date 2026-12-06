@@ -10,6 +10,9 @@
 #include "strix/lowprec/contract.hpp"
 #include "strix/serve/step_family_timer_device.hpp"
 #include "strix/serve/step_stage_clock.hpp"
+#include "strix/serve/mixed_forward.hpp"
+
+#include <variant>
 
 #include <algorithm>
 #include <array>
@@ -175,19 +178,7 @@ public:
             throw std::invalid_argument("incomplete Mini resident forward workspace or output");
         }
         const auto plane = workspace_.draft_taps;
-        auto taps = plane;
-        if (!taps.empty()) {
-            const auto offset = MiniDSparkTapPlan::elements(chunk.first_position);
-            const auto length = MiniDSparkTapPlan::elements(chunk.rows);
-            if (workspace_.bounded_taps) {
-                taps = offset >= taps.size() ? std::span<std::uint16_t>{}
-                                            : taps.subspan(offset, std::min(length, taps.size() - offset));
-            } else {
-                if (offset > taps.size() || length > taps.size() - offset)
-                    throw std::invalid_argument("incomplete Mini resident tap workspace");
-                taps = taps.subspan(offset, length);
-            }
-        }
+        const auto taps = chunk_taps(workspace_, chunk);
         auto& runtime = append_runtime(backend_);
         session_->append(runtime, chunk, workspace_.convolution_checkpoint, workspace_.kv_checkpoint, [&] {
             if constexpr (!std::is_same_v<Prepare, std::nullptr_t>) prepare();
@@ -260,6 +251,20 @@ public:
     }
 
 private:
+    [[nodiscard]] static std::span<std::uint16_t> chunk_taps(const MiniResidentForwardWorkspace& workspace,
+                                                            MiniResidentChunk chunk) {
+        const auto taps = workspace.draft_taps;
+        if (taps.empty()) return {};
+        const auto offset = MiniDSparkTapPlan::elements(chunk.first_position);
+        const auto length = MiniDSparkTapPlan::elements(chunk.rows);
+        if (workspace.bounded_taps)
+            return offset >= taps.size() ? std::span<std::uint16_t>{} :
+                                           taps.subspan(offset, std::min(length, taps.size() - offset));
+        if (offset > taps.size() || length > taps.size() - offset)
+            throw std::invalid_argument("incomplete Mini resident tap workspace");
+        return taps.subspan(offset, length);
+    }
+
     [[nodiscard]] static auto& append_runtime(Backend& backend) {
         if constexpr (requires { backend.programs(); }) return backend.programs();
         else return backend;
@@ -303,12 +308,22 @@ private:
                     if constexpr (requires { backend.clear_paged_attention(); }) backend.clear_paged_attention();
                 }
             } clear_paged_attention{backend_};
+            prepare_attention();
+            begin(embeddings, first, last);
+            MiniLayers::run(*this, first, last);
+            if (last == kLogicalVisits) end(output);
+        }
+
+        void prepare_attention() {
             if constexpr (Batched) {
                 if constexpr (requires { backend_.prepare_paged_attention(groups_); })
                     backend_.prepare_paged_attention(groups_);
             } else if constexpr (requires { backend_.prepare_paged_attention(*session_, chunk_); }) {
                 backend_.prepare_paged_attention(*session_, chunk_);
             }
+        }
+
+        void begin(MiniConstRows embeddings, unsigned first, unsigned last) {
             // Copy fold (core/residual_image_pool.hpp): whole walks only; a pipeline seam keeps the fixed arena layout of
             // mini_seam_layout.
             fold_ = core::copy_fold_enabled() && first == 0U && last == kLogicalVisits;
@@ -325,8 +340,9 @@ private:
                 entry_blocks_ = seam.entry_blocks;
                 for (unsigned b = 0; b < block_count_; ++b) blocks_[b] = block_storage_[b];
             }
-            MiniLayers::run(*this, first, last);
-            if (last != kLogicalVisits) return;
+        }
+
+        void end(MiniMutableRows output) {
             family(serve::StepFamily::head);  // final read, norm and the caller's LM head up to the next stamp
             bool output_ready = false;
             if constexpr (requires { backend_.try_output_read_norm(blocks(), hidden_, readout_[0], output); })
@@ -391,6 +407,11 @@ private:
         }
 
         void run_layer(LayerVisit visit) {
+            run_attention(visit);
+            run_moe(visit);
+        }
+
+        void run_attention(LayerVisit visit) {
             stage(serve::StepStage::controller);
             capture_draft_tap(visit.logical_layer, hidden_);
             const auto physical = visit.physical_layer;
@@ -457,21 +478,22 @@ private:
             const bool block_start = starts_residual_block(visit);
             // One decode row with no convolution tape: the backend may run the output projection, its round, the
             // attention post convolution and the residual add as one launch (attention_tail, the mirror of moe_tail).
-            bool tailed = false, attended = false, mlp_read = false, mlp_normed = false;
-            const auto mlp_site = "attn_res.mlp_queries." + std::to_string(physical);
+            bool tailed = false, attended = false;
+            mlp_read_ = mlp_normed_ = false;
             if constexpr (!Batched && requires { backend_.attention_tail_enabled(); }) {
                 const auto path = static_cast<unsigned>(MiniConvolutionStream::attention);
                 if (chunk_.rows == 1U && visit_state_.tape[path].empty() && backend_.attention_tail_enabled()) {
                     // An add visit may also run the MoE-site readout below in the tail launch (readout.done).
                     // On a pass-0 site the epilogue may also store the MoE input norm (readout.normed).
+                    const auto mlp_site = "attn_res.mlp_queries." + std::to_string(physical);
                     typename std::remove_cvref_t<decltype(backend_)>::TailReadout readout{
                         blocks(), mlp_site, readout_[0], attention_input_[0]};
                     tailed = backend_.attention_tail(visit, chunk_, query, key, value, visit_state_, operator_output_,
                                                      visit_state_.history[path], residual_,
                                                      block_start ? MiniConstRows{} : MiniConstRows(hidden_),
                                                      block_start ? nullptr : &readout);
-                    mlp_read = readout.done;
-                    mlp_normed = readout.normed;
+                    mlp_read_ = readout.done;
+                    mlp_normed_ = readout.normed;
                     attended = true;
                 }
             }
@@ -499,12 +521,18 @@ private:
                              residual_, true, false);
             }
 
+        }
+
+        void run_moe(LayerVisit visit) {
+            const std::array<MiniConstRows, 2> bank{message_bank_[0], message_bank_[1]};
+            const auto previous = visit.pass == 0U ? std::span<const MiniConstRows>{} : std::span<const MiniConstRows>(bank);
+            const auto mlp_site = "attn_res.mlp_queries." + std::to_string(visit.physical_layer);
             stage(serve::StepStage::controller);
             // Attention has retired its reads before these scratch images are reused.
             // mlp_normed: attention_input_[0] already holds the layer-input norm of the readout (the transition's bits).
-            if (mlp_read && !mlp_normed) {
+            if (mlp_read_ && !mlp_normed_) {
                 backend_.layer_input(visit, MessagePath::moe, MiniConstRows(readout_[0]), previous, attention_input_[0]);
-            } else if (!mlp_read && !try_layer_read_norm(residual_, mlp_site, 1U, visit, MessagePath::moe)) {
+            } else if (!mlp_read_ && !try_layer_read_norm(residual_, mlp_site, 1U, visit, MessagePath::moe)) {
                 residual_read(residual_, mlp_site, 1U);
                 family(serve::StepFamily::dense_proj);
                 backend_.layer_input(visit, MessagePath::moe, MiniConstRows(readout_[0]), previous, attention_input_[0]);
@@ -525,6 +553,9 @@ private:
         }
 
     private:
+        bool mlp_read_ = false;
+        bool mlp_normed_ = false;
+
         // Calibration statistics (backend set_calibration_moments): eager single-sequence chunks only. `shared`: the
         // query rows also feed the key and value projections (one input image), added to all three inputs.
         void capture_calibration(MiniCalibrationInput input, unsigned physical, MiniConstRows rows, bool shared = false) {
@@ -688,6 +719,112 @@ private:
     unsigned visit_first_ = 0U, visit_last_ = kLogicalVisits;
 
 public:
+public:
+    struct StageProgram {
+        unsigned first_row;
+        unsigned rows;
+        std::span<const MiniResidentAppendGroup> groups;
+        MiniResidentForwardWorkspace workspace;
+        bool packed;
+    };
+
+    // Every program keeps its original physical geometry and private activation
+    // images. The shared dispatcher drives the common visit order. Scratch of an
+    // operator is reusable as soon as the program has submitted the entire stage.
+    template <class Bind, class Score>
+    void run_stage_programs(const serve::MixedForwardBatch& batch, std::span<const StageProgram> programs,
+                            MiniConstRows embeddings, MiniMutableRows output, Bind bind, Score score) {
+        using Walk = std::variant<ChunkForward<false>, ChunkForward<true>>;
+        std::vector<Walk> walks;
+        std::vector<unsigned> program_for_row(batch.rows().size());
+        walks.reserve(programs.size());
+        for (unsigned index = 0; index < programs.size(); ++index) {
+            const auto& program = programs[index];
+            std::ranges::fill(std::span(program_for_row).subspan(program.first_row, program.rows), index);
+            const auto& group = program.groups.front();
+            MiniResidentForward owner(backend_, *group.state, program.workspace);
+            const auto elements = std::size_t{program.rows} * kHiddenWidth;
+            if (program.packed)
+                walks.emplace_back(std::in_place_type<ChunkForward<true>>, owner, MiniResidentChunk{0U, program.rows},
+                                   elements, std::span<std::uint16_t>{}, program.groups);
+            else
+                walks.emplace_back(std::in_place_type<ChunkForward<false>>, owner, group.chunk, elements,
+                                   chunk_taps(program.workspace, group.chunk));
+        }
+        struct ClearPagedAttention {
+            Backend& backend;
+            ~ClearPagedAttention() {
+                if constexpr (requires { backend.clear_paged_attention(); }) backend.clear_paged_attention();
+            }
+        } clear_paged_attention{backend_};
+        const auto visit = [&](unsigned index, const auto& action) {
+            bind(index);
+            std::visit(action, walks[index]);
+        };
+        enum class Operation { begin, attention, moe, end, head };
+        struct Stage {
+            serve::MixedForwardStage kind;
+            Operation operation;
+        };
+        const auto dispatch = [&](std::span<const Stage> stages, LayerVisit layer = {}) {
+            serve::run_mixed_forward(batch, stages, [&](const Stage&, const auto& row, const auto&) {
+                return program_for_row[static_cast<std::size_t>(&row - batch.rows().data())];
+            }, [&](const Stage& stage, const auto&, unsigned index, std::span<const unsigned> rows) {
+                if (stage.operation == Operation::head) {
+                    bind(index);
+                    score(index, rows);
+                    return;
+                }
+                const auto first = std::size_t{rows.front()} * kHiddenWidth;
+                const auto elements = rows.size() * kHiddenWidth;
+                visit(index, [&](auto& walk) {
+                    if (stage.operation == Operation::begin)
+                        walk.begin(embeddings.subspan(first, elements), 0U, kLogicalVisits);
+                    else if (stage.operation == Operation::moe) walk.run_moe(layer);
+                    else walk.end(output.subspan(first, elements));
+                });
+            }, [&](const Stage& stage, const auto&) {
+                for (unsigned index = 0; index < programs.size(); ++index) {
+                    visit(index, [&](auto& walk) {
+                        if (stage.operation == Operation::attention) {
+                            walk.prepare_attention();
+                            walk.run_attention(layer);
+                        }
+                    });
+                }
+            });
+        };
+        struct LayerWalk {
+            std::span<Walk> walks;
+            const decltype(visit)& bind;
+            const decltype(dispatch)& dispatch_stage;
+            void save_core_entry() {
+                for (unsigned i = 0; i < walks.size(); ++i)
+                    bind(i, [](auto& walk) { walk.save_core_entry(); });
+            }
+            void capture_previous_pass(unsigned pass) {
+                for (unsigned i = 0; i < walks.size(); ++i)
+                    bind(i, [pass](auto& walk) { walk.capture_previous_pass(pass); });
+            }
+            void restore_core_entry() {
+                for (unsigned i = 0; i < walks.size(); ++i)
+                    bind(i, [](auto& walk) { walk.restore_core_entry(); });
+            }
+            void run_layer(LayerVisit layer) {
+                constexpr std::array stages{Stage{serve::MixedForwardStage::lane_state, Operation::attention},
+                                            Stage{serve::MixedForwardStage::projection, Operation::moe}};
+                dispatch_stage(stages, layer);
+            }
+        } walk{walks, visit, dispatch};
+        constexpr std::array begin{Stage{serve::MixedForwardStage::projection, Operation::begin}};
+        constexpr std::array end{Stage{serve::MixedForwardStage::projection, Operation::end},
+                                 Stage{serve::MixedForwardStage::scores, Operation::head}};
+        dispatch(begin);
+        MiniLayers::run(walk);
+        dispatch(end);
+    }
+
+private:
     // Contiguous appends run visits [first, last) only (a pair prefill stage on a visit cut; packed batches stay whole).
     void set_visits(unsigned first, unsigned last) {
         if (first >= last || last > kLogicalVisits) throw std::invalid_argument("invalid Mini visit range");

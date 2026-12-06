@@ -38,6 +38,23 @@ The WMMA switch applies only to admitted FAST or TURBO routes. Pass
 window, matching tile and row coverage across arms, an execution witness in
 both FAST arms, and the normal route-file replay evidence.
 
+Without the switch, FAST and TURBO select the K-quant WMMA envelope by
+regime: prompts (or the serving context bound) of at least 8,192 tokens on
+a K-quant expert file. `STRIX_QWEN_PROMPT_MOE_WMMA=0` keeps the exact
+grouped chain; `=1` forces the envelope at any length. The receipt shows
+`moe_wmma=kquant-f16-fast-auto-8k` for the automatic choice. H32 IQ4_NL
+experts stay an explicit opt-in; with the switch on, their prefill union
+admits the type 201 triplet and runs the FP16 H32 grouped form, and any
+row set the envelope declines takes the per-token wave rows.
+
+The `moe_route_bf16` request (`--prefill-moe-route-bf16`,
+`STRIX_QPF2K_MOE_ROUTE_BF16`, on by default in the FAST profile row) also
+covers this envelope: its down stores the slot dots as BF16 (2 bytes per
+value instead of 4) and the ordered merge reads them with the same slot
+order and FP32 chain. The effective configuration reports
+`prompt_moe_kquant_route16`, and the prefill identity carries the storage.
+The BF16 code operand keeps the FP32 image.
+
 On the same capability prompt route, `STRIX_QWEN_CAPABILITY_PROMPT_F16=1`
 under FAST or TURBO runs the
 dense projections (GDN in/out, QSA q|k|v/out, shared expert) on the FP16

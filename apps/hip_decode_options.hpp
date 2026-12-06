@@ -444,7 +444,7 @@ struct Options {
     // STRIX_QWEN_PROMPT_GROUPED_MOE (read once by parse_options; absent = default on) and its resolution on the EXACT
     // capability profile (no A8 arithmetic): the prompt route plans the routed experts as the exact known-window union.
     std::optional<bool> prompt_grouped_moe_request;
-    bool prompt_moe_wmma_request = false;
+    std::optional<bool> prompt_moe_wmma_request;  // unset: regime auto-select (qwen_lever::prompt_moe_wmma_auto)
     bool prompt_moe_bf16_code_request = false;
     std::uint32_t prompt_moe_components = 0U;
     bool prompt_moe_wmma_bf16_request = false;
@@ -4651,7 +4651,7 @@ inline Options parse_options(
     options.prompt_grouped_moe_request =
         qwen_lever::parse_grouped_moe_switch(strix::envcfg::lookup_unrecorded("STRIX_QWEN_PROMPT_GROUPED_MOE"));
     options.prompt_moe_wmma_request =
-        strix::envcfg::flag("STRIX_QWEN_PROMPT_MOE_WMMA", false, strix::EnvFlagMatch::exact);
+        qwen_lever::parse_prompt_moe_wmma_switch(strix::envcfg::text("STRIX_QWEN_PROMPT_MOE_WMMA"));
     options.prompt_moe_bf16_code_request =
         strix::envcfg::flag("STRIX_PREFILL_MOE_BF16_CODE", false, strix::EnvFlagMatch::exact);
     options.prompt_qsa_eight_heads_request =
@@ -4808,11 +4808,26 @@ inline OptimizationProfileResolution resolve_capability_profile(
         const auto prompt = qwen_lever::prompt_capability(model, manifest, cap);
         options.prompt_rows_admitted = prompt.admitted();
         const auto tier = lever_tier(options.product_profile.profile);
-        const bool requested_wmma = options.prompt_moe_wmma_request;
-        const bool tier_admits_wmma = qwen_lever::prompt_moe_wmma(requested_wmma, true, tier);
         // H32 grouped rows use their own activation trait with the same basis as wave decode.
         const bool h32 = qwen_packs::has_h32_experts(info);
-        const bool grouped_kind = !options.moe_wave_rows || h32;
+        bool kquant_experts = !h32, any_expert = false;
+        for (const auto& t : manifest.tensors) {
+            const bool gate_up = t.name.ends_with(".ffn_gate_exps.weight") || t.name.ends_with(".ffn_up_exps.weight");
+            const bool down = t.name.ends_with(".ffn_down_exps.weight");
+            if (!gate_up && !down) continue;
+            any_expert = true;
+            kquant_experts = kquant_experts && (gate_up ? (t.ggml_type == 12U || t.ggml_type == 13U) :
+                (t.ggml_type == 12U || t.ggml_type == 13U || t.ggml_type == 14U));
+        }
+        const bool auto_wmma = !options.prompt_moe_wmma_request.has_value() &&
+            qwen_lever::prompt_moe_wmma_auto(tier, options.product_profile_inputs.max_prompt_tokens,
+                kquant_experts && any_expert);
+        const bool requested_wmma = options.prompt_moe_wmma_request.value_or(auto_wmma);
+        const bool tier_admits_wmma = qwen_lever::prompt_moe_wmma(requested_wmma, true, tier);
+        // H32 joins the grouped prompt (and with it the prefill union of its 201 triplet) only with the WMMA envelope:
+        // without it the union never ran H32 and the steps stay on the per-token row loop.
+        // Its per-token fallback is the wave-rows step, so the H32 union also needs moe_wave_rows.
+        const bool grouped_kind = h32 ? tier_admits_wmma && options.moe_wave_rows : !options.moe_wave_rows;
         options.prompt_grouped_moe = options.prompt_rows_admitted && grouped_kind && !a8 && !a8_down &&
             options.prompt_grouped_moe_request.value_or(true);
         options.prompt_moe_wmma = tier_admits_wmma && options.prompt_grouped_moe;
@@ -4829,7 +4844,8 @@ inline OptimizationProfileResolution resolve_capability_profile(
         result.prompt_capability_receipt = qwen_lever::prompt_receipt(true, prompt, options.prompt_grouped_moe);
         if (requested_wmma)
             result.prompt_capability_receipt += options.prompt_moe_wmma ?
-                (h32 ? " moe_wmma=h32-iq4-nl-f16-turbo-unqualified" : " moe_wmma=kquant-f16-fast-unqualified") :
+                (h32 ? " moe_wmma=h32-iq4-nl-f16-turbo-unqualified" : auto_wmma ? " moe_wmma=kquant-f16-fast-auto-8k" :
+                       " moe_wmma=kquant-f16-fast-unqualified") :
                 tier_admits_wmma ? " moe_wmma=declined-no-grouped-moe" : " moe_wmma=declined-tier";
         if (options.prompt_moe_bf16_code_request)
             result.prompt_capability_receipt += (options.prompt_moe_components & strix::kFastPrefillMoeBf16Code)

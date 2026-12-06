@@ -159,6 +159,8 @@ inline constexpr std::uint32_t kFastPrefillMoeBf16Code = 8192U;
 inline constexpr std::uint32_t kFastPrefillMoeKQuantBF16 = 1U << 17U;
 inline constexpr std::uint32_t kFastPrefillCapabilityMoe = kFastPrefillMoeKQuant | kFastPrefillMoeBf16Code |
     kFastPrefillMoeKQuantBF16;
+// The same BF16 slot image requested through the moe_route_bf16 spelling (apps/qwen_moe_route_bf16.hpp): one bit, one identity.
+inline constexpr std::uint32_t kFastPrefillMoeKQuantRoute16 = kFastPrefillMoeKQuantBF16;
 inline constexpr std::uint32_t kFastPrefillPromptMoe = kFastPrefillCapabilityMoe;
 // capf16: the capability prompt route's opt-in FP16 WMMA prompt arithmetic (STRIX_QWEN_CAPABILITY_PROMPT_F16),
 // one bit per launcher family whose kernels admit the contract geometry: GDN in/out, QSA

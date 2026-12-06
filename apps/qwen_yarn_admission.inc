@@ -542,6 +542,7 @@ inline EffectiveConfig resolve_yarn_config(const RequestedOptions& request,
                 // Bind storage arithmetic before compiling the admission identities.
                 std::string route_error;
                 resolve_moe_route_bf16(o, result.environment, false, capabilities.fp16_operands, route_error);
+                if (resolve_moe_kquant_route16(o, result.environment, manifest)) route_error.clear();
                 // The outer resolver withdraws declined profile proposals after admission.
                 if (!route_error.empty() && !moe_route_bf16_profile_owned(o)) return refuse(route_error);
                 validate_effective_options(o,model);

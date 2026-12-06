@@ -1627,7 +1627,7 @@
 {"STRIX_QWEN_PREFILL_LOWBIT_PLAN", "text", "site", "unclassified", ""},
 {"STRIX_QWEN_PROMPT_CAPABILITY", "text", "site", "unclassified", "docs/engine/prefill/teacher-forced-tiled-prefill.md"},
 {"STRIX_QWEN_PROMPT_GROUPED_MOE", "text", "site", "unclassified", "docs/engine/prefill/teacher-forced-tiled-prefill.md"},
-{"STRIX_QWEN_PROMPT_MOE_WMMA", "flag", "off", "unclassified", "docs/engine/prefill/teacher-forced-tiled-prefill.md"},
+{"STRIX_QWEN_PROMPT_MOE_WMMA", "text", "site", "unclassified", "docs/engine/prefill/teacher-forced-tiled-prefill.md"},
 {"STRIX_QWEN_PROMPT_MOE_WMMA_BF16", "flag", "off", "unclassified", ""},
 {"STRIX_QWEN_ROPE_YARN", "text", "site", "unclassified", "docs/reference/qwen-yarn-host-table.md"},
 {"STRIX_QWEN_SHARED_DOWN_NARROW", "flag", "off", "unclassified", "docs/models/qwen3.8/shared-down-r8.md"},

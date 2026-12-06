@@ -47,8 +47,8 @@ std::uint64_t multiply(std::uint64_t a,std::uint64_t b) {
 }
 moe_core::ExactGroupedWorkspace grouped_moe_workspace(const CompiledKnownPrefixPrefill& plan,
     const CompiledSerialExecution& serial, const ExecutionArenaPlan& base) {
-    if (!plan.tile8.exact_grouped_moe || !known_window_has_exact_routed_union(plan.tile8, serial) ||
-        base.total_bytes > plan.workspace_budget_bytes) return {};
+    if (!plan.tile8.exact_grouped_moe || plan.tile8.h32_routed_union ||
+        !known_window_has_exact_routed_union(plan.tile8, serial) || base.total_bytes > plan.workspace_budget_bytes) return {};
     const auto& g = plan.tile8.geometry;
     return moe_core::ExactGroupedGeometry{g.hidden, g.moe_intermediate, g.experts, g.top_k}.fit(
         plan.logical_rows, plan.workspace_budget_bytes - base.total_bytes, base.alignment);
@@ -174,7 +174,7 @@ CompiledKnownPrefixPrefill compile_known_prefix_prefill(const ModelContract& mod
         workspace_budget_exceeded(request,plan.arena,plan.arena.physical.total_bytes,plan.external_qsa_score_bytes,
             plan.terminal_logits_arena,"packed T-row arena");
     plan.exact_grouped_moe=grouped_moe_workspace(plan,serial,plan.arena.physical);
-    if (plan.tile8.exact_grouped_moe && !plan.exact_grouped_moe.chunk_rows &&
+    if (plan.tile8.exact_grouped_moe && !plan.tile8.h32_routed_union && !plan.exact_grouped_moe.chunk_rows &&
         known_window_has_exact_routed_union(plan.tile8,serial))
         throw KnownPrefillBudgetExceeded("known prefill workspace budget leaves no room for one exact grouped MoE row");
     extend_prefill_arena(plan.arena.physical,plan.exact_grouped_moe);
@@ -211,7 +211,7 @@ void validate_compiled_known_prefix_prefill(const CompiledKnownPrefixPrefill& pl
     const auto expected=build_known_prefill_arena(serial.arena,serial.arena.alignment,plan.logical_rows,
         plan.external_qsa_score_bytes,plan.terminal_logits_arena,false,image_savings);
     require(plan.exact_grouped_moe==grouped_moe_workspace(plan,serial,expected.physical) &&
-        (!plan.tile8.exact_grouped_moe || plan.exact_grouped_moe.chunk_rows ||
+        (!plan.tile8.exact_grouped_moe || plan.tile8.h32_routed_union || plan.exact_grouped_moe.chunk_rows ||
          !known_window_has_exact_routed_union(plan.tile8,serial)), "known prefill grouped MoE workspace differs");
     auto physical=expected.physical;
     extend_prefill_arena(physical,plan.exact_grouped_moe);

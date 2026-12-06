@@ -93,9 +93,50 @@ inline void resolve_moe_route_bf16(Options& o, const Environment& env, bool gsq,
     reason = gsq ? "candidate; needs qualification; GSQ FP16 WMMA down and ordered scalar merge" :
         "candidate; needs qualification; DA16 certificate 80/82/88 and ordered scalar/vector merge/commit";
 }
+// Expert formats with a compact BF16 slot-image writer on the K-quant prompt envelope: gate/up Q4_K|Q5_K, down
+// Q4_K|Q5_K|Q6_K in every MoE layer (an H32 IQ4_NL triplet keeps its FP32 image).
+inline bool moe_kquant_route_writer_supported(const ModelManifest& manifest) {
+    bool down = false, formats = true;
+    for (const auto& t : manifest.tensors) {
+        if (t.name.ends_with(".ffn_gate_exps.weight") || t.name.ends_with(".ffn_up_exps.weight"))
+            formats = formats && (t.ggml_type == 12U || t.ggml_type == 13U);
+        if (t.name.ends_with(".ffn_down_exps.weight")) {
+            down = true;
+            formats = formats && (t.ggml_type == 12U || t.ggml_type == 13U || t.ggml_type == 14U);
+        }
+    }
+    return down && formats;
+}
+// The same moe_route_bf16 request (native option, STRIX_QPF2K_MOE_ROUTE_BF16 or the tier's profile row) on the
+// capability prompt route: when the K-quant prompt envelope owns the prompt MoE (kFastPrefillMoeKQuant, FP16
+// operands), its down writes the BF16 slot image and its ordered merge reads it (kFastPrefillMoeKQuantRoute16). The
+// envelope only runs in FAST/TURBO, so EXACT never reaches this storage. Returns true when admitted.
+template<class Environment>
+inline bool resolve_moe_kquant_route16(Options& o, const Environment& env, const ModelManifest& manifest) {
+    o.prompt_moe_components &= ~kFastPrefillMoeKQuantRoute16;
+    const auto value = [&](const char* name) -> std::string_view {
+        const auto it = env.find(name); return it == env.end() ? std::string_view{} : it->second;
+    };
+    const auto requested = value("STRIX_QPF2K_MOE_ROUTE_BF16");
+    const bool on = o.prefill_moe_route_bf16_requested.value_or(!requested.empty() && requested.front() != '0');
+    if (!on || o.prefill_moe_route_bf16) return false;
+    const auto tier = o.product_profile.profile;
+    if (tier != qwen::profile::Name::fast && tier != qwen::profile::Name::turbo) return false;
+    if (o.baseline || value("STRIX_BASELINE") == "1" || value("STRIX_QPF2K_DEFAULTS").starts_with('0')) return false;
+    if (!(o.prompt_moe_components & kFastPrefillMoeKQuant) || (o.prompt_moe_components & kFastPrefillMoeBf16Code))
+        return false;
+    if (value("STRIX_PREFILL_MOE_ROUTE_I8") == "1" || !moe_kquant_route_writer_supported(manifest)) return false;
+    o.prompt_moe_components |= kFastPrefillMoeKQuantRoute16;
+    o.prefill_moe_route_bf16_reason =
+        "candidate; needs qualification; K-quant prompt envelope BF16 slot image and ordered scalar merge";
+    return true;
+}
 inline void moe_route_bf16_capabilities(serve::Json& out, const Options& o) {
+    const bool kquant = (o.prompt_moe_components & kFastPrefillMoeKQuantRoute16) != 0U;
     out.set("prefill_moe_route_bf16", serve::Json(serve::Json::Object{
-        {"supported", o.prefill_moe_route_bf16}, {"effective", o.prefill_moe_route_bf16}, {"default", false},
-        {"qualification", "candidate"}, {"reason", o.prefill_moe_route_bf16_reason}}));
+        {"supported", o.prefill_moe_route_bf16 || kquant}, {"effective", o.prefill_moe_route_bf16 || kquant},
+        {"default", false}, {"qualification", "candidate"},
+        {"writer", kquant ? "kquant-prompt-envelope" : o.prefill_moe_route_bf16 ? "da16-or-gsq" : "none"},
+        {"reason", o.prefill_moe_route_bf16_reason}}));
 }
 } // namespace strix::decode_cli

@@ -561,9 +561,22 @@ const ManifestTensor& window_tensor(const ModelManifest& manifest,
 // Block-GEMV chain kinds of the exact union: the q4pf-P1 grouped chain's device-tested kinds (moe_exact_grouped_selftest:
 // Q4_K, Q5_K, Q6_K), next to the moe-wave-rows set.
 constexpr bool routed_exact_grouped_kind(std::uint32_t type) noexcept { return type==12U || type==13U || type==14U; }
+// H32 IQ4_NL triplet (private type 201 in all three roles): admitted into the prefill union only with the grouped prompt
+// request, which the resolver grants H32 files only with the K-quant WMMA prompt envelope (its H32 grouped FP16 form);
+// the launcher runs any declined row set as per-token wave rows (no exact grouped chain for 201).
+constexpr std::uint32_t routed_h32_type = 201U;
+// Every routed expert tensor of the file is 201: a mixed file keeps its K-quant layers on the exact grouped chain (whose
+// scratch the H32 union gives up) and its H32 layers on the row loop, and a partial triplet is never admitted.
+bool manifest_all_h32_experts(const ModelManifest& manifest) {
+    bool any=false;
+    for(const auto& t:manifest.tensors)
+        if(t.name.ends_with("_exps.weight")) { if(t.ggml_type!=routed_h32_type) return false; any=true; }
+    return any;
+}
 bool window_routed_union_types(const KnownWindowGeometry& g, const ModelManifest& manifest, const ExecutionTensorAccessPlan& access,
-    const ExecutionStep& step, RoutedUnionProfile profile, bool exact_grouped_moe) {
-    bool eligible=true;
+    const ExecutionStep& step, RoutedUnionProfile profile, bool exact_grouped_moe, bool h32_file = false,
+    bool* h32_union = nullptr) {
+    bool eligible=true,h32=true;
     std::uint32_t gate_type=0;
     for(const auto suffix:{"ffn_gate_exps.weight","ffn_up_exps.weight","ffn_down_exps.weight"}) {
         const bool down=std::string_view(suffix)=="ffn_down_exps.weight";
@@ -578,7 +591,9 @@ bool window_routed_union_types(const KnownWindowGeometry& g, const ModelManifest
         // The block-GEMV and wave traits each admit their own device-tested kind set.
         const bool wave_kind=down ? (type==13U || type==14U || type==7U || type==8U) :
             ((type==12U || type==13U || type==8U) && (!gate_type || type==gate_type));
-        const bool admitted=profile.exact ? (exact_grouped_moe ? routed_exact_grouped_kind(type) : wave_kind) :
+        const bool h32_kind=h32_file && type==routed_h32_type && (!gate_type || gate_type==routed_h32_type);
+        h32=h32 && h32_kind;
+        const bool admitted=profile.exact ? (exact_grouped_moe ? routed_exact_grouped_kind(type) || h32_kind : wave_kind) :
             bool(strix::weight::hip::gsq_window_expert(down,type,gate_type,{profile.q80,profile.q5k,q20}));
         if(!down) gate_type=type;
         if(!admitted) {eligible=false;continue;}
@@ -590,6 +605,7 @@ bool window_routed_union_types(const KnownWindowGeometry& g, const ModelManifest
             bytes<=std::numeric_limits<std::uint64_t>::max()-tensor.absolute_offset,
             "known window routed expert extent/alignment is invalid");
     }
+    if(h32_union) *h32_union=eligible && h32 && profile.exact && exact_grouped_moe;
     return eligible;
 }
 // Typed prefetched Q8 HC selection, optional split-K FP32 projection and lane-chain output.
@@ -953,6 +969,7 @@ CompiledKnownPrefixWindow compile_known_prefix_window(
     output.logical_rows=request.logical_rows;
     output.geometry=KnownWindowGeometry::of(model);
     output.exact_grouped_moe=request.exact_grouped_moe;
+    const bool h32_file=request.exact_grouped_moe && manifest_all_h32_experts(manifest);
     const auto& g=output.geometry;
     validate_known_window_output_policy(request.output_policy);
     output.output_policy=request.output_policy;
@@ -1032,10 +1049,12 @@ CompiledKnownPrefixWindow compile_known_prefix_window(
             output.mode[i]=KnownWindowStepMode::ple_rows;
             output.r2_variant[i]=KnownWindowR2Variant::ple_rows_host_staged_v1;
         }
+        bool h32_step=false;
         if(const auto profile=request.routed_expert_union && step.op==SerialOp::moe_experts && binding.kernel_id ?
                routed_union_profile(g,*binding.kernel_id) : std::nullopt;
-           profile && window_routed_union_types(g,manifest,tensor_access,step,*profile,output.exact_grouped_moe)) {
+           profile && window_routed_union_types(g,manifest,tensor_access,step,*profile,output.exact_grouped_moe,h32_file,&h32_step)) {
             output.mode[i]=KnownWindowStepMode::routed_expert_union;
+            output.h32_routed_union=output.h32_routed_union || h32_step;
             output.r2_variant[i]=routed_union_variant(output.logical_rows,*profile);
         }
         if(request.rows_hyper_mix && hyper_mix_op(step.op) && binding.kernel_id && known_hyper_rows_id(g,*binding.kernel_id)) {
@@ -1174,7 +1193,10 @@ void validate_known_prefix_window_formats(
         } else if(window.mode[i]==KnownWindowStepMode::routed_expert_union) {
             const auto& id=serial.bindings.bindings[i].kernel_id;
             const auto profile=id?routed_union_profile(g,*id):std::nullopt;
-            window_require(profile && window_routed_union_types(g,manifest,tensor_access,step,*profile,window.exact_grouped_moe) &&
+            bool h32_step=false;
+            window_require(profile && window_routed_union_types(g,manifest,tensor_access,step,*profile,window.exact_grouped_moe,
+                    window.exact_grouped_moe && manifest_all_h32_experts(manifest),&h32_step) &&
+                (!h32_step || window.h32_routed_union) &&
                 window.r2_variant[i]==routed_union_variant(window.logical_rows,*profile),
                 "known window routed union differs from the selected tensor formats");
         } else if(window.mode[i]==KnownWindowStepMode::gdn_deferred_rows) {

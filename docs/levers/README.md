@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1886. Undocumented: 959. Unreferenced candidates: 199.
+Switches: 1886. Undocumented: 959. Unreferenced candidates: 207.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -125,6 +125,7 @@ Removal candidates, not proven dead.
 - `STRIX_MM_SP4_PACK`
 - `STRIX_MM_XB_CHECK_WARM`
 - `STRIX_MM_XB_CHECK_WARM_O`
+- `STRIX_MOE_COHORT_GROUPED`
 - `STRIX_MOE_CUDA_NVFP4_TILES`
 - `STRIX_MOE_CUDA_SMALL_UNION`
 - `STRIX_MOE_EXL3_DOWN_V128`
@@ -136,6 +137,9 @@ Removal candidates, not proven dead.
 - `STRIX_MOE_R1_WIDE_ROWS`
 - `STRIX_MOE_ROUTE_INLINE`
 - `STRIX_MTP_DIAG_ROWS`
+- `STRIX_MTP_FLASH_CONFIDENCE`
+- `STRIX_MTP_FLASH_VOCAB`
+- `STRIX_MTP_VERIFY_WIDTH_PROOF`
 - `STRIX_MTP_WIDE_ANCHOR`
 - `STRIX_PAGED_KV_FUSED_STORE`
 - `STRIX_PAIR_FAILURE_NOTICE`
@@ -143,6 +147,7 @@ Removal candidates, not proven dead.
 - `STRIX_PAIR_SEAM_RECHECK`
 - `STRIX_PREFILL_INTERMEDIATE_FALLBACK`
 - `STRIX_PREFILL_LONGEST_FIRST`
+- `STRIX_PREFILL_MOE_BF16_CODE_TILE`
 - `STRIX_PREFILL_PLE_FUSED_HISTORY`
 - `STRIX_PREFILL_PLE_STAGE_HASH_ASYNC`
 - `STRIX_PREFILL_POST_CONV_RESIDUAL`
@@ -157,6 +162,7 @@ Removal candidates, not proven dead.
 - `STRIX_QPF2K_GDN_CORE16_MIN_ROWS`
 - `STRIX_QPF2K_GDN_CORE16_RASTER`
 - `STRIX_QPF2K_GDN_PROJECTION_CONV`
+- `STRIX_QPF2K_MOE_SKEW128`
 - `STRIX_QRTX_DENSE_CARVEOUT`
 - `STRIX_QRTX_DENSE_T2_NS`
 - `STRIX_QRTX_GDN_REPLAY`
@@ -172,6 +178,7 @@ Removal candidates, not proven dead.
 - `STRIX_QWEN_PACKED_GDN_GROUPED`
 - `STRIX_QWEN_PAIR_LOGITS_DIGEST`
 - `STRIX_QWEN_PF_PIPE_PEER`
+- `STRIX_QWEN_PF_PIPE_RANK`
 - `STRIX_QWEN_PREFILL_LOWBIT_PLAN`
 - `STRIX_RESIDENT_ATTENTION_WEIGHT_RECEIPT`
 - `STRIX_RESIDENT_BATCHED_HEAD`
@@ -185,6 +192,7 @@ Removal candidates, not proven dead.
 - `STRIX_RESIDENT_PREFILL_PINNED`
 - `STRIX_RESIDENT_PREFILL_RECEIPT`
 - `STRIX_RESIDENT_VERIFY_HEAD_ROWS`
+- `STRIX_RTX_IMPORT_PARKED`
 - `STRIX_SERVE_BATCH_SAMPLE_ROWS`
 - `STRIX_SERVE_BLOCK_VERIFY_DENSE`
 - `STRIX_SERVE_BLOCK_VERIFY_HEAD`
@@ -1854,7 +1862,7 @@ Removal candidates, not proven dead.
 | `STRIX_QWEN_PREFILL_LOWBIT_PLAN` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QWEN_PROMPT_CAPABILITY` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_QWEN_PROMPT_GROUPED_MOE` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
-| `STRIX_QWEN_PROMPT_MOE_WMMA` | flag | off | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
+| `STRIX_QWEN_PROMPT_MOE_WMMA` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_QWEN_PROMPT_MOE_WMMA_BF16` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_QWEN_ROPE_YARN` | text | site | unclassified | `docs/reference/qwen-yarn-host-table.md` |
 | `STRIX_QWEN_SHARED_DOWN_NARROW` | flag | off | unclassified | `docs/models/qwen3.8/shared-down-r8.md` |

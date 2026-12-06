@@ -157,6 +157,19 @@ ends with one `serve run` line: `steady_tok_s` (the rounds of the peak cohort), 
 (the smaller rounds after it), `whole_tok_s` over `wall_ms`, `steady_basis=step_wall` (whole scheduler steps), and
 `tail_rounds` / `tail_trimmed`. Never EXACT; scheduling only.
 
+## Chained served round
+
+`STRIX_SERVE_ROUND_CHAIN=1` (default off, FAST/TURBO) lets a settled fixed-depth round of the served cohort run as one
+captured program: target rows, head, device greedy prefix, reply, the device advance of every lane's drafter frontier
+and the successor draft. The next round's proposals are then computed while the host reads the reply, commits and
+plans, instead of after the scheduler grants them. It needs an explicit `STRIX_SERVE_FIXED_DEPTH` band (a fixed-depth
+round has no price to wait for) and engages once the same lanes verified the same rows for three whole rounds in a
+row; a cohort that is admitting or draining lanes keeps the two-submission round, and a successor the next grant
+cannot use falls back to the foreground draft. Startup prints `strix-round-chain/v1 state=<on|off> reason=...
+settle_rounds=3 band_rows=<rows>`; at close the same tag reports `rounds`, `chained`, `prepared`, `launched`, `reused`, `missed`
+and `stretches`. A miss rebuilds the drafter context of that round's lanes, so the chain pays on cohorts whose lanes
+stay together. CUDA only (HIP declines with `reason=backend`). Scheduling only: the verify rows run the same target program.
+
 ## Further reading
 
 - [Serving over HTTP](engine/serving/serving.md): request contracts, batched decoding, default prompt prefill,

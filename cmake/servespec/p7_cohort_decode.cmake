@@ -89,6 +89,10 @@ strix_servespec_host_test(NAME strix-fixed-serve-depth-tests
 strix_servespec_host_test(NAME strix-tail-round-depth-tests
     SOURCES tests/serve/tail_round_depth_tests.cpp
     LIBS strix_serve)
+# Chained served round (STRIX_SERVE_ROUND_CHAIN, default off): the settled fixed-depth round carries its successor draft.
+strix_servespec_host_test(NAME strix-round-chain-tests
+    SOURCES tests/serve/round_chain_tests.cpp
+    LIBS strix_serve)
 # Wide mixed verify graphs (STRIX_SERVE_WIDE_MIXED_GRAPHS, default off): verify-kind passes above the verify rows get a
 # padded class up to the pass budget; off keeps the incumbent clamp.
 strix_servespec_host_test(NAME strix-wide-mixed-graph-tests

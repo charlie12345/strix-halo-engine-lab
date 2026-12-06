@@ -3,7 +3,8 @@
 // C1 grouped MoE (routed and single expert) bit for bit. Exit 0 = every case equal.
 #include "cuda/core/moe_trellis.cuh"
 #include "cuda/core/dense/trellis_row_mma.cuh"
-#include "strix/model_data/minimax_m3_1_flash.hpp"
+#include "strix/model/bind.hpp"
+#include "strix/model_data/glm_5_3_flash.hpp"
 #include <cutlass/gemm/device/gemm_grouped.h>
 #include <cutlass/gemm/kernel/default_gemm_grouped.h>
 #include <cutlass/epilogue/thread/linear_combination.h>
@@ -113,12 +114,15 @@ int main(){
     auto ev=[](){cudaEvent_t e;ck(cudaEventCreateWithFlags(&e,cudaEventDisableTiming),"event");return e;};
     exec.dispatch=ev();for(unsigned i=0;i<event_groups;++i){exec.ready[i]=ev();exec.retired[i]=ev();}
     ck(prepare_cutlass(exec),"prepare");
-    namespace glm=strix::model_data::glm_5_3_flash::moe;namespace mm=strix::model_data::minimax_m3_1_flash::moe;
+    namespace glm=strix::model_data::glm_5_3_flash::moe;
     const unsigned k=strix::model::narrow<unsigned>(glm::top_k);
     for(unsigned rows=1;rows<=4;++rows){moe_case(16,k,512,256,rows,exec,s);moe_case(1,1,512,256,rows,exec,s);}
     moe_case(24,k,4096,2048,1,exec,s);moe_case(1,1,4096,12288,1,exec,s);moe_case(1,1,4096,2048,1,exec,s);
-    // Descriptor top_k other than GLM's (MiniMax moe.experts / moe.top_k): the same kernels with the routes honored.
-    for(unsigned rows=1;rows<=4;++rows)moe_case(strix::model::narrow<unsigned>(mm::experts),strix::model::narrow<unsigned>(mm::top_k),512,256,rows,exec,s);
+    // A routed call with a top_k other than GLM's (128 experts, top 4; any shape the shared plan admits): the same
+    // kernels with the routes honored.
+    constexpr unsigned other_experts=128,other_k=4;
+    if(!plan::admits(4,other_experts,512,256,other_k)||other_k==k){std::printf("FAIL other top_k case not admitted\n");return 1;}
+    for(unsigned rows=1;rows<=4;++rows)moe_case(other_experts,other_k,512,256,rows,exec,s);
     std::printf("%s: %u of %u cases equal\n",failures?"FAIL":"PASS",cases-failures,cases);
     return failures?1:0;
 }

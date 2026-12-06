@@ -1,21 +1,17 @@
 #pragma once
 // Trellis MoE host plan: shape admission and the workspace layout. Host only (no CUDA types), so
 // tests/cuda_core/moe_trellis_plan_tests.cpp digests exactly what moe_trellis.cu allocates and launches.
-#include "strix/model/bind.hpp"
-#include "strix/model_data/glm_5_3_flash.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <iterator>
 
 namespace strix::cuda::core::trellis_ops {
 inline constexpr unsigned group_size=16;
-// Expert counts of the models whose MoE layers bind this path (models/*.toml moe.experts): GLM routed experts
-// (cuda/models/glm/producer, cuda/core/indexed_mtp). A call carries its own descriptor's experts and top_k
-// (Call::experts, Call::top_k); a model with more experts joins this list to raise the capacity.
-inline constexpr unsigned bound_experts[]={model::narrow<unsigned>(model_data::glm_5_3_flash::moe::experts)};
-// Largest expert count admitted: sizes the one-CTA prefix / compaction kernels (one thread per expert).
-inline constexpr unsigned expert_capacity=*std::max_element(std::begin(bound_experts),std::end(bound_experts));
+// Largest expert count admitted: sizes the one-CTA prefix / compaction kernels (one thread per expert). A kernel
+// decision of the shared core: a call carries its own descriptor's experts and top_k (Call::experts, Call::top_k),
+// and a model binds this path from its engine adapter by checking its descriptor's moe.experts against plan::admits
+// (bound today by the GLM producer, cuda/models/glm/producer/runtime.cu). Raising it is a kernel change.
+inline constexpr unsigned expert_capacity=288;
 static_assert(expert_capacity>0 && expert_capacity<=1024,"one CTA, one thread per expert");
 // Expert groups with their own events (Profile, CutlassExecution): ceil(expert_capacity / group_size).
 inline constexpr unsigned event_groups=(expert_capacity+group_size-1)/group_size;

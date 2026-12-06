@@ -262,7 +262,7 @@ void state_fixture(const exec::StepBlock& step, const exec::StepBlock* device_st
     require(changed, "FP16 query residual did not reach the output");
 }
 
-constexpr unsigned experts = 32U, top = strix::cuda::core::r1_bound::kInklingTopK;
+constexpr unsigned experts = 32U, top = strix::cuda::core::r1_bound::kStepTopK;
 
 struct RoutePolicy {
     static constexpr moe::RoutePolicy value{moe::RouteScore::sigmoid, true, moe::RouteKey::ordered_bits,

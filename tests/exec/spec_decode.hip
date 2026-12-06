@@ -428,7 +428,7 @@ bool run_inkling2(const Options& o) {
                 },
                 [&] { executor.wait(ticket, std::span(&ignored, 1U)); });
             std::vector<float> row_logits(vocab);
-            hip_check(hipMemcpy(row_logits.data(), decoder.step_program_logits().data(), vocab * sizeof(float),
+            hip_check(hipMemcpy(row_logits.data(), decoder.step_program_scores().data(), vocab * sizeof(float),
                                 hipMemcpyDeviceToHost), "logits read");
             spec.logits.push_back(std::move(row_logits));
             token = picked.id;

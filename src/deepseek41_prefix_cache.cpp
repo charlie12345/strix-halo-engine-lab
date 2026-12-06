@@ -1,3 +1,4 @@
+#include "strix/session/paired_disk_quota.hpp"
 #include "strix/ds41_fast_profile.hpp"
 #include "strix/deepseek41_prefix_cache.hpp"
 #include "strix/turbo.hpp"
@@ -1193,9 +1194,9 @@ bool PrefixCache::insert_disk(const AttentionState& s, std::uint64_t logits_fnv,
         DiskEntry* tip = have > 0U ? disk_.at(keys[have - 1U]).get() : nullptr;
         if (tip != nullptr) ++tip->children;
         const auto evicted = stats_.disk_evicted_snapshots;
-        while (stats_.disk_bytes > room && stats_.disk_snapshots > 0U) evict_disk_one();
+        const bool fits = reserve_disk_room(room);
         if (tip != nullptr) --tip->children;
-        if (stats_.disk_bytes > room) {
+        if (!fits) {
             if (tip != nullptr) prune_disk(tip->key);
             ++stats_.disk_refused;
             return false;
@@ -1316,14 +1317,20 @@ void PrefixCache::remove_disk(std::uint64_t key) {
     disk_.erase(it);
 }
 
-void PrefixCache::evict_disk_one() {
-    DiskEntry* victim = nullptr;
-    for (auto& [key, e] : disk_)
-        if (e->snapshot && (victim == nullptr || e->last_use < victim->last_use || (e->last_use == victim->last_use && e->key < victim->key))) victim = e.get();
-    if (victim == nullptr) return;
-    ++stats_.disk_evicted_snapshots;
-    drop_disk_snapshot(*victim);
-    prune_disk(victim->key);
+bool PrefixCache::reserve_disk_room(std::uint64_t room) {
+    // All ranks replay the same logical clock and keys in this cache.
+    const auto scan = [&] {
+        session::OldestDiskEntry<std::uint64_t, std::uint64_t> oldest;
+        for (const auto& [key, entry] : disk_)
+            if (entry->snapshot) oldest.offer(entry->last_use, key);
+        return std::move(oldest).victim();
+    };
+    const auto remove = [&](std::uint64_t key) {
+        ++stats_.disk_evicted_snapshots;
+        drop_disk_snapshot(*disk_.at(key));
+        prune_disk(key);
+    };
+    return session::paired_disk_reserve([&] { return stats_.disk_bytes <= room; }, scan, remove);
 }
 
 void PrefixCache::prune_disk(std::uint64_t key) {

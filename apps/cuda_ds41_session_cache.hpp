@@ -2,6 +2,7 @@
 // Host-only envelope around the existing attention serializer. No CUDA dependency.
 #include "strix/model_content_hash.hpp"
 #include "strix/session/checkpoint_io.hpp"
+#include "strix/session/paired_disk_quota.hpp"
 #include "strix/session/prefix_cache.hpp"
 #include <algorithm>
 #include <array>
@@ -629,6 +630,14 @@ class Disk {
         }
         return out;
     }
+    std::optional<std::string> disk_victim(std::string_view protected_id) const {
+        strix::session::OldestDiskEntry<fs::file_time_type, std::string> oldest;
+        for (const auto& entry : entries()) {
+            auto id = entry.filename().string();
+            if (id != protected_id) oldest.offer(fs::last_write_time(pointer_path(entry)), std::move(id));
+        }
+        return std::move(oldest).victim();
+    }
     static std::uint64_t size(const fs::path& p) {
         if(fs::is_regular_file(p))return fs::file_size(p);
         std::uint64_t n=0;for(auto& e:fs::recursive_directory_iterator(p))if(e.is_regular_file())n+=e.file_size();return n;
@@ -682,8 +691,9 @@ public:
             try{write_file(probe/"write",{});}catch(...){fs::remove_all(probe);throw;}fs::remove_all(probe);
             budget_=c.disk_explicit?c.disk_bytes:std::min(64*GiB,free/4);require(budget_>=bound,"disk budget below one checkpoint");
             dir_=c.dir;c.disk_bytes=budget_;cleanup_unlocked();
-            auto all=entries();std::sort(all.begin(),all.end(),[](auto& a,auto& b){return fs::last_write_time(pointer_path(a))<fs::last_write_time(pointer_path(b));});
-            for(auto& name:all)if(used_unlocked()>budget_)erase_unlocked(name);
+            // Untracked files still count, even if there is no committed victim.
+            (void)strix::session::paired_disk_reserve([&] { return used_unlocked() <= budget_; },
+                [&] { return disk_victim({}); }, [&](const std::string& victim) { erase_unlocked(dir_/victim); });
         }catch(const Error& e){
             if(e.code=="session_tier_busy"){busy_=true;throw;}
             budget_=0;unavailable_.emplace("session_tier_unavailable",e.status==507?507:503,e.what());
@@ -708,11 +718,12 @@ public:
                 throw Error("session_conflict",409,"stale session writer or conflicting lineage");
         }
         require(n<=budget_,"session disk budget exceeded");
-        auto all=entries();std::sort(all.begin(),all.end(),[](auto& a,auto& b){return fs::last_write_time(pointer_path(a))<fs::last_write_time(pointer_path(b));});
         auto remaining=used_unlocked();
-        for(auto& e:all)if(e!=name){const auto p=read_pointer(e);remaining-=size(dir_/p.directory)+size(pointer_path(e));}
+        for(const auto& e:entries())if(e!=name){const auto p=read_pointer(e);remaining-=size(dir_/p.directory)+size(pointer_path(e));}
         require(remaining<=budget_-n,"session disk budget exceeded by replacement peak or interrupted writes");
-        for(auto& e:all)if(e!=name&&used_unlocked()>budget_-n)erase_unlocked(e);
+        require(strix::session::paired_disk_reserve([&] { return used_unlocked() <= budget_-n; },
+            [&] { return disk_victim(id); }, [&](const std::string& victim) { erase_unlocked(dir_/victim); }),
+            "session disk budget exceeded by replacement peak or interrupted writes");
         // Directory serials name publications, independent of lineage turn counters.
         std::uint64_t serial=0;
         for(const auto& e:fs::directory_iterator(dir_)) {

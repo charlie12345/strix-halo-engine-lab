@@ -205,7 +205,7 @@ private:
     [[nodiscard]] const DiskEntry* disk_entry(std::uint64_t key, std::uint64_t parent, std::uint32_t depth, std::span<const std::uint32_t> block_tokens) const;
     bool insert_ram(const AttentionState& s, std::uint64_t logits_fnv, std::uint32_t kv_from, const std::vector<std::uint64_t>& keys);
     bool insert_disk(const AttentionState& s, std::uint64_t logits_fnv, std::uint32_t kv_from, const std::vector<std::uint64_t>& keys);
-    void evict_disk_one();
+    bool reserve_disk_room(std::uint64_t room);
     void prune_disk(std::uint64_t key);
     void remove_disk(std::uint64_t key);       // the entry and its files
     void drop_disk_snapshot(DiskEntry& e);

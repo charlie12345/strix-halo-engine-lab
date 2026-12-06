@@ -693,6 +693,17 @@ void quota_equal_mtime(const std::filesystem::path& dir) {
                 "equal disk LRU times evict the smallest id on each rank");
     }
     std::cout << "PASS paired disk LRU equal-time retention trace\n";
+
+    // Both ranks must replay the follower's candidate if only it has a
+    // committed directory entry (the lead still accounts for orphan payloads).
+    fs::remove(path(0) / "bb.rank0.group");
+    fs::remove(path(0) / "cc.rank0.group");
+    write("dd");
+    require(!fs::exists(path(1) / "bb.rank1.group") &&
+            fs::exists(path(1) / "cc.rank1.group") && fs::exists(path(1) / "dd.rank1.group") &&
+            !fs::exists(path(0) / "bb.generation1.rank0.state"),
+            "peer disk victim is replayed on both ranks");
+    std::cout << "PASS paired disk LRU peer fallback\n";
 }
 void incompatible_tests(const std::filesystem::path& dir) {
     Pair pair;

@@ -3,6 +3,7 @@
 #include "strix/file_snapshot.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/deepseek41_device_forward.hpp"
+#include "strix/ds41_dense_geometry.hpp"
 
 #include "strix/deepseek41_attention_host.hpp"
 #include "strix/dist/communicator_hip.hpp"
@@ -384,7 +385,7 @@ struct DeviceForward::Impl {
     std::vector<std::vector<std::uint32_t>> boundary_topk;  // host staging of the boundary's top-k sections
     Dev<std::uint8_t> control;        // exchange_host staging: [send | receive] x control_chunk
     static constexpr std::size_t control_chunk = 1U << 20U;  // a whole verify window's STEP frame in one exchange
-    [[nodiscard]] bool distributed() const noexcept { return options.world == 2U; }
+    [[nodiscard]] bool distributed() const noexcept { return options.world == ds41::dense_geometry::kTpWorld; }
     [[nodiscard]] double comm_seconds() const { return distributed() ? options.communicator->stats().seconds : 0.0; }
 
     std::span<const std::uint8_t> host_tensor(const std::string& name) const {
@@ -495,9 +496,11 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
     const auto t_load = std::chrono::steady_clock::now();
     auto& m = *impl_;
     m.options = options;
-    if (options.world != 1U && options.world != 2U) throw std::invalid_argument("deepseek41 device forward: world must be 1 or 2");
-    if (options.world == 2U && (options.communicator == nullptr || options.rank > 1U))
-        throw std::invalid_argument("deepseek41 device forward: world 2 needs a communicator and rank 0 or 1");
+    if (options.world != 1U && !m.distributed())
+        throw std::invalid_argument("deepseek41 device forward: world must be 1 or the declared TP width");
+    if (m.distributed() && (!options.communicator || options.rank >= options.world ||
+                            options.communicator->group().rank != options.rank || options.communicator->group().world != options.world))
+        throw std::invalid_argument("deepseek41 device forward: needs a matching TP rank and communicator");
     m.model = validate_target(read_file(gguf));
     if (options.first_layer != 0U && (options.first_layer >= options.layers || !options.head))
         throw std::invalid_argument("deepseek41 device forward: a pipeline TAIL runs layers [first_layer, layers) and the head");
@@ -533,7 +536,7 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
             m.expert_first = 0;
             m.expert_end = cfg.n_routed_experts;
         }
-        m.head_slice = m.distributed() ? ds41::vocab_slice(cfg.vocab_size, 2U, options.rank) : ds41::VocabSlice{0U, cfg.vocab_size};
+        m.head_slice = m.distributed() ? ds41::vocab_slice(cfg.vocab_size, options.world, options.rank) : ds41::VocabSlice{0U, cfg.vocab_size};
     }
     std::set<std::string> names;
     for (const auto& s : m.plan.steps)

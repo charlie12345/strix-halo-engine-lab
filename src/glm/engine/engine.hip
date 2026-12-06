@@ -456,7 +456,19 @@ std::atomic<int> g_xb_publish{-1};
 }  // namespace
 void set_decode_producer_publish(int mode) { g_xb_publish.store(mode, std::memory_order_relaxed); }
 
-Engine::Impl::Impl(Options o, dist::Communicator* c) : opt(std::move(o)), comm(c), pack(opt.model_dir), lib(pack, opt.raw_linears) {
+Engine::Impl::Impl(Options o, dist::Communicator* c, const pair::TpBinding* stage)
+    : opt([&] {
+          if (stage) {
+              pair::check_tp_stage(*stage, kLayers, reference_world);
+              if (o.layers != kLayers || o.mtp || o.spec || o.external_exchange || c == nullptr)
+                  throw std::invalid_argument("GLM grouped decode requires the full model plan, an internal pair and MTP/spec off");
+              o.rank = stage->rank;
+              o.world = stage->world;
+          }
+          return std::move(o);
+      }()),
+      resident(stage ? *stage : pair::TpBinding{opt.rank, opt.world, 0, opt.layers, false, true}),
+      comm(c), pack(opt.model_dir), lib(pack, opt.raw_linears) {
     const char* shard_env = std::getenv("STRIX_GLM_KV_SHARD");
     const std::string shard_policy = shard_env == nullptr ? "0" : shard_env;
     if (shard_policy != "0" && shard_policy != "1" && shard_policy != "auto")
@@ -464,7 +476,7 @@ Engine::Impl::Impl(Options o, dist::Communicator* c) : opt(std::move(o)), comm(c
     kv_shard_auto = shard_policy == "auto";
     const bool shard_requested = shard_policy == "1";
     if (shard_requested || kv_shard_auto) {
-        if (opt.world != 2 || opt.rank > 1 || opt.slots != 1 || opt.spec || opt.mtp ||
+        if (resident.grouped || opt.world != 2 || opt.rank > 1 || opt.slots != 1 || opt.spec || opt.mtp ||
             opt.external_exchange || c == nullptr || opt.pf_pipeline != 1)
             throw std::invalid_argument("STRIX_GLM_KV_SHARD: draft TP2 plain decode only; requires communicator, one slot, MTP/spec OFF, pipeline 1");
         (void)kvshard::storage_tokens(opt.capacity);
@@ -490,7 +502,10 @@ Engine::Impl::Impl(Options o, dist::Communicator* c) : opt(std::move(o)), comm(c
     if (seqpar_policy == "auto" && !seqpar_eligible && opt.world == 2)
         std::fprintf(stderr, "glm prefill seqpar auto declined: %s; legacy path\n",
                      kv_shard || kv_shard_auto ? "kv-shard policy" : opt.external_exchange ? "external exchange" : "no TP2 communicator");
-    if (opt.world != 1 && opt.world != 2) throw std::invalid_argument("world must be 1 or 2");
+    if (opt.world != 1 && opt.world != reference_world) throw std::invalid_argument("world must be 1 or the reference TP width");
+    if (opt.rank >= opt.world || (opt.world == reference_world && comm &&
+                                  (comm->group().world != opt.world || comm->group().rank != opt.rank)))
+        throw std::invalid_argument("GLM needs a matching TP rank and communicator");
     // STRIX_GLM_LOAD_TEST=1: one rank's slice loaded without a peer (load timing only; any forward throws).
     load_test = opt.world == 2 && comm == nullptr && std::getenv("STRIX_GLM_LOAD_TEST") != nullptr &&
                 std::string(std::getenv("STRIX_GLM_LOAD_TEST")) == "1";
@@ -610,7 +625,7 @@ void Engine::Impl::bind_sp4_decode() {
     const char* pin_env = strix::envcfg::text("STRIX_GLM_SP4_PACK_ID");
     const std::string pin = pin_env != nullptr ? pin_env : "";
     // The shared rank-pack rule (strix/weight/sp4_rank_pack.hpp): this rank's needs, the pack facts, one decision.
-    const auto needs = sa::needs(want, opt.rank, d, kP);
+    const auto needs = sa::needs(want, opt.rank, d, kP, resident.layer_begin, resident.layer_end);
     w::LowbitPack pk;
     std::error_code ec;
     const bool exists = std::filesystem::exists(path, ec);
@@ -656,7 +671,7 @@ void Engine::Impl::bind_sp4_decode() {
                                      need.cut.slice_columns(), w::sp4_slice::row_bytes(need.cut.slice_columns()), false,
                                      static_cast<std::int32_t>(e->sp_header->base)};
     };
-    for (unsigned L = 0; L < opt.layers; ++L) {
+    for (unsigned L = resident.layer_begin; L < resident.layer_end; ++L) {
         auto& lw = layers.at(L);
         if (lw.kda != sa::is_kda_layer(L, opt.layers)) throw std::logic_error("decode sp4: layer kind differs from the attention pattern");
         if (lw.kda) {
@@ -964,7 +979,8 @@ void Engine::Impl::load_layer(unsigned l) {
         w.hnorm = static_cast<const std::uint16_t*>(lib.upload_rows(p + "hnorm.weight"));
         w.head_norm = static_cast<const std::uint16_t*>(lib.upload_rows(p + "shared_head.norm.weight"));
     }
-    layers.push_back(std::move(w));
+    if (resident.grouped) layers[l] = std::move(w);
+    else layers.push_back(std::move(w));
 }
 
 // STRIX_GLM_MEMTRACE=FILE ('-' = stderr): one memory line per second for the engine's lifetime (load + forwards).
@@ -1089,7 +1105,7 @@ LoadReport Engine::Impl::load_checked(const std::function<unsigned(const mem::Lo
             throw std::invalid_argument("STRIX_GLM_SMOKE_HEAD=1 is only allowed on a synthetic model");
         smoke_head = true;
     }
-    const bool want_head = opt.layers == kLayers || smoke_head;
+    const bool want_head = resident.head && (opt.layers == kLayers || smoke_head);
 
     // 1. Plan: the exact list of device allocations, staging and file bytes, before the first byte is allocated.
     margins = mem::Margins::from_env();
@@ -1147,7 +1163,7 @@ LoadReport Engine::Impl::load_checked(const std::function<unsigned(const mem::Lo
         std::size_t dev_free = 0, dev_total = 0;
         hip_ok(hipMemGetInfo(&dev_free, &dev_total), "fast_i4 budget");
         unsigned n = 0, total = 0;
-        for (unsigned l = 0; l < opt.layers; ++l) {
+        for (unsigned l = resident.layer_begin; l < resident.layer_end; ++l) {
             n += i4_layer_at(l) ? 1U : 0U;
             total += l != kMtpLayer && is_moe_layer(l) ? 1U : 0U;
         }
@@ -1663,12 +1679,16 @@ void Engine::Impl::layers_forward_pipeline(std::span<const Row> rows, unsigned n
 }
 
 Engine::Engine(Options options, dist::Communicator* comm) : impl_(std::make_unique<Impl>(std::move(options), comm)) {}
+Engine::Engine(Options options, dist::Communicator* comm, const pair::TpBinding& stage)
+    : impl_(std::make_unique<Impl>(std::move(options), comm, &stage)) {}
 Engine::~Engine() {
     impl_->decode_graph_stats.pair_summary(impl_->pair_graphs.instantiations(), impl_->pair_graphs.runs());
 }
 LoadReport Engine::load(const std::function<unsigned(const mem::LoadAdmission&)>& select_max_rows,
                         const std::function<void(const mem::LoadAdmission&)>& admit_prefill,
                     const std::function<std::shared_ptr<PrefillPath>(bool)>& make_prefill) {
+    if (impl_->resident.grouped && (admit_prefill || make_prefill))
+        throw std::invalid_argument("GLM grouped decode does not install a prefill path");
     for (;;) {
         try {
             return impl_->load(select_max_rows, admit_prefill, make_prefill);
@@ -1798,6 +1818,13 @@ void Engine::restore_trunk_logits() {
 }
 std::vector<std::uint8_t> Engine::state_bytes_upto(std::uint32_t slot, std::uint64_t frontier) const {
     return impl_->state_bytes(slot, frontier);
+}
+std::vector<std::uint8_t> Engine::state_bytes_layers(std::uint32_t slot, std::uint64_t frontier,
+                                                    unsigned first_layer, unsigned end_layer) const {
+    if (slot >= impl_->opt.slots || first_layer >= end_layer || first_layer < impl_->resident.layer_begin ||
+        end_layer > impl_->resident.layer_end || impl_->kv_shard)
+        throw std::invalid_argument("state_bytes_layers: slot, layer range or KV layout");
+    return impl_->state_bytes(slot, frontier, first_layer, end_layer);
 }
 void Engine::restore_state(std::uint32_t slot, std::span<const std::uint8_t> bytes, std::uint64_t frontier) {
     impl_->restore_state(slot, bytes, frontier);

@@ -97,16 +97,20 @@ using Cut = weight::sp4_rank::Cut;
 }
 
 // Every tensor cut the request needs on this rank, in placement order (layer by layer: KDA q, k, v, o; DSA q_a, kv_a, wq_b, q_b, o).
-[[nodiscard]] inline std::vector<weight::sp4_rank::Need> needs(const Request& r, unsigned rank, const Dims& d, std::string_view prefix) {
+[[nodiscard]] inline std::vector<weight::sp4_rank::Need> needs(const Request& r, unsigned rank, const Dims& d, std::string_view prefix, unsigned first_layer, unsigned end_layer) {
     std::vector<weight::sp4_rank::Need> out;
     if (!r.attention) return out;
-    for (unsigned L = 0; L < d.layers; ++L) {
+    for (unsigned L = first_layer; L < end_layer; ++L) {
         if (is_kda_layer(L, d.layers))
             for (const Site s : kKdaSites) out.push_back({tensor_name(prefix, L, s), cut_of(s, rank, d)});
         else
             for (const Site s : kDsaSites) out.push_back({tensor_name(prefix, L, s), cut_of(s, rank, d)});
     }
     return out;
+}
+
+[[nodiscard]] inline std::vector<weight::sp4_rank::Need> needs(const Request& r, unsigned rank, const Dims& d, std::string_view prefix) {
+    return needs(r, rank, d, prefix, 0U, d.layers);
 }
 
 // Bytes of the rank's slice of one site (device bytes added per rank by the SP4 image, next to the trellis one).

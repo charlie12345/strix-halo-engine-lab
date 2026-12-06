@@ -1,4 +1,5 @@
 #include "engine_impl.hpp"
+#include "strix/pair/tp_binding.hpp"
 
 namespace strix::minimax::engine {
 
@@ -189,6 +190,8 @@ void Engine::Impl::layers_forward(std::size_t n, std::span<const Row> rows, std:
 
 // Layers [L0, L1) of the call; L0 > 0 resumes a prefill chunk paused after layer L0 - 1 (h / hn hold its rows).
 void Engine::Impl::layers_range(std::size_t n, std::span<const Row> rows, std::uint32_t slot, std::uint64_t pos0, unsigned L0, unsigned L1) {
+    if (L0 < resident.layer_begin || L1 > resident.layer_end)
+        throw std::logic_error("MiniMax layer range exceeds resident weights");
     mark();
     if (rows.empty() && attn_prefill_fused) prefill_table(slot);
     if (L0 == 0) {
@@ -914,10 +917,15 @@ void Engine::Impl::upload_step_tables(std::size_t tiles) {
     hip_ok(hipEventRecord(tab_free, nullptr), "cache table event");
 }
 
-std::vector<std::uint32_t> Engine::Impl::step(std::span<const Row> rows) {
+std::vector<std::uint32_t> Engine::Impl::step(std::span<const Row> rows, const pair::TpBinding* stage, std::span<float> seam) {
     if (parked.open && !child_bank) throw std::logic_error("step: parked bank must remain frozen");
     const std::size_t n = rows.size();
     if (n == 0 || n > opt.step_rows) throw std::invalid_argument("step: target row capacity");
+    pair::check_tp_step(stage, resident, n, 2U * kHidden, seam.size());
+    if (stage) {
+        no_task("grouped step");
+        if (tracing() || taps_on) throw std::invalid_argument("grouped step needs tracing and draft taps off");
+    }
     if (n > kMaxStepRows && (!linears_opt || !moe_opt || strix::moe_core::route_tap_active()))
         throw std::invalid_argument("MiniMax wide step requires the packed decode bodies");
     std::vector<std::uint32_t> toks(n);
@@ -944,7 +952,7 @@ std::vector<std::uint32_t> Engine::Impl::step(std::span<const Row> rows) {
         }
     } tile_owner{*this};
     update_step_tables(rows);
-    const bool ahead = n <= kMaxStepRows && use_xfer() && xf->options().run_ahead_jobs != 0U && moe_opt && !pf_active &&
+    const bool ahead = !stage && n <= kMaxStepRows && use_xfer() && xf->options().run_ahead_jobs != 0U && moe_opt && !pf_active &&
                        !profiling && !tracing() && !mom_on && !strix::moe_core::route_tap_active();
     auto enqueue_embed = [&] { embed_rows(toks.data(), n, ahead); };
     auto enqueue_layers = [&] { layers_forward(n, rows, 0, 0, kLayers); };
@@ -954,7 +962,27 @@ std::vector<std::uint32_t> Engine::Impl::step(std::span<const Row> rows) {
         mx::argmax_exchange(*xf, logits, static_cast<unsigned>(n), static_cast<unsigned>(vn), static_cast<unsigned>(vn),
                             opt.rank == 0 ? 0U : static_cast<std::uint32_t>(kVocabPad), calls, out_ids_d);
     };
-    if (ahead) {
+    if (stage) {
+        if (stage->layer_begin == 0U) {
+            enqueue_embed();
+        } else {
+            const auto residual = seam.first(n * kHidden);
+            const auto normalized = seam.subspan(residual.size());
+            hip_ok(hipMemcpy(h, residual.data(), residual.size_bytes(), hipMemcpyHostToDevice), "grouped residual in");
+            hip_ok(hipMemcpy(hn, normalized.data(), normalized.size_bytes(), hipMemcpyHostToDevice), "grouped norm in");
+        }
+        layers_range(n, rows, 0, 0, stage->layer_begin, stage->layer_end);
+        if (!stage->head) {
+            const auto residual = seam.first(n * kHidden);
+            const auto normalized = seam.subspan(residual.size());
+            hip_ok(hipMemcpy(residual.data(), h, residual.size_bytes(), hipMemcpyDeviceToHost), "grouped residual out");
+            hip_ok(hipMemcpy(normalized.data(), hn, normalized.size_bytes(), hipMemcpyDeviceToHost), "grouped norm out");
+            if (use_xfer()) xf->drain();
+            ++calls;
+            ++prof.calls;
+            return {};
+        }
+    } else if (ahead) {
         // Retire host staging before handing the launch array to its worker.
         hip_ok(hipEventSynchronize(tok_free), "token staging free");
         const bool first = !run_ahead;
@@ -984,6 +1012,10 @@ std::vector<std::uint32_t> Engine::Impl::step(std::span<const Row> rows) {
     ++calls;
     ++prof.calls;
     return out;
+}
+
+std::vector<std::uint32_t> Engine::step_group(std::span<const Row> rows, const pair::TpBinding& stage, std::span<float> seam) {
+    return impl_->step(rows, &stage, seam);
 }
 
 std::vector<float> Engine::Impl::gate_residual(std::span<const std::uint32_t> toks, unsigned n_layers) {

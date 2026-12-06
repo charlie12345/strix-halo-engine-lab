@@ -1,4 +1,5 @@
 #include "engine_impl.hpp"
+#include "strix/pair/tp_binding.hpp"
 #include "strix/profile/decline.hpp"
 
 namespace strix::glm::engine {
@@ -142,7 +143,7 @@ bool Engine::Impl::try_pair_forward(xfer::XferExchange& exchange, std::span<cons
 // arrays stay in the piece's row buffers between ranges (embedding only at l0 == 0). Default: all n_layers.
 bool Engine::Impl::layers_forward(std::span<const Row> rows, unsigned n_layers, ForwardKind kind, const SpecRows* sp,
                     unsigned l0, unsigned l1, DecodeInputs* pinned, bool pair_head,
-                    const Exchange::MergeCtl* verify_control) {
+                    const Exchange::MergeCtl* verify_control, bool grouped) {
     const bool pfc = kind == ForwardKind::Prefill;
     if (rows.empty()) throw std::invalid_argument("layers_forward: rows must be nonempty");
     if (!pfc && rows.size() > opt.step_rows)
@@ -152,8 +153,10 @@ bool Engine::Impl::layers_forward(std::span<const Row> rows, unsigned n_layers, 
     const auto R = static_cast<unsigned>(rows.size());
     const bool seqpar = pfc && pf_seqpar && !pf_force_legacy && xfer::seqpar_admits(R);
     l1 = std::min(l1, n_layers);
+    if (resident.grouped && (!grouped || l0 != resident.layer_begin || l1 != resident.layer_end))
+        throw std::logic_error("GLM grouped weights require grouped decode");
     if (l0 != 0 || l1 != n_layers) {
-        if (!pfc || !unit_pausable(R) || sp != nullptr || layer_dump != nullptr || null_layer >= 0 || l0 >= l1)
+        if (!(grouped || (pfc && unit_pausable(R))) || sp != nullptr || layer_dump != nullptr || null_layer >= 0 || l0 >= l1)
             throw std::logic_error("layers_forward: a layer range needs a pausable prefill piece");
     }
     if (units.paused && R > opt.step_rows)
@@ -495,18 +498,25 @@ void Engine::Impl::enqueue_head(unsigned rows, unsigned* flags, unsigned flag_st
     decode_graph_stats.capture(draft ? "draft-head" : "target-head", rows, captures, head_graphs.instantiations());
 }
 
-std::vector<std::uint32_t> Engine::Impl::step(std::span<const Row> rows) {
+std::vector<std::uint32_t> Engine::Impl::step(std::span<const Row> rows, const pair::TpBinding* stage, std::span<float> seam) {
     if (kv_shard && (rows.size() != 1 || rows[0].slot != 0))
         throw std::invalid_argument("kvshard: one committed decode row in slot zero required");
     if (load_test) throw std::logic_error("STRIX_GLM_LOAD_TEST: load only");
     if (rows.empty() || rows.size() > opt.step_rows) throw std::invalid_argument("step: target row capacity");
     if (opt.layers != kLayers && !smoke_head) throw std::logic_error("step needs all 45 layers (G3 uses gate_residual)");
     const auto R = static_cast<unsigned>(rows.size());
+    pair::check_tp_step(stage, resident, R, kHc * kHidden, seam.size());
+    if (stage) {
+        if (units.paused || layer_dump || null_layer >= 0)
+            throw std::invalid_argument("grouped step needs reference TP, plain decode and an idle engine");
+        if (stage->layer_begin != 0U)
+            hip_ok(hipMemcpyAsync(X, seam.data(), seam.size_bytes(), hipMemcpyHostToDevice, stream), "grouped residual in");
+    }
     if (opt.spec)  // mode change spec -> plain: apply the slots' pending KDA rows first (design notes section 1)
         for (const Row& r : rows)
             if (pending.at(r.slot) > 0) flush(r.slot);
     xfer::XferExchange* ahead_xch = nullptr;
-    if (R <= decode_rows && run_ahead_requested && decode_xch && native_step_paths && moe_fast && attn->publishes() && defer_layer_flag &&
+    if (!stage && R <= decode_rows && run_ahead_requested && decode_xch && native_step_paths && moe_fast && attn->publishes() && defer_layer_flag &&
         !profiling && !kv_shard && !layer_dump && null_layer < 0 && !strix::moe_core::route_tap_active() &&
         strix::envcfg::lookup_unrecorded("STRIX_GLM_KVSHARD_DUMP") == nullptr) {
         select_exchange(ForwardKind::Plain, R);  // hand off the preceding transport at the boundary
@@ -515,8 +525,13 @@ std::vector<std::uint32_t> Engine::Impl::step(std::span<const Row> rows) {
     }
     bool paired_graph = false;
     auto enqueue_layers = [&] {
-        paired_graph = layers_forward(rows, opt.layers, ForwardKind::Plain, nullptr, 0U, ~0U,
-                                      ahead_xch ? run_ahead_inputs->get() : nullptr, ahead_xch == nullptr);
+        if (stage) {
+            layers_forward(rows, opt.layers, ForwardKind::Plain, nullptr, stage->layer_begin, stage->layer_end,
+                           nullptr, false, nullptr, true);
+        } else {
+            paired_graph = layers_forward(rows, opt.layers, ForwardKind::Plain, nullptr, 0U, ~0U,
+                                          ahead_xch ? run_ahead_inputs->get() : nullptr, ahead_xch == nullptr);
+        }
     };
     auto enqueue_local_head = [&] {
         enqueue_head(R, flag, 0U);
@@ -534,6 +549,14 @@ std::vector<std::uint32_t> Engine::Impl::step(std::span<const Row> rows) {
         if (first) std::fprintf(stderr, "glm hip run-ahead active rank=%u\n", opt.rank);
     } else {
         enqueue_layers();
+        if (stage && !stage->head) {
+            check_flag("grouped layers");
+            hip_ok(hipMemcpyAsync(seam.data(), X, seam.size_bytes(), hipMemcpyDeviceToHost, stream), "grouped residual out");
+            hip_ok(hipStreamSynchronize(stream), "grouped residual sync");
+            collect();
+            ++prof.calls;
+            return {};
+        }
         if (!paired_graph) enqueue_local_head();
         if (decode_overlap) decode_overlap->prepare_next();
         if (paired_graph) static_cast<xfer::XferExchange&>(*xch).retire_forward();
@@ -562,7 +585,12 @@ std::vector<std::uint32_t> Engine::Impl::step(std::span<const Row> rows) {
     return out;
 }
 
+std::vector<std::uint32_t> Engine::step_group(std::span<const Row> rows, const pair::TpBinding& stage, std::span<float> seam) {
+    return impl_->step(rows, &stage, seam);
+}
+
 std::vector<float> Engine::Impl::gate_residual_layers(std::span<const std::uint32_t> tokens, unsigned n_layers) {
+    if (resident.grouped) throw std::logic_error("GLM grouped weights require grouped decode");
     if (n_layers > opt.layers) throw std::invalid_argument("gate: more layers than loaded");
     const std::size_t per = static_cast<std::size_t>(n_layers) * kHc * kHidden;
     std::vector<float> out(tokens.size() * per), one(per);
@@ -592,11 +620,12 @@ std::vector<float> Engine::Impl::gate_residual(std::span<const std::uint32_t> to
 }
 
 void Engine::Impl::reset(std::uint32_t slot) {
-    for (const LayerW& w : layers)
+    const auto resident_layers = std::span(layers).subspan(resident.layer_begin);
+    for (const LayerW& w : resident_layers)
         if (!w.kda && w.dst.dump_epoch == std::numeric_limits<std::uint64_t>::max())
             throw std::overflow_error("kvshard: dump epoch exhausted");
     if (kv_shard) kv_shard->reset();
-    for (LayerW& w : layers) {
+    for (LayerW& w : resident_layers) {
         if (w.kda) {
             const std::size_t s = static_cast<std::size_t>(kda_heads) * kKdaDim * kKdaDim, c = 3ULL * kda_heads * kKdaDim * 3;
             hip_ok(hipMemsetAsync(w.kst.S + slot * s, 0, s * 4, stream), "reset S");

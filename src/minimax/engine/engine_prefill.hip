@@ -157,6 +157,7 @@ void Engine::Impl::capture_tap(unsigned L, std::size_t n) {
 }
 
 void Engine::Impl::embed_rows(const std::uint32_t* toks, std::size_t n, bool staging_retired) {
+    if (resident.layer_begin != 0U) throw std::logic_error("MiniMax tail expects an activation seam");
     mark();
     // Pinned staging + async copy, in order on the null stream: the host goes on to enqueue the layers instead of
     // waiting for the copy (and for the step tables queued before it). The previous copy from tok_h has retired
@@ -189,6 +190,7 @@ void Engine::Impl::no_task(const char* what) {
 }
 
 void Engine::Impl::prefill_begin(std::uint32_t slot, std::span<const std::uint32_t> toks, std::uint64_t pos0) {
+    if (resident.grouped) throw std::logic_error("MiniMax grouped weights require grouped decode");
     if (task.open) throw std::logic_error("prefill: active task");
     if (slot >= opt.slots || toks.empty() || pos0 + toks.size() > opt.capacity) throw std::invalid_argument("prefill: bad slot / range");
     jit_settle(false);
@@ -487,6 +489,7 @@ unsigned Engine::Impl::prefill_slots_width() const {
 }
 
 std::vector<std::uint32_t> Engine::Impl::prefill_slots(std::span<const Engine::PrefillMember> members) {
+    if (resident.grouped) throw std::logic_error("MiniMax grouped weights require grouped decode");
     no_task("prefill_slots");
     const std::size_t count = members.size();
     const std::size_t width = prefill_slots_width();

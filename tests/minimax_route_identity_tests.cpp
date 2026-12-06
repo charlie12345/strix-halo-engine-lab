@@ -136,6 +136,7 @@ constexpr const char* exact_scope_files[] = {
     "src/weight/posix_read.hpp", "src/weight/readers/pack_integrity.hpp",
     "src/weight/readers/pack_safetensors.hpp", "src/weight/readers/posix_safetensors.hpp",
     "include/strix/model_data/minimax_m3_1_flash.hpp", "models/minimax-m3.1-flash.toml",
+    "include/strix/pair/tp_binding.hpp",
     "include/strix/spec/lane/lane_speculation.hpp", "src/spec/lane/lane_speculation.cpp",
     "include/strix/spec/selector/arm_selector.hpp", "include/strix/spec/block/block_drafter.hpp",
     "include/strix/spec/selector/block_setup.hpp", "include/strix/spec/verify/greedy_prefix.hpp",

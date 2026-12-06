@@ -2271,7 +2271,7 @@ int main(int argc, char** argv) {
         strix::dist::Group group;
         group.transport_capabilities = capabilities;
         group.rank = opt.rank;
-        group.world = 2;
+        group.world = opt.world;
         group.plan = 0x4d4d4531ULL;  // "MME1"
         const std::size_t max_bytes = std::max<std::size_t>(std::size_t{opt.max_rows} * kHidden, 256 * 782 * 128) * sizeof(float);
         // STRIX_MM_XFER=load|on: exchange module for decode steps (shares the host transport)

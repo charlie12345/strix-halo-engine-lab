@@ -1,6 +1,7 @@
 #include "strix/ds41_exact_flags.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "ops/a8/a8_group_device.hpp"  // a8g32-v1 group scale / code (shared device steps)
+#include "ops/norm/row_reduction.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/hip_check.hpp"
@@ -89,12 +90,7 @@ __device__ __forceinline__ float wave_max(float v, int from = 16) {
 }
 // RMS norm of the wave's 512 vector (lane: 16 dims), in place: (x * r) * w.
 __device__ __forceinline__ void norm512(float (&x)[16], const float* w, unsigned lane) {
-    float acc = 0.0F;
-#pragma unroll
-    for (unsigned i = 0; i < 16; ++i) acc = fmaf(x[i], x[i], acc);
-    const float r = 1.0F / sqrtf(wave_sum(acc) / 512.0F + kNormEps);
-#pragma unroll
-    for (unsigned i = 0; i < 16; ++i) x[i] = (x[i] * r) * w[16 * lane + i];
+    ops::norm::rmsnorm_contiguous_lane<512>(x, w, lane, kNormEps, [](float sum) { return wave_sum(sum); });
 }
 // lanes 28..31 own dims 448..511 = rope pairs 8(lane-28)..+7
 __device__ __forceinline__ void rope512(float (&x)[16], const RopeRow& rope, unsigned lane, bool inverse) {

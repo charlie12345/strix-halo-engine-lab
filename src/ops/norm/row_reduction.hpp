@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cmath>
+
 // Device-only row reductions shared by the portable HIP/CUDA operators.
 namespace strix::ops::norm {
 
@@ -22,7 +24,8 @@ struct LdsBarrier {
 
 // The LDS halving tree of ReductionOrder::lane_strided_fma_lds_halving over one block of L lanes: s[l] = part, then
 // s[l] = s[l] + s[l + h] for h = L/2 .. 1 (a barrier after each level); every lane returns s[0].
-template <unsigned L, class Barrier = BlockBarrier>
+// ReuseScratch may be disabled when the scratch is never written again.
+template <unsigned L, class Barrier = BlockBarrier, bool ReuseScratch = true>
 __device__ __forceinline__ float lds_halving_sum(float* s, float part) {
     const unsigned l = threadIdx.x;
     s[l] = part;
@@ -32,8 +35,21 @@ __device__ __forceinline__ float lds_halving_sum(float* s, float part) {
         Barrier::sync();
     }
     const float r = s[0];
-    Barrier::sync();
+    if constexpr (ReuseScratch) Barrier::sync();
     return r;
+}
+
+// A lane holds consecutive values. The backend supplies its butterfly so its
+// exchange instructions and operand order are preserved.
+template <unsigned Width, unsigned Values, class Reduce>
+__device__ __forceinline__ void rmsnorm_contiguous_lane(float (&x)[Values], const float* w, unsigned lane,
+                                                       float epsilon, Reduce reduce) {
+    float sum = 0.0F;
+#pragma unroll
+    for (unsigned i = 0; i < Values; ++i) sum = fmaf(x[i], x[i], sum);
+    const float r = 1.0F / sqrtf(reduce(sum) / static_cast<float>(Width) + epsilon);
+#pragma unroll
+    for (unsigned i = 0; i < Values; ++i) x[i] = (x[i] * r) * w[Values * lane + i];
 }
 
 // The same tree at an explicit virtual lane l, for a fused body whose block is not L lanes along x. Lanes l >= L only

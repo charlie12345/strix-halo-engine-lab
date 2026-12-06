@@ -136,7 +136,8 @@ reason why the specification and shared components cannot express the model's re
   - top-1: with `L = max(0.07, 1.5 x the null's disagreement)`, the window passes at a disagreement
     `<= L`, fails above `L + 2 x sqrt(L (1 - L) / n)` and is unresolved in between.
   - dNLL: the window passes at `<= 0.01`, fails above `0.01 + 2 x se` and is unresolved in between,
-    where `se` is the standard error of the per-row difference (the rows' own se, never the null's).
+    where `se` is the standard error of the per-row difference (TURBO: at most 1.5 x the null's; FAST:
+    the rows' own se).
 - An unresolved window is not a pass. The gate set declares a content class for every window before
   it is scored (prose, code, structured output, each prompt-length band). The rows of a class are
   pooled and judged by the same rule; a class verdict is final on at least 800 scored rows. A

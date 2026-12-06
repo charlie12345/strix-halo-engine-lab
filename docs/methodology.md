@@ -144,7 +144,7 @@ Each window also has a local bound. KL can reach the larger of the tier bar and 
 its null KL. For top-1, let `L` be the larger of the tier disagreement bar and 1.5 times
 null disagreement. A window of `n` rows passes at disagreement up to `L` and fails above
 `L + 2 sqrt(L (1 - L) / n)`. NLL passes at the tier bar and fails above the bar plus
-two standard errors of its own rows. Between these
+two standard errors of its own rows (in TURBO capped at 1.5 times the null's). Between these
 limits the result is UNRESOLVED. A final passing class or band can clear an unresolved window
 under the same rule. At least 800 scored rows are needed for a final class or band verdict.
 Unresolved or undersized classes remain provisional and opt-in. In TURBO, any window

@@ -404,8 +404,10 @@ measured on.
 >= 800 scored rows; 13 windows of 63 rows = 819) and by the total over all windows, in the replay and the free-running
 run alike. Each bar is max(absolute, mean + 2 sd of the K >= 3 null arms) on the same rows (KL; top-1 disagreement;
 dNLL, capped at 0.03), the per-arm null values pooled row-weighted over the class or the total. With fewer than three
-null arms the bars stay as before this rule: a class at max(absolute, 1.5 x its null), the total at the absolute limits
-(so an older one-null receipt keeps its verdict). A window only fails
+null arms the bars stay as before this rule: a class at max(absolute, 1.5 x its null), the total at the absolute limits.
+A receipt that passed under the per-window rule still passes, unless one of its windows has top-1 below 0.85 (the old
+window bar allowed that only when its null disagreed on more than 10 % of rows). With three or more null KL arms but no
+per-arm null top-1 / NLL, the top-1 and dNLL bars are the absolute ones. A window only fails
 the catastrophe guard: KL > max(0.06, 3 x its mean null KL) or top-1 < 0.85. The per-window bars of the table below are
 still printed as `[advisory ...]`, but they do not decide. The pooled free-running KL and the free route-flip ratio
 <= 1.5 still apply. Why: with 63 autocorrelated rows per window, a one-seed null with a 30-50 % coefficient of
@@ -414,8 +416,9 @@ probability, while a regression confined to one domain still fails its class. Th
 `gate_v2.window_stats` / `verdict` run with the FAST tier (`qual`, `fast_logit_gate.py --rule v2`). TURBO keeps the
 per-window rule of the table, with its catastrophic window limits (KL 0.5, top-1 0.70).
 
-The dNLL standard error is the se of the scored rows (window, class or total). It is no longer capped at 1.5 x the
-null's se: an exact replay null has se ~1e-4, which made the dNLL test two-state at the window's own noise.
+Under the class rule the dNLL standard error is the se of the scored rows (window, class or total), no longer capped at
+1.5 x the null's se: an exact replay null has se ~1e-4, which made the dNLL test two-state at the window's own noise.
+TURBO keeps the cap.
 
 | rule | what is measured |
 |---|---|
@@ -423,7 +426,7 @@ null's se: an exact replay null has se ~1e-4, which made the dNLL test two-state
 | R2 null-relative window KL | For each window, the KL limit is max(0.02, 1.5 x the null arm's KL on that same window). The null is a one-ulp perturbation, measured under the same replay as the lever. The pooled limits follow the null floor below. Top-1 and dNLL limits stay absolute per window. |
 | R3 held-out dNLL | dNLL is scored on token ids that neither arm generated: the recorded continuation of the text. The gate refuses a window of at least 32 rows, or a pooled set of at least 32 scored rows, if all of its labels equal an arm's own top-1. At least 800 scored rows are needed pooled, and the standard error is printed. |
 
-| R2b three states per window | Top-1 and dNLL pass at the limit (disagreement <= L = max(0.07, 1.5 x the null's disagreement); dNLL <= 0.01), fail above the limit plus 2 standard errors of the window's rows and are UNRESOLVED in between. An unresolved window is cleared only by its content class (`--classes C.json`, declared before scoring; default the prompt-length band with a manifest, else one class): the class rows are pooled and judged by the same rule, final on >= 800 rows. |
+| R2b three states per window | Top-1 and dNLL pass at the limit (disagreement <= L = max(0.07, 1.5 x the null's disagreement); dNLL <= 0.01), fail above the limit plus 2 standard errors of the window's rows (TURBO: dNLL se at most 1.5 x the null's se on that window) and are UNRESOLVED in between. An unresolved window is cleared only by its content class (`--classes C.json`, declared before scoring; default the prompt-length band with a manifest, else one class): the class rows are pooled and judged by the same rule, final on >= 800 rows. |
 | R4 reference check | A window is "reference suspect" when the lever beats the exact reference by more than 3 se and the paired lever-minus-null difference is also below -3 se. A window is "off-distribution" when its reference NLL exceeds max(3 x median, median + 2 nats). Either condition holds the verdict. The ordinary gate uses the median of the judged set when it has at least three windows. [Frozen R4 qualification](#frozen-r4-qualification) uses the original windows of each preregistered content class and judges replacements against the same fixed bar. A sparse class is provisional and the pooled bar is diagnostic. |
 
 ### Frozen R4 qualification

@@ -72,7 +72,7 @@ import numpy as np
 # (KL > max(catastrophic_window_kl, catastrophic_window_null_factor x its mean null KL) or top-1 < catastrophic_window_top1).
 # TURBO keeps the "window" rule (every window judged against 1.5 x its null).
 LIMITS = {"max_kl": 0.02, "min_top1": 0.93, "max_dnll": 0.01, "null_factor": 1.5, "max_flip_ratio": 1.5, "min_rows": 800,
-          "window_z": 2.0, "suspect_z": 3.0, "ref_nll_factor": 3.0, "ref_nll_margin": 2.0,
+          "window_z": 2.0, "suspect_z": 3.0, "se_null_cap": 1.5, "ref_nll_factor": 3.0, "ref_nll_margin": 2.0,
           "floor_z": 2.0, "floor_kl_margin": 0.02, "floor_top1_margin": 0.01, "floor_dnll_margin": 0.01,
           "rule": "class", "null_z": 2.0, "min_nulls": 3, "max_dnll_cap": 0.03,
           "catastrophic_window_kl": 0.06, "catastrophic_window_null_factor": 3.0, "catastrophic_window_top1": 0.85}
@@ -119,7 +119,8 @@ def _judge(kl, agree, d, null_kl, null_dis, null_d, limits, arms=None, short="re
     arms: per-null-arm means {"kl", "dis", "dnll"} of these rows (class and total under the class rule): every bar
     becomes max(absolute, mean + null_z sd of the arms). With fewer than min_nulls arms the bars stay as before the
     class rule: short="relative" (a class: KL and top-1 at null_factor x the null) or "absolute" (the total).
-    The dNLL standard error is always the se of these rows (the null's se is not a bound on the candidate's noise)."""
+    The dNLL standard error is the se of these rows; only the window rule (TURBO) still caps it at se_null_cap x the
+    null's se (under the class rule an exact replay null, se ~1e-4, made the dNLL test two-state)."""
     z = limits.get("window_z", LIMITS["window_z"])
     dnll, se = mean_se(d)
     dis = 1.0 - float(agree.mean())
@@ -129,7 +130,7 @@ def _judge(kl, agree, d, null_kl, null_dis, null_d, limits, arms=None, short="re
     spread = None
     if arms is not None:
         nz, k = limits.get("null_z", 2.0), len(arms["kl"])
-        spread = {"k": k, "enough": k >= limits.get("min_nulls", 3)}
+        spread = {"k": k, "enough": k >= max(2, limits.get("min_nulls", 3))}
         if spread["enough"] or short == "absolute":
             kl_limit, dis_pass = limits["max_kl"], 1.0 - limits["min_top1"]
         if spread["enough"]:
@@ -145,11 +146,15 @@ def _judge(kl, agree, d, null_kl, null_dis, null_d, limits, arms=None, short="re
     dis_fail = min(1.0, dis_pass + z * math.sqrt(dis_pass * (1.0 - dis_pass) / max(int(agree.size), 1)))
     j = {"kl": float(kl.mean()), "top1": 1.0 - dis, "dnll": dnll, "null_kl": null_kl, "kl_limit": kl_limit,
          "top1_pass": 1.0 - dis_pass, "top1_limit": 1.0 - dis_fail}
+    se_used = se
     if null_d is not None and null_d.size > 1:
         j["null_dnll"], j["null_dnll_se"] = mean_se(null_d)
-    j["dnll_se"] = se
+        cap = limits.get("se_null_cap", LIMITS["se_null_cap"]) * j["null_dnll_se"]
+        if limits.get("rule") != "class" and math.isfinite(cap) and cap < se:
+            se_used, j["dnll_se_rows"] = cap, se
+    j["dnll_se"] = se_used
     j["dnll_pass"] = dnll_pass
-    j["dnll_limit"] = dnll_pass + (z * se if math.isfinite(se) else 0.0)
+    j["dnll_limit"] = dnll_pass + (z * se_used if math.isfinite(se_used) else 0.0)
     j["states"] = {"kl": "pass" if j["kl"] <= kl_limit else "fail",
                    "top1": "pass" if dis <= dis_pass else ("fail" if dis > dis_fail else "unresolved"),
                    "dnll": "pass" if dnll <= dnll_pass else ("fail" if dnll > j["dnll_limit"] else "unresolved")}
@@ -478,8 +483,10 @@ def verdict(windows, flips=None, limits=LIMITS, allow_null_floor=False, frozen_b
         total = _judge(kl, agree, d, float(np.dot(rows_w, [w["null_kl"] for w in windows]) / rows_w.sum()), null_dis,
                        null_d_all, limits, arms=pool_arms(windows), short="absolute")
         pooled["total"] = {k: v for k, v in total.items() if k not in ("kl", "top1", "dnll")}
+        floored = {b for b in FLOOR_BARS if allow_null_floor and floor[b]["pass"]}
         for b in FLOOR_BARS:
-            checks[b] = total["states"][b] != "fail" or (allow_null_floor and floor[b]["pass"])
+            checks[b] = total["states"][b] != "fail" or b in floored
+        total_unresolved = any(total["states"][b] == "unresolved" and b not in floored for b in FLOOR_BARS)
     checks["windows"] = all(w["state"] != "fail" for w in windows)
     pooled["classes"] = class_verdicts(windows, limits)
     final_pass = {c["name"] for c in pooled["classes"] if c["final"] and c["state"] == "pass"}
@@ -507,7 +514,7 @@ def verdict(windows, flips=None, limits=LIMITS, allow_null_floor=False, frozen_b
                                   {c["name"] for c in pooled["classes"] if c["state"] == "unresolved" or not c["final"]} |
                                   {f"{secondary_partition} {c['name']}" for c in secondary
                                    if c["state"] == "unresolved" or not c["final"]} |
-                                  ({"total"} if class_rule and pooled["total"]["state"] == "unresolved" else set()))
+                                  ({"total"} if class_rule and total_unresolved else set()))
     if r4_frozen is not None:
         pooled["r4_frozen"] = _r4_receipt(windows, rec)
         sparse = [c["name"] for c in pooled["r4_frozen"]["classes"] if c["bar"] is None]
@@ -1390,6 +1397,7 @@ def window_line(w, flips=None, limits=LIMITS):
                    f"null {flips['null']['rms_weight_delta']:.3e}")
     nt = f", null {w['null_top1']:.4f}" if "null_top1" in w else ""
     nd = (f"; null dNLL {w['null_dnll']:+.5f} se {w['null_dnll_se']:.5f}" if "null_dnll" in w else "; null dNLL n/a")
+    cap = f" (rows se {w['dnll_se_rows']:.5f}, capped 1.5 x null)" if "dnll_se_rows" in w else ""
     flags = "".join(f" [{f}]" for f in ("reference_suspect", "off_distribution") if w.get(f))
     if w.get("catastrophic"):
         flags += f" [catastrophic window: {','.join(w['catastrophic'])}]"
@@ -1398,7 +1406,7 @@ def window_line(w, flips=None, limits=LIMITS):
     return (f"window {w['name']} [{w['class']}]: rows {w['rows']} ref NLL {w['ref_nll']:.3f} KL {w['kl']:.5f} (limit "
             f"{w['kl_limit']:.5f} = max({limits['max_kl']:g}, 1.5 x null {w['null_kl']:.5f})) top-1 {w['top1']:.4f} "
             f"(limit "
-            f"{w['top1_limit']:.4f}{nt}; pass >= {w['top1_pass']:.4f}) dNLL {w['dnll']:+.5f} se {w['dnll_se']:.5f} "
+            f"{w['top1_limit']:.4f}{nt}; pass >= {w['top1_pass']:.4f}) dNLL {w['dnll']:+.5f} se {w['dnll_se']:.5f}{cap} "
             f"(pass <= {limits['max_dnll']:+g}, fail > {w['dnll_limit']:+.5f}){nd}{fl}"
             + (f" [advisory {_state_text(w['advisory'])}] guard KL <= {w['guard_kl']:.5f}, top-1 >= "
                f"{limits['catastrophic_window_top1']:.2f}" if "advisory" in w else "")
@@ -1450,6 +1458,8 @@ def pooled_line(p, limits=LIMITS):
     if "total" in p:
         t = p["total"]
         lim = {"kl": t["kl_limit"], "top1": t["top1_pass"], "dnll": t["dnll_pass"]}
+        if p["null_floor"]["enabled"]:
+            lim = {b: (p["null_floor"][b]["limit"] if p["null_floor"][b]["relaxed"] else lim[b]) for b in FLOOR_BARS}
         lines.append(f"TOTAL (class rule): KL <= {t['kl_limit']:.5f}, top-1 pass >= {t['top1_pass']:.4f} fail < "
                      f"{t['top1_limit']:.4f}, dNLL pass <= {t['dnll_pass']:+.5f} fail > {t['dnll_limit']:+.5f}"
                      f"{spread_text(t)} -> {_state_text(t)}")

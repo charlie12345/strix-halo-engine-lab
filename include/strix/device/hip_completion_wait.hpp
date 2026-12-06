@@ -44,6 +44,11 @@ template<class Query, class Block>
     return completion_visibility((flags & hipEventReleaseToSystem) != 0U,
                                  (flags & (hipEventReleaseToDevice | hipEventDisableSystemFence)) != 0U);
 }
+static_assert(hip_event_visibility(hipEventDisableTiming | hipEventReleaseToSystem) == CompletionVisibility::query);
+static_assert(hip_event_visibility(0U) == CompletionVisibility::native);
+static_assert(hip_event_visibility(hipEventDisableTiming) == CompletionVisibility::native);
+static_assert(hip_event_visibility(hipEventReleaseToSystem | hipEventDisableSystemFence) == CompletionVisibility::native);
+static_assert(hip_event_visibility(hipEventReleaseToDevice) == CompletionVisibility::native);
 
 // For host consumption after submission. Keep setup, capture and teardown
 // fences on their original path. Poll the existing fence without adding work.

@@ -95,7 +95,7 @@ void view_identity() {
             tail.generation == prefill_csr_generation(routed, rows, full_rows), "tail view aliases the full identity");
         for (std::uint32_t j = 0; j < i; ++j) expect(tails[j] != tail.generation, "two tail shapes share one identity");
         tails[i] = tail.generation;
-        // Reuse, and tail -> full -> tail after a reset of the slab contents: identities are stable.
+        // Reuse, and tail -> full -> tail: identities depend only on shape and routed generation.
         const auto again = arena.view(routed, rows, full_rows, bytes);
         const auto back = arena.view(routed, full_rows, full_rows, 4096U);
         expect(again.generation == tail.generation && again.base == tail.base && back.generation == full.generation,

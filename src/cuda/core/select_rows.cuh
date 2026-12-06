@@ -36,7 +36,7 @@ template <ScoreForm Form, detail::IndexedRows Rows>
     requires (Form == ScoreForm::relu_tree)
 cudaError_t enqueue_scores(Rows rows, unsigned row_count, unsigned max_groups, ScoreSpec spec, cudaStream_t stream) {
     if (row_count == 0 || max_groups <= spec.top_k) return cudaSuccess;
-    if (row_count > 65535U || spec.dim != 128 || spec.heads == 0 || spec.block_width == 0)
+    if (row_count > 65535U || spec.dim != detail::score_dim || spec.heads == 0 || spec.block_width == 0)
         return cudaErrorInvalidValue;
     if constexpr (std::same_as<Rows, AffineRows>) {
         if (!rows.base.query || !rows.base.keys || !rows.base.scores) return cudaErrorInvalidValue;

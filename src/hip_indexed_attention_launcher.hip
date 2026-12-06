@@ -4,17 +4,20 @@
 #include "core/gemv_tree.hpp"
 #include "strix/hip_mtp_prime_rows.hpp"
 #include "strix/attn/kv_int8_token.hpp"
+#include "strix/attn/norm_rope_append.hpp"
 #include "strix/attn/staged_value_chain.hpp"
 #include <type_traits>
 #include "strix/env_flags.hpp"
 #include "attn_core/index_score_wmma.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include <iostream>
+#include "attn_core/kv_head_group.hpp"
 #include "attn_core/index_score_band.hpp"
 #include "attn_core/index_score_decode_hip.hpp"
 #include "attn_core/indexed_key_walk.hpp"
 #include "core/hip_tile_resources.hpp"
 #include "attn_core/eager_selected.hpp"
+#include "attn_core/qsa_rows_input_hip.hpp"
 #include "attn_core/eager_softmax.hpp"
 #include "strix/hip_qwen_dpp_reduce.hpp"
 #include "strix/hip_check.hpp"
@@ -60,6 +63,7 @@
 #include "strix/hip_qsa_selection_diagnostic.hpp"
 #include "strix/deferred_moe_status.hpp"
 #include "strix/hip_qsa_gqa_reuse_diagnostic.hpp"
+#include "strix/qsa_shape.hpp"
 #include "strix/execution_plan.hpp"
 
 #include "strix/hip_qwen_rotary_diagnostic.hpp"
@@ -208,6 +212,8 @@ void check_qwen_rotary_position(const ModelContract& model, std::uint64_t positi
 }
 
 constexpr std::uint32_t kThreads = 256;
+// The v1 bodies pin one thread per head feature (head_dim == kThreads is admitted below).
+static_assert(kThreads == qsa_shape::kHeadDim, "QSA v1 block width must equal the compiled head width");
 constexpr std::uint64_t kLauncherTag =
     0x5141534154544e32ULL;
 constexpr std::uint64_t fnv_offset =
@@ -344,6 +350,7 @@ struct WorkspacePointers {
     std::uint32_t* selection_status = nullptr;
     std::uint64_t* attention_position = nullptr;
     bool compact_attention_output = false;
+    bool compact_qsa_inputs = false;
 };
 
 void hash_u64(
@@ -404,15 +411,17 @@ void validate_config(
     }
     qsa_input_prefetch::validate_layers(config.model,config.prefetch_q8_input,config.prefetch_eligible_layers);
     (void)qsa_gqa_organization_marker(config.qsa_gqa_heads_per_block);
-    if (config.qsa_gqa_heads_per_block != 1 && (config.enable_device_graph_inputs || config.model.head_dim != 256 ||
-        config.model.attention_heads > 64 || config.model.hidden_layers > 48 ||
-        config.model.indexer_budget != 2048 || config.model.indexer_compress_ratio != 4))
+    // Grouped / hierarchical forms: head width, budget and ratio of the compiled bodies (strix/qsa_shape.hpp), heads
+    // within the grouped backend's bound, layers within the per-layer statistics slots.
+    if (config.qsa_gqa_heads_per_block != 1 && (config.enable_device_graph_inputs || config.model.head_dim != qsa_shape::kHeadDim ||
+        config.model.attention_heads > qsa_gqa_reuse_diagnostic::max_query_heads || config.model.hidden_layers > qsa_shape::kMaxLayers ||
+        !qsa_shape::selection_compiled(config.model.indexer_budget, config.model.indexer_compress_ratio)))
         throw std::invalid_argument("QSA GQA organization requires eager head256/budget2048/compression4");
     if (config.qsa_gqa_heads_per_block != 1 && config.model.attention_kv_storage != AttentionKvStorage::bf16)
         throw std::invalid_argument("QSA GQA organization reads the BF16 KV cache only");
     if (config.qsa_hierarchical_selection && (config.enable_device_graph_inputs ||
-        config.model.indexer_budget != 2048 || config.model.indexer_compress_ratio != 4 ||
-        config.model.hidden_layers > 48))
+        !qsa_shape::selection_compiled(config.model.indexer_budget, config.model.indexer_compress_ratio) ||
+        config.model.hidden_layers > qsa_shape::kMaxLayers))
         throw std::invalid_argument("hierarchical QSA requires eager budget2048/compression4 and at most48 layers");
     if (config.activation !=
         HipActivationStorage::bf16) {
@@ -496,7 +505,7 @@ __device__ __forceinline__ float kv_int8_load(const void* state, std::uint64_t t
 // is order-independent, so every writer (decode, rows, prefill) stores the same bytes.
 // Steps and domain: strix/attn/kv_int8_token.hpp (bytes == encode_row_ref; a row holding a NaN
 // or an infinity stores scale NaN and codes 0, and raises bit 8 of `status` when one is given).
-__device__ __forceinline__ void kv_int8_store_head(const float* source, void* state, std::uint64_t token,
+__device__ __forceinline__ void kv_int8_store_head(ConstRoundedStageImage source, void* state, std::uint64_t token,
     std::uint32_t kv_width, std::uint32_t kv_heads, std::uint32_t half, std::uint32_t kv_head, std::uint32_t head_dim,
     std::uint32_t* status = nullptr) {
     namespace k8 = strix::attn::kv_int8_token;
@@ -879,7 +888,7 @@ void linear_prefetch8_wave8_q8_float_to_bf16_kernel(
 template <SmallWeightKind Kind, class... Source>
 __device__ __forceinline__ void norm_rope_head_body(
     std::uint32_t head,
-    float* values,
+    RoundedStageImage values,
     std::uint32_t head_count,
     std::uint32_t head_dim,
     std::uint32_t head_stride,
@@ -1039,7 +1048,7 @@ __device__ __forceinline__ void norm_rope_head_body(
 
 // One head per block (grid.x): the C1 kernel and its known-window rows wrapper.
 template <SmallWeightKind Kind, class... Source>
-__device__ __forceinline__ void norm_rope_body(float* values, std::uint32_t head_count, std::uint32_t head_dim,
+__device__ __forceinline__ void norm_rope_body(RoundedStageImage values, std::uint32_t head_count, std::uint32_t head_dim,
     std::uint32_t head_stride, const void* norm_weights, float epsilon, std::uint32_t rotary_dim, float theta,
     std::uint64_t position, GraphPositionKernelArguments dynamic, Source... rotary_source) {
     norm_rope_head_body<Kind, Source...>(static_cast<std::uint32_t>(blockIdx.x), values, head_count, head_dim, head_stride,
@@ -1806,7 +1815,7 @@ struct QsaTokenValue {
 
 template <bool Int8>
 struct QsaEagerOperands {
-    const float* q_gate;
+    ConstRoundedStageImage q_gate;
     const std::uint16_t* kv_state;
     __device__ __forceinline__ float query(const EagerGeometry& g, std::uint32_t head, std::uint32_t feature) const {
         return q_gate[static_cast<std::uint64_t>(head) * g.head_dim * 2ULL + feature];
@@ -1840,7 +1849,7 @@ struct QsaEagerOperands {
 };
 
 template <bool Int8 = false>
-__device__ __forceinline__ void attention_score_body(const float* q_gate, const std::uint16_t* kv_state,
+__device__ __forceinline__ void attention_score_body(ConstRoundedStageImage q_gate, const std::uint16_t* kv_state,
     const std::uint32_t* selected, std::uint32_t selected_count, std::uint32_t maximum_selected,
     std::uint32_t attention_heads, std::uint32_t kv_heads, std::uint32_t head_dim, float* scores,
     GraphSelectionArguments dynamic) {
@@ -1884,7 +1893,7 @@ __global__ void attention_softmax_kernel(float* scores, std::uint32_t selected_c
 }
 
 template <bool Int8 = false, bool PrefetchRaw = false>
-__device__ __forceinline__ void attention_output_body(const float* q_gate, const std::uint16_t* kv_state,
+__device__ __forceinline__ void attention_output_body(ConstRoundedStageImage q_gate, const std::uint16_t* kv_state,
     const std::uint32_t* selected, const float* scores, std::uint32_t selected_count, std::uint32_t maximum_selected,
     std::uint32_t attention_heads, std::uint32_t kv_heads, std::uint32_t head_dim, RoundedStageImage output,
     GraphSelectionArguments dynamic) {
@@ -1908,7 +1917,7 @@ __global__ void attention_output_kernel(const float* q_gate, const std::uint16_t
 // The barrier replaces the launch boundary; both incumbent arithmetic bodies,
 // the BF16 probability stores and the slot order remain unchanged.
 template <bool Int8 = false, bool Dense = false>
-__device__ __forceinline__ void attention_tail_body(const float* q_gate, const std::uint16_t* kv_state,
+__device__ __forceinline__ void attention_tail_body(ConstRoundedStageImage q_gate, const std::uint16_t* kv_state,
     const std::uint32_t* selected, float* scores, std::uint32_t selected_count,
     std::uint32_t maximum_selected, std::uint32_t attention_heads, std::uint32_t kv_heads,
     std::uint32_t head_dim, RoundedStageImage output, GraphSelectionArguments dynamic,
@@ -2674,6 +2683,7 @@ WorkspacePointers workspace_pointers(
         layout.selection_status_bytes ? reinterpret_cast<std::uint32_t*>(base + layout.selection_status_offset) : nullptr,
         layout.attention_position_bytes ? reinterpret_cast<std::uint64_t*>(base + layout.attention_position_offset) : nullptr,
         layout.compact_attention_output,
+        layout.compact_qsa_inputs,
     };
 }
 
@@ -2762,7 +2772,7 @@ bool qsa_decode_pool_select(const PreparedIndexedLaunch& a, const HipIndexedAtte
     const PreparedIndexedSelection& selection, const float* fused_maxima = nullptr);
 
 PreparedIndexedLaunch prepare_indexed_attention_launch(
-    const ExecutionDispatchContext& context, const HipIndexedAttentionLauncherConfig* config_ptr) {
+    const ExecutionDispatchContext& context, const HipIndexedAttentionLauncherConfig* config_ptr, bool prefill_rows = false) {
     if (context.op !=
         SerialOp::indexed_attention) {
         throw std::invalid_argument(
@@ -2832,6 +2842,12 @@ PreparedIndexedLaunch prepare_indexed_attention_launch(
         if(temporary.bytes==compact.total_bytes) workspace_layout=compact;
         const auto images=build_indexed_attention_workspace_layout(model,256,false,1,true,true);
         if(images.total_bytes<compact.total_bytes && temporary.bytes==images.total_bytes) workspace_layout=images;
+        if (prefill_rows && temporary.bytes < workspace_layout.total_bytes &&
+            model.bytes_fp32 == sizeof(float) && compact_qsa_inputs_enabled()) {
+            const auto inputs = build_indexed_attention_workspace_layout(model, 256, false, 1, true,
+                compact_stage_images_enabled(), true);
+            if (temporary.bytes == inputs.total_bytes) workspace_layout = inputs;
+        }
     }
     if (temporary.bytes <
         workspace_layout.total_bytes) {
@@ -3035,7 +3051,7 @@ PreparedIndexedLaunch prepare_indexed_attention_launch(
     if (config.qsa_hierarchical_selection || config.qsa_gqa_heads_per_block != 1) {
         if ((config.qsa_hierarchical_selection && session_layout.context_tokens > qsa_hierarchical_selection_max_visible) ||
             session_layout.context_tokens > model.effective_max_positions() || temporary.address % 8U ||
-            !context.layer || *context.layer >= 48 || device_graph)
+            !context.layer || *context.layer >= qsa_shape::kMaxLayers || device_graph)
             throw std::invalid_argument("hierarchical QSA context, layer or workspace alignment is outside admission");
         const auto& record = current_hip_launch_context()->deferred_moe_status;
         struct Range { std::uintptr_t address; std::uint64_t bytes; };
@@ -3661,20 +3677,6 @@ void launch_indexed_attention(const ExecutionDispatchContext& context, void* use
 // Each row keeps the C1 kernel's exact per-row arithmetic and summation order;
 // weights (and pooled indexer block keys) are read once for all rows.
 // One launch per serial load organization (prefetch8 Q8, or legacy256 per format).
-template <unsigned Rows> struct QsaRowsInputViews {
-    const std::uint16_t* input[Rows];
-    const void* weights[5];
-    std::uint32_t first[6]; // output-row prefix of the group's matrices
-    float* output[5][Rows];
-    std::uint32_t count;
-};
-template <unsigned Rows>
-__device__ __forceinline__ unsigned qsa_rows_matrix(const QsaRowsInputViews<Rows>& views, std::uint32_t block, std::uint32_t& row) {
-    unsigned m = 0;
-    while (m + 1U < views.count && block >= views.first[m + 1U]) ++m;
-    row = block - views.first[m];
-    return m;
-}
 
 // q8_rows sites of the C1 prefetch8 input and wave8 output kernels: the same
 // C++ coefficient/FMA expressions and upper-src0 tree additions, per row.
@@ -3686,7 +3688,7 @@ __device__ __forceinline__ float qsa_rows_tree_add(float lower, float upper) {
 __device__ __forceinline__ float qsa_rows_coefficient(unsigned scale, std::int8_t code) {
     return __half2float(__ushort_as_half(static_cast<unsigned short>(scale))) * static_cast<float>(code);
 }
-// index_q, index_k, q, k, v (five segments) from BF16 rows to BF16-rounded FP32.
+// index_q, index_k, q+gate, k, v (five segments) from BF16 rows to BF16-rounded images.
 template <unsigned Rows> struct QsaInputRowsSite {
     static constexpr unsigned turbo_group = strix::onfly_i4::qsa_io;  // TURBO+ onfly INT4 g64 decode (q8_rows/iu4)
     static constexpr bool dense_trellis_inputs = true;
@@ -3698,13 +3700,14 @@ template <unsigned Rows> struct QsaInputRowsSite {
     q8_rows::Segments segments;
     std::uint32_t width, outputs;
     float* output[5][Rows];
+    unsigned compact_segments = 0;
     __device__ static float coefficient(unsigned scale, std::int8_t code) { return qsa_rows_coefficient(scale, code); }
     __device__ static void fma(float& acc, float c, float x) { acc += x * c; }
     __device__ static float add(float lower, float upper) { return qsa_rows_tree_add(lower, upper); }
     __device__ void store(std::uint32_t out, unsigned r, float value) const {
         unsigned m; std::uint32_t row;
         static_cast<void>(q8_rows::segment_row(segments, out, width, m, row));
-        output[m][r][row] = round_bf16(value);
+        RoundedStageImage{output[m][r], (compact_segments & (1U << m)) != 0U}[row] = round_bf16(value);
     }
 };
 template <unsigned Rows, class InputType = float> struct QsaOutputRowsSite {
@@ -3732,12 +3735,13 @@ struct QsaInputTiledSite {
     std::uint32_t width, outputs;
     unsigned char* output0[5];
     std::uint64_t output_stride;
+    unsigned compact_segments = 0;
     __device__ void store(std::uint32_t out, std::uint32_t r, float value) const {
         unsigned m; std::uint32_t row;
         static_cast<void>(q8_rows::segment_row(segments, out, width, m, row));
-        reinterpret_cast<float*>(output0[m] + r * output_stride)[row] = round_bf16(value);
+        RoundedStageImage{output0[m] + r * output_stride, (compact_segments & (1U << m)) != 0U}[row] = round_bf16(value);
     }
-    // Vector epilogue (STRIX_QPF2K_DENSE_VEC_SITES bit 4): 4 outputs of one segment, BF16-rounded FP32, one 16-byte store.
+    // Vector epilogue (STRIX_QPF2K_DENSE_VEC_SITES bit 4): four rounded values from one segment.
     static constexpr unsigned dense_vector_store = 4U;
     bool vector_store_supported() const {
         if (output_stride % 16U || outputs % 4U) return false;
@@ -3748,6 +3752,11 @@ struct QsaInputTiledSite {
     __device__ void store4(std::uint32_t out, std::uint32_t r, q8_rows::tiled::f4 value) const {
         unsigned m; std::uint32_t row;
         static_cast<void>(q8_rows::segment_row(segments, out, width, m, row));
+        if (compact_segments & (1U << m)) {
+            q8_rows::tiled::store4_u16(reinterpret_cast<std::uint16_t*>(output0[m] + r * output_stride) + row,
+                float_to_bf16(value.x), float_to_bf16(value.y), float_to_bf16(value.z), float_to_bf16(value.w));
+            return;
+        }
         const q8_rows::tiled::f4 rounded{round_bf16(value.x), round_bf16(value.y), round_bf16(value.z), round_bf16(value.w)};
         *reinterpret_cast<q8_rows::tiled::f4*>(output0[m] + r * output_stride + 4ULL * row) = rounded;
     }
@@ -3849,7 +3858,7 @@ __global__ void linear_to_float_rows_kernel(QsaRowsInputViews<Rows> views, std::
     }
     if (threadIdx.x == 0) {
 #pragma unroll
-        for (unsigned r = 0; r < Rows; ++r) views.output[m][r][row] = round_bf16(scratch[r][0]);
+        for (unsigned r = 0; r < Rows; ++r) views.image(m, r)[row] = round_bf16(scratch[r][0]);
     }
 }
 
@@ -3890,12 +3899,13 @@ __global__ void linear_float_to_bf16_rows_kernel(QsaRowsOutputViews<Rows> views,
 template <unsigned Rows> struct QsaRowsNormViews {
     float* values[Rows];
     std::uint64_t position[Rows];
+    bool compact = false;
 };
 template <SmallWeightKind Kind, unsigned Rows, class... Source>
 __global__ void norm_rope_rows_kernel(QsaRowsNormViews<Rows> views, std::uint32_t head_count,
     std::uint32_t head_dim, std::uint32_t head_stride, const void* norm_weights, float epsilon,
     std::uint32_t rotary_dim, float theta, Source... rotary_source) {
-    norm_rope_body<Kind, Source...>(views.values[blockIdx.y], head_count, head_dim, head_stride, norm_weights,
+    norm_rope_body<Kind, Source...>({views.values[blockIdx.y], views.compact}, head_count, head_dim, head_stride, norm_weights,
         epsilon, rotary_dim, theta, views.position[blockIdx.y], GraphPositionKernelArguments{}, rotary_source...);
 }
 
@@ -3907,13 +3917,14 @@ template <unsigned Rows> struct QsaRowsNormSetViews {
     const void* weights[3];
     std::uint32_t first[4]; // set s owns blocks [first[s], first[s + 1])
     std::uint32_t dim[3], stride[3];
+    bool compact_qk = false;
 };
 template <SmallWeightKind Kind, unsigned Rows, class... Source>
 __global__ void norm_rope_rows_sets_kernel(QsaRowsNormSetViews<Rows> views, float epsilon, std::uint32_t rotary_dim, float theta,
     Source... rotary_source) {
     const auto block = static_cast<std::uint32_t>(blockIdx.x);
     const unsigned set = block < views.first[1] ? 0U : block < views.first[2] ? 1U : 2U;
-    norm_rope_head_body<Kind, Source...>(block - views.first[set], views.values[set][blockIdx.y],
+    norm_rope_head_body<Kind, Source...>(block - views.first[set], {views.values[set][blockIdx.y], views.compact_qk && set != 0U},
         views.first[set + 1U] - views.first[set], views.dim[set], views.stride[set], views.weights[set], epsilon, rotary_dim,
         theta, views.position[blockIdx.y], GraphPositionKernelArguments{}, rotary_source...);
 }
@@ -3936,7 +3947,7 @@ __global__ void store_rows_index_kv_int8_kernel(QsaRowsStoreViews<Rows> views, s
         return;
     }
     const auto slot = block - index_blocks, half = slot / kv_heads;
-    kv_int8_store_head(half ? views.v[r] : views.k[r], kv_state, views.position[r], kv_width, kv_heads, half, slot % kv_heads,
+    kv_int8_store_head({half ? views.v[r] : views.k[r], views.compact_kv}, kv_state, views.position[r], kv_width, kv_heads, half, slot % kv_heads,
         head_dim);
 }
 
@@ -3946,7 +3957,7 @@ template <unsigned Rows>
 __global__ void store_rows_kv_int8_kernel(QsaRowsStoreViews<Rows> views, void* kv_state, std::uint32_t kv_width,
     std::uint32_t kv_heads, std::uint32_t head_dim) {
     const auto r = blockIdx.z, half = static_cast<std::uint32_t>(blockIdx.y);
-    kv_int8_store_head(half ? views.v[r] : views.k[r], kv_state, views.position[r], kv_width, kv_heads, half,
+    kv_int8_store_head({half ? views.v[r] : views.k[r], views.compact_kv}, kv_state, views.position[r], kv_width, kv_heads, half,
         static_cast<std::uint32_t>(blockIdx.x), head_dim);
 }
 
@@ -4058,13 +4069,15 @@ template <unsigned Rows> struct QsaRowsAttentionViews {
     float* output[Rows];
     std::uint32_t count[Rows];
     bool compact_output = false;
+    bool compact_query = false;
+    __device__ __forceinline__ ConstRoundedStageImage query(unsigned r) const { return {q_gate[r], compact_query}; }
     __device__ __forceinline__ RoundedStageImage image(unsigned r) const { return {output[r], compact_output}; }
 };
 template <unsigned Rows, bool Int8 = false>
 __global__ void attention_score_rows_kernel(QsaRowsAttentionViews<Rows> views, const std::uint16_t* kv_state,
     std::uint32_t maximum_selected, std::uint32_t attention_heads, std::uint32_t kv_heads, std::uint32_t head_dim) {
     const auto r = blockIdx.y;
-    attention_score_body<Int8>(views.q_gate[r], kv_state, views.selected[r], views.count[r], maximum_selected,
+    attention_score_body<Int8>(views.query(r), kv_state, views.selected[r], views.count[r], maximum_selected,
         attention_heads, kv_heads, head_dim, views.scores[r], GraphSelectionArguments{});
 }
 // One wave per (row, head, slot) instead of one 256-thread block: lane l holds
@@ -4087,7 +4100,7 @@ __global__ __launch_bounds__(256) void attention_score_rows_wave_kernel(QsaRowsA
     const auto head = wave / groups % attention_heads, first = wave % groups * PerWave;
     if (first >= views.count[r]) return;
     const auto kv_head = head / (attention_heads / kv_heads);
-    const auto* q = views.q_gate[r] + static_cast<std::uint64_t>(head) * head_dim * 2ULL;
+    const auto q = views.query(r) + static_cast<std::uint64_t>(head) * head_dim * 2ULL;
     float qv[8];
 #pragma unroll
     for (unsigned j = 0; j < 8U; ++j) { const auto feature = lane + 32U * j; qv[j] = feature < head_dim ? q[feature] : 0.0F; }
@@ -4130,7 +4143,7 @@ template <unsigned Rows, bool Int8 = false>
 __global__ void attention_output_rows_kernel(QsaRowsAttentionViews<Rows> views, const std::uint16_t* kv_state,
     std::uint32_t maximum_selected, std::uint32_t attention_heads, std::uint32_t kv_heads, std::uint32_t head_dim) {
     const auto r = blockIdx.y;
-    attention_output_body<Int8>(views.q_gate[r], kv_state, views.selected[r], views.scores[r], views.count[r],
+    attention_output_body<Int8>(views.query(r), kv_state, views.selected[r], views.scores[r], views.count[r],
         maximum_selected, attention_heads, kv_heads, head_dim, views.image(r), GraphSelectionArguments{});
 }
 template <unsigned Rows, bool Int8 = false, bool Dense = false>
@@ -4138,7 +4151,7 @@ __global__ __launch_bounds__(kThreads) void attention_tail_rows_kernel(QsaRowsAt
     const std::uint16_t* kv_state, std::uint32_t maximum_selected, std::uint32_t attention_heads,
     std::uint32_t kv_heads, std::uint32_t head_dim, std::int8_t* codes, float* deltas) {
     const auto r = static_cast<std::uint32_t>(blockIdx.y);
-    attention_tail_body<Int8, Dense>(views.q_gate[r], kv_state, views.selected[r], views.scores[r],
+    attention_tail_body<Int8, Dense>(views.query(r), kv_state, views.selected[r], views.scores[r],
         views.count[r], maximum_selected, attention_heads, kv_heads, head_dim, views.image(r),
         GraphSelectionArguments{}, codes, deltas, r);
 }
@@ -4150,7 +4163,7 @@ __global__ void attention_output_rows_dense_a8_kernel(QsaRowsAttentionViews<Rows
     std::uint32_t maximum_selected, std::uint32_t attention_heads, std::uint32_t kv_heads, std::uint32_t head_dim,
     std::int8_t* a8_codes, float* a8_deltas) {
     const auto r = blockIdx.y;
-    attention_output_body<Int8>(views.q_gate[r], kv_state, views.selected[r], views.scores[r], views.count[r],
+    attention_output_body<Int8>(views.query(r), kv_state, views.selected[r], views.scores[r], views.count[r],
         maximum_selected, attention_heads, kv_heads, head_dim, views.image(r), GraphSelectionArguments{});
     const auto index = static_cast<std::uint64_t>(blockIdx.x) * head_dim + threadIdx.x;
     q8_rows::dense_a8_quantize_lane(views.image(r)[index], a8_codes + r * static_cast<std::uint64_t>(attention_heads) * head_dim + index,
@@ -4183,7 +4196,7 @@ __global__ __launch_bounds__(256) void attention_score_rows_group_kernel(QsaRows
     float qv[G][8];
 #pragma unroll
     for (unsigned h = 0; h < G; ++h) {
-        const auto* q = views.q_gate[r] + static_cast<std::uint64_t>(head0 + h) * head_dim * 2ULL;
+        const auto q = views.query(r) + static_cast<std::uint64_t>(head0 + h) * head_dim * 2ULL;
 #pragma unroll
         for (unsigned j = 0; j < 8U; ++j) { const auto feature = lane + 32U * j; qv[h][j] = feature < head_dim ? q[feature] : 0.0F; }
     }
@@ -4239,7 +4252,7 @@ __global__ __launch_bounds__(256) void attention_score_rows_group256_kernel(QsaR
     std::uint32_t head_dim, std::uint32_t slots) {
 #pragma clang fp contract(off)
     static_assert(Slots <= 32U);
-    constexpr unsigned Dim = 256U; // head_dim == Dim (checked by the caller)
+    constexpr unsigned Dim = qsa_shape::kHeadDim; // head_dim == Dim (checked by the caller)
     const auto lane = threadIdx.x % 32U;
     const auto wave = blockIdx.x * 8U + threadIdx.x / 32U;
     const auto groups = (slots + Slots - 1U) / Slots, head_groups = attention_heads / G;
@@ -4249,11 +4262,23 @@ __global__ __launch_bounds__(256) void attention_score_rows_group256_kernel(QsaR
     if (first >= views.count[r]) return;
     const auto kv_head = head0 / (attention_heads / kv_heads);
     float qv[G][8];
+    // One uniform format branch around all G x 8 query loads (same values as ConstRoundedStageImage::operator[]):
+    // a branch per element made every compact load wait for the previous one (vmcnt(0) per load).
+    const auto query = views.query(r);
+    if (query.compact) {
+        const auto* q16 = static_cast<const std::uint16_t*>(query.data);
 #pragma unroll
-    for (unsigned h = 0; h < G; ++h) {
-        const auto* q = views.q_gate[r] + static_cast<std::uint64_t>(head0 + h) * Dim * 2ULL;
+        for (unsigned h = 0; h < G; ++h)
 #pragma unroll
-        for (unsigned j = 0; j < 8U; ++j) qv[h][j] = q[lane + 32U * j];
+            for (unsigned j = 0; j < 8U; ++j)
+                qv[h][j] = __builtin_bit_cast(float, static_cast<std::uint32_t>(
+                    q16[static_cast<std::uint64_t>(head0 + h) * Dim * 2ULL + lane + 32U * j]) << 16U);
+    } else {
+        const auto* q32 = static_cast<const float*>(query.data);
+#pragma unroll
+        for (unsigned h = 0; h < G; ++h)
+#pragma unroll
+            for (unsigned j = 0; j < 8U; ++j) qv[h][j] = q32[static_cast<std::uint64_t>(head0 + h) * Dim * 2ULL + lane + 32U * j];
     }
     const float scale = sqrtf(static_cast<float>(head_dim));
     const auto last = min(first + Slots, views.count[r]);
@@ -4345,7 +4370,7 @@ __global__ __launch_bounds__(256) void attention_output_rows_group_kernel(QsaRow
     for (unsigned h = 0; h < G; ++h) {
         const auto head = head0 + h;
         const float attn = round_bf16(sum[h]);
-        const float gate = round_bf16(1.0F / (1.0F + expf(-views.q_gate[r][static_cast<std::uint64_t>(head) * head_dim * 2ULL + head_dim + feature])));
+        const float gate = round_bf16(1.0F / (1.0F + expf(-views.query(r)[static_cast<std::uint64_t>(head) * head_dim * 2ULL + head_dim + feature])));
         views.image(r)[static_cast<std::uint64_t>(head) * head_dim + feature] = round_bf16(attn * gate);
     }
 }
@@ -4412,7 +4437,7 @@ __global__ __launch_bounds__(256) void attention_output_rows_group_prefetch_kern
     for (unsigned h = 0; h < G; ++h) {
         const auto head = head0 + h;
         const float attn = round_bf16(sum[h]);
-        const float gate = round_bf16(1.0F / (1.0F + expf(-views.q_gate[r][static_cast<std::uint64_t>(head) * head_dim * 2ULL + head_dim + feature])));
+        const float gate = round_bf16(1.0F / (1.0F + expf(-views.query(r)[static_cast<std::uint64_t>(head) * head_dim * 2ULL + head_dim + feature])));
         views.image(r)[static_cast<std::uint64_t>(head) * head_dim + feature] = round_bf16(attn * gate);
     }
 }
@@ -4482,7 +4507,7 @@ __global__ __launch_bounds__(256) void attention_output_rows_window_group_kernel
         const auto head = head0 + h;
         const auto index = static_cast<std::uint64_t>(head) * head_dim + feature;
         const float attn = round_bf16(sum[h]);
-        const float gate = round_bf16(1.0F / (1.0F + expf(-views.q_gate[r][static_cast<std::uint64_t>(head) * head_dim * 2ULL + head_dim + feature])));
+        const float gate = round_bf16(1.0F / (1.0F + expf(-views.query(r)[static_cast<std::uint64_t>(head) * head_dim * 2ULL + head_dim + feature])));
         views.image(r)[index] = round_bf16(attn * gate);
         if (a8_codes)
             q8_rows::dense_a8_quantize_lane(views.image(r)[index], a8_codes + r * static_cast<std::uint64_t>(attention_heads) * head_dim + index,
@@ -4819,7 +4844,7 @@ __global__ __launch_bounds__(256) void attention_score_rows_pinned_kernel(QsaRow
     std::uint32_t head_dim, std::uint32_t slots) {
 #pragma clang fp contract(off)
     static_assert(Slots <= 32U);
-    constexpr unsigned Dim = 256U; // head_dim == Dim (checked by the caller)
+    constexpr unsigned Dim = qsa_shape::kHeadDim; // head_dim == Dim (checked by the caller)
     const auto lane = threadIdx.x % 32U;
     const auto wave = blockIdx.x * 8U + threadIdx.x / 32U;
     const auto groups = (slots + Slots - 1U) / Slots, head_groups = attention_heads / G;
@@ -4831,7 +4856,7 @@ __global__ __launch_bounds__(256) void attention_score_rows_pinned_kernel(QsaRow
     float qv[G][8];
 #pragma unroll
     for (unsigned h = 0; h < G; ++h) {
-        const auto* q = views.q_gate[r] + static_cast<std::uint64_t>(head0 + h) * Dim * 2ULL;
+        const auto q = views.query(r) + static_cast<std::uint64_t>(head0 + h) * Dim * 2ULL;
 #pragma unroll
         for (unsigned j = 0; j < 8U; ++j) qv[h][j] = q[lane + 32U * j];
     }
@@ -5032,6 +5057,9 @@ bool qsa_window_grouped_requested() {
     static const bool on = strix::envcfg::flag("STRIX_QSA_WINDOW_GROUPED", false);
     return on;
 }
+// Query heads per wave / block of the KV-head-grouped score and output kernels (host policy in
+// attn_core/kv_head_group.hpp: unset = all query heads of a KV head, 0 = the per-head kernels).
+unsigned qsa_head_group(int requested, unsigned per_kv) { return strix::attn_core::kv_head_group(requested, per_kv); }
 unsigned qsa_score_slots_per_wave() {
     static const unsigned per_wave = [] {
         const char* v = std::getenv("STRIX_QSA_SCORE_SLOTS");
@@ -5043,7 +5071,7 @@ unsigned qsa_score_slots_per_wave() {
 constexpr std::uint32_t kWindowV2Group = 12U, kDraftV2Group = 4U;
 bool window_attn_v2_admitted(std::uint32_t group, std::uint32_t heads, std::uint32_t kv_heads, std::uint32_t dim) {
     const auto per_kv = kv_heads && heads % kv_heads == 0U ? heads / kv_heads : 0U;
-    return per_kv && per_kv % group == 0U && dim == 256U;
+    return per_kv && per_kv % group == 0U && dim == qsa_shape::kHeadDim;
 }
 // Whether a known-rows score launch takes the v2 window score: only the single-session verify-window caller sets
 // verify_window, and only where the replaced kernel is attention_score_rows_wave_kernel<Rows, 4>.
@@ -5179,7 +5207,7 @@ QsaKnownRows<Rows> prepare_qsa_known_rows(std::span<const ExecutionDispatchConte
             throw std::invalid_argument("QSA known-window configuration differs from the row's serial kernel");
         if (head.context) result.row[r] = prepare_indexed_attention_launch_like(*head.launch, *head.context, context, config);
         else if (r && head.share) result.row[r] = prepare_indexed_attention_launch_like(result.row[0], rows[0], context, config);
-        else result.row[r] = prepare_indexed_attention_launch(context, &config);
+        else result.row[r] = prepare_indexed_attention_launch(context, &config, ring_entry);
         const auto& p = result.row[r];
         require_qsa_score_source(!p.workspace_layout.block_scores_bytes,ring_entry && config.exact_score_owner!=nullptr);
         if(!p.workspace_layout.block_scores_bytes) {
@@ -5193,7 +5221,8 @@ QsaKnownRows<Rows> prepare_qsa_known_rows(std::span<const ExecutionDispatchConte
             context.reads[0] != first.reads[0] || context.writes[0] != first.writes[0] ||
             context.temporaries[0] != first.temporaries[0] || p.session_layout != a.session_layout ||
             p.kv_state.address != a.kv_state.address || p.kv_state.bytes != a.kv_state.bytes ||
-            p.raw_state.address != a.raw_state.address || p.raw_state.bytes != a.raw_state.bytes)
+            p.raw_state.address != a.raw_state.address || p.raw_state.bytes != a.raw_state.bytes ||
+            p.workspace.compact_qsa_inputs != a.workspace.compact_qsa_inputs)
             throw std::invalid_argument("QSA known-window rows do not retain one ordered session binding");
         for (const auto member : {&IndexedTensors::q, &IndexedTensors::k, &IndexedTensors::v, &IndexedTensors::out,
             &IndexedTensors::q_norm, &IndexedTensors::k_norm, &IndexedTensors::index_q, &IndexedTensors::index_k,
@@ -5399,11 +5428,10 @@ bool qpf2k_index_wmma_enabled() {
 }
 std::atomic<std::uint64_t> qpf2k_launch_index_wmma{0};
 bool qpf2k_index_wmma_layout(const QsaRowsInputViews<64U>& v, std::uint32_t hidden) {
-    if (hidden != 2560U || v.first[0] != 0U) return false;
-    // Only the indexer q/k contract (including its skipped-query prefix).
-    // Other BF16 projection groups keep exact arithmetic.
-    if (!((v.count == 1U && v.first[1] == 128U) ||
-          (v.count == 2U && v.first[1] == 512U && v.first[2] == 640U))) return false;
+    if (v.first[0] != 0U) return false;
+    // Only the indexer q/k contract of a described model (including its skipped-query prefix): hidden and the
+    // query / key segment ends from strix/qsa_shape.hpp. Other BF16 projection groups keep exact arithmetic.
+    if (!qsa_shape::index_wmma_geometry(hidden, v.count, v.first[1], v.first[2])) return false;
     for (unsigned m = 0U; m < v.count; ++m)
         if (reinterpret_cast<std::uintptr_t>(v.weights[m]) % 2U != 0U) return false;
     return true;
@@ -5475,7 +5503,7 @@ struct Qpf2kIndexScope {
     Qpf2kIndexScope& operator=(const Qpf2kIndexScope&) = delete;
 };
 bool qpf2k_same_matrices(const QsaRowsInputViews<64U>& x, const QsaRowsInputViews<64U>& y) {
-    if (x.count != y.count) return false;
+    if (x.count != y.count || x.compact_segments != y.compact_segments) return false;
     for (unsigned m = 0; m < x.count; ++m) if (x.weights[m] != y.weights[m]) return false;
     for (unsigned m = 0; m <= x.count; ++m) if (x.first[m] != y.first[m]) return false;
     return true;
@@ -5602,6 +5630,13 @@ bool qsa_norm_group_enabled() {
     static const bool enabled = strix::envcfg::flag("STRIX_QSA_NORM_GROUP", false);
     return !qpf2k::suppressed(qpf2k::Item::norm_group) && enabled;
 }
+// Scheduling-only prefill candidate. Both launchers use the same startup setting
+// and retain the existing schedule until the device identity and timing gates pass.
+bool qsa_norm_append_enabled(const ModelContract& model) {
+    static const bool enabled = strix::envcfg::flag("STRIX_QSA_NORM_APPEND", false);
+    return enabled && model.attention_kv_storage == AttentionKvStorage::bf16 &&
+        !model.qwen_rotary_table && model.rotary_identity().descriptor().mode() == RotaryMode::native;
+}
 // Known-window rows (Rows <= 8): one norm/RoPE launch for the index-q, q and k heads and, with int8 KV storage, one
 // append launch (same values). STRIX_QSA_WINDOW_FUSED=0 restores the separate launches.
 bool qsa_window_fused_enabled() {
@@ -5627,6 +5662,7 @@ void launch_qsa_rows_input(bool prefetch, bool a8, const QsaRowsInputViews<Rows>
             for (unsigned r = 0; r < Rows; ++r) site.output[m][r] = views.output[m][r];
         }
         site.segments.count = views.count;
+        site.compact_segments = views.compact_segments;
         for (unsigned r = 0; r < Rows; ++r) site.input[r] = views.input[r];
         site.width = hidden; site.outputs = views.first[views.count];
         q8_rows::launch(site, true, stream, any_order);
@@ -5682,6 +5718,7 @@ void launch_qsa_rows_input(bool prefetch, bool a8, const QsaRowsInputViews<Rows>
                 for (unsigned m = 0; m < 5U; ++m) slice.weights[m] = views.weights[m];
                 for (unsigned m = 0; m < 6U; ++m) slice.first[m] = views.first[m];
                 slice.count = views.count;
+                slice.compact_segments = views.compact_segments;
                 for (unsigned r = 0; r < Slice; ++r) {
                     slice.input[r] = views.input[first + r];
                     for (unsigned m = 0; m < 5U; ++m) slice.output[m][r] = views.output[m][first + r];
@@ -5709,6 +5746,7 @@ void launch_qsa_rows_input(bool prefetch, bool a8, const QsaRowsInputViews<Rows>
             for (unsigned r = 0; r < Rows; ++r) site.output[m][r] = views.output[m][r];
         }
         site.segments.count = views.count;
+        site.compact_segments = views.compact_segments;
         for (unsigned r = 0; r < Rows; ++r) site.input[r] = views.input[r];
         site.width = hidden; site.outputs = views.first[views.count];
         q8_rows::launch(site, a8, stream, any_order);
@@ -6060,6 +6098,7 @@ bool launch_qsa_fast_prefill(const QsaKnownRows<Rows>& prepared, const PreparedI
     if (a.head_dim != qsa_fast::kDim || !a.kv_heads || a.attention_heads % a.kv_heads) { need_selections(); return false; }
     const auto heads = a.attention_heads, per_kv = heads / a.kv_heads;
     qsa_fast::Views<Rows> views{};
+    views.compact_query = a.workspace.compact_qsa_inputs;
     for (unsigned r = 0; r < Rows; ++r) {
         const auto& w = prepared.row[r].workspace;
         views.q_gate[r] = w.q_gate; views.selected[r] = w.selected_indices; views.scratch[r] = w.attention_scores;
@@ -6218,6 +6257,7 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
                 matrices[m]->manifest->ggml_type != matrices[lead]->manifest->ggml_type) continue;
             done[m] = true;
             const auto g = input.count++;
+            if (a.workspace.compact_qsa_inputs && m >= 2U) input.compact_segments |= 1U << g;
             input.weights[g] = reinterpret_cast<const void*>(matrices[m]->runtime->address);
             input.first[g + 1U] = input.first[g] + outputs[m];
             for (unsigned r = 0; r < Rows; ++r) input.output[g][r] = prepared.row[r].workspace.*targets[m];
@@ -6238,6 +6278,7 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
     const auto norm = [&](const TensorPair& weights, float* WorkspacePointers::* target, std::uint32_t heads,
                           std::uint32_t head_dim, std::uint32_t stride, bool unordered) {
         QsaRowsNormViews<Rows> views{};
+        views.compact = a.workspace.compact_qsa_inputs && target != &WorkspacePointers::index_query;
         for (unsigned r = 0; r < Rows; ++r) { views.values[r] = prepared.row[r].workspace.*target; views.position[r] = prepared.position[r]; }
         dispatch_small_kind(weights.manifest->ggml_type, [&](auto kind) {
             if (unordered)
@@ -6255,6 +6296,7 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
         check_hip(hipGetLastError(), "QSA known-window norm/rope launch");
     };
     bool norm_grouped = false;
+    bool norm_appended = false;
     if constexpr (Rows >= 64U) if ((subparts & 1U) && qsa_norm_group_enabled()) {
         const std::array<const TensorPair*, 3> norm_tensors{&tensors.index_q_norm, &tensors.q_norm, &tensors.k_norm};
         const std::array<float* WorkspacePointers::*, 3> norm_targets{&WorkspacePointers::index_query, &WorkspacePointers::q_gate,
@@ -6269,26 +6311,45 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
         for (unsigned s = 0; s < 3U; ++s) fits = fits && norm_tensors[s]->manifest->ggml_type == type && norm_dims[s] <= 256U && norm_dims[s] >= 2U &&
             (norm_dims[s] & (norm_dims[s] - 1U)) == 0U;
         if (fits) {
-            float2* const rope_table = qsa_group_rope_table();
             static_assert(Rows <= 1024U);
             qsa_index::NormGroupViews<Rows> norm_views{};
+            norm_views.compact_qk = a.workspace.compact_qsa_inputs;
             for (unsigned s = 0; s < 3U; ++s) {
                 for (unsigned r = 0; r < Rows; ++r) norm_views.values[s][r] = prepared.row[r].workspace.*norm_targets[s];
                 norm_views.weights[s] = reinterpret_cast<const void*>(norm_tensors[s]->runtime->address);
                 norm_views.heads[s] = norm_heads[s]; norm_views.dim[s] = norm_dims[s]; norm_views.stride[s] = norm_strides[s];
             }
             for (unsigned r = 0; r < Rows; ++r) norm_views.position[r] = prepared.position[r];
-            norm_views.table = rope_table;
-            with_qwen_rotary(model, stream, [&](auto... rotary_source) {
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_index::rope_table_kernel<Rows, false, decltype(rotary_source)...>), dim3(Rows), dim3(64), 0, stream, norm_views, rotary,
-                    model.rope_theta, static_cast<const qsa_index::NormGroupViews<Rows>*>(nullptr), rotary_source...);
-            });
             // STRIX_QPF2K_QSA bit 2: one wave per (row, head) (qsa_flash::norm_rope_wave_kernel, the same values); needs every
             // head dim >= 32 and the rotation partner in the same lane (rotary_dim / 2 a multiple of 32).
             bool wave_norm = !cohort_slot && (qpf2k_qsa_mask() & 4U) && (rotary / 2U) % 32U == 0U;
             for (unsigned s = 0; s < 3U; ++s) wave_norm = wave_norm && (norm_heads[s] == 0U || norm_dims[s] >= 32U);
+            norm_appended = wave_norm && (subparts & 2U) && qsa_norm_append_enabled(model) &&
+                attn::norm_rope_append::fits(rotary, norm_heads[2], norm_dims[2], norm_strides[2], a.kv_width);
+            // The fused append reads the same per-row coefficient table as the separate wave launch.
+            norm_views.table = qsa_group_rope_table();
+            with_qwen_rotary(model, stream, [&](auto... rotary_source) {
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_index::rope_table_kernel<Rows, false, decltype(rotary_source)...>), dim3(Rows), dim3(64), 0, stream, norm_views, rotary,
+                    model.rope_theta, static_cast<const qsa_index::NormGroupViews<Rows>*>(nullptr), rotary_source...);
+            });
             dispatch_small_kind(type, [&](auto kind) {
-                if (wave_norm) {
+                if (norm_appended) {
+                    qsa_flash::NormAppendRows<Rows> store{};
+                    store.compact_kv = a.workspace.compact_qsa_inputs;
+                    for (unsigned r = 0; r < Rows; ++r) {
+                        const auto& w = prepared.row[r].workspace;
+                        store.index_key[r] = w.current_index_key;
+                        store.v[r] = w.current_v;
+                    }
+                    store.journal = prepared.journal;
+                    const unsigned heads = norm_heads[0] + norm_heads[1] + norm_heads[2];
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::norm_rope_append_kernel<decltype(kind)::value, Rows>),
+                        dim3(attn::norm_rope_append::wave_blocks(Rows, heads)), dim3(256), 0, stream,
+                        norm_views, store, model.rms_norm_epsilon, rotary,
+                        reinterpret_cast<std::uint16_t*>(a.raw_state.address), reinterpret_cast<std::uint16_t*>(a.kv_state.address),
+                        a.index_dim, a.kv_width);
+                    qpf2k_launch_norm_wave.fetch_add(1U, std::memory_order_relaxed);
+                } else if (wave_norm) {
                     const unsigned waves = Rows * (norm_heads[0] + norm_heads[1] + norm_heads[2]);
                     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::norm_rope_wave_kernel<decltype(kind)::value, Rows>), dim3((waves + 7U) / 8U), dim3(256), 0,
                         stream, norm_views, model.rms_norm_epsilon, rotary);
@@ -6313,6 +6374,7 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
         for (unsigned s = 0; s < 3U; ++s) fits = fits && set_tensors[s]->manifest->ggml_type == type;
         if (fits) {
             QsaRowsNormSetViews<Rows> sets{};
+            sets.compact_qk = a.workspace.compact_qsa_inputs;
             std::uint32_t block_dim = 0;
             for (unsigned s = 0; s < 3U; ++s) {
                 for (unsigned r = 0; r < Rows; ++r) sets.values[s][r] = prepared.row[r].workspace.*set_targets[s];
@@ -6341,6 +6403,7 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
     }
 
     QsaRowsStoreViews<Rows> store{};
+    store.compact_kv = a.workspace.compact_qsa_inputs;
     for (unsigned r = 0; r < Rows; ++r) {
         const auto& w = prepared.row[r].workspace;
         store.index_key[r] = w.current_index_key; store.k[r] = w.current_k; store.v[r] = w.current_v;
@@ -6349,7 +6412,7 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
     store.journal = prepared.journal;
     const bool kv_int8 = model.attention_kv_storage == AttentionKvStorage::int8_token;
     const auto bf16_kv_width = kv_int8 ? 0U : a.kv_width; // 0: store_rows_kernel writes only the raw index keys
-    bool stored = false;
+    bool stored = norm_appended;
     if constexpr (Rows <= 8U) if ((subparts & 2U) && kv_int8 && qsa_window_fused_enabled()) {
         const auto index_blocks = (a.index_dim + kThreads - 1U) / kThreads;
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(store_rows_index_kv_int8_kernel<Rows>), dim3(index_blocks + 2U * a.kv_heads, Rows),
@@ -6395,7 +6458,7 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
         model.attention_kv_storage == AttentionKvStorage::bf16;
     // Prefill groups (Rows > 8) and, with STRIX_QSA_WINDOW_POOLED=1, verify windows of 2/4/8 rows
     // (indexed_attention_known_window_rows_launch passes a pool then).
-    const bool pooled = pool && (pool->keys || pool->packed) && scored_blocks <= pool->capacity && a.index_dim == 128U && index_heads == 4U;
+    const bool pooled = pool && (pool->keys || pool->packed) && scored_blocks <= pool->capacity && qsa_shape::index_compiled(index_heads, a.index_dim);
     if ((subparts & 4U) && scored_blocks && pooled) {
         {
             if (scored_blocks > pool->valid) {
@@ -6707,6 +6770,7 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
     }
 
     QsaRowsAttentionViews<Rows> attention{};
+    attention.compact_query = a.workspace.compact_qsa_inputs;
     std::uint32_t maximum_count = 0;
     for (unsigned r = 0; r < Rows; ++r) {
         const auto& w = prepared.row[r].workspace;
@@ -6721,16 +6785,12 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
     const auto attend = [&]<bool Int8>() {
         const auto* kv = reinterpret_cast<const std::uint16_t*>(a.kv_state.address);
         // Prefill groups: KV-head-grouped score / output kernels. STRIX_QSA_PREFILL_GROUP=0 keeps the
-        // window kernels; =2|3|4|6|12 query heads per score wave (default 12) with
-        // STRIX_QSA_PREFILL_SLOTS=4|8|16 slots per wave (default 16); STRIX_QSA_PREFILL_OUT_GROUP=
-        // 2|3|4|6|12 heads per output block (default 12). Measured at T = 256 (1032-token prompt).
-        const auto env_choice = [](const char* name, int fallback) {
-            const char* v = std::getenv(name);
-            const int n = v ? std::atoi(v) : fallback;
-            return n == 0 || n == 2 || n == 3 || n == 4 || n == 6 || n == 12 ? static_cast<unsigned>(n) : static_cast<unsigned>(fallback);
-        };
-        static const unsigned head_group = env_choice("STRIX_QSA_PREFILL_GROUP", 12);
-        static const unsigned out_group = env_choice("STRIX_QSA_PREFILL_OUT_GROUP", 12);
+        // window kernels; =2|3|4|6|8|12 query heads per score wave (default: all query heads of a KV head,
+        // qsa_head_group) with STRIX_QSA_PREFILL_SLOTS=4|8|16 slots per wave (default 16);
+        // STRIX_QSA_PREFILL_OUT_GROUP=2|3|4|6|8|12 heads per output block (same default). Measured at T = 256
+        // (1032-token prompt).
+        static const int head_group_requested = strix::envcfg::integer("STRIX_QSA_PREFILL_GROUP", -1);
+        static const int out_group_requested = strix::envcfg::integer("STRIX_QSA_PREFILL_OUT_GROUP", -1);
         static const unsigned group_slots = [] {
             const char* v = std::getenv("STRIX_QSA_PREFILL_SLOTS");
             const int n = v ? std::atoi(v) : 16;
@@ -6743,6 +6803,8 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
             fast = launch_qsa_fast_prefill<Rows, Int8>(prepared, a, maximum_selected, stream);
         bool grouped = false, grouped_score = false;
         const auto per_kv = a.kv_heads && a.attention_heads % a.kv_heads == 0U ? a.attention_heads / a.kv_heads : 0U;
+        const unsigned head_group = qsa_head_group(head_group_requested, per_kv);
+        const unsigned out_group = qsa_head_group(out_group_requested, per_kv);
         if constexpr (Rows > 8U) {
             grouped = head_group != 0U && out_group != 0U && a.head_dim <= kThreads && per_kv &&
                 per_kv % head_group == 0U && per_kv % out_group == 0U;
@@ -6771,7 +6833,10 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
         // (2052 / 1031 slots): R8 G4 96.1 -> 95.3 / 49.5 -> 48.4 us, R4 82.6 -> 81.7 / 41.9 -> 41.6 us; R2 has no
         // faster exact form (more groups, feature splits or 2-4 features per thread are all slower). =0 keeps R8 G4
         // unsplit and R4 per-head.
-        static const unsigned window_out_group_choice = env_choice("STRIX_QSA_WINDOW_OUT_GROUP", 4);
+        static const unsigned window_out_group_choice = [] {
+            const int n = strix::envcfg::integer("STRIX_QSA_WINDOW_OUT_GROUP", 4);
+            return n == 0 || n == 2 || n == 3 || n == 4 || n == 6 || n == 12 ? static_cast<unsigned>(n) : 4U;
+        }();
         static const bool window_out_group_on = qpf2k::long_context_item_enabled("STRIX_QSA_WINDOW_OUT_GROUP", false);
         static const bool window_out_table = window_out_group_on && qpf2k::long_context_item_enabled("STRIX_QSA_WINDOW_OUT_TABLE", false);
         static const bool window_out_default = window_out_table && !std::getenv("STRIX_QSA_WINDOW_OUT_GROUP");
@@ -6796,7 +6861,7 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
                 const auto score = [&]<unsigned G, unsigned S>() {
                     const auto waves = static_cast<std::uint64_t>(Rows) * (a.attention_heads / G) * ((maximum_count + S - 1U) / S);
                     const auto blocks = dim3(static_cast<std::uint32_t>((waves + 7U) / 8U));
-                    if (scatter && prefetch && a.head_dim == 256U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_score_rows_group256_kernel<Rows, G, S, Int8>),
+                    if (scatter && prefetch && a.head_dim == qsa_shape::kHeadDim) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_score_rows_group256_kernel<Rows, G, S, Int8>),
                         blocks, dim3(kThreads), 0, stream, attention, kv, maximum_selected, a.attention_heads, a.kv_heads, a.head_dim, maximum_count);
                     else if (scatter) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_score_rows_group_kernel<Rows, G, S, true, Int8>), blocks, dim3(kThreads),
                         0, stream, attention, kv, maximum_selected, a.attention_heads, a.kv_heads, a.head_dim, maximum_count);
@@ -6812,6 +6877,7 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
                 case 2U: by_group.template operator()<2U>(); break;
                 case 3U: by_group.template operator()<3U>(); break;
                 case 4U: by_group.template operator()<4U>(); break;
+                case 8U: by_group.template operator()<8U>(); break;
                 case 12U: by_group.template operator()<12U>(); break;
                 default: by_group.template operator()<6U>(); break;
                 }
@@ -6879,6 +6945,7 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
                 case 2U: output.template operator()<2U>(); break;
                 case 3U: output.template operator()<3U>(); break;
                 case 4U: output.template operator()<4U>(); break;
+                case 8U: output.template operator()<8U>(); break;
                 case 12U: output.template operator()<12U>(); break;
                 default: output.template operator()<6U>(); break;
                 }
@@ -7090,8 +7157,10 @@ std::vector<QsaKnownRows<8U>> prepare_qsa_prefill_rows(std::span<const Execution
         // Only prompt prefill reduces top-k. Window verification and decode retain the model budget.
         // Keep maximum-sized workspaces; union and attention loop over these smaller selected counts.
         tiles.push_back(prepare_qsa_known_rows<8U>(rows.subspan(t * 8U, 8U), config, journal, head, true, qsa_prefill_budget_active()));
+        if (tiles.back().row[0].workspace.compact_qsa_inputs != tiles.front().row[0].workspace.compact_qsa_inputs)
+            throw std::invalid_argument("QSA prefill tiles use different input storage");
         if(t==0 && !tiles.back().row[0].workspace_layout.block_scores_bytes) {
-            if(config.model.indexer_compress_ratio!=4) throw std::invalid_argument("QSA scratch requires the admitted ratio-four geometry");
+            if(config.model.indexer_compress_ratio!=qsa_shape::kCompressRatio) throw std::invalid_argument("QSA scratch requires the admitted ratio-four geometry");
             config.exact_score_owner->validate(config.model.effective_max_positions(),rows[t*8U].memory->allocation_generation);
         }
         if (tiles.back().prefetch != tiles.front().prefetch || tiles.back().journal != tiles.front().journal)
@@ -7129,6 +7198,7 @@ unsigned enqueue_qsa_prefill_dense_inputs(const std::vector<QsaKnownRows<8U>>& t
         for (unsigned m = begin; m < end; ++m) {
             if (matrices[m]->manifest->ggml_type != 8U) continue;
             const auto g = site->segments.count++;
+            if (a.workspace.compact_qsa_inputs && m >= 2U) site->compact_segments |= 1U << g;
             site->segments.weights[g] = reinterpret_cast<const unsigned char*>(matrices[m]->runtime->address);
             site->segments.first[g + 1U] = site->segments.first[g] + outputs[m];
             for (unsigned r = 0; r < W; ++r) site->output[g][r] = tiles[first + r / 8U].row[r % 8U].workspace.*targets[m];
@@ -7197,6 +7267,7 @@ std::uint32_t enqueue_qsa_prefill_tiled_inputs(const std::vector<QsaKnownRows<8U
         site.segments.weights[g] = reinterpret_cast<const unsigned char*>(matrices[m]->runtime->address);
         site.segments.first[g + 1U] = site.segments.first[g] + outputs[m];
         site.output0[g] = reinterpret_cast<unsigned char*>(a.workspace.*target);
+        if (a.workspace.compact_qsa_inputs && m >= 2U) site.compact_segments |= 1U << g;
         mask |= 1U << m;
     }
     if (!mask) return 0U;
@@ -7396,7 +7467,7 @@ void enqueue_qsa_prefill_rows(const std::vector<QsaKnownRows<8U>>& tiles, const 
         const auto ratio = tiles[0].selection[0].ratio;
         const auto tokens = a.index_dim ? a.raw_state.bytes / (static_cast<std::uint64_t>(a.index_dim) * sizeof(std::uint16_t)) : 0U;
         const auto blocks = static_cast<std::uint32_t>(std::min<std::uint64_t>(ratio ? tokens / ratio : 0U, UINT32_MAX));
-        if (blocks > pool_storage.capacity && a.index_dim == 128U) {
+        if (blocks > pool_storage.capacity && a.index_dim == qsa_shape::kIndexHeadDim) {
             if (pool_storage.keys) {
                 check_hip(hipStreamSynchronize(hip_execution_stream()), "QSA prefill block-pool resize sync");
                 check_hip(hipFree(pool_storage.keys), "QSA prefill block-pool free");
@@ -7827,7 +7898,7 @@ bool qsa_decode_pool_scores(const PreparedIndexedLaunch& a, const HipIndexedAtte
     std::uint32_t complete_blocks, std::uint32_t ratio, QsaPrefillPool* borrowed,
     const std::shared_ptr<HipQsaCommittedPool>& committed_owner, bool dynamic_position, const float** fused_maxima) {
     const auto& model = config.model;
-    if ((!config.decode_pool && !borrowed) || a.index_dim != 128U || model.indexer_n_heads != 4U || !ratio || !complete_blocks) return false;
+    if ((!config.decode_pool && !borrowed) || !qsa_shape::index_compiled(model.indexer_n_heads, a.index_dim) || !ratio || !complete_blocks) return false;
     auto* pool = borrowed ? borrowed : config.decode_pool->get(a, ratio, position);
     if (!pool || (!pool->keys && !pool->packed) || complete_blocks > pool->capacity) return false;
     // Explicit YaRN forms the pooled keys from the model's rotary table, as the prefill pools do (bind_qwen_pool keeps
@@ -7969,7 +8040,7 @@ namespace {
 QsaPrefillPool* qsa_window_pool(const PreparedIndexedLaunch& a, std::uint32_t ratio,
     const HipIndexedAttentionLauncherConfig& config, std::uint64_t position) {
     static const bool enabled = strix::envcfg::flag("STRIX_QSA_WINDOW_POOLED", false);
-    if (!enabled || a.index_dim != 128U || !ratio) return nullptr;
+    if (!enabled || a.index_dim != qsa_shape::kIndexHeadDim || !ratio) return nullptr;
     // Only the owner's own pool (R2-17): a process-wide fallback buffer was shared by every owner and
     // resized with a sync of the current stream only, so two owners on different streams could
     // overwrite each other's keys. Without a per-owner pool the window scores blocks unpooled, which
@@ -8219,7 +8290,7 @@ template<unsigned Rows> void qsa_committed_pool_probe(bool pooled,bool predictor
     const ModelContract& model,std::uintptr_t raw,std::uint64_t capacity,const RuntimeTensorBinding& norm,
     std::uint64_t first,std::uint32_t writer_rows,std::span<const HipQsaPoolRowDescriptor> rows,hipStream_t stream) {
     std::unique_ptr<HipQsaCommittedAccess> access;
-    if(pooled) access=owner->before_rewrite(predictor,raw,capacity*256U,1,norm,0,model,first,writer_rows,stream,true);
+    if(pooled) access=owner->before_rewrite(predictor,raw,capacity*qsa_shape::kPoolEntryBytes,1,norm,0,model,first,writer_rows,stream,true);
     QsaRowsScoreViews<Rows> score{};QsaRowsSelectViews<Rows> select{};std::uint32_t blocks=0;
     for(unsigned r=0;r<Rows;++r) {
         score.index_query[r]=rows[r].query;score.block_scores[r]=rows[r].scores;score.blocks[r]=rows[r].complete_blocks;
@@ -8230,7 +8301,7 @@ template<unsigned Rows> void qsa_committed_pool_probe(bool pooled,bool predictor
         auto& pool=*static_cast<QsaPrefillPool*>(access->storage());bind_qwen_pool(&pool,model);
         if(blocks>pool.valid) with_qwen_rotary(model,stream,[&](auto... source) {
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(block_pool_kernel<SmallWeightKind::f32,false,true,decltype(source)...>),
-                dim3(blocks-pool.valid),dim3(128),1024,stream,reinterpret_cast<const std::uint16_t*>(raw),pool.valid,128U,4U,
+                dim3(blocks-pool.valid),dim3(128),1024,stream,reinterpret_cast<const std::uint16_t*>(raw),pool.valid,qsa_shape::kIndexHeadDim,qsa_shape::kCompressRatio,
                 reinterpret_cast<const void*>(norm.address),model.rms_norm_epsilon,checked_u32(model.rotary_dim(),"probe rotary"),
                 model.rope_theta,nullptr,nullptr,0U,pool.packed,source...);
         });
@@ -8238,17 +8309,17 @@ template<unsigned Rows> void qsa_committed_pool_probe(bool pooled,bool predictor
         constexpr unsigned Reuse=Rows<4?Rows:4;
         const auto waves=(Rows/Reuse)*((blocks+31U)/32U);
         const bool tiled = qsa_decode_score_tile_enabled() &&
-            launch_qsa_decode_score_tile(score, static_cast<const std::uint16_t*>(pool.packed), blocks, 128U, stream);
+            launch_qsa_decode_score_tile(score, static_cast<const std::uint16_t*>(pool.packed), blocks, qsa_shape::kIndexHeadDim, stream);
         if (!tiled) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(block_score_pooled_rows_kernel<Rows,Reuse,std::uint16_t>),dim3((waves+7U)/8U),dim3(256),0,stream,
-            score,static_cast<const std::uint16_t*>(pool.packed),blocks,128U);
+            score,static_cast<const std::uint16_t*>(pool.packed),blocks,qsa_shape::kIndexHeadDim);
     } else if(blocks) with_qwen_rotary(model,stream,[&](auto... source) {
         if constexpr (Rows==1) {
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(block_score_kernel<SmallWeightKind::f32,decltype(source)...>),dim3(blocks),dim3(128),1024,stream,
-                rows[0].query,reinterpret_cast<const std::uint16_t*>(raw),4U,128U,4U,reinterpret_cast<const void*>(norm.address),
+                rows[0].query,reinterpret_cast<const std::uint16_t*>(raw),qsa_shape::kIndexHeads,qsa_shape::kIndexHeadDim,qsa_shape::kCompressRatio,reinterpret_cast<const void*>(norm.address),
                 model.rms_norm_epsilon,checked_u32(model.rotary_dim(),"probe rotary"),model.rope_theta,rows[0].scores,GraphSelectionArguments{},source...);
         } else {
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(block_score_rows_kernel<SmallWeightKind::f32,Rows,decltype(source)...>),dim3(blocks),dim3(128),1024,stream,
-                score,reinterpret_cast<const std::uint16_t*>(raw),4U,128U,4U,reinterpret_cast<const void*>(norm.address),
+                score,reinterpret_cast<const std::uint16_t*>(raw),qsa_shape::kIndexHeads,qsa_shape::kIndexHeadDim,qsa_shape::kCompressRatio,reinterpret_cast<const void*>(norm.address),
                 model.rms_norm_epsilon,checked_u32(model.rotary_dim(),"probe rotary"),model.rope_theta,source...);
         }
     });

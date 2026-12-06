@@ -1479,6 +1479,11 @@ int main() {
     auto teacher = parse({"decoder", "m", "1", "2", "3", "--generate", "1", "--teacher-forced-score"});
     expect(teacher.teacher_forced_score && !teacher.any_low_level_flag && teacher.logprob_token_ids.empty(),
         "teacher forcing has a separate bounded dynamic-label diagnostic intent");
+    auto prompt_teacher = parse({"decoder", "m", "1", "2", "--generate", "1", "--teacher-forced-score=prompt",
+        "--teacher-logits-file=fresh-logits.bin"});
+    expect(prompt_teacher.teacher_prompt_route && prompt_teacher.teacher_forced_score &&
+        !prompt_teacher.route_owned && !prompt_teacher.any_low_level_flag && !teacher.teacher_prompt_route,
+        "teacher prompt capture leaves the shared route resolver in charge and the legacy diagnostic stays explicit");
     auto spool_teacher = parse({"decoder", "m", "1", "2", "--generate", "1", "--teacher-forced-score", "--teacher-logits-file", "fresh-logits.bin"});
     expect(spool_teacher.teacher_logits_path == "fresh-logits.bin" && !spool_teacher.any_low_level_flag,
         "teacher full-logit spool preserves diagnostic intent without selecting a numerical recipe");

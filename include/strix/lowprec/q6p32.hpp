@@ -27,11 +27,13 @@ inline constexpr std::string_view kRegisterBIdentity = "q6p32-hip-register-b-k64
 struct Options {
     bool layers = false;
     bool selector = false;
+    bool tiled_selector = false;
 };
 
-[[nodiscard]] constexpr Options resolve(profile::Name tier, bool layers, bool selector) noexcept {
+[[nodiscard]] constexpr Options resolve(profile::Name tier, bool layers, bool selector,
+                                        bool tiled_selector = false) noexcept {
     const bool enabled = tier == profile::Name::fast || tier == profile::Name::turbo;
-    return {enabled && layers, enabled && selector};
+    return {enabled && layers, enabled && selector, enabled && selector && tiled_selector};
 }
 
 [[nodiscard]] constexpr bool supports_wmma(DeviceCaps caps, bool compatible_layout) noexcept {

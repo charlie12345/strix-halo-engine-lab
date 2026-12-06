@@ -1,3 +1,4 @@
+#include "moe_core/hip_bf16_dot2.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "moe_core/grouped_dispatch.hpp"
@@ -824,11 +825,9 @@ __global__ __launch_bounds__(32) void compare_dot2_wmma(const Dot2Input* cases, 
     const auto matrix = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, accum);
     const auto dot = [&](unsigned pair, float sum) {
         const auto i = 2U * pair;
-        const auto ai = std::uint32_t{test.a[i]} | (std::uint32_t{test.a[i + 1U]} << 16U);
-        const auto bi = std::uint32_t{test.b[i]} | (std::uint32_t{test.b[i + 1U]} << 16U);
-        float out;
-        asm volatile("v_dot2_f32_bf16 %0, %1, %2, %3" : "=v"(out) : "v"(ai), "v"(bi), "v"(sum));
-        return out;
+        const auto ai = strix::moe_core::pack_bf16_pair(test.a[i], test.a[i + 1U]);
+        const auto bi = strix::moe_core::pack_bf16_pair(test.b[i], test.b[i + 1U]);
+        return strix::moe_core::hip_bf16_dot2(ai, bi, sum);
     };
     float ascending = c, descending = c;
 #pragma unroll

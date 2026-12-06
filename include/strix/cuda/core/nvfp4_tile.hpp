@@ -25,6 +25,9 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "strix/model_data/qwen3_8_flash_next.hpp"
+#include "strix/model_data/qwen4_35b_a3b.hpp"
+
 #if defined(__CUDACC__)
 #define STRIX_NVFP4_TILE_HD __host__ __device__ __forceinline__
 #else
@@ -44,9 +47,23 @@ STRIX_NVFP4_TILE_HD std::uint32_t rows_padded(std::uint32_t rows) { return (rows
 // The RMSNorm-fused quantiser (norm_quantize_enqueue) keeps a row in 256 threads x <= 32 registers and in * 4 bytes of shared memory
 // (<= 32 KiB, under the 48 KiB static launch limit): rows of width kK * j up to 8192. Wider rows use rmsnorm + quantize_enqueue.
 inline constexpr std::uint32_t kNormQuantMaxIn = 8192;
-inline constexpr std::uint32_t kGatedNormHead = 128;  // head width of the gated (GDN) normaliser = cuda_core kGatedHead
-static_assert(kK % kGatedNormHead == 0, "norm_quantize_fits(in) implies whole gated-norm heads");
 STRIX_NVFP4_TILE_HD bool norm_quantize_fits(std::uint32_t in) { return in != 0 && in % kK == 0 && in <= kNormQuantMaxIn; }
+// The gated (GDN) RMSNorm + pack contract, a trait of the GDN value-head width (descriptor gdn.value_head_dim). fits() is
+// the check a caller binding this route applies: the runtime head width must equal the compiled one (else decline),
+// rows hold whole heads and fit the fused quantiser.
+template <std::uint32_t Head>
+struct GatedNormHead {
+    static_assert(Head != 0 && kK % Head == 0, "norm_quantize_fits(in) implies whole gated-norm heads");
+    static constexpr std::uint32_t head = Head;
+    static constexpr bool fits(std::uint32_t head_dim, std::uint32_t in) {
+        return head_dim == Head && in != 0 && in % kK == 0 && in <= kNormQuantMaxIn;
+    }
+};
+// The compiled instantiation: the value-head width of the described GDN models that bind this route (one width).
+using GatedNorm = GatedNormHead<static_cast<std::uint32_t>(::strix::model_data::qwen3_8_flash_next::gdn::value_head_dim)>;
+static_assert(::strix::model_data::qwen4_35b_a3b::gdn::value_head_dim == GatedNorm::head,
+              "every model binding the gated-norm route shares the compiled head width");
+inline constexpr std::uint32_t kGatedNormHead = GatedNorm::head;  // = cuda_core kGatedHead (checked by the kernel)
 STRIX_NVFP4_TILE_HD std::size_t x_tile_bytes(std::uint32_t rows_pad, std::uint32_t in) {
     return static_cast<std::size_t>(rows_pad / 8) * (in / kK) * kXRec;
 }

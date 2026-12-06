@@ -82,23 +82,39 @@ public:
         }
     }
 #if defined(__HIPCC__)
-    [[nodiscard]] q6p::Tensor prepare_selector_w6() {
-        if (target_->has_tensor_head())
-            return target_->tensor_weights_->head->w6_weights();
-        auto& packed = target_->selector_w6_head_;
+    [[nodiscard]] q6p::Tensor prepare_selector_w6(bool tiled) {
+        using Image = lowprec::hip_backend::w6::ResidentImage;
+        auto& canonical = target_->selector_w6_head_;
+        auto& panels = target_->selector_w6_tiled_head_;
+        if (target_->has_tensor_head()) {
+            const auto view = target_->tensor_weights_->head->w6_weights();
+            if (tiled && view.base && view.kind == q6p::Kind::q6p32) {
+                if (!panels) panels = Image::tile_device_q6p32(view, stream());
+                if (panels) return panels->view();
+            }
+            return view;
+        }
+        if (tiled && canonical) {
+            if (!panels) panels = Image::tile_device_q6p32(canonical->view(), stream());
+            return panels ? panels->view() : canonical->view();
+        }
+        auto& packed = tiled ? panels : canonical;
         if (!packed) {
-            using Image = lowprec::hip_backend::w6::ResidentImage;
+            const auto layout = tiled ? q6p::Kind::q6p32_tiled : q6p::Kind::q6p32;
             const auto& weights = target_->weights_;
             if (!weights.compact_head_bound() || weights.bf16_bound()) {
-                packed = Image::from_device_bf16(Model::unembed(weights), Model::output_vocabulary, Model::hidden_width, stream());
+                packed = Image::from_device_bf16(Model::unembed(weights), Model::output_vocabulary,
+                                                Model::hidden_width, stream(), layout);
             } else {
                 const auto& head = weights.compact_head();
                 if (head.storage == weight::kQ8WeightStorage && head.rows >= Model::output_vocabulary &&
                     head.columns == Model::hidden_width && head.row_bytes == weight::Q8Storage::row_bytes(Model::hidden_width))
-                    packed = Image::from_device_q8(head.bytes, Model::output_vocabulary, Model::hidden_width, stream());
+                    packed = Image::from_device_q8(head.bytes, Model::output_vocabulary, Model::hidden_width,
+                                                  stream(), layout);
             }
         }
-        return packed ? packed->view() : q6p::Tensor{};
+        if (packed) return packed->view();
+        return tiled ? prepare_selector_w6(false) : q6p::Tensor{};
     }
 #endif
     [[nodiscard]] static unsigned vocab_out() { return Model::output_vocabulary; }

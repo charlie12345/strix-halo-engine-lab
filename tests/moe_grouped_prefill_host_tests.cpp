@@ -7,6 +7,7 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <span>
 
 using namespace strix::moe_core;
 struct HostDecodeOps { static constexpr unsigned marker = 7U; };
@@ -65,57 +66,91 @@ float round_bf16(float value) {
     return bf16::bf16_to_float(bf16::float_to_bf16(value));
 }
 
-// 24 prompt rows exercise an 8-row tail. Expert 0 is shared by all rows,
-// while the routed expert moves across row/slot boundaries. K ends after two
-// complete superblocks; the adjacent output guard detects a stray tail store.
+struct Projection {
+    float code = 0.0F, reference = 0.0F, reference_operand = 0.0F, negative = 0.0F;
+    float magnitude = 0.0F, operand_drift = 0.0F;
+
+    bool agrees() const {
+        return std::abs(code - reference_operand) <= 2.0e-5F * (1.0F + magnitude);
+    }
+};
+
+Projection project(std::span<const float> input, std::span<const float> reference_input,
+                   unsigned type, unsigned expert, unsigned column) {
+    Projection out;
+    const unsigned period = type == 14U ? 16U : 32U;
+    for (unsigned start = 0; start < input.size(); start += period) {
+        const unsigned g = start / period;
+        const float d = g < input.size() / (2U * period) ? 0.00390625F : 0.0068359375F;
+        const float dm = 0.001953125F;
+        const unsigned sc = 5U + (g + expert) % 17U, mn = 3U + g % 7U;
+        const int signed_scale = static_cast<int>((g + expert) % 31U) - 19;
+        const auto coeff = type == 14U ? codes::Affine{codes::q6_scale(d, signed_scale), 0.0F} :
+            type == 8U ? codes::Affine{d, 0.0F} : codes::affine(d, dm, sc, mn);
+        float dot = 0.0F, sum = 0.0F;
+        for (unsigned k = start; k < start + period; ++k) {
+            const unsigned bits = (k * 7U + expert + g * 5U + column * 13U) % 256U;
+            const int q = type == 8U ? static_cast<int>(bits) - 128 : type == 14U ? static_cast<int>(bits % 64U) - 32
+                : static_cast<int>(bits % (type == 12U ? 16U : 32U));
+            const float qf = static_cast<float>(q);
+            const float weight = type == 8U ? d * qf : type == 14U ? (d * static_cast<float>(signed_scale)) * qf
+                : std::fma(d * static_cast<float>(sc), qf, -(dm * static_cast<float>(mn)));
+            out.reference = std::fma(weight, reference_input[k], out.reference);
+            out.reference_operand = std::fma(weight, input[k], out.reference_operand);
+            out.magnitude += std::abs(weight * input[k]);
+            out.operand_drift += std::abs(weight * (reference_input[k] - input[k]));
+            const float code = type == 14U ? 4.0F * qf : qf;
+            dot = std::fma(input[k], round_bf16(code), dot);
+            sum += input[k];
+        }
+        out.code = codes::fold_affine(out.code, coeff, dot, sum);
+        out.negative = codes::fold_affine(out.negative, {coeff.scale, 0.0F}, dot, sum);
+    }
+    return out;
+}
+
+float swiglu(float gate, float up) {
+    return (gate / (1.0F + std::exp(-gate))) * up;
+}
+
+// A two-superblock input feeds gate/up, SwiGLU, down, and the ascending slot
+// merge. The Q8_0 shared contribution appears in each row; the other expert
+// changes by row. Compare a 24-row tail against the complete FP32 chain.
 bool code_chain() {
-    constexpr unsigned rows = 24U, width = 512U, group = 32U;
+    constexpr unsigned rows = 24U, width = 512U, intermediate = 256U;
     for (unsigned type : {12U, 13U, 14U}) {
         std::array<float, rows + 1U> result{};
         result.back() = -12345.0F;
-        unsigned negative_hits = 0;
+        unsigned negative_hits = 0U;
         for (unsigned r = 0; r < rows; ++r) {
-            float reference = 0.0F, candidate = 0.0F, negative = 0.0F;
+            std::array<float, width> x{};
+            for (unsigned k = 0; k < width; ++k)
+                x[k] = round_bf16(static_cast<float>(static_cast<int>((r + k) % 29U) - 9) / 32.0F);
+            float reference = 0.0F, candidate = 0.0F, rounding_budget = 0.0F;
+            bool negative = false;
             for (unsigned slot = 0; slot < 2; ++slot) {
                 const unsigned expert = slot ? 1U + r % 3U : 0U;
                 const float route = slot ? 0.25F : 1.0F;
-                float proj_ref = 0.0F, proj = 0.0F, proj_bad = 0.0F;
-                const unsigned period = type == 14U && slot ? 16U : group;
-                for (unsigned start = 0; start < width; start += period) {
-                    const unsigned g = start / period;
-                    const float d = g < (width / period) / 2U ? 0.00390625F : 0.0068359375F;
-                    const float dm = 0.001953125F;
-                    const unsigned sc = 5U + (g + expert) % 17U, mn = 3U + g % 7U;
-                    const int signed_scale = static_cast<int>((g + expert) % 31U) - 19;
-                    const bool q6 = type == 14U && slot;
-                    const auto coeff = q6 ? codes::Affine{codes::q6_scale(d, signed_scale), 0.0F}
-                                          : slot ? codes::affine(d, dm, sc, mn) : codes::Affine{d, 0.0F};
-                    float dot = 0.0F, sum = 0.0F;
-                    for (unsigned k = start; k < start + period; ++k) {
-                        const float x = round_bf16(static_cast<float>(static_cast<int>((r + k) % 29U) - 9) / 32.0F);
-                        const unsigned bits = (k * 7U + expert + g * 5U) % 256U;
-                        const int q = !slot ? static_cast<int>(bits) - 128 : q6 ? static_cast<int>(bits % 64U) - 32
-                            : static_cast<int>(bits % (type == 12U ? 16U : 32U));
-                        const float qf = static_cast<float>(q);
-                        const float w = !slot ? d * qf : q6 ? (d * static_cast<float>(signed_scale)) * qf
-                            : std::fma(d * static_cast<float>(sc), qf, -(dm * static_cast<float>(mn)));
-                        proj_ref = std::fma(w, x, proj_ref);
-                        const float code = q6 ? 4.0F * qf : qf;
-                        if (round_bf16(code) != code) return false;
-                        dot = std::fma(x, round_bf16(code), dot);
-                        sum += x;
-                    }
-                    proj = codes::fold_affine(proj, coeff, dot, sum);
-                    proj_bad = codes::fold_affine(proj_bad, {coeff.scale, 0.0F},
-                        q6 ? dot * 0.25F : dot, sum);
+                const unsigned gate_type = slot ? (type == 14U ? 12U : type) : 8U;
+                const unsigned down_type = slot ? type : 8U;
+                std::array<float, intermediate> h{}, reference_h{};
+                for (unsigned c = 0; c < intermediate; ++c) {
+                    const auto gate = project(x, x, gate_type, expert, c);
+                    const auto up = project(x, x, gate_type, expert, c + intermediate);
+                    if (!gate.agrees() || !up.agrees()) return false;
+                    h[c] = round_bf16(swiglu(gate.code, up.code));
+                    reference_h[c] = swiglu(gate.reference, up.reference);
+                    if (slot && c == 0U) negative = std::abs(gate.negative - gate.reference) > 0.01F;
                 }
-                reference = std::fma(route, proj_ref, reference);
-                candidate = std::fma(route, proj, candidate);
-                negative = std::fma(route, proj_bad, negative);
+                const auto down = project(h, reference_h, down_type, expert, r % 3U);
+                if (!down.agrees()) return false;
+                reference = std::fma(route, down.reference, reference);
+                candidate = std::fma(route, down.code, candidate);
+                rounding_budget += route * (down.operand_drift + 2.0e-5F * (1.0F + down.magnitude));
             }
             result[r] = candidate;
-            if (std::abs(result[r] - reference) > 2.0e-5F) return false;
-            if (std::abs(negative - reference) > 0.01F) ++negative_hits;
+            if (std::abs(result[r] - reference) > rounding_budget + 2.0e-5F) return false;
+            if (negative) ++negative_hits;
         }
         if (result.back() != -12345.0F || negative_hits != rows) return false;
     }

@@ -900,7 +900,7 @@ void launch_typed(
     const ExecutionBufferAddress& input,
     const ExecutionBufferAddress& output,
     const ExecutionBufferAddress& temporary,
-    const SharedTensors& tensors) {
+    const SharedTensors& tensors, const float* routed_gate) {
     auto* workspace =
         reinterpret_cast<float*>(
             temporary.address);
@@ -909,8 +909,7 @@ void launch_typed(
     auto* up =
         workspace +
         config.intermediate_size;
-    auto* shared_gate =
-        up;
+    const float* shared_gate = routed_gate ? routed_gate : up;
 
     const auto* hidden =
         reinterpret_cast<const Storage*>(
@@ -984,14 +983,9 @@ void launch_typed(
         hipGetLastError(),
         "HIP shared-expert activation launch");
 
-    launch_scalar_by_kind(
-        weight_kind(
-            tensors.shared_gate.
-                manifest->ggml_type),
-        hidden,
-        *tensors.shared_gate.runtime,
-        config.hidden_size,
-        shared_gate);
+    if (!routed_gate)
+        launch_scalar_by_kind(weight_kind(tensors.shared_gate.manifest->ggml_type), hidden,
+            *tensors.shared_gate.runtime, config.hidden_size, up);
 
     if constexpr (std::is_same_v<Storage, std::uint16_t>) {
         if (dense) {
@@ -1142,6 +1136,10 @@ void launch_shared_expert(
     const auto& output = prepared.output;
     const auto& temporary = prepared.temporary;
     const auto& tensors = prepared.tensors;
+    const auto* handoff = context.shared_gate;
+    const auto* routed_gate = handoff && handoff->gate && handoff->hidden == input.address &&
+        handoff->route_step + 1U == context.step_id && handoff->stream == hip_execution_stream()
+        ? reinterpret_cast<const float*>(handoff->gate) : nullptr;
 
     switch (config.activation) {
     case HipActivationStorage::bf16:
@@ -1150,7 +1148,7 @@ void launch_shared_expert(
             input,
             output,
             temporary,
-            tensors);
+            tensors, routed_gate);
         return;
     case HipActivationStorage::fp32:
         launch_typed<float>(
@@ -1158,7 +1156,7 @@ void launch_shared_expert(
             input,
             output,
             temporary,
-            tensors);
+            tensors, routed_gate);
         return;
     }
     throw std::logic_error(
@@ -2776,6 +2774,13 @@ void mtp_shared_prepare(const MtpNativeContext& c){
     }
 }
 }
+void shared_gate_fixture_scalar(const std::uint16_t* hidden, const float* gate,
+    std::uint32_t width, float* output) {
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(scalar_projection_kernel<std::uint16_t, WeightKind::f32>),
+        dim3(1U), dim3(kThreads), 0, nullptr, hidden, gate, width, output);
+    check_hip(hipGetLastError(), "router gate fixture scalar");
+}
+
 void preflight_hip_mtp_shared_expert(const MtpNativeContext& c){mtp_shared_prepare(c);}
 void launch_hip_mtp_shared_expert(const MtpNativeContext& c,void* raw_stream){
     mtp_shared_prepare(c);

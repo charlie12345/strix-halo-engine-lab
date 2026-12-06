@@ -583,6 +583,30 @@ void test_image_prompt_plan() {
     CHECK(plan.positions[first] == (std::array<std::int64_t, 3>{8, 8, 9}));
     for (unsigned j = 0; j < 32U; ++j)
         CHECK(table[first * 64U + 2U * j] == native[static_cast<std::size_t>(plan.positions[first][axis[j]]) * 64U + 2U * j]);
+
+    // Override boundary (graph mode): KV rows 15, 16 (text after image B) and every decode row are native, so the
+    // overrides cover rows [0, 15), rounded up to the pooled group of 4 -> 16.
+    CHECK(plan.native_from() == 15 && plan.override_until(4) == 16 && plan.override_until(1) == 15);
+    for (std::uint64_t p = plan.native_from(); p < plan.positions.size(); ++p) {
+        const auto v = static_cast<std::int64_t>(p);
+        CHECK(plan.positions[p] == (std::array<std::int64_t, 3>{v, v, v}));
+    }
+    CHECK(vision::ImagePromptPlan{}.native_from() == 0 && vision::ImagePromptPlan{}.override_until(4) == 0);
+
+    // Prefix cache key: rows before native_from() leave the vocabulary (bit 31) and depend on the images; later rows
+    // are the tokens. Same plan -> same key; other rows or positions -> another key; text only -> the tokens.
+    const auto key = vision::image_cache_key(plan);
+    CHECK(key.size() == plan.tokens.size());
+    for (std::size_t p = 0; p < key.size(); ++p) CHECK(p < 15 ? (key[p] & 0x80000000U) != 0 : key[p] == plan.tokens[p]);
+    CHECK(vision::image_cache_key(plan) == key);
+    auto other = plan;
+    other.rows[7] ^= 1U;
+    const auto key2 = vision::image_cache_key(other);
+    for (std::size_t p = 0; p < 15; ++p) CHECK(key2[p] != key[p]);
+    auto moved = plan;
+    moved.positions[4][2] += 1;
+    CHECK(vision::image_cache_key(moved)[0] != key[0]);
+    CHECK(vision::image_cache_key(vision::plan_image_prompt(text, std::span<const vision::ImageRowsInput>{}, b, 8)) == text);
 }
 
 }  // namespace

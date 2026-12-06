@@ -404,6 +404,13 @@ class CudaQwenEngine final : public serve::GenerationEngine {
         return {};
 #endif
     }
+    static std::uint64_t image_pool_group() {
+#if defined(STRIX_QWEN_VISION_SERVE)
+        return strix::qwen_vision::qwen4_pool_group();
+#else
+        return 1;
+#endif
+    }
 public:
     CudaQwenEngine(qp::Prefill& engine, const Options& o, px::Cache& cache, serve::ArgmaxConstraintRequests& constraints)
         : e_(engine), o_(o), cache_(cache), constraints_(constraints) {}
@@ -412,7 +419,9 @@ public:
         serve::GenerationStats st;
         st.prompt_tokens = job.prompt.size();
         // Image prompts (--vision): the virtual ids resolve to vocabulary ids and the shared CUDA image hooks (rows
-        // splice, per-row rotary) live for this request only; the prefix cache is off with --vision.
+        // splice, per-row rotary) live for this request only. The prefix cache keys an image prompt by
+        // vision::image_cache_key (image digest and positions mixed into every row before the native rows), so it
+        // shares a prefix only with the same images at the same positions and never with a text prompt.
         strix::vision::ImagePromptPlan image_plan;
         if (job.embeds) {
 #if defined(STRIX_QWEN_VISION_SERVE)
@@ -429,7 +438,10 @@ public:
             throw serve::GenerationRequestError(st, "image input is not built into this server");
 #endif
         }
-        const qp::ScopedImagePrompt image_scope(e_, image_plan, image_axis());
+        const qp::ScopedImagePrompt image_scope(e_, image_plan, image_axis(), image_pool_group());
+        std::vector<std::uint32_t> image_key;
+        if (!image_plan.empty()) image_key = strix::vision::image_cache_key(image_plan);
+        const std::vector<std::uint32_t>& cache_key = image_plan.empty() ? job.prompt : image_key;
         std::optional<strix::TokenSampler> sampler;
         if (job.sampling.temperature != 0.0) {
             if (!supports_sampling()) {
@@ -479,14 +491,14 @@ public:
         double prefix_restore_ms = 0, prefix_capture_ms = 0;
         if (!cache_.enabled()) e_.run(job.prompt, n - 1, [](const qp::Piece&) {});
         else {
-            auto prefilled = cache_.restore(e_, 0, job.prompt, prefix_restore_ms);
+            auto prefilled = cache_.restore(e_, 0, cache_key, prefix_restore_ms);
             st.cached_tokens = prefilled;
             const auto points = cache_.plan(job, prefilled);
             while (prefilled < n - 1) {
                 const auto rows = px::clip_chunk(prefilled, UINT32_MAX, points.stops);
                 prefilled = e_.prefill_chunk(0, job.prompt, n - 1, prefilled, rows);
                 if (job.cache_retention != serve::CacheRetention::no_store && points.publishes(prefilled))
-                    prefix_capture_ms += cache_.capture(e_, 0, job.prompt, prefilled, points.intermediate(prefilled));
+                    prefix_capture_ms += cache_.capture(e_, 0, cache_key, prefilled, points.intermediate(prefilled));
             }
         }
         const auto t1 = Clock::now();
@@ -624,7 +636,7 @@ public:
             if (!deliver(verified.first(keep))) break;
         }
         st.decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - t1).count();
-        if (st.finish != "cancelled") cache_.capture_reply(e_, 0, job.prompt, emitted);
+        if (st.finish != "cancelled") cache_.capture_reply(e_, 0, cache_key, emitted);
         char head[200];
         std::snprintf(head, sizeof(head), "{\"engine\":\"cuda-qwen-a8\",\"mtp_depth\":%u,\"tokens_per_cycle\":%.3f,\"prefill_ms\":%.2f,\"decode_ms\":%.2f,\"ids\":[",
                       mtp ? depth : 0U, st.cycles ? static_cast<double>(st.generated_tokens) / static_cast<double>(st.cycles) : 0.0,
@@ -1561,8 +1573,8 @@ int main(int argc, char** argv) {
 #if defined(STRIX_QWEN_VISION_SERVE)
         std::unique_ptr<strix::qwen_vision::ServeVisionStack> vision_stack;
         if (!o.vision.empty()) {
-            if (o.http_slots != 1 || o.prefix.enabled)
-                throw std::invalid_argument("--vision serves on one slot without the prefix cache (--http-slots 1 --prefix-cache off)");
+            if (o.http_slots != 1)
+                throw std::invalid_argument("--vision serves on one slot (--http-slots 1)");
             vision_stack = strix::qwen_vision::make_serve_vision_stack(o.vision,
                 [&tokenizer](const std::string& text) { return tokenizer->encode(text); }, static_cast<std::uint32_t>(engine.hidden_size()),
                 config.vision.media.limits,
@@ -1574,7 +1586,7 @@ int main(int argc, char** argv) {
                     return e;
                 });
             config.vision.adapters = {vision_stack->bridge};
-            config.vision.on_epoch = [](std::uint64_t) {};  // image requests store nothing in a cache
+            config.vision.on_epoch = [](std::uint64_t) {};  // image prefixes are keyed by content (image_cache_key)
             std::cerr << "strix-cuda-qwen-serve: vision on (" << vision_stack->encoder->arithmetic() << " tower)" << std::endl;
         }
 #else

@@ -24,6 +24,10 @@ namespace strix::qwen_vision {
     return {{static_cast<unsigned>(md::rope::sections[0]), static_cast<unsigned>(md::rope::sections[1]),
              static_cast<unsigned>(md::rope::sections[2])}, md::rope::interleaved};
 }
+// Rows of a pooled index-key group (the image overrides cover every group that starts before the plan's native rows).
+[[nodiscard]] inline std::uint64_t qwen4_pool_group() {
+    return static_cast<std::uint64_t>(model_data::qwen4_35b_a3b::indexer::compress_ratio);
+}
 // The axis of each of the 32 rotary pairs (rotary width 64).
 [[nodiscard]] inline std::array<std::uint8_t, 32> qwen4_rotary_axis() { return vision::mrope_axis_table<32>(qwen4_mrope_sections()); }
 

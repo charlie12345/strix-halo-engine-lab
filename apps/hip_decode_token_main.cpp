@@ -3628,13 +3628,12 @@ static int run_decode_entry(
     // --image-rows: the images of the prompt for the whole run (shared image prompt hooks, Qwen spec binding).
     std::unique_ptr<strix::HipImagePrompt> image_prompt;
     if (!options.image_rows.empty()) {
-        if (graph_mode) throw std::invalid_argument("--image-rows runs with --execution-mode eager");
         if (model.qwen_rotary_table) throw std::invalid_argument("--image-rows needs the native rotary (no YaRN)");
         const auto binding = strix::qwen_vision::qwen4_image_prompt_binding();
         if (binding.width != model.hidden_size) throw std::invalid_argument("--image-rows: the model is not the bound Qwen4 width");
         const auto plan = strix::vision::plan_image_rows_files(options.image_rows, options.tokens, binding, options.context_tokens);
         const strix::HipImageRotary rotary{strix::qwen_vision::qwen4_rotary_axis(), model.rope_theta,
-                                           static_cast<std::uint32_t>(model.rotary_dim())};
+                                           static_cast<std::uint32_t>(model.rotary_dim()), strix::qwen_vision::qwen4_pool_group()};
         image_prompt = std::make_unique<strix::HipImagePrompt>(plan, &rotary);
         for (const auto& span : plan.spans)
             std::fprintf(stderr, "image rows: %u rows at prompt index %llu\n", span.count, static_cast<unsigned long long>(span.first));
@@ -5130,7 +5129,6 @@ static int run_decode_entry(
         // per-row rotary), bound to the Qwen spec; nothing of an image request enters a prefix or session cache.
         if (!options.vision_projector.empty()) {
             if (!options.http_serve || batch_slots) throw std::invalid_argument("--vision serves on the single-request --http-serve route");
-            if (graph_mode) throw std::invalid_argument("--vision runs with --execution-mode eager");
             if (model.qwen_rotary_table) throw std::invalid_argument("--vision needs the native rotary (no YaRN)");
             if (prefix_state || rtx_state_session || options.session_management_requested)
                 throw std::invalid_argument("--vision: run without the prefix state cache, state import and sessions");
@@ -5140,7 +5138,7 @@ static int run_decode_entry(
                 const auto plan = strix::vision::plan_image_prompt(ids, table, strix::qwen_vision::qwen4_image_prompt_binding(), context);
                 tokens = plan.tokens;
                 const strix::HipImageRotary rotary{strix::qwen_vision::qwen4_rotary_axis(), model.rope_theta,
-                                                   static_cast<std::uint32_t>(model.rotary_dim())};
+                                                   static_cast<std::uint32_t>(model.rotary_dim()), strix::qwen_vision::qwen4_pool_group()};
                 return std::make_shared<strix::HipImagePrompt>(plan, &rotary);
             };
 #if defined(STRIX_QWEN_VISION_SERVE)
@@ -5343,7 +5341,11 @@ static int run_decode_entry(
                 }
                 throw;
             }
-        } else if (graph) static_cast<void>(graph->execute(session, token));
+        } else if (graph && !(strix::active_hip_image_prompt() &&
+                              strix::active_hip_image_prompt()->release_at(session.next_position)))
+            // graph mode: rows under an image prompt's overrides run eager below; from override_until() the prompt is
+            // released (bitwise native) and the native graph replays. Text runs: no prompt, unchanged.
+            static_cast<void>(graph->execute(session, token));
         else if (prepared_eager) static_cast<void>(strix::execute_prepared_serial_token(
             *prepared_eager, session, resources, token, dispatcher));
         else static_cast<void>(strix::execute_serial_token(compiled, session, resources, token, dispatcher));

@@ -13,7 +13,9 @@ namespace strix::cuda::qwen_prefill {
 
 class ScopedImagePrompt {
 public:
-    ScopedImagePrompt(Prefill& engine, const vision::ImagePromptPlan& plan, const std::array<std::uint8_t, 32>& axis)
+    // pool_group: rows of a pooled key group (the overrides cover every group that starts before the native rows).
+    ScopedImagePrompt(Prefill& engine, const vision::ImagePromptPlan& plan, const std::array<std::uint8_t, 32>& axis,
+                      std::uint64_t pool_group)
         : engine_(engine), axis_(axis) {
         if (plan.empty()) return;
         std::vector<cuda_core::ImageRowSplice::Span> spans;
@@ -21,7 +23,7 @@ public:
         active_ = true;
         try {
             engine_.set_image_rows(plan.rows.data(), plan.image_rows(), plan.width, spans, plan.token);
-            if (!plan.positions.empty()) engine_.set_rotary_rows(plan.positions, axis_);
+            if (!plan.positions.empty()) engine_.set_rotary_rows(plan.positions, axis_, plan.override_until(pool_group));
         } catch (...) {
             clear();
             throw;
@@ -37,7 +39,7 @@ private:
     void clear() {
         if (!active_) return;
         active_ = false;
-        engine_.set_rotary_rows({}, axis_);
+        engine_.set_rotary_rows({}, axis_, 0);
         engine_.set_image_rows(nullptr, 0, 0, {}, 0);
     }
     Prefill& engine_;

@@ -464,7 +464,26 @@ struct Prefill::Impl : BlockFields {
     std::function<void(std::uint32_t)> after_layer;        // called (host) after layer l's launches of a block
     am::Tables tables{};
     qsa::RopeTable* rope = nullptr;
-    qsa::RopeTable* rope_native = nullptr;             // set_rotary_rows: the native table while `rope` is a gathered copy
+    qsa::RopeTable* rope_rows = nullptr;               // set_rotary_rows: the gathered per-row table (eager blocks only)
+    std::uint64_t rope_rows_until = 0;                 // blocks with a row below this read rope_rows (override_until)
+    // An eager block that reaches below rope_rows_until reads the gathered table; graphs never capture it (verify_cohort
+    // runs such windows eager), so every captured graph keeps the native table.
+    struct RopeRowsBlock {
+        Impl& m;
+        qsa::RopeTable* native;
+        RopeRowsBlock(Impl& impl, const Segment* seg, std::uint32_t count) : m(impl), native(impl.rope) {
+            if (!m.rope_rows) return;
+            for (std::uint32_t i = 0; i < count; ++i)
+                if (seg[i].p0 < m.rope_rows_until) { m.rope = m.rope_rows; break; }
+        }
+        ~RopeRowsBlock() { m.rope = native; }
+    };
+    [[nodiscard]] bool image_window(const Segment* seg, std::uint32_t count) const {
+        if (!rope_rows && !image_rows.active()) return false;
+        for (std::uint32_t i = 0; i < count; ++i)
+            if (seg[i].p0 < std::max(rope_rows_until, image_rows.until())) return true;
+        return false;
+    }
     cuda_core::ImageRowSplice image_rows;              // set_image_rows
     weight::WeightMap source_weights;
     std::vector<weight::LegacyConversion> source_conversions;
@@ -521,7 +540,7 @@ struct Prefill::Impl : BlockFields {
         if (mtp_stash_next) cudaFree(mtp_stash_next);
         if (gdn_replay) cudaFree(gdn_replay);
         if (gdn_replay_pinned) cudaFreeHost(gdn_replay_pinned);
-        if (rope_native) { cudaFree(rope); rope = rope_native; }  // set_rotary_rows left a gathered table
+        if (rope_rows) cudaFree(rope_rows);  // set_rotary_rows left a gathered table
     }
     std::size_t graph_cap = 512;                   // layouts up to 16 rows (C8 with 1-draft windows: 256)
     std::uint64_t graph_clock = 0, graph_captures = 0, graph_replays = 0, graph_evictions = 0, eager_windows = 0;
@@ -1816,22 +1835,22 @@ void Prefill::set_image_rows(const std::uint16_t* rows, std::uint64_t total_rows
                      m.cfg.max_positions, m.stream);
 }
 
-void Prefill::set_rotary_rows(std::span<const std::array<std::int64_t, 3>> positions, const std::array<std::uint8_t, 32>& axis) {
+void Prefill::set_rotary_rows(std::span<const std::array<std::int64_t, 3>> positions, const std::array<std::uint8_t, 32>& axis,
+                              std::uint64_t until) {
     auto& m = *impl_;
-    if (m.rope_native) {  // drop a previous gathered table
+    if (m.rope_rows) {  // drop a previous gathered table
         ck(cudaStreamSynchronize(m.stream), "rotary rows clear");
-        ck(cudaFree(m.rope), "rotary rows free");
-        m.rope = m.rope_native;
-        m.rope_native = nullptr;
+        ck(cudaFree(m.rope_rows), "rotary rows free");
+        m.rope_rows = nullptr;
+        m.rope_rows_until = 0;
     }
-    if (positions.empty()) return;
-    if (m.use_graphs) throw std::invalid_argument("per-row rotary rows run eager only (STRIX_QRTX_GRAPHS=0)");
-    // MTP stays bound: its rows keep the native table and token embeddings, so over an image span they only change
-    // which drafts are proposed; the target verifies every token.
-    auto* gathered = static_cast<qsa::RopeTable*>(
+    if (positions.empty() || until == 0) return;
+    // Graphs stay on: blocks below `until` run eager on the gathered table (RopeRowsBlock), later rows are native bit for
+    // bit and replay the native graphs. MTP drafts keep the native table and token embeddings, so over an image span they
+    // only change which drafts are proposed; the target verifies every token.
+    m.rope_rows = static_cast<qsa::RopeTable*>(
         cuda_core::gather_rotary_rows(m.rope, sizeof(qsa::RopeTable), m.cfg.max_positions, positions, axis, m.stream));
-    m.rope_native = m.rope;
-    m.rope = gathered;
+    m.rope_rows_until = std::min<std::uint64_t>(until, m.cfg.max_positions);
 }
 
 std::uint32_t Prefill::hidden_size() const noexcept { return static_cast<std::uint32_t>(kHidden); }
@@ -1882,6 +1901,7 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
         throw std::runtime_error("prefill: tiered exchange is poisoned; recreate engine");
     }
     NvtxScope nv;
+    const RopeRowsBlock rope_rows_block(*this, seg, count);  // image prompt rows: eager blocks only (null for text runs)
     // TURBO onfly: decode windows (every row count, so a session's bits never depend on its cohort) read the NVFP4
     // images; prefill blocks keep Q8_0. No registration (exact / FAST): no route changes.
     std::uint32_t rows = 0;  // all rows of the block
@@ -2828,13 +2848,15 @@ std::vector<StepResult> Prefill::verify_cohort(const std::vector<CohortRows>& co
                 static_cast<std::uint32_t>(s.window_position), static_cast<std::uint32_t>(s.capacity),
                 s.conv_before, s.gdn_state, s.gdn_conv, s.gdn_other);
         }
-        auto it = m.use_graphs ? m.graphs.find(key) : m.graphs.end();
+        // a window with rows under an image prompt's overrides runs eager (its rows read the gathered table / spliced rows)
+        const bool graphs = m.use_graphs && !m.image_window(segs.data(), n);
+        auto it = graphs ? m.graphs.find(key) : m.graphs.end();
         std::uint32_t* seen = nullptr;
-        if (m.use_graphs && it == m.graphs.end()) {
+        if (graphs && it == m.graphs.end()) {
             if (m.warmed.size() > 16 * m.graph_cap && !m.warmed.count(key)) m.warmed.clear();
             seen = &m.warmed[key];
         }
-        if (!m.use_graphs || (it == m.graphs.end() && *seen == 0)) {
+        if (!graphs || (it == m.graphs.end() && *seen == 0)) {
             // eager (also the warm-up before the first capture of this key)
             m.window_prologue(segs.data(), n);
             m.run_block(segs.data(), n, pad);

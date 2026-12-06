@@ -8,6 +8,7 @@
 
 #include "dflash_math.hpp"
 #include "strix/attn/cache_rows.hpp"
+#include "strix/attn/prepared_lanes.hpp"
 #include "strix/exec/draft_graph.hpp"
 #include "strix/spec/draft/pick_confidence.hpp"
 #include "strix/spec/round_frontier.hpp"
@@ -476,8 +477,10 @@ struct TapSlice {
     unsigned offset, position;
 };
 
+// A by-value launch argument; the capacity is the block lane band, so one C64 context batch (one slice per lane, plus
+// the slice a chunk boundary splits) widens, rotates and stores in one launch each instead of four.
 struct TapBlock {
-    static constexpr unsigned capacity = 16U;
+    static constexpr unsigned capacity = attn::lanes::kMaxPreparedBf16BlockLanes;
     TapSlice slices[capacity];
     unsigned count, rows;
 

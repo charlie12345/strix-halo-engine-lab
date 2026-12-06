@@ -60,8 +60,14 @@ struct DeviceLaneCaches {
 // Bounded so that a launch block travels as a kernel argument (graph-capturable, no descriptor upload).
 inline constexpr unsigned kMaxPreparedBf16Lanes = 16U;
 
-[[nodiscard]] constexpr unsigned launch_count(std::size_t lanes) noexcept {
-    return static_cast<unsigned>((lanes + kMaxPreparedBf16Lanes - 1U) / kMaxPreparedBf16Lanes);
+// Lane band of the unsplit bidirectional block family (the drafter block store and flash): each grid slice runs the
+// single-lane body of its own lane, so the band changes the launch count and never a lane's bits. 64 descriptors keep
+// the launch block a by-value kernel argument under the 4 KiB parameter bound shared by CUDA and HIP.
+inline constexpr unsigned kMaxPreparedBf16BlockLanes = 64U;
+inline constexpr std::size_t kLaunchArgumentBytes = 4096U;
+
+[[nodiscard]] constexpr unsigned launch_count(std::size_t lanes, unsigned band = kMaxPreparedBf16Lanes) noexcept {
+    return band == 0U ? 0U : static_cast<unsigned>((lanes + band - 1U) / band);
 }
 
 // Lanes [first, first + count) of launch `index`, in caller order (= packed image rows).
@@ -70,23 +76,30 @@ struct LaunchRange {
     unsigned count = 0;
 };
 
-[[nodiscard]] constexpr LaunchRange launch_range(std::size_t lanes, unsigned index) noexcept {
-    const auto first = std::size_t{index} * kMaxPreparedBf16Lanes;
-    if (first >= lanes) return {lanes, 0U};
+[[nodiscard]] constexpr LaunchRange launch_range(std::size_t lanes, unsigned index,
+                                                 unsigned band = kMaxPreparedBf16Lanes) noexcept {
+    const auto first = std::size_t{index} * band;
+    if (band == 0U || first >= lanes) return {lanes, 0U};
     const auto left = lanes - first;
-    return {first, static_cast<unsigned>(left < kMaxPreparedBf16Lanes ? left : kMaxPreparedBf16Lanes)};
+    return {first, static_cast<unsigned>(left < band ? left : band)};
 }
 
 // One launch's lanes, passed by value: lane i of the block is packed image row first_row + i.
-struct LaneBlock {
-    PreparedBf16Lane lane[kMaxPreparedBf16Lanes];
+template <unsigned Band>
+struct LaneBlockOf {
+    static constexpr unsigned band = Band;
+    PreparedBf16Lane lane[Band];
     unsigned count;
     unsigned first_row;
 };
+using LaneBlock = LaneBlockOf<kMaxPreparedBf16Lanes>;
+using BlockLaneBlock = LaneBlockOf<kMaxPreparedBf16BlockLanes>;
+static_assert(sizeof(BlockLaneBlock) + 512U <= kLaunchArgumentBytes, "the block lane band must stay a kernel argument");
 
-[[nodiscard]] inline LaneBlock make_block(std::span<const PreparedBf16Lane> lanes, unsigned index) noexcept {
-    LaneBlock block{};
-    const auto range = launch_range(lanes.size(), index);
+template <unsigned Band = kMaxPreparedBf16Lanes>
+[[nodiscard]] inline LaneBlockOf<Band> make_block(std::span<const PreparedBf16Lane> lanes, unsigned index) noexcept {
+    LaneBlockOf<Band> block{};
+    const auto range = launch_range(lanes.size(), index, Band);
     for (unsigned i = 0; i < range.count; ++i) block.lane[i] = lanes[range.first + i];
     block.count = range.count;
     block.first_row = static_cast<unsigned>(range.first);

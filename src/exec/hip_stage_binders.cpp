@@ -41,9 +41,23 @@ constexpr HipBinderName kHy4[] = {
     {"strix::enqueue_hip_greedy_rows", "index"},
 };
 
+// models/spec/inkling2-mini.toml: the rows its call-group leaders lower to (hip_binders_inkling2.cpp kLeaders) and its
+// native copies. The members of a group are kernels = 0 stages and need no row.
+constexpr HipBinderName kInkling2[] = {
+    {"strix::core::enqueue_hip_bf16_embedding_rows", "bf16"},         // embed (+ embed_norm)
+    {"native", "copy"},                                               // entry save / restore, boundary, block
+    {"strix::core::residual_mix::launch_mix", "bank_softmax.r1"},     // attn_read, moe_read, readout groups
+    {"strix::core::residual_mix::launch_normalize", "r1"},            // query_input (layer 0 attn_input group)
+    {"strix::core::fma_rows::enqueue_bf16_rows", "tight.fp32_store"},  // qkv (attention group)
+    {"strix::core::residual_mix::launch_controller", "r1"},           // capture_pass
+    {"strix::core::enqueue_bf16_softcap_head", "bf16.softcap"},       // head (+ softcap)
+    {"strix::enqueue_hip_greedy_rows", "index"},                      // pick
+};
+
 } // namespace
 
 std::span<const HipBinderName> hy4_binder_launchers() noexcept { return kHy4; }
+std::span<const HipBinderName> inkling2_binder_launchers() noexcept { return kInkling2; }
 
 std::vector<HipStageBinder> name_only_binders(std::span<const HipBinderName> names) {
     std::vector<HipStageBinder> out;

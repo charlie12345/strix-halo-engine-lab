@@ -1,7 +1,8 @@
 # TOML spec execution: models/spec/*.toml lowered onto the backend catalogue (src/exec/lowering.cpp), the HIP stage
 # resolver (host) and the HIP executor of compiled spec programs (src/exec/executor_hip.hip).
 if(TARGET strix_model_decl AND TARGET strix_exec_catalog)
-    add_library(strix_exec_lowering STATIC src/exec/lowering.cpp src/exec/hip_stage_resolver.cpp src/exec/hip_stage_binders.cpp)
+    add_library(strix_exec_lowering STATIC src/exec/lowering.cpp src/exec/hip_stage_resolver.cpp src/exec/hip_stage_binders.cpp
+        src/exec/hip_binders_inkling2.cpp)
     target_include_directories(strix_exec_lowering PUBLIC include PRIVATE src)
     target_link_libraries(strix_exec_lowering PUBLIC strix_exec_catalog strix_model_decl)
     strix_target_warnings(strix_exec_lowering)
@@ -9,7 +10,7 @@ if(TARGET strix_model_decl AND TARGET strix_exec_catalog)
     if(BUILD_TESTING)
         add_executable(strix-exec-decl-lowering-tests tests/exec/decl_lowering_tests.cpp)
         target_include_directories(strix-exec-decl-lowering-tests PRIVATE src)
-        target_link_libraries(strix-exec-decl-lowering-tests PRIVATE strix_exec_lowering)
+        target_link_libraries(strix-exec-decl-lowering-tests PRIVATE strix_exec_lowering strix_exec)
         strix_target_warnings(strix-exec-decl-lowering-tests)
         add_test(NAME strix-exec-decl-lowering-tests COMMAND strix-exec-decl-lowering-tests "${CMAKE_CURRENT_SOURCE_DIR}")
         set_tests_properties(strix-exec-decl-lowering-tests PROPERTIES LABELS "host;cpu;plan" TIMEOUT 30)
@@ -38,6 +39,18 @@ if(TARGET strix_model_decl AND TARGET strix_exec_catalog)
                 -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee)
             target_link_libraries(strix_exec_hip_hy4 PUBLIC strix_exec_hip strix_hy4_hip)
             strix_target_warnings(strix_exec_hip_hy4)
+        endif()
+        # inkling2-mini: the walk of production calls the spec binders forward to, with the resident forward's flags.
+        if(TARGET strix_inkling2_resident_hip AND TARGET strix-inkling2-mini-hip)
+            add_library(strix_exec_hip_inkling2 STATIC src/exec/hip_inkling2_walk.hip)
+            get_target_property(_ink_walk_options strix-inkling2-mini-hip COMPILE_OPTIONS)
+            set_target_properties(strix_exec_hip_inkling2 PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON
+                                  HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+            target_include_directories(strix_exec_hip_inkling2 PUBLIC include src)
+            target_compile_options(strix_exec_hip_inkling2 PRIVATE ${_ink_walk_options})
+            target_link_libraries(strix_exec_hip_inkling2 PUBLIC strix_exec_hip strix_inkling2_resident_hip strix_tiled_core
+                strix_hip_runtime strix_inkling2_mini_checkpoint strix_core strix_serve strix_device_hip)
+            strix_target_warnings(strix_exec_hip_inkling2)
         endif()
     endif()
 endif()

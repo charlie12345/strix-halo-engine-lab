@@ -3,7 +3,8 @@
 // typed arguments of the existing shared launcher a lowered stage names (src/exec/lowering.cpp, data/catalog/
 // hip_decode.toml), in the call form of the production forward of its model:
 //   hy4-flash      src/hy4/hip/hy4_hip_forward.hip (Impl::step / engram / site / attention / index_* / ffn, the head)
-//   inkling2-mini  src/inkling2/inkling2_mini_{dense,attention_prepare,moe}_hip.hpp (the resident forward's HIP adapter)
+//   inkling2-mini  src/inkling2/inkling2_mini_resident_forward.hpp run / run_layer on MiniForwardBackend: one binder per
+//                  spec call group, forwarding to the production call (hip_binders_inkling2.hpp, hip_inkling2_walk.hpp)
 // No new kernel: a binder only fills the launcher's view from the engine's loaded pack, its arena and its state.
 //
 // Bind time vs enqueue time. Arena buffers, weights and state pointers are resolved when the Program is compiled and
@@ -14,7 +15,7 @@
 // prefix_select, group_close) exactly as the declaration's `pos` stages.
 //
 // This header is host-only: the launcher tables let a host test check that every lowered stage of a spec has a
-// binder; the binders themselves are built in HIP translation units (hip_binders_hy4.hip, hip_binders_inkling2.hip).
+// binder; the binders themselves are built in hip_binders_hy4.hip (HIP) and hip_binders_inkling2.cpp (host: it forwards to calls).
 #include "executor_hip.hpp"
 
 #include <cstdint>

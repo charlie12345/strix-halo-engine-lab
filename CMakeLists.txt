@@ -7431,7 +7431,7 @@ endif()
 # Session compatibility uses checkpoint loaders and serving JSON, outside the CUDA replica.
 if(NOT STRIX_CUDA_DS41_ONLY)
     add_library(strix_ds41_session STATIC src/deepseek41_session_cache.cpp)
-    target_link_libraries(strix_ds41_session PUBLIC strix_ds41_runtime strix_ds41_trellis strix_ds41_native_fp8 strix_state_cache)
+    target_link_libraries(strix_ds41_session PUBLIC strix_ds41_runtime strix_ds41_trellis strix_ds41_native_fp8 strix_state_cache strix_session)
     strix_target_warnings(strix_ds41_session)
     if(NOT MSVC)
         target_compile_options(strix_ds41_session PRIVATE -ffp-contract=off)

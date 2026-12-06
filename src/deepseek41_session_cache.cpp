@@ -654,7 +654,8 @@ SessionCheckpoint deserialize_session(std::span<const std::uint8_t> bytes, const
 
 PrefixCache::Sessions::Sessions(SessionCompat c, std::uint32_t rank, std::uint64_t budget, std::filesystem::path dir,
     std::uint64_t max_parked, std::uint64_t disk_budget)
-    : compat_(std::move(c)), rank_(rank), budget_(budget), max_parked_(max_parked), disk_budget_(disk_budget), dir_(std::move(dir)) {
+    : compat_(std::move(c)), rank_(rank), budget_(budget), disk_budget_(disk_budget), dir_(std::move(dir)),
+      ram_(budget, max_parked) {
     if (rank > 1 || !budget || !max_parked)
         fail("rank must be 0/1 and host budget must be nonzero");
     compat_.fields["rank"] = std::to_string(rank);
@@ -672,8 +673,7 @@ std::filesystem::path PrefixCache::Sessions::manifest(const std::string &id) con
     return dir_ / (id + ".rank" + std::to_string(rank_) + ".group");
 }
 void PrefixCache::Sessions::capture(const SessionCheckpoint &c, const SessionExchange &exchange) {
-    SessionBytes mine;
-    std::map<std::string, Entry> staged;
+    SessionBytes mine, staged;
     bool ok = true;
     try {
         if (c.rank != rank_ || c.compat_record != compat_.record() ||
@@ -686,7 +686,7 @@ void PrefixCache::Sessions::capture(const SessionCheckpoint &c, const SessionExc
         if (b.capacity() > budget_)
             fail("capture exceeds host budget");
         mine = describe(c, b);
-        staged.emplace(c.id, Entry{std::move(b), clock_ + 1});
+        staged = std::move(b);
     } catch (...) {
         ok = false;
     }
@@ -701,22 +701,18 @@ void PrefixCache::Sessions::capture(const SessionCheckpoint &c, const SessionExc
         ok = false;
     }
     agree(ok, exchange, "capture generation/frontier/compat");
-    const auto bytes = staged.begin()->second.bytes.capacity();
-    if (const auto old = ram_.find(c.id); old != ram_.end()) {
-        stats_.bytes -= old->second.bytes.capacity();
-        ram_.erase(old);
+    // The older copy of this id leaves first, then the shared owner evicts least recently used entries until the
+    // bytes and the parked-entry bound admit the new one. Both ranks issue the same calls, so they evict alike.
+    // Publication allocates the owner's control block; a failure on either rank withdraws the id on both.
+    ram_.erase(c.id);
+    ok = false;
+    try { ok = ram_.put(c.id, std::move(staged)); } catch (...) { ok = false; }
+    SessionBytes published{static_cast<std::uint8_t>(ok)};
+    const auto peer_published = exchange(published);
+    if (!ok || peer_published.size() != 1 || peer_published[0] != 1) {
+        ram_.erase(c.id);
+        fail("capture publication refused by one or both ranks");
     }
-    while (stats_.bytes + bytes > budget_ || ram_.size() >= max_parked_) {
-        const auto i =
-            std::min_element(ram_.begin(), ram_.end(), [](const auto &a, const auto &z) { return a.second.used < z.second.used; });
-        stats_.bytes -= i->second.bytes.capacity();
-        ram_.erase(i);
-        ++stats_.evictions;
-    }
-    // All allocations and both-rank validation precede this publication. Node transfer allocates nothing.
-    ram_.insert(staged.extract(staged.begin()));
-    stats_.bytes += bytes;
-    ++clock_;
     if (!dir_.empty() && std::filesystem::exists(manifest(c.id))) {
         try {
             if (parse_group(read(manifest(c.id), 4U << 20U))[rank_] == mine) dirty_.erase(c.id);
@@ -771,13 +767,14 @@ void PrefixCache::Sessions::reserve_disk(const std::string& id, std::uint64_t by
 }
 void PrefixCache::Sessions::checkpoint(const std::string &id, const SessionExchange &exchange) {
     validate_session_id(id);
-    auto i = ram_.find(id);
-    agree(!dir_.empty() && i != ram_.end(), exchange, "disk checkpoint requires captured RAM state and directory");
-    const auto c = deserialize_session(i->second.bytes, compat_, 2, rank_, budget_);
+    const auto lease = ram_.lease(id);
+    agree(!dir_.empty() && lease != nullptr, exchange, "disk checkpoint requires captured RAM state and directory");
+    const SessionBytes &ram_bytes = *lease->encoded;
+    const auto c = deserialize_session(ram_bytes, compat_, 2, rank_, budget_);
     const auto path = dir_ / (id + "." + c.generation + ".rank" + std::to_string(rank_) + ".state");
     DiskLock lock;
     lock.transaction(dir_, rank_, exchange);
-    reserve_disk(id, i->second.bytes.size() + (4U << 20U), exchange);
+    reserve_disk(id, ram_bytes.size() + (4U << 20U), exchange);
     bool ok = true;
     std::exception_ptr io_failure;
     SessionBytes previous_group;
@@ -788,16 +785,16 @@ void PrefixCache::Sessions::checkpoint(const std::string &id, const SessionExcha
         had_group = std::filesystem::exists(manifest(id));
         if (had_group) previous_group = read(manifest(id), 4U << 20U);
         if (std::filesystem::exists(path)) {
-            if (read(path, budget_) != i->second.bytes)
+            if (read(path, budget_) != ram_bytes)
                 fail("generation already exists with different bytes");
         } else
-            durable(path, i->second.bytes);
+            durable(path, ram_bytes);
     } catch (...) {
         ok = false; io_failure = std::current_exception();
     }
     try { agree(ok, exchange, "rank write/fsync"); }
     catch (...) { if (io_failure) std::rethrow_exception(io_failure); throw; }
-    const auto mine = describe(c, i->second.bytes), peer = exchange(mine);
+    const auto mine = describe(c, ram_bytes), peer = exchange(mine);
     const auto g = group(mine, peer, compat_, rank_);
     ok = true;
     try {
@@ -826,7 +823,7 @@ void PrefixCache::Sessions::checkpoint(const std::string &id, const SessionExcha
         catch (...) { if (rollback_failure) std::rethrow_exception(rollback_failure); throw; }
         std::rethrow_exception(publication_failure);
     }
-    i->second.used = ++clock_;
+    ram_.touch(id);
     dirty_.erase(id);
     ok = true;
     try { remove_disk(id, path); } catch (...) { ok = false; }
@@ -867,10 +864,10 @@ SessionCheckpoint PrefixCache::Sessions::resume(const std::string &id, bool disk
             if (group(ds[rank_], ds[1U - rank_], compat_, rank_) != g)
                 fail("noncanonical group manifest");
         } else {
-            const auto i = ram_.find(id);
-            if (i == ram_.end())
+            const auto lease = ram_.lease(id);
+            if (!lease)
                 fail("session_not_found: RAM session missing/evicted");
-            b = i->second.bytes;
+            b = *lease->encoded;
             c = deserialize_session(b, compat_, 2, rank_, budget_);
         }
     } catch (const std::exception &e) {
@@ -891,7 +888,7 @@ SessionCheckpoint PrefixCache::Sessions::resume(const std::string &id, bool disk
     if (disk)
         agree(g == agreed, exchange, "restore group identity");
     else
-        ram_.at(id).used = ++clock_;
+        ram_.touch(id);
     if (disk) {
         std::error_code ec;
         std::filesystem::last_write_time(manifest(id), std::filesystem::file_time_type::clock::now(), ec);
@@ -905,15 +902,12 @@ void PrefixCache::Sessions::erase(const std::string &id, const SessionExchange &
     lock.transaction(dir_, rank_, exchange);
     agree(true, exchange, "delete");
     dirty_.erase(id);
-    if (auto i = ram_.find(id); i != ram_.end()) {
-        stats_.bytes -= i->second.bytes.capacity();
-        ram_.erase(i);
-    }
+    ram_.erase(id);
     if (!dir_.empty()) remove_disk(id);
 }
 std::vector<std::string> PrefixCache::Sessions::list() const {
     std::vector<std::string> out;
-    for (const auto &[id, e] : ram_) {
+    for (const auto &[id, e] : ram_.entries()) {
         (void)e;
         out.push_back(id);
     }
@@ -936,9 +930,9 @@ SessionInfo PrefixCache::Sessions::inspect(const std::string &id) const {
         lock.acquire(dir_, rank_);
         SessionInfo info;
         info.disk = !dir_.empty() && !dirty_.contains(id) && std::filesystem::exists(manifest(id));
-        if (const auto i = ram_.find(id); i != ram_.end()) {
-            info.ram = true; info.bytes = i->second.bytes.capacity();
-            info.checkpoint = deserialize_session(i->second.bytes, compat_, 2, rank_, budget_);
+        if (const auto lease = ram_.lease(id)) {
+            info.ram = true; info.bytes = lease->encoded->capacity();
+            info.checkpoint = deserialize_session(*lease->encoded, compat_, 2, rank_, budget_);
         } else {
             if (!info.disk) fail("session_not_found");
             const auto ds = parse_group(read(manifest(id), 4U << 20U));
@@ -970,6 +964,8 @@ std::uint64_t PrefixCache::Sessions::disk_bytes() const {
 SessionCacheStats PrefixCache::Sessions::stats() const {
     auto s = stats_;
     s.entries = ram_.size();
+    s.bytes = ram_.bytes();
+    s.evictions = ram_.evictions();
     return s;
 }
 } // namespace strix::deepseek41

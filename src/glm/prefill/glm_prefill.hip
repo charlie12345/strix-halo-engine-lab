@@ -3031,10 +3031,16 @@ void dense_rows_group_versioned(const float* x, dev::WType wt, unsigned in, cons
 namespace {
 template <bool Normalize>
 void hc_project_prompt(const float* x, const float* fn, const float* rr, float* z, unsigned rows,
-                       hipStream_t s, bool wmma) {
-    if (wmma) {
-        core::hc::prompt_wmma::launch<kHc * kHidden, kHcMix, Normalize>(x, fn, rr, z, rows, s);
-        ok(hipGetLastError(), "glm pf hc projection wmma");
+                       hipStream_t s, HcProjection proj) {
+    if (proj.wmma) {
+        if (proj.fn16 != nullptr) {
+            core::hc::prompt_wmma::launch_resident<kHc * kHidden, kHcMix, Normalize>(x, proj.fn16, rr, z, rows, s);
+            ok(hipGetLastError(), "glm pf hc projection wmma (resident fp16)");
+            hc_wmma::bank_calls.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            core::hc::prompt_wmma::launch<kHc * kHidden, kHcMix, Normalize>(x, fn, rr, z, rows, s);
+            ok(hipGetLastError(), "glm pf hc projection wmma");
+        }
         hc_wmma::calls.fetch_add(1, std::memory_order_relaxed);
         ::strix::route::launched(::strix::route::Product::dense, ::strix::route::Family::f16_wmma, rows);
         return;
@@ -3047,12 +3053,12 @@ void hc_project_prompt(const float* x, const float* fn, const float* rr, float* 
 }  // namespace
 
 void hc_pre_rows_v1(const float* X, const float* fn, const float* base, const float* scale, float* F, float* z, float* mix, float* xc,
-                 unsigned rows, hipStream_t s, bool wmma) {
+                 unsigned rows, hipStream_t s, HcProjection proj) {
     if (rows == 0) return;
     STRIX_HIP_LAUNCH(Rdna3Layout, hc_norm_rows_kernel<<<rows, 256, 0, s>>>(X, F));
     ok(hipGetLastError(), "glm pf hc_norm_rows");
-    if (wmma) {
-        hc_project_prompt<false>(F, fn, nullptr, z, rows, s, true);
+    if (proj.wmma) {
+        hc_project_prompt<false>(F, fn, nullptr, z, rows, s, proj);
     } else {
         dense_rows(F, fn, dev::WType::F32, kHc * kHidden, 0, kHcMix, z, rows, s);
     }
@@ -3061,20 +3067,20 @@ void hc_pre_rows_v1(const float* X, const float* fn, const float* base, const fl
 }
 
 void hc_pre_rows_v2(const float* X, const float* fn, const float* base, const float* scale, float* F, float* z, float* mix, float* xc,
-                    unsigned rows, hipStream_t s, bool wmma) {
+                    unsigned rows, hipStream_t s, HcProjection proj) {
     if (rows == 0) return;
     STRIX_HIP_LAUNCH(Rdna3Layout, hc_norm_rows_kernel<<<rows, 256, 0, s>>>(X, F));
     ok(hipGetLastError(), "glm pf hc_norm_rows v2");
-    hc_project_prompt<false>(F, fn, nullptr, z, rows, s, wmma);
+    hc_project_prompt<false>(F, fn, nullptr, z, rows, s, proj);
     ok(hipGetLastError(), "glm pf hc_chain_rows v2");
     STRIX_HIP_LAUNCH(Rdna3Layout, hc_mix_rows_v2_kernel<<<(rows + kHcMixRows - 1) / kHcMixRows, 256, 0, s>>>(X, z, base, scale, mix, xc, rows));
     ok(hipGetLastError(), "glm pf hc_mix_rows v2");
 }
 
 void hc_pre_rows(const float* X, const float* fn, const float* base, const float* scale, float* F, float* z, float* mix, float* xc,
-                 unsigned rows, hipStream_t s, bool wmma) {
-    if (hc_version() == 2) hc_pre_rows_v2(X, fn, base, scale, F, z, mix, xc, rows, s, wmma);
-    else hc_pre_rows_v1(X, fn, base, scale, F, z, mix, xc, rows, s, wmma);
+                 unsigned rows, hipStream_t s, HcProjection proj) {
+    if (hc_version() == 2) hc_pre_rows_v2(X, fn, base, scale, F, z, mix, xc, rows, s, proj);
+    else hc_pre_rows_v1(X, fn, base, scale, F, z, mix, xc, rows, s, proj);
 }
 
 bool hc_mix_norm_enabled() {
@@ -3103,11 +3109,11 @@ void hc_mix_norm_rows(const float* X, const float* z, const float* base, const f
 }
 
 void hc_pre_rows_v2(const float* X, const float* fn, const float* base, const float* scale, float* F, float* z, float* mix,
-                    const std::uint16_t* norm, float* xn, unsigned rows, hipStream_t s, bool wmma) {
+                    const std::uint16_t* norm, float* xn, unsigned rows, hipStream_t s, HcProjection proj) {
     if (rows == 0) return;
     STRIX_HIP_LAUNCH(Rdna3Layout, hc_norm_rows_kernel<<<rows, 256, 0, s>>>(X, F));
     ok(hipGetLastError(), "glm pf hc_norm_rows v2 mixnorm");
-    hc_project_prompt<false>(F, fn, nullptr, z, rows, s, wmma);
+    hc_project_prompt<false>(F, fn, nullptr, z, rows, s, proj);
     ok(hipGetLastError(), "glm pf hc_chain_rows v2 mixnorm");
     hc_mix_norm_rows(X, z, base, scale, mix, norm, xn, rows, s);
 }
@@ -3214,20 +3220,20 @@ bool hc_sum_expand_enabled() {
 
 
 void hc_pre_rows_normed(const float* X, const float* fn, const float* base, const float* scale, const float* rr, float* z, float* mix,
-                        float* xc, unsigned rows, hipStream_t s, bool wmma) {
+                        float* xc, unsigned rows, hipStream_t s, HcProjection proj) {
     if (rows == 0) return;
     if (hc_version() != 2) throw std::logic_error("glm pf hc_pre_rows_normed: v2 sites only");
-    hc_project_prompt<true>(X, fn, rr, z, rows, s, wmma);
+    hc_project_prompt<true>(X, fn, rr, z, rows, s, proj);
     ok(hipGetLastError(), "glm pf hc_chain_rows normed");
     STRIX_HIP_LAUNCH(Rdna3Layout, hc_mix_rows_v2_kernel<<<(rows + kHcMixRows - 1) / kHcMixRows, 256, 0, s>>>(X, z, base, scale, mix, xc, rows));
     ok(hipGetLastError(), "glm pf hc_mix_rows normed");
 }
 
 void hc_pre_rows_normed(const float* X, const float* fn, const float* base, const float* scale, const float* rr, float* z, float* mix,
-                        const std::uint16_t* norm, float* xn, unsigned rows, hipStream_t s, bool wmma) {
+                        const std::uint16_t* norm, float* xn, unsigned rows, hipStream_t s, HcProjection proj) {
     if (rows == 0) return;
     if (hc_version() != 2) throw std::logic_error("glm pf hc_pre_rows_normed: v2 sites only");
-    hc_project_prompt<true>(X, fn, rr, z, rows, s, wmma);
+    hc_project_prompt<true>(X, fn, rr, z, rows, s, proj);
     ok(hipGetLastError(), "glm pf hc_chain_rows normed mixnorm");
     hc_mix_norm_rows(X, z, base, scale, mix, norm, xn, rows, s);
 }

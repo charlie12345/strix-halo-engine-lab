@@ -18,6 +18,7 @@
 #include "strix/engine_profile.hpp"
 #include "strix/profile/promotion_scope.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/hc/hc_coeff_bank.hpp"
 #include "strix/session/kv_precision.hpp"
 #include "strix/glm_pair_profile_table.hpp"
 #include "strix/session/speculation_default.hpp"
@@ -299,6 +300,7 @@ struct Effective {
     bool spec_arbiter = false;  // STRIX_SPEC_ARBITER (env_items row; MTP decode only)
     SampledMtpPolicy sampled_mtp;  // row serve_sampled_mtp (resolve_sampled_mtp)
     bool prefill_hc_wmma = false;
+    bool prefill_hc_bank = false;  // STRIX_GLM_PF_HC_BANK=1: resident FP16 fn for that projection (residency, same bits)
     std::string prefill;  // resolved: gemv | ref | wmma
     std::string xch;
     std::map<std::string, Value> env;  // env name -> effective value
@@ -605,6 +607,18 @@ inline Effective resolve(const Request& r, const EnvGet& env, const ModelFacts& 
             e.prefill_hc_wmma = true;
         }
     }
+    // Opt-in residency of the explicit projection above (strix/hc/hc_coeff_bank.hpp): the FP16 image of every site's fn
+    // is narrowed once at load instead of in every CTA. Same operands and output bits, so the numerical route identity
+    // (kHcWmmaIdentity) is unchanged; the engine admits its bytes after the load and declines to the FP32 source.
+    if (const char* bank = env("STRIX_GLM_PF_HC_BANK"); bank && *bank) {
+        const std::string_view value = bank;
+        if (value != "0" && value != "1") throw std::invalid_argument("STRIX_GLM_PF_HC_BANK must be 0 or 1");
+        if (value == "1") {
+            if (!e.prefill_hc_wmma)
+                throw std::invalid_argument("STRIX_GLM_PF_HC_BANK=1 requires STRIX_GLM_PF_HC_WMMA=1");
+            e.prefill_hc_bank = true;
+        }
+    }
     // Reference prefill does not use chunk rows. Otherwise startup admits the host-independent
     // 8192 candidate only when both ranks have enough usable memory.
     if (r.max_rows) e.max_rows = {std::to_string(*r.max_rows), "explicit"};
@@ -733,6 +747,8 @@ inline std::string print(const Effective& e, bool include_asset_receipt = true) 
     if (e.kv_shard) s += std::string("effective kv-shard=") + kvshard::numerical_identity + " (draft; owned pools; bounded temporary prefill)\n";
     if (prefill_iu4(e, process_env())) s += "effective prefill-iu4=glm-pf-iu4-g64-gate-up-l44-v1 (explicit)\n";
     if (e.prefill_hc_wmma) line("prefill-hc-proj", {std::string(kHcWmmaIdentity), "explicit"});
+    if (e.prefill_hc_bank)
+        line("prefill-hc-bank", {std::string(strix::hc::coeff_bank::kResidencyIdentity) + " (resident fp16 fn; same bits)", "explicit"});
     line("mtp", e.mtp);
     line("mtp-spec", e.mtp_spec);
     line("spec", e.spec);

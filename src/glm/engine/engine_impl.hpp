@@ -74,6 +74,7 @@
 #include "glm/moe/glm_moe.hpp"
 #include "glm/prefill/glm_pf_moe.hpp"
 #include "glm/prefill/glm_prefill.hpp"
+#include "strix/hc/hc_coeff_bank.hpp"
 #include "glm/spec/glm_spec_dev.hpp"
 #include "glm/xfer/glm_post_fast.hpp"
 #include "glm/xfer/glm_xfer_exchange.hpp"
@@ -126,6 +127,7 @@ struct Scratch {  // per-row scratch shared by the default seams (one row at a t
 // ---------------------------------------------------------------- layer weights
 struct HcSite {
     float *fn = nullptr, *base = nullptr, *scale = nullptr;
+    const std::uint16_t* fn16 = nullptr;  // resident FP16 image of fn (STRIX_GLM_PF_HC_BANK=1, bind_hc_bank) or null
 };
 struct LayerW {
     unsigned index = 0;
@@ -195,16 +197,21 @@ struct Engine::Impl {
     bool pf_installed = false;  // pf came from Engine::set_prefill (not the default reference path)
     std::vector<LayerW> layers;
     std::uint16_t* embed = nullptr;
+    // Owned device allocation freed with the engine (SP4 image, mHC coefficient bank).
     // STRIX_GLM_DECODE_SP4 (glm_sp4_attn.hpp): the SP4 image of this rank's attention slices (decode rows of the fast seam
     // read it; every Linear::sp4 points into it), placed after the load, beside the trellis image.
-    struct Sp4Arena {
+    struct DeviceArena {
         void* ptr = nullptr;
-        Sp4Arena() = default;
-        Sp4Arena(const Sp4Arena&) = delete;
-        Sp4Arena& operator=(const Sp4Arena&) = delete;
-        ~Sp4Arena() { if (ptr != nullptr) (void)hipFree(ptr); }
+        DeviceArena() = default;
+        DeviceArena(const DeviceArena&) = delete;
+        DeviceArena& operator=(const DeviceArena&) = delete;
+        ~DeviceArena() { if (ptr != nullptr) (void)hipFree(ptr); }
     } sp4_arena;
     bool sp4_attn_on = false;
+    // STRIX_GLM_PF_HC_BANK=1 (strix/hc/hc_coeff_bank.hpp): FP16 images of every mHC site's fn, narrowed once after the
+    // load for the explicit prompt mHC WMMA projection; HcSite::fn16 points into it. The FP32 fn stay as loaded.
+    DeviceArena hc_bank_arena;
+    strix::hc::coeff_bank::Index hc_bank;
     // Provided embedding rows (Engine::set_embed_rows): the splice of the next prefill call, the part inside the chunk
     // in progress and the device staging of one chunk's rows (sized in set_embed_rows, never during a prefill).
     strix::session::EmbedSplice embed_next, embed_chunk;
@@ -484,6 +491,8 @@ struct Engine::Impl {
 
     void load_hc(LayerW& w, unsigned l);
     void bind_sp4_decode();
+    void bind_hc_bank();
+    glm::pf::HcProjection hc_projection(const HcSite& site) const { return glm::pf::HcProjection(opt.prefill_hc_wmma, site.fn16); }
     void load_dsa(LayerW& w, const std::string& a);
     const std::uint16_t* pack_r1b(const std::uint16_t* w, unsigned n);
     void load_moe(LayerW& w, const std::string& m);

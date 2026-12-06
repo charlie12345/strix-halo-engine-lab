@@ -343,6 +343,18 @@ void glm() {
     const rd::EnvGet hc_wmma_off = [](const char* key) -> const char* {
         return std::string_view(key) == "STRIX_GLM_PF_HC_WMMA" ? "0" : nullptr;
     };
+    const auto hc_env = [](const char* wmma, const char* bank) {
+        return rd::EnvGet([wmma, bank](const char* key) -> const char* {
+            const std::string_view k = key;
+            if (k == "STRIX_GLM_PF_HC_WMMA") return wmma;
+            if (k == "STRIX_GLM_PF_HC_BANK") return bank;
+            return nullptr;
+        });
+    };
+    const rd::EnvGet hc_bank = hc_env("1", "1");
+    const rd::EnvGet hc_bank_off = hc_env("1", "0");
+    const rd::EnvGet hc_bank_only = hc_env(nullptr, "1");
+    const rd::EnvGet hc_bank_bad = hc_env("1", "2");
     for (const char* profile : {"fast", "turbo"}) {
         const std::vector<std::string> args{"--profile", profile, "--prefill", "gemv"};
         auto cli_args = args;
@@ -359,6 +371,25 @@ void glm() {
               "GLM explicit mHC off restores incumbent identity");
         check(!rd::measured_prefill_switches(cli, hc_wmma),
               "GLM mHC opt-in does not inherit the qualified prefill composition");
+        // Resident FP16 coefficient bank: residency of the same projection, resolved alike on both entry points.
+        const auto bank_cli = rd::resolve(rd::scan(cli_args), hc_bank);
+        const auto bank_server = rd::resolve_serve(args, true, hc_bank);
+        check(bank_cli.prefill_hc_bank && bank_server.prefill_hc_bank && bank_cli.prefill_hc_wmma &&
+                  rd::print(bank_cli).find(strix::hc::coeff_bank::kResidencyIdentity) != std::string::npos &&
+                  rd::print(bank_cli).find(rd::kHcWmmaIdentity) != std::string::npos,
+              "GLM resolves and reports the mHC coefficient bank on both entry points");
+        gate("glm+hc-bank", values(sp::from_lines(rd::print(bank_cli))), values(sp::from_lines(rd::print(bank_server))), allowed);
+        const auto bank_off = rd::resolve(rd::scan(cli_args), hc_bank_off);
+        check(!bank_off.prefill_hc_bank && bank_off.prefill_hc_wmma && rd::print(bank_off) == rd::print(cli),
+              "GLM bank off restores the narrowing source with the same projection identity");
+        bool bank_refused = false;
+        try { (void)rd::resolve(rd::scan(cli_args), hc_bank_only); }
+        catch (const std::invalid_argument&) { bank_refused = true; }
+        check(bank_refused, "GLM bank without the mHC projection is refused");
+        bank_refused = false;
+        try { (void)rd::resolve(rd::scan(cli_args), hc_bank_bad); }
+        catch (const std::invalid_argument&) { bank_refused = true; }
+        check(bank_refused, "GLM bank accepts only 0 or 1");
     }
     for (const auto& args : {std::vector<std::string>{"--profile", "exact", "--prefill", "gemv"},
                              std::vector<std::string>{"--profile", "quality", "--prefill", "gemv"},

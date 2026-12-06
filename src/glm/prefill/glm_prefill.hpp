@@ -113,12 +113,22 @@ void dense_rows_group(const float* x, dev::WType wt, unsigned in, const DensePro
 void dense_rows_group_versioned(const float* x, dev::WType wt, unsigned in, const DenseProj* p, unsigned count, unsigned rows,
                                 hipStream_t s, unsigned version, unsigned rt = 0, unsigned c = 0);
 
+// Projection source of one mHC site. wmma selects the FAST/TURBO FP16 projection (glm-pf-hc-proj-f16-v1); fn16, when
+// set with wmma, is the site's resident FP16 coefficient image (strix/hc/hc_coeff_bank.hpp, STRIX_GLM_PF_HC_BANK=1):
+// same FP16 operands and output bits, half the coefficient bytes and no per-CTA conversion. fn16 alone is ignored.
+struct HcProjection {
+    bool wmma = false;
+    const std::uint16_t* fn16 = nullptr;
+    HcProjection() = default;
+    explicit HcProjection(bool w, const std::uint16_t* f16 = nullptr) : wmma(w), fn16(f16) {}
+};
+
 // ---- mHC pre for many rows: = dev::hc_pre bit for bit (same outputs F, mix, x_collapsed), with the 24 R1 chains over
 // the 16384 normalized values as a VALU GEMM. z: workspace [rows][24]. F remains materialized on both paths.
 // STRIX_GLM_PF_HC defaults to v2; 1 selects v1. The orthogonal WMMA flag selects the FAST/TURBO projection.
 // v2 chain shape (same bits): STRIX_GLM_PF_HC_TILE = 64 | 32 | 16 rows per CTA, STRIX_GLM_PF_HC_COLS = 24 | 8 outputs per CTA.
 void hc_pre_rows(const float* X, const float* fn, const float* base, const float* scale, float* F, float* z, float* mix, float* xc,
-                 unsigned rows, hipStream_t s, bool wmma = false);
+                 unsigned rows, hipStream_t s, HcProjection proj = {});
 
 // STRIX_GLM_PF_HC_FUSE (default 1, v2 sites only; =0 restores the unfused sites): hc_expand also computes the next site's norm factor rr
 // per row (the hc_norm_rows expressions and order); that site runs hc_pre_rows_normed (chains on X * rr, + mix) and F
@@ -138,7 +148,7 @@ bool hc_expand_bw_enabled();
 bool hc_expand_bw_rows(const float* X, const float* mix, const float* y, const float* y1, float* Xo, float* rr, unsigned* flag,
                        unsigned rows, hipStream_t s);
 void hc_pre_rows_normed(const float* X, const float* fn, const float* base, const float* scale, const float* rr, float* z, float* mix,
-                        float* xc, unsigned rows, hipStream_t s, bool wmma = false);
+                        float* xc, unsigned rows, hipStream_t s, HcProjection proj = {});
 // STRIX_GLM_PF_SUMEXP (default 1; =0 restores the exchange's sum2 then hc_expand_norm_rows): the pipelined TP2 seam hands
 // both partials to the fused expand, which forms y = y0 + y1 (rank order, the sum2 expression) on load. Same bits.
 // Enabled only with the fused (non-split) STRIX_GLM_PF_HC_FUSE form.
@@ -155,17 +165,17 @@ void hc_sum_expand_norm_rows_h(unsigned hoist, const float* X, const float* mix,
 
 // Explicit versions for bitwise gates and paired timing, independent of the cached environment selector.
 void hc_pre_rows_v1(const float* X, const float* fn, const float* base, const float* scale, float* F, float* z, float* mix, float* xc,
-                    unsigned rows, hipStream_t s, bool wmma = false);
+                    unsigned rows, hipStream_t s, HcProjection proj = {});
 void hc_pre_rows_v2(const float* X, const float* fn, const float* base, const float* scale, float* F, float* z, float* mix, float* xc,
-                    unsigned rows, hipStream_t s, bool wmma = false);
+                    unsigned rows, hipStream_t s, HcProjection proj = {});
 
 // STRIX_GLM_PF_MIXNORM (cached, default 1; only 0/1 accepted): fuse the v2 collapse + BF16 RMS tail.
 // The overloads write mix and xn, never xc; the original entry points remain explicit unfused controls.
 bool hc_mix_norm_enabled();
 void hc_pre_rows_v2(const float* X, const float* fn, const float* base, const float* scale, float* F, float* z, float* mix,
-                    const std::uint16_t* norm, float* xn, unsigned rows, hipStream_t s, bool wmma = false);
+                    const std::uint16_t* norm, float* xn, unsigned rows, hipStream_t s, HcProjection proj = {});
 void hc_pre_rows_normed(const float* X, const float* fn, const float* base, const float* scale, const float* rr, float* z, float* mix,
-                        const std::uint16_t* norm, float* xn, unsigned rows, hipStream_t s, bool wmma = false);
+                        const std::uint16_t* norm, float* xn, unsigned rows, hipStream_t s, HcProjection proj = {});
 // Explicit tail hooks for bitwise gates with independently supplied z (no chain or environment dispatch).
 void hc_mix_rows_v2(const float* X, const float* z, const float* base, const float* scale, float* mix, float* xc,
                     unsigned rows, hipStream_t s);

@@ -2,16 +2,38 @@
 
 // Narrow an unpadded FP32 coefficient matrix for the shared dense HIP WMMA.
 // The FP32 mix output is consumed by the model's existing HC epilogue.
+// Coefficient source (trait): NarrowF32 converts the FP32 matrix in every CTA; ResidentF16 reads the FP16 image the
+// coefficient bank (strix/hc/hc_coeff_bank.hpp) prepared once at load with the same narrow8, so both sources give the
+// same operands and the same output bits. The image keeps the [Outputs][Inputs] layout of the FP32 matrix.
 #include "core/f16_dense_tall.hpp"
+
+#include <cstdint>
 
 namespace strix::core::hc::prompt_wmma {
 namespace tall = f16_dense_tall;
 using Half8 = _Float16 __attribute__((ext_vector_type(8)));
 
-template <unsigned Inputs, unsigned Outputs, bool Normalize>
+// The one FP32 -> FP16 coefficient conversion (round to nearest even) of the projection and of its bank.
+__device__ __forceinline__ Half8 narrow8(const float* src) {
+    Half8 w{};
+#pragma unroll
+    for (unsigned j = 0; j < 8U; ++j) w[j] = static_cast<_Float16>(src[j]);
+    return w;
+}
+
+struct NarrowF32 {
+    using Elem = float;
+    __device__ __forceinline__ static Half8 read8(const float* src) { return narrow8(src); }
+};
+struct ResidentF16 {
+    using Elem = _Float16;
+    __device__ __forceinline__ static Half8 read8(const _Float16* src) { return *reinterpret_cast<const Half8*>(src); }
+};
+
+template <unsigned Inputs, unsigned Outputs, bool Normalize, class Source = NarrowF32>
 struct Columns {
     const float* x;
-    const float* fn;
+    const typename Source::Elem* fn;
     const float* rr;
     float* z;
 
@@ -30,11 +52,7 @@ struct Columns {
 #pragma unroll
         for (unsigned i = 0; i < 8U; ++i) {
             Half8 w{};
-            if (output < Outputs) {
-                const float* src = fn + std::size_t{output} * Inputs + unit * 16U + i * 8U;
-#pragma unroll
-                for (unsigned j = 0; j < 8U; ++j) w[j] = static_cast<_Float16>(src[j]);
-            }
+            if (output < Outputs) w = Source::read8(fn + std::size_t{output} * Inputs + unit * 16U + i * 8U);
             packed[i] = __builtin_bit_cast(tall::U4, w);
         }
     }
@@ -81,13 +99,33 @@ __global__ __launch_bounds__(32U * C::kWaves) void projection(C cols, unsigned r
     tall::core<C::kTiles>(cols.x, C::kInputs, rows, cols, lds, Store<Outputs>{});
 }
 
-template <unsigned Inputs, unsigned Outputs, bool Normalize>
-void launch(const float* x, const float* fn, const float* rr, float* z, unsigned rows, hipStream_t stream) {
+template <unsigned Inputs, unsigned Outputs, bool Normalize, class Source = NarrowF32>
+void launch(const float* x, const typename Source::Elem* fn, const float* rr, float* z, unsigned rows, hipStream_t stream) {
     if (rows == 0U) return;
-    using C = Columns<Inputs, Outputs, Normalize>;
+    using C = Columns<Inputs, Outputs, Normalize, Source>;
     constexpr unsigned tile_rows = 16U * C::kWaves;
     const C cols{x, fn, rr, z};
     const dim3 grid(1U + (rows - 1U) / tile_rows);
     STRIX_HIP_LAUNCH(Rdna3Layout, projection<C, Outputs><<<grid, 32U * C::kWaves, 0, stream>>>(cols, rows));
+}
+
+// Same projection with the FP16 image of fn (bank slot, 16-byte aligned, [Outputs][Inputs]).
+template <unsigned Inputs, unsigned Outputs, bool Normalize>
+void launch_resident(const float* x, const std::uint16_t* fn16, const float* rr, float* z, unsigned rows, hipStream_t stream) {
+    launch<Inputs, Outputs, Normalize, ResidentF16>(x, reinterpret_cast<const _Float16*>(fn16), rr, z, rows, stream);
+}
+
+template <class Half>
+__global__ __launch_bounds__(256) void narrow_bank_kernel(const float* src, Half* dst, std::uint64_t groups) {
+    const std::uint64_t g = std::uint64_t{blockIdx.x} * 256U + threadIdx.x;
+    if (g < groups) *reinterpret_cast<Half8*>(dst + g * 8U) = narrow8(src + g * 8U);
+}
+
+// One bank slot: elements % 8 == 0 (the bank plan refuses other counts), dst 16-byte aligned.
+inline void narrow_bank(const float* src, std::uint16_t* dst, std::uint64_t elements, hipStream_t stream) {
+    const std::uint64_t groups = elements / 8U;
+    if (groups == 0U) return;
+    const dim3 grid(static_cast<unsigned>((groups + 255U) / 256U));
+    STRIX_HIP_LAUNCH(Rdna3Layout, narrow_bank_kernel<_Float16><<<grid, 256, 0, stream>>>(src, reinterpret_cast<_Float16*>(dst), groups));
 }
 }  // namespace strix::core::hc::prompt_wmma

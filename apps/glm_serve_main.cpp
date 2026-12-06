@@ -1522,6 +1522,7 @@ int main(int argc, char** argv) {
         }
         opt.host_budget = prefix_cache_bytes;  // the prefix snapshots are this process's RSS: not a watchdog breach
         opt.prefill_hc_wmma = eff.prefill_hc_wmma;
+        opt.prefill_hc_bank = eff.prefill_hc_bank;
         if (opt.prefill_hc_wmma)
             std::printf("rank %u configured prefill mHC projection %s\n", opt.rank, rd::kHcWmmaIdentity.data());
         opt.prefill_iu4 = rd::prefill_iu4(eff, rd::process_env());

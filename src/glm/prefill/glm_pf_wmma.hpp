@@ -36,6 +36,7 @@ inline std::atomic<std::uint64_t> dense_calls{0}, moe_calls{0}, iu4_moe_calls{0}
 
 namespace strix::glm::pf::hc_wmma {
 inline std::atomic<std::uint64_t> calls{0};
+inline std::atomic<std::uint64_t> bank_calls{0};  // of calls: read the resident FP16 coefficient image
 }  // namespace strix::glm::pf::hc_wmma
 
 namespace strix::glm::pf::kda_wmma {

@@ -22,6 +22,9 @@
 #include "glm/kernels/glm_dsa.hpp"
 #include "glm/kernels/glm_tier_a.hpp"
 #include "glm/prefill/glm_prefill.hpp"
+#include "core/hc_prompt_wmma.hpp"
+#include "strix/hc/hc_coeff_bank.hpp"
+#include "strix/numeric/f16_bits.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -1125,9 +1128,9 @@ void test_hc_prompt_wmma() {
     for (const bool normed : {false, true}) {
         auto* z = up(std::vector<float>(live + 16U, guard));
         if (normed)
-            P::hc_pre_rows_normed(x, w, base, scale, factors, z, mix, xc, rows, nullptr, true);
+            P::hc_pre_rows_normed(x, w, base, scale, factors, z, mix, xc, rows, nullptr, P::HcProjection(true));
         else
-            P::hc_pre_rows_v2(x, w, base, scale, f, z, mix, xc, rows, nullptr, true);
+            P::hc_pre_rows_v2(x, w, base, scale, f, z, mix, xc, rows, nullptr, P::HcProjection(true));
         const auto host = down(z, live + 16U);
         bool match = true;
         for (unsigned r = 0; r < rows; ++r)
@@ -1136,6 +1139,64 @@ void test_hc_prompt_wmma() {
         for (std::size_t i = live; i < host.size(); ++i) match &= host[i] == guard;
         check(match, normed ? "mHC prompt WMMA with inverse RMS, row and column tails"
                             : "mHC prompt WMMA materialized RMS, row and column tails");
+    }
+    free_all();
+}
+
+// Resident FP16 coefficient bank (STRIX_GLM_PF_HC_BANK=1): the device narrowing writes the host reference bits, only
+// the slot's own bytes, and the projection that reads the image gives z bit for bit equal to the per-CTA narrowing arm
+// (random coefficients with exact ties, subnormal and overflowing values; 129 rows for the row tail).
+void test_hc_prompt_bank() {
+    std::mt19937 g(20261206);  // own stream: the full run keeps the inputs of the later tests
+    namespace cb = strix::hc::coeff_bank;
+    constexpr unsigned cols = kHc * kHidden;
+    constexpr unsigned rows = 129;
+    constexpr std::size_t elems = std::size_t{kHcMix} * cols, live = std::size_t{rows} * kHcMix;
+    std::uniform_real_distribution<float> u(-1.0F, 1.0F);
+    std::vector<float> fn(elems), xs(std::size_t{rows} * cols), rr(rows);
+    for (std::size_t i = 0; i < elems; ++i) {
+        fn[i] = u(g) * 0.05F;
+        if (i % 11U == 0U) {  // exact FP16 tie
+            std::uint32_t b;
+            std::memcpy(&b, &fn[i], 4);
+            b = (b & ~0x1fffU) | 0x1000U;
+            std::memcpy(&fn[i], &b, 4);
+        }
+    }
+    fn[5] = 0x1p-25F;
+    fn[6] = 0x3p-25F;
+    fn[7] = 70000.0F;
+    for (auto& v : xs) v = u(g);
+    for (auto& v : rr) v = 0.25F + 0.5F * (u(g) + 1.0F);
+    const auto* w = up(fn);
+    const auto* x = up(xs);
+    const auto* factors = up(rr);
+    const std::size_t bank_bytes = cb::align_up(elems * 2U) + 256U;
+    auto* bank = up(std::vector<std::uint16_t>(bank_bytes / 2U, 0xa5a5));
+    strix::core::hc::prompt_wmma::narrow_bank(w, bank, elems, nullptr);
+    hok(hipDeviceSynchronize(), "mHC bank narrow");
+    const auto img = down(bank, bank_bytes / 2U);
+    bool bytes = true;
+    for (std::size_t i = 0; i < elems; ++i) bytes &= img[i] == strix::numeric::f16_bits::f32_to_f16_bits(fn[i]);
+    for (std::size_t i = elems; i < img.size(); ++i) bytes &= img[i] == 0xa5a5;
+    check(bytes, "mHC bank: device narrowing equals the host bits, guard untouched");
+    const auto* base = zalloc<float>(kHcMix);
+    const auto* scale = up(std::vector<float>{1.0F, 1.0F, 1.0F});
+    auto* f = zalloc<float>(std::size_t{rows} * cols);
+    auto* mix = zalloc<float>(live);
+    auto* xc = zalloc<float>(std::size_t{rows} * kHidden);
+    for (const bool normed : {false, true}) {
+        std::vector<float> out[2];
+        for (const bool resident : {false, true}) {
+            auto* z = up(std::vector<float>(live + 16U, -123.0F));
+            const P::HcProjection proj(true, resident ? bank : nullptr);
+            if (normed) P::hc_pre_rows_normed(x, w, base, scale, factors, z, mix, xc, rows, nullptr, proj);
+            else P::hc_pre_rows_v2(x, w, base, scale, f, z, mix, xc, rows, nullptr, proj);
+            out[resident ? 1 : 0] = down(z, live + 16U);
+        }
+        check(std::memcmp(out[0].data(), out[1].data(), out[0].size() * sizeof(float)) == 0,
+              normed ? "mHC bank: inverse-RMS projection bitwise equal to per-CTA narrowing"
+                     : "mHC bank: materialized-RMS projection bitwise equal to per-CTA narrowing");
     }
     free_all();
 }
@@ -1953,6 +2014,7 @@ int main(int argc, char** argv) {
         }
         if (mode == "hc-wmma") {
             test_hc_prompt_wmma();
+            test_hc_prompt_bank();
             return failures ? 1 : 0;
         }
         if (mode == "kda") {  // KDA prefill vs decode only, every scan version (bounded single-ticket gate)
@@ -2003,6 +2065,7 @@ int main(int argc, char** argv) {
     test_hc_rows(argv[1], g);
     test_hc_rows_v2(argv[1], g);
     test_hc_prompt_wmma();
+    test_hc_prompt_bank();
     test_hc_mixnorm(g);
     test_hc_expand_norm(g);
     if (const char* only = std::getenv("STRIX_GLM_PF_TEST_ONLY"); only != nullptr && std::string(only) == "hc") g_only_hc = true;

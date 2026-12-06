@@ -478,7 +478,7 @@ struct DevicePrefill::Impl {
     bool dense(const ds41::Q8A8DensePrefillView& v, const float* input_x, void* st, bool fp16,
                const ManifestTensor* prompt_weight = nullptr) {
         (void)input_x;
-        if (options.prompt_q8_f16 && !options.fp16_dense && prompt_weight != nullptr && prompt_weight->ggml_type == 8U &&
+        if (options.prompt_q8_f16 && !options.fp16_dense && !dense_exact && prompt_weight != nullptr && prompt_weight->ggml_type == 8U &&
             !v.exact && v.row_width == 0U && v.k_offset == 0U && v.k_parts == 1U && !v.accumulate && v.a8_codes == nullptr &&
             core::prompt_projection::try_q8_f16(
                 {v.weight, input_x, v.out, v.width, v.count, v.rows, v.x_stride, v.out_stride}, st))

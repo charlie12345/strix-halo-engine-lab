@@ -9045,9 +9045,20 @@ void launch_hip_qsa_output_projection_probe(HipQsaOutputProjectionMode mode,
 #ifdef STRIX_BUILD_KNOWN_WINDOW_DIAGNOSTIC
 namespace {
 template <unsigned Rows>
-void enqueue_qsa_rows_probe(bool input_side, bool a8, std::span<const HipQsaInputProjectionView> input,
+void enqueue_qsa_rows_probe(bool input_side, HipQsaRowsProbeMode mode, std::span<const HipQsaInputProjectionView> input,
     HipQsaInputProjectionView weights, std::span<const HipQsaInputProjectionView> output, std::uint32_t width,
     std::uint32_t outputs, hipStream_t stream) {
+    const auto launch = [&](const auto& site) {
+        if constexpr (Rows <= 2U) {
+            if (mode == HipQsaRowsProbeMode::decode_native || mode == HipQsaRowsProbeMode::decode_planes4) {
+                const auto layout = mode == HipQsaRowsProbeMode::decode_native
+                    ? q8_decode::Layout::native : q8_decode::Layout::planes4;
+                q8_rows::launch_decode_layout_probe(site, layout, stream);
+                return;
+            }
+        }
+        q8_rows::launch(site, mode == HipQsaRowsProbeMode::rows_a8, stream);
+    };
     const auto segments = q8_rows::segments({{reinterpret_cast<const void*>(weights.address), outputs}});
     if (input_side) {
         QsaInputRowsSite<Rows> site{};
@@ -9056,7 +9067,7 @@ void enqueue_qsa_rows_probe(bool input_side, bool a8, std::span<const HipQsaInpu
             site.input[r] = reinterpret_cast<const void*>(input[r].address);
             site.output[0][r] = reinterpret_cast<float*>(output[r].address);
         }
-        q8_rows::launch(site, a8, stream);
+        launch(site);
     } else {
         QsaOutputRowsSite<Rows> site{};
         site.segments = segments; site.width = width; site.outputs = outputs;
@@ -9064,7 +9075,7 @@ void enqueue_qsa_rows_probe(bool input_side, bool a8, std::span<const HipQsaInpu
             site.input[r] = reinterpret_cast<const void*>(input[r].address);
             site.output[r] = reinterpret_cast<std::uint16_t*>(output[r].address);
         }
-        q8_rows::launch(site, a8, stream);
+        launch(site);
     }
 }
 } // namespace
@@ -9078,7 +9089,9 @@ void launch_hip_qsa_rows_projection_probe(HipQsaRowsProjection projection, HipQs
     const bool input_side = projection == HipQsaRowsProjection::input;
     if ((rows != 1U && rows != 2U && rows != 4U && rows != 8U && rows != 16U && rows != 32U && rows != 64U) || output.size() != rows ||
         (!input_side && projection != HipQsaRowsProjection::output) ||
-        (mode != HipQsaRowsProbeMode::rows && mode != HipQsaRowsProbeMode::rows_a8 && mode != HipQsaRowsProbeMode::row_loop) ||
+        (mode != HipQsaRowsProbeMode::rows && mode != HipQsaRowsProbeMode::rows_a8 && mode != HipQsaRowsProbeMode::row_loop &&
+         mode != HipQsaRowsProbeMode::decode_native && mode != HipQsaRowsProbeMode::decode_planes4) ||
+        (rows > 2U && (mode == HipQsaRowsProbeMode::decode_native || mode == HipQsaRowsProbeMode::decode_planes4)) ||
         !stream || static_cast<hipStream_t>(stream) == hipStreamLegacy || static_cast<hipStream_t>(stream) == hipStreamPerThread)
         throw std::invalid_argument("QSA rows projection diagnostic requires 1/2/4/8/16/32/64 rows, a mode and an owned stream");
     const auto overlap = [](HipQsaInputProjectionView x, HipQsaInputProjectionView y) {
@@ -9109,14 +9122,13 @@ void launch_hip_qsa_rows_projection_probe(HipQsaRowsProjection projection, HipQs
         }
         return;
     }
-    const bool a8 = mode == HipQsaRowsProbeMode::rows_a8;
-    if (rows == 1U) enqueue_qsa_rows_probe<1U>(input_side, a8, input, weights, output, width, outputs, native);
-    else if (rows == 2U) enqueue_qsa_rows_probe<2U>(input_side, a8, input, weights, output, width, outputs, native);
-    else if (rows == 4U) enqueue_qsa_rows_probe<4U>(input_side, a8, input, weights, output, width, outputs, native);
-    else if (rows == 8U) enqueue_qsa_rows_probe<8U>(input_side, a8, input, weights, output, width, outputs, native);
-    else if (rows == 16U) enqueue_qsa_rows_probe<16U>(input_side, a8, input, weights, output, width, outputs, native);
-    else if (rows == 32U) enqueue_qsa_rows_probe<32U>(input_side, a8, input, weights, output, width, outputs, native);
-    else enqueue_qsa_rows_probe<64U>(input_side, a8, input, weights, output, width, outputs, native);
+    if (rows == 1U) enqueue_qsa_rows_probe<1U>(input_side, mode, input, weights, output, width, outputs, native);
+    else if (rows == 2U) enqueue_qsa_rows_probe<2U>(input_side, mode, input, weights, output, width, outputs, native);
+    else if (rows == 4U) enqueue_qsa_rows_probe<4U>(input_side, mode, input, weights, output, width, outputs, native);
+    else if (rows == 8U) enqueue_qsa_rows_probe<8U>(input_side, mode, input, weights, output, width, outputs, native);
+    else if (rows == 16U) enqueue_qsa_rows_probe<16U>(input_side, mode, input, weights, output, width, outputs, native);
+    else if (rows == 32U) enqueue_qsa_rows_probe<32U>(input_side, mode, input, weights, output, width, outputs, native);
+    else enqueue_qsa_rows_probe<64U>(input_side, mode, input, weights, output, width, outputs, native);
     check_hip(hipGetLastError(), "QSA rows projection diagnostic launch");
 }
 namespace {

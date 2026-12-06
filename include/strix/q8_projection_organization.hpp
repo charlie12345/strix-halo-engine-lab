@@ -1,11 +1,19 @@
 #pragma once
 
+#include "strix/q8_decode_layout.hpp"
+
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
 #include <string_view>
 
 namespace strix::q8_projection_organization {
+
+inline q8_decode::Layout resolve_decode_layout(std::string_view value) {
+    if (value.empty() || value == "native") return q8_decode::Layout::native;
+    if (value == "planes4") return q8_decode::Layout::planes4;
+    throw std::invalid_argument("Q8 decode layout must be native or planes4");
+}
 
 inline constexpr std::string_view gdn_wave8_marker = ".wave8-input-v1";
 inline constexpr std::string_view lm_prefetch_marker = ".prefetch8-load-v1";

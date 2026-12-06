@@ -556,8 +556,7 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
                 auto tensors = mini_tensor_weights(tier, false);
                 const auto form = mini_kv_form(opt.kv);
                 const bool tail = opt.kv_host_tail_rows != 0U;
-                const bool row_split = serve::resident_cuda_row_split_kv(form, opt.kv_paged, tail,
-                                                                       opt.decode_step.attention);
+                const bool row_split = serve::resident_cuda_row_split_kv(form, opt.kv_paged, tail);
                 const auto attention = serve::resolve_resident_cuda_decode_attention(opt.tier, row_split,
                     opt.weight_options.tier.env, opt.decode_step.attention, &out);
                 const auto* experts = tier.find(kMiniExpertsNvfp4);

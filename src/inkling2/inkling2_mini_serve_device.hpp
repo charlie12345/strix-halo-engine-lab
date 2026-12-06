@@ -363,7 +363,7 @@ inline MiniServeCohort make_mini_device_cohort(
 
 #if !defined(__HIPCC__)
             const bool row_split_kv = serve::resident_cuda_row_split_kv(kv_form, mode.paged,
-                opt.kv_host_tail_rows != 0U, opt.decode_step.attention);
+                opt.kv_host_tail_rows != 0U);
             const auto attention = serve::resolve_resident_cuda_decode_attention(opt.tier, row_split_kv,
                 opt.weight_options.tier.env, opt.decode_step.attention, &std::cerr);
             decoder->step_program_backend().bind_cuda_decode_attention(attention, row_split_kv,

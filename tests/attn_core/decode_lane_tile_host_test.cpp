@@ -480,8 +480,9 @@ void decode_attention_cli_request() {
     const auto rows = [](const char* key) { return std::string_view(key) == kDecodeLaneRows8Env ? "1" : nullptr; };
     assert(!resident_cuda_decode_attention_requested(Name::fast, no));
     assert(!resident_cuda_decode_attention_requested(Name::turbo, off));
-    assert(!resident_cuda_decode_attention_requested(Name::exact, split));
-    assert(!resident_cuda_decode_attention_requested(Name::exact, rows));
+    assert(!resident_cuda_decode_attention_requested(Name::quality, split));
+    assert(!resident_cuda_decode_attention_requested(Name::quality, rows));
+    assert(!resident_cuda_decode_attention_requested(Name::standard, split));
     assert(resident_cuda_decode_attention_requested(Name::fast, split));
     assert(resident_cuda_decode_attention_requested(Name::turbo, rows));
 }
@@ -492,7 +493,7 @@ void decode_attention_workspace_plan() {
     using strix::profile::Name;
     using strix::serve::ResidentCudaAttentionWorkspace;
     using Row = strix::attn::DecodeRowSplit;
-    constexpr unsigned heads = 24U, dim = 64U;
+    constexpr unsigned heads = 24U, dim = 128U;
     struct Kv {
         Form form;
         bool paged, host_tail, candidate;
@@ -550,13 +551,13 @@ void decode_attention_workspace_plan() {
     // TURBO + split 0 + packed queries: three paged rows (BF16, BF16 with candidate, NVFP4 with candidate) x 3 contexts
     // reserve nothing; the contiguous BF16 row keeps its request-tile plan. FAST declines packed without the split.
     assert(paged_packed_unsplit == 9U && contiguous_packed_unsplit == 3U && split_cells != 0U);
-    // Literal reservation bytes (Inkling 2 Mini attention: 24 query heads, width 64): one decode row, 64 scratch rows.
+    // Literal reservation bytes (Inkling 2 Mini attention: 24 query heads, width 128): one decode row, 64 scratch rows.
     constexpr strix::serve::ResidentCudaDecodeAttention split_on{PreparedDecodeLanes::packed_queries, true};
     constexpr strix::serve::ResidentCudaDecodeAttention split_off{PreparedDecodeLanes::packed_queries, false};
     static_assert(strix::serve::plan_resident_cuda_decode_attention(true, true, split_on, 1U, 300U).bytes(heads, dim) ==
-                  405504U);
+                  798720U);
     static_assert(strix::serve::plan_resident_cuda_decode_attention(true, true, split_on, 1U, 1100U).bytes(heads, dim) ==
-                  3244032U);
+                  6389760U);
     static_assert(strix::serve::plan_resident_cuda_decode_attention(true, true, split_off, 1U, 1100U).bytes(heads, dim) ==
                   0U);
     static_assert(strix::serve::plan_resident_cuda_decode_attention(true, false, split_off, 1U, 1100U).bytes(heads, dim) ==

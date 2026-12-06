@@ -25,6 +25,7 @@ struct ExecutionBufferRequest {
     bool a8_down_q80 = false;
     bool q5k_a8g32_gate_up = false;
     bool dense_a8 = false;
+    bool shared_router_gate = false;
 };
 
 struct ExecutionBufferPlan {

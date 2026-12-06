@@ -110,7 +110,7 @@ public:
                  const exec::CohortTableRow* resident = nullptr) {
         const GreedyPrefixTransform transform{&device_->batch, picks.device_picks(), device_->keep,
             resident, resident ? device_->usable : nullptr};
-        device::native::check(pointwise::elements(lanes, transform, stream),
+        device::native::check(pointwise::resident_elements(lanes, transform, stream),
                               "decide cohort greedy prefixes");
     }
     void read(std::span<std::uint32_t> keep) const { std::copy_n(host_->keep, keep.size(), keep.begin()); }

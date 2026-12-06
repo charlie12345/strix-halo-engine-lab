@@ -3337,7 +3337,7 @@ private:
         });
     }
 
-    bool prepare_speculative_histories(std::span<const ::strix::session::SlotRows> lanes, bool wide);
+    bool prepare_speculative_histories(std::span<const ::strix::session::SlotRows> lanes, bool wide, bool slot_free);
     bool bind_round_history(unsigned slot, const AppendState& state, std::span<const float> checkpoint);
     bool enqueue_mixed_history_repair(std::span<const typename AppendState::StagedPrefix> prefixes);
 
@@ -3401,7 +3401,11 @@ private:
         const exec::CohortProgramKey key{.width = width, .step = exec::CohortStepClass::mixed,
             .epilogue = epilogue,
             .layout = (static_cast<std::uint64_t>(lanes.size()) << 32U) | taped,
-            .format = ((repair_tapes ? speculative_round_history_epoch_ : 0U) << 4U) | format,
+            // A slot-free chained round stages its history views per launch: no slot epoch in its key, but a
+            // reserved epoch value so it never shares a key with a round that repairs nothing (epoch 0).
+            .format = ((repair_tapes ? (speculative_round_slot_free_ ? kSlotFreeHistoryEpoch
+                                                                    : speculative_round_history_epoch_) : 0U) << 4U) |
+                      format,
             .profile = (static_cast<std::uint64_t>(backend_.lowbit_arithmetic()) << 40U) |
                        (static_cast<std::uint64_t>(kind) << 32U) |
                        (static_cast<std::uint64_t>(ids.size()) << 16U) | cohort_width,
@@ -3411,7 +3415,7 @@ private:
             resident_draft_identity(), static_cast<unsigned>(kind), cohort_width, tape_rows,
             attention_requests.graph_key()};
         // The chained reply stages and repairs its own histories.
-        const bool stage_histories = wide || stages_speculative_bucket();
+        const bool stage_histories = wide || stages_speculative_bucket() || speculative_round_slot_free_;
         const auto stage_chain_history = [&] {
             std::size_t history_work = 0U;
             if (repair_tapes && stage_histories) {
@@ -3536,7 +3540,8 @@ private:
         constexpr bool try_full_step = false;
 #endif
         std::size_t history_work = 0U;
-        if (repair_tapes && (staged_bucket || try_full_step))
+        const bool slot_free = speculative_round_slot_free_ && !staged_bucket;
+        if (repair_tapes && (staged_bucket || try_full_step || slot_free))
             for (const auto& history : speculative_round_history_views_)
                 history_work = std::max(history_work, history.elements());
         const auto stage_history = [&] {
@@ -3593,8 +3598,10 @@ private:
                 continuation_binding, enqueue_inputs, enqueue_target,
                 [&](const auto* table, bool capturing) { finish(table, capturing, true); }, enqueue_draft));
         }
+        // A slot-free chained round stages its history views before the launch (one program per lane count).
+        if (slot_free) stage_history();
         return finish_preview(speculative_round_graph_->submit(submission.rows, key, resident, rows,
-            [&](auto* table, bool capturing) { dispatch(table, capturing, false); }));
+            [&](auto* table, bool capturing) { dispatch(table, capturing, slot_free); }));
     }
 
     [[nodiscard]] bool reserve_mixed_preview(std::span<const ::strix::session::SlotRows> lanes) {
@@ -3681,6 +3688,10 @@ private:
     std::vector<serve::RoundHistoryView> speculative_round_history_views_;
     std::vector<std::uint32_t> speculative_round_history_slots_, speculative_round_keeps_;
     std::uint64_t speculative_round_history_epoch_ = 0U;
+    // The speculative round being submitted is a slot-free chained round (SpeculativeRoundDraft::stages_slot_free_round):
+    // its history repair is staged through the device view table and its program key names no slot epoch.
+    bool speculative_round_slot_free_ = false;
+    static constexpr std::uint64_t kSlotFreeHistoryEpoch = ~std::uint64_t{0} >> 5U;
     bool speculative_round_allocation_failed_ = false;
     bool cheap_mixed_verify_ = false;
     bool wide_mixed_graphs_ = false;  // STRIX_SERVE_WIDE_MIXED_GRAPHS read once at bind_mixed_verify_profile

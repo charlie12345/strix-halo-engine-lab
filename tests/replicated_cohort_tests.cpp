@@ -5,6 +5,7 @@
 // and release are rank-local; a dropped / altered control message stops rank 1 before its backend sees it.
 #include "strix/pair/cohort_layers.hpp"
 #include "strix/pair/lockstep.hpp"
+#include "strix/serve/packed_layer_stage.hpp"
 #include "strix/serve/packed_slot_cohort.hpp"
 #include "strix/dist/exchange_transport.hpp"
 #include "strix/serve/replicated_cohort.hpp"
@@ -533,6 +534,134 @@ void run_layer_slots() {
     check(stage0.prompt_groups == 4U && stage0.prompt_groups == stage1.prompt_groups, "split layer grouped admission");
     check(stage0.decode_rounds == 24U && stage0.decode_rounds == stage1.decode_rounds, "split layer batched decode");
     check(stage0.discards == 5U && stage0.discards == stage1.discards, "failed window rolled back on both stages");
+}
+
+// A stage of a layer split under the shared PackedLayerStage: verify rows cross the seam once per pass, a lone prompt
+// piece (prompt_units_on) runs in units of kUnit rows whose rows cross the seam per unit. Recurrences as LayerSlots.
+class UnitStage {
+public:
+    static constexpr std::uint32_t kUnit = 3;
+    explicit UnitStage(bool windows) : windows_(windows) {}
+    std::uint32_t vocab() const { return 17; }
+    void configure_slots(std::uint32_t count) { state_.assign(count, 0U); }
+    void reset_slot(std::uint32_t lane) { state_.at(lane) = 0; }
+    void release_slot(std::uint32_t lane) { reset_slot(lane); }
+    void commit_slots(std::span<const std::uint32_t> keep) {
+        for (std::size_t g = 0; g < keep.size(); ++g)
+            if (keep[g] != 0U) state_[pending_[g].first] = pending_[g].second.at(keep[g] - 1U);
+        pending_.clear();
+    }
+    void set_head(bool head) { head_ = head; }
+    std::uint32_t advance(std::uint32_t value, std::uint32_t id, float in) const {
+        return head_ ? (value * 3U + static_cast<std::uint32_t>(in)) % vocab() : (value + id + 1U) % vocab();
+    }
+    void forward_slots(std::span<const strix::session::SlotRows> groups, std::span<const std::uint32_t> ids,
+                       std::uint32_t eager, std::span<std::uint32_t> picks) {
+        ++verify_passes;
+        hidden_.resize(ids.size());
+        pending_.clear();
+        std::size_t row = 0;
+        for (std::size_t g = 0; g < groups.size(); ++g) {
+            const auto [lane, rows] = groups[g];
+            std::vector<std::uint32_t> frontiers;
+            auto value = state_.at(lane);
+            for (std::uint32_t i = 0; i < rows; ++i, ++row) {
+                value = advance(value, ids[row], hidden_[row]);
+                if (head_) picks[row] = value;
+                else hidden_[row] = static_cast<float>(value);
+                frontiers.push_back(value);
+            }
+            if (g < eager) state_[lane] = value;
+            else pending_.emplace_back(lane, std::move(frontiers));
+        }
+    }
+    std::size_t hidden_row_bytes() const { return sizeof(float); }
+    void export_hidden(float* out, std::uint32_t rows) { std::copy_n(hidden_.begin(), rows, out); }
+    void import_hidden(const float* in, std::uint32_t rows) { hidden_.assign(in, in + rows); }
+    void read_slot_logits(std::uint32_t, std::span<float> out) { std::ranges::fill(out, 0.0F); }
+    std::size_t packed_slot_state_bytes(std::uint32_t) const { return sizeof(std::uint32_t); }
+    void export_packed_slot(std::uint32_t lane, std::uint32_t, std::span<std::byte> image) {
+        std::memcpy(image.data(), &state_.at(lane), sizeof(std::uint32_t));
+    }
+    void import_packed_slot(std::uint32_t lane, std::uint32_t, std::span<const std::byte> image) {
+        std::memcpy(&state_.at(lane), image.data(), sizeof(std::uint32_t));
+    }
+    bool prompt_units_on() const { return windows_; }
+    template <class Seam>
+    void prompt_units(const strix::session::SlotRows& piece, std::span<const std::uint32_t> ids,
+                      std::span<std::uint32_t> picks, Seam& seam) {
+        auto value = state_.at(piece.slot);
+        for (std::uint32_t at = 0; at < piece.rows; at += kUnit) {
+            const auto rows = std::min(kUnit, piece.rows - at);
+            std::vector<float> unit(rows);
+            if (head_) seam.receive(std::as_writable_bytes(std::span(unit)));
+            for (std::uint32_t i = 0; i < rows; ++i) {
+                value = advance(value, ids[at + i], unit[i]);
+                unit[i] = static_cast<float>(value);
+            }
+            if (!head_) seam.send(std::as_bytes(std::span(unit)));
+            ++units;
+        }
+        state_[piece.slot] = value;
+        if (head_) picks.back() = value;
+    }
+    unsigned units = 0, verify_passes = 0;
+
+private:
+    bool windows_, head_ = false;
+    std::vector<std::uint32_t> state_;
+    std::vector<float> hidden_;
+    std::vector<std::pair<std::uint32_t, std::vector<std::uint32_t>>> pending_;
+};
+
+// A lone prompt piece crosses the seam per unit (forward_units) and lands the solo picks; decode keeps the verify seam.
+void run_layer_units() {
+    Pair link;
+    UnitStage stage0(true), stage1(true);
+    stage1.set_head(true);
+    strix::serve::PackedLayerStage<UnitStage> layer0(stage0, link.t0, false), layer1(stage1, link.t1, true);
+    PackedSlotCohort backend0(layer0, 2U, 4U, 64U), backend1(layer1, 2U, 4U, 64U);
+    const strix::serve::PackedPromptPasses passes{.rows = 64U, .members = 1U, .ride = false};
+    backend0.set_prompt_passes(passes);
+    backend1.set_prompt_passes(passes);
+    ReplicaOptions options;
+    Follower follower;
+    follower.start(backend1, link.t1, options);
+    std::uint32_t expect_units = 0;
+    try {
+        ReplicatedCohort pair(backend0, link.t0, options);
+        std::uint32_t a[2] = {0, 0}, b[2] = {0, 0};
+        const auto solo = [&](std::uint32_t lane, std::uint32_t id) {
+            a[lane] = (a[lane] + id + 1U) % 17U;
+            b[lane] = (b[lane] * 3U + a[lane]) % 17U;
+        };
+        const std::vector<std::vector<std::uint32_t>> prompts{{1, 4, 2, 9, 9, 3, 0, 5, 16, 7}, {6, 6, 1, 2, 8, 11, 3}};
+        for (std::uint32_t lane = 0; lane < 2U; ++lane) {
+            pair.prefill(lane, prompts[lane], true);
+            for (const auto id : prompts[lane]) solo(lane, id);
+            expect_units += (static_cast<std::uint32_t>(prompts[lane].size()) + UnitStage::kUnit - 1U) / UnitStage::kUnit;
+            check(pair.prefill_top(lane) == b[lane], "prompt units: the piece's pick equals the solo recurrence");
+        }
+        std::vector<std::uint32_t> next{b[0], b[1]}, picks(2);
+        const std::vector<CohortGroup> groups{{0U, 1U, true}, {1U, 1U, true}};
+        for (unsigned step = 0; step < 4U; ++step) {
+            pair.verify(groups, next, picks);
+            for (std::uint32_t lane = 0; lane < 2U; ++lane) {
+                solo(lane, next[lane]);
+                check(picks[lane] == b[lane], "prompt units: decode after the piece equals the solo recurrence");
+            }
+            pair.commit(std::vector<std::uint32_t>(2U, 1U));
+            next = picks;
+        }
+        pair.close();
+    } catch (...) {
+        follower.thread.join();
+        throw;
+    }
+    follower.thread.join();
+    check(follower.error.empty(), "prompt units: follower closed normally");
+    check(stage0.units == expect_units && stage1.units == expect_units, "prompt units: one seam message per unit");
+    check(stage0.verify_passes == 4U && stage1.verify_passes == 4U, "prompt units: prompts take no verify pass");
 }
 
 void run_identity(bool local_ops, const char* name) {
@@ -1521,6 +1650,7 @@ void run_tamper() {
 
 int main() {
     run_layer_slots();
+    run_layer_units();
     run_identity(true, "local ops");
     run_identity(false, "collective ops");
     run_frames();

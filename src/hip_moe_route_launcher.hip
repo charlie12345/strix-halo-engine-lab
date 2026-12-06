@@ -2669,12 +2669,13 @@ void preflight_hip_mtp_route(const MtpNativeContext& c) {
     mtp_native::disjoint({input,indices,weights,workspace,
         {t.runtime->address,t.runtime->bytes,t.runtime->allocation_generation}});
 }
-void launch_hip_mtp_route(const MtpNativeContext& c,void* stream) {
-    preflight_hip_mtp_route(c); mtp_native::stream(c,stream);
-    check_hip(hipGetLastError(),"MTP router pending HIP error");
+namespace {
+// The one-row MTP router logits of a context into its router workspace on `stream` (staged one-row / rows chains or
+// the parallel form; all the same bits). The one-token router and the draft batch rows of a width without a rows
+// router geometry both run it.
+void enqueue_mtp_route_logits_one_row(const MtpNativeContext& c,void* stream) {
     const auto h=static_cast<std::uint32_t>(c.model->hidden_size);
     const auto e=static_cast<std::uint32_t>(c.model->num_experts);
-    const auto k=static_cast<std::uint32_t>(c.model->num_experts_per_token);
     auto workspace=reinterpret_cast<float*>(c.resources->view(HipMtpBuffer::router_workspace).address);
     const auto hidden0=c.resources->view(HipMtpBuffer::hidden0).address;
     // The one-row staged chains (same bits as parallel_moe_route_logits_kernel); STRIX_ROUTER_STAGED=0: off.
@@ -2722,6 +2723,15 @@ void launch_hip_mtp_route(const MtpNativeContext& c,void* stream) {
         reinterpret_cast<const std::uint16_t*>(hidden0),
         reinterpret_cast<const void*>(c.tensors->router.runtime->address),h,e,workspace);
     check_hip(hipGetLastError(),"MTP native parallel route projection launch");
+}
+}
+void launch_hip_mtp_route(const MtpNativeContext& c,void* stream) {
+    preflight_hip_mtp_route(c); mtp_native::stream(c,stream);
+    check_hip(hipGetLastError(),"MTP router pending HIP error");
+    const auto e=static_cast<std::uint32_t>(c.model->num_experts);
+    const auto k=static_cast<std::uint32_t>(c.model->num_experts_per_token);
+    auto workspace=reinterpret_cast<float*>(c.resources->view(HipMtpBuffer::router_workspace).address);
+    enqueue_mtp_route_logits_one_row(c,stream);
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, wave_parallel_moe_route_select_kernel,dim3(1),dim3(kThreads),0,
         reinterpret_cast<hipStream_t>(stream),workspace,e,k,c.model->norm_topk_probability,
         reinterpret_cast<std::uint32_t*>(c.resources->view(HipMtpBuffer::routes).address),
@@ -2731,7 +2741,9 @@ void launch_hip_mtp_route(const MtpNativeContext& c,void* stream) {
 // Multi-session draft batch: launch_hip_mtp_route of every context on `stream`. The staged logits kernel exists
 // for 1, 2, 4 and 8 rows (same ascending FMA chain per expert and row at every row count; rows never reduce
 // across each other), so the live rows run as groups of 8, 4, 2 and 1; the selection runs once per row with
-// the one-token kernel's row body (rows_moe_route_select_kernel<wave>). Only the staged production branch.
+// the one-token kernel's row body (rows_moe_route_select_kernel<wave>). Only the staged production branch. A width
+// without a rows router geometry (staged_router_geometries: Qwen4), or an unaligned row, runs each row's one-token
+// logits (enqueue_mtp_route_logits_one_row: the per-lane draft's launches and bits) before the batched selection.
 bool hip_mtp_route_rows_supported() {
     static const bool staged=strix::envcfg::flag("STRIX_ROUTER_STAGED", true);
     return staged;
@@ -2747,15 +2759,16 @@ void launch_hip_mtp_route_rows(std::span<const MtpNativeContext> contexts,void* 
     const auto k=static_cast<std::uint32_t>(c0.model->num_experts_per_token);
     const auto* router=reinterpret_cast<const float*>(c0.tensors->router.runtime->address);
     RouterRowsArgs args{};
+    bool rows_form=staged && staged_router_rows_steps(h)!=0U;
     for(std::size_t t=0;t<contexts.size();++t) {
         const auto& c=contexts[t];
         preflight_hip_mtp_route(c);
         const auto hidden0=c.resources->view(HipMtpBuffer::hidden0).address;
-        if(!staged || staged_router_rows_steps(h)==0U || hidden0%16U || c.tensors->router.runtime->address%16U ||
-           reinterpret_cast<const float*>(c.tensors->router.runtime->address)!=router ||
+        rows_form=rows_form && hidden0%16U==0U && c.tensors->router.runtime->address%16U==0U;
+        if(reinterpret_cast<const float*>(c.tensors->router.runtime->address)!=router ||
            c.model->hidden_size!=h || c.model->num_experts!=e || c.model->num_experts_per_token!=k ||
            c.model->norm_topk_probability!=c0.model->norm_topk_probability)
-            throw std::invalid_argument("MTP router batch needs the staged branch and one shared router");
+            throw std::invalid_argument("MTP router batch needs one shared router");
         args.hidden[t]=reinterpret_cast<const void*>(hidden0);
         args.workspace[t]=reinterpret_cast<float*>(c.resources->view(HipMtpBuffer::router_workspace).address);
         args.indices[t]=reinterpret_cast<std::uint32_t*>(c.resources->view(HipMtpBuffer::routes).address);
@@ -2766,6 +2779,10 @@ void launch_hip_mtp_route_rows(std::span<const MtpNativeContext> contexts,void* 
     const auto* bf16 = q6p::find(router);
     const bool half = bf16 && bf16->kind == q6p::Kind::bf16 && bf16->rows == e && bf16->cols == h;
     std::uint32_t first=0;const auto count=static_cast<std::uint32_t>(contexts.size());
+    if(!rows_form) {
+        for(const auto& c:contexts) enqueue_mtp_route_logits_one_row(c,raw_stream);
+        first=count;
+    }
     const auto group=[&]<std::uint32_t R>() {
         RouterRowsArgs g{};
         for(std::uint32_t r=0;r<R;++r){g.hidden[r]=args.hidden[first+r];g.workspace[r]=args.workspace[first+r];}

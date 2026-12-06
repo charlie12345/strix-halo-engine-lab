@@ -667,6 +667,11 @@ struct HipMtpRuntime::Impl {
            owner->view(HipMtpBuffer::hyper_workspace).address%16U)return false;
         return hip_mtp_draft_q4(reinterpret_cast<const void*>(owner->tensors().eh_projection.runtime->address))!=nullptr;
     }
+    // The draft HC geometry of the owner's model (an entry of the core HC geometry list once forms.all() holds).
+    HipMtpHyperGeometry hyper_geometry() const {
+        const auto& m=owner->model();
+        return {static_cast<std::uint32_t>(m.hidden_size),static_cast<std::uint32_t>(m.hc_count),static_cast<std::uint32_t>(m.hc_lowrank)};
+    }
     struct PrimeSlot {std::uint64_t embedding,normalized,fused,hyper,hidden,injection,index_key,key,value,bytes;};
     PrimeSlot prime_layout() const {
         const auto align=[](std::uint64_t v){return (v+255U)&~std::uint64_t{255U};};
@@ -721,7 +726,7 @@ struct HipMtpRuntime::Impl {
             const auto& t=owner->tensors();
             const HipMtpHyperPrimeRows mix{{at(0,l.fused),prime_slot},{at(0,l.hidden),prime_slot},
                 {at(0,l.hyper),prime_slot},{at(0,l.injection),prime_slot}};
-            enqueue_hip_mtp_hyper_mix_q8_prime_rows(mix,static_cast<std::uint32_t>(n),
+            enqueue_hip_mtp_hyper_mix_q8_prime_rows(hyper_geometry(),mix,static_cast<std::uint32_t>(n),
                 reinterpret_cast<const float*>(t.attention_hc_norm.runtime->address),
                 reinterpret_cast<const void*>(t.attention_hc_down.runtime->address),hc_inject.get(),
                 reinterpret_cast<const void*>(t.attention_hc_up.runtime->address),owner->model().rms_norm_epsilon,stream);
@@ -735,7 +740,7 @@ struct HipMtpRuntime::Impl {
             mix.workspace[t]=reinterpret_cast<float*>(at(t,l.hyper));mix.injection[t]=reinterpret_cast<float*>(at(t,l.injection));
         }
         const auto& t=owner->tensors();
-        enqueue_hip_mtp_hyper_mix_q8_rows(mix,static_cast<std::uint32_t>(n),reinterpret_cast<const float*>(t.attention_hc_norm.runtime->address),
+        enqueue_hip_mtp_hyper_mix_q8_rows(hyper_geometry(),mix,static_cast<std::uint32_t>(n),reinterpret_cast<const float*>(t.attention_hc_norm.runtime->address),
             reinterpret_cast<const void*>(t.attention_hc_down.runtime->address),hc_inject.get(),
             reinterpret_cast<const void*>(t.attention_hc_up.runtime->address),owner->model().rms_norm_epsilon,stream);
         HipMtpCacheRowsBatch cache{};

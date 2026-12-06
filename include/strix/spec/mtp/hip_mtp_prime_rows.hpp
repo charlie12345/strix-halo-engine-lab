@@ -4,6 +4,7 @@
 #endif
 #include <cstdint>
 #include <span>
+#include "strix/spec/mtp/hip_mtp_fast_draft.hpp"
 #include "strix/spec/mtp/hip_mtp_input_fusion.hpp"
 
 namespace strix {
@@ -37,7 +38,7 @@ static_assert(sizeof(HipMtpHyperPrimeRows)==64U && sizeof(HipMtpCachePrimeRows)=
 // Shared kernel instantiations use these strided scratch views; hidden inputs remain arbitrary pointers.
 void launch_hip_mtp_embedding_prime_rows(const MtpNativeContext&,std::span<const std::uint32_t>,HipMtpPrimeStride,void*);
 void launch_hip_mtp_input_fusion_prime_rows(std::span<const HipMtpInputFusionRequest>,void*);
-void enqueue_hip_mtp_hyper_mix_q8_prime_rows(const HipMtpHyperPrimeRows&,std::uint32_t,const float*,const void*,
-    const float*,const void*,float,void*);
+void enqueue_hip_mtp_hyper_mix_q8_prime_rows(const HipMtpHyperGeometry&,const HipMtpHyperPrimeRows&,std::uint32_t,
+    const float*,const void*,const float*,const void*,float,void*);
 void launch_hip_mtp_cache_prime_rows(const MtpNativeContext&,const HipMtpCachePrimeRows&,std::uint32_t,void*);
 } // namespace strix

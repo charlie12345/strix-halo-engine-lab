@@ -50,7 +50,7 @@ void check_hc_down_i8() {
             plan.last_rows > 0U && plan.last_rows <= plan.tile_rows, "HC INT8 tile and tail coverage");
     }
     expect(!select_down_prefill(2049U, true, true, true, true) &&
-        !select_down_prefill(16400U, true, true, true, true) &&
+        !select_down_prefill(strix::known_prefill_max_rows + 16U, true, true, true, true) &&
         !select_down_prefill(2048U, false, true, true, true) &&
         !select_down_prefill(2048U, true, false, true, true) &&
         !select_down_prefill(2048U, true, true, false, true) &&
@@ -776,13 +776,15 @@ int main() try {
                     expect((off.options.capability_prompt_f16 & kFastPrefillCapQ8Bf16) == 0U,
                         "master off restores the incumbent operand: " + what);
                 }
-                expect(cli.arithmetic_fallback == (on ? "" : "capability-exact-prompt") &&
+                // An HC lever request admits the HC family alone: prompt arithmetic with its own identity.
+                const bool arith = on || hc_family;
+                expect(cli.arithmetic_fallback == (arith ? "" : "capability-exact-prompt") &&
                     cli.options.numerical_profile == DecodeNumericalProfile::exact_v5 && !cli.options.prefill_numerical_profile,
                     "route arithmetic receipt and unsplit decode profile: " + what + " fallback '" + cli.arithmetic_fallback + "'");
                 expect(numerical_profile_pair_identity(numerical_profile_pair(cli.options)) ==
                         numerical_profile_pair_identity(numerical_profile_pair(served.options)) &&
                     (numerical_profile_pair_identity(numerical_profile_pair(cli.options)) ==
-                        strix::numerical_profile_identity(DecodeNumericalProfile::exact_v5)) == !on,
+                        strix::numerical_profile_identity(DecodeNumericalProfile::exact_v5)) == !arith,
                     "numerical identity: unchanged when off, own identity when on: " + what);
                 expect(on ? cli.options.capability_prompt_f16_receipt.starts_with("prompt_f16=") &&
                         cli.organization.prompt_capability_receipt.find("gdn_in=engaged") != std::string::npos :

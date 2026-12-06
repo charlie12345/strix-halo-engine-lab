@@ -15,9 +15,6 @@ model-include include/strix/mtp_bundle_defaults.hpp 1
 model-include include/strix/mtp_draft_profiles.hpp 1
 model-include include/strix/pair/state_decls.hpp 1
 model-include include/strix/session/mtp_draft_discovery.hpp 1
-model-include src/core/mtp/hip_mtp_draft_head.hip 1
-model-include src/core/mtp/hip_mtp_fast_draft.hip 1
-model-include src/core/mtp/hip_mtp_input_fusion.hip 1
 model-include src/cuda/weight/ggml_sources.cuh 6
 model-include src/cuda/weight/gsq_sources.cuh 1
 model-include src/cuda/weight/registry.cu 1
@@ -50,7 +47,7 @@ model-kernel src/cuda/models/ds41/ds41_core_io.cu 2
 model-kernel src/cuda/models/ds41/ds41_core_moe.cu 3
 model-kernel src/cuda/models/ds41/ds41_core_norm.cu 6
 model-kernel src/cuda/models/ds41/ds41_dense_fast.cu 4
-model-kernel src/cuda/models/ds41/ds41_dspark.cu 19
+model-kernel src/cuda/models/ds41/ds41_dspark.cu 13
 model-kernel src/cuda/models/ds41/ds41_fast_attention.cu 2
 model-kernel src/cuda/models/ds41/ds41_fast_index.cu 3
 model-kernel src/cuda/models/ds41/ds41_hot_site.cu 5
@@ -71,7 +68,7 @@ model-kernel src/cuda/models/qwen/qwen_mtp_draft.cu 8
 model-kernel src/cuda/models/qwen/qwen_plemtp.cu 21
 model-kernel src/cuda/models/qwen/qwen_prefill_driver.cu 2
 model-kernel src/cuda/models/qwen/qwen_transcode.cu 2
-model-kernel src/deepseek41/dspark/hip_ds41_dspark.hip 19
+model-kernel src/deepseek41/dspark/hip_ds41_dspark.hip 13
 model-kernel src/gemma4/exl3/device.hip 16
 model-kernel src/gemma4/kernels/a8.hip 3
 model-kernel src/gemma4/kernels/attention.hip 14

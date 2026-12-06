@@ -24,6 +24,7 @@
 
 #include "strix/ds41_formats.hpp"
 #include "strix/ds41_moe.hpp"
+#include "strix/model_data/deepseek_v4_1_flash.hpp"
 
 #include <array>
 #include <cstdint>
@@ -38,11 +39,11 @@
 
 namespace strix::ds41::dspark {
 
-inline constexpr std::uint32_t hidden = 5120;
+inline constexpr auto hidden = static_cast<std::uint32_t>(model_data::deepseek_v4_1_flash::dims::hidden);  // 5120
 inline constexpr std::uint32_t hc = 4;
 inline constexpr std::uint32_t stream_width = hc * hidden;        // 20480
 inline constexpr std::uint32_t mix_count = (2U + hc) * hc;        // 24: pre[4], post[4], comb[4][4]
-inline constexpr std::uint32_t block_size = 5;
+inline constexpr auto block_size = static_cast<std::uint32_t>(model_data::deepseek_v4_1_flash::drafter::block);  // [drafter] block = 5
 inline constexpr std::uint32_t window = 128;
 inline constexpr std::uint32_t heads = 64;
 inline constexpr std::uint32_t head_dim = 512;
@@ -56,8 +57,8 @@ inline constexpr std::uint32_t o_width = o_groups * o_rank;       // 8192
 inline constexpr std::uint32_t stages = 3;
 inline constexpr std::uint32_t target_layers = 3;                 // 37, 38, 39
 inline constexpr std::uint32_t main_width = target_layers * hidden; // 15360
-inline constexpr std::uint32_t vocab = 129280;
-inline constexpr std::uint32_t markov_rank = 256;
+inline constexpr auto vocab = static_cast<std::uint32_t>(model_data::deepseek_v4_1_flash::dims::vocab);  // 129280
+inline constexpr auto markov_rank = static_cast<std::uint32_t>(model_data::deepseek_v4_1_flash::extras::dspark_markov_rank);  // 256
 inline constexpr std::uint32_t confidence_width = hidden + markov_rank; // 5376
 inline constexpr std::uint32_t experts = 128;
 inline constexpr std::uint32_t top_k = 3;

@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1843. Undocumented: 935. Unreferenced candidates: 206.
+Switches: 1847. Undocumented: 934. Unreferenced candidates: 204.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -23,7 +23,6 @@ never admit a lever or change its default.
 Name occurs in the tracked tree only at its read site(s): nothing sets, documents, tests or scripts it.
 Removal candidates, not proven dead.
 
-- `STRIX_COHORT_TRACE_STEPS`
 - `STRIX_CUDA_COHORT_HEAD_ROWS`
 - `STRIX_CUDA_DECODE_KEY_BLOCK`
 - `STRIX_CUDA_DECODE_PLAN_RECEIPT`
@@ -62,7 +61,6 @@ Removal candidates, not proven dead.
 - `STRIX_ERNIE_EXPERT_GROUPING`
 - `STRIX_ERNIE_GREEDY_ID_ONLY`
 - `STRIX_ERNIE_PAIR_PROFILE`
-- `STRIX_ERNIE_PROMPT_E4M3_F16`
 - `STRIX_ERNIE_TP_HEAD_SPLIT`
 - `STRIX_ERNIE_TP_PREFILL_WIDE`
 - `STRIX_ERNIE_TP_PREFILL_WITNESS`
@@ -275,7 +273,7 @@ Removal candidates, not proven dead.
 | `STRIX_COHORT_SHARED_ELEMENTWISE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_COHORT_SHARED_EXPERT` | flag | on | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_COHORT_STEP_ROWS` | text | site | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
-| `STRIX_COHORT_TRACE_STEPS` | flag | off | diagnostic | **UNDOCUMENTED** |
+| `STRIX_COHORT_TRACE_STEPS` | flag | off | diagnostic | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_COHORT_WIDE` | text | site | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_COHORT_WIDE_LOG` | text | site | diagnostic | `docs/engine/scheduling/joint-serving-windows.md` |
 | `STRIX_COHORT_WIDTHS` | choice | site | unclassified | **UNDOCUMENTED** |
@@ -309,6 +307,7 @@ Removal candidates, not proven dead.
 | `STRIX_CUDA_MOE_ADAPTIVE_ROWS` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_MOE_BLOCK_SCALED_EVICT_FIRST` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_MOE_BLOCK_SCALED_TRACE` | flag | off | diagnostic | **UNDOCUMENTED** |
+| `STRIX_CUDA_MOE_MXFP8_GATE_QUANTIZE` | flag | on | unclassified | `docs/models/inkling2-mini/README.md` |
 | `STRIX_CUDA_MOE_NATIVE_MXFP8` | flag | off | unclassified | `docs/optimizations.md` |
 | `STRIX_CUDA_MOE_NVFP4_ROWS64` | flag | off | unclassified | `docs/optimizations.md` |
 | `STRIX_CUDA_PACKED_DECODE_ATTENTION` | flag | on | unclassified | **UNDOCUMENTED** |
@@ -615,6 +614,7 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_WEIGHT_HASHES` | text | site | unclassified | `docs/models/deepseek-v4.1/prepared-load.md` |
 | `STRIX_DSRTX_STEP0_STATE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_EAGER_CODE_LOAD` | text | site | unclassified | `docs/engine/prefill/hc-output-wmma-qualification.md` |
+| `STRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME` | flag | site | unclassified | `docs/engine/kernels/q4k-a8g32-native-gate-up.md` |
 | `STRIX_ENGRAM_STAGGER` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_ENGRAM_WINDOW_READ` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_ERNIE_DRAFT_DEPTH` | text | site | profile | **UNDOCUMENTED** |
@@ -628,6 +628,7 @@ Removal candidates, not proven dead.
 | `STRIX_ERNIE_TP_HEAD_SPLIT` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_ERNIE_TP_PREFILL_WIDE` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_ERNIE_TP_PREFILL_WITNESS` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_EXPERIMENTAL_MALL_Q2_DOWN_NT` | flag | off | unclassified | `docs/ds41-mall-policy.md` |
 | `STRIX_EXPERIMENTAL_MALL_SHARED_DOWN_NT` | flag | off | unclassified | `docs/qwen-mall-policy.md` |
 | `STRIX_EXPERT_MULTIROW_FIRST` | flag | off | unclassified | `docs/optimizations.md` |
 | `STRIX_EXPERT_PROMOTION_MIB` | text | site | unclassified | `docs/engine/memory/expert-residency.md` |
@@ -1433,7 +1434,6 @@ Removal candidates, not proven dead.
 | `STRIX_MTP_PRIME_BATCH` | integer | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_MTP_PRIME_PROJ_ROWS` | integer | site | unclassified | `docs/optimizations.json` |
 | `STRIX_MTP_PRIME_ROWS` | text | site | unclassified | `docs/measured-gains.es.md` |
-| `STRIX_MTP_PROFILE_DRAFT_DEPTH` | text | site | unclassified | `docs/optimizations.json` |
 | `STRIX_MTP_PROJ_ROWS` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_MTP_REPROBE` | number | site | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_MTP_REQUEST_RESET` | flag | on | unclassified | `docs/decisions/decision-register.md` |
@@ -1901,6 +1901,8 @@ Removal candidates, not proven dead.
 | `STRIX_SERVE_CHAIN_WORK_PRICING` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_CHEAP_MIXED_VERIFY` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_CHUNKED_KV_RECOMPUTE` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_SERVE_COHORT_REGIMES` | text | site | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
+| `STRIX_SERVE_COHORT_REGIME_COSTS` | text | site | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_SERVE_COLD_LOOKUP` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_COPY_FOLD` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_CO_FORWARD_LANE_SPECULATION` | flag | off | unclassified | **UNDOCUMENTED** |
@@ -2005,7 +2007,7 @@ Removal candidates, not proven dead.
 | `STRIX_SERVE_WIDE_MIXED_GRAPHS` | flag | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_WIDE_PLAIN_REFRESH` | number | site | unclassified | `docs/engine/serving/serving.md` |
 | `STRIX_SERVE_WIDE_ROWS` | flag | on | unclassified | **UNDOCUMENTED** |
-| `STRIX_SERVE_WIDE_VERIFY` | flag | off | unclassified | `docs/engine/serving/serving.md` |
+| `STRIX_SERVE_WIDE_VERIFY` | flag | off | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_SESSION_CACHE` | text | site | unclassified | `docs/deployment.es.md` |
 | `STRIX_SESSION_DISK` | text | site | unclassified | `docs/engine/serving/session-cache.md` |
 | `STRIX_SHARED_DETACH` | flag | on | unclassified | **UNDOCUMENTED** |

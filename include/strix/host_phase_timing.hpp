@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <map>
 #include <string>
+#include "strix/levers.hpp"
 #if defined(__linux__)
 #include <time.h>
 #endif
@@ -15,8 +16,8 @@ namespace strix {
 // STRIX_CYCLE_TIMING_SLOW=<ms>: also prints every single phase longer than <ms> as it happens, with its
 // steady-clock and boot-clock end times in ns ("slow phase t=<ns> bt=<ns> <name> <ms>"), to place host stalls on a kernel trace.
 struct HostPhaseTiming {
-    double slow_ms = [] { const char* v = std::getenv("STRIX_CYCLE_TIMING_SLOW"); return v ? std::atof(v) : -1.0; }();
-    bool enabled = std::getenv("STRIX_CYCLE_TIMING") != nullptr || slow_ms >= 0.0;
+    double slow_ms = [] { const char* v = ::strix::levers::raw("STRIX_CYCLE_TIMING_SLOW"); return v ? std::atof(v) : -1.0; }();
+    bool enabled = ::strix::levers::raw("STRIX_CYCLE_TIMING") != nullptr || slow_ms >= 0.0;
     std::chrono::steady_clock::time_point last{};
     std::map<std::string, std::pair<double, unsigned long long>> totals;
     ~HostPhaseTiming() {

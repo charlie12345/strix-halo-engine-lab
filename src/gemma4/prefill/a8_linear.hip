@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string_view>
+#include "strix/levers.hpp"
 
 namespace strix::gemma4::prefill {
 namespace {
@@ -29,7 +30,7 @@ unsigned padded_rows(unsigned rows) { return (rows + 127U) / 128U * 128U; }
 // Startup default from STRIX_G4_PREFILL_A8_KERNEL (5 when unset); set_a8_kernel overrides it (benchmarks/tests).
 unsigned& a8_kernel_choice() {
     static unsigned choice = [] {
-        const auto* p = std::getenv("STRIX_G4_PREFILL_A8_KERNEL");
+        const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_A8_KERNEL");
         return p && *p >= '0' && *p <= '9' ? unsigned(*p - '0') : 5U;
     }();
     return choice;

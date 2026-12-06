@@ -1,4 +1,5 @@
 #include "strix/qwen_model_description.hpp"
+#include "strix/model/a4_policy_value.hpp"
 #include "strix/model_data/qwen3_8_flash_next.hpp"
 #include "strix/model_data/qwen4_35b_a3b.hpp"
 
@@ -255,6 +256,12 @@ ModelContract read_contract(const ModelDescription& file, Checks& check, const M
         }
         check.fixed(file, "moe.prefill_operands", Value{std::move(bands)});
     }
+    // W4A4 expert recipe (strix/lowprec/a4_policy.hpp): the file must equal the compiled copy.
+    const auto a4_leaves = [&](const Value& policy) {
+        for (const auto& [key, leaf] : std::get<Value::Table>(policy.data)) check.fixed(file, "moe.a4_policy." + key, leaf);
+    };
+    if (flash_next) a4_leaves(STRIX_A4_POLICY_VALUE(model_data::qwen3_8_flash_next::moe));
+    else if (out.name == "qwen4-35b-a3b") a4_leaves(STRIX_A4_POLICY_VALUE(model_data::qwen4_35b_a3b::moe));
     check.unknown(file.fields);
     if (check.errors.empty()) {
         const auto error = out.validate();

@@ -12,6 +12,7 @@
 #include "strix/serve/forward_graphs.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 #include <strix_trellis.h>
 
 #include <algorithm>
@@ -37,7 +38,7 @@ inline void lib_ok(strix_status s, const std::string& what) {
 // STRIX_GLM_ALLOC_LOG=1 (diagnostic, R >= 3 fault (review finding)): every engine device allocation's VA range on stderr,
 // to map the kernel log's faulting page to its owner.
 inline void alloc_log(const void* p, std::size_t bytes, const char* what) {
-    static const bool on = std::getenv("STRIX_GLM_ALLOC_LOG") != nullptr && std::string(std::getenv("STRIX_GLM_ALLOC_LOG")) == "1";
+    static const bool on = ::strix::levers::raw("STRIX_GLM_ALLOC_LOG") != nullptr && std::string(::strix::levers::raw("STRIX_GLM_ALLOC_LOG")) == "1";
     if (on) std::fprintf(stderr, "alloc-log: %p-%p %zu B %s\n", p, static_cast<const void*>(static_cast<const char*>(p) + bytes), bytes, what);
 }
 template <class T> inline T* dalloc(std::size_t n) {
@@ -222,7 +223,7 @@ public:
         allocated_ += b;
         recorded_.push_back(b);
         // STRIX_GLM_BUF_ZERO=1 (diagnostic, R >= 3 fault): touch every page of the buffer at allocation (zeroed)
-        static const bool zero = std::getenv("STRIX_GLM_BUF_ZERO") != nullptr && std::string(std::getenv("STRIX_GLM_BUF_ZERO")) == "1";
+        static const bool zero = ::strix::levers::raw("STRIX_GLM_BUF_ZERO") != nullptr && std::string(::strix::levers::raw("STRIX_GLM_BUF_ZERO")) == "1";
         return zero ? dzero<T>(n) : dalloc<T>(n);
     }
     // Requested bytes of every real device allocation made through the Lib (weights, arenas, state, buffers), and the
@@ -248,7 +249,7 @@ public:
         lib_ok(strix_matmul_workspace_bytes(ctx_, &d, &bytes), "workspace");
         // STRIX_GLM_WS_GUARD=1 (diagnostic, R >= 3 fault (review finding)): the workspace is followed by a 1 MiB guard of
         // 0xA5 bytes, re-checked after every call (stream sync); every new (N, K, rows) logs its workspace bytes.
-        static const bool guard = std::getenv("STRIX_GLM_WS_GUARD") != nullptr && std::string(std::getenv("STRIX_GLM_WS_GUARD")) == "1";
+        static const bool guard = ::strix::levers::raw("STRIX_GLM_WS_GUARD") != nullptr && std::string(::strix::levers::raw("STRIX_GLM_WS_GUARD")) == "1";
         constexpr std::uint64_t kGuard = 1ULL << 20;
         if (guard) {
             static std::set<std::tuple<std::uint64_t, std::uint64_t, unsigned>> seen;

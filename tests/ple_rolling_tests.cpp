@@ -20,6 +20,7 @@
 #include <set>
 #include <stdexcept>
 #include <utility>
+#include "strix/levers.hpp"
 #if defined(__linux__)
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -843,7 +844,7 @@ void verified_credit() {
     Prefetcher verified(c,contract,prompt);
     expect(verified.credit_bytes() == 25193033728ULL, "runtime getter exposes rolling credit only after verified setup");
     expect(verified.claim_stage_prime() && !verified.claim_stage_prime(), "only one setup staging prime across owners");
-    const auto* prior_stats = std::getenv("STRIX_PLE_ROLLING_STATS");
+    const auto* prior_stats = ::strix::levers::raw("STRIX_PLE_ROLLING_STATS");
     const std::string saved_stats = prior_stats ? prior_stats : "";
     const bool had_stats = prior_stats != nullptr;
     auto* capture = std::tmpfile();

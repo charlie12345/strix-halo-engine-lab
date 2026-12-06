@@ -5,6 +5,7 @@
 // minimax-m3 index projections in one launch, exact dense_t order (src/minimax/attn/index_proj.hpp).
 #include "index_proj.hpp"
 #include "core/fma_rows_chunked.hpp"
+#include "strix/levers.hpp"
 
 #include <cstdlib>
 #include <stdexcept>
@@ -44,7 +45,7 @@ template <unsigned D> void launch_decode(const IndexProjView& v, unsigned rpw, h
 
 unsigned split_default() {  // STRIX_MMATTN_PROJ_SPLIT=0 disables the row split (measurements determine the default)
     static const unsigned r = [] {
-        const char* e = std::getenv("STRIX_MMATTN_PROJ_SPLIT");
+        const char* e = ::strix::levers::raw("STRIX_MMATTN_PROJ_SPLIT");
         return e != nullptr && e[0] == '0' ? 0U : 2U;
     }();
     return r;
@@ -57,7 +58,7 @@ unsigned split_default() {  // STRIX_MMATTN_PROJ_SPLIT=0 disables the row split 
 // the in-order vmcnt with the weight stream. STRIX_MMATTN_PROJ_LDS=1 opts in (benches).
 unsigned lds_default() {
     static const unsigned r = [] {
-        const char* e = std::getenv("STRIX_MMATTN_PROJ_LDS");
+        const char* e = ::strix::levers::raw("STRIX_MMATTN_PROJ_LDS");
         return e != nullptr && e[0] == '1' ? 1U : 0U;
     }();
     return r;
@@ -65,7 +66,7 @@ unsigned lds_default() {
 
 unsigned ring_override() {  // STRIX_MMATTN_PROJ_RING (8/16/32/48) overrides the measured choice; 0 = none
     static const unsigned r = [] {
-        const char* e = std::getenv("STRIX_MMATTN_PROJ_RING");
+        const char* e = ::strix::levers::raw("STRIX_MMATTN_PROJ_RING");
         const long x = e != nullptr ? std::strtol(e, nullptr, 10) : 0;
         return x == 8 || x == 16 || x == 32 || x == 48 ? static_cast<unsigned>(x) : 0U;
     }();

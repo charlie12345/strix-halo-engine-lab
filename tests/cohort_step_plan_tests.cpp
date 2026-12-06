@@ -1,4 +1,5 @@
 #include "strix/cohort_step_plan.hpp"
+#include "strix/serve/cohort_regimes.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdlib>
@@ -12,6 +13,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <utility>
+#include "strix/levers.hpp"
 
 namespace {
 void require(bool pass, std::source_location at = std::source_location::current()) {
@@ -257,7 +259,7 @@ void check_joint_plan() {
     // Its table equals the joint table up to 4 live lanes; from 5 lanes a full round holds at most one step of rows.
     {
         const auto priced = strix::cohort_priced_rows();
-        if (std::getenv("STRIX_COHORT_ROWS") == nullptr) require(priced == strix::cohort_step_rows());
+        if (::strix::levers::raw("STRIX_COHORT_ROWS") == nullptr) require(priced == strix::cohort_step_rows());
         else require(priced == strix::cohort_joint_rows());
         const auto table = strix::cohort_draft_rows_by_live(std::max(priced, 16U), 8U, 8U);
         const auto joint = strix::cohort_draft_rows_by_live(32U, 8U, 8U);
@@ -277,9 +279,53 @@ void check_joint_plan() {
             (std::vector<std::vector<std::size_t>>{{0, 1, 2, 3}, {4, 5}}));
     std::cout << "joint plan: " << cases << " cases equal the former inline plan, " << shared_steps << " shared steps\n";
 }
+
+void check_wide_width_plan() {
+    using strix::cohort_step_plan;
+    using strix::cohort_width_limits;
+    const auto selected = strix::serve::CohortRegimes::resolve("auto", "17:9:8,32:9:9,33:9:10,64:9:8");
+    require(selected.select(17U) == strix::serve::CohortRegime::wide);
+    require(selected.select(32U) == strix::serve::CohortRegime::incumbent);
+    require(selected.select(33U) == strix::serve::CohortRegime::incumbent);
+    require(selected.select(63U) == strix::serve::CohortRegime::incumbent);
+    require(selected.select(64U) == strix::serve::CohortRegime::wide);
+    require(selected.select(65U) == strix::serve::CohortRegime::incumbent);
+
+    for (std::uint32_t width = 1U; width <= 64U; ++width) {
+        const auto& limits = cohort_width_limits(width);
+        const auto expected_step = width <= 16U ? 16U : width <= 32U ? 32U : 64U;
+        require(limits.step_rows == expected_step && limits.joint_rows == 2U * expected_step);
+        const auto budget = std::max(16U, 2U * width);
+        const auto draft = strix::cohort_draft_rows_for_width(budget, 8U, width, limits.draft_rows_per_lane);
+        require(draft == (width <= 16U ? strix::cohort_draft_rows_for_width(budget, 8U, width) : 3U));
+
+        if (width <= 16U) continue;
+        const std::vector<std::uint32_t> anchors(width, 2U);
+        require(strix::cohort_budget_groups(anchors, limits.joint_rows).size() == 1U);
+        const auto plan = cohort_step_plan(anchors, limits.step_rows);
+        require(plan.size() == 2U && plan[0].size() == expected_step / 2U &&
+                plan[1].size() == width - plan[0].size());
+        std::size_t next = 0;
+        for (const auto& bin : plan) for (const auto index : bin) require(index == next++);
+        OwnerBook book;
+        const auto chunks = strix::cohort_step_chunks<FakeOwner>(anchors, 16U, 8U,
+            [&](std::size_t lane, std::uint32_t rows) { return book.get(lane, rows); }, limits.step_rows);
+        next = 0;
+        for (const auto& chunk : chunks) {
+            require(chunk.members.size() <= 8U);
+            for (const auto index : chunk.members) require(index == next++);
+        }
+        require(next == width);
+    }
+    const std::array<std::uint32_t, 4> ragged{8U, 8U, 4U, 2U};
+    require(cohort_step_plan(ragged, 64U) ==
+            (std::vector<std::vector<std::size_t>>{{0, 1, 2, 3}}));
+    require(cohort_step_plan(ragged, 16U) == (std::vector<std::vector<std::size_t>>{{0, 1}, {2}, {3}}));
+}
 }
 int main(int argc, char* argv[]) {
     check_joint_plan();
+    check_wide_width_plan();
     check_row_splits();
     check_combine_joins();
     if (argc > 1) require(strix::cohort_step_rows() == (std::string_view(argv[1]) == "16" ? 16U : 8U));

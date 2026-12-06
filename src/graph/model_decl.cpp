@@ -581,7 +581,7 @@ StageDecl ModelDeclLoader::stage(StageFields& detail) {
     const V id = detail.id;
     keys_only(t, "|id|table|graph|after|before|op|form|entry|site|in|out|weight|operand|operands|"
         "rows|split|numeric|leaves|reduce|kernels|call|when|row_when|pos|state|attn|"
-        "in_domain|out_domain|join_order|guard|activation|norm|gate|residual|bias|attrs|", id);
+        "in_domain|out_domain|join_order|guard|activation|norm|gate|residual|bias|attrs|moves|", id);
     StageDecl s;
     s.id = keep(id);
     const auto op = required(t, "op", id);
@@ -595,6 +595,24 @@ StageDecl ModelDeclLoader::stage(StageFields& detail) {
     if (!outputs.empty()) s.out = keep(outputs.front());
     else if (s.op == Op::store || s.op == Op::clear || get(t, "state")) s.out = s.id;
     else fail(id, "missing out");
+    // A copy of several inputs states where each input goes (`moves = { input = "value" }`): exactly one input lands in
+    // `out`, every input is named once, and no move names an undeclared input.
+    if (get(t, "moves")) {
+        if (s.op != Op::copy) fail(id, "moves on a stage that is not a copy");
+        bool into_out = false;
+        for (const auto& [from, to] : table(t, "moves")) {
+            if (std::ranges::find(inputs, V(from)) == inputs.end()) fail(id, "move of an undeclared input " + from);
+            const auto& target = as<std::string>(to, id, "a value id");
+            if (target.empty()) fail(id, "move without a target");
+            if (V(target) == s.out) {
+                if (into_out) fail(id, "two moves into out");
+                into_out = true;
+            }
+        }
+        for (const auto input : inputs)
+            if (!get(table(t, "moves"), input)) fail(id, "input without a move " + std::string(input));
+        if (!into_out) fail(id, "no move writes out");
+    }
     const auto weights_list = words(t, "weight");
     const auto& operand = table(t, "operand");
     const auto items = extent(operand, "items", 1, id);
@@ -818,6 +836,16 @@ void ModelDeclLoader::graph(const T& config, std::vector<T> stage_rows, std::siz
     g.group = narrow<std::uint32_t>(extent(config, "group", 0, result.id), result.id);
     Traits used = (1U << 7) - 1U;
     for (const auto& [name, c] : classes_) used |= c.bit;
+    // Per-visit trait words: a looped schedule (a pass > 0 visit, or visits out of layer order) gets the visit list of
+    // the stage graph (graph::instances walks it); an identity schedule keeps the per-layer words only.
+    const auto& visits = out_.schedule;
+    const bool looped = std::ranges::any_of(visits, [](const LayerVisit& v) {
+        return v.pass != 0U || v.logical_layer != v.physical_layer;
+    });
+    std::vector<Traits> visit_traits(visits.size());
+    for (std::size_t i = 0; i < visits.size(); ++i)
+        for (const auto& [name, c] : classes_)
+            if (in_class(c, visits[i], "decode", name, 0)) visit_traits[i] |= c.bit;
     std::map<std::vector<bool>, Traits> legacy_guards;
     for (auto& row : stage_rows) {
         const auto id = required(row, "id", result.id);
@@ -831,17 +859,20 @@ void ModelDeclLoader::graph(const T& config, std::vector<T> stage_rows, std::siz
         auto& detail = result.rows.back();
         auto s = stage(detail);
         if (const auto when = word(detail.fields, "when"); !when.empty() && !s.when_all && !s.when_none) {
-            std::vector<bool> mask(g.layers.size());
-            for (const auto& visit : out_.schedule)
-                if (visit.pass == 0) mask[visit.physical_layer] = guard(when, visit, "decode", s.id);
+            // Keyed by visit (identity schedule: visit i = layer i, the per-layer mask as before).
+            std::vector<bool> mask(visits.size());
+            for (std::size_t i = 0; i < visits.size(); ++i) mask[i] = guard(when, visits[i], "decode", s.id);
             if (std::ranges::find(mask, false) != mask.end()) {
                 auto [found, added] = legacy_guards.try_emplace(mask, 0);
                 if (added) {
                     if (used == std::numeric_limits<Traits>::max()) fail(s.id, "legacy StageGraph trait capacity exceeded");
                     found->second = Traits{1} << std::countr_one(used);
                     used |= found->second;
-                    for (std::size_t l = 0; l < mask.size(); ++l)
-                        if (mask[l]) g.layers[l] |= found->second;
+                    for (std::size_t i = 0; i < mask.size(); ++i) {
+                        if (!mask[i]) continue;
+                        visit_traits[i] |= found->second;
+                        if (visits[i].pass == 0) g.layers[visits[i].physical_layer] |= found->second;
+                    }
                 }
                 s.when_all = found->second;
             }
@@ -866,6 +897,11 @@ void ModelDeclLoader::graph(const T& config, std::vector<T> stage_rows, std::siz
                         matched.insert(stage_row.operand.tensor);
             for (const auto symbol : matched) legacy.push_back({symbol, format, layers});
         }
+    }
+    if (looped) {
+        g.visits.clear();
+        for (std::size_t i = 0; i < visits.size(); ++i)
+            g.visits.push_back({visits[i].physical_layer, visits[i].pass, visit_traits[i]});
     }
     g.before = tables[0];
     g.layer = tables[1];

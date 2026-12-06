@@ -1,6 +1,7 @@
 #include "strix/startup_markers.hpp"
 #include "strix/ple_reclaim.hpp"
 #include "strix/qpf2k_defaults.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -69,13 +70,13 @@ std::int64_t kfd_evicted_ms() {
 
 Mode requested() noexcept {
     if (qpf2k::suppressed(qpf2k::Item::ple_reclaim)) return Mode::off;
-    const char* v = std::getenv("STRIX_PLE_RECLAIMABLE");
+    const char* v = ::strix::levers::raw("STRIX_PLE_RECLAIMABLE");
     if (v) {
         if (std::strcmp(v, "1") == 0) return Mode::required;
         return std::strcmp(v, "auto") == 0 ? Mode::automatic : Mode::off;
     }
     // Also honor the defaults policy when no startup injection has run (host callers/tests).
-    const char* defaults = std::getenv("STRIX_QPF2K_DEFAULTS");
+    const char* defaults = ::strix::levers::raw("STRIX_QPF2K_DEFAULTS");
     return qpf2k::gsq_model || (defaults && defaults[0] == '0') ? Mode::off : Mode::automatic;
 }
 
@@ -318,7 +319,7 @@ Prefetcher::Prefetcher(Config config, const PleHashContract& contract, std::span
             const auto resident = resident_bytes(&error);
             if (error || resident > config_.drop_residual_bytes)
                 throw std::runtime_error("PLE O_DIRECT: end-of-turn mapping residency verification failed");
-            if (const auto* v = std::getenv("STRIX_PLE_ROLLING_STATS"); v && std::strcmp(v, "1") == 0)
+            if (const auto* v = ::strix::levers::raw("STRIX_PLE_ROLLING_STATS"); v && std::strcmp(v, "1") == 0)
                 std::fprintf(stderr, "ple-direct turn: mapping-resident-pages-end=%llu\n",
                     static_cast<unsigned long long>(resident / config_.page));
         };
@@ -418,7 +419,7 @@ std::shared_ptr<ResidencyManager::Turn> Prefetcher::begin_turn(ResidencyManager:
 }
 
 bool Prefetcher::block_stats() const noexcept {
-    const auto* v = std::getenv("STRIX_PLE_ROLLING_STATS");
+    const auto* v = ::strix::levers::raw("STRIX_PLE_ROLLING_STATS");
     return rolling_ && v && std::strcmp(v, "1") == 0;
 }
 Prefetcher::PromptSource Prefetcher::prompt_source(std::uint64_t first, std::uint64_t count) const {
@@ -724,7 +725,7 @@ void Prefetcher::finish() {
     const auto stage_error = drain_stages();
     if (manager_) {
         if (!manager_->healthy()) throw std::runtime_error("PLE residency: verified credit invalidated");
-        if (const auto* v = std::getenv("STRIX_PLE_ROLLING_STATS"); v && std::strcmp(v,"1") == 0) {
+        if (const auto* v = ::strix::levers::raw("STRIX_PLE_ROLLING_STATS"); v && std::strcmp(v,"1") == 0) {
             const auto r = manager_->stats();
             std::fprintf(stderr, "ple-rolling summary: epochs=%llu pages-faulted=%llu pages-prefetched=%llu pages-evicted=%llu "
                 "peak-resident-ple-bytes=%llu gather-wait-ms=%.3f\n",
@@ -737,7 +738,7 @@ void Prefetcher::finish() {
     if (rolling_) {
         rolling_->finish();
         if (stage_error) std::rethrow_exception(stage_error);
-        if (const auto* v = std::getenv("STRIX_PLE_ROLLING_STATS"); v && std::strcmp(v, "1") == 0) {
+        if (const auto* v = ::strix::levers::raw("STRIX_PLE_ROLLING_STATS"); v && std::strcmp(v, "1") == 0) {
             const auto r = rolling_->stats();
             const auto s = stats();
             std::fprintf(stderr, "ple-rolling summary: epochs=%llu pages-faulted=%llu pages-prefetched=%llu pages-evicted=%llu "
@@ -779,7 +780,7 @@ void Prefetcher::finish() {
         throw std::runtime_error("PLE residency: final sample failed or bound exceeded");
     }
     if (direct_) {
-        if (const auto* v = std::getenv("STRIX_PLE_ROLLING_STATS"); v && std::strcmp(v, "1") == 0) {
+        if (const auto* v = ::strix::levers::raw("STRIX_PLE_ROLLING_STATS"); v && std::strcmp(v, "1") == 0) {
             const auto d = direct_->stats();
             std::fprintf(stderr, "ple-direct summary: reads-issued=%llu bytes-read=%llu cache-hits=%llu "
                 "read-wait-hidden-ms=%.3f read-wait-exposed-ms=%.3f peak-owned-bytes=%llu peak-used-bytes=%llu "

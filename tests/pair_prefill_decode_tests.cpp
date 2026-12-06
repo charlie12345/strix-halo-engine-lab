@@ -187,6 +187,10 @@ void plan_and_budget() {
     const strix::dist::LinkCost link{35.0, 1.0 / 3500.0, 0.0};
     constexpr std::array timings{5000.0, 5000.0, 5000.0};
     const auto price = pd::budget(plan, link, timings);
+    const auto admitted = pd::budget(plan, link, timings, true);
+    require(admitted.payload_bytes == price.payload_bytes &&
+            std::abs(admitted.wire_us - price.wire_us - link.exchange_us(16U)) < 1e-8,
+            "landing control is priced separately from state bytes");
     const pd::Plan deferred(whole, windows, {}, logits.size(), 13);
     const auto stop_and_send = pd::budget(deferred, link, timings);
     require(price.payload_bytes == 71 && stop_and_send.payload_bytes == price.payload_bytes &&
@@ -213,11 +217,53 @@ void plan_and_budget() {
     refuses([&] { (void)pd::Plan(whole, reversed, early, 4); });
     refuses([&] { (void)pd::budget(plan, {}, timings); });
 }
+
+void landing_pause_and_retry() {
+    const pd::Plan plan(whole, windows, early, logits.size(), 13);
+    auto incoming = request;
+    incoming.lookahead_rows = 5U;
+    Mailboxes boxes;
+    End producer(boxes, 0U), decoder(boxes, 1U);
+    std::array<pd::TransferResult, 2> sent{}, received{};
+    std::array<std::exception_ptr, 2> errors{};
+    unsigned windows_run = 0U, reservations = 0U;
+    std::shared_ptr<void> publication;
+    {
+        std::jthread consumer([&] {
+            try {
+                for (auto& result : received) {
+                    result = pd::receive(decoder, plan, incoming, [](const auto&, auto) {},
+                        [&](auto continuation, std::shared_ptr<void> landing) {
+                            require(std::ranges::equal(continuation, logits) && landing, "publish requires the intact lease");
+                            publication = std::move(landing);
+                        }, {}, [&](std::uint64_t rows) -> std::shared_ptr<void> {
+                            require(rows == windows.back() + 5U, "landing includes lookahead");
+                            if (++reservations == 1U) return {};
+                            return std::make_shared<std::uint64_t>(rows);
+                        });
+                }
+            } catch (...) { errors[1] = std::current_exception(); }
+        });
+        std::jthread source([&] {
+            try {
+                for (auto& result : sent) {
+                    result = pd::send(producer, plan, incoming, [&](auto) { ++windows_run; },
+                        [](const auto&, auto bytes) { std::ranges::fill(bytes, std::byte{0}); },
+                        [&](auto continuation) { std::ranges::copy(logits, continuation.begin()); });
+                }
+            } catch (...) { errors[0] = std::current_exception(); }
+        });
+    }
+    for (const auto& error : errors) if (error) std::rethrow_exception(error);
+    require(sent == received && sent == std::array{pd::TransferResult::retry, pd::TransferResult::committed} &&
+            windows_run == windows.size() && publication, "refusal pauses work and lets the same request retry");
+}
 } // namespace
 
 int main() {
     try {
         plan_and_budget();
+        landing_pause_and_retry();
         for (const auto fault : {Fault::request, Fault::layout, Fault::crc, Fault::producer, Fault::restore, Fault::publish,
                                  Fault::none}) loopback(fault);
     } catch (const std::exception& e) {

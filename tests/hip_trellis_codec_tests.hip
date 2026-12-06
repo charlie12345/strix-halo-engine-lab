@@ -6,6 +6,7 @@
 #include "strix/hip/legacy_launch.hpp"
 #include "core/tiled_core.hpp"
 #include "core/trellis_codec.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -327,7 +328,7 @@ template <int Bits> bool bits(int repeats) {
 }  // namespace
 
 int main() {
-    const char* env = std::getenv("STRIX_TRELLIS_CODEC_BENCH");
+    const char* env = ::strix::levers::raw("STRIX_TRELLIS_CODEC_BENCH");
     const int repeats = env ? std::atoi(env) : 0;
     bool pass = codebooks();
     pass = bits<1>(0) && pass; pass = bits<2>(0) && pass;

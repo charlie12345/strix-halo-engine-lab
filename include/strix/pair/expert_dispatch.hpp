@@ -76,6 +76,41 @@ struct ExpertWire {
     return {dispatch == 0U ? 0. : link.exchange_us(dispatch), combine == 0U ? 0. : link.exchange_us(combine)};
 }
 
+struct ExpertRouteSample {
+    std::span<const std::uint32_t> ids;
+    std::size_t top_k;
+    std::span<const std::uint32_t> row_owners{};
+};
+
+// Evaluate the balanced map against the same committed routing samples as
+// the incumbent. A faster compute barrier must also pay for any additional
+// dispatch and combine bytes before the map is admitted.
+[[nodiscard]] inline ExpertPartition balance_dispatch_partition(
+    const Residency& baseline, std::span<const ExpertRouteSample> samples,
+    const std::array<ExpertCost, 2>& cost, ExpertWire wire, const dist::LinkCost& link) {
+    if (!link.valid() || wire.input_bytes == 0U || wire.slot_bytes == 0U)
+        throw std::invalid_argument("expert placement: invalid measured link or frame geometry");
+    RouteStats stats(baseline.experts());
+    for (const auto& sample : samples) stats.observe(sample.ids);
+    auto candidate = balance_partition(baseline, stats.traffic(), cost);
+    ExpertPartition incumbent = candidate;
+    incumbent.planned_us = incumbent.baseline_us;
+    for (std::uint32_t id = 0; id < baseline.experts(); ++id) incumbent.owner[id] = baseline.owner(id);
+    if (candidate.owner == incumbent.owner) return incumbent;
+    double before = std::max(candidate.baseline_us[0], candidate.baseline_us[1]);
+    double after = std::max(candidate.planned_us[0], candidate.planned_us[1]);
+    for (const auto& sample : samples) {
+        const auto price = [&](const ExpertPartition& partition) {
+            const auto work = dispatch_experts(partition, sample.ids, sample.top_k, sample.row_owners);
+            const auto wire_us = price_expert_frames(work, wire, link);
+            return wire_us[0] + wire_us[1];
+        };
+        before += price(incumbent);
+        after += price(candidate);
+    }
+    return after < before ? std::move(candidate) : std::move(incumbent);
+}
+
 // Host binding for symmetric transports. Use a transport that verifies delivery (or a
 // checked engine exchange callback below). Drain each transfer even if the dense hook fails.
 template<class Dense>

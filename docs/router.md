@@ -44,6 +44,12 @@ A replica that stops answering, or reports `failed` or `draining`, receives noth
 another replica only when its connection was refused, before any byte was sent; after that a failure is returned to
 the client (502, or a stream that ends without its terminator) and never retried, so nothing is generated twice.
 
+`--kv-bytes-per-token N` reserves estimated KV capacity for generation requests
+until forwarding completes. This option uses each worker's reported `kv_bytes_free`
+and the router's outstanding reservations. A named session receives a retryable
+503 while its healthy holder lacks room. The default of zero leaves KV capacity
+out of placement.
+
 ## Check
 
 - `GET /health`: 200 while at least one replica is healthy.

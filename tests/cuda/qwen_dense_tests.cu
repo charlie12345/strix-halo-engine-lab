@@ -9,6 +9,7 @@
 //   qwen_dense_tests --fixture F     list the records of a STRIX_QRTX_STEP_DUMP file (and replay when recognised)
 // Env: STRIX_QWEN_GGUF (model), STRIX_QRTX_TABLES (default qrtx-build\tables).
 #include <cuda_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -859,7 +860,7 @@ int main(int argc, char** argv) {
         gpu_quantize_tests();
         gpu_projection_synthetic();
         if (model) gpu_projection_real(*model);
-        const char* td = std::getenv("STRIX_QRTX_TABLES");
+        const char* td = ::strix::levers::raw("STRIX_QRTX_TABLES");
         const std::string tdir = td && *td ? td : "qrtx-build\\tables";
         auto tables = strix::cuda::amdmath::load_tables(tdir);
         ref::HostExpf ex(tdir + "\\miss_expf.bin");
@@ -874,7 +875,7 @@ int main(int argc, char** argv) {
         if (std::getenv("QWEN_DENSE_LIST")) list_fixture(fixture);
         if (model) {
             CK(cudaSetDevice(0));
-            const char* td = std::getenv("STRIX_QRTX_TABLES");
+            const char* td = ::strix::levers::raw("STRIX_QRTX_TABLES");
             const std::string tdir = td && *td ? td : "qrtx-build\\tables";
             auto tables = strix::cuda::amdmath::load_tables(tdir);
             ref::HostExpf ex(tdir + "\\miss_expf.bin");

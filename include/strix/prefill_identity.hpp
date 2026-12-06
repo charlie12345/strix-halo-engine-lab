@@ -21,6 +21,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include "strix/levers.hpp"
 
 namespace strix {
 
@@ -155,7 +156,7 @@ inline std::uint32_t parse_qsa_union_cap(std::string_view text) {
 }
 inline std::uint32_t qsa_union_cap_active() {
     static const auto cap = [] {
-        const char* value = std::getenv("STRIX_QPF2K_QSA_UNION_CAP");
+        const char* value = ::strix::levers::raw("STRIX_QPF2K_QSA_UNION_CAP");
         return parse_qsa_union_cap(value ? value : "");
     }();
     static const bool exact = envcfg::flag("STRIX_PREFILL_EXACT_FP16", false, EnvFlagMatch::exact);
@@ -168,7 +169,7 @@ inline std::uint32_t qsa_prefill_budget_active() {
     if (override.qsa_budget) return *override.qsa_budget;
     if (envcfg::flag("STRIX_PREFILL_EXACT_FP16", false, EnvFlagMatch::exact)) return 0U;
     static const auto budget = [] {
-        const char* value = std::getenv("STRIX_QPF2K_QSA_BUDGET");
+        const char* value = ::strix::levers::raw("STRIX_QPF2K_QSA_BUDGET");
         return parse_qsa_prefill_budget(value ? value : "");
     }();
     return budget;

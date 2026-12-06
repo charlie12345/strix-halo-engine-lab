@@ -79,6 +79,7 @@ public:
         std::copy(message.begin(), message.end(), bytes.begin());
         pending.pop_front();
     }
+    [[nodiscard]] std::uint64_t exchange_rounds() const { return round_; }
 
 private:
     std::mutex m_;
@@ -111,7 +112,7 @@ void test_three_stages() {
           "layer-pair-serve selects the exact layer partition with persistent ownership");
     check(cli.form == rs::Form::layer_pair_serve && rs::parse_form("tp2-resident") == pt::Form::tensor,
           "legacy option names map to the shared partition forms");
-    check(a.step_link_bytes == 2ULL * (inv.seam_row_bytes + 8U) * cli.slots && a.placement.trips == 2U,
+    check(a.step_link_bytes == 2ULL * (inv.seam_row_bytes + rs::kControlFrameBytes + 8U) * cli.slots && a.placement.trips == 2U,
           "three stages charge the seam and the token return across both cuts");
     check(a.placement.groups.size() == 3U && a.plan.ranks.size() == 3U, "each device receives a stage and a budget");
     if (a.placement.groups.size() != 3U || a.plan.ranks.size() != 3U) return;
@@ -157,7 +158,7 @@ int main() {
         // EXACT: layer-pair-serve admitted (layer ownership kept), tp2-resident refused (expert order).
         rs::Request lp; lp.form = rs::Form::layer_pair_serve;
         a = rs::admit(lp, nodes(2), qwen4(), costs);
-        check(a.admitted && !a.plan.refused && a.cut == 20 && a.step_link_bytes == 20504U, "layer-pair-serve EXACT admission: " + a.reason);
+        check(a.admitted && !a.plan.refused && a.cut == 20 && a.step_link_bytes == 20536U, "layer-pair-serve EXACT admission: " + a.reason);
         rs::Request tp; tp.form = rs::Form::tp2_resident;
         a = rs::admit(tp, nodes(2), qwen4(), costs);
         check(!a.admitted && a.reason.find("EXACT") != std::string::npos, "tp2-resident refused in EXACT");
@@ -264,6 +265,7 @@ int main() {
             check(opened0 && opened1 && outputs == std::vector<std::uint32_t>{13, 14, 15, 8}, "resident requests emit peer predictions");
             check(peer_inputs == std::vector<std::uint32_t>{13, 14} && peer_prompts == std::vector<std::uint32_t>{12, 7} &&
                   previous == 7 && s0.epoch() == 1 && s1.epoch() == 1, "cancel keeps the peer alive for the next prompt and epoch");
+            check(link.exchange_rounds() == 2U, "only epoch opens require a symmetric exchange");
         }
 
         // Command line and server: same values, same route digest.

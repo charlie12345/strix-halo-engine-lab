@@ -222,6 +222,7 @@ private:
         l.stages = {i};
         l.kernels = f_.mode == Fusion::today ? std::max<std::uint32_t>(1U, d(i).kernels) : 1U;
         l.layer = p_.instances[i].layer;
+        l.pass = p_.instances[i].pass;
         l.rows = rows_;
         p_.launches.push_back(std::move(l));
         head_src_.push_back(writer(d(i).in[0]));
@@ -342,7 +343,7 @@ private:
 
     bool attach_epilogue(StageIndex i, int k) {
         auto& l = p_.launches[static_cast<std::size_t>(k)];
-        if (l.layer != p_.instances[i].layer) return false;
+        if (l.layer != p_.instances[i].layer || l.pass != p_.instances[i].pass) return false;
         const auto form = effects(i).form;
         if (form.form == Form::none) return false;
         for (const auto input : d(i).in)
@@ -401,7 +402,8 @@ private:
     void today(std::uint32_t i) {
         const auto& s = d(i);
         const auto& in = p_.instances[i];
-        const bool prev = i > 0U && owner_[i - 1U] == back() && p_.instances[i - 1U].layer == in.layer;
+        const bool prev = i > 0U && owner_[i - 1U] == back() && p_.instances[i - 1U].layer == in.layer &&
+                          p_.instances[i - 1U].pass == in.pass;
         if (prev && !s.call.empty() && d(i - 1U).call == s.call) {
             join(i, back(), &Launch::stages);
             p_.launches.back().kernels += s.kernels;
@@ -448,7 +450,8 @@ private:
                 } else if (!(c.op == Op::linear || c.op == Op::head || seam_head(c))) {
                     return false;
                 }
-                if (request_ && p_.instances[i].layer != p_.instances[j].layer) return false;
+                if (request_ && (p_.instances[i].layer != p_.instances[j].layer || p_.instances[i].pass != p_.instances[j].pass))
+                    return false;
             }
             if (c.out == b) break;
             if (reads(d(i), c.out)) clobbered = true;
@@ -514,6 +517,7 @@ private:
             if (binding(i).sample && k == back() && k >= 0 &&
                 d(p_.launches.back().stages.front()).op == Op::argmax &&
                 p_.launches.back().stages.size() == 1 && p_.launches.back().layer == in.layer &&
+                p_.launches.back().pass == in.pass &&
                 available_all(i, k, true) && out_free(i, k)) {
                 join(i, k, &Launch::stages);  // rule 9: sampler runs in the pick launch
                 return prologues(i);
@@ -529,13 +533,15 @@ private:
         if (s.op == Op::clear) {  // rule 5
             if (back() >= 0 && kernel_op(d(p_.launches.back().stages.front()).op) &&
                 (!request_ || (!chains_.back()[0].exact_store &&
-                               p_.launches.back().layer == in.layer && available_all(i, back(), true) &&
+                               p_.launches.back().layer == in.layer && p_.launches.back().pass == in.pass &&
+                               available_all(i, back(), true) &&
                                out_free(i, back()))))
                 return join(i, back(), &Launch::epilogue);
             return open(i);
         }
         if (linear_job(i)) {  // rules 1 and 6
-            for (int k = back(); k >= 0 && p_.launches[static_cast<std::size_t>(k)].layer == in.layer; --k) {
+            for (int k = back(); k >= 0 && p_.launches[static_cast<std::size_t>(k)].layer == in.layer &&
+                                p_.launches[static_cast<std::size_t>(k)].pass == in.pass; --k) {
                 const auto h = p_.launches[static_cast<std::size_t>(k)].stages.front();
                 if (request_ && !kernel_op(d(h).op)) break;
                 if (!linear_job(h)) continue;
@@ -562,7 +568,8 @@ private:
             }
             const int k = back();
             if (s.op == Op::norm && k >= 0 && d(p_.launches[static_cast<std::size_t>(k)].stages.front()).op == Op::norm &&
-                p_.launches[static_cast<std::size_t>(k)].layer == in.layer && available_all(i, k, false) && out_free(i, k) &&
+                p_.launches[static_cast<std::size_t>(k)].layer == in.layer &&
+                p_.launches[static_cast<std::size_t>(k)].pass == in.pass && available_all(i, k, false) && out_free(i, k) &&
                 (!request_ || (p_.launches.back().jobs < p_.launches.back().job_keys.size() &&
                                p_.launches.back().regime.rows == s.rows))) {
                 if (request_) add_job(i, k, p_.launches.back().jobs++);
@@ -618,7 +625,8 @@ void merge_fixed_packs(LaunchPlan& plan, const PlanRequest& request) {
             bool legal = true;
             for (std::size_t j = 0; j < group.size() && legal; ++j) {
                 const auto& job = group[j];
-                legal = job.entry == pack.jobs[j] && job.layer == base.layer && job.regime.rows == base.regime.rows &&
+                legal = job.entry == pack.jobs[j] && job.layer == base.layer && job.pass == base.pass &&
+                        job.regime.rows == base.regime.rows &&
                         job.stages.size() == 1 && job.jobs == 1;
                 if (!legal || j == 0) continue;
                 const auto stage = job.stages.front();
@@ -698,7 +706,7 @@ void insert_sidecars(LaunchPlan& plan, const PlanRequest& request) {  // rule 10
                 continue;
             }
             const auto trigger = std::find_if(original.begin(), original.end(), [&](const Launch& l) {
-                if (l.layer != parent.layer) return false;
+                if (l.layer != parent.layer || l.pass != parent.pass) return false;
                 const auto matches = [&](StageIndex i_stage) {
                     const auto& s = *plan.instances[i_stage].decl;
                     return s.id == spec.during && wait_form(stage_form(s, binding_for(request, s)).form);
@@ -721,6 +729,7 @@ void insert_sidecars(LaunchPlan& plan, const PlanRequest& request) {  // rule 10
             side.stream = spec->stream;
             side.during = spec->during;
             side.layer = owner.layer;
+            side.pass = owner.pass;
             side.rows = owner.rows;
             side.regime = owner.regime;
             side.sidecar = true;
@@ -798,6 +807,7 @@ void assign_streams(LaunchPlan& plan, const PlanRequest& request) {
         auto& branch = launches[k];
         const auto& main = launches[k - 1U];
         if (!request.device || main.stream != 0 || branch.sidecar || branch.dependent || main.layer != branch.layer ||
+            main.pass != branch.pass ||
             !kernel_op(plan.instances[main.stages.front()].decl->op) ||
             !kernel_op(plan.instances[branch.stages.front()].decl->op) ||
             listed<std::uint32_t>(dependencies[k], k - 1U))
@@ -943,6 +953,7 @@ std::uint64_t plan_identity(const LaunchPlan& plan) {
             name(stage.decl->out);
             name(stage.decl->operand.tensor);
             number(static_cast<std::uint32_t>(stage.layer));
+            if (stage.pass != 0U) number(stage.pass);  // looped schedules only: identity hashes unchanged
             byte(format_identity_code(stage.format));
         }
     };
@@ -950,6 +961,7 @@ std::uint64_t plan_identity(const LaunchPlan& plan) {
     for (const auto& l : plan.launches) {
         name(l.entry);
         number(static_cast<std::uint32_t>(l.layer));
+        if (l.pass != 0U) number(l.pass);
         number(l.rows);
         number(l.kernels);
         byte(static_cast<std::uint8_t>(l.regime.phase));

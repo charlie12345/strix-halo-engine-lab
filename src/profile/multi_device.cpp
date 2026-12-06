@@ -2,6 +2,7 @@
 #include "strix/device/topology.hpp"
 #include "strix/pair/link_flags.hpp"
 #include "strix/pair/partition_spec.hpp"
+#include "strix/core/loop_spec.hpp"
 #include "strix/pair/placement_inputs.hpp"
 #include "strix/weight_archive.hpp"
 #include "strix/weight_pack.hpp"
@@ -427,7 +428,7 @@ place::PartitionRole tensor_role(std::string_view name, std::int64_t layer) {
     return Role::mixer;
 }
 
-partition::Spec price_spec(partition::Spec spec, const std::string& path) {
+partition::Spec price_spec(partition::Spec spec, const std::string& path, const model_description::ModelDescription& description) {
     std::map<std::string, std::uint64_t, std::less<>> bytes;
     if (std::filesystem::path(path).extension() == ".gguf") {
         gguf::Limits limits;
@@ -440,8 +441,18 @@ partition::Spec price_spec(partition::Spec spec, const std::string& path) {
     }
     std::vector<place::Record> records;
     records.reserve(bytes.size());
-    for (const auto& [name, size] : bytes) records.push_back({tensor_layer(name), name, static_cast<double>(size)});
-    return place::partition_spec(spec, records, tensor_role);
+    for (const auto& [name, size] : bytes) {
+        const auto tensor = std::string_view(name);
+        if (!tensor.starts_with(spec.tensor_prefix)) continue;
+        const auto local = tensor.substr(spec.tensor_prefix.size());
+        records.push_back({tensor_layer(local), local, static_cast<double>(size)});
+    }
+    const auto role = [&](std::string_view name, std::int64_t layer) {
+        if (layer < 0 && !spec.head_prefix.empty() && name.starts_with(spec.head_prefix)) return place::PartitionRole::head;
+        return tensor_role(name, layer);
+    };
+    const auto loop = spec.native_visits ? std::optional(core::loop_spec(description).native()) : std::nullopt;
+    return place::partition_spec(spec, records, role, loop ? &*loop : nullptr);
 }
 
 Form profile_form(partition::Form form) {
@@ -461,12 +472,13 @@ void price_partitions(Decision& decision, const model_description::ModelDescript
                       const Query& query) {
     const auto declared = partition::declared_spec(description);
     if (!declared || !query.topology || query.asset.empty()) return;
-    auto model = price_spec(*declared, query.asset);
+    auto model = price_spec(*declared, query.asset, description);
     if (const auto* name = description.find("name")) model.name = text(*name, "name");
     const auto cluster = cluster_for(*query.topology);
     partition::Query pass;
     pass.allow_fast = tier_rank(query.tier) > 0;
     pass.context_rows = query.execution.context;
+    if (model.native_visits && pass.context_rows == 0) pass.context_rows = query.prompt_rows.value_or(0);
     if (const auto it = policy.forms.find(Form::layers); it != policy.forms.end()) {
         const auto& layers = it->second;
         if (layers.ranks <= query.devices) pass.layer_cuts = layers.cuts;
@@ -477,10 +489,16 @@ void price_partitions(Decision& decision, const model_description::ModelDescript
         (query.prompt_rows && (*query.prompt_rows == 0 || *query.prompt_rows >= std::numeric_limits<std::uint32_t>::max())))
         refuse("partition workload outside row or concurrency limits");
     const auto ready = static_cast<std::uint32_t>(query.ready_requests);
+    const auto prompt_rows = static_cast<std::uint32_t>(query.prompt_rows.value_or(1));
+    const bool prefill_selected = query.phase == Phase::prefill ||
+        (model.prefill_chunk_rows != 0 && query.prompt_rows && query.placement == Form::layers && query.phase == Phase::request);
     decision.partitions = Json::array();
     const auto price = [&](partition::Phase phase, std::uint32_t requests, bool active) {
         pass.phase = phase;
-        pass.rows = phase == partition::Phase::prefill ? static_cast<std::uint32_t>(query.prompt_rows.value_or(1)) : 1U;
+        const auto rows = phase == partition::Phase::prefill ? prompt_rows : 1U;
+        pass.windows = phase == partition::Phase::prefill && model.prefill_chunk_rows != 0
+            ? 1U + (rows - 1U) / model.prefill_chunk_rows : 1U;
+        pass.rows = 1U + (rows - 1U) / pass.windows;
         pass.ready_requests = requests;
         pass.require_gain = !(active && (query.placement || !decision.ladder_reference.empty()));
         const auto plans = partition::resolve(model, cluster, pass, query.devices);
@@ -500,7 +518,7 @@ void price_partitions(Decision& decision, const model_description::ModelDescript
         }
         decision.partitions.push(Json::Object{
             {"phase", phase == partition::Phase::prefill ? "prefill" : "decode"},
-            {"rows", static_cast<std::uint64_t>(pass.rows)}, {"ready_requests", static_cast<std::uint64_t>(requests)},
+            {"rows", static_cast<std::uint64_t>(rows)}, {"ready_requests", static_cast<std::uint64_t>(requests)},
             {"admissible", plan->admissible}, {"line", partition::line(model, *plan)}});
         if (!active || (query.placement && !selected_preference)) return;
         decision.form = profile_form(plan->form);
@@ -522,10 +540,10 @@ void price_partitions(Decision& decision, const model_description::ModelDescript
         }
         if (!plan->admissible) decision.ranks = 0;
     };
-    price(partition::Phase::prefill, 1, query.phase == Phase::prefill);
+    price(partition::Phase::prefill, 1, prefill_selected);
     for (const auto requests : {1U, 8U, 64U})
-        price(partition::Phase::decode, requests, query.phase != Phase::prefill && requests == ready);
-    if (ready != 1 && ready != 8 && ready != 64 && query.phase != Phase::prefill)
+        price(partition::Phase::decode, requests, !prefill_selected && requests == ready);
+    if (ready != 1 && ready != 8 && ready != 64 && !prefill_selected)
         price(partition::Phase::decode, ready, true);
 }
 

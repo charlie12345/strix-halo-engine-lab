@@ -798,7 +798,7 @@ std::optional<std::string> HipMtpWindowVerifier::selection_failure(const CohortP
 }
 std::shared_ptr<HipMtpWindowVerifier::CohortPass> HipMtpWindowVerifier::forward_cohort(
     std::span<const HipMtpCohortVerifyRequest> requests,std::span<HipKnownPrefixWindow* const> primaries,
-    std::span<const std::size_t> chunks,std::span<const std::size_t> chunks_per_pass) {
+    std::span<const std::size_t> chunks,std::span<const std::size_t> chunks_per_pass,bool tiled_wide) {
     require(!requests.empty(),"MTP cohort verification requires a session");
     require(primaries.size()==chunks.size(),"MTP cohort verification needs one primary entry per chunk");
     const auto passes=chunks_per_pass.empty()?std::vector<serve::CohortChunkPass>{}
@@ -867,14 +867,14 @@ std::shared_ptr<HipMtpWindowVerifier::CohortPass> HipMtpWindowVerifier::forward_
     try {
         host_phase_mark("4 cohort verify prologue");
         if(passes.empty()) {
-            pass->natives=HipKnownPrefixWindow::execute_mtp_cohort_chunks(primaries,chunks,members);
+            pass->natives=HipKnownPrefixWindow::execute_mtp_cohort_chunks(primaries,chunks,members,tiled_wide);
             pass->attempted=true;
         } else {
             pass->natives.reserve(members.size());
             for(const auto& p:passes) {
                 auto native=HipKnownPrefixWindow::execute_mtp_cohort_chunks(
                     primaries.subspan(p.first_chunk,p.chunks),chunks.subspan(p.first_chunk,p.chunks),
-                    std::span(members).subspan(p.first_member,p.members));
+                    std::span(members).subspan(p.first_member,p.members),tiled_wide);
                 pass->attempted=true; // a later failed pass must retire the already executed lanes too
                 std::move(native.begin(),native.end(),std::back_inserter(pass->natives));
             }

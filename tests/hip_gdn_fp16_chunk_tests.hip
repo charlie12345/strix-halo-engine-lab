@@ -17,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "strix/levers.hpp"
 
 #include "row_fixture_stride.hpp"
 #include "ops/recur/gated_delta_window.hpp"
@@ -519,7 +520,7 @@ int main(int argc, char** argv) {
     }
     try {
         std::printf("%s (STRIX_QPF2K_GDN_FP16_CHUNK=%s)\n", gdn_fp16_chunk::identity(),
-            std::getenv("STRIX_QPF2K_GDN_FP16_CHUNK") ? std::getenv("STRIX_QPF2K_GDN_FP16_CHUNK") : "unset");
+            ::strix::levers::raw("STRIX_QPF2K_GDN_FP16_CHUNK") ? ::strix::levers::raw("STRIX_QPF2K_GDN_FP16_CHUNK") : "unset");
         if (argc > 1 && std::string(argv[1]) == "--time") return time_main();
         for (const std::uint32_t t : {1U, 3U, 31U, 32U, 33U, 64U, 100U, 257U})
             case_screen("len " + std::to_string(t) + " 4/12 vk", make_problem(t, 4U, 12U, true, 11U + t));

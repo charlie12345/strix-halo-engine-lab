@@ -24,6 +24,7 @@
 #include "strix/session_state_memory.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -90,11 +91,11 @@ struct RtxStateExportRequest {
 };
 inline const std::optional<RtxStateExportRequest>& rtx_state_export_request() {
     static const std::optional<RtxStateExportRequest> request = []() -> std::optional<RtxStateExportRequest> {
-        const char* path = std::getenv("STRIX_RTX_EXPORT_STATE");
+        const char* path = ::strix::levers::raw("STRIX_RTX_EXPORT_STATE");
         if (!path || !path[0]) return std::nullopt;
         RtxStateExportRequest r;
         r.path = path;
-        if (const char* p = std::getenv("STRIX_RTX_EXPORT_POSITION"); p && p[0]) r.position = rtx_parse_u64(p);
+        if (const char* p = ::strix::levers::raw("STRIX_RTX_EXPORT_POSITION"); p && p[0]) r.position = rtx_parse_u64(p);
         return r;
     }();
     return request;
@@ -105,7 +106,7 @@ inline const std::optional<RtxStateExportRequest>& rtx_state_export_request() {
 // rows and held row) on every route; STRIX_PREFIX_CACHE_DIGEST=1 prints it.
 inline bool prompt_state_digest_request(bool batch_cert=false) {
     static const bool on = strix::envcfg::flag("STRIX_PROMPT_STATE_DIGEST", false);
-    const char* digest=std::getenv("STRIX_PREFIX_CACHE_DIGEST");
+    const char* digest=::strix::levers::raw("STRIX_PREFIX_CACHE_DIGEST");
     return on || (batch_cert && digest && digest[0]=='1');
 }
 
@@ -341,7 +342,7 @@ inline void bind_mtp_prefix_cache(Cache& cache, std::uintptr_t kv, std::uint64_t
     const auto u64=[&](std::uint64_t v){for(unsigned b=0;b<64;b+=8)frame.push_back(static_cast<std::byte>((v>>b)&255U));};
     for(const auto byte:sidecar.bytes)frame.push_back(static_cast<std::byte>(byte));
     u64(plan);u64(profile);u64(draft_chain);u64(draft_exact);u64(draft_q4);
-    const char* q4_all=std::getenv("STRIX_MTP_DRAFT_Q4_ALL");u64(!q4_all || q4_all[0]!='0');
+    const char* q4_all=::strix::levers::raw("STRIX_MTP_DRAFT_Q4_ALL");u64(!q4_all || q4_all[0]!='0');
     cache.extend_identity(sha256_bytes(frame));
     if(restore) cache.set_restore_hook(std::move(restore));
 }
@@ -776,7 +777,8 @@ public:
         return qwen_prefix_join_boundary(producer.plan_,producer.plan_n_,plan_,plan_n_,common,from,
             batch_config_,nesting_possible_);
     }
-    std::uint64_t begin_request(SerialSessionContext& session, std::span<const std::uint32_t> prompt) {
+    std::uint64_t begin_request(SerialSessionContext& session, std::span<const std::uint32_t> prompt,
+                                const PrefixLookupTicket* prepared = nullptr) {
         PrefixAsyncCapture::reap();
         used_ = true;
         request_ = std::make_shared<PrefixStateCacheRequestStats>();
@@ -854,7 +856,12 @@ public:
             if(!continuation_) certificate_decline(PrefixCertificateDecline::prefix_continuation_unsupported);
             return continuation_.has_value();
         };
-        const auto checkpoint = store_->find_longest(active_identity(), prompt, block_rows_, prompt.size() - 1U, retain_, conversation_,eligible);
+        const auto identity = active_identity();
+        const auto limit = prompt.size() - 1U;
+        const bool compatible = prepared && prepared->identity == identity && prepared->block_rows == block_rows_ &&
+            prepared->lookup_tokens == limit && std::ranges::equal(prepared->tokens, prompt);
+        const auto checkpoint = compatible ? store_->find_longest(*prepared, retain_, conversation_, eligible)
+            : store_->find_longest(identity, prompt, block_rows_, limit, retain_, conversation_, eligible);
         request_->lookup_ms = ms(start);
         if (!checkpoint) {
             if(request_->certificate_declines.empty())

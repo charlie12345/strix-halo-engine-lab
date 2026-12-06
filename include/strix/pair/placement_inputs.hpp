@@ -1,4 +1,6 @@
 #pragma once
+
+#include "strix/core/loop_plan.hpp"
 // Placement inputs from a pack's tensor table (model- and vendor-agnostic, host only). A binding hands over its tensors as
 // records {layer, component, bytes} (layer -1 = global; from the shared tensor naming map's claims, or from GGUF names through
 // block_of) and a role per component; this header turns them into what the shared planners read:
@@ -64,9 +66,12 @@ struct Record {
 // and draft blocks, independent of the quantization formats and which layers contain routed experts.
 enum class PartitionRole { mixer, dense, experts, shared_expert, head, resident_only };
 template<class RoleOf>
-[[nodiscard]] partition::Spec partition_spec(partition::Spec spec, std::span<const Record> records, RoleOf&& role_of) {
+[[nodiscard]] partition::Spec partition_spec(partition::Spec spec, std::span<const Record> records, RoleOf&& role_of,
+                                             const core::LoopPlan* loop = nullptr) {
     std::vector<bool> covered(spec.layers);
     if (spec.layers == 0) throw std::invalid_argument("partition tensor table: no layers declared");
+    if (loop && (!loop->valid() || loop->layers != spec.layers))
+        throw std::invalid_argument("partition tensor table: native loop and physical layers disagree");
     spec.resident_bytes = spec.mixer_bytes = spec.dense_bytes = spec.expert_bytes = spec.shared_expert_bytes = spec.head_bytes = 0;
     for (const auto& record : records) {
         if (!(record.bytes > 0) || !std::isfinite(record.bytes))
@@ -74,17 +79,21 @@ template<class RoleOf>
         spec.resident_bytes += record.bytes;
         if (record.layer >= static_cast<std::int64_t>(spec.layers)) continue;
         if (record.layer >= 0) covered[static_cast<std::size_t>(record.layer)] = true;
+        const auto repeats = loop && record.layer >= 0 && loop->is_core(static_cast<unsigned>(record.layer))
+            ? loop->passes : 1U;
+        const double reads = record.bytes * repeats;
         switch (role_of(record.component, record.layer)) {
-        case PartitionRole::mixer: spec.mixer_bytes += record.bytes; break;
-        case PartitionRole::dense: spec.dense_bytes += record.bytes; break;
-        case PartitionRole::experts: spec.expert_bytes += record.bytes; break;
-        case PartitionRole::shared_expert: spec.shared_expert_bytes += record.bytes; break;
+        case PartitionRole::mixer: spec.mixer_bytes += reads; break;
+        case PartitionRole::dense: spec.dense_bytes += reads; break;
+        case PartitionRole::experts: spec.expert_bytes += reads; break;
+        case PartitionRole::shared_expert: spec.shared_expert_bytes += reads; break;
         case PartitionRole::head: spec.head_bytes += record.bytes; break;
         case PartitionRole::resident_only: break;
         }
     }
     if (!std::ranges::all_of(covered, [](bool layer) { return layer; }))
         throw std::invalid_argument("partition tensor table: tensors do not cover the declared trunk layers");
+    if (loop) spec.layers = loop->visits();
     spec.mixer_bytes /= spec.layers;
     spec.dense_bytes /= spec.layers;
     spec.shared_expert_bytes /= spec.layers;

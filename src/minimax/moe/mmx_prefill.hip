@@ -3,6 +3,7 @@
 #include "strix/hip/legacy_launch.hpp"
 #include "minimax/moe/mmx_prefill.hpp"
 #include "minimax/engine/route_identity.hpp"
+#include "strix/levers.hpp"
 
 #include "minimax/moe/mmx_prefill_core.hpp"
 #include "minimax/attn/msa_norm_rope.hpp"  // the q image: the flash prologue's norm + RoPE
@@ -654,7 +655,7 @@ int g_table_ring_override = -1;
 std::mutex g_table_mutex;
 bool table_ring_default() {
     static const bool on = [] {
-        const char* e = std::getenv("STRIX_MM_PF_TABLE_RING");
+        const char* e = ::strix::levers::raw("STRIX_MM_PF_TABLE_RING");
         if (e == nullptr || std::string(e) == "0") return false;
         if (std::string(e) == "1") return true;
         throw std::invalid_argument("STRIX_MM_PF_TABLE_RING must be 0 or 1");
@@ -789,7 +790,7 @@ Plan make_plan(const PrefillMoeView& v) {
 // tiles per CTA only reuses the decoded weight tile (one weight pass per 128 rows instead of per 16).
 unsigned prefill_tile() {
     static const unsigned t = [] {
-        const char* e = std::getenv("STRIX_MMX_PREFILL_TILE");
+        const char* e = ::strix::levers::raw("STRIX_MMX_PREFILL_TILE");
         const unsigned x = e != nullptr ? static_cast<unsigned>(std::atoi(e)) : 0U;
         if (x != 0 && x != 128) throw std::invalid_argument("STRIX_MMX_PREFILL_TILE must be 0 or 128");
         return x;
@@ -817,7 +818,7 @@ void mark(const char* label, hipStream_t stream) {
 }
 bool prefill_mtfit_default() {
     static const bool on = [] {
-        const char* e = std::getenv("STRIX_MMX_PREFILL_MTFIT");
+        const char* e = ::strix::levers::raw("STRIX_MMX_PREFILL_MTFIT");
         return e == nullptr || std::string(e) != "0";  // default ON (prefill measurement: exact); =0 off
     }();
     return on;
@@ -828,7 +829,7 @@ bool prefill_mtfit() {
 
 int prefill_core8_default() {
     static const int value = [] {
-        const char* e = std::getenv("STRIX_MMX_PREFILL_CORE8");
+        const char* e = ::strix::levers::raw("STRIX_MMX_PREFILL_CORE8");
         if (e == nullptr || std::string(e) == "0") return 0;
         if (std::string(e) == "1") return 1;
         if (std::string(e) == "2") return 2;
@@ -840,7 +841,7 @@ int prefill_core8() { return g_core8_override < 0 ? prefill_core8_default() : g_
 
 int prefill_pipe_default() {
     static const int value = [] {
-        const char* e = std::getenv("STRIX_MMX_PREFILL_PIPE");
+        const char* e = ::strix::levers::raw("STRIX_MMX_PREFILL_PIPE");
         if (e == nullptr) return 1;  // default PIPE=1 (measurement: exact, 8K B/A 0.973/0.935/0.924; b1 bench bitwise)
         if (std::string(e) == "0") return 0;
         if (std::string(e) == "1") return 1;
@@ -857,7 +858,7 @@ int prefill_pipe() { return g_pipe_override < 0 ? prefill_pipe_default() : g_pip
 constexpr unsigned kPairMinRows = 2048;
 int prefill_pipe_pair_default() {  // 2 = auto
     static const int value = [] {
-        const char* e = std::getenv("STRIX_MMX_PREFILL_PIPE_PAIR");
+        const char* e = ::strix::levers::raw("STRIX_MMX_PREFILL_PIPE_PAIR");
         if (e == nullptr || std::string(e) == "auto") return 2;
         if (std::string(e) == "0") return 0;
         if (std::string(e) == "1") return 1;
@@ -917,7 +918,7 @@ bool prefill_pipe_tail(unsigned cls) { return ((prefill_pipe_tail_mask() >> cls)
 // Same items, kernels and bits; the classes write disjoint partials.
 bool prefill_tail_stream_default() {
     static const bool on = [] {
-        const char* e = std::getenv("STRIX_MMX_PREFILL_TAIL_STREAM");
+        const char* e = ::strix::levers::raw("STRIX_MMX_PREFILL_TAIL_STREAM");
         if (e == nullptr || std::string(e) == "1") return true;
         if (std::string(e) == "0") return false;
         throw std::invalid_argument("STRIX_MMX_PREFILL_TAIL_STREAM must be 0 or 1");
@@ -928,7 +929,7 @@ bool prefill_tail_stream() { return g_tail_stream_override < 0 ? prefill_tail_st
 
 bool prefill_gufuse_default() {
     static const bool on = [] {
-        const char* e = std::getenv("STRIX_MMX_PREFILL_GUFUSE");
+        const char* e = ::strix::levers::raw("STRIX_MMX_PREFILL_GUFUSE");
         if (e == nullptr || std::string(e) == "0") return false;
         if (std::string(e) == "1") return true;
         throw std::invalid_argument("STRIX_MMX_PREFILL_GUFUSE must be 0 or 1");
@@ -954,7 +955,7 @@ void launch_gather_token(const float* y, const Tables& t, unsigned rows, hipStre
 // 0 = one wave per (pair, matrix, block). Same values and stores.
 bool prefill_gather_tok_default() {
     static const bool on = [] {
-        const char* e = std::getenv("STRIX_MMX_PREFILL_GATHER_TOK");
+        const char* e = ::strix::levers::raw("STRIX_MMX_PREFILL_GATHER_TOK");
         if (e == nullptr || std::string(e) == "1") return true;
         if (std::string(e) == "0") return false;
         throw std::invalid_argument("STRIX_MMX_PREFILL_GATHER_TOK must be 0 or 1");
@@ -1066,7 +1067,7 @@ constexpr const char* kDnLabel[8] = {"down.mt1", "down.mt2", "down.mt3", "down.m
                                    "down.mt5", "down.mt6", "down.mt7", "down.mt8"};
 
 bool prefill_p1_packed() {
-    static const bool enabled = strix::moe_core::packed_decode_enabled(std::getenv("STRIX_PF_P1"));
+    static const bool enabled = strix::moe_core::packed_decode_enabled(::strix::levers::raw("STRIX_PF_P1"));
     return enabled;
 }
 
@@ -2075,7 +2076,7 @@ bool prefill_i4_chain(std::size_t) {
 
 bool prefill_moe_device_plan(std::uint32_t rows) {
     static const bool device = [] {
-        const char* e = std::getenv("STRIX_MMX_PF_PLAN");
+        const char* e = ::strix::levers::raw("STRIX_MMX_PF_PLAN");
         if (e == nullptr || std::string(e) == "device") return true;
         if (std::string(e) == "host") return false;
         throw std::invalid_argument("STRIX_MMX_PF_PLAN must be device or host");

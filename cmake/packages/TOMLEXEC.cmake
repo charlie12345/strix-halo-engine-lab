@@ -52,5 +52,16 @@ if(TARGET strix_model_decl AND TARGET strix_exec_catalog)
                 strix_hip_runtime strix_inkling2_mini_checkpoint strix_core strix_serve strix_device_hip)
             strix_target_warnings(strix_exec_hip_inkling2)
         endif()
+        # GPU runner (not a CTest): greedy decode through the spec Program next to the production decode of the same
+        # loaded engine, ids + logits bits per step (hy4 and inkling2). Compiled with the resident forward's flags.
+        if(BUILD_TESTING AND TARGET strix_exec_hip_hy4 AND TARGET strix_exec_hip_inkling2)
+            add_executable(strix-exec-spec-decode tests/exec/spec_decode.hip)
+            set_target_properties(strix-exec-spec-decode PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON
+                                  HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+            target_include_directories(strix-exec-spec-decode PRIVATE include src)
+            target_compile_options(strix-exec-spec-decode PRIVATE ${_ink_walk_options})
+            target_link_libraries(strix-exec-spec-decode PRIVATE strix_exec_hip_hy4 strix_exec_hip_inkling2 strix_exec)
+            strix_target_warnings(strix-exec-spec-decode)
+        endif()
     endif()
 endif()

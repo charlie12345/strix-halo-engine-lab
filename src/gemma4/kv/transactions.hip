@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <string>
 #include <string_view>
+#include "strix/levers.hpp"
 
 namespace strix::gemma4::gpu {
 namespace {
@@ -144,12 +145,12 @@ DeviceStream::DeviceStream(const ModelConfig& config, unsigned admitted) : impl_
     impl_->config = config;
     impl_->admitted = admitted;
     static const bool pooled = [] {
-        const auto* p = std::getenv("STRIX_G4_KV_POOL");
+        const auto* p = ::strix::levers::raw("STRIX_G4_KV_POOL");
         return !p || std::string_view(p) != "0";
     }();
     impl_->pooled = pooled;
     static const bool publish_batch = [] {
-        const auto* p = std::getenv("STRIX_G4_KV_PUBLISH");
+        const auto* p = ::strix::levers::raw("STRIX_G4_KV_PUBLISH");
         return !p || std::string_view(p) != "0";
     }();
     impl_->publish_batch = publish_batch;
@@ -157,7 +158,7 @@ DeviceStream::DeviceStream(const ModelConfig& config, unsigned admitted) : impl_
         impl_->publication.resize(std::size_t(config.layers) * sizeof(detail::Publication));
     // Read per stream (cheap, once per request), so an in-process A/B can switch it between requests.
     const bool own_queue = [] {
-        const auto* p = std::getenv("STRIX_G4_KV_QUEUE");
+        const auto* p = ::strix::levers::raw("STRIX_G4_KV_QUEUE");
         return !p || std::string_view(p) != "0";
     }();
     impl_->writer_queue = own_queue;
@@ -285,7 +286,7 @@ std::string DeviceStream::digest() const {
         throw std::runtime_error("busy/failed device stream has no canonical state");
     // STRIX_G4_DIGEST_BATCH (default on, read per call): one copy per cache array; =0 restores the reads of three
     // values per position. Both hash the same bytes in the same order.
-    const auto* batch_switch = std::getenv("STRIX_G4_DIGEST_BATCH");
+    const auto* batch_switch = ::strix::levers::raw("STRIX_G4_DIGEST_BATCH");
     const bool batched = !batch_switch || std::string_view(batch_switch) != "0";
     strix::Sha256Fast h;
     h.update({reinterpret_cast<const std::byte*>(&impl_->frontier), sizeof(impl_->frontier)});

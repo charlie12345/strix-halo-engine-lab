@@ -3,6 +3,7 @@
 #include "inkling2/inkling2_mini_expert_hip.hpp"
 #include "moe_core/grouped_microscaled.hpp"
 #include "strix/weight/host_lowbit.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -303,7 +304,7 @@ int main() {
     const bool down_mxfp8 = run_mini_down<false>(stream);
     const bool indirect_nvfp4 = run_indirect<packed::MatrixFormat::nvfp4>(stream);
     const bool indirect_mxfp8 = run_indirect<packed::MatrixFormat::mxfp8>(stream);
-    const bool timing = std::getenv("STRIX_SP3_BENCH") != nullptr;
+    const bool timing = ::strix::levers::raw("STRIX_SP3_BENCH") != nullptr;
     const bool sp3 = run<packed::MatrixFormat::sp3, 128U>(stream, timing);
     std::cout << "SP3 grouped WMMA " << (sp3 ? "PASS" : "FAIL") << '\n';
     const bool comparison = !timing || (run<packed::MatrixFormat::nvfp4, 128U>(stream, true) &&

@@ -33,14 +33,14 @@ if(MSVC)
 endif()
 
 # Existing real prefix identity/store regressions, without a CUDA runtime.
-include("../../cmake/StrixStateCache.cmake")
+include("../../cmake/StrixSession.cmake")
 add_executable(qwen-route-bf16-prefix-host
     ../cuda/qwen_prefix_cache_host_test.cpp
     ../../src/cuda/models/qwen/qwen_prefix_identity.cpp
     ../../src/serve/conversation_keep.cpp
     ../../src/serve/prefix_directory.cpp)
 target_compile_features(qwen-route-bf16-prefix-host PRIVATE cxx_std_20)
-target_link_libraries(qwen-route-bf16-prefix-host PRIVATE strix_state_cache)
+target_link_libraries(qwen-route-bf16-prefix-host PRIVATE strix_session)
 target_include_directories(qwen-route-bf16-prefix-host PRIVATE ../../src)
 target_compile_definitions(qwen-route-bf16-prefix-host PRIVATE
     STRIX_PREFIX_TEST_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/../.." NOMINMAX _CRT_SECURE_NO_WARNINGS)

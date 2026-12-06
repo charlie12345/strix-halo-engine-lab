@@ -785,7 +785,7 @@ public:
         if constexpr (kCoForward) {
             if (emits_first_ && lanes_ > 1U) return decoder_->co_forward_limits();
         } else {
-            if (emits_first_ && lanes_ > 1U) return phase_program_rows(phase_, rows_per_forward());
+            if (lanes_ > 1U) return phase_program_rows(phase_, rows_per_forward());
         }
         return {};
     }
@@ -2167,12 +2167,13 @@ private:
         while (!prompts.empty()) {
             const auto& first = prompts.front();
             std::size_t count = 1U, rows = 0U;
-            if constexpr (kPackedPromptPieces)
-                count = std::max(std::size_t{1U}, phase_prompt_prefix(prompts, capacity));
+            if constexpr (kPackedPromptPieces) {
+                if (emits_first_) count = std::max(std::size_t{1U}, phase_prompt_prefix(prompts, capacity));
+            }
             if (count == 1U) {
                 rows = first.tokens.size();
                 prefill_request(first.lane, first.tokens, first.first, phase_prompt_scope(first));
-                if (first.final) retain(first, prefill_top(first.lane), 0U);
+                if (emits_first_ && first.final) retain(first, prefill_top(first.lane), 0U);
             } else if constexpr (kPackedPromptPieces) {
                 const auto chunks = prompts.first(count);
                 auto lease = lease_prefill_group(chunks);

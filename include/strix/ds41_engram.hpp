@@ -16,6 +16,7 @@
 #include "strix/deepseek41_model.hpp"
 #include "strix/engram/hasher.hpp"
 #include "strix/engram/row_reader.hpp"
+#include "strix/levers.hpp"
 
 #include <cstdlib>
 #include <cstdint>
@@ -57,7 +58,7 @@ public:
 // Worker threads of the decode runners' Engram reader: STRIX_DS41_ENGRAM_THREADS=N (1..256), else `fallback`.
 // Only the number of reads in flight changes; every row is the same bytes.
 [[nodiscard]] inline unsigned engram_reader_threads(unsigned fallback) {
-    const char* v = std::getenv("STRIX_DS41_ENGRAM_THREADS");
+    const char* v = ::strix::levers::raw("STRIX_DS41_ENGRAM_THREADS");
     if (v == nullptr || *v == 0) return fallback;
     const unsigned long n = std::strtoul(v, nullptr, 10);
     return n >= 1UL && n <= 256UL ? static_cast<unsigned>(n) : fallback;

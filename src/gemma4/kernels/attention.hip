@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <string_view>
 #include <type_traits>
+#include "strix/levers.hpp"
 
 namespace strix::gemma4::gpu {
 namespace {
@@ -1225,7 +1226,7 @@ void launch_fast_attention_shape(unsigned blocks, hipStream_t stream, const floa
 // scans in the decode attention kernels (same values); =0 restores the single-thread scans.
 bool attention_lane_scans() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_ATTN_SCAN");
+        const auto* p = ::strix::levers::raw("STRIX_G4_ATTN_SCAN");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;
@@ -1236,7 +1237,7 @@ void launch_fast_attention(bool global, unsigned blocks, hipStream_t stream, con
                            unsigned heads_count, float* out, bool parallel, bool bounded, bool intervals,
                            unsigned* failure, KvStoreArgs store) {
     static const unsigned shape = [] {
-        const auto* p = std::getenv("STRIX_G4_ATTN_SHAPE");
+        const auto* p = ::strix::levers::raw("STRIX_G4_ATTN_SHAPE");
         return (p ? unsigned(std::strtoul(p, nullptr, 10)) & 7U : 6U) | (attention_lane_scans() ? 8U : 0U);
     }();
     const auto launch = [&](auto dim, auto form) {
@@ -1275,14 +1276,14 @@ void launch_fast_attention(bool global, unsigned blocks, hipStream_t stream, con
 // request 32 value rows per batch before the ordered accumulation instead of 8 (same values); =0 restores 8.
 bool merge_batch_wide() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_ATTN_MERGE");
+        const auto* p = ::strix::levers::raw("STRIX_G4_ATTN_MERGE");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;
 }
 bool seeded_rsqrt() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_SEEDED_RSQRT");
+        const auto* p = ::strix::levers::raw("STRIX_G4_SEEDED_RSQRT");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;
@@ -1290,14 +1291,14 @@ bool seeded_rsqrt() {
 } // namespace
 bool fused_attention_enabled() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_FUSED_ATTN");
+        const auto* p = ::strix::levers::raw("STRIX_G4_FUSED_ATTN");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;
 }
 int attention_kv_shared_mode() {
     static const int mode = [] {
-        const auto* p = std::getenv("STRIX_G4_ATTN_KV_SHARED");
+        const auto* p = ::strix::levers::raw("STRIX_G4_ATTN_KV_SHARED");
         return p && std::string_view(p) == "0" ? 0 : p && std::string_view(p) == "1" ? 1 : p && std::string_view(p) == "2" ? 2 : 3;
     }();
     return mode;
@@ -1309,7 +1310,7 @@ bool attention_kv_shared_enabled() { return attention_kv_shared_mode() != 0; }
 // its partial and merges the chunks in a separate per-feature launch; =0 keeps the ticketed last-block merge.
 static bool attention_final() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_ATTN_FINAL");
+        const auto* p = ::strix::levers::raw("STRIX_G4_ATTN_FINAL");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;
@@ -1317,14 +1318,14 @@ static bool attention_final() {
 // STRIX_G4_GROUP_DIM2 (default on, read once per process): pair Dim-512 feature columns; =0 keeps separate passes.
 static bool attention_group_dim2() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_GROUP_DIM2");
+        const auto* p = ::strix::levers::raw("STRIX_G4_GROUP_DIM2");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;
 }
 static bool attention_compact() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_ATTN_COMPACT");
+        const auto* p = ::strix::levers::raw("STRIX_G4_ATTN_COMPACT");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;
@@ -1333,7 +1334,7 @@ static bool attention_compact() {
 // blocks, =8 uses eight score waves, every other value defaults to four.
 static unsigned attention_kv_once_waves() {
     static const unsigned waves = [] {
-        const auto* p = std::getenv("STRIX_G4_ATTN_KVONCE");
+        const auto* p = ::strix::levers::raw("STRIX_G4_ATTN_KVONCE");
         return p && std::string_view(p) == "0" ? 0U : p && std::string_view(p) == "8" ? 8U : 4U;
     }();
     return waves;
@@ -1350,7 +1351,7 @@ bool fused_attention(const float* q, LinearView q_norm, const std::uint64_t* pos
     // spans and loses on full 512-position windows, so longer spans use the
     // chunk-parallel launches (STRIX_G4_FUSED_ATTN_CHUNKS, default 2, at most 9).
     static const unsigned limit = [] {
-        const auto* p = std::getenv("STRIX_G4_FUSED_ATTN_CHUNKS");
+        const auto* p = ::strix::levers::raw("STRIX_G4_FUSED_ATTN_CHUNKS");
         return p ? unsigned(std::strtoul(p, nullptr, 10)) : 2U;
     }();
     const auto chunks = (stride + attention_chunk - 1U) / attention_chunk;
@@ -1457,7 +1458,7 @@ bool fused_attention(const float* q, LinearView q_norm, const std::uint64_t* pos
         return true;
     }
     static const bool fast = [] {
-        const auto* p = std::getenv("STRIX_G4_FAST_ATTN");
+        const auto* p = ::strix::levers::raw("STRIX_G4_FAST_ATTN");
         return !p || std::string_view(p) != "0";
     }();
     if (fast && span <= fast_chunks) {
@@ -1496,8 +1497,8 @@ bool fused_attention_store(const float* q, LinearView q_norm, const float* k, co
                            bool bounded, bool intervals, A8Rows quant) {
     valid_rows(rows);
     static const bool enabled = [] {
-        const auto* fast = std::getenv("STRIX_G4_FAST_ATTN");
-        const auto* p = std::getenv("STRIX_G4_ATTN_KV_STORE");
+        const auto* fast = ::strix::levers::raw("STRIX_G4_FAST_ATTN");
+        const auto* p = ::strix::levers::raw("STRIX_G4_ATTN_KV_STORE");
         return (!fast || std::string_view(fast) != "0") && (!p || std::string_view(p) != "0");
     }();
     const auto chunks = (stride + attention_chunk - 1U) / attention_chunk;
@@ -1537,12 +1538,12 @@ void attention(const float* q, const KvRead* reads, unsigned rows, unsigned head
     const auto chunks = (stride + attention_chunk - 1U) / attention_chunk;
     const auto stream = static_cast<hipStream_t>(queue);
     static const bool prefetch = [] {
-        const auto* p = std::getenv("STRIX_G4_ATTN_PREFETCH");
+        const auto* p = ::strix::levers::raw("STRIX_G4_ATTN_PREFETCH");
         return !p || std::string_view(p) != "0";
     }();
     static const bool one_chunk = [] {
-        const auto* p = std::getenv("STRIX_G4_ONE_CHUNK_ATTN");
-        const auto* master = std::getenv("STRIX_G4_FUSION");
+        const auto* p = ::strix::levers::raw("STRIX_G4_ONE_CHUNK_ATTN");
+        const auto* master = ::strix::levers::raw("STRIX_G4_FUSION");
         return p && std::string_view(p) == "1" && (!master || std::string_view(master) != "0");
     }();
     if (prefetch)

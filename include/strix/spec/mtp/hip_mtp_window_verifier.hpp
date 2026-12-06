@@ -182,7 +182,7 @@ public:
     class CohortPass;
     [[nodiscard]] static std::shared_ptr<CohortPass> forward_cohort(std::span<const HipMtpCohortVerifyRequest> requests,
         std::span<HipKnownPrefixWindow* const> primaries,std::span<const std::size_t> chunks,
-        std::span<const std::size_t> chunks_per_pass = {});
+        std::span<const std::size_t> chunks_per_pass = {}, bool tiled_wide = false);
     [[nodiscard]] static std::span<const std::uint32_t> selected(const CohortPass& pass,std::size_t request);
     // A selection transaction's refusal in request a of a pending pass (its selected rows stop before the refused row).
     [[nodiscard]] static std::optional<std::string> selection_failure(const CohortPass& pass,std::size_t request);

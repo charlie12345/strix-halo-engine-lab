@@ -5,7 +5,9 @@
 #include "minimax/engine/route_identity.hpp"
 #include "core/trellis_tile_policy.hpp"
 #include "core/trellis_wmma_tile.hpp"
+#define STRIX_TRELLIS_WMMA_TILE_LINKED 1 // The test supplies both C hooks below.
 #include "core/trellis_wmma_tile_scope.hpp"
+#undef STRIX_TRELLIS_WMMA_TILE_LINKED
 #include "strix/sparse_select_policy.hpp"
 #include "minimax/engine/mm_defaults.hpp"
 #include "minimax/rtxpf/fp32_identity.hpp"

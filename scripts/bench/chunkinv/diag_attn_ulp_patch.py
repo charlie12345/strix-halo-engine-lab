@@ -38,11 +38,11 @@ __global__ void diag_attn_ulp_kernel(float* x, unsigned long long n, unsigned se
 '''
 H = r'''            {   // gate DIAGNOSTIC (null control, never merged)
                 static const int diag_layer = [] {
-                    const char* e = std::getenv("STRIX_MM_DIAG_ATTN_ULP");
+                    const char* e = ::strix::levers::raw("STRIX_MM_DIAG_ATTN_ULP");
                     return e != nullptr && e[0] != 0 ? std::atoi(e) : -1;
                 }();
                 static const unsigned diag_seed = [] {
-                    const char* e = std::getenv("STRIX_MM_DIAG_ATTN_ULP");
+                    const char* e = ::strix::levers::raw("STRIX_MM_DIAG_ATTN_ULP");
                     const char* c = e != nullptr ? std::strchr(e, ':') : nullptr;
                     return c != nullptr ? static_cast<unsigned>(std::atoi(c + 1)) : 1U;
                 }();
@@ -56,6 +56,8 @@ H = r'''            {   // gate DIAGNOSTIC (null control, never merged)
 '''
 if path.name == "engine_decode.hip":
     H = re.sub(r"^    ", "", H, flags=re.M)
+if '#include "strix/levers.hpp"' not in src:
+    src = '#include <hip/hip_runtime.h>\n#include "strix/levers.hpp"\n' + src
 src = src.replace(A1, K + A1).replace(A2, H + A2)
 open(path, "w", encoding="utf-8", newline="\n").write(src)
 print("patched", path)

@@ -9,6 +9,7 @@
 #include "strix/exec/step_lanes.hpp"
 #include "glm_post_exchange.hpp"
 #include "glm_xfer_device.hpp"
+#include "strix/levers.hpp"
 
 #include "glm/common/glm_math.hpp"
 
@@ -227,7 +228,7 @@ void SeqparExchange::materialize_last(float* residual, unsigned rows) {
 
 namespace {
 void boundary_form(bool& kwait, bool& bracket) {
-    const char* v = std::getenv("STRIX_GLMX_BOUNDARY");
+    const char* v = ::strix::levers::raw("STRIX_GLMX_BOUNDARY");
     // Default kw: measured token level (N = 1 / 8) kw 16.35 / 22.36 ms vs kw-br 16.50 / 22.41 ms; the separate bracket kernel
     // costs +0.20 / +0.49 ms/token locally (slower rank; 90 extra launches) and its overlap inside the wire window does
     // not pay it back (design notes).

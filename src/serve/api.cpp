@@ -1,6 +1,7 @@
 #include "strix/serve/api.hpp"
 #include "strix/dist/transport.hpp"
 #include "strix/serve/secure_equal.hpp"
+#include "strix/levers.hpp"
 
 #include <condition_variable>
 
@@ -839,7 +840,7 @@ struct ApiService::Impl {
     static double expiry_from(const std::optional<double>& configured) {
         constexpr double longest = 1e9;  // seconds (a deadline stays representable)
         if (configured) return *configured > 0.0 ? std::min(*configured, longest) : 0.0;
-        if (const char* env = std::getenv("STRIX_SERVE_OBSERVE_EXPIRY_S"); env && *env) {
+        if (const char* env = ::strix::levers::raw("STRIX_SERVE_OBSERVE_EXPIRY_S"); env && *env) {
             char* end = nullptr;
             const double v = std::strtod(env, &end);
             if (end != env && *end == '\0' && v >= 0.0) return std::min(v, longest);
@@ -1571,6 +1572,7 @@ struct ApiService::Impl {
     std::shared_ptr<GenerationTicket> submit(std::vector<std::uint32_t> prompt, std::uint32_t max_tokens, const ResolvedSampling& sampling,
         const Json& body, std::uint32_t stable_prefix = 0, std::shared_ptr<const ConstraintSpec> spec = {},
         std::shared_ptr<GenerationContext> context = {}, std::vector<std::uint32_t> message_starts = {}) {
+        const levers::RequestScope lever_scope(*queue.request_levers(), levers::RequestScope::Layer::startup);
         if (sampling.requested_sample && !engine_samples && config.sampling_policy == "reject")
             throw ApiError(400, "invalid_request_error", "sampling is refused on this server (sampling policy reject): send temperature 0 and no top_k, top_p or min_p", "temperature");
         (void)bool_or(body, "return_token_ids", false); // reject malformed presentation before admission

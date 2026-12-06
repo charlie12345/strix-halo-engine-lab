@@ -18,6 +18,7 @@
 #include "strix/dist/peer_set.hpp"
 #include "strix/pair/gather_link.hpp"
 #include "strix/pair/segmented_merge.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -349,7 +350,7 @@ void one_way_routes() {
                 records[r] = stub_event_records - before;
             });
             const std::string label = "one-way " + std::to_string(n) + " B from rank " + std::to_string(from) + " (" + route + ")";
-            if (n == (std::size_t{64} << 10U) && !std::getenv("STRIX_DIST_TRACE"))
+            if (n == (std::size_t{64} << 10U) && !::strix::levers::raw("STRIX_DIST_TRACE"))
                 expect(records[from] == 1U && records[1U - from] == 1U, label + ": one event per active host copy");
             expect(errors[0].empty() && errors[1].empty(), label + ": " + errors[0] + " | " + errors[1]);
             expect(moved[0] && moved[1], label + ": transfer() must move it on both ranks");

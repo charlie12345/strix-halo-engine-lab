@@ -23,8 +23,6 @@ rank = 0                               # rangos 0..N-1, únicos y contiguos
 host = "node-a"                        # opcional: se compara con el nombre de esta máquina
 profile = "strix-halo-128"             # un modelo del catálogo (strix-device-plan --list), o "custom"
 memory_gib = 124                       # opcional: memoria de dispositivo usable para la colocación
-bandwidth_gbytes_ps = 243              # opcional: velocidad de memoria medida
-fp16_tflops = 59.4                     # opcional: rendimiento FP16 denso
 units = 40                             # opcional: número de CU / SM
 roles = ["prefill", "decode"]          # opcional; ausente = todos los papeles multinodo
 
@@ -35,10 +33,11 @@ profile = "strix-halo-128"
 [links.ab]
 between = ["a", "b"]
 class = "usb4"                         # las mismas clases que la declaración de dispositivos
-gbps_measured = 36.6                   # opcional: Gbit/s útiles medidos; sustituye a la clase nominal
-rtt_us_measured = 30                   # opcional
 port = "usb4-0"                        # opcional: recurso compartido; dos enlaces entre los mismos nodos necesitan dos puertos
 ```
+
+Si la colocación dispone de esos datos, declara `bandwidth_gbytes_ps` y
+`fp16_tflops` por nodo y `gbps_measured` y `rtt_us_measured` por enlace.
 
 Un nodo puede diferir de los demás en cualquier dato: memoria, velocidad de memoria, cómputo y enlaces. Cada valor se
 imprime con su origen: `declared`, `profile`, `observed` (descubrimiento), `legacy` o `unknown`. Desconocido no es una
@@ -84,6 +83,35 @@ La topología no contiene conocimiento de modelos ni decide la colocación. El p
 Pruebas: `tests/device_topology_tests.cpp` (1, 2 iguales, 2 distintos, 3 y 4 nodos, ficheros inválidos, forma
 antigua, identidad, descubrimiento, puente al grafo de enlaces), objetivo `strix-device-topology-tests`.
 
+## Formas de partición para N nodos
+
+El planificador compartido de host en `include/strix/pair/partition.hpp` recibe
+una `partition::Spec` del modelo, los rangos y el grafo de enlaces del clúster,
+y una consulta para prefill o decode. Devuelve los intervalos de capas y grupos
+que las dividen, los costes de unión y transferencia, la colocación de la cabeza
+y el drafter, y quién conserva el estado de la secuencia. Usa el modelo de costes
+de `split_plan.hpp` para enlaces en malla, anillo o línea.
+
+| Forma | Trabajo y estado |
+|---|---|
+| `single` | Un rango ejecuta la pasada. Puede recibir estado de un prefill distribuido. |
+| `replica` | Cada rango contiene un modelo completo y atiende peticiones independientes. |
+| `layers` | Intervalos contiguos de capas forman un pipeline. Las filas residuales cruzan los cortes y los dueños de las capas pueden conservar estado para decode. |
+| `rotated` | Las cohortes de decode listas rotan por las etapas de capas, cuyos dueños conservan el estado. |
+| `tensor` | Los rangos se reparten el trabajo dentro de cada capa y unen las salidas parciales. |
+| `grouped` | Un pipeline de grupos reparte las capas entre grupos y divide el trabajo de cada capa dentro de su grupo. |
+| `rows` | Una ventana de decode especulativo se divide por posición entre rangos con réplicas completas. Las posiciones anteriores envían la KV nueva a las posteriores. |
+
+Estas son formas del planificador. La política `[multi_device]` controla la
+selección del lanzador y `executed_by` indica si dispone de un ejecutor. Inspecciona
+la decisión antes de arrancar el modelo. Cada forma nueva requiere enlaces de
+transporte, colectivas y transferencia de estado para la ruta elegida. El orden
+de referencia de dos rangos y el formato de transferencia `reference` conservan
+sus contratos. Una reducción con otro orden requiere su propia identidad numérica.
+Las pruebas de host comprueban las predicciones de N rangos y la compatibilidad
+de dos rangos (`strix-pair-partition-tests`).
+[Política de colocación del modelo](adding-a-model.es.md)
+
 ## Enlazado hoy
 
 - Puerta de dispositivo: `bind_hip_main` de cada binario HIP toma `--topology FICHERO` / `--node ID` e imprime
@@ -94,11 +122,9 @@ antigua, identidad, descubrimiento, puente al grafo de enlaces), objetivo `strix
   familia, PCIe/OCuLink rechazadas); `--rank/--peer/--transport` explícitos siguen mandando. La ruta de pareja tiene
   dos rangos: otro número de nodos se rechaza con el motivo. Sin fichero las opciones antiguas se comportan igual.
 - `--print-effective-config` de Qwen lleva el miembro `"topology"` cuando el proceso resolvió una.
-- Una sola fuente de velocidad de enlace: `link_class.hpp` es la única tabla de clases (`interconnects()` es una vista).
-  Las decisiones calibradas con una velocidad de protocolo la conservan como fila de calibración con nombre (relevo
-  por el host 4.400 MB/s; traspaso por corte de capas 118 / 290 / 1.180 / 4.600 MB/s; salida del host 125 MB/s).
-  Regla: medida declarada > calibración de la clase > nominal de la clase. Sin fichero, o con el fichero de dos nodos
-  `usb4` del laboratorio sin medida, salen exactamente los números anteriores.
+- `link_class.hpp` contiene las velocidades y las calibraciones de protocolo.
+  Una medida declarada prevalece sobre la calibración de su clase, que prevalece
+  sobre la velocidad nominal de la clase.
 - Un solo planificador de colocación para cadenas de capas (`include/strix/pair/chain.hpp`), enlazado a la
   declaración por `include/strix/pair/chain_topology.hpp`: rangos en orden en una línea, memoria por nodo, ritmo de
   prefill escalado por el `fp16_tflops` de cada nodo frente al más rápido, enlaces de la línea al ritmo declarado. Con

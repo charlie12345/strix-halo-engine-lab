@@ -221,6 +221,7 @@ Json ReplicaProxy::status() const {
     out.set("replicas", std::move(replicas));
     out.set("retried_before_send", Json(retried_.load()));
     if (config_.work_aware) out.set("work_aware", Json(true));
+    if (config_.kv_bytes_per_token) out.set("kv_bytes_per_token", Json(config_.kv_bytes_per_token));
     out.set("unplaced", Json(unplaced_.load()));
     return out;
 }
@@ -245,7 +246,15 @@ void ReplicaProxy::handle(const HttpRequest& request, HttpResponseWriter& respon
 
 void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& response) {
     RouteKeyStorage storage;
-    const auto route = route_request_from_http(request.path, request.header("x-session-id"), request.body, storage);
+    auto route = route_request_from_http(request.path, request.header("x-session-id"), request.body, storage);
+    const bool generates_tokens = request.method == "POST" && (request.path == "/v1/chat/completions" ||
+        request.path == "/v1/completions" || request.path == "/v1/responses" ||
+        (request.path.starts_with("/v1/sessions/") && request.path.ends_with("/generate")));
+    if (generates_tokens && config_.kv_bytes_per_token != 0U) {
+        const auto rows = std::max<std::uint64_t>(1U, route.estimated_tokens);
+        route.kv_bytes_required = rows > UINT64_MAX / config_.kv_bytes_per_token ?
+            UINT64_MAX : rows * config_.kv_bytes_per_token;
+    }
     std::uint64_t excluded = 0;
     for (;;) {
 #ifdef STRIX_REPLICA_PROXY_TEST_PAUSE
@@ -265,7 +274,8 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
         }
         if (replica == kNoReplica) {
             ++unplaced_;
-            response.send(503, "application/json", error_body("overloaded_error", "no healthy replica"),
+            response.send(503, "application/json", error_body("overloaded_error",
+                route.kv_bytes_required ? "no replica with sufficient KV capacity" : "no healthy replica"),
                 {{"Retry-After", "1"}});
             return;
         }

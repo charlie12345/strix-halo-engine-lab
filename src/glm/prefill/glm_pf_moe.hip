@@ -14,6 +14,7 @@
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "glm/prefill/glm_pf_moe.hpp"
+#include "strix/levers.hpp"
 
 #include "glm/prefill/glm_moe_traits.hpp"
 #include "moe_core/one_split_prefill.hpp"
@@ -212,7 +213,7 @@ void fill_items(Plan& p, unsigned char* ws) {
 
 bool gather_v3() {  // default gather v3 (same bits; measurement: -12/-13 % at T 2048/4096); STRIX_GLM_PF_MOE_GATHER=1: v1
     static const bool v3 = [] {                     // (v2 removed: 2.1x slower, k13)
-        const char* e = std::getenv("STRIX_GLM_PF_MOE_GATHER");
+        const char* e = ::strix::levers::raw("STRIX_GLM_PF_MOE_GATHER");
         return !(e != nullptr && std::string(e) == "1");
     }();
     return v3;

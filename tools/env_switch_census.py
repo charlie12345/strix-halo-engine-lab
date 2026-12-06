@@ -2,7 +2,7 @@
 """Census and ratchet of STRIX_* environment switches.
 
 Every switch read from the environment is one of:
-  governed  read through include/strix/levers.hpp (strix::levers::raw) or include/strix/env_flags.hpp (envcfg::flag/integer/text/choice, env_flag_default_on/off,
+  governed  read through include/strix/levers.hpp (strix::levers::raw/process_raw) or include/strix/env_flags.hpp (envcfg::flag/integer/text/choice, env_flag_default_on/off,
             env_bytes, env_choice, ...) or declared in a lever/profile table: validated, and listed by
             --print-effective-config;
   raw       read with getenv at its use site: unvalidated, unlisted, default known only to that line.
@@ -41,7 +41,7 @@ STRING = r'"(?:\\.|[^"\\\n])*"'
 # Consume the entire literal argument: a baselined prefix must not hide a new suffix.
 RAW = re.compile(r'\bgetenv\s*\(\s*((?:' + STRING + r'\s*)+)\)')
 GOVERNED = re.compile(
-    r'\b(envcfg\s*::\s*[a-z_]+|env_[a-z_0-9]+|levers\s*::\s*raw)\s*(?:<[^;{}()]*>\s*)?'
+    r'\b(envcfg\s*::\s*[a-z_]+|env_[a-z_0-9]+|levers\s*::\s*(?:raw|process_raw))\s*(?:<[^;{}()]*>\s*)?'
     r'\(\s*"(STRIX_[A-Z0-9_]+)"')
 TABLE = re.compile(r'\.env\s*=\s*"(STRIX_[A-Z0-9_]+)"')
 FLAG_DEFAULT = re.compile(

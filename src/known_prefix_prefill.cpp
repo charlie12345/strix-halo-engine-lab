@@ -11,6 +11,7 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+#include "strix/levers.hpp"
 
 namespace strix {
 namespace {
@@ -141,7 +142,7 @@ CompiledKnownPrefixPrefill compile_known_prefix_prefill(const ModelContract& mod
         // Effective positions (YaRN extends them), as the block-score layout and the serial validation use.
         const QsaScoreRingGeometry geometry(model.effective_max_positions(),model.indexer_compress_ratio,
             request.qsa_score_ring_rows ? request.qsa_score_ring_rows :
-                qsa_score_ring_rows_override(std::getenv("STRIX_QSA_SCORE_RING_ROWS")));
+                qsa_score_ring_rows_override(::strix::levers::raw("STRIX_QSA_SCORE_RING_ROWS")));
         plan.qsa_score_ring_rows=geometry.rows;
         plan.qsa_score_ring_workspace_bytes=geometry.total_bytes();
     }
@@ -155,7 +156,7 @@ CompiledKnownPrefixPrefill compile_known_prefix_prefill(const ModelContract& mod
         plan.compact_qsa_output_savings = full.total_bytes - output.total_bytes;
         plan.compact_qsa_input_savings = compact_qsa_input_savings(model, compact_output, input_admission);
     }
-    static const char* const dump=std::getenv("STRIX_QRTX_STEP_DUMP"); // R2-13: read once
+    static const char* const dump=::strix::levers::process_raw("STRIX_QRTX_STEP_DUMP"); // R2-13: read once
     plan.terminal_logits_arena=request.exact_memory && !serial.device_graph_inputs &&
         request.output_policy!=KnownWindowOutputPolicy::all_rows && (!dump || !*dump) &&
         ctx_exact_memory_enabled("STRIX_TERMINAL_LOGITS_ARENA");

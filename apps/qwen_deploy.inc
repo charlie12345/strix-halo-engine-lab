@@ -4,7 +4,7 @@ struct QwenDeployment {
     std::string effective_json;
     std::unique_ptr<strix::dist::Transport> pair_link;
     static unsigned rank() {
-        const char* r = std::getenv("STRIX_QWEN_PF_PIPE_RANK");
+        const char* r = ::strix::levers::raw("STRIX_QWEN_PF_PIPE_RANK");
         return r && std::string_view(r) == "1" ? 1U : 0U;
     }
     void resolve(strix::decode_cli::EffectiveConfig& effective, const strix::ModelContract& model,
@@ -112,7 +112,7 @@ struct QwenDeployment {
         }
         strix::qwen::deployment::Provider provider(std::move(f), static_cast<std::uint32_t>(o.context_tokens), max_slots, topology,
             std::string(strix::profile::name(o.product_profile.profile)), refusal, slot_retained, slot_peak, slot_state);
-        const auto* transport_env = std::getenv("STRIX_QWEN_PF_PIPE_TRANSPORT");
+        const auto* transport_env = ::strix::levers::raw("STRIX_QWEN_PF_PIPE_TRANSPORT");
         const std::string transport = transport_env ? transport_env : "usb4auto";
         if (spec.link == "auto") spec.link = pipeline ? transport : "none";
         else if (pipeline && spec.link != transport && !(spec.link == "usb4-auto" && transport == "usb4auto"))
@@ -123,7 +123,7 @@ struct QwenDeployment {
                 strix::dist::Usb4AutoOptions usb; usb.rank = rank();
                 pair_link = strix::dist::usb4_host_auto(usb);
             } else if (transport == "tcp") {
-                const char* peer = std::getenv("STRIX_QWEN_PF_PIPE_PEER");
+                const char* peer = ::strix::levers::raw("STRIX_QWEN_PF_PIPE_PEER");
                 if (rank() && !peer) throw std::invalid_argument("pipeline rank 1 requires --peer");
                 const auto timeout = std::chrono::milliseconds(120000);
                 pair_link = rank() ? strix::dist::tcp_connect(peer, 29872, timeout) : strix::dist::tcp_listen(29872, timeout);

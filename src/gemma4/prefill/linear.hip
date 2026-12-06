@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string_view>
+#include "strix/levers.hpp"
 
 namespace strix::gemma4::prefill {
 namespace packed_f16 = core::packed_f16_prefill;
@@ -662,35 +663,35 @@ __global__ __launch_bounds__(256) void gelu_pair_gemm(const _Float16* gate, cons
 // STRIX_G4_PREFILL_FULL_TILES=0 keeps the guarded loads everywhere.
 bool full_tiles_enabled() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_PREFILL_FULL_TILES");
+        const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_FULL_TILES");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;
 }
 bool staged_enabled() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_PREFILL_STAGED");
+        const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_STAGED");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;
 }
 bool tiled_enabled() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_PREFILL_TILING");
+        const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_TILING");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;
 }
 bool prepared_enabled() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_PREFILL_PREPARE");
+        const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_PREPARE");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;
 }
 unsigned direct_mode() {
     static const unsigned mode = [] {
-        const auto* p = std::getenv("STRIX_G4_PREFILL_DIRECT");
+        const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_DIRECT");
         if (!p || std::string_view(p) == "3") return 3U;
         if (std::string_view(p) == "4") return 4U;
         if (std::string_view(p) == "2") return 2U;
@@ -707,7 +708,7 @@ namespace {
 // overrides it for tile A/Bs.
 unsigned narrow_outputs() {
     static const unsigned limit = [] {
-        const auto* p = std::getenv("STRIX_G4_PREFILL_NARROW_MAX");
+        const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_NARROW_MAX");
         return p ? unsigned(std::strtoul(p, nullptr, 10)) : 2048U;
     }();
     return limit;
@@ -756,7 +757,7 @@ bool exl3_panel_route(const PreparedLinear* prepared, bool tiled) {
 } // namespace
 bool exl3_gemm_enabled() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_EXL3_PREFILL_GEMM");
+        const auto* p = ::strix::levers::raw("STRIX_G4_EXL3_PREFILL_GEMM");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;
@@ -901,7 +902,7 @@ void linear(LinearView w, const float* x, unsigned rows, float* out, void* scrat
 }
 bool fused_ffn_enabled() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_PREFILL_FUSE_FFN");
+        const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_FUSE_FFN");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;

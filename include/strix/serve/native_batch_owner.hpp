@@ -20,6 +20,7 @@ public:
         std::function<bool()> cancelled;
         std::function<void()> before_submit;
         std::function<void(GenerationStats, std::string)> finish;
+        QueuedPrefixProtection::Prepared prepared_prefix{};
     };
     // Translation happens once per admission, receipt formatting once per
     // completion. submit may synchronously publish, finish, or reenter pump.

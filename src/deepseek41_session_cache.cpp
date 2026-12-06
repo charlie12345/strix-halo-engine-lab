@@ -1,3 +1,4 @@
+#include "strix/session/paired_disk_quota.hpp"
 #include "strix/ds41_native_fp8.hpp"
 #include "strix/ds41_trellis.hpp"
 #include "strix/deepseek41_session_cache.hpp"
@@ -15,6 +16,7 @@
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
+#include "strix/levers.hpp"
 #if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -405,8 +407,8 @@ SessionCompat session_compat(std::map<std::string, std::string> effective, const
         const bool numerical_asset = name == "STRIX_DS41_NATIVE_FP8" || name == "STRIX_DS41_OVERLAY" ||
             (name == "STRIX_DS41_PREPARED_LOAD" && value != "0") || name == "STRIX_DS41_EP_MAP" ||
             (name == "STRIX_DS41_TRELLIS_MIX" && value.find('=') == std::string::npos) ||
-            (name == "STRIX_DS41_FP16_CACHE" && std::getenv("STRIX_DS41_FP16_CACHE_READONLY") &&
-             std::string_view(std::getenv("STRIX_DS41_FP16_CACHE_READONLY")) == "1");
+            (name == "STRIX_DS41_FP16_CACHE" && ::strix::levers::raw("STRIX_DS41_FP16_CACHE_READONLY") &&
+             std::string_view(::strix::levers::raw("STRIX_DS41_FP16_CACHE_READONLY")) == "1");
         if (numerical_asset && !value.empty())
             all_assets["env:" + name] = value;
     }
@@ -730,40 +732,33 @@ void PrefixCache::Sessions::remove_disk(const std::string& id, const std::filesy
     }
 }
 void PrefixCache::Sessions::reserve_disk(const std::string& id, std::uint64_t bytes, const SessionExchange& exchange) {
-    // Rank 0 chooses LRU victims; both ranks remove the same IDs. A failed
-    // checkpoint keeps the current ID's previous committed generation intact.
-    for (;;) {
-        bool fits = false;
+    const auto fits = [&] {
+        const auto used = disk_bytes();
+        return bytes <= disk_budget_ && used <= disk_budget_ - bytes;
+    };
+    const auto scan = [&] {
+        namespace fs = std::filesystem;
+        session::OldestDiskEntry<fs::file_time_type, std::string> oldest;
+        const auto tail = ".rank" + std::to_string(rank_) + ".group";
+        for (const auto& entry : fs::directory_iterator(dir_)) {
+            const auto filename = entry.path().filename().string();
+            if (entry.is_symlink() || !entry.is_regular_file() || !filename.ends_with(tail)) continue;
+            auto candidate = filename.substr(0, filename.size() - tail.size());
+            if (candidate == id) continue;
+            validate_session_id(candidate);
+            oldest.offer(entry.last_write_time(), std::move(candidate));
+        }
+        return std::move(oldest).victim();
+    };
+    const auto remove = [&](const std::string& victim) {
         bool ok = true;
-        try { const auto used = disk_bytes(); fits = bytes <= disk_budget_ && used <= disk_budget_ - bytes; }
-        catch (...) { ok = false; }
-        agree(ok, exchange, "disk quota inspection");
-        const auto peer = exchange(SessionBytes{static_cast<std::uint8_t>(fits)});
-        if (fits && peer.size() == 1 && peer[0] == 1) return;
-        std::string victim;
-        ok = true;
-        try {
-            if (rank_ == 0) {
-                auto oldest = std::filesystem::file_time_type::max();
-                for (const auto& e : std::filesystem::directory_iterator(dir_)) {
-                    const auto n = e.path().filename().string(), tail = std::string(".rank0.group");
-                    if (e.is_symlink() || !e.is_regular_file() || !n.ends_with(tail)) continue;
-                    const auto candidate = n.substr(0, n.size() - tail.size());
-                    if (candidate == id) continue;
-                    validate_session_id(candidate);
-                    const auto used = e.last_write_time();
-                    if (used < oldest || (used == oldest && candidate < victim)) { oldest = used; victim = candidate; }
-                }
-            }
-        } catch (...) { ok = false; }
-        agree(ok, exchange, "disk LRU selection");
-        const auto chosen = exchange(SessionBytes(victim.begin(), victim.end()));
-        if (rank_ == 1) victim.assign(chosen.begin(), chosen.end());
-        agree(!victim.empty(), exchange, "session_budget: disk quota");
-        ok = true;
         try { remove_disk(victim); } catch (...) { ok = false; }
         agree(ok, exchange, "disk LRU eviction");
-    }
+    };
+    const auto peer = session::disk_quota_peer(rank_ == 0, session::DiskQuotaWire::scan_after_fit,
+        {"disk quota inspection", "disk LRU selection", "session_budget: disk quota"},
+        exchange, [&](bool ok, const char* phase) { agree(ok, exchange, phase); });
+    if (!session::paired_disk_reserve(fits, scan, remove, peer)) fail("session_budget: disk quota");
 }
 void PrefixCache::Sessions::checkpoint(const std::string &id, const SessionExchange &exchange) {
     validate_session_id(id);

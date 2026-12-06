@@ -1,6 +1,7 @@
 #include "strix/deepseek41_model.hpp"
 #include "strix/ds41_prepared_load.hpp"
 #include "strix/model_content_hash.hpp"
+#include "strix/levers.hpp"
 
 #include <bit>
 #include <chrono>
@@ -457,10 +458,10 @@ int main() try {
     }
 
     // Optional: the real files' headers (set the paths on a node).
-    if (const char* path = std::getenv("STRIX_DEEPSEEK41_GGUF")) {
+    if (const char* path = ::strix::levers::raw("STRIX_DEEPSEEK41_GGUF")) {
         const auto model = validate_target(read_file(path));
         expect(model.manifest.tensors.size() == 1046, "real file: 1,046 tensors validate");
-        if (const char* draft = std::getenv("STRIX_DEEPSEEK41_DRAFT_GGUF"))
+        if (const char* draft = ::strix::levers::raw("STRIX_DEEPSEEK41_DRAFT_GGUF"))
             expect(validate_draft(read_file(draft), model.config).manifest.tensors.size() == 81, "real draft file: 81 tensors validate");
         std::cout << "real file headers validated\n";
     }

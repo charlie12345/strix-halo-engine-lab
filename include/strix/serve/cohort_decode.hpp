@@ -469,6 +469,18 @@ public:
         throw std::logic_error("cohort backend does not stage sampled resident proposals");
     }
 
+    // A binding may select a regime at the decode boundary and further cap the offered draft depth.
+    [[nodiscard]] virtual std::uint32_t bind_decode_round(std::span<const std::uint32_t>, std::uint32_t offered) {
+        return offered;
+    }
+
+    // A qualified width may replace the ordinary per-live-lane cap before
+    // request, workspace and row-price limits are applied.
+    [[nodiscard]] virtual std::uint32_t draft_cap_by_width(std::span<const std::uint32_t>,
+                                                          std::uint32_t incumbent) const {
+        return incumbent;
+    }
+
     // When device_drafts() is true and the round asks at least one lane, the decoder calls propose_round ONCE per
     // decode round, before that round's propose calls, with every lane it will ask (greedy lanes with room > 0, in
     // the order of the propose calls, each with the room propose will receive). propose(lane, room) then hands out
@@ -1120,6 +1132,9 @@ struct CohortConfig {
     double admission_max_wait_ms = 0.0;  // 0 leaves the overtake bound as the only age guard
     // An adapter with packed page credits sets both. Legacy position_bytes is the one-row case.
     std::uint64_t position_page_rows = 1U, position_page_bytes = 0U;
+    // Extra provisional rows beyond the normal verify window, charged while
+    // the request is live. Zero is the incumbent byte admission rule.
+    std::uint32_t kv_lookahead_rows = 0U;
     // (Appended last.) The shared KV home (CohortLaneHome): null = the backend's own restore / capture (round 1).
     // Borrowed: it must outlive the decoder (CohortSession owns its CohortLaneStore).
     CohortLaneHome* lane_home = nullptr;

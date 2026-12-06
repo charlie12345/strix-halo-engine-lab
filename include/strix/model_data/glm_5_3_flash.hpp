@@ -90,6 +90,16 @@ inline constexpr std::string_view attention_pattern = "kda,kda,kda,dsa";
 inline constexpr std::string_view ffn_pattern = "dense:0-2,moe:3-44";
 } // namespace graph
 namespace moe {
+namespace a4_policy {
+inline constexpr std::string_view a8_layers[] = {"3:all", "44:all"};
+inline constexpr std::string_view evidence = "tools/a4_quality/README.md";
+inline constexpr std::int64_t group[] = {32, 32};
+inline constexpr std::int64_t rotation[] = {128, 128};
+inline constexpr double smooth_alpha = 0x1p-1 /* 0.5 */;
+inline constexpr std::string_view smooth_down = "off";
+inline constexpr std::string_view smooth_gate_up = "off";
+inline constexpr std::string_view weight = "mse_clip";
+} // namespace a4_policy
 inline constexpr std::int64_t experts = 288;
 inline constexpr std::int64_t first_layer = 3;
 inline constexpr std::int64_t intermediate = 2048;

@@ -3,6 +3,7 @@
 // sequence per block, same tree, same R6 / collapse code as dev::hc_pre), gated by tests/hip_glm_r1b_tests.hip.
 // Build flags as the Tier A kernels (-ffp-contract=off -fno-fast-math, denormals kept).
 #include "glm/engine/glm_r1b.hpp"
+#include "strix/levers.hpp"
 
 #include "core/fma_rows.hpp"
 #include "glm/common/glm_hc.hpp"
@@ -278,7 +279,7 @@ void set_active(bool on) { g_active.store(on); }
 bool active() { return g_active.load(); }
 
 int dense_variant() {
-    static const int v = std::getenv("STRIX_GLM_R1B_DENSE") != nullptr ? std::atoi(std::getenv("STRIX_GLM_R1B_DENSE")) : 7;
+    static const int v = ::strix::levers::raw("STRIX_GLM_R1B_DENSE") != nullptr ? std::atoi(::strix::levers::raw("STRIX_GLM_R1B_DENSE")) : 7;
     return v;
 }
 
@@ -315,7 +316,7 @@ void hc_pre(const float* X, const float* fn, const float* base, const float* sca
     if (rows == 0 || rows > kMaxRows) throw std::invalid_argument("r1b hc_pre: rows 1..8");
     hc_rr_kernel<<<rows, 256, 0, s>>>(X);
     ok(hipGetLastError(), "hc_rr");
-    static const int env_variant = std::getenv("STRIX_GLM_R1B_HC") != nullptr ? std::atoi(std::getenv("STRIX_GLM_R1B_HC")) : 4;
+    static const int env_variant = ::strix::levers::raw("STRIX_GLM_R1B_HC") != nullptr ? std::atoi(::strix::levers::raw("STRIX_GLM_R1B_HC")) : 4;
     if (variant < 0) variant = env_variant;
     if (variant == 2) {
         hc_part_fin_kernel<<<kHcBlocks, kPartThreads, 0, s>>>(X, fn, F, base, scale, mix, xc, rows);
@@ -340,9 +341,9 @@ void hc_pre(const float* X, const float* fn, const float* base, const float* sca
 
 bool hc_norm_enabled() {
     static const bool enabled = [] {
-        const char* v = std::getenv("STRIX_GLM_HC_NORM");
+        const char* v = ::strix::levers::raw("STRIX_GLM_HC_NORM");
         // The fused finish is hc_pre variant 4 (the default); any other STRIX_GLM_R1B_HC keeps its own unfused path.
-        const char* hc = std::getenv("STRIX_GLM_R1B_HC");
+        const char* hc = ::strix::levers::raw("STRIX_GLM_R1B_HC");
         return v != nullptr && std::string(v) == "1" && (hc == nullptr || std::atoi(hc) == 4);
     }();
     return enabled;
@@ -352,7 +353,7 @@ int hc_site_mode() {
     // 1 (default): one launch per site at one row, three at 2..8 rows; 2: also two launches (rr + part, fin + norm) at
     // 2..8 rows (measured +0.7 % R8 ms/step: the per-workgroup rr recompute costs more than the saved launch); 0: three.
     static const int mode = [] {
-        const char* v = std::getenv("STRIX_GLM_HC_SITE");
+        const char* v = ::strix::levers::raw("STRIX_GLM_HC_SITE");
         return v != nullptr && *v != '\0' ? std::atoi(v) : 1;
     }();
     return mode;

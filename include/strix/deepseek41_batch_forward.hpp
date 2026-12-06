@@ -5,6 +5,7 @@
 #include "strix/ds41_pipeline_wire.hpp"
 #include "strix/logprob_partials.hpp"
 #include "strix/model_data/deepseek_v4_1_flash.hpp"
+#include "strix/levers.hpp"
 
 #include <array>
 #include <cstdint>
@@ -123,7 +124,7 @@ public:
         static_cast<std::uint32_t>(model_data::deepseek_v4_1_flash::drafter::policy::default_rows);
     static_assert(default_row_limit == max_rows || default_row_limit == extended_max_rows);
     [[nodiscard]] static std::uint32_t configured_row_limit() noexcept {
-        const char* v = std::getenv("STRIX_DS41_BATCH_ROWS16");
+        const char* v = ::strix::levers::raw("STRIX_DS41_BATCH_ROWS16");
         if (v && (v[0] == '0' || v[0] == '1') && v[1] == '\0') return v[0] == '0' ? max_rows : extended_max_rows;
         return default_row_limit;
     }

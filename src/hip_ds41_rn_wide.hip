@@ -15,6 +15,7 @@
 #include "strix/ds41_formats.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -637,7 +638,7 @@ RnWideShape rn_wide_default_shape(const Q8A8View& view) {
     static strix::lever_cache<RnWideShape> forced_cache{[] {
         RnWideShape s;
         s.waves = 0;
-        parse_shape(std::getenv("STRIX_DS41_RN_SHAPE"), s);
+        parse_shape(::strix::levers::raw("STRIX_DS41_RN_SHAPE"), s);
         return s;
     }};
     const RnWideShape forced = forced_cache.get();

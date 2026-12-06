@@ -128,16 +128,6 @@ struct MtpBundleArguments {
     std::string path;
     std::vector<std::string> argv;
 };
-// True when every entry of a --mtp-draft-vocab list is an id range (HipMtpDraftHead::read_token_file).
-inline bool mtp_draft_vocabulary_ranges_only(std::string_view list) {
-    if (list.empty()) return false;
-    for (std::size_t begin=0;begin<=list.size();) {
-        const auto end=std::min(list.find(',',begin),list.size());
-        if (!HipMtpDraftHead::is_vocabulary_range(list.substr(begin,end-begin))) return false;
-        begin=end+1U;
-    }
-    return true;
-}
 inline MtpBundleArguments read_mtp_bundle(const std::filesystem::path& path) {
     std::ifstream input(path, std::ios::binary);
     if (!input) throw std::invalid_argument("cannot read MTP bundle");
@@ -216,9 +206,7 @@ inline MtpBundleArguments read_mtp_bundle(const std::filesystem::path& path) {
             continue;
         }
         std::string v=value.is_string()?value.as_string():value.number_source();
-        if (key=="--mtp-draft-vocab" && mtp_draft_vocabulary_ranges_only(v)) {
-            // Id ranges ("prefix:N,controls:A-B") name no asset: kept verbatim.
-        } else if (key=="--mtp-sidecar" || key=="--mtp-draft-vocab") {
+        if (key=="--mtp-sidecar" || key=="--mtp-draft-vocab") {
             // The draft vocabulary may name a directory for per-prompt selection ("auto:DIR"), as the explicit flag does.
             const bool automatic=key=="--mtp-draft-vocab" && v.starts_with("auto:");
             const std::filesystem::path relative(automatic?v.substr(5):v);
@@ -261,27 +249,22 @@ inline MtpBundleArguments profile_mtp_bundle_arguments(const MtpDraftProfile& pr
     put("--mtp-converter-revision",std::string(profile.converter_revision));
     put("--mtp-sidecar-bytes",std::to_string(profile.sidecar_bytes));
     put("--mtp-spec-min-p",min_p);
-    // A shipped draft-vocab directory wins over the target's static prefix vocabulary.
-    const auto prefix_vocabulary=in.vocabulary_dir.empty()?mtp_draft_prefix_vocabulary_spec(profile.target):std::string{};
+    auto depth = profile.target.default_draft_depth;
+    if (depth != 0U) {
+        constexpr auto control = "STRIX_MTP_PROFILE_DRAFT_DEPTH";
+        const char* requested = strix::envcfg::text(control);
+        // Adaptive uses the shared 2/4/8 owner set required by HTTP cohorts.
+        depth = requested && std::string_view(requested) == "adaptive" ? 0U
+            : strix::envcfg::number<std::uint32_t>(control, depth, 1U, 7U);
+    }
     for (const auto& [key,value]:mtp_production_bundle_options) {
         // A target without the batched verify window verifies row by row: no window options.
         if (!profile.target.batched_verify && (key.starts_with("--mtp-target-window") || key.starts_with("--mtp-window")))
             continue;
         if (!profile.target.window_expert_union && key.starts_with("--mtp-window-expert-union")) continue;
-        // No shipped directory: a target with a static prefix vocabulary keeps the context head over Q8_0 rows (no Q4
-        // copy); a target without a profiled context head keeps the full Q8 head.
         if (!profile.target.context_draft_vocab && in.vocabulary_dir.empty() &&
-            ((key=="--mtp-draft-context-vocab" && prefix_vocabulary.empty()) || key=="--mtp-draft-q4")) continue;
-        // STRIX_MTP_PROFILE_DRAFT_DEPTH=1..7 replaces the target's default draft depth, =adaptive keeps the production
-        // depth and 2/4/8-row window set (measurement of the window cost per depth; unset keeps the profile value).
-        const char* depth_env = strix::envcfg::lookup_unrecorded("STRIX_MTP_PROFILE_DRAFT_DEPTH");
-        const bool adaptive = depth_env && std::string_view(depth_env) == "adaptive";
-        const auto depth_override = [&] {
-            const int n = depth_env && !adaptive ? std::atoi(depth_env) : 0;
-            return n >= 1 && n <= 7 ? static_cast<std::uint32_t>(n) : 0U;
-        }();
-        if (const auto depth = profile.target.default_draft_depth && !adaptive ? (depth_override ? depth_override :
-                profile.target.default_draft_depth) : 0U) {
+            (key=="--mtp-draft-context-vocab" || key=="--mtp-draft-q4")) continue;
+        if (depth != 0U) {
             // depth d verifies d+1 rows: one window of d+1 rows (2, 4 or 8)
             const auto rows = depth + 1U <= 2U ? 2U : depth + 1U <= 4U ? 4U : 8U;
             if (key=="--mtp-candidate-depth") {put(key,std::to_string(depth));continue;}
@@ -289,7 +272,6 @@ inline MtpBundleArguments profile_mtp_bundle_arguments(const MtpDraftProfile& pr
         }
         if (key=="--mtp-draft-vocab") {
             if (!in.vocabulary_dir.empty()) put(key,"auto:"+in.vocabulary_dir.string());
-            else if (!prefix_vocabulary.empty()) put(key,prefix_vocabulary);
             continue;
         }
         put(key,std::string(value));

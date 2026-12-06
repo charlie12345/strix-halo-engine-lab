@@ -13,6 +13,7 @@ void test_inkling_program_formats(const strix::graph::ModelDecl& decl) {
 
     // The compatibility graph describes pass zero. Repeat-only rows belong to the visit schedule.
     auto stages = decl.stages;
+    stages.visits.clear();  // pass zero only: the looped visit list is checked in decl_lowering_tests
     std::vector<graph::StageDecl> active_rows;
     std::ranges::copy_if(stages.layer, std::back_inserter(active_rows), [&](const graph::StageDecl& stage) {
         return std::ranges::any_of(stages.layers, [&](graph::Traits traits) {

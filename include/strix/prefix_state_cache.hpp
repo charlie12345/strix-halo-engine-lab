@@ -33,7 +33,7 @@ namespace session { struct PrefixSnapshot; struct ResidentPrefix; }
 // The sole-oversize exception is for legacy prompt snapshots only.
 struct PrefixEntryPolicy {
     std::uint64_t scope = 0, max_bytes = 0, max_entries = 0;
-    bool fifo = false, sole_oversize = false;
+    bool fifo = false, sole_oversize = false, pin_leases = false;
 };
 
 // Block-boundary prefix state cache (see docs/engine/serving/prefix-state-cache.md).
@@ -92,10 +92,14 @@ struct PrefixCacheCheckpoint {
     std::uint64_t charge = 0, declared_metadata = 0;
     bool legacy_index_exemption = false;
     bool chain_retention = false;
+    bool opaque_payload = false;
     std::string name, replacement, keep;
     std::shared_ptr<const session::PrefixSnapshot> snapshot;
     std::shared_ptr<const session::ResidentPrefix> resident;
     std::shared_ptr<const std::vector<std::uint8_t>> encoded;
+    // A native adopter can use the existing single-rank immutable owner
+    // without synthesizing token/identity metadata.
+    [[nodiscard]] const void* owned_payload() const noexcept;
     // Copy of every token of the prefix, checked on lookup.
     [[nodiscard]] std::vector<std::uint32_t> tokens() const;
 };
@@ -338,11 +342,12 @@ public:
     using EntryPredicate = std::function<bool(const PrefixCacheCheckpoint&)>;
     using EntryRank = std::function<std::uint64_t(const PrefixCacheCheckpoint&)>;
     [[nodiscard]] std::shared_ptr<const PrefixCacheCheckpoint> query(std::uint64_t scope,
-        const EntryRank&, bool touch = true);
+        const EntryRank&, bool touch = true, bool oldest_first = false);
     [[nodiscard]] std::vector<std::shared_ptr<const PrefixCacheCheckpoint>> inspect(std::uint64_t scope) const;
-    bool retain(std::shared_ptr<PrefixCacheCheckpoint>, bool replace, Reservation* = nullptr);
+    bool retain(std::shared_ptr<PrefixCacheCheckpoint>, bool replace, Reservation* = nullptr,
+        std::vector<std::string>* victims = nullptr);
     bool retention_room(const PrefixEntryPolicy&, std::uint64_t, std::string_view replacement = {}, std::string_view keep = {}) const;
-    void remove(std::uint64_t scope, const EntryPredicate&) noexcept;
+    std::size_t remove(std::uint64_t scope, const EntryPredicate&, bool unleased_only = false) noexcept;
     bool unpin(std::uint64_t scope, const std::string&);
     bool reclaim(std::uint64_t scope, const std::function<bool(std::uint64_t)>&,
         const std::optional<std::string>& protected_name = {});
@@ -383,10 +388,10 @@ public:
     // the tokens, hashes every block and, with a disk tier, reads which blocks have a checkpoint file and of
     // which class. It takes no cache lock and changes nothing, so it can run on any thread before the request
     // is admitted. find_longest(ticket) then decides under the cache state of that moment and returns what
-    // the one-step lookup returns: it probes the host tier of every block in one lock acquisition, verifies
+    // the one-step lookup returns: it probes the longest candidates first on the host-only path, verifies
     // the stored tokens exactly, and loads a disk checkpoint (payload read, budget credits, certificate
-    // check) itself. Prepared disk metadata is used only while this cache has not published or removed a
-    // checkpoint file since it was read; otherwise the lookup probes the files as the one-step form does.
+    // check) itself when the disk tier participates. Prepared disk metadata is used only while this cache
+    // has not published or removed a checkpoint file since it was read; otherwise the lookup probes the files.
     // probe_disk=false is owned, host-only preparation: hashes/copies only, with no filesystem work.
     [[nodiscard]] PrefixLookupTicket prepare_lookup(const ModelContentIdentity& identity, std::span<const std::uint32_t> tokens,
         std::uint32_t block_rows, std::uint64_t limit, bool probe_disk = true) const;
@@ -533,7 +538,8 @@ private:
     void prune_chain_locked(const ModelContentIdentity&, bool eviction);
     std::map<std::uint64_t, std::map<std::string, NamedView>> named_views_;
     bool retention_room_locked(const PrefixEntryPolicy&, std::uint64_t, std::string_view, std::string_view) const;
-    bool reclaim_one_locked(std::optional<std::uint64_t> scope = {}, std::string_view protected_name = {});
+    bool reclaim_one_locked(std::optional<std::uint64_t> scope = {}, std::string_view protected_name = {},
+        std::vector<std::string>* victims = nullptr);
     mutable std::map<const std::byte*, std::weak_ptr<Receipt>> receipts_;
     void prune_receipts_locked() const noexcept;
     void register_buffer_locked(const PrefixCacheBuffer&, bool segment);

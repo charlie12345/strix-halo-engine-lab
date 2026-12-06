@@ -116,6 +116,25 @@ double elapsed_ms(std::chrono::steady_clock::time_point start) {
 
 }  // namespace
 
+namespace {
+bool checkpoint_matches(const PrefixCacheCheckpoint& checkpoint, std::span<const std::uint32_t> prefix) {
+    const auto consume = [&](const PrefixCacheSegment& segment) {
+        const auto count = segment.tokens.size();
+        if (count > prefix.size() || !std::ranges::equal(segment.tokens, prefix.last(count))) return false;
+        prefix = prefix.first(prefix.size() - count);
+        return true;
+    };
+    if (checkpoint.chain_retention && checkpoint.segments.size() == 1U) {
+        for (auto* segment = checkpoint.segments.front().get(); segment; segment = segment->ancestor.get())
+            if (!consume(*segment)) return false;
+    } else {
+        for (auto it = checkpoint.segments.rbegin(); it != checkpoint.segments.rend(); ++it)
+            if (!*it || !consume(**it)) return false;
+    }
+    return prefix.empty();
+}
+}  // namespace
+
 std::vector<std::uint32_t> PrefixCacheCheckpoint::tokens() const {
     std::vector<std::uint32_t> out;
     out.reserve(static_cast<std::size_t>(position));
@@ -143,9 +162,14 @@ std::vector<ModelContentIdentity> prefix_cache_block_digests(const ModelContentI
     const auto blocks = std::min<std::uint64_t>(max_blocks, tokens.size() / block_rows);
     std::vector<ModelContentIdentity> digests;
     digests.reserve(static_cast<std::size_t>(blocks));
+    if (blocks == 0U) return digests;
     auto previous = identity;
+    std::vector<std::byte> input(previous.bytes.size() + std::size_t{block_rows} * sizeof(std::uint32_t));
     for (std::uint64_t k = 0; k < blocks; ++k) {
-        previous = prefix_cache_block_digest(previous, tokens.subspan(static_cast<std::size_t>(k * block_rows), block_rows));
+        const auto block = tokens.subspan(static_cast<std::size_t>(k * block_rows), block_rows);
+        std::memcpy(input.data(), previous.bytes.data(), previous.bytes.size());
+        std::memcpy(input.data() + previous.bytes.size(), block.data(), block.size_bytes());
+        previous = sha256_bytes(input);
         digests.push_back(previous);
     }
     return digests;
@@ -223,8 +247,7 @@ PrefixStateCache::QueueProtection PrefixStateCache::protect_longest(const Prefix
         // The same exact check the restore lookup applies; a collision is left for that lookup to erase.
         if (c.retention.scope || !(c.identity == ticket.identity) || c.block_rows != ticket.block_rows ||
             c.position != position) continue;
-        if (const auto stored = c.tokens(); stored.size() != position ||
-            !std::equal(stored.begin(), stored.end(), ticket.tokens.begin())) continue;
+        if (!checkpoint_matches(c, ticket.tokens.first(static_cast<std::size_t>(position)))) continue;
         if (!it->second.queue_refs) {
             std::uint64_t bytes = c.fixed.bytes;
             for (const auto& seg : c.segments) if (seg) bytes += seg->payload.bytes;
@@ -287,6 +310,10 @@ PrefixStateCache::RetentionLease::~RetentionLease() {
     ledger->exempt -= exempt;
     reap_immutable_locked(*ledger);
 }
+const void* PrefixCacheCheckpoint::owned_payload() const noexcept {
+    if (!opaque_payload || !snapshot || snapshot->state.ranks.size() != 1) return nullptr;
+    return snapshot->state.ranks.front().owner.get();
+}
 std::uint64_t PrefixStateCache::new_scope() {
     std::lock_guard lock(mutex_);
     if (next_scope_ == UINT64_MAX) throw std::overflow_error("cache scope exhausted");
@@ -306,14 +333,28 @@ std::vector<std::shared_ptr<const PrefixCacheCheckpoint>> PrefixStateCache::insp
         result.push_back(entries_.at(d).checkpoint);
     return result;
 }
-std::shared_ptr<const PrefixCacheCheckpoint> PrefixStateCache::query(std::uint64_t scope, const EntryRank& rank, bool touch) {
+std::shared_ptr<const PrefixCacheCheckpoint> PrefixStateCache::query(std::uint64_t scope, const EntryRank& rank,
+    bool touch, bool oldest_first) {
     std::lock_guard lock(mutex_);
     auto best = entries_.end();
     std::uint64_t score = 0;
-    for (auto i = entries_.begin(); i != entries_.end(); ++i) {
-        if (i->second.checkpoint->retention.scope != scope) continue;
+    const auto consider = [&](auto i) {
+        if (i->second.checkpoint->retention.scope != scope) return;
         const auto n = rank(*i->second.checkpoint);
         if (n > score) { score = n; best = i; }
+    };
+    if (oldest_first) {
+        for (const auto& digest : lru_) consider(entries_.find(digest));
+    } else {
+        // Scoped session entries are keyed by scope then insertion serial.
+        // Chain scopes use content digests and still walk the full directory.
+        const bool keyed_scope = scope != 0U && !chain_stats_.contains(scope);
+        ModelContentIdentity first;
+        std::memcpy(first.bytes.data(), &scope, sizeof(scope));
+        for (auto i = keyed_scope ? entries_.lower_bound(first) : entries_.begin(); i != entries_.end(); ++i) {
+            if (keyed_scope && std::memcmp(i->first.bytes.data(), first.bytes.data(), sizeof(scope)) != 0) break;
+            consider(i);
+        }
     }
     if (best == entries_.end()) return {};
     if (touch) touch_locked(best->second);
@@ -347,7 +388,8 @@ bool PrefixStateCache::retention_room_locked(const PrefixEntryPolicy& p, std::ui
     for (const auto& [d,e] : entries_) {
         (void)d;
         const auto& c = *e.checkpoint;
-        if (c.retention.scope != p.scope || !e.protected_entry) continue;
+        if (c.retention.scope != p.scope ||
+            (!e.protected_entry && !(p.pin_leases && e.checkpoint.use_count() != 1))) continue;
         if ((!replacement.empty() && c.replacement == replacement) || (!keep.empty() && c.keep == keep)) return false;
         if (c.charge > UINT64_MAX - protected_bytes) return false;
         protected_bytes += c.charge; ++protected_count;
@@ -360,7 +402,8 @@ bool PrefixStateCache::retention_room(const PrefixEntryPolicy& p, std::uint64_t 
     std::lock_guard lock(mutex_);
     return retention_room_locked(p, n, replacement, keep);
 }
-bool PrefixStateCache::reclaim_one_locked(std::optional<std::uint64_t> scope, std::string_view protected_name) {
+bool PrefixStateCache::reclaim_one_locked(std::optional<std::uint64_t> scope, std::string_view protected_name,
+    std::vector<std::string>* victims) {
     for (const auto& d : lru_) {
         auto i = entries_.find(d);
         const auto& c = *i->second.checkpoint;
@@ -369,8 +412,10 @@ bool PrefixStateCache::reclaim_one_locked(std::optional<std::uint64_t> scope, st
             (!protected_name.empty() && c.name == protected_name)) continue;
         // Physical slab owners cannot be reclaimed while their backing is leased.
         // Generic lookups may be evicted: their lease stays charged in the ledger.
-        if (!c.retention.scope && payload_pool_ && i->second.checkpoint.use_count() != 1) continue;
+        if ((c.retention.pin_leases || (!c.retention.scope && payload_pool_)) &&
+            i->second.checkpoint.use_count() != 1) continue;
         const auto owner = c.retention.scope;
+        if (victims) victims->push_back(c.name);
         erase_locked(d, true);
         ++stats_.evicted; ++stats_.evictions_space;
         if (owner) ++scope_evictions_.at(owner);
@@ -378,13 +423,18 @@ bool PrefixStateCache::reclaim_one_locked(std::optional<std::uint64_t> scope, st
     }
     return false;
 }
-void PrefixStateCache::remove(std::uint64_t scope, const EntryPredicate& predicate) noexcept {
+std::size_t PrefixStateCache::remove(std::uint64_t scope, const EntryPredicate& predicate, bool unleased_only) noexcept {
     std::lock_guard lock(mutex_);
+    std::size_t removed = 0;
     for (auto i = entries_.begin(); i != entries_.end();) {
         const auto current = i++;
-        if (current->second.checkpoint->retention.scope == scope && predicate(*current->second.checkpoint))
+        const auto& c = current->second.checkpoint;
+        if (c->retention.scope == scope && (!unleased_only || c.use_count() == 1) && predicate(*c)) {
             erase_locked(current->first);
+            ++removed;
+        }
     }
+    return removed;
 }
 bool PrefixStateCache::unpin(std::uint64_t scope, const std::string& keep) {
     std::lock_guard lock(mutex_);
@@ -411,7 +461,9 @@ bool PrefixStateCache::reclaim(std::uint64_t scope, const std::function<bool(std
         if (!reclaim_one_locked(scope, protected_name.value_or(""))) return false;
     }
 }
-bool PrefixStateCache::retain(std::shared_ptr<PrefixCacheCheckpoint> value, bool replace, Reservation* credit) {
+bool PrefixStateCache::retain(std::shared_ptr<PrefixCacheCheckpoint> value, bool replace, Reservation* credit,
+    std::vector<std::string>* victims) {
+    if (victims) victims->clear();
     if (!value || value->chain_retention) return false;
     value = std::make_shared<PrefixCacheCheckpoint>(*value);
     std::lock_guard lock(mutex_);
@@ -420,13 +472,17 @@ bool PrefixStateCache::retain(std::shared_ptr<PrefixCacheCheckpoint> value, bool
         !value->segments.empty() || !value->metadata.empty() ||
         !value->producer_certificate.empty() || !retention_room_locked(p, value->charge, value->replacement, value->keep)) return false;
     auto duplicate = entries_.end();
-    for (auto i = entries_.begin(); i != entries_.end(); ++i)
-        if (i->second.checkpoint->retention.scope == p.scope &&
-            i->second.checkpoint->replacement == value->replacement) { duplicate = i; break; }
+    if (!value->replacement.empty()) {
+        for (auto i = entries_.begin(); i != entries_.end(); ++i)
+            if (i->second.checkpoint->retention.scope == p.scope &&
+                i->second.checkpoint->replacement == value->replacement) { duplicate = i; break; }
+    }
     if (duplicate != entries_.end() && !replace) return false;
     // Freeze/allocate incoming control storage before deleting any old value.
     auto lease = std::make_shared<RetentionLease>(); lease->ledger = ledger_;
     lease->value = value;
+    if (value->opaque_payload && (!value->owned_payload() || value->encoded || value->resident ||
+        value->snapshot->state.ranks.front().bytes != value->snapshot->state.bytes)) return false;
     const auto payload = value->snapshot ? value->snapshot->state.bytes : value->encoded ? value->fixed.bytes : 0;
     if (payload > value->charge) return false;
     const auto certificate_bytes = value->resident ? sizeof(session::ResidentState) +
@@ -499,7 +555,7 @@ bool PrefixStateCache::retain(std::shared_ptr<PrefixCacheCheckpoint> value, bool
             n += e.checkpoint->charge; ++count;
         }
         if (count < p.max_entries && (value->charge > p.max_bytes ? count == 0 : n <= p.max_bytes - value->charge)) break;
-        if (!reclaim_one_locked(p.scope)) return false;
+        if (!reclaim_one_locked(p.scope, {}, victims)) return false;
     }
     // The legacy limit governs retained entries. A sole oversize prompt can
     // replace an evicted capture whose backing is still borrowed by the active
@@ -703,7 +759,9 @@ bool PrefixStateCache::retain_chain(std::shared_ptr<PrefixCacheCheckpoint> c,
     } catch(...) { unpin(); throw; }
 }
 bool PrefixStateCache::retain_encoded(std::shared_ptr<PrefixCacheCheckpoint> c, std::vector<std::uint8_t> bytes, Reservation* staging) {
-    if (!c || bytes.size() > c->retention.max_bytes || !c->retention.max_entries) return false;
+    if (!c || !c->retention.max_entries) return false;
+    if (!c->charge) c->charge = bytes.size();
+    if (c->charge < bytes.size() || c->charge > c->retention.max_bytes) return false;
     // Hold the exact physical commitment before adopting the staging buffer.
     // The resolver/family still admits codec/capture peaks before producing it.
     auto own_credit = staging ? Reservation{} : reserve(bytes.capacity(), nullptr, {}, true);
@@ -716,10 +774,9 @@ bool PrefixStateCache::retain_encoded(std::shared_ptr<PrefixCacheCheckpoint> c, 
         reinterpret_cast<std::byte*>(const_cast<std::uint8_t*>(encoded->data()))), encoded->capacity()};
     auto pool = std::make_shared<PrefixPayloadPool>(std::move(backing), 1);
     c->fixed = pool->allocate(encoded->size());
-    c->charge = c->fixed.bytes;
     const auto control = sizeof(PrefixCacheCheckpoint) + sizeof(PrefixPayloadPool) + sizeof(Receipt) + 256;
     if (c->name.size() > (UINT64_MAX - control) / 3) return false;
-    c->declared_metadata = control + c->name.size() * 3;
+    c->declared_metadata = std::max<std::uint64_t>(control + c->name.size() * 3, c->charge - c->fixed.bytes);
     c->legacy_index_exemption = true;
     // Use the existing physical Receipt and ledger. Publication registers it;
     // its pool extent remains charged until the final checkpoint/read lease dies.
@@ -1251,7 +1308,9 @@ void PrefixStateCache::evict_to_budget_locked(std::uint64_t reserve, const Prefi
             for (const auto& d : lru_) {
                 auto i = entries_.find(d);
                 const auto& c = *i->second.checkpoint;
-                if (c.retention.scope && !c.chain_retention && !i->second.protected_entry && !i->second.queue_refs && (protected_name.empty() || c.name != protected_name)) {
+                if (c.retention.scope && !c.chain_retention && !i->second.protected_entry && !i->second.queue_refs &&
+                    (!c.retention.pin_leases || i->second.checkpoint.use_count() == 1) &&
+                    (protected_name.empty() || c.name != protected_name)) {
                     generic = i; break;
                 }
             }
@@ -1413,33 +1472,52 @@ std::shared_ptr<const PrefixCacheCheckpoint> PrefixStateCache::find_longest(cons
     const auto block_rows = ticket.block_rows;
     const auto tokens = ticket.tokens;
     const auto& digests = ticket.digests;
-    // One acquisition for the bookkeeping and the host-tier probe of every block of the prompt.
-    std::vector<std::shared_ptr<const PrefixCacheCheckpoint>> host(digests.size());
+    const bool read_disk = !policy_.disk_directory.empty() && (!eligible || (policy_.certified_disk && !policy_.legacy));
+    // Disk lookup interleaves host and filesystem candidates in exact length order.
+    // A host-only lookup can stop at its first candidate, with one lease instead of
+    // allocating a slot and retaining an entry for every block of the prompt.
+    std::vector<std::shared_ptr<const PrefixCacheCheckpoint>> host(read_disk ? digests.size() : 0U);
+    std::shared_ptr<const PrefixCacheCheckpoint> candidate;
+    auto k = digests.size();
+    const auto probe_host_locked = [&]() -> std::shared_ptr<const PrefixCacheCheckpoint> {
+        while (k != 0U) {
+            if (const auto it = entries_.find(digests[k - 1]); it != entries_.end()) return it->second.checkpoint;
+            --k;
+        }
+        return {};
+    };
     {
         std::lock_guard lock(mutex_);
         for (auto it=receipts_.begin(); it!=receipts_.end();)
             if (it->second.expired()) it=receipts_.erase(it); else ++it;
         ++stats_.lookups;
         stats_.lookup_tokens += ticket.lookup_tokens;
-        for (std::size_t k = 0; k < digests.size(); ++k)
-            if (const auto it = entries_.find(digests[k]); it != entries_.end()) host[k] = it->second.checkpoint;
+        if (read_disk) {
+            for (std::size_t i = 0; i < digests.size(); ++i)
+                if (const auto it = entries_.find(digests[i]); it != entries_.end()) host[i] = it->second.checkpoint;
+        } else {
+            candidate = probe_host_locked();
+        }
     }
     // Prepared disk metadata is used only if no checkpoint file was published or removed since it was read.
     const bool prepared_disk = ticket.disk.size() == digests.size() &&
         ticket.disk_epoch == disk_epoch_.load(std::memory_order_acquire);
-    for (auto k = digests.size(); k > 0; --k) {
-        const auto& digest = digests[k - 1];
-        const std::shared_ptr<const PrefixCacheCheckpoint> found = std::move(host[k - 1]);
+    while (k != 0U) {
+        const auto position = static_cast<std::uint64_t>(k) * block_rows;
+        const auto index = --k;
+        const auto& digest = digests[index];
+        const auto found = read_disk ? std::move(host[index]) : std::move(candidate);
         if (found) {
             if (eligible && !eligible(*found)) {
-                std::lock_guard lock(mutex_); ++stats_.plan_misses; continue;
-            }
-            const auto position = static_cast<std::uint64_t>(k) * block_rows;
-            const auto stored = found->tokens();
-            if (found->identity == identity && found->block_rows == block_rows && found->position == position &&
-                stored.size() == position && std::equal(stored.begin(), stored.end(), tokens.begin())) {
                 std::lock_guard lock(mutex_);
-                if (auto it=entries_.find(digest); it!=entries_.end()) {
+                ++stats_.plan_misses;
+                if (!read_disk) candidate = probe_host_locked();
+                continue;
+            }
+            if (found->identity == identity && found->block_rows == block_rows && found->position == position &&
+                checkpoint_matches(*found, tokens.first(static_cast<std::size_t>(position)))) {
+                std::lock_guard lock(mutex_);
+                if (auto it=entries_.find(digest); it!=entries_.end() && it->second.checkpoint == found) {
                     touch_locked(it->second,true);
                     if (promote && !conversation.empty() && conversation.size()<=128 && it->second.conversations.size()<16)
                         associate_locked(it->second, std::string(conversation), true);
@@ -1447,12 +1525,17 @@ std::shared_ptr<const PrefixCacheCheckpoint> PrefixStateCache::find_longest(cons
                 ++stats_.host_hits; stats_.hit_tokens += position; stats_.restored_tokens += position;
                 return found;
             }
-            { std::lock_guard lock(mutex_); erase_locked(digest); ++stats_.evicted; ++stats_.evictions_invalid; }
+            std::lock_guard lock(mutex_);
+            if (const auto it = entries_.find(digest); it != entries_.end() && it->second.checkpoint == found) {
+                erase_locked(digest);
+                ++stats_.evicted;
+                ++stats_.evictions_invalid;
+            }
+            if (!read_disk) candidate = probe_host_locked();
             continue;  // digest collision or corrupt entry: never used
         }
-        if (policy_.disk_directory.empty() || (eligible && (!policy_.certified_disk || policy_.legacy))) continue;
         std::error_code error;
-        const std::uint8_t known = prepared_disk ? ticket.disk[k - 1] : std::uint8_t{PrefixLookupTicket::disk_unknown};
+        const std::uint8_t known = prepared_disk ? ticket.disk[index] : std::uint8_t{PrefixLookupTicket::disk_unknown};
         if (known == PrefixLookupTicket::disk_absent) continue;
         if (known == PrefixLookupTicket::disk_unknown &&
             !std::filesystem::exists(checkpoint_path(policy_.disk_directory, digest), error)) continue;
@@ -1465,7 +1548,7 @@ std::shared_ptr<const PrefixCacheCheckpoint> PrefixStateCache::find_longest(cons
                 probe.read(&candidate, sizeof(candidate));
                 if (candidate.reserved != (eligible ? 1U : 0U)) continue;
             } else if ((known == PrefixLookupTicket::disk_certified) != static_cast<bool>(eligible)) continue;
-            if (auto loaded = load_from_disk(identity, digest, tokens.first(static_cast<std::size_t>(k * block_rows)), block_rows)) {
+            if (auto loaded = load_from_disk(identity, digest, tokens.first(static_cast<std::size_t>(position)), block_rows)) {
                 if (eligible && (loaded->producer_certificate.empty() || !eligible(*loaded))) {
                     std::lock_guard lock(mutex_); ++stats_.plan_misses; continue;
                 }

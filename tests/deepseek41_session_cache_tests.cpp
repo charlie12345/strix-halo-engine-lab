@@ -20,6 +20,7 @@
 #include <chrono>
 #include <iterator>
 #include <thread>
+#include "strix/levers.hpp"
 
 using namespace strix::deepseek41;
 using Sessions = PrefixCache::Sessions;
@@ -343,7 +344,7 @@ void loader_retarget([[maybe_unused]] const std::filesystem::path& dir) {
     require(diagnostic == "model files changed during startup", "automatic startup diagnostic");
     // The identity overload cannot hash the current path for an earlier loader,
     // even when the persistent cache is disabled.
-    const char* setting = std::getenv("STRIX_HASH_CACHE");
+    const char* setting = ::strix::levers::raw("STRIX_HASH_CACHE");
     const bool had_setting = setting != nullptr;
     const std::string saved = setting ? setting : "";
     setenv("STRIX_HASH_CACHE", "0", 1);
@@ -429,7 +430,7 @@ void full_hash(const std::filesystem::path &dir) {
     };
     // The prepared-loader OFF sentinel is not an asset named "0".
     {
-        const char* prior = std::getenv("STRIX_DS41_PREPARED_LOAD");
+        const char* prior = ::strix::levers::raw("STRIX_DS41_PREPARED_LOAD");
         const bool present = prior != nullptr;
         const std::string saved = prior ? prior : "";
         environment("STRIX_DS41_PREPARED_LOAD", "0");
@@ -504,7 +505,7 @@ void full_hash(const std::filesystem::path &dir) {
     const auto before_alias = alias_key(); mutate(dir / "outside.bin");
     require(alias_key() != before_alias, "directory symlink resolved");
 #endif
-    const char* native_prior = std::getenv("STRIX_DS41_NATIVE_FP8");
+    const char* native_prior = ::strix::levers::raw("STRIX_DS41_NATIVE_FP8");
     const bool native_present = native_prior != nullptr;
     const std::string native_saved = native_prior ? native_prior : "";
     environment("STRIX_DS41_NATIVE_FP8", pack.string().c_str());
@@ -659,6 +660,51 @@ void quota_tests(const std::filesystem::path& dir) {
     for (unsigned r = 0; r < 2; ++r)
         require(std::filesystem::exists(dir / ("quota"+std::to_string(r)) / ("bb.generation1.rank"+std::to_string(r)+".state")), "quota refusal preserves committed generation");
     std::cout << "PASS max parked and coordinated disk quota/LRU/refusal\n";
+}
+void quota_equal_mtime(const std::filesystem::path& dir) {
+    namespace fs = std::filesystem;
+    Pair pair;
+    std::array<std::unique_ptr<Sessions>, 2> ranks;
+    const auto n = serialize_session(sample(0)).size();
+    constexpr auto publication = 4U << 20U;
+    const auto path = [&](unsigned rank) { return dir / ("disk-tie-" + std::to_string(rank)); };
+    const auto restart = [&](std::uint64_t cap) {
+        for (unsigned r = 0; r < 2; ++r)
+            ranks[r] = std::make_unique<Sessions>(compat(r), r, 8 * n, path(r), 8, cap);
+    };
+    const auto write = [&](const char* id) {
+        pair.run([&](unsigned r, const auto& exchange) {
+            ranks[r]->capture(sample(r, id), exchange);
+            ranks[r]->checkpoint(id, exchange);
+        });
+    };
+    restart(8U << 20U);
+    write("bb");
+    const auto one = std::max(ranks[0]->disk_bytes(), ranks[1]->disk_bytes());
+    write("aa");
+    const auto same_time = fs::last_write_time(path(0) / "bb.rank0.group");
+    fs::last_write_time(path(0) / "aa.rank0.group", same_time);
+    restart(publication + n + one);
+    write("cc");
+    for (unsigned r = 0; r < 2; ++r) {
+        const auto group = [&](const char* id) {
+            return path(r) / (std::string(id) + ".rank" + std::to_string(r) + ".group");
+        };
+        require(!fs::exists(group("aa")) && fs::exists(group("bb")) && fs::exists(group("cc")),
+                "equal disk LRU times evict the smallest id on each rank");
+    }
+    std::cout << "PASS paired disk LRU equal-time retention trace\n";
+
+    // Both ranks must replay the follower's candidate if only it has a
+    // committed directory entry (the lead still accounts for orphan payloads).
+    fs::remove(path(0) / "bb.rank0.group");
+    fs::remove(path(0) / "cc.rank0.group");
+    write("dd");
+    require(!fs::exists(path(1) / "bb.rank1.group") &&
+            fs::exists(path(1) / "cc.rank1.group") && fs::exists(path(1) / "dd.rank1.group") &&
+            !fs::exists(path(0) / "bb.generation1.rank0.state"),
+            "peer disk victim is replayed on both ranks");
+    std::cout << "PASS paired disk LRU peer fallback\n";
 }
 void incompatible_tests(const std::filesystem::path& dir) {
     Pair pair;
@@ -1089,6 +1135,12 @@ int main(int argc, char** argv) {
         require(setenv("STRIX_HASH_CACHE", (dir / "file-hashes").c_str(), 1) == 0,
                 "set temporary hash cache directory");
 #endif
+        if (argc == 2 && std::string_view(argv[1]) == "--disk-quota") {
+            quota_tests(dir);
+            quota_equal_mtime(dir);
+            std::filesystem::remove_all(dir);
+            return 0;
+        }
         envelopes();
         startup_failures();
         draft_envelopes();
@@ -1099,6 +1151,7 @@ int main(int argc, char** argv) {
         lru();
         lru_trace();
         quota_tests(dir);
+        quota_equal_mtime(dir);
         incompatible_tests(dir);
         production_faults(dir);
         quota_and_cleanup(dir);

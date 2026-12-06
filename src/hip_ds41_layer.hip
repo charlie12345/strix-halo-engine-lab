@@ -805,7 +805,8 @@ __device__ __forceinline__ void inverse_rope_a8_body(const InverseRopeA8View& v,
         const unsigned q = j - tail, p = q / 2U;
         const std::size_t t = static_cast<std::size_t>(v.positions[r]) * v.pairs + p;
         const float cs = v.rope_cos[t], sn = -v.rope_sin[t];
-        y = (q & 1U) ? partner * sn + y * cs : y * cs - partner * sn;
+        y = (q & 1U) ? ops::rope::rotate_half_native<true>(y, partner, cs, sn)
+                     : ops::rope::rotate_half_native<false>(y, partner, cs, sn);
     }
     const std::size_t g = static_cast<std::size_t>(r) * (n / 32U) + group;
     a8_group(y, l, codes + static_cast<std::size_t>(r) * n + i, deltas + g, sums + g);

@@ -507,7 +507,9 @@ float HipMtpDraftHead::probability(std::uint32_t step) const {
     const auto& p=*impl_;require(step<p.config.max_depth,"MTP draft probability step is invalid");
     const volatile float* mapped=p.reply->probabilities;return mapped[step];
 }
-void HipMtpDraftHead::wait_step(std::uint32_t step,void* raw_stream) const {
+void HipMtpDraftHead::wait_step(std::uint32_t step,void* raw_stream) const {wait_published(step,raw_stream,false);}
+void HipMtpDraftHead::wait_step_or_cut(std::uint32_t step,void* raw_stream) const {wait_published(step,raw_stream,true);}
+void HipMtpDraftHead::wait_published(std::uint32_t step,void* raw_stream,bool or_cut) const {
     const auto& p=*impl_;require(step<p.config.max_depth && raw_stream,"MTP draft wait step/stream is invalid");
     // The stream that carries the step: the head's own, or the multi-session draft batch stream.
     const auto stream=static_cast<hipStream_t>(raw_stream);
@@ -517,6 +519,8 @@ void HipMtpDraftHead::wait_step(std::uint32_t step,void* raw_stream) const {
         const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(50);
         for(unsigned spin=0;;++spin) {
             if(__atomic_load_n(&p.reply->completed,__ATOMIC_ACQUIRE)>step) return;
+            // A cut is stored before its step's count; steps after it never publish one.
+            if(or_cut && __atomic_load_n(&p.reply->cut,__ATOMIC_ACQUIRE)) return;
             if((spin&1023U)==1023U) {
                 const auto state=hipStreamQuery(stream);
                 if(state!=hipErrorNotReady) break; // idle or failed: the synchronisation returns or reports it

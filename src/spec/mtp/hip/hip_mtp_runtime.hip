@@ -446,6 +446,8 @@ struct HipMtpRuntime::Impl {
         // The confidence cut runs in the draft head (arm_cut): no host wait per step, one read at chain_finish.
         bool device_cut=false;
         spec::MtpDraftCut cut{};
+        // Steps launched past the last one whose cut the host has checked (device cut only).
+        std::uint32_t cut_ahead=0;
         const std::uint16_t* hidden=nullptr;
     } cs;
     std::vector<std::uint32_t> chain(std::uint32_t depth,float min_probability,
@@ -487,9 +489,14 @@ struct HipMtpRuntime::Impl {
             draft->begin_chain();
             // FAST/TURBO confidence depth on a greedy head without a host keep callback: the head decides the
             // cut on the device (same rule and order as chain_after_step's host branch, MtpDraftCut).
-            // STRIX_MTP_DEVICE_CUT=0 keeps the host wait per step.
+            // STRIX_MTP_DEVICE_CUT=0 keeps the host wait per step. STRIX_MTP_DEVICE_CUT_AHEAD (default 1): after
+            // launching step k the host waits for step k - ahead (or a cut) only, so the GPU always holds queued work;
+            // after a cut at most `ahead` further steps run, their head and argmax exiting at entry. An ahead of the
+            // chain depth or more removes every wait (one read at chain_finish).
             static const bool device_cut=envcfg::flag("STRIX_MTP_DEVICE_CUT",true);
+            static const auto cut_ahead=static_cast<std::uint32_t>(std::clamp(envcfg::integer("STRIX_MTP_DEVICE_CUT_AHEAD",1),1,16));
             cs.device_cut=device_cut && depth_policy.enabled() && !sampler && !keep_drafting;
+            cs.cut_ahead=cut_ahead;
             if(cs.device_cut) {
                 cs.cut=spec::make_mtp_draft_cut(true,depth_policy.threshold(),min_probability,depth);
                 draft->arm_cut(cs.cut,stream);
@@ -568,8 +575,14 @@ struct HipMtpRuntime::Impl {
             const auto k=cs.k++;
             if(k<cs.lookup_prefix.size()) return true;
             if(cs.device_cut) {
-                // Non-blocking: a cut already published by the head stops further launches; later launched steps
-                // exit on the device word. chain_finish reads the final depth once.
+                // A cut published by the head stops further launches; launched steps past it exit on the device
+                // word. With steps 0..k launched, the host waits for step k - ahead (a head step) or a cut before
+                // launching step k + 1, while steps up to k stay queued. chain_finish folds the final depth in.
+                if(cs.k<cs.requested && cs.k>cs.cut_ahead) {
+                    const auto checked=cs.k-1U-cs.cut_ahead;
+                    if(checked>=cs.lookup_prefix.size())
+                        draft->wait_step_or_cut(checked,batch_stream?static_cast<void*>(batch_stream):owner->stream());
+                }
                 if(draft->cut()) {cs.stop=true;return false;}
                 return cs.k<cs.requested;
             }
@@ -1196,6 +1209,7 @@ void HipMtpRuntime::Impl::batch_verify_poison(std::uint64_t first,std::uint64_t 
     poison(kv.address+first*kv_row,(rows+guard)*kv_row);poison(ix.address+first*ix_row,(rows+guard)*ix_row);
     copy(owner->view(HipMtpBuffer::wide_current),checkpoint.anchor->view());
     draft->begin_chain();
+    if(cs.device_cut) draft->arm_cut(cs.cut,stream); // begin_chain disarms; the chain (or its replay) keeps its cut
     hip_check_message(hipStreamSynchronize(stream),"MTP draft batch verify poison");
 }
 void HipMtpRuntime::draft_batch_verify_cap(std::uint32_t requested) {
@@ -1256,8 +1270,7 @@ void HipMtpRuntime::draft_batch_verify_reference(std::span<HipMtpRuntime* const>
             ref.kv=read_device(kv.address+ref.first*kv_row,ref.steps*kv_row);
             ref.index=read_device(ix.address+ref.first*ix_row,ref.steps*ix_row);
             p.cs=saved;
-            // The reference consumed the armed cut (reply and device word): the batch starts from a fresh one.
-            if(saved.device_cut) {p.draft->begin_chain();p.draft->arm_cut(saved.cut,stream);}
+            // The poison resets the reply and re-arms the saved cut: the batch starts from a fresh one.
             p.batch_verify_poison(ref.first,rows,ref.guard_rows);
             p.verify_previous_first=ref.first;p.verify_previous_steps=ref.steps;
             p.batch_reference=std::move(ref);
@@ -1304,7 +1317,9 @@ std::uint32_t HipMtpRuntime::draft_batch_verify_check(std::span<HipMtpRuntime* c
             const auto capacity=p.owner->context_capacity();
             const auto kv=p.owner->view(HipMtpBuffer::kv);const auto ix=p.owner->view(HipMtpBuffer::raw_index);
             const auto kv_row=kv.bytes/capacity,ix_row=ix.bytes/capacity;
-            if(p.cs.depth!=ref.depth || p.cs.k!=ref.steps) what+=" depth/steps";
+            // A device cut is folded into cs.depth only by chain_finish, which runs after this check.
+            const auto cut=p.cs.device_cut?p.draft->cut():0U;
+            if((cut?cut-1U:p.cs.depth)!=ref.depth || p.cs.k!=ref.steps) what+=" depth/steps";
             else {
                 if(p.draft->read(ref.steps)!=ref.tokens) what+=" tokens";
                 for(std::uint32_t k=0;k<ref.steps;++k) {

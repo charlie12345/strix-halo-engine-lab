@@ -85,6 +85,9 @@ public:
     // arrive. Equivalent to synchronising before reading probability(step). `stream` is the stream carrying
     // the step: the head's own, or the multi-session draft batch stream (launch_rows).
     void wait_step(std::uint32_t step,void* stream) const;
+    // wait_step for a chain with an armed cut: also returns once any step has cut (a step past the cut never
+    // publishes its count).
+    void wait_step_or_cut(std::uint32_t step,void* stream) const;
     // After wait_step(step): the token the step selected (unchecked; a hint, e.g. for cache warming).
     [[nodiscard]] std::uint32_t step_token(std::uint32_t step) const;
     // Sampled drafts: after wait_step(step), copy the active rows' logits to the host,
@@ -118,6 +121,7 @@ public:
     [[nodiscard]] static std::string resolve_vocabulary_spec(const std::string& spec,
         std::span<const std::uint32_t> prompt,std::uint32_t vocabulary,std::string& chosen);
 private:
+    void wait_published(std::uint32_t step,void* stream,bool or_cut) const;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

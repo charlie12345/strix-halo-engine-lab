@@ -15,6 +15,7 @@
 
 namespace strix {
 struct HipGreedyRowsReply;
+struct GdnWindowControl;
 class HipMtpTargetWindowCapture;
 struct HipMtpTargetWindowCapturePolicy;
 struct HipMtpTargetWindowExecution;
@@ -117,6 +118,9 @@ public:
     [[nodiscard]] HipMtpTargetWindowExecution execute_mtp_captured(SerialSessionContext&,
         std::span<const std::uint32_t>,std::shared_ptr<HipMtpTargetWindowCapture>,
         const std::function<void()>& before_publish = {},std::uint32_t active_rows = 0);
+    [[nodiscard]] bool supports_mtp_resident_inputs() const noexcept;
+    [[nodiscard]] HipMtpTargetWindowExecution execute_mtp_resident(SerialSessionContext&,
+        std::uint32_t pending,const HipMtpResidentDraft&,std::shared_ptr<HipMtpTargetWindowCapture>);
     // active_rows (2..logical_rows, 0 = all): rows from active_rows on are padding. They run the dense
     // projections but stay out of the routed expert union (zero routed output), so the caller must not
     // accept them; every committed prefix must end before active_rows.
@@ -159,7 +163,9 @@ public:
     [[nodiscard]] bool supports_empty_slot_commit() const noexcept;
     [[nodiscard]] bool policy_selection_admitted() const noexcept;
     [[nodiscard]] std::string arithmetic_witness() const;
-    void commit_prefix(std::uint32_t n_keep);
+    void commit_prefix(std::uint32_t n_keep, const GdnWindowControl* planned = nullptr);
+    // Snapshot the retained bank before committing its next prefix.
+    [[nodiscard]] GdnWindowControl deferred_gdn_control() const noexcept;
     // Host-only query of the deferred GDN record shared by this session's owners.
     [[nodiscard]] bool deferred_pending() const noexcept;
     // Applies pending GDN rows before any ordinary serial token touches GDN state.

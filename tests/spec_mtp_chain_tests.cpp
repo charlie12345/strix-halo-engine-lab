@@ -2,6 +2,8 @@
 // catch-up bookkeeping (position / successor token / hidden row pairing of every mtp_forward call, chunking, carry hidden of
 // chain steps, accept() after a partial verify) without any GPU, and that the device-fed chain (engine feed hooks) issues the
 // same calls and proposes the same ids as the host-fed chain with at most one synchronizing read per draft.
+#include "strix/spec/mtp/mtp_window_schedule.hpp"
+#include "strix/spec/verify/greedy_prefix.hpp"
 #include "strix/spec/mtp_chain.hpp"
 #include "strix/spec/mtp/mtp_depth_policy.hpp"
 #include "strix/spec/resident_runtime.hpp"
@@ -17,6 +19,7 @@
 #include <functional>
 #include <memory>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -542,7 +545,58 @@ void round_drafts_equal_lane_drafts() {
     MC_CHECK(round_e.round_reads == 4 && round_e.max_rows <= 4, "one id read per round, chunks within rows_max");
     std::printf("mtp round: drafts equal per lane over 4 rounds, %u passes\n", round_e.passes);
 }
+namespace {
+
+void resident_window_schedule() {
+    using namespace strix::spec;
+    const MtpResidentWindowLimits limits{3U,4U,60U,64U,true};
+    if (!mtp_resident_window_fits(4U,limits) || !mtp_resident_window_fits(2U,limits) ||
+        mtp_resident_window_fits(8U,limits) || mtp_resident_window_fits(3U,limits))
+        throw std::runtime_error("resident target admitted the wrong physical owner");
+    if (mtp_resident_window_fits(4U,{2U,4U,60U,64U,true}) ||
+        mtp_resident_window_fits(4U,{3U,3U,60U,64U,true}) ||
+        mtp_resident_window_fits(4U,{3U,4U,61U,64U,true}) ||
+        mtp_resident_window_fits(4U,{3U,4U,65U,64U,true}) ||
+        mtp_resident_window_fits(4U,{3U,4U,60U,64U,false}))
+        throw std::runtime_error("resident target exceeded draft, budget, context or lineage limits");
+
+    const MtpWindowGraphKey key{4U,128U,60U,64U,17U,18U,2U,{31U,32U,33U,34U,35U},42U};
+    using Action=MtpWindowGraphAction;
+    if (mtp_window_graph_action(false,nullptr,key)!=Action::eager ||
+        mtp_window_graph_action(true,nullptr,key)!=Action::capture ||
+        mtp_window_graph_action(true,&key,key)!=Action::replay)
+        throw std::runtime_error("MTP graph capture and replay selection differs");
+    auto changed=key;
+    const auto rejects_replay=[&] {
+        if (mtp_window_graph_action(true,&key,changed)!=Action::eager)
+            throw std::runtime_error("MTP graph reused an executable for a changed binding");
+        changed=key;
+    };
+    ++changed.rows; rejects_replay();
+    ++changed.position; rejects_replay();
+    ++changed.capacity; rejects_replay();
+    ++changed.execution; rejects_replay();
+    ++changed.kernel_plan; rejects_replay();
+    ++changed.vocabulary_rows; rejects_replay();
+    ++changed.allocation_generation; rejects_replay();
+    ++changed.bindings[2]; rejects_replay();
+    ++changed.pending; rejects_replay();
+    ++changed.continuation_epoch; rejects_replay();
+
+    const std::array<std::uint32_t,3> proposals{2U,3U,4U};
+    const std::array<std::uint32_t,4> reject{9U,3U,4U,5U}, partial{2U,9U,4U,5U}, accept{2U,3U,4U,5U};
+    const std::array<std::uint32_t,1> eos{3U};
+    if (greedy_verified_rows(proposals,reject,4U)!=1U ||
+        greedy_verified_rows(proposals,partial,4U)!=2U ||
+        greedy_verified_rows(proposals,accept,4U)!=4U ||
+        greedy_verified_rows(proposals,accept,4U,eos)!=2U)
+        throw std::runtime_error("resident target kept a rejected or stopped suffix");
+}
+
+} // namespace
+
 int main() {
+    resident_window_schedule();
     resident_mtp_depth_policy();
     for (const auto rows : {128U, 512U, 1024U, 2048U, 4096U}) {
         const auto full = feed<PosEngine>(rows, 64U, false, 16U, 512U);

@@ -2664,9 +2664,17 @@ int main(int argc, char** argv) try {
     using Profile = strix::profile::Name;
     {
         using strix::inkling2::mini_co_forward_requested;
+        using strix::inkling2::mini_co_forward_mode;
+        using strix::inkling2::MiniCoForwardMode;
         strix::profile::Regime cuda{}, hip{};
         cuda.backend = "cuda";
         hip.backend = "hip";
+        const auto stages = [](const char*) { return "2"; };
+        require(mini_co_forward_mode(Profile::fast, stages, hip) == MiniCoForwardMode::stages &&
+                mini_co_forward_mode(Profile::turbo, stages, hip) == MiniCoForwardMode::stages &&
+                mini_co_forward_mode(Profile::standard, stages, hip) == MiniCoForwardMode::off &&
+                mini_co_forward_mode(Profile::fast, stages, cuda) == MiniCoForwardMode::phases,
+                "stage co-forward is explicit HIP FAST/TURBO; EXACT declines and CUDA keeps phase programs");
         std::ostringstream declined;
         // EXACT never runs it; FAST / TURBO provisional: the CUDA startup row binds, HIP declines with a receipt;
         // explicit values win on every backend.

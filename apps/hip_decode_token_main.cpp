@@ -1,4 +1,5 @@
 #include "strix/lowprec/capability.hpp"
+#include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "strix/qwen/prefill_allocation.hpp"
 #include "strix/qwen_fused_rows.hpp"
 #include "strix/qwen_weight_packs.hpp"
@@ -2423,10 +2424,14 @@ static int run_decode_entry(
         buffer_request.stream_element_bytes = static_cast<std::uint32_t>(catalog_config.residual_precision.streams);
         buffer_request.fp32_router_input = catalog_config.residual_precision.fp32_router_input;
     }
+    buffer_request.moe_route_validation = !options.baseline &&
+        strix::envcfg::flag("STRIX_MOE_ROUTE_VALIDATE_FUSED", false);
     const auto shared_gate_tier = options.product_profile.profile;
+    namespace shared_gate_model = strix::model_data::qwen4_35b_a3b;
     buffer_request.shared_router_gate = !options.baseline && options.parallel_moe_router &&
-        model.gguf_architecture == "qwen4exp" &&
-        model.hidden_size == 2048U && model.num_experts == 256U &&
+        model.gguf_architecture == shared_gate_model::source::architecture &&
+        model.hidden_size == static_cast<std::uint64_t>(shared_gate_model::dims::hidden) &&
+        model.num_experts == static_cast<std::uint64_t>(shared_gate_model::moe::experts) &&
         (shared_gate_tier == strix::profile::Name::fast || shared_gate_tier == strix::profile::Name::turbo) &&
         strix::envcfg::flag("STRIX_ROUTER_SHARED_GATE", false);
     buffer_request.q4k_a8g32_gate_up = options.q4k_a8g32_gate_up;
@@ -2495,6 +2500,7 @@ static int run_decode_entry(
         auto prefill_binding_request = binding_request;
         auto prefill_buffer_request = buffer_request;
         prefill_buffer_request.shared_router_gate = false;
+        prefill_buffer_request.moe_route_validation = false;
         prefill_binding_request.dense_a8 = prefill_buffer_request.dense_a8 = prefill_dense_a8;
         std::string gsq_moe_receipt;
         if (fast) {

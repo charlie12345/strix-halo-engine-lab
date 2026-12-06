@@ -10,6 +10,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -29,6 +30,67 @@ public:
     Device& operator=(const Device&) = delete;
     T* data = nullptr;
 };
+
+void validate_routes() {
+    strix::moe_route_known_window_rows_launch({}, {});
+    strix::moe_route_known_prefill_rows_launch({}, {});
+    strix::launch_hip_mtp_route_rows({}, nullptr);
+
+    std::array<float, experts> logits{};
+    for (std::size_t i = 0; i < logits.size(); ++i)
+        logits[i] = static_cast<float>(i / 2U) / 64.0F;  // tie breaking
+    std::array<float, experts> poison;
+    poison.fill(std::numeric_limits<float>::quiet_NaN());
+    Device<float> live(experts), bad(experts), weights(2U * top_k);
+    Device<std::uint32_t> ids(2U * top_k), status(3U);
+    check(hipMemcpy(live.data, logits.data(), sizeof(logits), hipMemcpyHostToDevice));
+    check(hipMemcpy(bad.data, poison.data(), sizeof(poison), hipMemcpyHostToDevice));
+    hipStream_t stream = nullptr;
+    hipGraph_t graph = nullptr;
+    hipGraphExec_t executable = nullptr;
+    check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+    const auto select = [&](const float* input, unsigned offset, std::uint32_t* local, std::uint32_t* aggregate) {
+        strix::router_validation_fixture_select(input, experts, top_k,
+            ids.data + offset, weights.data + offset, local, aggregate, stream);
+    };
+    select(live.data, 0U, nullptr, nullptr);
+    select(live.data, top_k, status.data, nullptr);
+    check(hipStreamSynchronize(stream));
+
+    std::array<std::uint32_t, 2U * top_k> host_ids{};
+    std::array<float, 2U * top_k> host_weights{};
+    std::array<std::uint32_t, 3> host_status{};
+    check(hipMemcpy(host_ids.data(), ids.data, sizeof(host_ids), hipMemcpyDeviceToHost));
+    check(hipMemcpy(host_weights.data(), weights.data, sizeof(host_weights), hipMemcpyDeviceToHost));
+    check(hipMemcpy(host_status.data(), status.data, sizeof(host_status), hipMemcpyDeviceToHost));
+    if (host_status[0] != 0U || std::memcmp(host_ids.data(), host_ids.data() + top_k, top_k * sizeof(host_ids[0])) ||
+        std::memcmp(host_weights.data(), host_weights.data() + top_k, top_k * sizeof(host_weights[0])))
+        throw std::runtime_error("valid route selection changed");
+
+    select(bad.data, 0U, status.data, nullptr);
+    check(hipStreamSynchronize(stream));
+    check(hipMemcpy(host_status.data(), status.data, sizeof(host_status[0]), hipMemcpyDeviceToHost));
+    if (host_status[0] != 1U) throw std::runtime_error("eager invalid route bit missing");
+
+    check(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
+    select(bad.data, 0U, status.data, status.data + 2U);
+    select(live.data, top_k, status.data + 1U, status.data + 2U);
+    check(hipStreamEndCapture(stream, &graph));
+    check(hipGraphInstantiate(&executable, graph, nullptr, nullptr, 0U));
+    for (unsigned replay = 0U; replay < 2U; ++replay) {
+        const std::uint32_t seed = 4U;
+        check(hipMemcpy(status.data + 2U, &seed, sizeof(seed), hipMemcpyHostToDevice));
+        check(hipGraphLaunch(executable, stream));
+        check(hipStreamSynchronize(stream));
+        check(hipMemcpy(host_status.data(), status.data, sizeof(host_status), hipMemcpyDeviceToHost));
+        if (host_status != std::array<std::uint32_t, 3>{1U, 0U, 20U})
+            throw std::runtime_error("graph lost the route error or an earlier bit");
+    }
+    check(hipGraphExecDestroy(executable));
+    check(hipGraphDestroy(graph));
+    check(hipStreamDestroy(stream));
+    std::cout << "MoE route validation eager and graph passed\n";
+}
 
 struct Result {
     std::array<float, tokens> gates{};
@@ -127,6 +189,10 @@ void run(const Fixture& data, bool bf16, std::string_view arm) {
 
 int main(int argc, char** argv) try {
     const std::string_view arm = argc > 1 ? argv[1] : "compare";
+    if (argc == 2 && arm == "--route-validation") {
+        validate_routes();
+        return 0;
+    }
     const std::string_view format = argc > 2 ? argv[2] : "both";
     if (argc > 4 || (arm != "compare" && arm != "off" && arm != "on") ||
         (format != "f32" && format != "bf16" && format != "both"))

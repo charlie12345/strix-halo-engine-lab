@@ -5,6 +5,9 @@
 #include <chrono>
 #include <iostream>
 #include <iomanip>
+#include <string_view>
+
+#include "qsa_index_mapping_cells.hpp"
 
 namespace {
 using namespace strix;
@@ -217,37 +220,16 @@ void mapping_diagnostics(const std::vector<float>& got, const std::vector<float>
     }
     require(mismatches == 0U, "sparse integer mapping oracle mismatch");
 }
-// Pattern 0 checks widely separated K16 planes; pattern 1 labels every cell in
-// a 16x16 tile uniquely (and uses powers of two for BF16-exact row scaling).
-// One cell per described model (strix/qsa_shape.hpp): its hidden width and indexer query / key segments.
+// Inputs and expected bytes come from tests/qsa_index_mapping_cells.hpp (host checked by strix-qsa-index-mapping-cells-tests
+// against the FP64 dot and both route orders). Every (model, pattern, route) cell reports one QSA_MAPPING_CASE line and
+// the run continues, so one failing cell cannot hide the others; main() fails if any cell failed.
+unsigned mapping_failures = 0U;
 void mapping_oracle(hipStream_t stream, unsigned pattern, const strix::qsa_shape::Shape& shape) {
-    const unsigned width = shape.hidden, q = shape.index_q_width(), outputs = q + shape.index_k_width();
-    const auto bits = [](int value) {
-        const float f = static_cast<float>(value);
-        std::uint32_t u = 0U; std::memcpy(&u, &f, sizeof(u));
-        return static_cast<std::uint16_t>(u >> 16U);
-    };
-    std::vector<std::uint16_t> x(Rows * width, 0U), w(outputs * width);
-    const std::array<unsigned, 4> planes{0U, 16U, width / 2U, width - 16U};
-    for (unsigned r = 0U; r < Rows; ++r) for (unsigned plane : planes) {
-        if (pattern == 0U || plane == planes.back())
-            x[r * width + plane + r % 16U] = bits(static_cast<int>(pattern == 0U ? r / 16U + 1U : 1U << (r / 16U)));
-    }
-    for (unsigned o = 0U; o < outputs; ++o) for (unsigned f = 0U; f < width; ++f)
-        w[o * width + f] = bits(pattern == 0U ? static_cast<int>((o * 3U + f * 5U) % 11U) - 5 :
-            static_cast<int>(16U * (o % 16U) + f % 16U + 1U) * (o / 16U % 2U == 0U ? 1 : -1));
-    std::vector<float> expected(Rows * outputs);
-    for (unsigned r = 0U; r < Rows; ++r) for (unsigned o = 0U; o < outputs; ++o) {
-        int sum = 0;
-        for (unsigned plane : planes) {
-            if (pattern != 0U && plane != planes.back()) continue;
-            const unsigned f = plane + r % 16U;
-            const int weight = pattern == 0U ? static_cast<int>((o * 3U + f * 5U) % 11U) - 5 :
-                static_cast<int>(16U * (o % 16U) + f % 16U + 1U) * (o / 16U % 2U == 0U ? 1 : -1);
-            sum += weight * static_cast<int>(pattern == 0U ? r / 16U + 1U : 1U << (r / 16U));
-        }
-        expected[r * outputs + o] = static_cast<float>(sum);
-    }
+    const auto cell = strix::test::qsa_index_mapping::build(pattern, shape);
+    const unsigned width = cell.width, q = cell.q, outputs = cell.outputs;
+    const auto& x = cell.x;
+    const auto& w = cell.w;
+    const auto& expected = cell.expected;
     Memory dx(x.size() * sizeof(x[0])), dw(w.size() * sizeof(w[0])), out(Rows * outputs * sizeof(float));
     check(hipMemcpyAsync(dx.p, x.data(), x.size() * sizeof(x[0]), hipMemcpyHostToDevice, stream));
     check(hipMemcpyAsync(dw.p, w.data(), w.size() * sizeof(w[0]), hipMemcpyHostToDevice, stream));
@@ -288,7 +270,13 @@ void mapping_oracle(hipStream_t stream, unsigned pattern, const strix::qsa_shape
             check(hipMemcpy(&control, static_cast<float*>(out.p) + 4U, sizeof(float), hipMemcpyDeviceToHost));
             std::cerr << std::setprecision(17) << "INDEX_FEEDBACK_CONTROL r=0 o=4 uninstrumented=" << control
                 << " traced=" << captured_steps.back() << " expected=" << expected[4U] << '\n';
-            operand_diagnostics(captured, captured_steps, x, w, width, 0U, 4U, expected[4U]);
+            try { operand_diagnostics(captured, captured_steps, x, w, width, 0U, 4U, expected[4U]); }
+            catch (const std::exception& e) {
+                ++mapping_failures;
+                std::cerr << e.what() << '
+';
+                std::cout << "QSA_MAPPING_CASE model=" << shape.name << " pattern=0 route=wmma_trace r=0 o=4 FAIL" << std::endl;
+            }
         }
         auto& ib = qpf2k_index_batch();
         require(!ib.active && ib.groups.empty(), "pending batch before mapping oracle");
@@ -303,10 +291,15 @@ void mapping_oracle(hipStream_t stream, unsigned pattern, const strix::qsa_shape
         check(hipStreamSynchronize(stream));
         check(hipMemcpy(result.data(), out.p, result.size() * sizeof(float), hipMemcpyDeviceToHost));
         if (native && pattern == 0U) require(result[4U] == traced, "traced/production WMMA mismatch");
-        mapping_diagnostics(result, expected, Rows, outputs, native ? "wmma" : "exact_batch", pattern);
-        std::cout << (native ? "WMMA_MAPPING_EXACT" : "BATCH_MAPPING_EXACT")
-            << " pattern=" << pattern << " rows=64 outputs=" << outputs << " width=" << width
-            << " model=" << shape.name << std::endl;
+        const char* route = native ? "wmma" : "exact_batch";
+        bool passed = true;
+        try { mapping_diagnostics(result, expected, Rows, outputs, route, pattern); }
+        catch (const std::exception& e) { passed = false; ++mapping_failures; std::cerr << e.what() << '
+'; }
+        std::cout << "QSA_MAPPING_CASE model=" << shape.name << " pattern=" << pattern << " route=" << route
+            << " rows=64 outputs=" << outputs << " width=" << width << " digest=" << std::hex << std::setw(16)
+            << std::setfill('0') << strix::test::qsa_index_mapping::expected_digest(cell) << std::dec << std::setfill(' ')
+            << (passed ? " PASS" : " FAIL") << std::endl;
     }
 }
 // Compare the governed production scope against the original inactive dispatcher,
@@ -584,6 +577,9 @@ int main(int argc, char** argv) try {
     negative_dispatch(stream.value);
     for (const auto& shape : strix::qsa_shape::kDescribed)
         for (unsigned pattern = 0U; pattern < 2U; ++pattern) mapping_oracle(stream.value, pattern, shape);
+    require(mapping_failures == 0U, "sparse integer mapping oracle mismatch (see QSA_MAPPING_CASE FAIL lines)");
+    // "mapping" as the second argument stops after the mapping cells (the isolation run of the ticket).
+    if (argc > 2 && std::string_view(argv[2]) == "mapping") return 0;
     for (unsigned kind = 0; kind < 4U; ++kind) run(kind, static_cast<unsigned>(n), stream.value);
     return 0;
 } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

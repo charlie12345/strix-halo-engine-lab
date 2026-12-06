@@ -2691,6 +2691,17 @@ if(BUILD_TESTING)
     target_compile_features(strix-spec-lagged-commit-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-spec-lagged-commit-tests)
     add_test(NAME strix-spec-lagged-commit-tests COMMAND strix-spec-lagged-commit-tests)
+    add_executable(strix-mtp-history-copy-tests tests/mtp_history_copy_tests.cpp)
+    target_include_directories(strix-mtp-history-copy-tests PRIVATE include)
+    target_compile_features(strix-mtp-history-copy-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-mtp-history-copy-tests)
+    add_test(NAME strix-mtp-history-copy-tests COMMAND strix-mtp-history-copy-tests)
+    set_tests_properties(strix-mtp-history-copy-tests PROPERTIES LABELS "cpu")
+    add_executable(strix-spec-device-window-accept-tests tests/spec_device_window_accept_tests.cpp)
+    target_include_directories(strix-spec-device-window-accept-tests PRIVATE include)
+    target_compile_features(strix-spec-device-window-accept-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-spec-device-window-accept-tests)
+    add_test(NAME strix-spec-device-window-accept-tests COMMAND strix-spec-device-window-accept-tests)
     add_executable(strix-spec-reply-slots-tests tests/spec_reply_slots_tests.cpp)
     target_include_directories(strix-spec-reply-slots-tests PRIVATE include)
     target_compile_features(strix-spec-reply-slots-tests PRIVATE cxx_std_20)
@@ -3636,6 +3647,12 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-hc-repacked-down-pack-tests)
     add_test(NAME strix-hc-repacked-down-pack-tests COMMAND strix-hc-repacked-down-pack-tests)
 
+    add_executable(strix-q8-decode-layout-tests tests/q8_decode_layout_tests.cpp)
+    target_include_directories(strix-q8-decode-layout-tests PRIVATE include)
+    target_compile_features(strix-q8-decode-layout-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-q8-decode-layout-tests)
+    add_test(NAME strix-q8-decode-layout-tests COMMAND strix-q8-decode-layout-tests)
+    set_tests_properties(strix-q8-decode-layout-tests PROPERTIES LABELS "cpu")
     add_executable(strix-q8-projection-organization-tests tests/q8_projection_organization_tests.cpp)
     target_link_libraries(strix-q8-projection-organization-tests PRIVATE strix_core)
     strix_target_warnings(strix-q8-projection-organization-tests)
@@ -3895,6 +3912,13 @@ if(BUILD_TESTING)
     target_compile_features(strix-router-wave-topk-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-router-wave-topk-tests)
     add_test(NAME strix-router-wave-topk-tests COMMAND strix-router-wave-topk-tests)
+    add_executable(strix-moe-route-validation-tests tests/moe_route_validation_tests.cpp)
+    target_include_directories(strix-moe-route-validation-tests PRIVATE include src)
+    target_compile_features(strix-moe-route-validation-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-moe-route-validation-tests)
+    add_test(NAME strix-moe-route-validation-tests COMMAND strix-moe-route-validation-tests)
+    set_tests_properties(strix-moe-route-validation-tests PROPERTIES LABELS "cpu")
+
     add_executable(strix-deferred-moe-status-tests tests/deferred_moe_status_tests.cpp)
     target_link_libraries(strix-deferred-moe-status-tests PRIVATE strix_core)
     target_compile_features(strix-deferred-moe-status-tests PRIVATE cxx_std_20)
@@ -5739,6 +5763,8 @@ int main() { return 0; }"
         src/spec/mtp/hip/hip_mtp_target_window.hip
         src/spec/mtp/hip/hip_mtp_target_checkpoint.hip
         src/spec/mtp/hip/hip_mtp_window_verifier.hip
+        src/spec/mtp/hip/hip_mtp_device_accept.hip
+        src/spec/mtp/hip/hip_mtp_history_copy.hip
         src/spec/mtp/hip/hip_mtp_target_hidden.hip
         src/spec/mtp/hip/hip_mtp_greedy_runtime.hip
         src/qwen35/mtp/hip_mtp_asset_loader.hip
@@ -5849,6 +5875,14 @@ int main() { return 0; }"
         PROPERTIES COMPILE_OPTIONS "${STRIX_HIP_WAVE32_FLAG};-fno-fast-math;-ffp-contract=off;-fhip-fp32-correctly-rounded-divide-sqrt;-fdenormal-fp-math=ieee")
     strix_target_warnings(strix_hip_runtime)
     if(BUILD_TESTING)
+        add_executable(strix-hip-mtp-history-copy-tests tests/mtp_history_copy_tests.cpp)
+        target_compile_definitions(strix-hip-mtp-history-copy-tests PRIVATE STRIX_HISTORY_COPY_NATIVE_TEST=1)
+        target_link_libraries(strix-hip-mtp-history-copy-tests PRIVATE strix_hip_runtime)
+        strix_target_warnings(strix-hip-mtp-history-copy-tests)
+        add_test(NAME strix-hip-mtp-history-copy-tests COMMAND strix-hip-mtp-history-copy-tests)
+        set_tests_properties(strix-hip-mtp-history-copy-tests PROPERTIES LABELS "hip;gpu")
+    endif()
+    if(BUILD_TESTING)
         target_compile_definitions(strix_hip_runtime PRIVATE STRIX_BUILD_GDN_LM_WAVE8_DIAGNOSTIC=1)
         target_compile_definitions(strix_hip_runtime PRIVATE STRIX_BUILD_GREEDY_OUTPUT_DIAGNOSTIC=1)
         target_compile_definitions(strix_hip_runtime PRIVATE STRIX_BUILD_GDN_RECURRENT_LAYOUT_DIAGNOSTIC=1)
@@ -5869,7 +5903,7 @@ int main() { return 0; }"
         set_tests_properties(strix-hip-qwen-yarn-rotary-tests PROPERTIES LABELS "gpu" SKIP_RETURN_CODE 77)
         target_compile_definitions(strix_hip_runtime PRIVATE STRIX_BUILD_QPERSIST_DIAGNOSTIC=1)
         target_compile_definitions(strix_hip_runtime PRIVATE STRIX_BUILD_MOE_BATCHED_ACTIVATION_DIAGNOSTIC=1)
-        foreach(mtp_fixture input-fusion forward-replay target-checkpoint draft-head fast-draft draft-batch)
+        foreach(mtp_fixture input-fusion forward-replay target-checkpoint draft-head fast-draft draft-batch continuation)
             string(REPLACE "-" "_" mtp_fixture_file "${mtp_fixture}")
             add_executable(strix-hip-mtp-${mtp_fixture}-tests tests/hip_mtp_${mtp_fixture_file}_tests.hip)
             target_link_libraries(strix-hip-mtp-${mtp_fixture}-tests PRIVATE strix_hip_runtime)
@@ -6473,8 +6507,16 @@ int main() { return 0; }"
             endforeach()
         endforeach()
 
-        add_test(NAME strix-hip-shared-pre-fixtures COMMAND strix-hip-shared-known-window-rows-tests)
-        set_tests_properties(strix-hip-shared-pre-fixtures PROPERTIES ENVIRONMENT "STRIX_SHARED_PRE_FIXTURES_ONLY=1")
+        # The shared pre byte matrix as subsets with their own TIMEOUT (names / rows / timeouts:
+        # tests/shared_pre_case_select.hpp, checked by strix-shared-pre-case-select-tests); one progress line per case.
+        foreach(subset_timeout short:150 mid:150 wide:150 r8192:300)
+            string(REPLACE ":" ";" subset_pair "${subset_timeout}")
+            list(GET subset_pair 0 subset)
+            list(GET subset_pair 1 timeout)
+            add_test(NAME strix-hip-shared-pre-fixtures-${subset} COMMAND strix-hip-shared-known-window-rows-tests ${subset})
+            set_tests_properties(strix-hip-shared-pre-fixtures-${subset} PROPERTIES
+                ENVIRONMENT "STRIX_SHARED_PRE_FIXTURES_ONLY=1" TIMEOUT ${timeout})
+        endforeach()
 
         add_executable(strix-hip-gdn-retained-window-tests tests/hip_gdn_retained_window_tests.hip)
         set_target_properties(strix-hip-gdn-retained-window-tests PROPERTIES
@@ -6685,6 +6727,9 @@ int main() { return 0; }"
         strix_target_warnings(strix-hip-known-window-tests)
         add_test(NAME strix-hip-known-window-tests COMMAND strix-hip-known-window-tests)
         set_tests_properties(strix-hip-known-window-tests PROPERTIES ENVIRONMENT "STRIX_HIP_SHARED_GATE_SERIAL_ORDER=1")
+        add_test(NAME strix-hip-q8-decode-layout-tests
+            COMMAND strix-hip-known-window-tests --q8-decode-layout compare)
+        set_tests_properties(strix-hip-q8-decode-layout-tests PROPERTIES LABELS "gpu" RUN_SERIAL TRUE TIMEOUT 120)
         add_test(NAME strix-hip-qwen-router-bf16-tests COMMAND strix-hip-known-window-tests --router-bf16)
         set_tests_properties(strix-hip-qwen-router-bf16-tests PROPERTIES LABELS "gpu" RUN_SERIAL TRUE
             ENVIRONMENT "STRIX_Q6P=1;STRIX_QWEN_ROUTER_BF16=1")
@@ -7451,6 +7496,20 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-qsa-shape-tests)
     add_test(NAME strix-qsa-shape-tests COMMAND strix-qsa-shape-tests)
     set_tests_properties(strix-qsa-shape-tests PROPERTIES LABELS cpu)
+
+    add_executable(strix-qsa-index-mapping-cells-tests tests/qsa_index_mapping_cells_tests.cpp)
+    target_include_directories(strix-qsa-index-mapping-cells-tests PRIVATE include tests)
+    target_compile_features(strix-qsa-index-mapping-cells-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-qsa-index-mapping-cells-tests)
+    add_test(NAME strix-qsa-index-mapping-cells-tests COMMAND strix-qsa-index-mapping-cells-tests)
+    set_tests_properties(strix-qsa-index-mapping-cells-tests PROPERTIES LABELS cpu)
+
+    add_executable(strix-shared-pre-case-select-tests tests/shared_pre_case_select_tests.cpp)
+    target_include_directories(strix-shared-pre-case-select-tests PRIVATE tests)
+    target_compile_features(strix-shared-pre-case-select-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-shared-pre-case-select-tests)
+    add_test(NAME strix-shared-pre-case-select-tests COMMAND strix-shared-pre-case-select-tests)
+    set_tests_properties(strix-shared-pre-case-select-tests PROPERTIES LABELS cpu)
     add_executable(strix-hc-geometry-tests tests/hc_geometry_tests.cpp)
     target_include_directories(strix-hc-geometry-tests PRIVATE include src)
     target_compile_features(strix-hc-geometry-tests PRIVATE cxx_std_20)

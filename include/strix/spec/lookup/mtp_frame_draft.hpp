@@ -58,6 +58,12 @@ public:
         std::size_t confident, std::size_t room, std::vector<double>& acceptance);
     void used(std::size_t rows);
     void finish_cycle(std::span<const std::uint32_t> emitted);
+    // Preserve frame priority when a predictor-free source is considered.
+    [[nodiscard]] bool may_preempt_history_copy(std::uint32_t pending) const noexcept {
+        if (open_at_ != SIZE_MAX || pending == config_.open) return true;
+        // Without the committed-prefix gate, even a hypothetical draft can open a frame.
+        return config_.prefix_gate == 0 && !frames_.empty();
+    }
     [[nodiscard]] const MtpFrameDraftStats& stats() const noexcept { return stats_; }
     [[nodiscard]] double acceptance(std::size_t row) const;
     // The strict continuation of (context + extra) inside the current frame (exposed for tests); `support` is the

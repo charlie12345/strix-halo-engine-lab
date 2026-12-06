@@ -4,6 +4,8 @@
 #include "strix/host_phase_timing.hpp"
 #include "strix/model_content_hash.hpp"
 #include "strix/spec/mtp/hip_mtp_runtime.hpp"
+#include "strix/spec/mtp/hip_mtp_target_window.hpp"
+#include "hip_mtp_window_graph.hpp"
 #include "strix/spec/mtp/hip_mtp_head_spec.hpp"
 #include "strix/hip_indexed_attention_launcher.hpp"
 #include "strix/hip_token_sampling.hpp"
@@ -143,6 +145,7 @@ struct HipMtpRuntime::Impl {
     bool active=false,broken=false,cache_only_active=false;
     // STRIX_MTP_DEVICE_HANDOFF: the next reconciliation leaves its teacher cache rows queued (owner->defer_completion).
     bool defer_reconcile=false;
+    HipMtpDeviceSeed device_seed;
     // Rows of a submitted, not yet completed prime_hidden_rows_submit (STRIX_PREFILL_PIPE).
     std::size_t primed_rows=0;
     // STRIX_MTP_PRIME_ROWS (default on; "0" restores one row at a time): per-row scratch of the batched prompt priming.
@@ -252,6 +255,7 @@ struct HipMtpRuntime::Impl {
         if(owner->qsa_pool()) owner->qsa_pool()->cancel();
         if(batch_stream) {(void)hipStreamSynchronize(batch_stream);batch_stream=nullptr;}
         broken=true;active=false;cache_only_active=false;checkpoint.first_cache_reusable=false;primed_rows=0;owner->fail();validation.reset();
+        device_seed={};
     }
     // The owner stream waits for every batch step enqueued for this chain (before completion or reuse).
     void batch_leave() {
@@ -473,6 +477,7 @@ struct HipMtpRuntime::Impl {
         ++epoch;active=true;
         try {
             void* stream=owner->stream();
+            if(device_seed.packet) device_seed.feedback->wait_for_packet(stream,device_seed.target_event.get());
             cs=ChainState{};cs.requested=cs.depth=depth;cs.min_probability=min_probability;cs.keep=keep_drafting;cs.policy=policy;
             cs.hidden=reinterpret_cast<const std::uint16_t*>(owner->view(HipMtpBuffer::hidden0).address);
             copy(owner->view(HipMtpBuffer::wide_current),checkpoint.anchor->view());
@@ -488,7 +493,7 @@ struct HipMtpRuntime::Impl {
         } catch(...) {failure();throw;}
     }
     // Enqueues step k; false when the chain has no step left.
-    bool chain_launch_step() {
+    bool chain_launch_step(bool recording=false) {
         if(cs.stop || cs.k>=cs.requested) return false;
         try {
             void* stream=owner->stream();
@@ -496,8 +501,13 @@ struct HipMtpRuntime::Impl {
             const bool device_draft=cs.device_draft;
             const auto k=cs.k;
             {
-                const auto c=context(next_source+k);
+                auto c=context(next_source+k);
                 if(k) launch_hip_mtp_embedding_device(c,draft->device_token(k-1U),stream);
+                else if(device_seed.packet) {
+                    c.continuation=device_seed.continuation();
+                    const std::uint32_t* token=nullptr;
+                    launch_hip_mtp_embedding_rows({&c,1U},{&token,1U},{&checkpoint.pending,1U},stream);
+                } else if(device_seed.input) launch_hip_mtp_embedding_device(c,device_seed.input.get(),stream);
                 else launch_hip_mtp_embedding(c,checkpoint.pending,stream);
                 if(!forms.fusion) launch_hip_mtp_input_fusion(fusion(),stream);
                 else launch_hip_mtp_input_fusion_draft(fusion(),stream);
@@ -537,7 +547,7 @@ struct HipMtpRuntime::Impl {
             }
             host_phase_mark("2l draft step launch");
             return true;
-        } catch(...) {failure();throw;}
+        } catch(...) {if(!recording) failure();throw;}
     }
     // After step k: the minimum-probability / keep test (waits for the step when one applies); false stops.
     bool chain_after_step() {
@@ -557,12 +567,75 @@ struct HipMtpRuntime::Impl {
             return cs.k<cs.requested;
         } catch(...) {failure();throw;}
     }
-    std::vector<std::uint32_t> chain_finish() {
+    HipMtpWindowGraph fixed_graph;
+    void enqueue_resident_fixed_chain() {
+        require(active && cs.policy.fixed() && !batch_stream && cs.k==0U,
+            "MTP fixed-chain graph requires an unlaunched resident draft");
+        const auto work=[&](bool recording) {
+            while(chain_launch_step(recording) && chain_after_step()) {}
+        };
+        if(!spec::mtp_window_graph_enabled() || owner->qsa_pool()) {
+            work(false);
+            return;
+        }
+        const auto view=owner->view(HipMtpBuffer::wide_current);
+        const spec::MtpWindowGraphKey key{cs.depth,draft->stats().rows,next_source,owner->context_capacity(),
+            owner->physical_identity(),owner->plan().plan_identity,view.allocation_generation,
+            {view.address,reinterpret_cast<std::uintptr_t>(draft->device_token(0)),
+                device_seed.packet?reinterpret_cast<std::uintptr_t>(device_seed.packet.get()):
+                    reinterpret_cast<std::uintptr_t>(device_seed.input.get())},
+            device_seed.input?0U:checkpoint.pending,device_seed.expected.epoch};
+        const auto stream=static_cast<hipStream_t>(owner->stream());
+        switch(fixed_graph.action(key)) {
+        case spec::MtpWindowGraphAction::replay:
+            fixed_graph.launch(stream);
+            cs.k=cs.depth;
+            return;
+        case spec::MtpWindowGraphAction::capture:
+            if(fixed_graph.record(key,stream,[&]{work(true);})) {
+                fixed_graph.launch(stream);
+                return;
+            }
+            cs.k=0U;
+            break;
+        case spec::MtpWindowGraphAction::eager:
+            break;
+        }
+        work(false);
+    }
+
+    std::shared_ptr<std::uint32_t> joined_status;
+    std::shared_ptr<void> joined_event;
+    bool joined_pending=false;
+
+    HipMtpResidentDraft chain_resident() {
+        require(active && cs.policy.fixed() && !batch_stream && cs.depth && cs.k==cs.depth && !joined_pending,
+            "MTP resident handoff requires a complete fixed-chain submission");
+        if(!joined_status) {
+            void* status=nullptr;
+            hip_check_message(hipHostMalloc(&status,2U*sizeof(std::uint32_t),hipHostMallocDefault),
+                "MTP joined status allocation failed");
+            joined_status={static_cast<std::uint32_t*>(status),[](auto* p){(void)hipHostFree(p);}};
+        }
+        if(!joined_event) {
+            hipEvent_t event=nullptr;
+            hip_check_message(hipEventCreateWithFlags(&event,hipEventDisableTiming),"MTP draft readiness event failed");
+            joined_event={event,[](void* p){(void)hipEventDestroy(static_cast<hipEvent_t>(p));}};
+        }
+        owner->enqueue_joined_status(joined_status.get());
+        const auto event=static_cast<hipEvent_t>(joined_event.get());
+        hip_check_message(hipEventRecord(event,static_cast<hipStream_t>(owner->stream())),"MTP draft readiness record failed");
+        joined_pending=true;
+        return {draft->device_token(0),cs.depth,next_source+1U,event,{}};
+    }
+    std::vector<std::uint32_t> chain_finish(bool joined=false) {
         try {
             batch_leave();
             auto depth=cs.depth;
             const bool device_draft=cs.device_draft;
-            owner->complete();
+            require(joined==joined_pending,"MTP chain completion does not match its submission");
+            if(joined) owner->complete_joined(joined_status.get()); else owner->complete();
+            joined_pending=false;
             if(device_draft) {
                 draft_device->finish(*sampler,depth,sampled);
                 for(std::uint32_t k=0;k<depth;++k) draft->record_token(k,sampled[k].token);
@@ -839,6 +912,10 @@ void HipMtpRuntime::restore_cache_frontier(const QualifiedMtpDraftPlan& plan,con
     p.next_source=source;p.ticketless_frontier=source;p.checkpoint.first_cache_reusable=false;
 }
 void HipMtpRuntime::begin_cycle(std::uint32_t token,const HipMtpTargetHiddenTicket& ticket) {
+    begin_cycle(token,ticket,{});
+}
+void HipMtpRuntime::begin_cycle(std::uint32_t token,const HipMtpTargetHiddenTicket& ticket,
+    HipMtpDeviceSeed device_seed) {
     auto& p=*impl_;p.validate_ticket(ticket);require(!p.checkpoint.live() && !p.active && ticket.source_position()==p.next_source &&
         ticket.source_position()+1U==ticket.committed_session().next_position &&
         token==ticket.predicted_token(),"MTP cycle requires the actual pending target selection/frontier");
@@ -853,6 +930,7 @@ void HipMtpRuntime::begin_cycle(std::uint32_t token,const HipMtpTargetHiddenTick
     // bounded by its current source position after that row was overwritten.
     // The first proposal input always copies the authoritative cycle ticket.
     p.checkpoint.begin(ticket, p.next_source, token, p.last_target, p.last_teacher_next_input);
+    p.device_seed=std::move(device_seed);
     p.candidates.clear();p.probabilities.clear();p.runner_ups.clear();
 }
 void HipMtpRuntime::enable_draft_chain(HipMtpDraftHeadConfig config,bool exact) {
@@ -1307,8 +1385,11 @@ void HipMtpRuntime::draft_batch_launch(std::span<HipMtpRuntime* const> rows,void
             require(p.active && p.batch_stream==static_cast<hipStream_t>(stream) && p.draft && p.forms.all() && !p.sampler &&
                 !p.cs.device_draft && !p.cs.stop && p.cs.k<p.cs.requested && p.cs.k==k,"MTP draft batch row is not an entered open chain at this step");
             contexts.push_back(p.context(p.next_source+k));
+            if(!k) contexts.back().continuation=p.device_seed.continuation();
             fusion.push_back(p.fusion());moe.push_back(p.fast_moe());
-            if(k) tokens[r]=p.draft->device_token(k-1U); else values[r]=p.checkpoint.pending;
+            if(k) tokens[r]=p.draft->device_token(k-1U);
+            else if(p.device_seed.input) tokens[r]=p.device_seed.input.get();
+            else values[r]=p.checkpoint.pending;
             heads[r]=p.draft.get();hidden[r]=p.cs.hidden;
         }
         const auto& lead=*rows.front()->impl_;
@@ -1340,6 +1421,9 @@ void HipMtpRuntime::draft_batch_launch(std::span<HipMtpRuntime* const> rows,void
 bool HipMtpRuntime::propose_chain_launch_step() {return impl_->chain_launch_step();}
 bool HipMtpRuntime::propose_chain_after_step() {return impl_->chain_after_step();}
 std::vector<std::uint32_t> HipMtpRuntime::propose_chain_finish() {return impl_->chain_finish();}
+void HipMtpRuntime::enqueue_resident_fixed_chain() {impl_->enqueue_resident_fixed_chain();}
+HipMtpResidentDraft HipMtpRuntime::propose_chain_resident() {return impl_->chain_resident();}
+std::vector<std::uint32_t> HipMtpRuntime::propose_chain_finish_joined() {return impl_->chain_finish(true);}
 std::span<const float> HipMtpRuntime::draft_probabilities() const noexcept {return impl_->probabilities;}
 void HipMtpRuntime::set_draft_sampler(std::shared_ptr<TokenSampler> sampler) {
     auto& p=*impl_;require(p.draft && sampler && !p.sampler && !p.checkpoint.live() && !p.active && !p.broken,

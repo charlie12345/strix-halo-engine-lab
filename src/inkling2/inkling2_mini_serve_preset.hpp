@@ -70,11 +70,13 @@ inline constexpr std::array<sp::Member, 23> kTurboWideMembers{{
     // "1" (window) on purpose, not the lever's one-row "row" mode: verify windows are multi-row by construction.
     {"decode-wmma-window", "STRIX_HIP_DECODE_WMMA", "1"},
     {"moe-fp16", "STRIX_HIP_MOE_FP16", "1"},
-    // Router: K-split (one CTA per expert, K split over its waves; TURBO, bit-changing). The C1 rounds that went to
-    // plain with it bound (m18 C1: 399 of 438 passes) were priced from a stalled startup verify curve kept in the
-    // cost-table cache, not by the router: the startup calibration now remeasures a contradicting verify curve and
-    // never stores one. Explicit =0 still turns it off.
-    {"route-ksplit", "STRIX_HIP_MOE_ROUTE_KSPLIT", "1"},
+    // Router: K-split stays off (explicit =1 still selects it). It is live only on visits of <= 8 rows (the fused
+    // router), where it has no measured cost effect (gfx1151 C1, 8-row rounds: 48.41 / 48.58 / 54.00 ms with it vs
+    // 48.01 / 48.33 / 54.18 without; 64-row C8 rounds do not run it). It changes the router weight bits of most
+    // rows with the same expert picks (host count: 83 % of rows, no pick changed), so the token stream of a long
+    // request leaves the unsplit one: the C1 and C8 deltas seen with it bound were round counts of those other
+    // streams (C1 122 vs 108 rounds on one prompt, C8 9 rounds fewer in the two-lane tail), not router time.
+    {"route-ksplit", "STRIX_HIP_MOE_ROUTE_KSPLIT", "0"},
     // Prefill: TURBO attention.
     {"prefill-attn", "STRIX_HIP_TURBO_PREFILL_ATTN", "1"},
     // Top-k fused selector of the drafter (HIP default; stated so the receipt names it).

@@ -466,6 +466,7 @@ void CohortBackend::verify_with_prompts(std::span<const CohortPrompt> prompts, s
 void CohortBackend::run_phase_programs(std::span<const CohortPrompt> prompts, std::span<const CohortGroup> groups,
                                        std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top) {
     phase_replies_.clear();
+    if (!prompts.empty()) forward_prompt_rows().validate_combined_rows(prompts, tokens.size());
     const bool emits_first = prefill_emits_first();
     for (const auto& m : prompts) {
         prefill_request(m.lane, m.tokens, m.first,
@@ -2780,8 +2781,14 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         const decltype(close_run)& close;
         ~RunCloser() { close(); }
     } const run_closer{close_run};
-    const auto stamp = [timed = receipt_on || spec_receipt_on || config_.trace_steps || startup_trial != nullptr] {
-        return timed ? Clock::now() : Clock::time_point{};
+    const auto clock_stamp = [&] {
+        if (fake_clock_ms_ > 0.0)
+            return Clock::time_point(std::chrono::duration_cast<Clock::duration>(
+                std::chrono::duration<double, std::milli>(fake_now_)));
+        return Clock::now();
+    };
+    const auto stamp = [&, timed = receipt_on || spec_receipt_on || config_.trace_steps || startup_trial != nullptr] {
+        return timed ? clock_stamp() : Clock::time_point{};
     };
     const auto millis = [](auto duration) { return std::chrono::duration<double, std::milli>(duration).count(); };
     const auto admission_begin = stamp();
@@ -5324,8 +5331,9 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         for (auto& [l, error] : done) finish(*l, std::move(error));
         done.clear();
     };
-    const auto verify_begin = stamp();
-    const double measured_verify_begin = time_model_round ? now_ms() : 0.0;
+    const auto verify_stamp = [&] { return time_model_round ? clock_stamp() : stamp(); };
+    const auto verify_begin = verify_stamp();
+    Clock::duration publish_time{};
     if (timing) {
         timing->verify_start = CohortHostStep::now();
         timing->rows = tokens.size();
@@ -5499,17 +5507,20 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                                 (round.greedy_keep[k] == 0U || round.greedy_keep[k] > round.resident_usable[k]));
                     })) throw std::logic_error("cohort backend: invalid resident proposal prefix");
                 device_prefixes = !resident_sampled;
-            } else if (riders.empty() || phase_programs) {
+            } else if (riders.empty() || (phase_programs && !backend_.admits_staged_programs(riders, groups, tokens.size()))) {
                 // Phase programs run the prompt pieces and the decode rows as two programs in this order (the
                 // prompt program never reads a decode lane). The finished prompts' first ids are published between
                 // them, so the decode program is not on their first-token path; the device work and its order are
                 // those of verify_with_prompts, so every row keeps its bits. A retried forward does not run the
                 // published pieces again.
                 if (!riders.empty() && !riders_published) {
+                    fwd.validate_combined_rows(riders, tokens.size());
                     backend_.verify_with_prompts(riders, {}, {}, {});
                     rider_work = backend_.verify_work();
                     riders_published = true;
+                    const auto publish_begin = verify_stamp();
                     advance_riders(t0, config_.timeline ? timeline_now_ms() - t0 : 0.0);
+                    publish_time = verify_stamp() - publish_begin;
                 }
                 if (config_.device_greedy_prefix && n > 1U && tokens.size() > n && wnd.grants.empty() &&
                     std::ranges::none_of(run, [](const Lane* lane) { return lane->sampler || lane->request.selection; })) {
@@ -5548,7 +5559,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             ++window_retried_;
             forward();
         }
-        receipt.verify_ms = time_model_round ? now_ms() - measured_verify_begin : millis(stamp() - verify_begin);
+        receipt.verify_ms = millis(verify_stamp() - verify_begin - publish_time);
         if (riders.empty() || co_forward) work = backend_.verify_work();
         if (riders_published) {  // the prompt program's passes belong to this step's work
             work.physical_rows += rider_work.physical_rows;

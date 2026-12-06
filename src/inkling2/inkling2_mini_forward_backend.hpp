@@ -678,6 +678,14 @@ public:
         select_route(rows, kind, decode_cohort_width, live_rows);
     }
 
+#if defined(__HIPCC__)
+    void bind_stage_program_flags(std::span<unsigned> flags) noexcept { stage_program_flags_ = flags; }
+    [[nodiscard]] std::size_t stage_program_flag_capacity() { return flags_.span().size(); }
+    void bind_stage_program_arithmetic(core::LowBitArithmetic arithmetic) noexcept { lowbit_arithmetic_ = arithmetic; }
+    [[nodiscard]] bool stage_programs_supported() const noexcept { return host_taps_off() && stable_weights(); }
+    [[nodiscard]] bool stage_program_rows_supported(unsigned rows) const noexcept { return rows != 1U || !bank_batch_; }
+#endif
+
     // Bind resident expert images and resize the shared CSR arena at startup.
     // kv_reserve_bytes: what the KV/slot plan still needs after the pretile image (serve binding).
     void set_wide_grouped_decode(lowprec::GroupedDecodeCapability caps,
@@ -1854,7 +1862,8 @@ private:
     }
 
     void clear_flags() {
-        mini_gpu::clear(flags_.data(), active_flags().size_bytes(), stream_);
+        const auto flags = active_flags();
+        mini_gpu::clear(flags.data(), flags.size_bytes(), stream_);
 #if !defined(__HIPCC__)
         if (prompt_fp8_chunk())
             mini_gpu::clear(prompt_fp8_->activation.sticky_failure, sizeof(unsigned), stream_);
@@ -1862,7 +1871,11 @@ private:
     }
 
     [[nodiscard]] std::span<unsigned> active_flags() {
-        return flags_.span().first((1U + route_flag_rows_) * kLogicalVisits);
+        auto flags = flags_.span();
+#if defined(__HIPCC__)
+        if (!stage_program_flags_.empty()) flags = stage_program_flags_;
+#endif
+        return flags.first((1U + route_flag_rows_) * kLogicalVisits);
     }
 
 #if defined(__HIPCC__)
@@ -2109,6 +2122,9 @@ private:
     std::optional<mini_gpu::Buffer<unsigned>> moe_nan_seen_;  // only while the down-image lever is active
 #endif
     mini_gpu::Buffer<unsigned> flags_;
+#if defined(__HIPCC__)
+    std::span<unsigned> stage_program_flags_;
+#endif
     mini_gpu::Buffer<std::uint16_t> zero_padding_;
 #if !defined(__HIPCC__)
     std::optional<device::Profile> rows_profile_;

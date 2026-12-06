@@ -44,6 +44,13 @@ A lane the batch cannot run (sampled drafts, another kernel branch) drafts alone
 shared-execution witness records why (`draft_declines`). Use `STRIX_COHORT_DRAFT_BATCH=0` to
 restore per-lane chains. `STRIX_MTP_DRAFT_BATCH=0|1` still decides every route.
 
+`STRIX_MTP_CONTINUATION=1` opts in to two alternating acceptance slots per session in
+greedy known-prefix windows, including served cohorts. The next draft reads the
+device packet after its producer event and after predictor reconciliation. The host
+collects the earlier packet during the next cycle's commit. The cohort scheduler's
+keep still controls which rows can commit and whether a packet can seed a later draft.
+Qualify device identity and overlap before changing the default.
+
 The lane selector handles bindings whose speculative windows run one lane per forward.
 On bindings that expose the cap, set `STRIX_SERVE_LANE_SPEC_MAX_LIVE` at server start. Above the cap it runs a cohort
 round. With `CohortConfig::LaneSpeculation::select_by_live`, it measures

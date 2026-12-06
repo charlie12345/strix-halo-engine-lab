@@ -301,6 +301,20 @@ __global__ void mtp_embedding_rows_kernel(const void* weights, std::uint32_t row
     const auto id = rows.token[r] ? (*rows.token[r] < vocabulary_size ? *rows.token[r] : 0U) : rows.value[r];
     mtp_embedding_row_body<Output,Kind>(weights,row_width,id,rows.output[r]);
 }
+struct MtpEmbeddingContinuationRows {
+    MtpEmbeddingRows base;
+    spec::MtpContinuationRead continuation[8];
+    std::uint64_t position[8];
+};
+template <EmbeddingWeightKind Kind>
+__global__ void mtp_embedding_continuation_rows_kernel(const void* weights, std::uint32_t row_width,
+    std::uint32_t vocabulary_size, MtpEmbeddingContinuationRows rows) {
+    const auto r = blockIdx.y;
+    const auto next = rows.continuation[r];
+    const auto id = spec::mtp_continuation_matches(next,rows.position[r]) ? next.packet->plan.next_input :
+        rows.base.token[r] ? (*rows.base.token[r] < vocabulary_size ? *rows.base.token[r] : 0U) : rows.base.value[r];
+    mtp_embedding_row_body<std::uint16_t,Kind>(weights,row_width,id,rows.base.output[r]);
+}
 template <EmbeddingWeightKind Kind>
 __global__ void mtp_embedding_prime_rows_kernel(const void* weights,std::uint32_t row_width,std::uint32_t,
     HipMtpEmbeddingPrimeRows rows) {
@@ -671,6 +685,17 @@ void launch_embedding(
         return;
     }
 
+    if (const auto* scope = current_hip_launch_context(); scope && scope->mtp_device_drafts &&
+        context.position > scope->mtp_window_begin) {
+        const auto row = context.position - scope->mtp_window_begin;
+        if (row >= scope->mtp_window_rows)
+            throw std::invalid_argument("resident MTP embedding row is outside the window");
+        const HipEmbeddingTable table{reinterpret_cast<const void*>(runtime_tensor.address),
+            manifest_tensor.ggml_type, config.hidden_size, static_cast<std::uint32_t>(manifest_tensor.dimensions[1])};
+        launch_hip_embedding_device_row(table, config.output, scope->mtp_device_drafts + row - 1U,
+            reinterpret_cast<void*>(output.address), scope->stream);
+        return;
+    }
     switch (config.output) {
     case HipActivationStorage::bf16:
         launch_by_weight<
@@ -727,7 +752,7 @@ void launch_rows_by_weight(EmbeddingWeightKind kind, const RuntimeTensorBinding&
 // and their outputs sit at one pitch.
 bool launch_embedding_rows(std::span<const ExecutionDispatchContext> rows, void* user_data) {
     if (rows.size() < 2U) return false;
-    if (const auto* scope = current_hip_launch_context(); scope && scope->graph_capture) return false;
+    if (const auto* scope = current_hip_launch_context(); scope && (scope->graph_capture || scope->mtp_device_drafts)) return false;
     const auto first = prepare_embedding(rows[0], user_data);
     const auto element = static_cast<std::uint64_t>(static_cast<std::uint32_t>(first.config.output));
     const auto second = prepare_embedding(rows[1], user_data);
@@ -984,6 +1009,8 @@ void launch_hip_mtp_embedding_rows(std::span<const MtpNativeContext> contexts,st
         throw std::invalid_argument("MTP embedding batch is invalid");
     const auto& c0=contexts.front();
     MtpEmbeddingRows rows{};
+    MtpEmbeddingContinuationRows continuation{};
+    bool packet=false;
     for(std::size_t t=0;t<contexts.size();++t) {
         const auto& c=contexts[t];
         preflight_hip_mtp_embedding(c,tokens[t]?0U:values[t]);
@@ -991,10 +1018,21 @@ void launch_hip_mtp_embedding_rows(std::span<const MtpNativeContext> contexts,st
            c.model->vocab_size!=c0.model->vocab_size)
             throw std::invalid_argument("MTP embedding batch members do not share one embedding table");
         rows.token[t]=tokens[t];rows.value[t]=values[t];
+        continuation.continuation[t]=c.continuation;
+        continuation.position[t]=c.position;
+        packet=packet || c.continuation.packet;
         rows.output[t]=reinterpret_cast<std::uint16_t*>(c.resources->view(HipMtpBuffer::embedding).address);
     }
     check_hip(hipGetLastError(),"MTP embedding batch pending HIP error");
+    continuation.base=rows;
     auto launch=[&]<EmbeddingWeightKind Kind>() {
+        if(packet) {
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(mtp_embedding_continuation_rows_kernel<Kind>),
+                dim3((static_cast<std::uint32_t>(c0.model->hidden_size)+kThreads-1)/kThreads,static_cast<unsigned>(contexts.size())),
+                dim3(kThreads),0,reinterpret_cast<hipStream_t>(stream),reinterpret_cast<const void*>(c0.tensors->embedding.runtime->address),
+                static_cast<std::uint32_t>(c0.model->hidden_size),static_cast<std::uint32_t>(c0.model->vocab_size),continuation);
+            return;
+        }
         hipLaunchKernelGGL(HIP_KERNEL_NAME(mtp_embedding_rows_kernel<std::uint16_t,Kind>),
             dim3((static_cast<std::uint32_t>(c0.model->hidden_size)+kThreads-1)/kThreads,static_cast<unsigned>(contexts.size())),
             dim3(kThreads),0,reinterpret_cast<hipStream_t>(stream),reinterpret_cast<const void*>(c0.tensors->embedding.runtime->address),

@@ -19,6 +19,8 @@ struct FixtureBackend {
     unsigned fail_visit = kLogicalVisits;
     unsigned finish_calls = 0;
     bool fail_finish = false;
+    float expert_image = 1.0F;
+    bool repeated_visits = false;
     std::vector<std::pair<unsigned, float>> tap_inputs;
 
     template <class T>
@@ -54,7 +56,8 @@ struct FixtureBackend {
 
     void attention(LayerVisit visit, MiniResidentChunk chunk, MiniConstRows q, MiniConstRows k, MiniConstRows v,
                    MiniResidentVisitState state, MiniMutableRows output) {
-        if (q.size() != std::size_t{chunk.rows} * kHiddenWidth || ++attention_visits[visit.logical_layer] != 1U) {
+        if (q.size() != std::size_t{chunk.rows} * kHiddenWidth ||
+            (++attention_visits[visit.logical_layer] != 1U && !repeated_visits)) {
             throw std::logic_error("unexpected attention visit");
         }
         if (is_full_attention(visit.physical_layer)) {
@@ -103,9 +106,9 @@ struct FixtureBackend {
     }
 
     void moe(LayerVisit visit, MiniConstRows, MiniMutableRows output) {
-        if (++moe_visits[visit.logical_layer] != 1U) throw std::logic_error("unexpected expert visit");
+        if (++moe_visits[visit.logical_layer] != 1U && !repeated_visits) throw std::logic_error("unexpected expert visit");
         if (visit.logical_layer == fail_visit) throw std::runtime_error("fixture launch failure");
-        std::ranges::fill(output, 1.0F);
+        std::ranges::fill(output, expert_image);
     }
 
     void norm(MiniConstRows input, std::string_view name, MiniMutableRows output) {
@@ -805,6 +808,77 @@ bool check_copy_fold_bitwise() {
            incumbent.backend.copies == folded.backend.copies + kAppends * kFolded;
 }
 
+bool check_staged_programs() {
+    using namespace strix::serve;
+    using Forward = MiniResidentForward<FixtureBackend>;
+    constexpr MiniSessionStatePlan plan(4, 2);
+    struct Lane {
+        std::vector<std::uint16_t> keys, values;
+        std::vector<float> history, checkpoint;
+        MiniResidentSessionState state;
+        Lane(const MiniSessionStatePlan& layout)
+            : keys(layout.kv_elements_per_plane()), values(keys.size()), history(layout.convolution_elements()),
+              checkpoint(history.size()), state(layout, {keys, values}, history) {}
+    };
+    Lane decode(plan), prompt(plan), solo_decode(plan), solo_prompt(plan);
+    const std::array decode_tokens{11U};
+    const std::array prompt_tokens{21U, 22U};
+    const std::array members{
+        CohortForwardMember{1U, decode_tokens, 1U, false, ForwardRowRole::decode},
+        CohortForwardMember{0U, prompt_tokens, 1U, true, ForwardRowRole::prompt}};
+    const MixedForwardBatch batch(members, 3U, 2U, 1U);
+    const std::array groups{MiniResidentAppendGroup{&decode.state, {0U, 1U}},
+                            MiniResidentAppendGroup{&prompt.state, {0U, 2U}}};
+    const std::array transaction{MiniResidentSessionState::StagedGroup{&decode.state, {0U, 1U}, decode.checkpoint, {}},
+                                 MiniResidentSessionState::StagedGroup{&prompt.state, {0U, 2U}, prompt.checkpoint, {}, false, true}};
+    const auto decode_scratch = mini_resident_activation_elements(1U);
+    std::vector<float> scratch(mini_resident_activation_elements(3U));
+    std::vector<float> input(3U * kHiddenWidth), output(input.size()), solo(input.size());
+    std::ranges::fill(std::span(input).subspan(kHiddenWidth), 2.0F);
+    const std::array stages{
+        Forward::StageProgram{0U, 1U, std::span(groups).first(1U), {std::span(scratch).first(decode_scratch), {}, {}}, false},
+        Forward::StageProgram{1U, 2U, std::span(groups).last(1U), {std::span(scratch).subspan(decode_scratch), {}, {}}, false}};
+    FixtureBackend backend;
+    backend.repeated_visits = true;
+    Forward forward(backend, {scratch, {}, {}});
+    const auto run = [&] {
+        forward.run_stage_programs(batch, stages, input, output, [&](unsigned program) {
+            backend.expert_image = program == 0U ? 1.0F : 2.0F;
+        }, [](unsigned program, std::span<const unsigned> rows) {
+            if (rows.size() != 1U || rows.front() != (program == 0U ? 0U : 2U))
+                throw std::logic_error("stage program selected the wrong physical score row");
+        });
+    };
+    const auto fence = [&] { backend.finish(); };
+    backend.fail_visit = 18U;
+    try {
+        MiniResidentSessionState::stage_batch(backend, transaction, run, [] {}, {}, fence, fence);
+        return false;
+    } catch (const std::runtime_error&) {
+        if (decode.state.committed() != 0U || prompt.state.committed() != 0U ||
+            decode.state.poisoned() || prompt.state.poisoned() ||
+            decode.history != solo_decode.history || prompt.history != solo_prompt.history) return false;
+    }
+    backend.fail_visit = kLogicalVisits;
+    backend.reset_trace();
+    MiniResidentSessionState::stage_batch(backend, transaction, run, [&] {
+        if (decode.state.committed() != 0U || prompt.state.committed() != 0U)
+            throw std::logic_error("stage programs published before validation");
+    }, {}, fence, fence);
+    if (!decode.state.staged() || decode.state.committed() != 0U || prompt.state.committed() != 2U) return false;
+    decode.state.commit_staged(backend, 1U, [](unsigned) { throw std::logic_error("unexpected full-prefix replay"); });
+    FixtureBackend serial;
+    Forward decode_forward(serial, solo_decode.state, {scratch, solo_decode.checkpoint, {}});
+    decode_forward.append({0U, 1U}, std::span(input).first(kHiddenWidth), std::span(solo).first(kHiddenWidth));
+    serial.reset_trace();
+    serial.expert_image = 2.0F;
+    Forward prompt_forward(serial, solo_prompt.state, {scratch, solo_prompt.checkpoint, {}});
+    prompt_forward.append({0U, 2U}, std::span(input).subspan(kHiddenWidth), std::span(solo).subspan(kHiddenWidth));
+    return output == solo && decode.keys == solo_decode.keys && decode.values == solo_decode.values &&
+        prompt.keys == solo_prompt.keys && prompt.values == solo_prompt.values &&
+        decode.history == solo_decode.history && prompt.history == solo_prompt.history;
+}
+
 int main() {
     constexpr auto schedule = mini_schedule();
     static_assert(MiniDSparkTapPlan::index(5) == 0U && schedule[5].physical_layer == 5U);
@@ -915,6 +989,7 @@ int main() {
     }
     if (!check_ring_append()) return 16;
     if (!check_copy_fold_bitwise()) return 30;
+    if (!check_staged_programs()) return 31;
     if (!check_discarded_capture()) return 19;
     if (!check_draft_tap_frontier()) return 20;
     if (!check_single_row_window_without_tape()) return 29;

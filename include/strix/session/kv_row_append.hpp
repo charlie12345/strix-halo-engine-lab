@@ -484,6 +484,7 @@ public:
         std::span<float> history_checkpoint;
         std::span<std::uint16_t> kv_checkpoint;
         bool lag = false;  // stage on the lane's lag slot over its staged head (append(..., lag = true))
+        bool publish = false;  // checkpoint for rollback, then commit the whole chunk once validated
     };
 
     // Staged batch (the mixed verify pass of a cohort): ONE work over several lanes' windows, each lane left staged
@@ -496,10 +497,18 @@ public:
     // and publish their complete chunks while the verify lanes stay staged.
     // A caller can supply the successful completion boundary when independent
     // epilogue work can overlap readback. Failed work still drains the backend.
-    template <class Backend, class Work, class Validate, class Complete = std::nullptr_t>
+    // A restore fence permits retry after a rejected mixed submission. All its
+    // lanes must have checkpoints, and the fence must only check stream health.
+    template <class Backend, class Work, class Validate, class Complete = std::nullptr_t,
+              class RestoreFence = std::nullptr_t>
     static void stage_batch(Backend& backend, std::span<const StagedGroup> groups, Work work, Validate validate,
-                            std::span<const AppendGroup> certain = {}, Complete complete = nullptr) {
+                            std::span<const AppendGroup> certain = {}, Complete complete = nullptr,
+                            RestoreFence restore_fence = nullptr) {
         if (groups.empty()) throw std::invalid_argument("empty resident staged batch");
+        if constexpr (!std::is_same_v<RestoreFence, std::nullptr_t>) {
+            if (!certain.empty() || std::ranges::any_of(groups, &StagedGroup::lag))
+                throw std::invalid_argument("resident rollback requires checkpointed, unlagged lanes");
+        }
         if (!certain.empty()) require_batch(certain);
         for (std::size_t i = 0; i < groups.size(); ++i) {
             const auto& group = groups[i];
@@ -507,6 +516,7 @@ public:
                     return prior.state == group.state;
                 }))
                 throw std::invalid_argument("invalid or duplicate resident staged lane");
+            if (group.lag && group.publish) throw std::invalid_argument("lagged resident lane cannot publish directly");
             if (group.lag) group.state->require_lagged_append(group.chunk, group.history_checkpoint, group.kv_checkpoint);
             else group.state->require_append(group.chunk);
             if (group.history_checkpoint.size() < group.state->history_.size())
@@ -557,7 +567,7 @@ public:
                     backend.copy(std::span<const std::uint16_t>(backup.target), backup.saved);
                 }
                 // A lagged window never overwrites the tape of a taped head window.
-                taken.push_back({histories, backups, group.chunk.rows <= s.tape_rows_ && backups.front().saved.empty() &&
+                taken.push_back({histories, backups, !group.publish && group.chunk.rows <= s.tape_rows_ && backups.front().saved.empty() &&
                                                          !(group.lag && s.pending_->taped)});
             }
         } catch (...) {
@@ -576,19 +586,37 @@ public:
             completed = true;
             validate();
         } catch (...) {
-            for (const auto& group : groups) {
-                group.state->taping_ = 0U;
-                group.state->poison();
-            }
-            for (const auto& item : certain) item.state->poison();
-            if (!completed) {
-                try { backend.finish(); } catch (...) {}
+            for (const auto& group : groups) group.state->taping_ = 0U;
+            if constexpr (!std::is_same_v<RestoreFence, std::nullptr_t>) {
+                try {
+                    if (!completed) restore_fence();
+                    for (std::size_t i = 0; i < groups.size(); ++i) {
+                        backend.copy(taken[i].history, groups[i].state->history_);
+                        for (const auto& backup : taken[i].kv) {
+                            if (backup.saved.empty()) break;
+                            backend.copy(std::span<const std::uint16_t>(backup.saved), backup.target);
+                        }
+                    }
+                    restore_fence();
+                } catch (...) {
+                    for (const auto& group : groups) group.state->poison();
+                    try { restore_fence(); } catch (...) {}
+                }
+            } else {
+                for (const auto& group : groups) group.state->poison();
+                for (const auto& item : certain) item.state->poison();
+                if (!completed) {
+                    try { backend.finish(); } catch (...) {}
+                }
             }
             throw;
         }
-        for (std::size_t i = 0; i < groups.size(); ++i)
-            (groups[i].lag ? groups[i].state->lagged_ : groups[i].state->pending_).emplace(
-                Pending{groups[i].chunk.rows, taken[i].history, taken[i].kv, false, taken[i].tape});
+        for (std::size_t i = 0; i < groups.size(); ++i) {
+            const auto& group = groups[i];
+            if (group.publish) group.state->committed_ += group.chunk.rows;
+            else (group.lag ? group.state->lagged_ : group.state->pending_).emplace(
+                Pending{group.chunk.rows, taken[i].history, taken[i].kv, false, taken[i].tape});
+        }
         for (const auto& item : certain) item.state->committed_ += item.chunk.rows;
     }
 

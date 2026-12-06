@@ -4,6 +4,7 @@
 #include <utility>
 #include <optional>
 #include "strix/spec/mtp/hip_mtp_draft_head.hpp"
+#include "strix/spec/mtp/hip_mtp_device_accept.hpp"
 #include "strix/spec/mtp/hip_mtp_resources.hpp"
 #include "strix/spec/mtp/hip_mtp_target_hidden.hpp"
 #include "strix/mtp_shared_execution_witness.hpp"
@@ -15,6 +16,7 @@
 #include <vector>
 
 namespace strix {
+struct HipMtpResidentDraft;
 struct HipMtpReplayRow {
     HipMtpTargetHiddenTicket hidden;
     std::uint32_t next_input_token=0;
@@ -135,6 +137,11 @@ public:
     [[nodiscard]] bool propose_chain_launch_step();
     [[nodiscard]] bool propose_chain_after_step();
     [[nodiscard]] std::vector<std::uint32_t> propose_chain_finish();
+    // C1 fixed-chain handoff. The target must wait on ready before reading the
+    // draft words and fence its stream before propose_chain_finish_joined().
+    void enqueue_resident_fixed_chain();
+    [[nodiscard]] HipMtpResidentDraft propose_chain_resident();
+    [[nodiscard]] std::vector<std::uint32_t> propose_chain_finish_joined();
     // Multi-session draft batch (STRIX_MTP_DRAFT_BATCH=1, apps cohort/joint cycles): open chains of several
     // sessions run step k as ONE multi-token forward on a batch stream, each row with its own position, caches,
     // wide state, workspaces, status words and draft head reply; every row's results equal its own
@@ -187,6 +194,9 @@ public:
     [[nodiscard]] std::uint32_t read_greedy_token(const QualifiedMtpDraftPlan&,const MtpDraftCycleInput&,
         const MtpForwardExecutionResult&,std::uint32_t candidate_index) override;
 private:
+    friend class HipMtpGreedyRuntime;
+    void begin_cycle(std::uint32_t actual_pending_token,const HipMtpTargetHiddenTicket&,
+        HipMtpDeviceSeed device_seed);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

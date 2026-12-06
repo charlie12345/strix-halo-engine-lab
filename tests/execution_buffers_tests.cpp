@@ -135,6 +135,22 @@ int main() {
     }
 
     strix::ExecutionBufferRequest router_request;
+    router_request.moe_route_validation = true;
+    expect(strix::build_serial_execution_buffer_plan(model, router_request).route_index_bytes == 40U,
+        "fused validation requires parallel router topology");
+    router_request.parallel_moe_router = true;
+    const auto validated = strix::build_serial_execution_buffer_plan(model, router_request);
+    expect(validated.route_index_bytes == 52U && validated.route_weight_bytes == 40U,
+        "C1 top-10 reserves one aligned validation word without changing weights");
+    router_request.shared_router_gate = true;
+    const auto combined = strix::build_serial_execution_buffer_plan(model, router_request);
+    expect(combined.route_index_bytes == 52U && combined.route_weight_bytes == 44U,
+        "shared gate and route validation own separate tails");
+    router_request.logical_rows = 8U;
+    const auto wide = strix::build_serial_execution_buffer_plan(model, router_request);
+    expect(wide.route_index_bytes == 320U && wide.route_weight_bytes == 320U,
+        "wide routes keep the incumbent layout");
+    router_request = {};
     expect(strix::build_serial_execution_buffer_plan(model, router_request).router_workspace_bytes == 0,
            "default request admits no router workspace");
     router_request.parallel_moe_router = true;

@@ -10,8 +10,10 @@
 #include "strix/spec/mtp/hip_mtp_greedy_runtime.hpp"
 #include "strix/spec/mtp/mtp_sidecar_binding.hpp"
 #include "strix/spec/mtp/hip_mtp_window_verifier.hpp"
+#include "strix/spec/mtp/mtp_window_schedule.hpp"
 #include "strix/mtp_batch_window_controller.hpp"
 #include "strix/spec/mtp/hip_mtp_fast_draft.hpp"
+#include "strix/spec/mtp/hip_mtp_history_copy.hpp"
 #include "strix/serve/cycle_receipt.hpp"
 #include "strix/session/cycle_pack.hpp"
 #include <hip/hip_runtime.h>
@@ -23,6 +25,7 @@
 #include <functional>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 namespace strix {
 namespace {
 void require(bool ok,const char* msg){if(!ok)throw std::invalid_argument(msg);}
@@ -89,10 +92,12 @@ struct HipMtpGreedyRuntime::Impl {
     bool group_by_depth=false;
     // The drafts of the cycle in progress (between begin_cycle_draft and finish_cycle).
     std::vector<std::uint32_t> candidates;
+    HipMtpDeviceSeed next_device_seed, previous_feedback;
     std::vector<float> probabilities,runner_ups;
     // A draft chain between draft_begin and draft_end (begin_cycle_draft runs all phases in order).
     struct DraftState {
         std::uint32_t depth=0,pending=0;bool cost_model=false,survival=false,full_chain=false,open=false,copy_first=false;
+        bool history_first=false;
         // Candidate rows this cycle could hold whatever the drafted depth (window, budget, context and retained
         // rows): the room of a cohort cycle's context extension (extend_cohort_drafts).
         std::uint32_t room=0;
@@ -101,6 +106,7 @@ struct HipMtpGreedyRuntime::Impl {
     std::unique_ptr<MtpNgramDraft> ngram;
     std::unique_ptr<MtpFrameDraft> frame; // strict tool-call frames (batch runner default on; before the n-gram extension)
     std::unique_ptr<MtpContextDraft> context; // opt-in replacement of `ngram`, or beside it when context_observe
+    std::unique_ptr<HipMtpHistoryCopy> history_copy;
     bool context_observe=false; // the context drafter only learns and proposes wide cycles
     double mtp_accepted_ema=-1.0; // accepted candidates per drafted (not copy-first) cycle, for copy-first
     // Wide copy verify: the open proposal's frontier and pre-proposal state (abandon_wide_cycle restores it), and
@@ -190,6 +196,17 @@ void HipMtpGreedyRuntime::enable_frame_draft(std::span<const std::uint32_t> prom
 const MtpFrameDraftStats* HipMtpGreedyRuntime::frame_stats() const noexcept {
     return impl_->frame?&impl_->frame->stats():nullptr;
 }
+bool HipMtpGreedyRuntime::enable_history_copy(std::span<const std::uint32_t> prompt) {
+    auto& i=*impl_;
+    require(!i.busy && !i.cycled && !i.history_copy,"MTP history copy must bind before the first cycle");
+    if (!i.window || i.window->survival_controller() || hip_mtp_full_chain_diagnostic() ||
+        i.target->token_sampler() || !i.mtp->draft_head()) return false;
+    i.history_copy=std::make_unique<HipMtpHistoryCopy>(prompt);
+    return true;
+}
+const lookup::HistoryCopyStats* HipMtpGreedyRuntime::history_copy_stats() const noexcept {
+    return impl_->history_copy?&impl_->history_copy->stats():nullptr;
+}
 const MtpContextDraftStats* HipMtpGreedyRuntime::context_stats() const noexcept {
     return impl_->context?&impl_->context->stats():nullptr;
 }
@@ -246,14 +263,14 @@ HipMtpTargetHiddenTicket HipMtpGreedyRuntime::prefill_prompt(std::span<const std
     } catch(...) {i.mtp->cancel();i.failed=true;i.busy=false;poison_draft_proposal_state(i.draft);throw;}
 }
 std::uint32_t HipMtpGreedyRuntime::begin_cycle_draft(const HipMtpTargetHiddenTicket& initial,
-    std::uint32_t max_candidates,std::uint32_t budget,std::span<const std::uint32_t> eos,bool cost_model) {
+    std::uint32_t max_candidates,std::uint32_t budget,std::span<const std::uint32_t> eos,bool cost_model,bool allow_history_copy) {
     ServeDraftScope serve_draft;
-    const auto depth=draft_begin(initial,max_candidates,budget,eos,cost_model);
+    const auto depth=draft_begin(initial,max_candidates,budget,eos,cost_model,allow_history_copy);
     spec::run_resident_draft_chain(*this);
     return depth;
 }
 std::uint32_t HipMtpGreedyRuntime::draft_begin(const HipMtpTargetHiddenTicket& initial,
-    std::uint32_t max_candidates,std::uint32_t budget,std::span<const std::uint32_t> eos,bool cost_model) {
+    std::uint32_t max_candidates,std::uint32_t budget,std::span<const std::uint32_t> eos,bool cost_model,bool allow_history_copy) {
     auto& i=*impl_;require(!i.busy && !failed() && budget,"MTP greedy cycle requires idle healthy owner and nonzero budget");
     require(initial.valid() && session_matches(initial.committed_session(),*i.session),
         "MTP greedy cycle requires exact current committed target ticket");
@@ -283,7 +300,13 @@ std::uint32_t HipMtpGreedyRuntime::draft_begin(const HipMtpTargetHiddenTicket& i
         std::min(limit,budget-1),std::min<std::uint64_t>(remaining-1,i.target->retained_rows()-3)));
     i.candidates.clear();i.probabilities.clear();i.external_first=SIZE_MAX;
     const auto pending=initial.predicted_token();
-    if(std::find(eos.begin(),eos.end(),pending)!=eos.end()) {i.mtp->settle_deferred();return depth;}
+    if(std::find(eos.begin(),eos.end(),pending)!=eos.end()) {
+        try {
+            i.mtp->settle_deferred();
+            std::exchange(i.next_device_seed,{}).collect_feedback();
+            return depth;
+        } catch(...) {fail_cycle();throw;}
+    }
     i.busy=true;
     try {
         require(!depth_policy.fixed() || !draft_batch_verify(),
@@ -291,7 +314,10 @@ std::uint32_t HipMtpGreedyRuntime::draft_begin(const HipMtpTargetHiddenTicket& i
         host_phase_mark("0 cycle start",true);
         validate_draft_proposal_state(i.draft,*i.session);
         i.cycled=true;
-        i.mtp->begin_cycle(pending,initial);
+        auto seed=std::exchange(i.next_device_seed,{});
+        if(seed.feedback) i.previous_feedback=seed;
+        if(seed.position!=i.session->next_position || seed.token!=pending) seed={};
+        i.mtp->begin_cycle(pending,initial,std::move(seed));
         begin_draft_proposal(i.draft,*i.session);
         host_phase_mark("1 begin cycle");
         // Persisted window costs: resolved before the first draft decision of the cycle (sampled sessions stay cold).
@@ -321,6 +347,15 @@ std::uint32_t HipMtpGreedyRuntime::draft_begin(const HipMtpTargetHiddenTicket& i
            i.mtp->draft_head()) {
             i.candidates=i.context->chain_first(pending,depth,i.ngram_acceptance);
             i.ds.copy_first=!i.candidates.empty();
+        }
+        if (i.history_copy && allow_history_copy) {
+            const auto copy=i.history_copy->propose(pending,depth,eos,
+                i.ds.copy_first || (i.frame && i.frame->may_preempt_history_copy(pending)));
+            if (copy.count) {
+                i.candidates.assign(copy.tokens,copy.tokens+copy.count);
+                i.ngram_acceptance.assign(copy.count,1.0); // consensus is a scheduling hint only
+                i.ds.history_first=i.ds.copy_first=true;
+            }
         }
         if(i.ds.copy_first) {
             // Retain the native cycle/checkpoint and normal teacher reconciliation,
@@ -365,6 +400,20 @@ void HipMtpGreedyRuntime::draft_end() {
         if(i.mtp->draft_head() && !i.ds.copy_first){
             const auto p=i.mtp->draft_probabilities();i.probabilities.assign(p.begin(),p.end());
             const auto q=i.mtp->draft_runner_up_probabilities();i.runner_ups.assign(q.begin(),q.end());
+        }
+        if (i.ds.history_first) {
+            // Initialise the incumbent sources' pending token without learning from a copy proposal.
+            std::vector<double> unused;
+            if (i.frame) (void)i.frame->begin_cycle(pending,{},0,0,unused);
+            if (i.ngram) (void)i.ngram->begin_cycle(pending,{},0,0,unused);
+            if (i.context) (void)i.context->begin_cycle_view(pending,{},0,0,unused);
+            i.window->set_external_rows(0U,i.ngram_acceptance);
+            i.external_first=0U;
+            i.cohort_external=true;
+            host_phase_mark("2 draft chain");
+            finish_draft_proposal(i.draft);
+            host_phase_mark("3 finish proposal");
+            return;
         }
         // Chain copy-first cycles keep the observing shadow (t36: without it the wide cells learn less, wide cycles
         // 18 -> 9 on rewrite-py-es); STRIX_MTP_CHAIN_SHADOW=0 drops it (diagnostic).
@@ -553,7 +602,9 @@ DirectLaunchDispatcher& HipMtpGreedyRuntime::target_dispatcher() const noexcept 
 void HipMtpGreedyRuntime::fail_cycle() noexcept {
     auto& i=*impl_;
     if(i.cohort_external && i.window){i.window->clear_external_rows();i.cohort_external=false;}
-    i.mtp->cancel();i.failed=true;i.busy=false;poison_draft_proposal_state(i.draft);
+    if(i.history_copy) i.history_copy->cancel();
+    i.mtp->cancel();i.next_device_seed={};i.previous_feedback={};
+    i.failed=true;i.busy=false;poison_draft_proposal_state(i.draft);
 }
 namespace {
 // STRIX_MTP_DRAFT_LOG=1: the cycle's outcome after its draft lines (source position, window rows, drafts, accepted, emitted ids).
@@ -576,6 +627,9 @@ HipMtpGreedyCycleResult HipMtpGreedyRuntime::finish_cycle(const HipMtpTargetHidd
     out.proposed_candidates=static_cast<std::uint32_t>(i.candidates.size());
     try {
         host_phase_mark("8 verify tail");
+        // The current target window has already queued its own acceptance.
+        // Consume last cycle's feedback before delivering the current result.
+        std::exchange(i.previous_feedback,{}).collect_feedback();
         // The request ends here. Its model owner committed a safe prefix or
         // restored its checkpoint; admission resets both target and predictor.
         // There is no next pending output to reconcile on a selection failure.
@@ -585,6 +639,7 @@ HipMtpGreedyCycleResult HipMtpGreedyRuntime::finish_cycle(const HipMtpTargetHidd
             out.selection_receipt=std::move(verified.selection_receipt);
             require(out.selection_receipt && out.selection_receipt->size()==out.emitted_tokens.size(),"MTP failure receipt length differs");
             if(i.cohort_external){i.window->clear_external_rows();i.cohort_external=false;}
+            if(i.history_copy) i.history_copy->cancel();
             i.busy=false;return out;
         }
         require((verified.discarded_slot==verified.committed_rows.empty()) &&
@@ -617,17 +672,35 @@ HipMtpGreedyCycleResult HipMtpGreedyRuntime::finish_cycle(const HipMtpTargetHidd
         }
         host_phase_mark("9 cycle bookkeeping");
         i.mtp->set_reconciliation_rows(replay,out.final_target);
+        i.next_device_seed=std::move(verified.device_seed);
+        if(i.next_device_seed.packet) {
+            const auto context=std::min(i.resources.session_state_layout->context_tokens,
+                i.mtp->resources().model().effective_max_positions());
+            if(out.eos || out.terminal_budget || i.session->next_position>=context ||
+                out.final_target.source_position()>=i.mtp->resources().context_capacity()) {
+                std::exchange(i.next_device_seed,{}).collect_feedback();
+            } else if(verified.target_completion) {
+                auto& target=*verified.target_completion;
+                require(target.event && target.handle.valid() && target.position==initial.committed_session().next_position &&
+                    target.handle.chunk_begin()==target.position,"MTP continuation target completion has a different frontier");
+                // The promoted tickets in replay/checkpoint pin the completed rows.
+                i.next_device_seed.target_event=std::move(target.event);
+            }
+        }
         i.mtp->defer_next_reconcile_completion(!verified.discarded_slot &&
-            ((mtp_device_handoff() && !out.eos && !out.terminal_budget) || i.pack_reconcile));
+            (((i.next_device_seed.input || i.next_device_seed.packet || mtp_device_handoff()) && !out.eos && !out.terminal_budget) || i.pack_reconcile));
         i.pack_reconcile=false;
         i.backend->reconcile_after_target(i.draft,*i.session,out.emitted_tokens);
         i.mtp->defer_next_reconcile_completion(false);
         reconcile_draft_proposal_state(i.draft,*i.session);
         host_phase_mark("a reconcile");
+        if(i.next_device_seed.packet) host_phase_mark("a MTP epoch catch-up queued");
         if(verified.selection_receipt) {
             require(verified.selection_receipt->size()==out.emitted_tokens.size(),"MTP reconciled receipt length differs");
             out.selection_receipt=std::move(verified.selection_receipt);
         }
+        if(i.history_copy) i.history_copy->finish(initial.predicted_token(),out.emitted_tokens,
+            verified.verified_candidates,out.accepted_candidates);
         i.busy=false;return out;
     } catch(...) {fail_cycle();throw;}
 }
@@ -702,6 +775,7 @@ HipMtpGreedyCycleResult HipMtpGreedyRuntime::finish_wide_cycle(const HipMtpTarge
         if(i.context) i.context->finish_cycle(out.emitted_tokens,verified,accepted);
         if(i.ngram) i.ngram->finish_cycle(out.emitted_tokens);
         if(i.frame) i.frame->finish_cycle(out.emitted_tokens);
+        if(i.history_copy) i.history_copy->finish(initial.predicted_token(),out.emitted_tokens,0U,0U);
         i.candidates.clear();
         i.wide_open=false;i.busy=false;return out;
     } catch(...) {fail_cycle();throw;}
@@ -727,7 +801,24 @@ HipMtpGreedyCycleResult HipMtpGreedyRuntime::cycle(const HipMtpTargetHiddenTicke
     auto is_eos=[&](std::uint32_t t){return std::find(eos.begin(),eos.end(),t)!=eos.end();};
     require(!transaction || (!i.target->token_sampler() && (!i.window || i.window->policy_selection_admitted())),
         "MTP transaction requires serial-equivalent greedy target execution");
-    const auto depth=begin_cycle_draft(initial,max_candidates,budget,eos,true);
+    std::optional<HipMtpResidentDraft> resident;
+    std::uint32_t depth=0;
+    if(spec::mtp_resident_window_enabled() && !transaction && i.window && i.cycle_depth_policy().fixed() &&
+        !envcfg::lookup_unrecorded("STRIX_MTP_DRAFT_LOG")) {
+        ServeDraftScope serve_draft;
+        depth=draft_begin(initial,max_candidates,budget,eos,true);
+        if(i.busy && i.ds.open && i.window->resident_rows(*i.session,depth,budget)) {
+            try {
+                i.mtp->enqueue_resident_fixed_chain();
+                resident=i.mtp->propose_chain_resident();
+                resident->collect=[&]() -> std::span<const std::uint32_t> {
+                    i.candidates=i.mtp->propose_chain_finish_joined();
+                    i.ds.open=false;
+                    return i.candidates;
+                };
+            } catch(...) { fail_cycle();throw; }
+        } else spec::run_resident_draft_chain(*this);
+    } else depth=begin_cycle_draft(initial,max_candidates,budget,eos,true,!transaction);
     if(!i.busy){HipMtpGreedyCycleResult out;out.final_target=initial;out.eos=true;return out;}
     using Clock = std::chrono::steady_clock;
     const bool measure_verify = strix::serve::cycle_receipt_enabled();
@@ -737,7 +828,8 @@ HipMtpGreedyCycleResult HipMtpGreedyRuntime::cycle(const HipMtpTargetHiddenTicke
             return i.window->verify(*i.session,*i.dispatcher,initial,i.candidates,budget,eos,
                 i.mtp->draft_head()?std::span<const float>(i.probabilities):std::span<const float>{},
                 i.target->token_sampler()?i.mtp->sampled_drafts():std::span<const TokenDraft>{},
-                i.mtp->draft_head()?std::span<const float>(i.runner_ups):std::span<const float>{},transaction);
+                !resident && i.mtp->draft_head()?std::span<const float>(i.runner_ups):std::span<const float>{},
+                transaction,resident?&*resident:nullptr);
         };
         const auto commit = [&](HipMtpVerifiedTargetRows verified) {
             std::optional<double> verify_ms;
@@ -757,6 +849,7 @@ HipMtpGreedyCycleResult HipMtpGreedyRuntime::cycle(const HipMtpTargetHiddenTicke
     out.proposed_candidates=static_cast<std::uint32_t>(i.candidates.size());
     auto pending=initial.predicted_token();
     try {
+        std::exchange(i.previous_feedback,{}).collect_feedback();
         if(transaction)transaction->reset();
         const auto& candidates=i.candidates;
         for(std::size_t index=0;;++index) {
@@ -1506,6 +1599,12 @@ std::vector<HipMtpServeLever> hip_mtp_serve_levers() {
     const bool round_batch=strix::envcfg::text("STRIX_MTP_DRAFT_BATCH")?strix::envcfg::flag("STRIX_MTP_DRAFT_BATCH", false):
         spec::cohort_round_draft_batch();
     return {
+        {"mtp_device_accept","STRIX_MTP_DEVICE_ACCEPT",hip_mtp_device_accept_enabled(),hip_mtp_device_accept_enabled()?"1":"0"},
+        {"mtp_continuation",std::string(hip_mtp_continuation_lever.env),hip_mtp_continuation_enabled(),hip_mtp_continuation_enabled()?"1":"0"},
+        {"mtp_resident_window",spec::mtp_resident_window_env,spec::mtp_resident_window_enabled(),
+            spec::mtp_resident_window_enabled()?"1":"0"},
+        {"mtp_window_graph",spec::mtp_window_graph_env,spec::mtp_window_graph_enabled(),
+            spec::mtp_window_graph_enabled()?"1":"0"},
         {"resident_draft_runtime","STRIX_SPEC_RESIDENT_RUNTIME",resident_runtime,resident_runtime?"1":"0"},
         {"mtp_depth_policy",spec::mtp_depth_policy_env,depth_policy.fixed(),
             depth_policy.fixed()?"fixed:"+std::to_string(depth_policy.fixed_depth):"adaptive"},

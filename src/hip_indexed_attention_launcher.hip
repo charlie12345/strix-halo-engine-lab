@@ -9045,9 +9045,20 @@ void launch_hip_qsa_output_projection_probe(HipQsaOutputProjectionMode mode,
 #ifdef STRIX_BUILD_KNOWN_WINDOW_DIAGNOSTIC
 namespace {
 template <unsigned Rows>
-void enqueue_qsa_rows_probe(bool input_side, bool a8, std::span<const HipQsaInputProjectionView> input,
+void enqueue_qsa_rows_probe(bool input_side, HipQsaRowsProbeMode mode, std::span<const HipQsaInputProjectionView> input,
     HipQsaInputProjectionView weights, std::span<const HipQsaInputProjectionView> output, std::uint32_t width,
     std::uint32_t outputs, hipStream_t stream) {
+    const auto launch = [&](const auto& site) {
+        if constexpr (Rows <= 2U) {
+            if (mode == HipQsaRowsProbeMode::decode_native || mode == HipQsaRowsProbeMode::decode_planes4) {
+                const auto layout = mode == HipQsaRowsProbeMode::decode_native
+                    ? q8_decode::Layout::native : q8_decode::Layout::planes4;
+                q8_rows::launch_decode_layout_probe(site, layout, stream);
+                return;
+            }
+        }
+        q8_rows::launch(site, mode == HipQsaRowsProbeMode::rows_a8, stream);
+    };
     const auto segments = q8_rows::segments({{reinterpret_cast<const void*>(weights.address), outputs}});
     if (input_side) {
         QsaInputRowsSite<Rows> site{};
@@ -9056,7 +9067,7 @@ void enqueue_qsa_rows_probe(bool input_side, bool a8, std::span<const HipQsaInpu
             site.input[r] = reinterpret_cast<const void*>(input[r].address);
             site.output[0][r] = reinterpret_cast<float*>(output[r].address);
         }
-        q8_rows::launch(site, a8, stream);
+        launch(site);
     } else {
         QsaOutputRowsSite<Rows> site{};
         site.segments = segments; site.width = width; site.outputs = outputs;
@@ -9064,7 +9075,7 @@ void enqueue_qsa_rows_probe(bool input_side, bool a8, std::span<const HipQsaInpu
             site.input[r] = reinterpret_cast<const void*>(input[r].address);
             site.output[r] = reinterpret_cast<std::uint16_t*>(output[r].address);
         }
-        q8_rows::launch(site, a8, stream);
+        launch(site);
     }
 }
 } // namespace
@@ -9078,7 +9089,9 @@ void launch_hip_qsa_rows_projection_probe(HipQsaRowsProjection projection, HipQs
     const bool input_side = projection == HipQsaRowsProjection::input;
     if ((rows != 1U && rows != 2U && rows != 4U && rows != 8U && rows != 16U && rows != 32U && rows != 64U) || output.size() != rows ||
         (!input_side && projection != HipQsaRowsProjection::output) ||
-        (mode != HipQsaRowsProbeMode::rows && mode != HipQsaRowsProbeMode::rows_a8 && mode != HipQsaRowsProbeMode::row_loop) ||
+        (mode != HipQsaRowsProbeMode::rows && mode != HipQsaRowsProbeMode::rows_a8 && mode != HipQsaRowsProbeMode::row_loop &&
+         mode != HipQsaRowsProbeMode::decode_native && mode != HipQsaRowsProbeMode::decode_planes4) ||
+        (rows > 2U && (mode == HipQsaRowsProbeMode::decode_native || mode == HipQsaRowsProbeMode::decode_planes4)) ||
         !stream || static_cast<hipStream_t>(stream) == hipStreamLegacy || static_cast<hipStream_t>(stream) == hipStreamPerThread)
         throw std::invalid_argument("QSA rows projection diagnostic requires 1/2/4/8/16/32/64 rows, a mode and an owned stream");
     const auto overlap = [](HipQsaInputProjectionView x, HipQsaInputProjectionView y) {
@@ -9109,14 +9122,13 @@ void launch_hip_qsa_rows_projection_probe(HipQsaRowsProjection projection, HipQs
         }
         return;
     }
-    const bool a8 = mode == HipQsaRowsProbeMode::rows_a8;
-    if (rows == 1U) enqueue_qsa_rows_probe<1U>(input_side, a8, input, weights, output, width, outputs, native);
-    else if (rows == 2U) enqueue_qsa_rows_probe<2U>(input_side, a8, input, weights, output, width, outputs, native);
-    else if (rows == 4U) enqueue_qsa_rows_probe<4U>(input_side, a8, input, weights, output, width, outputs, native);
-    else if (rows == 8U) enqueue_qsa_rows_probe<8U>(input_side, a8, input, weights, output, width, outputs, native);
-    else if (rows == 16U) enqueue_qsa_rows_probe<16U>(input_side, a8, input, weights, output, width, outputs, native);
-    else if (rows == 32U) enqueue_qsa_rows_probe<32U>(input_side, a8, input, weights, output, width, outputs, native);
-    else enqueue_qsa_rows_probe<64U>(input_side, a8, input, weights, output, width, outputs, native);
+    if (rows == 1U) enqueue_qsa_rows_probe<1U>(input_side, mode, input, weights, output, width, outputs, native);
+    else if (rows == 2U) enqueue_qsa_rows_probe<2U>(input_side, mode, input, weights, output, width, outputs, native);
+    else if (rows == 4U) enqueue_qsa_rows_probe<4U>(input_side, mode, input, weights, output, width, outputs, native);
+    else if (rows == 8U) enqueue_qsa_rows_probe<8U>(input_side, mode, input, weights, output, width, outputs, native);
+    else if (rows == 16U) enqueue_qsa_rows_probe<16U>(input_side, mode, input, weights, output, width, outputs, native);
+    else if (rows == 32U) enqueue_qsa_rows_probe<32U>(input_side, mode, input, weights, output, width, outputs, native);
+    else enqueue_qsa_rows_probe<64U>(input_side, mode, input, weights, output, width, outputs, native);
     check_hip(hipGetLastError(), "QSA rows projection diagnostic launch");
 }
 namespace {
@@ -9808,6 +9820,13 @@ __device__ __forceinline__ void mtp_cache_publish_body(
         kv_state[row + kv_width + i] = float_to_bf16(value[i]);
     }
 }
+__global__ __launch_bounds__(kThreads) void mtp_cache_publish_continuation_kernel(
+    const float* index, std::uint32_t index_dim, const float* key, const float* value,
+    std::uint32_t kv_width, std::uint16_t* raw_state, std::uint16_t* kv_state,
+    std::uint64_t position, std::uint64_t capacity, std::uint32_t* status, spec::MtpContinuationRead next) {
+    const auto row = spec::mtp_continuation_matches(next,position) ? next.packet->predictor_position : position;
+    mtp_cache_publish_body(index,index_dim,key,value,kv_width,raw_state,kv_state,row,capacity,status);
+}
 struct MtpAttentionPrepared {
     MtpDeviceView input,output,work,kv,index,status;
     WorkspacePointers workspace;
@@ -9999,7 +10018,12 @@ void launch_hip_mtp_indexer(const MtpNativeContext& c,void* raw_stream) {
         mtp_attention_finite(p,w.index_query,p.index_width,stream);
     }
     auto* cache_status=reinterpret_cast<std::uint32_t*>(p.status.address);
-    if (qpersist_mtp_cache_enabled()) {
+    if (c.continuation.packet) {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, mtp_cache_publish_continuation_kernel, dim3(1), dim3(kThreads), 0, stream,
+            w.current_index_key, p.index_dim, nullptr, nullptr, 0U, reinterpret_cast<std::uint16_t*>(p.index.address),
+            nullptr, c.position, c.resources->context_capacity(), cache_status, c.continuation);
+        check_hip(hipGetLastError(), "MTP continuation raw index publish enqueue");
+    } else if (qpersist_mtp_cache_enabled()) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, mtp_cache_publish_kernel, dim3(1), dim3(kThreads), 0, stream,
             w.current_index_key, p.index_dim, nullptr, nullptr, 0U,
             reinterpret_cast<std::uint16_t*>(p.index.address), nullptr,
@@ -10066,7 +10090,12 @@ void mtp_sparse_attention(const MtpNativeContext& c,void* raw_stream,bool draft)
     launch_norm_rope_typed<SmallWeightKind::f32>(w.current_k,p.kv_heads,p.dim,p.dim,*p.tensors.k_norm.runtime,m,c.position,{},stream);
     mtp_attention_finite(p,w.q_gate,p.q_width,stream);
     auto* cache_status=reinterpret_cast<std::uint32_t*>(p.status.address);
-    if (qpersist_mtp_cache_enabled()) {
+    if (c.continuation.packet) {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, mtp_cache_publish_continuation_kernel, dim3(1), dim3(kThreads), 0, stream,
+            nullptr, 0U, w.current_k, w.current_v, p.kv_width, nullptr, reinterpret_cast<std::uint16_t*>(p.kv.address),
+            c.position, c.resources->context_capacity(), cache_status, c.continuation);
+        check_hip(hipGetLastError(), "MTP continuation KV publish enqueue");
+    } else if (qpersist_mtp_cache_enabled()) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, mtp_cache_publish_kernel, dim3(1), dim3(kThreads), 0, stream,
             nullptr, 0U, w.current_k, w.current_v, p.kv_width, nullptr,
             reinterpret_cast<std::uint16_t*>(p.kv.address), c.position, c.resources->context_capacity(), cache_status);
@@ -10249,6 +10278,34 @@ __global__ __launch_bounds__(kThreads) void mtp_cache_publish_rows_kernel(MtpBat
     const auto r = blockIdx.x;
     mtp_cache_publish_body(rows.index[r], index_dim, rows.key[r], rows.value[r], kv_width, rows.raw_state[r], rows.kv_state[r],
         rows.position[r], rows.capacity[r], rows.status[r]);
+}
+struct MtpBatchContinuationRows {
+    MtpBatchPublishRows base;
+    spec::MtpContinuationRead continuation[kMtpBatchRows];
+};
+__global__ __launch_bounds__(kThreads) void mtp_cache_publish_continuation_rows_kernel(
+    MtpBatchContinuationRows rows, std::uint32_t index_dim, std::uint32_t kv_width) {
+    const auto r = blockIdx.x;
+    const auto& base = rows.base;
+    const auto next = rows.continuation[r];
+    const auto position = spec::mtp_continuation_matches(next,base.position[r]) ? next.packet->predictor_position : base.position[r];
+    mtp_cache_publish_body(base.index[r],index_dim,base.key[r],base.value[r],kv_width,base.raw_state[r],base.kv_state[r],
+        position,base.capacity[r],base.status[r]);
+}
+
+void mtp_cache_publish_draft_rows(const MtpBatchPublishRows& publish, std::span<const MtpNativeContext> contexts,
+    std::uint32_t index_dim, std::uint32_t kv_width, hipStream_t stream) {
+    const auto count=static_cast<unsigned>(contexts.size());
+    if(std::any_of(contexts.begin(),contexts.end(),[](const auto& c) { return c.continuation.packet!=nullptr; })) {
+        MtpBatchContinuationRows rows{};
+        rows.base=publish;
+        for(std::size_t r=0;r<contexts.size();++r) rows.continuation[r]=contexts[r].continuation;
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, mtp_cache_publish_continuation_rows_kernel, dim3(count), dim3(kThreads), 0, stream,
+            rows,index_dim,kv_width);
+    } else {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, mtp_cache_publish_rows_kernel, dim3(count), dim3(kThreads), 0, stream,
+            publish,index_dim,kv_width);
+    }
 }
 // Prompt priming batch: one block publishes rows 0..count-1 in order (validate, then store while the shared status word
 // is clear), so a failing row stops every later one exactly as the stream-ordered one-row launches do.
@@ -10576,8 +10633,7 @@ void launch_hip_mtp_indexer_rows(std::span<const MtpNativeContext> contexts, voi
         publish.position[r] = contexts[r].position; publish.capacity[r] = contexts[r].resources->context_capacity();
         publish.status[r] = reinterpret_cast<std::uint32_t*>(p.status.address);
     }
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, mtp_cache_publish_rows_kernel, dim3(static_cast<unsigned>(rows.size())), dim3(kThreads), 0, stream, publish,
-        a.index_dim, 0U);
+    mtp_cache_publish_draft_rows(publish,contexts,a.index_dim,0U,stream);
     check_hip(hipGetLastError(), "MTP batch raw index publish enqueue");
     const GraphSelectionArguments selection{{}, a.ratio, a.topk};
     if (!fill.empty()) {
@@ -10664,7 +10720,7 @@ void launch_hip_mtp_sparse_attention_draft_rows(std::span<const MtpNativeContext
         publish.position[r] = contexts[r].position; publish.capacity[r] = contexts[r].resources->context_capacity();
         publish.status[r] = reinterpret_cast<std::uint32_t*>(p.status.address);
     }
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, mtp_cache_publish_rows_kernel, dim3(n), dim3(kThreads), 0, stream, publish, 0U, a.kv_width);
+    mtp_cache_publish_draft_rows(publish,contexts,0U,a.kv_width,stream);
     check_hip(hipGetLastError(), "MTP batch KV publish enqueue");
     MtpBatchAttentionRows views{};std::uint32_t slots = 0;
     for (std::uint32_t r = 0; r < n; ++r) {

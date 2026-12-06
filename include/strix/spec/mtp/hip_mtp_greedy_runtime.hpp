@@ -5,6 +5,7 @@
 #include "strix/mtp_ngram_draft.hpp"
 #include "strix/mtp_frame_draft.hpp"
 #include "strix/mtp_shared_execution_witness.hpp"
+#include "strix/spec/lookup/history_copy.hpp"
 namespace strix {
 class HipMtpWindowVerifier;
 class HipKnownPrefixWindow;
@@ -67,6 +68,8 @@ public:
     // takes precedence over it in that cycle). Same prerequisites as enable_ngram_draft; set before the first cycle.
     void enable_frame_draft(std::span<const std::uint32_t> prompt,MtpFrameDraftConfig config);
     [[nodiscard]] const MtpFrameDraftStats* frame_stats() const noexcept;
+    [[nodiscard]] bool enable_history_copy(std::span<const std::uint32_t> prompt);
+    [[nodiscard]] const lookup::HistoryCopyStats* history_copy_stats() const noexcept;
     // Prime source positions in order with actual next prompt tokens. The last
     // prompt row is reserved for begin/cycle with its actual target prediction.
     void prime_prompt(std::span<const HipMtpReplayRow>);
@@ -96,14 +99,14 @@ public:
     // the phases must be followed by fail_cycle().
     std::uint32_t begin_cycle_draft(const HipMtpTargetHiddenTicket& initial_target,
         std::uint32_t maximum_candidates,std::uint32_t token_budget,
-        std::span<const std::uint32_t> eos_tokens,bool cost_model);
+        std::span<const std::uint32_t> eos_tokens,bool cost_model,bool allow_history_copy=true);
     // begin_cycle_draft in phases (HipMtpRuntime::propose_chain_begin and the rest), so that a cohort
     // enqueues draft step k of every session before waiting for any: draft_begin (same arguments and
     // result; drafting() false: nothing to draft), then while draft_launch_step() and draft_after_step(),
     // then draft_end(). Each session's launches, waits and drafts are those of begin_cycle_draft.
     std::uint32_t draft_begin(const HipMtpTargetHiddenTicket& initial_target,
         std::uint32_t maximum_candidates,std::uint32_t token_budget,
-        std::span<const std::uint32_t> eos_tokens,bool cost_model);
+        std::span<const std::uint32_t> eos_tokens,bool cost_model,bool allow_history_copy=true);
     [[nodiscard]] bool draft_launch_step();
     [[nodiscard]] bool draft_after_step();
     void draft_end();

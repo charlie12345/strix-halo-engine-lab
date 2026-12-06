@@ -64,6 +64,11 @@ inline constexpr std::array yarn_environment_rules{
     // MTP device handoff (STRIX_MTP_DEVICE_HANDOFF) is read by the MTP cycle only (src/hip_mtp_greedy_runtime.hip:26), so on the plain serial route it is
     // inert and admitted; yarn_mtp_environment_refusal refuses "1" with --mtp until the YaRN reader-ticket lifetime across its deferred completion is audited.
     YarnEnvironmentRule{"STRIX_MTP_DEVICE_HANDOFF", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_MTP_WINDOW_GRAPH", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_MTP_RESIDENT_WINDOW", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_MTP_DEVICE_ACCEPT", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_MTP_CONTINUATION", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_MTP_HISTORY_COPY", YarnEnvironmentClass::nonrotary, "off|gpu"},
     // Serving prompt-group size by load (STRIX_PROMPT_BATCH_AUTO) and sampled MTP acceptance (STRIX_MTP_SAMPLED_ACCEPT): both are inert on this route.
     // yarn_route_refusal refuses HTTP serving and MTP sampling before either reader runs, so the variables choose nothing and the composition profile
     // can export them (the sampled reader accepts rejection or coupled, src/token_sampling.cpp:68).
@@ -152,6 +157,7 @@ inline constexpr std::array yarn_environment_rules{
     // R1 GDN preparation has no rotary arithmetic; QSA norm/RoPE is unchanged.
     YarnEnvironmentRule{"STRIX_QWEN_DECODE_FUSE", YarnEnvironmentClass::nonrotary, "0|1"},
     // Serial MoE glue launches (clear, route checks, quantizer, merge, scan, commit, status) perform no rotation.
+    YarnEnvironmentRule{"STRIX_MOE_ROUTE_VALIDATE_FUSED", YarnEnvironmentClass::nonrotary, ""},
     YarnEnvironmentRule{"STRIX_MOE_R1_GLUE_FUSE", YarnEnvironmentClass::nonrotary, ""},
     // Last-layer cache-only QSA step (strix/qsa_cache_only.hpp): its only rotary site is the k norm/rope of the
     // full step (norm_rope group/wave/per-set kernels under with_qwen_rotary) with the q / index-query heads left out.
@@ -345,6 +351,12 @@ inline std::string yarn_environment_refusal(const Environment& environment, unsi
 inline std::string yarn_mtp_environment_refusal(const Options& o, const Environment& environment) {
     if (o.mtp.enabled && env_is(environment, "STRIX_MTP_DEVICE_HANDOFF", "1"))
         return "YaRN MTP with STRIX_MTP_DEVICE_HANDOFF=1 is not audited (the rotary reader ticket must outlive the deferred completion); set it to 0";
+    if (o.mtp.enabled && env_is(environment, "STRIX_MTP_CONTINUATION", "1"))
+        return "YaRN MTP with STRIX_MTP_CONTINUATION=1 requires qualification of deferred rotary readers; set it to 0";
+    if (o.mtp.enabled && env_is(environment, "STRIX_MTP_RESIDENT_WINDOW", "1"))
+        return "YaRN MTP with STRIX_MTP_RESIDENT_WINDOW=1 is not audited; set it to 0";
+    if (o.mtp.enabled && env_is(environment, "STRIX_MTP_DEVICE_ACCEPT", "1"))
+        return "YaRN MTP with STRIX_MTP_DEVICE_ACCEPT=1 is not audited for deferred completion; set it to 0";
     if (o.mtp.enabled && env_is(environment, "STRIX_MTP_CONTROLLER", "depth") &&
         product_profile_prefill_f16_off(o))
         return "YaRN MTP depth controller is a candidate for FAST and TURBO";

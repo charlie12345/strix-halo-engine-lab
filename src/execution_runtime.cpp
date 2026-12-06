@@ -340,6 +340,7 @@ EagerExecutionResult execute_serial_eager(
 
     EagerExecutionResult result;
     ExecutionSharedGate shared_gate;
+    ExecutionRouteValidation route_validation;
     result.state = request.state;
     result.completion_order.reserve(plan.steps.size());
 
@@ -388,6 +389,7 @@ EagerExecutionResult execute_serial_eager(
         context.input_tokens =
             request.input_tokens;
         context.shared_gate = &shared_gate;
+        context.route_validation = &route_validation;
         context.position =
             request.position;
 

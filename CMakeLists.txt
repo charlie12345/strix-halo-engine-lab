@@ -1652,6 +1652,15 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-expert-gemm-select-host-test)
     add_test(NAME strix-expert-gemm-select-host-test COMMAND strix-expert-gemm-select-host-test)
     set_tests_properties(strix-expert-gemm-select-host-test PROPERTIES LABELS "cpu;moe")
+    # Integer W4A4 g64 grouped expert class: host arithmetic vs independent references, h32 product / outlier properties,
+    # image layout, manifest admission, selection rows and pair identity.
+    add_executable(strix-grouped-iu4-g64-host-test tests/moe_core/grouped_iu4_g64_host_test.cpp)
+    target_include_directories(strix-grouped-iu4-g64-host-test PRIVATE src)
+    target_link_libraries(strix-grouped-iu4-g64-host-test PRIVATE strix_core)
+    target_compile_options(strix-grouped-iu4-g64-host-test PRIVATE -ffp-contract=off)
+    strix_target_warnings(strix-grouped-iu4-g64-host-test)
+    add_test(NAME strix-grouped-iu4-g64-host-test COMMAND strix-grouped-iu4-g64-host-test)
+    set_tests_properties(strix-grouped-iu4-g64-host-test PROPERTIES LABELS "cpu;moe")
     add_executable(strix-hip-expert-tile-plan-host-test tests/moe_core/hip_expert_tile_plan_host_test.cpp)
     target_include_directories(strix-hip-expert-tile-plan-host-test PRIVATE src)
     target_link_libraries(strix-hip-expert-tile-plan-host-test PRIVATE strix_core)
@@ -5445,6 +5454,18 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         target_compile_options(strix-hip-grouped-row-image-test PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off -fno-fast-math)
         set_target_properties(strix-hip-grouped-row-image-test PROPERTIES
             HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        # Integer W4A4 g64 grouped expert body (FAST / TURBO class): every output bit vs the CPU integer reference, both
+        # activation variants and tile plans; --timing = kernel-only rate. Skip = 77 without integer 4-bit WMMA.
+        add_executable(strix-hip-grouped-iu4-g64-test tests/moe_core/grouped_iu4_g64_hip.hip)
+        target_link_libraries(strix-hip-grouped-iu4-g64-test PRIVATE strix_tiled_core)
+        target_include_directories(strix-hip-grouped-iu4-g64-test PRIVATE include src)
+        strix_target_warnings(strix-hip-grouped-iu4-g64-test)
+        target_compile_options(strix-hip-grouped-iu4-g64-test PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off -fno-fast-math
+            -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee)
+        set_target_properties(strix-hip-grouped-iu4-g64-test PROPERTIES
+            HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        add_test(NAME strix-hip-grouped-iu4-g64-test COMMAND strix-hip-grouped-iu4-g64-test)
+        set_tests_properties(strix-hip-grouped-iu4-g64-test PROPERTIES SKIP_RETURN_CODE 77 LABELS "hip;moe")
         # Low-precision GEMM bodies (src/core/lowprec_hip) and the quantised KV read (src/attn_core/kv_q_read.hpp)
         # against the CPU oracle / an independent dense reference; skip = 77 without a matching device.
         foreach(_lp_case lowprec kv-q-read)
@@ -5780,6 +5801,7 @@ int main() { return 0; }"
     add_library(strix_hip_runtime STATIC
         src/hip_host_upload_backend.cpp
         src/hip_qwen_moe_prepared.cpp
+        src/hip_moe_w4a4_images.cpp
         src/hip_q6p_pack.cpp
         src/hip_qwen_router_bf16.cpp
         src/hip_qwen_onfly_i4.cpp

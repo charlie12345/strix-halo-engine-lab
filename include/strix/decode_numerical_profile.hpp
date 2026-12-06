@@ -179,13 +179,32 @@ inline constexpr std::uint32_t kFastPrefillCapHcInjectNorm = 1U << 16U;
 inline constexpr std::uint32_t kFastPrefillCapTailMask32 = 1U << 18U;
 inline constexpr std::uint32_t kFastPrefillCapWmma = kFastPrefillCapF16 | kFastPrefillCapQ8Bf16 | kFastPrefillCapHcDownI8 |
     kFastPrefillCapHcInjectNorm | kFastPrefillCapTailMask32;
+// moew4a4: the routed experts of the grouped WMMA prompt MoE (moekquant) or of the fast-prefill MoE (moe) on the integer
+// W4A4 body of the shared expert GEMM table (moe_core/expert_gemm_select.hpp Body::grouped_iu4a4,
+// STRIX_MOE_EXPERT_GEMM=w4a4), one bit per form (rot | h128 | plain; exclusive), plus the arm bit (STRIX_MOE_W4A4_ARM: p2 =
+// down on the incumbent kernel, p3 = calibrated down smoothing folded at load). Requires moekquant or moe; outside
+// kFastPrefillKnown; own identity per form and arm. The calibration moments of a smoothing fold are not part of the
+// identity: a receipt names their prefix.
+// Bits 14, 19, 20, 22, 23: the lower bits of this word are taken by the capability families above.
+inline constexpr std::uint32_t kFastPrefillMoeW4a4H128 = 1U << 14U, kFastPrefillMoeW4a4Plain = 1U << 19U, kFastPrefillMoeW4a4P2 = 1U << 20U,
+    kFastPrefillMoeW4a4Rot = 1U << 22U, kFastPrefillMoeW4a4P3 = 1U << 23U,
+    kFastPrefillMoeW4a4Variant = kFastPrefillMoeW4a4H128 | kFastPrefillMoeW4a4Plain | kFastPrefillMoeW4a4Rot,
+    kFastPrefillMoeW4a4Arm = kFastPrefillMoeW4a4P2 | kFastPrefillMoeW4a4P3,
+    kFastPrefillMoeW4a4 = kFastPrefillMoeW4a4Variant | kFastPrefillMoeW4a4Arm;
 // Components the capability prompt route may carry on a non-fast profile.
 // FP16 eight-head prefill attention per KV head (STRIX_PREFILL_QSA_EIGHT_HEADS): a separate prompt identity.
 inline constexpr std::uint32_t kFastPrefillQsaEightHeads = 1U << 21U;
 inline constexpr std::uint32_t kFastPrefillCapabilityRoute =
-    kFastPrefillCapabilityMoe | kFastPrefillCapWmma | kFastPrefillQsaEightHeads;
+    kFastPrefillCapabilityMoe | kFastPrefillCapWmma | kFastPrefillQsaEightHeads | kFastPrefillMoeW4a4;
 inline constexpr bool moe_kquant_prefill_components_admitted(std::uint32_t components) noexcept {
     return !(components & kFastPrefillMoeKQuantBF16) || (components & kFastPrefillMoeKQuant);
+}
+[[nodiscard]] constexpr bool fast_prefill_moe_w4a4_admitted(std::uint32_t components) noexcept {
+    const std::uint32_t w4a4 = components & kFastPrefillMoeW4a4, variant = components & kFastPrefillMoeW4a4Variant;
+    // One form, at most one arm bit, on a route that runs it: the grouped WMMA prompt MoE or the fast-prefill MoE.
+    return w4a4 == 0U || ((variant & (variant - 1U)) == 0U && variant != 0U &&
+                          (components & kFastPrefillMoeW4a4Arm) != kFastPrefillMoeW4a4Arm &&
+                          (components & (kFastPrefillMoeKQuant | kFastPrefillMoe)) != 0U);
 }
 
 // Prefill/decode arithmetic pair. The prompt prefill may run a different (prefill) profile from
@@ -204,10 +223,11 @@ struct NumericalProfilePair {
 };
 inline constexpr bool numerical_profile_pair_admitted(NumericalProfilePair pair) {
     if (numerical_profile_fast_prefill(pair.decode)) return false;
+    if (!fast_prefill_moe_w4a4_admitted(pair.fast_components)) return false;
     if (numerical_profile_fast_prefill(pair.prefill))
         return numerical_profile_fast_prefill_decode(pair.prefill) == (numerical_profile_dense_trellis(pair.decode)
                 ? DecodeNumericalProfile::hc_splitk_f32_q51_q80_a8_down_q5k_a8_gateup_dense_a8_v1 : pair.decode) && pair.fast_components != 0U &&
-            (pair.fast_components & ~kFastPrefillKnown) == 0U &&
+            (pair.fast_components & ~(kFastPrefillKnown | kFastPrefillMoeW4a4)) == 0U &&
             (!(pair.fast_components & kFastPrefillMoeRouteBF16) || (pair.fast_components & kFastPrefillMoe)) &&
             (pair.fast_components & (kFastPrefillDense | kFastPrefillDense8)) != (kFastPrefillDense | kFastPrefillDense8);
     return (pair.fast_components & ~kFastPrefillCapabilityRoute) == 0U &&
@@ -226,7 +246,8 @@ inline constexpr std::uint64_t numerical_profile_pair_identity(NumericalProfileP
     const bool moe_kquant = (pair.fast_components & kFastPrefillMoeKQuant) != 0U;
     const std::uint32_t cap_f16 = pair.fast_components & kFastPrefillCapF16;
     const bool qsa_eight_heads = (pair.fast_components & kFastPrefillQsaEightHeads) != 0U;
-    if (!pair.split() && !moe_kquant && !cap_f16 && !qsa_eight_heads) return decode;
+    const std::uint32_t moe_w4a4 = pair.fast_components & kFastPrefillMoeW4a4;
+    if (!pair.split() && !moe_kquant && !cap_f16 && !qsa_eight_heads && !moe_w4a4) return decode;
     std::uint64_t hash = 0xcbf29ce484222325ULL;
     for (const std::uint64_t word : {std::uint64_t{0x50524546494c4c31ULL} /* PREFILL1 */,
              numerical_profile_identity(pair.prefill), decode})
@@ -296,6 +317,13 @@ inline constexpr std::uint64_t numerical_profile_pair_identity(NumericalProfileP
             hash ^= (std::uint64_t{0x3132334d4c494154ULL} /* TAILM321 */ >> (8U * i)) & 0xffU;
             hash *= 0x100000001b3ULL;
         }
+    // The integer W4A4 expert body, per activation variant; without it the identity is unchanged.
+    if (moe_w4a4)
+        for (const std::uint64_t word : {std::uint64_t{0x3130344134574d50ULL} /* PMW4A401 */, std::uint64_t{moe_w4a4}})
+            for (unsigned i = 0; i < 8; ++i) {
+                hash ^= (word >> (8U * i)) & 0xffU;
+                hash *= 0x100000001b3ULL;
+            }
     return hash;
 }
 } // namespace strix

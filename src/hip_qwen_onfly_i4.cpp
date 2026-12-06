@@ -108,7 +108,7 @@ std::shared_ptr<const HipQwenOnflyI4> load_hip_qwen_onfly_i4(const ModelManifest
     std::vector<std::uint8_t> host_copy;
     // Calibration capture (diagnostic): the copies are named, the run computes with Q8_0 and records the rows.
     if (const char* tap = envcfg::text("STRIX_IU4_TAP_DIR"); tap && *tap) {
-        q6p::iu4::tap_open(tap);
+        if (!q6p::iu4::tap_active()) q6p::iu4::tap_open(tap);  // the MoE expert tap may have opened it (prepare_moe_tap)
         std::fprintf(stderr, "onfly INT4: calibration tap open at %s (rows recorded, Q8_0 arithmetic)\n", tap);
     }
     if (!decode_q4_tap.empty()) {

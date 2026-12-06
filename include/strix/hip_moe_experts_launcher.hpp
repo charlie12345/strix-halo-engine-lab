@@ -51,6 +51,10 @@ struct HipMoeExpertsLauncherConfig {
     bool prompt_kquant_wmma = false;
     bool prompt_kquant_bf16_code = false;
     bool prompt_kquant_wmma_bf16 = false;
+    // kFastPrefillMoeW4a4 (explicit, STRIX_MOE_EXPERT_GEMM=w4a4): on that step the shared expert GEMM table may select the
+    // integer W4A4 g64 body (Body::grouped_iu4a4) for a layer whose image the loader built (ModelRuntimeBinding::moe_w4a4);
+    // a layer without a table row, image or class geometry keeps the K-quant envelope (decline recorded once).
+    bool prompt_moe_w4a4 = false;
     // RoutePrune (FAST, default off): the lowest-weight route assignments leave the prefill route plan (moe_route_prune.hpp).
     moe_core::RoutePrune prefill_moe_route_prune{};
 };

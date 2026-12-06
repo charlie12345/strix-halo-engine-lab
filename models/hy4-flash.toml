@@ -121,6 +121,17 @@ prefill_operands = [
   { id = "hy4-sm120-nvfp4-2048-8192", device = "sm_120", operand = "nvfp4", first = 2048, last = 8192 },
   { id = "hy4-gfx1151-iu4-2048-8192", device = "gfx1151", operand = "iu4", first = 2048, last = 8192 },
 ]
+# W4A4 expert activation recipe (strix/lowprec/a4_policy.hpp, contract moe-a4-policy-v1): [gate_up, down] pairs.
+# A FAST candidate until its gate v2 receipt (wave4 TICKET); EXACT never reads it. a8_layers keep the A8 class.
+[moe.a4_policy]
+rotation = [128, 128]
+group = [32, 32]
+weight = "mse_clip"
+smooth_gate_up = "off"
+smooth_down = "off"
+smooth_alpha = 0.5
+a8_layers = ["0:all", "41:all"]
+evidence = "tools/a4_quality/README.md"
 
 # Executable decode spec (strix-model/v2 stage graph) that src/exec/lowering.cpp lowers onto the backend catalogue.
 [exec]

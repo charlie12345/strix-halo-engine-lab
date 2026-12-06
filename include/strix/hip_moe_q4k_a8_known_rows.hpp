@@ -7,6 +7,7 @@
 #include <span>
 #include <stdexcept>
 
+namespace strix::moe_core::grouped_iu4_g64 { struct LayerImage; }
 namespace strix::moe_q4k_a8::known_rows {
 // Rows of one window union: verify windows of 2/4/8 rows, cohort unions of several sessions' windows
 // (16 or 32 rows; down batches of at most 8 assignments, or opt-in 16 at R16).
@@ -112,9 +113,20 @@ void enqueue_prefill_prologue(const Request&, const PrefillRows&, unsigned rows,
 // A K-quant down (Q4_K / Q5_K / Q6_K) selects the K-quant envelope of form 3: FP16 WMMA gate/up (Q4_K or Q5_K) and down,
 // admitted by kquant_f16_weights_supported / kquant_f16_geometry_supported (moe_q4k_a8_contract.hpp).
 struct DirectBOperands { const unsigned char* gate=nullptr; const unsigned char* up=nullptr; };
+// w4a4 (non-null): the caller selected the integer W4A4 g64 expert body for this layer (shared expert GEMM table,
+// Body::grouped_iu4a4; FAST / TURBO class) and passes the layer's resident image (moe_core/grouped_iu4_g64.hpp): the
+// stored gate / up / down tensors and `form` are then not read. Requires prefill_w4a4_supported and a workspace reserved
+// by reserve_prefill_w4a4; route BF16 / I8 and route prune are refused. Raw slot dots as every other form.
 void enqueue_prefill(const Request&, const PrefillRows&, unsigned rows, unsigned clear_words,
     const unsigned char* gate, const unsigned char* up, unsigned down_type, const unsigned char* down_weights, hipStream_t,
-    int form = -1, DirectBOperands direct = {});
+    int form = -1, DirectBOperands direct = {}, const ::strix::moe_core::grouped_iu4_g64::LayerImage* w4a4 = nullptr);
+[[nodiscard]] bool prefill_w4a4_supported(const Request&, unsigned rows) noexcept;
+// Whether enqueue_prefill takes a W4A4 image for this call: a full image (down_a4) wherever the class is supported; a
+// gate / up only image only where the call runs the K-quant envelope (form 3 with a K-quant down, top_k > 10, wide
+// experts or a SwiGLU clamp, on weights and a geometry that envelope admits), whose down then reads the FP32 h.
+[[nodiscard]] bool prefill_w4a4_route(const Request&, unsigned rows, unsigned down_type, int form, bool down_a4) noexcept;
+// Setup (eager): the W4A4 body's workspace for calls of up to `rows` rows of this geometry.
+void reserve_prefill_w4a4(unsigned rows, unsigned hidden, unsigned intermediate, unsigned experts, unsigned top_k);
 // Diagnostic: MoE tune bit 6 (short exact FP16 dequantization) against the base conversion on random scales and every
 // code. Returns tested/admitted/mismatched counts for K-quant sub-blocks and Q5_1 blocks, then the same for the rejected
 // Q8_0 offset form (informational: it differs in the sign of zero) (synchronizes).
@@ -227,6 +239,8 @@ struct KQuantPromptRows {
     unsigned* status_or = nullptr;  // optional: OR of the rows' envelope status words (caller clears it; nonzero = failed)
     KQuantPromptOperand operand = KQuantPromptOperand::F16Product;
     bool compact_rawdots = false;  // BF16 rounding of each slot dot before the FP32 weighted sum.
+    // Non-null: the routed experts run the integer W4A4 g64 body on this resident image (see enqueue_prefill).
+    const ::strix::moe_core::grouped_iu4_g64::LayerImage* w4a4 = nullptr;
 };
 [[nodiscard]] bool kquant_prompt_supported(const KQuantPromptRows&) noexcept;
 // Supported and reserved for its geometry and row count (what enqueue_kquant_prompt requires).

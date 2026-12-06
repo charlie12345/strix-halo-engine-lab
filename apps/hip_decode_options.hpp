@@ -41,6 +41,7 @@
 #include "strix/qwen35/mtp/mtp_draft_profiles.hpp"
 #include "strix/onfly_i4.hpp"
 #include "strix/qwen_onfly_i4.hpp"
+#include "strix/moe_w4a4_images.hpp"
 #include "qwen_mtp_bundle.hpp"
 #include "strix/qwen35/mtp/mtp_draft_discovery.hpp"
 #include "strix/spec/draft/drafter_discovery.hpp"
@@ -451,6 +452,16 @@ struct Options {
     // STRIX_QWEN_PROMPT_MOE_WMMA=1 (FAST/TURBO tier only, unqualified): the grouped prompt MoE runs on the K-quant FP16
     // WMMA envelope instead of the exact chain (fast component kFastPrefillMoeKQuant). Never on EXACT/quality.
     bool prompt_moe_wmma = false;
+    // STRIX_MOE_EXPERT_GEMM=w4a4 on the routed prompt MoE (the grouped WMMA prompt MoE of the capability route, or the
+    // fast-prefill MoE of the qualified route): the shared expert GEMM table's integer W4A4 body (Body::grouped_iu4a4) on
+    // load-time images of the routed experts, under the model's [moe.a4_policy] recipe. STRIX_MOE_W4A4_ARM=p1 (default) |
+    // p3 | p2 picks the arm, STRIX_MOE_W4A4_ACT=policy (default) | rot | h128 | plain the form, STRIX_MOE_W4A4_SMOOTH
+    // the calibration moments of the smoothing folds (fast components kFastPrefillMoeW4a4*). Never on EXACT/quality.
+    bool prompt_moe_w4a4_request = false, prompt_moe_w4a4_act_given = false;
+    strix::moe_core::expert_gemm::W4a4Activation prompt_moe_w4a4_form = strix::moe_core::expert_gemm::W4a4Activation::h128;
+    strix::moe_core::expert_gemm::W4a4Arm prompt_moe_w4a4_arm = strix::moe_core::expert_gemm::W4a4Arm::p1;
+    std::string prompt_moe_w4a4_smooth, prompt_moe_w4a4_receipt;
+    bool prompt_moe_w4a4 = false;
     // STRIX_QWEN_CAPABILITY_PROMPT_F16 (absent or 0 = off, 1 = on) and its
     bool prompt_qsa_eight_heads_request = false;
     bool prompt_qsa_eight_heads = false;
@@ -1134,6 +1145,36 @@ inline std::uint32_t capability_prompt_components(const Options& options) noexce
     return prompt_moe_components(options) | (options.prompt_qsa_eight_heads ? strix::kFastPrefillQsaEightHeads : 0U);
 }
 
+inline strix::moe_w4a4::Request prompt_moe_w4a4_plan_request(const Options& options) noexcept {
+    return {options.prompt_moe_w4a4_arm, options.prompt_moe_w4a4_act_given, options.prompt_moe_w4a4_form,
+            !options.prompt_moe_w4a4_smooth.empty()};
+}
+// The identity bits of the resolved body: its form and arm (prompt_moe_w4a4 is set by the resolver of the route that
+// runs it: resolve_capability_profile for the grouped WMMA prompt MoE, resolve_fast_prefill_moe_w4a4 for the fast-prefill MoE).
+inline std::uint32_t prompt_moe_w4a4_components(const Options& options) noexcept {
+    namespace g = strix::moe_core::expert_gemm;
+    return !options.prompt_moe_w4a4 ? 0U :
+        (options.prompt_moe_w4a4_form == g::W4a4Activation::plain ? strix::kFastPrefillMoeW4a4Plain :
+         options.prompt_moe_w4a4_form == g::W4a4Activation::rot ? strix::kFastPrefillMoeW4a4Rot : strix::kFastPrefillMoeW4a4H128) |
+        (options.prompt_moe_w4a4_arm == g::W4a4Arm::p2 ? strix::kFastPrefillMoeW4a4P2 :
+         options.prompt_moe_w4a4_arm == g::W4a4Arm::p3 ? strix::kFastPrefillMoeW4a4P3 : 0U);
+}
+// Resolution shared by both routes: the plan of the manifest under the request decides; the resolved form (the policy's
+// unless one was typed) is what the identity and the loader use. Returns the receipt word.
+inline std::string resolve_prompt_moe_w4a4(Options& options, const ModelManifest& manifest, bool route_runs_it, const char* no_route) {
+    options.prompt_moe_w4a4 = false;
+    if (!options.prompt_moe_w4a4_request) return {};
+    const auto plan = strix::moe_w4a4::plan(manifest, prompt_moe_w4a4_plan_request(options));
+    options.prompt_moe_w4a4 = route_runs_it && !plan.layers.empty();
+    if (options.prompt_moe_w4a4) options.prompt_moe_w4a4_form = plan.recipe.activation;
+    namespace a4 = strix::lowprec::a4;
+    options.prompt_moe_w4a4_receipt = options.prompt_moe_w4a4 ?
+        std::string(" moe_w4a4=") + std::string(strix::moe_w4a4::i4::word(options.prompt_moe_w4a4_arm)) + "-" +
+            a4::identity(strix::moe_w4a4::i4::effective(plan.recipe, a4::Projection::gate_up)).data() + "/" +
+            a4::identity(strix::moe_w4a4::i4::effective(plan.recipe, a4::Projection::down)).data() + "-unqualified" :
+        !route_runs_it ? std::string(" moe_w4a4=declined-") + no_route : std::string(" moe_w4a4=declined (") + plan.refusal + ")";
+    return options.prompt_moe_w4a4_receipt;
+}
 // The resolved prefill/decode arithmetic pair. Without --prefill-numerical-profile the prefill
 // runs the decode profile, so every existing route keeps its single-profile behaviour.
 inline strix::NumericalProfilePair numerical_profile_pair(const Options& options) noexcept {
@@ -1142,6 +1183,10 @@ inline strix::NumericalProfilePair numerical_profile_pair(const Options& options
         (strix::numerical_profile_fast_prefill(prefill) ? (options.prefill_fast_components.value_or(strix::kFastPrefillAll) |
             (options.prefill_moe_route_bf16 ? strix::kFastPrefillMoeRouteBF16 : 0U)) : 0U) |
         capability_prompt_components(options) |
+        // The W4A4 body needs the route it rides in the same set (fast_prefill_moe_w4a4_admitted).
+        (options.prompt_moe_wmma || (strix::numerical_profile_fast_prefill(prefill) &&
+            (options.prefill_fast_components.value_or(strix::kFastPrefillAll) & strix::kFastPrefillMoe) != 0U)
+            ? prompt_moe_w4a4_components(options) : 0U) |
         (options.capability_prompt_f16 & strix::kFastPrefillCapWmma)};
 }
 
@@ -4611,6 +4656,20 @@ inline Options parse_options(
         strix::envcfg::flag("STRIX_PREFILL_MOE_BF16_CODE", false, strix::EnvFlagMatch::exact);
     options.prompt_qsa_eight_heads_request =
         strix::envcfg::flag("STRIX_PREFILL_QSA_EIGHT_HEADS", false, strix::EnvFlagMatch::exact);
+    {   // Shared MoE core switches (strix/moe/expert_gemm_override.hpp), read here for the Qwen prompt route.
+        const char* body = strix::envcfg::lookup_unrecorded("STRIX_MOE_EXPERT_GEMM");
+        options.prompt_moe_w4a4_request = body != nullptr && std::string_view(body) == "w4a4";
+        const char* act = strix::envcfg::lookup_unrecorded("STRIX_MOE_W4A4_ACT");
+        bool ok = true;
+        options.prompt_moe_w4a4_form = strix::moe_core::expert_gemm::parse_w4a4_activation(act ? act : "", ok,
+            options.prompt_moe_w4a4_act_given);
+        if (!ok) throw std::invalid_argument("STRIX_MOE_W4A4_ACT must be policy, rot (or g32), h128 (or h32) or plain");
+        const char* arm = strix::envcfg::lookup_unrecorded("STRIX_MOE_W4A4_ARM");
+        options.prompt_moe_w4a4_arm = strix::moe_core::expert_gemm::parse_w4a4_arm(arm ? arm : "", ok);
+        if (!ok) throw std::invalid_argument("STRIX_MOE_W4A4_ARM must be p1, p2 or p3");
+        const char* smooth = strix::envcfg::lookup_unrecorded("STRIX_MOE_W4A4_SMOOTH");
+        options.prompt_moe_w4a4_smooth = smooth ? smooth : "";
+    }
     options.capability_prompt_f16_request =
         qwen_lever::parse_prompt_f16_switch(strix::envcfg::text("STRIX_QWEN_CAPABILITY_PROMPT_F16"));
     options.capability_prompt_q8_bf16_request =
@@ -4779,6 +4838,8 @@ inline OptimizationProfileResolution resolve_capability_profile(
         if (options.prompt_qsa_eight_heads_request)
             result.prompt_capability_receipt += options.prompt_qsa_eight_heads ?
                 " qsa_eight_heads=fp16-v1-candidate" : " qsa_eight_heads=declined";
+        // The integer W4A4 body rides that route: same tiers, and only where the loader will build images.
+        result.prompt_capability_receipt += resolve_prompt_moe_w4a4(options, manifest, options.prompt_moe_wmma, "no-wmma-prompt-moe");
         options.capability_prompt_f16 = 0;
         options.capability_prompt_f16_receipt.clear();
         const bool q8_bf16 = !prefill_master_off && options.capability_prompt_q8_bf16_request &&

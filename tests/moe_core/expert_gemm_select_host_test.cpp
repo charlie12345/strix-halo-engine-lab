@@ -45,9 +45,15 @@ int main() {
         // EXACT never selects a body, whatever the override.
         check(g::select(g::ExpertWeights::nvfp4, sm120, rows, false, g::Override::w4a4) == g::Body::incumbent, "exact", rows);
         // No body: other backends, and formats without a block-scaled body (MXFP8 coda, GGUF, EXL3).
-        for (const auto caps : {sm90, rdna35})
-            check(g::select(g::ExpertWeights::nvfp4, caps, rows, true, g::Override::w4a4) == g::Body::incumbent,
-                  "nvfp4 other backend", rows);
+        check(g::select(g::ExpertWeights::nvfp4, sm90, rows, true, g::Override::w4a4) == g::Body::incumbent, "nvfp4 other backend", rows);
+        // RDNA: NVFP4 / MXFP8 banks take the integer W4A4 body on prefill launches only, and only when asked.
+        for (const auto weights : {g::ExpertWeights::nvfp4, g::ExpertWeights::mxfp8}) {
+            check(g::select(weights, rdna35, rows, true, g::Override::w4a4) == (small ? g::Body::incumbent : g::Body::grouped_iu4a4),
+                  "rdna integer body: explicit, prefill only", rows);
+            check(g::select(weights, rdna35, rows, true) == g::Body::incumbent && g::select(weights, rdna35, rows, g::Tier::turbo) == g::Body::incumbent,
+                  "rdna integer body is opt-in in every tier", rows);
+            check(g::select(weights, rdna35, rows, false, g::Override::w4a4) == g::Body::incumbent, "rdna exact", rows);
+        }
         for (const auto weights : {g::ExpertWeights::gguf_kquant, g::ExpertWeights::gguf_iq, g::ExpertWeights::exl3_trellis})
             check(g::select(weights, sm120, rows, true, g::Override::w4a4) == g::Body::incumbent, "unsupported format", rows);
         // MXFP8 coda banks: small-M / mid body opt-in, prefill incumbent, never EXACT, never off sm_120.

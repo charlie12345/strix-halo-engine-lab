@@ -396,7 +396,9 @@ void validate_numerical_catalog_config(const ModelContract& model, const HipLaun
     if (config.dense_a8 != numerical_profile_dense_a8(config.numerical_profile))
         throw std::invalid_argument("HIP catalog dense A8 recipe differs from typed numerical profile");
     const std::uint32_t fast_profile_components =
-        config.fast_prefill_components & ~(kFastPrefillCapabilityMoe | kFastPrefillQsaEightHeads);
+        config.fast_prefill_components & ~(kFastPrefillCapabilityMoe | kFastPrefillQsaEightHeads | kFastPrefillMoeW4a4);
+    if (!fast_prefill_moe_w4a4_admitted(config.fast_prefill_components))
+        throw std::invalid_argument("HIP catalog W4A4 prompt MoE requires the grouped WMMA prompt MoE or the fast-prefill MoE, one form and at most one arm");
     if (!moe_kquant_prefill_components_admitted(config.fast_prefill_components) ||
         (fast_profile_components != 0U) != numerical_profile_fast_prefill(config.numerical_profile) ||
         (fast_profile_components & ~kFastPrefillKnown) != 0U)

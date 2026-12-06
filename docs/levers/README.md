@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1882. Undocumented: 961. Unreferenced candidates: 207.
+Switches: 1886. Undocumented: 959. Unreferenced candidates: 199.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -125,7 +125,6 @@ Removal candidates, not proven dead.
 - `STRIX_MM_SP4_PACK`
 - `STRIX_MM_XB_CHECK_WARM`
 - `STRIX_MM_XB_CHECK_WARM_O`
-- `STRIX_MOE_COHORT_GROUPED`
 - `STRIX_MOE_CUDA_NVFP4_TILES`
 - `STRIX_MOE_CUDA_SMALL_UNION`
 - `STRIX_MOE_EXL3_DOWN_V128`
@@ -137,9 +136,6 @@ Removal candidates, not proven dead.
 - `STRIX_MOE_R1_WIDE_ROWS`
 - `STRIX_MOE_ROUTE_INLINE`
 - `STRIX_MTP_DIAG_ROWS`
-- `STRIX_MTP_FLASH_CONFIDENCE`
-- `STRIX_MTP_FLASH_VOCAB`
-- `STRIX_MTP_VERIFY_WIDTH_PROOF`
 - `STRIX_MTP_WIDE_ANCHOR`
 - `STRIX_PAGED_KV_FUSED_STORE`
 - `STRIX_PAIR_FAILURE_NOTICE`
@@ -147,7 +143,6 @@ Removal candidates, not proven dead.
 - `STRIX_PAIR_SEAM_RECHECK`
 - `STRIX_PREFILL_INTERMEDIATE_FALLBACK`
 - `STRIX_PREFILL_LONGEST_FIRST`
-- `STRIX_PREFILL_MOE_BF16_CODE_TILE`
 - `STRIX_PREFILL_PLE_FUSED_HISTORY`
 - `STRIX_PREFILL_PLE_STAGE_HASH_ASYNC`
 - `STRIX_PREFILL_POST_CONV_RESIDUAL`
@@ -162,7 +157,6 @@ Removal candidates, not proven dead.
 - `STRIX_QPF2K_GDN_CORE16_MIN_ROWS`
 - `STRIX_QPF2K_GDN_CORE16_RASTER`
 - `STRIX_QPF2K_GDN_PROJECTION_CONV`
-- `STRIX_QPF2K_MOE_SKEW128`
 - `STRIX_QRTX_DENSE_CARVEOUT`
 - `STRIX_QRTX_DENSE_T2_NS`
 - `STRIX_QRTX_GDN_REPLAY`
@@ -178,7 +172,6 @@ Removal candidates, not proven dead.
 - `STRIX_QWEN_PACKED_GDN_GROUPED`
 - `STRIX_QWEN_PAIR_LOGITS_DIGEST`
 - `STRIX_QWEN_PF_PIPE_PEER`
-- `STRIX_QWEN_PF_PIPE_RANK`
 - `STRIX_QWEN_PREFILL_LOWBIT_PLAN`
 - `STRIX_RESIDENT_ATTENTION_WEIGHT_RECEIPT`
 - `STRIX_RESIDENT_BATCHED_HEAD`
@@ -192,7 +185,6 @@ Removal candidates, not proven dead.
 - `STRIX_RESIDENT_PREFILL_PINNED`
 - `STRIX_RESIDENT_PREFILL_RECEIPT`
 - `STRIX_RESIDENT_VERIFY_HEAD_ROWS`
-- `STRIX_RTX_IMPORT_PARKED`
 - `STRIX_SERVE_BATCH_SAMPLE_ROWS`
 - `STRIX_SERVE_BLOCK_VERIFY_DENSE`
 - `STRIX_SERVE_BLOCK_VERIFY_HEAD`
@@ -1173,7 +1165,7 @@ Removal candidates, not proven dead.
 | `STRIX_IU4_ROW_REDUCTION` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_IU4_ROW_REUSE` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_IU4_SCALAR_X` | flag | on | unclassified | **UNDOCUMENTED** |
-| `STRIX_IU4_TAP_DIR` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_IU4_TAP_DIR` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_LM_HEAD_COHORT_LEAN` | flag | off | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_LM_HEAD_FUSED_GREEDY` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_LM_HEAD_ROWS_GREEDY` | flag | on | unclassified | `docs/getting-started/engine-reference.md` |
@@ -1369,6 +1361,7 @@ Removal candidates, not proven dead.
 | `STRIX_MOE_EXPERTS_NVFP4` | text | site | profile | `docs/engine/lowbit-calibration.md` |
 | `STRIX_MOE_EXPERTS_NVFP4_CACHE_DIR` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_MOE_EXPERTS_SP3` | text | site | profile | `docs/engine/lowbit-calibration.md` |
+| `STRIX_MOE_EXPERT_GEMM` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_MOE_GATEUP_CHUNK` | text | site | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_MOE_GROUPED_DECODE` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_MOE_GROUPED_WHOLE_EXPERT` | flag | off | unclassified | **UNDOCUMENTED** |
@@ -1376,7 +1369,7 @@ Removal candidates, not proven dead.
 | `STRIX_MOE_I4_CHAIN` | text | site | unclassified | `docs/minimax-grouped-prefill.md` |
 | `STRIX_MOE_I4_CHAIN_GSAVE` | text | site | unclassified | `docs/minimax-grouped-prefill.md` |
 | `STRIX_MOE_PREFILL_CSR_PUBLISH` | flag | off | unclassified | **UNDOCUMENTED** |
-| `STRIX_MOE_PROMPT_PASS_ROWS` | choice | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_MOE_PROMPT_PASS_ROWS` | choice | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_MOE_R16_PROJECT_G` | text | site | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_MOE_R1_CANONICAL_LANES` | flag | on | unclassified | `docs/optimizations.json` |
 | `STRIX_MOE_R1_DOWN_PAIR` | flag | on | unclassified | **UNDOCUMENTED** |
@@ -1394,6 +1387,9 @@ Removal candidates, not proven dead.
 | `STRIX_MOE_ROUTE_VALIDATE_FUSED` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_MOE_ROUTE_WAVE_GRID` | flag | off | exact | `docs/optimizations.json` |
 | `STRIX_MOE_TAIL` | flag | site | unclassified | `docs/models/inkling2-mini/README.md` |
+| `STRIX_MOE_W4A4_ACT` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
+| `STRIX_MOE_W4A4_ARM` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
+| `STRIX_MOE_W4A4_SMOOTH` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_MTP_ACTIVE_ROWS` | number | site | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_MTP_BATCH_JOINT` | flag | off | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_MTP_BATCH_LOG` | text | site | diagnostic | `docs/engine/scheduling/joint-serving-windows.md` |

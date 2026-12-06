@@ -29,6 +29,9 @@
 #include "strix/dispatch_resources.hpp"
 #include "strix/known_window_cohort.hpp"
 #include "moe_core/decode_schedule.hpp"
+#include "moe_core/expert_gemm_select.hpp"
+#include "moe_core/grouped_iu4_g64.hpp"
+#include "strix/hip_arch_caps.hpp"
 #include "strix/prepared_tensor_views.hpp"
 #include "strix/hip_setup_quiescence.hpp"
 #ifdef STRIX_BUILD_MOE_BATCHED_ACTIVATION_DIAGNOSTIC
@@ -3091,7 +3094,30 @@ struct KnownMoePrefillPrepared {
     KnownMoePrefillDevice device;
     std::uint32_t clear_words = 0, down_type = 0;
     const unsigned char *gate = nullptr, *up = nullptr, *down = nullptr;
+    const ModelRuntimeBinding* model = nullptr;  // the resident weights of the rows (W4A4 expert images)
 };
+#ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
+// The integer W4A4 body of a routed prefill step: one decision of the shared expert GEMM table (format x backend x
+// regime, explicit override) plus the resident image of the layer; anything missing keeps the incumbent (decline recorded).
+static const moe_core::grouped_iu4_g64::LayerImage* routed_w4a4_image(const HipMoeExpertsLauncherConfig& config,
+    const ModelRuntimeBinding* model, const unsigned char* gate, const unsigned char* up, const unsigned char* down,
+    unsigned experts, unsigned hidden, unsigned intermediate, unsigned rows, const char* incumbent) {
+    namespace g = moe_core::expert_gemm;
+    if (!config.prompt_moe_w4a4) return nullptr;
+    const auto caps = lowprec::capabilities(lowprec::device_for_gfx(hip::arch::detail::current_device_caps().arch));
+    const auto body = g::select(g::ExpertWeights::gguf_kquant, caps, rows, g::Tier::fast, g::Override::w4a4);
+    const auto* images = model ? model->moe_w4a4.get() : nullptr;
+    const auto* image = body == g::Body::grouped_iu4a4 && images
+        ? images->find(reinterpret_cast<std::uintptr_t>(gate), reinterpret_cast<std::uintptr_t>(up),
+              reinterpret_cast<std::uintptr_t>(down), experts, hidden, intermediate) : nullptr;
+    if (!image)
+        profile::record_decline({std::string(g::kOverrideEnv), "w4a4", incumbent, profile::DeclineOrigin::backend, "",
+                                 std::string("phase=prefill ") + (body != g::Body::grouped_iu4a4 ? "no table row for this backend / row count" :
+                                     !images ? "no W4A4 image loaded" : "no image of this layer")},
+                                std::cerr);
+    return image;
+}
+#endif
 KnownMoePrefillPrepared prepare_known_moe_prefill(std::span<const ExecutionDispatchContext> rows,
     const HipMoeExpertsLauncherConfig& config, const q51_known_rows::Workspace& window,
     const q51_known_rows::Workspace& prefill, bool shared_admission = true) {
@@ -3278,6 +3304,7 @@ KnownMoePrefillPrepared prepare_known_moe_prefill(std::span<const ExecutionDispa
     const auto ptr = [&](std::uint64_t offset) { return reinterpret_cast<unsigned*>(prefill.memory.arena_base + offset); };
     r.csr = {ptr(layout.header), ptr(layout.offsets), ptr(layout.touched), ptr(layout.rows), ptr(layout.slots),
         ptr(layout.batch_experts), ptr(layout.batch_begins)};
+    out.model=first.resources->model_weights;
     if (const auto& prepared=first.resources->model_weights->qwen_moe_prepared;
         prepared && prepared->model_hash==first.resources->model_weights->model_content_identity) {
         out.direct_b=prepared;
@@ -3342,12 +3369,21 @@ void known_moe_prefill_enqueue(std::uint32_t count, const HipMoeExpertsLauncherC
     if (prune && (!config.prefill_f16wmma || gsq || prefill_merge_commit(gsq) != 1U))
         throw std::invalid_argument("MoE route prune requires fast DA16 prefill and MC=1");
     moe_q4k_a8::known_rows::set_prefill_route_prune(prune ? config.prefill_moe_route_prune : strix::moe_core::RoutePrune{});
+    // The integer W4A4 body of the shared expert GEMM table on this route (STRIX_MOE_EXPERT_GEMM=w4a4): a layer with a
+    // resident image runs it (raw slot dots as every other form, then the base ordered merge); route BF16 / I8, route
+    // prune and a gate / up only image outside the K-quant envelope keep the FP16 kernels.
+    const moe_core::grouped_iu4_g64::LayerImage* w4a4 = nullptr;
+    if (config.prompt_moe_w4a4 && config.prefill_f16wmma && !gsq && !rows.route_bf16 && !prune) {
+        w4a4 = routed_w4a4_image(config, p.model, p.gate, p.up, p.down, p.request.shape.experts, p.request.shape.hidden,
+            p.request.shape.rows, count, "fast-prefill FP16 kernels");
+        if (w4a4 && !moe_q4k_a8::known_rows::prefill_w4a4_route(p.request, count, p.down_type, 3, w4a4->down_a4)) w4a4 = nullptr;
+    }
     try {
         moe_q4k_a8::known_rows::enqueue_prefill(p.request, rows, count, p.clear_words, p.gate, p.up, p.down_type, p.down, stream,
-            config.prefill_f16wmma ? 3 : -1, p.direct);
+            config.prefill_f16wmma ? 3 : -1, w4a4 ? moe_q4k_a8::known_rows::DirectBOperands{} : p.direct, w4a4);
         // STRIX_QPF2K_SCHED bit 64: a stage hook the call's path did not reach runs here, before the merge.
         moe_q4k_a8::known_rows::prefill_stage_reached(3U, stream);
-        if(p.direct_b) {
+        if(p.direct_b && !w4a4) {
             const bool ran=moe_q4k_a8::known_rows::prefill_direct_b_ran();
             if(ran)++p.direct_b->engaged;else ++p.direct_b->declined;
             p.direct_b->reason=moe_q4k_a8::known_rows::prefill_direct_b_reason();
@@ -3755,6 +3791,12 @@ void exact_known_rows_enqueue(const HipMoeExpertsLauncherConfig& config, const E
 // completion Summary of the last min(count, 8) rows; the envelope's row statuses fold into its status word, published
 // as the exact chain publishes it (nonzero fails closed).
 #ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
+// The integer W4A4 g64 body of a prompt step: one decision of the shared expert GEMM table (format x backend x regime,
+// explicit override) plus the layer's resident image; anything missing keeps the K-quant envelope (decline recorded).
+static const moe_core::grouped_iu4_g64::LayerImage* prompt_w4a4_image(const HipMoeExpertsLauncherConfig& config,
+    const ModelRuntimeBinding* model, const moe_q4k_a8::known_rows::KQuantPromptRows& p) {
+    return routed_w4a4_image(config, model, p.gate, p.up, p.down, p.experts, p.hidden, p.intermediate, p.rows, "K-quant FP16 envelope");
+}
 static moe_q4k_a8::known_rows::KQuantPromptRows kquant_prompt_rows(const HipMoeExpertsLauncherConfig& config,
     const ExactKnownRows& x, std::uint32_t count) {
     const auto& t = x.rows.front().tensors;
@@ -3796,6 +3838,8 @@ void moe_experts_known_prefill_exact_rows_launch(std::span<const ExecutionDispat
     const auto x = prepare_exact_known_rows(rows, config, window, serial, true);
 #ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
     auto p = kquant_prompt_rows(config, x, count);
+    if (strix::q4k_a8_runtime_enabled() && config.prompt_kquant_wmma)
+        p.w4a4 = prompt_w4a4_image(config, rows.front().resources->model_weights, p);
     if (!strix::q4k_a8_runtime_enabled() || !config.prompt_kquant_wmma || !kquant_prompt_selected(config, p)) { exact_known_rows_enqueue(config, x, count, 0U); return; }
     const auto stream = hip_execution_stream();
     check_hip(hipPeekAtLastError(), "prompt MoE WMMA stale error");

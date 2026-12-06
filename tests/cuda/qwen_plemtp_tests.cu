@@ -222,7 +222,7 @@ static void test_ple_gather(const std::string& gguf_path) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Q8_0 projection: literal host reference of project_wave8_q8_bf16_to_fp32_rows_kernel (hip_ple_launcher.hip:496-538).
+// Q8_0 projection: literal host reference of project_wave8_bf16_to_fp32_rows_kernel<q8_0> (hip_ple_launcher.hip:496-538).
 static std::vector<float> ref_project(const std::vector<std::uint16_t>& x, std::uint32_t rows, std::uint32_t stride,
     const std::vector<std::uint8_t>& w, std::uint32_t width, std::uint32_t outputs) {
     std::vector<float> out(static_cast<size_t>(rows) * outputs);

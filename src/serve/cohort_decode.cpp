@@ -3294,7 +3294,9 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         const auto unit = plan.prompt.front().rows ? plan.prompt.front().rows : units[0];
         const std::uint64_t head_rows = group_window != 0U ? group_window : burst_follow && wide ? full_slice : unit;
         // Beyond the one-pass window the legacy executor may offer several
-        // physical passes. Beside decode the ordinary group uses one slice.
+        // physical passes. Beside decode the ordinary group uses one slice; a decoding group
+        // (decoding_group_rows) takes the passes like a burst. A failed group fails all its members, as a
+        // multi-pass cold burst does (only the one-pass burst narrows and retries).
         const std::uint64_t passes = wide ? capacity.passes : 1U;
         const std::uint64_t wanted = group_window != 0U ? group_window : burst_follow && wide
             ? std::uint64_t{full_slice} * passes : decoding_group
@@ -3376,7 +3378,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             constexpr std::uint32_t kPackingLookahead = 4U;
             if (const char* why = plan_prefill_group(candidates, policy, frozen ? frozen->prefill : PrefillGroupCost{},
                     prefill_ms_left, capacity, group,
-                    rolling || one_pass_burst || decoding_group ? kPackingLookahead : 0U);
+                    rolling || one_pass_burst || (decoding_group && wide) ? kPackingLookahead : 0U);
                 why != nullptr && candidates.size() > 1U && round.reported_group_refusals.emplace(why).second)
                 report_prefill_group_refusal(why, config_.prompt_group.requested_grouping());
             // A final member can lack company after packing a burst into physical

@@ -361,7 +361,7 @@
 {"src/moe_core/short_persistent_plan.hpp", 0x6eaf82c14078e04dULL},
 {"src/moe_core/slot_owner_join.hpp", 0x7f24317cb1a9bc75ULL},
 {"src/moe_core/split_trellis_kernels.hpp", 0xa7a1618abe954b34ULL},
-{"src/serve/cohort_decode.cpp", 0x71ee1af703faa63fULL},
+{"src/serve/cohort_decode.cpp", 0xf803d17993ade0b3ULL},
 {"src/serve/cohort_lane_store.cpp", 0x065fdaa78a1478e9ULL},
 {"src/serve/cohort_passes.cpp", 0xad196b2365ffa350ULL},
 {"src/serve/cohort_session.cpp", 0x013f937d92b9e606ULL},

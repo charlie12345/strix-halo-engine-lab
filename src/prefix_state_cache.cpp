@@ -310,14 +310,20 @@ std::vector<std::shared_ptr<const PrefixCacheCheckpoint>> PrefixStateCache::insp
         result.push_back(entries_.at(d).checkpoint);
     return result;
 }
-std::shared_ptr<const PrefixCacheCheckpoint> PrefixStateCache::query(std::uint64_t scope, const EntryRank& rank, bool touch) {
+std::shared_ptr<const PrefixCacheCheckpoint> PrefixStateCache::query(std::uint64_t scope, const EntryRank& rank,
+    bool touch, bool oldest_first) {
     std::lock_guard lock(mutex_);
     auto best = entries_.end();
     std::uint64_t score = 0;
-    for (auto i = entries_.begin(); i != entries_.end(); ++i) {
-        if (i->second.checkpoint->retention.scope != scope) continue;
+    const auto consider = [&](auto i) {
+        if (i->second.checkpoint->retention.scope != scope) return;
         const auto n = rank(*i->second.checkpoint);
         if (n > score) { score = n; best = i; }
+    };
+    if (oldest_first) {
+        for (const auto& digest : lru_) consider(entries_.find(digest));
+    } else {
+        for (auto i = entries_.begin(); i != entries_.end(); ++i) consider(i);
     }
     if (best == entries_.end()) return {};
     if (touch) touch_locked(best->second);
@@ -351,7 +357,8 @@ bool PrefixStateCache::retention_room_locked(const PrefixEntryPolicy& p, std::ui
     for (const auto& [d,e] : entries_) {
         (void)d;
         const auto& c = *e.checkpoint;
-        if (c.retention.scope != p.scope || !e.protected_entry) continue;
+        if (c.retention.scope != p.scope ||
+            (!e.protected_entry && !(p.pin_leases && e.checkpoint.use_count() != 1))) continue;
         if ((!replacement.empty() && c.replacement == replacement) || (!keep.empty() && c.keep == keep)) return false;
         if (c.charge > UINT64_MAX - protected_bytes) return false;
         protected_bytes += c.charge; ++protected_count;
@@ -374,7 +381,8 @@ bool PrefixStateCache::reclaim_one_locked(std::optional<std::uint64_t> scope, st
             (!protected_name.empty() && c.name == protected_name)) continue;
         // Physical slab owners cannot be reclaimed while their backing is leased.
         // Generic lookups may be evicted: their lease stays charged in the ledger.
-        if (!c.retention.scope && payload_pool_ && i->second.checkpoint.use_count() != 1) continue;
+        if ((c.retention.pin_leases || (!c.retention.scope && payload_pool_)) &&
+            i->second.checkpoint.use_count() != 1) continue;
         const auto owner = c.retention.scope;
         if (victims) victims->push_back(c.name);
         erase_locked(d, true);
@@ -384,13 +392,18 @@ bool PrefixStateCache::reclaim_one_locked(std::optional<std::uint64_t> scope, st
     }
     return false;
 }
-void PrefixStateCache::remove(std::uint64_t scope, const EntryPredicate& predicate) noexcept {
+std::size_t PrefixStateCache::remove(std::uint64_t scope, const EntryPredicate& predicate, bool unleased_only) noexcept {
     std::lock_guard lock(mutex_);
+    std::size_t removed = 0;
     for (auto i = entries_.begin(); i != entries_.end();) {
         const auto current = i++;
-        if (current->second.checkpoint->retention.scope == scope && predicate(*current->second.checkpoint))
+        const auto& c = current->second.checkpoint;
+        if (c->retention.scope == scope && (!unleased_only || c.use_count() == 1) && predicate(*c)) {
             erase_locked(current->first);
+            ++removed;
+        }
     }
+    return removed;
 }
 bool PrefixStateCache::unpin(std::uint64_t scope, const std::string& keep) {
     std::lock_guard lock(mutex_);
@@ -428,9 +441,11 @@ bool PrefixStateCache::retain(std::shared_ptr<PrefixCacheCheckpoint> value, bool
         !value->segments.empty() || !value->metadata.empty() ||
         !value->producer_certificate.empty() || !retention_room_locked(p, value->charge, value->replacement, value->keep)) return false;
     auto duplicate = entries_.end();
-    for (auto i = entries_.begin(); i != entries_.end(); ++i)
-        if (i->second.checkpoint->retention.scope == p.scope &&
-            i->second.checkpoint->replacement == value->replacement) { duplicate = i; break; }
+    if (!value->replacement.empty()) {
+        for (auto i = entries_.begin(); i != entries_.end(); ++i)
+            if (i->second.checkpoint->retention.scope == p.scope &&
+                i->second.checkpoint->replacement == value->replacement) { duplicate = i; break; }
+    }
     if (duplicate != entries_.end() && !replace) return false;
     // Freeze/allocate incoming control storage before deleting any old value.
     auto lease = std::make_shared<RetentionLease>(); lease->ledger = ledger_;
@@ -1262,7 +1277,9 @@ void PrefixStateCache::evict_to_budget_locked(std::uint64_t reserve, const Prefi
             for (const auto& d : lru_) {
                 auto i = entries_.find(d);
                 const auto& c = *i->second.checkpoint;
-                if (c.retention.scope && !c.chain_retention && !i->second.protected_entry && !i->second.queue_refs && (protected_name.empty() || c.name != protected_name)) {
+                if (c.retention.scope && !c.chain_retention && !i->second.protected_entry && !i->second.queue_refs &&
+                    (!c.retention.pin_leases || i->second.checkpoint.use_count() == 1) &&
+                    (protected_name.empty() || c.name != protected_name)) {
                     generic = i; break;
                 }
             }

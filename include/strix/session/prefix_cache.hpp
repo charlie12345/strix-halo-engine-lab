@@ -85,6 +85,8 @@ struct Policy {
   // RAM/entry budget covers ordinary entries and protected completed turns.
   // Legacy sole-oversize and token-charge exemptions cannot bypass this bound.
   bool completed_turns = false;
+  // Retained physical resources can require leases to exclude eviction.
+  bool pin_leases = false;
 };
 
 // This cache accepts fully consumed checkpoints only: pending anchors are
@@ -103,6 +105,12 @@ public:
   PrefixCache& operator=(const PrefixCache&) = delete;
   [[nodiscard]] const std::shared_ptr<PrefixStateCache>& owner() const noexcept { return owner_; }
   bool admit(std::shared_ptr<const PrefixSnapshot>, PrefixStateCache::Reservation* = nullptr);
+  // A family with a validated native snapshot supplies its known allocation
+  // size and match function. Equal match scores use the oldest eligible entry.
+  bool admit_owned(std::shared_ptr<const void>, std::uint64_t bytes);
+  using OwnedRank = std::function<std::uint64_t(const void*)>;
+  [[nodiscard]] std::shared_ptr<const void> lookup_owned(const OwnedRank&) const;
+  std::size_t evict_unpinned_owned() noexcept;
   bool admit_resident(const KvStore&, KvHandle, std::span<const std::uint32_t>, const Identity&,
                       std::uint64_t reply_rows = 0);
   [[nodiscard]] ResidentHit lookup_resident(const KvStore&, std::span<const std::uint32_t>,
@@ -173,7 +181,7 @@ public:
   // Concurrent/restore readers retain this immutable lease across eviction.
   [[nodiscard]] std::shared_ptr<const PrefixCacheCheckpoint> lease(const std::string&) const;
   void touch(const std::string&);
-  void erase(const std::string&);
+  void erase(const std::string&) noexcept;
   bool put(const std::string&, Bytes, PrefixStateCache::Reservation* = nullptr);
   // Keep the caller's payload-plus-index charge for replayed retention
   // policies. The ledger also records the actual encoded allocation.

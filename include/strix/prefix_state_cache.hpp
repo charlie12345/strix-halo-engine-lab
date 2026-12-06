@@ -33,7 +33,7 @@ namespace session { struct PrefixSnapshot; struct ResidentPrefix; }
 // The sole-oversize exception is for legacy prompt snapshots only.
 struct PrefixEntryPolicy {
     std::uint64_t scope = 0, max_bytes = 0, max_entries = 0;
-    bool fifo = false, sole_oversize = false;
+    bool fifo = false, sole_oversize = false, pin_leases = false;
 };
 
 // Block-boundary prefix state cache (see docs/engine/serving/prefix-state-cache.md).
@@ -342,12 +342,12 @@ public:
     using EntryPredicate = std::function<bool(const PrefixCacheCheckpoint&)>;
     using EntryRank = std::function<std::uint64_t(const PrefixCacheCheckpoint&)>;
     [[nodiscard]] std::shared_ptr<const PrefixCacheCheckpoint> query(std::uint64_t scope,
-        const EntryRank&, bool touch = true);
+        const EntryRank&, bool touch = true, bool oldest_first = false);
     [[nodiscard]] std::vector<std::shared_ptr<const PrefixCacheCheckpoint>> inspect(std::uint64_t scope) const;
     bool retain(std::shared_ptr<PrefixCacheCheckpoint>, bool replace, Reservation* = nullptr,
         std::vector<std::string>* victims = nullptr);
     bool retention_room(const PrefixEntryPolicy&, std::uint64_t, std::string_view replacement = {}, std::string_view keep = {}) const;
-    void remove(std::uint64_t scope, const EntryPredicate&) noexcept;
+    std::size_t remove(std::uint64_t scope, const EntryPredicate&, bool unleased_only = false) noexcept;
     bool unpin(std::uint64_t scope, const std::string&);
     bool reclaim(std::uint64_t scope, const std::function<bool(std::uint64_t)>&,
         const std::optional<std::string>& protected_name = {});

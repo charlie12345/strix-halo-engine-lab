@@ -81,7 +81,7 @@ PrefixCache::PrefixCache(Policy policy, std::shared_ptr<PrefixStateCache> owner)
 PrefixCache::~PrefixCache() { owner_->remove(scope_, [](const auto&) { return true; }); }
 PrefixEntryPolicy PrefixCache::retention(bool strict) const {
   return {scope_, policy_.max_bytes, policy_.max_entries, policy_.eviction == EvictionPolicy::fifo,
-      !strict && !policy_.completed_turns && policy_.retain_one_oversize};
+      !strict && !policy_.completed_turns && policy_.retain_one_oversize, policy_.pin_leases};
 }
 std::size_t PrefixCache::size() const noexcept { return owner_->entry_count(scope_); }
 bool PrefixCache::room(std::uint64_t total, const TurnMetadata* turn) const {
@@ -142,6 +142,25 @@ bool PrefixCache::admit(std::shared_ptr<const PrefixSnapshot> snapshot, PrefixSt
     entry->replacement = "prefix:" + model_content_identity_hex(sha256_bytes(key));
   }
   return owner_->retain(std::move(entry), turn || policy_.replace_duplicates, credit);
+}
+
+bool PrefixCache::admit_owned(std::shared_ptr<const void> value, std::uint64_t bytes) {
+  if (!policy_.enabled || !policy_.store || !value) return false;
+  auto entry = std::make_shared<PrefixCacheCheckpoint>();
+  entry->retention = retention(true);
+  attach_owned(*entry, std::move(value), bytes);
+  return owner_->retain(std::move(entry), false);
+}
+std::shared_ptr<const void> PrefixCache::lookup_owned(const OwnedRank& rank) const {
+  if (!policy_.enabled) return {};
+  const auto entry = owner_->query(scope_, [&](const auto& c) {
+    const auto* payload = c.owned_payload();
+    return payload ? rank(payload) : 0;
+  }, true, true);
+  return entry ? std::shared_ptr<const void>(entry, entry->owned_payload()) : nullptr;
+}
+std::size_t PrefixCache::evict_unpinned_owned() noexcept {
+  return owner_->remove(scope_, [](const auto& c) { return c.opaque_payload; }, true);
 }
 
 bool PrefixCache::admit_resident(const KvStore& store, KvHandle source,
@@ -285,17 +304,20 @@ std::vector<std::string> NamedStateCache::names() const {
 void NamedStateCache::touch(const std::string& id) {
   (void)owner_->query(policy_.scope, [&](const auto& c) -> std::uint64_t { return c.name == id ? 1 : 0; });
 }
-void NamedStateCache::erase(const std::string& id) { owner_->remove(policy_.scope, [&](const auto& c) { return c.name == id; }); }
+void NamedStateCache::erase(const std::string& id) noexcept {
+  const auto matches = [&](const PrefixCacheCheckpoint& c) { return c.name == id; };
+  owner_->remove(policy_.scope, std::cref(matches));
+}
 bool NamedStateCache::put(const std::string& id, Bytes value, PrefixStateCache::Reservation* staging) {
   if (!policy_.max_entries || value.size() > policy_.max_bytes) return false;
   auto c = std::make_shared<PrefixCacheCheckpoint>();
-  c->retention = policy_; c->name = id; c->replacement = id;
+  c->retention = policy_; c->name = id; c->replacement = "named:" + id;
   return owner_->retain_encoded(std::move(c), std::move(value), staging);
 }
 bool NamedStateCache::put_charged_encoded(const std::string& id, Bytes value, std::uint64_t charge) {
   if (charge < value.size() || charge > policy_.max_bytes) return false;
   auto c = std::make_shared<PrefixCacheCheckpoint>();
-  c->retention = policy_; c->name = id; c->replacement = id; c->charge = charge;
+  c->retention = policy_; c->name = id; c->replacement = "named:" + id; c->charge = charge;
   return owner_->retain_encoded(std::move(c), std::move(value));
 }
 bool NamedStateCache::put_owned(const std::string& id, std::shared_ptr<const void> value,
@@ -303,7 +325,7 @@ bool NamedStateCache::put_owned(const std::string& id, std::shared_ptr<const voi
   if (victims) victims->clear();
   if (!value || !policy_.max_entries || charge > policy_.max_bytes) return false;
   auto c = std::make_shared<PrefixCacheCheckpoint>();
-  c->retention = policy_; c->name = id; c->replacement = id;
+  c->retention = policy_; c->name = id; c->replacement = "named:" + id;
   attach_owned(*c, std::move(value), charge);
   // Retain replaces before enforcing the budget; this path never needs the
   // pre-admission reservation used by the encoded codec.

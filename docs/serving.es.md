@@ -122,6 +122,16 @@ borradores a cada carril de toda ronda por lotes de hasta 64 carriles vivos (64 
 encima; `strix-fixed-depth-band/v1` muestra `band_rows=512 max_width=64 source=env-band`. Las rondas fijas nunca
 consultan la guarda del suelo de especulacion.
 
+## Grupos de prompts junto a carriles que decodifican
+
+`STRIX_SERVE_DECODING_GROUP_ROWS=<filas>` (0 por defecto = desactivado; el programa CUDA TURBO wide fija 8192; EXACT
+nunca lo usa) permite que un grupo de prompts separado, formado mientras hay carriles decodificando, use las pasadas
+de grupo del ejecutor (pasadas x filas por miembro, como maximo `<filas>`) y hasta 64 miembros, como la rafaga en
+frio. Sin el, ese grupo contiene un solo trozo de prompt (128 filas por defecto en CUDA), y una rafaga de prompts
+cortos se prellena de uno o dos por ronda. El arranque imprime
+`strix-decoding-group/v1 rows=<n> reason=<bound|exact|rolling-prefill>`. Solo planificacion: cada miembro ejecuta su
+clase de ruta en solitario, como en cualquier grupo de prompts.
+
 ## Lecturas adicionales
 
 - [Servicio por HTTP](engine/serving/serving.md): contratos de petición, decode por batch, prefill de prompt

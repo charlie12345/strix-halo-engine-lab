@@ -6,6 +6,15 @@ Every engine ships a server. This page is the entry point: which server each eng
 expose it safely. The measured serving results stay on the model pages; the request contracts, options and gates are
 in [docs/engine/serving/serving.md](engine/serving/serving.md).
 
+Use `strix-serve --model MODEL` for a family with a linked service factory.
+The shell reads the model registry and starts the shared HTTP lifecycle around that
+adapter. `--list-models` and `--inspect` show registered entries and factory
+availability. `--family-inspect` delegates validation to the linked family.
+The CLI and server use the same profile resolver. With matching inputs, model,
+backend, tier and effective lever values, both entry points must produce the same output.
+[Shared serve shell](engine/session-layer.md#shell-build-and-inspection) ·
+[Model specifications](model-specification.md)
+
 | Engine | Server | Serving features | Measured results |
 |---|---|---|---|
 | Qwen3.8-Flash-Next | `strix-hip-decode-token --http-serve` | OpenAI/Anthropic-compatible chat, completions and stateless Responses routes; request slots sized from memory (`--http-batch N`); automatic tiled prefill (T8192 first, smaller tiles under memory pressure); decoding keeps streaming inside long prompt blocks and short requests nest into a paused long prompt; certified prefix state cache; constrained JSON, thinking budgets, logprobs, logit transforms, SSE progress; QSA MTP pool on the single runner; two replicas behind the TensorMeld router | [Qwen page](models/qwen3.8/README.md#how-fast) |

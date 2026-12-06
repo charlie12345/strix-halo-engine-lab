@@ -20,6 +20,18 @@ Solo necesitas esta página para inspeccionar una ruta, depurar o llevar el moto
 - Si falta una precondición (pack, biblioteca, memoria), el elemento se descarta y se imprime una línea en stderr.
 - Las apps de par necesitan el mismo valor en los dos ranks.
 
+## Registro de palancas
+
+La [referencia generada de palancas](levers/README.md) enumera las variables `STRIX_*`
+con sus tipos, valores por defecto o lugares donde se deciden, metadatos de tier
+y documentación. `tools/levers_registry_gen.py` actualiza esa referencia y la
+tabla compilada `levers_registry.inc` a partir del censo de variables. Modifica
+la declaración que las gobierna y regenera ambos archivos. Las filas de perfil
+gobiernan la cualificación, la admisión y los valores por tier. La CLI y el servidor
+publican los valores resueltos mediante `strix::levers`. Usa `levers::raw()` o los
+accesores de `envcfg` y consulta `--print-effective-config` para ver los valores
+que aplicó la ruta.
+
 <a id="perfiles-exacto-frente-a-fast"></a>
 
 ## Perfiles y admisión automática

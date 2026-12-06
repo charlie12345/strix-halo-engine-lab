@@ -13,6 +13,23 @@ Motores citados: Qwen (Qwen 3.8, nivel superior de `src/` e `include/strix/qwen_
 (`src/gemma4/`) y la torre de visión (`src/vision/`). "Usuarios" lista los ficheros que incluyen la cabecera
 compartida en la rama principal; es un punto de partida para leer, no un grafo de llamadas completo.
 
+## Ejecución y admisión de pesos
+
+El [catálogo de ejecución](../../include/strix/exec/catalog.hpp) describe las formas
+de operación compartidas para HIP y CUDA. El grafo TOML y los datos de familia
+aportan las etapas, tensores y estado. Los enlaces de backend eligen lanzadores y
+enlazan los búferes. Los cuerpos de los operadores viven en los directorios de
+kernels compartidos de HIP y CUDA. [Especificación del modelo](../model-specification.es.md)
+
+Los lectores de los contenedores GGUF, safetensors y Strix pack están en
+[`src/weight/readers/`](../../src/weight/readers/). La admisión compartida asigna los
+roles de tensor a sus formas y formatos de almacenamiento. `include/strix/weight/formats/`
+define la semántica de cada formato y la [tabla de capacidades de baja precisión](../../include/strix/lowprec/capability.hpp)
+describe las clases de instrucciones y los mosaicos de cada arquitectura. Una ruta
+requiere un contenedor legible, un formato admitido y una operación de backend
+compatible. Los adaptadores existentes pueden conservar sus vistas de pesos y
+compartir la lógica de lectura y admisión. [Formatos de pesos](weight-formats.md)
+
 ## Resumen
 
 | Componente | Hogar | Ficheros / tipos principales | Qué enlaza un motor | Usuarios hoy | Documentación |
@@ -63,7 +80,7 @@ k. Esa forma x16 es compartida (`X16Cols<Base>`, `enqueue_x16_tiles`, `kX16Rows`
 x FP32): MiniMax la usa en las proyecciones de índice (`STRIX_MM_PF_IDX_WMMA=1`, capas `STRIX_MM_PF_IDX_WMMA_LAYERS`,
 por defecto 40-59, opcional hasta su gate), GLM en los grupos WMMA de x de `kda_wmma::dense_group` (KDA f_a | g_a | b;
 `STRIX_GLM_PF_X16=0` = forma directa) y en sus proyecciones del indexador FAST `glm-pf-idxproj-wmma-v1`
-(`STRIX_GLM_PF_IDXPROJ_WMMA=1`, opcional hasta su gate). Kit: `STRIX_MMATTN_BENCH=wmma` en `src/minimax/attn/index_proj_tests.hip` (ABAB estricto, series `x16` / `diag` /
+(`STRIX_GLM_PF_IDXPROJ_WMMA=1`, opcional hasta su gate). Kit: `STRIX_MMATTN_BENCH=wmma` en `tools/bench/minimax/index_proj_tests.hip` (ABAB estricto, series `x16` / `diag` /
 `orders` en `STRIX_MMATTN_WMMA_SERIES`; línea de compilación en la cabecera del archivo).
 
 **Núcleo en mosaico y bucles enteros** ([`src/core/tiled_core.hpp`](../../src/core/tiled_core.hpp)). El núcleo

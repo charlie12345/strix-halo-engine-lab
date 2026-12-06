@@ -645,6 +645,34 @@ PreparedEmbedding prepare_embedding(
     return {config, output, manifest_tensor, runtime_tensor, kind};
 }
 
+namespace {
+thread_local const HipEmbedRowsOverride* embed_rows_override = nullptr;
+
+__global__ void embed_row_f32_kernel(const std::uint16_t* src, std::uint32_t width, float* dst) {
+    const auto i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < width) dst[i] = __uint_as_float(static_cast<std::uint32_t>(src[i]) << 16U);
+}
+
+// Replaces the looked-up row at `position` (output storage of the launcher) with the provided image row.
+void apply_embed_rows_override(const HipEmbeddingLauncherConfig& config, std::uint64_t position, std::uint32_t token,
+                               std::uintptr_t output) {
+    const auto* o = embed_rows_override;
+    if (o == nullptr || position < o->first_position || position - o->first_position >= o->count) return;
+    if (token != o->token) throw std::invalid_argument("image rows: the replaced position does not carry the image token");
+    if (o->width != config.hidden_size) throw std::invalid_argument("image rows: width differs from the hidden size");
+    const std::uint16_t* src = o->rows + (position - o->first_position) * o->width;
+    if (config.output == HipActivationStorage::bf16) {
+        check_hip(hipMemcpyAsync(reinterpret_cast<void*>(output), src, std::uint64_t{o->width} * 2U, hipMemcpyDeviceToDevice,
+                                 hip_execution_stream()), "image rows copy");
+    } else {
+        hipLaunchKernelGGL(embed_row_f32_kernel, dim3((o->width + 255U) / 256U), dim3(256), 0, hip_execution_stream(), src, o->width,
+                           reinterpret_cast<float*>(output));
+        check_hip(hipGetLastError(), "image rows launch");
+    }
+}
+}  // namespace
+
+
 void preflight_embedding(const ExecutionDispatchContext& context, void* user_data) {
     if (const auto* scope = current_hip_launch_context(); scope && scope->graph_capture)
         throw std::invalid_argument("known-window launcher preflight requires eager scope");
@@ -662,6 +690,7 @@ void launch_embedding(
     const auto kind = prepared.kind;
 
     if (const auto* scope = current_hip_launch_context(); scope && scope->graph_capture) {
+        if (embed_rows_override != nullptr) throw std::invalid_argument("image rows run eager only");
         if (!config.enable_device_graph_inputs || manifest_tensor.dimensions[1] != scope->vocabulary_size) {
             throw std::invalid_argument("embedding graph mode requires an exact opt-in vocabulary");
         }
@@ -680,6 +709,7 @@ void launch_embedding(
                 config,
                 context.input_token_id,
                 output);
+        apply_embed_rows_override(config, context.position, context.input_token_id, output.address);
         return;
     case HipActivationStorage::fp32:
         launch_by_weight<float>(
@@ -688,6 +718,7 @@ void launch_embedding(
             config,
             context.input_token_id,
             output);
+        apply_embed_rows_override(config, context.position, context.input_token_id, output.address);
         return;
     }
     throw std::logic_error(
@@ -740,12 +771,18 @@ bool launch_embedding_rows(std::span<const ExecutionDispatchContext> rows, void*
             row.kind != first.kind || &row.config != &first.config)
             return false;
     }
+    const auto replace = [&] {
+        for (std::size_t r = 0; r < rows.size(); ++r)
+            apply_embed_rows_override(first.config, rows[r].position, rows[r].input_token_id, first.output.address + r * pitch_bytes);
+    };
     switch (first.config.output) {
     case HipActivationStorage::bf16:
         launch_rows_by_weight<std::uint16_t>(first.kind, first.runtime_tensor, first.config, rows, first.output.address, pitch_bytes / element);
+        replace();
         return true;
     case HipActivationStorage::fp32:
         launch_rows_by_weight<float>(first.kind, first.runtime_tensor, first.config, rows, first.output.address, pitch_bytes / element);
+        replace();
         return true;
     }
     throw std::logic_error("unreachable embedding output storage");
@@ -1148,4 +1185,10 @@ void launch_hip_embedding_device_row(const HipEmbeddingTable& table, HipActivati
     });
 }
 
+ScopedHipEmbedRows::ScopedHipEmbedRows(const HipEmbedRowsOverride& rows) {
+    if (embed_rows_override != nullptr) throw std::logic_error("image rows: nested scope");
+    if (rows.rows == nullptr || rows.count == 0 || rows.width == 0) throw std::invalid_argument("image rows: empty override");
+    embed_rows_override = &rows;
+}
+ScopedHipEmbedRows::~ScopedHipEmbedRows() { embed_rows_override = nullptr; }
 }  // namespace strix

@@ -93,4 +93,23 @@ void launch_hip_embedding_device_row(const HipEmbeddingTable& table, HipActivati
 void launch_hip_mtp_embedding_rows_to(const MtpNativeContext&,std::span<const std::uint32_t> tokens,
     std::span<std::uint16_t* const> outputs,void* stream);
 
+
+// Image prompts: while a scope lives on this thread, the token-embedding launches of the compiled execution replace
+// the looked-up row of every position p in [first_position, first_position + rows) with provided row
+// p - first_position (device BF16 [rows][width], the projected image rows; exact in both output storages). Each
+// replaced position must carry `token` (the image placeholder id). Eager only: a graph-captured embedding refuses the
+// scope. Text-only runs never open one, and their launches are unchanged.
+struct HipEmbedRowsOverride {
+    const std::uint16_t* rows = nullptr;
+    std::uint64_t first_position = 0;
+    std::uint32_t count = 0, width = 0, token = 0;
+};
+class ScopedHipEmbedRows {
+public:
+    explicit ScopedHipEmbedRows(const HipEmbedRowsOverride& rows);
+    ~ScopedHipEmbedRows();
+    ScopedHipEmbedRows(const ScopedHipEmbedRows&) = delete;
+    ScopedHipEmbedRows& operator=(const ScopedHipEmbedRows&) = delete;
+};
+
 }  // namespace strix

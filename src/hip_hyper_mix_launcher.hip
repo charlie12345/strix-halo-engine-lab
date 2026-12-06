@@ -6848,6 +6848,8 @@ void testing::enqueue_qpf2k_inject_norm_test(const HipHyperMixLauncherConfig& co
     hipStream_t stream) {
     if (!hc_prompt_wmma_geometry(config.hidden_size, config.hc_count, config.lowrank) || !v.rows ||
         !v.hyper || !v.streams || !v.hidden || !v.gates || !v.normalized || !v.norm || (v.routed && !v.combined) ||
+        ((v.down_codes == nullptr) != (v.down_deltas == nullptr)) ||
+        (v.down_codes && (v.recompute_inverse || v.rows % kWindowRows)) ||
         (v.recompute_inverse && !hc_fast_geometry(config.hidden_size, config.hc_count, config.lowrank)))
         throw std::invalid_argument("qpf2k inject norm test views invalid");
     const bool combine = v.routed != nullptr;
@@ -6864,6 +6866,8 @@ void testing::enqueue_qpf2k_inject_norm_test(const HipHyperMixLauncherConfig& co
         a.streams = static_cast<std::uint16_t*>(v.streams); a.streams_stride = v.streams_stride;
         a.normalized = v.normalized; a.normalized_stride = v.normalized_stride;
         a.recompute_inverse = v.recompute_inverse;
+        a.down_codes = v.down_codes;
+        a.down_deltas = v.down_deltas;
         if (a.recompute_inverse && qpf2k_hc_recompute_mirror(a.streams_stride)) {
             a.mirror = reinterpret_cast<std::uint16_t*>(a.normalized); a.mirror_stride = a.normalized_stride;
         }
@@ -6881,6 +6885,14 @@ void testing::enqueue_qpf2k_inject_norm_test(const HipHyperMixLauncherConfig& co
     rows.tile_input = kWindowRows * v.streams_stride;
     rows.tile_normalized = kWindowRows * v.normalized_stride;
     rows.tiles = 1U;
+    if (v.down_codes) {
+        const HyperTileI8Rows operands{rows, v.down_codes, v.down_deltas};
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_prepare_hyper_norm_kernel<std::uint16_t, HyperTileI8Rows>),
+            dim3(config.hc_count, kWindowRows, v.rows / kWindowRows), dim3(kThreads), 0, stream,
+            operands, static_cast<const void*>(v.norm), 0U, config.hidden_size, config.rms_epsilon, nullptr);
+        check_hip(hipGetLastError(), "qpf2k inject norm INT8 reference launch");
+        return;
+    }
     const auto launch = [&]<bool Recompute>() {
         if (v.rows / kWindowRows)
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_prepare_hyper_norm_kernel<std::uint16_t, HyperTileRows, Recompute>), dim3(config.hc_count, kWindowRows, v.rows / kWindowRows),

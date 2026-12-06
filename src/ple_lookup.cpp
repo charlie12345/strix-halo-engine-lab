@@ -701,6 +701,7 @@ void FileMappedPleLookupBackend::finish(
         // often a mapped, uncached staging buffer where 2-byte stores are slow.
         const auto blocks = pending_.stored_row_bytes / iq4_nl::block_bytes;
         thread_local std::vector<std::byte> decoded;
+        std::array<float, iq4_nl::block_elements> values;
         if (decoded.size() < pending_.row_bytes) decoded.resize(static_cast<std::size_t>(pending_.row_bytes));
         auto* const final_output = output;
         output = decoded.data();
@@ -708,12 +709,12 @@ void FileMappedPleLookupBackend::finish(
             const std::span<const std::byte, iq4_nl::block_bytes> packed(
                 input + static_cast<std::size_t>(block * iq4_nl::block_bytes),
                 iq4_nl::block_bytes);
-            if (!std::isfinite(iq4_nl::fp16_bits_to_float(iq4_nl::scale_bits(packed)))) {
+            if ((iq4_nl::scale_bits(packed) & 0x7c00U) == 0x7c00U) {
                 throw std::invalid_argument("IQ4_NL PLE scale must be finite");
             }
+            iq4_nl::dequantize_block(packed, values);
             for (std::size_t element = 0; element < iq4_nl::block_elements; ++element) {
-                const auto value = iq4_nl::dequantized_value(packed, element);
-                const auto bits = std::bit_cast<std::uint32_t>(value);
+                const auto bits = std::bit_cast<std::uint32_t>(values[element]);
                 const auto bf16 = static_cast<std::uint16_t>(
                     (bits + 0x7fffU + ((bits >> 16U) & 1U)) >> 16U);
                 const auto column = block * iq4_nl::block_elements + element;

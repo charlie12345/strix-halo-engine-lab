@@ -1251,6 +1251,11 @@ struct PleTailRows {
     std::uint32_t rows, hidden_size, hc_count, kernel_size, ngram_size;
     float epsilon;
 };
+bool ple_fused_decode_tail() {
+    static const bool enabled = strix::envcfg::flag("STRIX_DECODE_PLE_FUSED", false);
+    return enabled;
+}
+
 void enqueue_ple_tail_one(const PleTailRows& t, float* gated, float* normalized,
     bool fuse_value_norm, std::uint32_t* graph_status, hipStream_t stream) {
     const auto channels = t.hidden_size * t.hc_count;
@@ -2234,8 +2239,7 @@ void launch_ple(const ExecutionDispatchContext& context, void* user_data) {
     }
     }
 
-    static const bool fuse_value_norm = strix::envcfg::flag("STRIX_DECODE_PLE_FUSED", false);
-    enqueue_ple_device(prepared, gathered, nullptr, nullptr, fuse_value_norm);
+    enqueue_ple_device(prepared, gathered, nullptr, nullptr, ple_fused_decode_tail());
 
     if (graph && graph->graph_capture) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, graph_ple_history_kernel, dim3(1), dim3(1), 0, graph->stream,
@@ -3135,24 +3139,37 @@ void HipPleKnownWindow::stage_serve(std::span<const ExecutionDispatchContext> ro
     st.source={st.first,st.rows,st.row_bytes,st.table_runtime->allocation_generation,
         st.table_runtime,p.tensors.table.manifest,st.table_runtime->address};
     try {
-        const bool timing = prefill_ple_timing_enabled();
-        const auto hash_begin = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        static const bool async_hash = strix::envcfg::flag("STRIX_PREFILL_PLE_STAGE_HASH_ASYNC", false);
         const auto context_count=static_cast<std::size_t>(w.config.model.ngram_size-1ULL);
         std::array<std::uint32_t,PleHashContract::maximum_ngram-1> previous{};
         if(!st.first) std::fill_n(previous.begin(),context_count,static_cast<std::uint32_t>(w.config.model.ple_eos_token_id));
         else std::memcpy(previous.data(),reinterpret_cast<const void*>(p.ngram_state.address),context_count*sizeof(std::uint32_t));
-        st.row_ids.clear();st.row_ids.reserve(rows.size()*PleHashContract::maximum_heads);
-        for(const auto& row:rows) {
-            const auto hash=hash_ple_token(p.hash_contract,row.input_token_id,
-                std::span<const std::uint32_t>(previous.data(),context_count));
-            st.heads=hash.row_count;
-            for(std::uint32_t h=0;h<hash.row_count;++h) st.row_ids.push_back(static_cast<std::uint32_t>(hash.row_ids[h]));
-            std::copy_n(hash.next_context.begin(),context_count,previous.begin());
+        auto hash_rows = [&st, previous, context_count, contract = p.hash_contract](const auto& token_at) mutable {
+            const bool timing = prefill_ple_timing_enabled();
+            const auto hash_begin = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            st.row_ids.clear();
+            st.row_ids.reserve(st.rows * PleHashContract::maximum_heads);
+            for (std::size_t r = 0; r < st.rows; ++r) {
+                const auto hash = hash_ple_token(contract, token_at(r), std::span<const std::uint32_t>(previous.data(), context_count));
+                st.heads = hash.row_count;
+                for (std::uint32_t h = 0; h < hash.row_count; ++h)
+                    st.row_ids.push_back(static_cast<std::uint32_t>(hash.row_ids[h]));
+                std::copy_n(hash.next_context.begin(), context_count, previous.begin());
+            }
+            if (timing) report_prefill_ple_host_span("serve-hash", st.first, st.rows, hash_begin, std::chrono::steady_clock::now());
+        };
+        std::vector<std::uint32_t> tokens;
+        if (async_hash) {
+            tokens.reserve(rows.size());
+            for (const auto& row : rows) tokens.push_back(row.input_token_id);
+        } else {
+            hash_rows([&](std::size_t r) { return rows[r].input_token_id; });
         }
-        if (timing) report_prefill_ple_host_span("serve-hash", st.first, st.rows, hash_begin, std::chrono::steady_clock::now());
         st.thread=std::thread([&st,destination=w.staging[st.slot],event=w.released[st.slot],
-            wait=w.recorded[st.slot],stride=w.stride,table=p.tensors.table] {
+            wait=w.recorded[st.slot],stride=w.stride,table=p.tensors.table,
+            hash_rows=std::move(hash_rows), tokens=std::move(tokens)]() mutable {
             try {
+                if (!tokens.empty()) hash_rows([&](std::size_t r) { return tokens[r]; });
                 const auto t0=std::chrono::steady_clock::now();
                 if(wait) check_hip(hipEventSynchronize(event),"PLE serve staged slot reuse");
                 gather_staged_rows(destination, stride, st.first, st.row_ids, st.heads, st.row_bytes,
@@ -3539,10 +3556,11 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
         }
     } else for (std::size_t r = 0; r < rows.size(); ++r) {
         auto* gathered = reinterpret_cast<std::uint16_t*>(static_cast<std::byte*>(device) + r * w.stride);
+        const bool fuse_value_norm = !w.prefill && ple_fused_decode_tail();
         if (projected)
             enqueue_ple_device(prepared[r], gathered, w.projections + r * expanded,
-                w.projections + w.max_rows * expanded + r * hidden);
-        else enqueue_ple_device(prepared[r], gathered);
+                w.projections + w.max_rows * expanded + r * hidden, fuse_value_norm);
+        else enqueue_ple_device(prepared[r], gathered, nullptr, nullptr, fuse_value_norm);
         if (w.prefill) continue;
         check_hip(hipMemcpyAsync(w.snapshots + r * w.conv_bytes, reinterpret_cast<const void*>(prepared[r].conv_state.address),
             w.conv_bytes, hipMemcpyDeviceToDevice, stream), "known-window PLE convolution snapshot");

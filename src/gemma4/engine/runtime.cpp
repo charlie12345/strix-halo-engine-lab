@@ -346,6 +346,9 @@ std::string read_text(const std::filesystem::path& path) {
 Runtime::Runtime(const Options& o) {
     const auto* low_bit_entry = o.profile.find(prefill::low_bit_lever);
     const auto low_bit = low_bit_entry ? prefill::parse_low_bit(low_bit_entry->value) : prefill::LowBit::off;
+    const bool packed_ple = o.profile.active(profile::packed_ple_lever);
+    if (packed_ple && (o.backend != "device" || low_bit != prefill::LowBit::off))
+        throw std::invalid_argument("Gemma4 packed PLE requires HIP v1 prefill with low-bit overrides off");
     if (low_bit != prefill::LowBit::off && o.backend != "device")
         throw std::invalid_argument("Gemma4 low-bit prefill requires the HIP device backend");
 #ifdef STRIX_GEMMA4_DEVICE_BACKEND
@@ -404,7 +407,7 @@ Runtime::Runtime(const Options& o) {
 #endif
     else {
 #ifdef STRIX_GEMMA4_DEVICE_BACKEND
-        backend = make_device_backend(manifest,rope.view,o.inspect,NativeInputContinuation::off,o.decode_bands,low_bit);
+        backend = make_device_backend(manifest,rope.view,o.inspect,NativeInputContinuation::off,o.decode_bands,low_bit,packed_ple);
 #else
         throw std::invalid_argument("device backend is not built");
 #endif
@@ -578,6 +581,7 @@ ServePreparation prepare_serve(int argc,char** argv) {
                 "  --draft DRAFT.gguf --draft-rope TABLE.g4dr (DFlash), --draft-eagle EAGLE.gguf (e4b-eagle fallback)\n"
                 "env: STRIX_G4_DRAFT_KIND=dflash|mtp|eagle (how --draft is read), STRIX_G4_MTP_TOPK=1..64 (clusters, default 64),\n"
                 "  STRIX_G4_MTP_Q8=1 (Q8_0 assistant matrices), STRIX_G4_MTP_GRAPHS=0 (no HIP graph replay), STRIX_G4_DFLASH=0 (no drafting)\n"
+                "  STRIX_G4_PREFILL_PACKED_PLE=1 (FAST/TURBO, device backend: packed Q4_K/Q6_K PLE in v1 WMMA prefill, as the CLI)\n"
                 "profiles: --profile exact|fast|turbo|quality (default: exact; explicit options and env win); the MTP drafter is found at\n"
                 "  <model dir>/drafter-mtp unless --draft-mtp DIR is given; --draft off or STRIX_G4_DRAFT=0 disables it\n"
                 "common: --slots N (alias of --streams, 1..8), --context N (context capacity in positions, default the native limit)\n"

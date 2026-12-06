@@ -1,5 +1,5 @@
 #pragma once
-// TURBO prefill attention with relative bias and sinks: one query head per work-group, 64 query rows (4 waves x 16),
+// TURBO prefill attention with relative bias and sinks: 64 query rows per head (4 waves x 16),
 // 16-key tiles, BF16 WMMA for Q K^T and P V, online softmax in exp2 units, sink applied as sigmoid(lse - sink).
 //
 // Design: BLOCK_Q 64 / BLOCK_N 16 / 4 waves; Q pre-scaled by
@@ -14,6 +14,7 @@
 // Lossy relative to EXACT (BF16 Q and P, different summation order): TURBO only, switch STRIX_HIP_TURBO_PREFILL_ATTN
 // (default off). admit_tier refuses the switch outside --profile turbo.
 
+#include "attn_core/kv_head_group.hpp"
 #include "strix/env_flags.hpp"
 
 #include <atomic>
@@ -29,6 +30,7 @@ inline constexpr unsigned kBlockN = 16U;   // reference BLOCK_N
 inline constexpr unsigned kWaves = 4U;     // reference num_warps
 inline constexpr unsigned kThreads = kWaves * 32U;
 inline constexpr const char* kSwitch = "STRIX_HIP_TURBO_PREFILL_ATTN";
+inline constexpr const char* kKvGroupSwitch = "STRIX_HIP_TURBO_PREFILL_KV_GROUP";
 
 inline bool requested() { return env_flag_default_off(kSwitch); }
 
@@ -36,23 +38,61 @@ inline std::atomic<bool>& admitted_flag() {
     static std::atomic<bool> flag{false};
     return flag;
 }
+inline std::atomic<bool>& kv_group_flag() {
+    static std::atomic<bool> flag{false};
+    return flag;
+}
 
-// Called by the profile resolver once the tier is known (CLI, server and gate share it).
+// Called by the profile resolver once the tier is known (CLI, server and gate share it). The KV-group switch is a
+// placement of the TURBO kernel (bit-identical to per-head dispatch), so it is admitted only together with it: an
+// inert KV-group request is refused instead of silently ignored.
 inline bool admit_tier(bool turbo_profile) {
     const bool on = requested();
+    const bool grouped = envcfg::flag(kKvGroupSwitch, false, EnvFlagMatch::exact);
     if (on && !turbo_profile) throw std::invalid_argument(std::string(kSwitch) + "=1 requires --profile turbo");
+    if (grouped && !on)
+        throw std::invalid_argument(std::string(kKvGroupSwitch) + "=1 requires " + kSwitch + "=1 and --profile turbo");
     admitted_flag().store(on, std::memory_order_relaxed);
+    kv_group_flag().store(grouped, std::memory_order_relaxed);
     return on;
 }
 
 inline bool enabled() { return admitted_flag().load(std::memory_order_relaxed); }
+inline bool kv_group_requested() { return kv_group_flag().load(std::memory_order_relaxed); }
+
+// The geometry the launch binds: query heads per KV head and head dim come from the adapter's prefill policy.
+struct KvGroupPlacement {
+    unsigned per_kv = 1U;
+    unsigned dim = 0U;
+    bool requested = false;
+    bool gfx1151 = false;
+    bool instantiated = false;  // a grouped kernel exists for this (dim, per_kv)
+    // The query heads one block runs: per_kv when the grouped kernel applies, else 1 (per-head dispatch).
+    [[nodiscard]] constexpr unsigned group() const {
+        return instantiated ? relative_prefill_kv_group(requested, gfx1151, dim, per_kv) : 1U;
+    }
+};
+
+// The receipt line of one placement (no trailing newline). Off keeps the incumbent text; on names the effective
+// group derived from the geometry, or the per-head decline with the geometry that caused it.
+inline std::string receipt_line(const KvGroupPlacement& p) {
+    const std::string base = "attention route: turbo prefill (" + std::string(kSwitch) +
+                             "=1, 64-row BF16 tiles, bias image)";
+    if (!p.requested) return base;
+    const std::string geometry = std::to_string(p.per_kv) + " query heads per KV head, head dim " +
+                                 std::to_string(p.dim);
+    const unsigned g = p.group();
+    if (g > 1U)
+        return "attention route: turbo prefill, KV group " + std::to_string(g) + " (" + geometry + ", " +
+               kKvGroupSwitch + "=1)";
+    return base + ", KV group 1: " + kKvGroupSwitch + "=1 declined (" + geometry +
+           (p.gfx1151 ? ", gfx1151" : ", not gfx1151") + "; per-head dispatch)";
+}
 
 // One receipt line the first time the path binds a prefill launch (CLI, server and tests share it).
-inline void receipt_once() {
+inline void receipt_once(const KvGroupPlacement& p) {
     static std::atomic<bool> printed{false};
-    if (!printed.exchange(true, std::memory_order_relaxed))
-        std::fputs("attention route: turbo prefill (STRIX_HIP_TURBO_PREFILL_ATTN=1, 64-row BF16 tiles, bias image)\n",
-                   stderr);
+    if (!printed.exchange(true, std::memory_order_relaxed)) std::fprintf(stderr, "%s\n", receipt_line(p).c_str());
 }
 
 // First key block of the masked near loop for the tile whose first query position is `first_pos`. Full attention
@@ -75,6 +115,7 @@ constexpr unsigned end_block(unsigned key_end) { return (key_end + kBlockN - 1U)
 
 #if defined(__HIPCC__)
 #include "strix/hip/legacy_intrinsics.hpp"
+#include "strix/hip/legacy_launch.hpp"
 #include "attn_core/cache_rows.hpp"
 #include "attn_core/paged_prepared_kv.hpp"
 #include "attn_core/prepared_bf16_attention.hpp"
@@ -128,11 +169,11 @@ struct PagedKv {
 
 namespace detail {
 
-template <unsigned Dim>
+template <unsigned Dim, unsigned Heads>
 struct Smem {
     tile::U4 k[kBlockN * (Dim / 8U)];                          // swizzled [key][Dim]
     alignas(16) std::uint16_t vt[Dim * kBlockN];               // [d][key]
-    alignas(16) std::uint16_t p[kWaves][kBlockN * kBlockN];    // per wave [row][key]
+    alignas(16) std::uint16_t p[Heads * kWaves][kBlockN * kBlockN]; // per wave [row][key]
 };
 
 __device__ __forceinline__ float row_max16(float x) {
@@ -147,12 +188,12 @@ __device__ __forceinline__ float row_sum16(float x) {
 }
 
 // Stage K (swizzled) and V^T of keys [key_begin, key_begin + 16); keys outside [lo, hi) read as zero.
-template <unsigned Dim, class Kv>
-__device__ __forceinline__ void stage(Smem<Dim>& s, const Kv& kv, unsigned kvh, unsigned key_begin,
+template <unsigned Dim, unsigned Heads, class Kv>
+__device__ __forceinline__ void stage(Smem<Dim, Heads>& s, const Kv& kv, unsigned kvh, unsigned key_begin,
                                       unsigned lo, unsigned hi) {
     constexpr unsigned pieces = Dim / 8U;
 #pragma unroll
-    for (unsigned i = threadIdx.x; i < kBlockN * pieces; i += kThreads) {
+    for (unsigned i = threadIdx.x; i < kBlockN * pieces; i += Heads * kThreads) {
         const unsigned key = i / pieces, piece = i % pieces, pos = key_begin + key;
         tile::U4 kp{0, 0, 0, 0}, vp{0, 0, 0, 0};
         if (pos >= lo && pos < hi) {
@@ -170,18 +211,20 @@ __device__ __forceinline__ void stage(Smem<Dim>& s, const Kv& kv, unsigned kvh, 
 
 }  // namespace detail
 
-template <unsigned Dim, unsigned Group, class Kv>
-__global__ __launch_bounds__(kThreads) void turbo_prefill_rel_attn_kernel(Args a, Kv kv) {
+template <unsigned Dim, unsigned Group, class Kv, unsigned Heads = 1U>
+__global__ __launch_bounds__(Heads * kThreads) void turbo_prefill_rel_attn_kernel(Args a, Kv kv) {
     static_assert(Dim % 16U == 0U && Dim <= 256U);
+    static_assert(Group % Heads == 0U);
     constexpr unsigned chunks = Dim / 16U, pieces = Dim / 8U;
     constexpr float kLog2e = 1.4426950408889634F, kLn2 = 0.6931471805599453F;
-    __shared__ detail::Smem<Dim> sm;
+    __shared__ detail::Smem<Dim, Heads> sm;
 
-    const unsigned head = blockIdx.x, q0 = blockIdx.y * kBlockQ;
+    const unsigned q0 = blockIdx.y * kBlockQ;
     if (q0 >= a.rows) return;
-    const unsigned kvh = head / Group;
     const unsigned wave = threadIdx.x >> 5U, lane = threadIdx.x & 31U, half = lane >> 4U, col = lane & 15U;
-    const unsigned row0 = q0 + 16U * wave;
+    const unsigned head = blockIdx.x * Heads + wave / kWaves;
+    const unsigned kvh = blockIdx.x / (Group / Heads);
+    const unsigned row0 = q0 + 16U * (wave % kWaves);
 
     // A operand: lane holds query row col, d 16c..16c+15, pre-scaled and rounded to BF16 (reference q_scaled).
     tile::Frag qf[chunks];
@@ -319,16 +362,28 @@ hipError_t append_turbo_prefill(unsigned kv_heads, unsigned window, unsigned rel
         }
         if (status != hipSuccess) return status;
     }
-    receipt_once();
     const Args args{rows.queries, rows.output, relative_extent ? rows.relative_logits : nullptr, rows.sinks,
                     failure, rows.count, heads, relative_extent, rows.first_position, window, Policy::kScaleLog2};
-    const dim3 grid{heads, (rows.count + kBlockQ - 1U) / kBlockQ, 1U};
+    KvGroupPlacement geometry{group, dim, kv_group_requested(), false, dim == 128U && group == 3U};
+    if (geometry.requested)
+        geometry.gfx1151 = hip::arch::target_from_name(hip::arch::detail::current_device_caps().arch) ==
+                           hip::arch::Target::Gfx1151;
+    const unsigned placement = geometry.group();
+    receipt_once(geometry);
+    const dim3 grid{heads / placement, (rows.count + kBlockQ - 1U) / kBlockQ, 1U};
+    const auto launch = [&]<class Kv>(const Kv& kv) {
+        if constexpr (dim == 128U && group == 3U) {
+            if (placement == group) {
+                turbo_prefill_rel_attn_kernel<dim, group, Kv, group><<<grid, group * kThreads, 0, stream>>>(args, kv);
+                return;
+            }
+        }
+        turbo_prefill_rel_attn_kernel<dim, group, Kv><<<grid, kThreads, 0, stream>>>(args, kv);
+    };
     if (pages) {
-        turbo_prefill_rel_attn_kernel<dim, group, PagedKv><<<grid, kThreads, 0, stream>>>(
-            args, PagedKv{pages, kv_heads, cache.wrapped ? cache.slots : 0U});
+        launch(PagedKv{pages, kv_heads, cache.wrapped ? cache.slots : 0U});
     } else {
-        turbo_prefill_rel_attn_kernel<dim, group, SlotKv><<<grid, kThreads, 0, stream>>>(
-            args, SlotKv{cache.keys, cache.values, kv_heads, cache.slots, cache.wrapped});
+        launch(SlotKv{cache.keys, cache.values, kv_heads, cache.slots, cache.wrapped});
     }
     if (const auto status = hipGetLastError(); status != hipSuccess) return status;
     if constexpr (!ProducersCheckBiasAndSinks) {

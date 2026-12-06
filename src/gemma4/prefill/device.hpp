@@ -30,7 +30,8 @@ class PreparedLinear {
 void linear(LinearView weights, const float* x, unsigned rows, float* out, void* scratch,
             std::uint32_t* failure, std::uint32_t* maximum, gpu::Queue queue = nullptr, bool tiled = true,
             const PreparedLinear* prepared = nullptr, void* converted_event = nullptr, bool converted = false,
-            LinearPrecision precision = LinearPrecision::fp16);
+            LinearPrecision precision = LinearPrecision::fp16, bool packed = false);
+[[nodiscard]] bool packed_f16_supported(LinearView weights);
 // hilo / hilo_k128 (g4-wmma-pf-v2, emulate_linear_v2) need prepared panels and
 // twice the scratch: high panels then low panels (rows * stride FP16 each).
 // Exact fusion of gate, up, gelu_tanh(gate)*up and the next linear's FP16
@@ -151,6 +152,7 @@ struct Stats {
     std::map<std::string, Kernel> kernels;
     std::size_t prepared_bytes = 0;
     unsigned low_bit_matrices = 0;
+    unsigned packed_ple_matrices = 0;
     bool tiled = false, prepared = false;
     unsigned direct = 0;
     AttentionMode attention = AttentionMode::canonical;
@@ -172,7 +174,8 @@ class DevicePrefill {
     // Linears::exact prepares no FP16 panels. With WMMA attention it is only a
     // diagnostic arm (exact linears + g4-wmma-attn-v1), never an identity.
     DevicePrefill(HostWeights weights, RopeTables tables, Residency residency = Residency::host, bool profile = false,
-                  AttentionMode attention = attention_mode(), Linears linears = Linears::wmma, LowBit low_bit = LowBit::off);
+                  AttentionMode attention = attention_mode(), Linears linears = Linears::wmma,
+                  LowBit low_bit = LowBit::off, bool packed_ple = false);
     ~DevicePrefill();
     DevicePrefill(const DevicePrefill&) = delete;
     DevicePrefill& operator=(const DevicePrefill&) = delete;

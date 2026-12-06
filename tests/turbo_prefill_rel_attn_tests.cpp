@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace tp = strix::attn_core::turbo_prefill;
@@ -33,14 +34,15 @@ float bf16(float x) {
     return y;
 }
 
-void set_env(const char* value) {
+void set_env_named(const char* name, const char* value) {
 #ifdef _WIN32
-    _putenv_s(tp::kSwitch, value ? value : "");
+    _putenv_s(name, value ? value : "");
 #else
-    if (value) setenv(tp::kSwitch, value, 1);
-    else unsetenv(tp::kSwitch);
+    if (value) setenv(name, value, 1);
+    else unsetenv(name);
 #endif
 }
+void set_env(const char* value) { set_env_named(tp::kSwitch, value); }
 
 // Every key of a far block is unbiased and causally visible for every row of the tile; the block just below a
 // window's near start is entirely outside the window of the tile's first row.
@@ -85,6 +87,60 @@ void admission_tests() {
     set_env("0");
     check(!tp::admit_tier(true) && !tp::enabled(), "0 is off");
     set_env(nullptr);
+}
+
+bool refused(bool turbo) {
+    try {
+        static_cast<void>(tp::admit_tier(turbo));
+    } catch (const std::invalid_argument&) {
+        return true;
+    }
+    return false;
+}
+
+// STRIX_HIP_TURBO_PREFILL_KV_GROUP: admitted only with the TURBO attention switch (CLI and server share admit_tier),
+// and the receipt names the group the launch derives from the adapter geometry, never a literal.
+void kv_group_tests() {
+    set_env(nullptr);
+    set_env_named(tp::kKvGroupSwitch, nullptr);
+    check(!tp::admit_tier(true) && !tp::kv_group_requested(), "KV group unset is off");
+    set_env_named(tp::kKvGroupSwitch, "1");
+    check(refused(true), "KV group without the TURBO attention switch is refused");
+    check(refused(false), "KV group outside TURBO is refused");
+    set_env("1");
+    check(refused(false), "TURBO attention plus KV group outside TURBO is refused");
+    check(tp::admit_tier(true) && tp::kv_group_requested(), "TURBO admits the KV group with the attention switch");
+    set_env_named(tp::kKvGroupSwitch, "0");
+    check(tp::admit_tier(true) && !tp::kv_group_requested(), "KV group 0 is off");
+    set_env(nullptr);
+    set_env_named(tp::kKvGroupSwitch, nullptr);
+    check(!tp::admit_tier(true) && !tp::enabled() && !tp::kv_group_requested(), "admission resets both flags");
+
+    // Inkling-2-Mini: 24 query heads over 8 KV heads, head dim 128 (MiniHipAttentionPrefillPolicy).
+    const tp::KvGroupPlacement off{3U, 128U, false, true, true};
+    const tp::KvGroupPlacement on{3U, 128U, true, true, true};
+    const std::string incumbent =
+        "attention route: turbo prefill (STRIX_HIP_TURBO_PREFILL_ATTN=1, 64-row BF16 tiles, bias image)";
+    check(off.group() == 1U && tp::receipt_line(off) == incumbent, "OFF keeps the incumbent receipt");
+    check(on.group() == 3U, "ON groups the three query heads of a KV head");
+    check(tp::receipt_line(on) == "attention route: turbo prefill, KV group 3 (3 query heads per KV head, head dim 128, "
+                                  "STRIX_HIP_TURBO_PREFILL_KV_GROUP=1)",
+          "ON receipt names the geometry-derived group");
+    const tp::KvGroupPlacement other_arch{3U, 128U, true, false, true};
+    check(other_arch.group() == 1U &&
+              tp::receipt_line(other_arch) ==
+                  incumbent + ", KV group 1: STRIX_HIP_TURBO_PREFILL_KV_GROUP=1 declined (3 query heads per KV head, "
+                              "head dim 128, not gfx1151; per-head dispatch)",
+          "ON off gfx1151 declines to per-head dispatch and says why");
+    const tp::KvGroupPlacement other_geometry{4U, 128U, true, true, false};
+    check(other_geometry.group() == 1U &&
+              tp::receipt_line(other_geometry).find("declined (4 query heads per KV head, head dim 128, gfx1151") !=
+                  std::string::npos,
+          "a geometry without a grouped kernel declines with its own numbers");
+    const tp::KvGroupPlacement wide_dim{3U, 256U, true, true, false};
+    check(wide_dim.group() == 1U, "head dim 256 has no grouped kernel");
+    const tp::KvGroupPlacement no_kernel{3U, 128U, true, true, false};
+    check(no_kernel.group() == 1U, "the group never exceeds an instantiated kernel");
 }
 
 struct Case {
@@ -202,6 +258,7 @@ void numeric_tests() {
 int main() {
     plan_tests();
     admission_tests();
+    kv_group_tests();
     numeric_tests();
     if (failures) return 1;
     std::printf("turbo_prefill_rel_attn host tests PASS\n");

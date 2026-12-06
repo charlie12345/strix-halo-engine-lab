@@ -1,6 +1,7 @@
 #include "strix/profiles/gemma4.hpp"
 #include "../../tools/bench/gemma4/prefill/check_profile.hpp"
 #include "gemma4/prefill/low_bit.hpp"
+#include "core/packed_f16_prefill.hpp"
 
 #include <cstdlib>
 #include <iostream>
@@ -55,6 +56,42 @@ constexpr pr::Lever synthetic[] = {
      .required = {false, false, false}, .ready = {true, false, true}, .kind = pr::Kind::exact, .apps = 1, .asset = true,
      .off = "0", .source = "drafter", .identity = {{{"off", "v1"}, {"on", "v1"}, {"0", "v1"}}}},
 };
+
+void packed_ple_prefill() {
+    const auto on = lookup({{pr::packed_ple_switch, "1"}});
+    const auto off = lookup({{pr::packed_ple_switch, "0"}});
+    for (const auto tier : {pr::Name::standard, pr::Name::fast, pr::Name::turbo}) {
+        const auto plain = pr::resolve(tier, pr::App::engine, in());
+        const auto disabled = pr::resolve(tier, pr::App::engine, in({}, {}, off));
+        check(!plain.active(pr::packed_ple_lever) && plain.json() == disabled.json(),
+              "packed PLE off keeps the incumbent receipt");
+    }
+    for (const auto tier : {pr::Name::fast, pr::Name::turbo}) {
+        const auto enabled = pr::resolve(tier, pr::App::engine, in({}, {}, on));
+        check(enabled.active(pr::packed_ple_lever) &&
+              enabled.qualification().find(pr::packed_ple_lever) != std::string::npos,
+              "packed PLE opt-in has an unqualified receipt");
+        const auto disabled = pr::resolve(tier, pr::App::engine, in({{pr::packed_ple_lever, "0"}}, {}, on));
+        check(!disabled.active(pr::packed_ple_lever), "explicit off wins over environment");
+    }
+    refuses([&] { (void)pr::resolve(pr::Name::standard, pr::App::engine, in({}, {}, on)); },
+            pr::packed_ple_switch, "EXACT refuses the packed PLE arm");
+
+    namespace packed = strix::core::packed_f16_prefill;
+    const strix::gemma4::ModelConfig cfg;
+    for (const auto& [inputs, outputs] : {std::pair{cfg.hidden, cfg.layers * cfg.ple_dim},
+                                         std::pair{cfg.hidden, cfg.ple_dim}, std::pair{cfg.ple_dim, cfg.hidden}}) {
+        const auto blocks = inputs / 256U;
+        check(packed::supported(packed::Kind::q4_k, inputs, outputs, blocks * 144U) &&
+              packed::supported(packed::Kind::q6_k, inputs, outputs, blocks * 210U + 16U),
+              "descriptor PLE dimensions admit tight and pitched packed weights");
+        check(!packed::supported(packed::Kind::q6_k, inputs, outputs, blocks * 210U - 1U) &&
+              !packed::supported(packed::Kind::q4_k, inputs - 1U, outputs, blocks * 144U) &&
+              !packed::supported(packed::Kind::q4_k, inputs, outputs - 1U, blocks * 144U) &&
+              !packed::supported(packed::Kind::unsupported, inputs, outputs, blocks * 210U),
+              "packed PLE rejects partial superblocks, output tiles, short pitch and other formats");
+    }
+}
 
 void low_bit_prefill() {
     using pf::LowBit;
@@ -740,6 +777,7 @@ int main(int argc, char** argv) {
             drafter_convention();
             product_table();
             low_bit_prefill();
+            packed_ple_prefill();
             no_pending_executes();
             parsing_and_apply();
         }

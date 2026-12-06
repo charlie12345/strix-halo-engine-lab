@@ -33,9 +33,9 @@
 #if defined(__HIPCC__)
 namespace strix::core::f16_tile_gemm::small_m {
 
-// Row tiles of a row block: 1 or 2 (three tiles per CTA measured slower than three one-tile row blocks, whose re-reads of
-// the panel hit the cache).
-inline constexpr unsigned kWaveColumns = 16U, kMaxRowTiles = 2U, kGroups = 2U, kPrefetch = 2U;
+// Row tiles of a row block: 1 or 2 for projections whose panel re-reads hit the cache (three tiles per CTA measured
+// slower than three one-tile row blocks); 4 for the SP4 head, whose panels stream from DRAM once per row block.
+inline constexpr unsigned kWaveColumns = 16U, kMaxRowTiles = 4U, kGroups = 2U, kPrefetch = 2U;
 
 template <unsigned RowTiles>
 struct Schedule {
@@ -484,11 +484,14 @@ inline bool sp4_single_wave(unsigned rows, unsigned panels) {
            std::uint64_t{panels} <= 2U * std::uint64_t{units};
 }
 
+// row_tiles (1, 2 or 4) sets the 16-row tiles of a CTA past the live-rows schedule; every tile runs its row's one-row
+// K chain on the shared weight fragment, so the bits do not depend on it.
 template <unsigned Capacity, class Inputs = SharedInput>
-inline hipError_t gemm_sp4(const float* a, unsigned rows, unsigned K, const Q8ProjectionGroup<Capacity>& group,
-                           const OuterScales<Capacity>& outer, hipStream_t stream, bool wide_block = false,
-                           Inputs inputs = {}) {
+inline hipError_t gemm_sp4_tiles(const float* a, unsigned rows, unsigned K, const Q8ProjectionGroup<Capacity>& group,
+                                 const OuterScales<Capacity>& outer, hipStream_t stream, unsigned row_tiles,
+                                 Inputs inputs = {}) {
     static_assert(Capacity <= 32U);
+    if (row_tiles != 1U && row_tiles != 2U && row_tiles != 4U) return hipErrorInvalidValue;
     const auto w_row_bytes = static_cast<std::size_t>(weight::sp::SP4Storage::row_bytes(K));
     const auto panels = group.first_panel[group.count];
     if (sp4_single_wave(rows, panels)) {
@@ -499,7 +502,11 @@ inline hipError_t gemm_sp4(const float* a, unsigned rows, unsigned K, const Q8Pr
         const dim3 grid(group.first_panel[group.count], 1U);
         STRIX_HIP_LAUNCH(Rdna3Layout, sp4_kernel<1U, Capacity, true, Inputs><<<grid, 128, 0, stream>>>(a, rows, K, w_row_bytes, group, outer,
                                                                                       inputs));
-    } else if (wide_block) {
+    } else if (row_tiles == 4U) {
+        const dim3 grid(group.first_panel[group.count], (rows + 63U) / 64U);
+        STRIX_HIP_LAUNCH(Rdna3Layout, sp4_kernel<4U, Capacity, false, Inputs><<<grid, 128, 0, stream>>>(a, rows, K, w_row_bytes, group, outer,
+                                                                                       inputs));
+    } else if (row_tiles == 2U) {
         const dim3 grid(group.first_panel[group.count], (rows + 31U) / 32U);
         STRIX_HIP_LAUNCH(Rdna3Layout, sp4_kernel<2U, Capacity, false, Inputs><<<grid, 128, 0, stream>>>(a, rows, K, w_row_bytes, group, outer,
                                                                                        inputs));
@@ -509,6 +516,13 @@ inline hipError_t gemm_sp4(const float* a, unsigned rows, unsigned K, const Q8Pr
                                                                                        inputs));
     }
     return hipGetLastError();
+}
+
+template <unsigned Capacity, class Inputs = SharedInput>
+inline hipError_t gemm_sp4(const float* a, unsigned rows, unsigned K, const Q8ProjectionGroup<Capacity>& group,
+                           const OuterScales<Capacity>& outer, hipStream_t stream, bool wide_block = false,
+                           Inputs inputs = {}) {
+    return gemm_sp4_tiles(a, rows, K, group, outer, stream, wide_block ? 2U : 1U, inputs);
 }
 
 template <unsigned Slices, unsigned Capacity, class Inputs = SharedInput>

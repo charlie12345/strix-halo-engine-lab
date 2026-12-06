@@ -2,7 +2,7 @@
 
 // Register-B W6 decode projection on the resident tiled Q6P32 image (TURBO lever, see profile::tensor_w6).
 //
-// Mechanism: one CTA owns 64 output columns (four waves of 16 = four tiled panels) and up to 16/32/48 activation
+// Mechanism: one CTA owns 64 output columns (four waves of 16 = four tiled panels) and all 16/32/48/64 activation
 // rows. Activations go through LDS once per K64 stage (FP32 rows are rounded to BF16 while staging); the weights never
 // do. Lane half h reads the whole K32 block h of its column for the stage straight from the tiled image (16 B codes,
 // 8 B high bits, FP16 scale) and unpacks exact BF16 codes; the two halves then swap words and scale (v_permlanex16,
@@ -394,8 +394,14 @@ public:
         };
         if (slices > 1U) return run.template operator()<kSplitRows, true>();
         if (rows <= 16U) return run.template operator()<16U, false>();
-        if (rows <= 32U || rows > 48U) return run.template operator()<32U, false>();
-        return run.template operator()<48U, false>();
+        // One row tile holds every row (rows <= kMaxRows = 64): each column tile's weights are read once per launch,
+        // not once per 32-row tile. Same bits as the 32-row route: a row's WMMA output element depends only on its
+        // own activation row and the column, and its K32 scale FMAs and in-CTA slice fold run in the same ascending
+        // order whichever 16-row strip (f) or tile (blockIdx.y) holds it.
+        static_assert(kMaxRows == 64U);
+        if (rows <= 32U) return run.template operator()<32U, false>();
+        if (rows <= 48U) return run.template operator()<48U, false>();
+        return run.template operator()<64U, false>();
     }
 
 private:

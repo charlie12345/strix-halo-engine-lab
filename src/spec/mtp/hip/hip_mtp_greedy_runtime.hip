@@ -1487,6 +1487,9 @@ std::vector<HipMtpServeLever> hip_mtp_serve_levers() {
     const bool interleave=strix::envcfg::flag("STRIX_COHORT_DRAFT_INTERLEAVE", true);
     const bool joint=strix::envcfg::flag("STRIX_MTP_BATCH_JOINT", false);
     const bool resident_runtime=spec::causal_resident_runtime_enabled();
+    // The served round's effective batch: STRIX_MTP_DRAFT_BATCH, when set, decides it (draft_batch_enabled).
+    const bool round_batch=strix::envcfg::text("STRIX_MTP_DRAFT_BATCH")?strix::envcfg::flag("STRIX_MTP_DRAFT_BATCH", false):
+        spec::cohort_round_draft_batch();
     return {
         {"resident_draft_runtime","STRIX_SPEC_RESIDENT_RUNTIME",resident_runtime,resident_runtime?"1":"0"},
         {"cohort_rows","STRIX_COHORT_ROWS",cohort_budget_rows()!=0U,std::to_string(cohort_budget_rows())},
@@ -1494,7 +1497,7 @@ std::vector<HipMtpServeLever> hip_mtp_serve_levers() {
         {"cohort_step_rows","STRIX_COHORT_STEP_ROWS",envcfg::lookup_unrecorded("STRIX_COHORT_STEP_ROWS")!=nullptr,raw("STRIX_COHORT_STEP_ROWS")},
         {"draft_interleave","STRIX_COHORT_DRAFT_INTERLEAVE",interleave,interleave?"1":"0"},
         {"draft_batch","STRIX_MTP_DRAFT_BATCH",draft_batch_enabled(),draft_batch_enabled()?"1":"0"},
-        {"cohort_draft_batch","STRIX_COHORT_DRAFT_BATCH",spec::cohort_round_draft_batch(),spec::cohort_round_draft_batch()?"1":"0"},
+        {"cohort_draft_batch","STRIX_COHORT_DRAFT_BATCH",round_batch,round_batch?"1":"0"},
         {"joint_window","STRIX_MTP_BATCH_JOINT",joint || mtp_serve_row_budget_enabled(),joint || mtp_serve_row_budget_enabled()?"1":"0"},
         {"row_budget","STRIX_SERVE_ROW_BUDGET",mtp_serve_row_budget_enabled(),mtp_serve_row_budget_enabled()?"1":"0"},
         {"row_measured","STRIX_SERVE_ROW_MEASURED",mtp_serve_row_budget_enabled() && mtp_serve_row_measured_lanes()!=0U,

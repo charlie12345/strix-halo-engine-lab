@@ -1258,6 +1258,15 @@ void options() {
           "FAST leaves an unqualified candidate off");
     const auto sweep = parse({"--profile", "fast", "--decoded-tile", "1", "--expert-grouping", "0"});
     check(sweep.decoded_tile && !sweep.expert_grouping, "explicit FAST candidate with grouped experts off");
+    const auto dense = parse({"--profile", "fast", "--prompt-e4m3-f16", "1"});
+    check(dense.prompt_e4m3_f16 && dense.approximate_prefill() && !dense.decoded_tile && dense.expert_grouping &&
+          dense.product.fingerprint() != fast.product.fingerprint(), "standalone E4M3 tile has a separate prompt identity");
+    check(!parse({"--profile", "turbo"}).prompt_e4m3_f16 && !fast.prompt_e4m3_f16,
+          "built-in presets retain the current projection");
+    try {
+        (void)parse({"--profile", "exact", "--prompt-e4m3-f16", "1"});
+        check(false, "EXACT refuses the E4M3 operand change");
+    } catch (const std::invalid_argument&) {}
     const auto turbo = parse({"--profile", "turbo", "--expert-pack", "x.pack", "--draft-depth=2", "--greedy-id-only", "1"});
     check(turbo.expert_pack == "x.pack" && turbo.draft_depth == 2U && turbo.greedy_id_only && !turbo.decoded_tile,
           "TURBO keeps the exact path with explicit verified draft depth and checked pack path");

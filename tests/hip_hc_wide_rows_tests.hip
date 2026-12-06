@@ -854,10 +854,12 @@ void fixtures_v3(hipStream_t stream) {
 // RMS), not the kernel's; `fp16-low` prints the host RNE of the exact lows through the same FP16 up pack. Forms 4
 // and 2 of the projection write equal bytes (as on the fast-path geometry); the Q8_0 injection (expanded to FP32
 // per call) equals the FP32 injection of the same effective weights bitwise.
-// --time-out16: the out16 output form alone (projection skipped; the lows come from one full projection 4 / output 14
-// call) at 8192 rows, hipEvent per call: the first call, then the median and minimum of 21 after 3 warmups.
+// --time-out16: hipEvent per call at 8192 rows (first call, then median and minimum of 21 after 3 warmups) of the
+// projection + out16 transaction (`projection`, output 14) and, where the geometry compiles a skipped projection
+// (Flash-Next: the lows come from the full call), of the out16 output form alone. The prompt-only geometry admits only
+// projection 2 + output 14: its out16 share comes from a kernel trace of this mode.
 void time_out16(const char* geometry, strix::HipHyperMixLauncherConfig c, strix::testing::WideHyperRowsTestViews v,
-    hipStream_t stream) {
+    unsigned projection, bool output_only, hipStream_t stream) {
     c.fast_prefill_wmma = true;
     hipEvent_t a, b;
     check(hipEventCreate(&a), "event"); check(hipEventCreate(&b), "event");
@@ -870,17 +872,19 @@ void time_out16(const char* geometry, strix::HipHyperMixLauncherConfig c, strix:
         check(hipEventElapsedTime(&ms, a, b), "elapsed");
         return ms;
     };
-    const float full_first = timed(4U), first = timed(255U);
+    const float full_first = timed(projection), first = output_only ? timed(255U) : 0.0F;
     std::vector<float> out16, full;
     for (unsigned it = 0; it < 24U; ++it) {
-        const float o = timed(255U), t = timed(4U);
+        const float o = output_only ? timed(255U) : 0.0F, t = timed(projection);
         if (it >= 3U) { out16.push_back(o); full.push_back(t); }
     }
     std::sort(out16.begin(), out16.end());
     std::sort(full.begin(), full.end());
-    std::cout << "time-out16 " << geometry << " rows " << v.rows << " out16 first_ms " << first << " median_ms "
-              << out16[out16.size() / 2U] << " min_ms " << out16.front() << " | projection+out16 first_ms " << full_first
-              << " median_ms " << full[full.size() / 2U] << '\n';
+    std::cout << "time-out16 " << geometry << " rows " << v.rows;
+    if (output_only)
+        std::cout << " out16 first_ms " << first << " median_ms " << out16[out16.size() / 2U] << " min_ms " << out16.front() << " |";
+    std::cout << " projection " << projection << " + out16 first_ms " << full_first << " median_ms " << full[full.size() / 2U]
+              << " min_ms " << full.front() << '\n';
     check(hipEventDestroy(a), "event"); check(hipEventDestroy(b), "event");
 }
 
@@ -1125,9 +1129,9 @@ int main(int argc, char** argv) try {
     check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "stream");
     if (time_out16_only) {
         const Fixture flash(8192U, true, 4U, 99U);
-        time_out16("flash-next 2560/4/320", config(true), flash.views(), stream);
+        time_out16("flash-next 2560/4/320", config(true), flash.views(), 4U, true, stream);
         const prompt_geometry::Fixture qwen(8192U, true, 0U, 4242U);
-        time_out16("prompt 2048/4/256", prompt_geometry::config(true), qwen.views(false), stream);
+        time_out16("prompt 2048/4/256", prompt_geometry::config(true), qwen.views(false), 2U, false, stream);
         check(hipStreamDestroy(stream), "stream");
         return 0;
     }

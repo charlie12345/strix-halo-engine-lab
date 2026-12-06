@@ -327,31 +327,27 @@ class Statistics(unittest.TestCase):
         w = v2.window_stats("boundary", np.full(800, 0.018), np.ones(800, bool), ref, ref, [0.02])
         self.assertTrue(v2.verdict([w])["null_floor"]["kl"]["engaged"])
 
-    def test_dnll_se_is_the_row_se_not_the_null_se(self):
-        # row se 0.0198 while the null's se on the same window is 0.005: the dNLL limit uses the rows' se
-        w = window("rows", 63, 0.005, 0.97, 0.030, 0.004, self.rng, scale=0.157, null_dnll=0.0, null_scale=0.0397)
-        d = w["_rows"]["dnll"]
-        self.assertAlmostEqual(w["dnll_se"], d.std(ddof=1) / math.sqrt(d.size))
-        self.assertGreater(w["dnll_se"], 1.5 * w["null_dnll_se"])
-        self.assertAlmostEqual(w["dnll_limit"], 0.01 + 2.0 * w["dnll_se"])
-        self.assertEqual(w["states"]["dnll"], "unresolved")
-        self.assertNotIn("dnll_se_rows", w)
+    def test_se_capped_by_the_null(self):
+        # row se 0.0198 but the null's se on the same window is 0.005: the dNLL limit uses 1.5 x 0.005
+        w = window("cap", 63, 0.005, 0.97, 0.030, 0.004, self.rng, scale=0.157, null_dnll=0.0, null_scale=0.0397)
+        self.assertAlmostEqual(w["dnll_se"], 1.5 * w["null_dnll_se"])
+        self.assertGreater(w["dnll_se_rows"], w["dnll_se"])
+        self.assertEqual(w["state"], "fail")
+        self.assertIn("capped 1.5 x null", v2.window_line(w))
 
-    def test_exact_replay_null_does_not_make_the_window_dnll_two_state(self):
-        # replay null: exactly the reference (null se 0); a noisy window inside its own resolution is not a FAIL
+    def test_zero_variance_null_caps_the_window_before_class_pooling(self):
         clean = [window(f"ok{i}", 63, 0.005, 0.97, 0.0, 0.004, self.rng, scale=0.0,
                         null_dnll=0.0, null_scale=0.0) for i in range(13)]
-        bad = window("noisy", 63, 0.005, 0.97, 0.05, 0.004, self.rng, scale=0.5,
+        bad = window("bad", 63, 0.005, 0.97, 0.05, 0.004, self.rng, scale=0.5,
                      null_dnll=0.0, null_scale=0.0)
-        self.assertEqual(bad["null_dnll_se"], 0.0)
-        self.assertGreater(bad["dnll_se"], 0.05)
-        self.assertEqual(bad["states"]["dnll"], "unresolved")
-        self.assertNotEqual(v2.verdict(clean + [bad])["state"], "FAIL")
+        self.assertEqual(bad["dnll_se"], 0.0)
+        self.assertEqual(bad["states"]["dnll"], "fail")
+        self.assertEqual(v2.verdict(clean + [bad])["state"], "FAIL")
 
-    def test_reference_check_uses_candidate_se(self):
+    def test_reference_check_uses_candidate_uncapped_se(self):
         w = window("noise", 63, 0.005, 0.97, -0.02, 0.004, self.rng, scale=0.10,
                    null_dnll=0.1, null_scale=0.002)
-        self.assertGreater(w["dnll_se"], 0.01)
+        self.assertLess(w["dnll_se"], 0.002)
         self.assertFalse(w["reference_suspect"])
 
     def test_off_distribution_reference_holds(self):
@@ -569,6 +565,25 @@ class ClassRule(unittest.TestCase):
         self.assertGreater(t["dnll_se"], 0.0)
         self.assertAlmostEqual(t["dnll_limit"], 0.01 + 2.0 * t["dnll_se"])
         self.assertLess(abs(t["dnll_se"] - d.std(ddof=1) / math.sqrt(d.size)), 1e-3)
+
+    def test_fast_window_and_class_dnll_se_are_the_row_se(self):
+        # an exact replay null (se 0) does not shrink the candidate's own se under the class rule
+        exact = {"null_kls": (0.0, 0.0, 0.0), "null_top1s": (1.0, 1.0, 1.0), "null_dnlls": (0.0, 0.0, 0.0)}
+        ws = pack(self.rng, **{c: exact for c in ("chat", "code", "en", "es")})
+        d = ws[0]["_rows"]["dnll"]
+        self.assertAlmostEqual(ws[0]["dnll_se"], d.std(ddof=1) / math.sqrt(d.size))
+        self.assertNotIn("dnll_se_rows", ws[0])
+
+    def test_null_floor_clears_an_unresolved_total(self):
+        ws = pack(self.rng, **{c: {"dnll": 0.0115} for c in ("chat", "code", "en", "es")})
+        p = v2.verdict(ws)
+        self.assertEqual(p["total"]["states"]["dnll"], "unresolved")
+        self.assertIn("total", p["unresolved"])
+        for w in ws:
+            w["_rows"]["null_dnll"] = w["_rows"]["dnll"] - 0.003
+        p = v2.verdict(ws, allow_null_floor=True)
+        self.assertTrue(p["null_floor"]["dnll"]["pass"])
+        self.assertNotIn("total", p["unresolved"])
 
     def test_dnll_bar_is_capped(self):
         loud = {"null_dnlls": (0.0, 0.05, 0.10)}       # mean + 2 sd = 0.15: capped at 0.03
@@ -1083,7 +1098,7 @@ class FrozenR4Diagnostic(unittest.TestCase):
             self.assertEqual(hashlib.sha256(plain[1].encode()).hexdigest(),
                              "36ff937f4b6e22002e73193182eb963916cabac3fcf73066306bb859004d07f6")
             self.assertEqual(hashlib.sha256(plain_json.replace(b"\r\n", b"\n")).hexdigest(),
-                             "b2322ffcc9f1abc8a49e916a5506d3e82f3eeeb7ae30fe0811807e290f4badd7")
+                             "774d66d2b11b2846b48691180fb04845de7efe8901fa30ae22137ad6344c8ac0")
 
             report = io.StringIO()
             with contextlib.redirect_stderr(report):

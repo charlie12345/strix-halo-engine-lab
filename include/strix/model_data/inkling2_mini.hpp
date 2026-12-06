@@ -93,6 +93,9 @@ inline constexpr double per_row_gb = 0x1.9c511dc3a41dfp-3 /* 0.201326592 */;
 } // namespace verify_bytes
 } // namespace policy
 } // namespace drafter
+namespace exec {
+inline constexpr std::string_view spec = "spec/inkling2-mini.toml";
+} // namespace exec
 namespace fusion {
 inline constexpr std::string_view groups[] = {"qkv", "conv4.clip.kv_append"};
 } // namespace fusion

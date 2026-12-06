@@ -254,3 +254,7 @@ prefer = ["replica"]
 # Catalogue engines whose levers --all-on may turn on for this model (docs/optimizations.json "all_on" rows).
 [catalogue]
 engines = ["inkling2-mini"]
+
+# Executable decode spec (strix-model/v2 stage graph) that src/exec/lowering.cpp lowers onto the backend catalogue.
+[exec]
+spec = "spec/inkling2-mini.toml"

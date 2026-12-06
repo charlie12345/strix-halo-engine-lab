@@ -93,6 +93,12 @@ escaped = "a\n\t\"\\"
     expect(std::get<std::int64_t>(md::parse("a.b = 1\na.c = 2\n").find("a.c")->data) == 2, "sibling dotted assignments");
     expect(md::parse("[a.b]\nx=1\n[a]\ny=2\n").find("a.y") != nullptr, "implicit super-table declaration");
     expect(md::parse("a=1\r\nb=2\r\n").find("b") != nullptr, "CRLF input");
+    {  // quoted keys (basic and literal): names with dots, e.g. tensor names in [source.ignore]
+        const auto quoted = md::parse("[s.ignore]\n\"blk.42.*\" = 'drafter'\n'x.y' = \"z\"\n");
+        const auto& t = std::get<md::Value::Table>(quoted.find("s.ignore")->data);
+        expect(t.size() == 2 && std::get<std::string>(t.at("blk.42.*").data) == "drafter" &&
+                   std::get<std::string>(t.at("x.y").data) == "z", "quoted keys");
+    }
     const std::vector<std::string> bad = {
         "a", "=1", "a=", "a=1 junk", "a=1\nb", "a=1\ra=2", "[a", "[a] junk", "[]", "[[a]]",
         "a=\"unterminated", "a='unterminated", "a=\"line\nbreak\"", "a=\"\\q\"", "a=\"\\u0041\"",
@@ -102,7 +108,8 @@ escaped = "a\n\t\"\\"
         "a=[1", "a={x=1,}", "a={x=1 y=2}", "a={x=1\ny=2}", "a={x=1", "a=1\na=2",
         "a=1\na=1", "[a]\nx=1\n[a]\ny=2", "a.b=1\n[a]\nx=2", "a=1\na.b=2",
         "a.b=1\na=2", "a={x=1,x=2}", "a={x=1}\na.y=2", "a={x=1}\n[a]\ny=2",
-        "a={b={x=1}}\na.b.y=2", "a={b={x=1}, b.y=2}", "'quoted'=1", "a..b=1"
+        "a={b={x=1}}\na.b.y=2", "a={b={x=1}, b.y=2}", "''=1", "\"\"=1", "a..b=1",
+        "'x'=1\nx=2"
     };
     for (const auto& input : bad)
         expect(!refuses([&] { (void)md::parse(input); }).empty(), "strict parser refusal: " + input);

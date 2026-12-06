@@ -21,7 +21,7 @@ END = "// END D4 INSTANCES\n"
 REQUIRED = {"id", "backend", "arch", "op", "form", "weights", "act", "max_rows",
             "identity", "source", "launcher", "mode"}
 OPTIONAL = {"capturable", "cost", "workspace", "exact"}
-OPS = {"linear", "norm", "combine", "elementwise", "mix", "select", "gather", "store", "attend", "argmax"}
+OPS = {"linear", "norm", "combine", "elementwise", "mix", "select", "gather", "store", "attend", "argmax", "route", "head", "inject"}
 OPERANDS = {"f32_fma", "f16_mma", "bf16_mma", "fp8_mma", "i8_dp4a"}
 ARCH = {"cuda": "sm120", "hip": "gfx1151"}
 ROWS = ((1, "r1"), (2, "r2_8"), (9, "r9_32"), (33, "tall"))

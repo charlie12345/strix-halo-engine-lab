@@ -1207,14 +1207,13 @@ public:
     [[nodiscard]] Backend& step_program_backend() noexcept { return backend_; }
     // Both backends: the HIP wide MoE round receipt reads the bound expert formats.
     [[nodiscard]] const Weights& step_program_weights() const noexcept { return weights_; }
-#if !defined(__HIPCC__)
+    // Both backends: the CUDA step programs and the HIP TOML spec walk (src/exec/hip_inkling2_walk.hpp) bind these.
     [[nodiscard]] AppendState& step_program_state() noexcept { return slots_.front()->state(); }
     [[nodiscard]] ForwardWorkspace step_program_workspace() noexcept {
         return workspace();
     }
     [[nodiscard]] std::span<float> step_program_embeddings() noexcept { return embeddings_.span().first(Model::hidden_width); }
     [[nodiscard]] std::span<float> step_program_hidden() noexcept { return hidden_.span().first(Model::hidden_width); }
-#endif
 
     // The owner supplies the startup A/B setting. The loaded decoder supplies
     // the effective KV placement, graph support and the verify route.

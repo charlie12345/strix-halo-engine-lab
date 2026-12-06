@@ -22,6 +22,7 @@
 #include "strix/serve/cohort_session.hpp"
 #include "strix/serve/engine.hpp"
 #include "strix/serve/job_sampling.hpp"
+#include "strix/serve/request_fields.hpp"
 #include "strix/serve/serial_session_owner.hpp"
 #include "strix/serve/http_server.hpp"
 #include "strix/serve/run.hpp"
@@ -67,6 +68,37 @@ inline void add_prefill_capabilities(serve::Json& out) {
 inline void add_prefill_stats(serve::GenerationStats& stats) {
     const auto fields = serve::parse_json("{" + prefill_identity_fields(prefill_options_active()) + "," + http_exact_prefill_fields() + "}");
     for (const auto& [key, value] : fields.as_object()) stats.engine_extra.emplace_back(key, value.dump());
+}
+
+inline void bind_http_q8_decode_layout(serve::ApiConfig& config, const Options& options) {
+    constexpr std::string_view field = "q8_decode_layout";
+    const auto layout = qwen::profile::q8_layout(options.product_profile);
+    auto capabilities = std::move(config.capabilities_extra);
+    config.capabilities_extra = [capabilities = std::move(capabilities), layout,
+        labeled = options.q8_planes4_tensors](serve::Json& out) {
+        if (capabilities) capabilities(out);
+        out.set("q8_decode_layout", serve::Json(std::string(q8_projection_organization::decode_layout_name(layout))));
+        out.set("q8_planes4_tensors", serve::Json(static_cast<std::uint64_t>(labeled)));
+        out.set("q8_decode_layout_scope", serve::Json("model-load"));
+    };
+    config.chat_extension_fields.emplace_back(field);
+    auto validate = std::move(config.validate_request);
+    config.validate_request = [validate = std::move(validate), layout, field](const serve::HttpRequest& request,
+        const serve::Json& body) {
+        if (validate) validate(request, body);
+        const auto* value = body.find(field);
+        if (!value) return;
+        if (!value->is_string() || value->as_string().empty())
+            throw serve::RequestFieldError(std::string(field), "q8_decode_layout must be native or planes4");
+        q8_decode::Layout requested;
+        try {
+            requested = q8_projection_organization::resolve_decode_layout(value->as_string());
+        } catch (const std::invalid_argument& error) {
+            throw serve::RequestFieldError(std::string(field), error.what());
+        }
+        if (requested != layout)
+            throw serve::RequestFieldError(std::string(field), "q8_decode_layout must match the server's model-load layout");
+    };
 }
 
 // Used only on the bridge thread. The tokenizer-wide trie is built lazily once
@@ -357,6 +389,7 @@ inline MtpDecodeServe make_http_serve(const Options& options, std::string engine
         config.engine_progress = true;
         config.engine_description = engine_description;
         qwen::bind_http_session_support(config, options.session_management_requested);
+        bind_http_q8_decode_layout(config, options);
         if (options.session_management_requested || options.prefix_cache_host_bytes) {
             if (options.session_management_requested) {
                 MtpServeRequest stats; stats.session_operation="stats"; (void)run(stats);
@@ -626,6 +659,7 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
         config.engine_progress = true;
         config.engine_description = engine_description;
         qwen::bind_http_session_support(config, options.session_management_requested);
+        bind_http_q8_decode_layout(config, options);
         if (options.session_management_requested || options.prefix_cache_host_bytes) {
             if (options.session_management_requested) {
                 MtpServeRequest stats; stats.session_operation="stats"; (void)runner.session_run(stats);

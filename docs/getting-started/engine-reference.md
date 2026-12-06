@@ -218,6 +218,13 @@ It includes effective arguments, environment values and their provenance, T, con
 `--baseline` / `STRIX_BASELINE=1` restores the previous minimal resolution of the same arguments.
 Registered mmap residency (`--residency register`) is the default on UMA; it avoids a second full model copy.
 
+On HIP, `--residency copy --q8-decode-layout planes4` retains a packed device bank of the Qwen4
+GDN projections labeled GGUF type 202. Eligible narrow decode projections read the packed view.
+Tiled prefill, wide windows and cohorts, and consumers with their own prepared layouts use the native
+Q8 view. The extra bank counts against the retained and setup budgets. The default `native`
+uses the native view throughout. For a comparison, use the same labeled GGUF for both settings.
+Device identity and timing qualification are pending.
+
 For the pinned, content-verified Qwen checkpoint on a qualified Strix Halo target with the A8 runtime built,
 at least 16 prompt tokens and positive generation, the resolver selects eager known-prefix full-row tiling,
 routed expert union, router rows and terminal-row output. It chooses the largest prompt-fitting T from

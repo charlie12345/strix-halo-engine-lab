@@ -134,6 +134,20 @@ dc::Options options(std::vector<std::string> args) {
     for (auto& arg : args) argv.push_back(arg.data());
     return dc::parse_options(static_cast<int>(argv.size()),argv.data(),true);
 }
+void q8_layout_startup() {
+    using strix::q8_decode::Layout;
+    const auto native = options({"decode", "weights.gguf", "1", "--profile", "exact", "--no-mtp"});
+    const auto packed = options({"decode", "weights.gguf", "1", "--profile", "exact", "--no-mtp",
+        "--residency", "copy", "--q8-decode-layout=planes4"});
+    check(pr::q8_layout(native.product_profile) == Layout::native &&
+        pr::q8_layout(packed.product_profile) == Layout::planes4, "Q8 layout defaults to native and is selectable from the CLI");
+    auto http_inputs = packed.product_profile_inputs;
+    http_inputs.regime = strix::profile::startup_prefill_regime("gfx1151");
+    const auto http = pr::resolve_requested(packed.product_profile_requested, http_inputs);
+    check(pr::q8_layout(http) == Layout::planes4, "Q8 layout resolves the same way at HTTP startup");
+    const auto replay = dc::effective_prefill_argv(packed);
+    check(std::find(replay.begin(), replay.end(), "--q8-decode-layout") != replay.end(), "effective command replays Q8 residency policy");
+}
 void defaults_matrix() {
     const auto saved=strix::qpf2k::baseline;
     for (bool base : {false,true}) for (auto allowed : {~0U,strix::qpf2k::startup_items}) {
@@ -479,6 +493,7 @@ int main(int argc,char** argv) try {
     exact_resolves_no_bit_changing_prefill_lever();
     implicit_preset_is_the_model_preset();
     prefill_storage_and_append_switches();
+    q8_layout_startup();
     product_matrix(); admission_matrix(); defaults_matrix(); config_matrix(); identities();
 #ifndef STRIX_STEP1_ORIGINAL
     common_adapters();

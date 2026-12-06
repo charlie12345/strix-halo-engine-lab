@@ -1203,6 +1203,7 @@ static int run_decode_entry(
     if (argc == 2 && std::string_view(argv[1]) == "--help") {
         std::cout << "Usage: strix-hip-decode-token MODEL.gguf TOKEN_ID ... [options]\n"
             "  --context N --generate N --eos-token ID --residency register|copy\n"
+            "  --q8-decode-layout native|planes4 (HIP; planes4 requires labeled Q8 weights and --residency copy)\n"
             "  --deploy FILE|auto --deploy-check (host-only deployment JSON; includes effective config)\n"
             "  --profile exact|fast|turbo (none: the FAST preset; exact: the bit-exact reference; also accepts quality)\n"
             "  --allow-pending (benchmark runnable pending profile rows; unqualified)\n"
@@ -1426,9 +1427,9 @@ static int run_decode_entry(
     // sub-ranges of the same file (strix/qwen_fused_rows.hpp); a split-layout file is returned unchanged.
     strix::gguf::FusedRowReceipt fused_rows;
     auto info = strix::qwen_fused::read_model_header(options.model_path, &fused_rows);
-    const auto planes4_tensors = strix::qwen::q8_planes4::admit(info);
-    if (planes4_tensors && options.residency != strix::HipModelResidencyMode::resident_copy)
-        throw std::invalid_argument("Q8 planes4 requires --residency copy");
+    const auto planes4_tensors = options.q8_planes4_tensors = strix::qwen::q8_planes4::admit(info);
+    strix::q8_projection_organization::validate_decode_layout(strix::qwen::profile::q8_layout(options.product_profile),
+        planes4_tensors, options.residency == strix::HipModelResidencyMode::resident_copy);
     auto model = strix::qwen_description::resolve_described_model(info);
     // Opt-in KV identity: every state size, layout/execution identity and launcher derives from it.
     model.attention_kv_storage = options.attention_kv_storage;
@@ -2183,6 +2184,7 @@ static int run_decode_entry(
 
     };
     strix::HipModelResidencyPolicy lane_chain_policy;lane_chain_policy.mode=options.residency;lane_chain_policy.coalesce_gap_bytes=options.coalesce_gap_bytes;lane_chain_policy.promote_file_backed_candidates=options.execution.mode==strix::DecodeExecutionMode::graph;
+    lane_chain_policy.keep_q8_planes4 = strix::qwen::profile::q8_layout(options.product_profile) == strix::q8_decode::Layout::planes4;
     std::uint32_t lane_chain_total=0;
     const auto lane_chain_steps=options.lane_chain_hyper_output?strix::lane_chain_hyper_output_steps(model,manifest,lane_chain_policy,&lane_chain_total):std::vector<std::uint32_t>{};
     if (hc_deferred_norm && (lane_chain_total != 97U || lane_chain_steps.size() != 97U))
@@ -2708,6 +2710,7 @@ static int run_decode_entry(
     // its PLE table; registered/file-backed views cannot enter capture.
     residency_policy.promote_file_backed_candidates = graph_mode;
     residency_policy.copy_tier = options.model_copy_tier;
+    residency_policy.keep_q8_planes4 = lane_chain_policy.keep_q8_planes4;
     residency_policy.copy_payload_bytes = options.model_copy_payload_bytes;
     residency_policy.reservation_limits.retained_bytes = options.model_retained_budget;
     residency_policy.reservation_limits.setup_peak_bytes = options.model_setup_peak_budget;
@@ -2766,7 +2769,10 @@ static int run_decode_entry(
         strix::HipModelResidency::create(mapped_owner, manifest, generations, residency_policy));
     auto& model_residency = *model_owner;
     if (planes4_tensors)
-        std::cerr << "weight-preparation: q8_planes4_to_native tensors=" << planes4_tensors << "\n";
+        std::cerr << "weight-preparation: q8_decode_layout="
+                  << strix::q8_projection_organization::decode_layout_name(strix::qwen::profile::q8_layout(options.product_profile))
+                  << " labeled_tensors=" << planes4_tensors
+                  << " planes4_reserved_bytes=" << model_residency.reservation().q8_planes4_reserved_bytes << "\n";
     if(options.prefill_moe_direct_b)model_residency.prepare_qwen_moe_direct_b(mapped,manifest);
     const auto direct_b_completed_receipt=[&]() {
         if(!options.prefill_moe_direct_b_requested)return std::string{};

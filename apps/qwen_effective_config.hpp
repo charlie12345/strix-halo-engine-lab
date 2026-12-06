@@ -2492,6 +2492,8 @@ inline std::string effective_config_notice(const EffectiveConfig& config) {
 }
 inline std::vector<std::string> effective_prefill_argv(const Options& o) {
     std::vector<std::string> args{"--context", std::to_string(o.context_tokens)};
+    if (const auto* row = o.product_profile.find("q8_decode_layout"))
+        args.insert(args.end(), {"--q8-decode-layout", row->value});
     if (o.rotary.mode() == RotaryMode::yarn) args.insert(args.end(), {"--rope-yarn",std::to_string(o.rotary.factor())});
     if (o.prefill_exact_fp16) args.emplace_back("--prefill-exact-fp16");
     for (unsigned i = 0; i < kPrefillOptions.size(); ++i)
@@ -2612,6 +2614,8 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
     else out << "{\"rotary\":" << o.rotary.json() << ',';
     out << "\"weight_plans\":" << serve::Json(strix::weight::family_plan_notice(config.weight_plans)).dump() << ',';
     out << "\"profile\":" << o.product_profile.json() << ',';
+    out << "\"q8_decode_layout\":\"" << q8_projection_organization::decode_layout_name(qwen::profile::q8_layout(o.product_profile))
+        << "\",\"q8_planes4_tensors\":" << o.q8_planes4_tensors << ',';
     out << "\"kv\":" << o.kv.json() << ',';
     if (o.mtp.copy_wide_auto || !o.mtp.copy_wide_rows.empty() || !o.mtp.copy_wide_reason.empty()) {
         // The CLI and the server resolve the same sizes; the server uses them only while one request is live

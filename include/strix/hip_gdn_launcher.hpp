@@ -131,6 +131,8 @@ struct GdnWindowLayer {
     float* matrix = nullptr;             // config.recurrent_storage order
     std::uint16_t* conv_state = nullptr; // [conv channels][kernel] BF16 history
     void* retained = nullptr;            // gdn_window_retained_bytes(): [2 slots][8 rows]
+    // Alternate views for narrow exact decode. All other consumers bind qkv/z/out above.
+    std::uintptr_t qkv_planes4 = 0, z_planes4 = 0, out_planes4 = 0;
 };
 // `workspace` uses the R1 temporary layout: qkv | z | beta | gate | core (FP32).
 struct GdnWindowRow { const std::uint16_t* input = nullptr; std::uint16_t* output = nullptr; float* workspace = nullptr; };

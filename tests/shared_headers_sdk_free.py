@@ -59,6 +59,7 @@ NATIVE_HEADERS = {
     "src/core/lds_barrier.hpp",  # HIP LDS-only workgroup barrier body (sdense3).
     "src/core/packed_f16_prefill.hpp",  # HIP launch of the packed FP16 prefill panels (kernel body included by HIP TUs).
     "src/attn_core/select_mark_radix_hip.hpp",  # HIP radix selection body.
+    "src/core/hc_prompt_wmma.hpp",  # HIP launch of the HC prompt WMMA coefficient narrowing.
     "src/attn_core/turbo_prefill_rel_attn.hpp",  # HIP body of the TURBO prefill attention.
     "src/attn_core/split_kv_window_decode.hpp",  # HIP body of the TURBO split-KV window drafter attention.
     "src/attn_core/compressor_pool.hpp",

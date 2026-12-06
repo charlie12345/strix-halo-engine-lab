@@ -351,6 +351,11 @@ void matrix(const char* registry) {
     namespace qd = strix::qwen35;
     const auto no_env = env();
     for (const auto& model : strix::model_registry::load(registry)) {
+        // A registered description without an executable engine (empty profile_tag) pins one explicit row.
+        if (model.profile_tag.empty()) {
+            std::cout << model.name << "\tunbound\n";
+            continue;
+        }
         bool covered = false;
         for (const auto& binding : bindings) {
             if (model.profile_tag != binding.tag) continue;

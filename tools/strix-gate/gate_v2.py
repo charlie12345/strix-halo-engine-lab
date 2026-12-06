@@ -327,6 +327,28 @@ def route_receipt(stderr_bytes, what):
     return json.loads(found[0])
 
 
+def check_teacher_prompt_capture(stderr_bytes, *, input_rows, head_rows, tier, wmma, what):
+    """Require the prompt route that produced these logits, including the candidate's actual WMMA launch."""
+    found = re.findall(rb"^strix-teacher-prompt/v1 (\{.*\})\r?$", stderr_bytes, re.M)
+    if len(found) != 1:
+        raise GateError(f"{what}: expected one completed teacher prompt receipt")
+    receipt = json.loads(found[0])
+    if not isinstance(receipt, dict):
+        raise GateError(f"{what}: malformed teacher prompt receipt")
+    tile, tiled_rows = receipt.get("tile"), receipt.get("tiled_rows")
+    if (type(tile) is not int or tile < 16 or type(tiled_rows) is not int or
+            not max(16, input_rows - head_rows + 1) <= tiled_rows <= input_rows or
+            receipt.get("input_rows") != input_rows):
+        raise GateError(f"{what}: scored rows do not cover the tiled prompt")
+    if receipt.get("tier") != tier or receipt.get("grouped_moe") is not True:
+        raise GateError(f"{what}: expected grouped prompt MoE under tier {tier}")
+    executed = b"MoE prompt rows: grouped FP16 WMMA K-quant envelope (FAST, unqualified)" in stderr_bytes.splitlines()
+    if (receipt.get("moe_wmma") is not wmma or executed != wmma or
+            b"prompt MoE WMMA declined for a step:" in stderr_bytes):
+        raise GateError(f"{what}: prompt MoE WMMA execution differs from the declared arm")
+    return tile, tiled_rows
+
+
 def check_resident_step_digest(stderr_bytes, expected, what):
     rows = re.findall(rb"^strix-resident-decode-step/v2 .*?$", stderr_bytes, re.M)
     prefix = b"strix-resident-decode-step/v2 plan=resident-cuda-batched-step@2 digest="
@@ -1645,6 +1667,9 @@ def qual(a):
     witness_path = getattr(a, "null_control_witness", None)
     promotion_sha = None
     execution_pairs = set()
+    require_prompt_wmma = getattr(a, "require_prompt_moe_wmma", False)
+    if require_prompt_wmma and (a.format != "spool-tail" or not a.manifest or not a.cand_free or not a.null_free):
+        raise GateError("--require-prompt-moe-wmma needs spool-tail, a manifest and both free-running route arms")
     resident_step_digest = getattr(a, "resident_step_digest", None)
     if resident_step_digest is not None and not re.fullmatch(r"[a-f0-9]{16}", resident_step_digest):
         raise GateError("--resident-step-digest requires 16 lowercase hex digits")
@@ -1697,6 +1722,16 @@ def qual(a):
             with open(out / "log" / f"{case}.{arm}.stderr", "rb", opener=opener) as f:
                 return f.read()
 
+        if require_prompt_wmma:
+            if not route(a.ref).is_file():
+                raise GateError(f"{case}: prompt WMMA qualification needs recorded reference routes")
+            wmma_arms = (a.cand, a.cand_free)
+            shapes = {check_teacher_prompt_capture(err(arm), input_rows=len(manifest[case]), head_rows=a.head_rows,
+                                                   tier=tier if arm in wmma_arms else "exact",
+                                                   wmma=arm in wmma_arms, what=f"{case}.{arm}")
+                      for arm in (a.ref, a.cand, a.cand_free, *a.null, *a.null_free_all)}
+            if len(shapes) != 1:
+                raise GateError(f"{case}: teacher prompt tile or tiled row coverage differs between arms")
         if resident_step_digest is not None:
             for arm in (a.cand, a.cand_free) if a.cand_free else (a.cand,):
                 check_resident_step_digest(err(arm), resident_step_digest, f"{case}.{arm}")
@@ -1936,6 +1971,8 @@ def qual(a):
         print("R4 DIAGNOSTIC ONLY (no qualification verdict)")
         print("\n".join(f"DIAGNOSTIC {line}" for line in pooled_line(p, limits).splitlines()))
         p.update(diagnostic_state=p["state"], state="NO VERDICT", **{"pass": False})
+    if require_prompt_wmma:
+        p["teacher_prompt_moe_wmma_verified"] = True
     if resident_step_digest is not None:
         p["resident_decode_step"] = {"plan": "resident-cuda-batched-step@2", "digest": resident_step_digest}
         print(f"Resident decode step resident-cuda-batched-step@2 digest={resident_step_digest}")
@@ -2415,6 +2452,8 @@ def main(argv=None):
     q.add_argument("--r4-assess", metavar="ORIGINAL_NLLS", help="diagnostic only on stderr: JSON {content class: "
                    "[original reference NLLs]} (requires --classes and --manifest)")
     q.add_argument("--resident-step-digest", help="pin the @2 composite digest in every candidate gate receipt")
+    q.add_argument("--require-prompt-moe-wmma", action="store_true",
+                   help="require tiled teacher receipts and observed prompt MoE WMMA execution in the candidate arms")
     q.add_argument("--json")
     q.add_argument("--tier", default="fast", choices=sorted(TIERS), help="acceptance limits: fast (default, "
                    "the FAST gate v2 bars) or turbo (TURBO limits with hard per-window limits)")

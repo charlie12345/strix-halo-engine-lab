@@ -188,6 +188,11 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
                                                        : base * static_cast<float>(k / 4U) * weight_sum;
                     // TURBO register-B W6 (scale after a K32 WMMA pair): FP32 reassociation, relative contract.
                     float tolerance = 1e-5F;
+                    // The E4M3 grid row needs 2^-9 resolution under a sum of about 252 * k / 4 (27 bits at k 2304),
+                    // so no FP32 accumulation order keeps every -2^-9 lane term: allow up to that lane's total.
+                    // Up to K 1152 the strict bound holds and still catches a flushed -2^-9 decode.
+                    if (format == lp::TensorWeight::e4m3_row && !activation8 && !varied && k > 1152U)
+                        tolerance += std::fabs(base * static_cast<float>(k / 4U) * weight_for_cell(col, 3U));
 #if defined(__HIPCC__)
                     if (register_b)
                         tolerance += 8e-3F * std::fabs(expected);  // exact d x code vs the BF16(d x code) grid
@@ -337,6 +342,24 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
     };
     check_graph(batch_rows);
 #if defined(__HIPCC__)
+    if (register_b) {
+        // A lone member (the group launch declines below two images) keeps its bound register-B kernel: the same
+        // bits as the independent Image::project replay, not the tile body.
+        gpu::clear(y.data(), std::size_t{batch_rows} * n * sizeof(float), stream);
+        gpu::check(rp::dispatch<1U>(x.data(), k, batch_rows, std::span(projections).first(1U),
+            [&](const weight::ResidentMatrixView&) { return image.get(); }, work, stream,
+            [](std::span<const core::Bf16RowProjection>) { return core::row_transforms::invalid; }),
+            "run lone register-B projection");
+        gpu::copy(output.data(), y.data(), std::size_t{batch_rows} * n * sizeof(float), gpu::device_to_host, stream);
+        gpu::synchronize(stream);
+        for (unsigned row = 0U; row < batch_rows; ++row) {
+            const auto reference =
+                references[reference_index(batch_rows)].begin() + static_cast<std::ptrdiff_t>(row) * pitch;
+            if (!std::equal(reference, reference + n, output.begin() + static_cast<std::ptrdiff_t>(row) * n,
+                    [](float a, float b) { return std::bit_cast<std::uint32_t>(a) == std::bit_cast<std::uint32_t>(b); }))
+                throw std::runtime_error("lone register-B projection left the bound kernel");
+        }
+    }
     if (tiled) {
         for (const unsigned rows : {17U, 32U, 33U, 64U}) {
             const auto status = rp::Image::project_group(x.data(), 0U, rows, images, projections,

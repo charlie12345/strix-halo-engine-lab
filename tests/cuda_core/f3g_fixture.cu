@@ -93,7 +93,7 @@ void test_route(const am::Tables& tables) {
             frozen::route_select_warp_kernel<<<route_rows, moe::kGfx1151RouteLanes>>>(
                 logits, k, normalize, data->frozen_warp.ids, data->frozen_warp.weights, tables);
             check(cudaGetLastError());
-            check(strix::cuda::core::launch_gfx1151_softmax_route(
+            check(strix::cuda::core::launch_gfx1151_softmax_route<experts>(
                 policy, logits, data->shared.ids, data->shared.weights, data->status, route_rows, tables, nullptr));
             check(cudaDeviceSynchronize());
             compare_route(data->shared, data->frozen_block, k, normalize, "frozen block");

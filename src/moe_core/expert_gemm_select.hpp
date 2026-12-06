@@ -10,12 +10,12 @@
 // Regimes follow the reference tile table (expert_tile_plan::tile_rows): small-M = decode / verify launches of at
 // most 16 rows, mid = at most 64 rows, prefill = larger chunks.
 //
-// Run-time override for A/B (generic, every model): STRIX_MOE_EXPERT_GEMM = table (default) | w4a4 | incumbent.
+// Run-time override for A/B (generic, every model): STRIX_MOE_EXPERT_GEMM = table (default) | w4a4 | incumbent | fused (TURBO decode).
 // "w4a4" forces the table's block-scaled body (W4A4 for NVFP4 banks, MXFP8 for MXFP8 banks) where the table has a row for
 // the key; "incumbent" forces the incumbent path.
 // The override can never bind a body to an unsupported key or to an EXACT launch.
 #include "moe_core/expert_tile_plan.hpp"
-#include "strix/env_flags.hpp"
+#include "strix/moe/expert_gemm_override.hpp"
 #include "strix/lowprec/capability.hpp"
 
 #include <cstdint>
@@ -38,11 +38,8 @@ enum class Body : std::uint8_t {
     incumbent,     // the caller's existing path
     grouped_w4a4,  // sm_120 grouped block-scaled body (src/cuda/core/arch/sm120/grouped_w4a4.cuh), small-M policy below 64 rows
     grouped_mxfp8, // sm_120 small-M MXFP8 body (src/cuda/core/arch/sm120/grouped_mxfp8.cuh, m16n8k32 kind::mxf8f6f4 E4M3)
+    grouped_fused, // two-stage block-scaled expert body, explicit TURBO only
 };
-
-enum class Override : std::uint8_t { table, w4a4, incumbent };
-
-inline constexpr std::string_view kOverrideEnv = "STRIX_MOE_EXPERT_GEMM";
 
 [[nodiscard]] constexpr Regime regime_for(unsigned rows) noexcept {
     const unsigned tile = expert_tile_plan::tile_rows(rows);
@@ -99,6 +96,8 @@ inline constexpr Row kTable[] = {
                                     Override over = Override::table) noexcept {
     const Row* row = tier != Tier::exact ? find(weights, caps, regime_for(rows)) : nullptr;
     if (row == nullptr || over == Override::incumbent) return Body::incumbent;
+    if (over == Override::fused && tier == Tier::turbo && regime_for(rows) != Regime::prefill)
+        return Body::grouped_fused;
     if (over == Override::w4a4 || row->default_on || (tier == Tier::turbo && row->turbo_on)) return row->body;
     return Body::incumbent;
 }
@@ -109,14 +108,9 @@ inline constexpr Row kTable[] = {
 }
 
 [[nodiscard]] constexpr std::string_view name(Body body) noexcept {
-    return body == Body::grouped_w4a4 ? "grouped-nvfp4-w4a4-f32-v1"
+    return body == Body::grouped_fused ? kFusedIdentity
+         : body == Body::grouped_w4a4 ? "grouped-nvfp4-w4a4-f32-v1"
          : body == Body::grouped_mxfp8 ? "grouped-mxfp8-small-m-f32-v1" : "incumbent";
 }
 
-// Read once per process; an unknown value is rejected by env_choice.
-[[nodiscard]] inline Override override_from_env() {
-    static const Override value = static_cast<Override>(
-        ::strix::env_choice(kOverrideEnv.data(), 0U, {"table", "w4a4", "incumbent"}));
-    return value;
-}
 } // namespace strix::moe_core::expert_gemm

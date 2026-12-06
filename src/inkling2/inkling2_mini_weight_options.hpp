@@ -748,7 +748,8 @@ MiniDecoderLevers configure_mini_decoder(Decoder& decoder, moe_core::grouped_w4a
     decoder.set_expert_gemm_turbo(block_scaled_moe_decode && expert_gemm_turbo);
     if constexpr (requires { decoder.set_route_ksplit(route_ksplit); }) decoder.set_route_ksplit(route_ksplit);
     else if (route_ksplit) throw std::invalid_argument("STRIX_HIP_MOE_ROUTE_KSPLIT: this decoder has no fused router");
-    if (block_scaled_moe_decode && !expert_gemm_turbo) {
+    namespace gemm = moe_core::expert_gemm;
+    if (block_scaled_moe_decode && (!expert_gemm_turbo || gemm::override_from_env() == gemm::Override::fused)) {
         decoder.enable_block_scaled_moe_decode();  // explicit request: a refusal refuses the load
     } else if (block_scaled_moe_decode) {
         // The TURBO column default (expert_gemm_turbo = the image comes from the column): a device or build without

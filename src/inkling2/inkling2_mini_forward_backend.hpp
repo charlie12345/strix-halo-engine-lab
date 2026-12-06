@@ -156,7 +156,7 @@ public:
                                                                          Moe::rows_per_tile)),
           controller_(std::max(mini_controller_elements(max_rows_), kMiniStepControllerElements)), attention_(attention_elements(max_rows_)),
 #if defined(__HIPCC__)
-          attention_partials_(attn_core::dense::key_split_workspace_floats(max_rows_, kQueryHeads, kHeadWidth)),
+          attention_partials_(attn_core::dense::step_lane_workspace_floats(max_rows_, kQueryHeads, kHeadWidth)),
           sp4_split_k_partials_(core::sp4_split_k_workspace_floats(max_rows_,
               2U * core::sp4_projection_panels(kQueryWidth) + 2U * core::sp4_projection_panels(kKvWidth),
               weights.sp4_split_k_units())),
@@ -531,8 +531,10 @@ public:
     // Arena of the shared small-M decode / verify path (moe_core/expert_small_m.hpp), sized for this decoder's launch rows.
     void reserve_small_m_arena() {
         if (small_m_arena_ || !moe_decode_image_) return;
+        namespace gemm = moe_core::expert_gemm;
+        const bool fused = expert_gemm_turbo_ && gemm::override_from_env() == gemm::Override::fused;
         const auto bytes = moe_core::expert_small_m::bytes(max_rows_, kExpertsPerToken, kExperts, MiniMoeConfig::hidden,
-                                                           MiniMoeConfig::intermediate);
+                                                           MiniMoeConfig::intermediate, fused);
         if (bytes == 0U) return;
         small_m_arena_ = std::make_unique<mini_gpu::Buffer<std::uint8_t>>(bytes);
         programs_.reset_step_graph();
@@ -698,7 +700,7 @@ public:
             in.explicit_pretile = serve::explicit_switch(envcfg::text(serve::kHipPretileSwitch.data()));
             in.pretile_bytes = moe_core::grouped_dispatch::SparsePretileBank::resident_bytes(
                 banks, bank, kExperts,
-                caps.hip_fp16 || moe_core::grouped_microscaled::register_wmma::wide_pretile_planned());
+                caps.uses_hip_fp16() || moe_core::grouped_microscaled::register_wmma::wide_pretile_planned());
             in.reserve_bytes = kv_reserve_bytes;
             const auto memory = mini_gpu::memory_info();
             in.lazy_budget = lazy_budget;
@@ -762,8 +764,7 @@ public:
         return receipt;
     }
 
-    // The profile tier of the shared expert GEMM table: true only for the TURBO column default of the block-scaled decode
-    // image (provisional). Set before enable_block_scaled_moe_decode / set_moe_w4a4; FAST and explicit settings keep false.
+    // The profile tier of the shared expert GEMM table. Bind before enabling the block-scaled image.
     void set_expert_gemm_turbo(bool turbo) noexcept { expert_gemm_turbo_ = turbo; }
 
     void enable_block_scaled_moe_decode() {
@@ -786,8 +787,11 @@ public:
         small_m_ready_ = binding.small_m_ready;
         if (w4a4_decode_rows_selected(false) || w4a4_decode_rows_selected(true)) reserve_small_m_arena();
         programs_.reset_step_graph();
+        namespace gemm = moe_core::expert_gemm;
+        const auto identity = expert_gemm_turbo_ && gemm::override_from_env() == gemm::Override::fused
+            ? gemm::kFusedIdentity : lowprec::kBlockScaledDecodeIdentity;
         std::fprintf(stderr, "strix-moe-block-scaled-decode %s nvfp4=%u mxfp8=%u workspace=%zu descriptor_capacity=%u\n",
-                     lowprec::kBlockScaledDecodeIdentity.data(), binding.nvfp4_layers, binding.mxfp8_layers,
+                     identity.data(), binding.nvfp4_layers, binding.mxfp8_layers,
                      binding.workspace_bytes, tiles_);
 #endif
     }
@@ -1395,7 +1399,7 @@ public:
     // MoE post-convolution and residual add inside the R1 down-combine launch (moe_core/r1_tail.hpp): one routed row on
     // the packed decode route. Read once at construction; STRIX_MOE_TAIL=0 keeps the separate convolution and add.
     [[nodiscard]] bool packed_moe_tail() const noexcept {
-        return route_.packed_moe && !wide_grouped_decode_.hip_fp16 &&
+        return route_.packed_moe && !wide_grouped_decode_.uses_hip_fp16() &&
                !wide_grouped_decode_.admits_target(chunk_rows_, integer_kind_ == MiniAppendKind::decode,
                                                   chunk_kind_ == MiniAppendKind::prefill);
     }

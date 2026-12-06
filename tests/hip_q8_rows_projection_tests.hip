@@ -1,6 +1,7 @@
 #include "strix/hip_gdn_launcher.hpp"
 #include "strix/hip_indexed_attention_launcher.hpp"
 #include "strix/hip_shared_expert_launcher.hpp"
+#include "strix/moe/shared_down_narrow.hpp"
 #include "strix/q6p_registry.hpp"
 #include "strix/env_flags.hpp"
 #include "core/iu4_onfly.hpp"
@@ -507,9 +508,11 @@ void onfly_decode_bench(hipStream_t stream) {
 void shared_down_r8_cases(hipStream_t stream) {
     unsigned cases = 0;
     // Includes partial output waves, unusual Q8 scales/codes, nonfinite inputs,
-    // and the production shape. Compare full BF16 payloads, never a tolerance.
-    for (const unsigned outputs : {1U, 7U, 9U, 33U, 2560U, 2563U}) {
-        Fixture f(Site::shared_down, 8U, 640U, outputs);
+    // and the production shapes: every described shared-expert width (Flash Next 640, Qwen4 512) with both
+    // hidden sizes. Compare full BF16 payloads, never a tolerance.
+    for (const std::uint32_t width : strix::moe::shared_down_narrow_widths)
+    for (const unsigned outputs : {1U, 7U, 9U, 33U, 2048U, 2560U, 2563U}) {
+        Fixture f(Site::shared_down, 8U, width, outputs);
         for (unsigned flavor = 0; flavor < 4U; ++flavor) {
             f.prepare(flavor);
             const auto reference = f.run(Mode::shared_a8_reference, stream);

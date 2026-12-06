@@ -5,7 +5,8 @@
 //   clamp trait applied in the reference; FP32-accumulation tolerance;
 // - down raw slot dots vs a host double sum over the device h (scaled and rounded as the kernel stages it);
 // - clamp entry with limit 1e30 == unclamped entry, bitwise, on every h and raw dot;
-// - fail-closed admission (top_k 17, form 4, clamp with a Q8_0 down, route BF16 view).
+// - compact BF16 slots match the RNE image of the FP32 dots, with padded pitches and guard bytes;
+// - fail-closed admission (top_k 17, form 4, clamp with a Q8_0 down, short BF16 slot pitch).
 // Bench mode (`bench [REPS [ROWS]]`): E512 T=ROWS (default 4096; 2048 = one 8K-prompt window of the first binder) K16 H1536 I1536,
 // Q6_K and Q4_K down with clamp 10; prologue+CSR / gate-up / down ms per layer.
 // Check mode also prints a DIGEST line per case (FNV-1a 64 of the h and raw-dot bits): equal across builds = bitwise equal.
@@ -14,6 +15,7 @@
 // times, sampled rows vs the FP16-operand reference (pass/fail) and the FAST-class drift vs an FP32-weight reference.
 #include <fstream>
 #include "strix/hip_moe_q4k_a8_known_rows.hpp"
+#include "strix/moe_route_bf16.hpp"
 #include "strix/q51_known_rows.hpp"
 #include <hip/hip_runtime.h>
 #include <algorithm>
@@ -395,6 +397,31 @@ int main(int argc, char** argv) {
             std::printf("%s %s: tune %u, %u h checked, %u clamped, %u failures\n", bad == 0U && coverage ? "PASS" : "FAIL", c.name, r.tune,
                 checked, clamped, bad);
             fails += bad + (coverage ? 0U : 1U);
+            {
+                const auto slots = std::uint64_t{c.K} * c.H;
+                Buffer compact(c.T, strix::moe_route_row_bytes(c.H, c.K, true) + 32U);
+                check(hipMemsetAsync(compact.base, 0xa5, compact.bytes, f.stream), "poison compact slots");
+                const auto original = f.view;
+                f.view.rawdots = compact.rows<float>();
+                f.view.route_bf16 = true;
+                f.enqueue(c.limit);
+                check(hipStreamSynchronize(f.stream), "compact slots");
+                f.view = original;
+                const auto words = compact.read<std::uint16_t>();
+                const auto stride = compact.stride / sizeof(std::uint16_t);
+                bool same = true;
+                for (unsigned row = 0U; row < c.T; ++row) {
+                    const auto source_row = row * (f.rawdots.stride / sizeof(float));
+                    for (std::uint64_t i = 0U; i < slots; ++i) {
+                        const auto bits = std::bit_cast<std::uint32_t>(r.raw[source_row + i]);
+                        same &= words[row * stride + i] == strix::moe_route_bf16_bits(bits);
+                    }
+                    for (std::uint64_t i = slots; i < stride; ++i) same &= words[row * stride + i] == 0xa5a5U;
+                }
+                for (std::uint64_t i = c.T * stride; i < words.size(); ++i) same &= words[i] == 0xa5a5U;
+                std::printf("%s %s: compact slots match BF16 RNE and preserve guards\n", same ? "PASS" : "FAIL", c.name);
+                fails += same ? 0U : 1U;
+            }
             {  // DA16 image down (h converted once per batch into the shared FP16 image, poisoned first) == the plain down
                // (FP32 h converted per column tile), bitwise on h and raw dots; each arm must have taken its path.
                 kr::prefill_test_poison_da16(f.stream, 6560U);
@@ -425,9 +452,16 @@ int main(int argc, char** argv) {
                         static_cast<const unsigned char*>(f.down.base), f.stream, 3); }) &&
                     throws([&] { f.enqueue(f.request.swiglu_limit, 0U, 4); }) &&
                     throws([&] { f.enqueue(10.0F, 8U); }) &&
-                    throws([&] { f.view.route_bf16 = true; struct Reset { kr::PrefillRows& v; ~Reset() { v.route_bf16 = false; } } reset{f.view};
-                        f.enqueue(f.request.swiglu_limit); });
-                std::printf("%s fail-closed admission (top_k 17, form 4, clamp with Q8_0 down, route BF16)\n", refused ? "PASS" : "FAIL");
+                    throws([&] {
+                        auto view = f.view;
+                        view.route_bf16 = true;
+                        view.rawdots.stride = strix::moe_route_row_bytes(c.H, c.K, true) - 4U;
+                        kr::enqueue_prefill(f.request, view, c.T, c.H, static_cast<const unsigned char*>(f.gate.base),
+                            static_cast<const unsigned char*>(f.up.base), c.down,
+                            static_cast<const unsigned char*>(f.down.base), f.stream, 3);
+                    });
+                std::printf("%s fail-closed admission (top_k 17, form 4, clamp with Q8_0 down, short BF16 pitch)\n",
+                            refused ? "PASS" : "FAIL");
                 fails += refused ? 0U : 1U;
             }
         }

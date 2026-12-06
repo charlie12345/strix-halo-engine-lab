@@ -99,6 +99,10 @@ inline MiniServeCohort make_mini_device_cohort(
                                                    mini_served_measured_cohort(kServeHip)) << '\n';
     }
     const auto step_limits = serve::resolve_cohort_step_limits(serve::unified_token_budget_enabled());
+    const auto adaptive_draft = drafters.block.enabled() || drafters.dspark.enabled()
+        ? mini_adaptive_draft(opt.tier) : spec::AdaptiveDraftPolicy{};
+    const bool may_switch_drafter = adaptive_draft.enabled() && drafters.block.enabled() && drafters.dspark.enabled() &&
+        opt.context > adaptive_draft.sidecar_from;
     const auto wide_verify = serve::WideVerifyPlan::from_env(opt.tier, {
         .packed_target = packed_decode, .stable_weights = cold_layers == 0U,
         .fixed_arithmetic = !arithmetic.width_trials, .dflash = drafters.block.enabled(),
@@ -379,7 +383,7 @@ inline MiniServeCohort make_mini_device_cohort(
             const auto draft_slots = lazy_budget
                 ? lane_policy.limit(packed_decode, slot_cap, decoder->max_mixed_round_rows())
                 : std::numeric_limits<unsigned>::max();
-            const bool mixed_dspark = model_round && !lane_policy.model_only && drafter.enabled() &&
+            const bool mixed_dspark = model_round && (!lane_policy.model_only || may_switch_drafter) && drafter.enabled() &&
                                       envcfg::flag("STRIX_INKLING_MIXED_DSPARK", true);
             const bool mixed_dflash = model_round && drafters.block.enabled();
             round_tap_rows = mixed_dflash || mixed_dspark ? opt.context : 0U;
@@ -390,7 +394,7 @@ inline MiniServeCohort make_mini_device_cohort(
                 binding = serve::measure_startup("drafter_load", [&] {
                     return std::make_unique<MiniServeLaneBinding>(*decoder, opt.context, drafter.path, drafters.block.path,
                         block_arm.wins_ties, opt.tier, slot_cap, mixed_dspark, mixed_dflash, served_block && resident_draft,
-                        lane_policy.round_proposer && model_round, opt.weight_options.tier.env);
+                        lane_policy.round_proposer && model_round, opt.weight_options.tier.env, adaptive_draft);
                 });
             if (spec_blocked && opt.speculation) windows_declined = "split round uses one row per lane";
             cohort_window_program = lane_policy.round_proposer && (mixed_dflash || mixed_dspark) &&
@@ -642,7 +646,7 @@ inline MiniServeCohort make_mini_device_cohort(
                 ? std::string_view(experts->value) : "checkpoint",
             serve::controller_fusion_enabled() ? dense_policy.cuda_controller : serve::ResidentCudaControllerBand::off,
             selected_kv.paged, tail, packed_decode, block_scaled_moe_decode, wide_grouped_moe,
-            served_graphs, advance, lanes_bound && drafters.block.enabled()}, "load");
+            served_graphs, advance, lanes_bound && drafters.block.enabled(), mini_fused_expert_gemm_identity(opt.tier)}, "load");
     }
 #endif
     if constexpr (kServeHip) {
@@ -748,6 +752,7 @@ inline MiniServeCohort make_mini_device_cohort(
     if (speculation.admitted && !windows) speculation.reason = windows_declined;
     speculation.admitted = windows;
     std::cerr << mini_speculation_line(speculation, opt.verify_rows) << '\n';
+    std::cerr << (lanes_bound ? adaptive_draft : spec::AdaptiveDraftPolicy{}).receipt() << '\n';
     std::cerr << spec::depth_by_live_line(mini_depth_by_live(opt.tier)) << '\n';  // the command line prints the same line
     if (windows) {
         for (auto* found : {&drafter, &drafters.block}) {
@@ -793,7 +798,8 @@ inline MiniServeCohort make_mini_device_cohort(
                                       ";kv-page-rows=" + std::to_string(cohort->paged_kv_block_rows()) : ""))
         : nullptr;
     return {std::move(cohort), weights, std::move(projected_bias_dispatches), chunk_rows, pieces, served_route,
-            admitted_lane_policy, std::move(selected_kv.precision), std::move(scalar_depth_calibration)};
+            admitted_lane_policy, std::move(selected_kv.precision), std::move(scalar_depth_calibration),
+            lanes_bound ? adaptive_draft : spec::AdaptiveDraftPolicy{}};
 }
 
 } // namespace strix::inkling2

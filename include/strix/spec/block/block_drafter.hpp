@@ -1,5 +1,7 @@
 #pragma once
 
+#include "strix/spec/draft/adaptive_draft.hpp"
+
 // Block drafting on the shared drafting layer: ONE linear block per verify step, built from mixed sources, verified
 // exactly (longest matching prefix) by any target that can run R rows and commit a prefix.
 // Home: shared (strix::spec, model-agnostic: emitted ids + measured walls only; no engine, GGUF or device types).
@@ -136,6 +138,7 @@ inline constexpr std::uint32_t kMaxChainDepth = 16;
 }
 
 struct BlockConfig {
+    AdaptiveDraftPolicy adaptive_draft{};
     ArbiterConfig arbiter = [] {
         ArbiterConfig c;
         c.windows.clear();
@@ -318,6 +321,7 @@ private:
     ChainDrafter* chain_;
     std::optional<ContextProposer> proposer_;
     Arbiter arbiter_;
+    DraftAcceptance adaptive_acceptance_;
     bool sampled_ = false;
     Proposal proposal_;
     SpecStats stats_;

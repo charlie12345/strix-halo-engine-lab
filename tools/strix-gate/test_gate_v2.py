@@ -65,6 +65,25 @@ class Statistics(unittest.TestCase):
         with self.assertRaisesRegex(v2.GateError, "case.CAND"):
             v2.check_resident_step_digest(line, "0123456789abcdef", "case.CAND")
 
+    def test_teacher_prompt_gate_rejects_serial_or_unexecuted_candidate(self):
+        receipt = (b'strix-teacher-prompt/v1 {"tile":4096,"tiled_rows":1024,"input_rows":1024,'
+                   b'"tier":"fast","grouped_moe":true,"moe_wmma":true}')
+        witness = b"MoE prompt rows: grouped FP16 WMMA K-quant envelope (FAST, unqualified)"
+        good = receipt + b"\r\n" + witness + b"\r\n"
+        args = dict(input_rows=1024, head_rows=64, tier="fast", wmma=True, what="a.FAST")
+        self.assertEqual(v2.check_teacher_prompt_capture(good, **args), (4096, 1024))
+        for bad in (b"", receipt, good + good, good.replace(b'1024,"input_rows"', b'960,"input_rows"'),
+                    good.replace(b'"tier":"fast"', b'"tier":"turbo"'),
+                    good.replace(b'"grouped_moe":true', b'"grouped_moe":false'),
+                    good + b"prompt MoE WMMA declined for a step: not reserved\n"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(v2.GateError, "a.FAST"):
+                v2.check_teacher_prompt_capture(bad, **args)
+        args.update(tier="exact", wmma=False)
+        with self.assertRaises(v2.GateError):
+            v2.check_teacher_prompt_capture(good, **args)
+        no_wmma = receipt.replace(b'"tier":"fast"', b'"tier":"exact"').replace(b'"moe_wmma":true', b'"moe_wmma":false')
+        self.assertEqual(v2.check_teacher_prompt_capture(no_wmma, **args), (4096, 1024))
+
     def test_repeated_window_cannot_meet_the_row_minimum(self):
         w = window("one", 400, 0.001, 0.99, 0.0, 0.004, self.rng)
         with self.assertRaisesRegex(v2.GateError, "duplicate window"):

@@ -113,6 +113,26 @@ Any multi-row decode or verify kernel MUST be tested against the same row execut
 
 Batching MUST NOT silently change the arithmetic of a request unless that difference is an explicitly qualified mode.
 
+### EXACT non-finite canonicalisation (lane sums)
+
+IEEE addition commutes for every pair of operands except two NaNs: then the hardware keeps the payload of one
+operand, and which one depends on operand order. A compiler may commute a plain add, so two kernels with the same
+source tree could keep different NaN payloads. Batching would then change the result bits of a non-finite row.
+
+The shared wave32 lane sum (`gemv_rows::butterfly_sum`, `src/core/gemv_rows.hpp`) therefore takes the partner lane's
+value as the first source operand at every step (`gemv_rows::add_peer_first`, one `v_add_f32` per step). The compiler
+still emits the lane exchange (`v_permlanex16`, DPP moves), but it no longer chooses the add's operand order. Folding
+into a DPP add would fix that order too, but the compiler does not always fold the xor 1 step. On gfx1151 every kernel that binds this sum (the
+microscaled R1 MoE one-row, rows, union and whole-expert bodies, and the R1 SP launch) keeps the same NaN payload for the same
+lane values. This is what lets the multi-row R1 schedules run in EXACT. Two other places could also meet two NaNs. The accumulate
+FMA cannot: R1 weights are validated before launch, so they decode finite, and a swap of the two product operands
+cannot meet two NaNs. The activation multiplies of the epilogue are not pinned. Their order is the same in every
+body's gfx1151 code today, and the row-identity fixture below would catch a compiler change.
+
+This changed the EXACT reference once (12-05), for NaN payload bits only. Every finite or infinite result is bitwise
+identical to the earlier reference. Row identity under batching now holds for non-finite rows too
+(`tests/moe_core/microscaled_r1_hip.hip`, variant 3 and `--check-tail-rows`).
+
 ## Deterministic ties
 
 Routing, top-k selection and any discrete choice with equal scores MUST have a deterministic tie rule.

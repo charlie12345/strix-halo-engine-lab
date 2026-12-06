@@ -9,6 +9,7 @@
 #include "strix/hip_mtp_native_validation.hpp"
 #include "strix/hip_launch_context.hpp"
 #include "strix/hip_moe_route_launcher.hpp"
+#include "strix/hip_qwen_router_bf16.hpp"
 #include "strix/known_window_cohort.hpp"
 #include "strix/moe/route_file.hpp"
 #include "strix/q6p_registry.hpp"
@@ -1446,11 +1447,21 @@ void launch_typed(
     const bool half = bf16 && bf16->kind == q6p::Kind::bf16 && bf16->rows == config.expert_count && bf16->cols == config.hidden_size;
     const bool staged = config.staged_logits && WeightKind == RouterWeightKind::f32 &&
         !half && staged_router_logits_eligible(config.hidden_size, config.expert_count, 0, weight.address);
-    // One decode row: the staged rows form (bit-identical logits), on the BF16 copy when one is registered.
+    // The extra slot follows the top-k weights and shares their arena lifetime.
+    const auto weight_bytes = static_cast<std::uint64_t>(config.top_k) * sizeof(float);
+    const auto* original = reinterpret_cast<const void*>(weight.address);
+    const auto* selected = half ? static_cast<const void*>(bf16->base) : original;
+    const auto pack = WeightKind == RouterWeightKind::f32 && context.logical_rows == 1U &&
+        context.request_concurrency == 1U && !staged && context.shared_gate &&
+        weights.bytes == weight_bytes + sizeof(float) ? find_hip_shared_router_gate(original, selected) : std::nullopt;
+    auto* gate = pack ? reinterpret_cast<float*>(weights.address + weight_bytes) : nullptr;
+    const auto* coefficients = pack ? pack->coefficients : selected;
+    // One decode row: preserve its staged form and selected coefficient storage.
     const bool one_row = WeightKind == RouterWeightKind::f32 && context.logical_rows == 1U && !staged &&
         launch_staged_router_one_row<Activation>(reinterpret_cast<const void*>(hidden.address),
-            reinterpret_cast<const float*>(weight.address), half ? static_cast<const void*>(bf16->base) : nullptr,
-            config.hidden_size, config.expert_count, reinterpret_cast<float*>(workspace.address), hip_execution_stream());
+            half ? nullptr : static_cast<const float*>(coefficients), half ? coefficients : nullptr,
+            config.hidden_size, config.expert_count, reinterpret_cast<float*>(workspace.address), hip_execution_stream(),
+            pack ? pack->shared_gate : nullptr, gate);
     if (one_row) {
     } else if (staged) {
         // The pair_logits geometry of this width (eligibility matched its hidden size and expert count).
@@ -1476,6 +1487,8 @@ void launch_typed(
         config.hidden_size, config.expert_count, reinterpret_cast<float*>(workspace.address));
     }
     check_hip(hipGetLastError(), "HIP parallel MoE route logits launch");
+    if (one_row && gate)
+        *context.shared_gate = {hidden.address, reinterpret_cast<std::uintptr_t>(gate), hip_execution_stream(), context.step_id};
     if (config.wave_topk) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, wave_parallel_moe_route_select_kernel, dim3(context.logical_rows), dim3(kThreads),
             0, hip_execution_stream(), reinterpret_cast<const float*>(workspace.address),

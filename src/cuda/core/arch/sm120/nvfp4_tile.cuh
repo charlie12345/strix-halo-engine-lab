@@ -383,15 +383,19 @@ struct RmsRowNorm {
 // w at step i holds the 32 consecutive elements 256 i + 32 w + lane = head 2 i + (w >> 2), quarter w & 3, lane = position & 31: the
 // same warp_sum_xor input in the same lane order as chunk_norm's warp (w & 3) of that head, so the same partial; the four partials
 // and the inv / gain / silu chain are cuda_core gated_head_inv / gated_head_value (recur_norm.cuh), shared with chunk_norm.
-// z: the gate rows (stride in), gain: kGatedHead values. Requires in % kGatedHead == 0 and in <= 64 heads.
-struct GatedHeadNorm {
+// z: the gate rows (stride in), gain: Contract::head values. Requires in % Contract::head == 0 and in <= 64 heads.
+// Contract: the gated-norm + pack trait of the value-head width (nvfp4_tile.hpp GatedNormHead).
+template <class Contract>
+struct GatedHeadNormOf {
     const float* z;
     const float* gain;
     float eps;
     template <int NREG>
     __device__ __forceinline__ void apply(float (&v)[NREG], std::uint32_t r, std::uint32_t in, float*) const {
         namespace cc = ::strix::cuda_core;
-        static_assert(cc::kGatedHead == 128 && kGatedNormHead == cc::kGatedHead, "two heads per 256-thread step; one head width");
+        constexpr std::uint32_t kHead = Contract::head;
+        static_assert(kHead == cc::kGatedHead, "the head width of the shared gated-norm arithmetic (recur_norm.cuh)");
+        static_assert(2u * kHead == 256u, "two heads per 256-thread step (warps 0..3 and 4..7)");
         __shared__ float part[2 * NREG][4];
         const std::uint32_t lane = threadIdx.x & 31u, w = threadIdx.x >> 5;
 #pragma unroll
@@ -407,12 +411,13 @@ struct GatedHeadNorm {
         for (int i = 0; i < NREG; ++i) {
             const std::uint32_t idx = threadIdx.x + 256u * i;
             if (idx < in) {
-                const float* q = part[idx / cc::kGatedHead];
-                v[i] = cc::gated_head_value(v[i], cc::gated_head_inv(q[0], q[1], q[2], q[3], eps), gain[idx % cc::kGatedHead], zr[idx]);
+                const float* q = part[idx / kHead];
+                v[i] = cc::gated_head_value(v[i], cc::gated_head_inv(q[0], q[1], q[2], q[3], eps), gain[idx % kHead], zr[idx]);
             }
         }
     }
 };
+using GatedHeadNorm = GatedHeadNormOf<GatedNorm>;
 
 // A row normaliser (Norm, above) folded into the quantiser: the FAST4 A operand straight from the un-normalised rows, no f32
 // normalised row in memory. One CTA per row, NREG * 256 >= in; dynamic smem in * 4 bytes holds the normalised row for the 16-group

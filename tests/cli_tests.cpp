@@ -339,6 +339,51 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
             "MiniMax passes --profile turbo to the pair engine");
 
     {
+        // Qwen4: the HIP TURBO preset projects its TURBO model file (G5) and the pack id the engine must admit.
+        const auto qwen4 = strix::model_description::load((data / "models/qwen4-35b-a3b.toml").string());
+        const auto q4turbo = profile::resolve_model_preset(qwen4, Name::turbo, "hip");
+        std::vector<std::string> args;
+        q4turbo.append_options(args);
+        require(q4turbo.model_file == "qwen4fix4-g5.gguf" && q4turbo.model_pack == "qwen4-udplus-g5-q5ple-v1" &&
+                    args == std::vector<std::string>{"--profile", "fast", std::string(profile::turbo::kProfileModelOption),
+                                                     "qwen4fix4-g5.gguf", std::string(profile::turbo::kProfileModelPackOption),
+                                                     "qwen4-udplus-g5-q5ple-v1"},
+                "Qwen4 HIP TURBO projects the G5 model file and its pack id as a default");
+        require(q4turbo.config.find("model_file") != nullptr, "the receipt configuration states the TURBO model file");
+        for (const auto* option : {"--turbo-weights-pack", "--turbo-weights-profile-pack", "--turbo-weights"}) {
+            std::vector<std::string> explicit_weights{option, "x"};
+            q4turbo.append_options(explicit_weights);
+            require(std::ranges::count(explicit_weights, std::string(profile::turbo::kProfileModelOption)) == 0,
+                    "an explicit weight request keeps the given model");
+        }
+        for (const auto& [tier, backend] : {std::pair{Name::fast, "hip"}, std::pair{Name::standard, "hip"},
+                                            std::pair{Name::turbo, "cuda"}}) {
+            std::vector<std::string> other;
+            profile::resolve_model_preset(qwen4, tier, backend).append_options(other);
+            require(std::ranges::count(other, std::string(profile::turbo::kProfileModelOption)) == 0,
+                    "the TURBO model file is the HIP TURBO preset only");
+        }
+        // The engine side: a file name beside the given model; absent keeps the given model with a note.
+        const auto dir = std::filesystem::temp_directory_path() / "strix-cli-tests-profile-model";
+        std::filesystem::create_directories(dir);
+        const auto given = (dir / "base.gguf").string();
+        std::filesystem::remove(dir / "q4turbo.gguf");
+        const auto absent = profile::turbo::resolve_profile_model(given, "q4turbo.gguf");
+        require(!absent.applied && absent.path == given && absent.note.find("absent") != std::string::npos,
+                "an absent TURBO model file keeps the given model and says so");
+        { std::ofstream(dir / "q4turbo.gguf") << "x"; }
+        const auto present = profile::turbo::resolve_profile_model(given, "q4turbo.gguf");
+        require(present.applied && present.path == (dir / "q4turbo.gguf").string() && present.note.empty(),
+                "a present TURBO model file replaces the given model");
+        const auto same = profile::turbo::resolve_profile_model((dir / "q4turbo.gguf").string(), "q4turbo.gguf");
+        require(!same.applied && same.note.empty(), "the TURBO model file itself is kept as given");
+        bool refused = false;
+        try { (void)profile::turbo::resolve_profile_model(given, "../q4turbo.gguf"); } catch (const std::invalid_argument&) { refused = true; }
+        require(refused, "the TURBO model file is a bare file name");
+        std::filesystem::remove_all(dir);
+    }
+
+    {
         // The Qwen3.8 Flash-Next HIP preset serves the native TURBO column (the route-prune receipt applies through the
         // preset front alone); other backends keep FAST.
         const auto flash = strix::model_description::load((data / "models/qwen3.8-flash-next.toml").string());

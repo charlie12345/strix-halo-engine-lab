@@ -322,7 +322,10 @@ public:
 
     void include_workspace(WorkspaceShape& shape, unsigned max_rows) const {
         const auto format = activation(max_rows);
-        const auto rows = std::min(max_rows, tensor_projection_chunk_rows(format));
+        // A binder that plans the full shared chunk plans the full chunk of a split-free tiled W6 image
+        // (single_chunk_limit: one launch per served round); every other image keeps min(max_rows, shared chunk).
+        const auto shared = tensor_projection_chunk_rows(format), chunk = single_chunk_limit(format);
+        const auto rows = chunk > shared && max_rows >= shared ? chunk : std::min(max_rows, shared);
         const bool wide = format != TensorActivation::bf16;
         if (wide) {
             shape.a8_codes = std::max(shape.a8_codes, std::size_t{rows} * inputs_);
@@ -382,16 +385,27 @@ public:
 
     // The logical forward may be wider than the resident workspace. In
     // particular, attention can bind a 64-row workspace and run long prompts.
-    [[nodiscard]] unsigned chunk_rows(TensorActivation format, const Workspace& work) const noexcept {
-        auto rows = work.shape().chunk_rows(format, inputs_);
+    [[nodiscard]] unsigned chunk_rows(TensorActivation format, const Workspace& work, unsigned limit = 0U) const noexcept {
+        auto rows = work.shape().chunk_rows(format, inputs_, limit);
         if (format != TensorActivation::bf16 && native_fp8_attention_ && splits_ > 1U)
             rows = static_cast<unsigned>(std::min<std::size_t>(rows, work.partials.span().size() / outputs_ / splits_));
         return rows;
     }
 
+    // Rows of one launch of this image alone (project): the shared chunk, or kTensorW6TiledMaxRows for a split-free
+    // tiled W6 image (tensor_projection_image_chunk_rows). Grouped calls keep chunk_rows: the batched launch admits
+    // w6::kMaxRows only.
+    [[nodiscard]] unsigned single_chunk_limit(TensorActivation format) const noexcept {
+#if defined(__HIPCC__)
+        return tensor_projection_image_chunk_rows(format, tiled_w6_, schedule_, inputs_, splits_, attention_candidate_);
+#else
+        return tensor_projection_chunk_rows(format);
+#endif
+    }
+
     [[nodiscard]] gpu::Status project_prepared(TensorActivation activation_format, unsigned rows, float* output,
         unsigned output_pitch, TensorEpilogue epilogue, Workspace& work, gpu::Stream stream, float softcap = 0.0F) const {
-        if (!output || rows == 0U || rows > tensor_projection_chunk_rows(activation_format) || output_pitch < outputs_ ||
+        if (!output || rows == 0U || rows > single_chunk_limit(activation_format) || output_pitch < outputs_ ||
             (epilogue == TensorEpilogue::bf16_softcap && (!(softcap > 0.0F) || !std::isfinite(softcap))))
             return core::row_transforms::invalid;
         const bool wide = activation_format != TensorActivation::bf16;
@@ -599,7 +613,7 @@ public:
             return *register_b;
 #endif
         const auto format = activation(rows);
-        const auto limit = chunk_rows(format, work);
+        const auto limit = chunk_rows(format, work, single_chunk_limit(format));
         if (limit == 0U) return core::row_transforms::invalid;
         for (unsigned first = 0; first < rows;) {
             const unsigned live = std::min(limit, rows - first);
@@ -804,11 +818,16 @@ private:
         return Binding::launch(bound, x, rows, outputs, pitches, epilogue, softcap, work.partials.data(), stream);
     }
 
+public:
+    // nullopt: no register-B binding (or a height above it); the caller runs the image's tile bodies.
     [[nodiscard]] std::optional<gpu::Status> project_register_b(const float* input, unsigned rows, float* output,
         unsigned output_pitch, TensorEpilogue epilogue, Workspace& work, gpu::Stream stream, float softcap) const {
         using hip_backend::w6_register_b::Binding;
         // Every height, in chunks of at most kMaxRows (launch_rows): a row's bits never depend on its call's height.
         if (!register_b_) return std::nullopt;
+        // Same contract as project_prepared: a softcap epilogue needs a finite positive cap.
+        if (epilogue == TensorEpilogue::bf16_softcap && (!(softcap > 0.0F) || !std::isfinite(softcap)))
+            return core::row_transforms::invalid;
         const Binding* const one[] = {register_b_.get()};
         for (unsigned first = 0U; first < rows;) {
             const unsigned live = Binding::launch_rows(one, rows - first, work.partials.span().size());
@@ -822,6 +841,7 @@ private:
         return success;
     }
 
+private:
     void stage_group8(const weight::Slice& source, gpu::Stream stream) {
         const auto pitch = core::onfly::q8_row_bytes(inputs_);
         constexpr unsigned chunk = 256U;
@@ -940,6 +960,15 @@ template <std::size_t Max, class Find, class Exact>
             for (std::size_t j = begin; j < i; ++j) {
                 const auto& projection = projections[j];
                 auto* y = projection.output + std::size_t{first} * projection.outputs;
+#if defined(__HIPCC__)
+                // A member the group launch declined (a lone image, a mixed group) keeps its bound register-B kernel,
+                // exactly as Image::project does; only images without one reach the tile bodies below.
+                if (const auto register_b = images[j]->project_register_b(x, live, y, projection.outputs, epilogue,
+                        work, stream, 0.0F)) {
+                    if (*register_b != success) return *register_b;
+                    continue;
+                }
+#endif
                 if (images[j]->fuse_activation(x, y, projection.outputs, live) &&
                     images[j]->activation(rows) == TensorActivation::bf16) {
                     const auto status = images[j]->project_fused(x, live, y, projection.outputs,

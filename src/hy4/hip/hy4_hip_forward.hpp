@@ -45,6 +45,7 @@ struct ForwardOptions {
     bool prefill_expert_a8 = false;           // Explicit FAST/TURBO routed gate/up on the shared IU8 tile
     bool head_q8 = false;                      // FAST weights.head.q8_0@1: Q8_0 copy of the BF16 head for the decode head
     std::string decode_iu4;                    // TURBO decode_iu4 classes ("" off): calibrated IU4 copies from the packs beside the parts
+    bool moe_route_bf16 = false;
     std::string decode_q6;                     // FAST decode_q6 classes ("" off): lossy 6-bit Q6P32 copies made at load (q6p requantizer)
     std::uint32_t verify_rows = 0;             // rows of a verify pass; rings sized for them; 0 = none
     bool wide_cohort = false;                 // larger shared verify arena, used by whole-model serving only

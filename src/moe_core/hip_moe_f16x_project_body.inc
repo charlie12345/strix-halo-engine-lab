@@ -218,11 +218,15 @@ if constexpr(BWords>=4U)
 #endif
         const bool bad=!isfinite(g)||!isfinite(u)||!isfinite(hv);
         if(live) {
-            if constexpr((Core&4U)!=0U)f16_store_global(at(view.output,r)+slot*2U*outputs+out,hv);
+            if (Code && view.code_activation_bf16)
+                reinterpret_cast<std::uint16_t*>(at(view.output,r))[slot*outputs+out]=static_cast<std::uint16_t>(bf16_word(hv));
+            else if constexpr((Core&4U)!=0U)f16_store_global(at(view.output,r)+slot*2U*outputs+out,hv);
             else at(view.output,r)[slot*2U*outputs+out]=hv;
         }
-        float m=fabsf(hv);
-        for(int stride=8;stride!=0;stride/=2)m=fmaxf(m,strix::qwen_dpp::xor32(m, stride));
-        if(live&&i==0U)atomicMax(reinterpret_cast<unsigned*>(at(view.down_sums,r))+slot,__float_as_uint(m));
+        if (!Code || !view.code_activation_bf16) {
+            float m=fabsf(hv);
+            for(int stride=8;stride!=0;stride/=2)m=fmaxf(m,strix::qwen_dpp::xor32(m, stride));
+            if(live&&i==0U)atomicMax(reinterpret_cast<unsigned*>(at(view.down_sums,r))+slot,__float_as_uint(m));
+        }
         if(live&&bad){atomicOr(at(view.status,r),projection_nonfinite);atomicOr(csr.summary,projection_nonfinite);}
     }

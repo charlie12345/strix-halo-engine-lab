@@ -62,6 +62,13 @@ inline constexpr unsigned kJoinSlack = 15U;     // a remainder under 16 rows joi
     return rows >= 4096U && experts != 0U && std::uint64_t{rows} * top_k >= 64ULL * experts ? 128U : 32U;
 }
 
+// At least one worker per output tile. Each worker walks disjoint CSR batches.
+[[nodiscard]] constexpr unsigned persistent_batch_workers(unsigned batches, unsigned column_tiles, unsigned processors) noexcept {
+    if (!column_tiles || !processors) return batches;
+    const auto workers = (std::uint64_t{processors} + column_tiles - 1U) / column_tiles;
+    return workers < batches ? static_cast<unsigned>(workers) : batches;
+}
+
 // Tile batches the gate/up and down launches cover for one pass (the grid bound, before empty tiles exit).
 [[nodiscard]] constexpr std::uint64_t tile_bound(unsigned rows, unsigned top_k, unsigned experts) noexcept {
     const unsigned tile = tile_rows(rows, top_k, experts);

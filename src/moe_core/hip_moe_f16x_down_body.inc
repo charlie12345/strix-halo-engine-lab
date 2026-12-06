@@ -21,7 +21,8 @@
     if constexpr(T::Table) if(t<Batch) {
         const bool live=t<count;const unsigned r=live?csr.rows[begin+t]:0U,slot=live?csr.slots[begin+t]:0U;
         rows.row[t]=r;rows.slot[t]=slot;
-        rows.exponent[t]=live?f16_exponent(__uint_as_float(static_cast<unsigned>(at(view.down_sums,r)[slot]))):0;
+        if (Code && view.code_activation_bf16) rows.exponent[t]=0;
+        else rows.exponent[t]=live?f16_exponent(__uint_as_float(static_cast<unsigned>(at(view.down_sums,r)[slot]))):0;
     }
     const auto row_of=[&](unsigned a)->unsigned{if constexpr(T::Table)return rows.row[a];else return a<count?csr.rows[begin+a]:0U;};
     const auto slot_of=[&](unsigned a)->unsigned{if constexpr(T::Table)return rows.slot[a];else return a<count?csr.slots[begin+a]:0U;};
@@ -45,7 +46,7 @@
     [[maybe_unused]] constexpr bool AImage=false;
 #endif
     [[maybe_unused]] constexpr unsigned AWords=AImage?2U:4U;
-    const float* a_src[AParts];float a_scale[AParts];bool a_live[AParts];unsigned a_row[AParts],a_part[AParts];
+    const unsigned char* a_src[AParts];float a_scale[AParts];bool a_live[AParts];unsigned a_row[AParts],a_part[AParts];
 #pragma unroll
     for(unsigned j=0;j<AParts;++j) {
         const unsigned c=t+T::Threads*j;
@@ -54,7 +55,11 @@
         a_scale[j]=ldexpf(1.0F,exp_of(safe));
         // Probe 8192 (hot A, attribution only): every row reads the batch's first (row, slot).
         const unsigned ar=(Tune&8192U)?0U:safe;
-        a_src[j]=at(view.output,row_of(ar))+2ULL*slot_of(ar)*width+16U*a_part[j];
+        const unsigned slot = slot_of(ar);
+        const auto* row = at(view.output,row_of(ar));
+        if (Code && view.code_activation_bf16)
+            a_src[j]=reinterpret_cast<const unsigned char*>(row)+2ULL*(slot*width+16U*a_part[j]);
+        else a_src[j]=reinterpret_cast<const unsigned char*>(row+2ULL*slot*width+16U*a_part[j]);
 #ifdef STRIX_F16X_DOWN_A16
         if constexpr(AImage)a_img[j]=image+static_cast<std::size_t>(begin+(a_live[j]?a_row[j]:0U))*(width/8U)+2U*a_part[j];
 #endif
@@ -93,10 +98,16 @@
         for(unsigned j=0;j<AParts;++j) {
             if constexpr(Core!=0U) {
 #pragma unroll
-                for(unsigned q=0;q<4U;++q)r.a[j][q]=f16_load(a_src[j]+64U*step+4U*q);
-            } else if(a_live[j])
+                for(unsigned q=0;q<4U;++q)r.a[j][q]=f16_load(a_src[j]+256U*step+16U*q);
+            } else if(a_live[j]) {
+                if (Code && view.code_activation_bf16) {
+                    r.a[j][0]=f16_load(a_src[j]+128U*step);
+                    r.a[j][1]=f16_load(a_src[j]+128U*step+16U);
+                } else {
 #pragma unroll
-            for(unsigned q=0;q<4U;++q)r.a[j][q]=f16_load(a_src[j]+64U*step+4U*q);
+                    for(unsigned q=0;q<4U;++q)r.a[j][q]=f16_load(a_src[j]+256U*step+16U*q);
+                }
+            }
         }
 #ifdef STRIX_F16X_DOWN_KQ
         if constexpr((Tune&4096U)==0U) {
@@ -122,8 +133,13 @@
 #endif
             {
             if constexpr(Code) {
-                cv.a[j][0]=bf16_from_f32(r.a[j][0],r.a[j][1]);
-                cv.a[j][1]=bf16_from_f32(r.a[j][2],r.a[j][3]);
+                if (view.code_activation_bf16) {
+                    cv.a[j][0]=r.a[j][0];
+                    cv.a[j][1]=r.a[j][1];
+                } else {
+                    cv.a[j][0]=bf16_from_f32(r.a[j][0],r.a[j][1]);
+                    cv.a[j][1]=bf16_from_f32(r.a[j][2],r.a[j][3]);
+                }
             } else {
                 cv.a[j][0]=f16_from_f32(r.a[j][0],r.a[j][1],a_scale[j]);
                 cv.a[j][1]=f16_from_f32(r.a[j][2],r.a[j][3],a_scale[j]);

@@ -101,6 +101,10 @@ inline constexpr sp::Lever table[] = {
     {.name = "pf_store_epilogue", .env = "STRIX_HY4_PF_STORE_EPILOGUE", .option = "", .value = {}, .builtin = "1",
      .kind = sp::Kind::exact, .target = "", .off = "0", .source = "fuse the prefill BF16 store epilogue",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "v1"}}}, .env_flag_match = EnvFlagMatch::first_character},
+    {.name = "prompt_q8_f16", .env = "STRIX_HY4_PROMPT_Q8_F16", .option = "", .value = {}, .builtin = "0",
+     .kind = sp::Kind::bit_changing, .runnable = {false, true, false, true}, .target = "", .off = "0",
+     .source = "Explicit tiled Q8_0 FP16-operand projections in one-node prompt windows; quality and timing pending",
+     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "q8-prompt-f16-v1"}}}, .omit_builtin_ladder = true},
 };
 
 // decode_iu4 data: the pack of a GGUF part is the part's path + this suffix; a tensor's class is the name between
@@ -390,6 +394,19 @@ struct Resolved {
     scoped.regime.promotion_execution = regime.promotion_execution;
     out->resolution = sp::resolve(out->engine, scoped);
     const auto tier = out->resolution.profile;
+    const auto& prompt_f16 = out->resolution.find("prompt_q8_f16")->value;
+    if (prompt_f16 != "0" && prompt_f16 != "1")
+        throw std::invalid_argument("STRIX_HY4_PROMPT_Q8_F16 expects 0 or 1");
+    if (prompt_f16 == "1") {
+        if ((tier != sp::Name::fast && tier != sp::Name::turbo) || regime.topology != Topology::one_node)
+            throw std::invalid_argument("STRIX_HY4_PROMPT_Q8_F16 requires one-node FAST or TURBO");
+        if (sp::last_setting(inputs.cli, "prompt_rows") == nullptr) {
+            scoped.cli.emplace_back("prompt_rows", table[0].value[fast]);
+            out->resolution = sp::resolve(out->engine, scoped);
+        }
+        if (out->resolution.find("prompt_rows")->value == "0")
+            throw std::invalid_argument("STRIX_HY4_PROMPT_Q8_F16 requires a nonzero prompt window");
+    }
     if ((tier == sp::Name::fast || tier == sp::Name::turbo) && regime.device == Device::gfx1151) {
         const char* a8 = sp::environment(inputs.env, "STRIX_HY4_PF_EXPERT_A8");
         out->prefill_expert_a8 = a8 != nullptr && std::string_view(a8) == "1";

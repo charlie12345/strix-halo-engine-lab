@@ -207,7 +207,7 @@ Options parse_options(std::span<const std::string> arguments) {
     }
     if (o.world != 1U && (o.session_cache_mb != 0U || o.session_cli))
         throw std::invalid_argument("--session-cache-mb and the session CLI need --world 1");
-    if (o.session_cache_mb != 0U && o.pair.decoded_tile)
+    if (o.session_cache_mb != 0U && o.pair.approximate_prefill())
         throw std::invalid_argument("--session-cache-mb requires exact KV rows");
     if (o.session_cli) {
         if (!o.prompt_u32.empty()) throw std::invalid_argument("--prompt-u32 conflicts with the named-session CLI");
@@ -235,7 +235,7 @@ sv::Json effective_config(const Options& options) {
     auto values = sv::Json::object();
     values.set("world", sv::Json(std::uint64_t{options.world}));
     values.set("session_cache_mb", sv::Json(std::uint64_t{options.session_cache_mb}));
-    values.set("prefix_cache", sv::Json(options.world == 1U && options.prefix_reuse && !options.pair.decoded_tile));
+    values.set("prefix_cache", sv::Json(options.world == 1U && options.prefix_reuse && !options.pair.approximate_prefill()));
     if (options.pair.prefill_iu4)
         values.set("prefill_iu4_layer", entry(sv::Json(std::uint64_t{*options.pair.prefill_iu4}), "env"));
     values.set("rank", entry(options.pair.rank > 1U ? sv::Json() : sv::Json(std::uint64_t{options.pair.rank}),

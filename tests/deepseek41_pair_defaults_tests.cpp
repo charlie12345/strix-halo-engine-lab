@@ -681,6 +681,18 @@ void test_profile() {
         auto fast_args = plain_args;
         fast_args.insert(fast_args.end(), {"--profile", "fast"});
         const auto f = w.run(app, fast_args);
+        auto prompt_tile = w;
+        prompt_tile.env["STRIX_DS41_PROMPT_Q8_F16"] = "1";
+        const auto q8_tile = prompt_tile.run(app, fast_args);
+        check(q8_tile.profile->find("prompt_q8_f16")->value == "1" &&
+              q8_tile.profile->fingerprint() != f.profile->fingerprint(), "explicit Q8 tile changes the pair identity");
+        try {
+            (void)prompt_tile.run(app, plain_args);
+            check(false, "EXACT refuses the Q8 FP16 projection");
+        } catch (const std::invalid_argument&) {}
+        prompt_tile.env["STRIX_DS41_PROMPT_Q8_F16"] = "0";
+        check(prompt_tile.run(app, fast_args).profile->fingerprint() == f.profile->fingerprint(),
+              "explicit Q8 tile off keeps the incumbent pair identity");
         check(f.kv.tier == f.profile->profile && f.kv.tier_word() == std::string_view("fast") &&
                   f.kv.word() == "fp8" && !f.kv.changes_output(),
               "native FP8 KV receipt follows the resolved FAST tier");

@@ -88,6 +88,7 @@ inline PromptCompilerRequests prompt_compiler_requests(const Options& options,
     // The HC split-K numerical profiles, or the FAST capability lever (eager only: the split-K launcher is not graph safe).
     const bool hc_splitk_projection = hc_splitk_f32 || (options.hc_splitk_capability && !graph_mode);
     catalog_config.splitk_hyper_projection = hc_splitk_projection;
+    catalog_config.splitk_hyper_rows_eager = options.hc_splitk_capability && !graph_mode;
     catalog_config.splitk_deferred_norm = hc_deferred_norm;
     catalog_config.splitk_hyper_projection_fp64 = false;
     catalog_config.arithmetic_stats = nullptr;

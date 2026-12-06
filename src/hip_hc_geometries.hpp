@@ -6,6 +6,7 @@
 // so admission and compiled kernels cannot drift apart.
 
 #include "core/hc_geometry.hpp"
+#include "strix/hc_split_geometry.hpp"
 #include "strix/model/bind.hpp"
 #include "strix/model_data/qwen3_8_flash_next.hpp"
 #include "strix/model_data/qwen4_35b_a3b.hpp"
@@ -41,5 +42,18 @@ constexpr bool fast(std::uint64_t hidden, std::uint64_t streams, std::uint64_t r
 constexpr bool prompt_wmma(std::uint64_t hidden, std::uint64_t streams, std::uint64_t rank) noexcept {
     return ::strix::core::hc::find_geometry(PromptWmma{}, hidden, streams, rank) != PromptWmma::size;
 }
+
+// Split-K HC launcher admission. The catalog (serial kernel ids) and the known-window rows build their launcher
+// configs from it, so both name the same kernel: a split-K request runs split-K on the fast-path geometries, and on
+// the eager split-K rows geometries (single row + known-window rows) only when the eager rows lever asked for it.
+constexpr bool splitk_launcher(bool splitk, bool eager_rows, std::uint64_t hidden, std::uint64_t streams,
+                               std::uint64_t rank) noexcept {
+    return splitk && (fast(hidden, streams, rank) || (eager_rows && ::strix::hc_split::admits(hidden, streams, rank)));
+}
+static_assert(splitk_launcher(true, false, FlashNext::hidden, FlashNext::streams, FlashNext::rank) &&
+                  !splitk_launcher(true, false, Qwen4::hidden, Qwen4::streams, Qwen4::rank) &&
+                  splitk_launcher(true, true, Qwen4::hidden, Qwen4::streams, Qwen4::rank) &&
+                  !splitk_launcher(false, true, Qwen4::hidden, Qwen4::streams, Qwen4::rank),
+              "split-K HC admission: fast path always, eager rows geometry only with its lever");
 
 }  // namespace strix::hc_geometries

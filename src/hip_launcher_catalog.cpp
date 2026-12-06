@@ -160,10 +160,11 @@ hyper_mix_config(
     config.prefetch_rows = prefetch_rows;
     config.prefetch_q8_output = prefetch_output;
     config.lane_chain_output = lane_chain;
-    // The split-K FP32 bodies of the HC routes are compiled for the fast-path geometries; a prompt-only WMMA geometry
-    // admitted under a split-K profile (validate_numerical_catalog_config) keeps its HC launcher on the non-split route
-    // and takes the split-K profile's prefill HC through the WMMA rows (fast_prefill).
-    config.splitk_projection = splitk && hc_geometries::fast(model.hidden_size, model.hc_count, model.hc_lowrank);
+    // splitk: hc_geometries::splitk_launcher of the catalog config (callers). The split-K FP32 bodies of the HC routes
+    // are compiled for the fast-path geometries; a prompt-only WMMA geometry admitted under a split-K profile
+    // (validate_numerical_catalog_config) keeps its HC launcher on the non-split route and takes the split-K profile's
+    // prefill HC through the WMMA rows (fast_prefill), unless the eager split-K rows lever admits its geometry.
+    config.splitk_projection = splitk;
     config.splitk_deferred_norm = deferred_norm;
     config.splitk_projection_fp64 = splitk_fp64;
     config.arithmetic_stats = std::move(arithmetic_stats);
@@ -615,7 +616,8 @@ void register_complete_hip_kernel_catalog(
         hyper_mix_config(
             model,
             config.activation, config.parallel_hyper_mix, config.staged_hyper_projections, config.fused_staged_hyper_mix, config.typed_hyper_projection, config.prefetch_typed_hyper_rows, config.prefetch_q8_hyper_output, config.lane_chain_hyper_output,
-            config.splitk_hyper_projection, config.splitk_hyper_projection_fp64, config.prefetch_hc_projection_next_tile, config.arithmetic_stats, config.splitk_deferred_norm);
+            hc_geometries::splitk_launcher(config.splitk_hyper_projection, config.splitk_hyper_rows_eager, model.hidden_size,
+                model.hc_count, model.hc_lowrank), config.splitk_hyper_projection_fp64, config.prefetch_hc_projection_next_tile, config.arithmetic_stats, config.splitk_deferred_norm);
     hyper_mix = with_ext(hyper_mix, config);
     register_hip_hyper_mix_kernel_variant(
         model,
@@ -703,7 +705,8 @@ HipLauncherCatalog::HipLauncherCatalog(
           hyper_mix_config(
               model,
               config.activation, config.parallel_hyper_mix, config.staged_hyper_projections, config.fused_staged_hyper_mix, config.typed_hyper_projection, config.prefetch_typed_hyper_rows, config.prefetch_q8_hyper_output, config.lane_chain_hyper_output,
-              config.splitk_hyper_projection, config.splitk_hyper_projection_fp64, config.prefetch_hc_projection_next_tile, config.arithmetic_stats, config.splitk_deferred_norm,
+              hc_geometries::splitk_launcher(config.splitk_hyper_projection, config.splitk_hyper_rows_eager, model.hidden_size,
+                model.hc_count, model.hc_lowrank), config.splitk_hyper_projection_fp64, config.prefetch_hc_projection_next_tile, config.arithmetic_stats, config.splitk_deferred_norm,
               (config.fast_prefill_components & kFastPrefillHc) != 0U), config)),
       moe_route_(
           moe_route_config(

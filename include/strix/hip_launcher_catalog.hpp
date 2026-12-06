@@ -42,6 +42,9 @@ struct HipLauncherCatalogConfig {
     bool moe_wave_pair = false;  // STRIX_QWEN_MOE_WAVE_PAIR: two output rows per wave-row wave
     bool prefetch_hc_projection_next_tile = false;
     bool splitk_hyper_projection = false;
+    // The split-K request above comes from the eager split-K rows lever (TURBO capability, eager only): besides the
+    // fast-path geometries it then admits the eager split-K rows geometries (strix/hc_split_geometry.hpp).
+    bool splitk_hyper_rows_eager = false;
     bool splitk_hyper_projection_fp64 = false;
     bool virtual_q8_lm_head = false;
     bool prefetch_q8_lm_head = false;

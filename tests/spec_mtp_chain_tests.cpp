@@ -46,41 +46,90 @@ void resident_mtp_depth_policy() {
         }
     }
 
-    // The CPU enqueues dependent slot operations. Only a synchronization
-    // runs the queued device operations or makes their replies visible here.
-    const auto run = [](sp::MtpDepthPolicy policy, std::uint32_t limit) {
+    // The injected backend enqueues dependent slot operations; only a synchronization runs them and makes their
+    // replies visible. The chain's step decisions are the runtime's own (sp::mtp_draft_chain_after_step, the
+    // body of HipMtpRuntime::chain_after_step), driven by the runtime's loop (sp::run_resident_draft_chain_steps).
+    // cut_at: the keep test stops the chain after that step (0: never).
+    const auto run = [](sp::MtpDepthPolicy policy, std::uint32_t limit, bool has_cut = true,
+                        std::uint32_t cut_at = 0) {
         const auto depth = policy.cap(limit);
         std::vector<std::function<void()>> queue;
         std::vector<std::uint32_t> slots(depth + 1U, 0);
         slots.front() = 50;
         std::string order;
-        std::uint32_t submitted = 0;
+        sp::MtpDraftChainSteps steps;
+        steps.policy = policy;
+        steps.requested = steps.depth = depth;
         const auto synchronize = [&] {
             order += 'S';
             for (const auto& operation : queue) operation();
             queue.clear();
         };
         sp::run_resident_draft_chain_steps([&] {
-            if (submitted == depth) return false;
+            if (steps.stop || steps.k >= steps.requested) return false;
             order += 'D';
-            queue.push_back([&, k = submitted] { slots[k + 1U] = slots[k] + 1U; });
+            queue.push_back([&, k = steps.k] { slots[k + 1U] = slots[k] + 1U; });
             return true;
         }, [&] {
-            ++submitted;
-            if (policy.needs_step_reply(submitted, depth, true)) synchronize();
-            return submitted < depth;
+            return sp::mtp_draft_chain_after_step(steps, has_cut, [&](std::uint32_t k) {
+                synchronize();
+                MC_CHECK(slots[k + 1U] == 51U + k, "a step wait makes reply %u visible", k);
+            }, [&](std::uint32_t k) { return cut_at == 0U || k + 1U < cut_at; });
         });
         if (policy.fixed() && depth)
             MC_CHECK(slots.back() == 0U, "fixed drafting has no visible reply before verification");
         order += 'V';
         synchronize();
-        MC_CHECK(slots.back() == 50U + depth, "consecutive device slots feed the verifier");
-        return order;
+        MC_CHECK(slots[steps.depth] == 50U + steps.depth, "consecutive device slots feed the verifier");
+        return order + std::to_string(steps.depth);
     };
     const auto fixed = sp::parse_mtp_depth_policy("fixed:3");
-    MC_CHECK(run(fixed, 7) == "DDDVS", "fixed chain submits all drafts before the verify boundary");
-    MC_CHECK(run(fixed, 2) == "DDVS" && run(fixed, 0) == "VS", "budget caps the fixed chain");
-    MC_CHECK(run({}, 3) == "DSDSDVS", "adaptive chain still observes intermediate replies");
+    MC_CHECK(run(fixed, 7) == "DDDVS3", "fixed chain submits all drafts before the verify boundary");
+    MC_CHECK(run(fixed, 2) == "DDVS2" && run(fixed, 0) == "VS0", "budget caps the fixed chain");
+    MC_CHECK(run(fixed, 7, true, 1) == "DDDVS3", "a fixed chain never consults the cut");
+    MC_CHECK(run({}, 3) == "DSDSDVS3", "adaptive chain still observes intermediate replies");
+    MC_CHECK(run({}, 3, false) == "DDDVS3", "adaptive chain without a cut is sync-free");
+    MC_CHECK(run({}, 4, true, 2) == "DSDSVS2", "adaptive cut stops the chain at its step");
+}
+
+// Startup admission (validate_mtp_cli, CLI and HTTP): every policy x diagnostic combination, with the message
+// naming each explicit value; adaptive admits every diagnostic.
+void mtp_depth_policy_admission() {
+    const auto refusal = [](const char* policy, const char* top2, const char* batch_verify) -> std::string {
+        try {
+            sp::require_mtp_depth_policy_admissible(sp::parse_mtp_depth_policy(policy), top2, batch_verify);
+            return {};
+        } catch (const std::invalid_argument& error) {
+            return error.what();
+        }
+    };
+    const char* const top2_values[] = {nullptr, "0", "1", ""};
+    const char* const batch_values[] = {nullptr, "0", "1", "2", "3"};
+    for (const char* policy : {"", "adaptive", "fixed:1", "fixed:3", "fixed:8"}) {
+        for (const char* top2 : top2_values) {
+            for (const char* batch : batch_values) {
+                const bool fixed = sp::parse_mtp_depth_policy(policy).fixed();
+                const bool t = sp::mtp_draft_top2_requested(top2), b = sp::mtp_draft_batch_verify_requested(batch);
+                const auto message = refusal(policy, top2, batch);
+                MC_CHECK(message.empty() == !(fixed && (t || b)), "admission of %s top2=%s batch=%s", policy,
+                         top2 ? top2 : "(unset)", batch ? batch : "(unset)");
+                if (message.empty()) continue;
+                MC_CHECK(message.starts_with(std::string(sp::mtp_depth_policy_env) + "=" + policy),
+                         "refusal names the explicit policy: %s", message.c_str());
+                MC_CHECK((message.find(std::string(sp::mtp_draft_top2_env) + "=") != std::string::npos) == t &&
+                             (message.find(std::string(sp::mtp_draft_batch_verify_env) + "=") !=
+                              std::string::npos) == b,
+                         "refusal names exactly the requested diagnostics: %s", message.c_str());
+            }
+        }
+    }
+    MC_CHECK(sp::mtp_draft_top2_requested("") && !sp::mtp_draft_top2_requested("0") &&
+                 !sp::mtp_draft_batch_verify_requested("3") && sp::mtp_draft_batch_verify_requested("2"),
+             "predicates follow the runtime switches");
+    MC_CHECK(refusal("fixed:4", "1", "2") ==
+                 "STRIX_MTP_DEPTH_POLICY=fixed:4 excludes the draft readback diagnostics STRIX_MTP_DRAFT_TOP2=1, "
+                 "STRIX_MTP_DRAFT_BATCH_VERIFY=2: unset them or use STRIX_MTP_DEPTH_POLICY=adaptive",
+             "refusal text");
 }
 
 constexpr unsigned kH = 4;
@@ -544,6 +593,7 @@ void round_drafts_equal_lane_drafts() {
 }
 int main() {
     resident_mtp_depth_policy();
+    mtp_depth_policy_admission();
     for (const auto rows : {128U, 512U, 1024U, 2048U, 4096U}) {
         const auto full = feed<PosEngine>(rows, 64U, false, 16U, 512U);
         const auto kv = feed<PosKvEngine>(rows, 64U, true, 16U, 512U);

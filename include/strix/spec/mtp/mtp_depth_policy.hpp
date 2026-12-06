@@ -47,4 +47,66 @@ inline constexpr char mtp_depth_policy_env[] = "STRIX_MTP_DEPTH_POLICY";
     return policy;
 }
 
+// Draft readback diagnostics that a fixed greedy chain cannot serve: the runner-up logits copy of the
+// draft head (records_runner_up) and the per-stage batch comparison. The predicates are the runtime's own.
+inline constexpr char mtp_draft_top2_env[] = "STRIX_MTP_DRAFT_TOP2";
+inline constexpr char mtp_draft_batch_verify_env[] = "STRIX_MTP_DRAFT_BATCH_VERIFY";
+
+[[nodiscard]] constexpr bool mtp_draft_top2_requested(const char* raw) noexcept {
+    return raw != nullptr && raw[0] != '0';
+}
+
+[[nodiscard]] constexpr bool mtp_draft_batch_verify_requested(const char* raw) noexcept {
+    return raw != nullptr && (raw[0] == '1' || raw[0] == '2');
+}
+
+// Startup admission of the depth policy: a fixed policy refuses each requested readback diagnostic and the
+// message names every explicit value, so CLI and HTTP fail before device work instead of in the first cycle.
+inline void require_mtp_depth_policy_admissible(MtpDepthPolicy policy, const char* top2_raw,
+                                                const char* batch_verify_raw) {
+    if (!policy.fixed()) return;
+    std::string refused;
+    const auto add = [&](const char* name, const char* raw) {
+        refused += std::string(refused.empty() ? "" : ", ") + name + "=" + raw;
+    };
+    if (mtp_draft_top2_requested(top2_raw)) add(mtp_draft_top2_env, top2_raw);
+    if (mtp_draft_batch_verify_requested(batch_verify_raw)) add(mtp_draft_batch_verify_env, batch_verify_raw);
+    if (refused.empty()) return;
+    throw std::invalid_argument(std::string(mtp_depth_policy_env) + "=fixed:" +
+                                std::to_string(policy.fixed_depth) +
+                                " excludes the draft readback diagnostics " + refused +
+                                ": unset them or use " + mtp_depth_policy_env + "=adaptive");
+}
+
+inline void validate_configured_mtp_depth_policy() {
+    require_mtp_depth_policy_admissible(configured_mtp_depth_policy(),
+                                        envcfg::lookup_unrecorded(mtp_draft_top2_env),
+                                        envcfg::lookup_unrecorded(mtp_draft_batch_verify_env));
+}
+
+// Step bookkeeping of one draft chain, shared by the HIP runtime and its host fixture.
+struct MtpDraftChainSteps {
+    MtpDepthPolicy policy;
+    std::uint32_t requested = 0, depth = 0, k = 0;
+    bool stop = false;
+};
+
+// After step k of the chain: wait_step(k) runs only when a cut can still stop the chain there (never for a
+// fixed policy, never after the last requested step); keep_step(k) then applies the cut, false stops the
+// chain at depth k + 1. Returns whether another step follows.
+template <class WaitStep, class KeepStep>
+[[nodiscard]] bool mtp_draft_chain_after_step(MtpDraftChainSteps& steps, bool has_cut, WaitStep&& wait_step,
+                                              KeepStep&& keep_step) {
+    const auto k = steps.k++;
+    if (steps.policy.needs_step_reply(k + 1U, steps.requested, has_cut)) {
+        wait_step(k);
+        if (!keep_step(k)) {
+            steps.depth = k + 1U;
+            steps.stop = true;
+            return false;
+        }
+    }
+    return steps.k < steps.requested;
+}
+
 }  // namespace strix::spec

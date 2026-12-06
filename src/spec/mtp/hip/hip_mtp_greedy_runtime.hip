@@ -1011,7 +1011,7 @@ bool draft_batch_enabled(std::span<const HipMtpGreedyCohortMember> members,bool 
     }) >= 2;
 }
 bool draft_batch_verify() {
-    static const bool on=[]{const char* v=envcfg::lookup_unrecorded("STRIX_MTP_DRAFT_BATCH_VERIFY");return v && (v[0]=='1' || v[0]=='2');}();
+    static const bool on=spec::mtp_draft_batch_verify_requested(envcfg::lookup_unrecorded(spec::mtp_draft_batch_verify_env));
     return on;
 }
 bool draft_batch_verify_strict() {

@@ -40,6 +40,12 @@ least two full tiles. Both ranks agree on the prompt, model, layer cut, frame
 plan and execution identities before the first seam. The ordinary pair policy
 still applies when this switch is off.
 
+`STRIX_QWEN_PAIR_NATIVE_TAIL=1` is a FAST and TURBO experiment. On the explicit MTP
+handoff route it requires forced native tiles. On resident layer pairs the same
+prefill check applies to CLI and HTTP requests. Where two or more full tiles
+fit, the solo cursor must agree on every native frame and on the boundary of the
+serial suffix. Both ranks must use the same setting. Device qualification is pending.
+
 For the opt-in Qwen4 35B-A3B descriptor, the seam is 20,496 bytes per token.
 At a whole-layer cut of 20, each stage executes 15 recurrent and five
 attention layers. The prefill handoff gathers the second stage's state and

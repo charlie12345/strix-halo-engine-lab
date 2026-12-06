@@ -100,4 +100,22 @@ void exchange_decode_partials(const TensorCollectives& desc, unsigned rank, unsi
     consume(rank == 0 ? partial : remote, rank == 0 ? remote : partial);
 }
 
+// A binding that can fuse the all-reduce epilogue may consume both partials
+// directly, avoiding a full reduced image between the exchange and RMS. The
+// epilogue owns all rounding points, including the native consumer image.
+template<class Native, class OnWire, class ReduceResidualRms>
+void exchange_reduce_norm(const TensorCollectives& desc, unsigned rank, unsigned rows,
+                          std::span<const float> partial, std::span<float> peer_partial,
+                          std::span<Native> normalized, dist::Transport& transport,
+                          OnWire&& on_wire, ReduceResidualRms&& epilogue) {
+    static_assert(std::is_same_v<Native, float> || std::is_same_v<Native, std::uint16_t>);
+    constexpr auto image = std::is_same_v<Native, float> ? NormImage::fp32 : NormImage::bf16;
+    if (!desc.owner_epilogue || desc.norm_image != image || normalized.size() != partial.size())
+        throw std::invalid_argument("TP2 reduce norm: incompatible site or consumer image");
+    exchange_decode_partials(desc, rank, rows, partial, peer_partial, transport, on_wire,
+        [&](std::span<const float> rank0, std::span<const float> rank1) {
+            epilogue(rank0, rank1, normalized);
+        });
+}
+
 }  // namespace strix::pair

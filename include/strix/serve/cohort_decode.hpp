@@ -1096,6 +1096,9 @@ struct CohortConfig {
     double admission_max_wait_ms = 0.0;  // 0 leaves the overtake bound as the only age guard
     // An adapter with packed page credits sets both. Legacy position_bytes is the one-row case.
     std::uint64_t position_page_rows = 1U, position_page_bytes = 0U;
+    // Extra provisional rows beyond the normal verify window, charged while
+    // the request is live. Zero is the incumbent byte admission rule.
+    std::uint32_t kv_lookahead_rows = 0U;
     // (Appended last.) The shared KV home (CohortLaneHome): null = the backend's own restore / capture (round 1).
     // Borrowed: it must outlive the decoder (CohortSession owns its CohortLaneStore).
     CohortLaneHome* lane_home = nullptr;

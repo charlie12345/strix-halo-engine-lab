@@ -1307,6 +1307,7 @@ static int run_decode_entry(
     QwenDeployment deployment;
     strix::qwen_resident::Binding resident_pair;
     const bool resident_requested = strix::decode_cli::resident_pair_requested(options);
+    options.qwen_pair_native_tail = strix::qwen_pp::native_tail_requested();
     if (resident_requested && (strix::qwen_pp::pipe_enabled() || strix::qwen_pp::decode_enabled()))
         throw std::invalid_argument("--pair-form selects its own executor; clear the legacy pair prefill/handoff switches");
     if (strix::decode_cli::resident_layer_pair(options) &&
@@ -1330,6 +1331,11 @@ static int run_decode_entry(
     if (strix::envcfg::flag(strix::qwen_pp::force_pipeline_env, false) &&
         (!strix::qwen_pp::pipe_enabled() || !strix::qwen_pp::decode_enabled()))
         throw std::invalid_argument("STRIX_QWEN_PAIR_FORCE_PIPELINE requires the explicit pair handoff route");
+    if (options.qwen_pair_native_tail &&
+        ((!strix::decode_cli::resident_layer_pair(options) && !strix::qwen_pp::pipe_enabled()) ||
+         (options.product_profile.profile != strix::profile::Name::fast &&
+          options.product_profile.profile != strix::profile::Name::turbo)))
+        throw std::invalid_argument("STRIX_QWEN_PAIR_NATIVE_TAIL requires a FAST or TURBO pair executor");
     if (options.print_model_graph || options.print_plan) {
         const auto weights = strix::qwen_fused::read_model_header(options.model_path);
         strix::qwen_packs::require_qwen4_h32_pack(weights, options.product_profile.profile == strix::profile::Name::turbo);
@@ -1783,10 +1789,13 @@ static int run_decode_entry(
             << " source=" << (mtp.runtime_automatic ? "automatic-bundle" : "explicit") << '\n';
     }
     std::optional<strix::qwen_pp::PairPolicy> pair_policy;
-    if (strix::qwen_pp::pipe_enabled())
+    if (strix::qwen_pp::pipe_enabled()) {
         pair_policy = strix::qwen_pp::resolve_pair_policy(options.tokens.size(),
             strix::qwen_pp::decode_enabled() ? strix::qwen_pp::PairExecution::handoff :
                                              strix::qwen_pp::PairExecution::prefill_only, options.baseline);
+        if (pair_policy->native_tail && (!options.mtp.enabled || options.http_serve))
+            throw std::invalid_argument("STRIX_QWEN_PAIR_NATIVE_TAIL requires FAST or TURBO one-shot tiled MTP handoff");
+    }
     {
         // Shared route receipt: the prefill route this entry point resolved (the CLI and the HTTP server resolve
         // differently from the same switches), requested vs effective, with the selector's own reason text.
@@ -3829,7 +3838,8 @@ static int run_decode_entry(
         const auto pair_legacy_rows = options.known_prefix_prefill_rows;
         const auto pair_route = strix::qwen_pp::resolve_pair_route(options.tokens.size(), pair_legacy_rows,
             std::getenv("STRIX_QWEN_PF_PIPE_CHUNK"), pair_cost_bucket ? &*pair_cost_bucket : nullptr, pair_prediction,
-            pair_policy->chunk_policy.on, pair_policy->single_tiles.on, pair_policy->execution, pair_policy->force_pipeline);
+            pair_policy->chunk_policy.on, pair_policy->single_tiles.on, pair_policy->execution, pair_policy->force_pipeline,
+            pair_policy->native_tail);
         const auto& choice = pair_route.chunk;
         options.known_prefix_prefill_rows = pair_route.tile_rows;
         pair_prompt_route = pair_route.route;

@@ -930,6 +930,8 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
         "STRIX_SERVE_PROMPT_ORDER", {"short-class", "shortest", "longest"}, static_cast<int>(config_.prompt_order)));
     config_.prompt_group.route_lookahead = envcfg::number<std::uint32_t>("STRIX_SERVE_PREFILL_ROUTE_LOOKAHEAD",
         config_.prompt_group.route_lookahead, 0U, 64U);
+    config_.kv_lookahead_rows = envcfg::number<std::uint32_t>("STRIX_SERVE_KV_LOOKAHEAD_ROWS",
+        config_.kv_lookahead_rows, 0U, std::numeric_limits<std::uint32_t>::max());
     {
         // Failure requeue (CohortConfig::failure_requeue_limit): retry a failed pass's not-yet-emitting requests.
         constexpr auto requeue_option = "STRIX_SERVE_FAILURE_REQUEUE";
@@ -1856,7 +1858,10 @@ std::optional<std::uint64_t> CohortDecoder::reserved_bytes(const CohortRequest& 
     const bool may_draft = !token_sampling_enabled(r.sampling) ||
         (config_.sampled_drafts && (can_sample_round_drafts(backend_, r.sampler_options.acceptance) ||
                                    (config_.lane_speculation.enabled && backend_.resident_draft_available(true))));
-    const std::uint64_t positions = r.prompt.size() + token_limit(r) + 1U + (may_draft ? config_.max_draft : 0U);
+    const auto committed = token_limit(r);
+    const auto margin = 1U + std::uint64_t{config_.kv_lookahead_rows} + (may_draft ? config_.max_draft : 0U);
+    if (committed > UINT64_MAX - margin || r.prompt.size() > UINT64_MAX - committed - margin) return std::nullopt;
+    const auto positions = r.prompt.size() + committed + margin;
     if (config_.position_page_bytes != 0U)
         return cohort_lane_bytes(positions, config_.position_page_rows, config_.position_page_bytes, config_.lane_bytes);
     return cohort_lane_bytes(positions, 1U, config_.position_bytes, config_.lane_bytes);
@@ -2957,7 +2962,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         ? std::numeric_limits<std::uint32_t>::max() : config_.max_num_batched_tokens;
     const bool token_limited = config_.max_num_batched_tokens != 0U;
     const auto held_rows = std::exchange(round.held_prefill_rows, 0U);
-    const auto iteration_room = step_token_cap - held_rows;
+    const auto iteration_room = step_token_cap - std::min(step_token_cap, held_rows);
     const auto mixed_budget = std::min(fwd.co_forward_rows, iteration_room);
     const bool phase_programs = fwd.phase_programs && fwd.enabled() && config_.lane_home == nullptr &&
         !backend_.live_decode_weight_routes();
@@ -3067,8 +3072,10 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             s.eligible = (!mixed_prompt_admission_ && !phase_programs) || mixed_prompt_eligible(*l);
             if (phase_programs && s.eligible) {
                 const auto rows = phase_piece(*l);
-                s.eligible = rows <= s.max_prompt_rows;
+                s.eligible = s.max_prompt_rows != 0U;
                 s.fixed_prompt_rows = static_cast<std::uint32_t>(rows);
+                s.prompt_chunk_remaining = l->chunk_end - l->prompt_read;
+                s.prompt_cut = backend_.prompt_piece_rule();
             }
         }
         step_lanes.push_back(s);
@@ -3155,7 +3162,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         // piece. Once priced, allow at most one prompt pass against the gap.
         const bool priced = gap_target > 0.0 || row_ms_bound > 0.0;
         for (auto& entry : step_lanes)
-            if (entry.prompt && (!priced || entry.fixed_prompt_rows > gap_room)) entry.eligible = false;
+            if (entry.prompt && (!priced || gap_room == 0U)) entry.eligible = false;
         limits.members_per_forward = std::min(limits.members_per_forward, static_cast<std::uint32_t>(
             1 + std::ranges::count_if(step_lanes, [](const StepLane& entry) { return !entry.prompt; })));
         if (gap_room != 0U) limits.prompt_row_budget = static_cast<std::uint32_t>(
@@ -3241,8 +3248,9 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     }
     double prompt_ms = 0;
     std::uint64_t prompt_rows = 0;
+    const auto anchor_rows = static_cast<std::uint32_t>(plan.decode_lanes.size());
     const auto prompt_room = token_limited && (rolling || !cold_burst || chunked_step)
-        ? iteration_room - static_cast<std::uint32_t>(plan.decode_lanes.size()) : iteration_room;
+        ? iteration_room - std::min(iteration_room, anchor_rows) : iteration_room;
     std::uint64_t waiting_prompt_rows = 0U;
     if (rolling || config_.trace_steps)
         for (const auto& entry : step_lanes) waiting_prompt_rows += entry.prompt_remaining;
@@ -4407,7 +4415,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     if (timing) timing->proposal_start = CohortHostStep::now();
     const bool calibrate_mixed = !cost_controlled && !adaptive && config_.price_mixed_rows && n > 1U && riders.empty();
     const bool price_mixed = calibrate_mixed || (!cost_controlled && schedule && schedule->mixed_cost);
-    const auto ordinary_rows = co_forward ? (phase_programs ? std::min(mixed_budget, decode_cap) : mixed_budget)
+    const auto ordinary_rows = co_forward ? mixed_budget
         : batch_speculate ? joint_rows : adaptive && !startup_policy ? native_verify_rows
                                                                     : std::min(backend_.rows_per_round(), decode_cap);
     const auto samples_draft_window = [&](const Lane* lane) {
@@ -4426,7 +4434,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     const bool uniform = batch_rows >= n;
     // Pricing decides which rows to buy within the admitted geometry. It cannot
     // reopen a depth that the live-width policy declined or that no pass can fit.
-    auto verify_budget = uniform ? batch_rows : backend_rows - rider_rows;
+    auto verify_budget = uniform ? batch_rows : backend_rows - std::min(backend_rows, rider_rows);
+    if (co_forward && phase_programs) verify_budget = std::min(verify_budget, decode_cap);
     if (co_forward && config_.unified_token_budget) verify_budget = std::min(verify_budget, backend_.rows_per_round());
     if (co_forward && config_.unified_token_budget && fwd.unified_verify_rows != 0U) {
         if (mixed_prompt_admission_) {
@@ -5292,7 +5301,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         limits.decode_rows = static_cast<std::uint32_t>(tokens.size());
         limits.prompt_row_budget = fwd.rows;
         if (mixed_prompt_admission_ && tokens.size() > n && fwd.unified_verify_rows != 0U)
-            limits.terminal_prompts = fwd.unified_verify_rows - limits.decode_rows;
+            limits.terminal_prompts = fwd.unified_verify_rows - std::min(fwd.unified_verify_rows, limits.decode_rows);
         planner_.plan(step_lanes, limits, plan);
         for (const auto l : plan.overtaken) ++lanes_[l]->overtakes;
         riders.clear();

@@ -14,6 +14,11 @@ The session owns each lane's KV, recurrent state and accepted frontier. Pair bin
 coordinate admission and commits across ranks. The resolved route, supported requests and
 effective scheduler settings are specific to each binding.
 
+`STRIX_SERVE_KV_LOOKAHEAD_ROWS` adds provisional rows to the cohort's configured
+byte reservation, beyond its normal draft window. The owner rounds the complete
+reservation to the backing page geometry. The default adds zero rows. The
+existing queue and replay rules govern requests waiting for capacity.
+
 | Route | Default and runtime controls | Integration status |
 | --- | --- | --- |
 | MiniMax M3.1 Flash HIP pair | Shared cohort when the server has two or more slots and both ranks admit it; a one-slot server keeps the lead route, whose lone lane runs the DSpark block and prompt lookup under the shared arm selector. `STRIX_MM_SERVE_COHORT=1` / `=0` on both ranks forces either route. | READY adds grouped prompt prefill (default on, `STRIX_SERVE_PREFILL_GROUP=0` off), named turns and the shared session disk format. The latest save/load and named-turn receipts match cold token IDs and restore zero rows. The recorded lead route remains available for session reuse. |

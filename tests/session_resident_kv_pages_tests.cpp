@@ -105,6 +105,23 @@ void sliding_admission_and_concurrency() {
     assert(accepted.snapshot().first_page == 2U && accepted.snapshot().end == 16U && pool.used_pages() == 2U);
 }
 
+void lookahead_pressure() {
+    const auto layout = *resident_kv_slab_layout(kv::Form::bf16, {1, 32}, 8U, 3U);
+    KvCapacity capacity(layout.bytes, 0U, 2U);
+    ResidentKvPool pool(capacity, layout, slab_bytes);
+    ResidentKvVisit first(pool, 24U, 0U, 8U);
+    ResidentKvVisit second(pool, 17U, 0U, 8U);
+    assert(first.stage(8U, 8U));
+    assert(first.staged().end == 8U && first.staged().owners.size() == 1U && pool.used_pages() == 2U);
+    assert(!second.stage(8U, UINT32_MAX) && second.snapshot().end == 0U && pool.used_pages() == 2U);
+    first.commit(0U);
+    assert(second.stage(8U, UINT32_MAX) && pool.used_pages() == 3U);
+    assert(second.staged().owners.size() == 1U && !first.stage(1U));
+    second.commit(8U);
+    assert(pool.used_pages() == 1U && first.stage(1U));
+    first.commit(0U);
+}
+
 void logical_masks_and_split() {
     namespace reader = strix::lowprec::kv_q;
     strix::lowprec::KvQReadArgs args{};
@@ -302,6 +319,7 @@ void sparse_dirty_directory() {
 int main() {
     exact_budget_and_pins();
     sliding_admission_and_concurrency();
+    lookahead_pressure();
     logical_masks_and_split();
     step_metadata();
     shared_page_directory(false);

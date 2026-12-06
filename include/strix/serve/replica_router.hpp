@@ -28,6 +28,8 @@ struct RouteRequest {
     std::string_view session_key;   // named session / conversation id; empty = none
     std::string_view prompt_bytes;  // rendered messages, for prefix affinity
     std::uint64_t estimated_tokens = 0;
+    // Explicit landing credit. Zero preserves ordinary independent routing.
+    std::uint64_t kv_bytes_required = 0;
 };
 
 inline constexpr std::size_t kNoReplica = static_cast<std::size_t>(-1);
@@ -74,6 +76,7 @@ private:
     std::size_t block_bytes_;
     std::vector<std::uint64_t> inflight_;
     std::vector<std::uint64_t> inflight_tokens_;  // allocated only for work-aware placement
+    std::vector<std::uint64_t> reserved_kv_bytes_;
     std::vector<Session> sessions_;
     std::vector<Chain> chains_;
     RouteReason last_reason_ = RouteReason::none;

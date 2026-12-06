@@ -66,6 +66,8 @@ SITE_TIERS = {
     "STRIX_MM_XB_WARM_O": "exact",
     # docs/engine/prefill/prefill-numerical-profile.md: retain an FP16 view for the FAST HC route.
     "STRIX_HCW_NORM16": "fast",
+    "STRIX_QWEN_PAIR_NATIVE_TAIL": "fast",
+    "STRIX_SERVE_KV_LOOKAHEAD_ROWS": "operational",
 }
 
 

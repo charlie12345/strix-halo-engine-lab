@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -81,6 +82,9 @@
 //   drafts alone, rank 1 only commits).
 //   --stage-peer-thread (rank 0, with --stage-peer-chunk): the parts' exchanges run on a second thread, so the STEP's
 //   receive from the FRONT does not wait for them (same messages to rank 1, same verdict block; default off).
+//   Live grouped FRONT: --tp-grouped-cut K --role pipeline-front on the first pair. Launch its rank 0 with
+//   --stage-connect HOST:PORT --stage-token-file PATH --prompt-ids a,b,c; its rank 1 takes the rows from rank 0.
+//   The second pair uses --tp-grouped-cut K --role pipeline-stage (global ranks start at the pair width).
 //   Recorded FRONT (tests, timing): --role pipeline-record --layers K --record FILE --prompt-ids a,b,c: layers [0, K)
 //   without the head on this group (world 1 or 2, same flags as a whole run), every fed token's boundary (the STEP
 //   payload a FRONT would send) appended to FILE; strix-deepseek41-pipeline-replay sends them to a TAIL.
@@ -123,7 +127,7 @@ struct Args {
     unsigned connect_timeout = 60;  // seconds for opening the transport (a dead USB4 link blocks open())
     bool describe = false;
     bool print_plan = false;
-    std::string role, stage_listen, stage_token_file, import_state, export_state;
+    std::string role, stage_listen, stage_connect, stage_token_file, import_state, export_state;
     std::string session_save, session_load, session_id = "gate", session_suffix;
     std::uint64_t session_bytes = 0;
     bool session_dspark = false;
@@ -132,7 +136,7 @@ struct Args {
     bool session_hash_only = false;
     std::uint32_t first_layer = 0;
     std::uint32_t tp_world = strix::ds41::dense_geometry::kTpWorld;
-    std::uint32_t tp_grouped_cut = 0;
+    std::uint32_t tp_grouped_cut = 0, tp_total_layers = 0;
     bool stage_once = false;
     unsigned stage_sessions = 0;   // --stage-sessions N: exit after N sessions (0: serve until killed; --stage-once = 1)
     unsigned stage_timeout = 600;  // seconds a TAIL waits inside a session for the FRONT's next request
@@ -1604,6 +1608,92 @@ void run_session(const Args &a, strix::deepseek41::DeviceForward &fwd, std::uint
         ds::save_attention_state(a.export_state, state);
 }
 
+// Only the front leader talks to the tail. It supplies each step's tokens to its own peer before the TP fold.
+void run_grouped_front(const Args& a, strix::deepseek41::DeviceForward& fwd, strix::dist::Communicator& comm) {
+    constexpr auto max_rows = strix::deepseek41::DeviceForward::max_window_rows;
+    using Packet = std::array<std::uint32_t, 1U + max_rows>;
+    const bool leader = comm.group().rank == 0U;
+    std::uint64_t request = 0;
+    const auto exchange = [&](std::span<const std::uint32_t> tokens) {
+        Packet out{}, in{};
+        out[0] = static_cast<std::uint32_t>(tokens.size());
+        std::ranges::copy(tokens, out.begin() + 1);
+        comm.exchange_host(std::as_bytes(std::span(out)), std::as_writable_bytes(std::span(in)),
+                           {static_cast<std::uint32_t>(strix::dist::TagKind::control), a.tp_grouped_cut, request++});
+        return in;
+    };
+    if (!leader) {
+        for (;;) {
+            const auto packet = exchange({});
+            const auto n = packet[0];
+            if (n == 0U) return;
+            if (n > max_rows) throw std::runtime_error("grouped FRONT received an invalid row count");
+            (void)fwd.step_window(std::span(packet).subspan(1, n));
+            if (n > 1U) fwd.commit_window(n);
+        }
+    }
+
+    const auto model = strix::deepseek41::validate_target(strix::deepseek41::read_file(a.model));
+    const auto& c = model.config;
+    std::vector<std::uint32_t> prompt;
+    std::stringstream ids(a.prompt);
+    for (std::string value; std::getline(ids, value, ',');) {
+        std::uint32_t token = 0;
+        const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), token);
+        if (error != std::errc{} || end != value.data() + value.size() || token >= c.vocab_size)
+            throw std::invalid_argument("grouped FRONT prompt contains an invalid token");
+        prompt.push_back(token);
+    }
+    const unsigned rows = a.window_rows.empty() ? 1U : a.window_rows.front();
+    if (prompt.empty() || prompt.size() > a.max_positions || (a.generate != 0U && a.generate - 1U > a.max_positions - prompt.size()) ||
+        a.window_rows.size() > 1U || rows == 0U || rows > max_rows)
+        throw std::invalid_argument("grouped FRONT needs a prompt and window within the declared context and row capacity");
+
+    pipe::Hello hello;
+    hello.cut = a.layers;
+    hello.layers = a.tp_total_layers;
+    hello.hidden = c.hidden_size;
+    hello.hc = c.hc_mult;
+    hello.vocab = c.vocab_size;
+    hello.max_positions = a.max_positions;
+    hello.model_identity = model.manifest.layout_identity;
+    hello.backend = "hip";
+    hello.numeric_identity = "ds41-exact-v1";
+    pipe::ClientOptions co;
+    co.connect = a.stage_connect;
+    co.token = pipe::read_token_file(a.stage_token_file);
+    pipe::StageClient tail(co, hello);
+    const auto& ack = tail.ack();
+    if (ack.world != a.tp_world || ack.first_layer != a.layers || ack.end_layer != a.tp_total_layers ||
+        ack.model_identity != hello.model_identity || ack.numeric_identity != hello.numeric_identity)
+        throw std::runtime_error("grouped FRONT needs the matching TP tail");
+    std::printf("READY {\"role\":\"pipeline-front\",\"layers\":[0,%u],\"world\":%u}\n", a.layers, a.tp_world);
+    std::fflush(stdout);
+
+    const auto step = [&](std::span<const std::uint32_t> tokens) {
+        if (exchange(tokens)[0] != 0U) throw std::runtime_error("unexpected reply from grouped FRONT peer");
+        (void)fwd.step_window(tokens);
+        const auto result = tail.step(fwd.export_boundary());
+        if (tokens.size() > 1U) {
+            fwd.commit_window(static_cast<std::uint32_t>(tokens.size()));
+            tail.commit(static_cast<std::uint32_t>(tokens.size()));
+        }
+        return result.tokens.back();
+    };
+    std::uint32_t next = 0;
+    for (std::size_t i = 0; i < prompt.size();) {
+        const auto n = i == 0U ? 1U : std::min<std::size_t>(rows, prompt.size() - i);
+        next = step(std::span(prompt).subspan(i, n));
+        i += n;
+    }
+    for (std::uint32_t i = 0; i < a.generate; ++i) {
+        std::printf("generated %u\n", next);
+        if (i + 1U < a.generate) next = step({&next, 1});
+    }
+    tail.close();
+    (void)exchange({});
+}
+
 void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Transport> transport, bool print,
               std::unique_ptr<strix::dist::DeviceExchange> direct = nullptr) {
     const auto t0 = std::chrono::steady_clock::now();
@@ -1612,9 +1702,12 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
     const auto world = single ? 1U : a.tp_world;
     std::unique_ptr<strix::dist::Communicator> comm_owner;
     // max message 1 MB: a verify window's STEP frame or its rows' logits slices (<= 1 MB control chunks) in one exchange
-    if (!single)
-        comm_owner = std::make_unique<strix::dist::Communicator>(strix::dist::Group{rank, world, 1U, 0x64733431ULL}, std::move(transport),
+    if (!single) {
+        const std::uint64_t epoch = a.tp_grouped_cut == 0U ? 1U : 2ULL * a.tp_grouped_cut + (a.first_layer != 0U);
+        comm_owner = std::make_unique<strix::dist::Communicator>(strix::dist::Group{rank, world, epoch, 0x64733431ULL}, std::move(transport),
                                                                  std::move(direct), std::size_t{1} << 20U);
+    }
+    const strix::dist::PairAbortOnUnwind abort_group(a.tp_grouped_cut != 0U && comm_owner ? &comm_owner->transport() : nullptr, rank);
     if (comm_owner) {  // both ranks must run the same product profile
         auto& comm = *comm_owner;
         strix::profile::check_peer(strix::deepseek41::pair_defaults::profile_resolution(), [&](std::span<const std::byte> profile_out, std::span<std::byte> profile_in) {
@@ -1638,7 +1731,7 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
     o.split_shared = a.split_shared;
     o.record_routes = !a.routes_path.empty();
     o.first_layer = a.first_layer;
-    o.head = a.role != "pipeline-record";
+    o.head = a.role != "pipeline-record" && a.role != "pipeline-front";
     o.capture_main_hidden = a.session_dspark || (a.role == "pipeline-stage" && !a.stage_dspark.empty() && (rank == 0U || a.stage_dspark_placement == "split"));  // the drafter input
     if (a.session_validate_only) {
         namespace ds = strix::deepseek41;
@@ -1666,6 +1759,10 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
         return;
     }
     strix::deepseek41::DeviceForward fwd(a.model, o);
+    if (a.role == "pipeline-front") {
+        run_grouped_front(a, fwd, *comm_owner);
+        return;
+    }
     if (a.role == "pipeline-record") {
         record_front(a, fwd, rank, world, print);
         return;
@@ -2136,6 +2233,7 @@ int main(int argc, char** argv) try {
             a.tp_grouped_cut = static_cast<std::uint32_t>(cut);
         }
         else if (s == "--stage-listen") a.stage_listen = next();
+        else if (s == "--stage-connect") a.stage_connect = next();
         else if (s == "--stage-token-file") a.stage_token_file = next();
         else if (s == "--stage-once") a.stage_once = true;
         else if (s == "--stage-sessions") a.stage_sessions = static_cast<unsigned>(std::stoul(next()));
@@ -2201,12 +2299,25 @@ int main(int argc, char** argv) try {
             throw std::invalid_argument("--tp-grouped-cut needs a pair link and supplies --first-layer");
         const auto plan = strix::pair::tp_cut(a.tp_grouped_cut, a.layers, a.tp_world);
         const auto binding = strix::pair::bind_tp(plan, a.rank, a.layers, a.tp_world);
-        if (a.role != (binding.head ? "pipeline-stage" : "pipeline-record"))
-            throw std::invalid_argument("--tp-grouped-cut needs pipeline-record on the front or pipeline-stage on the tail");
+        if (binding.head ? a.role != "pipeline-stage" : a.role != "pipeline-front" && a.role != "pipeline-record")
+            throw std::invalid_argument("--tp-grouped-cut needs pipeline-front or pipeline-record on the front and pipeline-stage on the tail");
+        a.tp_total_layers = a.layers;
         a.rank = binding.rank;
         a.tp_world = binding.world;
         a.first_layer = binding.layer_begin;
         a.layers = binding.layer_end;
+    }
+    if (a.role == "pipeline-front") {
+        if (a.tp_grouped_cut == 0U || !a.import_state.empty() || a.stream_experts || a.fill || !a.forced_windows.empty())
+            throw std::invalid_argument("pipeline-front needs a grouped cut and a resident, fresh prompt run");
+        if (a.rank == 0U) {
+            if (a.stage_connect.empty() || a.stage_token_file.empty() || a.prompt.empty())
+                throw std::invalid_argument("pipeline-front leader needs --stage-connect, --stage-token-file and --prompt-ids");
+        } else if (a.prompt.empty()) {
+            a.prompt = "0";  // the leader supplies all of the follower's rows
+        }
+    } else if (!a.stage_connect.empty()) {
+        throw std::invalid_argument("--stage-connect needs --role pipeline-front");
     }
     if (a.describe) {
         if (a.model.empty()) throw std::invalid_argument("usage: strix-deepseek41-rank MODEL.gguf --describe-json");
@@ -2225,7 +2336,7 @@ int main(int argc, char** argv) try {
         const auto model = strix::deepseek41::validate_target(strix::deepseek41::read_file(a.model));
         const auto graph = strix::deepseek41::model_graph_from_config(model.config);
         const auto native_plan = strix::deepseek41::build_decode_plan(
-            model, a.first_layer, a.layers, a.first_layer == 0U, a.role != "pipeline-record");
+            model, a.first_layer, a.layers, a.first_layer == 0U, a.role != "pipeline-record" && a.role != "pipeline-front");
         const auto common_plan = strix::deepseek41::common_decode_plan(native_plan, graph, a.rank);
         // Adapter validation checks graph identity, layers, rank owners, state and buffers.
         std::printf("%s%s", strix::model_graph::dump(graph).c_str(), strix::model_graph::dump(common_plan).c_str());
@@ -2237,7 +2348,7 @@ int main(int argc, char** argv) try {
     if (a.session_dspark && !a.session_bytes && a.session_save.empty() && a.session_load.empty())
         throw std::invalid_argument("--session-dspark requires --session-cache-mb, --session-save or --session-load");
     if (a.session_bytes || !a.session_save.empty() || !a.session_load.empty()) {
-        if (a.transport == "single" || a.role == "pipeline-stage" || a.role == "pipeline-record")
+        if (a.transport == "single" || a.role == "pipeline-stage" || a.role == "pipeline-record" || a.role == "pipeline-front")
             throw std::invalid_argument("session cache requires whole TP2 ranks");
         if ((!a.stage_dspark.empty()) != a.session_dspark)
             throw std::invalid_argument("session DSpark requires --session-dspark and --stage-dspark FILE together");
@@ -2257,8 +2368,8 @@ int main(int argc, char** argv) try {
             throw std::invalid_argument("invalid session generated count or RAM budget");
         strix::deepseek41::validate_session_id(a.session_id);
     }
-    if (!a.role.empty() && a.role != "pipeline-stage" && a.role != "whole" && a.role != "pipeline-record")
-        throw std::invalid_argument("--role is whole, pipeline-stage or pipeline-record");
+    if (!a.role.empty() && a.role != "pipeline-stage" && a.role != "whole" && a.role != "pipeline-record" && a.role != "pipeline-front")
+        throw std::invalid_argument("--role is whole, pipeline-stage, pipeline-record or pipeline-front");
     if ((a.role == "pipeline-record") != !a.record.empty()) throw std::invalid_argument("--role pipeline-record goes with --record FILE");
     if (a.role == "pipeline-stage") {
         if (a.first_layer == 0U || a.first_layer >= a.layers) throw std::invalid_argument("--role pipeline-stage needs --first-layer K in [1, layers)");

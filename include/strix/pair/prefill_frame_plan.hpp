@@ -33,15 +33,17 @@ struct PrefillFramePlan {
     void append(std::uint64_t begin, std::uint64_t end, std::uint32_t owner_rows, bool merged) {
         if ((next_ && begin != *next_) || end <= begin || owner_rows == 0U)
             throw std::invalid_argument("pair prefill: invalid cursor unit");
-        next_ = end;
         const auto count = end - begin;
+        if (owner_rows != 1U) unit_rows.push_back(count);
+        if (!next_) starts_at_zero_ = begin == 0U;
+        next_ = end;
         if (owner_rows == 1U) {
             serial_rows += count;
             return;
         }
         ++units;
         rows += count;
-        unit_rows.push_back(count);
+        partial_owner_ |= merged || count != owner_rows;
         for (const auto word : {begin, end, std::uint64_t{owner_rows}, std::uint64_t{merged}})
             identity = (identity ^ word) * 1099511628211ULL;
     }
@@ -52,13 +54,15 @@ struct PrefillFramePlan {
     }
 
     void check_fixed_tiles(std::uint64_t prompt, std::uint32_t tile) const {
-        if (units != fixed_prefill_windows(prompt, tile) || serial_rows ||
+        if (units != fixed_prefill_windows(prompt, tile) || serial_rows || !starts_at_zero_ ||
+            next_ != prompt || partial_owner_ ||
             !std::ranges::all_of(unit_rows, [tile](std::uint64_t count) { return count == tile; }))
             throw std::invalid_argument("pair prefill cursor changed the fixed native tile schedule");
     }
 
 private:
     std::optional<std::uint64_t> next_;
+    bool starts_at_zero_ = false, partial_owner_ = false;
 };
 
 } // namespace strix::pair

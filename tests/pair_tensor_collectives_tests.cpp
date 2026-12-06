@@ -131,7 +131,8 @@ void prefill(pair::NormImage image) {
         std::array<float, size / 2> peer;
         std::array<Native, size> output;
         const auto norm = [&](unsigned first, std::span<const float> a, std::span<const float> b, std::span<Native> owned) {
-            for (unsigned r = 0; r < rows / 2; ++r) {
+            const auto row_count = static_cast<unsigned>(owned.size() / width);
+            for (unsigned r = 0; r < row_count; ++r) {
                 for (unsigned c = 0; c < width; ++c) {
                     const unsigned i = (first + r) * width + c;
                     check(a[r * width + c] == partial[0][i] && b[r * width + c] == partial[1][i],

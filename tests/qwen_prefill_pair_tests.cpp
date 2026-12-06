@@ -821,6 +821,12 @@ void fixed_tile_route_checks() {
         try { irregular.check_fixed_tiles(prompt, tile); } catch (const std::invalid_argument&) { rejected = true; }
         require(rejected);
     }
+    strix::pair::PrefillFramePlan changed_owner;
+    changed_owner.append(0U, tile, tile * 2U, false);
+    changed_owner.append(tile, tile * 2U, tile, false);
+    bool rejected_owner = false;
+    try { changed_owner.check_fixed_tiles(tile * 2U, tile); } catch (const std::invalid_argument&) { rejected_owner = true; }
+    require(rejected_owner);
     const auto incumbent = resolve_pair_route(8192U, tile, "2048", nullptr, cut, false, true);
     require(!incumbent.route.prefix && incumbent.tile_rows == tile);
     const auto rejects = [&](std::uint64_t prompt, const char* chunk, PairExecution execution) {

@@ -334,6 +334,9 @@ inline constexpr lever::Decl half_cut_lever{
     "11,105 / 10,023 (5 / 4 pairs); 64K 21,604 / 19,634 vs 21,512 / 19,369; 128K 42,489 / 38,123 vs 42,714 / 38,404"};
 inline constexpr char force_pipeline_env[] = "STRIX_QWEN_PAIR_FORCE_PIPELINE";
 inline constexpr char native_tail_env[] = "STRIX_QWEN_PAIR_NATIVE_TAIL";
+[[nodiscard]] inline bool native_tail_requested() {
+    return envcfg::flag("STRIX_QWEN_PAIR_NATIVE_TAIL", false);
+}
 enum class PairExecution { handoff, prefill_only };
 struct PairPolicy {
     lever::Choice chunk_policy;
@@ -353,7 +356,7 @@ inline PairPolicy resolve_pair_policy(std::uint64_t prompt, PairExecution execut
         return lever::select(row, inputs);
     };
     const bool force = envcfg::flag(force_pipeline_env, false);
-    const bool native_tail = envcfg::flag(native_tail_env, false);
+    const bool native_tail = native_tail_requested();
     if (native_tail && (!force || execution != PairExecution::handoff))
         throw std::invalid_argument("STRIX_QWEN_PAIR_NATIVE_TAIL requires forced native-tile handoff");
     return {select(chunk_policy_lever), select(single_tiles_lever), execution, baseline, select(half_cut_lever),

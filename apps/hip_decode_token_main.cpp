@@ -1303,7 +1303,7 @@ static int run_decode_entry(
     QwenDeployment deployment;
     strix::qwen_resident::Binding resident_pair;
     const bool resident_requested = strix::decode_cli::resident_pair_requested(options);
-    options.qwen_pair_native_tail = strix::envcfg::flag(strix::qwen_pp::native_tail_env, false);
+    options.qwen_pair_native_tail = strix::qwen_pp::native_tail_requested();
     if (resident_requested && (strix::qwen_pp::pipe_enabled() || strix::qwen_pp::decode_enabled()))
         throw std::invalid_argument("--pair-form selects its own executor; clear the legacy pair prefill/handoff switches");
     if (strix::decode_cli::resident_layer_pair(options) &&

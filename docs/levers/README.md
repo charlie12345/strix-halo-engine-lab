@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1841. Undocumented: 935. Unreferenced candidates: 206.
+Switches: 1843. Undocumented: 935. Unreferenced candidates: 206.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -1806,6 +1806,7 @@ Removal candidates, not proven dead.
 | `STRIX_QWEN_PACKED_ATTN_ONE_LAUNCH` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_QWEN_PACKED_GDN_GROUPED` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_QWEN_PAIR_LOGITS_DIGEST` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_QWEN_PAIR_NATIVE_TAIL` | flag | off | fast | `docs/engine/prefill/pair-prefill.md` |
 | `STRIX_QWEN_PF_LAYER_RANGE` | text | site | unclassified | `docs/engine/prefill/pair-prefill.es.md` |
 | `STRIX_QWEN_PF_PIPE` | text | site | unclassified | `docs/engine/prefill/pair-prefill.es.md` |
 | `STRIX_QWEN_PF_PIPE_CHUNK` | text | site | unclassified | `docs/engine/prefill/pair-prefill.es.md` |
@@ -1928,6 +1929,7 @@ Removal candidates, not proven dead.
 | `STRIX_SERVE_KV_IDLE_RELEASE_MS` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_KV_LAZY_BACKFILL` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_KV_LAZY_DEFER` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_SERVE_KV_LOOKAHEAD_ROWS` | number | site | operational | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_SERVE_KV_NVFP4_COMPACT` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_KV_PREEMPTION` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_KV_RELEASE_IDLE` | flag | on | unclassified | **UNDOCUMENTED** |

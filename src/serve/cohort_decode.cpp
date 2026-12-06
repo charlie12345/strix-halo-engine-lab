@@ -3248,8 +3248,9 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     }
     double prompt_ms = 0;
     std::uint64_t prompt_rows = 0;
+    const auto anchor_rows = static_cast<std::uint32_t>(plan.decode_lanes.size());
     const auto prompt_room = token_limited && (rolling || !cold_burst || chunked_step)
-        ? iteration_room - static_cast<std::uint32_t>(plan.decode_lanes.size()) : iteration_room;
+        ? iteration_room - std::min(iteration_room, anchor_rows) : iteration_room;
     std::uint64_t waiting_prompt_rows = 0U;
     if (rolling || config_.trace_steps)
         for (const auto& entry : step_lanes) waiting_prompt_rows += entry.prompt_remaining;

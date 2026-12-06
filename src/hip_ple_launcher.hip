@@ -47,8 +47,8 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
-#include <thread>
 #include <type_traits>
+#include <thread>
 #include <vector>
 #include <string>
 #include <string_view>
@@ -326,6 +326,12 @@ void validate_config(
         throw std::invalid_argument(
             "HIP PLE v1 targets canonical BF16 activations only");
     }
+    if (config.stream_activation.has_value() &&
+        *config.stream_activation != HipActivationStorage::bf16 &&
+        *config.stream_activation != HipActivationStorage::fp32) {
+        throw std::invalid_argument(
+            "HIP PLE supports BF16 or FP32 HC streams only");
+    }
     // Described Qwen PLE geometry: 16 n-gram heads (ngram 3 x 8), conv 4, four HC streams. The gather and the
     // projections take the head width at run time (multiple of 32: Q8_0 block rows); Flash Next 160, the
     // described 35B-A3B contract 128.
@@ -537,6 +543,17 @@ std::uint64_t small_weight_bytes(
         "unreachable PLE small weight kind");
 }
 
+// HC stream element access: BF16 (canonical) or FP32 streams; the arithmetic around them is unchanged.
+__device__ __forceinline__ float ple_stream_load(const std::uint16_t* p) { return bf16_to_float(*p); }
+__device__ __forceinline__ float ple_stream_load(const float* p) { return *p; }
+__device__ __forceinline__ void ple_stream_store(std::uint16_t* p, float v) { *p = float_to_bf16(v); }
+__device__ __forceinline__ void ple_stream_store(float* p, float v) { *p = v; }
+
+// True when the launcher's HC streams are FP32 (activation stays BF16).
+bool ple_fp32_streams(const HipPleLauncherConfig& config) noexcept {
+    return hip_stream_storage(config.activation, config.stream_activation) == HipActivationStorage::fp32;
+}
+
 template <WeightKind Kind>
 struct ProjectBf16ToFp32 {
     using Input = std::uint16_t;
@@ -634,9 +651,10 @@ __global__ __launch_bounds__(256) void project_wave8_q8_bf16_to_fp32_rows_kernel
     }
 }
 
+template <typename StreamT = std::uint16_t>
 __global__ void normalize_key_and_gate_kernel(
     float* key,
-    const std::uint16_t* query,
+    const StreamT* query,
     const void* key_norm,
     SmallWeightKind key_norm_kind,
     const void* query_norm,
@@ -673,8 +691,8 @@ __global__ void normalize_key_and_gate_kernel(
         const float k =
             key[base + feature];
         const float q =
-            bf16_to_float(
-                query[base + feature]);
+            ple_stream_load(
+                &query[base + feature]);
         key_square += k * k;
         query_square += q * q;
     }
@@ -733,8 +751,8 @@ __global__ void normalize_key_and_gate_kernel(
             normalized_key;
 
         const float normalized_query =
-            bf16_to_float(
-                query[index]) *
+            ple_stream_load(
+                &query[index]) *
             inverse_query *
             load_small(
                  query_norm,
@@ -887,14 +905,15 @@ __global__ void grouped_norm_kernel(
     }
 }
 
+template <typename StreamT = std::uint16_t>
 __global__ void conv_residual_kernel(
-    const std::uint16_t* hidden,
+    const StreamT* hidden,
     const float* gated,
     const float* normalized,
     std::uint16_t* conv_state,
     const void* conv_weight,
     SmallWeightKind conv_kind,
-    std::uint16_t* output,
+    StreamT* output,
     std::uint32_t channels,
     std::uint32_t history,
     std::uint32_t kernel_size,
@@ -954,10 +973,10 @@ __global__ void conv_residual_kernel(
         conv /
         (1.0F +
          expf(-conv));
-    output[channel] =
-        float_to_bf16(
-            bf16_to_float(
-                hidden[channel]) +
+    ple_stream_store(
+        &output[channel],
+        ple_stream_load(
+            &hidden[channel]) +
             gated[channel] +
             silu);
 }
@@ -1540,11 +1559,14 @@ PreparedPleLaunch prepare_ple_launch(const ExecutionDispatchContext& context, vo
     const auto expanded_bytes =
         expanded *
         config.model.bytes_bf16;
+    // HC stream buffers (input read, output write) are sized in stream bytes.
+    const auto stream_bytes =
+        ple_fp32_streams(config) ? expanded * sizeof(float) : expanded_bytes;
 
     if (input.bytes <
-            expanded_bytes ||
+            stream_bytes ||
         output.bytes <
-            expanded_bytes ||
+            stream_bytes ||
         temporary.bytes <
             workspace_layout.total_bytes) {
         throw std::invalid_argument(
@@ -1722,17 +1744,18 @@ void enqueue_ple_device(const PreparedPleLaunch& prepared, std::uint16_t* gather
         value);
     }
 
+    const bool fp32_streams = ple_fp32_streams(config);
+    const auto normalize_gate = [&](auto* query) {
+        using Stream = std::remove_const_t<std::remove_pointer_t<decltype(query)>>;
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout,
-        normalize_key_and_gate_kernel,
+        HIP_KERNEL_NAME(normalize_key_and_gate_kernel<Stream>),
         dim3(
             static_cast<std::uint32_t>(
                 config.model.hc_count)),
         dim3(kThreads),
         0, hip_execution_stream(),
         key,
-        reinterpret_cast<
-            const std::uint16_t*>(
-                input.address),
+        query,
         reinterpret_cast<
             const void*>(
                 tensors.norm_key.
@@ -1753,6 +1776,11 @@ void enqueue_ple_device(const PreparedPleLaunch& prepared, std::uint16_t* gather
         static_cast<std::uint32_t>(
             config.model.hc_count),
         config.model.rms_norm_epsilon);
+    };
+    if (fp32_streams)
+        normalize_gate(reinterpret_cast<const float*>(input.address));
+    else
+        normalize_gate(reinterpret_cast<const std::uint16_t*>(input.address));
     check_hip(
         hipGetLastError(),
         "HIP PLE key/query gate launch");
@@ -1814,16 +1842,16 @@ void enqueue_ple_device(const PreparedPleLaunch& prepared, std::uint16_t* gather
          kThreads - 1ULL) /
         kThreads;
 
+    const auto conv_residual = [&](auto* stream_in, auto* stream_out) {
+        using Stream = std::remove_const_t<std::remove_pointer_t<decltype(stream_in)>>;
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout,
-        conv_residual_kernel,
+        HIP_KERNEL_NAME(conv_residual_kernel<Stream>),
         dim3(
             static_cast<std::uint32_t>(
                 conv_blocks)),
         dim3(kThreads),
         0, hip_execution_stream(),
-        reinterpret_cast<
-            const std::uint16_t*>(
-                input.address),
+        stream_in,
         gated,
         normalized,
         reinterpret_cast<
@@ -1836,9 +1864,7 @@ void enqueue_ple_device(const PreparedPleLaunch& prepared, std::uint16_t* gather
         small_weight_kind(
             tensors.conv.manifest->
                 ggml_type),
-        reinterpret_cast<
-            std::uint16_t*>(
-                output.address),
+        stream_out,
         static_cast<std::uint32_t>(
             expanded),
         history,
@@ -1846,6 +1872,11 @@ void enqueue_ple_device(const PreparedPleLaunch& prepared, std::uint16_t* gather
             config.model.ple_conv_kernel_size),
         static_cast<std::uint32_t>(
             config.model.ngram_size), hip_graph_status());
+    };
+    if (fp32_streams)
+        conv_residual(reinterpret_cast<const float*>(input.address), reinterpret_cast<float*>(output.address));
+    else
+        conv_residual(reinterpret_cast<const std::uint16_t*>(input.address), reinterpret_cast<std::uint16_t*>(output.address));
     check_hip(
         hipGetLastError(),
         "HIP PLE convolution launch");
@@ -2079,6 +2110,7 @@ std::string kernel_id(
                     HipActivationStorage::bf16
                 ? "bf16"
                 : "fp32") +
+        (ple_fp32_streams(config) && config.activation != HipActivationStorage::fp32 ? ".sfp32" : "") +
         ".h" +
         std::to_string(
             config.model.hidden_size) +
@@ -2117,6 +2149,9 @@ std::uint64_t implementation_identity(
         static_cast<std::uint64_t>(
             config.activation));
     hash_u64(hash, config.enable_resident_graph ? 1 : 0);
+    // Distinct stream storage enters the identity only when set and different from the activation.
+    if (config.stream_activation.has_value() && *config.stream_activation != config.activation)
+        hash_u64(hash, 0x73747265616d7331ULL ^ static_cast<std::uint64_t>(*config.stream_activation));
     if (config.upload_pool != nullptr || config.enable_owned_event_upload) {
         hash_u64(hash, 0x484f535455504c31ULL);
     }
@@ -2150,11 +2185,11 @@ void testing::enqueue_ple_tail(bool rows_form,float* keys,const float* values,co
     for(std::uint32_t r=0;r<rows;++r){
         float* key=keys+static_cast<std::uint64_t>(r)*expanded;const float* value=values+static_cast<std::uint64_t>(r)*hidden_size;
         const auto* in=input+static_cast<std::uint64_t>(r)*input_stride;auto* out=output+static_cast<std::uint64_t>(r)*output_stride;
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, normalize_key_and_gate_kernel,dim3(hc_count),dim3(kThreads),0,s,key,in,norm_key,kind,norm_query,kind,gates,
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(normalize_key_and_gate_kernel<std::uint16_t>),dim3(hc_count),dim3(kThreads),0,s,key,in,norm_key,kind,norm_query,kind,gates,
             hidden_size,hc_count,epsilon);
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, gated_value_kernel,dim3(blocks),dim3(kThreads),0,s,value,gates,gated,hidden_size,hc_count);
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, grouped_norm_kernel,dim3(hc_count),dim3(kThreads),0,s,gated,norm_conv,kind,normalized,hidden_size,hc_count,epsilon);
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, conv_residual_kernel,dim3(blocks),dim3(kThreads),0,s,in,gated,normalized,conv_state,conv,kind,out,expanded,
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(conv_residual_kernel<std::uint16_t>),dim3(blocks),dim3(kThreads),0,s,in,gated,normalized,conv_state,conv,kind,out,expanded,
             history,kernel_size,ngram_size,nullptr);
     }
     check_hip(hipGetLastError(),"PLE tail test launch");

@@ -24,6 +24,8 @@ namespace integer_projection { struct RuntimeConfig; class HipIntegerProjectionR
 struct HipLauncherCatalogConfig {
     HipActivationStorage activation =
         HipActivationStorage::bf16;
+    // Residual-stream / router-input precision (FAST capability; default = canonical BF16 storage, bytes unchanged).
+    HipResidualPrecision residual_precision;
     bool enable_device_graph_inputs = false;
     bool parallel_hyper_mix = false;
     bool staged_hyper_projections = false;

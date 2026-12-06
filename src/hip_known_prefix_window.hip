@@ -2929,13 +2929,21 @@ struct HipKnownPrefixWindow::Impl {
     }
 };
 
+namespace {
+// Window and prompt-row owners build canonical launchers (BF16 streams, router on hidden slot 0).
+HipLauncherCatalogConfig canonical_window_config(HipLauncherCatalogConfig config) {
+    if (!config.residual_precision.canonical(config.activation))
+        throw std::invalid_argument("known-prefix window owners keep the canonical BF16 residual streams");
+    return config;
+}
+}  // namespace
 HipKnownPrefixWindow::HipKnownPrefixWindow(CompiledKnownPrefixWindow window,
     CompiledSerialExecution serial_snapshot, ModelContract model, HipLauncherCatalogConfig config,
     const ExecutionRuntimeResources& serial_resources, ExecutionMemoryBinding window_scratch,
     HipLaunchContext scope, std::shared_ptr<const void> actual_owner,
     q51_known_rows::Workspace routed_union_workspace)
     : impl_(std::make_unique<Impl>(std::move(window), std::move(serial_snapshot), std::move(model),
-          std::move(config), serial_resources, window_scratch, scope, std::move(actual_owner),
+          canonical_window_config(std::move(config)), serial_resources, window_scratch, scope, std::move(actual_owner),
           std::move(routed_union_workspace))) {}
 HipKnownPrefixWindow::~HipKnownPrefixWindow() = default;
 HipKnownPrefixWindow::HipKnownPrefixWindow(CompiledKnownPrefixPrefill prefill,
@@ -2943,7 +2951,7 @@ HipKnownPrefixWindow::HipKnownPrefixWindow(CompiledKnownPrefixPrefill prefill,
     const ExecutionRuntimeResources& resources,ExecutionMemoryBinding memory,HipLaunchContext scope,
     std::shared_ptr<const void> owner,q51_known_rows::Workspace workspace) {
     auto tile=prefill.tile8;
-    impl_=std::make_unique<Impl>(std::move(tile),std::move(serial),std::move(model),std::move(config),resources,memory,
+    impl_=std::make_unique<Impl>(std::move(tile),std::move(serial),std::move(model),canonical_window_config(std::move(config)),resources,memory,
         scope,std::move(owner),std::move(workspace),std::move(prefill));
 }
 KnownWindowResult HipKnownPrefixWindow::execute(SerialSessionContext& session, std::array<std::uint32_t, 2> tokens) {

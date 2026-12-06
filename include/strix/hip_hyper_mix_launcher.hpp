@@ -60,6 +60,12 @@ struct HipHyperMixLauncherConfig {
     bool fast_prefill_wmma = false;
     HipActivationStorage activation =
         HipActivationStorage::bf16;
+    // Storage of the HC streams read by this mixer when it differs from `activation` (the stored output row):
+    // HipResidualPrecision::streams. Unset = `activation` (canonical kernels and bytes).
+    std::optional<HipActivationStorage> stream_activation;
+    // HipResidualPrecision::fp32_router_input on the MLP mixer: every output element is also stored as the FP32 value
+    // it had before the `activation` rounding, into the op's router-input write (third write). Requires bf16 activation.
+    bool fp32_router_copy = false;
     std::shared_ptr<HipHyperMixArithmeticStats> arithmetic_stats;
 };
 

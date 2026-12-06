@@ -635,6 +635,15 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
                                         "EXACT and quality refuse it (unset STRIX_QWEN_DECODE_Q6P)");
         result.options.qwen_decode_q6p = admission == strix::OnflyQ6pAdmission::on;
     }
+    // FAST decode residual precision (row decode_f32_residual): FP32 HC streams and an FP32 router input in the serial
+    // decode (HipResidualPrecision). EXACT and quality keep the canonical BF16 storage and refuse an explicit request.
+    if (const auto* row = result.options.product_profile.find("decode_f32_residual"); row && row->value == "1") {
+        const auto& tier = result.options.product_profile;
+        if (!tier.is_turbo() && tier.profile != strix::qwen::profile::Name::fast)
+            throw std::invalid_argument("decode_f32_residual (FP32 residual streams and router input) runs only under "
+                                        "--profile fast|turbo; EXACT and quality refuse it (unset STRIX_QWEN_DECODE_F32_RESIDUAL)");
+        result.options.qwen_decode_f32_residual = true;
+    }
     // TURBO+ weight source: one resolver for the CLI and the server (both build their Options through this function).
     decline_profile_lowbit_on_batching(result.options, result.environment);
     result.options.turbo = strix::onfly_i4::resolve(request.options.turbo_request, [&](const char* name) -> const char* {

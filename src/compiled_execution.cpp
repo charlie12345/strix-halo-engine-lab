@@ -207,6 +207,8 @@ std::uint64_t build_execution_identity(
     hash_u64(
         hash,
         buffer_request.activation_element_bytes);
+    if (buffer_request.stream_element_bytes != 0U) hash_u64(hash, 0x5354524d00000000ULL | buffer_request.stream_element_bytes);
+    if (buffer_request.fp32_router_input) hash_u64(hash, 0x5254524633320001ULL);
     hash_u64(
         hash,
         buffer_request.control_element_bytes);
@@ -585,7 +587,7 @@ CompiledSerialExecution compile_serial_execution(
 
     compiled.io =
         build_serial_execution_io_plan(
-            compiled.execution, buffer_request.parallel_moe_router);
+            compiled.execution, buffer_request.parallel_moe_router, buffer_request.fp32_router_input);
     compiled.arena =
         build_serial_execution_arena_plan(
             model,

@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <span>
+#include <optional>
 #include <string>
 
 namespace strix {
@@ -14,11 +15,33 @@ enum class HipActivationStorage : std::uint32_t {
     fp32 = 4,
 };
 
+// Residual / router-input precision of an MoE decode (shared stream/router contract). The canonical layout stores the
+// residual streams and the router input in the activation format; the FP32 layout keeps the residual (HC) streams in
+// FP32 and gives the router an FP32 copy of its input row (the normed hidden before the activation rounding), while the
+// attention, expert and shared-expert inputs keep the activation format. Default = canonical (bytes unchanged).
+struct HipResidualPrecision {
+    HipActivationStorage streams = HipActivationStorage::bf16;
+    bool fp32_router_input = false;
+    [[nodiscard]] constexpr bool canonical(HipActivationStorage activation) const noexcept {
+        return streams == activation && !fp32_router_input;
+    }
+    friend constexpr bool operator==(const HipResidualPrecision&, const HipResidualPrecision&) = default;
+};
+
+// Storage of the residual streams of a launcher whose optional stream field is unset: the activation format.
+[[nodiscard]] constexpr HipActivationStorage hip_stream_storage(
+    HipActivationStorage activation, const std::optional<HipActivationStorage>& streams) noexcept {
+    return streams.value_or(activation);
+}
+
 struct HipElementwiseLauncherConfig {
     std::uint32_t hidden_size = 0;
     std::uint32_t hc_count = 0;
     HipActivationStorage activation =
         HipActivationStorage::bf16;
+    // HC stream storage of expand (output) and inject (input and output streams) when it differs from `activation`
+    // (HipResidualPrecision::streams). Unset = `activation`. Combine has no streams and ignores it.
+    std::optional<HipActivationStorage> stream_activation;
 };
 
 void register_hip_elementwise_kernel_variants(

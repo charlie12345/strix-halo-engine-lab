@@ -626,7 +626,7 @@ inline void run_gate(const char* checkpoint, Options& options, std::span<const s
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
         if (step_program) throw std::invalid_argument("row-split decode gate requires --step-graph or --no-step-graph");
 #endif
-        decoder.step_program_backend().bind_cuda_decode_attention(attention, row_split, 1U, positions);
+        decoder.step_program_backend().bind_cuda_decode_attention(attention, row_split, options.kv_paged, 1U, positions);
     }
     const auto* expert_bank = options.tier.find(kMiniExpertsNvfp4);
     const serve::ResidentDecodeStepMembers step_members{tensor_formats, form, attention.identity(),

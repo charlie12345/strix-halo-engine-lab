@@ -344,12 +344,13 @@ public:
         packed_paged_attention_.configure(selected, kQueryHeads, kHeadWidth);
     }
 
-    void bind_cuda_decode_attention(serve::ResidentCudaDecodeAttention choice, bool supported_kv,
+    // paged_kv: this decoder's K/V is paged (the packed request-tile plan has no paged consumer).
+    void bind_cuda_decode_attention(serve::ResidentCudaDecodeAttention choice, bool supported_kv, bool paged_kv,
                                     unsigned mixed_rows, unsigned context) {
         cuda_decode_lanes_ = choice.layout;
-        programs_.set_decode_attention_planning(
-            step_attention_split_.configure(supported_kv, choice.row_split, choice.layout, kQueryHeads, kHeadWidth,
-                                             mixed_rows, context));
+        programs_.set_decode_attention_planning(step_attention_split_.configure(
+            serve::plan_resident_cuda_decode_attention(supported_kv, paged_kv, choice, mixed_rows, context),
+            kQueryHeads, kHeadWidth));
     }
 #endif
 

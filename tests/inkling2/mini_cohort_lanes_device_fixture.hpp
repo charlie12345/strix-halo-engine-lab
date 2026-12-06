@@ -1055,7 +1055,7 @@ inline int mixed_windows(const char* checkpoint, weight::FormatId storage, bool 
 #endif
     if (!decoder.set_slot_windows(true)) throw std::logic_error("mixed fixture declined windows");
 #if !defined(__HIPCC__)
-    if (row_split) decoder.step_program_backend().bind_cuda_decode_attention(attention, true, physical, context);
+    if (row_split) decoder.step_program_backend().bind_cuda_decode_attention(attention, true, false, physical, context);
 #endif
     const auto round_rows = decoder.max_mixed_round_rows();
     MiniFixedCohort cohort(std::move(owned), context, physical, slots, {}, round_rows);
@@ -1209,7 +1209,7 @@ inline int id_stability(const char* checkpoint, unsigned lanes, unsigned neighbo
     decoder.set_sampling_profile(tier.profile);
     (void)decoder.set_screened_head(true);
     const auto attention = serve::resolve_resident_cuda_decode_attention(tier.profile, true, options.tier.env);
-    decoder.step_program_backend().bind_cuda_decode_attention(attention, true, physical, context);
+    decoder.step_program_backend().bind_cuda_decode_attention(attention, true, false, physical, context);
     if (!decoder.set_slot_windows(true) || !decoder.mixed_slot_scores_supported())
         throw std::logic_error("id-stability requires windows and STRIX_SERVE_DEVICE_SAMPLED_WINDOWS=1");
     const auto round_rows = decoder.max_mixed_round_rows();

@@ -139,7 +139,7 @@ int main() {
                       c.receipt.find(" " + std::string(member.env) + "=" + std::string(member.value) + "(preset)") !=
                           std::string::npos, "plain member bound: " + std::string(member.env));
         check(c.exported.at("STRIX_INK_LOWBIT_HEAD") == mini::mini_serve_preset::kPresetGateArm &&
-                  c.exported.at("STRIX_HIP_MOE_ROUTE_KSPLIT") == "1", "plain decode: SP4 gate arm + K-split router");
+                  c.exported.at("STRIX_HIP_MOE_ROUTE_KSPLIT") == "0", "plain decode: SP4 gate arm, K-split router off");
         const auto spec = cli_shape(env, "hip", std::nullopt, false, false);
         check(spec.exported.at("STRIX_INK_LOWBIT_HEAD") == mini::mini_serve_preset::kTurboWideLowBitHead &&
                   spec.exported.at("STRIX_INK_W6_REGISTER_B") == "1" &&

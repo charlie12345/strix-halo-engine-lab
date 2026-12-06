@@ -413,6 +413,13 @@ if(BUILD_TESTING)
         endif()
         add_test(NAME strix-cuda-${_lp_case}-test COMMAND strix-cuda-${_lp_case}-test)
         set_tests_properties(strix-cuda-${_lp_case}-test PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu;cuda;lowprec;exactness")
+        if(_lp_case STREQUAL "row-weight")
+            # The packed INT8 candidate screen through the five screened-head stages (the bench runs the same path
+            # at the 200058 x 2304 head shape).
+            add_test(NAME strix-cuda-row-weight-packed-head-test COMMAND strix-cuda-${_lp_case}-test --packed-head)
+            set_tests_properties(strix-cuda-row-weight-packed-head-test PROPERTIES SKIP_RETURN_CODE 77
+                LABELS "gpu;cuda;lowprec;exactness")
+        endif()
     endforeach()
 endif()
 if(BUILD_TESTING)

@@ -23,6 +23,7 @@
 #include "../../moe_core/grouped_microscaled_rows.hpp"
 #include "../../moe_core/grouped_tall_plan.hpp"
 #include "../../moe_core/grouped_plan_tile.hpp"
+#include "../../moe_core/expert_activation.hpp"
 #include "native_mma.hpp"
 #include "block_fma.cuh"
 
@@ -454,77 +455,38 @@ __device__ __forceinline__ void decode_aligned(const Operand& source, unsigned r
 // exponent-shift weight decode (bitwise the same B operands).
 template<packed::MatrixFormat Format, unsigned MBlocks, unsigned OutputTile, bool Shift = false>
 __global__ __launch_bounds__(TileShape<MBlocks, OutputTile>::kThreads, Shift ? 4 : 0) void projection(view::Args args) {
-    using Shape = TileShape<MBlocks, OutputTile>;
-    if ((args.failure && *args.failure != 0U) || (args.tile_count && blockIdx.z >= *args.tile_count)) return;
-    view::TileRows rows = args.tiles[blockIdx.z];
-    {  // row slice y (both forms: a tile above the CTA rows runs as slices that keep each row's m16 position)
-        const unsigned first_row = Shape::first_row(blockIdx.y);
-        if (first_row >= rows.rows) return;
-        rows.input += std::size_t{first_row} * rows.input_row;
-        rows.output += std::size_t{first_row} * rows.output_row;
-        rows.rows -= first_row;
-    }
-    const unsigned thread = threadIdx.x, lane = thread & 31U, warp = thread >> 5U;
-    const unsigned pair = Shape::activation_pair(thread);
-    const unsigned first_output = Shape::first_output(blockIdx.x);
-    const unsigned weight_row = Shape::weight_row(thread), weight_pair = Shape::weight_first_pair(thread);
-    __shared__ __align__(16) std::uint32_t activations[2][Shape::kRows][kWordPitch];
-    __shared__ __align__(16) std::uint32_t weights[2][OutputTile][kWordPitch];
-    const packed::PackedOperand<Format> source{rows.weights};
-    float acc[Shape::kWarpMBlocks][Shape::kWarpNBlocks][4]{};
-    std::uint32_t activation[Shape::kActivationLoads]{}, decoded[Shape::kWeightPairs];
+#define STRIX_TILE_ROWS_BIND
+#define STRIX_TILE_ACTIVATION_PAIR(dst, row, k) \
+    const auto* values = rows.input + std::size_t{row} * rows.input_row + k; \
+    asm("ld.global.u32 %0, [%1];" : "=r"(dst) : "l"(values));
+#include "mma_tile_projection_body.inc"
+#undef STRIX_TILE_ROWS_BIND
+#undef STRIX_TILE_ACTIVATION_PAIR
+}
 
-    run_staged(args.inputs / kKStep, [&](unsigned step) {
-        const unsigned k = Shape::k_start(step);
-#pragma unroll
-        for (unsigned load = 0; load < Shape::kActivationLoads; ++load) {
-            const unsigned input_row = Shape::activation_row(thread, load);
-            if (input_row < rows.rows) {
-                const auto* values = rows.input + std::size_t{input_row} * rows.input_row + k + 2U * pair;
-                asm("ld.global.u32 %0, [%1];" : "=r"(activation[load]) : "l"(values));
-            }
-        }
-        if (weight_row < OutputTile)
-            decode_aligned<Shift>(source, first_output + weight_row, k, weight_pair, decoded);
-    }, [&](int buffer) {
-#pragma unroll
-        for (unsigned load = 0; load < Shape::kActivationLoads; ++load)
-            activations[buffer][Shape::activation_row(thread, load)][pair] = activation[load];
-        if (weight_row < OutputTile) {
-#pragma unroll
-            for (unsigned i = 0; i < Shape::kWeightPairs; ++i)
-                weights[buffer][weight_row][weight_pair + i] = decoded[i];
-        }
-    }, [&](int buffer) {
-        unsigned a[Shape::kWarpMBlocks][4];
-#pragma unroll
-        for (unsigned m = 0; m < Shape::kWarpMBlocks; ++m)
-            ldsm_a(a[m], &activations[buffer][Shape::fragment_row(warp, m)][0], kWordPitch, lane);
-#pragma unroll
-        for (unsigned n = 0; n < Shape::kWarpNBlocks; n += Shape::kNBlocksPerLoad) {
-            unsigned b[2U * Shape::kNBlocksPerLoad];
-            ldsm_b(b, &weights[buffer][Shape::fragment_column(warp, n)][0], kWordPitch, lane);
-#pragma unroll
-            for (unsigned m = 0; m < Shape::kWarpMBlocks; ++m) {
-#pragma unroll
-                for (unsigned part = 0; part < Shape::kNBlocksPerLoad; ++part)
-                    mma_k16<true>(acc[m][n + part], a[m], b[2U * part], b[2U * part + 1U]);
-            }
-        }
-    });
-
-#pragma unroll
-    for (unsigned m = 0; m < Shape::kWarpMBlocks; ++m) {
-#pragma unroll
-        for (unsigned n = 0; n < Shape::kWarpNBlocks; ++n) {
-#pragma unroll
-            for (unsigned i = 0; i < 4U; ++i) {
-                const unsigned row = Shape::output_row(warp, m, lane, i);
-                const unsigned column = first_output + Shape::output_column(warp, n, lane, i);
-                if (row < rows.rows) rows.output[std::size_t{row} * rows.output_row + column] = acc[m][n][i];
-            }
-        }
-    }
+// The same tile with the expert activation as its row prologue (visit cut, site expert_prologue): the activation pair
+// is computed from the gate-up projection's FP32 [gate | up] rows with the function of the activation launch
+// (expert_activation::encode: BF16 round of both operands, softcapped SwiGLU, BF16 store), instead of read from the
+// BF16 rows that launch stored. The tile's output rows are the descriptor's output rows moved to `out` (the gate-up
+// rows live where the descriptor's outputs point, and other CTAs still read them). Same K16 steps, same BF16 A pairs.
+template<packed::MatrixFormat Format, unsigned MBlocks, unsigned OutputTile, bool Shift = false>
+__global__ __launch_bounds__(TileShape<MBlocks, OutputTile>::kThreads, Shift ? 4 : 0)
+void projection_activated(view::Args args, view::ActivatedDown prologue) {
+#define STRIX_TILE_ROWS_BIND \
+    const float* const gate_up_rows = rows.output; \
+    rows.output = prologue.out + (rows.output - prologue.gate_up);
+#define STRIX_TILE_ACTIVATION_PAIR(dst, row, k) \
+    const float* const gate = gate_up_rows + std::size_t{row} * rows.output_row + k; \
+    const float* const up = gate + args.inputs; \
+    namespace act = ::strix::moe_core::expert_activation; \
+    const std::uint32_t lo = act::encode<act::Form::softcapped_swiglu, act::detail::DeviceMath>( \
+        gate[0], up[0], prologue.gate_cap, prologue.up_cap); \
+    const std::uint32_t hi = act::encode<act::Form::softcapped_swiglu, act::detail::DeviceMath>( \
+        gate[1], up[1], prologue.gate_cap, prologue.up_cap); \
+    dst = lo | (hi << 16U);
+#include "mma_tile_projection_body.inc"
+#undef STRIX_TILE_ROWS_BIND
+#undef STRIX_TILE_ACTIVATION_PAIR
 }
 
 template<packed::MatrixFormat Format, unsigned MBlocks, unsigned OutputTile>
@@ -536,6 +498,21 @@ inline cudaError_t launch_form(const view::Args& args, cudaStream_t stream, cons
         }
     }
     projection<Format, MBlocks, OutputTile><<<shape.template grid<dim3>(), shape.template block<dim3>(), shape.shared_bytes, stream>>>(args);
+    return cudaGetLastError();
+}
+
+// The decode-form down tile with the activation prologue. cudaErrorInvalidValue: not admitted, nothing enqueued.
+template<packed::MatrixFormat Format>
+inline cudaError_t launch_activated_form(const view::Args& args, const view::ActivatedDown& source, cudaStream_t stream) {
+    if (!fits(args) || !view::activated_down_admits(args, source, kDecodeRows, kDecodeOutputs)) return cudaErrorInvalidValue;
+    const auto shape = projection_launch<native_mma::kDecodeMBlocks, kDecodeOutputs>(args);
+    if constexpr (Format == packed::MatrixFormat::nvfp4) {
+        if (args.decode == view::Decode::shift) {
+            projection_activated<Format, native_mma::kDecodeMBlocks, kDecodeOutputs, true><<<shape.template grid<dim3>(), shape.template block<dim3>(), shape.shared_bytes, stream>>>(args, source);
+            return cudaGetLastError();
+        }
+    }
+    projection_activated<Format, native_mma::kDecodeMBlocks, kDecodeOutputs><<<shape.template grid<dim3>(), shape.template block<dim3>(), shape.shared_bytes, stream>>>(args, source);
     return cudaGetLastError();
 }
 
@@ -1051,6 +1028,12 @@ inline cudaError_t launch(const view::Args& args, cudaStream_t stream) {
         return detail::launch_form<Format, native_mma::kDecodeMBlocks, kDecodeOutputs>(args, stream, choice.geometry);
     default: return cudaErrorInvalidValue;
     }
+}
+
+// The down projection with the expert activation as its row prologue (decode-form tile, view::ActivatedDown).
+template<packed::MatrixFormat Format>
+inline cudaError_t launch_activated_down(const view::Args& args, const view::ActivatedDown& source, cudaStream_t stream) {
+    return detail::launch_activated_form<Format>(args, source, stream);
 }
 #endif
 

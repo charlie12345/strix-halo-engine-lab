@@ -336,6 +336,26 @@ struct Args {
     const unsigned* activation_begins{};  // CSR descriptor -> first expert-major assignment.
 };
 
+// The down projection with the expert activation as its row prologue (CUDA decode-form tile): tile rows whose
+// descriptor output is gate_up + offset read their [gate | up] FP32 rows there (the gate-up projection's output, which
+// the descriptors alias: 2 x inputs == outputs) and store their sums at out + offset.
+struct ActivatedDown {
+    const float* gate_up{};  // base of the gate-up FP32 rows = base of the descriptors' outputs
+    float* out{};            // base of the down rows of this launch, disjoint from gate_up
+    float gate_cap{};
+    float up_cap{};
+};
+
+// Shape of the prologue form: the [gate | up] row is exactly one output row, the decode-form tile holds every row of
+// a descriptor, and the caps are those of a softcapped SwiGLU. `rows`, `output_tile`: the backend's decode form.
+constexpr bool activated_down_admits(const Args& args, const ActivatedDown& source, unsigned rows, unsigned output_tile) {
+    return source.gate_up != nullptr && source.out != nullptr && source.out != source.gate_up &&
+           args.inputs != 0U && args.outputs == 2U * args.inputs && args.outputs % output_tile == 0U &&
+           args.max_tile_rows != 0U && args.max_tile_rows <= rows && args.form == Form::bf16_tile &&
+           args.arithmetic == Arithmetic::bf16 && args.activation == moe::ExpertActivation::softcapped_swiglu &&
+           !args.rebase_from && !args.rebase_to && source.gate_cap > 0.0F && source.up_cap > 0.0F;
+}
+
 // Args of a gate-up whose tiles read their input rows in place: a tile whose input is gather_from + first x input_row
 // (the address of a gathered copy that is never written) reads its row r from gather_from + gather_rows[first + r] x
 // input_row, the BF16 image of the token rows (grouped_rows::token_rows), row for row the gather's copy.

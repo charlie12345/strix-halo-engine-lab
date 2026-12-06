@@ -281,7 +281,9 @@
         // projection groups as one grouped rows call before preparation consumes the images.
         // Resident Q8_0 weights use the plain adapter.
         const auto prepare_with = [&](const auto& body) {
-            if (rows_profile_ && rows == 1U && !lowbit_chunk() && !integer_dense && !tensor_layer) {
+            // Site qkv_join of the visit cut: a decode window issues its groups the same way (rows 2..8).
+            if (rows_profile_ && (rows == 1U || qkv_join_site_enabled(rows)) && !lowbit_chunk() && !integer_dense &&
+                !tensor_layer) {
                 const detail::MiniResidentGqaBackend<detail::MiniPreparedCudaProjectionBatch> batch{
                     // No K-split scratch: Bf16RowsSplit and the split_k fixture serve force_multirow only.
                     {native, rows, *rows_profile_, std::span<float>{}}, adapter.null_applications};
@@ -581,6 +583,10 @@
                                 std::span<const std::uint16_t* const>(gains), kHiddenWidth, 1e-6F,
                                 kMiniCudaRmsEpsilon, std::min(rows, core::residual_mix::kTransitionMaxRows)) &&
                             cuda_core::bf16_tail_read_norm_admits(site, phase)) {
+                            if (visit_barrier_stale_) {
+                                mini_gpu::clear(visit_barrier_.data(), visit_barrier_.span().size_bytes(), stream_);
+                                visit_barrier_stale_ = false;
+                            }
                             const auto status =
                                 cuda_core::dense_bf16_mma3_rows_gated_tail_read_norm(site, phase, stream_);
                             if (status != cudaErrorNotSupported) {

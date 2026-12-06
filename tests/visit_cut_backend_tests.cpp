@@ -22,6 +22,8 @@
 #include "core/short_convolution.hpp"
 #include "cuda/core/dense/bf16_rows_tail.hpp"
 #include "exec/cuda_program_recipe.hpp"
+#include "cuda/core/visit_barrier.cuh"
+#include "moe_core/device_grouped_plan.hpp"
 #include "moe_core/grouped_rows.hpp"
 #include "exec/visit_cut_switch.hpp"
 
@@ -447,7 +449,18 @@ void tails() {
     };
     check(with([](Site& s) { s.tape = nullptr; }) && with([](Site& s) { s.residual = nullptr; }) &&
               with([](Site& s) { s.residual = s.tail_output; }), "tail: no tape, no residual, sum on the residual");
-    check(!with([](Site& s) { s.rows = 1U; }) && !with([](Site& s) { s.rows = 9U; }), "tail: 2..8 rows");
+    check(!with([](Site& s) { s.rows = 1U; }) && !with([](Site& s) { s.rows = 33U; }), "tail: 2..32 rows");
+    {
+        // 9..32 rows: the CTA holds 8 * NT rows (NT = 2..4). Its own operands (ranges grow with the rows).
+        constexpr unsigned tall = 32U;
+        alignas(16) static std::uint16_t w2[out * in];
+        alignas(16) static float a2[tall * in], l2[tall * in], o2[tall * out], lag2[taps * out],
+            h2[(taps - 1U) * out], t2[tall * out], s2[tall * out], c2[tall * out];
+        for (const unsigned n : {9U, 16U, 17U, 24U, 25U, 32U}) {
+            const Site site{w2, in, out, n, a2, l2, o2, plan, lag2, h2, t2, s2, c2, true, false, true, nullptr};
+            check(admits(site), "tail: admitted at 9..32 rows");
+        }
+    }
     alignas(16) static std::uint16_t image[rows * in];
     check(with([](Site& s) { s.attended = nullptr; s.attended_image = image; }) &&
               !with([](Site& s) { s.attended_image = image; }) && !with([](Site& s) { s.attended = nullptr; }) &&
@@ -480,6 +493,18 @@ void tails() {
     phase.barrier = barrier;
     check(strix::cuda_core::bf16_tail_read_norm_admits(good, phase), "persistent phase: admitted");
     check(!strix::cuda_core::bf16_tail_read_norm_admits(Site{}, phase), "persistent phase: needs an admitted tail");
+    check(strix::cuda_core::kBf16TailReadNormMaxRows == 8U, "persistent phase: the one-tile CTA");
+    {
+        namespace barrier_words = strix::cuda::core::visit_barrier;
+        static unsigned other[2];
+        check(!barrier_words::claim(nullptr) && barrier_words::claim(barrier) && barrier_words::claim(barrier) &&
+                  !barrier_words::claim(other), "barrier owner: first words claim, another stream is refused");
+        barrier_words::release(other);
+        check(!barrier_words::claim(other), "barrier owner: only the owner releases");
+        barrier_words::release(barrier);
+        check(barrier_words::claim(other), "barrier owner: free after release");
+        barrier_words::release(other);
+    }
 
     // Admission of the combine tail.
     namespace grouped = strix::moe_core::grouped_rows;
@@ -504,6 +529,75 @@ void tails() {
               !grouped::combine_window_admits(combine, on_down), "combine tail: rows, pitch, aliasing");
 }
 
+// Sites that remove whole launches of a window visit: the one-launch grouped plan and the q/k/v join.
+void launches() {
+    namespace cut = strix::exec::visit_cut;
+    namespace plan = strix::moe_core::device_grouped;
+    check(cut::moe_plan_launches(false) == 5U && cut::moe_plan_launches(true) == 1U &&
+              plan::plan_launches(false) == 5U && plan::plan_launches(true) == 1U, "plan stage 5 -> 1");
+    check(!cut::plan_rows(1) && cut::plan_rows(2) && cut::plan_rows(8) && !cut::plan_rows(9) &&
+              cut::kPlanMaxRows == strix::moe_core::grouped_microscaled::kSparseDecodeRows, "plan rows 2..8");
+    check(cut::qkv_launches(false, false, true) == 2U && cut::qkv_launches(false, true, false) == 3U &&
+              cut::qkv_launches(false, false, false) == 3U && cut::qkv_launches(true, true, false) == 1U &&
+              cut::qkv_launches(true, false, true) == 1U, "q/k/v projections 2 (local) / 3 (full) -> 1");
+    check(!cut::join_rows(1) && cut::join_rows(2) && cut::join_rows(8) && !cut::join_rows(9), "join rows 2..8");
+    check(cut::expert_stage_launches(false) == 4U && cut::expert_stage_launches(true) == 3U,
+          "expert stage: the activation as the down tile's prologue, 4 -> 3");
+    check(cut::controller_site_launches(false, 3U) == 9U && cut::controller_site_launches(true, 3U) == 5U &&
+              cut::controller_site_launches(true, 1U) == 3U, "controller site: 3 x (readout, down, gate) -> 3 + 2");
+    {
+        // The down tile with the activation prologue: [gate | up] is one output row, the decode form holds the tile.
+        namespace tiles = strix::moe_core::grouped_microscaled;
+        static tiles::TileRows descriptors[2];
+        static float gate_up[8], apart[8];
+        tiles::Args down{descriptors, 2U, 1152U, 2304U, nullptr, nullptr, 8U};
+        const tiles::ActivatedDown source{gate_up, apart, 4.0F, 6.0F};
+        const auto admits = [&](const tiles::Args& a, const tiles::ActivatedDown& p) {
+            return tiles::activated_down_admits(a, p, 16U, 32U);
+        };
+        check(admits(down, source), "activation prologue: admitted");
+        auto narrow = down;
+        narrow.outputs = 2048U;
+        auto tall = down;
+        tall.max_tile_rows = 17U;
+        auto unknown = down;
+        unknown.max_tile_rows = 0U;
+        auto rebased = down;
+        static std::uint16_t image[8];
+        rebased.rebase_to = image;
+        check(!admits(narrow, source) && !admits(tall, source) && !admits(unknown, source) && !admits(rebased, source) &&
+                  !admits(down, {gate_up, gate_up, 4.0F, 6.0F}) && !admits(down, {gate_up, nullptr, 4.0F, 6.0F}) &&
+                  !admits(down, {gate_up, apart, 0.0F, 6.0F}),
+              "activation prologue: row shape, tile rows, a separate store, caps");
+    }
+
+    // Admission of the one-launch plan: 128 experts, top-8, 4 rows (the C1 verify window).
+    static unsigned ids[64], status[8], words[1024], count, failure;
+    static float weights[64], fp32[64];
+    static std::uint16_t bf16[64];
+    static plan::ExpertWeights matrices[128];
+    static plan::TileRows tiles[2][64];
+    const auto args = [&](unsigned rows, unsigned top_k, unsigned experts, unsigned rows_per_tile) {
+        return plan::Args{ids, weights, status, rows, top_k, experts, rows_per_tile, matrices,
+                          {words, words + 200, words + 400, words + 500, words + 600, words + 700},
+                          {fp32, words + 800, tiles[0], tiles[1], &count, &failure, 64U},
+                          {bf16, fp32, 64U, 32U}};
+    };
+    check(plan::sparse_plan_admits(args(4U, 8U, 128U, 16U)) && plan::sparse_plan_admits(args(8U, 8U, 128U, 16U)) &&
+              plan::sparse_plan_admits(args(2U, 8U, 128U, 64U)), "sparse plan: the verify window");
+    check(!plan::sparse_plan_admits(args(9U, 4U, 128U, 16U)) && !plan::sparse_plan_admits(args(8U, 9U, 128U, 16U)) &&
+              !plan::sparse_plan_admits(args(8U, 8U, 128U, 4U)) && !plan::sparse_plan_admits(args(4U, 8U, 48U, 16U)),
+          "sparse plan: rows, assignments, one descriptor per expert, whole waves");
+    auto histogram = args(4U, 8U, 128U, 16U);
+    histogram.register_selected = &count;
+    auto scatter = args(4U, 8U, 128U, 16U);
+    scatter.out.publication = plan::Publication::scatter;
+    auto imaged = args(4U, 8U, 128U, 16U);
+    imaged.sparse_token_input = fp32;
+    check(!plan::sparse_plan_admits(histogram) && !plan::sparse_plan_admits(scatter) &&
+              !plan::sparse_plan_admits(imaged), "sparse plan: plain publication, no verdict, no token image");
+}
+
 }  // namespace
 
 int main() {
@@ -511,6 +605,7 @@ int main() {
     recipe();
     window();
     tails();
+    launches();
     std::printf("visit cut backend: %s\n", failures == 0 ? "PASS" : "FAIL");
     return failures == 0 ? 0 : 1;
 }

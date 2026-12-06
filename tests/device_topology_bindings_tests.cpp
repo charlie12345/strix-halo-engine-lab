@@ -169,16 +169,17 @@ void pair_flags() {
     rejects([&] { (void)strip("TP_T7", {"bin", "--topology", pcie, "--node", "a"}); }, "no pair transport between nodes", "pcie link");
     fresh();
     const auto one = write_file("tb_one.toml", kHead + node("solo", 0, "h0"));
-    rejects([&] { (void)strip("TP_T8", {"bin", "--topology", one}); }, "the pair route has two ranks", "N=1");
+    rejects([&] { (void)strip("TP_T8", {"bin", "--topology", one}); }, "the route needs at least two ranks", "N=1");
     fresh();
     const auto three = write_file("tb_three.toml", kHead + node("n0", 0, "h0") + node("n1", 1, "h1") + node("n2", 2, "h2") +
                                                        link("a", "n0", "n1", "usb4") + link("b", "n1", "n2", "10gbe"));
-    rejects([&] { (void)strip("TP_T9", {"bin", "--topology", three, "--node", "n2"}); }, "declares 3", "N=3");
+    // N-node: a line of three resolves the declared node's rank (the route needs at least two ranks, not exactly two).
+    require(strip("TP_T9", {"bin", "--topology", three, "--node", "n2"}).rfind("2|", 0) == 0, "N=3 resolves rank 2");
     fresh();
     const auto four = write_file("tb_four.toml", kHead + node("n0", 0, "h0") + node("n1", 1, "h1") + node("n2", 2, "h2") + node("n3", 3, "h3") +
                                                      link("a", "n0", "n1", "usb4") + link("b", "n1", "n2", "usb4") + link("c", "n2", "n3", "usb4") +
                                                      link("d", "n3", "n0", "25gbe"));
-    rejects([&] { (void)strip("TP_T10", {"bin", "--topology", four, "--node", "n1"}); }, "declares 4", "N=4");
+    require(strip("TP_T10", {"bin", "--topology", four, "--node", "n1"}).rfind("1|", 0) == 0, "N=4 resolves rank 1");
     fresh();
     rejects([&] { (void)strip("TP_T11", {"bin", "--topology", four, "--node", "zz"}); }, "not a declared node", "unknown node");
     fresh();

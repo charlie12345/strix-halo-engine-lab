@@ -166,9 +166,17 @@ void check_operation_capabilities() {
 
     const auto hip = lowprec::operation_capabilities(
         {graph::Op::linear, DecoderFormat::q8_0, f32_fma, Tier::exact, Device::gfx1151});
-    require(hip.size() == 1 && hip.front().backend == Backend::hip &&
-            hip.front().identity == "hip-gfx1151-dense-rows-q8-fp32-v1" &&
-            !hip.front().requires_qualification, "EXACT HIP rows identity");
+    // Two compiled Q8_0 linear forms: the dense rows GEMV and the per-head rows of the decode heads.
+    const auto hip_form = [&](std::string_view form) {
+        for (const auto& c : hip) if (c.form == form) return &c;
+        return static_cast<const lowprec::OperationCapability*>(nullptr);
+    };
+    const auto* hip_rows = hip_form("rows");
+    const auto* hip_heads = hip_form("rows.heads");
+    require(hip.size() == 2 && hip_rows && hip_heads && hip_rows->backend == Backend::hip &&
+            hip_rows->identity == "hip-gfx1151-dense-rows-q8-fp32-v1" && !hip_rows->requires_qualification &&
+            hip_heads->backend == Backend::hip && hip_heads->identity == "hip-gfx1151-dense-rows-heads-q8-r1-v1" &&
+            !hip_heads->requires_qualification, "EXACT HIP rows identity");
     require(lowprec::operation_capabilities(
         {graph::Op::linear, DecoderFormat::q8_0, fp4_mma, Tier::exact, Device::gfx1151}).empty(),
         "activation class participates in the capability key");

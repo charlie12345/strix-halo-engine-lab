@@ -35,6 +35,7 @@ std::string_view format_name(Format f) noexcept {
     case Format::iu4: return "iu4";
     case Format::nvfp4: return "nvfp4";
     case Format::mxfp8: return "mxfp8";
+    default: break;
     }
     return "?";
 }

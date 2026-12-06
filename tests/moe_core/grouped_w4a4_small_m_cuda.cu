@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -269,12 +270,14 @@ std::map<std::uint32_t, std::vector<float>> run(unsigned tokens, unsigned K, con
 }
 
 // Run the shipped split body and both fused halves from their production APIs.
-void fused_comparison(bool mx, std::mt19937& rng) {
+// hidden: the gate-up K. With MXFP8, a plan tile of <= 16 rows at K <= 1152 takes the 32-output gate tile (separate activation
+// and quantizer launches); K 2304 takes the 64-output tile at every row count (the gate-up stores the quantized image).
+void fused_comparison(bool mx, std::mt19937& rng, unsigned hidden = 256U) {
     namespace cuda_moe = strix::cuda::core::grouped_w4a4;
     namespace small = strix::moe_core::expert_small_m;
     namespace activation = strix::moe_core::expert_activation;
     namespace grouped = strix::moe_core::grouped_rows;
-    constexpr unsigned hidden = 256U, intermediate = 128U;
+    constexpr unsigned intermediate = 128U;
     constexpr float gate_cap = 4.F, up_cap = 25.F;
     std::vector<packed::PackedMatrix> matrices;
     std::vector<std::uint8_t*> weights;
@@ -332,6 +335,32 @@ void fused_comparison(bool mx, std::mt19937& rng) {
                                    gw::ScaleRule::nearest, gate_cap, up_cap};
         auto* const fp32 = reinterpret_cast<float*>(arena + l.fp32);
         auto* const bf16 = reinterpret_cast<std::uint16_t*>(arena + l.bf16);
+        // MXFP8 oracle arm: the split body without caps runs the separate activation launch and the row quantizer over the
+        // padded sorted rows. The split body with caps below stores the image from its 64-output gate-up tile instead
+        // (grouped_w4a4.cu mx_gate_quantizes). The inner image (codes and UE8M0 scales, padding rows included: the arena
+        // starts at zero in both arms) and the combined output must match bitwise.
+        const std::size_t image_bytes = l.token_image - l.image;
+        std::vector<std::uint8_t> separate_image(mx ? image_bytes : 0U), gate_image(separate_image.size());
+        std::vector<float> separate(mx ? tokens.size() : 0U);
+        if (mx) {
+            auto bare = a;
+            bare.gate_cap = 0.F;
+            bare.up_cap = 0.F;
+            CK(cudaMemsetAsync(arena, 0, l.bytes, stream));
+            bool stored = true;
+            CK(cuda_moe::small_m_gate(bare, &stored, stream));
+            check(!stored, "MXFP8 split gate without caps keeps the activation launch", rows, hidden);
+            CK(activation::launch({fp32, bf16, l.plan.rows, intermediate, 2U * intermediate, intermediate},
+                                  gate_cap, up_cap, stream));
+            CK(cuda_moe::small_m_down(bare, stream));
+            CK(grouped::combine({fp32, hidden, reinterpret_cast<const unsigned*>(arena + l.combine_rows),
+                                 reinterpret_cast<const float*>(arena + l.weights), rows, kTopK, hidden,
+                                 output, hidden}, stream));
+            CK(cudaStreamSynchronize(stream));
+            CK(cudaMemcpy(separate_image.data(), arena + l.image, image_bytes, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(separate.data(), output, output_bytes, cudaMemcpyDeviceToHost));
+            CK(cudaMemsetAsync(output, 0xff, output_bytes, stream));
+        }
         CK(cudaMemsetAsync(arena, 0, l.bytes, stream));
         bool activated = false;
         CK(cuda_moe::small_m_gate(a, &activated, stream));
@@ -345,6 +374,18 @@ void fused_comparison(bool mx, std::mt19937& rng) {
         CK(cudaStreamSynchronize(stream));
         std::vector<float> ref(tokens.size()), got(tokens.size()), replay(tokens.size());
         CK(cudaMemcpy(ref.data(), output, output_bytes, cudaMemcpyDeviceToHost));
+        if (mx) {
+            CK(cudaMemcpy(gate_image.data(), arena + l.image, image_bytes, cudaMemcpyDeviceToHost));
+            std::size_t first = image_bytes;
+            for (std::size_t i = 0U; i < image_bytes && first == image_bytes; ++i)
+                if (gate_image[i] != separate_image[i]) first = i;
+            std::printf("MXFP8 GATE-QUANTIZE hidden=%u rows=%u tile=%u stored=%d image_bytes=%zu first_diff=%td\n", hidden,
+                        rows, l.plan.tile, activated ? 1 : 0, image_bytes,
+                        first == image_bytes ? static_cast<std::ptrdiff_t>(-1) : static_cast<std::ptrdiff_t>(first));
+            check(first == image_bytes, "MXFP8 gate-up image vs separate activation + quantizer", rows, hidden);
+            check(std::memcmp(separate.data(), ref.data(), output_bytes) == 0, "MXFP8 gate-up output vs separate", rows,
+                  hidden);
+        }
 
         // Poison before the first run, then reuse the dirty arena without clearing counters in the test.
         CK(cudaMemsetAsync(arena, 0xff, l.bytes, stream));
@@ -402,6 +443,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--fused-only") == 0) {
         fused_comparison(false, rng);
         fused_comparison(true, rng);
+        fused_comparison(true, rng, 2304U);
         std::printf("%s (%d failures)\n", failures ? "FAIL" : "PASS", failures);
         return failures ? 1 : 0;
     }
@@ -444,6 +486,7 @@ int main(int argc, char** argv) {
     }
     fused_comparison(false, rng);
     fused_comparison(true, rng);
+    fused_comparison(true, rng, 2304U);
     std::printf("%s (%d failures)\n", failures ? "FAIL" : "PASS", failures);
     return failures ? 1 : 0;
 }

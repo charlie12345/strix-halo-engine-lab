@@ -204,7 +204,10 @@ every tier; it gives the same bits as the decode body. `STRIX_MOE_CUDA_NARROW=0`
 On CUDA, BF16 expert chunks of 65 to 1024 rows (mean of at most 64 routed rows per expert) run 64-row tall
 panels in every tier; the bits are those of the 128-row panel. `STRIX_MOE_CUDA_PLAN_TILE=0` restores the 128-row panel.
 On CUDA TURBO, block-scaled NVFP4/MXFP8 expert decode is the default; `STRIX_INK_MOE_BLOCK_SCALED_DECODE=0`
-disables it.
+disables it. In that small-M body, an MXFP8 layer whose gate-up runs the 64-output tile applies SwiGLU and the
+per-32 UE8M0 activation quantizer in the gate-up epilogue (one tile owns each 32-channel block), with the codes and
+scales of the separate activation and quantizer launches; `STRIX_CUDA_MOE_MXFP8_GATE_QUANTIZE=0` restores them.
+NVFP4 layers keep their path (the row scale needs the whole row).
 The HIP controller fuses eligible decode, verify and cohort calls of 1–16 rows in every tier.
 `STRIX_RESIDUAL_CONTROLLER_FUSED=0` restores the separate launches. Prepared attention round
 folding and the shared multirow expert union are on in every HIP tier where admitted.

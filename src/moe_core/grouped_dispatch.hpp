@@ -1150,8 +1150,10 @@ inline typename Backend::Status enqueue_small_m(const DevicePlan& plan, std::spa
                                    plan.failure, &matrices.data()->gate_up, arena, input.data(),
                                    mx ? nullptr : workspace.nvfp4.data(),
                                    mx ? grouped_w4a4::ScaleRule::nearest : grouped_w4a4::scale_rule(plan.activations)};
+    // The caps reach both families: the NVFP4 gate-up stores the BF16 activation, the MXFP8 gate-up its quantized image
+    // (grouped_w4a4.cu mx_gate_quantizes); either sets the gate's `fused` flag and the activation launch below is skipped.
     if constexpr (requires { Config::Activation::form; Config::Activation::gate_cap; Config::Activation::up_cap; }) {
-        if ((!mx || fused_body) && Config::Activation::form == expert_activation::Form::softcapped_swiglu &&
+        if (Config::Activation::form == expert_activation::Form::softcapped_swiglu &&
             expert_activation::fits_form(expert_activation::Form::softcapped_swiglu, Config::Activation::gate_cap,
                                          Config::Activation::up_cap)) {
             a.gate_cap = Config::Activation::gate_cap;

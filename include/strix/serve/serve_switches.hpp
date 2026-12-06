@@ -13,7 +13,8 @@
 
 namespace strix::serve {
 
-// STRIX_SERVE_FIXED_DEPTH (strix/serve/fixed_kv_cohort.hpp FixedServeDepth) and STRIX_SERVE_WIDE_MIXED_GRAPHS
+// STRIX_SERVE_FIXED_DEPTH (strix/serve/fixed_kv_cohort.hpp FixedServeDepth: "1" every width, a row count >= 16 the
+// program's own fixed-depth band, e.g. "512" = up to 64 live lanes at depth 7) and STRIX_SERVE_WIDE_MIXED_GRAPHS
 // (strix/serve/mixed_verify.hpp) are read from the process environment by the serve core. The MoE decode member of the
 // wide set is an engine lever (STRIX_INK_MOE_BLOCK_SCALED_DECODE), not a serve switch.
 // STRIX_MOE_EXPERT_GEMM (moe_core/expert_gemm_select.hpp) is the shared MoE core's body override, read the same way.

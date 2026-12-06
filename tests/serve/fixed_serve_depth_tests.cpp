@@ -58,6 +58,33 @@ int main() {
         require(FixedServeDepth::band_receipt(0U) ==
                     "strix-fixed-depth-band/v1 depth=7 band_rows=0 max_width=0 source=none", "band receipt none");
     }
+    // Explicit setting (pure resolver, environment independent): the program's band replaces the engine's.
+    constexpr auto every = FixedServeDepth::every_width;
+    static_assert(FixedServeDepth::resolve_band(nullptr, 256U) == 256U && FixedServeDepth::resolve_band("", 256U) == 256U);
+    static_assert(FixedServeDepth::resolve_band("1", 256U) == every && FixedServeDepth::resolve_band("0", 256U) == 0U);
+    static_assert(FixedServeDepth::resolve_band("512", 256U) == 512U && FixedServeDepth::resolve_band("512", 0U) == 512U);
+    static_assert(FixedServeDepth::resolve_band("16", 256U) == 16U && FixedServeDepth::resolve_band("15", 256U) == 0U);
+    static_assert(FixedServeDepth::resolve_band("8", 256U) == 0U && FixedServeDepth::resolve_band("on", 256U) == 0U);
+    static_assert(FixedServeDepth::resolve_band("51x", 256U) == 0U && FixedServeDepth::resolve_band("-512", 256U) == 0U);
+    static_assert(FixedServeDepth::resolve_band("99999999999", 256U) == 0U, "overflow is off, not a wrapped band");
+    const auto program = FixedServeDepth::resolve_band("512", 256U);
+    for (std::uint32_t width = 2U; width <= 64U; ++width) {
+        require(FixedServeDepth::in_band(width, program), "512-row program: every width up to C64 drafts K");
+        // The structural cap at the program's rows grants the full K to every lane (width x 8 <= 512).
+        require(FixedServeDepth::offer(7U, strix::spec::round_depth_limit(width, program, program)) == 7U,
+                "512-row program: K granted up to C64");
+    }
+    require(!FixedServeDepth::in_band(65U, program), "512-row program: C65 keeps the price");
+    require(FixedServeDepth::in_band(4096U, every), "1: every width");
+    require(!FixedServeDepth::in_band(2U, FixedServeDepth::resolve_band("0", 256U)), "0: off everywhere");
+    require(FixedServeDepth::band_receipt("512", 256U) ==
+                "strix-fixed-depth-band/v1 depth=7 band_rows=512 max_width=64 source=env-band", "program band receipt");
+    require(FixedServeDepth::band_receipt("1", 256U) ==
+                "strix-fixed-depth-band/v1 depth=7 band_rows=all max_width=all source=env-on", "env-on receipt");
+    require(FixedServeDepth::band_receipt("0", 256U) ==
+                "strix-fixed-depth-band/v1 depth=7 band_rows=0 max_width=0 source=env-off", "env-off receipt");
+    require(FixedServeDepth::band_receipt(nullptr, 256U) ==
+                "strix-fixed-depth-band/v1 depth=7 band_rows=256 max_width=32 source=engine", "engine receipt");
     // Receipt.
     const auto on = FixedServeDepth::receipt(true, true, true);
     require(on == "strix-fixed-depth/v1 fixed_depth=on depth=7 cap=structural cost_gate=bypassed served_block=1 "

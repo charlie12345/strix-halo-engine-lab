@@ -1,5 +1,6 @@
 #include "strix/env_flags.hpp"
 #include "strix/spec/mtp/resident_causal.hpp"
+#include "strix/spec/mtp/cohort_round_draft_batch.hpp"
 #include "strix/cohort_step_plan.hpp"
 #include "strix/mtp_cohort_partition.hpp"
 #include "strix/cohort_small_plan.hpp"
@@ -1454,9 +1455,13 @@ std::vector<bool> hip_mtp_greedy_cohort_draft(std::span<const HipMtpGreedyCohort
                         "MTP cohort cycle requires distinct sessions");
     }
     const auto capacity = split ? hip_mtp_draft_batch_rows : std::numeric_limits<unsigned>::max();
+    // The served round drafts step k of all its open lanes as one multi-row launch (STRIX_COHORT_DRAFT_BATCH, bitwise
+    // each lane's own chain); a member the batch cannot run declines and drafts alone on its own stream.
+    const bool round_batch = spec::cohort_round_draft_batch();
     return spec::open_resident_draft_round(members, capacity, spec::DraftPassPacking::balanced,
         [&](auto part, auto& open) {
-            static_cast<void>(cohort_draft_phase(part, cap, open, stats, full_batches));
+            const bool prefer = spec::cohort_round_prefers_draft_batch(round_batch, full_batches, part.size());
+            static_cast<void>(cohort_draft_phase(part, cap, open, stats, prefer));
         }, [](const auto& member) { member.runtime->fail_cycle(); });
 }
 std::vector<HipMtpGreedyCycleResult> hip_mtp_greedy_cohort_finish(std::span<const HipMtpGreedyCohortMember> members,
@@ -1489,6 +1494,7 @@ std::vector<HipMtpServeLever> hip_mtp_serve_levers() {
         {"cohort_step_rows","STRIX_COHORT_STEP_ROWS",envcfg::lookup_unrecorded("STRIX_COHORT_STEP_ROWS")!=nullptr,raw("STRIX_COHORT_STEP_ROWS")},
         {"draft_interleave","STRIX_COHORT_DRAFT_INTERLEAVE",interleave,interleave?"1":"0"},
         {"draft_batch","STRIX_MTP_DRAFT_BATCH",draft_batch_enabled(),draft_batch_enabled()?"1":"0"},
+        {"cohort_draft_batch","STRIX_COHORT_DRAFT_BATCH",spec::cohort_round_draft_batch(),spec::cohort_round_draft_batch()?"1":"0"},
         {"joint_window","STRIX_MTP_BATCH_JOINT",joint || mtp_serve_row_budget_enabled(),joint || mtp_serve_row_budget_enabled()?"1":"0"},
         {"row_budget","STRIX_SERVE_ROW_BUDGET",mtp_serve_row_budget_enabled(),mtp_serve_row_budget_enabled()?"1":"0"},
         {"row_measured","STRIX_SERVE_ROW_MEASURED",mtp_serve_row_budget_enabled() && mtp_serve_row_measured_lanes()!=0U,

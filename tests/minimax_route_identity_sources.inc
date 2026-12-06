@@ -293,7 +293,7 @@
 {"src/moe_core/grouped_strixpack.hpp", 0xcc8d016cf30ce3ebULL},
 {"src/moe_core/grouped_tall_plan.hpp", 0x7854b23be03cd408ULL},
 {"src/moe_core/grouped_w4a4.hpp", 0xbbfa89f4751c26b9ULL},
-{"src/moe_core/hip_bf16_dot2.hpp", 0x6231a55bf2b00f6aULL},
+{"src/moe_core/hip_bf16_dot2.hpp", 0x01a37df666094e0aULL},
 {"src/moe_core/hip_ds41_prefill_grouped.inc", 0xd87c74df11d1aa81ULL},
 {"src/moe_core/hip_ds41_prefill_variants.inc", 0x163937d290f8e346ULL},
 {"src/moe_core/hip_expert_tile_plan.hpp", 0x652170fe461261a7ULL},

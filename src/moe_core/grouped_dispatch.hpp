@@ -635,9 +635,9 @@ inline constexpr bool activation_epilogue = requires {
 template<class Config, class Backend>
 inline const char* wide_wmma_refusal(unsigned rows, weight::microscaled::MatrixFormat format,
                                      const Workspace& workspace, bool incompatible_operands = false) {
-    using enum weight::microscaled::MatrixFormat;
+    using Format = weight::microscaled::MatrixFormat;  // MSVC: no using-enum through the alias in templates
     namespace pretile = core::microscaled_pretile;
-    if (incompatible_operands || (format != nvfp4 && format != mxfp8 && format != sp3)) return "incompatible expert operands";
+    if (incompatible_operands || (format != Format::nvfp4 && format != Format::mxfp8 && format != Format::sp3)) return "incompatible expert operands";
     if (pretile::matrix_bytes(Config::hidden, 2U * Config::intermediate, pretile::kWideColumns) == 0U ||
         pretile::matrix_bytes(Config::intermediate, Config::hidden, pretile::kWideColumns) == 0U)
         return "expert geometry requires K64 and N128 panels";
@@ -647,8 +647,8 @@ inline const char* wide_wmma_refusal(unsigned rows, weight::microscaled::MatrixF
         reinterpret_cast<std::uintptr_t>(workspace.activation.data()) % 16U != 0U)
         return "activation workspace is too small or misaligned";
     const auto& image = workspace.sparse_pretile;
-    if (format == nvfp4 && (!image.wide || !image.gate_up || !image.down)) return "N128 pretiled bank is absent";
-    if (format == sp3 && (!image.wide || !image.gate_up || !image.down || image.format != sp3))
+    if (format == Format::nvfp4 && (!image.wide || !image.gate_up || !image.down)) return "N128 pretiled bank is absent";
+    if (format == Format::sp3 && (!image.wide || !image.gate_up || !image.down || image.format != Format::sp3))
         return "SP3 N128 image is absent";
     return nullptr;
 }
@@ -1186,9 +1186,9 @@ inline bool preflight_visit(
     if (plan.schedule == grouped_microscaled::Schedule::register_decode ||
         plan.schedule == grouped_microscaled::Schedule::histogram) {
         if constexpr (!requires { Backend::register_decode; }) return false;
-        using enum weight::microscaled::MatrixFormat;
+        using Format = weight::microscaled::MatrixFormat;  // MSVC: no using-enum through the alias in templates
         const auto format = Config::format(plan.physical_layer);
-        if ((format != nvfp4 && format != mxfp8) || plan.activations != grouped_w4a4::Activations::bf16 ||
+        if ((format != Format::nvfp4 && format != Format::mxfp8) || plan.activations != grouped_w4a4::Activations::bf16 ||
             plan.iu4.images || plan.native_mxfp8 || plan.block_scaled_decode) return false;
     }
     if (!Backend::fits(gate_up) || !Backend::fits(down)) return false;

@@ -2,9 +2,11 @@
 #include "strix/serve/json.hpp"
 #include "strix/pair/balance.hpp"
 #include "strix/pair/pipe.hpp"
+#include "strix/pair/prefill_frame_plan.hpp"
 #include "strix/pair/regime.hpp"
 #include "strix/qwen_prefill_pipeline.hpp"
 #include "strix/lever.hpp"
+#include "strix/env_flags.hpp"
 #include <array>
 #include <algorithm>
 #include <vector>
@@ -330,6 +332,7 @@ inline constexpr lever::Decl half_cut_lever{
     {lever::Axis::context, 65537U, true, false}, {},
     "pair receipts 17-nov (exact / FAST ms, 23 vs 23.5): 8K 3,320 / 3,051 vs 3,285 / 3,003; 32K 11,176 / 10,111 vs "
     "11,105 / 10,023 (5 / 4 pairs); 64K 21,604 / 19,634 vs 21,512 / 19,369; 128K 42,489 / 38,123 vs 42,714 / 38,404"};
+inline constexpr char force_pipeline_env[] = "STRIX_QWEN_PAIR_FORCE_PIPELINE";
 enum class PairExecution { handoff, prefill_only };
 struct PairPolicy {
     lever::Choice chunk_policy;
@@ -337,6 +340,7 @@ struct PairPolicy {
     PairExecution execution = PairExecution::handoff;
     bool baseline = false;
     lever::Choice half_cut;
+    bool force_pipeline = false;
 };
 // Select once before read-only inspection and retain these choices for execution.
 inline PairPolicy resolve_pair_policy(std::uint64_t prompt, PairExecution execution, bool baseline) {
@@ -346,7 +350,8 @@ inline PairPolicy resolve_pair_policy(std::uint64_t prompt, PairExecution execut
         if (baseline) { row.default_on = false; row.regime = {}; }
         return lever::select(row, inputs);
     };
-    return {select(chunk_policy_lever), select(single_tiles_lever), execution, baseline, select(half_cut_lever)};
+    return {select(chunk_policy_lever), select(single_tiles_lever), execution, baseline, select(half_cut_lever),
+        envcfg::flag(force_pipeline_env, false)};
 }
 // The stage cut without a cost file: an explicit STRIX_QWEN_PF_PIPE_CUT wins, else the measured default 23, or
 // 23.5 where qwen.pair_half_cut is on and layer 23 can carry a feed-forward seam.
@@ -371,6 +376,7 @@ inline std::string inspect_pair_policy(std::string_view config, const PairPolicy
         {std::string(chunk_policy_lever.env), control(policy.chunk_policy)},
         {std::string(single_tiles_lever.env), control(policy.single_tiles)},
         {std::string(half_cut_lever.env), control(policy.half_cut)},
+        {force_pipeline_env, policy.force_pipeline},
         {"execution", policy.execution == PairExecution::handoff ? "handoff" : "prefill-only"},
         {"route", "pending-device-admission"}, {"tile_rows", nullptr}});
     return out.dump();
@@ -388,8 +394,21 @@ struct PairRoute {
 // but use the calibrated length route when enabled. An explicit chunk is its only candidate.
 inline PairRoute resolve_pair_route(std::uint64_t prompt, std::uint32_t legacy, const char* chunk_value,
     const LayerCosts* costs, const CutPrediction& prediction, bool length_policy, bool single_tiles,
-    PairExecution execution = PairExecution::handoff) {
+    PairExecution execution = PairExecution::handoff, bool force_pipeline = false) {
     PairRoute out;
+    if (force_pipeline) {
+        if (execution != PairExecution::handoff || !valid_chunk(legacy, prompt) ||
+            (chunk_value && std::string_view(chunk_value) == "auto"))
+            throw std::invalid_argument("forced pair prefill requires handoff and a fixed native tile");
+        out.chunk = choose_chunk(chunk_value ? chunk_value : "legacy", legacy, prompt, costs, prediction);
+        if (out.chunk.rows != legacy)
+            throw std::invalid_argument("forced pair prefill chunk must match the one-node tile");
+        out.chunks = pair::fixed_prefill_windows(prompt, legacy);
+        out.route = {prompt, "pipeline-explicit-native-tiles"};
+        out.policy = "explicit-native-tiles";
+        out.tile_rows = legacy;
+        return out;
+    }
     out.chunk = choose_chunk(chunk_value, legacy, prompt, costs, prediction);
     if (length_policy && !(costs && costs->has_transfer)) {
         auto model = pipeline_cost;

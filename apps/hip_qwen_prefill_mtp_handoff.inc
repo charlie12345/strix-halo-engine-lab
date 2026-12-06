@@ -1,7 +1,7 @@
 // Included inside strix::decode_cli after TiledMtpPrompt. This opt-in runner
 // keeps the ordinary single-node and plain pair handoff prompt paths unchanged.
 inline HipMtpTargetHiddenTicket run_pair_tiled_mtp_prompt(std::span<const std::uint32_t> tokens,
-    const qwen_pp::PromptRoute& resolved,const ModelContract& model,const CompiledSerialExecution& compiled,MtpDecodeTargetParents::TiledPrompt& tiled,
+    const qwen_pp::PromptRoute& resolved,pair::StageCut cut,bool fixed_tiles,const ModelContract& model,const CompiledSerialExecution& compiled,MtpDecodeTargetParents::TiledPrompt& tiled,
     SerialSessionContext& session,HipMtpTargetHidden& target,HipMtpRuntime& runtime,
     const QualifiedMtpDraftPlan& qualified,const ActivatedMtpDraftPlan& activated,
     const ExecutionRuntimeResources& resources,DirectLaunchDispatcher& dispatcher,std::byte* held,std::string& receipt) {
@@ -15,29 +15,8 @@ inline HipMtpTargetHiddenTicket run_pair_tiled_mtp_prompt(std::span<const std::u
     const char* tiled_start=std::getenv("STRIX_MTP_TILED_START");
     if(tiled_start && tiled_start[0]=='0') throw std::invalid_argument("pair handoff MTP requires tiled start");
     const unsigned rank=std::getenv("STRIX_QWEN_PF_PIPE_RANK")[0]=='0'?0U:1U;
-    qwen_pp::LegalCuts legal{};
-    for(std::uint32_t layer=1;layer<geometry.layers;++layer) {
-        const auto first=std::find_if(compiled.execution.steps.begin(),compiled.execution.steps.end(),
-            [&](const auto& step){return step.layer==layer;});
-        legal[layer]=first!=compiled.execution.steps.end() && first->op==SerialOp::attn_hyper_mix &&
-            std::any_of(compiled.execution.steps.begin(),compiled.execution.steps.end(),
-                [&](const auto& step){return step.layer==layer && step.op==SerialOp::attn_inject;});
-    }
-    const auto legal_half=qwen_pp::legal_cuts(compiled.execution.steps,SerialOp::mlp_hyper_mix,SerialOp::mlp_inject,false,
-        geometry.layers);
-    const char* cut_env=std::getenv("STRIX_QWEN_PF_PIPE_CUT");
-    const char* costs_env=std::getenv("STRIX_QWEN_PF_PIPE_COSTS");
-    qwen_pp::CutPrediction prediction;
-    if(costs_env) {
-        const auto costs=qwen_pp::load_costs(costs_env,tokens.size(),geometry.layers);
-        prediction=cut_env?qwen_pp::predict_cut(costs,qwen_pp::parse_stage_cut(cut_env,legal,legal_half,geometry)):
-            qwen_pp::choose_cut(costs,legal,legal_half,strix::pair::chain::process_stage_cost_scale());
-    } else {
-        const auto cut=qwen_pp::parse_stage_cut(cut_env,legal,legal_half,geometry);
-        prediction.cut=cut.layer;prediction.half=cut.half;
-    }
     // A half-layer cut leaves the attention state of the cut layer with stage A.
-    const auto state_begin=prediction.stage().state_begin();
+    const auto state_begin=cut.state_begin();
     // Respect the ordinary MTP owner's tail ladder, rather than inventing a
     // partial-T numerical route for rows that single-node MTP runs serially.
     auto route_plan=tiled.numerical_plan;
@@ -66,13 +45,25 @@ inline HipMtpTargetHiddenTicket run_pair_tiled_mtp_prompt(std::span<const std::u
     // the hand-off runs that route, cut back to the rows the tiled plan carries.
     const auto route=qwen_pp::handoff_route(resolved,legal_rows,tiled.rows);
     const auto all_tokens=tokens;
+    if(fixed_tiles && route.prefix!=tokens.size())
+        throw std::invalid_argument("forced pair MTP prefill requires the whole prompt on native tiles");
     if(!route.prefix) {
         if(rank==1U) return {};
         return run_tiled_mtp_prompt(tokens,model,compiled,tiled,session,target,runtime,
             qualified,activated,resources,dispatcher,held,receipt);
     }
     tokens=tokens.first(static_cast<std::size_t>(route.prefix));
-    const auto cut_text=prediction.stage().text();
+    pair::PrefillFramePlan frames;
+    QwenPlanCursor frame_cursor;
+    while(const auto unit=qwen_prompt_next(route_plan,frame_cursor,frames.rows,tokens.size())) {
+        if(unit->kind==QwenPlanKind::serial || unit->kind==QwenPlanKind::window)
+            throw std::invalid_argument("pair handoff MTP prefix has a non-tiled unit");
+        frames.append(unit->begin,unit->end,unit->owner_rows,unit->merged);
+    }
+    if(!frames.units || frames.rows!=tokens.size())
+        throw std::invalid_argument("pair handoff MTP prefix is missing tiled units");
+    if(fixed_tiles) frames.check_fixed_tiles(tokens.size(),tiled.rows);
+    const auto cut_text=cut.text();
     const auto range=rank==0U?"0:"+cut_text:cut_text+":"+std::to_string(geometry.layers);
     // Window verification after handoff must never inherit the stage-only range.
     struct RestoreRange {
@@ -98,17 +89,26 @@ inline HipMtpTargetHiddenTicket run_pair_tiled_mtp_prompt(std::span<const std::u
 #endif
         throw std::runtime_error("pair handoff MTP layer range update failed");
     auto link=std::make_unique<qwen_pp::PairTransport>(rank);
-    qwen_pp::Pipe pipe(rank,(tokens.size()+tiled.rows-1U)/tiled.rows,
+    if(fixed_tiles)
+        link->agree_prefill(rank,geometry,cut,frames,tokens,resources.model_weights->model_content_identity,
+            session.state_layout_identity,tiled.numerical_plan.block.execution,tiled.numerical_plan.block.kernel,
+            runtime.resources().binding().compatibility_identity);
+    qwen_pp::Pipe pipe(rank,frames.units,
         [&](std::span<const std::byte> data){link->send(data);},
-        [&](std::span<std::byte> data){link->receive(data);},[&]{link->abort("pair handoff MTP stopped");},prediction.stage(),
-        [&]{return qwen_pp::make_hip_pipe_staging(static_cast<std::size_t>(tiled.rows)*geometry.seam.row_bytes());},
+        [&](std::span<std::byte> data){link->receive(data);},[&]{link->abort("pair handoff MTP stopped");},cut,
+        [&]{
+            auto staging=qwen_pp::make_hip_pipe_staging(static_cast<std::size_t>(tiled.rows)*geometry.seam.row_bytes());
+            if(fixed_tiles)
+                staging->route_device([wire=link.get()](std::size_t bytes){return wire->device_checked(bytes);});
+            return staging;
+        },
         [](std::span<const std::byte> data){return dist::crc32c(data);},
         [&](bool sending, qwen_pp::PipeStaging& staging, std::size_t offset, std::size_t bytes) {
             return link->piece(sending, staging, offset, bytes);
         },nullptr,geometry);
     auto& context=qwen_pp::pipe_context;
     context={&pipe,rank,0U,compiled.execution_identity^tiled.numerical_plan.block.execution^
-        tiled.numerical_plan.block.kernel,prediction.cut,nullptr,prediction.half};
+        tiled.numerical_plan.block.kernel,cut.layer,nullptr,cut.half};
     const auto bind_content=[&](const ModelContentIdentity& content) {
         for(const char byte:model_content_identity_hex(content))
             context.identity=(context.identity^static_cast<unsigned char>(byte))*1099511628211ULL;
@@ -121,7 +121,9 @@ inline HipMtpTargetHiddenTicket run_pair_tiled_mtp_prompt(std::span<const std::u
     const auto start=std::chrono::steady_clock::now();
     TiledMtpPrompt prompt(tokens,model,compiled,tiled,session,target,runtime,qualified,activated,resources,dispatcher,held);
     while(!prompt.done()) {
+        const auto begin=prompt.position();
         prompt.step_pair();
+        frames.check_frame(context.sequence,prompt.position()-begin);
         if(rank==1U) pipe.release(context.sequence);
         ++context.sequence;
     }
@@ -143,7 +145,7 @@ inline HipMtpTargetHiddenTicket run_pair_tiled_mtp_prompt(std::span<const std::u
         hidden_bytes,mtp_cli_mul(mtp_cli_mul(draft_model.kv_heads,draft_model.head_dim),4U),
         mtp_cli_mul(draft_model.indexer_head_dim,2U),runtime.numerical_profile_identity(),
         runtime.resources().binding().compatibility_identity};
-    const auto extra=qwen_pp::mtp_state_parts(session.next_position,descriptor);
+    const auto extra=qwen_pp::mtp_state_parts(session.next_position,descriptor,geometry.layers);
     auto kv=runtime.resources().view(HipMtpBuffer::kv),raw=runtime.resources().view(HipMtpBuffer::raw_index);
     if(extra[2].bytes>kv.bytes || extra[3].bytes>raw.bytes)
         throw std::runtime_error("pair handoff MTP predictor rows exceed retained backing");
@@ -206,8 +208,8 @@ inline HipMtpTargetHiddenTicket run_pair_tiled_mtp_prompt(std::span<const std::u
         pending=target.adopt_prefill_row(session,tokens.back(),terminal,logits,model.rotary_identity());
         receipt="\"pair_mtp_handoff\":true,\"predictor_rows\":"+std::to_string(descriptor[2]);
     }
-    std::fprintf(stderr,"qwen-handoff-mtp rank=%u cut=%s handoff-bytes=%llu handoff-seconds=%.6f prefill-handoff-seconds=%.6f\n",
-        rank,cut_text.c_str(),static_cast<unsigned long long>(bytes),
+    std::fprintf(stderr,"qwen-handoff-mtp rank=%u cut=%s frames=%llu handoff-bytes=%llu handoff-seconds=%.6f prefill-handoff-seconds=%.6f\n",
+        rank,cut_text.c_str(),static_cast<unsigned long long>(frames.units),static_cast<unsigned long long>(bytes),
         std::chrono::duration<double>(std::chrono::steady_clock::now()-handoff_start).count(),
         std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count());
     restore.reset();

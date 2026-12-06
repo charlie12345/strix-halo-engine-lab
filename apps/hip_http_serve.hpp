@@ -2,6 +2,7 @@
 // --http-serve: the OpenAI/Anthropic-compatible HTTP front end (strix_serve) over the MTP bridge's
 // request runner. The bridge thread executes the generation queue; HTTP connections run on their
 // own threads and only exchange tokens with it through tickets (docs/engine/serving/serving.md).
+#include "strix/qwen_resident_decode.hpp"
 #include "hip_decode_options.hpp"
 #include "http_session_completion.hpp"
 #include "qwen_effective_config.hpp"
@@ -321,15 +322,44 @@ inline void run_http_service(const Options& options, QwenHttpService& service,
     serve::serve_session(config, service, true);
 }
 
+inline MtpServeResult run_resident_http_request(qwen_resident::DecodePair& pair, const MtpServeRequest& request) {
+    MtpServeResult result;
+    if (!request.max_tokens || !request.on_tokens || !pair.accepts_prompt(request.prompt) ||
+        request.prompt.size() == pair.context()) {
+        result.error = "resident request exceeds context or has no output budget";
+        return result;
+    }
+    if (request.on_admitted) request.on_admitted();
+    const auto start = std::chrono::steady_clock::now();
+    auto decode_start = start;
+    pair.request(request.prompt, [&](std::uint32_t token) {
+        if (result.generated_tokens == 0) {
+            decode_start = std::chrono::steady_clock::now();
+            result.prompt_ms = std::chrono::duration<double, std::milli>(decode_start - start).count();
+        }
+        ++result.generated_tokens;
+        if (!request.on_tokens(std::span(&token, 1))) result.finish = "cancelled";
+        else if (std::find(request.stop_tokens.begin(), request.stop_tokens.end(), token) != request.stop_tokens.end())
+            result.finish = "stop";
+        else if (pair.position() == pair.context()) result.finish = "context";
+        return result.finish == "length" && result.generated_tokens < request.max_tokens;
+    });
+    result.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - decode_start).count();
+    result.final_state_position = pair.position();
+    return result;
+}
+
 // rtx_import (--rtx-state-import): the /admin/rtx-import/* routes over these imports; null: no route.
 inline MtpDecodeServe make_http_serve(const Options& options, std::string engine_description,
     std::shared_ptr<RtxStateImportRegistry> rtx_import = {},
     std::optional<StartupPreflight> startup = {}, serve::Json assets = {}, std::function<void()> before_listen = {},
-    serve::DeploymentCallbacks deployment = {}, const serve::ServiceFactory::ServeScoped* scoped = nullptr) {
+    serve::DeploymentCallbacks deployment = {}, const serve::ServiceFactory::ServeScoped* scoped = nullptr,
+    std::shared_ptr<const serve::BpeTokenizer> supplied_tokenizer = {}) {
     return [&options, engine_description = std::move(engine_description), rtx_import, startup, assets, before_listen,
-        deployment = std::move(deployment), scoped](const MtpServeRunner& run,bool selection_mtp_available) {
+        deployment = std::move(deployment), scoped, supplied_tokenizer = std::move(supplied_tokenizer)]
+        (const MtpServeRunner& run, bool selection_mtp_available) {
         if(options.cache_readiness_recheck) options.cache_readiness_recheck();
-        const auto tokenizer = serve::BpeTokenizer::load_gguf(options.model_path);
+        const auto tokenizer = supplied_tokenizer ? supplied_tokenizer : serve::BpeTokenizer::load_gguf(options.model_path);
         serve::ApiConfig config;
         config.deployment = deployment;
         config.model_id = options.http_model_id;

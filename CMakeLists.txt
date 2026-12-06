@@ -9484,6 +9484,13 @@ if(BUILD_TESTING)
     target_compile_features(strix-qwen35-pair-plan-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-qwen35-pair-plan-tests)
     add_test(NAME strix-qwen35-pair-plan-tests COMMAND strix-qwen35-pair-plan-tests)
+    # Resident pair forms (tp2-resident, layer-pair-serve) on the shared provider, Qwen4 described binding, loopback session.
+    add_executable(strix-resident-pair-tests tests/resident_pair_tests.cpp)
+    target_include_directories(strix-resident-pair-tests PRIVATE include)
+    target_compile_features(strix-resident-pair-tests PRIVATE cxx_std_20)
+    target_link_libraries(strix-resident-pair-tests PRIVATE strix_deploy Threads::Threads)
+    strix_target_warnings(strix-resident-pair-tests)
+    add_test(NAME strix-resident-pair-tests COMMAND strix-resident-pair-tests)
     # Hy4-flash placement on the shared planners (pair/placement_inputs.hpp + chain + column_split) over the pack table.
     add_executable(strix-hy4-placement-tests tests/hy4_placement_tests.cpp)
     target_include_directories(strix-hy4-placement-tests PRIVATE include)

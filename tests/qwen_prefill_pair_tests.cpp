@@ -1,3 +1,4 @@
+#include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "strix/qwen_prefill_pair.hpp"
 #include "strix/qwen_prefill_balance.hpp"
 #include "strix/qwen_prefill_stages.hpp"
@@ -799,6 +800,44 @@ void stage_checks() {
     stages[2] = a; stages[3].next_position = 2048U;
     require(strix::qwen_pp::fold_stage_lineages(stages).tainted);
 }
+void fixed_tile_route_checks() {
+    using namespace strix::qwen_pp;
+    constexpr auto tile = 2048U;
+    const CutPrediction cut{20U};
+    for (const auto prompt : {8192U, 32768U}) {
+        const auto route = resolve_pair_route(prompt, tile, "2048", nullptr, cut, false, true,
+            PairExecution::handoff, true);
+        require(route.route.prefix == prompt && route.chunks == prompt / tile && route.tile_rows == tile);
+        require(std::string_view(route.route.reason) == "pipeline-explicit-native-tiles");
+        strix::pair::PrefillFramePlan frames;
+        for (std::uint64_t row = 0U; row < prompt; row += tile) {
+            frames.append(row, row + tile, tile, false);
+            frames.check_frame(row / tile, tile);
+        }
+        frames.check_fixed_tiles(prompt, tile);
+        auto irregular = frames;
+        irregular.unit_rows.front() -= 16U;
+        bool rejected = false;
+        try { irregular.check_fixed_tiles(prompt, tile); } catch (const std::invalid_argument&) { rejected = true; }
+        require(rejected);
+    }
+    const auto incumbent = resolve_pair_route(8192U, tile, "2048", nullptr, cut, false, true);
+    require(!incumbent.route.prefix && incumbent.tile_rows == tile);
+    const auto rejects = [&](std::uint64_t prompt, const char* chunk, PairExecution execution) {
+        try {
+            (void)resolve_pair_route(prompt, tile, chunk, nullptr, cut, true, true, execution, true);
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+        return false;
+    };
+    require(rejects(8192U, "auto", PairExecution::handoff));
+    require(rejects(8192U, "1024", PairExecution::handoff));
+    require(rejects(8192U, "2048", PairExecution::prefill_only));
+    require(rejects(8191U, "2048", PairExecution::handoff));
+    require(rejects(2048U, "legacy", PairExecution::handoff));
+}
+
 // Qwen4-35B-A3B (40 layers, hidden 2048, 4 HC streams) on the shared pair core; Flash Next numbers unchanged.
 void geometry_checks() {
     using namespace strix::qwen_pp;
@@ -809,7 +848,8 @@ void geometry_checks() {
     };
     // Seam rows: 4 x 2048 x 2 + 2048 x 2 + 4 x 4 = 20,496 B; Flash Next 25,616 B.
     const auto flash = PairGeometry::flash_next();
-    const auto q4 = PairGeometry::of(40U, 2048U, 4U);
+    namespace q4_spec = strix::model_data::qwen4_35b_a3b;
+    const auto q4 = PairGeometry::of(q4_spec::dims::layers, q4_spec::dims::hidden, q4_spec::hc::count);
     require(flash.seam.row_bytes() == 25616U && flash.seam.hc_bytes() == 20480U && flash.seam.attention_bytes() == 5120U);
     require(q4.layers == 40U && q4.seam.row_bytes() == 20496U && q4.seam.hc_bytes() == 16384U &&
             q4.seam.attention_bytes() == 4096U && q4.seam.coefficient_bytes() == 16U);
@@ -902,7 +942,7 @@ int main(int argc, char** argv) {
             device_checked_piece_checks(); return 0;
         }
         route_mode_checks(); policy_inspection_checks();
-        balance_checks(); geometry_checks(); half_cut_checks(); route_checks(); chunk_checks(); blocked_send_overlap_checks(); crc_checks(); fault_checks(); routed_piece_checks(); stage_checks(); crc_fold_checks(); device_checked_piece_checks(); timeline_checks(); copy_rows_checks();
+        balance_checks(); fixed_tile_route_checks(); geometry_checks(); half_cut_checks(); route_checks(); chunk_checks(); blocked_send_overlap_checks(); crc_checks(); fault_checks(); routed_piece_checks(); stage_checks(); crc_fold_checks(); device_checked_piece_checks(); timeline_checks(); copy_rows_checks();
         Wire forward, backward;
         std::mutex received_mutex; std::condition_variable received_cv; std::uint64_t received_chunks = 0;
         const auto abort = [&] { forward.stop(); backward.stop(); };

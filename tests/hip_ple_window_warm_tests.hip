@@ -178,6 +178,7 @@ struct Fixture {
         for (std::size_t i = 0; i < conv_weights.size(); ++i)
             conv_weights[i] = static_cast<float>(static_cast<int>(i * 11U % 17U) - 8) / 16.0F;
         add("per_layer_token_embd.weight", strix::TensorRole::ngram_table, 20, {model.ple_head_dim(), rows}, table_bytes, false);
+        manifest.tensors.back().residency = strix::ResidencyPolicy::file_backed_candidate;
         add("blk.1.ple_key.weight", strix::TensorRole::ple_parameter, 8, {model.ple_embed_dim, expanded}, key.size() * sizeof(Q8Block), true);
         add("blk.1.ple_value.weight", strix::TensorRole::ple_parameter, 8, {model.ple_embed_dim, model.hidden_size},
             value.size() * sizeof(Q8Block), true);

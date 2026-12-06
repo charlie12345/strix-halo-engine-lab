@@ -87,8 +87,28 @@ round of the link graph (`Costs::join_rounds`, `join_relay`), and a line of grou
 layers (`grouped`). `strix/pair/planner.hpp` accepts a unit list (`Request::units`) and
 `strix/pair/partition.hpp` turns one declared model (`partition::Spec`) and one declared cluster into the
 partition per phase: layer ranges per rank, the ranks that divide a layer, the head and drafter rank and the
-state owner, with one prediction line to compare with a receipt. A resident expert stage estimates its
-barrier from the hypergeometric distribution, exactly on two ranks and with an upper bound on more ranks.
-An expert `reduce` sends one partial output row per rank. An expert `slots` join sends its existing slot rows
-in their reference order. These are host predictions. The transports, collectives and engine binders still
-run two ranks.
+state owner, with one prediction line to compare with a receipt. Two ranks keep every estimate, hash and
+receipt line bit for bit. The split-phase planner requires both phases to use the same units in the same rank
+order. It checks co-resident memory on every unit and prices serialized hand-off trips with measurements
+from the links along the rank line.
+
+A resident expert stage estimates its barrier from the hypergeometric distribution, exactly on two ranks
+and with an upper bound on more ranks. An expert `reduce` sends one partial output row per rank. An expert
+`slots` join sends its existing slot rows in their reference order.
+
+An interleaved map has `world * v` stages. Stage `s` runs on rank `s % world`. Each directed link has its
+own two-slot pipe, including the link from the last rank back to rank 0 when `v > 1`. The two-rank,
+one-stage-per-rank map uses the original version 3 frames. The host simulator uses the same chunk order
+and link-slot constraints as the pipes.
+
+Layer decode rotates up to one cohort per stage. The next round of a cohort starts after its previous
+reply, and every stage consumes cohort rounds in issue order. Changing the rows that share a pass needs
+the model's row-invariance proof. ERNIE uses the rotation driver for eligible one-row pair lanes within
+each HTTP step. Score and draft barriers use the existing lane scheduler.
+
+The dense Qwen layer-split executable accepts additional `--cohort-prompt-ids @FILE` arguments, one per
+additional lane. Use `--placement cut:A,B` with a three-node line to exercise three stages. Add
+`--serial-cohorts` to run the same batches and slot state with one cohort in flight. Compare the
+`generated lane` lines before comparing the decode rates. Use `--grouped-cohorts` for the
+all-rows batch comparison, which also exercises the row-mix and row-count difference. This entry
+point is explicit and needs native qualification before automatic shape selection.

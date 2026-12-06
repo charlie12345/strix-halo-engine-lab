@@ -172,13 +172,13 @@ struct RelayoutCost {
     const auto decode = plan(planner::Form::tensor, planner::Regime::decode_plain, measured.single_decode_ms, measured.tensor_decode_ms);
     planner::SplitPhaseOption option;
     option.name = "stages";
-    option.extra_resident_bytes = measured.extra_bytes;
+    option.extra_resident_bytes.assign(measured.extra_bytes.begin(), measured.extra_bytes.end());
     option.handoff_fixed_bytes = handoff.wire_bytes;
     option.handoff_trips = handoff.trips;
     option.handoff_setup_ms = measured.setup_ms;
     option.handoff_exact = exact;
-    auto decision = planner::split_phase(costs, {option.name, shape.prompt_rows, shape.context, 1U, measured.free_bytes},
-                                         option, prefill, decode);
+    auto decision = planner::split_phase(costs, {option.name, shape.prompt_rows, shape.context, 1U,
+                                          {measured.free_bytes.begin(), measured.free_bytes.end()}}, option, prefill, decode);
     if (decision.admissible && !planner::DeviceGain{measured.incumbent_prefill_ms, decision.prefill_with_handoff_ms, 0.0}.clears(costs.margin))
         return refuse("prefill plus handoff does not clear the incumbent prefill gain bar");
     decision.line += " state_bytes=" + std::to_string(handoff.state_bytes) + " teacher_bytes=" + std::to_string(handoff.teacher_bytes) +

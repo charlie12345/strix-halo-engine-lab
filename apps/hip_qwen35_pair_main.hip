@@ -30,6 +30,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/dist/open_transport.hpp"
 #include "strix/gguf_reader.hpp"
+#include "strix/pair/layer_decode_cohorts.hpp"
 #include "strix/pair/layer_pipeline.hpp"
 #include "strix/qwen35/hip_engine.hpp"
 #include "strix/qwen35/pair_plan.hpp"
@@ -91,12 +92,89 @@ std::uint64_t fnv_bytes(const void* p, std::size_t n) {
 
 struct Args {
     std::string model, ids, dump, placement = "auto", transport = "usb4auto", peer, self_cut;
+    std::vector<std::string> cohort_ids;
     std::string deploy;          // --deploy FILE|auto: shared pair admission before any device owner
     bool deploy_check = false;   // --deploy-check: print the plan only
+    bool serial_cohorts = false;
+    bool grouped_cohorts = false;
     unsigned gen = 32, wide = 512, maxpos = 0, repeat = 1, port = 29650;
     int legacy_rank = -1;
     double prefill_rate = 0.0;   // one whole node's prefill rows/s (a measured receipt); 0 = nominal (cuts by shape only)
 };
+
+const char* cohort_schedule(const Args& a) {
+    return a.grouped_cohorts ? "grouped" : a.serial_cohorts ? "serial" : "rotated";
+}
+
+// Explicit cohort fixture for contiguous layer placement. The serial comparison uses the same slot,
+// prompt window and batch shapes as rotation. New HTTP admissions are a separate serving contract.
+void run_cohorts(HipEngine& engine, const layers::Placement& place, const std::vector<std::vector<std::uint32_t>>& prompts,
+                 const Args& a, const layers::Link* up, const layers::Link* down, std::uint64_t identity) {
+    const auto lanes = static_cast<std::uint32_t>(prompts.size());
+    const auto width = std::min(a.wide, engine.slot_prompt_rows());
+    const auto row_bytes = engine.hidden_row_bytes();
+    std::vector<float> rows(std::max<std::size_t>(lanes, width) * row_bytes / sizeof(float));
+    std::vector<strix::pair::DecodeRow> ready;
+    std::vector<std::uint32_t> initial(lanes), picks(width);
+    std::vector<std::byte> seam(std::size_t(width) * row_bytes);
+    engine.configure_slots(lanes);
+    for (std::uint32_t lane = 0; lane < lanes; ++lane) {
+        engine.reset_slot(lane);
+        const auto& prompt = prompts[lane];
+        for (const auto& win : layers::windows(prompt.size(), width)) {
+            const auto used = std::size_t(win.rows) * row_bytes;
+            const auto bytes = std::span(seam).first(used);
+            if (up) {
+                up->receive(bytes);
+                std::memcpy(rows.data(), bytes.data(), used);
+                engine.import_hidden(rows.data(), win.rows);
+            }
+            const strix::session::SlotRows group{lane, win.rows};
+            engine.forward_slots(std::span(&group, 1U), std::span(prompt).subspan(win.start, win.rows), 1U,
+                                 std::span(picks).first(win.rows));
+            if (down) {
+                engine.export_hidden(rows.data(), win.rows);
+                std::memcpy(bytes.data(), rows.data(), used);
+                down->send(bytes);
+            } else initial[lane] = picks[win.rows - 1U];
+        }
+        ready.push_back({lane, static_cast<double>(prompt.size())});
+    }
+
+    layers::CohortDecodeOps ops;
+    ops.row_bytes = row_bytes;
+    std::vector<strix::session::SlotRows> slot_rows(lanes);
+    ops.forward = [&](std::span<const std::uint32_t> group, std::span<const std::uint32_t> ids,
+                      std::span<std::byte> bytes, std::span<std::uint32_t> top) {
+        const auto n = static_cast<std::uint32_t>(group.size());
+        const auto slots = std::span(slot_rows).first(n);
+        for (std::size_t row = 0; row < group.size(); ++row) slots[row] = {group[row], 1U};
+        if (up) {
+            std::memcpy(rows.data(), bytes.data(), bytes.size());
+            engine.import_hidden(rows.data(), n);
+        }
+        engine.forward_slots(slots, ids, n, top);
+        if (down) {
+            engine.export_hidden(rows.data(), n);
+            std::memcpy(bytes.data(), rows.data(), bytes.size());
+        }
+    };
+    auto cohorts = strix::pair::split_decode_cohorts(ready, a.grouped_cohorts ? 1U : place.stages());
+    cohorts.resize(place.stages());
+    const auto start = Clock::now();
+    const auto result = layers::decode_cohorts(place, cohorts, initial, a.gen, up, down, ops,
+                                              !a.serial_cohorts && !a.grouped_cohorts);
+    const double ms = ms_since(start);
+    for (std::size_t lane = 0; lane < result.ids.size(); ++lane) {
+        std::printf("generated lane %zu:", lane);
+        for (const auto id : result.ids[lane]) std::printf(" %u", id);
+        std::printf("\n");
+    }
+    const double tokens = a.gen > 1U ? static_cast<double>(lanes) * (a.gen - 1U) : 0.0;
+    std::printf("cohort decode: mode=%s stage=%u/%u lanes=%u hash=%016llx ms=%.2f tok/s=%.2f\n",
+                cohort_schedule(a), place.stage, place.stages(), lanes,
+                static_cast<unsigned long long>(identity), ms, tokens > 0.0 && ms > 0.0 ? 1000.0 * tokens / ms : 0.0);
+}
 
 // One prompt + decode on a single engine through the range hooks with the given cuts (one process). cuts {0, L} = uncut.
 struct Run { std::vector<float> logits; std::vector<std::uint32_t> ids; double prefill_ms = 0, decode_ms = 0; };
@@ -205,6 +283,9 @@ int main(int argc, char** argv) try {
         };
         if (s == "--model") a.model = next();
         else if (s == "--prompt-ids") a.ids = next();
+        else if (s == "--cohort-prompt-ids") a.cohort_ids.push_back(next());
+        else if (s == "--serial-cohorts") a.serial_cohorts = true;
+        else if (s == "--grouped-cohorts") a.grouped_cohorts = true;
         else if (s == "--gen") a.gen = strix::core::parse_u32(next());
         else if (s == "--wide") a.wide = strix::core::parse_u32(next());
         else if (s == "--max-pos") a.maxpos = strix::core::parse_u32(next());
@@ -225,10 +306,26 @@ int main(int argc, char** argv) try {
         throw std::invalid_argument("usage: --model GGUF --prompt-ids @FILE [--wide 512] [--gen 32] [--repeat 2] [--max-pos N] "
                                     "[--dump-logits FILE] [--placement auto|single|cut:A[,B..]] [--topology FILE --node ID | --rank R] "
                                     "[--transport usb4auto|tcp] [--peer HOST] [--prefill-rate ROWS_PER_S] [--deploy FILE|auto [--deploy-check]] "
-                                    "| --self-cut K1[,K2..]");
+                                    "[--cohort-prompt-ids @FILE ... [--serial-cohorts|--grouped-cohorts]] | --self-cut K1[,K2..]");
     const auto prompt = read_ids(a.ids);
     if (prompt.empty()) throw std::invalid_argument("empty prompt");
-    const auto required = prompt.size() + a.gen;
+    const bool cohort_mode = !a.cohort_ids.empty();
+    if ((!cohort_mode && (a.serial_cohorts || a.grouped_cohorts)) || (a.serial_cohorts && a.grouped_cohorts))
+        throw std::invalid_argument("choose at most one comparison schedule for a cohort run");
+    if (cohort_mode &&
+        (a.cohort_ids.size() >= HipEngine::max_packed_slots() || !a.deploy.empty() || !a.self_cut.empty() ||
+         !a.dump.empty() || a.repeat != 1U))
+        throw std::invalid_argument("cohort prompts need a layer-owned run with 2..32 lanes, one pass and token output");
+    std::vector<std::vector<std::uint32_t>> prompts;
+    auto required = prompt.size() + a.gen;
+    if (cohort_mode) {
+        prompts.push_back(prompt);
+        for (const auto& path : a.cohort_ids) {
+            prompts.push_back(read_ids(path));
+            if (prompts.back().empty()) throw std::invalid_argument("empty cohort prompt");
+            required = std::max(required, prompts.back().size() + a.gen);
+        }
+    }
     if (!a.maxpos) a.maxpos = unsigned(required);
     strix::core::require_capacity(0, required, a.maxpos);
     if (!a.self_cut.empty()) return self_cut(a, prompt);
@@ -282,6 +379,11 @@ int main(int argc, char** argv) try {
     // declared, the planner admits each stage (its weights + embed/head + its KV rows at max positions + its GDN
     // state) and only fitting plans compete; undeclared memory leaves memory unchecked (weights cleared).
     auto shape = pp::shape(cfg, table, required);
+    if (cohort_mode) {
+        const double slots = static_cast<double>(prompts.size());
+        for (auto& bytes : shape.state_bytes_per_row) bytes *= 1.0 + slots;
+        for (auto& bytes : shape.state_fixed_bytes) bytes *= 1.0 + 2.0 * slots;
+    }
     if (!chain::memory_declared(topo)) shape.weight_bytes.clear();
     const auto devices = pp::devices(cfg, ranks);
     auto request = pp::request(prompt.size(), a.wide, N, a.maxpos, double(a.gen), a.placement);
@@ -317,7 +419,8 @@ int main(int argc, char** argv) try {
     const bool relay_allowed = deploy_topology.empty() ? strix::envcfg::flag("STRIX_PAIR_DECODE_RELAY", true)
                                                        : deploy_topology == "disaggregated";
     // An admitted deployment already charged the decoder's whole model + state against the measured budgets.
-    std::string decode_reason = !relay_allowed ? (deploy_topology.empty() ? "STRIX_PAIR_DECODE_RELAY=0 (layer-owned decode)" : "deployment pipeline (layer-owned decode)") : (deploy_topology.empty() && !chain::memory_declared(topo)) ? "node memory not declared" : "";
+    std::string decode_reason = cohort_mode ? "cohort prompts (layer-owned decode)" :
+        !relay_allowed ? (deploy_topology.empty() ? "STRIX_PAIR_DECODE_RELAY=0 (layer-owned decode)" : "deployment pipeline (layer-owned decode)") : (deploy_topology.empty() && !chain::memory_declared(topo)) ? "node memory not declared" : "";
     chain::Plan plan;
     if (decode_reason.empty()) {
         request.layer_owned_state = false;
@@ -346,6 +449,7 @@ int main(int argc, char** argv) try {
     }
     std::printf("%s\n", pp::describe(plan, devices, prompt.size()).c_str());
     if (!plan.valid) return 2;
+    if (cohort_mode && plan.stages() < 2U) throw std::invalid_argument("cohort prompts need a multi-stage layer cut");
     const std::string placement_text = relay ? "relay to " + devices[plan.decoder].name + " (whole model there, state moved once)"
                                      : plan.stages() == 1U ? std::string("single stage") : "layer-owned (" + decode_reason + ")";
     std::printf("decode placement: %s\n", placement_text.c_str());
@@ -361,6 +465,10 @@ int main(int argc, char** argv) try {
     opt.max_positions = a.maxpos;
     opt.prefill_rows = a.wide;
     opt.wide_exact = false;  // --wide N > 16 stays the FAST wide class here (the engine default is now EXACT wide windows)
+    if (cohort_mode) {
+        opt.wide_exact = true;
+        opt.packed_rows = prompts.size() > opt.packed_rows ? 32U : opt.packed_rows;
+    }
     const std::uint32_t decoder_stage = plan.decoder - plan.first;
     const bool decodes_here = !relay || place.stage == decoder_stage;
     opt.layer_begin = relay && decodes_here ? 0U : place.first();   // the relay decoder loads the whole model
@@ -383,6 +491,25 @@ int main(int argc, char** argv) try {
         "qwen35|" + std::to_string(info.file_size) + "|" + std::to_string(L) + "|" + std::to_string(a.wide) + "|" + std::to_string(a.gen)),
         std::span<const std::uint32_t>(plan.cuts));
     const auto id_prompt = layers::fnv(identity, std::span<const std::uint32_t>(prompt));
+    if (cohort_mode) {
+        auto cohort_identity = layers::fnv(identity, std::string(cohort_schedule(a)) + "-cohorts-v1");
+        for (const auto& ids : prompts) {
+            cohort_identity = layers::fnv(cohort_identity, std::to_string(ids.size()) + ":");
+            cohort_identity = layers::fnv(cohort_identity, std::span(ids));
+        }
+        layers::Link lu, ld;
+        if (up) lu = {[&](std::span<const std::byte> b) { up->send(b); }, [&](std::span<std::byte> b) { up->receive(b); }};
+        if (down) ld = {[&](std::span<const std::byte> b) { down->send(b); }, [&](std::span<std::byte> b) { down->receive(b); }};
+        try {
+            layers::line_hello(up ? &lu : nullptr, down ? &ld : nullptr, cohort_identity);
+            run_cohorts(*E, place, prompts, a, up ? &lu : nullptr, down ? &ld : nullptr, cohort_identity);
+        } catch (...) {
+            if (up) up->abort("pair cohort decode stopped");
+            if (down) down->abort("pair cohort decode stopped");
+            throw;
+        }
+        return 0;
+    }
     // Line barrier before each timed phase so every rank starts together (the peer's load skew stays out of the timing).
     const auto barrier = [&] {
         std::uint64_t w = 0x52524142ULL;

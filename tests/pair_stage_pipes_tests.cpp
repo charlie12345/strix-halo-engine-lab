@@ -5,9 +5,11 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <stdexcept>
@@ -69,11 +71,13 @@ strix::pair::PipeOptions options() {
     };
     return out;
 }
-// Runs both ranks through the shared order; returns the last stage's chunk order on rank 1.
+// Runs all ranks through the shared order; returns the last stage's chunk order.
 std::vector<std::uint64_t> run(const strix::pair::StageMap& map, std::uint64_t chunks, unsigned seed,
     Channel* forward_log = nullptr, std::size_t extra_bytes = 0) {
     Channel forward, reverse;
     Channel& fwd = forward_log ? *forward_log : forward;
+    std::vector<std::unique_ptr<Channel>> links;
+    for (unsigned rank = 0; rank < map.world; ++rank) links.push_back(std::make_unique<Channel>());
     std::vector<std::uint64_t> finished;
     std::atomic<bool> failed{false};
     std::string error;
@@ -84,7 +88,16 @@ std::vector<std::uint64_t> run(const strix::pair::StageMap& map, std::uint64_t c
     const auto rank_body = [&](unsigned rank) {
         try {
             std::mt19937 rng(seed * 2U + rank);
-            strix::pair::StagePipes pipes(rank, map, chunks, fwd.end(rank), reverse.end(rank), options());
+            using strix::pair::StagePipes;
+            std::unique_ptr<StagePipes> owner;
+            if (map.world == 2U) {
+                owner = std::make_unique<StagePipes>(rank, map, chunks, fwd.end(rank), reverse.end(rank), options());
+            } else {
+                const auto previous = rank == 0U ? map.world - 1U : rank - 1U;
+                owner = std::make_unique<StagePipes>(rank, map, chunks,
+                    strix::pair::StagePipeLinks{links[rank]->end(0U), links[previous]->end(1U)}, options());
+            }
+            auto& pipes = *owner;
             for (const auto step : pipes.order()) {
                 if (rng() % 4U == 0U) {  // short random delay (sleep_for rounds up to a scheduler tick on some hosts)
                     const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(rng() % 60U);
@@ -114,10 +127,12 @@ std::vector<std::uint64_t> run(const strix::pair::StageMap& map, std::uint64_t c
             std::lock_guard lock(error_mutex);
             if (!failed.exchange(true)) error = e.what();
             fwd.abort(); reverse.abort();
+            for (const auto& link : links) link->abort();
         }
     };
-    std::thread r0(rank_body, 0U), r1(rank_body, 1U);
-    r0.join(); r1.join();
+    std::vector<std::thread> ranks;
+    for (unsigned rank = 0; rank < map.world; ++rank) ranks.emplace_back(rank_body, rank);
+    for (auto& rank : ranks) rank.join();
     if (failed) throw std::runtime_error("stage pipes run failed: " + error);
     return finished;
 }
@@ -155,9 +170,11 @@ int main() try {
         const auto map = StageMap::single(StageCut(24U), 48U);
         Channel staged;
         staged.ab.record();
+        staged.ba.record();
         (void)run(map, 3U, 7U, &staged);
         Channel plain;
         plain.ab.record();
+        plain.ba.record();
         const auto rank_body = [&](unsigned rank) {
             strix::pair::Pipe pipe(rank, 3U, plain.end(rank).send, plain.end(rank).receive, [&] { plain.abort(); }, options());
             for (std::uint64_t c = 0; c < 3U; ++c) {
@@ -175,6 +192,7 @@ int main() try {
         std::thread r0(rank_body, 0U), r1(rank_body, 1U);
         r0.join(); r1.join();
         require(staged.ab.log() == plain.ab.log(), "v=1 forward bytes identical to a plain pipe (wire v3)");
+        require(staged.ba.log() == plain.ba.log(), "v=1 ACK bytes identical to a plain pipe (wire v3)");
     }
     {  // At least 1,000 random schedules, including partial groups after a full group.
         const std::array<const char*, 4> maps{"0,24,48", "0,12,24,36,48", "0,8,16,24,32,40,48", "0,5,10,15,20,25,30,35,40,45,48"};
@@ -194,6 +212,22 @@ int main() try {
     {  // A full piece followed by a partial piece, with payload and CRC checks through both ranks.
         const auto done = run(StageMap::parse("0,12,24,36,48", 48U), 1U, 0U, nullptr, strix::pair::seam_piece_bytes);
         require(done == std::vector<std::uint64_t>{0U}, "multi-piece frame consumed");
+    }
+    {
+        const auto line = StageMap::parse("0,8,16,24", 24U, 3U);
+        const auto ring = StageMap::parse("0,4,8,12,16,20,24", 24U, 3U);
+        require(line.virtual_stages() == 1U && line.wire_version() == 4U, "three-stage line uses direction headers");
+        require(ring.owns(0U, 12U) && ring.owns(1U, 16U) && ring.owns(2U, 23U), "stages wrap from rank 2 to rank 0");
+        require(ring.fnv() != StageMap::parse(ring.text(), 24U).fnv(), "same cuts with a different world have different wire identities");
+        require(strix::pair::default_stage_map(24U, 5U, 2U, 4U, 3U).cuts == ring.cuts, "balanced three-rank ring");
+        for (const auto& map : {line, ring})
+            for (unsigned seed = 0; seed < 12U; ++seed)
+                require(run(map, 7U, seed) == std::vector<std::uint64_t>{0, 1, 2, 3, 4, 5, 6}, "three ranks preserve every seam and chunk");
+        strix::pair::PipelineCost cost;
+        cost.fixed_ms = 6.0;
+        cost.hop_latency_ms = 1.0;
+        require(strix::pair::interleaved_wall_ms(4U, 1U, 1U, cost, 4U, 3U) == 14.0, "three-stage line wall");
+        require(std::isfinite(strix::pair::interleaved_wall_ms(7U, 1U, 2U, cost, 4U, 3U)), "three-rank ring wall");
     }
     for (const std::size_t word : {42U, 43U, 44U}) {  // Reject malformed v4 headers before engine validation.
         const auto map = StageMap::parse("0,12,24,36,48", 48U);

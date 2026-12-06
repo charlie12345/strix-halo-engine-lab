@@ -139,59 +139,59 @@ struct LayoutDecl {
     const char* reason = "";               // file:line of the split dependency (printed)
 };
 
-// Interleaved virtual stages: C chunks x 2v stages; stage s runs on rank s % 2 and its output (boundary s)
-// crosses to the other rank, forward (rank 0 -> 1, even boundaries, v per chunk) or reverse (odd, v - 1).
-// Unbound host planning API: no engine stage-pipe execution or layout adapter is bound here yet.
-// Proposed execution order per rank: chunks in groups of at most
-// `group`; within a group depth-first (round k: every chunk of the group through stage 2k + rank). A fully
-// depth-first order over C chunks would buffer a whole round of reverse frames; with the two-slot pipe the
-// producer stalls for good once a group exceeds 2 x 2 + 1 = 5 chunks, so groups are capped at 4.
+// Interleaved virtual stages: C chunks x world*v stages. Stage s runs on rank s % world and sends its
+// output (boundary s) to the next rank. Within each group, a stage processes every chunk before the
+// rank's next stage. Groups of four fit the two-slot pipes, including the wrap to rank 0.
 inline constexpr std::uint32_t stage_group_chunks = 4U;
 // Bound host simulation storage and work to one million stage/chunk events (tens of MiB).
 inline constexpr std::uint64_t max_stage_events = 1U << 20U;
-[[nodiscard]] inline bool valid_stage_shape(std::uint64_t chunks, std::uint32_t v, std::uint32_t group) {
-    return chunks != 0U && v != 0U && v <= max_stage_events / 2U && group != 0U &&
-        chunks <= max_stage_events / (2U * v);
+[[nodiscard]] inline bool valid_stage_shape(std::uint64_t chunks, std::uint32_t v, std::uint32_t group,
+    unsigned world = 2U) {
+    return world >= 2U && chunks != 0U && v != 0U && v <= max_stage_events / world && group != 0U &&
+        chunks <= max_stage_events / (world * v);
+}
+// Every rank sends v frames per chunk except the last rank, whose last stage has no outgoing seam.
+[[nodiscard]] inline unsigned stage_link_rounds(unsigned producer, std::uint32_t v, unsigned world) {
+    return v - (producer == world - 1U ? 1U : 0U);
 }
 // Position of (chunk, boundary) in its direction's frame order (the pipe sequence).
 [[nodiscard]] inline std::uint64_t stage_sequence(std::uint64_t chunk, std::uint32_t boundary, std::uint64_t chunks,
-    std::uint32_t v, std::uint32_t group = stage_group_chunks) {
-    if (!valid_stage_shape(chunks, v, group) || chunk >= chunks || boundary >= 2U * v - 1U)
+    std::uint32_t v, std::uint32_t group = stage_group_chunks, unsigned world = 2U) {
+    if (!valid_stage_shape(chunks, v, group, world) || chunk >= chunks || boundary >= world * v - 1U)
         throw std::invalid_argument("pair stage sequence: invalid or oversized shape/index");
-    const std::uint64_t rounds = boundary % 2U == 0U ? v : v - 1U;
+    const std::uint64_t rounds = stage_link_rounds(boundary % world, v, world);
     const std::uint64_t base = chunk - chunk % group;
     const std::uint64_t size = std::min<std::uint64_t>(group, chunks - base);
-    return base * rounds + (boundary / 2U) * size + (chunk - base);
+    return base * rounds + (boundary / world) * size + (chunk - base);
 }
-// Deterministic event simulation of that order: stage time P(n / C) / 2v (balanced chunks and stages); hop =
+// Deterministic event simulation of that order: stage time P(n / C) / (world*v) (balanced chunks and stages); hop =
 // hop_latency_ms + hop_ms_per_row x rows on one FIFO link per direction, or with `one_link` on one link that carries
-// both directions (a frame takes the link's earliest free gap at or after its ready time: a route whose two directions
-// share one copy path stalls once the two ranks' frames together outlast a stage); the producer of frame q waits until
+// every direction (a frame takes the link's earliest free gap at or after its ready time); the producer of frame q waits until
 // frame q - 2 of its direction is consumed (two slots); plus seam_ms and the hand-off terms. Returns +inf for
 // an invalid/oversized shape or an order that cannot complete. Empty rows cost zero.
-// At v = 1 with no hop cost this equals the averaged-tail analytical pipeline_wall_ms estimate; at v = 1 only the
-// forward direction carries frames, so `one_link` changes nothing there.
+// At world = 2 and v = 1 with no hop cost this equals the averaged-tail analytical pipeline_wall_ms estimate.
 [[nodiscard]] inline double interleaved_wall_ms(std::uint64_t rows, std::uint32_t chunk, std::uint32_t v,
-    const PipelineCost& cost, std::uint32_t group = stage_group_chunks) {
-    if (chunk == 0U || v == 0U || group == 0U) return std::numeric_limits<double>::infinity();
+    const PipelineCost& cost, std::uint32_t group = stage_group_chunks, unsigned world = 2U) {
+    if (world < 2U || chunk == 0U || v == 0U || group == 0U) return std::numeric_limits<double>::infinity();
     if (rows == 0U) return 0.0;
     const std::uint64_t chunks = rows / chunk + (rows % chunk != 0U);
-    if (!valid_stage_shape(chunks, v, group)) return std::numeric_limits<double>::infinity();
+    if (!valid_stage_shape(chunks, v, group, world)) return std::numeric_limits<double>::infinity();
     const auto n = static_cast<double>(rows);
     const double u = n / static_cast<double>(chunks);
-    const std::uint32_t stages = 2U * v;
+    const std::uint32_t stages = world * v;
     const double t = (cost.fixed_ms + cost.ms_per_row * u) / static_cast<double>(stages);
     const double hop = cost.hop_latency_ms + cost.hop_ms_per_row * u;
     constexpr double unset = -1.0;
     std::vector<double> arrival(chunks * stages, unset);       // input of (stage s + 1, chunk) on the other rank
-    std::vector<double> consumed[2] = {std::vector<double>(chunks * v, unset), std::vector<double>(chunks * v, unset)};
-    std::vector<std::pair<std::uint32_t, std::uint64_t>> order[2];  // (stage, chunk) per rank
+    std::vector<double> consumed(chunks * stages, unset);  // slots for each directed link, indexed by producer
+    std::vector<std::vector<std::pair<std::uint32_t, std::uint64_t>>> order(world);
     for (std::uint64_t base = 0; base < chunks; base += group)
         for (std::uint32_t s = 0; s < stages; ++s)
-            for (std::uint64_t c = base; c < std::min<std::uint64_t>(chunks, base + group); ++c) order[s % 2U].emplace_back(s, c);
-    std::size_t next[2] = {0, 0};
-    double rank_free[2] = {0.0, 0.0}, link_free[2] = {0.0, 0.0}, last = 0.0;
-    double computed[2] = {unset, unset};  // an op that began and waits for its output slot
+            for (std::uint64_t c = base; c < std::min<std::uint64_t>(chunks, base + group); ++c) order[s % world].emplace_back(s, c);
+    std::vector<std::size_t> next(world);
+    std::vector<double> rank_free(world), link_free(world), computed(world, unset);
+    double last = 0.0;
+    const auto slot = [=](unsigned producer, std::uint64_t sequence) { return producer * (chunks * v) + sequence; };
     // one_link: booked [start, end) frames, sorted and disjoint (the ranks are simulated in turn, not in time order).
     std::vector<std::pair<double, double>> link_busy;
     const auto book = [&](double ready) {
@@ -205,7 +205,7 @@ inline constexpr std::uint64_t max_stage_events = 1U << 20U;
     bool moved = true;
     while (moved) {
         moved = false;
-        for (unsigned r = 0; r < 2U; ++r) {
+        for (unsigned r = 0; r < world; ++r) {
             bool blocked = false;
             while (!blocked && next[r] < order[r].size()) {
                 const std::uint32_t s = order[r][next[r]].first;
@@ -216,16 +216,17 @@ inline constexpr std::uint64_t max_stage_events = 1U << 20U;
                         const double in = arrival[(s - 1U) * chunks + c];
                         if (in == unset) { blocked = true; continue; }
                         begin = std::max(begin, in);
-                        consumed[(s - 1U) % 2U][stage_sequence(c, s - 1U, chunks, v, group)] = begin;
+                        const auto q = stage_sequence(c, s - 1U, chunks, v, group, world);
+                        consumed[slot((s - 1U) % world, q)] = begin;
                     }
                     computed[r] = begin + t;
                     moved = true;
                 }
                 double done = computed[r];
                 if (s + 1U < stages) {  // the output needs its slot: frame q - 2 of this direction consumed
-                    const std::uint64_t q = stage_sequence(c, s, chunks, v, group);
+                    const std::uint64_t q = stage_sequence(c, s, chunks, v, group, world);
                     if (q >= 2U) {
-                        const double free_at = consumed[s % 2U][q - 2U];
+                        const double free_at = consumed[slot(r, q - 2U)];
                         if (free_at == unset) { blocked = true; continue; }
                         done = std::max(done, free_at);
                     }
@@ -241,7 +242,8 @@ inline constexpr std::uint64_t max_stage_events = 1U << 20U;
             }
         }
     }
-    if (next[0] < order[0].size() || next[1] < order[1].size()) return std::numeric_limits<double>::infinity();
+    for (unsigned r = 0; r < world; ++r)
+        if (next[r] < order[r].size()) return std::numeric_limits<double>::infinity();
     return last + cost.seam_ms + cost.handoff_fixed_ms + cost.handoff_ms_per_row * n;
 }
 
@@ -252,7 +254,7 @@ inline constexpr std::uint64_t max_stage_events = 1U << 20U;
 template <class Legal, class LegalV>
 [[nodiscard]] PipelineChoice choose_pipeline(std::uint64_t rows, const PipelineCost& cost,
     std::span<const std::uint32_t> chunks, Legal&& legal, std::span<const std::uint32_t> virtual_stages,
-    LegalV&& legal_v, const LayoutDecl& layout) {
+    LegalV&& legal_v, const LayoutDecl& layout, unsigned world = 2U) {
     PipelineChoice best;
     const auto n = static_cast<double>(rows);
     best.single_ms = cost.single_ms_per_row * n;
@@ -264,7 +266,7 @@ template <class Legal, class LegalV>
         if (chunk == 0U || chunk >= rows || !legal(chunk)) continue;
         for (const auto v : virtual_stages) {
             if (v == 0U || !legal_v(v)) continue;
-            const auto wall = interleaved_wall_ms(rows, chunk, v, cost);
+            const auto wall = interleaved_wall_ms(rows, chunk, v, cost, stage_group_chunks, world);
             if (wall == std::numeric_limits<double>::infinity()) continue;
             if (best.chunk == 0U || wall < best.pipeline_ms) {
                 best.chunk = chunk;

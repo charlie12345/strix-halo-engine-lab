@@ -358,6 +358,57 @@ dv::Set three_units(bool mesh) {
     }
     return s;
 }
+
+void test_split_phase_three_units() {
+    auto devices = three_units(true);
+    for (const auto& link : devices.links) {
+        const bool slow = link.a == 1U;
+        dv::set_measured(devices, link.a, link.b, dv::GapClass::idle, cost(slow ? 20.0 : 10.0, slow ? 1.0 : 2.0));
+        dv::set_measured(devices, link.a, link.b, dv::GapClass::back_to_back, cost(10.0, 10.0));
+        dv::set_measured(devices, link.a, link.b, dv::GapClass::in_token, cost(10.0, 10.0));
+    }
+    pl::Costs c;
+    c.set = &devices;
+    c.route = GatherRoute::channel;
+    pl::Request pf;
+    pf.regime = pl::Regime::prefill;
+    pf.rows = 512U;
+    pf.windows = 16U;
+    pf.hop_bytes_per_row = 20480.0;
+    pf.units = {0U, 1U, 2U};
+    pl::Request dec;
+    dec.units = pf.units;
+    dec.links_concurrent = true;
+    const auto model = qwen_dense();
+    auto prefill = pl::plan(model, c, pf);
+    auto decode = pl::plan(model, c, dec);
+    pl::SplitPhaseOption option;
+    option.name = "layers-to-tensor";
+    option.extra_resident_bytes = {10U, 20U, 30U};
+    option.handoff_exact = true;
+    option.handoff_trips = 2U;
+    option.handoff_fixed_bytes = 1000000U;
+    pl::SplitPhaseRequest q{option.name, 8192U, 8192U, 1U, {10U, 20U, 30U}};
+    auto result = pl::split_phase(c, q, option, prefill, decode);
+    check(result.admissible && result.exact && result.prefill.units == pf.units && result.decode.units == pf.units &&
+          std::abs(result.handoff_ms - 1.04) < 1e-9, "three-rank phases use the same units and price the slower seam");
+    q.free_bytes[2] = 29U;
+    result = pl::split_phase(c, q, option, prefill, decode);
+    check(!result.admissible && has(result.reason, "headroom of c"), "third rank's memory is checked");
+    q.free_bytes.pop_back();
+    result = pl::split_phase(c, q, option, prefill, decode);
+    check(!result.admissible && has(result.reason, "headroom for every rank"), "missing rank headroom is refused");
+    q.free_bytes.push_back(30U);
+    auto& units = decode.all[static_cast<std::size_t>(pl::Form::tensor)].units;
+    units = {0U, 2U, 1U};
+    result = pl::split_phase(c, q, option, prefill, decode);
+    check(!result.admissible && has(result.reason, "same units and rank order"), "a permutation cannot compose phases");
+    units = pf.units;
+    prefill.all[static_cast<std::size_t>(pl::Form::layers)].units[2] = 1U;
+    units[2] = 1U;
+    result = pl::split_phase(c, q, option, prefill, decode);
+    check(!result.admissible && has(result.reason, "same units"), "duplicate ranks cannot compose phases");
+}
 void test_many_units() {
     const auto m = qwen_dense();
     pl::Request q;
@@ -435,6 +486,7 @@ int main() {
         test_does_not_fit();
         test_calibrated_qwen_dense();
         test_split_phase();
+        test_split_phase_three_units();
         test_many_units();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: exception %s\n", e.what());

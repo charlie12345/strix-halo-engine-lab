@@ -749,16 +749,14 @@ inline std::uint64_t return_rows(const Placement& p, std::size_t prompt_tokens, 
     return moved;
 }
 
-// Interleaved virtual stages on two ranks (strix/pair/stage_map.hpp): the 2v stages of a StageMap alternate between the
-// ranks (stage s on rank s % 2) and every layer's sequence state stays with the rank that owns its stage, in prefill AND
-// decode. Each rank runs its (stage, chunk) steps in the shared StagePipes order (groups of chunks, depth-first); every
+// Interleaved virtual stages (strix/pair/stage_map.hpp): stage s runs on rank s % world and keeps its layer state.
+// Each rank runs its (stage, chunk) steps in the shared StagePipes order (groups of chunks, depth-first); every
 // stage still takes the windows in prompt order, so each layer sees the same windows in the same order as the
-// single-rank path: the bits equal the one-node prefill at the same width. Fill + drain cost one stage (P / 2v) instead
-// of one half-pass (P / 2): wall ~ chunks x P / 2 + P / 2v + hops (regime.hpp interleaved_wall_ms).
+// single-rank path at the same width (regime.hpp interleaved_wall_ms prices the schedule).
 // Whole-layer cuts only: a half cut splits a layer inside the engine and is not a layer range.
 inline void check_stage_map(const StageMap& map, unsigned rank, bool range_bound) {
     map.validate(map.layers());
-    if (rank > 1U) throw std::invalid_argument("layer pipeline: a stage map runs on ranks 0 and 1");
+    if (rank >= map.world) throw std::invalid_argument("layer pipeline: rank is outside the stage map");
     if (!range_bound) throw std::invalid_argument("layer pipeline: a stage map needs the engine's range hook");
     for (const auto& cut : map.cuts)
         if (cut.half) throw std::invalid_argument("layer pipeline: stage maps run whole-layer cuts (a half cut is not a layer range)");
@@ -768,8 +766,8 @@ inline void check_stage_map(const StageMap& map, unsigned rank, bool range_bound
 inline std::function<std::size_t(const PipeHeader&, std::uint64_t)> stage_validator(
     std::uint64_t identity, const StageMap& map, std::uint32_t max_rows, std::size_t row_bytes) {
     return [=](const PipeHeader& h, std::uint64_t sequence) {
-        const std::uint64_t boundary = map.stages() > 2U ? h[43] : 0U;   // wire v3 (v = 1) has the one boundary
-        if (h[w_magic] != seam_magic || h[1] != sequence || boundary + 1U >= map.stages() ||
+        const std::uint64_t boundary = map.wire_version() == 4U ? h[43] : 0U;
+        if (h[w_magic] != seam_magic || h[1] != sequence || boundary >= map.stages() - 1U ||
             h[w_cut] != map.cuts[static_cast<std::size_t>(boundary) + 1U].wire() || h[w_identity] != identity ||
             h[w_rows] == 0U || h[w_rows] > max_rows || h[w_bytes] != h[w_rows] * row_bytes)
             throw std::runtime_error("layer pipeline stage seam header mismatch (model, plan, prompt, cut or window)");
@@ -785,8 +783,8 @@ inline PrefillStats prefill(const StageMap& map, unsigned rank, std::span<const 
     const auto ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
     check_stage_map(map, rank, static_cast<bool>(ops.range));
     const auto ws = windows(prompt.size(), width);
-    if (pipes.chunks() != ws.size() || pipes.map().fnv() != map.fnv())
-        throw std::invalid_argument("layer pipeline: stage pipes were built for another map or window count");
+    if (pipes.rank() != rank || pipes.chunks() != ws.size() || pipes.map().world != map.world || pipes.map().cuts != map.cuts)
+        throw std::invalid_argument("layer pipeline: stage pipes were built for another rank, map or window count");
     const std::uint32_t last_stage = map.stages() - 1U;
     PrefillStats stats;
     stats.window_ms.assign(ws.size(), 0.0);
@@ -828,23 +826,26 @@ inline PrefillStats prefill(const StageMap& map, unsigned rank, std::span<const 
     return stats;
 }
 
-// Greedy decode over the same map: per token the row visits the 2v stages in order (one hop per boundary: 4 header words
-// + one row, CRC), then the head rank (the last stage is odd: rank 1) relays the token to rank 0. `peer`: ordered duplex
-// link to the other rank (after StagePipes::finish()). 2v hops per token instead of 2: the planner charges decode tokens.
-inline DecodeStats decode(const StageMap& map, unsigned rank, std::uint32_t first_token, std::uint32_t count, const Link& peer,
-                          const DecodeOps& ops) {
+// Greedy decode over the same map. Seams move to the next rank, wrapping from the last rank to rank 0
+// between virtual rounds. The final head sends each ID back up the rank line. The duplex links can be
+// reused after StagePipes::finish(); a map with one stage per rank needs no wrap link.
+inline DecodeStats decode(const StageMap& map, unsigned rank, std::uint32_t first_token, std::uint32_t count,
+                          const Link* up, const Link* down, const DecodeOps& ops) {
     check_stage_map(map, rank, static_cast<bool>(ops.range));
     const std::uint32_t stages = map.stages();
     const bool head_rank = map.owner(stages - 1U) == rank;
+    const bool wraps = map.virtual_stages() > 1U;
+    if ((!up && (rank != 0U || wraps)) || (!down && (!head_rank || wraps)))
+        throw std::invalid_argument("layer pipeline: missing interleaved decode link");
     std::vector<std::byte> message(decode_header_bytes + ops.row_bytes);
     const auto relay = [&](std::uint32_t token, std::uint64_t step) {
         std::uint64_t words[4] = {token_magic, step, token, 0};
-        if (head_rank) {
-            peer.send(std::as_bytes(std::span(words)));
-            return token;
+        if (!head_rank) {
+            down->receive(std::as_writable_bytes(std::span(words)));
+            if (words[0] != token_magic || words[1] != step || words[3] != 0U)
+                throw std::runtime_error("layer pipeline token relay out of order");
         }
-        peer.receive(std::as_writable_bytes(std::span(words)));
-        if (words[0] != token_magic || words[1] != step || words[3] != 0U) throw std::runtime_error("layer pipeline token relay out of order");
+        if (rank != 0U) up->send(std::as_bytes(std::span(words)));
         return static_cast<std::uint32_t>(words[2]);
     };
     using Clock = std::chrono::steady_clock;
@@ -860,7 +861,7 @@ inline DecodeStats decode(const StageMap& map, unsigned rank, std::uint32_t firs
         for (std::uint32_t s = 0; s < stages; ++s) {
             if (map.owner(s) != rank) continue;
             if (s > 0U) {
-                peer.receive(message);
+                up->receive(message);
                 std::uint64_t h[4];
                 std::memcpy(h, message.data(), sizeof h);
                 SeamCrc crc; crc.update(std::span(message).subspan(decode_header_bytes));
@@ -877,7 +878,7 @@ inline DecodeStats decode(const StageMap& map, unsigned rank, std::uint32_t firs
                 SeamCrc crc; crc.update(std::span<const std::byte>(message).subspan(decode_header_bytes));
                 const std::uint64_t h[4] = {hidden_magic, step * stages + s, ops.row_bytes, crc.value()};
                 std::memcpy(message.data(), h, sizeof h);
-                peer.send(message);
+                down->send(message);
             }
         }
         std::uint32_t guess = 0U;
@@ -895,5 +896,10 @@ inline DecodeStats decode(const StageMap& map, unsigned rank, std::uint32_t firs
     }
     out.total_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
     return out;
+}
+inline DecodeStats decode(const StageMap& map, unsigned rank, std::uint32_t first_token, std::uint32_t count,
+                          const Link& peer, const DecodeOps& ops) {
+    if (map.world != 2U) throw std::invalid_argument("layer pipeline: interleaved decode with one peer requires world 2");
+    return decode(map, rank, first_token, count, &peer, &peer, ops);
 }
 } // namespace strix::pair::layers

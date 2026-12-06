@@ -12,10 +12,11 @@ bool qpf2k_hc_out16() {
     return strix::prefill_option_enabled(strix::PrefillOption::hc_output_wmma) && qpf2k_hc_mask() != 0U;
 }
 
-template <typename Storage, bool Recompute = false>
+template <typename Storage, bool Recompute = false, class G = HcwGeometry>
 __global__ __launch_bounds__(128) void qpf2k_hc_out16_kernel(HyperWideRows rows, const unsigned char* __restrict__ up,
     const _Float16* __restrict__ low16, unsigned hidden) {
-    constexpr unsigned Pitch = HcwGeometry::stage_pitch, Band = 16U;
+    using H = HcwShape<G>;
+    constexpr unsigned Pitch = G::stage_pitch, Band = 16U;
     __shared__ __align__(16) _Float16 bs[2][128U * Pitch];
     __shared__ __align__(16) _Float16 as[32U * Pitch];
     const unsigned tid = threadIdx.x, lane = tid % 32U, wave = tid / 32U;
@@ -37,14 +38,14 @@ __global__ __launch_bounds__(128) void qpf2k_hc_out16_kernel(HyperWideRows rows,
         _Float16 weights[32];
         uint4 lows;
         const auto load = [&](unsigned j) {
-            const auto* b = up + (static_cast<std::uint64_t>(s * hidden + fb * 128U + tid) * 10U + j) * 34U;
+            const auto* b = up + (static_cast<std::uint64_t>(s * hidden + fb * 128U + tid) * H::rank_blocks + j) * 34U;
 #pragma unroll
             for (unsigned k = 0; k < 32U; ++k) weights[k] = static_cast<_Float16>(hcw_q8_value(b, k));
             const unsigned r = row0 + tid / 4U < rows.count ? row0 + tid / 4U : rows.count - 1U;
-            lows = *reinterpret_cast<const uint4*>(low16 + static_cast<std::uint64_t>(r) * kHcwRank + j * 32U + (tid % 4U) * 8U);
+            lows = *reinterpret_cast<const uint4*>(low16 + static_cast<std::uint64_t>(r) * H::rank + j * 32U + (tid % 4U) * 8U);
         };
         load(0U);
-        for (unsigned j = 0; j < 10U; ++j) {
+        for (unsigned j = 0; j < H::rank_blocks; ++j) {
             const unsigned buffer = j & 1U;
             // Previous stage's readers must finish before overwriting the lows.
             __syncthreads();
@@ -56,7 +57,7 @@ __global__ __launch_bounds__(128) void qpf2k_hc_out16_kernel(HyperWideRows rows,
             }
             *reinterpret_cast<uint4*>(as + (tid / 4U) * Pitch + (tid % 4U) * 8U) = lows;
             __syncthreads();
-            if (j + 1U < 10U) load(j + 1U);
+            if (j + 1U < H::rank_blocks) load(j + 1U);
 #pragma unroll
             for (unsigned h = 0; h < 2U; ++h) {
                 const hcw_v16h a0 = hcw_lds_fragment(as + (lane % 16U) * Pitch + h * 16U);

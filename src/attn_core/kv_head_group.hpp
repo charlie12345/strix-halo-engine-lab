@@ -11,12 +11,12 @@ constexpr bool kv_head_group_admitted(int g) {
     return g == 2 || g == 3 || g == 4 || g == 6 || g == 8 || g == 12;
 }
 
-// requested: the switch value (STRIX_QSA_PREFILL_GROUP / STRIX_QSA_PREFILL_OUT_GROUP), -1 when unset.
-// 0 = the per-head kernels; an admitted G is used as given (the caller still requires per_kv % G == 0).
-// Unset or not admitted: the largest admitted divisor of the query heads per KV head (12 at 24 / 2, 8 at 16 / 2),
-// so every query head of a KV head shares each K / V row load; 0 when none divides.
+inline constexpr int kDefaultKvHeadGroup = 12;
+// Unset and unsupported switch values preserve the 12-head choice. The launcher's divisibility check can decline it.
+// Explicit 0 selects per-head kernels; explicit -1 selects the largest admitted divisor of the query heads per KV head.
 constexpr unsigned kv_head_group(int requested, unsigned per_kv) {
     if (requested == 0 || kv_head_group_admitted(requested)) return static_cast<unsigned>(requested);
+    if (requested != -1) return kDefaultKvHeadGroup;
     for (const unsigned g : {12U, 8U, 6U, 4U, 3U, 2U})
         if (per_kv != 0U && per_kv % g == 0U) return g;
     return 0U;

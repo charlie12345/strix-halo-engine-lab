@@ -39,11 +39,12 @@ inline void contracts() {
     require(rows(q8, q8, 2048U, true, true) == Rows::q8_0 &&
         rows(q8, q8, 2048U, false, true) == Rows::q8_0 &&
         rows(q8, q8, 2040U, true, true) == Rows::scalar, "prefill Q8 rows format and block width");
-    require(rows(bf16, bf16, 2048U, true, true) == Rows::bf16 &&
-        rows(bf16, bf16, 2048U, false, true) == Rows::scalar &&
-        rows(bf16, bf16, 2048U, true, false) == Rows::scalar &&
-        rows(q8, bf16, 2048U, true, true) == Rows::scalar &&
-        rows(bf16, q8, 2048U, true, true) == Rows::scalar, "BF16 rows and mixed-format fallback");
+    require(rows(bf16, bf16, 2048U, true, true) == Rows::scalar &&
+        rows(bf16, bf16, 2048U, true, true, true) == Rows::bf16 &&
+        rows(bf16, bf16, 2048U, false, true, true) == Rows::scalar &&
+        rows(bf16, bf16, 2048U, true, false, true) == Rows::scalar &&
+        rows(q8, bf16, 2048U, true, true, true) == Rows::scalar &&
+        rows(bf16, q8, 2048U, true, true, true) == Rows::scalar, "explicit BF16 rows and mixed-format fallback");
     using namespace strix::ple_tile;
     require(requested("1") && !requested(nullptr) && !requested("") && !requested("0") &&
         !requested("01") && !requested("10") && !requested("true"), "strict opt-in/default off");

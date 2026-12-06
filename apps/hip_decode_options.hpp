@@ -4486,9 +4486,8 @@ inline OptimizationProfileResolution resolve_capability_profile(
         if (qwen_lever::prompt_f16(options.capability_prompt_f16_request, tier) && options.prompt_rows_admitted) {
             const auto f16 = qwen_lever::prompt_f16_families(model, prompt, cap);
             options.capability_prompt_f16 = f16.families;
-            options.capability_prompt_f16_receipt = std::string("prompt_f16=") +
-                (options.capability_prompt_f16_request ? "explicit" : "turbo") + f16.receipt;
-        } else if (options.capability_prompt_f16_request == false && tier == qwen_lever::Tier::turbo)
+            options.capability_prompt_f16_receipt = "prompt_f16=explicit" + f16.receipt;
+        } else if (options.capability_prompt_f16_request == false)
             options.capability_prompt_f16_receipt = "prompt_f16=off-explicit";
         else if (options.capability_prompt_f16_request == true)
             options.capability_prompt_f16_receipt = options.prompt_rows_admitted ? "prompt_f16=declined-tier" :

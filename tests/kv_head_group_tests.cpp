@@ -1,7 +1,4 @@
-// Host regression for the KV-head group default of the grouped selected-attention kernels (attn_core/kv_head_group.hpp).
-// The grouped kernels are bitwise the per-head kernels, so these checks pin the launch choice only: 24 / 2 keeps G 12,
-// 16 / 2 (8 query heads per KV head) groups all 8 instead of falling back to the per-head kernels, an explicit
-// admitted value or 0 wins, and a value the kernels are not instantiated for falls back to the default.
+// Host regression for the default and explicit choices of grouped selected-attention kernels.
 #include "attn_core/kv_head_group.hpp"
 
 #include <iostream>
@@ -10,7 +7,7 @@
 
 namespace {
 using strix::attn_core::kv_head_group;
-constexpr int kUnset = -1;
+constexpr int kAuto = -1;
 
 void require(bool ok, const std::string& message) {
     if (!ok) throw std::runtime_error(message);
@@ -21,27 +18,28 @@ void expect(int requested, unsigned per_kv, unsigned want) {
         std::to_string(got) + ", want " + std::to_string(want));
 }
 
-static_assert(kv_head_group(kUnset, 12U) == 12U);
-static_assert(kv_head_group(kUnset, 8U) == 8U);
+static_assert(kv_head_group(kAuto, 12U) == 12U);
+static_assert(kv_head_group(kAuto, 8U) == 8U);
 } // namespace
 
 int main() {
     try {
-        expect(kUnset, 12U, 12U); // 24 query heads / 2 KV heads: unchanged default
-        expect(kUnset, 8U, 8U);   // 16 / 2: was the per-head fallback (8 % 12 != 0)
-        expect(kUnset, 16U, 8U);
-        expect(kUnset, 6U, 6U);
-        expect(kUnset, 4U, 4U);
-        expect(kUnset, 9U, 3U);
-        expect(kUnset, 2U, 2U);
-        expect(kUnset, 1U, 0U);   // MHA: nothing to share
-        expect(kUnset, 7U, 0U);
-        expect(kUnset, 0U, 0U);   // shape not divisible: per_kv reported as 0 by the caller
+        expect(kAuto, 12U, 12U); // 24 query heads / 2 KV heads: unchanged default
+        expect(kAuto, 8U, 8U);   // 16 / 2: was the per-head fallback (8 % 12 != 0)
+        expect(kAuto, 16U, 8U);
+        expect(kAuto, 6U, 6U);
+        expect(kAuto, 4U, 4U);
+        expect(kAuto, 9U, 3U);
+        expect(kAuto, 2U, 2U);
+        expect(kAuto, 1U, 0U);   // MHA: nothing to share
+        expect(kAuto, 7U, 0U);
+        expect(kAuto, 0U, 0U);   // shape not divisible: per_kv reported as 0 by the caller
         expect(0, 8U, 0U);        // explicit per-head kernels
         expect(12, 8U, 12U);      // explicit admitted G is used as given (caller's divisibility check rejects it)
         expect(4, 8U, 4U);
         expect(8, 24U, 8U);
-        expect(5, 8U, 8U);        // not instantiated: default
+        expect(5, 8U, 12U);       // not instantiated: preserve the incumbent choice
+        expect(strix::attn_core::kDefaultKvHeadGroup, 8U, 12U);
         expect(16, 12U, 12U);
         std::cout << "kv_head_group tests passed\n";
         return 0;

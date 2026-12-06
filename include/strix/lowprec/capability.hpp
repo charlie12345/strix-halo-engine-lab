@@ -1,7 +1,18 @@
 #pragma once
 
+#include "strix/profile/all_on_tier.hpp"
+#include "strix/weight/decoder_format.hpp"
+
 #include <cstdint>
 #include <string_view>
+#include <vector>
+
+namespace strix::graph { enum class Op : std::uint8_t; }
+namespace strix::exec {
+enum class Backend : std::uint8_t;
+enum class OperandClass : std::uint8_t;
+enum class RowsClass : std::uint8_t;
+}
 
 namespace strix::lowprec {
 
@@ -114,5 +125,30 @@ struct DeviceCaps {
     }
     return Device::unknown;
 }
+
+using Tier = profile::all_on::Tier;
+
+struct OperationKey {
+    graph::Op operation;
+    weight::DecoderFormat format;
+    exec::OperandClass activation;
+    Tier tier;
+    Device device;
+};
+
+struct OperationCapability {
+    exec::Backend backend;
+    std::string_view form;
+    exec::RowsClass rows;
+    std::string_view identity;
+    // The device catalogue describes compiled forms. Bit-changing forms still
+    // require the caller's quality, timing and regime admission.
+    bool requires_qualification;
+};
+
+// Project the executable catalogue using canonical decoder formats. Multiple
+// forms or row regimes can match a key. The caller still binds the selected
+// form for its build and checks shape, workspace and runtime constraints.
+[[nodiscard]] std::vector<OperationCapability> operation_capabilities(OperationKey);
 
 } // namespace strix::lowprec

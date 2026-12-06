@@ -51,6 +51,17 @@ Layout policy stays with the engine: where the tile row of an input tile starts 
 - The Gemma host reference (`src/gemma4/exl3/format.hpp`) and the shared HIP device readers and codebooks forward to
   the codec. The 64x64 matrix kernel reads its B fragments with `Fragment` when no resident panels exist.
 
+## Operation capabilities
+
+`strix::lowprec::operation_capabilities` takes the graph operation, canonical
+`weight::DecoderFormat`, activation arithmetic, tier and device. It reports
+matching forms, row regimes and numerical identities from the executable
+catalogue and the existing trellis launchers. The transport format and the
+sidecar ring have separate keys. A form that requires qualification still
+needs its profile's quality and timing admission. Build options and the
+launcher's shape and workspace checks determine whether a listed form can
+bind in a particular process.
+
 ## Tests
 
 - `strix-trellis-codec-tests` (CPU): random tensors for Bits 1..8, single tiles and odd tile counts, decoded

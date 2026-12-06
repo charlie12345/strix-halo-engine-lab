@@ -1,3 +1,4 @@
+#include "strix/lowprec/capability.hpp"
 #include "strix/exec/catalog.hpp"
 // X1 and D4 headers coexist in one translation unit (no shared type names).
 #include "strix/exec/compiler.hpp"
@@ -16,6 +17,7 @@ namespace {
 using namespace strix::exec;
 namespace device = strix::device;
 namespace graph = strix::graph;
+namespace lowprec = strix::lowprec;
 namespace weight = strix::weight;
 
 void require(bool condition, const char* message) {
@@ -156,6 +158,43 @@ void check_launchsite_cost_scratch() {
             site.bytes_written == 16U, "CUDA cost-only LaunchSite default/scratch changed");
 }
 
+void check_operation_capabilities() {
+    using lowprec::Device;
+    using lowprec::Tier;
+    using weight::DecoderFormat;
+    using enum OperandClass;
+
+    const auto hip = lowprec::operation_capabilities(
+        {graph::Op::linear, DecoderFormat::q8_0, f32_fma, Tier::exact, Device::gfx1151});
+    require(hip.size() == 1 && hip.front().backend == Backend::hip &&
+            hip.front().identity == "hip-gfx1151-dense-rows-q8-fp32-v1" &&
+            !hip.front().requires_qualification, "EXACT HIP rows identity");
+    require(lowprec::operation_capabilities(
+        {graph::Op::linear, DecoderFormat::q8_0, fp4_mma, Tier::exact, Device::gfx1151}).empty(),
+        "activation class participates in the capability key");
+    require(lowprec::operation_capabilities(
+        {graph::Op::linear, DecoderFormat::q8_0, f32_fma, Tier::exact, Device::unknown}).empty(),
+        "unknown device must decline");
+
+    const auto trellis = lowprec::operation_capabilities(
+        {graph::Op::linear, DecoderFormat::exl3_transport, f32_fma, Tier::exact, Device::gfx1151});
+    require(trellis.size() == 1 && trellis.front().identity == "g4-exl3-v1" &&
+            !trellis.front().requires_qualification, "transport EXACT identity");
+    require(lowprec::operation_capabilities(
+        {graph::Op::linear, DecoderFormat::exl3, f32_fma, Tier::exact, Device::gfx1151}).empty(),
+        "transport and sidecar formats have distinct capability keys");
+
+    const auto cuda = lowprec::operation_capabilities(
+        {graph::Op::linear, DecoderFormat::nvfp4_tile, f16_mma, Tier::turbo, Device::sm_120});
+    require(!cuda.empty() && cuda.front().backend == Backend::cuda &&
+            cuda.front().requires_qualification, "CUDA tiled NVFP4 requires qualification");
+    for (const auto tier : {Tier::exact, Tier::fast}) {
+        require(lowprec::operation_capabilities(
+            {graph::Op::linear, DecoderFormat::nvfp4_tile, f16_mma, tier, Device::sm_120}).empty(),
+            "tiled NVFP4 is TURBO only");
+    }
+}
+
 void check_add() {
     const auto entries = Catalog::builtin_entries(Backend::cuda);
     const auto& entry = entries.front();
@@ -198,6 +237,7 @@ int main() {
         check_named_keys();
         check_launchsite_cost_scratch();
         check_add();
+        check_operation_capabilities();
         require(Catalog::builtin(Backend::cpu).size() == 0 && Catalog::builtin(Backend::sycl).size() == 0,
                 "unexpected CPU or SYCL builtin");
         std::cout << "PASS exec_catalog: 159 CUDA keys, 25 HIP keys, host bindings and cost fields\n";

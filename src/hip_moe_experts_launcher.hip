@@ -13,6 +13,7 @@
 #include <iostream>
 #include "strix/hip_mtp_fast_draft.hpp"
 #include "strix/hip_mtp_projection.hpp"
+#include "strix/spec/mtp/hip_mtp_stage_gate.hpp"
 #include "strix/hip_launch_context.hpp"
 #include "strix/hip_moe_experts_launcher.hpp"
 #include "strix/moe/exact_grouped_workspace.hpp"
@@ -491,7 +492,8 @@ __global__ void selected_projection_kernel(
     std::uint32_t input_width,
     std::uint32_t output_width,
     std::uint32_t expert_count,
-    float* output, const std::uint32_t* status) {
+    float* output, const std::uint32_t* status, const std::uint32_t* halt) {
+    if (mtp_stage_halted(halt)) return;
     if (*status != 0U) return;
     const auto out =
         static_cast<std::uint32_t>(
@@ -526,7 +528,8 @@ __global__ void selected_projection_kernel(
 
 __global__ void routed_activation_kernel(
     float* workspace,
-    std::uint32_t intermediate_size, const std::uint32_t* status) {
+    std::uint32_t intermediate_size, const std::uint32_t* status, const std::uint32_t* halt) {
+    if (mtp_stage_halted(halt)) return;
     if (*status != 0U) return;
     const auto index =
         static_cast<std::uint32_t>(
@@ -575,7 +578,8 @@ __global__ void batched_routed_activation_kernel(
 __global__ void validate_routes_kernel(
     const std::uint32_t* routes, const float* weights,
     std::uint32_t count, std::uint32_t experts,
-    std::uint32_t* status, std::uint32_t* graph_status) {
+    std::uint32_t* status, std::uint32_t* graph_status, const std::uint32_t* halt) {
+    if (mtp_stage_halted(halt)) return;
     for (std::uint32_t slot = threadIdx.x; slot < count; slot += blockDim.x) {
         if (routes[slot] >= experts || !isfinite(weights[slot])) {
             atomicOr(status, 1U);
@@ -587,7 +591,8 @@ __global__ void validate_routes_kernel(
 template <typename Storage>
 __global__ void commit_experts_kernel(
     const float* accumulation, Storage* output,
-    std::uint32_t count, const std::uint32_t* status) {
+    std::uint32_t count, const std::uint32_t* status, const std::uint32_t* halt) {
+    if (mtp_stage_halted(halt)) return;
     if (*status != 0U) return;
     const auto index = blockIdx.x * blockDim.x + threadIdx.x;
     if (index < count) store_activation(&output[index], accumulation[index]);
@@ -605,7 +610,8 @@ __global__ void selected_down_accumulate_kernel(
     std::uint32_t intermediate_size,
     std::uint32_t hidden_size,
     std::uint32_t expert_count,
-    Output* output, const std::uint32_t* status) {
+    Output* output, const std::uint32_t* status, const std::uint32_t* halt) {
+    if (mtp_stage_halted(halt)) return;
     if (*status != 0U) return;
     const auto out =
         static_cast<std::uint32_t>(
@@ -851,7 +857,7 @@ void launch_projection_by_kind(
     std::uint32_t output_width,
     std::uint32_t experts,
     float* output, const std::uint32_t* status) {
-#define STRIX_PROJECT_CASE(kind_name)     STRIX_HIP_LAUNCH_GGL(Wave32,          HIP_KERNEL_NAME(             selected_projection_kernel<                 Input, WeightKind::kind_name>),         dim3(output_width), dim3(kThreads), 0, hip_execution_stream(),         input, routes, slot,         reinterpret_cast<const void*>(weights.address),         input_width, output_width, experts, output, status)
+#define STRIX_PROJECT_CASE(kind_name)     STRIX_HIP_LAUNCH_GGL(Wave32,          HIP_KERNEL_NAME(             selected_projection_kernel<                 Input, WeightKind::kind_name>),         dim3(output_width), dim3(kThreads), 0, hip_execution_stream(),         input, routes, slot,         reinterpret_cast<const void*>(weights.address),         input_width, output_width, experts, output, status, nullptr)
     switch (kind) {
     case WeightKind::f32: STRIX_PROJECT_CASE(f32); break;
     case WeightKind::f16: STRIX_PROJECT_CASE(f16); break;
@@ -884,7 +890,7 @@ void launch_down_by_kind(
     std::uint32_t hidden_size,
     std::uint32_t experts,
     Output* output, const std::uint32_t* status) {
-#define STRIX_DOWN_CASE(kind_name)     STRIX_HIP_LAUNCH_GGL(Wave32,          HIP_KERNEL_NAME(             selected_down_accumulate_kernel<                 Output, WeightKind::kind_name>),         dim3(hidden_size), dim3(kThreads), 0, hip_execution_stream(),         intermediate, routes, route_weights, slot,         reinterpret_cast<const void*>(weights.address),         intermediate_size, hidden_size, experts, output, status)
+#define STRIX_DOWN_CASE(kind_name)     STRIX_HIP_LAUNCH_GGL(Wave32,          HIP_KERNEL_NAME(             selected_down_accumulate_kernel<                 Output, WeightKind::kind_name>),         dim3(hidden_size), dim3(kThreads), 0, hip_execution_stream(),         intermediate, routes, route_weights, slot,         reinterpret_cast<const void*>(weights.address),         intermediate_size, hidden_size, experts, output, status, nullptr)
     switch (kind) {
     case WeightKind::f32: STRIX_DOWN_CASE(f32); break;
     case WeightKind::f16: STRIX_DOWN_CASE(f16); break;
@@ -1021,7 +1027,7 @@ void launch_typed(
         "clear routed-expert FP32 accumulation and status");
     STRIX_HIP_LAUNCH_GGL(Wave32, validate_routes_kernel, dim3(1), dim3(kThreads), 0,
         hip_execution_stream(), routes, weights, config.top_k,
-        config.expert_count, status, hip_graph_status());
+        config.expert_count, status, hip_graph_status(), nullptr);
     check_hip(hipGetLastError(), "validate routed-expert routes");
 
     // moe-wave-rows: the per-slot sequence as three launches over all slots (gate+up, activation, ordered down);
@@ -1098,7 +1104,7 @@ void launch_typed(
             dim3(kThreads),
             0, hip_execution_stream(),
             workspace,
-            config.intermediate_size, status);
+            config.intermediate_size, status, nullptr);
         check_hip(
             hipGetLastError(),
             "HIP routed-expert activation launch");
@@ -1120,7 +1126,7 @@ void launch_typed(
     STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(commit_experts_kernel<Storage>),
         dim3((config.hidden_size + kThreads - 1U) / kThreads), dim3(kThreads),
         0, hip_execution_stream(), accumulation,
-        reinterpret_cast<Storage*>(output.address), config.hidden_size, status);
+        reinterpret_cast<Storage*>(output.address), config.hidden_size, status, nullptr);
     check_hip(hipGetLastError(), "commit routed-expert output");
     // Graph replay consumes the existing aggregate status at its completion
     // boundary. Eager C1 retains scratch until this stream has drained.
@@ -1417,7 +1423,7 @@ void enqueue_serial_tail_for_test(bool fused, const float* rawdots, const std::u
         STRIX_HIP_LAUNCH_GGL(Wave32, q4k_a8_validate_finite_kernel, dim3((hidden_size + kThreads - 1U) / kThreads), dim3(kThreads), 0, stream,
             accumulation, hidden_size, status, nullptr, true);
         STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(commit_experts_kernel<std::uint16_t>), dim3((hidden_size + kThreads - 1U) / kThreads),
-            dim3(kThreads), 0, stream, accumulation, output, hidden_size, status);
+            dim3(kThreads), 0, stream, accumulation, output, hidden_size, status, nullptr);
         STRIX_HIP_LAUNCH_GGL(Wave32, publish_deferred_moe_first_error, dim3(1), dim3(1), 0, stream, status,
             reinterpret_cast<std::uint32_t*>(record), static_cast<std::uint32_t>(DeferredMoeDomain::q4k_a8));
     }
@@ -1583,7 +1589,7 @@ void launch_q4k_a8_typed(const HipMoeExpertsLauncherConfig& config,
         static_cast<std::size_t>(layout.accumulation_bytes + 4),hip_execution_stream()),
         "clear Q4K A8 runtime accumulation/status");
     STRIX_HIP_LAUNCH_GGL(Wave32, validate_routes_kernel,dim3(1),dim3(kThreads),0,hip_execution_stream(),
-        routes,weights,config.top_k,config.expert_count,status,aggregate);
+        routes,weights,config.top_k,config.expert_count,status,aggregate,nullptr);
     check_hip(hipGetLastError(),"Q4K A8 route/weight validation");
     moe_q4k_a8::enqueue_probe(request,bindings,hip_execution_stream());
     }
@@ -1614,7 +1620,7 @@ void launch_q4k_a8_typed(const HipMoeExpertsLauncherConfig& config,
             auto* slot_workspace=workspace+2ULL*slot*config.intermediate_size;
             STRIX_HIP_LAUNCH_GGL(Wave32, routed_activation_kernel,
                 dim3((config.intermediate_size+kThreads-1U)/kThreads),dim3(kThreads),0,
-                hip_execution_stream(),slot_workspace,config.intermediate_size,status);
+                hip_execution_stream(),slot_workspace,config.intermediate_size,status,nullptr);
             check_hip(hipGetLastError(),"Q4K A8 original SiLU enqueue");
         }
     }
@@ -1694,7 +1700,7 @@ void launch_q4k_a8_typed(const HipMoeExpertsLauncherConfig& config,
     scan(accumulation,config.hidden_size,config.activation == HipActivationStorage::bf16);
     STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(commit_experts_kernel<Storage>),
         dim3((config.hidden_size+kThreads-1U)/kThreads),dim3(kThreads),0,hip_execution_stream(),
-        accumulation,reinterpret_cast<Storage*>(output.address),config.hidden_size,status);
+        accumulation,reinterpret_cast<Storage*>(output.address),config.hidden_size,status,nullptr);
     check_hip(hipGetLastError(),"Q4K A8 semantic output commit");
     if (config.deferred_moe_status) {
         enqueue_deferred_moe_status(status,DeferredMoeDomain::q4k_a8);
@@ -2312,7 +2318,7 @@ void enqueue_preflight(const Request& request,const Bindings& b,hipStream_t stre
     STRIX_HIP_LAUNCH_GGL(Wave32, validate_routes_kernel,dim3(1),dim3(kThreads),0,stream,
         reinterpret_cast<const std::uint32_t*>(b.routes.address),
         reinterpret_cast<const float*>(b.route_weights.address),request.shape.top_k,
-        request.shape.experts,reinterpret_cast<std::uint32_t*>(b.status.address),nullptr);
+        request.shape.experts,reinterpret_cast<std::uint32_t*>(b.status.address),nullptr,nullptr);
     check_hip(hipGetLastError(),"Q5_1 grouped-down route validation");
 }
 }
@@ -2336,7 +2342,7 @@ void enqueue_original_receipt(const Request& request,const Bindings& b,hipStream
             reinterpret_cast<const std::uint32_t*>(b.routes.address),
             reinterpret_cast<const float*>(b.route_weights.address),slot,reinterpret_cast<const void*>(b.weights.address),
             request.shape.intermediate,request.shape.hidden,request.shape.experts,
-            reinterpret_cast<float*>(b.accumulation.address),reinterpret_cast<const std::uint32_t*>(b.status.address));
+            reinterpret_cast<float*>(b.accumulation.address),reinterpret_cast<const std::uint32_t*>(b.status.address),nullptr);
         check_hip(hipGetLastError(),"original Q5_1 down receipt");
     }
 }
@@ -2392,7 +2398,7 @@ void enqueue(Shape shape, const Bindings& bindings, Mode mode, hipStream_t strea
         for (std::uint32_t slot = 0; slot < shape.slots; ++slot) {
             STRIX_HIP_LAUNCH_GGL(Wave32, routed_activation_kernel,
                 dim3(launch.grid_x),dim3(launch.block_x),0,stream,
-                workspace+2ULL*slot*shape.intermediate,shape.intermediate,status);
+                workspace+2ULL*slot*shape.intermediate,shape.intermediate,status,nullptr);
             check_hip(hipGetLastError(), "routed activation diagnostic original enqueue");
         }
     }
@@ -3986,25 +3992,25 @@ std::array<double, 4> moe_exact_grouped_selftest(std::uint32_t rows, std::uint32
         auto* acc = serial_ws + 2U * I; auto* status = reinterpret_cast<std::uint32_t*>(acc + H);
         check_hip(hipMemsetAsync(acc, 0, H * 4U + 4U, nullptr), "self-test clear");
         STRIX_HIP_LAUNCH_GGL(Wave32, validate_routes_kernel, dim3(1), dim3(kThreads), 0, nullptr, droute + r * K, dweight + r * K, K, E, status,
-            static_cast<std::uint32_t*>(nullptr));
+            static_cast<std::uint32_t*>(nullptr), nullptr);
         for (std::uint32_t s = 0; s < K; ++s) {
             STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(selected_projection_kernel<std::uint16_t, WeightKind::q4_k>), dim3(I), dim3(kThreads), 0, nullptr,
-                din + static_cast<std::size_t>(r) * H, droute + r * K, s, dg, H, I, E, serial_ws, status);
+                din + static_cast<std::size_t>(r) * H, droute + r * K, s, dg, H, I, E, serial_ws, status, nullptr);
             STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(selected_projection_kernel<std::uint16_t, WeightKind::q4_k>), dim3(I), dim3(kThreads), 0, nullptr,
-                din + static_cast<std::size_t>(r) * H, droute + r * K, s, du, H, I, E, serial_ws + I, status);
-            STRIX_HIP_LAUNCH_GGL(Wave32, routed_activation_kernel, dim3((I + kThreads - 1U) / kThreads), dim3(kThreads), 0, nullptr, serial_ws, I, status);
+                din + static_cast<std::size_t>(r) * H, droute + r * K, s, du, H, I, E, serial_ws + I, status, nullptr);
+            STRIX_HIP_LAUNCH_GGL(Wave32, routed_activation_kernel, dim3((I + kThreads - 1U) / kThreads), dim3(kThreads), 0, nullptr, serial_ws, I, status, nullptr);
             if (down_kind == WeightKind::q4_k)
                 STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(selected_down_accumulate_kernel<float, WeightKind::q4_k>), dim3(H), dim3(kThreads), 0, nullptr,
-                    serial_ws, droute + r * K, dweight + r * K, s, dd, I, H, E, acc, status);
+                    serial_ws, droute + r * K, dweight + r * K, s, dd, I, H, E, acc, status, nullptr);
             else if (down_kind == WeightKind::q6_k)
                 STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(selected_down_accumulate_kernel<float, WeightKind::q6_k>), dim3(H), dim3(kThreads), 0, nullptr,
-                    serial_ws, droute + r * K, dweight + r * K, s, dd, I, H, E, acc, status);
+                    serial_ws, droute + r * K, dweight + r * K, s, dd, I, H, E, acc, status, nullptr);
             else
                 STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(selected_down_accumulate_kernel<float, WeightKind::q5_k>), dim3(H), dim3(kThreads), 0, nullptr,
-                    serial_ws, droute + r * K, dweight + r * K, s, dd, I, H, E, acc, status);
+                    serial_ws, droute + r * K, dweight + r * K, s, dd, I, H, E, acc, status, nullptr);
         }
         STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(commit_experts_kernel<std::uint16_t>), dim3((H + kThreads - 1U) / kThreads), dim3(kThreads), 0, nullptr,
-            acc, serial_out + static_cast<std::size_t>(r) * H, H, status);
+            acc, serial_out + static_cast<std::size_t>(r) * H, H, status, nullptr);
     }
     check_hip(hipGetLastError(), "self-test serial");
     check_hip(hipEventRecord(ev[1], nullptr), "self-test event");
@@ -4076,6 +4082,9 @@ void mtp_moe_prepare(const MtpNativeContext& c) {
         for(std::size_t j=0;j<i;++j)if(mtp_moe_overlap(writes[i],writes[j]))throw std::invalid_argument("MTP routed writable views overlap");
     }
 }
+void mtp_routed_q8_stage(const HipMtpFfnGeometry& g,const std::uint16_t* input,const std::uint32_t* routes,
+    const float* rw,const void* gate,const void* up,const void* down,float* temp,std::uint32_t* status,std::uint16_t* output,
+    void* raw_stream,const std::uint32_t* halt);
 }
 void preflight_hip_mtp_routed_experts(const MtpNativeContext& c){mtp_moe_prepare(c);}
 void launch_hip_mtp_routed_experts(const MtpNativeContext& c,void* raw_stream) {
@@ -4086,13 +4095,13 @@ void launch_hip_mtp_routed_experts(const MtpNativeContext& c,void* raw_stream) {
     if(capture!=hipStreamCaptureStatusNone)throw std::invalid_argument("MTP routed is eager only");
     check_hip(hipPeekAtLastError(),"MTP routed prior HIP error");
     const auto& o=*c.resources;const auto& t=*c.tensors;
-    enqueue_hip_mtp_routed_experts_q8(mtp_moe_geometry(*c.model),reinterpret_cast<const std::uint16_t*>(o.view(HipMtpBuffer::hidden0).address),
+    mtp_routed_q8_stage(mtp_moe_geometry(*c.model),reinterpret_cast<const std::uint16_t*>(o.view(HipMtpBuffer::hidden0).address),
         reinterpret_cast<const std::uint32_t*>(o.view(HipMtpBuffer::routes).address),
         reinterpret_cast<const float*>(o.view(HipMtpBuffer::route_weights).address),
         reinterpret_cast<const void*>(t.expert_gate.runtime->address),reinterpret_cast<const void*>(t.expert_up.runtime->address),
         reinterpret_cast<const void*>(t.expert_down.runtime->address),reinterpret_cast<float*>(o.view(HipMtpBuffer::moe_workspace).address),
         reinterpret_cast<std::uint32_t*>(o.view(HipMtpBuffer::status).address),
-        reinterpret_cast<std::uint16_t*>(o.view(HipMtpBuffer::hidden2).address),stream);
+        reinterpret_cast<std::uint16_t*>(o.view(HipMtpBuffer::hidden2).address),stream,c.halt);
 }
 void enqueue_hip_mtp_routed_experts_q8(const std::uint16_t* input,const std::uint32_t* routes,const float* rw,
     const void* gate,const void* up,const void* down,float* temp,std::uint32_t* status,std::uint16_t* output,void* raw_stream) {
@@ -4103,29 +4112,38 @@ void enqueue_hip_mtp_routed_experts_q8(const std::uint16_t* input,const std::uin
 void enqueue_hip_mtp_routed_experts_q8(const HipMtpFfnGeometry& g,const std::uint16_t* input,const std::uint32_t* routes,
     const float* rw,const void* gate,const void* up,const void* down,float* temp,std::uint32_t* status,std::uint16_t* output,
     void* raw_stream) {
+    mtp_routed_q8_stage(g,input,routes,rw,gate,up,down,temp,status,output,raw_stream,nullptr);
+}
+namespace {
+// Stage gate: `halt` is the draft chain's cut word (nullptr = ungated); every kernel below returns at entry once it is
+// set, before its status read. The accumulation clear is a memset (not gated): it only zeroes this stage's scratch.
+void mtp_routed_q8_stage(const HipMtpFfnGeometry& g,const std::uint16_t* input,const std::uint32_t* routes,
+    const float* rw,const void* gate,const void* up,const void* down,float* temp,std::uint32_t* status,std::uint16_t* output,
+    void* raw_stream,const std::uint32_t* halt) {
     if(!hip_mtp_ffn_geometry_valid(g))throw std::invalid_argument("MTP routed geometry is outside the exact MTP FFN envelope");
     const auto stream=static_cast<hipStream_t>(raw_stream);const unsigned h=g.hidden,f=g.intermediate,e=g.experts,k=g.top_k;
     auto* accumulation=temp+2U*f;
     check_hip(hipMemsetAsync(accumulation,0,static_cast<std::size_t>(h)*4U,stream),"MTP routed clear local accumulation");
-    STRIX_HIP_LAUNCH_GGL(Wave32, validate_routes_kernel,dim3(1),dim3(kThreads),0,stream,routes,rw,k,e,status,nullptr);
+    STRIX_HIP_LAUNCH_GGL(Wave32, validate_routes_kernel,dim3(1),dim3(kThreads),0,stream,routes,rw,k,e,status,nullptr,halt);
     check_hip(hipGetLastError(),"MTP routed dynamic route validation");
     for(unsigned slot=0;slot<k;++slot){
         STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(selected_projection_kernel<std::uint16_t,WeightKind::q8_0>),dim3(f),dim3(kThreads),0,stream,
-            input,routes,slot,gate,h,f,e,temp,status);
+            input,routes,slot,gate,h,f,e,temp,status,halt);
         check_hip(hipGetLastError(),"MTP routed Q8 gate");
         STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(selected_projection_kernel<std::uint16_t,WeightKind::q8_0>),dim3(f),dim3(kThreads),0,stream,
-            input,routes,slot,up,h,f,e,temp+f,status);
+            input,routes,slot,up,h,f,e,temp+f,status,halt);
         check_hip(hipGetLastError(),"MTP routed Q8 up");
-        STRIX_HIP_LAUNCH_GGL(Wave32, routed_activation_kernel,dim3((f+kThreads-1U)/kThreads),dim3(kThreads),0,stream,temp,f,status);
+        STRIX_HIP_LAUNCH_GGL(Wave32, routed_activation_kernel,dim3((f+kThreads-1U)/kThreads),dim3(kThreads),0,stream,temp,f,status,halt);
         check_hip(hipGetLastError(),"MTP routed activation");
         STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(selected_down_accumulate_kernel<float,WeightKind::q8_0>),dim3(h),dim3(kThreads),0,stream,
-            temp,routes,rw,slot,down,f,h,e,accumulation,status);
+            temp,routes,rw,slot,down,f,h,e,accumulation,status,halt);
         check_hip(hipGetLastError(),"MTP routed ascending slot down");
     }
     STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(commit_experts_kernel<std::uint16_t>),dim3((h+kThreads-1U)/kThreads),dim3(kThreads),0,stream,
-        accumulation,output,h,status);
+        accumulation,output,h,status,halt);
     check_hip(hipGetLastError(),"MTP routed BF16 final commit");
 }
+} // namespace
 #ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
 void enqueue_q4k_a8_serial_tail_for_test(bool fused, const float* rawdots, const std::uint32_t* routes,
     const float* route_weights, std::uint32_t hidden_size, std::uint32_t experts, std::uint32_t top_k,

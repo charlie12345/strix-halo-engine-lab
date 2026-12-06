@@ -28,6 +28,7 @@
 #include "strix/hip_lane_chain_hyper_projection_tests.hpp"
 #include "strix/hip_hc_deferred_norm_tests.hpp"
 #include "strix/hip_launch_context.hpp"
+#include "strix/spec/mtp/hip_mtp_stage_gate.hpp"
 #include "strix/hip_hyper_mix_launcher.hpp"
 #include "strix/hip_mtp_projection.hpp"
 #include "strix/hc_projection_prefetch.hpp"
@@ -628,7 +629,8 @@ bool supported_linear_type(
 template <typename Storage>
 __global__ void prepare_hyper_norm_kernel(
     const Storage* input, const void* norm, std::uint32_t norm_type,
-    std::uint32_t hidden, std::uint32_t streams, float epsilon, float* normalized) {
+    std::uint32_t hidden, std::uint32_t streams, float epsilon, float* normalized, const std::uint32_t* halt) {
+    if (mtp_stage_halted(halt)) return;
     const auto stream = blockIdx.x;
     const auto row = blockIdx.y;
     const auto lane = threadIdx.x;
@@ -685,7 +687,8 @@ __global__ void parallel_hyper_injection_kernel(
 template <typename Storage>
 __global__ void parallel_hyper_output_kernel(
     const float* normalized, const float* low, const void* up, std::uint32_t kind,
-    std::uint32_t hidden, std::uint32_t streams, std::uint32_t lowrank, Storage* output) {
+    std::uint32_t hidden, std::uint32_t streams, std::uint32_t lowrank, Storage* output, const std::uint32_t* halt) {
+    if (mtp_stage_halted(halt)) return;
     const auto feature = blockIdx.x * blockDim.x + threadIdx.x;
     if (feature >= hidden) return;
     const auto row = blockIdx.y;
@@ -750,7 +753,8 @@ __global__ void fused_staged_hyper_projection_kernel(
     const float* normalized, const void* down, std::uint32_t down_kind,
     std::uint32_t width, std::uint32_t streams, std::uint32_t lowrank, float* low,
     const void* inject, std::uint32_t inject_kind, float* injection_output,
-    std::uint32_t lowrank_blocks) {
+    std::uint32_t lowrank_blocks, const std::uint32_t* halt) {
+    if (mtp_stage_halted(halt)) return;
     __shared__ float values[kStagedThreads];
     __shared__ float coefficients[kStagedOutputs][kStagedPitch];
     const auto lane = threadIdx.x;
@@ -1227,7 +1231,9 @@ __global__ __launch_bounds__(512) void deferred_hyper_projection_kernel(
 template <unsigned R, typename Acc, bool Q6 = false, bool Q4 = false, class G = HcwGeometry>
 __global__ __launch_bounds__(512) void splitk_hyper_projection_kernel(
     const float* __restrict__ normalized,const void* __restrict__ down,unsigned width,unsigned streams,
-    unsigned rank,float* __restrict__ low,const void* __restrict__ inject,float* __restrict__ injection,unsigned low_blocks) {
+    unsigned rank,float* __restrict__ low,const void* __restrict__ inject,float* __restrict__ injection,unsigned low_blocks,
+    const std::uint32_t* halt) {
+    if(mtp_stage_halted(halt))return;
     using Split = HcSplit<G>;
     __shared__ Acc red[Split::tiles][R];
     const unsigned lane=threadIdx.x%32U,tile=threadIdx.x/32U;
@@ -1680,7 +1686,8 @@ template <bool Q6>
 __device__ __forceinline__ std::uint64_t lane_chain_codes(const unsigned char* row, std::uint32_t rank, std::uint32_t block, std::uint32_t g);
 template <typename Storage, bool Q6 = false>
 __global__ void lane_chain_hyper_output_kernel(const float* normalized,const float* low,const void* up,
-    std::uint32_t hidden,std::uint32_t streams,std::uint32_t rank,Storage* output){
+    std::uint32_t hidden,std::uint32_t streams,std::uint32_t rank,Storage* output,const std::uint32_t* halt){
+    if(mtp_stage_halted(halt))return;
     extern __shared__ __align__(16) unsigned char staging[];
     const auto lane=threadIdx.x&31U,stream=threadIdx.x/32U;
     const std::uint64_t row=blockIdx.y,first=static_cast<std::uint64_t>(blockIdx.x)*32U;
@@ -1762,6 +1769,16 @@ struct HyperCohortRows {
     std::uint64_t tile_input=0,tile_output=0,tile_normalized=0,tile_injection=0;
 };
 template<class Rows> constexpr unsigned hyper_row_capacity=std::is_same_v<Rows,HyperCohortRows>?32U:kWindowRows;
+// Stage gate of a rows launch. Gated: word[r] is row r's cut word. The ungated form is empty and its kernels
+// compile without the check, so every launch without an armed cut keeps its exact code.
+template<class Rows,bool Gated=false> struct HyperRowsHalt {};
+template<class Rows> struct HyperRowsHalt<Rows,true> {const std::uint32_t* word[hyper_row_capacity<Rows>]{};};
+// True when every row of a gated launch has cut (one scalar pass; not unrolled, so no SGPR array stays live).
+template<class Rows> __device__ __forceinline__ bool hyper_rows_halted(const HyperRowsHalt<Rows,true>& halt,unsigned count) {
+#pragma unroll 1
+    for(unsigned r=0;r<count;++r) if(!mtp_stage_halted(halt.word[r])) return false;
+    return true;
+}
 template<typename Pointer> __device__ __forceinline__ Pointer tiled(Pointer pointer,std::uint64_t,const HyperCohortRows&,
     std::uint32_t=0U) {return pointer;}
 // Prefill tiles: the same views, blockIdx.z selects the 8-row tile. Window kernels take
@@ -1798,9 +1815,11 @@ template <class Rows> __device__ __forceinline__ std::uint32_t looped_tiles(cons
     if constexpr (std::is_same_v<Rows, HyperTileRows>) return rows.tiles; else return 1U;
 }
 
-template <typename Storage, class Rows = HyperRows, bool Recompute = false>
+template <typename Storage, class Rows = HyperRows, bool Recompute = false, bool Gated = false>
 __global__ void rows_prepare_hyper_norm_kernel(Rows rows, const void* norm, std::uint32_t norm_type,
-    std::uint32_t hidden, float epsilon, float* recompute_inverse) {
+    std::uint32_t hidden, float epsilon, float* recompute_inverse, HyperRowsHalt<Rows, Gated> halt) {
+    if constexpr (Gated)
+        if (mtp_stage_halted(halt.word[blockIdx.y])) return;  // blockIdx.y is the row
     if constexpr (std::is_same_v<Rows,HyperPrimeTileRows>)
         if(blockIdx.z*kWindowRows+blockIdx.y>=rows.count)return;
     const auto stream = blockIdx.x;
@@ -2082,9 +2101,12 @@ __device__ __forceinline__ void rows_splitk_hyper_lane_dots(const Rows& rows, un
     }
 }
 
-template <unsigned R, class Rows = HyperRows, bool Q6 = false, bool Q4 = false>
+template <unsigned R, class Rows = HyperRows, bool Q6 = false, bool Q4 = false, bool Gated = false>
 __global__ __launch_bounds__(512) void rows_splitk_hyper_projection_kernel(Rows rows, unsigned count,
-    const void* __restrict__ down, unsigned streams, unsigned rank, const void* __restrict__ inject, unsigned low_blocks) {
+    const void* __restrict__ down, unsigned streams, unsigned rank, const void* __restrict__ inject, unsigned low_blocks,
+    HyperRowsHalt<Rows, Gated> halt) {
+    if constexpr (Gated)
+        if(hyper_rows_halted(halt,count))return;  // every block reads all rows
     count=hyper_tile_count(rows,count);
     __shared__ float red[hyper_row_capacity<Rows>][kHcTiles][R];
     const unsigned lane=threadIdx.x%32U,tile=threadIdx.x/32U;
@@ -2261,9 +2283,11 @@ __device__ __forceinline__ std::uint64_t lane_chain_codes(const unsigned char* r
     return q6p::codes8(*reinterpret_cast<const unsigned*>(row+o.qs+16U*(block%8U)+4U*g),
         *reinterpret_cast<const unsigned*>(row+o.qh+8U*(block%8U)+4U*(g/2U)),4U*(g&1U));
 }
-template <typename Storage, std::uint32_t Count = 0U, class Rows = HyperRows, bool Q6 = false>
+template <typename Storage, std::uint32_t Count = 0U, class Rows = HyperRows, bool Q6 = false, bool Gated = false>
 __global__ void rows_lane_chain_hyper_output_kernel(Rows rows, std::uint32_t count, const void* up,
-    std::uint32_t hidden, std::uint32_t streams, std::uint32_t rank) {
+    std::uint32_t hidden, std::uint32_t streams, std::uint32_t rank, HyperRowsHalt<Rows, Gated> halt) {
+    if constexpr (Gated)
+        if(hyper_rows_halted(halt,count))return;  // every block reads all rows
     count=hyper_tile_count(rows,count);
     extern __shared__ __align__(16) unsigned char staging[];
     const auto lane=threadIdx.x&31U,stream=threadIdx.x/32U;
@@ -3898,7 +3922,7 @@ void launch_typed(
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(prepare_hyper_norm_kernel<Storage>),
             dim3(config.hc_count, context.logical_rows), dim3(kThreads), 0, hip_execution_stream(),
             reinterpret_cast<const Storage*>(input.address), reinterpret_cast<const void*>(norm_runtime.address),
-            norm_manifest.ggml_type, config.hidden_size, config.hc_count, config.rms_epsilon, normalized);
+            norm_manifest.ggml_type, config.hidden_size, config.hc_count, config.rms_epsilon, normalized, nullptr);
         check_hip(hipGetLastError(), "parallel hyper-mix normalization launch");
         if (context.logical_rows == 1U)
             lowbit_iu4::tap_input(reinterpret_cast<const void*>(down_runtime.address), normalized,
@@ -3933,7 +3957,7 @@ void launch_typed(
                                         grid, dim3(512U), 0, hip_execution_stream(), normalized, q4->base,
                                         static_cast<std::uint32_t>(width), config.hc_count, config.lowrank, low,
                                         inject_runtime ? reinterpret_cast<const void*>(inject_runtime->address) : nullptr,
-                                        injection_output ? reinterpret_cast<float*>(injection_output->address) : nullptr, blocks);
+                                        injection_output ? reinterpret_cast<float*>(injection_output->address) : nullptr, blocks, nullptr);
                                     q6p::iu4::decode_hc_launches.fetch_add(1U, std::memory_order_relaxed);
                                     return;
                                 }
@@ -3944,14 +3968,14 @@ void launch_typed(
                                     reinterpret_cast<const void*>(q6_down->base), static_cast<std::uint32_t>(width),
                                     config.hc_count, config.lowrank, low,
                                     inject_runtime ? reinterpret_cast<const void*>(inject_runtime->address) : nullptr,
-                                    injection_output ? reinterpret_cast<float*>(injection_output->address) : nullptr, blocks);
+                                    injection_output ? reinterpret_cast<float*>(injection_output->address) : nullptr, blocks, nullptr);
                             else
                             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(splitk_hyper_projection_kernel<outputs,Acc,false,false,G>),
                                 grid, dim3(512U), 0, hip_execution_stream(), normalized,
                                 reinterpret_cast<const void*>(down_runtime.address), static_cast<std::uint32_t>(width),
                                 config.hc_count, config.lowrank, low,
                                 inject_runtime ? reinterpret_cast<const void*>(inject_runtime->address) : nullptr,
-                                injection_output ? reinterpret_cast<float*>(injection_output->address) : nullptr, blocks);
+                                injection_output ? reinterpret_cast<float*>(injection_output->address) : nullptr, blocks, nullptr);
                           }))
                             throw std::logic_error("split-K HC width has no compiled geometry");
                         };
@@ -4048,7 +4072,7 @@ void launch_typed(
                     static_cast<std::uint32_t>(width), config.hc_count, config.lowrank, low,
                     inject_runtime ? reinterpret_cast<const void*>(inject_runtime->address) : nullptr,
                     inject_manifest ? inject_manifest->ggml_type : 0U,
-                    injection_output ? reinterpret_cast<float*>(injection_output->address) : nullptr, lowrank_blocks);
+                    injection_output ? reinterpret_cast<float*>(injection_output->address) : nullptr, lowrank_blocks, nullptr);
                 }
                 check_hip(hipGetLastError(), "fused staged hyper-mix projection launch");
                 if(config.splitk_deferred_norm){
@@ -4067,12 +4091,12 @@ void launch_typed(
                     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lane_chain_hyper_output_kernel<Storage,true>),
                         dim3(config.hidden_size/32U,context.logical_rows),dim3(32U*config.hc_count),
                         static_cast<std::size_t>(lane_chain_hyper_output_lds(config.hc_count,config.lowrank)),hip_execution_stream(),
-                        normalized,low,reinterpret_cast<const void*>(q6_up->base),config.hidden_size,config.hc_count,config.lowrank,reinterpret_cast<Storage*>(output.address));
+                        normalized,low,reinterpret_cast<const void*>(q6_up->base),config.hidden_size,config.hc_count,config.lowrank,reinterpret_cast<Storage*>(output.address),nullptr);
                     else
                     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lane_chain_hyper_output_kernel<Storage>),
                         dim3(config.hidden_size/32U,context.logical_rows),dim3(32U*config.hc_count),
                         static_cast<std::size_t>(lane_chain_hyper_output_lds(config.hc_count,config.lowrank)),hip_execution_stream(),
-                        normalized,low,reinterpret_cast<const void*>(up_runtime.address),config.hidden_size,config.hc_count,config.lowrank,reinterpret_cast<Storage*>(output.address));
+                        normalized,low,reinterpret_cast<const void*>(up_runtime.address),config.hidden_size,config.hc_count,config.lowrank,reinterpret_cast<Storage*>(output.address),nullptr);
                 }else if (config.prefetch_q8_output) {
                     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(q8_batched_hyper_output_kernel<Storage>),
                         dim3((config.hidden_size + kStagedOutputs - 1U) / kStagedOutputs, context.logical_rows),
@@ -4129,7 +4153,7 @@ void launch_typed(
             dim3((config.hidden_size + projection_threads - 1U) / projection_threads, context.logical_rows),
             dim3(projection_threads), 0, hip_execution_stream(), normalized, low,
             reinterpret_cast<const void*>(up_runtime.address), up_manifest.ggml_type,
-            config.hidden_size, config.hc_count, config.lowrank, reinterpret_cast<Storage*>(output.address));
+            config.hidden_size, config.hc_count, config.lowrank, reinterpret_cast<Storage*>(output.address), nullptr);
         check_hip(hipGetLastError(), "parallel hyper-mix output launch");
         return;
     }
@@ -4932,7 +4956,7 @@ void launch_hyper_rows(const PreparedHyperRows& prepared, const Rows& rows, cons
         if (!fused && !normalized_ready) {
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_prepare_hyper_norm_kernel<Storage, Rows>), dim3(config.hc_count, count, tiles),
                 dim3(kThreads), 0, hip_execution_stream(), rows, reinterpret_cast<const void*>(p.norm_runtime->address),
-                p.norm_manifest->ggml_type, config.hidden_size, config.rms_epsilon, nullptr);
+                p.norm_manifest->ggml_type, config.hidden_size, config.rms_epsilon, nullptr, HyperRowsHalt<Rows>{});
             check_hip(hipGetLastError(), "known-window HC rows normalization launch");
         }
         if (fused) {
@@ -4969,18 +4993,18 @@ void launch_hyper_rows(const PreparedHyperRows& prepared, const Rows& rows, cons
                 if (q4) {
                     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_splitk_hyper_projection_kernel<outputs, Rows, false, true>),
                         dim3(blocks + (inject ? (config.hc_count + outputs - 1U) / outputs : 0U), 1U, tiles), dim3(512U), 0,
-                        hip_execution_stream(), rows, count, q4->base, config.hc_count, config.lowrank, inject, blocks);
+                        hip_execution_stream(), rows, count, q4->base, config.hc_count, config.lowrank, inject, blocks, HyperRowsHalt<Rows>{});
                     q6p::iu4::decode_hc_launches.fetch_add(1U, std::memory_order_relaxed);
                 } else if (q6)
                     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_splitk_hyper_projection_kernel<outputs, Rows, true>),
                         dim3(blocks + (inject ? (config.hc_count + outputs - 1U) / outputs : 0U), 1U, tiles), dim3(512U), 0,
                         hip_execution_stream(), rows, count, reinterpret_cast<const void*>(q6_down->base),
-                        config.hc_count, config.lowrank, inject, blocks);
+                        config.hc_count, config.lowrank, inject, blocks, HyperRowsHalt<Rows>{});
                 else
                     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_splitk_hyper_projection_kernel<outputs, Rows>),
                         dim3(blocks + (inject ? (config.hc_count + outputs - 1U) / outputs : 0U), 1U, tiles), dim3(512U), 0,
                         hip_execution_stream(), rows, count, reinterpret_cast<const void*>(p.down_runtime->address),
-                        config.hc_count, config.lowrank, inject, blocks);
+                        config.hc_count, config.lowrank, inject, blocks, HyperRowsHalt<Rows>{});
             };
             if (per_block == 1U) launch.template operator()<1U>();
             else if (per_block == 2U) launch.template operator()<2U>();
@@ -5040,7 +5064,7 @@ void launch_hyper_rows(const PreparedHyperRows& prepared, const Rows& rows, cons
                 STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_lane_chain_hyper_output_kernel<Storage, Count, Rows, Q6>),
                     dim3(config.hidden_size / 32U, 1U, tiles / looped(rows)),
                     dim3(32U * config.hc_count), static_cast<std::size_t>(lds), hip_execution_stream(), rows, count,
-                    up, config.hidden_size, config.hc_count, config.lowrank);
+                    up, config.hidden_size, config.hc_count, config.lowrank, HyperRowsHalt<Rows>{});
             };
             const auto by_count = [&]<bool Q6>() {
                 if (count == 2U) output.template operator()<2U, Q6>();
@@ -5992,7 +6016,7 @@ void launch_wide_hyper_rows(const PreparedHyperRows& prepared, const HyperTileRo
             const auto launch = [&]<bool Recompute>() {
                 STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_prepare_hyper_norm_kernel<Storage, HyperTileRows, Recompute>), dim3(config.hc_count, kWindowRows, tiles),
                     dim3(kThreads), 0, hip_execution_stream(), tile_rows, reinterpret_cast<const void*>(p.norm_runtime->address),
-                    p.norm_manifest->ggml_type, config.hidden_size, config.rms_epsilon, const_cast<float*>(rows.recompute_inverse));
+                    p.norm_manifest->ggml_type, config.hidden_size, config.rms_epsilon, const_cast<float*>(rows.recompute_inverse), HyperRowsHalt<HyperTileRows>{});
             };
             if (rows.recompute_inverse) launch.template operator()<true>(); else launch.template operator()<false>();
             check_hip(hipGetLastError(), "prefill HC wide rows normalization launch");
@@ -6395,7 +6419,8 @@ void testing::enqueue_qpf2k_inject_norm_test(const HipHyperMixLauncherConfig& co
     const auto launch = [&]<bool Recompute>() {
         if (v.rows / kWindowRows)
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_prepare_hyper_norm_kernel<std::uint16_t, HyperTileRows, Recompute>), dim3(config.hc_count, kWindowRows, v.rows / kWindowRows),
-                dim3(kThreads), 0, stream, rows, static_cast<const void*>(v.norm), 0U, config.hidden_size, config.rms_epsilon, v.recompute_inverse);
+                dim3(kThreads), 0, stream, rows, static_cast<const void*>(v.norm), 0U, config.hidden_size, config.rms_epsilon, v.recompute_inverse,
+                HyperRowsHalt<HyperTileRows>{});
         if (v.rows % kWindowRows) {
             const unsigned start = v.rows / kWindowRows * kWindowRows;
             for (unsigned k = 0; k < v.rows % kWindowRows; ++k) {
@@ -6404,7 +6429,7 @@ void testing::enqueue_qpf2k_inject_norm_test(const HipHyperMixLauncherConfig& co
             }
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_prepare_hyper_norm_kernel<std::uint16_t, HyperTileRows, Recompute>), dim3(config.hc_count, v.rows % kWindowRows),
                 dim3(kThreads), 0, stream, rows, static_cast<const void*>(v.norm), 0U, config.hidden_size, config.rms_epsilon,
-                v.recompute_inverse ? v.recompute_inverse + 4U * start : nullptr);
+                v.recompute_inverse ? v.recompute_inverse + 4U * start : nullptr, HyperRowsHalt<HyperTileRows>{});
         }
     };
     if (v.recompute_inverse) launch.template operator()<true>(); else launch.template operator()<false>();
@@ -6443,7 +6468,7 @@ void testing::enqueue_lane_chain_hyper_output_test(const HipHyperMixLauncherConf
     auto selected=config;selected.lane_chain_output=lane_chain;validate_config(selected);
     if(!rows || rows>65535 || !normalized || !low || !up || !output || (lane_chain && reinterpret_cast<std::uintptr_t>(up)%16U))throw std::invalid_argument("lane-chain HC output test owner/rows invalid");
     const auto launch=[&]<typename Storage>(){
-        if(lane_chain){STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lane_chain_hyper_output_kernel<Storage>),dim3(config.hidden_size/32U,rows),dim3(32U*config.hc_count),static_cast<std::size_t>(lane_chain_hyper_output_lds(config.hc_count,config.lowrank)),stream,normalized,low,up,config.hidden_size,config.hc_count,config.lowrank,reinterpret_cast<Storage*>(output));}
+        if(lane_chain){STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lane_chain_hyper_output_kernel<Storage>),dim3(config.hidden_size/32U,rows),dim3(32U*config.hc_count),static_cast<std::size_t>(lane_chain_hyper_output_lds(config.hc_count,config.lowrank)),stream,normalized,low,up,config.hidden_size,config.hc_count,config.lowrank,reinterpret_cast<Storage*>(output),nullptr);}
         else{STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(q8_batched_hyper_output_kernel<Storage>),dim3((config.hidden_size+kStagedOutputs-1U)/kStagedOutputs,rows),dim3(kStagedThreads),0,stream,normalized,low,up,config.hidden_size,config.hc_count,config.lowrank,reinterpret_cast<Storage*>(output));}
     };
     if(config.activation==HipActivationStorage::bf16)launch.template operator()<std::uint16_t>();else launch.template operator()<float>();
@@ -6547,7 +6572,7 @@ void hc_projection_diagnostic::enqueue_splitk(
             const unsigned low_blocks=(shape.rank+R-1U)/R;
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(splitk_hyper_projection_kernel<R,Acc,false,false,G>),
                 dim3(low_blocks+(with_inject?(shape.streams+R-1U)/R:0U),shape.rows),
-                dim3(512U),0,stream,n,d,shape.width,shape.streams,shape.rank,l,in,out,low_blocks);
+                dim3(512U),0,stream,n,d,shape.width,shape.streams,shape.rank,l,in,out,low_blocks,nullptr);
         };
         if(variant==SplitKVariant::p1_r2)launch.template operator()<2U,float>();
         else if(variant==SplitKVariant::p1_r4_fp64)launch.template operator()<4U,double>();
@@ -7122,6 +7147,12 @@ MtpHyperPrepared mtp_hyper_prepare(const MtpNativeContext& c,MtpHyperRole role) 
 }
 }
 void preflight_hip_mtp_hyper_mix(const MtpNativeContext& c,MtpHyperRole role){(void)mtp_hyper_prepare(c,role);}
+// Stage-gated forms of the raw mixes below (halt: the chain's cut word, nullptr = ungated).
+static void enqueue_hip_mtp_hyper_mix_q8(const HipMtpHyperGeometry& g,const std::uint16_t* input,const float* norm,const void* down,
+    const void* inject,const void* up,float* workspace,float* injection,std::uint16_t* output,float epsilon,bool draft,void* raw_stream,
+    const std::uint32_t* halt);
+static void enqueue_hip_mtp_hyper_mix_q8(const std::uint16_t* input,const float* norm,const void* down,const void* inject,const void* up,
+    float* workspace,float* injection,std::uint16_t* output,float epsilon,bool draft,void* raw_stream,const std::uint32_t* halt);
 void launch_hip_mtp_hyper_mix(const MtpNativeContext& c,MtpHyperRole role,void* raw_stream) {
     const auto p=mtp_hyper_prepare(c,role);
     if(!raw_stream || raw_stream!=c.resources->stream())throw std::invalid_argument("MTP HC stream differs from retained owner");
@@ -7135,7 +7166,7 @@ void launch_hip_mtp_hyper_mix(const MtpNativeContext& c,MtpHyperRole role,void* 
         reinterpret_cast<const void*>(p.down.runtime->address),inject?reinterpret_cast<const void*>(p.inject.runtime->address):nullptr,
         reinterpret_cast<const void*>(p.up.runtime->address),reinterpret_cast<float*>(p.workspace.address),
         inject?reinterpret_cast<float*>(p.injection.address):nullptr,reinterpret_cast<std::uint16_t*>(p.output.address),
-        c.model->rms_norm_epsilon,false,stream);
+        c.model->rms_norm_epsilon,false,stream,c.halt);
 }
 void launch_hip_mtp_hyper_mix_draft(const MtpNativeContext& c,MtpHyperRole role,const float* inject_f32,void* raw_stream) {
     const auto p=mtp_hyper_prepare(c,role);
@@ -7148,7 +7179,7 @@ void launch_hip_mtp_hyper_mix_draft(const MtpNativeContext& c,MtpHyperRole role,
     enqueue_hip_mtp_hyper_mix_q8(reinterpret_cast<const std::uint16_t*>(p.input.address),reinterpret_cast<const float*>(p.norm.runtime->address),
         reinterpret_cast<const void*>(p.down.runtime->address),inject?inject_f32:nullptr,reinterpret_cast<const void*>(p.up.runtime->address),
         reinterpret_cast<float*>(p.workspace.address),inject?reinterpret_cast<float*>(p.injection.address):nullptr,
-        reinterpret_cast<std::uint16_t*>(p.output.address),c.model->rms_norm_epsilon,true,raw_stream);
+        reinterpret_cast<std::uint16_t*>(p.output.address),c.model->rms_norm_epsilon,true,raw_stream,c.halt);
 }
 // Multi-session draft batch: launch_hip_mtp_hyper_mix_draft of every context as one HC rows mix on the batch
 // stream. The one-token draft runs the normalisation, the <2,HyperRows> split-K projection with count 1 and the
@@ -7162,29 +7193,29 @@ bool hip_mtp_hyper_mix_draft_rows_supported() {
     return rows_kernels && !persistent;
 }
 namespace {
-template<class Rows> void enqueue_mtp_hyper_rows(const Rows& rows,std::uint32_t count,const float* norm,const void* down,
-    const float* inject,const void* up,float epsilon,void* raw_stream) {
+template<class Rows,bool Gated=false> void enqueue_mtp_hyper_rows(const Rows& rows,std::uint32_t count,const float* norm,const void* down,
+    const float* inject,const void* up,float epsilon,void* raw_stream,const HyperRowsHalt<Rows,Gated>& halt={}) {
     constexpr unsigned h=kHcHidden,streams=kHcStreams,rank=kHcRank;
     const auto stream=static_cast<hipStream_t>(raw_stream);
     const auto per_tile=std::min(count,kWindowRows);
     const auto tiles=(count+kWindowRows-1U)/kWindowRows;
     check_hip(hipPeekAtLastError(),"MTP draft HC batch prior HIP error");
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_prepare_hyper_norm_kernel<std::uint16_t,Rows>),dim3(streams,per_tile,tiles),dim3(kThreads),0,stream,
-        rows,static_cast<const void*>(norm),0U,h,epsilon, nullptr);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_prepare_hyper_norm_kernel<std::uint16_t,Rows,false,Gated>),dim3(streams,per_tile,tiles),dim3(kThreads),0,stream,
+        rows,static_cast<const void*>(norm),0U,h,epsilon, nullptr,halt);
     check_hip(hipGetLastError(),"MTP draft HC batch normalization");
     constexpr unsigned outputs=2U,blocks=(rank+outputs-1U)/outputs;
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_splitk_hyper_projection_kernel<outputs,Rows>),
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_splitk_hyper_projection_kernel<outputs,Rows,false,false,Gated>),
         dim3(blocks+(inject?(streams+outputs-1U)/outputs:0U),1U,tiles),dim3(512U),0,stream,rows,count,down,streams,rank,
-        static_cast<const void*>(inject),blocks);
+        static_cast<const void*>(inject),blocks,halt);
     check_hip(hipGetLastError(),"MTP draft HC batch split-K projection");
     const auto lds=lane_chain_hyper_output_lds(streams,rank)+static_cast<std::uint64_t>(per_tile-1U)*streams*32U*sizeof(float);
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_lane_chain_hyper_output_kernel<std::uint16_t,0U,Rows>),dim3(h/32U,1U,tiles),dim3(32U*streams),
-        static_cast<std::size_t>(lds),stream,rows,count,up,h,streams,rank);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_lane_chain_hyper_output_kernel<std::uint16_t,0U,Rows,false,Gated>),dim3(h/32U,1U,tiles),dim3(32U*streams),
+        static_cast<std::size_t>(lds),stream,rows,count,up,h,streams,rank,halt);
     check_hip(hipGetLastError(),"MTP draft HC batch lane-chain output");
 }
 }
-void enqueue_hip_mtp_hyper_mix_q8_rows(const HipMtpHyperDraftRows& views,std::uint32_t count,const float* norm,const void* down,
-    const float* inject,const void* up,float epsilon,void* raw_stream) {
+static void enqueue_hip_mtp_hyper_mix_q8_rows(const HipMtpHyperDraftRows& views,std::uint32_t count,const float* norm,const void* down,
+    const float* inject,const void* up,float epsilon,void* raw_stream,const HyperRowsHalt<HyperRows,true>& halt) {
     constexpr unsigned h=kHcHidden,streams=kHcStreams;
     if(!count || count>kWindowRows || !raw_stream || !norm || !down || !up || !hip_mtp_hyper_mix_draft_rows_supported() ||
        (inject && reinterpret_cast<std::uintptr_t>(inject)%16U))
@@ -7197,7 +7228,15 @@ void enqueue_hip_mtp_hyper_mix_q8_rows(const HipMtpHyperDraftRows& views,std::ui
         rows.input[t]=views.input[t];rows.output[t]=views.output[t];
         rows.normalized[t]=views.workspace[t];rows.low[t]=views.workspace[t]+h*streams;rows.injection[t]=views.injection[t];
     }
-    enqueue_mtp_hyper_rows(rows,count,norm,down,inject,up,epsilon,raw_stream);
+    // Gated kernels only when a row carries a cut word; otherwise the ungated launches.
+    bool armed=false;
+    for(std::uint32_t t=0;t<count;++t) armed=armed || halt.word[t];
+    if(armed) enqueue_mtp_hyper_rows(rows,count,norm,down,inject,up,epsilon,raw_stream,halt);
+    else enqueue_mtp_hyper_rows(rows,count,norm,down,inject,up,epsilon,raw_stream);
+}
+void enqueue_hip_mtp_hyper_mix_q8_rows(const HipMtpHyperDraftRows& views,std::uint32_t count,const float* norm,const void* down,
+    const float* inject,const void* up,float epsilon,void* raw_stream) {
+    enqueue_hip_mtp_hyper_mix_q8_rows(views,count,norm,down,inject,up,epsilon,raw_stream,HyperRowsHalt<HyperRows,true>{});
 }
 void enqueue_hip_mtp_hyper_mix_q8_prime_rows(const HipMtpHyperPrimeRows& views,std::uint32_t count,const float* norm,
     const void* down,const float* inject,const void* up,float epsilon,void* raw_stream) {
@@ -7224,6 +7263,7 @@ void launch_hip_mtp_hyper_mix_draft_rows(std::span<const MtpNativeContext> conte
     const bool inject=role!=MtpHyperRole::head;
     if(inject && !inject_f32) throw std::invalid_argument("MTP draft HC batch injection needs its F32 [4][10240] copy");
     HipMtpHyperDraftRows views{};const void* norm=nullptr;const void* down=nullptr;const void* up=nullptr;float epsilon=0.0F;
+    HyperRowsHalt<HyperRows,true> halt{};
     for(std::size_t t=0;t<contexts.size();++t) {
         const auto& c=contexts[t];const auto p=mtp_hyper_prepare(c,role);
         if(!mtp_hyper_canonical({p.h,p.c,p.rank}))
@@ -7236,15 +7276,21 @@ void launch_hip_mtp_hyper_mix_draft_rows(std::span<const MtpNativeContext> conte
         views.input[t]=reinterpret_cast<const std::uint16_t*>(p.input.address);views.output[t]=reinterpret_cast<std::uint16_t*>(p.output.address);
         views.workspace[t]=reinterpret_cast<float*>(p.workspace.address);
         views.injection[t]=inject?reinterpret_cast<float*>(p.injection.address):nullptr;
+        halt.word[t]=c.halt;
     }
     enqueue_hip_mtp_hyper_mix_q8_rows(views,static_cast<std::uint32_t>(contexts.size()),static_cast<const float*>(norm),down,
-        inject?inject_f32:nullptr,up,epsilon,raw_stream);
+        inject?inject_f32:nullptr,up,epsilon,raw_stream,halt);
 }
 void enqueue_hip_mtp_hyper_mix_q8(const HipMtpHyperGeometry& g,const std::uint16_t* input,const float* norm,const void* down,
     const void* inject,const void* up,float* workspace,float* injection,std::uint16_t* output,float epsilon,bool draft,void* raw_stream) {
+    enqueue_hip_mtp_hyper_mix_q8(g,input,norm,down,inject,up,workspace,injection,output,epsilon,draft,raw_stream,nullptr);
+}
+void enqueue_hip_mtp_hyper_mix_q8(const HipMtpHyperGeometry& g,const std::uint16_t* input,const float* norm,const void* down,
+    const void* inject,const void* up,float* workspace,float* injection,std::uint16_t* output,float epsilon,bool draft,void* raw_stream,
+    const std::uint32_t* halt) {
     if(!hip_mtp_hyper_geometry_valid(g)) throw std::invalid_argument("MTP HC geometry is outside the exact MTP HC envelope");
     if(mtp_hyper_canonical(g)) {
-        enqueue_hip_mtp_hyper_mix_q8(input,norm,down,inject,up,workspace,injection,output,epsilon,draft,raw_stream);
+        enqueue_hip_mtp_hyper_mix_q8(input,norm,down,inject,up,workspace,injection,output,epsilon,draft,raw_stream,halt);
         return;
     }
     if(draft) throw std::invalid_argument("MTP draft HC forms take the canonical HC width only (the draft runs the exact mix)");
@@ -7255,15 +7301,19 @@ void enqueue_hip_mtp_hyper_mix_q8(const HipMtpHyperGeometry& g,const std::uint16
     const auto stream=static_cast<hipStream_t>(raw_stream);
     auto* normalized=workspace;auto* low=normalized+h*streams;
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(prepare_hyper_norm_kernel<std::uint16_t>),dim3(streams),dim3(kThreads),0,stream,
-        input,static_cast<const void*>(norm),0U,h,streams,epsilon,normalized);check_hip(hipGetLastError(),"MTP HC normalization");
+        input,static_cast<const void*>(norm),0U,h,streams,epsilon,normalized,halt);check_hip(hipGetLastError(),"MTP HC normalization");
     const unsigned low_blocks=(rank+kStagedOutputs-1U)/kStagedOutputs;
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, fused_staged_hyper_projection_kernel,dim3(low_blocks+(inject?1U:0U)),dim3(kStagedThreads),0,stream,
-        normalized,down,8U,h*streams,streams,rank,low,inject,8U,injection,low_blocks);check_hip(hipGetLastError(),"MTP HC Q8 down/injection");
+        normalized,down,8U,h*streams,streams,rank,low,inject,8U,injection,low_blocks,halt);check_hip(hipGetLastError(),"MTP HC Q8 down/injection");
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(parallel_hyper_output_kernel<std::uint16_t>),dim3((h+255U)/256U),dim3(256U),0,stream,
-        normalized,low,up,8U,h,streams,rank,output);check_hip(hipGetLastError(),"MTP HC Q8 output");
+        normalized,low,up,8U,h,streams,rank,output,halt);check_hip(hipGetLastError(),"MTP HC Q8 output");
 }
 void enqueue_hip_mtp_hyper_mix_q8(const std::uint16_t* input,const float* norm,const void* down,const void* inject,const void* up,
     float* workspace,float* injection,std::uint16_t* output,float epsilon,bool draft,void* raw_stream) {
+    enqueue_hip_mtp_hyper_mix_q8(input,norm,down,inject,up,workspace,injection,output,epsilon,draft,raw_stream,nullptr);
+}
+void enqueue_hip_mtp_hyper_mix_q8(const std::uint16_t* input,const float* norm,const void* down,const void* inject,const void* up,
+    float* workspace,float* injection,std::uint16_t* output,float epsilon,bool draft,void* raw_stream,const std::uint32_t* halt) {
     constexpr unsigned h=kHcHidden,streams=kHcStreams,rank=kHcRank;
     if(!input || !norm || !down || !up || !workspace || !output || !raw_stream || (inject==nullptr)!=(injection==nullptr) ||
        (draft && inject && reinterpret_cast<std::uintptr_t>(inject)%16U))
@@ -7271,23 +7321,29 @@ void enqueue_hip_mtp_hyper_mix_q8(const std::uint16_t* input,const float* norm,c
     const auto stream=static_cast<hipStream_t>(raw_stream);
     auto* normalized=workspace;auto* low=normalized+h*streams;
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(prepare_hyper_norm_kernel<std::uint16_t>),dim3(streams),dim3(kThreads),0,stream,
-        input,static_cast<const void*>(norm),0U,h,streams,epsilon,normalized);check_hip(hipGetLastError(),"MTP HC normalization");
+        input,static_cast<const void*>(norm),0U,h,streams,epsilon,normalized,halt);check_hip(hipGetLastError(),"MTP HC normalization");
     // STRIX_MTP_HC_ROWS=0: the serial split-K kernel instead of its one-row window form (two
     // outputs per block, twice the blocks). The window kernel reproduces the serial kernel per
     // row bit for bit (the known-window fixtures check this); outputs per block only regroup
     // independent chains. The serial lane-chain output stays: its one-row register form is slower.
     static const bool rows_kernels=strix::envcfg::flag("STRIX_MTP_HC_ROWS", true);
     if(draft && rows_kernels && reinterpret_cast<std::uintptr_t>(normalized)%16U==0U) {
-        if(launch_persistent_hyper_draft(input,norm,down,static_cast<const float*>(inject),up,normalized,low,injection,output,epsilon,stream))
+        // A gated step (armed cut word) keeps the gated launches: the persistent kernel's host-counted barrier cannot
+        // skip arrivals, and its rows equal these bit for bit.
+        if(!halt && launch_persistent_hyper_draft(input,norm,down,static_cast<const float*>(inject),up,normalized,low,injection,output,epsilon,stream))
             return;
         HyperRows rows{};
         rows.input[0]=input;rows.output[0]=output;rows.normalized[0]=normalized;rows.low[0]=low;rows.injection[0]=injection;
         constexpr unsigned outputs=2U,blocks=(rank+outputs-1U)/outputs;
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_splitk_hyper_projection_kernel<outputs,HyperRows>),
-            dim3(blocks+(inject?(streams+outputs-1U)/outputs:0U)),dim3(512U),0,stream,rows,1U,down,streams,rank,inject,blocks);
+        if(halt) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_splitk_hyper_projection_kernel<outputs,HyperRows,false,false,true>),
+            dim3(blocks+(inject?(streams+outputs-1U)/outputs:0U)),dim3(512U),0,stream,rows,1U,down,streams,rank,inject,blocks,
+            HyperRowsHalt<HyperRows,true>{{halt}});
+        else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_splitk_hyper_projection_kernel<outputs,HyperRows>),
+            dim3(blocks+(inject?(streams+outputs-1U)/outputs:0U)),dim3(512U),0,stream,rows,1U,down,streams,rank,inject,blocks,
+            HyperRowsHalt<HyperRows>{});
         check_hip(hipGetLastError(),"MTP draft HC split-K projection rows");
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lane_chain_hyper_output_kernel<std::uint16_t>),dim3(h/32U),dim3(32U*streams),
-            static_cast<std::size_t>(lane_chain_hyper_output_lds(streams,rank)),stream,normalized,low,up,h,streams,rank,output);
+            static_cast<std::size_t>(lane_chain_hyper_output_lds(streams,rank)),stream,normalized,low,up,h,streams,rank,output,halt);
         check_hip(hipGetLastError(),"MTP draft HC lane-chain output");
         return;
     }
@@ -7295,18 +7351,18 @@ void enqueue_hip_mtp_hyper_mix_q8(const std::uint16_t* input,const float* norm,c
         // Target decode's FP32 split-K projection and lane-chain output (Q8 down/up, F32 injection).
         constexpr unsigned outputs=4U,blocks=rank/outputs;
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(splitk_hyper_projection_kernel<outputs,float>),dim3(blocks+(inject?1U:0U)),dim3(512U),0,stream,
-            normalized,down,h*streams,streams,rank,low,inject,injection,blocks);
+            normalized,down,h*streams,streams,rank,low,inject,injection,blocks,halt);
         check_hip(hipGetLastError(),"MTP draft HC split-K projection");
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lane_chain_hyper_output_kernel<std::uint16_t>),dim3(h/32U),dim3(32U*streams),
-            static_cast<std::size_t>(lane_chain_hyper_output_lds(streams,rank)),stream,normalized,low,up,h,streams,rank,output);
+            static_cast<std::size_t>(lane_chain_hyper_output_lds(streams,rank)),stream,normalized,low,up,h,streams,rank,output,halt);
         check_hip(hipGetLastError(),"MTP draft HC lane-chain output");
         return;
     }
     const unsigned low_blocks=(rank+kStagedOutputs-1U)/kStagedOutputs;
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, fused_staged_hyper_projection_kernel,dim3(low_blocks+(inject?1U:0U)),dim3(kStagedThreads),0,stream,
-        normalized,down,8U,h*streams,streams,rank,low,inject,8U,injection,low_blocks);check_hip(hipGetLastError(),"MTP HC Q8 down/injection");
+        normalized,down,8U,h*streams,streams,rank,low,inject,8U,injection,low_blocks,halt);check_hip(hipGetLastError(),"MTP HC Q8 down/injection");
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(parallel_hyper_output_kernel<std::uint16_t>),dim3((h+255U)/256U),dim3(256U),0,stream,
-        normalized,low,up,8U,h,streams,rank,output);check_hip(hipGetLastError(),"MTP HC Q8 output");
+        normalized,low,up,8U,h,streams,rank,output,halt);check_hip(hipGetLastError(),"MTP HC Q8 output");
 }
 } // namespace strix
 #endif  // !STRIX_HYPER_MIX_PREFILL_TU

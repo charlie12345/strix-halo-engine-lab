@@ -203,6 +203,9 @@ struct HipMtpRuntime::Impl {
         r.output=device(owner->view(HipMtpBuffer::fused_wide));return r;
     }
     MtpNativeContext context(std::uint64_t position) const {return {&owner->model(),&owner->plan(),&owner->tensors(),owner.get(),position};}
+    // Stage gate of the current chain step: the head's cut word while this chain armed a device cut, else nullptr.
+    // Only chain steps carry it (verify, prime and cache rows of the same session stay ungated).
+    const std::uint32_t* step_halt() const {return cs.device_cut && draft?draft->armed_halt():nullptr;}
     void preflight(std::uint64_t position,std::uint32_t token,bool already_admitted=false,bool cache_only=false) const {
         require(!broken && !active && !current_hip_launch_context(),"MTP native input requires one healthy idle host protocol");
         std::optional<HipMtpResources::NativeValidationScope> local_validation;
@@ -489,14 +492,15 @@ struct HipMtpRuntime::Impl {
             draft->begin_chain();
             // FAST/TURBO confidence depth on a greedy head without a host keep callback: the head decides the
             // cut on the device (same rule and order as chain_after_step's host branch, MtpDraftCut).
-            // STRIX_MTP_DEVICE_CUT=0 keeps the host wait per step. STRIX_MTP_DEVICE_CUT_AHEAD (default 1): after
-            // launching step k the host waits for step k - ahead (or a cut) only, so the GPU always holds queued work;
-            // after a cut at most `ahead` further steps run, their head and argmax exiting at entry. An ahead of the
-            // chain depth or more removes every wait (one read at chain_finish).
+            // STRIX_MTP_DEVICE_CUT=0 keeps the host wait per step. Every stage of the steps after a cut exits at entry
+            // on the cut word (step_halt), so queued steps past a cut cost only their launches.
+            // STRIX_MTP_DEVICE_CUT_AHEAD: after launching step k the host waits for step k - ahead (or a cut) only.
+            // Default (0): the chain depth, i.e. no wait inside the chain and one read at chain_finish; 1..16 keeps a
+            // bounded lookahead.
             static const bool device_cut=envcfg::flag("STRIX_MTP_DEVICE_CUT",true);
-            static const auto cut_ahead=static_cast<std::uint32_t>(std::clamp(envcfg::integer("STRIX_MTP_DEVICE_CUT_AHEAD",1),1,16));
+            static const auto cut_ahead_setting=envcfg::integer("STRIX_MTP_DEVICE_CUT_AHEAD",0);
             cs.device_cut=device_cut && confidence_depth.enabled() && !sampler && !keep_drafting;
-            cs.cut_ahead=cut_ahead;
+            cs.cut_ahead=spec::mtp_device_cut_ahead(cut_ahead_setting,depth);
             if(cs.device_cut) {
                 cs.cut=spec::make_mtp_draft_cut(true,confidence_depth.threshold(),min_probability,depth);
                 draft->arm_cut(cs.cut,stream);
@@ -520,12 +524,13 @@ struct HipMtpRuntime::Impl {
             const bool device_draft=cs.device_draft;
             const auto k=cs.k;
             {
-                const auto c=context(next_source+k);
+                auto c=context(next_source+k);c.halt=step_halt();
                 if(!k) launch_hip_mtp_embedding(c,checkpoint.pending,stream);
                 else if(k<=cs.lookup_prefix.size()) launch_hip_mtp_embedding(c,cs.lookup_prefix[k-1U],stream);
                 else launch_hip_mtp_embedding_device(c,draft->device_token(k-1U),stream);
-                if(!forms.fusion) launch_hip_mtp_input_fusion(fusion(),stream);
-                else launch_hip_mtp_input_fusion_draft(fusion(),stream);
+                auto input=fusion();input.halt=c.halt;
+                if(!forms.fusion) launch_hip_mtp_input_fusion(input,stream);
+                else launch_hip_mtp_input_fusion_draft(input,stream);
                 stage_mark(0);
                 hyper(c,MtpHyperRole::attention,stream);stage_mark(1);
                 launch_hip_mtp_indexer(c,stream);stage_mark(2);
@@ -536,10 +541,13 @@ struct HipMtpRuntime::Impl {
                 launch_hip_mtp_route(c,stream);stage_mark(6);
                 if(!forms.moe) {
                     launch_hip_mtp_shared_expert(c,stream);launch_hip_mtp_routed_experts(c,stream);launch_hip_mtp_moe_combine(c,stream);
-                } else launch_hip_mtp_fast_moe(fast_moe(),stream);
+                } else {auto moe=fast_moe();moe.halt=c.halt;launch_hip_mtp_fast_moe(moe,stream);}
                 stage_mark(7);
                 launch_hip_mtp_inject(c,MtpInjectRole::mlp,stream);stage_mark(8);
-                copy(owner->view(HipMtpBuffer::wide_current),owner->view(HipMtpBuffer::wide_next));stage_mark(9);
+                // Armed: the gated publish kernel (same bytes); unarmed keeps the stream copy.
+                if(c.halt) launch_hip_mtp_publish_next_rows(std::span<const MtpNativeContext>(&c,1),stream);
+                else copy(owner->view(HipMtpBuffer::wide_current),owner->view(HipMtpBuffer::wide_next));
+                stage_mark(9);
                 if(k<cs.lookup_prefix.size()) {
                     // This step only builds the causal state for the next input.
                     draft->record_token(k,cs.lookup_prefix[k]);
@@ -578,7 +586,7 @@ struct HipMtpRuntime::Impl {
                 // A cut published by the head stops further launches; launched steps past it exit on the device
                 // word. With steps 0..k launched, the host waits for step k - ahead (a head step) or a cut before
                 // launching step k + 1, while steps up to k stay queued. chain_finish folds the final depth in.
-                if(cs.k<cs.requested && cs.k>cs.cut_ahead) {
+                if(spec::mtp_device_cut_waits(cs.cut_ahead,cs.k,cs.requested)) {
                     const auto checked=cs.k-1U-cs.cut_ahead;
                     if(checked>=cs.lookup_prefix.size())
                         draft->wait_step_or_cut(checked,batch_stream?static_cast<void*>(batch_stream):owner->stream());
@@ -1369,8 +1377,9 @@ void HipMtpRuntime::draft_batch_launch(std::span<HipMtpRuntime* const> rows,void
             auto& p=*rows[r]->impl_;
             require(p.active && p.batch_stream==static_cast<hipStream_t>(stream) && p.draft && p.forms.all() && !p.sampler &&
                 !p.cs.device_draft && !p.cs.stop && p.cs.k<p.cs.requested && p.cs.k==k,"MTP draft batch row is not an entered open chain at this step");
-            contexts.push_back(p.context(p.next_source+k));
-            fusion.push_back(p.fusion());moe.push_back(p.fast_moe());
+            contexts.push_back(p.context(p.next_source+k));contexts.back().halt=p.step_halt();
+            fusion.push_back(p.fusion());fusion.back().halt=contexts.back().halt;
+            moe.push_back(p.fast_moe());moe.back().halt=contexts.back().halt;
             if(k) tokens[r]=p.draft->device_token(k-1U); else values[r]=p.checkpoint.pending;
             heads[r]=p.draft.get();hidden[r]=p.cs.hidden;
         }

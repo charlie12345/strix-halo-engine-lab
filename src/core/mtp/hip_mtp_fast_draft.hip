@@ -1,6 +1,7 @@
 #include "strix/hip_check.hpp"
 #include "strix/hip_qwen_dpp_reduce.hpp"
 #include "strix/spec/mtp/hip_mtp_fast_draft.hpp"
+#include "strix/spec/mtp/hip_mtp_stage_gate.hpp"
 #include <cstdlib>
 #include <hip/hip_fp16.h>
 #include <hip/hip_ext.h>
@@ -65,6 +66,9 @@ __device__ __forceinline__ float dot8(const unsigned char* row,unsigned feature,
 }
 template<class S,bool Q4>
 __device__ __forceinline__ void mtp_fast_gate_up_body(const HipMtpFastMoeViews& v) {
+    // Stage gate (rows: v is views[blockIdx.z], so each token block exits on its own cut word). A cut launch
+    // exits before the route check: it neither reads nor sets the status word.
+    if(mtp_stage_halted(v.halt)) return;
     constexpr unsigned hidden=S::hidden,inter=S::inter,experts=S::experts,slots=S::slots,routed=S::routed;
     constexpr unsigned gate_row_bytes=S::template gate_row_bytes<Q4>;
     const unsigned slot=blockIdx.y,wave=threadIdx.x/32U,lane=threadIdx.x%32U,row=blockIdx.x*waves+wave;
@@ -119,6 +123,7 @@ __device__ __forceinline__ void mtp_fast_down_body(const HipMtpFastMoeViews& v) 
     __shared__ float act[slots*inter];
     __shared__ float weight[slots];
     __shared__ const unsigned char* rows[slots];
+    if(mtp_stage_halted(v.halt)) return; // stage gate, before the status load
     if(*v.status) return;
     for(unsigned i=threadIdx.x;i<slots*inter;i+=32U*W) act[i]=v.workspace[i];
     if(threadIdx.x<slots) {
@@ -145,7 +150,8 @@ template<class S,bool Q4,unsigned W=waves>
 __global__ __launch_bounds__(32U*W) void mtp_fast_down_rows(HipMtpFastMoeRows v) {mtp_fast_down_body<S,Q4,W>(v.views[blockIdx.z]);}
 template<bool InBf16,bool OutBf16,bool Q4=false>
 __global__ __launch_bounds__(256) void mtp_draft_q8_gemv(const void* input,const unsigned char* q8,std::uint32_t width,
-    std::uint32_t rows,void* output) {
+    std::uint32_t rows,void* output,const std::uint32_t* halt) {
+    if(mtp_stage_halted(halt)) return;
     const unsigned lane=threadIdx.x%32U,row=blockIdx.x*waves+threadIdx.x/32U;
     if(row>=rows) return;
     const auto* r=q8+static_cast<std::uint64_t>(row)*(width/32U)*block_bytes<Q4>;
@@ -203,6 +209,10 @@ template<bool InBf16> __device__ __forceinline__ void load8(const void* input,un
 // Tokens come in groups of Count per block (blockIdx.y = group of `total` tokens), bounding the accumulators.
 template<bool InBf16,bool OutBf16,bool Q4,unsigned Count>
 __global__ __launch_bounds__(256) void mtp_draft_q8_gemv_rows(HipMtpDraftGemvRows g,std::uint32_t width,unsigned total) {
+    {   // Stage gate: the block's token group exits only when every token of it has cut.
+        const unsigned group=blockIdx.y*Count;
+        if(mtp_stage_rows_halted(g.halt+group,total-group<Count?total-group:Count)) return;
+    }
     const unsigned lane=threadIdx.x%32U,output=blockIdx.x*waves+threadIdx.x/32U;
     if(output>=g.first[g.segments]) return;
     const unsigned first=blockIdx.y*Count,valid=total-first<Count?total-first:Count;
@@ -306,14 +316,14 @@ const void* hip_mtp_draft_q4(const void* q8) noexcept {
     return nullptr;
 }
 void launch_hip_mtp_draft_q8_gemv(const void* input,bool input_bf16,const void* q8,std::uint32_t width,
-    std::uint32_t rows,void* output,bool output_bf16,void* stream,bool any_order) {
+    std::uint32_t rows,void* output,bool output_bf16,void* stream,bool any_order,const std::uint32_t* halt) {
     if(!input || !q8 || !output || !stream || !rows || !width || width%32U ||
        reinterpret_cast<std::uintptr_t>(input)%(input_bf16?16U:4U) || reinterpret_cast<std::uintptr_t>(q8)%2U)
         throw std::invalid_argument("MTP draft Q8 GEMV views are invalid");
     const auto s=static_cast<hipStream_t>(stream);const dim3 grid((rows+waves-1U)/waves);
     const auto start=[&](auto kernel,const unsigned char* w) {
-        if(any_order) hipExtLaunchKernelGGL(kernel,grid,dim3(256),0,s,nullptr,nullptr,hipExtAnyOrderLaunch,input,w,width,rows,output);
-        else hipLaunchKernelGGL(kernel,grid,dim3(256),0,s,input,w,width,rows,output);
+        if(any_order) hipExtLaunchKernelGGL(kernel,grid,dim3(256),0,s,nullptr,nullptr,hipExtAnyOrderLaunch,input,w,width,rows,output,halt);
+        else hipLaunchKernelGGL(kernel,grid,dim3(256),0,s,input,w,width,rows,output,halt);
     };
     if(const auto* q4=static_cast<const unsigned char*>(hip_mtp_draft_q4(q8))) {
         if(input_bf16 && output_bf16) start(mtp_draft_q8_gemv<true,true,true>,q4);

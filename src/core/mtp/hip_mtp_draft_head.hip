@@ -3,6 +3,7 @@
 #include "strix/hip_check.hpp"
 #include "strix/hip_qwen_dpp_reduce.hpp"
 #include "strix/spec/mtp/hip_mtp_draft_head.hpp"
+#include "strix/spec/mtp/hip_mtp_stage_gate.hpp"
 #include "strix/hip_lm_head_launcher.hpp"
 #include "strix/q8_0_rule.hpp"
 #include <hip/hip_fp16.h>
@@ -31,7 +32,7 @@ struct Reply {std::uint32_t tokens[max_slots];std::uint32_t status;float probabi
     float runner_up[max_slots];std::uint32_t cut;};
 // Armed cut of one chain: `halt` is the device copy of Reply::cut; head and argmax launches of the
 // chain exit at entry once it is set (a previous launch of the stream stored it). Disarmed: halt == nullptr.
-__device__ __forceinline__ bool draft_halted(const std::uint32_t* halt) {return halt && *halt;}
+__device__ __forceinline__ bool draft_halted(const std::uint32_t* halt) {return mtp_stage_halted(halt);}
 void require(bool ok,const char* message) {if(!ok) throw std::invalid_argument(message);}
 using strix::hip_check;
 __device__ float block_sum(float* values,float value) {
@@ -401,6 +402,7 @@ void HipMtpDraftHead::arm_cut(const spec::MtpDraftCut& cut,void* stream) {
     hip_check(hipMemsetAsync(p.halt,0,sizeof(std::uint32_t),p.stream),"MTP draft cut word reset");
     p.cut=cut;
 }
+const std::uint32_t* HipMtpDraftHead::armed_halt() const {return impl_->armed_halt();}
 std::uint32_t HipMtpDraftHead::cut() const {return __atomic_load_n(&impl_->reply->cut,__ATOMIC_ACQUIRE);}
 void HipMtpDraftHead::launch(const std::uint16_t* hidden,std::uint32_t step,void* stream) {
     auto& p=*impl_;
@@ -409,7 +411,8 @@ void HipMtpDraftHead::launch(const std::uint16_t* hidden,std::uint32_t step,void
         hipLaunchKernelGGL(draft_q4_head,dim3((p.rows+7U)/8U),dim3(256),0,p.stream,hidden,p.compact,p.config.hidden_size/32U,p.rows,p.logits,
             static_cast<const std::uint32_t*>(p.armed_halt()));
         hip_check(hipGetLastError(),"MTP draft Q4 head");
-    } else launch_hip_q8_head_rows(hidden,p.config.full?static_cast<const void*>(p.head):p.compact,p.config.hidden_size,p.rows,p.logits,stream);
+    } else launch_hip_q8_head_rows(hidden,p.config.full?static_cast<const void*>(p.head):p.compact,p.config.hidden_size,p.rows,p.logits,stream,
+        p.armed_halt());
     if(p.runner_logits) {
         p.runner_rows[step]=p.rows;
         hip_check(hipMemcpyAsync(p.runner_logits+static_cast<std::uint64_t>(step)*p.capacity,p.logits,p.rows*sizeof(float),

@@ -249,6 +249,72 @@ constexpr LauncherRef cuda_decode_down_combine_tail_nvfp4{"strix::moe_core::micr
     "src/moe_core/microscaled_r1.hpp", "r1.k8.conv4_residual", 1U};
 constexpr LauncherRef cuda_decode_down_combine_tail_mxfp8{"strix::moe_core::microscaled_r1::launch_down_combine_tail",
     "src/moe_core/microscaled_r1.hpp", "r1.k8.conv4_residual", 1U};
+constexpr LauncherRef hip_decode_embedding_bf16{"strix::core::enqueue_hip_bf16_embedding_rows",
+    "src/core/hip_bf16_embedding_rows.hpp", "bf16", 1U};
+constexpr LauncherRef hip_decode_rms_f32{"strix::ops::norm::rmsnorm_kernel",
+    "src/ops/norm/norm_device.hpp", "fp32_gain.256", 1U};
+constexpr LauncherRef hip_decode_rows_bf16{"strix::core::fma_rows::enqueue_bf16_rows",
+    "src/core/fma_bf16_rows.hpp", "tight.fp32_store", 1U};
+constexpr LauncherRef hip_decode_rows_heads_q8{"strix::q8_rows::launch_heads_f32",
+    "src/hip_q8_rows_sites.hpp", "heads.f32", 1U};
+constexpr LauncherRef hip_decode_head_q8{"strix::q8_rows::launch",
+    "src/hip_q8_rows_gemv.hpp", "linear_f32", 1U};
+constexpr LauncherRef hip_decode_head_bf16_softcap{"strix::core::enqueue_bf16_softcap_head",
+    "src/core/bf16_lm_head.hpp", "bf16.softcap", 1U};
+constexpr LauncherRef hip_decode_message_rms{"strix::core::residual_mix::launch_normalize",
+    "src/core/residual_mix.hpp", "r1", 1U};
+constexpr LauncherRef hip_decode_bank_mix{"strix::core::residual_mix::launch_mix",
+    "src/core/residual_mix.hpp", "bank_softmax.r1", 1U};
+constexpr LauncherRef hip_decode_bank_controller{"strix::core::residual_mix::launch_controller",
+    "src/core/residual_mix.hpp", "r1", 1U};
+constexpr LauncherRef hip_decode_mix_add{"strix::core::residual_mix::launch_add",
+    "src/core/residual_mix.hpp", "r1", 1U};
+constexpr LauncherRef hip_decode_mix_add_round{"strix::core::residual_mix::launch_add",
+    "src/core/residual_mix.hpp", "r1.round_bf16", 1U};
+constexpr LauncherRef hip_decode_convolution{"strix::core::causal_conv::launch_with_store",
+    "src/core/short_convolution.hpp", "r1", 1U};
+constexpr LauncherRef hip_decode_kv_append{"strix::attn_core::enqueue_prepared_gqa_glue",
+    "src/attn_core/prepared_gqa_glue_hip.hpp", "conv4.clip.kv_append", 1U};
+constexpr LauncherRef hip_decode_prepared_gqa{"strix::attn_core::enqueue_prepared_gqa_forward",
+    "src/attn_core/prepared_gqa.hpp", "step", 1U};
+constexpr LauncherRef hip_decode_route_wave{"strix::moe_core::enqueue_route_wave",
+    "src/moe_core/route_wave_kernel.hpp", "r1", 1U};
+constexpr LauncherRef hip_decode_gate_up_microscaled{"strix::moe_core::microscaled_r1::enqueue_gate_up",
+    "src/moe_core/microscaled_r1.hpp", "r1.k8", 1U};
+constexpr LauncherRef hip_decode_down_combine_microscaled{"strix::moe_core::microscaled_r1::enqueue_down_combine",
+    "src/moe_core/microscaled_r1.hpp", "r1.k8", 1U};
+constexpr LauncherRef hip_decode_gate_up_q4k_a8{"strix::moe_q4k_a8::enqueue_probe",
+    "src/hip_moe_q4k_a8_probe.hip", "c1", 1U};
+constexpr LauncherRef hip_decode_down_q4k_a8{"strix::moe_q4k_a8::enqueue_down_rawdots",
+    "src/hip_moe_q4k_a8_probe.hip", "c1.quantize_rawdots", 1U};
+constexpr LauncherRef hip_decode_moe_combine{"strix::moe_core::enqueue_combine",
+    "src/moe_core/route_wave_kernel.hpp", "bf16_steps", 1U};
+constexpr LauncherRef hip_decode_hc_mixes{"strix::core::hc::enqueue_mixes",
+    "src/core/hc_core.hpp", "f32_fn", 1U};
+constexpr LauncherRef hip_decode_hc_collapse{"strix::core::hc::enqueue_collapse",
+    "src/core/hc_core.hpp", "f32", 1U};
+constexpr LauncherRef hip_decode_hc_expand{"strix::core::hc::enqueue_expand",
+    "src/core/hc_core.hpp", "f32", 1U};
+constexpr LauncherRef hip_decode_rope{"strix::ops::rope::launch",
+    "src/ops/rope/rope_device.hpp", "bf16_round", 1U};
+constexpr LauncherRef hip_decode_group_select{"strix::attn_core::group_select::enqueue_select",
+    "src/attn_core/group_select_kernel.hpp", "position_rows", 1U};
+constexpr LauncherRef hip_decode_sparse_flash{"strix::attn_core::sparse::launch_flash_rows",
+    "src/attn_core/sparse_flash_wmma.hpp", "mla.list", 1U};
+constexpr LauncherRef hip_decode_window_flash{"strix::attn_core::sparse::launch_flash_rows",
+    "src/attn_core/sparse_flash_wmma.hpp", "mla.window", 1U};
+constexpr LauncherRef hip_decode_round_bf16{"strix::ops::glu::launch_epilogue",
+    "src/ops/glu/glu_device.hpp", "round_bf16", 1U};
+constexpr LauncherRef hip_decode_sigmoid_gate{"strix::ops::glu::launch_sigmoid_gate",
+    "src/ops/glu/glu_device.hpp", "declared_exp.round_bf16", 1U};
+constexpr LauncherRef hip_decode_swiglu{"strix::ops::glu::launch_swiglu",
+    "src/ops/glu/glu_device.hpp", "declared_exp.round_bf16", 1U};
+constexpr LauncherRef hip_decode_engram_prep{"strix::engram::hip::enqueue_row_prep",
+    "src/engram/hip/row_kernel.hpp", "head_rms_bf16", 1U};
+constexpr LauncherRef hip_decode_engram_inject{"strix::engram::hip::enqueue_inject",
+    "src/engram/hip/inject_kernel.hpp", "normalized_bf16", 1U};
+constexpr LauncherRef hip_decode_greedy{"strix::enqueue_hip_greedy_rows",
+    "src/hip_generation_output.hip", "index", 1U};
 
 constexpr KernelEntry cuda_entries[] = {
     instance<OperandClass::f32_fma, RowsClass::r1, cuda_dense_rows>(
@@ -628,6 +694,76 @@ constexpr KernelEntry hip_entries[] = {
         graph::Op::elementwise, "act.swiglu", {"", 0U}, device::ArchMask::gfx1151, "hip-gfx1151-pointwise-swiglu-v1", true),
     instance<OperandClass::f32_fma, RowsClass::tall, hip_swiglu>(
         graph::Op::elementwise, "act.swiglu", {"", 0U}, device::ArchMask::gfx1151, "hip-gfx1151-pointwise-swiglu-v1", true),
+    instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_embedding_bf16, unpriced_single_launch, no_workspace>(
+        graph::Op::gather, "embedding", {"plain.bf16", 1U}, device::ArchMask::gfx1151, "hip-gfx1151-embedding-bf16-r1-v1", true),
+    instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_rms_f32, unpriced_single_launch, no_workspace>(
+        graph::Op::norm, "norm.rms", {"plain.f32", 1U}, device::ArchMask::gfx1151, "hip-gfx1151-norm-rms-f32-gain-r1-v1", true),
+    instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_rows_bf16, unpriced_single_launch, no_workspace>(
+        graph::Op::linear, "rows.fma_bf16", {"plain.bf16", 1U}, device::ArchMask::gfx1151, "hip-gfx1151-dense-rows-fma-bf16-r1-v1", true),
+    instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_rows_heads_q8, unpriced_single_launch, no_workspace>(
+        graph::Op::linear, "rows.heads", {"gguf.q8_0", 1U}, device::ArchMask::gfx1151, "hip-gfx1151-dense-rows-heads-q8-r1-v1", true),
+    instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_head_q8, unpriced_single_launch, no_workspace>(
+        graph::Op::head, "head.rows", {"gguf.q8_0", 1U}, device::ArchMask::gfx1151, "hip-gfx1151-head-rows-q8-r1-v1", true),
+    instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_head_bf16_softcap, unpriced_single_launch, no_workspace>(
+        graph::Op::head, "head.bf16_softcap", {"plain.bf16", 1U}, device::ArchMask::gfx1151, "hip-gfx1151-head-bf16-softcap-r1-v1", true),
+    instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_message_rms, unpriced_single_launch, no_workspace>(
+        graph::Op::norm, "message_rms", {"", 0U}, device::ArchMask::gfx1151, "hip-gfx1151-mix-message-rms-r1-v1", true),
+    instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_bank_mix, unpriced_single_launch, no_workspace>(
+        graph::Op::mix, "residual_bank", {"plain.f32", 1U}, device::ArchMask::gfx1151, "hip-gfx1151-mix-residual-bank-r1-v1", true),
+    instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_bank_controller, unpriced_single_launch, no_workspace>(
+        graph::Op::mix, "message_bank", {"", 0U}, device::ArchMask::gfx1151, "hip-gfx1151-mix-message-bank-r1-v1", true),
+    instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_mix_add, unpriced_single_launch, no_workspace>(
+        graph::Op::combine, "residual.add_mix", {"", 0U}, device::ArchMask::gfx1151, "hip-gfx1151-mix-add-r1-v1", true),
+    instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_mix_add_round, unpriced_single_launch, no_workspace>(
+        graph::Op::combine, "residual.add_round_bf16", {"", 0U}, device::ArchMask::gfx1151, "hip-gfx1151-mix-add-round-bf16-r1-v1", true),
+    instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_convolution, unpriced_single_launch, no_workspace>(
+        graph::Op::elementwise, "conv4", {"", 0U}, device::ArchMask::gfx1151, "hip-gfx1151-conv4-r1-v1", true),
+    instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_kv_append, unpriced_single_launch, no_workspace>(
+        graph::Op::elementwise, "conv4.clip.kv_append", {"", 0U}, device::ArchMask::gfx1151, "hip-gfx1151-prepared-gqa-kv-append-r1-v1", true),
+    instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_prepared_gqa, unpriced_single_launch, no_workspace>(
+        graph::Op::attend, "prepared_gqa", {"", 0U}, device::ArchMask::gfx1151, "hip-gfx1151-prepared-gqa-r1-v1", true),
+    instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_route_wave, unpriced_single_launch, no_workspace>(
+        graph::Op::route, "top_k", {"", 0U}, device::ArchMask::gfx1151, "hip-gfx1151-route-wave-top-k-r1-v1", true),
+    instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_gate_up_microscaled, unpriced_single_launch, no_workspace>(
+        graph::Op::linear, "microscaled.packed_gate_up.k8", {"nvidia.nvfp4", 1U}, device::ArchMask::gfx1151, "hip-gfx1151-packed-microscaled-gate-up-k8-r1-v1", true),
+    instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_gate_up_microscaled, unpriced_single_launch, no_workspace>(
+        graph::Op::linear, "microscaled.packed_gate_up.k8", {"block.mxfp8.e4m3-e8m0.g32", 1U}, device::ArchMask::gfx1151, "hip-gfx1151-packed-microscaled-gate-up-k8-r1-v1", true),
+    instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_down_combine_microscaled, unpriced_single_launch, no_workspace>(
+        graph::Op::combine, "microscaled.packed_down_combine.k8", {"nvidia.nvfp4", 1U}, device::ArchMask::gfx1151, "hip-gfx1151-packed-microscaled-down-combine-k8-r1-v1", true),
+    instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_down_combine_microscaled, unpriced_single_launch, no_workspace>(
+        graph::Op::combine, "microscaled.packed_down_combine.k8", {"block.mxfp8.e4m3-e8m0.g32", 1U}, device::ArchMask::gfx1151, "hip-gfx1151-packed-microscaled-down-combine-k8-r1-v1", true),
+    instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_gate_up_q4k_a8, unpriced_single_launch, no_workspace>(
+        graph::Op::linear, "q4k_a8.gate_up", {"gguf.q4_k", 1U}, device::ArchMask::gfx1151, "hip-gfx1151-q4k-a8-gate-up-r1-v1", true),
+    instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_down_q4k_a8, unpriced_single_launch, no_workspace>(
+        graph::Op::linear, "q4k_a8.down", {"gguf.q4_k", 1U}, device::ArchMask::gfx1151, "hip-gfx1151-q4k-a8-down-r1-v1", true),
+    instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_moe_combine, unpriced_single_launch, no_workspace>(
+        graph::Op::combine, "moe.bf16_steps", {"", 0U}, device::ArchMask::gfx1151, "hip-gfx1151-moe-combine-bf16-steps-r1-v1", true),
+    instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_hc_mixes, unpriced_single_launch, no_workspace>(
+        graph::Op::mix, "hyper_connection", {"plain.f32", 1U}, device::ArchMask::gfx1151, "hip-gfx1151-hc-mixes-r1-v1", true),
+    instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_hc_collapse, unpriced_single_launch, no_workspace>(
+        graph::Op::combine, "hc.collapse", {"", 0U}, device::ArchMask::gfx1151, "hip-gfx1151-hc-collapse-r1-v1", true),
+    instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_hc_expand, unpriced_single_launch, no_workspace>(
+        graph::Op::combine, "hc.expand", {"", 0U}, device::ArchMask::gfx1151, "hip-gfx1151-hc-expand-r1-v1", true),
+    instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_rope, unpriced_single_launch, no_workspace>(
+        graph::Op::elementwise, "rope", {"", 0U}, device::ArchMask::gfx1151, "hip-gfx1151-rope-bf16-r1-v1", true),
+    instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_group_select, unpriced_single_launch, no_workspace>(
+        graph::Op::select, "group_top_k", {"", 0U}, device::ArchMask::gfx1151, "hip-gfx1151-group-select-r1-v1", true),
+    instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_sparse_flash, unpriced_single_launch, no_workspace>(
+        graph::Op::attend, "mla.sparse", {"", 0U}, device::ArchMask::gfx1151, "hip-gfx1151-mla-sparse-flash-r1-v1", true),
+    instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_window_flash, unpriced_single_launch, no_workspace>(
+        graph::Op::attend, "mla.window", {"", 0U}, device::ArchMask::gfx1151, "hip-gfx1151-mla-window-flash-r1-v1", true),
+    instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_round_bf16, unpriced_single_launch, no_workspace>(
+        graph::Op::elementwise, "round_bf16", {"", 0U}, device::ArchMask::gfx1151, "hip-gfx1151-round-bf16-r1-v1", true),
+    instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_sigmoid_gate, unpriced_single_launch, no_workspace>(
+        graph::Op::elementwise, "sigmoid_gate", {"", 0U}, device::ArchMask::gfx1151, "hip-gfx1151-sigmoid-gate-bf16-r1-v1", true),
+    instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_swiglu, unpriced_single_launch, no_workspace>(
+        graph::Op::elementwise, "act.swiglu.bf16", {"", 0U}, device::ArchMask::gfx1151, "hip-gfx1151-swiglu-bf16-r1-v1", true),
+    instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_engram_prep, unpriced_single_launch, no_workspace>(
+        graph::Op::elementwise, "engram.row_prep", {"", 0U}, device::ArchMask::gfx1151, "hip-gfx1151-engram-row-prep-r1-v1", true),
+    instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_engram_inject, unpriced_single_launch, no_workspace>(
+        graph::Op::inject, "engram.normalized_bf16", {"", 0U}, device::ArchMask::gfx1151, "hip-gfx1151-engram-inject-r1-v1", true),
+    instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_greedy, unpriced_single_launch, no_workspace>(
+        graph::Op::argmax, "greedy", {"", 0U}, device::ArchMask::gfx1151, "hip-gfx1151-greedy-index-r1-v1", true),
 };
 // END D4 INSTANCES
 

@@ -31,6 +31,9 @@ inline constexpr bool lookup = true;
 inline constexpr bool mtp = true;
 } // namespace policy
 } // namespace drafter
+namespace exec {
+inline constexpr std::string_view spec = "spec/hy4-flash.toml";
+} // namespace exec
 namespace moe {
 namespace prefill_operands {
 inline constexpr std::size_t count = 2;

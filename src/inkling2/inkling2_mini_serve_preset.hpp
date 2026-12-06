@@ -87,10 +87,22 @@ inline constexpr std::array<sp::Member, 23> kTurboWideMembers{{
 // Plain decode (drafter or speculation off): SP4 attention projections, output gate and head (the gate arm,
 // band-checked at load) in place of the W6 attention images. gfx1151 C1 6.4K, same binary: plain 43.4 (W6) -> 46.0
 // tok/s, while the speculative round loses with SP4 attention (94.5 -> 81.1 tok/s), so only the plain set binds it.
-inline constexpr std::array<sp::Member, 3> kTurboWidePlainMembers{{
+// The SP4 projections refill their weight ring after the stage's WMMAs, and the SP4 output projection carries its round,
+// post convolution, residual add and next readout (+ RMS) as one launch (both bit-equal to the separate schedule).
+// sp3-short: SP3 experts (when STRIX_MOE_EXPERTS_SP3=1 selects them) decode on the short register-WMMA program with
+// their own N128 image; a no-op on NVFP4 experts.
+// residual-split: the one-row residual readouts / transitions on the split schedule (same bits).
+inline constexpr std::array<sp::Member, 8> kTurboWidePlainMembers{{
     {"w6-tiled-attention", "STRIX_INK_W6_TILED_ATTENTION", "0"},
     {"w6-register-b", "STRIX_INK_W6_REGISTER_B", "0"},
     {"sp4-attn-gate", "STRIX_INK_LOWBIT_HEAD", "sp4t-attn-gate"},
+    {"sp4-refill-after", "STRIX_HIP_SP4_REFILL_AFTER", "1"},
+    {"sp4-row-tail", "STRIX_HIP_SP4_ROW_TAIL", "1"},
+    {"sp3-short", "STRIX_HIP_MOE_SP3_SHORT", "1"},
+    // Attention: sliding visits run 16 key splits x 8 KV heads. The E4M3 visit ring (STRIX_HIP_DECODE_FP8_RING) is
+    // one-lane only and stays an explicit switch.
+    {"step-splits", "STRIX_HIP_DECODE_STEP_SPLITS", "16"},
+    {"residual-split", "STRIX_HIP_RESIDUAL_SPLIT", "1"},
 }};
 inline constexpr std::string_view kTurboWideLowBitHead = "sp4t";
 // The SP4 gate arm: when a preset binds it, the load checks its measured band and requires its pack (preset_gate).

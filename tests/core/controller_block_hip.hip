@@ -334,6 +334,93 @@ bool bench(unsigned rows, std::mt19937& random, bool exact_wide = false) {
     return good;
 }
 
+// One-launch controller site (block::enqueue_site, blockIdx.z = stream) of 1 and 3 one-row streams against
+// block::enqueue of each stream (two launches): every output row bitwise, twice (the counters return to zero). Then a
+// no-model latency of the site launch (us per launch, launch gap included). Returns false on a mismatch.
+bool site_case(unsigned count, Kind kind, std::mt19937& random, bool time_it) {
+    std::vector<void*> owned;
+    const auto keep = [&](auto* p) {
+        owned.push_back(p);
+        return p;
+    };
+    const bool edge = kind != Kind::random;
+    block::Streams ref{}, site{};
+    ref.count = site.count = count;
+    std::vector<float*> out_ref(count), out_site(count);
+    const std::size_t scratch_elements = block::scratch_elements_for(1U, kWidth);
+    bool good = true;
+    for (unsigned z = 0; z < count; ++z) {
+        block::Args a{};
+        a.raw = keep(upload(make_rows(1U, kind, 3.0F, random)));
+        a.bank0 = keep(upload(make_rows(1U, kind, 1.5F, random)));
+        a.bank1 = keep(upload(make_rows(1U, kind, 1.5F, random)));
+        a.query = keep(upload(make_rows(1U, Kind::random, 0.2F, random)));
+        a.down = keep(upload(bf16_weights(std::size_t{kRank} * 2U * kWidth, random, 0.05F, edge)));
+        a.forget = keep(upload(bf16_weights(std::size_t{kWidth} * kRank, random, 0.2F, edge)));
+        a.gain = keep(upload(bf16_weights(std::size_t{kWidth} * kRank, random, 0.2F, edge)));
+        a.scale = keep(upload(bf16_weights(kWidth, random, 1.0F, edge)));
+        a.rows = 1U;
+        a.width = kWidth;
+        a.rank = kRank;
+        a.operand_epsilon = 1e-6F;
+        a.norm_epsilon = 1e-6F;
+        a.round_operands = a.round_latent = true;
+        a.scratch_elements = scratch_elements;
+        float *o0 = nullptr, *o1 = nullptr, *s0 = nullptr, *s1 = nullptr;
+        good = good && ok(hipMalloc(&o0, kWidth * sizeof(float))) && ok(hipMalloc(&o1, kWidth * sizeof(float))) &&
+               ok(hipMalloc(&s0, scratch_elements * sizeof(float))) &&
+               ok(hipMalloc(&s1, scratch_elements * sizeof(float)));
+        owned.insert(owned.end(), {o0, o1, s0, s1});
+        ref.args[z] = a;
+        ref.args[z].output = out_ref[z] = o0;
+        ref.args[z].scratch = s0;
+        site.args[z] = a;
+        site.args[z].output = out_site[z] = o1;
+        site.args[z].scratch = s1;
+    }
+    unsigned* counters = nullptr;
+    good = good && ok(hipMalloc(&counters, block::kMaxStreams * sizeof(unsigned))) &&
+           ok(hipMemset(counters, 0, block::kMaxStreams * sizeof(unsigned)));
+    owned.push_back(counters);
+    std::size_t bad = 0;
+    for (unsigned z = 0; good && z < count; ++z) good = ok(block::enqueue(ref.args[z], nullptr));
+    for (int launch = 0; launch < 2; ++launch) {
+        for (unsigned z = 0; good && z < count; ++z) good = ok(hipMemset(out_site[z], 0x5A, kWidth * sizeof(float)));
+        good = good && ok(block::enqueue_site(site, counters, nullptr)) &&
+               ok(hipDeviceSynchronize());
+        std::vector<float> a(kWidth), b(kWidth);
+        for (unsigned z = 0; good && z < count; ++z) {
+            good = ok(hipMemcpy(a.data(), out_ref[z], kWidth * sizeof(float), hipMemcpyDeviceToHost)) &&
+                   ok(hipMemcpy(b.data(), out_site[z], kWidth * sizeof(float), hipMemcpyDeviceToHost));
+            bad += kWidth - identical(a, b, kind == Kind::nonfinite);
+        }
+        std::vector<unsigned> c(count, 1U);
+        good = good && ok(hipMemcpy(c.data(), counters, count * sizeof(unsigned), hipMemcpyDeviceToHost));
+        for (const unsigned v : c) bad += v != 0U ? 1U : 0U;
+    }
+    std::printf("controller-site streams %u kind %d: %s (%zu mismatching values)\n", count, static_cast<int>(kind),
+                good && bad == 0 ? "ok" : "FAIL", bad);
+    if (good && time_it) {
+        constexpr int kLaunches = 1000;
+        hipEvent_t start{}, stop{};
+        (void)hipEventCreate(&start);
+        (void)hipEventCreate(&stop);
+        for (int i = 0; i < 20; ++i) (void)block::enqueue_site(site, counters, nullptr);
+        (void)hipEventRecord(start, nullptr);
+        for (int i = 0; i < kLaunches; ++i) (void)block::enqueue_site(site, counters, nullptr);
+        (void)hipEventRecord(stop, nullptr);
+        (void)hipEventSynchronize(stop);
+        float ms = 0.0F;
+        (void)hipEventElapsedTime(&ms, start, stop);
+        (void)hipEventDestroy(start);
+        (void)hipEventDestroy(stop);
+        std::printf("controller-site timing streams %u: %.2f us per launch\n", count,
+                    static_cast<double>(ms * 1000.0F / kLaunches));
+    }
+    for (void* p : owned) (void)hipFree(p);
+    return good && bad == 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -357,6 +444,9 @@ int main(int argc, char** argv) {
         std::printf("controller-fused rows %u: identical %zu/%zu\n", rows, same, total);
         if (!good || same != total) ++failures;
     }
+    for (const unsigned count : {1U, 3U})
+        for (const Kind kind : {Kind::random, Kind::edge, Kind::nonfinite})
+            if (!site_case(count, kind, random, kind == Kind::random)) ++failures;
     if (failures == 0) std::printf("controller-fused: PASS\n");
     else std::printf("controller-fused: FAIL (%d row counts)\n", failures);
     return failures == 0 ? 0 : 1;

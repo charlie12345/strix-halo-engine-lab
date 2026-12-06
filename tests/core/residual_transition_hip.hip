@@ -392,6 +392,102 @@ bool run_rows_case(unsigned width, unsigned banks, unsigned queries, unsigned ro
     return bad == 0;
 }
 
+// Split schedule (launch_transition_split): the same images as launch_transition (or launch_mix, no norm) of the same
+// one-row arguments, bitwise, on two successive launches (the counter returns to zero, as a graph replay needs it).
+struct SplitCase {
+    const char* name;
+    unsigned width, banks, queries, norm_mask;
+    bool gain_on_first, normalized, specials;
+};
+
+struct SplitDevice {
+    unsigned* counter{};
+    float* partials{};
+    mix::SplitScratch scratch() const { return {counter, partials}; }
+};
+
+bool run_split_case(const SplitCase& c, const SplitDevice& split, std::uint32_t seed, hipStream_t stream) {
+    const Case test{c.name, c.width, c.banks, c.queries, Prologue::none, c.norm_mask, c.gain_on_first, c.normalized,
+                    c.specials};
+    std::mt19937 random(seed);
+    const std::size_t width = test.width;
+    std::vector<std::vector<float>> bank_rows;
+    for (unsigned b = 0; b < test.banks; ++b) bank_rows.push_back(values(width, random, 2.0F, test.specials));
+    const auto rhs = values(width, random, 2.0F, test.specials);
+    auto* queries = upload(values(std::size_t{test.queries} * width, random, 0.25F, test.specials));
+    auto* gain = upload(gains(std::size_t{test.queries} * width, random));
+    Arm one = make_arm(bank_rows, rhs, test.queries, width);
+    Arm many = make_arm(bank_rows, rhs, test.queries, width);
+    if (!queries || !gain || !valid(one) || !valid(many)) return false;
+    const auto one_args = bind(test, one, queries, gain);
+    const auto many_args = bind(test, many, queries, gain);
+    if (!mix::split_admits(many_args, split.scratch())) {
+        std::printf("residual transition hip split %s: FAIL (admission)\n", c.name);
+        return false;
+    }
+    const bool any_norm = mix::norm_count(one_args) != 0U;
+    std::size_t bad = 0;
+    for (int launch = 0; launch < 2; ++launch) {
+        const bool launched = ok(any_norm ? mix::launch_transition(one_args, stream) : mix::launch_mix(one_args.mix, stream)) &&
+                              ok(mix::launch_transition_split(many_args, split.scratch(), stream)) &&
+                              ok(hipStreamSynchronize(stream));
+        if (!launched) {
+            std::printf("residual transition hip split %s: FAIL (launch)\n", c.name);
+            return false;
+        }
+        unsigned counter = 1U;
+        if (!ok(hipMemcpy(&counter, split.counter, sizeof counter, hipMemcpyDeviceToHost)) || counter != 0U) ++bad;
+        for (unsigned q = 0; q < test.queries; ++q) {
+            bad += mismatches(download(one.outputs[q], width), download(many.outputs[q], width));
+            bad += mismatches(download(one.normed[q], width), download(many.normed[q], width));
+        }
+    }
+    std::printf("residual transition hip split %s: %s (%zu mismatching values)\n", c.name, bad == 0 ? "ok" : "FAIL", bad);
+    return bad == 0;
+}
+
+// No-model latency of the decode shapes: back-to-back launches of the one-block and split schedules (us per launch,
+// launch gap included in both). Informational; prints, never fails.
+void time_split(const SplitDevice& split, hipStream_t stream) {
+    struct Shape { const char* name; unsigned banks, queries, norm_mask; };
+    const Shape shapes[] = {{"transition 2 banks 1q", 2, 1, 1}, {"transition 5 banks 1q", 5, 1, 1},
+                            {"transition 4 banks 3q", 4, 3, 7}, {"readout 3 banks 1q", 3, 1, 0},
+                            {"readout 4 banks 3q", 4, 3, 0}};
+    for (const auto& s : shapes) {
+        const Case test{s.name, 2304, s.banks, s.queries, Prologue::none, s.norm_mask, true, false, false};
+        std::mt19937 random(77);
+        std::vector<std::vector<float>> bank_rows;
+        for (unsigned b = 0; b < test.banks; ++b) bank_rows.push_back(values(2304, random, 2.0F, false));
+        auto* queries = upload(values(std::size_t{test.queries} * 2304, random, 0.25F, false));
+        auto* gain = upload(gains(std::size_t{test.queries} * 2304, random));
+        Arm arm = make_arm(bank_rows, bank_rows[0], test.queries, 2304);
+        const auto args = bind(test, arm, queries, gain);
+        float us[2]{};
+        for (int form = 0; form < 2; ++form) {
+            constexpr int kLaunches = 2000;
+            hipEvent_t start{}, stop{};
+            (void)hipEventCreate(&start);
+            (void)hipEventCreate(&stop);
+            const auto launch = [&] {
+                if (form == 1) return mix::launch_transition_split(args, split.scratch(), stream);
+                return s.norm_mask != 0U ? mix::launch_transition(args, stream) : mix::launch_mix(args.mix, stream);
+            };
+            for (int i = 0; i < 50; ++i) (void)launch();
+            (void)hipEventRecord(start, stream);
+            for (int i = 0; i < kLaunches; ++i) (void)launch();
+            (void)hipEventRecord(stop, stream);
+            (void)hipEventSynchronize(stop);
+            float ms = 0.0F;
+            (void)hipEventElapsedTime(&ms, start, stop);
+            us[form] = ms * 1000.0F / kLaunches;
+            (void)hipEventDestroy(start);
+            (void)hipEventDestroy(stop);
+        }
+        std::printf("residual transition hip split timing %s: one-block %.2f us, split %.2f us per launch\n", s.name,
+                    static_cast<double>(us[0]), static_cast<double>(us[1]));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -423,6 +519,27 @@ int main() {
     for (const unsigned rows : {2U, 3U, 65U, 398U, 934U}) pass = run_rows_case(2304U, 3U, 1U, rows, false, seed++, stream) && pass;
     pass = run_rows_case(2304U, 4U, 3U, 398U, true, seed++, stream) && pass;
     pass = run_rows_case(2304U, 8U, 1U, 129U, true, seed++, stream) && pass;
+    SplitDevice split{};
+    pass = ok(hipMalloc(&split.counter, sizeof(unsigned))) && ok(hipMemset(split.counter, 0, sizeof(unsigned))) &&
+           ok(hipMalloc(&split.partials, mix::kSplitPartials * sizeof(float))) && pass;
+    const SplitCase split_cases[] = {
+        {"2 banks 1 query", 2304, 2, 1, 0x1, true, false, false},
+        {"3 banks", 2304, 3, 1, 0x1, true, false, false},
+        {"5 banks", 2304, 5, 1, 0x1, true, false, false},
+        {"4 banks 3 queries", 2304, 4, 3, 0x7, true, false, false},
+        {"readout only 3 banks", 2304, 3, 1, 0x0, true, false, false},
+        {"readout only 4 banks 3 queries", 2304, 4, 3, 0x0, true, false, false},
+        {"some queries normed, no gain", 2304, 3, 3, 0x5, false, false, false},
+        {"normalized banks", 2304, 4, 2, 0x3, true, true, false},
+        {"normalized readout only", 2304, 2, 1, 0x0, true, true, false},
+        {"register limit 4096, 8 banks", 4096, 8, 2, 0x3, true, false, false},
+        {"odd width", 1001, 3, 1, 0x1, true, false, false},
+        {"narrow width", 100, 2, 1, 0x1, true, false, false},
+        {"more queries than banks", 2304, 2, 5, 0x1F, true, false, false},
+        {"non-finite values", 2304, 4, 3, 0x7, true, false, true},
+    };
+    for (const auto& c : split_cases) pass = run_split_case(c, split, seed++, stream) && pass;
+    time_split(split, stream);
     std::printf("residual transition hip: %s\n", pass ? "PASS" : "FAIL");
     return pass ? 0 : 1;
 }

@@ -398,6 +398,39 @@ struct PackedOperand<MatrixFormat::sp3> {
         return load_chunk<Aligned>(row_address(logical_row), k);
     }
 
+    // One lane's K64 run for the register-decode schedules: four K16 magnitude dwords, the 64 sign bits and the two
+    // scale bytes of its K32 groups. take_fragment(i) yields exactly load_tile16(row, k + 16 i) (fixed register window).
+    static constexpr unsigned kStageColumns = 64U;
+    static constexpr bool kSp3Run = true;
+    struct Tile64 {
+        std::uint32_t low[4];
+        std::uint32_t sign[2];
+        std::uint32_t scales;
+
+        STRIX_MICROSCALED_HD Tile16 take_fragment(unsigned index) {
+            const Tile16 tile{low[0], sign[0] & 0xFFFFU,
+                              static_cast<std::uint8_t>(scales >> (8U * (index * kTileColumns / Storage::group)))};
+            low[0] = low[1];
+            low[1] = low[2];
+            low[2] = low[3];
+            sign[0] = (sign[0] >> 16U) | (sign[1] << 16U);
+            sign[1] >>= 16U;
+            return tile;
+        }
+    };
+
+    // Contiguous SP3 rows (52-byte superblocks, any alignment); k_start a multiple of 64.
+    STRIX_MICROSCALED_HD Tile64 load_tile64(std::size_t logical_row, std::size_t k_start) const {
+        const auto* block = row_address(logical_row) + (k_start / Storage::elements) * Storage::bytes;
+        const auto j = static_cast<unsigned>(k_start % Storage::elements);
+        Tile64 tile;
+        for (unsigned i = 0; i < 4U; ++i) tile.low[i] = load_u32(block + j / 4U + 4U * i);
+        for (unsigned i = 0; i < 2U; ++i) tile.sign[i] = load_u32(block + Storage::elements / 4U + j / 8U + 4U * i);
+        tile.scales = unsigned{Storage::scale_byte(block, j / Storage::group)} |
+                      (unsigned{Storage::scale_byte(block, j / Storage::group + 1U)} << 8U);
+        return tile;
+    }
+
     struct Table {
         std::uint32_t codes;
         int base;

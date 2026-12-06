@@ -1469,6 +1469,13 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-decode-split-fill-tests)
     add_test(NAME strix-decode-split-fill-tests COMMAND strix-decode-split-fill-tests)
     set_tests_properties(strix-decode-split-fill-tests PROPERTIES LABELS "cpu;attn")
+    # TURBO plain decode attention: contiguous E4M3 ring pages, 8-bit KV decode vs BF16, step key splits.
+    add_executable(strix-fp8-ring-decode-tests tests/fp8_ring_decode_tests.cpp)
+    target_include_directories(strix-fp8-ring-decode-tests PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src)
+    target_compile_features(strix-fp8-ring-decode-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-fp8-ring-decode-tests)
+    add_test(NAME strix-fp8-ring-decode-tests COMMAND strix-fp8-ring-decode-tests)
+    set_tests_properties(strix-fp8-ring-decode-tests PROPERTIES LABELS "cpu;attn")
     # Qwen decode on the shared prepared BF16 core: route selection, admission, slot / page bindings, lever identities.
     add_executable(strix-qwen35-decode-attn-core-tests tests/qwen35_decode_attn_core_tests.cpp)
     target_include_directories(strix-qwen35-decode-attn-core-tests PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src)
@@ -5066,6 +5073,18 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         target_link_libraries(strix-hip-sp4-rows-tests PRIVATE strix-weight "${STRIX_HIP_RUNTIME_LIBRARY}")
         strix_target_warnings(strix-hip-sp4-rows-tests)
         add_test(NAME strix-hip-sp4-rows-tests COMMAND strix-hip-sp4-rows-tests)
+        # SP4 output projection with its store tail (refill policy, round + conv/add + readout/RMS epilogue) == the
+        # separate launches, bitwise; the Inkling 2 Mini HIP engine's floating-point options.
+        add_executable(strix-hip-sp4-row-tail-test tests/core/sp4_row_tail_hip.hip)
+        set_target_properties(strix-hip-sp4-row-tail-test PROPERTIES
+            HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        target_include_directories(strix-hip-sp4-row-tail-test PRIVATE include src "${STRIX_HIP_INCLUDE_DIR}")
+        target_compile_options(strix-hip-sp4-row-tail-test PRIVATE -O3 ${STRIX_HIP_WAVE32_FLAG} -ffp-contract=off
+            -fno-fast-math -fdenormal-fp-math=ieee -fhip-fp32-correctly-rounded-divide-sqrt)
+        target_link_libraries(strix-hip-sp4-row-tail-test PRIVATE strix-weight strix_tiled_core
+            "${STRIX_HIP_RUNTIME_LIBRARY}")
+        strix_target_warnings(strix-hip-sp4-row-tail-test)
+        add_test(NAME strix-hip-sp4-row-tail-test COMMAND strix-hip-sp4-row-tail-test)
         # F9 recur: the rows launch against single-row step launches (padded strides, distinct gate rows); GPU run lanes only.
         add_executable(strix-hip-recur-gated-delta-rows-tests tests/recur_gated_delta_rows_hip_tests.hip)
         set_target_properties(strix-hip-recur-gated-delta-rows-tests PROPERTIES

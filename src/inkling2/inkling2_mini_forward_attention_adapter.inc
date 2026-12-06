@@ -79,6 +79,25 @@ struct MiniResidentGqaBackend : Base {
     }
 
 #if defined(__HIPCC__)
+    // The output stage's store tail on a resident SP4 output projection (enqueue_prepared_gqa_output_tail): the one
+    // launch core::try_enqueue_resident_sp4_row_tail makes for the list linear() would launch, with the bits of
+    // linear() + round() + the tail's launches. BF16 views keep the base's tight-rows tail.
+    using Base::linear_tail;
+    using Base::linear_tail_admits;
+    bool linear_tail_admits(const float* input, unsigned width, unsigned rows,
+                            std::span<const core::ResidentRowProjection> views) const {
+        return core::sp4_row_tail_enabled() && !integer_dense && !tensor_layer && rows == 1U && views.size() == 1U &&
+               core::resident_sp4_row_tail_admits(input, width, views.front(), lowbit_arithmetic, sp4_split_k);
+    }
+    template <class Tail>
+    Status linear_tail(const float* input, unsigned width, unsigned rows,
+                       std::span<const core::ResidentRowProjection> views, const Tail& tail) const {
+        if (!linear_tail_admits(input, width, rows, views)) return invalid;
+        const auto launched = core::try_enqueue_resident_sp4_row_tail(input, width, views.front(), tail, this->stream,
+                                                                      lowbit_arithmetic, sp4_split_k);
+        return launched ? *launched : invalid;
+    }
+
     std::optional<Status> try_grouped_linear(
         unsigned width, std::span<const core::InputRowProjection<MiniAttentionLinear>> members) const {
         if (integer_dense || tensor_layer) return std::nullopt;

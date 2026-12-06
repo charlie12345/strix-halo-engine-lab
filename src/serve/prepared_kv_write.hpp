@@ -165,7 +165,8 @@ template <class VisitCache>
 #if defined(__HIPCC__)
     if (cache.pages && failure && cache.slots != 0U && (cache.wrapped || position < cache.slots) &&
         cache.pages.block_rows == attn::kv_grouped_rows::page_rows_for(cache.form) &&
-        paged_kv::hip_visit_store_enabled(cache.form, head_width)) {
+        paged_kv::hip_glue_store_enabled(cache.form, head_width,
+                                         attn::kv_grouped_rows::is_contiguous_ring(cache.pages, cache.keys))) {
         return {{nullptr, nullptr, cache.slots, cache.wrapped, failure}, false, {cache.pages, cache.form}};
     }
 #else

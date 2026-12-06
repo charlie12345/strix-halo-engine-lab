@@ -114,6 +114,18 @@ inline unsigned lane_key_splits(unsigned position, unsigned window, unsigned fil
     return decode_key_partition(position, window, fill).splits;
 }
 
+// Split count of a captured one-row step flash (PreparedBf16StepPolicy) under the TURBO step splits
+// (attn.hip.decode-step-splits@1): `fill` is the captured split count, the live row takes min(fill, its 16-key tiles,
+// 16) splits of the flash's ceil(tiles / splits) share. fill 0 (or more than one row) keeps small_row_key_splits.
+#if defined(__HIPCC__) || defined(__CUDACC__)
+__host__ __device__
+#endif
+inline unsigned step_key_splits(unsigned position, unsigned rows, unsigned window, unsigned fill) {
+    if (fill == 0U || rows != 1U) return small_row_key_splits(position, rows, window);
+    const unsigned tiles = (position >> 4U) - (mask::window_lo(position, window) >> 4U) + 1U;
+    return ::strix::attn::split_fill::position_splits(tiles, fill);
+}
+
 // Grid depth of a sequence window of `rows` consecutive positions under the batch split planner (0 = incumbent).
 inline unsigned sequence_lane_key_splits(unsigned first_position, unsigned rows, unsigned window, unsigned fill) {
     unsigned splits = 1U;

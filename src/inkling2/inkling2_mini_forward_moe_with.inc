@@ -77,8 +77,16 @@
             moe_core::grouped_microscaled::hip_target_schedule(incumbent_grouped, wide_grouped_decode_.register_wmma),
             rows, format, workspace, wide_grouped_decode_, prefill_phase,
             iu4 || (wide_grouped_decode_.uses_hip_fp16() && route_prune_) || (integer_ && integer_->moe_active(integer_kind_)));
-        const auto schedule = program.schedule;
-        const bool grouped_decode = incumbent_grouped || program.fp16();
+        auto schedule = program.schedule;
+        // SP3 format trait of the short program (STRIX_HIP_MOE_SP3_SHORT): SP3 banks with their N128 image decode on
+        // the short register-WMMA program (BF16 arithmetic) in place of the packed rows route.
+        if (weights_.sp3_experts() && decode && !prefill_phase &&
+            workspace.sparse_pretile.format == weight::microscaled::MatrixFormat::sp3 &&
+            moe_core::grouped_microscaled::register_wmma::sp3_short_enabled())
+            schedule = mini_grouped::bind_short_schedule<MiniMoeConfig>(
+                moe_core::grouped_microscaled::Schedule::sparse_decode, rows, format, workspace);
+        const bool sp3_short = schedule == moe_core::grouped_microscaled::Schedule::short_wmma && weights_.sp3_experts();
+        const bool grouped_decode = incumbent_grouped || program.fp16() || sp3_short;
         workspace.arithmetic = program.arithmetic;
         wide_grouped_width_receipt_.observe(wide_grouped_decode_, rows, decode, prefill_phase,
                                             route_.packed_moe, grouped_decode, program.fp16());
@@ -138,7 +146,7 @@
                                              route_ksplit_ ? moe_core::RouteProjection::cta_per_expert
                                                  : moe_core::RouteProjection::wave_per_expert};
         // Deferred: the resident route hook launches it (with the sparse plan as its epilogue when admitted).
-        const bool defer_route = MiniGroupedRoute::enabled() && !gate_route_tap_ && !weights_.sp3_experts() &&
+        const bool defer_route = MiniGroupedRoute::enabled() && !gate_route_tap_ && (!weights_.sp3_experts() || sp3_short) &&
             format != weight::microscaled::MatrixFormat::affine4 && grouped_route.admits();
         const auto fused_route = defer_route ? std::optional<hipError_t>{hipSuccess}
                                              : grouped_route.enqueue(stream_);
@@ -152,7 +160,9 @@
         if (weights_.sp3_experts())
             check(enqueue_mini_hip_resident_moe_for<MiniMoeSp3Config>(layer, rows, input, logits, bias, output, buffers,
                                                                       matrices, csr, planned, workspace, stream_,
-                                                                      gate_route_tap_));
+                                                                      gate_route_tap_, {}, {}, schedule,
+                                                                      sp3_short && fused_route.has_value(),
+                                                                      sp3_short && defer_route ? &grouped_route : nullptr));
         else if (format == weight::microscaled::MatrixFormat::affine4)
             check(enqueue_mini_hip_resident_moe_for<MiniMoeAffine4Config>(layer, rows, input, logits, bias, output,
                                                                         buffers, matrices, csr, planned, workspace,

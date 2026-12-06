@@ -133,7 +133,13 @@ int main() {
         const auto e = server_shape(env, "hip", std::nullopt, false, false, std::nullopt, true);
         check(c.exported == d.exported && c.exported == s.exported && c.receipt == s.receipt && e.exported == s.exported,
               "plain set: CLI --speculation off = --dflash off = server (flag or environment off)");
-        check(c.exported.size() == members.size(), "plain set replaces members, adds none");
+        std::size_t plain_only = 0;
+        for (const auto& member : plain) {
+            bool listed = false;
+            for (const auto& base : members) listed = listed || base.env == member.env;
+            plain_only += listed ? 0U : 1U;
+        }
+        check(c.exported.size() == members.size() + plain_only, "plain set replaces members, adds its own levers");
         for (const auto& member : plain)
             check(c.exported.at(std::string(member.env)) == member.value &&
                       c.receipt.find(" " + std::string(member.env) + "=" + std::string(member.value) + "(preset)") !=

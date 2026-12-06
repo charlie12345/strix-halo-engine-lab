@@ -29,6 +29,15 @@
 
 Each fold keeps the reply bits of the separate launches and has a switch to turn it off: `STRIX_HIP_TAIL_READOUT` (the next residual readout as the O-projection tail's last-block epilogue; the epilogue also stores the next layer-input norm), `STRIX_HIP_CONTROLLER_SITE` (the one-row controller site q/k/v + down -> gate as one launch), `STRIX_INK_HIP_RMS_SET` (the norms of one site as one launch; prefill), `STRIX_SCREENED_HEAD_PICK_FOLD` (the screened head pick in pass 2), `STRIX_HEAD_RESCORE_SELECT_FOLD` (the rescore select in its histogram), `STRIX_HEAD_RESCORE_SCATTER_FOLD` (the rescore scatter as the pass-2 epilogue) and `STRIX_HIP_EMBED_NORM_FOLD` (the decode embedding gather as the embed-norm prologue). `=0` restores the separate launch.
 
+### Inkling 2 Mini HIP split residual schedule (turbo-wide plain, same bits)
+
+`STRIX_HIP_RESIDUAL_SPLIT=1` runs the one-row decode residual readout and the read+norm transition on eight workgroups
+(`core::residual_mix::launch_transition_split`): each workgroup reduces the virtual lanes `l == g (mod 8)` of the
+one-block halving tree, a grid barrier publishes the partial slots and every workgroup finishes the last three levels
+in the same order, so the stored rows equal the one-block launch bitwise (HIP transition fixture).
+The turbo-wide plain set binds it (same token ids as off); `=0` restores the one-block launches. Being bit-equal, it
+may also serve FAST and EXACT once their identity runs are recorded.
+
 ### FP8 attention tail guard
 
 The shared `live_tile_keys` guard bounds valid positions before reading an aligned E4M3 shadow tile. Its host oracle covers stale finite scales and nonfinite tail bytes. Device conformance and binding to the launched attention paths are pending.

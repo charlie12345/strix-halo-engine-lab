@@ -626,6 +626,7 @@ void prefill_hc_fold_host_test(const strix::ModelContract& model) {
 
     KnownRuntimeFixture f(model, false, false, 8U, false, KnownWindowOutputPolicy::all_rows, true);
     KnownPrefillRequest request;
+    request.compact_prefill_storage_built = true;  // model the storage build, as the other request fixtures here do
     request.logical_rows = 32U;
     request.output_policy = KnownWindowOutputPolicy::terminal_row;
     request.rows_hyper_mix = request.combine_inject_rows = true;
@@ -646,11 +647,14 @@ void prefill_hc_fold_host_test(const strix::ModelContract& model) {
     auto full = tiles;
     for (auto& e : full) e.preflight = &recording_full_preflight;
     auto stateful = steps;
-    const auto combine = std::find_if(stateful.begin(), stateful.end(), [](const auto& step) {
-        return step.op == SerialOp::moe_combine;
-    });
-    if (combine == stateful.end()) throw std::logic_error("fixture is missing a MoE boundary");
-    const auto first = static_cast<std::size_t>(combine - stateful.begin());
+    // A MoE boundary whose next layer opens with its HC mixer: the layer before a PLE layer is followed by the
+    // stateful PLE step instead, which never folds.
+    std::size_t first = stateful.size();
+    for (std::size_t i = 0; i + 2U < stateful.size() && first == stateful.size(); ++i)
+        if (stateful[i].op == SerialOp::moe_combine && stateful[i + 1U].op == SerialOp::mlp_inject &&
+            (stateful[i + 2U].op == SerialOp::attn_hyper_mix || stateful[i + 2U].op == SerialOp::final_hyper_mix))
+            first = i;
+    if (first == stateful.size()) throw std::logic_error("fixture is missing a foldable MoE boundary");
     const auto all = [](std::size_t) { return true; };
     expect(prefill_fold_steps(steps, first, true, true, all) == 2U &&
         prefill_fold_steps(steps, first, true, true, [first](auto i) { return i != first + 2U; }) == 0U,
@@ -1774,8 +1778,10 @@ void known_prefill_issue758_tests(const strix::ModelContract& model) {
     constexpr std::uint64_t G=1ULL<<30, per_row=998400U;
     const auto request=[](std::uint32_t rows,std::uint64_t budget,bool exact) {
         // The command-line owner's field order (apps/hip_decode_token_main.cpp, known_prefill_plan).
-        return strix::KnownPrefillRequest{rows,true,true,true,false,strix::KnownWindowOutputPolicy::terminal_row,budget,G,
+        strix::KnownPrefillRequest q{rows,true,true,true,false,strix::KnownWindowOutputPolicy::terminal_row,budget,G,
             true,true,true,true,true,false,exact,true};
+        q.compact_prefill_storage_built=true;  // the storage build, as the other request fixtures here
+        return q;
     };
     const auto rejection=[&](const strix::KnownPrefillRequest& q) -> std::string {
         try { (void)strix::compile_known_prefix_prefill(model,fixture.serial,fixture.manifest,fixture.access,q); }

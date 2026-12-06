@@ -157,11 +157,28 @@ struct Builder {
 };
 
 // Prompt-route operands of a contract laid out like the converter's output (beta/alpha F32 like the q4_k pack).
-ModelManifest prompt_manifest(const ModelContract& c, std::uint64_t beta_rows_override = 0) {
+// hc: also the typed Q8 hyper-connection chain (Q8_0 up/down, F32 inject; tests/qwen_lever_capability_tests.cpp layout),
+// so the capability prompt route admits the HC family.
+ModelManifest prompt_manifest(const ModelContract& c, std::uint64_t beta_rows_override = 0, bool hc = false) {
     const auto g = KnownWindowGeometry::of(c);
     Builder b;
+    const auto hc_width = c.hidden_size * c.hc_count;
+    const auto add_hc = [&](const std::string& stem, bool inject) {
+        b.q8m(stem + "up.weight", c.hc_lowrank, hc_width);
+        b.q8m(stem + "down.weight", hc_width, c.hc_lowrank);
+        if (inject) b.add(stem + "inject.weight", {hc_width, c.hc_count}, 0U, 4U * hc_width * c.hc_count);
+    };
     for (std::uint32_t l = 0; l < c.hidden_layers; ++l) {
         const auto p = "blk." + std::to_string(l) + ".";
+        if (hc) {
+            const auto hc_first = b.m.tensors.size();
+            add_hc(p + "hc_attn_", true);
+            add_hc(p + "hc_ffn_", true);
+            for (auto i = hc_first; i < b.m.tensors.size(); ++i) {
+                b.m.tensors[i].layer = l;
+                b.m.tensors[i].role = TensorRole::dense_projection;
+            }
+        }
         const auto first = b.m.tensors.size();
         if ((l + 1U) % c.full_attention_interval != 0U) {
             b.q8m(p + "attn_qkv.weight", g.hidden, g.gdn_qkv_rows());
@@ -187,6 +204,10 @@ ModelManifest prompt_manifest(const ModelContract& c, std::uint64_t beta_rows_ov
         b.q8m(p + "ffn_up_shexp.weight", g.hidden, g.shared_intermediate);
         b.q8m(p + "ffn_down_shexp.weight", g.shared_intermediate, g.hidden);
         b.add(p + "ffn_gate_inp_shexp.weight", {g.hidden}, 0U, 4U * g.hidden);
+    }
+    if (hc) {
+        add_hc("output_hc_", false);
+        b.m.tensors[b.m.tensors.size() - 2U].role = b.m.tensors.back().role = TensorRole::dense_projection;
     }
     b.q8m("output.weight", g.hidden, c.vocab_size);
     b.m.tensors.back().role = TensorRole::output_head;
@@ -578,7 +599,7 @@ int main() try {
             return r;
         };
         const gguf::FileInfo info;
-        const auto file = prompt_manifest(q4);
+        const auto file = prompt_manifest(q4, 0U, true);  // HC chain present: the fold and INT8 down can be admitted
         const PrefillCapabilities caps{true, true, true};
         constexpr std::uint32_t dense = strix::kFastPrefillCapGdn | strix::kFastPrefillCapQsa | strix::kFastPrefillCapShared;
         for (const std::string_view tier : {"exact", "fast", "turbo"}) {

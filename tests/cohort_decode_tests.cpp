@@ -338,8 +338,13 @@ void test_decode_regime_draft_cap() {
     struct RegimeBackend final : ProposalDepthFixture {
         explicit RegimeBackend(std::uint32_t width) : ProposalDepthFixture(width, 0U) {}
         std::uint32_t bind_decode_round(std::span<const std::uint32_t> active, std::uint32_t offered) override {
-            widest = std::max(widest, active.size());
+            round_width = active.size();
+            widest = std::max(widest, round_width);
             return active.size() > 8U ? 0U : offered;
+        }
+        void propose_round(std::span<const CohortProposal> proposals) override {
+            if (round_width == lanes()) full_width_proposals += proposals.size();
+            ProposalDepthFixture::propose_round(proposals);
         }
         void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
                     std::span<std::uint32_t> top) override {
@@ -347,7 +352,7 @@ void test_decode_regime_draft_cap() {
                 check(tokens.size() == groups.size(), "a target-only regime offers one row per lane");
             ProposalDepthFixture::verify(groups, tokens, top);
         }
-        std::size_t widest = 0U;
+        std::size_t round_width = 0U, widest = 0U, full_width_proposals = 0U;
     };
     for (const auto width : {8U, 9U, 16U, 17U, 64U}) {
         RegimeBackend backend(width);
@@ -373,7 +378,7 @@ void test_decode_regime_draft_cap() {
         for (const auto& result : results)
             check(result.error.empty() && result.ids == solo(requests.at(result.id), 97U),
                   "the per-round draft cap preserves every request's greedy IDs");
-        check((backend.proposed[0] != 0U) == (width == 8U), "only the C8 fixture opens draft rows");
+        check((backend.full_width_proposals != 0U) == (width == 8U), "only C8 drafts at full fixture width");
     }
 }
 

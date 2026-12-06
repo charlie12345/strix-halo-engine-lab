@@ -44,6 +44,25 @@ A lane the batch cannot run (sampled drafts, another kernel branch) drafts alone
 shared-execution witness records why (`draft_declines`). Use `STRIX_COHORT_DRAFT_BATCH=1` to
 request batched draft chains. `STRIX_MTP_DRAFT_BATCH=0|1` still decides every route.
 
+On the Qwen4-35B-A3B HIP shared HTTP cohort, `STRIX_SERVE_COHORT_REGIMES=on` forces
+the candidate policy for measurement. It offers batched MTP proposals at 2–8 greedy
+decode lanes, batches one target token per lane at 9–16 lanes, and runs one target
+forward through all lanes at 17–64. In that forward, every operator finishes all its
+tiles before the next operator starts. Current HIP operator limits still apply
+(16 sessions or 32 physical R2 rows per tile), so a C64 forward can launch four tiles
+per operator. The R2 padding never becomes a committed token.
+
+`STRIX_SERVE_COHORT_REGIMES=auto` uses `STRIX_SERVE_COHORT_REGIME_COSTS`, a comma-separated
+list of `width:incumbent_ns:candidate_ns` pairs. Supply conservative paired whole-decode
+costs per committed token for the same device, model, profile, context/workload and levers.
+Auto selects the candidate only if its cost is strictly lower at the exact live width.
+Unlisted widths and ties use the incumbent. The default is `off`. Baseline, cohorts
+containing sampled or constrained requests, the explicit HIP packed-slots path,
+and plain cohorts that cannot bind every R2 window use the incumbent route.
+`STRIX_COHORT_TRACE_STEPS=1` shows the selected regime on the pass line.
+`STRIX_COHORT_WIDE_LOG=2` shows the operator tiles. The HTTP slot and context limits
+still come from memory admission.
+
 The lane selector handles bindings whose speculative windows run one lane per forward.
 On bindings that expose the cap, set `STRIX_SERVE_LANE_SPEC_MAX_LIVE` at server start. Above the cap it runs a cohort
 round. With `CohortConfig::LaneSpeculation::select_by_live`, it measures

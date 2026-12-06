@@ -634,14 +634,20 @@ HipMtpGreedyCycleResult HipMtpGreedyRuntime::finish_cycle(const HipMtpTargetHidd
         host_phase_mark("9 cycle bookkeeping");
         i.mtp->set_reconciliation_rows(replay,out.final_target);
         i.next_device_seed=std::move(verified.device_seed);
-        if(i.next_device_seed.packet && verified.target_completion) {
-            auto& target=*verified.target_completion;
-            require(target.event && target.handle.valid() && target.position==initial.committed_session().next_position &&
-                target.handle.chunk_begin()==target.position,"MTP continuation target completion has a different frontier");
-            // The promoted tickets in replay/checkpoint pin the completed rows.
-            i.next_device_seed.target_event=std::move(target.event);
+        if(i.next_device_seed.packet) {
+            const auto context=std::min(i.resources.session_state_layout->context_tokens,
+                i.mtp->resources().model().effective_max_positions());
+            if(out.eos || out.terminal_budget || i.session->next_position>=context ||
+                out.final_target.source_position()>=i.mtp->resources().context_capacity()) {
+                std::exchange(i.next_device_seed,{}).collect_feedback();
+            } else if(verified.target_completion) {
+                auto& target=*verified.target_completion;
+                require(target.event && target.handle.valid() && target.position==initial.committed_session().next_position &&
+                    target.handle.chunk_begin()==target.position,"MTP continuation target completion has a different frontier");
+                // The promoted tickets in replay/checkpoint pin the completed rows.
+                i.next_device_seed.target_event=std::move(target.event);
+            }
         }
-        if(out.eos || out.terminal_budget) std::exchange(i.next_device_seed,{}).collect_feedback();
         i.mtp->defer_next_reconcile_completion(!verified.discarded_slot &&
             (((i.next_device_seed.input || i.next_device_seed.packet || mtp_device_handoff()) && !out.eos && !out.terminal_budget) || i.pack_reconcile));
         i.pack_reconcile=false;

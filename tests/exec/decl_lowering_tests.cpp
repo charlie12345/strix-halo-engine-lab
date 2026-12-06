@@ -50,7 +50,8 @@ std::size_t lowered(const fs::path& root, std::string_view name, std::size_t min
     const auto noop = [](const ex::LaunchBindingRequest&, const ex::LoweredStage&) { return ex::KernelBinding{}; };
     for (const auto& s : lowering.stages) {
         if (s.kind == ex::LowerKind::entry) binders.push_back({s.entry->launcher->symbol, s.entry->launcher->mode, noop});
-        if (s.kind == ex::LowerKind::native) binders.push_back({"native", s.op == gr::Op::copy ? "copy" : "clear", noop});
+        if (s.kind == ex::LowerKind::native)
+            binders.push_back({"native", s.op == gr::Op::copy ? "copy" : s.op == gr::Op::clear ? "clear" : "upload", noop});
     }
     check(ex::unbound_stages(lowering, {}).size() == entries + native, "unbound count without binders");
     check(ex::unbound_stages(lowering, binders).empty(), "every lowered stage has a binder");

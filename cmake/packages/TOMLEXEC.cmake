@@ -13,6 +13,11 @@ if(TARGET strix_model_decl AND TARGET strix_exec_catalog)
         strix_target_warnings(strix-exec-decl-lowering-tests)
         add_test(NAME strix-exec-decl-lowering-tests COMMAND strix-exec-decl-lowering-tests "${CMAKE_CURRENT_SOURCE_DIR}")
         set_tests_properties(strix-exec-decl-lowering-tests PROPERTIES LABELS "host;cpu;plan" TIMEOUT 30)
+        # Node tool (needs a checkpoint, no GPU): admits a spec against the pack's headers. Not a CTest.
+        add_executable(strix-exec-spec-pack-check tests/exec/spec_pack_check.cpp)
+        target_include_directories(strix-exec-spec-pack-check PRIVATE src)
+        target_link_libraries(strix-exec-spec-pack-check PRIVATE strix_exec_lowering strix-weight)
+        strix_target_warnings(strix-exec-spec-pack-check)
     endif()
 
     if(STRIX_ENABLE_HIP_RUNTIME)

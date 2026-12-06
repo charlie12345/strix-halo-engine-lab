@@ -5,6 +5,7 @@
 #include <cstring>
 using hipError_t = int;
 inline constexpr hipError_t hipSuccess = 0;
+inline constexpr hipError_t hipErrorOutOfMemory = 2;  // the HIP runtime value
 using hipStream_t = void*;
 enum hipStreamCaptureStatus { hipStreamCaptureStatusNone, hipStreamCaptureStatusActive };
 namespace prefill_mock {

@@ -15,6 +15,8 @@
 #include "strix/dist/communicator_hip.hpp"
 #include "strix/dist/gpu_direct.hpp"
 #include "strix/dist/host_copy.hpp"
+#include "strix/dist/peer_set.hpp"
+#include "strix/pair/gather_link.hpp"
 #include "strix/pair/segmented_merge.hpp"
 
 #include <algorithm>
@@ -64,6 +66,7 @@ class Counting final : public Transport {
     long seen_ = 0;
 public:
     std::atomic<std::uint64_t> sent{0};
+    std::vector<std::byte>* captured = nullptr;
     Counting(std::unique_ptr<Transport> inner, long corrupt_at, bool verifies)
         : inner_(std::move(inner)), corrupt_at_(corrupt_at), verifies_(verifies) {}
     bool verifies_delivery() const noexcept override { return verifies_ && inner_->verifies_delivery(); }
@@ -71,10 +74,12 @@ public:
     void receive(std::span<std::byte> b) override { inner_->receive(b); flip(b); }
     void exchange(std::span<const std::byte> out, std::span<std::byte> in) override {
         sent += out.size();
+        if (captured) captured->assign(out.begin(), out.end());
         inner_->exchange(out, in);
         flip(in);
     }
     std::string name() const override { return "memory-counting"; }
+    void abort(const std::string& reason) override { if (captured) inner_->abort(reason); }
 private:
     void flip(std::span<std::byte> b) {
         if (seen_++ == corrupt_at_) b[(b.size() - sizeof(Trailer)) / 3U] ^= std::byte{0x10};
@@ -479,6 +484,75 @@ void host_control_routing() {
     });
     expect(errors[0].empty() && errors[1].empty(), "chunked host control vs device round trip: " + errors[0] + " | " + errors[1]);
 }
+struct GatherOps {
+    using Stream = hipStream_t;
+    static Tag tag(std::uint64_t call) { return {std::uint32_t(TagKind::raw_slots), 0U, call}; }
+    static void sync(Stream stream) { (void)hipStreamSynchronize(stream); }
+};
+
+using MeshGather = strix::pair::MeshGatherLink<GatherOps, PeerSet>;
+using PairGather = strix::pair::GatherLink<GatherOps, Communicator, strix::pair::NoExchange>;
+using Frame = std::vector<std::byte>;
+
+std::vector<std::vector<Frame>> gather_loopback(std::uint32_t world, bool legacy) {
+    using Links = std::vector<std::unique_ptr<Communicator>>;
+    std::vector<Links> links(world);
+    std::vector<std::vector<Frame>> wire(world, std::vector<Frame>(world));
+    for (std::uint32_t rank = 0; rank < world; ++rank) {
+        for (auto peer = world - 1U; peer > rank; --peer) {
+            auto [left, right] = memory_pair();
+            const auto open = [&](std::uint32_t a, std::uint32_t b, std::unique_ptr<Transport> t) {
+                Group group{a, world, 41U, 17U};
+                if (!legacy) group.peer = b;
+                auto host = std::make_unique<Counting>(std::move(t), -1L, false);
+                host->captured = &wire[a][b];
+                links[a].push_back(std::make_unique<Communicator>(group, std::move(host), 64U));
+            };
+            open(rank, peer, std::move(left));
+            open(peer, rank, std::move(right));
+        }
+    }
+
+    const std::array<std::uint32_t, 4> joined{0x80000000U, 0x7fc00125U, 0U, 0x7f800000U};
+    std::vector<std::string> errors(world);
+    std::vector<std::jthread> workers;
+    for (std::uint32_t rank = 0; rank < world; ++rank) {
+        workers.emplace_back([&, rank] {
+            try {
+                std::vector<std::uint32_t> slots(world, 1U);
+                slots[rank] = joined[rank];
+                if (legacy) {
+                    PairGather gather(rank, strix::pair::GatherRoute::staged, links[rank].front().get(), nullptr);
+                    gather.gather(nullptr, slots.data(), sizeof(slots[0]), sizeof(slots[0]));
+                } else {
+                    PeerSet peers(rank, world, std::move(links[rank]));
+                    MeshGather gather(peers);
+                    gather.gather(nullptr, slots.data(), sizeof(slots[0]), sizeof(slots[0]));
+                    gather.finish(nullptr);
+                }
+                if (!std::equal(slots.begin(), slots.end(), joined.begin())) errors[rank] = "gather differs from the one-rank image";
+            } catch (const std::exception& e) { errors[rank] = e.what(); }
+        });
+    }
+    for (auto& worker : workers) worker.join();
+    for (const auto& error : errors) expect(error.empty(), "mesh gather: " + error);
+
+    for (std::uint32_t rank = 0; rank < world; ++rank) {
+        for_each_peer(rank, world, [&](std::uint32_t peer) {
+            auto& frame = wire[rank][peer];
+            constexpr auto bytes = sizeof(joined[0]);
+            expect(frame.size() == bytes + sizeof(Trailer), "mesh gather sends one payload and one trailer per edge");
+            if (frame.size() != bytes + sizeof(Trailer)) return;
+            Trailer sent;
+            std::memcpy(&sent, frame.data() + bytes, sizeof(sent));
+            expect(sent.rank == rank && sent.bytes == bytes && sent.plan == 17U && sent.epoch == 41U &&
+                   sent.tag == std::uint32_t(TagKind::raw_slots) && sent.request == 0U, "mesh gather trailer uses global rank");
+            std::fill_n(frame.data() + bytes + offsetof(Trailer, staged_ns), sizeof(sent.staged_ns), std::byte{0});
+        });
+    }
+    return wire;
+}
+
 void segmented_merge() {
     const std::array<unsigned, 2> ends{1, 3};
     const std::array<int, 3> original{2, 3, 5};
@@ -558,6 +632,10 @@ int main() {
     one_way_carry();
     host_control_routing();
     direct_chunk_overlap();
+    const auto legacy_wire = gather_loopback(2U, true);
+    expect(legacy_wire == gather_loopback(2U, false), "two-rank mesh and legacy gather have identical wire bytes except timestamps");
+    (void)gather_loopback(3U, false);
+    (void)gather_loopback(4U, false);
     segmented_merge();
     if (failures) {
         std::fprintf(stderr, "dist exchange contract: %d failure(s)\n", failures);

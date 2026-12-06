@@ -1,7 +1,7 @@
 #pragma once
 // Host collectives over N ranks (model- and vendor-agnostic): ordered all-gather and ordered all-reduce built from
 // pairwise symmetric exchanges, one per peer. Used for small host records (device facts, plan hashes, partial sums
-// of host reductions); device-side tensor collectives stay in dist::Communicator.
+// of host reductions). PeerSet uses the same schedule for device buffers.
 // - Schedule: every rank exchanges with its peers in ascending rank order. Each rank then walks the pairs that touch it
 //   in the global lexicographic order of pairs (min, max), so the globally smallest pending pair is the next exchange of
 //   both of its ranks and blocking (rendezvous) exchanges cannot deadlock for any N.
@@ -24,6 +24,22 @@ namespace strix::dist {
 // Symmetric exchange with one peer: sends `out`, receives the peer's record of the same size into `in`.
 using PeerExchange = std::function<void(std::uint32_t peer, std::span<const std::byte> out, std::span<std::byte> in)>;
 
+template<class Exchange>
+void for_each_peer(std::uint32_t rank, std::uint32_t world, Exchange&& exchange) {
+    for (std::uint32_t peer = 0; peer < world; ++peer)
+        if (peer != rank) exchange(peer);
+}
+
+template<class Add>
+#if defined(__HIPCC__) || defined(__CUDACC__)
+__host__ __device__
+#endif
+inline float fold_rank_order(const float* first, std::size_t stride, std::uint32_t world, Add add) {
+    float sum = *first;
+    for (std::uint32_t rank = 1; rank < world; ++rank) sum = add(sum, first[rank * stride]);
+    return sum;
+}
+
 // `all` holds world records of mine.size() bytes in rank order; all[rank] receives a copy of `mine`.
 inline void all_gather(std::uint32_t rank, std::uint32_t world, std::span<const std::byte> mine, std::span<std::byte> all,
                        const PeerExchange& exchange) {
@@ -31,19 +47,15 @@ inline void all_gather(std::uint32_t rank, std::uint32_t world, std::span<const 
     const auto size = mine.size();
     if (all.size() != size * world) throw std::invalid_argument("mesh: gather buffer is not world x record bytes");
     if (size != 0U) std::memcpy(all.data() + size * rank, mine.data(), size);
-    for (std::uint32_t peer = 0; peer < world; ++peer)
-        if (peer != rank) exchange(peer, mine, all.subspan(size * peer, size));
+    for_each_peer(rank, world, [&](std::uint32_t peer) { exchange(peer, mine, all.subspan(size * peer, size)); });
 }
 
 // Every rank ends with the same values: the rank-ordered left fold of the world partials.
 inline void all_reduce_ordered(std::uint32_t rank, std::uint32_t world, std::span<float> values, const PeerExchange& exchange) {
     std::vector<float> partials(values.size() * world);
     all_gather(rank, world, std::as_bytes(values), std::as_writable_bytes(std::span<float>(partials)), exchange);
-    for (std::size_t i = 0; i < values.size(); ++i) {
-        float sum = partials[i];
-        for (std::uint32_t r = 1; r < world; ++r) sum += partials[r * values.size() + i];
-        values[i] = sum;
-    }
+    for (std::size_t i = 0; i < values.size(); ++i)
+        values[i] = fold_rank_order(partials.data() + i, values.size(), world, std::plus<float>{});
 }
 
 // PeerExchange over one Transport per peer (peers[r]: the transport joining this rank to rank r; the own slot is

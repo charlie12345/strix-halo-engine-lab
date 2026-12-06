@@ -1,7 +1,7 @@
 # TOML spec execution: models/spec/*.toml lowered onto the backend catalogue (src/exec/lowering.cpp), the HIP stage
 # resolver (host) and the HIP executor of compiled spec programs (src/exec/executor_hip.hip).
 if(TARGET strix_model_decl AND TARGET strix_exec_catalog)
-    add_library(strix_exec_lowering STATIC src/exec/lowering.cpp src/exec/hip_stage_resolver.cpp)
+    add_library(strix_exec_lowering STATIC src/exec/lowering.cpp src/exec/hip_stage_resolver.cpp src/exec/hip_stage_binders.cpp)
     target_include_directories(strix_exec_lowering PUBLIC include PRIVATE src)
     target_link_libraries(strix_exec_lowering PUBLIC strix_exec_catalog strix_model_decl)
     strix_target_warnings(strix_exec_lowering)
@@ -13,6 +13,11 @@ if(TARGET strix_model_decl AND TARGET strix_exec_catalog)
         strix_target_warnings(strix-exec-decl-lowering-tests)
         add_test(NAME strix-exec-decl-lowering-tests COMMAND strix-exec-decl-lowering-tests "${CMAKE_CURRENT_SOURCE_DIR}")
         set_tests_properties(strix-exec-decl-lowering-tests PROPERTIES LABELS "host;cpu;plan" TIMEOUT 30)
+        # Node tool (needs a checkpoint, no GPU): admits a spec against the pack's headers. Not a CTest.
+        add_executable(strix-exec-spec-pack-check tests/exec/spec_pack_check.cpp)
+        target_include_directories(strix-exec-spec-pack-check PRIVATE src)
+        target_link_libraries(strix-exec-spec-pack-check PRIVATE strix_exec_lowering strix-weight)
+        strix_target_warnings(strix-exec-spec-pack-check)
     endif()
 
     if(STRIX_ENABLE_HIP_RUNTIME)
@@ -23,5 +28,16 @@ if(TARGET strix_model_decl AND TARGET strix_exec_catalog)
                               HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
         target_link_libraries(strix_exec_hip PUBLIC strix_exec_lowering "${STRIX_HIP_RUNTIME_LIBRARY}")
         strix_target_warnings(strix_exec_hip)
+        # hy4-flash binders: the forward's model views and kernels, compiled with the forward's numerics flags.
+        if(TARGET strix_hy4_hip)
+            add_library(strix_exec_hip_hy4 STATIC src/exec/hip_binders_hy4.hip)
+            target_include_directories(strix_exec_hip_hy4 PUBLIC include src)
+            set_target_properties(strix_exec_hip_hy4 PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON
+                                  HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+            target_compile_options(strix_exec_hip_hy4 PRIVATE ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off
+                -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee)
+            target_link_libraries(strix_exec_hip_hy4 PUBLIC strix_exec_hip strix_hy4_hip)
+            strix_target_warnings(strix_exec_hip_hy4)
+        endif()
     endif()
 endif()

@@ -2,10 +2,13 @@
 // hy4-flash and inkling2-mini resolves to a gfx1151 row bound to an existing shared launcher, a fused call or an
 // executor command; the inkling2 spec keeps the stage graph of its host parity fixture; the models name their spec.
 #include "exec/executor_hip.hpp"
+#include "exec/hip_stage_binders.hpp"
 #include "strix/exec/lowering.hpp"
 #include "strix/model_description.hpp"
 
+#include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
@@ -50,11 +53,31 @@ std::size_t lowered(const fs::path& root, std::string_view name, std::size_t min
     const auto noop = [](const ex::LaunchBindingRequest&, const ex::LoweredStage&) { return ex::KernelBinding{}; };
     for (const auto& s : lowering.stages) {
         if (s.kind == ex::LowerKind::entry) binders.push_back({s.entry->launcher->symbol, s.entry->launcher->mode, noop});
-        if (s.kind == ex::LowerKind::native) binders.push_back({"native", s.op == gr::Op::copy ? "copy" : "clear", noop});
+        if (s.kind == ex::LowerKind::native)
+            binders.push_back({"native", s.op == gr::Op::copy ? "copy" : s.op == gr::Op::clear ? "clear" : "upload", noop});
     }
     check(ex::unbound_stages(lowering, {}).size() == entries + native, "unbound count without binders");
     check(ex::unbound_stages(lowering, binders).empty(), "every lowered stage has a binder");
     (void)ex::hip_stage_resolver(lowering, binders);
+    // hy4-flash: the production binder set (hip_binders_hy4.hip) serves every lowered stage, and only those.
+    if (name == "hy4-flash") {
+        const auto table = ex::hy4_binder_launchers();
+        const auto unbound = ex::unbound_stages(lowering, ex::name_only_binders(table));
+        for (const auto& u : unbound) std::cerr << "  unbound " << u << '\n';
+        check(unbound.empty(), "hy4-flash: every lowered stage has a production binder");
+        for (const auto& n : table) {
+            const bool used = std::ranges::any_of(lowering.stages, [&](const ex::LoweredStage& s) {
+                if (s.kind == ex::LowerKind::native)
+                    return n.symbol == "native" && n.mode == (s.op == gr::Op::copy ? "copy" : s.op == gr::Op::clear ? "clear" : "upload");
+                return s.entry && s.entry->launcher->symbol == n.symbol && s.entry->launcher->mode == n.mode;
+            });
+            check(used, "hy4-flash: binder table row " + std::string(n.symbol) + "/" + std::string(n.mode) + " serves no stage");
+        }
+    }
+    if (std::getenv("TOMLEXEC_ROWS"))
+        for (const auto& s : lowering.stages)
+            if (s.kind == ex::LowerKind::entry)
+                std::cout << "ROW " << name << " " << s.stage << " " << s.entry->launcher->symbol << " " << s.entry->launcher->mode << '\n';
     std::cout << "TOMLEXEC " << name << ": " << lowering.stages.size() << " stage keys -> " << entries
               << " HIP rows, " << fused << " fused, " << native << " executor commands\n";
     return entries;

@@ -38,6 +38,7 @@
 #include "strix/qwen35/mtp/mtp_draft_profiles.hpp"
 #include "strix/onfly_i4.hpp"
 #include "strix/qwen_onfly_i4.hpp"
+#include "strix/moe_w4a4_images.hpp"
 #include "qwen_mtp_bundle.hpp"
 #include "strix/qwen35/mtp/mtp_draft_discovery.hpp"
 #include "strix/spec/draft/drafter_discovery.hpp"
@@ -425,6 +426,11 @@ struct Options {
     // STRIX_QWEN_PROMPT_MOE_WMMA=1 (FAST/TURBO tier only, unqualified): the grouped prompt MoE runs on the K-quant FP16
     // WMMA envelope instead of the exact chain (fast component kFastPrefillMoeKQuant). Never on EXACT/quality.
     bool prompt_moe_wmma = false;
+    // STRIX_MOE_EXPERT_GEMM=w4a4 on that grouped WMMA prompt MoE: the shared expert GEMM table's integer W4A4 g64 body
+    // (Body::grouped_iu4a4) on load-time images of the routed experts; STRIX_MOE_W4A4_ACT=h32 (default) | plain picks the
+    // activation variant (fast components kFastPrefillMoeW4a4H32 / Plain). Never on EXACT/quality.
+    bool prompt_moe_w4a4_request = false, prompt_moe_w4a4_plain = false;
+    bool prompt_moe_w4a4 = false;
     // STRIX_QWEN_CAPABILITY_PROMPT_F16 (read once by parse_options: absent = the tier default, 1 = on, 0 = off) and its
     // resolution (resolve_capability_profile): the kFastPrefillCap* families whose kernels admit the contract geometry
     // run the FP16 WMMA prompt arithmetic. TURBO takes it by default; FAST only on the explicit 1; never EXACT/quality.
@@ -1044,12 +1050,16 @@ inline void validate_numerical_profile_cli(const Options& options) {
 
 // The resolved prefill/decode arithmetic pair. Without --prefill-numerical-profile the prefill
 // runs the decode profile, so every existing route keeps its single-profile behaviour.
+inline std::uint32_t prompt_moe_w4a4_components(const Options& options) noexcept {
+    return !options.prompt_moe_w4a4 || !options.prompt_moe_wmma ? 0U :
+        options.prompt_moe_w4a4_plain ? strix::kFastPrefillMoeW4a4Plain : strix::kFastPrefillMoeW4a4H32;
+}
 inline strix::NumericalProfilePair numerical_profile_pair(const Options& options) noexcept {
     const auto prefill = options.prefill_numerical_profile.value_or(options.numerical_profile);
     return {prefill, options.numerical_profile,
         (strix::numerical_profile_fast_prefill(prefill) ? (options.prefill_fast_components.value_or(strix::kFastPrefillAll) |
             (options.prefill_moe_route_bf16 ? strix::kFastPrefillMoeRouteBF16 : 0U)) : 0U) |
-        (options.prompt_moe_wmma ? strix::kFastPrefillMoeKQuant : 0U) |
+        (options.prompt_moe_wmma ? strix::kFastPrefillMoeKQuant : 0U) | prompt_moe_w4a4_components(options) |
         (options.capability_prompt_f16 & strix::kFastPrefillCapF16)};
 }
 
@@ -4431,6 +4441,15 @@ inline Options parse_options(
         qwen_lever::parse_grouped_moe_switch(strix::envcfg::lookup_unrecorded("STRIX_QWEN_PROMPT_GROUPED_MOE"));
     options.prompt_moe_wmma_request =
         strix::envcfg::flag("STRIX_QWEN_PROMPT_MOE_WMMA", false, strix::EnvFlagMatch::exact);
+    {   // Shared MoE core switches (strix/moe/expert_gemm_override.hpp), read here for the Qwen prompt route.
+        const char* body = strix::envcfg::lookup_unrecorded("STRIX_MOE_EXPERT_GEMM");
+        options.prompt_moe_w4a4_request = body != nullptr && std::string_view(body) == "w4a4";
+        const char* act = strix::envcfg::lookup_unrecorded("STRIX_MOE_W4A4_ACT");
+        bool ok = true;
+        options.prompt_moe_w4a4_plain = strix::moe_core::expert_gemm::parse_w4a4_activation(act ? act : "", ok) ==
+            strix::moe_core::expert_gemm::W4a4Activation::plain;
+        if (!ok) throw std::invalid_argument("STRIX_MOE_W4A4_ACT must be h32 or plain");
+    }
     options.capability_prompt_f16_request =
         qwen_lever::parse_prompt_f16_switch(strix::envcfg::text("STRIX_QWEN_CAPABILITY_PROMPT_F16"));
     // EXACT stays exact by construction: the explicit A8 set under --profile exact/quality is refused here, once.
@@ -4535,6 +4554,13 @@ inline OptimizationProfileResolution resolve_capability_profile(
         if (requested_wmma)
             result.prompt_capability_receipt += options.prompt_moe_wmma ? " moe_wmma=kquant-f16-fast-unqualified" :
                 tier_admits_wmma ? " moe_wmma=declined-no-grouped-moe" : " moe_wmma=declined-tier";
+        // The integer W4A4 body rides that route: same tiers, and only where the loader will build images.
+        const bool w4a4_layers = options.prompt_moe_w4a4_request && !strix::moe_w4a4::admitted_layers(manifest).empty();
+        options.prompt_moe_w4a4 = options.prompt_moe_w4a4_request && options.prompt_moe_wmma && w4a4_layers;
+        if (options.prompt_moe_w4a4_request)
+            result.prompt_capability_receipt += options.prompt_moe_w4a4 ?
+                (options.prompt_moe_w4a4_plain ? " moe_w4a4=plain-unqualified" : " moe_w4a4=h32-unqualified") :
+                !options.prompt_moe_wmma ? " moe_w4a4=declined-no-wmma-prompt-moe" : " moe_w4a4=declined-no-admitted-layers";
         // FP16 WMMA prompt arithmetic of the dense (and HC) families on this route: TURBO default, FAST explicit opt-in.
         options.capability_prompt_f16 = 0;
         options.capability_prompt_f16_receipt.clear();

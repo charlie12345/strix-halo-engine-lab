@@ -2150,6 +2150,20 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
         charge_moe_direct_b(r,p);
         return r;
     };
+    // Integer W4A4 expert images (STRIX_MOE_EXPERT_GEMM=w4a4): charged whenever requested (an upper bound when the route
+    // later declines the body), as a named device owner like the direct-B planes.
+    if(charged_memory.estimate && env_is(proposed.environment,"STRIX_MOE_EXPERT_GEMM","w4a4"))
+        charged_memory.estimate=[inner=charged_memory.estimate,&manifest](const Options& options) {
+            auto r=inner(options);
+            const auto extra=strix::moe_w4a4::image_bytes(manifest);
+            if(!extra) return r;
+            r.runtime_payload=prefill_checked_add(r.runtime_payload,extra);
+            if(!r.owners.empty()) {
+                r.owners["moe_w4a4_images"]=extra;
+                r.device_base=prefill_checked_add(r.device_base,extra);
+            }
+            return r;
+        };
     auto result=resolve_prefill_effective_config(proposed,model,info,manifest,content,capabilities,charged_memory);
     resolve_serve_prefill(result,model,content,capabilities,memory,proposed.environment,info,manifest);
     resolve_session_defaults(result.options,model,request.environment,memory.available);

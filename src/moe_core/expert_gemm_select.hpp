@@ -11,8 +11,10 @@
 // most 16 rows, mid = at most 64 rows, prefill = larger chunks.
 //
 // Run-time override for A/B (generic, every model): STRIX_MOE_EXPERT_GEMM = table (default) | w4a4 | incumbent | fused (TURBO decode).
-// "w4a4" forces the table's block-scaled body (W4A4 for NVFP4 banks, MXFP8 for MXFP8 banks) where the table has a row for
-// the key; "incumbent" forces the incumbent path.
+// "w4a4" forces the table's block-scaled body (W4A4 for NVFP4 banks, MXFP8 for MXFP8 banks, the integer W4A4 g64 body
+// for GGUF banks on RDNA) where the table has a row for the key; "incumbent" forces the incumbent path.
+// The integer W4A4 body has two activation variants (STRIX_MOE_W4A4_ACT = h32 (default) | plain, expert_gemm_override.hpp):
+// one policy row, the variant is a trait of the body (moe_core/grouped_iu4_g64.hpp).
 // The override can never bind a body to an unsupported key or to an EXACT launch.
 #include "moe_core/expert_tile_plan.hpp"
 #include "strix/moe/expert_gemm_override.hpp"
@@ -39,6 +41,7 @@ enum class Body : std::uint8_t {
     grouped_w4a4,  // sm_120 grouped block-scaled body (src/cuda/core/arch/sm120/grouped_w4a4.cuh), small-M policy below 64 rows
     grouped_mxfp8, // sm_120 small-M MXFP8 body (src/cuda/core/arch/sm120/grouped_mxfp8.cuh, m16n8k32 kind::mxf8f6f4 E4M3)
     grouped_fused, // two-stage block-scaled expert body, explicit TURBO only
+    grouped_iu4a4, // RDNA integer W4A4 g64 body (moe_core/hip_grouped_iu4_g64.hpp: v_wmma_i32_16x16x16_iu4 on the tiled core)
 };
 
 [[nodiscard]] constexpr Regime regime_for(unsigned rows) noexcept {
@@ -69,6 +72,14 @@ inline constexpr Row kTable[] = {
     {ExpertWeights::nvfp4, lowprec::Device::sm_120, Regime::prefill, Body::grouped_w4a4, true, true},
     {ExpertWeights::mxfp8, lowprec::Device::sm_120, Regime::small_m, Body::grouped_mxfp8, false, false},
     {ExpertWeights::mxfp8, lowprec::Device::sm_120, Regime::mid, Body::grouped_mxfp8, false, false},
+    // GGUF banks on RDNA integer WMMA: prefill only, explicit (STRIX_MOE_EXPERT_GEMM=w4a4) until gate v2 and the device
+    // A/B pass for a variant (two-step landing); the weights are a load-time IU4 g64 image of the stored tensor.
+    {ExpertWeights::gguf_kquant, lowprec::Device::rdna3, Regime::prefill, Body::grouped_iu4a4, false, false},
+    {ExpertWeights::gguf_kquant, lowprec::Device::rdna35, Regime::prefill, Body::grouped_iu4a4, false, false},
+    {ExpertWeights::gguf_kquant, lowprec::Device::rdna4, Regime::prefill, Body::grouped_iu4a4, false, false},
+    {ExpertWeights::gguf_iq, lowprec::Device::rdna3, Regime::prefill, Body::grouped_iu4a4, false, false},
+    {ExpertWeights::gguf_iq, lowprec::Device::rdna35, Regime::prefill, Body::grouped_iu4a4, false, false},
+    {ExpertWeights::gguf_iq, lowprec::Device::rdna4, Regime::prefill, Body::grouped_iu4a4, false, false},
 };
 
 [[nodiscard]] constexpr const Row* find(ExpertWeights weights, lowprec::DeviceCaps caps, Regime regime) noexcept {
@@ -76,6 +87,7 @@ inline constexpr Row kTable[] = {
         if (row.weights != weights || row.device != caps.device || row.regime != regime) continue;
         if (row.body == Body::grouped_w4a4 && !caps.supports(lowprec::MatrixClass::nvfp4)) return nullptr;
         if (row.body == Body::grouped_mxfp8 && !caps.supports(lowprec::MatrixClass::fp8_e4m3)) return nullptr;
+        if (row.body == Body::grouped_iu4a4 && !caps.supports(lowprec::MatrixClass::iu4)) return nullptr;
         return &row;
     }
     return nullptr;
@@ -110,7 +122,8 @@ inline constexpr Row kTable[] = {
 [[nodiscard]] constexpr std::string_view name(Body body) noexcept {
     return body == Body::grouped_fused ? kFusedIdentity
          : body == Body::grouped_w4a4 ? "grouped-nvfp4-w4a4-f32-v1"
-         : body == Body::grouped_mxfp8 ? "grouped-mxfp8-small-m-f32-v1" : "incumbent";
+         : body == Body::grouped_mxfp8 ? "grouped-mxfp8-small-m-f32-v1"
+         : body == Body::grouped_iu4a4 ? "grouped-iu4a4-g64-v1" : "incumbent";
 }
 
 } // namespace strix::moe_core::expert_gemm

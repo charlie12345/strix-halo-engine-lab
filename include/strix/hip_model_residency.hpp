@@ -3,6 +3,7 @@
 #include "strix/mapped_model_file.hpp"
 #include "strix/model_manifest.hpp"
 #include "strix/model_runtime_binding.hpp"
+#include "strix/moe/expert_gemm_override.hpp"
 #include "strix/runtime_allocator.hpp"
 #include "strix/uma_owner_inventory.hpp"
 #include "strix/ple_discard_safety.hpp"
@@ -138,6 +139,9 @@ public:
 
     // Setup-only, after host admission and before any capture/consumer.
     void prepare_qwen_moe_direct_b(const MappedModelFile&, const ModelManifest&);
+    // Setup-only, same point: the integer W4A4 g64 images of the routed experts of every admitted layer
+    // (strix/moe_w4a4_images.hpp) in the given activation variant, bound as binding().moe_w4a4.
+    void prepare_moe_w4a4(const MappedModelFile&, const ModelManifest&, moe_core::expert_gemm::W4a4Activation);
 
     [[nodiscard]] HipModelResidencyMode
     mode() const noexcept {

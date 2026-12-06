@@ -38,6 +38,37 @@ The WMMA switch applies only to admitted FAST or TURBO routes. Pass
 window, matching tile and row coverage across arms, an execution witness in
 both FAST arms, and the normal route-file replay evidence.
 
+### Integer W4A4 expert body on the prompt MoE
+
+On that grouped WMMA prompt MoE, `STRIX_MOE_EXPERT_GEMM=w4a4` asks the
+shared expert GEMM table (`src/moe_core/expert_gemm_select.hpp`) for its
+block-scaled body. For GGUF expert banks on RDNA integer WMMA (gfx11xx,
+gfx115x, gfx12xx) that is the integer W4A4 g64 body
+(`src/moe_core/grouped_iu4_g64.hpp`): at load each routed expert matrix
+gets a 4-bit image with one FP16 scale per output and 64 inputs
+(4.25 bits per weight, on top of the stored tensors), the prompt rows are
+quantised to 4 bits per row and 64 inputs in the step's first launch, and
+the products are exact int32 sums on `v_wmma_i32_16x16x16_iu4`.
+
+`STRIX_MOE_W4A4_ACT` picks the activation variant, fixed at load:
+
+- `h32` (default): each 128-input block of the activations and of every
+  weight row is rotated by the engine's Hadamard transform before its
+  quantiser. The product is preserved; an outlier no longer sets its
+  group's scale alone.
+- `plain`: the same quantisers without the rotation.
+
+The body is explicit and unqualified: the table rows are off by default
+in FAST and TURBO. Each variant has its own numerical identity
+(`grouped-iu4a4-g64-h32-v1`, `grouped-iu4a4-g64-plain-v1`) and its tier is
+whatever gate v2 gives it. It needs `STRIX_QWEN_PROMPT_MOE_WMMA=1`, a model
+geometry of the class (hidden 2048 with intermediate 512, or 2560 with
+640) and memory for the images (`--print-effective-config` charges them).
+A layer without an image keeps the K-quant FP16 envelope and the decline
+is recorded. The prompt receipt shows `moe_w4a4=h32-unqualified` or
+`moe_w4a4=plain-unqualified`; the first step prints
+`MoE prefill rows: integer W4A4 g64 body`.
+
 On the same capability prompt route, `--profile turbo` (or
 `STRIX_QWEN_CAPABILITY_PROMPT_F16=1` under FAST; `=0` turns it off) runs the
 dense projections (GDN in/out, QSA q|k|v/out, shared expert) on the FP16

@@ -1,6 +1,7 @@
 #include "strix/hip_check.hpp"
 #include "core/row_layout.hpp"
 #include "moe_core/decode_schedule.hpp"
+#include "moe_core/grouped_iu4_g64.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/cohort_step_plan.hpp"
 #include "strix/serve/cohort_passes.hpp"
@@ -1491,6 +1492,13 @@ struct HipKnownPrefixWindow::Impl {
                routed_config.expert_count,routed_config.top_k}))
             guard.run([&] { moe_q4k_a8::known_rows::reserve_kquant_prompt(prefill->logical_rows,routed_config.hidden_size,
                 routed_config.intermediate_size,routed_config.expert_count,routed_config.top_k); });
+        // The integer W4A4 body of that step (shared expert GEMM table): its workspace for one chunk of prompt rows.
+        routed_config.prompt_moe_w4a4=routed_config.prompt_kquant_wmma&&(config.fast_prefill_components & kFastPrefillMoeW4a4) != 0U;
+        if(strix::q4k_a8_runtime_enabled() && routed_config.prompt_moe_w4a4 && prefill && prefill->logical_rows>=16U &&
+           moe_core::grouped_iu4_g64::supported(routed_config.hidden_size,routed_config.intermediate_size))
+            guard.run([&] { moe_q4k_a8::known_rows::reserve_prefill_w4a4(
+                std::min(moe_q4k_a8::known_rows::kquant_prompt_chunk_rows+16U,(prefill->logical_rows+7U)/8U*8U),
+                routed_config.hidden_size,routed_config.intermediate_size,routed_config.expert_count,routed_config.top_k); });
 #endif
         routed_config.prefill_moe_route_prune=prefill_route_prune_active();
         routed_config.q4k_a8_stats=config.q4k_a8_stats;

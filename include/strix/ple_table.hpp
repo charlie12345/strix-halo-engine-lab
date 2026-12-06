@@ -13,7 +13,8 @@ namespace strix {
     if (width % 32U != 0U) return 0;
     if (type == 20U) return width / 32U * 18U;
     if (type == 7U) return width / 32U * 24U;
-    if (type == 8U) return width / 32U * 34U;
+    if (type == 8U && width / 32U <= std::numeric_limits<std::uint64_t>::max() / 34U)
+        return width / 32U * 34U;
     return 0;
 }
 

@@ -62,7 +62,8 @@ void Engine::Impl::post_view(std::size_t n, const strix::minimax::pfx::Exchanger
     }
     moe::hip::PostExchangeView pv{static_cast<std::uint32_t>(n), h, opt.rank == 0 ? local : peer, opt.rank == 0 ? peer : local,
                                   norm_w, hn, router_w, bias, ids_d, wts4_d};
-    pv.half_parts = pf_half();
+    pv.block_bits = pf_packed() ? strix::xport::exchange_block_bits(pf_fmt) : 0;
+    pv.half_parts = pf_packed() && pv.block_bits == 0;
     pv.bf16_parts = pv.half_parts && pf_fmt == strix::xport::ExchangeFormat::bf16;
     enqueue_post(pv, nullptr);
     if (pf_active) pf->retire();  // the only consumer of both slots is enqueued
@@ -71,7 +72,7 @@ void Engine::Impl::post_view(std::size_t n, const strix::minimax::pfx::Exchanger
 void Engine::Impl::exchange_post(std::size_t n, std::uint32_t layer, std::uint32_t which, const float* local, const float* norm_w,
                    const float* router_w, const float* bias) {
     mark();
-    const std::size_t bytes = pf_half() ? strix::xport::exchange_payload_bytes(pf_fmt, n, kHidden)
+    const std::size_t bytes = pf_packed() ? strix::xport::exchange_payload_bytes(pf_fmt, n, kHidden)
                                         : strix::minimax::pfx::PrefillTraits::payload_bytes(n, kHidden);
     if (pf_active) {  // prefill module: the copy kernel (or a publish kernel after an in-place producer), then the RX wait
         // STRIX_MM_PF_TIMELINE: the send span (copy / publish), then the post span; the stream gap before the post
@@ -81,7 +82,7 @@ void Engine::Impl::exchange_post(std::size_t n, std::uint32_t layer, std::uint32
         strix::minimax::pfx::Tag pf_tag{which + 1, layer, calls, pf_slab_bytes(n)};
         if (tl) pf_tag.timing = tl->slab_message(pf->sent() + 1, bytes, pf_tag.slab_bytes);
         // A slab tag makes Route::wait() take recv_slabs() + wait_slab(0); post_view() waits for the later slabs.
-        const auto pf_post_ticket = pf_half() ? pf_route.post_pack_half(local, n * kHidden, pf_tag, pf_fmt)
+        const auto pf_post_ticket = pf_packed() ? pf_route.post_packed(local, n * kHidden, pf_tag, pf_fmt)
                                               : pf_route.post(local, bytes, pf_tag);
         if (tl) tl->mark("exchange-send", false);
         const auto x = pf_route.wait(pf_post_ticket);

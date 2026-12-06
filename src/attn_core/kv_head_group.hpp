@@ -30,4 +30,10 @@ constexpr unsigned window_score_group(unsigned per_kv) {
         if (per_kv != 0U && per_kv % g == 0U) return g;
     return 0U;
 }
+// Relative-bias prefill keeps four waves per query head. A group of three
+// shares the K/V tile across twelve waves on the gfx1151 candidate.
+constexpr unsigned relative_prefill_kv_group(bool requested, bool gfx1151, unsigned dim, unsigned per_kv) {
+    return requested && gfx1151 && dim == 128U && per_kv == 3U ? per_kv : 1U;
+}
+
 } // namespace strix::attn_core

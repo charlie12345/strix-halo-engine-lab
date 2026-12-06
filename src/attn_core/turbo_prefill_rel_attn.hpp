@@ -1,5 +1,5 @@
 #pragma once
-// TURBO prefill attention with relative bias and sinks: one query head per work-group, 64 query rows (4 waves x 16),
+// TURBO prefill attention with relative bias and sinks: 64 query rows per head (4 waves x 16),
 // 16-key tiles, BF16 WMMA for Q K^T and P V, online softmax in exp2 units, sink applied as sigmoid(lse - sink).
 //
 // Design: BLOCK_Q 64 / BLOCK_N 16 / 4 waves; Q pre-scaled by
@@ -29,6 +29,7 @@ inline constexpr unsigned kBlockN = 16U;   // reference BLOCK_N
 inline constexpr unsigned kWaves = 4U;     // reference num_warps
 inline constexpr unsigned kThreads = kWaves * 32U;
 inline constexpr const char* kSwitch = "STRIX_HIP_TURBO_PREFILL_ATTN";
+inline constexpr const char* kKvGroupSwitch = "STRIX_HIP_TURBO_PREFILL_KV_GROUP";
 
 inline bool requested() { return env_flag_default_off(kSwitch); }
 
@@ -48,7 +49,13 @@ inline bool admit_tier(bool turbo_profile) {
 inline bool enabled() { return admitted_flag().load(std::memory_order_relaxed); }
 
 // One receipt line the first time the path binds a prefill launch (CLI, server and tests share it).
-inline void receipt_once() {
+inline void receipt_once(unsigned group) {
+    static std::atomic<bool> grouped_printed{false};
+    if (group > 1U) {
+        if (!grouped_printed.exchange(true, std::memory_order_relaxed))
+            std::fputs("attention route: turbo prefill, KV group 3 (STRIX_HIP_TURBO_PREFILL_KV_GROUP=1)\n", stderr);
+        return;
+    }
     static std::atomic<bool> printed{false};
     if (!printed.exchange(true, std::memory_order_relaxed))
         std::fputs("attention route: turbo prefill (STRIX_HIP_TURBO_PREFILL_ATTN=1, 64-row BF16 tiles, bias image)\n",
@@ -75,7 +82,9 @@ constexpr unsigned end_block(unsigned key_end) { return (key_end + kBlockN - 1U)
 
 #if defined(__HIPCC__)
 #include "strix/hip/legacy_intrinsics.hpp"
+#include "strix/hip/legacy_launch.hpp"
 #include "attn_core/cache_rows.hpp"
+#include "attn_core/kv_head_group.hpp"
 #include "attn_core/paged_prepared_kv.hpp"
 #include "attn_core/prepared_bf16_attention.hpp"
 #include "attn_core/prepared_gqa_attention.hpp"
@@ -128,11 +137,11 @@ struct PagedKv {
 
 namespace detail {
 
-template <unsigned Dim>
+template <unsigned Dim, unsigned Heads>
 struct Smem {
     tile::U4 k[kBlockN * (Dim / 8U)];                          // swizzled [key][Dim]
     alignas(16) std::uint16_t vt[Dim * kBlockN];               // [d][key]
-    alignas(16) std::uint16_t p[kWaves][kBlockN * kBlockN];    // per wave [row][key]
+    alignas(16) std::uint16_t p[Heads * kWaves][kBlockN * kBlockN]; // per wave [row][key]
 };
 
 __device__ __forceinline__ float row_max16(float x) {
@@ -147,12 +156,12 @@ __device__ __forceinline__ float row_sum16(float x) {
 }
 
 // Stage K (swizzled) and V^T of keys [key_begin, key_begin + 16); keys outside [lo, hi) read as zero.
-template <unsigned Dim, class Kv>
-__device__ __forceinline__ void stage(Smem<Dim>& s, const Kv& kv, unsigned kvh, unsigned key_begin,
+template <unsigned Dim, unsigned Heads, class Kv>
+__device__ __forceinline__ void stage(Smem<Dim, Heads>& s, const Kv& kv, unsigned kvh, unsigned key_begin,
                                       unsigned lo, unsigned hi) {
     constexpr unsigned pieces = Dim / 8U;
 #pragma unroll
-    for (unsigned i = threadIdx.x; i < kBlockN * pieces; i += kThreads) {
+    for (unsigned i = threadIdx.x; i < kBlockN * pieces; i += Heads * kThreads) {
         const unsigned key = i / pieces, piece = i % pieces, pos = key_begin + key;
         tile::U4 kp{0, 0, 0, 0}, vp{0, 0, 0, 0};
         if (pos >= lo && pos < hi) {
@@ -170,18 +179,20 @@ __device__ __forceinline__ void stage(Smem<Dim>& s, const Kv& kv, unsigned kvh, 
 
 }  // namespace detail
 
-template <unsigned Dim, unsigned Group, class Kv>
-__global__ __launch_bounds__(kThreads) void turbo_prefill_rel_attn_kernel(Args a, Kv kv) {
+template <unsigned Dim, unsigned Group, class Kv, unsigned Heads = 1U>
+__global__ __launch_bounds__(Heads * kThreads) void turbo_prefill_rel_attn_kernel(Args a, Kv kv) {
     static_assert(Dim % 16U == 0U && Dim <= 256U);
+    static_assert(Group % Heads == 0U);
     constexpr unsigned chunks = Dim / 16U, pieces = Dim / 8U;
     constexpr float kLog2e = 1.4426950408889634F, kLn2 = 0.6931471805599453F;
-    __shared__ detail::Smem<Dim> sm;
+    __shared__ detail::Smem<Dim, Heads> sm;
 
-    const unsigned head = blockIdx.x, q0 = blockIdx.y * kBlockQ;
+    const unsigned q0 = blockIdx.y * kBlockQ;
     if (q0 >= a.rows) return;
-    const unsigned kvh = head / Group;
     const unsigned wave = threadIdx.x >> 5U, lane = threadIdx.x & 31U, half = lane >> 4U, col = lane & 15U;
-    const unsigned row0 = q0 + 16U * wave;
+    const unsigned head = blockIdx.x * Heads + wave / kWaves;
+    const unsigned kvh = blockIdx.x / (Group / Heads);
+    const unsigned row0 = q0 + 16U * (wave % kWaves);
 
     // A operand: lane holds query row col, d 16c..16c+15, pre-scaled and rounded to BF16 (reference q_scaled).
     tile::Frag qf[chunks];
@@ -319,16 +330,31 @@ hipError_t append_turbo_prefill(unsigned kv_heads, unsigned window, unsigned rel
         }
         if (status != hipSuccess) return status;
     }
-    receipt_once();
     const Args args{rows.queries, rows.output, relative_extent ? rows.relative_logits : nullptr, rows.sinks,
                     failure, rows.count, heads, relative_extent, rows.first_position, window, Policy::kScaleLog2};
-    const dim3 grid{heads, (rows.count + kBlockQ - 1U) / kBlockQ, 1U};
+    unsigned placement = 1U;
+    if constexpr (dim == 128U && group == 3U) {
+        static const bool requested = envcfg::flag(kKvGroupSwitch, false, EnvFlagMatch::exact);
+        if (requested) {
+            const auto target = hip::arch::target_from_name(hip::arch::detail::current_device_caps().arch);
+            placement = relative_prefill_kv_group(requested, target == hip::arch::Target::Gfx1151, dim, group);
+        }
+    }
+    receipt_once(placement);
+    const dim3 grid{heads / placement, (rows.count + kBlockQ - 1U) / kBlockQ, 1U};
+    const auto launch = [&]<class Kv>(const Kv& kv) {
+        if constexpr (dim == 128U && group == 3U) {
+            if (placement == group) {
+                turbo_prefill_rel_attn_kernel<dim, group, Kv, group><<<grid, group * kThreads, 0, stream>>>(args, kv);
+                return;
+            }
+        }
+        turbo_prefill_rel_attn_kernel<dim, group, Kv><<<grid, kThreads, 0, stream>>>(args, kv);
+    };
     if (pages) {
-        turbo_prefill_rel_attn_kernel<dim, group, PagedKv><<<grid, kThreads, 0, stream>>>(
-            args, PagedKv{pages, kv_heads, cache.wrapped ? cache.slots : 0U});
+        launch(PagedKv{pages, kv_heads, cache.wrapped ? cache.slots : 0U});
     } else {
-        turbo_prefill_rel_attn_kernel<dim, group, SlotKv><<<grid, kThreads, 0, stream>>>(
-            args, SlotKv{cache.keys, cache.values, kv_heads, cache.slots, cache.wrapped});
+        launch(SlotKv{cache.keys, cache.values, kv_heads, cache.slots, cache.wrapped});
     }
     if (const auto status = hipGetLastError(); status != hipSuccess) return status;
     if constexpr (!ProducersCheckBiasAndSinks) {

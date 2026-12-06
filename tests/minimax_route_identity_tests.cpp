@@ -130,7 +130,7 @@ constexpr const char* exact_scope_files[] = {
     "cmake/StrixSession.cmake", "include/strix/serve/engine.hpp",
     "src/serve/engine.cpp", "src/serve/session_runtime.cpp",
     "include/strix/serve/replicated_cohort.hpp", "src/serve/replicated_cohort.cpp",
-    "include/strix/dist/deadline.hpp", "include/strix/weight/shard_integrity.hpp",
+    "include/strix/dist/block_partials.hpp", "include/strix/dist/deadline.hpp", "include/strix/weight/shard_integrity.hpp",
     "src/weight/posix_read.hpp", "src/weight/readers/pack_integrity.hpp",
     "src/weight/readers/pack_safetensors.hpp", "src/weight/readers/posix_safetensors.hpp",
     "include/strix/model_data/minimax_m3_1_flash.hpp", "models/minimax-m3.1-flash.toml",

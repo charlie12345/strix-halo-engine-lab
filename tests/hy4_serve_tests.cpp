@@ -235,6 +235,26 @@ void shell_tests(const std::filesystem::path& root) {
             check(strix::hy4::forward_profile(hp::resolve(regime, inputs)->resolution).moe_route_bf16 ==
                       (tier != sp::Name::standard), "explicit compact MoE slot image is FAST/TURBO only");
         }
+        sp::Inputs dense;
+        dense.profile = sp::Name::fast;
+        dense.env = [](const char* name) -> const char* {
+            return std::string_view(name) == "STRIX_HY4_PROMPT_Q8_F16" ? "1" : nullptr;
+        };
+        const auto candidate = hp::resolve(regime, dense);
+        const auto loaded = strix::hy4::forward_profile(candidate->resolution);
+        check(loaded.prompt_q8_f16 && loaded.prompt_rows == 4096U, "explicit tiled Q8 chooses the shared window preset");
+        dense.cli.emplace_back("prompt_rows", "2048");
+        check(strix::hy4::forward_profile(hp::resolve(regime, dense)->resolution).prompt_rows == 2048U,
+              "explicit window wins over the Q8 candidate schedule");
+        try {
+            (void)hp::resolve({hp::Device::gfx1151, hp::Topology::pair, 8192}, dense);
+            check(false, "layer pair verify-row server does not admit the tiled Q8 candidate");
+        } catch (const std::invalid_argument&) {}
+        dense.profile = sp::Name::standard;
+        try {
+            (void)hp::resolve(regime, dense);
+            check(false, "EXACT refuses the tiled Q8 arithmetic");
+        } catch (const std::invalid_argument&) {}
     }
     for (const auto& switches : std::vector<std::vector<std::string>>{
              {"--head-q8", "10"}, {"--prompt-rows", "2048x"}, {"--prompt-rows", "4294967296"}}) {

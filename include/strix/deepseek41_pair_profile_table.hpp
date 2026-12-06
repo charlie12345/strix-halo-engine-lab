@@ -12,7 +12,7 @@
 // (docs/optimizations.json). No quality pack: 'quality' runs default with one notice.
 namespace strix::deepseek41::pair_defaults {
 
-inline constexpr std::array<strix::profile::Lever, 14> profile_table{{
+inline constexpr std::array<strix::profile::Lever, 15> profile_table{{
     // The historical bundle and the individual arithmetic switches remain explicit experiments.
     {"attention_f16wmma", "STRIX_DS41_FAST_ATTN", "", {}, "0", strix::profile::Kind::bit_changing,
      {}, {true, true, true, true}, "", "0", "explicit FAST attention: 1 FP16 WMMA, 2 BF16 flash WMMA",
@@ -23,6 +23,10 @@ inline constexpr std::array<strix::profile::Lever, 14> profile_table{{
     {"dense_f16", "STRIX_DS41_FAST_DENSE", "", {}, "0", strix::profile::Kind::bit_changing,
      {}, {true, true, true, true}, "", "0", "explicit FAST FP16 dense",
      false, {}, true, {}, {{{"0", "v1"}, {"1", "ds41-dense-f16-v1"}}}},
+    {.name = "prompt_q8_f16", .env = "STRIX_DS41_PROMPT_Q8_F16", .option = "", .value = {}, .builtin = "0",
+     .kind = strix::profile::Kind::bit_changing, .runnable = {false, true, false, true}, .target = "", .off = "0",
+     .source = "Explicit tiled Q8_0 FP16-operand prompt projections; quality and timing pending",
+     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "q8-prompt-f16-v1"}}}, .omit_builtin_ladder = true},
     {"fast_prefill", "STRIX_DS41_FAST_PREFILL", "", {}, "0", strix::profile::Kind::bit_changing,
      {}, {true, true, true, true}, "", "0", "explicit ds41-fast-pf-v1 bundle (attention, relaxed MoE, dense)",
      false, {}, true, {}, {{{"0", "v1"}, {"1", "ds41-fast-pf-v1"}}}},

@@ -19,7 +19,8 @@ constexpr std::string_view usage =
     "       strix models list [--json] | inspect MODEL [--json]\n"
     "       strix plan MODEL --context N [--devices FILE] --json\n"
     "       strix run|serve [--model] MODEL [--profile exact|fast|quality|turbo] [--loop off|N|auto] [--loop-exit off|on] [--backend hip|cuda]\n"
-    "             [--asset PATH] [--device-count N] [--concurrency N] [--placement single|replica|layers|tensor|speculation]\n"
+    "             [--asset PATH] [--device-count N] [--concurrency N] [--placement FORM]\n"
+    "             (placement: single, replica, layers, tensor, speculation, hybrid_ep_tp, prefill_decode)\n"
     "             [--kv PRECISION] [--native-profile] [--print-effective-config] [--dry-run] [-- ENGINE_ARGS]\n"
     "             (serve also takes --host H, --port P and --prefix-cache-intermediate-limit N)\n"
     "       strix update | rollback\n";
@@ -231,7 +232,7 @@ Request parse(const std::vector<std::string>& args) {
         else if (launch && arg == "--placement" && r.placement.empty()) {
             r.placement = value();
             if (!profile::multi_device::parse_form(r.placement))
-                invalid("--placement requires single, replica, layers, tensor or speculation");
+                invalid("--placement requires single, replica, layers, tensor, speculation, hybrid_ep_tp or prefill_decode");
         } else if (r.verb == Verb::plan && arg == "--devices" && r.devices.empty())
             r.devices = value();
         else if (r.verb == Verb::plan && arg == "--context" && !r.context)

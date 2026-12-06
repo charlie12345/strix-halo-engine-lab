@@ -39,6 +39,7 @@ namespace strix::deepseek41 {
 
 struct PrefillOptions {
     bool fp16_dense = false;          // non-exact, optional hipBLASLt backend
+    bool prompt_q8_f16 = false;       // explicit FP16 WMMA on full Q8_0 projection views
     bool bf16_attention = false;      // non-exact, prefill only, independent of dense
     // FAST lever ds41-attn-f16wmma-v1 (STRIX_DS41_FAST_ATTN=1): non-exact f16 WMMA attention, prefill only, layers
     // [approx_layer_first, approx_layer_end); bf16_attention wins where both are set
@@ -450,6 +451,7 @@ public:
     //                                   per-row flag + the fixture "group member i == solo run i under FAST Engram".
     [[nodiscard]] static const char* group_decline_reason(const PrefillOptions& o) noexcept {
         if (o.fp16_dense) return "fp16-solver-geometry-unpinned";
+        if (o.prompt_q8_f16) return "prompt-q8-f16-row-dispatch";
         if (o.fast_i4 > 0 || (o.fast_i4 < 0 && ds41::fast_profile::moe_i4_on()))
             return "moe-iu4-group-unqualified";
         if (o.trace || o.stream_hashes || o.routing_loads || o.quality_head_rows > 1U || o.null_ulp_layer >= 0 || o.verify_embed_extras)
@@ -512,6 +514,7 @@ private:
 
 inline void DevicePrefill::resolve_option_levers(PrefillOptions& opts, const PrefillOptions& req) {
     opts.fp16_dense = req.fp16_dense;
+    opts.prompt_q8_f16 = strix::envcfg::flag("STRIX_DS41_PROMPT_Q8_F16", req.prompt_q8_f16, EnvFlagMatch::exact);
     opts.bf16_attention = req.bf16_attention;
     opts.fast_attention = req.fast_attention;
     opts.fast_attention_flash = req.fast_attention_flash;

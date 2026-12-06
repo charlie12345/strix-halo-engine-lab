@@ -241,7 +241,7 @@ public:
 
     std::uint64_t resident_prefix_rows(std::uint32_t lane, std::span<const std::uint32_t> prompt,
                                        std::span<const std::uint32_t>) const noexcept {
-        if (!resident_reuse_ || lane >= lanes_.size() || prompt.empty() || settings_.decoded_tile) return 0;
+        if (!resident_reuse_ || lane >= lanes_.size() || prompt.empty() || settings_.approximate_prefill()) return 0;
         const auto& cached = lanes_[lane].retained;
         const auto candidate = std::mismatch(cached.begin(), cached.end(), prompt.begin(), prompt.end());
         const auto rows = std::min(static_cast<std::size_t>(candidate.first - cached.begin()), prompt.size() - 1U);
@@ -253,7 +253,7 @@ public:
         if (rows != 0U) state_.rewind(lane, rows);
         return rows;
     }
-    bool slot_state_supported() const { return !settings_.decoded_tile; }
+    bool slot_state_supported() const { return !settings_.approximate_prefill(); }
     bool decode_rows_reusable() const { return slot_state_supported(); }
     std::uint64_t restore_alignment() const { return kPoolRows; }
     session::RankState capture_slot_state(std::uint32_t lane, std::uint64_t committed,
@@ -279,7 +279,7 @@ public:
         return true;
     }
     void capture_slot(std::uint32_t lane, std::span<const std::uint32_t> ids) {
-        if (!resident_reuse_ || settings_.decoded_tile) return;
+        if (!resident_reuse_ || settings_.approximate_prefill()) return;
         if (ids.size() > state_.book().committed(lane))
             throw std::logic_error("ernie serve: retained tokens past the slot frontier");
         lanes_.at(lane).retained.assign(ids.begin(), ids.end());

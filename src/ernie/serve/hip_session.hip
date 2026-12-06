@@ -81,7 +81,7 @@ SessionAssets load_local_service(const Options& options) {
         options.pair.product.profile == profile::Name::standard, nullptr, "dspark-serial-proposal-executor");
     if (config.prompt_group.groups() && options.slots > 1U)
         assets.leader.arrival_gather = std::chrono::milliseconds(2);
-    if ((options.prefix_reuse || options.session_cache_mb != 0U) && !options.pair.decoded_tile) {
+    if ((options.prefix_reuse || options.session_cache_mb != 0U) && !options.pair.approximate_prefill()) {
         auto& retention = assets.leader.retention;
         retention.identity = {options.pair.model, "exact", "ernie-kv-v1-local", 1U};
         if (options.prefix_reuse && !options.session_cli) retention.resident = sv::CohortRetention::Resident::conversation;

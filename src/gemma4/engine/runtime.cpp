@@ -346,6 +346,9 @@ std::string read_text(const std::filesystem::path& path) {
 Runtime::Runtime(const Options& o) {
     const auto* low_bit_entry = o.profile.find(prefill::low_bit_lever);
     const auto low_bit = low_bit_entry ? prefill::parse_low_bit(low_bit_entry->value) : prefill::LowBit::off;
+    const bool packed_ple = o.profile.active(profile::packed_ple_lever);
+    if (packed_ple && (o.backend != "device" || low_bit != prefill::LowBit::off))
+        throw std::invalid_argument("Gemma4 packed PLE requires HIP v1 prefill with low-bit overrides off");
     if (low_bit != prefill::LowBit::off && o.backend != "device")
         throw std::invalid_argument("Gemma4 low-bit prefill requires the HIP device backend");
 #ifdef STRIX_GEMMA4_DEVICE_BACKEND
@@ -404,7 +407,7 @@ Runtime::Runtime(const Options& o) {
 #endif
     else {
 #ifdef STRIX_GEMMA4_DEVICE_BACKEND
-        backend = make_device_backend(manifest,rope.view,o.inspect,NativeInputContinuation::off,o.decode_bands,low_bit);
+        backend = make_device_backend(manifest,rope.view,o.inspect,NativeInputContinuation::off,o.decode_bands,low_bit,packed_ple);
 #else
         throw std::invalid_argument("device backend is not built");
 #endif

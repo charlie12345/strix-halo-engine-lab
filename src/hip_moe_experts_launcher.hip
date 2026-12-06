@@ -112,7 +112,6 @@ enum class WeightKind {
     bf16,
     q8_0,
     iq4_nl,
-    h32_iq4_nl,
     iq4_xs,
     q5_1,
     q4_k,
@@ -120,6 +119,7 @@ enum class WeightKind {
 #define STRIX_GGML_KIND_ENUM(kind, type) kind,
     STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_ENUM)
 #undef STRIX_GGML_KIND_ENUM
+    h32_iq4_nl,
 };
 
 struct TensorPair {

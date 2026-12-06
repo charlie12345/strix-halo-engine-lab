@@ -34,7 +34,7 @@ struct DeviceMatrix {
 
 // One stored tensor ([K, N, experts], rows of K values) -> device image (experts x codes, then experts x scales).
 DeviceMatrix build_device_matrix(const std::byte* source, std::uint32_t type, unsigned k, unsigned n, unsigned experts,
-                                 i4::Activation activation) {
+                                 i4::Activation activation, lowprec::a4::WeightRule rule) {
     const std::size_t codes = i4::code_bytes(k, n), scales = i4::scale_count(k, n);
     const std::size_t code_region = i4::align256(std::size_t{experts} * codes), bytes = code_region + std::size_t{experts} * scales * 2U;
     const std::size_t row_bytes = ggml_dequant::row_bytes(type, k);
@@ -50,7 +50,7 @@ DeviceMatrix build_device_matrix(const std::byte* source, std::uint32_t type, un
                     ggml_dequant::dequantize_row(type, std::span<const std::byte>(rows + std::size_t{c} * row_bytes, row_bytes),
                                                  std::span<float>(out, k));
                 };
-                i4::build_matrix(row, k, n, activation, host.data() + std::size_t{e} * codes,
+                i4::build_matrix(row, k, n, activation, rule, host.data() + std::size_t{e} * codes,
                                  reinterpret_cast<std::uint16_t*>(host.data() + code_region) + std::size_t{e} * scales);
             }
         } catch (...) {
@@ -75,16 +75,21 @@ DeviceMatrix build_device_matrix(const std::byte* source, std::uint32_t type, un
 }  // namespace
 
 void HipModelResidency::prepare_moe_w4a4(const MappedModelFile& mapped, const ModelManifest& manifest,
-                                         moe_core::expert_gemm::W4a4Activation activation) {
+                                         moe_core::expert_gemm::W4a4Arm arm, bool activation_given,
+                                         moe_core::expert_gemm::W4a4Activation requested) {
     if (binding_.moe_w4a4) throw std::logic_error("W4A4 expert images already installed");
     if (binding_.model_content_identity != mapped.content_identity())
         throw std::invalid_argument("W4A4 expert images: model hash differs");
     mapped.validate_unchanged();
     const auto started = std::chrono::steady_clock::now();
+    const auto plan = moe_w4a4::plan(manifest, {arm, activation_given, requested});
+    const auto activation = plan.recipe.activation;
     auto model = std::make_shared<i4::Model>();
     model->activation = activation;
+    model->weight = plan.recipe.weight;
+    model->arm = arm;
     const auto* file = reinterpret_cast<const std::byte*>(mapped.base_address());
-    for (const auto& layer : moe_w4a4::admitted_layers(manifest)) {
+    for (const auto& layer : plan.layers) {
         const std::uint32_t index[3] = {layer.gate, layer.up, layer.down};
         const RuntimeTensorBinding* runtime[3]{};
         bool resident = true;
@@ -95,24 +100,30 @@ void HipModelResidency::prepare_moe_w4a4(const MappedModelFile& mapped, const Mo
                        t.absolute_offset <= mapped.bytes() && t.byte_size <= mapped.bytes() - t.absolute_offset;
         }
         if (!resident) continue;  // the launcher finds no image of this layer and keeps its incumbent kernels
+        const bool full = layer.mode == i4::LayerMode::full;
         i4::Model::Layer out{runtime[0]->address, runtime[1]->address, runtime[2]->address,
-                             {{}, {}, layer.experts, layer.hidden, layer.intermediate, activation}};
-        for (unsigned m = 0; m < 3U; ++m) {
+                             {{}, {}, layer.experts, layer.hidden, layer.intermediate, activation, full}};
+        for (unsigned m = 0; m < (full ? 3U : 2U); ++m) {
             const auto& t = manifest.tensors[index[m]];
             const unsigned k = m == 2U ? layer.intermediate : layer.hidden, n = m == 2U ? layer.hidden : layer.intermediate;
-            auto matrix = build_device_matrix(file + t.absolute_offset, t.ggml_type, k, n, layer.experts, activation);
+            auto matrix = build_device_matrix(file + t.absolute_offset, t.ggml_type, k, n, layer.experts, activation,
+                                              plan.recipe.weight);
             out.image.codes[m] = matrix.codes;
             out.image.scales[m] = matrix.scales;
             model->owners.push_back(std::move(matrix.owner));
         }
-        model->bytes += i4::layer_bytes(layer.hidden, layer.intermediate, layer.experts);
+        model->bytes += i4::layer_bytes(layer.hidden, layer.intermediate, layer.experts, layer.mode);
         model->layers.push_back(out);
     }
     mapped.validate_unchanged();
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
-    std::fprintf(stderr, "MoE W4A4 expert images: %zu layers, %.2f GiB, activation %s (%s), built in %.1f s\n",
-                 model->layers.size(), static_cast<double>(model->bytes) / (1024.0 * 1024.0 * 1024.0),
-                 std::string(i4::word(activation)).c_str(), std::string(i4::identity(activation)).c_str(), seconds);
+    const auto recipe = lowprec::a4::identity(i4::effective(plan.recipe));
+    std::fprintf(stderr, "MoE W4A4 expert images: arm %s, %zu layers (%u kept on their incumbent kernels by the a4_policy), "
+                         "%.2f GiB, recipe %s (%s)%s, built in %.1f s\n",
+                 std::string(i4::word(arm)).c_str(), model->layers.size(), plan.policy_layers,
+                 static_cast<double>(model->bytes) / (1024.0 * 1024.0 * 1024.0), recipe.data(),
+                 std::string(i4::identity(activation)).c_str(),
+                 plan.recipe.group_differs ? "; the policy's activation group is not 64: the body runs g64" : "", seconds);
     binding_.moe_w4a4 = std::move(model);
 }
 }  // namespace strix

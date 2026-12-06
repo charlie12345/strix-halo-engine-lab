@@ -1493,7 +1493,7 @@ struct HipKnownPrefixWindow::Impl {
             guard.run([&] { moe_q4k_a8::known_rows::reserve_kquant_prompt(prefill->logical_rows,routed_config.hidden_size,
                 routed_config.intermediate_size,routed_config.expert_count,routed_config.top_k); });
         // The integer W4A4 body of that step (shared expert GEMM table): its workspace for one chunk of prompt rows.
-        routed_config.prompt_moe_w4a4=routed_config.prompt_kquant_wmma&&(config.fast_prefill_components & kFastPrefillMoeW4a4) != 0U;
+        routed_config.prompt_moe_w4a4=routed_config.prompt_kquant_wmma&&(config.fast_prefill_components & kFastPrefillMoeW4a4Variant) != 0U;
         if(strix::q4k_a8_runtime_enabled() && routed_config.prompt_moe_w4a4 && prefill && prefill->logical_rows>=16U &&
            moe_core::grouped_iu4_g64::supported(routed_config.hidden_size,routed_config.intermediate_size))
             guard.run([&] { moe_q4k_a8::known_rows::reserve_prefill_w4a4(

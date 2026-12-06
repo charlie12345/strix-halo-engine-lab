@@ -164,14 +164,16 @@ inline constexpr std::uint32_t kFastPrefillCapGdn = 256U, kFastPrefillCapQsa = 5
     kFastPrefillCapF16 = kFastPrefillCapGdn | kFastPrefillCapQsa | kFastPrefillCapShared | kFastPrefillCapHc;
 // moew4a4: the routed experts of the grouped WMMA prompt MoE (moekquant) on the integer W4A4 g64 body of the shared expert
 // GEMM table (moe_core/expert_gemm_select.hpp Body::grouped_iu4a4, STRIX_MOE_EXPERT_GEMM=w4a4), one bit per activation
-// variant (STRIX_MOE_W4A4_ACT h32 | plain; exclusive). Requires moekquant; outside kFastPrefillKnown; own identity.
-inline constexpr std::uint32_t kFastPrefillMoeW4a4H32 = 4096U, kFastPrefillMoeW4a4Plain = 8192U,
-    kFastPrefillMoeW4a4 = kFastPrefillMoeW4a4H32 | kFastPrefillMoeW4a4Plain;
+// variant (h128 | plain; exclusive), plus the arm bit (STRIX_MOE_W4A4_ARM=p2: down on the incumbent kernel). Requires
+// moekquant; outside kFastPrefillKnown; own identity per variant and arm.
+inline constexpr std::uint32_t kFastPrefillMoeW4a4H128 = 4096U, kFastPrefillMoeW4a4Plain = 8192U, kFastPrefillMoeW4a4P2 = 16384U,
+    kFastPrefillMoeW4a4Variant = kFastPrefillMoeW4a4H128 | kFastPrefillMoeW4a4Plain,
+    kFastPrefillMoeW4a4 = kFastPrefillMoeW4a4Variant | kFastPrefillMoeW4a4P2;
 // Components the capability prompt route may carry on a non-fast profile.
 inline constexpr std::uint32_t kFastPrefillCapabilityRoute = kFastPrefillMoeKQuant | kFastPrefillCapF16 | kFastPrefillMoeW4a4;
 [[nodiscard]] constexpr bool fast_prefill_moe_w4a4_admitted(std::uint32_t components) noexcept {
-    const std::uint32_t w4a4 = components & kFastPrefillMoeW4a4;
-    return w4a4 == 0U || (w4a4 != kFastPrefillMoeW4a4 && (components & kFastPrefillMoeKQuant) != 0U);
+    const std::uint32_t w4a4 = components & kFastPrefillMoeW4a4, variant = components & kFastPrefillMoeW4a4Variant;
+    return w4a4 == 0U || (variant != 0U && variant != kFastPrefillMoeW4a4Variant && (components & kFastPrefillMoeKQuant) != 0U);
 }
 
 // Prefill/decode arithmetic pair. The prompt prefill may run a different (prefill) profile from

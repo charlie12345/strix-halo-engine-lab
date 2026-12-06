@@ -1381,6 +1381,7 @@ Removal candidates, not proven dead.
 | `STRIX_MOE_ROUTE_WAVE_GRID` | flag | off | exact | `docs/optimizations.json` |
 | `STRIX_MOE_TAIL` | flag | site | unclassified | `docs/models/inkling2-mini/README.md` |
 | `STRIX_MOE_W4A4_ACT` | choice | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
+| `STRIX_MOE_W4A4_ARM` | choice | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_MSA_TEST_CASES` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_MSA_TEST_DECODE_ONLY` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_MSA_TEST_FLASH` | text | site | unclassified | `docs/adding-an-engine.md` |

@@ -190,7 +190,9 @@ template<class Binding> __global__ void fp16_activation_rows(Binding b,const flo
 //   - gate and up read ONE A4 row per assignment (the token's row, input_map()[pos]); the down reads row pair(pos);
 //   - the epilogues take the raw FP32 totals (tiled_core kPlainOut): no output hadamard128, no column scale;
 //   - the down input is activation(pair, gate, up), rotated by hadamard128 when Binding::kRotate (the binding's weights
-//     are then stored rotated along K, so the product is preserved), then the same iu4_quant128.
+//     are then stored rotated along K, so the product is preserved), then the same iu4_quant128;
+//   - Binding::kDownImage == false: no down image; the paired epilogue hands the activation values to
+//     store_activation(pair, col, values) (a layer whose down runs another kernel).
 template<class B,class=void> struct binding_direct : std::false_type {};
 template<class B> struct binding_direct<B,std::void_t<decltype(B::kDirect)>> : std::bool_constant<B::kDirect> {};
 template<class Binding,bool Pair,bool GSave=false,bool Fp16=false> struct Chain {
@@ -229,6 +231,7 @@ template<class Binding,bool Pair,bool GSave=false,bool Fp16=false> struct Chain 
                 if constexpr (kDirect) {
                     #pragma unroll
                     for (unsigned j=0;j<4;++j) a[j]=b.activation(pair,g[j],v[j]);
+                    if constexpr (!Binding::kDownImage) { b.store_activation(pair,col,a); return; }
                     if constexpr (Binding::kRotate) hadamard128(a);
                 } else EpiloguePolicy<Binding>{b}.activation(expert,col,g,v,a);
                 if constexpr (Fp16) {

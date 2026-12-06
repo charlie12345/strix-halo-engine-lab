@@ -13,8 +13,9 @@
 // Run-time override for A/B (generic, every model): STRIX_MOE_EXPERT_GEMM = table (default) | w4a4 | incumbent | fused (TURBO decode).
 // "w4a4" forces the table's block-scaled body (W4A4 for NVFP4 banks, MXFP8 for MXFP8 banks, the integer W4A4 g64 body
 // for GGUF banks on RDNA) where the table has a row for the key; "incumbent" forces the incumbent path.
-// The integer W4A4 body has two activation variants (STRIX_MOE_W4A4_ACT = h32 (default) | plain, expert_gemm_override.hpp):
-// one policy row, the variant is a trait of the body (moe_core/grouped_iu4_g64.hpp).
+// The integer W4A4 body takes its recipe from the model's W4A4 policy (strix/lowprec/a4_policy.hpp); STRIX_MOE_W4A4_ARM
+// (p1 | p2) and STRIX_MOE_W4A4_ACT (policy | h128 | plain) are traits of the body (expert_gemm_override.hpp,
+// moe_core/grouped_iu4_g64.hpp): one policy row here.
 // The override can never bind a body to an unsupported key or to an EXACT launch.
 #include "moe_core/expert_tile_plan.hpp"
 #include "strix/moe/expert_gemm_override.hpp"

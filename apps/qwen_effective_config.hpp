@@ -2155,7 +2155,7 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
     if(charged_memory.estimate && env_is(proposed.environment,"STRIX_MOE_EXPERT_GEMM","w4a4"))
         charged_memory.estimate=[inner=charged_memory.estimate,&manifest](const Options& options) {
             auto r=inner(options);
-            const auto extra=strix::moe_w4a4::image_bytes(manifest);
+            const auto extra=strix::moe_w4a4::plan(manifest,prompt_moe_w4a4_plan_request(options)).bytes;
             if(!extra) return r;
             r.runtime_payload=prefill_checked_add(r.runtime_payload,extra);
             if(!r.owners.empty()) {

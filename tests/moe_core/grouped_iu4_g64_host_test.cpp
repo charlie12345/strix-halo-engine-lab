@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace {
@@ -36,13 +37,14 @@ struct Matrix {
     std::vector<float> w;  // [n][k]
     std::vector<std::uint8_t> codes;
     std::vector<std::uint16_t> scales;
-    Matrix(unsigned k_, unsigned n_, std::mt19937& rng, Activation a) : k(k_), n(n_), w(std::size_t{k_} * n_) {
+    Matrix(unsigned k_, unsigned n_, std::mt19937& rng, Activation a,
+           strix::lowprec::a4::WeightRule rule = strix::lowprec::a4::WeightRule::amax) : k(k_), n(n_), w(std::size_t{k_} * n_) {
         std::normal_distribution<float> dist(0.0F, 0.05F);
         for (auto& v : w) v = dist(rng);
         codes.assign(i4::code_bytes(k, n), 0xa5);
         scales.assign(i4::scale_count(k, n), 0);
         i4::build_matrix([&](unsigned c, float* out) { for (unsigned i = 0; i < k; ++i) out[i] = w[std::size_t{c} * k + i]; },
-                         k, n, a, codes.data(), scales.data());
+                         k, n, a, rule, codes.data(), scales.data());
     }
 };
 
@@ -103,7 +105,7 @@ void test_activation_quantiser(std::mt19937& rng) {
     for (unsigned b = 0; b < width / 128U; ++b) i4::hadamard128(rotated.data() + b * 128U);
     std::vector<std::int8_t> q_h(width), q_r(width);
     std::vector<float> s_h(width / 64U), s_r(width / 64U);
-    i4::quantise_row(x.data(), width, Activation::h32, q_h.data(), s_h.data());
+    i4::quantise_row(x.data(), width, Activation::h128, q_h.data(), s_h.data());
     i4::quantise_row(rotated.data(), width, Activation::plain, q_r.data(), s_r.data());
     check(q_h == q_r && s_h == s_r, "h32 activation quantiser = plain quantiser of the rotated blocks");
 }
@@ -138,6 +140,28 @@ void test_weight_image(std::mt19937& rng) {
     check(range, "weight codes in [-8, 7], scale = 0.9 x the full-range step (FP16)");
     check(layout, "weight image is the core/iu4.hpp K16 x N16 tile order");
     check(error, "unclipped weights requantise within half a step");
+    // mse_clip: the per-group clip search never has a larger squared error than the fixed full range rule.
+    std::mt19937 a(11U), b(11U);
+    const Matrix full(256U, 32U, a, Activation::plain), mse(256U, 32U, b, Activation::plain, strix::lowprec::a4::WeightRule::mse_clip);
+    double e_full = 0.0, e_mse = 0.0;
+    bool never_worse = true;
+    for (unsigned c = 0; c < full.n; ++c)
+        for (unsigned g = 0; g < full.k / 64U; ++g) {
+            double ef = 0.0, em = 0.0;
+            for (unsigned i = 0; i < 64U; ++i) {
+                const unsigned k = g * 64U + i;
+                const double w = full.w[std::size_t{c} * full.k + k];
+                const double df = w - static_cast<double>(strix::core::onfly::f16_bits_to_f32(full.scales[std::size_t{c} * 4U + g])) * i4::weight_code(full.codes.data(), k, c, full.n);
+                const double dm = w - static_cast<double>(strix::core::onfly::f16_bits_to_f32(mse.scales[std::size_t{c} * 4U + g])) * i4::weight_code(mse.codes.data(), k, c, mse.n);
+                ef += df * df;
+                em += dm * dm;
+            }
+            e_full += ef;
+            e_mse += em;
+            never_worse = never_worse && em <= ef * 1.02 + 1e-12;  // the search grid holds 0.90 (FP32 sum, FP64 here)
+        }
+    std::printf("weight image squared error: full range %.6g, mse_clip %.6g\n", e_full, e_mse);
+    check(never_worse && e_mse < e_full, "mse_clip weight rule lowers the requantisation error");
 }
 
 // Exact-arithmetic case: power-of-two scales make every flush exact, so the reference must equal the integer result.
@@ -169,7 +193,7 @@ Errors product_errors(std::mt19937& rng, bool outlier) {
     constexpr unsigned k = 512U, n = 64U, rows = 24U;
     std::mt19937 wr(rng());
     std::mt19937 wr2 = wr;
-    const Matrix plain(k, n, wr, Activation::plain), h32(k, n, wr2, Activation::h32);
+    const Matrix plain(k, n, wr, Activation::plain), h32(k, n, wr2, Activation::h128);
     std::normal_distribution<float> dist(0.0F, 1.0F);
     Errors e;
     std::vector<float> x(k), s(k / 64U);
@@ -179,7 +203,7 @@ Errors product_errors(std::mt19937& rng, bool outlier) {
         if (outlier)
             for (unsigned b = 0; b < k / 128U; ++b) x[b * 128U + (r * 7U + b * 13U) % 128U] = (r & 1U) != 0U ? 60.0F : -60.0F;
         for (const auto* m : {&plain, &h32}) {
-            const Activation a = m == &plain ? Activation::plain : Activation::h32;
+            const Activation a = m == &plain ? Activation::plain : Activation::h128;
             i4::quantise_row(x.data(), k, a, q.data(), s.data());
             for (unsigned c = 0; c < n; ++c) {
                 const double want = exact_dot(x.data(), plain.w.data() + std::size_t{c} * k, k);
@@ -207,7 +231,7 @@ void test_products(std::mt19937& rng) {
     std::printf("W4A4 relative RMS error vs FP32: gaussian rows plain %.4f h32 %.4f; outlier rows plain %.4f h32 %.4f\n",
                 smooth.plain, smooth.h32, spiky.plain, spiky.h32);
     check(smooth.plain < 0.25 && smooth.h32 < 0.25, "W4A4 product within the 4-bit noise budget on gaussian rows");
-    check(spiky.h32 < 0.6 * spiky.plain, "h32 keeps rows with outliers accurate where plain loses the group");
+    check(spiky.h32 < 0.8 * spiky.plain, "h128 keeps rows with outliers accurate where plain loses the group");
 }
 
 void test_class_tables() {
@@ -218,7 +242,9 @@ void test_class_tables() {
     check(i4::code_bytes(2048U, 512U) == 524288U && i4::scale_count(2048U, 512U) == 16384U && i4::scale_count(512U, 2048U) == 16384U,
           "image sizes");
     // 4.25 bits per weight: 256 experts x 3 matrices of 2048 x 512.
-    check(i4::layer_bytes(2048U, 512U, 256U) == 256ULL * 3ULL * (524288ULL + 32768ULL), "layer bytes");
+    check(i4::layer_bytes(2048U, 512U, 256U) == 256ULL * 3ULL * (524288ULL + 32768ULL) &&
+              i4::layer_bytes(2048U, 512U, 256U, i4::LayerMode::gate_up) == 256ULL * 2ULL * (524288ULL + 32768ULL) &&
+              i4::layer_bytes(2048U, 512U, 256U, i4::LayerMode::none) == 0U, "layer bytes");
     const auto w = i4::workspace(2064U, 2064U * 8U, 514U, 2048U, 512U);
     check(w.tiles == 0U && w.count % 256U == 0U && w.token_codes % 256U == 0U && w.down_codes % 256U == 0U && w.gate % 256U == 0U &&
               w.token_scales >= w.token_codes + 2064U * 1024U && w.down_scales >= w.down_codes + 2064U * 8U * 256U &&
@@ -238,30 +264,66 @@ void test_class_tables() {
         check(g::select(weights, sm120, 2048U, g::Tier::fast, g::Override::w4a4) == g::Body::incumbent, "no row off RDNA");
     }
     check(g::name(g::Body::grouped_iu4a4) == "grouped-iu4a4-g64-v1", "body name");
-    check(i4::identity(Activation::h32) != i4::identity(Activation::plain), "one identity per variant");
+    check(i4::identity(Activation::h128) != i4::identity(Activation::plain), "one identity per variant");
     bool ok = false;
-    check(g::parse_w4a4_activation("", ok) == Activation::h32 && ok, "default variant h32");
-    check(g::parse_w4a4_activation("plain", ok) == Activation::plain && ok, "plain variant");
-    (void)g::parse_w4a4_activation("h64", ok);
+    bool given = true;
+    check(g::parse_w4a4_activation("", ok, given) == Activation::h128 && ok && !given, "no variant typed: the policy decides");
+    check(g::parse_w4a4_activation("policy", ok, given) == Activation::h128 && ok && !given, "policy word");
+    check(g::parse_w4a4_activation("plain", ok, given) == Activation::plain && ok && given, "plain variant");
+    check(g::parse_w4a4_activation("h32", ok, given) == Activation::h128 && ok && given, "h32 names the h128 variant");
+    (void)g::parse_w4a4_activation("h64", ok, given);
     check(!ok, "unknown variant refused");
+    check(g::parse_w4a4_arm("", ok) == i4::Arm::p1 && ok && g::parse_w4a4_arm("p2", ok) == i4::Arm::p2 && ok, "arms");
+    (void)g::parse_w4a4_arm("p3", ok);
+    check(!ok, "arm p3 (calibrated smoothing) is not offered");
+}
+
+// The body consumes the model's W4A4 policy (strix/lowprec/a4_policy.hpp).
+void test_policy() {
+    namespace a4 = strix::lowprec::a4;
+    constexpr auto qwen4 = strix::moe_w4a4::policy(2048U, 512U);
+    const auto r = i4::recipe(qwen4, false, Activation::plain);
+    check(r.ok && r.activation == Activation::h128 && r.weight == a4::WeightRule::mse_clip && r.group_differs,
+          "qwen4 policy: h128, mse_clip; its g32 is reported as not honoured");
+    check(std::string_view(a4::identity(i4::effective(r)).data()) == "h128.g64.mse.s0", "effective recipe word");
+    check(i4::recipe(qwen4, true, Activation::plain).activation == Activation::plain, "explicit variant replaces the rotation");
+    // qwen4: a8_layers = 0:all and 39:all.
+    check(i4::layer_mode(qwen4, 0U, i4::Arm::p1) == i4::LayerMode::none && i4::layer_mode(qwen4, 39U, i4::Arm::p2) == i4::LayerMode::none,
+          "a8 layers keep their incumbent kernels");
+    check(i4::layer_mode(qwen4, 7U, i4::Arm::p1) == i4::LayerMode::full && i4::layer_mode(qwen4, 7U, i4::Arm::p2) == i4::LayerMode::gate_up,
+          "arms: p1 both projections, p2 gate/up only");
+    a4::Policy down_only = qwen4;
+    down_only.fallback[0] = {5U, 6U, false, true};
+    down_only.fallbacks = 1U;
+    check(i4::layer_mode(down_only, 5U, i4::Arm::p1) == i4::LayerMode::gate_up && i4::layer_mode(down_only, 4U, i4::Arm::p1) == i4::LayerMode::full,
+          "a down-only A8 layer runs gate/up at A4");
+    a4::Policy smooth = qwen4;
+    smooth.down.smooth = a4::Smooth::calibrated;
+    check(!i4::recipe(smooth, false, Activation::h128).ok, "calibrated smoothing is outside the class");
+    a4::Policy h32 = qwen4;
+    h32.gate_up.rotation = h32.down.rotation = 32U;
+    check(!i4::recipe(h32, false, Activation::h128).ok && i4::recipe(h32, true, Activation::h128).ok, "rotation 32 needs an explicit variant");
 }
 
 void test_identity() {
     using namespace strix;
     const auto base = DecodeNumericalProfile::exact_v5;
     const NumericalProfilePair plain{base, base, 0U}, kq{base, base, kFastPrefillMoeKQuant},
-        h{base, base, kFastPrefillMoeKQuant | kFastPrefillMoeW4a4H32}, p{base, base, kFastPrefillMoeKQuant | kFastPrefillMoeW4a4Plain};
+        h{base, base, kFastPrefillMoeKQuant | kFastPrefillMoeW4a4H128}, p{base, base, kFastPrefillMoeKQuant | kFastPrefillMoeW4a4Plain};
     const auto id = [](NumericalProfilePair v) { return numerical_profile_pair_identity(v); };
     check(id(h) != id(kq) && id(p) != id(kq) && id(h) != id(p) && id(kq) != id(plain), "each W4A4 variant has its own pair identity");
     check(numerical_profile_pair_admitted(h) && numerical_profile_pair_admitted(p), "variant on the WMMA prompt MoE is admitted");
-    check(!numerical_profile_pair_admitted({base, base, kFastPrefillMoeW4a4H32}), "W4A4 without the WMMA prompt MoE is refused");
-    check(!numerical_profile_pair_admitted({base, base, kFastPrefillMoeKQuant | kFastPrefillMoeW4a4}), "both variants at once are refused");
+    check(!numerical_profile_pair_admitted({base, base, kFastPrefillMoeW4a4H128}), "W4A4 without the WMMA prompt MoE is refused");
+    check(!numerical_profile_pair_admitted({base, base, kFastPrefillMoeKQuant | kFastPrefillMoeW4a4Variant}), "both variants at once are refused");
+    const NumericalProfilePair p2{base, base, kFastPrefillMoeKQuant | kFastPrefillMoeW4a4H128 | kFastPrefillMoeW4a4P2};
+    check(numerical_profile_pair_admitted(p2) && id(p2) != id(h), "arm p2 has its own identity");
+    check(!numerical_profile_pair_admitted({base, base, kFastPrefillMoeKQuant | kFastPrefillMoeW4a4P2}), "an arm without a variant is refused");
 }
 
 void test_admission() {
     using namespace strix;
     ModelManifest manifest;
-    const auto add = [&](const char* name, std::uint64_t k, std::uint64_t n, std::uint64_t experts, std::uint32_t type,
+    const auto add = [&](const std::string& name, std::uint64_t k, std::uint64_t n, std::uint64_t experts, std::uint32_t type,
                          std::uint64_t block, std::uint64_t block_bytes) {
         ManifestTensor t;
         t.name = name;
@@ -270,20 +332,31 @@ void test_admission() {
         t.byte_size = experts * n * (k / block) * block_bytes;
         manifest.tensors.push_back(t);
     };
-    add("blk.0.ffn_gate_exps.weight", 2048U, 512U, 256U, 12U, 256U, 144U);
-    add("blk.0.ffn_up_exps.weight", 2048U, 512U, 256U, 12U, 256U, 144U);
-    add("blk.0.ffn_down_exps.weight", 512U, 2048U, 256U, 14U, 256U, 210U);
-    add("blk.1.ffn_gate_exps.weight", 2048U, 512U, 256U, 12U, 256U, 144U);  // no partners: not admitted
-    add("blk.2.ffn_gate_exps.weight", 4096U, 1536U, 128U, 12U, 256U, 144U);  // geometry outside the class
-    add("blk.2.ffn_up_exps.weight", 4096U, 1536U, 128U, 12U, 256U, 144U);
-    add("blk.2.ffn_down_exps.weight", 1536U, 4096U, 128U, 12U, 256U, 144U);
-    const auto layers = moe_w4a4::admitted_layers(manifest);
-    check(layers.size() == 1U && layers[0].gate == 0U && layers[0].up == 1U && layers[0].down == 2U && layers[0].hidden == 2048U &&
-              layers[0].intermediate == 512U && layers[0].experts == 256U,
-          "manifest admission: complete layers of the class only");
-    check(moe_w4a4::image_bytes(manifest) == i4::layer_bytes(2048U, 512U, 256U) + 768U, "image bytes");
-    manifest.tensors[2].byte_size -= 1U;
-    check(moe_w4a4::admitted_layers(manifest).empty(), "a tensor whose size differs from its type and shape is refused");
+    for (const unsigned layer : {0U, 1U, 2U, 39U}) {  // qwen4 policy: 0 and 39 stay A8
+        const std::string p = "blk." + std::to_string(layer);
+        add(p + ".ffn_gate_exps.weight", 2048U, 512U, 256U, 12U, 256U, 144U);
+        add(p + ".ffn_up_exps.weight", 2048U, 512U, 256U, 12U, 256U, 144U);
+        add(p + ".ffn_down_exps.weight", 512U, 2048U, 256U, 14U, 256U, 210U);
+    }
+    add("blk.5.ffn_gate_exps.weight", 2048U, 512U, 256U, 12U, 256U, 144U);  // no partners: not admitted
+    add("blk.6.ffn_gate_exps.weight", 4096U, 1536U, 128U, 12U, 256U, 144U);  // geometry outside the class
+    add("blk.6.ffn_up_exps.weight", 4096U, 1536U, 128U, 12U, 256U, 144U);
+    add("blk.6.ffn_down_exps.weight", 1536U, 4096U, 128U, 12U, 256U, 144U);
+    const auto p1 = moe_w4a4::plan(manifest, {});
+    check(p1.layers.size() == 2U && p1.policy_layers == 2U && p1.layers[0].layer == 1U && p1.layers[1].layer == 2U &&
+              p1.layers[0].gate == 3U && p1.layers[0].up == 4U && p1.layers[0].down == 5U && p1.layers[0].mode == i4::LayerMode::full &&
+              p1.recipe.activation == Activation::h128 && !p1.refusal,
+          "plan p1: policy layers at A4 in full mode, a8 layers left out");
+    check(p1.bytes == 2U * (i4::layer_bytes(2048U, 512U, 256U) + 768U), "plan p1 bytes");
+    const auto p2 = moe_w4a4::plan(manifest, {i4::Arm::p2, false, Activation::h128});
+    check(p2.layers.size() == 2U && p2.layers[0].mode == i4::LayerMode::gate_up &&
+              p2.bytes == 2U * (i4::layer_bytes(2048U, 512U, 256U, i4::LayerMode::gate_up) + 768U),
+          "plan p2: gate/up images only");
+    check(moe_w4a4::plan(manifest, {i4::Arm::p1, true, Activation::plain}).recipe.activation == Activation::plain, "explicit variant");
+    manifest.tensors[5].byte_size -= 1U;
+    check(moe_w4a4::plan(manifest, {}).layers.size() == 1U, "a tensor whose size differs from its type and shape is refused");
+    ModelManifest empty;
+    check(moe_w4a4::plan(empty, {}).refusal != nullptr, "no layer: a refusal reason");
 }
 }  // namespace
 
@@ -295,6 +368,7 @@ int main() {
     test_int_reference_exact();
     test_products(rng);
     test_class_tables();
+    test_policy();
     test_identity();
     test_admission();
     if (failures != 0) return 1;

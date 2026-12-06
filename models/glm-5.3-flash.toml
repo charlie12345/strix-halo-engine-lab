@@ -54,6 +54,19 @@ intermediate = 2048
 first_layer = 3
 shared = 1
 
+# W4A4 expert activation recipe (strix/lowprec/a4_policy.hpp, contract moe-a4-policy-v1): [gate_up, down] pairs.
+# A FAST candidate until its gate v2 receipt (wave4 TICKET); EXACT never reads it. a8_layers keep the A8 class.
+# EXL3 weights already sit in the had128 basis: rotation 128 costs the weight side nothing.
+[moe.a4_policy]
+rotation = [128, 128]
+group = [32, 32]
+weight = "mse_clip"
+smooth_gate_up = "off"
+smooth_down = "off"
+smooth_alpha = 0.5
+a8_layers = ["3:all", "44:all"]
+evidence = "tools/a4_quality/README.md"
+
 [moe.route]
 # Router (include/strix/moe/route_policy.hpp RoutePolicy; words = its enumerator names). The engine binds
 # its policy from these keys: score transform, selection bias, selection key, output order, renormalisation.

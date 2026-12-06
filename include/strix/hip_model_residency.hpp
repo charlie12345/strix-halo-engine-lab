@@ -139,9 +139,11 @@ public:
 
     // Setup-only, after host admission and before any capture/consumer.
     void prepare_qwen_moe_direct_b(const MappedModelFile&, const ModelManifest&);
-    // Setup-only, same point: the integer W4A4 g64 images of the routed experts of every admitted layer
-    // (strix/moe_w4a4_images.hpp) in the given activation variant, bound as binding().moe_w4a4.
-    void prepare_moe_w4a4(const MappedModelFile&, const ModelManifest&, moe_core::expert_gemm::W4a4Activation);
+    // Setup-only, same point: the integer W4A4 g64 images of the routed experts of every layer of the plan
+    // (strix/moe_w4a4_images.hpp: the model's a4_policy recipe, the arm, an optional explicit activation variant),
+    // bound as binding().moe_w4a4.
+    void prepare_moe_w4a4(const MappedModelFile&, const ModelManifest&, moe_core::expert_gemm::W4a4Arm arm,
+                          bool activation_given, moe_core::expert_gemm::W4a4Activation activation);
 
     [[nodiscard]] HipModelResidencyMode
     mode() const noexcept {

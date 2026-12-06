@@ -54,6 +54,7 @@ struct View {
     __device__ __forceinline__ float activation(unsigned, float g, float u) const { return g * u; }
     __device__ __forceinline__ float* output(unsigned pos) const { return out + std::size_t{pos} * H; }
     __device__ __forceinline__ float round(float v) const { return v; }
+    __device__ __forceinline__ void store_activation(unsigned, unsigned, const float (&)[4]) const {}
 };
 
 struct Plan {
@@ -97,7 +98,7 @@ Images make_images(unsigned experts, i4::Activation a, std::mt19937& rng, unsign
             }
             for (auto& v : w) v = dist(rng);
             i4::build_matrix([&](unsigned c, float* out) { std::memcpy(out, w.data() + std::size_t{c} * k, k * sizeof(float)); },
-                             k, n, a, im.codes[m].data() + e * cb, im.scales[m].data() + e * sc);
+                             k, n, a, strix::lowprec::a4::WeightRule::mse_clip, im.codes[m].data() + e * cb, im.scales[m].data() + e * sc);
         }
         im.device.codes[m] = upload(im.codes[m]);
         im.device.scales[m] = upload(im.scales[m]);
@@ -106,12 +107,13 @@ Images make_images(unsigned experts, i4::Activation a, std::mt19937& rng, unsign
     im.device.hidden = H;
     im.device.intermediate = I;
     im.device.activation = a;
+    im.device.down_a4 = true;
     return im;
 }
 
 template <bool Rotate> i4::hip::Status run(const View& v, const Images& im, unsigned rows, unsigned positions, unsigned max_tiles,
                                            int plan, std::uint8_t* ws) {
-    return i4::hip::launch<H, I, Rotate>(v, im.device, rows, positions, max_tiles, plan, ws, nullptr, [] {});
+    return i4::hip::launch<H, I, Rotate, true>(v, im.device, rows, positions, max_tiles, plan, ws, nullptr, [] {});
 }
 
 int oracle(i4::Activation a, int plan, std::mt19937& rng) {
@@ -134,7 +136,7 @@ int oracle(i4::Activation a, int plan, std::mt19937& rng) {
     ok(hipMemset(out, 0xff, std::size_t{positions} * H * sizeof(float)), "poison");
     ok(hipMemset(failed, 0, sizeof(unsigned)), "clear");
     const View view{upload(p.rows_of), upload(p.tiles), ntiles, upload(x), out, failed};
-    const auto status = a == i4::Activation::h32 ? run<true>(view, im, rows, positions, max_tiles, plan, ws)
+    const auto status = a == i4::Activation::h128 ? run<true>(view, im, rows, positions, max_tiles, plan, ws)
                                                  : run<false>(view, im, rows, positions, max_tiles, plan, ws);
     if (status.status != hipSuccess) {
         std::fprintf(stderr, "FAIL %s plan %d: %s (%s)\n", std::string(i4::word(a)).c_str(), plan, status.stage, hipGetErrorString(status.status));
@@ -194,14 +196,14 @@ int timing(unsigned rows) {
     const auto* rows_of = upload(p.rows_of);
     const auto* tiles = upload(p.tiles);
     const auto* xd = upload(x);
-    for (const auto a : {i4::Activation::h32, i4::Activation::plain}) {
+    for (const auto a : {i4::Activation::h128, i4::Activation::plain}) {
         const Images im = make_images(experts, a, rng, 2U);
         const View view{rows_of, tiles, ntiles, xd, out, failed};
         double best = 1e30;
         for (unsigned it = 0; it < 12U; ++it) {
             ok(hipDeviceSynchronize(), "sync");
             const auto t0 = std::chrono::steady_clock::now();
-            const auto status = a == i4::Activation::h32 ? run<true>(view, im, rows, positions, ntiles, plan, ws)
+            const auto status = a == i4::Activation::h128 ? run<true>(view, im, rows, positions, ntiles, plan, ws)
                                                          : run<false>(view, im, rows, positions, ntiles, plan, ws);
             ok(status.status, status.stage);
             ok(hipDeviceSynchronize(), "sync");
@@ -228,7 +230,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--timing") return timing(argc > 2 ? static_cast<unsigned>(std::atoi(argv[2])) : 2048U);
     std::mt19937 rng(20261206U);
     int failures = 0;
-    for (const auto a : {i4::Activation::h32, i4::Activation::plain})
+    for (const auto a : {i4::Activation::h128, i4::Activation::plain})
         for (const int plan : {1, 2}) failures += oracle(a, plan, rng);
     if (failures != 0) return 1;
     std::puts("grouped iu4 g64 device test: ok");

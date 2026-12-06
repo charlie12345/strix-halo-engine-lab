@@ -6,15 +6,18 @@
 //
 //   weights      once at load, every expert matrix (any stored GGUF type, dequantised to FP32 as the format defines) becomes
 //                an IU4 g64 image (core/iu4.hpp tile order): per output column and K64 group one FP16 scale and 64 signed
-//                nibbles in [-8, 7] (core::onfly::quantise_group, fast full range rule).
+//                nibbles in [-8, 7] (core::onfly::quantise_group: the policy's amax = fast full range rule, mse_clip =
+//                the per-group clip search).
 //   activations  on the fly, per row and K64 group: s = max|x| / 7 (1 when the group is zero), q = clamp(RNE(x / s), -7, 7)
 //                (core/activation_quant.hpp iu4_quant128). Gate / up: the TOKEN rows, quantised once per prompt row in the
 //                prologue launch. Down: h = activation(gate, up), quantised in the gate / up epilogue.
 //   product      per output and K64 group an exact int32 sum of nibble products, flushed in ascending group order into an
 //                FP32 total that starts at +0: total += float(sum) * (s_act * float(s_weight)) (separate multiply and add).
 //
+// The recipe (rotation, weight rule, which layers and projections run A4) comes from the model's W4A4 policy
+// (strix/lowprec/a4_policy.hpp) through strix/moe/grouped_iu4_g64_class.hpp recipe() / layer_mode().
 // Activation variants (expert_gemm::W4a4Activation, fixed at load because they select the image):
-//   h32    each 128-input block of the activation row is rotated by the engine's Hadamard transform (core/hadamard.hpp,
+//   h128   each 128-input block of the activation row is rotated by the engine's Hadamard transform (core/hadamard.hpp,
 //          orthonormal and symmetric) before the quantiser, and each 128-input block of every weight row is rotated the
 //          same way before its quantiser: (xH)(Hw) = xw, so the product is preserved while an outlier spreads over the
 //          block instead of setting its group's scale alone.
@@ -33,7 +36,9 @@
 
 namespace strix::moe_core::grouped_iu4_g64 {
 
-inline constexpr int kWeightRule = core::iu4_scale_rule_fast_full;
+[[nodiscard]] constexpr int weight_rule(lowprec::a4::WeightRule rule) noexcept {
+    return rule == lowprec::a4::WeightRule::mse_clip ? core::iu4_scale_rule_mse : core::iu4_scale_rule_fast_full;
+}
 
 // The transform of core/hadamard.hpp on 128 values, same FP32 operations in the same order (ascending strides, then one
 // multiply by 2^-3.5): natural-order Walsh-Hadamard, out[i] = in[i] + in[i ^ s] for bit s clear, in[i ^ s] - in[i] set.
@@ -49,13 +54,13 @@ inline void hadamard128(float* v) noexcept {
 }
 
 // Activation quantiser of one row (width % 128 == 0): q[width] in [-7, 7], s[width / 64]. The arithmetic of
-// iu4_quant128 on each 128-value block (after hadamard128 for h32).
+// iu4_quant128 on each 128-value block (after hadamard128 for h128).
 inline void quantise_row(const float* x, unsigned width, Activation activation, std::int8_t* q, float* s) {
     if (width == 0U || width % kBlock != 0U) throw std::invalid_argument("grouped iu4 g64: row width % 128 != 0");
     float v[kBlock];
     for (unsigned b = 0; b < width / kBlock; ++b) {
         for (unsigned i = 0; i < kBlock; ++i) v[i] = x[b * kBlock + i];
-        if (activation == Activation::h32) hadamard128(v);
+        if (activation == Activation::h128) hadamard128(v);
         for (unsigned g = 0; g < 2U; ++g) {
             float amax = 0.0F;
             for (unsigned i = 0; i < kGroup; ++i) amax = std::fmax(amax, std::fabs(v[g * kGroup + i]));
@@ -72,18 +77,18 @@ inline void quantise_row(const float* x, unsigned width, Activation activation, 
 // Weight image of one matrix. row(n, out): the K FP32 values of output n (the stored row, dequantised). codes:
 // code_bytes(k, n) bytes, scales: scale_count(k, n) FP16 bit patterns. Outputs % 16 == 0, K % 128 == 0.
 template <class Row>
-inline void build_matrix(const Row& row, unsigned k, unsigned n, Activation activation, std::uint8_t* codes,
-                         std::uint16_t* scales) {
+inline void build_matrix(const Row& row, unsigned k, unsigned n, Activation activation, lowprec::a4::WeightRule rule,
+                         std::uint8_t* codes, std::uint16_t* scales) {
     if (k == 0U || k % kBlock != 0U || n == 0U || n % 16U != 0U)
         throw std::invalid_argument("grouped iu4 g64: K % 128 == 0 and N % 16 == 0");
     std::vector<float> w(k);
     int q[kGroup];
     for (unsigned c = 0; c < n; ++c) {
         row(c, w.data());
-        if (activation == Activation::h32)
+        if (activation == Activation::h128)
             for (unsigned b = 0; b < k / kBlock; ++b) hadamard128(w.data() + b * kBlock);
         for (unsigned g = 0; g < k / kGroup; ++g) {
-            scales[std::size_t{c} * (k / kGroup) + g] = core::onfly::quantise_group(w.data() + g * kGroup, kWeightRule, q);
+            scales[std::size_t{c} * (k / kGroup) + g] = core::onfly::quantise_group(w.data() + g * kGroup, weight_rule(rule), q);
             for (unsigned j = 0; j < kGroup; j += 2U)
                 codes[core::iu4_weight_byte(static_cast<int>(g * kGroup + j), static_cast<int>(c), static_cast<int>(n))] =
                     static_cast<std::uint8_t>((static_cast<unsigned>(q[j]) & 15U) | ((static_cast<unsigned>(q[j + 1]) & 15U) << 4U));
@@ -117,6 +122,7 @@ struct LayerImage {
     const std::uint16_t* scales[3]{};
     unsigned experts{}, hidden{}, intermediate{};
     Activation activation{};
+    bool down_a4{};  // false: gate / up only (LayerMode::gate_up), codes[2] / scales[2] are null
 };
 // The images of a model, found by the resident addresses of the stored tensors they were built from.
 struct Model {
@@ -125,6 +131,8 @@ struct Model {
         LayerImage image{};
     };
     Activation activation{};
+    lowprec::a4::WeightRule weight{};
+    Arm arm{};
     std::uint64_t bytes{};
     std::vector<Layer> layers;
     std::vector<std::shared_ptr<void>> owners;  // device allocations

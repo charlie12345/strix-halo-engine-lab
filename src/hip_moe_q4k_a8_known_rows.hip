@@ -1778,6 +1778,126 @@ unsigned prefill_effective_tune(const Request& request,unsigned count,unsigned d
     }
     return tune;
 }
+// Integer W4A4 g64 routed experts (shared body moe_core/hip_grouped_iu4_g64.hpp, selected by the caller through the
+// shared expert GEMM table, Body::grouped_iu4a4; FAST / TURBO class, bits differ from every FP16 form). This file only
+// adapts its rows: the FP16 prologue (clear, route checks, row status), the shared CSR with batches of the plan's tile rows
+// (a CSR batch is a tile), and the view below. The caller merges the raw slot dots as for every other form.
+struct W4a4View {
+    PrefillRows rows;
+    unsigned hidden,inter;
+    float limit;      // SwiGLU clamp, +inf = none
+    unsigned round_bf16;  // 1: each raw slot dot stored once-rounded to BF16 (PrefillRows::rawdots_bf16)
+    __host__ __device__ __forceinline__ const unsigned* token_rows() const { return rows.csr.rows; }
+    __device__ __forceinline__ unsigned tile_count() const {
+        return (rows.csr.summary[0]&~projection_nonfinite)?0U:rows.csr.summary[2];
+    }
+    __device__ __forceinline__ strix::core::IU4GroupTile tile(unsigned t) const {
+        const unsigned begin=rows.csr.begins[t];
+        return {rows.csr.experts[t],begin,rows.csr.begins[t+1U]-begin};
+    }
+    __device__ __forceinline__ float input(unsigned r,unsigned k) const {
+        return __uint_as_float(static_cast<unsigned>(reinterpret_cast<const unsigned short*>(at(rows.input,r))[k])<<16U);
+    }
+    __device__ __forceinline__ void fail_row(unsigned r) const {
+        atomicOr(at(rows.status,r),projection_nonfinite);atomicOr(rows.csr.summary,projection_nonfinite);
+    }
+    __device__ __forceinline__ float activation(unsigned pos,float g,float u) const {
+        const auto c=strix::moe::swiglu_clamp(g,u,limit);  // +inf: every comparison false
+        const float hv=(c.gate/(1.0F+expf(-c.gate)))*c.up;
+        if(!isfinite(g)||!isfinite(u)||!isfinite(hv))fail_row(rows.csr.rows[pos]);
+        return hv;
+    }
+    __device__ __forceinline__ float* output(unsigned pos) const {
+        return at(rows.rawdots,rows.csr.rows[pos])+rows.csr.slots[pos]*hidden;
+    }
+    __device__ __forceinline__ float round(float v) const {
+        return round_bf16?::strix::ops::glu::epilogue<::strix::ops::glu::Round::bf16>(v,nullptr,0U):v;
+    }
+    // Gate / up only (the layer's down is the K-quant FP16 kernel): what the FP16 gate / up epilogue leaves for it, the
+    // FP32 h of (row, slot) and the slot's max |h| word.
+    __device__ __forceinline__ void store_activation(unsigned pos,unsigned col,const float (&h)[4]) const {
+        const unsigned r=rows.csr.rows[pos],slot=rows.csr.slots[pos],lane=threadIdx.x&31U;
+        float* out=at(rows.output,r)+slot*2U*inter+col+lane;
+        float m=0.0F;
+#pragma unroll
+        for(unsigned j=0;j<4U;++j){out[32U*j]=h[j];m=fmaxf(m,fabsf(h[j]));}
+        for(int stride=16;stride!=0;stride/=2)m=fmaxf(m,strix::qwen_dpp::xor32(m,stride));
+        if(lane==0U)atomicMax(reinterpret_cast<unsigned*>(at(rows.down_sums,r))+slot,__float_as_uint(m));
+    }
+};
+// The W4A4 launch of one call: full pass (Down) or gate / up only, in the image's activation variant.
+template<bool Down,class Between>
+static ::strix::moe_core::grouped_iu4_g64::hip::Status launch_prefill_w4a4(const W4a4View& view,
+    const ::strix::moe_core::grouped_iu4_g64::LayerImage& image,unsigned count,unsigned assignments,unsigned max_tiles,int plan,
+    unsigned char* ws,hipStream_t stream,Between between) {
+    namespace i4=::strix::moe_core::grouped_iu4_g64;
+    const auto run=[&]<unsigned H,unsigned I>() {
+        return image.activation==i4::Activation::plain
+            ?i4::hip::launch<H,I,false,Down>(view,image,count,assignments,max_tiles,plan,ws,stream,between)
+            :i4::hip::launch<H,I,true,Down>(view,image,count,assignments,max_tiles,plan,ws,stream,between);
+    };
+    static_assert(std::size(i4::kGeometries)==2U,"bind every geometry of the class here");
+    return view.hidden==2048U?run.template operator()<2048U,512U>():run.template operator()<2560U,640U>();
+}
+struct W4a4Scratch { unsigned char* base=nullptr; std::size_t bytes=0; };
+static W4a4Scratch& w4a4_scratch(){static W4a4Scratch s;return s;}
+static unsigned w4a4_max_tiles(unsigned assignments,unsigned experts,unsigned cap) {
+    return std::min(assignments,experts+(assignments+cap-1U)/cap);
+}
+bool prefill_w4a4_supported(const Request& request,unsigned count) noexcept {
+    namespace i4=::strix::moe_core::grouped_iu4_g64;
+    const auto& shape=request.shape;
+    return i4::supported(shape.hidden,shape.rows)&&request.input==InputKind::bf16&&count>=16U&&count%8U==0U&&
+        count<=q51_known_rows::prefill_max_rows&&shape.top_k>=1U&&shape.top_k<=10U&&shape.experts>=1U&&shape.experts<=512U&&
+        !std::isnan(request.swiglu_limit)&&(!std::isfinite(request.swiglu_limit)||request.swiglu_limit>0.0F);
+}
+void reserve_prefill_w4a4(unsigned rows,unsigned hidden,unsigned intermediate,unsigned experts,unsigned top_k) {
+    namespace i4=::strix::moe_core::grouped_iu4_g64;
+    if(!i4::supported(hidden,intermediate)||rows<16U||!top_k||!experts)
+        throw std::invalid_argument("W4A4 prefill rows: geometry outside the class");
+    const unsigned assignments=rows*top_k;
+    // Both plans: the plan follows each call's rows (64-row tiles need the longer list).
+    const auto bytes=i4::workspace(rows,assignments,w4a4_max_tiles(assignments,experts,i4::tile_rows(1)),hidden,intermediate).bytes;
+    auto& s=w4a4_scratch();
+    if(bytes>s.bytes) {
+        if(s.base)hip_check(hipFree(s.base),"W4A4 prefill scratch free");
+        s.base=nullptr;s.bytes=0;
+        hip_check(hipMalloc(reinterpret_cast<void**>(&s.base),bytes),"W4A4 prefill scratch");
+        s.bytes=bytes;
+    }
+}
+static void enqueue_prefill_w4a4(const Request& request,const PrefillRows& rows,unsigned count,unsigned clear_words,
+    const ::strix::moe_core::grouped_iu4_g64::LayerImage& image,hipStream_t stream) {
+    namespace i4=::strix::moe_core::grouped_iu4_g64;
+    const auto& shape=request.shape;
+    if(!prefill_w4a4_supported(request,count)||clear_words>shape.hidden||image.experts!=shape.experts||!image.down_a4)
+        throw std::invalid_argument("W4A4 prefill: geometry, rows or image outside the class");
+    if(rows.route_bf16||rows.route_i8||prefill_route_prune_state().active())
+        throw std::invalid_argument("W4A4 prefill: route BF16 / I8 and route prune are unsupported");
+    const unsigned assignments=count*shape.top_k;
+    const int plan=i4::plan(assignments,shape.experts);
+    const unsigned cap=i4::tile_rows(plan),max_tiles=w4a4_max_tiles(assignments,shape.experts,cap);
+    const auto& scratch=w4a4_scratch();
+    if(!scratch.base||i4::workspace(count,assignments,max_tiles,shape.hidden,shape.rows).bytes>scratch.bytes)
+        throw std::invalid_argument("W4A4 prefill: workspace not reserved for these rows (reserve_prefill_w4a4)");
+    static const bool witness=[&]{std::fprintf(stderr,"MoE prefill rows: integer W4A4 g64 body, gate/up and down (%s)\n",
+        std::string(i4::identity(image.activation)).c_str());return true;}();
+    (void)witness;
+    (void)prefill_pool_owner().rows(count);
+    hip_check(hipPeekAtLastError(),"W4A4 prefill prologue stale error");
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, f16_prefill_prologue,dim3(count),dim3(256),0,stream,rows,shape.hidden,shape.top_k,shape.experts,clear_words,
+        static_cast<uint4*>(nullptr));
+    hip_check(hipGetLastError(),"W4A4 prefill prologue");
+    const unsigned blocks=PrefillCsrPlan::blocks_for(count,shape.top_k);
+    if(blocks==0U||blocks>csr_mw_blocks_max())
+        throw std::invalid_argument("W4A4 prefill: CSR multi-CTA block count out of range (reserve ceil(rows * top_k / 10) pool rows)");
+    hip_check(PrefillCsrPlan::enqueue(rows,count,shape.experts,shape.top_k,cap,csr_mw_scratch(),stream,false,false),"W4A4 prefill CSR");
+    prefill_stage_reached(1U,stream);
+    const W4a4View view{rows,shape.hidden,shape.rows,request.swiglu_limit,rows.rawdots_bf16?1U:0U};
+    const auto status=launch_prefill_w4a4<true>(view,image,count,assignments,max_tiles,plan,scratch.base,stream,
+        [&]{prefill_stage_reached(2U,stream);});
+    hip_check(status.status,status.stage);
+}
 // K-quant envelope of the f16x grouped prefill (Q4_K gate/up, Q4_K / Q6_K down, top-16 of 512,
 // I 1536, SwiGLU clamp). Envelope = the C1 one (moe_q4k_a8_contract.hpp: rows <= c1_max_rows, top_k <= c1_max_top_k). It runs
 // the plain f16x schedule (prologue with the FP16 A image, shared CSR, gate/up, K-quant down; tune 82, or 80 below 96
@@ -1787,9 +1907,15 @@ unsigned prefill_effective_tune(const Request& request,unsigned count,unsigned d
 // prune) are refused. The caller merges the raw slot dots (rawdots[r][slot*hidden + o]) as for every other form. CSR capacity
 // is reserve_prefill_pools(rows) x 10 assignments: a top-16 caller reserves ceil(rows * 16 / 10).
 static void enqueue_prefill_kquant(const Request& request,const PrefillRows& rows,unsigned count,unsigned clear_words,
-    const unsigned char* gate,const unsigned char* up,unsigned down_type,const unsigned char* down_weights,hipStream_t stream,int form) {
+    const unsigned char* gate,const unsigned char* up,unsigned down_type,const unsigned char* down_weights,hipStream_t stream,int form,
+    const ::strix::moe_core::grouped_iu4_g64::LayerImage* w4a4_gate=nullptr) {
     const auto& shape=request.shape;
     const bool clamp=std::isfinite(request.swiglu_limit);
+    // w4a4_gate: gate / up on the integer W4A4 g64 body (an image without down, LayerMode::gate_up); its epilogue leaves
+    // the FP32 h and max |h| words this envelope's down reads. Plain down only: no DA16 image, no panels, no A8 gate.
+    if(w4a4_gate&&(w4a4_gate->down_a4||form!=3||!prefill_w4a4_supported(request,count)||w4a4_gate->experts!=shape.experts||
+        rows.route_bf16))
+        throw std::invalid_argument("A8 prefill K-quant envelope: W4A4 gate/up image, form or rows outside the class");
     // Weight traits: gate/up Q4_K or Q5_K (one type for both), down Q4_K / Q5_K / Q6_K, any layer mix of them.
     if(!kquant_f16_weights_supported(request.gate_type,request.up_type,down_type))
         throw std::invalid_argument("A8 prefill K-quant envelope: Q4_K / Q5_K gate/up with Q4_K / Q5_K / Q6_K down only");
@@ -1822,7 +1948,7 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
     // (reserve_prefill_pools(rows, I)); otherwise the plain down runs (witness). Same bits either way.
     const std::uint64_t image_halves=static_cast<std::uint64_t>(count)*shape.top_k*shape.rows;
     const bool down_a8=gate_a8&&kquant_down_uses_a8(down_type);
-    const bool want_da16=!gate_a8&&prefill_da16_kquant();
+    const bool want_da16=!gate_a8&&!w4a4_gate&&prefill_da16_kquant();
     const bool da16=want_da16&&da16_image_width()>=shape.rows&&
         image_halves*2U<=da16_image_bytes()&&shape.rows%64U==0U;
     if(want_da16&&!da16) {
@@ -1861,7 +1987,7 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
     };
     const unsigned assignments=count*shape.top_k;
     const unsigned panel_batches=shape.experts+(assignments+Gate64::Batch-1U)/Gate64::Batch;
-    if(panels::hip::requested()!=Width::legacy&&(!da16||panel_batches<=da16_counter_words())) {
+    if(!w4a4_gate&&panels::hip::requested()!=Width::legacy&&(!da16||panel_batches<=da16_counter_words())) {
         if(da16) {
             if(clamp) gate_panel=panels::hip::select<gate_class,project_prefill_f16x_clamped_da16<PanelTune,Gate64>,
                 project_prefill_f16x_clamped_da16<PanelTune,Gate128>>("gate_up_q4k_clamped_da16",shape.rows,shape.hidden,count);
@@ -1930,7 +2056,21 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
                 if(gate_q5k)launch.template operator()<true>();else launch.template operator()<false>();
             }
         };
-        if(gate_a8) {
+        if(w4a4_gate) {
+            namespace i4=::strix::moe_core::grouped_iu4_g64;
+            // A CSR batch is a tile: the envelope's batch cap (64 or 128 assignments) is the plan's tile rows.
+            const int plan=cap==i4::tile_rows(2)?2:1;
+            const auto& scratch=w4a4_scratch();
+            if(cap!=i4::tile_rows(plan)||!scratch.base||i4::workspace(count,assignments,batches,shape.hidden,shape.rows).bytes>scratch.bytes)
+                throw std::invalid_argument("A8 prefill K-quant envelope: W4A4 gate/up workspace not reserved (reserve_prefill_w4a4)");
+            static const bool witness=[&]{std::fprintf(stderr,"MoE prefill rows: integer W4A4 g64 body, gate/up only (%s); "
+                "down on the K-quant FP16 kernel\n",std::string(i4::identity(w4a4_gate->activation)).c_str());return true;}();
+            (void)witness;
+            const W4a4View view{rows,shape.hidden,shape.rows,request.swiglu_limit,0U};
+            const auto status=launch_prefill_w4a4<false>(view,*w4a4_gate,count,assignments,batches,plan,scratch.base,stream,[]{});
+            hip_check(status.status,status.stage);
+        }
+        else if(gate_a8) {
             constexpr unsigned Waves=8U,Columns=8U*Waves;
             const dim3 grid(batches,shape.rows/Columns,cap/wmma_batch);
             const auto project=[&]<bool FloatDown>() {
@@ -2030,107 +2170,6 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
        static_cast<unsigned long long>(count)*shape.top_k>=96ULL*shape.experts)run.template operator()<82U>();
     else run.template operator()<80U>();
 }
-// Integer W4A4 g64 routed experts (shared body moe_core/hip_grouped_iu4_g64.hpp, selected by the caller through the
-// shared expert GEMM table, Body::grouped_iu4a4; FAST / TURBO class, bits differ from every FP16 form). This file only
-// adapts its rows: the FP16 prologue (clear, route checks, row status), the shared CSR with batches of the plan's tile rows
-// (a CSR batch is a tile), and the view below. The caller merges the raw slot dots as for every other form.
-struct W4a4View {
-    PrefillRows rows;
-    unsigned hidden;
-    float limit;      // SwiGLU clamp, +inf = none
-    unsigned round_bf16;  // 1: each raw slot dot stored once-rounded to BF16 (PrefillRows::rawdots_bf16)
-    __host__ __device__ __forceinline__ const unsigned* token_rows() const { return rows.csr.rows; }
-    __device__ __forceinline__ unsigned tile_count() const {
-        return (rows.csr.summary[0]&~projection_nonfinite)?0U:rows.csr.summary[2];
-    }
-    __device__ __forceinline__ strix::core::IU4GroupTile tile(unsigned t) const {
-        const unsigned begin=rows.csr.begins[t];
-        return {rows.csr.experts[t],begin,rows.csr.begins[t+1U]-begin};
-    }
-    __device__ __forceinline__ float input(unsigned r,unsigned k) const {
-        return __uint_as_float(static_cast<unsigned>(reinterpret_cast<const unsigned short*>(at(rows.input,r))[k])<<16U);
-    }
-    __device__ __forceinline__ void fail_row(unsigned r) const {
-        atomicOr(at(rows.status,r),projection_nonfinite);atomicOr(rows.csr.summary,projection_nonfinite);
-    }
-    __device__ __forceinline__ float activation(unsigned pos,float g,float u) const {
-        const auto c=strix::moe::swiglu_clamp(g,u,limit);  // +inf: every comparison false
-        const float hv=(c.gate/(1.0F+expf(-c.gate)))*c.up;
-        if(!isfinite(g)||!isfinite(u)||!isfinite(hv))fail_row(rows.csr.rows[pos]);
-        return hv;
-    }
-    __device__ __forceinline__ float* output(unsigned pos) const {
-        return at(rows.rawdots,rows.csr.rows[pos])+rows.csr.slots[pos]*hidden;
-    }
-    __device__ __forceinline__ float round(float v) const {
-        return round_bf16?::strix::ops::glu::epilogue<::strix::ops::glu::Round::bf16>(v,nullptr,0U):v;
-    }
-};
-struct W4a4Scratch { unsigned char* base=nullptr; std::size_t bytes=0; };
-static W4a4Scratch& w4a4_scratch(){static W4a4Scratch s;return s;}
-static unsigned w4a4_max_tiles(unsigned assignments,unsigned experts,unsigned cap) {
-    return std::min(assignments,experts+(assignments+cap-1U)/cap);
-}
-bool prefill_w4a4_supported(const Request& request,unsigned count) noexcept {
-    namespace i4=::strix::moe_core::grouped_iu4_g64;
-    const auto& shape=request.shape;
-    return i4::supported(shape.hidden,shape.rows)&&request.input==InputKind::bf16&&count>=16U&&count%8U==0U&&
-        count<=q51_known_rows::prefill_max_rows&&shape.top_k>=1U&&shape.top_k<=10U&&shape.experts>=1U&&shape.experts<=512U&&
-        !std::isnan(request.swiglu_limit)&&(!std::isfinite(request.swiglu_limit)||request.swiglu_limit>0.0F);
-}
-void reserve_prefill_w4a4(unsigned rows,unsigned hidden,unsigned intermediate,unsigned experts,unsigned top_k) {
-    namespace i4=::strix::moe_core::grouped_iu4_g64;
-    if(!i4::supported(hidden,intermediate)||rows<16U||!top_k||!experts)
-        throw std::invalid_argument("W4A4 prefill rows: geometry outside the class");
-    const unsigned assignments=rows*top_k;
-    // Both plans: the plan follows each call's rows (64-row tiles need the longer list).
-    const auto bytes=i4::workspace(rows,assignments,w4a4_max_tiles(assignments,experts,i4::tile_rows(1)),hidden,intermediate).bytes;
-    auto& s=w4a4_scratch();
-    if(bytes>s.bytes) {
-        if(s.base)hip_check(hipFree(s.base),"W4A4 prefill scratch free");
-        s.base=nullptr;s.bytes=0;
-        hip_check(hipMalloc(reinterpret_cast<void**>(&s.base),bytes),"W4A4 prefill scratch");
-        s.bytes=bytes;
-    }
-}
-static void enqueue_prefill_w4a4(const Request& request,const PrefillRows& rows,unsigned count,unsigned clear_words,
-    const ::strix::moe_core::grouped_iu4_g64::LayerImage& image,hipStream_t stream) {
-    namespace i4=::strix::moe_core::grouped_iu4_g64;
-    const auto& shape=request.shape;
-    if(!prefill_w4a4_supported(request,count)||clear_words>shape.hidden||image.experts!=shape.experts)
-        throw std::invalid_argument("W4A4 prefill: geometry, rows or image outside the class");
-    if(rows.route_bf16||rows.route_i8||prefill_route_prune_state().active())
-        throw std::invalid_argument("W4A4 prefill: route BF16 / I8 and route prune are unsupported");
-    const unsigned assignments=count*shape.top_k;
-    const int plan=i4::plan(assignments,shape.experts);
-    const unsigned cap=i4::tile_rows(plan),max_tiles=w4a4_max_tiles(assignments,shape.experts,cap);
-    const auto& scratch=w4a4_scratch();
-    if(!scratch.base||i4::workspace(count,assignments,max_tiles,shape.hidden,shape.rows).bytes>scratch.bytes)
-        throw std::invalid_argument("W4A4 prefill: workspace not reserved for these rows (reserve_prefill_w4a4)");
-    static const bool witness=[&]{std::fprintf(stderr,"MoE prefill rows: integer W4A4 g64 body (%s, activation %s)\n",
-        std::string(i4::identity(image.activation)).c_str(),std::string(i4::word(image.activation)).c_str());return true;}();
-    (void)witness;
-    (void)prefill_pool_owner().rows(count);
-    hip_check(hipPeekAtLastError(),"W4A4 prefill prologue stale error");
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, f16_prefill_prologue,dim3(count),dim3(256),0,stream,rows,shape.hidden,shape.top_k,shape.experts,clear_words,
-        static_cast<uint4*>(nullptr));
-    hip_check(hipGetLastError(),"W4A4 prefill prologue");
-    const unsigned blocks=PrefillCsrPlan::blocks_for(count,shape.top_k);
-    if(blocks==0U||blocks>csr_mw_blocks_max())
-        throw std::invalid_argument("W4A4 prefill: CSR multi-CTA block count out of range (reserve ceil(rows * top_k / 10) pool rows)");
-    hip_check(PrefillCsrPlan::enqueue(rows,count,shape.experts,shape.top_k,cap,csr_mw_scratch(),stream,false,false),"W4A4 prefill CSR");
-    prefill_stage_reached(1U,stream);
-    const W4a4View view{rows,shape.hidden,request.swiglu_limit,rows.rawdots_bf16?1U:0U};
-    const auto run=[&]<unsigned H,unsigned I>() {
-        const auto between=[&]{prefill_stage_reached(2U,stream);};
-        return image.activation==i4::Activation::plain
-            ?i4::hip::launch<H,I,false>(view,image,count,assignments,max_tiles,plan,scratch.base,stream,between)
-            :i4::hip::launch<H,I,true>(view,image,count,assignments,max_tiles,plan,scratch.base,stream,between);
-    };
-    const auto status=shape.hidden==2048U?run.template operator()<2048U,512U>():run.template operator()<2560U,640U>();
-    static_assert(std::size(i4::kGeometries)==2U,"bind every geometry of the class here");
-    hip_check(status.status,status.stage);
-}
 void enqueue_prefill(const Request& request,const PrefillRows& rows,unsigned count,unsigned clear_words,
     const unsigned char* gate,const unsigned char* up,unsigned down_type,const unsigned char* down_weights,hipStream_t stream,int form,DirectBOperands direct_assets,
     const ::strix::moe_core::grouped_iu4_g64::LayerImage* w4a4) {
@@ -2139,12 +2178,13 @@ void enqueue_prefill(const Request& request,const PrefillRows& rows,unsigned cou
     prefill_certificate_flag()=false;prefill_tiers_flag()=0;prefill_down_lds_flag()=false;
     prefill_fused_flag()=false;prefill_da16_flag()=false;prefill_tile64_flag()=false;prefill_small_flag()=false;prefill_clear_skipped_flag()=false;
     // The caller selected the integer W4A4 body for this layer (expert_gemm_select) and bound its image.
-    if(w4a4){enqueue_prefill_w4a4(request,rows,count,clear_words,*w4a4,stream);return;}
+    if(w4a4&&w4a4->down_a4){enqueue_prefill_w4a4(request,rows,count,clear_words,*w4a4,stream);return;}
     // K-quant down, top_k > 10, expert rows > 640 or a SwiGLU clamp: the K-quant envelope (plain f16x schedule).
     if(form==kquant_gate_a8_form||down_type==12U||down_type==13U||down_type==14U||request.shape.top_k>10U||request.shape.rows>max_rows||std::isfinite(request.swiglu_limit)) {
-        enqueue_prefill_kquant(request,rows,count,clear_words,gate,up,down_type,down_weights,stream,form);
+        enqueue_prefill_kquant(request,rows,count,clear_words,gate,up,down_type,down_weights,stream,form,w4a4);
         return;
     }
+    if(w4a4)throw std::invalid_argument("A8 prefill: a W4A4 gate/up-only image runs in the K-quant envelope only");
     if(rows.rawdots_bf16)
         throw std::invalid_argument("A8 prefill: BF16-rounded raw slot dots (rawdots_bf16) run in the K-quant envelope only");
     if((down_type!=7U&&down_type!=8U&&!gsq_a8::down_type(down_type))||(request.gate_type!=12U&&!q5k&&!q20)||

@@ -2761,8 +2761,11 @@ static int run_decode_entry(
     auto& model_residency = *model_owner;
     if(options.prefill_moe_direct_b)model_residency.prepare_qwen_moe_direct_b(mapped,manifest);
     // Integer W4A4 g64 expert images of the grouped WMMA prompt MoE (STRIX_MOE_EXPERT_GEMM=w4a4), in the resolved variant.
-    if(options.prompt_moe_w4a4)model_residency.prepare_moe_w4a4(mapped,manifest,options.prompt_moe_w4a4_plain?
-        strix::moe_core::expert_gemm::W4a4Activation::plain:strix::moe_core::expert_gemm::W4a4Activation::h32);
+    if(options.prompt_moe_w4a4) {
+        // The resolver stored the resolved variant: pass it as given so the loader builds exactly that image.
+        const auto request=strix::decode_cli::prompt_moe_w4a4_plan_request(options);
+        model_residency.prepare_moe_w4a4(mapped,manifest,request.arm,true,request.activation);
+    }
     const auto direct_b_completed_receipt=[&]() {
         if(!options.prefill_moe_direct_b_requested)return std::string{};
         const auto& p=model_residency.binding().qwen_moe_prepared;

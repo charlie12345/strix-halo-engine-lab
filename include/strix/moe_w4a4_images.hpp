@@ -1,29 +1,67 @@
 #pragma once
 // Host admission of the integer W4A4 g64 expert images (moe_core/grouped_iu4_g64.hpp): which layers of a manifest get an
-// image and what it costs. Pure manifest inspection (no I/O); the loader (HipModelResidency::prepare_moe_w4a4) and the
-// resolver's memory charge read this one list.
+// image, in which mode, under which recipe, and what it costs. Pure manifest inspection (no I/O); the resolver, its
+// memory charge and the loader (HipModelResidency::prepare_moe_w4a4) read this one plan. The recipe is the model's W4A4
+// policy ([moe.a4_policy], strix/lowprec/a4_policy.hpp) as the class takes it (grouped_iu4_g64_class.hpp recipe()).
 #include "strix/moe/grouped_iu4_g64_class.hpp"
 #include "strix/ggml_dequant.hpp"
+#include "strix/model_data/qwen3_8_flash_next.hpp"
+#include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "strix/model_manifest.hpp"
 
 #include <cstdint>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace strix::moe_w4a4 {
 
+namespace i4 = moe_core::grouped_iu4_g64;
+
 struct Layer {
     std::uint32_t gate = 0, up = 0, down = 0;  // manifest tensor indices
     unsigned hidden = 0, intermediate = 0, experts = 0;
+    std::uint32_t layer = 0;                   // block index (blk.<N>.)
+    i4::LayerMode mode = i4::LayerMode::none;
+};
+// What the user typed: the arm and an optional explicit activation variant.
+struct Request {
+    i4::Arm arm = i4::Arm::p1;
+    bool activation_given = false;
+    i4::Activation activation = i4::Activation::h128;
+};
+struct Plan {
+    i4::Recipe recipe{};
+    i4::Arm arm = i4::Arm::p1;
+    std::vector<Layer> layers;     // layers with an image (mode gate_up or full)
+    std::uint32_t policy_layers = 0;  // layers of the class the policy keeps on their incumbent kernels
+    std::uint64_t bytes = 0;       // device bytes of the images
+    const char* refusal = nullptr; // why there is no layer (nullptr when layers is not empty)
 };
 
+// The W4A4 policy of a class geometry. The Qwen contracts are selected by width (one GGUF architecture name), so the
+// geometry names the model: 2048 x 512 = qwen4-35b-a3b, 2560 x 640 = qwen3.8-flash-next.
+[[nodiscard]] constexpr lowprec::a4::Policy policy(unsigned hidden, unsigned intermediate) noexcept {
+    static_assert(std::size(i4::kGeometries) == 2U, "name the policy of every class geometry");
+    (void)intermediate;
+    return hidden == 2048U ? STRIX_A4_POLICY(model_data::qwen4_35b_a3b::moe) : STRIX_A4_POLICY(model_data::qwen3_8_flash_next::moe);
+}
+[[nodiscard]] inline int block_of(std::string_view name) {
+    if (!name.starts_with("blk.")) return -1;
+    int v = 0;
+    std::size_t i = 4;
+    for (; i < name.size() && name[i] >= '0' && name[i] <= '9' && i < 8U; ++i) v = v * 10 + (name[i] - '0');
+    return i > 4U && i < name.size() && name[i] == '.' ? v : -1;
+}
+
 // Layers whose three routed-expert tensors are local, of a type the host dequantiser reads, shaped
-// gate / up [hidden, intermediate, experts] and down [intermediate, hidden, experts] with a geometry of the class.
-[[nodiscard]] inline std::vector<Layer> admitted_layers(const ModelManifest& manifest) {
-    namespace i4 = moe_core::grouped_iu4_g64;
+// gate / up [hidden, intermediate, experts] and down [intermediate, hidden, experts] with a geometry of the class, in
+// the mode the policy and the arm give them.
+[[nodiscard]] inline Plan plan(const ModelManifest& manifest, const Request& request) {
     constexpr std::string_view gate_name = ".ffn_gate_exps.weight";
-    std::vector<Layer> layers;
+    Plan out;
+    out.arm = request.arm;
     const auto find = [&](const std::string& name) -> int {
         for (std::size_t i = 0; i < manifest.tensors.size(); ++i)
             if (manifest.tensors[i].name == name) return static_cast<int>(i);
@@ -36,12 +74,13 @@ struct Layer {
         const auto g = ggml_dequant::geometry(t.ggml_type);
         return g && k % g->block_elements == 0U && t.byte_size == experts * n * (k / g->block_elements) * g->block_bytes;
     };
+    bool any = false, recipe_set = false;
     for (std::size_t i = 0; i < manifest.tensors.size(); ++i) {
         const auto& gate = manifest.tensors[i];
         if (!gate.name.ends_with(gate_name) || gate.dimensions.size() != 3U) continue;
         const std::string prefix = gate.name.substr(0, gate.name.size() - gate_name.size());
-        const int up = find(prefix + ".ffn_up_exps.weight"), down = find(prefix + ".ffn_down_exps.weight");
-        if (up < 0 || down < 0) continue;
+        const int up = find(prefix + ".ffn_up_exps.weight"), down = find(prefix + ".ffn_down_exps.weight"), block = block_of(gate.name);
+        if (up < 0 || down < 0 || block < 0) continue;
         const std::uint64_t h = gate.dimensions[0], inter = gate.dimensions[1], experts = gate.dimensions[2];
         if (h > 65536U || inter > 65536U || experts == 0U || experts > 65536U ||
             !i4::supported(static_cast<unsigned>(h), static_cast<unsigned>(inter)))
@@ -49,18 +88,23 @@ struct Layer {
         if (!matrix(gate, h, inter, experts) || !matrix(manifest.tensors[static_cast<std::size_t>(up)], h, inter, experts) ||
             !matrix(manifest.tensors[static_cast<std::size_t>(down)], inter, h, experts))
             continue;
-        layers.push_back({static_cast<std::uint32_t>(i), static_cast<std::uint32_t>(up), static_cast<std::uint32_t>(down),
-                          static_cast<unsigned>(h), static_cast<unsigned>(inter), static_cast<unsigned>(experts)});
+        any = true;
+        const auto p = policy(static_cast<unsigned>(h), static_cast<unsigned>(inter));
+        const auto r = i4::recipe(p, request.activation_given, request.activation);
+        if (!recipe_set) { out.recipe = r; recipe_set = true; }
+        if (!r.ok || r.activation != out.recipe.activation || r.weight != out.recipe.weight) continue;
+        const auto mode = i4::layer_mode(p, static_cast<std::uint32_t>(block), request.arm);
+        if (mode == i4::LayerMode::none) { ++out.policy_layers; continue; }
+        out.layers.push_back({static_cast<std::uint32_t>(i), static_cast<std::uint32_t>(up), static_cast<std::uint32_t>(down),
+                              static_cast<unsigned>(h), static_cast<unsigned>(inter), static_cast<unsigned>(experts),
+                              static_cast<std::uint32_t>(block), mode});
+        out.bytes += i4::layer_bytes(static_cast<unsigned>(h), static_cast<unsigned>(inter), static_cast<unsigned>(experts), mode) + 3U * 256U;
     }
-    return layers;
-}
-
-// Device bytes of the images of every admitted layer.
-[[nodiscard]] inline std::uint64_t image_bytes(const ModelManifest& manifest) {
-    std::uint64_t bytes = 0;
-    for (const auto& l : admitted_layers(manifest))
-        bytes += moe_core::grouped_iu4_g64::layer_bytes(l.hidden, l.intermediate, l.experts) + 3U * 256U;
-    return bytes;
+    if (out.layers.empty())
+        out.refusal = !any ? "no routed-expert layer of the class geometry" :
+            !out.recipe.ok ? "the model's a4_policy is outside the class (rotation, weight rule or smoothing)" :
+            "the policy keeps every layer at A8";
+    return out;
 }
 
 }  // namespace strix::moe_w4a4

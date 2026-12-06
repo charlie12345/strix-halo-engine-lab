@@ -6002,6 +6002,7 @@ void qsa_fast_batch_flush(hipStream_t stream) {
     if (auto* stats = qsa_launch_stats()) stats->batch_groups.fetch_add(b.groups.size(), std::memory_order_relaxed);
     const auto n = static_cast<std::uint32_t>(b.groups.size());
     constexpr unsigned TR = 4U, G = 3U, HG = G * (16U / TR);
+    const bool eight_heads = qsa_shape::prefill_eight_heads(b.heads, b.kv_heads, qsa_fast::kDim);
     // The merge-capable kernel only where some tile can reach the merge threshold: below it that kernel runs the range
     // form with the merge form's larger LDS footprint (lower occupancy).
     const bool merge_reachable = [&] {
@@ -6030,7 +6031,7 @@ void qsa_fast_batch_flush(hipStream_t stream) {
     // Length-gated so it never costs context length: only for batches of at most STRIX_QPF2K_SHADOW_MAX_TOKENS tokens
     // (default 131072) and only if at least 2 GiB of device memory stay free; otherwise the BF16 attend runs.
     void* shadow = nullptr;
-    if (qpf2k_qsa_mask() & 32U) {
+    if (!eight_heads && (qpf2k_qsa_mask() & 32U)) {
         static const std::uint64_t cap = [] { const char* v = std::getenv("STRIX_QPF2K_SHADOW_MAX_TOKENS");
             return v ? std::strtoull(v, nullptr, 0) : std::uint64_t{131072}; }();
         std::uint64_t tokens = 0;
@@ -6057,16 +6058,22 @@ void qsa_fast_batch_flush(hipStream_t stream) {
             qpf2k_shadow_skipped.fetch_add(1U, std::memory_order_relaxed);
         }
     }
-    if (qsa_fast_kv_pair_enabled() && (shadow || !(qpf2k_qsa_mask() & 64U))) {
+    if (qsa_fast_kv_pair_enabled() && (eight_heads || shadow || !(qpf2k_qsa_mask() & 64U))) {
         // All-on record: the paired loader lives in the group-major attend (QSA mask bit 6) and never on the shadow route.
         static const bool noted = [&] {
             strix::profile::all_on::engaged("STRIX_QSA_FAST_KV_PAIR", false,
+                eight_heads ? "the eight-head attend route runs instead" :
                 shadow ? "the shadow attend route runs instead" : "group-major attend (QSA mask bit 6) is not selected", std::cerr);
             return true;
         }();
         (void)noted;
     }
-    if (shadow) {
+    if (eight_heads) {
+        constexpr unsigned waves = 2U;
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_fast::attend_multi_kernel<64U, TR, waves>),
+            dim3(n * (64U / TR), b.kv_heads), dim3((2U * waves + 4U) * 32U), 0, stream,
+            slot.views, b.kv, b.kv_heads, b.heads, b.union_at);
+    } else if (shadow) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_fast::attend_shadow_multi_kernel<64U, TR, G>), dim3(n * (64U / TR), b.kv_heads * (b.heads / b.kv_heads / HG), 1U),
             dim3((2U * G + 4U) * 32U), 0, stream, slot.views, static_cast<const std::uint16_t*>(shadow), b.kv_heads, b.heads, b.union_at);
         check_hip(hipFreeAsync(shadow, stream), "QSA attend shadow free");
@@ -6113,17 +6120,21 @@ void qsa_fast_batch_flush(hipStream_t stream) {
 
 template <unsigned Rows, bool Int8 = false>
 bool launch_qsa_fast_prefill(const QsaKnownRows<Rows>& prepared, const PreparedIndexedLaunch& a, std::uint32_t maximum_selected,
-    hipStream_t stream) {
+    hipStream_t stream, bool eight_heads) {
     static const unsigned tile = [] { const char* v = std::getenv("STRIX_QSA_FAST_TILE"); const int n = v ? std::atoi(v) : 4;
         return n == 8 || n == 16 ? static_cast<unsigned>(n) : 4U; }();
     static const unsigned forced_splits = [] { const char* v = std::getenv("STRIX_QSA_FAST_SPLITS"); const int n = v ? std::atoi(v) : 0;
         return n >= 1 && n <= 8 ? static_cast<unsigned>(n) : 0U; }();
     const auto cap = qsa_union_cap_active();
-    if (cap && tile != 4U) throw std::invalid_argument("QSA union cap requires STRIX_QSA_FAST_TILE=4");
+    if (cap && !eight_heads && tile != 4U) throw std::invalid_argument("QSA union cap requires STRIX_QSA_FAST_TILE=4");
     // STRIX_QPF2K_QSA bit 4: any path below except the attend-batch push reads the selections now (or lets the exact
     // kernels read them), so deferred selections are launched first.
     const auto need_selections = [&] { qpf2k_select_flush(stream); };
     if (a.head_dim != qsa_fast::kDim || !a.kv_heads || a.attention_heads % a.kv_heads) { need_selections(); return false; }
+    if (eight_heads && (Int8 || !qsa_shape::prefill_eight_heads(a.attention_heads, a.kv_heads, a.head_dim))) {
+        need_selections();
+        return false;
+    }
     const auto heads = a.attention_heads, per_kv = heads / a.kv_heads;
     qsa_fast::Views<Rows> views{};
     views.compact_query = a.workspace.compact_qsa_inputs;
@@ -6152,7 +6163,7 @@ bool launch_qsa_fast_prefill(const QsaKnownRows<Rows>& prepared, const PreparedI
         const auto union_at = splits * heads * qsa_fast::kPartial;
         if constexpr (Rows == 64U && !Int8) {
             auto& b = qsa_fast_batch();
-            if (b.active && splits == 1U && TR == 4U && G == 3U) {
+            if (b.active && splits == 1U && TR == 4U && (G == 3U || G == 2U)) {
                 const auto* kv = reinterpret_cast<const std::uint16_t*>(a.kv_state.address);
                 if (!b.groups.empty() && (b.kv != kv || b.kv_heads != a.kv_heads || b.heads != heads || b.union_at != union_at))
                 {
@@ -6194,6 +6205,7 @@ bool launch_qsa_fast_prefill(const QsaKnownRows<Rows>& prepared, const PreparedI
         check_hip(hipGetLastError(), "QSA fast prefill launch");
         return true;
     };
+    if constexpr (!Int8) if (eight_heads) return run.template operator()<4U, 2U>();
     if (tile == 16U) return run.template operator()<16U, 12U>();
     if (tile == 8U) return run.template operator()<8U, 6U>();
     return run.template operator()<4U, 3U>();
@@ -6828,7 +6840,8 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
         bool fast = false;
         // STRIX_QSA_FAST_INT8=1 (opt-in): kv-int8-tok-v1 prefill groups also run the fast kernels (int8 loaders).
         if constexpr (Rows > 8U) if ((!Int8 || qsa_fast_int8_enabled()) && config.qsa_fast_prefill)
-            fast = launch_qsa_fast_prefill<Rows, Int8>(prepared, a, maximum_selected, stream);
+            fast = launch_qsa_fast_prefill<Rows, Int8>(prepared, a, maximum_selected, stream,
+                config.qsa_prefill_eight_heads);
         bool grouped = false, grouped_score = false;
         const auto per_kv = a.kv_heads && a.attention_heads % a.kv_heads == 0U ? a.attention_heads / a.kv_heads : 0U;
         const unsigned head_group = qsa_head_group(head_group_requested, per_kv);

@@ -15,14 +15,14 @@
 // meant as a schedule, not a numerics lever; that the 64-row and 128-row tiles give the same bits at this geometry is
 // a device check (2048 vs 4096 logits), not assumed.
 //
-// STRIX_MOE_PROMPT_PASS_ROWS = 2048 | 4096 | 8192 (unset/empty: 4096). 2048 is the previous fixed schedule.
+// STRIX_MOE_PROMPT_PASS_ROWS = 2048 | 4096 | 8192 (unset/empty: 2048).
 
 #include <cstdint>
 
 namespace strix::moe_prompt_pass {
 
 inline constexpr unsigned kChoices[] = {2048U, 4096U, 8192U};
-inline constexpr unsigned kDefaultChoice = 1U;  // 4096
+inline constexpr unsigned kDefaultChoice = 0U;  // 2048
 inline constexpr unsigned kJoinSlack = 15U;     // a remainder under 16 rows joins the previous pass
 
 [[nodiscard]] constexpr unsigned rows_for_choice(unsigned choice) noexcept {

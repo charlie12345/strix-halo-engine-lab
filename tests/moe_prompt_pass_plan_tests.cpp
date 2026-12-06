@@ -1,6 +1,7 @@
 // Pass plan of the routed-expert prompt rows (strix/moe_prompt_pass_plan.hpp): coverage, the rows contract per pass,
 // the reserved scratch rows, the 2048-row schedule it replaces, and the tile-batch bound the launches cover.
 #include "strix/moe_prompt_pass_plan.hpp"
+#include "strix/moe_route_bf16.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -20,7 +21,7 @@ int main() {
     namespace pp = strix::moe_prompt_pass;
     expect(pp::rows_for_choice(0U) == 2048U && pp::rows_for_choice(1U) == 4096U && pp::rows_for_choice(2U) == 8192U,
         "choices map to 2048 / 4096 / 8192");
-    expect(pp::rows_for_choice(pp::kDefaultChoice) == 4096U && pp::rows_for_choice(7U) == 4096U, "default pass is 4096 rows");
+    expect(pp::rows_for_choice(pp::kDefaultChoice) == 2048U && pp::rows_for_choice(7U) == 2048U, "default pass is 2048 rows");
 
     for (const unsigned pass : pp::kChoices) {
         bool covered = true, contract = true, reserved = true;
@@ -68,6 +69,10 @@ int main() {
     expect(pp::pass_count(8192U, 4096U) == 2U && pp::pass_count(8200U, 4096U) == 2U && pp::pass_count(8216U, 4096U) == 3U,
         "joined tails under 16 rows");
     expect(pp::tile_bound(16U, 8U, 256U) == 128U, "tiny pass: bound by assignments");
+    const auto full_bytes = 4096U * strix::moe_route_row_bytes(2048U, 8U, false);
+    const auto compact_bytes = 4096U * strix::moe_route_row_bytes(2048U, 8U, true);
+    expect(full_bytes == 256U * 1024U * 1024U && compact_bytes == full_bytes / 2U,
+        "compact down slots halve the active 4096-row slot image");
 
     if (failures != 0) return EXIT_FAILURE;
     std::puts("moe prompt pass plan: PASS");

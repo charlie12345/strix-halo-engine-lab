@@ -2910,12 +2910,14 @@ struct KQuantPromptScratch {
     std::size_t bytes=0;
     unsigned rows=0,hidden=0,intermediate=0,experts=0,top_k=0;
     unsigned pass_rows=0;  // the pass the scratch was reserved for (kquant_prompt_pass_rows() at reserve)
+    bool compact_bf16=false;
 };
 KQuantPromptScratch& kquant_prompt_scratch(){static KQuantPromptScratch s;return s;}
 struct KQuantPromptLayout {
     std::size_t codes,deltas,sums,status,output,clear,down_codes,down_deltas,down_sums,rawdots,csr,bytes;
 };
-KQuantPromptLayout kquant_prompt_layout(unsigned rows,unsigned hidden,unsigned inter,unsigned experts,unsigned top_k) {
+KQuantPromptLayout kquant_prompt_layout(unsigned rows,unsigned hidden,unsigned inter,unsigned experts,unsigned top_k,
+    bool compact_bf16) {
     const auto align=[](std::size_t n){return (n+255U)/256U*256U;};
     const std::size_t R=rows,H=hidden,I=inter,K=top_k;
     KQuantPromptLayout l{};
@@ -2924,7 +2926,7 @@ KQuantPromptLayout kquant_prompt_layout(unsigned rows,unsigned hidden,unsigned i
     l.codes=take(R*H);l.deltas=take(R*(H/32U)*4U);l.sums=take(R*(H/32U)*4U);l.status=take(R*256U);
     l.output=take(R*K*2U*I*4U);l.clear=take(R*H*4U);
     l.down_codes=take(R*K*I);l.down_deltas=take(R*K*(I/32U)*4U);l.down_sums=take(R*K*(I/32U)*4U);
-    l.rawdots=take(R*K*H*4U);
+    l.rawdots=take(R*moe_route_row_bytes(hidden,top_k,compact_bf16));
     l.csr=take(q51_known_rows::scratch_layout(rows,experts,top_k,true).bytes);
     l.bytes=at;
     return l;
@@ -2937,27 +2939,34 @@ __device__ __forceinline__ unsigned kquant_prompt_bf16(float x) {
 }
 // out[r][2p..2p+1] = BF16(sum over k ascending of w[r][k] * raw[r][k][2p..2p+1]), an FP32 fmaf chain from 0.
 // status_or (optional): the OR of every row's envelope status word (row r at status + 64r).
-template<bool H32>
-__global__ __launch_bounds__(256) void kquant_prompt_merge(const float* rawdots,const float* weights,std::uint64_t weight_stride,
+template<bool H32, bool CompactBF16 = false>
+__global__ __launch_bounds__(256) void kquant_prompt_merge(const void* rawdots,const float* weights,std::uint64_t weight_stride,
     unsigned char* output,std::uint64_t output_stride,unsigned hidden,unsigned top_k,const unsigned* status,unsigned* status_or,
     const unsigned* csr_status) {
     const unsigned r=blockIdx.y,p=blockIdx.x*blockDim.x+threadIdx.x;
-    const unsigned error=H32?(status[64U*r]|*csr_status):status[64U*r];
+    const unsigned error=(H32||CompactBF16)?(status[64U*r]|*csr_status):status[64U*r];
     if(status_or&&p==0U&&error)atomicOr(status_or,error);
     if(2U*p>=hidden)return;
     auto* out=reinterpret_cast<unsigned*>(output+r*output_stride)+p;
-    if constexpr(H32) {
+    if constexpr(H32||CompactBF16) {
         // A failed shared projection can suppress all down writes in this chunk.
         if(error) { *out=0U; return; }
     }
     const auto* w=reinterpret_cast<const float*>(reinterpret_cast<const unsigned char*>(weights)+r*weight_stride);
-    const float* raw=rawdots+static_cast<std::uint64_t>(r)*top_k*hidden+2U*p;
+    const std::uint64_t first=static_cast<std::uint64_t>(r)*top_k*hidden+2U*p;
     float a=0.0F,b=0.0F;
     for(unsigned k=0;k<top_k;++k) {
-        const float2 v=*reinterpret_cast<const float2*>(raw+static_cast<std::uint64_t>(k)*hidden);
-        a=fmaf(w[k],v.x,a);b=fmaf(w[k],v.y,b);
+        const auto column=first+static_cast<std::uint64_t>(k)*hidden;
+        if constexpr(CompactBF16) {
+            const auto packed=static_cast<const unsigned*>(rawdots)[column/2U];
+            a=fmaf(w[k],__uint_as_float(packed<<16U),a);
+            b=fmaf(w[k],__uint_as_float(packed&0xffff0000U),b);
+        } else {
+            const float2 v=*reinterpret_cast<const float2*>(static_cast<const float*>(rawdots)+column);
+            a=fmaf(w[k],v.x,a);b=fmaf(w[k],v.y,b);
+        }
     }
-    if constexpr(H32) {
+    if constexpr(H32||CompactBF16) {
         if(!isfinite(a)||!isfinite(b)) {
             if(status_or)atomicOr(status_or,projection_nonfinite);
             *out=0U;
@@ -2975,7 +2984,7 @@ bool kquant_prompt_supported(const KQuantPromptRows& p) noexcept {
     const bool h32=moe_core::h32::paired(p.gate_type,p.up_type,p.down_type);
     const bool weights=h32 ? p.intermediate<=max_rows && p.top_k<=max_top_k :
         kquant_f16_weights_supported(p.gate_type,p.up_type,p.down_type);
-    return weights&&
+    return weights&&!(h32&&p.compact_bf16)&&
         kquant_f16_geometry_supported({p.hidden,p.intermediate,p.experts,p.top_k})&&p.intermediate%64U==0U&&
         p.top_k<=q51_known_rows::prefill_max_top_k&&p.rows>=16U&&p.rows%8U==0U&&p.gate&&p.up&&p.down&&
         p.input.base&&p.routes.base&&p.route_weights.base&&p.output.base&&p.input.stride>=2ULL*p.hidden&&
@@ -2986,31 +2995,36 @@ bool kquant_prompt_supported(const KQuantPromptRows& p) noexcept {
 bool kquant_prompt_ready(const KQuantPromptRows& p) noexcept {
     const auto& s=kquant_prompt_scratch();
     return kquant_prompt_supported(p)&&s.base&&s.hidden==p.hidden&&s.intermediate==p.intermediate&&s.experts==p.experts&&
-        s.top_k==p.top_k&&s.pass_rows!=0U&&moe_prompt_pass::reserved_rows(p.rows,s.pass_rows)<=s.rows;
+        s.top_k==p.top_k&&s.compact_bf16==p.compact_bf16&&s.pass_rows!=0U&&
+        moe_prompt_pass::reserved_rows(p.rows,s.pass_rows)<=s.rows;
 }
 unsigned kquant_prompt_pass_rows() {
     static const unsigned rows=moe_prompt_pass::rows_for_choice(static_cast<unsigned>(
         envcfg::choice("STRIX_MOE_PROMPT_PASS_ROWS",{"2048","4096","8192"},static_cast<int>(moe_prompt_pass::kDefaultChoice))));
     return rows;
 }
-void reserve_kquant_prompt(unsigned rows,unsigned hidden,unsigned intermediate,unsigned experts,unsigned top_k) {
+void reserve_kquant_prompt(unsigned rows,unsigned hidden,unsigned intermediate,unsigned experts,unsigned top_k,
+    bool compact_bf16) {
     if(!kquant_f16_geometry_supported({hidden,intermediate,experts,top_k})||rows<16U)
         throw std::invalid_argument("K-quant prompt rows: geometry outside the envelope contract");
     // One pass: at most kquant_prompt_pass_rows() rows plus 16 rows of slack for a joined tail.
     const unsigned pass=kquant_prompt_pass_rows();
     const unsigned chunk=moe_prompt_pass::reserved_rows(rows,pass);
-    const auto layout=kquant_prompt_layout(chunk,hidden,intermediate,experts,top_k);
+    const auto layout=kquant_prompt_layout(chunk,hidden,intermediate,experts,top_k,compact_bf16);
     auto& s=kquant_prompt_scratch();
+    const bool same_geometry=s.hidden==hidden&&s.intermediate==intermediate&&s.experts==experts&&s.top_k==top_k&&
+        s.compact_bf16==compact_bf16;
     if(layout.bytes>s.bytes) {
         if(s.base)hip_check(hipFree(s.base),"K-quant prompt scratch free");
         s.base=nullptr;s.bytes=0;
         hip_check(hipMalloc(reinterpret_cast<void**>(&s.base),layout.bytes),"K-quant prompt scratch");
         s.bytes=layout.bytes;
     }
-    s.rows=std::max(s.rows,chunk);s.pass_rows=pass;s.hidden=hidden;s.intermediate=intermediate;s.experts=experts;s.top_k=top_k;
     // Pool rows: at least the chunk's rows (prologue image, pool_owner().rows(count)) and its chunk x top_k assignments at
     // the 10-per-row CSR capacity; the DA16 image is sized for I.
     reserve_prefill_pools(std::max(chunk,((chunk*top_k+9U)/10U+7U)/8U*8U),intermediate);
+    s.rows=same_geometry?std::max(s.rows,chunk):chunk;
+    s.pass_rows=pass;s.hidden=hidden;s.intermediate=intermediate;s.experts=experts;s.top_k=top_k;s.compact_bf16=compact_bf16;
 }
 void enqueue_kquant_prompt(const KQuantPromptRows& p,hipStream_t stream) {
     if(!kquant_prompt_ready(p))
@@ -3035,7 +3049,7 @@ void enqueue_kquant_prompt(const KQuantPromptRows& p,hipStream_t stream) {
         // Passes of kquant_prompt_pass_rows() rows; a remainder under 16 rows joins this pass (16 rows of slack).
         const unsigned n=moe_prompt_pass::next_pass(p.rows-r0,s.pass_rows);
         if(n>s.rows)throw std::invalid_argument("K-quant prompt rows: chunk exceeds the reserved rows");
-        const auto l=kquant_prompt_layout(n,p.hidden,p.intermediate,p.experts,p.top_k);
+        const auto l=kquant_prompt_layout(n,p.hidden,p.intermediate,p.experts,p.top_k,p.compact_bf16);
         if(l.bytes>s.bytes)throw std::invalid_argument("K-quant prompt rows: chunk exceeds the reserved scratch");
         const std::uint64_t H=p.hidden,I=p.intermediate,K=p.top_k;
         const auto at=[&](std::size_t off){return s.base+off;};
@@ -3053,21 +3067,23 @@ void enqueue_kquant_prompt(const KQuantPromptRows& p,hipStream_t stream) {
         v.down_codes={reinterpret_cast<signed char*>(at(l.down_codes)),K*I};
         v.down_deltas={reinterpret_cast<float*>(at(l.down_deltas)),K*I/32U*4U};
         v.down_sums={reinterpret_cast<int*>(at(l.down_sums)),K*I/32U*4U};
-        v.rawdots={reinterpret_cast<float*>(at(l.rawdots)),K*H*4U};
+        v.rawdots={reinterpret_cast<float*>(at(l.rawdots)),moe_route_row_bytes(p.hidden,p.top_k,p.compact_bf16)};
+        v.route_bf16=p.compact_bf16;
         const auto lay=q51_known_rows::scratch_layout(n,p.experts,p.top_k,true);
         const auto csr=[&](std::uint64_t off){return reinterpret_cast<unsigned*>(at(l.csr+off));};
         v.csr={csr(lay.header),csr(lay.offsets),csr(lay.touched),csr(lay.rows),csr(lay.slots),csr(lay.batch_experts),
             csr(lay.batch_begins)};
         enqueue_prefill(rq,v,n,p.hidden,p.gate,p.up,p.down_type,p.down,stream,3);
         const auto out=kquant_prompt_offset(p.output,r0);
-        const auto merge=[&]<bool H32>() {
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(kquant_prompt_merge<H32>),
+        const auto merge=[&]<bool H32, bool CompactBF16 = false>() {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(kquant_prompt_merge<H32, CompactBF16>),
                 dim3((p.hidden/2U+255U)/256U,n),dim3(256),0,stream,
-                static_cast<const float*>(v.rawdots.base),v.route_weights.base,v.route_weights.stride,
+                v.rawdots.base,v.route_weights.base,v.route_weights.stride,
                 static_cast<unsigned char*>(out.base),out.stride,p.hidden,p.top_k,
                 static_cast<const unsigned*>(v.status.base),p.status_or,v.csr.summary);
         };
         if(h32)merge.template operator()<true>();
+        else if(p.compact_bf16)merge.template operator()<false,true>();
         else merge.template operator()<false>();
         hip_check(hipGetLastError(),"K-quant prompt rows merge");
         r0+=n;

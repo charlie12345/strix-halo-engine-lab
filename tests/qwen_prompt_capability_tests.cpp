@@ -97,6 +97,10 @@ qwen_lever::Capability full_decode() {
 int main() try {
     const auto fn = ModelContract::qwen38_flash_next();
     const auto q4 = ModelContract::qwen4_35b_a3b();
+    expect(qsa_shape::prefill_eight_heads(q4.attention_heads, q4.kv_heads, q4.head_dim) &&
+        !qsa_shape::prefill_eight_heads(fn.attention_heads, fn.kv_heads, fn.head_dim) &&
+        !qsa_shape::prefill_eight_heads(17U, 2U, q4.head_dim) &&
+        !qsa_shape::prefill_eight_heads(16U, 0U, q4.head_dim), "eight-head QSA geometry admission");
     expect(q4.validate().empty(), "qwen4 contract validates");
 
     // 1. Geometry: Flash Next == the planner's former literals.
@@ -386,7 +390,8 @@ int main() try {
         const auto file = prompt_manifest(q4);
         const PrefillCapabilities caps{true, true, true};
         for (const std::string_view tier : {"exact", "fast", "turbo"}) {
-            for (const bool wmma : {false, true}) {
+            for (const auto& [wmma, compact] : {std::pair{false, false}, std::pair{false, true},
+                     std::pair{true, false}, std::pair{true, true}}) {
                 Options prompt;
                 prompt.tokens.resize(1024, 1U);
                 prompt.generate_tokens = 1;
@@ -395,6 +400,8 @@ int main() try {
                 prompt.prompt_capability = true;
                 prompt.prompt_grouped_moe_request = true;
                 prompt.prompt_moe_wmma_request = wmma;
+                prompt.prompt_moe_kquant_bf16_request = compact;
+                prompt.prompt_qsa_eight_heads_request = compact;
                 prompt.product_profile_requested = qwen::profile::parse(tier);
                 prompt.product_profile = resolve_request_product_profile(prompt, prompt.tokens.size());
                 Options score = prompt;
@@ -418,6 +425,12 @@ int main() try {
                     scored.options.prompt_moe_wmma == (wmma && tier != "exact") &&
                     served.options.prompt_moe_wmma == scored.options.prompt_moe_wmma &&
                     cli.options.prompt_moe_wmma == scored.options.prompt_moe_wmma &&
+                    scored.options.prompt_moe_kquant_bf16 == (compact && wmma && tier != "exact") &&
+                    served.options.prompt_moe_kquant_bf16 == scored.options.prompt_moe_kquant_bf16 &&
+                    cli.options.prompt_moe_kquant_bf16 == scored.options.prompt_moe_kquant_bf16 &&
+                    scored.options.prompt_qsa_eight_heads == (compact && tier != "exact") &&
+                    served.options.prompt_qsa_eight_heads == scored.options.prompt_qsa_eight_heads &&
+                    cli.options.prompt_qsa_eight_heads == scored.options.prompt_qsa_eight_heads &&
                     numerical_profile_pair_identity(numerical_profile_pair(scored.options)) ==
                         numerical_profile_pair_identity(numerical_profile_pair(served.options)) &&
                     numerical_profile_pair_identity(numerical_profile_pair(scored.options)) ==
@@ -433,6 +446,26 @@ int main() try {
                 const auto forced_off = resolve_effective_config({score, {}, false}, q4, info, file, "other-content", caps, memory);
                 expect(forced_off.admitted && !forced_off.options.known_prefix_expert_union && !forced_off.options.prompt_moe_wmma,
                     "an explicit grouped MoE off switch suppresses the WMMA request");
+                if (compact && tier != "exact") {
+                    if (wmma) {
+                        auto fp32 = numerical_profile_pair(cli.options);
+                        fp32.fast_components &= ~kFastPrefillMoeKQuantBF16;
+                        expect(numerical_profile_pair_admitted(numerical_profile_pair(cli.options)) &&
+                            numerical_profile_pair_identity(fp32) != numerical_profile_pair_identity(numerical_profile_pair(cli.options)),
+                            "compact slots have a separate numerical identity");
+                        expect(!numerical_profile_pair_admitted({fp32.prefill, fp32.decode, kFastPrefillMoeKQuantBF16}),
+                            "compact slots require the parent WMMA route");
+                    }
+                    auto plain_attend = numerical_profile_pair(cli.options);
+                    plain_attend.fast_components &= ~kFastPrefillQsaEightHeads;
+                    expect(numerical_profile_pair_identity(plain_attend) !=
+                        numerical_profile_pair_identity(numerical_profile_pair(cli.options)), "eight-head QSA has its own identity");
+                    auto master = prompt;
+                    master.prefill_exact_fp16 = true;
+                    const auto bypass = resolve_effective_config({master, {}, false}, q4, info, file, "other-content", caps, memory);
+                    expect(!bypass.options.prompt_moe_kquant_bf16 && !bypass.options.prompt_qsa_eight_heads,
+                        "master prefill switch suppresses compact slots and eight-head QSA");
+                }
                 score.prompt_capability = false;
                 const auto declined = resolve_effective_config({score, {}, false}, q4, info, file, "other-content", caps, memory);
                 expect(!declined.admitted && declined.error.starts_with("teacher prompt route not admitted:"),

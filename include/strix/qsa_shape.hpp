@@ -74,6 +74,12 @@ inline constexpr std::uint32_t kMaxLayers = detail::maximum([](const Shape& s) {
 // One pooled indexer key: the key role (kv heads x width) as BF16 bytes.
 inline constexpr std::uint32_t kPoolEntryBytes = kIndexKvHeads * kIndexHeadDim * 2U;
 
+// Two pairs of compute waves consume four rows by eight query heads of one KV head.
+[[nodiscard]] constexpr bool prefill_eight_heads(std::uint64_t heads, std::uint64_t kv_heads,
+    std::uint64_t head_dim) noexcept {
+    return head_dim == kHeadDim && kv_heads && heads % kv_heads == 0U && heads / kv_heads == 8U;
+}
+
 // Specialised decode / prefill forms (grouped heads, hierarchy, ratio-four scratch): the budget and ratio they fix.
 [[nodiscard]] constexpr bool selection_compiled(std::uint64_t budget, std::uint64_t compress_ratio) {
     return budget == kBudget && compress_ratio == kCompressRatio;

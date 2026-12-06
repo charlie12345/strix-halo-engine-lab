@@ -2629,6 +2629,8 @@ inline Options parse_options(
                     inputs.target_sha256=model_content_identity_hex(target.file_sha256);
                     inputs.target_content=model_content_identity_hex(target.content_identity);
                     if (std::filesystem::is_directory(directory/"draft-vocab")) inputs.vocabulary_dir=directory/"draft-vocab";
+                    inputs.use_prefix_vocabulary=strix::envcfg::flag(
+                        "STRIX_MTP_PROFILE_DRAFT_PREFIX_VOCAB",false,strix::EnvFlagMatch::exact);
                     profile_bundle=profile_mtp_bundle_arguments(*find_mtp_draft_profile(profile_drafter->name),inputs);
                     bundle=(directory/("mtp-profile-"+profile_drafter->name+".bundle")).string();
                     profile_bundle_made=true;
@@ -4485,10 +4487,10 @@ inline OptimizationProfileResolution resolve_capability_profile(
     // EXACT projections: a FAST identity, so only Mode::fast (TURBO; FAST after its gate v2 receipt) takes it. It
     // replaces the lane-chain projection where the catalog binds it (eager decode: the split-K launcher is not
     // graph safe; validate_config admits one of the two projections).
-    // STRIX_HC_SPLITK_DECODE=0 keeps the lane-chain projection (leave-one-out switch).
+    // STRIX_HC_SPLITK_DECODE=1 opts in; the lane-chain projection remains the incumbent.
     options.hc_splitk_capability = fast && cap.hyper_typed &&
         hc_split::admits(model.hidden_size, model.hc_count, model.hc_lowrank) &&
-        strix::envcfg::flag("STRIX_HC_SPLITK_DECODE", true);
+        strix::envcfg::flag("STRIX_HC_SPLITK_DECODE", false, strix::EnvFlagMatch::exact);
     options.hc_lane_chain_projection = cap.hyper_lane_projection;
     if (options.hc_splitk_capability) result.capability_receipt += " hc-splitk=fast";
     options.moe_wave_rows = cap.moe_wave_rows;

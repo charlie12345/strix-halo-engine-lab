@@ -106,7 +106,7 @@ constexpr unsigned tight_output_tile(unsigned rows, bool long_decode = false) {
     return rows == 1U ? 1U : rows <= 8U || long_decode ? 2U : 4U;
 }
 
-// Default (finer_buckets): skip every bucket larger than the smallest listed one that still covers live_rows, and try
+// Opt-in (finer_buckets): skip every bucket larger than the smallest listed one that still covers live_rows, and try
 // buckets 4 and 2 before falling back to one row per block. The legacy {16, 8, 1} list takes the first bucket that
 // reaches the wave target, so at 2..8 live rows a wide group ran the 16-row body (8 live rows: twice the FMAs and
 // activation loads per weight; Inkling2-mini 8-row verify, attention-prep group of 538 blocks: 241 us against 175 us
@@ -1068,7 +1068,7 @@ inline hipError_t enqueue_bf16_indexed_resident_rows(const View* weights, float*
 template <bool RoundBf16>
 inline hipError_t enqueue_bf16_verify_rows_group(const View* weights, float* const* outputs, unsigned count,
                                                 const float* input, unsigned rows, unsigned compute_units,
-                                                hipStream_t stream, bool finer_buckets = true) {
+                                                hipStream_t stream, bool finer_buckets = false) {
     if (count == 0U || count > kTightGroupMax || rows == 0U || rows > exec::kCohortTableMaxRows)
         return hipErrorInvalidValue;
     unsigned columns[kTightGroupMax]{};

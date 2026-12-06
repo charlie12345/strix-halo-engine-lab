@@ -64,15 +64,22 @@ __device__ __forceinline__ float add_peer_first(float peer, float own) {
 }
 #endif
 
-// Lane sum xor 16, 8, 4, 2, 1; every kernel that binds it keeps the same bits,
-// NaN payloads included (add_peer_first).
-__device__ __forceinline__ float butterfly_sum(float value) {
+// Lane sum xor 16, 8, 4, 2, 1. The canonical order belongs to the explicit
+// HIP multi-row experiment; the incumbent keeps its original additions.
+__device__ __forceinline__ float butterfly_sum(float value, [[maybe_unused]] bool canonical = false) {
 #if defined(__HIP__) || defined(__HIPCC__)
-    value = add_peer_first(hip_wave32_dpp::xor32<16>(value), value);
-    value = add_peer_first(hip_wave32_dpp::xor32<8>(value), value);
-    value = add_peer_first(hip_wave32_dpp::xor32<4>(value), value);
-    value = add_peer_first(hip_wave32_dpp::xor32<2>(value), value);
-    return add_peer_first(hip_wave32_dpp::xor32<1>(value), value);
+    if (canonical) {
+        value = add_peer_first(hip_wave32_dpp::xor32<16>(value), value);
+        value = add_peer_first(hip_wave32_dpp::xor32<8>(value), value);
+        value = add_peer_first(hip_wave32_dpp::xor32<4>(value), value);
+        value = add_peer_first(hip_wave32_dpp::xor32<2>(value), value);
+        return add_peer_first(hip_wave32_dpp::xor32<1>(value), value);
+    }
+    value += hip_wave32_dpp::xor32<16>(value);
+    value += hip_wave32_dpp::xor32<8>(value);
+    value += hip_wave32_dpp::xor32<4>(value);
+    value += hip_wave32_dpp::xor32<2>(value);
+    return value + hip_wave32_dpp::xor32<1>(value);
 #else
     return cuda::core::butterfly(value);
 #endif

@@ -239,6 +239,7 @@ struct MtpProfileBundleInputs {
     std::filesystem::path sidecar;
     std::string target_sha256, target_content;
     std::filesystem::path vocabulary_dir;
+    bool use_prefix_vocabulary = false;
 };
 inline MtpBundleArguments profile_mtp_bundle_arguments(const MtpDraftProfile& profile, const MtpProfileBundleInputs& in) {
     MtpBundleArguments result{in.sidecar.string(), {"--mtp"}};
@@ -262,7 +263,8 @@ inline MtpBundleArguments profile_mtp_bundle_arguments(const MtpDraftProfile& pr
     put("--mtp-sidecar-bytes",std::to_string(profile.sidecar_bytes));
     put("--mtp-spec-min-p",min_p);
     // A shipped draft-vocab directory wins over the target's static prefix vocabulary.
-    const auto prefix_vocabulary=in.vocabulary_dir.empty()?mtp_draft_prefix_vocabulary_spec(profile.target):std::string{};
+    const auto prefix_vocabulary=in.use_prefix_vocabulary && in.vocabulary_dir.empty()
+        ? mtp_draft_prefix_vocabulary_spec(profile.target) : std::string{};
     for (const auto& [key,value]:mtp_production_bundle_options) {
         // A target without the batched verify window verifies row by row: no window options.
         if (!profile.target.batched_verify && (key.starts_with("--mtp-target-window") || key.starts_with("--mtp-window")))

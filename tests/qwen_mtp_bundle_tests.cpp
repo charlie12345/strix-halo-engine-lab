@@ -391,7 +391,12 @@ int main(int argc,char** argv) try {
         // profile without A8) at draft depth 1 (window rows 2). Its draft head is the static prefix vocabulary (the
         // 98304 most frequent BPE ids plus the 33 added ids 248044..248076) plus the context head over Q8_0 rows.
         inputs.sidecar="qwen4-35b-a3b-mtp-q8_0.gguf";inputs.vocabulary_dir.clear();
-        const auto q4=profile_mtp_bundle_arguments(*find_mtp_draft_profile("qwen4-base"),inputs);
+        const auto& q4_profile=*find_mtp_draft_profile("qwen4-base");
+        const auto q4_incumbent=profile_mtp_bundle_arguments(q4_profile,inputs);
+        for (const auto* key : {"--mtp-draft-vocab", "--mtp-draft-context-vocab", "--mtp-draft-q4"})
+            require(std::ranges::find(q4_incumbent.argv,key)==q4_incumbent.argv.end(),"Qwen4 default keeps full Q8 draft head");
+        inputs.use_prefix_vocabulary=true;
+        const auto q4=profile_mtp_bundle_arguments(q4_profile,inputs);
         bool union_rows=false,hyper_rows=false,q4_rows=false,chain=false,pinned=false;
         std::map<std::string,std::string> q4_map;
         for(std::size_t k=0;k<q4.argv.size();++k) {

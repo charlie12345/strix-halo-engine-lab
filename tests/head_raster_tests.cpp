@@ -70,12 +70,10 @@ int main() {
     for (const char* off : {"", "0", "true", "on", "1 ", "11", "yes"})
         require(!strix::serve::head_raster_parse(off), "only exact 1 enables");
 
-    // Router row split of the FP32 grid entry (the server's and the command line's one resolver): default on, only an
-    // exact "0" restores the short-row bucket; the process value is the parse of the environment.
-    require(strix::serve::router_rows_split_parse(nullptr), "router split: unset is on");
-    require(!strix::serve::router_rows_split_parse("0"), "router split: 0 is off");
-    for (const char* on_value : {"", "1", "00", "0 ", "off", "false"})
-        require(strix::serve::router_rows_split_parse(on_value), "router split: only exact 0 disables");
+    require(!strix::serve::router_rows_split_parse(nullptr), "router split: unset is off");
+    require(strix::serve::router_rows_split_parse("1"), "router split: exact 1 opts in");
+    for (const char* off_value : {"", "0", "00", "1 ", "on", "false"})
+        require(!strix::serve::router_rows_split_parse(off_value), "router split: only exact 1 enables");
     require(strix::serve::router_rows_split_enabled() ==
                 strix::serve::router_rows_split_parse(
                     strix::envcfg::lookup_unrecorded(strix::serve::kRouterRowsSplitControl)),

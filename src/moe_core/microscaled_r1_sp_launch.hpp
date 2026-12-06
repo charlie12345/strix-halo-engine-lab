@@ -56,7 +56,7 @@ __device__ __forceinline__ void gate_up_sp_assignment(Args args, unsigned assign
     }
     stream_rows<TailAhead>(weights, row_of, rows, input, args.hidden, lane, pair);
 #pragma unroll
-    for (unsigned i = 0; i < 2U * GateColumns; ++i) pair[i] = gemv::butterfly_sum(pair[i]);
+    for (unsigned i = 0; i < 2U * GateColumns; ++i) pair[i] = gemv::butterfly_sum(pair[i], args.canonical_lane_sum);
     if (lane == 0U) {
         const moe::SoftcappedSwiglu<activation::DeviceMath> swiglu{args.gate_cap, args.up_cap};
 #pragma unroll
@@ -100,7 +100,7 @@ __device__ __forceinline__ void down_combine_sp_row(Args args) {
         }
         stream_rows<TailAhead>(weights, row_of, rows, input, args.intermediate, lane, projected);
 #pragma unroll
-        for (unsigned i = 0; i < DownColumns; ++i) projected[i] = gemv::butterfly_sum(projected[i]);
+        for (unsigned i = 0; i < DownColumns; ++i) projected[i] = gemv::butterfly_sum(projected[i], args.canonical_lane_sum);
         if (lane == 0U) {
             const unsigned rank = StableExpertRank{}.template position<TopK>(args, slot, expert);
 #pragma unroll
@@ -153,7 +153,9 @@ inline bool fits_sp(const Args& a, unsigned rows) {
 // `bits` is the header width of the gate_up matrices of the whole bank (one bits value per launch: the expert bank is
 // one format per projection); `down_bits` that of the down matrices.
 template <unsigned TopK>
-inline hipError_t launch_gate_up_sp(unsigned bits, const Args& args, hipStream_t stream, unsigned rows = 1U) {
+inline hipError_t launch_gate_up_sp(unsigned bits, const Args& source, hipStream_t stream, unsigned rows = 1U) {
+    Args args = source;
+    args.canonical_lane_sum = detail::hip_canonical_rows_selected();
     if (!fits_sp<TopK>(args, rows) || (bits != 2U && bits != 3U)) return hipErrorInvalidValue;
     const unsigned columns = gate_blocks(args.intermediate, detail::kGateColumns);
     if (!grid_launchable(columns, std::uint64_t{rows} * TopK, detail::kThreads, kBackendGridLimits))
@@ -168,7 +170,9 @@ inline hipError_t launch_gate_up_sp(unsigned bits, const Args& args, hipStream_t
 }
 
 template <unsigned TopK>
-inline hipError_t launch_down_combine_sp(unsigned bits, const Args& args, hipStream_t stream, unsigned rows = 1U) {
+inline hipError_t launch_down_combine_sp(unsigned bits, const Args& source, hipStream_t stream, unsigned rows = 1U) {
+    Args args = source;
+    args.canonical_lane_sum = detail::hip_canonical_rows_selected();
     if (!fits_sp<TopK>(args, rows) || (bits != 2U && bits != 3U)) return hipErrorInvalidValue;
     const unsigned columns3 = down_blocks(args.hidden, kSpDownColumns<3U>);
     const unsigned columns2 = down_blocks(args.hidden, kSpDownColumns<2U>);

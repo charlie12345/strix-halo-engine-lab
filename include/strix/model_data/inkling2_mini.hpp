@@ -126,9 +126,9 @@ inline constexpr std::string_view smooth_down = "off";
 inline constexpr std::string_view smooth_gate_up = "off";
 inline constexpr std::string_view weight = "mse_clip";
 } // namespace a4_policy
+inline constexpr std::int64_t expert_batch_decode_min_slots = 16;
 inline constexpr std::int64_t expert_tile_capacities[] = {16, 32, 48};
 inline constexpr double gate_softcap = 0x1p+2 /* 4 */;
-inline constexpr std::int64_t expert_batch_decode_min_slots = 16;
 inline constexpr std::int64_t mxfp8_first = 20;
 namespace route_prune {
 inline constexpr std::int64_t end_visit = 42;

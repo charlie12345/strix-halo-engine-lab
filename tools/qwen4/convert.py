@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Official Qwen4 MoE release (HF safetensors, BF16) -> GGUF "qwen4exp" in the layout the shared Qwen engine reads.
 
-  convert.py HF_DIR OUT.gguf [--pack bf16|q8_0|q4_k] [--mtp-out MTP.gguf] [--receipt OUT.json]
+  convert.py HF_DIR OUT.gguf [--pack bf16|q8_0|q4_k] [--ple-proj-q8] [--mtp-out MTP.gguf] [--receipt OUT.json]
   convert.py HF_DIR OUT.gguf --recipe RECIPE.json [--recipe-source SOURCE.gguf]
   convert.py --synthetic-hf OUTDIR        (tiny random model in the release's layout, for the tests)
 
@@ -19,6 +19,7 @@ Packs:
   q4_k  the q8_0 pack with the routed experts in the family's Strix product mix (include/strix/qwen_weight_packs.hpp
         product_rules: gate/up Q4_K, down Q5_1), ggml reference quantizers without an importance matrix
         (tools/weight/ggml_ref_quant.py).
+  --ple-proj-q8 explicitly stores the two PLE projections in Q8_0 in a TURBO candidate pack.
 The vision tower (model.visual.*) is not converted; it is listed in the receipt.
 Home: model-specific tool (the naming map is model data); the reader, writer and Q8_0 quantizer are the shared
 ones of tools/qwen35/convert.py.
@@ -61,6 +62,8 @@ PLE_DEFAULT = {"bf16": "bf16", "q8_0": "iq4_nl", "q4_k": "iq4_nl"}
 U32, I32, F32, BOOL, STR, ARR, U64 = base.U32, base.I32, base.F32, base.BOOL, base.STR, base.ARR, base.U64
 ARCH = "qwen4exp"
 LM = "model.language_model."
+PLE_PROJECTION_PACK = "turbo:qwen4-ple-proj-q8-v1"
+PLE_PROJECTIONS = ("key", "value")
 
 
 class Refused(Exception):
@@ -185,18 +188,21 @@ def rope_dims(tc):
 class Plan:
     """Ordered engine tensors: (name, shape, ggml type, producer of row chunks). Producers yield float32 / BF16 raw."""
 
-    def __init__(self, st, pack, ple_type=None, dense_bf16=False, recipe=None):
+    def __init__(self, st, pack, ple_type=None, dense_bf16=False, recipe=None, ple_proj_q8=False):
         ple_type = PLE_DEFAULT.get(pack, "bf16") if ple_type is None else ple_type
         if ple_type not in PLE_TYPES:
             raise Refused("unknown PLE table type " + str(ple_type))
         if ple_type != "bf16" and pack == "bf16":
             raise Refused("the bf16 reference file keeps the BF16 PLE table (%s refused)" % ple_type)
+        if ple_proj_q8 and pack == "bf16":
+            raise Refused("--ple-proj-q8 requires --pack q8_0 or q4_k")
         self.st, self.items, self.used = st, [], set()
         matrix = GGML_BF16 if pack == "bf16" else GGML_Q8_0
         self.dense_bf16 = bool(dense_bf16)
+        self.ple_proj_q8 = bool(ple_proj_q8)
         self.formats = recipe.formats if recipe else {
             "dense": matrix, "embedding_head": matrix, "hc": matrix, "hc_output": matrix,
-            "indexer": GGML_BF16, "ple_proj": GGML_BF16,
+            "indexer": GGML_BF16, "ple_proj": GGML_Q8_0 if self.ple_proj_q8 else GGML_BF16,
             "ple_table": PLE_TYPES[ple_type], "expert_gate_up": GGML_Q4_K if pack == "q4_k" else matrix,
             "expert_down": GGML_Q5_1 if pack == "q4_k" else matrix, "aux": GGML_F32,
         }
@@ -538,13 +544,13 @@ def gguf_index(path):
     return {n: (t, sh, start + o) for n, t, sh, o in rows}
 
 
-def reuse_from(p, path):
+def reuse_from(p, path, exclude=()):
     """Plan items whose name, type and shape equal a tensor of `path` copy its stored bytes instead of re-quantizing
     (the same deterministic quantizers wrote them). Returns the reused names."""
     idx, reused = gguf_index(path), []
     for i, (name, shape, gtype, prod) in enumerate(p.items):
         hit = idx.get(name)
-        if not hit or hit[0] != gtype or tuple(hit[1]) != tuple(shape):
+        if name in exclude or not hit or hit[0] != gtype or tuple(hit[1]) != tuple(shape):
             continue
 
         def copy(off=hit[2], n=nbytes(shape, gtype)):
@@ -775,8 +781,8 @@ def nbytes(shape, gtype):
 
 
 # ----------------------------------------------------------------------------- build
-def plan_main(st, tc, pack, ple_type=None, dense_bf16=False, recipe=None):
-    p = Plan(st, pack, ple_type, dense_bf16, recipe)
+def plan_main(st, tc, pack, ple_type=None, dense_bf16=False, recipe=None, ple_proj_q8=False):
+    p = Plan(st, pack, ple_type, dense_bf16, recipe, ple_proj_q8)
     kinds = layer_kinds(tc)
     ple_i = ple_layer(tc)
     p.matrix("token_embd.weight", LM + "embed_tokens.weight", cls="embedding_head")
@@ -824,6 +830,8 @@ def plan_mtp(st, tc, pack):
 def write(p, path, tc, tok, blocks, nextn, ple):
     g = Writer(path)
     add_meta(g, tc, tok, blocks, nextn, ple)
+    if p.ple_proj_q8:
+        g.kv(ARCH + ".ple.projection_pack", STR, PLE_PROJECTION_PACK)
     for name, shape, gtype, prod in p.items:
         g.add(name, shape, gtype, nbytes(shape, gtype), prod)
     g.write()
@@ -832,18 +840,22 @@ def write(p, path, tc, tok, blocks, nextn, ple):
 
 
 def convert(hf_dir, out, pack, mtp_out=None, receipt=None, plan_only=False, ple_type=None, mtp_only=False, reuse=None,
-            take=None, q8_expert_layers=(), raises=(), dense_bf16=False, *, recipe=None, recipe_source=None):
-    if recipe and (ple_type or dense_bf16 or take or q8_expert_layers or raises or reuse or mtp_only):
+            take=None, q8_expert_layers=(), raises=(), dense_bf16=False, *, recipe=None, recipe_source=None,
+            ple_proj_q8=False):
+    if recipe and (ple_type or dense_bf16 or take or q8_expert_layers or raises or reuse or mtp_only
+                   or ple_proj_q8):
         raise Refused("--recipe gives the complete target plan and cannot be combined with target overrides")
     if recipe_source and not recipe:
         raise Refused("--recipe-source needs --recipe")
     if recipe_source and any(os.path.realpath(recipe_source) == os.path.realpath(path)
                              for path in (out, mtp_out, receipt) if path):
         raise Refused("--recipe-source must differ from every output")
+    if ple_proj_q8 and mtp_only:
+        raise Refused("--ple-proj-q8 applies to the target pack")
     tc = text_config(hf_dir)
     st = base.SafeTensors(hf_dir)
     tok = hf_tokenizer.build(hf_dir)
-    p, ple = plan_main(st, tc, pack, ple_type, dense_bf16, recipe)
+    p, ple = plan_main(st, tc, pack, ple_type, dense_bf16, recipe, ple_proj_q8)
     # Recipes describe the target; the fixed runtime sidecar ABI uses its established Q8_0 plan.
     pm = plan_mtp(st, tc, "q8_0" if recipe else pack) if mtp_out else None
     used = p.used | (pm.used if pm else set())
@@ -869,9 +881,10 @@ def convert(hf_dir, out, pack, mtp_out=None, receipt=None, plan_only=False, ple_
                     raise Refused("recipe source gate/up types differ for " + name)
     elif recipe_source:
         raise Refused("recipe %s does not copy tensors from a source pack for this checkpoint" % recipe.id)
+    ple_from_release = {f"blk.{ple['layer']}.ple_{role}.weight" for role in PLE_PROJECTIONS} if ple_proj_q8 else set()
     if take:
         paths, pattern = take
-        keep = sorted(set(hi) | set(raised))
+        keep = sorted(set(hi) | set(raised) | ple_from_release)
         if keep:  # the raised tensors keep their plan (quantized from the release); every other match is taken
             pattern = r"^(?!(?:%s)$)(?:.*?%s)" % ("|".join(re.escape(n) for n in keep), pattern)
         if any(os.path.abspath(x) == os.path.abspath(out) for x in paths):
@@ -884,6 +897,8 @@ def convert(hf_dir, out, pack, mtp_out=None, receipt=None, plan_only=False, ple_
            "tokenizer": {"pre": tok["pre"], "tokens": len(tok["tokens"]), "merges": len(tok["merges"])},
            "main": {"path": out, "blocks": tc["num_hidden_layers"], "tensors": len(p.items),
                     "bytes": sum(nbytes(s, t) for _, s, t, _ in p.items)}}
+    if ple_proj_q8:
+        rec["main"]["ple_projection_pack"] = PLE_PROJECTION_PACK
     if hi:
         rec["main"]["q8_0_experts"] = hi
     if raised:
@@ -903,7 +918,7 @@ def convert(hf_dir, out, pack, mtp_out=None, receipt=None, plan_only=False, ple_
         if os.path.abspath(reuse) == os.path.abspath(out):
             raise Refused("--reuse must name another file than OUT")
         rec["main"]["reused_from"] = os.path.abspath(reuse)
-        rec["main"]["reused_tensors"] = len(reuse_from(p, reuse))
+        rec["main"]["reused_tensors"] = len(reuse_from(p, reuse, ple_from_release))
     if mtp_only:
         if not pm:
             raise Refused("--mtp-only needs --mtp-out")
@@ -1079,6 +1094,8 @@ def main(argv=None):
     ap.add_argument("--ple-type", choices=sorted(PLE_TYPES), default=None,
                     help="PLE n-gram table storage override (default: bf16 for the bf16 file, iq4_nl = the family "
                          "product rule for q8_0 / q4_k)")
+    ap.add_argument("--ple-proj-q8", action="store_true",
+                    help="quantize PLE key/value from the release as Q8_0 (TURBO candidate; default BF16)")
     ap.add_argument("--reuse", metavar="GGUF", help="copy the stored bytes of every tensor whose name, type and shape "
                     "equal one of this earlier pack (e.g. only the PLE table changes)")
     ap.add_argument("--repack-ple", metavar="PACK", help="write OUT = PACK with only its BF16 PLE table re-stored as "
@@ -1104,6 +1121,8 @@ def main(argv=None):
     try:
         if (a.recipe or a.recipe_source) and (a.synthetic_hf or a.repack_ple):
             ap.error("--recipe and --recipe-source require target conversion")
+        if a.ple_proj_q8 and (a.synthetic_hf or a.repack_ple):
+            raise Refused("--ple-proj-q8 requires conversion from the release")
         if a.synthetic_hf:
             synthetic_hf(a.synthetic_hf)
             return 0
@@ -1131,7 +1150,7 @@ def main(argv=None):
         rec = convert(a.hf_dir, a.out, a.pack or "bf16", a.mtp_out, a.receipt, a.plan_only, a.ple_type, a.mtp_only, a.reuse, take,
                       tuple(int(x) for x in a.q8_expert_layers.split(",") if x),
                       parse_expert_raise(a.expert_raise, text_config(a.hf_dir)["num_hidden_layers"]),
-                      dense_bf16=a.dense_bf16, recipe=recipe, recipe_source=a.recipe_source)
+                      dense_bf16=a.dense_bf16, recipe=recipe, recipe_source=a.recipe_source, ple_proj_q8=a.ple_proj_q8)
         for part in ("main", "mtp"):
             if part in rec:
                 r = rec[part]

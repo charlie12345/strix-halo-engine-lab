@@ -1,7 +1,10 @@
+#include "core/microscaled_pretile.hpp"
 #include "inkling2/inkling2_mini_checkpoint.hpp"
 #include "inkling2/inkling2_mini_attention_prepare.hpp"
+#include "inkling2/inkling2_mini_expert_layout.hpp"
 #include "inkling2/inkling2_mini_pack_source.hpp"
 #include "inkling2/inkling2_mini_resident_weights.hpp"
+#include "moe_core/grouped_microscaled_rows.hpp"
 #include "strix/serve/json.hpp"
 
 #include <algorithm>
@@ -20,6 +23,98 @@ namespace {
 using strix::serve::Json;
 namespace wei = strix::weight;
 namespace mini = strix::inkling2;
+
+// Two resident slots with the checkpoint's per-expert matrix strides, W13 row
+// interleave and F32 sidecars. Exercise distinct scales across K16, N128 and
+// expert boundaries with the normal E4M3 codes observed in the checkpoint.
+template <mini::MiniExpertProjection Projection>
+bool check_fp16_pretile_checkpoint_scales() {
+    namespace pretile = strix::core::microscaled_pretile;
+    namespace gm = strix::moe_core::grouped_microscaled;
+    constexpr auto shape = mini::mini_expert_geometry(Projection);
+    constexpr auto order = mini::mini_expert_row_order(Projection);
+    constexpr bool paired = Projection == mini::MiniExpertProjection::gate_up;
+    constexpr std::size_t experts = 2U;
+    constexpr std::size_t code_stride = std::size_t{shape.outputs} * shape.inputs / 2U;
+    constexpr std::size_t scale_stride = std::size_t{shape.outputs} * shape.inputs / pretile::Nvfp4::kBlockColumns;
+    constexpr auto image_stride = pretile::matrix_bytes(shape.inputs, shape.outputs, pretile::kWideColumns);
+    constexpr std::array maxima{paired ? 0.3125F : 0.375F, paired ? 0.4375F : 0.5F};
+    constexpr std::array denominator{2688.0F};
+    const auto sidecar = [](const auto& values) {
+        const auto bytes = std::as_bytes(std::span(values));
+        return wei::Slice{wei::memory_source(bytes), {0U, bytes.size()}};
+    };
+    const wei::microscaled::ExpertSlabView slab{wei::microscaled::MatrixFormat::nvfp4, order,
+        experts, shape.outputs, shape.inputs, {{}, {0U, code_stride * experts}}, {{}, {0U, scale_stride * experts}},
+        sidecar(maxima), sidecar(denominator)};
+    std::vector<std::uint8_t> codes(code_stride * experts), scales(scale_stride * experts);
+    std::vector<std::uint8_t> image(image_stride * experts);
+    std::array<wei::microscaled::PackedMatrix, experts> matrices;
+    if (!slab.bind_storage(codes, scales, matrices)) return false;
+
+    constexpr auto n = pretile::kWideColumns;
+    constexpr std::array columns{0U, 1U, n - 2U, n - 1U, n, shape.outputs - 1U};
+    for (std::size_t expert = 0U; expert < experts; ++expert) {
+        const auto& matrix = matrices[expert];
+        auto* slot = image.data() + expert * image_stride;
+        if (matrix.outer_scale != maxima[expert] / denominator[0]) return false;
+        // The N128 gate/up column order matches the checkpoint's physical rows.
+        for (const auto column : columns) {
+            const auto code_start = expert * code_stride + std::size_t{column} * shape.inputs / 2U;
+            const auto scale_start = expert * scale_stride +
+                std::size_t{column} * shape.inputs / pretile::Nvfp4::kBlockColumns;
+            for (unsigned k = 0U; k < shape.inputs; k += 2U) {
+                const auto lo = 1U + (column + expert + k / 2U) % 7U;
+                const auto hi = 1U + (2U * column + expert + k / 2U) % 7U;
+                codes[code_start + k / 2U] = static_cast<std::uint8_t>(lo | (hi << 4U));
+            }
+            for (unsigned block = 0U; block < shape.inputs / pretile::Nvfp4::kBlockColumns; ++block)
+                scales[scale_start + block] = static_cast<std::uint8_t>(82U + (7U * column + 19U * expert + block) % 45U);
+            for (unsigned k = 0U; k < shape.inputs; k += pretile::kInputs)
+                pretile::repack_wide_lane<paired>(matrix, slot, column, k);
+        }
+    }
+
+    for (std::size_t expert = 0U; expert < experts; ++expert) {
+        const pretile::WideOperand operand{{matrices[expert]}, image.data() + expert * image_stride};
+        for (const auto column : columns) {
+            const auto code_start = expert * code_stride + std::size_t{column} * shape.inputs / 2U;
+            const auto scale_start = expert * scale_stride +
+                std::size_t{column} * shape.inputs / pretile::Nvfp4::kBlockColumns;
+            float reference = 0.0F, corrected = 0.0F, stale = 0.0F;
+            for (unsigned k64 = 0U; k64 < shape.inputs; k64 += pretile::kInputs) {
+                auto stage = operand.load_tile64(column, k64);
+                std::swap(stage.codes.second, stage.codes.third);
+                for (unsigned step = 0U; step < 4U; ++step) {
+                    const auto block = gm::pretile_fp16_k16(step);
+                    const auto k = k64 + block * pretile::Nvfp4::kTileColumns;
+                    const auto fragment = stage.take_fragment(block);
+                    const auto expected_scale = scales[scale_start + k / pretile::Nvfp4::kBlockColumns];
+                    if (fragment.scale_code != expected_scale ||
+                        !std::ranges::equal(fragment.codes, std::span(codes).subspan(code_start + k / 2U,
+                                                                                   sizeof(fragment.codes))))
+                        return false;
+                    const auto stale_bits = static_cast<std::uint16_t>((unsigned{fragment.scale_code} << 7U) + 0x1c00U);
+                    const float ref_scale = pretile::Nvfp4::decode_scale(expected_scale);
+                    const float fixed_scale = wei::ieee_half::decode(gm::fp16_nvfp4_scale_bits(fragment.scale_code));
+                    const float stale_scale = wei::ieee_half::decode(stale_bits);
+                    for (const auto code_pair : fragment.codes) {
+                        for (const auto code : {unsigned{code_pair} & 0x0fU, unsigned{code_pair} >> 4U}) {
+                            const float magnitude = wei::scalar_float::e2m1(static_cast<std::uint8_t>(code));
+                            reference += magnitude * ref_scale;
+                            corrected += magnitude * fixed_scale;
+                            stale += magnitude * stale_scale;
+                        }
+                    }
+                }
+            }
+            const float outer = operand.matrix.outer_scale;
+            const float expected = reference * (maxima[expert] / denominator[0]);
+            if (expected <= 0.0F || corrected * outer != expected || stale * outer != 0.5F * expected) return false;
+        }
+    }
+    return true;
+}
 
 class HeaderSource final : public wei::Source {
 public:
@@ -589,6 +684,12 @@ bool check_attention_staging() {
 }  // namespace
 
 int main() {
+    if (!check_fp16_pretile_checkpoint_scales<mini::MiniExpertProjection::gate_up>() ||
+        !check_fp16_pretile_checkpoint_scales<mini::MiniExpertProjection::down>()) {
+        std::cerr << "FP16 N128 checkpoint scales disagree with the packed NVFP4 bank\n";
+        return 1;
+    }
+    std::cout << "FP16 N128 checkpoint W13/W2 scales: exact stage reference, stale rebias gives half\n";
     if (!check_attention_certificate()) return 91;
     if (!check_controller_certificate()) return 90;
     if (!check_attention_staging()) return 92;

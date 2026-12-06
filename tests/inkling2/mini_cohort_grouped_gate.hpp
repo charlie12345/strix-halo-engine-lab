@@ -106,11 +106,12 @@ inline int run_grouped_moe_slot_gate(const char* checkpoint, const std::filesyst
         profile::Inputs input;
         input.profile = profile::Name::turbo;
         auto tier = profile::resolve(kMiniProfile, input);
-        const bool requested = lowprec::request_hip_grouped_fp16(tier, "hip", std::cerr);
-        if (requested != grouped_gate_candidate(arm))
-            throw std::invalid_argument("set STRIX_HIP_MOE_FP16=1 for CAND or CANDF and 0 for controls");
+        const auto requested = lowprec::request_hip_grouped_fp16(tier, "hip", std::cerr);
+        const bool enabled = requested != lowprec::HipGroupedFp16::off;
+        if (enabled != grouped_gate_candidate(arm))
+            throw std::invalid_argument("set STRIX_HIP_MOE_FP16=1 or 2 for CAND or CANDF and 0 for controls");
         selected = lowprec::bind_hip_grouped_fp16(selected, requested, properties.gcnArchName, std::cerr);
-        if (requested && !selected.hip_fp16)
+        if (enabled && !selected.uses_hip_fp16())
             throw std::invalid_argument("FP16 MoE slot gate requires gfx1151");
     }
     MiniResidentDecoder decoder(checkpoint, context, std::min(context, 512U), true, false,
@@ -119,7 +120,7 @@ inline int run_grouped_moe_slot_gate(const char* checkpoint, const std::filesyst
     decoder.keep_prefill_grouped();
     decoder.set_wide_grouped_decode(selected);
     std::cerr << "grouped MoE gate slots=" << slots << " rows=" << width
-              << " arithmetic=" << (selected.hip_fp16 ? lowprec::kHipGroupedFp16DecodeIdentity
+              << " arithmetic=" << (selected.uses_hip_fp16() ? lowprec::hip_grouped_fp16_identity(selected.hip_fp16)
                   : selected.min_rows == 0U ? "packed-r1" : selected.identity()) << '\n';
     return capture_grouped_decode_gate(decoder, windows, output, arm, scored_rows, width);
 }

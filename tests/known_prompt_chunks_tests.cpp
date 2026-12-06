@@ -69,8 +69,9 @@ public:
     Tiled(std::uint32_t rows,std::vector<std::pair<char,std::uint64_t>>& trace):width(rows),log(trace) {}
     std::uint32_t width;
     std::vector<std::pair<char,std::uint64_t>>& log;
+    strix::KnownWindowOutputPolicy policy = strix::KnownWindowOutputPolicy::terminal_row;
     bool supports_tiled_prefill() const noexcept override {return true;}
-    strix::KnownWindowOutputPolicy output_policy() const noexcept override {return strix::KnownWindowOutputPolicy::terminal_row;}
+    strix::KnownWindowOutputPolicy output_policy() const noexcept override {return policy;}
     std::uint32_t logical_rows() const noexcept override {return width;}
     std::vector<float> execute_window(std::array<std::uint32_t,2>,std::uint64_t) override {throw std::logic_error("no pairs");}
     std::vector<float> execute_rows(std::span<const std::uint32_t> tokens,std::uint64_t position) override {
@@ -437,6 +438,33 @@ int main() {
         try {Tiled wide(32,trace);strix::KnownPromptChunkCursor bad(second,main_blocks,serial);bad.set_tail_backend(wide);}
         catch(const std::invalid_argument&) {rejected=true;}
         expect(rejected,"a tail backend must be smaller than T");
+    }
+    {
+        std::vector<std::pair<char, std::uint64_t>> trace;
+        Tiled served(1024, trace), served256(256, trace), served16(16, trace);
+        Tiled scored(1024, trace), scored256(256, trace), scored16(16, trace);
+        scored.policy = scored256.policy = scored16.policy = Policy::all_rows;
+        Rows serial;
+        const std::vector<std::uint32_t> prompt(1553, 1U);
+        strix::KnownPromptChunkRequest request{prompt, 0, 16, 2048, 1, 15};
+        request.logical_rows = 1024;
+        request.tiled_prefill = request.schedule_extensions = true;
+        request.output_policy = Policy::terminal_row;
+        strix::KnownPromptChunkCursor server(request, served, serial);
+        server.set_tail_backend(served256);
+        server.set_tail_backend(served16);
+        request.output_policy = Policy::all_rows;
+        request.all_row_heads = request.score_prompt_schedule = true;
+        strix::KnownPromptChunkCursor scorer(request, scored, serial);
+        scorer.set_tail_backend(scored256);
+        scorer.set_tail_backend(scored16);
+        const auto serve_units = strix::known_prompt_pipeline_plan(server.cold_plan());
+        const auto score_trace = scorer.cold_plan();
+        const auto score_units = strix::known_prompt_pipeline_plan(score_trace);
+        expect(score_units.identity == serve_units.identity && score_units.serial_rows == 1 &&
+            score_units.unit_rows == serve_units.unit_rows, "teacher heads preserve the served prompt block and serial suffix plan");
+        for (const auto& unit : score_trace)
+            expect(!unit.headless && !unit.deferred, "every scored block publishes its heads before staging is reused");
     }
     return failures?1:0;
 }

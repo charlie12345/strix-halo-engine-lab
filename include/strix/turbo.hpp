@@ -44,6 +44,36 @@ inline constexpr std::string_view kPackOption = "--turbo-weights-pack";
 // The model's TURBO weight default (preset data, projected by the launcher): a calibrated pack resident beside the
 // model. Not an explicit request: it applies only when nothing names a weight source, width or pack.
 inline constexpr std::string_view kProfilePackOption = "--turbo-weights-profile-pack";
+// The model's TURBO model file (preset data, projected by the launcher): a whole model file beside the given one that
+// holds the TURBO pack, and the pack id its admission must return. A default like the profile pack: the launcher never
+// projects it over an explicit weight source, width or pack, and an absent file keeps the given model (with a note).
+inline constexpr std::string_view kProfileModelOption = "--turbo-profile-model";
+inline constexpr std::string_view kProfileModelPackOption = "--turbo-profile-model-pack";
+
+struct ProfileModel {
+    std::string path;  // the model file the run loads
+    std::string note;  // why the preset's file did not apply (empty: applied or not requested)
+    bool applied = false;
+};
+// `name` is a file name beside `model_path` (empty: no preset model file). The given file stays when it already is
+// the preset's file, or when the preset's file is absent.
+inline ProfileModel resolve_profile_model(const std::string& model_path, std::string_view name) {
+    ProfileModel out{model_path, {}, false};
+    if (name.empty()) return out;
+    if (name.find_first_of("/\\") != std::string_view::npos)
+        throw std::invalid_argument(std::string(kProfileModelOption) + " is a file name beside the model");
+    const auto given = std::filesystem::path(model_path);
+    if (given.filename() == std::filesystem::path(name)) return out;
+    const auto candidate = given.parent_path() / std::filesystem::path(name);
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(candidate, ec)) {
+        out.note = "profile model absent: " + candidate.string();
+        return out;
+    }
+    out.path = candidate.string();
+    out.applied = true;
+    return out;
+}
 // Cache namespace of the resolved TURBO run, exported by the profile so every cache-key builder of the process
 // (prefix, session, drafter) reads one value; empty or unset outside TURBO (legacy namespaces unchanged).
 inline constexpr std::string_view kCacheNamespaceEnv = "STRIX_TURBO_CACHE_NS";

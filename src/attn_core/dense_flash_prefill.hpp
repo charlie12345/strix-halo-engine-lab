@@ -87,6 +87,7 @@
 #include "dense_flash_keysplit.hpp"
 #include "dense_flash_wave.hpp"
 #include "flash_core.hpp"
+#include "head_shape_members.hpp"
 #include "relative_bias.hpp"
 #include "strix/attn/cache_rows.hpp"
 #include "strix/attn/long_context_plan.hpp"
@@ -149,11 +150,14 @@ template <class P> concept DenseRopeKey = requires { P::kRope; };
 template <class P> concept DenseCanonicalDecode = requires { P::kCanonicalDecode; } && P::kCanonicalDecode;
 template <class P> concept DenseFarNear = requires { P::kFarNearPrefill; } && P::kFarNearPrefill;
 
-// Linear BF16 decode with three query heads staged together is the measured
-// high-register shape. Keep other shapes on their own schedules.
+// Linear BF16 decode with the query heads of one KV head staged together is the measured high-register shape: the
+// compiled single-query members (head_members::SingleQueryAccumulator, from the model descriptors) on one head-dim
+// slice and one 16-position row tile (kernel policy). Keep other shapes on their own schedules.
+inline constexpr unsigned kSingleQuerySplit = 1U, kSingleQueryPositions = 16U;
 template <class P>
 concept DenseSingleQuerySplit = P::kOp == tile::Operand::bf16 && DenseValueRows<P> && DenseScoreBias<P> && DenseSink<P> &&
-    P::Shape::dim == 128U && P::Shape::group == 3U && P::Shape::split == 1U && P::Shape::positions == 16U &&
+    head_members::SingleQueryAccumulator::contains(P::Shape::dim, P::Shape::group) &&
+    P::Shape::split == kSingleQuerySplit && P::Shape::positions == kSingleQueryPositions &&
     !DensePagedPieces<P> && !DenseCanonicalDecode<P> && !DenseFarNear<P> && terms_of<P>::value == 1U &&
     !requires(typename P::Args a) { P::read_kv_tile(a, 0U, 0U, 0U); } &&
     !requires(typename P::Args a) { P::bind_device_step(a); } &&

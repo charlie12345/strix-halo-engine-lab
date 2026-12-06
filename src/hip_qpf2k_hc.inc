@@ -511,7 +511,7 @@ __global__ __launch_bounds__(256) void qpf2k_hc_projection_kernel(HyperWideRows 
             if constexpr (Recompute) {
                 const float weights[4] = {cur.nw.x, cur.nw.y, cur.nw.z, cur.nw.w};
                 const unsigned words[2] = {cur.xa[q].x, cur.xa[q].y};
-                const float inv = qpf2k_hc_padded_inverse(&as[0][0], kHcwPitch, wave * 32U + 4U * q + rq, stage / (2560U / 32U));
+                const float inv = qpf2k_hc_padded_inverse(&as[0][0], kHcwPitch, wave * 32U + 4U * q + rq, stage / HcwGeometry::stream_stages);
                 float n[4];
 #pragma unroll
                 for (unsigned j = 0; j < 4U; ++j) {
@@ -596,7 +596,7 @@ __global__ __launch_bounds__(256) void qpf2k_hc_projection_kernel(HyperWideRows 
 // ---- full-width recompute projection (recompute route only; STRIX_QPF2K_HC_PROJ_TILE = 64 (default) | 32 | 16 rows per
 // block, 0 = the five-column-block form above) ----
 // The recompute form of qpf2k_hc_projection_kernel rebuilds every normalized value in each of its five 64-output
-// column blocks. Here one block owns R = 16 RT rows and ALL 320 low outputs, so each normalized value is formed once
+// column blocks. Here one block owns R = 16 RT rows and ALL kHcwRank low outputs, so each normalized value is formed once
 // (the same qpf2k_mul(qpf2k_mul(inverse, stream), weight)), staged once as FP16 and never stored: the stream rows are
 // read once per HC step and the 40 KB/row FP32 image has no reader or writer left.
 // Same operands and chains as the base kernel: per (16-row, 16-output) accumulator the stages ascend with h = 0, 1;
@@ -604,7 +604,7 @@ __global__ __launch_bounds__(256) void qpf2k_hc_projection_kernel(HyperWideRows 
 // xor tree over sub; the epilogue is the base kernel's. Only the block shape differs.
 // Block: W waves; wave w owns row tile w / WR and output tiles (w % WR) * CT .. + CT - 1. Thread (wave, rq, sub) forms
 // rows (wave * 4 + rq) * Q .. + Q - 1, values 4 sub .. 4 sub + 3 of the stage, and stages NB weight vectors.
-// LDS: weights 2 x 320 x 40 halves (51.2 KB), rows 2 x R x 40 halves, R x 4 inverses.
+// LDS: weights 2 x kHcwRank x 40 halves (51.2 KB at rank 320), rows 2 x R x 40 halves, R x streams inverses.
 unsigned qpf2k_hc_proj_tile() {
     static const unsigned rows = [] {
         const unsigned n = static_cast<unsigned>(strix::envcfg::integer("STRIX_QPF2K_HC_PROJ_TILE", 64));
@@ -621,10 +621,14 @@ __global__ __launch_bounds__(256) void qpf2k_hc_projection_tile_kernel(HyperWide
     static_assert(WR * CT * 16U == kHcwRank && Q * W * 4U == R && NB * T == kHcwRank * 4U && kHcwProjCols * 4U == 256U);
     __shared__ __align__(16) _Float16 bs[2][kHcwRank * kHcwPitch];
     __shared__ __align__(16) _Float16 as[2][R * kHcwPitch];
-    __shared__ float inv[R * 4U];
+    // Per-row stream RMS inverses: stage / stream_stages is the stream of a staged K step.
+    static_assert(R * HcwGeometry::streams <= T, "one thread loads each row-stream inverse");
+    __shared__ float inv[R * HcwGeometry::streams];
     const unsigned tid = threadIdx.x, lane = tid % 32U, wave = tid / 32U, sub = lane % 8U, rq = lane / 8U;
     const unsigned base = blockIdx.x * R, slot = (wave * 4U + rq) * Q, rt = wave / WR, cw = wave % WR;
-    if (tid < R * 4U) inv[tid] = rows.recompute_inverse[4ULL * min(base + tid / 4U, rows.count - 1U) + tid % 4U];
+    if (tid < R * HcwGeometry::streams)
+        inv[tid] = rows.recompute_inverse[std::uint64_t{HcwGeometry::streams} * min(base + tid / HcwGeometry::streams, rows.count - 1U) +
+            tid % HcwGeometry::streams];
     __syncthreads();
     const std::uint16_t* raw[Q];
 #pragma unroll
@@ -678,7 +682,7 @@ __global__ __launch_bounds__(256) void qpf2k_hc_projection_tile_kernel(HyperWide
 #pragma unroll
         for (unsigned i = 0; i < Q; ++i) {
             const unsigned words[2] = {cur.xa[i].x, cur.xa[i].y};
-            const float inverse = inv[(slot + i) * 4U + stage / (2560U / 32U)];
+            const float inverse = inv[(slot + i) * HcwGeometry::streams + stage / HcwGeometry::stream_stages];
 #pragma unroll
             for (unsigned j = 0; j < 4U; ++j) {
                 const unsigned b = j % 2U ? words[j / 2U] & 0xffff0000U : words[j / 2U] << 16U;

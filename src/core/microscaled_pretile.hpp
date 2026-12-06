@@ -6,6 +6,15 @@
 #include <cstdint>
 #include <limits>
 
+#if defined(__GNUC__) || defined(__clang__)
+#define STRIX_PRETILE_COPY __builtin_memcpy
+#define STRIX_PRETILE_ALIGNED __builtin_assume_aligned
+#else
+#include <cstring>
+#define STRIX_PRETILE_COPY std::memcpy
+#define STRIX_PRETILE_ALIGNED(pointer, alignment) (pointer)
+#endif
+
 #if defined(__HIPCC__)
 #include <hip/hip_runtime.h>
 #define STRIX_PRETILE_HD __host__ __device__
@@ -71,10 +80,10 @@ STRIX_PRETILE_HD Lane<Byte> address(Byte* image, unsigned inputs, unsigned colum
 template<class To, class From>
 STRIX_PRETILE_HD void copy_vector(To* to, const From* from) {
 #if defined(__HIP_DEVICE_COMPILE__)
-    __builtin_memcpy(__builtin_assume_aligned(to, kVectorBytes), __builtin_assume_aligned(from, kVectorBytes),
+    STRIX_PRETILE_COPY(STRIX_PRETILE_ALIGNED(to, kVectorBytes), STRIX_PRETILE_ALIGNED(from, kVectorBytes),
                      kVectorBytes);
 #else
-    __builtin_memcpy(to, from, kVectorBytes);
+    STRIX_PRETILE_COPY(to, from, kVectorBytes);
 #endif
 }
 
@@ -88,9 +97,9 @@ struct Operand : Nvfp4 {
         Tile64 tile;
         static_assert(offsetof(Tile64::Codes64, third) == kVectorBytes);
         auto* codes = reinterpret_cast<std::uint8_t*>(&tile.codes);
-        __builtin_memcpy(codes, __builtin_assume_aligned(src.lo, kVectorBytes), kVectorBytes);
-        __builtin_memcpy(codes + kVectorBytes, __builtin_assume_aligned(src.hi, kVectorBytes), kVectorBytes);
-        __builtin_memcpy(&tile.scales, __builtin_assume_aligned(src.scales, kScaleBytes), kScaleBytes);
+        STRIX_PRETILE_COPY(codes, STRIX_PRETILE_ALIGNED(src.lo, kVectorBytes), kVectorBytes);
+        STRIX_PRETILE_COPY(codes + kVectorBytes, STRIX_PRETILE_ALIGNED(src.hi, kVectorBytes), kVectorBytes);
+        STRIX_PRETILE_COPY(&tile.scales, STRIX_PRETILE_ALIGNED(src.scales, kScaleBytes), kScaleBytes);
         return tile;
     }
 };
@@ -104,7 +113,7 @@ STRIX_PRETILE_HD void repack_lane(const packed::PackedMatrix& matrix, std::uint8
     const auto dst = address(image, inputs, column, k);
     copy_vector(dst.lo, src.codes);
     copy_vector(dst.hi, src.codes + kVectorBytes);
-    __builtin_memcpy(__builtin_assume_aligned(dst.scales, kScaleBytes), src.scale_code, kScaleBytes);
+    STRIX_PRETILE_COPY(STRIX_PRETILE_ALIGNED(dst.scales, kScaleBytes), src.scale_code, kScaleBytes);
 }
 
 // N128/K64 stores each row's two K32 vectors next to one another;
@@ -131,9 +140,9 @@ struct WideOperand : Nvfp4 {
                                       static_cast<unsigned>(matrix.rows), physical_column, k);
         Tile64 tile;
         auto* codes = reinterpret_cast<std::uint8_t*>(&tile.codes);
-        __builtin_memcpy(codes, __builtin_assume_aligned(src.lo, kVectorBytes), kVectorBytes);
-        __builtin_memcpy(codes + kVectorBytes, __builtin_assume_aligned(src.hi, kVectorBytes), kVectorBytes);
-        __builtin_memcpy(&tile.scales, __builtin_assume_aligned(src.scales, kScaleBytes), kScaleBytes);
+        STRIX_PRETILE_COPY(codes, STRIX_PRETILE_ALIGNED(src.lo, kVectorBytes), kVectorBytes);
+        STRIX_PRETILE_COPY(codes + kVectorBytes, STRIX_PRETILE_ALIGNED(src.hi, kVectorBytes), kVectorBytes);
+        STRIX_PRETILE_COPY(&tile.scales, STRIX_PRETILE_ALIGNED(src.scales, kScaleBytes), kScaleBytes);
         return tile;
     }
     // One K16 tile (8 code bytes and its scale byte) of a physical column, k a multiple of 16: the reader that
@@ -144,7 +153,7 @@ struct WideOperand : Nvfp4 {
         const auto fragment = static_cast<unsigned>(k % kInputs / kTileColumns);
         Tile16 tile;
         static_assert(sizeof(tile.codes) == kVectorBytes / 2U);
-        __builtin_memcpy(tile.codes, __builtin_assume_aligned(src.lo + fragment * sizeof(tile.codes), sizeof(tile.codes)),
+        STRIX_PRETILE_COPY(tile.codes, STRIX_PRETILE_ALIGNED(src.lo + fragment * sizeof(tile.codes), sizeof(tile.codes)),
                          sizeof(tile.codes));
         tile.scale_code = src.scales[fragment];
         return tile;
@@ -160,7 +169,7 @@ STRIX_PRETILE_HD void repack_wide_lane(const packed::PackedMatrix& matrix, std::
     const auto dst = wide_address(image, inputs, n, column, k);
     copy_vector(dst.lo, src.codes);
     copy_vector(dst.hi, src.codes + kVectorBytes);
-    __builtin_memcpy(__builtin_assume_aligned(dst.scales, kScaleBytes), src.scale_code, kScaleBytes);
+    STRIX_PRETILE_COPY(STRIX_PRETILE_ALIGNED(dst.scales, kScaleBytes), src.scale_code, kScaleBytes);
 }
 
 // SP3 format trait of the N128/K64 image: the same panel, stage and lane order as the NVFP4 wide image, with SP3's own
@@ -209,9 +218,9 @@ struct Sp3WideOperand : Sp3 {
                                           static_cast<unsigned>(matrix.rows), physical_column, k);
         Tile64 tile;
         std::uint16_t scales;
-        __builtin_memcpy(tile.low, __builtin_assume_aligned(src.low, kSp3LowBytes), kSp3LowBytes);
-        __builtin_memcpy(tile.sign, __builtin_assume_aligned(src.sign, kSp3SignBytes), kSp3SignBytes);
-        __builtin_memcpy(&scales, __builtin_assume_aligned(src.scales, kSp3ScaleBytes), kSp3ScaleBytes);
+        STRIX_PRETILE_COPY(tile.low, STRIX_PRETILE_ALIGNED(src.low, kSp3LowBytes), kSp3LowBytes);
+        STRIX_PRETILE_COPY(tile.sign, STRIX_PRETILE_ALIGNED(src.sign, kSp3SignBytes), kSp3SignBytes);
+        STRIX_PRETILE_COPY(&scales, STRIX_PRETILE_ALIGNED(src.scales, kSp3ScaleBytes), kSp3ScaleBytes);
         tile.scales = scales;
         return tile;
     }
@@ -225,9 +234,9 @@ STRIX_PRETILE_HD void repack_sp3_wide_lane(const packed::PackedMatrix& matrix, s
     const auto run = Sp3{matrix}.load_tile64(wide_logical_column(column, n, Paired), k);
     const auto dst = sp3_wide_address(image, inputs, n, column, k);
     const auto scales = static_cast<std::uint16_t>(run.scales);
-    __builtin_memcpy(__builtin_assume_aligned(dst.low, kSp3LowBytes), run.low, kSp3LowBytes);
-    __builtin_memcpy(__builtin_assume_aligned(dst.sign, kSp3SignBytes), run.sign, kSp3SignBytes);
-    __builtin_memcpy(__builtin_assume_aligned(dst.scales, kSp3ScaleBytes), &scales, kSp3ScaleBytes);
+    STRIX_PRETILE_COPY(STRIX_PRETILE_ALIGNED(dst.low, kSp3LowBytes), run.low, kSp3LowBytes);
+    STRIX_PRETILE_COPY(STRIX_PRETILE_ALIGNED(dst.sign, kSp3SignBytes), run.sign, kSp3SignBytes);
+    STRIX_PRETILE_COPY(STRIX_PRETILE_ALIGNED(dst.scales, kSp3ScaleBytes), &scales, kSp3ScaleBytes);
 }
 
 #if defined(__HIPCC__)
@@ -272,3 +281,5 @@ hipError_t enqueue(const Expert* experts, unsigned count, std::uint8_t* image,
 }  // namespace strix::core::microscaled_pretile
 
 #undef STRIX_PRETILE_HD
+#undef STRIX_PRETILE_ALIGNED
+#undef STRIX_PRETILE_COPY

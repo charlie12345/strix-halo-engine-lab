@@ -23,6 +23,7 @@
 #include "mtp_prompt_phase.hpp"
 #include "strix/execution_telemetry.hpp"
 #include "strix/known_prefill_limits.hpp"
+#include "strix/levers.hpp"
 #include "hip_decode_experiment.hpp"
 #include "hip_decode_options.hpp"
 #include "http_slot_capacity.hpp"

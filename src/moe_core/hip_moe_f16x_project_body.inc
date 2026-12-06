@@ -52,6 +52,14 @@
         a_src[j]=(Tune&16U)?reinterpret_cast<const unsigned char*>(a16+static_cast<std::size_t>(row_of(ar))*(hidden/8U))+2U*a_half[j]:
             reinterpret_cast<const unsigned char*>(at(view.input,row_of(ar)))+2U*a_half[j];
     }
+    // core2 whole-plane forms (core bit 1): the A addresses stay live across the whole K loop; keep them as 32-bit offsets
+    // from the wave-uniform base (one VGPR per chunk instead of a 64-bit pointer). An image or prompt holds far less than 4 GiB.
+    constexpr bool a_offsets=(Core&2U)!=0U;
+    const unsigned char* const a_base=(Tune&16U)?reinterpret_cast<const unsigned char*>(a16):
+        reinterpret_cast<const unsigned char*>(at(view.input,0U));
+    unsigned a_off[AChunks];
+#pragma unroll
+    for(unsigned j=0;j<AChunks;++j)a_off[j]=a_offsets?static_cast<unsigned>(a_src[j]-a_base):0U;
     // B: column t % Columns, part t / Columns: qs dwords 8/TPC*part.. of the step's pair (and the same qh dwords).
     const unsigned b_col=t%Columns,b_part=t/Columns;
     constexpr unsigned BWords=8U/TPC;
@@ -64,6 +72,11 @@
     using QV=typename f16_qv<(BWords>=4U)>::type;
     struct Regs { uint4 a[AChunks]{},h{}; QV q[QN]{},qh[QN]{}; };
     struct Cvt { uint4 a[AChunks],b[BWords]; };
+    // late_hdr (core2 forms whose D register stages would exceed the 8-wave budget): the superblock header (and the Q5_K
+    // qh words) are read when the step is converted instead of being held in every prefetch stage (4 + 4 VGPRs per stage).
+    // Attribution probes 512 / 4096 keep the stage registers.
+    // The same bytes reach the same arithmetic; only when they are loaded changes.
+    constexpr bool late_hdr=Core!=0U&&(Core&2U)==0U&&(Tune&(512U|4096U))==0U&&(Q5K||prefill_core2_depth(Core)+(T::Wide?1U:0U)>=4U);
     const auto fetch=[&](unsigned step,Regs& r) {
         if constexpr((Tune&1024U)!=0U)return;
         if constexpr((Tune&2048U)==0U)
@@ -72,7 +85,8 @@
             // Branch-free loads (a row past the batch reads the first table row; staging writes zero for it, as the base), so
             // the wait-count pass can wait for exactly the oldest register stage (a skipped exec-masked load forces
             // vmcnt(0), which drains every younger prefetch).
-            if constexpr(Core!=0U)r.a[j]=f16_load(a_src[j]+128U*step);
+            if constexpr(a_offsets)r.a[j]=f16_load(a_base+a_off[j]+128U*step);
+            else if constexpr(Core!=0U)r.a[j]=f16_load(a_src[j]+128U*step);
             else if(a_live[j])r.a[j]=f16_load(a_src[j]+128U*step);
         }
         if constexpr((Tune&4096U)!=0U)return;
@@ -85,7 +99,7 @@
 #else
         constexpr bool hdr_reuse=false;
 #endif
-        const bool hdr_load=!hdr_reuse||step%4U<2U;
+        const bool hdr_load=!late_hdr&&(!hdr_reuse||step%4U<2U);
         if(hdr_load)r.h=f16_load(blk);
         if constexpr(BWords>=4U) {
 #pragma unroll
@@ -99,13 +113,17 @@
         }
     };
     bool fast_block=false;
-    const auto convert=[&](unsigned step,const Regs& r,Cvt& cv) {
+    // direct (core2 only): each converted value is stored to that stage as soon as it is formed, so only one K pair of
+    // B (and one A chunk) is live at a time instead of the whole Cvt (same values, same stage bytes before the barrier).
+    const auto convert=[&](unsigned step,const Regs& r,Cvt& cv,Stage* direct=nullptr) {
 #pragma unroll
         for(unsigned j=0;j<AChunks;++j) {
             cv.a[j]=(Tune&16U)?r.a[j]:f16_from_bf16(r.a[j],a_scale[j]);
             if constexpr(Core!=0U)if(!a_live[j])cv.a[j]=uint4{0U,0U,0U,0U};
+            if constexpr(Core!=0U)if(direct)*direct->a16(a_row[j],a_half[j])=cv.a[j];
         }
-        const uint4 rh=r.h;
+        const unsigned char* const late_blk=late_hdr?b_src+(step/4U)*block_bytes:nullptr;
+        const uint4 rh=late_hdr?f16_load(late_blk):r.h;
         const unsigned p=step%4U,g0=2U*p,g1=g0+1U;
         const float d=__half2float(__ushort_as_half(static_cast<unsigned short>(rh.x&65535U)));
         const float dm=__half2float(__ushort_as_half(static_cast<unsigned short>(rh.x>>16U)));
@@ -120,9 +138,15 @@
 #pragma unroll
         for(unsigned w=0;w<BWords/4U;++w) {
             q[4U*w]=r.q[w].x;q[4U*w+1U]=r.q[w].y;q[4U*w+2U]=r.q[w].z;q[4U*w+3U]=r.q[w].w;
-            qh[4U*w]=r.qh[w].x;qh[4U*w+1U]=r.qh[w].y;qh[4U*w+2U]=r.qh[w].z;qh[4U*w+3U]=r.qh[w].w;
+            QV rqh=r.qh[w];
+            if constexpr(late_hdr&&Q5K)rqh=f16_load(late_blk+16U+4U*BWords*b_part+16U*w);
+            qh[4U*w]=rqh.x;qh[4U*w+1U]=rqh.y;qh[4U*w+2U]=rqh.z;qh[4U*w+3U]=rqh.w;
         }
-        } else {q[0]=r.q[0].x;q[1]=r.q[0].y;qh[0]=r.qh[0].x;qh[1]=r.qh[0].y;}
+        } else {
+            QV rqh=r.qh[0];
+            if constexpr(late_hdr&&Q5K)rqh=f16_load8(late_blk+16U+4U*BWords*b_part);
+            q[0]=r.q[0].x;q[1]=r.q[0].y;qh[0]=rqh.x;qh[1]=rqh.y;
+        }
 #pragma unroll
         for(unsigned k=0;k<BWords;k+=2U) {
             unsigned l0=q[k]&mask,u0=(q[k]>>4U)&mask,l1=q[k+1U]&mask,u1=(q[k+1U]>>4U)&mask;
@@ -137,6 +161,10 @@
             } else {
                 const uint2 x0=QwenKScalarDecode::f16_affine_u8(l0,a0,b0),x1=QwenKScalarDecode::f16_affine_u8(l1,a0,b0),y0=QwenKScalarDecode::f16_affine_u8(u0,a1,b1),y1=QwenKScalarDecode::f16_affine_u8(u1,a1,b1);
                 cv.b[k]={x0.x,x0.y,x1.x,x1.y};cv.b[k+1U]={y0.x,y0.y,y1.x,y1.y};
+            }
+            if constexpr(Core!=0U)if(direct) {
+                const unsigned kq=BWords*b_part+k;
+                *direct->b16(b_col,4U*kq)=cv.b[k];*direct->b16(b_col,32U+4U*kq)=cv.b[k+1U];
             }
         }
     };
@@ -160,6 +188,7 @@ if constexpr(BWords>=4U)
             return;
         }
         Cvt cv;
+        if constexpr(Core!=0U) {convert(step,r,cv,&st);return;}
         convert(step,r,cv);
         store(cv,st);
     };

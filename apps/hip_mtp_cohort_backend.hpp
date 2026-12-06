@@ -73,9 +73,13 @@ public:
     // The request's constraint (the HTTP layer's per-request MtpConstraintRow over the same ConstraintSelection as the
     // decoder's selection transaction), by request id; null = the request is not served with an in-pass selection.
     using ConstraintOf = std::function<std::shared_ptr<MtpConstraintRow>(std::uint64_t request_id)>;
+    // The request's image prompt (--vision, deferred), by request id; bound at admission through bind_lane (an image
+    // request carries kImageTrait). Null = text.
+    using ImageOf = std::function<std::shared_ptr<HipImagePrompt>(std::uint64_t request_id)>;
+    static constexpr std::uint32_t kImageTrait = 0x494d4731U;
     HipMtpCohortBackend(MtpBatchRunner& runner, std::uint32_t max_positions, bool wide_verify, ConstraintOf constraint_of = {},
-                        bool full_draft_round = false)
-        : constraint_of_(std::move(constraint_of)), runner_(runner), lanes_(static_cast<std::uint32_t>(runner.slots())), max_positions_(max_positions),
+                        bool full_draft_round = false, ImageOf image_of = {})
+        : constraint_of_(std::move(constraint_of)), image_of_(std::move(image_of)), runner_(runner), lanes_(static_cast<std::uint32_t>(runner.slots())), max_positions_(max_positions),
           wide_verify_(wide_verify), full_draft_round_(full_draft_round), state_(lanes_) {
         if (lanes_ == 0U || max_positions_ < kOwnerRows) throw std::invalid_argument("cohort backend: slots and context");
         runner_.use_external_scheduler();
@@ -94,7 +98,17 @@ public:
     [[nodiscard]] std::uint32_t max_positions() const override { return max_positions_; }
     [[nodiscard]] std::uint32_t max_window(std::uint32_t lane) const override {
         const auto& slot = runner_.lane(lane);
+        // An image lane below its override boundary verifies its pending row alone (forward_round), eager, under its scope.
+        if (runner_.lane_image_bound(lane)) return 1U;
         return slot.window ? std::min<std::uint32_t>(kOwnerRows, slot.window->logical_rows()) : 1U;
+    }
+    // Image requests: the lane's image prompt by request id (traits carry kImageTrait; text requests make no call).
+    void bind_lane(std::uint32_t lane, std::uint64_t request_id, std::span<const std::uint32_t> traits) override {
+        auto& st = state_.at(lane);
+        st.image.reset();
+        if (std::find(traits.begin(), traits.end(), kImageTrait) == traits.end()) return;
+        st.image = image_of_ ? image_of_(request_id) : nullptr;
+        if (!st.image) throw std::invalid_argument("cohort backend: an image request without its image prompt");
     }
 
     [[nodiscard]] bool prefill_emits_first() const override { return true; }
@@ -119,7 +133,7 @@ public:
         if (st.prompt.size() != prompt_tokens) throw std::logic_error("cohort backend: prompt slices exceed the prompt");
         if (trace()) std::fprintf(stderr, "cohort backend: lane %u prompt %zu rows\n", lane, st.prompt.size());
         try {
-            runner_.lane_prompt(lane, st.prompt, st.sampler, st.constraint);
+            runner_.lane_prompt(lane, st.prompt, st.sampler, st.constraint, st.image);
         } catch (...) {
             report("prefill");
             throw;
@@ -151,13 +165,21 @@ public:
         }
         std::vector<std::shared_ptr<TokenSampler>> samplers;
         std::vector<std::shared_ptr<MtpConstraintRow>> constraints;
+        std::vector<std::shared_ptr<HipImagePrompt>> images;
+        bool any_image = false;
         for (const auto i : indices) {
             prompts.emplace_back(state_[i].prompt);
             samplers.push_back(state_[i].sampler);
             constraints.push_back(state_[i].constraint);
+            images.push_back(state_[i].image);
+            any_image = any_image || static_cast<bool>(state_[i].image);
         }
         if (trace()) std::fprintf(stderr, "cohort backend: prompt group of %zu lanes\n", indices.size());
-        guarded("prefill_group", [&] { runner_.lane_prompt_group(indices, prompts, samplers, constraints); });
+        guarded("prefill_group", [&] {
+            runner_.lane_prompt_group(indices, prompts, samplers, constraints,
+                                      any_image ? std::span<const std::shared_ptr<HipImagePrompt>>(images)
+                                                : std::span<const std::shared_ptr<HipImagePrompt>>{});
+        });
         for (const auto i : indices) lane_ready(static_cast<std::uint32_t>(i));
     }
     [[nodiscard]] std::uint32_t prefill_top(std::uint32_t lane) override {
@@ -267,6 +289,8 @@ public:
 
 private:
     bool packed_admitted(std::span<const serve::CohortGroup> groups) const {
+        for (const auto& g : groups)
+            if (runner_.lane_image_bound(g.lane)) return false;  // image rows below the boundary: the eager lone row
         return !groups.empty() && std::ranges::all_of(groups, [&](const auto& group) {
             const auto& state = state_.at(group.lane);
             if (state.sampler || state.selection) return false;
@@ -325,6 +349,11 @@ private:
                 // them), so its selection decides at most the decoder's rows (selection_rows, plan_pass).
                 const auto width = packed ? static_cast<std::size_t>(g.rows - 1U) : st.drafts.size();
                 st.candidates.assign(st.drafts.begin(), st.drafts.begin() + static_cast<std::ptrdiff_t>(width));
+                // An image lane below its override boundary: no shared window; its pending row verifies alone below.
+                const bool image_bound = runner_.lane_image_bound(g.lane);
+                if (image_bound && packed) throw std::logic_error("cohort backend: an image lane below its boundary in a packed pass");
+                if (image_bound) st.candidates.clear();
+                else if (st.image) runner_.lane_image_release(g.lane);
                 st.candidate_p.clear();
                 if (st.probabilities.size() == st.drafts.size())
                     st.candidate_p.assign(st.probabilities.begin(),
@@ -335,7 +364,7 @@ private:
                 // Its second input is padding and the scheduler can only keep row zero.
                 std::uint32_t owner = 0;
                 if (!packed && st.candidates.empty()) {
-                    if (!wide || st.sampler || st.selection || !fits_pending(g.lane)) continue;
+                    if (image_bound || !wide || st.sampler || st.selection || !fits_pending(g.lane)) continue;
                     owner = 2U;
                 } else {
                     owner = cohort_owner_rows(g.rows, [&](std::uint32_t rows) { return fits(g.lane, rows, packed); });
@@ -357,6 +386,7 @@ private:
                 auto& slot = runner_.lane(lane);
                 auto& r = *slot.greedy;
                 auto& st = state_[lane];
+                const HipImagePrompt::Use image_use(slot.request.image);  // its own scope (no-op for text / released)
                 auto verified = r.window_verifier()->verify(r.target_session(), r.target_dispatcher(), slot.pending, {},
                                                             max_positions_, {}, {}, {}, {}, st.selection.get());
                 ++verify_work_.passes;
@@ -454,6 +484,7 @@ private:
                 const auto lane = groups_[i].lane;
                 const auto last = solo_[i]->emitted_tokens.empty() ? 0U : solo_[i]->emitted_tokens.back();
                 auto& slot = runner_.lane(lane);
+                const HipImagePrompt::Use image_use(slot.request.image);
                 publish(lane, slot.greedy->finish_cycle(slot.pending, std::move(*solo_[i]), max_positions_, {}), last);
             }
             solo_.clear();
@@ -477,6 +508,7 @@ public:
         st.selection.reset();
         st.selected = 0;
         st.refusal.clear();
+        st.image.reset();
         if (trace()) std::fprintf(stderr, "cohort backend: lane %u release\n", lane);
         runner_.lane_release(lane);
     }
@@ -499,6 +531,7 @@ private:
         std::shared_ptr<MtpSelectionTransaction> selection;  // the decoder's window selection, run in the pass
         std::uint32_t selected = 0;                 // rows the last verify's selection decided
         std::string refusal;                        // its refusal (no row decided)
+        std::shared_ptr<HipImagePrompt> image;      // the request's image prompt (bind_lane; null = text)
     };
 
     // The pass plan of the shared lanes (group index, prefix-owner rows), as the engine's budget cohorts plan one
@@ -715,6 +748,7 @@ private:
     }
 
     ConstraintOf constraint_of_;
+    ImageOf image_of_;
     MtpBatchRunner& runner_;
     std::uint32_t lanes_;
     std::uint32_t max_positions_;

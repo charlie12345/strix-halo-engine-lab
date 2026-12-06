@@ -177,8 +177,14 @@ session::Capabilities CohortSession::caps() const {
     capability.thinking_budget = owner_.thinking_budget;
     capability.logprobs = owner_.logprobs;
     capability.logit_transforms = owner_.logit_transforms;
+    capability.embed_rows = owner_.embed_rows;
     capability.owner_control = true;
     return capability;
+}
+
+// The owner's prepare reads the job's table (CohortSessionHooks::embed_rows); the lane keeps nothing of it here.
+void CohortSession::bind_embeds(session::KvHandle&, std::shared_ptr<const session::EmbedTable> table) {
+    if (table && !owner_.embed_rows) throw std::invalid_argument("engine does not support embedding rows");
 }
 
 void CohortSession::configure_api(ApiConfig& config) const {
@@ -425,11 +431,15 @@ void CohortSession::turn(SessionRuntime& owner) {
                 handle = owner.activate(0, true).state;
             } catch (const std::invalid_argument& error) {
                 // a request error (sampling, an owner prepare refusal): HTTP 400, not the execution-failure default
+                if (owner_.withdraw) owner_.withdraw(request.id);
                 GenerationStats refused;
                 refused.error_status = 400;
                 refused.error_code = "invalid_request";
                 owner.refuse(std::move(refused), error.what());
                 continue;
+            } catch (...) {
+                if (owner_.withdraw) owner_.withdraw(request.id);
+                throw;
             }
             requests_.emplace(request.id, handle);
             const auto prompt_size = static_cast<std::uint64_t>(request.prompt.size());

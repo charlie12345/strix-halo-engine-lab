@@ -5125,21 +5125,27 @@ static int run_decode_entry(
             };
         }
         auto make_window = window_factory_for(parents, batch_stream);
-        // --vision: image prompts of the single-request route run under the shared HIP image hooks (rows splice and
-        // per-row rotary), bound to the Qwen spec; nothing of an image request enters a prefix or session cache.
+        // --vision: image prompts run under the shared HIP image hooks (rows splice and per-row rotary), bound to the
+        // Qwen spec, on the single-request route (hooks open on the bridge thread for the request) and on the batch
+        // route (per-request resources, entered per slot step; rows below the override boundary never share a run).
+        // Prefix state cache and sessions key an image prompt by vision::image_cache_key.
         if (!options.vision_projector.empty()) {
-            if (!options.http_serve || batch_slots) throw std::invalid_argument("--vision serves on the single-request --http-serve route");
+            if (!options.http_serve) throw std::invalid_argument("--vision serves on --http-serve");
             if (model.qwen_rotary_table) throw std::invalid_argument("--vision needs the native rotary (no YaRN)");
-            if (prefix_state || rtx_state_session || options.session_management_requested)
-                throw std::invalid_argument("--vision: run without the prefix state cache, state import and sessions");
+            // State import / export move a peer's state keyed by vocabulary ids; its envelope holds no image identity.
+            if (options.rtx_state_import || !options.rtx_state_import_file.empty() || strix::decode_cli::rtx_state_export_request())
+                throw std::invalid_argument("--vision: run without RTX state import / export");
             options.image_hidden = static_cast<std::uint32_t>(model.hidden_size);
             options.image_request_scope = [&model, context = options.context_tokens](std::span<const std::uint32_t> ids,
-                const std::shared_ptr<const strix::session::EmbedTable>& table, std::vector<std::uint32_t>& tokens) -> std::shared_ptr<void> {
+                const std::shared_ptr<const strix::session::EmbedTable>& table, bool open_here) {
                 const auto plan = strix::vision::plan_image_prompt(ids, table, strix::qwen_vision::qwen4_image_prompt_binding(), context);
-                tokens = plan.tokens;
                 const strix::HipImageRotary rotary{strix::qwen_vision::qwen4_rotary_axis(), model.rope_theta,
                                                    static_cast<std::uint32_t>(model.rotary_dim()), strix::qwen_vision::qwen4_pool_group()};
-                return std::make_shared<strix::HipImagePrompt>(plan, &rotary);
+                strix::decode_cli::ImageRequestPrompt out;
+                out.tokens = plan.tokens;
+                out.prompt = open_here ? std::make_shared<strix::HipImagePrompt>(plan, &rotary)
+                                       : std::make_shared<strix::HipImagePrompt>(plan, &rotary, strix::HipImagePrompt::Deferred{});
+                return out;
             };
 #if defined(STRIX_QWEN_VISION_SERVE)
             options.image_tower_backend = [](const strix::vision::EncoderConfig& c, const strix::vision::EncoderWeights& w)

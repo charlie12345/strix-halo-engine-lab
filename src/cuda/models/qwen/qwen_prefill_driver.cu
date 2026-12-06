@@ -292,6 +292,23 @@ template <class T> T* dev_zero(std::uint64_t count, const char* what) {
 
 // Per-session decode state (include/strix/cuda/qwen_prefill.hpp, SessionId). Everything a request owns across windows;
 // the engine (Prefill::Impl) holds the weights and the shared activation/window scratch.
+// An image prompt bound to one session (Prefill::set_image_rows / set_rotary_rows): the embedding splice, the gathered
+// per-row rotary table and the KV row where its overrides end. A block or window with rows of this session below
+// boundary() holds no other session (one gathered table and one splice per block) and never runs from a graph.
+struct SessionImage {
+    cuda_core::ImageRowSplice rows;
+    qsa::RopeTable* rope = nullptr;     // the gathered per-row table (cudaMalloc), eager blocks only
+    std::uint64_t rope_until = 0;       // blocks with a row below this read `rope` (override_until)
+    SessionImage() = default;
+    SessionImage(const SessionImage&) = delete;
+    SessionImage& operator=(const SessionImage&) = delete;
+    ~SessionImage() { if (rope) (void)cudaFree(rope); }
+    [[nodiscard]] bool active() const noexcept { return rope != nullptr || rows.active(); }
+    [[nodiscard]] std::uint64_t boundary() const noexcept {
+        return std::max<std::uint64_t>(rope ? rope_until : 0U, rows.until());
+    }
+};
+
 struct SessionState {
     SessionId id = 0;
     std::uint64_t target_identity = 0;
@@ -325,6 +342,7 @@ struct SessionState {
     std::vector<void*> row_allocations;  // position buffers, sized to `capacity`
     std::uint64_t capacity = 0;          // positions the row buffers hold (<= Config::max_positions; reserve_session)
     std::uint64_t bytes = 0;             // device bytes of all of the above
+    std::unique_ptr<SessionImage> image; // the image prompt of this session's request (null: text)
 };
 
 struct StateCopyStream {
@@ -464,27 +482,34 @@ struct Prefill::Impl : BlockFields {
     std::function<void(std::uint32_t)> after_layer;        // called (host) after layer l's launches of a block
     am::Tables tables{};
     qsa::RopeTable* rope = nullptr;
-    qsa::RopeTable* rope_rows = nullptr;               // set_rotary_rows: the gathered per-row table (eager blocks only)
-    std::uint64_t rope_rows_until = 0;                 // blocks with a row below this read rope_rows (override_until)
-    // An eager block that reaches below rope_rows_until reads the gathered table; graphs never capture it (verify_cohort
-    // runs such windows eager), so every captured graph keeps the native table.
+    // Image prompts live on their sessions (SessionImage). A segment whose first row is below its session's boundary
+    // reads that session's splice and gathered table; such a segment is alone in its block (run_block refuses others),
+    // so a block reads one table. Graphs never capture it (verify_cohort runs such windows eager), so every captured
+    // graph keeps the native table.
+    [[nodiscard]] static const SessionImage* image_below(const Segment& seg) noexcept {
+        const SessionImage* im = seg.s->image.get();
+        return im && seg.p0 < im->boundary() ? im : nullptr;
+    }
     struct RopeRowsBlock {
         Impl& m;
         qsa::RopeTable* native;
         RopeRowsBlock(Impl& impl, const Segment* seg, std::uint32_t count) : m(impl), native(impl.rope) {
-            if (!m.rope_rows) return;
-            for (std::uint32_t i = 0; i < count; ++i)
-                if (seg[i].p0 < m.rope_rows_until) { m.rope = m.rope_rows; break; }
+            for (std::uint32_t i = 0; i < count; ++i) {
+                const SessionImage* im = seg[i].s->image.get();
+                if (im && im->rope && seg[i].p0 < im->rope_until) { m.rope = im->rope; break; }
+            }
         }
         ~RopeRowsBlock() { m.rope = native; }
     };
-    [[nodiscard]] bool image_window(const Segment* seg, std::uint32_t count) const {
-        if (!rope_rows && !image_rows.active()) return false;
+    [[nodiscard]] static bool image_window(const Segment* seg, std::uint32_t count) noexcept {
         for (std::uint32_t i = 0; i < count; ++i)
-            if (seg[i].p0 < std::max(rope_rows_until, image_rows.until())) return true;
+            if (image_below(seg[i])) return true;
         return false;
     }
-    cuda_core::ImageRowSplice image_rows;              // set_image_rows
+    SessionImage& session_image(SessionState& s) {
+        if (!s.image) s.image = std::make_unique<SessionImage>();
+        return *s.image;
+    }
     weight::WeightMap source_weights;
     std::vector<weight::LegacyConversion> source_conversions;
     weight::TensorLaunchPlans qsa_output_weight_plans;
@@ -540,7 +565,6 @@ struct Prefill::Impl : BlockFields {
         if (mtp_stash_next) cudaFree(mtp_stash_next);
         if (gdn_replay) cudaFree(gdn_replay);
         if (gdn_replay_pinned) cudaFreeHost(gdn_replay_pinned);
-        if (rope_rows) cudaFree(rope_rows);  // set_rotary_rows left a gathered table
     }
     std::size_t graph_cap = 512;                   // layouts up to 16 rows (C8 with 1-draft windows: 256)
     std::uint64_t graph_clock = 0, graph_captures = 0, graph_replays = 0, graph_evictions = 0, eager_windows = 0;
@@ -1829,28 +1853,76 @@ Prefill::Prefill(const Config& config) : impl_(std::make_unique<Impl>()) {
 
 void Prefill::set_image_rows(const std::uint16_t* rows, std::uint64_t total_rows, std::uint32_t width,
                              std::span<const cuda_core::ImageRowSplice::Span> spans, std::uint32_t token) {
-    auto& m = *impl_;
-    if (!spans.empty() && width != kHidden) throw std::invalid_argument("image rows: width differs from the model's hidden size");
-    m.image_rows.set(rows, total_rows, kHidden, std::vector<cuda_core::ImageRowSplice::Span>(spans.begin(), spans.end()), token,
-                     m.cfg.max_positions, m.stream);
+    set_image_rows(0, rows, total_rows, width, spans, token);
 }
 
 void Prefill::set_rotary_rows(std::span<const std::array<std::int64_t, 3>> positions, const std::array<std::uint8_t, 32>& axis,
                               std::uint64_t until) {
+    set_rotary_rows(0, positions, axis, until);
+}
+
+void Prefill::set_image_rows(SessionId session, const std::uint16_t* rows, std::uint64_t total_rows, std::uint32_t width,
+                             std::span<const cuda_core::ImageRowSplice::Span> spans, std::uint32_t token) {
     auto& m = *impl_;
-    if (m.rope_rows) {  // drop a previous gathered table
+    auto& S = m.session(session);
+    if (S.window_open || S.prefilling) throw std::logic_error("set_image_rows() with an open window or a chunk in flight");
+    if (!spans.empty() && width != kHidden) throw std::invalid_argument("image rows: width differs from the model's hidden size");
+    if (spans.empty() && !S.image) return;
+    auto& im = m.session_image(S);
+    im.rows.set(rows, total_rows, kHidden, std::vector<cuda_core::ImageRowSplice::Span>(spans.begin(), spans.end()), token,
+                m.cfg.max_positions, m.stream);
+    if (!im.active()) S.image.reset();
+}
+
+void Prefill::set_rotary_rows(SessionId session, std::span<const std::array<std::int64_t, 3>> positions,
+                              const std::array<std::uint8_t, 32>& axis, std::uint64_t until) {
+    auto& m = *impl_;
+    auto& S = m.session(session);
+    if (S.window_open || S.prefilling) throw std::logic_error("set_rotary_rows() with an open window or a chunk in flight");
+    if (S.image && S.image->rope) {  // drop a previous gathered table
         ck(cudaStreamSynchronize(m.stream), "rotary rows clear");
-        ck(cudaFree(m.rope_rows), "rotary rows free");
-        m.rope_rows = nullptr;
-        m.rope_rows_until = 0;
+        ck(cudaFree(S.image->rope), "rotary rows free");
+        S.image->rope = nullptr;
+        S.image->rope_until = 0;
     }
-    if (positions.empty() || until == 0) return;
+    if (positions.empty() || until == 0) {
+        if (S.image && !S.image->active()) S.image.reset();
+        return;
+    }
     // Graphs stay on: blocks below `until` run eager on the gathered table (RopeRowsBlock), later rows are native bit for
     // bit and replay the native graphs. MTP drafts keep the native table and token embeddings, so over an image span they
     // only change which drafts are proposed; the target verifies every token.
-    m.rope_rows = static_cast<qsa::RopeTable*>(
-        cuda_core::gather_rotary_rows(m.rope, sizeof(qsa::RopeTable), m.cfg.max_positions, positions, axis, m.stream));
-    m.rope_rows_until = std::min<std::uint64_t>(until, m.cfg.max_positions);
+    auto& im = m.session_image(S);
+    try {
+        im.rope = static_cast<qsa::RopeTable*>(
+            cuda_core::gather_rotary_rows(m.rope, sizeof(qsa::RopeTable), m.cfg.max_positions, positions, axis, m.stream));
+    } catch (...) {
+        if (!im.active()) S.image.reset();
+        throw;
+    }
+    im.rope_until = std::min<std::uint64_t>(until, m.cfg.max_positions);
+}
+
+std::uint64_t Prefill::image_bytes(std::uint64_t image_rows, bool rotary) const {
+    const std::uint64_t positions = impl_->cfg.max_positions;
+    std::uint64_t bytes = image_rows * kHidden * sizeof(std::uint16_t);  // ImageRowSplice::set
+    // gather_rotary_rows: the table (max_positions rows of 32 pairs) and, while it is built, the per-row positions
+    if (rotary) bytes += positions * 32U * sizeof(qsa::RopeTable) + positions * 3U * sizeof(std::int64_t);
+    return bytes;
+}
+
+std::uint64_t Prefill::image_boundary(SessionId session) const {
+    const auto& S = impl_->session(session);
+    return S.image ? S.image->boundary() : 0U;
+}
+
+void Prefill::drop_image(SessionId session) noexcept {
+    try {
+        auto& S = impl_->session(session);
+        if (!S.image) return;
+        (void)cudaStreamSynchronize(impl_->stream);  // no launch of this session still reads its rows or table
+        S.image.reset();
+    } catch (...) {}
 }
 
 std::uint32_t Prefill::hidden_size() const noexcept { return static_cast<std::uint32_t>(kHidden); }
@@ -1900,6 +1972,9 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
         for (std::uint32_t i = 0; i < count; ++i) poison(*seg[i].s);
         throw std::runtime_error("prefill: tiered exchange is poisoned; recreate engine");
     }
+    if (count > 1U)  // one gathered table and one splice per block: rows under an image prompt's overrides run alone
+        for (std::uint32_t i = 0; i < count; ++i)
+            if (image_below(seg[i])) throw std::logic_error("run_block: image prompt rows share a block with another session");
     NvtxScope nv;
     const RopeRowsBlock rope_rows_block(*this, seg, count);  // image prompt rows: eager blocks only (null for text runs)
     // TURBO onfly: decode windows (every row count, so a session's bits never depend on its cohort) read the NVFP4
@@ -1931,9 +2006,9 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
         ck(cudaMemcpyAsync(ids + seg[i].offset, seg[i].tokens, std::uint64_t{seg[i].rows} * 4, cudaMemcpyHostToDevice, stream), "ids");
     nv.push("embed");
     hc::token_embedding(w.get("token_embd.weight"), ids, pad, emb, stream);
-    if (image_rows.active())  // image prompt: the rows of the positions inside a span replace the looked-up rows
-        for (std::uint32_t i = 0; i < count; ++i)
-            image_rows.apply(seg[i].p0, seg[i].rows, seg[i].tokens, emb + seg[i].offset * kHidden, stream);
+    for (std::uint32_t i = 0; i < count; ++i)  // image prompt: positions inside a span take the session's provided rows
+        if (const SessionImage* im = seg[i].s->image.get(); im && im->rows.active())
+            im->rows.apply(seg[i].p0, seg[i].rows, seg[i].tokens, emb + seg[i].offset * kHidden, stream);
     hc::hyper_expand(emb, pad, wide_a, stream);
     nv.pop();
     std::uint16_t* wide = wide_a;
@@ -2775,6 +2850,9 @@ std::vector<StepResult> Prefill::verify_cohort(const std::vector<CohortRows>& co
             throw std::invalid_argument("verify(): position " + std::to_string(c.position) + " != session length " + std::to_string(s.length));
         if (c.rows == 0 || c.rows > kMaxWindowRows) throw std::invalid_argument("step rows out of range");
         if (c.position + c.rows > s.capacity) throw std::invalid_argument("step beyond the session's capacity");
+        if (cohort.size() > 1U && s.image && c.position < s.image->boundary())
+            throw std::invalid_argument("verify_cohort: session " + std::to_string(s.id) +
+                                        " is below its image prompt's boundary (its windows run alone)");
         if (!s.gdn_base || (s.gdn_state != s.gdn_base && s.gdn_other != s.gdn_base))
             throw std::logic_error("decode graphs: GDN buffer parity lost");
         members.push_back(&s);
@@ -3497,6 +3575,10 @@ void Prefill::prefill_group(std::span<const PrefillMember> members) {
             (member.rows <= kFixedPrefillGroupRows) != short_form ||
             std::any_of(segments.begin(), segments.begin() + count, [&](const auto& seg) { return seg.s == &state; }))
             throw std::invalid_argument("prefill_group: invalid prompt member");
+        if (state.image && member.from < state.image->boundary()) {  // image prompt rows: one session per block
+            serve::report_prefill_group_refusal("image-prompt-rows");
+            throw std::logic_error("prefill_group: a member is below its image prompt's boundary");
+        }
         segments[count++] = {&state, m.tok_pinned + rows, member.from, member.rows, rows};
         rows += member.rows;
     }

@@ -48,6 +48,8 @@ public:
         QueuedPrefixProtection::Binding queue_protection;
         // Engine name used in refusal and binding error texts.
         std::string family = "native";
+        // The native runner takes jobs with embedding rows (GenerationJob::embeds, e.g. image prompts); false: refused.
+        bool embed_rows = false;
     };
 
     NativeBatchOwner(GenerationQueue&, std::uint64_t context,

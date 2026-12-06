@@ -189,6 +189,16 @@ struct MtpBridgeEngine {
     }
     bool failed()const{return bad;}
 };
+// Image-job helpers the production binding names (apps/hip_http_serve.hpp): this host replay serves text jobs only.
+static bool batch_embed_rows(const Options&) noexcept { return false; }
+static bool bind_batch_image_request(const Options&, const serve::GenerationJob& j, MtpBatchRequest&,
+                                     serve::NativeBatchOwner::Callbacks& callbacks) {
+    serve::GenerationStats s;s.prompt_tokens=j.prompt.size();s.error_status=400;
+    callbacks.finish(std::move(s),"unsupported or invalid request field: embeds");return false;
+}
+static serve::GenerationStats generate_named_job(MtpBridgeEngine& engine, const Options&, serve::GenerationJob& j) {
+    return engine.generate(j);
+}
 static serve::GenerationJob job(unsigned id,unsigned count=1) {
     serve::GenerationJob j;j.prompt={id};j.max_tokens=count;
     j.on_admitted=[id]{events.push_back("admitted:"+std::to_string(id));};

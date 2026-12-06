@@ -391,9 +391,29 @@ stays on).
 Prefix cache (CUDA `strix-cuda-qwen-serve --vision`): an image prompt is keyed by `vision::image_cache_key`: every row
 below `native_from()` maps to an id outside the vocabulary mixed from `image_plan_digest` (rows, spans, positions,
 delta), so a prefix is shared only with the same images at the same positions and never with a text prompt; later rows
-keep their ids. Still open: the HIP prefix state cache and sessions with images (refused at start), several concurrent
-image requests (HIP batch / cohort route and CUDA `--http-slots` > 1: the overrides are engine-wide, one image request
-at a time).
+keep their ids. The HIP prefix state cache and named sessions key image prompts the same way.
+
+Several concurrent image requests: the overrides belong to one request, never to the engine.
+- One rule on both engines: a prefill block or decode window with rows of a request below its `override_until` holds no
+  other request (one gathered table and one splice per block). Such a request prefills alone, outside prompt groups,
+  and decodes alone and eager until its rows reach the boundary (also when pool-group rounding puts the boundary past
+  the prompt). From the boundary on it is native bit for bit and joins groups, cohort windows and graphs like a text
+  request. Text requests are unchanged.
+- HIP: each request owns its `HipImagePrompt` resources. RAII Use / Suspend guards enter them only around that request's
+  own launches, also on the prefill worker thread. `--http-batch` accepts image requests, and `--vision auto` picks
+  the batch route. Requests below `override_until` are left out of prompt groups, prompt window cohorts, nested
+  prompts and the wide-copy cycle. In-flight prefix joins match only identical keys. RTX state import stays refused for
+  image prompts: the registry is keyed by vocabulary ids and the envelope carries no image identity.
+- CUDA (`strix-cuda-qwen-serve --vision`, any `--http-slots`): the image state lives on the engine session
+  (`Prefill::set_image_rows` / `set_rotary_rows` with a `SessionId`; the forms without one bind session 0, used by
+  `strix-cuda-qwen-logits --image-rows` and the serialized path). `run_block`, `prefill_group` and a multi-session
+  `verify_cohort` refuse a mixed block. The cohort server keeps image requests out of prompt groups below their
+  `Prefill::image_boundary` and verifies them in their own `qc::step` window (rule:
+  `strix/cuda/qwen_image_cohort.hpp`, host test `qwen_image_cohort_host`). It drops a request's hooks once its rows
+  pass the boundary. Its prefix cache uses `image_cache_key`, as the serialized path does. Image prompts neither serve
+  nor take in-flight prefix joins. Admission counts each image request's hook bytes (`Prefill::image_bytes`: the
+  provided rows, plus the gathered rotary table of `max_positions` rows) on top of its session. An image request that
+  does not fit waits for a running request, or is declined with 503 when nothing runs.
 
 Compressed index-key pool: the model pools each group of `compress_ratio` KV rows (mean, norm) and rotates the pooled
 key with the cos / sin of the group's first row at its full (t, h, w) position. Both engines' pool kernels rotate a group

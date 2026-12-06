@@ -46,7 +46,7 @@ SessionHooks NativeBatchOwner::owner_hooks() {
 NativeBatchOwner::NativeBatchOwner(GenerationQueue& q, std::uint64_t context,
     std::uint32_t capacity, Native native)
     : queue_(q), context_(context), native_(std::move(native)),
-      engine_(context, capacity, "native-control owner has no generic state execution"),
+      engine_(context, capacity, "native-control owner has no generic state execution", false, native_.embed_rows),
       leases_(capacity, 1, engine_.logical_hooks()),
       runtime_(q, engine_, leases_, NativeControlEngine::retention_disabled(), owner_hooks()),
       protection_(queued_prefix_protection_policy_from_env(), native_.queue_protection) {

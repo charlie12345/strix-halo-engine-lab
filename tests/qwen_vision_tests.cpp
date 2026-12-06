@@ -6,6 +6,7 @@
 #include "qwen/vision/qwen_vision.hpp"
 #include "qwen/vision/qwen_image_binding.hpp"
 #include "strix/vision/image_prompt.hpp"
+#include "strix/vision/image_scope.hpp"
 
 #include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "strix/vision/encoder.hpp"
@@ -23,6 +24,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -609,6 +611,137 @@ void test_image_prompt_plan() {
     CHECK(vision::image_cache_key(vision::plan_image_prompt(text, std::span<const vision::ImageRowsInput>{}, b, 8)) == text);
 }
 
+// Several concurrent image requests (batch route, prefix cache, sessions): content keys, the run-sharing and decode
+// predicates of vision/image_scope.hpp and the per-thread scope entry (fake hooks standing for the device scopes).
+void test_image_requests_keys() {
+    const auto b = qwen_vision::qwen4_image_prompt_binding();
+    const std::uint32_t I = b.image_token;
+    auto rows_of = [&](std::uint32_t n, std::uint16_t fill) {
+        session::EmbedRows r;
+        r.rows = n;
+        r.width = b.width;
+        r.real_token_id = I;
+        r.data.assign(std::size_t{n} * b.width, fill);
+        return r;
+    };
+    const session::EmbedRows img = rows_of(4, 3), other_img = rows_of(4, 4);
+    // text 0..1, image at 2..5, then a tail that differs between turns / requests.
+    auto prompt = [&](std::initializer_list<std::uint32_t> tail, std::uint64_t lead = 2) {
+        std::vector<std::uint32_t> ids;
+        for (std::uint64_t i = 0; i < lead; ++i) ids.push_back(static_cast<std::uint32_t>(10 + i));
+        ids.insert(ids.end(), 4, I);
+        ids.insert(ids.end(), tail);
+        return ids;
+    };
+    const vision::ImageRowsInput one[1]{{&img, 2, 2}}, two[1]{{&other_img, 2, 2}};
+    const auto a = vision::plan_image_prompt(prompt({7, 8, 9}), one, b, 64);
+    const auto a_same = vision::plan_image_prompt(prompt({7, 8, 9}), one, b, 64);
+    const auto a_next = vision::plan_image_prompt(prompt({7, 8, 9, 20, 21}), one, b, 64);  // a later turn, same image
+    const auto other = vision::plan_image_prompt(prompt({7, 8, 9}), two, b, 64);           // same ids, other image
+    const auto shifted = vision::plan_image_prompt(prompt({7, 8}, 3), one, b, 64);         // same image, one row later
+    const auto ka = vision::image_cache_key(a), ka_same = vision::image_cache_key(a_same), ka_next = vision::image_cache_key(a_next);
+    const auto ko = vision::image_cache_key(other), ks = vision::image_cache_key(shifted);
+    // Same images at the same positions: equal keys; a later turn extends the key (session frontier, prefix restore).
+    CHECK(ka == ka_same);
+    CHECK(ka_next.size() == ka.size() + 2 && std::equal(ka.begin(), ka.end(), ka_next.begin()));
+    // Another image under the same ids, or the same image at other positions: no common keyed row.
+    for (std::size_t p = 0; p < a.native_from(); ++p) CHECK(ko[p] != ka[p]);
+    CHECK(ks[0] != ka[0] && ks.size() == ka.size());
+    // A text prompt with the very same ids never meets an image key (keyed rows are outside the vocabulary).
+    const auto text = a.tokens;
+    CHECK(text != ka);
+    for (std::size_t p = 0; p < a.native_from(); ++p) CHECK(vision::image_key_row(ka[p]) && !vision::image_key_row(text[p]));
+    for (std::size_t p = a.native_from(); p < ka.size(); ++p) CHECK(ka[p] == text[p] && !vision::image_key_row(ka[p]));
+    // A resumed image session's draft vocabulary observes only the vocabulary rows of its key.
+    const auto vocab = vision::key_vocabulary_rows(ka);
+    CHECK(vocab.size() == ka.size() - a.native_from() && vocab.front() == 7U);
+}
+
+void test_image_requests_predicates() {
+    // Prompt of 17 rows, native_from 15, pooled group 4 -> override_until 16 (the plan test above).
+    const std::uint64_t until = 16, prompt = 17;
+    // Prefill: a unit starting below the boundary runs alone; at or past it, it may join any shared run.
+    CHECK(!vision::image_prefill_may_share(until, 0) && !vision::image_prefill_may_share(until, 15));
+    CHECK(vision::image_prefill_may_share(until, 16) && vision::image_prefill_may_share(until, prompt));
+    // Text (or a released prompt): override_until 0 shares everywhere and never decodes solo.
+    CHECK(vision::image_prefill_may_share(0, 0) && !vision::image_decode_solo(0, 0) && vision::image_release_due(0, 0, 0));
+    // Decode past the prompt but below a rounded boundary (override_until > prompt length): solo and eager.
+    CHECK(vision::image_decode_solo(20, 17) && vision::image_decode_solo(20, 19) && !vision::image_decode_solo(20, 20));
+    CHECK(!vision::image_decode_solo(until, prompt));  // boundary inside the prompt: joins cohorts from its first row
+    // Release: only past the boundary and with no thread holding the scope open.
+    CHECK(!vision::image_release_due(20, 19, 0) && !vision::image_release_due(20, 20, 1) && vision::image_release_due(20, 20, 0));
+    CHECK(vision::image_rows_below(until, 15) && !vision::image_rows_below(until, 16));
+}
+
+struct FakePrompt {
+    int opens = 0, closes = 0;
+};
+struct FakeHooks {
+    explicit FakeHooks(FakePrompt& p) : p_(p) { ++p_.opens; }
+    ~FakeHooks() { ++p_.closes; }
+    FakeHooks(const FakeHooks&) = delete;
+    FakeHooks& operator=(const FakeHooks&) = delete;
+    FakePrompt& p_;
+};
+using FakeScope = vision::ImageScopeThread<FakePrompt, FakeHooks>;
+using FakeUse = vision::ImageScopeUse<FakePrompt, FakeHooks>;
+using FakeSuspend = vision::ImageScopeSuspend<FakePrompt, FakeHooks>;
+bool logic_throws(const std::function<void()>& f) {
+    try {
+        f();
+    } catch (const std::logic_error&) {
+        return true;
+    }
+    return false;
+}
+
+void test_image_scope_entry() {
+    FakePrompt a, c;
+    CHECK(FakeScope::current() == nullptr);
+    {
+        const FakeUse none(nullptr);  // text: nothing opens
+        CHECK(!none.entered() && FakeScope::current() == nullptr);
+    }
+    {
+        const FakeUse use(&a);
+        CHECK(use.entered() && FakeScope::current() == &a && a.opens == 1);
+        {
+            const FakeUse again(&a);  // the same request inside its own guard: no-op
+            CHECK(!again.entered() && a.opens == 1);
+        }
+        CHECK(FakeScope::current() == &a && a.closes == 0);
+        // Another request while one is open on this thread: refused, nothing opened.
+        CHECK(logic_throws([&] { const FakeUse nested(&c); }));
+        CHECK(c.opens == 0 && FakeScope::current() == &a);
+        // Service turn: the parked request closes, another one runs, the parked one reopens.
+        {
+            const FakeSuspend parked;
+            CHECK(parked.suspended() == &a && FakeScope::current() == nullptr && a.closes == 1);
+            {
+                const FakeUse turn(&c);
+                CHECK(turn.entered() && FakeScope::current() == &c);
+            }
+            CHECK(c.opens == 1 && c.closes == 1 && FakeScope::current() == nullptr);
+        }
+        CHECK(FakeScope::current() == &a && a.opens == 2);
+        // Another thread (the prefill worker) enters the same request independently of this thread's state.
+        bool worker_ok = false;
+        std::thread worker([&] {
+            const bool fresh = FakeScope::current() == nullptr;
+            const FakeUse w(&a);
+            worker_ok = fresh && w.entered() && FakeScope::current() == &a;
+        });
+        worker.join();
+        CHECK(worker_ok && a.opens == 3 && a.closes == 2 && FakeScope::current() == &a);
+    }
+    CHECK(FakeScope::current() == nullptr && a.opens == a.closes);
+    {
+        const FakeSuspend idle;  // nothing open: nothing to reopen
+        CHECK(idle.suspended() == nullptr);
+    }
+    CHECK(FakeScope::current() == nullptr);
+}
+
 }  // namespace
 
 int main() {
@@ -620,6 +753,9 @@ int main() {
         test_mrope_axis();
         test_engine_rows();
         test_image_prompt_plan();
+        test_image_requests_keys();
+        test_image_requests_predicates();
+        test_image_scope_entry();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL exception: %s\n", e.what());
         return 1;

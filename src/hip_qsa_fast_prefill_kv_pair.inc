@@ -4,7 +4,7 @@
 // register queue bound the footprint; the launcher rejects residency loss or spills. No global scratch is added.
 // Only coincident chunks share loads: union order/chunk boundaries never change to chase reuse.
 namespace qsa_fast {
-template <unsigned Rows, bool Capture = false>
+template <bool Compact, unsigned Rows, bool Capture = false>
 __device__ __forceinline__ void attend_kv_pair_body(const Views<Rows>& v, const std::uint16_t* kv,
     std::uint32_t kv_heads, std::uint32_t heads, std::uint32_t union_at, unsigned tile, unsigned yb) {
     constexpr unsigned TR = 4U, HPW = 4U, G = 3U, HG = G * HPW, Compute = 4U * G, Loaders = 128U, Tasks = 2U * kChunk * 32U / Loaders;
@@ -111,10 +111,10 @@ __device__ __forceinline__ void attend_kv_pair_body(const Views<Rows>& v, const 
     float score_scale;
     f16x16 qf[8];
     {
-        const auto q = v.query(r) + static_cast<std::uint64_t>(head) * 2U * kDim;
+        const auto q = v.template query<Compact>(r) + static_cast<std::uint64_t>(head) * 2U * kDim;
         float peak = 0.0F;
         for (unsigned i = half * (kDim / 2U); i < (half + 1U) * (kDim / 2U); i += 4U) {
-            const float4 x = query4(q, i);
+            const float4 x = query4<Compact>(q, i);
             peak = fmaxf(peak, fmaxf(fmaxf(fabsf(x.x), fabsf(x.y)), fmaxf(fabsf(x.z), fabsf(x.w))));
         }
         peak = fmaxf(peak, swap16(peak));
@@ -126,7 +126,7 @@ __device__ __forceinline__ void attend_kv_pair_body(const Views<Rows>& v, const 
         for (unsigned k = 0; k < 8U; ++k) {
 #pragma unroll
             for (unsigned i = 0; i < 16U; i += 4U) {
-                const float4 x = query4(q, fh * (kDim / 2U) + 16U * k + i);
+                const float4 x = query4<Compact>(q, fh * (kDim / 2U) + 16U * k + i);
                 qf[k][i] = static_cast<_Float16>(x.x * scale); qf[k][i + 1U] = static_cast<_Float16>(x.y * scale);
                 qf[k][i + 2U] = static_cast<_Float16>(x.z * scale); qf[k][i + 3U] = static_cast<_Float16>(x.w * scale);
             }
@@ -156,7 +156,7 @@ __device__ __forceinline__ void attend_kv_pair_body(const Views<Rows>& v, const 
             for (unsigned e = 0; e < 8U; ++e) state[2U + fh * (kDim / 2U) + 16U * n + 2U * e + half] = acc[n][e];
     }
     // One slice: combine_kernel's arithmetic for one split, in place.
-    const auto gate_in = v.query(r) + static_cast<std::uint64_t>(head) * 2U * kDim + kDim;
+    const auto gate_in = v.template query<Compact>(r) + static_cast<std::uint64_t>(head) * 2U * kDim + kDim;
     auto out = v.image(r) + static_cast<std::uint64_t>(head) * kDim;
 #pragma unroll
     for (unsigned n = 0; n < 8U; ++n)
@@ -168,12 +168,26 @@ __device__ __forceinline__ void attend_kv_pair_body(const Views<Rows>& v, const 
             out[d] = round_bf16(attn * gate);
         }
 }
-template <unsigned Rows, bool Capture = false>
-__global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8))) void attend_order_kv_pair_kernel(
+template <bool Compact, unsigned Rows, bool Capture>
+__device__ __forceinline__ void attend_order_kv_pair_form(
     const Views<Rows>* groups, const std::uint16_t* kv, std::uint32_t kv_heads, std::uint32_t heads,
     std::uint32_t union_at, std::uint32_t ys) {
     constexpr unsigned pairs = Rows / 8U;
     const unsigned bx = blockIdx.x, tile = 2U * (bx % pairs), y = (bx / pairs) % ys, g = bx / (pairs * ys);
-    attend_kv_pair_body<Rows, Capture>(groups[g], kv, kv_heads, heads, union_at, tile, y);
+    attend_kv_pair_body<Compact, Rows, Capture>(groups[g], kv, kv_heads, heads, union_at, tile, y);
+}
+
+template <unsigned Rows, bool Capture = false>
+__global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8))) void attend_order_kv_pair_kernel(
+    const Views<Rows>* groups, const std::uint16_t* kv, std::uint32_t kv_heads, std::uint32_t heads,
+    std::uint32_t union_at, std::uint32_t ys) {
+    attend_order_kv_pair_form<false, Rows, Capture>(groups, kv, kv_heads, heads, union_at, ys);
+}
+
+template <unsigned Rows, bool Capture = false>
+__global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8))) void attend_order_kv_pair_kernel_compact(
+    const Views<Rows>* groups, const std::uint16_t* kv, std::uint32_t kv_heads, std::uint32_t heads,
+    std::uint32_t union_at, std::uint32_t ys) {
+    attend_order_kv_pair_form<true, Rows, Capture>(groups, kv, kv_heads, heads, union_at, ys);
 }
 } // namespace qsa_fast

@@ -1,6 +1,7 @@
 #pragma once
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip_qwen_dpp_reduce.hpp"
+#include "strix/levers.hpp"
 #include "strix/hip_dense_trellis.hpp"
 
 // T-row Q8_0 projections for known-prefix windows (T = 1..8) and prompt

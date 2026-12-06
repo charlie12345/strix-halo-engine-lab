@@ -19,6 +19,7 @@
 #include <type_traits>
 
 #include "tiled_core.hpp"
+#include "strix/levers.hpp"
 namespace strix::core {
 namespace wmma_tiled {
 namespace {
@@ -28,7 +29,7 @@ namespace {
 // STRIX_TRELLIS_WMMA_RASTER overrides it for measurements.
 int raster_rows(int tile_default) {
     static const int value = [] {
-        const char* v = std::getenv("STRIX_TRELLIS_WMMA_RASTER");
+        const char* v = ::strix::levers::raw("STRIX_TRELLIS_WMMA_RASTER");
         int r = v ? std::atoi(v) : 0;
         return r >= 1 && r <= 64 ? r : 0;
     }();
@@ -496,7 +497,7 @@ hipError_t quantise_wmma_iu4_activations(const _Float16* input, uint8_t* packed,
 
 bool wmma_tiled_enabled() {
     static const bool enabled = [] {
-        const char* v = std::getenv("STRIX_TRELLIS_WMMA_TILED");
+        const char* v = ::strix::levers::raw("STRIX_TRELLIS_WMMA_TILED");
         return !(v && std::strcmp(v, "0") == 0);
     }();
     return enabled;
@@ -508,7 +509,7 @@ int wmma_tiled_fused_mode() {
         // (> 1 %) slower than the separate transform, pooled or per node.
         // "0" (or "off"/"false") restores the separate transform everywhere, "1" fuses whenever possible.
         // Same bits in every mode.
-        const char* v = std::getenv("STRIX_TRELLIS_WMMA_TILED_FUSED");
+        const char* v = ::strix::levers::raw("STRIX_TRELLIS_WMMA_TILED_FUSED");
         if (v && (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "false") == 0)) return 0;
         if (v && std::strcmp(v, "1") == 0) return 1;
         return 2;
@@ -521,7 +522,7 @@ static int fused_min_blocks() {
     // epilogue's serial tail is exposed (fused neutral up to 20 blocks on gfx1151, faster from 24-27 up).
     // Assumes one resident block per CU, true for the 8-wave policy tiles 0/4/6; cached per device id.
     static const int forced = [] {
-        const char* v = std::getenv("STRIX_TRELLIS_WMMA_TILED_FUSED_MIN_BLOCKS");
+        const char* v = ::strix::levers::raw("STRIX_TRELLIS_WMMA_TILED_FUSED_MIN_BLOCKS");
         const int x = v ? std::atoi(v) : 0;
         return x > 0 ? x : 0;
     }();

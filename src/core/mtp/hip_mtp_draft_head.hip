@@ -17,6 +17,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include "strix/levers.hpp"
 
 namespace strix {
 namespace {
@@ -358,7 +359,7 @@ HipMtpDraftHead::HipMtpDraftHead(const void* head,HipMtpDraftHeadConfig config,v
             p.context_dropped=0;
             require(p.base_rows || p.config.context_capacity,"MTP draft base vocabulary has no valid id");
         }
-        if(const char* v=std::getenv("STRIX_MTP_DRAFT_TOP2");v && v[0]!='0')
+        if(const char* v=::strix::levers::raw("STRIX_MTP_DRAFT_TOP2");v && v[0]!='0')
             hip_check(hipHostMalloc(reinterpret_cast<void**>(&p.runner_logits),static_cast<std::size_t>(max_slots)*p.capacity*sizeof(float),
                 hipHostMallocDefault),"MTP draft runner-up logits");
         hip_check(hipStreamSynchronize(p.stream),"MTP draft head setup");

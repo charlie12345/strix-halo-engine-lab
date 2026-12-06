@@ -11,6 +11,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "strix/levers.hpp"
 
 namespace strix {
 namespace {
@@ -267,7 +268,7 @@ __global__ void mtp_dequantize_q8(const unsigned char* q8,std::uint64_t elements
 }
 // STRIX_MTP_DOWN_WAVES=8|16|32: output rows (waves) per block sharing the activation copy.
 unsigned fast_down_waves() {
-    static const unsigned n=[]{const char* e=std::getenv("STRIX_MTP_DOWN_WAVES");
+    static const unsigned n=[]{const char* e=::strix::levers::raw("STRIX_MTP_DOWN_WAVES");
         const unsigned v=e?static_cast<unsigned>(std::atoi(e)):16U;return v==8U||v==32U?v:16U;}();
     return n;
 }
@@ -351,7 +352,7 @@ void launch_hip_mtp_draft_q8_gemv_rows(const HipMtpDraftGemvRows& rows,std::uint
     if(any_q4 && !all_q4) throw std::invalid_argument("MTP draft batch GEMV segments mix Q4 copies and Q8 weights");
     const auto& g=all_q4?q4:rows;
     // STRIX_MTP_DRAFT_BATCH_GEMV_GROUP=1..8: tokens per block (default 4); larger groups are split across grid.y.
-    static const unsigned group=[]{const char* v=std::getenv("STRIX_MTP_DRAFT_BATCH_GEMV_GROUP");
+    static const unsigned group=[]{const char* v=::strix::levers::raw("STRIX_MTP_DRAFT_BATCH_GEMV_GROUP");
         const unsigned n=v?static_cast<unsigned>(std::atoi(v)):4U;return n>=1U&&n<=8U?n:4U;}();
     const auto per=std::min(group,count);
     const auto s=static_cast<hipStream_t>(stream);const dim3 grid((rows.first[rows.segments]+waves-1U)/waves,(count+per-1U)/per);

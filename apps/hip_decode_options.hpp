@@ -4585,10 +4585,10 @@ inline OptimizationProfileResolution resolve_capability_profile(
     // EXACT projections: a FAST identity, so only Mode::fast (TURBO; FAST after its gate v2 receipt) takes it. It
     // replaces the lane-chain projection where the catalog binds it (eager decode: the split-K launcher is not
     // graph safe; validate_config admits one of the two projections).
-    // STRIX_HC_SPLITK_DECODE=0 keeps the lane-chain projection (leave-one-out switch).
+    // Preserve the lane-chain default; STRIX_HC_SPLITK_DECODE=1 opts in on the admitted tier.
     options.hc_splitk_capability = fast && cap.hyper_typed &&
         hc_split::admits(model.hidden_size, model.hc_count, model.hc_lowrank) &&
-        strix::envcfg::flag("STRIX_HC_SPLITK_DECODE", true);
+        strix::envcfg::flag("STRIX_HC_SPLITK_DECODE", false, strix::EnvFlagMatch::exact);
     options.hc_lane_chain_projection = cap.hyper_lane_projection;
     if (options.hc_splitk_capability) result.capability_receipt += " hc-splitk=fast";
     options.moe_wave_rows = cap.moe_wave_rows;

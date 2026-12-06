@@ -317,9 +317,25 @@ int main() try {
         const auto rt = resolve_optimization_profile(t, q4, info, q4k, "qwen4-content", true);
         expect(rt.selected == "capability-fast-a8-v1-output" && t.q4k_a8g32_gate_up && t.q51_slot_parallel_down,
             "TURBO tier: A8 routed set (" + rt.selected + ")");
-        expect(t.hc_splitk_capability && strix::hc_split::admits(q4.hidden_size, q4.hc_count, q4.hc_lowrank) &&
-            rt.capability_receipt.find(" hc-splitk=fast") != std::string::npos,
-            "TURBO tier: split-K HC at the compiled qwen4 geometry");
+        expect(!t.hc_splitk_capability, "TURBO preserves the incumbent HC projection");
+#ifdef _WIN32
+        _putenv_s("STRIX_HC_SPLITK_DECODE", "1");
+#else
+        setenv("STRIX_HC_SPLITK_DECODE", "1", 1);
+#endif
+        auto explicit_split = parse({"decoder", "m", "1"});
+        explicit_split.product_profile.profile = strix::profile::Name::turbo;
+        explicit_split.tokens.assign(8, 1);
+        explicit_split.generate_tokens = 16;
+        const auto opted_in = resolve_optimization_profile(explicit_split, q4, info, q4k, "qwen4-content", true);
+#ifdef _WIN32
+        _putenv_s("STRIX_HC_SPLITK_DECODE", "");
+#else
+        unsetenv("STRIX_HC_SPLITK_DECODE");
+#endif
+        expect(explicit_split.hc_splitk_capability && strix::hc_split::admits(q4.hidden_size, q4.hc_count, q4.hc_lowrank) &&
+            opted_in.capability_receipt.find(" hc-splitk=fast") != std::string::npos,
+            "TURBO tier: explicit split-K HC at the compiled qwen4 geometry");
         // A file the capability does not admit keeps the pre-capability reason (only the receipt is added).
         auto stale = q4k; stale.layout_identity ^= 1U;
         auto n = parse({"decoder", "m", "1"});

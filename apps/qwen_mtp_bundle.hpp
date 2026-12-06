@@ -265,7 +265,8 @@ inline MtpBundleArguments profile_mtp_bundle_arguments(const MtpDraftProfile& pr
     // A shipped draft-vocab directory wins. Otherwise the profiled static
     // vocabulary is opt-in while its integrated draft schedule is qualified.
     const auto prefix_vocabulary=in.vocabulary_dir.empty() &&
-        strix::envcfg::flag("STRIX_MTP_PROFILE_DRAFT_VOCAB",false,EnvFlagMatch::exact)
+        (strix::envcfg::flag("STRIX_MTP_PROFILE_DRAFT_VOCAB",false,EnvFlagMatch::exact) ||
+         strix::envcfg::flag("STRIX_MTP_PROFILE_PREFIX_VOCAB",false,EnvFlagMatch::exact))  // cx-sw04 name
         ?mtp_draft_prefix_vocabulary_spec(profile.target):std::string{};
     for (const auto& [key,value]:mtp_production_bundle_options) {
         // A target without the batched verify window verifies row by row: no window options.

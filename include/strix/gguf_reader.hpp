@@ -1,5 +1,7 @@
 #pragma once
 
+#include "strix/q8_decode_layout.hpp"
+
 #include <cstdint>
 #include <filesystem>
 #include <istream>
@@ -67,6 +69,9 @@ inline constexpr const char* kNvfp4TilePackMarker = "strix.nvfp4.gscale";
 // [K/16][N/16][column within tile][K within tile / 2] signed nibbles, then FP16 scales [N][K/64]. Geometry per row of K:
 // K/64 blocks of 64 elements, 34 bytes (32 nibble bytes + 2 scale bytes), N % 64 == 0.
 inline constexpr std::uint32_t type_strix_iu4_g64 = 200;
+// Private Q8_0 planes4 v1: groups of up to four output rows, codes then scales,
+// both in K-block-major order within each group. Byte size equals native Q8_0.
+inline constexpr std::uint32_t type_strix_q8_0_planes4 = 202;
 
 struct TensorTypeGeometry {
     std::uint64_t block_elements = 0;
@@ -84,6 +89,9 @@ struct TensorInfo {
     std::uint64_t absolute_offset = 0;
     std::uint64_t byte_size = 0;
     std::uint64_t absolute_end = 0;
+    // Set by a consumer that has explicitly admitted conversion of the wire
+    // image to its logical tensor type. The raw reader leaves the wire ID intact.
+    q8_decode::Layout source_q8_layout = q8_decode::Layout::native;
 };
 
 struct FileInfo {

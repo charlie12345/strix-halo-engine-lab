@@ -45,6 +45,7 @@ sys.path.insert(0, _here)
 import hf_tokenizer  # noqa: E402
 sys.path.insert(0, os.path.join(_here, "..", "weight"))
 import ggml_ref_quant  # noqa: E402
+import q8_planes4  # noqa: E402
 
 GGML_F32, GGML_Q8_0, GGML_BF16 = base.GGML_F32, base.GGML_Q8_0, base.GGML_BF16
 GGML_Q5_1, GGML_Q4_K, GGML_IQ4_NL = 7, 12, 20
@@ -52,6 +53,8 @@ GGML_F16, GGML_Q5_K, GGML_Q6_K = 1, 13, 14   # F16 only copied (--take-from); Q5
 GGML_H32_IQ4_NL = ggml_ref_quant.GGML_STRIX_H32_IQ4_NL
 TYPE_NAMES = {GGML_H32_IQ4_NL: "H32_IQ4_NL", GGML_F32: "F32", GGML_BF16: "BF16", GGML_Q8_0: "Q8_0", GGML_Q5_1: "Q5_1", GGML_Q4_K: "Q4_K",
               GGML_IQ4_NL: "IQ4_NL", GGML_F16: "F16", GGML_Q5_K: "Q5_K", GGML_Q6_K: "Q6_K"}
+TYPE_NAMES[q8_planes4.GGUF_TYPE] = "Q8_0_PLANES4"
+GDN_PLANES4_NAME = re.compile(r"blk\.[0-9]+\.(attn_qkv|attn_gate|ssm_out)\.weight")
 PACKS = ("bf16", "q8_0", "q4_k", "h32_iq4_nl")
 # PLE n-gram table storage: the types the engine's PLE gathers read (include/strix/ple_table.hpp). The family's
 # product rules store it IQ4_NL (include/strix/qwen_weight_packs.hpp `ple`), so the Strix packs (q8_0, q4_k) default
@@ -775,6 +778,10 @@ class Writer(base.GGUFWriter):
 
 
 def nbytes(shape, gtype):
+    if gtype == q8_planes4.GGUF_TYPE:
+        if len(shape) != 2 or not all(0 < axis <= 0xffffffff for axis in shape):
+            raise Refused("Q8 planes4 needs a 2-D matrix with 32-bit dimensions")
+        return nbytes(shape, GGML_Q8_0)
     n = int(np.prod(shape, dtype=np.int64))
     block = {GGML_Q8_0: (32, 34), GGML_Q5_1: (32, 24), GGML_Q4_K: (256, 144), GGML_IQ4_NL: (32, 18),
              GGML_Q5_K: (256, 176), GGML_Q6_K: (256, 210), GGML_H32_IQ4_NL: (32, 18)}.get(gtype)
@@ -834,6 +841,35 @@ def plan_mtp(st, tc, pack):
     return p
 
 
+def prepare_gdn_planes4(plan, selectors):
+    """Choose whole Q8_0 GDN tensors after the source and reuse policies settle."""
+    if not selectors:
+        return []
+    wanted = set(selectors)
+    if "all" in wanted and len(wanted) != 1:
+        raise Refused("--q8-gdn-planes4-tensor all cannot be combined with tensor names")
+    selected = []
+    for i, (name, shape, gtype, produce) in enumerate(plan.items):
+        eligible = GDN_PLANES4_NAME.fullmatch(name) and gtype in (GGML_Q8_0, q8_planes4.GGUF_TYPE)
+        if ("all" in wanted and not eligible) or ("all" not in wanted and name not in wanted):
+            continue
+        if not eligible:
+            raise Refused("Q8 planes4 needs a Q8_0 GDN projection: " + name)
+        selected.append(name)
+        if gtype == q8_planes4.GGUF_TYPE:
+            continue
+
+        def packed(produce=produce, width=shape[-1]):
+            native = (chunk if isinstance(chunk, bytes) else base.quant_q8_0(base.as_f32(chunk))
+                      for chunk in produce())
+            return q8_planes4.pack_chunks(native, width)
+
+        plan.items[i] = (name, shape, q8_planes4.GGUF_TYPE, packed)
+    if not selected or ("all" not in wanted and wanted != set(selected)):
+        raise Refused("Q8 planes4 selection matches no eligible tensor: " + ", ".join(sorted(wanted - set(selected))))
+    return selected
+
+
 def write(p, path, tc, tok, blocks, nextn, ple):
     g = Writer(path)
     add_meta(g, tc, tok, blocks, nextn, ple)
@@ -847,7 +883,10 @@ def write(p, path, tc, tok, blocks, nextn, ple):
 
 
 def convert(hf_dir, out, pack, mtp_out=None, receipt=None, plan_only=False, ple_type=None, mtp_only=False, reuse=None,
-            take=None, q8_expert_layers=(), raises=(), ple_proj_q8=False, dense_bf16=False, *, recipe=None, recipe_source=None):
+            take=None, q8_expert_layers=(), raises=(), ple_proj_q8=False, dense_bf16=False, *,
+            recipe=None, recipe_source=None, q8_gdn_planes4=()):
+    if q8_gdn_planes4 and mtp_only:
+        raise Refused("--q8-gdn-planes4-tensor applies to the target pack")
     if ple_proj_q8 and mtp_only:
         raise Refused("--ple-proj-q8 applies to the target pack")
     if recipe and (ple_type or ple_proj_q8 or dense_bf16 or take or q8_expert_layers or raises or reuse or mtp_only):
@@ -928,6 +967,10 @@ def convert(hf_dir, out, pack, mtp_out=None, receipt=None, plan_only=False, ple_
             raise Refused("--reuse must name another file than OUT")
         rec["main"]["reused_from"] = os.path.abspath(reuse)
         rec["main"]["reused_tensors"] = len(reuse_from(p, reuse, ple_from_release))
+    prepare_gdn_planes4(p, q8_gdn_planes4)
+    planes4_tensors = [name for name, _, gtype, _ in p.items if gtype == q8_planes4.GGUF_TYPE]
+    if planes4_tensors:
+        rec["main"]["q8_0_planes4"] = planes4_tensors
     if mtp_only:
         if not pm:
             raise Refused("--mtp-only needs --mtp-out")
@@ -1091,6 +1134,8 @@ def _write_st(path, tensors):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--q8-gdn-planes4-tensor", action="append", default=[], metavar="NAME",
+                    help="store one named Q8_0 GDN matrix as planes4 (repeatable, or use all)")
     ap.add_argument("hf_dir", nargs="?")
     ap.add_argument("out", nargs="?")
     selection = ap.add_mutually_exclusive_group()
@@ -1128,6 +1173,8 @@ def main(argv=None):
     JOBS = max(1, a.jobs)
     ggml_ref_quant.set_threads(JOBS)
     try:
+        if a.q8_gdn_planes4_tensor and (a.synthetic_hf or a.repack_ple):
+            raise Refused("--q8-gdn-planes4-tensor requires target conversion")
         if a.ple_proj_q8 and (a.synthetic_hf or a.repack_ple):
             raise Refused("--ple-proj-q8 requires conversion from the release")
         if (a.recipe or a.recipe_source) and (a.synthetic_hf or a.repack_ple):
@@ -1159,7 +1206,8 @@ def main(argv=None):
         rec = convert(a.hf_dir, a.out, a.pack or "bf16", a.mtp_out, a.receipt, a.plan_only, a.ple_type, a.mtp_only, a.reuse, take,
                       tuple(int(x) for x in a.q8_expert_layers.split(",") if x),
                       parse_expert_raise(a.expert_raise, text_config(a.hf_dir)["num_hidden_layers"]),
-                      ple_proj_q8=a.ple_proj_q8, dense_bf16=a.dense_bf16, recipe=recipe, recipe_source=a.recipe_source)
+                      ple_proj_q8=a.ple_proj_q8, dense_bf16=a.dense_bf16, recipe=recipe, recipe_source=a.recipe_source,
+                      q8_gdn_planes4=a.q8_gdn_planes4_tensor)
         for part in ("main", "mtp"):
             if part in rec:
                 r = rec[part]

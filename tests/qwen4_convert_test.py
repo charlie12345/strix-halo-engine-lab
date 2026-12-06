@@ -84,6 +84,53 @@ def f32_of(t):
     return (q[:, 2:].view(np.int8).astype(np.float32) * d).reshape(shape)
 
 
+def test_gdn_planes4(tmp):
+    hf = os.path.join(tmp, "hf_planes4")
+    cv.synthetic_hf(hf)
+    native = os.path.join(tmp, "native.gguf")
+    packed = os.path.join(tmp, "planes4.gguf")
+    cv.convert(hf, native, "q8_0")
+    selected = ("blk.0.attn_qkv.weight", "blk.2.ssm_out.weight")
+    receipt = cv.convert(hf, packed, "q8_0", reuse=native, q8_gdn_planes4=selected)
+    check(tuple(receipt["main"]["q8_0_planes4"]) == selected, "explicit planes4 selection in receipt")
+    meta_native, tensors_native = read_gguf(native)
+    meta_packed, tensors_packed = read_gguf(packed)
+    check(meta_native == meta_packed and tensors_native.keys() == tensors_packed.keys(), "planes4 header census")
+    for name, old in tensors_native.items():
+        new = tensors_packed[name]
+        if name not in selected:
+            check(old == new, name + " remains byte-identical")
+            continue
+        _, (rows, width), raw = old
+        blocks = width // 32
+        rebuilt = bytearray()
+        offset = 0
+        for first in range(0, rows, 4):
+            active = min(4, rows - first)
+            scales = offset + active * blocks * 32
+            for row in range(active):
+                for block in range(blocks):
+                    index = block * active + row
+                    rebuilt += new[2][scales + index * 2:scales + index * 2 + 2]
+                    code = offset + index * 32
+                    rebuilt += new[2][code:code + 32]
+            offset += active * blocks * 34
+        check(new[0] == cv.q8_planes4.GGUF_TYPE and bytes(rebuilt) == raw, name + " preserves scale and code bytes")
+
+    # Partitions are deliberately unrelated to blocks, rows and tiles.
+    raw = bytes(i % 251 for i in range(7 * 3 * 34))
+    reference = b"".join(cv.q8_planes4.pack_chunks([raw], 96))
+    for split in (1, 33, 71, 409, 612):
+        assert b"".join(cv.q8_planes4.pack_chunks((raw[i:i+split] for i in range(0, len(raw), split)), 96)) == reference
+    for name in ("blk.3.attn_output.weight", "blk.4.attn_qkv.weight", "output.weight"):
+        try:
+            cv.convert(hf, packed, "q8_0", plan_only=True, q8_gdn_planes4=(name,))
+        except cv.Refused:
+            pass
+        else:
+            raise AssertionError("planes4 admitted " + name)
+
+
 def test_ple_q8_projections(tmp):
     hf = os.path.join(tmp, "hf_ple_proj")
     tc = cv.synthetic_hf(hf)
@@ -900,7 +947,7 @@ def test_g5_recipe(tmp):
 
 
 def main():
-    for fn in (test_q8hc_recipe, test_g5_recipe, test_ple_q8_projections, test_kquant_dequant, test_pack_ref_q8_0, test_expert_raise, test_q8_expert_layers, test_take_from, test_ref_tools, test_golden_compare, test_ref_quantizers, test_iq4_nl, test_h32_iq4_nl, test_layout, test_refusals, test_tokenizer_merge_rule):
+    for fn in (test_q8hc_recipe, test_g5_recipe, test_gdn_planes4, test_ple_q8_projections, test_kquant_dequant, test_pack_ref_q8_0, test_expert_raise, test_q8_expert_layers, test_take_from, test_ref_tools, test_golden_compare, test_ref_quantizers, test_iq4_nl, test_h32_iq4_nl, test_layout, test_refusals, test_tokenizer_merge_rule):
         with tempfile.TemporaryDirectory() as tmp:
             fn(tmp)
         print("PASS", fn.__name__)

@@ -234,6 +234,44 @@ void check_hip(
     }
 }
 
+// Keep each upload bounded and end every slab on a planes4 group boundary.
+constexpr std::uint32_t kQ8Planes4UploadRows = 64U;
+static_assert(kQ8Planes4UploadRows % q8_decode::Matrix::tile_rows == 0U);
+
+q8_decode::Matrix planes4_matrix(const ManifestTensor& tensor) {
+    if (tensor.ggml_type != 8U || tensor.dimensions.size() != 2U ||
+        tensor.dimensions[0] > UINT32_MAX || tensor.dimensions[1] > UINT32_MAX)
+        throw std::invalid_argument("invalid Q8 planes4 manifest: " + tensor.name);
+    const auto matrix = q8_decode::Matrix::from_shape(
+        static_cast<std::uint32_t>(tensor.dimensions[0]), static_cast<std::uint32_t>(tensor.dimensions[1]));
+    if (matrix.bytes() != tensor.byte_size || tensor.placement.kind != PlacementKind::local ||
+        tensor.residency != ResidencyPolicy::resident)
+        throw std::invalid_argument("Q8 planes4 requires a complete resident tensor: " + tensor.name);
+    return matrix;
+}
+
+std::size_t planes4_slab_bytes(q8_decode::Matrix matrix) {
+    matrix.rows = std::min(matrix.rows, kQ8Planes4UploadRows);
+    return matrix.bytes();
+}
+
+void copy_planes4_as_native(void* device, const std::uint8_t* source, q8_decode::Matrix matrix,
+                           std::span<std::uint8_t> staging) {
+    auto slab = staging.first(planes4_slab_bytes(matrix));
+    auto scratch = staging.subspan(slab.size(), matrix.staging_bytes());
+    std::size_t offset = 0;
+    for (auto rows_left = matrix.rows; rows_left != 0U;) {
+        const q8_decode::Matrix batch{matrix.blocks, std::min(rows_left, kQ8Planes4UploadRows)};
+        const auto image = slab.first(batch.bytes());
+        std::memcpy(image.data(), source + offset, image.size());
+        q8_decode::repack_in_place(batch, image, scratch, q8_decode::Layout::native);
+        check_hip(hipMemcpy(static_cast<std::uint8_t*>(device) + offset, image.data(), image.size(),
+                            hipMemcpyHostToDevice), "hipMemcpy(Q8 planes4 prepared range)");
+        rows_left -= batch.rows;
+        offset += image.size();
+    }
+}
+
 std::uint64_t checked_add(
     std::uint64_t left,
     std::uint64_t right) {
@@ -466,6 +504,16 @@ HipModelResidencyReservation plan_hip_model_residency_reservation(const MappedMo
     // Registration aliases the source mapping; only a real copy adds backing.
     result.retained_reserved_bytes = checked_add(result.mapped_reserved_bytes, result.copied_reserved_bytes);
     result.setup_staging_reserved_bytes = expert_staging_capacity(selective, policy.copy_tier);
+    for (const auto& tensor : manifest.tensors) {
+        if (tensor.ggml_type == gguf::type_strix_q8_0_planes4)
+            throw std::invalid_argument("Q8 planes4 requires explicit logical tensor admission");
+        if (tensor.source_q8_layout != q8_decode::Layout::planes4) continue;
+        if (policy.mode != HipModelResidencyMode::resident_copy || policy.copy_tier != HipModelCopyTier::none)
+            throw std::invalid_argument("Q8 planes4 requires resident copy without a selective copy tier");
+        const auto matrix = planes4_matrix(tensor);
+        result.setup_staging_reserved_bytes = std::max(result.setup_staging_reserved_bytes,
+            checked_add(planes4_slab_bytes(matrix), matrix.staging_bytes()));
+    }
     // Driver-internal memory and physical-page residency remain unobserved.
     result.setup_peak_reserved_bytes = checked_add(result.retained_reserved_bytes, result.setup_staging_reserved_bytes);
     if (policy.reservation_limits.retained_bytes && result.retained_reserved_bytes > *policy.reservation_limits.retained_bytes)
@@ -1026,6 +1074,13 @@ HipModelResidency HipModelResidency::create_impl(const MappedModelFile& mapped,
 
         const HipSetupQuiescenceGuard setup_guard;
         const bool register_source = copy_registers_source();
+        std::vector<const ManifestTensor*> planes4;
+        for (const auto& tensor : manifest.tensors)
+            if (tensor.source_q8_layout == q8_decode::Layout::planes4) planes4.push_back(&tensor);
+        std::ranges::sort(planes4, {}, &ManifestTensor::absolute_offset);
+        std::vector<std::uint8_t> staging(planes4.empty() ? 0U
+            : static_cast<std::size_t>(reservation.setup_staging_reserved_bytes));
+        auto next_plane = planes4.begin();
 
         try {
             startup::Phase copy_marker(register_source ? "resident_copy_registered" : "resident_copy_direct");
@@ -1045,6 +1100,29 @@ HipModelResidency HipModelResidency::create_impl(const MappedModelFile& mapped,
                     "hipMalloc(model range copy)");
                 try {
                     setup_guard.run([&] {
+                        if (next_plane != planes4.end() && (*next_plane)->absolute_offset < range.end) {
+                            auto cursor = range.begin;
+                            const auto copy_native = [&](std::uint64_t end) {
+                                if (cursor == end) return;
+                                auto* destination = static_cast<std::uint8_t*>(device) + (cursor - range.begin);
+                                if (register_source) copy_through_registered_source(destination, mapped, {cursor, end});
+                                else check_hip(hipMemcpy(destination, reinterpret_cast<const void*>(mapped.base_address() + cursor),
+                                    static_cast<std::size_t>(end - cursor), hipMemcpyHostToDevice), "hipMemcpy(model native range)");
+                            };
+                            do {
+                                const auto& tensor = **next_plane;
+                                if (tensor.absolute_offset < cursor || tensor.byte_size > range.end - tensor.absolute_offset)
+                                    throw std::invalid_argument("Q8 planes4 tensor outside its copy range: " + tensor.name);
+                                copy_native(tensor.absolute_offset);
+                                copy_planes4_as_native(static_cast<std::uint8_t*>(device) + (tensor.absolute_offset - range.begin),
+                                    reinterpret_cast<const std::uint8_t*>(mapped.base_address() + tensor.absolute_offset),
+                                    planes4_matrix(tensor), staging);
+                                cursor = tensor.absolute_offset + tensor.byte_size;
+                                ++next_plane;
+                            } while (next_plane != planes4.end() && (*next_plane)->absolute_offset < range.end);
+                            copy_native(range.end);
+                            return;
+                        }
                         if (register_source) {
                             copy_through_registered_source(device, mapped, range);
                             return;
@@ -1079,6 +1157,8 @@ HipModelResidency HipModelResidency::create_impl(const MappedModelFile& mapped,
                         bytes);
             }
 
+            if (next_plane != planes4.end())
+                throw std::logic_error("Q8 planes4 tensors were not covered by resident copy");
             for (std::size_t index = 0;
                  index < manifest.tensors.size();
                  ++index) {

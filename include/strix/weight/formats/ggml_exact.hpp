@@ -17,9 +17,12 @@ STRIX_GGML_EXACT_HD inline std::uint16_t load16(const std::uint8_t* p) {
 }
 
 // Original packed blocks, little endian: Q8_0=34/32, Q4_K=144/256, Q6_K=210/256 bytes/values.
+STRIX_GGML_EXACT_HD inline float q8_value(std::uint16_t scale, std::uint8_t code) {
+    const int q = code < 128U ? code : int(code) - 256;
+    return ieee_half::decode(scale) * float(q);
+}
 STRIX_GGML_EXACT_HD inline float q8_0_value(const std::uint8_t* b, std::uint32_t i) {
-    const int q = b[2U + i] < 128U ? b[2U + i] : int(b[2U + i]) - 256;
-    return ieee_half::decode(load16(b)) * float(q);
+    return q8_value(load16(b), b[2U + i]);
 }
 STRIX_GGML_EXACT_HD inline float q4_k_value(const std::uint8_t* b, std::uint32_t i) {
     const auto j = i / 32U;

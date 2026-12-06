@@ -74,6 +74,7 @@
 #include "strix/offline_compile_provenance.hpp"
 #include "offline_tuning_build_context.hpp"
 #include "strix/hip_model_residency.hpp"
+#include "strix/qwen/q8_planes4.hpp"
 #include "strix/hip_qwen_moe_prepared.hpp"
 #include "strix/linux_uma_observation.hpp"
 #include "strix/hip_event_queue_trace.hpp"
@@ -1301,7 +1302,8 @@ static int run_decode_entry(
         (void)::setenv("STRIX_QWEN_PF_PIPE_DECODE", "1", 1);
     }
     if (options.print_model_graph || options.print_plan) {
-        const auto weights = strix::qwen_fused::read_model_header(options.model_path);
+        auto weights = strix::qwen_fused::read_model_header(options.model_path);
+        strix::qwen::q8_planes4::admit(weights);
         strix::qwen_packs::require_qwen4_h32_pack(weights, options.product_profile.profile == strix::profile::Name::turbo);
         auto described_model = strix::qwen_description::resolve_described_model(weights);
         described_model.attention_kv_storage = options.attention_kv_storage;
@@ -1420,7 +1422,14 @@ static int run_decode_entry(
     if (host_telemetry.enabled) setup_phase.emplace(strix::ExecutionPhase::admission);
 
     // Described contract from the GGUF header (Flash Next unless another described contract is opted in).
-    auto model = strix::qwen_description::resolve_described_model(strix::qwen_fused::read_model_header(options.model_path));
+    // Published fused-row tensors (e.g. attn_qkv_gate) become the split tensors every role reads, as byte
+    // sub-ranges of the same file (strix/qwen_fused_rows.hpp); a split-layout file is returned unchanged.
+    strix::gguf::FusedRowReceipt fused_rows;
+    auto info = strix::qwen_fused::read_model_header(options.model_path, &fused_rows);
+    const auto planes4_tensors = strix::qwen::q8_planes4::admit(info);
+    if (planes4_tensors && options.residency != strix::HipModelResidencyMode::resident_copy)
+        throw std::invalid_argument("Q8 planes4 requires --residency copy");
+    auto model = strix::qwen_description::resolve_described_model(info);
     // Opt-in KV identity: every state size, layout/execution identity and launcher derives from it.
     model.attention_kv_storage = options.attention_kv_storage;
 
@@ -1500,10 +1509,6 @@ static int run_decode_entry(
     }
 
 
-    // Published fused-row tensors (e.g. attn_qkv_gate) become the split tensors every role reads, as byte
-    // sub-ranges of the same file (strix/qwen_fused_rows.hpp); a split-layout file is returned unchanged.
-    strix::gguf::FusedRowReceipt fused_rows;
-    const auto info = strix::qwen_fused::read_model_header(options.model_path, &fused_rows);
     strix::qwen_packs::require_qwen4_h32_pack(info, options.product_profile.profile == strix::profile::Name::turbo);
     // The PLE projection label (shared reader and tier rule, strix/qwen_weight_packs.hpp): checked before any receipt,
     // printed after the pack census, which stays the census of the tensor types.
@@ -1550,7 +1555,7 @@ static int run_decode_entry(
     strix::weight::TensorIndex weight_index;
     if (weight_status) weight_status = strix::weight::index_gguf(info, weight_source, weight_index);
     strix::weight::WeightMap admitted_weights;
-    if (weight_status) weight_status = strix::weight::bind_qwen(weight_index, admitted_weights);
+    if (weight_status) weight_status = strix::weight::bind_qwen(weight_index, admitted_weights, planes4_tensors != 0U);
     if (!weight_status) throw std::runtime_error("Qwen weight admission: " + weight_status.detail);
     const auto manifest =
         strix::build_model_manifest(
@@ -2760,6 +2765,8 @@ static int run_decode_entry(
     auto model_owner = std::make_shared<strix::HipModelResidency>(
         strix::HipModelResidency::create(mapped_owner, manifest, generations, residency_policy));
     auto& model_residency = *model_owner;
+    if (planes4_tensors)
+        std::cerr << "weight-preparation: q8_planes4_to_native tensors=" << planes4_tensors << "\n";
     if(options.prefill_moe_direct_b)model_residency.prepare_qwen_moe_direct_b(mapped,manifest);
     const auto direct_b_completed_receipt=[&]() {
         if(!options.prefill_moe_direct_b_requested)return std::string{};

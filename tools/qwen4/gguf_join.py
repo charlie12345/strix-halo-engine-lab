@@ -20,7 +20,7 @@ ALIGN_KEY = "general.alignment"
 GEOMETRY = {0: (1, 4), 1: (1, 2), 2: (32, 18), 3: (32, 20), 6: (32, 22), 7: (32, 24), 8: (32, 34), 10: (256, 84),
             11: (256, 110), 12: (256, 144), 13: (256, 176), 14: (256, 210), 16: (256, 66), 17: (256, 74),
             18: (256, 98), 19: (256, 50), 20: (32, 18), 21: (256, 110), 22: (256, 82), 23: (256, 136), 24: (1, 1),
-            25: (1, 2), 26: (1, 4), 27: (1, 8), 28: (1, 8), 29: (256, 56), 30: (1, 2), 201: (32, 18)}
+            25: (1, 2), 26: (1, 4), 27: (1, 8), 28: (1, 8), 29: (256, 56), 30: (1, 2), 201: (32, 18), 202: (32, 34)}
 SCALAR = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
 
 
@@ -70,6 +70,8 @@ class Header:
             gtype, off = self._u("<IQ")
             if gtype not in GEOMETRY:
                 raise Refused("%s: tensor %s has ggml type %d with no pinned geometry" % (path, name, gtype))
+            if gtype == 202 and (len(dims) != 2 or not all(0 < axis <= 0xffffffff for axis in dims)):
+                raise Refused("%s: tensor %s requires 2-D planes4 dimensions" % (path, name))
             be, bb = GEOMETRY[gtype]
             if dims[0] % be:
                 raise Refused("%s: tensor %s row is not whole blocks" % (path, name))

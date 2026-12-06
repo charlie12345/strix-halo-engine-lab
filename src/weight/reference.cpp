@@ -169,6 +169,9 @@ Status validate_impl(const WeightView& view,bool scan_values) {
    if(view.shape.rank!=2 || view.shape.dims[0]%32 || view.shape.dims[1]%32)
      return {Error::unsupported_shape,"FP8 matrix requires 32x32 blocks"};
  }
+ if(view.storage==kQ8Planes4WeightStorage &&
+    (view.shape.rank!=2 || view.shape.dims[0]>UINT32_MAX || view.shape.dims[1]>UINT32_MAX))
+   return {Error::unsupported_shape,"Q8 planes4 requires 32-bit matrix dimensions"};
  if(view.payload.range.bytes!=bytes) return {Error::malformed,"payload byte length differs from exact geometry"};
  status=range_valid(view.payload); if(!status) return status;
  std::vector<std::string_view> names;

@@ -7,7 +7,7 @@
 //   host   ple_gather_iq4nl_host     IQ4_NL head rows -> BF16 RNE, up to N threads      (ple_lookup.cpp:600-656)
 //   device launch_ple_gather_iq4nl   the same from a mapped (pinned host) or device table
 //   device launch_ple_project        Q8_0 key (10240) / value (2560) projections, FP32 lane chain with the fixed
-//                                    256-leaf tree (project_wave8_q8_bf16_to_fp32_rows_kernel, :496-538, and its
+//                                    256-leaf tree (project_wave8_bf16_to_fp32_rows_kernel<q8_0>, :496-538, and its
 //                                    lane-kernel equivalent project_wide_rows_lane_kernel<Site,16,8,2>)
 //   device launch_ple_tail           ple_rows_gate_norm_kernel, ple_rows_conv_residual_kernel,
 //                                    ple_rows_conv_state_kernel (hip_ple_launcher.hip:882-1054)

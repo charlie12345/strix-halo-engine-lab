@@ -47,6 +47,7 @@ struct Options {
     bool lane_speculation = false;
     sv::ServedMixedRounds mixed_rounds;
     bool pair_decode_batch = false;        // explicit pending device identity and throughput receipts
+    std::string pair_decode_shape = "grouped";  // --pair-decode-shape grouped|rotated|auto (rank 0, packed rounds)
     bool print_effective_config = false;    // --print-effective-config
     bool help = false;                      // --help
 };

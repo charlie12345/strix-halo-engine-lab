@@ -28,7 +28,9 @@ std::span<const FormatDescriptor> ggml_formats() {
   // Converted NVFP4 tile pack (gguf_reader.hpp kNvfp4TilePack): container geometry only; global scales live in a table tensor.
   descriptor({"gguf.nvfp4_tile.strix",1},"GGUF:43",quantized_linear,false,fixed<128,72>),
   // Private IU4 g64 dense pack (core/iu4.hpp): container geometry only, no ggml semantic decoder.
-  descriptor({"gguf.iu4_g64.strix",1},"GGUF:200",quantized_linear,false,fixed<64,34>)
+  descriptor({"gguf.iu4_g64.strix",1},"GGUF:200",quantized_linear,false,fixed<64,34>),
+  // Private H32 IQ4_NL: the expert operand is in a transformed input basis.
+  descriptor({"gguf.h32_iq4_nl.strix",1},"GGUF:201",quantized_linear,false,fixed<32,18>)
  };
  return formats;
 }

@@ -83,7 +83,8 @@ public:
     void preflight_admission(const SerialSessionContext& session, std::span<const std::uint32_t> tokens);
     // Tiled setup only: no prompt reads, launches, PLE lookup or session/state mutation.
     // The owner retains static admission; live token/position checks remain in execute().
-    void prepare_prefill_geometry(const SerialSessionContext& session);
+    // A deferred scratch reservation leaves the setup to the first live block.
+    bool prepare_prefill_geometry(const SerialSessionContext& session);
     // Tiled prefill block whose logits are not needed: runs every step but the terminal head.
     [[nodiscard]] KnownWindowResult execute_without_head(SerialSessionContext& session,
         std::span<const std::uint32_t> tokens);

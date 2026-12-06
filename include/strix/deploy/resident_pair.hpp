@@ -139,9 +139,12 @@ struct Admission {
 }
 
 [[nodiscard]] inline std::string route_digest(const Request& r, const Admission& a, std::string_view model) {
+    // A route identifies the agreed execution geometry. The deployment plan
+    // separately records the observed free bytes, which vary across launches.
     const std::string canonical = std::string(model) + "|" + (a.admitted ? "admitted|" : "refused|") + std::string(name(a.form)) + "|" + r.profile + "|" +
         std::to_string(r.context) + "|" + std::to_string(r.slots) + "|" + r.link + "|" + std::to_string(a.cut) + "|" +
-        (a.plan.refused ? std::string("-") : a.plan.hash());
+        std::to_string(a.layers) + "|" + std::to_string(a.step_link_bytes) + "|" +
+        (a.plan.refused ? std::string("-") : a.plan.chosen.topology + "|" + a.plan.chosen.format.decode + "|" + a.plan.chosen.format.prefill);
     std::uint64_t h = 1469598103934665603ULL;
     for (const char c : canonical) { h ^= static_cast<unsigned char>(c); h *= 1099511628211ULL; }
     static constexpr char hex[] = "0123456789abcdef";
@@ -174,9 +177,9 @@ struct Admission {
     const bool tensor = a.form == partition::Form::tensor;
     if (devices.size() < 2U || (tensor && devices.size() != 2U))
         return finish(false, std::string(name(r.form)) + " needs " + (tensor ? "exactly two" : "at least two") + " measured nodes");
-    if (tensor && r.profile == "exact")
+    if (tensor && r.profile != "fast" && r.profile != "turbo")
         return finish(false, "tp2-resident joins expert and head partials across ranks (accumulation order changes); "
-                             "EXACT keeps one node, replica or layer-pair-serve");
+                             "FAST or TURBO required for TP2; EXACT admits layer-pair-serve");
     const auto topology = tensor ? std::string("tp2") : std::string("pipeline");
     if (std::find(inv.topologies.begin(), inv.topologies.end(), topology) == inv.topologies.end())
         return finish(false, std::string(name(r.form)) + " has no " + topology + " executor in this binary");
@@ -220,6 +223,7 @@ struct Admission {
     a.step_link_bytes = step_link_bytes(a.form, inv, r.slots, ranks);
     a.step_link_us = ranks == 2U ? static_cast<double>(a.step_link_bytes) / costs.link_bytes_per_s * 1e6
                                 : a.placement.link_ms * 1000.0;
+    if (!std::isfinite(a.step_link_us)) return finish(false, "resident link time exceeds the cost range");
     if (costs.single_step_us > 0.0 && a.step_link_us >= costs.single_step_us)
         return finish(false, std::string(name(r.form)) + " link time per step " + std::to_string(a.step_link_us) +
                                  " us reaches the one-node step " + std::to_string(costs.single_step_us) + " us");
@@ -273,11 +277,13 @@ public:
     bool step(bool cancel) {
         if (state_ != State::open) throw std::logic_error("resident session step outside open state");
         const auto peer = swap(cancel ? Kind::cancel : Kind::step, ++steps_);
+        if (peer.epoch != epoch_ || peer.digest != digest_bytes() || peer.arg != steps_ ||
+            (peer.kind != Kind::step && peer.kind != Kind::cancel))
+            throw std::runtime_error("resident session step out of order");
         if (cancel || peer.kind == Kind::cancel) {
             state_ = State::cancelled;
             return false;
         }
-        if (peer.kind != Kind::step || peer.arg != steps_) throw std::runtime_error("resident session step out of order");
         return true;
     }
     // Return: rank 1 announces the state bytes it gives back; afterwards rank 0 owns every layer and decodes alone.

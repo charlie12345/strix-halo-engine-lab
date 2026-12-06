@@ -1,9 +1,11 @@
+#include "strix/deploy/resident_pair.hpp"
 #include "strix/ctx_exact_memory.hpp"
 #include "strix/q4k_a8_runtime.hpp"
 #include "strix/deploy/binding.hpp"
 #include "strix/serve/serve_config.hpp"
 #pragma once
 #include "strix/env_flags.hpp"
+#include "strix/pair/pipe.hpp"
 #include "strix/rotary_descriptor.hpp"
 #include "strix/qsa_committed_pool.hpp"
 #include <iostream>
@@ -45,6 +47,7 @@
 #include "strix/spec/verify/wide_window.hpp"
 #include "strix/spec/mtp/mtp_depth_window_controller.hpp"
 #include "strix/spec/mtp/mtp_decode_policy.hpp"
+#include "strix/spec/mtp/mtp_depth_policy.hpp"
 #include "strix/spec/mtp/hip_mtp_draft_head.hpp"
 #include <cerrno>
 #include <charconv>
@@ -65,6 +68,7 @@
 #include <utility>
 #include "strix/qwen_lever_capability.hpp"
 #include "strix/hc_split_geometry.hpp"
+#include "strix/qwen_weight_packs.hpp"
 
 namespace strix::session { class EmbedTable; }
 namespace strix::vision { struct EncoderConfig; struct EncoderWeights; class EncoderBackend; }
@@ -361,6 +365,7 @@ struct Options {
     std::string deploy_file;
     bool deploy_check = false;
     std::shared_ptr<const strix::deploy::Spec> deployment_spec;
+    std::optional<strix::deploy::resident::Form> pair_form;
     bool print_model_graph = false, print_plan = false;
     bool print_cache_family = false;
     strix::RotaryDescriptor rotary = strix::RotaryDescriptor::native();
@@ -408,6 +413,7 @@ struct Options {
     bool moe_wave_pair_request = false;
     bool moe_wave_pair = false;
     bool moe_decode_dot2 = false;
+    bool qsa_decode_split_k = false;
     // Set by resolve_capability_profile when the capability set applied: widens the Q5_1 slot-parallel admission from
     // the Flash Next layer map to the contract envelope (moe_q4k_a8::validate_slot_parallel_manifest).
     bool lever_capability_applied = false;
@@ -562,7 +568,10 @@ struct Options {
     bool prompt_lookup_snapshot_explicit = false, prompt_lookup_snapshot_bytes_explicit = false;
     bool device_queue_trace = false;
     std::uint32_t known_prefix_prefill_rows = 0;
-    // Qwen pair: the prompt prefix qwen_pp::resolve_pair_route chose (set once by the CLI pair block, with its reason
+    // Qwen pair: the CLI resolves the stage boundary and prompt route before creating the tiled owners.
+    strix::pair::StageCut qwen_pair_cut;
+    bool qwen_pair_fixed_tiles = false;
+    // The prompt prefix qwen_pp::resolve_pair_route chose (with its reason
     // literal); the MTP hand-off runs this route instead of deciding again.
     std::uint64_t qwen_pair_prefix = 0;
     const char* qwen_pair_reason = "single-short";
@@ -699,6 +708,7 @@ struct Options {
 inline bool cache_mtp_contract_qualified(const Options& o) {
     const auto& m=o.mtp;
     return m.enabled==true &&
+        !spec::configured_mtp_depth_policy().fixed() &&
         m.metadata_only==false &&
         m.draft_chain==true &&
         m.draft_exact==false &&
@@ -1416,8 +1426,27 @@ inline std::string http_batch_incompatibility(const Options& o) {
         return "missing prefix windows, draft chain or rows 2,4,8";
     return {};
 }
+[[nodiscard]] inline bool resident_pair_requested(const Options& o) {
+    return o.pair_form && deploy::resident::split_state(*o.pair_form);
+}
+
+[[nodiscard]] inline bool resident_layer_pair(const Options& o) {
+    return o.pair_form == deploy::resident::Form::layer_pair_serve;
+}
+
 inline void resolve_http_route(Options& o) {
     if (!o.http_serve) return;
+    if (resident_pair_requested(o)) {
+        if (o.http_batch_cap > 1 || o.http_build_slots_at_admission)
+            throw std::invalid_argument("layer-pair-serve supports one HTTP slot");
+        if (o.http_sampling && *o.http_sampling != "greedy" && *o.http_sampling != "reject")
+            throw std::invalid_argument("layer-pair-serve serves greedy requests");
+        o.http_batch = 0;
+        o.http_slot_reason = "resident pair C1";
+        o.http_sampling_policy = o.http_sampling == "greedy" ? "greedy" : "reject";
+        o.http_constraints = o.http_thinking_budget = o.http_logprobs = o.http_logit_transforms = false;
+        return;
+    }
     o.http_slot_reason = http_batch_incompatibility(o);
     if (o.http_batch_explicit && !o.http_batch_cap) {
         o.http_batch = 0;
@@ -1498,7 +1527,7 @@ inline void validate_http_serve(const Options& o, bool defer_prefill = false) {
     if ((pair && std::string_view(pair) == "1") ||
         (o.deployment_spec && deploy::staged_topology(o.deployment_spec->topology)))
         throw std::invalid_argument("Qwen pipeline is a CLI prefill/handoff route; HTTP pipeline is unavailable");
-    if ((!defer_prefill && !mtp_tiled_prompt(o)) || !o.mtp.enabled || !o.mtp.golden_dump.empty() || o.mtp.metadata_only)
+    if (!resident_pair_requested(o) && ((!defer_prefill && !mtp_tiled_prompt(o)) || !o.mtp.enabled || !o.mtp.golden_dump.empty() || o.mtp.metadata_only))
         throw std::invalid_argument("--http-serve requires the tiled MTP route (--mtp with a calibration golden, "
             "--known-prefix-window --known-prefix-full-rows --known-prefix-prefill-rows T)");
     if (o.http_port > 65535U || o.http_bind.empty() || o.http_model_id.empty() || !o.http_default_max_tokens ||
@@ -1684,7 +1713,7 @@ inline void validate_resolved_known_prefix_window(const Options& options) {
     if (options.known_prefix_expert_union && !exact_prefix_union && (!options.q4k_a8g32_gate_up ||
         !options.grouped_exact_q51_down || !options.q51_slot_parallel_down || !options.deferred_moe_status))
         throw std::invalid_argument("known-prefix expert union requires resolved A8/grouped Q5_1/slot-parallel/D1");
-    if ((!options.generate_tokens && !(options.known_prefix_prefill_rows &&
+    if ((!options.generate_tokens && !resident_layer_pair(options) && !(options.known_prefix_prefill_rows &&
           options.known_prefix_output_policy == strix::KnownWindowOutputPolicy::state_only)) ||
         options.execution.mode != strix::DecodeExecutionMode::eager ||
         options.execution.integer_head != strix::DecodeIntegerHead::none || options.gpu_greedy_token ||
@@ -1918,6 +1947,7 @@ inline void apply_mtp_copy_wide_default(Options& o, bool serve_switch) {
 [[nodiscard]] inline std::vector<std::uint32_t> mtp_wide_copy_rows_effective(const Options& o,
     bool serve_switch=strix::envcfg::flag("STRIX_MTP_SERVE_WIDE",true)) {
     if(!o.mtp.enabled || !o.mtp.ngram_copy_edit || o.mtp.copy_wide_rows.empty()) return {};
+    if(o.mtp.draft_chain && !mtp_sampling(o.mtp) && spec::configured_mtp_depth_policy().fixed()) return {};
     if(o.http_serve && !serve_switch) return {};
     return o.mtp.copy_wide_rows;
 }
@@ -1929,6 +1959,7 @@ inline void validate_mtp_cli(const Options& o,bool resolved=false) {
     const bool tiled=mtp_tiled_prompt(o) || http_prefill_pending(o) ||
         (!resolved && o.mtp_native_bundle && !o.known_prefix_window); // the automatic prompt route tiles it
     if(!m.enabled){if(m.supplied)throw std::invalid_argument("MTP parameters require --mtp");return;}
+    (void)spec::configured_mtp_depth_policy();
     if(o.execution.mode!=DecodeExecutionMode::eager || o.execution.integer_head!=DecodeIntegerHead::none ||
        o.prepared_eager || o.moe_shared_overlap || o.moe_token_cost_policy || o.gdn_islands || o.gpu_greedy_token ||
        o.prefix_cache_roundtrip || o.prompt_lookup || (o.known_prefix_window && !tiled) || !o.serving_prefix_files.empty() ||
@@ -2303,7 +2334,7 @@ inline std::vector<std::uint64_t> read_teacher_logits_rows(std::istream& input) 
 inline std::span<const strix::serve::config_file::Option> hip_serve_config_options() {
     using strix::serve::config_file::Kind;
     static constexpr strix::serve::config_file::Option table[] = {
-        {"context", "--context", Kind::value}, {"deploy", "--deploy", Kind::value},
+        {"context", "--context", Kind::value}, {"deploy", "--deploy", Kind::value}, {"pair_form", "--pair-form", Kind::value},
         {"mtp_bundle", "--mtp-bundle", Kind::path}, {"release_manifest", "--release-manifest", Kind::path},
         {"model_retained_budget", "--model-retained-budget", Kind::value}, {"model_setup_peak_budget", "--model-setup-peak-budget", Kind::value},
         {"prefill.exact_fp16", "--prefill-exact-fp16", Kind::flag, 0, "--config"},
@@ -2469,6 +2500,21 @@ inline qwen_lever::Tier lever_tier(strix::profile::Name tier) noexcept {
     return qwen_lever::Tier::fast;
 }
 
+// Peek only after the server config has expanded. Later CLI flags take precedence.
+[[nodiscard]] inline std::optional<deploy::resident::Form> pair_form_option(int argc, char* const* argv) {
+    std::optional<deploy::resident::Form> form;
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        if (arg != "--pair-form" && !arg.starts_with("--pair-form=")) continue;
+        const auto value = arg == "--pair-form" ?
+            (i + 1 < argc ? std::string_view(argv[++i]) : std::string_view{}) : arg.substr(12);
+        deploy::resident::Request request;
+        deploy::resident::apply_field(request, "--pair-form", value);
+        form = request.form;
+    }
+    return form;
+}
+
 inline Options parse_options(
     int argc,
     char** argv, bool defer_qpf2k_defaults = false, std::string bundle_path = {},
@@ -2482,6 +2528,7 @@ inline Options parse_options(
             return parse_options(static_cast<int>(pointers.size()), pointers.data(), defer_qpf2k_defaults, bundle_path, assets, device_class, device_product);
         }
     }
+    const auto pair_form = pair_form_option(argc, argv);
     // The turbo preset's model file replaces the given model before anything reads it (drafter discovery below hashes
     // argv[1]); the parse loop sees the option again, finds the file already given and keeps it.
     for (int i = 2; i < argc; ++i) {
@@ -2517,6 +2564,11 @@ inline Options parse_options(
             const auto flag=std::string_view(arg).substr(0,eq);
             const bool sample_flag=serve::SamplingCli::matches(flag) || flag=="--mtp-sample-speculation";
             if (strix::session::speculation_opt_out_argument(arg)) {no_mtp=true;continue;}
+            if (i >= 2 && (flag == "--pair-form")) {
+                expanded.push_back(arg);
+                if (eq == std::string::npos) expanded.emplace_back(argv[++i]);
+                continue;
+            }
             if (i>=2) {
                 if (value_next) {
                     value_next=false;
@@ -2569,7 +2621,10 @@ inline Options parse_options(
         // Shared default resolution; this engine declares an exact, faster path that needs a drafter bundle.
         constexpr strix::session::SpeculationCapability capability{"qwen",true,true,true,true};
         strix::session::SpeculationRequest speculation;
-        speculation.cli_opt_out=no_mtp;
+        const bool pair_owns_route = pair_form && deploy::resident::split_state(*pair_form);
+        if (pair_owns_route && (explicit_mtp || !bundle.empty()))
+            throw std::invalid_argument("resident pair currently requires target-only generation");
+        speculation.cli_opt_out=no_mtp || pair_owns_route;
         speculation.environment=std::getenv(strix::session::speculation_environment);
         speculation.baseline=baseline;
         speculation.explicit_speculation=explicit_mtp || !bundle.empty();
@@ -2585,7 +2640,7 @@ inline Options parse_options(
         std::vector<std::string> rejected_drafters;
         std::optional<strix::session::DrafterDiscovery> profile_drafter;
         // The YaRN route keeps its own contract: only an explicit or adjacent bundle selects MTP there.
-        if (bundle.empty() && !bundle_json_present && !explicit_mtp && !no_mtp && !yarn) {
+        if (bundle.empty() && !bundle_json_present && !explicit_mtp && !speculation.cli_opt_out && !yarn) {
             // Placement alone does not bind a draft: the model must declare the draft's target identity.
             const std::filesystem::path model_path(argv[1]);
             const auto candidates=strix::session::mtp_drafter_candidates(model_path,strix::session::mtp_target_shape(model_path),&rejected_drafters);
@@ -2705,6 +2760,7 @@ inline Options parse_options(
     }
 
     Options options;
+    options.pair_form = pair_form;
     if (const char* value = std::getenv("STRIX_PRINT_MODEL_GRAPH")) options.print_model_graph = std::string_view(value) == "1";
     if (const char* value = std::getenv("STRIX_PRINT_EXEC_PLAN")) options.print_plan = std::string_view(value) == "1";
     if (bundle_path!="serial-retry") options.mtp_bundle_path=std::move(bundle_path);
@@ -2804,6 +2860,10 @@ inline Options parse_options(
         if (argument == "--print-model-graph") { options.print_model_graph = true; continue; }
         if (argument == "--print-plan") { options.print_plan = true; continue; }
         if (argument == "--print-effective-config") { options.print_effective_config = true; continue; }
+        if (argument == "--pair-form" || argument.starts_with("--pair-form=")) {
+            if (argument == "--pair-form") ++index;
+            continue;
+        }
         if (argument == "--deploy") {
             if (!options.deploy_file.empty() || index + 1 >= argc) throw std::invalid_argument("--deploy requires one FILE|auto");
             options.deploy_file = argv[++index];
@@ -4139,6 +4199,7 @@ inline Options parse_options(
     // Baseline keeps the same semantic validators as historical argv resolution.
     validate_model_copy_cli(options);
     if (!options.print_model_graph && !options.print_plan && options.tokens.empty() && options.serving_prefix_files.empty() &&
+        !(options.http_serve && resident_pair_requested(options)) &&
         options.reference_path.empty()) {
         throw std::invalid_argument(
             "at least one token id or --reference is required");
@@ -4285,7 +4346,7 @@ inline Options parse_options(
     const bool deploy_pair = options.deployment_spec &&
         (deploy::staged_topology(options.deployment_spec->topology) ||
          (options.deployment_spec->topology == "auto" && pipe && std::string_view(pipe) == "1"));
-    if (served_context_implies_unqualified(options) ||
+    if (served_context_implies_unqualified(options) || (resident_layer_pair(options) && options.context_explicit && options.context_tokens != 8192U) ||
         (deploy_pair && options.context_explicit && options.context_tokens != 8192U))
         options.unqualified_context = true;
     if (options.unqualified_context && !options.context_explicit)
@@ -4528,12 +4589,16 @@ inline OptimizationProfileResolution resolve_capability_profile(
         const auto tier = lever_tier(options.product_profile.profile);
         const bool requested_wmma = options.prompt_moe_wmma_request;
         const bool tier_admits_wmma = qwen_lever::prompt_moe_wmma(requested_wmma, true, tier);
-        options.prompt_grouped_moe = options.prompt_rows_admitted && !options.moe_wave_rows && !a8 && !a8_down &&
+        // H32 grouped rows use their own activation trait with the same basis as wave decode.
+        const bool h32 = qwen_packs::has_h32_experts(info);
+        const bool grouped_kind = !options.moe_wave_rows || h32;
+        options.prompt_grouped_moe = options.prompt_rows_admitted && grouped_kind && !a8 && !a8_down &&
             options.prompt_grouped_moe_request.value_or(true);
         options.prompt_moe_wmma = tier_admits_wmma && options.prompt_grouped_moe;
         result.prompt_capability_receipt = qwen_lever::prompt_receipt(true, prompt, options.prompt_grouped_moe);
         if (requested_wmma)
-            result.prompt_capability_receipt += options.prompt_moe_wmma ? " moe_wmma=kquant-f16-fast-unqualified" :
+            result.prompt_capability_receipt += options.prompt_moe_wmma ?
+                (h32 ? " moe_wmma=h32-iq4-nl-f16-turbo-unqualified" : " moe_wmma=kquant-f16-fast-unqualified") :
                 tier_admits_wmma ? " moe_wmma=declined-no-grouped-moe" : " moe_wmma=declined-tier";
         // FP16 WMMA prompt arithmetic of the dense (and HC) families on this route: TURBO default, FAST explicit opt-in.
         options.capability_prompt_f16 = 0;

@@ -1,4 +1,5 @@
 #include "schema.hpp"
+#include "strix/moe/h32.hpp"
 #include "strix/cuda/dense_kernel_ids.hpp"
 #include "strix/hip_indexed_attention_launcher.hpp"
 #include "strix/qwen/qsa_output_weight_plan.hpp"
@@ -21,8 +22,16 @@ Status bind_qwen(const TensorIndex& index,WeightMap& out) {
     {"q_proj",Role::attention_q},{"attn_q",Role::attention_q},{"k_proj",Role::attention_k},{"attn_k",Role::attention_k},
     {"v_proj",Role::attention_v},{"attn_v",Role::attention_v},{"o_proj",Role::attention_o},{"attn_output",Role::attention_o},
     {"down",Role::dense_down},{"gate",Role::dense_gate},{"up",Role::dense_up}};
+    for (const auto& tensor : index.tensors) {
+        if (tensor.wire_type != moe_core::h32::gguf_type) continue;
+        if (tensor.shape.rank != 3 ||
+            !(tensor.name.ends_with(".ffn_gate_exps.weight") || tensor.name.ends_with(".ffn_up_exps.weight") ||
+              tensor.name.ends_with(".ffn_down_exps.weight")))
+            return {Error::unsupported_role, "H32 IQ4_NL requires a routed expert tensor"};
+    }
     auto native_linear=std::vector<FormatId>(std::begin(linear),std::end(linear));
     native_linear.push_back({"nvidia.nvfp4",1});
+    native_linear.push_back({"gguf.h32_iq4_nl.strix",1});
     const detail::FamilySchema schema{"qwen",native_linear,plain,roles,false,false,false,false,auxiliary};
     return detail::bind_model(index,schema,out);
 }

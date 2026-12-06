@@ -1,0 +1,141 @@
+#include "moe_core/shared_router_gate.hpp"
+#include "strix/hip_moe_route_launcher.hpp"
+
+#include <hip/hip_runtime.h>
+
+#include <array>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <string_view>
+#include <vector>
+
+namespace {
+constexpr std::uint32_t width = 2048U, experts = 256U, top_k = 8U, tokens = 64U;
+void check(hipError_t error) {
+    if (error != hipSuccess) throw std::runtime_error(hipGetErrorString(error));
+}
+
+template <class T>
+class Device {
+public:
+    explicit Device(std::size_t count) { check(hipMalloc(&data, count * sizeof(T))); }
+    ~Device() { (void)hipFree(data); }
+    Device(const Device&) = delete;
+    Device& operator=(const Device&) = delete;
+    T* data = nullptr;
+};
+
+struct Result {
+    std::array<float, tokens> gates{};
+    std::array<float, tokens * top_k> weights{};
+    std::array<std::uint32_t, tokens * top_k> ids{};
+};
+
+struct Fixture {
+    std::vector<float> router = std::vector<float>(width * experts);
+    std::array<float, width> gate{};
+    std::vector<std::uint16_t> activations = std::vector<std::uint16_t>(width * tokens);
+};
+
+Fixture fixture(const char* path) {
+    Fixture data;
+    if (path) {
+        std::ifstream input(path, std::ios::binary);
+        const auto read = [&](auto& v) {
+            input.read(reinterpret_cast<char*>(v.data()), static_cast<std::streamsize>(v.size() * sizeof(v[0])));
+        };
+        read(data.router);
+        read(data.gate);
+        read(data.activations);
+        if (!input || input.peek() != std::char_traits<char>::eof())
+            throw std::runtime_error("expected F32 router, F32 gate, and 64 BF16 hidden rows");
+    } else {
+        std::uint32_t state = 0x4c32e5d7U;
+        const auto sample = [&] {
+            state = state * 1664525U + 1013904223U;
+            return static_cast<float>(static_cast<int>(state >> 24U) - 128) / 1024.0F;
+        };
+        for (auto& v : data.router) v = sample();
+        for (auto& v : data.gate) v = sample() + 0x1p-22F;
+        for (auto& v : data.activations)
+            v = static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(sample()) >> 16U);
+    }
+    return data;
+}
+
+void run(const Fixture& data, bool bf16, std::string_view arm) {
+    const auto layout = strix::moe_core::SharedRouterGateLayout::make(width, experts, bf16);
+    std::vector<std::byte> packed(static_cast<std::size_t>(layout.bytes));
+    if (bf16) {
+        for (std::size_t i = 0; i < data.router.size(); ++i) {
+            const auto bits = std::bit_cast<std::uint32_t>(data.router[i]);
+            if ((bits & 0xffffU) != 0U) throw std::runtime_error("fixture router is not exactly representable in BF16");
+            const auto stored = static_cast<std::uint16_t>(bits >> 16U);
+            std::memcpy(packed.data() + i * sizeof(stored), &stored, sizeof(stored));
+        }
+    } else {
+        std::memcpy(packed.data(), data.router.data(), data.router.size() * sizeof(float));
+    }
+    std::memcpy(packed.data() + layout.gate_offset, data.gate.data(), sizeof(data.gate));
+    Device<std::byte> weights(packed.size());
+    Device<float> scalar(width), logits(experts), picked(tokens * (top_k + 1U));
+    Device<std::uint32_t> ids(tokens * top_k);
+    Device<std::uint16_t> hidden(data.activations.size());
+    check(hipMemcpy(weights.data, packed.data(), packed.size(), hipMemcpyHostToDevice));
+    check(hipMemcpy(scalar.data, data.gate.data(), sizeof(data.gate), hipMemcpyHostToDevice));
+    check(hipMemcpy(hidden.data, data.activations.data(), data.activations.size() * sizeof(std::uint16_t), hipMemcpyHostToDevice));
+    const auto* extra = reinterpret_cast<const float*>(weights.data + layout.gate_offset);
+
+    const auto capture = [&](bool fused) {
+        check(hipMemset(picked.data, 0xA5, tokens * (top_k + 1U) * sizeof(float)));
+        for (std::uint32_t token = 0; token < tokens; ++token) {
+            const auto* x = hidden.data + token * width;
+            auto* selected = picked.data + token * (top_k + 1U);
+            auto* gate = selected + top_k;
+            strix::router_shared_gate_fixture_step(x, weights.data, bf16, logits.data, width, experts, top_k,
+                ids.data + token * top_k, selected, fused ? extra : nullptr, fused ? gate : nullptr);
+            if (!fused) strix::shared_gate_fixture_scalar(x, scalar.data, width, gate);
+        }
+        Result result;
+        std::array<float, tokens * (top_k + 1U)> output{};
+        check(hipMemcpy(output.data(), picked.data, sizeof(output), hipMemcpyDeviceToHost));
+        check(hipMemcpy(result.ids.data(), ids.data, sizeof(result.ids), hipMemcpyDeviceToHost));
+        for (std::uint32_t token = 0; token < tokens; ++token) {
+            const auto* row = output.data() + token * (top_k + 1U);
+            std::memcpy(result.weights.data() + token * top_k, row, top_k * sizeof(float));
+            std::memcpy(result.gates.data() + token, row + top_k, sizeof(float));
+        }
+        return result;
+    };
+    if (arm == "compare") {
+        const auto separate = capture(false), fused = capture(true);
+        if (std::memcmp(separate.gates.data(), fused.gates.data(), sizeof(fused.gates)) != 0)
+            throw std::runtime_error("scalar sigmoid bytes differ");
+        if (separate.ids != fused.ids || std::memcmp(separate.weights.data(), fused.weights.data(), sizeof(fused.weights)) != 0)
+            throw std::runtime_error("top-k result differs");
+    } else {
+        (void)capture(arm == "on");
+    }
+    std::cout << (bf16 ? "BF16" : "F32") << " " << arm << " " << tokens << " rows passed\n";
+}
+}
+
+int main(int argc, char** argv) try {
+    const std::string_view arm = argc > 1 ? argv[1] : "compare";
+    const std::string_view format = argc > 2 ? argv[2] : "both";
+    if (argc > 4 || (arm != "compare" && arm != "off" && arm != "on") ||
+        (format != "f32" && format != "bf16" && format != "both"))
+        throw std::invalid_argument("usage: strix-hip-shared-router-gate-tests [compare|off|on] [f32|bf16|both] [layer.bin]");
+    const auto data = fixture(argc > 3 ? argv[3] : nullptr);
+    if (format != "bf16") run(data, false, arm);
+    if (format != "f32") run(data, true, arm);
+    return 0;
+} catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+}

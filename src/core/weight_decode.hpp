@@ -13,6 +13,11 @@
 //         microscaled.hpp pack_mxfp4_row_blocks: split MXFP4 with the block scale copied in front of its 32 columns);
 //         weight = e2m1(nibble) * e8m0(scale), the one FP32 product of decode_mxfp4_row. A 16-chunk is half a block
 //         (8 nibble bytes), never crossing one; the 17-byte stride keeps the payload byte aligned only.
+//   bf16_band128  lossless exponent-banded BF16 rows (strix/weight/formats/bf16_exponent_band.hpp): 196-byte
+//         superblocks of 128 weights; weight = the original BF16 halfword rebuilt from {sign, mantissa} bytes, the
+//         block base exponent and a 4-bit offset (or a raw exponent byte of the escape table), so the same weight bits.
+//         Every load is a 4-byte aligned word (the row pitch, 196 and all field offsets are multiples of 4).
+#include "strix/weight/formats/bf16_exponent_band.hpp"
 #include "strix/weight/decoder_format.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
 #include "strix/weight/host_lowbit.hpp"
@@ -234,6 +239,44 @@ template <bool Streaming, HalfScale Scale> struct Chunk<Format::sp2_b32, Streami
         return (code & 2U) != 0U ? -magnitude : magnitude;
     }
 };
+// 16 weights of a band128 row: 16 {sign, mantissa} bytes and 16 exponent bytes (base + offset, no byte carries:
+// each sum is the weight's own exponent), or the 16 raw exponent bytes of an escape block.
+template <bool Streaming, HalfScale Scale> struct Chunk<Format::bf16_band128, Streaming, Scale> {
+    uint4 sm, ex;
+    STRIX_WEIGHT_CHUNK_DEVICE Chunk() = default;
+    STRIX_WEIGHT_CHUNK_INLINE Chunk(const std::uint8_t* row, unsigned i) {
+        namespace band = weight::bf16_band;
+        const auto* super = row + std::size_t{i / band::kSuperWeights} * band::kSuperBytes;
+        const unsigned j = i % band::kSuperWeights, block = j / band::kBlockWeights;
+        const auto* bytes = super + band::kSignMantissaOffset + j;
+        sm.x = load_word(bytes);
+        sm.y = load_word(bytes + 4);
+        sm.z = load_word(bytes + 8);
+        sm.w = load_word(bytes + 12);
+        const unsigned base = (load_word(super) >> (8U * block)) & 255U;
+        const auto* offsets = super + band::kOffsetsOffset + block * band::kOffsetBytesPerBlock;
+        if (base == band::kEscape) {
+            const auto* raw = row + load_word(offsets) + (j % band::kBlockWeights);
+            ex.x = load_word(raw);
+            ex.y = load_word(raw + 4);
+            ex.z = load_word(raw + 8);
+            ex.w = load_word(raw + 12);
+        } else {
+            const unsigned half = (j % band::kBlockWeights) / 2U;  // 0 or 8: the chunk's two offset words
+            const unsigned lo = load_word(offsets + half), hi = load_word(offsets + half + 4U);
+            const unsigned splat = base * 0x01010101U;
+            ex.x = (lo & 0x0F0F0F0FU) + splat;
+            ex.y = ((lo >> 4U) & 0x0F0F0F0FU) + splat;
+            ex.z = (hi & 0x0F0F0F0FU) + splat;
+            ex.w = ((hi >> 4U) & 0x0F0F0F0FU) + splat;
+        }
+    }
+    STRIX_WEIGHT_CHUNK_INLINE float at(unsigned e) const {
+        const unsigned shift = (e % 4U) * 8U;
+        const unsigned s = (word_of(sm, e / 4U) >> shift) & 255U, x = (word_of(ex, e / 4U) >> shift) & 255U;
+        return bf16_to_float(std::uint16_t(((s & 0x80U) << 8U) | (x << 7U) | (s & 0x7FU)));
+    }
+};
 STRIX_WEIGHT_CHUNK_INLINE float half_scale(std::uint16_t h, HalfScale scale) {
 #if defined(__HIPCC__) || defined(__HIP__)
     if (scale == HalfScale::hardware) return float(__builtin_bit_cast(_Float16, h));
@@ -311,10 +354,12 @@ inline constexpr std::size_t row_bytes(Format f, std::size_t inputs) {
            : f == Format::e4m3_b128 ? (inputs / 128U) * 132U
            : f == Format::mxfp4_b32 ? (inputs / 32U) * 17U
            : f == Format::sp2_b32 ? sp2_row_bytes(inputs)
+           : f == Format::bf16_band128 ? weight::bf16_band::row_bytes(inputs)
            : f == Format::q4_g64    ? std::size_t(weight::Q4G64Storage::row_bytes(inputs))
                                     : std::size_t(weight::Q6G64Storage::row_bytes(inputs));
 }
 // Elements per storage block: the K granularity a matrix of this format needs.
+// bf16_band128 keeps its escape table after the last row: its images carry that table beyond rows * row_bytes.
 inline constexpr unsigned block_elements(Format f) { return f == Format::bf16 ? 16U : (f == Format::q8_0 || f == Format::mxfp4_b32) ? 32U : 128U; }
 
 } // namespace strix::core::weight_decode

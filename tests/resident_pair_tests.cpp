@@ -3,12 +3,14 @@
 // disagreement, cancellation, return to rank 0, reopen, and command line / server parity of the route digest.
 #include <condition_variable>
 #include <cstdio>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "strix/qwen_resident_pair.hpp"
+#include "strix/qwen_resident_decode.hpp"
 
 namespace {
 namespace dp = strix::deploy;
@@ -63,9 +65,25 @@ public:
             cv_.wait(lock, [&] { return done_[1 - rank] >= round + 1; });
         };
     }
+    void send(unsigned rank, std::span<const std::byte> bytes) {
+        std::lock_guard lock(m_);
+        messages_[rank].emplace_back(bytes.begin(), bytes.end());
+        cv_.notify_all();
+    }
+    void receive(unsigned rank, std::span<std::byte> bytes) {
+        std::unique_lock lock(m_);
+        auto& pending = messages_[1U - rank];
+        cv_.wait(lock, [&] { return !pending.empty(); });
+        const auto& message = pending.front();
+        if (message.size() != bytes.size()) throw std::runtime_error("unexpected loopback message length");
+        std::copy(message.begin(), message.end(), bytes.begin());
+        pending.pop_front();
+    }
+
 private:
     std::mutex m_;
     std::condition_variable cv_;
+    std::deque<std::vector<std::byte>> messages_[2];
     std::vector<std::byte> slot_[2];
     unsigned arrived_ = 0;
     std::uint64_t round_ = 0, done_[2] = {0, 0};
@@ -217,12 +235,46 @@ int main() {
             check(!o0 && !o1, "a local refusal refuses the pair");
         }
 
+        {   // Production request loop with fake layer work, on the same link as the session control.
+            Loopback link;
+            rs::Session s0(0, lpa, link.end(0)), s1(1, lpa, link.end(1));
+            std::vector<std::uint32_t> outputs, peer_inputs, peer_prompts;
+            std::uint32_t previous = 0;
+            using strix::qwen_resident::DecodePair;
+            DecodePair cli(0, s0, [&](auto bytes) { link.send(0, bytes); }, [&](auto bytes) { link.receive(0, bytes); },
+                16, 512, [&](auto prompt) -> std::optional<std::uint32_t> { previous = prompt.back(); return {}; },
+                [&](auto token) -> std::optional<std::uint32_t> { previous = token; return {}; });
+            DecodePair worker(1, s1, [&](auto bytes) { link.send(1, bytes); }, [&](auto bytes) { link.receive(1, bytes); },
+                16, 512, [&](auto prompt) { peer_prompts.push_back(prompt.back()); return prompt.back() + 1U; },
+                [&](auto token) { peer_inputs.push_back(token); return token + 1U; });
+            bool opened0 = false, opened1 = false;
+            both([&] {
+                opened0 = s0.open();
+                if (!opened0) return;
+                const std::uint32_t first[] = {11, 12};
+                cli.request(first, [&](auto token) { outputs.push_back(token); return outputs.size() < 3; });
+                cli.keepalive();
+                const std::uint32_t second[] = {5, 6, 7};
+                cli.request(second, [&](auto token) { outputs.push_back(token); return false; });
+                cli.shutdown();
+            }, [&] {
+                opened1 = s1.open();
+                if (opened1) worker.serve_peer();
+            });
+            check(opened0 && opened1 && outputs == std::vector<std::uint32_t>{13, 14, 15, 8}, "resident requests emit peer predictions");
+            check(peer_inputs == std::vector<std::uint32_t>{13, 14} && peer_prompts == std::vector<std::uint32_t>{12, 7} &&
+                  previous == 7 && s0.epoch() == 1 && s1.epoch() == 1, "cancel keeps the peer alive for the next prompt and epoch");
+        }
+
         // Command line and server: same values, same route digest.
         const auto cli = rs::from_cli({"--pair-form", "layer-pair-serve", "--context", "32768", "--slots", "4", "--profile", "exact"});
         const auto http = rs::from_fields({{"pair_form", "layer-pair-serve"}, {"context", "32768"}, {"slots", "4"}, {"profile", "exact"}});
         const auto ac = rs::admit(cli, nodes(2), qwen4(), costs), ah = rs::admit(http, nodes(2), qwen4(), costs);
         check(ac.admitted && ac.digest == ah.digest && ac.reason == ah.reason, "CLI and HTTP resolve the same route");
         check(ac.digest != lpa.digest, "different values give a different digest");
+        const auto different_free = rs::admit(cli, nodes(2, 112000ULL << 20), qwen4(), costs);
+        check(different_free.admitted && different_free.digest == ac.digest && different_free.plan.hash() != ac.plan.hash(),
+              "separate launches agree on the route despite a different free-memory observation");
         bool threw = false;
         try { (void)rs::from_fields({{"pair_form", "tp3"}}); } catch (const std::invalid_argument&) { threw = true; }
         check(threw, "unknown form refused at parse");

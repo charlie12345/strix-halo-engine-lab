@@ -8,6 +8,7 @@
 // pre-existing kernels with different operand orders) is reported, not required. Every arm owns independently
 // poisoned buffers with guards.
 // usage: strix-hip-qsa-window-attn-v2-tests              (bitwise fixture)
+//        strix-hip-qsa-window-attn-v2-tests split-k    (one-row FP32 split merge versus the three-pass fixture)
 //        strix-hip-qsa-window-attn-v2-tests bench [reps]  (score launches, R = 1/2/4/8, S = 1056 / 2051)
 #include "strix/hip_qpersist_diagnostic.hpp"
 #include "strix/hip_setup_quiescence.hpp"
@@ -33,7 +34,9 @@ using namespace strix::qpersist_diagnostic;
 void require(bool ok, const std::string& text) { if (!ok) throw std::runtime_error(text); }
 void check(hipError_t e) { if (e != hipSuccess) throw std::runtime_error(hipGetErrorString(e)); }
 
-constexpr unsigned kHeads = 24U, kKvHeads = 2U, kMaximum = 2051U;
+constexpr unsigned kKvHeads = 2U, kMaximum = 2051U;
+// Query heads of the current case set: 24 / 2 (12 per KV head), then 16 / 2 (8 per KV head, the Qwen4 shape).
+unsigned kHeads = 24U;
 constexpr std::size_t kGuard = 64U;
 
 struct Owner {
@@ -351,10 +354,56 @@ void fixture_case(unsigned rows, unsigned count, bool sparse, Pattern pattern, b
     ++compared;
 }
 
+int split_k_fixture() {
+    constexpr unsigned dim = 256U;
+    const std::size_t score_floats = static_cast<std::size_t>(kHeads) * kMaximum;
+    const std::size_t output_floats = static_cast<std::size_t>(kHeads) * dim;
+    float worst = 0.0F;
+    for (const unsigned count : {1U, 31U, 32U, 33U, 225U, 2048U, 2051U}) {
+        Owner owner;
+        const auto w = make_window(1U, dim, count, true, Pattern::random);
+        DraftAttention exact;
+        exact.query = owner.upload(w.query[0]);
+        exact.selected = owner.upload(w.selected[0]);
+        exact.kv = owner.upload(w.kv);
+        exact.scores = owner.allocate<float>(score_floats, 0x5aU);
+        exact.output = owner.allocate<float>(output_floats, 0x5aU);
+        exact.heads = kHeads;
+        exact.kv_heads = kKvHeads;
+        exact.dim = dim;
+        exact.maximum = kMaximum;
+        exact.count = count;
+        auto split = exact;
+        split.scores = owner.allocate<float>(score_floats, 0x5aU);
+        split.output = owner.allocate<float>(output_floats, 0x5aU);
+        enqueue_draft_one_block(exact, false, true, owner.stream);
+        enqueue_decode_split_k(split, owner.stream);
+        const auto reference = owner.read(exact.output, output_floats * sizeof(float));
+        const auto candidate = owner.read(split.output, output_floats * sizeof(float));
+        float max_abs = 0.0F;
+        for (std::size_t offset = 0; offset < candidate.size(); offset += sizeof(float)) {
+            float a = 0.0F, b = 0.0F;
+            std::memcpy(&a, reference.data() + offset, sizeof(a));
+            std::memcpy(&b, candidate.data() + offset, sizeof(b));
+            require(std::isfinite(a) && std::isfinite(b), "nonfinite split output on a finite fixture");
+            max_abs = std::max(max_abs, std::abs(a - b));
+        }
+        owner.guards();
+        worst = std::max(worst, max_abs);
+        std::cout << "decode split-K heads=" << kHeads << " live=" << count << " max_abs=" << max_abs << '\n';
+    }
+    // The EXACT path rounds each probability to BF16; split-K keeps weights in FP32.
+    require(worst <= 0.004F, "split versus EXACT exceeded the fixture absolute tolerance");
+    return 0;
+}
+
 void admission() {
     AttentionRow row{};
     Attention a{std::span<const AttentionRow>(&row, 1U), nullptr, 24U, 2U, 256U, kMaximum};
     require(window_v2_admitted(a), "the 24 / 2 / 256 geometry must be admitted");
+    a.heads = 16U;
+    require(window_v2_admitted(a), "the 16 / 2 / 256 geometry must be admitted");
+    a.heads = 24U;
     a.kv_heads = 4U; // 6 query heads per KV head
     require(!window_v2_admitted(a), "6 query heads per KV head must not be admitted");
     a.kv_heads = 2U; a.dim = 128U;
@@ -400,6 +449,8 @@ int fixture() {
     unsigned n = 0U;
     // Counts around the slot tiles (4/8/16), a 1K-token context and the top-k cap.
     const std::array<unsigned, 14> counts{1U, 3U, 7U, 9U, 15U, 17U, 31U, 33U, 255U, 1025U, 1056U, 2048U, 2050U, 2051U};
+    for (const unsigned heads : {24U, 16U}) {
+    kHeads = heads;
     for (const unsigned rows : {1U, 2U, 4U, 8U}) for (const auto count : counts) for (const bool sparse : {false, true}) {
         if (sparse && count < 8U) continue;
         for (unsigned p = 0; p < kPatterns.size(); ++p) {
@@ -411,6 +462,8 @@ int fixture() {
     // Non-finite windows near the top-k cap with several draws of the random inputs, sparse and contiguous.
     for (unsigned seed = 0; seed < 24U; ++seed) for (const unsigned rows : {1U, 2U, 8U})
         fixture_case(rows, 2050U - seed % 3U, (seed & 1U) != 0U, Pattern::nonfinite, (seed & 2U) != 0U, poisons[n++ % poisons.size()]);
+    }
+    kHeads = 24U;
     std::cout << "window attention v2 PASS cases=" << compared << " window v2 + draft v2 (R1) byte-identical to the production kernels they replace, routing checked; informational, pre-existing lds-tree vs "
               << "default window score: " << preexisting_words << " differing words (" << preexisting_nan_words << " NaN in both)"
               << (preexisting_first.empty() ? "" : ", first: " + preexisting_first) << '\n';
@@ -486,6 +539,8 @@ int bench(unsigned reps) {
 
 int main(int argc, char** argv) {
     try {
+        if (argc > 1 && std::string_view(argv[1]) == "split-k")
+            return split_k_fixture();
         if (argc > 1 && std::string_view(argv[1]) == "bench")
             return bench(argc > 2 ? static_cast<unsigned>(std::strtoul(argv[2], nullptr, 10)) : 100U);
         return fixture();

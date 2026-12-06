@@ -13,6 +13,7 @@
 #include "strix/device/hip_gate.hpp"
 #include "strix/env_flags.hpp"
 #include "../src/core/chunk_contract.hpp"
+#include "../src/hip_hc_geometries.hpp"
 #include "qwen_pair_transport.hpp"
 #include "strix/qwen_prefill_pair.hpp"
 #include "strix/qwen_prefill_stages.hpp"
@@ -111,6 +112,9 @@
 #include "strix/moe_q4k_a8_contract.hpp"
 #include "hip_decode_experiment.hpp"
 #include "hip_decode_options.hpp"
+#include "hip_qwen_resident_dispatch.hpp"
+#include "qwen_resident_binding.hpp"
+#include "strix/qwen_resident_decode.hpp"
 #include "bitcalc_measurement.hpp"
 #include "hip_mtp_decode_bridge.hpp"
 #include "hip_http_serve.hpp"
@@ -145,6 +149,9 @@
 #include "qwen/vision/qwen_image_binding.hpp"
 
 #include <algorithm>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <array>
 #include <memory>
 #include <cerrno>
@@ -1206,6 +1213,7 @@ static int run_decode_entry(
         std::cout << "Usage: strix-hip-decode-token MODEL.gguf TOKEN_ID ... [options]\n"
             "  --context N --generate N --eos-token ID --residency register|copy\n"
             "  --deploy FILE|auto --deploy-check (host-only deployment JSON; includes effective config)\n"
+            "  --pair-form auto|single|replica|layer-pair-serve|tp2-resident (server config: pair_form)\n"
             "  --profile exact|fast|turbo (none: the FAST preset; exact: the bit-exact reference; also accepts quality)\n"
             "  --allow-pending (benchmark runnable pending profile rows; unqualified)\n"
             "  --optimization-profile auto|manual (default auto, qualified checkpoint only)\n"
@@ -1282,7 +1290,9 @@ static int run_decode_entry(
         throw std::invalid_argument("pair handoff decode requires STRIX_QWEN_PF_PIPE=1");
     std::vector<char*> pair_arguments;
     const bool deploy_requested = std::any_of(argv + 1, argv + argc, [](const char* a) {
-        return std::string_view(a) == "--deploy" || std::string_view(a) == "--deploy-check";
+        const std::string_view arg(a);
+        return arg == "--deploy" || arg == "--deploy-check" || arg == "--pair-form" ||
+            arg.starts_with("--pair-form=") || arg == "--serve-config" || arg.starts_with("--serve-config=");
     });
     if (strix::qwen_pp::pipe_enabled() || deploy_requested) {
         // The shared pair flag strip (pair/link_flags.hpp): legacy --rank/--peer/--transport or a node topology;
@@ -1295,7 +1305,21 @@ static int run_decode_entry(
                                  bound ? std::string_view(bound->visible.arch) : std::string_view{},
                                  bound ? std::string_view(device_product) : std::string_view{});
     QwenDeployment deployment;
-    if (options.deployment_spec && strix::deploy::staged_topology(options.deployment_spec->topology)) {
+    strix::qwen_resident::Binding resident_pair;
+    const bool resident_requested = strix::decode_cli::resident_pair_requested(options);
+    if (resident_requested && (strix::qwen_pp::pipe_enabled() || strix::qwen_pp::decode_enabled()))
+        throw std::invalid_argument("--pair-form selects its own executor; clear the legacy pair prefill/handoff switches");
+    if (strix::decode_cli::resident_layer_pair(options) &&
+        (options.mtp.enabled || strix::decode_cli::mtp_sampling(options.mtp) || options.session_options_requested ||
+         options.rtx_state_import || options.prompt_lookup || options.prefix_cache_host_bytes || options.prefix_cache_roundtrip ||
+         !options.reference_path.empty() || !options.raw_recording_path.empty() || !options.validation_final_state_path.empty() ||
+         !options.serving_prefix_files.empty() || options.teacher_forced_score || !options.logprob_token_ids.empty() ||
+         options.rotary.mode() != strix::RotaryMode::native || options.execution.mode != strix::DecodeExecutionMode::eager ||
+         options.execution.integer_head != strix::DecodeIntegerHead::none))
+        throw std::invalid_argument("layer-pair-serve needs a fresh greedy eager target session");
+    if (resident_requested && options.deployment_spec && !options.print_effective_config)
+        throw std::invalid_argument("resident pair exchanges live device facts; --deploy is supported for inspection only");
+    if (!resident_requested && options.deployment_spec && strix::deploy::staged_topology(options.deployment_spec->topology)) {
         const char* r = std::getenv("STRIX_QWEN_PF_PIPE_RANK");
         if ((r && std::string_view(r) != "0" && std::string_view(r) != "1") ||
             (!r && !options.print_effective_config))
@@ -1303,8 +1327,12 @@ static int run_decode_entry(
         (void)::setenv("STRIX_QWEN_PF_PIPE", "1", 1);
         (void)::setenv("STRIX_QWEN_PF_PIPE_DECODE", "1", 1);
     }
+    if (strix::envcfg::flag(strix::qwen_pp::force_pipeline_env, false) &&
+        (!strix::qwen_pp::pipe_enabled() || !strix::qwen_pp::decode_enabled()))
+        throw std::invalid_argument("STRIX_QWEN_PAIR_FORCE_PIPELINE requires the explicit pair handoff route");
     if (options.print_model_graph || options.print_plan) {
         const auto weights = strix::qwen_fused::read_model_header(options.model_path);
+        strix::qwen_packs::require_qwen4_h32_pack(weights, options.product_profile.profile == strix::profile::Name::turbo);
         auto described_model = strix::qwen_description::resolve_described_model(weights);
         described_model.attention_kv_storage = options.attention_kv_storage;
         strix::qwen_description::refuse_unless_described(described_model, weights);
@@ -1316,7 +1344,7 @@ static int run_decode_entry(
         if (options.print_plan) std::cout << strix::model_graph::dump(plan);
         return 0;
     }
-    if (strix::qwen_pp::pipe_enabled() && ((options.mtp.enabled && !strix::qwen_pp::decode_enabled()) || options.supplied_options.contains("--http") ||
+    if (strix::qwen_pp::pipe_enabled() && ((options.mtp.enabled && !strix::qwen_pp::decode_enabled()) || options.http_serve ||
         options.supplied_options.contains("--rope-yarn") || std::getenv("STRIX_QWEN_PF_SPLIT_TEST")))
         throw std::invalid_argument("pair prefill requires tiled CLI prefill, no HTTP, YaRN or layer-split split test; MTP requires pair handoff");
     if (strix::qwen_pp::pipe_enabled() && options.mtp.enabled &&
@@ -1506,6 +1534,7 @@ static int run_decode_entry(
     // sub-ranges of the same file (strix/qwen_fused_rows.hpp); a split-layout file is returned unchanged.
     strix::gguf::FusedRowReceipt fused_rows;
     const auto info = strix::qwen_fused::read_model_header(options.model_path, &fused_rows);
+    strix::qwen_packs::require_qwen4_h32_pack(info, options.product_profile.profile == strix::profile::Name::turbo);
     if (const auto* projection_pack = info.find_metadata("qwen4exp.ple.projection_pack")) {
         if (!projection_pack->string_value || *projection_pack->string_value != "turbo:qwen4-ple-proj-q8-v1")
             throw std::invalid_argument("unknown Qwen4 PLE projection pack");
@@ -1855,9 +1884,25 @@ static int run_decode_entry(
     const auto deployment_owners = [&](const auto& candidate) {
         return strix::decode_cli::compile_prompt_requirements(candidate, model, manifest, mapped.bytes(), nullptr, true);
     };
+    if (options.pair_form) {
+        resident_pair.resolve(options, model, manifest, mapped.file_sha256(), deployment_owners);
+        if (options.print_effective_config && (resident_requested || !options.deployment_spec)) {
+            auto json = strix::serve::parse_json(strix::decode_cli::effective_config_json(effective));
+            json.set("resident_pair", resident_pair.json());
+            std::cout << strix::device::with_topology_field(json.dump()) << '\n';
+            return resident_pair.route.admitted ? 0 : 2;
+        }
+        if (!resident_pair.route.admitted) throw std::invalid_argument(resident_pair.route.reason);
+    }
+    strix::qwen_resident::AbortOnUnwind resident_abort(resident_pair.link.get());
     if (options.print_effective_config && options.deployment_spec) {
         deployment.resolve(effective, model, manifest, prompt_memory, deployment_owners);
-        const auto config = deployment.json();
+        auto config = deployment.json();
+        if (options.pair_form) {
+            auto json = strix::serve::parse_json(config);
+            json.set("resident_pair", resident_pair.json());
+            config = json.dump();
+        }
         std::cout << (pair_policy ? strix::qwen_pp::inspect_pair_policy(config, *pair_policy) : config) << '\n';
         return deployment.plan->refused ? 2 : 0;
     }
@@ -2307,6 +2352,10 @@ static int run_decode_entry(
     const bool hc_splitk_projection = hc_splitk_f32 || (options.hc_splitk_capability && !graph_mode);
     catalog_config.splitk_hyper_projection = hc_splitk_projection;
     catalog_config.splitk_hyper_rows_eager = options.hc_splitk_capability && !graph_mode;
+    // The launcher the catalog and the known-window rows actually build (hc_geometries::splitk_launcher): a split-K
+    // request on a geometry outside the fast path without the eager rows lever stays non-split.
+    const bool hc_splitk_launcher = strix::hc_geometries::splitk_launcher(catalog_config.splitk_hyper_projection,
+        catalog_config.splitk_hyper_rows_eager, model.hidden_size, model.hc_count, model.hc_lowrank);
     catalog_config.splitk_deferred_norm = hc_deferred_norm;
     catalog_config.splitk_hyper_projection_fp64 = false;
     // FAST residual precision (row decode_f32_residual): FP32 HC streams and FP32 router input in the serial C1
@@ -2343,6 +2392,7 @@ static int run_decode_entry(
     catalog_config.hc_lane_chain_projection = options.hc_lane_chain_projection && !hc_splitk_projection;
     catalog_config.moe_wave_rows = options.moe_wave_rows;
     catalog_config.moe_decode_dot2 = options.moe_decode_dot2;
+    catalog_config.qsa_decode_split_k = options.qsa_decode_split_k;
     catalog_config.moe_wave_pair = options.moe_wave_pair;
     binding_request.lane_chain_hyper_output=options.lane_chain_hyper_output;
     binding_request.lane_chain_hyper_output_eligible_steps=lane_chain_steps;
@@ -2428,6 +2478,12 @@ static int run_decode_entry(
         buffer_request.stream_element_bytes = static_cast<std::uint32_t>(catalog_config.residual_precision.streams);
         buffer_request.fp32_router_input = catalog_config.residual_precision.fp32_router_input;
     }
+    const auto shared_gate_tier = options.product_profile.profile;
+    buffer_request.shared_router_gate = !options.baseline && options.parallel_moe_router &&
+        model.gguf_architecture == "qwen4exp" &&
+        model.hidden_size == 2048U && model.num_experts == 256U &&
+        (shared_gate_tier == strix::profile::Name::fast || shared_gate_tier == strix::profile::Name::turbo) &&
+        strix::envcfg::flag("STRIX_ROUTER_SHARED_GATE", false);
     buffer_request.q4k_a8g32_gate_up = options.q4k_a8g32_gate_up;
     buffer_request.grouped_exact_q51_down = options.grouped_exact_q51_down;
     buffer_request.moe_wave_rows = options.moe_wave_rows;
@@ -2493,6 +2549,7 @@ static int run_decode_entry(
                 "or in the prefill-only arithmetic of a fast prefill profile");
         auto prefill_binding_request = binding_request;
         auto prefill_buffer_request = buffer_request;
+        prefill_buffer_request.shared_router_gate = false;
         prefill_binding_request.dense_a8 = prefill_buffer_request.dense_a8 = prefill_dense_a8;
         std::string gsq_moe_receipt;
         if (fast) {
@@ -2779,7 +2836,14 @@ static int run_decode_entry(
                   << " BF16 tensors, " << dense_q6p_pack->q6p_bytes << " bytes replace " << dense_q6p_pack->replaced_bytes
                   << (strix::q6p::kernels_enabled() ? "" : " (STRIX_Q6P=0: not read)") << '\n';
     }
-    const auto router_reservation = strix::qwen_router_bf16_reservation(manifest, options.qwen_router_bf16);
+    auto router_reservation = strix::qwen_router_bf16_reservation(manifest, options.qwen_router_bf16);
+    if (buffer_request.shared_router_gate) {
+        const auto gate_bytes = strix::hip_shared_router_gate_reservation(manifest);
+        if (router_reservation.setup_host_bytes > UINT64_MAX - router_reservation.device_bytes ||
+            gate_bytes > UINT64_MAX - router_reservation.device_bytes - router_reservation.setup_host_bytes)
+            throw std::overflow_error("Qwen router storage reservation overflow");
+        router_reservation.device_bytes += gate_bytes;
+    }
     auto shared_model_inventory = model_residency.owner_inventory(model_owner, mapped_owner);
     if (dense_q6p_pack) {
         const auto pack_inventory = dense_q6p_pack->residency->owner_inventory(dense_q6p_pack->residency, dense_q6p_pack->mapped);
@@ -2800,7 +2864,7 @@ static int run_decode_entry(
             throw std::runtime_error("Qwen router BF16 shared storage exceeds available UMA/GTT");
     }
     const auto router_bf16_owner = strix::load_hip_qwen_router_bf16(mapped, manifest,
-        model_residency.binding(), options.qwen_router_bf16);
+        model_residency.binding(), options.qwen_router_bf16, buffer_request.shared_router_gate);
     {
         const auto inventory = router_bf16_owner->owner_inventory(router_bf16_owner);
         auto views = shared_model_inventory.pinned_views;
@@ -2915,6 +2979,9 @@ static int run_decode_entry(
         "  \"qwen_router_bf16_tensors\":" + std::to_string(router_bf16_owner->copies.size()) + ",\n" +
         "  \"qwen_router_bf16_skipped\":" + std::to_string(router_bf16_owner->skipped) + ",\n" +
         "  \"qwen_router_bf16_reused\":" + std::to_string(router_bf16_owner->reused) + ",\n";
+    if (buffer_request.shared_router_gate)
+        optimization_profile_receipt += "  \"qwen_router_shared_gate_packs\":" +
+            std::to_string(router_bf16_owner->shared_gate_copies.size()) + ",\n";
     std::shared_ptr<const strix::HipDenseTrellisPack> dense_trellis_pack;
     std::string dense_trellis_configuration_receipt;
 #if defined(STRIX_HAS_EXPERIMENTAL_DENSE_TRELLIS)
@@ -3755,17 +3822,19 @@ static int run_decode_entry(
                 strix::qwen_pp::choose_cut(pair_costs, pair_legal, pair_legal_half, strix::pair::chain::process_stage_cost_scale());
         } else {
             const auto pair_cut = strix::qwen_pp::resolve_stage_cut(pair_cut_env, pair_legal, pair_legal_half,
-                pair_policy->half_cut.on, pair_geometry);
+                pair_policy->half_cut.on && (!options.mtp.enabled || pair_policy->force_pipeline), pair_geometry);
             pair_prediction.cut = pair_cut.layer;
             pair_prediction.half = pair_cut.half;
         }
         const auto pair_legacy_rows = options.known_prefix_prefill_rows;
         const auto pair_route = strix::qwen_pp::resolve_pair_route(options.tokens.size(), pair_legacy_rows,
             std::getenv("STRIX_QWEN_PF_PIPE_CHUNK"), pair_cost_bucket ? &*pair_cost_bucket : nullptr, pair_prediction,
-            pair_policy->chunk_policy.on, pair_policy->single_tiles.on, pair_policy->execution);
+            pair_policy->chunk_policy.on, pair_policy->single_tiles.on, pair_policy->execution, pair_policy->force_pipeline);
         const auto& choice = pair_route.chunk;
         options.known_prefix_prefill_rows = pair_route.tile_rows;
         pair_prompt_route = pair_route.route;
+        options.qwen_pair_cut = pair_prediction.stage();
+        options.qwen_pair_fixed_tiles = pair_policy->force_pipeline;
         options.qwen_pair_prefix = pair_prompt_route.prefix;
         options.qwen_pair_reason = pair_prompt_route.reason;
         std::fprintf(stderr, "qwen-pair regime policy=%s mode=%s chunk=%u chunks=%llu model-pipeline-ms=%.0f "
@@ -5498,7 +5567,7 @@ static int run_decode_entry(
             metadata.numerical_identity += ";" + std::string(strix::moe_q4k_a8::q5k_gate_up_raw_identity);
         if (dense_a8)
             metadata.numerical_identity += ";dense-a8-q80-v1";
-        if (catalog_config.splitk_hyper_projection)
+        if (hc_splitk_launcher)
             metadata.numerical_identity += ";" + std::string(hc_deferred_norm ? strix::deferred_hc_numerical_identity :
                 catalog_config.splitk_hyper_projection_fp64 ? strix::splitk_hc_fp64_numerical_identity : strix::splitk_hc_fp32_numerical_identity);
         if (metadata.numerical_identity.size() > 512U)
@@ -5560,6 +5629,9 @@ static int run_decode_entry(
     };
 
     setup_phase.reset();
+    if (resident_pair.link) {
+#include "hip_qwen_resident_run.inc"
+    }
     if (options.generate_tokens != 0 || options.known_prefix_window) {
         if (options.prefix_cache_roundtrip) {
             HipSerialGreedyStepBackend
@@ -6255,6 +6327,8 @@ static int run_decode_entry(
             const unsigned pair_rank = std::getenv("STRIX_QWEN_PF_PIPE_RANK")[0] == '0' ? 0U : 1U;
             if (pair_cost_bucket && session.next_position != 0U)
                 throw std::invalid_argument("pair prefill cost-driven chunk selection requires a fresh prompt");
+            if (options.qwen_pair_fixed_tiles && session.next_position != 0U)
+                throw std::invalid_argument("forced pair prefill requires a fresh prompt");
             const auto pair_cut_text = pair_prediction.stage().text();
             const auto pair_range = pair_rank == 0U ? "0:" + pair_cut_text : pair_cut_text + ":" + std::to_string(pair_geometry.layers);
 #if defined(_WIN32)
@@ -6301,6 +6375,12 @@ static int run_decode_entry(
                 throw std::invalid_argument("pair prefill plan has " + std::to_string(pair_plan.serial_rows) +
                     " serial rows in the pipelined " + std::to_string(pair_prompt_size) + "-row prefix (no seam for a serial row; "
                     "the tail owners must cover the remainder on the 16-row grain)");
+            if (options.qwen_pair_fixed_tiles) {
+                pair_plan.check_fixed_tiles(pair_prompt_size, pair_req.logical_rows);
+                pair_link->agree_prefill(pair_rank, pair_geometry, pair_prediction.stage(), pair_plan,
+                    pair_req.prompt_tokens, mapped.file_sha256(), session.state_layout_identity,
+                    known_prefill_plan->prefill_execution_identity, known_prefill_plan->prefill_kernel_plan_identity);
+            }
             std::fprintf(stderr, "qwen-pair plan frames=%llu rows=%llu last-frame-rows=%llu\n",
                 static_cast<unsigned long long>(pair_plan.units), static_cast<unsigned long long>(pair_plan.rows),
                 static_cast<unsigned long long>(pair_plan.unit_rows.back()));
@@ -6339,8 +6419,7 @@ static int run_decode_entry(
                     const auto pair_chunk_start = std::chrono::steady_clock::now();
                     if (!pair_chunks.advance()) break;
                     const auto pair_rows = static_cast<std::size_t>(pair_chunks.last_unit().end - pair_chunks.last_unit().begin);
-                    if (pair_context.sequence >= pair_plan.units || pair_rows != pair_plan.unit_rows[pair_context.sequence])
-                        throw std::logic_error("pair prefill cursor left its cold plan");
+                    pair_plan.check_frame(pair_context.sequence, pair_rows);
                     if (pair_rank == 1U) pair_pipe.release(pair_context.sequence);
                     if (pair_timeline.enabled()) {
                         const auto pair_chunk_end = std::chrono::steady_clock::now();
@@ -6571,13 +6650,14 @@ static int run_decode_entry(
             const auto setup_start=std::chrono::steady_clock::now();
             // Use the existing sibling handoff on a copy; the live decode session and
             // persistent state stay at their original frontier until the real block.
-            strix::qpf2k::prepare_first_block_admission(true, strix::qpf2k::PrefillConstruction::startup,
+            const bool prepared = strix::qpf2k::prepare_first_block_admission(true,
+                strix::qpf2k::PrefillConstruction::startup,
                 *known_prefix_owner,session,[&](auto& setup_session) {
                 if(compiled_prefill)
                     strix::hand_off_serial_session(setup_session,{&compiled,&resources},{&*compiled_prefill,&prefill_resources});
             });
             const char* timing=std::getenv("STRIX_PREFILL_TIMING");
-            if(timing && timing[0]=='1')
+            if(prepared && timing && timing[0]=='1')
                 std::fprintf(stderr,"prefill startup static-setup %.2f ms (outside generation request)\n",
                     std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-setup_start).count());
         }

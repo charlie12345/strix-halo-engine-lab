@@ -106,6 +106,7 @@ struct HipIndexedAttentionLauncherConfig {
     bool wave8_q8_output = false;
     std::vector<std::uint32_t> prefetch_eligible_layers;
     std::shared_ptr<qsa_input_prefetch::RuntimeDispatchStats> prefetch_stats;
+    bool qsa_decode_split_k = false;
     bool qsa_hierarchical_selection = false;
     std::uint32_t qsa_gqa_heads_per_block = 1;
     std::shared_ptr<QsaHierarchicalSelectionStats> selection_stats;

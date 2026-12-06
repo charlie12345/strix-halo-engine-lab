@@ -487,20 +487,16 @@ Engine::Impl::Impl(Options o, dist::Communicator* c, const pair::TpBinding* stag
     if ((kv_shard || kv_shard_auto) && opt.pf_pipeline != 1) throw std::invalid_argument("kvshard: prefill pipeline 1 required");
     // STRIX_GLM_PF_SEQPAR: auto (default) | 1 | 0. auto = on for ordinary TP2 replicated attention ownership,
     // off (declined, legacy path) for TP1, external exchange or any KV-shard policy; 1 refuses those cases.
-    const char* seqpar_env = std::getenv("STRIX_GLM_PF_SEQPAR");
-    const std::string seqpar_policy = seqpar_env == nullptr ? "auto" : seqpar_env;
-    if (seqpar_policy != "0" && seqpar_policy != "1" && seqpar_policy != "auto")
-        throw std::invalid_argument("STRIX_GLM_PF_SEQPAR must be 0, 1 or auto");
+    const auto seqpar_mode = profile::resolve_pair_collective(kOwnerNorm, true, false);
     const bool seqpar_eligible = opt.world == 2 && opt.rank <= 1 && c != nullptr && !opt.external_exchange &&
                                  !kv_shard && !kv_shard_auto;
-    if (seqpar_policy == "1" && !seqpar_eligible)
-        throw std::invalid_argument("glm seqpar: requires TP2 communicator and ordinary attention cache ownership");
-    pf_seqpar = seqpar_policy == "1" || (seqpar_policy == "auto" && seqpar_eligible);
-    pf_seqpar_auto_eligible = seqpar_policy == "auto" && seqpar_eligible;
+    pf_seqpar = profile::admit_pair_collective(seqpar_mode, seqpar_eligible,
+        "glm seqpar: requires TP2 communicator and ordinary attention cache ownership");
+    pf_seqpar_auto_eligible = seqpar_mode == profile::PairCollectiveMode::automatic && seqpar_eligible;
     if (const char* value = std::getenv("STRIX_GLM_PF_STREAMS")) pf_streams = xfer::seqpar_compute_streams(value);
     if (pf_streams == 1 && !pf_seqpar)
         throw std::invalid_argument("STRIX_GLM_PF_STREAMS=1 requires seqpar TP2 prefill");
-    if (seqpar_policy == "auto" && !seqpar_eligible && opt.world == 2)
+    if (seqpar_mode == profile::PairCollectiveMode::automatic && !seqpar_eligible && opt.world == 2)
         std::fprintf(stderr, "glm prefill seqpar auto declined: %s; legacy path\n",
                      kv_shard || kv_shard_auto ? "kv-shard policy" : opt.external_exchange ? "external exchange" : "no TP2 communicator");
     if (opt.world != 1 && opt.world != reference_world) throw std::invalid_argument("world must be 1 or the reference TP width");

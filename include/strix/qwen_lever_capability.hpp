@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/moe/h32.hpp"
 
 // Capability of a Qwen-family checkpoint for the decode lever set, from its described contract and its tensor types.
 // Backend-neutral: every predicate is the existing whole-model admission of that lever (the same function the decode
@@ -275,17 +276,26 @@ inline bool hc_tensor(std::string_view name, std::string_view kind) {
         if ((model.hidden_size * model.hc_count) % 256U) throw std::invalid_argument("hc width % 256");
     }, miss, "hc-lane-proj");
     c.moe_wave_rows = ext.moe_wave_rows && detail::admits([&] {
-        std::uint32_t gate = 0, up = 0, down = 0, layers = 0;
+        std::uint64_t gate = 0, up = 0, down = 0;
+        std::uint32_t layers = 0;
+        // The private type may alias a native type in the legacy 32-bit mask.
+        constexpr auto mask = [](std::uint32_t type) {
+            return std::uint64_t{1} << (type == moe_core::h32::gguf_type ? 32U : (type & 31U));
+        };
         for (const auto& t : manifest.tensors) {
             if (!trunk(t)) continue;
             if (t.name.ends_with(".ffn_gate_exps.weight")) {
-                gate |= 1U << (t.ggml_type & 31U);
+                gate |= mask(t.ggml_type);
                 ++layers;
-            } else if (t.name.ends_with(".ffn_up_exps.weight")) up |= 1U << (t.ggml_type & 31U);
-            else if (t.name.ends_with(".ffn_down_exps.weight")) down |= 1U << (t.ggml_type & 31U);
+            } else if (t.name.ends_with(".ffn_up_exps.weight")) up |= mask(t.ggml_type);
+            else if (t.name.ends_with(".ffn_down_exps.weight")) down |= mask(t.ggml_type);
         }
         if (layers == 0U) throw std::invalid_argument("no separate routed gate/up tensors");
-        if (!moe_wave_rows_kinds(gate, up, down)) throw std::invalid_argument("routed kinds outside the wave set");
+        const auto rotated = mask(moe_core::h32::gguf_type);
+        if (gate == rotated && gate == up && gate == down) return;
+        if (((gate | up | down) & rotated) != 0U ||
+            !moe_wave_rows_kinds(static_cast<std::uint32_t>(gate), static_cast<std::uint32_t>(up),
+                                 static_cast<std::uint32_t>(down))) throw std::invalid_argument("routed kinds outside the wave set");
     }, miss, "moe-wave-rows");
     // Router: parallel bounds (E <= 512, K <= 16), then the wave contract.
     c.router_parallel = detail::admits([&] {

@@ -1,4 +1,5 @@
 #include "moe_core/hip_bf16_dot2.hpp"
+#include "moe_core/hip_h32.hpp"
 #include "strix/weight/decoder_format.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
@@ -223,6 +224,7 @@ WeightKind weight_kind(
     case 12: return WeightKind::q4_k;
     case 13: return WeightKind::q5_k;
     case 20: return WeightKind::iq4_nl;
+    case moe_core::h32::gguf_type: return WeightKind::h32_iq4_nl;
     case 23: return WeightKind::iq4_xs;
     case 30: return WeightKind::bf16;
 #define STRIX_GGML_KIND_MAP(kind, type) case type: return WeightKind::kind;
@@ -387,6 +389,19 @@ __device__ float load_weight<WeightKind::q5_k>(
     return load_k_weight(static_cast<const Q5KBlock*>(weights), row_width, row, feature);
 }
 
+template <>
+__device__ float load_weight<WeightKind::h32_iq4_nl>(
+    const void* weights, std::uint32_t width, std::uint64_t row, std::uint32_t feature) {
+    return load_weight<WeightKind::iq4_nl>(weights, width, row, feature);
+}
+
+template <WeightKind Kind, typename Input>
+__device__ __forceinline__ float load_expert_activation(const Input* input, unsigned feature) {
+    const float value = load_activation(input + feature);
+    if constexpr (Kind == WeightKind::h32_iq4_nl) return moe_core::h32::lane_value(value, feature);
+    else return value;
+}
+
 #define STRIX_GGML_KIND_LOAD(kind, type)                                                              template <>                                                                                       __device__ float load_weight<WeightKind::kind>(                                                       const void* weights, std::uint32_t row_width, std::uint64_t row, std::uint32_t feature) {         return hip_ggml::element<type>(weights, row_width, row, feature);                            }
 STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_LOAD)
 #undef STRIX_GGML_KIND_LOAD
@@ -436,6 +451,7 @@ std::uint64_t required_weight_bytes(
                 input / 256U) *
             sizeof(IQ4XSBlock);
         break;
+    case WeightKind::h32_iq4_nl:
     case WeightKind::iq4_nl:
         if (input % 32U != 0) {
             throw std::invalid_argument(
@@ -505,7 +521,7 @@ __global__ void selected_projection_kernel(
 #define GEMV_TREE_THREADS kThreads
 #define GEMV_TREE_SCRATCH scratch
 #define GEMV_TREE_WIDTH input_width
-#define GEMV_TREE_ACTIVATION(feature) load_activation(&input[feature])
+#define GEMV_TREE_ACTIVATION(feature) load_expert_activation<Kind>(input, feature)
 #define GEMV_TREE_WEIGHT(feature) load_weight<Kind>(weights, input_width, row, feature)
 #include "core/gemv_tree.inc"
 
@@ -619,7 +635,7 @@ __global__ void selected_down_accumulate_kernel(
 #define GEMV_TREE_THREADS kThreads
 #define GEMV_TREE_SCRATCH scratch
 #define GEMV_TREE_WIDTH intermediate_size
-#define GEMV_TREE_ACTIVATION(feature) intermediate[feature]
+#define GEMV_TREE_ACTIVATION(feature) load_expert_activation<Kind>(intermediate, feature)
 #define GEMV_TREE_WEIGHT(feature) load_weight<Kind>(weights, intermediate_size, row, feature)
 #include "core/gemv_tree.inc"
 
@@ -849,6 +865,7 @@ void launch_projection_by_kind(
     case WeightKind::bf16: STRIX_PROJECT_CASE(bf16); break;
     case WeightKind::q8_0: STRIX_PROJECT_CASE(q8_0); break;
     case WeightKind::iq4_nl: STRIX_PROJECT_CASE(iq4_nl); break;
+    case WeightKind::h32_iq4_nl: STRIX_PROJECT_CASE(h32_iq4_nl); break;
     case WeightKind::iq4_xs: STRIX_PROJECT_CASE(iq4_xs); break;
     case WeightKind::q5_1: STRIX_PROJECT_CASE(q5_1); break;
     case WeightKind::q4_k: STRIX_PROJECT_CASE(q4_k); break;
@@ -883,6 +900,7 @@ void launch_down_by_kind(
     case WeightKind::bf16: STRIX_DOWN_CASE(bf16); break;
     case WeightKind::q8_0: STRIX_DOWN_CASE(q8_0); break;
     case WeightKind::iq4_nl: STRIX_DOWN_CASE(iq4_nl); break;
+    case WeightKind::h32_iq4_nl: STRIX_DOWN_CASE(h32_iq4_nl); break;
     case WeightKind::iq4_xs: STRIX_DOWN_CASE(iq4_xs); break;
     case WeightKind::q5_1: STRIX_DOWN_CASE(q5_1); break;
     case WeightKind::q4_k: STRIX_DOWN_CASE(q4_k); break;
@@ -936,6 +954,10 @@ void launch_wave_rows_gate_up(WeightKind kind, const Input* input, const std::ui
     case WeightKind::q4_k: STRIX_WAVE_GATE_UP_CASE(q4_k); break;
     case WeightKind::q5_k: STRIX_WAVE_GATE_UP_CASE(q5_k); break;
     case WeightKind::q8_0: STRIX_WAVE_GATE_UP_CASE(q8_0); break;
+    case WeightKind::h32_iq4_nl:
+        if (pair) STRIX_WAVE_GATE_UP_LAUNCH(2U, h32_iq4_nl, false);
+        else STRIX_WAVE_GATE_UP_LAUNCH(1U, h32_iq4_nl, false);
+        break;
     default: throw std::logic_error("moe-wave-rows gate/up kind outside wave_rows_kinds");
     }
 #undef STRIX_WAVE_GATE_UP_CASE
@@ -960,6 +982,10 @@ void launch_wave_rows_down(WeightKind kind, const float* slots, const std::uint3
     switch (kind) {
     case WeightKind::q5_1: STRIX_WAVE_DOWN_CASE(q5_1); break;
     case WeightKind::q8_0: STRIX_WAVE_DOWN_CASE(q8_0); break;
+    case WeightKind::h32_iq4_nl:
+        if (pair) STRIX_WAVE_DOWN_LAUNCH(2U, h32_iq4_nl, false);
+        else STRIX_WAVE_DOWN_LAUNCH(1U, h32_iq4_nl, false);
+        break;
     case WeightKind::q5_k: STRIX_WAVE_DOWN_CASE(q5_k); break;
     default: throw std::logic_error("moe-wave-rows down kind outside wave_rows_kinds");
     }
@@ -1020,7 +1046,8 @@ void launch_typed(
     // moe-wave-rows: the per-slot sequence as three launches over all slots (gate+up, activation, ordered down);
     // the slot workspace follows the incumbent's [2I gate/up | H accumulation | status] block (wave_rows_slots_offset).
     const bool wave_rows = config.wave_rows && !tensors.fused_gate_up &&
-        wave_rows_kinds(tensors.gate.manifest->ggml_type, tensors.up.manifest->ggml_type, tensors.down.manifest->ggml_type);
+        (moe_core::h32::paired(tensors.gate.manifest->ggml_type, tensors.up.manifest->ggml_type,
+                               tensors.down.manifest->ggml_type) || wave_rows_kinds(tensors.gate.manifest->ggml_type, tensors.up.manifest->ggml_type, tensors.down.manifest->ggml_type));
     if (wave_rows) {
         const bool dot2 = wave_rows_dot2(config, tensors);
         auto* slots = reinterpret_cast<float*>(temporary.address +
@@ -1187,6 +1214,7 @@ void exact_grouped_project(WeightKind kind, ExactAddr<const In> input, std::uint
     case WeightKind::bf16: STRIX_EXACT_CASE(bf16); break;
     case WeightKind::q8_0: STRIX_EXACT_CASE(q8_0); break;
     case WeightKind::iq4_nl: STRIX_EXACT_CASE(iq4_nl); break;
+    case WeightKind::h32_iq4_nl: STRIX_EXACT_CASE(h32_iq4_nl); break;
     case WeightKind::iq4_xs: STRIX_EXACT_CASE(iq4_xs); break;
     case WeightKind::q5_1: STRIX_EXACT_CASE(q5_1); break;
     case WeightKind::q4_k: STRIX_EXACT_CASE(q4_k); break;
@@ -4155,6 +4183,7 @@ struct Rng {
 std::uint32_t block_bytes(WeightKind k) {
     switch (k) {
     case WeightKind::q8_0: return static_cast<std::uint32_t>(sizeof(Q8Block));
+    case WeightKind::h32_iq4_nl: return static_cast<std::uint32_t>(sizeof(IQ4NLBlock));
     case WeightKind::q5_1: return static_cast<std::uint32_t>(sizeof(Q51Block));
     case WeightKind::q4_k: return static_cast<std::uint32_t>(sizeof(Q4KBlock));
     case WeightKind::q5_k: return static_cast<std::uint32_t>(sizeof(Q5KBlock));
@@ -4167,7 +4196,7 @@ std::vector<std::uint8_t> random_weights(WeightKind k, std::uint64_t bytes, Rng&
     std::vector<std::uint8_t> w(static_cast<std::size_t>(bytes));
     for (auto& b : w) b = static_cast<std::uint8_t>(rng.next() & 0xFFU);
     const auto block = block_bytes(k);
-    const auto halves = k == WeightKind::q8_0 ? 1U : 2U;
+    const auto halves = k == WeightKind::q8_0 || k == WeightKind::h32_iq4_nl ? 1U : 2U;
     for (std::uint64_t o = 0; o + block <= bytes; o += block)
         for (std::uint32_t h = 0; h < halves; ++h) {
             const auto bits = static_cast<std::uint16_t>(((rng.next() & 1U) << 15U) | (0x2C00U + (rng.next() % 0x0C00U)));
@@ -4192,7 +4221,9 @@ std::uint64_t differing(const std::vector<std::uint8_t>& a, const std::vector<st
 }
 template <typename Input>
 Result run_typed(const Case& c, Rng& rng) {
-    if (!wave_rows_kinds(c.gate_up_type, c.gate_up_type, c.down_type) || c.top_k == 0 || c.top_k > c.experts)
+    const bool rotated = moe_core::h32::paired(c.gate_up_type, c.gate_up_type, c.down_type);
+    if ((!rotated && !wave_rows_kinds(c.gate_up_type, c.gate_up_type, c.down_type)) ||
+        c.top_k == 0 || c.top_k > c.experts)
         throw std::invalid_argument("moe-wave-rows probe case outside the wave set");
     const auto gk = weight_kind(c.gate_up_type), dk = weight_kind(c.down_type);
     const auto gate_bytes = required_weight_bytes(gk, c.hidden, c.intermediate, c.experts);

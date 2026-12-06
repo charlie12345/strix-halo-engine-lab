@@ -146,23 +146,24 @@ struct Fixture {
             }
         }
     }
-    void enqueue(Mode mode, hipStream_t stream) const {
+    void enqueue(Mode mode, hipStream_t stream, unsigned live_rows = 0U) const {
+        const unsigned count = live_rows ? live_rows : rows;
         if (site == Site::gdn_input || site == Site::gdn_output) {
             std::vector<GdnKnownWindowProjectionView> x, y;
-            for (unsigned r = 0; r < rows; ++r) { x.push_back({input[r]->address, input[r]->bytes}); y.push_back({output[r]->address, output[r]->bytes}); }
+            for (unsigned r = 0; r < count; ++r) { x.push_back({input[r]->address, input[r]->bytes}); y.push_back({output[r]->address, output[r]->bytes}); }
             gdn_known_window_rows_projection_probe(site == Site::gdn_input ? GdnKnownWindowProjectionDirection::bf16_to_fp32 :
                 GdnKnownWindowProjectionDirection::fp32_to_bf16, x, {weights.address, weights.bytes}, y, width, outputs, stream,
                 mode == Mode::rows ? GdnKnownWindowRowsProbeMode::rows : mode == Mode::rows_a8 ? GdnKnownWindowRowsProbeMode::rows_a8 :
                 GdnKnownWindowRowsProbeMode::row_loop);
         } else if (site == Site::qsa_input || site == Site::qsa_output) {
             std::vector<HipQsaInputProjectionView> x, y;
-            for (unsigned r = 0; r < rows; ++r) { x.push_back({input[r]->address, input[r]->bytes}); y.push_back({output[r]->address, output[r]->bytes}); }
+            for (unsigned r = 0; r < count; ++r) { x.push_back({input[r]->address, input[r]->bytes}); y.push_back({output[r]->address, output[r]->bytes}); }
             launch_hip_qsa_rows_projection_probe(site == Site::qsa_input ? HipQsaRowsProjection::input : HipQsaRowsProjection::output,
                 mode == Mode::rows ? HipQsaRowsProbeMode::rows : mode == Mode::rows_a8 ? HipQsaRowsProbeMode::rows_a8 : HipQsaRowsProbeMode::row_loop,
                 x, {weights.address, weights.bytes}, y, width, outputs, stream);
         } else {
             std::vector<HipSharedQ8ProjectionView> x, y, g;
-            for (unsigned r = 0; r < rows; ++r) {
+            for (unsigned r = 0; r < count; ++r) {
                 x.push_back({input[r]->address, input[r]->bytes}); y.push_back({output[r]->address, output[r]->bytes});
                 if (site == Site::shared_down) g.push_back({gate[r]->address, gate[r]->bytes});
             }
@@ -173,9 +174,9 @@ struct Fixture {
                 x, {weights.address, weights.bytes}, g, y, width, outputs, stream);
         }
     }
-    std::vector<std::vector<std::uint8_t>> run(Mode mode, hipStream_t stream) const {
+    std::vector<std::vector<std::uint8_t>> run(Mode mode, hipStream_t stream, unsigned live_rows = 0U) const {
         for (const auto& y : output) y->poison(stream);
-        enqueue(mode, stream);
+        enqueue(mode, stream, live_rows);
         check(hipStreamSynchronize(stream), "complete projection");
         std::vector<std::vector<std::uint8_t>> result;
         for (const auto& y : output) result.push_back(y->download());
@@ -188,11 +189,11 @@ struct Fixture {
 };
 
 void exact_case(hipStream_t stream, Site site, unsigned rows, std::uint32_t width, std::uint32_t outputs, unsigned flavors,
-    std::uint32_t& cases) {
-    Fixture f(site, rows, width, outputs);
+    std::uint32_t& cases, unsigned panel_rows = 0U) {
+    Fixture f(site, panel_rows ? panel_rows : rows, width, outputs);
     for (unsigned flavor = 0; flavor < flavors; ++flavor) {
         f.prepare(flavor);
-        const auto expected = f.run(Mode::row_loop, stream);
+        const auto expected = f.run(Mode::row_loop, stream, rows);
         for (unsigned repeat = 0; repeat < 2U; ++repeat) {
             const auto actual = f.run(Mode::rows, stream);
             for (unsigned r = 0; r < rows; ++r)
@@ -211,6 +212,28 @@ void exact_case(hipStream_t stream, Site site, unsigned rows, std::uint32_t widt
         if (!flavor && rows > 1U) require(expected[0] != expected[1], "degenerate row fixture");
         ++cases;
     }
+}
+
+void verify_window_cases(hipStream_t stream) {
+    // Qwen4 geometry. Input groups use one synthetic Q8 matrix with the
+    // combined output extent. The execution trace covers the real grouping.
+    constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, sites.size()> shapes{{
+        {2048U, 12352U}, {4096U, 2048U}, {2048U, 9216U}, {4096U, 2048U},
+        {2048U, 1024U}, {512U, 2048U}}};
+    std::uint32_t cases = 0;
+    for (std::size_t i = 0; i < sites.size(); ++i) {
+        const auto site = sites[i];
+        const auto [width, outputs] = shapes[i];
+        for (unsigned rows = 1U; rows <= 8U; ++rows) {
+            const bool gdn = site == Site::gdn_input || site == Site::gdn_output;
+            // The QSA/shared window bindings admit 1/2/4/8 here. Higher slots
+            // have distinct scratch and outputs. Only active rows are compared.
+            const unsigned panel = gdn ? rows : std::bit_ceil(rows);
+            exact_case(stream, site, rows, width, outputs, 1U, cases, panel);
+            exact_case(stream, site, rows, 288U, 17U, 2U, cases, panel);
+        }
+    }
+    std::cout << "Q8 verify window memcmp PASS " << cases << " cases, live rows 1..8\n";
 }
 // Six-bit Q8_0 weights through their registered Q6P32 copy: the same bits as the
 // Q8_0 rows kernel. The Q8_0 tensor is poisoned before the Q6P32 run, so an
@@ -292,6 +315,38 @@ float median_us(const Fixture& f, Mode mode, bool cold, const Buffer& flush, hip
     std::sort(samples.begin(), samples.end());
     return samples[samples.size() / 2U];
 }
+
+void shared_down_short_k_fixture(hipStream_t stream) {
+    int device = -1;
+    hipDeviceProp_t properties{};
+    char pci[32]{};
+    check(hipGetDevice(&device), "short K fixture current device");
+    check(hipGetDeviceProperties(&properties, device), "short K fixture device properties");
+    check(hipDeviceGetPCIBusId(pci, sizeof(pci), device), "short K fixture PCI address");
+    std::cout << "shared down short K: " << properties.name << ' ' << properties.gcnArchName
+              << " PCI " << pci << " requested=" << strix::envcfg::flag("STRIX_Q8_ROWS_SHORT_K", false) << '\n';
+
+    constexpr unsigned width = 512U, outputs = 2048U;
+    constexpr std::array<unsigned, 4> row_counts{1U, 2U, 4U, 8U};
+    std::uint32_t cases = 0;
+    for (const auto rows : row_counts)
+        for (const unsigned n : {1U, 7U, 33U, outputs})
+            exact_case(stream, Site::shared_down, rows, width, n, 4U, cases);
+    std::cout << "shared down short K: " << cases << " cases match independent row launches bitwise\n";
+    if (!strix::envcfg::flag("STRIX_Q8_ROWS_BENCH", false)) return;
+
+    Buffer flush(256ULL << 20U);
+    check(hipMemset(reinterpret_cast<void*>(flush.address), 1, flush.bytes), "init short K fixture flush");
+    for (const auto rows : row_counts) {
+        Fixture f(Site::shared_down, rows, width, outputs);
+        f.prepare(0U);
+        const auto warm = median_us(f, Mode::rows, false, flush, stream);
+        const auto cold = median_us(f, Mode::rows, true, flush, stream);
+        std::cout << "rows=" << rows << " weight_bytes=" << f.weights.bytes
+                  << " warm_event_us=" << warm << " cold_event_us=" << cold << '\n';
+    }
+}
+
 struct SingleDecodeSetting {
     core::iu4_rows::ExecutionPolicy value = core::iu4_rows::execution_policy();
     core::iu4_rows::SingleDecodePolicy policy() const {
@@ -588,6 +643,16 @@ void wide_bench(hipStream_t stream) {
 int main() try {
     hipStream_t stream = nullptr;
     check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "create stream");
+    if (strix::envcfg::flag("STRIX_Q8_ROWS_VERIFY_FIXTURE", false)) {
+        verify_window_cases(stream);
+        check(hipStreamDestroy(stream), "destroy stream");
+        return 0;
+    }
+    if (strix::envcfg::flag("STRIX_SHARED_DOWN_SHORT_K_FIXTURE", false)) {
+        shared_down_short_k_fixture(stream);
+        check(hipStreamDestroy(stream), "destroy stream");
+        return 0;
+    }
     if (strix::envcfg::flag("STRIX_Q8_ROWS_ONFLY_ROW_INVARIANCE", false)) {
         onfly_row_invariance(stream);
         check(hipStreamDestroy(stream), "destroy stream");

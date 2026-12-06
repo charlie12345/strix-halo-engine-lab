@@ -195,7 +195,7 @@ raw-getenv apps/hip_decode_options.hpp 25
 raw-getenv apps/hip_decode_token_main.cpp 41
 raw-getenv apps/hip_mtp_decode_bridge.hpp 38
 raw-getenv apps/hip_prefix_state_cache.hpp 4
-raw-getenv apps/hip_qwen_prefill_mtp_handoff.inc 6
+raw-getenv apps/hip_qwen_prefill_mtp_handoff.inc 4
 raw-getenv apps/hy4_rank_main.cpp 2
 raw-getenv apps/minimax_rank_main.cpp 59
 raw-getenv apps/prefix_state_cache_identity.hpp 4
@@ -303,7 +303,7 @@ raw-getenv src/gemma4/prefill/prefill.hpp 1
 raw-getenv src/gemma4/prefill/target.hip 6
 raw-getenv src/glm/attn/glm_attn_fast.hip 6
 raw-getenv src/glm/attn/glm_attn_tierb.hip 4
-raw-getenv src/glm/engine/engine.hip 20
+raw-getenv src/glm/engine/engine.hip 19
 raw-getenv src/glm/engine/glm_fast_attn.hip 1
 raw-getenv src/glm/engine/glm_fast_i4_pack.hpp 3
 raw-getenv src/glm/engine/glm_lib.hpp 6

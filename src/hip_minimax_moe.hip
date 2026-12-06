@@ -60,9 +60,10 @@ __device__ inline float widen_exchange_word(Word word) {
     else return static_cast<float>(word);
 }
 
-template <unsigned Ilp, bool Sum = false, bool Split = false, bool Half = false, bool Bf16 = false>
+template <unsigned Ilp, bool Sum = false, bool Split = false, bool Half = false, bool Bf16 = false, unsigned BlockBits = 0>
 __global__ __launch_bounds__(kNormThreads) void post_exchange_kernel(PostExchangeView v) {
     static_assert(!(Half && (Sum || Split)), "binary16 partials cannot be folded or split");
+    static_assert(BlockBits == 0 || (Ilp == 2 && !Sum && !Split && !Half));
     __shared__ __attribute__((aligned(16))) float hs[kHidden];  // 16-byte aligned: mode 2 stages float4 rows here
     __shared__ __attribute__((aligned(16))) float ys[kHidden];
     __shared__ float part[kNormThreads];
@@ -87,8 +88,8 @@ __global__ __launch_bounds__(kNormThreads) void post_exchange_kernel(PostExchang
         __syncthreads();
     }
     float* h = v.h + static_cast<std::size_t>(r) * kHidden;
-    const float* p0 = Half ? nullptr : v.part0 + static_cast<std::size_t>(r) * kHidden;
-    const float* p1 = Sum || Half ? nullptr : v.part1 + static_cast<std::size_t>(r) * kHidden;
+    const float* p0 = Half || BlockBits != 0 ? nullptr : v.part0 + static_cast<std::size_t>(r) * kHidden;
+    const float* p1 = Sum || Half || BlockBits != 0 ? nullptr : v.part1 + static_cast<std::size_t>(r) * kHidden;
     [[maybe_unused]] SplitRow s0{}, s1{};
     if constexpr (Split) {
         s0 = split_row(v.part0, r, v.rows, v.split_head);
@@ -104,7 +105,16 @@ __global__ __launch_bounds__(kNormThreads) void post_exchange_kernel(PostExchang
         // reduction barriers; each hs[j] is read and then written by the same thread.
         const auto* p0v = reinterpret_cast<const float4*>(p0);
         const auto* p1v = reinterpret_cast<const float4*>(p1);
-        if constexpr (Half) {
+        if constexpr (BlockBits != 0) {
+            using namespace strix::dist::block_partials;
+            static_assert(kHidden % kValues == 0);
+            constexpr unsigned packets = kHidden / kPacketValues;
+            for (unsigned k = t; k < packets; k += kNormThreads) {
+                const std::size_t packet = std::size_t{r} * packets + k;
+                strix::xport::hip::widen_block_packet<BlockBits>(v.part0, packet, hs + k * kPacketValues);
+                strix::xport::hip::widen_block_packet<BlockBits>(v.part1, packet, ys + k * kPacketValues);
+            }
+        } else if constexpr (Half) {
             const auto* h0v = reinterpret_cast<const uint4*>(q0);
             const auto* h1v = reinterpret_cast<const uint4*>(q1);
             for (unsigned k = t; k < kHidden / 8U; k += kNormThreads) {
@@ -118,7 +128,7 @@ __global__ __launch_bounds__(kNormThreads) void post_exchange_kernel(PostExchang
                 }
             }
         }
-        for (unsigned k = t; !Half && k < kHidden / 4U; k += kNormThreads) {
+        for (unsigned k = t; !Half && BlockBits == 0 && k < kHidden / 4U; k += kNormThreads) {
             if constexpr (Split) {  // a float4 never straddles the head boundary (head % 4 == 0)
                 const float4 x0 = *reinterpret_cast<const float4*>(s0.at(4U * k));
                 if constexpr (Sum) {
@@ -422,13 +432,16 @@ __global__ __launch_bounds__(256) void router_f16_kernel(const float* w, _Float1
 }  // namespace
 
 void enqueue_post_exchange(const PostExchangeView& v, hipStream_t stream) {
-    if (v.ilp) {  // the loads-first form needs h disjoint from both partials (it reads them all before writing h)
+    if (v.ilp || v.block_bits != 0) {  // the loads-first form needs h disjoint from both partials
         const auto* hb = reinterpret_cast<const char*>(v.h);
         const auto* he = hb + std::size_t{v.rows} * kHidden * sizeof(float);
         for (const float* p : {v.part0, v.part1}) {
             if (p == nullptr) continue;  // folded exchange: one slot
             const auto* pb = reinterpret_cast<const char*>(p);
-            const auto* pe = pb + std::size_t{v.rows} * kHidden * sizeof(float);
+            const auto elems = std::size_t{v.rows} * kHidden;
+            const auto bytes = v.block_bits == 0 ? elems * sizeof(float) : strix::dist::block_partials::blocks(elems) *
+                (strix::dist::block_partials::kScaleBytes + v.block_bits * strix::dist::block_partials::kValues / 8);
+            const auto* pe = pb + bytes;
             if (pb < he && hb < pe) throw std::invalid_argument("minimax post-exchange: ilp form with h overlapping a partial");
         }
     }
@@ -436,7 +449,20 @@ void enqueue_post_exchange(const PostExchangeView& v, hipStream_t stream) {
         throw std::invalid_argument("minimax post-exchange: ilp mode 2 needs 16-byte aligned partials");
     if (v.bf16_parts && !v.half_parts) throw std::invalid_argument("minimax post-exchange: invalid BF16 partials");
     if (v.half_parts && v.split_head != 0) throw std::invalid_argument("minimax post-exchange: 16-bit partials cannot use split frames");
-    if (v.half_parts) {
+    if (v.block_bits != 0) {
+        if (v.half_parts || v.split_head != 0 || v.part0 == nullptr || v.part1 == nullptr)
+            throw std::invalid_argument("minimax post-exchange: block partials require both packed slots and a complete frame");
+        const auto launch = [&]<unsigned Bits>() {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (post_exchange_kernel<2, false, false, false, false, Bits>),
+                                 dim3(v.rows), dim3(kNormThreads), 0, stream, v);
+        };
+        switch (v.block_bits) {
+        case 8: launch.template operator()<8>(); break;
+        case 6: launch.template operator()<6>(); break;
+        case 4: launch.template operator()<4>(); break;
+        default: throw std::invalid_argument("minimax post-exchange: unsupported block width");
+        }
+    } else if (v.half_parts) {
         if (v.part0 == nullptr || v.part1 == nullptr) throw std::invalid_argument("minimax post-exchange: 16-bit partials need both slots");
         if (v.bf16_parts) {
             if (v.ilp == 2) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (post_exchange_kernel<2, false, false, true, true>), dim3(v.rows), dim3(kNormThreads), 0, stream, v);

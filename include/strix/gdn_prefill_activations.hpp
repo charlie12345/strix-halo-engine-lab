@@ -42,6 +42,14 @@ inline CompactActivations compact_activations(float* qkv, std::uint64_t stride, 
     return {raw, raw + conv_width, stride * 2U};
 }
 
+// Two adjacent BF16 values packed in one 32-bit word as loaded from the compact rows (lower address = low half).
+// The lanes kernel keeps prefetched value quads as two such words and widens them only when it writes the stage,
+// so a quad holds two registers between the load and the commit. Widening is bf16_to_float of each half (exact).
+STRIX_GDN_ACT_INLINE float widen_bf16_low(std::uint32_t pair) noexcept { return __builtin_bit_cast(float, pair << 16U); }
+STRIX_GDN_ACT_INLINE float widen_bf16_high(std::uint32_t pair) noexcept {
+    return __builtin_bit_cast(float, pair & 0xffff0000U);
+}
+
 struct StridedRows {
     float* qkv; float* z; float* beta; float* gate; float* core; std::uint64_t stride;
     CompactActivations compact{};

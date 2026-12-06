@@ -102,6 +102,15 @@ inline constexpr double swiglu_limit = 0x1.4p+3 /* 10 */;
 inline constexpr std::string_view topk_method = "noaux_tc";
 } // namespace moe
 namespace multi_device {
+namespace forms {
+namespace hybrid_ep_tp {
+inline constexpr std::string_view components[] = {"moe"};
+inline constexpr std::string_view expert_partition = "expert_ids";
+inline constexpr std::string_view expert_schedule = "route-balanced";
+inline constexpr std::int64_t ranks = 2;
+inline constexpr std::string_view wire = "reference";
+} // namespace hybrid_ep_tp
+} // namespace forms
 namespace legacy_env {
 inline constexpr std::string_view STRIX_DS41_EXPERT_SLOTS = "forms.tensor.expert_partition";
 inline constexpr std::string_view STRIX_DS41_EXPERT_TP = "forms.tensor.expert_partition";
@@ -122,6 +131,7 @@ inline constexpr std::int64_t top_k = 6;
 inline constexpr std::int64_t vocab_units = 129280;
 inline constexpr std::int64_t width = 5120;
 } // namespace partition
+inline constexpr std::int64_t version = 1;
 } // namespace multi_device
 inline constexpr std::string_view name = "deepseek-v4.1-flash";
 namespace presets {

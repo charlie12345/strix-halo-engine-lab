@@ -52,12 +52,15 @@ __global__ void publish_kernel(std::uint64_t* flag, std::uint64_t sequence) {
 
 constexpr unsigned kCopyMaxBlocks = 512;
 
-// Each block packs its share of the FP32 partial into the 16-bit TX format.
-// Count finite inputs rounded to infinity before the last block publishes.
+// Count invalid packed inputs before the last block publishes.
 template<ExchangeFormat Format>
-__global__ __launch_bounds__(hip::kCopyThreads) void pack_half_publish_kernel(void* dst, const float* src, std::size_t elems,
+__global__ __launch_bounds__(hip::kCopyThreads) void pack_publish_kernel(void* dst, const float* src, std::size_t elems,
                                                                         unsigned* overflow, ProducerTarget target) {
-    if (hip::pack_half_grid<Format>(dst, src, elems))
+    constexpr auto bits = exchange_block_bits(Format);
+    bool invalid;
+    if constexpr (bits != 0) invalid = hip::pack_block_grid<bits>(dst, src, elems);
+    else invalid = hip::pack_half_grid<Format>(dst, src, elems);
+    if (invalid)
         __hip_atomic_fetch_add(overflow, 1U, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
     publish(target, gridDim.x);
 }
@@ -235,28 +238,36 @@ void HipBulkChannel<Traits, OptionsType>::send_copy(const void* local, std::size
 }
 
 template<class Traits, class OptionsType>
-void HipBulkChannel<Traits, OptionsType>::send_pack_half(const float* local, std::size_t elems, const Tag& tag, ExchangeFormat format) {
+void HipBulkChannel<Traits, OptionsType>::send_packed(const float* local, std::size_t elems, const Tag& tag, ExchangeFormat format) {
     using Format = ExchangeFormat;
-    if (format != Format::f16 && format != Format::bf16)
-        throw std::invalid_argument(error_message("packed message requires f16 or bf16"));
+    const bool block_format = exchange_block_bits(format) != 0;
+    if (format != Format::f16 && format != Format::bf16 && !block_format)
+        throw std::invalid_argument(error_message("packed message requires a packed exchange format"));
     check();
-    const std::size_t bytes = elems * 2;
-    if (bytes == 0 || bytes > options_.capacity || elems % 8 != 0)
-        throw std::invalid_argument(error_message("packed message size outside 1..capacity or not a multiple of 8 elements"));
+    const std::size_t bytes = exchange_payload_bytes(format, 1, elems);
+    if (bytes == 0 || bytes > options_.capacity || (!block_format && elems % 8 != 0))
+        throw std::invalid_argument(error_message("packed message size or alignment outside the format contract"));
     if (tag.slab_bytes != 0) throw std::invalid_argument(error_message("slabs require complete FP32 rows"));
     void* dst = tx();
     const std::uint64_t s = next_ + 1;
+    const auto threads = block_format ? dist::block_partials::blocks(elems) * dist::block_partials::kPackets : elems / 8;
     const unsigned blocks =
-        static_cast<unsigned>(std::clamp<std::size_t>((elems / 8 + hip::kCopyThreads - 1) / hip::kCopyThreads, 1, kCopyMaxBlocks));
+        static_cast<unsigned>(std::clamp<std::size_t>((threads + hip::kCopyThreads - 1) / hip::kCopyThreads, 1, kCopyMaxBlocks));
     auto* const overflow = reinterpret_cast<unsigned*>(flags_dev_ + kOverflowWord);
     const ProducerTarget target{flags_dev_ + kTxFlag, counter_dev_, s};
-    if (format == Format::bf16)
-        hipLaunchKernelGGL((pack_half_publish_kernel<Format::bf16>), dim3(blocks), dim3(hip::kCopyThreads), 0,
+    const auto launch = [&]<Format F>() {
+        hipLaunchKernelGGL((pack_publish_kernel<F>), dim3(blocks), dim3(hip::kCopyThreads), 0,
                            options_.stream, dst, local, elems, overflow, target);
-    else
-        hipLaunchKernelGGL((pack_half_publish_kernel<Format::f16>), dim3(blocks), dim3(hip::kCopyThreads), 0,
-                           options_.stream, dst, local, elems, overflow, target);
-    bulk_hip_check<Traits>(hipGetLastError(), "half pack kernel");
+    };
+    switch (format) {
+    case Format::f16: launch.template operator()<Format::f16>(); break;
+    case Format::bf16: launch.template operator()<Format::bf16>(); break;
+    case Format::i8b64: launch.template operator()<Format::i8b64>(); break;
+    case Format::i6b64: launch.template operator()<Format::i6b64>(); break;
+    case Format::i4b64: launch.template operator()<Format::i4b64>(); break;
+    default: throw std::logic_error(error_message("unsupported packed format"));
+    }
+    bulk_hip_check<Traits>(hipGetLastError(), "partial pack kernel");
     post_job(s, bytes, tag);
 }
 

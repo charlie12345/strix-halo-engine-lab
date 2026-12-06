@@ -1906,9 +1906,17 @@ void gdn_prefill_lanes_kernel(GdnPrefillRows rows, std::uint32_t count, float* s
     const auto column_base = static_cast<std::uint32_t>(blockIdx.x) % blocks * Columns, column = column_base + local;
     const auto key_width = key_heads * 128U, key_offset = value_head % key_heads * 128U;
     const auto value_offset = key_width * 2U + value_head * 128U + column_base;
-    // Compact keeps the prefetched value rows as BF16 bits (half the registers) and widens them at the commit.
+    // Compact keeps the prefetched value rows as packed BF16 pairs (two registers per quad, never unpacked before the
+    // commit) and widens them when it writes the stage. Its value rows are read from one hoisted base and pitch, so the
+    // FP32 qkv base is the only other row base live across the recurrence.
     float4 key_query[KeyQuads];
-    std::conditional_t<Compact, ushort4, float4> values[ValueQuads];
+    std::conditional_t<Compact, uint2, float4> values[ValueQuads];
+    [[maybe_unused]] const std::uint16_t* compact_values = nullptr;
+    [[maybe_unused]] std::uint64_t compact_pitch = 0;
+    if constexpr (Compact) {
+        compact_values = rows.compact.qkv + value_offset;
+        compact_pitch = rows.compact.stride;
+    }
     float scalar = 0.0F;
     const auto fetch = [&](std::uint32_t first) {
 #pragma unroll
@@ -1924,7 +1932,7 @@ void gdn_prefill_lanes_kernel(GdnPrefillRows rows, std::uint32_t count, float* s
             if (q < Chunk * Columns / 4U) {
                 // FP32 form: the incumbent address expression (same schedule and register allocation as before Compact).
                 if constexpr (Compact)
-                    values[i] = *reinterpret_cast<const ushort4*>(rows.compact.qkv_row(first + row) + value_offset + q % (Columns / 4U) * 4U);
+                    values[i] = *reinterpret_cast<const uint2*>(compact_values + (first + row) * compact_pitch + q % (Columns / 4U) * 4U);
                 else
                     values[i] = *reinterpret_cast<const float4*>(rows.qkv + (first + row) * rows.stride + value_offset +
                         q % (Columns / 4U) * 4U);
@@ -1949,7 +1957,8 @@ void gdn_prefill_lanes_kernel(GdnPrefillRows rows, std::uint32_t count, float* s
             if (q < Chunk * Columns / 4U) {
                 if constexpr (Compact)
                     *reinterpret_cast<float4*>(&s.value[q / (Columns / 4U)][q % (Columns / 4U) * 4U]) = make_float4(
-                        bf16_to_float(values[i].x), bf16_to_float(values[i].y), bf16_to_float(values[i].z), bf16_to_float(values[i].w));
+                        gdn_prefill::widen_bf16_low(values[i].x), gdn_prefill::widen_bf16_high(values[i].x),
+                        gdn_prefill::widen_bf16_low(values[i].y), gdn_prefill::widen_bf16_high(values[i].y));
                 else
                     *reinterpret_cast<float4*>(&s.value[q / (Columns / 4U)][q % (Columns / 4U) * 4U]) = values[i];
             }
@@ -4742,7 +4751,8 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
                 in.output[1][r] = strided.compact.z_row(first_tile * 8U + r);
             }
         }
-        q8_rows::launch_prefill(in, config.dense_a8_projections, config.dense_f16_prefill, stream, false, config.dense_g64_prefill || config.prefill_g64_in);
+        q8_rows::launch_prefill(in, config.dense_a8_projections, config.dense_f16_prefill, stream, false, config.dense_g64_prefill || config.prefill_g64_in,
+            q8_rows::prefill_operand_form(config.prefill_q8_bf16));
         check_hip(hipGetLastError(), "GDN prefill Q8 input projection launch");
     };
     // Dense A8 with 256-row output launches over whole 256-row steps: the gated RMSNorm quantizes the out
@@ -4792,7 +4802,8 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
                 return;
             }
         }
-        q8_rows::launch_prefill(out, config.dense_a8_projections, config.dense_f16_prefill, stream, false, config.dense_g64_prefill || config.prefill_g64_out);
+        q8_rows::launch_prefill(out, config.dense_a8_projections, config.dense_f16_prefill, stream, false, config.dense_g64_prefill || config.prefill_g64_out,
+            q8_rows::prefill_operand_form(config.prefill_q8_bf16));
         check_hip(hipGetLastError(), "GDN prefill Q8 output projection launch");
     };
     static const std::uint32_t dense_rows_env = [] {
@@ -4829,7 +4840,7 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
             in.output0[1] = reinterpret_cast<unsigned char*>(strided.compact.z_row(t * 8U));
         }
         in.output_stride = sq;
-        q8_rows::launch_dense_f16(in, stream, false);
+        q8_rows::launch_dense_f16(in, stream, false, q8_rows::prefill_operand_form(config.prefill_q8_bf16));
         check_hip(hipGetLastError(), "GDN prefill strided input projection launch");
         return true;
     };
@@ -4839,7 +4850,7 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
     // STRIX_QPF2K_DENSE=1: every row the launches below would give to launch_dense_f16 (launches of >= 32 rows: all rows
     // when the count is a multiple of 32 and the widths reach 32) runs in one q8_rows::tiled launch per projection, same
     // bits; anything else keeps the launches below.
-    const bool tiled_rows = config.dense_f16_prefill && !config.dense_g64_prefill && wide >= 32U && count % 32U == 0U &&
+    const bool tiled_rows = config.dense_f16_prefill && !config.prefill_q8_bf16 && !config.dense_g64_prefill && wide >= 32U && count % 32U == 0U &&
         count >= q8_rows::tiled::min_rows();
     // Causal core. STRIX_GDN_PREFILL_ROWS=0 keeps the per-tile gates and the serial prepare/recurrence/norm
     // kernels; STRIX_GDN_PREFILL_CHECK=1 runs both on the same inputs and compares every written byte.

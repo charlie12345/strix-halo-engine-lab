@@ -142,6 +142,6 @@ void enqueue_ple_bf16_projection_rows(bool rows_form, const std::uint16_t* input
 void enqueue_ple_tail(bool rows_form,float* keys,const float* values,const std::uint16_t* input,std::uint32_t input_stride,
     std::uint16_t* output,std::uint32_t output_stride,std::uint16_t* conv_state,const void* norm_key,const void* norm_query,
     const void* norm_conv,const void* conv,bool bf16_weights,std::uint32_t rows,std::uint32_t hidden_size,std::uint32_t hc_count,
-    std::uint32_t kernel_size,std::uint32_t ngram_size,float epsilon,float* scratch,void* stream);
+    std::uint32_t kernel_size,std::uint32_t ngram_size,float epsilon,float* scratch,void* stream, bool fuse_value_norm = false);
 }
 }  // namespace strix

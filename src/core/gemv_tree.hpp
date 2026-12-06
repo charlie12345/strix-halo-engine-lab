@@ -41,4 +41,53 @@ __global__ void rows_kernel(const typename Binding::Input* input, const void* we
     }
 }
 
+// rows_kernel for R activation rows of one weight matrix (input row r at input + r * input_stride, output row r at
+// output + r * output_stride): each block loads its weight row once and runs, per activation row, the leaves and the
+// tree of gemv_tree.inc (sum = sum + activation * weight from +0 in ascending feature order per lane, then strides
+// Threads / 2 .. 1). Every output therefore equals rows_kernel's for that row; only the weight traffic is shared.
+template <class Binding, unsigned R>
+__global__ void multi_rows_kernel(const typename Binding::Input* input, std::uint32_t input_stride, const void* weights,
+                                  std::uint32_t input_width, std::uint32_t output_width, typename Binding::Output* output,
+                                  std::uint32_t output_stride) {
+    static_assert(R >= 1U && R <= 4U, "multi_rows_kernel keeps at most four rows in registers");
+    const auto out = static_cast<std::uint32_t>(blockIdx.x);
+    if (out >= output_width) {
+        return;
+    }
+    __shared__ float scratch[R][Binding::threads];
+    float sum[R];
+#pragma unroll
+    for (unsigned r = 0; r < R; ++r) {
+        sum[r] = 0.0F;
+    }
+    for (std::uint32_t feature = static_cast<std::uint32_t>(threadIdx.x); feature < input_width;
+         feature += Binding::threads) {
+        const float weight = Binding::weight(weights, input_width, out, feature);
+#pragma unroll
+        for (unsigned r = 0; r < R; ++r) {
+            sum[r] += Binding::activation(input + static_cast<std::uint64_t>(r) * input_stride, feature) * weight;
+        }
+    }
+#pragma unroll
+    for (unsigned r = 0; r < R; ++r) {
+        scratch[r][threadIdx.x] = sum[r];
+    }
+    __syncthreads();
+    for (std::uint32_t stride = Binding::threads / 2U; stride > 0; stride >>= 1U) {
+        if (threadIdx.x < stride) {
+#pragma unroll
+            for (unsigned r = 0; r < R; ++r) {
+                scratch[r][threadIdx.x] += scratch[r][threadIdx.x + stride];
+            }
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+#pragma unroll
+        for (unsigned r = 0; r < R; ++r) {
+            output[static_cast<std::uint64_t>(r) * output_stride + out] = Binding::finish(scratch[r][0]);
+        }
+    }
+}
+
 }  // namespace strix::core::gemv_tree

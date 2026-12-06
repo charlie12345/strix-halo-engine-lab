@@ -316,6 +316,15 @@ def test_engine_prompt_commands():
                       all(commands[i][1] == "STRIX_MOE_ROUTES_IN=" + ref for i in (1, 3)),
                       "null replay and candidate replay use the native reference recording")
 
+        turbo = io.StringIO()
+        with contextlib.redirect_stdout(turbo):
+            check(gc.main(base + ["--turbo-candidate", "--prompt-route"]) == 0, "TURBO commands generated")
+        replay, free = [shlex.split(line) for line in turbo.getvalue().splitlines()]
+        check(all(cmd[cmd.index("--profile") + 1] == "turbo" and "--teacher-forced-score=prompt" in cmd
+                  for cmd in (replay, free)), "TURBO arms explicitly select the tiled TURBO capture")
+        check(replay[1].endswith(".REF.rte") and free[1].endswith(".TURBOF.rte"),
+              "TURBO replay binds the reference and the free arm records its routes")
+
 
 def main():
     test_engine_prompt_commands()

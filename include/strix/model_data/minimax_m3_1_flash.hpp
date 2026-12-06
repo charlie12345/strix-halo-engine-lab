@@ -75,6 +75,15 @@ inline constexpr bool selection_bias = true;
 inline constexpr std::int64_t top_k = 4;
 } // namespace moe
 namespace multi_device {
+namespace forms {
+namespace hybrid_ep_tp {
+inline constexpr std::string_view components[] = {"moe"};
+inline constexpr std::string_view expert_partition = "expert_ids";
+inline constexpr std::string_view expert_schedule = "route-balanced";
+inline constexpr std::int64_t ranks = 2;
+inline constexpr std::string_view wire = "reference";
+} // namespace hybrid_ep_tp
+} // namespace forms
 namespace legacy_env {
 inline constexpr std::string_view STRIX_MM_PF_GROUP = "forms.layers.window_rows";
 inline constexpr std::string_view STRIX_MM_PF_MOE_GROUP = "forms.layers.window_rows";
@@ -98,6 +107,7 @@ inline constexpr std::int64_t top_k = 4;
 inline constexpr std::int64_t vocab_units = 200064;
 inline constexpr std::int64_t width = 6144;
 } // namespace partition
+inline constexpr std::int64_t version = 1;
 } // namespace multi_device
 inline constexpr std::string_view name = "minimax-m3.1-flash";
 namespace pair {

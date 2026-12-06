@@ -4,6 +4,7 @@
 #include "strix/hip_runtime_launchers.hpp"
 #include "strix/launch_dispatch.hpp"
 
+#include <functional>
 #include <cstdint>
 #include <atomic>
 #include <memory>
@@ -34,6 +35,8 @@ struct HipHyperMixArithmeticStats {
     std::atomic<std::uint64_t> materialized_norm_submissions{0};
 };
 
+class HipHcDownBank;
+
 struct HipHyperMixLauncherConfig {
     std::uint32_t hidden_size = 0;
     std::uint32_t hc_count = 0;
@@ -59,6 +62,8 @@ struct HipHyperMixLauncherConfig {
     bool prefetch_hc_projection_next_tile = false;
     // fast-prefill-f16wmma-v1: the wide prefill rows run the FP16 WMMA projection/output kernels (prefill only).
     bool fast_prefill_wmma = false;
+    bool prefill_q8_bf16 = false;
+    std::shared_ptr<const HipHcDownBank> prefill_down_i8;
     HipActivationStorage activation =
         HipActivationStorage::bf16;
     // Storage of the HC streams read by this mixer when it differs from `activation` (the stored output row):
@@ -69,6 +74,10 @@ struct HipHyperMixLauncherConfig {
     bool fp32_router_copy = false;
     std::shared_ptr<HipHyperMixArithmeticStats> arithmetic_stats;
 };
+
+// Called on the eager prefill owner's setup stream. Tail owners share the model's bank.
+std::shared_ptr<const HipHcDownBank> prepare_hyper_mix_down_i8(const ExecutionRuntimeResources& resources,
+    const HipHyperMixLauncherConfig& config, std::uint32_t rows);
 
 void register_hip_hyper_mix_kernel_variant(
     const ModelContract& model,
@@ -133,11 +142,13 @@ void hyper_mix_known_prefill_rows_launch(std::span<const ExecutionDispatchContex
 // streams (and, with combine_rows non-empty, the MoE-combine rows step whose output that inject reads) folded into the
 // HC normalisation (one kernel), then the HC projection and output kernels. Streams, combined rows and every HC output
 // are the bytes of the separate launches (STRIX_QPF2K_HC_CHECK=1 compares them). Returns false, with nothing enqueued,
-// when the views are not uniformly strided, do not chain or alias (the caller then launches the steps itself).
+// when the views are not uniformly strided, do not chain or conflict. A capability owner supplies private scratch
+// when the arena's normalized workspace overlaps an input. An unavailable workspace declines the fold.
 bool hyper_mix_prefill_fold_enabled(bool combine);
 bool hyper_mix_known_prefill_rows_launch_folded(std::span<const ExecutionDispatchContext> combine_rows,
     std::span<const ExecutionDispatchContext> inject_rows, std::span<const ExecutionDispatchContext> rows,
-    const HipHyperMixLauncherConfig& config, const HipElementwiseLauncherConfig& elementwise);
+    const HipHyperMixLauncherConfig& config, const HipElementwiseLauncherConfig& elementwise,
+    const std::function<float*(std::uint64_t)>& reserve_workspace = {});
 std::uint64_t hip_hyper_mix_testing_prefill_folds();
 
 class HipHyperMixLauncherBundle {

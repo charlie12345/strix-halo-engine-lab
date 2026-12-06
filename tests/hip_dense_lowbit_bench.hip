@@ -103,6 +103,7 @@ Packed pack(wd::Format format, const std::vector<std::uint16_t>& bits, unsigned 
     case wd::Format::e4m3_b128:  // FP8, MXFP4 and SP2 row formats of the ERNIE bindings: not columns of this bench
     case wd::Format::mxfp4_b32:
     case wd::Format::sp2_b32:
+    case wd::Format::bf16_band128:  // lossless banded BF16: its own fixture (hip_bf16_band_rows_fixture.hip)
         std::exit(3);
     }
     return p;

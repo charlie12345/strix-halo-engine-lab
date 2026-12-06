@@ -73,6 +73,12 @@ static_assert(msa_flash_policy(kMsaFlashLayers) != nullptr &&
               "the bundle member's policy id names the bundle's layer set");
 
 // Bundle selection is requested provenance; only effective members enter agreement.
+inline constexpr xport::BlockExchangeCapability kBlockPrefillFormats[] = {
+    {xport::ExchangeFormat::i8b64, profile::Name::turbo},
+    {xport::ExchangeFormat::i6b64, profile::Name::turbo},
+    {xport::ExchangeFormat::i4b64, profile::Name::turbo},
+};
+
 inline constexpr std::array<strix::profile::Lever, 12> profile_table{{
     // Prefill only: MSA attention of windows > 8 rows; selection, block lists and K/V caches unchanged.
     // fast: member of the qualified bundle mm-fast-pf-v2 ('--profile fast' expands the bundle, mm_defaults.cpp

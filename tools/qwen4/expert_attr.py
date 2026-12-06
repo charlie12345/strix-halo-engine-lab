@@ -28,7 +28,8 @@ import ref_forward as rf  # noqa: E402
 
 # ggml type -> (block values, block bytes, dequantizer)
 DEQ = {8: (32, 34, q.dequant_q8_0), 7: (32, 24, q.dequant_q5_1), 12: (256, 144, q.dequant_q4_k),
-       13: (256, 176, q.dequant_q5_k), 14: (256, 210, q.dequant_q6_k), 20: (32, 18, q.dequant_iq4_nl)}
+       13: (256, 176, q.dequant_q5_k), 14: (256, 210, q.dequant_q6_k), 20: (32, 18, q.dequant_iq4_nl),
+       q.GGML_STRIX_H32_IQ4_NL: (32, 18, q.dequant_h32_iq4_nl)}
 
 
 class PackExperts:

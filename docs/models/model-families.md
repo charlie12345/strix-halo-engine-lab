@@ -160,16 +160,33 @@ A model whose TURBO pack is a whole model file declares it in its TOML:
 passes them to the engine as `--turbo-profile-model` / `--turbo-profile-model-pack`.
 The engine then loads that file in place of the given one. It refuses to run if
 the file admits as any other pack. When the file is absent, the given model is
-kept and a note is printed. An explicit weight request (`--turbo-weights`,
-`--turbo-weight-bits`, `--turbo-weights-pack`) also keeps the given model.
+kept and a note is printed. An explicit weight request (`--turbo-weights`, `--turbo-weight-bits`,
+`--turbo-weights-pack` or `--turbo-weights-profile-pack`) also keeps the given model.
 
-| Model | TURBO pack (preset) | Pack id | Evidence |
-|---|---|---|---|
-| Qwen4-35B-A3B (HIP) | `qwen4fix4-g5.gguf`, 41.47 GB: UD+5 with every routed gate/up at Q5_K | `qwen4-udplus-g5-q5ple-v1` | gate v2 TURBO 52/52 windows; no speed claim |
+Qwen4-35B-A3B declares `qwen4fix4-g5.gguf` for its HIP TURBO launcher preset. Tensor types
+identify it as `qwen4-udplus-g5-q5ple-v1`. The Q8HC quality recipe builds an explicit
+asset with BF16 hyper-connections and Q8_0 experts, dense weights, indexer and PLE.
+Its integrated FAST qualification is pending. See the [Qwen4 pack guide](qwen4-35b-a3b.md)
+for conversion and asset selection.
 
-UD+5 (`qwen4-udplus-q5ple-v1`, gate/up Q4_K in blocks 0-23) is still admitted when
-it is loaded explicitly, under its own label. It is unqualified (gate v2 TURBO fails
-1 of 52 windows). See `docs/optimizations.json` for both entries.
+A Qwen4 pack converted with `tools/qwen4/convert.py --ple-proj-q8` stores the two
+PLE projections (`blk.N.ple_key.weight`, `blk.N.ple_value.weight`) in Q8_0 and
+carries the metadata label `qwen4exp.ple.projection_pack =
+turbo:qwen4-ple-proj-q8-v1`, an unqualified TURBO candidate. The shared reader
+(`read_ple_projection_label`, `include/strix/qwen_weight_packs.hpp`) checks the
+label apart from the pack census: the census still names the pack the tensor
+types admit, and the PLE table (`per_layer_token_embd`) has its own rule, so a
+Q8_0 table never stands for Q8_0 projections. An unknown or non-string label, a
+block with one projection, or a projection that is not Q8_0 is refused by every
+entry, including the shared admission (`admit_file` / `admit_model`). Files
+without the label load as before.
+
+The label requires `--profile turbo` and the file named by explicit path (a
+profile preset never substitutes it). The rule is the same on every backend:
+HIP CLI and HTTP share one entry, and the CUDA loader applies it at load.
+Startup prints `ple-projection-pack: <label> q8_0 pairs N (candidate)` (on HIP
+after the `weight-pack:` census line). The CUDA `--print-effective-config`
+reports `ple_projection_pack` with the label, the pair count and any refusal.
 
 ## Adding or changing a family
 

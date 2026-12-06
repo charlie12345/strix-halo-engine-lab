@@ -37,10 +37,10 @@ public:
         runtime_.slabbed = tag.slab_bytes != 0;
         return backend_.post_half_sum(tag, bytes, source, source == runtime_.exchanger.tx(), Publication::kernel);
     }
-    // STRIX_TP2_EXCHANGE_FMT=f16: the copy route's pack form (FP32 device source rounded to binary16 in the TX slot).
-    Ticket post_pack_half(const float* source, std::size_t elems, const TagType& tag, strix::xport::ExchangeFormat format) {
+    // The copy route packs FP32 device values directly into the TX slot.
+    Ticket post_packed(const float* source, std::size_t elems, const TagType& tag, strix::xport::ExchangeFormat format) {
         runtime_.slabbed = false;
-        runtime_.exchanger.send_pack_half(source, elems, tag, format);
+        runtime_.exchanger.send_packed(source, elems, tag, format);
         return Ticket{runtime_.exchanger.sent()};
     }
     auto wait(Ticket ticket) {

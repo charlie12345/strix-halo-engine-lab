@@ -94,7 +94,10 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             if (arg == "--help" || arg == "-h") {
                 out << "strix-serve --model FAMILY|ID|NAME [--profile exact|fast|quality|turbo] [--loop off|N|auto] [--loop-exit off|on] [--asset PATH]\n"
                     "  --backend hip|cuda --native-profile --print-effective-config [-- ENGINE_ARGS]\n"
-                    "  --topology FILE --rank R --device-count N --concurrency N --placement FORM --placement-prompt-rows N\n"
+                     "  --topology FILE --rank R --device-count N --concurrency N --placement FORM --placement-prompt-rows N
+"
+                     "  (placement: single, replica, layers, tensor, speculation, hybrid_ep_tp, rotated, grouped, rows, prefill_decode)
+"
                     "  --prefix-cache-intermediate-limit N\n"
                     "  --registry-root DIR --registry PATH --description PATH\n"
                     "  --list-models --inspect --family-inspect --bind ADDRESS --port N\n"
@@ -176,7 +179,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
                 const auto form = value(i);
                 request.placement.placement = profile::multi_device::parse_form(form);
                 if (!request.placement.placement)
-                    throw std::invalid_argument("--placement requires single, replica, layers, tensor or speculation");
+                    throw std::invalid_argument("--placement requires single, replica, layers, tensor, speculation, hybrid_ep_tp or prefill_decode");
             }
             else if (arg == "--print-effective-config") request.print = true;
             else if (arg == "--list-models") list = true;

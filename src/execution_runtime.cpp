@@ -339,6 +339,7 @@ EagerExecutionResult execute_serial_eager(
         session_state_layout, session_state_memory, resources);
 
     EagerExecutionResult result;
+    ExecutionSharedGate shared_gate;
     result.state = request.state;
     result.completion_order.reserve(plan.steps.size());
 
@@ -386,6 +387,7 @@ EagerExecutionResult execute_serial_eager(
             request.input_token_id;
         context.input_tokens =
             request.input_tokens;
+        context.shared_gate = &shared_gate;
         context.position =
             request.position;
 

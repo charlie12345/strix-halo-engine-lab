@@ -1255,6 +1255,34 @@ void test_tp2_exchange_format() {
     }
     check(md::effective_config(md::Cli{}, lookup(f16)).find("prefill.tp2_exchange_fmt=f16 (explicit f16 under tp2-xchg-f16-v0") != std::string::npos,
           "tp2 exchange: effective-config line");
+
+    constexpr const char* fmt_key = "STRIX_TP2_EXCHANGE_FMT";
+    const EnvMap turbo{{md::kProductProfileEnv, "turbo"}};
+    check(md::prefill_policy(lookup(turbo)).exchange_fmt == strix::xport::ExchangeFormat::f32, "TURBO keeps incumbent format");
+    auto previous = fp(turbo);
+    for (const std::string value : {"i8b64", "i6b64", "i4b64"}) {
+        auto on = turbo;
+        on[fmt_key] = value;
+        const auto cfg = md::effective_config(md::Cli{}, lookup(on));
+        check(cfg.find("prefill.tp2_exchange_fmt=" + value + " (explicit " + value + " under turbo") != std::string::npos,
+              "both MiniMax entry points report the explicit format");
+        check(md::prefill_identity(lookup(on)).find("tp2_exchange_fmt=" + value) != std::string::npos,
+              "block format enters cache identity");
+        const auto hash = fp(on);
+        check(hash != fp(turbo) && hash != previous, "block format enters peer agreement");
+        previous = hash;
+        for (const EnvMap& bad : {EnvMap{{fmt_key, value}}, EnvMap{{fmt_key, value}, {md::kProductProfileEnv, "exact"}},
+                                  EnvMap{{fmt_key, value}, {md::kProductProfileEnv, "fast"}},
+                                  EnvMap{{fmt_key, value}, {md::kProductProfileEnv, "quality"}},
+                                  EnvMap{{fmt_key, value}, {md::kProductProfileEnv, "turbo"}, {"STRIX_MM_BASELINE", "1"}},
+                                  EnvMap{{fmt_key, value}, {md::kProductProfileEnv, "turbo"}, {"STRIX_BASELINE", "1"}},
+                                  EnvMap{{fmt_key, value}, {md::kProductProfileEnv, "turbo"}, {"STRIX_MM_PFX", "off"}},
+                                  EnvMap{{fmt_key, value}, {md::kProductProfileEnv, "turbo"}, {"STRIX_MM_PF_INTERLEAVE", "comm"}}}) {
+            bool refused = false;
+            try { (void)md::profile_resolution(lookup(bad)); } catch (const std::invalid_argument&) { refused = true; }
+            check(refused, "block format refused outside the eligible TP2 TURBO prefill route");
+        }
+    }
 }
 
 void test_declines() {

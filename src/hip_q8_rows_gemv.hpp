@@ -1,4 +1,6 @@
 #pragma once
+
+#include "core/lowprec_hip/iu8_wmma.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip_qwen_dpp_reduce.hpp"
 #include "strix/levers.hpp"
@@ -48,6 +50,7 @@
 #include "strix/projection_role_policy.hpp"
 #include "core/gemv_rows.hpp"
 #include "core/lowprec_hip/q8_a8_geometry.hpp"
+#include "core/lowprec_hip/q8_wmma_operand.hpp"
 
 #include <algorithm>
 #include <atomic>

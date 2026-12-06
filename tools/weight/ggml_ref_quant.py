@@ -357,6 +357,39 @@ def _quant_iq4_nl_numpy(x):
     return out.tobytes()
 
 
+# Private GGUF type. Its bytes are IQ4_NL in a distinct input basis.
+GGML_STRIX_H32_IQ4_NL = 201
+H32_SIGN_MASK = 0x6A09E667
+
+
+def h32_transform(x, *, inverse=False):
+    """Apply the K32 pack basis, or map decoded weight rows back to input coordinates."""
+    x = np.asarray(x, dtype=np.float32)
+    if x.ndim == 0 or x.shape[-1] % 32:
+        raise ValueError("H32 needs an input width divisible by 32")
+    blocks = x.copy(order="C").reshape(-1, 32)
+    signs = np.array([-1 if (H32_SIGN_MASK >> i) & 1 else 1 for i in range(32)], dtype=np.float32)
+    if not inverse:
+        blocks *= signs
+    for stride in (1, 2, 4, 8, 16):
+        pairs = blocks.reshape(-1, 2, stride)
+        lo, hi = pairs[:, 0].copy(), pairs[:, 1]
+        pairs[:, 0] = lo + hi
+        pairs[:, 1] = lo - hi
+    blocks *= np.float32(float.fromhex("0x1.6a09e6p-3"))
+    if inverse:
+        blocks *= signs
+    return blocks.reshape(x.shape)
+
+
+def quant_h32_iq4_nl(x):
+    return quant_iq4_nl(h32_transform(x))
+
+
+def dequant_h32_iq4_nl(raw, rows, k):
+    return h32_transform(dequant_iq4_nl(raw, rows, k), inverse=True)
+
+
 def dequant_iq4_nl(raw, rows, k):
     b = np.frombuffer(raw, np.uint8).reshape(-1, 18)
     d = b[:, 0:2].copy().view(np.float16).astype(np.float32)

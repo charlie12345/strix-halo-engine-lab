@@ -122,6 +122,17 @@ levers = "turbo"
 # The RTX replica supports the FAST column; native TURBO is implemented by the pair engine.
 levers = "fast"
 
+# Explicit experimental placement exposed for inspection pending the native adapter.
+[multi_device]
+version = 1
+
+[multi_device.forms.hybrid_ep_tp]
+ranks = 2
+components = ["moe"]
+expert_partition = "expert_ids"
+expert_schedule = "route-balanced"
+wire = "reference"
+
 # Engine-read switches of this model that a [multi_device] key is planned to replace (listed in the effective
 # config when set; they still act inside the engine).
 [multi_device.legacy_env]

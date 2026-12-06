@@ -204,8 +204,6 @@ bool qpf2k_stage_batch_launch(const std::vector<QsaKnownRows<8U>>& tiles,
     for (std::uint32_t g = 0; g < groups; ++g) {
         auto& n = norms[g]; auto& st = stores[g]; auto& sc = scores[g];
         n = prepare_qpf2k_norm_rows(tiles,g);
-        n.compact_qk = a.workspace.compact_qsa_inputs;
-        st.compact_kv = a.workspace.compact_qsa_inputs;
         bool skip_query = qsa_skip_index_q_enabled();
         for (unsigned r = 0; r < 64U; ++r) {
             const auto& tile = tiles[static_cast<std::size_t>(g) * 8U + r / 8U];
@@ -282,30 +280,32 @@ bool qpf2k_stage_batch_launch(const std::vector<QsaKnownRows<8U>>& tiles,
         hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_index::rope_table_kernel<64U, true, decltype(rotary_source)...>), dim3(64U, groups), dim3(64), 0, stream,
             qsa_index::NormGroupViews<64U>{}, rotary, model.rope_theta, slot.norms, rotary_source...);
     });
+#define STRIX_QSA_STAGE_LAUNCH_GGL(requirement, kernel, ...) hipLaunchKernelGGL(kernel, __VA_ARGS__)
     dispatch_small_kind(type, [&](auto kind) {
         if (norm_appended)
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::norm_rope_append_kernel<decltype(kind)::value, 64U, true>),
+            STRIX_QSA_STORAGE_LAUNCH(STRIX_HIP_LAUNCH_GGL, a.workspace.compact_qsa_inputs, qsa_flash::norm_rope_append_kernel, (decltype(kind)::value, 64U, true),
                 dim3(attn::norm_rope_append::wave_blocks(64U, max_heads), groups), dim3(256), 0, stream,
                 qsa_index::NormGroupViews<64U>{}, qsa_flash::NormAppendRows<64U>{}, model.rms_norm_epsilon, rotary,
                 reinterpret_cast<std::uint16_t*>(a.raw_state.address), reinterpret_cast<std::uint16_t*>(a.kv_state.address),
                 a.index_dim, a.kv_width, slot.norms, slot.stores);
         else if (wave_norm)
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_flash::norm_rope_wave_kernel<decltype(kind)::value, 64U, true>),
+            STRIX_QSA_STORAGE_LAUNCH(STRIX_QSA_STAGE_LAUNCH_GGL, a.workspace.compact_qsa_inputs, qsa_flash::norm_rope_wave_kernel, (decltype(kind)::value, 64U, true),
                 dim3((64U * max_heads + 7U) / 8U, groups), dim3(256), 0, stream,
                 qsa_index::NormGroupViews<64U>{}, model.rms_norm_epsilon, rotary, slot.norms);
         else
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_index::norm_rope_group_kernel<decltype(kind)::value, 64U, true>),
+            STRIX_QSA_STORAGE_LAUNCH(STRIX_QSA_STAGE_LAUNCH_GGL, a.workspace.compact_qsa_inputs, qsa_index::norm_rope_group_kernel, (decltype(kind)::value, 64U, true),
                 dim3(max_heads, 64U, groups), dim3(256), 0, stream,
                 qsa_index::NormGroupViews<64U>{}, model.rms_norm_epsilon, rotary, slot.norms);
     });
     check_hip(hipGetLastError(), "QSA stage batch norm/RoPE launch");
     if (!norm_appended) {
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(store_rows_kernel<64U, true>),
+        STRIX_QSA_STORAGE_LAUNCH(STRIX_QSA_STAGE_LAUNCH_GGL, a.workspace.compact_qsa_inputs, store_rows_kernel, (64U, true),
             dim3((std::max(a.kv_width, a.index_dim) + kThreads - 1U) / kThreads, 64U, groups), dim3(kThreads), 0, stream,
             QsaRowsStoreViews<64U>{}, reinterpret_cast<std::uint16_t*>(a.raw_state.address),
             reinterpret_cast<std::uint16_t*>(a.kv_state.address), a.index_dim, a.kv_width, slot.stores);
         check_hip(hipGetLastError(), "QSA stage batch store launch");
     }
+#undef STRIX_QSA_STAGE_LAUNCH_GGL
     if (max_new) {
         const auto total_new = valid - pool->valid;
         dispatch_small_kind(tensors.index_k_norm.manifest->ggml_type, [&](auto kind) {

@@ -274,7 +274,9 @@ Engine::Impl::Impl(Options o, dist::Communicator& c, const pair::TpBinding* stag
         pf_idx_wmma_layers = strix::core::parse_layer_set(policy.idx_wmma_layers.c_str(), 0, kLayers, "STRIX_MM_PF_IDX_WMMA_LAYERS");
         if (!policy.note.empty()) std::fprintf(stderr, "minimax fast prefill: %s\n", policy.note.c_str());
         pf_fmt = policy.exchange_fmt;
-        if (pf_fmt != strix::xport::ExchangeFormat::f32)
+        if (strix::xport::exchange_block_bits(pf_fmt) != 0)
+            std::fprintf(stderr, "TP2 block-scaled prefill exchange: %s\n", policy.exchange_fmt_reason.c_str());
+        else if (pf_fmt != strix::xport::ExchangeFormat::f32)
             std::fprintf(stderr, "prefill identity tp2-xchg-%s FAST (TP2 prefill exchange with 16-bit partials: %s)\n",
                          strix::xport::exchange_format_name(pf_fmt), policy.exchange_fmt_reason.c_str());
     }
@@ -713,13 +715,13 @@ void Engine::Impl::alloc() {
             if (pf_comm_interleave) {
                 grp_part.push_back(dalloc<float>(T * kHidden));
                 grp_remote.push_back(dalloc<float>(T * kHidden));
-            } else if (pf_fmt != strix::xport::ExchangeFormat::f32) {  // f16 exchange: each member's FP32 partial
+            } else if (pf_fmt != strix::xport::ExchangeFormat::f32) {  // packed exchange: each member's FP32 partial
                 grp_part.push_back(dalloc<float>(T * kHidden));
             }
         }
         // f16 exchange on the module path: the communicator backend's member partials (allocated by default) or
         // the ones above are the grouped producers' FP32 outputs; the module path never reads them otherwise.
-        pf_fmt_half_ready = pf_fmt != strix::xport::ExchangeFormat::f32 && grp_part.size() + 1 >= pf_group;
+        pf_packed_ready = pf_fmt != strix::xport::ExchangeFormat::f32 && grp_part.size() + 1 >= pf_group;
     }
     for (auto& bank : pf_fences) {
         for (unsigned c = 0; c < pf_group; ++c) {
@@ -1124,8 +1126,10 @@ void Engine::agree_pair(const ModelContentIdentity& model, bool serving, std::ui
             "prefill framing or CRC", "prefill message chunk", strix::serve::kPairStepRowsField};
         const strix::dist::Tag tag{static_cast<std::uint32_t>(strix::dist::TagKind::control), 0x4d4d484cU, 0U};
         (void)strix::pair::exchange_hello(hello, [&](auto out, auto in) { m.comm.exchange_host(out, in, tag); }, fields);
-        if (m.pf_fmt == strix::xport::ExchangeFormat::bf16 && (!m.pf_on || m.pf_force_comm))
-            throw std::invalid_argument("STRIX_TP2_EXCHANGE_FMT=bf16 requires active PFX prefill on both ranks");
+        if ((m.pf_fmt == strix::xport::ExchangeFormat::bf16 || strix::xport::exchange_block_bits(m.pf_fmt) != 0) &&
+            (!m.pf_on || m.pf_force_comm))
+            throw std::invalid_argument(std::string("STRIX_TP2_EXCHANGE_FMT=") + strix::xport::exchange_format_name(m.pf_fmt) +
+                                        " requires active PFX prefill on both ranks");
         std::printf("rank %u: route fingerprint %016llx agreed with the peer\n", m.opt.rank, static_cast<unsigned long long>(hello.route));
     } catch (...) {
         m.comm.cancel_pending("MiniMax pair hello failed");
@@ -1183,9 +1187,9 @@ void Engine::set_prefill_headless(bool on) {
 bool Engine::prefill_headless() const { return impl_->pf_headless; }
 void Engine::set_prefill_exchange_f16(bool on) {
     impl_->no_task("set_prefill_exchange_f16");
-    if (impl_->pf_fmt == strix::xport::ExchangeFormat::bf16)
+    if (impl_->pf_fmt == strix::xport::ExchangeFormat::bf16 || strix::xport::exchange_block_bits(impl_->pf_fmt) != 0)
         throw std::invalid_argument("x16fmt A/B requires the f16 route");
-    if (on && !impl_->pf_fmt_half_ready && impl_->pf_fmt != strix::xport::ExchangeFormat::f16)
+    if (on && !impl_->pf_packed_ready && impl_->pf_fmt != strix::xport::ExchangeFormat::f16)
         throw std::invalid_argument("set_prefill_exchange_f16: start the process with STRIX_TP2_EXCHANGE_FMT=f16 (FAST)");
     impl_->pf_fmt = on ? strix::xport::ExchangeFormat::f16 : strix::xport::ExchangeFormat::f32;
 }
@@ -1337,6 +1341,8 @@ void Engine::set_prefill_exchanger(pfx::Exchanger* x, bool on) {
 }
 void Engine::set_prefill_xchg(bool on) {
     impl_->no_task("set_prefill_xchg");
+    if (!on && strix::xport::exchange_block_bits(impl_->pf_fmt) != 0)
+        throw std::invalid_argument("block-scaled TP2 exchange requires PFX prefill");
     if (on && impl_->pf == nullptr) throw std::logic_error("set_prefill_xchg: no prefill exchange module (STRIX_MM_PFX)");
     impl_->pf_on = on;
 }

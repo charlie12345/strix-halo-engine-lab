@@ -19,7 +19,6 @@ template <unsigned Rows> struct QsaRowsStoreViews {
     const float* v[Rows];
     std::uint64_t position[Rows];
     std::uint16_t* journal; // optional [Rows][index_dim] raw keys for the tail commit
-    bool compact_kv = false;
 };
 template <unsigned Rows>
 __device__ __forceinline__ void qsa_store_raw_key(const float* key, std::uint16_t* raw_state,
@@ -32,9 +31,9 @@ __device__ __forceinline__ void qsa_store_raw_key(const float* key, std::uint16_
         journal[static_cast<std::uint64_t>(tail) * index_dim + feature] = bits;
 }
 
-template <unsigned Rows, bool Batch = false>
-__global__ void store_rows_kernel(QsaRowsStoreViews<Rows> single, std::uint16_t* raw_state,
-    std::uint16_t* kv_state, std::uint32_t index_dim, std::uint32_t kv_width, const QsaRowsStoreViews<Rows>* groups = nullptr) {
+template <bool Compact, unsigned Rows, bool Batch>
+__device__ __forceinline__ void store_rows_form(const QsaRowsStoreViews<Rows>& single, std::uint16_t* raw_state,
+    std::uint16_t* kv_state, std::uint32_t index_dim, std::uint32_t kv_width, const QsaRowsStoreViews<Rows>* groups) {
     const auto& views = [&]() -> const QsaRowsStoreViews<Rows>& {
         if constexpr (Batch) return groups[blockIdx.z];
         else return single;
@@ -47,9 +46,21 @@ __global__ void store_rows_kernel(QsaRowsStoreViews<Rows> single, std::uint16_t*
     }
     if (feature < kv_width) {
         const auto row = attn::norm_rope_append::kv_row_offset(position, kv_width);
-        kv_state[row + feature] = float_to_bf16(strix::ConstRoundedStageImage{views.k[r], strix::kCompactPrefillStorage && views.compact_kv}[feature]);
-        kv_state[row + kv_width + feature] = float_to_bf16(strix::ConstRoundedStageImage{views.v[r], strix::kCompactPrefillStorage && views.compact_kv}[feature]);
+        kv_state[row + feature] = float_to_bf16(strix::ConstRoundedStageImage{views.k[r], Compact}[feature]);
+        kv_state[row + kv_width + feature] = float_to_bf16(strix::ConstRoundedStageImage{views.v[r], Compact}[feature]);
     }
+}
+
+template <unsigned Rows, bool Batch = false>
+__global__ void store_rows_kernel(QsaRowsStoreViews<Rows> single, std::uint16_t* raw_state,
+    std::uint16_t* kv_state, std::uint32_t index_dim, std::uint32_t kv_width, const QsaRowsStoreViews<Rows>* groups = nullptr) {
+    store_rows_form<false, Rows, Batch>(single, raw_state, kv_state, index_dim, kv_width, groups);
+}
+
+template <unsigned Rows, bool Batch = false>
+__global__ void store_rows_kernel_compact(QsaRowsStoreViews<Rows> single, std::uint16_t* raw_state,
+    std::uint16_t* kv_state, std::uint32_t index_dim, std::uint32_t kv_width, const QsaRowsStoreViews<Rows>* groups = nullptr) {
+    store_rows_form<true, Rows, Batch>(single, raw_state, kv_state, index_dim, kv_width, groups);
 }
 
 template <SmallWeightKind Kind, bool Batch = false, bool PackedOnly = false, class... Source>

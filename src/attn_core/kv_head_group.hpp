@@ -22,6 +22,14 @@ constexpr unsigned kv_head_group(int requested, unsigned per_kv) {
     return 0U;
 }
 
+// G of the operand-pinned verify-window score (STRIX_QSA_WINDOW_ATTN_V2): every query head of a KV head in one
+// wave, for the per-KV head counts that kernel is instantiated for (12 at 24 / 2, 8 at 16 / 2); 0 = not admitted
+// (the per-head window score runs).
+constexpr unsigned window_score_group(unsigned per_kv) {
+    for (const unsigned g : {12U, 8U})
+        if (per_kv != 0U && per_kv % g == 0U) return g;
+    return 0U;
+}
 // Relative-bias prefill keeps four waves per query head. A group of three
 // shares the K/V tile across twelve waves on the gfx1151 candidate.
 constexpr unsigned relative_prefill_kv_group(bool requested, bool gfx1151, unsigned dim, unsigned per_kv) {

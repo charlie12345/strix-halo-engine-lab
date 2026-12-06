@@ -1895,7 +1895,9 @@ __device__ __forceinline__ float gdn_lane_group_sum(float sum) {
 }
 // Workgroup barrier for LDS hand-offs only: unlike __syncthreads it does not wait for outstanding global stores.
 __device__ __forceinline__ void gdn_lds_barrier() { asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory"); }
-template <GdnRecurrentStorage Storage, unsigned G, unsigned Waves, unsigned Chunk, RecurrentStateType StateType = RecurrentStateType::f32>
+// Compact: rows.compact holds the value rows (BF16 workspace), a trait so the FP32 form carries no compact state.
+template <GdnRecurrentStorage Storage, unsigned G, unsigned Waves, unsigned Chunk, RecurrentStateType StateType = RecurrentStateType::f32,
+    bool Compact = false>
 __global__ __launch_bounds__(Waves * 32U)
 void gdn_prefill_lanes_kernel(GdnPrefillRows rows, std::uint32_t count, float* state_raw, std::uint32_t key_heads) {
 #pragma clang fp contract(off)
@@ -1926,8 +1928,14 @@ void gdn_prefill_lanes_kernel(GdnPrefillRows rows, std::uint32_t count, float* s
 #pragma unroll
         for (unsigned i = 0; i < ValueQuads; ++i) {
             const auto q = thread + i * Threads, row = q / (Columns / 4U);
-            if (q < Chunk * Columns / 4U)
-                values[i] = gdn_prefill_value4(rows, first + row, value_offset + q % (Columns / 4U) * 4U);
+            if (q < Chunk * Columns / 4U) {
+                // FP32 form: the incumbent address expression (same schedule and register allocation as before Compact).
+                if constexpr (Compact)
+                    values[i] = gdn_prefill_widen4(rows.compact.qkv_row(first + row) + value_offset + q % (Columns / 4U) * 4U);
+                else
+                    values[i] = *reinterpret_cast<const float4*>(rows.qkv + (first + row) * rows.stride + value_offset +
+                        q % (Columns / 4U) * 4U);
+            }
         }
         if (thread < 2U * Chunk)
             scalar = (thread < Chunk ? rows.beta : rows.gate)[(first + thread % Chunk) * rows.stride + value_head];
@@ -4540,8 +4548,12 @@ void enqueue_gdn_prefill_core_rows(const std::vector<std::array<GdnKnownWindowRo
     const auto launch = [&]<GdnRecurrentStorage S, unsigned G, unsigned W, unsigned C>() {
         constexpr unsigned columns = W * 32U / G;
         with_state_type(config.model.recurrent_state, [&]([[maybe_unused]] auto state_type) {
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(gdn_prefill_lanes_kernel<S, G, W, C, decltype(state_type)::value>),
-                dim3(first.value_heads * (128U / columns)), dim3(W * 32U), 0, stream, strided, count, matrix, first.key_heads);
+            if (strided.compact.qkv)
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(gdn_prefill_lanes_kernel<S, G, W, C, decltype(state_type)::value, true>),
+                    dim3(first.value_heads * (128U / columns)), dim3(W * 32U), 0, stream, strided, count, matrix, first.key_heads);
+            else
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(gdn_prefill_lanes_kernel<S, G, W, C, decltype(state_type)::value>),
+                    dim3(first.value_heads * (128U / columns)), dim3(W * 32U), 0, stream, strided, count, matrix, first.key_heads);
         });
     };
     const auto by_chunk = [&]<GdnRecurrentStorage S, unsigned G, unsigned W>() {

@@ -657,10 +657,14 @@ __global__ void embed_row_f32_kernel(const std::uint16_t* src, std::uint32_t wid
 void apply_embed_rows_override(const HipEmbeddingLauncherConfig& config, std::uint64_t position, std::uint32_t token,
                                std::uintptr_t output) {
     const auto* o = embed_rows_override;
-    if (o == nullptr || position < o->first_position || position - o->first_position >= o->count) return;
+    if (o == nullptr) return;
+    const HipEmbedRowsSpan* span = nullptr;
+    for (std::uint32_t i = 0; i < o->span_count && span == nullptr; ++i)
+        if (position >= o->spans[i].first_position && position - o->spans[i].first_position < o->spans[i].count) span = &o->spans[i];
+    if (span == nullptr) return;
     if (token != o->token) throw std::invalid_argument("image rows: the replaced position does not carry the image token");
     if (o->width != config.hidden_size) throw std::invalid_argument("image rows: width differs from the hidden size");
-    const std::uint16_t* src = o->rows + (position - o->first_position) * o->width;
+    const std::uint16_t* src = o->rows + (span->row + position - span->first_position) * o->width;
     if (config.output == HipActivationStorage::bf16) {
         check_hip(hipMemcpyAsync(reinterpret_cast<void*>(output), src, std::uint64_t{o->width} * 2U, hipMemcpyDeviceToDevice,
                                  hip_execution_stream()), "image rows copy");
@@ -1187,7 +1191,7 @@ void launch_hip_embedding_device_row(const HipEmbeddingTable& table, HipActivati
 
 ScopedHipEmbedRows::ScopedHipEmbedRows(const HipEmbedRowsOverride& rows) {
     if (embed_rows_override != nullptr) throw std::logic_error("image rows: nested scope");
-    if (rows.rows == nullptr || rows.count == 0 || rows.width == 0) throw std::invalid_argument("image rows: empty override");
+    if (rows.rows == nullptr || rows.spans == nullptr || rows.span_count == 0 || rows.width == 0) throw std::invalid_argument("image rows: empty override");
     embed_rows_override = &rows;
 }
 ScopedHipEmbedRows::~ScopedHipEmbedRows() { embed_rows_override = nullptr; }

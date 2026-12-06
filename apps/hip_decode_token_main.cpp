@@ -139,7 +139,9 @@
 #include "ple_reclaim_mapping.hpp"
 
 #include <hip/hip_runtime.h>
-#include "qwen_image_prompt.hpp"
+#include "strix/hip_image_prompt.hpp"
+#include "strix/vision/image_rows_files.hpp"
+#include "qwen/vision/qwen_image_binding.hpp"
 
 #include <algorithm>
 #include <array>
@@ -3623,14 +3625,20 @@ static int run_decode_entry(
         graph_memory.budget_bytes = options.execution.graph_budget_bytes;
         graph = std::make_unique<strix::HipSerialGraph>(compiled, launcher_catalog, experiment_owner, graph_memory);
     }
-    // --image-rows: one image of the prompt for the whole run (apps/qwen_image_prompt.hpp).
-    std::unique_ptr<strix::decode_cli::QwenImagePrompt> image_prompt;
+    // --image-rows: the images of the prompt for the whole run (shared image prompt hooks, Qwen spec binding).
+    std::unique_ptr<strix::HipImagePrompt> image_prompt;
     if (!options.image_rows.empty()) {
         if (graph_mode) throw std::invalid_argument("--image-rows runs with --execution-mode eager");
         if (model.qwen_rotary_table) throw std::invalid_argument("--image-rows needs the native rotary (no YaRN)");
-        image_prompt = std::make_unique<strix::decode_cli::QwenImagePrompt>(options.image_rows, options.tokens,
-            static_cast<std::uint32_t>(model.hidden_size), options.context_tokens, model.rope_theta,
-            static_cast<std::uint32_t>(model.rotary_dim()));
+        const auto binding = strix::qwen_vision::qwen4_image_prompt_binding();
+        if (binding.width != model.hidden_size) throw std::invalid_argument("--image-rows: the model is not the bound Qwen4 width");
+        const auto plan = strix::vision::plan_image_rows_files(options.image_rows, options.tokens, binding, options.context_tokens);
+        const strix::HipImageRotary rotary{strix::qwen_vision::qwen4_rotary_axis(), model.rope_theta,
+                                           static_cast<std::uint32_t>(model.rotary_dim())};
+        image_prompt = std::make_unique<strix::HipImagePrompt>(plan, &rotary);
+        for (const auto& span : plan.spans)
+            std::fprintf(stderr, "image rows: %u rows at prompt index %llu\n", span.count, static_cast<unsigned long long>(span.first));
+        std::fprintf(stderr, "image prompt: %zu images, rotary delta %lld\n", plan.spans.size(), static_cast<long long>(plan.delta));
     }
 
     const auto identities =
@@ -5118,6 +5126,34 @@ static int run_decode_entry(
             };
         }
         auto make_window = window_factory_for(parents, batch_stream);
+        // --vision: image prompts of the single-request route run under the shared HIP image hooks (rows splice and
+        // per-row rotary), bound to the Qwen spec; nothing of an image request enters a prefix or session cache.
+        if (!options.vision_projector.empty()) {
+            if (!options.http_serve || batch_slots) throw std::invalid_argument("--vision serves on the single-request --http-serve route");
+            if (graph_mode) throw std::invalid_argument("--vision runs with --execution-mode eager");
+            if (model.qwen_rotary_table) throw std::invalid_argument("--vision needs the native rotary (no YaRN)");
+            if (prefix_state || rtx_state_session || options.session_management_requested)
+                throw std::invalid_argument("--vision: run without the prefix state cache, state import and sessions");
+            options.image_hidden = static_cast<std::uint32_t>(model.hidden_size);
+            options.image_request_scope = [&model, context = options.context_tokens](std::span<const std::uint32_t> ids,
+                const std::shared_ptr<const strix::session::EmbedTable>& table, std::vector<std::uint32_t>& tokens) -> std::shared_ptr<void> {
+                const auto plan = strix::vision::plan_image_prompt(ids, table, strix::qwen_vision::qwen4_image_prompt_binding(), context);
+                tokens = plan.tokens;
+                const strix::HipImageRotary rotary{strix::qwen_vision::qwen4_rotary_axis(), model.rope_theta,
+                                                   static_cast<std::uint32_t>(model.rotary_dim())};
+                return std::make_shared<strix::HipImagePrompt>(plan, &rotary);
+            };
+#if defined(STRIX_QWEN_VISION_SERVE)
+            options.image_tower_backend = [](const strix::vision::EncoderConfig& c, const strix::vision::EncoderWeights& w)
+                -> std::unique_ptr<strix::vision::EncoderBackend> {
+                std::string why;
+                if (!strix::vision::hip_supported(c, &why)) throw std::runtime_error("--vision: tower not supported on the device: " + why);
+                auto e = std::make_unique<strix::vision::Encoder>(c);
+                e->load(w);
+                return e;
+            };
+#endif
+        }
         if (options.http_serve && !batch_slots)
             parents->serve = strix::decode_cli::make_http_serve(options, "native MTP greedy decode, profile " +
                 std::string(optimization_profile.selected) + ", context " + std::to_string(options.context_tokens),

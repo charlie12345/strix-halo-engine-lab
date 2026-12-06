@@ -211,6 +211,9 @@ __global__ __launch_bounds__(256) void prep_kernel(GdnPrefillRows rows, std::uin
     for (unsigned job = wave; job < (2U + group) * ConvJobs; job += 8U) {
         const unsigned block = job / ConvJobs, r0 = ConvRows * (job % ConvJobs);
         const bool is_v = block >= 2U;
+        if constexpr (Projected) {
+            if (is_v && r0 >= conv_rows && r0 + ConvRows <= m) continue;
+        }
         const unsigned h = kh + (block - 2U) * key_heads;
         const std::uint64_t base = (block == 0U ? static_cast<std::uint64_t>(kh)
             : block == 1U ? static_cast<std::uint64_t>(key_heads) + kh : 2U * static_cast<std::uint64_t>(key_heads) + h) * kD;

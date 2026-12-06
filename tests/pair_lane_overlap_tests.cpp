@@ -292,6 +292,29 @@ double simulated_lanes_step(const std::vector<strix::pair::detail::PassTimes>& l
 }  // namespace
 
 int main() try {
+    {
+        using namespace strix::pair;
+        DecodeRotation rotation;
+        std::array<bool, 2> ready{false, true}, issued{};
+        std::vector<Event> events;
+        const auto issue = [&](std::size_t c) {
+            if (issued[c]) return RotationIssue::retired;
+            if (!ready[c]) return RotationIssue::blocked;
+            issued[c] = true;
+            events.emplace_back('i', c);
+            return RotationIssue::issued;
+        };
+        const auto finish = [&](std::size_t c) { events.emplace_back('f', c); };
+        const auto no_credit = [](std::size_t, std::size_t) { return false; };
+        require(rotation.advance(issue, finish, no_credit), "ready cohort runs with peer blocked");
+        while (rotation.advance(issue, finish, no_credit)) {}
+        require(!rotation.retired() && rotation.pending() == 0U, "backpressure pauses without retiring");
+        ready[0] = true;
+        while (rotation.advance(issue, finish, no_credit)) {}
+        require(rotation.retired() && rotation.stats().overlapped == 0U &&
+                    events == std::vector<Event>{{'i', 1U}, {'f', 1U}, {'i', 0U}, {'f', 0U}},
+                "released credit retries the same cohort in wire order");
+    }
     {  // all lanes overlappable: issue i+1 before finish i, at most two in flight, finishes in issue order
         std::size_t n = 0;
         const auto events = trace(4, {true, true, true, true}, true, &n);
@@ -403,6 +426,15 @@ int main() try {
         c = strix::pair::choose_decode_shape(in);
         require(c.shape == strix::pair::DecodeShape::rotated, "state-bound -> rotated");
         require(c.rotated_ms < 0.8 * c.grouped_ms, "state-bound rotation saves the idle stage");
+        in.buffered_reply_bytes = 3U;
+        const auto backed_up = strix::pair::choose_decode_shape(in);
+        require(backed_up.shape == strix::pair::DecodeShape::grouped &&
+                    std::isinf(backed_up.rotated_ms) && std::isinf(backed_up.lanes_ms),
+                "rotation and per-lane overlap pay for whole unread replies");
+        in.buffered_reply_bytes = 8U;
+        const auto funded = strix::pair::choose_decode_shape(in);
+        require(funded.shape == c.shape && funded.cohorts == c.cohorts && funded.rotated_ms == c.rotated_ms,
+                "sufficient reply credit preserves the same plan");
         // not row-invariant: never rotated (EXACT)
         in.rows_invariant = false;
         c = strix::pair::choose_decode_shape(in);

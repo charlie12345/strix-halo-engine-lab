@@ -147,6 +147,12 @@ void prefill(pair::NormImage image) {
         const auto cost = pair::norm_wire_cost(site, rows, 1, {34.0, 1.0 / 3500.0, 0.0});
         check(link.payloads == std::vector<std::size_t>{cost.scatter_bytes, cost.gather_bytes}, "prefill wire accounting");
         check(cost.full_bytes == size * sizeof(float), "prefill baseline accounting");
+        std::vector<float> full_peer(size);
+        std::fill(output.begin(), output.end(), Native{});
+        pair::exchange_reduce_norm(site, rank, rows, partial[rank], full_peer, std::span<Native>(output), link,
+            [] {}, [&](auto a, auto b, auto normalized) { norm(0U, a, b, normalized); });
+        check(std::memcmp(output.data(), incumbent.data(), sizeof(incumbent)) == 0, "fused RMS bits differ");
+        check(link.payloads.size() == 3U && link.payloads.back() == cost.full_bytes, "fused RMS uses one exchange");
     });
 }
 

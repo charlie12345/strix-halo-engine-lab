@@ -143,6 +143,54 @@ struct RotationStats {
     std::array<std::uint64_t, 2> rounds{};  // finished rounds per cohort
 };
 
+enum class RotationIssue : std::uint8_t { issued, blocked, retired };
+
+// Each advance finishes at most one round in wire order. An owner may keep
+// this state across scheduler turns and retry a cohort when its backing or
+// input becomes ready. A live round may overlap only when the owner can
+// buffer its reply and issue the new round without reusing live scratch.
+class DecodeRotation {
+public:
+    template <class Issue, class Finish, class CanOverlap>
+    bool advance(Issue&& issue, Finish&& finish, CanOverlap&& can_overlap) {
+        bool progress = false;
+        for (std::size_t c = 0; c < in_flight_.size(); ++c) {
+            if (retired_[c] || in_flight_[c]) continue;
+            if (queued_ != 0U && !can_overlap(fifo_[0], c)) break;
+            const auto outcome = issue(c);
+            if (outcome == RotationIssue::blocked) continue;
+            progress = true;
+            if (outcome == RotationIssue::retired) {
+                retired_[c] = true;
+                continue;
+            }
+            in_flight_[c] = true;
+            fifo_[queued_++] = c;
+            ++stats_.issued;
+        }
+        if (queued_ == 0U) return progress;
+        const auto c = fifo_[0];
+        finish(c);
+        fifo_[0] = fifo_[1];
+        --queued_;
+        in_flight_[c] = false;
+        ++stats_.finished;
+        ++stats_.rounds[c];
+        if (queued_ != 0U) ++stats_.overlapped;
+        return true;
+    }
+
+    [[nodiscard]] bool retired() const noexcept { return queued_ == 0U && retired_[0] && retired_[1]; }
+    [[nodiscard]] std::size_t pending() const noexcept { return queued_; }
+    [[nodiscard]] const RotationStats& stats() const noexcept { return stats_; }
+
+private:
+    std::array<bool, 2> retired_{}, in_flight_{};
+    std::array<std::size_t, 2> fifo_{};
+    std::size_t queued_ = 0;
+    RotationStats stats_;
+};
+
 // Rotates two cohorts across steps. issue(c) issues cohort c's next round (its stage-0 work and sends) and returns
 // false when the cohort has nothing left to issue, which removes it from the rotation for good. finish(c) takes the
 // cohort's reply and commits it. A cohort is never issued while its previous round is unfinished (one step in flight
@@ -155,32 +203,10 @@ struct RotationStats {
 // while grouped_ms / lanes_ms are whole-step makespans (fill and drain included), as their drivers run.
 template <class Issue, class Finish>
 RotationStats rotate_decode_cohorts(Issue&& issue, Finish&& finish) {
-    std::array<bool, 2> alive{true, true}, in_flight{false, false};
-    std::array<std::size_t, 2> fifo{};
-    std::size_t queued = 0;
-    RotationStats out;
-    for (;;) {
-        for (std::size_t c = 0; c < 2; ++c) {
-            if (!alive[c] || in_flight[c]) continue;
-            if (!issue(c)) {
-                alive[c] = false;
-                continue;
-            }
-            in_flight[c] = true;
-            fifo[queued++] = c;
-            ++out.issued;
-        }
-        if (queued == 0U) break;
-        const auto c = fifo[0];
-        fifo[0] = fifo[1];
-        --queued;
-        finish(c);
-        in_flight[c] = false;
-        ++out.finished;
-        ++out.rounds[c];
-        if (queued != 0U) ++out.overlapped;
-    }
-    return out;
+    DecodeRotation rotation;
+    const auto next = [&](std::size_t c) { return issue(c) ? RotationIssue::issued : RotationIssue::retired; };
+    while (rotation.advance(next, finish, [](std::size_t, std::size_t) { return true; })) {}
+    return rotation.stats();
 }
 
 // Measured per-stage cost of one batched decode pass: fixed (weights, launches) + per row + per unit of state cost.
@@ -211,6 +237,10 @@ struct DecodeShapeInputs {
     // link is then unused and margin_ms (> 0, the binder's measured timing noise) replaces the one-exchange margin.
     bool hops_in_stage_costs = false;
     double margin_ms = 0.0;
+    // Transport credit for a complete unread reply. A missing credit keeps
+    // the binding's incumbent admission. The binder accounts for headers or
+    // commits before supplying the payload credit.
+    std::optional<std::uint64_t> buffered_reply_bytes{};
 };
 
 struct DecodeShapeChoice {
@@ -269,13 +299,18 @@ inline DecodeShapeChoice choose_decode_shape(const DecodeShapeInputs& in) {
     constexpr double never = std::numeric_limits<double>::infinity();
     out.rotated_ms = never;
     out.lanes_ms = never;
-    if (in.rows_invariant && !out.cohorts[0].empty() && !out.cohorts[1].empty()) {
+    const auto buffers_reply = [&](std::size_t rows) {
+        return !in.buffered_reply_bytes || in.reply_row_bytes == 0U ||
+               rows <= *in.buffered_reply_bytes / in.reply_row_bytes;
+    };
+    if (in.rows_invariant && !out.cohorts[0].empty() && !out.cohorts[1].empty() &&
+        buffers_reply(out.cohorts[0].size()) && (in.drained_steps || buffers_reply(out.cohorts[1].size()))) {
         const std::array<detail::PassTimes, 2> passes{
             detail::pass_times(in, out.cohorts[0].size(), partition.state[0]),
             detail::pass_times(in, out.cohorts[1].size(), partition.state[1])};
         out.rotated_ms = in.drained_steps ? lanes_step_ms(passes) : rotated_round_ms(passes[0], passes[1]);
     }
-    if (in.rows_invariant && in.lanes_allowed && in.rows.size() > 1U) {
+    if (in.rows_invariant && in.lanes_allowed && in.rows.size() > 1U && buffers_reply(1U)) {
         std::vector<detail::PassTimes> lanes;
         lanes.reserve(in.rows.size());
         for (const auto& row : in.rows) lanes.push_back(detail::pass_times(in, 1U, row.state_cost));

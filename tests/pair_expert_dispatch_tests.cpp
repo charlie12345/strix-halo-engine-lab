@@ -185,11 +185,24 @@ void empty_route() {
         check(joined.empty() && dense == 2U, "empty routes still run independent work");
     }
 }
+
+void placement_prices_wire() {
+    const auto base = ep::Residency::from_bounds({0U, 2U, 4U});
+    constexpr std::array ids{0U, 1U, 0U, 1U, 0U, 1U, 0U, 1U};
+    const std::array<unsigned, ids.size()> owners{};
+    const std::array samples{ep::ExpertRouteSample{ids, 1U, owners}};
+    const std::array cost{ep::ExpertCost{1., 1.}, ep::ExpertCost{1., 1.}};
+    const auto fast = ep::balance_dispatch_partition(base, samples, cost, {4U, 4U}, {0.01, 0.0001, 0.});
+    check(fast.owner[0] != fast.owner[1], "small dispatch and combine admit the balanced placement");
+    const auto slow = ep::balance_dispatch_partition(base, samples, cost, {4U, 4U}, {10., 0.1, 0.});
+    check(slow.owner == std::vector<std::uint32_t>{0, 0, 1, 1}, "wire prices keep the incumbent placement");
+}
 } // namespace
 
 int main() {
     try {
         balance();
+        placement_prices_wire();
         roundtrip(false);
         roundtrip(true);
         empty_route();

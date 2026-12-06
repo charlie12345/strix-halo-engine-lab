@@ -47,8 +47,10 @@
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #define STRIX_R1_HD __host__ __device__
+#define STRIX_R1_HD_INLINE __host__ __device__ __forceinline__
 #else
 #define STRIX_R1_HD
+#define STRIX_R1_HD_INLINE inline
 #endif
 
 namespace strix::moe_core::microscaled_r1 {
@@ -486,8 +488,9 @@ struct RowsOrder {
 struct RowsCta {
     unsigned unit, block;
 };
-// CTA `linear` (< units * blocks) of a rows launch. Precondition: 1 <= tile <= blocks, units >= 1.
-STRIX_R1_HD constexpr RowsCta rows_cta(const RowsOrder& order, unsigned linear) {
+// CTA `linear` (< units * blocks) of a rows launch. Precondition: 1 <= tile <= blocks, units >= 1. Inlined: an
+// out-of-line call passed `order` through scratch.
+STRIX_R1_HD_INLINE constexpr RowsCta rows_cta(const RowsOrder& order, unsigned linear) {
     const unsigned span = order.units * order.tile;  // CTAs of one full tile
     const unsigned full = order.blocks / order.tile;
     const unsigned index = linear / span;
@@ -2000,9 +2003,10 @@ template <unsigned Words>
 struct MaskAssignments {
     unsigned (&mask)[Words];
 
-    __device__ unsigned size() const { return union_assignment_count(mask); }
+    // Inlined so mask and taken stay in registers (an out-of-line take kept both in scratch).
+    __device__ __forceinline__ unsigned size() const { return union_assignment_count(mask); }
     template <unsigned Inputs>
-    __device__ unsigned take(unsigned (&taken)[Inputs]) { return union_take(mask, taken); }
+    __device__ __forceinline__ unsigned take(unsigned (&taken)[Inputs]) { return union_take(mask, taken); }
 };
 
 template <packed::MatrixFormat Format, unsigned TopK, unsigned GateColumns, unsigned Inputs,
@@ -2358,8 +2362,10 @@ inline bool one_row_ahead_selected() {
     return on;
 }
 
-// Pending native qualification of the alternate schedules, use the same compiled kernels for NVFP4/MXFP8 at
-// every per-row batch width. The different tail-ahead and union bodies can propagate different NaN bits.
+// NVFP4/MXFP8 down launches keep the one-row down kernels at every per-row batch width (the union down is not
+// admitted on HIP for them). The gate-up rows and union schedules are admitted: their lane sum pins the NaN + NaN
+// operand order (gemv::butterfly_sum). Prevalidated weights decode finite, so the accumulate FMA meets at most one
+// NaN product operand. The activation multiplies are not pinned (same order in every body's gfx1151 code today).
 template <packed::MatrixFormat Format>
 inline constexpr bool kHipReferenceRows =
     Format == packed::MatrixFormat::nvfp4 || Format == packed::MatrixFormat::mxfp8;
@@ -2367,17 +2373,6 @@ inline constexpr bool kHipReferenceRows =
 inline bool hip_whole_expert_selected() {
     static const bool enabled = envcfg::flag("STRIX_MOE_R1_WHOLE_EXPERT", false, EnvFlagMatch::exact);
     return enabled;
-}
-
-inline void record_hip_rows_decline() {
-    static const bool recorded = [] {
-        profile::record_decline({"STRIX_MOE_R1_WHOLE_EXPERT", "0", "one-row-kernels",
-                                 profile::DeclineOrigin::backend, {},
-                                 "HIP microscaled R1 alternate multi-row schedules lack bitwise identity on non-finite rows"},
-                                std::cerr);
-        return true;
-    }();
-    (void)recorded;
 }
 
 struct HipRowsDeviceKey {
@@ -2467,15 +2462,13 @@ template <packed::MatrixFormat Format, unsigned TopK>
 inline hipError_t enqueue_gate_up(const Args& args, hipStream_t stream, unsigned rows) {
     const unsigned columns = gate_blocks(args.intermediate, kGateColumns);
     const unsigned staged = staged_input_bytes<Format>(args.hidden);
-    if constexpr (!kHipReferenceRows<Format>) {
-        if (rows > 1U) {
-            const auto budget = current_rows_cache_bytes(Format, args, TopK, rows);
-            const auto order = gate_up_rows_order<Format>(args.intermediate, args.hidden, rows, TopK,
-                                                         kGateColumns, budget);
-            if (rows_order_launchable(order, kThreads, kBackendGridLimits)) {
-                gate_up_rows<Format, TopK><<<order.units * order.blocks, kThreads, staged, stream>>>(args, order);
-                return hipGetLastError();
-            }
+    if (rows > 1U) {
+        const auto budget = current_rows_cache_bytes(Format, args, TopK, rows);
+        const auto order = gate_up_rows_order<Format>(args.intermediate, args.hidden, rows, TopK,
+                                                     kGateColumns, budget);
+        if (rows_order_launchable(order, kThreads, kBackendGridLimits)) {
+            gate_up_rows<Format, TopK><<<order.units * order.blocks, kThreads, staged, stream>>>(args, order);
+            return hipGetLastError();
         }
     }
     // Each CTA reads exactly one (row, slot) or returns on its failure/invalid route.
@@ -2835,7 +2828,6 @@ inline cudaError_t launch(const Args& source, cudaStream_t stream, unsigned rows
                     args, rows, stream, whole_expert, hip_whole_expert_verify_admitted(rows, verify_window)))
                 return *status;
         }
-        if (rows > 1U && !whole_expert) detail::record_hip_rows_decline();
     }
 #endif
 
@@ -2843,18 +2835,19 @@ inline cudaError_t launch(const Args& source, cudaStream_t stream, unsigned rows
     bool union_gate = false;
     args.stream_weights = serve::resident_tail_overlap_enabled();
 #if defined(__HIPCC__) || defined(STRIX_MOE_R1_CUDA_PACKED_DOT)
-    if constexpr (TopK <= 256U / kMaxLaunchRows
+    if constexpr (TopK <= 256U / kMaxLaunchRows) {
 #if defined(__HIPCC__)
-                  && !detail::kHipReferenceRows<Format>
+        constexpr bool union_down = kUnionDown<Format> && !detail::kHipReferenceRows<Format>;
+#else
+        constexpr bool union_down = kUnionDown<Format>;
 #endif
-    ) {
         const auto try_union = [&]<unsigned Capacity>() {
-            constexpr auto grids = kUnionDown<Format> ? Grids::both : Grids::gate;
+            constexpr auto grids = union_down ? Grids::both : Grids::gate;
             if (!fits_union<Format, TopK, Capacity>(args, rows, kBackendGridLimits, grids)) return success;
             union_gate = true;
             if (const auto status = launch_gate_up_union<Format, TopK, Capacity>(args, rows, stream); status != success)
                 return status;
-            if constexpr (kUnionDown<Format>) return launch_down_union<Format, TopK, Capacity>(args, rows, stream);
+            if constexpr (union_down) return launch_down_union<Format, TopK, Capacity>(args, rows, stream);
             else return success;  // one return per instantiation (MSVC C4702 under /WX)
         };
         const unsigned capacity = decode_union_capacity(expert_union, rows, wide_rows);
@@ -2864,7 +2857,7 @@ inline cudaError_t launch(const Args& source, cudaStream_t stream, unsigned rows
         if constexpr (TopK <= 256U / kWideLaunchRows) {
             if (capacity == kWideLaunchRows) status = try_union.template operator()<kWideLaunchRows>();
         }
-        if (status != success || (union_gate && kUnionDown<Format>)) return status;
+        if (status != success || (union_gate && union_down)) return status;
     }
 #else
     (void)expert_union;

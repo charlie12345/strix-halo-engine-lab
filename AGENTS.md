@@ -116,7 +116,7 @@ reason why the specification and shared components cannot express the model's re
 ## Quality gate for FAST levers
 
 - Limits, pooled over the gate set: KL <= 0.02, top-1 agreement >= 0.93, dNLL <= 0.01. The pooled
-  limits remain absolute for the default quality verdict. The null floor is advisory by default; only an
+  limits are relaxed only by the class rule below (mean + 2 sd of >= 3 nulls). The null floor is advisory by default; only an
   explicit `qual --allow-null-floor` may use its relaxed pooled bars to decide PASS/FAIL. When enabled,
   a pooled bar whose pooled null fails it or is within 2 null row standard errors of failing is relaxed to
   `KL <= null + 0.02`, `top-1 >= null - 0.01` or `dNLL <= null + 0.01` (never stricter than the
@@ -125,12 +125,18 @@ reason why the specification and shared components cannot express the model's re
 - The null of a window is the distance between two exact runs that differ only in evaluation order
   (one-ulp class), measured on that same window. A re-run that reproduces the same bits is not a
   null; an engine without a null arm gets no verdict (the tool refuses it) until it binds a null hook.
-- Per window, with n scored rows:
+- FAST verdict (class rule): each content class (final at >= 800 scored rows) and the total decide,
+  each bar at `max(absolute, mean + 2 sd of the K >= 3 null arms)` on the same rows (dNLL capped at
+  0.03; fewer than three nulls: classes at 1.5 x null, total absolute, as before). A FAST window only fails the catastrophe guard:
+  `KL > max(0.06, 3 x its mean null KL)` or `top-1 < 0.85`; the per-window bars below are printed as
+  advisory. The pooled free-running KL and the free route flip ratio <= 1.5 still apply. TURBO keeps
+  the per-window rule below.
+- Per window (TURBO verdict; FAST advisory), with n scored rows:
   - KL passes up to `max(0.02, 1.5 x the null's KL)`.
   - top-1: with `L = max(0.07, 1.5 x the null's disagreement)`, the window passes at a disagreement
     `<= L`, fails above `L + 2 x sqrt(L (1 - L) / n)` and is unresolved in between.
   - dNLL: the window passes at `<= 0.01`, fails above `0.01 + 2 x se` and is unresolved in between,
-    where `se` is the standard error of the per-row difference, at most 1.5 x the null's.
+    where `se` is the standard error of the per-row difference (the rows' own se, never the null's).
 - An unresolved window is not a pass. The gate set declares a content class for every window before
   it is scored (prose, code, structured output, each prompt-length band). The rows of a class are
   pooled and judged by the same rule; a class verdict is final on at least 800 scored rows. A

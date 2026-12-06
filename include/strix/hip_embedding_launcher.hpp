@@ -5,6 +5,7 @@
 #include "strix/hip_runtime_launchers.hpp"
 #include "strix/launch_dispatch.hpp"
 #include "strix/graph_inputs.hpp"
+#include "strix/core/mtp_launchers.hpp"
 
 #include <cstdint>
 #include <string>
@@ -61,16 +62,7 @@ private:
     HipEmbeddingLauncherConfig config_;
 };
 
-struct MtpNativeContext;
-void preflight_hip_mtp_embedding(const MtpNativeContext&,std::uint32_t token);
-void launch_hip_mtp_embedding(const MtpNativeContext&,std::uint32_t token,void* stream);
-// Same row load/store as above with the token read on device (sync-free draft
-// chain); an out-of-vocabulary word reads row 0 and is rejected by its producer.
-void launch_hip_mtp_embedding_device(const MtpNativeContext&,const std::uint32_t* token,void* stream);
-// Multi-session draft batch: row t loads tokens[t] (a device token word, as launch_hip_mtp_embedding_device) or,
-// when tokens[t] is null, the host token values[t] (as launch_hip_mtp_embedding); at most 8 contexts.
-void launch_hip_mtp_embedding_rows(std::span<const MtpNativeContext> contexts,std::span<const std::uint32_t* const> tokens,
-    std::span<const std::uint32_t> values,void* stream);
+// Native MTP entry points: declared by the speculation layer (strix/core/mtp_launchers.hpp).
 
 // Framework-free row gather over the same kernels (for an engine adapter that owns its pointers): one GGML table on
 // the device (F32 / F16 / BF16 / Q8_0 / IQ4_XS / K / GSQ kinds, row_width values per row, vocabulary_size rows).
@@ -87,10 +79,5 @@ void launch_hip_embedding_rows(const HipEmbeddingTable& table, HipActivationStor
 // device-token rule of launch_hip_mtp_embedding_device: its producer rejects it).
 void launch_hip_embedding_device_row(const HipEmbeddingTable& table, HipActivationStorage output,
     const std::uint32_t* device_id, void* out, void* stream);
-
-// Tiled prompt priming: row t loads host token tokens[t] into outputs[t] (BF16 [hidden]) with
-// launch_hip_mtp_embedding's row load/store; one owner, at most 8 rows.
-void launch_hip_mtp_embedding_rows_to(const MtpNativeContext&,std::span<const std::uint32_t> tokens,
-    std::span<std::uint16_t* const> outputs,void* stream);
 
 }  // namespace strix

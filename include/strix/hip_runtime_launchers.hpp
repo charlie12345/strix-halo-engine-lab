@@ -2,6 +2,7 @@
 
 #include "strix/execution_binding.hpp"
 #include "strix/launch_dispatch.hpp"
+#include "strix/core/mtp_launchers.hpp"
 
 #include <cstdint>
 #include <span>
@@ -138,16 +139,5 @@ private:
     HipElementwiseLauncherConfig config_;
 };
 
-// Source-only native MTP entry points; qualification is separate.
-struct MtpNativeContext;
-enum class MtpInjectRole : unsigned { attention, mlp };
-void preflight_hip_mtp_inject(const MtpNativeContext&,MtpInjectRole);
-void launch_hip_mtp_inject(const MtpNativeContext&,MtpInjectRole,void* stream);
-// Multi-session draft batch (at most 8 contexts, on `stream`): every context's inject, and every context's
-// publish_next_state copy (wide_next -> wide_current); each row equals its own one-token launch/copy.
-void launch_hip_mtp_inject_rows(std::span<const MtpNativeContext> contexts,MtpInjectRole,void* stream);
-void launch_hip_mtp_publish_next_rows(std::span<const MtpNativeContext> contexts,void* stream);
-void preflight_hip_mtp_moe_combine(const MtpNativeContext&);
-void launch_hip_mtp_moe_combine(const MtpNativeContext&,void* stream);
-
+// Native MTP entry points: declared by the speculation layer (strix/core/mtp_launchers.hpp).
 }  // namespace strix

@@ -2,7 +2,7 @@
 #include <type_traits>
 #include "strix/hip_check.hpp"
 #include "strix/env_flags.hpp"
-#include "strix/hip_qwen_dpp_reduce.hpp"
+#include "strix/hip_wave32_dpp.hpp"
 #include "strix/spec/mtp/hip_mtp_fast_draft.hpp"
 #include "strix/spec/mtp/hip_mtp_input_fusion.hpp"
 #include <cstdlib>
@@ -208,8 +208,8 @@ __global__ __launch_bounds__(256) void mtp_input_projections_wave_rows(HipMtpInp
 #pragma unroll
     for(unsigned k=0;k<R;++k) {
         for(unsigned d=16U;d;d>>=1U) {
-            embedding[k]+=strix::qwen_dpp::xor32(embedding[k], d);
-            for(unsigned s=0;s<hc;++s) sums[k][s]+=strix::qwen_dpp::xor32(sums[k][s], d);
+            embedding[k]+=strix::hip_wave32_dpp::xor32(embedding[k], d);
+            for(unsigned s=0;s<hc;++s) sums[k][s]+=strix::hip_wave32_dpp::xor32(sums[k][s], d);
         }
     }
     if(lane)return;
@@ -286,8 +286,8 @@ __global__ __launch_bounds__(256) void mtp_input_projections_batch(HipMtpInputFu
 #pragma unroll
             for(unsigned t=0;t<Count;++t)
                 for(unsigned d=16U;d;d>>=1U) {
-                    embedding[k][t]+=strix::qwen_dpp::xor32(embedding[k][t], d);
-                    for(unsigned s=0;s<hc;++s) sums[k][t][s]+=strix::qwen_dpp::xor32(sums[k][t][s], d);
+                    embedding[k][t]+=strix::hip_wave32_dpp::xor32(embedding[k][t], d);
+                    for(unsigned s=0;s<hc;++s) sums[k][t][s]+=strix::hip_wave32_dpp::xor32(sums[k][t][s], d);
                 }
         if(lane)return;
 #pragma unroll
@@ -330,8 +330,8 @@ __global__ __launch_bounds__(256) void mtp_input_projections_batch(HipMtpInputFu
 #pragma unroll
     for(unsigned t=0;t<Count;++t) {
         for(unsigned d=16U;d;d>>=1U) {
-            embedding[t]+=strix::qwen_dpp::xor32(embedding[t], d);
-            for(unsigned s=0;s<hc;++s) sums[t][s]+=strix::qwen_dpp::xor32(sums[t][s], d);
+            embedding[t]+=strix::hip_wave32_dpp::xor32(embedding[t], d);
+            for(unsigned s=0;s<hc;++s) sums[t][s]+=strix::hip_wave32_dpp::xor32(sums[t][s], d);
         }
     }
     if(lane)return;
@@ -364,8 +364,8 @@ __global__ __launch_bounds__(256) void mtp_input_projections_wave(HipMtpInputFus
         }
     }
     for(unsigned d=16U;d;d>>=1U) {
-        embedding+=strix::qwen_dpp::xor32(embedding, d);
-        for(unsigned stream=0;stream<4U;++stream) sums[stream]+=strix::qwen_dpp::xor32(sums[stream], d);
+        embedding+=strix::hip_wave32_dpp::xor32(embedding, d);
+        for(unsigned stream=0;stream<4U;++stream) sums[stream]+=strix::hip_wave32_dpp::xor32(sums[stream], d);
     }
     if(lane)return;
     const float projected=rounded(embedding,r.projection_rounding);

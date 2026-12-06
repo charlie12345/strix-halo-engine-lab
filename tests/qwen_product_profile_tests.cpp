@@ -25,6 +25,12 @@ template<class F> void refuses(F operation, std::string_view needle) {
     check(false, "expected refusal");
 }
 using Env = std::map<std::string, std::string>;
+// Exact prefill switches every tier resolves at the incumbent (builtin) value until device identity and timing
+// qualify them (their own coverage: qwen_profile_resolution_tests prefill_storage_and_append_switches).
+bool held_at_incumbent(std::string_view name) {
+    return name == "qsa_compact_inputs" || name == "qsa_norm_append" || name == "gdn_prefill_bf16_workspace";
+}
+constexpr std::size_t kHeldRows = 3U;
 pr::Lookup lookup(const Env& env) {
     return [&env](const char* key) -> const char* {
         const auto it = env.find(key);
@@ -70,15 +76,18 @@ void product() {
                     "fast exports distinct provisional provenance without permission");
             }
             check(r.qualification() == (provisional ? "qualification in progress: qsa_budget,moe_route_bf16,gdn_fp16_chunk" : "qualified"), "qualification names applied provisional rows");
-            check(r.entries.size() == (profile == pr::Name::fast ? 6U : 2U), "fast carries the product rows; EXACT and quality only the FP16 prefill off rows");
+            check(r.entries.size() == (profile == pr::Name::fast ? 6U : 2U) + kHeldRows,
+                "fast carries the product rows; EXACT and quality only the FP16 prefill off rows (plus the incumbent-held rows)");
             const auto json = strix::serve::parse_json_unique(r.json());
             check(json.find("profile")->as_string() == pr::name(profile), "JSON profile name");
             check(json.find("unqualified")->size() == 0U, "provisional is distinct from unqualified rows");
             check(json.find("provisional")->size() == (provisional ? 3U : 0U) &&
                 (!provisional || json.find("provisional")->as_array()[0].as_string() == "qsa_budget"), "JSON provisional list");
-            check(json.find("pending")->size() == r.entries.size() - (provisional ? 4U : 2U) - (gdn ? 1U : 0U), "JSON pending rows");
+            check(json.find("pending")->size() == r.entries.size() - (provisional ? 4U : 2U) - (gdn ? 1U : 0U) - kHeldRows, "JSON pending rows");
             for (const auto& entry : r.entries) {
-                if (provisional && entry.lever->name == "moe_route_bf16") {
+                if (held_at_incumbent(entry.lever->name)) {
+                    check(entry.status == pr::Status::builtin && entry.value == entry.lever->builtin, "held rows keep the incumbent");
+                } else if (provisional && entry.lever->name == "moe_route_bf16") {
                     check(entry.status == pr::Status::provisional && entry.value == "1", "provisional row applies");
                     const auto* row = json.find("levers")->find("moe_route_bf16");
                     check(row->find("status")->as_string() == "provisional", "JSON provisional row status");
@@ -98,7 +107,7 @@ void product() {
                     check(!entry.target.empty(), "pending records declared target");
                 }
             }
-            check(r.notices().size() == (profile == pr::Name::quality ? 1U : provisional ? r.entries.size() - 2U : 0U),
+            check(r.notices().size() == (profile == pr::Name::quality ? 1U : provisional ? r.entries.size() - 2U - kHeldRows : 0U),
                 "one notice per provisional or pending row");
             unsigned provisional_notices = 0;
             for (const auto& notice : r.notices()) if (notice.find("moe_route_bf16") != std::string::npos) {
@@ -114,12 +123,19 @@ void product() {
         pr::resolve(pr::Name::standard, inputs).json().find("\"note\"") == std::string::npos, "quality receipt names the default it runs");
     for (const auto& lever : pr::levers()) {
         check(!lever.name.empty() && (!lever.option.empty() || !lever.env.empty() || lever.name == "prefill_f16wmma") && !lever.source.empty(), "editable table has provenance and a CLI or environment control");
+        if (held_at_incumbent(lever.name)) {
+            bool incumbent = !lever.env.empty();
+            for (std::size_t c = 0; c < lever.value.size(); ++c)
+                incumbent = incumbent && lever.value[c] == lever.builtin && lever.ready[c] && lever.runnable[c] && !lever.provisional[c];
+            check(incumbent && lever.kind == pr::Kind::exact, "held exact rows name the incumbent in every tier");
+            continue;
+        }
         const bool exact_off = lever.name == "prefill_f16wmma" || lever.name == "hc_output_wmma";
         check(exact_off ? lever.value[0] == lever.off && lever.value[2] == lever.off : lever.value[0].empty() && lever.value[2].empty(),
             "default and quality leave every lever alone except the FP16 WMMA prefill rows, which they switch off");
         check((exact_off ? lever.ready[1] && lever.value[1] == lever.builtin : !lever.ready[1]) && lever.runnable[1] == (lever.name == "qsa_budget" || lever.name == "moe_route_bf16" || lever.name == "gdn_fp16_chunk" ||
-                lever.name == "moe_route_prune" || lever.name == "decode_q6p" || exact_off),
-            "QSA budget, MoE route storage, the GDN chunk route, the optional route prune and decode Q6P32 are runnable");
+                lever.name == "moe_route_prune" || lever.name == "decode_q6p" || lever.name == "moe_decode_dot2" || exact_off),
+            "FAST table lists runnable prefill and decode candidates");
         check(!lever.provisional[0] && !lever.provisional[2] &&
             lever.provisional[1] == (lever.name == "qsa_budget" || lever.name == "moe_route_bf16" || lever.name == "gdn_fp16_chunk"),
             "fast QSA budget, MoE route storage and the GDN chunk route are provisional");

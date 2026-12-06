@@ -400,6 +400,35 @@ std::string cells(const pr::Resolution& r) {
         out += std::string(entry.lever->name) + "=" + entry.value + ":" + std::string(pr::status_name(entry.status)) + ";";
     return out;
 }
+void prefill_storage_and_append_switches() {
+    for (const auto* key : {"qsa_compact_inputs", "qsa_norm_append", "gdn_prefill_bf16_workspace"}) {
+        Env env;
+        dc::Options cli;
+        cli.product_profile_inputs.env = lookup(env);
+        cli.product_profile_inputs.allow_pending = true;
+        auto server = cli;
+        server.http_serve = true;
+        for (const auto tier : {pr::Name::standard, pr::Name::fast, pr::Name::turbo, pr::Name::quality}) {
+            cli.product_profile_requested = server.product_profile_requested = tier;
+            const auto baseline = dc::resolve_request_product_profile(cli, 8192);
+            const auto* row = baseline.find(key);
+            check(row && row->value == "0" && row->status == pr::Status::builtin,
+                  "unverified prefill switches keep the incumbent in every tier");
+            for (const auto* value : {"0", "1"}) {
+                env[std::string(row->lever->env)] = value;
+                const auto resolved_cli = dc::resolve_request_product_profile(cli, 8192);
+                const auto resolved_server = dc::resolve_request_product_profile(server, 8192);
+                const auto* a = resolved_cli.find(key);
+                const auto* b = resolved_server.find(key);
+                const auto status = *value == '0' ? pr::Status::off : pr::Status::explicit_env;
+                check(a && b && a->value == value && b->value == value && a->status == status && b->status == status,
+                      "CLI and HTTP keep the same explicit prefill switch");
+            }
+            env.clear();
+        }
+    }
+}
+
 void implicit_preset_is_the_model_preset() {
     const auto description = strix::model_description::load(std::string(STRIX_SOURCE_DIR) + "/models/qwen3.8-flash-next.toml");
     const auto* declared = description.find("presets.default");
@@ -449,6 +478,7 @@ int main(int argc,char** argv) try {
     registered_controls_resolve_builtin();
     exact_resolves_no_bit_changing_prefill_lever();
     implicit_preset_is_the_model_preset();
+    prefill_storage_and_append_switches();
     product_matrix(); admission_matrix(); defaults_matrix(); config_matrix(); identities();
 #ifndef STRIX_STEP1_ORIGINAL
     common_adapters();

@@ -1,7 +1,7 @@
 // Device fixture of the small-M grouped W4A4 expert tile (moeport B, wave4/merge/moeport-SPEC.md; sm_120a only).
 // Rows 1, 2, 4, 8, 16, 64, 512 tokens x TopK 8 over 16 experts, K 1152 and 2304, 256 outputs. Per row count: an expert-sorted
 // plan in the moe_align form (moe_core::expert_tile_plan::build_host, the shared host plan), the
-// token image quantised once, plan_descriptors + launch_small_m with the policy select_small_m_tile picks, FP32 and BF16
+// token image quantised once, plan_descriptor + launch_small_m with the policy select_small_m_tile picks, FP32 and BF16
 // stores. Checks:
 // 1. bitwise against a host W4A4 reference with FP32 accumulation in m16n8k64 k order (each 64-input block's exact product
 //    sum rounded to FP32, blocks added in ascending order, then * (expert global scale * row scale));
@@ -30,6 +30,12 @@ namespace {
 namespace gw = strix::moe_core::grouped_w4a4;
 namespace packed = strix::weight::microscaled;
 namespace sm = strix::cuda::core::grouped_w4a4::sm120;
+
+// The descriptor body of the production small-M prologue (one thread per plan tile).
+__global__ void plan_descriptors(const sm::PlanDescriptorArgs a, bool overlap) {
+    strix::cuda_core::resident_tail::enter_if(overlap);
+    sm::plan_descriptor(a, blockIdx.x * blockDim.x + threadIdx.x);
+}
 
 #define CK(x)                                                                                    \
     do {                                                                                         \
@@ -167,7 +173,7 @@ std::map<std::uint32_t, std::vector<float>> run(unsigned tokens, unsigned K, con
 
     const auto describe = [&](bool bf16) {
         sm::PlanDescriptorArgs d{dplan, p.max_ctas, p.tile_rows, dexperts, dbase, bf16 ? nullptr : dout, K, kOut, dtiles, dcount};
-        CK(strix::cuda_core::resident_tail::launch_step(sm::plan_descriptors, dim3(sm::cdiv(p.max_ctas, 128U)), dim3(128U), 0U,
+        CK(strix::cuda_core::resident_tail::launch_step(plan_descriptors, dim3(sm::cdiv(p.max_ctas, 128U)), dim3(128U), 0U,
                                                         nullptr, d));
     };
     gw::Args args{{dtiles, p.max_ctas, K, kOut, dcount, nullptr, p.tile_rows}, dbase, image};

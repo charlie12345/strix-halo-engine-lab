@@ -278,15 +278,15 @@ bool qpf2k_stage_batch_launch(const std::vector<QsaKnownRows<8U>>& tiles,
     batch.max_blocks = max_blocks; batch.groups = groups;
     batch.slot = &slot; // arm lifetime protection before submitting any descriptor reader
     next = (next + 1U) % ring.size();
-    if (!norm_appended) with_qwen_rotary(model, stream, [&](auto... rotary_source) {
+    with_qwen_rotary(model, stream, [&](auto... rotary_source) { // the fused append reads the same tables
         hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_index::rope_table_kernel<64U, true, decltype(rotary_source)...>), dim3(64U, groups), dim3(64), 0, stream,
             qsa_index::NormGroupViews<64U>{}, rotary, model.rope_theta, slot.norms, rotary_source...);
     });
     dispatch_small_kind(type, [&](auto kind) {
         if (norm_appended)
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::norm_rope_append_kernel<decltype(kind)::value, 64U, true>),
-                dim3(attn::norm_rope_append::head_blocks(max_heads), 64U, groups), dim3(256), 0, stream,
-                qsa_index::NormGroupViews<64U>{}, qsa_flash::NormAppendRows<64U>{}, model.rms_norm_epsilon, rotary, model.rope_theta,
+                dim3(attn::norm_rope_append::wave_blocks(64U, max_heads), groups), dim3(256), 0, stream,
+                qsa_index::NormGroupViews<64U>{}, qsa_flash::NormAppendRows<64U>{}, model.rms_norm_epsilon, rotary,
                 reinterpret_cast<std::uint16_t*>(a.raw_state.address), reinterpret_cast<std::uint16_t*>(a.kv_state.address),
                 a.index_dim, a.kv_width, slot.norms, slot.stores);
         else if (wave_norm)

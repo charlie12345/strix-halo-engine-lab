@@ -33,20 +33,21 @@ static bool check_cache_coverage(unsigned q_heads, unsigned key_heads, unsigned 
     const auto heads = q_heads + key_heads;
     const auto width = key_heads * dim;
     std::vector<unsigned> writes(7U * 2U * width);
-    for (const auto position : positions) {
-        const auto row = static_cast<std::size_t>(append::kv_row_offset(position, width));
-        for (unsigned block = 0; block < append::head_blocks(heads); ++block)
-            for (unsigned wave = 0; wave < append::waves_per_block; ++wave) {
-                const auto head = block * append::waves_per_block + wave;
-                if (head < q_heads || head >= heads) continue;
-                const auto base = row + (head - q_heads) * dim;
-                for (unsigned lane = 0; lane < append::lanes; ++lane)
-                    for (unsigned feature = lane; feature < dim; feature += append::lanes) {
-                        ++writes.at(base + feature);
-                        ++writes.at(base + width + feature);
-                    }
-            }
-    }
+    const auto rows = static_cast<unsigned>(positions.size());
+    for (unsigned block = 0; block < append::wave_blocks(rows, heads); ++block)
+        for (unsigned slot = 0; slot < append::waves_per_block; ++slot) {
+            const auto wave = block * append::waves_per_block + slot;
+            if (wave >= rows * heads) continue;
+            const auto head = wave % heads;
+            if (head < q_heads) continue;
+            const auto row = static_cast<std::size_t>(append::kv_row_offset(positions[wave / heads], width));
+            const auto base = row + (head - q_heads) * dim;
+            for (unsigned lane = 0; lane < append::lanes; ++lane)
+                for (unsigned feature = lane; feature < dim; feature += append::lanes) {
+                    ++writes.at(base + feature);
+                    ++writes.at(base + width + feature);
+                }
+        }
     for (unsigned position = 0; position < 7U; ++position) {
         const unsigned expected = position == 1U || position == 3U || position == 5U ? 1U : 0U;
         for (unsigned feature = 0; feature < 2U * width; ++feature)

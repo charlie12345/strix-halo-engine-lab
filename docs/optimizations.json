@@ -139,8 +139,8 @@
     "name": "Fused QSA norm, RoPE and KV append",
     "flag_or_env": "STRIX_QSA_NORM_APPEND",
     "default": "0 in every tier; opt in with 1 pending native checks",
-    "exact": "Shared reduction order and native rotary coefficients; integrated native identity pending with FP32 and BF16 input workspaces.",
-    "gain": "One launch in place of three on admitted groups; timing pending.",
+    "exact": "Shared reduction order and the separate path's rotary coefficient table; integrated native identity pending with FP32 and BF16 input workspaces.",
+    "gain": "Two launches (coefficient table, fused norm and append) in place of three on admitted groups; timing pending.",
     "preconditions": "HIP, eligible grouped wave norm, native RoPE and BF16 KV.",
     "off_switch": "STRIX_QSA_NORM_APPEND=0 before startup",
     "doc_anchor": "docs/optimizations.md#fused-qsa-norm-rope-and-kv-append"

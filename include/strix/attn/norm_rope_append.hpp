@@ -14,8 +14,10 @@ inline constexpr unsigned lanes = 32U;
 inline constexpr unsigned waves_per_block = 8U;
 inline constexpr unsigned max_rotary_pairs = 64U;
 
-STRIX_NRA_HD constexpr unsigned head_blocks(unsigned heads) {
-    return (heads + waves_per_block - 1U) / waves_per_block;
+// One wave per (row, head), packed across rows like the separate wave norm launch:
+// wave w is row w / heads, head w % heads (no partially empty block per row).
+STRIX_NRA_HD constexpr unsigned wave_blocks(unsigned rows, unsigned heads) {
+    return (rows * heads + waves_per_block - 1U) / waves_per_block;
 }
 
 constexpr bool fits(unsigned rotary, unsigned key_heads, unsigned head_dim, unsigned head_stride, unsigned kv_width) {

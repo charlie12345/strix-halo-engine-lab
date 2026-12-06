@@ -299,9 +299,14 @@ static void compare_norm_append(const qsa_index::NormGroupViews<Rows>& reference
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(store_rows_kernel<Rows>), dim3(2U, Rows), dim3(256), 0, stream,
         store, baseline[0], baseline[1], IndexDim, KvWidth);
 
+    // The fused arm builds its own coefficient table (the production launch order).
+    auto fused_table = fused;
+    fused_table.table = dalloc<float2>(static_cast<std::size_t>(Rows) * (Rotary / 2U));
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_index::rope_table_kernel<Rows>),
+        dim3(Rows), dim3(64), 0, stream, fused_table, Rotary, Theta);
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::norm_rope_append_kernel<SmallWeightKind::bf16, Rows>),
-        dim3(attn::norm_rope_append::head_blocks(Heads), Rows), dim3(256), 0, stream, fused, append_inputs,
-        Epsilon, Rotary, Theta, candidate[0], candidate[1], IndexDim, KvWidth);
+        dim3(attn::norm_rope_append::wave_blocks(Rows, Heads)), dim3(256), 0, stream, fused_table, append_inputs,
+        Epsilon, Rotary, candidate[0], candidate[1], IndexDim, KvWidth);
     check(hipGetLastError(), "norm append launch");
     check(hipStreamSynchronize(stream), "norm append sync");
 
@@ -315,6 +320,7 @@ static void compare_norm_append(const qsa_index::NormGroupViews<Rows>& reference
         check(hipFree(baseline[i]), "free baseline state");
         check(hipFree(candidate[i]), "free candidate state");
     }
+    check(hipFree(fused_table.table), "free fused table");
     check(hipFree(value), "free append input");
 }
 
@@ -698,14 +704,14 @@ static void run_stage_batch_case(unsigned groups, bool wave, bool edges, hipStre
     }
     for (unsigned g = 0; g + 1U < groups; ++g) batch.store[g].journal = nullptr;
     check(hipMemcpy(batch.ds, batch.store.data(), groups * sizeof(batch.store[0]), hipMemcpyHostToDevice), "batch store descriptors");
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_index::rope_table_kernel<Rows, true>), dim3(Rows, groups), dim3(64), 0, s,
+        qsa_index::NormGroupViews<Rows>{}, Rotary, Theta, batch.dn);
     if (append) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::norm_rope_append_kernel<Kind, Rows, true>),
-            dim3(attn::norm_rope_append::head_blocks(batch.max_heads), Rows, groups), dim3(256), 0, s,
-            qsa_index::NormGroupViews<Rows>{}, qsa_flash::NormAppendRows<Rows>{}, Epsilon, Rotary, Theta,
+            dim3(attn::norm_rope_append::wave_blocks(Rows, batch.max_heads), groups), dim3(256), 0, s,
+            qsa_index::NormGroupViews<Rows>{}, qsa_flash::NormAppendRows<Rows>{}, Epsilon, Rotary,
             batch.raw, batch.kv, Dim, Dim, batch.dn, batch.ds);
     } else {
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_index::rope_table_kernel<Rows, true>), dim3(Rows, groups), dim3(64), 0, s,
-            qsa_index::NormGroupViews<Rows>{}, Rotary, Theta, batch.dn);
         if (wave)
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::norm_rope_wave_kernel<Kind, Rows, true>),
                 dim3((Rows * batch.max_heads + 7U) / 8U, groups), dim3(256), 0, s,

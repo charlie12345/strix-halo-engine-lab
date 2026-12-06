@@ -108,37 +108,36 @@ template <unsigned Rows> struct NormAppendRows {
     bool compact_kv = false;
 };
 
-// One wave per (token, head). A block computes the native rotary coefficients once
-// for its waves. No coefficient table or normalized K is reloaded from global memory.
+// One wave per (token, head), the separate wave launch's mapping (wave_blocks: packed across rows),
+// plus the K/V append of the stored values and the raw index key store. The rotary coefficients
+// come from the group's rope_table_kernel table (views.table, launched first on the same stream),
+// the separate path's own source: no per-block trigonometry, no LDS and no workgroup barrier.
+// The (row, head 0) wave stores the row's raw index key after its own norm work.
 template <SmallWeightKind Kind, unsigned Rows, bool Batch = false>
 __global__ __launch_bounds__(256) void norm_rope_append_kernel(qsa_index::NormGroupViews<Rows> single,
-    NormAppendRows<Rows> single_store, float epsilon, unsigned rotary_dim, float theta,
+    NormAppendRows<Rows> single_store, float epsilon, unsigned rotary_dim,
     std::uint16_t* raw_state, std::uint16_t* kv_state, unsigned index_dim, unsigned kv_width,
     const qsa_index::NormGroupViews<Rows>* groups = nullptr, const QsaRowsStoreViews<Rows>* stores = nullptr) {
     namespace append = attn::norm_rope_append;
     const auto& views = [&]() -> const auto& {
-        if constexpr (Batch) return groups[blockIdx.z];
+        if constexpr (Batch) return groups[blockIdx.y];
         else return single;
     }();
     const auto& store = [&]() -> const auto& {
-        if constexpr (Batch) return stores[blockIdx.z];
+        if constexpr (Batch) return stores[blockIdx.y];
         else return single_store;
     }();
-    const unsigned row = blockIdx.y, tid = threadIdx.x;
+    const unsigned lane = threadIdx.x % append::lanes;
+    const unsigned heads = views.heads[0] + views.heads[1] + views.heads[2];
+    const unsigned wave = blockIdx.x * append::waves_per_block + threadIdx.x / append::lanes;
+    if (wave >= Rows * heads) return;
+    const unsigned row = wave / heads;
+    const unsigned head = wave % heads;
     const auto position = views.position[row];
-    const auto heads = views.heads[0] + views.heads[1] + views.heads[2];
-    if (blockIdx.x >= append::head_blocks(heads)) return;
-
-    __shared__ float2 coefficients[append::max_rotary_pairs];
-    if (tid < rotary_dim / 2U)
-        coefficients[tid] = qsa_index::native_rope_coefficients(position, tid, rotary_dim, theta);
-    if (blockIdx.x == 0U)
-        for (unsigned feature = tid; feature < index_dim; feature += blockDim.x)
+    norm_rope_wave<Kind>(views, row, head, lane, epsilon, rotary_dim,
+        views.table + static_cast<std::uint64_t>(row) * (rotary_dim / 2U),
+        AppendNormKv{kv_state + append::kv_row_offset(position, kv_width), {store.v[row], store.compact_kv}, kv_width});
+    if (head == 0U)
+        for (unsigned feature = lane; feature < index_dim; feature += append::lanes)
             qsa_store_raw_key<Rows>(store.index_key[row], raw_state, store.journal, position, row, index_dim, feature);
-    __syncthreads();
-
-    const unsigned head = blockIdx.x * append::waves_per_block + tid / append::lanes;
-    if (head < heads)
-        norm_rope_wave<Kind>(views, row, head, tid % append::lanes, epsilon, rotary_dim, coefficients,
-            AppendNormKv{kv_state + append::kv_row_offset(position, kv_width), {store.v[row], store.compact_kv}, kv_width});
 }

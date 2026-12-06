@@ -11,6 +11,7 @@
 // Selection helpers additionally mirror the production union-cap score-preservation control (default false).
 #include "strix/qpf2k_defaults.hpp"
 #include "strix/attn/norm_rope_append.hpp"
+#include "strix/qsa_shape.hpp"  // qsa_shape:: used by hip_qsa_prefill_index.inc and hip_qsa_fast_prefill.inc
 #include "strix/env_flags.hpp"  // envcfg::flag used by hip_qsa_prefill_flash.inc
 #include "strix/hip_qwen_dpp_reduce.hpp"  // qwen_dpp::xor32 used by hip_qsa_prefill_flash.inc
 #include <hip/hip_runtime.h>

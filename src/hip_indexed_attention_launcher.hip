@@ -6326,13 +6326,12 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
             for (unsigned s = 0; s < 3U; ++s) wave_norm = wave_norm && (norm_heads[s] == 0U || norm_dims[s] >= 32U);
             norm_appended = wave_norm && (subparts & 2U) && qsa_norm_append_enabled(model) &&
                 attn::norm_rope_append::fits(rotary, norm_heads[2], norm_dims[2], norm_strides[2], a.kv_width);
-            if (!norm_appended) {
-                norm_views.table = qsa_group_rope_table();
-                with_qwen_rotary(model, stream, [&](auto... rotary_source) {
-                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_index::rope_table_kernel<Rows, false, decltype(rotary_source)...>), dim3(Rows), dim3(64), 0, stream, norm_views, rotary,
-                        model.rope_theta, static_cast<const qsa_index::NormGroupViews<Rows>*>(nullptr), rotary_source...);
-                });
-            }
+            // The fused append reads the same per-row coefficient table as the separate wave launch.
+            norm_views.table = qsa_group_rope_table();
+            with_qwen_rotary(model, stream, [&](auto... rotary_source) {
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_index::rope_table_kernel<Rows, false, decltype(rotary_source)...>), dim3(Rows), dim3(64), 0, stream, norm_views, rotary,
+                    model.rope_theta, static_cast<const qsa_index::NormGroupViews<Rows>*>(nullptr), rotary_source...);
+            });
             dispatch_small_kind(type, [&](auto kind) {
                 if (norm_appended) {
                     qsa_flash::NormAppendRows<Rows> store{};
@@ -6345,8 +6344,8 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
                     store.journal = prepared.journal;
                     const unsigned heads = norm_heads[0] + norm_heads[1] + norm_heads[2];
                     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::norm_rope_append_kernel<decltype(kind)::value, Rows>),
-                        dim3(attn::norm_rope_append::head_blocks(heads), Rows), dim3(256), 0, stream,
-                        norm_views, store, model.rms_norm_epsilon, rotary, model.rope_theta,
+                        dim3(attn::norm_rope_append::wave_blocks(Rows, heads)), dim3(256), 0, stream,
+                        norm_views, store, model.rms_norm_epsilon, rotary,
                         reinterpret_cast<std::uint16_t*>(a.raw_state.address), reinterpret_cast<std::uint16_t*>(a.kv_state.address),
                         a.index_dim, a.kv_width);
                     qpf2k_launch_norm_wave.fetch_add(1U, std::memory_order_relaxed);

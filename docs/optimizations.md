@@ -860,10 +860,12 @@ shared profile resolver. Native bit identity and timing are pending.
 
 **Engine:** `qwen` (HIP). **Control:** `STRIX_QSA_NORM_APPEND`. **Default:** `0` in every tier pending native checks.
 
-Set `1` before startup to combine the wave norm, native RoPE coefficient setup
+Set `1` before startup to combine the wave norm, the raw index key store
 and KV append on admitted direct and batched prefill groups with BF16 KV. The
-shared wave body reads either FP32 or compact BF16 inputs. `0` restores the
-separate launches. Native identity checks cover both workspace formats, and
+fused launch keeps the separate wave launch's row-packed wave mapping and reads
+the group's RoPE coefficient table, so it adds no trigonometry or workgroup
+barrier. The shared wave body reads either FP32 or compact BF16 inputs. `0`
+restores the separate launches. Native identity checks cover both workspace formats, and
 an interleaved timing check covers launch count and prefill time.
 
 ### Compact GDN prefill projection workspace

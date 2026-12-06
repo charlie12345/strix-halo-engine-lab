@@ -89,6 +89,15 @@ public:
         }
         return data_;
     }
+    // Execution-side lookup that never allocates or throws: the reservation if it holds `need` bytes on this device.
+    void* reserved(std::uint64_t need) const {
+        const std::lock_guard lock(mutex_);
+        return data_ && need <= bytes_ && hip_prefill_device() == device_ ? data_ : nullptr;
+    }
+    bool empty() const {
+        const std::lock_guard lock(mutex_);
+        return data_ == nullptr;
+    }
     std::uint64_t generation() const {
         const std::lock_guard lock(mutex_);
         return generation_;

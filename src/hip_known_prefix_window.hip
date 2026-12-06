@@ -379,9 +379,12 @@ struct HipKnownPrefixWindow::Impl {
             if (strix::q4k_a8_runtime_enabled()) moe_q4k_a8::known_rows::reserve_prefill_pools(prefill->logical_rows);
 #endif
             // The Q8_0 injection expansion is taken by a prompt-only WMMA HC geometry alone (hc_prompt_wmma_rows).
+            // The up-weight copy is taken by the FP16 WMMA HC output forms (the same condition that hands them to the
+            // launcher below), so EXACT owners reserve nothing for it.
+            const bool hc_prompt_wmma = hc_geometries::prompt_wmma(model.hidden_size, model.hc_count, model.hc_lowrank);
             reserve_hyper_mix_prefill_pools(prefill->logical_rows,
-                hc_geometries::prompt_wmma(model.hidden_size, model.hc_count, model.hc_lowrank) &&
-                !hc_geometries::fast(model.hidden_size, model.hc_count, model.hc_lowrank));
+                hc_prompt_wmma && !hc_geometries::fast(model.hidden_size, model.hc_count, model.hc_lowrank),
+                hc_prompt_wmma && ((config.fast_prefill_components & kFastPrefillHc) != 0U || capability_f16(kFastPrefillCapHc)));
             reserve_indexed_attention_prefill_pools(prefill->logical_rows,
                 original_state_layout.context_tokens, u32(model.indexer_compress_ratio), prefill->qsa_score_ring_workspace_bytes != 0U);
         }

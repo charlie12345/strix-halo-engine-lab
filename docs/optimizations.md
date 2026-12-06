@@ -1074,6 +1074,7 @@ Folds admitted inject/norm work and changes the lane-chain output schedule; band
 - **Fallback notice:** Unsupported folds keep original launches silently. If optional copy allocation fails or a site exceeds scratch, read the original weights; do not fail the call merely for that copy.
 - **Exactness evidence:** STRIX_QPF2K_HC_CHECK=1 compares every replaced launch byte for byte and prints qpf2k HC check ... differ .... Require zero differences; band fixtures passed 519/519 and engine logits/tokens matched.
 - **Off switch:** STRIX_QPF2K_HC=0; independently STRIX_QPF2K_HC_OUTPUT3=0, STRIX_QPF2K_HC_OUTPUT3_BAND=0 or STRIX_QPF2K_HC_UPCOPY=0
+- **Up-copy scratch:** the up-weight copy scratch (one image of the largest prompt HC geometry, about 3.5 MB) is reserved with the HC prefill pools at owner setup when the owner takes the FP16 WMMA HC forms and at least 256 rows, so the first long prompt does not allocate it inside its timed prefill. `STRIX_QPF2K_HC_UPCOPY_SETUP=0` restores the first-use allocation; stderr reports the setup reservation or the first-use allocation with its host time. Same copied bytes either way (scratch placement only).
 - **Measured gain:** HC v3/band: 32K -0.52 s (-2.2%); 4K -54 ms (-1.8%)
 - **Public evidence:** [Qwen results](performance.md#qwen-prefill-and-defaults)
 

@@ -11,7 +11,7 @@
 // src/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
-{"CMakeLists.txt", 0xf4bc4547183c9882ULL},
+{"CMakeLists.txt", 0xdcacc0d17426219dULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0x84243257b0c8a14dULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -89,7 +89,7 @@
 {"include/strix/session/parallel_job.hpp", 0x5e9c6b068d0d049dULL},
 {"include/strix/session/prefill_arena.hpp", 0x767cd9b76030a9cdULL},
 {"include/strix/session/prefill_session.hpp", 0xd9400674b65acd88ULL},
-{"include/strix/session/prefix_cache.hpp", 0xb58d24d004a1db1aULL},
+{"include/strix/session/prefix_cache.hpp", 0xb3186d74de825bedULL},
 {"include/strix/session/prompt_windows.hpp", 0x8b56d72dbee23e53ULL},
 {"include/strix/session/recurrent_round.hpp", 0x8d7eab57d536309fULL},
 {"include/strix/session/recurrent_slot_state.hpp", 0x47336e175c85d3caULL},
@@ -243,7 +243,7 @@
 {"src/minimax/serve/session_service.hpp", 0xdbbee1a20f19aaafULL},
 {"src/minimax/session/runtime.cpp", 0x3decdad4782e3240ULL},
 {"src/minimax/session/runtime.hpp", 0xf7803c283094e894ULL},
-{"src/minimax/session/session_cache.cpp", 0x5a231ebee3240616ULL},
+{"src/minimax/session/session_cache.cpp", 0x3610ddc11168e1b6ULL},
 {"src/minimax/xfer/minimax_traits.hpp", 0x2a6e57f15d3fb7e3ULL},
 {"src/minimax/xfer/minimax_xfer.hip", 0x00a6f54cc509c468ULL},
 {"src/minimax/xfer/minimax_xfer.hpp", 0xafd3381152760995ULL},
@@ -364,7 +364,7 @@
 {"src/session/kv.cpp", 0x2308f9f91f730d3aULL},
 {"src/session/kv_capacity.cpp", 0x0a851b5731a4d913ULL},
 {"src/session/parallel_job.cpp", 0x54ba14db5361338cULL},
-{"src/session/prefix_cache.cpp", 0xff9970da2411680cULL},
+{"src/session/prefix_cache.cpp", 0xd6db21e327282a66ULL},
 {"src/spec/block/block_drafter.cpp", 0xb96ebaf5be2f3997ULL},
 {"src/spec/dspark/device/markov_cand_kernels.hpp", 0xf20c7f91a631cbc1ULL},
 {"src/spec/dspark/device/tap_mean_device.hpp", 0x0858e4fda4d679e5ULL},

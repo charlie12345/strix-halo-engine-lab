@@ -660,6 +660,51 @@ void quota_tests(const std::filesystem::path& dir) {
         require(std::filesystem::exists(dir / ("quota"+std::to_string(r)) / ("bb.generation1.rank"+std::to_string(r)+".state")), "quota refusal preserves committed generation");
     std::cout << "PASS max parked and coordinated disk quota/LRU/refusal\n";
 }
+void quota_equal_mtime(const std::filesystem::path& dir) {
+    namespace fs = std::filesystem;
+    Pair pair;
+    std::array<std::unique_ptr<Sessions>, 2> ranks;
+    const auto n = serialize_session(sample(0)).size();
+    constexpr auto publication = 4U << 20U;
+    const auto path = [&](unsigned rank) { return dir / ("disk-tie-" + std::to_string(rank)); };
+    const auto restart = [&](std::uint64_t cap) {
+        for (unsigned r = 0; r < 2; ++r)
+            ranks[r] = std::make_unique<Sessions>(compat(r), r, 8 * n, path(r), 8, cap);
+    };
+    const auto write = [&](const char* id) {
+        pair.run([&](unsigned r, const auto& exchange) {
+            ranks[r]->capture(sample(r, id), exchange);
+            ranks[r]->checkpoint(id, exchange);
+        });
+    };
+    restart(8U << 20U);
+    write("bb");
+    const auto one = std::max(ranks[0]->disk_bytes(), ranks[1]->disk_bytes());
+    write("aa");
+    const auto same_time = fs::last_write_time(path(0) / "bb.rank0.group");
+    fs::last_write_time(path(0) / "aa.rank0.group", same_time);
+    restart(publication + n + one);
+    write("cc");
+    for (unsigned r = 0; r < 2; ++r) {
+        const auto group = [&](const char* id) {
+            return path(r) / (std::string(id) + ".rank" + std::to_string(r) + ".group");
+        };
+        require(!fs::exists(group("aa")) && fs::exists(group("bb")) && fs::exists(group("cc")),
+                "equal disk LRU times evict the smallest id on each rank");
+    }
+    std::cout << "PASS paired disk LRU equal-time retention trace\n";
+
+    // Both ranks must replay the follower's candidate if only it has a
+    // committed directory entry (the lead still accounts for orphan payloads).
+    fs::remove(path(0) / "bb.rank0.group");
+    fs::remove(path(0) / "cc.rank0.group");
+    write("dd");
+    require(!fs::exists(path(1) / "bb.rank1.group") &&
+            fs::exists(path(1) / "cc.rank1.group") && fs::exists(path(1) / "dd.rank1.group") &&
+            !fs::exists(path(0) / "bb.generation1.rank0.state"),
+            "peer disk victim is replayed on both ranks");
+    std::cout << "PASS paired disk LRU peer fallback\n";
+}
 void incompatible_tests(const std::filesystem::path& dir) {
     Pair pair;
     const auto budget = 8U << 20U;
@@ -1089,6 +1134,12 @@ int main(int argc, char** argv) {
         require(setenv("STRIX_HASH_CACHE", (dir / "file-hashes").c_str(), 1) == 0,
                 "set temporary hash cache directory");
 #endif
+        if (argc == 2 && std::string_view(argv[1]) == "--disk-quota") {
+            quota_tests(dir);
+            quota_equal_mtime(dir);
+            std::filesystem::remove_all(dir);
+            return 0;
+        }
         envelopes();
         startup_failures();
         draft_envelopes();
@@ -1099,6 +1150,7 @@ int main(int argc, char** argv) {
         lru();
         lru_trace();
         quota_tests(dir);
+        quota_equal_mtime(dir);
         incompatible_tests(dir);
         production_faults(dir);
         quota_and_cleanup(dir);

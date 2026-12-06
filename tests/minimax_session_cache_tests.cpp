@@ -862,6 +862,15 @@ int main() {
     check(!disk_lru.on_disk("A") && disk_lru.on_disk("B") && disk_lru.on_disk("C"), "disk LRU eviction");
     check(disk_lru.stats().disk_bytes <= 1400000, "aggregate disk cap");
     check(disk_lru.describe().size() == 2, "restart disk list metadata");
+    const auto tie_dir = dir / "disk-lru-tie";
+    Cache disk_tie(c.compat, 0, 1, 32ULL << 20, tie_dir, self, 8, 1400000);
+    ca.id = "B"; disk_tie.checkpoint(ca);
+    ca.id = "A"; disk_tie.checkpoint(ca);
+    const auto tied = std::filesystem::file_time_type::clock::now() - std::chrono::hours(24);
+    for (const auto& file : std::filesystem::directory_iterator(tie_dir))
+      if (file.path().extension() == ".session") std::filesystem::last_write_time(file.path(), tied);
+    ca.id = "C"; disk_tie.checkpoint(ca);
+    check(!disk_tie.on_disk("A") && disk_tie.on_disk("B") && disk_tie.on_disk("C"), "disk LRU breaks mtime ties by id");
     Cache tiny_disk(c.compat, 0, 1, 32ULL << 20, dir / "tiny-disk", self, 8, 1);
     refuses([&] { tiny_disk.checkpoint(sample()); });
     check(!tiny_disk.on_disk("A"), "oversized disk checkpoint unpublished");

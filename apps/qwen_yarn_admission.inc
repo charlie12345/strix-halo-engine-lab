@@ -116,6 +116,7 @@ inline constexpr std::array yarn_environment_rules{
     YarnEnvironmentRule{"STRIX_PREFILL_Q8_BF16", YarnEnvironmentClass::nonrotary, ""},
     YarnEnvironmentRule{"STRIX_PREFILL_HC_DOWN_I8", YarnEnvironmentClass::nonrotary, ""},
     YarnEnvironmentRule{"STRIX_PREFILL_HC_INJECT_NORM", YarnEnvironmentClass::nonrotary, ""},
+    YarnEnvironmentRule{"STRIX_PREFILL_TAIL_MASK32", YarnEnvironmentClass::nonrotary, ""},
     // These controls perform no rotation. MOE_DEFAULTED is a two-bit
     // provenance mask (0..3), not a boolean execution feature.
     YarnEnvironmentRule{"STRIX_QPF2K_MOE_DEFAULTED", YarnEnvironmentClass::nonrotary, ""},

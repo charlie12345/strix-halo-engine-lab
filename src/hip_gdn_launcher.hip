@@ -4809,6 +4809,9 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
     }();
     // The capability FP16 family (no dense A8) takes the same 256 (128)-row launches, run by launch_dense_f16.
     const std::uint32_t dense_wide = (config.dense_a8_projections || config.capability_prompt_f16) && wide >= 64U ? dense_env : 0U;
+    // Prompt row ladder and tail policy (strix/prompt_tail_plan.hpp); exact_rows is the incumbent ladder.
+    const prompt_tail::Policy tail_policy = config.prefill_tail_mask32 ? prompt_tail::Policy::masked32 : prompt_tail::Policy::exact_rows;
+    const prompt_tail::Ladder tail_ladder{dense_wide, wide, config.dense_f16_prefill};
     const auto project_in = [&]<class Output, std::uint32_t W>(std::size_t first_tile) {
         GdnInputRowsSite<W, Output> in{};
         in.segments = q8_rows::segments({{reinterpret_cast<const void*>(first.tensors.qkv.runtime->address), first.conv_width},
@@ -4826,8 +4829,8 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
                 in.output[1][r] = strided.compact.z_row(first_tile * 8U + r);
             }
         }
-        q8_rows::launch_prefill(in, config.dense_a8_projections, config.dense_f16_prefill, stream, false, config.dense_g64_prefill || config.prefill_g64_in,
-            q8_rows::prefill_operand_form(config.prefill_q8_bf16));
+        q8_rows::launch_prefill_tail(in, config.dense_a8_projections, config.dense_f16_prefill, stream, false, config.dense_g64_prefill || config.prefill_g64_in,
+            q8_rows::prefill_operand_form(config.prefill_q8_bf16), tail_policy);
         check_hip(hipGetLastError(), "GDN prefill Q8 input projection launch");
     };
     // Dense A8 with 256-row output launches over whole 256-row steps: the gated RMSNorm quantizes the out
@@ -4877,8 +4880,8 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
                 return;
             }
         }
-        q8_rows::launch_prefill(out, config.dense_a8_projections, config.dense_f16_prefill, stream, false, config.dense_g64_prefill || config.prefill_g64_out,
-            q8_rows::prefill_operand_form(config.prefill_q8_bf16));
+        q8_rows::launch_prefill_tail(out, config.dense_a8_projections, config.dense_f16_prefill, stream, false, config.dense_g64_prefill || config.prefill_g64_out,
+            q8_rows::prefill_operand_form(config.prefill_q8_bf16), tail_policy);
         check_hip(hipGetLastError(), "GDN prefill Q8 output projection launch");
     };
     static const std::uint32_t dense_rows_env = [] {
@@ -5082,13 +5085,19 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
                 const bool done = dense_rows_env == 1024U ? strided.template operator()<1024U>(t) : strided.template operator()<512U>(t);
                 if (done) { t += dense_rows_env / 8U; continue; }
             }
-            // Dense A8: one WMMA launch per 256 (128) rows, so each weight byte streams once per 256 rows.
-            if (dense_wide >= 256U && left >= 256U) { project.template operator()<256U>(t); t += 32U; }
-            else if (dense_wide >= 128U && left >= 128U) { project.template operator()<128U>(t); t += 16U; }
-            else if (wide >= 64U && left >= 64U) { project.template operator()<64U>(t); t += 8U; }
-            else if (wide >= 32U && left >= 32U) { project.template operator()<32U>(t); t += 4U; }
-            else if (wide >= 16U && left >= 16U) { project.template operator()<16U>(t); t += 2U; }
-            else { project.template operator()<8U>(t); t += 1U; }
+            // Dense A8: one WMMA launch per 256 (128) rows, so each weight byte streams once per 256 rows. The ladder and
+            // its tail policy (exact rows, or one masked 32-row WMMA launch under tail-mask32-v1) are the shared plan's.
+            const auto step = prompt_tail::next(static_cast<std::uint32_t>(t * 8U), static_cast<std::uint32_t>(left), tail_ladder, tail_policy);
+            switch (step.valid) {
+            case 256U: project.template operator()<256U>(t); break;
+            case 128U: project.template operator()<128U>(t); break;
+            case 64U: project.template operator()<64U>(t); break;
+            case 32U: project.template operator()<32U>(t); break;
+            case 24U: project.template operator()<24U>(t); break;
+            case 16U: project.template operator()<16U>(t); break;
+            default: project.template operator()<8U>(t); break;
+            }
+            t += step.valid / 8U;
         }
     };
     const auto project_activations = [&]<class Output>() {

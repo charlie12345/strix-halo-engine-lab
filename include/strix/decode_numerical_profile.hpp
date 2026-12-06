@@ -174,8 +174,11 @@ inline constexpr std::uint32_t kFastPrefillCapQ8Bf16 = 4096U;
 inline constexpr std::uint32_t kFastPrefillCapHcDownI8 = 1U << 15U;
 // The HC fold keeps the WMMA family and adds a separately identified schedule pending device identity.
 inline constexpr std::uint32_t kFastPrefillCapHcInjectNorm = 1U << 16U;
-inline constexpr std::uint32_t kFastPrefillCapWmma =
-    kFastPrefillCapF16 | kFastPrefillCapQ8Bf16 | kFastPrefillCapHcDownI8 | kFastPrefillCapHcInjectNorm;
+// tail-mask32-v1 (TURBO, explicit opt-in): the dense WMMA families run a prompt tail of 8..24 rows as one masked 32-row
+// WMMA launch instead of exact rows (strix/prompt_tail_plan.hpp). Its own identity; it needs an admitted FP16 family.
+inline constexpr std::uint32_t kFastPrefillCapTailMask32 = 1U << 18U;
+inline constexpr std::uint32_t kFastPrefillCapWmma = kFastPrefillCapF16 | kFastPrefillCapQ8Bf16 | kFastPrefillCapHcDownI8 |
+    kFastPrefillCapHcInjectNorm | kFastPrefillCapTailMask32;
 // Components the capability prompt route may carry on a non-fast profile.
 // FP16 eight-head prefill attention per KV head (STRIX_PREFILL_QSA_EIGHT_HEADS): a separate prompt identity.
 inline constexpr std::uint32_t kFastPrefillQsaEightHeads = 1U << 21U;
@@ -213,6 +216,7 @@ inline constexpr bool numerical_profile_pair_admitted(NumericalProfilePair pair)
         (!(pair.fast_components & kFastPrefillCapHcDownI8) || (pair.fast_components & kFastPrefillCapHc)) &&
         (!(pair.fast_components & kFastPrefillCapHcInjectNorm) || (pair.fast_components & kFastPrefillCapHc)) &&
         (!(pair.fast_components & kFastPrefillMoeKQuantBF16) || (pair.fast_components & kFastPrefillMoeKQuant)) &&
+        (!(pair.fast_components & kFastPrefillCapTailMask32) || (pair.fast_components & kFastPrefillCapF16)) &&
         (!pair.split() || numerical_profile_dense_a8_sibling(pair.decode) == pair.prefill);
 }
 // Identity of a pair. A pure pair keeps the identity of its single profile, so records that
@@ -285,6 +289,11 @@ inline constexpr std::uint64_t numerical_profile_pair_identity(NumericalProfileP
     if ((pair.fast_components & folded_i8) == folded_i8)
         for (unsigned i = 0; i < 8; ++i) {
             hash ^= (std::uint64_t{0x3230304e38494348ULL} /* HCI8N002 */ >> (8U * i)) & 0xffU;
+            hash *= 0x100000001b3ULL;
+        }
+    if (pair.fast_components & kFastPrefillCapTailMask32)
+        for (unsigned i = 0; i < 8; ++i) {
+            hash ^= (std::uint64_t{0x3132334d4c494154ULL} /* TAILM321 */ >> (8U * i)) & 0xffU;
             hash *= 0x100000001b3ULL;
         }
     return hash;

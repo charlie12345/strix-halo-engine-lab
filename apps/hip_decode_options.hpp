@@ -443,6 +443,9 @@ struct Options {
     bool capability_prompt_q8_bf16_request = false;
     bool capability_prompt_hc_down_i8_request = false;
     bool capability_prompt_hc_inject_norm_request = false;
+    // STRIX_PREFILL_TAIL_MASK32=1 (read once by parse_options): tail-mask32-v1, TURBO only, with the admitted dense FP16
+    // families; the incumbent exact-rows tail otherwise (the receipt names the decline).
+    bool capability_prompt_tail_mask32_request = false;
     std::uint32_t capability_prompt_f16 = 0;
     std::string capability_prompt_f16_receipt;
     bool prompt_moe_wmma_bf16 = false;
@@ -4466,6 +4469,8 @@ inline Options parse_options(
     options.prompt_moe_wmma_bf16_request =
         strix::envcfg::flag("STRIX_QWEN_PROMPT_MOE_WMMA_BF16", false, strix::EnvFlagMatch::exact) ||
         strix::envcfg::flag("STRIX_PREFILL_MOE_KQUANT_BF16", false, strix::EnvFlagMatch::exact);
+    options.capability_prompt_tail_mask32_request =
+        strix::envcfg::flag("STRIX_PREFILL_TAIL_MASK32", false, strix::EnvFlagMatch::exact);
     // EXACT stays exact by construction: the explicit A8 set under --profile exact/quality is refused here, once.
     qwen_lever::check_switch_tier(options.lever_capability, lever_tier(options.product_profile.profile));
     return options;
@@ -4661,6 +4666,18 @@ inline OptimizationProfileResolution resolve_capability_profile(
                 prefill_master_off ? "hc_inject_norm=declined:master-off" : "hc_inject_norm=declined:requires-capability-hc";
             if (enabled && (options.capability_prompt_f16 & strix::kFastPrefillCapHcDownI8))
                 options.capability_prompt_f16_receipt += " hc_fold_down=launcher-gated:hc-fold-a8-k32-v2";
+        }
+        // tail-mask32-v1: TURBO explicit opt-in over the admitted dense families (GDN / shared expert bind the tail).
+        if (options.capability_prompt_tail_mask32_request) {
+            constexpr std::uint32_t tail_families = strix::kFastPrefillCapGdn | strix::kFastPrefillCapShared;
+            const bool master = options.prefill_exact_fp16 ||
+                strix::envcfg::flag("STRIX_PREFILL_EXACT_FP16", false, strix::EnvFlagMatch::exact);
+            const bool admitted = tier == qwen_lever::Tier::turbo && !master && (options.capability_prompt_f16 & tail_families) != 0U;
+            if (admitted) options.capability_prompt_f16 |= strix::kFastPrefillCapTailMask32;
+            if (!options.capability_prompt_f16_receipt.empty()) options.capability_prompt_f16_receipt += " ";
+            options.capability_prompt_f16_receipt += admitted ? "prompt_tail=tail-mask32-v1" :
+                tier != qwen_lever::Tier::turbo ? "prompt_tail=declined-tier" :
+                master ? "prompt_tail=declined-master" : "prompt_tail=declined-no-f16";
         }
         if (!options.capability_prompt_f16_receipt.empty())
             result.prompt_capability_receipt += " " + options.capability_prompt_f16_receipt;

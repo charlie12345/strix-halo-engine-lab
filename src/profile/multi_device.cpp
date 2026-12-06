@@ -132,6 +132,10 @@ FormSpec parse_form_spec(Form form, const Value& v, const std::string& path) {
             allowed({Form::tensor, Form::hybrid_ep_tp});
             const auto& mode = one_of(item, at, {"intermediate", "expert_ids", "slots"});
             if (form == Form::hybrid_ep_tp && mode != "expert_ids") refuse(at + " must be expert_ids for hybrid_ep_tp");
+        } else if (key == "expert_schedule") {
+            allowed({Form::hybrid_ep_tp});
+            (void)one_of(item, at, {"route-balanced"});
+            spec.expert_schedule = ExpertSchedule::route_balanced;
         } else if (key == "expert_shares") {
             allowed({Form::tensor, Form::hybrid_ep_tp});
             if (const auto* list = std::get_if<Value::Array>(&item.data)) {
@@ -157,6 +161,9 @@ FormSpec parse_form_spec(Form form, const Value& v, const std::string& path) {
         }
         spec.fields.emplace(key, value_json(item));
     }
+    if (spec.expert_schedule == ExpertSchedule::route_balanced &&
+        (spec.ranks != 2 || spec.wire != "reference" || !spec.fields.contains("expert_partition")))
+        refuse(path + ".expert_schedule needs two ranks, expert_ids and the reference wire");
     if (spec.draft_rank >= spec.ranks) refuse(path + ".draft_rank must name one of the form's ranks");
     if (spec.form == Form::speculation && spec.draft_placement == "none")
         refuse(path + ".draft_placement must be leader or split for the speculation form");
@@ -282,6 +289,8 @@ std::string blocked(const Policy& policy, Form form, const Query& q, std::string
     if (form == Form::single) return {};
     const auto it = policy.forms.find(form);
     if (it == policy.forms.end()) return std::string(form_name(form)) + " is not declared by the model";
+    if (it->second.expert_schedule == ExpertSchedule::route_balanced && q.placement != form)
+        return std::string(form_name(form)) + " with route-balanced experts needs explicit placement";
     if (q.devices < it->second.ranks)
         return std::string(form_name(form)) + " needs " + std::to_string(it->second.ranks) + " devices, " +
                std::to_string(q.devices) + " available";
@@ -295,6 +304,7 @@ Decision decided(const Policy& policy, Form form, const Query& q, std::string wi
     d.form = form;
     d.ranks = form == Form::single ? 1 : form == Form::replica ? q.devices : policy.forms.at(form).ranks;
     d.wire = form == Form::single || form == Form::replica ? "reference" : std::move(wire);
+    d.expert_schedule = form == Form::single ? ExpertSchedule::incumbent : policy.forms.at(form).expert_schedule;
     d.rule = std::move(rule);
     d.reason = std::move(reason);
     return d;

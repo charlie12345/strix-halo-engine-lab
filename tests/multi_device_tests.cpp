@@ -383,6 +383,48 @@ void launch_applies_single_and_replica() {
     md::admit(single.placement, md::Executor::engine);
 }
 
+void measured_expert_schedule() {
+    const std::string source = R"(
+name = "x"
+[multi_device]
+version = 1
+default = "hybrid_ep_tp"
+[multi_device.forms.hybrid_ep_tp]
+ranks = 2
+expert_partition = "expert_ids"
+expert_schedule = "route-balanced"
+wire = "reference"
+[multi_device.regimes.try_experts]
+prefer = ["hybrid_ep_tp"]
+)";
+    const auto description = strix::model_description::parse(source);
+    auto q = query(Name::standard, 2);
+    const auto implicit = md::resolve(description, q);
+    require(implicit.form == md::Form::single && implicit.expert_schedule == md::ExpertSchedule::incumbent,
+            "neither defaults nor regimes activate route-balanced experts");
+    q.placement = md::Form::hybrid_ep_tp;
+    for (auto tier : {Name::standard, Name::fast, Name::turbo}) {
+        q.tier = tier;
+        const auto direct = md::resolve(description, q);
+        const auto preset = strix::profile::resolve_model_preset(description, tier, "hip", q);
+        require(direct.expert_schedule == md::ExpertSchedule::route_balanced &&
+                preset.placement.expert_schedule == direct.expert_schedule && preset.placement.wire == direct.wire,
+                "CLI and server resolver paths select the same requested expert schedule");
+        require(preset.config.dump().find("\"expert_schedule\":\"route-balanced\"") != std::string::npos,
+                "effective config reports the descriptor schedule");
+        refuses([&] { md::admit(direct, md::Executor::engine); }, "is not executed by any engine yet");
+    }
+    q.devices = 1;
+    refuses([&] { (void)md::resolve(description, q); }, "needs 2 devices");
+    for (const auto& [from, to] : {std::pair{"ranks = 2", "ranks = 3"},
+                                   std::pair{"wire = \"reference\"", "wire = \"fp16\""},
+                                   std::pair{"expert_partition = \"expert_ids\"", "# no expert partition"}}) {
+        auto bad = source;
+        bad.replace(bad.find(from), std::strlen(from), to);
+        refuses([&] { (void)policy(bad); }, "needs two ranks, expert_ids and the reference wire");
+    }
+}
+
 void registered_models(const std::filesystem::path& root) {
     const auto entries = strix::model_registry::load((root / "models/registry.toml").string());
     require(!entries.empty(), "registry has models");
@@ -427,14 +469,24 @@ void registered_models(const std::filesystem::path& root) {
             require(strix::profile::resolve_replica_router(description, {}, 2).placement.rule == "regime:concurrent",
                     "hy4-flash: the router's endpoints are concurrent requests");
         }
-        // Whole-model engines that fit one node and declare only single + replica.
+        const bool expert_pair = entry.name == "inkling2-mini" || entry.name == "qwen3.8-flash-next" ||
+            entry.name == "qwen4-35b-a3b" || entry.name == "deepseek-v4.1-flash" ||
+            entry.name == "minimax-m3.1-flash" || entry.name == "glm-5.3-flash";
+        if (expert_pair) {
+            auto q = query(Name::standard, 2);
+            require(md::select(p, q).expert_schedule == md::ExpertSchedule::incumbent, entry.name + ": default is incumbent");
+            q.placement = md::Form::hybrid_ep_tp;
+            require(md::select(p, q).expert_schedule == md::ExpertSchedule::route_balanced,
+                    entry.name + ": explicit expert placement is described");
+        }
+        // Whole-model engines that fit one node and serve concurrent requests as replicas.
         if (entry.name == "inkling2-mini" || entry.name == "qwen3.8-flash-next" || entry.name == "qwen4-35b-a3b" ||
             entry.name == "nemotron-3.5-bolt-e4b") {
             const std::string name = entry.name;
             // Two whole-model devices: single for one ready request, replicas for two or more (G21), explicit replicas
             // for every tier and phase.
-            require(p.regimes.size() == 1 && p.regimes[0].name == "concurrent" && p.forms.size() == 2,
-                    name + ": single + replica, one concurrency regime");
+            require(p.regimes.size() == 1 && p.regimes[0].name == "concurrent" && p.forms.size() == (expert_pair ? 3U : 2U),
+                    name + ": one concurrency regime and the expected explicit forms");
             for (Name tier : {Name::standard, Name::fast, Name::turbo})
                 for (auto phase : {md::Phase::request, md::Phase::prefill, md::Phase::decode}) {
                     auto selected = query(tier, 2, phase, 32768, 1);
@@ -525,6 +577,7 @@ int main(int argc, char** argv) {
     legacy_environment(argv[1]);
     effective_wire_report();
     launch_applies_single_and_replica();
+    measured_expert_schedule();
     registered_models(argv[1]);
     placement_agreement();
     if (failures) {

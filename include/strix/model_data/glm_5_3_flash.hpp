@@ -115,10 +115,20 @@ inline constexpr std::int64_t shared = 1;
 inline constexpr std::int64_t top_k = 8;
 } // namespace moe
 namespace multi_device {
+namespace forms {
+namespace hybrid_ep_tp {
+inline constexpr std::string_view components[] = {"moe"};
+inline constexpr std::string_view expert_partition = "expert_ids";
+inline constexpr std::string_view expert_schedule = "route-balanced";
+inline constexpr std::int64_t ranks = 2;
+inline constexpr std::string_view wire = "reference";
+} // namespace hybrid_ep_tp
+} // namespace forms
 namespace legacy_env {
 inline constexpr std::string_view STRIX_GLM_PF_PIPELINE = "forms.layers";
 inline constexpr std::string_view STRIX_GLM_PF_STAGED = "forms.layers";
 } // namespace legacy_env
+inline constexpr std::int64_t version = 1;
 } // namespace multi_device
 inline constexpr std::string_view name = "glm-5.3-flash";
 namespace pair {

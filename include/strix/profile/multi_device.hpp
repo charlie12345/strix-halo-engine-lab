@@ -26,7 +26,8 @@
 //   [multi_device.forms.layers]     ranks, axis, cut, components, window_rows, state, wire
 //   [multi_device.forms.tensor]     ranks, stages, components, expert_partition, expert_shares, wire,
 //                                   rows_per_message, draft_placement, draft_rank
-//   [multi_device.forms.hybrid_ep_tp] same fields as tensor, expert_partition = "expert_ids"
+//   [multi_device.forms.hybrid_ep_tp] same fields as tensor, expert_partition = "expert_ids";
+//                                      optional expert_schedule = "route-balanced" (explicit placement only)
 //   [multi_device.forms.speculation] ranks, draft_placement, draft_rank, wire, rows_per_message
 //
 //   [multi_device.regimes.NAME]     phase, min/max_prompt_rows, min/max_context_tokens,
@@ -41,6 +42,7 @@ namespace strix::profile::multi_device {
 
 enum class Form { single, replica, layers, tensor, speculation, hybrid_ep_tp };
 enum class Phase { request, prefill, decode };
+enum class ExpertSchedule { incumbent, route_balanced };
 
 [[nodiscard]] std::string_view form_name(Form) noexcept;
 [[nodiscard]] std::optional<Form> parse_form(std::string_view) noexcept;
@@ -54,6 +56,7 @@ struct FormSpec {
     std::string wire = "reference";
     std::uint32_t draft_rank = 0;
     std::string draft_placement = "none";
+    ExpertSchedule expert_schedule = ExpertSchedule::incumbent;
     std::map<std::string, serve::Json, std::less<>> fields;   // every validated key, for the effective config
 };
 
@@ -125,6 +128,7 @@ struct Decision {
     std::string reason;
     std::string ladder_reference;
     std::vector<LegacyOverride> legacy;
+    ExpertSchedule expert_schedule = ExpertSchedule::incumbent;
     [[nodiscard]] serve::Json json(const Policy&, const Query&) const;
 };
 

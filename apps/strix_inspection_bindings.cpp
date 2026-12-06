@@ -1,6 +1,7 @@
 #include "cli/detail.hpp"
 
 #include "gemma4/engine/deployment.hpp"
+#include "inkling2/inkling2_small_spec.hpp"
 #include "minimax/engine/deployment.hpp"
 #include "strix/deploy/minimax_layercut.hpp"
 #ifdef STRIX_CLI_QWEN_DESCRIPTION
@@ -9,7 +10,7 @@
 
 namespace strix::cli {
 
-const DeploymentBinding* deployment_binding(std::string_view family) {
+const DeploymentBinding* deployment_binding(std::string_view family, std::string_view model) {
     static constexpr DeploymentBinding minimax_binding{
         [](const std::filesystem::path& path) -> std::unique_ptr<deploy::FootprintProvider> {
             return std::make_unique<minimax::engine::FootprintProvider>(minimax::engine::deployment_model(path));
@@ -24,8 +25,15 @@ const DeploymentBinding* deployment_binding(std::string_view family) {
         },
         nullptr
     };
+    static constexpr DeploymentBinding inkling_small_binding{
+        [](const std::filesystem::path&) -> std::unique_ptr<deploy::FootprintProvider> {
+            return std::make_unique<inkling2::small::Footprints>();
+        },
+        nullptr, true
+    };
     if (family == "minimax") return &minimax_binding;
     if (family == "gemma4") return &gemma_binding;
+    if (family == "inkling2" && model == inkling2::small::data::name) return &inkling_small_binding;
     return nullptr;
 }
 

@@ -8,6 +8,7 @@
 
 #include "core/gemv_rows.hpp"
 #include "serve/resident_attention_layout.hpp"
+#include "strix/model_data/inkling2_small.hpp"
 #include "strix/serve/async_decode.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
@@ -55,6 +56,8 @@ struct ResolvedService {
 };
 
 ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServeBackends& backends) {
+    if (selection.model.name == model_data::inkling2_small::name)
+        throw std::invalid_argument("Inkling 2 Small provides host inspection and planning only");
     ResolvedService resolved;
     auto& out = resolved.options;
     const auto& args = selection.arguments;

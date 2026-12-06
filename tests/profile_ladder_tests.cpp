@@ -2578,6 +2578,7 @@ int main(int argc, char** argv) try {
     };
     for (const auto& registered : strix::model_registry::load(argv[1])) {
         const auto tag = registered.profile_tag;
+        if (tag.empty()) continue; // Registry descriptions can exist without a compiled profile table.
         require(tag == "gemma4" || std::ranges::any_of(engines, [&](const auto& engine) {
                     return engine.tag == tag || (tag == "hy4" && engine.tag == "hy4-hip");
                 }), "profile registry entry must be covered: " + tag);

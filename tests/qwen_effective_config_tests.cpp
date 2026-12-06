@@ -4490,7 +4490,8 @@ int main(int argc, char** arguments) {
             auto http = cli;
             http.http_serve = http.http_batch_explicit = true;
             http.known_prefix_output_policy = KnownWindowOutputPolicy::terminal_row;
-            http.prefix_cache = http.prefix_batch_cert = false;
+            http.prefix_cache = false;
+            http.prefix_batch_cert = false;
             auto env = base.environment;
             env[candidate_key] = "1";
             std::string cli_error, http_error;

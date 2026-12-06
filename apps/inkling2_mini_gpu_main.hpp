@@ -529,7 +529,7 @@ inline void run_gate(const char* checkpoint, Options& options, std::span<const s
             tensor_formats.wide_bf16_head, kMiniWideBf16Head, std::cerr);
         // The shared CUDA rule (strix-serve binds the same): `all`, or the FAST default / 1 under
         // STRIX_CUDA_FAST_GROUPED_MOE=1; switch off and no explicit setting bind nothing.
-        const auto step_request = cli_grouped_moe_request(options.tier, false, {}, options.cuda_fixed_grouped_bound);
+        const auto step_request = cli_grouped_moe_request(options.tier, lowprec::HipGroupedFp16::off, {}, options.cuda_fixed_grouped_bound);
         step_grouped = arithmetic.bind_grouped_decode(arithmetic.bind_cuda_grouped_switch(step_request.wide,
             step_request.cuda_fixed, envcfg::text(serve::kHipWideGroupedSwitch.data()), step_request.route_ok, caps,
             kMiniWideGroupedMoe, std::cerr), kMiniWideGroupedMoe, std::cerr);

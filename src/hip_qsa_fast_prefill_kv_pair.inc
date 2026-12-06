@@ -111,10 +111,10 @@ __device__ __forceinline__ void attend_kv_pair_body(const Views<Rows>& v, const 
     float score_scale;
     f16x16 qf[8];
     {
-        const float* q = v.q_gate[r] + static_cast<std::uint64_t>(head) * 2U * kDim;
+        const auto q = v.query(r) + static_cast<std::uint64_t>(head) * 2U * kDim;
         float peak = 0.0F;
         for (unsigned i = half * (kDim / 2U); i < (half + 1U) * (kDim / 2U); i += 4U) {
-            const float4 x = *reinterpret_cast<const float4*>(q + i);
+            const float4 x = query4(q, i);
             peak = fmaxf(peak, fmaxf(fmaxf(fabsf(x.x), fabsf(x.y)), fmaxf(fabsf(x.z), fabsf(x.w))));
         }
         peak = fmaxf(peak, swap16(peak));
@@ -126,7 +126,7 @@ __device__ __forceinline__ void attend_kv_pair_body(const Views<Rows>& v, const 
         for (unsigned k = 0; k < 8U; ++k) {
 #pragma unroll
             for (unsigned i = 0; i < 16U; i += 4U) {
-                const float4 x = *reinterpret_cast<const float4*>(q + fh * (kDim / 2U) + 16U * k + i);
+                const float4 x = query4(q, fh * (kDim / 2U) + 16U * k + i);
                 qf[k][i] = static_cast<_Float16>(x.x * scale); qf[k][i + 1U] = static_cast<_Float16>(x.y * scale);
                 qf[k][i + 2U] = static_cast<_Float16>(x.z * scale); qf[k][i + 3U] = static_cast<_Float16>(x.w * scale);
             }
@@ -156,7 +156,7 @@ __device__ __forceinline__ void attend_kv_pair_body(const Views<Rows>& v, const 
             for (unsigned e = 0; e < 8U; ++e) state[2U + fh * (kDim / 2U) + 16U * n + 2U * e + half] = acc[n][e];
     }
     // One slice: combine_kernel's arithmetic for one split, in place.
-    const float* gate_in = v.q_gate[r] + static_cast<std::uint64_t>(head) * 2U * kDim + kDim;
+    const auto gate_in = v.query(r) + static_cast<std::uint64_t>(head) * 2U * kDim + kDim;
     auto out = v.image(r) + static_cast<std::uint64_t>(head) * kDim;
 #pragma unroll
     for (unsigned n = 0; n < 8U; ++n)

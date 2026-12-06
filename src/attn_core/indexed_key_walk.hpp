@@ -1,5 +1,7 @@
 #pragma once
 
+#include "attn_core/head_shape_members.hpp"
+
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #define STRIX_KEY_WALK_HD __host__ __device__
 #else
@@ -11,8 +13,9 @@ namespace strix::attn_core {
 inline constexpr unsigned kLongKeyWalkContext = 16U * 1024U;
 inline constexpr unsigned kLongKeyWalkStep = 4U;
 
+// The lookahead walk is admitted for the compiled members of head_members::LongKeyWalk (model descriptors).
 constexpr bool long_key_walk(bool enabled, unsigned dim, unsigned visible) {
-    return enabled && dim == 256U && visible >= kLongKeyWalkContext;
+    return enabled && head_members::LongKeyWalk::contains_dim(dim) && visible >= kLongKeyWalkContext;
 }
 
 // Leave the last key for the iteration that does not issue a lookahead load.

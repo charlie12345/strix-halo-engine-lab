@@ -336,7 +336,7 @@ __device__ __forceinline__ void qsa2_attention_group256_body(Qsa2AttentionRows<R
     std::uint32_t head_dim, std::uint32_t slots, uint3 cohort_block) {
 #pragma clang fp contract(off)
     static_assert(Slots <= 32U);
-    constexpr unsigned Dim = 256U; // head_dim == Dim (checked by the caller)
+    constexpr unsigned Dim = qsa_shape::kHeadDim; // head_dim == Dim (checked by the caller)
     const auto lane = threadIdx.x % 32U;
     const auto wave = cohort_block.x * 8U + threadIdx.x / 32U;
     const auto groups = (slots + Slots - 1U) / Slots, head_groups = attention_heads / G;
@@ -563,7 +563,7 @@ void enqueue_qsa_cohort_part2(const QsaCohortPrepared& prepared, std::span<const
             att.slots = std::max(att.slots, sel.selected_count); att.compact = w.compact_attention_output;
         }
         auto* pool = pools[s]; bind_qwen_pool(pool, model);
-        idx.pooled = pool && (pool->keys || pool->packed) && idx.blocks <= pool->capacity && a.index_dim == 128U && index_heads == 4U;
+        idx.pooled = pool && (pool->keys || pool->packed) && idx.blocks <= pool->capacity && qsa_shape::index_compiled(index_heads, a.index_dim);
         if (idx.pooled) {
             idx.keys = pool->keys; idx.packed = pool->packed;
             idx.first = std::min(pool->valid, idx.blocks);
@@ -660,7 +660,7 @@ void enqueue_qsa_cohort_part2(const QsaCohortPrepared& prepared, std::span<const
                     hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa2_score_group_kernel<G, S, Scatter, Prefetch, Int8>), dim3(score_blocks, sessions),
                         dim3(kThreads), 0, stream, attention, a.attention_heads, a.kv_heads, a.head_dim);
                 };
-                if (scatter && prefetch && a.head_dim == 256U) run.template operator()<true, true>();
+                if (scatter && prefetch && a.head_dim == qsa_shape::kHeadDim) run.template operator()<true, true>();
                 else if (scatter) run.template operator()<true, false>(); else run.template operator()<false, false>();
             };
             const auto by_group = [&]<unsigned G>() {

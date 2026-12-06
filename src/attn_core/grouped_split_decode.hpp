@@ -1,7 +1,8 @@
 #pragma once
-// Split-K arithmetic for a 512-wide GQA cache with four query heads per KV head.
-// Preserves the declared score tree, value-quarter order, and tile merge of
-// this attention form. The model supplies master-row addressing and epilogues.
+// Split-K arithmetic for a GQA cache whose head shape is a compiled member of head_members::GroupedSplitDecode (the
+// model descriptors). Preserves the declared score tree, value-quarter order, and tile merge of this attention form.
+// The model supplies master-row addressing and epilogues.
+#include "attn_core/head_shape_members.hpp"
 #include "attn_core/shadow_kv_read.hpp"
 #include "strix/attn/split_decode_plan.hpp"
 
@@ -11,6 +12,22 @@
 namespace strix::attn_core::split_decode::grouped {
 
 namespace cache_shadow = strix::attn::cache_shadow;
+
+// Body geometry of split_kernel: one wave32 holds a key at kLaneFeatures features per lane; the score butterfly reduces
+// kGroup heads together; kThreads lanes sum kQuarterFeatures value features each over four key quarters.
+inline constexpr unsigned kLanes = 32U, kLaneFeatures = 16U, kGroup = 4U, kThreads = 256U, kQuarterFeatures = 8U;
+constexpr bool body_shape(unsigned dim, unsigned group) {
+    return dim == kLanes * kLaneFeatures && group == kGroup && dim == kQuarterFeatures * (kThreads / 4U);
+}
+static_assert(head_members::GroupedSplitDecode::all([](head_members::HeadShape shape) {
+                  return body_shape(shape.dim, shape.group);
+              }),
+              "every grouped split-K member matches the body geometry");
+// The one membership predicate of a split-K plan (the kernel's static check and an engine's admission).
+constexpr bool admits(const strix::attn::SplitDecodePlan& plan) {
+    return plan.valid() && head_members::GroupedSplitDecode::contains(plan.dim, plan.group) && plan.threads == kThreads;
+}
+
 using shadow_kv::decode_raw;
 using shadow_kv::fetch_raw;
 using shadow_kv::RawKv;
@@ -43,7 +60,7 @@ __global__ void __launch_bounds__(Policy::plan.threads)
 split_kernel(const float* queries, const typename Policy::Read* reads, const shadow_kv::ShadowRead* mirrors,
              unsigned heads_count, float* partials, unsigned* failure) {
     constexpr auto plan = Policy::plan;
-    static_assert(plan.valid() && plan.group == 4U && plan.dim == 512U && plan.threads == 256U);
+    static_assert(admits(plan));
     constexpr unsigned group = plan.group, dim = plan.dim, tile_size = plan.tile, waves = plan.threads / 32U;
     constexpr unsigned partial_size = plan.partial_floats();
     const unsigned kv_count = heads_count / group, row = blockIdx.x / kv_count, kvh = blockIdx.x % kv_count;

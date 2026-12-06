@@ -44,6 +44,7 @@ struct CompiledKnownPrefixPrefill {
     std::uint32_t qsa_score_ring_rows=0;
     bool terminal_logits_arena=false;
     std::uint64_t compact_qsa_output_savings=0;
+    std::uint64_t compact_qsa_input_savings=0;
     // Closed selection/format contract only. Its row plans are never relabelled
     // as a T-row window or executed as complete eight-row forwards.
     CompiledKnownPrefixWindow tile8;

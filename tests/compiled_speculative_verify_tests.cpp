@@ -8,6 +8,7 @@
 #include "strix/arithmetic_lineage.hpp"
 #include "strix/shared_expert_prefetch.hpp"
 #include "strix/dispatch_resources.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/runtime_launchers.hpp"
 #include "strix/speculative_verify_runtime.hpp"
 #include "strix/known_prefix_prefill.hpp"
@@ -626,16 +627,17 @@ void known_prefix_prefill_tests(const strix::ModelContract& model) {
         const auto prefill=strix::compile_known_prefix_prefill(model,f.source.serial,f.source.manifest,f.source.access,request);
         strix::validate_compiled_known_prefix_prefill(prefill,f.source.serial);
         if(!mixed && rows==16U && policy==P::all_rows && !partial && !early) {
-            // All-Q8 GDN: the owner's wide-entry promise selects the all-Q8 rows8 entry for every GDN step;
-            // without it the R2 pair tiles stay.
+            // All-Q8 GDN requires both the wide-entry promise and the explicit opt-in.
             auto wide=request;wide.r2_gdn_f32_gates=true;
             const auto q8=strix::compile_known_prefix_prefill(model,f.source.serial,f.source.manifest,f.source.access,wide);
             strix::validate_compiled_known_prefix_prefill(q8,f.source.serial);
             strix::validate_known_prefix_window_formats(q8.tile8,f.source.serial,f.source.manifest,f.source.access);
             const auto count=[](const auto& plan,V v){return std::count(plan.tile8.r2_variant.begin(),plan.tile8.r2_variant.end(),v);};
-            expect(count(prefill,V::gdn_q8_virtual256_r2_v1)>0 && count(prefill,V::gdn_q8_rows8_q8_gates_r1_v1)==0 &&
-                count(q8,V::gdn_q8_rows8_q8_gates_r1_v1)==count(prefill,V::gdn_q8_virtual256_r2_v1) &&
-                count(q8,V::gdn_q8_virtual256_r2_v1)==0,"all-Q8 GDN prefill selects the rows8 Q8-gates entry only on the wide promise");
+            const auto paired=count(prefill,V::gdn_q8_virtual256_r2_v1);
+            expect(paired>0 && count(prefill,V::gdn_q8_rows8_q8_gates_r1_v1)==0,"all-Q8 GDN keeps pairs without the wide promise");
+            const bool enabled=strix::envcfg::flag("STRIX_PREFILL_GDN_Q8_ROWS",false);
+            expect(count(q8,V::gdn_q8_rows8_q8_gates_r1_v1)==(enabled ? paired : 0) &&
+                count(q8,V::gdn_q8_virtual256_r2_v1)==(enabled ? 0 : paired),"all-Q8 GDN prefill selects the rows8 Q8-gates entry only on opt-in");
         }
         std::vector<std::uint32_t> tokens(rows);for(std::uint32_t r=0;r<rows;++r) tokens[r]=7U+r*3U;
         std::vector<std::uint64_t> expected_heads;
@@ -1715,17 +1717,22 @@ void known_window_qsa_tests(const strix::ModelContract& model) {
         const auto fp32_images=strix::compile_known_prefix_prefill(model,fixture.serial,fixture.manifest,fixture.access,request);
         request.compact_stage_images=true;
         expect(plan.compact_qsa_output_savings==(strix::compact_stage_images_enabled()?12288U:0U),"compact output follows its startup switch");
+        expect(plan.compact_qsa_input_savings==(strix::compact_qsa_inputs_enabled()?26624U:0U),
+            "compact inputs follow their explicit startup switch");
+        const auto savings = plan.compact_qsa_output_savings + plan.compact_qsa_input_savings;
         expect(plan.prefill_kernel_plan_identity==fp32_images.prefill_kernel_plan_identity,
             "compact storage does not change numerical identity");
-        expect((plan.prefill_execution_identity!=fp32_images.prefill_execution_identity)==(plan.compact_qsa_output_savings!=0U),
+        expect((plan.prefill_execution_identity!=fp32_images.prefill_execution_identity)==(savings!=0U),
             "only the physical execution identity changes with compact storage");
         const auto qsa_extent=[](const auto& p) {
             for(const auto& a:p.arena.row_view[0].allocations)
                 if(a.use.buffer.buffer_class==strix::ExecutionBufferClass::indexed_attention_workspace) return a.bytes;
             throw std::runtime_error("missing QSA allocation");
         };
-        expect(qsa_extent(fp32_images)-qsa_extent(plan)==plan.compact_qsa_output_savings,
-            "compiled row extents remove exactly the compact output savings");
+        expect(qsa_extent(fp32_images)-qsa_extent(plan)==savings,
+            "compiled row extents remove exactly the compact image savings");
+        auto bad_inputs=plan;bad_inputs.compact_qsa_input_savings+=256U;
+        reject([&]{strix::validate_compiled_known_prefix_prefill(bad_inputs,fixture.serial);},"forged compact input geometry rejects");
         auto bad_image=plan;bad_image.compact_qsa_output_savings+=256U;
         reject([&]{strix::validate_compiled_known_prefix_prefill(bad_image,fixture.serial);},"forged compact image geometry rejects");
 

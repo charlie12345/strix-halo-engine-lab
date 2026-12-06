@@ -222,6 +222,7 @@ inline PrefillRequirements compile_prompt_requirements(const Options& options,
         result.organization.emplace("exact_grouped_moe_scratch_bytes", plan.exact_grouped_moe.bytes);
     }
     if(plan.compact_qsa_output_savings) result.organization.emplace("compact_qsa_output_savings_per_row",plan.compact_qsa_output_savings);
+    if(plan.compact_qsa_input_savings) result.organization.emplace("compact_qsa_input_savings_per_row",plan.compact_qsa_input_savings);
     if(plan.terminal_logits_arena) result.organization.emplace("terminal_logits_arena",1U);
     if(plan.qsa_score_ring_workspace_bytes) {
         result.organization.emplace("qsa_score_ring_workspace_bytes",plan.qsa_score_ring_workspace_bytes);

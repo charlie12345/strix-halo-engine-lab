@@ -2868,7 +2868,7 @@ static int run_decode_entry(
 #if defined(STRIX_HAS_EXPERIMENTAL_DENSE_TRELLIS)
     if (!options.dense_trellis_pack_path.empty()) {
         dense_trellis_pack = strix::load_hip_dense_trellis_pack(options.dense_trellis_pack_path, mapped, manifest,
-            model_residency.binding(), generations);
+            model_residency.binding(), model, generations);
         dense_trellis_configuration_receipt = "  \"dense_trellis_pack_sha256\":\"" + dense_trellis_pack->sha256 + "\",\n" +
             "  \"dense_trellis_recipe\":\"fp32-transform-fma-split4-v1\",\n" +
             "  \"dense_trellis_scope\":\"decode-r1-r2-r4-r8\",\n" +

@@ -159,6 +159,7 @@ struct CudaBackend {
     using SmallMArgs = cuda::core::grouped_w4a4::SmallMArgs;
     static constexpr auto small_m_gate = cuda::core::grouped_w4a4::small_m_gate;
     static constexpr auto small_m_down = cuda::core::grouped_w4a4::small_m_down;
+    static constexpr auto small_m_fused = cuda::core::grouped_w4a4::small_m_fused;
 #endif
 };
 #endif
@@ -1136,10 +1137,12 @@ template<class Config, class Backend>
 inline typename Backend::Status enqueue_small_m(const DevicePlan& plan, std::span<const float> input,
                                                 std::span<float> output, const Workspace& workspace,
                                                 std::span<const unsigned> ids, std::span<const ExpertWeights> matrices,
-                                                typename Backend::Stream stream) {
+                                                expert_gemm::Body body, typename Backend::Stream stream) {
     static_assert(sizeof(ExpertWeights) == 2U * sizeof(weight::microscaled::PackedMatrix), "ExpertWeights = {gate_up, down}");
     const bool mx = Config::format(plan.physical_layer) == weight::microscaled::MatrixFormat::mxfp8;
-    const auto l = expert_small_m::layout(plan.rows, Config::top_k, Config::experts, Config::hidden, Config::intermediate);
+    const bool fused_body = body == expert_gemm::Body::grouped_fused;
+    const auto l = expert_small_m::layout(plan.rows, Config::top_k, Config::experts, Config::hidden, Config::intermediate,
+                                            fused_body);
     if (workspace.small_m.arena.size() < l.bytes || matrices.size() != Config::experts) return Backend::invalid_value;
     auto* const arena = workspace.small_m.arena.data();
     typename Backend::SmallMArgs a{mx, ids.data(), plan.rows, Config::top_k, Config::experts, Config::hidden,
@@ -1148,12 +1151,18 @@ inline typename Backend::Status enqueue_small_m(const DevicePlan& plan, std::spa
                                    mx ? nullptr : workspace.nvfp4.data(),
                                    mx ? grouped_w4a4::ScaleRule::nearest : grouped_w4a4::scale_rule(plan.activations)};
     if constexpr (requires { Config::Activation::form; Config::Activation::gate_cap; Config::Activation::up_cap; }) {
-        if (!mx && Config::Activation::form == expert_activation::Form::softcapped_swiglu &&
+        if ((!mx || fused_body) && Config::Activation::form == expert_activation::Form::softcapped_swiglu &&
             expert_activation::fits_form(expert_activation::Form::softcapped_swiglu, Config::Activation::gate_cap,
                                          Config::Activation::up_cap)) {
             a.gate_cap = Config::Activation::gate_cap;
             a.up_cap = Config::Activation::up_cap;
         }
+    }
+    if (fused_body) {
+        if constexpr (requires { Backend::small_m_fused; } && std::is_same_v<typename Config::Combine, Bf16Combine>)
+            return Backend::small_m_fused(a, output.data(), stream);
+        else
+            return Backend::invalid_value;
     }
     auto* const fp32 = reinterpret_cast<float*>(arena + l.fp32);
     auto* const bf16 = reinterpret_cast<std::uint16_t*>(arena + l.bf16);
@@ -1762,21 +1771,22 @@ inline typename Backend::Status enqueue_resident(
     // Small-M plan-driven bodies, chosen per launch by the shared expert GEMM table (expert_gemm_select.hpp) for the layer's
     // format, the device and the row count; one-term W4A4 / MXFP8 operand classes only.
     if constexpr (requires { Backend::small_m_gate; Backend::small_m_down; typename Backend::SmallMArgs; }) {
-        if (block_scaled_decode && !workspace.calibration &&
-            (activations == grouped_w4a4::Activations::nvfp4 || activations == grouped_w4a4::Activations::mxfp8) &&
-            expert_small_m::selected(workspace.small_m, Config::format(layer), layer, rows)) {
+        const auto body = block_scaled_decode && !workspace.calibration &&
+            (activations == grouped_w4a4::Activations::nvfp4 || activations == grouped_w4a4::Activations::mxfp8)
+            ? expert_small_m::selected(workspace.small_m, Config::format(layer), layer, rows)
+            : expert_gemm::Body::incumbent;
+        if (body != expert_gemm::Body::incumbent) {
             if (block_scaled_trace_enabled()) {
                 const auto l = expert_small_m::layout(rows, Config::top_k, Config::experts, Config::hidden, Config::intermediate);
                 std::fprintf(stderr, "strix-moe-small-m/v1 layer=%u rows=%u body=%s tile_rows=%u max_ctas=%u padded=%u\n",
                              layer, rows,
-                             activations == grouped_w4a4::Activations::mxfp8 ? "grouped-mxfp8-small-m-f32-v1"
-                                                                            : "grouped-nvfp4-w4a4-f32-v1",
+                             expert_gemm::name(body).data(),
                              l.plan.tile, l.plan.max_ctas, l.plan.rows);
             }
             return status_at("small-M expert GEMM",
                              detail::enqueue_small_m<Config, Backend>(plan, input, output, workspace,
                                                                       {route.ids.data(), std::size_t{rows} * Config::top_k},
-                                                                      device_matrices, stream));
+                                                                      device_matrices, body, stream));
         }
     }
     return detail::enqueue_visit<Config, Backend>(plan, input, output, workspace, visit, stream, csr.offsets);

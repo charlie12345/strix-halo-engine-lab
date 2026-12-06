@@ -53,5 +53,8 @@ struct SmallMArgs {
 // Sets *fused when the gate-up stored the BF16 activation rows (no activation launch needed).
 cudaError_t small_m_gate(const SmallMArgs& args, bool* fused, cudaStream_t stream);
 cudaError_t small_m_down(const SmallMArgs& args, cudaStream_t stream);
+// Plan and prologue, followed by two projections with quantizing and weighted-combine epilogues.
+// The workspace must include expert_small_m::layout(..., true)'s arrival counters.
+cudaError_t small_m_fused(const SmallMArgs& args, float* output, cudaStream_t stream);
 
 }  // namespace strix::cuda::core::grouped_w4a4

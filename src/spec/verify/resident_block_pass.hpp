@@ -4,6 +4,7 @@
 #include "serve/speculative_graph.hpp"
 #include "strix/device/runtime.hpp"
 #include "strix/exec/draft_graph.hpp"
+#include "strix/spec/draft/adaptive_draft.hpp"
 #include "strix/spec/lane/round_depth.hpp"
 #include "strix/spec/resident_runtime.hpp"
 #include "strix/spec/round_receipt.hpp"
@@ -683,6 +684,28 @@ public:
             if (pass) pass->discard_preview_reply();
     }
 
+    template <class Target, class Block, class Sidecar>
+    [[nodiscard]] exec::ResidentDraftVerifyOutput step_with_drafters(Target& target, Block* block, Sidecar* sidecar,
+        const AdaptiveDraftPolicy& policy, unsigned anchor, unsigned first, unsigned room,
+        std::span<const unsigned> stops, TokenSampler* sampler, bool served_block) {
+        // With no draft row, sample through the caller's ordinary target.
+        if (policy.enabled() && sampler && room <= 1U) return {};
+        if (policy.enabled() && sidecar && sidecar->failed()) sidecar = nullptr;
+        const auto kind = policy.arm(first, block != nullptr, sidecar != nullptr);
+        if (policy.enabled() && kind != last_draft_arm_) {
+            last_draft_arm_ = kind;
+            static const bool trace = envcfg::flag("STRIX_SERVE_BLOCK_VERIFY_TRACE", false, EnvFlagMatch::exact);
+            if (trace)
+                std::fprintf(stderr, "strix-adaptive-draft/v1 position=%u selected=%s\n", first,
+                    kind == DraftArmKind::block ? "block" : kind == DraftArmKind::sidecar ? "sidecar" : "off");
+        }
+        if (kind == DraftArmKind::block)
+            return step(target, *block, anchor, first, room, stops, sampler, served_block);
+        if (kind == DraftArmKind::sidecar)
+            return step(target, *sidecar, anchor, first, room, stops, sampler);
+        return {};
+    }
+
     template <class Target, class Draft>
     [[nodiscard]] exec::ResidentDraftVerifyOutput step(Target& target, Draft& draft,
         unsigned anchor, unsigned first, unsigned room, std::span<const unsigned> stops, TokenSampler* sampler,
@@ -887,6 +910,7 @@ public:
     }
 
 private:
+    DraftArmKind last_draft_arm_ = DraftArmKind::other;
     using Output = exec::ResidentDraftVerifyOutput;
 
     static void count_decisions(TokenSampler& sampler, const exec::ResidentDraftVerifyOutput& reply) {

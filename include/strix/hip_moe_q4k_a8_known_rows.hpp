@@ -80,7 +80,7 @@ struct PrefillRows {
     StridedRows<signed char> down_codes; StridedRows<float> down_deltas; StridedRows<int> down_sums;
     StridedRows<float> rawdots;
     CsrRows csr; // q51_known_rows::scratch_layout(T, experts, top_k, true) in an exclusive allocation
-    bool route_bf16 = false; // Candidate: DA16 certificate writer and matching ordered merge only.
+    bool route_bf16 = false; // Compact BF16 slot image: DA16 or K-quant writer and its matching ordered combine.
     unsigned* unsafe = nullptr; // Private admission sidecar, stream-owned; null selects base producers.
     bool route_i8 = false; // Env-only draft, requires route_bf16 and its reserved FP32 row.
     // K-quant envelope only (other forms refuse it): each raw slot dot is stored once-rounded to BF16

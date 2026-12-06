@@ -922,11 +922,11 @@ constexpr std::uint64_t wave_rows_slots_offset(std::uint64_t intermediate, std::
     return ((2ULL * intermediate + hidden) * sizeof(float) + sizeof(std::uint32_t) + 15ULL) & ~15ULL;
 }
 
-// moe-wave-rows kind set (ggml types): gate/up Q4_K, Q5_K or Q8_0 (one kind for both), down Q5_1, Q8_0 or Q5_K.
-// Other packs keep the incumbent launches (no new instantiation per kind).
+// moe-wave-rows kind set (ggml types): gate/up Q4_K, Q5_K or Q8_0 (one kind for both), down Q5_1, Q8_0, Q5_K or
+// Q6_K. Checked per layer: other layers keep the incumbent launches (no new instantiation per kind).
 bool wave_rows_kinds(std::uint32_t gate, std::uint32_t up, std::uint32_t down) noexcept {
     const auto gate_up_ok = gate == up && (gate == 12U || gate == 13U || gate == 8U);
-    return gate_up_ok && (down == 7U || down == 8U || down == 13U);
+    return gate_up_ok && (down == 7U || down == 8U || down == 13U || down == 14U);
 }
 
 bool wave_rows_dot2(const HipMoeExpertsLauncherConfig& config, const RoutedTensors& tensors) noexcept {
@@ -934,7 +934,7 @@ bool wave_rows_dot2(const HipMoeExpertsLauncherConfig& config, const RoutedTenso
     const auto gate = tensors.gate.manifest->ggml_type, down = tensors.down.manifest->ggml_type;
     return wave_rows_kinds(gate, tensors.up.manifest->ggml_type, down) &&
         config.hidden_size % (gate == 8U ? 32U : 256U) == 0U &&
-        config.intermediate_size % (down == 13U ? 256U : 32U) == 0U;
+        config.intermediate_size % (down == 13U || down == 14U ? 256U : 32U) == 0U;
 }
 
 template <typename Input>
@@ -988,6 +988,7 @@ void launch_wave_rows_down(WeightKind kind, const float* slots, const std::uint3
         else STRIX_WAVE_DOWN_LAUNCH(1U, h32_iq4_nl, false);
         break;
     case WeightKind::q5_k: STRIX_WAVE_DOWN_CASE(q5_k); break;
+    case WeightKind::q6_k: STRIX_WAVE_DOWN_CASE(q6_k); break;
     default: throw std::logic_error("moe-wave-rows down kind outside wave_rows_kinds");
     }
 #undef STRIX_WAVE_DOWN_CASE
@@ -3498,7 +3499,8 @@ struct ExactKnownRows {
 template <typename T>
 ExactAddr<T> exact_rows_from(ExactAddr<T> a, std::uint32_t first) { return {a.base + first * a.row, a.row, a.slot}; }
 bool exact_rows_down_kind(WeightKind k) noexcept {
-    return k == WeightKind::q5_k || k == WeightKind::q5_1 || k == WeightKind::q8_0;  // the serial wave-rows down set
+    return k == WeightKind::q5_k || k == WeightKind::q6_k || k == WeightKind::q5_1 ||
+        k == WeightKind::q8_0;  // the serial wave-rows down set
 }
 // prefill: all T rows of a full-T step (block-GEMV chain only); the union workspace stays the 8-row tile's.
 ExactKnownRows prepare_exact_known_rows(std::span<const ExecutionDispatchContext> rows,
@@ -3691,8 +3693,20 @@ void exact_known_rows_enqueue(const HipMoeExpertsLauncherConfig& config, const E
     STRIX_HIP_LAUNCH_GGL(Wave32, exact_grouped_activation_kernel, dim3((I + kThreads - 1U) / kThreads, active * K), dim3(kThreads), 0,
         stream, x.slots, K, I, status);
     check_hip(hipGetLastError(), "known-window exact routed rows activation");
-    // Down: the serial wave_rows_down_accumulate_kernel<1> per row (its own launch, unchanged machine code).
-    for (std::uint32_t r = 0; r < active; ++r) {
+    // Down grouped by touched expert on the gate/up lists (one launch, each row's serial values); a window with more
+    // pairs than one wave holds runs the serial wave_rows_down_accumulate_kernel<1> per row.
+    if (active * K <= kExactDownPairs) {
+#define STRIX_EXACT_GROUPED_DOWN(kind_name) STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_rows_down_kernel<WeightKind::kind_name>),         dim3((H + 7U) / 8U), dim3(kThreads), 0, stream, ExactAddr<const float>{x.slots.base, x.slots.row, x.slots.slot}, x.weights,         K, x.down, I, H, counts, summary, offsets, pairs, active, x.accumulation, status)
+        switch (x.down_kind) {
+        case WeightKind::q5_1: STRIX_EXACT_GROUPED_DOWN(q5_1); break;
+        case WeightKind::q8_0: STRIX_EXACT_GROUPED_DOWN(q8_0); break;
+        case WeightKind::q5_k: STRIX_EXACT_GROUPED_DOWN(q5_k); break;
+        case WeightKind::q6_k: STRIX_EXACT_GROUPED_DOWN(q6_k); break;
+        default: throw std::logic_error("known-window exact routed rows down kind outside the wave-rows set");
+        }
+#undef STRIX_EXACT_GROUPED_DOWN
+    }
+    for (std::uint32_t r = 0; active * K > kExactDownPairs && r < active; ++r) {
         const float* slots = x.slots.at(r, 0U);
         const std::uint32_t* routes = x.routes.at(r, 0U);
         const float* weights = x.weights.at(r, 0U);
@@ -3702,6 +3716,7 @@ void exact_known_rows_enqueue(const HipMoeExpertsLauncherConfig& config, const E
         case WeightKind::q5_1: STRIX_EXACT_DOWN(q5_1); break;
         case WeightKind::q8_0: STRIX_EXACT_DOWN(q8_0); break;
         case WeightKind::q5_k: STRIX_EXACT_DOWN(q5_k); break;
+        case WeightKind::q6_k: STRIX_EXACT_DOWN(q6_k); break;
         default: throw std::logic_error("known-window exact routed rows down kind outside the wave-rows set");
         }
 #undef STRIX_EXACT_DOWN
@@ -4212,6 +4227,7 @@ std::uint32_t block_bytes(WeightKind k) {
     case WeightKind::q5_1: return static_cast<std::uint32_t>(sizeof(Q51Block));
     case WeightKind::q4_k: return static_cast<std::uint32_t>(sizeof(Q4KBlock));
     case WeightKind::q5_k: return static_cast<std::uint32_t>(sizeof(Q5KBlock));
+    case WeightKind::q6_k: return 210U;
     default: throw std::invalid_argument("moe-wave-rows probe kind outside the wave set");
     }
 }
@@ -4221,11 +4237,12 @@ std::vector<std::uint8_t> random_weights(WeightKind k, std::uint64_t bytes, Rng&
     std::vector<std::uint8_t> w(static_cast<std::size_t>(bytes));
     for (auto& b : w) b = static_cast<std::uint8_t>(rng.next() & 0xFFU);
     const auto block = block_bytes(k);
-    const auto halves = k == WeightKind::q8_0 || k == WeightKind::h32_iq4_nl ? 1U : 2U;
+    const auto halves = k == WeightKind::q8_0 || k == WeightKind::h32_iq4_nl || k == WeightKind::q6_k ? 1U : 2U;
+    const std::uint32_t first_half = k == WeightKind::q6_k ? 208U : 0U;  // Q6_K keeps d after ql, qh and scales
     for (std::uint64_t o = 0; o + block <= bytes; o += block)
         for (std::uint32_t h = 0; h < halves; ++h) {
             const auto bits = static_cast<std::uint16_t>(((rng.next() & 1U) << 15U) | (0x2C00U + (rng.next() % 0x0C00U)));
-            std::memcpy(w.data() + o + 2U * h, &bits, 2);
+            std::memcpy(w.data() + o + first_half + 2U * h, &bits, 2);
         }
     return w;
 }
@@ -4308,8 +4325,70 @@ Result run_typed(const Case& c, Rng& rng) {
             c.hidden, c.experts, static_cast<float*>(ref_out.p), st);
     launch_wave_rows_down(dk, inter, r, rw, c.top_k, bd, c.intermediate, c.hidden, c.experts,
         static_cast<float*>(wave_out.p), st, c.pair);
+    // Known-window down (4 rows): exact_rows_down_kernel grouped by expert vs the serial per-row kernel.
+    constexpr std::uint32_t window = 4U;
+    const std::uint32_t K = c.top_k, E = c.experts;
+    std::vector<std::uint32_t> window_routes;
+    for (std::uint32_t w = 0; w < window; ++w) {
+        const auto first = window_routes.size();
+        while (window_routes.size() < first + K) {
+            const auto e = rng.next() % E;
+            if (std::find(window_routes.begin() + static_cast<std::ptrdiff_t>(first), window_routes.end(), e) ==
+                window_routes.end()) window_routes.push_back(e);
+        }
+    }
+    std::vector<float> window_weights(window * K);
+    for (auto& w : window_weights) w = 0.5F * (rng.unit() + 1.0F);
+    const auto window_floats = static_cast<std::uint64_t>(window) * slot_floats;
+    std::vector<float> window_inter(static_cast<std::size_t>(window_floats));
+    for (auto& v : window_inter) v = rng.unit();
+    auto d_wroutes = upload(window_routes.data(), window_routes.size() * 4U);
+    auto d_wweights = upload(window_weights.data(), window_weights.size() * 4U);
+    auto d_winter = upload(window_inter.data(), window_inter.size() * 4U);
+    const auto window_out_bytes = static_cast<std::size_t>(window) * out_bytes;
+    DeviceBytes serial_out(window_out_bytes), grouped_out(window_out_bytes);
+    DeviceBytes wstatus(4U), counts((E + 1U) * 4U), offsets((E + 1U) * 4U), pairs(window * K * 4U),
+        summary(sizeof(q51_known_rows::Summary));
+    check_hip(hipMemset(serial_out.p, 0x7F, window_out_bytes), "probe poison");
+    check_hip(hipMemset(grouped_out.p, 0xFF, window_out_bytes), "probe poison");
+    check_hip(hipMemset(wstatus.p, 0, 4U), "probe clear status");
+    check_hip(hipMemset(counts.p, 0, (E + 1U) * 4U), "probe clear counts");
+    check_hip(hipMemset(summary.p, 0, sizeof(q51_known_rows::Summary)), "probe clear summary");
+    const auto* wr = static_cast<const std::uint32_t*>(d_wroutes.p);
+    const auto* ww = static_cast<const float*>(d_wweights.p);
+    const auto* wi = static_cast<const float*>(d_winter.p);
+    for (std::uint32_t w = 0; w < window; ++w)
+        launch_wave_rows_down(dk, wi + w * slot_floats, wr + w * K, ww + w * K, K, bd, c.intermediate, c.hidden, E,
+            static_cast<float*>(serial_out.p) + static_cast<std::uint64_t>(w) * c.hidden, st, false);
+    if (window * K > kExactDownPairs) throw std::invalid_argument("moe-wave-rows probe window exceeds the grouped down");
+    auto* ws = static_cast<std::uint32_t*>(wstatus.p);
+    auto* wc = static_cast<std::uint32_t*>(counts.p);
+    auto* wo = static_cast<std::uint32_t*>(offsets.p);
+    auto* wp = static_cast<std::uint32_t*>(pairs.p);
+    auto* sm = static_cast<q51_known_rows::Summary*>(summary.p);
+    const auto stream = hip_execution_stream();
+    exact_grouped_lists(window, K, E, ExactAddr<const std::uint32_t>{wr, K, 1U}, ExactAddr<const float>{ww, K, 1U}, ws, wc, wc,
+        wo, wp, stream);
+    STRIX_HIP_LAUNCH_GGL(Wave32, exact_rows_summary_kernel, dim3(1), dim3(32), 0, stream, wo, wp, E, K, window, window, ws, sm, wc);
+    const ExactAddr<const float> slots_at{wi, slot_floats, 2ULL * c.intermediate};
+    const ExactAddr<float> grouped_at{static_cast<float*>(grouped_out.p), c.hidden, 0U};
+#define STRIX_PROBE_GROUPED_DOWN(kind_name) STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_rows_down_kernel<WeightKind::kind_name>),         dim3((c.hidden + 7U) / 8U), dim3(kThreads), 0, stream, slots_at, ExactAddr<const float>{ww, K, 1U}, K, d_down.p,         c.intermediate, c.hidden, wc, sm, wo, wp, window, grouped_at, ws)
+    switch (dk) {
+    case WeightKind::q5_1: STRIX_PROBE_GROUPED_DOWN(q5_1); break;
+    case WeightKind::q8_0: STRIX_PROBE_GROUPED_DOWN(q8_0); break;
+    case WeightKind::q5_k: STRIX_PROBE_GROUPED_DOWN(q5_k); break;
+    case WeightKind::q6_k: STRIX_PROBE_GROUPED_DOWN(q6_k); break;
+    default: break;  // H32 windows take the serial chain
+    }
+#undef STRIX_PROBE_GROUPED_DOWN
+    check_hip(hipGetLastError(), "moe-wave-rows probe grouped down");
     check_hip(hipDeviceSynchronize(), "moe-wave-rows probe drain");
     Result result;
+    if (dk != WeightKind::h32_iq4_nl) {
+        result.window_down_bytes = window_out_bytes;
+        result.window_down_differing_bytes =
+            differing(download(serial_out, window_out_bytes), download(grouped_out, window_out_bytes));
+    }
     result.gate_up_bytes = slot_bytes;
     result.gate_up_differing_bytes = differing(download(ref_slots, slot_bytes), download(wave_slots, slot_bytes));
     result.down_bytes = out_bytes;

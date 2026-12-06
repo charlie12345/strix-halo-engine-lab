@@ -3261,4 +3261,57 @@ void Forward::load_state(const std::filesystem::path& file) {
 void Forward::set_timing(bool on) noexcept { impl_->timing = on; }
 const StepTimes& Forward::times() const noexcept { return impl_->times; }
 
+Forward::ExecState Forward::exec_state() const {
+    const auto* m = impl_.get();
+    ExecState e;
+    e.context = m->context;
+    e.group_cap = m->group_cap;
+    e.latent = m->latent;
+    e.token_keys = m->tkeys;
+    e.group_keys = m->gkeys;
+    e.query_image = m->qt;
+    e.cos_idx = m->cos_idx;
+    e.sin_idx = m->sin_idx;
+    e.cos_swa = m->cos_swa;
+    e.sin_swa = m->sin_swa;
+    e.device_position = m->dpos;
+    e.flag = m->flag;
+    e.hc_partial = m->partial;
+    e.iota = m->iota;
+    e.list_n = m->list_n;
+    e.host_list_n = m->stage ? m->stage->list_n : nullptr;
+    e.index_list = m->ilist;
+    e.score_keys = m->skeys;
+    e.hist = m->hist0;
+    e.gate_codes = m->pcodes;
+    e.down_codes = m->dcodes;
+    e.gate_deltas = m->pdeltas;
+    e.gate_sums = m->psums;
+    e.down_deltas = m->ddeltas;
+    e.down_sums = m->dsums;
+    e.expert_status = m->dstatus_all;
+    e.greedy_partials = m->greedy_partials;
+    e.greedy_bytes = m->greedy_bytes;
+    e.greedy_reply = m->greedy_reply;
+    for (const auto& [layer, w1] : m->engram_w1) e.engram_w1.emplace(layer, w1);
+    e.engram_stage = m->engram_stage;
+    e.engram_read = [m](std::uint32_t ordinal, std::span<const std::uint32_t> tokens, std::uint32_t position,
+                        std::span<std::uint8_t> rows) {
+        if (!m->engram_hash || !m->engram_reader) throw std::logic_error("hy4 exec state: no Engram table");
+        std::vector<std::uint64_t> ids(m->c.engram_heads());
+        m->engram_hash->at(tokens, position, ordinal, ids);
+        std::vector<strix::engram::RowRequest> req;
+        for (const auto r : ids) req.push_back({0U, r});
+        if (ids.size() * m->c.engram_dim != rows.size()) throw std::invalid_argument("hy4 exec state: Engram rows size");
+        m->engram_reader->read(req, rows);
+    };
+    e.weight = [m](const std::string& name) {
+        const auto it = m->w.find(name);
+        if (it == m->w.end()) throw std::out_of_range("hy4 exec state: no tensor " + name);
+        const auto& t = it->second;
+        return ExecWeight{t.p, t.type, t.bytes, t.dims.empty() ? 0U : t.dims.front()};
+    };
+    return e;
+}
+
 }  // namespace strix::hy4::hipbind

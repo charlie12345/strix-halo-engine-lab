@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <span>
 #include <string>
@@ -316,6 +317,39 @@ public:
     [[nodiscard]] std::uint32_t tp_gathers_per_step() const noexcept;  // 0 before enable_tp
     [[nodiscard]] std::string tp_receipt() const;                      // one line: rank, shares, gathers and bytes per step
     [[nodiscard]] std::uint64_t tensor_bytes(const std::string& name) const noexcept;  // loaded tensor bytes (0: absent)
+
+    // ---- read-only state export for the TOML spec path (src/exec/hip_binders_hy4.hpp Hy4BindState; the runner
+    // tests/exec/spec_decode.cpp binds a spec Program to THIS forward's allocations). No behaviour change: the export
+    // copies pointers of the bound slot; every pointer is owned by the forward and outlives it only while it lives. ----
+    struct ExecWeight {
+        const std::uint8_t* data = nullptr;
+        std::uint32_t type = 0;   // ggml type id
+        std::uint64_t bytes = 0, width = 0;  // width = dims[0]
+    };
+    struct ExecState {
+        std::uint32_t context = 0, group_cap = 0;
+        std::vector<std::uint16_t*> latent, token_keys, group_keys;  // by layer (nullptr where the layer has none)
+        std::uint16_t* query_image = nullptr;
+        const float *cos_idx = nullptr, *sin_idx = nullptr, *cos_swa = nullptr, *sin_swa = nullptr;
+        std::uint32_t *device_position = nullptr, *flag = nullptr;
+        float* hc_partial = nullptr;
+        const std::uint32_t* iota = nullptr;
+        std::uint32_t *list_n = nullptr, *host_list_n = nullptr, *index_list = nullptr, *score_keys = nullptr, *hist = nullptr;
+        std::int8_t *gate_codes = nullptr, *down_codes = nullptr;
+        float *gate_deltas = nullptr, *gate_sums = nullptr, *down_deltas = nullptr, *down_sums = nullptr;
+        std::uint32_t* expert_status = nullptr;
+        std::uint8_t* greedy_partials = nullptr;
+        std::uint64_t greedy_bytes = 0;
+        void* greedy_reply = nullptr;  // device strix::HipGreedyRowsReply
+        std::map<std::uint32_t, const float*> engram_w1;
+        std::uint8_t* engram_stage = nullptr;
+        // The forward's Engram host read: hash rows of Engram ordinal `ordinal` at `position` of `tokens`, page read into `rows`.
+        std::function<void(std::uint32_t ordinal, std::span<const std::uint32_t> tokens, std::uint32_t position,
+                           std::span<std::uint8_t> rows)> engram_read;
+        // The loaded tensor map by GGUF name; throws when absent.
+        std::function<ExecWeight(const std::string& name)> weight;
+    };
+    [[nodiscard]] ExecState exec_state() const;
 
 private:
     struct Impl;

@@ -11,11 +11,13 @@
 // shared with every grouped path, so FP32 stays here).
 //
 // Arena: one byte span, segments 256-byte aligned (layout below). Models only reserve it (bytes()) and pass it.
+#include "moe_core/expert_activation.hpp"
 #include "moe_core/expert_gemm_select.hpp"
 #include "moe_core/expert_tile_plan.hpp"
 #include "moe_core/grouped_microscaled_rows.hpp"
 #include "moe_core/grouped_w4a4.hpp"
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -97,6 +99,59 @@ constexpr std::size_t bytes(unsigned max_rows, unsigned top_k, unsigned experts,
     const unsigned r16 = fit16 < rows ? static_cast<unsigned>(fit16) : rows;
     const std::size_t routed = r16 == 0U ? 0U : layout(r16, top_k, experts, hidden, intermediate, fused).bytes;
     return top > routed ? top : routed;
+}
+
+// Form admission of the fused body (expert_gemm::Body::grouped_fused). The dispatch decides it on the host before any launch
+// of the small-M path is enqueued: a declined launch runs the split small-M body of the same plan and arena, so nothing of
+// the fused body has been written when the split body starts. The backend applies the same rule as a precondition and
+// refuses (step error) only what passed here, which is a defect, or invalid input the split body refuses too.
+//   backend     the backend has no fused body
+//   combine     the configuration's combine is not the BF16-rounded FP32 combine the down epilogue runs
+//   activation  not a softcapped SwiGLU with finite positive caps (the gate-up epilogue implements only that form)
+//   scale_rule  NVFP4 activations under a rule other than nearest (the shared down scale is a nearest-rule row scale)
+//   row_scale   NVFP4: gate_cap * up_cap / kRowScaleDiv is not a finite positive FP32 value
+//   arena       the caller's arena holds the split layout but not the fused one (its per-token arrival counters)
+enum class FusedDecline : std::uint8_t { none, backend, combine, activation, scale_rule, row_scale, arena };
+inline constexpr std::size_t kFusedDeclines = 7U;  // FusedDecline values
+
+struct FusedForm {
+    bool backend{};
+    bool bf16_combine{};
+    bool mxfp8{};
+    float gate_cap{}, up_cap{};  // 0: the configuration's activation is not a softcapped SwiGLU
+    grouped_w4a4::ScaleRule rule{grouped_w4a4::ScaleRule::nearest};
+    bool arena_fits{true};  // the arena holds layout(..., fused = true)
+};
+
+// The NVFP4 down activation's common row scale (the value the gate-up epilogue stores for every sorted row).
+[[nodiscard]] inline float fused_row_scale(float gate_cap, float up_cap) {
+    return (gate_cap * up_cap) / grouped_w4a4::kRowScaleDiv;
+}
+
+[[nodiscard]] inline FusedDecline fused_decline(const FusedForm& f) {
+    if (!f.backend) return FusedDecline::backend;
+    if (!f.bf16_combine) return FusedDecline::combine;
+    if (!expert_activation::fits_form(expert_activation::Form::softcapped_swiglu, f.gate_cap, f.up_cap))
+        return FusedDecline::activation;
+    if (!f.mxfp8) {
+        if (f.rule != grouped_w4a4::ScaleRule::nearest) return FusedDecline::scale_rule;
+        const float row_scale = fused_row_scale(f.gate_cap, f.up_cap);
+        if (!std::isfinite(row_scale) || row_scale <= 0.0F) return FusedDecline::row_scale;
+    }
+    return f.arena_fits ? FusedDecline::none : FusedDecline::arena;
+}
+
+[[nodiscard]] constexpr const char* fused_decline_reason(FusedDecline d) noexcept {
+    switch (d) {
+        case FusedDecline::none: return "admitted";
+        case FusedDecline::backend: return "backend has no fused small-M body";
+        case FusedDecline::combine: return "combine is not the BF16 row combine";
+        case FusedDecline::activation: return "activation is not a softcapped SwiGLU with finite positive caps";
+        case FusedDecline::scale_rule: return "NVFP4 activation scale rule is not nearest";
+        case FusedDecline::row_scale: return "NVFP4 common row scale is not finite and positive";
+        case FusedDecline::arena: return "small-M arena has no room for the fused arrival counters";
+    }
+    return "unknown";
 }
 
 // Workspace member of the dispatch. Empty arena: the path is off. layer_ready[layer] (host memory, Layers entries): the

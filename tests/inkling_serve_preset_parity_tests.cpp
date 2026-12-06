@@ -294,6 +294,8 @@ int main() {
                             const bool program = tier == profile::Name::turbo && backend == "cuda";
                             check((s.receipt.find("STRIX_SERVE_FIXED_DEPTH=512(bound)") != std::string::npos) ==
                                           program &&
+                                      (s.receipt.find("STRIX_CUDA_DECODE_LANE_ROWS8=1(bound)") != std::string::npos) ==
+                                          program &&
                                       s.receipt.find("STRIX_SERVE_WIDE_MIXED_GRAPHS=1(bound)") != std::string::npos,
                                   "serve switches bound " + tag);
                             check(s.receipt.find("(absent)") == std::string::npos, "every member present " + tag);

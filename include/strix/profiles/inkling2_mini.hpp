@@ -694,17 +694,20 @@ inline constexpr std::string_view kMiniServePresetKv = "nvfp4-recip";
 // TURBO members of the same set (bound only under --profile turbo). HIP: W6 register-B K64 decode projection on the
 // tiled W6 attention images it requires. CUDA (the CUDA TURBO decode program, one switch: --profile turbo +
 // STRIX_SERVE_PRESET=wide): every live request drafts the fixed depth 7 up to 512 verify rows (64 requests) with no
-// cost gate or floor guard inside that band (STRIX_SERVE_FIXED_DEPTH=512, serve/fixed_kv_cohort.hpp), and the wide
+// cost gate or floor guard inside that band (STRIX_SERVE_FIXED_DEPTH=512, serve/fixed_kv_cohort.hpp), the decode
+// row split packs the verify rows of one request into one tile so each K/V tile is read once per request, KV head
+// and shard instead of once per row (STRIX_CUDA_DECODE_LANE_ROWS8=1, serve/resident_attention_layout.hpp), and the wide
 // rows (M > 16) of the per-row E4M3 attention projections and the per-row INT8 head run the row-band W8A8 tensor-core
 // body with per-row quantised activations (STRIX_INK_TENSOR_W8A8=band, cuda/core/lowprec/row_weight_mma.cuh). With
 // the wide set above (paged K/V on the row-split decode path, INT8 head, E4M3 attention, INT8 drafter, wide mixed
 // graphs) and the CUDA set below (block-scaled NVFP4 / MXFP8 experts with quantised activations), this is the whole
 // decode program; each member keeps its own tier column, identity and receipt. Members a backend skips stay unbound.
-inline constexpr std::array<profile::switch_set::Member, 4> kMiniServePresetTurboMembers{{
+inline constexpr std::array<profile::switch_set::Member, 5> kMiniServePresetTurboMembers{{
     {"STRIX_INK_W6_TILED_ATTENTION", "1", "hip"},  // register-B runs on the tiled W6 attention images
     {"STRIX_INK_W6_REGISTER_B", "1", "hip"},       // HIP gfx1151 body only (profile/tensor_w6.hpp)
     {"STRIX_INK_TENSOR_W8A8", "band", "cuda"},     // row-band W8A8 tensor-core body for M > 16 (sm_120)
     {"STRIX_SERVE_FIXED_DEPTH", "512", "cuda"},    // fixed depth 7 for every live request up to 512 verify rows
+    {"STRIX_CUDA_DECODE_LANE_ROWS8", "1", "cuda"}, // row split packs a request's verify rows: K/V read once per request
 }};
 inline constexpr profile::switch_set::Set kMiniServePresetTurbo{"STRIX_SERVE_PRESET", "wide", "serve-preset-turbo",
                                                                 kMiniServePresetTurboMembers};
@@ -730,10 +733,12 @@ inline constexpr std::array<profile::switch_set::Member, 2> kMiniServePresetCuda
 inline constexpr profile::switch_set::Set kMiniServePresetCuda{"STRIX_SERVE_PRESET", "wide", "serve-preset-cuda",
                                                                kMiniServePresetCudaMembers};
 
-// A member is present when it is a lever of this profile, the K/V paging switch (read by mini_kv_paged), or a serve
-// switch the tree defines (serve::kServeSwitches).
+// A member is present when it is a lever of this profile, the K/V paging switch (read by mini_kv_paged), the decode
+// query-packing lever (read from the tier lookup by serve::resolve_resident_cuda_decode_attention), or a serve switch
+// the tree defines (serve::kServeSwitches).
 [[nodiscard]] inline bool mini_serve_preset_member_present(std::string_view env) {
-    if (env == "STRIX_INK_KV_PAGED" || env == profile::drafter::kSplitKvWindowEnv || serve::serve_switch_defined(env))
+    if (env == "STRIX_INK_KV_PAGED" || env == "STRIX_CUDA_DECODE_LANE_ROWS8" ||
+        env == profile::drafter::kSplitKvWindowEnv || serve::serve_switch_defined(env))
         return true;
     for (const auto& lever : kMiniLevers)
         if (lever.env == env) return true;

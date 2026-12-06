@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1849. Undocumented: 942. Unreferenced candidates: 206.
+Switches: 1852. Undocumented: 944. Unreferenced candidates: 206.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -628,6 +628,7 @@ Removal candidates, not proven dead.
 | `STRIX_ERNIE_TP_HEAD_SPLIT` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_ERNIE_TP_PREFILL_WIDE` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_ERNIE_TP_PREFILL_WITNESS` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_EXPERIMENTAL_MALL_Q2_DOWN_NT` | flag | off | unclassified | `docs/ds41-mall-policy.md` |
 | `STRIX_EXPERIMENTAL_MALL_SHARED_DOWN_NT` | flag | off | unclassified | `docs/qwen-mall-policy.md` |
 | `STRIX_EXPERT_MULTIROW_FIRST` | flag | off | unclassified | `docs/optimizations.md` |
 | `STRIX_EXPERT_PROMOTION_MIB` | text | site | unclassified | `docs/engine/memory/expert-residency.md` |
@@ -1858,6 +1859,8 @@ Removal candidates, not proven dead.
 | `STRIX_ROUTER_ROWS_CHUNK` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_ROUTER_SHARED_GATE` | flag | off | unclassified | `docs/optimizations.json` |
 | `STRIX_ROUTER_STAGED` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_ROUTER_STAGED_PAIR_OPTIN` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_ROUTER_STAGED_ROWS_OPTIN` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_ROUTER_STAGED_STEPS16` | flag | on | unclassified | `docs/optimizations.json` |
 | `STRIX_ROUTER_STAGE_ACT` | flag | on | unclassified | `docs/optimizations.json` |
 | `STRIX_ROUTE_RECEIPT` | flag | on | unclassified | `docs/engine/route-receipt.md` |

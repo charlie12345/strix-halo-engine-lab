@@ -39,7 +39,8 @@ registration does not migrate that registry or a rank executable.
 - **Qwen, DeepSeek, GLM and other serve/rank entry points** retain their existing
   family paths. Rank-main unification is outside the completed serving slice.
 
-`STRIX_LEGACY_MAINS` defaults ON for Gemma4 and MiniMax compatibility entries.
+`STRIX_LEGACY_MAINS` defaults OFF for the Gemma4 and MiniMax compatibility entries; they still build when named
+as targets (`strix-gemma4-serve`, `strix-minimax-serve`), and ON puts them back in the default build.
 OFF retains family libraries, the new server and tests. Gemma4 and MiniMax factories
 are explicitly linked by `strix_session_link_services`; a new family still needs
 root build integration and an explicit factory reference. The future architecture

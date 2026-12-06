@@ -165,8 +165,9 @@ options are both honored.
 construction and explicitly references the optional service archive. Gemma4's
 engine depends on the runtime, not the shell, avoiding a static-library cycle.
 With the family unbuilt, metadata inspection works and execution exits 3.
-`STRIX_LEGACY_MAINS` defaults ON. Direct guards in gemma4_d2.cmake gate only the
-legacy serve target/probe; root CMake no longer reads/rewrites/evaluates that
+`STRIX_LEGACY_MAINS` defaults OFF: the legacy serve targets stay defined and build when
+named (`cmake --build ... --target strix-gemma4-serve`) but leave the default build and the
+packages. Direct guards in gemma4_d2.cmake gate only that and the Windows probe; root CMake no longer reads/rewrites/evaluates that
 module. Family libraries, shared server and tests remain available with it OFF.
 `session_recurrent_tests` is independently linked to strix_session and registered
 as session_recurrent with cpu;session labels; Gemma4 does not use its API.
@@ -254,7 +255,7 @@ and state sizes, required-session refusal before follower work, and one-request
 completion. The archived 05fedd80 layout is exercised when its object is
 available; unavailable history is reported as such, not treated as equivalent.
 
-`STRIX_LEGACY_MAINS=OFF` removes the native compatibility executable while keeping
+`STRIX_LEGACY_MAINS=OFF` (the default) drops the native compatibility executable from the default build while keeping
 the service archive, shared shell and host tests. With HIP OFF the native legacy
 target is absent even when this option is ON. No native lane fork, shared-prefix
 COW, external append, complete recurrent-state portability or performance claim

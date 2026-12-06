@@ -14,6 +14,7 @@ struct OccCase {
     Sel sel = Sel::small;
     bool timing = false, candidate = true;
     bool kv_pair = false; // single-image paired loader; direct fixture bypasses launcher resource admission
+    bool share = false; // the occ candidate with one softmax per wave pair (STRIX_QSA_ATTEND_SHARED_SOFTMAX)
     bool depth_boundary = false; // tile union sizes 0, 1, 4, 5, 8, 9, 12, 13: 0..4 chunks
     bool union_noop = false; // nonbinding cap + diagnostic reads must preserve complete attention bytes
 };
@@ -333,6 +334,9 @@ static void run_occ_case(const OccCase& c, hipStream_t s) {
             if (which && c.candidate && c.kv_pair)
                 hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_fast::attend_order_kv_pair_kernel<Rows>), dim3(ng * 8U * KV), dim3(512), 0, s,
                     ring[slot], dk, KV, Heads, union_at, KV);
+            else if (which && c.candidate && c.share)
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_fast::attend_order_occ_kernel<Rows, 4U, 3U, 3U, true>), dim3(ng * 16U * KV), dim3(320), 0, s,
+                    ring[slot], dk, KV, Heads, union_at, KV);
             else if (which && c.candidate)
                 hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_fast::attend_order_occ_kernel<Rows, 4U, 3U>), dim3(ng * 16U * KV), dim3(320), 0, s,
                     ring[slot], dk, KV, Heads, union_at, KV);
@@ -386,7 +390,7 @@ static void run_occ_case(const OccCase& c, hipStream_t s) {
             "mismatch_vectors_or_guard_bytes %u nan_outputs %zu\n",
             sel_name(c.sel), prefix, total, dense_rows, sparse_rows, min_shared == ~0U ? 0U : min_shared, max_shared, overlap,
             padded_tiles, seeds[0].size(), seeds[1].size(), seeds[2].size(), seeds[3].size(), c.numeric,
-            timing ? "timing" : "exact", c.candidate ? (c.kv_pair ? "A=production B=kv-pair" : "A=production B=occ-D3") : "A/A production", equal ? "PASS" : "FAIL",
+            timing ? "timing" : "exact", c.candidate ? (c.kv_pair ? "A=production B=kv-pair" : c.share ? "A=production B=occ-D3-share" : "A=production B=occ-D3") : "A/A production", equal ? "PASS" : "FAIL",
             elapsed[0] / k, elapsed[1] / k, attend[0] / k, attend[1] / k, median(samples[0]), median(samples[1]),
             spread(samples[0]), spread(samples[1]), mismatches, nan_outputs);
         if (c.numeric == 1U) {
@@ -398,7 +402,7 @@ static void run_occ_case(const OccCase& c, hipStream_t s) {
         }
     } else
         std::printf("occ pattern %u padding %u numeric %u prefix %u rows %u %s: %s union+attend %.3f / %.3f ms\n",
-            c.pattern, c.padding, c.numeric, prefix, total, c.candidate ? (c.kv_pair ? "A=production B=kv-pair" : "A=production B=occ-D3") : "A/A production",
+            c.pattern, c.padding, c.numeric, prefix, total, c.candidate ? (c.kv_pair ? "A=production B=kv-pair" : c.share ? "A=production B=occ-D3-share" : "A=production B=occ-D3") : "A/A production",
             equal ? "PASS" : "FAIL", elapsed[0] / k, elapsed[1] / k);
     expect(equal, c.kv_pair ? "pair complete output/state/scratch bytes including guards" : "occ complete output bytes including guards");
     if (union_stats) {
@@ -438,7 +442,16 @@ static int run_occ_fixtures(hipStream_t s, bool timing, bool kv_pair = false) {
     if (kv_pair) std::printf("kv-pair admission %s; direct tests run even when launcher would decline\n",
         occ.localSizeBytes == 0U && occ.sharedSizeBytes <= 48U * 1024U && resident_prod > 0 &&
             resident_occ >= resident_prod ? "PASS" : "DECLINE");
-    const auto run_case = [&](OccCase item) { item.kv_pair = kv_pair; run_occ_case(item, s); };
+    hipFuncAttributes share_attr{};
+    check(hipFuncGetAttributes(&share_attr, reinterpret_cast<const void*>(&qsa_fast::attend_order_occ_kernel<64U, 4U, 3U, 3U, true>)),
+        "occ share attributes");
+    std::printf("occ share registers %d local %zu\n", share_attr.numRegs, share_attr.localSizeBytes);
+    // Correctness mode: every occ case also runs the share form against production (complete output bytes).
+    const auto run_case = [&](OccCase item) {
+        item.kv_pair = kv_pair;
+        run_occ_case(item, s);
+        if (!kv_pair && !timing && item.candidate) { item.share = true; run_occ_case(item, s); }
+    };
     OccCase c;
     if (timing) {
         c.total = 8192U; c.timing = true;

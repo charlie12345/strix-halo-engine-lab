@@ -73,6 +73,17 @@ class Layering(unittest.TestCase):
                 self.assertEqual(self.counts({path: "__global__ void k() {}"}), {("model-kernel", path): 1})
         self.assertIsNone(cl.model_of("src/hip_gdn_shared_primitive.inc"))
 
+    def test_shared_home_launcher_include(self):
+        inc = '#include "strix/hip_gdn_launcher.hpp"\n'
+        tree = {"include/strix/hip_gdn_launcher.hpp": "",
+                "src/spec/mtp/hip/rt.hip": inc,          # shared home: counted
+                "include/strix/core/x.hpp": inc,         # shared home: counted
+                "src/hip_gdn_launcher.hip": inc,         # flat launcher body: not counted
+                "include/strix/hip_catalog.hpp": inc}    # flat header: not counted
+        got = {k: v for k, v in self.counts(tree).items() if k[0] == "launcher-include"}
+        self.assertEqual(got, {("launcher-include", "src/spec/mtp/hip/rt.hip"): 1,
+                               ("launcher-include", "include/strix/core/x.hpp"): 1})
+
     def test_rules(self):
         c = self.counts()
         self.assertEqual(c.get(("model-include", "include/strix/serve/api.hpp")), 1)

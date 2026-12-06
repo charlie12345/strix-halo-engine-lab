@@ -4,6 +4,8 @@
 Rules (counted per file over tracked sources under src/ and include/; apps/ is a composition root checked for
 raw-getenv and spin-wait):
   model-include  shared code includes a header that belongs to one model
+  launcher-include shared code includes a flat family launcher header (include/strix/hip_*_launcher.hpp); bind
+                 the shared kernel home instead
   cross-model    a file of one model includes a header of another model
   tu-include     a source includes another translation unit (.cpp / .cc / .cu / .hip)
   model-kernel   kernels (__global__) defined in a model-owned file: a private kernel family to bind to the shared one
@@ -76,10 +78,11 @@ LEGACY_MODEL_OWNERS = {
     "src/hip_qsa_stage_score.inc": "qwen",
 }
 ENV_HOMES = {"include/strix/env_flags.hpp", "include/strix/env_arms.hpp", "include/strix/lever.hpp"}
-RULES = ("model-include", "cross-model", "tu-include", "model-kernel", "raw-getenv", "spin-wait")
+RULES = ("model-include", "launcher-include", "cross-model", "tu-include", "model-kernel", "raw-getenv", "spin-wait")
 ALLOWLIST = "tools/ci/layering_allowlist.txt"
 
 INCLUDE_RE = re.compile(r'^\s*#\s*include\s*"([^"]+)"', re.M)
+LAUNCHER_RE = re.compile(r"^include/strix/hip_\w+_launcher\.hpp$")
 KERNEL_RE = re.compile(r"\b__global__\b")
 GETENV_RE = re.compile(r"(?<![\w.])(?:std::)?getenv\s*\(")
 # `while (` + an atomic load of a flag + `)` closing the condition on the same line, without a counter in the condition.
@@ -187,6 +190,8 @@ def scan(files, read):
             theirs = model_of(dep)
             if pathlib.PurePosixPath(dep).suffix in TU_SUFFIXES:
                 add("tu-include", path)
+            if mine is None and theirs is None and LAUNCHER_RE.match(dep) and path.count("/") >= 2 + path.startswith("include/"):
+                add("launcher-include", path)
             if theirs is not None and mine is None:
                 add("model-include", path)
             elif theirs is not None and mine is not None and theirs != mine:

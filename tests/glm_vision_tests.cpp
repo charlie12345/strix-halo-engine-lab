@@ -399,8 +399,8 @@ void test_identity() {
     r = {};
     r.post_norm_eps = 0.0F;
     CHECK(throws([&] { glm::VisionAdapter(c, kSha, kToken, r); }, "post_norm_eps"));
-    CHECK(glm::kImageBeginToken == 154830 && glm::kImageEndToken == 154831 && glm::kImageToken == 154854);
-    CHECK(glm::kLanguageHidden == 4096 && glm::kLanguageVocab == 154880);
+    static_assert(glm::kImageBeginToken == 154830 && glm::kImageEndToken == 154831 && glm::kImageToken == 154854);
+    static_assert(glm::kLanguageHidden == 4096 && glm::kLanguageVocab == 154880);
 }
 
 void test_rows_file() {

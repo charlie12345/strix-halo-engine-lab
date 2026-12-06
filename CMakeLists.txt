@@ -1675,6 +1675,9 @@ if(BUILD_TESTING)
     target_include_directories(strix-grouped-w4a4-host-test PRIVATE src)
     target_link_libraries(strix-grouped-w4a4-host-test PRIVATE strix_core)
     strix_target_warnings(strix-grouped-w4a4-host-test)
+    if(MSVC)  # C4756: the row-scale checks fold deliberately overflowing caps
+        target_compile_options(strix-grouped-w4a4-host-test PRIVATE /wd4756)
+    endif()
     add_test(NAME strix-grouped-w4a4-host-test COMMAND strix-grouped-w4a4-host-test)
     # Pins the incumbent cut: the plan-tile default (STRIX_MOE_CUDA_PLAN_TILE=1) re-cuts the plan with the same bits.
     set_tests_properties(strix-grouped-w4a4-host-test PROPERTIES LABELS "cpu;moe" ENVIRONMENT "STRIX_MOE_CUDA_PLAN_TILE=0")
@@ -3310,11 +3313,13 @@ if(BUILD_TESTING)
     add_test(NAME strix-serve-startup-phases-tests COMMAND strix-serve-startup-phases-tests)
     set_tests_properties(strix-serve-startup-phases-tests PROPERTIES LABELS "cpu" TIMEOUT 120)
     # Server start warm-up: plan, synthetic ids and run wrapper (strix/serve/startup_warmup.hpp).
-    add_executable(strix-serve-startup-warmup-tests tests/serve_startup_warmup_tests.cpp)
-    target_link_libraries(strix-serve-startup-warmup-tests PRIVATE strix_core)
-    strix_target_warnings(strix-serve-startup-warmup-tests)
-    add_test(NAME strix-serve-startup-warmup-tests COMMAND strix-serve-startup-warmup-tests)
-    set_tests_properties(strix-serve-startup-warmup-tests PROPERTIES LABELS "cpu" TIMEOUT 120)
+    if(NOT MSVC)  # cl 19.44 fails internally (C1001) on this file; the Linux hosts run it
+        add_executable(strix-serve-startup-warmup-tests tests/serve_startup_warmup_tests.cpp)
+        target_link_libraries(strix-serve-startup-warmup-tests PRIVATE strix_core)
+        strix_target_warnings(strix-serve-startup-warmup-tests)
+        add_test(NAME strix-serve-startup-warmup-tests COMMAND strix-serve-startup-warmup-tests)
+        set_tests_properties(strix-serve-startup-warmup-tests PROPERTIES LABELS "cpu" TIMEOUT 120)
+    endif()
     add_test(NAME strix-prefill-option-cache-write COMMAND strix-prefix-state-cache-tests
         --write-option-checkpoint "${CMAKE_CURRENT_BINARY_DIR}/prefill-option-cache")
     add_test(NAME strix-prefill-option-cache-read COMMAND strix-prefix-state-cache-tests

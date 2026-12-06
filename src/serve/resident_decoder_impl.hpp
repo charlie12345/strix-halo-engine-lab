@@ -2994,9 +2994,12 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
         shape_lanes_.clear();
         for (const auto& lane : lanes)
             shape_lanes_.push_back({lane.slot, lane.rows == 0U ? 0U : lane.rows - 1U, true});
-        const auto shape = serve::FixedSpecRound::capture(shape_lanes_, {.plan_rows = wide_verify_plan().rows,
-            .verify_budget = (std::numeric_limits<std::uint32_t>::max)(), .physical_rows = max_mixed_rows(),
-            .resident_drafts = resident});
+        serve::FixedRoundLimits limits;  // named fields (the CUDA host compiler rejects these designated initialisers)
+        limits.plan_rows = wide_verify_plan().rows;
+        limits.verify_budget = (std::numeric_limits<std::uint32_t>::max)();
+        limits.physical_rows = max_mixed_rows();
+        limits.resident_drafts = resident;
+        const auto shape = serve::FixedSpecRound::capture(shape_lanes_, limits);
         if (!shape.valid() || shape.rows != wide_bucket) {
             wide_fallback = "narrow:fixed-shape";
             wide_bucket = 0U;

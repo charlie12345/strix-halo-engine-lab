@@ -87,8 +87,17 @@ void shell_tests(const std::filesystem::path& root) {
         "--rank", "0", "--slots", "8", "--pair-decode-batch", "on", "--prompt-u32", "prompt.u32"});
     check(packed.pair_decode_batch && packed.slots == 8U && packed.prompt_u32 == "prompt.u32",
           "raw CLI can use the packed pair plan");
+    check(packed.pair_decode_shape == "grouped" &&
+              contains(e::effective_config(packed).dump(), "\"pair_decode_shape\":\"grouped\""),
+          "the packed round is the default decode shape");
+    const auto rotated = e::parse_options(std::vector<std::string>{
+        "--rank", "0", "--slots", "8", "--pair-decode-batch", "on", "--pair-decode-shape", "auto"});
+    check(rotated.pair_decode_shape == "auto" &&
+              contains(e::effective_config(rotated).dump(), "\"pair_decode_shape\":\"auto\""),
+          "the measured cohort rotation is an explicit decode shape");
     for (const auto& args : std::vector<std::vector<std::string>>{{"--world", "1", "--pair-decode-batch", "on"},
-                {"--slots", "1", "--pair-decode-batch", "on"}, {"--pair-decode-batch", "invalid"}}) {
+                {"--slots", "1", "--pair-decode-batch", "on"}, {"--pair-decode-batch", "invalid"},
+                {"--pair-decode-shape", "rotated"}, {"--pair-decode-batch", "on", "--pair-decode-shape", "lanes"}}) {
         bool refused = false;
         try { (void)e::parse_options(args); } catch (const std::invalid_argument&) { refused = true; }
         check(refused, "reject incompatible packed pair geometry");

@@ -144,7 +144,18 @@ A served receipt (the same chats through `/v1/completions`) is pending.
 enables packed decode on the pair. Both ranks use the same flag, context and slot count. Prefill uses
 the layer pipeline. A plain decode round packs one target row per live request, with each row using
 its own resident KV history. A lone request uses the same forward as the serial path. Use
-`--pair-decode-batch off` (the default) for the incumbent per-lane forward. On rank 0,
+`--pair-decode-batch off` (the default) for the incumbent per-lane forward.
+With packed decode, `--pair-decode-shape` on rank 0 sets how a step's rows reach the ranks. `grouped`
+(the default) sends one packed round. `rotated` splits the rows into two cohorts balanced by context
+and issues both before reading either reply. Rank 0 then runs the second cohort's layers while rank 1
+runs the first. `auto` picks a shape from rank 0's own stage timings, using the shared
+`choose_decode_shape` and `DecodeShapeMeter` in `include/strix/pair/lane_overlap.hpp`. It returns to
+`grouped` when measured rotated rounds are no faster. A step stays packed when the transport does not
+verify delivery, when one cohort would be empty, or when both cohorts include a lane that reads scores.
+Rank 1 is unchanged. The ids match the packed round only because the rank's decode rows are batch
+invariant. Rank 0 prints one `ernie pair decode shape` line at exit with rounds, predicted and measured
+ms per shape, and the reason for each packed step. The device identity check and timing receipts are
+pending, so `grouped` stays the default. On rank 0,
 `--prompt-u32 FILE --max-tokens N` runs one greedy request through the same scheduler and prints
 the full generated IDs.
 

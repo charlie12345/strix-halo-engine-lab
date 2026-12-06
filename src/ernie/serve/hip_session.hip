@@ -111,11 +111,14 @@ public:
           settings_(options.pair),
           mode_(settings_.draft_depth == 0U ? std::string("off") : std::string(pair::draft_mode(settings_))),
           lanes_(options.slots), payload_(*link_), round_(options.slots, settings_.context),
-          grouped_(options.pair_decode_batch), drafted_rounds_(options.lane_speculation) {
+          grouped_(options.pair_decode_batch), drafted_rounds_(options.lane_speculation),
+          shapes_(pair::parse_decode_shape(options.pair_decode_shape).value(), kDecodeRowsInvariant) {
         if (drafted_rounds_) windows_.configure(options.slots, settings_.context, max_mixed_rows());
         pair::agree_cohort(*link_, 0U, options.slots, settings_.context, grouped_, drafted_rounds_);
     }
     ~ResidentSlots() {
+        if (shapes_.mode() != pair::DecodeShapeMode::grouped)
+            std::fprintf(stderr, "%s\n", shapes_.describe().c_str());
         if (!failed_) {
             try { pair::send_value(*link_, pair::CohortCommand{pair::CohortOp::done, 0U}); }
             catch (const std::exception&) {}  // the follower already left its loop
@@ -220,9 +223,17 @@ public:
         score_lanes_.assign(lanes.begin(), lanes.end());
         const auto rows = static_cast<std::uint32_t>(lanes.size());
         if (grouped_ && rows > 1U) {
-            pair::lead_group_decode(rank_, *link_, payload_, round_, lanes, ids, top,
-                [&](std::uint32_t lane) -> Slot& { return lanes_.at(lane).slot.value(); });
-            decode_work_ = {.physical_rows = rows, .passes = 1U, .max_pass_rows = rows};
+            // --pair-decode-shape: grouped (default) is the incumbent packed round; rotated / auto may send the step's
+            // rows as two cohorts (shared rotation, strix/pair/lane_overlap.hpp). A wire error aborts the pair.
+            try {
+                const auto step = shapes_.decode(rank_, *link_, payload_, round_, lanes, ids, top,
+                    [&](std::uint32_t lane) -> Slot& { return lanes_.at(lane).slot.value(); },
+                    [&](std::uint32_t lane) { rank_.select_slot(lane); });
+                decode_work_ = {.physical_rows = rows, .passes = step.passes, .max_pass_rows = step.max_pass_rows};
+            } catch (...) {
+                if (shapes_.mode() != pair::DecodeShapeMode::grouped) abort();
+                throw;
+            }
             return;
         }
         // Shared two-stage lane overlap: rank 0 runs lane row+1 while rank 1 runs lane row (same rows and lane state
@@ -273,6 +284,11 @@ private:
     sv::CohortVerifyWork decode_work_;
     bool grouped_, drafted_rounds_;
     bool lane_overlap_ = envcfg::flag("STRIX_PAIR_LANE_OVERLAP", true);
+    // Binder contract for the cohort rotation: the rank's decode rows are batch invariant (a row's bits depend neither
+    // on the other rows of the pass nor on their count; the device EXACT contract of the ERNIE rank). The ids
+    // identity of grouped vs rotated rounds is the device check owed before rotation may become a default.
+    static constexpr bool kDecodeRowsInvariant = true;
+    pair::PairDecodeShapes shapes_;
     unsigned chats_ = 0;
     bool failed_ = false;
 };

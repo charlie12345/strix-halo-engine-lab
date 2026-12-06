@@ -5,6 +5,7 @@
 #include "strix/hip_qwen_dpp_reduce.hpp"
 #include "strix/spec/mtp/hip_mtp_fast_draft.hpp"
 #include "strix/spec/mtp/hip_mtp_input_fusion.hpp"
+#include "strix/spec/mtp/hip_mtp_stage_gate.hpp"
 #include <cstdlib>
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
@@ -82,10 +83,15 @@ __device__ __forceinline__ void mtp_input_norms_body(const HipMtpInputFusionRequ
     }
 }
 template<unsigned Threads=256U>
-__global__ __launch_bounds__(Threads) void mtp_input_norms(HipMtpInputFusionRequest r) {mtp_input_norms_body<Threads>(r);}
+__global__ __launch_bounds__(Threads) void mtp_input_norms(HipMtpInputFusionRequest r) {
+    if(mtp_stage_halted(r.halt))return; // stage gate (cut word), before any load
+    mtp_input_norms_body<Threads>(r);
+}
 // Draft batch: token blockIdx.y runs the one-token norms on its own views (same body, same bits).
 template<unsigned Threads=256U,class Rows=HipMtpInputFusionRows>
 __global__ __launch_bounds__(Threads) void mtp_input_norms_rows(HipMtpInputFusionRequest r,Rows rows) {
+    // Stage gate: block row blockIdx.y exits on its own cut word (prime rows carry none: ungated).
+    if constexpr(requires{rows.halt;}) {if(mtp_stage_halted(rows.halt[blockIdx.y]))return;}
     auto q=r;
     q.embedding.address=rows.embedding[blockIdx.y];q.wide_hidden.address=rows.wide_hidden[blockIdx.y];
     q.normalized_scratch.address=rows.normalized[blockIdx.y];
@@ -98,6 +104,7 @@ __device__ float coefficient(const unsigned char* row,unsigned column) {
     return scale*static_cast<float>(code);
 }
 __global__ __launch_bounds__(128) void mtp_input_projections(HipMtpInputFusionRequest r) {
+    if(mtp_stage_halted(r.halt))return; // stage gate
     const unsigned output_row=blockIdx.x*blockDim.x+threadIdx.x;
     const unsigned h=r.hidden_size;
     if(output_row>=h)return;
@@ -125,6 +132,7 @@ __global__ __launch_bounds__(128) void mtp_input_projections(HipMtpInputFusionRe
 // every lane walking its own 5 KB row.
 constexpr unsigned kStagedRows=32U,kStagedColumns=128U,kStagedRun=kStagedColumns/32U*34U;
 __global__ __launch_bounds__(160) void mtp_input_projections_staged(HipMtpInputFusionRequest r) {
+    if(mtp_stage_halted(r.halt))return; // stage gate (uniform: before the LDS stage and barriers)
     __shared__ __align__(8) unsigned char stage[kStagedRows][2][kStagedRun];
     const unsigned h=r.hidden_size,first=blockIdx.x*kStagedRows;
     const unsigned local=threadIdx.x%kStagedRows,role=threadIdx.x/kStagedRows;
@@ -159,6 +167,7 @@ __global__ __launch_bounds__(160) void mtp_input_projections_staged(HipMtpInputF
     output[(role==0U?0U:h+(role-1U)*h)+first+local]=rounded(sum,r.projection_rounding);
 }
 __global__ __launch_bounds__(128) void mtp_input_broadcast_add(HipMtpInputFusionRequest r) {
+    if(mtp_stage_halted(r.halt))return; // stage gate
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=r.hidden_size*r.hc_count)return;
     const auto* projections=reinterpret_cast<const float*>(r.projection_scratch.address);
@@ -179,6 +188,7 @@ template<bool Q4> __device__ __forceinline__ float block_code(const unsigned cha
 // FMA sequence on them (per row: same column groups, same element order, same tree).
 template<bool Q4,unsigned R>
 __global__ __launch_bounds__(256) void mtp_input_projections_wave_rows(HipMtpInputFusionRequest r,const unsigned char* weights) {
+    if(mtp_stage_halted(r.halt))return; // stage gate
     constexpr unsigned block=Q4?18U:34U,hc=4U;
     const unsigned lane=threadIdx.x%32U,first=(blockIdx.x*8U+threadIdx.x/32U)*R,h=r.hidden_size;
     if(first>=h)return;
@@ -241,6 +251,17 @@ template<bool Q4,unsigned Count,class Rows=HipMtpInputFusionRows,unsigned R=1U>
 __global__ __launch_bounds__(256) void mtp_input_projections_batch(HipMtpInputFusionRequest r,Rows all,
     const unsigned char* weights,unsigned total) {
     static_assert(R>=1U && Count>=1U);
+    // Stage gate: the block serves the token group blockIdx.y; it exits only when every token of the group
+    // has cut (a halted token's outputs in a live group are discarded). Prime rows carry no cut word.
+    // Count 4 stays ungated: any entry branch re-allocates that instantiation (gfx1151: 219 -> 103 VGPR for the
+    // three forms tried), so it keeps its exact code and a cut group's outputs are discarded.
+    if constexpr(requires{all.halt;} && Count<=2U) {
+        const unsigned g0=blockIdx.y*Count,gn=total-g0<Count?total-g0:Count;
+        bool cut=true;
+#pragma unroll
+        for(unsigned t=0;t<Count;++t) cut=cut && (t>=gn || mtp_stage_halted(all.halt[g0+t]));
+        if(cut)return;
+    }
     constexpr unsigned block=Q4?18U:34U,hc=4U;
     const unsigned lane=threadIdx.x%32U,row=(blockIdx.x*8U+threadIdx.x/32U)*R,h=r.hidden_size;
     if(row>=h)return;
@@ -348,6 +369,7 @@ __global__ __launch_bounds__(256) void mtp_input_projections_batch(HipMtpInputFu
 }
 template<bool Q4>
 __global__ __launch_bounds__(256) void mtp_input_projections_wave(HipMtpInputFusionRequest r,const unsigned char* weights) {
+    if(mtp_stage_halted(r.halt))return; // stage gate
     constexpr unsigned block=Q4?18U:34U;
     const unsigned lane=threadIdx.x%32U,row=blockIdx.x*8U+threadIdx.x/32U,h=r.hidden_size,hc=r.hc_count;
     if(row>=h)return;
@@ -470,6 +492,7 @@ template<class Rows> void launch_mtp_input_fusion_rows(std::span<const HipMtpInp
         rows.wide_hidden[t]=q.wide_hidden.address;
         if constexpr (std::is_same_v<Rows,HipMtpInputFusionRows>) {
             rows.embedding[t]=q.embedding.address;rows.normalized[t]=q.normalized_scratch.address;rows.output[t]=q.output.address;
+            rows.halt[t]=q.halt; // per-row stage gate
         } else {
             if(!t) {
                 const auto stride=requests.size()>1U?requests[1].embedding.address-r.embedding.address:0U;

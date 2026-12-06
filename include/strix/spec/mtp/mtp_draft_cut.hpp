@@ -52,6 +52,19 @@ struct MtpDraftCut {
     return cut;
 }
 
+// Host lookahead of a device-cut chain (STRIX_MTP_DEVICE_CUT_AHEAD): how many launched steps the host keeps
+// past the last step it has checked. Every stage of a step after a cut exits at entry on the cut word, so the
+// default (0) is the chain depth: the host launches the whole chain and reads the depth once at the end.
+// 1..16 keeps a bounded lookahead (values above 16 clamp to 16).
+inline constexpr std::uint32_t mtp_device_cut_ahead(long long setting, std::uint32_t depth) noexcept {
+    return setting <= 0 ? depth : static_cast<std::uint32_t>(setting > 16 ? 16 : setting);
+}
+// With `launched` steps enqueued (0..launched-1) of a `requested`-step chain: true when the host must wait for
+// step launched - 1 - ahead (or a cut) before launching the next one.
+inline constexpr bool mtp_device_cut_waits(std::uint32_t ahead, std::uint32_t launched, std::uint32_t requested) noexcept {
+    return launched < requested && launched > ahead;
+}
+
 }  // namespace strix::spec
 
 #undef STRIX_MTP_DRAFT_CUT_FN

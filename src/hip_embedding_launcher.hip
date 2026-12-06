@@ -5,6 +5,7 @@
 #include "strix/hip_ggml_weight_formats.hpp"
 #include "strix/hip_embedding_launcher.hpp"
 #include "strix/hip_launch_context.hpp"
+#include "strix/spec/mtp/hip_mtp_stage_gate.hpp"
 
 #include "strix/dispatch_resources.hpp"
 #include "strix/rows_launch_registry.hpp"
@@ -238,7 +239,9 @@ __global__ void embedding_kernel(
     const void* weights,
     std::uint32_t row_width,
     std::uint32_t token_id,
-    Output* output) {
+    Output* output,
+    const std::uint32_t* halt) {
+    if (mtp_stage_halted(halt)) return;
     for (std::uint64_t feature =
              static_cast<std::uint64_t>(
                  blockIdx.x) *
@@ -277,7 +280,8 @@ __global__ void embedding_rows_kernel(const void* weights, std::uint32_t row_wid
 template <typename Output, EmbeddingWeightKind Kind>
 __global__ void device_token_embedding_kernel(
     const void* weights, std::uint32_t row_width, std::uint32_t vocabulary_size,
-    const std::uint32_t* token, Output* output) {
+    const std::uint32_t* token, Output* output, const std::uint32_t* halt) {
+    if (mtp_stage_halted(halt)) return;
     const auto id = *token < vocabulary_size ? *token : 0U;
     for (std::uint64_t feature = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          feature < row_width; feature += static_cast<std::uint64_t>(gridDim.x) * blockDim.x)
@@ -286,7 +290,7 @@ __global__ void device_token_embedding_kernel(
 
 // Multi-session draft batch: row blockIdx.y loads its token's row as the one-token kernels do (a device token
 // word with its out-of-vocabulary row-0 rule, or a host token already admitted by preflight).
-struct MtpEmbeddingRows { const std::uint32_t* token[8]; std::uint32_t value[8]; std::uint16_t* output[8]; };
+struct MtpEmbeddingRows { const std::uint32_t* token[8]; std::uint32_t value[8]; std::uint16_t* output[8]; const std::uint32_t* halt[8]; };
 template <typename Output, EmbeddingWeightKind Kind>
 __device__ __forceinline__ void mtp_embedding_row_body(const void* weights,std::uint32_t row_width,
     std::uint32_t id,Output* output) {
@@ -298,6 +302,7 @@ template <typename Output, EmbeddingWeightKind Kind>
 __global__ void mtp_embedding_rows_kernel(const void* weights, std::uint32_t row_width, std::uint32_t vocabulary_size,
     MtpEmbeddingRows rows) {
     const auto r = blockIdx.y;
+    if (mtp_stage_halted(rows.halt[r])) return;  // stage gate: row r's cut word
     const auto id = rows.token[r] ? (*rows.token[r] < vocabulary_size ? *rows.token[r] : 0U) : rows.value[r];
     mtp_embedding_row_body<Output,Kind>(weights,row_width,id,rows.output[r]);
 }
@@ -452,7 +457,8 @@ void launch_typed(
         config.hidden_size,
         token_id,
         reinterpret_cast<Output*>(
-            output.address));
+            output.address),
+        nullptr);
     check_hip(
         hipGetLastError(),
         "HIP embedding kernel launch");
@@ -963,7 +969,7 @@ void launch_hip_mtp_embedding(const MtpNativeContext& c,std::uint32_t token,void
             dim3((static_cast<std::uint32_t>(c.model->hidden_size)+kThreads-1)/kThreads),dim3(kThreads),0,
             reinterpret_cast<hipStream_t>(stream),reinterpret_cast<const void*>(c.tensors->embedding.runtime->address),
             static_cast<std::uint32_t>(c.model->hidden_size),token,
-            reinterpret_cast<std::uint16_t*>(c.resources->view(HipMtpBuffer::embedding).address));
+            reinterpret_cast<std::uint16_t*>(c.resources->view(HipMtpBuffer::embedding).address),c.halt);
     };
     switch(weight_kind(c.tensors->embedding.manifest->ggml_type)) {
     case EmbeddingWeightKind::f32:launch.template operator()<EmbeddingWeightKind::f32>();break;
@@ -990,7 +996,7 @@ void launch_hip_mtp_embedding_rows(std::span<const MtpNativeContext> contexts,st
         if(c.tensors->embedding.runtime->address!=c0.tensors->embedding.runtime->address || c.model->hidden_size!=c0.model->hidden_size ||
            c.model->vocab_size!=c0.model->vocab_size)
             throw std::invalid_argument("MTP embedding batch members do not share one embedding table");
-        rows.token[t]=tokens[t];rows.value[t]=values[t];
+        rows.token[t]=tokens[t];rows.value[t]=values[t];rows.halt[t]=c.halt;
         rows.output[t]=reinterpret_cast<std::uint16_t*>(c.resources->view(HipMtpBuffer::embedding).address);
     }
     check_hip(hipGetLastError(),"MTP embedding batch pending HIP error");
@@ -1074,7 +1080,7 @@ void launch_hip_mtp_embedding_device(const MtpNativeContext& c,const std::uint32
             dim3((static_cast<std::uint32_t>(c.model->hidden_size)+kThreads-1)/kThreads),dim3(kThreads),0,
             reinterpret_cast<hipStream_t>(stream),reinterpret_cast<const void*>(c.tensors->embedding.runtime->address),
             static_cast<std::uint32_t>(c.model->hidden_size),static_cast<std::uint32_t>(c.model->vocab_size),token,
-            reinterpret_cast<std::uint16_t*>(c.resources->view(HipMtpBuffer::embedding).address));
+            reinterpret_cast<std::uint16_t*>(c.resources->view(HipMtpBuffer::embedding).address),c.halt);
     };
     switch(weight_kind(c.tensors->embedding.manifest->ggml_type)) {
     case EmbeddingWeightKind::f32:launch.template operator()<EmbeddingWeightKind::f32>();break;
@@ -1143,7 +1149,7 @@ void launch_hip_embedding_device_row(const HipEmbeddingTable& table, HipActivati
     with_table_kind(table.ggml_type, output, [&]<typename Output, EmbeddingWeightKind Kind>() {
         hipLaunchKernelGGL(HIP_KERNEL_NAME(device_token_embedding_kernel<Output, Kind>),
             dim3((table.row_width + kThreads - 1U) / kThreads), dim3(kThreads), 0, reinterpret_cast<hipStream_t>(stream),
-            table.weights, table.row_width, table.vocabulary_size, device_id, static_cast<Output*>(out));
+            table.weights, table.row_width, table.vocabulary_size, device_id, static_cast<Output*>(out), nullptr);
         check_hip(hipGetLastError(), "HIP embedding device row launch");
     });
 }

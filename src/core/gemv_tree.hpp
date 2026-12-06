@@ -40,5 +40,30 @@ __global__ void rows_kernel(const typename Binding::Input* input, const void* we
         output[out] = Binding::finish(scratch[0]);
     }
 }
+// Draft-step stage gate (strix/spec/mtp/hip_mtp_stage_gate.hpp): rows_kernel's rows (the same textual body),
+// exiting at entry once the armed chain's cut word `halt` is non-zero (nullptr = ungated).
+template <class Binding>
+__global__ void gated_rows_kernel(const typename Binding::Input* input, const void* weights, std::uint32_t input_width,
+                                  std::uint32_t output_width, typename Binding::Output* output, const std::uint32_t* halt) {
+    if (halt && *halt) {
+        return;
+    }
+    const auto out = static_cast<std::uint32_t>(blockIdx.x);
+    if (out >= output_width) {
+        return;
+    }
+
+    __shared__ float scratch[Binding::threads];
+#define GEMV_TREE_THREADS Binding::threads
+#define GEMV_TREE_SCRATCH scratch
+#define GEMV_TREE_WIDTH input_width
+#define GEMV_TREE_ACTIVATION(f) Binding::activation(input, f)
+#define GEMV_TREE_WEIGHT(f) Binding::weight(weights, input_width, out, f)
+#include "gemv_tree.inc"
+
+    if (threadIdx.x == 0) {
+        output[out] = Binding::finish(scratch[0]);
+    }
+}
 
 }  // namespace strix::core::gemv_tree

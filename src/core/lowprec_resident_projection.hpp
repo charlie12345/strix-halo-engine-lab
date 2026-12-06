@@ -232,7 +232,7 @@ public:
                 device.caps.family == InstructionFamily::nv_blackwell)) && inputs % (plan.splits * 16U) == 0U;
             const auto status = tight
                 ? body::prepare_tight_row_weight(contract, plan, device.caps, cap->pdl, image->launch_,
-                                                 cuda_fp8_attention ? device.units : 0U)
+                                                 cuda_fp8_attention ? device.units : 0U, reuse)
                 : body::prepare_row_weight(contract, plan, cap->pdl, image->launch_, reuse);
             gpu::check(status, "bind tensor projection body");
             // Same-input INT8 rows (q/k/v, gate/up) may share one CTA-local launch. The tight body keeps the K

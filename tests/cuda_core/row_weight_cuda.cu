@@ -246,6 +246,41 @@ void exercise_fused_a16(lp::Operand weights, lp::DeviceCaps caps) {
             }
         }
     }
+    // 17..32 rows: the tight TilesM = 2 sharing producer equals the one-tile tight body bitwise (raw and softcap tails).
+    constexpr unsigned wide_rows = 32U;
+    std::array<std::uint16_t, wide_rows * k> wide{};
+    for (std::size_t i = 0U; i < wide.size(); ++i)
+        wide[i] = static_cast<std::uint16_t>(bf16[i % bf16.size()] ^ ((i / bf16.size()) << 3U));
+    Device<std::uint16_t> wide_x(wide.size());
+    Device<float> wide_out(wide_rows * pitch), wide_scratch(wide_rows * n * 4U);
+    wide_x.put(wide);
+    Graph graph;
+    for (unsigned rows : {17U, 32U}) {
+        for (unsigned splits : {1U, 4U}) {
+            const auto plan = lp::row_weight_plan(rows, n, k, splits);
+            gpu::RowWeightLaunch single, paired;
+            check(gpu::prepare_tight_row_weight(staged, plan, caps, false, single, 0U));
+            check(gpu::prepare_tight_row_weight(staged, plan, caps, true, paired, 0U, 1U));
+            require(single.reuse_producer == nullptr && paired.reuse_producer != nullptr,
+                    "tight A16 binds the TilesM=2 producer only on request");
+            const lp::GemmQArgs args{{.data = wide_x.data}, {.data = codes.data, .scales = scales.data},
+                {.data = wide_out.data, .row_stride_bytes = pitch * sizeof(float)}, rows, n, k};
+            const std::span partials(wide_scratch.data, plan.scratch_bytes / sizeof(float));
+            const auto tail = rows == wide_rows ? lp::RowWeightEpilogue::bf16_softcap : lp::RowWeightEpilogue::raw;
+            std::array<float, wide_rows * pitch> initial, expected, actual;
+            initial.fill(canary);
+            wide_out.put(initial);
+            check(gpu::enqueue_row_weight(single, resolution, args, partials, graph.stream, tail, softcap));
+            check(cudaStreamSynchronize(graph.stream));
+            wide_out.get(expected);
+            wide_out.put(initial);
+            check(gpu::enqueue_row_weight(paired, resolution, args, partials, graph.stream, tail, softcap));
+            check(cudaStreamSynchronize(graph.stream));
+            wide_out.get(actual);
+            require(std::memcmp(expected.data(), actual.data(), expected.size() * sizeof(float)) == 0,
+                    "tight A16 TilesM=2 matches the one-tile body");
+        }
+    }
 }
 
 // Compare the staged W8A8 tile to the incumbent warp tile with the same

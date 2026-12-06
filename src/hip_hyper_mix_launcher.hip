@@ -4485,7 +4485,7 @@ PreparedHyperMix prepare_hyper_mix(
         if(!lane_chain_hyper_output_eligible(up_manifest,config.hidden_size,config.hc_count,config.lowrank,up_runtime.address%16U) || up_runtime.bytes<up_manifest.byte_size ||
            up_manifest.byte_size>std::numeric_limits<std::uintptr_t>::max()-up_runtime.address)
             throw std::invalid_argument("lane-chain HC output up owner admission differs");
-        if(input.address%activation_bytes || output.address%activation_bytes || norm_runtime.address%(norm_manifest.ggml_type==0U?4U:2U) || down_runtime.address%2U ||
+        if(input.address%stream_bytes || output.address%activation_bytes || norm_runtime.address%(norm_manifest.ggml_type==0U?4U:2U) || down_runtime.address%2U ||
            (inject_runtime && inject_runtime->address%4U) || (injection_output && injection_output->address%4U))
             throw std::invalid_argument("lane-chain HC output typed owner alignment differs");
         const auto temp=resolve_dispatch_temporary(context,0);

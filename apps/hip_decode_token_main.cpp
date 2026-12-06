@@ -2296,10 +2296,20 @@ static int run_decode_entry(
             options.prefetch_hc_projection_next_tile ? "the HC next-tile prefetch" :
             catalog_config.fast_prefill_components != 0U ? "the fast prompt components" :
             options.known_prefix_window ? "the known-prefix window" :
+            options.known_prefix_prefill_rows ? "the known-prefix prefill rows" :
+            options.prompt_lookup ? "prompt-lookup windows" :
+            options.http_serve ? "the HTTP serving route" :
             options.mtp.enabled ? "MTP decode" : nullptr;
         if (declined) {
             std::cerr << "decode_f32_residual declined: " << declined << " keeps the canonical BF16 streams\n";
             options.qwen_decode_f32_residual = false;
+            // The receipt names the declined row as off, not the requested FP32 identity.
+            for (auto& entry : options.product_profile.entries)
+                if (entry.lever && entry.lever->name == "decode_f32_residual") {
+                    entry.target = entry.value;
+                    entry.value = std::string(entry.lever->builtin);
+                    entry.status = strix::profile::Status::off;
+                }
         } else {
             catalog_config.residual_precision = {strix::HipActivationStorage::fp32, true};
         }
@@ -2446,6 +2456,7 @@ static int run_decode_entry(
     const auto profile_pair = strix::decode_cli::numerical_profile_pair(options);
     std::optional<strix::CompiledSerialExecution> compiled_prefill;
     auto prefill_catalog_config = catalog_config;
+    prefill_catalog_config.residual_precision = {};  // prompt rows keep the canonical BF16 streams
     if (profile_pair.split()) {
         const bool prefill_dense_a8 = strix::numerical_profile_dense_a8(profile_pair.prefill);
         // A fast prefill profile keeps its decode sibling's kernel plan (dense A8 equal) and differs in the

@@ -375,10 +375,9 @@ void validate_residual_precision(const ModelContract& model, const HipLauncherCa
     if (model.hc_count <= 1U || config.activation != HipActivationStorage::bf16 ||
         static_cast<std::uint32_t>(precision.streams) < static_cast<std::uint32_t>(config.activation))
         throw std::invalid_argument("HIP catalog residual precision widens the BF16 streams of a hyper-connection model");
-    if (precision.streams != config.activation &&
-        (config.splitk_deferred_norm || config.prefetch_hc_projection_next_tile || config.fast_prefill_components != 0U))
-        throw std::invalid_argument(
-            "HIP catalog FP32 streams refuse the deferred HC normalisation, the HC next-tile prefetch and fast prefill");
+    if (config.splitk_deferred_norm || config.prefetch_hc_projection_next_tile || config.fast_prefill_components != 0U)
+        throw std::invalid_argument("HIP catalog residual precision refuses the deferred HC normalisation, the HC "
+                                    "next-tile prefetch and fast prefill");
     if (precision.fp32_router_input && !config.parallel_hyper_mix)
         throw std::invalid_argument("HIP catalog FP32 router input requires the parallel HC mixer");
 }

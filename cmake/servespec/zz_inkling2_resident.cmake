@@ -8,6 +8,9 @@ if(TARGET strix-inkling2-mini-cuda)
         CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON CUDA_ARCHITECTURES "${_ink_resident_cuda_archs}")
     target_include_directories(strix_inkling2_resident_cuda PRIVATE src)
     target_compile_options(strix_inkling2_resident_cuda PRIVATE ${_ink_resident_cuda_options})
+    if(MSVC)  # C4127: backend-constant conditions of the shared resident decoder (HIP-only branches) under cl.exe
+        target_compile_options(strix_inkling2_resident_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/wd4127>)
+    endif()
     target_link_libraries(strix_inkling2_resident_cuda PRIVATE
         strix_cuda_core_kernels strix_inkling2_mini_checkpoint strix_serve)
     if(TARGET strix_inkling2_mini_forward_cuda)

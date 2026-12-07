@@ -2,6 +2,7 @@
 #include "cases.hpp"
 #include "strix/ggml_dequant.hpp"
 #include "strix/q8_decode_layout.hpp"
+#include "strix/moe/h32.hpp"
 #include "strix/ds41_formats.hpp"
 #include "strix/ds41_packed.hpp"
 #include "strix/ds41_native_fp8.hpp"
@@ -123,6 +124,20 @@ bool legacy_decode(const WeightView& view,std::vector<float>& out) {
  }
  if(type!=UINT32_MAX && ggml_dequant::supported(type)) {
   ggml_dequant::dequantize_row(type,raw,out); return true;
+ }
+ if(type==moe_core::h32::gguf_type) {
+  // h32-iq4-nl-v1 oracle from the expert operand's own transform (strix/moe/h32.hpp butterfly_fragment, whole K32
+  // block in one fragment, so no lane exchange): the pack holds x = H S w, so w = S H x = S (H S)(S x). Sign flips
+  // are exact, hence the result must be bitwise the semantic decoder's S H IQ4_NL(x).
+  namespace h32=strix::moe_core::h32;
+  ggml_dequant::dequantize_row(static_cast<std::uint32_t>(ggml_dequant::Type::iq4_nl),raw,out);
+  for(std::size_t base=0;base+h32::width<=out.size();base+=h32::width) {
+   float lanes[h32::width];
+   for(unsigned j=0;j<h32::width;++j) lanes[j]=h32::sign(out[base+j],j);
+   h32::butterfly_fragment<h32::width>(lanes,0U,[](float,unsigned) { return 0.0F; });
+   for(unsigned j=0;j<h32::width;++j) out[base+j]=h32::sign(lanes[j],j);
+  }
+  return true;
  }
  if(name=="gguf.iq2_xxs") {
   for(std::size_t block=0;block<out.size()/256;++block) ds41::decode_iq2_xxs(std::span<const std::uint8_t,66>(bytes+66*block,66),std::span<float,256>(out.data()+256*block,256)); return true;

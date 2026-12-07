@@ -103,10 +103,11 @@ inline constexpr Lever table[] = {
      .source = "opt-in K-quant prompt envelope; device quality and timing pending",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "moe-kquant-bf16-code-v1"}}},
      .omit_builtin_ladder = true},
-    // TURBO default: the incumbent HC arithmetic in one schedule; UD TURBO 8K 2666 -> ~2550 ms with the same logits
-    // hash as its control (k-tkc3 12-07). FAST/EXACT keep it explicit until their own identity receipt.
-    {.name = "hc_inject_norm", .env = "STRIX_PREFILL_HC_INJECT_NORM", .option = "", .value = {"", "", "", "1"},
-     .builtin = "0", .kind = Kind::bit_changing, .ready = {true, false, true, true},
+    // TURBO default through the shared capability resolver (qwen_lever::prompt_hc_requests; the row exports nothing,
+    // so an unset env keeps that default and =0 turns it off): the incumbent HC arithmetic in one schedule, UD TURBO
+    // 8K 2666 -> ~2550 ms with the same logits hash as its control (k-tkc3 12-07). FAST/EXACT stay explicit.
+    {.name = "hc_inject_norm", .env = "STRIX_PREFILL_HC_INJECT_NORM", .option = "", .value = {},
+     .builtin = "0", .kind = Kind::bit_changing, .ready = {true, false, true, false},
      .runnable = {false, true, false, true}, .target = "capability HC combine, inject and RMS norm", .off = "0",
      .source = "TURBO default (same logits hash as its control, UD 8K -4 %); FAST explicit pending its identity receipt",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "hc-inject-norm-v1"}}},

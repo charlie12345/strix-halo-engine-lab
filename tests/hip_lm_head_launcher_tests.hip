@@ -819,7 +819,7 @@ void run_rows_case(std::uint32_t rows, std::uint32_t width, std::uint32_t vocab,
 }
 
 void rows_q4_identity() {
-    constexpr std::uint32_t width = 2560U, vocab = 521U, rows = 8U;
+    constexpr std::uint32_t width = 2560U, vocab = 521U, rows = 17U;
     RowsHead f(rows, width, vocab);
     auto q8 = make_weights(vocab, width);
     constexpr std::size_t row_bytes = (width / 128U) * 68U;
@@ -858,9 +858,41 @@ void rows_q4_identity() {
     const auto before = decode_head_launches.load();
     f.poison(); f.serial(launcher);
     expect(f.read() == reference, "Q4 head matches the Q8 serial reduction for the same weight values");
+    const auto before_cohort = decode_head_launches.load();
+    expect(before_cohort > before, "Q4 head serial fixture exercised the compact operand");
     f.poison(); f.window(f.contexts);
     expect(f.read() == reference, "Q4 head verify matches every serial row and preserves output canaries");
-    expect(decode_head_launches.load() > before, "Q4 head fixture exercised the compact operand");
+    expect(decode_head_launches.load() == before_cohort + 3U, "all three cohort pieces must use Q4");
+
+    auto contexts = std::span(f.contexts);
+    constexpr std::uint32_t window = 8U;
+    const auto partial_bytes = strix::hip_greedy_rows_scratch_bytes(window, vocab);
+    void* partials = nullptr;
+    check(hipMalloc(&partials, 2U * partial_bytes), "allocate Q4 cohort partials");
+    strix::HipGreedyRowsReply* replies = nullptr;
+    check(hipHostMalloc(reinterpret_cast<void**>(&replies), 2U * window * sizeof(*replies),
+        hipHostMallocMapped | hipHostMallocCoherent), "allocate Q4 cohort replies");
+    const std::array segments{
+        strix::HipLmHeadGreedyRows{contexts.first(window), buffer_view(
+            reinterpret_cast<std::uintptr_t>(partials), partial_bytes), replies},
+        strix::HipLmHeadGreedyRows{contexts.subspan(window, window), buffer_view(
+            reinterpret_cast<std::uintptr_t>(partials) + partial_bytes, partial_bytes), replies + window}
+    };
+    f.poison();
+    const auto before_greedy = decode_head_launches.load();
+    f.scoped([&] { strix::lm_head_rows_with_greedy(contexts.first(2U * window), f.config, segments); });
+    const auto greedy_rows = f.read();
+    expect(decode_head_launches.load() == before_greedy + 2U, "both greedy cohort pieces must use Q4");
+    for (std::size_t r = 0; r < 2U * window; ++r) {
+        expect(greedy_rows[r] == reference[r], "Q4 greedy cohort logits preserve serial bits and canaries");
+        std::vector<float> logits(vocab);
+        std::memcpy(logits.data(), reference[r].data(), vocab * sizeof(float));
+        const auto expected = greedy_oracle(logits);
+        expect(replies[r].token == expected.token && replies[r].status == expected.status,
+            "Q4 cohort greedy reply matches the serial oracle");
+    }
+    check(hipHostFree(replies), "free Q4 cohort replies");
+    check(hipFree(partials), "free Q4 cohort partials");
     unregister_tensor(f.weights, base);
 }
 

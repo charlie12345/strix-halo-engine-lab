@@ -167,6 +167,7 @@ std::shared_ptr<const Tensor> find(const void* original_address, Layout layout =
 std::shared_ptr<const Tensor> find_q4_g64(const void* original_address, std::uint32_t rows, std::uint32_t cols) noexcept;
 // Registered copies (lock-free; launchers skip the lookup when zero) and successful find() calls.
 std::uint64_t count() noexcept;
+std::uint64_t tiled_count() noexcept;
 std::uint64_t hits() noexcept;
 // Calibration tap (diagnostic; the loader opens it from STRIX_IU4_TAP_DIR before any launch): every registered copy
 // gets a name and an id; while the tap is open the IU4 row sites do not dispatch INT4 (the run computes with the

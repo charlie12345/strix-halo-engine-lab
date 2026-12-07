@@ -1730,7 +1730,7 @@ void lm_head_known_window_rows_launch(std::span<const ExecutionDispatchContext> 
     const auto stream = hip_execution_stream();
     const auto h = config.hidden_size, v = config.vocab_size;
     check_hip(hipPeekAtLastError(), "known-window LM head rows stale launch error");
-    const auto q4 = rows.size() <= lm_head_window_max_rows ? q6p::iu4::find_q4_g64(p.weights, v, h) : nullptr;
+    const auto q4 = q6p::iu4::find_q4_g64(p.weights, v, h);
     if (!q4 && lean_rows_admitted(config, rows.size())) {
         launch_lean_rows(config.rows_lean, rows.size(), p.views, p.weights, h, v, nullptr, stream);
         check_hip(hipGetLastError(), "known-window lean LM head rows launch");
@@ -1739,7 +1739,7 @@ void lm_head_known_window_rows_launch(std::span<const ExecutionDispatchContext> 
     // STRIX_LM_HEAD_COHORT_LEAN=1 (default off): cohorts of several sessions (9..32 rows) run as pieces of eight rows
     // on the lean rows head (two logits per wave unless STRIX_LM_HEAD_ROWS_LEAN=1), a last piece of fewer than five
     // rows on the rows head; every logit is bit-identical to the R1 head either way.
-    if (lm_head_cohort_lean_enabled() && rows.size() > lm_head_window_max_rows && !q6p::iu4::find_q4_g64(p.weights, v, h)) {
+    if (lm_head_cohort_lean_enabled() && rows.size() > lm_head_window_max_rows && !q4) {
         auto lean = config;
         lean.rows_lean = config.rows_lean ? config.rows_lean : 2U;
         for (std::size_t first = 0; first < rows.size(); first += 8U) {
@@ -1754,7 +1754,7 @@ void lm_head_known_window_rows_launch(std::span<const ExecutionDispatchContext> 
     // Cohorts of several sessions (9..128 rows): launches of at most 16 rows in one pass (per row the same DAG).
     // A low-bit head copy keeps the pieces at one window (lm_head_cohort_piece_rows): every row reads the same head.
     if (rows.size() > lm_head_window_max_rows) {
-        const std::size_t piece = lm_head_cohort_piece_rows(q6p::iu4::find_q4_g64(p.weights, v, h) != nullptr);
+        const std::size_t piece = lm_head_cohort_piece_rows(q4 != nullptr);
         for (std::size_t first = 0; first < rows.size(); first += piece) {
             const auto n = static_cast<unsigned>(std::min<std::size_t>(piece, rows.size() - first));
             // A piece that cannot stage runs as staged lean window pieces (strix/lm_head_rows_form.hpp), same bits.
@@ -1855,13 +1855,17 @@ void lm_head_rows_with_greedy(std::span<const ExecutionDispatchContext> rows,
 
 void lm_head_known_window_rows_launch_greedy(std::span<const ExecutionDispatchContext> rows,
     const HipLmHeadLauncherConfig& config, ExecutionBufferAddress partials, HipGreedyRowsReply* replies) {
+    const HipLmHeadGreedyRows greedy{rows, partials, replies};
     if (!lean_rows_admitted(config, rows.size())) {
-        const HipLmHeadGreedyRows greedy{rows, partials, replies};
         lm_head_rows_with_greedy(rows, config, std::span<const HipLmHeadGreedyRows>(&greedy, 1), true);
         return;
     }
     std::optional<PreparedLmHeadRows> local;
     const auto& p = KnownWindowRowsBindingScope::get(local, [&] { return prepare_lm_head_rows(rows, config); });
+    if (q6p::iu4::find_q4_g64(p.weights, config.vocab_size, config.hidden_size)) {
+        lm_head_rows_with_greedy(rows, config, std::span<const HipLmHeadGreedyRows>(&greedy, 1), true);
+        return;
+    }
     const auto rows_count = static_cast<std::uint32_t>(rows.size());
     const auto bytes = hip_greedy_rows_scratch_bytes(rows_count, config.vocab_size);
     if (!partials.address || partials.address % alignof(LeanGreedy) != 0 || partials.bytes < bytes || !replies)

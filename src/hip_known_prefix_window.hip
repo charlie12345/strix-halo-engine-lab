@@ -2713,6 +2713,14 @@ struct HipKnownPrefixWindow::Impl {
             std::array<double, 32> issue_ms{};  // by step mode (KnownWindowStepMode values < 32)
             const auto issue_begin = IssueClock::now();
             auto stamped = serve::StepFamily::count;
+            const bool tiled_iu4 = q6p::iu4::tiled_count() != 0U && !q6p::iu4::suspended() && !q6p::iu4::tap_active();
+            // Whole-cohort forms can use a Q8/A8 projection above the IU4 width limit.
+            // Keep each member's admitted operand form for these families.
+            const auto member_projection = [tiled_iu4](KnownWindowStepMode mode) {
+                return tiled_iu4 &&
+                    (mode == KnownWindowStepMode::gdn_deferred_rows || mode == KnownWindowStepMode::qsa_rows ||
+                     mode == KnownWindowStepMode::shared_rows || mode == KnownWindowStepMode::r2_shared_q8);
+            };
             for (std::size_t i = 0; i < steps; ++i) {
                 const auto& step = lead.serial.execution.steps[i];
                 if (const auto family = serve::known_window_step_family(lead.window.mode[i]); family != stamped) {
@@ -2737,7 +2745,8 @@ struct HipKnownPrefixWindow::Impl {
                     const bool wide_launched = [&] {
                         const auto row_limit = tiled_wide ? kCohortOperatorMaxRows :
                             cohort_width_limits(tile.members.size()).joint_rows;
-                        if ((tile.end_chunk - tile.first_chunk <= 1U && cohort_step_rows() != 16U) ||
+                        if (member_projection(tile.lead().window.mode[i]) ||
+                            (tile.end_chunk - tile.first_chunk <= 1U && cohort_step_rows() != 16U) ||
                             !cohort_wide_step(i, tile.members, tile.all_chunked, tile.union_order.has_value(), row_limit))
                             return false;
                         const HipLaunchScope active(tile.lead().scope);
@@ -2765,7 +2774,8 @@ struct HipKnownPrefixWindow::Impl {
                         // member rows; never bind 16 rows into the primary's R8 arena.
                         std::uint32_t chunk_rows = 0;
                         for (const auto& member : chunk.members) chunk_rows += member.run->rows();
-                        if (primary && chunk_rows==primary->logical_rows() && primary->cohort_step_shared(i, chunk.members)) {
+                        if (primary && chunk_rows==primary->logical_rows() && !member_projection(primary->window.mode[i]) &&
+                            primary->cohort_step_shared(i, chunk.members)) {
                             {
                                 const HipLaunchScope active(primary->scope);
                                 primary_launched[c] = 1;

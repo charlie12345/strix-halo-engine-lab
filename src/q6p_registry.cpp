@@ -403,7 +403,7 @@ namespace {
 struct Registry {
     std::shared_mutex mutex;
     std::unordered_map<const void*, std::shared_ptr<const Tensor>> tensors;
-    std::atomic<std::uint64_t> count{0}, hits{0};
+    std::atomic<std::uint64_t> count{0}, tiled_count{0}, hits{0};
 };
 Registry& registry() {
     static Registry instance;
@@ -417,6 +417,10 @@ void register_tensor(const void* original_address, const Tensor& tensor) {
     {
         const std::unique_lock lock(r.mutex);
         r.tensors[original_address].swap(snapshot);
+        const bool old_tiled = snapshot && snapshot->layout == Layout::tiled;
+        const bool new_tiled = tensor.layout == Layout::tiled;
+        if (new_tiled && !old_tiled) r.tiled_count.fetch_add(1U, std::memory_order_release);
+        if (old_tiled && !new_tiled) r.tiled_count.fetch_sub(1U, std::memory_order_release);
         r.count.store(r.tensors.size(), std::memory_order_release);
     } // Release retired backing outside the registry lock.
 }
@@ -427,6 +431,7 @@ void unregister_tensor(const void* original_address, const unsigned char* copy_a
     const auto it = r.tensors.find(original_address);
     if (it != r.tensors.end() && it->second->base == copy_address) {
         retired = std::move(it->second);
+        if (retired->layout == Layout::tiled) r.tiled_count.fetch_sub(1U, std::memory_order_release);
         r.tensors.erase(it);
     }
     r.count.store(r.tensors.size(), std::memory_order_release);
@@ -447,6 +452,7 @@ std::shared_ptr<const Tensor> find_q4_g64(const void* original_address, std::uin
     return nullptr;
 }
 std::uint64_t count() noexcept { return registry().count.load(std::memory_order_acquire); }
+std::uint64_t tiled_count() noexcept { return registry().tiled_count.load(std::memory_order_acquire); }
 std::uint64_t hits() noexcept { return registry().hits.load(std::memory_order_relaxed); }
 
 namespace {

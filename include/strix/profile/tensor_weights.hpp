@@ -23,6 +23,7 @@ struct TensorWeights {
     bool wide_bf16_head{};
     bool pad_narrow_head{};
     bool cuda_head_all_rows{};
+    bool cuda_head_narrow_bf16{};  // all rows = wide: the BF16 head keeps the rows <= kTensorW8A16MaxRows
     bool cuda_attention{};
     lowprec::TensorActivationPolicy head_activation{};
     lowprec::TensorActivationPolicy attention_activation{};
@@ -34,7 +35,7 @@ struct TensorWeights {
 
     [[nodiscard]] constexpr serve::ResidentHeadPolicy head_policy(bool image_bound = true) const noexcept {
         return {image_bound ? head : lowprec::TensorWeight::bf16, cuda_head_activation8, cuda_head_all_rows,
-                head_activation_policy(), short_int8_head};
+                head_activation_policy(), short_int8_head, cuda_head_narrow_bf16};
     }
 
     [[nodiscard]] constexpr bool banded_cuda_head() const noexcept {
@@ -117,6 +118,9 @@ struct TensorWeightLevers {
 
 inline constexpr std::string_view kFixedInt8HeadValue = "w8a8";
 inline constexpr char kCudaTensorHeadAllRows[] = "STRIX_CUDA_TENSOR_HEAD_ALL_ROWS";
+// STRIX_CUDA_TENSOR_HEAD_ALL_ROWS=wide: the INT8 row band for every row above kTensorW8A16MaxRows (the wide programs),
+// the BF16 head (and its screen) at and below it; the FAST fixed shaped round binds it (serve::FixedSpecRound).
+inline constexpr std::string_view kCudaTensorHeadWideRows = "wide";
 inline constexpr std::string_view kShortInt8HeadValue = "w8a8-short";
 
 // The W8A8 activation lever. Its TURBO column names the row-band tensor-core body (lossy against FAST: the attention
@@ -165,10 +169,11 @@ inline constexpr std::string_view kShortInt8HeadValue = "w8a8-short";
     // CUDA all-rows INT8 head (W8A16 up to 16 rows, per-row W8A8 above): TURBO default; FAST opt-in until gate v2
     // passes. STRIX_CUDA_TENSOR_HEAD_ALL_ROWS=0/1 wins. Under FAST it replaces the fixed A16 head with the row band.
     const auto* head_all_rows_text = hip ? nullptr : environment(source, kCudaTensorHeadAllRows);
-    const bool head_all_rows = !hip &&
-        envcfg::parse_flag(head_all_rows_text, tier.profile == Name::turbo, EnvFlagMatch::exact);
+    const bool head_wide_rows = head_all_rows_text != nullptr && head_all_rows_text == kCudaTensorHeadWideRows;
+    const bool head_all_rows = !hip && (head_wide_rows ||
+        envcfg::parse_flag(head_all_rows_text, tier.profile == Name::turbo, EnvFlagMatch::exact));
     if (!hip) envcfg::record(kCudaTensorHeadAllRows, envcfg::lookup_unrecorded(kCudaTensorHeadAllRows),
-                            head_all_rows ? "1" : "0");
+                            head_wide_rows ? kCudaTensorHeadWideRows.data() : head_all_rows ? "1" : "0");
     if (out.head == int8_row)
         out.head_activation = explicit_w8a8 ? fixed_int8 : cuda_fast && !head_all_rows ? fixed_bf16 : by_rows;
     if (selected(levers.attention)) {
@@ -205,6 +210,7 @@ inline constexpr std::string_view kShortInt8HeadValue = "w8a8-short";
     // The row-banded INT8 head serves every row count (no FP32-reduction BF16 head above 32 rows, the wide verify
     // passes of C8..C64 speculation).
     out.cuda_head_all_rows = out.cuda_head_activation8 && head_all_rows;
+    out.cuda_head_narrow_bf16 = out.cuda_head_all_rows && head_wide_rows;
     out.wide_bf16_head = selected(levers.wide_bf16_head) && !hip;
     // One read for the CLI and the server: the padded MMA head for narrow widths (pad columns are never picked).
     out.pad_narrow_head = lossy && !hip &&

@@ -2,6 +2,7 @@
 // backend, the receipt, the implied defaults of the composed switches with explicit 0/1 winning, the wide plan, the
 // arms ("1" composed, "shape"), the fixed shape capture with its invalid forms, and the shared accept / commit of a
 // captured round (null, partial and full prefixes; fixed and narrow rounds commit the same plain greedy ids).
+#include "strix/profile/tensor_weights.hpp"
 #include "strix/serve/cohort_pass_limits.hpp"
 #include "strix/serve/fixed_spec_round.hpp"
 #include "strix/serve/resident_arithmetic.hpp"
@@ -14,8 +15,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -249,7 +252,7 @@ void arms() {
     require(FixedSpecRound::active() && FixedSpecRound::shape_guard(), "shape arm binds the guard");
     require(contains(out.str(), "strix-fixed-round/v2 state=on reason=none backend=cuda tier=fast depth=7 lane_rows=8 "
                                 "implies=wide-verify,cuda-fast-grouped-moe,draft-replay,full-depth-grant,"
-                                "banded-tensor-head-default arm=shape control=round-off+implied-explicit\n"),
+                                "banded-tensor-head-wide-rows arm=shape control=round-off+implied-explicit\n"),
             "shape receipt names the arm and its control");
     const auto single = FixedSpecRound::bind(FixedRoundArm::shape, Name::fast, false, nullptr, true, 1U);
     require(!single.active && std::string_view(single.reason) == "requires-two-slots", "C1 has no shaped defaults");
@@ -527,6 +530,114 @@ void full_depth_bypass() {
     bound = saved;
 }
 
+// The shape arm's head (t63 FAST C1: the forced all-rows INT8 head dropped the screened BF16 head on narrow passes):
+// "wide" keeps the BF16 head (and its screen) at rows <= 16 and the INT8 band on every wide program; "1" is unchanged.
+void wide_rows_head() {
+    using strix::lowprec::TensorActivationPolicy;
+    using strix::lowprec::TensorWeight;
+    using strix::serve::ResidentHeadChoice;
+    using strix::serve::ResidentHeadPolicy;
+    static_assert(std::string_view(FixedSpecRound::head_all_rows_value(Name::fast)) ==
+                  strix::profile::kCudaTensorHeadWideRows);
+    static_assert(std::string_view(FixedSpecRound::head_all_rows_value(Name::turbo)) == "1");
+    constexpr ResidentHeadPolicy wide{TensorWeight::int8_row, true, true, TensorActivationPolicy::by_rows, false, true};
+    constexpr ResidentHeadPolicy all{TensorWeight::int8_row, true, true, TensorActivationPolicy::by_rows, false, false};
+    constexpr ResidentHeadPolicy bf16{};
+    static_assert(wide.wide_rows_only() && !all.wide_rows_only());
+    static_assert(wide.retain_bf16() && !all.retain_bf16(), "the BF16 image stays for the narrow rows");
+    static_assert(!wide.packed_screen() && !bf16.packed_screen(), "the screen is the BF16 plane screen, as without INT8");
+    for (unsigned rows = 1U; rows <= strix::lowprec::kTensorW8A16MaxRows; ++rows) {
+        require(wide.choose(rows) == ResidentHeadChoice::incumbent && wide.choose(rows) == bf16.choose(rows),
+                "wide rows: narrow passes run the tier's head");
+        require(wide.screen_matches(rows) == bf16.screen_matches(rows), "wide rows: narrow passes keep the screen");
+        require(all.choose(rows) == ResidentHeadChoice::w8a16, "all rows: W8A16 below the band (unchanged)");
+    }
+    for (unsigned rows : {17U, 24U, 32U, 33U, 64U, 128U, 256U, 512U}) {
+        require(wide.choose(rows) == ResidentHeadChoice::w8a8 && wide.choose(rows) == all.choose(rows),
+                "wide rows: the INT8 band above 16 rows, as all rows");
+        require(!wide.screen_matches(rows), "wide rows: no screen on the INT8 rows");
+        require(wide.workspace_rows(rows) == rows && !wide.prefers_batched_bf16(rows),
+                "wide rows: the INT8 head serves the whole wide program");
+    }
+    static_assert(wide.supports_wide_round(true) && !wide.supports_wide_round(false));
+    static_assert(!wide.same_nonempty_route(16U, 16U), "the two-lane bucket runs narrow (the tier's program)");
+    static_assert(wide.same_nonempty_route(24U, 32U) && wide.same_nonempty_route(56U, 64U) &&
+                  wide.same_nonempty_route(512U, 512U));
+    static_assert(strix::serve::resident_head_identity(TensorWeight::int8_row, TensorActivationPolicy::by_rows, false,
+                      false, true) == strix::serve::kResidentInt8WideRowsHeadIdentity);
+    static_assert(strix::serve::resident_head_identity(TensorWeight::int8_row, TensorActivationPolicy::by_rows, false,
+                      false, false) == strix::serve::kResidentInt8HeadIdentity);
+}
+
+// The shape arm defers to a named depth band over every configured lane (t63 TURBO wide C8: the band's mixed cohort
+// program already runs every lane at depth 7; the shaped wide verify program cost +3-4 ms per 64-row round).
+void named_band() {
+    using strix::serve::FixedRoundArm;
+    constexpr auto every = std::numeric_limits<std::uint32_t>::max();
+    static_assert(FixedSpecRound::named_band_holds_depth(512U, 64U));
+    static_assert(!FixedSpecRound::named_band_holds_depth(512U, 65U));
+    static_assert(FixedSpecRound::named_band_holds_depth(64U, 8U) && !FixedSpecRound::named_band_holds_depth(64U, 9U));
+    static_assert(!FixedSpecRound::named_band_holds_depth(0U, 8U), "no band");
+    static_assert(!FixedSpecRound::named_band_holds_depth(every, 8U), "\"1\" keeps the acceptance trim");
+    std::ostringstream out;
+    const auto deferred = FixedSpecRound::bind(FixedRoundArm::shape, Name::turbo, false, &out, true, 64U, 512U);
+    require(!deferred.active && !FixedSpecRound::shape_guard() &&
+                std::string_view(deferred.reason) == "named-depth-band" &&
+                contains(out.str(), "state=off reason=named-depth-band backend=cuda tier=turbo") &&
+                contains(out.str(), "implies=none"),
+            "TURBO wide preset band: the shape arm defers");
+    const auto wider = FixedSpecRound::bind(FixedRoundArm::shape, Name::turbo, false, nullptr, true, 128U, 512U);
+    require(wider.active && FixedSpecRound::shape_guard(), "a band below the configured lanes keeps the arm");
+    const auto no_band = FixedSpecRound::bind(FixedRoundArm::shape, Name::turbo, false, nullptr, true, 64U, 0U);
+    require(no_band.active && FixedSpecRound::shape_guard(), "TURBO without the band keeps the arm");
+    const auto every_width = FixedSpecRound::bind(FixedRoundArm::shape, Name::fast, false, nullptr, true, 8U, every);
+    require(every_width.active, "\"1\" is not a named band");
+    const auto composed = FixedSpecRound::bind(FixedRoundArm::composed, Name::turbo, false, nullptr, true, 64U, 512U);
+    require(composed.active, "the composed control arm is unchanged");
+    (void)FixedSpecRound::bind(false, Name::fast, false, nullptr);
+}
+
+// Applicability per engine family (12-07 survey, wave4/merge/k-fixround2-REPORT.md): every serve route reaches the
+// shared cohort decode with speculation; the shaped round needs bind() at load and a CUDA wide verify program.
+// HIP routes (MiniMax, GLM, DS41, ERNIE, Hy4, Gemma4, Qwen HIP) resolve off by the shared rule; a CUDA route without
+// a wide verify program (Qwen CUDA) is switched off by admit_wide_verify(0); Inkling2 CUDA admits 512 rows.
+void engine_families() {
+    using strix::serve::FixedRoundArm;
+    struct Family {
+        const char* engine;
+        bool hip;
+        unsigned wide_verify_rows;
+        bool active;
+        const char* reason;
+    };
+    const Family families[] = {
+        {"minimax", true, 0U, false, "hip-priced-wide-round-slower"},
+        {"glm", true, 0U, false, "hip-priced-wide-round-slower"},
+        {"deepseek41", true, 0U, false, "hip-priced-wide-round-slower"},
+        {"ernie", true, 0U, false, "hip-priced-wide-round-slower"},
+        {"hy4", true, 0U, false, "hip-priced-wide-round-slower"},
+        {"gemma4", true, 0U, false, "hip-priced-wide-round-slower"},
+        {"qwen-hip", true, 0U, false, "hip-priced-wide-round-slower"},
+        {"qwen-cuda", false, 0U, false, "wide-verify-unavailable"},
+        {"inkling2-cuda", false, 512U, true, "none"},
+        {"inkling2-hip", true, 512U, false, "hip-priced-wide-round-slower"},
+    };
+    for (const auto& family : families) {
+        for (const Name tier : {Name::fast, Name::turbo}) {
+            (void)FixedSpecRound::bind(FixedRoundArm::shape, tier, family.hip, nullptr, true, 64U);
+            std::ostringstream out;
+            FixedSpecRound::admit_wide_verify(family.wide_verify_rows, out);
+            const auto& state = FixedSpecRound::bound_state();
+            if (state.active != family.active || std::string_view(state.reason) != family.reason) {
+                std::fprintf(stderr, "FAIL engine family %s tier %s: active=%d reason=%s\n", family.engine,
+                             std::string(strix::profile::name(tier)).c_str(), state.active ? 1 : 0, state.reason);
+                ++failures;
+            }
+        }
+    }
+    (void)FixedSpecRound::bind(false, Name::fast, false, nullptr);
+}
+
 } // namespace
 
 int main() {
@@ -540,6 +651,9 @@ int main() {
     accept_prefixes();
     rounds_match_plain();
     full_depth_bypass();
+    wide_rows_head();
+    named_band();
+    engine_families();
     if (failures != 0) {
         std::fprintf(stderr, "fixed_spec_round_tests: %d failure(s)\n", failures);
         return 1;

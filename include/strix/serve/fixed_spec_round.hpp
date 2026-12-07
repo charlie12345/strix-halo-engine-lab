@@ -8,6 +8,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <ostream>
 #include <span>
 #include <string>
@@ -211,8 +212,9 @@ struct FixedSpecRound {
         out += " implies=";
         if (!state.active) out += "none";
         else if (state.arm == FixedRoundArm::shape)
-            out += "wide-verify,cuda-fast-grouped-moe,draft-replay,full-depth-grant,"
-                   "banded-tensor-head-default arm=shape control=round-off+implied-explicit";
+            out += std::string("wide-verify,cuda-fast-grouped-moe,draft-replay,full-depth-grant,") +
+                   (state.tier == profile::Name::fast ? "banded-tensor-head-wide-rows" : "banded-tensor-head-default") +
+                   " arm=shape control=round-off+implied-explicit";
         else out += "wide-verify,cuda-fast-grouped-moe,draft-replay,full-depth-grant,"
                     "resident-decode-step,fixed-tensor-head";
         return out;
@@ -226,13 +228,36 @@ struct FixedSpecRound {
                " status=" + (shape.valid() ? "captured" : "narrow") + " reason=" + shape.reason;
     }
 
+    // A named fixed served depth band (FixedServeDepth, STRIX_SERVE_FIXED_DEPTH as a row count: the CUDA TURBO wide
+    // program binds 512) already offers every lane of a batched round the depth K against the acceptance trim on the
+    // mixed cohort program. When it covers every configured lane (slots x lane_rows rows), the shape arm adds no rows
+    // or depth, only a second program for the same round (t63 TURBO wide C8: +3-4 ms per 64-row round), so it defers
+    // to the band. `band_rows`: FixedServeDepth::setting_band of the bound setting (0 off, UINT32_MAX = "1", every
+    // width, which keeps the trim and so is not a band here).
+    [[nodiscard]] static constexpr bool named_band_holds_depth(std::uint32_t band_rows, unsigned slots) noexcept {
+        return band_rows != 0U && band_rows != std::numeric_limits<std::uint32_t>::max() &&
+               std::uint64_t{slots} * lane_rows <= band_rows;
+    }
+
+    // The INT8 head rows the shape arm binds (profile::kCudaTensorHeadAllRows): its wide programs (32..512 rows) need
+    // the INT8 band; its narrow passes keep the tier's own head. FAST: "wide" (profile::kCudaTensorHeadWideRows: the
+    // BF16 head and its screen serve rows <= 16; t63 FAST C1 lost +0.6 ms draft +0.4 ms verify per round to the
+    // unscreened W8A16 pass); TURBO: "1", its default all-rows head, which already serves those rows.
+    [[nodiscard]] static constexpr const char* head_all_rows_value(profile::Name tier) noexcept {
+        return tier == profile::Name::fast ? "wide" : "1";
+    }
+
     static State bind(FixedRoundArm chosen, profile::Name tier, bool hip, std::ostream* out,
-                      bool grouped_regime = true, unsigned slots = 2U) {
+                      bool grouped_regime = true, unsigned slots = 2U, std::uint32_t named_band_rows = 0U) {
         auto& state = bound_state();
         state = resolve(chosen != FixedRoundArm::off, tier, hip, grouped_regime);
         if (state.active && chosen == FixedRoundArm::shape && slots < 2U) {
             state.active = false;
             state.reason = "requires-two-slots";
+        }
+        if (state.active && chosen == FixedRoundArm::shape && named_band_holds_depth(named_band_rows, slots)) {
+            state.active = false;
+            state.reason = "named-depth-band";
         }
         state.arm = state.active ? chosen : FixedRoundArm::off;
         if (out && state.requested) *out << receipt(state) << '\n';
@@ -244,8 +269,8 @@ struct FixedSpecRound {
     }
 
     static State bind(profile::Name tier, bool hip, std::ostream* out, bool grouped_regime = true,
-                      unsigned slots = 2U) {
-        return bind(arm(), tier, hip, out, grouped_regime, slots);
+                      unsigned slots = 2U, std::uint32_t named_band_rows = 0U) {
+        return bind(arm(), tier, hip, out, grouped_regime, slots, named_band_rows);
     }
 
     // Option binding composes load defaults. Only the selected service can admit the actual wide round.

@@ -198,7 +198,8 @@ struct ResidentDecodeStepPlan {
         const auto& tensors = members.tensors;
         // INT8 row heads name their activation policy; a BF16 head names wide / pad-narrow / incumbent.
         const auto head_id = tensors.head == lowprec::TensorWeight::int8_row
-            ? resident_head_identity(tensors.head, tensors.head_activation, tensors.wide_bf16_head, tensors.short_int8_head)
+            ? resident_head_identity(tensors.head, tensors.head_activation, tensors.wide_bf16_head, tensors.short_int8_head,
+                tensors.cuda_head_narrow_bf16)
             : resident_bf16_head_identity(tensors.wide_bf16_head, tensors.pad_narrow_head);
         const auto fields = std::to_array<std::pair<std::string_view, std::string_view>>({
             {"tier", turbo ? "turbo"sv : "fast"sv},

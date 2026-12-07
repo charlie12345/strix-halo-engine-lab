@@ -23,12 +23,17 @@ inline constexpr std::string_view kResidentFixedInt8HeadIdentity = "resident-int
 
 inline constexpr std::string_view kResidentShortInt8HeadIdentity = "resident-int8-head-cuda-w8a8-short@1";
 
+// The INT8 row head above the W8A16 rows with the tier's BF16 head (screened when its lever is on) at and below them.
+inline constexpr std::string_view kResidentInt8WideRowsHeadIdentity = "resident-int8-head-cuda-wide-rows-bf16-narrow@1";
+
 // The receipt identity of a bound resident head image: an INT8 row head names its activation policy (fixed INT8,
 // fixed A16 or the row-banded wide W8A8), else the wide BF16 head or the incumbent.
 [[nodiscard]] constexpr std::string_view resident_head_identity(lowprec::TensorWeight head,
-    lowprec::TensorActivationPolicy activation, bool wide_bf16, bool short_int8 = false) noexcept {
+    lowprec::TensorActivationPolicy activation, bool wide_bf16, bool short_int8 = false,
+    bool narrow_bf16 = false) noexcept {
     if (head == lowprec::TensorWeight::int8_row) {
         if (short_int8) return kResidentShortInt8HeadIdentity;
+        if (narrow_bf16 && activation == lowprec::TensorActivationPolicy::by_rows) return kResidentInt8WideRowsHeadIdentity;
         if (activation == lowprec::TensorActivationPolicy::fixed_int8) return kResidentFixedInt8HeadIdentity;
         if (activation == lowprec::TensorActivationPolicy::fixed_bf16) return kResidentCudaFixedA16HeadIdentity;
         return kResidentInt8HeadIdentity;
@@ -46,6 +51,9 @@ struct ResidentHeadPolicy {
     bool all_rows{};
     lowprec::TensorActivationPolicy activation{};
     bool short_int8{};
+    // All-rows INT8 head bound for wide rows only (STRIX_CUDA_TENSOR_HEAD_ALL_ROWS=wide, the FAST fixed shaped round):
+    // rows at or below the W8A16 band keep the BF16 head (its screen included), so a narrow pass does the tier's work.
+    bool narrow_bf16{};
 
     // The short trial covers the score height of a solo speculative verify.
     [[nodiscard]] constexpr unsigned short_w8a8_rows() const noexcept {
@@ -64,14 +72,18 @@ struct ResidentHeadPolicy {
         return cuda_int8 && weight == lowprec::TensorWeight::int8_row && !fixed_int8();
     }
 
+    [[nodiscard]] constexpr bool wide_rows_only() const noexcept {
+        return banded_cuda() && all_rows && narrow_bf16;
+    }
+
     [[nodiscard]] constexpr bool retain_bf16() const noexcept {
-        return banded_cuda() && !all_rows;
+        return banded_cuda() && (!all_rows || narrow_bf16);
     }
 
     [[nodiscard]] constexpr unsigned workspace_rows(unsigned rows) const noexcept {
         // The drafter can present more score rows than the target's forward
         // budget. Reserve the entire admitted band from the head image alone.
-        return retain_bf16() ? lowprec::kTensorCudaHeadW8A8MaxRows : rows;
+        return retain_bf16() && !all_rows ? lowprec::kTensorCudaHeadW8A8MaxRows : rows;
     }
 
     [[nodiscard]] constexpr bool packed_screen() const noexcept {
@@ -84,6 +96,7 @@ struct ResidentHeadPolicy {
         if (allow_short_w8a8 && short_w8a8(rows)) return w8a8;
         if (fixed_int8()) return activation == lowprec::TensorActivationPolicy::fixed_int8 ? w8a8 : w8a16;
         if (!banded_cuda()) return tensor;
+        if (wide_rows_only() && rows <= lowprec::kTensorW8A16MaxRows) return incumbent;
         switch (lowprec::tensor_cuda_row_weight_route(lowprec::CudaRowWeightRole::head, rows, all_rows)) {
             case lowprec::CudaRowWeightRoute::w8a16: return w8a16;
             case lowprec::CudaRowWeightRoute::w8a8: return w8a8;
@@ -110,7 +123,7 @@ struct ResidentHeadPolicy {
     }
 
     [[nodiscard]] constexpr bool prefers_batched_bf16(unsigned rows) const noexcept {
-        return retain_bf16() && rows > lowprec::kTensorCudaHeadW8A8MaxRows;
+        return retain_bf16() && !all_rows && rows > lowprec::kTensorCudaHeadW8A8MaxRows;
     }
 
     [[nodiscard]] constexpr bool screen_matches(unsigned rows, bool allow_short_w8a8 = true) const noexcept {

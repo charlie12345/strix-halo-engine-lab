@@ -172,12 +172,13 @@ public:
             head_policy.activation == lowprec::TensorActivationPolicy::fixed_int8)
             std::cerr << " head_wide_body " << (head->band_bound() ? lowprec::kTensorW8A8BandIdentity : "tile-32x32");
         if (head_policy.banded_cuda()) {
-            if (head_policy.retain_bf16())
+            if (head_policy.retain_bf16() && !head_policy.all_rows)
                 std::cerr << " head_w8a8_rows " << lowprec::kTensorW8A16MaxRows + 1U << '-'
                           << lowprec::kTensorCudaHeadW8A8MaxRows;
             else
                 std::cerr << " head_w8a8_rows " << lowprec::kTensorW8A16MaxRows + 1U << "+ head_short "
-                          << (head->fused_w8a16() ? "w8a16-fused@1" : "w8a16-staged@1");
+                          << (head_policy.wide_rows_only() ? "bf16"
+                              : head->fused_w8a16() ? "w8a16-fused@1" : "w8a16-staged@1");
         }
         std::cerr << " attention_fused_w8a16_images " << fused_attention_images;
         if (formats.attention_policy().retain_bf16())

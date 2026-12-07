@@ -121,7 +121,13 @@ el decode normal, así que los ids no dependen del ancho vivo.
 `STRIX_SERVE_FIXED_ROUND=shape` usa el grafo ancho de CUDA cuando cada carril activo puede verificar ocho filas
 en una pasada con borradores residentes. Los tramos cortos pasan por el planificador de profundidad habitual.
 El grafo admite carriles vacíos dentro de la banda de filas de la cabeza activa. Por defecto la cabeza usa
-`STRIX_INK_TENSOR_HEAD=1 STRIX_CUDA_TENSOR_HEAD_ALL_ROWS=1` (W8A16 hasta 16 filas y W8A8 por encima).
+`STRIX_INK_TENSOR_HEAD=1` con la banda INT8 en los programas anchos: FAST fija `STRIX_CUDA_TENSOR_HEAD_ALL_ROWS=wide`
+(W8A8 por encima de 16 filas; las pasadas estrechas de 16 filas o menos conservan la cabeza BF16 y su criba, así una
+petición de un carril hace el trabajo del control sin la opción) y TURBO conserva su valor por defecto de todas las
+filas (W8A16 hasta 16 filas y W8A8 por encima). Una banda de profundidad fija con nombre que cubre todos los carriles
+configurados (`STRIX_SERVE_FIXED_DEPTH=512`, fijada por el programa CUDA TURBO `STRIX_SERVE_PRESET=wide`) ya ejecuta
+cada carril a profundidad 7 en el programa de cohorte mixto; entonces la opción queda apagada
+(`reason=named-depth-band`).
 El paso residente de decode se controla de forma independiente. CUDA requiere atención dividida por filas,
 verificación agrupada y una continuación DFlash reproducible. Con un solo carril configurado, la opción se rechaza
 antes de aplicar esos valores predeterminados. El servicio registra la admisión y los cambios de forma con

@@ -154,8 +154,21 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     // plan, whose defaults it composes. The selected service reports whether it admitted wide verify.
     const auto requested_tier = *out.weight_options.tier.profile;
     const bool fixed_round_regime = serve::ResidentArithmeticPolicy::fixed_round_grouped_regime(configured_lanes);
+    // The named fixed depth band this process binds (explicit STRIX_SERVE_FIXED_DEPTH, else the member the wide preset
+    // binds at the tier stage below): a band over every configured lane already holds the shape arm's depth.
+    const auto fixed_depth_text = [&]() -> const char* {
+        if (const char* text = profile::environment(out.weight_options.tier.env, serve::FixedServeDepth::control))
+            return text;
+        if (requested_tier != profile::Name::turbo ||
+            mini_serve_preset_requested(out.weight_options.tier.env) != MiniServePreset::wide)
+            return nullptr;
+        for (const auto& member : kMiniServePresetTurboMembers)
+            if (member.env == serve::FixedServeDepth::control && profile::switch_set::applies(member, resolved.backend))
+                return member.value.data();
+        return nullptr;
+    }();
     const auto fixed_round = serve::FixedSpecRound::bind(requested_tier, resolved.backend == "hip", nullptr,
-                                                       fixed_round_regime, configured_lanes);
+        fixed_round_regime, configured_lanes, serve::FixedServeDepth::setting_band(fixed_depth_text));
     const bool shaped_round = fixed_round.arm == serve::FixedRoundArm::shape;
     out.decode_step = serve::ResidentDecodeStepPlan::resolve(requested_tier, resolved.backend == "cuda",
         out.weight_options.tier.env, fixed_round.arm == serve::FixedRoundArm::composed);
@@ -177,10 +190,15 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     const bool serve_preset =
         bind_mini_serve_preset(requested_tier, resolved.backend, out.weight_options.tier.env, &std::cerr);
     if (shaped_round) {
-        out.weight_options.tier.env = [source = std::move(out.weight_options.tier.env)](const char* key) {
+        // The shape arm's head: INT8 for its wide programs, the tier's own head on narrow passes
+        // (serve::FixedSpecRound::head_all_rows_value).
+        out.weight_options.tier.env = [source = std::move(out.weight_options.tier.env),
+                                       head_rows = serve::FixedSpecRound::head_all_rows_value(requested_tier)](
+                                          const char* key) {
             if (const char* value = profile::environment(source, key)) return value;
             const std::string_view name(key);
-            if (name == kMiniDecodeStepSettings.head || name == profile::kCudaTensorHeadAllRows) return "1";
+            if (name == kMiniDecodeStepSettings.head) return "1";
+            if (name == profile::kCudaTensorHeadAllRows) return head_rows;
             return static_cast<const char*>(nullptr);
         };
     }
@@ -190,7 +208,8 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     // A resolution that moved the tier re-binds the round for the resolved tier (its step defaults stay as resolved).
     if (out.tier != requested_tier)
         (void)serve::FixedSpecRound::bind(out.tier, resolved.backend == "hip", nullptr,
-                                         fixed_round_regime, configured_lanes);
+                                         fixed_round_regime, configured_lanes,
+                                         serve::FixedServeDepth::setting_band(fixed_depth_text));
     const auto arithmetic = serve::ResidentArithmeticPolicy::from_env(out.tier, resolved.backend == "hip");
     {
         profile::Regime co_forward_regime{};

@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1886. Undocumented: 950. Unreferenced candidates: 205.
+Switches: 1887. Undocumented: 949. Unreferenced candidates: 205.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -260,6 +260,7 @@ Removal candidates, not proven dead.
 | `STRIX_COHORT_AB` | flag | off | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_COHORT_AB_OFF` | text | site | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_COHORT_DRAFT_INTERLEAVE` | flag | on | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
+| `STRIX_COHORT_EXACT_BATCH` | flag | off | unclassified | `docs/engine/scheduling/joint-serving-windows.md` |
 | `STRIX_COHORT_GDN_ANYSEG` | flag | off | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_COHORT_GDN_SEGMENTS` | flag | on | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_COHORT_GDN_SPLIT` | text | site | unclassified | **UNDOCUMENTED** |
@@ -1513,7 +1514,7 @@ Removal candidates, not proven dead.
 | `STRIX_PREFILL_FULL_ROUTER` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_PREFILL_FULL_SHARED` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_PREFILL_GDN_GATES_F16` | text | site | profile | **UNDOCUMENTED** |
-| `STRIX_PREFILL_GDN_Q8_ROWS` | flag | off | unclassified | `docs/optimizations.json` |
+| `STRIX_PREFILL_GDN_Q8_ROWS` | flag | on | unclassified | `docs/optimizations.json` |
 | `STRIX_PREFILL_GDN_SCAN_HISTORY` | flag | off | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_PREFILL_GDN_WIDE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_PREFILL_HC_DOWN_I8` | text | site | profile | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
@@ -1528,7 +1529,7 @@ Removal candidates, not proven dead.
 | `STRIX_PREFILL_LONGEST_FIRST` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_PREFILL_MOE_BATCH` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_PREFILL_MOE_BF16_CODE` | text | site | profile | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
-| `STRIX_PREFILL_MOE_BF16_CODE_ACTIVATION` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_PREFILL_MOE_BF16_CODE_ACTIVATION` | flag | off | unclassified | `docs/optimizations.md` |
 | `STRIX_PREFILL_MOE_BF16_CODE_PERSISTENT` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_PREFILL_MOE_BF16_CODE_TILE` | choice | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_PREFILL_MOE_BF16_CODE_TILE_128` | flag | off | unclassified | **UNDOCUMENTED** |

@@ -764,7 +764,7 @@ void known_prefix_prefill_tests(const strix::ModelContract& model) {
             const auto count=[](const auto& plan,V v){return std::count(plan.tile8.r2_variant.begin(),plan.tile8.r2_variant.end(),v);};
             const auto paired=count(prefill,V::gdn_q8_virtual256_r2_v1);
             expect(paired>0 && count(prefill,V::gdn_q8_rows8_q8_gates_r1_v1)==0,"all-Q8 GDN keeps pairs without the wide promise");
-            const bool enabled=strix::envcfg::flag("STRIX_PREFILL_GDN_Q8_ROWS",false);
+            const bool enabled=strix::envcfg::flag("STRIX_PREFILL_GDN_Q8_ROWS",true);
             expect(count(q8,V::gdn_q8_rows8_q8_gates_r1_v1)==(enabled ? paired : 0) &&
                 count(q8,V::gdn_q8_virtual256_r2_v1)==(enabled ? 0 : paired),"all-Q8 GDN prefill selects the rows8 Q8-gates entry only on opt-in");
         }

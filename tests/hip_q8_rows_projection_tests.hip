@@ -325,7 +325,7 @@ void shared_down_short_k_fixture(hipStream_t stream) {
     check(hipGetDeviceProperties(&properties, device), "short K fixture device properties");
     check(hipDeviceGetPCIBusId(pci, sizeof(pci), device), "short K fixture PCI address");
     std::cout << "shared down short K: " << properties.name << ' ' << properties.gcnArchName
-              << " PCI " << pci << " requested=" << strix::q8_rows::short_k_q8_enabled() << '\n';
+              << " PCI " << pci << " requested=" << strix::envcfg::flag("STRIX_Q8_ROWS_SHORT_K", true) << '\n';
 
     constexpr unsigned width = 512U, outputs = 2048U;
     constexpr std::array<unsigned, 4> row_counts{1U, 2U, 4U, 8U};
@@ -346,7 +346,7 @@ void shared_down_short_k_fixture(hipStream_t stream) {
                     for (const auto byte : row) digest = (digest ^ byte) * 0x100000001b3ULL;
             }
     std::cout << "shared down short K digest: " << std::hex << digest << std::dec
-              << " short_k=" << strix::q8_rows::short_k_q8_enabled() << '\n';
+              << " short_k=" << strix::envcfg::flag("STRIX_Q8_ROWS_SHORT_K", true) << '\n';
     if (!strix::envcfg::flag("STRIX_Q8_ROWS_BENCH", false)) return;
 
     Buffer flush(256ULL << 20U);

@@ -1736,10 +1736,14 @@ static int run_decode_entry(
         const auto access=compile_execution_tensor_access_plan(serial.execution,manifest,index,
             build_serial_execution_tensor_requirements(serial.execution));
         const auto& reservation=*serving_sidecar_reservation;
+        // STRIX_SERVE_CENSUS=1: one line naming every term of the per-slot charge (no effect on the charge).
+        const bool census_terms = strix::serve::census_enabled();
+        std::string terms;
         auto serving = http_mtp_memory(candidate,model,serial,manifest,access,reservation.setup_peak_reserved_bytes,
             prefill_checked_add(reservation.registered_alias_bytes,reservation.copied_reserved_bytes),
             golden_pending?mtp_forward_golden_v3_file_bytes(mtp_calibration_rows(candidate),
-                prefill_checked_mul(model.hidden_size,model.hc_count),model.vocab_size):serving_golden->bytes());
+                prefill_checked_mul(model.hidden_size,model.hc_count),model.vocab_size):serving_golden->bytes(),
+            census_terms ? &terms : nullptr);
         // The bridge builds this workspace even for the first slot. Use the
         // same charge during tile selection, deployment and native slot admission.
         const auto wide_rows = mtp_wide_copy_rows_effective(candidate);
@@ -1751,7 +1755,9 @@ static int run_decode_entry(
             const auto wide_bytes = mtp_wide_copy_retained_bytes(model,layout,wide_rows);
             serving.slot_host = prefill_checked_add(serving.slot_host,wide_bytes);
             serving.slot_device = prefill_checked_add(serving.slot_device,wide_bytes);
+            if (census_terms) terms += " wide_copy=" + std::to_string(wide_bytes);
         }
+        if (census_terms) std::cerr << "serve-census-slot-terms slot_host=" << serving.slot_host << ' ' << terms << '\n';
         return serving;
     };
     if (yarn && options.mtp.enabled) prompt_memory.estimate_with_score_ring = [&](const strix::decode_cli::Options& candidate, std::uint32_t ring_rows) {

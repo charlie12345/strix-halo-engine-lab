@@ -1576,6 +1576,17 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
     const auto copied_sidecar=http_mtp_memory(geometric,model,{},manifest,{},2*gib_bytes,gib_bytes,4096);
     expect(copied_sidecar.shared_host==mapped.shared_host+gib_bytes && copied_sidecar.slot_host==mapped.slot_host,
         "sidecar residency setup peak is shared once, independent of per-slot geometry");
+    {
+        // Census terms are a pure readout: same charge, and the named terms sum to it.
+        std::string terms;
+        const auto named=http_mtp_memory(geometric,model,{},manifest,{},gib_bytes,gib_bytes,4096,&terms);
+        expect(named.slot_host==mapped.slot_host && named.slot_device==mapped.slot_device &&
+               named.shared_host==mapped.shared_host, "census terms leave the per-slot charge unchanged");
+        std::uint64_t sum=0;
+        for (std::size_t at=terms.find('='); at!=std::string::npos; at=terms.find('=',at+1))
+            sum+=std::stoull(terms.substr(at+1));
+        expect(!terms.empty() && sum==mapped.slot_host, "census terms sum to the per-slot charge");
+    }
     const auto calibration=http_mtp_memory(geometric,model,{},manifest,{},gib_bytes,gib_bytes,8192);
     expect(calibration.shared_host==mapped.shared_host+4U*4096U && calibration.shared_device==mapped.shared_device,
         "verified calibration size changes host peak, not GTT sidecar backing");

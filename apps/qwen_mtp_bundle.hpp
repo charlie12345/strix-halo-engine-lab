@@ -270,7 +270,7 @@ inline MtpBundleArguments profile_mtp_bundle_arguments(const MtpDraftProfile& pr
     // STRIX_MTP_PROFILE_DRAFT_DEPTH=1..7 replaces the target's default draft depth, =adaptive keeps the production depth
     // and the shared 2/4/8-row window set (HTTP cohorts); a fixed STRIX_MTP_DEPTH_POLICY=fixed:N also replaces it.
     std::uint32_t depth = 0U;
-    if (profile.target.default_draft_depth != 0U) {
+    {
         constexpr auto control = "STRIX_MTP_PROFILE_DRAFT_DEPTH";
         const char* requested = strix::envcfg::text(control);
         const bool adaptive = requested && std::string_view(requested) == "adaptive";

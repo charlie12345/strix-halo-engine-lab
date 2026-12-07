@@ -41,8 +41,9 @@ struct MtpDraftTarget {
     // token, which caps acceptance on short prompts; a target without a profiled context head keeps the full Q8 head.
     bool context_draft_vocab = true;
     // Default draft depth when the target's verify window does not yet amortise wider windows (0: the bundle's depth
-    // and window rows). Measured on Qwen4 C1: depth 1 beats plain, depth 3 does not until the window rows are
-    // weight-shared (per-row Q5_1 down, rows projections); the controller still runs inside this cap.
+    // and window rows, the adaptive controller over 2/4/8-row windows). Qwen4 is 0 since its rows forms are shared:
+    // same-build EXACT C1 (ids equal per prompt) adaptive vs depth 1: short -3.2 %, 2K -14.0 %, 32K TURBO -2.7 % time.
+    // STRIX_MTP_PROFILE_DRAFT_DEPTH=1 restores the depth-1 cap.
     std::uint32_t default_draft_depth = 0;
     // Static draft vocabulary of a target without a shipped draft-vocab directory (0 = none: the full head or the
     // context head above). BPE ids are merge-rank ordered, so the ids below draft_prefix_rows are the frequent ones;
@@ -70,7 +71,7 @@ inline constexpr MtpDraftTarget mtp_flash_next_target{"qwen4exp", 48U, 2560U, tr
 // 248077..248319 are padding to the 248320-row vocab. Base set: 98337 Q8_0 rows (of 248320).
 inline constexpr MtpDraftTarget mtp_qwen4_35b_a3b_target{"qwen4exp",
     static_cast<std::uint64_t>(model_data::qwen4_35b_a3b::dims::layers),
-    static_cast<std::uint64_t>(model_data::qwen4_35b_a3b::dims::hidden), true, true, false, 1U,
+    static_cast<std::uint64_t>(model_data::qwen4_35b_a3b::dims::hidden), true, true, false, 0U,
     98304U, 248044U, 248077U};
 static_assert(mtp_qwen4_35b_a3b_target.draft_control_end <= model_data::qwen4_35b_a3b::dims::vocab &&
               mtp_qwen4_35b_a3b_target.draft_prefix_rows < mtp_qwen4_35b_a3b_target.draft_control_first,

@@ -30,7 +30,8 @@ struct MtpDepthPolicy {
 inline constexpr char mtp_depth_policy_env[] = "STRIX_MTP_DEPTH_POLICY";
 
 // The draft depth the production bundle passes for a target with a default depth cap (0: keep the bundle's
-// depth and window set). An explicit STRIX_MTP_PROFILE_DRAFT_DEPTH=1..7 wins and =adaptive drops the cap; otherwise
+// depth and window set). An explicit STRIX_MTP_PROFILE_DRAFT_DEPTH=1..7 wins on every target (an uncapped one too: it
+// is the off switch of an uncapped default) and =adaptive drops the cap; otherwise
 // a fixed depth policy replaces the target default, so fixed:N alone drafts N tokens instead of being clipped to the
 // target's capped default by MtpDepthPolicy::cap. The window holds depth+1 rows, so depth stops at 7 (8 rows).
 // served_cohorts (the HTTP server): the capped default is a single-request choice; a served command keeps the bundle's
@@ -40,8 +41,8 @@ inline constexpr char mtp_depth_policy_env[] = "STRIX_MTP_DEPTH_POLICY";
 [[nodiscard]] constexpr std::uint32_t bundle_draft_depth(std::uint32_t target_default, bool profile_adaptive,
                                                          std::uint32_t profile_depth, MtpDepthPolicy policy,
                                                          bool served_cohorts = false) noexcept {
-    if (!target_default || profile_adaptive) return 0;
     if (profile_depth) return profile_depth;
+    if (!target_default || profile_adaptive) return 0;
     if (policy.fixed()) return std::min<std::uint32_t>(policy.fixed_depth, 7U);
     if (served_cohorts) return 0;
     return target_default;

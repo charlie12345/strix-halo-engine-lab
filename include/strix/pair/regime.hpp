@@ -170,17 +170,15 @@ inline constexpr std::uint64_t max_stage_events = 1U << 20U;
 // frame q - 2 of its direction is consumed (two slots); plus seam_ms and the hand-off terms. Returns +inf for
 // an invalid/oversized shape or an order that cannot complete. Empty rows cost zero.
 // At world = 2 and v = 1 with no hop cost this equals the averaged-tail analytical pipeline_wall_ms estimate.
-[[nodiscard]] inline double interleaved_wall_ms(std::uint64_t rows, std::uint32_t chunk, std::uint32_t v,
-    const PipelineCost& cost, std::uint32_t group = stage_group_chunks, unsigned world = 2U) {
-    if (world < 2U || chunk == 0U || v == 0U || group == 0U) return std::numeric_limits<double>::infinity();
-    if (rows == 0U) return 0.0;
-    const std::uint64_t chunks = rows / chunk + (rows % chunk != 0U);
-    if (!valid_stage_shape(chunks, v, group, world)) return std::numeric_limits<double>::infinity();
-    const auto n = static_cast<double>(rows);
-    const double u = n / static_cast<double>(chunks);
+// The same event order with per-step times: `step(stage, chunk)` is the compute time of that step and `hop(chunk)` the
+// link time of one frame of that chunk (any stage boundary). Returns the time the last step completes (no seam or
+// hand-off terms), +inf for an invalid/oversized shape or an order that cannot complete.
+template <class Step, class Hop>
+[[nodiscard]] double interleaved_steps_wall_ms(std::uint64_t chunks, std::uint32_t v, Step&& step, Hop&& hop, bool one_link,
+    std::uint32_t group = stage_group_chunks, unsigned world = 2U) {
+    if (world < 2U || v == 0U || group == 0U || !valid_stage_shape(chunks, v, group, world))
+        return std::numeric_limits<double>::infinity();
     const std::uint32_t stages = world * v;
-    const double t = (cost.fixed_ms + cost.ms_per_row * u) / static_cast<double>(stages);
-    const double hop = cost.hop_latency_ms + cost.hop_ms_per_row * u;
     constexpr double unset = -1.0;
     std::vector<double> arrival(chunks * stages, unset);       // input of (stage s + 1, chunk) on the other rank
     std::vector<double> consumed(chunks * stages, unset);  // slots for each directed link, indexed by producer
@@ -194,12 +192,12 @@ inline constexpr std::uint64_t max_stage_events = 1U << 20U;
     const auto slot = [=](unsigned producer, std::uint64_t sequence) { return producer * (chunks * v) + sequence; };
     // one_link: booked [start, end) frames, sorted and disjoint (the ranks are simulated in turn, not in time order).
     std::vector<std::pair<double, double>> link_busy;
-    const auto book = [&](double ready) {
+    const auto book = [&](double ready, double frame_ms) {
         auto it = std::lower_bound(link_busy.begin(), link_busy.end(), ready,
             [](const std::pair<double, double>& b, double x) { return b.second <= x; });
         double start = ready;
-        for (; it != link_busy.end() && it->first < start + hop; ++it) start = std::max(start, it->second);
-        link_busy.insert(it, {start, start + hop});
+        for (; it != link_busy.end() && it->first < start + frame_ms; ++it) start = std::max(start, it->second);
+        link_busy.insert(it, {start, start + frame_ms});
         return start;
     };
     bool moved = true;
@@ -219,7 +217,7 @@ inline constexpr std::uint64_t max_stage_events = 1U << 20U;
                         const auto q = stage_sequence(c, s - 1U, chunks, v, group, world);
                         consumed[slot((s - 1U) % world, q)] = begin;
                     }
-                    computed[r] = begin + t;
+                    computed[r] = begin + step(s, c);
                     moved = true;
                 }
                 double done = computed[r];
@@ -230,9 +228,10 @@ inline constexpr std::uint64_t max_stage_events = 1U << 20U;
                         if (free_at == unset) { blocked = true; continue; }
                         done = std::max(done, free_at);
                     }
-                    const double start = cost.one_link ? book(done) : std::max(done, link_free[r]);
-                    link_free[r] = start + hop;
-                    arrival[s * chunks + c] = start + hop;
+                    const double frame = hop(c);
+                    const double start = one_link ? book(done, frame) : std::max(done, link_free[r]);
+                    link_free[r] = start + frame;
+                    arrival[s * chunks + c] = start + frame;
                 }
                 computed[r] = unset;
                 rank_free[r] = done;
@@ -244,6 +243,22 @@ inline constexpr std::uint64_t max_stage_events = 1U << 20U;
     }
     for (unsigned r = 0; r < world; ++r)
         if (next[r] < order[r].size()) return std::numeric_limits<double>::infinity();
+    return last;
+}
+// Balanced form: stage time P(n / C) / (world*v) for every step, one hop per frame of the average window.
+[[nodiscard]] inline double interleaved_wall_ms(std::uint64_t rows, std::uint32_t chunk, std::uint32_t v,
+    const PipelineCost& cost, std::uint32_t group = stage_group_chunks, unsigned world = 2U) {
+    if (world < 2U || chunk == 0U || v == 0U || group == 0U) return std::numeric_limits<double>::infinity();
+    if (rows == 0U) return 0.0;
+    const std::uint64_t chunks = rows / chunk + (rows % chunk != 0U);
+    if (!valid_stage_shape(chunks, v, group, world)) return std::numeric_limits<double>::infinity();
+    const auto n = static_cast<double>(rows);
+    const double u = n / static_cast<double>(chunks);
+    const std::uint32_t stages = world * v;
+    const double t = (cost.fixed_ms + cost.ms_per_row * u) / static_cast<double>(stages);
+    const double hop = cost.hop_latency_ms + cost.hop_ms_per_row * u;
+    const double last = interleaved_steps_wall_ms(chunks, v, [t](std::uint32_t, std::uint64_t) { return t; },
+        [hop](std::uint64_t) { return hop; }, cost.one_link, group, world);
     return last + cost.seam_ms + cost.handoff_fixed_ms + cost.handoff_ms_per_row * n;
 }
 

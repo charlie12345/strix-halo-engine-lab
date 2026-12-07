@@ -143,6 +143,149 @@ inline StageMap balance_map(std::span<const double> layer_ms, double tail_ms, st
     return uniform_stage_map(layers, std::max(v, 1U), world);
 }
 
+// Prefill cost of one layer for one window, as engine data from its receipts: ms_per_row x window rows + ms_per_pair x
+// the window's causal query/key pairs (regime.hpp causal_pairs; the attention layers carry it).
+struct StageLayerCost {
+    double ms_per_row = 0.0;
+    double ms_per_pair = 0.0;
+};
+// Costs of a layer pipeline per (stage, window) step, so the cuts follow the event model (regime.hpp
+// interleaved_steps_wall_ms: fill, drain, two-slot pipes, rank loads) instead of the slowest stage alone: the per-layer
+// costs, a prelude on stage 0 (an input block before layer 0), a tail on the last stage's last window (the head of the
+// terminal row), a fixed cost per step (seam copy in and out) and the link time of one frame.
+struct StageCostModel {
+    std::vector<StageLayerCost> layers;
+    StageLayerCost prelude;
+    double tail_ms = 0.0;
+    double step_fixed_ms = 0.0;
+    double hop_latency_ms = 0.0;
+    double hop_ms_per_row = 0.0;
+    bool one_link = false;
+};
+
+// Predicted wall of `map` for a prompt of `rows` in windows of `chunk` rows (the last window holds the remainder).
+// A half cut splits its layer's cost in two. +inf for a shape the event model refuses.
+[[nodiscard]] inline double stage_map_wall_ms(const StageMap& map, const StageCostModel& model, std::uint64_t rows,
+    std::uint32_t chunk, std::uint32_t group = stage_group_chunks) {
+    const auto layers = static_cast<std::uint32_t>(model.layers.size());
+    if (map.layers() != layers || map.world < 2U || map.stages() % map.world != 0U)
+        throw std::invalid_argument("pair stage cost: the map and the cost model differ in layers");
+    if (rows == 0U || chunk == 0U) throw std::invalid_argument("pair stage cost: empty prompt or window");
+    // Prefix sums in half-layer units: a stage [a, b) costs row_ms[b] - row_ms[a] per row, pair_ms[b] - pair_ms[a] per pair.
+    std::vector<double> row_ms(2U * layers + 1U, 0.0), pair_ms(2U * layers + 1U, 0.0);
+    for (std::uint32_t unit = 0; unit < 2U * layers; ++unit) {
+        row_ms[unit + 1U] = row_ms[unit] + model.layers[unit / 2U].ms_per_row / 2.0;
+        pair_ms[unit + 1U] = pair_ms[unit] + model.layers[unit / 2U].ms_per_pair / 2.0;
+    }
+    const std::uint64_t chunks = rows / chunk + (rows % chunk != 0U);
+    const auto window = [&](std::uint64_t c) { return std::min<std::uint64_t>(chunk, rows - c * chunk); };
+    const std::uint32_t last = map.stages() - 1U;
+    const auto step = [&](std::uint32_t s, std::uint64_t c) {
+        const auto a = static_cast<std::size_t>(map.cuts[s].units()), b = static_cast<std::size_t>(map.cuts[s + 1U].units());
+        const auto n = static_cast<double>(window(c));
+        const double pairs = causal_pairs(c * chunk, window(c));
+        double ms = model.step_fixed_ms + (row_ms[b] - row_ms[a]) * n + (pair_ms[b] - pair_ms[a]) * pairs;
+        if (s == 0U) ms += model.prelude.ms_per_row * n + model.prelude.ms_per_pair * pairs;
+        if (s == last && c + 1U == chunks) ms += model.tail_ms;
+        return ms;
+    };
+    const auto hop = [&](std::uint64_t c) { return model.hop_latency_ms + model.hop_ms_per_row * static_cast<double>(window(c)); };
+    return interleaved_steps_wall_ms(chunks, map.virtual_stages(), step, hop, model.one_link, group, map.world);
+}
+
+// Whole-layer cuts of world*v stages (each at least `min_layers` layers, every inner cut `legal`) with the smallest
+// stage_map_wall_ms. Exhaustive while the candidate count stays within `budget` (ties keep the earliest cuts); above it,
+// a descent from the balance_map cuts that moves one inner cut by one layer at a time while the wall drops.
+// Scheduling only: every layer still sees the same windows in prompt order, so the bits do not depend on the map.
+template <class Legal>
+[[nodiscard]] StageMap balance_map_wall(const StageCostModel& model, std::uint64_t rows, std::uint32_t chunk, std::uint32_t v,
+    Legal&& legal, std::uint32_t min_layers = 4U, unsigned world = 2U, std::uint64_t budget = std::uint64_t{1} << 16U) {
+    const auto layers = static_cast<std::uint32_t>(model.layers.size());
+    const std::uint32_t least = std::max(min_layers, 1U);
+    if (world < 2U || v == 0U || static_cast<std::uint64_t>(world) * v * least > layers)
+        throw std::invalid_argument("pair stage map: invalid world or more stages than layers");
+    const std::uint32_t stages = world * v;
+    StageMap map;
+    map.world = world;
+    map.cuts.assign(stages + 1U, StageCut(0U));
+    map.cuts.back() = StageCut(layers);
+    const auto wall_of = [&](const std::vector<std::uint32_t>& cuts) {
+        for (std::uint32_t k = 1; k < stages; ++k) map.cuts[k] = StageCut(cuts[k]);
+        return stage_map_wall_ms(map, model, rows, chunk);
+    };
+    // ways[k][e]: candidate cut sequences for stages k.. when stage k starts at layer e (saturating).
+    std::vector<std::vector<double>> ways(stages + 1U, std::vector<double>(layers + 1U, 0.0));
+    ways[stages][layers] = 1.0;
+    for (std::uint32_t k = stages; k-- > 0U;)
+        for (std::uint32_t e = 0; e <= layers; ++e) {
+            if (k != 0U && (e == 0U || !legal(e))) continue;
+            if (k == 0U && e != 0U) continue;
+            double total = 0.0;
+            for (std::uint32_t f = e + least; f <= layers; ++f)
+                if ((k + 1U == stages) == (f == layers)) total += ways[k + 1U][f];
+            ways[k][e] = std::min(total, 1e18);
+        }
+    if (ways[0][0] == 0.0) throw std::invalid_argument("pair stage map: no legal cuts");
+    std::vector<std::uint32_t> cuts(stages + 1U, 0U), best;
+    cuts.back() = layers;
+    double best_ms = std::numeric_limits<double>::infinity();
+    const auto offer = [&](const std::vector<std::uint32_t>& candidate) {
+        const double ms = wall_of(candidate);
+        if (ms < best_ms) { best_ms = ms; best = candidate; return true; }
+        return false;
+    };
+    if (ways[0][0] <= static_cast<double>(budget)) {
+        // Depth-first in ascending cut order: the first of equal walls (the earliest cuts) is kept.
+        const std::function<void(std::uint32_t)> visit = [&](std::uint32_t k) {
+            if (k == stages) { offer(cuts); return; }
+            for (std::uint32_t f = cuts[k - 1U] + least; f + least * (stages - k) <= layers; ++f)
+                if (ways[k][f] > 0.0) { cuts[k] = f; visit(k + 1U); }
+        };
+        visit(1U);
+    } else {
+        // Seed: the slowest-stage balance of one average window (balance_map), or the uniform cuts when that seed
+        // leaves a stage under `min_layers`; then single-cut moves while the wall drops.
+        std::vector<double> weight(layers);
+        const auto window = static_cast<double>(std::min<std::uint64_t>(chunk, rows));
+        const double past = static_cast<double>(rows) / 2.0;
+        for (std::uint32_t l = 0; l < layers; ++l)
+            weight[l] = (model.layers[l].ms_per_row + model.layers[l].ms_per_pair * past) * window;
+        auto seed = balance_map(weight, model.tail_ms, v, std::function<bool(std::uint32_t)>(legal), world);
+        for (std::uint32_t k = 0; k < stages; ++k)
+            if (seed.cuts[k + 1U].layer < seed.cuts[k].layer + least) { seed = uniform_stage_map(layers, v, world); break; }
+        for (std::uint32_t k = 0; k <= stages; ++k) cuts[k] = seed.cuts[k].layer;
+        for (std::uint32_t k = 1; k < stages; ++k)
+            if (!legal(cuts[k])) throw std::invalid_argument("pair stage map: no legal seed for the cost descent");
+        offer(cuts);
+        for (bool improved = true; improved;) {
+            improved = false;
+            auto from = best;
+            for (std::uint32_t k = 1; k < stages; ++k)
+                for (const int step : {-1, 1}) {
+                    auto candidate = from;
+                    candidate[k] = static_cast<std::uint32_t>(static_cast<int>(candidate[k]) + step);
+                    if (candidate[k] < candidate[k - 1U] + least || candidate[k] + least > candidate[k + 1U] || !legal(candidate[k])) continue;
+                    improved |= offer(candidate);
+                }
+        }
+    }
+    if (best.empty()) throw std::invalid_argument("pair stage map: no candidate completes the event model");
+    for (std::uint32_t k = 1; k < stages; ++k) map.cuts[k] = StageCut(best[k]);
+    map.validate(layers);
+    return map;
+}
+
+// Default stage map from engine costs: the default_stage_map v rule (v = 1 for one window, stages of at least
+// `min_layers`), cuts by balance_map_wall for this prompt and window.
+[[nodiscard]] inline StageMap default_stage_map(const StageCostModel& model, std::uint64_t rows, std::uint32_t chunk,
+    std::uint32_t v = 3U, std::uint32_t min_layers = 4U, unsigned world = 2U) {
+    const auto layers = static_cast<std::uint32_t>(model.layers.size());
+    const std::uint64_t windows = chunk == 0U ? 1U : rows / chunk + (rows % chunk != 0U);
+    const auto shape = default_stage_map(layers, windows, v, min_layers, world);
+    if (shape.virtual_stages() <= 1U) return shape;
+    return balance_map_wall(model, rows, chunk, shape.virtual_stages(), [](std::uint32_t) { return true; }, min_layers, world);
+}
+
 // Measured pipeline cost as a function of the prompt length n: one window of u rows costs
 // fixed_ms + (ms_per_row + ms_per_row_per_position x n) x u over all stages (attention grows with context),
 // and every stage boundary sends one frame of hop_latency_ms + hop_ms_per_row x u (copies out and in, fence, link), on

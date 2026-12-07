@@ -5018,9 +5018,8 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
             in16.output_stride = in16.outputs; in16.z_offset = first.conv_width;
             if (q8_rows::tiled::supports_prefill_operand(in16, count, code_epoch)) {
                 using namespace gdn_fp16_chunk;
-                static const bool project_conv = strix::envcfg::flag("STRIX_QPF2K_GDN_PROJECTION_CONV", false);
                 hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
-                if (project_conv && config.model.recurrent_state == RecurrentStateType::f32 &&
+                if (projection_conv_requested() && config.model.recurrent_state == RecurrentStateType::f32 &&
                     first.conv_width == (2U * first.key_heads + first.value_heads) * kD &&
                     first.value_width == first.value_heads * kD &&
                     hipStreamIsCapturing(stream, &capture) == hipSuccess && capture == hipStreamCaptureStatusNone) {

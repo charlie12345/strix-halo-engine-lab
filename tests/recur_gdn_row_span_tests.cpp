@@ -38,6 +38,11 @@ bool same(float a, float b) { return std::memcmp(&a, &b, sizeof a) == 0; }
 
 void check_projection_tiles() {
     namespace tile = recur::gdn_projection_tile;
+    check(tile::projection_requested({}, true) &&
+        !tile::projection_requested(false, true) &&
+        !tile::projection_requested({}, false) &&
+        tile::projection_requested(true, false),
+        "requesting scan history implies the projection halo only when projection has no override");
     namespace bf16 = strix::gdn_prefill::bf16;
     constexpr unsigned channels = 4U;
     constexpr std::array weights{0.25F, -0.5F, 0.125F, 1.0F};

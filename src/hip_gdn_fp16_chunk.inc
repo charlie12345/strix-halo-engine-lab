@@ -47,6 +47,19 @@ inline unsigned revision() {
     return value;
 }
 inline const char* identity() { return revision() == 3U ? "qwen-gdn-fp16-chunk rev 3" : "qwen-gdn-fp16-chunk rev 2"; }
+inline bool scan_history_requested() {
+    static const bool on = strix::envcfg::flag("STRIX_PREFILL_GDN_SCAN_HISTORY", false, strix::EnvFlagMatch::exact);
+    return on;
+}
+inline bool projection_conv_requested() {
+    static const bool on = [] {
+        std::optional<bool> projection;
+        if (const char* value = strix::envcfg::text("STRIX_QPF2K_GDN_PROJECTION_CONV"); value && *value)
+            projection = strix::envcfg::parse_flag(value, false);
+        return projection_tile::projection_requested(projection, scan_history_requested());
+    }();
+    return on;
+}
 typedef _Float16 h16x16 __attribute__((ext_vector_type(16)));
 typedef float f32x8 __attribute__((ext_vector_type(8)));
 typedef unsigned u32x4 __attribute__((ext_vector_type(4)));
@@ -655,8 +668,7 @@ void launch_gdn_fp16_chunk_conv_fast(GdnPrefillRows rows, std::uint32_t count, f
     const auto edge_width = (2U * key_heads + value_heads) * kD;
     const Conv prep_conv = projection_edges ? Conv{conv_state, conv_weights, conv_kind, projection_edges, edge_width} : conv;
     enqueue_gdn_fp16_chunk_prep(scratch, rows, count, prep_conv, key_heads, value_heads, epsilon, stream, projection_edges != nullptr);
-    static const bool scan_history = strix::envcfg::flag("STRIX_PREFILL_GDN_SCAN_HISTORY", false, strix::EnvFlagMatch::exact);
-    if (projection_edges && x16 && scan_history) {
+    if (projection_edges && x16 && scan_history_requested()) {
         enqueue_gdn_fp16_chunk_scan<Storage>(scratch, rows, count, state, conv, key_heads, value_heads, stream,
             ProjectedHistoryEpilogue<Epilogue>{epilogue, prep_conv, conv_state});
         if (hipGetLastError() != hipSuccess) throw std::runtime_error("GDN fp16 chunk: scan with history launch failed");

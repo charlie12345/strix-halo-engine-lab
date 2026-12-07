@@ -1,8 +1,15 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 
 namespace strix::ops::recur::gdn_projection_tile {
+
+// The scan can publish history from the projection tile's retained halo.
+// An explicit projection setting still controls whether the halo exists.
+[[nodiscard]] constexpr bool projection_requested(std::optional<bool> projection, bool scan_history) noexcept {
+    return projection.value_or(scan_history);
+}
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #define STRIX_GDN_TILE_HD __host__ __device__

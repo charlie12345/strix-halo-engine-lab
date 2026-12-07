@@ -5052,15 +5052,21 @@ inline OptimizationProfileResolution resolve_capability_profile(
         const auto tier = lever_tier(options.product_profile.profile);
         // H32 grouped rows use their own activation trait with the same basis as wave decode.
         const bool h32 = qwen_packs::has_h32_experts(info);
-        bool kquant_experts = !h32, any_expert = false;
+        // The prompt envelope's weight sets (moe_q4k_a8_contract.hpp prompt_envelope_supported): every layer a K-quant
+        // triplet, or every layer Q4_K gate/up with a Q5_1 down (the f16x Q5_1 down body; FP16 products and FP32 slot
+        // dots only, so no BF16 code operand or BF16 slot image on such a file).
+        bool kquant_set = !h32, q51_set = !h32, any_expert = false;
         for (const auto& t : manifest.tensors) {
             const bool gate_up = t.name.ends_with(".ffn_gate_exps.weight") || t.name.ends_with(".ffn_up_exps.weight");
             const bool down = t.name.ends_with(".ffn_down_exps.weight");
             if (!gate_up && !down) continue;
             any_expert = true;
-            kquant_experts = kquant_experts && (gate_up ? (t.ggml_type == 12U || t.ggml_type == 13U) :
+            kquant_set = kquant_set && (gate_up ? (t.ggml_type == 12U || t.ggml_type == 13U) :
                 (t.ggml_type == 12U || t.ggml_type == 13U || t.ggml_type == 14U));
+            q51_set = q51_set && t.ggml_type == (gate_up ? 12U : 7U);
         }
+        const bool q51_down_envelope = q51_set && !kquant_set;
+        const bool kquant_experts = kquant_set || q51_set;
         const bool prefill_master_off = options.prefill_exact_fp16 ||
             strix::envcfg::flag("STRIX_PREFILL_EXACT_FP16", false, strix::EnvFlagMatch::exact);
         const bool code_requested = qwen_lever::prompt_moe_bf16_code_requested(options.prompt_moe_bf16_code_request,
@@ -5097,11 +5103,11 @@ inline OptimizationProfileResolution resolve_capability_profile(
         options.prompt_moe_wmma = tier_admits_wmma && options.prompt_grouped_moe;
         options.prompt_moe_wmma_auto_selected = options.prompt_moe_wmma && auto_wmma && !operand_requested && !h32;
         options.prompt_moe_components = qwen_lever::prompt_moe_components(options.prompt_moe_wmma,
-            code_requested && !prefill_master_off && !h32, tier);   // BF16 codes: K-quant only
-        if (options.prompt_moe_wmma && compact_activation_requested)
+            code_requested && !prefill_master_off && !h32 && !q51_down_envelope, tier);   // BF16 codes: K-quant down only
+        if (options.prompt_moe_wmma && compact_activation_requested && !q51_down_envelope)
             options.prompt_moe_components |= strix::kFastPrefillMoeKQuantBf16Activation;
         options.prompt_moe_wmma_bf16 = options.prompt_moe_wmma && options.prompt_moe_wmma_bf16_request &&
-            !prefill_master_off && !h32;
+            !prefill_master_off && !h32 && !q51_down_envelope;
         const bool fast_gate = mode == qwen_lever::Mode::fast && qwen_fast_gate_v2(model);
         const bool eight_heads_auto = !options.prompt_qsa_eight_heads_request.has_value() &&
             qwen_lever::prompt_qsa_eight_heads_auto(tier, fast_gate);
@@ -5115,6 +5121,7 @@ inline OptimizationProfileResolution resolve_capability_profile(
             result.prompt_capability_receipt += options.prompt_moe_wmma ?
                 (h32 ? (tier == qwen_lever::Tier::turbo ? " moe_wmma=h32-iq4-nl-f16-turbo-unqualified" :
                                                         " moe_wmma=h32-iq4-nl-f16-fast-unqualified") :
+                       q51_down_envelope ? (auto_wmma ? " moe_wmma=q4k-q51-f16-fast-auto-8k" : " moe_wmma=q4k-q51-f16-fast-unqualified") :
                        auto_wmma ? " moe_wmma=kquant-f16-fast-auto-8k" : " moe_wmma=kquant-f16-fast-unqualified") :
                 tier_admits_wmma ? " moe_wmma=declined-no-grouped-moe" : " moe_wmma=declined-tier";
         if (code_requested)

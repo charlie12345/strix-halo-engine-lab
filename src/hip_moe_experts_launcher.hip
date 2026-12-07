@@ -4171,6 +4171,9 @@ void moe_experts_known_prefill_exact_rows_launch(std::span<const ExecutionDispat
     }
     p.w4a4 = prompt_w4a4_image(config, rows.front().resources->model_weights, p);
     prompt_h32_image(config, rows.front().resources->model_weights, p);
+    // The operand is part of the admission (the Q5_1 down triplet has no BF16 code operand): set it before selecting.
+    if (config.prompt_kquant_bf16_code)
+        p.operand = moe_q4k_a8::known_rows::KQuantPromptOperand::Bf16CodeScale;
     if (!kquant_prompt_selected(config, p)) { exact_known_rows_enqueue(config, x, count, 0U); return; }
     const auto stream = hip_execution_stream();
     check_hip(hipPeekAtLastError(), "prompt MoE WMMA stale error");

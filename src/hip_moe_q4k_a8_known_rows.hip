@@ -3663,10 +3663,15 @@ static void kquant_prompt_tap(const KQuantPromptRows& p,const PrefillRows& v,uns
 }
 bool kquant_prompt_supported(const KQuantPromptRows& p) noexcept {
     const bool h32=moe_core::h32::paired(p.gate_type,p.up_type,p.down_type);
-    const bool weights=h32 ? p.intermediate<=max_rows && p.top_k<=max_top_k :
-        kquant_f16_weights_supported(p.gate_type,p.up_type,p.down_type);
-    return weights&&!(h32&&p.compact_rawdots)&&
-        kquant_f16_geometry_supported({p.hidden,p.intermediate,p.experts,p.top_k})&&p.intermediate%64U==0U&&
+    const Geometry g{p.hidden,p.intermediate,p.experts,p.top_k};
+    // Q4_K gate/up + Q5_1 down runs the f16x Q5_1 down body (enqueue_prefill form 3): FP16 products and FP32 slot dots
+    // only, and a W4A4 image only when it owns the down too (moe_q4k_a8_contract.hpp prompt_q51_down_weights).
+    const bool q51=!h32&&prompt_q51_down_weights(p.gate_type,p.up_type,p.down_type);
+    const bool weights=h32 ? p.intermediate<=max_rows && p.top_k<=max_top_k && kquant_f16_geometry_supported(g) :
+        q51 ? prompt_envelope_supported(p.gate_type,p.up_type,p.down_type,g)&&!p.compact_rawdots&&
+              p.operand==KQuantPromptOperand::F16Product&&(!p.w4a4||p.w4a4->down_a4) :
+        prompt_envelope_supported(p.gate_type,p.up_type,p.down_type,g);
+    return weights&&!(h32&&p.compact_rawdots)&&p.intermediate%64U==0U&&
         p.top_k<=q51_known_rows::prefill_max_top_k&&p.rows>=16U&&p.rows%8U==0U&&p.gate&&p.up&&p.down&&
         p.input.base&&p.routes.base&&p.route_weights.base&&p.output.base&&p.input.stride>=2ULL*p.hidden&&
         p.output.stride>=2ULL*p.hidden&&p.routes.stride>=4ULL*p.top_k&&p.route_weights.stride>=4ULL*p.top_k&&

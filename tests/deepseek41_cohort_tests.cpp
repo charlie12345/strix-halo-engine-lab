@@ -44,6 +44,7 @@ void enqueue_host_d2h_copy(void* mapped_host, const void* device, std::size_t by
 namespace {
 
 namespace ds = strix::deepseek41::serve;
+namespace sv = strix::serve;
 using strix::serve::CohortDecoder;
 using strix::serve::CohortLaneStore;
 using strix::serve::CohortRequest;
@@ -585,7 +586,6 @@ void test_capture_position() {
 }
 
 namespace dsp = strix::ds41::dspark;
-namespace sv = strix::serve;
 
 dsp::Draft synthetic_draft(Rows history, std::uint32_t anchor) {
     const auto position = history.size();

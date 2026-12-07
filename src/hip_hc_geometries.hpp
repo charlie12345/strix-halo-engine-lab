@@ -56,4 +56,15 @@ static_assert(splitk_launcher(true, false, FlashNext::hidden, FlashNext::streams
                   !splitk_launcher(false, true, Qwen4::hidden, Qwen4::streams, Qwen4::rank),
               "split-K HC admission: fast path always, eager rows geometry only with its lever");
 
+// Injection weights a wide HC rows step takes (ggml type: 0 = FP32, 8 = Q8_0). The Fast wide forms read FP32
+// injection rows in place; the prompt-only WMMA forms also take a Q8_0 injection, expanded to FP32 per call
+// (hcw_injection_f32 into the scratch the prefill owner reserves for a prompt-only WMMA geometry). A Q8_0 injection
+// therefore declines only the Fast forms, never the prompt WMMA forms its own admission (hc_prompt_wmma_rows) accepts.
+constexpr bool wide_injection(bool fast_path, bool has_injection, std::uint32_t ggml_type) noexcept {
+    return !has_injection || ggml_type == 0U || (!fast_path && ggml_type == 8U);
+}
+static_assert(wide_injection(true, false, 8U) && wide_injection(true, true, 0U) && !wide_injection(true, true, 8U) &&
+                  wide_injection(false, true, 0U) && wide_injection(false, true, 8U) && !wide_injection(false, true, 2U),
+              "wide HC injection: FP32 everywhere, Q8_0 on the prompt WMMA forms only");
+
 }  // namespace strix::hc_geometries

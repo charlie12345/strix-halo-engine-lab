@@ -5,6 +5,7 @@
 #include "core/hc_core.hpp"
 #include "core/hc_geometry.hpp"
 #include "glm/common/glm_math.hpp"
+#include "hip_hc_geometries.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark.hpp"
 #include "strix/model/bind.hpp"
 #include "strix/model_data/qwen3_8_flash_next.hpp"
@@ -55,6 +56,23 @@ int main() {
         const float ss = (x < 0.0F ? -x : x) * 977.0F;
         same(hc::DeclaredArithmetic::rstd(ss, 5120U, 1.0e-6F), ds::rstd_of(ss, 5120U, 1.0e-6F), "rstd/dspark", i);
         same(hc::DeclaredArithmetic::rstd(ss, 4096U, 1.0e-6F), glm::inv_sqrt(ss / static_cast<float>(4096U) + 1.0e-6F), "rstd/glm", i);
+    }
+    // Wide HC injection admission over the described geometries: the Qwen4 geometry is prompt-only WMMA (never Fast),
+    // so its default Q8_0 injection keeps the prompt WMMA forms; the Flash Next geometry is Fast and keeps FP32 only.
+    namespace geo = strix::hc_geometries;
+    using Q4 = geo::Qwen4;
+    using FN = geo::FlashNext;
+    const bool q4_fast = geo::fast(Q4::hidden, Q4::streams, Q4::rank);
+    const bool fn_fast = geo::fast(FN::hidden, FN::streams, FN::rank);
+    const auto expect = [](bool ok, const char* what) {
+        if (!ok) { ++failures; std::fprintf(stderr, "wide injection: %s\n", what); }
+    };
+    expect(!q4_fast && geo::prompt_wmma(Q4::hidden, Q4::streams, Q4::rank), "Qwen4 is a prompt-only WMMA geometry");
+    expect(fn_fast, "Flash Next is a Fast geometry");
+    for (std::uint32_t type = 0; type < 16U; ++type) {
+        expect(geo::wide_injection(q4_fast, false, type) && geo::wide_injection(fn_fast, false, type), "no injection admits");
+        expect(geo::wide_injection(q4_fast, true, type) == (type == 0U || type == 8U), "Qwen4 prompt WMMA: FP32 or Q8_0");
+        expect(geo::wide_injection(fn_fast, true, type) == (type == 0U), "Fast forms: FP32 only");
     }
     if (failures != 0) return 1;
     std::puts("hc geometry tests PASS");

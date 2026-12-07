@@ -5869,7 +5869,8 @@ bool wide_hyper_rows(const PreparedHyperRows& prepared, const HipHyperMixLaunche
         !(fast_path ? config.splitk_projection && config.lane_chain_output : hc_prompt_wmma_rows(prepared, config)) ||
         config.hc_count != kWideStreams || config.hidden_size % (32U * kWideOutputWaves) ||
         config.hc_count > kWideProjectionOutputs || prepared.count != kWindowRows ||
-        (prepared.first.inject_runtime && prepared.first.inject_manifest->ggml_type != 0U))
+        !strix::hc_geometries::wide_injection(fast_path, prepared.first.inject_runtime != nullptr,
+            prepared.first.inject_runtime ? prepared.first.inject_manifest->ggml_type : 0U))
         return false;
     const auto& rows = prepared.rows;
     const auto at = [](const auto* pointer) { return reinterpret_cast<std::uintptr_t>(pointer); };

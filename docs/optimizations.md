@@ -1124,7 +1124,7 @@ Produces the FP16 down operand image once; reduces CSR/prologue work and moves t
 
 On the K-quant grouped prefill envelope, the opt-in `STRIX_PREFILL_MOE_BF16_CODE=1` operand writes the DA16 image directly from the gate/up epilogue in BF16. Down reads the CSR-ordered image and can write compact BF16 slots for the ordered merge. FAST and TURBO can select this operand. With DA16 off or unavailable, the code operand reads the per-row activation buffer and `STRIX_PREFILL_MOE_BF16_CODE_ACTIVATION` selects its storage precision.
 
-On the HIP K-quant grouped prompt route, `--prefill-moe-kquant-bf16-activation 1` or `STRIX_PREFILL_MOE_KQUANT_BF16_ACTIVATION=1` selects the TURBO candidate `moe-kquant-bf16-activation-v1`. FP16 gate/up stores SwiGLU in packed BF16 by token, route slot and feature. The BF16 code-scale down consumes it directly, bypassing the slot maximum and DA16 conversion. The candidate uses the loaded Q4_K or Q5_K gate/up and Q4_K, Q5_K or Q6_K down tensors. The switch defaults to 0. Gate v2 and device timing are pending.
+On the HIP K-quant grouped prompt route, `--prefill-moe-kquant-bf16-activation 1` or `STRIX_PREFILL_MOE_KQUANT_BF16_ACTIVATION=1` selects the TURBO candidate `moe-kquant-bf16-activation-v1`. FP16 gate/up stores SwiGLU in packed BF16 by token, route slot and feature. The BF16 code-scale down consumes it directly, bypassing the slot maximum and DA16 conversion. The candidate uses the loaded Q4_K or Q5_K gate/up and Q4_K, Q5_K or Q6_K down tensors. The switch defaults to 0 after Qwen4 TURBO prefill took 3.7% longer at 8K and 4.1% longer at 32K on gfx1151. Gate v2 is pending.
 
 - **Preconditions:** Production Q4_K/Q5_K gate/up, supported down type and fast FP16 prefill tunes 80/82; DA16 uses the admitted gate/up output image.
 - **Automatic selection:** Injected defaults are filtered per GSQ owner for all controlled readers, including DA16/ROUTE; explicit environment values are preserved. Explicit ROUTE is rejected until separately qualified; explicit `STRIX_QPF2K_MOE_DA16=1` runs the GSQ form on the GSQ FP16 prefill (the last gate/up tile writes the same FP16 halves the down would convert, the down stages them as a copy: same bytes; diagnostic tunes 256/512/1024 keep the base down).
@@ -1879,7 +1879,7 @@ Unset (= 2) cones every trailing step that touches no session state and no step 
 
 The final block of a prompt keeps its head, and the head runs only on the logit rows (the last row). The final hyper mix before it feeds nothing else, so it now runs on the trailing rows only, through the same full-T entry and therefore with the same per-row arithmetic. The last layer's MoE and MLP injection are not coned: the MTP predictor builds one cache row from the tap of every prompt row.
 
-- **Preconditions:** A tiled prefill block that keeps its head (the final block), whole 8-row tiles and more than STRIX_PREFILL_FINAL_CONE_ROWS rows (default 128; the HIP hyper-mix entry needs at least 16). The MTP predictor reads the tap (last MLP injection) of every prompt row, so the last layer's MoE and injection still run on all rows; only the final mix, read by the head alone, is coned. =2 (opt-in, host-test evidence only) also cones every other trailing step that touches no session state and has no step observer.
+- **Preconditions:** The final tiled prefill block keeps its head, uses whole 8-row tiles and exceeds `STRIX_PREFILL_FINAL_CONE_ROWS` (128 by default). Value `2` restricts every trailing stateless, unobserved step to the needed rows. An MTP tap or a detached-step hook limits it to the final mix. Value `1` always limits it to the final mix. At 8K on gfx1151, Qwen4 TURBO saved 33 ms with identical logits.
 - **Automatic selection:** On when unset; `=0`, `--baseline`, `STRIX_QPF2K_DEFAULTS=0` and the GSQ profile run every row; `--print-effective-config` reports it under `long_context_items`. Persistent state is unchanged, so the value stays out of the prefix/session cache namespace.
 - **Fallback notice:** Headless blocks, blocks of at most `STRIX_PREFILL_FINAL_CONE_ROWS` rows, blocks with a row tail and telemetry runs execute every row. `STRIX_PREFILL_TIMING=1` prints the coned steps and rows.
 - **Exactness evidence:** Exact: plain default command, same binary on/off: prefill logits byte-identical with the token at 8K (five arms) and, at 32K, the full logits of the prefill and of 48 MTP decode steps byte-identical with the tokens. A first form that ran the final mix through the 8-row tile entry was rejected: its prefill logits differed (up to 0.0044) because the full-T entry uses the FP16-output route.
@@ -6136,13 +6136,13 @@ End to end, same binary with the route off and on: 8K prefill -2.3 %, 32K prefil
 
 OFF: `STRIX_QPF2K_HC_RECOMPUTE_NORM=0`; restart. `=1` also admits the route with the lane-chain output forms, which
 were not measured and therefore keep the image by default. Unsupported sites retain the image.
-Qwen4 admits the shared pipeline as an explicit prefill candidate. Set
-`STRIX_QPF2K_HC_RECOMPUTE_NORM=1` and `STRIX_PREFILL_HC_INJECT_NORM=1` at process startup on the FP16 WMMA prefill
-route with OUT16 and qpf2k projection bit 3. The projection preserves the ascending WMMA K16 order and the
+Qwen4 defaults to recompute in HIP TURBO with inject+norm, FP16 WMMA operands, OUT16 and qpf2k projection bit 3.
+Use `STRIX_QPF2K_HC_RECOMPUTE_NORM=0` to restore the normalized image or `=1` to request recompute explicitly on an
+eligible OUT16 route. The projection preserves the ascending WMMA K16 order and the
 epilogue rebuilds the two pinned multiplies from the BF16 stream and its RMS inverse. Page-aligned input pitches
 use a non-aliasing BF16 mirror in the normalized workspace. Both the CLI and the server use the known-prompt
-launcher. The BF16 code and INT8 HC down variants retain their existing paths. Qwen4 device identity and timing
-qualification are pending, and its default stays off.
+launcher. The BF16 code and INT8 HC down variants retain their existing paths. On gfx1151 with the same TURBO HC
+route, recompute reduced 8K prefill from 2548 to 2355 ms and 32K from 10819 to 9950 ms, with identical logits.
 
 See [admission, lifetime, resources and the native ticket](engine/prefill/hc-normalized-recompute.md).
 

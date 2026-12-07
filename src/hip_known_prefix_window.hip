@@ -1640,6 +1640,7 @@ struct HipKnownPrefixWindow::Impl {
         hyper_config.fast_prefill_wmma=(config.fast_prefill_components & kFastPrefillHc) != 0U ||
             capability_f16(kFastPrefillCapHc);
         hyper_config.prefill_q8_bf16 = capability_f16(kFastPrefillCapHc) && capability_f16(kFastPrefillCapQ8Bf16);
+        hyper_config.prefill_hc_recompute_default = prefill.has_value() && config.prefill_hc_recompute_default;
         if (capability_f16(kFastPrefillCapHcDownI8) && hyper_config.fast_prefill_wmma) {
             HipLaunchScope launch_scope(scope);
             hyper_config.prefill_down_i8 = prepare_hyper_mix_down_i8(resources, hyper_config, prefill->logical_rows);
@@ -3198,6 +3199,7 @@ struct HipKnownPrefixWindow::Impl {
             member.config.fast_prefill_components == config.fast_prefill_components && member.config.dense_a8 == config.dense_a8 &&
             member.config.qsa_fast_int8 == config.qsa_fast_int8 &&
             member.config.capability_prefill_f16 == config.capability_prefill_f16 &&
+            member.config.prefill_hc_recompute_default == config.prefill_hc_recompute_default &&
             config.prefill_projections.empty() && member.config.prefill_projections.empty();
     }
     std::vector<KnownWindowResult> execute_segments(std::span<const PrefillSegment> requests, bool stage_ple) {

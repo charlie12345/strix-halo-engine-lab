@@ -143,9 +143,8 @@ model-kernel src/hip_minimax_moe.hip 6
 model-kernel src/hip_minimax_msa.hip 7
 model-kernel src/hip_moe_experts_launcher.hip 28
 model-kernel src/hip_ple_launcher.hip 12
-model-kernel src/hip_qpf2k_hc.inc 8
+model-kernel src/hip_qpf2k_hc.inc 6
 model-kernel src/hip_qpf2k_hc_inverse_reuse.inc 1
-model-kernel src/hip_qpf2k_hc_out16.inc 1
 model-kernel src/hip_qsa_cohort_part2.inc 12
 model-kernel src/hip_qsa_fast_prefill.inc 13
 model-kernel src/hip_qsa_fast_prefill_kv_pair.inc 2

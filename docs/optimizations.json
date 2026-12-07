@@ -94,10 +94,10 @@
     "engine": "qwen",
     "name": "HC normalized recompute",
     "flag_or_env": "STRIX_QPF2K_HC_RECOMPUTE_NORM",
-    "default": "FlashNext: ON with the WMMA HC output (auto). Qwen4: explicit =1 with OUT16.",
-    "exact": "FlashNext: bitwise; native fixtures compare every written byte and logits match at 8K and 32K. Qwen4 keeps the pinned two-multiply expression; device qualification pending.",
-    "gain": "HC step of 8,192 rows 8.29 -> 7.19 ms (-13 %) with the mirrored 20480-byte stream pitch, 8.33 -> 6.12 ms with a non-aliasing pitch; 8K prefill -2.3 %, 32K -2.1 %.",
-    "preconditions": "Uniform BF16 rows, FP32 norm weights and prefetched qpf2k projection. FlashNext H2560/S4/rank320: OUT16 or explicit 32-row output3. Qwen4 H2048/S4/rank256: explicit OUT16 with FP16 operands; enable hc_inject_norm for the folded producers. Restart.",
+    "default": "FlashNext: ON with the WMMA HC output (auto). Qwen4: ON for eligible HIP TURBO prompt rows with inject+norm, FP16 operands and OUT16.",
+    "exact": "Bitwise in the measured routes. Native fixtures compare written bytes and 8K and 32K logits match on FlashNext and Qwen4 TURBO.",
+    "gain": "FlashNext 8K prefill -2.3%, 32K -2.1%. Qwen4 HIP TURBO on gfx1151: 8K 2548 to 2355 ms, 32K 10819 to 9950 ms with the same HC route.",
+    "preconditions": "Uniform BF16 rows, FP32 norm weights and prefetched qpf2k projection. FlashNext H2560/S4/rank320: OUT16 or explicit 32-row output3. Qwen4 H2048/S4/rank256: OUT16 with FP16 operands. Restart.",
     "off_switch": "STRIX_QPF2K_HC_RECOMPUTE_NORM=0",
     "doc_anchor": "docs/optimizations.md#hc-normalized-recompute"
   ,"all_on":{"lever":"qwen_hc_recompute","class":"exact","gate":"none","engines":["qwen"],"backends":["hip"],"phase":"prefill","env":"STRIX_QPF2K_HC_RECOMPUTE_NORM","value":"1","needs":[]},
@@ -1207,7 +1207,7 @@
     "default": "2",
     "exact": "Exact: plain default command, same binary on/off: prefill logits byte-identical with the token at 8K (five arms) and, at 32K, the full logits of the prefill and of 48 MTP decode steps byte-identical with the tokens. A first form that ran the final mix through the 8-row tile entry was rejected: its prefill logits differed (up to 0.0044) because the full-T entry uses the FP16-output route.",
     "gain": "8K single node, three alternating off/on pairs: 4,764.0 / 4,752.7 / 4,727.8 ms off vs 4,707.7 / 4,717.4 / 4,677.9 ms on (means 4,748.2 vs 4,701.0 ms, -1.0 %; adjacent pairs -56 / -35 / -50 ms); 32K with 48 decode steps, one pair: 21.11 s off vs 21.00 s on (within run noise)",
-    "preconditions": "A tiled prefill block that keeps its head (the final block), whole 8-row tiles and more than STRIX_PREFILL_FINAL_CONE_ROWS rows (default 128; the HIP hyper-mix entry needs at least 16). The MTP predictor reads the tap (last MLP injection) of every prompt row, so the last layer's MoE and injection still run on all rows; only the final mix, read by the head alone, is coned. =2 (opt-in, host-test evidence only) also cones every other trailing step that touches no session state and has no step observer.",
+    "preconditions": "The final tiled prefill block keeps its head, uses whole 8-row tiles and exceeds STRIX_PREFILL_FINAL_CONE_ROWS (128 by default). Value 2 restricts trailing stateless, unobserved steps to the needed rows. An MTP tap or detached-step hook limits it to the final mix. Value 1 always limits it to the final mix.",
     "off_switch": "STRIX_PREFILL_FINAL_CONE=0",
     "doc_anchor": "docs/optimizations.md#qwen-prefill-final-cone",
     "record_rows": ["qwen3.8/one/exact/cli/prefill-8k"]

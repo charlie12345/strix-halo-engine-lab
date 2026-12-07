@@ -41,10 +41,11 @@ constexpr bool recompute_mirror_pitch(std::uint64_t stride, std::uint64_t stream
     return stride >= stream_bytes && stride % 16U == 0U && !recompute_page_pitch(stride);
 }
 
-// A geometry newly bound to recompute opts in explicitly, on the FP16 down
-// and out16 route. The fixed-layout geometry keeps its own existing policy.
-constexpr bool prompt_recompute_enabled(unsigned mode, bool out16, bool fp16_operands) noexcept {
-    return mode == 1U && out16 && fp16_operands;
+// Recompute on the FP16 down and out16 route. Auto needs a qualified default
+// for the prompt geometry and tier. Fixed-layout geometries use their own policy.
+constexpr bool prompt_recompute_enabled(unsigned mode, bool out16, bool fp16_operands,
+                                        bool qualified_default) noexcept {
+    return (mode == 1U || (mode == 2U && qualified_default)) && out16 && fp16_operands;
 }
 
 }  // namespace strix::core::hc

@@ -103,6 +103,7 @@ struct HipLauncherCatalogConfig {
     // Capability prompt WMMA families, operand and HC schedule (kFastPrefillCap* bits). They ride the unsplit
     // decode profile; only a known-prefix prefill owner reads them.
     std::uint32_t capability_prefill_f16 = 0;
+    bool prefill_hc_recompute_default = false;
     // Empty keeps the incumbent; otherwise one entry per layer for known-prefix prefill.
     std::vector<lowprec::PrefillProjectionSelection> prefill_projections;
     // HipIndexedAttentionLauncherConfig::decode_pool for the runtime's QSA launcher (plain append-only serial decode).

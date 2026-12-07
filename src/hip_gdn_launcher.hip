@@ -43,6 +43,7 @@ static_assert(strix::gdn_row_span_cohort_max_segments >= strix::kCohortOperatorM
 #include "strix/known_window_cohort.hpp"
 #include "strix/known_window_rows_binding.hpp"
 #include "hip_q8_rows_gemv.hpp"
+#include "strix/gdn_r1_input_rows.hpp"
 #include "hip_dense_f16_tiled.hpp"
 #include "core/wave_uniform.hpp"
 #include "core/f16_dense_tall.hpp"
@@ -3181,13 +3182,16 @@ void emit_gdn_recurrent_layout(const PreparedGdnLaunch& row, HipGdnRecurrentLayo
     check_hip(hipGetLastError(), "HIP GDN recurrent LDS layout launch");
 }
 
-// Dense A8 R1 input projections: every Q8_0 matrix of qkv, z, beta, alpha in one q8_rows
-// launch (the rows contract of the window and prompt sites, so R1 rows match them).
-void launch_gdn_dense_a8_inputs(const PreparedGdnLaunch& prepared, hipStream_t stream) {
+// R1 input projections in one q8_rows launch (the rows contract of the window and prompt sites, so R1 rows
+// match them). Dense A8 (a8): every Q8_0 / GSQ matrix of qkv, z, beta, alpha. Exact (!a8): the four Q8_0
+// matrices of an all-Q8_0 layer; each output keeps the leaves, FMA chain, tree and BF16-rounded store of
+// project_prefetch8_wave8_q8_bf16_to_fp32_kernel, so only the launch count changes (4 -> 1).
+void launch_gdn_r1_inputs(const PreparedGdnLaunch& prepared, bool a8, hipStream_t stream) {
     GdnInputRowsSite<1U> in{};
     std::array<std::uintptr_t, q8_rows::kMaxSegments> planes4{};
     const auto add = [&](const TensorPair& tensor, std::uint32_t outputs, float* target) {
-        if (!q8_rows::dense_a8_type(tensor.manifest->ggml_type)) return;
+        if (a8 ? !q8_rows::dense_a8_type(tensor.manifest->ggml_type) : weight_kind(tensor.manifest->ggml_type) != WeightKind::q8_0)
+            return;
         const auto m = in.segments.count++;
         in.segments.types[m] = q8_rows::segment_type(tensor.manifest->ggml_type);
         in.segments.weights[m] = reinterpret_cast<const unsigned char*>(tensor.runtime->address);
@@ -3203,8 +3207,20 @@ void launch_gdn_dense_a8_inputs(const PreparedGdnLaunch& prepared, hipStream_t s
     if (!in.segments.count) return;
     in.input[0] = reinterpret_cast<const void*>(prepared.input.address);
     in.width = prepared.hidden; in.outputs = in.segments.first[in.segments.count];
-    q8_rows::launch_resident_q8_rows(in, planes4, true, stream);
-    check_hip(hipGetLastError(), "HIP GDN dense A8 input projection launch");
+    q8_rows::launch_resident_q8_rows(in, planes4, a8, stream);
+    check_hip(hipGetLastError(), a8 ? "HIP GDN dense A8 input projection launch" : "HIP GDN R1 input projection rows launch");
+}
+
+// Exact R1 input rows: admission in include/strix/gdn_r1_input_rows.hpp (STRIX_GDN_R1_INPUT_ROWS, unset = on).
+bool gdn_r1_input_rows(const PreparedGdnLaunch& prepared, const HipGdnLauncherConfig& config, const GdnEmitTarget& target) {
+    static const bool enabled = env_flag_default_on("STRIX_GDN_R1_INPUT_ROWS");
+    const auto& t = prepared.tensors;
+    const auto q8 = [](const TensorPair& tensor) { return weight_kind(tensor.manifest->ggml_type) == WeightKind::q8_0; };
+    return gdn::r1_input_rows({.enabled = enabled, .island_ledger = target.ledger != nullptr,
+        .dense_trellis = config.dense_trellis_projections,
+        .row_form = prepared.projection_mode == ProjectionMode::prefetch8_wave8,
+        .lossy_registration = q6p::registered_count() != 0U || q6p::iu4::count() != 0U || q6p::iu4::tap_active(),
+        .hidden = prepared.hidden, .q8_0 = {q8(t.qkv), q8(t.z), q8(t.beta), q8(t.alpha)}});
 }
 
 void emit_gdn_sequence(const PreparedGdnLaunch& prepared, const HipGdnLauncherConfig& config,
@@ -3230,10 +3246,15 @@ void emit_gdn_sequence(const PreparedGdnLaunch& prepared, const HipGdnLauncherCo
     if (dense) {
         if (prepared.graph_capture || target.ledger || target.graph_status)
             throw std::invalid_argument("HIP GDN dense A8 projections run eager outside islands and graphs");
-        launch_gdn_dense_a8_inputs(prepared, target.stream);
+        launch_gdn_r1_inputs(prepared, true, target.stream);
     }
+    // Exact R1 rows: the four Q8_0 matrices in one launch, same bits as the per-tensor launches below.
+    const bool rows = !dense && gdn_r1_input_rows(prepared, config, target);
+    if (rows) launch_gdn_r1_inputs(prepared, false, target.stream);
     // Under dense A8 the Q8_0 (and GSQ dense) matrices ran above; other formats keep their R1 kernels.
-    const auto keep = [&](const TensorPair& tensor) { return !dense || !q8_rows::dense_a8_type(tensor.manifest->ggml_type); };
+    const auto keep = [&](const TensorPair& tensor) {
+        return !rows && (!dense || !q8_rows::dense_a8_type(tensor.manifest->ggml_type));
+    };
     if (keep(tensors.qkv)) launch_projection_by_kind(
         weight_kind(
             tensors.qkv.manifest->

@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1887. Undocumented: 949. Unreferenced candidates: 205.
+Switches: 1888. Undocumented: 950. Unreferenced candidates: 205.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -810,6 +810,7 @@ Removal candidates, not proven dead.
 | `STRIX_GDN_PREFILL_BF16_WORKSPACE` | flag | off | profile | `docs/optimizations.json` |
 | `STRIX_GDN_PREFILL_CHECK` | flag | off | diagnostic | `docs/optimizations.json` |
 | `STRIX_GDN_PREFILL_ROWS` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_GDN_R1_INPUT_ROWS` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_GDN_ROWS_LDS_LANE_MAJOR` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_GDN_ROW_SPAN_COLUMNS` | text | site | exact | `docs/getting-started/engine-reference.md` |
 | `STRIX_GDN_ROW_SPAN_PREPARE_GATES` | flag | off | unclassified | `docs/decisions/decision-register.md` |

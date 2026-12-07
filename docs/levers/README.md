@@ -1386,7 +1386,7 @@ Removal candidates, not proven dead.
 | `STRIX_MOE_EXPERT_GEMM` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_MOE_GATEUP_CHUNK` | text | site | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_MOE_GROUPED_WHOLE_EXPERT` | flag | off | unclassified | **UNDOCUMENTED** |
-| `STRIX_MOE_H32_DECODE_STAGE` | flag | off | turbo | `docs/optimizations.md` |
+| `STRIX_MOE_H32_DECODE_STAGE` | flag | on | turbo | `docs/optimizations.md` |
 | `STRIX_MOE_HIP_EXPERT_TILE_PLAN` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_MOE_I4_CHAIN` | text | site | unclassified | `docs/minimax-grouped-prefill.md` |
 | `STRIX_MOE_I4_CHAIN_GSAVE` | text | site | unclassified | `docs/minimax-grouped-prefill.md` |

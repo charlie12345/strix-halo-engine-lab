@@ -4791,7 +4791,9 @@ inline Options parse_options(
         if (v != "0" && v != "1") throw std::invalid_argument("STRIX_QWEN_MOE_WAVE_PAIR must be 0 or 1");
         options.moe_wave_pair_request = v == "1";
     }
-    options.moe_h32_stage_request = strix::envcfg::flag("STRIX_MOE_H32_DECODE_STAGE", false);
+    // Default on (H32 packs, TURBO, wave rows): receipt k-h32fix2 t1r2 (cluster1, Qwen4 35B-A3B H32 C1 TURBO 256,
+    // same binary): decode 8119 / 7978 ms -> 7178 / 7168 ms, ids identical (also with the wave pair). =0 off.
+    options.moe_h32_stage_request = strix::envcfg::flag("STRIX_MOE_H32_DECODE_STAGE", true);
     // The capability prompt route is on by default (with or without a drafter bundle; the bundle's verify window is
     // that route's window); STRIX_QWEN_PROMPT_CAPABILITY=0 turns it off. The resolver still admits it only for a
     // contract whose rows families qualify (capability_prompt_candidate); the qualified Flash Next content never enters.

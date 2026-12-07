@@ -78,6 +78,24 @@ struct MiniResidentGqaBackend : Base {
         );
     }
 
+#if !defined(__HIPCC__)
+    std::optional<Status> try_wide_grouped_linear(unsigned width, unsigned rows,
+        std::span<const tensor_projection::Image::InputProjection> members, unsigned projected) const {
+        if (rows <= lowprec::kTensorW6SmallRows) return std::nullopt;
+        if (!tensor_layer || !tensor_workspace || integer_dense) {
+            tensor_projection::trace_wide_projection(rows, "no-tensor-image");
+            return std::nullopt;
+        }
+        std::array<const tensor_projection::Image*, lowprec::kTensorAttentionGroupMax> images{};
+        if (projected > images.size() || projected > members.size()) return std::nullopt;
+        for (std::size_t i = 0U; i < projected; ++i)
+            if (const auto* matrix = std::get_if<weight::ResidentMatrixView>(&members[i].projection.weights))
+                images[i] = MiniTargetTensorWeights::find(*tensor_layer, *matrix);
+        return tensor_projection::Image::project_attention_bands(width, rows, std::span(images).first(projected),
+            members, *tensor_workspace, this->stream);
+    }
+#endif
+
 #if defined(__HIPCC__)
     // The output stage's store tail on a resident SP4 output projection (enqueue_prepared_gqa_output_tail): the one
     // launch core::try_enqueue_resident_sp4_row_tail makes for the list linear() would launch, with the bits of

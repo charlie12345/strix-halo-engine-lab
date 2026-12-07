@@ -86,6 +86,8 @@ SITE_TIERS = {
     "STRIX_GLM_SERVE_G2_PRICE_SEED": "operational",
     # docs/optimizations.md: default-on schedule on native HIP TURBO H32 packs (=0 off).
     "STRIX_MOE_H32_DECODE_STAGE": "turbo",
+    # docs/optimizations.md: the CUDA GQA batch requires the TURBO W8A8 row-band image.
+    "STRIX_CUDA_GQA_WIDE_PROJECTION_BATCH": "turbo",
     "STRIX_HC_LOADS_AHEAD": "exact",
     "STRIX_MOE_WAVE_AHEAD": "exact",
 }

@@ -274,6 +274,46 @@ void exercise(lp::Operand weights, unsigned k, lp::DeviceCaps caps, cudaStream_t
                 cudaErrorInvalidValue, name + ": refuses an unaligned activation image");
     require(gpu::enqueue_row_weight_band(band, args_for(33U), stream, lp::RowWeightEpilogue::bf16_softcap, 0.0F) ==
             cudaErrorInvalidValue, name + ": refuses a softcap epilogue without a cap");
+
+    if (!int8) {
+        for (const bool pdl : {false, true}) {
+            check(gpu::prepare_row_weight_band(weights, k, 0U, pdl, band));
+            for (const unsigned rows : {33U, 65U, 511U}) {
+                auto first = args_for(rows);
+                auto second = first;
+                second.a.data = da.data + k;
+                second.a.scales = da_scales.data + 1U;
+                second.n -= 11U;
+                const auto expected_first = run([&] {
+                    return gpu::enqueue_row_weight_band(band, first, stream, lp::RowWeightEpilogue::raw, 0.0F);
+                });
+                const auto expected_second = run([&] {
+                    return gpu::enqueue_row_weight_band(band, second, stream, lp::RowWeightEpilogue::raw, 0.0F);
+                });
+                require(expected_first != expected_second, name + ": batch negative control");
+                Device<float> second_output(max_rows * pitch);
+                std::vector<float> actual_second(max_rows * pitch, canary);
+                second_output.put(actual_second);
+                second.output.data = second_output.data;
+                require(gpu::bind_row_weight_band_args(band, first) && gpu::bind_row_weight_band_args(band, second),
+                        name + ": bind e4m3 batch members");
+                const auto bm = lp::tensor_w8a8_band_rows(rows, n, 0U);
+                const auto m_tiles = (rows + bm - 1U) / bm;
+                const auto blocks = [m_tiles](std::size_t cols) {
+                    return m_tiles * static_cast<unsigned>((cols + lp::kTensorW8A8BandCols - 1U) /
+                                                           lp::kTensorW8A8BandCols);
+                };
+                const auto first_end = blocks(first.n), total = first_end + blocks(second.n);
+                const gpu::detail::RowBandBatch batch{{{first, first_end, m_tiles}, {second, total, m_tiles}}};
+                const auto actual_first = run([&] { return gpu::enqueue_fp8_row_band_batch(batch, total, bm, band.pdl, stream); });
+                second_output.get(actual_second);
+                require(std::memcmp(actual_first.data(), expected_first.data(), actual_first.size() * sizeof(float)) == 0 &&
+                        std::memcmp(actual_second.data(), expected_second.data(), actual_second.size() * sizeof(float)) == 0,
+                        name + ": grouped E4M3 projections preserve both input routes and all output bits and canaries");
+            }
+        }
+        std::cout << name << ": ROW_WEIGHT_BAND_BATCH PASS\n";
+    }
 }
 
 } // namespace

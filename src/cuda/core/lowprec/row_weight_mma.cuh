@@ -56,8 +56,19 @@ __device__ __forceinline__ void band_stage(std::uint8_t (*panel)[Tile::kPitch], 
     }
 }
 
-template <lp::Format Format, unsigned BM, bool Pick = false>
-__global__ void __launch_bounds__(128U) row_weight_band(const __grid_constant__ lp::GemmQArgs args, unsigned m_tiles,
+struct RowBandMember {
+    lp::GemmQArgs args;
+    unsigned end;
+    unsigned m_tiles;
+};
+
+struct RowBandBatch {
+    RowBandMember members[lp::kTensorAttentionGroupMax]{};
+};
+
+template <lp::Format Format, unsigned BM, bool Batch = false, bool Pick = false>
+__global__ void __launch_bounds__(128U) row_weight_band(
+    const __grid_constant__ std::conditional_t<Batch, RowBandBatch, lp::GemmQArgs> work, unsigned m_tiles,
                                                         lp::RowWeightEpilogue epilogue, float softcap) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     static_assert(Format == lp::Format::int8 || Format == lp::Format::fp8_e4m3);
@@ -67,8 +78,20 @@ __global__ void __launch_bounds__(128U) row_weight_band(const __grid_constant__ 
     // Rows [0, BM) of a stage hold activation codes, rows [BM, BM + 64) weight codes.
     __shared__ __align__(128) std::uint8_t ring[Tile::kStages][BM + Tile::kCols][Tile::kPitch];
     // Adjacent CTAs share one weight panel across the row tiles, so a panel is fetched from DRAM once per band.
-    const std::size_t m0 = std::size_t{blockIdx.x % m_tiles} * BM;
-    const std::size_t n0 = std::size_t{blockIdx.x / m_tiles} * Tile::kCols;
+    unsigned block = blockIdx.x;
+    const lp::GemmQArgs* member_args;
+    if constexpr (Batch) {
+        unsigned member = 0U;
+        while (blockIdx.x >= work.members[member].end) ++member;
+        if (member != 0U) block -= work.members[member - 1U].end;
+        m_tiles = work.members[member].m_tiles;
+        member_args = &work.members[member].args;
+    } else {
+        member_args = &work;
+    }
+    const auto& args = *member_args;
+    const std::size_t m0 = std::size_t{block % m_tiles} * BM;
+    const std::size_t n0 = std::size_t{block / m_tiles} * Tile::kCols;
     const unsigned warp = threadIdx.x / kWarpSize, lane = threadIdx.x % kWarpSize;
     const unsigned wm = (warp / 2U) * Tile::kWarpRows, wn = (warp % 2U) * (Tile::kCols / 2U);
     const auto* a_codes = static_cast<const std::uint8_t*>(args.a.data);
@@ -150,7 +173,7 @@ __global__ void __launch_bounds__(128U) row_weight_band(const __grid_constant__ 
     // first column needs shared storage to pass its warp picks to the second.
     HalfTile* half_tile = nullptr;
     if constexpr (Pick) {
-        static_assert(Format == lp::Format::int8);
+        static_assert(Format == lp::Format::int8 && !Batch);
         static_assert(sizeof(ring) + sizeof(HalfTile) <= 48U * 1024U);
         __shared__ HalfTile scratch;
         half_tile = &scratch;
@@ -245,7 +268,7 @@ __global__ void __launch_bounds__(128U) row_weight_band(const __grid_constant__ 
         }
     }
 #else
-    (void)args;
+    (void)work;
     (void)m_tiles;
     (void)epilogue;
     (void)softcap;
@@ -278,8 +301,9 @@ inline cudaError_t prepare_row_weight_band(lp::Operand weights, unsigned width, 
         if (width > lp::kTensorInt8DotMaxK) return cudaErrorInvalidValue;
         launch.kernels = {detail::row_weight_band<int8, 32U>, detail::row_weight_band<int8, 64U>,
                           detail::row_weight_band<int8, 128U>};
-        launch.pick_kernels = {detail::row_weight_band<int8, 32U, true>, detail::row_weight_band<int8, 64U, true>,
-                               detail::row_weight_band<int8, 128U, true>};
+        launch.pick_kernels = {detail::row_weight_band<int8, 32U, false, true>,
+                               detail::row_weight_band<int8, 64U, false, true>,
+                               detail::row_weight_band<int8, 128U, false, true>};
     } else if (weights == lp::e4m3_row_weight) {
         launch.kernels = {detail::row_weight_band<fp8_e4m3, 32U>, detail::row_weight_band<fp8_e4m3, 64U>,
                           detail::row_weight_band<fp8_e4m3, 128U>};
@@ -346,6 +370,17 @@ inline cudaError_t enqueue_row_weight_band(const RowWeightBandLaunch& launch, lp
     const auto kernel = kernels[rows == 32U ? 0U : rows == 64U ? 1U : 2U];
     return cuda_core::launch_pdl_smem_if(launch.pdl, kernel, dim3(static_cast<unsigned>(m_tiles * n_tiles)),
         dim3(detail::RowBandTile<32U>::kThreads), 0U, stream, args, static_cast<unsigned>(m_tiles), epilogue, softcap);
+}
+
+// All members in a launch keep the original band height and their own N and K extents.
+inline cudaError_t enqueue_fp8_row_band_batch(const detail::RowBandBatch& batch, unsigned blocks, unsigned band_rows,
+                                              bool pdl, cudaStream_t stream) {
+    using enum lp::Format;
+    const auto kernel = band_rows == 32U ? detail::row_weight_band<fp8_e4m3, 32U, true> :
+        band_rows == 64U ? detail::row_weight_band<fp8_e4m3, 64U, true> :
+                          detail::row_weight_band<fp8_e4m3, 128U, true>;
+    return cuda_core::launch_pdl_smem_if(pdl, kernel, dim3(blocks), dim3(detail::RowBandTile<32U>::kThreads),
+        0U, stream, batch, 0U, lp::RowWeightEpilogue::raw, 0.0F);
 }
 
 } // namespace strix::cuda::core::lowprec

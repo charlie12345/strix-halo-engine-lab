@@ -475,12 +475,35 @@ typename Backend::Status enqueue_prepared_gqa(
                                   project(Role::sink, output.sinks), project(Role::output_gate, output.gate_logits)};
     const std::array k_projections{project(Role::key, work.raw_keys), project(Role::key_taps, work.dynamic_keys)};
     const std::array v_projections{project(Role::value, work.raw_values), project(Role::value_taps, work.dynamic_values)};
-    if (!full && inputs.query == inputs.key && inputs.query == inputs.value) {
+    using Member = core::InputRowProjection<std::remove_cvref_t<decltype(q_projections[0])>>;
+    std::optional<typename Backend::Status> wide_grouped;
+    if constexpr (requires(std::span<const Member> members) {
+        backend.try_wide_grouped_linear(Shape::kHiddenWidth, rows, members, 6U);
+    }) {
+        const std::array members{
+            Member{inputs.query, q_projections[0]}, Member{inputs.query, q_projections[1]},
+            Member{inputs.query, q_projections[2]}, Member{inputs.query, q_projections[3]},
+            Member{inputs.key, k_projections[0]}, Member{inputs.value, v_projections[0]},
+            Member{inputs.key, k_projections[1]}, Member{inputs.value, v_projections[1]},
+        };
+        // A wide group writes only the six raw projection destinations. Full-attention taps retain
+        // their BF16 linear calls and finish before the first consumer, just as on the split path.
+        wide_grouped = backend.try_wide_grouped_linear(Shape::kHiddenWidth, rows,
+            std::span(members).first(full ? members.size() : 6U), 6U);
+    }
+    if (wide_grouped) {
+        if (*wide_grouped != Backend::success) return *wide_grouped;
+        if (full) {
+            if (auto status = linear(inputs.key, std::span(k_projections).last(1U)); status != Backend::success)
+                return status;
+            if (auto status = linear(inputs.value, std::span(v_projections).last(1U)); status != Backend::success)
+                return status;
+        }
+    } else if (!full && inputs.query == inputs.key && inputs.query == inputs.value) {
         const std::array all{q_projections[0], q_projections[1], q_projections[2], q_projections[3],
                              k_projections[0], v_projections[0]};
         if (auto status = linear(inputs.query, all); status != Backend::success) return status;
     } else {
-        using Member = core::InputRowProjection<std::remove_cvref_t<decltype(q_projections[0])>>;
         std::optional<typename Backend::Status> grouped;
         if constexpr (requires(std::span<const Member> members) { backend.try_grouped_linear(Shape::kHiddenWidth, members); }) {
             if (rows == 1U) {

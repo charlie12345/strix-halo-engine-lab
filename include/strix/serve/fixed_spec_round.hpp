@@ -242,9 +242,10 @@ struct FixedSpecRound {
     // The INT8 head rows the shape arm binds (profile::kCudaTensorHeadAllRows): its wide programs (32..512 rows) need
     // the INT8 band; its narrow passes keep the tier's own head. FAST: "wide" (profile::kCudaTensorHeadWideRows: the
     // BF16 head and its screen serve rows <= 16; t63 FAST C1 lost +0.6 ms draft +0.4 ms verify per round to the
-    // unscreened W8A16 pass); TURBO: "1", its default all-rows head, which already serves those rows.
+    // unscreened W8A16 pass); TURBO: "wide" too, its default all-rows head form.
     [[nodiscard]] static constexpr const char* head_all_rows_value(profile::Name tier) noexcept {
-        return tier == profile::Name::fast ? "wide" : "1";
+        (void)tier;
+        return "wide";
     }
 
     static State bind(FixedRoundArm chosen, profile::Name tier, bool hip, std::ostream* out,

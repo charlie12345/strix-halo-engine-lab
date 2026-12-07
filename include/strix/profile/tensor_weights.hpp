@@ -166,10 +166,15 @@ inline constexpr std::string_view kShortInt8HeadValue = "w8a8-short";
     if ((explicit_w8a8 || out.short_int8_head) && (hip || !lossy || formats.head != int8_row))
         throw std::invalid_argument("the W8A8 head requires CUDA INT8 weights under FAST or TURBO");
     if (explicit_w8a8 || out.short_int8_head || selected(levers.head)) out.head = formats.head;
-    // CUDA all-rows INT8 head (W8A16 up to 16 rows, per-row W8A8 above): TURBO default; FAST opt-in until gate v2
-    // passes. STRIX_CUDA_TENSOR_HEAD_ALL_ROWS=0/1 wins. Under FAST it replaces the fixed A16 head with the row band.
+    // CUDA all-rows INT8 head (W8A16 up to 16 rows, per-row W8A8 above): TURBO default in its "wide" form; FAST opt-in
+    // until gate v2 passes. STRIX_CUDA_TENSOR_HEAD_ALL_ROWS=0/1/wide wins. Under FAST it replaces the fixed A16 head.
+    // TURBO's default is "wide": the INT8 band for the rows above kTensorW8A16MaxRows and the BF16 head with its screen
+    // at and below them (RTX PRO, TURBO wide C1: median solo round 19.66 -> 18.69 ms, 4/4 loads; rows > 16 unchanged).
+    // "1" keeps the INT8 head on every row (the previous TURBO default), "0" turns the all-rows head off.
     const auto* head_all_rows_text = hip ? nullptr : environment(source, kCudaTensorHeadAllRows);
-    const bool head_wide_rows = head_all_rows_text != nullptr && head_all_rows_text == kCudaTensorHeadWideRows;
+    const bool head_all_rows_unset = head_all_rows_text == nullptr || *head_all_rows_text == '\0';
+    const bool head_wide_rows = head_all_rows_unset ? !hip && tier.profile == Name::turbo
+                                                    : head_all_rows_text == kCudaTensorHeadWideRows;
     const bool head_all_rows = !hip && (head_wide_rows ||
         envcfg::parse_flag(head_all_rows_text, tier.profile == Name::turbo, EnvFlagMatch::exact));
     if (!hip) envcfg::record(kCudaTensorHeadAllRows, envcfg::lookup_unrecorded(kCudaTensorHeadAllRows),

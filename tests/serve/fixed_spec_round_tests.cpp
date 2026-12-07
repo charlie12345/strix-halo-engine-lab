@@ -539,7 +539,7 @@ void wide_rows_head() {
     using strix::serve::ResidentHeadPolicy;
     static_assert(std::string_view(FixedSpecRound::head_all_rows_value(Name::fast)) ==
                   strix::profile::kCudaTensorHeadWideRows);
-    static_assert(std::string_view(FixedSpecRound::head_all_rows_value(Name::turbo)) == "1");
+    static_assert(std::string_view(FixedSpecRound::head_all_rows_value(Name::turbo)) == "wide");
     constexpr ResidentHeadPolicy wide{TensorWeight::int8_row, true, true, TensorActivationPolicy::by_rows, false, true};
     constexpr ResidentHeadPolicy all{TensorWeight::int8_row, true, true, TensorActivationPolicy::by_rows, false, false};
     constexpr ResidentHeadPolicy bf16{};

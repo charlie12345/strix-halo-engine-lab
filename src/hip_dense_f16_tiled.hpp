@@ -409,19 +409,40 @@ __global__ __attribute__((amdgpu_flat_work_group_size(1, TileShape<BN>::threads)
             } else return *reinterpret_cast<const Frag*>(base + TS::at(row, 16U * kt));
         };
         if constexpr (CodeScale) {
+            // Groups of NB output fragments (both K halves of each B block), a scheduling fence after each group and
+            // each block-scale FMA pinned after its two WMMAs. Before, the FMAs sank past the next stage's store and
+            // barrier, so all 16 K32 partials (128 VGPRs) lived beside the 128 accumulator VGPRs (287 VGPRs spilled,
+            // ~1 KB scratch per lane). Each element keeps its chain (two WMMAs, then one FMA by the block scale);
+            // only the order across (t, u) changes, so the bits are equal. FP32 A stages 16 more VGPRs than BF16 A
+            // across compute (247 VGPRs at NB 2 for BF16 A): it takes NB 1 (16 B-fragment VGPRs fewer, A re-read
+            // from LDS once per output fragment instead of once per pair).
+            constexpr unsigned NB = AMode == kF32 ? 1U : 2U;
+            static_assert(kNT % NB == 0U);
 #pragma unroll
-            for (unsigned u = 0; u < kNT; ++u) {
-                const unsigned col = wn * kWN + 16U * u + lane % 16U;
-                const auto b0 = __builtin_bit_cast(h16, frag(bs, col, 0U));
-                const auto b1 = __builtin_bit_cast(h16, frag(bs, col, 1U));
-                const float scale = weight_scales[buffer * BN + col];
+            for (unsigned up = 0; up < kNT; up += NB) {
+                h16 b[NB][2];
+                float scale[NB];
+#pragma unroll
+                for (unsigned v = 0; v < NB; ++v) {
+                    const unsigned col = wn * kWN + 16U * (up + v) + lane % 16U;
+                    b[v][0] = __builtin_bit_cast(h16, frag(bs, col, 0U));
+                    b[v][1] = __builtin_bit_cast(h16, frag(bs, col, 1U));
+                    scale[v] = weight_scales[buffer * BN + col];
+                }
 #pragma unroll
                 for (unsigned t = 0; t < MT; ++t) {
                     const unsigned row = wm * WM + 16U * t + lane % 16U;
-                    auto partial = operand::dot<code_form>(__builtin_bit_cast(h16, frag(as, row, 0U)), b0, {});
-                    partial = operand::dot<code_form>(__builtin_bit_cast(h16, frag(as, row, 1U)), b1, partial);
-                    acc[t][u] = operand::scale_k32(scale, partial, acc[t][u]);
+                    const auto a0 = __builtin_bit_cast(h16, frag(as, row, 0U));
+                    const auto a1 = __builtin_bit_cast(h16, frag(as, row, 1U));
+#pragma unroll
+                    for (unsigned v = 0; v < NB; ++v) {
+                        auto partial = operand::dot<code_form>(a0, b[v][0], {});
+                        partial = operand::dot<code_form>(a1, b[v][1], partial);
+                        acc[t][up + v] = operand::scale_k32(scale[v], partial, acc[t][up + v]);
+                        asm volatile("" : "+v"(acc[t][up + v]));  // the FMA retires its partial here
+                    }
                 }
+                __builtin_amdgcn_sched_barrier(0);
             }
             return;
         }

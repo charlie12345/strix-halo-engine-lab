@@ -126,7 +126,8 @@ inline Options parse(int argc, char** argv, const serve::SerialGenerationFamily&
     options.weights.preset_gate = bind_mini_serve_preset_options(native ? backend : std::string_view{},
         options.weights.tier.profile, options.dflash_off,
         generation.speculation_requested && generation.speculation == serve::CliSpeculation::off,
-        &std::cerr, options.weights.tier.env, mini_serve_preset::export_preset_switch, &kv_request).preset_gate;
+        &std::cerr, options.weights.tier.env, mini_serve_preset::export_preset_switch, &kv_request,
+        mini_explicit_weight_arm(options.weights)).preset_gate;
     if (native && !gate && !options.forced_verify_rows && !generation.tokenize_file && !options.weights.tier.profile)
         options.weights.tier.profile = profile::parse(model_data::inkling2_mini::presets::default_);
     if (!generation.tokenize_file) options.weights.tier.backend = backend;

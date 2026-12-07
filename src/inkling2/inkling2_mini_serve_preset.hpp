@@ -19,6 +19,7 @@
 // arm (kPresetGateArm), the load keeps its measured band (kMiniSp4GateDecodeBand, checked by
 // mini_preset_gate_admission): outside it the instance runs sp4t-attn with a strix-decline line; inside it a missing
 // gate pack refuses the start (no silent fallback).
+#include "strix/profile/decline.hpp"
 #include "strix/profile/serve_preset.hpp"
 #include "strix/profiles/inkling2_mini.hpp"
 #include "strix/serve/serve_switches.hpp"
@@ -147,6 +148,38 @@ enum class MiniServePreset { none, wide, turbo_wide };
                                 " is not a preset of this model (wide, turbo-wide)");
 }
 
+// The tier default refuses nothing (Preset::tier_default): an explicit weight choice that takes a role turbo-wide also
+// binds leaves it unbound, with one strix-decline/v1 line, and the TURBO column runs as it did before the default. Those
+// choices are a weight qualification arm (--qualify-q8, --qualify-weights, --qualify-decode-weights, --no-weight-q8;
+// they combine with no SP4 head arm) and an explicit STRIX_INK_LOWBIT_HEAD arm with attention roles (sp4t-attn*: one
+// format per role, turbo-wide's attention roles are its W6 tiled images). An explicit 0 or sp4t agrees with the
+// preset (explicit wins per member). The command line and the server pass the same parsed weight options, so every
+// resolution of one process (the serve factory resolves at validate, inspect and create) decides the same way.
+inline bool mini_tier_default_yields(std::string_view backend, const std::optional<profile::Name>& tier,
+                                     bool drafter_off, bool speculation_off, bool explicit_weight_arm,
+                                     const profile::Lookup& env, std::ostream* log) {
+    const auto& preset = mini_serve_preset::kPresets.front();
+    if (!preset.tier_default || !tier || *tier != preset.tier || backend != preset.backend || drafter_off ||
+        speculation_off)
+        return false;
+    const char* head = profile::environment(env, "STRIX_INK_LOWBIT_HEAD");
+    const std::string_view head_arm = head == nullptr ? std::string_view{} : std::string_view(head);
+    const bool head_roles = !head_arm.empty() && head_arm != "0" && head_arm != "sp4t";
+    if (!explicit_weight_arm && !head_roles) return false;
+    if (log != nullptr)
+        *log << profile::decline_line({.lever = std::string(profile::serve_preset::kEnv),
+                                       .requested = std::string(preset.name) + "(tier-default)",
+                                       .effective = "off",
+                                       .origin = profile::DeclineOrigin::conflict,
+                                       .regime = {},
+                                       .reason = explicit_weight_arm
+                                                     ? "an explicit weight qualification arm takes the head role"
+                                                     : "STRIX_INK_LOWBIT_HEAD=" + std::string(head_arm) +
+                                                           " takes the attention roles of the W6 images"})
+             << '\n';
+    return true;
+}
+
 // The turbo-wide sub-binder (serve_preset table), called by the dispatcher right after option parsing because it
 // binds the tier when none was requested. Inactive for any other value. Its members are exported to the process and
 // bound into `env` (the lookup the profile and the drafter read), so both read the same values.
@@ -155,11 +188,14 @@ enum class MiniServePreset { none, wide, turbo_wide };
 inline profile::serve_preset::Binding bind_mini_turbo_wide_preset(std::string_view backend,
     std::optional<profile::Name>& tier, bool drafter_off, bool speculation_off, std::ostream* log,
     profile::Lookup& env, const profile::Export& put = mini_serve_preset::export_preset_switch,
-    session::kv_precision::Request* kv = nullptr) {
+    session::kv_precision::Request* kv = nullptr, bool explicit_weight_arm = false) {
     // turbo-wide by name, or unset: the shared binder then binds it as the TURBO default on HIP (Preset::tier_default:
     // explicit --profile turbo with the drafter admitted; gfx1151 C1 97.5 / C8 212.5 vs 48.2 / 90.8 without it).
     const auto kind = mini_serve_preset_requested(env);
     if (kind == MiniServePreset::wide || (kind == MiniServePreset::none && !profile::serve_preset::requested(env).empty()))
+        return {};
+    if (kind == MiniServePreset::none && mini_tier_default_yields(backend, tier, drafter_off, speculation_off,
+                                                                  explicit_weight_arm, env, log))
         return {};
     namespace kvp = session::kv_precision;
     const std::string_view explicit_kv = kv == nullptr ? std::string_view{}
@@ -199,10 +235,11 @@ struct MiniServePresetOptions {
 inline MiniServePresetOptions bind_mini_serve_preset_options(std::string_view backend,
     std::optional<profile::Name>& tier, bool drafter_off, bool speculation_off, std::ostream* log,
     profile::Lookup& env, const profile::Export& put = mini_serve_preset::export_preset_switch,
-    session::kv_precision::Request* kv = nullptr) {
+    session::kv_precision::Request* kv = nullptr, bool explicit_weight_arm = false) {
     MiniServePresetOptions out{mini_serve_preset_requested(env)};
     if (out.kind == MiniServePreset::wide) return out;
-    const auto binding = bind_mini_turbo_wide_preset(backend, tier, drafter_off, speculation_off, log, env, put, kv);
+    const auto binding = bind_mini_turbo_wide_preset(backend, tier, drafter_off, speculation_off, log, env, put, kv,
+                                                     explicit_weight_arm);
     if (binding.active()) out.kind = MiniServePreset::turbo_wide;
     for (const auto& b : binding.levers)
         out.preset_gate |= b.source == profile::serve_preset::Source::preset && b.member.env == "STRIX_INK_LOWBIT_HEAD" &&

@@ -498,8 +498,12 @@ int main() {
         check(!cw.preset_gate && !cw.kv.has_value() && cw.receipt.empty(), "wide is untouched by the option stage");
         for (const char* rel : {"apps/inkling2_mini_cli.hpp", "src/inkling2/inkling2_mini_serve.cpp"}) {
             const auto text = source(rel);
-            check(text.find("&kv_request).preset_gate") != std::string::npos,
-                  std::string("option stage passes --kv and keeps preset_gate in ") + rel);
+            // The option stage passes --kv and the parsed weight arm (the tier default yields to it) and keeps
+            // preset_gate.
+            check(text.find("&kv_request,") != std::string::npos &&
+                      text.find("mini_explicit_weight_arm(") != std::string::npos &&
+                      text.find(")).preset_gate;") != std::string::npos,
+                  std::string("option stage passes --kv and the weight arm and keeps preset_gate in ") + rel);
         }
         const auto weights = source("src/inkling2/inkling2_mini_weight_options.hpp");
         const auto served = source("src/inkling2/inkling2_mini_serve_options.hpp");

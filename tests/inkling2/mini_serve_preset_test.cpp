@@ -145,6 +145,46 @@ int main() {
         check(kept.active && !kept.exported.contains("STRIX_SPEC_FIXED_DEPTH") &&
                   kept.receipt.find("STRIX_SPEC_FIXED_DEPTH=5(explicit)") != std::string::npos,
               "an explicit member still wins under the tier default");
+        // The tier default refuses nothing: an explicit weight qualification arm, or an explicit SP4 arm with attention
+        // roles (turbo-wide's attention roles are its W6 images), leaves it unbound and the TURBO column runs; an
+        // explicit 0 / sp4t agrees with the preset member and keeps it. The named preset is not affected.
+        {
+            const auto option_stage = [](FakeEnv& from, bool weight_arm) {
+                std::optional<prof::Name> tier = prof::Name::turbo;
+                auto lookup = from.lookup();
+                std::ostringstream log;
+                const auto o = mini::bind_mini_serve_preset_options("hip", tier, false, false, &log, lookup,
+                                                                    from.put(), nullptr, weight_arm);
+                return std::pair{o.kind, log.str()};
+            };
+            FakeEnv plain;
+            const auto [q8_kind, q8_log] = option_stage(plain, true);
+            check(q8_kind == mini::MiniServePreset::none && plain.exported.empty() &&
+                      q8_log.find("strix-decline/v1 lever=STRIX_SERVE_PRESET requested=turbo-wide(tier-default) "
+                                  "effective=off origin=conflict") != std::string::npos,
+                  "an explicit weight arm leaves the tier default unbound, with a decline line");
+            for (const char* head : {"sp4t-attn", "sp4t-attn-gate", "sp4t-attn-vo", "sp4t-attn-local"}) {
+                FakeEnv roles;
+                roles.values["STRIX_INK_LOWBIT_HEAD"] = head;
+                const auto [kind, log] = option_stage(roles, false);
+                check(kind == mini::MiniServePreset::none && roles.exported.empty() &&
+                          log.find("takes the attention roles") != std::string::npos,
+                      std::string("explicit STRIX_INK_LOWBIT_HEAD=") + head + " leaves the tier default unbound");
+            }
+            for (const char* head : {"0", "sp4t"}) {
+                FakeEnv agrees;
+                agrees.values["STRIX_INK_LOWBIT_HEAD"] = head;
+                const auto [kind, log] = option_stage(agrees, false);
+                check(kind == mini::MiniServePreset::turbo_wide && log.find("strix-decline") == std::string::npos,
+                      std::string("explicit STRIX_INK_LOWBIT_HEAD=") + head + " keeps the tier default");
+            }
+            FakeEnv named;
+            named.values[sp::kEnv] = "turbo-wide";
+            check(option_stage(named, false).first == mini::MiniServePreset::turbo_wide,
+                  "the named preset is bound by its name");
+            check(cli_shape(plain, "hip", prof::Name::turbo, false, false).active,
+                  "without a weight arm the tier default still binds");
+        }
     }
 
     // Active on HIP: every member exported with its preset value, TURBO bound, one receipt line naming all of them.

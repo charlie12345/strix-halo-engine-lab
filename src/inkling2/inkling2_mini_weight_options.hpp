@@ -247,6 +247,13 @@ inline bool mini_lowbit_head(const profile::Resolution& tier, bool hip = true) {
     return mini_lowbit_head_policy(tier, hip) != nullptr;
 }
 
+// A weight qualification arm the user named (--qualify-q8, --qualify-weights, --qualify-decode-weights, --no-weight-q8):
+// the SP4 head arm steps aside for it from the profile column and refuses it when set explicitly; the TURBO tier default
+// stays unbound next to it (mini_tier_default_yields).
+inline bool mini_explicit_weight_arm(const MiniWeightOptions& options) noexcept {
+    return options.qualify != nullptr || options.qualify_q8 || options.disable_q8;
+}
+
 // The lever's arm is a decode-only arm (the BF16 image prefills, the SP4 copies decode). From the profile column it reads
 // the governed pack beside the model and steps aside for any other requested
 // weight arm; set explicitly it is a qualification arm (STRIX_LOWBIT_PACK) that combines with no other weight arm. The
@@ -262,7 +269,7 @@ inline void apply_mini_lowbit_head(MiniWeightOptions& options, const profile::Re
         return;
     }
     const bool explicit_arm = mini_lowbit_head_explicit(*tier.find(kMiniLowBitHead));
-    const bool other_arm = options.qualify != nullptr || options.qualify_q8 || options.disable_q8;
+    const bool other_arm = mini_explicit_weight_arm(options);
     if (other_arm && !explicit_arm) return;
     if (other_arm) throw std::invalid_argument("STRIX_INK_LOWBIT_HEAD combines with no other weight arm");
     const weight::RoleStorage pack{policy->target, policy->head_target(), policy->gate_target(), policy->scope};

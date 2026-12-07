@@ -55,7 +55,7 @@ bool mall_q2_nt_selected(WeightFormat format) {
 #endif
 
 __device__ const unsigned long long iq2_grid_device[256] = {
-#include "strix/ds41_iq2_xxs_grid.inc"
+#include "strix/ggml_iq2_xxs_grid.inc"
 };
 
 void check(hipError_t status, const char* what) {

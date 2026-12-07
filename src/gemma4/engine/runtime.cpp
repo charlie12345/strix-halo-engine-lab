@@ -5,8 +5,8 @@
 #endif
 #include "deployment.hpp"
 #include "lookup.hpp"
-#include "weight/exl3/pack.hpp"
-#include "weight/exl3/format.hpp"
+#include "gemma4/exl3/pack.hpp"
+#include "gemma4/exl3/format.hpp"
 #include "gemma4/features/features.hpp"
 #include "strix/spec/draft/speculation_default.hpp"
 #include "strix/model_data/nemotron_3_5_bolt_e4b.hpp"

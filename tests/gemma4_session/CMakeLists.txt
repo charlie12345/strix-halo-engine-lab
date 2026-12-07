@@ -29,7 +29,7 @@ foreach(source engine/coordinator engine/auto_policy engine/chat_runner engine/a
     endif()
 endforeach()
 target_sources(gemma4_session_family PRIVATE "${REPO_ROOT}/src/gguf_reader.cpp"
-    "${REPO_ROOT}/src/weight/exl3/host.cpp"
+    "${REPO_ROOT}/src/gemma4/exl3/host.cpp"
     )
 target_include_directories(gemma4_session_family PUBLIC "${REPO_ROOT}/src" "${REPO_ROOT}/include")
 if(GEMMA4_SESSION_BASELINE)
@@ -50,7 +50,7 @@ if(NOT GEMMA4_SESSION_BASELINE)
             model/gguf model/description eagle/host eagle/session eagle/mtp/host eagle/mtp/session)
         target_sources(gemma4_session_family PRIVATE "${REPO_ROOT}/src/gemma4/${source}.cpp")
     endforeach()
-    target_sources(gemma4_session_family PRIVATE "${REPO_ROOT}/src/weight/exl3/pack.cpp"
+    target_sources(gemma4_session_family PRIVATE "${REPO_ROOT}/src/gemma4/exl3/pack.cpp"
         "${REPO_ROOT}/src/spec/lookup/index.cpp"
         "${REPO_ROOT}/src/spec/selector/drafting.cpp" "${REPO_ROOT}/src/spec/lookup/context_proposer.cpp" "${REPO_ROOT}/src/gemma4/engine/deployment.cpp"
         "${REPO_ROOT}/src/deploy/device.cpp" "${REPO_ROOT}/src/deploy/spec.cpp" "${REPO_ROOT}/src/deploy/plan.cpp")

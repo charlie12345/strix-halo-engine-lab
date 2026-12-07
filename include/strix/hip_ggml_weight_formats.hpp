@@ -39,16 +39,16 @@ __host__ constexpr bool supported(std::uint32_t type) { return geometry(type).el
 
 // Grid tables (llama.cpp format data, see the .inc headers).
 __device__ __constant__ inline std::uint64_t iq2s_grid[1024] = {
-#include "strix/qwen_iq2_s_grid.inc"
+#include "strix/ggml_iq2_s_grid.inc"
 };
 __device__ __constant__ inline std::uint64_t iq2xxs_grid[256] = {
-#include "strix/ds41_iq2_xxs_grid.inc"
+#include "strix/ggml_iq2_xxs_grid.inc"
 };
 __device__ __constant__ inline std::uint32_t iq3xxs_grid[256] = {
-#include "strix/qwen_iq3_xxs_grid.inc"
+#include "strix/ggml_iq3_xxs_grid.inc"
 };
 __device__ __constant__ inline std::uint32_t iq3s_grid[512] = {
-#include "strix/qwen_iq3_s_grid.inc"
+#include "strix/ggml_iq3_s_grid.inc"
 };
 
 __device__ inline float half_bits(const std::uint8_t* p) {

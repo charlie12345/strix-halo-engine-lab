@@ -31,7 +31,7 @@ struct Traits {
 using Ops = Traits::Operations;
 using namespace strix::core::integer_math;
 const unsigned long long grid[256] = {
-#include "strix/ds41_iq2_xxs_grid.inc"
+#include "strix/ggml_iq2_xxs_grid.inc"
 };
 void expect(bool ok, const char* msg) { if (!ok) throw std::runtime_error(msg); }
 int code(const Group& g, unsigned j) {

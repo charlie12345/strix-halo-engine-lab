@@ -1935,34 +1935,33 @@ template <unsigned Rows> struct QsaSplitRowsViews {
     float* deltas = nullptr;
     unsigned splits = 0, stat_stride = 0;
     bool compact_query = false, compact_output = false;
+
+    // Row trait of the shared kernels eager_selected::split_partial_grouped_kernel / split_merge_rows_kernel.
+    template <bool Int8> using Operands = QsaEagerOperands<Int8>;
+    using MergeOperands = QsaEagerOperands<false>;
+    using Image = RoundedStageImage;
+    template <bool Int8>
+    __device__ __forceinline__ Operands<Int8> operands(unsigned r, const std::uint16_t* kv) const {
+        return Operands<Int8>{ConstRoundedStageImage{query[r], compact_query}, kv};
+    }
+    __device__ __forceinline__ MergeOperands merge_operands(unsigned r) const {
+        return MergeOperands{ConstRoundedStageImage{query[r], compact_query}, nullptr};
+    }
+    __device__ __forceinline__ Image image(unsigned r) const { return Image{output[r], compact_output}; }
+    template <bool Dense>
+    __device__ __forceinline__ void after(const Image& out, const EagerGeometry& geometry, unsigned head, unsigned r,
+        unsigned feature) const {
+        if constexpr (Dense) {
+            const auto index = static_cast<std::uint64_t>(head) * geometry.head_dim + feature;
+            q8_rows::dense_a8_quantize_lane(out[index],
+                codes + r * static_cast<std::uint64_t>(geometry.attention_heads) * geometry.head_dim + index,
+                deltas + (index / 32U) * q8_rows::kDenseA8Rows + r);
+        } else {
+            static_cast<void>(out), static_cast<void>(geometry), static_cast<void>(head), static_cast<void>(r),
+                static_cast<void>(feature);
+        }
+    }
 };
-
-template <unsigned Rows, unsigned G, bool Int8>
-__global__ __launch_bounds__(G * eager_selected::SplitK::lanes) void attention_split_partial_grouped_kernel(
-    QsaSplitRowsViews<Rows> v, const std::uint16_t* kv, EagerGeometry geometry) {
-    const unsigned r = blockIdx.z;
-    eager_selected::split_partial_grouped<G>(v.selected[r], v.count[r], v.splits, blockIdx.x, blockIdx.y, geometry,
-        QsaEagerOperands<Int8>{ConstRoundedStageImage{v.query[r], v.compact_query}, kv}, v.partials[r], v.statistics[r],
-        v.stat_stride);
-}
-
-template <unsigned Rows, bool Dense>
-__global__ __launch_bounds__(eager_selected::SplitK::lanes) void attention_split_merge_rows_kernel(
-    QsaSplitRowsViews<Rows> v, EagerGeometry geometry) {
-    const unsigned head = blockIdx.x, r = blockIdx.y;
-    const QsaEagerOperands<false> operands{ConstRoundedStageImage{v.query[r], v.compact_query}, nullptr};
-    const RoundedStageImage image{v.output[r], v.compact_output};
-    const eager_selected::GatedRoundedOutput<RoundedStageImage, QsaEagerOperands<false>> epilogue{operands, image};
-    eager_selected::split_merge_head(head, v.splits, geometry, v.partials[r], v.statistics[r], v.stat_stride, epilogue,
-        QsaSoftmaxControl{}, [&](unsigned feature) {
-            if constexpr (Dense) {
-                const auto index = static_cast<std::uint64_t>(head) * geometry.head_dim + feature;
-                q8_rows::dense_a8_quantize_lane(image[index],
-                    v.codes + r * static_cast<std::uint64_t>(geometry.attention_heads) * geometry.head_dim + index,
-                    v.deltas + (index / 32U) * q8_rows::kDenseA8Rows + r);
-            } else static_cast<void>(feature);
-        });
-}
 
 // Plans and launches the grouped split-K of Rows rows; false (nothing launched) when the shape or the arenas do not
 // admit it. Partials live in the row's dedicated extent (extent[r], append_qsa_split_partials) when every row has
@@ -1993,11 +1992,11 @@ bool enqueue_attention_split_rows(QsaSplitRowsViews<Rows> v, float* const* score
         v.statistics[r] = dedicated ? extent[r] + numerators : static_cast<float*>(v.output[r]);
     }
     const auto partial = [&]<unsigned G>() {
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_split_partial_grouped_kernel<Rows, G, false>),
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(eager_selected::split_partial_grouped_kernel<G, false, QsaSplitRowsViews<Rows>>),
             dim3(geometry.kv_heads, splits, Rows), dim3(G * Plan::lanes), 0, stream, v, kv, geometry);
     };
     const auto partial_int8 = [&]<unsigned G>() {
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_split_partial_grouped_kernel<Rows, G, true>),
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(eager_selected::split_partial_grouped_kernel<G, true, QsaSplitRowsViews<Rows>>),
             dim3(geometry.kv_heads, splits, Rows), dim3(G * Plan::lanes), 0, stream, v, kv, geometry);
     };
     if (int8) {
@@ -2006,9 +2005,9 @@ bool enqueue_attention_split_rows(QsaSplitRowsViews<Rows> v, float* const* score
     } else if (group == 8U) partial.template operator()<8U>();
     else partial.template operator()<4U>();
     check_hip(hipGetLastError(), "HIP indexed-attention grouped split partial launch");
-    if (v.codes) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_split_merge_rows_kernel<Rows, true>),
+    if (v.codes) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(eager_selected::split_merge_rows_kernel<true, QsaSoftmaxControl, QsaSplitRowsViews<Rows>>),
         dim3(geometry.attention_heads, Rows), dim3(Plan::lanes), 0, stream, v, geometry);
-    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_split_merge_rows_kernel<Rows, false>),
+    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(eager_selected::split_merge_rows_kernel<false, QsaSoftmaxControl, QsaSplitRowsViews<Rows>>),
         dim3(geometry.attention_heads, Rows), dim3(Plan::lanes), 0, stream, v, geometry);
     check_hip(hipGetLastError(), "HIP indexed-attention grouped split merge launch");
     return true;

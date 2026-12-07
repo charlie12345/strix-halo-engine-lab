@@ -16,7 +16,7 @@
 #include "strix/spec/mtp/mtp_batch_window_controller.hpp"
 #include "strix/spec/mtp/hip_mtp_fast_draft.hpp"
 #include "strix/spec/mtp/hip_mtp_history_copy.hpp"
-#include "strix/hip_ple_launcher.hpp"
+#include "strix/ple_embedding_lookup.hpp"
 #include "strix/serve/cycle_receipt.hpp"
 #include "strix/session/cycle_pack.hpp"
 #include <hip/hip_runtime.h>

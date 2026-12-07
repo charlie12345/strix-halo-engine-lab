@@ -1,6 +1,6 @@
 #pragma once
 #include "gemma4/ref/target.hpp"
-#include "weight/exl3/format.hpp"
+#include "gemma4/exl3/format.hpp"
 #include "gemma4/kv/layout.hpp"
 #include <stdexcept>
 

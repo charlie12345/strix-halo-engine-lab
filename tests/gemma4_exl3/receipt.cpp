@@ -1,5 +1,5 @@
 #include "gemma4/engine/coordinator.hpp"
-#include "weight/exl3/format.hpp"
+#include "gemma4/exl3/format.hpp"
 #include "gemma4/prefill/prefill.hpp"
 #include "gemma4/prefill/attention.hpp"
 #include <iostream>

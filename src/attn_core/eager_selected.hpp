@@ -423,4 +423,28 @@ __device__ __forceinline__ void split_merge(unsigned splits, const Geometry& g, 
     }
 }
 
+// Kernels of the grouped split-K over Rows query rows of one launch (plan GroupedSplitK): the partial grid is
+// (kv_head, split, row) with G waves per block, the merge grid is (head, row) with one wave per block. Views is the
+// backend caller's device-copyable row descriptor: arrays selected / count / partials / statistics indexed by row,
+// splits and stat_stride, the types Operands<Int8> / MergeOperands / Image and the members operands<Int8>(r, kv),
+// merge_operands(r), image(r) and after<Dense>(image, g, head, r, feature) (the merge's per-feature hook). The
+// numerics are split_partial_grouped and split_merge_head with the gated rounded epilogue.
+template <unsigned G, bool Int8, class Views>
+__global__ __launch_bounds__(G * SplitK::lanes) void split_partial_grouped_kernel(
+    Views v, const std::uint16_t* kv, Geometry geometry) {
+    const unsigned r = blockIdx.z;
+    split_partial_grouped<G>(v.selected[r], v.count[r], v.splits, blockIdx.x, blockIdx.y, geometry,
+        v.template operands<Int8>(r, kv), v.partials[r], v.statistics[r], v.stat_stride);
+}
+
+template <bool Dense, class Control, class Views>
+__global__ __launch_bounds__(SplitK::lanes) void split_merge_rows_kernel(Views v, Geometry geometry) {
+    const unsigned head = blockIdx.x, r = blockIdx.y;
+    const typename Views::MergeOperands operands = v.merge_operands(r);
+    const typename Views::Image image = v.image(r);
+    const GatedRoundedOutput<typename Views::Image, typename Views::MergeOperands> epilogue{operands, image};
+    split_merge_head(head, v.splits, geometry, v.partials[r], v.statistics[r], v.stat_stride, epilogue, Control{},
+        [&](unsigned feature) { v.template after<Dense>(image, geometry, head, r, feature); });
+}
+
 }  // namespace strix::attn_core::eager_selected

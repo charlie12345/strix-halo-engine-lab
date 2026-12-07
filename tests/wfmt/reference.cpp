@@ -9,7 +9,7 @@
 #include "strix/weight/decoder.hpp"
 #include "strix/weight/formats/microscaled.hpp"
 #include "strix/cuda/core/nvfp4.hpp"
-#include "weight/exl3/format.hpp"
+#include "gemma4/exl3/format.hpp"
 #include "h3/gemm/operand.hpp"
 #include <filesystem>
 #include <cmath>

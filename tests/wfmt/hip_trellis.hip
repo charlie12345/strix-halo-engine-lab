@@ -21,7 +21,7 @@
 #include "hip/weight/registry.hpp"
 #include "trellis_checks.hpp"
 #if defined(STRIX_WFMT_GEMMA) && STRIX_WFMT_GEMMA
-#include "weight/exl3/device.hpp"
+#include "gemma4/exl3/device.hpp"
 #endif
 #include <hip/hip_runtime.h>
 #include <algorithm>

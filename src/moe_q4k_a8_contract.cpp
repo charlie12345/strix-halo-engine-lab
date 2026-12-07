@@ -242,13 +242,13 @@ float evaluate_q20_row(std::span<const std::byte> weights, const QuantizedRow& r
 }
 namespace {
 constexpr std::uint64_t gsq_iq2s_grid[1024] = {
-#include "strix/qwen_iq2_s_grid.inc"
+#include "strix/ggml_iq2_s_grid.inc"
 };
 constexpr std::uint32_t gsq_iq3xxs_grid[256] = {
-#include "strix/qwen_iq3_xxs_grid.inc"
+#include "strix/ggml_iq3_xxs_grid.inc"
 };
 constexpr std::uint32_t gsq_iq3s_grid[512] = {
-#include "strix/qwen_iq3_s_grid.inc"
+#include "strix/ggml_iq3_s_grid.inc"
 };
 constexpr std::array<std::int8_t,16> gsq_kvalues{-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 std::uint32_t u8(std::span<const std::byte> b, std::size_t at) { return byte(b[at]); }

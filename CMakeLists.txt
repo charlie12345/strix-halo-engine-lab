@@ -5915,8 +5915,8 @@ int main() { return 0; }"
         src/hip_qwen_rotary_table.hip
         src/hip_rotary_rows.hip
         src/hip_indexed_attention_launcher.hip
-        src/hip_qsa_score_single.hip
-        src/hip_qsa_score_batch.hip
+        src/hip_qwen_qsa_score_single.hip
+        src/hip_qwen_qsa_score_batch.hip
         tools/bench/hip/hip_sparse_key_selection_diagnostic.hip
         src/hip_serial_graph.hip
         src/hip_direct_transport_gpu_export.cpp

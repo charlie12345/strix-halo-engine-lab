@@ -42,7 +42,7 @@ void check(hipError_t status, const char* what) {
 // ---- Format helpers (the decode kernels' integer forms, hip_ds41_formats.hip) ----
 
 __device__ const unsigned long long prefill_iq2_grid[256] = {
-#include "strix/ds41_iq2_xxs_grid.inc"
+#include "strix/ggml_iq2_xxs_grid.inc"
 };
 typedef int v4i __attribute__((ext_vector_type(4)));
 typedef int v8i __attribute__((ext_vector_type(8)));

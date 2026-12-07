@@ -627,8 +627,8 @@
       ]
     },
     {
-      "id": "host-decode:src/weight/exl3/host.cpp",
-      "source": "src/weight/exl3/host.cpp",
+      "id": "host-decode:src/gemma4/exl3/host.cpp",
+      "source": "src/gemma4/exl3/host.cpp",
       "backend": "host",
       "formats": [
         "F32",
@@ -2660,8 +2660,8 @@
       ]
     },
     {
-      "id": "hip-trellis:src/weight/exl3/format.hpp",
-      "source": "src/weight/exl3/format.hpp",
+      "id": "hip-trellis:src/gemma4/exl3/format.hpp",
+      "source": "src/gemma4/exl3/format.hpp",
       "backend": "hip",
       "formats": [],
       "arithmetic": "linear-v1 linear-v2 g4-exl3-v1 g4-exl3-v2 g4-exl3-v3 WMMA-pf-v1",
@@ -5463,8 +5463,8 @@
     "src/gemma4/eagle/device.hip",
     "src/gemma4/eagle/mtp/device.hip",
     "src/core/lowprec_hip/exl3_device.hip",
-    "src/weight/exl3/format.hpp",
-    "src/weight/exl3/host.cpp",
+    "src/gemma4/exl3/format.hpp",
+    "src/gemma4/exl3/host.cpp",
     "src/gemma4/kernels/linear.hip",
     "src/gemma4/kernels/rows_linear.hip",
     "src/gemma4/model/gguf.cpp",

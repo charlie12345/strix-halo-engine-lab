@@ -1,5 +1,5 @@
 #include "model.hpp"
-#include "weight/exl3/format.hpp"
+#include "gemma4/exl3/format.hpp"
 #include "strix/model_content_hash.hpp"
 
 #include <algorithm>

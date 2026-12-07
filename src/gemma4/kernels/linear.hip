@@ -1,5 +1,5 @@
 #include "internal.hpp"
-#include "weight/exl3/device.hpp"
+#include "gemma4/exl3/device.hpp"
 #include "chunk.hpp"
 #include "weight_policy.hpp"
 #include "../../core/gemv_rows.hpp"

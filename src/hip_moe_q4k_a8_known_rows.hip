@@ -3486,7 +3486,6 @@ struct KQuantPromptScratch {
     std::size_t bytes=0;
     unsigned rows=0,hidden=0,intermediate=0,experts=0,top_k=0;
     unsigned pass_rows=0;  // the pass the scratch was reserved for (kquant_prompt_pass_rows() at reserve)
-    bool compact_bf16=false;
 };
 KQuantPromptScratch& kquant_prompt_scratch(){static KQuantPromptScratch s;return s;}
 // The pass scratch layout is the shared plan's (the effective config charges the same bytes).
@@ -3597,9 +3596,10 @@ static bool kquant_prompt_w4a4_ready(const KQuantPromptRows& p) noexcept {
 }
 bool kquant_prompt_ready(const KQuantPromptRows& p) noexcept {
     const auto& s=kquant_prompt_scratch();
+    const unsigned chunk=moe_prompt_pass::reserved_rows(p.rows,s.pass_rows);
     return kquant_prompt_w4a4_ready(p)&&kquant_prompt_supported(p)&&s.base&&s.hidden==p.hidden&&s.intermediate==p.intermediate&&s.experts==p.experts&&
-        s.top_k==p.top_k&&s.compact_bf16==p.compact_rawdots&&s.pass_rows!=0U&&
-        moe_prompt_pass::reserved_rows(p.rows,s.pass_rows)<=s.rows;
+        s.top_k==p.top_k&&s.pass_rows!=0U&&chunk<=s.rows&&
+        kquant_prompt_layout(chunk,p.hidden,p.intermediate,p.experts,p.top_k,p.compact_rawdots).bytes<=s.bytes;
 }
 unsigned kquant_prompt_pass_rows() {
     static const unsigned rows=moe_prompt_pass::rows_for_choice(static_cast<unsigned>(
@@ -3615,8 +3615,7 @@ void reserve_kquant_prompt(unsigned rows,unsigned hidden,unsigned intermediate,u
     const unsigned chunk=moe_prompt_pass::reserved_rows(rows,pass);
     const auto layout=kquant_prompt_layout(chunk,hidden,intermediate,experts,top_k,compact_bf16);
     auto& s=kquant_prompt_scratch();
-    const bool same_geometry=s.hidden==hidden&&s.intermediate==intermediate&&s.experts==experts&&s.top_k==top_k&&
-        s.compact_bf16==compact_bf16;
+    const bool same_geometry=s.hidden==hidden&&s.intermediate==intermediate&&s.experts==experts&&s.top_k==top_k;
     if(layout.bytes>s.bytes) {
         if(s.base)hip_check(hipFree(s.base),"K-quant prompt scratch free");
         s.base=nullptr;s.bytes=0;
@@ -3627,7 +3626,7 @@ void reserve_kquant_prompt(unsigned rows,unsigned hidden,unsigned intermediate,u
     // the 10-per-row CSR capacity; the DA16 image is sized for I.
     reserve_prefill_pools(std::max(chunk,((chunk*top_k+9U)/10U+7U)/8U*8U),intermediate);
     s.rows=same_geometry?std::max(s.rows,chunk):chunk;
-    s.pass_rows=pass;s.hidden=hidden;s.intermediate=intermediate;s.experts=experts;s.top_k=top_k;s.compact_bf16=compact_bf16;
+    s.pass_rows=pass;s.hidden=hidden;s.intermediate=intermediate;s.experts=experts;s.top_k=top_k;
 }
 void enqueue_kquant_prompt(const KQuantPromptRows& p,hipStream_t stream) {
     if(!kquant_prompt_ready(p))

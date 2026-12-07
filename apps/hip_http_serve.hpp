@@ -72,11 +72,17 @@ inline void add_prefill_capabilities(serve::Json& out) {
     const auto fields = serve::parse_json("{" + prefill_identity_fields(prefill_options_active()) + "," + http_exact_prefill_fields() + "}");
     for (const auto& [key, value] : fields.as_object()) out.set(key, value);
     out.set("prefill_override_scope", serve::Json("server-level only"));
+    out.set("prefill_regime_scope", serve::Json("tiled prompt length"));
 }
 
-inline void add_prefill_stats(serve::GenerationStats& stats) {
+inline void add_prefill_stats(serve::GenerationStats& stats, const MtpServeResult& result) {
+    const auto* policy = result.prefill_policy ? &*result.prefill_policy : nullptr;
+    const RequestPrefillScope prefill_scope(policy);
     const auto fields = serve::parse_json("{" + prefill_identity_fields(prefill_options_active()) + "," + http_exact_prefill_fields() + "}");
     for (const auto& [key, value] : fields.as_object()) stats.engine_extra.emplace_back(key, value.dump());
+    if (policy) stats.engine_extra.emplace_back("prefill_moe_route_bf16_effective", policy->moe_route_bf16 ? "true" : "false");
+    if (!result.terminal_logits_digest.empty())
+        stats.engine_extra.emplace_back("terminal_logits_digest", serve::Json(result.terminal_logits_digest).dump());
 }
 
 inline void bind_http_q8_decode_layout(serve::ApiConfig& config, const Options& options) {
@@ -195,7 +201,7 @@ public:
             if (!request.constraint) throw;
             serve::GenerationStats stats;
             stats.engine_extra.emplace_back("profile", profile_.json());
-            add_prefill_stats(stats);
+            add_prefill_stats(stats, result);
             stats.prompt_tokens = job.prompt.size();
             stats.finish = "execution_failure";
             stats.constraint = request.constraint->verdict(stats.finish);
@@ -205,7 +211,7 @@ public:
         }
         serve::GenerationStats stats;
         stats.engine_extra.emplace_back("profile", profile_.json());
-        add_prefill_stats(stats);
+        add_prefill_stats(stats, result);
         stats.prompt_tokens = job.prompt.size();
         stats.cached_tokens = result.restored_tokens;
         stats.generated_tokens = result.generated_tokens;
@@ -733,6 +739,7 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
         images->drop(result.id);  // the lane holds it until its release
         if (result.lane != UINT32_MAX && result.first_from_prefill && result.error.empty()) {
             const auto& receipt = runner.lane(result.lane).result;
+            add_prefill_stats(stats, receipt);
             if (state_import) {
                 stats.cached_tokens = receipt.restored_tokens;
                 if (!receipt.rtx_import_json.empty()) stats.engine_extra.emplace_back("rtx_import", receipt.rtx_import_json);
@@ -963,7 +970,7 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
                                  profile=options.product_profile](const MtpServeResult& result) {
                 serve::GenerationStats stats;
                 stats.engine_extra.emplace_back("profile", profile.json());
-                add_prefill_stats(stats);
+                add_prefill_stats(stats, result);
                 stats.prompt_tokens = prompt_tokens;
                 stats.cached_tokens = result.restored_tokens;
                 stats.generated_tokens = result.generated_tokens;

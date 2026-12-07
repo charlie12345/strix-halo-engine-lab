@@ -693,7 +693,7 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
     }
     {
         // Compare the profile consumed by the entry point, including the entire stable lever receipt.
-        // Match an explicit off switch on both arms because the server cannot apply band-scoped env per request.
+        // Match the explicit route-prune override on both arms.
         const auto parsed_options = [](std::vector<std::string> words) {
             std::vector<char*> pointers;
             for (auto& word : words) pointers.push_back(word.data());
@@ -703,9 +703,6 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
         for (const auto* tier : {"exact", "fast", "turbo"}) {
             // The server arm is this function's serving command line (a server needs its tiled MTP route); the rank
             // arm is the same words without the serving switches.
-            // A server resolves the FAST cells (fast_regimes) at its context bound and the rank at its prompt length:
-            // a context inside the qualified 8,192-token band puts both arms in the same regime (above it the server
-            // keeps those rows provisional; checked below).
             auto request_words = args;
             for (const auto& [flag, value] : {std::pair<const char*, const char*>{"--profile", tier},
                                               {"--prefill-moe-route-prune", "off"}, {"--context", "8192"}}) {
@@ -752,23 +749,70 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
                        "Qwen HIP matched request facts produce the full same profile receipt");
             }
         }
-        // Above the 8,192-token band a server (C24576) cannot claim the 8K FAST gate at start-up, while a short rank
-        // prompt does.
+        // Exercise the HTTP launch policy, including the end of the qualified
+        // FAST band and its first excluded prompt, using actual parsed CLI argv.
         auto server_words = args;
-        if (const auto it = std::find(server_words.begin(), server_words.end(), "--profile"); it != server_words.end())
-            *(it + 1) = "fast";
-        else server_words.insert(server_words.end(), {"--profile", "fast"});
+        *std::next(std::find(server_words.begin(), server_words.end(), "--context")) = "32768";
         auto rank_words = server_words;
         std::erase(rank_words, std::string("--http-serve"));
         if (const auto batch = std::find(rank_words.begin(), rank_words.end(), "--http-batch"); batch != rank_words.end())
             rank_words.erase(batch, batch + 2);
-        const auto server_wide = parsed_options(std::move(server_words)).product_profile;
-        const auto rank_short = parsed_options(std::move(rank_words)).product_profile;
-        const auto* wide = server_wide.find("qsa_budget");
-        const auto* narrow = rank_short.find("qsa_budget");
-        expect(wide && narrow && wide->value == narrow->value && wide->status == strix::qwen::profile::Status::provisional &&
-                   narrow->status == strix::qwen::profile::Status::set,
-               "Qwen HIP: a server above the 8K band keeps the FAST bundle provisional; a short rank prompt qualifies");
+        rank_words.insert(rank_words.end(), {"--known-prefix-window", "--known-prefix-full-rows",
+            "--known-prefix-prefill-rows", "2048", "--known-prefix-workspace-budget-bytes", "8589934592",
+            "--known-prefix-host-metadata-budget-bytes", "1073741824", "--known-prefix-uma-budget-bytes", "128849018880",
+            "--known-prefix-host-headroom-bytes", "4294967296"});
+        auto server = parsed_options(server_words);
+        const auto gdn = prefill_option_bit(PrefillOption::gdn_fp16_chunk);
+        // Simulate an owner that admits every candidate. This fixture isolates
+        // the size policy from pack, writer and GPU admission.
+        const auto admit = [gdn](Options& o) {
+            o.resolved_qsa_prefill_budget = request_prefill_default(o.product_profile, "qsa_budget") ? 1536U : 0U;
+            o.resolved_prefill_option_mask = kPrefillOptionsReady |
+                (request_prefill_default(o.product_profile, "gdn_fp16_chunk") ? gdn : 0U);
+            o.prefill_moe_route_bf16 = request_prefill_default(o.product_profile, "moe_route_bf16");
+        };
+        admit(server);
+        const RequestPrefillPolicy short_policy{kPrefillOptionsReady | gdn, 1536U, true};
+        const RequestPrefillPolicy long_policy{kPrefillOptionsReady, 0U, false};
+        for (const auto rows : {8192U, 8193U, 8192U}) {
+            auto words = rank_words;
+            const auto startup = parsed_options(words).tokens.size();
+            words.insert(words.end(), rows - startup, "1");
+            auto cli = parsed_options(std::move(words));
+            admit(cli);
+            const auto policy = resolve_http_prefill_policy(server, rows);
+            expect(server.context_tokens == 32768U && cli.context_tokens == 32768U && cli.tokens.size() == rows &&
+                policy == admitted_prefill_policy(cli) && policy == (rows == 8192U ? short_policy : long_policy),
+                "HTTP C32768 and CLI select the same QSA, GDN and MoE policy across the 8K boundary");
+            const RequestPrefillScope scope(&policy);
+            expect(qsa_prefill_budget_active() == policy.qsa_budget && prefill_options_active() == policy.option_mask,
+                "the launch readers consume the request policy");
+        }
+        expect(!RequestPrefillScope::get(), "request prefill scopes restore the startup readers");
+        const auto cache = prefix_effective_execution_signature("http-prefill-regime", false, false);
+        const auto long_key = prefix_request_execution_identity(cache, long_policy);
+        expect(cache != long_key && prefix_request_execution_identity(cache, short_policy) != long_key,
+            "prefix state keys separate the admitted arithmetic of short and long requests");
+        auto overrides = server_words;
+        overrides.insert(overrides.end(), {"--prefill-moe-route-bf16", "on"});
+        auto pinned = parsed_options(std::move(overrides));
+        pinned.product_profile_inputs.env = [](std::string_view key) -> const char* {
+            if (key == "STRIX_QPF2K_QSA_BUDGET") return "0";
+            if (key == "STRIX_QPF2K_GDN_FP16_CHUNK") return "3";
+            return nullptr;
+        };
+        pinned.product_profile = resolve_request_product_profile(pinned, 8192U);
+        pinned.resolved_qsa_prefill_budget = 0U;
+        pinned.resolved_prefill_option_mask = kPrefillOptionsReady | gdn | kPrefillGdnChunkRev3;
+        pinned.prefill_moe_route_bf16 = true;
+        expect(resolve_http_prefill_policy(pinned, 8193U) == admitted_prefill_policy(pinned),
+            "HTTP keeps the explicit QSA, GDN revision and MoE settings above the default band");
+        server_words.insert(server_words.end(), {"--profile", "exact"});
+        const auto exact = parsed_options(std::move(server_words));
+        expect(!request_prefill_default(exact.product_profile, "qsa_budget") &&
+            !request_prefill_default(exact.product_profile, "gdn_fp16_chunk") &&
+            !request_prefill_default(exact.product_profile, "moe_route_bf16"),
+            "EXACT keeps the three FAST defaults off in the HTTP startup plan");
     }
     {
         // Native joining gate shape: pinned MTP server args (C24576, T8192 serving prefill),
@@ -4373,7 +4417,8 @@ int main(int argc, char** arguments) {
         return failures ? 1 : 0;
     }
     if (argc==2 && std::string_view(arguments[1])=="--serve-prefill-admission") {
-        serve_prefill_admission_tests(model,manifest);
+        try { serve_prefill_admission_tests(model,manifest); }
+        catch (const std::exception& e) { std::cerr << "serve prefill admission: " << e.what() << '\n'; return 1; }
         return failures ? 1 : 0;
     }
     if (argc==2 && std::string_view(arguments[1])=="--yarn-owner-inventory") {

@@ -98,6 +98,7 @@ struct HipLauncherCatalogConfig {
     // The fast prefill QSA component also runs on kv-int8-tok-v1 (its int8 loaders; the option resolver sets it with
     // STRIX_QSA_FAST_INT8=1 or the TURBO int8 KV default). Without it an int8 cache takes the precise prefill attention.
     bool qsa_fast_int8 = false;
+    bool request_scoped_moe_route_bf16 = false;
     // Capability prompt WMMA families, operand and HC schedule (kFastPrefillCap* bits). They ride the unsplit
     // decode profile; only a known-prefix prefill owner reads them.
     std::uint32_t capability_prefill_f16 = 0;

@@ -25,6 +25,29 @@
 
 namespace strix {
 
+struct RequestPrefillPolicy {
+    unsigned option_mask = 0U;
+    std::uint32_t qsa_budget = 0U;
+    bool moe_route_bf16 = false;
+
+    friend bool operator==(const RequestPrefillPolicy&, const RequestPrefillPolicy&) = default;
+};
+
+// Bound on the thread issuing a tiled prompt launch, including worker launches.
+// Decode, other requests and startup readers keep their own arithmetic.
+class RequestPrefillScope {
+public:
+    explicit RequestPrefillScope(const RequestPrefillPolicy* policy) noexcept : previous_(active_) { active_ = policy; }
+    ~RequestPrefillScope() { active_ = previous_; }
+    RequestPrefillScope(const RequestPrefillScope&) = delete;
+    RequestPrefillScope& operator=(const RequestPrefillScope&) = delete;
+    static const RequestPrefillPolicy* get() noexcept { return active_; }
+
+private:
+    inline static thread_local const RequestPrefillPolicy* active_ = nullptr;
+    const RequestPrefillPolicy* previous_;
+};
+
 enum class PrefillOption : unsigned {
     hc_output_wmma,     // HC output: FP16 low values and coefficients, WMMA accumulation (was ordered FP32 chains)
     index_proj_wmma,    // Candidate BF16 indexer projections; explicit opt-in until qualified
@@ -138,6 +161,7 @@ inline unsigned resolve_prefill_options(Get get, bool exact = false, unsigned di
 
 // The active set: environment, then the command line override.
 inline unsigned prefill_options_active() {
+    if (const auto* policy = RequestPrefillScope::get()) return policy->option_mask;
     unsigned mask = resolve_prefill_options([](const char* name) { return std::getenv(name); });
     const auto& o = detail::prefill_identity_override();
     if (o.set) mask = o.exact ? 0U : mask & ~o.disabled;
@@ -164,6 +188,7 @@ inline std::uint32_t qsa_union_cap_active() {
 }
 
 inline std::uint32_t qsa_prefill_budget_active() {
+    if (const auto* policy = RequestPrefillScope::get()) return policy->qsa_budget;
     const auto& override = detail::prefill_identity_override();
     if (override.exact) return 0U;
     if (override.qsa_budget) return *override.qsa_budget;

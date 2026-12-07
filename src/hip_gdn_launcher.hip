@@ -4144,11 +4144,18 @@ unsigned qpf2k_gdn_parts() {
 // off; ignored under the baseline, for GSQ checkpoints and in the GDN check modes (they compare exact routes); shapes it
 // cannot take keep the exact route.
 bool gdn_fp16_chunk_enabled(const GdnKnownWindowRow& first, const GdnPrefillRows& rows) {
-    static const bool requested = [] {
+    static const bool check = [] {
         const auto on = [](const char* name) { const char* v = ::strix::levers::raw(name); return v && v[0] == '1'; };
-        return strix::prefill_option_enabled(strix::PrefillOption::gdn_fp16_chunk) && !on("STRIX_QPF2K_GDN_CHECK") &&
-            !on("STRIX_GDN_PREFILL_CHECK");
+        return on("STRIX_QPF2K_GDN_CHECK") || on("STRIX_GDN_PREFILL_CHECK");
     }();
+    const auto* policy = strix::RequestPrefillScope::get();
+    const auto startup_requested = [] {
+        static const bool enabled = strix::prefill_option_enabled(strix::PrefillOption::gdn_fp16_chunk);
+        return enabled;
+    };
+    const bool requested = !check && (policy
+        ? (policy->option_mask & strix::prefill_option_bit(strix::PrefillOption::gdn_fp16_chunk)) != 0U
+        : startup_requested());
     if (!requested || qpf2k::baseline || qpf2k::gsq_model) {
         static const bool noted = [] {
             strix::profile::all_on::engaged("STRIX_QPF2K_GDN_FP16_CHUNK", false,
@@ -4396,8 +4403,8 @@ void enqueue_gdn_prefill_core_rows(const std::vector<std::array<GdnKnownWindowRo
     const bool gates_batch = gates_batch_env && !qpf2k::suppressed(qpf2k::Item::gdn_gates_batch);
     // FAST gdn_gates_f16 (STRIX_PREFILL_GDN_GATES_F16=1, default OFF): only inside the FAST gdn_fp16_chunk route; the gates
     // product on the shared dense FP16 core with the incumbent epilogue (qpf2k_gdn::gates_f16). Changes logits (gatef16).
-    static const bool gates_f16_on = strix::prefill_option_enabled(strix::PrefillOption::gdn_gates_f16);
-    const bool gates_f16 = !q8_gates && gates_f16_on && fp16_chunk &&
+    const bool gates_f16 = !q8_gates && fp16_chunk &&
+        strix::prefill_option_enabled(strix::PrefillOption::gdn_gates_f16) &&
         qpf2k_gdn::gates_f16::supported(first.hidden, first.value_heads, count, input_stride, reinterpret_cast<const void*>(first.input.address));
     if (gates_f16)
         qpf2k_gdn::gates_f16::launch(

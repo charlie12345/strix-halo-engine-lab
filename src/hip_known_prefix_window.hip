@@ -1206,6 +1206,10 @@ struct HipKnownPrefixWindow::Impl {
     }
     [[nodiscard]] HipMoeExpertsLauncherConfig routed_for_prefill(std::span<const ExecutionDispatchContext> rows) const {
         auto selected = routed_config;
+        if (const auto* policy = RequestPrefillScope::get(); policy && !policy->moe_route_bf16) {
+            selected.prefill_moe_route_bf16 = false;
+            selected.prompt_kquant_wmma_bf16 = false;
+        }
         if (const auto* layer = prefill_projection(rows); layer && layer->routed_experts &&
             !selected.prefill_moe_route_bf16 && !selected.prefill_moe_route_prune.active())
             selected.prefill_f16wmma = false;
@@ -1548,7 +1552,7 @@ struct HipKnownPrefixWindow::Impl {
                routed_config.expert_count,routed_config.top_k}))
             guard.run([&] { moe_q4k_a8::known_rows::reserve_kquant_prompt(prefill->logical_rows,routed_config.hidden_size,
                 routed_config.intermediate_size,routed_config.expert_count,routed_config.top_k,
-                routed_config.prompt_kquant_wmma_bf16); });
+                routed_config.prompt_kquant_wmma_bf16 && !config.request_scoped_moe_route_bf16); });
         // The integer W4A4 body of that step (shared expert GEMM table): its workspace for one pass of prompt rows.
         // The same body rides the fast-prefill MoE (prefill_f16wmma), whose calls carry up to the whole block of rows.
         routed_config.prompt_moe_w4a4=(routed_config.prompt_kquant_wmma||routed_config.prefill_f16wmma)&&

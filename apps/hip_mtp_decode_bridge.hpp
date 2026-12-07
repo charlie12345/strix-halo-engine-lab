@@ -134,6 +134,8 @@ struct MtpServeRequest {
 };
 struct MtpServeResult {
     std::optional<serve::ConstraintVerdict> constraint;
+    std::optional<RequestPrefillPolicy> prefill_policy;
+    std::string terminal_logits_digest;
     std::string error;
     BatchServiceStats service;
     std::string prompt_state_digest,final_state_digest,final_target_state_digest,final_state_components;
@@ -411,9 +413,9 @@ public:
         HipMtpHostRowSelector final_selector={},std::function<void(serve::GenerationProgress)> progress={}, bool session_resume=false, bool tiled_suffix=true, bool batch=false, BatchCertContext batch_cert={}, bool defer_cache_lookup=false,
         std::uint32_t stable_prefix=0, std::optional<std::uint64_t> intermediate_limit={},
         std::span<const std::uint32_t> message_starts={}, std::shared_ptr<const PrefixLookupTicket> lookup={},
-        std::span<const std::uint32_t> prefix_key={})
+        std::span<const std::uint32_t> prefix_key={}, std::optional<RequestPrefillPolicy> policy={})
         :tokens_(tokens.begin(),tokens.end()),key_(prefix_key.begin(),prefix_key.end()),tiled_(tiled),session_(session),target_(target),runtime_(runtime),qualified_(qualified),
-         activated_(activated),resources_(resources),dispatcher_(dispatcher),held_(held),final_sampler_(std::move(final_sampler)),final_selector_(std::move(final_selector)),progress_(std::move(progress)) {
+         activated_(activated),resources_(resources),dispatcher_(dispatcher),held_(held),final_sampler_(std::move(final_sampler)),final_selector_(std::move(final_selector)),progress_(std::move(progress)),policy_(policy) {
         producer_rotary_=model.rotary_identity();
         require_rotary_producer_identity(producer_rotary_,target_.model().rotary_identity());
         require_rotary_producer_identity(producer_rotary_,runtime_.resources().model().rotary_identity());
@@ -470,6 +472,7 @@ public:
         batch_=batch;batch_cert_=batch_cert;
         certified_request_=!final_selector_ && (!batch || (batch_cert.enabled && batch_cert.config.allowed(plan_config_.schedule))) &&
             !session_resume && !tiled_.rtx_import && !rtx_state_export_request();
+        if (tiled_.cache) tiled_.cache->set_request_prefill(prefill_policy());
         if(tiled_.cache && !legacy_cache()) {
             if(batch && batch_cert.enabled && !certified_request_ && tiled_.cache->has_store())
                 tiled_.cache->store().record_batch_config_skip();
@@ -895,7 +898,7 @@ public:
         deferred_.next.reserve(static_cast<std::size_t>(n_-1U));
     }
     [[nodiscard]] DeferredMtpPriming take_deferred_priming() {return std::move(deferred_);}
-    HipMtpTargetHiddenTicket finish(std::string& receipt) {
+    HipMtpTargetHiddenTicket finish(std::string& receipt, std::string* served_logits_digest = nullptr) {
         drain_priming();
         check_yarn_memory();
         if(!done())throw std::logic_error("tiled MTP prompt finished before its last row");
@@ -940,6 +943,7 @@ public:
         if(digest) materialize_window();
         if(digest) {
             const auto terminal=adopted_?terminal_logits_digest_:pending_.terminal_logits_digest();
+            if (served_logits_digest && terminal) *served_logits_digest = model_content_identity_hex(*terminal);
             out<<",\"terminal_logits_digest\":";
             if(terminal) out<<'"'<<model_content_identity_hex(*terminal)<<'"';else out<<"null";
             out<<",\"terminal_metadata\":{\"committed_tokens\":"<<session_.committed_tokens
@@ -1069,6 +1073,7 @@ private:
     }
 public:
     std::function<void(HipKnownPrefixWindow&,const std::function<void()>&)> execute_native;
+    const RequestPrefillPolicy* prefill_policy() const noexcept { return policy_ ? &*policy_ : nullptr; }
     void drain_for_handoff(){drain_priming();}
     void wait_for_failed_request() {
         // The async submitter can enqueue after a device drain unless we wait for it first.
@@ -1091,6 +1096,7 @@ private:
         try {
             std::vector<float> logits;
             const auto launch=[&] {
+            const RequestPrefillScope prefill_scope(prefill_policy());
             // STRIX_QPF2K_SCHED bit 4: a balanced block shorter than its backend's T runs as a partial block.
             if(block.rows!=block.backend->logical_rows()) {
                 if(block.final) logits=block.backend->execute_rows_partial(block_tokens(block),pos_);
@@ -1275,6 +1281,7 @@ private:
     bool small_=false;
     std::optional<ModelContentIdentity> final_logits_digest_;
     std::optional<ModelContentIdentity> terminal_logits_digest_;
+    std::optional<RequestPrefillPolicy> policy_;
     std::size_t tap_=SIZE_MAX,tail_=0;
     std::byte* block_hidden_=nullptr;
     std::byte* spare_hidden_=nullptr;
@@ -1340,13 +1347,14 @@ inline HipMtpTargetHiddenTicket run_tiled_mtp_prompt(std::span<const std::uint32
     std::shared_ptr<TokenSampler> final_sampler={},HipMtpHostRowSelector final_selector={},
     std::function<void(serve::GenerationProgress)> progress={},std::uint32_t stable_prefix=0,DeferredMtpPriming* deferred=nullptr,
     bool whole_prompt=false,bool final_block=true,std::optional<std::uint64_t> intermediate_limit={},
-    std::span<const std::uint32_t> message_starts={},std::span<const std::uint32_t> cache_key={}) {
+    std::span<const std::uint32_t> message_starts={},std::span<const std::uint32_t> cache_key={},
+    std::optional<RequestPrefillPolicy> policy={}, std::string* served_logits_digest=nullptr) {
     TiledMtpPrompt prompt(tokens,model,compiled,tiled,session,target,runtime,qualified,activated,resources,dispatcher,held,
         std::move(final_sampler),std::move(final_selector),std::move(progress),false,true,false,{},false,stable_prefix,
-        intermediate_limit,message_starts,{},cache_key);
+        intermediate_limit,message_starts,{},cache_key,policy);
     if(deferred) prompt.allow_deferred_priming(whole_prompt,final_block);
     while(!prompt.done()) prompt.step();
-    auto ticket=prompt.finish(receipt);
+    auto ticket=prompt.finish(receipt,served_logits_digest);
     if(deferred) *deferred=prompt.take_deferred_priming();
     return ticket;
 }
@@ -1886,12 +1894,14 @@ private:
         // while this slot's own work runs (a no-op for text).
         if (s.request.image) s.request.image->materialize();
         const HipImagePrompt::Use image_use(s.request.image);
+        s.result.prefill_policy = resolve_http_prefill_policy(options_, s.request.prompt.size());
+        const auto policy = *s.result.prefill_policy != admitted_prefill_policy(options_) ? s.result.prefill_policy : std::nullopt;
         s.prefill = std::make_unique<TiledMtpPrompt>(s.request.prompt, model_, compiled_, s.parents->tiled, *s.session, *s.target,
             *s.runtime, qualified_, activated_, s.parents->resources, *s.dispatcher, s.held, s.request.sampler,
             s.request.constraint?HipMtpHostRowSelector{[state=s.request.constraint](auto row){return state->select(row);}}:HipMtpHostRowSelector{},
             s.request.on_progress,false,true,true,batch_cert_context(s),
             options_.prefix_cache_inflight && interleave_ && !service_mode_,s.request.stable_prefix,
-            s.request.prefix_intermediate_limit,s.request.message_starts,std::move(s.request.prepared_prefix),cache_key(s));
+            s.request.prefix_intermediate_limit,s.request.message_starts,std::move(s.request.prepared_prefix),cache_key(s),policy);
         static_cast<void>(m);
         ++stats_.admitted;
         s.order = stats_.admitted;
@@ -2621,7 +2631,8 @@ private:
         std::uint32_t rows = 0;
         const auto join = [&](Slot& s) {
             // Image rows below a request's override boundary never share a segmented run (vision::image_prefill_may_share).
-            if(s.waits_for || members.size() >= max_members || image_prefill_bound(s)) return;
+            if(s.waits_for || members.size() >= max_members || image_prefill_bound(s) ||
+                s.result.prefill_policy != oldest.result.prefill_policy) return;
             std::optional<TiledMtpPrompt::Block> block;
             try {
                 block = s.prefill->next_block();
@@ -2666,7 +2677,10 @@ private:
         require_shared_run(group_slots, "prompt group");
         if (worker_ && !drain_prompt_submitters(nullptr, group_slots)) return true;
         std::vector<std::vector<float>> logits;
-        const auto launch=[&]{logits=HipKnownPromptBackend::execute_group(group,group_members,options_.http_serve);};
+        const auto launch=[&]{
+            const RequestPrefillScope prefill_scope(oldest.prefill->prefill_policy());
+            logits=HipKnownPromptBackend::execute_group(group,group_members,options_.http_serve);
+        };
         try {
             if(worker_) execute_prefill(group_owner,launch,nullptr,group_slots);else launch();
         } catch (const HipKnownPromptBackend::GroupMemberError& e) {
@@ -2774,7 +2788,7 @@ private:
     // request's greedy runtime with its draft sources.
     void complete_prompt_state(Slot& s) {
         const auto& m = options_.mtp;
-        s.pending = s.prefill->finish(s.prompt_receipt);
+        s.pending = s.prefill->finish(s.prompt_receipt, &s.result.terminal_logits_digest);
         static const bool state_digest=strix::envcfg::flag("STRIX_PREFIX_CACHE_DIGEST", false);
         if(state_digest && s.parents->tiled.cache)
             s.result.prompt_state_digest=model_content_identity_hex(s.parents->tiled.cache->state_digest(s.session->next_position));
@@ -3501,6 +3515,8 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                     if(!image_key.empty() && image_key.size()!=q.prompt.size())
                         throw std::invalid_argument("served image request key differs from its prompt length");
                     MtpServeResult out;
+                    out.prefill_policy = resolve_http_prefill_policy(options, q.prompt.size());
+                    const auto policy = *out.prefill_policy != admitted_prefill_policy(options) ? out.prefill_policy : std::nullopt;
                     out.qsa_mtp_pool_active=static_cast<bool>(parents->resources.qsa_committed_pool);
                     if(q.constraint) {const auto route=resolve_mtp_selection_route(options.http_selection_mtp,!!window,window && window->policy_selection_admitted());
                         q.constraint->set_execution(route.mtp?"mtp-host":"serial-host",route.fallback?route.fallback:"");}
@@ -3528,7 +3544,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                             r,dispatcher,tiled_held,request_receipt,q.sampler,
                             q.constraint?HipMtpHostRowSelector{[state=q.constraint](auto row){return state->select(row);}}:HipMtpHostRowSelector{},q.on_progress,
                             q.stable_prefix,defer_request?&request_priming:nullptr,defer_request,false,
-                            q.prefix_intermediate_limit,q.message_starts,image_key);
+                            q.prefix_intermediate_limit,q.message_starts,image_key,policy,&out.terminal_logits_digest);
                         static const bool state_digest=strix::envcfg::flag("STRIX_PREFIX_CACHE_DIGEST", false);
                         if(state_digest && parents->tiled.cache)
                             out.prompt_state_digest=model_content_identity_hex(parents->tiled.cache->state_digest(session.next_position));
@@ -3930,6 +3946,9 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                     http_live_ready=false;
                     if(full.size()>=options.context_tokens || q.max_tokens>options.context_tokens-full.size())
                         throw std::invalid_argument("session prompt plus output exceeds context");
+                    if (serving) out.prefill_policy = resolve_http_prefill_policy(options, full.size());
+                    const auto policy = out.prefill_policy && *out.prefill_policy != admitted_prefill_policy(options)
+                        ? out.prefill_policy : std::nullopt;
                     for(const auto token:full)if(token>=model.vocab_size)throw std::invalid_argument("restored token outside vocabulary");
                     // Upper bound includes every possible consumed input of this turn. Check
                     // before reset, prefill or generation; repeat at capture against fresh UMA.
@@ -3980,9 +3999,9 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                     {
                     TiledMtpPrompt prompt(full,model,compiled,parents->tiled,session,*target,*runtime,qualified,activated,
                         r,dispatcher,tiled_held,{},{},{},out.restored_tokens!=0,options.session_tiled_suffix,false,{},false,0,{},{},{},
-                        image_turn?full_key:std::span<const std::uint32_t>{});
+                        image_turn?full_key:std::span<const std::uint32_t>{},policy);
                     while(!prompt.done())prompt.step();
-                    pending=prompt.finish(receipt);
+                    pending=prompt.finish(receipt, &out.terminal_logits_digest);
                     }
                     const auto decode_start=std::chrono::steady_clock::now();
                     out.prompt_ms=std::chrono::duration<double,std::milli>(decode_start-started).count();

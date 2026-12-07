@@ -2385,6 +2385,11 @@ static int run_decode_entry(
     binding_request.require_graph_safe = graph_mode;
     binding_request.device_graph_inputs = graph_mode;
     strix::HipLauncherCatalogConfig catalog_config;
+    // The full-size scratch also covers the compact image. Reserve it only
+    // when an admitted HTTP prompt can use both representations.
+    catalog_config.request_scoped_moe_route_bf16 = options.http_serve &&
+        strix::decode_cli::admitted_prefill_policy(options).moe_route_bf16 &&
+        !strix::decode_cli::resolve_http_prefill_policy(options, options.context_tokens - 1U).moe_route_bf16;
     catalog_config.activation = strix::HipActivationStorage::bf16;
     catalog_config.enable_device_graph_inputs = graph_mode;
     catalog_config.parallel_hyper_mix = options.parallel_hyper_mix;

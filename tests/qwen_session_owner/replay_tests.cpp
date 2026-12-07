@@ -52,7 +52,7 @@ struct MtpServeResult : serve::GenerationStats {
     unsigned service=3;
 };
 static std::string batch_service_receipt(unsigned s) { return "\"points\":"+std::to_string(s); }
-static void add_prefill_stats(serve::GenerationStats& s) { s.engine_extra.emplace_back("prefill", "{\"identity\":17}"); }
+static void add_prefill_stats(serve::GenerationStats& s,const MtpServeResult& = {}) { s.engine_extra.emplace_back("prefill", "{\"identity\":17}"); }
 static void append_mtp_pool_receipt(serve::GenerationStats& s,const MtpServeResult&) { s.engine_extra.emplace_back("pool","11"); }
 struct MtpBatchRequest {
     std::shared_ptr<MtpConstraintRow> constraint;

@@ -2733,6 +2733,33 @@ inline strix::qwen::profile::Resolution resolve_request_product_profile(const Op
     return resolution;
 }
 
+// The server prepares the short-prompt arithmetic owners at load. Only the
+// profile-owned defaults may be withdrawn when a particular prompt is longer.
+inline bool request_prefill_default(const qwen::profile::Resolution& profile, std::string_view name) {
+    const auto* row = profile.find(name);
+    return row && strix::profile::applied(row->status) && !row->cli_override &&
+        row->value != row->lever->builtin && row->value != row->lever->off;
+}
+
+inline RequestPrefillPolicy admitted_prefill_policy(const Options& o) {
+    return {o.resolved_prefill_option_mask.value_or(0U), o.resolved_qsa_prefill_budget.value_or(0U),
+        o.prefill_moe_route_bf16 || (o.prompt_moe_components & kFastPrefillMoeKQuantRoute16) != 0U};
+}
+
+inline RequestPrefillPolicy resolve_http_prefill_policy(const Options& o, std::uint64_t prompt_tokens) {
+    auto policy = admitted_prefill_policy(o);
+    if (!o.http_serve) return policy;
+    const auto request = resolve_request_product_profile(o, prompt_tokens);
+    const auto withdrawn = [&](std::string_view name) {
+        return request_prefill_default(o.product_profile, name) && !request_prefill_default(request, name);
+    };
+    if (withdrawn("qsa_budget")) policy.qsa_budget = 0U;
+    if (withdrawn("gdn_fp16_chunk"))
+        policy.option_mask = normalize_prefill_options(policy.option_mask & ~prefill_option_bit(PrefillOption::gdn_fp16_chunk));
+    if (withdrawn("moe_route_bf16") && !o.prompt_moe_wmma_bf16) policy.moe_route_bf16 = false;
+    return policy;
+}
+
 // EXACT (--profile exact) runs the dense-a8 reference prefill: the product profile's prefill_f16wmma row resolved
 // to its off value. The one reading of that row, shared by the CLI prompt route, the HTTP route and the YaRN route.
 inline bool product_profile_prefill_f16_off(const Options& o) {
@@ -4718,9 +4745,10 @@ inline Options parse_options(
     if (auto& pack = options.product_profile_inputs.weights.profile_pack;
         pack && !pack->empty() && std::filesystem::path(*pack).is_relative())
         *pack = (std::filesystem::path(options.model_path).parent_path() / *pack).string();
-    // Regime of the FAST cells (strix/qwen_profile_table.hpp fast_regimes): the CLI prompt, or the serving context bound.
+    // Load the HTTP owners for the short-prompt FAST band. The actual request
+    // length selects the launch policy; the context cap sizes the owners.
     const bool serving_profile = options.http_serve || options.teacher_prompt_route;
-    options.product_profile_inputs.max_prompt_tokens =
+    options.product_profile_inputs.max_prompt_tokens = options.http_serve ? 1U :
         serving_profile || options.tokens.empty() ? options.context_tokens : static_cast<std::uint64_t>(options.tokens.size());
     options.product_profile_inputs.regimes = strix::qwen::profile::fast_regimes;
     options.profile_device_class = std::string(device_class);
@@ -4729,9 +4757,8 @@ inline Options parse_options(
     options.promotion = strix::profile::promotion_scope(
         !device_product.empty() && qwen_promotion_key_wanted(promotion_tier), std::string(device_product),
         options.model_path, serving_profile ? "serve" : "cli", 1U);
-    // A serving capacity is not a request's actual prompt length: HTTP keeps the startup regime (no execution key), so
-    // the band rows (for example TURBO cap9 on 4,096-32,768 prompt tokens) are CLI-only. The server's levers are process
-    // global; a per-request resolution needs request-scoped levers first.
+    // Timing ladder rows still need a matching execution key. HTTP only binds
+    // the three FAST prefill defaults at request time.
     if (serving_profile) {
         options.product_profile_inputs.regime = strix::profile::startup_prefill_regime(device_class);
         options.product_profile = strix::qwen::profile::resolve_requested(

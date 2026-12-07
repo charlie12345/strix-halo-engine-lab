@@ -654,13 +654,13 @@ public:
         auto proof=serial_path_?qwen_serial_certificate(plan_,serial_cold_,plan_n_,position):
             (plan_route_==2?qwen_full_t_certificate_v2(plan_,plan_n_,position):qwen_full_t_certificate(plan_,plan_n_,position));
         if(proof.empty()) return {};
-        bind_certificate(proof,plan_route_==2?plan_identity_:identity_);
+        bind_certificate(proof,plan_route_==2?plan_identity_:request_base_identity());
         return proof;
     }
     // A row-class checkpoint's proof: the owner set and identities, not the producer's partition (single route only).
     std::vector<std::uint64_t> row_class_certificate(std::uint64_t position) const {
         auto proof=qwen_row_class_certificate(plan_,position);
-        if(!proof.empty()) bind_certificate(proof,identity_);
+        if(!proof.empty()) bind_certificate(proof,request_base_identity());
         return proof;
     }
     [[nodiscard]] std::uint64_t row_class_point() const {return row_class_point_;}
@@ -684,13 +684,22 @@ public:
         capture_sync(session,prompt,p,std::move(proof));
         return "captured";
     }
+    void set_request_prefill(const RequestPrefillPolicy* policy) {
+        if (policy) request_identity_ = prefix_request_execution_identity(identity_, *policy);
+        else request_identity_.reset();
+    }
+
+    [[nodiscard]] const ModelContentIdentity& request_base_identity() const noexcept {
+        return request_identity_ ? *request_identity_ : identity_;
+    }
+
     void set_plan(const QwenTiledPlanConfig& config, std::uint64_t n, bool enabled,
         std::uint64_t route=1,QwenBatchConfig batch={},bool allow_restore=true,bool nesting_possible=false) {
         plan_route_=route;batch_config_=batch;allow_restore_=allow_restore;nesting_possible_=nesting_possible;
         serial_path_=false;
         plan_=config; plan_n_=n; plan_enabled_=enabled; certified_path_=true;
         std::vector<std::byte> frame;
-        for(const auto b:identity_.bytes) frame.push_back(static_cast<std::byte>(b));
+        for(const auto b:request_base_identity().bytes) frame.push_back(static_cast<std::byte>(b));
         const auto put=[&](std::uint64_t v) {for(unsigned k=0;k<8;++k) frame.push_back(static_cast<std::byte>((v>>(k*8U))&255U));};
         put(0x514650554c4c5431ULL); put(config.rows); put(config.schedule); put(config.priming);
         put(config.tiled_start); put(config.suppressed); put(config.force_sync_priming); put(static_cast<std::uint64_t>(config.block.policy));
@@ -732,7 +741,7 @@ public:
         if(store_) store_->record_certificate_decline(reason);
     }
     [[nodiscard]] const std::optional<QwenPlanCursor>& continuation() const {return continuation_;}
-    [[nodiscard]] const ModelContentIdentity& active_identity() const {return certified_path_?plan_identity_:identity_;}
+    [[nodiscard]] const ModelContentIdentity& active_identity() const {return certified_path_?plan_identity_:request_base_identity();}
     void request_capture(std::uint64_t position) { requested_captures_.insert(position); }
     [[nodiscard]] bool capture_requested(std::uint64_t position) const {
         return requested_captures_.contains(position) || (publication_endpoint_ && position == publication_endpoint_);
@@ -798,7 +807,7 @@ public:
             return 0;
         }
         if (before_restore_hook_) before_restore_hook_();
-        if (rtx_registry_ && prompt.size() >= 2U)
+        if (rtx_registry_ && !request_identity_ && prompt.size() >= 2U)
             if (auto state = rtx_registry_->take(prompt)) return restore_rtx_state(session, std::move(state));
         if (!store_) return 0;
         // STRIX_PREFIX_CACHE_LOOKUP=0: capture only (diagnostic; every request prefills from position 0).
@@ -1634,6 +1643,7 @@ private:
 
     std::shared_ptr<PrefixStateCache> store_;
     ModelContentIdentity identity_;
+    std::optional<ModelContentIdentity> request_identity_;
     ModelContentIdentity plan_identity_;
     QwenTiledPlanConfig plan_;
     std::optional<QwenPlanCursor> continuation_;

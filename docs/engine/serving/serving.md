@@ -486,6 +486,15 @@ Later HTTP slot admission refuses zero capacity, including explicit `--http-batc
 headroom, and rechecks available memory before lazy growth; a larger shared prefill arena can
 reduce admitted slot capacity. Contexts beyond 8,192 keep the existing longer-context qualification status.
 
+The Qwen HIP tiled generation path uses the tokenized prompt length to resolve
+the same FAST prefill defaults as the CLI. The preset's qualified band for
+`qsa_budget`, `gdn_fp16_chunk` and `moe_route_bf16` includes prompts through
+8,192 tokens, even when the server allocates a larger `--context`. Route and
+writer admission still apply. The response's `strix` fields report the effective
+prefill options for that request. Prefix checkpoints carry the numerical policy
+of the prompt that produced them, including when a later request crosses the
+8,192-token boundary.
+
 The slot arithmetic is shared by every serving family (`include/strix/serve/slot_capacity.hpp`):
 a slot has retained bytes (persistent state, paid by every built slot) and an active peak
 (scratch while it runs); each memory pool gives a slot count and the smallest one is the limiting

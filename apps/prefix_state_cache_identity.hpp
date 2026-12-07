@@ -11,6 +11,14 @@
 #include <vector>
 #include "strix/levers.hpp"
 namespace strix::decode_cli {
+inline ModelContentIdentity prefix_request_execution_identity(const ModelContentIdentity& base,
+                                                               const RequestPrefillPolicy& policy) {
+    const auto frame = model_content_identity_hex(base) + ";prefill-regime-v1;" +
+        std::to_string(policy.option_mask) + ";" + std::to_string(policy.qsa_budget) +
+        ";" + std::to_string(policy.moe_route_bf16);
+    return sha256_bytes(std::as_bytes(std::span(frame.data(), frame.size())));
+}
+
 // Everything that changes the state the tiled prefill produces for a token prefix. Fields that
 // cannot change it under one profile (the decode identities when T divides the prefix) are kept
 // anyway: a key must never be shared by two configurations whose outputs could differ.

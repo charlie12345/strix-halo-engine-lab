@@ -156,6 +156,11 @@ prefers the existing cut if it fits. Explicit cuts and fixed packed layouts reta
 their own validation. The placement estimate is a planning input. End-to-end route
 admission also accounts for link transfer, hand-off and decode cost.
 
+Automatic multi-device admission compares the candidate cost plus its uncertainty
+with the cost of the same workload on the fastest admissible single device.
+Any strictly positive advantage clears this comparison. The topology partition
+planner carries the declared link rate's uncertainty into its exchange estimate.
+
 The Qwen dense pipeline, Hy4 unequal-rank layer placement and ERNIE pair planning
 bind the shared cut policy with family state and residency costs. DeepSeek, GLM
 and MiniMax use the shared subdivision for existing fixed expert layouts. Variable

@@ -15,7 +15,7 @@
 //     pass append its residual with split::with_measured_single before calling plan() (no second formula here);
 //   - memory fit: Request::resident_bytes larger than a unit's known memory refuses the single form on that unit
 //     ("does not fit"); a pair-only model then has no single bar and the fastest admissible two-unit form wins;
-//   - a GAIN BAR: a multi-device form is admissible only if ms x (1 + uncertainty) < single x (1 - margin);
+//   - a multi-device form must beat one device after adding its cost uncertainty;
 //   - a reason string on every refusal and one receipt line with counts and bytes, so prediction and measurement compare.
 // More than two units (Request::units, line order): the tensor form runs over all of them, a join costing as many
 // exchanges in series as the declared links allow (a mesh, a ring or a line; the slowest used link prices every trip),
@@ -62,7 +62,6 @@ struct Costs {
     std::array<double, 3> segment_gap_us{};
     std::array<bool, 3> gap_measured{};
     GatherRoute route = GatherRoute::staged;
-    double margin = 0.05;           // gain bar: a multi-device form must beat the best single by this fraction
     bool allow_fast = false;        // admit bit-changing joins (reduce); FAST profile only
 };
 
@@ -110,7 +109,6 @@ struct Plan {
     Regime regime = Regime::decode_plain;
     std::uint32_t rows = 0, windows = 0;
     std::uint64_t device_hash = 0;
-    double margin = 0.0;
 };
 
 namespace detail {
@@ -155,12 +153,12 @@ inline double bytes_of(const split::Estimate& e, const tp::TripCost& c, std::uin
     if (c.bytes_per_ms <= 0.0) return 0.0;
     return std::max(0.0, e.link_ms - c.latency_ms * double(e.trips) * double(passes)) * c.bytes_per_ms;
 }
-inline void gain_bar(Candidate& c, double single_ms, double margin) {
+inline void require_gain(Candidate& c, double single_ms) {
     if (!c.admissible) return;
-    if (DeviceGain{single_ms, c.ms, c.ms * c.uncertainty}.clears(margin)) return;
+    if (DeviceGain{single_ms, c.ms, c.ms * c.uncertainty}.clears()) return;
     c.admissible = false;
     c.reason = "refused: " + fmt("%.1f", c.ms) + " ms" + (c.uncertainty > 0.0 ? fmt(" (+%.0f %% uncertainty)", 100.0 * c.uncertainty) : "") +
-               " vs single " + fmt("%.1f", single_ms) + " ms (gain bar " + fmt("%.0f", 100.0 * margin) + " %; " +
+               " vs single " + fmt("%.1f", single_ms) + " ms (" +
                std::to_string(c.trips) + " trips, link " + fmt("%.1f", c.link_ms) + " ms, gap " + fmt("%.1f", c.gap_ms) + " ms)" +
                (c.reason.empty() ? "" : "; " + c.reason);
 }
@@ -206,7 +204,6 @@ inline std::string make_line(const Plan& p, Regime regime, const device::Set& se
     out.rows = pass.rows;
     out.windows = pass.windows;
     out.device_hash = device::digest(set);
-    out.margin = costs.margin;
     out.all.resize(6);
     for (std::size_t f = 0; f < out.all.size(); ++f) out.all[f].form = static_cast<Form>(f);
 
@@ -455,8 +452,8 @@ inline std::string make_line(const Plan& p, Regime regime, const device::Set& se
     out.all[static_cast<std::size_t>(Form::role)].reason = "needs binding (role placement is not bound yet)";
     out.all[static_cast<std::size_t>(Form::replica)].reason = "needs binding (serve replicas are not bound yet)";
 
-    // gain bar, then the fastest admissible (Form order breaks ties: the simpler form)
-    for (auto& c : out.all) if (c.form != Form::single) detail::gain_bar(c, out.single_ms, costs.margin);
+    // Choose the fastest admissible form. Form order breaks ties in favor of the simpler form.
+    for (auto& c : out.all) if (c.form != Form::single) detail::require_gain(c, out.single_ms);
     out.chosen = one;
     for (const auto& c : out.all)
         if (c.admissible && c.ms < out.chosen.ms) out.chosen = c;
@@ -522,7 +519,7 @@ struct SplitPhaseDecision {
     std::string reason, line;
 };
 
-// Compose two evaluated phases. The incoming estimates keep their phase gain bars and the composite also charges the
+// Compose two evaluated phases. The incoming estimates keep their phase uncertainty and the composite also charges the
 // handoff against the prefill bar. `handoff_bytes` counts the payload on the critical link path (for each serialized
 // exchange, the larger direction). Price those serialized exchanges at the slowest measured link of the
 // declared rank line. A full-rate probe of each route link is required for transferred bytes.
@@ -544,8 +541,8 @@ struct SplitPhaseDecision {
         (q.prompt_rows - 1U) / prefill.rows + 1U != prefill.windows)
         return refuse("needs matching prefill windows and a decode estimate");
     if (costs.set == nullptr || prefill.device_hash != device::digest(*costs.set) ||
-        prefill.device_hash != decode.device_hash || prefill.margin != costs.margin || decode.margin != costs.margin)
-        return refuse("needs both phases evaluated for the same device and gain bar");
+        prefill.device_hash != decode.device_hash)
+        return refuse("needs both phases evaluated for the same device and link calibration");
     const auto pre = static_cast<std::size_t>(option.prefill_form);
     const auto dec = static_cast<std::size_t>(option.decode_form);
     if (pre >= prefill.all.size() || dec >= decode.all.size() || option.prefill_form == option.decode_form)
@@ -600,9 +597,9 @@ struct SplitPhaseDecision {
     const DeviceGain prefill_gain{prefill.single_ms, out.prefill_with_handoff_ms,
                                   out.prefill.ms * out.prefill.uncertainty};
     const DeviceGain decode_gain{decode.single_ms, out.decode.ms, out.decode.ms * out.decode.uncertainty};
-    if (!decode_gain.clears(costs.margin)) return refuse("decode does not clear the single-device gain bar");
-    if (!prefill_gain.clears(costs.margin))
-        return refuse("prefill plus handoff does not clear the single-device gain bar");
+    if (!decode_gain.clears()) return refuse("decode does not clear the single-device estimate with uncertainty");
+    if (!prefill_gain.clears())
+        return refuse("prefill plus handoff does not beat the single-device estimate after uncertainty");
     out.admissible = true;
     out.line = "split_phase: placement=" + std::string(option.name) + " prefill_form=" + form_name(out.prefill.form) +
                " decode_form=" + form_name(out.decode.form) + " exact=" + (out.exact ? "E0" : "FAST") +

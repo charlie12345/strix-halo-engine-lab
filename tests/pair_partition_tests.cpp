@@ -195,9 +195,6 @@ void test_decode_rules() {
     const auto& rows = form(v, pt::Form::rows);
     check(rows.admissible && rows.exact && rows.trips == 2U && rows.link_bytes > 0.0 && covers(rows, 40U), "verify window: rows over the pair, one verdict and one commit");
     check(rows.ms < form(v, pt::Form::single).ms * 0.95, "eight verify rows of a routed model: two halves beat one rank");
-    pt::Query strict = one;
-    strict.margin = 0.5;
-    check(pt::resolve(routed_small(), c2, strict, 2U).chosen.form == pt::Form::single, "one decode row under a 50 % gain bar: one rank");
     auto unproven = routed_small();
     unproven.keys_state_invariant = false;
     check(!form(pt::resolve(unproven, c2, verify, 2U), pt::Form::rows).admissible, "rows without the invariance traits: refused under EXACT");
@@ -212,6 +209,27 @@ void test_decode_rules() {
     // A dense model: every decode row reads every weight, so two ranks halve the read; exact gathers.
     const auto d2 = pt::resolve(dense(), c2, one, 2U);
     check(form(d2, pt::Form::tensor).exact && form(d2, pt::Form::tensor).compute_ms < form(d2, pt::Form::single).ms, "dense decode: the tensor split divides the read");
+}
+
+void test_measured_gain() {
+    pt::Spec m;
+    m.layers = 2U;
+    m.dense_bytes = 1.0e6;
+    m.dense_units = 2U;
+    m.join_bytes_per_row = 125000.0;
+    pt::Cluster c{{1.0e6, 1.0e6}, {}, {0.40625, 1.0e6}};
+    const auto win = pt::resolve(m, c, {}, 2U);
+    const auto& tensor = form(win, pt::Form::tensor);
+    check(tensor.admissible && tensor.exact && win.chosen.form == pt::Form::tensor &&
+          tensor.ms > 0.95 * form(win, pt::Form::single).ms, "a measured sub-5-percent gain selects tensor");
+    c.link_rate_uncertainty = 0.125;
+    const auto uncertain = pt::resolve(m, c, {}, 2U);
+    check(!form(uncertain, pt::Form::tensor).admissible && uncertain.chosen.form == pt::Form::single,
+          "link uncertainty can erase the tensor win");
+    c.link_rate_uncertainty = 0.0;
+    c.link.latency_ms = 0.4375;
+    const auto tie = pt::resolve(m, c, {}, 2U);
+    check(!form(tie, pt::Form::tensor).admissible && tie.chosen.form == pt::Form::single, "a tie stays on one rank");
 }
 
 void test_grouped_bounds() {
@@ -286,6 +304,7 @@ int main() {
         test_even_cuts();
         test_resident_expert_stage();
         test_decode_rules();
+        test_measured_gain();
         test_grouped_bounds();
         test_prefill_rules();
         print_table();

@@ -39,6 +39,7 @@
 // (split::with_measured_single); the measured gate stays in strix/pair/planner.hpp.
 // Host test: tests/pair_partition_tests.cpp.
 // Home: shared (host shared, pair facility). Bound by: no engine yet (prints only).
+#include "strix/pair/device_gain.hpp"
 #include "strix/pair/split_plan.hpp"
 
 #include <algorithm>
@@ -113,6 +114,7 @@ struct Cluster {
     tp::TripCost link;                        // one exchange on the slowest link of the graph
     Graph graph = Graph::mesh;                // two ranks: irrelevant
     bool concurrent = true;                   // a rank drives all its links at the same time
+    double link_rate_uncertainty = 0.0;       // relative half-width of the useful link rate
 };
 struct Query {
     Phase phase = Phase::decode;
@@ -121,7 +123,6 @@ struct Query {
     std::uint32_t ready_requests = 1;         // decode: requests with a step ready
     std::uint64_t context_rows = 0;           // rows already in the sequence state (decode K/V reads)
     bool allow_fast = false;                  // FAST / TURBO profile: bit-changing forms are admissible
-    double margin = 0.05;                     // a form over several ranks must beat an admissible single rank by this fraction
     bool decode_keeps_layers = false;         // prefill: the decode keeps the layer split (no hand-off of the state)
     std::span<const std::uint32_t> layer_cuts{}; // declared stage boundaries, empty: optimize the cuts
     bool require_gain = true;                 // explicit placements can use their own measured admission budget
@@ -250,6 +251,8 @@ namespace detail {
 [[nodiscard]] inline Decision resolve(const Spec& m, const Cluster& c, const Query& q, std::uint32_t ranks) {
     if (ranks == 0U || c.rates.size() < ranks) throw std::invalid_argument("partition: the cluster declares fewer ranks");
     if (q.rows == 0U || q.ready_requests == 0U) throw std::invalid_argument("partition: rows and ready requests must be > 0");
+    if (!std::isfinite(c.link_rate_uncertainty) || c.link_rate_uncertainty < 0.0 || c.link_rate_uncertainty >= 1.0)
+        throw std::invalid_argument("partition: link rate uncertainty must be in [0, 1)");
     std::vector<split::Group> fixed_layers;
     if (!q.layer_cuts.empty()) {
         if (q.layer_cuts.size() >= ranks) throw std::invalid_argument("partition: more layer stages than ranks");
@@ -474,13 +477,18 @@ namespace detail {
     } else {
         for (const Form f : {Form::layers, Form::rotated, Form::tensor, Form::grouped, Form::rows}) d.all[static_cast<std::size_t>(f)].reason = "one rank";
     }
-    // Gain bar against one rank (replicas are one rank each: no bar).
+    // The lower bound on useful link rate conservatively bounds the whole modeled exchange time.
+    const double link_time_uncertainty = c.link_rate_uncertainty / (1.0 - c.link_rate_uncertainty);
     const Partition& alone = d.all[static_cast<std::size_t>(Form::single)];
-    for (auto& p : d.all)
-        if (q.require_gain && alone.admissible && p.admissible && p.form != Form::single && p.form != Form::replica && !(p.ms < alone.ms * (1.0 - q.margin))) {
-            p.admissible = false;
-            p.reason = "does not clear the gain bar against one rank";
+    if (q.require_gain && alone.admissible) {
+        for (auto& p : d.all) {
+            if (!p.admissible || p.form == Form::single || p.form == Form::replica) continue;
+            if (!planner::DeviceGain{alone.ms, p.ms, p.link_ms * link_time_uncertainty}.clears()) {
+                p.admissible = false;
+                p.reason = "does not beat one rank after link cost uncertainty";
+            }
         }
+    }
     d.chosen = d.all[0];
     for (const auto& p : d.all)
         if (p.admissible && (!d.chosen.admissible || p.ms < d.chosen.ms)) d.chosen = p;

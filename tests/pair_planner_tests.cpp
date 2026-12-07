@@ -1,4 +1,4 @@
-// pair::planner::plan: one entry over a device::Set; measured-cost rules, gain bar, reasons, receipt line.
+// pair::planner::plan: one entry over a device::Set; measured-cost admission, reasons, receipt line.
 // Synthetic devices and links only (no GPU): a two-node USB4 pair, a same-box PCIe pair, one node.
 #include "strix/pair/planner.hpp"
 
@@ -124,9 +124,9 @@ void test_qwen_dense_decode() {
 }
 
 // 20 layers of 1 ms at 1 GB/s, one latency-only gather per layer: single 20 ms, tensor 10 ms + 20 trips.
-void test_gain_bar() {
+void test_measured_gain() {
     const auto m = sp::uniform_layers(20U, 1.0e6, 1024U, 1U, 0.0, 0U);
-    for (const double lat_us : {470.0, 440.0, 400.0}) {
+    for (const double lat_us : {470.0, 500.0, 510.0}) {
         dv::Set s = two_units(1.0, "pcie4x16", 25.0, "host-a");   // same box
         dv::set_measured(s, 0U, 1U, dv::GapClass::in_token, cost(lat_us, 0.0));
         pl::Costs c;
@@ -134,9 +134,8 @@ void test_gain_bar() {
         c.gap_measured = {true, true, true};
         const auto p = pl::plan(m, c, pl::Request{});
         const auto& t = form(p, pl::Form::tensor);
-        if (lat_us == 470.0) check(!t.admissible && has(t.reason, "refused: 19.4 ms vs single 20.0 ms"), "3 % gain refused by the 5 % bar");
-        if (lat_us == 440.0) check(t.admissible && p.chosen.form == pl::Form::tensor, "6 % gain, measured class: admitted");
-        if (lat_us == 400.0) check(t.admissible && std::abs(t.ms - 18.0) < 1e-9, "10 % gain admitted");
+        if (lat_us == 470.0) check(t.admissible && p.chosen.form == pl::Form::tensor, "3 % gain, measured class: admitted");
+        else check(!t.admissible && p.chosen.form == pl::Form::single, "tie or loss keeps one device");
     }
     dv::Set s = two_units(1.0, "pcie4x16", 25.0, "host-a");
     dv::set_measured(s, 0U, 1U, dv::GapClass::back_to_back, cost(440.0, 0.0));
@@ -334,7 +333,7 @@ void test_split_phase() {
     option.handoff_fixed_bytes = 256U;
     option.handoff_bytes_per_row = 200000U;
     p = pl::split_phase(c, q, option, prefill, decode);
-    check(!p.admissible && has(p.reason, "single-device gain bar"), "handoff cost can erase prefill savings");
+    check(!p.admissible && has(p.reason, "prefill plus handoff does not beat"), "handoff cost can erase prefill savings");
 }
 
 // More than two units: a unit list of two is the pair request bit for bit; a third unit extends the line and the mesh.
@@ -479,7 +478,7 @@ int main() {
     try {
         test_one_unit();
         test_qwen_dense_decode();
-        test_gain_bar();
+        test_measured_gain();
         test_exactness();
         test_prefill_layers();
         test_spec_overlap_inputs();

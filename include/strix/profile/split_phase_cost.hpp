@@ -158,7 +158,6 @@ struct RelayoutCost {
         out.windows = 1U + (shape.prompt_rows - 1U) / shape.window_rows;
         out.single_ms = single;
         out.device_hash = device::digest(devices);
-        out.margin = costs.margin;
         out.all.resize(static_cast<std::size_t>(planner::Form::tensor) + 1U);
         auto& candidate = out.all[static_cast<std::size_t>(form)];
         candidate.form = form;
@@ -179,8 +178,8 @@ struct RelayoutCost {
     option.handoff_exact = exact;
     auto decision = planner::split_phase(costs, {option.name, shape.prompt_rows, shape.context, 1U,
                                           {measured.free_bytes.begin(), measured.free_bytes.end()}}, option, prefill, decode);
-    if (decision.admissible && !planner::DeviceGain{measured.incumbent_prefill_ms, decision.prefill_with_handoff_ms, 0.0}.clears(costs.margin))
-        return refuse("prefill plus handoff does not clear the incumbent prefill gain bar");
+    if (decision.admissible && !planner::DeviceGain{measured.incumbent_prefill_ms, decision.prefill_with_handoff_ms, 0.0}.clears())
+        return refuse("prefill plus handoff does not beat the incumbent prefill");
     decision.line += " state_bytes=" + std::to_string(handoff.state_bytes) + " teacher_bytes=" + std::to_string(handoff.teacher_bytes) +
                      " logits_bytes=" + std::to_string(handoff.logits_bytes) + " framing_bytes=" + std::to_string(handoff.framing_bytes) +
                      " incumbent=" + shape.incumbent + " incumbent_prefill_ms=" + std::to_string(measured.incumbent_prefill_ms) +

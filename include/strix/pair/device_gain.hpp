@@ -17,13 +17,12 @@ struct DeviceGain {
             ? single_ms / multi_ms : 0.0;
     }
 
-    [[nodiscard]] bool clears(double margin = 0.0) const noexcept {
+    [[nodiscard]] bool clears() const noexcept {
         const double upper = multi_ms + multi_uncertainty_ms;
-        if (!std::isfinite(upper) || multi_ms <= 0.0 || multi_uncertainty_ms < 0.0 ||
-            !std::isfinite(margin) || margin < 0.0 || margin >= 1.0)
+        if (!std::isfinite(upper) || multi_ms <= 0.0 || multi_uncertainty_ms < 0.0)
             return false;
         if (single_ms == std::numeric_limits<double>::infinity()) return true;
-        return std::isfinite(single_ms) && single_ms > 0.0 && upper < single_ms * (1.0 - margin);
+        return std::isfinite(single_ms) && single_ms > 0.0 && upper < single_ms;
     }
 };
 

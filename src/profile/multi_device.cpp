@@ -392,6 +392,7 @@ partition::Cluster cluster_for(const device::Topology& topology) {
             refuse("partition needs rate and latency for link " + link.name);
         cluster.link.bytes_per_ms = std::min(cluster.link.bytes_per_ms, link.gbytes_ps * 1.0e6);
         cluster.link.latency_ms = std::max(cluster.link.latency_ms, link.rtt_us * 1.0e-3);
+        cluster.link_rate_uncertainty = std::max(cluster.link_rate_uncertainty, link.uncertainty);
         cluster.concurrent &= ports.insert(link.port).second;
     }
     if (edges.size() == world * (world - 1U) / 2U) return cluster;

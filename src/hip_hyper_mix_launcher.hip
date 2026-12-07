@@ -4379,10 +4379,11 @@ void launch_typed(
                         const dim3 grid(low_waves + inject_waves, context.logical_rows);
                         const auto* inject_weights = inject_runtime ? reinterpret_cast<const void*>(inject_runtime->address) : nullptr;
                         auto* injection = injection_output ? reinterpret_cast<float*>(injection_output->address) : nullptr;
-                        // STRIX_HC_LANE_RING (unset = on, "0" = the LaneX form): the same chain with the wave's
+                        // STRIX_HC_LANE_RING ("1" = on; unset = the LaneX form): the same chain with the wave's
                         // weight rows and features loaded 4 groups ahead through LDS (lane_chain_q8_lane_ring; whole
-                        // rings of 4 x 256 features).
-                        static const bool ring = strix::envcfg::flag("STRIX_HC_LANE_RING", true);
+                        // rings of 4 x 256 features). Default off: plain EXACT decode +24-27 % with it on (93 SGPR
+                        // spills), MTP neutral (allin56 g27 ticket).
+                        static const bool ring = strix::envcfg::flag("STRIX_HC_LANE_RING", false);
                         if (ring && q8_injection && reinterpret_cast<std::uintptr_t>(normalized) % 16U == 0U && width % 1024U == 0U)
                             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lane_chain_hyper_projection_kernel<chains, 2U, true, true, 4U>),
                                 grid, dim3(32U), 0, hip_execution_stream(), normalized,

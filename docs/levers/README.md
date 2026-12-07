@@ -989,7 +989,7 @@ Removal candidates, not proven dead.
 | `STRIX_HCW_NORMFREE_CHECK` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_HCW_OUTPUT` | text | site | unclassified | `docs/engine/prefill/prefill-numerical-profile.md` |
 | `STRIX_HC_LANE_CHAIN_REGS` | flag | on | unclassified | **UNDOCUMENTED** |
-| `STRIX_HC_LANE_RING` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_HC_LANE_RING` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_HC_LANE_SPLIT` | integer | site | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_HC_PERSISTENT` | text | site | unclassified | `docs/engine/kernels/hc-persistent-window-rows.md` |
 | `STRIX_HC_PERSISTENT_B` | text | site | unclassified | **UNDOCUMENTED** |

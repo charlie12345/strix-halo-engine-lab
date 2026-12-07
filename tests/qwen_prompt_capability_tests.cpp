@@ -16,7 +16,9 @@
 #include "../apps/qwen_prompt_organization.hpp"
 #include "strix/decode_numerical_profile.hpp"
 #include "strix/env_arms.hpp"
+#include "strix/known_prefix_prefill.hpp"
 #include "strix/known_window_geometry.hpp"
+#include "strix/q4k_a8_runtime.hpp"
 #include "strix/numeric/bf16_bits.hpp"
 #include "strix/numeric/f16_bits.hpp"
 #include "strix/shared_serving_geometry.hpp"
@@ -944,6 +946,72 @@ int main() try {
                 "8K FAST/TURBO default takes the K-quant WMMA envelope, EXACT the grouped exact chain, for " +
                 std::string(tier) + ": '" + receipt + "'");
         }
+
+        gguf::FileInfo h32_info;
+        auto h32_file = file;
+        for (auto& tensor : h32_file.tensors) {
+            if (tensor.role != TensorRole::moe_expert) continue;
+            tensor.ggml_type = moe_core::h32::gguf_type;
+            tensor.byte_size = tensor.dimensions[0] / 32U * 18U * tensor.dimensions[1] * tensor.dimensions[2];
+            h32_info.tensors.push_back({tensor.name, tensor.dimensions, tensor.ggml_type});
+        }
+        h32_file.layout_identity = model_manifest_layout_identity(h32_file);
+
+        // The compiler marks a native H32 union but does not allocate the block-GEMV scratch.
+        CompiledKnownPrefixPrefill plan;
+        plan.logical_rows = 1024U;
+        plan.tile8.routed_expert_union_steps = static_cast<std::uint32_t>(q4.hidden_layers);
+        plan.tile8.h32_routed_union = true;
+        const auto dispatch = [&](const Options& options) {
+            return known_prefill_moe_rows(plan, true, false, false,
+                (capability_prompt_components(options) & kFastPrefillMoeKQuant) != 0U);
+        };
+        for (const std::string_view tier : {"exact", "fast", "turbo"}) {
+            Options prompt;
+            prompt.tokens.resize(plan.logical_rows, 1U);
+            prompt.generate_tokens = 1U;
+            prompt.context_tokens = 4096U;
+            prompt.context_explicit = true;
+            prompt.prompt_capability = true;
+            prompt.lever_ext = qwen_lever::parse_extensions(nullptr);
+            prompt.product_profile_inputs.max_prompt_tokens = prompt.tokens.size();
+            prompt.product_profile_requested = qwen::profile::parse(tier);
+            prompt.product_profile = resolve_request_product_profile(prompt, prompt.tokens.size());
+            auto server = prompt;
+            server.tokens.clear();
+            server.http_serve = true;
+            const auto resolve = [&](const Options& options) {
+                return resolve_effective_config({options, {}, false}, q4, h32_info, h32_file, "other-content", caps, memory);
+            };
+            expect(dispatch(resolve(prompt).options) == KnownPrefillMoeRows::tiled &&
+                dispatch(resolve(server).options) == KnownPrefillMoeRows::tiled,
+                "native H32 retains the serial rows with the WMMA switch unset");
+            prompt.prompt_moe_wmma_request = true;
+            server.prompt_moe_wmma_request = true;
+            const auto cli = resolve(prompt);
+            const auto served = resolve(server);
+            const auto expected = tier == "exact" ? KnownPrefillMoeRows::tiled : KnownPrefillMoeRows::grouped;
+            expect(dispatch(cli.options) == expected && dispatch(served.options) == expected &&
+                cli.options.known_prefix_expert_union == (tier != "exact") &&
+                served.options.known_prefix_expert_union == (tier != "exact"),
+                "native H32 CLI/HTTP selects the full prefill entry without block-GEMV scratch for " + std::string(tier));
+
+            prompt.prompt_moe_wmma_request = false;
+            server.prefill_exact_fp16 = true;
+            expect(dispatch(resolve(prompt).options) == KnownPrefillMoeRows::tiled &&
+                dispatch(resolve(server).options) == KnownPrefillMoeRows::tiled,
+                "explicit WMMA off and prefill master off keep native H32 on the serial rows");
+        }
+        expect(known_prefill_moe_rows(plan, false, false, false, true) == KnownPrefillMoeRows::tiled &&
+            kquant_prompt_runtime_admitted(true, false) && !kquant_prompt_runtime_admitted(false, false),
+            "native H32 needs the full entry and admits the FP16 envelope with the A8 switch off");
+        plan.tile8.h32_routed_union = false;
+        expect(known_prefill_moe_rows(plan, true, false, false, true) == KnownPrefillMoeRows::tiled,
+            "other packs cannot use the full grouped entry without its scratch");
+        plan.exact_grouped_moe.chunk_rows = 8U;
+        expect(known_prefill_moe_rows(plan, true, false, false, false) == KnownPrefillMoeRows::grouped &&
+            known_prefill_moe_rows(plan, true, true, false, false) == KnownPrefillMoeRows::a8_csr,
+            "incumbent block-GEMV and A8 CSR retain their full entries");
     }
 
     // 6. CLI, server and scorer admit FP16 by default in TURBO and on the explicit switch in FAST; the HC fold only on its switch.

@@ -1360,10 +1360,14 @@ static int run_decode_entry(
          (options.product_profile.profile != strix::profile::Name::fast &&
           options.product_profile.profile != strix::profile::Name::turbo)))
         throw std::invalid_argument("STRIX_QWEN_PAIR_NATIVE_TAIL requires a FAST or TURBO pair executor");
+    const auto h32_tier_admitted = [&] {
+        return options.product_profile.profile == strix::profile::Name::fast ||
+            options.product_profile.profile == strix::profile::Name::turbo;
+    };
     if (options.print_model_graph || options.print_plan) {
         auto weights = strix::qwen_fused::read_model_header(options.model_path);
         strix::qwen::q8_planes4::admit(weights);
-        strix::qwen_packs::require_qwen4_h32_pack(weights, options.product_profile.profile == strix::profile::Name::turbo);
+        strix::qwen_packs::require_qwen4_h32_pack(weights, h32_tier_admitted());
         auto described_model = strix::qwen_description::resolve_described_model(weights);
         described_model.attention_kv_storage = options.attention_kv_storage;
         strix::qwen_description::refuse_unless_described(described_model, weights);
@@ -1569,7 +1573,7 @@ static int run_decode_entry(
     }
 
 
-    strix::qwen_packs::require_qwen4_h32_pack(info, options.product_profile.profile == strix::profile::Name::turbo);
+    strix::qwen_packs::require_qwen4_h32_pack(info, h32_tier_admitted());
     // The PLE projection label (shared reader and tier rule, strix/qwen_weight_packs.hpp): checked before any receipt,
     // printed after the pack census, which stays the census of the tensor types.
     const auto ple_projection = strix::qwen_packs::read_ple_projection_label(info);

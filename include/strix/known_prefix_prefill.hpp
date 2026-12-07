@@ -57,6 +57,13 @@ struct CompiledKnownPrefixPrefill {
     std::uint64_t workspace_budget_bytes=0,host_metadata_payload_budget_bytes=0;
     std::uint64_t host_metadata_payload_bytes=0;
 };
+
+enum class KnownPrefillMoeRows { tiled, a8_csr, grouped };
+
+// Native H32 borrows the eight-row union metadata and reserves WMMA scratch
+// separately. Only the incumbent block-GEMV chain needs the grouped scratch.
+[[nodiscard]] KnownPrefillMoeRows known_prefill_moe_rows(const CompiledKnownPrefixPrefill& plan,
+    bool full_moe, bool a8_q51, bool a8_q80, bool prompt_wmma) noexcept;
 // Per-row bytes the BF16 QSA input images save on the full-T workspace (0 when the lever is off or the smaller layout
 // would alias an incumbent one). refused_build throws invalid_argument naming the build option.
 [[nodiscard]] std::uint64_t compact_qsa_input_savings(const ModelContract& model, bool compact_output,

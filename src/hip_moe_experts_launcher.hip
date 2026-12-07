@@ -3760,6 +3760,7 @@ ExactKnownRows<Addr> prepare_exact_known_rows(std::span<const ExecutionDispatchC
     out.arena = extra.memory.arena_base;
     auto& p = out.rows;
     p.resize(count);
+    bool h32_prefill = false;
     for (std::uint32_t r = 0; r < count; ++r) {
         const auto& row = rows[r];
         const auto& lane = rows[known_window_segment_start(rows, r) ? r : r - 1U];
@@ -3775,10 +3776,12 @@ ExactKnownRows<Addr> prepare_exact_known_rows(std::span<const ExecutionDispatchC
         // The layer's chain is launch_typed's: moe-wave-rows when configured and its kinds admit the layer. A full-T H32
         // union (admitted for the WMMA prompt envelope, no exact grouped scratch) falls back to launch_typed per row:
         // the per-token wave rows of the serial step, the same kernels and bits as the row loop.
-        const bool h32_prefill = prefill && moe_core::h32::paired(t.gate.manifest->ggml_type, t.up.manifest->ggml_type,
-            t.down.manifest->ggml_type);
-        if (r == 0U) out.wave = config.wave_rows && !t.fused_gate_up && !h32_prefill &&
-            moe_core::moe_wave_rows_triplet(t.gate.manifest->ggml_type, t.up.manifest->ggml_type, t.down.manifest->ggml_type);
+        if (r == 0U) {
+            h32_prefill = prefill && moe_core::h32::paired(t.gate.manifest->ggml_type, t.up.manifest->ggml_type,
+                t.down.manifest->ggml_type);
+            out.wave = config.wave_rows && !t.fused_gate_up && !h32_prefill &&
+                moe_core::moe_wave_rows_triplet(t.gate.manifest->ggml_type, t.up.manifest->ggml_type, t.down.manifest->ggml_type);
+        }
         if (t.fused_gate_up || t.gate.runtime->address != p[0].tensors.gate.runtime->address ||
             t.up.runtime->address != p[0].tensors.up.runtime->address ||
             t.down.runtime->address != p[0].tensors.down.runtime->address)
@@ -3808,8 +3811,8 @@ ExactKnownRows<Addr> prepare_exact_known_rows(std::span<const ExecutionDispatchC
         return std::pair<std::uintptr_t, std::uint64_t>{a0, stride / element};
     };
 
-    // Block-GEMV chain: the grouped chain needs the owner's serial scratch for one chunk (a full-T step always).
-    if (!out.wave && (serial.base || prefill)) {
+    // The full-T block-GEMV chain needs scratch for one chunk. Native H32 uses its per-row fallback workspace.
+    if (!out.wave && !h32_prefill && (serial.base || prefill)) {
         if (!serial.base || serial.base % moe_core::exact_grouped_workspace_alignment || !serial.chunk_rows ||
             serial.chunk_rows > moe_core::exact_grouped_max_chunk_rows ||
             serial.bytes < exact_grouped_workspace_bytes(std::min(count, serial.chunk_rows), config) ||
@@ -4066,11 +4069,14 @@ void moe_experts_known_prefill_exact_rows_launch(std::span<const ExecutionDispat
     const auto x = prepare_exact_known_rows(rows, config, window, serial, true);
 #ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
     auto p = kquant_prompt_rows(config, x, count);
-    if (strix::q4k_a8_runtime_enabled() && config.prompt_kquant_wmma)
-        p.w4a4 = prompt_w4a4_image(config, rows.front().resources->model_weights, p);
-    if (strix::q4k_a8_runtime_enabled() && config.prompt_kquant_wmma)
-        prompt_h32_image(config, rows.front().resources->model_weights, p);
-    if (!strix::q4k_a8_runtime_enabled() || !config.prompt_kquant_wmma || !kquant_prompt_selected(config, p)) { exact_known_rows_enqueue(config, x, count, 0U); return; }
+    const bool native_h32 = moe_core::h32::paired(p.gate_type, p.up_type, p.down_type);
+    if (!config.prompt_kquant_wmma || !kquant_prompt_runtime_admitted(native_h32, strix::q4k_a8_runtime_enabled())) {
+        exact_known_rows_enqueue(config, x, count, 0U);
+        return;
+    }
+    p.w4a4 = prompt_w4a4_image(config, rows.front().resources->model_weights, p);
+    prompt_h32_image(config, rows.front().resources->model_weights, p);
+    if (!kquant_prompt_selected(config, p)) { exact_known_rows_enqueue(config, x, count, 0U); return; }
     const auto stream = hip_execution_stream();
     check_hip(hipPeekAtLastError(), "prompt MoE WMMA stale error");
     const std::uint32_t E = config.expert_count, K = config.top_k;

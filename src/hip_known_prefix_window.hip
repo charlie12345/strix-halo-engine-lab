@@ -1363,8 +1363,9 @@ struct HipKnownPrefixWindow::Impl {
         // STRIX_PREFILL_FULL_GDN=0 / STRIX_PREFILL_FULL_MOE=0: keep that step in 8-row tiles.
         static const bool gdn=strix::envcfg::flag("STRIX_PREFILL_FULL_GDN", true);
         static const bool moe=strix::envcfg::flag("STRIX_PREFILL_FULL_MOE", true);
-        if(q51_known_rows::prefill_csr_enabled(moe,window.routed_expert_union_steps,
-            config.a8_down_q51,config.a8_down_q80,prefill->logical_rows)) {
+        const auto moe_rows = known_prefill_moe_rows(*prefill, moe, config.a8_down_q51, config.a8_down_q80,
+            routed_config.prompt_kquant_wmma);
+        if(moe_rows == KnownPrefillMoeRows::a8_csr) {
             prefill_csr_bytes = q51_known_rows::prefill_scratch_bytes(prefill->logical_rows,
                 u32(model.num_experts), u32(model.num_experts_per_token));
             static const bool lazy = envcfg::flag("STRIX_HIP_PREFILL_CSR_ARENA", false, EnvFlagMatch::exact);
@@ -1382,10 +1383,8 @@ struct HipKnownPrefixWindow::Impl {
                     moe_experts_known_prefill_rows_launch(rows,self.routed_for_prefill(rows),self.routed_workspace,self.prefill_union(count));
                     self.prefill_union_rows=count==self.prefill->logical_rows?0U:count;
                 }});
-        } else if(moe && window.routed_expert_union_steps && exact_serial.base) {
-            // q4pf-moe: exact profile on the block-GEMV chain: all T rows of a routed step through the q4pf-P1
-            // grouped chain (one launch set per budgeted chunk), bitwise the serial rows;
-            // the 8-row union workspace keeps the last tile's completion Summary.
+        } else if(moe_rows == KnownPrefillMoeRows::grouped) {
+            // Block-GEMV or the grouped WMMA envelope, with the last tile's completion Summary in the 8-row workspace.
             prefill_entries.push_back({KnownWindowR2Variant::routed_q51_union_rows8_v1,this,
                 [](std::span<const ExecutionDispatchContext> rows,void* object) {
                     const auto& self=*static_cast<Impl*>(object);
@@ -1529,6 +1528,7 @@ struct HipKnownPrefixWindow::Impl {
         routed_config.a8_down_q80=config.a8_down_q80;
         routed_config.q5k_a8g32_gate_up=config.q5k_a8g32_gate_up;
         routed_config.wave_rows=window_wave_rows;
+        routed_config.h32_stage=config.moe_h32_stage && !prefill;
         if (grouped) {
             const auto& layout = prefill->exact_grouped_moe;
             const auto offset = prefill->arena.physical.total_bytes - layout.bytes;
@@ -1547,7 +1547,8 @@ struct HipKnownPrefixWindow::Impl {
             (config.fast_prefill_components & kFastPrefillMoeH32Image) != 0U;
 #if defined(STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME)
         // Its scratch and pools for the full-T rows, reserved here under the setup guard (the steps only check them).
-        if(strix::q4k_a8_runtime_enabled() && routed_config.prompt_kquant_wmma && prefill && prefill->logical_rows>=16U &&
+        if(routed_config.prompt_kquant_wmma && prefill && prefill->logical_rows>=16U &&
+           kquant_prompt_runtime_admitted(window.h32_routed_union, strix::q4k_a8_runtime_enabled()) &&
            moe_q4k_a8::kquant_f16_geometry_supported({routed_config.hidden_size,routed_config.intermediate_size,
                routed_config.expert_count,routed_config.top_k}))
             guard.run([&] { moe_q4k_a8::known_rows::reserve_kquant_prompt(prefill->logical_rows,routed_config.hidden_size,

@@ -4993,8 +4993,11 @@ inline OptimizationProfileResolution resolve_capability_profile(
             tier, options.prompt_moe_bf16_code_schedule_request);
         const bool operand_requested = !prefill_master_off && (code_requested || options.prompt_moe_wmma_bf16_request);
         const auto prompt_tokens = options.product_profile_inputs.max_prompt_tokens;
-        const bool requested_wmma = qwen_lever::prompt_moe_wmma_requested(options.prompt_moe_wmma_request, tier,
-            prompt_tokens, kquant_experts && any_expert, operand_requested);
+        const bool wmma_allowed_for_pack = !h32 ||
+            (!prefill_master_off && strix::envcfg::flag("STRIX_PREFILL_FULL_MOE", true));
+        const bool requested_wmma = wmma_allowed_for_pack &&
+            qwen_lever::prompt_moe_wmma_requested(options.prompt_moe_wmma_request, tier,
+                prompt_tokens, kquant_experts && any_expert, operand_requested);
         const bool auto_wmma = !options.prompt_moe_wmma_request &&
             qwen_lever::prompt_moe_wmma_auto(tier, prompt_tokens, kquant_experts && any_expert);
         const bool tier_admits_wmma = qwen_lever::prompt_moe_wmma(requested_wmma, true, tier);
@@ -5020,8 +5023,9 @@ inline OptimizationProfileResolution resolve_capability_profile(
         result.prompt_capability_receipt = qwen_lever::prompt_receipt(true, prompt, options.prompt_grouped_moe);
         if (requested_wmma)
             result.prompt_capability_receipt += options.prompt_moe_wmma ?
-                (h32 ? " moe_wmma=h32-iq4-nl-f16-turbo-unqualified" : auto_wmma ? " moe_wmma=kquant-f16-fast-auto-8k" :
-                       " moe_wmma=kquant-f16-fast-unqualified") :
+                (h32 ? (tier == qwen_lever::Tier::turbo ? " moe_wmma=h32-iq4-nl-f16-turbo-unqualified" :
+                                                        " moe_wmma=h32-iq4-nl-f16-fast-unqualified") :
+                       auto_wmma ? " moe_wmma=kquant-f16-fast-auto-8k" : " moe_wmma=kquant-f16-fast-unqualified") :
                 tier_admits_wmma ? " moe_wmma=declined-no-grouped-moe" : " moe_wmma=declined-tier";
         if (code_requested)
             result.prompt_capability_receipt += (options.prompt_moe_components & strix::kFastPrefillMoeBf16Code)

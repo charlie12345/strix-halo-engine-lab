@@ -3636,7 +3636,7 @@ void enqueue_kquant_prompt(const KQuantPromptRows& p,hipStream_t stream) {
     const bool code_operand=!h32&&!p.w4a4&&p.operand==KQuantPromptOperand::Bf16CodeScale;   // H32 and the W4A4 body keep their own arithmetic
     if(h32) {
         static const bool witness=[]{
-            std::fprintf(stderr,"MoE prompt rows: grouped FP16 WMMA H32 IQ4_NL (TURBO, unqualified)\n");return true;}();
+            std::fprintf(stderr,"MoE prompt rows: grouped FP16 WMMA H32 IQ4_NL (unqualified)\n");return true;}();
         (void)witness;
     } else if(code_operand) {
         static std::atomic<unsigned> witnessed{0U};

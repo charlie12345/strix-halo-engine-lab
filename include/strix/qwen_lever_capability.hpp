@@ -104,7 +104,7 @@ enum class Tier : std::uint8_t { exact, quality, fast, turbo };
     if (std::string_view(value) == "0") return false;
     throw std::invalid_argument("STRIX_QWEN_PROMPT_GROUPED_MOE must be 0 or 1");
 }
-// STRIX_QWEN_PROMPT_MOE_WMMA=1 (opt-in, unqualified, lossy vs the serial row loop): the grouped prompt MoE runs on the
+// STRIX_QWEN_PROMPT_MOE_WMMA=1 (explicit override): the grouped prompt MoE runs on the
 // K-quant FP16 WMMA envelope. FAST and TURBO tiers only; EXACT and quality keep the grouped exact chain.
 [[nodiscard]] constexpr bool prompt_moe_wmma(bool requested, bool grouped_moe, Tier tier) noexcept {
     return requested && grouped_moe && (tier == Tier::fast || tier == Tier::turbo);
@@ -124,14 +124,13 @@ enum class Tier : std::uint8_t { exact, quality, fast, turbo };
     if (std::string_view(value) == "0") return false;
     throw std::invalid_argument("STRIX_QWEN_PROMPT_MOE_WMMA must be 0 or 1");
 }
-// Regime auto-select of the K-quant envelope (no explicit switch): FAST and TURBO prompts (CLI prompt length, or the
-// serving context bound) of at least kPromptMoeWmmaAutoMinTokens on a K-quant expert file (not H32: its WMMA form has
-// no timing receipt and stays an explicit opt-in). Receipt: allin50-q4 (Qwen4 35B-A3B K-quant, gfx1151, p8192 FAST,
+// Regime auto-select for K-quant weights: FAST and TURBO prompts (CLI prompt length, or the serving context bound)
+// of at least kPromptMoeWmmaAutoMinTokens. Receipt: allin50-q4 (Qwen4 35B-A3B K-quant, gfx1151, p8192 FAST,
 // all-on 14672 ms vs all-on minus the envelope 31935 ms). Longer prompts run the same per-pass kernels in more passes
 // of kquant_prompt_pass_rows() rows; shorter prompts have no receipt and keep the exact grouped chain.
 inline constexpr std::uint64_t kPromptMoeWmmaAutoMinTokens = 8192U;
 // kquant_experts: every routed expert layer is a K-quant triplet the envelope admits (gate == up in Q4_K|Q5_K, down
-// Q4_K|Q5_K|Q6_K); GSQ, Q8 and H32 expert files never auto-select.
+// Q4_K|Q5_K|Q6_K). Native H32 uses the explicit WMMA switch.
 [[nodiscard]] constexpr bool prompt_moe_wmma_auto(Tier tier, std::uint64_t max_prompt_tokens, bool kquant_experts) noexcept {
     return (tier == Tier::fast || tier == Tier::turbo) && kquant_experts && max_prompt_tokens >= kPromptMoeWmmaAutoMinTokens;
 }

@@ -1,4 +1,5 @@
 #include "strix/known_prefix_prefill.hpp"
+#include "strix/q51_known_rows.hpp"
 #include "strix/compact_stage_images.hpp"
 #include "strix/known_prefill_limits.hpp"
 #include "strix/ctx_exact_memory.hpp"
@@ -77,6 +78,7 @@ std::pair<std::uint64_t,std::uint64_t> identities(const CompiledKnownPrefixPrefi
     std::uint64_t numerical=14695981039346656037ULL;
     for(char c:std::string_view("known-prefix-prefill-step-major-tile8-v1")) {numerical^=static_cast<unsigned char>(c);numerical*=1099511628211ULL;}
     hash(numerical,plan.tile8.window_kernel_plan_identity);hash(numerical,plan.logical_rows);hash(numerical,8U);
+    if (plan.tile8.h32_routed_union) hash(numerical,0x483332574d4d4131ULL); // H32WMMA1
     hash(numerical,static_cast<std::uint64_t>(plan.output_policy));
     for(auto row:plan.logit_row_indices) hash(numerical,row);
     auto execution=numerical;hash(execution,plan.tile8.window_execution_identity);hash_arena(execution,plan.arena.physical);
@@ -93,6 +95,15 @@ std::pair<std::uint64_t,std::uint64_t> identities(const CompiledKnownPrefixPrefi
     require(execution&&numerical&&execution!=plan.tile8.window_execution_identity&&numerical!=plan.tile8.window_kernel_plan_identity,
         "known prefill identity is zero or collides with the closed window");return {execution,numerical};
 }
+}
+KnownPrefillMoeRows known_prefill_moe_rows(const CompiledKnownPrefixPrefill& plan,
+    bool full_moe, bool a8_q51, bool a8_q80, bool prompt_wmma) noexcept {
+    const bool expert_union = plan.tile8.routed_expert_union_steps != 0U;
+    if (q51_known_rows::prefill_csr_enabled(full_moe, expert_union, a8_q51, a8_q80, plan.logical_rows))
+        return KnownPrefillMoeRows::a8_csr;
+    if (full_moe && expert_union && (plan.exact_grouped_moe.chunk_rows || (plan.tile8.h32_routed_union && prompt_wmma)))
+        return KnownPrefillMoeRows::grouped;
+    return KnownPrefillMoeRows::tiled;
 }
 std::uint64_t compact_qsa_input_savings(const ModelContract& model, bool compact_output, CompactPrefillAdmission admission) {
     require_compact_qsa_inputs_admitted(admission);

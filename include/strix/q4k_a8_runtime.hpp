@@ -21,6 +21,11 @@
 
 namespace strix {
 
+// The native H32 FP16 prompt path uses the same built HIP runtime, with no A8 arithmetic.
+[[nodiscard]] constexpr bool kquant_prompt_runtime_admitted(bool native_h32, bool a8_enabled) noexcept {
+    return native_h32 || a8_enabled;
+}
+
 [[nodiscard]] inline bool q4k_a8_runtime_enabled() {
 #if defined(STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME)
     static const bool enabled = envcfg::flag("STRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME", STRIX_Q4K_A8_RUNTIME_DEFAULT != 0);

@@ -35,7 +35,7 @@ inline constexpr unsigned kTileRows = 128U;  // rows per plan tile = one CTA of 
     return rule == lowprec::a4::WeightRule::mse_clip ? rot::WeightRule::mse_clip : rot::WeightRule::amax;
 }
 // Widest activation row of a pass: the row quantiser the binding runs (enqueue_quantise_rows, row_schedule: one wave per
-// row up to kWaveInputs = 3,072 inputs, one CTA per row above) keeps a row in one CTA up to core::iu4a4_dense
+// row up to 512 inputs, one CTA per row above) keeps a row in one CTA up to core::iu4a4_dense
 // kCtaInputs = 24,576 inputs (checked by a static_assert in the HIP section).
 inline constexpr unsigned kMaxWidth = grouped_iu4_g64::kRotMaxWidth;
 [[nodiscard]] constexpr bool supported(unsigned hidden, unsigned intermediate) noexcept {

@@ -802,12 +802,15 @@ __global__ __launch_bounds__(256) void grouped_gemm_kernel(Src src, Act a, unsig
 // incumbent = one 8-wave CTA per row (rows up to kCtaInputs), wave_rows = one wave per row, eight rows per CTA (rows up to
 // kWaveInputs; longer rows take the CTA form). by_width (the default of every enqueue) resolves to row_schedule(in).
 enum class QuantiseSchedule { incumbent, wave_rows, by_width };
-// Short rows (<= kWaveInputs = 3,072 inputs, e.g. MoE token rows 2,048 and expert h rows 512) run one wave per row: the
-// CTA form gives such a row ceil(in / 256) <= 12 busy waves of 8 and pays an LDS barrier per row; the wave form keeps
-// every wave busy and eight rows of loads in flight per CTA (decisive timing: tests/hip_iu4a4_dense_tests.hip
-// --schedule-timing).
+// Rows of at most two steps (<= 512 inputs, e.g. MoE expert h rows) run one wave per row: the CTA form leaves 6 of its 8
+// waves idle on such a row and pays an LDS barrier per row, the wave form keeps every wave busy. Wider rows keep the CTA
+// form: one wave streaming 8 steps of a 2,048-input row in series is slower than 8 waves of one step each. Measured on
+// gfx1151 (tests/hip_iu4a4_dense_tests.hip --schedule-timing 8192, images byte-identical): 65,536 x 512 incumbent
+// 1.989 ms / wave_rows 0.671 ms; 8,192 x 2,048 incumbent 0.377 ms / wave_rows 0.912 ms.
+inline constexpr unsigned kWaveRowsByWidth = 2U * 2U * rot::kBlock;  // 512 inputs = two steps
+static_assert(kWaveRowsByWidth <= detail::kWaveInputs, "by_width picks wave_rows only where the wave-row form takes the row");
 [[nodiscard]] inline QuantiseSchedule row_schedule(unsigned in) {
-    return in <= detail::kWaveInputs ? QuantiseSchedule::wave_rows : QuantiseSchedule::incumbent;
+    return in <= kWaveRowsByWidth ? QuantiseSchedule::wave_rows : QuantiseSchedule::incumbent;
 }
 [[nodiscard]] inline QuantiseSchedule resolve_schedule(QuantiseSchedule schedule, unsigned in) {
     return schedule == QuantiseSchedule::by_width ? row_schedule(in) : schedule;

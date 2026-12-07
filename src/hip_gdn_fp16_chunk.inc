@@ -562,12 +562,11 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6))) void s
 #pragma unroll
             for (unsigned s = 0; s < 2U; ++s) acc = wmma(frag(KTs + (16U * kt + l16) * kST + 16U * s), ub2[s], acc);
             if constexpr (State != strix::RecurrentStateType::f32) {
-                // Every complete block has the same rounding boundary as an
-                // aligned call split. The final block narrows on store below.
-                if (c + 1U < n) {
+                // Every complete block has the same rounding boundary as an aligned call split. Branch-free: the
+                // store round trip is idempotent (store(load(store(x))) == store(x), NaN included), so rounding the
+                // final block here too leaves the stored bits unchanged and keeps the update loop one basic block.
 #pragma unroll
-                    for (unsigned e = 0; e < 8U; ++e) acc[e] = Codec::load(Codec::store(acc[e]));
-                }
+                for (unsigned e = 0; e < 8U; ++e) acc[e] = strix::attn_core::rstate::stored_value<State>(acc[e]);
             }
             st[kt] = acc;
         }
@@ -605,11 +604,18 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6))) void s
         }
         __syncthreads();   // the next stage overwrites every LDS buffer
     }
+    // The store rebuilds its element addresses from a base pinned after the loop. Otherwise LLVM reuses the 64
+    // per-element 64-bit addresses of the incoming-state load, live across the whole chunk loop beside the 64-register
+    // state (128 VGPRs): for 16-bit state elements they spilled to scratch (allin56 g31: 436-476 B, 108-118 spills).
+    // store_select == Codec::store without a per-element NaN branch next to the loop-carried tile.
+    auto* out = state;
+    asm volatile("" : "+s"(out));
 #pragma unroll
     for (unsigned kt = 0; kt < 8U; ++kt)
 #pragma unroll
         for (unsigned e = 0; e < 8U; ++e)
-            state[gwin::state_index<Storage>(head, 16U * kt + 2U * e + rh, col, kD)] = Codec::store(st[kt][e]);
+            out[gwin::state_index<Storage>(head, 16U * kt + 2U * e + rh, col, kD)] =
+                strix::attn_core::rstate::store_select<State>(st[kt][e]);
 }
 
 // The new conv history: the BF16 inputs of rows count - 4 .. count - 1 (the old history below row 0); launched after

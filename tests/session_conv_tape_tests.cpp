@@ -176,6 +176,56 @@ void tape_equals_replay(unsigned prefix, unsigned rows, unsigned keep, bool expe
     check(taped.history == replayed.history, "next append equal");
 }
 
+// One-lane commit route of the resident decoder (ResidentDecoder::commit with the fused history repair): a lone taped
+// window committed as a one-prefix batch whose repair stores resident_history_value() leaves the state of the
+// per-stream copy commit (advance_histories), and the repair runs exactly for a positive short prefix.
+template <unsigned MaxChunk>
+void lone_repair_equals_copies(unsigned prefix, unsigned rows, unsigned keep, bool expect_tape = true) {
+    Lane<MaxChunk> repaired, copied;
+    for (auto* lane : {&repaired, &copied}) {
+        lane->tape.resize(std::size_t{MaxChunk} * lane->state.convolution_row_elements());
+        lane->state.bind_convolution_tape(lane->tape, MaxChunk);
+        for (unsigned done = 0; done < prefix;) {
+            const unsigned chunk = prefix - done < MaxChunk ? prefix - done : MaxChunk;
+            lane->append(chunk, false);
+            done += chunk;
+        }
+        lane->append(rows, true);
+        check(lane->state.staged(), "lone repair: staged append");
+    }
+    copied.commit(keep);
+    using State = decltype(repaired.state);
+    const std::array<std::uint32_t, MaxChunk> tokens{};
+    const std::array<typename State::StagedPrefix, 1> one{{{&repaired.state, std::span(tokens).first(rows), keep}}};
+    unsigned repairs = 0U;
+    State::commit_staged_batch(repaired, std::span(one), [&](State&, std::span<const std::uint32_t> kept) {
+        ++repaired.replays;
+        repaired.append(static_cast<unsigned>(kept.size()), false);
+    }, [&](std::span<const typename State::StagedPrefix> staged) {
+        for (const auto& item : staged) {
+            const auto saved = item.state->staged_history_repair(item.keep);
+            if (saved.empty()) continue;
+            ++repairs;
+            item.state->visit_resident_history(saved,
+                [&](float* dst, const float* checkpoint, const float* tape, unsigned count, unsigned width) {
+                    const auto size = std::size_t{count} * width;
+                    for (std::size_t i = 0; i < size; ++i)
+                        dst[i] = session::resident_history_value(checkpoint, tape, size, width, item.keep, i);
+                });
+        }
+        return repairs != 0U;
+    });
+    check(repairs == unsigned{expect_tape && keep != 0U && keep < rows},
+          "lone repair: only a positive short taped prefix is repaired");
+    check(!repaired.state.staged() && !repaired.state.poisoned(), "lone repair: commit published");
+    check(repaired.state.committed() == copied.state.committed(), "lone repair: frontier == copies");
+    check(repaired.replays == copied.replays, "lone repair: same commit form as the copies (tape or replay)");
+    check(repaired.history == copied.history, "lone repair: histories == copies");
+    repaired.append(2, false);
+    copied.append(2, false);
+    check(repaired.history == copied.history, "lone repair: next append == copies");
+}
+
 void adopt_taped_preview() {
     for (const auto keep : {0U, 2U, 5U}) {
         Lane<8U> ordinary, preview;
@@ -463,6 +513,12 @@ int main() {
     for (unsigned prefix : {0U, 1U, 2U, 5U, 37U})
         for (unsigned rows = 1; rows <= 8U; ++rows)
             for (unsigned keep = 0; keep <= rows; ++keep) tape_equals_replay<8>(prefix, rows, keep, true);
+    // The one-lane decoder commit through the fused repair equals the copy commit, every R and kept prefix.
+    for (unsigned prefix : {0U, 1U, 2U, 5U, 37U})
+        for (unsigned rows = 1; rows <= 8U; ++rows)
+            for (unsigned keep = 0; keep <= rows; ++keep) lone_repair_equals_copies<8>(prefix, rows, keep);
+    lone_repair_equals_copies<13>(20, 13, 5, false);  // a ring-saving chunk keeps its replay on both routes
+    lone_repair_equals_copies<13>(20, 12, 5);
     // A chunk that saves ring rows (13 rows overwrite the window ring of 16 slots) keeps the replay.
     tape_equals_replay<13>(20, 13, 5, false);
     tape_equals_replay<13>(20, 12, 5, true);

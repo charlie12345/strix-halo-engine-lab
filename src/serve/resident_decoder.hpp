@@ -763,6 +763,11 @@ public:
         cheap_mixed_verify_ = cheap_mixed_verify(tier);
         serve::bind_wide_mixed_graphs_default(tier);
         wide_mixed_graphs_ = serve::wide_mixed_graphs_enabled();
+        bind_history_repair(tier, lanes);
+    }
+    // The convolution history rebuild of a partial commit (resolve_fused_history_repair). The command line binds it
+    // alone: it shares the server's resolver and commit route, so both take the same rebuild for the same request.
+    void bind_history_repair(profile::Name tier, unsigned lanes = 1U) {
         const auto repair = resolve_fused_history_repair(tier, lanes);
         fused_history_repair_ = repair.on;
         std::fprintf(stderr, "strix-history-repair/v2 model=%s fused=%u origin=%s lanes=%u cheap_mixed_verify=%u\n",
@@ -1720,11 +1725,23 @@ public:
         return plain_row_ && (backend_.cuda_sp4_decode_bound() || !backend_.lowbit_applies(ResidentAppendKind::decode, 1U));
     }
 
+    // A taped partial commit rebuilds its convolution histories with the served mixed commit's one-launch repair
+    // when the resolver binds it (fused_history_repair_); otherwise, or with no repair image, by per-stream copies.
     void commit(unsigned rows) {
         auto& state = slots_.front()->state();
-        state.commit_staged(backend_.programs(), rows, [&](unsigned keep) {
-            (void)append(state, std::span<const unsigned>(verify_ids_).first(keep), keep == 1U, {}, ResidentAppendKind::verify);
-        });
+        if (!fused_history_repair_) {
+            state.commit_staged(backend_.programs(), rows, [&](unsigned keep) {
+                (void)append(state, std::span<const unsigned>(verify_ids_).first(keep), keep == 1U, {}, ResidentAppendKind::verify);
+            });
+            return;
+        }
+        static_assert(std::is_same_v<unsigned, std::uint32_t>, "verify ids are the staged prefix tokens");
+        const std::array<typename AppendState::StagedPrefix, 1> prefix{{
+            {&state, std::span<const std::uint32_t>(verify_ids_.data(), state.staged_rows()), rows}}};
+        AppendState::commit_staged_batch(backend_.programs(), std::span(prefix),
+            [&](AppendState& staged, std::span<const std::uint32_t> kept) {
+                (void)append(staged, kept, kept.size() == 1U, {}, ResidentAppendKind::verify);
+            }, [&](auto prefixes) { return enqueue_mixed_history_repair(prefixes); });
     }
 
     // Forward and prefix commit already wait before publishing results.

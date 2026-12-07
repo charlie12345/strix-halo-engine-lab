@@ -1423,6 +1423,8 @@ std::vector<HipMtpGreedyCycleResult> joint_cycle(std::span<const HipMtpGreedyCoh
     HipMtpGreedyCohortStats* stats,MtpBatchWindowController& controller) {
     using clock=std::chrono::steady_clock;
     const auto start=clock::now();
+    // The served round's multi-session draft batch (STRIX_COHORT_DRAFT_BATCH, bitwise each session's chain).
+    const bool batch_prefer=spec::cohort_cycle_prefers_draft_batch(spec::cohort_round_draft_batch(),members.size());
     std::vector<MtpBatchWindowController::Request> requests;
     for(const auto& c:members) {
         require(c.runtime && c.initial && c.runtime->window_verifier(),"joint MTP cycle requires a window verifier");
@@ -1449,13 +1451,13 @@ std::vector<HipMtpGreedyCycleResult> joint_cycle(std::span<const HipMtpGreedyCoh
             open[k]=c.runtime->drafting();
             if(!open[k]) {out[k].final_target=*c.initial;out[k].eos=true;}
         }
-        const auto drafts=cohort_drafts(members,open,stats,&executed);
+        const auto drafts=cohort_drafts(members,open,stats,&executed,batch_prefer);
         const auto chained=clock::now();
         std::uint32_t draft_steps=0;
         std::vector<std::size_t> retained(members.size(),0U);
         // The controller's acceptance history learns from predictor drafts only (context rows have their own).
         std::vector<std::size_t> predictor_rows(members.size(),0U);
-        if(cohort_cycle_pack(members.size()) && !draft_batch_enabled(members)) {
+        if(cohort_cycle_pack(members.size()) && !draft_batch_enabled(members,batch_prefer)) {
             std::vector<bool> chains(members.size(),false);
             for(std::size_t k=0;k<members.size();++k) chains[k]=open[k] && members[k].runtime->draft_chain_open();
             pack_predictor_owners(members,chains);
@@ -1489,7 +1491,7 @@ std::vector<HipMtpGreedyCycleResult> joint_cycle(std::span<const HipMtpGreedyCoh
         // The complete candidates (context rows included, marked by external_first) as choose() priced them: the yield
         // calibration compares like with like; observe() updates predictor histories below external_first only.
         controller.observe(requests,rows,accepted,draft_ms,target_ms,draft_steps);
-        if(draft_batch_enabled(members) && draft_batch_ab()) draft_batch_ab_timing().add(members.size(),draft_ms,draft_ms+target_ms,emitted);
+        if(draft_batch_enabled(members,batch_prefer) && draft_batch_ab()) draft_batch_ab_timing().add(members.size(),draft_ms,draft_ms+target_ms,emitted);
         // STRIX_MTP_BATCH_LOG=2 adds the plan's estimate (of the executed plan, probes included) and per member
         // slot:position:limit:remaining budget:planned rows/predictor steps launched/predictor drafts retained
         // before extension/predictor drafts kept after it/all candidates/verified rows/accepted/emitted, the
@@ -1670,7 +1672,9 @@ std::vector<HipMtpGreedyCycleResult> cohort_cycle(std::span<const HipMtpGreedyCo
     const std::uint32_t budget_rows=cohort_budget_rows();
     const std::uint32_t cap=max_rows_override?max_rows_override:members.size()>=3U?2U:members.size()==2U?4U:8U;
     try {
-        auto drafts=cohort_draft_phase(members,cap,open,stats);
+        // The lockstep cycle drafts its sessions through the served round's multi-session batch too (same lever).
+        auto drafts=cohort_draft_phase(members,cap,open,stats,
+            spec::cohort_cycle_prefers_draft_batch(spec::cohort_round_draft_batch(),members.size()));
         for(std::size_t m=0;m<members.size();++m) {
             const auto& c=members[m];
             if(!open[m]){out[m].final_target=*c.initial;out[m].eos=true;continue;}

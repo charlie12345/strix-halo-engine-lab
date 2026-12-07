@@ -59,8 +59,10 @@ A lane the batch cannot run (sampled drafts, another kernel branch) drafts alone
 shared-execution witness records why (`draft_declines`). The batch admits compact draft heads
 of one form: Q4_0 copies, or Q8_0 rows gathered from a Q8_0 head (Qwen4's static prefix
 vocabulary). It needs the persistent draft attention branch (`STRIX_QPERSIST_*`, on by default).
-`STRIX_COHORT_DRAFT_BATCH=0` keeps one chain per lane. `STRIX_MTP_DRAFT_BATCH=0|1` still decides
-every route.
+The private batch route uses the same rule: the CLI lockstep cohort, `--serve-route private`,
+and the lockstep and joint cycles of `hip_mtp_greedy_cohort_cycle`.
+`STRIX_COHORT_DRAFT_BATCH=0` keeps one chain per lane on both routes. `STRIX_MTP_DRAFT_BATCH=0|1`
+still decides every route.
 
 Qwen4-35B-A3B HIP's tiled CLI and shared HTTP scheduler resolve speculation at
 the live greedy cohort width. With the synthesized bundle, `--http-serve` loads the
@@ -284,7 +286,7 @@ tokens are compared with its own single-request run.
 | `STRIX_COHORT_ROWS=16\|32` | Global row budget per cycle: chunks of up to 8 rows in one stream of steps. |
 | `STRIX_COHORT_WIDE=gdn,qsa,head,moe,combine,inject\|all` | With a budget: the listed steps once for all chunks' rows (9..32). |
 | `STRIX_COHORT_GDN_SEGMENTS=0`, `STRIX_COHORT_DRAFT_INTERLEAVE=0` | Per-session GDN prepare/recurrence; one draft chain after another. |
-| `STRIX_COHORT_DRAFT_BATCH=0` | Served cohort route: draft each lane alone instead of one multi-row MTP draft launch per draft step (default on for two or more lanes). |
+| `STRIX_COHORT_DRAFT_BATCH=0` | Served cohort route and private batch route: draft each lane alone instead of one multi-row MTP draft launch per draft step (default on for two or more lanes). |
 | `STRIX_COHORT_SHARED_ACT_MERGED=0` | Shared-expert activation and scalar gate as one launch per session instead of one launch for the rows of every session (default; bitwise equal per row, measured 5.4 ms per cycle at 8 sessions, 1 ms at 2). A/B name `sharedact`. |
 | `STRIX_COHORT_QSA_SEGMENTS=1` | State-free QSA sub-parts once for all rows (neutral). |
 | `STRIX_COHORT_AB=1`, `STRIX_COHORT_AB_OFF=gdnseg,qsaseg,combine,draft,gdn,...` | Measurement: odd cohort cycles run without the listed features (wide families by name); mean cycle ms, tokens and tok/s per parity at exit. |

@@ -6,7 +6,8 @@
 // on its own stream: every draft step of every lane read the draft layer and the draft head again. The multi-session
 // draft batch (HipMtpRuntime::draft_batch_*) already runs step k of several open chains as one forward with
 // per-row positions, caches, workspaces and head replies, and every row's results equal its own chain bit for bit.
-// This lever lets the served round ask for that batch whenever two or more lanes draft.
+// This lever lets the served round ask for that batch whenever two or more lanes draft, and the private batch route's
+// cohort cycles (CLI lockstep cohort, HTTP --serve-route private, joint cycles) ask through the same rule.
 //
 // The batch's row contract preserves the per-lane proposals and proposal state. A member the batch cannot run (sampled
 // drafts, another kernel branch, an owner with other weights) declines and drafts alone, as before.
@@ -42,6 +43,13 @@ inline constexpr lever::Decl cohort_round_draft_batch_lever{
 // the lever or the binding's own full-round request (the lane-speculation opt-in) is on.
 [[nodiscard]] constexpr bool cohort_round_prefers_draft_batch(bool lever_on, bool full_round, std::size_t drafting) noexcept {
     return drafting >= 2U && (lever_on || full_round);
+}
+
+// The private batch route's cohort cycles (hip_mtp_greedy_cohort_cycle: the CLI lockstep cohort, and the lockstep and
+// joint cycles of the HTTP private route) draft their sessions through the same multi-session batch under the same
+// lever. They carry no full-round request of their own, so the lever alone decides (two or more sessions).
+[[nodiscard]] constexpr bool cohort_cycle_prefers_draft_batch(bool lever_on, std::size_t drafting) noexcept {
+    return cohort_round_prefers_draft_batch(lever_on, false, drafting);
 }
 
 // Q8_0 draft head batch: the shared rows launch reads rows [0, shared) once for every joined member but has no

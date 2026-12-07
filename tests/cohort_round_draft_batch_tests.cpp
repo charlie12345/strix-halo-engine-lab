@@ -59,6 +59,19 @@ void round_preference() {
     check(!spec::cohort_round_prefers_draft_batch(true, true, 1U), "a lone lane never asks for the batch");
     check(spec::cohort_round_prefers_draft_batch(true, false, 3U), "three lanes ask with the lever on");
     check(!spec::cohort_round_prefers_draft_batch(false, false, 3U), "lever off and no full round: per-lane chains");
+    // The private route's cohort cycles ask under the lever alone: the same answer as a served round without the
+    // full-round request, for every session count.
+    static_assert(!spec::cohort_cycle_prefers_draft_batch(true, 1U));
+    static_assert(spec::cohort_cycle_prefers_draft_batch(true, 2U));
+    static_assert(!spec::cohort_cycle_prefers_draft_batch(false, 8U));
+    for (std::size_t n = 0; n <= 16U; ++n)
+        for (const bool lever : {false, true})
+            check(spec::cohort_cycle_prefers_draft_batch(lever, n) == spec::cohort_round_prefers_draft_batch(lever, false, n),
+                  "private cycle = served round without a full-round request");
+    check(spec::cohort_cycle_prefers_draft_batch(spec::cohort_round_draft_batch_choice(nullptr).on, 4U),
+          "default: a four-session private cycle asks for the batch");
+    check(!spec::cohort_cycle_prefers_draft_batch(spec::cohort_round_draft_batch_choice("0").on, 4U),
+          "STRIX_COHORT_DRAFT_BATCH=0 restores per-session chains on the private route");
 }
 
 // cx-rev57 HIGH 1: a member whose device cut is armed never joins the ungated shared Q8 rows launch; it keeps its own

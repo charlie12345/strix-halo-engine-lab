@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <span>
@@ -110,21 +111,44 @@ inline void trace_pair_lane_ids(std::span<const std::uint32_t> prompt, const Coh
 // wall, and geometric prefix survival. The shared RowPlanner may buy fewer
 // rows once it sees the offers and each lane's observed acceptance.
 inline void configure_pair_lane_spec(CohortConfig& config, std::uint32_t slots, std::uint32_t physical_rows,
-                                     std::uint32_t draft_batch_lanes, double draft_batch_ms, double draft_depth_ms) {
+                                     std::uint32_t draft_batch_lanes, double draft_batch_ms, double draft_depth_ms,
+                                     bool seed_from_catchup = false) {
+    if (physical_rows == 0U || draft_batch_lanes == 0U)
+        throw std::invalid_argument("pair lane pricing needs target and draft capacity");
     const auto budget = pair_round_rows(PairLaneSpec::speculate, slots, physical_rows);
     config.max_draft_by_live.assign(slots, 0U);
     config.round_arms.enabled = false;
     config.verify_first_device_draft = true;
+    // A catch-up seed serves the first draft without a proposal forward. For
+    // this route also price the anchors-only arm: the same verify and catch-up
+    // machinery maintains the chain at depth zero. Use actual tail widths so
+    // a partial target pass can use its own warm graph price, when available.
+    const auto verify_cost = [&](std::uint32_t live, std::uint32_t window) {
+        const auto pass_cost = [&](std::uint32_t lanes) {
+            if (lanes == 0U) return 0.0;
+            const auto rows = lanes * window;
+            const auto prices = config.prior.measured_verify_ms;
+            const double measured = rows <= prices.size() ? prices[rows - 1U] : 0.0;
+            if (seed_from_catchup && measured > 0.0 && std::isfinite(measured)) return measured;
+            return config.prior.fixed_ms + config.prior.row_ms * rows + config.prior.lane_ms * lanes;
+        };
+        const auto lanes_per_pass = physical_rows / window;
+        return (live / lanes_per_pass) * pass_cost(lanes_per_pass) + pass_cost(live % lanes_per_pass);
+    };
     for (std::uint32_t live = 1; live <= slots; ++live) {
-        double best_rate = 0.0, survival = 1.0, emitted = 1.0;
+        double best_rate = seed_from_catchup ? live / verify_cost(live, 1U) : 0.0;
+        double survival = 1.0, emitted = 1.0;
         const auto draft_passes = (live + draft_batch_lanes - 1U) / draft_batch_lanes;
         const auto cap = std::min({config.max_draft, physical_rows - 1U, budget / live - 1U});
         for (std::uint32_t depth = 1; depth <= cap; ++depth) {
+            // Keep the legacy cost evaluation order for existing callers.
             const auto lanes_per_pass = physical_rows / (depth + 1U);
             const auto passes = (live + lanes_per_pass - 1U) / lanes_per_pass;
-            const double verify = config.prior.fixed_ms * passes +
+            const double verify = seed_from_catchup ? verify_cost(live, depth + 1U) : config.prior.fixed_ms * passes +
                 (config.prior.row_ms * (depth + 1U) + config.prior.lane_ms) * live;
-            const double draft = draft_passes * (draft_batch_ms + draft_depth_ms * depth);
+            const auto proposals = depth - (seed_from_catchup ? 1U : 0U);
+            const double draft = proposals == 0U ? 0.0 : draft_passes *
+                (draft_batch_ms * (seed_from_catchup ? proposals : 1U) + draft_depth_ms * proposals);
             emitted += (survival *= config.accept_prior);
             const double rate = emitted * live / (verify + draft);
             if (rate > best_rate) {

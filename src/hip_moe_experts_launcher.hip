@@ -1,4 +1,5 @@
 #include "moe_core/hip_bf16_dot2.hpp"
+#include "core/hadamard.hpp"
 #include "moe_core/hip_h32.hpp"
 #include "strix/moe/h32_image.hpp"
 #include "strix/weight/decoder_format.hpp"
@@ -566,11 +567,27 @@ __global__ void routed_activation_kernel(
         up;
 }
 
+// Element address of (row r, slot s): base + r * row + s * slot. Rows and per-pair slots of the serial owners are
+// strided (window rows: the retained row stride; per-row inputs: slot 0), so no device pointer tables are needed.
+template <typename T>
+struct ExactAddr {
+    T* base = nullptr;
+    std::uint64_t row = 0, slot = 0;
+    __host__ __device__ T* at(std::uint32_t r, std::uint32_t s) const { return base + r * row + s * slot; }
+};
+
 // The routed_activation_kernel expression on one [gate | up] slot (batched slots and the exact grouped trait).
+template <bool StageH32 = false>
 __device__ __forceinline__ void routed_activation_element(float* workspace, std::uint32_t index, std::uint32_t intermediate_size) {
     const float gate = workspace[index];
     const float up = workspace[intermediate_size + index];
-    workspace[index] = (gate / (1.0F + expf(-gate))) * up;
+    const float value = (gate / (1.0F + expf(-gate))) * up;
+    if constexpr (StageH32) {
+        // Keep the FP32 store boundary of the separate SiLU-times-up stage.
+        workspace[index] = moe_core::h32::lane_value(core::materialize_fp32(value), index);
+    } else {
+        workspace[index] = value;
+    }
 }
 // Also the moe-wave-rows activation and the q4pf-P1 exact grouped trait (all builds).
 // Each y block owns one pre-existing [gate,up] slot. Arithmetic and x indexing
@@ -944,33 +961,53 @@ bool wave_rows_dot2(const HipMoeExpertsLauncherConfig& config, const RoutedTenso
         config.intermediate_size % (down == 12U || down == 13U || down == 14U ? 256U : 32U) == 0U;
 }
 
-template <typename Input>
+bool wave_rows_stage_h32(const HipMoeExpertsLauncherConfig& config, WeightKind gate, WeightKind up,
+    WeightKind down) noexcept {
+    return config.h32_stage && gate == WeightKind::h32_iq4_nl && up == gate && down == gate &&
+        config.hidden_size % moe_core::h32::width == 0U && config.intermediate_size % moe_core::h32::width == 0U;
+}
+
+template <class InputView, class OutputView>
+void launch_wave_rows_stage_h32_input(InputView input, OutputView output, std::uint32_t width,
+    std::uint32_t rows, const std::uint32_t* status) {
+    STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(wave_rows_stage_h32_input_kernel<InputView, OutputView>),
+        dim3((width + kThreads - 1U) / kThreads, rows), dim3(kThreads), 0, hip_execution_stream(),
+        input, output, width, status);
+    check_hip(hipGetLastError(), "HIP wave-row H32 input staging");
+}
+
+template <bool StageH32 = false, typename Input>
 void launch_wave_rows_gate_up(WeightKind kind, const Input* input, const std::uint32_t* routes, std::uint32_t top_k,
     const RuntimeTensorBinding& gate, const RuntimeTensorBinding& up, std::uint32_t input_width,
     std::uint32_t output_width, std::uint32_t experts, float* slots, const std::uint32_t* status, bool pair, bool dot2 = false) {
     const std::uint32_t rows_per_block = pair && !dot2 ? 16U : 8U;  // eight waves per block, one or two rows per wave
     const dim3 grid((output_width + rows_per_block - 1U) / rows_per_block, 2U * top_k);
 #define STRIX_WAVE_GATE_UP_LAUNCH(rows, kind_name, dot2_value) STRIX_HIP_LAUNCH_GGL(Wave32, \
-        HIP_KERNEL_NAME(wave_rows_gate_up_kernel<rows, Input, WeightKind::kind_name, dot2_value>), grid, dim3(kThreads), 0, \
+        HIP_KERNEL_NAME(wave_rows_gate_up_kernel<rows, Input, WeightKind::kind_name, dot2_value, StageH32>), grid, dim3(kThreads), 0, \
         hip_execution_stream(), input, routes, reinterpret_cast<const void*>(gate.address), \
         reinterpret_cast<const void*>(up.address), input_width, output_width, experts, slots, status)
 #define STRIX_WAVE_GATE_UP_CASE(kind_name) \
     do { if (dot2) STRIX_WAVE_GATE_UP_LAUNCH(1U, kind_name, true); \
          else if (pair) STRIX_WAVE_GATE_UP_LAUNCH(2U, kind_name, false); \
          else STRIX_WAVE_GATE_UP_LAUNCH(1U, kind_name, false); } while (false)
-    switch (kind) {
-    case WeightKind::q4_k: STRIX_WAVE_GATE_UP_CASE(q4_k); break;
-    case WeightKind::q5_k: STRIX_WAVE_GATE_UP_CASE(q5_k); break;
-    case WeightKind::q8_0: STRIX_WAVE_GATE_UP_CASE(q8_0); break;
-    case WeightKind::iq4_nl:
-        if (pair) STRIX_WAVE_GATE_UP_LAUNCH(2U, iq4_nl, false);
-        else STRIX_WAVE_GATE_UP_LAUNCH(1U, iq4_nl, false);
-        break;
-    case WeightKind::h32_iq4_nl:
+    if constexpr (StageH32) {
         if (pair) STRIX_WAVE_GATE_UP_LAUNCH(2U, h32_iq4_nl, false);
         else STRIX_WAVE_GATE_UP_LAUNCH(1U, h32_iq4_nl, false);
-        break;
-    default: throw std::logic_error("moe-wave-rows gate/up kind outside wave_rows_kinds");
+    } else {
+        switch (kind) {
+        case WeightKind::q4_k: STRIX_WAVE_GATE_UP_CASE(q4_k); break;
+        case WeightKind::q5_k: STRIX_WAVE_GATE_UP_CASE(q5_k); break;
+        case WeightKind::q8_0: STRIX_WAVE_GATE_UP_CASE(q8_0); break;
+        case WeightKind::iq4_nl:
+            if (pair) STRIX_WAVE_GATE_UP_LAUNCH(2U, iq4_nl, false);
+            else STRIX_WAVE_GATE_UP_LAUNCH(1U, iq4_nl, false);
+            break;
+        case WeightKind::h32_iq4_nl:
+            if (pair) STRIX_WAVE_GATE_UP_LAUNCH(2U, h32_iq4_nl, false);
+            else STRIX_WAVE_GATE_UP_LAUNCH(1U, h32_iq4_nl, false);
+            break;
+        default: throw std::logic_error("moe-wave-rows gate/up kind outside wave_rows_kinds");
+        }
     }
 #undef STRIX_WAVE_GATE_UP_CASE
 #undef STRIX_WAVE_GATE_UP_LAUNCH
@@ -980,28 +1017,31 @@ void launch_wave_rows_gate_up(WeightKind kind, const Input* input, const std::ui
 void launch_wave_rows_down(WeightKind kind, const float* slots, const std::uint32_t* routes,
     const float* route_weights, std::uint32_t top_k, const RuntimeTensorBinding& weights,
     std::uint32_t intermediate_size, std::uint32_t hidden_size, std::uint32_t experts, float* output,
-    const std::uint32_t* status, bool pair, bool dot2 = false) {
+    const std::uint32_t* status, bool pair, bool dot2 = false, bool stage_h32 = false) {
     const std::uint32_t rows_per_block = pair && !dot2 ? 16U : 8U;
     const dim3 grid((hidden_size + rows_per_block - 1U) / rows_per_block);
-#define STRIX_WAVE_DOWN_LAUNCH(rows, kind_name, dot2_value) STRIX_HIP_LAUNCH_GGL(Wave32, \
-        HIP_KERNEL_NAME(wave_rows_down_accumulate_kernel<rows, WeightKind::kind_name, dot2_value>), grid, dim3(kThreads), 0, \
+#define STRIX_WAVE_DOWN_LAUNCH(rows, kind_name, dot2_value, stage_value) STRIX_HIP_LAUNCH_GGL(Wave32, \
+        HIP_KERNEL_NAME(wave_rows_down_accumulate_kernel<rows, WeightKind::kind_name, dot2_value, stage_value>), grid, dim3(kThreads), 0, \
         hip_execution_stream(), slots, routes, route_weights, top_k, reinterpret_cast<const void*>(weights.address), \
         intermediate_size, hidden_size, experts, output, status)
 #define STRIX_WAVE_DOWN_CASE(kind_name) \
-    do { if (dot2) STRIX_WAVE_DOWN_LAUNCH(1U, kind_name, true); \
-         else if (pair) STRIX_WAVE_DOWN_LAUNCH(2U, kind_name, false); \
-         else STRIX_WAVE_DOWN_LAUNCH(1U, kind_name, false); } while (false)
+    do { if (dot2) STRIX_WAVE_DOWN_LAUNCH(1U, kind_name, true, false); \
+         else if (pair) STRIX_WAVE_DOWN_LAUNCH(2U, kind_name, false, false); \
+         else STRIX_WAVE_DOWN_LAUNCH(1U, kind_name, false, false); } while (false)
     switch (kind) {
     case WeightKind::q5_1: STRIX_WAVE_DOWN_CASE(q5_1); break;
     case WeightKind::q8_0: STRIX_WAVE_DOWN_CASE(q8_0); break;
     case WeightKind::q4_k: STRIX_WAVE_DOWN_CASE(q4_k); break;
     case WeightKind::iq4_nl:
-        if (pair) STRIX_WAVE_DOWN_LAUNCH(2U, iq4_nl, false);
-        else STRIX_WAVE_DOWN_LAUNCH(1U, iq4_nl, false);
+        if (pair) STRIX_WAVE_DOWN_LAUNCH(2U, iq4_nl, false, false);
+        else STRIX_WAVE_DOWN_LAUNCH(1U, iq4_nl, false, false);
         break;
     case WeightKind::h32_iq4_nl:
-        if (pair) STRIX_WAVE_DOWN_LAUNCH(2U, h32_iq4_nl, false);
-        else STRIX_WAVE_DOWN_LAUNCH(1U, h32_iq4_nl, false);
+        if (stage_h32) {
+            if (pair) STRIX_WAVE_DOWN_LAUNCH(2U, h32_iq4_nl, false, true);
+            else STRIX_WAVE_DOWN_LAUNCH(1U, h32_iq4_nl, false, true);
+        } else if (pair) STRIX_WAVE_DOWN_LAUNCH(2U, h32_iq4_nl, false, false);
+        else STRIX_WAVE_DOWN_LAUNCH(1U, h32_iq4_nl, false, false);
         break;
     case WeightKind::q5_k: STRIX_WAVE_DOWN_CASE(q5_k); break;
     case WeightKind::q6_k: STRIX_WAVE_DOWN_CASE(q6_k); break;
@@ -1073,16 +1113,29 @@ void launch_typed(
         const bool dot2 = wave_rows_dot2(config, tensors);
         auto* slots = reinterpret_cast<float*>(temporary.address +
             wave_rows_slots_offset(config.intermediate_size, config.hidden_size));
-        launch_wave_rows_gate_up(weight_kind(tensors.gate.manifest->ggml_type), input, routes, config.top_k,
-            *tensors.gate.runtime, *tensors.up.runtime, config.hidden_size, config.intermediate_size,
-            config.expert_count, slots, status, config.wave_pair, dot2);
-        STRIX_HIP_LAUNCH_GGL(Wave32, batched_routed_activation_kernel,
-            dim3((config.intermediate_size + kThreads - 1U) / kThreads, config.top_k), dim3(kThreads), 0,
-            hip_execution_stream(), slots, config.intermediate_size, status);
+        const auto gate = weight_kind(tensors.gate.manifest->ggml_type);
+        const auto up = weight_kind(tensors.up.manifest->ggml_type);
+        const auto down = weight_kind(tensors.down.manifest->ggml_type);
+        const auto H = config.hidden_size, I = config.intermediate_size, K = config.top_k, E = config.expert_count;
+        const bool stage_h32 = wave_rows_stage_h32(config, gate, up, down);
+        const dim3 activation_grid((I + kThreads - 1U) / kThreads, K);
+        if (stage_h32) {
+            // Gate/up owns the accumulation area until down overwrites it.
+            launch_wave_rows_stage_h32_input(ExactAddr<const Storage>{input}, ExactAddr<float>{accumulation}, H, 1U, status);
+            launch_wave_rows_gate_up<true>(gate, accumulation, routes, K, *tensors.gate.runtime, *tensors.up.runtime,
+                H, I, E, slots, status, config.wave_pair);
+            const ExactAddr<float> slot_view{slots, 0U, 2ULL * I};
+            STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_grouped_activation_kernel<ExactAddr, true>),
+                activation_grid, dim3(kThreads), 0, hip_execution_stream(), slot_view, K, I, status);
+        } else {
+            launch_wave_rows_gate_up(gate, input, routes, K, *tensors.gate.runtime, *tensors.up.runtime,
+                H, I, E, slots, status, config.wave_pair, dot2);
+            STRIX_HIP_LAUNCH_GGL(Wave32, batched_routed_activation_kernel, activation_grid, dim3(kThreads), 0,
+                hip_execution_stream(), slots, I, status);
+        }
         check_hip(hipGetLastError(), "HIP wave-row routed-expert activation launch");
-        launch_wave_rows_down(weight_kind(tensors.down.manifest->ggml_type), slots, routes, weights, config.top_k,
-            *tensors.down.runtime, config.intermediate_size, config.hidden_size, config.expert_count,
-            accumulation, status, config.wave_pair, dot2);
+        launch_wave_rows_down(down, slots, routes, weights, K, *tensors.down.runtime, I, H, E,
+            accumulation, status, config.wave_pair, dot2, stage_h32);
     }
     for (std::uint32_t slot = 0; !wave_rows &&
          slot < config.top_k;
@@ -1197,15 +1250,6 @@ void launch_typed(
 // exact_rows_gate_up_kernel and the serial wave_rows_down_accumulate_kernel<1>; layers on this serial chain (every
 // kind of weight_kind) run enqueue_exact_grouped_moe over the window or, on the prompt route, over the full-T step.
 constexpr std::uint32_t kExactOut = 4U, kExactPairs = 4U, kExactWaves = 4U;
-
-// Element address of (row r, slot s): base + r * row + s * slot. Rows and per-pair slots of the serial owners are
-// strided (window rows: the retained row stride; per-row inputs: slot 0), so no device pointer tables are needed.
-template <typename T>
-struct ExactAddr {
-    T* base = nullptr;
-    std::uint64_t row = 0, slot = 0;
-    __host__ __device__ T* at(std::uint32_t r, std::uint32_t s) const { return base + r * row + s * slot; }
-};
 
 // Cohort windows retain independent arenas. Pass their row bases by value
 // so the CSR and all consumers share a row index without uploading metadata.
@@ -2111,6 +2155,7 @@ std::uint64_t implementation_identity(
             config.activation));
     if (config.wave_rows) hash_u64(hash,0x5741564552305731ULL);
     if (config.wave_rows && config.wave_pair) hash_u64(hash,0x5741564550414952ULL);
+    if (config.h32_stage) hash_u64(hash,0x4833325354414701ULL);
     if (config.decode_bf16_dot2) hash_u64(hash,0x4246444f54320001ULL);
     if (config.q4k_a8g32_gate_up) hash_u64(hash,0x51344b4138473332ULL);
     if (config.grouped_exact_q51_down) hash_u64(hash,0x5135314752505631ULL);
@@ -3887,36 +3932,56 @@ void exact_known_rows_enqueue(const HipMoeExpertsLauncherConfig& config, const E
     STRIX_HIP_LAUNCH_GGL(Wave32, exact_rows_summary_kernel<wide>, dim3(1), dim3(32), 0, stream, offsets, pairs, E, K, count, active,
         status, summary, counts);
     check_hip(hipGetLastError(), "known-window exact routed rows summary");
+    const bool stage_h32 = wave_rows_stage_h32(config, x.gate_kind, x.up_kind, x.down_kind);
     const dim3 gate_up_grid((I + 7U) / 8U, std::min(E, active * K), 2U);
-#define STRIX_EXACT_GATE_UP(kind_name) STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_rows_gate_up_kernel<WeightKind::kind_name, Addr>),     gate_up_grid, dim3(kThreads), 0, stream, x.hidden, K, x.gate, x.up, H, I, counts, summary, offsets, pairs, x.slots, status)
+#define STRIX_EXACT_GATE_UP(kind_name, input_view, stage_value) \
+    STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_rows_gate_up_kernel<WeightKind::kind_name, Addr, stage_value>), \
+        gate_up_grid, dim3(kThreads), 0, stream, input_view, K, x.gate, x.up, H, I, counts, summary, offsets, pairs, \
+        x.slots, status)
     switch (x.gate_kind) {
-    case WeightKind::q4_k: STRIX_EXACT_GATE_UP(q4_k); break;
-    case WeightKind::q5_k: STRIX_EXACT_GATE_UP(q5_k); break;
-    case WeightKind::q8_0: STRIX_EXACT_GATE_UP(q8_0); break;
-    case WeightKind::iq4_nl: STRIX_EXACT_GATE_UP(iq4_nl); break;
-    case WeightKind::h32_iq4_nl: STRIX_EXACT_GATE_UP(h32_iq4_nl); break;
+    case WeightKind::q4_k: STRIX_EXACT_GATE_UP(q4_k, x.hidden, false); break;
+    case WeightKind::q5_k: STRIX_EXACT_GATE_UP(q5_k, x.hidden, false); break;
+    case WeightKind::q8_0: STRIX_EXACT_GATE_UP(q8_0, x.hidden, false); break;
+    case WeightKind::iq4_nl: STRIX_EXACT_GATE_UP(iq4_nl, x.hidden, false); break;
+    case WeightKind::h32_iq4_nl:
+        if (stage_h32) {
+            launch_wave_rows_stage_h32_input(x.hidden, x.accumulation, H, active, status);
+            STRIX_EXACT_GATE_UP(h32_iq4_nl, exact_read_view(x.accumulation), true);
+        } else {
+            STRIX_EXACT_GATE_UP(h32_iq4_nl, x.hidden, false);
+        }
+        break;
     default: throw std::logic_error("known-window exact routed rows gate/up kind outside the wave-rows set");
     }
 #undef STRIX_EXACT_GATE_UP
     check_hip(hipGetLastError(), "known-window exact routed rows gate/up");
-    STRIX_HIP_LAUNCH_GGL(Wave32, exact_grouped_activation_kernel<Addr>, dim3((I + kThreads - 1U) / kThreads, active * K), dim3(kThreads), 0,
-        stream, x.slots, K, I, status);
+    const dim3 activation_grid((I + kThreads - 1U) / kThreads, active * K);
+    if (stage_h32) {
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_grouped_activation_kernel<Addr, true>),
+            activation_grid, dim3(kThreads), 0, stream, x.slots, K, I, status);
+    } else {
+        STRIX_HIP_LAUNCH_GGL(Wave32, exact_grouped_activation_kernel<Addr>, activation_grid, dim3(kThreads), 0,
+            stream, x.slots, K, I, status);
+    }
     check_hip(hipGetLastError(), "known-window exact routed rows activation");
     const auto band = exact_down_band_rows(active, K);
     const dim3 down_grid((H + 7U) / 8U, (active + band - 1U) / band);
     const auto dot_bytes = 8U * band * K * static_cast<unsigned>(sizeof(float));
-#define STRIX_EXACT_GROUPED_DOWN(kind_name) \
-    STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_rows_down_kernel<WeightKind::kind_name, Addr>), \
+#define STRIX_EXACT_GROUPED_DOWN(kind_name, stage_value) \
+    STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_rows_down_kernel<WeightKind::kind_name, Addr, stage_value>), \
         down_grid, dim3(kThreads), dot_bytes, stream, exact_read_view(x.slots), x.weights, K, x.down, I, H, \
         counts, summary, offsets, pairs, active, band, x.accumulation, status)
     switch (x.down_kind) {
-    case WeightKind::q5_1: STRIX_EXACT_GROUPED_DOWN(q5_1); break;
-    case WeightKind::q8_0: STRIX_EXACT_GROUPED_DOWN(q8_0); break;
-    case WeightKind::q4_k: STRIX_EXACT_GROUPED_DOWN(q4_k); break;
-    case WeightKind::q5_k: STRIX_EXACT_GROUPED_DOWN(q5_k); break;
-    case WeightKind::q6_k: STRIX_EXACT_GROUPED_DOWN(q6_k); break;
-    case WeightKind::iq4_nl: STRIX_EXACT_GROUPED_DOWN(iq4_nl); break;
-    case WeightKind::h32_iq4_nl: STRIX_EXACT_GROUPED_DOWN(h32_iq4_nl); break;
+    case WeightKind::q5_1: STRIX_EXACT_GROUPED_DOWN(q5_1, false); break;
+    case WeightKind::q8_0: STRIX_EXACT_GROUPED_DOWN(q8_0, false); break;
+    case WeightKind::q4_k: STRIX_EXACT_GROUPED_DOWN(q4_k, false); break;
+    case WeightKind::q5_k: STRIX_EXACT_GROUPED_DOWN(q5_k, false); break;
+    case WeightKind::q6_k: STRIX_EXACT_GROUPED_DOWN(q6_k, false); break;
+    case WeightKind::iq4_nl: STRIX_EXACT_GROUPED_DOWN(iq4_nl, false); break;
+    case WeightKind::h32_iq4_nl:
+        if (stage_h32) STRIX_EXACT_GROUPED_DOWN(h32_iq4_nl, true);
+        else STRIX_EXACT_GROUPED_DOWN(h32_iq4_nl, false);
+        break;
     default: throw std::logic_error("known-window exact routed rows down kind outside the wave-rows set");
     }
 #undef STRIX_EXACT_GROUPED_DOWN

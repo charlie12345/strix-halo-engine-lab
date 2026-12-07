@@ -284,6 +284,7 @@ HipMoeExpertsLauncherConfig with_ext(HipMoeExpertsLauncherConfig experts, const 
     experts.wave_rows = catalog.moe_wave_rows;
     experts.decode_bf16_dot2 = catalog.moe_decode_dot2;
     experts.wave_pair = catalog.moe_wave_rows && catalog.moe_wave_pair;
+    experts.h32_stage = catalog.moe_h32_stage;
     return experts;
 }
 

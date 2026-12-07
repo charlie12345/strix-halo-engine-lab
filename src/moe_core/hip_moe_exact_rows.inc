@@ -41,8 +41,9 @@ __global__ void exact_rows_summary_kernel(const std::uint32_t* offsets, const st
 // Gate/up of the window's (row, slot) pairs grouped by touched expert: blockIdx.y = touched expert index, z = role
 // (gate, up), one output row per wave; the expert's pairs in list order through the wave-rows leaf chains + virtual256_tree, the serial per-row
 // arithmetic, so each weight row is read from DRAM once per window and the later pairs hit the cache.
-template <WeightKind Kind, template <class> class Addr>
-__global__ __launch_bounds__(256) void exact_rows_gate_up_kernel(Addr<const std::uint16_t> input, std::uint32_t top_k,
+template <WeightKind Kind, template <class> class Addr, bool StageH32 = false>
+__global__ __launch_bounds__(256) void exact_rows_gate_up_kernel(
+    Addr<const std::conditional_t<StageH32, float, std::uint16_t>> input, std::uint32_t top_k,
     const void* gate, const void* up, std::uint32_t input_width, std::uint32_t output_width, const std::uint32_t* touched_list,
     const q51_known_rows::Summary* summary, const std::uint32_t* offsets, const std::uint32_t* pairs, Addr<float> slots,
     const std::uint32_t* status) {
@@ -56,12 +57,12 @@ __global__ __launch_bounds__(256) void exact_rows_gate_up_kernel(Addr<const std:
     const auto row = static_cast<std::uint64_t>(expert) * output_width + out;
     for (auto i = offsets[expert]; i < offsets[expert + 1U]; ++i) {
         const auto p = pairs[i];
-        const std::uint16_t* in = input.at(p / top_k, 0U);
+        const auto* in = input.at(p / top_k, 0U);
         const std::uint64_t rows[1] = {row};
         float partial[1][8] = {};
         // wave_rows_gate_up_kernel's leaf loop at Rows = 1 (wave_block_chunk / load_weight, the same chains).
         for (std::uint32_t chunk = 0; chunk < input_width; chunk += 256U) {
-            if (wave_block_chunk<Kind>(in, weights, input_width, rows, chunk, lane, partial)) continue;
+            if (wave_block_chunk<Kind, StageH32>(in, weights, input_width, rows, chunk, lane, partial)) continue;
 #pragma unroll
             for (unsigned j = 0; j < 8U; ++j) {
                 const auto feature = wave_feature<Kind>(chunk, lane, j);
@@ -84,7 +85,7 @@ constexpr std::uint32_t exact_down_band_rows(std::uint32_t active, std::uint32_t
 // wave_rows_down_accumulate_kernel<1>'s leaf chains + tree, so each down weight row is read from DRAM once per window
 // and the later pairs hit the cache. The dots wait in LDS; then each row's chain current = current + dot_s * w_s runs
 // over its slots in slot order from +0 and is stored once: the serial kernel's per-row values, one launch per window.
-template <WeightKind Kind, template <class> class Addr>
+template <WeightKind Kind, template <class> class Addr, bool StageH32 = false>
 __global__ __launch_bounds__(256) void exact_rows_down_kernel(Addr<const float> slots,
     Addr<const float> route_weights, std::uint32_t top_k, const void* weights, std::uint32_t intermediate_size,
     std::uint32_t hidden_size, const std::uint32_t* touched_list, const q51_known_rows::Summary* summary,
@@ -109,7 +110,7 @@ __global__ __launch_bounds__(256) void exact_rows_down_kernel(Addr<const float> 
             const float* intermediate = slots.at(p / top_k, 0U) + 2ULL * (p % top_k) * intermediate_size;
             float partial[1][8] = {};
             for (std::uint32_t chunk = 0; chunk < intermediate_size; chunk += 256U) {
-                if (wave_block_chunk<Kind>(intermediate, weights, intermediate_size, rows, chunk, lane, partial)) continue;
+                if (wave_block_chunk<Kind, StageH32>(intermediate, weights, intermediate_size, rows, chunk, lane, partial)) continue;
 #pragma unroll
                 for (unsigned j = 0; j < 8U; ++j) {
                     const auto feature = wave_feature<Kind>(chunk, lane, j);

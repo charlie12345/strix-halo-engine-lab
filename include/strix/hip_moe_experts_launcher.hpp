@@ -36,6 +36,7 @@ struct HipMoeExpertsLauncherConfig {
     // STRIX_QWEN_MOE_WAVE_PAIR=1 (default off, read once by parse_options): with wave_rows, each wave owns two output
     // rows (one activation read per leaf, twice the weight bytes in flight); every row keeps its own chain and tree.
     bool wave_pair = false;
+    bool h32_stage = false;  // FP32 H32 activation image for the wave-row chain
     std::shared_ptr<const HipSetupQuiescenceGuard> q4k_a8_quiescence;
     std::shared_ptr<moe_q4k_a8::RuntimeDispatchStats> q4k_a8_stats;
     // Explicit experimental arithmetic; defaults retain every original path.

@@ -44,6 +44,7 @@ struct HipLauncherCatalogConfig {
     bool moe_wave_rows = false;
     bool moe_decode_dot2 = false;
     bool moe_wave_pair = false;  // STRIX_QWEN_MOE_WAVE_PAIR: two output rows per wave-row wave
+    bool moe_h32_stage = false;  // Stage native H32 decode activations in FP32
     bool prefetch_hc_projection_next_tile = false;
     bool splitk_hyper_projection = false;
     // The split-K request above comes from the eager split-K rows lever (TURBO capability, eager only): besides the

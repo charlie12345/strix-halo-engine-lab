@@ -453,6 +453,8 @@ struct Options {
     // two output rows per wave (bitwise the one-row wave path). Applies only where moe_wave_rows is admitted.
     bool moe_wave_pair_request = false;
     bool moe_wave_pair = false;
+    bool moe_h32_stage_request = false;
+    bool moe_h32_stage = false;
     bool moe_decode_dot2 = false;
     bool qsa_decode_split_k = false;
     // Set by resolve_capability_profile when the capability set applied: widens the Q5_1 slot-parallel admission from
@@ -4780,6 +4782,7 @@ inline Options parse_options(
         if (v != "0" && v != "1") throw std::invalid_argument("STRIX_QWEN_MOE_WAVE_PAIR must be 0 or 1");
         options.moe_wave_pair_request = v == "1";
     }
+    options.moe_h32_stage_request = strix::envcfg::flag("STRIX_MOE_H32_DECODE_STAGE", false);
     // The capability prompt route is on by default (with or without a drafter bundle; the bundle's verify window is
     // that route's window); STRIX_QWEN_PROMPT_CAPABILITY=0 turns it off. The resolver still admits it only for a
     // contract whose rows families qualify (capability_prompt_candidate); the qualified Flash Next content never enters.
@@ -4952,6 +4955,9 @@ inline OptimizationProfileResolution resolve_capability_profile(
     options.moe_wave_rows = cap.moe_wave_rows;
     options.moe_wave_pair = cap.moe_wave_rows && options.moe_wave_pair_request;
     if (options.moe_wave_pair) result.capability_receipt += " moe-wave-pair=on";  // one-line receipt (default off: unchanged)
+    options.moe_h32_stage = options.moe_h32_stage_request && cap.moe_wave_rows &&
+        options.product_profile.profile == strix::profile::Name::turbo && qwen_packs::has_h32_experts(info);
+    if (options.moe_h32_stage) result.capability_receipt += " moe-h32-decode=fp32-stage-v1";
     options.parallel_moe_router = true;
     options.deferred_moe_status = true;
     if (!options.ranked_moe_router_topk && cap.router_wave) options.wave_moe_router_topk = true;

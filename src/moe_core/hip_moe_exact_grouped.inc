@@ -108,17 +108,6 @@ __global__ __launch_bounds__(32U * kExactWaves) void exact_batched_expert_projec
     }
 }
 
-// The serial activation expression (routed_activation_element) on every (row, slot) [gate | up] slot.
-template <template <class> class Addr>
-__global__ void exact_grouped_activation_kernel(Addr<float> slots, std::uint32_t top_k, std::uint32_t intermediate_size,
-    const std::uint32_t* status) {
-    if (*status != 0U) return;
-    const auto index = static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (index >= intermediate_size) return;
-    const auto p = static_cast<std::uint32_t>(blockIdx.y);
-    routed_activation_element(slots.at(p / top_k, p % top_k), index, intermediate_size);
-}
-
 template <typename Storage>
 __global__ void exact_grouped_merge_kernel(ExactAddr<const float> dots, ExactAddr<const float> route_weights,
     ExactAddr<Storage> outputs, std::uint32_t top_k, std::uint32_t hidden, const std::uint32_t* status) {

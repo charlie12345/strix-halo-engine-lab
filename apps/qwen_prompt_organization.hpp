@@ -102,6 +102,7 @@ inline PromptCompilerRequests prompt_compiler_requests(const Options& options,
     catalog_config.moe_wave_rows = options.moe_wave_rows;
     catalog_config.moe_decode_dot2 = options.moe_decode_dot2;
     catalog_config.moe_wave_pair = options.moe_wave_pair;
+    catalog_config.moe_h32_stage = options.moe_h32_stage;
     binding_request.lane_chain_hyper_output=options.lane_chain_hyper_output;
     binding_request.lane_chain_hyper_output_eligible_steps=lane_chain_steps;
     catalog_config.virtual_q8_lm_head = options.virtual_q8_lm_head;

@@ -1728,6 +1728,12 @@ Three EXACT levers, each bitwise its incumbent path:
   gate/up {Q4_K, Q5_K, Q8_0} and down {Q5_1, Q8_0, Q5_K} keep the incumbent launches. With the A8 set the MoE
   workspace is the max of both layouts.
 
+For native H32 IQ4_NL packs on HIP TURBO, `STRIX_MOE_H32_DECODE_STAGE=1` opts into FP32 activation staging
+on the wave-row routed experts in both CLI and HTTP. Gate and up share one signed Hadamard image of each input
+token. The slot activation applies the same transform after SiLU-times-up for down. The packed IQ4_NL scale,
+codebook, leaf order and routed accumulation order are preserved. The switch defaults to 0. Device identity
+and timing qualification are pending.
+
 Device tests: `strix-hip-lane-chain-hyper-projection-tests`, `strix-hip-moe-wave-rows-probe-tests` (differing bytes 0).
 Measured: Qwen4-35B-A3B one Strix node, EXACT plain decode 59.85 -> 25.01 ms/token (16.7 -> 40.0 tok/s), AB+BA, same ids.
 

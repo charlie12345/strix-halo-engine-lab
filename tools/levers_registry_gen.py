@@ -68,6 +68,8 @@ SITE_TIERS = {
     "STRIX_HCW_NORM16": "fast",
     "STRIX_QWEN_PAIR_NATIVE_TAIL": "fast",
     "STRIX_SERVE_KV_LOOKAHEAD_ROWS": "operational",
+    # docs/optimizations.md: explicit schedule on native HIP TURBO H32 packs.
+    "STRIX_MOE_H32_DECODE_STAGE": "turbo",
 }
 
 

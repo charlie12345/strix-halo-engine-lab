@@ -10,6 +10,28 @@
 // per leaf and every row's leaf keeps its own `partial[r][j] += a * w` chain, so each row's bits are the Rows = 1 bits.
 // Q4_K and Q5_K share the block layout up to the fifth bit plane: Q5_K adds bit `group` of qh[(8 * lane + j) % 32]
 // (load_k_weight's code), eight adjacent bytes per lane, packed beside the low codes.
+// One wave per input K32 block. The same transform serves serial, striped and cohort rows.
+template <class InputView, class OutputView>
+__global__ void wave_rows_stage_h32_input_kernel(InputView input, OutputView output, std::uint32_t width,
+    const std::uint32_t* status) {
+    if (*status != 0U) return;
+    const auto index = static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= width) return;  // only whole K32 blocks are admitted
+    const auto row = static_cast<std::uint32_t>(blockIdx.y);
+    output.at(row, 0U)[index] = moe_core::h32::lane_value(load_activation(input.at(row, 0U) + index), index);
+}
+
+// The serial activation expression (routed_activation_element) on every (row, slot) [gate | up] slot.
+template <template <class> class Addr, bool StageH32 = false>
+__global__ void exact_grouped_activation_kernel(Addr<float> slots, std::uint32_t top_k, std::uint32_t intermediate_size,
+    const std::uint32_t* status) {
+    if (*status != 0U) return;
+    const auto index = static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= intermediate_size) return;
+    const auto p = static_cast<std::uint32_t>(blockIdx.y);
+    routed_activation_element<StageH32>(slots.at(p / top_k, p % top_k), index, intermediate_size);
+}
+
 template <typename Word, unsigned Alignment>
 __device__ __forceinline__ Word wave_load_packed(const std::uint8_t* source) {
     Word word;
@@ -106,18 +128,21 @@ __device__ __forceinline__ void q6k_wave_chunk(const Input* input, const void* w
 }
 
 // For the rotated basis a wave consumes one complete IQ4_NL block at a time.
+// With the staged H32 trait, the FP32 operands already hold the same lane transform.
 // The unrotated form keeps the virtual-256 leaf mapping and decodes four bytes
 // from its lane's half of a 32-feature block.
-template <bool Rotated, unsigned Rows, typename Input>
+template <bool Rotated, bool StageH32, unsigned Rows, typename Input>
 __device__ __forceinline__ void iq4nl_wave_chunk(const Input* input, const void* weights, std::uint32_t width,
     const std::uint64_t (&rows)[Rows], std::uint32_t chunk, std::uint32_t lane, float (&partial)[Rows][8]) {
+    static_assert(!StageH32 || (Rotated && std::is_same_v<Input, float>));
     const auto* blocks = static_cast<const IQ4NLBlock*>(weights);
     if constexpr (Rotated) {
 #pragma unroll
         for (unsigned j = 0; j < 8U; ++j) {
             const auto first = chunk + 32U * j;
             if (first >= width) break;
-            const float a = moe_core::h32::lane_value(load_activation(&input[first + lane]), lane);
+            float a = load_activation(&input[first + lane]);
+            if constexpr (!StageH32) a = moe_core::h32::lane_value(a, lane);
 #pragma unroll
             for (unsigned r = 0; r < Rows; ++r) {
                 const auto& block = blocks[rows[r] * (width / 32U) + first / 32U];
@@ -180,7 +205,7 @@ template <WeightKind Kind>
 inline constexpr bool wave_block_decoder = Kind == WeightKind::q4_k || Kind == WeightKind::q5_k ||
     Kind == WeightKind::q6_k || Kind == WeightKind::q5_1 || Kind == WeightKind::iq4_nl || Kind == WeightKind::h32_iq4_nl;
 
-template <WeightKind Kind, unsigned Rows, typename Input>
+template <WeightKind Kind, bool StageH32 = false, unsigned Rows, typename Input>
 __device__ __forceinline__ bool wave_block_chunk(const Input* input, const void* weights, std::uint32_t width,
     const std::uint64_t (&rows)[Rows], std::uint32_t chunk, std::uint32_t lane, float (&partial)[Rows][8]) {
     if constexpr (!wave_block_decoder<Kind>) {
@@ -195,7 +220,7 @@ __device__ __forceinline__ bool wave_block_chunk(const Input* input, const void*
             kquant_wave_chunk<Rows, Q5KBlock>(input, weights, width, rows, chunk, lane, partial);
         else if constexpr (Kind == WeightKind::q6_k) q6k_wave_chunk<Rows>(input, weights, width, rows, chunk, lane, partial);
         else if constexpr (Kind == WeightKind::iq4_nl || Kind == WeightKind::h32_iq4_nl)
-            iq4nl_wave_chunk<Kind == WeightKind::h32_iq4_nl>(input, weights, width, rows, chunk, lane, partial);
+            iq4nl_wave_chunk<Kind == WeightKind::h32_iq4_nl, StageH32>(input, weights, width, rows, chunk, lane, partial);
         else q51_wave_chunk<Rows>(input, weights, width, rows, chunk, lane, partial);
         return true;
     }
@@ -317,7 +342,7 @@ __device__ __forceinline__ void wave_reduce_expert(float (&partial)[8], unsigned
     } else virtual256_tree(partial, lane);
 }
 
-template <unsigned Rows, typename Input, WeightKind Kind, bool Dot2 = false>
+template <unsigned Rows, typename Input, WeightKind Kind, bool Dot2 = false, bool StageH32 = false>
 __global__ __launch_bounds__(256) void wave_rows_gate_up_kernel(
     const Input* input, const std::uint32_t* route_indices,
     const void* gate, const void* up, std::uint32_t input_width, std::uint32_t output_width,
@@ -342,7 +367,7 @@ __global__ __launch_bounds__(256) void wave_rows_gate_up_kernel(
     }
     float partial[Rows][8] = {};
     for (std::uint32_t chunk = 0; chunk < input_width; chunk += 256U) {
-        if (wave_block_chunk<Kind>(input, weights, input_width, rows, chunk, lane, partial)) continue;
+        if (wave_block_chunk<Kind, StageH32>(input, weights, input_width, rows, chunk, lane, partial)) continue;
 #pragma unroll
         for (unsigned j = 0; j < 8U; ++j) {
             const auto feature = wave_feature<Kind>(chunk, lane, j);
@@ -366,7 +391,7 @@ __global__ __launch_bounds__(256) void wave_rows_gate_up_kernel(
 // launch order. The incumbent chain o = o + dot_s * w_s from the cleared (+0) FP32 accumulation is kept in a register
 // (current starts at +0.0F) with the same leaves, tree and epilogue expression; one store at the end.
 // Rows = 2 (STRIX_QWEN_MOE_WAVE_PAIR): two output rows per wave, one chain each, slots in the same order.
-template <unsigned Rows, WeightKind Kind, bool Dot2 = false>
+template <unsigned Rows, WeightKind Kind, bool Dot2 = false, bool StageH32 = false>
 __global__ __launch_bounds__(256) void wave_rows_down_accumulate_kernel(
     const float* slots, const std::uint32_t* route_indices, const float* route_weights,
     std::uint32_t top_k, const void* weights, std::uint32_t intermediate_size, std::uint32_t hidden_size,
@@ -394,7 +419,7 @@ __global__ __launch_bounds__(256) void wave_rows_down_accumulate_kernel(
         }
         float partial[Rows][8] = {};
         for (std::uint32_t chunk = 0; chunk < intermediate_size; chunk += 256U) {
-            if (wave_block_chunk<Kind>(intermediate, weights, intermediate_size, rows, chunk, lane, partial)) continue;
+            if (wave_block_chunk<Kind, StageH32>(intermediate, weights, intermediate_size, rows, chunk, lane, partial)) continue;
 #pragma unroll
             for (unsigned j = 0; j < 8U; ++j) {
                 const auto feature = wave_feature<Kind>(chunk, lane, j);

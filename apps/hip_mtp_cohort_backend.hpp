@@ -61,12 +61,11 @@ public:
     // cycle's budget) on owners of at most 8 rows (strix::cohort_draft_rows_by_live), planned in cohort steps like the
     // joint cycle (plan_pass). The decoder buys rows by price inside it.
     [[nodiscard]] static std::vector<std::uint32_t> draft_rows_by_live(std::uint32_t lanes, bool wide_verify) {
-        auto rows = cohort_draft_rows_by_live(std::max(cohort_priced_rows(), 2U * lanes), kOwnerRows, lanes);
+        auto rows = cohort_draft_rows_by_live(cohort_priced_budget(lanes), kOwnerRows, lanes);
         if (!wide_verify) return rows;
         for (std::uint32_t live = kWideMinLanes; live <= lanes; ++live) {
             const auto width = std::min(live, kCohortOperatorMaxSessions);
-            const auto budget = std::max(cohort_priced_rows(), 2U * width);
-            rows[live - 1U] = cohort_draft_rows_for_width(budget, kOwnerRows, width);
+            rows[live - 1U] = cohort_draft_rows_for_width(cohort_priced_budget(width), kOwnerRows, width);
         }
         return rows;
     }
@@ -231,8 +230,8 @@ public:
         regime_lanes_ = lanes.size();
         if (regime_ == serve::CohortRegime::incumbent || wide_drafts(regime_)) return offered;
         if (regime_ != serve::CohortRegime::speculative) return 0U;
-        return std::min(offered, cohort_draft_rows_for_width(cohort_priced_rows(), kOwnerRows,
-            static_cast<std::uint32_t>(lanes.size())));
+        const auto width = static_cast<std::uint32_t>(lanes.size());
+        return std::min(offered, cohort_draft_rows_for_width(cohort_priced_budget(width), kOwnerRows, width));
     }
 
     [[nodiscard]] std::uint32_t draft_cap_by_width(std::span<const std::uint32_t> lanes,
@@ -350,7 +349,7 @@ private:
 
     void forward_round(std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top, bool packed) {
         const auto regime = groups_.size() == regime_lanes_ ? regime_ : serve::CohortRegime::incumbent;
-        const bool plain_cohort = (regime == serve::CohortRegime::wide || regime == serve::CohortRegime::batched) &&
+        const bool plain_cohort = serve::cohort_regime_pads_plain(regime, groups_.size()) &&
             std::ranges::all_of(groups_, [](const auto& group) { return group.rows == 1U; });
         const bool wide = plain_cohort || (wide_verify_ && groups_.size() >= kWideMinLanes);
         const bool tiled_wide = (plain_cohort && regime == serve::CohortRegime::wide) || wide_drafts(regime);

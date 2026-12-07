@@ -4,6 +4,7 @@
 
 #include <array>
 #include <charconv>
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string_view>
@@ -20,6 +21,12 @@ enum class CohortRegime { incumbent, speculative, batched, wide };
     case CohortRegime::incumbent: break;
     }
     return "incumbent";
+}
+
+// A selected regime pads a round whose lanes carry no drafts (one row each) into one shared pass of R2 windows (row
+// zero is the lane's serial row, the padding is never committed) instead of one serial forward per lane.
+[[nodiscard]] constexpr bool cohort_regime_pads_plain(CohortRegime regime, std::size_t lanes) noexcept {
+    return regime != CohortRegime::incumbent && lanes >= 2U;
 }
 
 // Off preserves the binding's existing policy. On is the forced measurement arm.

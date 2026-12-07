@@ -54,7 +54,10 @@ the candidate policy for measurement. For the synthesized Qwen4 bundle, set
 `STRIX_MTP_PROFILE_DRAFT_DEPTH=adaptive` to admit the 2/4/8 verify windows required
 by the shared batched HTTP route. The same setting applies to the CLI bundle.
 The candidate offers batched MTP proposals at 2–8 greedy
-decode lanes, batches one target token per lane at 9–16 lanes, and runs one target
+decode lanes (a round where no lane carries a draft pads each pending row into one
+shared pass of R2 windows, as at 9–16 lanes, instead of one serial forward per lane;
+its draft cap prices at least two rows per lane, so `STRIX_COHORT_STEP_ROWS=8` still
+offers one draft per lane at C8), batches one target token per lane at 9–16 lanes, and runs one target
 forward through all lanes at 17–64. In that forward, every operator finishes all its
 tiles before the next operator starts. Current HIP operator limits still apply
 (16 sessions or 32 physical R2 rows per tile), so a C64 forward can launch four tiles

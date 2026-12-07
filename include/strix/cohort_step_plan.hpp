@@ -154,6 +154,13 @@ inline std::uint32_t cohort_priced_rows() {
     }();
     return rows;
 }
+// The priced cycle's row budget at `lanes` lanes, at least two rows per lane: every pricer of the decoder's draft rows
+// (the by-live table and a regime's per-round cap) uses it, so a narrower step (STRIX_COHORT_STEP_ROWS=8) splits the
+// round into more chunks instead of leaving every lane without a draft (8 rows / 8 lanes = the certain row only).
+[[nodiscard]] constexpr std::uint32_t cohort_priced_budget(std::uint32_t priced_rows, std::uint32_t lanes) noexcept {
+    return priced_rows > 2U * lanes ? priced_rows : 2U * lanes;
+}
+inline std::uint32_t cohort_priced_budget(std::uint32_t lanes) { return cohort_priced_budget(cohort_priced_rows(), lanes); }
 // A budget group of at most 8 rows runs the default small plan (STRIX_COHORT_SMALL_DEFAULT=1|0, default cohort_auto()).
 inline bool cohort_small_default() {
     static const bool enabled = [] {

@@ -377,7 +377,30 @@ static void check_planned_step() {
         require(sessions == rows.size());
     }
 }
+// The priced budget (cohort_priced_budget) holds two rows per lane: an 8-row step at C8 still prices one draft per
+// lane (the regime cap of k-c8gap TICKET arm B priced 8 / 8 = the certain row only, 0 drafts); the default 16-row
+// budget is unchanged at 1..8 lanes. Every selected regime pads an all-plain round of two or more lanes.
+static void check_priced_budget() {
+    using strix::cohort_draft_rows_for_width;
+    using strix::cohort_priced_budget;
+    static_assert(cohort_priced_budget(8U, 8U) == 16U);
+    static_assert(cohort_priced_budget(16U, 4U) == 16U);
+    static_assert(cohort_priced_budget(16U, 12U) == 24U);
+    require(cohort_draft_rows_for_width(8U, 8U, 8U) == 0U);  // the incumbent arm-B cap
+    require(cohort_draft_rows_for_width(cohort_priced_budget(8U, 8U), 8U, 8U) == 1U);
+    for (std::uint32_t lanes = 1U; lanes <= 8U; ++lanes) {
+        require(cohort_priced_budget(16U, lanes) == 16U);  // default: the previous cap, unchanged
+        require(cohort_draft_rows_for_width(cohort_priced_budget(8U, lanes), 8U, lanes) >= 1U);
+    }
+    using strix::serve::CohortRegime;
+    using strix::serve::cohort_regime_pads_plain;
+    static_assert(!cohort_regime_pads_plain(CohortRegime::incumbent, 8U));
+    static_assert(cohort_regime_pads_plain(CohortRegime::speculative, 8U));
+    static_assert(!cohort_regime_pads_plain(CohortRegime::speculative, 1U));
+    static_assert(cohort_regime_pads_plain(CohortRegime::batched, 12U) && cohort_regime_pads_plain(CohortRegime::wide, 32U));
+}
 int main(int argc, char* argv[]) {
+    check_priced_budget();
     check_planned_step();
     check_joint_plan();
     check_wide_width_plan();

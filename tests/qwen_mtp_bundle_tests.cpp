@@ -368,7 +368,7 @@ int main(int argc,char** argv) try {
                 "registry bundle equals the recipe option");
         }
         // Qwen4-35B-A3B verifies in the batched window (HC rows: Q8_0 injection trait; routed union: the exact grouped
-        // profile without A8) at draft depth 1 (window rows 2). Its draft head is the static prefix vocabulary (the
+        // profile without A8) at the adaptive bundle depth (window rows 2/4/8). Its draft head is the static prefix vocabulary (the
         // 98304 most frequent BPE ids plus the 33 added ids 248044..248076) plus the context head over Q8_0 rows.
         inputs.sidecar="qwen4-35b-a3b-mtp-q8_0.gguf";inputs.vocabulary_dir.clear();
         const auto q4=profile_mtp_bundle_arguments(*find_mtp_draft_profile("qwen4-base"),inputs);
@@ -388,8 +388,19 @@ int main(int argc,char** argv) try {
             "the Qwen4 registry bundle drops exactly the Q4 draft head switch");
         require(q4_map["--mtp-draft-vocab"]=="prefix:98304,controls:248044-248077" &&
                 q4_map["--mtp-draft-context-vocab"]=="4096", "the Qwen4 registry bundle carries the prefix vocabulary");
-        require(q4_map["--mtp-candidate-depth"]=="1" && q4_map["--mtp-target-window-rows"]=="2" &&
-                q4_map["--mtp-target-window-rows-set"]=="2", "the Qwen4 registry bundle drafts at depth 1 (2-row window)");
+        require(q4_map["--mtp-candidate-depth"]=="7" && q4_map["--mtp-target-window-rows"]=="8" &&
+                q4_map["--mtp-target-window-rows-set"]=="2,4,8",
+                "the Qwen4 registry bundle keeps the adaptive depth and its 2/4/8-row windows");
+        {   // STRIX_MTP_PROFILE_DRAFT_DEPTH=1 restores the depth-1 cap (2-row window)
+            env("STRIX_MTP_PROFILE_DRAFT_DEPTH","1");
+            const auto capped=profile_mtp_bundle_arguments(*find_mtp_draft_profile("qwen4-base"),inputs);
+            env("STRIX_MTP_PROFILE_DRAFT_DEPTH","");
+            std::map<std::string,std::string> cap_map;
+            for(std::size_t k=0;k+1<capped.argv.size();++k)
+                if(capped.argv[k].starts_with("--") && !capped.argv[k+1].starts_with("--")) cap_map[capped.argv[k]]=capped.argv[k+1];
+            require(cap_map["--mtp-candidate-depth"]=="1" && cap_map["--mtp-target-window-rows"]=="2" &&
+                    cap_map["--mtp-target-window-rows-set"]=="2", "the depth-1 switch restores the 2-row window");
+        }
         constexpr auto control = "STRIX_MTP_PROFILE_DRAFT_DEPTH";
         const auto option = [&](std::string_view key) {
             const auto plan = profile_mtp_bundle_arguments(*find_mtp_draft_profile("qwen4-base"), inputs);

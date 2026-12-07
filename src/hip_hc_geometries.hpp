@@ -42,6 +42,18 @@ constexpr bool fast(std::uint64_t hidden, std::uint64_t streams, std::uint64_t r
 constexpr bool prompt_wmma(std::uint64_t hidden, std::uint64_t streams, std::uint64_t rank) noexcept {
     return ::strix::core::hc::find_geometry(PromptWmma{}, hidden, streams, rank) != PromptWmma::size;
 }
+// The wide prompt rows take the WMMA forms (and therefore a Q8_0 injection expanded to FP32) on every PromptWmma
+// geometry outside the fixed-layout image; FixedLayout geometries keep their fixed wide forms (FP32 injection only).
+// The launcher (hc_pinned_geometry / hc_prompt_wmma_rows) and the prefill owner's scratch reservation share it.
+constexpr bool fixed_layout(std::uint64_t hidden, std::uint64_t streams, std::uint64_t rank) noexcept {
+    return ::strix::core::hc::find_geometry(FixedLayout{}, hidden, streams, rank) != FixedLayout::size;
+}
+constexpr bool prompt_only_wmma(std::uint64_t hidden, std::uint64_t streams, std::uint64_t rank) noexcept {
+    return prompt_wmma(hidden, streams, rank) && !fixed_layout(hidden, streams, rank);
+}
+static_assert(prompt_only_wmma(Qwen4::hidden, Qwen4::streams, Qwen4::rank) &&
+                  !prompt_only_wmma(FlashNext::hidden, FlashNext::streams, FlashNext::rank),
+              "Qwen4 wide prompt rows are WMMA rows (Q8_0 injection scratch); Flash Next keeps the fixed forms");
 
 // Split-K HC launcher admission. The catalog (serial kernel ids) and the known-window rows build their launcher
 // configs from it, so both name the same kernel: a split-K request runs split-K on the fast-path geometries, and on

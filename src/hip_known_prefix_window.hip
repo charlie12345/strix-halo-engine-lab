@@ -386,7 +386,7 @@ struct HipKnownPrefixWindow::Impl {
             // launcher below), so EXACT owners reserve nothing for it.
             const bool hc_prompt_wmma = hc_geometries::prompt_wmma(model.hidden_size, model.hc_count, model.hc_lowrank);
             reserve_hyper_mix_prefill_pools(prefill->logical_rows,
-                hc_prompt_wmma && !hc_geometries::fast(model.hidden_size, model.hc_count, model.hc_lowrank),
+                hc_geometries::prompt_only_wmma(model.hidden_size, model.hc_count, model.hc_lowrank),
                 hc_prompt_wmma && ((config.fast_prefill_components & kFastPrefillHc) != 0U || capability_f16(kFastPrefillCapHc)));
             reserve_indexed_attention_prefill_pools(prefill->logical_rows,
                 original_state_layout.context_tokens, u32(model.indexer_compress_ratio), prefill->qsa_score_ring_workspace_bytes != 0U);

@@ -843,10 +843,12 @@ private:
                                                 : std::chrono::steady_clock::time_point{};
         std::array<pollfd, 8> fds{};
         std::array<std::size_t, 8> stream{};
+        std::array<std::uint64_t, 8> seen{};
         while (open) {
             bool moved = false;
             for (std::size_t k = 0; k < used; ++k) {
                 if (!wbusy[k] && !rbusy[k]) continue;
+                seen[k] = links_[k]->news();  // before the pass: a change after it must not be slept through
                 on_link(k, [&] { moved |= links_[k]->progress_eager(rbusy[k]); });
                 if (wbusy[k] && links_[k]->send_written()) {
                     wbusy[k] = false;
@@ -879,12 +881,50 @@ private:
             }
             if (spin_) { cpu_relax(); continue; }
             if (small_ordered && now < spin_deadline) { cpu_relax(); continue; }
-            std::size_t n = 0;
-            for (std::size_t k = 0; k < used; ++k)
-                if (wbusy[k] || rbusy[k]) { fds[n] = pollfd{fds_[k], links_[k]->events(), 0}; stream[n++] = k; }
+            // Sleep only on what this thread may poll: the Link poll ownership (wait_round's rule). A link that
+            // another thread polls is not read here (that thread pumps its input and wakes us through news());
+            // only its write room is polled, and then for 1 ms at most.
             const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
-            const int ready = ::poll(fds.data(), static_cast<nfds_t>(n), static_cast<int>(std::clamp<long long>(left, 0, 20)));
-            if (ready < 0 && errno != EINTR) fail_stream(stream[0], "poll: " + errno_text(errno));
+            auto slice = static_cast<int>(std::clamp<long long>(left, 0, 20));
+            std::size_t n = 0, foreign = used;
+            bool changed = false;
+            struct PollOwnership {
+                std::array<link::Link*, 8> links{};
+                std::size_t count = 0;
+                ~PollOwnership() { for (std::size_t i = 0; i < count; ++i) links[i]->end_poll(); }
+            } ownership;
+            for (std::size_t k = 0; k < used && !changed; ++k) {
+                if (!wbusy[k] && !rbusy[k]) continue;
+                switch (links_[k]->claim_poll(seen[k])) {
+                case link::Link::PollClaim::changed: changed = true; break;
+                case link::Link::PollClaim::claimed:
+                    ownership.links[ownership.count++] = links_[k].get();
+                    fds[n] = pollfd{fds_[k], links_[k]->events(), 0};
+                    stream[n++] = k;
+                    break;
+                case link::Link::PollClaim::other:
+                    if (foreign == used) foreign = k;
+                    if (links_[k]->events() & POLLOUT) {
+                        fds[n] = pollfd{fds_[k], POLLOUT, 0};
+                        stream[n++] = k;
+                    }
+                    break;
+                }
+            }
+            if (changed) continue;  // the ownership guard releases what was claimed
+            if (foreign != used) {
+                if (n == 0) {
+                    links_[foreign]->wait_news(seen[foreign], std::chrono::milliseconds(slice));
+                    continue;
+                }
+                slice = std::min(slice, 1);
+            }
+            // A unit written or input pumped between the claim and here (no rx lock on the write side): no sleep.
+            for (std::size_t i = 0; i < n && slice > 0; ++i)
+                if (links_[stream[i]]->news() != seen[stream[i]]) slice = 0;
+            const int ready = ::poll(fds.data(), static_cast<nfds_t>(n), slice);
+            const int poll_errno = errno;
+            if (ready < 0 && poll_errno != EINTR) fail_stream(stream[0], "poll: " + errno_text(poll_errno));
             for (std::size_t i = 0; ready > 0 && i < n; ++i) {
                 if (!fds[i].revents) continue;
                 stats_[stream[i]].revents.store(fds[i].revents, std::memory_order_relaxed);
@@ -944,8 +984,8 @@ private:
         // opt-in admits the slightly larger single-token attention frames here.
         if (size <= eager_ || (small_ordered && eager_ != 0)) {
             if (traffic_) {
-                ++eager_messages_;
-                eager_bytes_ += size;
+                eager_messages_.fetch_add(1, std::memory_order_relaxed);
+                eager_bytes_.fetch_add(size, std::memory_order_relaxed);
             }
             try {
                 eager(out, in, used, on_wire, context, small_ordered);
@@ -1017,11 +1057,11 @@ private:
                         last = k;
                     }
                 }
-                (write ? skew_w_ns_ : skew_r_ns_) += hi - lo;
-                ++(write ? stats_[last].last_w_count : stats_[last].last_r_count);
+                (write ? skew_w_ns_ : skew_r_ns_).fetch_add(hi - lo, std::memory_order_relaxed);
+                (write ? stats_[last].last_w_count : stats_[last].last_r_count).fetch_add(1, std::memory_order_relaxed);
             };
-            ++striped_messages_;
-            striped_bytes_ += size;
+            striped_messages_.fetch_add(1, std::memory_order_relaxed);
+            striped_bytes_.fetch_add(size, std::memory_order_relaxed);
             if (out) skew(true);
             if (in) skew(false);
         }
@@ -1056,24 +1096,25 @@ private:
         std::atomic<int> revents{0};
         // STRIX_DIST_USB4_TRAFFIC=1: striped parts only (eager messages are counted per transport)
         std::atomic<std::uint64_t> bytes_w{0}, bytes_r{0}, busy_w{0}, busy_r{0}, fin_w{0}, fin_r{0};
-        std::uint64_t last_w_count = 0, last_r_count = 0;  // calling thread only
+        // Written by every calling thread (a mux reader and its senders call concurrently): atomic.
+        std::atomic<std::uint64_t> last_w_count{0}, last_r_count{0};
     };
     // STRIX_DIST_USB4_TRAFFIC=1: per-stream bytes, busy time and completion skew, printed when the transport closes
     const bool traffic_ = strix::envcfg::flag("STRIX_DIST_USB4_TRAFFIC", false);
-    std::uint64_t eager_messages_ = 0, eager_bytes_ = 0, striped_messages_ = 0, striped_bytes_ = 0, skew_w_ns_ = 0, skew_r_ns_ = 0;
+    std::atomic<std::uint64_t> eager_messages_{0}, eager_bytes_{0}, striped_messages_{0}, striped_bytes_{0}, skew_w_ns_{0}, skew_r_ns_{0};
     [[nodiscard]] std::string traffic() const {
         std::ostringstream out;
         const auto d = [](std::uint64_t v) { return static_cast<double>(v); };
         const auto rate = [&](std::uint64_t b, std::uint64_t ns) { return ns ? d(b) * 8.0 / d(ns) : 0.0; };  // Gb/s while busy
-        out << "usb4 traffic: eager " << eager_messages_ << " msgs " << d(eager_bytes_) / 1e6 << " MB; striped " << striped_messages_
-            << " msgs " << d(striped_bytes_) / 1e6 << " MB, completion skew write " << d(skew_w_ns_) / 1e6 << " ms read " << d(skew_r_ns_) / 1e6
+        out << "usb4 traffic: eager " << eager_messages_.load() << " msgs " << d(eager_bytes_.load()) / 1e6 << " MB; striped " << striped_messages_.load()
+            << " msgs " << d(striped_bytes_.load()) / 1e6 << " MB, completion skew write " << d(skew_w_ns_.load()) / 1e6 << " ms read " << d(skew_r_ns_.load()) / 1e6
             << " ms";
         for (std::size_t k = 0; k < names_.size(); ++k) {
             const auto& st = stats_[k];
             const std::uint64_t bw = st.bytes_w.load(), tw = st.busy_w.load(), br = st.bytes_r.load(), tr = st.busy_r.load();
             out << "\n  " << names_[k] << " w " << d(bw) / 1e6 << " MB busy " << d(tw) / 1e6 << " ms (" << rate(bw, tw) << " Gb/s) last "
-                << st.last_w_count << "x; r " << d(br) / 1e6 << " MB busy " << d(tr) / 1e6 << " ms (" << rate(br, tr) << " Gb/s) last "
-                << st.last_r_count << "x";
+                << st.last_w_count.load() << "x; r " << d(br) / 1e6 << " MB busy " << d(tr) / 1e6 << " ms (" << rate(br, tr) << " Gb/s) last "
+                << st.last_r_count.load() << "x";
         }
         return out.str();
     }

@@ -248,6 +248,32 @@ public:
         if (!moved) check_ack_timeout();
         return moved;
     }
+    // The eager loop's wait takes the same poll ownership as wait_round: while one thread sleeps in poll() on this
+    // descriptor no other thread pumps its input (progress() skips pump_rx), so input the eager caller waits for
+    // always wakes its poll. Without it a second thread on the link (a stream writer, a mux sender) could take those
+    // bytes and leave the eager caller asleep for a whole poll slice on an empty descriptor.
+    //   news(): read before a progress pass. claim_poll(seen): `changed` (something moved since `seen`: progress
+    //   again, do not sleep), `claimed` (this thread is the poller until end_poll()), `other` (another thread polls:
+    //   wait_news() for its return instead of polling the same descriptor).
+    [[nodiscard]] std::uint64_t news() const noexcept { return gen_.load(); }
+    enum class PollClaim { changed, claimed, other };
+    [[nodiscard]] PollClaim claim_poll(std::uint64_t seen) {
+        std::lock_guard lock(rx_mutex_);  // no pump runs between this check and the flag
+        if (gen_.load() != seen) return PollClaim::changed;
+        return polling_.exchange(true) ? PollClaim::other : PollClaim::claimed;
+    }
+    void end_poll() {
+        polling_.store(false);
+        bump();
+    }
+    void wait_news(std::uint64_t seen, std::chrono::milliseconds slice) {
+        waiters_.fetch_add(1);
+        {
+            std::unique_lock c(ctl_mutex_);
+            ctl_cv_.wait_for(c, slice, [&] { return gen_.load() != seen; });
+        }
+        waiters_.fetch_sub(1);
+    }
     // Events worth polling for: POLLIN always (acknowledgements, data), POLLOUT while a unit waits for the driver.
     [[nodiscard]] short events() {
         std::lock_guard lock(tx_mutex_);

@@ -100,12 +100,16 @@
 #pragma unroll
                 for(unsigned q=0;q<4U;++q)r.a[j][q]=f16_load(a_src[j]+256U*step+16U*q);
             } else if(a_live[j]) {
-                if (Code && view.code_activation_bf16) {
-                    r.a[j][0]=f16_load(a_src[j]+128U*step);
-                    r.a[j][1]=f16_load(a_src[j]+128U*step+16U);
-                } else {
-#pragma unroll
-                    for(unsigned q=0;q<4U;++q)r.a[j][q]=f16_load(a_src[j]+256U*step+16U*q);
+                // BF16 code activations: words 0-1 of a 128-byte step; FP16: words 0-3 of a 256-byte step. Words 0-1
+                // load in one place: two branches ending in stores to words 1 and 3 were merged into one store through
+                // a branch-selected pointer, which kept the register stage in scratch (144 B per lane, code panel).
+                const bool bf16=Code && view.code_activation_bf16;
+                const unsigned char* const p=a_src[j]+(bf16?128U:256U)*step;
+                r.a[j][0]=f16_load(p);
+                r.a[j][1]=f16_load(p+16U);
+                if(!bf16) {
+                    r.a[j][2]=f16_load(p+32U);
+                    r.a[j][3]=f16_load(p+48U);
                 }
             }
         }

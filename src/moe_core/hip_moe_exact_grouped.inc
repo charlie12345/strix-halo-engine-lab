@@ -11,14 +11,27 @@ __global__ void exact_grouped_count_kernel(Addr<const std::uint32_t> routes, Add
     if (e >= experts || !isfinite(*weights.at(r, s))) { atomicOr(status, 1U); return; }
     atomicAdd(&counts[e], 1U);
 }
-// offsets[e] = sum of counts below e; cursor = copy of offsets for the fill.
+// offsets[e] = sum of counts below e; cursor = copy of offsets for the fill. One wave32 (the launch is dim3(1) x
+// dim3(32)): lane l owns the contiguous experts of moe_core::exact_grouped_scan_range; its local sum, an exclusive
+// wave scan of the lane sums, then the lane's own prefix walk. Integer sums, so the offsets equal the serial walk's
+// whatever the grouping. cursor may alias counts (window rows): every lane reads its counts in the first pass, the
+// scan's shuffles order all those reads before any store, and the second pass reads each count before its own store.
 __global__ void exact_grouped_scan_kernel(const std::uint32_t* counts, std::uint32_t experts, std::uint32_t* offsets,
     std::uint32_t* cursor) {
-    if (threadIdx.x != 0U || blockIdx.x != 0U) return;
-    std::uint32_t sum = 0;
-    // cursor may alias counts (window rows): read each count before its cursor is written.
-    for (std::uint32_t e = 0; e < experts; ++e) { const auto n = counts[e]; offsets[e] = sum; cursor[e] = sum; sum += n; }
-    offsets[experts] = sum;
+    if (blockIdx.x != 0U || threadIdx.x >= 32U) return;
+    const auto lane = static_cast<std::uint32_t>(threadIdx.x);
+    const auto [first, last] = moe_core::exact_grouped_scan_range(experts, lane);
+    std::uint32_t local = 0;
+    for (auto e = first; e < last; ++e) local += counts[e];
+    std::uint32_t inclusive = local;
+#pragma unroll
+    for (unsigned d = 1U; d < 32U; d *= 2U) {
+        const auto up = static_cast<std::uint32_t>(__shfl_up(static_cast<int>(inclusive), d, 32));
+        if (lane >= d) inclusive += up;
+    }
+    std::uint32_t sum = inclusive - local;
+    for (auto e = first; e < last; ++e) { const auto n = counts[e]; offsets[e] = sum; cursor[e] = sum; sum += n; }
+    if (lane == 31U) offsets[experts] = inclusive;
 }
 template <template <class> class Addr>
 __global__ void exact_grouped_fill_kernel(Addr<const std::uint32_t> routes, std::uint32_t rows, std::uint32_t top_k,

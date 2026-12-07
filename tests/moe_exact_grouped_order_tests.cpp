@@ -223,11 +223,51 @@ void budget_tests(const std::filesystem::path& models) {
         require(b == 0U || (b == width * 16U && b <= strix::moe_core::exact_grouped_strip_lds_budget), "strip bytes = width x 16");
     }
 }
+// exact_grouped_scan_kernel: the lane ranges tile [0, E) in lane order, and the two-pass wave scan (lane sums,
+// exclusive scan, per-lane walk) equals the serial walk's offsets and cursor, also with cursor aliasing counts.
+void scan_tests() {
+    using strix::moe_core::exact_grouped_scan_range;
+    for (std::uint32_t experts = 0; experts <= 1100U; ++experts) {
+        std::uint32_t covered = 0;
+        for (std::uint32_t lane = 0; lane < 32U; ++lane) {
+            const auto r = exact_grouped_scan_range(experts, lane);
+            require(r.first == covered || r.first == r.last, "scan lane ranges are contiguous in lane order");
+            require(r.first <= r.last && r.last <= experts, "scan lane range inside [0, experts)");
+            if (r.last > r.first) covered = r.last;
+        }
+        require(covered == experts, "scan lane ranges cover every expert");
+        std::vector<std::uint32_t> counts(experts);
+        for (auto& c : counts) c = static_cast<std::uint32_t>(next() % 9U == 0U ? next() % 4097U : next() % 3U);
+        std::vector<std::uint32_t> want(experts + 1U), want_cursor(experts);
+        std::uint32_t sum = 0;
+        for (std::uint32_t e = 0; e < experts; ++e) { want[e] = sum; want_cursor[e] = sum; sum += counts[e]; }
+        want[experts] = sum;
+        for (const bool alias : {false, true}) {
+            std::vector<std::uint32_t> mem = counts, offsets(experts + 1U, 0xdeadU), cursor(experts, 0xbeefU);
+            auto* cur = alias ? mem.data() : cursor.data();
+            std::uint32_t local[32]{}, inclusive[32]{};
+            for (std::uint32_t lane = 0; lane < 32U; ++lane) {   // pass 1: every lane reads before any store
+                const auto r = exact_grouped_scan_range(experts, lane);
+                for (auto e = r.first; e < r.last; ++e) local[lane] += mem[e];
+            }
+            for (std::uint32_t lane = 0; lane < 32U; ++lane) inclusive[lane] = local[lane] + (lane ? inclusive[lane - 1U] : 0U);
+            for (std::uint32_t lane = 0; lane < 32U; ++lane) {
+                const auto r = exact_grouped_scan_range(experts, lane);
+                auto s = inclusive[lane] - local[lane];
+                for (auto e = r.first; e < r.last; ++e) { const auto n = mem[e]; offsets[e] = s; cur[e] = s; s += n; }
+            }
+            offsets[experts] = inclusive[31];
+            require(offsets == want, "wave scan offsets equal the serial walk");
+            require(std::equal(cur, cur + experts, want_cursor.begin()), "wave scan cursor equals the serial walk");
+        }
+    }
+}
 } // namespace
 
 int main(int argc, char** argv) {
     if (argc != 2) return 2;
     budget_tests(argv[1]);
+    scan_tests();
     std::uint64_t dots = 0, control_differs = 0;
     for (const std::uint32_t width : {2048U, 512U, 2560U, 768U, 256U})
         for (int trial = 0; trial < 400; ++trial) {

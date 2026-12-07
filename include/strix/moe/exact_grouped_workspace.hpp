@@ -19,6 +19,19 @@ inline constexpr std::uint64_t exact_grouped_strip_lds_budget = 32768U;
     return bytes <= exact_grouped_strip_lds_budget ? bytes : 0U;
 }
 
+// Lane partition of the exact grouped expert scan (one wave of `lanes` lanes): lane l owns the contiguous experts
+// [first, last). The ranges tile [0, experts) in lane order, so a lane-sum scan followed by each lane's own prefix walk
+// gives the serial walk's offsets (integer sums: any grouping is exact).
+struct ExactGroupedScanRange {
+    std::uint32_t first = 0, last = 0;
+};
+[[nodiscard]] constexpr ExactGroupedScanRange exact_grouped_scan_range(std::uint32_t experts, std::uint32_t lane,
+    std::uint32_t lanes = 32U) {
+    const auto span = lanes ? experts / lanes + (experts % lanes != 0U) : experts;
+    const auto first = static_cast<std::uint64_t>(lane) * span < experts ? lane * span : experts;
+    return {first, experts - first > span ? first + span : experts};
+}
+
 struct ExactGroupedWorkspace {
     std::uint32_t chunk_rows = 0;
     std::uint64_t bytes = 0;

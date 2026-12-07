@@ -4316,13 +4316,16 @@ std::array<double, 2> known_moe_commit_combine_selftest(std::uint32_t rows, std:
     throw std::invalid_argument("commit + combine self-test requires built A8 runtime");
 #endif
 }
-std::array<double, 4> moe_exact_grouped_selftest(std::uint32_t rows, std::uint32_t down_ggml_type, std::uint32_t seed) {
+std::array<double, 4> moe_exact_grouped_selftest(std::uint32_t rows, std::uint32_t down_ggml_type, std::uint32_t seed,
+    std::uint32_t chunk_rows) {
     // Qwen4-35B-A3B routed geometry; BF16 streams; separate Q4_K gate/up; Q4_K or Q5_K down.
     HipMoeExpertsLauncherConfig c{};
     c.hidden_size = 2048U; c.intermediate_size = 512U; c.expert_count = 256U; c.top_k = 8U;
     const std::uint32_t H = c.hidden_size, I = c.intermediate_size, E = c.expert_count, K = c.top_k;
     if (rows == 0U || rows > 8192U || (down_ggml_type != 12U && down_ggml_type != 13U && down_ggml_type != 14U))
         throw std::invalid_argument("exact grouped self-test: rows 1..8192, down type 12, 13 or 14");
+    if (chunk_rows > 8192U) throw std::invalid_argument("exact grouped self-test: chunk rows 0..8192");
+    const std::uint32_t chunk = chunk_rows ? chunk_rows : moe_core::exact_grouped_max_chunk_rows;
     std::uint64_t state = 0x2545f4914f6cdd1dULL ^ (static_cast<std::uint64_t>(seed) << 21U) ^ rows;
     const auto next = [&] { state ^= state << 13U; state ^= state >> 7U; state ^= state << 17U; return state; };
     const auto kblocks = [&](std::uint64_t blocks, std::uint32_t block_bytes) {
@@ -4371,7 +4374,7 @@ std::array<double, 4> moe_exact_grouped_selftest(std::uint32_t rows, std::uint32
     auto* grouped_out = static_cast<std::uint16_t*>(upload(nullptr, out_bytes));
     check_hip(hipMemset(serial_out, 0x5a, out_bytes), "self-test poison"); check_hip(hipMemset(grouped_out, 0xa5, out_bytes), "self-test poison");
     auto* serial_ws = static_cast<float*>(upload(nullptr, (2U * I + H) * 4U + 4U));
-    const auto ws_bytes = exact_grouped_workspace_bytes(std::min(rows, moe_core::exact_grouped_max_chunk_rows), c);  // one chunk, as the full-T prompt step
+    const auto ws_bytes = exact_grouped_workspace_bytes(std::min(rows, chunk), c);  // one chunk, as the full-T prompt step
     void* grouped_ws = upload(nullptr, ws_bytes);
     hipEvent_t ev[3];
     for (auto& e : ev) check_hip(hipEventCreate(&e), "self-test event");
@@ -4404,9 +4407,9 @@ std::array<double, 4> moe_exact_grouped_selftest(std::uint32_t rows, std::uint32
     }
     check_hip(hipGetLastError(), "self-test serial");
     check_hip(hipEventRecord(ev[1], nullptr), "self-test event");
-    // Grouped: chunk after chunk of moe_core::exact_grouped_max_chunk_rows rows in one chunk's scratch (exact_serial_rows_enqueue).
-    for (std::uint32_t first = 0; first < rows; first += moe_core::exact_grouped_max_chunk_rows)
-        enqueue_exact_grouped_moe<std::uint16_t>(c, std::min(moe_core::exact_grouped_max_chunk_rows, rows - first),
+    // Grouped: chunk after chunk of `chunk` rows in one chunk's scratch (exact_serial_rows_enqueue).
+    for (std::uint32_t first = 0; first < rows; first += chunk)
+        enqueue_exact_grouped_moe<std::uint16_t>(c, std::min(chunk, rows - first),
             {din + static_cast<std::size_t>(first) * H, H, 0}, {droute + static_cast<std::size_t>(first) * K, K, 1},
             {dweight + static_cast<std::size_t>(first) * K, K, 1}, {grouped_out + static_cast<std::size_t>(first) * H, H, 0},
             WeightKind::q4_k, dg, WeightKind::q4_k, du, false, down_kind, dd, grouped_ws, ws_bytes, nullptr, first == 0U);

@@ -46,9 +46,7 @@ void qwen_rows() {
     const auto fast = q::resolve(p::Name::fast, in);
     for (const char* lever : {"index_proj_wmma", "index_score_wmma", "ple_rows_f16", "gdn_gates_f16"}) {
         const auto* e = find(turbo, lever);
-        // PLE BF16 rows left the provisional label in TURBO (measured UD TURBO 8K 2863 -> 2666 ms, dispatch witness).
-        const auto status = std::string_view(lever) == "ple_rows_f16" ? p::Status::set : p::Status::provisional;
-        require(e != nullptr && e->value == "1" && e->status == status, lever);
+        require(e != nullptr && e->value == "1" && e->status == p::Status::provisional, lever);
         require(find(def, lever) == nullptr && find(fast, lever) == nullptr, "turbo-only row is absent outside turbo");
     }
     for (const char* lever : {"qsa_budget", "moe_route_bf16", "gdn_fp16_chunk"}) {

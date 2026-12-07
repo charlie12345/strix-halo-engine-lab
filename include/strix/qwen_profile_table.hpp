@@ -152,7 +152,7 @@ inline constexpr Lever table[] = {
      .kind = Kind::bit_changing, .ready = {true, false, true, false}, .runnable = {false, false, false, true},
      .target = "plef16", .off = "0",
      .source = "TURBO default (UD TURBO 8K 2863 -> 2666 ms, BF16 dispatch witness); changes logits; FAST pending gate v2",
-     .identity = {{{"0", "v1"}, {"1", "v1"}}}},
+     .provisional = {false, false, false, true}, .identity = {{{"0", "v1"}, {"1", "v1"}}}},
     // FAST default in its timed band (ladder row below): FAST ABAB 4,056.0 -> 4,035.3 ms at 8K; FAST+P1+G1 gate PASS.
     {.name = "gdn_gates_f16", .env = "STRIX_PREFILL_GDN_GATES_F16", .option = "",
      .value = {"", "", "", "1"}, .builtin = "0",

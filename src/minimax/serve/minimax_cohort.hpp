@@ -50,7 +50,7 @@
 #include "strix/serve/cohort_session.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/serve/pair_sampling.hpp"
-#include "strix/serve/pair_lane_spec.hpp"
+#include "strix/serve/pair_round_pricing.hpp"
 #include "strix/serve/replicated_cohort.hpp"
 #include "strix/spec/verify/pair_round.hpp"
 
@@ -687,7 +687,8 @@ std::unique_ptr<Backend<Native>> make_backend(Native& native, std::uint32_t lane
 [[nodiscard]] inline strix::serve::CohortConfig config(
     std::uint64_t capacity, bool windows = true, std::uint32_t slots = kStepRows,
     strix::serve::PairLaneSpec lane_spec = strix::serve::PairLaneSpec::legacy, std::uint32_t step_rows = kStepRows,
-    std::optional<std::uint32_t> lane_spec_cap = std::nullopt) {
+    std::optional<std::uint32_t> lane_spec_cap = std::nullopt,
+    const strix::serve::PairRoundPrices* prices = nullptr) {
     strix::serve::CohortConfig c;
     c.prompt_slice = context_positions(capacity);
     c.prompt_share = 0.0;
@@ -703,11 +704,12 @@ std::unique_ptr<Backend<Native>> make_backend(Native& native, std::uint32_t lane
                                                                 kGroupShortRows);
     if (env("STRIX_SERVE_PREFILL_GROUP_ROWS").empty()) c.prompt_group.max_rows = kStepRows * (kGroupShortRows - 1U);
     if (lane_spec == strix::serve::PairLaneSpec::speculate) {
-        strix::serve::configure_pair_lane_spec(c, slots, step_rows, dspark::kPackedBlocks, c.prior.row_ms, 0.0);
         if (lane_spec_cap) {
-            c.exact_schedule = true;
-            strix::serve::apply_lane_spec_regime(c, *lane_spec_cap);
-        }
+            if (prices) c.prior.measured_verify_ms = prices->verify_ms;
+            strix::serve::configure_pair_mixed_rounds(c, slots, step_rows, dspark::kPackedBlocks,
+                prices ? prices->draft_block_ms : c.prior.row_ms, prices ? prices->draft_depth_ms : 0.0, *lane_spec_cap);
+        } else
+            strix::serve::configure_pair_lane_spec(c, slots, step_rows, dspark::kPackedBlocks, c.prior.row_ms, 0.0);
     } else if (lane_spec == strix::serve::PairLaneSpec::legacy)
         c.max_draft_by_live = {c.max_draft, c.max_draft, 0U};
     if (!windows || lane_spec == strix::serve::PairLaneSpec::plain) {

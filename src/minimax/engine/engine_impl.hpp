@@ -1307,6 +1307,7 @@ struct Engine::Impl {
     void sp4_qkv(const Sp4Layer& s, const float* x, unsigned rows, float* qo, float* ko, float* vo);
     void sp4_one(const strix::weight::ResidentMatrixView& m, unsigned outputs, const float* x, unsigned rows, float* out,
                  hipStream_t stream = nullptr);
+    void enqueue_head_tiles(const float* rows_in, std::size_t n, float* out, std::size_t tile_rows, hipStream_t stream);
     void head_decode(const float* rows_in, std::size_t n);
 
     std::vector<std::uint32_t> head_argmax(const float* rows_in, std::size_t n);
@@ -1514,6 +1515,8 @@ struct Engine::Impl {
         taps_on = on;
     }
     const float* head_logits(const float* rows_in, std::size_t n);
+    void draft_head_tile(const float* rows_in, std::size_t n, float* out);
+    void head_logits_blocks(const float* rows_in, std::size_t n, std::size_t block_rows, float* out);
     // Draft-only head (attach_draft_head): this rank's slice of a requant of the lm_head, read by head_logits() only.
     // STRIX_MM_DRAFT_HEAD=lib (default: strix_gemv) | sched (enqueue_linears_scheduled on a raw copy, strix_gemv bits) |
     // sched:V (that enqueue_linears form, V in 4 8 9 10; measured at R=7: K4 v9 1.77 ms vs K8 strix_gemv 2.96 ms).

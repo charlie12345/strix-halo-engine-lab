@@ -291,7 +291,8 @@ public:
         const std::uint32_t dspark_config = wide_cohort ?
             0x4d4d4000U | dspark_inflight | (static_cast<std::uint32_t>(dspark_mode) << 6U) |
                 (static_cast<std::uint32_t>(dspark_prior) << 8U) | (dspark_dir.empty() ? 0U : 0x400U) |
-                (static_cast<std::uint32_t>(lane_spec) << 11U) : legacy_dspark_config;
+                (static_cast<std::uint32_t>(lane_spec) << 11U) |
+                (lane_spec == sv::PairLaneSpec::speculate && !p.grouped_draft ? 0x2000U : 0U) : legacy_dspark_config;
         eng.agree_pair(pair_model_identity, true, dspark_config);
         std::printf("rank %u: load %.1f s, device used %.1f GiB\n", opt.rank, lr.seconds, lr.device_gib);
         std::fflush(stdout);
@@ -299,6 +300,7 @@ public:
         // DSpark drafter on both ranks (both run every draft command; the target's residual taps are replicated)
         runner_owner = std::make_unique<Runner>(eng, comm);
         auto& run = *runner_owner;
+        run.grouped_draft = p.grouped_draft;
         if (!dspark_dir.empty()) {
             const auto t0 = Clock::now();
             draft_file = draft_read.get();
@@ -592,10 +594,14 @@ public:
             }
             const auto regime_cap = p.lane_spec_regime ? std::optional{sv::kLaneSpecRegimeMaxLive} : std::nullopt;
             auto cohort_config = cohort::config(eng.capacity(), true, eng.slots(), lane_spec, cohort_options.step_rows,
-                                                regime_cap);
-            if (regime_cap)
-                std::fprintf(stderr, "strix-pair-lane-spec/v1 mode=regime max_live=%zu verify_pass_rows=%u\n",
-                             cohort_config.max_draft_by_live.size() - 1U, cohort_options.step_rows);
+                                                regime_cap, settings.round_prices ? &*settings.round_prices : nullptr);
+            if (regime_cap) {
+                std::string caps;
+                for (const auto cap : cohort_config.max_draft_by_live)
+                    caps += (caps.empty() ? "" : ",") + std::to_string(cap);
+                std::fprintf(stderr, "strix-pair-lane-spec/v1 mode=regime verify_pass_rows=%u prices=%s draft_caps=%s\n",
+                             cohort_options.step_rows, settings.round_prices ? "frozen-table" : "prior", caps.c_str());
+            }
             const char* lookup_windows = lookup("STRIX_MM_LOOKUP");  // =0 drops the lookup windows, as on the Lead
             cohort_config.context_draft = lane_spec != sv::PairLaneSpec::plain &&
                 (lookup_windows == nullptr || std::strcmp(lookup_windows, "0") != 0);
@@ -662,6 +668,12 @@ public:
         } else {
             lead_owner=make_lead<mm::Engine,Runner>(eng,run,opt.max_rows,dspark_on,g_stop,
                 session_runtime ? &sessions : nullptr);
+        }
+        if (!p.token_prompts.empty()) {
+            const std::array stops{tok->eos_id()};
+            std::cout << sv::run_token_cli_batch(runtime(), queue, p.token_prompts, p.max_tokens, stops).dump() << '\n';
+            exit_code = 0;
+            return;
         }
         phases.mark("tokenizer+lead");
         std::printf("%s\n", phases.line("rank 0").c_str());

@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1918. Undocumented: 944. Unreferenced candidates: 205.
+Switches: 1911. Undocumented: 944. Unreferenced candidates: 205.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -1339,6 +1339,7 @@ Removal candidates, not proven dead.
 | `STRIX_MM_SERVE_CONVERSATION` | flag | off | unclassified | `docs/engine/serving/conversation-keep.md` |
 | `STRIX_MM_SERVE_DRAFT_SLOTS` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_MM_SERVE_DSPARK` | flag | off | unclassified | `docs/engine/optimization-table.md` |
+| `STRIX_MM_SERVE_DSPARK_GROUPED` | flag | on | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_MM_SERVE_DSPARK_STAGE` | text | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_MM_SERVE_GAP_MS` | text | site | unclassified | `docs/engine/serving/serving.md` |
 | `STRIX_MM_SERVE_NEST` | text | site | unclassified | `docs/engine/optimization-table.md` |
@@ -2012,7 +2013,7 @@ Removal candidates, not proven dead.
 | `STRIX_SERVE_MAX_NUM_SEQS` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_MIXED_PROMPT_ADMISSION` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_MIXED_PROMPT_ROWS` | number | site | unclassified | `docs/engine/serving/serving.md` |
-| `STRIX_SERVE_MIXED_ROUNDS` | flag | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_SERVE_MIXED_ROUNDS` | flag | site | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_SERVE_MIXED_ROW_COST` | flag | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_MIXED_WINDOWS` | number | site | unclassified | `docs/engine/serving/serving.md` |
 | `STRIX_SERVE_OBSERVE_EXPIRY_S` | text | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |

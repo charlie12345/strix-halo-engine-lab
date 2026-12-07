@@ -2,7 +2,7 @@
 
 #include "strix/session/kv_precision.hpp"
 #include "strix/serve/run.hpp"
-#include "strix/serve/pair_lane_spec.hpp"
+#include "strix/serve/pair_round_pricing.hpp"
 #include <filesystem>
 #include <string>
 #include "minimax/serve/minimax_api.hpp"
@@ -33,6 +33,9 @@ struct ServePreparation final : strix::serve::ServicePreparation {
     std::uint32_t dspark_inflight = 1;
     strix::serve::PairLaneSpec lane_spec = strix::serve::PairLaneSpec::legacy;
     bool lane_spec_regime = false;
+    bool grouped_draft = false;
+    std::optional<strix::serve::PairRoundPrices> round_prices;
+    std::vector<std::string> token_prompts;
     std::vector<std::string> session_arguments;
     std::optional<strix::deploy::Spec> deploy_spec;
     std::shared_ptr<engine::FootprintProvider> deploy_provider;

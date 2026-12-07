@@ -338,6 +338,39 @@ void test_real(DeviceDrafter& dd, const std::string& cases) {
     }
 }
 
+void test_packed_markov(DeviceDrafter& dd) {
+    constexpr std::uint32_t shard = 782U * 128U;
+    constexpr auto blocks = DeviceDrafter::kBatchBlocks;
+    const std::array<std::uint32_t, blocks> anchors{3U, 47U, 108U, 517U};
+    bool identical = true;
+    for (const auto offset : {0U, shard}) {
+        const auto width = offset == 0U ? shard : vocab - shard;
+        std::vector<float> logits(blocks * block * width);
+        for (std::size_t row = 0; row < blocks * block; ++row)
+            logits[row * width + (13U * row + 5U) % width] = 4.F;
+        ok(hipMemcpy(dd.packed_logits(), logits.data(), logits.size() * sizeof(float), hipMemcpyHostToDevice),
+           "packed logits");
+        for (const auto count : {1U, 3U, 4U}) {
+            for (const auto depth : {0U, block - 1U}) {
+                const std::uint32_t mask = count == 4U ? 0b1101U : (1U << count) - 1U;
+                std::array<Candidate, blocks> packed{};
+                dd.apply_packed_transition_bias(depth, mask, std::span(anchors).first(count),
+                                                std::span(packed).first(count), offset, offset + width, nullptr);
+                for (std::size_t i = 0; i < count; ++i) {
+                    if ((mask & (1U << i)) == 0U) {
+                        identical &= packed[i].value == 0.F && packed[i].id == 0U;
+                        continue;
+                    }
+                    const auto serial = dd.apply_transition_bias_host(anchors[i], dd.block_logits_row(i, depth, width),
+                                                                      offset, offset + width, nullptr);
+                    identical &= serial.id == packed[i].id && std::memcmp(&serial.value, &packed[i].value, 4) == 0;
+                }
+            }
+        }
+    }
+    check(identical, "packed Markov shard picks match serial score bits and IDs");
+}
+
 } // namespace
 
 int main() {
@@ -355,10 +388,11 @@ int main() {
             std::printf("SKIP real weights (STRIX_MM_DSPARK_DIR unset): kernel tests with a zero-filled drafter shell are not run\n");
             return 0;
         }
-        DeviceDrafter dd(w, {1, 8256});
+        DeviceDrafter dd(w, {.packed_blocks = true});
         std::printf("device weights %.3f GB, ring %.1f MB per slot\n", static_cast<double>(dd.weight_bytes()) / 1e9,
                     static_cast<double>(dd.ring_bytes()) / 1e6);
         test_kernels(dd);
+        test_packed_markov(dd);
         if (cases != nullptr) test_real(dd, cases);
     } catch (const std::exception& e) {
         std::printf("FAIL exception: %s\n", e.what());

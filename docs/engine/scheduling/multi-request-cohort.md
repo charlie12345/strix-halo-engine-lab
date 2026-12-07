@@ -29,6 +29,29 @@ existing queue and replay rules govern requests waiting for capacity.
 | Qwen3.8-Flash-Next HIP | The existing batch runner remains the default. | READY exposes greedy HTTP cohort serving with `--serve-route cohort`. Use `--serve-route private` to select the default explicitly. The latest 1/2/4/8-client trial matched the incumbent and solo token IDs. At 2–8 clients the default had higher aggregate throughput. |
 | ERNIE 5.5 Flash Preview HIP pair | One resident lane. | Multi-lane serving is pending. |
 
+The MiniMax pair uses the same service queue and loaded weights for HTTP and
+offline greedy generation. Pass `--token-prompt INPUT.u32` to
+`strix-minimax-serve` on the lead, repeating the option for a cohort. Files
+contain little-endian token IDs. `--max-tokens` limits each request and the
+CLI writes a JSON array of ID receipts in input order. The follower keeps
+its usual service command.
+
+`STRIX_SERVE_MIXED_ROUNDS=1` enables the shared pair price comparison for
+MiniMax when the drafter and cohort are admitted. It compares the predicted
+tokens per millisecond of plain anchors and packed windows, charging each
+physical verify pass, including the tail. The exact schedule uses frozen
+inputs. After measuring the admitted pack, attach `--pair-round-costs FILE.json`
+on the lead to bind `verify_ms` (indexed by physical rows minus one, zero for
+unmeasured rows), `draft_block_ms` per packed projection, and
+`draft_depth_ms` per proposal/reply depth. `STRIX_MM_SERVE_LANE_SPEC=0`, `plain`, or `1` explicitly requests
+the legacy, wide plain, or packed schedule. The packed schedule groups the
+draft head's output and the vocabulary shard replies by default.
+`STRIX_MM_SERVE_DSPARK_GROUPED=0` restores per-block head scratch copies and
+per-lane candidate readback for an A/B on the same packed schedule. Use the
+same settings on both ranks. Startup prints the admitted verify width and
+draft caps. The packed draft receipt counts candidate readback fences and
+pair exchanges.
+
 READY entries describe integration candidates. Inspect effective configuration and
 `GET /v1/capabilities` where exposed before relying on a route.
 [Session KV and precision](../../architecture/07-state-kv-and-recurrence.md#shared-kv-and-tier-policy).

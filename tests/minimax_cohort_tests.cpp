@@ -474,6 +474,23 @@ void wide_pair_drafts() {
     }
 }
 
+void pair_round_pricing() {
+    const auto prices = sv::parse_pair_round_prices(sv::parse_json(
+        R"({"verify_ms":[10,11,0,12,0,0,0,14],"draft_block_ms":200,"draft_depth_ms":0})"));
+    sv::CycleCost cost;
+    cost.measured_verify_ms = prices.verify_ms;
+    check(sv::pair_verify_ms(cost, 5U, 8U, 1U) == 25.0,
+          "one full and one tail pass use measured physical row prices");
+    check(sv::pair_verify_ms(cost, 5U, 4U, 0U) == 22.0,
+          "plain has the same physical pass accounting");
+    sv::CohortConfig config;
+    config.prior = cost;
+    const ScopedEnv live_limit("STRIX_SERVE_LANE_SPEC_MAX_LIVE", nullptr);
+    sv::configure_pair_mixed_rounds(config, 8U, 8U, 4U, prices.draft_block_ms, prices.draft_depth_ms, 8U);
+    check(config.exact_schedule && std::ranges::all_of(config.max_draft_by_live, [](auto n) { return n == 0U; }),
+          "mixed rounds choose plain when the priced draft blocks cannot pay for themselves");
+}
+
 void pair_lane_regime() {
     constexpr std::uint64_t capacity = 256;
     const ScopedEnv live_limit("STRIX_SERVE_LANE_SPEC_MAX_LIVE", nullptr);
@@ -1148,6 +1165,7 @@ void default_route_by_slots() {
 
 int main() {
     wide_target();
+    pair_round_pricing();
     pair_lane_regime();
     wide_score_rows();
     default_route_by_slots();

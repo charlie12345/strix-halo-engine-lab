@@ -7,11 +7,13 @@
 #include "strix/deploy/minimax_layercut.hpp"
 #include "strix/serve/session_api.hpp"
 #include "strix/spec/draft/speculation_default.hpp"
+#include <array>
 #include <charconv>
 #include "strix/cli/registry_root.hpp"
 #include "strix/levers.hpp"
 
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <cstring>
 #include <cstdlib>
@@ -200,13 +202,13 @@ ServePreparation prepare_serve(const std::vector<std::string>& arguments) {
     p.kv = defaults::rank_kv_resolution(kv_request, strix::envcfg::text);
     if (print_config) { p.exit_code = 0; return p; }
     if (argc == 1 || std::string_view(argv[1]) == "--help" || std::string_view(argv[1]) == "-h") {
-        p.output = "usage: strix-minimax-serve MODEL_DIR --rank R --transport T [--port P] [--bind ADDR] [--slots S] [--capacity C] [--max-rows R] [--model-id ID] [--max-tokens N] [--dspark-mode off|auto|on] [--dspark DIR] [--admin] [--resume-check P.u32] [--print-model-graph] [--print-plan] [--deploy FILE|auto] [--deploy-check]\n";
+        p.output = "usage: strix-minimax-serve MODEL_DIR --rank R --transport T [--port P] [--bind ADDR] [--slots S] [--capacity C] [--max-rows R] [--model-id ID] [--max-tokens N] [--token-prompt FILE.u32 ...] [--pair-round-costs FILE.json] [--dspark-mode off|auto|on] [--dspark DIR] [--admin] [--resume-check P.u32] [--print-model-graph] [--print-plan] [--deploy FILE|auto] [--deploy-check]\n";
         p.exit_code = argc == 1 ? 2 : 0; return p;
     }
     SessionInputs session_options;
     auto& opt = p.opt;
     opt.model_dir = argv[1]; opt.slots = 8;
-    std::string deploy_file;
+    std::string deploy_file, round_costs_file;
     bool deploy_check = false, slots_given = false;
     auto& transport_spec=p.transport_spec; auto& bind=p.bind; auto& model_id=p.model_id;
     auto& dspark_dir=p.dspark_dir; auto& dspark_exl3=p.dspark_exl3; auto& check=p.check; auto& check_nested=p.check_nested;
@@ -235,6 +237,8 @@ ServePreparation prepare_serve(const std::vector<std::string>& arguments) {
             else if (a == "--max-rows") opt.max_rows = static_cast<std::uint32_t>(number(next(), UINT32_MAX, a.c_str()));
             else if (a == "--model-id") model_id = next();
             else if (a == "--max-tokens") max_tokens = static_cast<std::uint32_t>(number(next(), UINT32_MAX, a.c_str()));
+            else if (a == "--token-prompt") p.token_prompts.push_back(next());
+            else if (a == "--pair-round-costs") round_costs_file = next();
             else if (a == "--dspark") dspark_dir = next();
             else if (a == "--dspark-prior") dspark_prior_value = next();
             else if (a == "--dspark-mode") dspark_mode_value = next();
@@ -275,6 +279,23 @@ ServePreparation prepare_serve(const std::vector<std::string>& arguments) {
         const auto draft = ms::pair_draft_policy(env, opt.slots, dspark_mode, dspark_prior, !dspark_dir.empty());
         p.lane_spec = draft.lanes.mode;
         p.lane_spec_regime = draft.lanes.regime;
+        p.grouped_draft = p.lane_spec == sv::PairLaneSpec::speculate &&
+            strix::envcfg::flag("STRIX_MM_SERVE_DSPARK_GROUPED", true, strix::EnvFlagMatch::exact);
+        if (!p.token_prompts.empty() && (p.token_prompts.size() > opt.slots || max_tokens == 0U ||
+            !p.session_arguments.empty() || !check.empty() || check_only))
+            throw std::invalid_argument("--token-prompt requires at most --slots files, positive --max-tokens and a generation route");
+        if (!round_costs_file.empty()) {
+            if (!p.lane_spec_regime)
+                throw std::invalid_argument("--pair-round-costs requires admitted STRIX_SERVE_MIXED_ROUNDS=1");
+            std::ifstream input(round_costs_file, std::ios::binary);
+            if (!input) throw std::runtime_error("--pair-round-costs: cannot open input");
+            std::array<char, 8192> bytes{};
+            input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+            if (!input.eof() || input.bad())
+                throw std::runtime_error("--pair-round-costs: input exceeds size limit or could not be read");
+            const auto json = sv::parse_json_unique(std::string_view(bytes.data(), static_cast<std::size_t>(input.gcount())));
+            p.round_prices = sv::parse_pair_round_prices(json);
+        }
         const auto slots = p.lane_spec == sv::PairLaneSpec::legacy ? 8U : sv::kPairLaneSpecSlots;
         if (opt.slots == 0U || opt.slots > slots)
             throw std::invalid_argument("--slots 1.." + std::to_string(slots));

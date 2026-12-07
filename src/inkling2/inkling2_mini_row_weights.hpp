@@ -2,6 +2,7 @@
 
 #include "core/lowprec_resident_projection.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/serve/prefill_group.hpp"
 #include "inkling2_mini_attention_prepare.hpp"
 #include "inkling2_mini_checkpoint.hpp"
 #include "inkling2_mini_resident_weights.hpp"
@@ -49,7 +50,9 @@ public:
 
     MiniTargetTensorWeights(const std::string& checkpoint, MiniTensorWeights formats,
         const serve::ResidentHeadPolicy& head_policy,
-        unsigned max_rows, unsigned head_rows, tensor_projection::gpu::Stream stream) {
+        unsigned max_rows, unsigned head_rows, tensor_projection::gpu::Stream stream)
+        : head_fixed_(head_policy.fixed_int8()),
+          attention_prompt_bf16_(!formats.attention_policy().use_tensor(serve::ResidentAppendKind::prefill, max_rows)) {
         MiniTextWeights source;
         if (const auto status = source.open(checkpoint); !status) throw std::runtime_error(status.detail);
         const auto device = tensor_projection::Device::current();
@@ -221,19 +224,30 @@ public:
         return bound;
     }
 
-    // Grouped prefill may bind these images only when every one gives a row the same bits at every call height
-    // up to max_rows (the group call's height is the members' summed rows, not each member's own).
+    // Grouped prefill may bind these images only when every image a prompt pass reads gives a row the same bits at
+    // every call height up to max_rows (serve::prompt_group_tensor_rows_invariant).
     [[nodiscard]] bool prompt_group_rows_invariant(unsigned max_rows) const noexcept {
-        if (head && !head->rows_invariant(max_rows)) return false;
+        serve::PromptGroupTensorImages images{.head_bound = head != nullptr, .head_fixed = head_fixed_,
+                                              .attention_prompt_bf16 = attention_prompt_bf16_};
+        images.head_rows_invariant = head && head->rows_invariant(max_rows);
+        bool every = true;
         for (const auto& layer : layers)
             for (const auto& image : layer)
-                if (image && !image->rows_invariant(max_rows)) return false;
-        return true;
+                if (image) {
+                    images.attention_bound = true;
+                    every = every && image->rows_invariant(max_rows);
+                }
+        images.attention_rows_invariant = every;
+        return serve::prompt_group_tensor_rows_invariant(images);
     }
 
     std::array<Layer, kPhysicalLayers> layers;
     std::unique_ptr<Image> head;
     std::unique_ptr<tensor_projection::TargetWorkspaces> workspaces;
+
+private:
+    bool head_fixed_{};
+    bool attention_prompt_bf16_{};
 };
 
 } // namespace strix::inkling2

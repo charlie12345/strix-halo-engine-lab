@@ -68,6 +68,10 @@ constexpr bool narrow_prefill_admission() {
            !hip_repacked_prefill_rows_invariant(Format::mxfp8, "gfx1151") &&
            !hip_repacked_prefill_rows_invariant(Format::sp3, "gfx1151") &&
            !hip_repacked_prefill_rows_invariant(Format::affine4, "gfx1151") &&
+           cuda_repacked_prefill_rows_invariant(Format::nvfp4) &&
+           !cuda_repacked_prefill_rows_invariant(Format::mxfp8) &&
+           !cuda_repacked_prefill_rows_invariant(Format::sp3) &&
+           !cuda_repacked_prefill_rows_invariant(Format::affine4) &&
            hip_prompt_expert_operands(iu4_rot, true) == iu4_rot &&
            hip_prompt_expert_operands(iu4_rot, false) == bf16 &&
            hip_prompt_expert_operands(bf16, false) == bf16;

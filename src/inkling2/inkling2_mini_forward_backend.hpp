@@ -471,7 +471,8 @@ public:
             mini_grouped::hip_repacked_prefill_rows_invariant(weights_.expert_format(0U),
                 hip::arch::detail::current_device_caps().arch);
 #else
-        return false;
+        return stable_weights() && weights_.narrow_experts() &&
+            mini_grouped::cuda_repacked_prefill_rows_invariant(weights_.expert_format(0U));
 #endif
     }
 

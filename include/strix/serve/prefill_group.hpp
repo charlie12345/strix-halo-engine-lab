@@ -86,6 +86,26 @@ struct PrefillGroupFacts {
     return nullptr;
 }
 
+// The tensor images a grouped prompt pass reads. A group call's height is the members' summed rows, so every image a
+// prompt pass reads must give a row the same bits at each height up to the pass rows. A fixed head takes one route
+// and one arithmetic at every height (ResidentHeadPolicy::fixed_int8, the wide verify identity's head contract); an
+// attention image whose policy keeps BF16 prompt rows (ResidentAttentionWeightPolicy::use_tensor) is never read by a
+// prompt pass. Every other bound image needs its own height-invariance proof.
+struct PromptGroupTensorImages {
+    bool head_bound = false;
+    bool head_fixed = false;
+    bool head_rows_invariant = false;
+    bool attention_bound = false;
+    bool attention_prompt_bf16 = false;
+    bool attention_rows_invariant = false;
+};
+
+[[nodiscard]] constexpr bool prompt_group_tensor_rows_invariant(const PromptGroupTensorImages& images) noexcept {
+    const bool head = !images.head_bound || images.head_fixed || images.head_rows_invariant;
+    const bool attention = !images.attention_bound || images.attention_prompt_bf16 || images.attention_rows_invariant;
+    return head && attention;
+}
+
 template<class Env>
 [[nodiscard]] bool group_taps_refused(bool fallback, const char* bound_setting, Env env) {
     const char* generic = env("STRIX_SERVE_GROUP_TAPS_REFUSE");

@@ -70,6 +70,13 @@ constexpr bool hip_repacked_prefill_rows_invariant(weight::microscaled::MatrixFo
     return format == weight::microscaled::MatrixFormat::nvfp4 && target.substr(0, target.find(':')) == "gfx1151";
 }
 
+// CUDA: a repacked NVFP4 bank runs the prompt tile that checkpoint NVFP4 layers already run inside a group (the narrow
+// configuration changes only the per-layer format); the tall and staged schedules are bitwise equal, so a member's
+// rows keep their solo bits. Other repacked formats have no grouped proof on CUDA.
+constexpr bool cuda_repacked_prefill_rows_invariant(weight::microscaled::MatrixFormat format) noexcept {
+    return format == weight::microscaled::MatrixFormat::nvfp4;
+}
+
 constexpr grouped_w4a4::Activations hip_prompt_expert_operands(grouped_w4a4::Activations requested,
                                                               bool checkpoint_bank) noexcept {
     using enum grouped_w4a4::Activations;

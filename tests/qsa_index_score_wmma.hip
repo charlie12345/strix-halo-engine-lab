@@ -138,7 +138,7 @@ void run(unsigned position, bool timing, bool packed) {
     require(scores[1].get() == b, "candidate score nondeterminism");
     // Cover a 256-row CTA plus a partial CTA, from an interior descriptor
     // address. The shallow call straddles the dense/unscored prefix boundary.
-    constexpr unsigned first_group = topk * ratio / 64U - 2U, count = 5U;
+    constexpr unsigned first_group = topk * ratio / 64U - 2U, tall_count = 5U;
     const auto short_maxima = maxima[1].get();
     struct ScoreSlice {
         float* device;
@@ -147,13 +147,13 @@ void run(unsigned position, bool timing, bool packed) {
     };
     const auto slice = [&](unsigned row_stride, float* device, const std::vector<float>& reference) {
         const auto offset = static_cast<std::size_t>(first_group) * 64U * row_stride;
-        return ScoreSlice{device + offset, reference.data() + offset, static_cast<std::size_t>(count) * 64U * row_stride};
+        return ScoreSlice{device + offset, reference.data() + offset, static_cast<std::size_t>(tall_count) * 64U * row_stride};
     };
     const std::array slices{slice(stride, scores[1].p, b), slice(max_stride, maxima[1].p, short_maxima)};
     std::vector<float> tall_result(std::max(slices[0].length, slices[1].length), std::bit_cast<float>(Poison));
     for (const auto& image : slices)
         check(hipMemcpy(image.device, tall_result.data(), image.length * sizeof(float), hipMemcpyHostToDevice));
-    qsa_flash::launch_index_score_wmma_tall(descriptors[1].p + first_group, count, packed_keys.p, blocks, nullptr);
+    qsa_flash::launch_index_score_wmma_tall(descriptors[1].p + first_group, tall_count, packed_keys.p, blocks, nullptr);
     check(hipGetLastError());
     check(hipDeviceSynchronize());
     for (const auto& image : slices) {

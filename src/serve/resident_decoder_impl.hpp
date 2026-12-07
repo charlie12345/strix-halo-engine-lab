@@ -1447,7 +1447,7 @@ unsigned ResidentDecoder<Binding>::prewarm_window_programs(bool allow_allocation
     if (free_before > free_after) window_program_bytes_ += free_before - free_after;
     window_prewarm_rows_ = 0U;
     window_extra_reserve_ = 0U;
-    if (warm_extra_slots && lazy_served_slots_) {
+    if constexpr (Backend::kBackendHip) if (warm_extra_slots && lazy_served_slots_) {  // HIP-only (C4127 on CUDA hosts)
         // The extra-slot keys of unbacked slots are captured at their first growth (prewarm_grown_slot_windows):
         // price them now so the load plan keeps their bytes, and replay only warmed keys in service.
         const auto plan = extra_window_prewarm_plan(static_cast<std::uint32_t>(slots_.size()), max_rows,

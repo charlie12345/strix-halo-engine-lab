@@ -37,6 +37,30 @@ namespace {
 namespace sv = strix::serve;
 namespace mini = strix::inkling2;
 
+// A served TURBO run on HIP binds turbo-wide as its tier default (Preset::tier_default) and exports its members to the
+// process once, as a server process does. This test runs many tiers and backends in one process, so every served run
+// restores the members' previous values before the next case.
+template <class... Args>
+int isolated_run(Args&&... args) {
+    std::vector<std::pair<std::string, std::optional<std::string>>> saved;
+    const auto keep = [&](std::string_view env) {
+        const std::string name(env);
+        const char* value = std::getenv(name.c_str());
+        saved.emplace_back(name, value ? std::optional<std::string>(value) : std::nullopt);
+    };
+    for (const auto& member : mini::mini_serve_preset::kTurboWideMembers) keep(member.env);
+    for (const auto& member : mini::mini_serve_preset::kTurboWidePlainMembers) keep(member.env);
+    const int rc = sv::run(std::forward<Args>(args)...);
+    for (const auto& [name, value] : saved) {
+#ifdef _WIN32
+        (void)_putenv_s(name.c_str(), value ? value->c_str() : "");
+#else
+        (void)(value ? setenv(name.c_str(), value->c_str(), 1) : unsetenv(name.c_str()));
+#endif
+    }
+    return rc;
+}
+
 // Served decode form: HIP packs only with the admitted lever; CUDA runs the command line's packed form at every width.
 static_assert(strix::inkling2::mini_packed_decode_for_slots(true, strix::inkling2::kMiniExpertBatchDecodeMinSlots - 1U));
 static_assert(!strix::inkling2::mini_packed_decode_for_slots(true, strix::inkling2::kMiniExpertBatchDecodeMinSlots));
@@ -449,7 +473,7 @@ void conversations(const char* root) {
         std::vector<char*> argv;
         for (auto& arg : args) argv.push_back(arg.data());
         std::ostringstream out, error;
-        if (sv::run(static_cast<int>(argv.size()), argv.data(), factories, out, error, shell) != 0)
+        if (isolated_run(static_cast<int>(argv.size()), argv.data(), factories, out, error, shell) != 0)
             throw std::runtime_error(error.str());
         return replies;
     };
@@ -1007,7 +1031,7 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
                 for (auto& argument : arguments) argv.push_back(argument.data());
                 std::ostringstream out, error;
                 loaded.reset();
-                const auto status = sv::run(static_cast<int>(argv.size()), argv.data(), native_factories, out, error, shell);
+                const auto status = isolated_run(static_cast<int>(argv.size()), argv.data(), native_factories, out, error, shell);
                 if (status != 0) throw std::runtime_error(error.str());
                 require(listening && loaded && loaded->checkpoint == checkpoint.string() &&
                         loaded->tokenizer == (directory / "tokenizer.json").string() && loaded->speculation,
@@ -1982,18 +2006,7 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
     const auto run = [&](sv::ServeShell shell, std::ostream& out, std::ostream& error) {
         std::vector<char*> argv;
         for (auto& arg : strings) argv.push_back(arg.data());
-        // A served TURBO run on HIP binds turbo-wide as its tier default (Preset::tier_default) and exports the members
-        // to the process, as a server process does once; restore them so the next tier's wiring in this test process
-        // starts from the same environment.
-        std::vector<std::pair<std::string, std::optional<std::string>>> saved;
-        for (const auto& member : mini::mini_serve_preset::kTurboWideMembers) {
-            const std::string name(member.env);
-            const char* value = std::getenv(name.c_str());
-            saved.emplace_back(name, value ? std::optional<std::string>(value) : std::nullopt);
-        }
-        const auto rc = sv::run(static_cast<int>(argv.size()), argv.data(), factories, out, error, shell);
-        for (const auto& [name, value] : saved) set_env(name.c_str(), value ? value->c_str() : nullptr);
-        return rc;
+        return isolated_run(static_cast<int>(argv.size()), argv.data(), factories, out, error, shell);
     };
     const auto inspect = [&] {
         std::ostringstream out, error;
@@ -2148,7 +2161,7 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
         std::vector<char*> argv;
         for (auto& arg : inspection) argv.push_back(arg.data());
         std::ostringstream inspected, inspect_error;
-        require(sv::run(static_cast<int>(argv.size()), argv.data(), factories, inspected, inspect_error, {}) == 0 &&
+        require(isolated_run(static_cast<int>(argv.size()), argv.data(), factories, inspected, inspect_error, sv::ServeShell{}) == 0 &&
                 inspected.str().find("\"form\":\"replica\"") != std::string::npos &&
                 inspected.str().find("\"executed_by\":\"router\"") != std::string::npos && !created,
                 "two-device Inkling inspection did not report the replica placement");
@@ -2284,7 +2297,7 @@ void hip_refuses(const char* root, W4a4 selected) {
     std::vector<char*> argv;
     for (auto& arg : strings) argv.push_back(arg.data());
     std::ostringstream out, error;
-    const auto rc = sv::run(static_cast<int>(argv.size()), argv.data(), factories, out, error, {});
+    const auto rc = isolated_run(static_cast<int>(argv.size()), argv.data(), factories, out, error, sv::ServeShell{});
     require(rc != 0 && !created, "HIP served a selected W4A4 class");
     require(error.str().find(strix::moe_core::grouped_w4a4::identity(selected)) != std::string::npos &&
                 error.str().find("CUDA only") != std::string::npos,
@@ -2330,7 +2343,7 @@ void served_zero_flag_grouped_moe(const char* root) {
         std::vector<char*> argv;
         for (auto& arg : strings) argv.push_back(arg.data());
         std::ostringstream out, error;
-        (void)sv::run(static_cast<int>(argv.size()), argv.data(), factories, out, error, {});
+        (void)isolated_run(static_cast<int>(argv.size()), argv.data(), factories, out, error, sv::ServeShell{});
         require(served.has_value(), (std::string("zero-flag HIP serve did not reach the cohort factory: ") + error.str()).c_str());
         require(!served->wide_grouped_moe, "the front-end resolution cannot bind a startup row before the device");
         const bool lossy = std::string_view(tier) != "exact";
@@ -2647,7 +2660,7 @@ void small_specification_does_not_bind_mini(const std::string& root) {
     const auto run = [&](std::vector<std::string> args, std::ostream& out, std::ostream& err) {
         std::vector<char*> argv;
         for (auto& arg : args) argv.push_back(arg.data());
-        return sv::run(static_cast<int>(argv.size()), argv.data(), factories, out, err);
+        return isolated_run(static_cast<int>(argv.size()), argv.data(), factories, out, err);
     };
     std::ostringstream alias, alias_error;
     require(run({"strix-serve", "--registry-root", root, "--model", "inkling2", "--inspect"}, alias, alias_error) == 0 &&

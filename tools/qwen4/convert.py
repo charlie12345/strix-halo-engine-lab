@@ -3,6 +3,9 @@
 
   convert.py HF_DIR OUT.gguf [--pack bf16|q8_0|q4_k|h32_iq4_nl|mixpack] [--ple-proj-q8] [--mtp-out MTP.gguf] [--receipt OUT.json]
   convert.py HF_DIR OUT.gguf --recipe RECIPE.json [--recipe-source SOURCE.gguf]
+  convert.py --repack-h32 BF16.gguf --template PACK.gguf OUT.gguf [--receipt OUT.json]
+        (h32_iq4_nl from a --pack bf16 file, without the release: PACK's header and non-expert tensors, checked
+        against BF16.gguf, and its routed experts re-stored as H32 IQ4_NL from the BF16 experts)
   convert.py --synthetic-hf OUTDIR        (tiny random model in the release's layout, for the tests)
 
 The engine reads the split layout (attn_qkv / attn_gate / ssm_beta / ssm_alpha / hc_*_down / hc_*_inject, separate
@@ -701,12 +704,10 @@ def take_from(p, paths, pattern=None, allowed_types=None):
     return taken
 
 
-def repack_ple(src, out, ple_type):
-    """Rewrite a pack with only its PLE n-gram table stored as `ple_type` (BF16 source table in `src`): the header
-    key/values and every other tensor are copied byte for byte, the table is quantized from its BF16 values. For a
-    pack written by convert() this gives the bytes convert() writes with --ple-type (tested); it needs no release."""
+def _gguf_layout(src):
+    """GGUF v3 header of `src`: (raw key/value bytes, key count, key names, [[name, ne, type, data-relative offset]],
+    absolute data start)."""
     import struct
-    gt_new = PLE_TYPES[ple_type]
     with open(src, "rb") as f:
         head = f.read(1 << 26)
     pos = [4]
@@ -734,8 +735,11 @@ def repack_ple(src, out, ple_type):
         raise Refused("not a GGUF v3 file: " + src)
     nt, nkv = take("Q"), take("Q")
     kv0 = pos[0]
+    keys = []
     for _ in range(nkv):
-        skip_s()
+        n = take("Q")
+        keys.append(head[pos[0]:pos[0] + n].decode("utf-8"))
+        pos[0] += n
         skip_val(take("I"))
     kv_raw = head[kv0:pos[0]]
     infos = []
@@ -745,7 +749,123 @@ def repack_ple(src, out, ple_type):
         pos[0] += n
         ne = [take("Q") for _ in range(take("I"))]
         infos.append([name, ne, take("I"), take("Q")])
-    data0 = (pos[0] + base.ALIGN - 1) // base.ALIGN * base.ALIGN
+    return kv_raw, nkv, keys, infos, (pos[0] + base.ALIGN - 1) // base.ALIGN * base.ALIGN
+
+
+def _gguf_header(kv_raw, nkv, plan):
+    """GGUF v3 header bytes for key/values `kv_raw` and tensor infos (name, ne, type, data-relative offset)."""
+    import struct
+    hdr = b"GGUF" + struct.pack("<IQQ", 3, len(plan), nkv) + kv_raw
+    for name, ne, gt, o in plan:
+        hdr += base._s(name) + struct.pack("<I", len(ne)) + struct.pack("<%dQ" % len(ne), *ne) + struct.pack("<IQ", gt, o)
+    return hdr + b"\0" * ((-len(hdr)) % base.ALIGN)
+
+
+def _read_exact(f, n, what):
+    b = f.read(n)
+    if len(b) != n:
+        raise Refused("%s is truncated" % what)
+    return b
+
+
+def _requant(gt):
+    """The converter's quantizer for a stored type (None: not re-derivable from BF16 here)."""
+    return base.quant_q8_0 if gt == GGML_Q8_0 else Writer.quantizers.get(gt)
+
+
+EXPERT_NAME_RE = re.compile(r"^blk\.\d+\.ffn_(gate|up|down)_exps\.weight$")
+
+
+def repack_h32(src, template, out, check_dense=True):
+    """OUT = TEMPLATE (a q8_0 / q4_k pack of one checkpoint) with every routed expert re-stored in the H32 IQ4_NL
+    basis, quantized once from the BF16 experts of SRC (a --pack bf16 file of the same checkpoint; its PLE table may be
+    re-stored). The header key/values and every other tensor are TEMPLATE's bytes; strix.expert_basis is appended as
+    convert() writes it, so a template written by convert() gives the bytes of convert(--pack h32_iq4_nl) with the
+    template's --ple-type (tested). It needs no release. check_dense: every copied tensor must equal SRC's tensor
+    (same type) or SRC's BF16 values quantized to its type (Q8_0), so the pack provably carries one checkpoint.
+    Returns the receipt with the file sha256 and a per-tensor manifest (name, shape, type, bytes, sha256)."""
+    kv_raw, nkv, keys, infos, data0 = _gguf_layout(template)
+    if "strix.expert_basis" in keys or any(gt == GGML_H32_IQ4_NL for _, _, gt, _ in infos):
+        raise Refused("--repack-h32 template already carries H32 experts: " + template)
+    _, _, _, sinfos, sdata0 = _gguf_layout(src)
+    sidx = {name: (ne, gt, sdata0 + rel) for name, ne, gt, rel in sinfos}
+    kv_raw += base._kv("strix.expert_basis", STR, H32_EXPERT_BASIS)  # appended last, as write() does
+    plan, off, experts = [], 0, 0
+    for name, ne, gt, rel in infos:
+        hit = sidx.get(name)
+        if hit is None or list(hit[0]) != list(ne):
+            raise Refused("--repack-h32: %s missing in %s or another shape" % (name, src))
+        expert = bool(EXPERT_NAME_RE.match(name))
+        if expert and hit[1] != GGML_BF16:
+            raise Refused("--repack-h32: %s in %s is %s, BF16 experts are required" % (
+                name, src, TYPE_NAMES.get(hit[1], hit[1])))
+        if not expert and check_dense and hit[1] != gt and not (hit[1] == GGML_BF16 and _requant(gt)):
+            raise Refused("--repack-h32: %s is %s in the template and %s in the source (not verifiable)" % (
+                name, TYPE_NAMES.get(gt, gt), TYPE_NAMES.get(hit[1], hit[1])))
+        new_gt = GGML_H32_IQ4_NL if expert else gt
+        shape = tuple(reversed(ne))
+        experts += expert
+        plan.append((name, ne, gt, new_gt, data0 + rel, nbytes(shape, gt), nbytes(shape, new_gt), off, hit))
+        off += (nbytes(shape, new_gt) + base.ALIGN - 1) // base.ALIGN * base.ALIGN
+    if not experts:
+        raise Refused("--repack-h32: no routed expert tensor in " + template)
+    hdr = _gguf_header(kv_raw, nkv + 1, [(n, ne, ngt, o) for n, ne, _, ngt, _, _, _, o, _ in plan])
+    filehash, manifest, verified = hashlib.sha256(), [], {"equal": 0}
+    with open(template, "rb") as ft, open(src, "rb") as fs, open(out, "wb") as fo:
+        def emit(b, th=None):
+            fo.write(b)
+            filehash.update(b)
+            if th is not None:
+                th.update(b)
+        emit(hdr)
+        for name, ne, gt, new_gt, at, nb_old, nb_new, _, (_, sgt, sat) in plan:
+            th, done = hashlib.sha256(), 0
+            width, rows = ne[0], int(np.prod(ne[1:]))
+            step = max(1, (1 << 24) // width)
+            fs.seek(sat)
+            if new_gt == GGML_H32_IQ4_NL:
+                for r0 in range(0, rows, step):
+                    n = min(rows, r0 + step) - r0
+                    raw = np.frombuffer(_read_exact(fs, n * width * 2, src), dtype=np.uint16).reshape(n, width)
+                    b = ggml_ref_quant.quant_h32_iq4_nl(base.as_f32(raw))
+                    emit(b, th)
+                    done += len(b)
+            else:
+                ft.seek(at)
+                row_bytes = nb_old // rows
+                for r0 in range(0, rows, step):
+                    n = min(rows, r0 + step) - r0
+                    b = _read_exact(ft, n * row_bytes, template)
+                    if check_dense:
+                        if sgt == gt:
+                            same = _read_exact(fs, len(b), src) == b
+                        else:
+                            sraw = np.frombuffer(_read_exact(fs, n * width * 2, src), dtype=np.uint16).reshape(n, width)
+                            same = _requant(gt)(base.as_f32(sraw)) == b
+                        if not same:
+                            raise Refused("--repack-h32: %s rows %d.. of the template differ from the source" % (name, r0))
+                    emit(b, th)
+                    done += len(b)
+                if check_dense:
+                    key = "equal" if sgt == gt else TYPE_NAMES[gt].lower() + "_of_bf16"
+                    verified[key] = verified.get(key, 0) + 1
+            if done != nb_new:
+                raise RuntimeError("%s: wrote %d bytes, planned %d" % (name, done, nb_new))
+            emit(b"\0" * (-nb_new % base.ALIGN))
+            manifest.append({"name": name, "shape": list(reversed(ne)), "type": TYPE_NAMES.get(new_gt, str(new_gt)),
+                             "bytes": nb_new, "sha256": th.hexdigest()})
+    return {"tool": "tools/qwen4/convert.py --repack-h32", "source": os.path.abspath(src),
+            "template": os.path.abspath(template), "path": out, "expert_basis": H32_EXPERT_BASIS,
+            "tensors": len(plan), "h32_experts": experts, "bytes": sum(p_[6] for p_ in plan),
+            "dense_verified": verified if check_dense else None, "sha256": filehash.hexdigest(), "manifest": manifest}
+
+
+def repack_ple(src, out, ple_type):
+    """Rewrite a pack with only its PLE n-gram table stored as `ple_type` (BF16 source table in `src`): the header
+    key/values and every other tensor are copied byte for byte, the table is quantized from its BF16 values. For a
+    pack written by convert() this gives the bytes convert() writes with --ple-type (tested); it needs no release."""
+    gt_new = PLE_TYPES[ple_type]
+    kv_raw, nkv, _, infos, data0 = _gguf_layout(src)
     table = [i for i in infos if i[0] == "per_layer_token_embd.weight"]
     if len(table) != 1 or table[0][2] != GGML_BF16:
         raise Refused("repack needs one BF16 per_layer_token_embd.weight in " + src)
@@ -756,10 +876,8 @@ def repack_ple(src, out, ple_type):
         nb_old, nb_new = nbytes(shape, gt), nbytes(shape, new_gt)
         plan.append((name, ne, gt, new_gt, data0 + rel, nb_old, nb_new, off))
         off += (nb_new + base.ALIGN - 1) // base.ALIGN * base.ALIGN
-    hdr = b"GGUF" + struct.pack("<IQQ", 3, nt, nkv) + kv_raw
-    for name, ne, _, new_gt, _, _, _, o in plan:
-        hdr += base._s(name) + struct.pack("<I", len(ne)) + struct.pack("<%dQ" % len(ne), *ne) + struct.pack("<IQ", new_gt, o)
-    hdr += b"\0" * ((-len(hdr)) % base.ALIGN)
+    nt = len(plan)
+    hdr = _gguf_header(kv_raw, nkv, [(name, ne, new_gt, o) for name, ne, _, new_gt, _, _, _, o in plan])
     q = base.quant_q8_0 if gt_new == GGML_Q8_0 else Writer.quantizers.get(gt_new)  # Q8_0: the base writer's quantizer
     with open(src, "rb") as fi, open(out, "wb") as fo:
         fo.write(hdr)
@@ -1209,6 +1327,11 @@ def main(argv=None):
                     "layouts by byte permutation when needed")
     ap.add_argument("--repack-ple", metavar="PACK", help="write OUT = PACK with only its BF16 PLE table re-stored as "
                     "--ple-type (default iq4_nl); no release needed")
+    ap.add_argument("--repack-h32", metavar="BF16_PACK", help="write OUT = --template with its routed experts re-stored "
+                    "as H32 IQ4_NL from this BF16 pack of the same checkpoint (every other tensor checked against it); "
+                    "no release needed")
+    ap.add_argument("--template", metavar="PACK", help="q8_0 / q4_k pack whose header and non-expert tensors "
+                    "--repack-h32 copies")
     ap.add_argument("--take-from", metavar="GGUF[,GGUF2]", help="copy the tensors matching --take byte for byte, with their "
                     "stored type, from this pack (all its parts, comma separated); e.g. a published pack's experts")
     ap.add_argument("--take", metavar="REGEX", default=r"\.ffn_(gate|up|down)_exps\.weight$",
@@ -1236,6 +1359,19 @@ def main(argv=None):
             ap.error("--recipe and --recipe-source require target conversion")
         if a.synthetic_hf:
             synthetic_hf(a.synthetic_hf)
+            return 0
+        if a.repack_h32:
+            out = a.out or a.hf_dir  # one positional: OUT
+            if not out or not a.template or os.path.abspath(out) in (os.path.abspath(a.repack_h32),
+                                                                     os.path.abspath(a.template)):
+                ap.error("--repack-h32 BF16_PACK --template PACK OUT (another file)")
+            rec = repack_h32(a.repack_h32, a.template, out)
+            if a.receipt:
+                with open(a.receipt, "w", encoding="utf-8") as f:
+                    json.dump(rec, f, indent=1)
+                    f.write("\n")
+            print("qwen4 repack-h32: experts=%d tensors=%d bytes=%d dense_verified=%s sha256=%s" % (
+                rec["h32_experts"], rec["tensors"], rec["bytes"], rec["dense_verified"], rec["sha256"]))
             return 0
         if a.repack_ple:
             out = a.out or a.hf_dir  # one positional: OUT

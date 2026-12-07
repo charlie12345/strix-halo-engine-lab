@@ -877,7 +877,7 @@ const ExecutionLauncher* bind_hip_serial_stage(
     EntryBinder binder{[](void*, const LauncherRef&, const LaunchSite& site) -> EntryLaunch {
         return {.serial = static_cast<const ExecutionLauncher*>(site.backend_args)};
     }, nullptr};
-    return entries.front()->bind({.rows = rows, .backend_args = launcher}, binder).serial;
+    return entries.front()->bind({.scratch = {}, .rows = rows, .backend_args = launcher}, binder).serial;
 }
 
 bool Catalog::Less::operator()(const KernelKey& lhs, const KernelKey& rhs) const noexcept {

@@ -2097,7 +2097,7 @@ __device__ void rows_typed_batched_projection_role(const Rows& rows, std::uint32
 // InjectKind (trait): 0 = F32 injection, 8 = Q8_0 injection (hc-q8-inject packs). The Q8_0 injection role is the
 // down role's typed Q8_0 chain (typed_projection_weight<8>, ascending features, one FP32 accumulator), so each row is
 // bitwise the single-row decode (lane_chain_hyper_projection_kernel<.., Q8Inject>, batched_typed_..._q8_inject).
-// LaneRows (trait, window rows only): 0 = the staged tile form below; R = 1 .. 8 = the single-row lane-chain form
+// LaneRows (trait, window rows only): 0 = the staged tile form below; R = 1 .. 6 = the single-row lane-chain form
 // carried for R window rows (rows_lane_chain_projection_body, 32-lane blocks of 8 chains, Q8_0 injection or none).
 template <unsigned R>
 __device__ __forceinline__ void rows_lane_chain_projection_body(const HyperRows& rows, const void* down,
@@ -2139,12 +2139,21 @@ __global__ __launch_bounds__(LaneRows == 0U ? 1024 : 32) void rows_batched_typed
 // ascending feature order, same FP16-scale x code coefficient, same inputs (lane L loads features 8L .. 8L + 7 of a
 // 256-feature group, read back with readlane), same scale and sigmoid tail, so each row keeps its single-row bits.
 // The staged tile form (one exposed load and two barriers per 128 features) stays for every other binding.
+// Row r of a window as a compile-time index: the row views (kernel-argument pointer arrays) are read with constant
+// indices only, so no copy of them goes to scratch before the row loops are unrolled.
+template <unsigned R, class F, std::size_t... I>
+__device__ __forceinline__ void hc_rows_each(F&& f, std::index_sequence<I...>) {
+    (f(std::integral_constant<unsigned, static_cast<unsigned>(I)>{}), ...);
+}
+template <unsigned R, class F>
+__device__ __forceinline__ void hc_rows_each(F&& f) { hc_rows_each<R>(f, std::make_index_sequence<R>{}); }
+
 template <unsigned R>
 __device__ __forceinline__ void rows_lane_chain_projection_body(const HyperRows& rows, const void* down,
     const void* inject, unsigned width, unsigned streams, unsigned rank, unsigned low_blocks) {
     static_assert(R >= 1U && R <= kWindowRows);
     constexpr unsigned Outputs = 8U;
-    constexpr unsigned Prefetch = R <= 4U ? 2U : 1U;
+    constexpr unsigned Prefetch = R <= 2U ? 2U : 1U;  // R >= 3 with two groups in flight spills (ISA: scratch 40..384 B)
     const unsigned lane = threadIdx.x;
     const bool is_inject = blockIdx.x >= low_blocks;
     const unsigned chain = (is_inject ? blockIdx.x - low_blocks : blockIdx.x) * Outputs + lane;
@@ -2165,12 +2174,12 @@ __device__ __forceinline__ void rows_lane_chain_projection_body(const HyperRows&
             for (unsigned v = 0; v < 17U; ++v)
                 packed[p][v] = active ? *reinterpret_cast<const uint4*>(weight_row + static_cast<std::uint64_t>(first + p) * 272U + v * 16U) :
                     make_uint4(0U, 0U, 0U, 0U);
-#pragma unroll
-            for (unsigned r = 0; r < R; ++r) {
+            hc_rows_each<R>([&](auto row) STRIX_HC_LANE_ACCESSOR {
+                constexpr unsigned r = decltype(row)::value;
                 const auto* x = rows.normalized[r] + static_cast<std::uint64_t>(first + p) * 256U + lane * 8U;
                 xs[p][r][0] = *reinterpret_cast<const float4*>(x);
                 xs[p][r][1] = *reinterpret_cast<const float4*>(x + 4U);
-            }
+            });
         }
 #pragma unroll
         for (unsigned p = 0; p < Prefetch; ++p) if (first + p < groups) {
@@ -2193,14 +2202,13 @@ __device__ __forceinline__ void rows_lane_chain_projection_body(const HyperRows&
             }
         }
     }
-    if (active) {
-#pragma unroll
-        for (unsigned r = 0; r < R; ++r) {
+    if (active)
+        hc_rows_each<R>([&](auto row) STRIX_HC_LANE_ACCESSOR {
+            constexpr unsigned r = decltype(row)::value;
             const float scaled = sum[r] / static_cast<float>(streams);
             if (is_inject) rows.injection[r][chain] = 2.0F * sigmoid(scaled);
             else rows.low[r][chain] = scaled * sigmoid(scaled);
-        }
-    }
+        });
 }
 
 // Split-K P1: weights stay in registers while every row replays the R1 lane
@@ -5200,7 +5208,9 @@ bool persistent_hyper_rows_eligible(const PreparedHyperRows& prepared, const Hip
 
 // The window rows take the single-row lane-chain form exactly where one-row decode takes it (lane_chain_projection
 // with a Q8_0 injection or none, 16-byte aligned normalized rows), for window rows only (no prefill tiles) and the
-// Q8_0 down tensor of a 256-multiple width. Anything else keeps the staged tile form.
+// Q8_0 down tensor of a 256-multiple width, up to 6 rows (gfx1151 ISA: R <= 6 VGPR <= 235, scratch 0; R = 7, 8 spill).
+// Anything else keeps the staged tile form.
+constexpr std::uint32_t kLaneChainWindowRows = 6U;
 template <class Rows>
 bool rows_lane_chain_projection_eligible(const Rows& rows, std::uint32_t count, std::uint32_t tiles,
     const HipHyperMixLauncherConfig& config, const PreparedHyperMix& p, std::uint32_t width) {
@@ -5208,7 +5218,7 @@ bool rows_lane_chain_projection_eligible(const Rows& rows, std::uint32_t count, 
         (void)rows; (void)count; (void)tiles; (void)config; (void)p; (void)width;
         return false;
     } else {
-        if (!config.lane_chain_projection || tiles != 1U || count == 0U || count > kWindowRows || width % 256U != 0U ||
+        if (!config.lane_chain_projection || tiles != 1U || count == 0U || count > kLaneChainWindowRows || width % 256U != 0U ||
             p.down_manifest->ggml_type != 8U || (p.inject_runtime && p.inject_manifest->ggml_type != 8U))
             return false;
         for (std::uint32_t r = 0; r < count; ++r)
@@ -5349,9 +5359,7 @@ void launch_hyper_rows(const PreparedHyperRows& prepared, const Rows& rows, cons
             case 3U: launch.template operator()<3U>(); break;
             case 4U: launch.template operator()<4U>(); break;
             case 5U: launch.template operator()<5U>(); break;
-            case 6U: launch.template operator()<6U>(); break;
-            case 7U: launch.template operator()<7U>(); break;
-            default: launch.template operator()<8U>(); break;
+            default: launch.template operator()<6U>(); break;
             }
         } else {
             const auto blocks = (config.lowrank + kStagedOutputs - 1U) / kStagedOutputs;

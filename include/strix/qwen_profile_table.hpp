@@ -102,10 +102,12 @@ inline constexpr Lever table[] = {
      .source = "opt-in K-quant prompt envelope; device quality and timing pending",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "moe-kquant-bf16-code-v1"}}},
      .omit_builtin_ladder = true},
-    {.name = "hc_inject_norm", .env = "STRIX_PREFILL_HC_INJECT_NORM", .option = "", .value = {},
-     .builtin = "0", .kind = Kind::bit_changing, .ready = {true, false, true, false},
+    // TURBO default: the incumbent HC arithmetic in one schedule; UD TURBO 8K 2666 -> ~2550 ms with the same logits
+    // hash as its control (k-tkc3 12-07). FAST/EXACT keep it explicit until their own identity receipt.
+    {.name = "hc_inject_norm", .env = "STRIX_PREFILL_HC_INJECT_NORM", .option = "", .value = {"", "", "", "1"},
+     .builtin = "0", .kind = Kind::bit_changing, .ready = {true, false, true, true},
      .runnable = {false, true, false, true}, .target = "capability HC combine, inject and RMS norm", .off = "0",
-     .source = "opt-in schedule with the incumbent HC arithmetic; device identity and timing pending",
+     .source = "TURBO default (same logits hash as its control, UD 8K -4 %); FAST explicit pending its identity receipt",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "hc-inject-norm-v1"}}},
      .omit_builtin_ladder = true},
     {.name = "q8_bf16", .env = "STRIX_PREFILL_Q8_BF16", .option = "", .value = {},
@@ -147,8 +149,10 @@ inline constexpr Lever table[] = {
     {.name = "ple_rows_f16", .env = "STRIX_PREFILL_PLE_ROWS_F16", .option = "",
      .value = {"", "", "", "1"}, .builtin = "0",
      .kind = Kind::bit_changing, .ready = {true, false, true, false}, .runnable = {false, false, false, true},
-     .target = "plef16", .off = "0", .source = "turbo ahead of qualification; changes logits",
-     .provisional = {false, false, false, true}, .identity = {{{"0", "v1"}, {"1", "v1"}}}},
+     .target = "plef16", .off = "0",
+     .source = "TURBO default (UD TURBO 8K 2863 -> 2666 ms, BF16 dispatch witness); changes logits; FAST pending gate v2",
+     .identity = {{{"0", "v1"}, {"1", "v1"}}}},
+    // FAST default in its timed band (ladder row below): FAST ABAB 4,056.0 -> 4,035.3 ms at 8K; FAST+P1+G1 gate PASS.
     {.name = "gdn_gates_f16", .env = "STRIX_PREFILL_GDN_GATES_F16", .option = "",
      .value = {"", "", "", "1"}, .builtin = "0",
      .kind = Kind::bit_changing, .ready = {true, false, true, false}, .runnable = {false, false, false, true},

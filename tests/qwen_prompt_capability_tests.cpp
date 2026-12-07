@@ -876,9 +876,14 @@ int main() try {
         const auto no_down = qwen_lever::prompt_hc_requests(false, {}, Tier::turbo, true);
         const auto no_norm = qwen_lever::prompt_hc_requests({}, false, Tier::turbo, true);
         const auto fast = qwen_lever::prompt_hc_requests({}, {}, Tier::fast, true);
-        expect(next.down_i8 && next.inject_norm && !no_down.down_i8 && !no_down.inject_norm &&
+        const auto plain = qwen_lever::prompt_hc_requests({}, {}, Tier::turbo, false);
+        const auto plain_off = qwen_lever::prompt_hc_requests({}, false, Tier::turbo, false);
+        const auto exact = qwen_lever::prompt_hc_requests({}, {}, Tier::exact, false);
+        expect(next.down_i8 && next.inject_norm && !no_down.down_i8 && no_down.inject_norm &&
             !no_norm.down_i8 && !no_norm.inject_norm && !fast.down_i8 && !fast.inject_norm,
             "TURBO HC next injection selects both prerequisites and preserves explicit parent off");
+        expect(plain.inject_norm && !plain.down_i8 && !plain_off.inject_norm && !exact.inject_norm && !exact.down_i8,
+            "HC inject+norm is the TURBO default on its own (=0 off); the Q8 down fold stays with the next injection");
     }
 
     // 5b. The decode lever moe-wave-rows (STRIX_QWEN_LEVER_EXT unset = all, the shipped default) keeps the grouped

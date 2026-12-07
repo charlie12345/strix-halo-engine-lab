@@ -188,9 +188,11 @@ struct PromptHcRequests {
 
 [[nodiscard]] constexpr PromptHcRequests prompt_hc_requests(std::optional<bool> down_i8,
     std::optional<bool> inject_norm, Tier tier, bool next_inject_requested) noexcept {
+    // inject_norm keeps the incumbent HC arithmetic (one schedule): the TURBO default on its own. The Q8 down fold
+    // stays implied only by the next-injection request with neither member explicitly off.
     const bool imply_fold = tier == Tier::turbo && next_inject_requested &&
         down_i8 != false && inject_norm != false;
-    return {down_i8.value_or(imply_fold), inject_norm.value_or(imply_fold)};
+    return {down_i8.value_or(imply_fold), inject_norm.value_or(tier == Tier::turbo)};
 }
 
 [[nodiscard]] constexpr std::uint32_t prompt_moe_components(bool envelope, bool code, Tier tier) noexcept {

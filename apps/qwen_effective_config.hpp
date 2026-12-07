@@ -646,6 +646,34 @@ inline bool decline_profile_lowbit_on_batching(Options& o, Env& environment) {
     std::cerr << "turbo weights: TIER DOWNGRADE weights=native (" << w.note << ")" << '\n';
     return true;
 }
+// The TURBO+ weight source of the request (one resolver for the CLI and the server).
+inline strix::onfly_i4::Resolved qwen_request_turbo_weights(const RequestedOptions& request, const EffectiveConfig& result) {
+    return strix::onfly_i4::resolve(request.options.turbo_request, [&](const char* name) -> const char* {
+        const auto it = result.environment.find(name);
+        return it == result.environment.end() ? nullptr : it->second.c_str();
+    }, result.options.product_profile.weights.effective == strix::profile::turbo::Source::onfly ? strix::onfly_i4::Source::onfly :
+       result.options.product_profile.weights.effective == strix::profile::turbo::Source::converted ? strix::onfly_i4::Source::converted :
+       strix::onfly_i4::Source::native, result.options.product_profile.weights.pack);
+}
+inline bool qwen_entry_explicit(const auto& entry) {
+    return entry.status == profile::Status::explicit_env || entry.status == profile::Status::explicit_cli;
+}
+// A decode_iu4 column proposal outside the route it runs: the row runs its builtin, the receipt states the decline
+// (pending + reason) and the exported switch is withdrawn. An explicit request never reaches here (hard refusal).
+inline void decline_qwen_decode_iu4(Options& o, Environment& environment, std::string reason) {
+    for (auto& entry : o.product_profile.entries) {
+        if (entry.lever->name != "decode_iu4") continue;
+        entry.status = qwen::profile::Status::pending;
+        entry.value = std::string(entry.lever->builtin);
+        entry.target = std::string(entry.lever->target);
+        entry.reason = std::move(reason);
+        if (!entry.ladder.empty()) entry.ladder += " / declined by route: " + entry.reason + " -> default=" + entry.value;
+        environment.erase(std::string(entry.lever->env));
+        std::cerr << "strix-decline decode_iu4 1 -> " << entry.value << ": " << entry.reason << '\n';
+        break;
+    }
+    o.qwen_decode_iu4 = false;
+}
 // hidden_size: the model contract width (0 = not known yet). The exact BF16 router copy defaults on only off the
 // Flash Next width 2560 (data/profile/all_on.json records it as a Flash Next decode loss); =1 still forces it on there.
 inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request, std::uint64_t hidden_size = 0) {
@@ -717,23 +745,23 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
     }
     // TURBO+ weight source: one resolver for the CLI and the server (both build their Options through this function).
     decline_profile_lowbit_on_batching(result.options, result.environment);
-    result.options.turbo = strix::onfly_i4::resolve(request.options.turbo_request, [&](const char* name) -> const char* {
-        const auto it = result.environment.find(name);
-        return it == result.environment.end() ? nullptr : it->second.c_str();
-    }, result.options.product_profile.weights.effective == strix::profile::turbo::Source::onfly ? strix::onfly_i4::Source::onfly :
-       result.options.product_profile.weights.effective == strix::profile::turbo::Source::converted ? strix::onfly_i4::Source::converted :
-       strix::onfly_i4::Source::native, result.options.product_profile.weights.pack);
+    result.options.turbo = qwen_request_turbo_weights(request, result);
     auto& o = result.options;
     if (const auto* row = o.product_profile.find("decode_iu4"); row && row->value != "0") {
         const auto pack_q4 = o.product_profile.find("decode_q4");
         const auto tap = result.environment.find("STRIX_IU4_TAP_DIR");
         if (row->value != "1") throw std::invalid_argument("STRIX_QWEN_DECODE_IU4 expects 0 or 1");
-        if ((!o.product_profile.is_turbo() && o.product_profile.profile != strix::profile::Name::fast) ||
-            !exact_defaults || !enabled("STRIX_Q6P") || !qwen_decode_q4_cli(o, true) ||
-            request.paired_prefill || resident_layer_pair(o) || !o.image_rows.empty() ||
-            o.turbo.active() || o.qwen_decode_q6p ||
-            (pack_q4 && pack_q4->value == "1") || (tap != result.environment.end() && !tap->second.empty()))
+        const bool route = (o.product_profile.is_turbo() || o.product_profile.profile == strix::profile::Name::fast) &&
+            exact_defaults && enabled("STRIX_Q6P") && qwen_decode_q4_cli(o, true) &&
+            !request.paired_prefill && !resident_layer_pair(o) && o.image_rows.empty() &&
+            !o.turbo.active() && !o.qwen_decode_q6p &&
+            !(pack_q4 && pack_q4->value == "1") && !(tap != result.environment.end() && !tap->second.empty());
+        if (!route && qwen_entry_explicit(*row))
             throw std::invalid_argument("decode_iu4 requires FAST or TURBO native weights on eager HIP C1 text decode");
+        if (!route) decline_qwen_decode_iu4(o, result.environment, "the column runs only on eager HIP C1 text decode "
+                                                                  "with native weights (no MTP-off pair, Q6P, Q4 or tap)");
+    }
+    if (const auto* row = o.product_profile.find("decode_iu4"); row && row->value == "1") {
         o.qwen_decode_iu4 = true;
         // Fixed scale and reduction contract for the qualification arm. The incumbent onfly controls
         // apply to --turbo-weights onfly, which is independently qualified.
@@ -1101,8 +1129,17 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
     if (result.options.qwen_decode_iu4 &&
         (model.name != model_data::qwen4_35b_a3b::name ||
          qwen::profile::q8_layout(result.options.product_profile) != q8_decode::Layout::native ||
-         qwen_onfly_i4_reservation(manifest, result.options.turbo) == 0U))
-        throw std::invalid_argument("decode_iu4 requires Qwen4 with eligible native Q8_0 dense projections");
+         qwen_onfly_i4_reservation(manifest, result.options.turbo) == 0U)) {
+        const auto* row = result.options.product_profile.find("decode_iu4");
+        if (row == nullptr || qwen_entry_explicit(*row))
+            throw std::invalid_argument("decode_iu4 requires Qwen4 with eligible native Q8_0 dense projections");
+        // The TURBO column on another model / layout: decline and restore the request's own weight source.
+        decline_qwen_decode_iu4(result.options, result.environment, "requires Qwen4 with eligible native Q8_0 dense "
+                                                                    "projections");
+        result.options.turbo = qwen_request_turbo_weights(request, result);
+        result.options.product_profile.onfly = result.options.turbo;
+        validate_onfly_i4_routes(result.options);
+    }
     result.options.ple_paged = page_ple;
     if (paging.resident_reclaim) result.environment[ple_paged_switch] = "1";
     if (request.environment.contains(ple_paged_switch) || paging.resident_reclaim)

@@ -761,6 +761,42 @@ void residual_precision_routes() {
     check(cuda_row && cuda_row->builtin == "0" && !cuda_row->runnable[0] && cuda_row->runnable[1] && !cuda_row->runnable[2] &&
           cuda_row->runnable[3], "the CUDA table lists decode_f32_residual as FAST/TURBO opt-in");
 }
+// decode_iu4: the TURBO column runs it (incumbent grant); the loader declines a column proposal off its route (the
+// start goes on, the receipt states pending + reason) and keeps the hard refusal for an explicit request.
+void decode_iu4_turbo_default() {
+    const Env none;
+    const auto turbo = pr::resolve(pr::Name::turbo, {{}, lookup(none)});
+    const auto* iu4 = turbo.find("decode_iu4");
+    check(iu4 && iu4->value == "1" && iu4->status != pr::Status::pending && iu4->status != pr::Status::explicit_env,
+          "TURBO column runs decode_iu4 (incumbent grant, not pending)");
+    for (const auto tier : {pr::Name::standard, pr::Name::fast}) {
+        const auto lower = pr::resolve(tier, {{}, lookup(none)});
+        const auto* row = lower.find("decode_iu4");  // an unselected builtin row is omitted
+        check(row == nullptr || row->value == "0", "EXACT and FAST keep decode_iu4 off");
+    }
+    auto options = parse({"decoder", "model.gguf", "1"});
+    options.product_profile = turbo;
+    options.http_serve = true;  // off the IU4 route (eager C1 CLI decode only)
+    const auto served = dc::initialize_prefill_config({options, {}});
+    const auto* row = served.options.product_profile.find("decode_iu4");
+    check(!served.options.qwen_decode_iu4 && row && row->value == "0" && row->status == pr::Status::pending &&
+              !row->reason.empty() && !served.environment.contains("STRIX_QWEN_DECODE_IU4"),
+          "TURBO decode_iu4 proposal off its route declines (no start refusal)");
+    const Env on{{"STRIX_QWEN_DECODE_IU4", "1"}};
+    options.product_profile = pr::resolve(pr::Name::turbo, {{}, lookup(on)});
+    refuses([&] { (void)dc::initialize_prefill_config({options, on}); }, "decode_iu4 requires");
+    // Another model on the CLI route: the model check declines the proposal instead of refusing the start.
+    auto cli = parse({"decoder", "model.gguf", "1"});
+    cli.product_profile = turbo;
+    bool threw = false;
+    try {
+        const auto got = dc::resolve_effective_config({cli, {}}, strix::ModelContract::qwen38_flash_next(), {}, {}, "", {}, {});
+        check(!got.options.qwen_decode_iu4, "TURBO decode_iu4 proposal on another model runs without it");
+    } catch (const std::invalid_argument& error) {
+        threw = std::string_view(error.what()).find("decode_iu4") != std::string_view::npos;
+    }
+    check(!threw, "TURBO decode_iu4 proposal on another model never refuses the start");
+}
 int main(int argc, char** argv) try {
 #ifndef _WIN32
     if (argc == 2 && std::string_view(argv[1]) == "--restart-child") return restart_child();
@@ -769,7 +805,7 @@ int main(int argc, char** argv) try {
     (void)argc; (void)argv;
 #endif
     product(); resolver(); provisional_resolution(); cli_and_receipts(); q6p_promotion(); native_switch_and_yarn(); declined_provenance(); identity();
-    residual_precision_routes();
+    residual_precision_routes(); decode_iu4_turbo_default();
     std::cout << checks << " profile checks passed\n";
     return 0;
 } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

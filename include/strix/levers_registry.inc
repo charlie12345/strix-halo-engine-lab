@@ -1176,6 +1176,7 @@
 {"STRIX_MOE_W4A4_ARM", "text", "site", "unclassified", "docs/engine/prefill/teacher-forced-tiled-prefill.md"},
 {"STRIX_MOE_W4A4_IMAGE", "text", "site", "unclassified", "docs/engine/prefill/teacher-forced-tiled-prefill.md"},
 {"STRIX_MOE_W4A4_SMOOTH", "text", "site", "unclassified", "docs/engine/prefill/teacher-forced-tiled-prefill.md"},
+{"STRIX_MOE_WAVE_AHEAD", "flag", "on", "unclassified", ""},
 {"STRIX_MTP_ACTIVE_ROWS", "number", "site", "unclassified", "docs/decisions/decision-register.md"},
 {"STRIX_MTP_BATCH_JOINT", "flag", "off", "unclassified", "docs/decisions/decision-register.md"},
 {"STRIX_MTP_BATCH_LOG", "text", "site", "diagnostic", "docs/engine/scheduling/joint-serving-windows.md"},

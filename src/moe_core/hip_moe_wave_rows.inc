@@ -316,6 +316,83 @@ __device__ __forceinline__ float wave_bf16_dot(const Input* input, const void* w
     return partial;
 }
 
+// Loads-ahead trait of the wave-rows kernels (Ahead > 0; STRIX_MOE_WAVE_AHEAD=1; unset keeps the chunk loop).
+// The chunk loop keeps one 256-feature chunk of a row in flight per wave and waits one DRAM round trip per chunk (a
+// Q4_K gate/up row of 2048 features: 8 round trips; a Q5_1 down row: 2 per slot x top_k slots), which held the Qwen4
+// decode experts at 119-147 GB/s of 228. Here a wave first issues the raw words of Ahead chunks (codes, scale bytes,
+// d / dmin, activations) into registers, then decodes and applies them chunk by chunk in the incumbent order with the
+// incumbent float expressions; wave_raw_decode.hpp turns the words into the byte decoders' integers. Same operands,
+// same order: the bits of kquant_wave_chunk / q51_wave_chunk at Rows = 1. An index past the last chunk re-reads the
+// last chunk (loads stay unconditional) and is not applied.
+template <WeightKind Kind, typename Input>
+struct WaveRawChunk;
+template <typename Input>
+struct WaveRawChunk<WeightKind::q4_k, Input> {
+    std::uint64_t codes;
+    __half d, dmin;
+    std::uint32_t b0, b1, b2;  // scales[g & 3], scales[(g & 3) + 4], scales[(g & 3) + 8]
+    Input act[8];
+};
+template <typename Input>
+struct WaveRawChunk<WeightKind::q5_1, Input> {
+    std::uint64_t codes;  // qs[(8 * lane) % 16 ...+8)
+    std::uint32_t qh;
+    __half d, m;
+    Input act[8];
+};
+template <WeightKind Kind>
+inline constexpr bool wave_ahead_kind = Kind == WeightKind::q4_k || Kind == WeightKind::q5_1;
+
+template <WeightKind Kind, typename Input>
+__device__ __forceinline__ void wave_raw_load(const Input* input, const void* weights, std::uint32_t width,
+    std::uint64_t row, std::uint32_t chunk, std::uint32_t lane, WaveRawChunk<Kind, Input>& raw) {
+#pragma unroll
+    for (unsigned j = 0; j < 8U; ++j) raw.act[j] = input[chunk + 8U * lane + j];
+    if constexpr (Kind == WeightKind::q4_k) {
+        const auto group = lane / 4U, g4 = group & 3U;
+        const auto& block = static_cast<const Q4KBlock*>(weights)[row * (width / 256U) + chunk / 256U];
+        raw.d = block.d; raw.dmin = block.dmin;
+        raw.b0 = block.scales[g4]; raw.b1 = block.scales[g4 + 4U]; raw.b2 = block.scales[g4 + 8U];
+        const auto* codes = block.qs + (group / 2U) * 32U + (8U * lane) % 32U;
+        const bool aligned = (reinterpret_cast<std::uintptr_t>(&block) & 3U) == 0U;
+        raw.codes = aligned ? wave_load_packed<std::uint64_t, 4U>(codes) : wave_load_packed<std::uint64_t, 2U>(codes);
+    } else {
+        static_assert(Kind == WeightKind::q5_1);
+        const auto& block = static_cast<const Q51Block*>(weights)[row * (width / 32U) + (chunk + 8U * lane) / 32U];
+        raw.d = block.d; raw.m = block.m;
+        const auto* codes = block.qs + (8U * lane) % 16U;
+        const bool aligned = (reinterpret_cast<std::uintptr_t>(&block) & 3U) == 0U;
+        raw.qh = aligned ? wave_load_packed<std::uint32_t, 4U>(block.qh) : wave_load_packed<std::uint32_t, 2U>(block.qh);
+        raw.codes = aligned ? wave_load_packed<std::uint64_t, 4U>(codes) : wave_load_packed<std::uint64_t, 2U>(codes);
+    }
+}
+
+template <WeightKind Kind, typename Input>
+__device__ __forceinline__ void wave_raw_apply(const WaveRawChunk<Kind, Input>& raw, std::uint32_t lane,
+    float (&partial)[8]) {
+    if constexpr (Kind == WeightKind::q4_k) {
+        const auto group = lane / 4U;
+        std::uint32_t scale = 0, minimum = 0;
+        ::strix::moe_core::wave_raw::kquant_group_factors(raw.b0, raw.b1, raw.b2, group, scale, minimum);
+        const float d = __half2float(raw.d), dmin = __half2float(raw.dmin);
+#pragma unroll
+        for (unsigned j = 0; j < 8U; ++j) {
+            const auto byte = static_cast<std::uint32_t>(raw.codes >> (8U * j)) & 255U;
+            const auto code = group % 2U == 0U ? byte & 15U : byte >> 4U;
+            const float a = load_activation(&raw.act[j]);
+            partial[j] += a * ((d * static_cast<float>(scale)) * static_cast<float>(code) - dmin * static_cast<float>(minimum));
+        }
+    } else {
+        const auto first = (8U * lane) % 32U;
+        const float d = __half2float(raw.d), m = __half2float(raw.m);
+#pragma unroll
+        for (unsigned j = 0; j < 8U; ++j) {
+            const float a = load_activation(&raw.act[j]);
+            partial[j] += a * (d * static_cast<float>(::strix::moe_core::wave_raw::q51_code(raw.codes, raw.qh, first, j)) + m);
+        }
+    }
+}
+
 // moe-wave-rows (STRIX_QWEN_LEVER_EXT, default all; 0 = off): selected_projection_kernel with one wave per output row. Leaf
 // t = 8 * lane + j accumulates features t, t + 256, ... ascending from +0 with the incumbent's `sum += a * w` and the
 // same load_activation / load_weight<Kind>; virtual256_tree reproduces the block tree. Eight waves per 256-thread
@@ -342,7 +419,7 @@ __device__ __forceinline__ void wave_reduce_expert(float (&partial)[8], unsigned
     } else virtual256_tree(partial, lane);
 }
 
-template <unsigned Rows, typename Input, WeightKind Kind, bool Dot2 = false, bool StageH32 = false>
+template <unsigned Rows, typename Input, WeightKind Kind, bool Dot2 = false, bool StageH32 = false, unsigned Ahead = 0U>
 __global__ __launch_bounds__(256) void wave_rows_gate_up_kernel(
     const Input* input, const std::uint32_t* route_indices,
     const void* gate, const void* up, std::uint32_t input_width, std::uint32_t output_width,
@@ -363,6 +440,25 @@ __global__ __launch_bounds__(256) void wave_rows_gate_up_kernel(
         static_assert(Rows == 1U);
         const float dot = wave_bf16_dot<Kind>(input, weights, input_width, rows[0], lane);
         if (lane == 0U) slots[static_cast<std::uint64_t>(blockIdx.y) * output_width + out] = dot;
+        return;
+    }
+    if constexpr (Ahead > 0U) {
+        // Loads-ahead trait (launch admits input_width % 256 == 0): Ahead chunks issued, then applied in order.
+        static_assert(Rows == 1U && !Dot2 && !StageH32 && wave_ahead_kind<Kind>);
+        const auto chunks = input_width / 256U;
+        float partial[8] = {};
+        for (std::uint32_t base = 0; base < chunks; base += Ahead) {
+            WaveRawChunk<Kind, Input> raw[Ahead];
+#pragma unroll
+            for (unsigned i = 0; i < Ahead; ++i)
+                wave_raw_load<Kind>(input, weights, input_width, rows[0], 256U * min(base + i, chunks - 1U), lane, raw[i]);
+            __builtin_amdgcn_sched_barrier(0);  // every load of the group before the first FMA
+#pragma unroll
+            for (unsigned i = 0; i < Ahead; ++i)
+                if (base + i < chunks) wave_raw_apply<Kind>(raw[i], lane, partial);
+        }
+        wave_reduce_expert<Kind>(partial, lane);
+        if (lane == 0U) slots[static_cast<std::uint64_t>(blockIdx.y) * output_width + out] = partial[0];
         return;
     }
     float partial[Rows][8] = {};
@@ -391,7 +487,7 @@ __global__ __launch_bounds__(256) void wave_rows_gate_up_kernel(
 // launch order. The incumbent chain o = o + dot_s * w_s from the cleared (+0) FP32 accumulation is kept in a register
 // (current starts at +0.0F) with the same leaves, tree and epilogue expression; one store at the end.
 // Rows = 2 (STRIX_QWEN_MOE_WAVE_PAIR): two output rows per wave, one chain each, slots in the same order.
-template <unsigned Rows, WeightKind Kind, bool Dot2 = false, bool StageH32 = false>
+template <unsigned Rows, WeightKind Kind, bool Dot2 = false, bool StageH32 = false, unsigned Ahead = 0U>
 __global__ __launch_bounds__(256) void wave_rows_down_accumulate_kernel(
     const float* slots, const std::uint32_t* route_indices, const float* route_weights,
     std::uint32_t top_k, const void* weights, std::uint32_t intermediate_size, std::uint32_t hidden_size,
@@ -400,6 +496,46 @@ __global__ __launch_bounds__(256) void wave_rows_down_accumulate_kernel(
     const auto lane = static_cast<std::uint32_t>(threadIdx.x) % 32U;
     const auto out = (static_cast<std::uint32_t>(blockIdx.x) * 8U + static_cast<std::uint32_t>(threadIdx.x) / 32U) * Rows;
     if (out >= hidden_size) return;
+    if constexpr (Ahead > 0U) {
+        // Loads-ahead trait (launch admits intermediate_size % 256 == 0): the (slot, chunk) payloads in launch order,
+        // Ahead at a time; per slot the incumbent's cleared partial, leaves, tree and `current + dot * weight`.
+        static_assert(Rows == 1U && !Dot2 && !StageH32 && wave_ahead_kind<Kind>);
+        for (std::uint32_t slot = 0; slot < top_k; ++slot)
+            if (route_indices[slot] >= expert_count) return;  // the incumbent stops at the first invalid slot, unstored
+        const auto chunks = intermediate_size / 256U, total = top_k * chunks;
+        float current = 0.0F;
+        float partial[8] = {};
+        for (std::uint32_t base = 0; base < total; base += Ahead) {
+            WaveRawChunk<Kind, float> raw[Ahead];
+            float weight[Ahead];
+#pragma unroll
+            for (unsigned i = 0; i < Ahead; ++i) {
+                const auto t = min(base + i, total - 1U), slot = t / chunks;
+                weight[i] = route_weights[slot];
+                const auto row = static_cast<std::uint64_t>(route_indices[slot]) * hidden_size + out;
+                wave_raw_load<Kind>(slots + 2ULL * slot * intermediate_size, weights, intermediate_size, row,
+                    256U * (t % chunks), lane, raw[i]);
+            }
+            __builtin_amdgcn_sched_barrier(0);  // every load of the group before the first FMA
+#pragma unroll
+            for (unsigned i = 0; i < Ahead; ++i) {
+                const auto t = base + i;
+                if (t >= total) break;
+                const auto chunk = t % chunks;
+                if (chunk == 0U) {
+#pragma unroll
+                    for (unsigned j = 0; j < 8U; ++j) partial[j] = 0.0F;
+                }
+                wave_raw_apply<Kind>(raw[i], lane, partial);
+                if (chunk + 1U == chunks) {
+                    wave_reduce_expert<Kind>(partial, lane);
+                    if (lane == 0U) current = current + partial[0] * weight[i];
+                }
+            }
+        }
+        if (lane == 0U) output[out] = current;
+        return;
+    }
     float current[Rows];
 #pragma unroll
     for (unsigned r = 0; r < Rows; ++r) current[r] = 0.0F;

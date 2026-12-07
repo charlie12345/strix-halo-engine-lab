@@ -2330,14 +2330,11 @@ struct HipKnownPrefixWindow::Impl {
                 if (!gdn_wide_rows(gdn_row_span_config.gdn))
                     return exact_wide ? "gdn: dense F16 / trellis form" : "gdn: no exact wide rows (exact batch off or lossy copy registered)";
                 break;
-            case KnownWindowStepMode::qsa_rows: {
+            case KnownWindowStepMode::qsa_rows:
                 if (!cohort_wide_enabled("qsa")) return "qsa: not listed wide";
-                const auto complete = [](const HipIndexedAttentionLauncherConfig& qsa) {
-                    return qsa.dense_a8_projections || (known_window_qsa_irregular_enabled() &&
-                        cohort_exact_wide_rows() && qsa_wide_rows(qsa, cohort_step_rows()));
-                };
-                if (!complete(qsa_config) || !complete(qsa_fallback))
-                    return exact_wide ? "qsa: dense F16 / trellis form, irregular QSA off or step <= 8" : "qsa: no exact wide rows (exact batch off or lossy copy registered)";
+                // a step wider than the owner (cohort_plan_step_rows) holds 9..16 rows
+                if (!qsa_wide_rows(qsa_config, cohort_step_rows()) || !qsa_wide_rows(qsa_fallback, cohort_step_rows()))
+                    return exact_wide ? "qsa: dense F16 / trellis form or step <= 8" : "qsa: no exact wide rows (exact batch off or lossy copy registered)";
                 break;
             case KnownWindowStepMode::shared_rows:
             case KnownWindowStepMode::r2_shared_q8:

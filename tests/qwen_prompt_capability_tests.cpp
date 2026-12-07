@@ -995,8 +995,8 @@ int main() try {
             // Default: TURBO only (H32 WMMA is ungated in FAST); FAST takes the envelope on the explicit request.
             const auto expected = tier == "turbo" ? KnownPrefillMoeRows::grouped : KnownPrefillMoeRows::tiled;
             expect(dispatch(cli.options) == expected && dispatch(served.options) == expected &&
-                cli.options.known_prefix_expert_union == (tier != "exact") &&
-                served.options.known_prefix_expert_union == (tier != "exact"),
+                cli.options.known_prefix_expert_union == (tier == "turbo") &&
+                served.options.known_prefix_expert_union == (tier == "turbo"),
                 "native H32 CLI/HTTP selects the full prefill entry without block-GEMV scratch by default only in " +
                 std::string(tier) + " == turbo");
             if (tier == "fast") {
@@ -1004,8 +1004,10 @@ int main() try {
                 asked.prompt_moe_wmma_request = true;
                 auto asked_served = server;
                 asked_served.prompt_moe_wmma_request = true;
-                expect(dispatch(resolve(asked).options) == KnownPrefillMoeRows::grouped &&
-                    dispatch(resolve(asked_served).options) == KnownPrefillMoeRows::grouped,
+                const auto asked_cli = resolve(asked), asked_http = resolve(asked_served);
+                expect(dispatch(asked_cli.options) == KnownPrefillMoeRows::grouped &&
+                    dispatch(asked_http.options) == KnownPrefillMoeRows::grouped &&
+                    asked_cli.options.known_prefix_expert_union && asked_http.options.known_prefix_expert_union,
                     "FAST native H32 takes the WMMA envelope on the explicit request");
             }
 

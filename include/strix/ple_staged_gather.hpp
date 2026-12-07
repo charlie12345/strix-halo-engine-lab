@@ -24,6 +24,10 @@ struct StageSource {
 
 enum class ServeStageAction { keep, discard, consume };
 
+[[nodiscard]] constexpr std::uint32_t serve_stage_slot(std::uint32_t last_slot, bool current) noexcept {
+    return current ? last_slot ^ 1U : last_slot;
+}
+
 // A different slot belongs to a later launch. The selected slot must be joined
 // before any inline write, even when its source cannot be consumed.
 [[nodiscard]] inline ServeStageAction serve_stage_action(const StageSource& staged, const StageSource& needed,

@@ -136,8 +136,9 @@ struct KnownWindowRowsEntry {
     void (*launch)(std::span<const ExecutionDispatchContext>, void*) = nullptr;
     std::uint64_t implementation_identity = 0;
     bool binds_qsa_score_ring = false;
-    // Optional host staging; the callback must snapshot the borrowed contexts.
-    void (*stage)(std::span<const ExecutionDispatchContext>, void*) = nullptr;
+    // Optional host staging for the current launch or its successor.
+    // The callback snapshots the borrowed contexts and reports whether it started.
+    bool (*stage)(std::span<const ExecutionDispatchContext>, void*, bool current) = nullptr;
 };
 
 struct KnownWindowResult {

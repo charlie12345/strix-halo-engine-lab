@@ -104,6 +104,7 @@ int main() {
     using strix::ple_detail::accept_serve_staged_gather;
     using strix::ple_detail::ServeStageAction;
     using strix::ple_detail::serve_stage_action;
+    using strix::ple_detail::serve_stage_slot;
     using strix::ple_detail::serve_stage_workers;
     const int runtime=0,manifest=0,other=0;
     const StageSource source{17,rows,128,9,&runtime,&manifest,4096};
@@ -124,6 +125,9 @@ int main() {
         const auto staged_slot=slot;
         const auto inline_slot=slot^1U;
         auto predecessor=source;predecessor.first+=rows;
+        expect(serve_stage_slot(slot, false) == staged_slot &&
+            serve_stage_action(source, source, serve_stage_slot(slot, true), inline_slot)
+                == ServeStageAction::consume, "eager staging is consumed by the first launch, successor staging by the second");
         expect(serve_stage_action(source,predecessor,staged_slot,inline_slot)==ServeStageAction::keep,
             "predecessor leaves the successor's other-slot gather running");
         expect(serve_stage_action(source,source,staged_slot,inline_slot)==ServeStageAction::keep,

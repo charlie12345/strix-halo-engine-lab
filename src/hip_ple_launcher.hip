@@ -3208,25 +3208,24 @@ void HipPleKnownWindow::preflight(std::span<const ExecutionDispatchContext> rows
     }
 }
 
-void HipPleKnownWindow::stage_serve(std::span<const ExecutionDispatchContext> rows) {
+bool HipPleKnownWindow::stage_serve(std::span<const ExecutionDispatchContext> rows, bool current) {
     auto& w=*impl_;
     static const bool enabled=strix::envcfg::flag("STRIX_PLE_PREPARED_ROWS_SERVE", true);
-    if(!enabled || !w.prefill || rows.size()<32U || ple_reclaim::active() || w.stage.active) return;
+    if(!enabled || !w.prefill || rows.size()<32U || ple_reclaim::active() || w.stage.active) return false;
     const auto workers=ple_detail::serve_stage_workers(std::thread::hardware_concurrency());
-    if(!workers) return;
+    if(!workers) return false;
     const char* copy=::strix::levers::raw("STRIX_MODEL_COPY_ALL");
-    if(copy && copy[0] && copy[0]!='0') return;
+    if(copy && copy[0] && copy[0]!='0') return false;
     auto* backend=dynamic_cast<FileMappedPleEmbeddingLookupBackend*>(rows[0].resources->ple_embedding_lookup);
-    if(!backend || backend->residency() || (rows[0].resources->ple_prefetch && rows[0].resources->ple_prefetch->active)) return;
+    if(!backend || backend->residency() || (rows[0].resources->ple_prefetch && rows[0].resources->ple_prefetch->active)) return false;
     const auto prepared=w.prepare(rows);
     const auto& p=prepared[0];
     if(p.tensors.table.manifest->residency!=ResidencyPolicy::file_backed_candidate ||
-        p.tensors.table.runtime->storage!=RuntimeTensorStorage::file_mapped) return;
+        p.tensors.table.runtime->storage!=RuntimeTensorStorage::file_mapped) return false;
     w.join_stage();
     auto& st=w.stage;
-    // Called before the predecessor launch: it flips to slot^1, and the
-    // successor flips back to slot. Never fill the predecessor's inline slot.
-    st.serve=true;st.raw=false;st.active=true;st.error=nullptr;st.slot=w.slot;st.workers=workers;
+    st.serve=true;st.raw=false;st.active=true;st.error=nullptr;
+    st.slot=ple_detail::serve_stage_slot(w.slot,current);st.workers=workers;
     st.first=rows[0].position;st.rows=rows.size();st.row_bytes=p.hash_contract.row_bytes;
     st.table_runtime=p.tensors.table.runtime;st.turn_id=0;st.epoch=0;
     st.ns=0;st.majflt=0;st.copy_ns=0;st.activity={};
@@ -3272,7 +3271,8 @@ void HipPleKnownWindow::stage_serve(std::span<const ExecutionDispatchContext> ro
                     std::chrono::steady_clock::now()-t0).count());
             } catch(...) { st.error=std::current_exception(); }
         });
-    } catch(...) { st.error=std::current_exception(); }
+    } catch(...) { st.error=std::current_exception(); return false; }
+    return true;
 }
 
 void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {

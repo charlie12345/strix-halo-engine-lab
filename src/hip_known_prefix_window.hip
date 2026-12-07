@@ -1293,8 +1293,8 @@ struct HipKnownPrefixWindow::Impl {
                 },
                 [](std::span<const ExecutionDispatchContext> rows,void* object) {
                     static_cast<Impl*>(object)->ple_window->launch(rows);
-                },0,false,[](std::span<const ExecutionDispatchContext> rows,void* object) {
-                    static_cast<Impl*>(object)->ple_window->stage_serve(rows);
+                },0,false,[](std::span<const ExecutionDispatchContext> rows,void* object,bool current) {
+                    return static_cast<Impl*>(object)->ple_window->stage_serve(rows,current);
                 }});
         // STRIX_PREFILL_FULL_QSA=0: keep QSA rows in 8-row tiles.
         static const bool qsa=strix::envcfg::flag("STRIX_PREFILL_FULL_QSA", true);

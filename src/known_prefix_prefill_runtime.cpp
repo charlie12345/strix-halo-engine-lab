@@ -380,12 +380,6 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
     startup::first_prefill_tile();
     DirectLaunchDispatcher dispatcher(launch);
     const auto ple=std::find_if(serial.execution.steps.begin(),serial.execution.steps.end(),[](const auto& s){return s.op==SerialOp::ple;});
-    if((!pp_range.enabled || pp_range.begin == 0) && resources.ple_embedding_lookup&&resources.ple_history_hash_contract&&resources.ple_prefetch) {
-        require(ple!=serial.execution.steps.end(),"known prefill has PLE resources without PLE step");
-        start_ple_embedding_lookup_prefetch(*resources.ple_history_hash_contract,ple->id,tokens[0],session.next_position,*resources.model_manifest,
-            *resources.model_weights,*resources.tensor_access,*resources.session_state_layout,*resources.session_state_memory,
-            *resources.ple_embedding_lookup,*resources.ple_prefetch,false);
-    }
     std::array<double,32> launch_ms{};std::array<std::uint32_t,32> launch_steps{};
     const auto observe=[&](std::size_t step) {
         if(!hooks.after_step) return;
@@ -429,6 +423,27 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
         profile_active = false;
     };
     try {
+        static const bool stage_ple_hash = strix::envcfg::flag("STRIX_PREFILL_PLE_PREPARED_ROWS_HASH_ASYNC", false);
+        bool staged_ple = false;
+        if (stage_ple_hash && !pp_range.enabled && ple != serial.execution.steps.end() && rows >= 32U && rows % 8U == 0U) {
+            const auto step = static_cast<std::size_t>(ple - serial.execution.steps.begin());
+            const auto id = static_cast<std::uint32_t>(plan.tile8.r2_variant[step]);
+            if (plan.tile8.mode[step] == KnownWindowStepMode::ple_rows &&
+                step < cone_from && (!headless || step < headless_from) && full_by_id[id] && full_by_id[id]->stage) {
+                std::vector<ExecutionDispatchContext> all;
+                all.reserve(rows);
+                for (std::uint32_t row = 0; row < rows; ++row) all.push_back(context(step, row));
+                staged_ple = full_by_id[id]->stage(all, full_by_id[id]->config, true);
+            }
+        }
+        if (!staged_ple && (!pp_range.enabled || pp_range.begin == 0) && resources.ple_embedding_lookup &&
+            resources.ple_history_hash_contract && resources.ple_prefetch) {
+            require(ple != serial.execution.steps.end(), "known prefill has PLE resources without PLE step");
+            start_ple_embedding_lookup_prefetch(*resources.ple_history_hash_contract, ple->id, tokens[0],
+                session.next_position, *resources.model_manifest, *resources.model_weights, *resources.tensor_access,
+                *resources.session_state_layout, *resources.session_state_memory, *resources.ple_embedding_lookup,
+                *resources.ple_prefetch, false);
+        }
         if (pp_begin_bounded) pp_boundary(pp_begin, false);
         bool completed_layer=false;
         bool pp_saved = false;
@@ -877,7 +892,7 @@ std::vector<KnownWindowResult> execute_known_prefix_prefill_segments_eager(const
                 if(!segment_hooks.stage_ple || mode!=KnownWindowStepMode::ple_rows || !full_by_id[id] || !full_by_id[id]->stage) return;
                 std::vector<ExecutionDispatchContext> all(rows[s]);
                 for(std::uint32_t r=0;r<rows[s];++r) all[r]=context(step,s,r);
-                full_by_id[id]->stage(all,full_by_id[id]->config);
+                full_by_id[id]->stage(all,full_by_id[id]->config,false);
             };
             for(std::size_t s=0;s<count;++s) {
                 auto& result=results[s];

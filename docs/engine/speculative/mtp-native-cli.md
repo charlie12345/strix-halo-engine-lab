@@ -108,19 +108,28 @@ that candidate. The threshold is inclusive and accepts values in `[0, 1]`.
 It can be combined with lookup-first and applies only to MTP head candidates.
 Omitting the flag keeps the incumbent depth policy. Sampled and constrained
 requests use their existing proposal paths.
-The greedy HIP draft head applies the confidence and min-p cuts where it
-produces the selected token. With `STRIX_MTP_DEVICE_CUT=1`, min-p and survival
-controllers can also pass a snapshot of the current verifier costs to the
-device for bounded chains. The
-head publishes the cut before later stages read it. Those stages leave their
-outputs unwritten after a cut. By default the host launches the whole
-chain without waiting and reads the final depth once when the chain
-completes. `STRIX_MTP_DEVICE_CUT_AHEAD=N` (1 to 16) keeps a bounded
+The greedy HIP draft head applies ordinary min-p and confidence cuts on the
+device by default, including EXACT. For bounded chains with a supported cost
+controller, the head also evaluates a snapshot of the current verifier costs.
+It publishes the cut before later stages read it. Those stages leave their
+outputs unwritten after a cut. The host launches the whole chain without waiting
+and reads the final depth once when the chain completes. The gated MLP injection
+also publishes the next BF16 state, and the gated exact input projection combines
+its two separately rounded projections in the same launch.
+`STRIX_MTP_DEVICE_CUT_AHEAD=N` (1 to 16) keeps a bounded
 lookahead instead: with steps up to `k` launched the host waits for step
 `k - N` (or any cut) before launching `k + 1`. `STRIX_MTP_DEVICE_CUT=0`
 restores per-step host decisions. With `STRIX_MTP_DRAFT_LOG=1`, the
 `strix-mtp-device-cut/v1` line records submitted and executed rows and the
 proposal depth. The last two can differ when a below-threshold row is dropped.
+
+`STRIX_MTP_DRAFT_HEAD_IU4=1` is an explicit TURBO experiment for greedy MTP
+with a vocabulary subset on the CLI and HTTP server. Enable the target Q4G64
+head with `STRIX_QWEN_HEAD_Q4=1` or a decode pack that supplies it. The draft
+gathers the same vocabulary rows from that resident copy. The target's Q4G64
+row computation feeds the draft probability reduction in the same launch.
+Use `STRIX_MTP_DRAFT_HEAD_IU4=split` to time the two launches with the same
+weights or `0` to restore the default format selected for the vocabulary.
 
 `STRIX_QWEN_HC_Q4_PACK` accepts an HC-down-only converted Q4G64 sidecar for the
 same base checkpoint on the eager HIP FAST/TURBO split-K route. The loader

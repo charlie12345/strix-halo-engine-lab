@@ -152,6 +152,7 @@ inline void run_mtp_cohort_bridge(const Options& options, const ModelContract& m
             }
             draft.context_capacity = m.draft_context_vocab; draft.q4 = m.draft_q4;
             if (!mtp_sampling(m)) apply_mtp_proposal_policy(draft,m,request.tokens,static_cast<std::uint32_t>(model.vocab_size));
+            draft.iu4 = m.draft_head_iu4;
             l.runtime->enable_draft_chain(std::move(draft), m.draft_exact); l.runtime->observe_draft_context(request.tokens);
             l.greedy = std::make_unique<HipMtpGreedyRuntime>(l.runtime, qualified, activated, l.target, session, r,
                 *request.dispatcher, parents);

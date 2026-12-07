@@ -1445,6 +1445,7 @@ Removal candidates, not proven dead.
 | `STRIX_MTP_DRAFT_CACHE` | text | site | unclassified | `docs/engine/speculative/mtp-depth-controller.md` |
 | `STRIX_MTP_DRAFT_CORE` | text | site | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_MTP_DRAFT_DEPTH_MAX` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_MTP_DRAFT_HEAD_IU4` | text | site | unclassified | `docs/engine/speculative/mtp-native-cli.md` |
 | `STRIX_MTP_DRAFT_LOG` | text | site | diagnostic | `docs/decisions/decision-register.md` |
 | `STRIX_MTP_DRAFT_POLL` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_MTP_DRAFT_Q4_ALL` | text | site | unclassified | `docs/decisions/decision-register.md` |

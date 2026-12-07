@@ -202,7 +202,7 @@ inline Environment requested_prefill_environment(Get get) {
             "STRIX_QSA_DECODE_FUSED_MAXIMA", "STRIX_QSA_DECODE_ATTN_V2", "STRIX_QSA_DECODE_VALUE_V2", "STRIX_MOE_ROUTE_VALIDATE_FUSED", "STRIX_MOE_R1_GLUE_FUSE", "STRIX_MOE_R1_TAIL_FOLD", "STRIX_QWEN_DECODE_FUSE",
             "STRIX_QPF2K_COMPACT_IMAGES", "STRIX_QPF2K_COMPACT_INPUTS", "STRIX_QSA_NORM_APPEND", "STRIX_GDN_PREFILL_BF16_WORKSPACE", "STRIX_QPF2K_INDEX_BATCH", "STRIX_EAGER_CODE_LOAD", "HIP_ENABLE_DEFERRED_LOADING", "STRIX_QPF2K_EARLY_SETUP", "STRIX_CTX_EXACT_MEMORY", "STRIX_QSA_SCORE_RING", "STRIX_QSA_SCORE_RING_ROWS", "STRIX_TERMINAL_LOGITS_ARENA",
             "STRIX_SESSION_CACHE", "STRIX_SESSION_DISK", "XDG_CACHE_HOME", "HOME",
-            "STRIX_MTP_CONTROLLER", "STRIX_MTP_SERVE_WIDE",
+            "STRIX_MTP_CONTROLLER", "STRIX_MTP_DRAFT_HEAD_IU4", "STRIX_MTP_SERVE_WIDE",
             "STRIX_PREFIX_BATCH_CERT", "STRIX_BATCH_CACHE_SOLO", "STRIX_QWEN_YARN_MTP", "STRIX_QWEN_YARN_HOST_RESERVE", "STRIX_PLE_ROLLING_CAP_BYTES", "STRIX_PLE_ROLLING", "STRIX_PLE_ROLLING_POSITIONS", "STRIX_PREFIX_CACHE", "STRIX_PREFIX_CACHE_RETENTION",
             "STRIX_PREFIX_CACHE_INFLIGHT", "STRIX_PREFIX_CACHE_DISK", "STRIX_PREFIX_CACHE_DURABLE", "STRIX_PREFIX_FAIR_RECLAIM_IDLE",
             "STRIX_SERVE_PREFILL", "STRIX_SERVE_ROUTE", "STRIX_SERVE_PREFILL_ORG", "STRIX_SERVE_T16K", "STRIX_SERVE_FP16_MTP", "STRIX_PLE_WARM", "STRIX_PLE_SERVE_RESERVE", "STRIX_PLE_REWARM", "STRIX_BATCH_PROMPT_SMALL", "STRIX_QPF2K_MOE_ROUTE_BF16",
@@ -804,6 +804,16 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
             throw std::invalid_argument("head_q4 (lossy q4_g64 LM head) runs only under --profile turbo; unset STRIX_QWEN_HEAD_Q4");
         o.qwen_head_q4 = true;
     }
+    if (const auto it = request.environment.find("STRIX_MTP_DRAFT_HEAD_IU4"); it != request.environment.end()) {
+        if (it->second == "0") o.mtp.draft_head_iu4 = HipMtpDraftHeadIu4::off;
+        else if (it->second == "1") o.mtp.draft_head_iu4 = HipMtpDraftHeadIu4::fused;
+        else if (it->second == "split") o.mtp.draft_head_iu4 = HipMtpDraftHeadIu4::split;
+        else throw std::invalid_argument("STRIX_MTP_DRAFT_HEAD_IU4 expects 0, split or 1");
+    }
+    if (o.mtp.draft_head_iu4 != HipMtpDraftHeadIu4::off && (!o.product_profile.is_turbo() || o.baseline || !o.mtp.enabled ||
+            !o.mtp.draft_chain || o.mtp.metadata_only || o.mtp.draft_exact || mtp_sampling(o.mtp) ||
+            (!o.qwen_head_q4 && o.qwen_decode_q4_pack.empty())))
+        throw std::invalid_argument("STRIX_MTP_DRAFT_HEAD_IU4 requires TURBO greedy MTP and a target Q4G64 head");
     if (const auto it = request.environment.find("STRIX_QWEN_HC_Q4_PACK");
         it != request.environment.end() && !it->second.empty()) {
         if ((!o.product_profile.is_turbo() && o.product_profile.profile != strix::qwen::profile::Name::fast) ||

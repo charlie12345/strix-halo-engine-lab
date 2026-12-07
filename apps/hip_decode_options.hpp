@@ -205,6 +205,7 @@ struct MtpCliOptions {
     bool window_prefix=false;
     // Draft-only head/chain controls: they change acceptance, never target output.
     bool draft_chain=false,draft_exact=false,draft_q4=false;
+    HipMtpDraftHeadIu4 draft_head_iu4=HipMtpDraftHeadIu4::off;
     // Context n-gram extension of the draft chain inside the verify windows (greedy only, D-047/D-055):
     // --mtp-ngram-draft[=on] requires it (errors where it is not admissible), =off disables it, and the
     // default (=auto) runs it wherever it is admissible: its learned per-request gate stays closed unless

@@ -3397,6 +3397,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
             }
             draft.context_capacity=m.draft_context_vocab;draft.q4=m.draft_q4;
             if(!draft_sampler) apply_mtp_proposal_policy(draft,m,prompt,static_cast<std::uint32_t>(model.vocab_size));
+            draft.iu4=draft_sampler?HipMtpDraftHeadIu4::off:m.draft_head_iu4;
             // Runner-up probabilities feed the survival controller; STRIX_MTP_DRAFT_TOP2=1 logs them (diagnostic).
             draft.runner_up=hip_mtp_survival_controller() || ::strix::levers::raw("STRIX_MTP_DRAFT_TOP2")!=nullptr;
             draft_runtime.enable_draft_chain(std::move(draft),m.draft_exact);draft_runtime.observe_draft_context(prompt);
@@ -4374,6 +4375,8 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
             <<"  \"mtp_draft_cache_profile\":\""<<runtime->draft_cache_profile()<<"\",\n"
             <<"  \"mtp_draft_exact_kernels\":"<<(m.draft_exact?"true":"false")<<",\n"
             <<"  \"mtp_draft_q4_head\":"<<(m.draft_q4?"true":"false")<<",\n"
+            <<"  \"mtp_draft_head_iu4\":\""<<(m.draft_head_iu4==HipMtpDraftHeadIu4::fused?"fused":
+                m.draft_head_iu4==HipMtpDraftHeadIu4::split?"split":"off")<<"\",\n"
             <<(m.history_copy==lookup::HistoryCopyMode::off ? std::string{} :
                 "  \"mtp_history_copy\":"+mtp_history_copy_receipt(greedy.history_copy_stats())+",\n")
             <<"  \"mtp_ngram_draft\":"<<[&]{

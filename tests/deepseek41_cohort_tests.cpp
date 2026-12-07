@@ -248,6 +248,10 @@ void test_decode_overlap(std::uint32_t live, std::uint32_t max_draft) {
         auto backend = ds::make_ds41_cohort(ops, cfg);
         check(backend->supports_decode_overlap() == supported, "cohort advertises overlap only with a bound forward");
         auto scheduling = ds::ds41_cohort_scheduling(cfg);
+        // Compare both overlap paths with the same row prices and draft policy.
+        // Host timings of the fake forward can change either live policy.
+        scheduling.learn_cost = false;
+        scheduling.round_arms.enabled = false;
         scheduling.trace_steps = supported && strix::env_flag_default_off("STRIX_SERVE_STEP_TRACE");
         CohortDecoder dec(*backend, scheduling);
         for (std::uint32_t i = 0; i < live; ++i)

@@ -22,7 +22,7 @@ existing queue and replay rules govern requests waiting for capacity.
 | Route | Default and runtime controls | Integration status |
 | --- | --- | --- |
 | MiniMax M3.1 Flash HIP pair | Shared cohort when the server has two or more slots and both ranks admit it; a one-slot server keeps the lead route, whose lone lane runs the DSpark block and prompt lookup under the shared arm selector. `STRIX_MM_SERVE_COHORT=1` / `=0` on both ranks forces either route. | READY adds grouped prompt prefill (default on, `STRIX_SERVE_PREFILL_GROUP=0` off), named turns and the shared session disk format. The latest save/load and named-turn receipts match cold token IDs and restore zero rows. The recorded lead route remains available for session reuse. |
-| GLM-5.3 Flash HIP pair | Lead route by default. Enable the text cohort with `--cohort` or `STRIX_GLM_SERVE_COHORT=1` on both ranks. | READY moves greedy verification and drafting through the shared pair contract. The latest paired 1/2/4/8-client receipt matches lead token IDs at every width. |
+| GLM-5.3 Flash HIP pair | Shared text cohort when G2 MTP admits lane speculation. `STRIX_GLM_SERVE_LANE_SPEC=0` selects the legacy policy, and `--cohort` or `STRIX_GLM_SERVE_COHORT=1` explicitly requests the text cohort. | Greedy verification and drafting use the shared pair contract. The recorded paired 1/2/4/8-client run matches lead token IDs at every width. |
 | DeepSeek V4.1 Flash HIP pair | Native route by default. Use `--serve-route cohort` on both ranks for the shared route. | READY adds shared burst-prefix checkpoints to the cohort binding. A host fixture verifies token IDs and block-aligned reuse. Set `STRIX_SERVE_BURST_PREFIX_ROWS=0` to disable burst reuse. End-to-end two-rank checks are pending. |
 | Qwen3.8-27B HIP | Packed slots with paged KV. Use `--linear-kv` to select linear slots, `--separate-prefill` to schedule prompt forwards separately or `--no-draft` to disable context proposals. | READY adds per-lane MTP when the pack carries the layer and a lone wide prompt pass with linear KV. `--no-mtp` disables MTP on this binding. The same-build capacity and throughput checks for linear slots are pending. |
 | Qwen3.8-27B CUDA | Packed cohort with per-lane MTP when the assets and policy admit it. | READY moves slot bookkeeping and batched MTP proposals into the shared implementation. |
@@ -64,15 +64,22 @@ arms bound by the backend and target-only decode. Qwen dense CUDA can batch MTP
 catch-up and each draft depth across lanes with the shared round proposal hook.
 Bindings without the batched hook can still propose per lane.
 
-With automatic cohort scheduling, the shared HIP MTP binding verifies an eligible greedy
-round of two to eight lanes in one pass when their budgets leave unequal window widths
-or only pending rows. A pending-only lane uses the first row of a two-row prefix owner.
-Each lane supplies its own real prefix, and only its accepted rows are committed. The
-shared planner requires serial-equivalent prefix owners for the whole round within its
-physical row budget. The route applies to HTTP and the tiled CLI's shared cohort scheduler.
-`STRIX_COHORT_AUTO=0` disables this automatic tail plan. Device parity and timing checks
-are pending. With `STRIX_COHORT_AB=1`, `STRIX_COHORT_AB_OFF=budget_tail` restores the
-incumbent tail plan on odd cohort rounds for attribution.
+GLM G2 uses its packed catch-up to seed the first draft of each continuing lane.
+The pair planner compares anchors alone with deeper windows, prices each physical
+verify pass and charges proposal work for depth beyond the seed. The target still
+uses the admitted pair graph for each pass geometry, with eager fallback when
+capture or replay is unavailable. The startup receipt lists the draft cap by live
+lane count. `STRIX_GLM_SERVE_G2_PRICE_SEED=0` restores the previous pricing.
+This HTTP scheduler setting defaults on for packed G2 with immediate catch-up
+and uses the existing lane-speculation admission. Rejection sampling keeps the
+previous pricing because changing the window can change the random draws.
+
+The GLM loader enables `STRIX_GLM_MTP_PINNED_REPLY` by default for MTP in
+`strix-glm5-rank` and `strix-glm5-serve`. A joint catch-up or proposal writes its
+confidence pairs into separate entries and copies the entries after the pass.
+The shared readback waits for the pinned reply before the same rank-ordered
+merge. A single MTP call uses the same reply mechanism. Set the switch to `0`
+for the previous readback. A failed pinned allocation selects that path at load.
 
 On the HIP MTP cohort route (Qwen Flash-family targets), a draft round of two or more lanes
 runs draft step k of every open lane as one multi-row launch by default. This uses the

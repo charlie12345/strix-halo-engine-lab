@@ -1814,6 +1814,8 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
             cc.lane_spec_regime = !lane_spec_explicit;
             cc.sparse_drafts = sparse_g2;
             cc.batch_mtp = batch_mtp_catchup;
+            const bool price_g2_seed = strix::envcfg::flag("STRIX_GLM_SERVE_G2_PRICE_SEED", true,
+                                                         strix::EnvFlagMatch::exact);
             cc.draft_lookahead = cohort_draft_lookahead;
             cc.prefill_chunk = prefill_chunk;
             if (defer_regime != 0U && comm)
@@ -1834,6 +1836,11 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
                 }
             }
             if (defer_regime != 0U) sv::report_draft_context(cc.draft_context);
+            // Rejection sampling can use different draws when the window shape changes.
+            const bool rejection_windows = cc.sampled_windows &&
+                sampler_options.acceptance == strix::SampledAcceptance::rejection;
+            cc.price_seeded_drafts = price_g2_seed && cc.batch_mtp && cc.draft_context.rows_per_slot == 0U &&
+                !rejection_windows;
             ops.cohort_channel = &ch;
             if (cc.sampled_windows) {
                 ops.cohort_scores.bind(comm.get(), eng.vocab_slice(), 4096U,
@@ -1893,6 +1900,16 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
                 };
             }
             auto scheduling = gs::glm_cohort_scheduling(cc);
+            if (cc.lane_spec == sv::PairLaneSpec::speculate) {
+                std::string caps;
+                for (const auto depth : scheduling.max_draft_by_live) {
+                    if (!caps.empty()) caps += ',';
+                    caps += std::to_string(depth);
+                }
+                std::printf("rank %u: G2 draft pricing requested=%s effective=%s depth-by-live=%s\n", opt.rank,
+                            price_g2_seed ? "on" : "off",
+                            cc.price_seeded_drafts ? "catch-up-seed" : "incumbent", caps.c_str());
+            }
             // The shared policy groups short prompts whenever the loaded bootstrap offers the same bits as solo.
             scheduling.prompt_group = sv::PrefillGroupPolicy::from_env(
                 [](const char* k) -> std::string {

@@ -71,7 +71,10 @@ SITE_TIERS = {
     "STRIX_HCW_NORM16": "fast",
     "STRIX_QWEN_PAIR_NATIVE_TAIL": "fast",
     "STRIX_SERVE_KV_LOOKAHEAD_ROWS": "operational",
-    # docs/optimizations.md: explicit schedule on native HIP TURBO H32 packs.
+    # GLM pair schedule and MTP transfers apply to every admitted numerical profile.
+    "STRIX_GLM_MTP_PINNED_REPLY": "operational",
+    "STRIX_GLM_SERVE_G2_PRICE_SEED": "operational",
+    # docs/optimizations.md: default-on schedule on native HIP TURBO H32 packs (=0 off).
     "STRIX_MOE_H32_DECODE_STAGE": "turbo",
 }
 

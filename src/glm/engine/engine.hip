@@ -582,8 +582,8 @@ void Engine::Impl::enqueue_mtp_concat(unsigned rows) {
     STRIX_HIP_LAUNCH(Rdna3Layout, cat2_kernel<<<dim3(kHidden / 256, rows), 256, 0, stream>>>(m_en, m_hn, m_cat));
 }
 
-void Engine::Impl::enqueue_mtp_confidence(const float* row_logits) {
-    STRIX_HIP_LAUNCH(Rdna3Layout, lse_kernel<<<1, 256, 0, stream>>>(row_logits, vocab_n, m_mz));
+void Engine::Impl::enqueue_mtp_confidence(const float* row_logits, unsigned window) {
+    STRIX_HIP_LAUNCH(Rdna3Layout, lse_kernel<<<1, 256, 0, stream>>>(row_logits, vocab_n, m_mz + 2U * window));
 }
 
 void Engine::Impl::bind_shard_exchange() {
@@ -1530,7 +1530,12 @@ void Engine::Impl::alloc() {
         m_y = lib.buffer<float>(RC * kHidden);
         m_h = lib.buffer<float>(RC * kHidden);
         m_hs = lib.buffer<float>(static_cast<std::size_t>(opt.slots) * 8 * kHidden);
-        m_mz = lib.buffer<float>(2);
+        const bool pinned_reply = ::strix::envcfg::flag("STRIX_GLM_MTP_PINNED_REPLY", true,
+                                                       ::strix::EnvFlagMatch::exact);
+        mtp_pinned_reply = pinned_reply && mtp_readback.reserve(5U * Engine::kMtpRows);
+        m_mz = lib.buffer<float>(mtp_pinned_reply ? 2U * Engine::kMtpRows : 2U);
+        std::printf("rank %u: MTP pinned reply requested=%s effective=%s\n", opt.rank,
+                    pinned_reply ? "on" : "off", mtp_pinned_reply ? "on" : "off");
     }
     dg = lib.buffer<float>(R * dense_i);
     du = lib.buffer<float>(R * dense_i);

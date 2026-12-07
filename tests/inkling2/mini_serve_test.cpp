@@ -1095,8 +1095,13 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
                             mini::mini_experts_nvfp4(server_startup) == (value ? narrow : hip && !exact),
                         "the bound architecture decides the same coda default for CLI and server");
                 const auto expected_draft = exact ? strix::lowprec::TensorWeight::bf16 : strix::lowprec::TensorWeight::int8_row;
-                require(mini::mini_tensor_weights(cli_startup, hip).drafter == expected_draft &&
-                            mini::mini_tensor_weights(server_startup, hip).drafter == expected_draft,
+                // HIP TURBO binds turbo-wide by default (Preset::tier_default): its W6 drafter member decides the
+                // image there; CLI and server still select the same one.
+                const bool tier_preset = hip && std::string_view(tier) == "turbo";
+                const auto cli_draft = mini::mini_tensor_weights(cli_startup, hip).drafter;
+                const auto server_draft = mini::mini_tensor_weights(server_startup, hip).drafter;
+                require(cli_draft == server_draft && (tier_preset ? cli_draft != strix::lowprec::TensorWeight::bf16
+                                                                  : cli_draft == expected_draft),
                         "CLI and server select the same startup draft image");
                 using strix::session::kv_precision::Precision;
                 require(cli.kv.precision == Precision::bf16 && loaded->kv.precision == Precision::bf16 &&

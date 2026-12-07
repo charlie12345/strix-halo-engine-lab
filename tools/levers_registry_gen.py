@@ -72,7 +72,6 @@ SITE_TIERS = {
     "STRIX_MOE_H32_DECODE_STAGE": "turbo",
     "STRIX_HC_LOADS_AHEAD": "exact",
     "STRIX_MOE_WAVE_AHEAD": "exact",
-    "STRIX_SERVE_TURBO_WIDE_PIPELINE": "turbo",
 }
 
 

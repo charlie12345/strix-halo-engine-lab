@@ -532,6 +532,30 @@ int time_main() {
     mix(st.data(), st.size());
     std::printf("rows stride_bytes=%llu tight_bytes=%llu hash=%016llx\n", static_cast<unsigned long long>(p.g.stride * 4U),
         static_cast<unsigned long long>(tight * 4U), static_cast<unsigned long long>(h));
+    // Typed recurrent state (RecurrentStateType trait): the BF16-row scan+norm above with the matrix stored as FP32 /
+    // FP16 / BF16, each from the encoded initial state; the hash covers the rows and the stored matrix bytes after the
+    // 23 timed calls (an identity line for an A/B of the scan kernel).
+    const auto typed = [&]<strix::RecurrentStateType State>(const char* name) {
+        using Codec = strix::attn_core::rstate::Codec<State>;
+        using Elem = typename Codec::Elem;
+        std::vector<Elem> matrix(p.state.size());
+        std::transform(p.state.begin(), p.state.end(), matrix.begin(), [](float v) { return Codec::store(v); });
+        ck(hipMemcpy(d.state, matrix.data(), matrix.size() * sizeof(Elem), hipMemcpyHostToDevice), "up typed state");
+        const float ms = median([&] {
+            enqueue_gdn_fp16_chunk_scan<GdnRecurrentStorage::value_key, TestNorm, State>(scratch, d.view, p.count, d.state, conv16,
+                16U, 48U, nullptr, norm);
+        });
+        ck(hipMemcpy(matrix.data(), d.state, matrix.size() * sizeof(Elem), hipMemcpyDeviceToHost), "down typed state");
+        ck(hipMemcpy(out.data(), d.rows, out.size() * 4U, hipMemcpyDeviceToHost), "down rows");
+        h = 1469598103934665603ULL;
+        for (std::uint32_t r = 0; r < p.count; ++r) mix(&out[std::size_t{r} * p.g.stride], tight);
+        const auto* bytes = reinterpret_cast<const unsigned char*>(matrix.data());
+        for (std::size_t i = 0; i < matrix.size() * sizeof(Elem); ++i) { h ^= bytes[i]; h *= 1099511628211ULL; }
+        std::printf("time typed state %s: scan+norm %.3f ms | hash=%016llx\n", name, ms, static_cast<unsigned long long>(h));
+    };
+    typed.template operator()<strix::RecurrentStateType::f32>("f32");
+    typed.template operator()<strix::RecurrentStateType::f16>("f16");
+    typed.template operator()<strix::RecurrentStateType::bf16>("bf16");
     return 0;
 }
 } // namespace

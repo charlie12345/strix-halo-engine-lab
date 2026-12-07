@@ -5440,14 +5440,25 @@ void enqueue_gdn_row_span(const GdnRowSpanLayer& layer, std::span<const GdnRowSp
             return v && (v[0] == '0' || v[0] == '1') ? v[0] == '1' : strix_any_order_enabled();
         }();
         const auto gates = [&]<class Weight>() {
-            if (any_order)
-                STRIX_HIP_EXT_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(gdn_row_span_f32_gates_kernel<Rows, Weight>), dim3(shape.value_heads * 2U),
-                    dim3(kProjectionThreads), 0, stream, nullptr, nullptr, hipExtAnyOrderLaunch, x,
-                    static_cast<const Weight*>(layer.beta), static_cast<const Weight*>(layer.alpha), rows, shape.hidden,
-                    shape.value_heads);
-            else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(gdn_row_span_f32_gates_kernel<Rows, Weight>), dim3(shape.value_heads * 2U),
-                dim3(kProjectionThreads), 0, stream, x, static_cast<const Weight*>(layer.beta),
-                static_cast<const Weight*>(layer.alpha), rows, shape.hidden, shape.value_heads);
+            const auto launch = [&]<unsigned Part>(const GdnWidePointers<Part>& px, const GdnRowSpanRows<Part>& pr) {
+                if (any_order)
+                    STRIX_HIP_EXT_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(gdn_row_span_f32_gates_kernel<Part, Weight>), dim3(shape.value_heads * 2U),
+                        dim3(kProjectionThreads), 0, stream, nullptr, nullptr, hipExtAnyOrderLaunch, px,
+                        static_cast<const Weight*>(layer.beta), static_cast<const Weight*>(layer.alpha), pr, shape.hidden,
+                        shape.value_heads);
+                else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(gdn_row_span_f32_gates_kernel<Part, Weight>), dim3(shape.value_heads * 2U),
+                    dim3(kProjectionThreads), 0, stream, px, static_cast<const Weight*>(layer.beta),
+                    static_cast<const Weight*>(layer.alpha), pr, shape.hidden, shape.value_heads);
+            };
+            // The 64-row wide tile runs the gates as 32-row halves: the kernel's scratch[Rows][256] floats would be
+            // 64 KB of LDS at 64 rows; the gate weights are 0.5 MB and every row is independent (same bits).
+            if constexpr (Rows > 32U) {
+                for (unsigned half = 0; half < Rows / 32U; ++half) {
+                    GdnWidePointers<32U> hx{};
+                    for (unsigned r = 0; r < 32U; ++r) hx.input[r] = x.input[32U * half + r];
+                    launch.template operator()<32U>(hx, gdn_row_span_rows<32U>(input.subspan(32U * half, 32U), shape));
+                }
+            } else launch.template operator()<Rows>(x, rows);
         };
         if (layer.gate_type == 30U) gates.template operator()<std::uint16_t>(); else gates.template operator()<float>();
         check_hip(hipGetLastError(), "GDN window F32 gate projection launch");
@@ -5746,13 +5757,15 @@ static std::byte* gdn_cohort_pad_sink(std::uint64_t bytes) {
     return static_cast<std::byte*>(memory);
 }
 // Parts 1 and 4 of one cohort launch: 1..8 rows, or 16 / 32 rows (cohorts of several 8-row chunks; the 16-row-tile
-// projection forms, per-row arithmetic of the 1..8-row forms). Wider cohorts run several such launches.
+// projection forms, per-row arithmetic of the 1..8-row forms), or 64 rows (the wide tile: one WMMA row tile of the
+// same dense A8 family, slot pitch 64). Wider cohorts run several such launches (cohort_tile_plan).
 template <class Body> void gdn_cohort_rows_dispatch(std::size_t rows, Body&& body) {
     switch (rows) {
     case 16: body(std::integral_constant<unsigned, 16U>{}); break;
     case 32: body(std::integral_constant<unsigned, 32U>{}); break;
+    case 64: body(std::integral_constant<unsigned, 64U>{}); break;
     default:
-        if (rows > gdn_row_span_max_rows) throw std::invalid_argument("GDN cohort window requires 1..8, 16 or 32 rows");
+        if (rows > gdn_row_span_max_rows) throw std::invalid_argument("GDN cohort window requires 1..8, 16, 32 or 64 rows");
         gdn_row_span_rows_dispatch(rows, std::forward<Body>(body));
     }
 }
@@ -5821,7 +5834,6 @@ void gdn_row_span_cohort_enqueue(std::span<const GdnRowSpanCohortSegment> segmen
 #endif
     if (segments.empty() || segments.size() > gdn_row_span_cohort_max_segments)
         throw std::invalid_argument("GDN cohort window requires 1..64 session segments");
-    static constexpr std::size_t gdn_row_span_cohort_tile_rows = 32U; // widest part 1 / 4 launch
     std::array<GdnRowSpanRow, gdn_row_span_cohort_max_rows> rows{};
     std::size_t count = 0;
     const auto& a = segments[0].layer;
@@ -5855,16 +5867,13 @@ void gdn_row_span_cohort_enqueue(std::span<const GdnRowSpanCohortSegment> segmen
     // cohort of 9..15 / 17..31 rows has passed the bitwise gate (the lockstep CLI cohorts never exceed 8 rows per
     // call). In-process A/B: STRIX_COHORT_AB_OFF=gdnsplit.
     static const bool split = [] { const char* v = ::strix::levers::raw("STRIX_COHORT_GDN_SPLIT"); return v && v[0] == '1'; }();
-    // Unsplit above 32 rows: full 32-row launches, then the tail as one launch padded to 16 / 32 rows (a tail of
-    // 1..8 rows keeps its own form). Up to 32 rows this is the one padded 16 / 32-row launch.
-    if (count > gdn_row_span_max_rows && (!split || known_window_cohort_feature_off("gdnsplit"))) {
-        plan = {};
-        std::size_t offset = 0, launch = 0;
-        for (; count - offset > gdn_row_span_cohort_tile_rows; offset += gdn_row_span_cohort_tile_rows)
-            plan[launch++] = {offset, gdn_row_span_cohort_tile_rows};
-        const auto tail = count - offset;
-        plan[launch] = {offset, tail <= gdn_row_span_max_rows ? tail : tail <= 16U ? 16U : gdn_row_span_cohort_tile_rows};
-    }
+    // Unsplit above 32 rows: full 64-row launches (the wide tile: parts 1 and 4 stream their weights once per
+    // launch, so 33..64 rows take one sweep instead of two and 97..128 rows two instead of four), then the tail as
+    // one launch padded to 16 / 32 / 64 rows (a tail of 1..8 rows keeps its own form). Up to 32 rows this is the one
+    // padded 16 / 32-row launch, unchanged. Every row keeps its per-row arithmetic (same dense A8 WMMA family, rows
+    // independent). In-process A/B: STRIX_COHORT_AB_OFF=gdn64 restores the 32-row tile.
+    if (count > gdn_row_span_max_rows && (!split || known_window_cohort_feature_off("gdnsplit")))
+        plan = cohort_tile_plan(count, known_window_cohort_feature_off("gdn64") ? kCohortNarrowRows : kCohortWideTileRows);
     std::size_t padded = count;
     for (const auto& launch : plan) padded = std::max(padded, launch.offset + launch.rows);
     if (padded > rows.size()) throw std::logic_error("GDN cohort padded rows exceed the row table");

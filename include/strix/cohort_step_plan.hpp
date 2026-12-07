@@ -96,6 +96,24 @@ inline std::vector<std::size_t> cohort_session_tiles(std::span<const std::uint32
     if (!session_rows.empty()) ends.push_back(session_rows.size());
     return ends;
 }
+// Unsplit tiling of a 0..128-row cohort operator into launches of at most `tile` rows (32, or the 64-row wide
+// tile): full tiles first, then one tail of 1..8 rows (own form) or padded to 16, 32 or `tile` rows. Each launch
+// streams the operator's weights once, so the wide tile halves the sweeps of a 33..128-row step (2 -> 1 at
+// 64 rows, 4 -> 2 at 128). Rows keep their order; a padded launch extends past `count`.
+inline constexpr std::size_t kCohortWideTileRows = 64U;
+constexpr std::array<CohortRowLaunch, kCohortRowSplitMax> cohort_tile_plan(std::size_t count, std::size_t tile) {
+    if (count > kCohortOperatorMaxRows) throw std::invalid_argument("cohort tile plan requires 0..128 rows");
+    if (tile != kCohortNarrowRows && tile != kCohortWideTileRows)
+        throw std::invalid_argument("cohort tile plan requires a 32- or 64-row tile");
+    std::array<CohortRowLaunch, kCohortRowSplitMax> plan{};
+    if (count == 0U) return plan;
+    std::size_t offset = 0;
+    std::size_t launch = 0;
+    for (; count - offset > tile; offset += tile) plan[launch++] = {offset, tile};
+    const auto tail = count - offset;
+    plan[launch] = {offset, tail <= 8U ? tail : tail <= 16U ? 16U : tail <= 32U ? 32U : tile};
+    return plan;
+}
 namespace detail {
 // One process-wide setting, read once by the callers' statics (nullptr when unset).
 inline const char* cohort_setting(const char* name, char (&buffer)[8]) {

@@ -139,6 +139,43 @@ void check_row_splits() {
     catch (const std::invalid_argument&) { rejected = true; }
     require(rejected);
 }
+// Wide tile: the 32-row tile reproduces the GDN cohort's former unsplit rule; the 64-row tile covers the same rows in
+// order with ceil(rows / 64) weight sweeps, pads only inside 128 rows, and leaves 1..32-row steps unchanged.
+void check_tile_plan() {
+    static_assert(strix::cohort_tile_plan(64U, 64U)[0].rows == 64U && strix::cohort_tile_plan(64U, 64U)[1].rows == 0U);
+    static_assert(strix::cohort_tile_plan(128U, 64U)[1].offset == 64U && strix::cohort_tile_plan(128U, 64U)[2].rows == 0U);
+    static_assert(strix::cohort_tile_plan(70U, 64U)[1].rows == 8U && strix::cohort_tile_plan(81U, 64U)[1].rows == 32U);
+    for (std::size_t count = 0; count <= 128U; ++count) {
+        std::array<strix::CohortRowLaunch, strix::kCohortRowSplitMax> legacy{};
+        if (count) {
+            std::size_t offset = 0, launch = 0;
+            for (; count - offset > 32U; offset += 32U) legacy[launch++] = {offset, 32U};
+            const auto tail = count - offset;
+            legacy[launch] = {offset, tail <= 8U ? tail : tail <= 16U ? 16U : 32U};
+        }
+        const auto narrow = strix::cohort_tile_plan(count, 32U);
+        for (std::size_t i = 0; i < legacy.size(); ++i)
+            require(narrow[i].offset == legacy[i].offset && narrow[i].rows == legacy[i].rows);
+        const auto wide = strix::cohort_tile_plan(count, 64U);
+        std::size_t sweeps = 0, next = 0, end = 0;
+        for (const auto& launch : wide) {
+            if (launch.rows == 0U) continue;
+            require(launch.offset == next && launch.rows <= 64U &&
+                (launch.rows <= 8U || launch.rows == 16U || launch.rows == 32U || launch.rows == 64U));
+            next += launch.rows;
+            end = launch.offset + launch.rows;
+            ++sweeps;
+        }
+        require(end >= count && end <= 128U && sweeps == (count + 63U) / 64U);
+        if (count <= 32U)
+            for (std::size_t i = 0; i < wide.size(); ++i)
+                require(wide[i].offset == narrow[i].offset && wide[i].rows == narrow[i].rows);
+    }
+    bool rejected = false;
+    try { static_cast<void>(strix::cohort_tile_plan(16U, 48U)); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    require(rejected);
+}
 void check_combine_joins() {
     struct Owner {
         int id;
@@ -541,6 +578,7 @@ int main(int argc, char* argv[]) {
     check_wide_width_plan();
     check_row_splits();
     check_session_tiles();
+    check_tile_plan();
     check_combine_joins();
     if (argc > 1) require(strix::cohort_step_rows() == (std::string_view(argv[1]) == "16" ? 16U : 8U));
     check(std::array<std::uint32_t, 8>{2,2,2,2,2,2,2,2}, 2, 1);

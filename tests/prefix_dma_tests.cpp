@@ -1559,6 +1559,7 @@ void cohort_two_phase_tests() {
     {   // Fatal in the 2nd member with the 1st member's copies pending (cx-revcache4 H3), real lifecycle: the driver
         // stops issuing, takes the cohort fence BEFORE the fatal leaves begin_cohort, rolls the 1st slot back alone, and
         // the 2nd never writes. Injected through the 2nd member's cancellation poll (the bridge wires it per slot).
+        operations.clear(); // the failed fence above left its undrained copies queued (their slots are gone)
         cohort=std::make_shared<GroupedRestoreLedger>();
         Slot a,b;make(a,1,batch);make(b,2,batch);
         std::vector<HipPrefixStateCacheSession::CohortMember> m{member(a),member(b)};
@@ -1568,10 +1569,13 @@ void cohort_two_phase_tests() {
         bool fatal=false;
         try {HipPrefixStateCacheSession::begin_cohort(m);} catch(const PrefixCacheFatalError&) {fatal=true;}
         require(fatal && waits-waits0==1 && copies-copies0==per_member,"a member fatal still fences the issued copies once");
-        require(m[0].outcome==RestoreOutcome::cancelled_after_issue && a.reset && cold_clean(a) && !a.cache->holds_restore_ticket() &&
-            m[1].outcome==RestoreOutcome::cancelled_before_issue && !b.reset && cold_clean(b) && !b.cache->holds_restore_ticket() &&
-            cohort->held()==0 && PrefixDmaQuarantine::count.load()==q0,
-            "after a member fatal the issued slot rolls back after the fence, the other wrote nothing, no ticket or quarantine left");
+        require(m[0].outcome==RestoreOutcome::cancelled_after_issue && a.reset && cold_clean(a),
+            "after a member fatal the issued slot rolls back after the fence");
+        require(m[1].outcome==RestoreOutcome::cancelled_before_issue && !b.reset && cold_clean(b),
+            "after a member fatal the unissued slot wrote nothing");
+        require(!a.cache->holds_restore_ticket() && !b.cache->holds_restore_ticket() && cohort->held()==0,
+            "after a member fatal no restore ticket is left");
+        require(PrefixDmaQuarantine::count.load()==q0,"a drained member fatal quarantines nothing");
     }
     operations.clear();snapshot_shim=false;
 }

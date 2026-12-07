@@ -118,17 +118,20 @@ kind = "model"
 arms = ["mtp", "lookup"]
 weights = "q8_0"
 
-# Greedy gfx115x candidates for explicit FAST/TURBO evaluation.
+# Greedy gfx115x proposal policy for FAST and TURBO.
 [drafter.decode.solo]
 device = "gfx115?"
-confidence_cut = 0.8
+confidence_cut = 0.75
 proposal_vocabulary_rows = 32768
-group_by_depth = false
+proposal_quant = "q4_0"
+group_by_depth = true
 require_width_identity = true
 
 [drafter.decode.shared]
 device = "gfx115?"
+confidence_cut = 0.80
 proposal_vocabulary_rows = 32768
+proposal_quant = "q4_0"
 group_by_depth = true
 require_width_identity = true
 

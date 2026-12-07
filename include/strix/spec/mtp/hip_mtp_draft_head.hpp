@@ -53,7 +53,8 @@ public:
     // stores the chain depth (plus one) in a device word and in the mapped reply; later head steps of
     // this chain exit at entry (no logits, no argmax, no completion count), so the caller must not
     // wait_step() past the cut. `stream` must be the head's stream (orders the word's reset).
-    void arm_cut(const spec::MtpDraftCut& cut,void* stream);
+    void arm_cut(const spec::MtpDraftCut& cut,void* stream,const spec::MtpDraftSchedule& schedule={});
+    [[nodiscard]] std::uint32_t completed_steps() const;
     // Non-blocking read of the mapped cut: 0 while no step has cut, else the chain depth plus one.
     // Final once the chain's stream has completed.
     [[nodiscard]] std::uint32_t cut() const;

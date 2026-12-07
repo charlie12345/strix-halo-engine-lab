@@ -2560,6 +2560,7 @@ static int run_decode_entry(
             buffer_request,
             256);
     if (hc_splitk_f32) {
+        const auto mixer_count = strix::hc_tile::of(model).mixers();
         for (const auto& step : compiled.bindings.bindings)
             if (step.kernel_id && step.kernel_id->find(".splitk-hc-proj-fp32-v1") != std::string::npos)
                 ++hc_splitk_selected_steps;
@@ -2567,11 +2568,11 @@ static int run_decode_entry(
             for (const auto& step : compiled.bindings.bindings)
                 if (step.kernel_id && step.kernel_id->find(".hc-deferred-norm-v1") != std::string::npos &&
                     step.kernel_id->ends_with(strix::lane_chain_hyper_output_suffix)) ++hc_deferred_selected_steps;
-            if (hc_deferred_selected_steps != 97U)
+            if (hc_deferred_selected_steps != mixer_count)
                 throw std::invalid_argument("HC deferred normalization rejects partial or fallback compiled mixers");
         }
-        if (hc_splitk_selected_steps != 97)
-            throw std::invalid_argument("HC numerical profile requires all 97 compiled splitk FP32 mixer steps");
+        if (hc_splitk_selected_steps != mixer_count)
+            throw std::invalid_argument("HC numerical profile requires all compiled split-K FP32 mixer steps");
     }
     // Split prefill numerical profile: the prompt prefill runs a sibling serial execution whose
     // dense Q8_0 projections follow the prefill profile (kernel ids, binding/buffer identities and,
@@ -2939,7 +2940,7 @@ static int run_decode_entry(
     }
     // FAST decode dense weights (row decode_q6p): load-time Q6P32 copies of the Q8_0 dense decode projections and the head,
     // admitted against shared storage like the router copy, registered before any kernel plan. Prefill keeps Q8_0.
-    const strix::OnflyQ6pSelect q6p_select = !options.qwen_decode_q4_pack.empty() ?
+    const strix::OnflyQ6pSelect q6p_select = !options.qwen_decode_q4_pack.empty() && !options.qwen_hc_q4_only ?
         +[](const strix::ManifestTensor& tensor) noexcept {
             return strix::qwen_onfly_q6p_candidate(tensor) || (strix::onfly_q6p_shape(tensor) &&
                 tensor.dimensions[0] == 320U && tensor.dimensions[1] == 10240U && strix::qwen_decode_q4_hc_up(tensor.name));
@@ -2976,6 +2977,13 @@ static int run_decode_entry(
         decode_q4_sha = strix::model_content_identity_hex(strix::pack_content_identity(options.qwen_decode_q4_pack));
         if (decode_q4_sha != options.product_profile.decode_q4_pack_identity)
             throw std::invalid_argument("decode Q4 pack changed after profile resolution");
+        if (options.qwen_hc_q4_only) {
+            if (!hc_splitk_launcher)
+                throw std::invalid_argument("HC Q4 pack requires an admitted split-K HC launcher");
+            for (const auto& entry : decode_q4_pack->pack.entries())
+                if (!strix::qwen_decode_q4_hc_down(entry.tensor))
+                    throw std::invalid_argument("HC Q4 pack contains a non-HC down tensor: " + entry.tensor);
+        }
         q4_plan = strix::plan_qwen_decode_q4(manifest, options.turbo, *decode_q4_pack);
     } else if (options.qwen_decode_iu4) {
         q4_plan.device_bytes = strix::qwen_onfly_i4_reservation(manifest, options.turbo);
@@ -2998,7 +3006,7 @@ static int run_decode_entry(
     }
     const auto onfly_i4_owner = strix::load_hip_qwen_onfly_i4(manifest, model_residency.binding(), options.turbo,
         options.model_path, decode_q4_pack.get(), options.qwen_decode_q4_tap, options.qwen_head_q4);
-    if (options.turbo.active() || onfly_i4_owner->head_q4) {
+    if (options.turbo.active() || onfly_i4_owner->head_q4 || options.qwen_hc_q4_only) {
         const auto inventory = onfly_i4_owner->owner_inventory(onfly_i4_owner);
         auto views = shared_model_inventory.pinned_views;
         views.insert(views.end(), inventory.pinned_views.begin(), inventory.pinned_views.end());

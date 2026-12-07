@@ -509,7 +509,9 @@ struct HipMtpWindowVerifier::Impl {
     // Survival controller. Calibrated acceptance of each draft so far.
     std::vector<double> survival_acceptance(std::span<const float> p,std::span<const float> p2) const {
         std::vector<double> out(p.size());
-        for(std::size_t k=0;k<p.size();++k) out[k]=calibrator.probability(k,p[k],k<p2.size()?p2[k]:0.0F);
+        for(std::size_t k=0;k<p.size();++k)
+            out[k]=k>=external_first && k-external_first<external.size() ? external[k-external_first] :
+                calibrator.probability(k,p[k],k<p2.size()?p2[k]:0.0F);
         return out;
     }
     // Unmeasured options are priced just under the cheapest measured one, so each is tried.
@@ -539,6 +541,22 @@ struct HipMtpWindowVerifier::Impl {
     }
     // Keep drafting while some longer chain (future drafts at the lookahead acceptance) has a better best
     // option than the drafts so far; after a weak first draft, one exploration step regardless.
+    spec::MtpDraftSchedule draft_schedule() const {
+        if (depth) return {};
+        if (!survival) return minp ? minp->draft_schedule() : spec::MtpDraftSchedule{};
+        spec::MtpDraftSchedule plan;
+        if (options.size() > plan.max_depth || owners.back().rows - 1U > plan.max_depth) return plan;
+        plan.kind = spec::MtpDraftSchedule::Kind::survival;
+        plan.horizon = owners.back().rows - 1U;
+        plan.serial = serial_rows ? serial_row_ms_ema : 0.0;
+        plan.draft = draft_samples ? draft_ms_ema : 0.0;
+        plan.rho = rho;
+        plan.explore = explore;
+        plan.bias = calibrator.bias;
+        for (const auto& option : options)
+            plan.owners[plan.count++] = {option_cost(option), option.active, false};
+        return plan;
+    }
     bool survival_keep(std::span<const float> p,std::span<const float> p2) {
         if(p.empty()) return true;
         auto P=survival_acceptance(p,p2);
@@ -573,7 +591,8 @@ struct HipMtpWindowVerifier::Impl {
     }
     void survival_calibrate(std::span<const float> p,std::span<const float> p2,std::size_t accepted_drafts,std::size_t verified_rows) {
         for(std::size_t j=0;j<p.size() && j<verified_rows && j<=accepted_drafts;++j)
-            calibrator.update(j,p[j],j<p2.size()?p2[j]:0.0F,j<accepted_drafts);
+            if(j<external_first || j-external_first>=external.size())
+                calibrator.update(j,p[j],j<p2.size()?p2[j]:0.0F,j<accepted_drafts);
     }
     void survival_observe(Option* option,std::size_t emitted) {
         const auto now=std::chrono::steady_clock::now();
@@ -1146,12 +1165,18 @@ bool HipMtpWindowVerifier::failed() const noexcept {return impl_->failed || (imp
 std::uint64_t HipMtpWindowVerifier::retained_payload_bytes() const noexcept {return impl_->retained;}
 void HipMtpWindowVerifier::set_external_rows(std::size_t first,std::span<const double> acceptance) {
     auto& i=*impl_;
-    require(!i.busy && !i.survival && i.minp,"MTP window verifier external rows are set between cycles of the min-p controller");
+    require(!i.busy && i.minp,"MTP window verifier external rows are set between prefix cycles");
+    if (i.survival) {
+        i.external_first=first;
+        i.external.assign(acceptance.begin(),acceptance.end());
+    }
     i.minp->set_external_rows(first,acceptance);
     if(i.depth)i.depth->set_external_rows(first,acceptance);
 }
 void HipMtpWindowVerifier::clear_external_rows() noexcept {
     auto& i=*impl_;
+    i.external_first=SIZE_MAX;
+    i.external.clear();
     if(i.minp)i.minp->clear_external_rows();
     if(i.depth)i.depth->clear_external_rows();
 }
@@ -1159,6 +1184,7 @@ bool HipMtpWindowVerifier::worth_drafting(std::span<const float> probabilities,s
     if(impl_->depth)return impl_->depth->worth_drafting(probabilities);
     return impl_->survival?impl_->survival_keep(probabilities,runner_ups):impl_->minp->worth_drafting(probabilities);
 }
+spec::MtpDraftSchedule HipMtpWindowVerifier::draft_schedule() const { return impl_->draft_schedule(); }
 bool HipMtpWindowVerifier::survival_controller() const noexcept {return impl_->survival;}
 bool HipMtpWindowVerifier::depth_controller() const noexcept {return static_cast<bool>(impl_->depth);}
 std::vector<MtpDepthWindowController::CostStats> HipMtpWindowVerifier::depth_cost_stats() const {
@@ -1218,10 +1244,9 @@ HipMtpVerifiedTargetRows HipMtpWindowVerifier::verify(SerialSessionContext& sess
     require(!diagnostic || diagnostic_rows==1U || diagnostic_rows==2U || diagnostic_rows==4U || diagnostic_rows==8U,
         "MTP diagnostic rows must be 1, 2, 4 or 8");
     if(diagnostic && diagnostic_rows==1U) budget=std::min(budget,1U);
-    struct ClearExternal{Impl& impl;~ClearExternal(){
-        if(impl.minp)impl.minp->clear_external_rows();
-        if(impl.depth)impl.depth->clear_external_rows();
-    }} clear_external{i};
+    struct ClearExternal{HipMtpWindowVerifier& verifier;~ClearExternal(){
+        verifier.clear_external_rows();
+    }} clear_external{*this};
     const auto sampler=i.target->token_sampler();
     require(sampler?drafts.size()==candidates.size():drafts.empty(),"MTP sampled verification needs one draft distribution per candidate");
     for(std::size_t k=0;k<drafts.size();++k)

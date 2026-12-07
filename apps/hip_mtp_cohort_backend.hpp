@@ -218,6 +218,12 @@ public:
         return {st.selected, st.refusal};
     }
     [[nodiscard]] bool samples_on_device() const override { return true; }
+    [[nodiscard]] bool samples_rejection_windows() const override { return true; }
+    [[nodiscard]] std::span<const std::uint32_t> decided_sample_rows(std::uint32_t lane) const override {
+        const auto& st = state_.at(lane);
+        if (step_ && st.sampler && !st.sampler->coupled()) return st.decided;
+        return {};
+    }
     [[nodiscard]] bool reads_window_rows() const override { return true; }
     std::uint32_t sample_final(std::uint32_t lane, TokenSampler& sampler, std::uint64_t position) override {
         const auto& st = state_.at(lane);

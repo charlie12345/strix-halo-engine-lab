@@ -5892,7 +5892,10 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             } else {
                 std::uint32_t a = 1;  // the pending row is always kept; each draft row equal to the target's choice is too
                 if (auto& sampler = l.sampler) {
-                    if (const auto* sample = window_result(k)) {
+                    if (const auto decided = backend_.decided_sample_rows(groups[k].lane); !decided.empty()) {
+                        a = static_cast<std::uint32_t>(std::min<std::size_t>(rows, decided.size()));
+                        std::copy_n(decided.begin(), a, top.begin() + static_cast<std::ptrdiff_t>(base));
+                    } else if (const auto* sample = window_result(k)) {
                         const auto& result = sample->result;
                         a = result.keep;
                         if (a > rows) throw std::logic_error("cohort backend: sampled prefix exceeds its window");

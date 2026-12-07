@@ -139,29 +139,32 @@ struct HipMtpGreedyRuntime::Impl {
 
     // Choose the deterministic source before drawing any predictor token.
     // Switching sources after observing a draw would change its proposal law.
-    bool draft_from_history(std::uint32_t pending,std::uint32_t room,TokenSampler& sampler) {
-        if(!room || sampler.coupled()) return false;
+    bool draft_from_history(std::uint32_t pending,std::uint32_t room,TokenSampler* sampler) {
+        if(!room || (sampler && sampler->coupled())) return false;
         std::vector<double> frame_acceptance,context_acceptance,lookup_acceptance;
-        auto frame_tokens=frame?frame->begin_cycle(pending,{},0U,room,frame_acceptance):std::vector<std::uint32_t>{};
         auto context_tokens=context && !context_observe
-            ? context->begin_cycle(pending,{},0U,room,context_acceptance,min_probability)
+            ? context->begin_lookup_first(pending,room,context_acceptance)
             : std::vector<std::uint32_t>{};
-        auto lookup_tokens=ngram?ngram->begin_cycle(pending,{},0U,room,lookup_acceptance,true):std::vector<std::uint32_t>{};
-        if(!frame_tokens.empty()) {
+        // A zero room advances the source's history without probing after a higher-priority hit.
+        auto frame_tokens=frame?frame->begin_cycle(pending,{},0U,context_tokens.empty()?room:0U,frame_acceptance)
+            :std::vector<std::uint32_t>{};
+        auto lookup_tokens=ngram?ngram->begin_cycle(pending,{},0U,
+            context_tokens.empty() && frame_tokens.empty()?room:0U,lookup_acceptance,true):std::vector<std::uint32_t>{};
+        if(!context_tokens.empty()) {
+            candidates=std::move(context_tokens);
+            ngram_acceptance=std::move(context_acceptance);
+        } else if(!frame_tokens.empty()) {
             candidates=std::move(frame_tokens);
             ngram_acceptance=std::move(frame_acceptance);
             frame->used(candidates.size());
             if(context) context->discard_selection();
-        } else if(!context_tokens.empty()) {
-            candidates=std::move(context_tokens);
-            ngram_acceptance=std::move(context_acceptance);
         } else if(!lookup_tokens.empty()) {
             candidates=std::move(lookup_tokens);
             ngram_acceptance=std::move(lookup_acceptance);
             ngram->used(candidates.size());
         } else return false;
-        for(std::size_t r=0;r<candidates.size();++r)
-            lookup_drafts.push_back(sampler.draft_point(candidates[r],session->next_position+1U+r));
+        if(sampler) for(std::size_t r=0;r<candidates.size();++r)
+            lookup_drafts.push_back(sampler->draft_point(candidates[r],session->next_position+1U+r));
         return true;
     }
     // A draft chain between draft_begin and draft_end (begin_cycle_draft runs all phases in order).
@@ -245,24 +248,24 @@ void HipMtpGreedyRuntime::use_window_verifier(std::shared_ptr<HipMtpWindowVerifi
 }
 void HipMtpGreedyRuntime::enable_ngram_draft(std::span<const std::uint32_t> prompt,MtpNgramDraftConfig config) {
     auto& i=*impl_;
-    require(!i.busy && !i.cycled && i.window && !i.window->survival_controller() && (!i.target->token_sampler() || !i.target->token_sampler()->coupled()),
-        "MTP n-gram draft extension needs the window verifier with the min-p controller, greedy or rejection sampling and no cycle yet");
+    require(!i.busy && !i.cycled && i.window && (!i.target->token_sampler() || !i.target->token_sampler()->coupled()),
+        "MTP n-gram draft extension needs the window verifier with greedy or rejection sampling and no cycle yet");
     i.ngram=std::make_unique<MtpNgramDraft>(config);
     i.ngram->reset(prompt);
 }
 void HipMtpGreedyRuntime::enable_context_draft(std::span<const std::uint32_t> prompt,MtpContextDraftConfig config,bool observe_only,
     bool lookup_first) {
     auto& i=*impl_;
-    require(!i.busy && !i.cycled && i.window && !i.window->survival_controller() && (!i.target->token_sampler() || !i.target->token_sampler()->coupled()) &&
+    require(!i.busy && !i.cycled && i.window && (!i.target->token_sampler() || !i.target->token_sampler()->coupled()) &&
         (observe_only || !i.ngram) && (!lookup_first || !observe_only),
-        "MTP context draft needs the window verifier with the min-p controller, greedy or rejection sampling, no n-gram extension and no cycle yet");
+        "MTP context draft needs the window verifier with greedy or rejection sampling, no n-gram extension and no cycle yet");
     i.context=std::make_unique<MtpContextDraft>(config);i.context_observe=observe_only;i.context_first=lookup_first;
     i.context->reset(prompt);
 }
 void HipMtpGreedyRuntime::enable_frame_draft(std::span<const std::uint32_t> prompt,MtpFrameDraftConfig config) {
     auto& i=*impl_;
-    require(!i.busy && !i.cycled && i.window && !i.window->survival_controller() && (!i.target->token_sampler() || !i.target->token_sampler()->coupled()),
-        "MTP frame draft needs the window verifier with the min-p controller, greedy or rejection sampling and no cycle yet");
+    require(!i.busy && !i.cycled && i.window && (!i.target->token_sampler() || !i.target->token_sampler()->coupled()),
+        "MTP frame draft needs the window verifier with greedy or rejection sampling and no cycle yet");
     i.frame=std::make_unique<MtpFrameDraft>(config);
     i.frame->reset(prompt);
 }
@@ -378,7 +381,7 @@ std::uint32_t HipMtpGreedyRuntime::draft_begin(const HipMtpTargetHiddenTicket& i
     const auto depth=confidence_depth.limit(static_cast<std::uint32_t>(std::min<std::uint64_t>(
         std::min(limit,budget-1),std::min<std::uint64_t>(remaining-1,i.target->retained_rows()-3))));
     i.candidates.clear();i.probabilities.clear();i.lookup_drafts.clear();i.external_first=SIZE_MAX;
-    if(sampler) i.ngram_acceptance.clear();
+    i.ngram_acceptance.clear();
     const auto pending=initial.predicted_token();
     if(std::find(eos.begin(),eos.end(),pending)!=eos.end()) {
         try {
@@ -419,11 +422,9 @@ std::uint32_t HipMtpGreedyRuntime::draft_begin(const HipMtpTargetHiddenTicket& i
         i.ds.depth=depth;i.ds.room=room;i.ds.pending=pending;i.ds.cost_model=cost_model;i.ds.survival=survival;i.ds.full_chain=full_chain;
         i.ds.forward_start=i.mtp->execution_stats().full_forward_rows;
         i.ds.start=std::chrono::steady_clock::now();
-        if(sampler && !survival && !full_chain && i.mtp->draft_head())
-            i.ds.copy_first=i.draft_from_history(pending,depth,*sampler);
-        if(!sampler && i.context_first && !survival && !full_chain && i.mtp->draft_head()) {
-            i.candidates=i.context->begin_lookup_first(pending,depth,i.ngram_acceptance);
-            i.ds.copy_first=!i.candidates.empty() && i.candidates.size()==depth;
+        if((sampler || i.context_first || survival) && !full_chain && i.mtp->draft_head()) {
+            const bool found=i.draft_from_history(pending,depth,sampler.get());
+            i.ds.copy_first=found && i.candidates.size()==depth;
         } else if(!sampler && i.context && !i.context_observe && cost_model && !survival && !full_chain && i.window && i.mtp->draft_head()) {
             i.candidates=i.context->begin_copy_cycle(pending,depth,i.ngram_acceptance,i.min_probability,i.mtp_accepted_ema);
             i.ds.copy_first=!i.candidates.empty();
@@ -449,11 +450,13 @@ std::uint32_t HipMtpGreedyRuntime::draft_begin(const HipMtpTargetHiddenTicket& i
             i.ds.open=i.mtp->propose_chain_begin(i.plan,i.activation,*i.session,i.draft,0U,i.min_probability,{});
             for(const auto p:i.ngram_acceptance)i.probabilities.push_back(static_cast<float>(p));
         } else if(i.mtp->draft_head()) {
-            if(!sampler && (confidence_depth.enabled() || !i.candidates.empty()) && !survival && !full_chain) {
-                i.ds.open=i.mtp->propose_chain_begin(i.plan,i.activation,*i.session,i.draft,depth,
-                    confidence_depth.enabled()?0.0F:i.min_probability,{},i.candidates,confidence_depth,depth_policy);
-            } else i.ds.open=i.mtp->propose_chain_begin(i.plan,i.activation,*i.session,i.draft,depth,
-                full_chain || survival?0.0F:i.min_probability,keep,{},{},depth_policy);
+            const bool confidence=confidence_depth.enabled() && !full_chain;
+            const auto schedule=keep && !sampler && !confidence && i.candidates.empty()
+                ? i.window->draft_schedule() : spec::MtpDraftSchedule{};
+            i.ds.open=i.mtp->propose_chain_begin(i.plan,i.activation,*i.session,i.draft,depth,
+                full_chain || survival || confidence?0.0F:i.min_probability,
+                confidence || !i.candidates.empty()?decltype(keep){}:keep,
+                i.candidates,confidence?confidence_depth:spec::MtpConfidenceDepth{},depth_policy,schedule);
         } else i.candidates=i.backend->propose_candidates(*i.session,i.draft,depth);
     } catch(...) {fail_cycle();throw;}
     return depth;
@@ -509,22 +512,17 @@ void HipMtpGreedyRuntime::draft_end() {
             host_phase_mark("3 finish proposal");
             return;
         }
-        if(i.target->token_sampler() && (i.ngram || i.context || i.frame)) {
-            if(!i.lookup_drafts.empty()) {
-                i.window->set_external_rows(0U,i.ngram_acceptance);
-                i.external_first=0U;i.cohort_external=true;
+        if(i.target->token_sampler() || i.context_first || survival) {
+            if(!i.lookup_drafts.empty() && !i.ds.copy_first) {
+                const auto neural=i.mtp->sampled_drafts();
+                i.lookup_drafts.insert(i.lookup_drafts.end(),neural.begin(),neural.end());
             }
-            host_phase_mark("2 draft chain");
-            finish_draft_proposal(i.draft);
-            host_phase_mark("3 finish proposal");
-            return;
-        }
-        if(i.context_first) {
-            if(!survival && !full_chain && !i.ngram_acceptance.empty()) {
+            if(!i.ngram_acceptance.empty()) {
                 for(std::size_t row=0;row<i.ngram_acceptance.size();++row)
                     i.probabilities[row]=static_cast<float>(i.ngram_acceptance[row]);
                 i.window->set_external_rows(0U,i.ngram_acceptance);
-                i.external_first=0U;i.cohort_external=true;
+                i.cohort_external=true;
+                i.external_first=0U;
             }
             host_phase_mark("2 draft chain");
             finish_draft_proposal(i.draft);
@@ -657,7 +655,7 @@ std::span<const TokenDraft> HipMtpGreedyRuntime::drafted_distributions() const n
 std::span<const float> HipMtpGreedyRuntime::drafted_probabilities() const noexcept {return impl_->probabilities;}
 std::size_t HipMtpGreedyRuntime::drafted_external_first() const noexcept {return impl_->external_first;}
 std::size_t HipMtpGreedyRuntime::drafted_external_count() const noexcept {
-    return impl_->context_first || !impl_->lookup_drafts.empty()?impl_->ngram_acceptance.size():SIZE_MAX;
+    return impl_->context_first || impl_->ds.survival || !impl_->lookup_drafts.empty()?impl_->ngram_acceptance.size():SIZE_MAX;
 }
 std::size_t HipMtpGreedyRuntime::extend_cohort_drafts(std::uint32_t rows,double gate) {
     auto& i=*impl_;

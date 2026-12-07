@@ -225,7 +225,10 @@ inline Environment requested_prefill_environment(Get get) {
     return env;
 }
 inline Environment requested_prefill_environment() {
-    return requested_prefill_environment([](const char* name) { return ::strix::envcfg::text(name); });
+    auto env = requested_prefill_environment([](const char* name) { return ::strix::envcfg::text(name); });
+    if (const char* value = ::strix::envcfg::text("STRIX_QWEN_HC_Q4_PACK"); value && *value)
+        env.emplace("STRIX_QWEN_HC_Q4_PACK", value);
+    return env;
 }
 // Launch/copy organizations only, never arithmetic. The LM-head pair schedules the virtual Q8 LM head, which is a
 // numerical choice of the resolved base (the automatic decode profile sets it). A base without it (for example a
@@ -760,6 +763,21 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
         if (!o.product_profile.is_turbo())
             throw std::invalid_argument("head_q4 (lossy q4_g64 LM head) runs only under --profile turbo; unset STRIX_QWEN_HEAD_Q4");
         o.qwen_head_q4 = true;
+    }
+    if (const auto it = request.environment.find("STRIX_QWEN_HC_Q4_PACK");
+        it != request.environment.end() && !it->second.empty()) {
+        if ((!o.product_profile.is_turbo() && o.product_profile.profile != strix::qwen::profile::Name::fast) ||
+            !exact_defaults || o.turbo.active() || !o.qwen_decode_q4_pack.empty() || o.qwen_decode_iu4 ||
+            request.paired_prefill || resident_layer_pair(o) || o.rotary.mode() != RotaryMode::native ||
+            o.execution.mode != DecodeExecutionMode::eager || o.numerical_profile_explicit ||
+            o.session_options_requested || o.rtx_state_import || prefix_state_cache_requested(o))
+            throw std::invalid_argument("STRIX_QWEN_HC_Q4_PACK requires native eager FAST or TURBO with split-K HC");
+        if (!std::filesystem::is_regular_file(it->second))
+            throw std::invalid_argument("HC Q4 pack is missing: " + it->second);
+        o.qwen_hc_q4_only = true;
+        o.qwen_decode_q4_pack = it->second;
+        o.product_profile.decode_q4_pack_identity = model_content_identity_hex(pack_content_identity(it->second));
+        result.environment[std::string(strix::profile::turbo::kCacheNamespaceEnv)] = o.product_profile.cache_namespace();
     }
     if (const auto it = request.environment.find("STRIX_QWEN_DECODE_Q4_TAP_DIR");
         it != request.environment.end() && !it->second.empty()) {
@@ -2820,7 +2838,15 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
     out << "\"q8_decode_layout\":\"" << q8_weight_projection_organization::decode_layout_name(qwen::profile::q8_layout(o.product_profile))
         << "\",\"q8_planes4_tensors\":" << o.q8_planes4_tensors << ',';
     out << "\"kv\":" << o.kv.json() << ',';
+    if (o.qwen_hc_q4_only)
+        out << "\"hc_q4_pack_identity\":\"" << o.product_profile.decode_q4_pack_identity << "\",";
     if (o.mtp.ngram_lookup_first) out << "\"mtp_ngram_draft_mode\":\"first\",";
+    if (o.mtp.decode_policy.proposal_vocabulary_rows || o.mtp.decode_policy.confidence_cut) {
+        out << "\"mtp_decode_policy\":{\"vocabulary_rows\":" << o.mtp.decode_policy.proposal_vocabulary_rows
+            << ",\"quant\":\"" << (o.mtp.decode_policy.proposal_q4_0 ? "q4_0" : "native")
+            << "\",\"confidence_cut\":" << o.mtp.decode_policy.confidence_cut.value_or(0.0F)
+            << ",\"group_by_depth\":" << (o.mtp.decode_policy.group_by_depth ? "true" : "false") << "},";
+    }
     if (o.mtp.confidence_depth.enabled())
         out << "\"mtp_confidence_cut\":" << *o.mtp.confidence_cut << ",\"mtp_confidence_max_candidates\":"
             << spec::MtpConfidenceDepth::max_candidates << ',';

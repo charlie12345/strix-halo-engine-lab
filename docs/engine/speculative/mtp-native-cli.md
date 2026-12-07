@@ -83,12 +83,23 @@ greedy selection. They are described in [sampled-decoding.md](../decode/sampled-
 
 ### Context n-gram extension of the draft chain
 
-The HIP CLI and HTTP server also accept `--mtp-ngram-draft=first` with
-greedy MTP prefix windows. The request's prompt and committed output are
-searched before drafting. A full match supplies all candidates. For a short
-match, the MTP chain consumes the copied tokens and predicts the remaining
-candidates. A miss leaves the usual MTP chain available. The target verifies
-the entire proposed prefix, including the copied tokens.
+The HIP CLI and HTTP server accept `--mtp-ngram-draft=first` with greedy MTP
+prefix windows and with `STRIX_MTP_SAMPLED_ACCEPT=rejection` for sampled
+requests. Both search the prompt and committed output before drafting. A full
+match supplies all candidates without a predictor forward. For a short match,
+the MTP chain consumes the copied tokens and supplies the remaining candidates.
+In rejection mode the copied tokens have point-mass proposal distributions.
+Neural candidates retain their own conditional distributions. The target
+verifier applies the request's sampling policy to the full proposed prefix.
+Coupled acceptance remains the sampling default and preserves its seeded stream.
+
+`STRIX_MTP_DECODE_POLICY=1` selects the declared greedy draft policy on FAST or
+TURBO. Qwen4 uses up to 32,768 Q4_0 proposal rows, min-p 0.75 for the single
+runner and 0.80 for batched execution, and depth grouping. The proposal head
+keeps the target token IDs. `STRIX_MTP_DECODE_VOCAB=0` and
+`STRIX_MTP_DECODE_CONFIDENCE=0` isolate the vocabulary and threshold respectively.
+For depth qualification use `STRIX_MTP_PROFILE_DRAFT_DEPTH=adaptive` with the
+registry-synthesized bundle and its 2/4/8-row verifier owners.
 
 `--mtp-confidence-cut=0.9` is an independent opt-in for `--profile fast`
 and `--profile turbo`. It bounds the proposal to seven candidates and stops
@@ -97,18 +108,24 @@ that candidate. The threshold is inclusive and accepts values in `[0, 1]`.
 It can be combined with lookup-first and applies only to MTP head candidates.
 Omitting the flag keeps the incumbent depth policy. Sampled and constrained
 requests use their existing proposal paths.
-On a greedy head without a cost-model keep callback the cut is decided on the
-device: the draft head's argmax applies the same rule (and the minimum
-probability after it) to the probability it stores, sets a device word, and
-every kernel of the later steps (embedding, input fusion, hyper mix,
-indexer, sparse attention, injection, route, MoE, state publish, head and
-argmax) exits at entry on that word. By default the host launches the whole
+The greedy HIP draft head applies the confidence and min-p cuts where it
+produces the selected token. With `STRIX_MTP_DEVICE_CUT=1`, min-p and survival
+controllers can also pass a snapshot of the current verifier costs to the
+device for bounded chains. The
+head publishes the cut before later stages read it. Those stages leave their
+outputs unwritten after a cut. By default the host launches the whole
 chain without waiting and reads the final depth once when the chain
 completes. `STRIX_MTP_DEVICE_CUT_AHEAD=N` (1 to 16) keeps a bounded
 lookahead instead: with steps up to `k` launched the host waits for step
 `k - N` (or any cut) before launching `k + 1`. `STRIX_MTP_DEVICE_CUT=0`
-restores the host wait per step. Proposed tokens and depths are the same on
-every setting.
+restores per-step host decisions. With `STRIX_MTP_DRAFT_LOG=1`, the
+`strix-mtp-device-cut/v1` line records submitted and executed rows and the
+proposal depth. The last two can differ when a below-threshold row is dropped.
+
+`STRIX_QWEN_HC_Q4_PACK` accepts an HC-down-only converted Q4G64 sidecar for the
+same base checkpoint on the eager HIP FAST/TURBO split-K route. The loader
+checks tensor roles, dimensions and model identity before registration. Leave
+the switch unset for the native HC weights.
 
 On Linux, `STRIX_PLE_PAGED=1` selects a shared 512-page cache for the table in
 native eager CLI and HTTP execution. `STRIX_PLE_RECLAIMABLE=1` also selects it

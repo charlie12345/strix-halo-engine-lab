@@ -126,6 +126,7 @@ public:
     // Survival controller: some longer chain, at the calibrated lookahead acceptance, beats the best option
     // of the drafts so far (plus one exploration draft after a weak first draft).
     [[nodiscard]] bool worth_drafting(std::span<const float> probabilities,std::span<const float> runner_ups={}) const;
+    [[nodiscard]] spec::MtpDraftSchedule draft_schedule() const;
     [[nodiscard]] bool survival_controller() const noexcept;
     [[nodiscard]] bool depth_controller() const noexcept;
     [[nodiscard]] std::vector<MtpDepthWindowController::CostStats> depth_cost_stats() const;

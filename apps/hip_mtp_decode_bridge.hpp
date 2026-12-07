@@ -2804,7 +2804,7 @@ private:
             if (s.request.draft_depth_max) s.greedy->set_draft_depth_max(s.request.draft_depth_max);
             if (!s.request.constraint && (s.request.tool_draft.value_or(s.request.sampler
                     ? mtp_sampled_tool_draft_default() : tool_draft_default)) &&
-                frame_tokens[0] != frame_tokens[1] && (!s.request.sampler || !s.request.sampler->coupled()) && s.window && !s.window->survival_controller() && m.draft_chain) {
+                frame_tokens[0] != frame_tokens[1] && (!s.request.sampler || !s.request.sampler->coupled()) && s.window && m.draft_chain) {
                 if(const auto frame=mtp_tool_frame_config(frame_tokens[0],frame_tokens[1]))
                     s.greedy->enable_frame_draft(s.request.prompt,*frame);
             }
@@ -3326,9 +3326,8 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
         const auto ngram_wanted=[&](bool forced){
             return forced || (mtp_ngram_draft_admissible(m) && window && !window->survival_controller());
         };
-        if((m.ngram_lookup_first || m.confidence_depth.enabled()) &&
-           (hip_mtp_survival_controller() || hip_mtp_full_chain_diagnostic()))
-            throw std::invalid_argument("MTP lookup-first and confidence depth exclude survival and full-chain diagnostics");
+        if((m.ngram_lookup_first || m.confidence_depth.enabled()) && hip_mtp_full_chain_diagnostic())
+            throw std::invalid_argument("MTP lookup-first and confidence depth exclude the full-chain diagnostic");
         const auto ngram_config=[]{
             MtpNgramDraftConfig ngram;
             if(const char* v=::strix::levers::raw("STRIX_MTP_NGRAM_FLOOR"))ngram.floor=std::strtod(v,nullptr);
@@ -3545,7 +3544,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                         if(!q.constraint)greedy.set_draft_confidence_depth(m.confidence_depth);
                         // n-gram extension per request (D-055): the request's "ngram_draft" (true = on where admissible,
                         // false = off), else the engine's mode.
-                        if(!q.constraint && window && !window->survival_controller() && m.draft_chain) {
+                        if(!q.constraint && window && m.draft_chain) {
                             if(!q.sampler ? (q.ngram_draft ? *q.ngram_draft && ngram_wanted(false) :
                                     !m.ngram_off && ngram_wanted(m.ngram_draft)) :
                                     !q.sampler->coupled() && q.ngram_draft.value_or(m.ngram_draft))
@@ -3720,11 +3719,12 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                     }
                     runner.enable_context=[lookup,&enable_ngram,&m](HipMtpGreedyRuntime& greedy,std::span<const std::uint32_t> prompt,
                         const std::shared_ptr<TokenSampler>& request_sampler,std::optional<bool> request) {
-                        const bool wanted=request.value_or(request_sampler?m.ngram_draft:lookup.on);
+                        const bool wanted=request.value_or(lookup.on);
                         if(!wanted || (request_sampler && request_sampler->coupled()) || !greedy.window_verifier() ||
-                           greedy.window_verifier()->survival_controller() || !m.draft_chain) return;
+                           (greedy.window_verifier()->survival_controller() && !request && !m.ngram_draft) ||
+                           !m.draft_chain) return;
                         if(!lookup.default_context) {enable_ngram(greedy,prompt);return;}
-                        greedy.enable_context_draft(prompt,MtpContextDraftConfig{},false);
+                        greedy.enable_context_draft(prompt,MtpContextDraftConfig{},false, m.ngram_lookup_first);
                     };
                 }
                 runner.calibration={calibration_rows,calibration_ms,replay.observation.maximum_hidden_abs_error,
@@ -4137,10 +4137,11 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
         if(window && !qualify)greedy.use_window_verifier(window);
         if(m.draft_chain)greedy.set_draft_min_probability(mtp_draft_min_probability(m));
         greedy.set_draft_confidence_depth(m.confidence_depth);
+        greedy.set_depth_grouping(!sampler && m.decode_policy.group_by_depth);
         if(!qualify && !m.ngram_off && (!sampler ? ngram_wanted(m.ngram_draft) :
             !sampler->coupled() && m.ngram_draft && m.sample_speculation)) enable_ngram(greedy,options.tokens);
         if(!qualify && sampler && !sampler->coupled() && m.sample_speculation &&
-            window && !window->survival_controller() && mtp_sampled_tool_draft_default()) {
+            window && mtp_sampled_tool_draft_default()) {
             const auto tokenizer=serve::BpeTokenizer::load_gguf(options.model_path);
             if(const auto frame=mtp_tool_frame_config(*tokenizer)) greedy.enable_frame_draft(options.tokens,*frame);
         }

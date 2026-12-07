@@ -97,9 +97,9 @@ int main() {
             "shared gfx115x groups by depth with a capped proposal vocabulary");
         const auto qwen4_solo = mtp_decode_policy(qwen4, "gfx1151", 1U, true, true);
         const auto qwen4_shared = mtp_decode_policy(qwen4, "gfx1151", 4U, true, true);
-        expect(qwen4_solo.confidence_cut == .8F && !qwen4_solo.group_by_depth &&
+        expect(qwen4_solo.confidence_cut == .75F && qwen4_solo.group_by_depth && qwen4_solo.proposal_q4_0 &&
             qwen4_solo.proposal_vocabulary_rows == 32768U && qwen4_solo.require_width_identity &&
-            !qwen4_shared.confidence_cut && qwen4_shared.group_by_depth &&
+            qwen4_shared.confidence_cut == .8F && qwen4_shared.group_by_depth && qwen4_shared.proposal_q4_0 &&
             qwen4_shared.proposal_vocabulary_rows == 32768U && qwen4_shared.require_width_identity,
             "Qwen4 binds its own solo and shared decode rows");
         expect(!mtp_decode_policy(flash, "gfx11510", 1U, true, true).confidence_cut &&

@@ -97,6 +97,29 @@ int main() {
     expect(strix::spec::mtp_device_cut_ahead(1, 7) == 1U && strix::spec::mtp_device_cut_ahead(99, 7) == 16U, "explicit lookahead clamps to 1..16");
     expect(!strix::spec::mtp_device_cut_waits(1, 1, 8) && strix::spec::mtp_device_cut_waits(1, 2, 8) &&
         !strix::spec::mtp_device_cut_waits(1, 8, 8), "lookahead 1 waits from the third launch and never after the last");
+    {
+        using Schedule = strix::spec::MtpDraftSchedule;
+        const float strong[] = {0.9F, 0.9F, 0.9F};
+        const float weak[] = {0.1F};
+        const float runner_up[] = {0.01F, 0.01F, 0.01F};
+        Schedule plan;
+        plan.kind = Schedule::Kind::min_p;
+        plan.count = 2U;
+        plan.serial = 1.0;
+        plan.owners[0] = {2.0, 2U, false};
+        plan.owners[1] = {2.5, 4U, false};
+        expect(plan.keep(1U, strong, nullptr) && !plan.keep(1U, weak, nullptr),
+            "min-p snapshot prices the next owner with the observed draft confidence");
+        plan.owners[1].provisional = true;
+        expect(plan.keep(1U, weak, nullptr), "min-p snapshot explores a provisionally priced owner");
+        plan.kind = Schedule::Kind::survival;
+        plan.horizon = 3U;
+        plan.draft = 5.0;
+        plan.rho = 1.0;
+        expect(!plan.keep(1U, weak, runner_up), "survival snapshot cuts a loss-making extension");
+        plan.explore = 1.0;
+        expect(plan.keep(1U, weak, runner_up), "survival snapshot allows one exploration step");
+    }
     if (failures) return EXIT_FAILURE;
     std::puts("mtp draft cut tests passed");
     return EXIT_SUCCESS;

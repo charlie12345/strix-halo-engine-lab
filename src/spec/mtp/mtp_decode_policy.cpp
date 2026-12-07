@@ -46,6 +46,11 @@ MtpDecodePolicy mtp_decode_policy(std::string_view declaration, std::string_view
         throw std::invalid_argument("MTP proposal vocabulary size is out of range");
     MtpDecodePolicy policy;
     policy.proposal_vocabulary_rows = static_cast<std::uint32_t>(cap);
+    if (row.contains("proposal_quant")) {
+        const auto& quant = field<std::string>(row, "proposal_quant");
+        if (quant != "q4_0") throw std::invalid_argument("unsupported MTP proposal quant: " + quant);
+        policy.proposal_q4_0 = true;
+    }
     policy.group_by_depth = field<bool>(row, "group_by_depth");
     policy.require_width_identity = field<bool>(row, "require_width_identity");
     if (row.contains("confidence_cut")) {

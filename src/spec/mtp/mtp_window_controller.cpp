@@ -99,7 +99,22 @@ double MtpMinPWindowController::expected_tokens(std::uint32_t rows,std::span<con
         expected+=run;}
     return expected;
 }
+spec::MtpDraftSchedule MtpMinPWindowController::draft_schedule() const {
+    spec::MtpDraftSchedule plan;
+    if (timing_independent_ || min_probability_ <= 0.0F || owners_.size() > plan.max_depth ||
+        owners_.back().rows - 1U > plan.max_depth || !external_.empty()) return plan;
+    plan.kind = spec::MtpDraftSchedule::Kind::min_p;
+    plan.serial = cost(serial_, serial_prior_);
+    std::copy(accepted_.begin(), accepted_.end(), plan.accepted);
+    std::copy(tested_.begin(), tested_.end(), plan.tested);
+    for (const auto& owner : owners_)
+        plan.owners[plan.count++] = {cost(owner.cost, owner.prior), owner.rows, single_sample(owner)};
+    return plan;
+}
 bool MtpMinPWindowController::worth_drafting(std::span<const float> p) const {
+    const auto plan = draft_schedule();
+    if (plan.kind != spec::MtpDraftSchedule::Kind::off && p.size() <= plan.max_depth)
+        return plan.keep(static_cast<std::uint32_t>(p.size()), p.data(), nullptr);
     if(timing_independent_ || min_probability_<=0.0F || p.empty()) return true;
     const auto usable=p.size()+1U;
     double best=known(serial_,serial_prior_)?1.0/cost(serial_,serial_prior_):0.0;

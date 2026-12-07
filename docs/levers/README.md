@@ -990,7 +990,7 @@ Removal candidates, not proven dead.
 | `STRIX_HC_LANE_CHAIN_REGS` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_HC_LANE_RING` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_HC_LANE_SPLIT` | integer | site | unclassified | `docs/decisions/decision-register.md` |
-| `STRIX_HC_PERSISTENT` | text | site | unclassified | `docs/engine/kernels/hc-persistent-window-rows.md` |
+| `STRIX_HC_PERSISTENT` | flag | off | unclassified | `docs/engine/kernels/hc-persistent-window-rows.md` |
 | `STRIX_HC_PERSISTENT_B` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_HC_PERSISTENT_ROWS` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_HC_PERSISTENT_TRACE` | text | site | diagnostic | **UNDOCUMENTED** |
@@ -1406,9 +1406,9 @@ Removal candidates, not proven dead.
 | `STRIX_MTP_CHAIN_COPY` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_MTP_CHAIN_SHADOW` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_MTP_CONTROLLER` | text | site | unclassified | `docs/decisions/decision-register.md` |
-| `STRIX_MTP_DECODE_CONFIDENCE` | flag | on | unclassified | **UNDOCUMENTED** |
-| `STRIX_MTP_DECODE_POLICY` | flag | off | unclassified | **UNDOCUMENTED** |
-| `STRIX_MTP_DECODE_VOCAB` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_MTP_DECODE_CONFIDENCE` | flag | on | unclassified | `docs/engine/speculative/mtp-native-cli.md` |
+| `STRIX_MTP_DECODE_POLICY` | flag | off | unclassified | `docs/engine/speculative/mtp-native-cli.md` |
+| `STRIX_MTP_DECODE_VOCAB` | flag | on | unclassified | `docs/engine/speculative/mtp-native-cli.md` |
 | `STRIX_MTP_DEFER_PRIME` | flag | on | unclassified | `docs/toggles.es.md` |
 | `STRIX_MTP_DEVICE_ACCEPT` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_MTP_DEVICE_CUT` | flag | on | unclassified | `docs/engine/speculative/mtp-native-cli.md` |
@@ -1839,6 +1839,7 @@ Removal candidates, not proven dead.
 | `STRIX_QWEN_DECODE_Q6P` | text | site | profile | **UNDOCUMENTED** |
 | `STRIX_QWEN_DESCRIBED_MODELS` | text | site | unclassified | `docs/models/qwen4-35b-a3b.md` |
 | `STRIX_QWEN_FLASH_SPEC_OFF` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_QWEN_HC_Q4_PACK` | text | site | unclassified | `docs/engine/speculative/mtp-native-cli.md` |
 | `STRIX_QWEN_LANE_SPEC` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_QWEN_LEVER_CAPABILITY` | text | site | unclassified | `docs/models/qwen3.8/README.es.md` |
 | `STRIX_QWEN_LEVER_EXT` | text | site | exact | `docs/optimizations.json` |

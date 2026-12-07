@@ -578,10 +578,12 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
         setenv("STRIX_MTP_SAMPLED_ACCEPT","rejection",1);
         expect(parse(sampled).mtp.sampler_options.acceptance==SampledAcceptance::rejection,
             "Qwen CLI: explicit rejection reaches the sampler options");
-        bool refused=false;
-        try { (void)parse(args); }
-        catch(const std::invalid_argument& e) { refused=std::string_view(e.what()).find("by coupled acceptance")!=std::string_view::npos; }
-        expect(refused,"Qwen HTTP: explicit rejection is refused during startup");
+        auto rejection_server=parse(args);
+        (void)admit_http_batch_slots(rejection_server,two.slots,false);
+        std::string rejection_error;
+        const auto http_rejection=make_http_mtp_sampler(http_job(7U),rejection_error,rejection_server);
+        expect(http_rejection && rejection_error.empty() && !http_rejection->coupled(),
+            "Qwen HTTP: explicit rejection reaches the request sampler");
         if(saved) setenv("STRIX_MTP_SAMPLED_ACCEPT",saved->c_str(),1); else unsetenv("STRIX_MTP_SAMPLED_ACCEPT");
     }
     RequestedOptions request{parse(args),{{"STRIX_BATCH_PROMPT_SMALL","0"}}};

@@ -518,6 +518,8 @@ public:
     // counters and the verify transaction.
     [[nodiscard]] virtual bool samples_windows_in_round() const { return false; }
     [[nodiscard]] virtual bool samples_rejection_windows() const { return false; }
+    // Native verification may already have selected and counted the committed prefix of a sampled window.
+    [[nodiscard]] virtual std::span<const std::uint32_t> decided_sample_rows(std::uint32_t) const { return {}; }
     virtual void sample_windows(std::span<CohortSampleWindow>) {}
     // Sampled-lane drafts (CohortConfig::sampled_drafts): true when any row of a sampled
     // lane's pending window can be decided, not only its last: read_row_logits(lane, row) returns the final logits of

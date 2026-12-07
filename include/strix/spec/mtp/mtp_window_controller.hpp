@@ -1,4 +1,6 @@
 #pragma once
+#include "strix/spec/mtp/mtp_draft_cut.hpp"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -48,6 +50,7 @@ public:
         bool timing_independent=false);
     // Whether one more draft can still pay off (see HipMtpWindowVerifier::worth_drafting).
     [[nodiscard]] bool worth_drafting(std::span<const float> p) const;
+    [[nodiscard]] spec::MtpDraftSchedule draft_schedule() const;
     // Owner index (ascending rows) or `serial`; fits[o] != 0 when owner o is admissible this cycle.
     [[nodiscard]] std::size_t choose(std::span<const float> p,std::size_t candidates,std::span<const std::uint8_t> fits);
     void calibrate(std::span<const float> p,std::size_t accepted_drafts,std::size_t verified_rows);

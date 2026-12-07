@@ -27,10 +27,10 @@ using Qwen4 = Described<qwen4_data::dims::hidden, qwen4_data::hc::count, qwen4_d
 // Eager split-K projection bodies (split-K P1/P2, deferred RMS): generic over the tile part count; the standalone
 // split-K projection instantiates them for every geometry listed here.
 using Split = ::strix::core::hc::GeometryList<FlashNext, Qwen4>;
-// Specialised FP32 production routes (split-K admission of the decode, known-window rows, cohort and persistent
-// forms, packed persistent C1, fused inject/norm, the lane-chain wide prefill and graph replay, draft fast layout):
-// they fix rank-row byte images, LDS layouts and persistent block counts of one geometry.
-using Fast = ::strix::core::hc::GeometryList<FlashNext>;
+// Trait-based FP32 forms use the same compiled geometries as eager split-K.
+using Fast = Split;
+// Next-tile prefetch, FP64 diagnostics, old wide replay layouts and raw-view overloads still use a fixed image.
+using FixedLayout = ::strix::core::hc::GeometryList<FlashNext>;
 // Prompt-time FP16 WMMA HC route (fast-prefill-f16wmma-v1 arithmetic: the down and up GEMMs over Q8_0 weights
 // rebuilt to FP16, FP32 accumulation). Its projection, output and weight-pack kernels take the geometry as a
 // template trait; a prompt-only geometry is served by the WMMA forms alone and never by the Fast routes.
@@ -51,7 +51,7 @@ constexpr bool splitk_launcher(bool splitk, bool eager_rows, std::uint64_t hidde
     return splitk && (fast(hidden, streams, rank) || (eager_rows && ::strix::hc_split::admits(hidden, streams, rank)));
 }
 static_assert(splitk_launcher(true, false, FlashNext::hidden, FlashNext::streams, FlashNext::rank) &&
-                  !splitk_launcher(true, false, Qwen4::hidden, Qwen4::streams, Qwen4::rank) &&
+                  splitk_launcher(true, false, Qwen4::hidden, Qwen4::streams, Qwen4::rank) &&
                   splitk_launcher(true, true, Qwen4::hidden, Qwen4::streams, Qwen4::rank) &&
                   !splitk_launcher(false, true, Qwen4::hidden, Qwen4::streams, Qwen4::rank),
               "split-K HC admission: fast path always, eager rows geometry only with its lever");

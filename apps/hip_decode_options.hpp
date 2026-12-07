@@ -289,19 +289,31 @@ inline void apply_mtp_proposal_policy(HipMtpDraftHeadConfig& draft, const MtpCli
     std::span<const std::uint32_t> prompt, std::uint32_t vocabulary) {
     const auto cap = std::min(vocabulary, options.decode_policy.proposal_vocabulary_rows);
     if (!cap) return;
-    const auto ordered = draft.base_tokens.empty() ? prompt : std::span<const std::uint32_t>(draft.base_tokens);
     const auto context = std::min(draft.context_capacity, cap - 1U);
-    auto base = spec::mtp_proposal_vocabulary(ordered, vocabulary, cap - context);
+    const auto* profile = find_mtp_draft_profile_by_sha256(options.sidecar_sha256);
+    const auto ordered = draft.base_tokens.empty() ? prompt : std::span<const std::uint32_t>(draft.base_tokens);
+    std::vector<std::uint32_t> ranked;
+    if (profile) {
+        const auto& target = profile->target;
+        for (auto id = target.draft_control_first; id < target.draft_control_end; ++id) ranked.push_back(id);
+    }
+    ranked.insert(ranked.end(), ordered.begin(), ordered.end());
+    if (profile && ranked.size() < cap - context) {
+        const auto ranked_prefix = std::min(profile->target.draft_prefix_rows, cap);
+        for (std::uint32_t id = 0; id < ranked_prefix; ++id) ranked.push_back(id);
+    }
+    auto base = spec::mtp_proposal_vocabulary(ranked, vocabulary, cap - context);
     if (base.empty()) return;
     draft.base_tokens = std::move(base);
     draft.context_capacity = context;
     draft.full = false;
+    draft.q4 = draft.q4 || options.decode_policy.proposal_q4_0;
 }
 inline bool mtp_history_sampling_admissible(const MtpCliOptions& m) noexcept {
     return !m.sample_options || (m.sample_speculation && !m.ngram_wide_only &&
         m.sampler_options.acceptance == SampledAcceptance::rejection);
 }
-// Automatic lookup remains greedy. Sampled lookup is an explicit choice on a prefix-window route.
+// The rejection arm can bind history proposals on a sampled prefix-window route.
 inline bool mtp_ngram_draft_admissible(const MtpCliOptions& m) noexcept {
     return m.draft_chain && m.window_rows && m.window_prefix &&
         (!m.sample_options || (m.ngram_draft && mtp_history_sampling_admissible(m))) &&
@@ -382,6 +394,7 @@ struct Options {
     // Route decision of that row (strix::residual_precision::resolve): deciding route and, when declined, the reason.
     std::string qwen_decode_f32_residual_route, qwen_decode_f32_residual_reason;
     std::string qwen_decode_q4_pack, qwen_decode_q4_tap;
+    bool qwen_hc_q4_only = false;
     // TURBO+ onfly INT4 weights: as typed (CLI) and as resolved by initialize_prefill_config (CLI + environment).
     strix::onfly_i4::Request turbo_request;
     strix::onfly_i4::Resolved turbo;
@@ -1681,11 +1694,6 @@ inline void validate_http_serve(const Options& o, bool defer_prefill = false) {
     }
     if (o.rtx_state_import_decode_threads > 64U) throw std::invalid_argument("--rtx-state-import-decode-threads is 0..64");
     if (!o.http_serve) return;
-    // The HTTP cohort decides drafted rows by coupled acceptance (a seed keeps one stream whatever the draft schedule).
-    // The command line uses the same default; an explicit rejection override is refused on the server.
-    if (o.mtp.sampler_options.acceptance == SampledAcceptance::rejection)
-        throw std::invalid_argument("STRIX_MTP_SAMPLED_ACCEPT=rejection is refused with --http-serve: the server decides "
-            "drafted rows by coupled acceptance so that a seed gives one token stream");
     const char* pair = ::strix::levers::raw("STRIX_QWEN_PF_PIPE");
     if ((pair && std::string_view(pair) == "1") ||
         (o.deployment_spec && deploy::staged_topology(o.deployment_spec->topology)))
@@ -4773,7 +4781,10 @@ inline void resolve_mtp_decode_policies(Options& o, const ModelContract& model) 
         (!legacy || strix::envcfg::flag("STRIX_MTP_FLASH_VOCAB", true));
     for (auto* policy : {&m.decode_policy, &m.shared_decode_policy}) {
         if (!confidence) policy->confidence_cut.reset();
-        if (!vocabulary) policy->proposal_vocabulary_rows = 0U;
+        if (!vocabulary) {
+            policy->proposal_vocabulary_rows = 0U;
+            policy->proposal_q4_0 = false;
+        }
     }
 }
 

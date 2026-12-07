@@ -15,7 +15,8 @@
 namespace strix {
 inline constexpr std::string_view kQwenDecodeQ4Suffix = ".decode-q4-g64-v1.lowbit-pack";
 inline bool qwen_decode_q4_hc_down(std::string_view name) {
-    return name.starts_with("blk.") && (name.ends_with(".hc_attn_down.weight") || name.ends_with(".hc_ffn_down.weight"));
+    return name == "output_hc_down.weight" ||
+        (name.starts_with("blk.") && (name.ends_with(".hc_attn_down.weight") || name.ends_with(".hc_ffn_down.weight")));
 }
 inline bool qwen_decode_q4_hc_up(std::string_view name) {
     return name.starts_with("blk.") && (name.ends_with(".hc_attn_up.weight") || name.ends_with(".hc_ffn_up.weight"));

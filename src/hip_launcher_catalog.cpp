@@ -319,7 +319,7 @@ moe_route_config(
 // the HC bundle before publishing its first launcher or enqueueing any work.
 void validate_deferred_hc_catalog_model(const CompiledSerialExecution& compiled,
     const ExecutionRuntimeResources* resources, const hc_tile::Geometry& geometry) {
-    if (!hc_tile::kernel_admits(geometry))
+    if (!hc_geometries::fast(geometry.hidden, geometry.streams, geometry.rank))
         throw std::invalid_argument(
             "HC deferred normalization requires the HC tile geometry its kernels are built for");
     if (!resources || !resources->model_manifest || !resources->tensor_access ||

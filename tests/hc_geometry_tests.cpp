@@ -62,8 +62,13 @@ int main() {
     namespace geo = strix::hc_geometries;
     using Q4 = geo::Qwen4;
     using FN = geo::FlashNext;
-    const bool q4_fast = geo::fast(Q4::hidden, Q4::streams, Q4::rank);
-    const bool fn_fast = geo::fast(FN::hidden, FN::streams, FN::rank);
+    // The wide rows launcher keys its Fast (fixed-layout) forms on the FixedLayout list (hc_pinned_geometry); Qwen4
+    // also instantiates the trait-based Fast forms (geo::fast) but its wide prompt rows take the WMMA forms.
+    const auto fixed = [](std::uint64_t h, std::uint64_t s, std::uint64_t r) {
+        return strix::core::hc::find_geometry(geo::FixedLayout{}, h, s, r) != geo::FixedLayout::size;
+    };
+    const bool q4_fast = fixed(Q4::hidden, Q4::streams, Q4::rank);
+    const bool fn_fast = fixed(FN::hidden, FN::streams, FN::rank);
     const auto expect = [](bool ok, const char* what) {
         if (!ok) { ++failures; std::fprintf(stderr, "wide injection: %s\n", what); }
     };

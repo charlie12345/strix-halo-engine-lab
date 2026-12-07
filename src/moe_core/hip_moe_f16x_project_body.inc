@@ -9,9 +9,9 @@
     constexpr bool Panel=requires { T::RowTiles; };
     constexpr bool Code=f16_code_operand<T>;
 #ifdef STRIX_F16X_PROJECT_CODE_IMAGE
-    constexpr bool CodeImage=STRIX_F16X_PROJECT_CODE_IMAGE;
+    constexpr bool CodeImg=STRIX_F16X_PROJECT_CODE_IMAGE;  // the kernel's CodeImage template parameter
 #else
-    constexpr bool CodeImage=false;
+    constexpr bool CodeImg=false;
 #endif
     constexpr unsigned RowTiles=F16StageOf<T>::row_tiles;
     constexpr unsigned Batch=T::Batch,Columns=T::Columns,Outputs=Columns/2U,TPC=T::TPC,AChunks=T::AChunks;
@@ -254,8 +254,8 @@ if constexpr(BWords>=4U)
         if(live) {
 #ifdef STRIX_F16X_PROJECT_CODE_IMAGE
             // Each tile owns disjoint columns. Down runs after the whole gate/up launch on the same stream.
-            if constexpr(CodeImage)
-                reinterpret_cast<std::uint16_t*>(a16)[static_cast<std::size_t>(begin+a)*outputs+out]=
+            if constexpr(CodeImg)
+                reinterpret_cast<std::uint16_t*>(const_cast<uint4*>(a16))[static_cast<std::size_t>(begin+a)*outputs+out]=
                     static_cast<std::uint16_t>(bf16_word(hv));
             else
 #endif
@@ -264,7 +264,7 @@ if constexpr(BWords>=4U)
             else if constexpr((Core&4U)!=0U)f16_store_global(at(view.output,r)+slot*2U*outputs+out,hv);
             else at(view.output,r)[slot*2U*outputs+out]=hv;
         }
-        if (!CodeImage && (!Code || !view.code_activation_bf16)) {
+        if (!CodeImg && (!Code || !view.code_activation_bf16)) {
             float m=fabsf(hv);
             for(int stride=8;stride!=0;stride/=2)m=fmaxf(m,strix::qwen_dpp::xor32(m, stride));
             if(live&&i==0U)atomicMax(reinterpret_cast<unsigned*>(at(view.down_sums,r))+slot,__float_as_uint(m));

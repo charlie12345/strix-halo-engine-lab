@@ -1019,7 +1019,7 @@ FileMappedPleEmbeddingLookupBackend::start(
     const auto* rolling_source = ple_reclaim::active();
     pending_.rolling_source = rolling_source && rolling_source->rolling() ? reinterpret_cast<std::uintptr_t>(rolling_source) : 0U;
     pending_.residency_epoch = residency_ ? residency_->epoch() : 0U;
-    if (page_heads_ && !rolling_source && !residency_ && !prompt_view_ &&
+    if (page_heads_ && !paged_source_ && !rolling_source && !residency_ && !prompt_view_ &&
         manifest.residency == ResidencyPolicy::file_backed_candidate) {
         const auto total = checked_mul_lookup(pending_.row_count, stored_row_bytes);
         if (total > std::numeric_limits<std::size_t>::max()) throw std::overflow_error("PLE paged gather exceeds host extent");
@@ -1070,7 +1070,8 @@ void FileMappedPleEmbeddingLookupBackend::finish(
         if (!valid || pending_.table_address != prompt_table_)
             throw std::runtime_error("PLE O_DIRECT: prompt view does not match its active source");
     }
-    const bool owned = pending_.residency ? pending_.residency->owned_sources() : (row_source && row_source->rolling());
+    const bool owned = paged_source_ ||
+        (pending_.residency ? pending_.residency->owned_sources() : (row_source && row_source->rolling()));
     if (paged_read_) paged_read_->wait();
     const auto copy = [&] {
     for (std::uint32_t index = 0;
@@ -1096,6 +1097,7 @@ void FileMappedPleEmbeddingLookupBackend::finish(
             stored.resize(static_cast<std::size_t>(pending_.stored_row_bytes));
             if (prompt_view_) prompt_view_->copy(prompt_offset_ + offset, stored);
             else if (pending_.residency) pending_.residency->read_row(pending_.row_ids[index], stored);
+            else if (paged_source_) paged_source_->read_row(pending_.row_ids[index], stored);
             else row_source->read_row(pending_.table_address, pending_.row_ids[index], stored);
             input = stored.data();
         } else if (paged_read_) {
@@ -1156,6 +1158,9 @@ void FileMappedPleEmbeddingLookupBackend::finish(
     else if (pending_.residency)
         pending_.residency->source(pending_.table_address, pending_.mapping_generation,
             std::span<const std::uint64_t>(pending_.row_ids.data(), pending_.row_count), copy, pending_.residency_epoch);
+    else if (paged_source_)
+        paged_source_->source(pending_.table_address, pending_.mapping_generation,
+            std::span<const std::uint64_t>(pending_.row_ids.data(), pending_.row_count), copy);
     else if (auto* reclaim = ple_reclaim::active(); reclaim && reclaim->rolling())
         reclaim->source_copy(pending_.table_address,
             std::span<const std::uint64_t>(pending_.row_ids.data(), pending_.row_count), copy);
@@ -1227,9 +1232,133 @@ bool FileMappedPleEmbeddingLookupBackend::preissue_enabled() noexcept {
     return on;
 }
 
+struct PagedPleSource::Impl {
+    static constexpr std::uint64_t page = ple_paged_page_bytes;
+    static constexpr std::size_t row_limit = ple_paged_cache_pages / 2U; // a row can straddle two pages
+    std::shared_ptr<ple_reclaim::DirectPageCache> cache;
+    std::shared_ptr<ple_reclaim::ResidencyManager::Turn> turn;
+    std::uintptr_t table;
+    std::uint64_t generation;
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::vector<std::uint64_t> queued;
+    std::thread worker;
+    std::size_t active_rows = 0;
+    bool stop = false;
+
+    Impl(std::shared_ptr<const MappedModelFile> mapping, const ManifestTensor& manifest,
+        const RuntimeTensorBinding& binding, unsigned inflight_ios)
+        : table(binding.address), generation(binding.allocation_generation) {
+        if (!mapping || manifest.dimensions.size() != 2U || binding.storage != RuntimeTensorStorage::file_mapped ||
+            manifest.absolute_offset > mapping->bytes() || manifest.byte_size > mapping->bytes() - manifest.absolute_offset ||
+            table != mapping->base_address() + manifest.absolute_offset)
+            throw std::invalid_argument("paged PLE requires its live file mapping");
+        const auto row_bytes = ple_stored_row_bytes(manifest.ggml_type, manifest.dimensions[0]);
+        if (!row_bytes || row_bytes > page || manifest.byte_size / row_bytes != manifest.dimensions[1] ||
+            manifest.byte_size % row_bytes)
+            throw std::invalid_argument("paged PLE requires complete rows of at most one page");
+        const auto bytes = ple_paged_cache_bytes;
+        cache = std::make_shared<ple_reclaim::DirectPageCache>(mapping->open_direct_read_only(), mapping->bytes(), page,
+            bytes, ple_reclaim::DirectPageCache::Read{}, ple_reclaim::DirectPageCache::TestRing{}, false, inflight_ios);
+        ple_reclaim::RollingPages::Io io;
+        io.evict = [reader = cache](auto pages) { reader->erase(pages); };
+        io.resident = [reader = cache] { return reader->stats().used_bytes; };
+        io.reclaimable = [](auto) { return true; };
+        io.prepare = [reader = cache](auto pages) {
+            const auto background = ple_reclaim::DirectReadScope::background();
+            (void)reader->ensure(pages, background, !background);
+        };
+        io.owned = cache;
+        const auto backing = mapping->file_backing_identity();
+        auto manager = std::make_shared<ple_reclaim::ResidencyManager>(
+            std::to_string(backing[0]) + ":" + std::to_string(backing[1]) + ":" + std::to_string(manifest.absolute_offset),
+            table, generation, 1U, page, manifest.absolute_offset, row_bytes, manifest.dimensions[1], 1U, bytes, bytes, 1U,
+            std::move(io));
+        turn = manager->begin(std::move(mapping));
+    }
+
+    ~Impl() {
+        {
+            const std::lock_guard lock(mutex);
+            stop = true;
+        }
+        wake.notify_all();
+        if (worker.joinable()) worker.join();
+        if (ple_paged_io_stats_enabled()) {
+            const auto stats = cache->stats();
+            std::fprintf(stderr, "ple-paged-direct/v1 backend=%s fallback_errno=%d reads=%llu bytes=%llu hits=%llu "
+                "peak_inflight=%llu cache_bytes=%llu hidden_wait_ns=%llu exposed_wait_ns=%llu\n",
+                cache->reader(), cache->fallback_errno(), static_cast<unsigned long long>(stats.reads),
+                static_cast<unsigned long long>(stats.bytes), static_cast<unsigned long long>(stats.hits),
+                static_cast<unsigned long long>(stats.peak_inflight), static_cast<unsigned long long>(stats.peak_owned_bytes),
+                static_cast<unsigned long long>(stats.hidden_wait_ns), static_cast<unsigned long long>(stats.exposed_wait_ns));
+        }
+    }
+
+    // Reserve room for read leases before calling the shared LRU. A warm batch
+    // and concurrent demand readers cannot exhaust its slots with pinned pages.
+    void source(std::uintptr_t address, std::uint64_t allocation, std::span<const std::uint64_t> ids,
+        const std::function<void()>& copy) {
+        if (ids.size() > row_limit) throw std::invalid_argument("paged PLE source batch exceeds the cache");
+        {
+            std::unique_lock lock(mutex);
+            wake.wait(lock, [&] { return active_rows + ids.size() <= row_limit; });
+            active_rows += ids.size();
+        }
+        const auto release = [&] {
+            {
+                const std::lock_guard lock(mutex);
+                active_rows -= ids.size();
+            }
+            wake.notify_all();
+        };
+        try { turn->source(address, allocation, ids, copy); }
+        catch (...) { release(); throw; }
+        release();
+    }
+
+    void run() noexcept {
+        std::unique_lock lock(mutex);
+        while (!stop) {
+            wake.wait(lock, [&] { return stop || !queued.empty(); });
+            if (stop) break;
+            auto ids = std::move(queued);
+            queued.clear();
+            lock.unlock();
+            const ple_reclaim::DirectReadScope background(true);
+            try { source(table, generation, ids, [] {}); } catch (...) {}
+            lock.lock();
+        }
+    }
+};
+
+PagedPleSource::PagedPleSource(std::shared_ptr<const MappedModelFile> mapping, const ManifestTensor& manifest,
+    const RuntimeTensorBinding& binding, unsigned inflight_ios)
+    : impl_(std::make_unique<Impl>(std::move(mapping), manifest, binding, inflight_ios)) {}
+PagedPleSource::~PagedPleSource() = default;
+const char* PagedPleSource::reader() const noexcept { return impl_->cache->reader(); }
+void PagedPleSource::source(std::uintptr_t table, std::uint64_t generation, std::span<const std::uint64_t> rows,
+    const std::function<void()>& copy) { impl_->source(table, generation, rows, copy); }
+void PagedPleSource::read_row(std::uint64_t row, std::span<std::byte> destination) const {
+    impl_->turn->read_row(row, destination);
+}
+void PagedPleSource::warm(std::span<const std::uint64_t> rows) noexcept {
+    if (rows.empty()) return;
+    try {
+        const std::lock_guard lock(impl_->mutex);
+        const auto room = Impl::row_limit / 2U - impl_->queued.size();
+        const auto count = std::min(room, rows.size());
+        if (!count) return;
+        if (!impl_->worker.joinable()) impl_->worker = std::thread([owner = impl_.get()] { owner->run(); });
+        impl_->queued.insert(impl_->queued.end(), rows.begin(), rows.begin() + static_cast<std::ptrdiff_t>(count));
+        impl_->wake.notify_all();
+    } catch (...) {} // advisory I/O only
+}
+
 FileMappedPleEmbeddingLookupBackend::FileMappedPleEmbeddingLookupBackend() : FileMappedPleEmbeddingLookupBackend(ple_paged_enabled()) {}
-FileMappedPleEmbeddingLookupBackend::FileMappedPleEmbeddingLookupBackend(bool page_heads, unsigned inflight_ios)
-    : page_heads_(page_heads), inflight_ios_(inflight_ios) {
+FileMappedPleEmbeddingLookupBackend::FileMappedPleEmbeddingLookupBackend(bool page_heads, unsigned inflight_ios,
+    std::shared_ptr<PagedPleSource> paged_source)
+    : paged_source_(std::move(paged_source)), page_heads_(page_heads), inflight_ios_(inflight_ios) {
     if (inflight_ios > ple_paged_max_readers) throw std::invalid_argument("paged PLE reader cap exceeds maximum");
 }
 FileMappedPleEmbeddingLookupBackend::~FileMappedPleEmbeddingLookupBackend() {

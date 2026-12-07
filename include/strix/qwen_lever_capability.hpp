@@ -1,5 +1,5 @@
 #pragma once
-#include "strix/moe/h32.hpp"
+#include "strix/moe/wave_rows.hpp"
 
 // Capability of a Qwen-family checkpoint for the decode lever set, from its described contract and its tensor types.
 // Backend-neutral: every predicate is the existing whole-model admission of that lever (the same function the decode
@@ -275,16 +275,8 @@ struct Capability {
     }
 };
 
-// moe-wave-rows kind set as ggml-type bit masks (mirrors wave_rows_kinds of the HIP launcher): gate/up kinds in
-// {Q4_K 12, Q5_K 13, Q8_0 8} with the same set for gate and up, down kinds in {Q5_1 7, Q8_0 8, Q5_K 13, Q6_K 14}.
-// The capability applies it to each layer's own kinds; layers outside the set keep the incumbent launches.
-[[nodiscard]] constexpr bool moe_wave_rows_kinds(std::uint32_t gate_mask, std::uint32_t up_mask,
-    std::uint32_t down_mask) noexcept {
-    constexpr std::uint32_t gate_up_set = (1U << 12U) | (1U << 13U) | (1U << 8U);
-    constexpr std::uint32_t down_set = (1U << 7U) | (1U << 8U) | (1U << 13U) | (1U << 14U);
-    return gate_mask != 0U && gate_mask == up_mask && (gate_mask & gate_up_set) == gate_mask && down_mask != 0U &&
-        (down_mask & down_set) == down_mask;
-}
+using moe_core::moe_wave_rows_kinds;
+using moe_core::moe_wave_rows_triplet;
 
 namespace detail {
 template <typename F>
@@ -364,16 +356,12 @@ inline bool hc_tensor(std::string_view name, std::string_view kind) {
             else if (t.name.ends_with(".ffn_up_exps.weight")) k.up = t.ggml_type;
             else if (t.name.ends_with(".ffn_down_exps.weight")) k.down = t.ggml_type;
         }
-        constexpr auto rotated = moe_core::h32::gguf_type;
         std::uint32_t separate = 0, admitted = 0;
         for (const auto& k : layers) {
             if (k.gate == ~0U) continue;
             ++separate;
             if (k.up == ~0U || k.down == ~0U) continue;
-            const bool h32 = k.gate == rotated && k.up == rotated && k.down == rotated;
-            const bool native = k.gate < 32U && k.up < 32U && k.down < 32U && k.gate != rotated && k.up != rotated &&
-                k.down != rotated && moe_wave_rows_kinds(1U << k.gate, 1U << k.up, 1U << k.down);
-            if (h32 || native) ++admitted;
+            if (moe_wave_rows_triplet(k.gate, k.up, k.down)) ++admitted;
         }
         if (separate == 0U) throw std::invalid_argument("no separate routed gate/up tensors");
         if (admitted == 0U) throw std::invalid_argument("routed kinds outside the wave set");

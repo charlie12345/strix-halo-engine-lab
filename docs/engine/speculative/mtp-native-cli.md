@@ -110,10 +110,14 @@ lookahead instead: with steps up to `k` launched the host waits for step
 restores the host wait per step. Proposed tokens and depths are the same on
 every setting.
 
-`STRIX_PLE_IO_STATS=1` counts the paged PLE readers' row copies (latency
-histogram, peak concurrent copies, reader cap) and the callers' waits, and
-prints one `ple-paged-io/v1` line on stderr at exit. Use it to pick
-`--ple-max-inflight-ios` from cold and warm runs at the served concurrency.
+On Linux, `STRIX_PLE_PAGED=1` selects a shared 512-page cache for the table in
+native eager CLI and HTTP execution. `STRIX_PLE_RECLAIMABLE=1` also selects it
+in resident HTTP. The cache reads through an `O_DIRECT` descriptor with
+`io_uring` or the direct `pread` fallback. `--ple-max-inflight-ios` sets the
+read limit from 1 to 64 and defaults to 64 for paging. Draft warming uses the
+same cache for all lanes and can be disabled with `STRIX_PLE_WINDOW_WARM=0`.
+`STRIX_PLE_IO_STATS=1` prints `ple-paged-direct/v1` on stderr at exit with
+read counts, cache hits, peak in-flight reads, and exposed and hidden waits.
 
 `--mtp-ngram-draft[=on|off|auto]` lets the context continue a draft chain that stopped early. The default is
 `auto` (D-055): it runs wherever it is admissible (`--mtp-draft-chain`, prefix target windows, greedy

@@ -28,7 +28,10 @@ int main() {
         {13U, 14U, 2048U, 512U, 16U, 8U, true},
         {13U, 14U, 1280U, 768U, 12U, 3U, false},
         {12U, 14U, 2560U, 512U, 16U, 10U, true},
-        {h32, h32, 2048U, 512U, 16U, 8U, true},
+        {12U, 12U, 2048U, 512U, 32U, 8U, true},
+        {20U, 20U, 1056U, 160U, 12U, 3U, true},
+        {h32, h32, 2048U, 512U, 32U, 8U, true, false, 64U},
+        {13U, 14U, 1024U, 256U, 16U, 10U, true, false, 65U},
         {h32, h32, 1056U, 160U, 12U, 3U, false},
     };
     int failures = 0;

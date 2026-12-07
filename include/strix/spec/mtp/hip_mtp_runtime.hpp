@@ -142,6 +142,8 @@ public:
     [[nodiscard]] bool propose_chain_launch_step();
     [[nodiscard]] bool propose_chain_after_step();
     [[nodiscard]] std::vector<std::uint32_t> propose_chain_finish();
+    // Called only for already-materialized proposal tokens. A hint never adds a device wait.
+    void bind_draft_token_hint(std::function<void(std::uint32_t, std::uint32_t)> hint);
     // C1 fixed-chain handoff. The target must wait on ready before reading the
     // draft words and fence its stream before propose_chain_finish_joined().
     void enqueue_resident_fixed_chain();

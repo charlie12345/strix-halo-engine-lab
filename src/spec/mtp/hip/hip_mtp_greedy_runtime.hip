@@ -16,6 +16,7 @@
 #include "strix/spec/mtp/mtp_batch_window_controller.hpp"
 #include "strix/spec/mtp/hip_mtp_fast_draft.hpp"
 #include "strix/spec/mtp/hip_mtp_history_copy.hpp"
+#include "strix/hip_ple_launcher.hpp"
 #include "strix/serve/cycle_receipt.hpp"
 #include "strix/session/cycle_pack.hpp"
 #include <hip/hip_runtime.h>
@@ -24,6 +25,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <stdexcept>
@@ -76,6 +78,40 @@ bool session_matches(const SerialSessionContext& a,const SerialSessionContext& b
         a.arithmetic_lineage.history_identity==b.arithmetic_lineage.history_identity &&
         a.arithmetic_lineage.tainted==b.arithmetic_lineage.tainted &&
         a.arithmetic_lineage.intervals==b.arithmetic_lineage.intervals;
+}
+
+std::function<void(std::uint32_t, std::uint32_t)> paged_ple_draft_hint(const ExecutionRuntimeResources& resources,
+    std::uint64_t position, std::uint32_t pending) {
+    if (!ple_window_warm::enabled()) return {};
+    const auto* backend = dynamic_cast<const FileMappedPleEmbeddingLookupBackend*>(resources.ple_embedding_lookup);
+    if (!backend || !backend->paged_source() || !resources.ple_history_hash_contract ||
+        !resources.session_state_layout || !resources.session_state_memory) return {};
+    try {
+        const auto contract = *resources.ple_history_hash_contract;
+        if (!contract.ngram_size || contract.ngram_size > PleHistoryHashContract::maximum_ngram) return {};
+        const auto count = static_cast<std::size_t>(contract.ngram_size - 1U);
+        std::array<std::uint32_t, PleHistoryHashContract::maximum_ngram - 1U> previous{};
+        if (position) {
+            const auto state = resolve_session_state(*resources.session_state_layout, *resources.session_state_memory,
+                SessionStateComponent::ngram_history);
+            if (state.storage != SessionStateStorage::host || !state.address || state.bytes < count * sizeof(std::uint32_t))
+                return {};
+            std::memcpy(previous.data(), reinterpret_cast<const void*>(state.address), count * sizeof(std::uint32_t));
+        } else std::fill_n(previous.begin(), count, contract.eos_token_id);
+        auto source = backend->paged_source();
+        const auto first = hash_ple_token(contract, pending, std::span(previous).first(count));
+        source->warm(std::span(first.row_ids).first(first.row_count));
+        return [source = std::move(source), contract, previous = first.next_context, count, next = 0U]
+            (std::uint32_t step, std::uint32_t token) mutable noexcept {
+            if (step != next) return;
+            try {
+                const auto hash = hash_ple_token(contract, token, std::span(previous).first(count));
+                source->warm(std::span(hash.row_ids).first(hash.row_count));
+                previous = hash.next_context;
+                ++next;
+            } catch (...) {} // speculative hints do not change the target path
+        };
+    } catch (...) { return {}; }
 }
 }
 struct HipMtpGreedyRuntime::Impl {
@@ -362,6 +398,7 @@ std::uint32_t HipMtpGreedyRuntime::draft_begin(const HipMtpTargetHiddenTicket& i
         if(seed.feedback) i.previous_feedback=seed;
         if(seed.position!=i.session->next_position || seed.token!=pending) seed={};
         i.mtp->begin_cycle(pending,initial,std::move(seed));
+        i.mtp->bind_draft_token_hint(paged_ple_draft_hint(i.resources, i.session->next_position, pending));
         begin_draft_proposal(i.draft,*i.session);
         host_phase_mark("1 begin cycle");
         // Persisted window costs: resolved before the first draft decision of the cycle (sampled sessions stay cold).

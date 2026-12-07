@@ -4,6 +4,7 @@
 // helpers. Model launchers only bind and launch.
 // The completion Summary of the union (hip_known_prefix_window check_completion): batches are each expert's pairs in
 // chunks of at most min(rows, 8); unique rows per expert from the pair lists.
+static_assert(kCohortOperatorMaxRows <= 128U);
 template <bool Wide>
 __global__ void exact_rows_summary_kernel(const std::uint32_t* offsets, const std::uint32_t* pairs, std::uint32_t experts,
     std::uint32_t top_k, std::uint32_t rows, std::uint32_t active, const std::uint32_t* status, q51_known_rows::Summary* s,
@@ -20,9 +21,14 @@ __global__ void exact_rows_summary_kernel(const std::uint32_t* offsets, const st
         if (!n) continue;
         touched_list[touched++] = e;
         if (n > maximum) maximum = n;
-        std::uint32_t seen = 0;
-        for (auto i = offsets[e]; i < offsets[e + 1U]; ++i) seen |= 1U << (pairs[i] / top_k);
-        const auto unique = static_cast<std::uint32_t>(__popc(seen));
+        std::uint64_t seen_lo = 0, seen_hi = 0;
+        for (auto i = offsets[e]; i < offsets[e + 1U]; ++i) {
+            const auto row = pairs[i] / top_k;
+            const auto bit = UINT64_C(1) << (row % 64U);
+            if (row < 64U) seen_lo |= bit;
+            else seen_hi |= bit;
+        }
+        const auto unique = static_cast<std::uint32_t>(__popcll(seen_lo) + __popcll(seen_hi));
         const auto bucket = Wide && unique > 8U ? 8U : unique;
         ++s->rows_per_expert_histogram[bucket - 1U];
         duplicates += n - unique;
@@ -58,17 +64,21 @@ __global__ __launch_bounds__(256) void exact_rows_gate_up_kernel(Addr<const std:
             if (wave_block_chunk<Kind>(in, weights, input_width, rows, chunk, lane, partial)) continue;
 #pragma unroll
             for (unsigned j = 0; j < 8U; ++j) {
-                const auto feature = chunk + 8U * lane + j;
+                const auto feature = wave_feature<Kind>(chunk, lane, j);
                 if (feature < input_width)
-                    partial[0][j] += load_activation(&in[feature]) * load_weight<Kind>(weights, input_width, row, feature);
+                    partial[0][j] += load_expert_activation<Kind>(in, feature) * load_weight<Kind>(weights, input_width, row, feature);
             }
         }
-        virtual256_tree(partial[0], lane);
+        wave_reduce_expert<Kind>(partial[0], lane);
         if (lane == 0U) slots.at(p / top_k, p % top_k)[role * output_width + out] = partial[0][0];
     }
 }
-// Pairs one wave of exact_rows_down_kernel can hold (rows x top_k); larger windows keep the per-row down launches.
-constexpr std::uint32_t kExactDownPairs = 128U;
+// Keep the narrow plan within 4 KiB of LDS. Wide windows can
+// use 16 KiB per block, covering all 64 rows for top-8 in one band.
+constexpr std::uint32_t kExactDownPairs = 512U;
+constexpr std::uint32_t exact_down_band_rows(std::uint32_t active, std::uint32_t top_k) noexcept {
+    return std::min(active, kExactDownPairs / top_k);
+}
 // Down of the window's (row, slot) pairs grouped by touched expert, on the same lists as the gate/up: one output row
 // per wave, the touched experts ascending and each expert's pairs in list order through
 // wave_rows_down_accumulate_kernel<1>'s leaf chains + tree, so each down weight row is read from DRAM once per window
@@ -78,19 +88,24 @@ template <WeightKind Kind, template <class> class Addr>
 __global__ __launch_bounds__(256) void exact_rows_down_kernel(Addr<const float> slots,
     Addr<const float> route_weights, std::uint32_t top_k, const void* weights, std::uint32_t intermediate_size,
     std::uint32_t hidden_size, const std::uint32_t* touched_list, const q51_known_rows::Summary* summary,
-    const std::uint32_t* offsets, const std::uint32_t* pairs, std::uint32_t active, Addr<float> accumulation,
+    const std::uint32_t* offsets, const std::uint32_t* pairs, std::uint32_t active, std::uint32_t band_rows, Addr<float> accumulation,
     const std::uint32_t* status) {
-    __shared__ float dots[8][kExactDownPairs];  // per wave; written and read by lane 0 only (no barrier)
+    extern __shared__ float band_dots[];
     if (*status != 0U) return;
     const auto lane = static_cast<std::uint32_t>(threadIdx.x) % 32U, wave = static_cast<std::uint32_t>(threadIdx.x) / 32U;
     const auto out = static_cast<std::uint32_t>(blockIdx.x) * 8U + wave;
     if (out >= hidden_size) return;  // wave-uniform
+    const auto band_begin = static_cast<std::uint32_t>(blockIdx.y) * band_rows;
+    const auto band_end = band_begin + band_rows < active ? band_begin + band_rows : active;
+    const auto pair_begin = band_begin * top_k, pair_end = band_end * top_k;
+    auto* const dots = band_dots + wave * band_rows * top_k;  // only lane 0 reads and writes this slice
     const auto touched = summary->touched;
     for (std::uint32_t t = 0; t < touched; ++t) {
         const auto expert = touched_list[t];
         const std::uint64_t rows[1] = {static_cast<std::uint64_t>(expert) * hidden_size + out};
         for (auto i = offsets[expert]; i < offsets[expert + 1U]; ++i) {
             const auto p = pairs[i];
+            if (p < pair_begin || p >= pair_end) continue;
             const float* intermediate = slots.at(p / top_k, 0U) + 2ULL * (p % top_k) * intermediate_size;
             float partial[1][8] = {};
             for (std::uint32_t chunk = 0; chunk < intermediate_size; chunk += 256U) {
@@ -104,14 +119,14 @@ __global__ __launch_bounds__(256) void exact_rows_down_kernel(Addr<const float> 
                 }
             }
             wave_reduce_expert<Kind>(partial[0], lane);
-            if (lane == 0U) dots[wave][p] = partial[0][0];
+            if (lane == 0U) dots[p - pair_begin] = partial[0][0];
         }
     }
     if (lane != 0U) return;
-    for (std::uint32_t r = 0; r < active; ++r) {
+    for (std::uint32_t r = band_begin; r < band_end; ++r) {
         const float* w = route_weights.at(r, 0U);
         float current = 0.0F;
-        for (std::uint32_t s = 0; s < top_k; ++s) current = current + dots[wave][r * top_k + s] * w[s];
+        for (std::uint32_t s = 0; s < top_k; ++s) current = current + dots[(r - band_begin) * top_k + s] * w[s];
         accumulation.at(r, 0U)[out] = current;
     }
 }

@@ -1048,7 +1048,7 @@ inline PagedPleAdmission resolve_paged_ple(const RequestedOptions& request) {
             throw std::invalid_argument("paged --ple-max-inflight-ios must be between 1 and 64");
         return {enabled,resident_reclaim,static_cast<unsigned>(limit)};
     }
-    return {enabled,resident_reclaim,0U};
+    return {enabled,resident_reclaim,enabled ? ple_paged_max_readers : 0U};
 }
 
 inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& request,

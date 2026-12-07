@@ -1573,8 +1573,11 @@ static int run_decode_entry(
         throw std::invalid_argument(refusal);
     const auto weight_pack = strix::qwen_packs::admit_qwen4_pack(info);
     const bool mixpack = strix::qwen_packs::declares_qwen4_mixpack(info);
-    if (mixpack && !weight_pack.pack)
-        throw std::invalid_argument("Qwen4 weight pack not admitted: " + weight_pack.reason);
+    if (mixpack) {
+        if (!weight_pack.pack) throw std::invalid_argument("Qwen4 weight pack not admitted: " + weight_pack.reason);
+        if (options.product_profile.profile != strix::profile::Name::turbo || options.baseline)
+            throw std::invalid_argument("Qwen4 mixed weight pack requires --profile turbo");
+    }
     if (!mixpack && !fused_rows.splits.empty()) {
         // Startup receipt of a published fused-layout file: the split census and the declared pack it matches.
         const auto pack = strix::qwen_packs::admit_qwen4_ud(info);
@@ -3074,6 +3077,7 @@ static int run_decode_entry(
     // Auto tries the same admission as =1, falling back silently to the warm path if setup cannot establish it.
     // Admitted runs retain =1's data path, credit, diagnostics and receipt (src/ple_reclaim.cpp).
     std::uint64_t paged_ple_interior_bytes = 0;
+    std::shared_ptr<strix::PagedPleSource> paged_ple_source;
     if (options.ple_paged) {
         const auto& table = strix::paged_ple_table(manifest);
         const auto index = static_cast<std::uint32_t>(&table - manifest.tensors.data());
@@ -3085,9 +3089,15 @@ static int run_decode_entry(
             registered.insert(registered.end(), other.begin(), other.end());
         }
         paged_ple_interior_bytes = strix::prepare_paged_ple_table(mapped, table, *binding, registered);
-        std::cerr << "ple-paged: file-cache rows, " << paged_ple_interior_bytes << " table bytes advised away\n";
+        paged_ple_source = std::make_shared<strix::PagedPleSource>(mapped_owner, table, *binding,
+            options.ple_paged_inflight_ios);
+        std::cerr << "ple-paged: " << paged_ple_source->reader() << ", " << paged_ple_interior_bytes
+                  << " table bytes advised away\n";
         optimization_profile_receipt += "  \"ple_paged_table_interior_bytes\":" +
             std::to_string(paged_ple_interior_bytes) + ",\n";
+        optimization_profile_receipt += "  \"ple_paged_reader\":\"" + std::string(paged_ple_source->reader()) + "\",\n";
+        optimization_profile_receipt += "  \"ple_paged_direct_cache_bytes\":" +
+            std::to_string(strix::ple_paged_cache_bytes) + ",\n";
     }
     const auto ple_reclaim_mode = options.ple_paged ? strix::ple_reclaim::Mode::off :
         strix::decode_cli::ple_reclaim_mode(options, residency_policy, graph_mode);
@@ -3628,10 +3638,10 @@ static int run_decode_entry(
         memory.state());
 
     strix::FileMappedPleEmbeddingLookupBackend
-        mapped_ple_embedding_lookup(options.ple_paged,options.ple_paged_inflight_ios);
+        mapped_ple_embedding_lookup(options.ple_paged,options.ple_paged_inflight_ios,paged_ple_source);
     // Only the explicit MTP request needs an independently retained PLE parent.
     auto mtp_mapped_ple_owner = options.mtp.enabled
-        ? std::make_shared<strix::FileMappedPleEmbeddingLookupBackend>(options.ple_paged,options.ple_paged_inflight_ios) : std::shared_ptr<strix::FileMappedPleEmbeddingLookupBackend>{};
+        ? std::make_shared<strix::FileMappedPleEmbeddingLookupBackend>(options.ple_paged,options.ple_paged_inflight_ios,paged_ple_source) : std::shared_ptr<strix::FileMappedPleEmbeddingLookupBackend>{};
     auto ple_turn = ple_reclaimer && options.mtp.enabled ? ple_reclaimer->begin_turn() : nullptr;
     if (mtp_mapped_ple_owner) mtp_mapped_ple_owner->bind_residency(ple_turn);
     MappedModelIoSource
@@ -4806,7 +4816,8 @@ static int run_decode_entry(
             std::shared_ptr<strix::PleEmbeddingLookupBackend> request_ple = options.planned_ple_io
                 ? std::static_pointer_cast<strix::PleEmbeddingLookupBackend>(std::make_shared<strix::PlannedPleEmbeddingLookupBackend>(
                     *retained_ple_source, planned_ple_policy, retained_ple_source))
-                : std::static_pointer_cast<strix::PleEmbeddingLookupBackend>(std::make_shared<strix::FileMappedPleEmbeddingLookupBackend>(options.ple_paged,options.ple_paged_inflight_ios));
+                : std::static_pointer_cast<strix::PleEmbeddingLookupBackend>(std::make_shared<strix::FileMappedPleEmbeddingLookupBackend>(
+                    options.ple_paged,options.ple_paged_inflight_ios,paged_ple_source));
             auto request_catalog = std::make_shared<strix::HipLauncherCatalog>(model, catalog_config);
             stack->parents = std::make_shared<strix::decode_cli::MtpDecodeTargetParents>(
                 request_experiment, request_catalog, std::move(request_ple), ple_history_hash_contract);

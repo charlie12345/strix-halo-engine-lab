@@ -415,9 +415,12 @@ template <class E> requires requires { E::kWaveRows; } inline constexpr bool kEp
 // scan: one CTA (8 waves) per value head; wave w owns value columns 16 w .. 16 w + 15 and holds S^T for them
 // (8 tiles, 64 FP32 per lane). Each chunk's operands are staged once in LDS from registers loaded during the previous
 // chunk; v is already conv'd in prep; z (row epilogues) is loaded late in the chunk. A wave is 32 consecutive threads.
-template <GdnRecurrentStorage Storage, bool B16, class Epilogue = RawCore>
-__global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6))) void scan_kernel(GdnPrefillRows rows, std::uint32_t count, float* state,
+template <GdnRecurrentStorage Storage, bool B16, class Epilogue = RawCore,
+    strix::RecurrentStateType State = strix::RecurrentStateType::f32>
+__global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6))) void scan_kernel(GdnPrefillRows rows, std::uint32_t count,
+    typename strix::attn_core::rstate::Codec<State>::Elem* state,
     std::uint32_t key_heads, Conv conv, Scratch in, Epilogue epilogue = {}) {
+    using Codec = strix::attn_core::rstate::Codec<State>;
     __shared__ __attribute__((aligned(16))) unsigned char qk_raw[2U * kC * kSQ * 2U];  // Qs | Ks, then O (FP32)
     __shared__ __attribute__((aligned(16))) _Float16 KTs[kD * kST];
     __shared__ __attribute__((aligned(16))) _Float16 Ts[kC * kST];
@@ -482,7 +485,7 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6))) void s
     for (unsigned kt = 0; kt < 8U; ++kt)
 #pragma unroll
         for (unsigned e = 0; e < 8U; ++e)
-            st[kt][e] = state[gwin::state_index<Storage>(head, 16U * kt + 2U * e + rh, col, kD)];
+            st[kt][e] = Codec::load(state[gwin::state_index<Storage>(head, 16U * kt + 2U * e + rh, col, kD)]);
     prefetch(0U);
     for (std::uint32_t c = 0; c < n; ++c) {
         const std::uint32_t first = c * kC, m = min(kC, count - first);
@@ -558,6 +561,14 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6))) void s
             for (unsigned e = 0; e < 8U; ++e) acc[e] = st[kt][e] * el;
 #pragma unroll
             for (unsigned s = 0; s < 2U; ++s) acc = wmma(frag(KTs + (16U * kt + l16) * kST + 16U * s), ub2[s], acc);
+            if constexpr (State != strix::RecurrentStateType::f32) {
+                // Every complete block has the same rounding boundary as an
+                // aligned call split. The final block narrows on store below.
+                if (c + 1U < n) {
+#pragma unroll
+                    for (unsigned e = 0; e < 8U; ++e) acc[e] = Codec::load(Codec::store(acc[e]));
+                }
+            }
             st[kt] = acc;
         }
         // O = W(P16, U16, seed e QS).
@@ -598,7 +609,7 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6))) void s
     for (unsigned kt = 0; kt < 8U; ++kt)
 #pragma unroll
         for (unsigned e = 0; e < 8U; ++e)
-            state[gwin::state_index<Storage>(head, 16U * kt + 2U * e + rh, col, kD)] = st[kt][e];
+            state[gwin::state_index<Storage>(head, 16U * kt + 2U * e + rh, col, kD)] = Codec::store(st[kt][e]);
 }
 
 // The new conv history: the BF16 inputs of rows count - 4 .. count - 1 (the old history below row 0); launched after
@@ -635,13 +646,15 @@ inline void enqueue_gdn_fp16_chunk_prep(const gdn_fp16_chunk::Scratch& scratch, 
     else if (conv.x16) launch.template operator()<true>();
     else launch.template operator()<false>();
 }
-template <GdnRecurrentStorage Storage, class Epilogue = gdn_fp16_chunk::RawCore>
-void enqueue_gdn_fp16_chunk_scan(const gdn_fp16_chunk::Scratch& scratch, GdnPrefillRows rows, std::uint32_t count, float* state,
+template <GdnRecurrentStorage Storage, class Epilogue = gdn_fp16_chunk::RawCore,
+    strix::RecurrentStateType State = strix::RecurrentStateType::f32>
+void enqueue_gdn_fp16_chunk_scan(const gdn_fp16_chunk::Scratch& scratch, GdnPrefillRows rows, std::uint32_t count, void* state,
     gdn_fp16_chunk::Conv conv, std::uint32_t key_heads, std::uint32_t value_heads, hipStream_t stream, Epilogue epilogue = {}) {
-    if (conv.x16) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(gdn_fp16_chunk::scan_kernel<Storage, true, Epilogue>), dim3(value_heads), dim3(256),
-        0, stream, rows, count, state, key_heads, conv, scratch, epilogue);
-    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(gdn_fp16_chunk::scan_kernel<Storage, false, Epilogue>), dim3(value_heads), dim3(256), 0,
-        stream, rows, count, state, key_heads, conv, scratch, epilogue);
+    auto* matrix = static_cast<typename strix::attn_core::rstate::Codec<State>::Elem*>(state);
+    if (conv.x16) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(gdn_fp16_chunk::scan_kernel<Storage, true, Epilogue, State>), dim3(value_heads), dim3(256),
+        0, stream, rows, count, matrix, key_heads, conv, scratch, epilogue);
+    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(gdn_fp16_chunk::scan_kernel<Storage, false, Epilogue, State>), dim3(value_heads), dim3(256), 0,
+        stream, rows, count, matrix, key_heads, conv, scratch, epilogue);
 }
 inline bool gdn_fp16_chunk_supported(std::uint32_t head_dim, std::uint32_t key_heads, std::uint32_t value_heads,
     const GdnPrefillRows& rows) {
@@ -653,8 +666,9 @@ inline bool gdn_fp16_chunk_supported(std::uint32_t head_dim, std::uint32_t key_h
 inline std::uint16_t* gdn_fp16_chunk_input16(hipStream_t stream, std::uint32_t rows, std::uint64_t width) {
     return static_cast<std::uint16_t*>(gdn_fp16_chunk::persistent_scratch(stream, 2U * rows * width, 1U));
 }
-template <GdnRecurrentStorage Storage, class Epilogue = gdn_fp16_chunk::RawCore>
-void launch_gdn_fp16_chunk_conv_fast(GdnPrefillRows rows, std::uint32_t count, float* state, std::uint16_t* conv_state,
+template <GdnRecurrentStorage Storage, class Epilogue = gdn_fp16_chunk::RawCore,
+    strix::RecurrentStateType State = strix::RecurrentStateType::f32>
+void launch_gdn_fp16_chunk_conv_fast(GdnPrefillRows rows, std::uint32_t count, void* state, std::uint16_t* conv_state,
     const void* conv_weights, SmallWeightKind conv_kind, std::uint32_t key_heads, std::uint32_t value_heads, float epsilon,
     hipStream_t stream, Epilogue epilogue = {}, const std::uint16_t* x16 = nullptr, std::uint64_t x16_stride = 0,
     std::uint64_t z_offset = 0, const std::uint16_t* projection_edges = nullptr) {
@@ -669,12 +683,12 @@ void launch_gdn_fp16_chunk_conv_fast(GdnPrefillRows rows, std::uint32_t count, f
     const Conv prep_conv = projection_edges ? Conv{conv_state, conv_weights, conv_kind, projection_edges, edge_width} : conv;
     enqueue_gdn_fp16_chunk_prep(scratch, rows, count, prep_conv, key_heads, value_heads, epsilon, stream, projection_edges != nullptr);
     if (projection_edges && x16 && scan_history_requested()) {
-        enqueue_gdn_fp16_chunk_scan<Storage>(scratch, rows, count, state, conv, key_heads, value_heads, stream,
+        enqueue_gdn_fp16_chunk_scan<Storage, ProjectedHistoryEpilogue<Epilogue>, State>(scratch, rows, count, state, conv, key_heads, value_heads, stream,
             ProjectedHistoryEpilogue<Epilogue>{epilogue, prep_conv, conv_state});
         if (hipGetLastError() != hipSuccess) throw std::runtime_error("GDN fp16 chunk: scan with history launch failed");
         return;
     }
-    enqueue_gdn_fp16_chunk_scan<Storage, Epilogue>(scratch, rows, count, state, conv, key_heads, value_heads, stream, epilogue);
+    enqueue_gdn_fp16_chunk_scan<Storage, Epilogue, State>(scratch, rows, count, state, conv, key_heads, value_heads, stream, epilogue);
     if (projection_edges) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, projected_conv_history_kernel, dim3(2U * key_heads + value_heads), dim3(128), 0, stream,
         rows, count, prep_conv, conv_state);
     else if (x16) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(conv_history_kernel<true>), dim3(2U * key_heads + value_heads), dim3(128), 0, stream,

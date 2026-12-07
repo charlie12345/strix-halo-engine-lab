@@ -442,6 +442,7 @@ struct HipMtpRuntime::Impl {
     // The draft chain in phases (chain() runs them in order; a cohort interleaves the phases of several
     // sessions, each on its own stream): begin, then per step launch and decide, then finish.
     // requested, depth, k, stop and policy: spec::MtpDraftChainSteps (include/strix/spec/mtp/mtp_depth_policy.hpp).
+    std::function<void(std::uint32_t, std::uint32_t)> draft_token_hint;
     struct ChainState : spec::MtpDraftChainSteps {
         float min_probability=0.0F;
         std::function<bool(std::span<const float>)> keep;
@@ -618,6 +619,7 @@ struct HipMtpRuntime::Impl {
                 if(!sampler || cs.device_draft) draft->wait_step(k,batch_stream?static_cast<void*>(batch_stream):owner->stream());
                 host_phase_mark("2w draft step wait");
                 if(ple_window_warm::enabled()) ple_window_warm::draft(k,draft->step_token(k)); // verify row k + 1
+                if (draft_token_hint && !sampler) draft_token_hint(k, draft->step_token(k));
             },[&](std::uint32_t k) {
                 if(cs.min_probability>0.0F && draft->probability(k)<cs.min_probability) return false;
                 if(cs.keep) {
@@ -709,7 +711,10 @@ struct HipMtpRuntime::Impl {
             }
             auto tokens=draft->read(cs.k);
             tokens.resize(depth);
-            for(std::uint32_t k=0;k<depth;++k) ple_window_warm::draft(k,tokens[k]); // rows not warmed per step
+            for(std::uint32_t k=0;k<depth;++k) {
+                ple_window_warm::draft(k,tokens[k]); // rows not warmed per step
+                if (draft_token_hint) draft_token_hint(k, tokens[k]);
+            }
             probabilities.resize(depth);runner_ups.resize(depth);
             for(std::uint32_t k=0;k<depth;++k) {probabilities[k]=draft->probability(k);runner_ups[k]=draft->runner_up_probability(k);}
             // STRIX_MTP_DRAFT_LOG=1: every proposal (chain start position, step, token, probability bits and
@@ -1505,6 +1510,9 @@ void HipMtpRuntime::draft_batch_launch(std::span<HipMtpRuntime* const> rows,void
 bool HipMtpRuntime::propose_chain_launch_step() {return impl_->chain_launch_step();}
 bool HipMtpRuntime::propose_chain_after_step() {return impl_->chain_after_step();}
 std::vector<std::uint32_t> HipMtpRuntime::propose_chain_finish() {return impl_->chain_finish();}
+void HipMtpRuntime::bind_draft_token_hint(std::function<void(std::uint32_t, std::uint32_t)> hint) {
+    impl_->draft_token_hint = std::move(hint);
+}
 void HipMtpRuntime::enqueue_resident_fixed_chain() {impl_->enqueue_resident_fixed_chain();}
 HipMtpResidentDraft HipMtpRuntime::propose_chain_resident() {return impl_->chain_resident();}
 std::vector<std::uint32_t> HipMtpRuntime::propose_chain_finish_joined() {return impl_->chain_finish(true);}

@@ -4358,7 +4358,7 @@ void enqueue_gdn_prefill_core_rows(const std::vector<std::array<GdnKnownWindowRo
     const auto count = static_cast<std::uint32_t>(tiles.size() * 8U);
     // The FAST chunked route replaces conv + recurrence + norm after the gates: no fused qpf2k core.
     const bool fp16_chunk = gdn_fp16_chunk_enabled(first, strided);
-    if (fp16_chunk) refuse_non_f32_state(config, "STRIX_QPF2K_GDN_FP16_CHUNK");
+    if (fp16_chunk && config.model.recurrent_state != RecurrentStateType::f32) qpf2k &= ~5U;
     if (qpf2k & 5U) refuse_non_f32_state(config, "STRIX_QPF2K_GDN");  // cols (1) and fused core (4) read the state as FP32
     if (fp16_chunk) qpf2k &= ~4U;
     // STRIX_GDN_DECAY_INPUT_HEADS: beta/alpha outputs per gates block (1|2|4, default 2; must divide the head count).
@@ -4703,8 +4703,11 @@ void enqueue_gdn_prefill_core_rows(const std::vector<std::array<GdnKnownWindowRo
         if (config.recurrent_storage == GdnRecurrentStorage::value_key)
             launch_gdn_fp16_chunk_conv_fast<GdnRecurrentStorage::value_key>(strided, count, matrix, conv_state, conv_w, conv_kind,
                 first.key_heads, first.value_heads, config.model.gdn_qk_l2_epsilon, stream, epilogue, x16, x16_width, z_offset, projection_edges);
-        else launch_gdn_fp16_chunk_conv_fast<GdnRecurrentStorage::key_value>(strided, count, matrix, conv_state, conv_w, conv_kind,
-            first.key_heads, first.value_heads, config.model.gdn_qk_l2_epsilon, stream, epilogue, x16, x16_width, z_offset, projection_edges);
+        else with_state_type(config.model.recurrent_state, [&](auto type) {
+            launch_gdn_fp16_chunk_conv_fast<GdnRecurrentStorage::key_value, GdnFp16NormEpilogue, decltype(type)::value>(
+                strided, count, matrix, conv_state, conv_w, conv_kind, first.key_heads, first.value_heads,
+                config.model.gdn_qk_l2_epsilon, stream, epilogue, x16, x16_width, z_offset, projection_edges);
+        });
         if (gdn_fp16_chunk::revision() == 3U)
             qpf2k_gdn_witness(x16 ? (epilogue.core16 ? "recurrence qwen-gdn-fp16-chunk rev 3 (BF16 rows, factored prep + staged scan + norm/CORE16)"
                                                    : "recurrence qwen-gdn-fp16-chunk rev 3 (BF16 rows, factored prep + staged scan + norm)")
@@ -5000,10 +5003,11 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
     static const bool rows_env = strix::envcfg::flag("STRIX_GDN_PREFILL_ROWS", true);
     static const bool check = strix::envcfg::flag("STRIX_GDN_PREFILL_CHECK", false);
     const auto input_stride = gdn_prefill_input_stride(tiles);
-    // Packed matrices use the typed tile core with one rounding boundary per token.
-    const bool rows = config.model.recurrent_state == RecurrentStateType::f32 &&
-        rows_env && input_stride && gdn_prefill_rows_shape(first, strided, count);
     static const bool qpf2k_check = strix::envcfg::flag("STRIX_QPF2K_GDN_CHECK", false);
+    const bool eligible_rows = rows_env && input_stride && gdn_prefill_rows_shape(first, strided, count);
+    // Packed matrices use the typed scalar core unless the typed WMMA scan is selected.
+    const bool rows = eligible_rows && (config.model.recurrent_state == RecurrentStateType::f32 ||
+        (!check && !qpf2k_check && gdn_fp16_chunk_enabled(first, strided)));
     // FAST route qwen-gdn-fp16-chunk on the row path: the tiled input projection writes BF16 rows for it.
     const bool fp16_chunk = rows && gdn_fp16_chunk_enabled(first, strided);
     const bool fast16 = fp16_chunk && !check && !qpf2k_check;
@@ -5035,7 +5039,7 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
             if (q8_rows::tiled::supports_prefill_operand(in16, count, code_epoch)) {
                 using namespace gdn_fp16_chunk;
                 hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
-                if (projection_conv_requested() && config.model.recurrent_state == RecurrentStateType::f32 &&
+                if (projection_conv_requested() &&
                     first.conv_width == (2U * first.key_heads + first.value_heads) * kD &&
                     first.value_width == first.value_heads * kD &&
                     hipStreamIsCapturing(stream, &capture) == hipSuccess && capture == hipStreamCaptureStatusNone) {

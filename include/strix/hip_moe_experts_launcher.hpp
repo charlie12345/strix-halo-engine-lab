@@ -202,6 +202,7 @@ struct Case {
     std::uint32_t top_k = 0;
     bool bf16_input = false;
     bool pair = false;  // STRIX_QWEN_MOE_WAVE_PAIR arm: two output rows per wave
+    std::uint32_t window_rows = 0;
 };
 struct Result {
     std::uint64_t gate_up_bytes = 0;

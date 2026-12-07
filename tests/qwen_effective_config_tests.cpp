@@ -4452,8 +4452,8 @@ int main(int argc, char** arguments) {
         paged.options.http_serve = true;
         paged.environment.erase(ple_paged_switch);
         auto resident = resolve_paged_ple(paged);
-        expect(resident.enabled && resident.resident_reclaim && resident.inflight_ios == 0U,
-            "explicit resident reclamation admits paging with the incumbent automatic reader limit");
+        expect(resident.enabled && resident.resident_reclaim && resident.inflight_ios == ple_paged_max_readers,
+            "explicit resident reclamation admits paging with the direct reader limit");
         paged.options.supplied_options.emplace("--ple-max-inflight-ios");
         paged.options.ple_max_inflight_ios = 12U;
         resident = resolve_paged_ple(paged);

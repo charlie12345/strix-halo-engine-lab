@@ -15,6 +15,9 @@ struct RuntimeTensorBinding;
 
 inline constexpr char ple_paged_switch[] = "STRIX_PLE_PAGED";
 inline constexpr unsigned ple_paged_max_readers = 64U;
+inline constexpr std::uint64_t ple_paged_page_bytes = 4096U;
+inline constexpr std::uint64_t ple_paged_cache_pages = 512U;
+inline constexpr std::uint64_t ple_paged_cache_bytes = ple_paged_page_bytes * ple_paged_cache_pages;
 
 // STRIX_PLE_IO_STATS=1: the paged readers count their row copies (each copy is the page-fault IO
 // of a cold row) and the callers' waits, and print one "ple-paged-io/v1" line on stderr at exit.

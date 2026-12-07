@@ -14,12 +14,33 @@
 #include <cstddef>
 #include <cstdint>
 #include <future>
+#include <functional>
 #include <memory>
 #include <span>
 #include <stdexcept>
 #include <vector>
 
 namespace strix {
+
+class MappedModelFile;
+
+// One bounded O_DIRECT cache per immutable PLE table, shared by every resident slot.
+class PagedPleSource {
+public:
+    PagedPleSource(std::shared_ptr<const MappedModelFile>, const ManifestTensor&, const RuntimeTensorBinding&,
+        unsigned inflight_ios);
+    ~PagedPleSource();
+    PagedPleSource(const PagedPleSource&) = delete;
+    PagedPleSource& operator=(const PagedPleSource&) = delete;
+    void source(std::uintptr_t table, std::uint64_t generation, std::span<const std::uint64_t> rows,
+        const std::function<void()>& copy);
+    void read_row(std::uint64_t row, std::span<std::byte> destination) const;
+    void warm(std::span<const std::uint64_t> rows) noexcept;
+    [[nodiscard]] const char* reader() const noexcept;
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
 
 struct PleHistoryHashContract {
     static constexpr std::size_t maximum_heads = 32;
@@ -92,7 +113,8 @@ class FileMappedPleEmbeddingLookupBackend final
 public:
     FileMappedPleEmbeddingLookupBackend();   // out of line: the helper type is complete only in ple_embedding_lookup.cpp
     // Prompt staging already spreads independent token rows across workers.
-    explicit FileMappedPleEmbeddingLookupBackend(bool page_heads, unsigned inflight_ios = 0);
+    explicit FileMappedPleEmbeddingLookupBackend(bool page_heads, unsigned inflight_ios = 0,
+        std::shared_ptr<PagedPleSource> paged_source = {});
     // The mapping owner must outlive the backend or finish/cancel of its lookup.
     // Destruction drains workers before returning to that owner.
     ~FileMappedPleEmbeddingLookupBackend() override;
@@ -106,6 +128,7 @@ public:
         residency_ = std::move(turn);
     }
     [[nodiscard]] auto residency() const { return residency_; }
+    [[nodiscard]] const auto& paged_source() const noexcept { return paged_source_; }
     [[nodiscard]] unsigned paged_inflight_ios() const noexcept { return inflight_ios_; }
     void bind_prompt_source(std::shared_ptr<const ple_reclaim::DirectPageCache::View> view,
         std::uintptr_t table, std::uint64_t offset) {
@@ -162,6 +185,7 @@ private:
     Pending pending_;
     std::unique_ptr<PreissueWorker> preissue_;
     std::shared_ptr<PagedRead> paged_read_;
+    std::shared_ptr<PagedPleSource> paged_source_;
     bool page_heads_ = false;
     unsigned inflight_ios_ = 0;
     bool preissue_route_ = false;

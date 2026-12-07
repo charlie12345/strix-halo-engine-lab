@@ -68,7 +68,8 @@ public:
     struct TestRing { int setup_errno; bool emulate; };
     using Read = std::function<std::int64_t(int, void*, std::size_t, std::uint64_t)>;
     DirectPageCache(int owned_fd, std::uint64_t file_bytes, std::uint64_t page,
-        std::uint64_t capacity, Read test_read = {}, TestRing test_ring = {0, false}, bool credit_only = false);
+        std::uint64_t capacity, Read test_read = {}, TestRing test_ring = {0, false}, bool credit_only = false,
+        unsigned max_inflight = 512U);
     ~DirectPageCache();
     DirectPageCache(const DirectPageCache&) = delete;
     DirectPageCache& operator=(const DirectPageCache&) = delete;

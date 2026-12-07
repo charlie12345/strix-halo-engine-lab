@@ -2718,7 +2718,7 @@ static bool gather_staged_rows(std::byte* staging, std::uint64_t stride, std::ui
     std::uint64_t row_bytes, TensorPair table, std::uint64_t* majflt,
     const ple_reclaim::Prefetcher::PromptSource* source = nullptr,
     const std::shared_ptr<ple_reclaim::ResidencyManager::Turn>& turn = {},
-    std::size_t worker_limit = 0, bool allow_raw = false) {
+    std::size_t worker_limit = 0, bool allow_raw = false, const std::shared_ptr<PagedPleSource>& paged_source = {}) {
     if (!heads || heads > PleHistoryHashContract::maximum_heads || row_ids.size() % heads || heads * row_bytes > stride)
         throw std::invalid_argument("PLE staged gather geometry is invalid");
     const auto rows = row_ids.size() / heads;
@@ -2727,7 +2727,8 @@ static bool gather_staged_rows(std::byte* staging, std::uint64_t stride, std::ui
     const auto workers = worker_limit ? worker_limit
         : static_cast<std::size_t>(std::min(8U, std::max(1U, std::thread::hardware_concurrency())));
     std::vector<std::exception_ptr> errors(workers);
-    if (((allow_raw && prefill_ple_raw_gpu()) || prefill_ple_dedup_iq4()) && !source && !turn && table.manifest->ggml_type == 20U) {
+    if (((allow_raw && prefill_ple_raw_gpu()) || prefill_ple_dedup_iq4()) && !source && !turn && !paged_source &&
+        table.manifest->ggml_type == 20U) {
         const std::vector<std::uint64_t> ids(row_ids.begin(), row_ids.end());
         const PleEmbeddingLookupRequest lookup{ids, row_bytes, table.manifest, table.runtime};
         const std::span<std::byte> destination(staging, static_cast<std::size_t>(rows * stride));
@@ -2745,7 +2746,10 @@ static bool gather_staged_rows(std::byte* staging, std::uint64_t stride, std::ui
     std::vector<std::uint64_t> faults(workers, 0);
     const auto gather = [&](std::size_t worker) {
         try {
-            FileMappedPleEmbeddingLookupBackend local(false); // The block already partitions its token rows.
+            // Staging is ahead of the consumer. Its direct reads let demand work take priority.
+            std::optional<ple_reclaim::DirectReadScope> background;
+            if (paged_source) background.emplace(true);
+            FileMappedPleEmbeddingLookupBackend local(false, 0U, paged_source);
             local.bind_residency(turn);
             if (source) local.bind_prompt_source(source->view, source->table, source->offset);
             std::array<std::uint64_t, PleHistoryHashContract::maximum_heads> ids{};
@@ -3217,7 +3221,8 @@ bool HipPleKnownWindow::stage_serve(std::span<const ExecutionDispatchContext> ro
     const char* copy=::strix::levers::raw("STRIX_MODEL_COPY_ALL");
     if(copy && copy[0] && copy[0]!='0') return false;
     auto* backend=dynamic_cast<FileMappedPleEmbeddingLookupBackend*>(rows[0].resources->ple_embedding_lookup);
-    if(!backend || backend->residency() || (rows[0].resources->ple_prefetch && rows[0].resources->ple_prefetch->active)) return false;
+    if(!backend || backend->residency() ||
+        (rows[0].resources->ple_prefetch && rows[0].resources->ple_prefetch->active)) return false;
     const auto prepared=w.prepare(rows);
     const auto& p=prepared[0];
     if(p.tensors.table.manifest->residency!=ResidencyPolicy::file_backed_candidate ||
@@ -3260,13 +3265,13 @@ bool HipPleKnownWindow::stage_serve(std::span<const ExecutionDispatchContext> ro
         }
         st.thread=std::thread([&st,destination=w.staging[st.slot],event=w.released[st.slot],
             wait=w.recorded[st.slot],stride=w.stride,table=p.tensors.table,
-            hash_rows=std::move(hash_rows), tokens=std::move(tokens)]() mutable {
+            hash_rows=std::move(hash_rows), tokens=std::move(tokens), paged_source=backend->paged_source()]() mutable {
             try {
                 if (!tokens.empty()) hash_rows([&](std::size_t r) { return tokens[r]; });
                 const auto t0=std::chrono::steady_clock::now();
                 if(wait) check_hip(hipEventSynchronize(event),"PLE serve staged slot reuse");
                 st.raw = gather_staged_rows(destination, stride, st.first, st.row_ids, st.heads, st.row_bytes,
-                    table, &st.majflt, nullptr, {}, st.workers, true);
+                    table, &st.majflt, nullptr, {}, st.workers, true, paged_source);
                 st.ns=static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now()-t0).count());
             } catch(...) { st.error=std::current_exception(); }
@@ -3359,6 +3364,7 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
     // gathered by up to 8 threads, each with its own stateless file-mapped backend.
     static const std::uint64_t mapped_identity = FileMappedPleEmbeddingLookupBackend{false}.implementation_identity();
     auto* const mapped_backend = dynamic_cast<FileMappedPleEmbeddingLookupBackend*>(&backend);
+    const auto paged_source = mapped_backend ? mapped_backend->paged_source() : nullptr;
     const auto source_turn = mapped_backend ? mapped_backend->residency() : nullptr;
     const bool leased_prompt = source_turn && w.prefill && source_turn->prompt();
     const bool leased_verify = source_turn && !w.prefill;
@@ -3459,7 +3465,7 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
         std::vector<std::exception_ptr> errors(workers);
         const auto gather = [&](std::size_t worker) {
             try {
-                FileMappedPleEmbeddingLookupBackend local(!w.prefill && page_ple,override_limit);
+                FileMappedPleEmbeddingLookupBackend local(!w.prefill && page_ple,override_limit,paged_source);
                 local.bind_residency(source_turn);
                 if (source.view) local.bind_prompt_source(source.view, source.table, source.offset);
                 for (std::size_t i = worker; i < deferred.size(); i += workers) {
@@ -3512,7 +3518,7 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
     } else if (!deferred.empty()) {
         bool gathered = false;
         const bool raw_gpu = w.prefill && prefill_ple_raw_gpu();
-        if (w.prefill && (raw_gpu || prefill_ple_dedup_iq4()) && deferred.size() == rows.size() &&
+        if (w.prefill && !paged_source && (raw_gpu || prefill_ple_dedup_iq4()) && deferred.size() == rows.size() &&
             prepared[0].tensors.table.manifest->ggml_type == 20U) {
             const auto table = prepared[0].tensors.table;
             const auto heads = w.hashes[0].row_count;

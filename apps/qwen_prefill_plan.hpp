@@ -243,6 +243,11 @@ inline PrefillRequirements compile_prompt_requirements(const Options& options,
     // participates in every GTT formula. Split named owners without charging twice.
     account_qwen_router_bf16(result, manifest, options.qwen_router_bf16, full_owners);
     account_qwen_onfly_i4(result, manifest, options.turbo, full_owners);
+    if (options.ple_paged) {
+        result.runtime_payload = add(result.runtime_payload, ple_paged_cache_bytes);
+        if (full_owners) result.owners["ple_paged_direct_cache"] = ple_paged_cache_bytes;
+        result.organization.emplace("ple_paged_direct_cache_bytes", ple_paged_cache_bytes);
+    }
     if(mtp_prompt_phase_separation(options)) result.organization.emplace("mtp_prompt_phase_separation",1U);
     if (registered_mtp) result.registered_plan=registered;
     if(mtp_pool) result.organization.emplace("qsa_mtp_pool_bytes",mtp_pool);

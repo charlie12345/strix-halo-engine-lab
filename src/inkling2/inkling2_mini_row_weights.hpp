@@ -167,6 +167,10 @@ public:
         if (register_b_images != 0U)
             std::cerr << " attention_kernel " << lowprec::w6::kRegisterBIdentity << " bound " << register_b_images;
 #if !defined(__HIPCC__)
+        // Fixed INT8 head: the body of its rows above kTensorW8A16MaxRows (row band when bound, else the staged tile).
+        if (head && head_policy.fixed_int8() &&
+            head_policy.activation == lowprec::TensorActivationPolicy::fixed_int8)
+            std::cerr << " head_wide_body " << (head->band_bound() ? lowprec::kTensorW8A8BandIdentity : "tile-32x32");
         if (head_policy.banded_cuda()) {
             if (head_policy.retain_bf16())
                 std::cerr << " head_w8a8_rows " << lowprec::kTensorW8A16MaxRows + 1U << '-'

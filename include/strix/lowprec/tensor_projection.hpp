@@ -165,6 +165,20 @@ inline constexpr unsigned kTensorW8A8BandCols = 64U;
 inline constexpr unsigned kTensorW8A8BandMinRows = 32U;
 inline constexpr unsigned kTensorW8A8BandMaxRows = 128U;
 
+// Which images may run the row band above kTensorW8A16MaxRows rows. A by-rows image with 8-bit wide activations binds
+// it only under the TURBO band lever: its wide rows leave the W8A16 body, so the bits change. A fixed INT8 image
+// (the fixed W8A8 head) binds it in every tier: its wide rows already run the 32 x 32 staged W8A8 tile, whose INT32
+// chain and scale epilogue the band repeats (tests/cuda_core/row_weight_mma_cuda.cu: bitwise at 17..512 rows), so the
+// band only stages one weight panel for up to 128 rows instead of streaming the whole image once per 32 rows.
+enum class TensorW8A8BandBind : std::uint8_t { none, turbo_lever, always };
+[[nodiscard]] constexpr TensorW8A8BandBind tensor_w8a8_band_bind(TensorActivationPolicy policy,
+                                                                 TensorActivation wide) noexcept {
+    if (wide == TensorActivation::bf16) return TensorW8A8BandBind::none;
+    if (policy == TensorActivationPolicy::by_rows) return TensorW8A8BandBind::turbo_lever;
+    return policy == TensorActivationPolicy::fixed_int8 && wide == TensorActivation::int8_row
+        ? TensorW8A8BandBind::always : TensorW8A8BandBind::none;
+}
+
 [[nodiscard]] constexpr unsigned tensor_w8a8_band_rows(std::size_t rows, std::size_t outputs, unsigned units) noexcept {
     unsigned band = rows <= kTensorW8A8BandMinRows ? kTensorW8A8BandMinRows :
         rows <= 2U * kTensorW8A8BandMinRows ? 2U * kTensorW8A8BandMinRows : kTensorW8A8BandMaxRows;

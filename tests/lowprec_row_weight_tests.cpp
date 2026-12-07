@@ -222,6 +222,20 @@ void tensor_projection_capabilities() {
                 lp::tensor_projection_activation(i8, rows, false, lp::TensorActivationPolicy::fixed_bf16) == small,
                 "resident activation policies bind one operand type across all widths");
     }
+    // Row band bind rule: a fixed INT8 image binds it in every tier (same bits as its staged tile), a by-rows 8-bit
+    // image only under the TURBO lever, a BF16-wide or fixed A16 image never.
+    {
+        using enum lp::TensorW8A8BandBind;
+        using P = lp::TensorActivationPolicy;
+        static_assert(lp::tensor_w8a8_band_bind(P::fixed_int8, i8) == always);
+        static_assert(lp::tensor_w8a8_band_bind(P::fixed_int8, small) == none);
+        static_assert(lp::tensor_w8a8_band_bind(P::fixed_int8, f8) == none);
+        static_assert(lp::tensor_w8a8_band_bind(P::by_rows, i8) == turbo_lever &&
+                      lp::tensor_w8a8_band_bind(P::by_rows, f8) == turbo_lever);
+        static_assert(lp::tensor_w8a8_band_bind(P::by_rows, small) == none &&
+                      lp::tensor_w8a8_band_bind(P::fixed_bf16, i8) == none &&
+                      lp::tensor_w8a8_band_bind(P::fixed_bf16, small) == none);
+    }
     // Grouped prefill: a by_rows class is group-safe only when it does not change with the call height.
     const auto hip_w6 = lp::tensor_w8a8_activation(lp::TensorWeight::w6_group32, lp::capabilities(lp::Device::gfx1151), 2304U);
     require(hip_w6 == small && lp::tensor_projection_activation_rows_invariant(hip_w6, lp::kTensorW8A8MaxRows) &&

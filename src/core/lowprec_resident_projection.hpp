@@ -264,6 +264,9 @@ public:
         image->wide_activation_ = wide;
         image->activation_policy_ = policy;
         image->short_w8a8_rows_ = short_w8a8_rows;
+        // A fixed INT8 image runs its wide rows on the shared row band in every tier: same bits as its staged tile
+        // (tensor_w8a8_band_bind); an unbound band keeps the tile.
+        if (tensor_w8a8_band_bind(policy, wide) == TensorW8A8BandBind::always) image->bind_w8a8_band(device);
         return image;
     }
 
@@ -271,14 +274,15 @@ public:
         return tensor_projection_activation(wide_activation_, rows, native_fp8_attention_, activation_policy_);
     }
 
-    // TURBO W8A8 row band (W8A8 lever value kTensorW8A8BandValue): rows above kTensorW8A16MaxRows of a by-rows image
-    // whose wide activation is 8-bit run the shared row-band body; narrower rows keep their bound bodies.
+    // Row band: rows above kTensorW8A16MaxRows of a by-rows image whose wide activation is 8-bit (TURBO W8A8 lever value
+    // kTensorW8A8BandValue) or of a fixed INT8 image (bound at load) run the shared row-band body; narrower rows keep
+    // their bound bodies.
     bool bind_w8a8_band([[maybe_unused]] const Device& device) {
 #if defined(__HIPCC__)
         return false;
 #else
-        if (wide_activation_ == TensorActivation::bf16 || activation_policy_ != TensorActivationPolicy::by_rows)
-            return false;
+        if (tensor_w8a8_band_bind(activation_policy_, wide_activation_) == TensorW8A8BandBind::none) return false;
+        if (band_launch_) return true;
         const auto operand = format_ == TensorWeight::int8_row ? int8_row_weight : e4m3_row_weight;
         if (body::prepare_row_weight_band(operand, inputs_, device.units, launch_.pdl || wide_launch_.pdl,
                                           band_launch_) != success)

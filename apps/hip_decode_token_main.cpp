@@ -4839,7 +4839,7 @@ static int run_decode_entry(
                 return verifier;
             };
         };
-        // Each further request of the cohort and batched routes: its own state memory and serial scratch, PLE
+        // Each further request of the cohort and batched routes: its own state memory, PLE
         // backend and prefetch, launch plan and session over the same mapped model, manifest and layout; on the
         // tiled prompt also its own tiled prefill backends (over the shared prefill arenas) and prefix cache view.
         struct CohortStack {
@@ -4860,11 +4860,14 @@ static int run_decode_entry(
             std::optional<strix::ExecutionMemoryBinding> prefill_scratch;
             strix::ExecutionRuntimeResources prefill_resources;
         };
+        const bool pooled_serial = strix::decode_cli::mtp_serial_scratch_pool(options);
         const auto make_stack = [&] {
             auto stack = std::make_unique<CohortStack>();
             stack->memory = std::make_shared<strix::RuntimeExecutionMemoryOwner>(
-                strix::RuntimeExecutionMemoryOwner::allocate(compiled, state_layout, allocator_owner, generations));
-            strix::initialize_hip_fresh_runtime_memory(stack->memory->scratch(), stack->memory->state());
+                pooled_serial ? strix::RuntimeExecutionMemoryOwner::allocate_with_serial_scratch(
+                    compiled, state_layout, memory_owner, generations)
+                : strix::RuntimeExecutionMemoryOwner::allocate(compiled, state_layout, allocator_owner, generations));
+            strix::initialize_hip_fresh_runtime_memory(*stack->memory);
             auto request_experiment = std::make_shared<HipDecodeExperimentResources>(
                 mapped_owner, model_owner, allocator_owner, stack->memory, manifest, tensor_access, state_layout);
             // One manifest, access plan and layout object for every request: cohort windows
@@ -4990,7 +4993,7 @@ static int run_decode_entry(
             tiled.reset_state = [slot_memory = stack.memory,cache=stack.cache.get()] {
                 check_hip(hipDeviceSynchronize(), "batched MTP slot reset fence");
                 if(cache) cache->before_target_reset();
-                strix::initialize_hip_fresh_runtime_memory(slot_memory->scratch(), slot_memory->state());
+                strix::initialize_hip_fresh_runtime_memory(*slot_memory);
             };
             tiled.reset_prefill_memory = [known_prefix_memory,known_tail_memories] {
                 known_prefix_memory->reset_cancelled_prefill();
@@ -5061,7 +5064,7 @@ static int run_decode_entry(
             // Same allocation equation used by the device-free deployment compiler.
             const auto external=qwen_prefill_external_memory(options,model);
             auto estimate = http_slot_retained_bytes(state_layout.device_total_bytes, state_layout.host_total_bytes,
-                compiled.arena.total_bytes, slot_metadata, std::max(external.host,external.device));
+                pooled_serial ? 0U : compiled.arena.total_bytes, slot_metadata, std::max(external.host,external.device));
             auto fixed_headroom = options.known_prefill_headroom_explicit ? options.known_prefill_host_headroom : UINT64_C(4) << 30U;
             if (deployment.plan) fixed_headroom = std::max(fixed_headroom,
                 add(deployment.plan->ranks.at(0).margin_bytes, options.session_ram_bytes));
@@ -5076,10 +5079,13 @@ static int run_decode_entry(
             const auto before = observe();
             std::optional<strix::serve::MemoryCensus> census_after_load;
             if (serve_census_on) {
+                const auto* kv = strix::find_session_state_allocation(state_layout, strix::SessionStateComponent::attention_kv);
                 census_after_load = serve_census("after_load", {{"registered", model_residency.registered_bytes()},
                     {"registered_locked", model_residency.registered_locked_bytes()},
                     {"charged_unlocked_registered", unlocked_registered}, {"charged_reserved_table", reserved_table_bytes},
-                    {"charged_headroom", headroom}, {"slot_estimate", estimate}});
+                    {"charged_headroom", headroom}, {"slot_estimate", estimate},
+                    {"serial_scratch_arenas", pooled_serial ? 1U : 0U},
+                    {"serial_scratch_bytes", compiled.arena.total_bytes}, {"slot_attention_kv_bytes", kv ? kv->bytes : 0U}});
                 if (census_before_load)
                     std::cerr << strix::serve::format_census_delta(*census_before_load, *census_after_load) << '\n';
             }

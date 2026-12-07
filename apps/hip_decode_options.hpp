@@ -2486,6 +2486,14 @@ inline std::string yarn_route_refusal(const Options& o) {
 inline std::uint64_t ordinary_http_batch_slots(const Options& options) {
     return options.http_serve && !options.session_live_control ? options.http_batch : 0U;
 }
+// The tiled MTP driver runs R1 targets to completion one at a time in both
+// entry points. Prompt and verify windows have their own arenas.
+inline bool mtp_serial_scratch_pool(const Options& o) {
+    return o.product_profile.profile == profile::Name::exact && !o.baseline &&
+        o.rotary.mode() == RotaryMode::native && mtp_tiled_prompt(o) &&
+        (ordinary_http_batch_slots(o) || !o.mtp.cohort.empty()) &&
+        strix::envcfg::flag("STRIX_MTP_SERIAL_SCRATCH_POOL", true);
+}
 // STRIX_BATCH_PROMPT_SMALL=1 opts in (HTTP batch runners and CLI cohorts). Default off: under several queued long
 // prompts tail-size units delayed first tokens (TTFT p50 +37 % at 4, +60 % at 8 concurrent 8.5K prompts).
 inline bool batch_prompt_small(const Options&) {

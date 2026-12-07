@@ -508,6 +508,7 @@ term. Two opt-in switches, both off by default (slot counts and outputs are unch
 | Switch | Effect |
 |---|---|
 | `STRIX_SERVE_CENSUS=1` | With `--http-serve`, prints `serve-census point=before_load\|after_load\|probe` lines to stderr: host total/available, device-visible limit/used/free, kernel counters (`MemFree`, `Cached`, `Shmem`, `AnonPages`, `Mapped`, `Unevictable`, `Mlocked`, slab), the process (`self_VmRSS`, `self_RssAnon`, `self_RssFile`, `self_RssShmem`, `self_VmLck`, `self_VmPin`), registered model bytes and what the slot fit charged. `serve-census-delta` lines give the signed change between points, and one `serve-capacity` line gives the slot count each pool allows and the limiting term. All values are bytes. Use it to see where host memory goes between startup and the slot probe. |
+| `STRIX_MTP_SERIAL_SCRATCH_POOL=0` | Restores one serial arena per slot for native-rotary EXACT tiled MTP cohorts and HTTP batching. The default runs synchronous R1 forwards on the primary serial stream and arena. Each slot retains its own persistent state and window storage. The census reports the pooled serial arena and its byte size. |
 | `STRIX_SERVE_SLOT_EXACT=1` | Charges the prompt tap buffers a slot really allocates (one, or two with `STRIX_PREFILL_PIPE` bit 1) instead of always two. The measured probe and the headroom rule still bound the slot count. Not yet qualified on device. |
 
 For a configured prefix cache, omitted `--prefix-cache-block-rows` selects 1024 when it divides T.

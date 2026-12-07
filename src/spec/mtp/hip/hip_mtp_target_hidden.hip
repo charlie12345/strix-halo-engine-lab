@@ -88,6 +88,7 @@ struct HipMtpTargetHidden::Impl {
     std::shared_ptr<const HipModelResidency> weights;
     std::shared_ptr<HipRuntimeAllocator> allocator;
     std::shared_ptr<HipSetupQuiescenceGuard> guard;
+    std::shared_ptr<const HipMtpTargetHidden> serial_stream_owner;
     hipStream_t stream=nullptr;
     std::vector<Slot> slots;
     std::uint32_t tap_step=0;
@@ -123,7 +124,7 @@ struct HipMtpTargetHidden::Impl {
     }
     ~Impl() {
         if(guard) guard->recover_or_fail_stop();
-        if(stream) (void)hipStreamDestroy(stream);
+        if(stream && !serial_stream_owner) (void)hipStreamDestroy(stream);
         if(allocator && deferred_status.arena_base)
             allocator->free_device(deferred_status.arena_base,deferred_status.arena_bytes);
         if(allocator) for(auto& s:slots)
@@ -227,7 +228,8 @@ std::shared_ptr<HipMtpTargetHidden> HipMtpTargetHidden::create(
     const ModelContract& m,const CompiledSerialExecution& c,
     std::shared_ptr<const RuntimeExecutionMemoryOwner> memory,
     std::shared_ptr<const HipModelResidency> weights,
-    std::shared_ptr<HipRuntimeAllocator> allocator,std::uint32_t rows,std::uint64_t budget,HipMtpTargetDeferredConfig deferred) {
+    std::shared_ptr<HipRuntimeAllocator> allocator,std::uint32_t rows,std::uint64_t budget,HipMtpTargetDeferredConfig deferred,
+    std::shared_ptr<const HipMtpTargetHidden> serial_stream_owner) {
     require_rotary_producer_identity(c.rotary_table?c.rotary_table->identity():RotaryIdentity{},m.rotary_identity());
     hip_mtp_sidecar_head_spec().validate_rotary(m,false);
     if(!m.validate().empty() || !memory || !weights || !allocator || !rows ||
@@ -239,6 +241,9 @@ std::shared_ptr<HipMtpTargetHidden> HipMtpTargetHidden::create(
         throw std::invalid_argument("MTP target capture requires actual shared residency control block");
     (void)weights->owner_inventory(weights);
     memory->validate_inventory_ownership();
+    if (memory->borrows_serial_scratch() != static_cast<bool>(serial_stream_owner) ||
+        (serial_stream_owner && !memory->borrows_serial_scratch_from(*serial_stream_owner->memory_owner())))
+        throw std::invalid_argument("MTP shared serial scratch requires the primary target stream");
     if(!!deferred.state_layout!=!!deferred.generations)
         throw std::invalid_argument("MTP target D1 requires actual state layout and generation issuer together");
     if(deferred.state_layout) {
@@ -280,7 +285,12 @@ std::shared_ptr<HipMtpTargetHidden> HipMtpTargetHidden::create(
         throw std::invalid_argument("MTP target producer requires full FP32 target vocabulary");
     i.selector=std::make_unique<HipGreedyOutput>(static_cast<std::uint32_t>(m.vocab_size),
         i.memory->scratch(),i.memory,i.guard);
-    hip_check(hipStreamCreateWithFlags(&i.stream,hipStreamNonBlocking),"MTP target capture stream");
+    if (serial_stream_owner) {
+        i.stream = static_cast<hipStream_t>(serial_stream_owner->stream());
+        i.serial_stream_owner = std::move(serial_stream_owner);
+    } else {
+        hip_check(hipStreamCreateWithFlags(&i.stream,hipStreamNonBlocking),"MTP target capture stream");
+    }
     if(deferred.state_layout) {
         i.shadow=std::make_unique<SerialHostStateShadow>(*deferred.state_layout,i.memory->state(),deferred.generations->next());
         i.deferred_status={c.execution_identity,i.allocator->allocate_device(8,256),8,deferred.generations->next()};

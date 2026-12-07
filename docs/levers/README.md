@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1912. Undocumented: 945. Unreferenced candidates: 205.
+Switches: 1911. Undocumented: 945. Unreferenced candidates: 205.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -1480,6 +1480,7 @@ Removal candidates, not proven dead.
 | `STRIX_MTP_SAMPLED_ACCEPT` | text | site | exact | `docs/engine/decode/sampled-decoding.md` |
 | `STRIX_MTP_SAMPLED_ARGMAX_BELOW` | text | site | unclassified | `docs/engine/decode/sampled-decoding.md` |
 | `STRIX_MTP_SAMPLED_FORCE_REJECT` | text | site | unclassified | `docs/engine/decode/sampled-decoding.md` |
+| `STRIX_MTP_SERIAL_SCRATCH_POOL` | flag | on | exact | `docs/engine/serving/serving.md` |
 | `STRIX_MTP_SERVE_WIDE` | flag | on | unclassified | `docs/engine/speculative/mtp-native-cli.md` |
 | `STRIX_MTP_STEP_LOGITS_DIGEST` | flag | off | unclassified | `docs/engine/decode/sampled-decoding.md` |
 | `STRIX_MTP_SURVIVAL_ADAPT` | number | site | unclassified | `docs/getting-started/engine-reference.md` |

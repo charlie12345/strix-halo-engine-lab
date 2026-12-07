@@ -3688,7 +3688,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                     HipMtpTargetDeferredConfig own_d1;
                     if(deferred_status)own_d1={setup.parents->resources.session_state_layout,&generations};
                     slot->target=HipMtpTargetHidden::create(model,compiled,own.memory,own.model,own.allocator,
-                        retained_rows,m.target_capture_bytes,own_d1);
+                        retained_rows,m.target_capture_bytes,own_d1,own.memory->borrows_serial_scratch() ? target : nullptr);
                     slot->wide=make_mtp_wide_copy(*slot->parents,wide_rows,*slot->target);
                     if(m.window_rows) {
                         if(!setup.make_window)throw std::invalid_argument("batched MTP slot has no window factory");

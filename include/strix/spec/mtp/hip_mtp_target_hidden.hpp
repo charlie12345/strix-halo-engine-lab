@@ -67,7 +67,8 @@ public:
         std::shared_ptr<const RuntimeExecutionMemoryOwner>,
         std::shared_ptr<const HipModelResidency>,
         std::shared_ptr<HipRuntimeAllocator>,std::uint32_t retained_rows,
-        std::uint64_t retained_byte_budget,HipMtpTargetDeferredConfig = {});
+        std::uint64_t retained_byte_budget,HipMtpTargetDeferredConfig = {},
+        std::shared_ptr<const HipMtpTargetHidden> serial_stream_owner = {});
     ~HipMtpTargetHidden();
     [[nodiscard]] std::uint32_t retained_rows() const noexcept;
     [[nodiscard]] const ModelContract& model() const noexcept;

@@ -2699,6 +2699,28 @@ struct HipKnownPrefixWindow::Impl {
             static std::atomic<std::uint64_t> wide_calls{0};
             const auto call = wide_log ? wide_calls.fetch_add(1U) : 0U;
             const bool log_call = wide_log && (::strix::levers::raw("STRIX_COHORT_WIDE_LOG")[0]=='2' || call < 4U || call % 256U == 0U);
+            if (log_call) {
+                std::map<std::uint32_t, std::size_t> live_by_rows;
+                std::uint64_t arena_bytes = 0, union_bytes = 0;
+                const auto count = [&](const Impl& owner) {
+                    ++live_by_rows[owner.window.logical_rows];
+                    arena_bytes += owner.scratch.arena_bytes;
+                    union_bytes += owner.routed_workspace.memory.arena_bytes;
+                };
+                for (const auto& member : members) count(*member.impl);
+                std::size_t primary_count = 0;
+                for (const auto& chunk : chunks) {
+                    if (!chunk.primary) continue;
+                    count(*chunk.primary);
+                    ++primary_count;
+                }
+                std::fprintf(stderr, "cohort-scratch-pass members=%zu primaries=%zu leases=%zu arena_bytes=%llu union_bytes=%llu",
+                    members.size(), primary_count, members.size() + primary_count,
+                    static_cast<unsigned long long>(arena_bytes), static_cast<unsigned long long>(union_bytes));
+                for (const auto& [rows, leases] : live_by_rows)
+                    std::fprintf(stderr, " r%u=%zu", rows, leases);
+                std::fputc('\n', stderr);
+            }
             const auto observe=[](CohortMember& m,std::size_t step) {
                 if(m.impl->window_observer) m.impl->window_observer(step,[&](std::uint32_t row) {
                     const auto rows=m.run->step_rows(step);

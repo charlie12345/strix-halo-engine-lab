@@ -216,7 +216,8 @@ inline PrefillRequirements compile_prompt_requirements(const Options& options,
         result.external_device=external.device;
         result.http_slot_state = add(state.device_total_bytes, state.host_total_bytes);
         result.http_slot_retained = http_slot_retained_bytes(state.device_total_bytes, state.host_total_bytes,
-            decode_scratch, slot_metadata, std::max(external.host, external.device));
+            mtp_serial_scratch_pool(options) ? 0U : decode_scratch,
+            slot_metadata, std::max(external.host, external.device));
     }
     result.organization.merge(std::map<std::string,std::uint64_t>{{"serial_execution_identity",compiled.execution_identity},
         {"serial_kernel_plan_identity",compiled.kernel_plan_identity},

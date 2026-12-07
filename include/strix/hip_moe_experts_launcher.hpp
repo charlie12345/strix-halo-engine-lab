@@ -69,6 +69,9 @@ struct HipMoeExpertsLauncherConfig {
     return !c.q4k_a8g32_gate_up && !c.q5k_a8g32_gate_up && !c.a8_down_q51 && !c.a8_down_q80 && !c.grouped_exact_q51_down &&
         !c.q51_slot_parallel_down && c.deferred_moe_status && c.activation == HipActivationStorage::bf16;
 }
+// A mixed-format checkpoint may select a different serial chain at each layer.
+[[nodiscard]] bool moe_experts_known_window_exact_cohort_layer(
+    const ExecutionDispatchContext& row, const HipMoeExpertsLauncherConfig& config);
 // Binding of the prefill arena's retained grouped scratch slice.
 struct MoeExactSerialScratch {
     std::uintptr_t base = 0;

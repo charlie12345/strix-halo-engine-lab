@@ -27,6 +27,7 @@
 {"STRIX_COHORT_AB", "flag", "off", "unclassified", "docs/engine/scheduling/multi-request-cohort.md"},
 {"STRIX_COHORT_AB_OFF", "text", "site", "unclassified", "docs/engine/scheduling/multi-request-cohort.md"},
 {"STRIX_COHORT_DRAFT_INTERLEAVE", "flag", "on", "unclassified", "docs/engine/scheduling/multi-request-cohort.md"},
+{"STRIX_COHORT_EXACT_BATCH", "flag", "off", "exact", "docs/engine/scheduling/joint-serving-windows.md"},
 {"STRIX_COHORT_GDN_ANYSEG", "flag", "off", "unclassified", "docs/engine/scheduling/multi-request-cohort.md"},
 {"STRIX_COHORT_GDN_SEGMENTS", "flag", "on", "unclassified", "docs/engine/scheduling/multi-request-cohort.md"},
 {"STRIX_COHORT_GDN_SPLIT", "text", "site", "unclassified", ""},

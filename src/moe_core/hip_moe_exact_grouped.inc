@@ -1,7 +1,8 @@
 // Shared MoE core: the exact grouped routed-expert kernels (pair count, scan, fill, grouped projection, activation,
 // merge). Textual fragment included inside the launcher's namespace; the including file provides ExactAddr,
 // kExactOut / kExactPairs / kExactWaves, WeightKind and the load / store helpers. Model launchers only bind and launch.
-__global__ void exact_grouped_count_kernel(ExactAddr<const std::uint32_t> routes, ExactAddr<const float> weights,
+template <template <class> class Addr>
+__global__ void exact_grouped_count_kernel(Addr<const std::uint32_t> routes, Addr<const float> weights,
     std::uint32_t rows, std::uint32_t top_k, std::uint32_t experts, std::uint32_t* counts, std::uint32_t* status) {
     const auto p = blockIdx.x * blockDim.x + threadIdx.x;
     if (p >= rows * top_k) return;
@@ -19,7 +20,8 @@ __global__ void exact_grouped_scan_kernel(const std::uint32_t* counts, std::uint
     for (std::uint32_t e = 0; e < experts; ++e) { const auto n = counts[e]; offsets[e] = sum; cursor[e] = sum; sum += n; }
     offsets[experts] = sum;
 }
-__global__ void exact_grouped_fill_kernel(ExactAddr<const std::uint32_t> routes, std::uint32_t rows, std::uint32_t top_k,
+template <template <class> class Addr>
+__global__ void exact_grouped_fill_kernel(Addr<const std::uint32_t> routes, std::uint32_t rows, std::uint32_t top_k,
     std::uint32_t* cursor, std::uint32_t* pairs, const std::uint32_t* status) {
     if (*status != 0U) return;
     const auto p = blockIdx.x * blockDim.x + threadIdx.x;
@@ -89,7 +91,8 @@ __global__ __launch_bounds__(32U * kExactWaves) void exact_batched_expert_projec
 }
 
 // The serial activation expression (routed_activation_element) on every (row, slot) [gate | up] slot.
-__global__ void exact_grouped_activation_kernel(ExactAddr<float> slots, std::uint32_t top_k, std::uint32_t intermediate_size,
+template <template <class> class Addr>
+__global__ void exact_grouped_activation_kernel(Addr<float> slots, std::uint32_t top_k, std::uint32_t intermediate_size,
     const std::uint32_t* status) {
     if (*status != 0U) return;
     const auto index = static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;

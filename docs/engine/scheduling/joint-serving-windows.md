@@ -26,6 +26,14 @@ capture, token selection and prefix commit. Padding is never published. These
 paths retain the selected arithmetic expression for every row; native identity
 qualification is required before promotion.
 
+`STRIX_COHORT_EXACT_BATCH=1` opts into cross-session execution for admitted
+non-A8 verify operators. Routed wave-row layers share one expert list over the
+tile and keep each output row's slot-ordered accumulation. Indexed attention
+shares the input and output projections at 16 or 32 rows. Compatible
+workspaces also share the norm and KV-append launches. Each request still
+scores and selects against its own KV frontier. The option defaults off
+pending served identity and timing qualification.
+
 Diagnostics (off unless explicitly enabled):
 
 - `STRIX_MTP_BATCH_LOG=1`: cohort geometry, emitted tokens, wall time and steady

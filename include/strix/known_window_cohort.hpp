@@ -27,6 +27,13 @@ inline bool& known_window_cohort_flag() noexcept {
 }
 [[nodiscard]] inline bool known_window_cohort_active() noexcept { return known_window_cohort_flag(); }
 
+// Keep the incumbent serving schedule until the segmented kernels have a
+// device identity receipt on the served profile.
+[[nodiscard]] inline bool known_window_exact_batch_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_COHORT_EXACT_BATCH", false);
+    return enabled;
+}
+
 class KnownWindowCohortScope {
 public:
     KnownWindowCohortScope() noexcept : previous_(known_window_cohort_flag()) { known_window_cohort_flag() = true; }

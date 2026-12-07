@@ -8502,11 +8502,14 @@ QsaCohortPrepared prepare_qsa_cohort(std::span<const HipQsaCohortSegment> segmen
     }
     if (out.count != 4U && out.count != 8U && (out.count < 9U || out.count > 32U))
         throw std::invalid_argument("QSA cohort window requires 4, 8 or 9..32 rows in total");
-    // More than 8 rows: dense A8 with a Q8_0 output projection only (the pre-quantized slot path; per row the
-    // arithmetic of the 1..8-row forms), padded to 16 / 32 rows for the projections.
+    // The pre-quantized slot path can pad to 16 / 32 rows. The exact
+    // projection path uses full tiles and retains the window score schedule.
     if (out.count > 8U) {
         const auto& p0 = std::visit([](const auto& p) -> const PreparedIndexedLaunch& { return p.row[0]; }, out.segments[0]);
-        if (!segments[0].config->dense_a8_projections || p0.tensors.out.manifest->ggml_type != 8U)
+        const auto& config = *segments[0].config;
+        const bool exact = known_window_exact_batch_enabled() && !config.dense_a8_projections &&
+            !config.dense_f16_prefill && !config.dense_trellis_projections && (out.count == 16U || out.count == 32U);
+        if (!exact && (!config.dense_a8_projections || p0.tensors.out.manifest->ggml_type != 8U))
             throw std::invalid_argument("QSA cohort window of 16 or 32 rows requires dense A8 and a Q8_0 output projection");
     }
     const auto& c0 = *segments[0].config;
@@ -8585,10 +8588,11 @@ void indexed_attention_known_window_cohort_preflight(std::span<const HipQsaCohor
 void indexed_attention_known_window_cohort_launch(std::span<const HipQsaCohortSegment> segments) {
     const auto prepared = prepare_qsa_cohort(segments);
     const auto& config = *segments[0].config;
+    const bool exact = prepared.count > 8U && !config.dense_a8_projections;
 #if defined(STRIX_HAS_EXPERIMENTAL_DENSE_TRELLIS)
     HipDenseTrellisScope arithmetic(config.dense_trellis_projections);
 #endif
-    const auto slot = q8_rows::dense_a8_slot(0U);
+    const auto slot = exact ? q8_rows::DenseA8Slot{} : q8_rows::dense_a8_slot(0U);
     const auto merged = [&](unsigned part) {
         if (prepared.count == 4U) enqueue_qsa_known_rows<4U>(qsa_cohort_rows<4U>(prepared), config, part, nullptr, 0U, &slot);
         else if (prepared.count == 8U) enqueue_qsa_known_rows<8U>(qsa_cohort_rows<8U>(prepared), config, part, nullptr, 0U, &slot);
@@ -8618,7 +8622,7 @@ void indexed_attention_known_window_cohort_launch(std::span<const HipQsaCohortSe
                 static_cast<std::uint32_t>(segments[s].rows.size()),hip_execution_stream(),true);
             pools[s]=static_cast<QsaPrefillPool*>(accesses[s]->storage());
         },prepared.segments[s]);
-        else if(qsa_cohort_pool_enabled() && c.window_pool) pools[s]=std::visit([&](const auto& p) {
+        else if(exact || (qsa_cohort_pool_enabled() && c.window_pool)) pools[s]=std::visit([&](const auto& p) {
             return qsa_window_pool(p.row[0],p.selection[0].ratio,c,p.position[0]);
         },prepared.segments[s]);
     }
@@ -8626,7 +8630,8 @@ void indexed_attention_known_window_cohort_launch(std::span<const HipQsaCohortSe
         for (std::size_t s = 0; s < prepared.segments.size(); ++s)
             std::visit([&](const auto& p) {
                 constexpr auto count = static_cast<unsigned>(std::tuple_size_v<decltype(p.row)>);
-                enqueue_qsa_known_rows<count>(p, *segments[s].config, 2U, pools[s], 0U, &slot, prepared.first[s], subparts);
+                enqueue_qsa_known_rows<count>(p, *segments[s].config, 2U, pools[s], 0U, exact ? nullptr : &slot,
+                    prepared.first[s], subparts, nullptr, exact);
             }, prepared.segments[s]);
     };
     const auto all_rows = [&](unsigned subparts) {
@@ -8651,7 +8656,17 @@ void indexed_attention_known_window_cohort_launch(std::span<const HipQsaCohortSe
         return false;
     }();
     // In-process A/B: STRIX_COHORT_AB_OFF=qsa2 (this lever alone) or qsaseg (every part 2 merge).
-    if (merge_part2 && !pool_checks && !known_window_cohort_feature_off("qsaseg") && !known_window_cohort_feature_off("qsa2")) {
+    if (exact) {
+        const bool batch_prelude = !pool_checks && merge_part2 && !known_window_cohort_feature_off("qsa2") &&
+            !known_window_cohort_feature_off("qsaseg") &&
+            std::ranges::none_of(prepared.segments, [](const auto& segment) {
+                return std::visit([](const auto& p) { return p.row[0].workspace.compact_qsa_inputs; }, segment);
+            });
+        if (batch_prelude) enqueue_qsa_cohort_prelude(prepared, config);
+        // Score and select with the original verify kernels at each session's
+        // own KV frontier, including its grouped-score and tail policies.
+        per_session(batch_prelude ? 124U : 127U);
+    } else if (merge_part2 && !pool_checks && !known_window_cohort_feature_off("qsaseg") && !known_window_cohort_feature_off("qsa2")) {
         static const bool noted = [&] {
             std::fprintf(stderr, "lever active: STRIX_COHORT_QSA2_MERGED (%s, first launch: %zu segments)\n",
                 merge_part2_setting < 0 ? "automatic" : "forced", segments.size());

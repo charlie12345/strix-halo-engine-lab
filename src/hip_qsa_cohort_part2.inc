@@ -523,55 +523,27 @@ __global__ void qsa2_output_kernel(Qsa2AttentionArgs args, unsigned heads, unsig
     }
 }
 
-void enqueue_qsa_cohort_part2(const QsaCohortPrepared& prepared, std::span<const HipQsaCohortSegment> segments,
-    const std::vector<QsaPrefillPool*>& pools, const q8_rows::DenseA8Slot& slot) {
-    const auto& config = *segments[0].config;
+void enqueue_qsa_cohort_prelude(const QsaCohortPrepared& prepared,
+    const HipIndexedAttentionLauncherConfig& config) {
     const auto& model = config.model;
-    const auto& a = std::visit([](const auto& p) -> const PreparedIndexedLaunch& { return p.row[0]; }, prepared.segments[0]);
+    const auto& a = std::visit([](const auto& p) -> const PreparedIndexedLaunch& { return p.row[0]; },
+        prepared.segments[0]);
     const auto& tensors = a.tensors;
     const auto stream = hip_execution_stream();
-    const auto count = static_cast<unsigned>(prepared.count), sessions = static_cast<unsigned>(segments.size());
+    const auto count = static_cast<unsigned>(prepared.count);
+    const auto sessions = static_cast<unsigned>(prepared.segments.size());
     const auto rotary = checked_u32(model.rotary_dim(), "rotary_dim");
     const auto index_heads = checked_u32(model.indexer_n_heads, "indexer_n_heads");
     const bool int8 = model.attention_kv_storage == AttentionKvStorage::int8_token;
-    Qsa2StoreArgs store{}; Qsa2IndexArgs index{}; Qsa2SelectArgs select{}; Qsa2AttentionArgs attention{};
-    unsigned build_blocks = 0U, raw_blocks = 0U, pool_blocks = 0U;
-    static const unsigned pooled_rows = [] {
-        const char* v = ::strix::levers::raw("STRIX_QSA_POOLED_ROWS"); const int n = v ? std::atoi(v) : 4;
-        return n == 1 || n == 2 || n == 8 ? static_cast<unsigned>(n) : 4U;
-    }();
+    Qsa2StoreArgs store{};
     for (unsigned s = 0; s < sessions; ++s) std::visit([&](const auto& p) {
-        constexpr auto Rows = static_cast<unsigned>(std::tuple_size_v<decltype(p.row)>);
-        const auto first = prepared.first[s];
-        auto& idx = index.session[s]; idx.rows = Rows; idx.ratio = p.selection[0].ratio;
-        idx.raw = reinterpret_cast<const std::uint16_t*>(p.row[0].raw_state.address);
-        auto& att = attention.session[s]; att.first = first; att.rows = Rows;
-        att.kv = reinterpret_cast<const std::uint16_t*>(p.row[0].kv_state.address);
-        att.maximum = checked_u32(p.row[0].workspace_layout.maximum_selected_tokens, "maximum_selected_tokens");
-        for (unsigned r = 0; r < Rows; ++r) {
-            const auto i = first + r; const auto& w = p.row[r].workspace; const auto& sel = p.selection[r];
-            require_qsa_score_source(!p.row[r].workspace_layout.block_scores_bytes, w.block_scores != nullptr);
+        for (unsigned r = 0; r < p.row.size(); ++r) {
+            const auto i = prepared.first[s] + r;
+            const auto& w = p.row[r].workspace;
             store.row[i] = {w.current_index_key, w.current_k, w.current_v,
                 reinterpret_cast<std::uint16_t*>(p.row[r].raw_state.address), reinterpret_cast<std::uint16_t*>(p.row[r].kv_state.address),
                 p.journal ? p.journal + static_cast<std::uint64_t>(r) * a.index_dim : nullptr, p.position[r]};
-            idx.score.index_query[r] = w.index_query; idx.score.block_scores[r] = w.block_scores;
-            idx.score.blocks[r] = sel.complete_blocks > sel.block_topk ? sel.complete_blocks : 0U;
-            idx.blocks = std::max(idx.blocks, idx.score.blocks[r]);
-            select.row[i] = {w.block_scores, w.selected_indices, sel.visible, sel.ratio, sel.block_topk};
-            attention.owner[i] = s; attention.views.q_gate[i] = w.q_gate; attention.views.selected[i] = w.selected_indices;
-            attention.views.scores[i] = w.attention_scores; attention.views.output[i] = w.attention_output; attention.views.count[i] = sel.selected_count;
-            att.slots = std::max(att.slots, sel.selected_count); att.compact = w.compact_attention_output;
         }
-        auto* pool = pools[s]; bind_qwen_pool(pool, model);
-        idx.pooled = pool && (pool->keys || pool->packed) && idx.blocks <= pool->capacity && qsa_shape::index_compiled(index_heads, a.index_dim);
-        if (idx.pooled) {
-            idx.keys = pool->keys; idx.packed = pool->packed;
-            idx.first = std::min(pool->valid, idx.blocks);
-            build_blocks = std::max(build_blocks, idx.blocks - idx.first);
-            const auto reuse = std::min(pooled_rows, Rows);
-            idx.grid = ((Rows / reuse) * ((idx.blocks + 31U) / 32U) + 7U) / 8U;
-            pool_blocks = std::max(pool_blocks, idx.grid);
-        } else raw_blocks = std::max(raw_blocks, idx.blocks);
     }, prepared.segments[s]);
     // Norms preserve the per-session skip-index decision, including unused workspace bytes.
     const auto norm = [&](const TensorPair& weights, float* WorkspacePointers::* target, unsigned heads, unsigned dim, unsigned stride, bool is_index) {
@@ -604,6 +576,56 @@ void enqueue_qsa_cohort_part2(const QsaCohortPrepared& prepared, std::span<const
         hipLaunchKernelGGL(qsa2_store_int8_kernel, dim3(a.kv_heads, 2U, count), dim3(kThreads), 0, stream, store, a.kv_width, a.kv_heads, a.head_dim);
         check_hip(hipGetLastError(), "QSA2 cohort int8 KV append");
     }
+}
+
+void enqueue_qsa_cohort_part2(const QsaCohortPrepared& prepared, std::span<const HipQsaCohortSegment> segments,
+    const std::vector<QsaPrefillPool*>& pools, const q8_rows::DenseA8Slot& slot) {
+    const auto& config = *segments[0].config;
+    const auto& model = config.model;
+    const auto& a = std::visit([](const auto& p) -> const PreparedIndexedLaunch& { return p.row[0]; }, prepared.segments[0]);
+    const auto& tensors = a.tensors;
+    const auto stream = hip_execution_stream();
+    const auto count = static_cast<unsigned>(prepared.count), sessions = static_cast<unsigned>(segments.size());
+    const auto rotary = checked_u32(model.rotary_dim(), "rotary_dim");
+    const auto index_heads = checked_u32(model.indexer_n_heads, "indexer_n_heads");
+    const bool int8 = model.attention_kv_storage == AttentionKvStorage::int8_token;
+    Qsa2IndexArgs index{}; Qsa2SelectArgs select{}; Qsa2AttentionArgs attention{};
+    unsigned build_blocks = 0U, raw_blocks = 0U, pool_blocks = 0U;
+    static const unsigned pooled_rows = [] {
+        const char* v = ::strix::levers::raw("STRIX_QSA_POOLED_ROWS"); const int n = v ? std::atoi(v) : 4;
+        return n == 1 || n == 2 || n == 8 ? static_cast<unsigned>(n) : 4U;
+    }();
+    for (unsigned s = 0; s < sessions; ++s) std::visit([&](const auto& p) {
+        constexpr auto Rows = static_cast<unsigned>(std::tuple_size_v<decltype(p.row)>);
+        const auto first = prepared.first[s];
+        auto& idx = index.session[s]; idx.rows = Rows; idx.ratio = p.selection[0].ratio;
+        idx.raw = reinterpret_cast<const std::uint16_t*>(p.row[0].raw_state.address);
+        auto& att = attention.session[s]; att.first = first; att.rows = Rows;
+        att.kv = reinterpret_cast<const std::uint16_t*>(p.row[0].kv_state.address);
+        att.maximum = checked_u32(p.row[0].workspace_layout.maximum_selected_tokens, "maximum_selected_tokens");
+        for (unsigned r = 0; r < Rows; ++r) {
+            const auto i = first + r; const auto& w = p.row[r].workspace; const auto& sel = p.selection[r];
+            require_qsa_score_source(!p.row[r].workspace_layout.block_scores_bytes, w.block_scores != nullptr);
+            idx.score.index_query[r] = w.index_query; idx.score.block_scores[r] = w.block_scores;
+            idx.score.blocks[r] = sel.complete_blocks > sel.block_topk ? sel.complete_blocks : 0U;
+            idx.blocks = std::max(idx.blocks, idx.score.blocks[r]);
+            select.row[i] = {w.block_scores, w.selected_indices, sel.visible, sel.ratio, sel.block_topk};
+            attention.owner[i] = s; attention.views.q_gate[i] = w.q_gate; attention.views.selected[i] = w.selected_indices;
+            attention.views.scores[i] = w.attention_scores; attention.views.output[i] = w.attention_output; attention.views.count[i] = sel.selected_count;
+            att.slots = std::max(att.slots, sel.selected_count); att.compact = w.compact_attention_output;
+        }
+        auto* pool = pools[s]; bind_qwen_pool(pool, model);
+        idx.pooled = pool && (pool->keys || pool->packed) && idx.blocks <= pool->capacity && qsa_shape::index_compiled(index_heads, a.index_dim);
+        if (idx.pooled) {
+            idx.keys = pool->keys; idx.packed = pool->packed;
+            idx.first = std::min(pool->valid, idx.blocks);
+            build_blocks = std::max(build_blocks, idx.blocks - idx.first);
+            const auto reuse = std::min(pooled_rows, Rows);
+            idx.grid = ((Rows / reuse) * ((idx.blocks + 31U) / 32U) + 7U) / 8U;
+            pool_blocks = std::max(pool_blocks, idx.grid);
+        } else raw_blocks = std::max(raw_blocks, idx.blocks);
+    }, prepared.segments[s]);
+    enqueue_qsa_cohort_prelude(prepared, config);
     dispatch_small_kind(tensors.index_k_norm.manifest->ggml_type, [&](auto kind) {
         with_qwen_rotary(model, stream, [&](auto... source) {
             if (build_blocks) hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa2_pool_kernel<decltype(kind)::value, decltype(source)...>),

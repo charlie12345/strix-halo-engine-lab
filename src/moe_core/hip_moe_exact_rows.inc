@@ -4,6 +4,7 @@
 // helpers. Model launchers only bind and launch.
 // The completion Summary of the union (hip_known_prefix_window check_completion): batches are each expert's pairs in
 // chunks of at most min(rows, 8); unique rows per expert from the pair lists.
+template <bool Wide>
 __global__ void exact_rows_summary_kernel(const std::uint32_t* offsets, const std::uint32_t* pairs, std::uint32_t experts,
     std::uint32_t top_k, std::uint32_t rows, std::uint32_t active, const std::uint32_t* status, q51_known_rows::Summary* s,
     std::uint32_t* touched_list) {
@@ -22,7 +23,8 @@ __global__ void exact_rows_summary_kernel(const std::uint32_t* offsets, const st
         std::uint32_t seen = 0;
         for (auto i = offsets[e]; i < offsets[e + 1U]; ++i) seen |= 1U << (pairs[i] / top_k);
         const auto unique = static_cast<std::uint32_t>(__popc(seen));
-        ++s->rows_per_expert_histogram[unique - 1U];
+        const auto bucket = Wide && unique > 8U ? 8U : unique;
+        ++s->rows_per_expert_histogram[bucket - 1U];
         duplicates += n - unique;
         batches += n / cap + (n % cap ? 1U : 0U);
         s->batch_size_histogram[cap - 1U] += n / cap;
@@ -33,10 +35,10 @@ __global__ void exact_rows_summary_kernel(const std::uint32_t* offsets, const st
 // Gate/up of the window's (row, slot) pairs grouped by touched expert: blockIdx.y = touched expert index, z = role
 // (gate, up), one output row per wave; the expert's pairs in list order through the wave-rows leaf chains + virtual256_tree, the serial per-row
 // arithmetic, so each weight row is read from DRAM once per window and the later pairs hit the cache.
-template <WeightKind Kind>
-__global__ __launch_bounds__(256) void exact_rows_gate_up_kernel(ExactAddr<const std::uint16_t> input, std::uint32_t top_k,
+template <WeightKind Kind, template <class> class Addr>
+__global__ __launch_bounds__(256) void exact_rows_gate_up_kernel(Addr<const std::uint16_t> input, std::uint32_t top_k,
     const void* gate, const void* up, std::uint32_t input_width, std::uint32_t output_width, const std::uint32_t* touched_list,
-    const q51_known_rows::Summary* summary, const std::uint32_t* offsets, const std::uint32_t* pairs, ExactAddr<float> slots,
+    const q51_known_rows::Summary* summary, const std::uint32_t* offsets, const std::uint32_t* pairs, Addr<float> slots,
     const std::uint32_t* status) {
     if (*status != 0U || blockIdx.y >= summary->touched) return;
     const auto lane = static_cast<std::uint32_t>(threadIdx.x) % 32U;
@@ -72,11 +74,11 @@ constexpr std::uint32_t kExactDownPairs = 128U;
 // wave_rows_down_accumulate_kernel<1>'s leaf chains + tree, so each down weight row is read from DRAM once per window
 // and the later pairs hit the cache. The dots wait in LDS; then each row's chain current = current + dot_s * w_s runs
 // over its slots in slot order from +0 and is stored once: the serial kernel's per-row values, one launch per window.
-template <WeightKind Kind>
-__global__ __launch_bounds__(256) void exact_rows_down_kernel(ExactAddr<const float> slots,
-    ExactAddr<const float> route_weights, std::uint32_t top_k, const void* weights, std::uint32_t intermediate_size,
+template <WeightKind Kind, template <class> class Addr>
+__global__ __launch_bounds__(256) void exact_rows_down_kernel(Addr<const float> slots,
+    Addr<const float> route_weights, std::uint32_t top_k, const void* weights, std::uint32_t intermediate_size,
     std::uint32_t hidden_size, const std::uint32_t* touched_list, const q51_known_rows::Summary* summary,
-    const std::uint32_t* offsets, const std::uint32_t* pairs, std::uint32_t active, ExactAddr<float> accumulation,
+    const std::uint32_t* offsets, const std::uint32_t* pairs, std::uint32_t active, Addr<float> accumulation,
     const std::uint32_t* status) {
     __shared__ float dots[8][kExactDownPairs];  // per wave; written and read by lane 0 only (no barrier)
     if (*status != 0U) return;
@@ -114,7 +116,8 @@ __global__ __launch_bounds__(256) void exact_rows_down_kernel(ExactAddr<const fl
     }
 }
 // Rows from active on are left out of the union: their routed output is zero (the caller never accepts them).
-__global__ void exact_rows_commit_kernel(ExactAddr<const float> accumulation, ExactAddr<std::uint16_t> output,
+template <template <class> class Addr>
+__global__ void exact_rows_commit_kernel(Addr<const float> accumulation, Addr<std::uint16_t> output,
     std::uint32_t hidden_size, std::uint32_t active, const std::uint32_t* status) {
     if (*status != 0U) return;
     const auto index = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;

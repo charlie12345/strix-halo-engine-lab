@@ -417,6 +417,9 @@ struct Options {
     bool automatic_prefill = false;
     bool route_owned = false;
     bool route_owned_beyond_mtp = false; // route_owned by an option outside mtp_window_organization_option (or by export)
+    // route_owned_beyond_mtp without the --http-* serving options (transport, limits, defaults, slot cap): the served
+    // single route owns only the MTP route plus its HTTP front end (qwen_decode_q4_cli onfly_iu4 admission).
+    bool route_owned_beyond_serve = false;
     bool yarn_mtp_draft_top2=false,yarn_mtp_q4_all=true,yarn_mtp_greedy_rows=true,yarn_mtp_pipeline=true;
     bool yarn_mtp_pool_off = false;
     bool ple_rolling_explicit_opt_in = false, qsa_mtp_pool_explicit_opt_in = false;
@@ -2651,11 +2654,35 @@ inline bool qwen_promotion_key_wanted(strix::profile::Name tier) {
                 return !row.promotion.empty() && (row.tier == tier || (tier == Name::turbo && row.tier == Name::fast));
             });
 }
+// The served single route (--http-serve resolved to http_batch == 0, no cohort) of the onfly IU4 arm. The copies are a
+// process-wide address-keyed registry (q6p::iu4::register_tensor, src/hip_qwen_onfly_i4.cpp) filled at load, before any
+// runner exists; the served request (hip_mtp_decode_bridge.hpp ordinary_request: run_tiled_mtp_prompt + the same
+// HipMtpGreedyRuntime::cycle) launches the same projections as the CLI MTP run, so every request sees the load's choice.
+// Batched / cohort serving stays out: onfly INT4 cohort windows are not serial-equivalence qualified
+// (validate_onfly_i4_routes -> onfly_i4::require_serial, bound_w4a16 require_serial_projection rows 1..8).
+inline bool qwen_decode_iu4_served_single(const Options& o) noexcept {
+    return o.http_serve && !o.http_batch && o.mtp.cohort.empty();
+}
+// The decline reason the served route states for the IU4 arm ("" when the route is the CLI or the served single route).
+inline std::string qwen_decode_iu4_served_decline(const Options& o) {
+    if (!o.mtp.cohort.empty())
+        return "MTP cohort windows read the IU4 copies in rows the onfly INT4 serial-equivalence gate does not cover "
+               "(onfly_i4::require_serial)";
+    if (o.http_serve && o.http_batch)
+        return "batched HTTP serving (http_batch " + std::to_string(o.http_batch) + ") runs cohort windows the onfly INT4 "
+               "serial-equivalence gate does not cover (onfly_i4::require_serial); --http-batch 0 pins the single route";
+    return {};
+}
+// onfly_iu4: the IU4 arm also admits the served single route (qwen_decode_iu4_served_single) and the MTP organization;
+// the calibrated decode_q4 / q6p arms stay CLI only.
 inline bool qwen_decode_q4_cli(const Options& o, bool onfly_iu4 = false) {
     const char* registry = strix::profile::environment(o.product_profile_inputs.env, "STRIX_Q6P");
-    return (!registry || registry[0] != '0') && !o.http_serve && !o.deployment_spec && o.mtp.cohort.empty() && o.generate_tokens > 0U &&
+    const bool served = onfly_iu4 && qwen_decode_iu4_served_single(o);
+    return (!registry || registry[0] != '0') && (!o.http_serve || served) && !o.deployment_spec && o.mtp.cohort.empty() &&
+        (o.generate_tokens > 0U || served) &&
         !o.baseline && o.optimization_profile == OptimizationProfile::automatic && !o.any_low_level_flag &&
-        (!o.route_owned || (onfly_iu4 && o.mtp.enabled && !o.route_owned_beyond_mtp)) && !o.prompt_lookup &&
+        (!o.route_owned || (onfly_iu4 && o.mtp.enabled &&
+            !(served ? o.route_owned_beyond_serve : o.route_owned_beyond_mtp))) && !o.prompt_lookup &&
         (!o.teacher_forced_score || (onfly_iu4 && !o.teacher_prompt_route && !o.known_prefix_window)) &&
         !o.numerical_profile_explicit &&
         !o.session_options_requested && o.session_save.empty() && o.session_load.empty() && !o.rtx_state_import &&
@@ -3225,8 +3252,10 @@ inline Options parse_options(
             // its own.
             // A bundle's own calibration rows belong to the bundle route.
             if (!mtp_window_organization_option(argument) &&
-                (options.mtp_bundle_path.empty() || argument != "--mtp-calibration-rows"))
+                (options.mtp_bundle_path.empty() || argument != "--mtp-calibration-rows")) {
                 options.route_owned_beyond_mtp = true;
+                if (!argument.starts_with("--http-")) options.route_owned_beyond_serve = true;
+            }
         }
 
         options.any_low_level_flag = options.any_low_level_flag ||

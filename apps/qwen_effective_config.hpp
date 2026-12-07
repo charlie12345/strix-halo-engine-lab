@@ -751,15 +751,26 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
         const auto pack_q4 = o.product_profile.find("decode_q4");
         const auto tap = result.environment.find("STRIX_IU4_TAP_DIR");
         if (row->value != "1") throw std::invalid_argument("STRIX_QWEN_DECODE_IU4 expects 0 or 1");
+        // One admission for the CLI and the server: the same weight / route terms (qwen_decode_q4_cli onfly arm), the
+        // served single route included; the choice is process-wide at load, so every served request sees it.
         const bool route = (o.product_profile.is_turbo() || o.product_profile.profile == strix::profile::Name::fast) &&
             exact_defaults && enabled("STRIX_Q6P") && qwen_decode_q4_cli(o, true) &&
             !request.paired_prefill && !resident_layer_pair(o) && o.image_rows.empty() &&
             !o.turbo.active() && !o.qwen_decode_q6p &&
             !(pack_q4 && pack_q4->value == "1") && !(tap != result.environment.end() && !tap->second.empty());
+        const auto served_decline = qwen_decode_iu4_served_decline(o);
         if (!route && qwen_entry_explicit(*row))
-            throw std::invalid_argument("decode_iu4 requires FAST or TURBO native weights on eager HIP C1 text decode");
-        if (!route) decline_qwen_decode_iu4(o, result.environment, "the column runs only on eager HIP C1 text decode "
-                                                                  "with native weights (no MTP-off pair, Q6P, Q4 or tap)");
+            throw std::invalid_argument("decode_iu4 requires FAST or TURBO native weights on eager HIP C1 text decode "
+                                        "(CLI or the single HTTP route)" +
+                                        (served_decline.empty() ? std::string() : ": " + served_decline));
+        if (!route) decline_qwen_decode_iu4(o, result.environment, !served_decline.empty() ? served_decline :
+            "the column runs only on eager HIP C1 text decode (CLI or the single HTTP route) with native weights "
+            "(no MTP-off pair, Q6P, Q4 or tap)");
+        else
+            for (auto& entry : o.product_profile.entries)
+                if (entry.lever->name == "decode_iu4")
+                    entry.reason = o.http_serve ? "admitted: served single route (http_batch 0, process-wide at load)" :
+                                                  "admitted: CLI route";
     }
     if (const auto* row = o.product_profile.find("decode_iu4"); row && row->value == "1") {
         o.qwen_decode_iu4 = true;

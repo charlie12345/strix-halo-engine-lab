@@ -403,9 +403,10 @@ int main() {
     const auto native = decode_cli::initialize_prefill_config({options_for({}), {}});
     {
         namespace p = strix::qwen::profile;
-        const auto run = [&](p::Name tier, const char* value, bool http = false) {
+        const auto run = [&](p::Name tier, const char* value, bool http = false, std::uint32_t http_batch = 0U) {
             auto options = options_for({});
             options.http_serve = http;
+            options.http_batch = http_batch;
             p::Inputs inputs;
             inputs.env = [value](const char* key) -> const char* {
                 return std::string_view(key) == "STRIX_QWEN_DECODE_IU4" ? value : nullptr;
@@ -450,9 +451,20 @@ int main() {
         }
         for (const auto tier : {p::Name::standard, p::Name::quality, p::Name::turbo}) {
             bool refused = false;
-            try { static_cast<void>(run(tier, "1", tier == p::Name::turbo)); }
+            // TURBO: explicit =1 on batched HTTP serving (cohort windows) is refused.
+            try { static_cast<void>(run(tier, "1", tier == p::Name::turbo, tier == p::Name::turbo ? 1U : 0U)); }
             catch (const std::invalid_argument&) { refused = true; }
-            expect(refused, "IU4 candidate is refused in EXACT, quality and HTTP");
+            expect(refused, "IU4 candidate is refused in EXACT, quality and batched HTTP");
+        }
+        {
+            // The single HTTP route (http_batch 0) admits the same IU4 binding as the CLI; =0 stays off.
+            const auto served = run(p::Name::turbo, "1", true);
+            const auto cli_on = run(p::Name::turbo, "1");
+            expect(served.options.qwen_decode_iu4 && served.options.turbo.single_row &&
+                   served.options.turbo.identity() == cli_on.options.turbo.identity(),
+                   "single HTTP route binds the CLI IU4 copies");
+            const auto served_off = run(p::Name::turbo, "0", true);
+            expect(!served_off.options.qwen_decode_iu4 && !served_off.options.turbo.active(), "=0 keeps the single HTTP route native");
         }
     }
     expect(cli.options.turbo.identity() == serve.options.turbo.identity() && cli.options.turbo.active(), "CLI and server resolve the same effective turbo value");

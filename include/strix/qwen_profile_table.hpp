@@ -75,7 +75,8 @@ inline constexpr Lever table[] = {
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "fp32-residual-router-v1"}}},
      .omit_builtin_ladder = true},
     // TURBO default (lossy, measured win): its incumbent grant is in ladder_rows; the loader admits it only on the
-    // route it runs (Qwen4 native Q8_0, eager HIP C1 text decode) and declines it elsewhere (a column proposal never
+    // route it runs (Qwen4 native Q8_0, eager HIP C1 text decode: the CLI and the single HTTP route http_batch 0; batched
+    // HTTP / MTP cohorts decline, onfly_i4::require_serial) and declines it elsewhere (a column proposal never
     // refuses a start; an explicit =1 keeps the hard refusal). FAST waits for gate v2.
     {.name = "decode_iu4", .env = "STRIX_QWEN_DECODE_IU4", .option = "", .value = {"", "", "", "1"},
      .builtin = "0", .kind = Kind::bit_changing, .ready = {true, false, true, true},

@@ -774,14 +774,53 @@ void decode_iu4_turbo_default() {
         const auto* row = lower.find("decode_iu4");  // an unselected builtin row is omitted
         check(row == nullptr || row->value == "0", "EXACT and FAST keep decode_iu4 off");
     }
+    // The served single route (http_batch 0) admits the TURBO column like the CLI: one load-time choice per process.
     auto options = parse({"decoder", "model.gguf", "1"});
     options.product_profile = turbo;
-    options.http_serve = true;  // off the IU4 route (eager C1 CLI decode only)
+    options.http_serve = true;
+    options.http_batch = 0U;
+    const auto single = dc::initialize_prefill_config({options, {}});
+    const auto* single_row = single.options.product_profile.find("decode_iu4");
+    check(single.options.qwen_decode_iu4 && single.options.turbo.single_row && single_row && single_row->value == "1" &&
+              single_row->status != pr::Status::pending && single_row->reason.find("served single route") != std::string::npos,
+          "TURBO decode_iu4 runs on the single HTTP route and the receipt names the route");
+    // =0 is the off control on the served route too.
+    const Env off{{"STRIX_QWEN_DECODE_IU4", "0"}};
+    options.product_profile = pr::resolve(pr::Name::turbo, {{}, lookup(off)});
+    const auto served_off = dc::initialize_prefill_config({options, off});
+    check(!served_off.options.qwen_decode_iu4 && !served_off.options.turbo.active(), "decode_iu4=0 keeps the served route native");
+    // FAST and EXACT columns stay off on the served route.
+    for (const auto tier : {pr::Name::standard, pr::Name::fast}) {
+        options.product_profile = pr::resolve(tier, {{}, lookup(none)});
+        const auto lower = dc::initialize_prefill_config({options, {}});
+        check(!lower.options.qwen_decode_iu4 && !lower.options.turbo.active(), "EXACT and FAST serve without decode_iu4");
+    }
+    // Batched HTTP serving and MTP cohorts: the column declines with the stated reason (the start goes on).
+    options.product_profile = turbo;
+    options.http_batch = 1U;
     const auto served = dc::initialize_prefill_config({options, {}});
     const auto* row = served.options.product_profile.find("decode_iu4");
     check(!served.options.qwen_decode_iu4 && row && row->value == "0" && row->status == pr::Status::pending &&
-              !row->reason.empty() && !served.environment.contains("STRIX_QWEN_DECODE_IU4"),
-          "TURBO decode_iu4 proposal off its route declines (no start refusal)");
+              row->reason.find("batched HTTP serving") != std::string::npos &&
+              !served.environment.contains("STRIX_QWEN_DECODE_IU4"),
+          "TURBO decode_iu4 proposal on batched HTTP serving declines with its reason (no start refusal)");
+    auto cohort = parse({"decoder", "model.gguf", "1"});
+    cohort.product_profile = turbo;
+    cohort.mtp.cohort.push_back({{1U, 2U}, {}, {}});
+    const auto cohort_got = dc::initialize_prefill_config({cohort, {}});
+    const auto* cohort_row = cohort_got.options.product_profile.find("decode_iu4");
+    check(!cohort_got.options.qwen_decode_iu4 && cohort_row && cohort_row->status == pr::Status::pending &&
+              cohort_row->reason.find("cohort") != std::string::npos,
+          "TURBO decode_iu4 proposal on an MTP cohort declines with its reason");
+    // The --http-* serving options do not own a route of their own for the IU4 arm; any other option still does.
+    auto http_mtp = parse({"decoder", "model.gguf", "1"});
+    http_mtp.http_serve = true;
+    http_mtp.mtp.enabled = http_mtp.mtp_native_bundle = http_mtp.mtp.draft_chain = http_mtp.mtp.window_prefix = true;
+    http_mtp.route_owned = http_mtp.route_owned_beyond_mtp = true;
+    check(dc::qwen_decode_q4_cli(http_mtp, true) && !dc::qwen_decode_q4_cli(http_mtp),
+          "served single MTP route admits the IU4 arm only (decode_q4 / q6p stay CLI)");
+    http_mtp.route_owned_beyond_serve = true;
+    check(!dc::qwen_decode_q4_cli(http_mtp, true), "a non-HTTP route-owning option keeps the IU4 arm off");
     const Env on{{"STRIX_QWEN_DECODE_IU4", "1"}};
     options.product_profile = pr::resolve(pr::Name::turbo, {{}, lookup(on)});
     refuses([&] { (void)dc::initialize_prefill_config({options, on}); }, "decode_iu4 requires");

@@ -470,7 +470,8 @@ struct Options {
     std::string prompt_moe_w4a4_smooth, prompt_moe_w4a4_receipt;
     bool prompt_moe_w4a4 = false;
     // STRIX_QWEN_CAPABILITY_PROMPT_F16 (absent or 0 = off, 1 = on) and its
-    bool prompt_qsa_eight_heads_request = false;
+    // STRIX_PREFILL_QSA_EIGHT_HEADS: unset = tier default (qwen_lever::prompt_qsa_eight_heads_auto).
+    std::optional<bool> prompt_qsa_eight_heads_request;
     bool prompt_qsa_eight_heads = false;
     // resolution (resolve_capability_profile): the kFastPrefillCap* families whose kernels admit the contract geometry
     // run the FP16 WMMA prompt arithmetic on explicit request in FAST or TURBO.
@@ -4665,7 +4666,7 @@ inline Options parse_options(
     options.prompt_moe_bf16_code_request =
         strix::envcfg::flag("STRIX_PREFILL_MOE_BF16_CODE", false, strix::EnvFlagMatch::exact);
     options.prompt_qsa_eight_heads_request =
-        strix::envcfg::flag("STRIX_PREFILL_QSA_EIGHT_HEADS", false, strix::EnvFlagMatch::exact);
+        qwen_lever::parse_prompt_qsa_eight_heads_switch(strix::envcfg::text("STRIX_PREFILL_QSA_EIGHT_HEADS"));
     {   // Shared MoE core switches (strix/moe/expert_gemm_override.hpp), read here for the Qwen prompt route.
         const char* body = strix::envcfg::lookup_unrecorded("STRIX_MOE_EXPERT_GEMM");
         options.prompt_moe_w4a4_request = body != nullptr && std::string_view(body) == "w4a4";
@@ -4847,7 +4848,10 @@ inline OptimizationProfileResolution resolve_capability_profile(
             options.prompt_moe_bf16_code_request && !prefill_master_off && !h32, tier);   // BF16 codes: K-quant only
         options.prompt_moe_wmma_bf16 = options.prompt_moe_wmma && options.prompt_moe_wmma_bf16_request &&
             !prefill_master_off && !h32 && !(options.prompt_moe_components & strix::kFastPrefillMoeBf16Code);
-        options.prompt_qsa_eight_heads = options.prompt_qsa_eight_heads_request && options.prompt_rows_admitted &&
+        const bool eight_heads_auto = !options.prompt_qsa_eight_heads_request.has_value() &&
+            qwen_lever::prompt_qsa_eight_heads_auto(tier);
+        const bool eight_heads_wanted = options.prompt_qsa_eight_heads_request.value_or(eight_heads_auto);
+        options.prompt_qsa_eight_heads = eight_heads_wanted && options.prompt_rows_admitted &&
             (tier == qwen_lever::Tier::fast || tier == qwen_lever::Tier::turbo) && !prefill_master_off &&
             options.attention_kv_storage == AttentionKvStorage::bf16 &&
             qsa_shape::prefill_eight_heads(model.attention_heads, model.kv_heads, model.head_dim);
@@ -4861,9 +4865,10 @@ inline OptimizationProfileResolution resolve_capability_profile(
             result.prompt_capability_receipt += (options.prompt_moe_components & strix::kFastPrefillMoeBf16Code)
                 ? " moe_operand=moe-kquant-bf16-code-v1" : " moe_operand=declined";
         // FP16 WMMA prompt arithmetic of dense and HC families is explicit on this route.
-        if (options.prompt_qsa_eight_heads_request)
+        if (eight_heads_wanted)
             result.prompt_capability_receipt += options.prompt_qsa_eight_heads ?
-                " qsa_eight_heads=fp16-v1-candidate" : " qsa_eight_heads=declined";
+                (eight_heads_auto ? " qsa_eight_heads=fp16-v1-turbo-default" : " qsa_eight_heads=fp16-v1-candidate") :
+                " qsa_eight_heads=declined";
         // The integer W4A4 body rides that route: same tiers, and only where the loader will build images.
         result.prompt_capability_receipt += resolve_prompt_moe_w4a4(options, manifest, options.prompt_moe_wmma, "no-wmma-prompt-moe");
         options.capability_prompt_f16 = 0;

@@ -384,6 +384,16 @@ int main() try {
             !qwen_lever::prompt_moe_wmma_auto(Tier::quality, 32768U, true) &&
             !qwen_lever::prompt_moe_wmma_auto(Tier::turbo, 32768U, false),
             "prompt MoE WMMA auto: FAST/TURBO from 8,192 tokens on K-quant experts, never EXACT/quality, GSQ or H32");
+        expect(!qwen_lever::parse_prompt_qsa_eight_heads_switch(nullptr).has_value() &&
+            !qwen_lever::parse_prompt_qsa_eight_heads_switch("").has_value() &&
+            qwen_lever::parse_prompt_qsa_eight_heads_switch("1") == true &&
+            qwen_lever::parse_prompt_qsa_eight_heads_switch("0") == false &&
+            qwen_lever::prompt_qsa_eight_heads_auto(Tier::turbo) && !qwen_lever::prompt_qsa_eight_heads_auto(Tier::fast) &&
+            !qwen_lever::prompt_qsa_eight_heads_auto(Tier::exact) && !qwen_lever::prompt_qsa_eight_heads_auto(Tier::quality),
+            "STRIX_PREFILL_QSA_EIGHT_HEADS: explicit on/off, absent = TURBO default only");
+        refused = false;
+        try { (void)qwen_lever::parse_prompt_qsa_eight_heads_switch("yes"); } catch (const std::invalid_argument&) { refused = true; }
+        expect(refused, "STRIX_PREFILL_QSA_EIGHT_HEADS refuses other values");
         // K-quant BF16 slot image: rides the K-quant envelope with FP16 operands and has its own identity.
         {
             const auto profile = strix::DecodeNumericalProfile::exact_v5;
@@ -719,6 +729,28 @@ int main() try {
                     expect(!bypass.options.prompt_moe_wmma_bf16 && !bypass.options.prompt_qsa_eight_heads,
                         "master prefill switch suppresses compact slots and eight-head QSA");
                 }
+                if (!eight && !wmma && !moe_code) {
+                    // Unset switch: the tier default (TURBO on; EXACT and FAST off until FAST gate v2), the same on the
+                    // CLI and server routes with one identity; an explicit 0 and the master FP16 switch turn it off.
+                    auto unset_cli = prompt, unset_server = server;
+                    unset_cli.prompt_qsa_eight_heads_request.reset();
+                    unset_server.prompt_qsa_eight_heads_request.reset();
+                    const auto d_cli = resolve_effective_config({unset_cli, {}, false}, q4, info, file, "other-content", caps, memory);
+                    const auto d_srv = resolve_effective_config({unset_server, {}, false}, q4, info, file, "other-content", caps, memory);
+                    const bool want = tier == "turbo";
+                    expect(d_cli.options.prompt_qsa_eight_heads == want && d_srv.options.prompt_qsa_eight_heads == want &&
+                        ((numerical_profile_pair(d_cli.options).fast_components & kFastPrefillQsaEightHeads) != 0U) == want &&
+                        numerical_profile_pair_identity(numerical_profile_pair(d_cli.options)) ==
+                            numerical_profile_pair_identity(numerical_profile_pair(d_srv.options)),
+                        "eight-head QSA tier default (TURBO only), CLI and server agree, for " + std::string(tier));
+                    auto master_unset = unset_cli;
+                    master_unset.prefill_exact_fp16 = true;
+                    const auto d_master = resolve_effective_config({master_unset, {}, false}, q4, info, file, "other-content", caps, memory);
+                    expect(!d_master.options.prompt_qsa_eight_heads, "master FP16 switch suppresses the eight-head default");
+                    unset_cli.prompt_qsa_eight_heads_request = false;
+                    const auto d_off = resolve_effective_config({unset_cli, {}, false}, q4, info, file, "other-content", caps, memory);
+                    expect(!d_off.options.prompt_qsa_eight_heads, "STRIX_PREFILL_QSA_EIGHT_HEADS=0 turns the TURBO default off");
+                }
                 score.prompt_capability = false;
                 const auto declined = resolve_effective_config({score, {}, false}, q4, info, file, "other-content", caps, memory);
                 expect(!declined.admitted && declined.error.starts_with("teacher prompt route not admitted:"),
@@ -833,7 +865,11 @@ int main() try {
                         "master off restores the incumbent operand: " + what);
                 }
                 // An HC lever request admits the HC family alone: prompt arithmetic with its own identity.
-                const bool arith = on || hc_family;
+                // TURBO also selects the FP16 eight-head attend by default (prompt_qsa_eight_heads_auto): prompt arithmetic.
+                const bool eight_default = tier == "turbo";
+                expect(cli.options.prompt_qsa_eight_heads == eight_default && served.options.prompt_qsa_eight_heads == eight_default,
+                    "eight-head QSA follows the tier default on CLI and server: " + what);
+                const bool arith = on || hc_family || eight_default;
                 expect(cli.arithmetic_fallback == (arith ? "" : "capability-exact-prompt") &&
                     cli.options.numerical_profile == DecodeNumericalProfile::exact_v5 && !cli.options.prefill_numerical_profile,
                     "route arithmetic receipt and unsplit decode profile: " + what + " fallback '" + cli.arithmetic_fallback + "'");

@@ -128,6 +128,21 @@ inline constexpr std::uint64_t kPromptMoeWmmaAutoMinTokens = 8192U;
     return (tier == Tier::fast || tier == Tier::turbo) && kquant_experts && max_prompt_tokens >= kPromptMoeWmmaAutoMinTokens;
 }
 
+// STRIX_PREFILL_QSA_EIGHT_HEADS: 1 = on, 0 = off, unset/empty = the tier default below. Any other value is refused.
+[[nodiscard]] inline std::optional<bool> parse_prompt_qsa_eight_heads_switch(const char* value) {
+    if (!value || !*value) return std::nullopt;
+    if (std::string_view(value) == "1") return true;
+    if (std::string_view(value) == "0") return false;
+    throw std::invalid_argument("STRIX_PREFILL_QSA_EIGHT_HEADS must be 0 or 1");
+}
+// Tier default of the FP16 eight-head prefill attention (no explicit switch): TURBO on, every other tier off.
+// Cause: the fused union attend groups G x (16 / TR) query heads per KV head (12 at the default tile), so a model with
+// eight query heads per KV head (Qwen4 35B-A3B: 16 / 2) is declined by the fused route and runs the exact score /
+// softmax / value groups; the eight-head form (TR 4, G 2) is the only fused attend that covers it. Receipt: allin54 mx
+// (Qwen4 35B-A3B UD-Q4_K_XL, gfx1151, p8192 TURBO, cluster1) ref 9361.6 ms -> eight heads 5220.3 ms prefill, generated
+// ids identical over the 8 decode steps, logits changed (lossy). FAST stays opt-in until its gate v2 receipt.
+[[nodiscard]] constexpr bool prompt_qsa_eight_heads_auto(Tier tier) noexcept { return tier == Tier::turbo; }
+
 [[nodiscard]] constexpr std::uint32_t prompt_moe_components(bool envelope, bool code, Tier tier) noexcept {
     if (!prompt_moe_wmma(envelope, true, tier)) return 0U;
     return kFastPrefillMoeKQuant | (code ? kFastPrefillMoeBf16Code : 0U);

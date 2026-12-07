@@ -1318,7 +1318,7 @@
 {"STRIX_PREFILL_POST_CONV_RESIDUAL", "flag", "off", "unclassified", ""},
 {"STRIX_PREFILL_Q8_BF16", "flag", "off", "profile", ""},
 {"STRIX_PREFILL_Q8_BF16_EPOCH", "flag", "off", "unclassified", ""},
-{"STRIX_PREFILL_QSA_EIGHT_HEADS", "flag", "off", "unclassified", ""},
+{"STRIX_PREFILL_QSA_EIGHT_HEADS", "text", "site", "unclassified", ""},
 {"STRIX_PREFILL_ROUTER_CHECK", "flag", "off", "diagnostic", "docs/optimizations.md"},
 {"STRIX_PREFILL_ROUTER_FUSE", "flag", "off", "unclassified", ""},
 {"STRIX_PREFILL_ROUTER_SELECT", "flag", "on", "unclassified", "docs/optimizations.json"},

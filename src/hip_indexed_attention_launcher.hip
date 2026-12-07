@@ -3883,7 +3883,7 @@ void launch_indexed_attention(const ExecutionDispatchContext& context, void* use
         score_slots, checked_u32(workspace_layout.maximum_selected_tokens, "maximum_selected_tokens"), attention_heads, kv_heads,
         head_dim, workspace.attention_scores, dynamic_selection);
     else if (!launch_decode_r1_scores_v2(workspace.q_gate, reinterpret_cast<const std::uint16_t*>(kv_state.address),
-            workspace.selected_indices, workspace.attention_scores, selected_count,
+            workspace.selected_indices, workspace.attention_scores, score_slots,
             checked_u32(workspace_layout.maximum_selected_tokens, "maximum_selected_tokens"), attention_heads, kv_heads, head_dim,
             dynamic_selection, device_graph, hip_execution_stream())) STRIX_HIP_LAUNCH_GGL(Rdna3Layout,
         attention_score_kernel,
@@ -5388,12 +5388,13 @@ __device__ __forceinline__ void qsa_pinned_scatter(float (&v)[P], unsigned lane)
     }
 }
 // block_x: the launch's blockIdx.x; the merged cohort verify form (hip_qsa_cohort_part2.inc) passes one session's
-// views and that session's block there.
+// views and that session's block there. CheckFinite / status: the captured graph binding reports a non-finite score.
 template <bool Compact, unsigned Rows, unsigned G, unsigned Slots, QsaScoreOrder Order, bool LongWalk,
-    class Views = QsaRowsAttentionViews<Rows>>
+    bool CheckFinite = false, class Views = QsaRowsAttentionViews<Rows>>
 __device__ __forceinline__ void attention_score_rows_pinned_form(const Views& views,
     const std::uint16_t* kv_state, std::uint32_t maximum_selected, std::uint32_t attention_heads, std::uint32_t kv_heads,
-    std::uint32_t head_dim, std::uint32_t slots, const std::uint32_t* halt, std::uint32_t block_x) {
+    std::uint32_t head_dim, std::uint32_t slots, const std::uint32_t* halt, std::uint32_t block_x,
+    std::uint32_t* status = nullptr) {
 #pragma clang fp contract(off)
     if (mtp_stage_halted(halt)) return;
     static_assert(Slots <= 32U);
@@ -5449,8 +5450,12 @@ __device__ __forceinline__ void attention_score_rows_pinned_form(const Views& vi
         }
         qsa_pinned_scatter<P, Order>(partial, lane);
         const auto h = qsa_scatter_head<P>(lane);
-        if (h < G && (lane & ((32U / P) - 1U)) == 0U)
+        if (h < G && (lane & ((32U / P) - 1U)) == 0U) {
+            if constexpr (CheckFinite) {
+                if (!isfinite(partial[0])) atomicOr(status, 8U);
+            }
             scores[static_cast<std::uint64_t>(head0 + h) * maximum_selected + slot] = partial[0] / scale;
+        }
     };
     if constexpr (LongWalk) {
         attn_core::walk_prefetched_keys(first, last, score);
@@ -5750,11 +5755,11 @@ void launch_draft_one_block_scores(bool v2, const float* q_gate, const std::uint
         dim3(kThreads), 0, stream, q_gate, kv, selected, count, maximum, heads, kv_heads, dim, scores, selection, halt);
     check_hip(hipGetLastError(), "MTP attention scores enqueue");
 }
-// STRIX_QSA_DECODE_ATTN_V2 (default on): the plain one-row QSA step (launch_indexed_attention, eager) scores with the
+// STRIX_QSA_DECODE_ATTN_V2: the plain one-row QSA step scores with the
 // draft step's attention_score_rows_pinned_kernel<1, 4, 16, lds_tree> in place of attention_score_kernel: the four query
 // heads of one KV head share each K row, every product and addition operand-pinned to attention_score_kernel's tree, so the
-// scores are byte-identical (NaN payloads included). Device graphs, graph-position selection and a non-finite status
-// word keep attention_score_kernel (the pinned kernel reads neither). Off with STRIX_QSA_DECODE_ATTN_V2=0, under the
+// scores are byte-identical (NaN payloads included). Captured decode uses the same grouped body with the live
+// selection count and arithmetic status. Off with STRIX_QSA_DECODE_ATTN_V2=0, under the
 // baseline, STRIX_QPF2K_DEFAULTS=0 and GSQ checkpoints.
 bool qsa_decode_attn_v2_enabled() {
     // Environment policy once; the GSQ exclusion per call (the model is a thread-local scope).
@@ -5773,10 +5778,32 @@ bool decode_r1_attn_v2_route(bool enabled, bool device_graph, const GraphSelecti
 // v2 score (eager, no graph position or status) plus the draft value bounds. Off with STRIX_QSA_DECODE_VALUE_V2=0, under
 // the baseline, STRIX_QPF2K_DEFAULTS=0 and GSQ checkpoints.
 bool qsa_decode_value_v2_enabled();
+#include "attn_core/hip_qsa_pinned_graph.inc"
+
+void launch_graph_pinned_scores(const float* q_gate, const std::uint16_t* kv, const std::uint32_t* selected,
+    float* scores, std::uint32_t slots, std::uint32_t maximum, std::uint32_t heads, std::uint32_t kv_heads,
+    std::uint32_t dim, GraphSelectionArguments selection, hipStream_t stream) {
+    QsaRowsAttentionViews<1U> views{};
+    views.q_gate[0] = q_gate;
+    views.selected[0] = selected;
+    views.scores[0] = scores;
+    const auto waves = static_cast<std::uint64_t>(heads / kDraftV2Group) * ((slots + 15U) / 16U);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, attention_score_graph_pinned_kernel,
+        dim3(checked_u32((waves + 7U) / 8U, "graph grouped score grid")), dim3(kThreads), 0, stream,
+        views, kv, maximum, heads, kv_heads, dim, slots, selection);
+}
+
 bool launch_decode_r1_scores_v2(const float* q_gate, const std::uint16_t* kv, const std::uint32_t* selected, float* scores,
     std::uint32_t count, std::uint32_t maximum, std::uint32_t heads, std::uint32_t kv_heads, std::uint32_t dim,
     const GraphSelectionArguments& selection, bool device_graph, hipStream_t stream) {
-    if (!decode_r1_attn_v2_route(qsa_decode_attn_v2_enabled(), device_graph, selection, count, heads, kv_heads, dim)) return false;
+    const bool enabled = qsa_decode_attn_v2_enabled();
+    if (device_graph) {
+        if (!enabled || !selection.position.position || !selection.position.status || !count ||
+            !window_attn_v2_admitted(kDraftV2Group, heads, kv_heads, dim)) return false;
+        launch_graph_pinned_scores(q_gate, kv, selected, scores, count, maximum, heads, kv_heads, dim, selection, stream);
+        return true;
+    }
+    if (!decode_r1_attn_v2_route(enabled, false, selection, count, heads, kv_heads, dim)) return false;
     launch_draft_one_block_scores(true, q_gate, kv, selected, scores, count, maximum, heads, kv_heads, dim, selection, stream);
     return true;
 }
@@ -11502,6 +11529,19 @@ void enqueue_draft_one_block(const DraftAttention& a, bool v2, bool tail, hipStr
         a.count, a.maximum, a.heads, a.kv_heads, a.dim, a.output, dynamic, nullptr);
     check_hip(hipGetLastError(), "qpersist diagnostic draft one-block tail");
 }
+void enqueue_graph_decode_scores(const DraftAttention& a, bool grouped, hipStream_t stream) {
+    validate(a, stream);
+    if (!a.position || !a.status || !a.ratio || !window_attn_v2_admitted(kDraftV2Group, a.heads, a.kv_heads, a.dim))
+        throw std::invalid_argument("QSA graph score diagnostic shape is not admitted");
+    if (grouped)
+        launch_graph_pinned_scores(a.query, a.kv, a.selected, a.scores, a.count, a.maximum, a.heads, a.kv_heads,
+            a.dim, selection(a), stream);
+    else
+        launch_draft_one_block_scores(false, a.query, a.kv, a.selected, a.scores, a.count, a.maximum, a.heads,
+            a.kv_heads, a.dim, selection(a), stream);
+    check_hip(hipGetLastError(), "QSA graph score diagnostic");
+}
+
 void enqueue_decode_split_k(const DraftAttention& a, hipStream_t stream) {
     validate(a, stream);
     if (a.position || a.status || !eager_selected::SplitK::fits(a.count, a.maximum, a.dim))

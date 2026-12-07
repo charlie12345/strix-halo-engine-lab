@@ -1589,7 +1589,8 @@ Four exact changes to the one-row (plain, non-MTP) decode step, each with its ow
 
 - `STRIX_QSA_DECODE_ATTN_V2`: the QSA attention score runs the draft step's grouped form (four query heads of one KV head
   share each K row, one wave per 16 slots) instead of one 256-thread workgroup per (head, slot). Every product and
-  addition is operand-pinned to `attention_score_kernel`'s tree.
+  addition is operand-pinned to `attention_score_kernel`'s tree. Graph decode uses the same score body with a
+  fixed grid, a live count read from the graph position, and the graph arithmetic status.
 - `STRIX_QSA_DECODE_VALUE_V2`: after the same softmax, value/gate runs the draft step's two-launch value kernel (four
   query heads per value load, eight feature slices) instead of one workgroup per head; the same ascending-slot fma
   chain per (head, feature) and the same BF16 epilogue.
@@ -1606,7 +1607,7 @@ Four exact changes to the one-row (plain, non-MTP) decode step, each with its ow
   threshold; the last tile commits, sets status bit 8 and merges the first-error record, then clears the tickets.
   Contract `include/strix/moe_slot_merge.hpp`; 48 fewer launches per Qwen MoE token.
 
-- **Preconditions:** Eager plain one-row decode (CLI serial route, either rope route); BF16 KV, head_dim 256, a multiple of four query heads per KV head; no device graph, graph position or status word. The fused maxima need the serial decode pool's own scores with the maxima selection (`STRIX_QSA_DECODE_SELECT`) and are declined under `STRIX_QSA_DECODE_POOL_CHECK=1`. The MoE glue needs the A8 down profile with deferred MoE status. MTP windows, prefill tiles and cohorts are untouched.
+- **Preconditions:** Plain one-row decode (CLI serial route, either rope route), BF16 KV, head_dim 256, a multiple of four query heads per KV head. QSA grouped value/gate requires eager execution. The fused maxima need the serial decode pool's own scores with the maxima selection (`STRIX_QSA_DECODE_SELECT`) and are declined under `STRIX_QSA_DECODE_POOL_CHECK=1`. The MoE glue needs the A8 down profile with deferred MoE status.
 - **Automatic selection:** On when unset; `=0`, `--baseline`, `STRIX_BASELINE=1` and `STRIX_QPF2K_DEFAULTS=0` turn each off; GSQ checkpoints keep the three QSA items off. All four are allowed on the explicit YaRN route.
 - **Fallback notice:** Unadmitted shapes and routes run the previous kernels without a notice.
 - **Exactness evidence:** Byte-identical by construction and fixture: `strix-hip-qsa-window-attn-v2-tests` (score, probabilities and value/gate output vs `attention_score_kernel` + `attention_softmax_kernel` + `attention_output_kernel`, NaN keys and queries), `strix-hip-qsa-decode-pool-bf16-tests` (scores and group maxima vs the scorer plus `row_maxima_kernel`, 1..262,144 blocks, non-finite keys, canaries), `strix-hip-q4k-a8-probe-tests` (serial prologue vs clear + route checks + quantizer for every error class) and `strix-hip-moe-r1-glue-tail-tests` (tail vs merge, finite scan, commit and publication: sticky status, +-inf, NaN payloads, BF16 overflow, invalid route, preset record). Full model: a 2,304-token prompt (576 complete blocks, above the 512-block selection) and a 32,768-token prompt (64 steps) give byte-identical full FP32 logits for every decode step ON vs OFF vs ON, tokens identical at 1K and 32K.
@@ -1743,7 +1744,9 @@ Three EXACT levers, each bitwise its incumbent path:
   Q8-output and lane-chain HC levers on those packs.
 - `hc-lane-proj`: HC down/inject projections as one ascending lane chain per output (HC width % 256).
 - `moe-wave-rows`: routed experts with one wave per output row (the 256 virtual leaves and tree of the block GEMV),
-  all top_k slots in three launches; the down chain sums the slots from +0 in the incumbent order. Packs outside
+  all top_k slots in three launches. Aligned Q4_K gate/up on the single-row wave uses two launches by pairing the
+  projections and computing the FP32 activation before writing the slot. The down chain sums the slots from +0
+  in the incumbent order. Packs outside
   gate/up {Q4_K, Q5_K, Q8_0} and down {Q5_1, Q8_0, Q5_K} keep the incumbent launches. With the A8 set the MoE
   workspace is the max of both layouts.
 

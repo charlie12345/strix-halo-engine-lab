@@ -356,6 +356,75 @@ void fixture_case(unsigned rows, unsigned count, bool sparse, Pattern pattern, b
     ++compared;
 }
 
+void graph_score_fixture() {
+    constexpr unsigned heads = 16U, dim = 256U;
+    constexpr std::size_t score_floats = static_cast<std::size_t>(heads) * kMaximum;
+    constexpr unsigned char poison = 0x5aU;
+    const auto w = make_window(1U, dim, kMaximum, true, Pattern::random);
+    Owner owner;
+    auto* const query = owner.upload(w.query[0]);
+    auto* const position = owner.allocate<std::uint64_t>(1U, poison);
+    DraftAttention base;
+    base.query = query;
+    base.selected = owner.upload(w.selected[0]);
+    base.kv = owner.upload(w.kv);
+    base.output = owner.allocate<float>(heads * dim, poison);
+    base.heads = heads; base.kv_heads = kKvHeads; base.dim = dim;
+    base.count = kMaximum; base.maximum = kMaximum;
+    base.position = position; base.context = 16384U; base.ratio = 4U; base.topk = 512U;
+    std::array arms{base, base};
+    struct Graphs {
+        std::array<hipGraphExec_t, 2> exec{};
+        std::array<hipGraph_t, 2> graph{};
+        ~Graphs() {
+            for (auto e : exec) if (e) (void)hipGraphExecDestroy(e);
+            for (auto g : graph) if (g) (void)hipGraphDestroy(g);
+        }
+    } graphs;
+    for (std::size_t i = 0; i < arms.size(); ++i) {
+        arms[i].status = owner.allocate<std::uint32_t>(1U, poison);
+        arms[i].scores = owner.allocate<float>(score_floats, poison);
+        owner.finish();
+        check(hipStreamBeginCapture(owner.stream, hipStreamCaptureModeThreadLocal));
+        enqueue_graph_decode_scores(arms[i], i == 1U, owner.stream);
+        check(hipStreamEndCapture(owner.stream, &graphs.graph[i]));
+        check(hipGraphInstantiate(&graphs.exec[i], graphs.graph[i], nullptr, nullptr, 0U));
+    }
+    const auto replay = [&](std::uint64_t pos, std::uint32_t initial_status, std::uint32_t expected_status) {
+        check(hipMemcpy(position, &pos, sizeof pos, hipMemcpyHostToDevice));
+        for (std::size_t i = 0; i < arms.size(); ++i) {
+            check(hipMemsetAsync(arms[i].scores, poison, score_floats * sizeof(float), owner.stream));
+            check(hipMemcpy(arms[i].status, &initial_status, sizeof initial_status, hipMemcpyHostToDevice));
+            check(hipGraphLaunch(graphs.exec[i], owner.stream));
+            const auto bytes = owner.read(arms[i].status, sizeof expected_status);
+            std::uint32_t actual = 0U;
+            std::memcpy(&actual, bytes.data(), sizeof actual);
+            require(actual == expected_status, "graph score status differs");
+        }
+        if (expected_status == 8U) return;  // A concurrent fault can stop additional blocks at different points.
+        const auto reference = owner.read(arms[0].scores, score_floats * sizeof(float));
+        strict(reference, owner.read(arms[1].scores, score_floats * sizeof(float)), "graph grouped score bytes");
+        const auto visible = pos + 1U;
+        const auto live = initial_status != 0U || pos >= base.context ? 0U : std::min<std::uint64_t>(visible / 4U, 512U) * 4U + visible % 4U;
+        if (live != 0U)
+            require(std::any_of(reference.begin(), reference.begin() + sizeof(float),
+                [](auto b) { return b != poison; }), "graph score did not write the first live slot");
+        for (std::size_t h = 0; h < heads; ++h) {
+            const auto first = (h * kMaximum + live) * sizeof(float);
+            const auto last = (h + 1U) * kMaximum * sizeof(float);
+            for (auto i = first; i < last; ++i)
+                require(reference[i] == poison, "graph score wrote outside the live selection");
+        }
+    };
+    for (const auto pos : {0U, 14U, 15U, 16U, 2047U, 8191U, 8194U, 16384U}) replay(pos, 0U, 0U);
+    replay(8191U, 4U, 4U);
+    const float nonfinite = std::numeric_limits<float>::infinity();
+    check(hipMemcpy(query, &nonfinite, sizeof nonfinite, hipMemcpyHostToDevice));
+    replay(8191U, 0U, 8U);
+    owner.guards();
+    std::puts("graph grouped score replay PASS");
+}
+
 int split_k_fixture() {
     constexpr unsigned dim = 256U;
     const std::size_t score_floats = static_cast<std::size_t>(kHeads) * kMaximum;
@@ -706,6 +775,10 @@ int grouped_split_k_bench(unsigned reps) {
 
 int main(int argc, char** argv) {
     try {
+        if (argc > 1 && std::string_view(argv[1]) == "graph-score") {
+            graph_score_fixture();
+            return 0;
+        }
         if (argc > 1 && std::string_view(argv[1]) == "split-k")
             return split_k_fixture();
         if (argc > 1 && std::string_view(argv[1]) == "grouped-split-k")

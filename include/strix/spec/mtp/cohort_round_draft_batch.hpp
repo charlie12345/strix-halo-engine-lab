@@ -11,8 +11,9 @@
 // The batch's row contract preserves the per-lane proposals and proposal state. A member the batch cannot run (sampled
 // drafts, another kernel branch, an owner with other weights) declines and drafts alone, as before.
 //
-// Switches: STRIX_COHORT_DRAFT_BATCH=1 enables this preference. STRIX_MTP_DRAFT_BATCH set to 0
-// or 1 still decides every route's batch, this one included. Host-only header (no HIP), for engines and host tests.
+// Default ON (measured: Qwen4 Q4_K TURBO served cohort on one node, same tokens in every run, C4 +9.9 %, C8 +5.1 %);
+// STRIX_COHORT_DRAFT_BATCH=0 keeps per-lane chains. STRIX_MTP_DRAFT_BATCH set to 0 or 1 still decides every route's
+// batch, this one included. Host-only header (no HIP), for engines and host tests.
 
 #include "strix/lever.hpp"
 
@@ -21,10 +22,10 @@
 namespace strix::spec {
 
 inline constexpr lever::Decl cohort_round_draft_batch_lever{
-    "cohort-round-draft-batch", "STRIX_COHORT_DRAFT_BATCH", lever::Exactness::bitwise, false, {}, {},
-    {}};
+    "cohort-round-draft-batch", "STRIX_COHORT_DRAFT_BATCH", lever::Exactness::bitwise, true, {}, {},
+    "served cohort A/B, Qwen4 Q4_K TURBO, one node: C4 89.2 -> 98.1, C8 124.0 -> 130.3 tok/s, same tokens"};
 
-// The choice for a raw switch value (nullptr or empty: automatic, which is OFF).
+// The choice for a raw switch value (nullptr or empty: automatic, which is ON).
 [[nodiscard]] inline lever::Choice cohort_round_draft_batch_choice(const char* value) {
     return lever::select(cohort_round_draft_batch_lever, lever::Inputs{}, value);
 }

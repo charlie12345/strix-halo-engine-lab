@@ -1626,10 +1626,10 @@ Removal candidates, not proven dead.
 | `STRIX_QPERSIST_DRAFT_ATTN` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QPERSIST_DRAFT_ATTN_SCORE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QPERSIST_DRAFT_ATTN_TAIL` | text | site | unclassified | **UNDOCUMENTED** |
-| `STRIX_QPERSIST_DRAFT_SCORE` | flag | off | unclassified | `docs/decisions/decision-register.md` |
+| `STRIX_QPERSIST_DRAFT_SCORE` | flag | on | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_QPERSIST_GDN_TAIL` | flag | off | unclassified | `docs/decisions/decision-register.md` |
-| `STRIX_QPERSIST_MTP_CACHE` | flag | off | unclassified | `docs/decisions/decision-register.md` |
-| `STRIX_QPERSIST_QSA_TAIL` | flag | off | unclassified | `docs/decisions/decision-register.md` |
+| `STRIX_QPERSIST_MTP_CACHE` | flag | on | unclassified | `docs/decisions/decision-register.md` |
+| `STRIX_QPERSIST_QSA_TAIL` | flag | on | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_QPF2K_COMPACT_IMAGES` | text | site | unclassified | `docs/engine/prefill/compact-stage-images.md` |
 | `STRIX_QPF2K_COMPACT_INPUTS` | text | site | profile | `docs/engine/prefill/compact-stage-images.md` |
 | `STRIX_QPF2K_DEFAULTS` | flag | on | unclassified | `docs/engine/prefill/hc-output-wmma-qualification.md` |

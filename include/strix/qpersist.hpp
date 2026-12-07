@@ -7,9 +7,12 @@
 #include <cstdlib>
 
 namespace strix {
-// Independent experiments: none inherits STRIX_DISPATCH_FUSE (the window tails below do, by size). Default off.
+// D-059 persistent draft score, attention tail and draft cache: the same reduction trees and roundings as the
+// launches they replace (tokens identical), default ON (=0 keeps the separate launches). None inherits
+// STRIX_DISPATCH_FUSE (the window tails below do, by size). The multi-session draft batch's attention rows exist only
+// for this branch (hip_mtp_attention_draft_rows_supported), so with them off every draft batch declines.
 inline bool qpersist_draft_score_enabled() noexcept {
-    static const bool on = strix::envcfg::flag("STRIX_QPERSIST_DRAFT_SCORE", false);
+    static const bool on = strix::envcfg::flag("STRIX_QPERSIST_DRAFT_SCORE", true);
     return on;
 }
 // STRIX_QSA_FAST_INT8=1 (opt-in): the fast prefill QSA kernels read kv-int8-tok-v1 (dequantized, rounded once to FP16).
@@ -23,7 +26,7 @@ inline bool qsa_tail_int8_enabled() noexcept {
     return on;
 }
 inline bool qpersist_qsa_tail_enabled() noexcept {
-    static const bool on = strix::envcfg::flag("STRIX_QPERSIST_QSA_TAIL", false);
+    static const bool on = strix::envcfg::flag("STRIX_QPERSIST_QSA_TAIL", true);
     return on;
 }
 // STRIX_QPERSIST_DRAFT_ATTN (Q7 arm E, default ON): the MTP draft's score + tail use the exact
@@ -35,7 +38,7 @@ inline const char* qpersist_draft_attention_setting() noexcept {
     return value;
 }
 inline bool qpersist_mtp_cache_enabled() noexcept {
-    static const bool on = strix::envcfg::flag("STRIX_QPERSIST_MTP_CACHE", false);
+    static const bool on = strix::envcfg::flag("STRIX_QPERSIST_MTP_CACHE", true);
     return on;
 }
 inline bool qpersist_gdn_tail_enabled() noexcept {

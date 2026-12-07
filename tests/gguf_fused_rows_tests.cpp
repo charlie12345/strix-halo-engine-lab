@@ -310,8 +310,8 @@ int main() {
         check(h32_pack.pack && h32_pack.pack->id == strix::qwen_packs::qwen4_h32_pack_id &&
               strix::qwen_packs::turbo_class(*h32_pack.pack), "H32 experts use the explicit TURBO pack identity");
         strix::qwen_packs::require_qwen4_h32_pack(h32.info, true);
-        const auto refuses_h32 = [](const auto& info, bool fast_or_turbo) {
-            try { strix::qwen_packs::require_qwen4_h32_pack(info, fast_or_turbo); }
+        const auto refuses_h32 = [](const auto& info, bool turbo_tier) {
+            try { strix::qwen_packs::require_qwen4_h32_pack(info, turbo_tier); }
             catch (const std::invalid_argument&) { return true; }
             return false;
         };

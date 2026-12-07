@@ -13,6 +13,7 @@
 #include <mutex>
 #include <random>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <type_traits>
 #include <vector>
@@ -73,7 +74,7 @@ strix::pair::PipeOptions options() {
 }
 // Runs all ranks through the shared order; returns the last stage's chunk order.
 std::vector<std::uint64_t> run(const strix::pair::StageMap& map, std::uint64_t chunks, unsigned seed,
-    Channel* forward_log = nullptr, std::size_t extra_bytes = 0) {
+    Channel* forward_log = nullptr, std::size_t extra_bytes = 0, bool hold_input = false) {
     Channel forward, reverse;
     Channel& fwd = forward_log ? *forward_log : forward;
     std::vector<std::unique_ptr<Channel>> links;
@@ -109,7 +110,7 @@ std::vector<std::uint64_t> run(const strix::pair::StageMap& map, std::uint64_t c
                     require(in.payload.size() == size(step.chunk, b), "payload size kept");
                     for (std::size_t i = 0; i < in.payload.size(); ++i)
                         require(in.payload[i] == pattern(step.chunk, b, i), "payload bytes kept");
-                    pipes.release_in(step.chunk, b);
+                    if (!hold_input) pipes.release_in(step.chunk, b);
                 }
                 if (step.stage + 1U < map.stages()) {
                     auto& out = pipes.acquire_out(step.chunk, step.stage);
@@ -121,6 +122,7 @@ std::vector<std::uint64_t> run(const strix::pair::StageMap& map, std::uint64_t c
                 } else {
                     finished.push_back(step.chunk);
                 }
+                if (hold_input && step.stage > 0U) pipes.release_in(step.chunk, step.stage - 1U);  // the k-pf2xd v=3 form
             }
             pipes.finish();
         } catch (const std::exception& e) {
@@ -255,6 +257,16 @@ int main() try {
         bool threw = false;
         try { (void)pipes.acquire_in(0U, 0U); } catch (const std::runtime_error&) { threw = true; }
         require(threw && engine_calls == 0U, "malformed v4 header rejected before engine validation");
+    }
+    {  // k-pf2run regression: holding the input across the output acquire (release at step end, the Qwen v=3 form
+       // that deadlocked over usb4 in k-tkc4 t1r: a circular wait, two slots per direction) is refused immediately
+       // with the named cause instead of hanging; the release-at-load form of the same map and chunk count completes.
+        const auto map = StageMap::parse("0,6,12,19,26,33,40", 40U);
+        require(run(map, 4U, 7U).size() == 4U, "v=3 4 chunks release-at-load completes");
+        std::string what;
+        try { (void)run(map, 4U, 7U, nullptr, 0U, true); } catch (const std::runtime_error& e) { what = e.what(); }
+        require(what.find("release the step's input frame before acquiring its output") != std::string::npos,
+            "hold-and-wait refused with its cause");
     }
     {  // out-of-order use is refused
         const auto map = StageMap::parse("0,12,24,36,48", 48U);

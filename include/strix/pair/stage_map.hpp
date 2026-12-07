@@ -284,7 +284,15 @@ public:
         return stage_sequence(chunk, boundary, chunks_, map_.virtual_stages(), stage_group_chunks, map_.world);
     }
     // Producer (owner of stage `boundary`): the pipe-owned words are set; the engine adds its own and releases.
+    // A step releases its input before it acquires its output (load, fence, release_in, then compute and save). With
+    // two slots per direction, holding the input while waiting for an output slot is a circular wait at v > 1:
+    // the output slot frees only when the peer consumes, and the peer can be waiting for this rank's ACK of the held
+    // input. That is what deadlocked Qwen4 v=3 over usb4 (k-tkc4 t1r). regime.hpp interleaved_wall_ms prices the
+    // release-at-load form.
     PipeFrame& acquire_out(std::uint64_t chunk, std::uint32_t boundary) {
+        if (held_in_)
+            throw std::logic_error("pair stage seam: release the step's input frame before acquiring its output "
+                                   "(hold-and-wait deadlocks interleaved stages)");
         const auto q = checked(chunk, boundary, rank_, next_out_);
         auto& frame = out_->acquire(q);
         frame.header[1] = q;
@@ -294,8 +302,16 @@ public:
     }
     void release_out(std::uint64_t chunk, std::uint32_t boundary) { out_->release(advance(chunk, boundary, rank_, next_out_)); }
     // Consumer (owner of stage boundary + 1).
-    PipeFrame& acquire_in(std::uint64_t chunk, std::uint32_t boundary) { return in_->acquire(checked(chunk, boundary, incoming_rank(), next_in_)); }
-    void release_in(std::uint64_t chunk, std::uint32_t boundary) { in_->release(advance(chunk, boundary, incoming_rank(), next_in_)); }
+    PipeFrame& acquire_in(std::uint64_t chunk, std::uint32_t boundary) {
+        if (held_in_) throw std::logic_error("pair stage seam: one input frame at a time (release the previous one first)");
+        auto& frame = in_->acquire(checked(chunk, boundary, incoming_rank(), next_in_));
+        held_in_ = true;
+        return frame;
+    }
+    void release_in(std::uint64_t chunk, std::uint32_t boundary) {
+        in_->release(advance(chunk, boundary, incoming_rank(), next_in_));
+        held_in_ = false;
+    }
     // Every frame of both directions was consumed (both transports may then carry the hand-off).
     void finish() {
         if (out_) out_->finish(count(rank_));
@@ -324,6 +340,7 @@ private:
     std::uint64_t fnv_ = map_.fnv();
     std::vector<StageStep> order_;
     std::uint64_t next_out_ = 0, next_in_ = 0;
+    bool held_in_ = false;  // an acquired input frame not released yet (acquire_out refuses while set)
     std::unique_ptr<Pipe> out_, in_;  // declared last: destroyed (workers stopped) before the state above
 };
 } // namespace strix::pair

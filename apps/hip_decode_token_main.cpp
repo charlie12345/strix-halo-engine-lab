@@ -6637,7 +6637,6 @@ static int run_decode_entry(
                 strix::qwen_pp::run_stage_order(stage_chunks, session, stage_views, stage_frontiers, stage_map,
                     stage_pipes->order(), [&](std::uint32_t stage) { return stage / stage_map.world; },
                     [&](const strix::pair::StageStep& step) {
-                        if (step.stage != 0U) stage_pipes->release_in(step.chunk, step.stage - 1U);
                         const auto now = std::chrono::steady_clock::now();
                         std::fprintf(stderr, "qwen-pair rank=%u stage=%u chunk=%llu step-ms=%.3f\n", pair_rank, step.stage,
                             static_cast<unsigned long long>(step.chunk), std::chrono::duration<double, std::milli>(now - stage_step_start).count());

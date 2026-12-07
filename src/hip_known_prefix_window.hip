@@ -1085,6 +1085,9 @@ struct HipKnownPrefixWindow::Impl {
             }
             if (save && pair_stages) pair_stages->release_out(qwen_pp::pipe_step.chunk, qwen_pp::pipe_step.stage);
             else if (save) pair_context.pipe->release(pair_context.sequence);
+            // v > 1: the rows are in the engine (seam_stream fence above; the staging copies run on that stream), so
+            // the input slot goes back now, before this step saves (StagePipes refuses hold-and-wait).
+            else if (pair_stages) pair_stages->release_in(qwen_pp::pipe_step.chunk, qwen_pp::pipe_step.stage - 1U);
         }
         pp_seam_valid = save;
         if (pp_local && save) {

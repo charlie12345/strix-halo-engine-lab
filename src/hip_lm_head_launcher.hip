@@ -1775,19 +1775,6 @@ void lm_head_known_window_rows_launch(std::span<const ExecutionDispatchContext> 
         const std::size_t piece = lm_head_cohort_piece_rows(q6p::iu4::find_q4_g64(p.weights, v, h) != nullptr);
         for (std::size_t first = 0; first < rows.size(); first += piece) {
             const auto n = static_cast<unsigned>(std::min<std::size_t>(piece, rows.size() - first));
-            // A piece that cannot stage runs as staged lean window pieces (strix/lm_head_rows_form.hpp), same bits.
-            if (lm_head_rows_form(LmHeadRowsFormQuery{n, h, lm_head_rows_lds_limit, lm_head_window_max_rows, 16U, true,
-                    lm_head_rows_wide_mode() != 0, lm_head_cohort_window_pieces_enabled()}) == LmHeadRowsForm::window_pieces) {
-                auto lean = config;
-                lean.rows_lean = config.rows_lean ? config.rows_lean : 2U;
-                for (std::size_t sub = 0; sub < n; sub += lm_head_window_max_rows) {
-                    const auto m = static_cast<unsigned>(std::min<std::size_t>(lm_head_window_max_rows, n - sub));
-                    const auto window = p.piece(first + sub, m);
-                    if (lean_rows_admitted(lean, m)) launch_lean_rows(lean.rows_lean, m, window, p.weights, h, v, nullptr, stream);
-                    else launch_lm_head_rows_up_to_16(m, window, p.weights, h, v, stream);
-                }
-                continue;
-            }
             const auto part = p.piece(first, n);
             launch_lm_head_rows_up_to_16(n, part, p.weights, h, v, stream);
         }

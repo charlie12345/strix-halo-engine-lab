@@ -30,6 +30,7 @@
 #include "strix/known_prefix_prefill.hpp"
 #include "strix/ctx_exact_memory.hpp"
 #include "strix/q51_known_rows.hpp"
+#include "strix/moe_prompt_pass_plan.hpp"
 #include "strix/linux_uma_observation.hpp"
 #include "strix/uma_owner_inventory.hpp"
 #include <map>
@@ -2370,6 +2371,30 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
             }
             return r;
         };
+    // Grouped WMMA K-quant prompt envelope: its pass scratch (strix/moe_prompt_pass_plan.hpp envelope_layout) at the pass
+    // the call reaches, FP32 slots (the upper bound of the BF16 slot image). A named device owner like the W4A4 images.
+    if(charged_memory.estimate) {
+        const auto pass_it=proposed.environment.find("STRIX_MOE_PROMPT_PASS_ROWS");
+        const unsigned pass_rows=strix::moe_prompt_pass::rows_for_name(
+            pass_it==proposed.environment.end()?std::string_view{}:std::string_view(pass_it->second));
+        charged_memory.estimate=[inner=charged_memory.estimate,&model,pass_rows](const Options& options) {
+            auto r=inner(options);
+            if(!options.prompt_moe_wmma||options.known_prefix_prefill_rows<16U||
+               options.known_prefix_prefill_rows>strix::known_prefill_max_rows||!model.num_experts||model.num_experts>512U||
+               !model.num_experts_per_token||model.num_experts_per_token>16U||model.hidden_size>65536U||
+               model.moe_intermediate_size>65536U)
+                return r;
+            const auto extra=strix::moe_prompt_pass::envelope_scratch_bytes(options.known_prefix_prefill_rows,pass_rows,
+                static_cast<unsigned>(model.hidden_size),static_cast<unsigned>(model.moe_intermediate_size),
+                static_cast<unsigned>(model.num_experts),static_cast<unsigned>(model.num_experts_per_token));
+            r.runtime_payload=prefill_checked_add(r.runtime_payload,extra);
+            if(!r.owners.empty()) {
+                r.owners["moe_kquant_prompt_pass"]=extra;
+                r.device_base=prefill_checked_add(r.device_base,extra);
+            }
+            return r;
+        };
+    }
     auto result=resolve_prefill_effective_config(proposed,model,info,manifest,content,capabilities,charged_memory);
     result.recurrent_state=model.recurrent_state;
     resolve_serve_prefill(result,model,content,capabilities,memory,proposed.environment,info,manifest);

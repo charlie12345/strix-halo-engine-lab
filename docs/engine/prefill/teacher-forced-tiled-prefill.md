@@ -152,7 +152,7 @@ Three switches select what is measured:
   image and the load line counts it.
 
 On the grouped WMMA prompt MoE a full W4A4 pass runs the prompt in the same passes as the K-quant
-envelope (`STRIX_MOE_PROMPT_PASS_ROWS=2048`, `4096` or `8192`; default 4,096 rows), so each 128-row tile
+envelope (`STRIX_MOE_PROMPT_PASS_ROWS=2048`, `4096`, `8192`, `16384` or `32768`; default 16,384 rows, never more than the call), so each 128-row tile
 of an expert holds more live rows; the scratch of the step grows with the pass.
 
 The rot image is streamed by default (`STRIX_MOE_W4A4_IMAGE=stream`): only

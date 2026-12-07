@@ -255,7 +255,7 @@ void reserve_prefill_pools(unsigned rows, unsigned image_width);
 // kquant_f16_geometry_supported. The adapter owns its scratch (CSR, h, raw slot dots) and runs the rows in passes of
 // kquant_prompt_pass_rows() rows (each a multiple of 8, >= 16; plan in strix/moe_prompt_pass_plan.hpp). rows: >= 16,
 // multiple of 8.
-// Rows per pass, read once (STRIX_MOE_PROMPT_PASS_ROWS = 2048 | 4096 | 8192; unset: 4096). Reserve and enqueue use it.
+// Rows per pass, read once (STRIX_MOE_PROMPT_PASS_ROWS = 2048 | 4096 | 8192 | 16384 | 32768; unset: 16384). Reserve and enqueue use it.
 unsigned kquant_prompt_pass_rows();
 enum class KQuantPromptOperand { F16Product, Bf16CodeScale };
 

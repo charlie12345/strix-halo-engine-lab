@@ -3461,23 +3461,10 @@ struct KQuantPromptScratch {
     bool compact_bf16=false;
 };
 KQuantPromptScratch& kquant_prompt_scratch(){static KQuantPromptScratch s;return s;}
-struct KQuantPromptLayout {
-    std::size_t codes,deltas,sums,status,output,clear,down_codes,down_deltas,down_sums,rawdots,csr,bytes;
-};
-KQuantPromptLayout kquant_prompt_layout(unsigned rows,unsigned hidden,unsigned inter,unsigned experts,unsigned top_k,
-    bool compact_rawdots=false) {
-    const auto align=[](std::size_t n){return (n+255U)/256U*256U;};
-    const std::size_t R=rows,H=hidden,I=inter,K=top_k;
-    KQuantPromptLayout l{};
-    std::size_t at=0;
-    const auto take=[&](std::size_t n){const std::size_t p=at;at+=align(n);return p;};
-    l.codes=take(R*H);l.deltas=take(R*(H/32U)*4U);l.sums=take(R*(H/32U)*4U);l.status=take(R*256U);
-    l.output=take(R*K*2U*I*4U);l.clear=take(R*H*4U);
-    l.down_codes=take(R*K*I);l.down_deltas=take(R*K*(I/32U)*4U);l.down_sums=take(R*K*(I/32U)*4U);
-    l.rawdots=take(R*strix::moe_route_row_bytes(hidden,top_k,compact_rawdots));
-    l.csr=take(q51_known_rows::scratch_layout(rows,experts,top_k,true).bytes);
-    l.bytes=at;
-    return l;
+// The pass scratch layout is the shared plan's (the effective config charges the same bytes).
+moe_prompt_pass::EnvelopeLayout kquant_prompt_layout(unsigned rows,unsigned hidden,unsigned inter,unsigned experts,
+    unsigned top_k,bool compact_rawdots=false) {
+    return moe_prompt_pass::envelope_layout(rows,hidden,inter,experts,top_k,compact_rawdots);
 }
 // BF16 round to nearest even of an FP32 value (NaN stays NaN).
 __device__ __forceinline__ unsigned kquant_prompt_bf16(float x) {
@@ -3588,7 +3575,7 @@ bool kquant_prompt_ready(const KQuantPromptRows& p) noexcept {
 }
 unsigned kquant_prompt_pass_rows() {
     static const unsigned rows=moe_prompt_pass::rows_for_choice(static_cast<unsigned>(
-        envcfg::choice("STRIX_MOE_PROMPT_PASS_ROWS",{"2048","4096","8192"},static_cast<int>(moe_prompt_pass::kDefaultChoice))));
+        envcfg::choice("STRIX_MOE_PROMPT_PASS_ROWS",{"2048","4096","8192","16384","32768"},static_cast<int>(moe_prompt_pass::kDefaultChoice))));
     return rows;
 }
 void reserve_kquant_prompt(unsigned rows,unsigned hidden,unsigned intermediate,unsigned experts,unsigned top_k,

@@ -1276,11 +1276,13 @@ std::vector<std::uint8_t> read_device(std::uintptr_t address,std::uint64_t bytes
     return v;
 }
 // One step's state of this owner (the caller completed the stream that carried it).
-std::vector<std::vector<std::uint8_t>> draft_batch_step_state(const HipMtpResources& owner,const HipMtpDraftHead& head,const float* fast) {
+// fast_floats: the owner's fast MoE workspace size (its geometry; Qwen4's is smaller than Flash Next's literal).
+std::vector<std::vector<std::uint8_t>> draft_batch_step_state(const HipMtpResources& owner,const HipMtpDraftHead& head,const float* fast,
+    std::uint64_t fast_floats) {
     std::vector<std::vector<std::uint8_t>> out;
     for(const auto b:batch_step_buffers) {const auto v=owner.view(b);out.push_back(read_device(v.address,v.bytes));}
     {const auto v=owner.view(HipMtpBuffer::status);out.push_back(read_device(v.address,v.bytes));}
-    out.push_back(read_device(reinterpret_cast<std::uintptr_t>(fast),hip_mtp_fast_moe_workspace_floats*sizeof(float)));
+    out.push_back(read_device(reinterpret_cast<std::uintptr_t>(fast),fast_floats*sizeof(float)));
     out.push_back(read_device(reinterpret_cast<std::uintptr_t>(head.logits()),static_cast<std::uint64_t>(head.stats().rows)*sizeof(float)));
     out.push_back(read_device(reinterpret_cast<std::uintptr_t>(head.device_token(0)),static_cast<std::uint64_t>(owner.budget().maximum_candidate_depth)*4U));
     return out;
@@ -1362,7 +1364,7 @@ void HipMtpRuntime::draft_batch_verify_reference(std::span<HipMtpRuntime* const>
             p.stage_hook=[&](unsigned stage) {
                 hip_check_message(hipStreamSynchronize(stream),"MTP draft batch verify reference stage");
                 if(stage==0U) ref.stages.emplace_back();
-                ref.stages.back().push_back(draft_batch_step_state(*p.owner,*p.draft,p.fast_workspace.get()));
+                ref.stages.back().push_back(draft_batch_step_state(*p.owner,*p.draft,p.fast_workspace.get(),hip_mtp_fast_moe_workspace_floats_for(p.fast_moe_geometry())));
             };
             try {while(p.chain_launch_step() && p.chain_after_step()) {}} catch(...) {p.stage_hook=nullptr;throw;}
             p.stage_hook=nullptr;
@@ -1407,7 +1409,7 @@ void HipMtpRuntime::draft_batch_verify_stage(std::span<HipMtpRuntime* const> row
         auto& ref=*p.batch_reference;
         const auto k=p.cs.k;
         if(k>=ref.stages.size() || stage>=ref.stages[k].size()) {ref.mismatch+=" extra-step"+std::to_string(k);continue;}
-        const auto what=draft_batch_state_difference(draft_batch_step_state(*p.owner,*p.draft,p.fast_workspace.get()),ref.stages[k][stage]);
+        const auto what=draft_batch_state_difference(draft_batch_step_state(*p.owner,*p.draft,p.fast_workspace.get(),hip_mtp_fast_moe_workspace_floats_for(p.fast_moe_geometry())),ref.stages[k][stage]);
         if(!what.empty()) ref.mismatch+=" step"+std::to_string(k)+"/stage"+std::to_string(stage)+":"+what;
     }
 }
@@ -1421,7 +1423,7 @@ void HipMtpRuntime::draft_batch_verify_step(std::span<HipMtpRuntime* const> memb
         auto& p=*m->impl_;
         if(!p.batch_reference || p.batch_reference->stages.empty()) continue;
         auto& ref=*p.batch_reference;
-        const auto what=draft_batch_state_difference(draft_batch_step_state(*p.owner,*p.draft,p.fast_workspace.get()),ref.stages.back().back());
+        const auto what=draft_batch_state_difference(draft_batch_step_state(*p.owner,*p.draft,p.fast_workspace.get(),hip_mtp_fast_moe_workspace_floats_for(p.fast_moe_geometry())),ref.stages.back().back());
         if(!what.empty()) ref.mismatch+=" stopped-row-changed:"+what;
     }
 }
@@ -1494,7 +1496,6 @@ void HipMtpRuntime::draft_batch_launch(std::span<HipMtpRuntime* const> rows,void
             fusion.push_back(p.fusion());fusion.back().halt=contexts.back().halt;
             moe.push_back(p.fast_moe());moe.back().halt=contexts.back().halt;
             if(!k) contexts.back().continuation=p.device_seed.continuation();
-            fusion.push_back(p.fusion());moe.push_back(p.fast_moe());
             if(k) tokens[r]=p.draft->device_token(k-1U);
             else if(p.device_seed.input) tokens[r]=p.device_seed.input.get();
             else values[r]=p.checkpoint.pending;

@@ -1072,8 +1072,8 @@ See the [rule contract and evidence limits](../engine/scheduling/joint-serving-w
 
 `STRIX_QPERSIST_DRAFT_SCORE=1`, `STRIX_QPERSIST_QSA_TAIL=1` and `STRIX_QPERSIST_MTP_CACHE=1` run the MTP QK score,
 the QSA softmax/value/gate tail and the draft cache publication as single workgroup kernels with the same reduction
-trees and roundings ([details](../models/qwen3.8/persistence-kernels.md)). The switches are off in the code; the production
-replicas set the three. `STRIX_QPERSIST_GDN_TAIL` stays off: a traced R8 regression.
+trees and roundings ([details](../models/qwen3.8/persistence-kernels.md)). The three are on by default (`=0` turns one
+off); the served multi-session draft batch runs only on this branch. `STRIX_QPERSIST_GDN_TAIL` stays off: a traced R8 regression.
 
 Measured on one node, 3 interleaved plans, 256 tokens, on top of the production decode set: code1k 59.34 → 59.88
 tok/s (+0.9 %), prose1k 55.06 → 55.52 (+0.8 %), all three runs above all three base runs; prose8k and code32k

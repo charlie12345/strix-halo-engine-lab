@@ -67,5 +67,11 @@ void launch_hip_mtp_lm_head(const MtpNativeContext&,void* stream);
 // non-zero); nullptr = ungated.
 void launch_hip_q8_head_rows(const std::uint16_t* hidden,const void* q8_rows,std::uint32_t hidden_size,
     std::uint32_t rows,float* logits,void* stream,const std::uint32_t* halt=nullptr);
+// The same Q8_0 rows for 1..8 inputs (draft batch members sharing a gathered vocabulary prefix): the shared LM-head
+// rows kernel reads each row once and gives every input the one-row launch's bits. Ungated (a member's chain cut
+// only skips its argmax). False, with nothing launched, when the one-row form would read a registered compact copy
+// of these rows or an input is not 16-byte aligned: the caller then runs launch_hip_q8_head_rows per input.
+[[nodiscard]] bool launch_hip_q8_head_rows_shared(std::span<const std::uint16_t* const> hidden,std::span<float* const> logits,
+    const void* q8_rows,std::uint32_t hidden_size,std::uint32_t rows,void* stream);
 
 }  // namespace strix

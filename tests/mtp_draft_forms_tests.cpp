@@ -5,6 +5,8 @@
 
 
 #include "strix/spec/mtp/hip_mtp_head_spec.hpp"
+#include "strix/spec/mtp/hip_mtp_draft_head.hpp"
+#include "strix/qwen35/mtp/mtp_draft_profiles.hpp"
 
 #include <cstdio>
 
@@ -50,7 +52,34 @@ static_assert(hip_mtp_draft_forms_for(with(qwen4,&HipMtpDraftShape::head_dim,33U
 static_assert(!strix::HipMtpDraftForms{}.any());
 }  // namespace
 
+// Draft batch head forms (HipMtpDraftHead::shared_rows). Qwen4's target has no profiled context head and a static
+// prefix vocabulary, so the bundle drops --mtp-draft-q4 and its compact head keeps Q8_0 rows; that form must batch
+// (it declined every cohort cycle before: batched=0 declined=101).
+static bool head_batch_forms() {
+    using strix::HipMtpDraftHeadConfig;using strix::HipMtpDraftHeadSource;using strix::hip_mtp_draft_head_batch_forms;
+    static_assert(!strix::mtp_qwen4_35b_a3b_target.context_draft_vocab && strix::mtp_qwen4_35b_a3b_target.draft_prefix_rows!=0U);
+    HipMtpDraftHeadConfig q8;q8.hidden_size=2048U;q8.vocab_size=248320U;q8.full=false;q8.context_capacity=4096U;
+    auto q4h=q8;q4h.q4=true;
+    auto full=q8;full.full=true;
+    auto bf16=q8;bf16.source=HipMtpDraftHeadSource::bf16;
+    auto bf16q4=q4h;bf16q4.source=HipMtpDraftHeadSource::bf16;
+    auto runner=q8;runner.runner_up=true;
+    auto wide=q8;wide.hidden_size=2560U;
+    bool ok=hip_mtp_draft_head_batch_forms(q8,q8) && hip_mtp_draft_head_batch_forms(q4h,q4h) &&
+        hip_mtp_draft_head_batch_forms(bf16q4,bf16q4) && hip_mtp_draft_head_batch_forms(runner,runner);
+    // Mixed forms, full heads, BF16 rows without the Q4 copy, other widths / runner-up modes stay out.
+    ok=ok && !hip_mtp_draft_head_batch_forms(q8,q4h) && !hip_mtp_draft_head_batch_forms(q4h,q8) &&
+        !hip_mtp_draft_head_batch_forms(full,full) && !hip_mtp_draft_head_batch_forms(q8,full) &&
+        !hip_mtp_draft_head_batch_forms(bf16,bf16) && !hip_mtp_draft_head_batch_forms(q4h,bf16q4) &&
+        !hip_mtp_draft_head_batch_forms(q8,runner) && !hip_mtp_draft_head_batch_forms(q8,wide);
+    return ok;
+}
+
 int main() {
+    if(!head_batch_forms()) {
+        std::fprintf(stderr,"mtp draft head batch forms mismatch\n");
+        return 1;
+    }
     const auto f=hip_mtp_draft_forms_for(qwen4);
     if(!f.moe || !f.hyper || !f.hyper_rows || !f.all() || !f.fusion || !f.attention || !hip_mtp_draft_forms_for(flash_next).all()) {
         std::fprintf(stderr,"mtp draft forms mismatch\n");

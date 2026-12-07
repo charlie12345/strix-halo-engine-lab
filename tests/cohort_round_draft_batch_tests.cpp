@@ -1,5 +1,5 @@
 // Host tests of the served cohort draft-round lever (include/strix/spec/mtp/cohort_round_draft_batch.hpp): the
-// declaration (bitwise, default OFF), the switch values, and when a served round asks for the multi-session batch.
+// declaration (bitwise, default ON), the switch values, and when a served round asks for the multi-session batch.
 #include "strix/spec/mtp/cohort_round_draft_batch.hpp"
 
 #include <cstdlib>
@@ -25,7 +25,7 @@ void check(bool value, const char* label) {
 void declaration() {
     const auto& row = spec::cohort_round_draft_batch_lever;
     check(row.exactness == lever::Exactness::bitwise, "the lever keeps every bit");
-    check(!row.default_on, "the incumbent default stays off");
+    check(row.default_on, "default on (measured C4/C8 gain, bitwise)");
     check(row.regime.axis == lever::Axis::none, "no regime input");
     check(std::string_view(row.env) == "STRIX_COHORT_DRAFT_BATCH", "switch name");
     check(std::string_view(row.env) != "STRIX_MTP_DRAFT_BATCH", "distinct from the every-route batch switch");
@@ -33,8 +33,8 @@ void declaration() {
 
 void switch_values() {
     const auto automatic = spec::cohort_round_draft_batch_choice(nullptr);
-    check(!automatic.on && automatic.origin == lever::Origin::builtin, "unset: off (built-in default)");
-    check(!spec::cohort_round_draft_batch_choice("").on, "empty: off");
+    check(automatic.on && automatic.origin == lever::Origin::builtin, "unset: on (built-in default)");
+    check(spec::cohort_round_draft_batch_choice("").on, "empty: on");
     const auto off = spec::cohort_round_draft_batch_choice("0");
     check(!off.on && off.origin == lever::Origin::explicit_switch, "0: off (explicit)");
     const auto on = spec::cohort_round_draft_batch_choice("1");

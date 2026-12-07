@@ -816,14 +816,16 @@ inline constexpr profile::switch_set::Set kMiniServePresetCudaTurbo{"STRIX_SERVE
 inline constexpr std::string_view kMiniServePresetQualifiedKv = "bf16";
 [[nodiscard]] inline std::string_view mini_serve_preset_kv_word(std::string_view backend, profile::Name tier) {
     namespace forms = session::kv_forms;
-    const std::string_view word = backend == "cuda" ? kMiniServePresetKv : std::string_view("nvfp4");
-    if (backend != "cuda" &&
-        !forms::gate_admits(forms::row(forms::Engine::inkling, forms::Backend::hip).cell(
+    const bool cuda = backend == "cuda";
+    const std::string_view word = cuda ? kMiniServePresetKv : std::string_view("nvfp4");
+    // Both backends take the word only under the gate v2 verdict of their own NVFP4 cell for the tier (FP8 / NVFP4 K/V
+    // is a TURBO default, never a silent FAST one). The CUDA cell has no verdict yet, so CUDA keeps the qualified BF16
+    // word in every tier even when the startup probe admits paged quantised K/V.
+    if (!forms::gate_admits(forms::row(forms::Engine::inkling, cuda ? forms::Backend::cuda : forms::Backend::hip).cell(
                                 session::kv_precision::Precision::nvfp4).gate, tier))
-        return {};
+        return cuda ? kMiniServePresetQualifiedKv : std::string_view{};
     session::kv_precision::Request candidate;
     session::kv_precision::set(candidate, word, "STRIX_SERVE_PRESET");
-    const bool cuda = backend == "cuda";
     const auto form = mini_kv_form(resolve_mini_kv(tier, candidate, backend, true));
     const bool probe = cuda && serve::cuda_paged_quantized_kv_probe();
     return serve::resident_kv_backend_decline(form, true, cuda, probe) == serve::ResidentKvDecline::none

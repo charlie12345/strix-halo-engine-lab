@@ -207,6 +207,7 @@ struct Case {
     bool bf16_input = false;
     bool pair = false;  // STRIX_QWEN_MOE_WAVE_PAIR arm: two output rows per wave
     std::uint32_t window_rows = 0;
+    bool stage_h32 = false;  // STRIX_MOE_H32_DECODE_STAGE arm (H32 triplets on K32 widths): staged input and slots
 };
 struct Result {
     std::uint64_t gate_up_bytes = 0;

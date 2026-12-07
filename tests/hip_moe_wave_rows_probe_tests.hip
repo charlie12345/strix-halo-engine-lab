@@ -1,7 +1,8 @@
 // moe-wave-rows bitwise probe (review P2-2): wave-row gate+up and down chain vs the incumbent per-slot block GEMV
 // launches; every case must report differing_bytes 0. Shapes: Flash Next (H 2560, I 640: down width not % 256),
 // Qwen4 (H 2048, I 512: Q4_K/Q5_1 whole-chunk paths), Q5_K and Q8_0 packs, widths not % 256, BF16 and FP32 input.
-// Each case runs twice: rows=1 (one output row per wave) and rows=2 (STRIX_QWEN_MOE_WAVE_PAIR, two rows per wave).
+// Each case runs twice: rows=1 (one output row per wave) and rows=2 (STRIX_QWEN_MOE_WAVE_PAIR, two rows per wave);
+// H32 cases run both again with stage_h32 (STRIX_MOE_H32_DECODE_STAGE: input and slots rotated once, staged leaves).
 #include "strix/hip_moe_experts_launcher.hpp"
 #include "strix/moe/h32.hpp"
 
@@ -37,9 +38,12 @@ int main() {
     int failures = 0;
     std::uint64_t seed = 0x5741564552535052ULL;
     try {
-        for (const auto& base : cases) for (const bool pair : {false, true}) {
+        for (const auto& base : cases) for (const bool stage : {false, true}) for (const bool pair : {false, true}) {
+            // The staged arm needs an H32 triplet on K32 widths (both H32 shapes here are).
+            if (stage && base.gate_up_type != h32) continue;
             Case c = base;
             c.pair = pair;
+            c.stage_h32 = stage;
             const auto r = strix::moe_wave_rows_probe::run(c, seed++);
             const bool ok = r.gate_up_differing_bytes == 0U && r.down_differing_bytes == 0U &&
                 r.window_down_differing_bytes == 0U;
@@ -47,9 +51,9 @@ int main() {
             std::printf("window_down_bytes=%llu window_differing_bytes=%llu ",
                 static_cast<unsigned long long>(r.window_down_bytes),
                 static_cast<unsigned long long>(r.window_down_differing_bytes));
-            std::printf("moe-wave-rows probe gate_up=%u down=%u H=%u I=%u K=%u input=%s rows=%u gate_up_bytes=%llu "
+            std::printf("moe-wave-rows probe gate_up=%u down=%u H=%u I=%u K=%u input=%s rows=%u stage=%d gate_up_bytes=%llu "
                 "differing_bytes=%llu down_bytes=%llu differing_bytes=%llu %s\n",
-                c.gate_up_type, c.down_type, c.hidden, c.intermediate, c.top_k, c.bf16_input ? "bf16" : "fp32", c.pair ? 2U : 1U,
+                c.gate_up_type, c.down_type, c.hidden, c.intermediate, c.top_k, c.bf16_input ? "bf16" : "fp32", c.pair ? 2U : 1U, c.stage_h32 ? 1 : 0,
                 static_cast<unsigned long long>(r.gate_up_bytes), static_cast<unsigned long long>(r.gate_up_differing_bytes),
                 static_cast<unsigned long long>(r.down_bytes), static_cast<unsigned long long>(r.down_differing_bytes),
                 ok ? "PASS" : "FAIL");

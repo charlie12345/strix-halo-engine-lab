@@ -4657,14 +4657,33 @@ Result run_typed(const Case& c, Rng& rng) {
         launch_projection_by_kind(gk, in, r, slot, bu, c.hidden, c.intermediate, c.experts,
             rs + 2ULL * slot * c.intermediate + c.intermediate, st);
     }
-    launch_wave_rows_gate_up(gk, in, r, c.top_k, bg, bu, c.hidden, c.intermediate, c.experts,
-        static_cast<float*>(wave_slots.p), st, c.pair);
     const auto* inter = static_cast<const float*>(d_inter.p);
+    // stage_h32 arm: the production staging sequence (launch_typed wave chain): the token input and each slot's
+    // activation are rotated into the H32 basis once, and the staged leaves must give the reference bits.
+    const bool stage = c.stage_h32 && gk == WeightKind::h32_iq4_nl && dk == gk &&
+        c.hidden % moe_core::h32::width == 0U && c.intermediate % moe_core::h32::width == 0U;
+    if (c.stage_h32 && !stage) throw std::invalid_argument("moe-wave-rows probe stage_h32 needs an H32 triplet on K32 widths");
+    DeviceBytes staged_in(stage ? out_bytes : 4U), staged_inter(stage ? slot_bytes : 4U);
+    if (stage) {
+        auto* sin = static_cast<float*>(staged_in.p);
+        auto* sinter = static_cast<float*>(staged_inter.p);
+        check_hip(hipMemcpy(sinter, inter, slot_bytes, hipMemcpyDeviceToDevice), "probe staged slots");
+        launch_wave_rows_stage_h32_input(ExactAddr<const Input>{in, 0U, 0U}, ExactAddr<float>{sin, 0U, 0U}, c.hidden, 1U, st);
+        launch_wave_rows_gate_up<true>(gk, static_cast<const float*>(sin), r, c.top_k, bg, bu, c.hidden, c.intermediate,
+            c.experts, static_cast<float*>(wave_slots.p), st, c.pair);
+        launch_wave_rows_stage_h32_input(ExactAddr<const float>{inter, 2ULL * c.intermediate, 0U},
+            ExactAddr<float>{sinter, 2ULL * c.intermediate, 0U}, c.intermediate, c.top_k, st);
+        launch_wave_rows_down(dk, sinter, r, rw, c.top_k, bd, c.intermediate, c.hidden, c.experts,
+            static_cast<float*>(wave_out.p), st, c.pair, false, true);
+    } else {
+        launch_wave_rows_gate_up(gk, in, r, c.top_k, bg, bu, c.hidden, c.intermediate, c.experts,
+            static_cast<float*>(wave_slots.p), st, c.pair);
+        launch_wave_rows_down(dk, inter, r, rw, c.top_k, bd, c.intermediate, c.hidden, c.experts,
+            static_cast<float*>(wave_out.p), st, c.pair);
+    }
     for (std::uint32_t slot = 0; slot < c.top_k; ++slot)
         launch_down_by_kind<float>(dk, inter + 2ULL * slot * c.intermediate, r, rw, slot, bd, c.intermediate,
             c.hidden, c.experts, static_cast<float*>(ref_out.p), st);
-    launch_wave_rows_down(dk, inter, r, rw, c.top_k, bd, c.intermediate, c.hidden, c.experts,
-        static_cast<float*>(wave_out.p), st, c.pair);
     // Q4_K C8 verifies sixteen rows with top-8. Also exercise the
     // narrower envelope for packs with a larger fan-out.
     const std::uint32_t window = c.window_rows ? c.window_rows : (c.top_k <= 8U ? 16U : 8U);

@@ -120,9 +120,11 @@ uses `gate_v2.py qual --tier turbo`.
 For Qwen4 single-request HIP decode, `STRIX_QWEN_DECODE_IU4=1` selects an
 opt-in candidate under `--profile turbo` or `--profile fast`. It repacks eligible
 native Q8_0 GDN, QSA and shared-expert dense projections at load into tiled
-IU4 g64 with FP16 scales selected by a per-group squared-error search. Decode
-and native MTP verification use the shared W4A16 row kernels with canonical
-reductions. The original weights supply prompt processing. Use the same GGUF
+IU4 g64 with FP16 scales selected by a per-group squared-error search. The
+plain one-row decode step and native MTP verification both use the shared
+W4A16 row kernels with canonical reductions, so a token computes the same bits
+in either path (identity suffix `-r1`). The original weights supply prompt
+processing. Use the same GGUF
 in both arms and `--turbo-weights native` to disable any other TURBO weight
 overlay. The profile entry and `turbo_weights` in `--print-effective-config`
 identify the selected contract. Both tiers require gate v2 and device timing

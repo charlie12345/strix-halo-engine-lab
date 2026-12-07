@@ -515,4 +515,13 @@ void tap_append(std::span<const std::uint32_t> segment_ids, std::uint32_t width,
 }
 }  // namespace iu4
 
+bool single_row_copy(const void* original_address, std::uint32_t width, std::uint32_t outputs) noexcept {
+    if (const auto* q6 = find(original_address); q6 && q6->kind == Kind::q6p32 && q6->rows == outputs && q6->cols == width)
+        return true;
+    if (!iu4::count() || iu4::suspended() || iu4::tap_active()) return false;
+    if (width % 64U != 0U || !core::iu4_rows::supports_groups(width / 64U)) return false;
+    const auto t = iu4::find(original_address);
+    return t && t->single_row && t->rows == outputs && t->cols == width;
+}
+
 }  // namespace strix::q6p

@@ -63,6 +63,8 @@ struct Resolved {
     int scale_rule = kScaleFullRange;
     core::iu4_rows::SingleDecodeResolution row_decode;
     core::iu4_rows::RowReductionResolution row_reduction;
+    // The plain one-row decode step reads the copies too (decode_iu4); off keeps the incumbent window-only binding.
+    bool single_row = false;
     // converted: the calibrated pack (strix-lowbit-pack, strix.q4_g64 matrices) read instead of rounding at load; the
     // tensors it holds (within `groups`) get the INT4 rows, every other tensor keeps its Q8_0 rows.
     std::string pack;
@@ -76,6 +78,7 @@ struct Resolved {
             std::string(kIdentity) + "-g" + std::to_string(groups) + "-" + std::string(scale_rule_name(scale_rule));
         if (row_reduction.effective == core::iu4_rows::RowReduction::canonical)
             value += "-" + std::string(core::iu4_rows::row_reduction_contract(row_reduction.effective));
+        if (single_row) value += "-r1";
         if (keep_layers) value += "-k" + keep_hex();
         return value;
     }

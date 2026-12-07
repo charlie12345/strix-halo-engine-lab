@@ -3906,13 +3906,9 @@ void launch_qsa_dense_a8_output(const TensorPair& weights, const float* input, c
     q8_rows::launch(site, true, stream);
     check_hip(hipGetLastError(), "HIP indexed-attention dense A8 output projection launch");
 }
-bool q6_r1_registered(const void* weights, std::uint32_t width, std::uint32_t outputs) {
-    const auto* q6 = q6p::find(weights);
-    return q6 && q6->kind == q6p::Kind::q6p32 && q6->rows == outputs && q6->cols == width;
-}
 bool qsa_q6_r1_input(const std::uint16_t* input, const void* weights, std::uint32_t width, std::uint32_t outputs,
     float* output, hipStream_t stream) {
-    if (!q6_r1_registered(weights, width, outputs)) return false;
+    if (!q6p::single_row_copy(weights, width, outputs)) return false;
     QsaInputRowsSite<1> site{};
     site.segments = q8_rows::segments({{weights, outputs}});
     site.width = width; site.outputs = outputs; site.input[0] = input; site.output[0][0] = output;
@@ -3922,7 +3918,7 @@ bool qsa_q6_r1_input(const std::uint16_t* input, const void* weights, std::uint3
 }
 bool qsa_q6_r1_output(const float* input, const void* weights, std::uint32_t width, std::uint32_t outputs,
     std::uint16_t* output, hipStream_t stream) {
-    if (!q6_r1_registered(weights, width, outputs)) return false;
+    if (!q6p::single_row_copy(weights, width, outputs)) return false;
     QsaOutputRowsSite<1> site{};
     site.segments = q8_rows::segments({{weights, outputs}});
     site.width = width; site.outputs = outputs; site.input[0] = input; site.output[0] = output;

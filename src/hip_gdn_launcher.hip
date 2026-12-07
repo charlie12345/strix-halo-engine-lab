@@ -2239,11 +2239,6 @@ bool enqueue_decode_prepare(const HipGdnDecodeFuseFixture& v,
     return false;
 }
 
-bool gdn_q6_r1_registered(const RuntimeTensorBinding& weights, std::uint32_t width, std::uint32_t outputs) {
-    const auto* q6 = q6p::find(reinterpret_cast<const void*>(weights.address));
-    return q6 && q6->kind == q6p::Kind::q6p32 && q6->rows == outputs && q6->cols == width;
-}
-
 template <WeightKind Kind>
 void launch_projection(
     const std::uint16_t* input,
@@ -2292,8 +2287,8 @@ void launch_projection_by_kind(
             input, weights, input_width, output_width, output, stream, ledger);
         return;
     case WeightKind::q8_0:
-        if (mode == ProjectionMode::prefetch8_wave8 && !ledger && gdn_q6_r1_registered(weights, input_width, output_width)) {
-            // Registered Q6P32 copy: the one-row q8_rows site is bitwise the prefetch8 wave8 kernel.
+        if (mode == ProjectionMode::prefetch8_wave8 && !ledger && q6p::single_row_copy(reinterpret_cast<const void*>(weights.address), input_width, output_width)) {
+            // Registered Q6P32 copy (bitwise the prefetch8 wave8 kernel) or single-row IU4 copy: the one-row q8_rows site.
             // Island emitters (ledger) keep the recorded Q8_0 kernel; their numerics are the same.
             GdnInputRowsSite<1> site{};
             site.segments = q8_rows::segments({{reinterpret_cast<const void*>(weights.address), output_width}});
@@ -2408,8 +2403,8 @@ void launch_output_by_kind(
             {reinterpret_cast<std::uintptr_t>(input), static_cast<std::uint64_t>(input_width) * sizeof(float)},
             {weights.address, weights.bytes},
             {reinterpret_cast<std::uintptr_t>(output), static_cast<std::uint64_t>(output_width) * sizeof(std::uint16_t)});
-        if (!ledger && gdn_q6_r1_registered(weights, input_width, output_width)) {
-            // Registered Q6P32 copy: the one-row q8_rows site is bitwise the prefetch8 wave8 kernel.
+        if (!ledger && q6p::single_row_copy(reinterpret_cast<const void*>(weights.address), input_width, output_width)) {
+            // Registered Q6P32 copy (bitwise the prefetch8 wave8 kernel) or single-row IU4 copy: the one-row q8_rows site.
             GdnOutputRowsSite<1> site{};
             site.segments = q8_rows::segments({{reinterpret_cast<const void*>(weights.address), output_width}});
             site.width = input_width; site.outputs = output_width; site.input[0] = input; site.output[0] = output;

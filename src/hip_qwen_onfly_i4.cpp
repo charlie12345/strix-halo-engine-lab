@@ -152,7 +152,7 @@ std::shared_ptr<const HipQwenOnflyI4> load_hip_qwen_onfly_i4(const ModelManifest
                                                     resolved.scale_rule), "onfly INT4 convert");
             hip_check(hipStreamSynchronize(nullptr), "onfly INT4 convert sync");
         }
-        q6p::iu4::register_tensor(original, {base, n, k, backing, layout, extra});
+        q6p::iu4::register_tensor(original, {base, n, k, backing, layout, extra, !extra && resolved.single_row});
         if (q6p::iu4::tap_active()) static_cast<void>(q6p::iu4::tap_name(original, t.name, n, k));
         owner->copy_bytes += bytes;
         owner->source_bytes += t.byte_size;

@@ -790,7 +790,6 @@ bool shared_q6_r1_gate_up(const std::uint16_t* input, const void* weights, std::
     float* output, hipStream_t stream);
 bool shared_q6_r1_down(const float* input, const float* gate, const void* weights, std::uint32_t width,
     std::uint32_t outputs, std::uint16_t* output, hipStream_t stream);
-bool shared_q6_r1_registered(const void* weights, std::uint32_t width, std::uint32_t outputs);
 
 // S1 switch: fused gate+up launch and the down rows-per-block policy. Default ON;
 // STRIX_SHARED_FUSED_GATEUP=0 restores the two R=8 gate/up launches and R=8 down.
@@ -963,8 +962,8 @@ void launch_typed(
             shared_expert_prefetch::eligible(*tensors.up.manifest);
         bool q6 = false;
         if constexpr (std::is_same_v<Storage, std::uint16_t>)
-            q6 = shared_q6_r1_registered(reinterpret_cast<const void*>(tensors.gate.runtime->address), config.hidden_size, config.intermediate_size) ||
-                shared_q6_r1_registered(reinterpret_cast<const void*>(tensors.up.runtime->address), config.hidden_size, config.intermediate_size);
+            q6 = q6p::single_row_copy(reinterpret_cast<const void*>(tensors.gate.runtime->address), config.hidden_size, config.intermediate_size) ||
+                q6p::single_row_copy(reinterpret_cast<const void*>(tensors.up.runtime->address), config.hidden_size, config.intermediate_size);
         fused_gate_up = shared_expert_fused::fused_gate_up_eligible(shared_fused_gate_up_enabled(), gate_q8, up_q8, q6,
             config.hidden_size, config.intermediate_size);
         if (fused_gate_up) {
@@ -1645,13 +1644,9 @@ void launch_shared_dense_a8_down(const SharedTensors& tensors, const float* inte
     q8_rows::launch(site, true, stream);
     check_hip(hipGetLastError(), "HIP shared-expert dense A8 down launch");
 }
-bool shared_q6_r1_registered(const void* weights, std::uint32_t width, std::uint32_t outputs) {
-    const auto* q6 = q6p::find(weights);
-    return q6 && q6->kind == q6p::Kind::q6p32 && q6->rows == outputs && q6->cols == width;
-}
 bool shared_q6_r1_gate_up(const std::uint16_t* input, const void* weights, std::uint32_t width, std::uint32_t outputs,
     float* output, hipStream_t stream) {
-    if (!shared_q6_r1_registered(weights, width, outputs)) return false;
+    if (!q6p::single_row_copy(weights, width, outputs)) return false;
     SharedExpertGateAndUpRowsSite<1> site{};
     site.segments = q8_rows::segments({{weights, outputs}});
     site.width = width; site.outputs = outputs; site.input[0] = input; site.output[0] = output;
@@ -1661,7 +1656,7 @@ bool shared_q6_r1_gate_up(const std::uint16_t* input, const void* weights, std::
 }
 bool shared_q6_r1_down(const float* input, const float* gate, const void* weights, std::uint32_t width,
     std::uint32_t outputs, std::uint16_t* output, hipStream_t stream) {
-    if (!shared_q6_r1_registered(weights, width, outputs)) return false;
+    if (!q6p::single_row_copy(weights, width, outputs)) return false;
     SharedDownRowsSite<1> site{};
     site.segments = q8_rows::segments({{weights, outputs}});
     site.width = width; site.outputs = outputs; site.input[0] = input; site.gate[0] = gate; site.output[0] = output;

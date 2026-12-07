@@ -394,6 +394,8 @@ int main() {
                    on.options.turbo.row_reduction.effective == core::iu4_rows::RowReduction::canonical &&
                    on.options.product_profile.fingerprint() != off.options.product_profile.fingerprint(),
                    "explicit IU4 candidate binds MSE conversion and canonical rows with a separate fingerprint");
+            expect(on.options.turbo.single_row && on.options.turbo.identity().ends_with("-iu4-g64g96-gc32-v1-r1"),
+                   "explicit IU4 candidate serves the plain one-row step and names it in its identity");
         }
         for (const auto tier : {p::Name::standard, p::Name::quality, p::Name::turbo}) {
             bool refused = false;
@@ -408,6 +410,8 @@ int main() {
     expect(decode_cli::effective_prefill_argv(cli.options) == decode_cli::effective_prefill_argv(serve.options), "CLI and server give the same cache argv");
     expect(decode_cli::effective_prefill_argv(cli.options) != decode_cli::effective_prefill_argv(native.options), "onfly never shares a cache key with native");
     expect(!native.options.turbo.active(), "native default");
+    expect(!cli.options.turbo.single_row && !serve.options.turbo.single_row,
+           "the incumbent --turbo-weights onfly binding keeps window-only copies");
     const auto& cli_rows = cli.options.turbo.row_decode;
     const auto& serve_rows = serve.options.turbo.row_decode;
     using RowsPolicy = core::iu4_rows::SingleDecodePolicy;
@@ -542,6 +546,25 @@ int main() {
     expect(q6p::iu4::find(&tensor) != nullptr, "unregister of another owner's copy is a no-op");
     q6p::iu4::unregister_tensor(&tensor, copy);
     expect(q6p::iu4::find(&tensor) == nullptr && q6p::iu4::count() == 0, "retired");
+
+    // Plain one-row decode detour: only single-row IU4 copies of a launchable shape, never the window-only copies.
+    expect(!q6p::single_row_copy(&tensor, 2048, 70), "no copy keeps the incumbent one-row kernel");
+    q6p::iu4::register_tensor(&tensor, {copy, 70, 2048, backing});
+    expect(!q6p::single_row_copy(&tensor, 2048, 70), "a window-only IU4 copy keeps the incumbent one-row kernel");
+    q6p::iu4::unregister_tensor(&tensor, copy);
+    q6p::iu4::register_tensor(&tensor, {copy, 70, 2048, backing, q6p::iu4::Layout::tiled, false, true});
+    expect(q6p::single_row_copy(&tensor, 2048, 70), "a single-row IU4 copy takes the one-row q8_rows site");
+    expect(!q6p::single_row_copy(&tensor, 2048, 71) && !q6p::single_row_copy(&tensor, 4096, 70),
+           "the one-row detour is shape checked");
+    {
+        const q6p::iu4::SuspendScope reference;
+        expect(!q6p::single_row_copy(&tensor, 2048, 70), "prompt / reference rows keep the Q8_0 one-row kernel");
+    }
+    q6p::iu4::unregister_tensor(&tensor, copy);
+    q6p::iu4::register_tensor(&tensor, {copy, 70, 192, backing, q6p::iu4::Layout::tiled, false, true});
+    expect(!q6p::single_row_copy(&tensor, 192, 70), "K without an instantiated row plan keeps the incumbent kernel");
+    q6p::iu4::unregister_tensor(&tensor, copy);
+    expect(q6p::iu4::count() == 0, "single-row fixtures retired");
 
     q6p::iu4::register_tensor(&tensor, {copy, 70, 256, backing, q6p::iu4::Layout::q4_g64});
     expect(!q6p::iu4::find(&tensor) && !q6p::iu4::find_q4_g64(&tensor, 70, 128), "row Q4 is layout and shape checked");

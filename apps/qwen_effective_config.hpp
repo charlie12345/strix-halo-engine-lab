@@ -738,6 +738,7 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
         o.turbo = onfly_i4::resolve({"", "mse", ""}, [](const char* name) -> const char* {
             return std::string_view(name) == "STRIX_IU4_R8_SINGLE_DECODE" ? "0" : nullptr;
         }, onfly_i4::Source::onfly);
+        o.turbo.single_row = true;  // the plain one-row step reads the copies too (same canonical bits as the windows)
     }
     o.product_profile.onfly = o.turbo;
     validate_onfly_i4_routes(o);

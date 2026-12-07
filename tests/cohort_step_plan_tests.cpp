@@ -597,7 +597,7 @@ void check_pad_layout() {
     }
     std::size_t padded_plans = 0;
     for (std::size_t count = 1; count <= strix::kCohortOperatorMaxRows; ++count)
-        for (const std::size_t tile : {strix::kCohortNarrowRows, strix::kCohortWideTileRows}) {
+        for (const std::size_t tile : {std::size_t{strix::kCohortNarrowRows}, std::size_t{strix::kCohortWideTileRows}}) {
             const auto plan = strix::cohort_tile_plan(count, tile);
             const auto padded = strix::cohort_plan_padded_rows(plan, count);
             require(padded >= count && padded <= strix::kCohortOperatorMaxRows);

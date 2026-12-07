@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1903. Undocumented: 946. Unreferenced candidates: 205.
+Switches: 1910. Undocumented: 945. Unreferenced candidates: 205.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -2062,7 +2062,7 @@ Removal candidates, not proven dead.
 | `STRIX_SERVE_TOKEN_MEMO` | flag | on | unclassified | `docs/engine/serving/token-memo.md` |
 | `STRIX_SERVE_TOKEN_MEMO_ENTRIES` | number | site | unclassified | `docs/engine/serving/token-memo.md` |
 | `STRIX_SERVE_TOKEN_MEMO_MB` | number | site | unclassified | `docs/engine/serving/token-memo.md` |
-| `STRIX_SERVE_TURBO_WIDE_PIPELINE` | text | site | profile | `docs/optimizations.md` |
+| `STRIX_SERVE_TURBO_WIDE_PIPELINE` | text | site | profile | `docs/models/inkling2-mini/README.md` |
 | `STRIX_SERVE_UNIFIED_TOKEN_BUDGET` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_UNIFORM_VERIFY_WINDOWS` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_WIDE_ARBITER` | flag | site | unclassified | `docs/engine/serving/serving.md` |

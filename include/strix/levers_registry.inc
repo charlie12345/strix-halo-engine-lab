@@ -1828,7 +1828,7 @@
 {"STRIX_SERVE_TOKEN_MEMO", "flag", "on", "unclassified", "docs/engine/serving/token-memo.md"},
 {"STRIX_SERVE_TOKEN_MEMO_ENTRIES", "number", "site", "unclassified", "docs/engine/serving/token-memo.md"},
 {"STRIX_SERVE_TOKEN_MEMO_MB", "number", "site", "unclassified", "docs/engine/serving/token-memo.md"},
-{"STRIX_SERVE_TURBO_WIDE_PIPELINE", "text", "site", "profile", "docs/optimizations.md"},
+{"STRIX_SERVE_TURBO_WIDE_PIPELINE", "text", "site", "profile", "docs/models/inkling2-mini/README.md"},
 {"STRIX_SERVE_UNIFIED_TOKEN_BUDGET", "flag", "on", "unclassified", ""},
 {"STRIX_SERVE_UNIFORM_VERIFY_WINDOWS", "number", "site", "unclassified", ""},
 {"STRIX_SERVE_WIDE_ARBITER", "flag", "site", "unclassified", "docs/engine/serving/serving.md"},

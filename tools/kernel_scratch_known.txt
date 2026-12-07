@@ -908,3 +908,6 @@ _ZN5strix10moe_q4k_a810known_rows12_GLOBAL__N_114project_windowILj4ELb0ELb0ELj10
 _ZN5strix10moe_q4k_a810known_rows12_GLOBAL__N_114project_windowILj4ELb0ELb1ELj10ENS2_15DeviceRowsTableEEEvPKhS6_T3_NS2_9DeviceCsrEjjj private=48 vgpr_spill=0 sgpr_spill=0
 _ZN5strix10moe_q4k_a810known_rows12_GLOBAL__N_114project_windowILj4ELb0ELb1ELj5ENS2_15DeviceRowsTableEEEvPKhS6_T3_NS2_9DeviceCsrEjjj private=48 vgpr_spill=0 sgpr_spill=0
 _ZN5strix10moe_q4k_a810known_rows12_GLOBAL__N_114project_windowILj4ELb1ELb1ELj10ENS2_15DeviceRowsTableEEEvPKhS6_T3_NS2_9DeviceCsrEjjj private=48 vgpr_spill=0 sgpr_spill=0
+# allin56 g27 (k-dec3 10b8b43a0b one-row lane chain LDS Ring trait, depth 4): 93 SGPR spills to VGPR lanes, no private
+# memory; held at this value until k-dec3 removes the spill (the ring's speed is decided by its ticket).
+_ZN5strix12_GLOBAL__N_134lane_chain_hyper_projection_kernelILj8ELj2ELb1ELb1ELj4EEEvPKfPKvS5_jjjPfS6_j private=0 vgpr_spill=0 sgpr_spill=93

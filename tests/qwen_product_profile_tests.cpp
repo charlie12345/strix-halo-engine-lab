@@ -824,6 +824,25 @@ void decode_iu4_turbo_default() {
     const Env on{{"STRIX_QWEN_DECODE_IU4", "1"}};
     options.product_profile = pr::resolve(pr::Name::turbo, {{}, lookup(on)});
     refuses([&] { (void)dc::initialize_prefill_config({options, on}); }, "decode_iu4 requires");
+    // Resolve the explicit value with the same native bundle and arithmetic on CLI and shared HTTP.
+    http_mtp.route_owned_beyond_serve = false;
+    http_mtp.product_profile = options.product_profile;
+    auto cli_mtp = http_mtp;
+    cli_mtp.http_serve = cli_mtp.route_owned_beyond_mtp = false;
+    cli_mtp.generate_tokens = 32U;
+    const auto cli_explicit = dc::initialize_prefill_config({cli_mtp, on});
+    check(cli_explicit.options.qwen_decode_iu4, "explicit TURBO IU4 is loaded on CLI");
+    for (const auto slots : {1U, 4U, 8U}) {
+        http_mtp.http_batch = slots;
+        const auto batch = dc::initialize_prefill_config({http_mtp, on});
+        check(batch.options.qwen_decode_iu4 && batch.options.turbo.single_row &&
+              batch.options.turbo.json() == cli_explicit.options.turbo.json(),
+              "explicit shared HTTP IU4 uses the CLI load policy for every slot cap");
+        check(batch.options.product_profile.find("decode_iu4")->reason.find("shared HTTP cohort") != std::string::npos,
+              "explicit HTTP IU4 reports the admitted route");
+    }
+    http_mtp.serve_route = "private";
+    refuses([&] { (void)dc::initialize_prefill_config({http_mtp, on}); }, "decode_iu4 requires");
     // Another model on the CLI route: the model check declines the proposal instead of refusing the start.
     auto cli = parse({"decoder", "model.gguf", "1"});
     cli.product_profile = turbo;

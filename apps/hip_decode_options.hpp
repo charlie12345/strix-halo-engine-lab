@@ -2340,8 +2340,16 @@ inline void validate_mtp_cli(const Options& o,bool resolved=false) {
                 throw std::invalid_argument("MTP cohort request requires 3..4097 prompt tokens within the context and a pinned golden");
     }
 }
+// This is the HTTP adapter that uses the shared per-member projection fallback.
+inline bool qwen_iu4_http_cohort(const Options& o) noexcept {
+    return o.http_serve && o.http_batch && serve_route_cohort(o) &&
+        o.mtp.enabled && o.mtp.cohort.empty() && o.vision_projector.empty() &&
+        !o.session_live_control && !o.session_management_requested && !o.http_build_slots_at_admission;
+}
 inline void validate_onfly_i4_routes(const Options& o) {
-    onfly_i4::require_serial(o.turbo.active(), !o.mtp.cohort.empty() || (o.http_serve && o.http_batch));
+    const bool cohort = !o.mtp.cohort.empty() || (o.http_serve && o.http_batch);
+    const bool admitted_iu4 = o.qwen_decode_iu4 && o.turbo.single_row && qwen_iu4_http_cohort(o);
+    onfly_i4::require_serial(o.turbo.active(), cohort && !admitted_iu4);
 }
 // A run builds its MTP target windows only outside a golden dump and outside a fixed single-request session
 // (apps/hip_mtp_decode_bridge.hpp allocate_window, apps/hip_decode_token_main.cpp window_factory_for).
@@ -2664,8 +2672,6 @@ inline bool qwen_promotion_key_wanted(strix::profile::Name tier) {
 // process-wide address-keyed registry (q6p::iu4::register_tensor, src/hip_qwen_onfly_i4.cpp) filled at load, before any
 // runner exists; the served request (hip_mtp_decode_bridge.hpp ordinary_request: run_tiled_mtp_prompt + the same
 // HipMtpGreedyRuntime::cycle) launches the same projections as the CLI MTP run, so every request sees the load's choice.
-// Batched / cohort serving stays out: onfly INT4 cohort windows are not serial-equivalence qualified
-// (validate_onfly_i4_routes -> onfly_i4::require_serial, bound_w4a16 require_serial_projection rows 1..8).
 inline bool qwen_decode_iu4_served_single(const Options& o) noexcept {
     return o.http_serve && !o.http_batch && o.mtp.cohort.empty();
 }
@@ -2675,15 +2681,16 @@ inline std::string qwen_decode_iu4_served_decline(const Options& o) {
         return "MTP cohort windows read the IU4 copies in rows the onfly INT4 serial-equivalence gate does not cover "
                "(onfly_i4::require_serial)";
     if (o.http_serve && o.http_batch)
-        return "batched HTTP serving (http_batch " + std::to_string(o.http_batch) + ") runs cohort windows the onfly INT4 "
-               "serial-equivalence gate does not cover (onfly_i4::require_serial); --http-batch 0 pins the single route";
+        return "batched HTTP serving (http_batch " + std::to_string(o.http_batch) + ") retains the native default; "
+               "explicit IU4 needs shared text serving with native MTP";
     return {};
 }
-// onfly_iu4: the IU4 arm also admits the served single route (qwen_decode_iu4_served_single) and the MTP organization;
-// the calibrated decode_q4 / q6p arms stay CLI only.
-inline bool qwen_decode_q4_cli(const Options& o, bool onfly_iu4 = false) {
+// The IU4 arm admits native MTP and HTTP. Batched HTTP requires explicit IU4 admission.
+// The calibrated decode_q4 arm keeps its separate CLI qualification.
+inline bool qwen_decode_q4_cli(const Options& o, bool onfly_iu4 = false, bool explicit_iu4 = false) {
     const char* registry = strix::profile::environment(o.product_profile_inputs.env, "STRIX_Q6P");
-    const bool served = onfly_iu4 && qwen_decode_iu4_served_single(o);
+    const bool served = onfly_iu4 && (qwen_decode_iu4_served_single(o) ||
+        (explicit_iu4 && qwen_iu4_http_cohort(o)));
     return (!registry || registry[0] != '0') && (!o.http_serve || served) && !o.deployment_spec && o.mtp.cohort.empty() &&
         (o.generate_tokens > 0U || served) &&
         !o.baseline && o.optimization_profile == OptimizationProfile::automatic && !o.any_low_level_flag &&

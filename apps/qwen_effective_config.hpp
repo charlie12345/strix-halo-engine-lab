@@ -751,17 +751,18 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
         const auto pack_q4 = o.product_profile.find("decode_q4");
         const auto tap = result.environment.find("STRIX_IU4_TAP_DIR");
         if (row->value != "1") throw std::invalid_argument("STRIX_QWEN_DECODE_IU4 expects 0 or 1");
-        // One admission for the CLI and the server: the same weight / route terms (qwen_decode_q4_cli onfly arm), the
-        // served single route included; the choice is process-wide at load, so every served request sees it.
+        // Use the same load-time operand identity on CLI and HTTP. Preserve the batched default pending
+        // qualification of the explicit cohort route.
+        const bool explicit_iu4 = qwen_entry_explicit(*row);
         const bool route = (o.product_profile.is_turbo() || o.product_profile.profile == strix::profile::Name::fast) &&
-            exact_defaults && enabled("STRIX_Q6P") && qwen_decode_q4_cli(o, true) &&
+            exact_defaults && enabled("STRIX_Q6P") && qwen_decode_q4_cli(o, true, explicit_iu4) &&
             !request.paired_prefill && !resident_layer_pair(o) && o.image_rows.empty() &&
             !o.turbo.active() && !o.qwen_decode_q6p &&
             !(pack_q4 && pack_q4->value == "1") && !(tap != result.environment.end() && !tap->second.empty());
         const auto served_decline = qwen_decode_iu4_served_decline(o);
-        if (!route && qwen_entry_explicit(*row))
-            throw std::invalid_argument("decode_iu4 requires FAST or TURBO native weights on eager HIP C1 text decode "
-                                        "(CLI or the single HTTP route)" +
+        if (!route && explicit_iu4)
+            throw std::invalid_argument("decode_iu4 requires FAST or TURBO native weights on eager HIP text decode "
+                                        "(CLI, single HTTP or shared HTTP cohorts)" +
                                         (served_decline.empty() ? std::string() : ": " + served_decline));
         if (!route) decline_qwen_decode_iu4(o, result.environment, !served_decline.empty() ? served_decline :
             "the column runs only on eager HIP C1 text decode (CLI or the single HTTP route) with native weights "
@@ -769,8 +770,10 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
         else
             for (auto& entry : o.product_profile.entries)
                 if (entry.lever->name == "decode_iu4")
-                    entry.reason = o.http_serve ? "admitted: served single route (http_batch 0, process-wide at load)" :
-                                                  "admitted: CLI route";
+                    entry.reason = qwen_iu4_http_cohort(o)
+                        ? "admitted: explicit shared HTTP cohort (member projections, process-wide at load)"
+                        : o.http_serve ? "admitted: served single route (http_batch 0, process-wide at load)"
+                                       : "admitted: CLI route";
     }
     if (const auto* row = o.product_profile.find("decode_iu4"); row && row->value == "1") {
         o.qwen_decode_iu4 = true;
@@ -794,8 +797,8 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
             o.product_profile.decode_q4_pack_identity = model_content_identity_hex(pack_content_identity(pack));
         result.environment[std::string(strix::profile::turbo::kCacheNamespaceEnv)] = o.product_profile.cache_namespace();
     }
-    // TURBO LM head (row head_q4): one load-time q4_g64 copy of the Q8_0 head, read by every head launch of at most
-    // eight rows on the CLI and the server. A decode Q4 pack that carries the head supersedes it.
+    // TURBO LM head (row head_q4): the shared launcher splits decode cohorts into pieces that read
+    // the same q4_g64 copy as the CLI. A calibrated decode pack can supply that copy instead.
     if (const auto* row = o.product_profile.find("head_q4"); row && row->value == "1") {
         if (!o.product_profile.is_turbo())
             throw std::invalid_argument("head_q4 (lossy q4_g64 LM head) runs only under --profile turbo; unset STRIX_QWEN_HEAD_Q4");

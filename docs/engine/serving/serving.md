@@ -778,6 +778,16 @@ selected from the arguments before measuring capacity: AUTO without `--http-batc
 slot count and keeps its measured single/cohort choice. A fixed cohort (`--http-batch N` or `--deploy`) samples;
 if its launch would fall back to the single runner, startup refuses it. A cap of 1 selects the one-slot cohort.
 
+On Qwen4 with native Q8_0 and the native MTP bundle, `STRIX_QWEN_DECODE_IU4=1` explicitly
+selects the same load-time dense decode copies on the CLI and the shared text HTTP cohort.
+GDN, indexed attention and shared-expert projections use their per-member IU4 forms in
+cohorts. Automatic batched serving selects native weights for this lever. Check the
+admission in `--print-effective-config` and the copy census at load. Native cohort
+qualification is pending.
+
+With the explicit TURBO setting `STRIX_QWEN_HEAD_Q4=1`, decode head batches read the
+loaded Q4 copy in pieces of up to eight rows, including greedy batches.
+
 - Sizing: every automatic T candidate reserves the compiled primary/tail arenas once, plus each native
   owner's separate PLE staging, projections, gates, convolution snapshot, hashes, deferred GDN banks
   and fixed/retained-variant routed CSR payloads.

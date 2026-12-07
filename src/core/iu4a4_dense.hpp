@@ -798,30 +798,45 @@ __global__ __launch_bounds__(256) void grouped_gemm_kernel(Src src, Act a, unsig
 // Host side (stream-ordered; callers check supported() and hipGetLastError()).
 // x: rows of a.in values at x_stride floats. quantise_map2: the quantised value is F::apply(a[k], b[k]) (same stride);
 // with a second input it needs map2_supported(in).
-// The wave-row schedule is an explicit candidate for short activation rows.
-enum class QuantiseSchedule { incumbent, wave_rows };
+// Row schedule of the activation quantiser (same operations, same bits; only the waves per row differ):
+// incumbent = one 8-wave CTA per row (rows up to kCtaInputs), wave_rows = one wave per row, eight rows per CTA (rows up to
+// kWaveInputs; longer rows take the CTA form). by_width (the default of every enqueue) resolves to row_schedule(in).
+enum class QuantiseSchedule { incumbent, wave_rows, by_width };
+// Short rows (<= kWaveInputs = 3,072 inputs, e.g. MoE token rows 2,048 and expert h rows 512) run one wave per row: the
+// CTA form gives such a row ceil(in / 256) <= 12 busy waves of 8 and pays an LDS barrier per row; the wave form keeps
+// every wave busy and eight rows of loads in flight per CTA (decisive timing: tests/hip_iu4a4_dense_tests.hip
+// --schedule-timing).
+[[nodiscard]] inline QuantiseSchedule row_schedule(unsigned in) {
+    return in <= detail::kWaveInputs ? QuantiseSchedule::wave_rows : QuantiseSchedule::incumbent;
+}
+[[nodiscard]] inline QuantiseSchedule resolve_schedule(QuantiseSchedule schedule, unsigned in) {
+    return schedule == QuantiseSchedule::by_width ? row_schedule(in) : schedule;
+}
 
 inline bool map2_supported(unsigned in) { return in <= detail::kCtaInputs; }
 template <class F = detail::Ident, bool Rows = false>
 inline void enqueue_quantise_map2(const float* x0, const float* x1, unsigned x_stride, const Act& a, hipStream_t s,
-                                  QuantiseSchedule schedule = QuantiseSchedule::incumbent) {
+                                  QuantiseSchedule schedule = QuantiseSchedule::by_width) {
+    schedule = resolve_schedule(schedule, a.in);
     if (schedule == QuantiseSchedule::wave_rows && a.in <= detail::kWaveInputs)
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::quantise_cta_kernel<F, Rows, 1U>), dim3(padded_rows(a.rows) / 8U), dim3(256), 0, s, x0, x1, x_stride, a);
     else if (a.in <= detail::kCtaInputs) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::quantise_cta_kernel<F, Rows>), dim3(padded_rows(a.rows)), dim3(256), 0, s, x0, x1, x_stride, a);
     else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, detail::quantise_kernel<Rows>, dim3((padded_rows(a.rows) + 7U) / 8U), dim3(256), 0, s, x0, x_stride, a);
 }
 inline void enqueue_quantise(const float* x, unsigned x_stride, const Act& a, hipStream_t s,
-                             QuantiseSchedule schedule = QuantiseSchedule::incumbent) {
+                             QuantiseSchedule schedule = QuantiseSchedule::by_width) {
     enqueue_quantise_map2<detail::Ident>(x, nullptr, x_stride, a, s, schedule);
 }
 // The row-major image of the grouped launch (same values as enqueue_quantise; byte sizes act_*_bytes).
-inline void enqueue_quantise_rows(const float* x, unsigned x_stride, const Act& a, hipStream_t s) {
-    enqueue_quantise_map2<detail::Ident, true>(x, nullptr, x_stride, a, s);
+inline void enqueue_quantise_rows(const float* x, unsigned x_stride, const Act& a, hipStream_t s,
+                                  QuantiseSchedule schedule = QuantiseSchedule::by_width) {
+    enqueue_quantise_map2<detail::Ident, true>(x, nullptr, x_stride, a, s, schedule);
 }
 // Same image, verdict-gated (nothing stored when *verdict != 0; the word must not change during the launch). Needs
 // map2_supported(a.in).
 inline void enqueue_quantise_rows_gated(const unsigned* verdict, const float* x, unsigned x_stride, const Act& a, hipStream_t s,
-                                  QuantiseSchedule schedule = QuantiseSchedule::incumbent) {
+                                  QuantiseSchedule schedule = QuantiseSchedule::by_width) {
+    schedule = resolve_schedule(schedule, a.in);
     if (schedule == QuantiseSchedule::wave_rows && a.in <= detail::kWaveInputs)
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::quantise_cta_gated_kernel<detail::Ident, true, 1U>), dim3(padded_rows(a.rows) / 8U), dim3(256), 0,
                              s, verdict, x, nullptr, x_stride, a);

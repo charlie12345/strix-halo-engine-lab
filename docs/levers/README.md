@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1902. Undocumented: 946. Unreferenced candidates: 205.
+Switches: 1908. Undocumented: 945. Unreferenced candidates: 205.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -312,6 +312,7 @@ Removal candidates, not proven dead.
 | `STRIX_CUDA_MOE_BLOCK_SCALED_TRACE` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_CUDA_MOE_NATIVE_MXFP8` | flag | off | unclassified | `docs/optimizations.md` |
 | `STRIX_CUDA_MOE_NVFP4_ROWS64` | flag | off | unclassified | `docs/optimizations.md` |
+| `STRIX_CUDA_MOE_WIDE_NATIVE_TILE` | flag | off | unclassified | `docs/optimizations.md` |
 | `STRIX_CUDA_PACKED_DECODE_ATTENTION` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_PAGED_QKV_PROBE` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_CUDA_PREPARED_FLASH_SWZ4` | flag | off | unclassified | **UNDOCUMENTED** |
@@ -993,6 +994,7 @@ Removal candidates, not proven dead.
 | `STRIX_HC_LANE_CHAIN_REGS` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_HC_LANE_RING` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_HC_LANE_SPLIT` | integer | site | unclassified | `docs/decisions/decision-register.md` |
+| `STRIX_HC_LOADS_AHEAD` | flag | off | exact | `docs/optimizations.md` |
 | `STRIX_HC_PERSISTENT` | flag | off | unclassified | `docs/engine/kernels/hc-persistent-window-rows.md` |
 | `STRIX_HC_PERSISTENT_B` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_HC_PERSISTENT_ROWS` | text | site | unclassified | **UNDOCUMENTED** |
@@ -1079,6 +1081,7 @@ Removal candidates, not proven dead.
 | `STRIX_HIP_PAGED_INT8_READ` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_HIP_PINNED_REPLIES` | flag | off | exact | `docs/optimizations.json` |
 | `STRIX_HIP_PREFILL_CSR_ARENA` | flag | off | unclassified | `docs/optimizations.json` |
+| `STRIX_HIP_PREFILL_MOE_WIDE` | text | site | profile | `docs/optimizations.md` |
 | `STRIX_HIP_PREFILL_READ_NORM` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_HIP_Q6P32_TILED` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_HIP_RESIDUAL_SPLIT` | flag | off | unclassified | `docs/optimizations.md` |
@@ -1409,7 +1412,7 @@ Removal candidates, not proven dead.
 | `STRIX_MOE_W4A4_ARM` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_MOE_W4A4_IMAGE` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_MOE_W4A4_SMOOTH` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
-| `STRIX_MOE_WAVE_AHEAD` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_MOE_WAVE_AHEAD` | flag | off | exact | `docs/optimizations.md` |
 | `STRIX_MTP_ACTIVE_ROWS` | number | site | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_MTP_BATCH_JOINT` | flag | off | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_MTP_BATCH_LOG` | text | site | diagnostic | `docs/engine/scheduling/joint-serving-windows.md` |
@@ -2057,6 +2060,7 @@ Removal candidates, not proven dead.
 | `STRIX_SERVE_TOKEN_MEMO` | flag | on | unclassified | `docs/engine/serving/token-memo.md` |
 | `STRIX_SERVE_TOKEN_MEMO_ENTRIES` | number | site | unclassified | `docs/engine/serving/token-memo.md` |
 | `STRIX_SERVE_TOKEN_MEMO_MB` | number | site | unclassified | `docs/engine/serving/token-memo.md` |
+| `STRIX_SERVE_TURBO_WIDE_PIPELINE` | text | site | profile | `docs/optimizations.md` |
 | `STRIX_SERVE_UNIFIED_TOKEN_BUDGET` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_UNIFORM_VERIFY_WINDOWS` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_WIDE_ARBITER` | flag | site | unclassified | `docs/engine/serving/serving.md` |
@@ -2084,7 +2088,7 @@ Removal candidates, not proven dead.
 | `STRIX_SPEC_FIXED_DEPTH` | number | site | unclassified | `docs/engine/serving/serving.md` |
 | `STRIX_SPEC_FIXED_DEPTH_MIN_ACCEPT` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_SPEC_FIXED_DEPTH_PRICED` | flag | off | unclassified | `docs/engine/serving/serving.md` |
-| `STRIX_SPEC_LAGGED_COMMIT` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_SPEC_LAGGED_COMMIT` | flag | off | unclassified | `docs/optimizations.md` |
 | `STRIX_SPEC_MOE_VERIFY_COST` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_SPEC_PLAIN_SKIP` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_SPEC_QUIESCE_RETIRED` | flag | site | unclassified | **UNDOCUMENTED** |

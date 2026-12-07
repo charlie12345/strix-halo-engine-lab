@@ -6138,13 +6138,13 @@ End to end, same binary with the route off and on: 8K prefill -2.3 %, 32K prefil
 
 OFF: `STRIX_QPF2K_HC_RECOMPUTE_NORM=0`; restart. `=1` also admits the route with the lane-chain output forms, which
 were not measured and therefore keep the image by default. Unsupported sites retain the image.
-Qwen4 defaults to recompute in HIP TURBO with inject+norm, FP16 WMMA operands, OUT16 and qpf2k projection bit 3.
-Use `STRIX_QPF2K_HC_RECOMPUTE_NORM=0` to restore the normalized image or `=1` to request recompute explicitly on an
-eligible OUT16 route. The projection preserves the ascending WMMA K16 order and the
+Qwen4 admits the shared pipeline as an explicit prefill candidate. Set
+`STRIX_QPF2K_HC_RECOMPUTE_NORM=1` and `STRIX_PREFILL_HC_INJECT_NORM=1` at process startup on the FP16 WMMA prefill
+route with OUT16 and qpf2k projection bit 3. The projection preserves the ascending WMMA K16 order and the
 epilogue rebuilds the two pinned multiplies from the BF16 stream and its RMS inverse. Page-aligned input pitches
 use a non-aliasing BF16 mirror in the normalized workspace. Both the CLI and the server use the known-prompt
-launcher. The BF16 code and INT8 HC down variants retain their existing paths. On gfx1151 with the same TURBO HC
-route, recompute reduced 8K prefill from 2548 to 2355 ms and 32K from 10819 to 9950 ms, with identical logits.
+launcher. The BF16 code and INT8 HC down variants retain their existing paths. Qwen4 device identity and timing
+qualification are pending, and its default stays off.
 
 See [admission, lifetime, resources and the native ticket](engine/prefill/hc-normalized-recompute.md).
 

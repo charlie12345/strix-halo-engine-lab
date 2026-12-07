@@ -37,8 +37,8 @@ int main() try {
     {
         bool named = false;
         for (const auto& l : pf::lever_names) named = named || (l.bit == pf::lever_chunk_1024 && std::string_view(l.toggle) == "STRIX_G4_PREFILL_CHUNK1024");
-        require(named, "chunk_1024 opt-in switch");
-        // Preserve the legacy 512-row scheduling until a deployment explicitly enables CHUNK1024.
+        require(named, "chunk_1024 switch");
+        // CHUNK1024 is default on (bitwise within WMMA, buffers already sized for it); =0 keeps 512-row passes.
         const auto set_chunk = [](const char* v) {
 #if defined(_WIN32)
             return _putenv_s("STRIX_G4_PREFILL_CHUNK1024", v ? v : "") == 0;
@@ -48,11 +48,11 @@ int main() try {
 #endif
         };
         require(set_chunk(nullptr), "reset chunk switch");
-        require(!pf::lever_enabled(pf::lever_chunk_1024), "chunk_1024 stays off by default");
+        require(pf::lever_enabled(pf::lever_chunk_1024), "chunk_1024 on by default");
         require(pf::lever_enabled(pf::lever_pinned_taps), "existing levers remain on by default");
         require(set_chunk("1") && pf::lever_enabled(pf::lever_chunk_1024), "chunk_1024 explicitly enabled");
         require(set_chunk("0") && !pf::lever_enabled(pf::lever_chunk_1024), "chunk_1024 explicitly disabled");
-        require(set_chunk(nullptr) && !pf::lever_enabled(pf::lever_chunk_1024), "chunk_1024 unset restores legacy");
+        require(set_chunk(nullptr) && pf::lever_enabled(pf::lever_chunk_1024), "chunk_1024 unset restores the default");
 
         const auto chunks = [](std::uint64_t position, std::uint64_t end, std::uint64_t chunk) {
             std::vector<std::pair<std::uint64_t, unsigned>> out;

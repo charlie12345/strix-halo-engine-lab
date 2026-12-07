@@ -113,6 +113,14 @@ std::uint64_t registered_count() noexcept {
     return r.tensors.size();
 }
 
+std::uint64_t q8_copy_count() noexcept {
+    auto& r = registry();
+    const std::shared_lock lock(r.mutex);
+    std::uint64_t n = 0;
+    for (const auto& entry : r.tensors) n += entry.second.kind != Kind::bf16 ? 1U : 0U;
+    return n;
+}
+
 namespace {
 std::atomic<bool> derived_admitted{false};
 unsigned char derived_identity[32]{};

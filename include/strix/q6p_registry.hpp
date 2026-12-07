@@ -90,6 +90,9 @@ bool decode_window_copies(const void* const* original_addresses, unsigned count)
 // STRIX_Q6P=0 keeps every launcher on its original kernel (A/B on one checkpoint).
 bool kernels_enabled() noexcept;
 std::uint64_t registered_count() noexcept;
+// Registered copies of Q8_0 tensors (Q6P32 kinds), the ones a Q8 row form reads instead of its original. BF16 copies
+// replace F32 originals (the router) and are never looked up by a Q8 form.
+std::uint64_t q8_copy_count() noexcept;
 // Successful find() calls since start (diagnostics and fixtures).
 std::uint64_t hits() noexcept;
 

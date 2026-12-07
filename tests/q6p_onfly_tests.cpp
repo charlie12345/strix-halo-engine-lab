@@ -196,6 +196,23 @@ void lossy_copies_hidden_from_exact_golden() {
     q6p::unregister_tensor(lossy_original, copy);
     q6p::unregister_tensor(exact_original, copy);
 }
+// The cohort planner's lossy-registration term counts only copies a Q8 row form reads (Q6P32 kinds): a BF16 router copy
+// (of an F32 original) leaves the exact wide rows admitted.
+void q8_copy_count_ignores_bf16_router_copies() {
+    namespace q6p = strix::q6p;
+    static const unsigned char router_original[64] = {}, q8_original[64] = {}, tiled_original[64] = {}, copy[64] = {};
+    const auto base = q6p::q8_copy_count();
+    q6p::register_tensor(router_original, {copy, 2U, 32U, q6p::Kind::bf16});
+    check(q6p::q8_copy_count() == base, "a BF16 router copy is not a Q8 copy");
+    check(q6p::registered_count() >= 1U, "the BF16 copy is registered");
+    q6p::register_tensor(q8_original, {copy, 2U, 32U, q6p::Kind::q6p32, true});
+    q6p::register_tensor(tiled_original, {copy, 2U, 32U, q6p::Kind::q6p32_tiled});
+    check(q6p::q8_copy_count() == base + 2U, "Q6P32 and tiled Q6P32 copies count");
+    q6p::unregister_tensor(q8_original, copy);
+    q6p::unregister_tensor(tiled_original, copy);
+    q6p::unregister_tensor(router_original, copy);
+    check(q6p::q8_copy_count() == base, "unregistered copies leave the count");
+}
 
 // The lossy copies run only in a lossy tier; an explicit request under EXACT / quality refuses (never silently changes
 // EXACT ids: t2 11-30 showed the unguarded switch converting under --profile exact).
@@ -216,6 +233,7 @@ void tier_admission() {
 int main() {
     tier_admission();
     lossy_copies_hidden_from_exact_golden();
+    q8_copy_count_ignores_bf16_router_copies();
     verbatim_blocks_are_identical();
     exhaustive_pack_layout();
     requantised_blocks();

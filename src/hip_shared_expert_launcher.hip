@@ -2781,7 +2781,7 @@ void shared_expert_known_window_cohort_launch(std::span<const std::span<const Ex
     // More than 8 rows: dense A8, or the exact FP32 Q8 wide forms (every row bitwise its R1 = 1..8-row arithmetic,
     // tests/hip_q8_rows_projection_tests.hip) while no lossy copy read only by the 1..8-row forms is registered.
     if(total>8U && !config.dense_a8_projections && (config.dense_f16_prefill ||
-        !known_window_exact_wide_rows(q6p::registered_count() != 0U || q6p::iu4::count() != 0U || q6p::iu4::tap_active())))
+        !known_window_exact_wide_rows(q6p::q8_copy_count() != 0U || q6p::iu4::count() != 0U || q6p::iu4::tap_active())))
         throw std::invalid_argument("wide shared cohort requires dense A8 or exact Q8 wide rows");
     require_known_shared_a8(total, config);
     if (workspace) {

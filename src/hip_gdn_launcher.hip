@@ -5795,7 +5795,7 @@ void gdn_row_span_cohort_enqueue(std::span<const GdnRowSpanCohortSegment> segmen
     // row forms; only 15 / 31 retain a sink row reading row 0, since splitting would save just one row.
     if (count > gdn_row_span_max_rows && !config.dense_a8_projections &&
         (config.dense_f16_prefill || config.dense_trellis_projections ||
-         !known_window_exact_wide_rows(q6p::registered_count() != 0U || q6p::iu4::count() != 0U || q6p::iu4::tap_active())))
+         !known_window_exact_wide_rows(q6p::q8_copy_count() != 0U || q6p::iu4::count() != 0U || q6p::iu4::tap_active())))
         throw std::invalid_argument("GDN cohort window of more than 8 rows requires dense A8 or exact Q8 wide rows");
     const auto native = static_cast<hipStream_t>(stream);
     auto plan = cohort_row_split(count);

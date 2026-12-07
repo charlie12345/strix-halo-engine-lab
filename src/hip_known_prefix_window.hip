@@ -2177,7 +2177,7 @@ struct HipKnownPrefixWindow::Impl {
     // GDN / shared-expert rows above 8 without dense A8: the exact FP32 Q8 wide forms (known_window_exact_wide_rows).
     // The registry counts are read per call (copies are registered at load).
     static bool cohort_exact_wide_rows() {
-        return known_window_exact_wide_rows(::strix::q6p::registered_count() != 0U || ::strix::q6p::iu4::count() != 0U ||
+        return known_window_exact_wide_rows(::strix::q6p::q8_copy_count() != 0U || ::strix::q6p::iu4::count() != 0U ||
             ::strix::q6p::iu4::tap_active());
     }
     static bool gdn_wide_rows(const HipGdnLauncherConfig& gdn) {
@@ -2327,8 +2327,11 @@ struct HipKnownPrefixWindow::Impl {
             switch (mode) {
             case KnownWindowStepMode::gdn_deferred_rows:
                 if (!cohort_wide_enabled("gdn")) return "gdn: not listed wide";
-                if (!gdn_wide_rows(gdn_row_span_config.gdn))
-                    return exact_wide ? "gdn: dense F16 / trellis form" : "gdn: no exact wide rows (exact batch off or lossy copy registered)";
+                if (!gdn_wide_rows(gdn_row_span_config.gdn)) {
+                    if (exact_wide) return "gdn: dense F16 / trellis form";
+                    if (!known_window_exact_batch_enabled()) return "gdn: exact batch off";
+                    return ::strix::q6p::q8_copy_count() != 0U ? "gdn: Q6P copy of a Q8_0 tensor registered" : "gdn: IU4 copy registered or IU4 tap";
+                }
                 break;
             case KnownWindowStepMode::qsa_rows:
                 if (!cohort_wide_enabled("qsa")) return "qsa: not listed wide";

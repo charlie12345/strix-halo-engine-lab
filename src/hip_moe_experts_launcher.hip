@@ -4,6 +4,7 @@
 #include "moe_core/wave_raw_decode.hpp"
 #include "strix/moe/h32_image.hpp"
 #include "strix/weight/decoder_format.hpp"
+#include "strix/iq4_nl.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/qpf2k_defaults.hpp"

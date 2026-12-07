@@ -34,6 +34,7 @@ int main() {
         {h32, h32, 2048U, 512U, 32U, 8U, true, false, 64U},
         {13U, 14U, 1024U, 256U, 16U, 10U, true, false, 65U},
         {h32, h32, 1056U, 160U, 12U, 3U, false},
+        {20U, 20U, 2048U, 512U, 16U, 8U, false},  // plain IQ4_NL whole chunks (register codebook leaves)
     };
     int failures = 0;
     std::uint64_t seed = 0x5741564552535052ULL;

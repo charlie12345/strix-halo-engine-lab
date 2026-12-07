@@ -137,8 +137,18 @@ __device__ __forceinline__ void q6k_wave_chunk(const Input* input, const void* w
     }
 }
 
+// One leaf of the wave chains: partial + a * w with ONE rounding. Written as an explicit fma because leaving the
+// contraction to the backend is per basic block: when a rotated or peeled loop puts the product and the add in
+// different blocks the leaf rounds twice (seen: IQ4_NL rows = 2, BF16 input, per-feature tail). Every contracted
+// leaf already executes this fma, so the bits are the incumbent's.
+__device__ __forceinline__ void wave_leaf_fma(float& partial, float a, float w) { partial = __builtin_fmaf(a, w, partial); }
+
 // For the rotated basis a wave consumes one complete IQ4_NL block at a time.
 // With the staged H32 trait, the FP32 operands already hold the same lane transform.
+// A whole 256-feature chunk (eight K32 blocks) issues every activation, code word and scale of all rows before the
+// first FMA and looks the code up in the register codebook (strix::iq4_nl::codebook_value, the same int8 as the
+// memory table), so the chunk waits on memory once instead of twice per block; a tail chunk keeps the per-block
+// loop. Each leaf is the same `partial[r][j] += a * (d * value)` with the same operands, so the bits do not change.
 // The unrotated form keeps the virtual-256 leaf mapping and decodes four bytes
 // from its lane's half of a 32-feature block.
 template <bool Rotated, bool StageH32, unsigned Rows, typename Input>
@@ -147,6 +157,36 @@ __device__ __forceinline__ void iq4nl_wave_chunk(const Input* input, const void*
     static_assert(!StageH32 || (Rotated && std::is_same_v<Input, float>));
     const auto* blocks = static_cast<const IQ4NLBlock*>(weights);
     if constexpr (Rotated) {
+        const auto within = lane % 16U;
+        const auto shift = 8U * (within % 4U) + (lane >= 16U ? 4U : 0U);
+        if (chunk + 256U <= width) {
+            float a[8];
+#pragma unroll
+            for (unsigned j = 0; j < 8U; ++j) {
+                a[j] = load_activation(&input[chunk + 32U * j + lane]);
+                if constexpr (!StageH32) a[j] = moe_core::h32::lane_value(a[j], lane);
+            }
+            std::uint32_t packed[Rows][8];
+            __half scale[Rows][8];
+#pragma unroll
+            for (unsigned r = 0; r < Rows; ++r) {
+                const auto* row = blocks + rows[r] * (width / 32U) + chunk / 32U;
+#pragma unroll
+                for (unsigned j = 0; j < 8U; ++j) {
+                    packed[r][j] = wave_load_packed<std::uint32_t, 2U>(row[j].qs + (within & ~3U));
+                    scale[r][j] = row[j].d;
+                }
+            }
+#pragma unroll
+            for (unsigned r = 0; r < Rows; ++r) {
+#pragma unroll
+                for (unsigned j = 0; j < 8U; ++j) {
+                    const auto value = strix::iq4_nl::codebook_value((packed[r][j] >> shift) & 15U);
+                    wave_leaf_fma(partial[r][j], a[j], __half2float(scale[r][j]) * static_cast<float>(value));
+                }
+            }
+            return;
+        }
 #pragma unroll
         for (unsigned j = 0; j < 8U; ++j) {
             const auto first = chunk + 32U * j;
@@ -156,10 +196,9 @@ __device__ __forceinline__ void iq4nl_wave_chunk(const Input* input, const void*
 #pragma unroll
             for (unsigned r = 0; r < Rows; ++r) {
                 const auto& block = blocks[rows[r] * (width / 32U) + first / 32U];
-                const auto within = lane % 16U;
                 const auto packed = wave_load_packed<std::uint32_t, 2U>(block.qs + (within & ~3U));
-                const auto code = (packed >> (8U * (within % 4U) + (lane >= 16U ? 4U : 0U))) & 15U;
-                partial[r][j] += a * (__half2float(block.d) * static_cast<float>(hip_ggml::kvalues_iq4nl[code]));
+                const auto value = strix::iq4_nl::codebook_value((packed >> shift) & 15U);
+                wave_leaf_fma(partial[r][j], a, __half2float(block.d) * static_cast<float>(value));
             }
         }
     } else {
@@ -175,8 +214,8 @@ __device__ __forceinline__ void iq4nl_wave_chunk(const Input* input, const void*
             for (unsigned j = 0; j < 8U; ++j) {
                 const auto packed = j < 4U ? low : high;
                 const auto code = (packed >> (8U * (j % 4U) + (within >= 16U ? 4U : 0U))) & 15U;
-                partial[r][j] += load_activation(&input[first + j]) *
-                    (scale * static_cast<float>(hip_ggml::kvalues_iq4nl[code]));
+                wave_leaf_fma(partial[r][j], load_activation(&input[first + j]),
+                    scale * static_cast<float>(strix::iq4_nl::codebook_value(code)));
             }
         }
     }
@@ -481,7 +520,7 @@ __global__ __launch_bounds__(256) void wave_rows_gate_up_kernel(
                 const float a = load_expert_activation<Kind>(input, feature);
 #pragma unroll
                 for (unsigned r = 0; r < Rows; ++r)
-                    partial[r][j] += a * load_weight<Kind>(weights, input_width, rows[r], feature);
+                    wave_leaf_fma(partial[r][j], a, load_weight<Kind>(weights, input_width, rows[r], feature));
             }
         }
     }
@@ -573,7 +612,7 @@ __global__ __launch_bounds__(256) void wave_rows_down_accumulate_kernel(
                     const float a = load_expert_activation<Kind>(intermediate, feature);
 #pragma unroll
                     for (unsigned r = 0; r < Rows; ++r)
-                        partial[r][j] += a * load_weight<Kind>(weights, intermediate_size, rows[r], feature);
+                        wave_leaf_fma(partial[r][j], a, load_weight<Kind>(weights, intermediate_size, rows[r], feature));
                 }
             }
         }

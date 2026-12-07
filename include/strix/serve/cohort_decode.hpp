@@ -1007,6 +1007,11 @@ struct CohortConfig {
     double accept_weight = 2.0;
     // Admission by bytes: every request reserves prompt + max_tokens + 1 positions. Greedy also reserves max_draft.
     std::uint64_t memory_budget = 0, position_bytes = 0, lane_bytes = 0;
+    // The backend may also require one contiguous reservation at admission.
+    // This predicate runs on the cohort owner, before the next lane is bound.
+    std::function<bool(const CohortRequest&)> request_fits = {};
+    // A logical cohort can contain more lanes than one physical decode pass.
+    std::uint32_t decode_lanes_per_step = 0;
     // Prompt service (StepPlanner time slicing).
     std::uint32_t prompt_slice = 512;   // prompt rows per slice
     // Prompt rows per slice while another lane decodes (0 = prompt_slice). The slice then cuts the backend chunk the

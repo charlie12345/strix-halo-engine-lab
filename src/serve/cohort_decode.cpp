@@ -739,6 +739,7 @@ struct CohortDecoder::StepScratch {
     std::vector<std::pair<Lane*, std::string>> done;
     std::vector<std::uint32_t> decode_ids;  // the lanes that take the round (not a speculator step)
     std::vector<StepLane> step_lanes;
+    std::uint32_t next_decode_lane = 0U;
     StepPlan plan;
     bool decode_due_after_prefill = false;
     std::optional<std::uint64_t> grouped_burst_through;  // legacy admission fence
@@ -2217,7 +2218,8 @@ void CohortDecoder::admit() {
                 w.share_wait = true;
                 return false;
             }
-            return config_.memory_budget == 0U || w.bytes <= config_.memory_budget - used_bytes_;
+            return (config_.memory_budget == 0U || w.bytes <= config_.memory_budget - used_bytes_) &&
+                (!config_.request_fits || config_.request_fits(w.request));
         };
         const auto policy = waiting_.front().preemption_granted ||
             (config_.admission_max_wait_ms > 0.0 && now_ms() - waiting_.front().submit_ms >= config_.admission_max_wait_ms)
@@ -3147,6 +3149,10 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         }
         step_lanes.push_back(s);
     }
+    if (config_.decode_lanes_per_step != 0U) {
+        const auto first = std::ranges::lower_bound(step_lanes, round.next_decode_lane, {}, &StepLane::lane);
+        std::rotate(step_lanes.begin(), first, step_lanes.end());
+    }
     // Regime: with a decoding lane the prompt grant is the decoding slice (prompt_slice_decoding), else the full slice.
     const bool bounded_regime = config_.prompt_slice_decoding != 0U &&
         std::any_of(step_lanes.begin(), step_lanes.end(), [](const StepLane& s) { return !s.prompt; });
@@ -3213,6 +3219,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     StepLimits limits;
     limits.co_forward = chunked_step;
     limits.rows_per_forward = mixed_budget;
+    limits.decode_lane_limit = config_.decode_lanes_per_step;
     // Keep progress under sustained draft demand. The first grant is provisional:
     // only one prompt row is reserved before buying drafts. The forward's actual
     // prompt chunks are selected after the verify widths are known.
@@ -3709,13 +3716,18 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         round.held_prefill_rows = static_cast<std::uint32_t>(prompt_rows);
         plan.decode_lanes.clear();
     }
-    const auto decode_tokens = !token_limited ? step_token_cap :
+    auto decode_tokens = !token_limited ? step_token_cap :
         iteration_room - static_cast<std::uint32_t>(std::min<std::uint64_t>(iteration_room, prompt_rows));
+    if (config_.decode_lanes_per_step != 0U)
+        decode_tokens = std::min(decode_tokens, config_.decode_lanes_per_step);
     if (decode_tokens < plan.decode_lanes.size()) {
         round.decode_due_after_prefill = true;
         plan.decode_lanes.clear();
     }
-    if (!plan.decode_lanes.empty()) round.grouped_burst_through.reset();
+    if (!plan.decode_lanes.empty()) {
+        round.grouped_burst_through.reset();
+        if (config_.decode_lanes_per_step != 0U) round.next_decode_lane = plan.decode_lanes.back() + 1U;
+    }
 
     // 2. Lone-lane speculation (CohortConfig::lane_speculation): while at most max_live requests are live, a greedy
     // decoding lane runs one speculator step (one verify + commit of its own) instead of the round; the ids go through

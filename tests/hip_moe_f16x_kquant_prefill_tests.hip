@@ -356,6 +356,8 @@ int code_fixture(bool code, unsigned reps) {
     unsigned failures = 0U;
     for (const auto& c : cases) {
         Fixture f(c, true);
+        // The CPU reference below observes the plain gate/up FP32 output.
+        if (code) kr::set_prefill_da16(0);
         Run output = f.run(limit, 0U, form);
         unsigned clamped = 0, checked = 0;
         Drift drift;
@@ -369,6 +371,37 @@ int code_fixture(bool code, unsigned reps) {
         };
         const bool guards = guarded(output.h, f.output, 2U * c.K * c.I) &&
             guarded(output.raw, f.rawdots, c.K * c.H);
+        bool image_ok = true;
+        if (code) {
+            const auto pitch = f.rawdots.stride / sizeof(float);
+            kr::prefill_test_poison_da16(f.stream, c.T);
+            kr::set_prefill_da16(1);
+            const Run image = f.run(limit, 0U, form);
+            image_ok = kr::prefill_da16_ran() && image.raw.size() == output.raw.size() &&
+                std::memcmp(image.raw.data(), output.raw.data(), output.raw.size() * sizeof(float)) == 0;
+            const std::uint64_t slots = std::uint64_t{c.K} * c.H;
+            Buffer compact(c.T, strix::moe_route_row_bytes(c.H, c.K, true) + 32U);
+            check(hipMemsetAsync(compact.base, 0xa5, compact.bytes, f.stream), "poison compact code slots");
+            const auto original = f.view;
+            f.view.rawdots = compact.rows<float>();
+            f.view.route_bf16 = true;
+            f.enqueue(limit, 0U, form);
+            check(hipStreamSynchronize(f.stream), "compact code slots");
+            f.view = original;
+            image_ok &= kr::prefill_da16_ran();
+            const auto words = compact.read<std::uint16_t>();
+            const auto stride = compact.stride / sizeof(std::uint16_t);
+            for (std::size_t i = 0; i < words.size(); ++i) {
+                const auto row = i / stride, column = i % stride;
+                const auto expected = row < c.T && column < slots
+                    ? strix::moe_route_bf16_bits(std::bit_cast<std::uint32_t>(output.raw[row * pitch + column]))
+                    : 0xa5a5U;
+                image_ok &= words[i] == expected;
+            }
+            kr::set_prefill_da16(-1);
+            std::printf("%s %s: BF16 code DA16 dots bitwise; compact slots match RNE and preserve guards\n",
+                image_ok ? "PASS" : "FAIL", c.name);
+        }
         output.raw[0] += 1e5F;
         const bool negative = compare(f, output, limit, clamped, checked, 0U, 1U, nullptr, code) != 0U;
         const bool declined = !code || (throws([&] { f.enqueue(limit, 8U, form); }) &&
@@ -377,9 +410,9 @@ int code_fixture(bool code, unsigned reps) {
         if (reps) stage_times(f, limit, c.T, reps, ms, form);
         std::printf("%s %s %s rows=%u ref_fail=%u guards=%u negative_detected=%u "
             "unsupported_declined=%u rel_l2_f32=%.6g csr_ms=%.4f gate_up_ms=%.4f down_ms=%.4f\n",
-            bad == 0U && guards && negative && declined ? "PASS" : "FAIL", code ? "bf16-code" : "f16-product", c.name,
+            bad == 0U && guards && negative && declined && image_ok ? "PASS" : "FAIL", code ? "bf16-code" : "f16-product", c.name,
             c.T, bad, guards ? 1U : 0U, negative ? 1U : 0U, declined ? 1U : 0U, std::sqrt(drift.e32 / drift.n32), ms[0], ms[1], ms[2]);
-        failures += bad + (guards && negative && declined ? 0U : 1U);
+        failures += bad + (guards && negative && declined && image_ok ? 0U : 1U);
     }
     return failures ? 1 : 0;
 }

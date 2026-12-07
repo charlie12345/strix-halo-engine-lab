@@ -394,7 +394,7 @@ int main() try {
         refused = false;
         try { (void)qwen_lever::parse_prompt_qsa_eight_heads_switch("yes"); } catch (const std::invalid_argument&) { refused = true; }
         expect(refused, "STRIX_PREFILL_QSA_EIGHT_HEADS refuses other values");
-        // K-quant BF16 slot image: rides the K-quant envelope with FP16 operands and has its own identity.
+        // K-quant BF16 slot image: rides either operand in the K-quant envelope and has its own identity.
         {
             const auto profile = strix::DecodeNumericalProfile::exact_v5;
             const strix::NumericalProfilePair kq{profile, profile, strix::kFastPrefillMoeKQuant};
@@ -404,8 +404,8 @@ int main() try {
             const strix::NumericalProfilePair code{profile, profile, strix::kFastPrefillMoeKQuant |
                 strix::kFastPrefillMoeKQuantRoute16 | strix::kFastPrefillMoeBf16Code};
             expect(strix::numerical_profile_pair_admitted(kq16) && !strix::numerical_profile_pair_admitted(alone) &&
-                !strix::numerical_profile_pair_admitted(code),
-                "K-quant BF16 slot image requires the envelope and refuses the BF16 code operand");
+                strix::numerical_profile_pair_admitted(code),
+                "K-quant BF16 slot image requires the envelope and composes with the BF16 code operand");
             expect(strix::numerical_profile_pair_identity(kq16) != strix::numerical_profile_pair_identity(kq),
                 "K-quant BF16 slot image has its own prefill identity");
             expect((strix::kFastPrefillMoeKQuantRoute16 & strix::kFastPrefillKnown) == 0U &&
@@ -631,6 +631,10 @@ int main() try {
         const gguf::FileInfo info;
         const auto file = prompt_manifest(q4);
         const PrefillCapabilities caps{true, true, true};
+        Builder route_file;
+        route_file.add("blk.0.ffn_gate_exps.weight", {2048U, 512U, 256U}, 13U, 184549376U);
+        route_file.add("blk.0.ffn_up_exps.weight", {2048U, 512U, 256U}, 13U, 184549376U);
+        route_file.add("blk.0.ffn_down_exps.weight", {512U, 2048U, 256U}, 14U, 220200960U);
         for (const std::string_view tier : {"exact", "fast", "turbo"}) {
             for (const bool wmma : {false, true})
             for (const bool moe_code : {false, true})
@@ -660,7 +664,7 @@ int main() try {
                 const auto bf16_served = resolve_effective_config({server, {}, false}, q4, info, file, "other-content", caps, memory);
                 const auto bf16_pair = numerical_profile_pair(bf16_cli.options);
                 const auto base_pair = numerical_profile_pair(cli.options);
-                const bool compact = wmma && tier != "exact" && !moe_code;  // the code operand keeps the FP32 slot image
+                const bool compact = wmma && tier != "exact";
                 expect(!cli.options.prompt_moe_wmma_bf16 && bf16_cli.options.prompt_moe_wmma_bf16 == compact &&
                     bf16_served.options.prompt_moe_wmma_bf16 == compact &&
                     numerical_profile_pair_admitted(bf16_pair) &&
@@ -701,6 +705,12 @@ int main() try {
                     ((pair.fast_components & kFastPrefillMoeBf16Code) != 0U) == on &&
                     (numerical_profile_pair_identity(pair) != numerical_profile_pair_identity(f16_moe)) == on,
                     "MoE code requires the grouped envelope and has its own identity");
+                auto route16 = cli.options;
+                route16.prefill_moe_route_bf16 = false;
+                route16.prefill_moe_route_bf16_requested = true;
+                expect(resolve_moe_kquant_route16(route16, cli.environment, route_file.m) == compact &&
+                    ((route16.prompt_moe_components & kFastPrefillMoeKQuantRoute16) != 0U) == compact,
+                    "K-quant route BF16 storage composes with the code operand and remains tier-gated");
                 auto master = prompt;
                 master.prefill_exact_fp16 = true;
                 const auto off = resolve_effective_config({master, {}, false}, q4, info, file, "other-content", caps, memory);

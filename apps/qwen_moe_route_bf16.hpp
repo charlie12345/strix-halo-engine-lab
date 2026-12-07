@@ -108,8 +108,8 @@ inline bool moe_kquant_route_writer_supported(const ModelManifest& manifest) {
     return down && formats;
 }
 // The same moe_route_bf16 request (native option, STRIX_QPF2K_MOE_ROUTE_BF16 or the tier's profile row) on the
-// capability prompt route: when the K-quant prompt envelope owns the prompt MoE (kFastPrefillMoeKQuant, FP16
-// operands), its down writes the BF16 slot image and its ordered merge reads it (kFastPrefillMoeKQuantRoute16). The
+// capability prompt route: when the K-quant prompt envelope owns the prompt MoE, its down writes the BF16
+// slot image and its ordered merge reads it (kFastPrefillMoeKQuantRoute16), for either operand. The
 // envelope only runs in FAST/TURBO, so EXACT never reaches this storage. Returns true when admitted.
 template<class Environment>
 inline bool resolve_moe_kquant_route16(Options& o, const Environment& env, const ModelManifest& manifest) {
@@ -123,8 +123,7 @@ inline bool resolve_moe_kquant_route16(Options& o, const Environment& env, const
     const auto tier = o.product_profile.profile;
     if (tier != qwen::profile::Name::fast && tier != qwen::profile::Name::turbo) return false;
     if (o.baseline || value("STRIX_BASELINE") == "1" || value("STRIX_QPF2K_DEFAULTS").starts_with('0')) return false;
-    if (!(o.prompt_moe_components & kFastPrefillMoeKQuant) || (o.prompt_moe_components & kFastPrefillMoeBf16Code))
-        return false;
+    if (!(o.prompt_moe_components & kFastPrefillMoeKQuant)) return false;
     if (value("STRIX_PREFILL_MOE_ROUTE_I8") == "1" || !moe_kquant_route_writer_supported(manifest)) return false;
     o.prompt_moe_components |= kFastPrefillMoeKQuantRoute16;
     o.prefill_moe_route_bf16_reason =

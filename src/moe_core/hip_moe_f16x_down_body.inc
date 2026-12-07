@@ -14,6 +14,13 @@
     STRIX_F16X_BATCH_TILE
     const auto& csr=view.csr;
     STRIX_F16X_DOWN_GUARD
+    // DA16 uses the panel's native 16-bit operand (FP16 or BF16), laid out in CSR order.
+#ifdef STRIX_F16X_DOWN_A16
+    constexpr bool AImage=STRIX_F16X_DOWN_A16;
+    [[maybe_unused]] const uint4* a_img[AParts]{};
+#else
+    constexpr bool AImage=false;
+#endif
     const unsigned begin=csr.begins[batch],count=csr.begins[batch+1U]-begin,expert=csr.experts[batch];
     using Stage=typename F16StageOf<T>::type;
     STRIX_F16X_LDS(Stage,F16Rows<T::Table?Batch:1U>)
@@ -21,8 +28,10 @@
     if constexpr(T::Table) if(t<Batch) {
         const bool live=t<count;const unsigned r=live?csr.rows[begin+t]:0U,slot=live?csr.slots[begin+t]:0U;
         rows.row[t]=r;rows.slot[t]=slot;
-        if (Code && view.code_activation_bf16) rows.exponent[t]=0;
-        else rows.exponent[t]=live?f16_exponent(__uint_as_float(static_cast<unsigned>(at(view.down_sums,r)[slot]))):0;
+        if constexpr(!(Code&&AImage)) {
+            if (Code && view.code_activation_bf16) rows.exponent[t]=0;
+            else rows.exponent[t]=live?f16_exponent(__uint_as_float(static_cast<unsigned>(at(view.down_sums,r)[slot]))):0;
+        }
     }
     const auto row_of=[&](unsigned a)->unsigned{if constexpr(T::Table)return rows.row[a];else return a<count?csr.rows[begin+a]:0U;};
     const auto slot_of=[&](unsigned a)->unsigned{if constexpr(T::Table)return rows.slot[a];else return a<count?csr.slots[begin+a]:0U;};
@@ -37,32 +46,28 @@
     const unsigned groups=width/32U,steps=width/64U;
 #endif
     // A: part c = t + Threads*j is row c/4, K values 16*(c%4).. of the step (FP32 h, scaled and rounded here).
-    // DA16 image trait (STRIX_F16X_DOWN_A16, K-quant entry): the same 16 values as two FP16 image words of the batch's CSR image
-    // (written once per batch from the same FP32 h, scale and f16_from_f32), copied instead of converted.
-#ifdef STRIX_F16X_DOWN_A16
-    [[maybe_unused]] constexpr bool AImage=STRIX_F16X_DOWN_A16;
-    [[maybe_unused]] const uint4* a_img[AParts]{};
-#else
-    [[maybe_unused]] constexpr bool AImage=false;
-#endif
     [[maybe_unused]] constexpr unsigned AWords=AImage?2U:4U;
     const unsigned char* a_src[AParts];float a_scale[AParts];bool a_live[AParts];unsigned a_row[AParts],a_part[AParts];
 #pragma unroll
     for(unsigned j=0;j<AParts;++j) {
         const unsigned c=t+T::Threads*j;
         a_row[j]=c/4U;a_part[j]=c%4U;a_live[j]=a_row[j]<count;
-        const unsigned safe=Panel&&a_row[j]>=Batch?0U:a_row[j];
-        a_scale[j]=ldexpf(1.0F,exp_of(safe));
-        // Probe 8192 (hot A, attribution only): every row reads the batch's first (row, slot).
-        const unsigned ar=(Tune&8192U)?0U:safe;
-        const unsigned slot = slot_of(ar);
-        const auto* row = at(view.output,row_of(ar));
-        if (Code && view.code_activation_bf16)
-            a_src[j]=reinterpret_cast<const unsigned char*>(row)+2ULL*(slot*width+16U*a_part[j]);
-        else a_src[j]=reinterpret_cast<const unsigned char*>(row+2ULL*slot*width+16U*a_part[j]);
 #ifdef STRIX_F16X_DOWN_A16
-        if constexpr(AImage)a_img[j]=image+static_cast<std::size_t>(begin+(a_live[j]?a_row[j]:0U))*(width/8U)+2U*a_part[j];
+        if constexpr(AImage) {
+            a_img[j]=image+static_cast<std::size_t>(begin+(a_live[j]?a_row[j]:0U))*(width/8U)+2U*a_part[j];
+        } else
 #endif
+        {
+            const unsigned safe=Panel&&a_row[j]>=Batch?0U:a_row[j];
+            a_scale[j]=ldexpf(1.0F,exp_of(safe));
+            // Probe 8192 (hot A, attribution only): every row reads the batch's first (row, slot).
+            const unsigned ar=(Tune&8192U)?0U:safe;
+            const unsigned slot = slot_of(ar);
+            const auto* row = at(view.output,row_of(ar));
+            if (Code && view.code_activation_bf16)
+                a_src[j]=reinterpret_cast<const unsigned char*>(row)+2ULL*(slot*width+16U*a_part[j]);
+            else a_src[j]=reinterpret_cast<const unsigned char*>(row+2ULL*slot*width+16U*a_part[j]);
+        }
     }
     // B: column t % Columns decodes K blocks 2*step + part (TPC 2) or both blocks of the step (TPC 1).
     const unsigned b_col=t%Columns,b_part=t/Columns;

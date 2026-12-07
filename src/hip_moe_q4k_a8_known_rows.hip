@@ -1271,17 +1271,21 @@ __device__ __forceinline__ void f16_pipeline(unsigned steps,const Fetch& fetch,c
 // The 256-row depth-4 core2 form (97) holds four 256-row register stages: it cannot fit the 8-wave budget without spilling,
 // so it keeps the HIP default bound (one 16-wave CTA per WGP at its register count).
 constexpr unsigned prefill_core2_project_min_waves(unsigned tune,unsigned core){return core==97U?1U:prefill_core2_min_waves(tune,core);}
-template<bool Q5K,unsigned Tune,unsigned Core=0U,bool HdrReuse=false,class Tile=F16TileX<Tune,Core>,bool Persistent=false>
+template<bool Q5K,unsigned Tune,unsigned Core=0U,bool HdrReuse=false,class Tile=F16TileX<Tune,Core>,
+         bool Persistent=false,bool CodeImage=false>
 __global__ __launch_bounds__((Tile::Threads),prefill_core2_project_min_waves(Tune,Core)) void project_quantized_prefill_f16x(const unsigned char* gate,const unsigned char* up,PrefillRows view,
-    unsigned hidden,unsigned outputs,const uint4* a16) {
+    unsigned hidden,unsigned outputs,std::conditional_t<CodeImage,uint4*,const uint4*> a16) {
     static_assert(!Persistent || (Core == 0U && f16_code_operand<Tile>));
+    static_assert(!CodeImage || (Tune == 64U && Core == 0U && f16_code_operand<Tile>));
     unsigned worker_batch = blockIdx.y;
     do {
 #define STRIX_F16X_BATCH_TILE const unsigned batch=worker_batch,tile=blockIdx.x;
 #define STRIX_F16X_LDS(S,R) __shared__ __align__(16) S sb[1]; __shared__ R rows;
 #define STRIX_F16X_HDR_REUSE HdrReuse
 #define STRIX_F16X_TILE Tile
+#define STRIX_F16X_PROJECT_CODE_IMAGE CodeImage
 #include "moe_core/hip_moe_f16x_project_body.inc"
+#undef STRIX_F16X_PROJECT_CODE_IMAGE
 #undef STRIX_F16X_TILE
 #undef STRIX_F16X_HDR_REUSE
 #undef STRIX_F16X_BATCH_TILE
@@ -1375,13 +1379,13 @@ __global__ __launch_bounds__(F16Tile<Tune>::Threads,prefill_core2_min_waves(Tune
 #include "moe_core/hip_moe_f16x_kquant_down.inc"
 // K-quant down trait entry of the same body (Type 12 = Q4_K, 14 = Q6_K; plain schedule, Core 0, no fused merge).
 // RoundDots (PrefillRows::rawdots_bf16): each raw slot dot is stored as ops::glu::epilogue<Round::bf16> of the same value.
-// A16 (DA16 image trait): A is staged as a copy of the batch's FP16 image (project_quantized_prefill_f16x_*da16 wrote it from the same
-// FP32 h with the same scale and f16_from_f32), not converted per column tile: the same halves in LDS, the same bits.
+// A16 (DA16 image trait): copy the batch's 16-bit A image into LDS. The producer uses the same FP16 or BF16
+// conversion the plain down would perform, based on the panel's operand.
 template<unsigned Type,unsigned Tune,bool RoundDots,bool A16=false,class Tile=F16Tile<Tune>,
          bool CompactDots=false,bool Persistent=false>
 __global__ __launch_bounds__(Tile::Threads,prefill_core2_min_waves(Tune,0U)) void down_prefill_f16x_kq(const unsigned char* weights,
     PrefillRows view,unsigned hidden,unsigned width,const uint4* image=nullptr) {
-    static_assert(!Persistent || (f16_code_operand<Tile> && !A16 && !RoundDots && !CompactDots));
+    static_assert(!Persistent || f16_code_operand<Tile>);
     constexpr unsigned Core=0U;
     using KQ=F16xKQuantDown<Type>;
     const FuseArgT<0U> fuse{};
@@ -2003,8 +2007,8 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
     if(request.input!=InputKind::bf16)throw std::invalid_argument("A8 prefill K-quant envelope requires BF16 input rows");
     const bool gate_a8=form==kquant_gate_a8_form;
     const bool code_operand=form==kquant_bf16_code_form;
-    if(code_operand&&(clamp||rows.rawdots_bf16||rows.route_bf16))
-        throw std::invalid_argument("BF16 code prefill requires unclamped gate/up and FP32 raw slot dots");
+    if(code_operand&&(clamp||rows.rawdots_bf16))
+        throw std::invalid_argument("BF16 code prefill requires unclamped gate/up and FP32 or compact BF16 slot dots");
     if(form!=3&&!gate_a8&&!code_operand)throw std::invalid_argument("A8 prefill K-quant envelope: unsupported form");
     // The Q5_K gate/up trait is bound on the unclamped f16x entries (plain and DA16); the clamped entries are Q4_K only.
     if(gate_q5k&&(gate_a8||clamp))
@@ -2022,14 +2026,13 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
             "SMALL / DIRECT_B / tiers not applied: sized by max_rows / max_top_k)\n");return true;}();
         (void)witness;
     }
-    // DA16 (shared image mechanism, hip_moe_prefill_da16.inc): the last gate/up tile of a batch writes the batch's FP16 down
-    // operand image once; the K-quant down stages it as a copy. Needs the image reserved for this width
-    // (reserve_prefill_pools(rows, I)); otherwise the plain down runs (witness). Same bits either way.
+    // DA16 uses the same CSR-ordered image for both operands. FP16 needs the last-tile conversion and arrival
+    // counters. BF16 code rounds during each tile's epilogue and writes its columns directly into the image.
     const std::uint64_t image_halves=static_cast<std::uint64_t>(count)*shape.top_k*shape.rows;
     const bool down_a8=gate_a8&&kquant_down_uses_a8(down_type);
     // tap: the calibration capture reads the FP32 h rows of the plain schedule (no DA16 image, no panels).
     const bool tap=prefill_tap_plain();
-    const bool want_da16=!gate_a8&&!code_operand&&!w4a4_gate&&!tap&&prefill_da16_kquant();
+    const bool want_da16=!gate_a8&&!w4a4_gate&&!tap&&prefill_da16_kquant();
     const bool da16=want_da16&&da16_image_width()>=shape.rows&&
         image_halves*2U<=da16_image_bytes()&&shape.rows%64U==0U;
     if(want_da16&&!da16) {
@@ -2048,7 +2051,7 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
     constexpr auto gate_class=WeightClass::gate_up_q4k;
     using Gate64=F16GroupedPanel<gate_class,small>;
     using Gate128=F16GroupedPanel<gate_class,wide>;
-    constexpr unsigned CodeTune=64U; // BF16 source, no FP16 row or DA16 image
+    constexpr unsigned CodeTune=64U; // BF16 gate/up input, no FP16 input row
     using CodeGate=Bf16CodeGroupedPanel<gate_class,small>;
     const bool wide_code=code_operand&&[] {
         static const bool enabled = [] {
@@ -2162,11 +2165,17 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
         const dim3 project_grid(shape.rows/Outs,batches),down_grid(shape.hidden/Tile::Columns,batches);
         unsigned* arrive=nullptr;uint4* image=nullptr;
         if(da16) {
-            if(batches>da16_counter_words())throw std::invalid_argument("A8 prefill K-quant envelope: DA16 batch counters exceed the pool");
             prefill_da16_flag()=true;
-            static const bool witness=[]{std::fprintf(stderr,"qpf2k MoE K-quant envelope: da16 active\n");return true;}();(void)witness;
-            arrive=da16_counters();image=da16_image();
-            hip_check(hipMemsetAsync(arrive,0,static_cast<std::size_t>(batches)*sizeof(unsigned),stream),"K-quant envelope DA16 counters clear");
+            image=da16_image();
+            if(code_operand) {
+                static const bool witness=[]{std::fprintf(stderr,"qpf2k MoE K-quant envelope: da16 active (BF16 code)\n");return true;}();
+                (void)witness;
+            } else {
+                if(batches>da16_counter_words())throw std::invalid_argument("A8 prefill K-quant envelope: DA16 batch counters exceed the pool");
+                static const bool witness=[]{std::fprintf(stderr,"qpf2k MoE K-quant envelope: da16 active\n");return true;}();(void)witness;
+                arrive=da16_counters();
+                hip_check(hipMemsetAsync(arrive,0,static_cast<std::size_t>(batches)*sizeof(unsigned),stream),"K-quant envelope DA16 counters clear");
+            }
         }
         const auto launch_gate_panel=[&]<class Panel>() {
             const dim3 grid(shape.rows/Panel::outputs,batches);
@@ -2233,16 +2242,18 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
                 const unsigned column_tiles = shape.rows / Panel::outputs;
                 const unsigned workers = moe_prompt_pass::persistent_batch_workers(batches, column_tiles, code_processors);
                 const dim3 grid(column_tiles, workers);
-                if (workers < batches) {
-                    constexpr auto kernel = project_quantized_prefill_f16x<Q5K,CodeTune,0U,false,Panel,true>;
-                    prefill_resources<kernel,Panel::Threads>("gate_up_bf16_code_persistent",Routes);
+                const auto launch=[&]<bool Image,bool Persistent>() {
+                    constexpr auto kernel=project_quantized_prefill_f16x<Q5K,CodeTune,0U,false,Panel,Persistent,Image>;
+                    prefill_resources<kernel,Panel::Threads>(Persistent?"gate_up_bf16_code_persistent":"gate_up_bf16_code",Routes);
                     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, grid, dim3(Panel::Threads), 0, stream,
-                        gate,up,rows,shape.hidden,shape.rows,a16);
-                    return;
-                }
-                prefill_resources<project_quantized_prefill_f16x<Q5K,CodeTune,0U,false,Panel>,Panel::Threads>("gate_up_bf16_code",Routes);
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout,HIP_KERNEL_NAME(project_quantized_prefill_f16x<Q5K,CodeTune,0U,false,Panel>),
-                    grid,dim3(Panel::Threads),0,stream,gate,up,rows,shape.hidden,shape.rows,a16);
+                        gate,up,rows,shape.hidden,shape.rows,image);
+                };
+                const auto schedule=[&]<bool Image>() {
+                    if(workers<batches)launch.template operator()<Image,true>();
+                    else launch.template operator()<Image,false>();
+                };
+                if(da16)schedule.template operator()<true>();
+                else schedule.template operator()<false>();
             };
             const auto launch_code=[&]<unsigned Routes>() {
                 if(gate_q5k)code.template operator()<true,Routes>();else code.template operator()<false,Routes>();
@@ -2307,22 +2318,24 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
                         grid,dim3(Panel::Threads),0,stream,down_weights,rows,shape.hidden,shape.rows,static_cast<const uint4*>(nullptr));
                 }
             };
-            if constexpr(!Round&&!Compact) if(code_operand) {
+            if constexpr(!Round) if(code_operand) {
                 const auto code=[&]<unsigned Routes>() {
                     using Panel=Bf16CodeGroupedPanel<weight,small,Routes>;
                     const unsigned column_tiles = shape.hidden / Panel::outputs;
                     const unsigned workers = moe_prompt_pass::persistent_batch_workers(batches, column_tiles, code_processors);
                     const dim3 grid(column_tiles, workers);
-                    if (workers < batches) {
-                        constexpr auto kernel = down_prefill_f16x_kq<Type,CodeTune,Round,false,Panel,Compact,true>;
-                        prefill_resources<kernel,Panel::Threads>("down_bf16_code_persistent",Routes);
+                    const auto launch=[&]<bool Image,bool Persistent>() {
+                        constexpr auto kernel=down_prefill_f16x_kq<Type,CodeTune,Round,Image,Panel,Compact,Persistent>;
+                        prefill_resources<kernel,Panel::Threads>(Persistent?"down_bf16_code_persistent":name,Routes);
                         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, grid, dim3(Panel::Threads), 0, stream,
-                            down_weights,rows,shape.hidden,shape.rows,static_cast<const uint4*>(nullptr));
-                        return;
-                    }
-                    prefill_resources<down_prefill_f16x_kq<Type,CodeTune,Round,false,Panel,Compact>,Panel::Threads>(name,Routes);
-                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout,HIP_KERNEL_NAME(down_prefill_f16x_kq<Type,CodeTune,Round,false,Panel,Compact>),
-                        grid,dim3(Panel::Threads),0,stream,down_weights,rows,shape.hidden,shape.rows,static_cast<const uint4*>(nullptr));
+                            down_weights,rows,shape.hidden,shape.rows,static_cast<const uint4*>(image));
+                    };
+                    const auto schedule=[&]<bool Image>() {
+                        if(workers<batches)launch.template operator()<Image,true>();
+                        else launch.template operator()<Image,false>();
+                    };
+                    if(da16)schedule.template operator()<true>();
+                    else schedule.template operator()<false>();
                 };
                 if(code_routes==128U)code.template operator()<128U>();
                 else code.template operator()<CodeGate::Batch>();
@@ -3462,11 +3475,11 @@ void enqueue_kquant_prompt(const KQuantPromptRows& p,hipStream_t stream) {
             std::fprintf(stderr,"MoE prompt rows: grouped FP16 WMMA H32 IQ4_NL (TURBO, unqualified)\n");return true;}();
         (void)witness;
     } else if(code_operand) {
-        static const bool witness=[] {
-            std::fprintf(stderr,"MoE prompt rows: grouped BF16 code WMMA K-quant envelope (FAST, unqualified)\n");
-            return true;
-        }();
-        (void)witness;
+        static std::atomic<unsigned> witnessed{0U};
+        const unsigned bit=p.compact_rawdots?2U:1U;
+        if(!(witnessed.fetch_or(bit,std::memory_order_relaxed)&bit))
+            std::fprintf(stderr,"MoE prompt rows: grouped BF16 code WMMA K-quant envelope, %s slot image (FAST, unqualified)\n",
+                p.compact_rawdots?"BF16":"FP32");
     } else if(p.compact_rawdots) {
         static const bool witness=[] {
             std::fprintf(stderr,"MoE prompt rows: grouped FP16 WMMA K-quant envelope, BF16 slot image (FAST, unqualified)\n");

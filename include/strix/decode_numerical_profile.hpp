@@ -200,7 +200,7 @@ inline constexpr std::uint32_t kFastPrefillCapabilityRoute =
     kFastPrefillCapabilityMoe | kFastPrefillCapWmma | kFastPrefillQsaEightHeads | kFastPrefillMoeW4a4;
 inline constexpr bool moe_kquant_prefill_components_admitted(std::uint32_t components) noexcept {
     return !(components & kFastPrefillMoeKQuantBF16) ||
-           ((components & kFastPrefillMoeKQuant) && !(components & kFastPrefillMoeBf16Code));  // the code operand keeps FP32 slot dots
+           (components & kFastPrefillMoeKQuant);
 }
 [[nodiscard]] constexpr bool fast_prefill_moe_w4a4_admitted(std::uint32_t components) noexcept {
     const std::uint32_t w4a4 = components & kFastPrefillMoeW4a4, variant = components & kFastPrefillMoeW4a4Variant;

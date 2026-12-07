@@ -1594,6 +1594,12 @@ struct HipKnownPrefixWindow::Impl {
         hyper_config.splitk_deferred_norm=config.splitk_deferred_norm;
         hyper_config.q8_injection=config.hc_q8_injection; // Q8_0 injection rows: rows_batched_typed_hyper_projection_kernel<.., 8>
         hyper_config.prefetch_hc_projection_next_tile=config.prefetch_hc_projection_next_tile;
+        // The single-row binding's lane-chain projection (catalog with_ext) reaches the window rows too
+        // (rows_lane_chain_projection_eligible); validate_config admits it only beside the typed form without split-K,
+        // next-tile or deferred norm, which the window can enable on its own.
+        hyper_config.lane_chain_projection=config.hc_lane_chain_projection && hyper_config.typed_projection &&
+            !hyper_config.splitk_projection && !hyper_config.prefetch_hc_projection_next_tile &&
+            !hyper_config.splitk_deferred_norm;
         hyper_config.arithmetic_stats=config.arithmetic_stats;
         // The capability route's HC bit only hands the fast WMMA forms to the launcher, which admits them by its own
         // fast-geometry list and split-K wide rows (else the generic HC path, unchanged).

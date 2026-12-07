@@ -53,12 +53,18 @@ struct Outcome {
 
 using Env = std::map<std::string, std::string>;
 
+// The CUDA TURBO pipeline members (draft/verify overlap, lagged reply, window append, prologue PDL).
+constexpr std::array<const char*, 4> kTurboPipelineSwitches{
+    "STRIX_SERVE_ROUND_CHAIN", "STRIX_SPEC_LAGGED_COMMIT", "STRIX_SERVE_PREPARED_GQA_WINDOW_APPEND",
+    "STRIX_SERVE_PREPARED_GQA_PROLOGUE_PDL"};
+
 profile::Lookup lookup_of(const Env& env) {
     // Each case is one process start: the CUDA TURBO program exports its fixed depth band, so drop a value a
     // previous case exported (an explicit value in `env` is still read through the lookup).
     env_arms::set_env("STRIX_SERVE_FIXED_DEPTH", std::nullopt);
     env_arms::set_env("STRIX_SERVE_DECODING_GROUP_ROWS", std::nullopt);
     env_arms::set_env("STRIX_MOE_EXPERT_GEMM", std::nullopt);
+    for (const char* pipeline : kTurboPipelineSwitches) env_arms::set_env(pipeline, std::nullopt);
     return [&env](const char* key) -> const char* {
         const auto it = env.find(key);
         return it == env.end() ? nullptr : it->second.c_str();
@@ -238,8 +244,29 @@ int main() {
             const char* group_rows = profile::environment(cuda_lookup, "STRIX_SERVE_DECODING_GROUP_ROWS");
             check(cuda_turbo ? (group_rows && std::string_view(group_rows) == "8192") : group_rows == nullptr,
                   "CUDA TURBO program binds the 8192-row decoding prompt groups");
+            // The pipeline requires an explicit request in the CUDA TURBO wide preset.
+            for (const char* pipeline : kTurboPipelineSwitches) {
+                check(profile::environment(cuda_lookup, pipeline) == nullptr,
+                      std::string("CUDA TURBO wide keeps the default for ") + pipeline);
+                check(profile::environment(lookup, pipeline) == nullptr, std::string("HIP skips ") + pipeline);
+            }
             const char* hip_w8 = profile::environment(lookup, "STRIX_INK_TENSOR_W8A8");
             check(!hip_w8 || std::string_view(hip_w8) != "band", "HIP skips the CUDA W8A8 row band member");
+        }
+    }
+    {
+        Env env = base_on;
+        env["STRIX_SERVE_TURBO_WIDE_PIPELINE"] = "1";
+        env[kTurboPipelineSwitches[0]] = "0";
+        const auto s = server(env, std::nullopt, "cuda", profile::Name::turbo);
+        const auto c = cli(env, std::nullopt, "cuda", profile::Name::turbo);
+        check(s == c && !s.refused, "explicit CUDA TURBO wide pipeline: CLI = server");
+        auto lookup = lookup_of(env);
+        static_cast<void>(bind_mini_serve_preset(profile::Name::turbo, "cuda", lookup));
+        for (const char* pipeline : kTurboPipelineSwitches) {
+            const char* bound = profile::environment(lookup, pipeline);
+            check(bound && std::string_view(bound) == (pipeline == kTurboPipelineSwitches[0] ? "0" : "1"),
+                  std::string("explicit CUDA pipeline member ") + pipeline);
         }
     }
     // C1 depth 7 on the CUDA TURBO program is an explicit rehearsal, never a preset member: the 512-row band

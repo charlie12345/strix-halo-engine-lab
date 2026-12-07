@@ -717,6 +717,15 @@ inline constexpr std::array<profile::switch_set::Member, 6> kMiniServePresetTurb
 }};
 inline constexpr profile::switch_set::Set kMiniServePresetTurbo{"STRIX_SERVE_PRESET", "wide", "serve-preset-turbo",
                                                                 kMiniServePresetTurboMembers};
+
+inline constexpr std::array<profile::switch_set::Member, 4> kMiniServeTurboPipelineMembers{{
+    {"STRIX_SERVE_ROUND_CHAIN", "1", "cuda"},              // successor draft inside the settled verify program
+    {"STRIX_SPEC_LAGGED_COMMIT", "1", "cuda"},             // reply read after the next round is enqueued
+    {"STRIX_SERVE_PREPARED_GQA_WINDOW_APPEND", "1", "cuda"}, // verify window K/V stored by the fused prologue
+    {"STRIX_SERVE_PREPARED_GQA_PROLOGUE_PDL", "1", "cuda"},  // programmatic edge into the prologue
+}};
+inline constexpr profile::switch_set::Set kMiniServeTurboPipeline{"STRIX_SERVE_TURBO_WIDE_PIPELINE", "1",
+    "serve-turbo-wide-pipeline", kMiniServeTurboPipelineMembers};
 // TURBO members bound only on the HIP backend: the block drafter's split-KV window attention (shared drafter lever,
 // strix/profile/drafter.hpp; it refuses on any other drafter, so the CUDA preset never binds it).
 inline constexpr std::array<profile::switch_set::Member, 1> kMiniServePresetTurboHipMembers{{
@@ -770,6 +779,9 @@ inline constexpr profile::switch_set::Set kMiniServePresetCudaTurbo{"STRIX_SERVE
                                     backend);
     if (on && requested_tier == profile::Name::turbo)
         env = profile::switch_set::bind(std::move(env), kMiniServePresetTurbo, mini_serve_preset_member_present,
+                                        receipt, backend);
+    if (on && requested_tier == profile::Name::turbo && backend == "cuda")
+        env = profile::switch_set::bind(std::move(env), kMiniServeTurboPipeline, mini_serve_preset_member_present,
                                         receipt, backend);
     if (on && requested_tier == profile::Name::turbo && backend == "hip")
         env = profile::switch_set::bind(std::move(env), kMiniServePresetTurboHip, mini_serve_preset_member_present,

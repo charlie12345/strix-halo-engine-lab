@@ -21,12 +21,18 @@ namespace strix::serve {
 // STRIX_SERVE_ROUND_CHAIN (strix/serve/round_chain.hpp): the chained served round of a managed fixed-depth cohort.
 // STRIX_SERVE_DECODING_GROUP_ROWS (CohortConfig::decoding_group_rows, serve/cohort_decode.cpp) is the row budget of
 // one prompt group beside decoding lanes.
-inline constexpr std::array<std::string_view, 5> kServeSwitches{
+// STRIX_SPEC_LAGGED_COMMIT (strix/serve/spec_lagged_commit.hpp): round N+1 is enqueued before round N's reply is read.
+// STRIX_SERVE_PREPARED_GQA_WINDOW_APPEND and STRIX_SERVE_PREPARED_GQA_PROLOGUE_PDL (serve/prepared_kv_write.hpp): the
+// replayed verify window's K/V store in the fused prologue, and the prologue's programmatic launch edge.
+inline constexpr std::array<std::string_view, 8> kServeSwitches{
     "STRIX_SERVE_FIXED_DEPTH",
     "STRIX_SERVE_WIDE_MIXED_GRAPHS",
     "STRIX_MOE_EXPERT_GEMM",
     "STRIX_SERVE_ROUND_CHAIN",
     "STRIX_SERVE_DECODING_GROUP_ROWS",
+    "STRIX_SPEC_LAGGED_COMMIT",
+    "STRIX_SERVE_PREPARED_GQA_WINDOW_APPEND",
+    "STRIX_SERVE_PREPARED_GQA_PROLOGUE_PDL",
 };
 
 [[nodiscard]] constexpr bool serve_switch_defined(std::string_view env) noexcept {

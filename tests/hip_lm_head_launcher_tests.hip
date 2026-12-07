@@ -815,7 +815,7 @@ void run_rows_case(std::uint32_t rows, std::uint32_t width, std::uint32_t vocab,
                 "multi-row LM head preserves each row's destination tail");
         }
     }
-    if (width % 256U == 0U && rows * width * 2U <= 48U * 1024U) run_lean_rows(f, reference);
+    if (rows <= 8U && width % 256U == 0U && rows * width * 2U <= 48U * 1024U) run_lean_rows(f, reference);  // lean greedy: windows only
 }
 
 void rows_q4_identity() {

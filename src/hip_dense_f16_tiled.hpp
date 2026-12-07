@@ -28,6 +28,7 @@
 #include <map>
 #include <mutex>
 #include "strix/qpf2k_defaults.hpp"
+#include "strix/dense_site_masks.hpp"
 #include "core/glu_pair.hpp"
 #include "strix/levers.hpp"
 #include "core/lowprec_hip/q8_wmma_operand.hpp"
@@ -182,21 +183,20 @@ inline bool gdn_vec_epilogue() {
 // `vector_store_supported()` (4 adjacent outputs of one segment share one aligned store) and a device
 // `store4(out, r, f4)` writing the same values as four store() calls. STRIX_QPF2K_DENSE_VEC_SITES selects the sites
 // (bits as site_enabled: 1 GDN in, 2 GDN out, 4 QSA q|k|v, 8 QSA out; 64 GDN in as BF16 rows, the FAST route).
-// Default 1 = the GDN input site only, as before; STRIX_QPF2K_GDN_VEC_EPILOGUE=0 still clears bit 1. Same bits in every
-// arm: only the store width changes. Any engine's tiled site binds it by declaring the trait.
+// Default and resolution: strix/dense_site_masks.hpp (69); STRIX_QPF2K_GDN_VEC_EPILOGUE=0 still clears bit 1. Same
+// bits in every arm: only the store width changes. Any engine's tiled site binds it by declaring the trait.
 inline unsigned vec_sites() {
-    static const unsigned mask = [] {
-        const int n = strix::envcfg::integer("STRIX_QPF2K_DENSE_VEC_SITES", 1);
-        const unsigned m = n >= 0 ? static_cast<unsigned>(n) : 1U;
-        return gdn_vec_epilogue() ? m : m & ~1U;
-    }();
+    static const unsigned mask = strix::dense_site_masks::resolve_vec(
+        strix::envcfg::integer("STRIX_QPF2K_DENSE_VEC_SITES", -1), gdn_vec_epilogue());
     return mask;
 }
 // Lean pinned form (form 4) as a site trait: `static constexpr unsigned dense_lean_site = <bit>`; STRIX_QPF2K_DENSE_LEAN_SITES
-// (bits as site_enabled: 8 QSA out, 32 shared down; default 0) binds form 4 for those sites in FP16-scratch and BF16-inline
-// A modes (FP32 inline A spills at 192 VGPRs and keeps form 3), above K 2560 as well. Same per-output arithmetic.
+// (bits as site_enabled: 8 QSA out, 32 shared down; default 40, strix/dense_site_masks.hpp; 0 = off) binds form 4 for
+// those sites in FP16-scratch and BF16-inline A modes (FP32 inline A spills at 192 VGPRs and keeps form 3), above K 2560
+// as well. Same per-output arithmetic.
 inline unsigned lean_sites() {
-    static const unsigned mask = [] { const int n = strix::envcfg::integer("STRIX_QPF2K_DENSE_LEAN_SITES", 0); return n > 0 ? static_cast<unsigned>(n) : 0U; }();
+    static const unsigned mask = strix::dense_site_masks::resolve_lean(
+        strix::envcfg::integer("STRIX_QPF2K_DENSE_LEAN_SITES", -1));
     return mask;
 }
 template <class Site> bool lean_site() {

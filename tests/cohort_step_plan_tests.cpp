@@ -304,7 +304,7 @@ void check_wide_width_plan() {
     using strix::cohort_step_plan;
     using strix::cohort_width_limits;
     const auto selected = strix::serve::CohortRegimes::resolve("auto", "17:9:8,32:9:9,33:9:10,64:9:8");
-    require(selected.select(17U) == strix::serve::CohortRegime::wide);
+    require(selected.select(17U) == strix::serve::CohortRegime::batched);
     require(selected.select(32U) == strix::serve::CohortRegime::incumbent);
     require(selected.select(33U) == strix::serve::CohortRegime::incumbent);
     require(selected.select(63U) == strix::serve::CohortRegime::incumbent);

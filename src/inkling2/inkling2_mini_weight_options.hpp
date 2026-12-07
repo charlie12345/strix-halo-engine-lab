@@ -55,7 +55,8 @@ inline constexpr serve::ResidentDecodeStepSettings kMiniDecodeStepSettings{
 
 using MiniTensorWeights = profile::TensorW6Weights;
 
-inline MiniTensorWeights mini_tensor_weights(const profile::Resolution& tier, bool hip) {
+inline MiniTensorWeights mini_tensor_weights(const profile::Resolution& tier, bool hip,
+                                             const profile::Lookup& source = {}) {
     namespace formats = model_data::inkling2_mini::weights::tensor_formats;
     using lowprec::tensor_weight;
     const auto incumbent = profile::resolve_tensor_weights(tier,
@@ -63,7 +64,7 @@ inline MiniTensorWeights mini_tensor_weights(const profile::Resolution& tier, bo
         {tensor_weight(hip ? formats::hip::head : formats::cuda::head),
          tensor_weight(hip ? formats::hip::qkvr : formats::cuda::qkvr),
          tensor_weight(hip ? formats::hip::wo : formats::cuda::wo),
-         tensor_weight(hip ? formats::hip::drafter : formats::cuda::drafter)}, hip);
+         tensor_weight(hip ? formats::hip::drafter : formats::cuda::drafter)}, hip, source);
     return profile::apply_tensor_w6(incumbent, tier, kMiniW6Head, kMiniW6Attention, kMiniW6Draft,
         kMiniTensorAttentionSchedule, {kMiniW6TiledAttention, kMiniW6DraftSplitK4, kMiniW6DraftHead, hip, kMiniW6RegisterB});
 }
@@ -265,7 +266,7 @@ inline void apply_mini_lowbit_head(MiniWeightOptions& options, const profile::Re
     if (other_arm && !explicit_arm) return;
     if (other_arm) throw std::invalid_argument("STRIX_INK_LOWBIT_HEAD combines with no other weight arm");
     const weight::RoleStorage pack{policy->target, policy->head_target(), policy->gate_target(), policy->scope};
-    const auto roles = profile::resolve_resident_weight_roles(mini_tensor_weights(tier, hip), pack, !explicit_arm);
+    const auto roles = profile::resolve_resident_weight_roles(mini_tensor_weights(tier, hip, options.tier.env), pack, !explicit_arm);
     if (!roles.has_compact()) {
         std::cerr << "strix-weight-roles/v1 compact " << policy->id.name << " replaced by tensor head/attention roles\n";
         return;
@@ -1201,7 +1202,7 @@ inline MiniTensorWeights mini_tensor_weights(const MiniWeightOptions& options, b
     const auto resolved = mini_resolve_decode_weights(options, device, extent, run);
     if (run.promotion != nullptr && run.promotion->known())
         mini_print_promotion_receipt(resolved, profile::Phase::decode);
-    return mini_tensor_weights(resolved, hip);
+    return mini_tensor_weights(resolved, hip, options.tier.env);
 }
 
 inline profile::Entry mini_decode_lowbit_head(MiniWeightOptions& options, std::string_view device,

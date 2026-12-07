@@ -145,13 +145,14 @@ after wide-verify admission. If the admitted plan cannot hold two fixed-depth la
 rows use the same fixed per-row arithmetic as plain decode, so generated ids do not depend on the live width.
 Today only Inkling binds the switch; the bound state is process-wide (one tier per process).
 
-`STRIX_SERVE_FIXED_ROUND=shape` is the same composition with a captured fixed shape
-(`FixedSpecRound::capture`, `include/strix/serve/fixed_spec_round.hpp`): a round takes the padded wide program only
-when two or more live lanes, each with K + 1 rows, fit the verify budget, the physical pass and the admitted plan,
-the resident drafts were admitted and at least one row is drafted. Any other round keeps the narrow round for that
-turn. Startup adds `arm=shape control=round-off+implied-explicit` to the receipt, and each change of decision prints
-`strix-fixed-round-shape/v1 width=... status=captured|narrow reason=...`. The ids control is the same binary with the
-round off and the composed settings bound explicitly. `1` keeps the incumbent behaviour.
+`STRIX_SERVE_FIXED_ROUND=shape` uses the CUDA wide graph when every live lane can verify eight rows in one pass
+with resident drafts. Short tails go through the ordinary depth planner. The graph can pad vacant lanes within the
+live head's row band. The head defaults to `STRIX_INK_TENSOR_HEAD=1 STRIX_CUDA_TENSOR_HEAD_ALL_ROWS=1`
+(W8A16 through 16 rows and W8A8 above). The resident decode step is controlled separately. CUDA requires admitted
+row-split attention, grouped verification and a replayable DFlash continuation. With one configured slot the
+shape arm declines before binding those defaults. The selected service reports admission and
+`strix-fixed-round-shape/v1 width=... status=captured|narrow reason=...` records shape changes. Match the loaded
+head, expert, attention and KV identities when using a round-off control for arithmetic checks.
 
 ## Fixed served depth
 

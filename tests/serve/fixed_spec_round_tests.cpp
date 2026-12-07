@@ -126,16 +126,36 @@ void wide_verify_admission() {
     set_env("STRIX_CUDA_TENSOR_HEAD_ALL_ROWS", nullptr);
     (void)FixedSpecRound::bind(FixedRoundArm::shape, Name::turbo, false, nullptr);
     const profile::Lookup no_explicit_step = [](const char*) -> const char* { return nullptr; };
-    const auto step = ResidentDecodeStepPlan::resolve(Name::turbo, true, no_explicit_step,
-                                                      FixedSpecRound::implied(Name::turbo));
-    const auto head_policy = [&] {
-        const auto weights = profile::resolve_tensor_weights(profile_result, levers, {.head = TensorWeight::int8_row}, false);
+    const auto step = ResidentDecodeStepPlan::resolve(Name::turbo, true, no_explicit_step, true);
+    const auto shaped_step = ResidentDecodeStepPlan::resolve(Name::turbo, true, no_explicit_step);
+    require(!shaped_step.enabled && shaped_step.allows_shaped_round(), "shape uses its own graph without the step");
+    auto disabled_graph = step;
+    disabled_graph.graphs = false;
+    require(!disabled_graph.allows_shaped_round(), "shape respects explicit step graph opt-out");
+    const auto head_policy = [&](const profile::Lookup& source = {}) {
+        const auto weights = profile::resolve_tensor_weights(profile_result, levers, {.head = TensorWeight::int8_row},
+                                                             false, source);
         return ResidentHeadPolicy{weights.head, true, weights.cuda_head_all_rows, weights.head_activation};
     };
     const auto banded = head_policy();
     require(step.enabled && step.fixed_round_head && banded.activation == TensorActivationPolicy::by_rows &&
             !banded.fixed_int8() && !step.wide_verify_identity(banded.fixed_int8()),
-            "TURBO tensor head=1 resolves to a row band and cannot admit the implied wide verify");
+            "TURBO tensor head=1 resolves to a row band and cannot admit the composed wide verify");
+    using strix::serve::ResidentHeadChoice;
+    require(banded.supports_wide_round(true) && !banded.supports_wide_round(false),
+            "the full CUDA band is admitted for shape only");
+    require(banded.choose(16U) == ResidentHeadChoice::w8a16 &&
+            banded.choose(64U) == ResidentHeadChoice::w8a8 && banded.choose(512U) == ResidentHeadChoice::w8a8,
+            "short W8A16 and wide W8A8 use the existing row band");
+    require(banded.same_nonempty_route(40U, 64U) && !banded.same_nonempty_route(16U, 32U),
+            "padding must stay within the live head's band");
+    const profile::Lookup all_rows = [](const char* key) -> const char* {
+        return std::string_view(key) == profile::kCudaTensorHeadAllRows ? "1" : nullptr;
+    };
+    profile_result.profile = Name::fast;
+    require(head_policy().choose(64U) == ResidentHeadChoice::w8a16 &&
+            head_policy(all_rows).choose(64U) == ResidentHeadChoice::w8a8, "FAST can bind the full row band");
+    profile_result.profile = Name::turbo;
     std::ostringstream declined;
     FixedSpecRound::admit_wide_verify(0U, declined);
     require(!FixedSpecRound::active() && !FixedSpecRound::shape_guard() && !FixedSpecRound::implied(Name::turbo) &&
@@ -229,8 +249,10 @@ void arms() {
     require(FixedSpecRound::active() && FixedSpecRound::shape_guard(), "shape arm binds the guard");
     require(contains(out.str(), "strix-fixed-round/v2 state=on reason=none backend=cuda tier=fast depth=7 lane_rows=8 "
                                 "implies=wide-verify,cuda-fast-grouped-moe,draft-replay,full-depth-grant,"
-                                "resident-decode-step,fixed-tensor-head arm=shape control=round-off+implied-explicit\n"),
+                                "banded-tensor-head-default arm=shape control=round-off+implied-explicit\n"),
             "shape receipt names the arm and its control");
+    const auto single = FixedSpecRound::bind(FixedRoundArm::shape, Name::fast, false, nullptr, true, 1U);
+    require(!single.active && std::string_view(single.reason) == "requires-two-slots", "C1 has no shaped defaults");
     (void)FixedSpecRound::bind(FixedRoundArm::composed, Name::fast, false, nullptr);
     require(FixedSpecRound::active() && !FixedSpecRound::shape_guard(), "composed arm: no guard");
     std::ostringstream exact;
@@ -274,6 +296,15 @@ void capture() {
     ragged[1].room = 2U;
     ragged[3].room = 0U;
     const auto partial = FixedSpecRound::capture(ragged, wide);
+    auto full_depth = wide;
+    full_depth.full_depth = true;
+    require(reason_is(FixedSpecRound::capture(ragged, full_depth), "partial-depth"),
+            "shape declines partial-depth live lanes before padding");
+    require(FixedSpecRound::capture(full_lanes(8U), full_depth).rows == 64U &&
+            FixedSpecRound::capture(full_lanes(64U), full_depth).rows == 512U,
+            "full-depth C8 and C64 still name the fixed graph");
+    require(FixedSpecRound::capture(full_lanes(5U), full_depth).valid(),
+            "a bucket can still pad unoccupied lanes");
     require(partial.valid() && partial.depth == 7U && partial.drafted_rows == 16U && partial.rows == 32U,
             "ragged rooms keep the shape");
 

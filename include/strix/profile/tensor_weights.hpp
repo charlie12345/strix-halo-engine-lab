@@ -114,6 +114,7 @@ struct TensorWeightLevers {
 }
 
 inline constexpr std::string_view kFixedInt8HeadValue = "w8a8";
+inline constexpr char kCudaTensorHeadAllRows[] = "STRIX_CUDA_TENSOR_HEAD_ALL_ROWS";
 
 // The W8A8 activation lever. Its TURBO column names the row-band tensor-core body (lossy against FAST: the attention
 // rows above the W8A16 band leave the split-K FP8 producer); FAST keeps value 1. Pending until the TURBO gate v2 and a
@@ -138,7 +139,7 @@ inline constexpr std::string_view kFixedInt8HeadValue = "w8a8";
 }
 
 [[nodiscard]] inline TensorWeights resolve_tensor_weights(const Resolution& tier, TensorWeightLevers levers,
-    TensorWeights formats, bool hip) {
+    TensorWeights formats, bool hip, const Lookup& source = {}) {
     using enum lowprec::TensorWeight;
     const bool lossy = tier.profile == Name::fast || tier.profile == Name::turbo;
     const auto selected = [&](std::string_view name) {
@@ -158,8 +159,11 @@ inline constexpr std::string_view kFixedInt8HeadValue = "w8a8";
     if (explicit_w8a8 || selected(levers.head)) out.head = formats.head;
     // CUDA all-rows INT8 head (W8A16 up to 16 rows, per-row W8A8 above): TURBO default; FAST opt-in until gate v2
     // passes. STRIX_CUDA_TENSOR_HEAD_ALL_ROWS=0/1 wins. Under FAST it replaces the fixed A16 head with the row band.
+    const auto* head_all_rows_text = hip ? nullptr : environment(source, kCudaTensorHeadAllRows);
     const bool head_all_rows = !hip &&
-        envcfg::flag("STRIX_CUDA_TENSOR_HEAD_ALL_ROWS", tier.profile == Name::turbo, EnvFlagMatch::exact);
+        envcfg::parse_flag(head_all_rows_text, tier.profile == Name::turbo, EnvFlagMatch::exact);
+    if (!hip) envcfg::record(kCudaTensorHeadAllRows, envcfg::lookup_unrecorded(kCudaTensorHeadAllRows),
+                            head_all_rows ? "1" : "0");
     if (out.head == int8_row)
         out.head_activation = explicit_w8a8 ? fixed_int8 : cuda_fast && !head_all_rows ? fixed_bf16 : by_rows;
     if (selected(levers.attention)) {

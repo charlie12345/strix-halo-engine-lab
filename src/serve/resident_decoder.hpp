@@ -1779,11 +1779,17 @@ public:
     void bind_live_cohort_tiles(LiveCohortTiles tiles) noexcept { live_cohort_tiles_ = tiles; }
     void bind_wide_verify(WideVerifyPlan plan, bool grouped_target, bool row_split, bool hip_fixed) {
         if (plan.rows == 0U) return;
+        const bool shaped = serve::FixedSpecRound::shape_guard();
         const char* reason = !grouped_target ? "resident grouped MoE must include verify"
             : Backend::kBackendHip && !hip_fixed ? "HIP requires the fixed FAST resident arithmetic"
             : !Backend::kBackendHip && !row_split ? "CUDA requires admitted resident row-split attention"
-            : !Backend::kBackendHip && (!has_tensor_head() || !head_policy().fixed_int8() ||
-                !decode_step_.wide_verify_identity(true)) ? "CUDA requires the fixed resident step and a fixed tensor head"
+            : !Backend::kBackendHip && shaped && !decode_step_.allows_shaped_round()
+                ? "CUDA shaped round requires graphs and drafting"
+            : !Backend::kBackendHip && shaped && (!has_tensor_head() || !head_policy().supports_wide_round(true))
+                ? "CUDA shaped round requires a fixed or all-rows INT8 tensor head"
+            : !Backend::kBackendHip && !shaped &&
+                (!has_tensor_head() || !head_policy().supports_wide_round(false) || !decode_step_.wide_verify_identity(true))
+                ? "CUDA requires the fixed resident step and a fixed tensor head"
             : nullptr;
         if (reason) {
             decline_wide_verify(reason);

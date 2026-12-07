@@ -1360,7 +1360,8 @@ void CohortDecoder::calibrate_startup() {
     }
     if (step_scratch_->pending_wide_work)
         measure_startup("wide_verify_calibration", [&] {
-            for (std::size_t length = 0; length < wide_context_seeds.size(); ++length)
+            const auto classes = FixedSpecRound::shape_guard() ? std::size_t{1} : wide_context_seeds.size();
+            for (std::size_t length = 0; length < classes; ++length)
                 calibrate_startup_rounds(true, length);
         });
     // Both pricings are done: return the lanes they grew (a lazy backend only).
@@ -1545,8 +1546,9 @@ void CohortDecoder::calibrate_startup_rounds(bool work_pricing, std::optional<st
         return;
     }
     using Clock = std::chrono::steady_clock;
-    auto remaining = std::chrono::duration_cast<Clock::duration>(std::chrono::milliseconds(
-        envcfg::number<unsigned>("STRIX_SERVE_ROUND_WORK_CALIBRATION_MS", 12000U, 1U, 30000U)));
+    auto remaining = wide_pricing && FixedSpecRound::shape_guard() ? Clock::duration::zero()
+        : std::chrono::duration_cast<Clock::duration>(std::chrono::milliseconds(
+            envcfg::number<unsigned>("STRIX_SERVE_ROUND_WORK_CALIBRATION_MS", 12000U, 1U, 30000U)));
     auto deadline = work_pricing && !warm_ladder ? Clock::now() + remaining : Clock::time_point::max();
     const auto expired = [&] { return work_pricing && Clock::now() >= deadline; };
     // Lazy lanes: back exactly the lanes the next priced width uses, immediately before its trial, and move the
@@ -3785,6 +3787,13 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     const auto wide_drafter = [&](const Lane& lane) {
         return !lane_speculation.adaptive_draft.enabled() || lane.sampler || backend_.wide_draft_eligible(lane.position);
     };
+    const bool shaped = FixedSpecRound::shape_guard();
+    const auto fixed_room = [&](const Lane& lane, std::uint32_t slot) {
+        return spec::round_proposal_room({
+            token_limit(lane.request) - lane.result.ids.size(), backend_.max_positions() - lane.position - 1U,
+            backend_.max_window(slot), std::min(config_.max_draft, round.wide_verify.draft_room(lane.position)),
+            lane.sampler != nullptr});
+    };
     const auto planned_wide_bucket = round.wide_verify.lane_bucket(static_cast<unsigned>(plan.decode_lanes.size()));
     const bool wide_score_storage = planned_wide_bucket != 0U && backend_.supports_final_logits() &&
         backend_.max_batch_verify_rows() >= planned_wide_bucket;
@@ -3794,7 +3803,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     const bool planned_wide = planned_wide_bucket != 0U && (prompt_rows == 0U || !co_forward) && !any_ride &&
         std::ranges::all_of(plan.decode_lanes, [&](std::uint32_t slot) {
             const auto& lane = *lanes_[slot];
-            return !lane.request.selection && (!lane.sampler || wide_score_storage) && wide_drafter(lane);
+            return !lane.request.selection && (!lane.sampler || wide_score_storage) && wide_drafter(lane) &&
+                (!shaped || fixed_room(lane, slot) == FixedSpecRound::depth);
         });
     const bool pure_decode = prompt_rows == 0U && !any_ride && live_lanes == plan.decode_lanes.size() && live_lanes != 0U;
     const auto* schedule = [&]() -> const QualifiedCohortSchedule* {
@@ -4449,18 +4459,17 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     WideRouteArbiter* wide_route = nullptr;
     if (wide_eligible && !startup_trial && config_.wide_route_arbiter)
         wide_route = &round.wide_route[{wide_context, width}];
-    // STRIX_SERVE_FIXED_ROUND=shape: an eligible round takes the padded wide program only when its fixed shape is whole
-    // against the round's own limits (FixedSpecRound::capture: plan rows, verify budget, physical pass, a drafted row);
-    // otherwise it keeps the incumbent narrow round for this turn. Arm "1" and every other process skip this test.
+    // Shape needs full-depth live lanes. Check the structural rooms before
+    // choosing wide so short tails keep the ordinary depth planner.
     bool shape_whole = true;
-    if (wide_eligible && FixedSpecRound::shape_guard()) {
+    if (wide_eligible && shaped) {
         auto& shape_lanes = round.shape_lanes;
         shape_lanes.clear();
         for (std::size_t k = 0; k < n; ++k)
-            shape_lanes.push_back({decode_ids[k], round.wide_verify.draft_room(run[k]->position), true});
+            shape_lanes.push_back({decode_ids[k], fixed_room(*run[k], decode_ids[k]), true});
         const auto shape = FixedSpecRound::capture(shape_lanes, {.plan_rows = round.wide_verify.rows,
             .verify_budget = batch_speculate ? joint_rows : 0U,
-            .physical_rows = backend_.max_batch_verify_rows(), .resident_drafts = true});
+            .physical_rows = backend_.max_batch_verify_rows(), .resident_drafts = true, .full_depth = true});
         shape_whole = shape.valid();
         if (round.shape_width != width || round.shape_reason != shape.reason) {
             round.shape_width = width;
@@ -4818,8 +4827,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         // A forced fixed depth keeps its K rows (trim=off), so the acceptance cap does not shrink it either; nor does
         // an explicitly requested fixed served round (STRIX_SERVE_FIXED_DEPTH "1" or a program band). The engine's
         // own band keeps the trim it was measured with. A fixed wide round (STRIX_SERVE_FIXED_ROUND) pays its padded
-        // bucket whole, so its lanes keep the full depth too (FixedSpecRound::keeps_full_depth).
-        if (!startup_trial && !FixedServeDepth::bypasses_trim(fixed_serve) &&
+        // bucket whole, so its lanes keep the full depth too (FixedSpecRound::keeps_full_depth), as does a shaped wide round.
+        if (!startup_trial && !(wide_round && shaped) && !FixedServeDepth::bypasses_trim(fixed_serve) &&
             !FixedSpecRound::keeps_full_depth(wide_round) && !l.request.selection &&
             spec::draft::forced_fixed_depth() == 0U)
             rooms[k] = lane_speculation.adaptive_draft.depth(rooms[k], live_lanes, l.adaptive_acceptance,
@@ -6046,6 +6055,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             wide_bucket == 0U ? "plain:bucket-unavailable" :
             (prompt_rows != 0U && co_forward) || !riders.empty() ? "plain:prompt" :
             !wide_scores ? "plain:score-capacity" :
+            wide_eligible && !shape_whole ? round.shape_reason :
             wide_eligible && !wide_round ? "narrow:arbiter" : !wide_round ? "plain:selection" :
             draft_cap == 0U ? (lane_cost_reason ? lane_cost_reason : "plain:no-grant") :
             !resident_drafts ? "plain:resident-admission" : "plain:no-wide-submit";

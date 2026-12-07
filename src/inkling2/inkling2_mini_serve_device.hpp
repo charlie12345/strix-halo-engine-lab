@@ -362,10 +362,12 @@ inline MiniServeCohort make_mini_device_cohort(
             windows_declined = "decoder declined verify windows";
 
 #if !defined(__HIPCC__)
+            const bool shape_attention = wide_verify.rows != 0U && serve::FixedSpecRound::shape_guard();
+            const bool row_split = opt.decode_step.attention || shape_attention;
             const bool row_split_kv = serve::resident_cuda_row_split_kv(kv_form, mode.paged,
-                opt.kv_host_tail_rows != 0U, opt.decode_step.attention);
+                opt.kv_host_tail_rows != 0U, row_split);
             const auto attention = serve::resolve_resident_cuda_decode_attention(opt.tier, row_split_kv,
-                opt.weight_options.tier.env, opt.decode_step.attention, &std::cerr);
+                opt.weight_options.tier.env, row_split, &std::cerr);
             decoder->step_program_backend().bind_cuda_decode_attention(attention, row_split_kv, mode.paged,
                 decoder->max_mixed_rows(), opt.context);
             attention_scan = attention.identity();

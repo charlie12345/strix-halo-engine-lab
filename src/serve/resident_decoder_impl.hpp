@@ -2988,9 +2988,8 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
         wide_fallback = !prefix ? "eager:prefix-metadata" : "eager:dense-regime";
         wide_bucket = 0U;
     }
-    // STRIX_SERVE_FIXED_ROUND=shape: the pass pads to the bucket only on a whole fixed shape (the same capture the
-    // cohort ran: each lane's rows - 1 is its room, the padded program within the plan and the mixed pass rows, a
-    // drafted row). A pass that drafted nothing or overflows keeps its narrow width, like the dense-regime decline.
+    // Recheck the granted rows and the head band before submitting the padded
+    // graph. A resident reservation can shrink the structural grant.
     if (wide_bucket != 0U && serve::FixedSpecRound::shape_guard()) {
         shape_lanes_.clear();
         for (const auto& lane : lanes)
@@ -3000,9 +2999,13 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
         limits.verify_budget = (std::numeric_limits<std::uint32_t>::max)();
         limits.physical_rows = max_mixed_rows();
         limits.resident_drafts = resident;
+        limits.full_depth = true;
         const auto shape = serve::FixedSpecRound::capture(shape_lanes_, limits);
         if (!shape.valid() || shape.rows != wide_bucket) {
             wide_fallback = "narrow:fixed-shape";
+            wide_bucket = 0U;
+        } else if (!head_policy().same_nonempty_route(rows, wide_bucket)) {
+            wide_fallback = "narrow:head-regime";
             wide_bucket = 0U;
         }
     }

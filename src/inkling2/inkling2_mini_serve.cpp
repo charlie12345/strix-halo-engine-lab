@@ -154,14 +154,17 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     // plan, whose defaults it composes. The selected service reports whether it admitted wide verify.
     const auto requested_tier = *out.weight_options.tier.profile;
     const bool fixed_round_regime = serve::ResidentArithmeticPolicy::fixed_round_grouped_regime(configured_lanes);
-    (void)serve::FixedSpecRound::bind(requested_tier, resolved.backend == "hip", nullptr, fixed_round_regime);
+    const auto fixed_round = serve::FixedSpecRound::bind(requested_tier, resolved.backend == "hip", nullptr,
+                                                       fixed_round_regime, configured_lanes);
+    const bool shaped_round = fixed_round.arm == serve::FixedRoundArm::shape;
     out.decode_step = serve::ResidentDecodeStepPlan::resolve(requested_tier, resolved.backend == "cuda",
-        out.weight_options.tier.env, serve::FixedSpecRound::implied(requested_tier));
+        out.weight_options.tier.env, fixed_round.arm == serve::FixedRoundArm::composed);
     const bool named_packed = std::ranges::any_of(out.weight_options.tier.variants, [](const auto& variant) {
         return variant.id == kMiniPackedVariant;
     });
     if (decode_by_slots && !out.packed_decode_flag && !out.expert_batch_decode_flag && !named_packed) {
         out.packed_decode_flag =
+            shaped_round ||
             out.decode_step.packed_decode(mini_packed_decode_for_slots(resolved.backend == "hip", configured_lanes));
         out.expert_batch_decode_flag = !out.packed_decode_flag;
     }
@@ -173,12 +176,21 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     // STRIX_SERVE_PRESET tier stage: wide binds here as one switch set (FAST or TURBO; explicit values win).
     const bool serve_preset =
         bind_mini_serve_preset(requested_tier, resolved.backend, out.weight_options.tier.env, &std::cerr);
+    if (shaped_round) {
+        out.weight_options.tier.env = [source = std::move(out.weight_options.tier.env)](const char* key) {
+            if (const char* value = profile::environment(source, key)) return value;
+            const std::string_view name(key);
+            if (name == kMiniDecodeStepSettings.head || name == profile::kCudaTensorHeadAllRows) return "1";
+            return static_cast<const char*>(nullptr);
+        };
+    }
     auto resolution = resolve_mini_profile(out.weight_options, true);
     out.packed_decode_flag = out.packed_decode_flag || resolution.selected(kMiniPackedVariant);
     out.tier = resolution.profile;
     // A resolution that moved the tier re-binds the round for the resolved tier (its step defaults stay as resolved).
     if (out.tier != requested_tier)
-        (void)serve::FixedSpecRound::bind(out.tier, resolved.backend == "hip", nullptr, fixed_round_regime);
+        (void)serve::FixedSpecRound::bind(out.tier, resolved.backend == "hip", nullptr,
+                                         fixed_round_regime, configured_lanes);
     const auto arithmetic = serve::ResidentArithmeticPolicy::from_env(out.tier, resolved.backend == "hip");
     {
         profile::Regime co_forward_regime{};
@@ -558,7 +570,7 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
             const auto& opt = resolved.options;
             if (opt.decode_step.enabled) {
                 const auto tier = resolve_mini_weight_profile(opt.weight_options, opt.weight_options.tier);
-                auto tensors = mini_tensor_weights(tier, false);
+                auto tensors = mini_tensor_weights(tier, false, opt.weight_options.tier.env);
                 const auto form = mini_kv_form(opt.kv);
                 const bool tail = opt.kv_host_tail_rows != 0U;
                 const bool row_split = serve::resident_cuda_row_split_kv(form, opt.kv_paged, tail,

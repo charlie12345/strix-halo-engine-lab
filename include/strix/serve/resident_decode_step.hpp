@@ -69,7 +69,7 @@ struct ResidentDecodeStepPlan {
     bool graphs{};
     bool async{};
     bool draft{};
-    // STRIX_SERVE_FIXED_ROUND composed this plan (FixedSpecRound::implied): the step's own W8A8 head defaults off (it
+    // STRIX_SERVE_FIXED_ROUND=1 composed this plan: the step's own W8A8 head defaults off (it
     // failed the FAST gate by one window) and the model's fixed A16 tensor head is bound instead, unless set explicitly.
     bool fixed_round_head{};
 
@@ -80,10 +80,16 @@ struct ResidentDecodeStepPlan {
         return enabled && moe && (head || fixed_tensor_head) && attention && graphs && draft;
     }
 
+    // The shaped round binds its own target, attention and continuation.
+    // A separately enabled step may still explicitly disable graphs or drafting.
+    [[nodiscard]] constexpr bool allows_shaped_round() const noexcept {
+        return !enabled || (graphs && draft);
+    }
+
     [[nodiscard]] constexpr bool block_scaled() const noexcept { return moe && turbo; }
     [[nodiscard]] constexpr bool packed_decode(bool incumbent) const noexcept { return incumbent || moe; }
 
-    // `implied`: the composed default of STRIX_SERVE_FIXED_ROUND for this process (FixedSpecRound::implied(tier)): the
+    // `implied`: the composed default of STRIX_SERVE_FIXED_ROUND=1 for this process. The
     // unset control reads "1" and the unset step head reads "0". An explicit value of either still wins.
     [[nodiscard]] static ResidentDecodeStepPlan resolve(profile::Name tier, bool cuda,
                                                           const profile::Lookup& source = {}, bool implied = false) {

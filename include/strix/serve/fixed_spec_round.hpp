@@ -36,12 +36,9 @@ namespace strix::serve {
 // No arithmetic is added: verify rows run the same fixed per-row image as plain decode, so ids do not depend on
 // the live width or on the depth.
 //
-// Arms (one control, exact values): "1" = `composed`, the incumbent composition above; "shape" = the same composition
-// whose padded wide program runs only on a captured fixed shape (FixedRoundShape below): a round whose shape is not
-// whole (a lane without room in the verify budget or the physical pass, refused resident drafts, no draft at all)
-// keeps the incumbent narrow round for that turn instead of padding the bucket around nothing. Unset, "0" or any
-// other value: off. Both arms compose the same switches, so FIXED_ROUND=1 and FIXED_ROUND=shape differ only in which
-// rounds take the padded program; ids do not depend on it (every committed row is a verified target row).
+// "1" selects the composition above. "shape" uses the existing wide verifier and requires full-depth live
+// lanes. It binds the row-banded tensor head by default and leaves the resident decode step independent.
+// Unset, "0" or any other value leaves the fixed round off.
 enum class FixedRoundArm : std::uint8_t { off, composed, shape };
 
 [[nodiscard]] constexpr const char* fixed_round_arm_name(FixedRoundArm arm) noexcept {
@@ -64,6 +61,7 @@ struct FixedRoundLimits {
     std::uint32_t verify_budget = 0U;
     std::uint32_t physical_rows = 0U;
     bool resident_drafts = true;
+    bool full_depth = false;
 };
 
 // The captured shape of one fixed round: live lanes, their padded rung (the replayed program's lane count, a power
@@ -117,7 +115,7 @@ struct FixedSpecRound {
     // distinct physical slots among live lanes; each room at most K; two or more live lanes; the padded program fits
     // the admitted plan; every live lane's K + 1 rows fit the verify budget (the cohort's spare rows at full depth);
     // the padded program fits the physical pass rows (the round graph's row storage); the resident draft reservation
-    // admitted the proposals; at least one row is drafted.
+    // admitted the proposals; at least one row is drafted. A full-depth plan also checks every live lane's room.
     [[nodiscard]] static constexpr FixedRoundShape capture(std::span<const FixedRoundLane> lanes,
                                                            FixedRoundLimits limits) noexcept {
         FixedRoundShape shape{};
@@ -148,7 +146,8 @@ struct FixedSpecRound {
             : live_rows > limits.verify_budget ? "verify-budget-below-shape"
             : shape.rows > limits.physical_rows ? "physical-rows-below-shape"
             : !limits.resident_drafts ? "resident-drafts-refused"
-            : shape.drafted_rows == 0U ? "zero-depth" : "none";
+            : shape.drafted_rows == 0U ? "zero-depth"
+            : limits.full_depth && shape.drafted_rows != shape.lanes * depth ? "partial-depth" : "none";
         return shape;
     }
 
@@ -210,11 +209,12 @@ struct FixedSpecRound {
         out += profile::name(state.tier);
         out += " depth=" + std::to_string(depth) + " lane_rows=" + std::to_string(lane_rows);
         out += " implies=";
-        out += state.active ? "wide-verify,cuda-fast-grouped-moe,draft-replay,full-depth-grant,"
-                                 "resident-decode-step,fixed-tensor-head" : "none";
-        // The shape arm names itself and its ids control: the same binary with the round off and the composed
-        // arithmetic bound explicitly (resident step, grouped MoE, fixed A16 head), so only the round shape differs.
-        if (state.arm == FixedRoundArm::shape) out += " arm=shape control=round-off+implied-explicit";
+        if (!state.active) out += "none";
+        else if (state.arm == FixedRoundArm::shape)
+            out += "wide-verify,cuda-fast-grouped-moe,draft-replay,full-depth-grant,"
+                   "banded-tensor-head-default arm=shape control=round-off+implied-explicit";
+        else out += "wide-verify,cuda-fast-grouped-moe,draft-replay,full-depth-grant,"
+                    "resident-decode-step,fixed-tensor-head";
         return out;
     }
 
@@ -226,9 +226,14 @@ struct FixedSpecRound {
                " status=" + (shape.valid() ? "captured" : "narrow") + " reason=" + shape.reason;
     }
 
-    static State bind(FixedRoundArm chosen, profile::Name tier, bool hip, std::ostream* out, bool grouped_regime = true) {
+    static State bind(FixedRoundArm chosen, profile::Name tier, bool hip, std::ostream* out,
+                      bool grouped_regime = true, unsigned slots = 2U) {
         auto& state = bound_state();
         state = resolve(chosen != FixedRoundArm::off, tier, hip, grouped_regime);
+        if (state.active && chosen == FixedRoundArm::shape && slots < 2U) {
+            state.active = false;
+            state.reason = "requires-two-slots";
+        }
         state.arm = state.active ? chosen : FixedRoundArm::off;
         if (out && state.requested) *out << receipt(state) << '\n';
         return state;
@@ -238,8 +243,9 @@ struct FixedSpecRound {
         return bind(requested_now ? FixedRoundArm::composed : FixedRoundArm::off, tier, hip, out, grouped_regime);
     }
 
-    static State bind(profile::Name tier, bool hip, std::ostream* out, bool grouped_regime = true) {
-        return bind(arm(), tier, hip, out, grouped_regime);
+    static State bind(profile::Name tier, bool hip, std::ostream* out, bool grouped_regime = true,
+                      unsigned slots = 2U) {
+        return bind(arm(), tier, hip, out, grouped_regime, slots);
     }
 
     // Option binding composes load defaults. Only the selected service can admit the actual wide round.

@@ -77,6 +77,17 @@ struct ResidentHeadPolicy {
         return incumbent;
     }
 
+    // A CUDA wide program selects the head from its physical rows at capture.
+    // The full INT8 ladder covers every rung. Use a rung only within the live head's band.
+    [[nodiscard]] constexpr bool supports_wide_round(bool shaped) const noexcept {
+        return fixed_int8() || (shaped && banded_cuda() && all_rows);
+    }
+
+    [[nodiscard]] constexpr bool same_nonempty_route(unsigned live, unsigned physical) const noexcept {
+        const auto choice = choose(live);
+        return choice != ResidentHeadChoice::incumbent && choice == choose(physical);
+    }
+
     [[nodiscard]] constexpr std::string_view fixed_identity() const noexcept {
         if (!fixed_int8()) return {};
         return activation == lowprec::TensorActivationPolicy::fixed_int8

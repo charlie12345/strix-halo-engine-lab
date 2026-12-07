@@ -1619,7 +1619,7 @@ Removal candidates, not proven dead.
 | `STRIX_Q8_ROWS_LANE_PROBE_CACHE` | number | site | diagnostic | **UNDOCUMENTED** |
 | `STRIX_Q8_ROWS_LANE_STAGE` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_Q8_ROWS_LANE_WAVES` | number | site | unclassified | **UNDOCUMENTED** |
-| `STRIX_Q8_ROWS_SHORT_K` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_Q8_ROWS_SHORT_K` | flag | on | exact | **UNDOCUMENTED** |
 | `STRIX_Q8_ROWS_STEPPED` | integer | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_Q8_ROWS_VOPD` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_Q8_ROWS_VOPD_FP32_MIN` | number | site | unclassified | **UNDOCUMENTED** |

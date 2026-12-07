@@ -40,6 +40,8 @@ NUMERICAL_TIERS = {"exact", "fast", "turbo"}
 
 # Site policies with explicit evidence in prose. A class describes the controlled route; it grants no admission.
 SITE_TIERS = {
+    # tests/hip_q8_rows_projection_tests.hip shared_down_short_k_fixture: the K=512 rows schedule equals the generic one.
+    "STRIX_Q8_ROWS_SHORT_K": "exact",
     # docs/engine/scheduling/multi-request-cohort.md: merged QSA part 2 is bitwise equal.
     "STRIX_COHORT_QSA2_MERGED": "exact",
     # docs/getting-started/engine-reference.md: GDN window columns retain identical outputs and state.

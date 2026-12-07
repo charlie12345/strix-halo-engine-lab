@@ -1385,7 +1385,7 @@
 {"STRIX_Q8_ROWS_LANE_PROBE_CACHE", "number", "site", "diagnostic", ""},
 {"STRIX_Q8_ROWS_LANE_STAGE", "number", "site", "unclassified", ""},
 {"STRIX_Q8_ROWS_LANE_WAVES", "number", "site", "unclassified", ""},
-{"STRIX_Q8_ROWS_SHORT_K", "flag", "off", "unclassified", ""},
+{"STRIX_Q8_ROWS_SHORT_K", "flag", "on", "exact", ""},
 {"STRIX_Q8_ROWS_STEPPED", "integer", "site", "unclassified", "docs/measured-gains.es.md"},
 {"STRIX_Q8_ROWS_VOPD", "number", "site", "unclassified", ""},
 {"STRIX_Q8_ROWS_VOPD_FP32_MIN", "number", "site", "unclassified", ""},

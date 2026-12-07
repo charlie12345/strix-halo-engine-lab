@@ -36,7 +36,7 @@
 // A Site supplies Input (uint16_t BF16 or float), rows, input[] (or
 // row_input(r)), segments, width, outputs, the coefficient/fma/add arithmetic of
 // its R1 kernel and store(out, row, value); it may override outs, sub, prefetch,
-// short_k_q8 (the opt-in direct K=512 schedule), dense_a8_outs,
+// short_k_q8 (the direct K=512 schedule, default on), dense_a8_outs,
 // dense_a8_width (an exact fixed-width contract), and a8_family
 // (the dense A8 scratch family). The including
 // translation unit owns the arithmetic flags (the dense A8 kernels disable contraction
@@ -412,8 +412,11 @@ template <class Site> constexpr bool short_k_q8_of() {
     if constexpr (requires { Site::short_k_q8; }) return Site::short_k_q8 && ShortQ8::row_count(Site::rows);
     else return false;
 }
+// The direct K=512 schedule keeps every lane's ascending-K partials and the R1 reduction tree, so its outputs equal
+// the generic rows kernel's bit for bit at rows 1/2/4/8 (tests/hip_q8_rows_projection_tests.hip
+// shared_down_short_k_fixture: digest equal with the switch on and off). STRIX_Q8_ROWS_SHORT_K=0 keeps the generic form.
 inline bool short_k_q8_enabled() {
-    static const bool enabled = strix::envcfg::flag("STRIX_Q8_ROWS_SHORT_K", false);
+    static const bool enabled = strix::envcfg::flag("STRIX_Q8_ROWS_SHORT_K", true);
     return enabled;
 }
 

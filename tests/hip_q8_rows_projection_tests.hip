@@ -325,7 +325,7 @@ void shared_down_short_k_fixture(hipStream_t stream) {
     check(hipGetDeviceProperties(&properties, device), "short K fixture device properties");
     check(hipDeviceGetPCIBusId(pci, sizeof(pci), device), "short K fixture PCI address");
     std::cout << "shared down short K: " << properties.name << ' ' << properties.gcnArchName
-              << " PCI " << pci << " requested=" << strix::envcfg::flag("STRIX_Q8_ROWS_SHORT_K", false) << '\n';
+              << " PCI " << pci << " requested=" << strix::q8_rows::short_k_q8_enabled() << '\n';
 
     constexpr unsigned width = 512U, outputs = 2048U;
     constexpr std::array<unsigned, 4> row_counts{1U, 2U, 4U, 8U};
@@ -334,6 +334,19 @@ void shared_down_short_k_fixture(hipStream_t stream) {
         for (const unsigned n : {1U, 7U, 33U, outputs})
             exact_case(stream, Site::shared_down, rows, width, n, 4U, cases);
     std::cout << "shared down short K: " << cases << " cases match independent row launches bitwise\n";
+    // FNV-1a digest of every rows output. Run once with STRIX_Q8_ROWS_SHORT_K=0 and once with it on: equal digests =
+    // the K=512 schedule stores the generic rows kernel's bits (same arithmetic, not only parity with its own R1).
+    std::uint64_t digest = 0xcbf29ce484222325ULL;
+    for (const auto rows : row_counts)
+        for (const unsigned n : {1U, 7U, 33U, outputs})
+            for (unsigned flavor = 0; flavor < 4U; ++flavor) {
+                Fixture f(Site::shared_down, rows, width, n);
+                f.prepare(flavor);
+                for (const auto& row : f.run(Mode::rows, stream))
+                    for (const auto byte : row) digest = (digest ^ byte) * 0x100000001b3ULL;
+            }
+    std::cout << "shared down short K digest: " << std::hex << digest << std::dec
+              << " short_k=" << strix::q8_rows::short_k_q8_enabled() << '\n';
     if (!strix::envcfg::flag("STRIX_Q8_ROWS_BENCH", false)) return;
 
     Buffer flush(256ULL << 20U);

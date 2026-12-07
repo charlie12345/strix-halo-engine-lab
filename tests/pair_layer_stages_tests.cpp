@@ -11,8 +11,10 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -147,11 +149,37 @@ Result reference(const Weights& m, const std::vector<std::uint32_t>& prompt, uns
     return r;
 }
 
+// The step form of the same toy (StageOps::step, inline seams): the engine meets its seams inside its own step and
+// writes the seam header words itself; the executor owns acquire / release and their order (load released before save).
+void bind_inline_seams(layers::StageOps& ops, Toy& t, const StageMap& map, std::span<const std::uint32_t> prompt,
+                       std::uint64_t identity, std::size_t row_bytes) {
+    ops.range = nullptr;
+    ops.seam = nullptr;
+    ops.step = [&t, map, prompt, identity, row_bytes](const StageStep& step, const layers::Window& w, bool head,
+                                                      const layers::StageSeamPort& port) {
+        const auto tok = prompt.subspan(w.start, w.rows);
+        const auto bytes = std::size_t(w.rows) * row_bytes;
+        if (step.stage != 0U) port.load([&](PipeFrame& f) {
+            if (f.header[layers::w_start] != w.start || f.header[layers::w_rows] != w.rows) throw std::runtime_error("inline seam window");
+            std::memcpy(t.x.data(), f.payload.data(), bytes);
+        });
+        t.range(map.cuts[step.stage].layer, map.cuts[step.stage + 1U].layer, tok.data(), w.rows, head);
+        if (step.stage + 1U < map.stages()) port.save([&](PipeFrame& f) {
+            auto& h = f.header;
+            h[layers::w_magic] = layers::seam_magic; h[layers::w_start] = w.start; h[layers::w_rows] = w.rows;
+            h[layers::w_bytes] = bytes; h[layers::w_identity] = identity;
+            h[layers::w_tokens] = layers::fnv(14695981039346656037ULL, tok); h[layers::w_cut] = map.cuts[step.stage + 1U].wire();
+            f.resize(bytes);
+            std::memcpy(f.payload.data(), t.x.data(), bytes);
+        });
+    };
+}
+
 // muxed: both directions of the stage pipes ride ONE link through strix::pair::LinkMux (channel 0 forward, 1 reverse,
 // small pieces so frames are cut); after close() the decode runs on the same raw link.
 std::vector<Result> run_pair(const Weights& m, const std::vector<std::uint32_t>& prompt, unsigned width, unsigned gen,
                              const StageMap& map, unsigned bad_identity_rank = 2U, bool muxed = false,
-                             std::span<const std::uint32_t> guesses = {}) {
+                             std::span<const std::uint32_t> guesses = {}, bool inline_seams = false) {
     Channel forward, reverse;
     std::vector<std::unique_ptr<Channel>> links;
     for (unsigned rank = 0; rank < map.world; ++rank) links.push_back(std::make_unique<Channel>());
@@ -189,6 +217,7 @@ std::vector<Result> run_pair(const Weights& m, const std::vector<std::uint32_t>&
             ops.seam = [&](PipeFrame& f, bool save, std::size_t bytes) {
                 if (save) std::memcpy(f.payload.data(), t.x.data(), bytes); else std::memcpy(t.x.data(), f.payload.data(), bytes); };
             ops.fence = [] {};
+            if (inline_seams) bind_inline_seams(ops, t, map, prompt, identity, row_bytes);
             (void)layers::prefill(map, rank, prompt, width, identity, *pipes, ops);
             pipes.reset();
             if (mux) mux->close();
@@ -296,6 +325,35 @@ int main() {
                        std::memcmp(guessed[1].decode_logits.data(), ref.decode_logits.data(),
                                    ref.decode_logits.size() * sizeof(float)) == 0,
                    tag + ": speculation preserves decode ids and logits");
+            // Inline seams (the Qwen form: seams inside the engine step) over the shared executor, plain and muxed
+            // (v = 3 over one muxed link is the shape that deadlocked when an input was held across acquire_out).
+            for (const bool muxed : {false, true}) {
+                const auto in = run_pair(m, prompt, c.width, gen, map, 2U, muxed, {}, true);
+                const std::string itag = tag + (muxed ? " inline muxed" : " inline");
+                expect(in[0].error.empty() && in[1].error.empty(), itag + ": ran (" + in[0].error + " | " + in[1].error + ")");
+                expect(in[1].logits.size() == ref.logits.size() &&
+                           std::memcmp(in[1].logits.data(), ref.logits.data(), ref.logits.size() * sizeof(float)) == 0 &&
+                           in[0].ids == ref.ids && in[1].ids == ref.ids,
+                       itag + ": head logits bitwise and ids == single rank");
+            }
+            // One node, every stage (prefill_local, the identity emulation), range and step forms.
+            for (const bool inline_form : {false, true}) {
+                std::vector<bool> all(m.layers, true);
+                Toy t(m, all, c.width);
+                layers::StageOps ops;
+                ops.row_bytes = H * 4U;
+                ops.range = [&](std::span<const std::uint32_t> tok, const layers::Window& w, std::uint32_t a, std::uint32_t b, bool head) {
+                    t.range(a, b, tok.data(), w.rows, head); };
+                ops.seam = [&](PipeFrame& f, bool save, std::size_t bytes) {
+                    if (save) std::memcpy(f.payload.data(), t.x.data(), bytes); else std::memcpy(t.x.data(), f.payload.data(), bytes); };
+                if (inline_form) bind_inline_seams(ops, t, map, prompt, 1U, ops.row_bytes);
+                const auto ws = layers::windows(prompt.size(), c.width);
+                std::string error;
+                try { (void)layers::prefill_local(map, ws, prompt, 1U, ops); } catch (const std::exception& e) { error = e.what(); }
+                expect(error.empty() && t.logits.size() == ref.logits.size() &&
+                           std::memcmp(t.logits.data(), ref.logits.data(), ref.logits.size() * sizeof(float)) == 0,
+                       tag + (inline_form ? " local step" : " local range") + ": head logits bitwise == single rank (" + error + ")");
+            }
             const auto mux = run_pair(m, prompt, c.width, gen, map, 2U, true);
             expect(mux[0].error.empty() && mux[1].error.empty(), tag + " muxed: ran (" + mux[0].error + " | " + mux[1].error + ")");
             expect(mux[1].logits.size() == ref.logits.size() &&
@@ -396,6 +454,34 @@ int main() {
         try { layers::check_stage_map(StageMap::parse("0,6,12", L), 0U, false); } catch (const std::invalid_argument&) { threw = true; }
         expect(threw, "missing range hook refused");
     }
-    if (failures == 0) std::printf("PASS pair layer stages (4 maps x 5 prompt/width cases, separate and muxed links + identity + refusals)\n");
+    {   // refusals of the step form: both hooks bound, a skipped seam, a save before the load, a seam on the wrong stage
+        const auto map = StageMap::parse("0,4,8,12", L, 3U);
+        const auto prompt = make_prompt(9U, 3U);
+        const auto ws = layers::windows(prompt.size(), 4U);
+        const auto refused = [&](const std::function<void(const StageStep&, const layers::StageSeamPort&)>& body, bool also_range) {
+            layers::StageOps ops;
+            ops.step = [&body](const StageStep& s, const layers::Window&, bool, const layers::StageSeamPort& port) { body(s, port); };
+            if (also_range) ops.range = [](std::span<const std::uint32_t>, const layers::Window&, std::uint32_t, std::uint32_t, bool) {};
+            try { (void)layers::prefill_local(map, ws, prompt, 1U, ops); } catch (const std::logic_error&) { return true; }
+            return false;
+        };
+        const auto none = [](PipeFrame&) {};
+        const auto sized = [](PipeFrame& f) { f.resize(4U); };
+        const auto good = [&](const StageStep& s, const layers::StageSeamPort& port) {
+            if (s.stage) port.load(none);
+            if (s.stage + 1U < map.stages()) port.save(sized);
+        };
+        expect(!refused(good, false), "step form: a well-formed step runs");
+        expect(refused(good, true), "step form: range and step both bound refused");
+        expect(refused([&](const StageStep& s, const layers::StageSeamPort& port) { if (s.stage) port.load(none); }, false),
+               "step form: a skipped save refused");
+        expect(refused([&](const StageStep& s, const layers::StageSeamPort& port) {
+                   if (s.stage + 1U < map.stages()) port.save(sized);
+                   if (s.stage) port.load(none);
+               }, false), "step form: a save before the load refused");
+        expect(refused([&](const StageStep& s, const layers::StageSeamPort& port) { good(s, port); port.load(none); }, false),
+               "step form: a second load (or one on stage 0) refused");
+    }
+    if (failures == 0) std::printf("PASS pair layer stages (4 maps x 5 prompt/width cases, separate and muxed links, range and inline-seam step forms, one-node local frames + identity + refusals)\n");
     return failures == 0 ? 0 : 1;
 }

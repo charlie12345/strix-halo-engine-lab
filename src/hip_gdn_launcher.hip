@@ -913,6 +913,8 @@ template <class Output> struct GdnInputTrellis<Output, true> { static constexpr 
 // qkv, z (and Q8 beta/alpha) segments from BF16 rows to BF16-rounded workspaces.
 template <unsigned Rows, class Output = float> struct GdnInputRowsSite : GdnInputTrellis<Output> {
     static constexpr unsigned turbo_group = strix::onfly_i4::gdn_in;  // TURBO+ onfly INT4 g64 decode (q8_rows/iu4)
+    // All-Q8 windows add the uncopied beta / alpha segments: qkv and z still take their INT4 copies (q8_rows/iu4 split).
+    static constexpr bool iu4_partial_segments = true;
     using Input = std::uint16_t;
     static constexpr unsigned rows = Rows;
     static constexpr bool fused_fma = true;  // Site::fma compiles to v_fmac_f32 (wide VOPD rows)

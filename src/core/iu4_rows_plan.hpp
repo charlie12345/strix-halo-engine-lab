@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdexcept>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <string_view>
@@ -123,6 +124,33 @@ constexpr bool single_decode_applies(unsigned rows, unsigned groups, SingleDecod
 }
 constexpr unsigned packed_loads(unsigned rows, unsigned groups, SingleDecodePolicy policy, unsigned outputs, bool device_qualified) {
     return rows >= 7U && !single_decode_applies(rows, groups, policy, outputs, device_qualified) ? 2U : 1U;
+}
+
+// Segments of one launch split by copy: bit m of `copied` is set when segment m has an INT4 copy. A partly copied launch
+// (a verify window grouping GDN qkv / z with the uncopied Q8_0 beta / alpha) runs the copied segments on INT4 and the
+// rest on Q8_0, each list in segment order. Every INT4 block and every Q8_0 output reads only its own segment, so an
+// output keeps the bits of a launch of its segment alone (the plain one-row step launches qkv and z that way).
+inline constexpr unsigned kMaxSplitSegments = 8U;
+struct SegmentSplit {
+    std::array<unsigned, kMaxSplitSegments> copied{}, rest{};
+    unsigned copied_count = 0U, rest_count = 0U;
+    constexpr bool partial() const { return copied_count != 0U && rest_count != 0U; }
+};
+constexpr SegmentSplit split_segments(unsigned count, unsigned copied) {
+    if (count > kMaxSplitSegments) throw std::invalid_argument("iu4 segment split: too many segments");
+    SegmentSplit split{};
+    for (unsigned m = 0U; m < count; ++m) {
+        if ((copied >> m) & 1U) split.copied[split.copied_count++] = m;
+        else split.rest[split.rest_count++] = m;
+    }
+    return split;
+}
+// Output boundaries of the launch restricted to segments order[0..count): out[0] = 0, out[i + 1] = out[i] + the
+// outputs of segment order[i]. Output j of sub-segment i is row j - out[i] of original segment order[i].
+template <class Index>
+constexpr void subset_first(const Index* first, const unsigned* order, unsigned count, Index* out) {
+    out[0] = 0;
+    for (unsigned i = 0U; i < count; ++i) out[i + 1U] = static_cast<Index>(out[i] + (first[order[i] + 1U] - first[order[i]]));
 }
 
 }  // namespace strix::core::iu4_rows

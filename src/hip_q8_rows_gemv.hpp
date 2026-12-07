@@ -1888,8 +1888,13 @@ template <class Site> void launch_dense_a8_quantized(const Site& site, const Den
     for (unsigned m = 0; m < site.segments.count; ++m)
         if (reinterpret_cast<std::uintptr_t>(site.segments.weights[m]) % 4U)
             throw std::invalid_argument("q8_rows: dense A8 requires dword-aligned Q8 weights");
-    if constexpr (Site::rows <= 8U && iu4_group_of<Site>() != 0U)
+    if constexpr (Site::rows <= 8U && iu4_group_of<Site>() != 0U) {
         if (launch_iu4_rows(site, stream, false, &slot)) return;
+        if constexpr (iu4_partial_segments_of<Site>()) {
+            Site rest = site;
+            if (launch_iu4_partial(site, stream, false, &slot, rest)) { launch_dense_a8_quantized(rest, slot, stream); return; }
+        }
+    }
     if (gsq_segments(site.segments)) {
         if constexpr (Site::rows <= 8U) { launch_dense_a8_gsq(site, slot, stream); return; }
         else throw std::invalid_argument("q8_rows: GSQ dense A8 supports 1..8 rows");
@@ -2079,8 +2084,13 @@ template <class Site> void launch(const Site& site, bool a8, hipStream_t stream,
         }
     }
 #endif
-    if constexpr (Site::rows <= 8U && iu4_group_of<Site>() != 0U)
+    if constexpr (Site::rows <= 8U && iu4_group_of<Site>() != 0U) {
         if (launch_iu4_rows(site, stream, any_order, nullptr)) return;
+        if constexpr (iu4_partial_segments_of<Site>()) {
+            Site rest = site;  // the uncopied segments; disjoint outputs, same inputs as the INT4 launch
+            if (launch_iu4_partial(site, stream, any_order, nullptr, rest)) { launch(rest, a8, stream, any_order); return; }
+        }
+    }
     if (a8) { launch_dense_a8(site, stream, any_order); return; }
     const auto start = [&](auto kernel, unsigned blocks, unsigned threads, std::uint32_t bytes, const auto& args) {
         if (any_order)

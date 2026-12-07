@@ -15,6 +15,8 @@
 #include <string>
 #include <vector>
 #include <optional>
+#include <stdexcept>
+#include <utility>
 
 using namespace strix;
 namespace {
@@ -101,9 +103,38 @@ void decode_iu4_fixture(std::size_t k) {
     expect(std::isfinite(nrmse) && nrmse < 0.16, "IU4 projection fixture matches the Q8_0 error envelope");
     expect(std::sqrt(wrong_sign_energy / ref_energy) > 0.16, "IU4 fixture rejects a sign-inverted projection");
 }
+// A partly copied launch (the all-Q8 GDN window: qkv, z copied; beta, alpha not) splits into an INT4 and a Q8_0 launch
+// in which every output keeps its original segment and row, and only a partly copied launch splits.
+void segment_split_fixture() {
+    namespace rows = strix::core::iu4_rows;
+    const std::uint32_t first[5] = {0U, 8192U, 12288U, 12320U, 12352U};  // qkv 8192, z 4096, beta 32, alpha 32
+    const auto window = rows::split_segments(4U, 0b0011U);
+    expect(window.partial() && window.copied_count == 2U && window.rest_count == 2U && window.copied[0] == 0U &&
+           window.copied[1] == 1U && window.rest[0] == 2U && window.rest[1] == 3U, "GDN window: qkv/z INT4, beta/alpha Q8_0");
+    expect(!rows::split_segments(4U, 0b1111U).partial() && !rows::split_segments(4U, 0U).partial() &&
+           !rows::split_segments(1U, 1U).partial(), "full, empty and one-segment launches do not split");
+    const auto mixed = rows::split_segments(4U, 0b0101U);
+    expect(mixed.copied[0] == 0U && mixed.copied[1] == 2U && mixed.rest[0] == 1U && mixed.rest[1] == 3U,
+           "split keeps segment order");
+    bool threw = false;
+    try { static_cast<void>(rows::split_segments(rows::kMaxSplitSegments + 1U, 1U)); } catch (const std::invalid_argument&) { threw = true; }
+    expect(threw, "split refuses more segments than it can hold");
+    std::uint32_t seen[12352] = {};
+    for (const auto& [order, count] : {std::pair{window.copied.data(), window.copied_count}, std::pair{window.rest.data(), window.rest_count}}) {
+        std::uint32_t sub[5] = {};
+        rows::subset_first(first, order, count, sub);
+        for (unsigned i = 0U; i < count; ++i)
+            for (std::uint32_t j = sub[i]; j < sub[i + 1U]; ++j) ++seen[first[order[i]] + (j - sub[i])];
+    }
+    bool once = true;
+    for (const auto n : seen) once = once && n == 1U;
+    expect(once, "every original output is produced exactly once, by its own segment row");
+    std::cout << "IU4 segment split fixture ok\n";
+}
 }  // namespace
 
 int main() {
+    segment_split_fixture();
     decode_iu4_fixture(2048U);
     decode_iu4_fixture(4096U);
     // Decode Q4 pack: the HC down tensor of every core HC geometry ([rank][hidden * streams]: flash-next 10240 x 320,

@@ -6602,17 +6602,20 @@ static int run_decode_entry(
             struct PairContextReset {
                 ~PairContextReset() { strix::qwen_pp::pipe_context = {}; }
             } pair_reset;
+            if (pair_stage_map) {
+                // Both ranks must run the same map before either starts the mux (a v = 1 peer fails here, not as a hang).
+                // Before pair_start, like agree_prefill at v = 1: the wall excludes the peer's load skew.
+                const std::array<std::uint64_t, 2> stage_mine{pair_stage_map->fnv(), pair_plan.units};
+                std::array<std::uint64_t, 2> stage_peer{};
+                pair_link->exchange_control(std::as_bytes(std::span(stage_mine)), std::as_writable_bytes(std::span(stage_peer)));
+                if (stage_peer != stage_mine) throw std::runtime_error("pair prefill stage map or frame count differs between the ranks");
+            }
             const auto pair_start = std::chrono::steady_clock::now();
             std::vector<float> pair_final_logits;
             if (pair_stage_map) {
                 // v > 1: this rank's (stage, chunk) steps in the shared StagePipes order on one cursor, one view and
                 // frontier per owned stage (the step loop of the one-node identity emulation, run_stage_order).
                 const auto& stage_map = *pair_stage_map;
-                // Both ranks must run the same map before either starts the mux (a v = 1 peer fails here, not as a hang).
-                const std::array<std::uint64_t, 2> stage_mine{stage_map.fnv(), pair_plan.units};
-                std::array<std::uint64_t, 2> stage_peer{};
-                pair_link->exchange_control(std::as_bytes(std::span(stage_mine)), std::as_writable_bytes(std::span(stage_peer)));
-                if (stage_peer != stage_mine) throw std::runtime_error("pair prefill stage map or frame count differs between the ranks");
                 auto stage_req = pair_req;
                 stage_req.schedule_defer = false;  // a deferred block would complete across a stage switch
                 strix::KnownPromptChunkCursor stage_chunks(stage_req, *known_prefix_backend, backend);

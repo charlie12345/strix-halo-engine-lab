@@ -1832,12 +1832,14 @@ void STRIX_DECIDE_RESIDENT_GREEDY(const exec::ResidentDraftVerifyInput* input,
     ) {
     if (!input || !metadata || !target_tokens || !output)
         throw std::invalid_argument("invalid resident greedy verify binding");
-    STRIX_SAMPLE_TAIL_LAUNCH(decide_resident_greedy_kernel, dim3(1), dim3(1), static_cast<Stream>(stream),
-                            input, metadata, target_tokens, output,
 #if defined(__CUDACC__) && !defined(__HIPCC__)
-                            flags.data(), flags.size(),
-#endif
+    STRIX_SAMPLE_TAIL_LAUNCH(decide_resident_greedy_kernel, dim3(1), dim3(1), static_cast<Stream>(stream),
+                            input, metadata, target_tokens, output, flags.data(), flags.size(),
                             serve::resident_tail_overlap_enabled());
+#else
+    STRIX_SAMPLE_TAIL_LAUNCH(decide_resident_greedy_kernel, dim3(1), dim3(1), static_cast<Stream>(stream),
+                            input, metadata, target_tokens, output, serve::resident_tail_overlap_enabled());
+#endif
 }
 
 } // namespace strix

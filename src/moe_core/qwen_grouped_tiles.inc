@@ -298,14 +298,16 @@ template<unsigned Tune> struct F16Tile {
     static constexpr unsigned TPC=Threads/Columns,AChunks=Batch*8U/Threads;
 };
 template<strix::core::wmma_panel::WeightClass Weight, strix::core::wmma_panel::Width Width,
-    unsigned Routes = strix::core::wmma_panel::Tile<Weight, Width>::rows>
+    unsigned Routes = strix::core::wmma_panel::Tile<Weight, Width>::rows,
+    unsigned PanelColumns = strix::core::wmma_panel::Tile<Weight, Width>::columns>
 struct F16GroupedPanel : strix::core::wmma_panel::Tile<Weight, Width> {
     using Plan = strix::core::wmma_panel::Tile<Weight, Width>;
     static constexpr bool Wide=false,Table=true;
-    static constexpr unsigned Batch=Routes,Columns=Plan::columns,LTune=80U;
-    static constexpr unsigned Threads=Plan::threads,Groups=Columns/32U,TPC=Threads/Columns;
+    static constexpr unsigned Batch=Routes,Columns=PanelColumns,LTune=80U;
+    static constexpr unsigned Threads=Columns==Plan::columns?Plan::threads:2U*Columns;
+    static constexpr unsigned Groups=Columns/32U,TPC=Threads/Columns;
     static constexpr unsigned AChunks=(Batch*8U+Threads-1U)/Threads;
-    static constexpr unsigned RowTiles=Batch*Groups/(16U*Plan::waves);
+    static constexpr unsigned RowTiles=Batch*Groups/(16U*(Threads/32U));
     struct alignas(16) Stage {
         static constexpr unsigned pitch=Plan::pitch;
         _Float16 a[Batch*pitch],b[Columns*pitch];
@@ -313,20 +315,25 @@ struct F16GroupedPanel : strix::core::wmma_panel::Tile<Weight, Width> {
         __device__ uint4* b16(unsigned row,unsigned half) { return reinterpret_cast<uint4*>(b+row*pitch+half); }
     };
     static_assert(Batch<=Threads && Batch%Plan::rows==0U);
-    static_assert(Batch!=Plan::rows || sizeof(Stage)+sizeof(F16Rows<Batch>)==Plan::lds_bytes);
+    static_assert(Batch!=Plan::rows || Columns!=Plan::columns ||
+        sizeof(Stage)+sizeof(F16Rows<Batch>)==Plan::lds_bytes);
 };
 // Numeric trait on the existing panel. Q4_K/Q5_K use one scale and bias
 // per K32. For Q6_K the second word is the scale of the second K16.
 template<strix::core::wmma_panel::WeightClass Weight, strix::core::wmma_panel::Width Width,
-    unsigned Routes = strix::core::wmma_panel::Tile<Weight, Width>::rows>
-struct Bf16CodeGroupedPanel : F16GroupedPanel<Weight, Width, Routes> {
-    using Base=F16GroupedPanel<Weight, Width, Routes>;
+    unsigned Routes = strix::core::wmma_panel::Tile<Weight, Width>::rows,
+    unsigned PanelColumns = strix::core::wmma_panel::Tile<Weight, Width>::columns>
+struct Bf16CodeGroupedPanel : F16GroupedPanel<Weight, Width, Routes, PanelColumns> {
+    using Base=F16GroupedPanel<Weight, Width, Routes, PanelColumns>;
+    using Plan=typename Base::Plan;
     static constexpr bool code_operand=true;
     struct Stage : Base::Stage {
         static constexpr bool code_k16=Weight==strix::core::wmma_panel::WeightClass::down_q6k;
         float scale[Base::Columns], second[Base::Columns];
     };
-    static_assert(sizeof(Stage)+sizeof(F16Rows<Base::Batch>)<=strix::core::wmma_panel::kMaxLds);
+    // The compact K-quant down can retain a legacy 256-column grid. Its K32 panel still fits one WGP.
+    static constexpr unsigned max_lds=PanelColumns==Plan::columns?strix::core::wmma_panel::kMaxLds:64U*1024U;
+    static_assert(sizeof(Stage)+sizeof(F16Rows<Base::Batch>)<=max_lds);
 };
 
 template<class T> inline constexpr bool f16_code_operand=requires { T::code_operand; };

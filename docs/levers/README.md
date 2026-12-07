@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1910. Undocumented: 945. Unreferenced candidates: 205.
+Switches: 1911. Undocumented: 945. Unreferenced candidates: 205.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -1552,6 +1552,7 @@ Removal candidates, not proven dead.
 | `STRIX_PREFILL_MOE_BF16_CODE_TILE_128` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_PREFILL_MOE_CSR_DUMP` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_PREFILL_MOE_KQUANT_BF16` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_PREFILL_MOE_KQUANT_BF16_ACTIVATION` | text | site | profile | `docs/optimizations.md` |
 | `STRIX_PREFILL_MOE_ROUTE_I8` | flag | off | fast | `docs/engine/optimization-table.md` |
 | `STRIX_PREFILL_MOE_SHARED_ADMISSION` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_PREFILL_MOE_WMMA` | integer | site | unclassified | **UNDOCUMENTED** |

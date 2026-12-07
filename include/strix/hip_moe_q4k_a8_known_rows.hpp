@@ -117,7 +117,7 @@ struct PrefillRows {
     // (ops::glu::epilogue<Round::bf16>, the stored output of a BF16 Linear) by the down kernel itself. Same bits as the
     // FP32 store followed by a separate bf16 epilogue pass over rawdots (the rounding is idempotent); saves that pass.
     bool rawdots_bf16 = false;
-    bool code_activation_bf16 = false;  // [slot][intermediate] BF16 in the existing output arena.
+    bool code_activation_bf16 = false;  // The K-quant BF16 code down reads [slot][intermediate] BF16 from output.
 };
 // T CTAs: each row's clear, route checks and quantizer exactly as the window prologue.
 void enqueue_prefill_prologue(const Request&, const PrefillRows&, unsigned rows, unsigned clear_words, hipStream_t,
@@ -258,7 +258,7 @@ void reserve_prefill_pools(unsigned rows, unsigned image_width);
 // multiple of 8.
 // Rows per pass, read once (STRIX_MOE_PROMPT_PASS_ROWS = 2048 | 4096 | 8192 | 16384 | 32768; unset: 16384). Reserve and enqueue use it.
 unsigned kquant_prompt_pass_rows();
-enum class KQuantPromptOperand { F16Product, Bf16CodeScale };
+enum class KQuantPromptOperand { F16Product, Bf16CodeScale, Bf16Activation };
 
 struct KQuantPromptRows {
     unsigned rows = 0, hidden = 0, intermediate = 0, experts = 0, top_k = 0;
@@ -279,7 +279,7 @@ struct KQuantPromptRows {
 [[nodiscard]] bool kquant_prompt_ready(const KQuantPromptRows&) noexcept;
 // Before the first enqueue (setup, eager): pools and scratch for up to `rows` rows of this geometry.
 void reserve_kquant_prompt(unsigned rows, unsigned hidden, unsigned intermediate, unsigned experts, unsigned top_k,
-    bool compact_bf16 = false);
+    bool compact_bf16 = false, bool compact_activation = false);
 void enqueue_kquant_prompt(const KQuantPromptRows&, hipStream_t);
 std::array<std::uint64_t, 2> prefill_test_image_generations();
 void prefill_test_poison_da16(hipStream_t stream, unsigned rows);

@@ -4053,6 +4053,10 @@ static moe_q4k_a8::known_rows::KQuantPromptRows kquant_prompt_rows(const HipMoeE
     p.route_weights = {x.weights.base, x.weights.row * sizeof(float)};
     p.output = {x.output.base, x.output.row * sizeof(std::uint16_t)};
     p.compact_rawdots = config.prompt_kquant_wmma_bf16;
+    if (config.prompt_kquant_bf16_code)
+        p.operand = moe_q4k_a8::known_rows::KQuantPromptOperand::Bf16CodeScale;
+    else if (config.prompt_kquant_bf16_activation)
+        p.operand = moe_q4k_a8::known_rows::KQuantPromptOperand::Bf16Activation;
     return p;
 }
 // One decision for preflight and launch: the envelope runs only when its contract, the reservation made at window setup
@@ -4102,8 +4106,6 @@ void moe_experts_known_prefill_exact_rows_launch(std::span<const ExecutionDispat
         E, K, summary_rows, summary_rows, status, reinterpret_cast<q51_known_rows::Summary*>(x.arena), counts);
     check_hip(hipGetLastError(), "prompt MoE WMMA summary");
     p.status_or = status;
-    if (config.prompt_kquant_bf16_code)
-        p.operand = moe_q4k_a8::known_rows::KQuantPromptOperand::Bf16CodeScale;
     moe_q4k_a8::known_rows::enqueue_kquant_prompt(p, stream);
     enqueue_deferred_moe_status(status, DeferredMoeDomain::legacy);
 #else

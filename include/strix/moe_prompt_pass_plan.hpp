@@ -123,14 +123,14 @@ struct EnvelopeLayout {
     std::size_t codes, deltas, sums, status, output, clear, down_codes, down_deltas, down_sums, rawdots, csr, bytes;
 };
 [[nodiscard]] inline EnvelopeLayout envelope_layout(unsigned rows, unsigned hidden, unsigned inter, unsigned experts,
-    unsigned top_k, bool compact_rawdots = false) {
+    unsigned top_k, bool compact_rawdots = false, bool compact_activation = false) {
     const auto align = [](std::size_t n) { return (n + 255U) / 256U * 256U; };
     const std::size_t R = rows, H = hidden, I = inter, K = top_k;
     EnvelopeLayout l{};
     std::size_t at = 0;
     const auto take = [&](std::size_t n) { const std::size_t p = at; at += align(n); return p; };
     l.codes = take(R * H); l.deltas = take(R * (H / 32U) * 4U); l.sums = take(R * (H / 32U) * 4U); l.status = take(R * 256U);
-    l.output = take(R * K * 2U * I * 4U); l.clear = take(R * H * 4U);
+    l.output = take(R * K * I * (compact_activation ? 2U : 8U)); l.clear = take(R * H * 4U);
     l.down_codes = take(R * K * I); l.down_deltas = take(R * K * (I / 32U) * 4U); l.down_sums = take(R * K * (I / 32U) * 4U);
     l.rawdots = take(R * static_cast<std::size_t>(moe_route_row_bytes(hidden, top_k, compact_rawdots)));
     l.csr = take(static_cast<std::size_t>(q51_known_rows::scratch_layout(rows, experts, top_k, true).bytes));

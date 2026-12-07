@@ -250,21 +250,32 @@ if constexpr(BWords>=4U)
 #else
         const float hv=(g/(1.0F+expf(-g)))*u;
 #endif
-        const bool bad=!isfinite(g)||!isfinite(u)||!isfinite(hv);
-        if(live) {
-#ifdef STRIX_F16X_PROJECT_CODE_IMAGE
-            // Each tile owns disjoint columns. Down runs after the whole gate/up launch on the same stream.
-            if constexpr(CodeImg)
-                reinterpret_cast<std::uint16_t*>(const_cast<uint4*>(a16))[static_cast<std::size_t>(begin+a)*outputs+out]=
-                    static_cast<std::uint16_t>(bf16_word(hv));
-            else
+#ifdef STRIX_F16X_PROJECT_COMPACT_ACTIVATION
+        constexpr bool Compact=STRIX_F16X_PROJECT_COMPACT_ACTIVATION;
+#else
+        constexpr bool Compact=false;
 #endif
-            if(Code && view.code_activation_bf16)
-                reinterpret_cast<std::uint16_t*>(at(view.output,r))[slot*outputs+out]=static_cast<std::uint16_t>(bf16_word(hv));
-            else if constexpr((Core&4U)!=0U)f16_store_global(at(view.output,r)+slot*2U*outputs+out,hv);
-            else at(view.output,r)[slot*2U*outputs+out]=hv;
+        bool bad=!isfinite(g)||!isfinite(u)||!isfinite(hv);
+        if(live) {
+            if constexpr(Compact) {
+                const auto word=static_cast<std::uint16_t>(bf16_word(hv));
+                reinterpret_cast<std::uint16_t*>(at(view.output,r))[slot*outputs+out]=word;
+                bad=bad||(word&0x7f80U)==0x7f80U; // A finite FP32 value can round to BF16 infinity.
+            } else {
+#ifdef STRIX_F16X_PROJECT_CODE_IMAGE
+                // Each tile owns disjoint columns. Down runs after the whole gate/up launch on the same stream.
+                if constexpr(CodeImg)
+                    reinterpret_cast<std::uint16_t*>(const_cast<uint4*>(a16))[static_cast<std::size_t>(begin+a)*outputs+out]=
+                        static_cast<std::uint16_t>(bf16_word(hv));
+                else
+#endif
+                if(Code && view.code_activation_bf16)
+                    reinterpret_cast<std::uint16_t*>(at(view.output,r))[slot*outputs+out]=static_cast<std::uint16_t>(bf16_word(hv));
+                else if constexpr((Core&4U)!=0U)f16_store_global(at(view.output,r)+slot*2U*outputs+out,hv);
+                else at(view.output,r)[slot*2U*outputs+out]=hv;
+            }
         }
-        if (!CodeImg && (!Code || !view.code_activation_bf16)) {
+        if (!Compact && !CodeImg && (!Code || !view.code_activation_bf16)) {
             float m=fabsf(hv);
             for(int stride=8;stride!=0;stride/=2)m=fmaxf(m,strix::qwen_dpp::xor32(m, stride));
             if(live&&i==0U)atomicMax(reinterpret_cast<unsigned*>(at(view.down_sums,r))+slot,__float_as_uint(m));

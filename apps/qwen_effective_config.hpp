@@ -2428,6 +2428,18 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
     // options and model writers; no candidate reaches process switch readers yet.
     auto proposed = request;
     admit_product_profile(proposed.options);
+    const auto h32 = proposed.environment.find("STRIX_MOE_H32_IMAGE");
+    const auto tap = proposed.environment.find("STRIX_IU4_TAP_DIR");
+    const bool h32_requested = h32 != proposed.environment.end() && !h32->second.empty() && h32->second.front() == '1';
+    const bool tap_requested = tap != proposed.environment.end() && !tap->second.empty();
+    for (auto& entry : proposed.options.product_profile.entries) {
+        if (entry.lever->name != "moe_kquant_bf16_activation" || entry.value != "1" ||
+            (!h32_requested && !tap_requested)) continue;
+        entry.status = qwen::profile::Status::pending;
+        entry.value = std::string(entry.lever->builtin);
+        entry.target = std::string(entry.lever->target);
+        entry.reason = h32_requested ? "H32 expert image requested" : "FP32 activation calibration requested";
+    }
     require_recurrent_state_tier(model.recurrent_state,proposed.options.product_profile.profile,
         proposed.options.baseline || env_is(proposed.environment,"STRIX_BASELINE","1"));
     if (const auto* prune = proposed.options.product_profile.find("moe_route_prune");
@@ -2493,12 +2505,15 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
         if (entry.value != "1") continue;
         const auto name = entry.lever->name;
         const bool moe_declined = name == "moe_bf16_code" && !(o.prompt_moe_components & kFastPrefillMoeBf16Code);
+        const bool activation_declined = name == "moe_kquant_bf16_activation" &&
+            !(o.prompt_moe_components & kFastPrefillMoeKQuantBf16Activation);
         const bool q8_declined = name == "q8_bf16" && !(o.capability_prompt_f16 & kFastPrefillCapQ8Bf16);
-        if (!moe_declined && !q8_declined) continue;
+        if (!moe_declined && !activation_declined && !q8_declined) continue;
         entry.status = qwen::profile::Status::pending;
         entry.value = std::string(entry.lever->builtin);
         entry.target = std::string(entry.lever->target);
         entry.reason = moe_declined ? "requires FAST/TURBO K-quant grouped WMMA prompt with the prefill master enabled" :
+            activation_declined ? "requires TURBO K-quant WMMA prefill with FP16 gate/up and the prefill master enabled" :
             "requires an admitted FAST/TURBO Q8 WMMA prompt family with the prefill master enabled";
     }
     // A profile proposal may fall back to builtin storage. Explicit requests

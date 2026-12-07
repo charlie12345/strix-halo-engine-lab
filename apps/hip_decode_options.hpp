@@ -5043,8 +5043,21 @@ inline OptimizationProfileResolution resolve_capability_profile(
             strix::envcfg::flag("STRIX_PREFILL_EXACT_FP16", false, strix::EnvFlagMatch::exact);
         const bool code_requested = qwen_lever::prompt_moe_bf16_code_requested(options.prompt_moe_bf16_code_request,
             tier, options.prompt_moe_bf16_code_schedule_request);
-        const bool operand_requested = !prefill_master_off && (code_requested || options.prompt_moe_wmma_bf16_request);
-        const auto prompt_tokens = options.product_profile_inputs.max_prompt_tokens;
+        const auto* activation_lever = options.product_profile.find("moe_kquant_bf16_activation");
+        if (activation_lever && !activation_lever->value.empty() &&
+            activation_lever->value != "0" && activation_lever->value != "1")
+            throw std::invalid_argument("STRIX_PREFILL_MOE_KQUANT_BF16_ACTIVATION must be 0 or 1");
+        const bool compact_activation_requested = activation_lever && activation_lever->value == "1" &&
+            tier == qwen_lever::Tier::turbo && options.rotary.mode() != RotaryMode::yarn &&
+            !prefill_master_off && kquant_experts && any_expert &&
+            !code_requested && !options.prompt_moe_w4a4_request &&
+            qwen_lever::kquant_prompt_triplets(model, manifest);
+        const bool operand_requested = !prefill_master_off &&
+            (code_requested || options.prompt_moe_wmma_bf16_request || compact_activation_requested);
+        // The served form loads with max_prompt_tokens 1 (short-prompt owners); the envelope auto-select reads the
+        // serving context bound instead, and each shorter request withdraws it (resolve_http_prefill_policy).
+        const auto prompt_tokens = options.http_serve ? options.context_tokens :
+            options.product_profile_inputs.max_prompt_tokens;
         const bool wmma_allowed_for_pack = !h32 ||
             (!prefill_master_off && strix::envcfg::flag("STRIX_PREFILL_FULL_MOE", true));
         const bool requested_wmma = wmma_allowed_for_pack &&
@@ -5063,6 +5076,8 @@ inline OptimizationProfileResolution resolve_capability_profile(
         options.prompt_moe_wmma_auto_selected = options.prompt_moe_wmma && auto_wmma && !operand_requested && !h32;
         options.prompt_moe_components = qwen_lever::prompt_moe_components(options.prompt_moe_wmma,
             code_requested && !prefill_master_off && !h32, tier);   // BF16 codes: K-quant only
+        if (options.prompt_moe_wmma && compact_activation_requested)
+            options.prompt_moe_components |= strix::kFastPrefillMoeKQuantBf16Activation;
         options.prompt_moe_wmma_bf16 = options.prompt_moe_wmma && options.prompt_moe_wmma_bf16_request &&
             !prefill_master_off && !h32;
         const bool fast_gate = mode == qwen_lever::Mode::fast && qwen_fast_gate_v2(model);

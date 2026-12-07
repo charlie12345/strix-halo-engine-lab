@@ -954,6 +954,42 @@ int main() try {
                 std::string(tier) + ": '" + receipt + "'");
         }
 
+        auto mismatched_gate_up = file;
+        mismatched_gate_up.tensors[mismatched_gate_up.tensors.size() - 2U].ggml_type = 13U;
+        expect(qwen_lever::kquant_prompt_triplets(q4, file) && !qwen_lever::kquant_prompt_triplets(q4, mismatched_gate_up),
+            "compact activation requires a complete matching K-quant triplet at each layer");
+        for (const std::string_view tier : {"exact", "fast", "turbo"}) {
+            Options cli;
+            cli.tokens.resize(1024, 1U);
+            cli.generate_tokens = 1;
+            cli.context_tokens = 4096;
+            cli.context_explicit = true;
+            cli.prompt_capability = true;
+            cli.product_profile_requested = qwen::profile::parse(tier);
+            cli.product_profile = resolve_request_product_profile(cli, cli.tokens.size());
+            const auto without = resolve_effective_config({cli, {}, false}, q4, info, file, "other-content", caps, memory);
+            cli.product_profile_inputs.cli.emplace_back("moe_kquant_bf16_activation", "1");
+            cli.product_profile = resolve_request_product_profile(cli, cli.tokens.size());
+            auto server = cli;
+            server.tokens.clear();
+            server.http_serve = true;
+            const auto command = resolve_effective_config({cli, {}, false}, q4, info, file, "other-content", caps, memory);
+            const auto served = resolve_effective_config({server, {}, false}, q4, info, file, "other-content", caps, memory);
+            const auto base = numerical_profile_pair(without.options);
+            const auto pair = numerical_profile_pair(command.options);
+            constexpr auto activation = kFastPrefillMoeKQuantBf16Activation;
+            const bool enabled = tier == "turbo";
+            expect(!(base.fast_components & activation) && ((pair.fast_components & activation) != 0U) == enabled &&
+                numerical_profile_pair_admitted(pair) && pair == numerical_profile_pair(served.options) &&
+                (numerical_profile_pair_identity(pair) != numerical_profile_pair_identity(base)) == enabled &&
+                !qwen_lever::prompt_moe_wmma_request_withdrawn(served.options.prompt_moe_wmma_auto_selected, cli.tokens.size()),
+                "compact activation is explicit TURBO with a common CLI/server prompt identity");
+            cli.prompt_moe_wmma_request = false;
+            const auto disabled = resolve_effective_config({cli, {}, false}, q4, info, file, "other-content", caps, memory);
+            expect(!(numerical_profile_pair(disabled.options).fast_components & activation),
+                "an explicit envelope off suppresses compact activation");
+        }
+
         gguf::FileInfo h32_info;
         auto h32_file = file;
         for (auto& tensor : h32_file.tensors) {

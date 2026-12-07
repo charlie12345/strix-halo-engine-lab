@@ -1318,6 +1318,7 @@
 {"STRIX_PREFILL_MOE_BF16_CODE_TILE_128", "flag", "off", "unclassified", ""},
 {"STRIX_PREFILL_MOE_CSR_DUMP", "flag", "off", "diagnostic", ""},
 {"STRIX_PREFILL_MOE_KQUANT_BF16", "flag", "off", "unclassified", ""},
+{"STRIX_PREFILL_MOE_KQUANT_BF16_ACTIVATION", "text", "site", "profile", "docs/optimizations.md"},
 {"STRIX_PREFILL_MOE_ROUTE_I8", "flag", "off", "fast", "docs/engine/optimization-table.md"},
 {"STRIX_PREFILL_MOE_SHARED_ADMISSION", "flag", "on", "unclassified", ""},
 {"STRIX_PREFILL_MOE_WMMA", "integer", "site", "unclassified", ""},

@@ -1565,6 +1565,7 @@ struct HipKnownPrefixWindow::Impl {
         routed_config.prefill_moe_route_bf16=(config.fast_prefill_components & kFastPrefillMoeRouteBF16) != 0U;
         routed_config.prompt_kquant_wmma=(config.fast_prefill_components & kFastPrefillMoeKQuant) != 0U;
         routed_config.prompt_kquant_bf16_code=(config.fast_prefill_components & kFastPrefillMoeBf16Code) != 0U;
+        routed_config.prompt_kquant_bf16_activation=(config.fast_prefill_components & kFastPrefillMoeKQuantBf16Activation) != 0U;
         routed_config.prompt_kquant_wmma_bf16=(config.fast_prefill_components & kFastPrefillMoeKQuantBF16) != 0U;
         routed_config.prompt_moe_h32=routed_config.prompt_kquant_wmma &&
             (config.fast_prefill_components & kFastPrefillMoeH32Image) != 0U;
@@ -1576,7 +1577,8 @@ struct HipKnownPrefixWindow::Impl {
                routed_config.expert_count,routed_config.top_k}))
             guard.run([&] { moe_q4k_a8::known_rows::reserve_kquant_prompt(prefill->logical_rows,routed_config.hidden_size,
                 routed_config.intermediate_size,routed_config.expert_count,routed_config.top_k,
-                routed_config.prompt_kquant_wmma_bf16 && !config.request_scoped_moe_route_bf16); });
+                routed_config.prompt_kquant_wmma_bf16 && !config.request_scoped_moe_route_bf16,
+                routed_config.prompt_kquant_bf16_activation); });
         // The integer W4A4 body of that step (shared expert GEMM table): its workspace for one pass of prompt rows.
         // The same body rides the fast-prefill MoE (prefill_f16wmma), whose calls carry up to the whole block of rows.
         routed_config.prompt_moe_w4a4=(routed_config.prompt_kquant_wmma||routed_config.prefill_f16wmma)&&

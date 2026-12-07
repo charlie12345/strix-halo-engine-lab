@@ -16,6 +16,7 @@
 #include "strix/model_data/qwen3_8_flash_next.hpp"
 #include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "strix/model_manifest.hpp"
+#include "strix/moe_q4k_a8_contract.hpp"
 #include "strix/moe_q4k_a8_runtime.hpp"
 #include "strix/q8_weight_projection_manifest.hpp"
 #include "strix/qsa_input_prefetch.hpp"
@@ -503,6 +504,28 @@ inline bool q8_weight_grid(const ManifestTensor* t, std::uint64_t width, std::ui
 }
 inline void require(bool ok, const std::string& what) { if (!ok) throw std::invalid_argument(what); }
 } // namespace detail
+
+[[nodiscard]] inline bool kquant_prompt_triplets(const ModelContract& model, const ModelManifest& manifest) {
+    const auto g = KnownWindowGeometry::of(model);
+    if (g.hidden > moe_q4k_a8::max_hidden || model.moe_intermediate_size > moe_q4k_a8::c1_max_rows ||
+        model.num_experts > moe_q4k_a8::max_experts || model.num_experts_per_token > moe_q4k_a8::c1_max_top_k ||
+        !moe_q4k_a8::kquant_f16_geometry_supported({static_cast<unsigned>(g.hidden),
+            static_cast<unsigned>(model.moe_intermediate_size), static_cast<unsigned>(model.num_experts),
+            static_cast<unsigned>(model.num_experts_per_token)})) return false;
+    const detail::ManifestIndex index(manifest);
+    const std::vector<std::uint64_t> gate_shape{g.hidden, model.moe_intermediate_size, model.num_experts};
+    const std::vector<std::uint64_t> down_shape{model.moe_intermediate_size, g.hidden, model.num_experts};
+    for (std::uint64_t layer = 0; layer < model.hidden_layers; ++layer) {
+        const auto prefix = "blk." + std::to_string(layer) + ".ffn_";
+        const auto* gate = index.find(prefix + "gate_exps.weight");
+        const auto* up = index.find(prefix + "up_exps.weight");
+        const auto* down = index.find(prefix + "down_exps.weight");
+        if (!gate || !up || !down || gate->dimensions != gate_shape || up->dimensions != gate_shape ||
+            down->dimensions != down_shape || !moe_q4k_a8::kquant_f16_weights_supported(gate->ggml_type, up->ggml_type, down->ggml_type))
+            return false;
+    }
+    return model.hidden_layers != 0U;
+}
 
 [[nodiscard]] inline PromptCapability prompt_capability(const ModelContract& model, const ModelManifest& manifest,
     const Capability& decode) {

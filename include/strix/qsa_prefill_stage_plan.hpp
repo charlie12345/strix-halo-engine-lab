@@ -31,6 +31,7 @@ struct QsaTallScoreTile {
     static constexpr unsigned groups = 4U;
     static constexpr unsigned blocks = 256U;
     static constexpr unsigned strip_blocks = 64U;
+    static constexpr unsigned k_unroll = 4U;   // K16 steps unrolled per head panel (VGPR <= 256 without spills)
     static constexpr unsigned group_tiles(unsigned count) { return count / groups + (count % groups != 0U); }
     static constexpr unsigned block_tiles(unsigned count) { return count / blocks + (count % blocks != 0U); }
 };

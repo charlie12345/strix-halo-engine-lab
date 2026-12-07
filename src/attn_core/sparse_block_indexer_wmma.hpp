@@ -19,7 +19,9 @@ __device__ __forceinline__ void load_score_wmma_keys(std::uint16_t (&keys)[64][1
     }
 }
 
-template <unsigned Rows>
+// KUnroll bounds the live K16 fragments (the tall kernel's loop state needs the headroom);
+// the K16 panels are summed in the same ascending order for every KUnroll.
+template <unsigned Rows, unsigned KUnroll = kDim / 16U>
 __device__ __forceinline__ void score_wmma_panel(const QsaRowsScoreViews<Rows>& views,
     const std::uint16_t (&keys)[64][136], std::uint16_t (&query)[16][136],
     unsigned base, unsigned r0, float* maxima, unsigned maxima_stride, unsigned tid) {
@@ -44,7 +46,7 @@ __device__ __forceinline__ void score_wmma_panel(const QsaRowsScoreViews<Rows>& 
         }
         __syncthreads();
         f32x8 dot{};
-#pragma unroll
+#pragma unroll KUnroll
         for (unsigned k = 0U; k < kDim; k += 16U) {
             const auto a = fragment(&query[lane % 16U][k]);
             const auto b = fragment(&keys[wave * 16U + lane % 16U][k]);
@@ -134,7 +136,8 @@ __global__ __launch_bounds__(128) void index_score_wmma_tall_kernel(
             const auto& group = groups[first + g];
             if (base >= group.blocks) continue;
             for (unsigned r = 0U; r < Tile::group_rows; r += 16U)
-                score_wmma_panel(group.views, keys, query, base, r, group.maxima, group.maxima_stride, threadIdx.x);
+                score_wmma_panel<Tile::group_rows, Tile::k_unroll>(group.views, keys, query, base, r, group.maxima,
+                    group.maxima_stride, threadIdx.x);
         }
         __syncthreads(); // every wave has finished reading this key strip
     }

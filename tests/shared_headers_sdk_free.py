@@ -14,6 +14,8 @@ NATIVE_HEADERS = {
     "include/strix/device/hip_completion_wait.hpp",  # HIP event and stream completion wait.
     "include/strix/spec/mtp/hip_mtp_target_window.hpp",  # HIP event of the native MTP target window.
     "src/moe_core/hip_h32.hpp",  # HIP body of the H32 IQ4_NL expert operand.
+    "src/attn_core/sparse_block_indexer_wmma.hpp",  # HIP WMMA body of the sparse-block indexer score (QSA prefill).
+    "src/core/bf16_rows_f16.hpp",  # HIP launch of the BF16 rows on the shared FP16 dense tall body (PLE prefill).
     "src/moe_core/grouped_iu4a4_csr.hpp",  # HIP CSR binding of the rotated integer W4A4 expert class.
     "src/moe_core/hip_grouped_iu4_g64.hpp",  # HIP body of the grouped integer W4A4 g64 expert GEMM.
     "src/moe_core/exl3_rot_source.hpp",  # HIP rotated W4A4 code source streamed from the stored EXL3 experts.

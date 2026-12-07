@@ -306,12 +306,12 @@ int main() try {
         expect(r.automatic_applied && r.selected.starts_with("capability-fast-a8-v1") &&
             o.q4k_a8g32_gate_up && o.hc_splitk_capability && o.lever_capability_applied,
             "implicit FAST takes the gated column where it is admitted whole (" + r.selected + ")");
-        auto n = parse({"decoder", "m", "1"});
-        n.tokens.assign(8, 1);
-        n.generate_tokens = 16;
-        const auto rn = resolve_optimization_profile(n, q4, info, q4k, "qwen4-content", false);
-        expect(!n.q4k_a8g32_gate_up && !n.hc_splitk_capability,
-            "implicit FAST without the A8 column admitted keeps the EXACT set (" + rn.selected + ")");
+        auto no_a8 = parse({"decoder", "m", "1"});
+        no_a8.tokens.assign(8, 1);
+        no_a8.generate_tokens = 16;
+        const auto r_no_a8 = resolve_optimization_profile(no_a8, q4, info, q4k, "qwen4-content", false);
+        expect(!no_a8.q4k_a8g32_gate_up && !no_a8.hc_splitk_capability,
+            "implicit FAST without the A8 column admitted keeps the EXACT set (" + r_no_a8.selected + ")");
         auto u = parse({"decoder", "m", "1"});
         u.tokens.assign(8, 1);
         u.generate_tokens = 16;

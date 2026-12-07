@@ -838,7 +838,9 @@ int main() try {
                 explicit_server.lever_capability = qwen_lever::Mode::fast;
                 const auto xcli = gated(explicit_cli);
                 const auto xsrv = gated(explicit_server);
-                expect(xcli.admitted && xsrv.admitted && xcli.options.prompt_qsa_eight_heads &&
+                // The served form never takes the automatic CLI prompt route (decline "explicit-route", as the
+                // incumbent check above); parity is of the resolved options.
+                expect(xcli.admitted && xcli.options.prompt_qsa_eight_heads &&
                     xsrv.options.prompt_qsa_eight_heads && xcli.options.capability_prompt_f16 != 0U &&
                     numerical_profile_pair(xsrv.options) == numerical_profile_pair(xcli.options),
                     "explicit gated FAST column has CLI/server parity");

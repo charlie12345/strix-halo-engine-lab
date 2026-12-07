@@ -6064,8 +6064,9 @@ static int run_decode_entry(
         const bool prefill_digest=prefill_digest_env && prefill_digest_env[0]=='1';
         // Known-prefix plain greedy continuation: EXACT device selection by default unless
         // a full-logit consumer (RAW, digest, bitcalc, step ledger) is bound for this run.
-        // allin57 g32: the implicit default (k-graph2) segfaults the plain EXACT C1 decode on gfx1151 (rc 139, Q4_K and
-        // UD, cluster1 12-07); it stays an explicit request (STRIX_KNOWN_PREFIX_DEVICE_GREEDY=1) until its device ticket.
+        // The rc 139 of the implicit default (allin57 g32f) was the null output dispatcher dereferenced by the
+        // greedy-output receipt below (fixed: omitted_heads_or_zero); it stays an explicit request
+        // (STRIX_KNOWN_PREFIX_DEVICE_GREEDY=1) until its same-build identity + wall device check.
         static const bool device_greedy_requested = strix::envcfg::flag("STRIX_KNOWN_PREFIX_DEVICE_GREEDY", false);
         const bool known_prefix_device_greedy = device_greedy_requested &&
             strix::decode_cli::known_prefix_device_greedy(options) &&
@@ -7319,7 +7320,7 @@ static int run_decode_entry(
                 << "\",\n  \"known_prefix_output_policy_qualification\":\"not_assessed\",\n";
             // This dispatcher sees only the serial suffix/generation path.
             // Native window omissions are reported separately by its owner.
-            std::cout << "  \"known_prefix_serial_lm_heads_omitted\":" << (output_dispatcher ? output_dispatcher->omitted_heads() : 0U)
+            std::cout << "  \"known_prefix_serial_lm_heads_omitted\":" << strix::omitted_heads_or_zero(output_dispatcher.get())
                 << ",\n  \"known_prefix_serial_state_only_steps\":" << backend.prefix_state_elapsed_ms().size() << ",\n";
             const auto observed = known_prefix_main_stats ? *known_prefix_main_stats : known_prefix_backend->stats();
             std::cout << prefix_cache_receipt;
@@ -7429,7 +7430,9 @@ static int run_decode_entry(
                 << "  \"generation_output_full_logits_d2h_bytes\":0,\n"
                 << "  \"generation_output_result_d2h_bytes\":" << stats.result_d2h_bytes << ",\n"
                 << "  \"generation_output_pool_requested_bytes\":" << greedy_output->scratch_bytes() << ",\n"
-                << "  \"prefill_lm_heads_omitted\":" << output_dispatcher->omitted_heads() << ",\n"
+                // The known-prefix greedy route binds no state-only dispatcher (k-graph3: the
+                // unguarded dereference here was the rc 139 of the plain EXACT C1 decode).
+                << "  \"prefill_lm_heads_omitted\":" << strix::omitted_heads_or_zero(output_dispatcher.get()) << ",\n"
                 << "  \"generation_output_timing_scope\":\"full-output-steps-producer-through-selection-and-readback\",\n";
         }
         std::cout << direct_b_completed_receipt();

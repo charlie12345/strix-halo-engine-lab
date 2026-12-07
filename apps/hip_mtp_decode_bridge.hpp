@@ -2399,6 +2399,8 @@ private:
         // Fast HC output has no nested scheduling qualification yet.
         if ((pair.fast_components & kFastPrefillHc) && prefill_option_enabled(PrefillOption::hc_output_wmma))
             return "hc-output-wmma-unqualified";
+        if ((pair.fast_components & kFastPrefillQsa) && prefill_option_enabled(PrefillOption::qsa_attend_tr8))
+            return "qsa-attend-tr8-unqualified";
         if (index_wmma_unqualified_route(prefill_options_active(), pair.fast_components))
             return prefill_option_enabled(PrefillOption::index_score_wmma) ?
                 "index-score-wmma-unqualified" : "index-proj-wmma-unqualified";

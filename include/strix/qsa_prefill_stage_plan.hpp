@@ -24,6 +24,28 @@ struct QsaPrefillStagePlan {
     }
     std::uint32_t count(std::uint32_t slice) const { return std::min(capacity, rows - first(slice)); }
 };
+// A tall WMMA CTA owns up to four existing 64-row descriptors in one score lease.
+// Keys are staged in four successive 64-block strips to keep the LDS tile bounded.
+struct QsaTallScoreTile {
+    static constexpr unsigned group_rows = 64U;
+    static constexpr unsigned groups = 4U;
+    static constexpr unsigned blocks = 256U;
+    static constexpr unsigned strip_blocks = 64U;
+    static constexpr unsigned group_tiles(unsigned count) { return count / groups + (count % groups != 0U); }
+    static constexpr unsigned block_tiles(unsigned count) { return count / blocks + (count % blocks != 0U); }
+};
+
+// One ordered attend tile keeps four 16-column query groups on one KV head.
+struct QsaAttendEightRowTile {
+    static constexpr unsigned rows = 8U;
+    static constexpr unsigned wave_groups = 4U;
+    static constexpr unsigned heads = wave_groups * (16U / rows);
+    static constexpr unsigned threads = (2U * wave_groups + 4U) * 32U;
+    static constexpr bool admitted(bool eight_heads, bool ordered_batch, unsigned forced_splits, unsigned cap) {
+        return eight_heads && ordered_batch && forced_splits <= 1U && cap == 0U;
+    }
+};
+
 inline constexpr unsigned qsa_score_rows_auto = 1U;
 inline unsigned qsa_score_rows_mode(const char* value) {
     if (value && std::string_view(value) == "auto") return qsa_score_rows_auto;

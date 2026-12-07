@@ -1568,6 +1568,7 @@ Removal candidates, not proven dead.
 | `STRIX_PREFILL_POST_CONV_RESIDUAL` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_PREFILL_Q8_BF16` | text | site | profile | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_PREFILL_Q8_BF16_EPOCH` | flag | off | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
+| `STRIX_PREFILL_QSA_ATTEND_TR8` | text | site | profile | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_PREFILL_QSA_EIGHT_HEADS` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_PREFILL_ROUTER_CHECK` | flag | off | diagnostic | `docs/optimizations.md` |
 | `STRIX_PREFILL_ROUTER_FUSE` | flag | off | unclassified | **UNDOCUMENTED** |
@@ -1815,7 +1816,7 @@ Removal candidates, not proven dead.
 | `STRIX_QSA_OUTPUT_PREFETCH` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_QSA_POOLED_CHECK` | flag | off | diagnostic | `docs/getting-started/engine-reference.md` |
 | `STRIX_QSA_POOLED_ROWS` | text | site | unclassified | **UNDOCUMENTED** |
-| `STRIX_QSA_POOL_PACKED` | flag | off | unclassified | `docs/optimizations.md` |
+| `STRIX_QSA_POOL_PACKED` | flag | off | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_QSA_POOL_SLAB` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_QSA_PREFILL_GROUP` | integer | site | unclassified | `docs/optimizations.json` |
 | `STRIX_QSA_PREFILL_OUT_GROUP` | integer | site | unclassified | `docs/optimizations.json` |

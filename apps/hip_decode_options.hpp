@@ -1300,6 +1300,9 @@ inline void validate_prefill_numerical_profile_cli(const Options& options) {
     if (governed_mtp && (pair.fast_components & strix::kFastPrefillHc) &&
         (option_mask & strix::prefill_option_bit(strix::PrefillOption::hc_output_wmma)))
         throw std::invalid_argument("MTP fast HC output WMMA is unqualified; use --prefill-disable hc_output_wmma");
+    if (governed_mtp && (pair.fast_components & strix::kFastPrefillQsa) &&
+        (option_mask & strix::prefill_option_bit(strix::PrefillOption::qsa_attend_tr8)))
+        throw std::invalid_argument("MTP QSA TR=8 attend is unqualified; use --prefill-disable qsa_attend_tr8");
     if (governed_mtp && strix::index_wmma_unqualified_route(option_mask, pair.fast_components))
         throw std::invalid_argument((option_mask & strix::prefill_option_bit(strix::PrefillOption::index_score_wmma)) ?
             "MTP index score WMMA is unqualified; use --prefill-disable index_proj_wmma,index_score_wmma" :

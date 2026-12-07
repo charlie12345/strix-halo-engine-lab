@@ -2361,12 +2361,13 @@ inline void resolve_qsa_decode_split_k(Options& o, bool gfx1151, bool paired, st
     }
     const auto tier = o.product_profile.profile;
     o.qsa_decode_split_k = (tier == profile::Name::fast || tier == profile::Name::turbo) && !o.baseline &&
-        gfx1151 && !paired && o.execution.mode == DecodeExecutionMode::eager && !o.mtp.enabled &&
+        gfx1151 && !paired && o.execution.mode == DecodeExecutionMode::eager &&
         (!o.http_serve || pinned_http_single_route(o)) && !o.http_batch &&
         o.serving_tensor_cohort_rows == 1U && o.serving_concurrency == 1U &&
         !o.qsa_hierarchical_selection && o.qsa_gqa_heads_per_block == 1U;
+    // MTP: one-row decode and the 2/4/8-row verify windows take the head-grouped split-K (qsa-decode-split-k-v2).
     if (!o.qsa_decode_split_k)
-        error = "STRIX_QSA_DECODE_SPLIT_K=1 requires FAST/TURBO eager single-request decode on gfx1151 without MTP or grouped QSA";
+        error = "STRIX_QSA_DECODE_SPLIT_K=1 requires FAST/TURBO eager single-request decode on gfx1151 without grouped QSA";
 }
 
 inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,

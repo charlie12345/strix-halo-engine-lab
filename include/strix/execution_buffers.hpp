@@ -21,6 +21,8 @@ struct ExecutionBufferRequest {
     bool q51_slot_parallel_down = false;
     bool qsa_hierarchical_selection = false;
     std::uint32_t qsa_gqa_heads_per_block = 1;
+    // Head-grouped QSA split-K (FAST/TURBO opt-in): each row workspace also holds the split-K partial extent.
+    bool qsa_split_partials = false;
     bool a8_down_q51 = false;
     bool a8_down_q80 = false;
     bool q5k_a8g32_gate_up = false;

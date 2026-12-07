@@ -53,8 +53,11 @@ vocabulary). It needs the persistent draft attention branch (`STRIX_QPERSIST_*`,
 every route.
 
 Qwen4-35B-A3B HIP's tiled CLI and shared HTTP scheduler resolve speculation at
-the live greedy cohort width. For the synthesized bundle, use
-`STRIX_MTP_PROFILE_DRAFT_DEPTH=adaptive` to load the 2/4/8 verify owners.
+the live greedy cohort width. With the synthesized bundle, `--http-serve` loads the
+2/4/8 verify owners by default (the single-request CLI keeps the target's depth-1
+default); the tiled CLI cohort still needs `STRIX_MTP_PROFILE_DRAFT_DEPTH=adaptive`.
+An explicit `STRIX_MTP_PROFILE_DRAFT_DEPTH=N` or `STRIX_MTP_DEPTH_POLICY=fixed:N`
+selects one owner and the server then runs one request at a time.
 
 | Live lanes | Target work |
 | --- | --- |

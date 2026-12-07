@@ -61,6 +61,10 @@ void resident_mtp_depth_policy() {
     MC_CHECK(sp::bundle_draft_depth(1U, false, 2U, fixed3) == 2U, "an explicit profile depth wins over the policy");
     MC_CHECK(sp::bundle_draft_depth(1U, true, 0U, fixed3) == 0U, "profile adaptive drops the cap");
     MC_CHECK(sp::bundle_draft_depth(0U, false, 0U, fixed3) == 0U, "an uncapped target keeps the bundle depth set");
+    MC_CHECK(sp::bundle_draft_depth(1U, false, 0U, adaptive_policy, true) == 0U,
+             "a served command keeps the bundle depth and its 2/4/8 window set");
+    MC_CHECK(sp::bundle_draft_depth(1U, false, 2U, adaptive_policy, true) == 2U, "an explicit depth wins when served");
+    MC_CHECK(sp::bundle_draft_depth(1U, false, 0U, fixed3, true) == 3U, "a fixed policy wins when served");
     MC_CHECK(sp::device_handoff_default(adaptive_policy) && sp::device_handoff_default(fixed3) &&
              !sp::device_handoff_default(adaptive_policy, true),
              "the reconcile handoff defaults on under any depth policy and off under YaRN");

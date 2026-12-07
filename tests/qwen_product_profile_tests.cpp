@@ -78,7 +78,7 @@ void product() {
             if (admits) {
                 http.mtp.enabled = true;
                 dc::resolve_qsa_decode_split_k(http, true, false, http_error);
-                check(!http.qsa_decode_split_k && !http_error.empty(), "QSA split-K refuses the speculative route");
+                check(http.qsa_decode_split_k && http_error.empty(), "QSA split-K admits the speculative route");
             }
         }
         const auto off_owner = std::make_unique<dc::Options>();

@@ -32,7 +32,7 @@ inline constexpr Lever table[] = {
      .builtin = "0", .kind = Kind::bit_changing, .ready = {true, false, true, false},
      .runnable = {false, true, false, true}, .target = "FP32 indexed decode split-K", .off = "0",
      .source = "opt-in for eager single-request HIP decode; FAST gate pending",
-     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "qsa-decode-split-k-v1"}}},
+     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "qsa-decode-split-k-v2"}}},
      .omit_builtin_ladder = true},
     // Served cohort passes over non-A8 packs (Q4_K / Q5_1 experts, FP32 Q8 QSA): one routed-expert union per layer over
     // every member's rows and the wide 16/32-row QSA form, instead of one expert pass per member. Per-row arithmetic is

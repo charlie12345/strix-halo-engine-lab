@@ -195,9 +195,10 @@ ExecutionBufferPlan build_serial_execution_buffer_plan(
             request.logical_rows,
             ple_workspace.total_bytes);
 
-    const auto indexed_workspace =
+    auto indexed_workspace =
         build_indexed_attention_workspace_layout(
             model, 256, request.qsa_hierarchical_selection, request.qsa_gqa_heads_per_block);
+    if (request.qsa_split_partials) indexed_workspace = append_qsa_split_partials(indexed_workspace, model);
     plan.indexed_attention_workspace_bytes =
         checked_mul(
             request.logical_rows,

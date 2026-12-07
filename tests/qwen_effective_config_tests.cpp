@@ -789,6 +789,26 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
                 "the launch readers consume the request policy");
         }
         expect(!RequestPrefillScope::get(), "request prefill scopes restore the startup readers");
+        {
+            // The K-quant prompt MoE envelope auto-selected at load against the serving context bound: a request takes
+            // it exactly when the CLI rule selects it for that prompt length; an explicit one is never withdrawn.
+            auto served = server;
+            served.prompt_moe_wmma = served.prompt_moe_wmma_auto_selected = true;
+            for (const auto rows : {1U, 4096U, 8191U, 8192U, 32768U})
+                expect(resolve_http_prefill_policy(served, rows).moe_kquant_wmma == (rows >= 8192U),
+                    "HTTP withdraws the auto-selected MoE envelope below the CLI auto bound only");
+            served.prompt_moe_wmma_auto_selected = false;
+            expect(resolve_http_prefill_policy(served, 4096U).moe_kquant_wmma,
+                "an explicitly requested MoE envelope stays on every request");
+            expect(admitted_prefill_policy(served).moe_kquant_wmma, "the load policy keeps the envelope");
+        }
+        {
+            auto withdrawn = long_policy;
+            withdrawn.moe_kquant_wmma = false;
+            const auto base = prefix_effective_execution_signature("http-prefill-regime", false, false);
+            expect(prefix_request_execution_identity(base, withdrawn) != prefix_request_execution_identity(base, long_policy),
+                "prefix state keys separate requests with and without the MoE envelope");
+        }
         const auto cache = prefix_effective_execution_signature("http-prefill-regime", false, false);
         const auto long_key = prefix_request_execution_identity(cache, long_policy);
         expect(cache != long_key && prefix_request_execution_identity(cache, short_policy) != long_key,

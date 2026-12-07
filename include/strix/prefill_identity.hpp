@@ -29,6 +29,9 @@ struct RequestPrefillPolicy {
     unsigned option_mask = 0U;
     std::uint32_t qsa_budget = 0U;
     bool moe_route_bf16 = false;
+    // false: this request withdraws the load-admitted K-quant FP16 WMMA prompt MoE (a served prompt shorter than the
+    // auto-select bound) and runs the exact grouped chain.
+    bool moe_kquant_wmma = true;
 
     friend bool operator==(const RequestPrefillPolicy&, const RequestPrefillPolicy&) = default;
 };

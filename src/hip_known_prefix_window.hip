@@ -1210,6 +1210,14 @@ struct HipKnownPrefixWindow::Impl {
             selected.prefill_moe_route_bf16 = false;
             selected.prompt_kquant_wmma_bf16 = false;
         }
+        // A served request below the envelope's auto-select bound runs the exact grouped chain (the reserved exact
+        // workspace is the one a load without the envelope uses); the W4A4 body stays only on the fast-prefill MoE.
+        if (const auto* policy = RequestPrefillScope::get(); policy && !policy->moe_kquant_wmma) {
+            selected.prompt_kquant_wmma = false;
+            selected.prompt_kquant_wmma_bf16 = false;
+            selected.prompt_moe_h32 = false;
+            selected.prompt_moe_w4a4 = selected.prompt_moe_w4a4 && selected.prefill_f16wmma;
+        }
         if (const auto* layer = prefill_projection(rows); layer && layer->routed_experts &&
             !selected.prefill_moe_route_bf16 && !selected.prefill_moe_route_prune.active())
             selected.prefill_f16wmma = false;

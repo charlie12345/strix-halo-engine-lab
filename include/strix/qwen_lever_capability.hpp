@@ -135,6 +135,16 @@ inline constexpr std::uint64_t kPromptMoeWmmaAutoMinTokens = 8192U;
 [[nodiscard]] constexpr bool prompt_moe_wmma_auto(Tier tier, std::uint64_t max_prompt_tokens, bool kquant_experts) noexcept {
     return (tier == Tier::fast || tier == Tier::turbo) && kquant_experts && max_prompt_tokens >= kPromptMoeWmmaAutoMinTokens;
 }
+// The served form (--http-serve) auto-selects at load against the serving context bound (the owners are sized for it)
+// and each request takes the envelope only when its own prompt would have auto-selected it on the CLI: a shorter
+// request withdraws the auto-selected envelope and runs the exact grouped chain, so CLI and HTTP resolve one prompt
+// alike. An explicit switch or an operand request is never withdrawn.
+[[nodiscard]] constexpr bool prompt_moe_wmma_request_withdrawn(bool auto_selected, std::uint64_t request_prompt_tokens) noexcept {
+    return auto_selected && request_prompt_tokens < kPromptMoeWmmaAutoMinTokens;
+}
+static_assert(!prompt_moe_wmma_request_withdrawn(false, 1U) && prompt_moe_wmma_request_withdrawn(true, 8191U) &&
+                  !prompt_moe_wmma_request_withdrawn(true, 8192U),
+              "an auto-selected served envelope holds exactly for requests the CLI rule selects");
 
 // STRIX_PREFILL_QSA_EIGHT_HEADS: 1 = on, 0 = off, unset/empty = the tier default below. Any other value is refused.
 [[nodiscard]] inline std::optional<bool> parse_prompt_qsa_eight_heads_switch(const char* value) {

@@ -15,7 +15,7 @@ inline ModelContentIdentity prefix_request_execution_identity(const ModelContent
                                                                const RequestPrefillPolicy& policy) {
     const auto frame = model_content_identity_hex(base) + ";prefill-regime-v1;" +
         std::to_string(policy.option_mask) + ";" + std::to_string(policy.qsa_budget) +
-        ";" + std::to_string(policy.moe_route_bf16);
+        ";" + std::to_string(policy.moe_route_bf16) + (policy.moe_kquant_wmma ? "" : ";moe-wmma-withdrawn");
     return sha256_bytes(std::as_bytes(std::span(frame.data(), frame.size())));
 }
 

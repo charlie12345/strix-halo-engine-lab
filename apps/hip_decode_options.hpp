@@ -476,6 +476,9 @@ struct Options {
     // STRIX_QWEN_PROMPT_MOE_WMMA=1 (FAST/TURBO tier only, unqualified): the grouped prompt MoE runs on the K-quant FP16
     // WMMA envelope instead of the exact chain (fast component kFastPrefillMoeKQuant). Never on EXACT/quality.
     bool prompt_moe_wmma = false;
+    // prompt_moe_wmma came from the regime auto-select (no switch, no operand request): HTTP requests shorter than its
+    // bound withdraw it per request (qwen_lever::prompt_moe_wmma_request_withdrawn, resolve_http_prefill_policy).
+    bool prompt_moe_wmma_auto_selected = false;
     // STRIX_MOE_EXPERT_GEMM=w4a4 on the routed prompt MoE (the grouped WMMA prompt MoE of the capability route, or the
     // fast-prefill MoE of the qualified route): the shared expert GEMM table's integer W4A4 body (Body::grouped_iu4a4) on
     // load-time images of the routed experts, under the model's [moe.a4_policy] recipe. STRIX_MOE_W4A4_ARM=p1 (default) |
@@ -2757,6 +2760,8 @@ inline RequestPrefillPolicy resolve_http_prefill_policy(const Options& o, std::u
     if (withdrawn("gdn_fp16_chunk"))
         policy.option_mask = normalize_prefill_options(policy.option_mask & ~prefill_option_bit(PrefillOption::gdn_fp16_chunk));
     if (withdrawn("moe_route_bf16") && !o.prompt_moe_wmma_bf16) policy.moe_route_bf16 = false;
+    if (qwen_lever::prompt_moe_wmma_request_withdrawn(o.prompt_moe_wmma_auto_selected, prompt_tokens))
+        policy.moe_kquant_wmma = false;
     return policy;
 }
 
@@ -4989,7 +4994,10 @@ inline OptimizationProfileResolution resolve_capability_profile(
         const bool code_requested = qwen_lever::prompt_moe_bf16_code_requested(options.prompt_moe_bf16_code_request,
             tier, options.prompt_moe_bf16_code_schedule_request);
         const bool operand_requested = !prefill_master_off && (code_requested || options.prompt_moe_wmma_bf16_request);
-        const auto prompt_tokens = options.product_profile_inputs.max_prompt_tokens;
+        // The served form loads with max_prompt_tokens 1 (short-prompt owners); the envelope auto-select reads the
+        // serving context bound instead, and each shorter request withdraws it (resolve_http_prefill_policy).
+        const auto prompt_tokens = options.http_serve ? options.context_tokens :
+            options.product_profile_inputs.max_prompt_tokens;
         const bool requested_wmma = qwen_lever::prompt_moe_wmma_requested(options.prompt_moe_wmma_request, tier,
             prompt_tokens, kquant_experts && any_expert, operand_requested);
         const bool auto_wmma = !options.prompt_moe_wmma_request &&
@@ -5002,6 +5010,7 @@ inline OptimizationProfileResolution resolve_capability_profile(
         options.prompt_grouped_moe = options.prompt_rows_admitted && grouped_kind && !a8 && !a8_down &&
             options.prompt_grouped_moe_request.value_or(true);
         options.prompt_moe_wmma = tier_admits_wmma && options.prompt_grouped_moe;
+        options.prompt_moe_wmma_auto_selected = options.prompt_moe_wmma && auto_wmma && !operand_requested && !h32;
         options.prompt_moe_components = qwen_lever::prompt_moe_components(options.prompt_moe_wmma,
             code_requested && !prefill_master_off && !h32, tier);   // BF16 codes: K-quant only
         options.prompt_moe_wmma_bf16 = options.prompt_moe_wmma && options.prompt_moe_wmma_bf16_request &&

@@ -494,6 +494,11 @@ writer admission still apply. The response's `strix` fields report the effective
 prefill options for that request. Prefix checkpoints carry the numerical policy
 of the prompt that produced them, including when a later request crosses the
 8,192-token boundary.
+The K-quant FP16 WMMA prompt MoE envelope follows the same rule in the other
+direction: FAST and TURBO auto-select it for prompts of at least 8,192 tokens, so
+a server whose `--context` reaches that bound loads it, and each shorter request
+runs the exact grouped chain as the CLI does for that prompt. An explicit
+`STRIX_QWEN_PROMPT_MOE_WMMA=0|1` applies to every request.
 
 The slot arithmetic is shared by every serving family (`include/strix/serve/slot_capacity.hpp`):
 a slot has retained bytes (persistent state, paid by every built slot) and an active peak

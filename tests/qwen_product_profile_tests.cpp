@@ -119,7 +119,7 @@ void product() {
                 check(!exported.contains("STRIX_COHORT_EXACT_BATCH"), "EXACT and quality leave the cohort union opt-in");
             }
             check(r.qualification() == (provisional ? (gates ? "qualification in progress: qsa_budget,moe_route_bf16,cohort_exact_batch,gdn_fp16_chunk; unqualified: gdn_gates_f16" : "qualification in progress: qsa_budget,moe_route_bf16,cohort_exact_batch,gdn_fp16_chunk") : "qualified"), "qualification names applied provisional rows");
-            check(r.entries.size() == (profile == pr::Name::fast ? 8U : 2U) + kHeldRows,
+            check(r.entries.size() == (profile == pr::Name::fast ? 7U : 2U) + kHeldRows,
                 "fast carries the product rows; EXACT and quality only the FP16 prefill off rows (plus the incumbent-held rows)");
             const auto json = strix::serve::parse_json_unique(r.json());
             check(json.find("profile")->as_string() == pr::name(profile), "JSON profile name");

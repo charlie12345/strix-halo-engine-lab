@@ -54,6 +54,19 @@ beside the model. Omit `--mtp-sidecar` to use discovery, or keep it to select a 
 
 Every response carries the `strix.rtx` receipt: emitted ids, prefill and decode timings and slot occupancy.
 
+For local greedy generation, pass `--prompt-ids FILE` once for each request and
+`--generate N` to set the token budget (default 256). Each file contains
+whitespace-separated token IDs. The binary uses the serving loader, engine
+options and slot scheduler, then emits one JSON line per file in input order
+with `token_ids`, `finish` and timings. It exits after those requests complete.
+Set `--http-slots` to the same value for both the local run and the server to
+exercise the same slot policy. For HTTP parity, submit the same token IDs
+with `temperature: 0` and `return_token_ids: true`.
+
+The shared host row planner partitions continuous decode into balanced
+windows while keeping each request's ordered prefix together. The CUDA engine
+uses the ordered per-request row counts for its verify graph shape.
+
 ## Engine defaults
 
 All of these are exact (same token ids as the reference paths) and ON by default. Each has an off switch

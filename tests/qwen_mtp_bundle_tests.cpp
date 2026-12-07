@@ -391,16 +391,6 @@ int main(int argc,char** argv) try {
         require(q4_map["--mtp-candidate-depth"]=="7" && q4_map["--mtp-target-window-rows"]=="8" &&
                 q4_map["--mtp-target-window-rows-set"]=="2,4,8",
                 "the Qwen4 registry bundle keeps the adaptive depth and its 2/4/8-row windows");
-        {   // STRIX_MTP_PROFILE_DRAFT_DEPTH=1 restores the depth-1 cap (2-row window)
-            env("STRIX_MTP_PROFILE_DRAFT_DEPTH","1");
-            const auto capped=profile_mtp_bundle_arguments(*find_mtp_draft_profile("qwen4-base"),inputs);
-            env("STRIX_MTP_PROFILE_DRAFT_DEPTH","");
-            std::map<std::string,std::string> cap_map;
-            for(std::size_t k=0;k+1<capped.argv.size();++k)
-                if(capped.argv[k].starts_with("--") && !capped.argv[k+1].starts_with("--")) cap_map[capped.argv[k]]=capped.argv[k+1];
-            require(cap_map["--mtp-candidate-depth"]=="1" && cap_map["--mtp-target-window-rows"]=="2" &&
-                    cap_map["--mtp-target-window-rows-set"]=="2", "the depth-1 switch restores the 2-row window");
-        }
         constexpr auto control = "STRIX_MTP_PROFILE_DRAFT_DEPTH";
         const auto option = [&](std::string_view key) {
             const auto plan = profile_mtp_bundle_arguments(*find_mtp_draft_profile("qwen4-base"), inputs);
@@ -427,7 +417,11 @@ int main(int argc,char** argv) try {
                 "an explicit depth wins on the served command");
         env(control, "");
         inputs.served = false;
-        require(option("--mtp-target-window-rows-set") == "2", "the single-request command keeps the depth-1 default");
+        require(option("--mtp-target-window-rows-set") == "2,4,8",
+                "the single-request command takes the same adaptive window set as the served one");
+        env(control, "1");
+        require(option("--mtp-target-window-rows-set") == "2", "the depth-1 switch restores the 2-row window");
+        env(control, "");
     }
     write(sidecar,"bad");refuses([&]{parse(base);});
     const auto cache=dir/"cache";int dumps=0;

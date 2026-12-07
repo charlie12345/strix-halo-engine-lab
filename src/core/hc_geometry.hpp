@@ -118,4 +118,28 @@ struct LaneChainTile {
     static constexpr std::uint64_t tile_bytes(std::uint32_t rank) noexcept { return block_bytes * rank; }
 };
 
+// Cooperative staging of the one-row Q8_0 lane chain (LaneX form): a wave of Lanes lanes owns Chains weight rows and
+// walks them one 256-feature group at a time (8 Q8_0 blocks = 272 bytes = 17 words of 16 bytes per row). The group
+// of all Chains rows is Chains * 17 words; lane L loads words w = L + Lanes * j (j < words_per_lane), word w being
+// word w % 17 of row w / 17, and stores it at LDS word w; chain c reads its row back from words c * 17 .. c * 17 + 16.
+// Only where the bytes travel changes: each chain sees the bytes of its own row in the same order.
+template <std::uint32_t Chains, std::uint32_t Lanes>
+struct LaneChainRing {
+    static constexpr std::uint32_t group_features = 256U;
+    static constexpr std::uint64_t group_bytes = (group_features / 32U) * 34U;
+    static constexpr std::uint32_t words_per_row = static_cast<std::uint32_t>(group_bytes / 16U);
+    static constexpr std::uint32_t group_words = Chains * words_per_row;
+    static constexpr std::uint32_t words_per_lane = (group_words + Lanes - 1U) / Lanes;
+    static_assert(group_bytes % 16U == 0U && Chains <= Lanes);
+    static constexpr std::uint32_t word(std::uint32_t lane, std::uint32_t j) noexcept { return lane + Lanes * j; }
+    static constexpr std::uint32_t row_of(std::uint32_t w) noexcept { return w / words_per_row; }
+    // Byte offset of word w of group g inside its weight row.
+    static constexpr std::uint64_t row_offset(std::uint32_t g, std::uint32_t w) noexcept {
+        return static_cast<std::uint64_t>(g) * group_bytes + static_cast<std::uint64_t>(w % words_per_row) * 16U;
+    }
+    static constexpr std::uint32_t lds_word(std::uint32_t chain, std::uint32_t v) noexcept {
+        return chain * words_per_row + v;
+    }
+};
+
 }  // namespace strix::core::hc

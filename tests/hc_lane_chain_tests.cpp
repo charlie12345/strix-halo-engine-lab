@@ -188,6 +188,74 @@ void test_window_rows() {
     check(control_failed, "negative control: a reordered chain differs");
 }
 
+// Ring form of the one-row lane chain (lane_chain_q8_lane_ring in src/hip_hyper_mix_launcher.hip): the 32 lanes of a
+// wave load the group words of its 8 chain rows by core::hc::LaneChainRing and stage them at LDS word w; chain c reads
+// words c * 17 + v back. Every word must be written exactly once, every chain must see its own row's bytes in order,
+// and the chain over those bytes must equal the private chain bit for bit (rows past the output count load bytes no
+// chain reads back).
+bool ring_rows_match(const std::vector<std::vector<unsigned char>>& rows, const std::vector<float>& x, std::uint32_t width,
+    std::uint32_t outputs, bool shifted_control) {
+    using Geo = hc::LaneChainRing<8U, 32U>;
+    float sum[8] = {};
+    for (std::uint32_t group = 0; group < width / 256U; ++group) {
+        unsigned char lds[Geo::group_words][16] = {};
+        int writes[Geo::group_words] = {};
+        for (std::uint32_t lane = 0; lane < 32U; ++lane)
+            for (std::uint32_t j = 0; j < Geo::words_per_lane; ++j) {
+                const std::uint32_t w = Geo::word(lane, j);
+                if (w >= Geo::group_words) continue;
+                ++writes[w];
+                const std::uint32_t r = Geo::row_of(w);
+                for (std::uint32_t i = 0; i < 16U; ++i)
+                    lds[w][i] = r < outputs ? rows[r][Geo::row_offset(group, w) + i] : static_cast<unsigned char>(0xa5U);
+            }
+        for (std::uint32_t w = 0; w < Geo::group_words; ++w) check(writes[w] == 1, "ring: every group word is staged once");
+        for (std::uint32_t c = 0; c < outputs && c < 8U; ++c) {
+            unsigned char bytes[Geo::group_bytes];
+            for (std::uint32_t v = 0; v < Geo::words_per_row; ++v)
+                for (std::uint32_t i = 0; i < 16U; ++i)
+                    bytes[v * 16U + i] = lds[Geo::lds_word(c, shifted_control ? (v + 1U) % Geo::words_per_row : v)][i];
+            for (std::uint32_t b = 0; b < 8U; ++b) {
+                const unsigned char* weight = bytes + b * 34U;
+                const float scale = half_to_float(hc::lane_chain_q8_scale_bits(weight));
+                hc::lane_chain_block<true, 1U>(
+                    scale, [&](std::uint32_t k) { return static_cast<signed char>(weight[2U + k]); },
+                    [&](std::uint32_t, std::uint32_t k) { return x[group * 256U + b * 32U + k]; },
+                    [&](std::uint32_t) -> float& { return sum[c]; });
+            }
+        }
+    }
+    bool same = true;
+    for (std::uint32_t c = 0; c < outputs && c < 8U; ++c)
+        same = same && std::bit_cast<std::uint32_t>(sum[c]) == std::bit_cast<std::uint32_t>(private_chain(rows[c], x.data(), width));
+    return same;
+}
+
+void test_ring() {
+    using Geo = hc::LaneChainRing<8U, 32U>;
+    static_assert(Geo::group_bytes == 272U && Geo::words_per_row == 17U && Geo::group_words == 136U && Geo::words_per_lane == 5U);
+    std::uint32_t seed = 4242U;
+    constexpr std::uint32_t width = 8192U;
+    std::vector<std::vector<unsigned char>> rows(8U, std::vector<unsigned char>(static_cast<std::size_t>(width / 32U) * 34U));
+    std::vector<float> x(width);
+    bool control_failed = false;
+    for (int trial = 0; trial < 4; ++trial) {
+        for (auto& row : rows)
+            for (std::uint32_t block = 0; block < width / 32U; ++block) {
+                const std::uint32_t h = (lcg(seed) >> 16) & 0x7bffU;
+                row[block * 34U] = static_cast<unsigned char>(h & 255U);
+                row[block * 34U + 1U] = static_cast<unsigned char>((h >> 8) | ((lcg(seed) >> 31) << 7));
+                for (std::uint32_t k = 0; k < 32U; ++k) row[block * 34U + 2U + k] = static_cast<unsigned char>(lcg(seed) >> 24);
+            }
+        for (float& v : x) v = static_cast<float>(static_cast<std::int32_t>(lcg(seed))) * 0x1p-31F * 4.0F;
+        check(ring_rows_match(rows, x, width, 8U, false) && ring_rows_match(rows, x, width, 4U, false) &&
+                  ring_rows_match(rows, x, width, 1U, false),
+              "ring-staged chains equal the private chain bit for bit (8, 4 and 1 live rows)");
+        control_failed = control_failed || !ring_rows_match(rows, x, width, 8U, true);
+    }
+    check(control_failed, "negative control: a shifted LDS read-back differs");
+}
+
 void test_tile() {
     static_assert(hc::LaneChainTile<false>::row_bytes(320U) == 340U && hc::LaneChainTile<false>::tile_bytes(320U) == 10880U);
     static_assert(hc::LaneChainTile<true>::row_bytes(320U) == 260U && hc::LaneChainTile<true>::tile_bytes(320U) == 8320U);
@@ -207,6 +275,7 @@ int main() {
     test_coefficient_exact();
     test_chains();
     test_window_rows();
+    test_ring();
     test_tile();
     if (failures != 0) return 1;
     std::printf("hc lane chain tests: PASS\n");

@@ -1343,7 +1343,8 @@ void enqueue_exact_grouped_moe(const HipMoeExpertsLauncherConfig& c, std::uint32
     WeightKind down_kind, const void* down, void* workspace, std::uint64_t workspace_bytes, hipStream_t stream,
     bool clear_status = true) {
     const std::uint32_t H = c.hidden_size, I = c.intermediate_size, E = c.expert_count, K = c.top_k;
-    if (H % kExactOut || I % kExactOut || (2U * I) % kExactOut || count == 0U || workspace_bytes < exact_grouped_workspace_bytes(count, c))
+    if (H % kExactOut || I % kExactOut || (2U * I) % kExactOut || count == 0U ||
+        static_cast<std::uint64_t>(count) * K > moe_core::exact_grouped_max_pairs || workspace_bytes < exact_grouped_workspace_bytes(count, c))
         throw std::invalid_argument("exact grouped routed experts: geometry or workspace");
     const std::uint32_t P = count * K;
     auto* status = static_cast<std::uint32_t*>(workspace);

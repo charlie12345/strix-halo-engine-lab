@@ -197,8 +197,16 @@ void budget_tests(const std::filesystem::path& models) {
         "dense Qwen 3.5 reserves no routed-expert scratch");
     for (const auto& geometry : {qwen4, minimax}) {
         const auto aligned_bytes = [&](std::uint32_t rows) { return (geometry.bytes(rows) + 255U) / 256U * 256U; };
-        require(geometry.fit(2504U, UINT64_MAX) == ExactGroupedWorkspace{1024U, aligned_bytes(1024U)},
+        require(geometry.fit(2504U, UINT64_MAX) == ExactGroupedWorkspace{2504U, aligned_bytes(2504U)},
+            "an 8K-class prompt fits in one scratch chunk");
+        require(geometry.fit(20000U, UINT64_MAX) == ExactGroupedWorkspace{strix::moe_core::exact_grouped_max_chunk_rows,
+            aligned_bytes(strix::moe_core::exact_grouped_max_chunk_rows)} && strix::moe_core::exact_grouped_max_chunk_rows == 8192U,
             "large prompts retain one capped scratch chunk");
+        {
+            auto wide_k = geometry;
+            wide_k.top_k = 10U;
+            require(wide_k.fit(20000U, UINT64_MAX).chunk_rows == 6553U, "a chunk never exceeds 65,536 (row, slot) pairs");
+        }
         require(geometry.fit(16U, UINT64_MAX) == ExactGroupedWorkspace{16U, aligned_bytes(16U)},
             "tail reserves only its own rows");
         require(geometry.fit(2504U, aligned_bytes(37U)) == ExactGroupedWorkspace{37U, aligned_bytes(37U)},

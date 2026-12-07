@@ -133,6 +133,12 @@ int main() try {
         const double slow_tensor = (64.0 + 2.0 + 6.0) / 2.0 + 128.0 * 0.2;  // a 200 us trip
         require(ov::choose(w, p, a, {}, {}, slow_tensor).chosen.form == ov::Form::overlap,
                 "a high-latency join hands the decode to overlap");
+        // No gain bar: a form 1 % faster per token than overlap is chosen; a declared measured margin is honoured.
+        const double per_window = tp.tensor.ms_per_token / tensor;
+        const double near_tensor = 0.99 * none.overlap.ms_per_token / per_window;
+        require(ov::choose(w, p, a, {}, {}, near_tensor).chosen.form == ov::Form::tensor, "a 1 % faster form wins (no gain bar)");
+        require(ov::choose(w, p, a, {}, {}, near_tensor, ov::Policy{0.03}).chosen.form == ov::Form::overlap,
+                "a declared 3 % margin keeps overlap");
     }
     std::puts("pair_window_overlap_tests: OK");
     return 0;

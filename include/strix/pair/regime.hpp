@@ -68,7 +68,7 @@ struct PipelineCost {
     double hop_ms_per_row = 0.0;     // per frame row (activation bytes / link rate)
     bool one_link = false;           // both directions' frames share one link rate (false: one link per direction)
     double tp_ms_per_row = 0.0;      // resident tensor-parallel route of a split-weight pair (0: none)
-    double min_gain = 0.03;          // run noise: the layout-aware rule pipelines only if it wins by this fraction
+    double min_gain = 0.0;           // measured run-noise margin an engine may declare; default 0: any predicted win pipelines
     double causal_ms_per_pair = 0.0; // measured incremental cost per query/key pair, both stages together
 };
 struct PipelineChoice {

@@ -30,7 +30,7 @@
 // own arithmetic, not a fixed share. The cut minimises E: on the hit path it balances D0 + s + a against b, i.e. it moves layers off the
 // drafter's device. A tensor-parallel form (both devices read every layer at once, joins per layer) is priced by the
 // split planner and passed in as `tensor_ms`, the pattern of strix/pair/regime.hpp PipelineCost::tp_ms_per_row:
-// the fastest admissible form wins, a more complex one only by `min_gain` (run noise).
+// the fastest admissible form wins; a more complex one must clear a declared `min_gain` (default 0: any win).
 // Not offered as a form: the overlap's own serial path (drafter on stage 0, P_ser), although on unequal devices it can
 // be a better serial split than `split` (drafter on the last stage); it is reported as `p_serial` of the overlap.
 // No engine binds this planner yet: the first binder is the multi-device form evaluator (layers-overlap form), then a
@@ -105,7 +105,7 @@ struct Extra {                             // bytes the overlap form adds
     double drafter_bytes = 0.0;            // moves from the last stage to stage 0
 };
 struct Policy {
-    double min_gain = 0.03;                // a more complex form must win by this fraction of the simpler one
+    double min_gain = 0.0;                 // declared measured margin a more complex form must clear; default 0 (no gain bar)
 };
 
 enum class Form : std::uint8_t { single, split, overlap, tensor };

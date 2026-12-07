@@ -133,7 +133,7 @@ inline StageMap balance_map(std::span<const double> layer_ms, double tail_ms, st
 // Engines declare it as data from their receipts; `at(n)` is the regime.hpp cost of that prompt.
 // The one-node alternative (single_ms_per_row + single_ms_per_row_per_position x n per prompt row, the same pack on one
 // node from its own receipt) makes the 1-vs-N choice a verified comparison: the pipeline is planned only when it beats
-// that wall by min_gain. Without it (0) the plan still pipelines but reports the choice as unproven.
+// that wall (by a declared measured min_gain, default 0). Without it (0) the plan still pipelines but reports the choice as unproven.
 struct LayerPipeCost {
     double fixed_ms = 0.0;
     double ms_per_row = 0.0;
@@ -143,7 +143,7 @@ struct LayerPipeCost {
     bool one_link = false;
     double single_ms_per_row = 0.0;
     double single_ms_per_row_per_position = 0.0;
-    double min_gain = 0.03;
+    double min_gain = 0.0;   // declared measured margin only; default 0 (no gain bar)
     [[nodiscard]] PipelineCost at(std::uint64_t rows) const {
         PipelineCost cost;
         cost.fixed_ms = fixed_ms;

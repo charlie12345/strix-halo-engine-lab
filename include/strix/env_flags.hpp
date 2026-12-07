@@ -168,6 +168,13 @@ inline void record(const char* name, const char* raw, std::string resolved) {
     registry_entries().push_back(Entry{name, std::move(resolved), user_set(name, raw)});
 }
 
+// Whether the current value of `name` is a value a defaults applier exported (a preset member), not a user setting.
+inline bool exported_default(const char* name) {
+    const char* raw = lookup_unrecorded(name);
+    std::lock_guard<std::mutex> lock(registry_mutex());
+    return raw != nullptr && !user_set(name, raw);
+}
+
 // A defaults applier exported `value` for `name` (the user had not set it): later reads of that value record as default.
 inline void note_default_export(const char* name, const char* value) {
     std::lock_guard<std::mutex> lock(registry_mutex());

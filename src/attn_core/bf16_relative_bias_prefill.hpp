@@ -47,7 +47,9 @@ inline std::atomic<bool>& kv_group_flag() {
 // placement of the TURBO kernel (bit-identical to per-head dispatch), so it is admitted only together with it: an
 // inert KV-group request is refused instead of silently ignored.
 inline bool admit_tier(bool turbo_profile) {
-    const bool on = requested();
+    // A value a TURBO preset exported (Preset::tier_default) is that tier's member, not a request: another tier
+    // resolved later in the same process reads it as off; a user setting outside TURBO is still refused.
+    const bool on = requested() && (turbo_profile || !envcfg::exported_default(kSwitch));
     const bool grouped = envcfg::flag(kKvGroupSwitch, false, EnvFlagMatch::exact);
     if (on && !turbo_profile) throw std::invalid_argument(std::string(kSwitch) + "=1 requires --profile turbo");
     if (grouped && !on)

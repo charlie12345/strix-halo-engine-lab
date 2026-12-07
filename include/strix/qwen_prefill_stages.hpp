@@ -55,16 +55,6 @@ inline std::vector<pair::StageStep> local_order(std::uint32_t stages, std::uint6
     return order;
 }
 
-// Even map of 2v stages over `layers` whole layers (identity emulation and the v > 1 default before a measured table).
-inline pair::StageMap even_map(std::uint32_t v, std::uint32_t layers) {
-    if (v == 0U || v > layers / 2U) throw std::invalid_argument("qwen stage map: bad virtual stage count");  // no 2v wrap
-    pair::StageMap map;
-    const std::uint64_t stages = 2ULL * v;
-    for (std::uint64_t s = 0; s <= stages; ++s) map.cuts.push_back(pair::StageCut(static_cast<std::uint32_t>(s * layers / stages)));
-    map.validate(layers);
-    return map;
-}
-
 // A serial row has no seam (the pair path refuses such a plan too): with more than one stage, every stage step would
 // run its whole model for that row on the one emulated session. One stage runs the plan as the unsplit step loop.
 inline void require_stage_seams(std::uint32_t stages, std::uint64_t serial_rows) {

@@ -2981,10 +2981,10 @@ struct HipPleKnownWindow::Impl {
     // GEMM (core/bf16_rows_f16.hpp over [key | value]): BF16 rows and weights rounded to FP16, FP32 accumulation over
     // ascending K16 tiles, the same FP32 projection rows as the wave8 route. Changes logits (identity tag plef16).
     // False when the plan refuses the shapes or operands (the caller keeps its FP32 route).
-    bool project_rows_f16(const PreparedPleLaunch& p, const std::uint16_t* gathered, std::uint32_t rows) const {
+    bool project_rows_f16(const PreparedPleLaunch& p, const std::uint16_t* gathered, std::uint32_t count) const {
         namespace plan = ::strix::bf16_rows_f16;
         namespace core16 = ::strix::core::bf16_rows_f16;
-        if (!rows || rows > max_rows || p.tensors.key.manifest->ggml_type != ple_projection::ggml_bf16 ||
+        if (!count || count > max_rows || p.tensors.key.manifest->ggml_type != ple_projection::ggml_bf16 ||
             p.tensors.value.manifest->ggml_type != ple_projection::ggml_bf16 || stride % 2U)
             return false;
         const auto width = static_cast<std::uint32_t>(config.model.ple_embed_dim);
@@ -2994,9 +2994,9 @@ struct HipPleKnownWindow::Impl {
             {p.tensors.value.runtime->address, hidden,
                 reinterpret_cast<std::uintptr_t>(projections + static_cast<std::uint64_t>(max_rows) * expanded), hidden}};
         const std::uint64_t in_stride = stride / 2U;
-        const auto admitted = plan::plan(rows, width, reinterpret_cast<std::uintptr_t>(gathered), in_stride, segments, 2U);
+        const auto admitted = plan::plan(count, width, reinterpret_cast<std::uintptr_t>(gathered), in_stride, segments, 2U);
         if (!admitted.ok) return false;
-        core16::launch(admitted, core16::columns(admitted, width, gathered, in_stride, segments), rows, hip_execution_stream());
+        core16::launch(admitted, core16::columns(admitted, width, gathered, in_stride, segments), count, hip_execution_stream());
         check_hip(hipGetLastError(), "prefill PLE rows f16 BF16 projection launch");
         return true;
     }

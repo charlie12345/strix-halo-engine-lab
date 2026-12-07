@@ -132,6 +132,62 @@ void test_chains() {
     }
 }
 
+// Window rows of the lane-chain projection (rows_lane_chain_projection_body in src/hip_hyper_mix_launcher.hip): R rows
+// advance on one decoded coefficient, row t reads feature f of a 256-feature group as lane f / 8, element f % 8 of the
+// lane's two float4 (lane L holds features 8L .. 8L + 7). Every row must equal its own single-row chain bit for bit.
+template <std::uint32_t R>
+bool window_rows_match(const std::vector<unsigned char>& row, const std::vector<float>& x, std::uint32_t width,
+    bool reverse_control) {
+    float sum[R] = {};
+    for (std::uint32_t group = 0; group < width / 256U; ++group) {
+        float lanes[R][32][8];
+        for (std::uint32_t t = 0; t < R; ++t)
+            for (std::uint32_t lane = 0; lane < 32U; ++lane)
+                for (std::uint32_t e = 0; e < 8U; ++e)
+                    lanes[t][lane][e] = x[static_cast<std::size_t>(t) * width + group * 256U + lane * 8U + e];
+        for (std::uint32_t b = 0; b < 8U; ++b) {
+            const unsigned char* weight = row.data() + (static_cast<std::uint64_t>(group) * 8U + b) * 34U;
+            const float scale = half_to_float(hc::lane_chain_q8_scale_bits(weight));
+            hc::lane_chain_block<true, R>(
+                scale, [&](std::uint32_t k) { return static_cast<signed char>(weight[2U + (reverse_control ? 31U - k : k)]); },
+                [&](std::uint32_t t, std::uint32_t k) {
+                    const std::uint32_t f = b * 32U + (reverse_control ? 31U - k : k);
+                    return lanes[t][f / 8U][f % 8U];
+                },
+                [&](std::uint32_t t) -> float& { return sum[t]; });
+        }
+    }
+    bool same = true;
+    for (std::uint32_t t = 0; t < R; ++t)
+        same = same && std::bit_cast<std::uint32_t>(sum[t]) ==
+                           std::bit_cast<std::uint32_t>(private_chain(row, x.data() + static_cast<std::size_t>(t) * width, width));
+    return same;
+}
+
+void test_window_rows() {
+    std::uint32_t seed = 777U;
+    constexpr std::uint32_t width = 8192U;  // Qwen4 HC: hidden 2048 x 4 streams
+    std::vector<unsigned char> row(static_cast<std::size_t>(width / 32U) * 34U);
+    std::vector<float> x(static_cast<std::size_t>(8U) * width);
+    bool control_failed = false;
+    for (int trial = 0; trial < 8; ++trial) {
+        for (std::uint32_t block = 0; block < width / 32U; ++block) {
+            const std::uint32_t h = (lcg(seed) >> 16) & 0x7bffU;
+            row[block * 34U] = static_cast<unsigned char>(h & 255U);
+            row[block * 34U + 1U] = static_cast<unsigned char>((h >> 8) | ((lcg(seed) >> 31) << 7));
+            for (std::uint32_t k = 0; k < 32U; ++k) row[block * 34U + 2U + k] = static_cast<unsigned char>(lcg(seed) >> 24);
+        }
+        for (float& v : x) v = static_cast<float>(static_cast<std::int32_t>(lcg(seed))) * 0x1p-31F * 4.0F;
+        check(window_rows_match<1U>(row, x, width, false) && window_rows_match<2U>(row, x, width, false) &&
+                  window_rows_match<3U>(row, x, width, false) && window_rows_match<4U>(row, x, width, false) &&
+                  window_rows_match<5U>(row, x, width, false) && window_rows_match<6U>(row, x, width, false) &&
+                  window_rows_match<7U>(row, x, width, false) && window_rows_match<8U>(row, x, width, false),
+              "window rows lane chain equals the single-row chain bit for bit (R = 1 .. 8)");
+        control_failed = control_failed || !window_rows_match<2U>(row, x, width, true);
+    }
+    check(control_failed, "negative control: a reordered chain differs");
+}
+
 void test_tile() {
     static_assert(hc::LaneChainTile<false>::row_bytes(320U) == 340U && hc::LaneChainTile<false>::tile_bytes(320U) == 10880U);
     static_assert(hc::LaneChainTile<true>::row_bytes(320U) == 260U && hc::LaneChainTile<true>::tile_bytes(320U) == 8320U);
@@ -150,6 +206,7 @@ void test_tile() {
 int main() {
     test_coefficient_exact();
     test_chains();
+    test_window_rows();
     test_tile();
     if (failures != 0) return 1;
     std::printf("hc lane chain tests: PASS\n");

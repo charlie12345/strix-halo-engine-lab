@@ -162,6 +162,12 @@ same cache for all lanes and can be disabled with `STRIX_PLE_WINDOW_WARM=0`.
 `STRIX_PLE_IO_STATS=1` prints `ple-paged-direct/v1` on stderr at exit with
 read counts, cache hits, peak in-flight reads, and exposed and hidden waits.
 
+For the CLI generation phase, `STRIX_SERVE_RECEIPT=1` records deferred
+priming and draft scope host time in `mtp_generation_wall` and verification
+host time by chosen width in `mtp_verify_wall_by_chosen_rows`. The draft
+scope can include waits on earlier queued predictor work. The verification
+buckets exclude reconciliation and wide history copy.
+
 `--mtp-ngram-draft[=on|off|auto]` lets the context continue a draft chain that stopped early. The default is
 `auto` (D-055): it runs wherever it is admissible (`--mtp-draft-chain`, prefix target windows, greedy
 selection, one request, the D-022 controller; in the HTTP server per request) and stays off elsewhere (sampling,

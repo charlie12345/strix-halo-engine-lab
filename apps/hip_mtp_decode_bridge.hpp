@@ -4313,8 +4313,12 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
         pending.begin_step_logits_digest();
         publish_yarn_output([&] { strix::startup::first_token(); generated.push_back(pending.predicted_token()); });
         serve::VerifyWallByRows verify_wall;
+        const bool measure_cycle_wall=serve::cycle_receipt_enabled();
+        if(measure_cycle_wall) static_cast<void>(hip_mtp_take_serve_draft_ms());
         const auto start=std::chrono::steady_clock::now();
         settle_deferred_mtp_priming(*runtime,qualified,activated,deferred_priming);
+        const auto prime_wall_ms=measure_cycle_wall
+            ? std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count() : 0.0;
         while(generated.size()<options.generate_tokens && generated.back()!=eos.front()) {
             check_yarn_memory();
             PrefixAsyncCapture::reap();
@@ -4333,6 +4337,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
             if(result.verify_wall_ms) verify_wall.observe(result.target_window_rows, *result.verify_wall_ms);
         }
         const auto elapsed=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+        const auto draft_wall_ms=measure_cycle_wall ? hip_mtp_take_serve_draft_ms() : 0.0;
         if(generated.back()==eos.front())stop="eos";
         if (auto* lookup = dynamic_cast<FileMappedPleEmbeddingLookupBackend*>(parents->ple.get()))
             if (auto turn = lookup->residency()) {
@@ -4488,8 +4493,10 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
         for(std::size_t t=0,first=1;t<chosen_rows.size();++t)if(chosen_rows[t]){output<<(first?"":",")<<"\""<<t<<"\":"<<chosen_rows[t];first=0;}
         output<<"},\n  \"mtp_chosen_window_rows_scope\":\"verifier-choice-per-cycle-1-is-serial-target-steps\",\n"
             <<"  \"mtp_verify_wall_by_chosen_rows\":"<<verify_wall.json()<<",\n"
-            <<"  \"mtp_verify_wall_scope\":\"host-wall-in-target-verifier-or-serial-loop-excludes-draft-reconciliation-and-wide-copy\",\n"
-            <<"  \"mtp_window_owner_cycle_ms_ema\":{";
+            <<"  \"mtp_verify_wall_scope\":\"host-wall-in-target-verifier-or-serial-loop-excludes-draft-reconciliation-and-wide-copy\",\n";
+        if(measure_cycle_wall) output<<"  \"mtp_generation_wall\":{\"deferred_prime_ms\":"<<prime_wall_ms
+            <<",\"draft_scope_ms\":"<<draft_wall_ms<<"},\n";
+        output<<"  \"mtp_window_owner_cycle_ms_ema\":{";
         if(window){const auto stats=window->owner_stats();
             for(std::size_t s=0;s<stats.size();++s)output<<(s?",":"")<<"\""<<stats[s].rows<<"\":{\"cycles\":"<<stats[s].cycles<<",\"ema_ms\":"<<stats[s].cycle_ms_ema
                 <<",\"probes\":"<<stats[s].probes<<"}";}

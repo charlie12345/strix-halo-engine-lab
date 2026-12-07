@@ -106,6 +106,13 @@ inline StageMap balance_map(std::span<const double> layer_ms, double tail_ms, st
     return map;
 }
 
+// Exactly v stages per rank over uniform layer costs (balance_map: whole-layer cuts, ties keep the earliest cuts).
+// An explicit v (identity emulation, a named virtual-stage count) uses this; v = 0 or more stages than layers is refused.
+[[nodiscard]] inline StageMap uniform_stage_map(std::uint32_t layers, std::uint32_t v, unsigned world = 2U) {
+    const std::vector<double> uniform(layers, 1.0);
+    return balance_map(uniform, 0.0, v, [](std::uint32_t) { return true; }, world);
+}
+
 // Default stage map when the deployment names none: v stages per rank, with whole-layer cuts from balance_map over
 // uniform layer costs. Fill and drain cost one stage, with world*(v-1) extra seam hops per window. Measured on two
 // ranks (Hy4 42 layers, 2048-row
@@ -116,8 +123,7 @@ inline StageMap balance_map(std::span<const double> layer_ms, double tail_ms, st
     if (world < 2U || layers < world) throw std::invalid_argument("pair stage map: a layer pipeline needs at least one layer per rank");
     if (windows < 2U) v = 1U;
     v = std::min(v, layers / world / std::max(min_layers, 1U));
-    const std::vector<double> uniform(layers, 1.0);
-    return balance_map(uniform, 0.0, std::max(v, 1U), [](std::uint32_t) { return true; }, world);
+    return uniform_stage_map(layers, std::max(v, 1U), world);
 }
 
 // Measured pipeline cost as a function of the prompt length n: one window of u rows costs

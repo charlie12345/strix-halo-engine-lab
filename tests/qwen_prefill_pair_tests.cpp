@@ -749,7 +749,7 @@ void timeline_checks() {
 }
 // PR-3: stage ranges, the one-node interleaved order and the per-stage lineage fold.
 void stage_checks() {
-    const auto map = strix::qwen_pp::even_map(3U, 48U);
+    const auto map = strix::pair::uniform_stage_map(48U, 3U);
     require(map.text() == "0,8,16,24,32,40,48");
     const auto first = strix::qwen_pp::stage_range(map, 0U), mid = strix::qwen_pp::stage_range(map, 3U),
         last = strix::qwen_pp::stage_range(map, 5U);
@@ -761,10 +761,15 @@ void stage_checks() {
     // virtual stage counts: 0, more than layers / 2 and the values whose 2v wraps (to 0: a division by zero) are refused
     for (const std::uint32_t bad : {0U, 25U, 0x80000000U, 0x80000001U, 0xFFFFFFFFU}) {
         bool refused = false;
-        try { (void)strix::qwen_pp::even_map(bad, 48U); } catch (const std::invalid_argument&) { refused = true; }
+        try { (void)strix::pair::uniform_stage_map(48U, bad); } catch (const std::invalid_argument&) { refused = true; }
         require(refused);
     }
-    require(strix::qwen_pp::even_map(24U, 48U).text().size() > 0U && strix::qwen_pp::even_map(24U, 48U).stages() == 48U);
+    require(strix::pair::uniform_stage_map(48U, 24U).text().size() > 0U && strix::pair::uniform_stage_map(48U, 24U).stages() == 48U);
+    // Qwen4-35B-A3B (40 layers): whole-layer cuts, slowest stage 7 layers (each prefix balanced too); default_stage_map
+    // binds the same shared map (one window: v = 1).
+    require(strix::pair::uniform_stage_map(40U, 3U).text() == "0,6,12,19,26,33,40");
+    require(strix::pair::default_stage_map(40U, 4U, 3U, 1U).text() == "0,6,12,19,26,33,40");
+    require(strix::pair::default_stage_map(40U, 1U, 3U, 1U).text() == strix::pair::uniform_stage_map(40U, 1U).text());
     // serial tail rows: refused when split into stages, accepted unsplit or when the tail owners cover the prompt
     bool serial_refused = false;
     try { strix::qwen_pp::require_stage_seams(2U, 5U); } catch (const std::invalid_argument&) { serial_refused = true; }

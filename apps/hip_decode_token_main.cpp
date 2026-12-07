@@ -6403,12 +6403,14 @@ static int run_decode_entry(
         if (const char* emulate_text = strix::envcfg::text("STRIX_QWEN_PF_STAGE_EMULATE");
             emulate_text && *emulate_text && !strix::qwen_pp::pipe_enabled()) {
             const auto emulate_v = static_cast<std::uint32_t>(std::strtoul(emulate_text, nullptr, 10));
-            if (!known_prefill_plan || !known_prefix_owner || model.hidden_layers != 48 || options.tokens.empty())
-                throw std::invalid_argument("stage emulation requires the 48-layer tiled model and a prompt");
+            // Any tiled HC model (Flash Next 48 layers, Qwen4 40): the layers come from the model, the seam row from
+            // SeamGeometry::of(hidden, HC streams), which refuses a model the seam wire cannot carry.
+            if (!known_prefill_plan || !known_prefix_owner || options.tokens.empty())
+                throw std::invalid_argument("stage emulation requires the tiled model and a prompt");
             strix::pair::StageMap emulate_map;
             if (const char* map_text = strix::envcfg::text("STRIX_PAIR_STAGE_MAP"); map_text && *map_text && emulate_v)
                 emulate_map = strix::pair::StageMap::parse(map_text, pair_model_layers);
-            else if (emulate_v) emulate_map = strix::qwen_pp::even_map(emulate_v, pair_model_layers);
+            else if (emulate_v) emulate_map = strix::pair::uniform_stage_map(pair_model_layers, emulate_v);
             else emulate_map.cuts = {strix::pair::StageCut(0U), strix::pair::StageCut(pair_model_layers)};
             const auto emulate_stages = emulate_map.stages();
             strix::KnownPromptChunkRequest emulate_req;

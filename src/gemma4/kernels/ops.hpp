@@ -4,7 +4,7 @@
 // Shared-pass linears decode each coefficient once for up to eight independent rows.
 #include "gemma4/contracts/g4_types.hpp"
 #include "a8.hpp"
-#include "gemma4/exl3/format.hpp"
+#include "weight/exl3/format.hpp"
 #include <utility>
 
 namespace strix::gemma4::gpu {

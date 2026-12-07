@@ -3,7 +3,7 @@
 // separate linears + gpu::gelu_product. "bench" times both routes and the exact
 // many-row core at 512 rows.
 #include <hip/hip_runtime.h>
-#include "gemma4/exl3/device.hpp"
+#include "weight/exl3/device.hpp"
 #include "gemma4/prefill/device.hpp"
 #include <chrono>
 #include <cmath>

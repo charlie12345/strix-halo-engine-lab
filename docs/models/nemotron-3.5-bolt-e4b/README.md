@@ -364,7 +364,7 @@ Numbers vary with node load (shared LPDDR5X bandwidth); compare runs from the sa
 
 Every speed lever that keeps bytes identical is on by default with an `STRIX_G4_*=0` switch that restores the
 previous exact path; the active switches appear under `off_switches` in each receipt. Module READMEs list them:
-`src/gemma4/kernels`, `src/gemma4/prefill`, `src/gemma4/exl3`, `src/gemma4/eagle`, `src/gemma4/engine`. The
+`src/gemma4/kernels`, `src/gemma4/prefill`, `src/weight/exl3`, `src/gemma4/eagle`, `src/gemma4/engine`. The
 changelog of every default-on Nemotron lever with its measured gain is in [measured gains](../../measured-gains.md).
 
 ## Shared cohort qualification

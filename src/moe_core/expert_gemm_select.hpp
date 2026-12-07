@@ -23,6 +23,7 @@
 // The override can never bind a body to an unsupported key or to an EXACT launch.
 #include "moe_core/expert_tile_plan.hpp"
 #include "strix/moe/expert_gemm_override.hpp"
+#include "strix/moe/expert_wave_rows.hpp"
 #include "strix/weight/decoder_format.hpp"
 #include "strix/lowprec/capability.hpp"
 
@@ -49,6 +50,7 @@ enum class Body : std::uint8_t {
     grouped_fused, // two-stage block-scaled expert body, TURBO only
     grouped_iu4a4, // RDNA integer W4A4 body on v_wmma_i32_16x16x16_iu4: the rotated g32 class (core/iu4a4_dense.hpp grouped
                    // trait); GGUF banks also keep the 64-input chain forms (moe_core/hip_grouped_iu4_g64.hpp) as explicit forms
+    wave_rows,     // ordered wave reductions for native HIP decode
 };
 
 [[nodiscard]] constexpr Regime regime_for(unsigned rows) noexcept {
@@ -138,6 +140,10 @@ inline constexpr Row kTable[] = {
     return select(weights, caps, rows, fast ? Tier::fast : Tier::exact, over);
 }
 
+[[nodiscard]] constexpr Body select_wave_rows(std::uint32_t gate, std::uint32_t up, std::uint32_t down) noexcept {
+    return moe_core::moe_wave_rows_triplet(gate, up, down) ? Body::wave_rows : Body::incumbent;
+}
+
 [[nodiscard]] constexpr Body select(weight::DecoderFormat format, lowprec::DeviceCaps caps, unsigned rows, Tier tier,
                                     Override over = Override::table) noexcept {
     using F = weight::DecoderFormat;
@@ -158,7 +164,8 @@ inline constexpr Row kTable[] = {
     return body == Body::grouped_fused ? kFusedIdentity
          : body == Body::grouped_w4a4 ? "grouped-nvfp4-w4a4-f32-v1"
          : body == Body::grouped_mxfp8 ? "grouped-mxfp8-small-m-f32-v1"
-         : body == Body::grouped_iu4a4 ? "grouped-iu4a4" : "incumbent";
+         : body == Body::grouped_iu4a4 ? "grouped-iu4a4"
+         : body == Body::wave_rows ? "moe.wave_rows" : "incumbent";
 }
 
 } // namespace strix::moe_core::expert_gemm

@@ -92,6 +92,17 @@ int main() {
         ++cases;
     }
     check(g::has_body(g::ExpertWeights::nvfp4, sm120), "has_body nvfp4", 0U);
+    using F = strix::weight::DecoderFormat;
+    check(g::select(F::nvfp4, sm120, 16U, g::Tier::turbo) == g::Body::grouped_fused &&
+              g::select(F::mxfp8, sm120, 32U, g::Tier::turbo) == g::Body::grouped_mxfp8,
+          "typed block-scaled banks retain their launch policy", 16U);
+    check(g::select(F::q5_k, rdna35, 128U, g::Tier::fast, g::Override::w4a4) == g::Body::grouped_iu4a4 &&
+              g::select(F::q5_k, rdna35, 128U, g::Tier::exact, g::Override::w4a4) == g::Body::incumbent,
+          "typed RDNA grouped body retains its tier gate", 128U);
+    check(g::select_wave_rows(13U, 13U, 14U) == g::Body::wave_rows &&
+              g::select_wave_rows(13U, 12U, 14U) == g::Body::incumbent &&
+              g::select_wave_rows(13U, 13U, 201U) == g::Body::incumbent,
+          "ordered wave rows admit mixed K-quant down formats only with matching gate/up", 1U);
     check(g::has_body(g::ExpertWeights::mxfp8, sm120), "has_body mxfp8", 0U);
     for (const auto weights : {g::ExpertWeights::gguf_kquant, g::ExpertWeights::gguf_iq, g::ExpertWeights::exl3_trellis})
         check(!g::has_body(weights, sm120), "has_body unsupported", 0U);

@@ -34,6 +34,8 @@ int main() {
         {20U, 20U, 1056U, 160U, 12U, 3U, true},
         {h32, h32, 2048U, 512U, 32U, 8U, true, false, 64U},
         {13U, 14U, 1024U, 256U, 16U, 10U, true, false, 65U},
+        {13U, 14U, 2048U, 512U, 16U, 8U, true, false, 128U},
+        {12U, 7U, 2560U, 640U, 16U, 10U, true, false, 128U},
         {h32, h32, 1056U, 160U, 12U, 3U, false},
         {20U, 20U, 2048U, 512U, 16U, 8U, false},  // plain IQ4_NL whole chunks (register codebook leaves)
     };
@@ -56,7 +58,7 @@ int main() {
             std::printf("fused_activation_bytes=%llu fused_differing_bytes=%llu ",
                 static_cast<unsigned long long>(r.fused_activation_bytes),
                 static_cast<unsigned long long>(r.fused_activation_differing_bytes));
-            std::printf("window_down_bytes=%llu window_differing_bytes=%llu ",
+            std::printf("window_rows=%u window_down_bytes=%llu window_differing_bytes=%llu ", c.window_rows,
                 static_cast<unsigned long long>(r.window_down_bytes),
                 static_cast<unsigned long long>(r.window_down_differing_bytes));
             std::printf("moe-wave-rows probe gate_up=%u down=%u H=%u I=%u K=%u input=%s rows=%u stage=%d gate_up_bytes=%llu "

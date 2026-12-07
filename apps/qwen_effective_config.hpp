@@ -870,6 +870,17 @@ inline bool capability_prompt_candidate(const Options& o, const ModelContract& m
 inline bool capability_prompt_resolved(const Options& o) noexcept {
     return o.prompt_capability && o.lever_capability_applied && o.prompt_rows_admitted;
 }
+
+inline bool automatic_prefill_runtime_admitted(const Options& o, const gguf::FileInfo& info,
+    bool a8_runtime) {
+    const auto tier = lever_tier(o.product_profile.profile);
+    const bool native_h32 = kNativeH32PromptRuntimeBuilt && o.prompt_capability &&
+        o.prompt_moe_wmma_request == true &&
+        (tier == qwen_lever::Tier::fast || tier == qwen_lever::Tier::turbo) &&
+        !o.prefill_exact_fp16 && !envcfg::flag("STRIX_PREFILL_EXACT_FP16", false, EnvFlagMatch::exact) &&
+        envcfg::flag("STRIX_PREFILL_FULL_MOE", true) && qwen_packs::has_h32_experts(info);
+    return kquant_prompt_runtime_admitted(native_h32, a8_runtime);
+}
 // The plain documented MTP command: no oracle or state it writes or reads besides the independent golden (no
 // golden dump, metadata-only diagnostic, RTX state import, session save/load/continuation or prefix-cache restore),
 // greedy selection (no sampling option) and the default n-gram policy (no explicit --mtp-ngram-draft mode, no
@@ -1216,7 +1227,8 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
     if (!qualified_checkpoint_content(manifest, verified_content) && !capability_prompt)
         return decline("checkpoint-content-not-qualified");
     if (!capabilities.target_qualified) return decline("target-not-qualified");
-    if (!capabilities.a8_runtime) return decline("a8-runtime-not-built");
+    if (!automatic_prefill_runtime_admitted(o, info, capabilities.a8_runtime))
+        return decline("a8-runtime-not-built");
     if (!o.context_explicit && (o.tokens.size() > model.max_position_embeddings ||
         o.generate_tokens > model.max_position_embeddings - static_cast<std::uint64_t>(o.tokens.size())))
         return decline("prompt-exceeds-model-context");
@@ -1914,7 +1926,7 @@ inline void resolve_serve_prefill(EffectiveConfig& result, const ModelContract& 
         return notice("off; explicit tiled configuration required");
     if (const auto disabled = automatic_prompt_route_disabled(o, requested); !disabled.empty())
         return notice("off (" + std::string(disabled) + "); explicit tiled configuration required");
-    if (!capabilities.a8_runtime)
+    if (!automatic_prefill_runtime_admitted(o, info, capabilities.a8_runtime))
         return notice("route not admitted: this build lacks the Q4K A8 runtime: configure with "
             "-DSTRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME=ON");
     if (content != validated_model_content_identity && !capability_prompt_resolved(o))

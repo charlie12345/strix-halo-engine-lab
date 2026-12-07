@@ -358,6 +358,70 @@ inline bool qwen_suffix_solo_class(const QwenTiledPlanConfig& config,std::uint64
     return p==n;
 }
 
+// Row-class checkpoints in batch (route 2). A unit the batch scheduler may group (a tail owner with groups on) or
+// cohort (a window with cohort on), or any unit when nesting is possible, can compute off its solo class, so it is
+// never part of a batch row-class proof. Producer: every unit of the cold plan below p is a class unit of a solo
+// kind. Consumer: every unit of the resumed plan from p is of a solo kind (its class equality is proven separately
+// by qwen_row_class_continuation). Same kinds as qwen_suffix_solo_class; full-T entries keep that rule unchanged.
+inline bool qwen_batch_unit_solo(const QwenPlanUnit& u,const QwenBatchConfig& batch) {
+    return !((u.kind==QwenPlanKind::tail_owner && batch.groups) || (u.kind==QwenPlanKind::window && batch.cohort));
+}
+inline bool qwen_row_class_batch_producer(const QwenTiledPlanConfig& config,std::uint64_t n,std::uint64_t p,
+    const QwenBatchConfig& batch,bool nesting_possible) {
+    if(!batch.allowed(config.schedule) || nesting_possible || !p || p>n || p%qwen_row_class_grid) return false;
+    QwenPlanCursor cursor;std::uint64_t pos=0;
+    try {
+        while(pos<p) {
+            const auto u=qwen_prompt_next(config,cursor,pos,n,batch.windows);
+            if(!u || u->end>p || !qwen_row_class_unit(*u) || !qwen_batch_unit_solo(*u,batch)) return false;
+            pos=u->end;
+        }
+    } catch(const std::logic_error&) {return false;}
+    return pos==p;
+}
+inline bool qwen_row_class_batch_suffix(const QwenTiledPlanConfig& config,std::uint64_t n,std::uint64_t p,
+    const QwenBatchConfig& batch,bool nesting_possible) {
+    if(!batch.allowed(config.schedule) || nesting_possible || !p || p>=n || p%qwen_row_class_grid) return false;
+    QwenPlanCursor cursor;std::uint64_t pos=p;
+    try {
+        while(const auto u=qwen_prompt_next(config,cursor,pos,n,batch.windows)) {
+            if(!qwen_batch_unit_solo(*u,batch)) return false;
+            pos=u->end;
+        }
+    } catch(const std::logic_error&) {return false;}
+    return pos==n;
+}
+// L1 batch suffix (explicit --prefix-batch-cert l1). The batch scheduler may group a block (T or tail owner, whole or
+// partial: run_prompt_group) or cohort a window (run_prompt_windows) with other prompts' units; it runs each such unit
+// with the per-row arithmetic of that unit alone (the grouped prefill invariant: segmented prefill, window cohort).
+// L1 relies on that invariant, so a restore is exact iff the resumed plan from p issues exactly the units the cold plan
+// issues from p: the two runs then differ by scheduling only, whatever the other slots do. The cold reference run
+// groups its own units below p under the same invariant, so the units below p need only the entry proof (full-T
+// certificate, or class units: qwen_row_class_continuation). A full-T continuation resumes the cold cursor itself, so
+// its units are the cold units by construction; a row-class restore resumes a fresh cursor at p, so its units are
+// compared one by one (rows, owner, kind, priming, balance, merge). Nesting is not covered (the caller refuses it).
+inline bool qwen_l1_batch_suffix(const QwenTiledPlanConfig& config,std::uint64_t n,std::uint64_t p,
+    const QwenBatchConfig& batch,bool row_class) {
+    if(!batch.allowed(config.schedule) || !p || p>=n) return false;
+    if(!row_class) return qwen_full_t_continuation(config,n,p).has_value();
+    if(p%qwen_row_class_grid || !qwen_row_class_continuation(config,n,p)) return false;
+    QwenPlanCursor cold,resumed;std::uint64_t pos=0;
+    try {
+        while(pos<p) {
+            const auto u=qwen_prompt_next(config,cold,pos,n,batch.windows);
+            if(!u || u->end>p) return false;
+            pos=u->end;
+        }
+        while(pos<n) {
+            const auto a=qwen_prompt_next(config,cold,pos,n,batch.windows);
+            const auto b=qwen_prompt_next(config,resumed,pos,n,batch.windows);
+            if(!a || !b || !qwen_row_class_same_unit(*a,*b) || a->balanced!=b->balanced || a->merged!=b->merged) return false;
+            pos=a->end;
+        }
+    } catch(const std::logic_error&) {return false;}
+    return pos==n;
+}
+
 // Join boundaries are full-T certified boundaries. Any cache grid that divides T
 // (including the HTTP 1024-row checkpoint default) contains every such boundary,
 // so the producer's capture and the joiner's ordinary lookup meet there.

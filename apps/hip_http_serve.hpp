@@ -176,6 +176,7 @@ public:
         if (samples_) request.sampler = serve::make_job_sampler(job.sampling, sampler_options_);
         request.on_admitted = job.on_admitted;
         request.session_id = job.session_id;
+        request.cache_conversation = job.cache_conversation;
         request.cache_retention = job.cache_retention;
         request.prompt = job.prompt;
         request.stable_prefix = job.stable_prefix;
@@ -528,7 +529,7 @@ inline MtpDecodeServe make_http_serve(const Options& options, std::string engine
         config.sse_progress_seconds = options.http_sse_progress_interval;
         config.engine_progress = true;
         config.engine_description = engine_description;
-        qwen::bind_http_session_support(config, options.session_management_requested);
+        qwen::bind_http_session_support(config, options.session_management_requested, full_history_cache_sessions(options));
         bind_http_q8_decode_layout(config, options);
         if (options.session_management_requested || options.prefix_cache_host_bytes) {
             if (options.session_management_requested) {
@@ -785,8 +786,10 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
         if (result.lane != UINT32_MAX && result.first_from_prefill && result.error.empty()) {
             const auto& receipt = runner.lane(result.lane).result;
             add_prefill_stats(stats, receipt);
+            if (state_import || receipt.restored_tokens) stats.cached_tokens = receipt.restored_tokens;
+            if (!receipt.cache_refusal.empty())
+                stats.engine_extra.emplace_back("state_cache_refusal", serve::Json(receipt.cache_refusal).dump());
             if (state_import) {
-                stats.cached_tokens = receipt.restored_tokens;
                 if (!receipt.rtx_import_json.empty()) stats.engine_extra.emplace_back("rtx_import", receipt.rtx_import_json);
             }
             if (!receipt.final_target_state_digest.empty()) {
@@ -887,7 +890,7 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
         config.sse_progress_seconds = options.http_sse_progress_interval;
         config.engine_progress = true;
         config.engine_description = engine_description;
-        qwen::bind_http_session_support(config, options.session_management_requested);
+        qwen::bind_http_session_support(config, options.session_management_requested, full_history_cache_sessions(options));
         bind_http_q8_decode_layout(config, options);
         if (options.session_management_requested || options.prefix_cache_host_bytes) {
             if (options.session_management_requested) {
@@ -979,6 +982,7 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
                 return;
             }
             request.cache_retention = job.cache_retention;
+            request.cache_conversation = job.cache_conversation;
             request.prepared_prefix = std::static_pointer_cast<const PrefixLookupTicket>(std::move(callbacks.prepared_prefix));
             if (!job.embeds) request.prompt = job.prompt;
             else if (!bind_batch_image_request(options, job, request, callbacks)) return;

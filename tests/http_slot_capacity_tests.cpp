@@ -1,5 +1,6 @@
 #include "../apps/http_slot_capacity.hpp"
 #include "../apps/hip_decode_options.hpp"
+#include "strix/serve/owner_admission.hpp"
 #include <iostream>
 using namespace strix::decode_cli;
 int main() {
@@ -35,7 +36,7 @@ int main() {
         const auto initial_device=initial_headroom+cost.shared_device+6+5;
         expect(resolve_http_bridge_capacity(1,cost,initial_host,initial_device,
             initial_headroom,initial_headroom).slots==6);
-        HttpBridgeGrowthObservation observed{initial_host,initial_device,0,0};
+        HttpBridgeGrowthObservation observed{initial_host,initial_device,0,0,{},{}};
         unsigned observations=0;
         const auto growth=make_http_bridge_growth_check(1,cost,fixed,cache_cap,staging_cap,[&] {
             ++observations;
@@ -49,7 +50,7 @@ int main() {
             const auto cache_resident=cache_cap*fraction/2;
             const auto staging_resident=staging_cap*fraction/2;
             observed={host-cache_resident-staging_resident,device-cache_resident-staging_resident,
-                cache_resident,staging_resident};
+                cache_resident,staging_resident,{},{}};
             const auto remaining=http_shared_growth_headroom(fixed,cache_cap,cache_resident,
                 staging_cap,staging_resident);
             for (unsigned built=4;built<6;++built) {
@@ -163,6 +164,24 @@ int main() {
         expect(admit_http_batch_slots(a, 1U, false) == 1U);
         a.session_live_control = true;
         expect(admit_http_batch_slots(a, 1U, false) == 0U && admit_http_batch_slots(a, 4U, false) == 0U);
+    }
+    {   // base owner admission: 90.6 GB needed vs 89.4 GB available refuses with per-term numbers; cache is never charged
+        constexpr std::uint64_t gb = 1000000000ULL;
+        strix::serve::OwnerFitTerms t;
+        t.weights = 60 * gb; t.kv = 8 * gb; t.workspace = 8 * gb; t.metadata = gb; t.staging = 2 * gb;
+        t.bridge = 6 * gb; t.external = gb; t.headroom = 4600000000ULL;   // 90.6 GB
+        t.load_transient = 3 * gb; t.cache_requested = 30 * gb;
+        const auto r = strix::serve::owner_fit(t, 89400000000ULL);
+        expect(r.steady == 90600000000ULL && !r.fits() && std::string(r.binding()) == "host-available");
+        const auto text = strix::serve::format_owner_fit(t, r);
+        expect(text.find("weights=60000000000") != std::string::npos && text.find("cache_uncharged=30000000000") != std::string::npos &&
+            text.find("steady=90600000000") != std::string::npos && text.find("available=89400000000") != std::string::npos);
+        auto off = t; off.cache_requested = 0;
+        expect(strix::serve::owner_fit(off, 91 * gb).fits() && strix::serve::owner_fit(t, 91 * gb).fits());   // cache ON == OFF
+        auto load = t; load.load_transient = 40 * gb;                      // warmed file-RSS at load, steady fits
+        const auto lr = strix::serve::owner_fit(load, 91 * gb);
+        expect(lr.steady_fits && !lr.load_fits && std::string(lr.binding()) == "load-peak" &&
+            lr.load == 60 * gb + 40 * gb + gb + 4600000000ULL);
     }
     std::cout << "HTTP slot tests: failures=" << failures << '\n';
     return failures ? 1 : 0;

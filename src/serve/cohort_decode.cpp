@@ -2384,6 +2384,8 @@ void CohortDecoder::admit() {
             catch (const std::bad_alloc&) {}  // the existing incremental vector can still serve this request
         }
         if (!l.request.traits.empty()) backend_.bind_lane(index, l.request.id, l.request.traits);
+        if (!l.request.cache_conversation.empty())
+            backend_.bind_cache_conversation(index, l.request.cache_conversation, l.request.retain);
         if (l.sampler) backend_.bind_sampler(index, l.sampler);
         l.round_draft_bound = false;
         if (config_.lane_speculation.round_proposer && !config_.deterministic_mixed_rounds &&

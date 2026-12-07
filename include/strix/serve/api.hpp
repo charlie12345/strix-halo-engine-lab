@@ -205,6 +205,7 @@ struct ApiConfig {
     // Further engine routes (authenticated), tried before the built-in POST routes: true when the hook answered.
     // Unset: nothing changes.
     bool sessions_enabled = false;
+    bool full_history_sessions = false; // session ID is a prefix-retention key for an ordinary request
     std::function<std::string()> state_cache_stats;
     std::function<bool(const HttpRequest&, HttpResponseWriter&)> engine_routes;
     // Hooks are host-only, before queue admission. prepare_chat renders once and

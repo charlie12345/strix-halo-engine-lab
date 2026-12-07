@@ -109,6 +109,11 @@ struct PrefixCacheCheckpoint {
 // digests[k-1] names the first k blocks; at most max_blocks digests.
 [[nodiscard]] std::vector<ModelContentIdentity> prefix_cache_block_digests(const ModelContentIdentity& identity,
     std::span<const std::uint32_t> tokens, std::uint32_t block_rows, std::uint64_t max_blocks);
+
+// Extend a request-local chain. Its identity, block size and previously
+// covered tokens must stay fixed until the caller clears the chain.
+void extend_prefix_cache_block_digests(std::vector<ModelContentIdentity>& digests, const ModelContentIdentity& identity,
+    std::span<const std::uint32_t> tokens, std::uint32_t block_rows, std::uint64_t max_blocks);
 // The part of a longest-prefix lookup that depends only on the prompt (PrefixStateCache::prepare_lookup).
 // It holds no cache state and no lease: a hit is decided, verified against the stored tokens and accounted
 // by find_longest(ticket). Copies share the token storage.
@@ -149,6 +154,37 @@ class PrefixCacheAllocationFailure : public std::runtime_error {
 public:
     PrefixCacheAllocationFailure() : std::runtime_error("prefix state cache pinned host allocation failed") {}
 };
+
+// Namespace the bound payload contract before using any token digests. The
+// caller supplies the adapter's compiled state/arithmetic identity and asset
+// digests in role order; the runner and schema are part of the namespace.
+ModelContentIdentity prefix_cache_contract_identity(const ModelContentIdentity& compiled,
+    std::uint64_t runner, std::uint64_t tier, std::span<const ModelContentIdentity> assets);
+
+// One optional asset role of the contract key. The digest is the one of the bytes the loader actually mapped
+// (`loaded`); the key never re-opens the asset by name. A configured role without a loaded digest is an error
+// (the caller declines the cache with a receipt), an unconfigured role is `absent`.
+[[nodiscard]] inline ModelContentIdentity prefix_cache_key_asset(bool configured, const ModelContentIdentity& loaded,
+    const ModelContentIdentity& absent) {
+    if (!configured) return absent;
+    if (!loaded.valid()) throw std::runtime_error("prefix cache key: configured asset has no loaded digest");
+    return loaded;
+}
+
+// A caller may recompute only after the backend has fenced any submitted
+// transfers and rolled back the live destination. A broken fence is fatal.
+template<class Restore, class Reset>
+bool restore_prefix_or_recompute(Restore&& restore, Reset&& reset) {
+    try {
+        restore();
+        return true;
+    } catch (const PrefixCacheFatalError&) {
+        throw;
+    } catch (const std::exception&) {
+        reset();
+        return false;
+    }
+}
 
 // One attach-time backing allocation. Leases return aligned ranges, never pinned pages.
 class PrefixPayloadPool : public std::enable_shared_from_this<PrefixPayloadPool> {
@@ -248,9 +284,19 @@ enum class PrefixCertificateDecline : std::size_t {
     prefix_checkpoint_preflight,
     prefix_continuation_unsupported,
     prefix_no_compatible_checkpoint,
+    prefix_lookup_failed,
+    prefix_restore_failed_recompute,
+    prefix_capture_budget,
+    prefix_capture_allocation_failed,
+    // Batch (route 2) restore verdicts of the shared plan (strix/prefix_restore_plan.hpp), one reason each.
+    batch_restore_producer_unproven,
+    batch_restore_boundary_off_grid,
+    batch_restore_class_differs,
+    batch_restore_slot_busy,
+    batch_restore_copy_plan_invalid,
 };
 
-inline constexpr std::array<std::string_view,20> prefix_certificate_decline_names{
+inline constexpr std::array<std::string_view,29> prefix_certificate_decline_names{
     "serial-async-capture-unsupported",
     "serial-lookup-disabled-or-short",
     "serial-certificate-missing-or-incompatible",
@@ -271,6 +317,15 @@ inline constexpr std::array<std::string_view,20> prefix_certificate_decline_name
     "prefix-checkpoint-preflight",
     "prefix-continuation-unsupported",
     "prefix-no-compatible-checkpoint",
+    "prefix-lookup-failed",
+    "prefix-restore-failed-recompute",
+    "prefix-capture-budget",
+    "prefix-capture-allocation-failed",
+    "batch-restore-producer-unproven",
+    "batch-restore-boundary-off-grid",
+    "batch-restore-class-differs",
+    "batch-restore-slot-busy",
+    "batch-restore-copy-plan-invalid",
 };
 struct PrefixStateCacheStats {
     // Generic RAM gauges are distinct from the historical pinned-host gauges.
@@ -297,28 +352,67 @@ struct PrefixStateCacheStats {
     // protected entries erased anyway (explicit removal or invalid entry; eviction never erases them).
     std::uint64_t queue_protections=0, queue_protection_cap_skips=0, queue_protection_misses=0;
     std::uint64_t queue_protected_entries=0, queue_protected_bytes=0, queue_protected_erased=0;
+    // Capacity returned to slots (shrink_to_release) and captures refused by the physical-headroom guard.
+    std::uint64_t capacity_returns=0, capacity_returned_bytes=0, capture_skips_headroom=0;
+    bool capacity_disabled=false;
     double disk_read_ms = 0.0, disk_write_ms = 0.0;
 };
 
+// Staging bytes for one asynchronous prefix capture. The capture unit is the larger of the cache block and the
+// prefill tile T: a first full-T capture with no retained segments gathers every row of the tile plus the fixed
+// state. The pool allocation, the per-capture admission cap and the memory fit all derive from this one function;
+// an explicit cap replaces it and a capture above it is refused with a counted receipt (record_staging_skip).
+inline std::uint64_t prefix_capture_staging_bytes(std::uint64_t explicit_cap,std::uint64_t row_bytes,
+    std::uint64_t fixed_bytes,std::uint64_t block_rows,std::uint64_t tile_rows) {
+    if(explicit_cap) return explicit_cap;
+    const auto unit=block_rows>tile_rows?block_rows:tile_rows;
+    if(row_bytes && unit>(UINT64_MAX-fixed_bytes)/row_bytes) throw std::overflow_error("prefix capture staging overflow");
+    return row_bytes*unit+fixed_bytes;
+}
+
+// What shrink_to_release did. quota_released is budget removed; evicted_bytes is ledger charge that
+// actually left (unleased payload); retained_after still includes leased/in-flight bytes, which are never released.
+struct PrefixCacheShrinkReceipt {
+    std::uint64_t requested=0, quota_released=0, evicted_bytes=0, retained_after=0;
+    std::uint64_t budget_before=0, budget_after=0;
+    bool pool_fixed=false; // a pinned slab is one commitment: nothing is released
+};
 class PrefixStateCache final {
     struct Ledger;
 public:
+    // Lower the host quota by up to `bytes` and evict unleased payload (existing eviction order) until the
+    // ledger fits the new quota. Leased and queue-protected bytes stay charged. bytes=UINT64_MAX disables captures.
+    [[nodiscard]] PrefixCacheShrinkReceipt shrink_to_release(std::uint64_t bytes);
+    // Physical-headroom guard (set once at setup). reserve() asks it once per operation for the WHOLE physical
+    // reservation: the operation's payload (0 with a pinned pool), its unledgered staging (physical_extra) and the
+    // credit every other admitted operation has not allocated yet (shared ledger), so a run of small segments or
+    // concurrent captures cannot each pass alone. false refuses the reservation (counted, the capture is skipped).
+    // The legacy path has no reservation, so it asks per allocation.
+    void set_allocation_guard(std::function<bool(std::uint64_t)> guard) { allocation_guard_=std::move(guard); }
     class Reservation {
         friend class PrefixStateCache;
         std::shared_ptr<Ledger> ledger_;
         std::uint64_t bytes_ = 0;
-        Reservation(std::shared_ptr<Ledger> ledger, std::uint64_t bytes) : ledger_(std::move(ledger)), bytes_(bytes) {}
+        std::uint64_t staging_ = 0; // physical staging credit (not ledgered payload) until staging_allocated()
+        Reservation(std::shared_ptr<Ledger> ledger, std::uint64_t bytes, std::uint64_t staging = 0)
+            : ledger_(std::move(ledger)), bytes_(bytes), staging_(staging) {}
     public:
         Reservation() = default;
         Reservation(const Reservation&) = delete;
         Reservation& operator=(const Reservation&) = delete;
-        Reservation(Reservation&& other) noexcept : ledger_(std::move(other.ledger_)), bytes_(std::exchange(other.bytes_, 0)) {}
+        Reservation(Reservation&& other) noexcept : ledger_(std::move(other.ledger_)), bytes_(std::exchange(other.bytes_, 0)),
+            staging_(std::exchange(other.staging_, 0)) {}
         Reservation& operator=(Reservation&& other) noexcept {
-            if (this != &other) { Reservation old(std::move(*this)); ledger_ = std::move(other.ledger_); bytes_ = std::exchange(other.bytes_, 0); }
+            if (this != &other) {
+                Reservation old(std::move(*this)); ledger_ = std::move(other.ledger_);
+                bytes_ = std::exchange(other.bytes_, 0); staging_ = std::exchange(other.staging_, 0);
+            }
             return *this;
         }
         ~Reservation();
         explicit operator bool() const noexcept { return bool(ledger_); }
+        // The staging this operation was admitted with now exists (resident, observed) or was never allocated.
+        void staging_allocated() noexcept;
         // Transfer part of an admitted extent without opening a gap for another capture.
         [[nodiscard]] Reservation split(std::uint64_t bytes) {
             if (!ledger_ || bytes > bytes_) throw std::logic_error("reservation split exceeds extent");
@@ -329,7 +423,7 @@ public:
     // Credits include outstanding reservations and live payload leases. An incoming
     // capture preserves fair directory admission; disk reads need no directory slot.
     [[nodiscard]] Reservation reserve(std::uint64_t bytes, const PrefixCacheCheckpoint* incoming = nullptr,
-        std::string_view protected_name = {}, bool session_retention = false);
+        std::string_view protected_name = {}, bool session_retention = false, std::uint64_t physical_extra = 0);
     [[nodiscard]] PrefixCacheBuffer allocate(std::uint64_t bytes, Reservation&, bool segment = false);
 
     // Session facades carry query/compatibility policy only. All retained values,
@@ -431,7 +525,8 @@ public:
     // Inserts into the host tier under its retention policy and queues the disk write.
     // False when the checkpoint or bounded directory cannot be admitted.
     bool insert(std::shared_ptr<const PrefixCacheCheckpoint>, Reservation* = nullptr);
-    [[nodiscard]] PrefixCacheBuffer allocate(std::uint64_t bytes) const;
+    // Asks the physical allocation guard (when set) for every call; there is no unguarded public overload.
+    [[nodiscard]] PrefixCacheBuffer allocate(std::uint64_t bytes);
     // Named complete-session blobs share this store's pinned allocator, byte accounting and LRU.
     // They never enter the opportunistic content-prefix namespace or the legacy disk writer.
     // Serialized caller reserves temporary capture/read bytes before allocating on unified memory.
@@ -479,6 +574,7 @@ public:
     [[nodiscard]] std::uint64_t incremental_bytes(const PrefixCacheCheckpoint&);
 
 private:
+    [[nodiscard]] PrefixCacheBuffer allocate_raw(std::uint64_t bytes) const;
     struct Entry {
         std::shared_ptr<const PrefixCacheCheckpoint> checkpoint;
         std::list<ModelContentIdentity>::iterator lru;
@@ -500,7 +596,7 @@ private:
     };
     struct Ledger {
         std::mutex mutex;
-        std::uint64_t bytes = 0, segments = 0, reserved = 0, immutable = 0, retention_metadata = 0, encoded = 0, certificates = 0, exempt = 0;
+        std::uint64_t bytes = 0, segments = 0, reserved = 0, staging = 0, immutable = 0, retention_metadata = 0, encoded = 0, certificates = 0, exempt = 0;
         std::map<std::weak_ptr<const void>, std::uint64_t, std::owner_less<std::weak_ptr<const void>>> immutable_owners;
         std::map<std::weak_ptr<const void>, std::uint64_t, std::owner_less<std::weak_ptr<const void>>> certificate_owners;
     };
@@ -591,6 +687,7 @@ private:
     std::map<const std::byte*, std::pair<std::weak_ptr<std::byte>, std::uint64_t>> session_buffers_;
     PrefixStateCachePolicy policy_;
     PrefixCacheAllocator allocate_;
+    std::function<bool(std::uint64_t)> allocation_guard_;
     std::shared_ptr<PrefixPayloadPool> payload_pool_;
     std::uint64_t metadata_allowance_=0;
     // A ticket over caller-owned tokens; probe_disk=false leaves the disk tier to the lookup.

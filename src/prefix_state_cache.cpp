@@ -156,23 +156,49 @@ ModelContentIdentity prefix_cache_block_digest(const ModelContentIdentity& previ
     return sha256_bytes(buffer);
 }
 
+ModelContentIdentity prefix_cache_contract_identity(const ModelContentIdentity& compiled,
+    std::uint64_t runner, std::uint64_t tier, std::span<const ModelContentIdentity> assets) {
+    require(compiled.valid() && runner && !assets.empty(), "prefix cache contract is incomplete");
+    std::vector<std::byte> frame;
+    const auto put = [&](std::uint64_t value) {
+        for (unsigned shift = 0; shift < 64; shift += 8)
+            frame.push_back(static_cast<std::byte>((value >> shift) & 255U));
+    };
+    const auto digest = [&](const ModelContentIdentity& value) {
+        require(value.valid(), "prefix cache contract asset identity is missing");
+        for (const auto byte : value.bytes) frame.push_back(static_cast<std::byte>(byte));
+    };
+    put(UINT64_C(0x5354524958504333)); // STRIXPC3
+    put(runner);
+    put(tier);
+    digest(compiled);
+    put(assets.size());
+    for (const auto& asset : assets) digest(asset);
+    return sha256_bytes(frame);
+}
+
 std::vector<ModelContentIdentity> prefix_cache_block_digests(const ModelContentIdentity& identity,
+    std::span<const std::uint32_t> tokens, std::uint32_t block_rows, std::uint64_t max_blocks) {
+    std::vector<ModelContentIdentity> digests;
+    if (block_rows) digests.reserve(static_cast<std::size_t>(std::min<std::uint64_t>(max_blocks, tokens.size() / block_rows)));
+    extend_prefix_cache_block_digests(digests, identity, tokens, block_rows, max_blocks);
+    return digests;
+}
+
+void extend_prefix_cache_block_digests(std::vector<ModelContentIdentity>& digests, const ModelContentIdentity& identity,
     std::span<const std::uint32_t> tokens, std::uint32_t block_rows, std::uint64_t max_blocks) {
     require(block_rows != 0 && identity.valid(), "prefix cache digests need an identity and a block size");
     const auto blocks = std::min<std::uint64_t>(max_blocks, tokens.size() / block_rows);
-    std::vector<ModelContentIdentity> digests;
-    digests.reserve(static_cast<std::size_t>(blocks));
-    if (blocks == 0U) return digests;
-    auto previous = identity;
+    if (blocks <= digests.size()) return;
+    auto previous = digests.empty() ? identity : digests.back();
     std::vector<std::byte> input(previous.bytes.size() + std::size_t{block_rows} * sizeof(std::uint32_t));
-    for (std::uint64_t k = 0; k < blocks; ++k) {
+    for (std::uint64_t k = digests.size(); k < blocks; ++k) {
         const auto block = tokens.subspan(static_cast<std::size_t>(k * block_rows), block_rows);
         std::memcpy(input.data(), previous.bytes.data(), previous.bytes.size());
         std::memcpy(input.data() + previous.bytes.size(), block.data(), block.size_bytes());
         previous = sha256_bytes(input);
         digests.push_back(previous);
     }
-    return digests;
 }
 
 std::uint64_t prefix_cache_checksum(std::span<const std::byte> bytes) noexcept {
@@ -800,10 +826,17 @@ bool PrefixStateCache::retain_encoded(std::shared_ptr<PrefixCacheCheckpoint> c, 
 }
 
 PrefixStateCache::Reservation::~Reservation() {
-    if (ledger_) { std::lock_guard lock(ledger_->mutex); ledger_->reserved -= bytes_; }
+    if (ledger_) { std::lock_guard lock(ledger_->mutex); ledger_->reserved -= bytes_; ledger_->staging -= staging_; }
 }
 
-PrefixStateCache::Reservation PrefixStateCache::reserve(std::uint64_t bytes, const PrefixCacheCheckpoint* incoming, std::string_view protected_name, bool session_retention) {
+void PrefixStateCache::Reservation::staging_allocated() noexcept {
+    if (!ledger_ || !staging_) return;
+    std::lock_guard lock(ledger_->mutex);
+    ledger_->staging -= staging_;
+    staging_ = 0;
+}
+
+PrefixStateCache::Reservation PrefixStateCache::reserve(std::uint64_t bytes, const PrefixCacheCheckpoint* incoming, std::string_view protected_name, bool session_retention, std::uint64_t physical_extra) {
     if (policy_.legacy && !session_retention) return {};
     std::lock_guard lock(mutex_);
     std::vector<std::uint64_t> payloads;
@@ -827,19 +860,65 @@ PrefixStateCache::Reservation PrefixStateCache::reserve(std::uint64_t bytes, con
         if ((!incoming || policy_.retention != PrefixCacheRetention::fair || entries_.size() < 256) &&
             retained_bytes_locked() <= policy_.host_byte_budget - bytes && physical_fits()) {
             std::lock_guard ledger_lock(ledger_->mutex);
+            if (allocation_guard_) {
+                // The whole operation against fresh limits, plus the credit of admitted operations that have not
+                // allocated yet (they are not in the observation). Held under the ledger lock: one credit at a time.
+                const auto sat = [](std::uint64_t a, std::uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; };
+                const auto payload = payload_pool_ ? UINT64_C(0) : bytes;
+                const auto credit = sat(payload_pool_ ? UINT64_C(0) : ledger_->reserved, ledger_->staging);
+                const auto need = sat(sat(payload, physical_extra), credit);
+                if ((payload || physical_extra) && !allocation_guard_(need)) {
+                    ++stats_.capture_skips_headroom;
+                    return {};
+                }
+            }
             ledger_->reserved += bytes;
-            return Reservation(ledger_, bytes);
+            ledger_->staging += physical_extra;
+            return Reservation(ledger_, bytes, physical_extra);
         }
     }
     ++stats_.budget_skips;
     return {};
 }
 
+PrefixCacheShrinkReceipt PrefixStateCache::shrink_to_release(std::uint64_t bytes) {
+    std::lock_guard lock(mutex_);
+    PrefixCacheShrinkReceipt r;
+    r.requested = bytes; r.budget_before = r.budget_after = policy_.host_byte_budget;
+    if (payload_pool_) {
+        // A pinned slab is one commitment and is never returned here; retiring (UINT64_MAX) only stops new captures.
+        r.pool_fixed = true; r.retained_after = retained_bytes_locked();
+        if (bytes == UINT64_MAX) { policy_.host_byte_budget = 0; stats_.capacity_disabled = true; }
+        r.budget_after = policy_.host_byte_budget;
+        return r;
+    }
+    const auto before = retained_bytes_locked();
+    r.quota_released = std::min(bytes, policy_.host_byte_budget);
+    policy_.host_byte_budget -= r.quota_released;
+    // Pressure is retained > budget: unleased entries go in the normal order, leased bytes remain charged.
+    evict_to_budget_locked(0, nullptr, {}, 0, {});
+    r.retained_after = retained_bytes_locked();
+    r.evicted_bytes = before > r.retained_after ? before - r.retained_after : 0;
+    r.budget_after = policy_.host_byte_budget;
+    if (r.quota_released) { ++stats_.capacity_returns; stats_.capacity_returned_bytes += r.quota_released; }
+    if (!policy_.host_byte_budget) stats_.capacity_disabled = true;
+    return r;
+}
+
 PrefixCacheBuffer PrefixStateCache::allocate(std::uint64_t bytes, Reservation& reservation, bool segment) {
-    if (policy_.legacy) return allocate(bytes);
+    if (policy_.legacy) {
+        // No reservation covers a legacy operation: ask the physical guard for each allocation.
+        if (allocation_guard_ && bytes && !allocation_guard_(bytes)) {
+            std::lock_guard lock(mutex_);
+            ++stats_.capture_skips_headroom;
+            throw PrefixCacheAllocationFailure();
+        }
+        return allocate_raw(bytes);
+    }
     if (reservation.ledger_ != ledger_ || bytes > reservation.bytes_)
         throw PrefixCacheAllocationFailure();
-    auto buffer = allocate(bytes);
+    // Physical headroom was checked for the whole operation when it was reserved (reserve()).
+    auto buffer = allocate_raw(bytes);
     std::lock_guard lock(mutex_);
     auto receipt = receipts_.at(buffer.data.get()).lock();
     std::lock_guard ledger_lock(ledger_->mutex);
@@ -851,7 +930,17 @@ PrefixCacheBuffer PrefixStateCache::allocate(std::uint64_t bytes, Reservation& r
     return buffer;
 }
 
-PrefixCacheBuffer PrefixStateCache::allocate(std::uint64_t bytes) const {
+PrefixCacheBuffer PrefixStateCache::allocate(std::uint64_t bytes) {
+    // The only public path that bypassed the physical guard: it now asks it for every allocation.
+    if (allocation_guard_ && bytes && !allocation_guard_(bytes)) {
+        std::lock_guard lock(mutex_);
+        ++stats_.capture_skips_headroom;
+        throw PrefixCacheAllocationFailure();
+    }
+    return allocate_raw(bytes);
+}
+
+PrefixCacheBuffer PrefixStateCache::allocate_raw(std::uint64_t bytes) const {
     if (policy_.legacy) {
         auto buffer = allocate_(bytes);
         if (bytes && (!buffer.data || buffer.bytes < bytes)) throw std::runtime_error("prefix cache allocation failed");
@@ -1613,7 +1702,8 @@ std::shared_ptr<const PrefixCacheSegment> PrefixStateCache::load_segment(const M
     file.read(segment->tokens.data(), static_cast<std::uint64_t>(block_rows) * sizeof(std::uint32_t));
     if (prefix_cache_block_digest(segment->parent, segment->tokens) != digest)
         throw std::runtime_error("prefix cache segment tokens do not match their digest");
-    segment->payload = reservation ? allocate(header.payload_bytes, *reservation, true) : allocate(header.payload_bytes);
+    // Without a reservation the caller (load_from_disk) already asked the guard for the whole operation.
+    segment->payload = reservation ? allocate(header.payload_bytes, *reservation, true) : allocate_raw(header.payload_bytes);
     file.read(segment->payload.data.get(), header.payload_bytes);
     if (prefix_cache_checksum(segment->payload.span()) != header.payload_checksum)
         throw std::runtime_error("prefix cache segment payload checksum differs");
@@ -1639,7 +1729,7 @@ std::shared_ptr<const PrefixCacheCheckpoint> PrefixStateCache::load_from_disk(co
     // Inspect all payload sizes before the first pinned allocation. Conservative credits
     // also cover segments another reader may release between inspection and loading.
     std::uint64_t payload_bytes = header.fixed_bytes;
-    if (!policy_.legacy) {
+    {
         for (std::uint64_t k = 0; k < header.segment_count; ++k) {
             ModelContentIdentity sd;
             std::memcpy(sd.bytes.data(), segment_digests.data() + k * 32, 32);
@@ -1651,6 +1741,12 @@ std::shared_ptr<const PrefixCacheCheckpoint> PrefixStateCache::load_from_disk(co
             }
             payload_bytes += sh.payload_bytes;
         }
+    }
+    // Legacy reads hold no reservation: ask the physical guard once for the whole operation, before the
+    // first pinned allocation (fixed block and every segment), so a checkpoint persisted under a larger
+    // quota is refused here and the request recomputes.
+    if (policy_.legacy && allocation_guard_ && payload_bytes && !allocation_guard_(payload_bytes)) {
+        std::lock_guard lock(mutex_); ++stats_.capture_skips_headroom; return nullptr;
     }
     auto reservation = policy_.legacy ? Reservation{} : reserve(payload_bytes);
     if (!policy_.legacy && !reservation) return nullptr;
@@ -1674,7 +1770,7 @@ std::shared_ptr<const PrefixCacheCheckpoint> PrefixStateCache::load_from_disk(co
         checkpoint->metadata.erase(checkpoint->metadata.begin(),
             checkpoint->metadata.begin()+static_cast<std::ptrdiff_t>(sizeof(count)+count*sizeof(std::uint64_t)));
     }
-    checkpoint->fixed = policy_.legacy ? allocate(header.fixed_bytes) : allocate(header.fixed_bytes, reservation);
+    checkpoint->fixed = policy_.legacy ? allocate_raw(header.fixed_bytes) : allocate(header.fixed_bytes, reservation);
     file.read(checkpoint->fixed.data.get(), header.fixed_bytes);
     if (prefix_cache_checksum(checkpoint->fixed.span()) != header.fixed_checksum)
         throw std::runtime_error("prefix cache fixed-state checksum differs");

@@ -1067,6 +1067,38 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
                     pressure.options.context_tokens==33280 &&
                     pressure.serve_prefill_notice.find("T8192:memory:host-available")!=std::string::npos,
                     "one byte below the host boundary retries a smaller chunk at the same context");
+                // Base owner admission is a decision with a receipt: the cache never changes the owner or the slots,
+                // a pinned route that cannot fit is refused (not started) with per-term numbers, and the load peak is a term.
+                // Both arms at the exact OFF boundary (T8192 admitted with nothing to spare): a 20 GiB cache would have
+                // degraded the owner when it was charged to the base fit.
+                auto cached=launch;
+                cached.options.prefix_cache_host_bytes=20*gib_bytes;
+                tight.available=committed;
+                const auto with_cache=resolve(cached,tight);
+                const auto without_cache=resolve(launch,tight);
+                expect(with_cache.options.known_prefix_prefill_rows==without_cache.options.known_prefix_prefill_rows &&
+                    with_cache.options.known_prefill_workspace_budget==without_cache.options.known_prefill_workspace_budget &&
+                    with_cache.host_compilation.at("serve_committed_host_peak_bytes")==
+                        without_cache.host_compilation.at("serve_committed_host_peak_bytes"),
+                    "cache ON and OFF admit the same base owner and the same committed peak");
+                auto squeezed=node;
+                squeezed.available=committed/4;
+                auto pinned_ctx=launch;
+                pinned_ctx.options.context_explicit=true;
+                const auto refused=resolve(pinned_ctx,squeezed);
+                expect(!refused.options.known_prefix_prefill_rows && !refused.serve_prefill_refusal.empty() &&
+                    refused.serve_prefill_refusal.find("is pinned (not degraded)")!=std::string::npos &&
+                    refused.serve_prefill_refusal.find("[owner-fit weights=")!=std::string::npos &&
+                    refused.serve_prefill_refusal.find(" load_peak=")!=std::string::npos &&
+                    refused.serve_prefill_refusal.find(" available="+std::to_string(committed/4))!=std::string::npos,
+                    "a pinned_ctx route that does not fit is refused with the per-term receipt (weights, kv, workspace, staging, load peak)");
+                bool refusal_thrown=false;
+                try { validate_effective_startup(refused); }
+                catch (const std::invalid_argument& e) {
+                    refusal_thrown=std::string(e.what()).find("refused at startup")!=std::string::npos &&
+                        std::string(e.what()).find("tiled MTP route")==std::string::npos;
+                }
+                expect(refusal_thrown,"startup refusal is the receipt, not the generic route requirement");
             }
             auto workspace_pin=launch;
             workspace_pin.options.known_prefill_workspace_explicit=true;
@@ -1370,6 +1402,42 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
     expect(resolve(request,rejected).serve_prefill_notice.find("host-available needs")!=std::string::npos,
         "serve_prefill_rejection_details: name failed memory bound and byte counts");
     {
+        auto eight_k=request;
+        eight_k.options.context_tokens=8192U;
+        eight_k.options.context_explicit=true;
+        auto pressured=memory;
+        pressured.available=pressured.gtt_limit=160*gib_bytes;
+        pressured.estimate=[estimate=memory.estimate](const Options& probe) {
+            if (probe.known_prefix_prefill_rows!=8192U) throw std::invalid_argument("fixture requires T8192");
+            return estimate(probe);
+        };
+        const auto regular=resolve(eight_k,pressured);
+        validate_effective_startup(regular);
+        const auto peak=regular.host_compilation.at("serve_committed_host_peak_bytes");
+        pressured.available=peak-gib_bytes;
+        const auto retry=resolve(eight_k,pressured);
+        validate_effective_startup(retry);
+        expect(!regular.options.serve_prefill_host_pressure && retry.options.serve_prefill_host_pressure &&
+            retry.options.context_tokens==8192U && retry.options.known_prefix_prefill_rows==8192U &&
+            retry.options.known_prefill_host_headroom==serve_prefill_pressure_headroom &&
+            retry.host_compilation.at("serve_committed_host_peak_bytes")<=*pressured.available &&
+            numerical_profile_pair(retry.options)==numerical_profile_pair(regular.options) &&
+            retry.serve_prefill_notice.find("host-available pressure retry")!=std::string::npos,
+            "8K starts with bounded host headroom and the same arithmetic under host pressure");
+        auto explicit_margin=eight_k;
+        explicit_margin.options.known_prefill_headroom_explicit=true;
+        explicit_margin.options.known_prefill_host_headroom=4*gib_bytes;
+        expect(!resolve(explicit_margin,pressured).options.known_prefix_prefill_rows,
+            "8K pressure never borrows explicitly reserved headroom");
+        auto gtt_tight=pressured;
+        gtt_tight.gtt_limit=1U; gtt_tight.gtt_used=0U;
+        expect(!resolve(eight_k,gtt_tight).options.known_prefix_prefill_rows,
+            "8K pressure retry cannot bypass GTT capacity");
+        pressured.available=peak-3*gib_bytes-1U;
+        expect(!resolve(eight_k,pressured).options.known_prefix_prefill_rows,
+            "8K pressure retry refuses before allocation when the bounded owner cannot fit");
+    }
+    {
         auto low_args=args; low_args.emplace_back("--deploy-check");
         const auto low=resolve({parse(low_args),request.environment},rejected);
         expect(low.options.deploy_check && low.options.print_effective_config && low.options.deployment_spec &&
@@ -1409,8 +1477,10 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
             "elastic session sizing preserves margin, UMA limit, slot policy and cache provenance");
         auto cached=request; cached.options.prefix_cache_host_bytes=gib_bytes;
         const auto with_cache=resolve(cached,observed);
-        expect(with_cache.options.session_ram_bytes==*observed.available-
-            with_cache.host_compilation.at("serve_committed_host_peak_bytes") &&
+        // The owner is admitted on OFF terms (same committed peak); the payload is charged beside the session RAM.
+        expect(with_cache.host_compilation.at("serve_committed_host_peak_bytes")==committed &&
+            with_cache.host_compilation.at("serve_prefix_cache_host_bytes")==gib_bytes &&
+            with_cache.options.session_ram_bytes==*observed.available-committed-gib_bytes &&
             plain.options.session_ram_bytes-with_cache.options.session_ram_bytes==gib_bytes,
             "explicit prefix payload is charged exactly once before elastic session RAM");
         auto exact=observed; exact.available=committed;
@@ -1757,8 +1827,9 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
             o.prefix_cache_host_bytes=r.options.prefix_cache_host_bytes;
             o.prefix_cache_staging_bytes=r.options.prefix_cache_staging_bytes;
             const auto e=qwen_prefill_external_memory(o,model);
+            // The cache payload is not a base-owner term (cache ON == OFF owner); its certified staging is.
             return (device?7*gib_bytes:8*gib_bytes+8192U)+(device?e.device:e.host)+
-                o.prefix_cache_host_bytes+qwen_http_batch_staging_reserve(o,model,layout);
+                qwen_http_batch_staging_reserve(o,model,layout);
         };
         const auto boundary=need(4096,gtt)+(need(8192,gtt)-need(4096,gtt))/2U;
         real_memory.available=gtt?128*gib_bytes:boundary;
@@ -7432,12 +7503,261 @@ int main(int argc, char** arguments) {
             expect(!apply_automatic_cache_fit(o,fit),"no other runner admits even the exact single identity");
         }
         {
+            const auto parsed=parse({"decoder","MODEL","1","--prefix-cache","contract"});
+            expect(parsed.prefix_cache_contract && parsed.prefix_cache && !parsed.route_owned,
+                "contract mode is operational, not a numerical route selector");
+            for (const auto runner : {CacheRunner::single_mtp, CacheRunner::batch_mtp, CacheRunner::cli}) {
+                for (const auto context : {1024U,2048U,4096U,8192U,16384U,32768U,65536U,131072U,262144U,524288U}) {
+                    auto o=candidate();
+                    o.context_tokens=context;
+                    o.prefix_cache_contract=true;
+                    o.known_prefix_window=o.known_prefix_full_rows=true;
+                    o.known_prefix_output_policy=strix::KnownWindowOutputPolicy::terminal_row;
+                    o.generate_tokens=1;
+                    o.supplied_options.insert("--prefix-cache");
+                    if (runner==CacheRunner::cli) {o.http_serve=false; o.prefix_cache_dir="fixture";}
+                    const auto slots=runner==CacheRunner::batch_mtp?4U:1U;
+                    resolve_session_defaults(o,model,{},128*gib_bytes);
+                    resolve_prefix_defaults(o,model,{},128*gib_bytes);
+                    finalize_cache_family(o,runner,slots);
+                    expect(o.cache_activation->contract_admitted && !o.cache_activation->automatic_qualified &&
+                        !o.cache_activation->prefix && o.cache_activation->context_off==context &&
+                        o.cache_activation->slots_off==slots,"route admission is independent of context and release rows");
+                    expect(o.cache_activation->chain_floor && o.prefix_cache_block_rows==qwen_row_class_grid,
+                        "contract fits one full chain and resolves the sub-T grid on every tiled MTP runner");
+                    auto observed=fit;
+                    observed.context_off=observed.context=context;
+                    observed.slots_off=observed.slots=slots;
+                    expect(apply_automatic_cache_fit(o,observed) &&
+                        o.cache_activation->cert_effective==(runner==CacheRunner::batch_mtp?1U:0U),
+                        "contract mode uses the post-residency fit and only enables the L0 proof");
+                }
+            }
+            // Explicit L1 under the contract: admitted on the batch runner, kept through the post-residency fit and
+            // executed as L1 (grouped / cohort suffix restore) with the prompt-group scheduler kept; capture-only stays a
+            // cold diagnostic route.
+            for (const unsigned cert : {3U, 2U}) {
+                auto o=candidate();
+                o.context_tokens=8192;
+                o.prefix_cache_contract=true;
+                o.known_prefix_window=o.known_prefix_full_rows=true;
+                o.known_prefix_output_policy=strix::KnownWindowOutputPolicy::terminal_row;
+                o.generate_tokens=1;
+                o.supplied_options.insert("--prefix-cache");
+                o.supplied_options.insert("--prefix-batch-cert");
+                o.prefix_batch_cert=cert;
+                resolve_session_defaults(o,model,{},128*gib_bytes);
+                resolve_prefix_defaults(o,model,{},128*gib_bytes);
+                finalize_cache_family(o,CacheRunner::batch_mtp,4);
+                if (cert==2U) {
+                    expect(!o.cache_activation->contract_admitted && o.cache_activation->reason=="cache-batch-mode-unavailable",
+                        "contract capture-only remains a cold path");
+                    continue;
+                }
+                expect(o.cache_activation->contract_admitted && o.cache_activation->cert_requested==3U && !o.batch_cache_solo,
+                    "contract admits explicit L1 and keeps the prompt-group scheduler");
+                auto observed=fit;
+                observed.context_off=observed.context=8192;
+                observed.slots_off=observed.slots=4;
+                auto refused=o;
+                refused.cache_activation=std::make_shared<CachePolicyActivation>(*o.cache_activation);
+                auto pressure=observed;pressure.A=0;
+                expect(!apply_automatic_cache_fit(refused,pressure) && !refused.cache_activation->cert_effective &&
+                    !prefix_batch_cert_execution_mode(refused),"a budget refusal leaves no L1 execution");
+                expect(apply_automatic_cache_fit(o,observed) && o.cache_activation->cert_effective==3U &&
+                    prefix_batch_cert_execution_mode(o)==3U && std::string(prefix_batch_cert_mode_name(o))=="l1",
+                    "contract + l1 executes L1 after the shared fit");
+            }
+            for (const auto tier : {qwen::profile::Name::standard, qwen::profile::Name::fast, qwen::profile::Name::turbo}) {
+                auto adaptive=candidate();
+                adaptive.product_profile.profile=tier;
+                adaptive.prefix_cache_contract=true;
+                adaptive.known_prefix_window=adaptive.known_prefix_full_rows=true;
+                adaptive.known_prefix_output_policy=strix::KnownWindowOutputPolicy::terminal_row;
+                adaptive.generate_tokens=1;
+                adaptive.mtp.draft_vocab="distill-g-subset";
+                adaptive.mtp.draft_context_vocab=0;
+                adaptive.mtp.draft_q4=false;
+                adaptive.session_cache=true;
+                adaptive.supplied_options.insert("--prefix-cache");
+                resolve_session_defaults(adaptive,model,{},128*gib_bytes);
+                resolve_prefix_defaults(adaptive,model,{},128*gib_bytes);
+                finalize_cache_family(adaptive,CacheRunner::single_mtp,1);
+                auto pressure=fit;pressure.A=0;
+                expect(full_history_cache_sessions(adaptive) && !adaptive.session_management_requested &&
+                    !adaptive.session_mtp_fixed && adaptive.mtp.candidate_depth==7 && adaptive.cache_activation->contract_admitted,
+                    "named full-history turns use the ordinary reduced-vocabulary MTP owner in every tier");
+                expect(!apply_automatic_cache_fit(adaptive,pressure) && full_history_cache_sessions(adaptive) &&
+                    cache_contract_miss_reason(adaptive)=="insufficient-host-headroom",
+                    "a named turn still runs cold after a budget refusal");
+                resolve_session_defaults(adaptive,model,{{"STRIX_SESSION_CACHE","0"}},128*gib_bytes);
+                expect(!full_history_cache_sessions(adaptive),"the session OFF control wins in contract mode");
+            }
+        }
+        {
+            // One resolver: the CLI MTP contract owner resolves exactly the activation HTTP single MTP does.
+            const auto contract=[&](CacheRunner runner) {
+                auto o=candidate();
+                o.prefix_cache_contract=true;
+                o.known_prefix_window=o.known_prefix_full_rows=true;
+                o.known_prefix_output_policy=strix::KnownWindowOutputPolicy::terminal_row;
+                o.generate_tokens=1;
+                o.supplied_options.insert("--prefix-cache");
+                if(runner==CacheRunner::cli) {o.http_serve=false; o.prefix_cache_dir="fixture";}
+                resolve_session_defaults(o,model,{},128*gib_bytes);
+                resolve_prefix_defaults(o,model,{},128*gib_bytes);
+                finalize_cache_family(o,runner,1);
+                return o;
+            };
+            const auto http=contract(CacheRunner::single_mtp), cli=contract(CacheRunner::cli);
+            expect(http.cache_activation->contract_admitted && cli.cache_activation->contract_admitted &&
+                http.cache_activation->source==cli.cache_activation->source &&
+                http.cache_activation->family==cli.cache_activation->family &&
+                http.cache_activation->reason==cli.cache_activation->reason &&
+                http.prefix_cache_block_rows==cli.prefix_cache_block_rows,
+                "CLI MTP contract resolves the same activation as HTTP single MTP");
+            // T=2048: the sub-T row class gives a boundary strictly before the end of a 2048-row prompt.
+            expect(http.known_prefix_prefill_rows==2048U && http.prefix_cache_block_rows==qwen_row_class_grid &&
+                http.prefix_cache_block_rows<http.known_prefix_prefill_rows,
+                "contract T2048 uses the 128-row class so a boundary exists strictly before the end");
+            {   // Batch runner: contract binds the same 128-row class grid and the long-chain floor (opt-in only).
+                const auto batch=contract(CacheRunner::batch_mtp);
+                expect(batch.cache_activation->contract_admitted && batch.known_prefix_prefill_rows==2048U &&
+                    batch.prefix_cache_block_rows==qwen_row_class_grid && batch.cache_activation->chain_floor,
+                    "contract+batch at T2048 resolves block_rows 128 and the chain floor without explicit grid/bytes");
+                expect(http.cache_activation->chain_floor && cli.cache_activation->chain_floor,
+                    "every contract runner requests the long-chain floor");
+                // Explicit negatives stay explicit: an explicit grid is never overridden.
+                auto keep=candidate();
+                keep.prefix_cache_contract=true; keep.prefix_cache_block_rows=1024; keep.prefix_cache_block_rows_explicit=true;
+                keep.known_prefix_window=keep.known_prefix_full_rows=true;
+                keep.known_prefix_output_policy=strix::KnownWindowOutputPolicy::terminal_row;
+                keep.generate_tokens=1; keep.supplied_options.insert("--prefix-cache");
+                resolve_session_defaults(keep,model,{},128*gib_bytes);
+                resolve_prefix_defaults(keep,model,{},128*gib_bytes);
+                finalize_cache_family(keep,CacheRunner::batch_mtp,1);
+                expect(keep.prefix_cache_block_rows==1024,"explicit block rows win over the contract class grid");
+                // Pure rules: a T that is not a grid multiple, or no MTP, binds nothing.
+                expect(contract_class_grid_rows(true,false,2048,128)==128 && contract_class_grid_rows(true,false,2000,128)==0 &&
+                    contract_class_grid_rows(false,false,2048,128)==0 && contract_class_grid_rows(true,true,2048,128)==0,
+                    "contract grid binds only for MTP, non-explicit rows and a T on the grid");
+                // Legacy byte budget (1024 unit) keeps the class grid whenever the route can use it; plain batch refuses by unit.
+                expect(legacy_budget_block_rows(true,true,true,false,128)==128 && legacy_budget_block_rows(false,false,true,false,128)==128 &&
+                    legacy_budget_block_rows(true,false,true,false,128)==1024 && legacy_budget_block_rows(false,true,true,true,128)==1024,
+                    "legacy-budget unit keeps intermediate class points for contract/solo routes");
+                // Long chain receipt: retained when memory allows, named otherwise, explicit bytes never raised.
+                constexpr std::uint64_t chain=UINT64_C(8161)<<20; // ~7.97 GiB (256K chain)
+                expect(std::string(cache_chain_reason(chain,chain,false))=="chain-retained" &&
+                    std::string(cache_chain_reason(chain,UINT64_C(4)<<30,false))=="chain-exceeds-memory-fit" &&
+                    std::string(cache_chain_reason(chain,UINT64_C(1)<<30,true))=="chain-explicit-budget" &&
+                    std::string(cache_chain_reason(0,0,false)).empty(),"chain-floor receipt names its outcome");
+                expect(serve::automatic_cache_budget({},UINT64_C(64)<<30,UINT64_C(8)<<30,chain)==chain &&
+                    serve::automatic_cache_budget({},UINT64_C(64)<<30,UINT64_C(8)<<30,0)==(UINT64_C(4)<<30),
+                    "contract default budget retains the whole chain when memory fits; legacy 4 GiB without it");
+                // Session adaptive with an ID has no production owner: no row is qualified, the contract names its refusal.
+                for(const auto& qrow:automatic_session_route_qualifications)
+                    if(qrow.evidence_id=="QSC-ADAPTIVE-v1") expect(!qrow.qualified(),"QSC-ADAPTIVE-v1 stays an unqualified data row");
+                expect(!http.cache_activation->session && http.cache_activation->session_reason=="session-owner-unavailable",
+                    "contract session stays refused with a named reason (needs QSC receipts)");
+            }
+            // CLI MTP with the serial follow-up prompt list has no executor: it recomputes with a printed reason.
+            auto then=candidate();
+            then.http_serve=false; then.prefix_cache_contract=true; then.prefix_cache_then_prompts={"a.txt"};
+            then.known_prefix_window=then.known_prefix_full_rows=true;
+            then.known_prefix_output_policy=strix::KnownWindowOutputPolicy::terminal_row;
+            then.generate_tokens=1; then.supplied_options.insert("--prefix-cache");
+            resolve_session_defaults(then,model,{},128*gib_bytes);
+            resolve_prefix_defaults(then,model,{},128*gib_bytes);
+            finalize_cache_family(then,CacheRunner::cli,1);
+            // CLI MTP follow-ups run through the HTTP single runner's per-request path: same activation as HTTP.
+            expect(then.cache_activation->contract_admitted &&
+                then.cache_activation->source==http.cache_activation->source &&
+                then.cache_activation->family==http.cache_activation->family &&
+                then.cache_activation->reason==http.cache_activation->reason &&
+                then.prefix_cache_block_rows==http.prefix_cache_block_rows,
+                "CLI MTP then-prompt resolves the same activation as HTTP single MTP");
+            auto cold=then;
+            cold.prefix_cache_contract=false;
+            cold.prefix_cache=false;
+            apply_prefix_cache_environment(cold,[](const char*) { return std::optional<std::string_view>{}; });
+            validate_prefix_state_cache(cold);
+            expect(mtp_cli_cache_followups(cold) && !cold.prefix_cache_host_bytes && !cold.prefix_cache_inflight,
+                "CLI MTP cache OFF keeps the same follow-up loop without capture or restore");
+            {
+                auto then_http=then; then_http.http_serve=true;
+                bool refused=false;
+                try { validate_prefix_state_cache(then_http); } catch(const std::invalid_argument&) { refused=true; }
+                expect(refused,"MTP then-prompt stays a CLI single-request route (HTTP refuses it)");
+                auto then_cli=then; bool ok=true;
+                try { validate_prefix_state_cache(then_cli); } catch(const std::invalid_argument&) { ok=false; }
+                expect(ok,"CLI MTP then-prompt validates");
+            }
+            // Named but unqualified long-context rows decline with their evidence id and the kit command.
+            for(const auto& [tile,id]:{std::pair{8192U,"QPC-SINGLE-T8K-v1"},std::pair{16384U,"QPC-SINGLE-T16K-v1"}}) {
+                auto o=candidate();
+                o.context_tokens=65536; o.known_prefix_prefill_rows=tile;
+                resolve_session_defaults(o,model,{},128*gib_bytes);
+                resolve_prefix_defaults(o,model,{},128*gib_bytes);
+                finalize_cache_family(o,CacheRunner::single_mtp,1,row.identity);
+                const auto report=cache_activation_json(o);
+                expect(!o.cache_activation->automatic_qualified && o.cache_activation->evidence_id==id &&
+                    report.find("qualification_kit")!=nullptr &&
+                    report.find("qualification_kit")->as_string().find(id)!=std::string::npos &&
+                    report.find("qualification_kit")->as_string().find("long-cache-qual.sh")!=std::string::npos,
+                    "unqualified T8K/T16K rows decline naming evidence id and kit");
+            }
+        }
+        {
             auto o=candidate();o.tokens={1};
             auto batch=candidate(8);batch.tokens={1};
             expect(qsa_mtp_pool_decline(o)==nullptr && qsa_mtp_pool_decline(batch)==nullptr &&
                 ple_reclaim_inactive_reason(o,HipModelResidencyPolicy{},false)=="http-serving" &&
                 !mtp_prompt_phase_separation(o),
                 "QSA pool defaults on for single and batch HTTP; rolling PLE and phase retirement exclude default HTTP");
+        }
+        {
+            // CLI then-prompt turn loop == HTTP single MTP request: one QSA pool resolution, one sampler construction.
+            auto http_o=candidate();http_o.tokens={1};
+            auto cli_o=http_o;cli_o.http_serve=false;cli_o.http_batch_explicit=false;cli_o.prefix_cache_then_prompts={"a.txt"};
+            const char* http_pool=qsa_mtp_pool_decline(http_o);
+            const char* cli_pool=qsa_mtp_pool_decline(cli_o);
+            expect((http_pool==nullptr)==(cli_pool==nullptr) &&
+                (!http_pool || std::string_view(http_pool)==std::string_view(cli_pool)),
+                "CLI then-prompt loop resolves the same QSA MTP pool as HTTP single");
+            auto disk_o=cli_o;disk_o.prefix_cache_dir="cache";
+            expect(qsa_mtp_pool_decline(disk_o)!=nullptr,"disk prefix restore keeps the explicit pool opt-in");
+            auto sampled=cli_o;
+            sampled.mtp.sample_temperature=0.7;sampled.mtp.sample_top_p=0.9;sampled.mtp.sample_top_k=40;
+            sampled.mtp.sample_min_p=0.05;sampled.mtp.sample_seed=1234;
+            std::string cli_error,http_error;
+            const auto turn_a=make_cli_turn_sampler(sampled,cli_error);
+            const auto turn_b=make_cli_turn_sampler(sampled,cli_error);
+            serve::SamplingParameters wire;
+            wire.temperature=0.7;wire.top_p=0.9;wire.top_k=40;wire.min_p=0.05;wire.seed=1234;wire.seeded=true;
+            const auto served=make_http_mtp_sampler(wire,http_error,http_o);
+            expect(turn_a && turn_b && served && cli_error.empty() && http_error.empty() && turn_a!=turn_b,
+                "each CLI turn builds its own sampler object");
+            const auto same_policy=[](const TokenSampler& x,const TokenSampler& y) {
+                return x.policy().temperature==y.policy().temperature && x.policy().top_p==y.policy().top_p &&
+                    x.policy().top_k==y.policy().top_k && x.policy().min_p==y.policy().min_p &&
+                    x.policy().seed==y.policy().seed && x.policy().identity==y.policy().identity &&
+                    x.coupled()==y.coupled() && x.options().request_identity==y.options().request_identity;
+            };
+            expect(same_policy(*turn_a,*served) && same_policy(*turn_b,*served) && turn_a->policy().seed==1234U &&
+                turn_a->policy().top_k==40U,"CLI turn and HTTP single request build the identical sampler config");
+            auto greedy=cli_o;
+            expect(!make_cli_turn_sampler(greedy,cli_error) && cli_error.empty(),"temperature 0 builds no sampler");
+            // OFF control: an MTP run keeps its turns without a store; other routes drop them as before.
+            for(const bool mtp:{true,false}) {
+                auto off=cli_o;off.mtp.enabled=mtp;off.prefix_cache_then_prompts={"a.txt","b.txt"};
+                off.supplied_options.insert("--prefix-cache");
+                apply_prefix_cache_environment(off,[](const char*)->std::optional<std::string_view>{return std::nullopt;});
+                off.prefix_cache=false;off.prefix_cache_host_bytes=1U<<20U;
+                apply_prefix_cache_environment(off,[](const char*)->std::optional<std::string_view>{return std::nullopt;});
+                expect((off.prefix_cache_then_prompts.size()==(mtp?2U:0U)) && !prefix_state_cache_requested(off) &&
+                    off.prefix_cache_source=="off" && !off.prefix_cache_host_bytes,
+                    "OFF keeps the MTP turn count and requests no store");
+            }
         }
         for(const bool bundle_selected:{false,true}) {
             auto o=candidate();o.rotary=validate_qwen_rotary_request(2,true,524288,false);

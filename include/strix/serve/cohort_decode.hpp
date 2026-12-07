@@ -686,6 +686,7 @@ public:
     // length, pool reservation, ...); it is the only per-request data a follower rank receives, so a backend whose
     // prefill depends on the request reads it from here. Default: no-op.
     virtual void bind_lane(std::uint32_t lane, std::uint64_t request_id, std::span<const std::uint32_t> traits);
+    virtual void bind_cache_conversation(std::uint32_t, std::string_view, bool) {}
     // The lane's sampler (sampled requests only). At admission, after bind_lane and before restore / prefill, the
     // decoder hands the backend the TokenSampler it owns for the request; the object lives until release(lane). A
     // backend that samples inside its own forwards (the engine's device sampler on the prompt's final row and on each
@@ -889,6 +890,7 @@ struct CohortRequest {
     std::shared_ptr<const CohortTurn> turn = {};
     // Resident conversation policy may retain committed reply inputs. A job with incompatible lane state can opt out.
     bool retain_resident_reply = true;
+    std::string cache_conversation = {}; // label for backend prefix retention of a full-history request
 };
 
 struct CohortResult {

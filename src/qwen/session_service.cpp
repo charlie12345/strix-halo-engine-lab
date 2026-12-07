@@ -46,16 +46,19 @@ serve::Json inspect_http_options(const decode_cli::Options& options) {
     return out;
 }
 
-void bind_http_session_support(serve::ApiConfig& config, bool enabled) {
+void bind_http_session_support(serve::ApiConfig& config, bool enabled, bool full_history) {
     config.sessions_enabled = enabled;
-    config.capabilities_extra = [extra = std::move(config.capabilities_extra), enabled](serve::Json& out) {
+    config.full_history_sessions = !enabled && full_history;
+    config.capabilities_extra = [extra = std::move(config.capabilities_extra), enabled,
+                                 full_history = config.full_history_sessions](serve::Json& out) {
         if (extra) extra(out);
         auto cancellation = serve::Json::object();
         cancellation.set("client_disconnect", serve::Json(true));
         out.set("cancellation", std::move(cancellation));
-        out.set("session_resume", serve::Json(enabled));
+        out.set("session_resume", serve::Json(enabled || full_history));
+        if (full_history) out.set("session_resume_mode", serve::Json("full-history-prefix"));
     };
-    if (!enabled) config.validate_request = [](const serve::HttpRequest&, const serve::Json& body) {
+    if (!enabled && !config.full_history_sessions) config.validate_request = [](const serve::HttpRequest&, const serve::Json& body) {
         if (const auto* session = body.find("session"); session && !session->is_null())
             throw serve::RequestFieldError("session", "named session resume is disabled for this Qwen instance");
     };

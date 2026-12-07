@@ -182,6 +182,7 @@ struct GenerationJob {
     std::shared_ptr<const ConstraintSpec> constraint; // null: existing route; otherwise JSON and/or thinking selection
     CacheRetention cache_retention = CacheRetention::server_policy;
     std::string session_id;
+    std::string cache_conversation;
     std::vector<std::uint32_t> prompt;
     // Optional early admission: the prompt is still being tokenized. `prompt` holds the ids final so far (the first
     // chunk at least) and the session runtime appends the rest from here; it runs prefill only on ids it holds and

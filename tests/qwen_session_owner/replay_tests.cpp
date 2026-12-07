@@ -33,6 +33,7 @@ namespace strix { struct PrefixLookupTicket; }  // the binding forwards the prep
 namespace strix::decode_cli {
 namespace serve = strix::serve;
 static std::vector<std::string> events;
+static std::vector<std::string> conversations; // cache_conversation of every admitted batch request (non-empty only)
 static std::mutex* named_mutex = nullptr;
 static bool available(std::mutex& mutex) {
     return std::async(std::launch::async,[&] {
@@ -67,6 +68,7 @@ static void append_mtp_pool_receipt(serve::GenerationStats& s,const MtpServeResu
 struct MtpBatchRequest {
     std::shared_ptr<MtpConstraintRow> constraint;
     serve::CacheRetention cache_retention=serve::CacheRetention::server_policy;
+    std::string cache_conversation;
     std::vector<std::uint32_t> prompt, stop_tokens;
     std::uint32_t stable_prefix=0;
     std::optional<std::uint64_t> prefix_intermediate_limit;
@@ -132,6 +134,7 @@ struct MtpBatchRunner {
     }
     void set_service_admission(std::function<std::size_t()> q,AdmissionPump p) {queued=std::move(q);pump=std::move(p);}
     void admit(MtpBatchRequest r) {
+        if(!r.cache_conversation.empty())conversations.push_back(r.cache_conversation);
         if(check_mutex)CHECK(!available(mutex));
         if(fault==2) {if(unknown_error)throw 9;throw std::runtime_error(empty_error ? "" : "before admit failure");}
         const auto it=std::find_if(physical.begin(),physical.end(),[](const auto& s){return !s.active;});
@@ -230,12 +233,15 @@ static void admission_slot_growth(bool memory_refusal) {
     runner.slots_capacity=2;
     runner.check_mutex=true;
     runner.memory_refusal=memory_refusal;
-    const auto first=queue.submit(job(10,3));
+    conversations.clear();
+    auto history=job(10,3);history.cache_conversation="history";
+    const auto first=queue.submit(std::move(history));
     std::shared_ptr<serve::GenerationTicket> second, third;
     runner.arrivals=[&] { second=queue.submit(job(20)); third=queue.submit(job(30)); };
 #include "current_binding.inc"
     owner.run();
     CHECK(!failed && queue.snapshot().running==0 && queue.snapshot().queued==0);
+    CHECK(conversations==std::vector<std::string>{"history"}); // the batch binding forwards the job's conversation id
     const auto event=[&](std::string_view text) {
         const auto found=std::find(events.begin(),events.end(),text);
         CHECK(found!=events.end());

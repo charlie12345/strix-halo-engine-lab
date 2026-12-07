@@ -702,6 +702,7 @@ struct Options {
     std::uint64_t known_prefill_uma_budget = 0, known_prefill_host_headroom = 0;
     bool known_prefill_workspace_explicit = false, known_prefill_metadata_explicit = false;
     bool known_prefill_uma_explicit = false, known_prefill_headroom_explicit = false;
+    bool serve_prefill_host_pressure = false;
     std::uint64_t ple_cache_rows = 0, ple_cache_budget_bytes = 0;
     bool ple_cache_rows_explicit = false, ple_cache_budget_explicit = false;
     std::uint64_t serving_cache_entries = 0, serving_cache_snapshot_bytes = 0;
@@ -718,12 +719,13 @@ struct Options {
     std::function<void()> cache_readiness_recheck;
     // Automatic single-route admission, invoked with all ordinary owners resident.
     std::function<void()> cache_attach_ready, cache_attach_rollback;
-    unsigned prefix_batch_cert = 0; // 0 off, 1 strict L0, 2 capture-only, 3 unqualified L1 (capture only)
+    unsigned prefix_batch_cert = 0; // 0 off, 1 strict L0, 2 capture-only, 3 explicit unqualified L1 (also restores a grouped / cohort suffix that runs the cold units)
     // Batch restore admits only the solo suffix class (qwen_suffix_solo_class): no nested prompts, no prompt groups,
     // no prompt-window cohorts. resolve_batch_cache_scheduler finalizes this after HTTP slot admission.
     bool batch_cache_solo = false;
     std::string batch_cache_solo_reason = "not-batch";
     bool prefix_cache = true;
+    bool prefix_cache_contract = false;
     bool prefix_cache_inflight = true, prefix_cache_disk = true, prefix_cache_durable = true;
     bool prefix_fair_reclaim_idle = true; // Retention policy only; excluded from execution records.
     // Where the in-flight joining policy came from: default, cli, env, baseline or prefix-cache-off.
@@ -1574,7 +1576,14 @@ inline void validate_resolved_teacher_forced_score(const Options& options, std::
 
 [[nodiscard]] inline bool prefix_state_cache_requested(const Options& o) noexcept {
     return o.prefix_cache_host_bytes || !o.prefix_cache_dir.empty() || o.prefix_cache_disk_bytes_explicit ||
-        o.prefix_cache_every_explicit || !o.prefix_cache_then_prompts.empty();
+        o.prefix_cache_every_explicit || (o.prefix_cache && !o.prefix_cache_then_prompts.empty());
+}
+[[nodiscard]] inline bool mtp_cli_cache_followups(const Options& o) noexcept {
+    return !o.http_serve && o.mtp.enabled && !o.prefix_cache_then_prompts.empty();
+}
+[[nodiscard]] inline std::string_view cache_contract_miss_reason(const Options& o) {
+    return o.cache_activation->prefix ? std::string_view("prefix-no-compatible-checkpoint")
+                                      : std::string_view(o.cache_activation->reason);
 }
 
 // Persistent pooled index keys for eager serial decode (STRIX_QSA_DECODE_POOL, qpf2k::long_context_item_enabled policy):
@@ -1633,9 +1642,12 @@ inline void validate_resolved_teacher_forced_score(const Options& options, std::
     // the cohort cycle of concurrent slots scores each member from its own owner. Sessions, nested scheduling,
     // disk prefix restore and state import keep the explicit opt-in. YaRN HTTP (single route only) takes the
     // CLI's factor band, so the same request resolves the same pool route on both; YaRN batch slots keep the opt-in.
-    const bool qualified_http=o.http_serve && !o.session_live_control &&
+    // The CLI --prefix-cache-then-prompt turn loop (MTP) is that same per-request runner: it resolves the HTTP single
+    // route's pool. Its turns share one in-memory store (the restore hook invalidates the pool); disk restore stays opt-in.
+    const bool then_turn_loop=!o.http_serve && !o.prefix_cache_then_prompts.empty();
+    const bool qualified_http=(o.http_serve || then_turn_loop) && !o.session_live_control &&
         o.session_load.empty() && o.session_save.empty() && o.session_then_prompt.empty() && !o.session_mtp_fixed &&
-        !o.session_management_requested && o.prefix_cache_dir.empty() && o.prefix_cache_then_prompts.empty() &&
+        !o.session_management_requested && o.prefix_cache_dir.empty() &&
         o.serving_prefix_files.empty() && !o.rtx_state_import && !o.prefix_cache_roundtrip &&
         o.mtp.sample_repeats==1U && (o.http_batch ? o.rotary.mode()!=RotaryMode::yarn : qualified_rotary);
     const char* explicit_on=::strix::levers::raw("STRIX_QSA_MTP_POOL");
@@ -1684,8 +1696,16 @@ inline void validate_resolved_teacher_forced_score(const Options& options, std::
 // The prefix state cache restores and captures whole tiled blocks: it runs only on the tiled
 // known-prefix prefill (full rows, a terminal head for generation) of an ordinary request.
 inline void validate_prefix_state_cache(const Options& o) {
-    if (!prefix_state_cache_requested(o)) return;
-    if (!o.prefix_cache_host_bytes)
+    // Contract mode validates the optional owner after the cold route is resolved.
+    // MTP follow-ups run on the CLI single-request route through the HTTP single runner's per-request path
+    // (also as the OFF control, which keeps the same turns without a store).
+    if (!o.prefix_cache_then_prompts.empty() && o.mtp.enabled &&
+        (o.http_serve || !o.mtp.cohort.empty() || o.session_management_requested || o.session_mtp_fixed))
+        throw std::invalid_argument("MTP --prefix-cache-then-prompt runs on the CLI single-request route only");
+    if (o.prefix_cache_then_prompts.size() > 64U)
+        throw std::invalid_argument("at most 64 --prefix-cache-then-prompt requests");
+    if ((o.prefix_cache_contract && o.prefix_cache_then_prompts.empty()) || !prefix_state_cache_requested(o)) return;
+    if (!o.prefix_cache_host_bytes && !o.prefix_cache_contract && (o.prefix_cache || !mtp_cli_cache_followups(o)))
         throw std::invalid_argument("prefix state cache options require a positive --prefix-cache-host-bytes");
     if (!o.known_prefix_window || !o.known_prefix_full_rows || !o.known_prefix_prefill_rows)
         throw std::invalid_argument("prefix state cache requires the tiled known-prefix prefill "
@@ -1698,16 +1718,12 @@ inline void validate_prefix_state_cache(const Options& o) {
             "lookup, serving, recording, reference, logprob or scalar-output modes");
     if (o.prefix_cache_disk_bytes_explicit && o.prefix_cache_dir.empty())
         throw std::invalid_argument("--prefix-cache-disk-bytes requires --prefix-cache-dir");
-    if (o.prefix_cache_block_rows && (!o.prefix_cache_host_bytes || o.prefix_cache_block_rows % 8U ||
+    if (o.prefix_cache_block_rows && ((!o.prefix_cache_host_bytes && !o.prefix_cache_contract) || o.prefix_cache_block_rows % 8U ||
         o.known_prefix_prefill_rows % o.prefix_cache_block_rows))
         throw std::invalid_argument("--prefix-cache-block-rows needs the prefix cache and a multiple of 8 dividing --known-prefix-prefill-rows");
     const std::uint64_t cache_unit = o.prefix_cache_block_rows ? o.prefix_cache_block_rows : o.known_prefix_prefill_rows;
     if (o.prefix_cache_every_explicit && (!o.prefix_cache_every || o.prefix_cache_every % cache_unit))
         throw std::invalid_argument("--prefix-cache-every must be a positive multiple of --known-prefix-prefill-rows (or of --prefix-cache-block-rows)");
-    if (!o.prefix_cache_then_prompts.empty() && o.mtp.enabled)
-        throw std::invalid_argument("--prefix-cache-then-prompt runs on the serial-decode tiled route only");
-    if (o.prefix_cache_then_prompts.size() > 64U)
-        throw std::invalid_argument("at most 64 --prefix-cache-then-prompt requests");
 }
 
 inline constexpr const char* release_manifest_mode_error =
@@ -1818,6 +1834,20 @@ inline void resolve_http_route(Options& o) {
 [[nodiscard]] inline std::shared_ptr<TokenSampler> make_http_mtp_sampler(const serve::SamplingParameters& s, std::string& error,
                                                                          const Options& o) {
     return serve::make_job_sampler(s, error, o.mtp.sampler_options);
+}
+
+// The command line's sampling settings as one request's sampling fields (the seed is the CLI seed, every turn).
+[[nodiscard]] inline serve::SamplingParameters mtp_cli_sampling_parameters(const MtpCliOptions& m) noexcept {
+    serve::SamplingParameters s;
+    s.temperature = m.sample_temperature; s.top_p = m.sample_top_p; s.top_k = m.sample_top_k;
+    s.min_p = m.sample_min_p; s.seed = m.sample_seed; s.seeded = true;
+    return s;
+}
+
+// One turn of the CLI --prefix-cache-then-prompt loop: its own request sampler through the HTTP single runner's
+// constructor (make_http_mtp_sampler), null at temperature 0. Never shared between turns.
+[[nodiscard]] inline std::shared_ptr<TokenSampler> make_cli_turn_sampler(const Options& o, std::string& error) {
+    return make_http_mtp_sampler(mtp_cli_sampling_parameters(o.mtp), error, o);
 }
 
 // --serve-route auto (the default): batched HTTP serving runs the cohort route (same ids as the private route for
@@ -2644,7 +2674,8 @@ inline bool cache_startup_observer_required(const Options& o, bool import_export
 }
 inline bool automatic_cache_work(const Options& o) {
     const auto& a=*o.cache_activation;
-    return a.automatic_path && a.automatic_qualified && a.prefix_requested && a.suppression.empty();
+    return a.automatic_path && (a.automatic_qualified || a.contract_admitted) &&
+        a.prefix_requested && a.suppression.empty();
 }
 inline bool operational_session_option(std::string_view flag) {
     flag = flag.substr(0, flag.find('='));
@@ -2691,9 +2722,10 @@ inline void apply_prefix_cache_environment(Options& o, Lookup lookup) {
     if(o.baseline) o.prefix_batch_cert=0;
     if (!o.supplied_options.contains("--prefix-cache")) {
         if (const auto v = lookup("STRIX_PREFIX_CACHE")) {
-            if (*v != "0" && *v != "1" && *v != "on" && *v != "off")
-                throw std::invalid_argument("STRIX_PREFIX_CACHE requires 0|1|on|off");
-            o.prefix_cache = *v == "1" || *v == "on";
+            if (*v != "0" && *v != "1" && *v != "on" && *v != "off" && *v != "contract")
+                throw std::invalid_argument("STRIX_PREFIX_CACHE requires 0|1|on|off|contract");
+            o.prefix_cache_contract = *v == "contract";
+            o.prefix_cache = *v == "1" || *v == "on" || o.prefix_cache_contract;
         }
     }
     if (!o.supplied_options.contains("--prefix-cache-retention"))
@@ -2712,7 +2744,9 @@ inline void apply_prefix_cache_environment(Options& o, Lookup lookup) {
         o.prefix_cache_inflight=false; o.prefix_cache_inflight_source="prefix-cache-off";
         o.prefix_cache_host_bytes = 0; o.prefix_cache_dir.clear(); o.prefix_cache_block_rows = 0;
         o.prefix_cache_disk_bytes_explicit = false; o.prefix_cache_every_explicit = false;
-        o.prefix_cache_then_prompts.clear();
+        // The OFF control keeps the turn list of a CLI MTP run: the same turns run without a store. Other routes
+        // have no cache-less turn loop and drop the list.
+        if (!mtp_cli_cache_followups(o)) o.prefix_cache_then_prompts.clear();
         o.prefix_cache_source = "off"; o.prefix_cache_reason = "disabled";
     }
 }
@@ -3887,8 +3921,10 @@ inline Options parse_options(
             if (++index >= argc) throw std::invalid_argument("missing prefix cache option value");
             const std::string value = argv[index];
             if (argument == "--prefix-cache") {
-                if (value != "on" && value != "off") throw std::invalid_argument("--prefix-cache requires on|off");
-                options.prefix_cache = value == "on";
+                if (value != "on" && value != "off" && value != "contract")
+                    throw std::invalid_argument("--prefix-cache requires on|off|contract");
+                options.prefix_cache_contract = value == "contract";
+                options.prefix_cache = value != "off";
             } else if(argument=="--prefix-cache-retention") {
                 if (value != "fair" && value != "lru") throw std::invalid_argument("--prefix-cache-retention requires fair|lru");
                 options.prefix_cache_retention = value;

@@ -4,6 +4,7 @@
 #include "session_replay/legacy_reference.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
+#include "strix/serve/request_fields.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -72,6 +73,36 @@ void check_http_capabilities() {
             CHECK(queue.snapshot().queued == 0);
         }
     }
+    sv::GenerationQueue queue;
+    sv::ApiConfig config;
+    config.sampling_policy="sample";
+    config.prepare_chat=[](const sv::Json&) { sv::ApiChatPrompt prompt; prompt.tokens={0}; return prompt; };
+    qwen::bind_http_session_support(config, false, true);
+    unsigned ordinary_turns=0;
+    config.prepare_job=[&](const sv::HttpRequest&,const sv::Json&,sv::GenerationJob& job) {
+        CHECK(job.session.empty() && job.session_id.empty() && job.cache_conversation=="parked");
+        CHECK(!job.prompt.empty() && job.sampling.temperature>0.0);
+        ++ordinary_turns;
+        throw sv::RequestFieldError("fixture", "ordinary turn observed");
+    };
+    sv::ApiService api(config,tokenizer,queue,128,true);
+    sv::HttpRequest caps;
+    caps.method="GET"; caps.path="/v1/capabilities";
+    Writer advertised;
+    api.handle(caps,advertised);
+    const auto document=sv::parse_json(advertised.body);
+    CHECK(document.find("session_resume")->as_bool());
+    CHECK(document.find("session_resume_mode")->as_string()=="full-history-prefix");
+    sv::HttpRequest chat;
+    chat.method="POST"; chat.path="/v1/chat/completions";
+    chat.body=R"({"messages":[{"role":"user","content":"A"}],"max_tokens":1,"session":"parked","temperature":0.7})";
+    Writer valid;
+    api.handle(chat,valid);
+    CHECK(ordinary_turns==1 && valid.body.find("ordinary turn observed")!=std::string::npos);
+    chat.body=R"({"messages":[{"role":"user","content":"A"}],"max_tokens":1,"session":"bad/id"})";
+    Writer invalid;
+    api.handle(chat,invalid);
+    CHECK(ordinary_turns==1 && invalid.status==400 && invalid.body.find("invalid session id")!=std::string::npos);
 }
 
 class NativeFixture final : public sv::SessionService {

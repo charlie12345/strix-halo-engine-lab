@@ -18,6 +18,37 @@ to cache-off execution under the same configuration, as required by the qualific
 Other automatic configurations decline with a named reason and execute exactly as with
 the cache off. Explicit `--prefix-cache-host-bytes N` retains its existing behavior.
 
+### Opt-in Qwen runtime contract
+
+`--prefix-cache contract` (or `STRIX_PREFIX_CACHE=contract`) tries the existing
+tiled cache on the resolved runner. The same setting works with the CLI and
+`--http-serve`. For CLI reuse across invocations, give both runs the same
+`--prefix-cache-dir DIR` and execution configuration. Tiled CLI supports
+`--prefix-cache-then-prompt FILE` for another prompt in the same process. With
+MTP, the follow-up loop also accepts `--prefix-cache off` for a cold comparison.
+The contract fit can retain a full-context chain when available memory covers
+the chain and the native owners. Use `--prefix-cache-host-bytes N` to request
+a specific budget for that fit.
+
+The runtime key binds loaded model and pack bytes, effective arithmetic, state
+geometry, tier and runner. The MTP binding adds predictor state and its
+numerical identity. Each candidate still needs the producer and continuation
+proof for the actual prompt. A miss runs the cold plan. A recoverable restore
+submission failure drains the submitted DMA and resets the lane before cold
+prefill. Startup and per-request receipts expose the refusal.
+
+Tiled MTP uses a 128-row checkpoint grid in contract mode when it divides T.
+Sub-T reuse requires a certified boundary strictly before the consumer's last
+prompt row. Batch attempts retain the L0 solo-suffix restriction and the existing
+scheduler. The certified AUTO row still controls the default.
+
+A server using the opt-in contract accepts `session` as a retention key for
+requests carrying their full conversation history. The ordinary MTP path keeps
+its configured vocabulary and adaptive draft policy. `/v1/capabilities` reports
+`session_resume_mode` as `full-history-prefix`. Use `--session-cache off` to
+disable named turns. Named turns recompute from the submitted history if no
+compatible checkpoint fits.
+
 It runs on the tiled known-prefix prefill
 (`--known-prefix-window --known-prefix-full-rows --known-prefix-prefill-rows T`), with serial
 greedy decode or with MTP decode (see [MTP](#mtp)). Every other route rejects the options.
@@ -465,6 +496,16 @@ availability A, the shared host budget is:
 B = align_down(min(4 GiB, floor(A / 16), saturating_sub(A, reserve)), 4096)
 ```
 
+B never sits below one full-context chain C (the per-position rows times the context plus the
+fixed state of two checkpoints), bounded by what is left after the reserve:
+`B = align_down(max(rule, min(C, saturating_sub(A, reserve))), 4096)`. A smaller B could never hold
+the deepest boundaries of a context-length prompt (at 256K, C is about 7.6 GiB on Qwen3.8 FAST + MTP;
+the 4 GiB rule keeps at most about 139K positions). Where C fits under the rule nothing changes.
+This only changes retention, never a result. The single tiled-MTP families the plain server resolves
+at long context (T8192, and automatic T16384 from 32,768 rows) are pending rows
+(`QPC-SINGLE-T8K-v1`, `QPC-SINGLE-T16K-v1`, contexts up to 262,144): they decline as
+`family-unqualified` and name the candidate until their node receipt qualifies them.
+
 The reserve covers protected host headroom, remaining cache-off commitments (including
 lazy slots), bounded metadata/uncertainty and device snapshot staging. Fit also checks
 the shared UMA ceiling, device headroom and room for a complete checkpoint and its
@@ -653,9 +694,17 @@ that access does not qualify automatic reuse. `--prefix-batch-cert off` (or `0`)
 `--baseline` suppresses automatic admission.
 
 Explicit `--prefix-batch-cert l0` retains strict diagnostic L0 capture/restore;
-`capture` collects without restoring, and `l1` currently also captures only. These
+`capture` collects without restoring. Explicit `l1` captures as L0 does and also
+restores a slot whose suffix the scheduler may group (prompt groups) or cohort
+(prompt windows): the resumed plan from the checkpoint must issue exactly the units
+of that slot's cold plan (`qwen_l1_batch_suffix`), and the scheduler runs a grouped
+unit with the per-row arithmetic of the unit alone, so grouping is scheduling only.
+A nested suffix is still refused. `lane_prompt_group` cohorts admit their L1 restores
+through the one-fence cohort restore (`cohort_restore_allowed`); in-flight joining
+stays strict L0. `--prefix-cache contract` accepts `l0` (default) and `l1`. These
 explicit modes require the existing resolved RAM budget. L1 and automatic batch
-qualification remain false; no batch family is promoted by single-runner qualification.
+qualification remain false (automatic selection keeps L0); no batch family is
+promoted by single-runner qualification.
 
 `cache_policy.batch_certification` in inspection, startup and runtime metadata reports
 requested `policy`, `effective`, `reason`, `l1_qualified` and `automatic_qualified`.

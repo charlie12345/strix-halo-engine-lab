@@ -182,6 +182,9 @@ public:
         st.image = image_of_ ? image_of_(request_id) : nullptr;
         if (!st.image) throw std::invalid_argument("cohort backend: an image request without its image prompt");
     }
+    void bind_cache_conversation(std::uint32_t lane, std::string_view id, bool retain) override {
+        state_.at(lane).conversation = {std::string(id), retain ? serve::CacheRetention::server_policy : serve::CacheRetention::no_store};
+    }
 
     [[nodiscard]] bool prefill_emits_first() const override { return true; }
     // Phase-program co-forward (serve::PhaseProgram): a prompt runs as its lone tiled run (prefill_scoped) and the
@@ -203,7 +206,7 @@ public:
                 st.open = false;
                 st.handed = 0;
                 st.ended = false;
-                runner_.lane_prompt_begin(lane, st.prompt, st.sampler, st.constraint);
+                runner_.lane_prompt_begin(lane, st.prompt, st.sampler, st.constraint, {}, st.conversation);
             }
             if (st.handed + tokens.size() > st.prompt.size() || (scope.final && st.handed + tokens.size() != st.prompt.size()) ||
                 !std::equal(tokens.begin(), tokens.end(), st.prompt.begin() + static_cast<std::ptrdiff_t>(st.handed)))
@@ -242,7 +245,7 @@ public:
         if (st.prompt.size() != prompt_tokens) throw std::logic_error("cohort backend: prompt slices exceed the prompt");
         if (trace()) std::fprintf(stderr, "cohort backend: lane %u prompt %zu rows\n", lane, st.prompt.size());
         try {
-            runner_.lane_prompt(lane, st.prompt, st.sampler, st.constraint, st.image);
+            runner_.lane_prompt(lane, st.prompt, st.sampler, st.constraint, st.image, st.conversation);
         } catch (...) {
             report("prefill");
             throw;
@@ -278,19 +281,22 @@ public:
         std::vector<std::shared_ptr<TokenSampler>> samplers;
         std::vector<std::shared_ptr<MtpConstraintRow>> constraints;
         std::vector<std::shared_ptr<HipImagePrompt>> images;
+        std::vector<MtpCacheConversation> conversations;
         bool any_image = false;
         for (const auto i : indices) {
             prompts.emplace_back(state_[i].prompt);
             samplers.push_back(state_[i].sampler);
             constraints.push_back(state_[i].constraint);
             images.push_back(state_[i].image);
+            conversations.push_back(state_[i].conversation);
             any_image = any_image || static_cast<bool>(state_[i].image);
         }
         if (trace()) std::fprintf(stderr, "cohort backend: prompt group of %zu lanes\n", indices.size());
         guarded("prefill_group", [&] {
             runner_.lane_prompt_group(indices, prompts, samplers, constraints,
                                       any_image ? std::span<const std::shared_ptr<HipImagePrompt>>(images)
-                                                : std::span<const std::shared_ptr<HipImagePrompt>>{});
+                                                : std::span<const std::shared_ptr<HipImagePrompt>>{},
+                                      conversations);
         });
         for (const auto i : indices) lane_ready(static_cast<std::uint32_t>(i));
     }
@@ -766,6 +772,7 @@ private:
 public:
     void release(std::uint32_t lane) override {
         auto& st = state_.at(lane);
+        st.conversation = {};
         st.open = false;  // an open draft cycle ends with the request's greedy runtime
         st.stepped = false;  // a prompt released between its pieces: the runner cancels it at the unit boundary
         st.ended = false;
@@ -807,6 +814,7 @@ private:
         std::uint32_t selected = 0;                 // rows the last verify's selection decided
         std::string refusal;                        // its refusal (no row decided)
         std::shared_ptr<HipImagePrompt> image;      // the request's image prompt (bind_lane; null = text)
+        MtpCacheConversation conversation;
     };
 
     // The pass plan of the shared lanes (group index, prefix-owner rows), as the engine's budget cohorts plan one

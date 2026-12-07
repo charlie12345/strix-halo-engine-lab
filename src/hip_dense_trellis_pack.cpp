@@ -98,7 +98,8 @@ std::shared_ptr<const HipDenseTrellisPack> load_hip_dense_trellis_pack(const std
     auto& state = *pack->impl;
     state.geometry = geometry;
     state.mapped = std::make_shared<const MappedModelFile>(MappedModelFile::open_read_only(path, "dense-trellis-pack", generations));
-    pack->sha256 = model_content_identity_hex(state.mapped->file_sha256());
+    pack->content = state.mapped->file_sha256();
+    pack->sha256 = model_content_identity_hex(pack->content);
     require(pack->sha256 == dense_trellis_g1_pack_sha256, "dense trellis pack bytes differ from the selected G1 artifact");
     const auto manifest = build_model_manifest(info);
     require(manifest.tensors.size() == geometry.pack_tensors(), "dense trellis G1 requires one tensor triple per model block");

@@ -20,6 +20,7 @@
 #include "strix/profile/all_on_engaged.hpp"
 #include "strix/profile/decline.hpp"
 #include <iostream>
+#include "strix/serve/owner_admission.hpp"
 #include "hip_decode_options.hpp"
 #include "qwen_tiled_prompt_plan.hpp"
 #include "known_prefill_reservation.hpp"
@@ -140,6 +141,9 @@ struct EffectiveConfig {
     std::string arithmetic_fallback;
     std::string tile_fallback;
     std::string serve_prefill_notice;
+    // Set when automatic base-owner admission found no fitting owner: the startup refusal, with the per-term receipt of
+    // every candidate. Empty when an owner was admitted or the route was configured explicitly.
+    std::string serve_prefill_refusal;
     // Present only when T16384 is tried; older/smaller-route receipts stay frozen.
     std::optional<OptionSource> t16k_policy_source;
     std::string error;
@@ -503,6 +507,8 @@ inline std::uint64_t prefill_rolling_owner_bytes(const Options& options, const M
 // requiring actual device allocations is resolved later and remains provisional.
 inline void validate_effective_startup(const EffectiveConfig& config) {
     require_effective_prefill_execution(config);
+    if (config.options.http_serve && !config.options.known_prefix_prefill_rows && !config.serve_prefill_refusal.empty())
+        throw std::invalid_argument(config.serve_prefill_refusal);
     validate_http_serve(config.options);
     if (!config.options.rtx_state_import_file.empty() &&
         (!config.options.known_prefix_window || !config.options.known_prefix_prefill_rows))
@@ -516,7 +522,8 @@ inline std::string deployment_startup_refusal(const EffectiveConfig& config) {
     try { validate_effective_startup(config); }
     catch (const std::exception& e) {
         if (config.options.http_serve && !config.options.known_prefix_prefill_rows &&
-            !config.serve_prefill_notice.empty()) return config.serve_prefill_notice;
+            !config.serve_prefill_notice.empty())
+            return config.serve_prefill_refusal.empty() ? config.serve_prefill_notice : config.serve_prefill_refusal;
         return e.what();
     }
     return {};
@@ -1651,10 +1658,12 @@ inline constexpr SessionRouteQualification prefix_auto_route_qualifications[] = 
     {"http-target", false}, {"http-mtp-fixed", false}, {"http-mtp-batch", false}
 };
 inline const char* prefix_batch_cert_mode_name(const Options& o) {
-    return o.prefix_batch_cert==1?"l0":o.prefix_batch_cert==2?"capture":"l1";
+    const auto mode=o.prefix_cache_contract?prefix_batch_cert_execution_mode(o):o.prefix_batch_cert;
+    return mode==1?"l0":mode==2?"capture":"l1";
 }
 inline bool prefix_batch_cert_active(const Options& o) {
-    return o.prefix_batch_cert && !o.baseline && ordinary_http_batch_slots(o) &&
+    const auto mode=o.prefix_cache_contract?prefix_batch_cert_execution_mode(o):o.prefix_batch_cert;
+    return mode && !o.baseline && ordinary_http_batch_slots(o) &&
         o.prefix_cache && o.prefix_cache_host_bytes;
 }
 // In-flight joining follows the prefix cache's own enablement: it is on by
@@ -1754,10 +1763,13 @@ inline void resolve_legacy_prefix_defaults(Options& o, const ModelContract& mode
     } catch (const std::exception&) { return off("memory-estimate-failed"); }
     o.prefix_cache_host_bytes=budget; o.prefix_cache_source="auto"; o.prefix_cache_reason="fitted-host-budget";
 }
+inline constexpr std::uint64_t serve_prefill_pressure_headroom = UINT64_C(1) << 30;
+
 inline bool try_serve_prefill_context(EffectiveConfig& result, const ModelContract& model,
     std::string_view content, const PrefillCapabilities& capabilities, const PrefillMemory& memory,
     const Environment& requested, const gguf::FileInfo& info, const ModelManifest& manifest,
-    std::uint64_t context, std::string& outcome, std::span<const prefill::MeasuredCallCost> call_costs) {
+    std::uint64_t context, std::string& outcome, std::span<const prefill::MeasuredCallCost> call_costs,
+    bool host_pressure = false) {
     constexpr std::uint64_t gib = UINT64_C(1) << 30U;
     auto& o = result.options;
     std::string attempts;
@@ -1794,6 +1806,7 @@ inline bool try_serve_prefill_context(EffectiveConfig& result, const ModelContra
         }
         auto candidate = o;
         candidate.context_tokens = context;
+        candidate.serve_prefill_host_pressure = host_pressure;
         if (!o.context_explicit && context != 8192U) candidate.unqualified_context = true;
         std::string fp16_declined, decode_declined;
         bool decode_adopted = false, governed_mtp_exclusion = false;
@@ -1890,7 +1903,8 @@ inline bool try_serve_prefill_context(EffectiveConfig& result, const ModelContra
         if (!candidate.known_prefill_metadata_explicit && !wide_owner) candidate.known_prefill_metadata_budget = gib;
         if (!candidate.known_prefill_workspace_explicit)
             candidate.known_prefill_workspace_budget = host_limit;
-        if (!candidate.known_prefill_headroom_explicit) candidate.known_prefill_host_headroom = 4*gib;
+        if (!candidate.known_prefill_headroom_explicit)
+            candidate.known_prefill_host_headroom = host_pressure ? serve_prefill_pressure_headroom : 4*gib;
         try {
             apply_default_known_prefill_tails(candidate);
             validate_known_prefill_options(candidate);
@@ -1930,7 +1944,9 @@ inline bool try_serve_prefill_context(EffectiveConfig& result, const ModelContra
             SerialSessionStateLayoutRequest state_request;
             state_request.context_tokens=candidate.context_tokens;
             state_request.recurrent_storage=candidate.gdn_recurrent_storage;
-            const auto staging=qwen_http_batch_staging_reserve(candidate,model,
+            // Contract staging is optional and fitted after the native owner is resident. The cache payload of every
+            // mode is never charged here (OFF terms, below); elastic session RAM charges it once (resolve_http_session_ram).
+            const auto staging=candidate.prefix_cache_contract ? 0U : qwen_http_batch_staging_reserve(candidate,model,
                 build_serial_session_state_layout(model,state_request));
             // Wide owners are admitted beside every resident slot; smaller owners keep their one-slot bound.
             const std::uint64_t slots = wide_owner ? std::max<std::uint64_t>(1U,candidate.http_batch) : 1U;
@@ -1940,9 +1956,12 @@ inline bool try_serve_prefill_context(EffectiveConfig& result, const ModelContra
             const auto extra_stacks = mul(slots - 1U,required.http_slot_retained);
             const auto future_host = add(staging,add(serving.shared_host,add(mul(slots,serving.slot_host),extra_stacks)));
             const auto future_device = add(staging,add(serving.shared_device,add(mul(slots,serving.slot_device),extra_stacks)));
+            // OFF terms only: the cache is fitted after residency from what is left (it can never lower the owner or
+            // the slots), so its payload is reported in the receipt and not charged to the base owner.
             const auto growth = add(scratch,add(required.metadata,add(required.runtime_payload,
-                add(future_host,add(candidate.prefix_cache_host_bytes,candidate.known_prefill_host_headroom)))));
+                add(future_host,candidate.known_prefill_host_headroom))));
             auto total = add(required.model_backing,add(required.state_d1,add(required.serial_scratch,add(required.external_host,growth))));
+            std::uint64_t table_steady=0;
             // Only registered backing replaced the full-file estimate; reserve its uncovered cache pages.
             const auto enabled=[&](const char* name) {
                 const auto it=result.environment.find(name);
@@ -1953,13 +1972,26 @@ inline bool try_serve_prefill_context(EffectiveConfig& result, const ModelContra
             const auto reserve=result.environment.find("STRIX_PLE_SERVE_RESERVE");
             if(!candidate.ple_paged && enabled("STRIX_PLE_WARM") && reserve!=result.environment.end() && !reserve->second.empty() && reserve->second[0]=='1')
                 if(const auto table=required.organization.find("target_file_backed_unregistered_bytes");table!=required.organization.end())
-                    { total=add(total,table->second); table_reserved=true; }
+                    { total=add(total,table->second); table_steady=table->second; table_reserved=true; }
             // A wide automatic owner must leave the file-backed table resident beside every requested slot:
             // without this bound one node at context 33,280 built 3 of 4 slots and re-read part of the table.
             // STRIX_QPF2K_T16K=1 asks for the owner explicitly and keeps the plain bound.
             if(wide_owner && !candidate.ple_paged && !table_reserved && !env_is(requested,"STRIX_QPF2K_T16K","1"))
                 if(const auto table=required.organization.find("target_file_backed_unregistered_bytes");table!=required.organization.end())
-                    total=add(total,table->second);
+                    { total=add(total,table->second); table_steady=table->second; }
+            // Load peak: setup staging and the shared sidecar. The warm pass of an unreserved file-backed table only
+            // reads clean, unregistered file pages (page cache, reclaimable before any OOM: admit_http_prefill_before_warm
+            // runs it after this boundary), so it is not a load term; a resident table is the steady term above
+            // (STRIX_PLE_SERVE_RESERVE=1 or a wide owner).
+            strix::serve::OwnerFitTerms terms;
+            terms.weights=add(required.model_backing,table_steady);
+            terms.kv=add(required.state_d1,required.serial_scratch);
+            terms.workspace=scratch; terms.metadata=required.metadata;
+            terms.staging=add(required.runtime_payload,staging);
+            terms.bridge=future_host-staging;
+            terms.external=required.external_host; terms.headroom=candidate.known_prefill_host_headroom;
+            terms.load_transient=add(required.runtime_payload,serving.shared_host);
+            terms.cache_requested=candidate.prefix_cache_host_bytes;
             const auto fit = [](const char* resource, std::uint64_t need, std::uint64_t limit) {
                 if (need > limit) throw std::runtime_error(std::string("memory:") + resource +
                     " needs " + std::to_string(need) + " bytes, limit " + std::to_string(limit));
@@ -1969,12 +2001,24 @@ inline bool try_serve_prefill_context(EffectiveConfig& result, const ModelContra
             if (candidate.known_prefill_workspace_explicit)
                 fit("workspace",arena,candidate.known_prefill_workspace_budget);
             fit("metadata",required.metadata,candidate.known_prefill_metadata_budget);
-            fit("host-available",total,*memory.available);
-            fit("UMA",total,candidate.known_prefill_uma_budget);
+            if (host_pressure) {
+                // This retry addresses a host shortage. The regular margin must have failed the
+                // host check, and the same owner must still fit its independent GTT and UMA caps.
+                const auto regular_margin = 4*gib;
+                if (candidate.known_prefill_host_headroom >= regular_margin ||
+                    add(total,regular_margin-candidate.known_prefill_host_headroom) <= *memory.available)
+                    throw std::runtime_error("memory:host-pressure-retry-not-applicable");
+            }
+            {
+                const auto host_fit=strix::serve::owner_fit(terms,std::min(*memory.available,candidate.known_prefill_uma_budget));
+                if (!host_fit.fits()) throw std::runtime_error(std::string("memory:") + host_fit.binding() +
+                    " needs " + std::to_string(host_fit.needed()) + " bytes, limit " + std::to_string(host_fit.limit) +
+                    strix::serve::format_owner_fit(terms,host_fit));
+            }
             fit("GTT-used",*memory.gtt_used,*memory.gtt_limit);
             const auto gtt_limit = *memory.gtt_limit - *memory.gtt_used;
             const auto device_total = add(required.device_base,add(required.external_device,add(scratch,
-                add(future_device,add(candidate.prefix_cache_host_bytes,candidate.known_prefill_host_headroom)))));
+                add(future_device,candidate.known_prefill_host_headroom))));
             fit("GTT-free",device_total,gtt_limit);
             // The compiler's limit is per arena. The other arenas and their
             // auxiliary allocations still occupy both pools concurrently.
@@ -2038,6 +2082,7 @@ inline bool try_serve_prefill_context(EffectiveConfig& result, const ModelContra
                 if (!kept.empty()) arithmetic += "; single-request defaults not taken: " + kept;
             } else arithmetic += "; prefill organization startup items only";
             outcome = "automatic T" + std::to_string(rows) + " context=" + std::to_string(context) +
+                (host_pressure ? "; host-available pressure retry; automatic headroom 1 GiB; file-backed warm skipped" : "") +
                 (measured ? "; measured-prefill-call-cost; " : "; ") + attempts + arithmetic;
             return true;
         } catch (const std::exception& error) {
@@ -2102,8 +2147,17 @@ inline void resolve_serve_prefill(EffectiveConfig& result, const ModelContract& 
     std::string attempts;
     for (const auto context : contexts) {
         std::string outcome;
-        if (try_serve_prefill_context(result, model, content, capabilities, memory, requested, info, manifest,
-                                      context, outcome, call_costs)) {
+        bool admitted=try_serve_prefill_context(result, model, content, capabilities, memory, requested, info, manifest,
+            context, outcome, call_costs);
+        if (!admitted && context==8192U && !o.known_prefill_headroom_explicit && !o.deployment_spec &&
+            !env_is(requested,"STRIX_PLE_SERVE_RESERVE","1") && !env_is(requested,"STRIX_PLE_WARM","1") &&
+            outcome.find(":memory:host-available")!=std::string::npos) {
+            std::string retry;
+            admitted=try_serve_prefill_context(result, model, content, capabilities, memory, requested, info, manifest,
+                context, retry, call_costs, true);
+            outcome=admitted ? retry+"; normal admission: "+outcome : outcome+"pressure retry: "+retry;
+        }
+        if (admitted) {
             if (!o.context_explicit) {
                 result.sources["--context"] = OptionSource::automatic;
                 if (o.unqualified_context) result.sources["--unqualified-context"] = OptionSource::automatic;
@@ -2114,6 +2168,13 @@ inline void resolve_serve_prefill(EffectiveConfig& result, const ModelContract& 
         attempts += outcome;
     }
     notice(attempts + "explicit tiled configuration required");
+    // A decision with a receipt, not a route requirement: the degradations the engine supports (context bands
+    // 32K/16K/8K unless --context is pinned, tile ladder unless a tile is pinned, one slot for a non-wide owner)
+    // were all evaluated by the one shared fit on OFF terms. Precision (KV format, arithmetic) is never changed.
+    result.serve_prefill_refusal = std::string("Qwen serve-prefill refused at startup: no tiled MTP owner fits; ") +
+        (o.context_explicit ? "context " + std::to_string(o.context_tokens) + " is pinned (not degraded); "
+                            : "context bands 32768/16384/8192 tried; ") +
+        "needed vs available per term follows; the process was not started to avoid an out-of-memory during load: " + attempts;
 }
 // Stage A is pure: no host budget estimate, device work or directory probes.
 inline std::string cache_defaults_suppression(const Options& o, const Environment& env) {
@@ -2146,6 +2207,12 @@ inline void resolve_session_defaults(Options& o, const ModelContract& model,
     a.suppression=cache_defaults_suppression(o,env);
     resolve_legacy_session_defaults(o,model,env,available);
     a.session=o.session_management_requested; a.session_reason=o.session_off_reason;
+}
+// Full-history requests can use the adaptive runner and the same prefix proof as a CLI follow-up.
+// Cache refusal does not disable the request shape or switch the drafter to the fixed diagnostic protocol.
+inline bool full_history_cache_sessions(const Options& o) {
+    return o.http_serve && o.prefix_cache_contract && o.cache_activation->session_requested &&
+        !o.session_mtp_fixed && !o.session_live_control && !o.session_management_requested;
 }
 // Use the deployment resolver's capped-elastic rule without changing the
 // selected HTTP route, its tile, or any explicit reservation/margin.
@@ -2185,7 +2252,11 @@ inline void resolve_http_session_ram(EffectiveConfig& result, const PrefillMemor
     if (!result.error.empty() || !o.http_serve || !o.known_prefix_prefill_rows || o.deployment_spec ||
         !memory.available || !result.host_compilation.contains("serve_committed_host_peak_bytes")) return;
     try {
-        fit_http_session_ram(o,result.host_compilation.at("serve_committed_host_peak_bytes"),
+        // The base owner is admitted on OFF terms (cache ON == OFF owner); the cache payload is elastic memory beside
+        // the session RAM, so it is charged exactly once here, before the session RAM takes what is left.
+        const auto cache_payload=o.prefix_cache_host_bytes;
+        result.host_compilation["serve_prefix_cache_host_bytes"]=cache_payload;
+        fit_http_session_ram(o,prefill_checked_add(result.host_compilation.at("serve_committed_host_peak_bytes"),cache_payload),
             std::min(*memory.available,o.known_prefill_uma_budget));
     } catch (const std::exception& e) { result.error=e.what(); }
 }
@@ -2206,7 +2277,10 @@ inline void resolve_batch_cache_scheduler(Options& o, const Environment& env,
     if(!o.http_serve || !o.mtp.enabled || o.http_batch<=1) {o.batch_cache_solo_reason="not-batch";return;}
     if(o.baseline || !cache_defaults_suppression(o,env).empty()) {o.batch_cache_solo_reason="suppressed";return;}
     auto& a=*o.cache_activation;
-    if(a.automatic_path) {o.batch_cache_solo_reason="automatic-unqualified";return;}
+    if(a.automatic_path) {
+        o.batch_cache_solo_reason=o.prefix_cache_contract?"contract-keeps-scheduler":"automatic-unqualified";
+        return;
+    }
     if(!o.prefix_cache || !o.prefix_cache_host_bytes || o.prefix_batch_cert!=1) {o.batch_cache_solo_reason="no-l0-restore";return;}
     if(env_is(env,"STRIX_BATCH_CACHE_SOLO","0")) {o.batch_cache_solo_reason="STRIX_BATCH_CACHE_SOLO=0";return;}
     o.batch_cache_solo=true; o.batch_cache_solo_reason="l0-restore";
@@ -2219,6 +2293,22 @@ inline void resolve_prefix_defaults(Options& o, const ModelContract& model,
     resolve_legacy_prefix_defaults(o,model,env,available,qualifications);
     auto& a=*o.cache_activation;
     a.prefix_requested=o.prefix_cache;
+    if (o.prefix_cache_contract) {
+        a.automatic_path = a.suppression.empty() && o.prefix_cache;
+        if (o.prefix_cache_host_bytes) a.contract_limit = o.prefix_cache_host_bytes;
+        o.prefix_cache_host_bytes = 0;
+        a.prefix = false;
+        a.source = a.automatic_path ? "auto" : "off";
+        a.reason = a.automatic_path ? "pending-post-residency" : a.suppression;
+        if (!o.supplied_options.contains("--prefix-batch-cert") && !env.contains("STRIX_PREFIX_BATCH_CERT"))
+            a.cert_requested = 1U;
+        else
+            a.cert_requested = o.prefix_batch_cert;
+        a.cert_effective = 0;
+        a.cert_reason = a.cert_requested ? "pending-post-residency" : "disabled";
+        resolve_batch_cache_scheduler(o,env);
+        return;
+    }
     a.prefix=o.prefix_cache_host_bytes!=0;
     a.source=a.prefix?"explicit":o.prefix_cache_source; a.reason=o.prefix_cache_reason;
     a.cert_requested=a.automatic_path?1U:a.cert_policy_parsed?a.cert_requested:o.prefix_batch_cert;
@@ -2243,9 +2333,18 @@ inline serve::Json cache_activation_json(const Options& o) {
     out.set("session_reason",serve::Json(a.session_reason));
     out.set("source",serve::Json(a.source)); out.set("reason",serve::Json(a.reason));
     out.set("suppression",serve::Json(a.suppression));
-    out.set("runner",serve::Json(std::string(a.runner==CacheRunner::pending?"pending-runner":a.runner==CacheRunner::cli?"cli-target-tiled":a.runner==CacheRunner::batch_mtp?"http-mtp-batch":a.runner==CacheRunner::single_mtp?"http-mtp-fixed":"http-target")));
+    const auto runner=a.runner==CacheRunner::pending?"pending-runner":
+        a.runner==CacheRunner::cli?(o.prefix_cache_contract && o.mtp.enabled?"cli-mtp-tiled":"cli-target-tiled"):
+        a.runner==CacheRunner::batch_mtp?(o.prefix_cache_contract && !o.http_serve?"cli-mtp-cohort":"http-mtp-batch"):
+        a.runner==CacheRunner::single_mtp?"http-mtp-fixed":"http-target";
+    out.set("runner",serve::Json(std::string(runner)));
     out.set("family",serve::Json(a.family)); out.set("evidence_id",serve::Json(a.evidence_id));
     out.set("automatic_qualified",serve::Json(a.automatic_qualified));
+    // A named but unqualified long-context row declines until its device receipt exists: name the kit that produces it.
+    if(!a.automatic_qualified && (a.evidence_id.find("-T8K-")!=std::string::npos || a.evidence_id.find("-T16K-")!=std::string::npos))
+        out.set("qualification_kit",serve::Json("scripts/bench/qwen/long-cache-qual.sh --ctx 65536|131072|262144 (evidence "+a.evidence_id+")"));
+    if (o.prefix_cache_contract) out.set("contract_admitted",serve::Json(a.contract_admitted));
+    if (!a.chain_reason.empty()) out.set("chain_reason",serve::Json(a.chain_reason));
     if(a.budget_policy) {
         out.set("budget_rule",serve::Json(serve::cache_budget_rule_name(a.budget_policy->rule)));
         out.set("budget_share_pct",serve::Json(static_cast<std::uint64_t>(a.budget_policy->share_pct)));
@@ -2341,11 +2440,13 @@ inline bool apply_automatic_cache_fit(Options& o, const CacheLateFit& observed) 
     a.U=fit.U; a.L=fit.L; a.A=fit.A; a.observation_age_ns=fit.age_ns;
     a.limits_consistent=fit.limits_consistent; a.reserve=cache_fit_reserve(fit);
     a.B=result.budget; a.prefix=result.budget!=0;
+    a.chain_reason=result.budget?cache_chain_reason(a.chain_floor?fit.chain:0,result.budget,fit.explicit_budget.has_value()):"";
     a.reason=o.prefix_cache_reason=std::string(result.reason);
     o.prefix_cache_host_bytes=result.budget;
     if(!result.budget) decline_cache_activation(a,result.reason);
-    if(a.runner==CacheRunner::batch_mtp && a.automatic_qualified) {
-        a.cert_effective=result.budget?1U:0U; a.cert_reason=std::string(result.reason);
+    if(a.runner==CacheRunner::batch_mtp && (a.automatic_qualified || a.contract_admitted)) {
+        // AUTO admits only the qualified L0 row; the opt-in contract keeps the requested L0 or explicit L1.
+        a.cert_effective=!result.budget?0U:a.contract_admitted?a.cert_requested:1U; a.cert_reason=std::string(result.reason);
     }
     return result.budget!=0;
 }
@@ -2373,6 +2474,30 @@ inline bool prepare_automatic_cache_fit(Options& o, const CacheLateFit& fit, boo
     return apply_automatic_cache_fit(o,fit);
 }
 // Bind the actual runner only after OFF sizing; batch N=1 remains a batch family.
+// Admission permits cache attempts on an existing owner. The request proof
+// and the bound registry still decide whether a checkpoint can be restored.
+inline std::string_view cache_contract_refusal(const Options& o, CacheRunner runner, unsigned cert) {
+    if (runner == CacheRunner::pending || runner == CacheRunner::target)
+        return "cache-runner-unavailable";
+    if (o.session_management_requested || o.session_mtp_fixed || o.session_live_control ||
+        !o.session_load.empty() || !o.session_save.empty() || o.rtx_state_import ||
+        resident_pair_requested(o))
+        return "cache-conflicting-owner";
+    // L0 restores the solo suffix class; explicit L1 also restores a grouped / cohort suffix that runs the cold units
+    // (qwen_l1_batch_suffix). Capture-only never restores and keeps its diagnostic route.
+    if (runner == CacheRunner::batch_mtp && cert != 1 && cert != 3)
+        return cert ? "cache-batch-mode-unavailable" : "batch-cert-disabled";
+    if (runner == CacheRunner::cli && o.prefix_cache_then_prompts.empty() &&
+        (!o.prefix_cache_disk || o.prefix_cache_dir.empty()) && o.mtp.cohort.empty())
+        return "no-reuse-route";
+    auto probe = o;
+    probe.prefix_cache_contract = false;
+    probe.prefix_cache_host_bytes = 1;
+    try { validate_prefix_state_cache(probe); }
+    catch (const std::invalid_argument&) { return "cache-runtime-route-unsupported"; }
+    return {};
+}
+
 inline void finalize_cache_family(Options& o, CacheRunner runner, std::uint32_t slots,
     const CacheFamilyIdentity& resolved_identity={}) {
     // Compare the schedule this runner executes (STRIX_QPF2K_SCHED bit 2 is inert off the CLI cursor).
@@ -2391,6 +2516,25 @@ inline void finalize_cache_family(Options& o, CacheRunner runner, std::uint32_t 
     a.context_off=o.context_tokens; a.slots_off=slots;
     a.B=0; a.S=0; a.H=std::max(UINT64_C(4)<<30,o.known_prefill_host_headroom);
     a.prefix=false; a.cert_effective=0; a.session=false;
+    if (o.prefix_cache_contract) {
+        const auto refusal = cache_contract_refusal(o, runner, a.cert_requested);
+        a.contract_admitted = refusal.empty();
+        a.automatic_qualified = false;
+        a.family = "request-contract-v1";
+        a.session_reason = full_history_cache_sessions(o) ? "full-history-prefix-contract" : "session-owner-unavailable";
+        if (!a.contract_admitted) {
+            a.source = "off";
+            decline_cache_activation(a, refusal);
+        } else {
+            // Opt-in contract binds the class grid for every runner, batch included, and the default byte budget
+            // floors at one full-context chain (the fit names whether memory allowed it: chain_reason).
+            if (const auto rows = contract_class_grid_rows(o.mtp.enabled, o.prefix_cache_block_rows_explicit,
+                    o.known_prefix_prefill_rows, qwen_row_class_grid))
+                o.prefix_cache_block_rows = rows;
+            a.chain_floor = true;
+        }
+        return;
+    }
     if(o.rotary.mode()==RotaryMode::yarn) {
         a.automatic_qualified=false; a.source="off";
         decline_cache_activation(a,"rotary-cache-unqualified");
@@ -2404,10 +2548,10 @@ inline void finalize_cache_family(Options& o, CacheRunner runner, std::uint32_t 
     const CacheQualification* matched=nullptr;
     for (const auto& row:automatic_prefix_auto_route_qualifications)
         if (row.matches(runner,slots,o.context_tokens,o.known_prefix_prefill_rows,identity)) { matched=&row; break; }
-    if (matched) { a.family=matched->family; a.evidence_id=matched->evidence_id; }
+    if (matched) { a.family=matched->family; a.evidence_id=matched->evidence_id; a.chain_floor=matched->chain_floor; }
     else for(const auto& row:automatic_prefix_auto_route_qualifications)
         if(row.runner==runner && slots>=row.n_min && slots<=row.n_max && o.known_prefix_prefill_rows==row.tile) {
-            a.family=row.family; a.evidence_id=row.evidence_id; break; // candidate, never a permission
+            a.family=row.family; a.evidence_id=row.evidence_id; a.chain_floor=row.chain_floor; break; // candidate, never a permission
         }
     a.automatic_qualified=matched && matched->qualified();
     if (runner!=CacheRunner::cli && a.session_requested && o.session_modes_suppression.empty()) {
@@ -2736,9 +2880,8 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
         // The single tiled-MTP route also keeps the row-class checkpoint at a prompt's class end
         // (qwen_row_class_point), which must sit on the cache grid: its unit is the 128-row class grid
         // (every 1024 and full-T boundary stays on it). STRIX_PREFIX_CACHE_ROW_CLASS=0 keeps 1024.
-        const bool row_class = !o.http_batch && o.mtp.enabled &&
-            !env_is(result.environment, "STRIX_PREFIX_CACHE_ROW_CLASS", "0");
-        o.prefix_cache_block_rows = row_class ? qwen_row_class_grid : 1024U;
+        o.prefix_cache_block_rows = legacy_budget_block_rows(o.http_batch, o.prefix_cache_contract, o.mtp.enabled,
+            env_is(result.environment, "STRIX_PREFIX_CACHE_ROW_CLASS", "0"), qwen_row_class_grid);
         result.sources["--prefix-cache-block-rows"] = OptionSource::automatic;
     }
     return result;
@@ -3097,6 +3240,7 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
     session.set("policy",serve::Json("qualified-serving-routes-only"));
     session.set("cli_operations",serve::Json("explicit-save-load"));
     session.set("enabled",serve::Json(o.session_cache));
+    if (o.prefix_cache_contract) session.set("full_history_prefix",serve::Json(full_history_cache_sessions(o)));
     session.set("disk",serve::Json(o.session_disk));
     session.set("ram_bytes",serve::Json(o.session_ram_bytes));
     session.set("max_parked",serve::Json(o.session_max_parked));

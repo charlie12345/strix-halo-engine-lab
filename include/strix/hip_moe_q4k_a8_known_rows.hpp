@@ -165,9 +165,10 @@ PrefillKernelForm prefill_kernel_form(const Request&, unsigned down_type, int fo
 // expert); the GSQ FP16 kernels run it masked with gsq_f16_tune_mask (batch-major bit 1, A16 image bit 4, diagnostics).
 unsigned prefill_effective_tune(const Request&, unsigned count, unsigned down_type, int form);
 inline constexpr unsigned gsq_f16_tune_mask = 2U | 16U | 256U | 512U | 1024U;
-// H32 IQ4_NL (type 201) grouped FP16 kernels: the batch-major bit only. Per-assignment results do not depend on the batch
-// composition, so tune 2 and tune 0 give the same bits; the A16 image (bit 4) would skip the H32 rotation.
-inline constexpr unsigned h32_f16_tune_mask = 2U;
+// H32 IQ4_NL (type 201) grouped FP16 kernels: the batch-major bit and the A16 image (bit 4, value 16) holding the rows in
+// the pack basis (f16_prefill_prologue<true>). Per-assignment results do not depend on the batch composition and the image
+// holds the halves the kernel would stage, so tunes 0, 2, 16 and 18 give the same bits.
+inline constexpr unsigned h32_f16_tune_mask = 2U | 16U;
 std::array<unsigned long long,9> fast_dequant_selftest(unsigned long long seed,unsigned blocks);
 // GSQ Q2_0 decoders of the prefill kernels (FP16 TPC 1/2, iu8 operands) against the reference values on rows of 64
 // blocks covering every FP16 scale pattern and every code byte per position: {FP16 words, differing, NaN references,

@@ -12,6 +12,7 @@
 namespace strix {
 namespace qwen_moe_prepared { struct Model; }
 namespace moe_core::grouped_iu4_g64 { struct Model; }
+namespace moe_core::h32 { struct ImageModel; }
 
 struct ModelContentIdentity {
     std::array<std::uint8_t, 32> bytes{};
@@ -58,6 +59,9 @@ struct ModelRuntimeBinding {
     // Optional setup-owned integer W4A4 g64 images of the routed experts (moe_core/grouped_iu4_g64.hpp), keyed by the
     // resident addresses of the stored tensors; the stored tensors remain the source of every other path.
     std::shared_ptr<const moe_core::grouped_iu4_g64::Model> moe_w4a4;
+    // Optional setup-owned H32 IQ4_NL images of the routed experts (strix/moe/h32_image.hpp, TURBO prompt_moe_h32), keyed
+    // the same way; prompt MoE only, the stored tensors stay the decode source.
+    std::shared_ptr<const moe_core::h32::ImageModel> moe_h32;
 };
 
 [[nodiscard]] bool runtime_tensor_gpu_visible(

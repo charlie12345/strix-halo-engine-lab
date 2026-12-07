@@ -42,6 +42,7 @@
 #include "strix/onfly_i4.hpp"
 #include "strix/qwen_onfly_i4.hpp"
 #include "strix/moe_w4a4_images.hpp"
+#include "strix/moe/h32_image.hpp"
 #include "qwen_mtp_bundle.hpp"
 #include "strix/qwen35/mtp/mtp_draft_discovery.hpp"
 #include "strix/spec/draft/drafter_discovery.hpp"
@@ -488,6 +489,11 @@ struct Options {
     // per pass into one layer scratch) or the whole resident image.
     bool prompt_moe_w4a4_stream = true;
     bool prompt_moe_w4a4 = false;
+    // TURBO prompt MoE on load-time H32 IQ4_NL images of the stored experts (STRIX_MOE_H32_IMAGE=1; resolve_prompt_moe_h32):
+    // the loader builds the images (HipModelResidency::prepare_moe_h32), the K-quant prompt envelope runs the shared H32
+    // FP16 WMMA kernels on them with FP32 raw slot dots. Decode keeps the stored experts.
+    bool prompt_moe_h32 = false;
+    std::string prompt_moe_h32_receipt;
     // STRIX_QWEN_CAPABILITY_PROMPT_F16 (absent or 0 = off, 1 = on) and its
     // STRIX_PREFILL_QSA_EIGHT_HEADS: unset = tier default (qwen_lever::prompt_qsa_eight_heads_auto).
     std::optional<bool> prompt_qsa_eight_heads_request;
@@ -1185,7 +1191,8 @@ inline void validate_numerical_profile_cli(const Options& options) {
 // The resolved capability prompt MoE bits (K-quant envelope, BF16 code operands) plus the compact BF16 slot dots.
 inline std::uint32_t prompt_moe_components(const Options& options) noexcept {
     return options.prompt_moe_components |
-        (options.prompt_moe_wmma && options.prompt_moe_wmma_bf16 ? strix::kFastPrefillMoeKQuantBF16 : 0U);
+        (options.prompt_moe_wmma && options.prompt_moe_wmma_bf16 && !options.prompt_moe_h32 ? strix::kFastPrefillMoeKQuantBF16 : 0U) |
+        (options.prompt_moe_wmma && options.prompt_moe_h32 ? strix::kFastPrefillMoeH32Image : 0U);
 }
 
 // prompt_moe_components plus the FP16 eight-head prefill attention bit.
@@ -1206,6 +1213,31 @@ inline std::uint32_t prompt_moe_w4a4_components(const Options& options) noexcept
          options.prompt_moe_w4a4_form == g::W4a4Activation::rot ? strix::kFastPrefillMoeW4a4Rot : strix::kFastPrefillMoeW4a4H128) |
         (options.prompt_moe_w4a4_arm == g::W4a4Arm::p2 ? strix::kFastPrefillMoeW4a4P2 :
          options.prompt_moe_w4a4_arm == g::W4a4Arm::p3 ? strix::kFastPrefillMoeW4a4P3 : 0U);
+}
+// H32 IQ4_NL expert images of the capability prompt MoE (TURBO; STRIX_MOE_H32_IMAGE, default off until gate v2 TURBO
+// and a measured prefill gain): the K-quant prompt envelope must own the prompt MoE, the file's experts must have a
+// reference dequant (not already H32) and the W4A4 body must not own the layers. The envelope runs FP32 raw slot dots on
+// this route (the H32 down has no BF16 slot writer), so the BF16 slot image bit is cleared. Returns the receipt word.
+inline std::string resolve_prompt_moe_h32(Options& options, const ModelManifest& manifest, bool requested) {
+    options.prompt_moe_h32 = false;
+    if (!requested) return options.prompt_moe_h32_receipt = {};
+    const char* why = options.product_profile.profile != strix::qwen::profile::Name::turbo ? "tier (TURBO only)" :
+        !options.prompt_moe_wmma || !(options.prompt_moe_components & strix::kFastPrefillMoeKQuant) ? "no K-quant prompt envelope" :
+        options.prompt_moe_w4a4 ? "W4A4 body owns the prompt MoE" : nullptr;
+    std::size_t layers = 0;
+    if (!why) {
+        layers = strix::moe_core::h32::image_layers(manifest).size();
+        if (layers == 0U) why = "no routed expert layer with a reference dequant format";
+    }
+    if (!why) {
+        options.prompt_moe_h32 = true;
+        options.prompt_moe_wmma_bf16 = false;
+        options.prompt_moe_components &= ~strix::kFastPrefillMoeKQuantBF16;
+    }
+    options.prompt_moe_h32_receipt = why ? std::string(" moe_h32_image=declined (") + why + ")" :
+        std::string(" moe_h32_image=") + std::string(strix::moe_core::h32::version) + "-" + std::to_string(layers) +
+            "-layers-unqualified";
+    return options.prompt_moe_h32_receipt;
 }
 // Resolution shared by both routes: the plan of the manifest under the request decides; the resolved form (the policy's
 // unless one was typed) is what the identity and the loader use. Returns the receipt word.

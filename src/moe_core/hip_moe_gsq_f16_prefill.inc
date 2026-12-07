@@ -42,8 +42,10 @@ __global__ __launch_bounds__(F16Tile<Tune>::Threads) void project_quantized_pref
     constexpr auto Storage=H32?gsq_a8::type_iq4_nl:G;
     static_assert(!(H32&&DA16));  // the DA16 image holds unrotated h halves
     using T=F16Tile<Tune>;
-    // H32: the rotation runs on the widened operands before staging FP16, so no A16/DA16 image (bit 4); the batch-major
-    // tile (bit 1, value 2) only changes which assignments share a CTA (lane groups of a row are the same).
+    // H32: without the A16 image (bit 4, value 16) the rotation runs here on the widened operands before staging FP16;
+    // with it the prologue wrote the rotated, scaled halves once per row (f16_prefill_prologue<true>, same butterfly,
+    // scale and rounding) and they are staged as copies (EXACT vs bit 4 off). No DA16 image (it holds unrotated h halves).
+    // The batch-major tile (bit 1, value 2) only changes which assignments share a CTA (lane groups of a row are the same).
     static_assert(!H32 || (Tune & ~::strix::moe_q4k_a8::known_rows::h32_f16_tune_mask) == 0U);
     // Rotation can increase the peak by sqrt(32). One extra exponent bit
     // of headroom keeps the scaled peak below FP16 overflow.
@@ -100,7 +102,7 @@ __global__ __launch_bounds__(F16Tile<Tune>::Threads) void project_quantized_pref
 #pragma unroll
 
         for(unsigned j=0;j<AChunks;++j) {
-            if constexpr(H32) {
+            if constexpr(H32&&(Tune&16U)==0U) {
                 const auto words=r.a[j];
                 const unsigned packed[4]{words.x,words.y,words.z,words.w};
                 float v[8];

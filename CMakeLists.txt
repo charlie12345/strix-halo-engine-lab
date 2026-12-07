@@ -1666,6 +1666,13 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-grouped-iu4-g64-host-test)
     add_test(NAME strix-grouped-iu4-g64-host-test COMMAND strix-grouped-iu4-g64-host-test)
     set_tests_properties(strix-grouped-iu4-g64-host-test PROPERTIES LABELS "cpu;moe")
+    # H32 IQ4_NL host encoder and the load-time image of a stored expert matrix: converter bytes, error bound, row repack.
+    add_executable(strix-h32-encode-host-test tests/moe_core/h32_encode_host_test.cpp)
+    target_link_libraries(strix-h32-encode-host-test PRIVATE strix_core)
+    target_compile_options(strix-h32-encode-host-test PRIVATE -ffp-contract=off)
+    strix_target_warnings(strix-h32-encode-host-test)
+    add_test(NAME strix-h32-encode-host-test COMMAND strix-h32-encode-host-test)
+    set_tests_properties(strix-h32-encode-host-test PROPERTIES LABELS "cpu;moe")
     add_executable(strix-hip-expert-tile-plan-host-test tests/moe_core/hip_expert_tile_plan_host_test.cpp)
     target_include_directories(strix-hip-expert-tile-plan-host-test PRIVATE src)
     target_link_libraries(strix-hip-expert-tile-plan-host-test PRIVATE strix_core)
@@ -5829,6 +5836,7 @@ int main() { return 0; }"
         src/hip_host_upload_backend.cpp
         src/hip_qwen_moe_prepared.cpp
         src/hip_moe_w4a4_images.cpp
+        src/hip_moe_h32_images.cpp
         src/hip_q6p_pack.cpp
         src/hip_qwen_router_bf16.cpp
         src/hip_qwen_onfly_i4.cpp
@@ -5934,6 +5942,8 @@ int main() { return 0; }"
     # kernels are never counted as submits by this observer.
     target_compile_options(strix_hip_runtime PRIVATE
         "SHELL:-include \"${CMAKE_CURRENT_SOURCE_DIR}/include/strix/hip_runtime_telemetry.hpp\"")
+    # H32 image encoder: the converter's bytes need uncontracted float arithmetic (strix/moe/h32.hpp encode_block).
+    set_source_files_properties(src/hip_moe_h32_images.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
     target_compile_definitions(
         strix_hip_runtime
         PUBLIC

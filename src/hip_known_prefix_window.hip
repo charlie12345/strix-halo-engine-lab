@@ -1539,6 +1539,8 @@ struct HipKnownPrefixWindow::Impl {
         routed_config.prompt_kquant_wmma=(config.fast_prefill_components & kFastPrefillMoeKQuant) != 0U;
         routed_config.prompt_kquant_bf16_code=(config.fast_prefill_components & kFastPrefillMoeBf16Code) != 0U;
         routed_config.prompt_kquant_wmma_bf16=(config.fast_prefill_components & kFastPrefillMoeKQuantBF16) != 0U;
+        routed_config.prompt_moe_h32=routed_config.prompt_kquant_wmma &&
+            (config.fast_prefill_components & kFastPrefillMoeH32Image) != 0U;
 #if defined(STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME)
         // Its scratch and pools for the full-T rows, reserved here under the setup guard (the steps only check them).
         if(strix::q4k_a8_runtime_enabled() && routed_config.prompt_kquant_wmma && prefill && prefill->logical_rows>=16U &&

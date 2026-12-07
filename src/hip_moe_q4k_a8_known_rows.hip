@@ -1224,6 +1224,11 @@ __device__ __forceinline__ uint2 f16_scaled_s8(unsigned w,float a) {
 // a16 (MoE tune bit 4, else null): also the row's scaled FP16 image (f16_from_bf16 with the row's
 // scale, the values gate/up would stage), so gate/up converts each prompt row once instead of once
 // per (slot, output tile).
+// H32 (A16 trait of the H32 kernels, tune bit 16): the image holds the row's values in the pack basis, i.e. exactly the
+// halves project_quantized_prefill_f16g<201> stages without the image: the same K32 butterfly (moe_core::h32::butterfly
+// over the same 8-value fragments and lane pairs), the same scale 2^(e - 1) and the same f16_pair rounding, once per row
+// instead of once per (slot, output tile). hidden % 256 == 0: every group of four lanes is active together.
+template<bool H32=false>
 __global__ __launch_bounds__(256) void f16_prefill_prologue(PrefillRows v,unsigned hidden,unsigned top_k,unsigned experts,
     unsigned clear_words,uint4* a16) {
     const unsigned r=blockIdx.x,t=threadIdx.x;
@@ -1250,10 +1255,24 @@ __global__ __launch_bounds__(256) void f16_prefill_prologue(PrefillRows v,unsign
     }
     if(!a16)return;
     __syncthreads();
-    const float scale=ldexpf(1.0F,row_exponent);
+    const float scale=ldexpf(1.0F,H32?row_exponent-1:row_exponent);
     const auto* x16=reinterpret_cast<const uint4*>(x);
     uint4* out=a16+static_cast<std::size_t>(r)*(hidden/8U);
-    for(unsigned k=t;k<hidden/8U;k+=256U)out[k]=f16_from_bf16(x16[k],scale);
+    for(unsigned k=t;k<hidden/8U;k+=256U) {
+        if constexpr(H32) {
+            const uint4 words=x16[k];
+            const unsigned packed[4]{words.x,words.y,words.z,words.w};
+            float h[8];
+#pragma unroll
+            for(unsigned q=0;q<4U;++q) {
+                h[2U*q]=__uint_as_float(packed[q]<<16U);
+                h[2U*q+1U]=__uint_as_float(packed[q]&0xffff0000U);
+            }
+            moe_core::h32::butterfly(h,(8U*k)%32U);
+            out[k]={f16_pair(h[0]*scale,h[1]*scale),f16_pair(h[2]*scale,h[3]*scale),
+                    f16_pair(h[4]*scale,h[5]*scale),f16_pair(h[6]*scale,h[7]*scale)};
+        } else out[k]=f16_from_bf16(x16[k],scale);
+    }
 }
 // LDS-only barrier: the staged tiles are complete (lgkmcnt) but the next step's global loads stay
 // in flight (__syncthreads would also wait for them, as its workgroup fence does).
@@ -2632,7 +2651,10 @@ void enqueue_prefill(const Request& request,const PrefillRows& rows,unsigned cou
                 request.shape.experts,prologue_clear,(tune&16U)?f16_prefill_a16():nullptr,
                 aligned16(rows.clear.base,rows.clear.stride)&&clear_words%4U==0U?1U:0U);
         } else
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, f16_prefill_prologue,dim3(count),dim3(256),0,stream,rows,request.shape.hidden,request.shape.top_k,
+        if(h32)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(f16_prefill_prologue<true>),dim3(count),dim3(256),0,stream,rows,request.shape.hidden,
+            request.shape.top_k,request.shape.experts,prologue_clear,(tune&16U)?f16_prefill_a16():nullptr);
+        else
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(f16_prefill_prologue<false>),dim3(count),dim3(256),0,stream,rows,request.shape.hidden,request.shape.top_k,
             request.shape.experts,prologue_clear,(tune&16U)?f16_prefill_a16():nullptr);
         hip_check(hipGetLastError(),"FP16 prefill prologue");
     } else enqueue_prefill_prologue(request,rows,count,clear_words,stream);
@@ -2684,15 +2706,21 @@ void enqueue_prefill(const Request& request,const PrefillRows& rows,unsigned cou
             constexpr auto Type=moe_core::h32::gguf_type;
             constexpr unsigned Threads=Tile::Threads,Outs=Tile::Columns/2U;
             prefill_resources<project_quantized_prefill_f16g<Type,Tune>,Threads>("gate_up_h32",Tune);
+            // Tune bit 16: gate/up stages the prologue's H32 A16 image (f16_prefill_prologue<true>); the down has no A
+            // image (it rotates the FP32 h words), so it runs the same kernel for 16 / 0 (bit 2 only).
+            constexpr unsigned DownTune=Tune&2U;
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_f16g<Type,Tune>),
-                dim3(request.shape.rows/Outs,batches),dim3(Threads),0,stream,gate,up,rows,request.shape.hidden,request.shape.rows,nullptr);
+                dim3(request.shape.rows/Outs,batches),dim3(Threads),0,stream,gate,up,rows,request.shape.hidden,request.shape.rows,
+                (Tune&16U)?f16_prefill_a16():nullptr);
             hip_check(hipGetLastError(),"H32 IQ4_NL FP16 prefill gate/up");
-            prefill_resources<down_prefill_f16g<Type,Tune>,Threads>("down_h32",Tune);
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_prefill_f16g<Type,Tune>),
+            prefill_resources<down_prefill_f16g<Type,DownTune>,Threads>("down_h32",DownTune);
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_prefill_f16g<Type,DownTune>),
                 dim3(request.shape.hidden/Tile::Columns,batches),dim3(Threads),0,stream,down_weights,rows,request.shape.hidden,request.shape.rows);
             hip_check(hipGetLastError(),"H32 IQ4_NL FP16 prefill down");
         };
-        if(tune&2U)launch.template operator()<2U>();
+        if(tune==18U)launch.template operator()<18U>();
+        else if(tune==16U)launch.template operator()<16U>();
+        else if(tune&2U)launch.template operator()<2U>();
         else launch.template operator()<0U>();
         return;
     }

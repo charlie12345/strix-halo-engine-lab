@@ -151,6 +151,9 @@ public:
     void prepare_moe_w4a4(const MappedModelFile&, const ModelManifest&, moe_core::expert_gemm::W4a4Arm arm,
                           bool activation_given, moe_core::expert_gemm::W4a4Activation activation,
                           const std::string& smooth_prefix = {}, bool stream = true);
+    // Setup-only, same point: the H32 IQ4_NL images of the routed experts (strix/moe/h32_image.hpp; rule
+    // strix/moe/h32_repack.hpp), bound as binding().moe_h32. Returns the layers imaged.
+    std::uint32_t prepare_moe_h32(const MappedModelFile&, const ModelManifest&);
     // Setup-only: opens the calibration tap at `dir` (STRIX_IU4_TAP_DIR) and names the routed-expert tensors of every
     // layer of a class geometry; returns the layers named. Empty dir: nothing.
     std::uint32_t prepare_moe_tap(const ModelManifest&, const std::string& dir);

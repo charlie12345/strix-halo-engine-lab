@@ -1,5 +1,6 @@
 #include "moe_core/hip_bf16_dot2.hpp"
 #include "moe_core/hip_h32.hpp"
+#include "strix/moe/h32_image.hpp"
 #include "strix/weight/decoder_format.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
@@ -3938,6 +3939,27 @@ static const moe_core::grouped_iu4_g64::LayerImage* prompt_w4a4_image(const HipM
     const ModelRuntimeBinding* model, const moe_q4k_a8::known_rows::KQuantPromptRows& p) {
     return routed_w4a4_image(config, model, p.gate, p.up, p.down, p.experts, p.hidden, p.intermediate, p.rows, "K-quant FP16 envelope");
 }
+// The load-time H32 IQ4_NL image of a prompt step's layer (kFastPrefillMoeH32Image, TURBO): the envelope reads the image
+// as a 201 triplet (moe_core::h32::paired) through the shared H32 FP16 WMMA kernels, with FP32 raw slot dots; a layer
+// without an image, or owned by the W4A4 body, keeps its stored tensors (decline recorded once per reason).
+static void prompt_h32_image(const HipMoeExpertsLauncherConfig& config, const ModelRuntimeBinding* model,
+    moe_q4k_a8::known_rows::KQuantPromptRows& p) {
+    if (!config.prompt_moe_h32 || p.w4a4) return;
+    const auto* images = model ? model->moe_h32.get() : nullptr;
+    const auto* layer = images ? images->find(reinterpret_cast<std::uintptr_t>(p.gate), reinterpret_cast<std::uintptr_t>(p.up),
+        reinterpret_cast<std::uintptr_t>(p.down), p.experts, p.hidden, p.intermediate) : nullptr;
+    if (!layer) {
+        profile::record_decline({"STRIX_MOE_H32_IMAGE", "1", "stored experts", profile::DeclineOrigin::backend, "",
+                                 std::string("phase=prefill ") + (!images ? "no H32 image loaded" : "no image of this layer")},
+                                std::cerr);
+        return;
+    }
+    p.gate_type = p.up_type = p.down_type = moe_core::h32::gguf_type;
+    p.gate = layer->image[0];
+    p.up = layer->image[1];
+    p.down = layer->image[2];
+    p.compact_rawdots = false;
+}
 static moe_q4k_a8::known_rows::KQuantPromptRows kquant_prompt_rows(const HipMoeExpertsLauncherConfig& config,
     const ExactKnownRows<>& x, std::uint32_t count) {
     const auto& t = x.rows.front().tensors;
@@ -3981,6 +4003,8 @@ void moe_experts_known_prefill_exact_rows_launch(std::span<const ExecutionDispat
     auto p = kquant_prompt_rows(config, x, count);
     if (strix::q4k_a8_runtime_enabled() && config.prompt_kquant_wmma)
         p.w4a4 = prompt_w4a4_image(config, rows.front().resources->model_weights, p);
+    if (strix::q4k_a8_runtime_enabled() && config.prompt_kquant_wmma)
+        prompt_h32_image(config, rows.front().resources->model_weights, p);
     if (!strix::q4k_a8_runtime_enabled() || !config.prompt_kquant_wmma || !kquant_prompt_selected(config, p)) { exact_known_rows_enqueue(config, x, count, 0U); return; }
     const auto stream = hip_execution_stream();
     check_hip(hipPeekAtLastError(), "prompt MoE WMMA stale error");

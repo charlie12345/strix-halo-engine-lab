@@ -2879,6 +2879,9 @@ static int run_decode_entry(
         const auto request=strix::decode_cli::prompt_moe_w4a4_plan_request(options);
         model_residency.prepare_moe_w4a4(mapped,manifest,request.arm,true,request.activation,options.prompt_moe_w4a4_smooth,request.stream);
     }
+    // H32 IQ4_NL images of the routed prompt MoE (STRIX_MOE_H32_IMAGE=1, TURBO; resolve_prompt_moe_h32).
+    if(options.prompt_moe_h32&&model_residency.prepare_moe_h32(mapped,manifest)==0U)
+        throw std::runtime_error("prompt MoE H32 image: no routed expert layer is resident");
     // Calibration tap of the routed experts (STRIX_IU4_TAP_DIR): names the expert tensors; the grouped WMMA prompt MoE
     // records the rows (and does not run the W4A4 body while the tap is open).
     if(const char* tap=strix::envcfg::text("STRIX_IU4_TAP_DIR");tap&&*tap)model_residency.prepare_moe_tap(manifest,tap);

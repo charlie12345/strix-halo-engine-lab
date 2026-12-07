@@ -2452,6 +2452,16 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
     // The capability prompt route's K-quant envelope has its own writer/merge pair for the same storage request.
     const bool kquant_route16 = resolve_moe_kquant_route16(o, result.environment, manifest);
     if (kquant_route16) route_error.clear();
+    {   // H32 IQ4_NL expert images of the prompt MoE (TURBO, explicit until its gate): after the BF16 slot request, which it
+        // clears on this route.
+        const auto it = result.environment.find("STRIX_MOE_H32_IMAGE");
+        const bool requested = it != result.environment.end() && !it->second.empty() && it->second.front() == '1';
+        const auto receipt = resolve_prompt_moe_h32(o, manifest, requested);
+        if (requested) {
+            static const bool noted = [&] { std::cerr << "prompt MoE:" << receipt << '\n'; return true; }();
+            (void)noted;
+        }
+    }
     {   // all-on record: BF16 route storage (and with it I8) needs the certified DA16 merge+commit tail
         static const bool noted = [&] {
             strix::profile::all_on::engaged("STRIX_QPF2K_MOE_ROUTE_BF16", o.prefill_moe_route_bf16 || kquant_route16,
@@ -2966,6 +2976,7 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
         << (o.prefill_moe_direct_b_requested ? ",\"prefill_moe_direct_b\":"+moe_direct_b_json(true,o.prefill_moe_direct_b,
             o.prefill_moe_direct_b_reason,o.prefill_moe_direct_b_bytes) : std::string{})
         << (o.prompt_moe_w4a4_request ? ",\"prompt_moe_w4a4\":"+serve::Json(o.prompt_moe_w4a4_receipt).dump() : std::string{})
+        << (o.prompt_moe_h32_receipt.empty() ? std::string{} : ",\"prompt_moe_h32\":"+serve::Json(o.prompt_moe_h32_receipt).dump())
         << (o.moe_decode_dot2 ? ",\"moe_decode_dot2\":true" : "")
         << (o.qsa_decode_split_k ? ",\"qsa_decode_split_k\":true" : "")
         << ",\"prefill_moe_route_bf16\":" << (o.prefill_moe_route_bf16 ? "true" : "false")

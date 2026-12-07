@@ -2530,7 +2530,7 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
     }
     // The capability prompt route's K-quant envelope has its own writer/merge pair for the same storage request.
     const bool kquant_route16 = resolve_moe_kquant_route16(o, result.environment, manifest);
-    if (kquant_route16) route_error.clear();
+    if (kquant_route16 || (o.prompt_moe_w4a4 && o.prompt_capability)) route_error.clear();  // W4A4 owns the prompt MoE
     {   // H32 IQ4_NL expert images of the prompt MoE (TURBO, explicit until its gate): after the BF16 slot request, which it
         // clears on this route.
         const auto it = result.environment.find("STRIX_MOE_H32_IMAGE");

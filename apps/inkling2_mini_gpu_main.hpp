@@ -926,6 +926,7 @@ int main(int argc, char** argv) {
         auto options = cli::parse(argc, argv, family, kMiniBuildBackend);
 #endif
         const auto hip_moe_fp16 = strix::lowprec::request_hip_grouped_fp16(options.tier, kMiniBuildBackend, std::cerr);
+        strix::lowprec::request_hip_prefill_moe_wide(options.tier, kMiniBuildBackend, hip_moe_fp16, std::cerr);
         const auto emit_kv = [&options](const serve::ResidentKvMode& mode) {
             strix::session::kv_precision::emit_receipt(mode.precision);
             std::cerr << "kv_layout=" << serve::resident_kv_layout_name(mode.precision, mode.paged) << '\n';

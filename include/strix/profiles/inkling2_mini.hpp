@@ -444,7 +444,7 @@ inline constexpr std::array<profile::LadderRow, 5> kMiniStartupLadder{{
      .identity = attn::HipDecodeWmma::window_identity, .startup_backends = "hip"},
 }};
 
-inline constexpr std::array<profile::Lever, 49> kMiniLevers{{
+inline constexpr std::array<profile::Lever, 50> kMiniLevers{{
     {kMiniMoeW4a4, "STRIX_INK_MOE_W4A4", "", {"", "r2", "", ""}, "0", profile::Kind::bit_changing,
      {false, true, false, true}, {false, true, false, true}, "r2", "0",
      "FAST r2 (CUDA sm_120, prompt prefill) in the regimes of its sealed promotion band (kMiniLadder); elsewhere the tier "
@@ -618,6 +618,7 @@ inline constexpr std::array<profile::Lever, 49> kMiniLevers{{
                    {"wmma", lowprec::kHipGroupedBf16DecodeIdentity},
                    {lowprec::kCudaFixedGroupedBf16Value, lowprec::kCudaFixedGroupedBf16DecodeIdentity}}}, .omit_builtin_ladder = true},
     lowprec::kHipGroupedFp16Lever,
+    lowprec::kHipPrefillMoeWideLever,
     mini_integer_measurement_lever(kMiniIntegerPrefillDense, "STRIX_INK_INTEGER_PREFILL_DENSE"),
     mini_integer_measurement_lever(kMiniIntegerPrefillMoe, "STRIX_INK_INTEGER_PREFILL_MOE"),
     mini_integer_measurement_lever(kMiniIntegerDecodeDense, "STRIX_INK_INTEGER_DECODE_DENSE"),

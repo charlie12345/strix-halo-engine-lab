@@ -227,6 +227,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
         throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE=all requires CUDA SM120");
     out.hip_register_moe = mini_hip_register_grouped_moe(resolution);
     out.hip_moe_fp16 = lowprec::request_hip_grouped_fp16(resolution, resolved.backend, std::cerr);
+    lowprec::request_hip_prefill_moe_wide(resolution, resolved.backend, out.hip_moe_fp16, std::cerr);
     if (out.hip_register_moe && resolved.backend != "hip")
         throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE=wmma requires HIP gfx1151");
     out.block_scaled_moe_decode = mini_block_scaled_moe_decode(resolution, resolved.backend);

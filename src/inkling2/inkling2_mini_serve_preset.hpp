@@ -116,8 +116,8 @@ inline constexpr std::string_view kPresetGateArm = "sp4t-attn-gate";
 inline constexpr std::string_view kTurboWideKv = {};
 
 // Named by the preset, not carried by this build: printed on the receipt as pending, never exported.
-inline constexpr std::array<std::string_view, 2> kTurboWidePending{{
-    "STRIX_HIP_PREFILL_MOE_WIDE", "STRIX_HIP_DECODE_PANEL_PAIRS",
+inline constexpr std::array<std::string_view, 1> kTurboWidePending{{
+    "STRIX_HIP_DECODE_PANEL_PAIRS",
 }};
 
 inline constexpr std::array<sp::Preset, 1> kPresets{{

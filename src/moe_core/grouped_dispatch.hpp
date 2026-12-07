@@ -20,6 +20,7 @@
 
 #if !defined(__CUDACC__) || defined(__HIPCC__)
 #include "moe_core/grouped_microscaled.hpp"
+#include "moe_core/hip_prefill_wide_tile.hpp"
 #endif
 #if defined(__HIPCC__)
 #include "moe_core/grouped_iu4a4.hpp"
@@ -732,7 +733,10 @@ inline PretileProgram bind_pretile_program(grouped_microscaled::Schedule schedul
     // Decode passes above kPretileDecodeRows take the prefill geometry, which pretile_tile_capacity provisions.
     const bool post_down = caps.hip_fp16 == lowprec::HipGroupedFp16::postweighted;
     if (caps.uses_hip_fp16() && rows != 0U && format == weight::microscaled::MatrixFormat::nvfp4) {
-        const auto candidate = pretile_schedule(rows, prefill || rows > kPretileDecodeRows);
+        // STRIX_HIP_PREFILL_MOE_WIDE (hip_prefill_wide_tile.hpp): TURBO 128-row FP16 descriptors from 256 prefill rows;
+        // verify and decode passes keep the M64 FP16 chain.
+        const auto candidate = prefill_wide_schedule(pretile_schedule(rows, prefill || rows > kPretileDecodeRows), rows,
+                                                     prefill, register_wmma::prefill_wide_enabled());
         const char* reason = !register_wmma::sparse_device() ? "device has no pretile WMMA schedule" : nullptr;
         if (!reason && candidate == Schedule::short_wmma) reason = short_wmma_refusal<Config, Backend>(rows);
         if (!reason) reason = wide_wmma_refusal<Config, Backend>(rows, format, workspace, has_projection_override);

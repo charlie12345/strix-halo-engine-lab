@@ -10,6 +10,9 @@
 // With --bench-sparse-v4: resident CSR/image, gate/up, down and combine on fixed routes.
 // With --bench-pretile-fp16: same-bank BF16/FP16 ABBA and singleton identity, decode and prefill heights 1 .. 257.
 // With --check-pretile-fp16-post-down: same-bank numerical check for the post-down policy.
+// With STRIX_HIP_PREFILL_MOE_WIDE=1 the prefill heights from kPrefillWideMinRows run the TURBO wide tile (FP16 M128,
+// ascending K16 chain): checked against the FP16 M64 program in the same mode (bounded difference, finite, bounds)
+// instead of the singleton bits, and timed ABBA against it (m64_ms / m128_ms).
 // With --bench-pretile-wide: resident NVFP4 at 16/32/64 decode rows and 257 prefill rows. Use a kernel trace to split
 // each visit's time by stage. The first call of each shape compares complete results to the staged BF16 reference.
 #include <hip/hip_runtime.h>
@@ -18,8 +21,10 @@
 #include "moe_core/grouped_dispatch.hpp"
 #include "moe_core/grouped_microscaled.hpp"
 #include "moe_core/device_grouped_plan.hpp"
+#include "moe_core/hip_prefill_wide_tile.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -571,7 +576,10 @@ bool bench_sparse_resident(const Experts& expert_bank, const Device& d, std::mt1
             const unsigned n = height.rows;
             const bool prefill = height.prefill;
             const auto full_ids = std::span(routes.ids).first(n * kTopK);
-            const auto schedule = grouped::pretile_schedule(n, prefill || n > grouped::kPretileDecodeRows);
+            const bool wide_tile = prefill && grouped::register_wmma::prefill_wide_enabled() &&
+                                   n >= grouped::kPrefillWideMinRows;
+            const auto schedule = grouped::prefill_wide_schedule(
+                grouped::pretile_schedule(n, prefill || n > grouped::kPretileDecodeRows), n, prefill, wide_tile);
             const auto program = dispatch::bind_pretile_program<C>(
                 prefill ? grouped::Schedule::automatic : grouped::Schedule::sparse_decode, n, F,
                 {.bf16 = {}, .fp32 = {}, .activation = {d.act, std::size_t{assignments} * kInter}, .sparse_pretile = pretile},
@@ -625,7 +633,25 @@ bool bench_sparse_resident(const Experts& expert_bank, const Device& d, std::mt1
                 return host_copy(failure.data(), 1U)[0] == 0U &&
                        std::memcmp(single.data(), actual.data() + offset, kHidden * sizeof(float)) == 0;
             };
-            if (!matches_singleton(n - 1U) || (n > 64U && (!matches_singleton(63U) || !matches_singleton(64U)))) {
+            if (wide_tile) {
+                // FP16 M128 vs FP16 M64: same operands, K16 order 0,1,2,3 vs 0,2,1,3 per K64.
+                require_hip(submit(n, grouped::Schedule::pretile_m64, fp16), "FP16 M64 control");
+                const auto m64 = host_copy(output.data(), output_elements);
+                float peak = 0.0F, worst = 0.0F;
+                for (std::size_t i = 0; i < m64.size(); ++i) {
+                    peak = std::max(peak, std::fabs(m64[i]));
+                    worst = std::max(worst, std::fabs(m64[i] - actual[i]));
+                }
+                const bool close = host_copy(failure.data(), 1U)[0] == 0U && finite_f32(m64) && worst <= 1e-2F * peak;
+                std::cout << "wide-tile rows=" << n << " max_abs_diff_vs_m64=" << worst << " peak=" << peak
+                          << " equal=" << (m64 == actual) << (close ? " PASS" : " FAIL") << '\n';
+                if (!close) {
+                    ok = false;
+                    break;
+                }
+                upload(input, std::span(input_host));
+                upload(ids, full_ids);
+            } else if (!matches_singleton(n - 1U) || (n > 64U && (!matches_singleton(63U) || !matches_singleton(64U)))) {
                 std::cerr << "FP16 singleton identity failed at " << n << " rows\n";
                 ok = false;
                 break;
@@ -658,6 +684,23 @@ bool bench_sparse_resident(const Experts& expert_bank, const Device& d, std::mt1
                 std::cerr << "BF16 control failed at " << n << " rows\n";
                 ok = false;
                 break;
+            }
+            if (wide_tile) {
+                std::array<std::vector<float>, 2> wide_timings;
+                for (unsigned repeat = 0U; repeat < 3U; ++repeat) {
+                    for (const bool m128 : {false, true, true, false}) {
+                        require_hip(hipEventRecord(start, nullptr), "wide start");
+                        require_hip(submit(n, m128 ? schedule : grouped::Schedule::pretile_m64, fp16), "timed wide");
+                        require_hip(hipEventRecord(stop, nullptr), "wide stop");
+                        require_hip(hipEventSynchronize(stop), "wide sync");
+                        float ms = 0.0F;
+                        require_hip(hipEventElapsedTime(&ms, start, stop), "wide timing");
+                        wide_timings[m128 ? 1U : 0U].push_back(ms);
+                    }
+                }
+                for (auto& arm : wide_timings) std::ranges::sort(arm);
+                std::cout << "wide-tile rows=" << n << " m64_ms=" << (wide_timings[0][2] + wide_timings[0][3]) / 2.0F
+                          << " m128_ms=" << (wide_timings[1][2] + wide_timings[1][3]) / 2.0F << '\n';
             }
             if (post_down) {
                 double err2 = 0.0, ref2 = 0.0;
@@ -801,6 +844,9 @@ int main(int argc, char** argv) {
     const auto fp16 = mode == "--bench-pretile-fp16" ? preweighted :
                       mode == "--check-pretile-fp16-post-down" ? postweighted : off;
     const bool wide = fp16 != off || mode == "--bench-pretile-wide";
+    // No-model fixture: no profile resolver runs, so the explicit switch stands as the admission.
+    const char* wide_tile = std::getenv("STRIX_HIP_PREFILL_MOE_WIDE");
+    strix::lowprec::hip_prefill_moe_wide_admitted() = wide_tile && std::string(wide_tile) == "1";
     if ((sparse || resident || wide) && !grouped::register_wmma::sparse_device()) {
         std::cerr << mode << " requires gfx1151\n";
         return 2;

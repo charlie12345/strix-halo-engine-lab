@@ -635,7 +635,7 @@ void test_wide_expert_batch_decode() {
 
 void test_row() {
     require(mini::kMiniProfile.table.size() == mini::kMiniLevers.size(), "Inkling lever table bound to the engine");
-    require(mini::kMiniProfile.table.size() == 49U, "Inkling profile rows (49, incl. the K-split router)");
+    require(mini::kMiniProfile.table.size() == 50U, "Inkling profile rows (50, incl. the K-split router and the prefill MoE wide tile)");
     require(mini::kMiniLevers[10].name == mini::kMiniVisionRecipe, "image recipe sits before the block-candidate row");
     require(mini::kMiniLevers[11].name == strix::spec::kBlockDraftLever.name &&
                 mini::kMiniLevers[12].name == strix::weight::kAttentionHeadSP4Lever.name &&

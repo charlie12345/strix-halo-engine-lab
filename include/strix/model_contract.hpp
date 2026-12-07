@@ -34,6 +34,9 @@ struct ModelContract {
     std::string_view name = "qwen3.8-flash-next";
     std::string_view gguf_architecture = "qwen4exp";
     std::string_view source_pack = "Q4_K_XL";
+    // FAST gate v2 PASS receipt of the capability lever column ([gates] fast_v2 of the description; empty = none, FAST
+    // resolves the EXACT column). Flash Next has none: its qualified content has its own path.
+    std::string_view fast_gate_v2{};
     std::uint64_t vocab_size = 248320;
     std::uint64_t hidden_size = 2560;
     std::uint64_t max_position_embeddings = 262144;

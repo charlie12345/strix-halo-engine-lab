@@ -135,7 +135,17 @@ proposal_quant = "q4_0"
 group_by_depth = true
 require_width_identity = true
 
-# No qualified row binds this contract: every preset resolves the native (EXACT-equivalent) column until gate v2.
+# FAST gate v2 receipt of the capability lever column (ModelContract::fast_gate_v2; empty = FAST resolves the EXACT
+# column). Column: A8 routed gate/up + grouped Q5_1 down and split-K HC decode (Mode::fast), FP16 eight-head prefill
+# attention, capability prompt FP16 program. Gate (tools/strix-gate/README.md "FAST gate v2", class rule): HIP gfx1151,
+# qwen4-35b-a3b-q4_k.gguf, heldout/v1 documents, L2048 + 120 forced held-out rows, route replay + free run (3 free null
+# seeds), 32 cases / 3,840 rows (chat, code, prose-en 840 each; prose-es 1,320 after its declared extension to all 11
+# parents): replay KL 0.00020, top-1 0.9924, dNLL +0.00014; free KL 0.0123, dNLL +0.0005, route flips 1.14 x null.
+# IU4 decode (STRIX_QWEN_DECODE_IU4) is NOT in the column: it fails the same gate (replay KL 0.044, dNLL +0.033).
+[gates]
+fast_v2 = "k-gatev2-q4k-l2048-r120-v1"
+
+# Presets: default and implicit resolve the native (EXACT-equivalent) column; fast takes the gated column above.
 [presets]
 default = "exact"
 native_kv = "bf16"

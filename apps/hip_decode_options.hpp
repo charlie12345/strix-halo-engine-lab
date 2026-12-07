@@ -494,8 +494,7 @@ struct Options {
     // FP16 WMMA kernels on them with FP32 raw slot dots. Decode keeps the stored experts.
     bool prompt_moe_h32 = false;
     std::string prompt_moe_h32_receipt;
-    // STRIX_QWEN_CAPABILITY_PROMPT_F16 (absent or 0 = off, 1 = on) and its
-    // STRIX_PREFILL_QSA_EIGHT_HEADS: unset = tier default (qwen_lever::prompt_qsa_eight_heads_auto).
+    // STRIX_PREFILL_QSA_EIGHT_HEADS and STRIX_QWEN_CAPABILITY_PROMPT_F16 follow the shared prompt policy.
     std::optional<bool> prompt_qsa_eight_heads_request;
     bool prompt_qsa_eight_heads = false;
     // resolution (resolve_capability_profile): the kFastPrefillCap* families whose kernels admit the contract geometry
@@ -4902,10 +4901,9 @@ inline bool ordinary_cpu_generation(const Options& options, bool permit_generati
         !options.prefetch_hc_projection_next_tile && !options.prefetch_q8_lm_head && !options.wave8_q8_lm_head &&
         !options.wave8_q8_qsa_output;
 }
-// Whether the A8 routed set of this contract passed FAST gate v2 (then FAST takes it by default). No capability-path
-// contract holds that receipt yet (models/qwen4-35b-a3b.toml [presets]: every preset resolves the EXACT column until
-// gate v2); the qualified Flash Next content has its own path. Flip per contract with the gate v2 PASS receipt.
-inline bool qwen_fast_gate_v2(const ModelContract&) noexcept { return false; }
+// The receipt is model data. The explicit FAST capability set uses it to select
+// the qualified prompt options alongside the A8 routed set and split-K HC.
+inline bool qwen_fast_gate_v2(const ModelContract& model) noexcept { return !model.fast_gate_v2.empty(); }
 
 // A receipt string inside a JSON string field: admission reasons are free text.
 inline std::string json_safe_receipt(std::string text) {
@@ -5005,8 +5003,9 @@ inline OptimizationProfileResolution resolve_capability_profile(
             code_requested && !prefill_master_off && !h32, tier);   // BF16 codes: K-quant only
         options.prompt_moe_wmma_bf16 = options.prompt_moe_wmma && options.prompt_moe_wmma_bf16_request &&
             !prefill_master_off && !h32;
+        const bool fast_gate = options.lever_capability == qwen_lever::Mode::fast && qwen_fast_gate_v2(model);
         const bool eight_heads_auto = !options.prompt_qsa_eight_heads_request.has_value() &&
-            qwen_lever::prompt_qsa_eight_heads_auto(tier);
+            qwen_lever::prompt_qsa_eight_heads_auto(tier, fast_gate);
         const bool eight_heads_wanted = options.prompt_qsa_eight_heads_request.value_or(eight_heads_auto);
         options.prompt_qsa_eight_heads = eight_heads_wanted && options.prompt_rows_admitted &&
             (tier == qwen_lever::Tier::fast || tier == qwen_lever::Tier::turbo) && !prefill_master_off &&
@@ -5021,10 +5020,11 @@ inline OptimizationProfileResolution resolve_capability_profile(
         if (code_requested)
             result.prompt_capability_receipt += (options.prompt_moe_components & strix::kFastPrefillMoeBf16Code)
                 ? " moe_operand=moe-kquant-bf16-code-v1" : " moe_operand=declined";
-        // FP16 WMMA prompt arithmetic of dense and HC families is explicit on this route.
         if (eight_heads_wanted)
             result.prompt_capability_receipt += options.prompt_qsa_eight_heads ?
-                (eight_heads_auto ? " qsa_eight_heads=fp16-v1-turbo-default" : " qsa_eight_heads=fp16-v1-candidate") :
+                (!eight_heads_auto ? " qsa_eight_heads=fp16-v1-candidate" :
+                 tier == qwen_lever::Tier::turbo ? " qsa_eight_heads=fp16-v1-turbo-default" :
+                                                   " qsa_eight_heads=fp16-v1-fast-gate-v2-explicit-column") :
                 " qsa_eight_heads=declined";
         // The integer W4A4 body rides that route: same tiers, and only where the loader will build images.
         result.prompt_capability_receipt += resolve_prompt_moe_w4a4(options, manifest, options.prompt_moe_wmma, "no-wmma-prompt-moe");
@@ -5033,12 +5033,13 @@ inline OptimizationProfileResolution resolve_capability_profile(
         const bool q8_bf16_requested = qwen_lever::prompt_q8_bf16_requested(options.capability_prompt_q8_bf16_request,
             tier, options.capability_prompt_q8_bf16_epoch_request);
         const bool q8_bf16 = !prefill_master_off && q8_bf16_requested &&
-            qwen_lever::prompt_f16(options.capability_prompt_f16_request.value_or(true), tier);
-        const bool all_f16 = qwen_lever::prompt_f16(options.capability_prompt_f16_request, tier) || q8_bf16;
+            qwen_lever::prompt_f16(options.capability_prompt_f16_request.value_or(true), tier, fast_gate);
+        // FP16 WMMA prompt arithmetic of dense and HC families: the tier default (TURBO; FAST with the gate v2 receipt).
+        const bool all_f16 = qwen_lever::prompt_f16(options.capability_prompt_f16_request, tier, fast_gate) || q8_bf16;
         const auto hc = qwen_lever::prompt_hc_requests(options.capability_prompt_hc_down_i8_request,
             options.capability_prompt_hc_inject_norm_request, tier, options.capability_prompt_hc_next_inject_request);
         const bool hc_f16 = (hc.down_i8 || hc.inject_norm) &&
-            qwen_lever::prompt_f16(options.capability_prompt_f16_request.value_or(true), tier);
+            qwen_lever::prompt_f16(options.capability_prompt_f16_request.value_or(true), tier, fast_gate);
         if (!prefill_master_off && options.prompt_rows_admitted && (all_f16 || hc_f16)) {
             const auto f16 = qwen_lever::prompt_f16_families(model, prompt, cap);
             options.capability_prompt_f16 = all_f16 ? f16.families : (f16.families & strix::kFastPrefillCapHc);
@@ -5143,7 +5144,7 @@ inline OptimizationProfileResolution resolve_optimization_profile(
     // bundle; its non-Q8 tensors run the GSQ kernels (own numerical identities and CPU oracles).
     const char* gsq_admit = ::strix::levers::raw("STRIX_GSQ_Q20_A8");
     // Every other described Qwen contract takes the capability path BY DEFAULT: the tier's lever set (qwen_lever::tier_mode:
-    // EXACT/quality -> exact set, FAST -> exact set until the contract holds a gate v2 PASS, TURBO -> + A8 routed set).
+    // EXACT/quality/FAST -> exact set, TURBO -> + A8 routed set).
     // STRIX_QWEN_LEVER_CAPABILITY=0 is the off switch, exact|fast an explicit set. The qualified Flash Next content
     // never enters; another Flash Next file keeps the reasons below unless the switch names a set explicitly. A contract
     // the capability does not admit (no hyper-connections / no router, e.g. dense) falls through to the reasons below
@@ -5152,7 +5153,7 @@ inline OptimizationProfileResolution resolve_optimization_profile(
         (content_identity == validated_model_content_identity || (gsq_admit && std::string_view(gsq_admit) == "1"));
     const auto lever_mode = options.lever_capability ? *options.lever_capability :
         model.is_qwen38_flash_next() ? qwen_lever::Mode::off :
-        qwen_lever::tier_mode(lever_tier(options.product_profile.profile), qwen_fast_gate_v2(model));
+        qwen_lever::tier_mode(lever_tier(options.product_profile.profile), false);
     if (!qualified_flash_next && lever_mode != qwen_lever::Mode::off) {
         // Planned PLE IO is an explicit operator organization, not a lever profile (same reason as the qualified path).
         if (options.planned_ple_io)

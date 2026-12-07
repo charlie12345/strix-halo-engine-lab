@@ -259,7 +259,13 @@ qwen_lever::Capability full_decode() {
 
 int main() try {
     const auto fn = ModelContract::qwen38_flash_next();
-    const auto q4 = ModelContract::qwen4_35b_a3b();
+    // The shipped Qwen4 receipt governs the prompt members of the explicit FAST column.
+    const auto q4_gated = ModelContract::qwen4_35b_a3b();
+    const auto q4 = [&q4_gated] {
+        auto m = q4_gated;
+        m.fast_gate_v2 = {};
+        return m;
+    }();
     expect(qsa_shape::prefill_eight_heads(q4.attention_heads, q4.kv_heads, q4.head_dim) &&
         !qsa_shape::prefill_eight_heads(fn.attention_heads, fn.kv_heads, fn.head_dim) &&
         !qsa_shape::prefill_eight_heads(17U, 2U, q4.head_dim) &&
@@ -389,9 +395,16 @@ int main() try {
             !qwen_lever::parse_prompt_qsa_eight_heads_switch("").has_value() &&
             qwen_lever::parse_prompt_qsa_eight_heads_switch("1") == true &&
             qwen_lever::parse_prompt_qsa_eight_heads_switch("0") == false &&
-            qwen_lever::prompt_qsa_eight_heads_auto(Tier::turbo) && !qwen_lever::prompt_qsa_eight_heads_auto(Tier::fast) &&
-            !qwen_lever::prompt_qsa_eight_heads_auto(Tier::exact) && !qwen_lever::prompt_qsa_eight_heads_auto(Tier::quality),
-            "STRIX_PREFILL_QSA_EIGHT_HEADS: explicit on/off, absent = TURBO default only");
+            qwen_lever::prompt_qsa_eight_heads_auto(Tier::turbo, false) &&
+            !qwen_lever::prompt_qsa_eight_heads_auto(Tier::fast, false) &&
+            !qwen_lever::prompt_qsa_eight_heads_auto(Tier::exact, false) &&
+            !qwen_lever::prompt_qsa_eight_heads_auto(Tier::quality, false),
+            "STRIX_PREFILL_QSA_EIGHT_HEADS: explicit on/off, absent = TURBO default only without a FAST gate v2 receipt");
+        expect(qwen_lever::prompt_qsa_eight_heads_auto(Tier::turbo, true) &&
+            qwen_lever::prompt_qsa_eight_heads_auto(Tier::fast, true) &&
+            !qwen_lever::prompt_qsa_eight_heads_auto(Tier::exact, true) &&
+            !qwen_lever::prompt_qsa_eight_heads_auto(Tier::quality, true),
+            "STRIX_PREFILL_QSA_EIGHT_HEADS: a FAST gate v2 receipt adds the FAST default, never EXACT / quality");
         refused = false;
         try { (void)qwen_lever::parse_prompt_qsa_eight_heads_switch("yes"); } catch (const std::invalid_argument&) { refused = true; }
         expect(refused, "STRIX_PREFILL_QSA_EIGHT_HEADS refuses other values");
@@ -424,11 +437,15 @@ int main() try {
         refused = false;
         try { (void)qwen_lever::parse_prompt_f16_switch("on"); } catch (const std::invalid_argument&) { refused = true; }
         expect(refused, "STRIX_QWEN_CAPABILITY_PROMPT_F16 refuses other values");
-        expect(qwen_lever::prompt_f16(std::nullopt, Tier::turbo) && !qwen_lever::prompt_f16(std::nullopt, Tier::fast) &&
-            !qwen_lever::prompt_f16(std::nullopt, Tier::exact) && !qwen_lever::prompt_f16(std::nullopt, Tier::quality) &&
-            qwen_lever::prompt_f16(true, Tier::fast) && qwen_lever::prompt_f16(true, Tier::turbo) && !qwen_lever::prompt_f16(true, Tier::exact) &&
-            !qwen_lever::prompt_f16(true, Tier::quality) && !qwen_lever::prompt_f16(false, Tier::turbo),
-            "prompt FP16 tier rule");
+        for (const bool gate : {false, true})
+            expect(qwen_lever::prompt_f16(std::nullopt, Tier::turbo, gate) &&
+                qwen_lever::prompt_f16(std::nullopt, Tier::fast, gate) == gate &&
+                !qwen_lever::prompt_f16(std::nullopt, Tier::exact, gate) &&
+                !qwen_lever::prompt_f16(std::nullopt, Tier::quality, gate) &&
+                qwen_lever::prompt_f16(true, Tier::fast, gate) && qwen_lever::prompt_f16(true, Tier::turbo, gate) &&
+                !qwen_lever::prompt_f16(true, Tier::exact, gate) && !qwen_lever::prompt_f16(true, Tier::quality, gate) &&
+                !qwen_lever::prompt_f16(false, Tier::turbo, gate) && !qwen_lever::prompt_f16(false, Tier::fast, gate),
+                std::string("prompt FP16 tier rule (FAST gate v2 receipt ") + (gate ? "held)" : "absent)"));
         expect((strix::kFastPrefillCapF16 & (strix::kFastPrefillKnown | strix::kFastPrefillMoeKQuant)) == 0U,
             "the capability FP16 families have no --prefill-fast-components spelling");
         // Qwen4 geometry: every dense width (2048, 4096, 512) is one the FP16 forms take; HC goes to its launcher.
@@ -798,6 +815,32 @@ int main() try {
                 ((pair.fast_components & kFastPrefillQsaEightHeads) != 0U) == turbo &&
                 numerical_profile_pair(served.options) == pair, "8K BF16 QSA provisional TURBO default has CLI/server parity: " +
                 std::string(tier) + " CLI=" + cli.reason + " " + cli.error + " server=" + served.reason + " " + served.error);
+            // 6b. The shipped Qwen4 receipt keeps the incumbent defaults and qualifies the explicit FAST column.
+            const auto gated = [&](const Options& options) {
+                return resolve_effective_config({options, {}, false}, q4_gated, info, file, "other-content", caps, memory);
+            };
+            const auto gcli = gated(prompt);
+            const auto gsrv = gated(server);
+            const bool lossy_default = turbo;
+            expect(gcli.admitted && gcli.options.prompt_qsa_eight_heads == lossy_default &&
+                gsrv.options.prompt_qsa_eight_heads == lossy_default &&
+                (gcli.options.capability_prompt_f16 != 0U) == lossy_default &&
+                gsrv.options.capability_prompt_f16 == gcli.options.capability_prompt_f16 &&
+                numerical_profile_pair(gsrv.options) == numerical_profile_pair(gcli.options),
+                "gated contract: incumbent prompt defaults have CLI/server parity: " + std::string(tier) +
+                " CLI=" + gcli.reason + " " + gcli.error);
+            if (tier == "fast") {
+                auto explicit_cli = prompt;
+                auto explicit_server = server;
+                explicit_cli.lever_capability = qwen_lever::Mode::fast;
+                explicit_server.lever_capability = qwen_lever::Mode::fast;
+                const auto xcli = gated(explicit_cli);
+                const auto xsrv = gated(explicit_server);
+                expect(xcli.admitted && xsrv.admitted && xcli.options.prompt_qsa_eight_heads &&
+                    xsrv.options.prompt_qsa_eight_heads && xcli.options.capability_prompt_f16 != 0U &&
+                    numerical_profile_pair(xsrv.options) == numerical_profile_pair(xcli.options),
+                    "explicit gated FAST column has CLI/server parity");
+            }
             auto off = prompt;
             off.prompt_qsa_eight_heads_request = false;
             auto baseline = pair;

@@ -262,6 +262,9 @@ ModelContract read_contract(const ModelDescription& file, Checks& check, const M
     };
     if (flash_next) a4_leaves(STRIX_A4_POLICY_VALUE(model_data::qwen3_8_flash_next::moe));
     else if (out.name == "qwen4-35b-a3b") a4_leaves(STRIX_A4_POLICY_VALUE(model_data::qwen4_35b_a3b::moe));
+    // FAST gate v2 receipt of the lever column (ModelContract::fast_gate_v2): the file must equal the compiled copy.
+    if (out.name == "qwen4-35b-a3b")
+        check.fixed(file, "gates.fast_v2", Value{std::string(model_data::qwen4_35b_a3b::gates::fast_v2)});
     check.unknown(file.fields);
     if (check.errors.empty()) {
         const auto error = out.validate();

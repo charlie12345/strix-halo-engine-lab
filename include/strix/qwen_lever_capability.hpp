@@ -143,13 +143,16 @@ inline constexpr std::uint64_t kPromptMoeWmmaAutoMinTokens = 8192U;
     if (std::string_view(value) == "0") return false;
     throw std::invalid_argument("STRIX_PREFILL_QSA_EIGHT_HEADS must be 0 or 1");
 }
-// Tier default of the FP16 eight-head prefill attention (no explicit switch): TURBO on, every other tier off.
+// Tier default of the FP16 eight-head prefill attention (no explicit switch): TURBO on; FAST on when the contract holds
+// a FAST gate v2 PASS of its lever column (fast_gate_v2, ModelContract::fast_gate_v2); EXACT and quality off.
 // Cause: the fused union attend groups G x (16 / TR) query heads per KV head (12 at the default tile), so a model with
 // eight query heads per KV head (Qwen4 35B-A3B: 16 / 2) is declined by the fused route and runs the exact score /
 // softmax / value groups; the eight-head form (TR 4, G 2) is the only fused attend that covers it. Receipt: allin54 mx
 // (Qwen4 35B-A3B UD-Q4_K_XL, gfx1151, p8192 TURBO, cluster1) ref 9361.6 ms -> eight heads 5220.3 ms prefill, generated
-// ids identical over the 8 decode steps, logits changed (lossy). FAST stays opt-in until its gate v2 receipt.
-[[nodiscard]] constexpr bool prompt_qsa_eight_heads_auto(Tier tier) noexcept { return tier == Tier::turbo; }
+// ids identical over the 8 decode steps, logits changed (lossy). FAST takes it with the contract's gate v2 receipt.
+[[nodiscard]] constexpr bool prompt_qsa_eight_heads_auto(Tier tier, bool fast_gate_v2) noexcept {
+    return tier == Tier::turbo || (tier == Tier::fast && fast_gate_v2);
+}
 
 // A request for an operand on a compatible pack can select its grouped
 // envelope. The explicit envelope-off and prefill master switches win.
@@ -193,12 +196,13 @@ struct PromptHcRequests {
     if (std::string_view(value) == "0") return false;
     throw std::invalid_argument("STRIX_QWEN_CAPABILITY_PROMPT_F16 must be 0 or 1");
 }
-// The capability prompt route's FP16 WMMA prompt arithmetic (FP16 operand rounding, lossy vs the serial rows: a
-// TURBO-class numerical identity, unqualified). TURBO takes it by default (record value), FAST only on the explicit 1,
-// EXACT and quality never (their explicit 1 is declined in the receipt); an explicit 0 turns it off under every tier.
-[[nodiscard]] constexpr bool prompt_f16(std::optional<bool> requested, Tier tier) noexcept {
+// The capability prompt route's FP16 WMMA prompt arithmetic (FP16 operand rounding vs the serial rows: a lossy
+// numerical identity). TURBO takes it by default (record value); FAST by default when the contract holds a FAST
+// gate v2 PASS of its lever column (fast_gate_v2), else only on the explicit 1; EXACT and quality never (their explicit
+// 1 is declined in the receipt); an explicit 0 turns it off under every tier.
+[[nodiscard]] constexpr bool prompt_f16(std::optional<bool> requested, Tier tier, bool fast_gate_v2) noexcept {
     if (tier == Tier::exact || tier == Tier::quality) return false;
-    return requested.value_or(tier == Tier::turbo);
+    return requested.value_or(tier == Tier::turbo || (tier == Tier::fast && fast_gate_v2));
 }
 
 [[nodiscard]] constexpr Mode tier_mode(Tier tier, bool fast_gate_v2) noexcept {

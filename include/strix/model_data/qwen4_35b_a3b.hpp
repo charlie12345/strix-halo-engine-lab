@@ -57,6 +57,9 @@ inline constexpr std::string_view expert_gate_up[] = {"q8_0"};
 inline constexpr std::string_view index_projection = "bf16";
 inline constexpr std::string_view normalization = "f32";
 } // namespace formats
+namespace gates {
+inline constexpr std::string_view fast_v2 = "k-gatev2-q4k-l2048-r120-v1";
+} // namespace gates
 namespace gdn {
 inline constexpr std::int64_t conv_kernel = 4;
 inline constexpr bool conv_silu = true;

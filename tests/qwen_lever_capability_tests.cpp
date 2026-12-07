@@ -279,7 +279,12 @@ int main() try {
     expect(lever_tier(strix::profile::Name::standard) == Tier::exact && lever_tier(strix::profile::Name::fast) == Tier::fast &&
         lever_tier(strix::profile::Name::turbo) == Tier::turbo && lever_tier(strix::profile::Name::quality) == Tier::quality,
         "product tier -> lever tier");
-    expect(!qwen_fast_gate_v2(q4), "qwen4 holds no FAST gate v2 PASS yet: FAST resolves the EXACT set");
+    // The FAST gate v2 receipt is description data ([gates] fast_v2 -> ModelContract::fast_gate_v2).
+    auto q4_ungated = q4;
+    q4_ungated.fast_gate_v2 = {};
+    expect(qwen_fast_gate_v2(q4) && !q4.fast_gate_v2.empty() && !qwen_fast_gate_v2(q4_ungated) &&
+        !qwen_fast_gate_v2(ModelContract::qwen38_flash_next()),
+        "qwen4 holds its FAST gate v2 receipt; a contract without one (and Flash Next) resolves the EXACT set");
 
     // 2. Off switch (=0): Qwen4 keeps the pre-capability reason and no lever.
     set_mode("0");
@@ -289,7 +294,7 @@ int main() try {
         expect(!r.automatic_applied && r.reason == "checkpoint-content-not-qualified" && !o.parallel_hyper_mix &&
             !o.lever_capability_applied && r.capability_receipt.empty(), "off: qwen4 unchanged (" + r.reason + ")");
     }
-    // 2b. Default (switch unset): the tier decides. Implicit FAST and --profile exact -> EXACT set; TURBO -> + A8.
+    // 2b. Implicit FAST keeps the EXACT set. Explicit FAST selects the qualified column.
     set_mode(nullptr);
     {
         auto o = parse({"decoder", "m", "1"});
@@ -297,19 +302,31 @@ int main() try {
         o.tokens.assign(8, 1);
         o.generate_tokens = 16;
         const auto r = resolve_optimization_profile(o, q4, info, q4k, "qwen4-content", true);
-        expect(r.automatic_applied && r.selected == "capability-exact-v1-output" && o.parallel_hyper_mix &&
-            o.lane_chain_hyper_output && o.wave_moe_router_topk && o.lever_capability_applied,
-            "default FAST tier: EXACT set on (" + r.selected + ")");
-        expect(!o.q4k_a8g32_gate_up && !o.grouped_exact_q51_down && !o.q51_slot_parallel_down && !o.batched_moe_activation,
-            "default FAST tier: no A8 before gate v2");
-        expect(!o.hc_splitk_capability, "default FAST tier: no split-K HC before gate v2 (EXACT lane chains)");
+        expect(r.automatic_applied && r.selected == "capability-exact-v1-output" &&
+            !o.q4k_a8g32_gate_up && !o.hc_splitk_capability && o.lever_capability_applied,
+            "implicit FAST retains the EXACT set with the receipt (" + r.selected + ")");
+        auto u = parse({"decoder", "m", "1"});
+        u.tokens.assign(8, 1);
+        u.generate_tokens = 16;
+        const auto ru = resolve_optimization_profile(u, q4_ungated, info, q4k, "qwen4-content", true);
+        expect(ru.automatic_applied && ru.selected == "capability-exact-v1-output" && u.parallel_hyper_mix &&
+            u.lane_chain_hyper_output && u.wave_moe_router_topk && u.lever_capability_applied,
+            "default FAST tier without a receipt: EXACT set on (" + ru.selected + ")");
+        expect(!u.q4k_a8g32_gate_up && !u.grouped_exact_q51_down && !u.q51_slot_parallel_down && !u.batched_moe_activation,
+            "default FAST tier without a receipt: no A8");
+        expect(!u.hc_splitk_capability, "default FAST tier without a receipt: no split-K HC (EXACT lane chains)");
         auto e = parse({"decoder", "m", "1"});
         e.product_profile.profile = strix::profile::Name::standard;
         auto f = parse({"decoder", "m", "1"});
         const auto re = resolve_optimization_profile(e, q4, info, q4k, "qwen4-content", true);
-        const auto rf = resolve_optimization_profile(f, q4, info, q4k, "qwen4-content", true);
+        const auto rf = resolve_optimization_profile(f, q4_ungated, info, q4k, "qwen4-content", true);
+        auto g = parse({"decoder", "m", "1"});
+        g.lever_capability = qwen_lever::Mode::fast;
+        const auto rg = resolve_optimization_profile(g, q4, info, q4k, "qwen4-content", true);
         expect(lever_values(e) == lever_values(f) && re.selected == "capability-exact-v1" && re.selected == rf.selected,
-            "EXACT tier == FAST tier before gate v2");
+            "EXACT tier == FAST tier without a receipt");
+        expect(rg.selected == "capability-fast-a8-v1" && !e.q4k_a8g32_gate_up && !e.hc_splitk_capability,
+            "EXACT keeps its set; explicit FAST takes the gated column (" + rg.selected + ")");
         auto t = parse({"decoder", "m", "1"});
         t.product_profile.profile = strix::profile::Name::turbo;
         t.tokens.assign(8, 1);

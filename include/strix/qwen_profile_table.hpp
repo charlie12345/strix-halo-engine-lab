@@ -37,7 +37,8 @@ inline constexpr Lever table[] = {
     // Served cohort passes over non-A8 packs (Q4_K / Q5_1 experts, FP32 Q8 QSA): one routed-expert union per layer over
     // every member's rows and the wide 16/32-row QSA form, instead of one expert pass per member. Per-row arithmetic is
     // the serial chain (moe_exact_window_rows_profile, slot-ordered merge), so the column only changes the launch
-    // schedule. EXACT stays opt-in until a served per-request identity receipt.
+    // schedule. EXACT already runs it: the empty EXACT cell leaves the builtin 1 (kKnownWindowExactBatchDefault,
+    // strix/known_window_cohort.hpp; served C8 EXACT per-request ids equal the C1 serial ids, allin56 g30b).
     {.name = "cohort_exact_batch", .env = "STRIX_COHORT_EXACT_BATCH", .option = "",
      .value = {"", "1", "", "1"}, .builtin = "1", .kind = Kind::exact,
      .ready = {true, false, true, false}, .runnable = {true, true, true, true},
@@ -120,7 +121,9 @@ inline constexpr Lever table[] = {
      .identity = {{{"0", "v1"}, {"1", "moe-kquant-bf16-activation-v1"}}}, .omit_builtin_ladder = true},
     // TURBO default through the shared capability resolver (qwen_lever::prompt_hc_requests; the row exports nothing,
     // so an unset env keeps that default and =0 turns it off): the incumbent HC arithmetic in one schedule, UD TURBO
-    // 8K 2666 -> ~2550 ms with the same logits hash as its control (k-tkc3 12-07). FAST/EXACT stay explicit.
+    // 8K 2666 -> ~2550 ms with the same logits hash as its control (k-tkc3 12-07). FAST takes it by default only where
+    // FAST already selected the FP16 HC route (prompt_hc_requests fast_f16_selected). EXACT cannot take it: the fold
+    // runs only on the FP16 WMMA wide HC rows (hyper_mix_known_prefill_rows_launch_folded needs fast_prefill_wmma).
     {.name = "hc_inject_norm", .env = "STRIX_PREFILL_HC_INJECT_NORM", .option = "", .value = {},
      .builtin = "0", .kind = Kind::bit_changing, .ready = {true, false, true, false},
      .runnable = {false, true, false, true}, .target = "capability HC combine, inject and RMS norm", .off = "0",

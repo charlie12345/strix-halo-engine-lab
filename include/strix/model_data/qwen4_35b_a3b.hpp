@@ -59,6 +59,7 @@ inline constexpr std::string_view normalization = "f32";
 } // namespace formats
 namespace gates {
 inline constexpr std::string_view fast_v2 = "k-gatev2-q4k-l2048-r120-v1";
+inline constexpr std::string_view fast_v2_prompt = "";
 } // namespace gates
 namespace gdn {
 inline constexpr std::int64_t conv_kernel = 4;

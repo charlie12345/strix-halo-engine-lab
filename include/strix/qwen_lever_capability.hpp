@@ -193,14 +193,24 @@ struct PromptHcRequests {
     bool inject_norm;
 };
 
+// fast_f16_selected: the FAST tier already runs the gated FP16 prompt program (prompt_f16 with its gate v2 receipt), so
+// the HC family is on the FP16 route the fold reads.
 [[nodiscard]] constexpr PromptHcRequests prompt_hc_requests(std::optional<bool> down_i8,
-    std::optional<bool> inject_norm, Tier tier, bool next_inject_requested) noexcept {
-    // inject_norm keeps the incumbent HC arithmetic (one schedule): the TURBO default on its own. The Q8 down fold
-    // stays implied only by the next-injection request with neither member explicitly off.
+    std::optional<bool> inject_norm, Tier tier, bool next_inject_requested, bool fast_f16_selected = false) noexcept {
+    // inject_norm keeps the incumbent HC arithmetic (one schedule): the TURBO default on its own, and the FAST default
+    // where FAST already selected the FP16 HC route (never a reason to select that route: the fold rides it). The Q8 down
+    // fold stays implied only by the next-injection request with neither member explicitly off.
     const bool imply_fold = tier == Tier::turbo && next_inject_requested &&
         down_i8 != false && inject_norm != false;
-    return {down_i8.value_or(imply_fold), inject_norm.value_or(tier == Tier::turbo)};
+    return {down_i8.value_or(imply_fold),
+            inject_norm.value_or(tier == Tier::turbo || (tier == Tier::fast && fast_f16_selected))};
 }
+static_assert(prompt_hc_requests({}, {}, Tier::fast, false, true).inject_norm &&
+                  !prompt_hc_requests({}, {}, Tier::fast, false, false).inject_norm &&
+                  !prompt_hc_requests({}, false, Tier::fast, false, true).inject_norm &&
+                  !prompt_hc_requests({}, {}, Tier::fast, true, true).down_i8 &&
+                  !prompt_hc_requests({}, {}, Tier::exact, false, true).inject_norm,
+              "HC inject+norm: FAST default only on its selected FP16 HC route; no Q8 down fold outside TURBO");
 
 [[nodiscard]] constexpr std::uint32_t prompt_moe_components(bool envelope, bool code, Tier tier) noexcept {
     if (!prompt_moe_wmma(envelope, true, tier)) return 0U;
@@ -232,6 +242,31 @@ struct PromptHcRequests {
     }
     return Mode::exact;
 }
+// FAST prompt column (contract receipt [gates] fast_v2_prompt, ModelContract::fast_gate_v2_prompt): the capability FP16
+// prompt program, the FP16 eight-head prefill attention and split-K HC decode WITHOUT the A8 routed set. The FAST tier
+// takes it by default on a file the whole gate v2 column does not admit (no A8 Q5_1 down, e.g. UD-Q4_K_XL), so the routed
+// MoE keeps its exact prompt routes (grouped union / K-quant envelope) while the dense, HC and attention families take the
+// gated FP16 forms. A file admitted whole takes the whole column; an explicit STRIX_QWEN_LEVER_CAPABILITY set wins.
+[[nodiscard]] constexpr bool fast_prompt_column(Tier tier, bool explicit_set, bool column_admitted_whole,
+                                                bool prompt_receipt) noexcept {
+    return tier == Tier::fast && !explicit_set && !column_admitted_whole && prompt_receipt;
+}
+// Split-K HC decode (16 tile chains + an ordered tile sum instead of one ascending chain: a FAST identity). Default on in
+// Mode::fast and in the FAST prompt column; STRIX_HC_SPLITK_DECODE=1 selects it explicitly under FAST / TURBO on an exact
+// set (gate candidate), =0 is the off switch everywhere; EXACT and quality never take it.
+[[nodiscard]] constexpr bool hc_splitk(std::optional<bool> requested, Tier tier, Mode mode, bool prompt_column) noexcept {
+    if (tier == Tier::exact || tier == Tier::quality || requested == false) return false;
+    return requested == true || mode == Mode::fast || prompt_column;
+}
+static_assert(fast_prompt_column(Tier::fast, false, false, true) && !fast_prompt_column(Tier::fast, false, true, true) &&
+                  !fast_prompt_column(Tier::fast, true, false, true) && !fast_prompt_column(Tier::exact, false, false, true) &&
+                  !fast_prompt_column(Tier::turbo, false, false, true) && !fast_prompt_column(Tier::fast, false, false, false),
+              "the FAST prompt column is a FAST-tier default only, on a file the whole column does not admit, with its receipt");
+static_assert(!hc_splitk(true, Tier::exact, Mode::exact, false) && !hc_splitk(std::nullopt, Tier::quality, Mode::fast, true) &&
+                  hc_splitk(std::nullopt, Tier::fast, Mode::exact, true) && !hc_splitk(std::nullopt, Tier::fast, Mode::exact, false) &&
+                  hc_splitk(true, Tier::fast, Mode::exact, false) && !hc_splitk(false, Tier::turbo, Mode::fast, true) &&
+                  hc_splitk(std::nullopt, Tier::turbo, Mode::fast, false),
+              "split-K HC: never EXACT/quality, =0 always off, default with Mode::fast or the prompt column");
 // EXACT and quality stay exact by construction: an explicit A8 routed set (switch = fast, lossy) under those tiers is one
 // startup refusal, never a silent override of the tier. off/exact are admitted under every tier.
 inline void check_switch_tier(std::optional<Mode> explicit_mode, Tier tier) {

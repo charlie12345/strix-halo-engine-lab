@@ -37,6 +37,9 @@ struct ModelContract {
     // FAST gate v2 PASS receipt of the capability lever column ([gates] fast_v2 of the description; empty = none, FAST
     // resolves the EXACT column). Flash Next has none: its qualified content has its own path.
     std::string_view fast_gate_v2{};
+    // FAST gate v2 PASS receipt of the prompt column without the A8 routed set ([gates] fast_v2_prompt; empty = none):
+    // qwen_lever::fast_prompt_column, for a file the whole column above does not admit.
+    std::string_view fast_gate_v2_prompt{};
     std::uint64_t vocab_size = 248320;
     std::uint64_t hidden_size = 2560;
     std::uint64_t max_position_embeddings = 262144;

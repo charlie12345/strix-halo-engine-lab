@@ -5003,6 +5003,8 @@ inline bool qwen_fast_gate_v2(const ModelContract& model) noexcept { return !mod
 inline bool qwen_fast_column_admitted(const ModelContract& model, const qwen_lever::Capability& cap) noexcept {
     return qwen_fast_gate_v2(model) && cap.a8_gate_up && cap.a8_q51_down;
 }
+// Gate v2 receipt of the FAST prompt column without the A8 set (qwen_lever::fast_prompt_column; model data).
+inline bool qwen_fast_prompt_gate_v2(const ModelContract& model) noexcept { return !model.fast_gate_v2_prompt.empty(); }
 
 // A receipt string inside a JSON string field: admission reasons are free text.
 inline std::string json_safe_receipt(std::string text) {
@@ -5022,10 +5024,15 @@ inline OptimizationProfileResolution resolve_capability_profile(
     qwen_lever::Mode mode, bool has_q4k_a8_runtime, bool permit_generation_defaults) {
     OptimizationProfileResolution result;
     const auto cap = qwen_lever::capability(model, manifest, info, has_q4k_a8_runtime, options.lever_ext);
-    if (mode == qwen_lever::Mode::fast && !options.lever_capability &&
-        lever_tier(options.product_profile.profile) == qwen_lever::Tier::fast && !qwen_fast_column_admitted(model, cap))
+    const auto product_tier = lever_tier(options.product_profile.profile);
+    const bool column_whole = qwen_fast_column_admitted(model, cap);
+    if (mode == qwen_lever::Mode::fast && !options.lever_capability && product_tier == qwen_lever::Tier::fast && !column_whole)
         mode = qwen_lever::Mode::exact;   // FAST default column only where the gated column is admitted whole
+    // A file the whole column does not admit takes the FAST prompt column (no A8) once the contract holds its own receipt.
+    const bool prompt_column = qwen_lever::fast_prompt_column(product_tier, options.lever_capability.has_value(),
+        column_whole, qwen_fast_prompt_gate_v2(model));
     result.capability_receipt = qwen_lever::receipt(mode, cap);
+    if (prompt_column) result.capability_receipt += " fast-prompt-column=" + std::string(model.fast_gate_v2_prompt);
     if (!cap.hyper_parallel || !cap.router_parallel) {
         result.reason = "capability-not-admitted";
         return result;
@@ -5045,10 +5052,13 @@ inline OptimizationProfileResolution resolve_capability_profile(
     // EXACT projections: a FAST identity, so only Mode::fast (TURBO; FAST after its gate v2 receipt) takes it. It
     // replaces the lane-chain projection where the catalog binds it (eager decode: the split-K launcher is not
     // graph safe; validate_config admits one of the two projections).
-    // STRIX_HC_SPLITK_DECODE=0 keeps the lane-chain projection (leave-one-out switch).
-    options.hc_splitk_capability = fast && cap.hyper_typed &&
-        hc_split::admits(model.hidden_size, model.hc_count, model.hc_lowrank) &&
-        strix::envcfg::flag("STRIX_HC_SPLITK_DECODE", true);
+    // STRIX_HC_SPLITK_DECODE=0 keeps the lane-chain projection (leave-one-out switch); =1 selects it under FAST / TURBO on
+    // an exact set (qwen_lever::hc_splitk); the FAST prompt column takes it with its receipt.
+    const char* splitk_raw = strix::envcfg::text("STRIX_HC_SPLITK_DECODE");
+    const std::optional<bool> splitk_request = splitk_raw && *splitk_raw ?
+        std::optional<bool>(strix::envcfg::parse_flag(splitk_raw, true)) : std::nullopt;
+    options.hc_splitk_capability = qwen_lever::hc_splitk(splitk_request, product_tier, mode, prompt_column) &&
+        cap.hyper_typed && hc_split::admits(model.hidden_size, model.hc_count, model.hc_lowrank);
     options.hc_lane_chain_projection = cap.hyper_lane_projection;
     if (options.hc_splitk_capability) result.capability_receipt += " hc-splitk=fast";
     options.moe_wave_rows = cap.moe_wave_rows;
@@ -5133,7 +5143,7 @@ inline OptimizationProfileResolution resolve_capability_profile(
             options.prompt_moe_components |= strix::kFastPrefillMoeKQuantBf16Activation;
         options.prompt_moe_wmma_bf16 = options.prompt_moe_wmma && options.prompt_moe_wmma_bf16_request &&
             !prefill_master_off && !h32 && !q51_down_envelope;
-        const bool fast_gate = mode == qwen_lever::Mode::fast && qwen_fast_gate_v2(model);
+        const bool fast_gate = (mode == qwen_lever::Mode::fast && qwen_fast_gate_v2(model)) || prompt_column;
         const bool eight_heads_auto = !options.prompt_qsa_eight_heads_request.has_value() &&
             qwen_lever::prompt_qsa_eight_heads_auto(tier, fast_gate);
         const bool eight_heads_wanted = options.prompt_qsa_eight_heads_request.value_or(eight_heads_auto);
@@ -5169,7 +5179,8 @@ inline OptimizationProfileResolution resolve_capability_profile(
         // FP16 WMMA prompt arithmetic of dense and HC families: the tier default (TURBO; FAST with the gate v2 receipt).
         const bool all_f16 = qwen_lever::prompt_f16(options.capability_prompt_f16_request, tier, fast_gate) || q8_bf16;
         const auto hc = qwen_lever::prompt_hc_requests(options.capability_prompt_hc_down_i8_request,
-            options.capability_prompt_hc_inject_norm_request, tier, options.capability_prompt_hc_next_inject_request);
+            options.capability_prompt_hc_inject_norm_request, tier, options.capability_prompt_hc_next_inject_request,
+            all_f16);
         const bool hc_f16 = (hc.down_i8 || hc.inject_norm) &&
             qwen_lever::prompt_f16(options.capability_prompt_f16_request.value_or(true), tier, fast_gate);
         if (!prefill_master_off && options.prompt_rows_admitted && (all_f16 || hc_f16)) {

@@ -144,6 +144,10 @@ require_width_identity = true
 # IU4 decode (STRIX_QWEN_DECODE_IU4) is NOT in the column: it fails the same gate (replay KL 0.044, dNLL +0.033).
 [gates]
 fast_v2 = "k-gatev2-q4k-l2048-r120-v1"
+# FAST prompt column WITHOUT the A8 routed set (capability FP16 prompt program, FP16 eight-head prefill attention,
+# split-K HC decode; qwen_lever::fast_prompt_column) for a file the column above does not admit whole (UD-Q4_K_XL: no
+# Q5_1 down). Empty until that column's own gate v2 PASS on such a file.
+fast_v2_prompt = ""
 
 # Presets: the native column remains the default. The explicit capability switch selects the gated column.
 [presets]

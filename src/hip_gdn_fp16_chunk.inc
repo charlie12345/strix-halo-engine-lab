@@ -1,4 +1,4 @@
-// qwen-gdn-fp16-chunk, numerical revisions 2/3: chunked (C = 32) gated delta rule in WY form on FP16 WMMA operands with
+// qwen-gdn-fp16-chunk: C32 (revisions 2/3) and C64 (revision 4) gated delta rule in WY form on FP16 WMMA operands with
 // FP32 accumulation, for the GDN prefill on gfx1151. Bit-changing (FAST) identity; the production token recurrence is
 // untouched. The route starts from the raw input-projection rows (conv fused) and ends at the gated-norm output.
 //
@@ -10,43 +10,47 @@
 // float_to_bf16, bf16_to_float, round_bf16, kGdnRowSpanKernel and <hip/hip_runtime.h>,
 // <cstdint>, <mutex>, <stdexcept>, <vector>.
 //
-// Contract (per value head h, key head kh = h % key_heads, chunks of 32 rows from the call start, m valid rows;
+// Contract (per value head h, key head kh = h % key_heads, chunks of C rows from the call start, m valid rows;
 // padded rows have q = k = v = 0, beta = 0, g = 0):
 //   q, k, v  production conv values: sum = 0, sum += x_j * w_j (j = 0..3, x = BF16 of the input or the history),
 //            SiLU sum / (1 + expf(-sum)), round_bf16. q, k L2-normed with the production tree (gwin::key_sum,
 //            rsqrtf(sum + eps)), q *= rsqrtf(128). Q16 = fp16(q), K16 = fp16(k); v stays exact (BF16 value).
 //   g_r      gate_r, values below -110 raised to -110 (NaN kept). G = inclusive prefix over the chunk (shuffle-up
 //            ladder 1, 2, 4, 8, 16). e_r = expf(G_r), f_r = expf(G_{m-1} - G_r), eL = e_{m-1}; padded rows
-//            carry G_{m-1} (so eL = e_31).
+//            carry G_{m-1}. C64 joins two wave32 prefixes with the first half total.
 //   KK = W(K16, K16^T), QK = W(Q16, K16^T): native v_wmma_f32_16x16x16_f16 chains, K16 panels ascending.
 //   D_rs = expf(G_r - G_s) (s <= r).  A_rs = (beta_r * KK_rs) * D_rs (s < r, else 0, FP32).
 //   P16_rs = fp16(QK_rs * D_rs) (s <= r, else 0).
-//   T = (I + A)^-1, FP32 forward substitution by pivots p = 0..30 ascending: x_i = fmaf(-A_ip, x_p, x_i).
+//   T = (I + A)^-1, FP32 forward substitution by pivots p = 0..C-2 ascending: x_i = fmaf(-A_ip, x_p, x_i).
 //   T'16_rs = fp16(T_rs * beta_s).
 //   Per chunk, FP32 state S[v][k] (kept as S^T tiles in accumulators):
 //     X16 = fp16(S); KS = W(K16, X16^T), QS = W(Q16, X16^T) (8 panels)
 //     Y16 = fp16(fmaf(-e_r, KS_rv, v_rv)); U = W(T'16, Y16) (lower panels); U16 = fp16(U); U2_16 = fp16(U * f_r)
-//     S^T <- W(K16^T, U2_16, seed eL * S^T)                                (2 panels, state stays FP32)
+//     S^T <- W(K16^T, U2_16, seed eL * S^T)                                (C/16 panels, state stays FP32)
 //     O = W(P16, U16, seed QS * e_r)                                       (lower panels; rows < m are output)
 //   Output: the epilogue receives O FP32 per (row, head) in the gated-norm lane layout (channel p * 32 + lane).
-// Every call finishes its partial chunk; aligned (multiple of 32) call splits are bitwise invariant; results are
+// Every call finishes its partial chunk; aligned (multiple of C) call splits are bitwise invariant; results are
 // run-to-run deterministic (fixed reduction orders, no atomics on values).
 // Rev 3 keeps C32 and scan unchanged: prep walks 16-row conv segments and uses exp(G_r)*exp(-G_s) for bounded
-// prefixes [-60,0] (diagonal 1); other intervals keep exp(G_r-G_s). This changes T/P rounding; separately qualify.
+// prefixes [-60,0] (diagonal 1); other intervals keep exp(G_r-G_s). Rev 4 uses the unfactored expression and C64.
 namespace gdn_fp16_chunk {
 namespace projection_tile = strix::ops::recur::gdn_projection_tile;
-constexpr unsigned kC = 32U, kD = 128U, kSQ = 136U, kST = 40U, kMaxGroup = 4U;
-static_assert(projection_tile::rows % kC == 0U && projection_tile::tail == kGdnRowSpanKernel);
+namespace chunk_plan = strix::ops::recur::gdn_chunk;
+constexpr unsigned kC = 32U, kWideC = 64U, kD = 128U, kSQ = 136U, kMaxGroup = 4U;
+static_assert(projection_tile::rows % kWideC == 0U && projection_tile::tail == kGdnRowSpanKernel);
 // High bit of the prep schedule's row count selects the projection epilogue input.
 constexpr unsigned kProjectedConv = 32U;
 constexpr float kGateFloor = -110.0F;
-// Startup-cached; the fixture and engine use the same specialization selector. Rev 2 stays unchanged.
 inline unsigned revision() {
-    static const unsigned value = [] { const char* v = ::strix::levers::raw("STRIX_QPF2K_GDN_FP16_CHUNK");
-        return v && v[0] == '3' && v[1] == '\0' ? 3U : 2U; }();
-    return value;
+    if (const auto* policy = strix::RequestPrefillScope::get()) return strix::gdn_chunk_revision(policy->option_mask);
+    static const unsigned startup = strix::gdn_chunk_revision(strix::prefill_options_active());
+    return startup;
 }
-inline const char* identity() { return revision() == 3U ? "qwen-gdn-fp16-chunk rev 3" : "qwen-gdn-fp16-chunk rev 2"; }
+inline unsigned chunk_rows() { return revision() == 4U ? kWideC : kC; }
+inline const char* identity() {
+    if (revision() == 4U) return "qwen-gdn-fp16-chunk rev 4 (C64)";
+    return revision() == 3U ? "qwen-gdn-fp16-chunk rev 3" : "qwen-gdn-fp16-chunk rev 2";
+}
 inline bool scan_history_requested() {
     static const bool on = strix::envcfg::flag("STRIX_PREFILL_GDN_SCAN_HISTORY", false, strix::EnvFlagMatch::exact);
     return on;
@@ -115,28 +119,33 @@ __device__ __forceinline__ void normalize_qk(float (&v)[4], float epsilon, bool 
     for (unsigned p = 0; p < 4U; ++p) v[p] = is_q ? v[p] * inv * q_scale : v[p] * inv;
 }
 
-// Scratch: Q16 / K16 rows [key_heads][rows_p][128]; T'16 and P16 [value_heads][chunks][2][32][32];
-// (e, f) [value_heads][chunks][32]; v (BF16 bits, exact) [value_heads][rows_p][128].
+// Scratch: Q16 / K16 rows [key_heads][rows_p][128]; T'16 and P16 [value_heads][chunks][2][matrix_elements];
+// (e, f) [value_heads][chunks][C]; v (BF16 bits, exact) [value_heads][rows_p][128].
 struct Scratch {
     _Float16* q16 = nullptr;
     _Float16* k16 = nullptr;
     _Float16* tp16 = nullptr;
     float2* ef = nullptr;
     std::uint16_t* v16 = nullptr;
+    unsigned chunk_rows = kC;
 };
-inline std::uint64_t scratch_bytes(std::uint32_t count, std::uint32_t key_heads, std::uint32_t value_heads) {
-    const std::uint64_t n = (count + kC - 1U) / kC, rows_p = n * kC;
-    return 2U * (2U * key_heads * rows_p * kD + value_heads * n * 2U * kC * kC) + 8U * value_heads * n * kC +
-        2U * value_heads * rows_p * kD;
+inline std::uint64_t matrix_elements(unsigned rows) {
+    return rows == kWideC ? chunk_plan::Geometry<kWideC>::matrix_elements : chunk_plan::Geometry<kC>::matrix_elements;
 }
-inline Scratch scratch_view(void* base, std::uint32_t count, std::uint32_t key_heads, std::uint32_t value_heads) {
-    const std::uint64_t n = (count + kC - 1U) / kC, rows_p = n * kC;
+inline std::uint64_t scratch_bytes(std::uint32_t count, std::uint32_t key_heads, std::uint32_t value_heads, unsigned rows = kC) {
+    const auto rows_p = chunk_plan::padded_rows(count, rows);
+    return 2U * (2U * key_heads * rows_p * kD + value_heads * (rows_p / rows) * 2U * matrix_elements(rows)) +
+        8U * value_heads * rows_p + 2U * value_heads * rows_p * kD;
+}
+inline Scratch scratch_view(void* base, std::uint32_t count, std::uint32_t key_heads, std::uint32_t value_heads, unsigned rows = kC) {
+    const auto rows_p = chunk_plan::padded_rows(count, rows);
     Scratch s;
+    s.chunk_rows = rows;
     s.q16 = static_cast<_Float16*>(base);
     s.k16 = s.q16 + key_heads * rows_p * kD;
     s.tp16 = s.k16 + key_heads * rows_p * kD;
-    s.ef = reinterpret_cast<float2*>(s.tp16 + value_heads * n * 2U * kC * kC);
-    s.v16 = reinterpret_cast<std::uint16_t*>(s.ef + value_heads * n * kC);
+    s.ef = reinterpret_cast<float2*>(s.tp16 + value_heads * (rows_p / rows) * 2U * matrix_elements(rows));
+    s.v16 = reinterpret_cast<std::uint16_t*>(s.ef + value_heads * rows_p);
     return s;
 }
 // Grow-only per (device, stream, slot). Growth drains the stream before releasing the smaller block (its earlier
@@ -194,170 +203,7 @@ __device__ __forceinline__ float in_z(const GdnPrefillRows& rows, const Conv& co
     if constexpr (B16) return bf16_to_float(conv.x16[row * conv.x16_stride + conv.z_offset + ch]);
     else return rows.z[row * rows.stride + ch];
 }
-// prep: one CTA per (key head, chunk) for its value_heads / key_heads value heads.
-template <bool B16, unsigned ConvSchedule = 8U, bool FactorDecay = false>
-__global__ __launch_bounds__(256) void prep_kernel(GdnPrefillRows rows, std::uint32_t count, Conv conv,
-    std::uint32_t key_heads, std::uint32_t value_heads, float epsilon, Scratch out) {
-    __shared__ __attribute__((aligned(16))) unsigned char qk_raw[2U * kC * kSQ * 2U];  // Ks | Qs, then A
-    __shared__ float KK[kC][kC + 1U], QK[kC][kC + 1U];
-    constexpr bool Projected = (ConvSchedule & kProjectedConv) != 0U;
-    constexpr unsigned ConvRows = ConvSchedule & ~kProjectedConv;
-    static_assert(ConvRows == 8U || ConvRows == 16U);
-    constexpr unsigned ConvJobs = kC / ConvRows;
-    __shared__ float Gs[kMaxGroup][kC], Bs[kMaxGroup][kC];
-    // Empty in rev 2 after specialization; no scratch/scan layout change.
-    __shared__ float decay[FactorDecay ? kMaxGroup : 1U][FactorDecay ? kC : 1U];
-    __shared__ float inverse[FactorDecay ? kMaxGroup : 1U][FactorDecay ? kC : 1U];
-    static_assert(kMaxGroup * kC * (kC + 1U) * 4U <= sizeof(qk_raw), "A alias");
-    auto* Ks = reinterpret_cast<_Float16*>(qk_raw);
-    auto* Qs = Ks + kC * kSQ;
-    auto* A = reinterpret_cast<float(*)[kC][kC + 1U]>(qk_raw);
-    const unsigned kh = blockIdx.x, chunk = blockIdx.y, n = gridDim.y, tid = threadIdx.x, lane = tid % 32U, wave = tid / 32U;
-    const unsigned l16 = lane % 16U, rh = lane / 16U;
-    const std::uint32_t first = chunk * kC, m = min(kC, count - first), group = value_heads / key_heads;
-    const std::uint64_t rows_p = static_cast<std::uint64_t>(n) * kC;
-    // Chunks divide a projection tile. The first chunk supplies the three
-    // rows that depend on the preceding tile (or on the saved history).
-    const unsigned conv_rows = Projected ? (first % projection_tile::rows == 0U ? min(m, projection_tile::carry) : 0U) : m;
-    // Conv jobs (block, ConvRows-row segment): block 0 = q, 1 = k, 2 + j = v of value head kh + j * key_heads. A wave walks
-    // its rows with a sliding window (each input row loaded once), lane channels p * 32 + lane.
-    for (unsigned job = wave; job < (2U + group) * ConvJobs; job += 8U) {
-        const unsigned block = job / ConvJobs, r0 = ConvRows * (job % ConvJobs);
-        const bool is_v = block >= 2U;
-        if constexpr (Projected) {
-            if (is_v && r0 >= conv_rows && r0 + ConvRows <= m) continue;
-        }
-        const unsigned h = kh + (block - 2U) * key_heads;
-        const std::uint64_t base = (block == 0U ? static_cast<std::uint64_t>(kh)
-            : block == 1U ? static_cast<std::uint64_t>(key_heads) + kh : 2U * static_cast<std::uint64_t>(key_heads) + h) * kD;
-        float w4[4][kGdnRowSpanKernel], x[3][4];
-        if (!Projected || r0 < conv_rows) {
-#pragma unroll
-            for (unsigned p = 0; p < 4U; ++p) {
-#pragma unroll
-                for (unsigned j = 0; j < kGdnRowSpanKernel; ++j)
-                    w4[p][j] = load_small(conv.weights, conv.kind, (base + p * 32U + lane) * kGdnRowSpanKernel + j);
-#pragma unroll
-                for (unsigned i = 0; i < 3U; ++i) {
-                    const auto u = static_cast<std::int64_t>(first + r0) - 3 + i;
-                    const std::uint64_t ch = base + p * 32U + lane;
-                    x[i][p] = r0 >= m ? 0.0F : u < 0 ? bf16_to_float(conv.history[ch * kGdnRowSpanKernel + 1U + static_cast<unsigned>(u + 3)])
-                        : in_qkv<B16, Projected>(rows, conv, static_cast<std::uint32_t>(u), ch, count);
-                }
-            }
-        }
-        for (unsigned rr = 0; rr < ConvRows; ++rr) {
-            const unsigned r = r0 + rr;
-            float v[4] = {};
-            if (r < conv_rows) {
-#pragma unroll
-                for (unsigned p = 0; p < 4U; ++p) {
-                    const float now = in_qkv<B16, Projected>(rows, conv, first + r, base + p * 32U + lane, count);
-                    v[p] = conv_channel(x[0][p], x[1][p], x[2][p], now, w4[p]);
-                    x[0][p] = x[1][p]; x[1][p] = x[2][p]; x[2][p] = now;
-                }
-                if (!is_v) normalize_qk(v, epsilon, block == 0U);
-            }
-            const bool projected_row = Projected && r >= conv_rows && r < m;
-            if (is_v) {
-                if (projected_row) continue;
-                std::uint16_t* v16 = out.v16 + (h * rows_p + first + r) * kD;
-#pragma unroll
-                for (unsigned p = 0; p < 4U; ++p) v16[p * 32U + lane] = r < m ? float_to_bf16(v[p]) : std::uint16_t{0};
-            } else {
-                _Float16* lds = (block == 0U ? Qs : Ks) + r * kSQ;
-                _Float16* glob = (block == 0U ? out.q16 : out.k16) + (kh * rows_p + first + r) * kD;
-#pragma unroll
-                for (unsigned p = 0; p < 4U; ++p) {
-                    const auto hv = projected_row ? glob[p * 32U + lane] : static_cast<_Float16>(v[p]);
-                    lds[p * 32U + lane] = hv;
-                    if (!projected_row) glob[p * 32U + lane] = hv;
-                }
-            }
-        }
-    }
-    if (wave < group) {
-        const unsigned h = kh + wave * key_heads;
-        float g = 0.0F, b = 0.0F;
-        if (lane < m) {
-            const std::uint64_t o = static_cast<std::uint64_t>(first + lane) * rows.stride + h;
-            g = floor_gate(rows.gate[o]);
-            b = rows.beta[o];
-        }
-#pragma unroll
-        for (unsigned d = 1U; d < 32U; d *= 2U) {
-            const float u = __shfl_up(g, d, 32);
-            if (lane >= d) g += u;
-        }
-        // Padded rows carry G_{m-1} exactly (the ladder may associate row 31 differently).
-        const float last = __shfl(g, static_cast<int>(m - 1U), 32);
-        if (lane >= m) g = last;
-        Gs[wave][lane] = g;
-        Bs[wave][lane] = b;
-        const float eg = expf(g);
-        out.ef[(static_cast<std::uint64_t>(h) * n + chunk) * kC + lane] = make_float2(eg, expf(last - g));
-        if constexpr (FactorDecay) {
-            decay[wave][lane] = eg;
-            // A bounded prefix keeps both factors normal. Reset/tiny/nonfinite chunks use the rev-2 expression.
-            inverse[wave][lane] = last >= -60.0F && last <= 0.0F ? expf(-g) : 0.0F;
-        }
-    }
-    __syncthreads();
-    // KK / QK lower tiles (0,0) (1,0) (1,1): waves 0-2 KK, 3-5 QK.
-    if (wave < 6U) {
-        const bool isq = wave >= 3U;
-        const unsigned job = wave % 3U, rt = job == 0U ? 0U : 1U, st = job == 2U ? 1U : 0U;
-        const _Float16* lhs = isq ? Qs : Ks;
-        f32x8 acc = {};
-#pragma unroll
-        for (unsigned p = 0; p < kD / 16U; ++p)
-            acc = wmma(frag(lhs + (16U * rt + l16) * kSQ + 16U * p), frag(Ks + (16U * st + l16) * kSQ + 16U * p), acc);
-        float (*dst)[kC + 1U] = isq ? QK : KK;
-#pragma unroll
-        for (unsigned e = 0; e < 8U; ++e) dst[16U * rt + 2U * e + rh][16U * st + l16] = acc[e];
-    }
-    __syncthreads();
-    for (unsigned idx = tid; idx < group * kC * kC; idx += 256U) {
-        const unsigned j = idx / (kC * kC), rs = idx % (kC * kC), r = rs / kC, s = rs % kC, h = kh + j * key_heads;
-        float d = 0.0F;
-        if (s <= r) {
-            if constexpr (FactorDecay) {
-                // exp(a-b) -> exp(a)*exp(-b): O(C) SFUs instead of O(C^2), with FP32 product rounding.
-                // Check both endpoints too: arbitrary fixture/API gates need not be nonpositive.
-                const bool bounded = Gs[j][kC - 1U] >= -60.0F && Gs[j][kC - 1U] <= 0.0F &&
-                    Gs[j][r] >= -60.0F && Gs[j][r] <= 0.0F && Gs[j][s] >= -60.0F && Gs[j][s] <= 0.0F;
-                d = bounded ? (s == r ? 1.0F : decay[j][r] * inverse[j][s]) : expf(Gs[j][r] - Gs[j][s]);
-            } else d = expf(Gs[j][r] - Gs[j][s]);
-        }
-        A[j][r][s] = s < r ? Bs[j][r] * KK[r][s] * d : 0.0F;
-        out.tp16[((static_cast<std::uint64_t>(h) * n + chunk) * 2U + 1U) * kC * kC + rs] =
-            static_cast<_Float16>(s <= r ? QK[r][s] * d : 0.0F);
-    }
-    __syncthreads();
-    // T = (I + A)^-1: lane = row, wave = 4 columns; T' = T diag(beta).
-    for (unsigned j = 0; j < group; ++j) {
-        const unsigned h = kh + j * key_heads, j0 = 4U * wave;
-        float x[4];
-#pragma unroll
-        for (unsigned c = 0; c < 4U; ++c) x[c] = lane == j0 + c ? 1.0F : 0.0F;
-#pragma unroll
-        for (unsigned p = 0; p < kC - 1U; ++p) {
-            if (p < j0) continue;
-            const float a = A[j][lane][p];
-#pragma unroll
-            for (unsigned c = 0; c < 4U; ++c) {
-                const float xp = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(x[c]), static_cast<int>(p)));
-                x[c] = fmaf(-a, xp, x[c]);
-            }
-        }
-        _Float16 t[4];
-#pragma unroll
-        for (unsigned c = 0; c < 4U; ++c) t[c] = static_cast<_Float16>(x[c] * Bs[j][j0 + c]);
-        u32x2 packed;
-        __builtin_memcpy(&packed, t, sizeof(packed));
-        *reinterpret_cast<u32x2*>(out.tp16 + (static_cast<std::uint64_t>(h) * n + chunk) * 2U * kC * kC + lane * kC + j0) = packed;
-    }
-}
+#include "core/gdn_chunk_prep.hpp"
 
 // Core epilogues. RawCore (kRows = false) stores the raw FP32 core rows. A row epilogue (kRows = true) gets each valid
 // row's 128 values of the head in the gated-norm lane layout (channel p * 32 + lane) with that row's z and its own
@@ -436,9 +282,12 @@ __global__ __launch_bounds__(128) void projected_conv_history_kernel(GdnPrefillR
 inline void enqueue_gdn_fp16_chunk_prep(const gdn_fp16_chunk::Scratch& scratch, GdnPrefillRows rows, std::uint32_t count,
     gdn_fp16_chunk::Conv conv, std::uint32_t key_heads, std::uint32_t value_heads, float epsilon, hipStream_t stream,
     bool projected = false) {
-    const std::uint32_t n = (count + gdn_fp16_chunk::kC - 1U) / gdn_fp16_chunk::kC;
+    const auto n = static_cast<std::uint32_t>(gdn_fp16_chunk::chunk_plan::padded_rows(count, scratch.chunk_rows) / scratch.chunk_rows);
     const auto launch = [&]<bool B16, unsigned Input = 0U>() {
-        if (gdn_fp16_chunk::revision() == 3U)
+        if (scratch.chunk_rows == gdn_fp16_chunk::kWideC)
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(gdn_fp16_chunk::prep_kernel<B16, 16U | Input, false, gdn_fp16_chunk::kWideC>),
+                dim3(key_heads, n), dim3(256), 0, stream, rows, count, conv, key_heads, value_heads, epsilon, scratch);
+        else if (gdn_fp16_chunk::revision() == 3U)
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(gdn_fp16_chunk::prep_kernel<B16, 16U | Input, true>), dim3(key_heads, n), dim3(256), 0,
                 stream, rows, count, conv, key_heads, value_heads, epsilon, scratch);
         else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(gdn_fp16_chunk::prep_kernel<B16, 8U | Input>), dim3(key_heads, n), dim3(256), 0,
@@ -453,10 +302,14 @@ template <GdnRecurrentStorage Storage, class Epilogue = gdn_fp16_chunk::RawCore,
 void enqueue_gdn_fp16_chunk_scan(const gdn_fp16_chunk::Scratch& scratch, GdnPrefillRows rows, std::uint32_t count, void* state,
     gdn_fp16_chunk::Conv conv, std::uint32_t key_heads, std::uint32_t value_heads, hipStream_t stream, Epilogue epilogue = {}) {
     auto* matrix = static_cast<typename strix::attn_core::rstate::Codec<State>::Elem*>(state);
-    if (conv.x16) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(gdn_fp16_chunk::scan_kernel<Storage, true, Epilogue, State>), dim3(value_heads), dim3(256),
-        0, stream, rows, count, matrix, key_heads, conv, scratch, epilogue);
-    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(gdn_fp16_chunk::scan_kernel<Storage, false, Epilogue, State>), dim3(value_heads), dim3(256), 0,
-        stream, rows, count, matrix, key_heads, conv, scratch, epilogue);
+    const auto launch = [&]<unsigned C>() {
+        if (conv.x16) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(gdn_fp16_chunk::scan_kernel<Storage, true, Epilogue, State, C>),
+            dim3(value_heads), dim3(256), 0, stream, rows, count, matrix, key_heads, conv, scratch, epilogue);
+        else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(gdn_fp16_chunk::scan_kernel<Storage, false, Epilogue, State, C>),
+            dim3(value_heads), dim3(256), 0, stream, rows, count, matrix, key_heads, conv, scratch, epilogue);
+    };
+    if (scratch.chunk_rows == gdn_fp16_chunk::kWideC) launch.template operator()<gdn_fp16_chunk::kWideC>();
+    else launch.template operator()<gdn_fp16_chunk::kC>();
 }
 inline bool gdn_fp16_chunk_supported(std::uint32_t head_dim, std::uint32_t key_heads, std::uint32_t value_heads,
     const GdnPrefillRows& rows) {
@@ -478,8 +331,9 @@ void launch_gdn_fp16_chunk_conv_fast(GdnPrefillRows rows, std::uint32_t count, v
     if (!gdn_fp16_chunk_supported(gdn_fp16_chunk::kD, key_heads, value_heads, rows))
         throw std::runtime_error("GDN fp16 chunk: unsupported geometry or alignment");
     using namespace gdn_fp16_chunk;
-    void* base = persistent_scratch(stream, scratch_bytes(count, key_heads, value_heads));
-    const auto scratch = scratch_view(base, count, key_heads, value_heads);
+    const unsigned geometry = chunk_rows();
+    void* base = persistent_scratch(stream, scratch_bytes(count, key_heads, value_heads, geometry));
+    const auto scratch = scratch_view(base, count, key_heads, value_heads, geometry);
     const Conv conv{conv_state, conv_weights, conv_kind, x16, x16_stride, z_offset};
     const auto edge_width = (2U * key_heads + value_heads) * kD;
     const Conv prep_conv = projection_edges ? Conv{conv_state, conv_weights, conv_kind, projection_edges, edge_width} : conv;

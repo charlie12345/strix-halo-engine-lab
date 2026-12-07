@@ -55,9 +55,9 @@ inline constexpr Lever table[] = {
     {.name = "gdn_fp16_chunk", .env = "STRIX_QPF2K_GDN_FP16_CHUNK", .option = "--gdn-fp16-chunk",
      .value = {"", "1", ""}, .builtin = "0",
      .kind = Kind::bit_changing, .ready = {true, false, true}, .runnable = {false, true, false},
-     .target = "qwen-gdn-fp16-chunk rev 2 (=1), rev 3 (=3)", .off = "0",
+     .target = "qwen-gdn-fp16-chunk C32 (=1 or =3), C64 TURBO opt-in (=4)", .off = "0",
      .source = "chunked GDN prefill on FP16 WMMA (FP64 fixture screen relL2 ~4e-4); selected for fast ahead of its qualification receipt; qualification in progress; changes logits",
-     .provisional = {false, true, false}, .identity = {{{"0", "v1"}, {"1", "v1"}, {"3", "qwen-gdn-fp16-chunk-v3"}}}},
+     .provisional = {false, true, false}, .identity = {{{"0", "v1"}, {"1", "v1"}, {"3", "qwen-gdn-fp16-chunk-v3"}, {"4", "qwen-gdn-fp16-chunk-c64-v1"}}}},
     // Q6P32 copies cover the Q8_0 dense decode projections and the LM head. The
     // TURBO column needs a sealed receipt for the active plain decode execution.
     {.name = "decode_q6p", .env = "STRIX_QWEN_DECODE_Q6P", .option = "",

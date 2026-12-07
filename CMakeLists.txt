@@ -6719,6 +6719,9 @@ int main() { return 0; }"
         strix_target_warnings(strix-hip-gdn-fp16-chunk-tests)
         add_test(NAME strix-hip-gdn-fp16-chunk-tests COMMAND strix-hip-gdn-fp16-chunk-tests)
         set_tests_properties(strix-hip-gdn-fp16-chunk-tests PROPERTIES SKIP_RETURN_CODE 77)
+        add_test(NAME strix-hip-gdn-fp16-chunk-c64-tests COMMAND strix-hip-gdn-fp16-chunk-tests --c64)
+        set_tests_properties(strix-hip-gdn-fp16-chunk-c64-tests PROPERTIES
+            ENVIRONMENT "STRIX_QPF2K_GDN_FP16_CHUNK=4" SKIP_RETURN_CODE 77)
 
         add_executable(strix-hip-q8-rows-projection-tests tests/hip_q8_rows_projection_tests.hip)
         set_target_properties(strix-hip-q8-rows-projection-tests PROPERTIES

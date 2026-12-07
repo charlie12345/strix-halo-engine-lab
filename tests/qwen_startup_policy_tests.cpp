@@ -254,6 +254,30 @@ int main() try {
     }
     check(resolve(plain, {{"STRIX_QPF2K_GDN_FP16_CHUNK","3"},{"STRIX_PREFILL_EXACT_FP16","1"}}).prefill_option_mask == 0U,
         "environment master removes rev 3 and its discriminator");
+    {
+        const auto turbo = parse({"decoder", "model.gguf", "1", "--profile", "turbo", "--gdn-fp16-chunk", "4"});
+        Environment wide_env;
+        qwen::profile::propose_exports(turbo.product_profile, [&](const char* key, const char* value) {
+            wide_env[key] = value;
+            return true;
+        });
+        check(wide_env.at("STRIX_QPF2K_GDN_FP16_CHUNK") == "4", "TURBO CLI exports the explicit C64 value");
+        const auto wide = resolve(turbo, wide_env);
+        check((wide.prefill_option_mask & (gdn | kPrefillGdnChunkRev3 | kPrefillGdnChunkRev4)) == (gdn | kPrefillGdnChunkRev4) &&
+            gdn_chunk_revision(wide.prefill_option_mask) == 4U, "C64 resolves to on with its own revision");
+        check(prefill_identity_name(wide.prefill_option_mask).find("+gdnchunk16c64-v1") != std::string::npos &&
+            prefill_identity_hash(wide.prefill_option_mask) != prefill_identity_hash(v3.prefill_option_mask),
+            "C64 publishes a separate numerical identity");
+        auto off = turbo;
+        off.prefill_disabled |= gdn;
+        check(!(resolve(off, wide_env).prefill_option_mask & (gdn | kPrefillGdnChunkRev4)), "GDN off removes C64 identity");
+        off.prefill_exact_fp16 = true;
+        check(resolve(off, wide_env).prefill_option_mask == 0U, "the exact master removes C64 identity");
+        bool rejected = false;
+        try { (void)resolve(plain, {{"STRIX_QPF2K_GDN_FP16_CHUNK", "4"}}); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        check(rejected, "C64 requires TURBO");
+    }
     for (const auto* value : {"0", "2", "30", "invalid"})
         check(resolve(plain, {{"STRIX_QPF2K_GDN_FP16_CHUNK",value}}).prefill_option_mask == 1U,
             "GDN unsupported values stay off");

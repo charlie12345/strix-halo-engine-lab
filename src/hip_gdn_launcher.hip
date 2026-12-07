@@ -34,6 +34,7 @@ static_assert(strix::gdn_row_span_cohort_max_segments >= strix::kCohortOperatorM
 #include "attn_core/recurrent_round.hpp"
 #include "ops/recur/gated_delta_prologue.hpp"
 #include "ops/recur/gated_delta_projection_tile.hpp"
+#include "ops/recur/gated_delta_chunk_plan.hpp"
 #include "ops/recur/gated_delta_rows.hpp"
 #include "ops/recur/gated_delta_step.hpp"
 #include "ops/recur/gated_delta_window.hpp"
@@ -2106,7 +2107,7 @@ struct GdnInputConvTileSite : GdnInputTiled16Site {
         const unsigned head = col0 / kD;
         const bool is_q = head < key_heads, is_v = head >= 2U * key_heads;
         const unsigned head_index = is_q ? head : is_v ? head - 2U * key_heads : head - key_heads;
-        const auto rows_p = (static_cast<std::uint64_t>(count) + kC - 1U) / kC * kC;
+        const auto rows_p = chunk_plan::padded_rows(count, scratch.chunk_rows);
         const auto row_base = (head_index * rows_p + first) * kD;
         float w4[4][kGdnRowSpanKernel], x[3][4];
 #pragma unroll
@@ -4138,8 +4139,8 @@ unsigned qpf2k_gdn_parts() {
     }();
     return qpf2k::suppressed(qpf2k::Item::gdn) ? 0U : parts;
 }
-// STRIX_QPF2K_GDN_FP16_CHUNK=1 (rev 2), =3 (rev 3), default OFF; FAST, option gdn_fp16_chunk.
-// numerical revisions qwen-gdn-fp16-chunk rev 2/3 (hip_gdn_fp16_chunk.inc) replaces conv + recurrence + gated norm of the
+// STRIX_QPF2K_GDN_FP16_CHUNK=1 (rev 2), =3 (rev 3), =4 (C64 TURBO opt-in), 0 (off).
+// The chunked GDN kernel (hip_gdn_fp16_chunk.inc) replaces conv + recurrence + gated norm of the
 // prefill row route with the chunked WMMA route. STRIX_PREFILL_EXACT_FP16=1 / --prefill-disable gdn_fp16_chunk turn it
 // off; ignored under the baseline, for GSQ checkpoints and in the GDN check modes (they compare exact routes); shapes it
 // cannot take keep the exact route.
@@ -4169,8 +4170,9 @@ bool gdn_fp16_chunk_enabled(const GdnKnownWindowRow& first, const GdnPrefillRows
     static std::once_flag once;
     std::call_once(once, [&] {
         strix::profile::all_on::engaged("STRIX_QPF2K_GDN_FP16_CHUNK", fits, "shape not supported", std::cerr);
-        std::fprintf(stderr, fits ? "GDN FAST lever %s: ON (bit-changing; STRIX_QPF2K_GDN_FP16_CHUNK=0 is exact)\n"
-                                  : "GDN FAST lever %s: requested, shape not supported -> exact recurrence\n", gdn_fp16_chunk::identity());
+        const char* tier = gdn_fp16_chunk::revision() == 4U ? "TURBO" : "FAST";
+        std::fprintf(stderr, fits ? "GDN %s lever %s: ON (bit-changing; STRIX_QPF2K_GDN_FP16_CHUNK=0 is exact)\n"
+                                  : "GDN %s lever %s: requested, shape not supported -> exact recurrence\n", tier, gdn_fp16_chunk::identity());
     });
     return fits;
 }
@@ -4694,8 +4696,7 @@ void enqueue_gdn_prefill_core_rows(const std::vector<std::array<GdnKnownWindowRo
             return;
         }
     }
-    // FAST lever qwen-gdn-fp16-chunk rev 2: conv fused into the chunk prep (q/k) and the scan (v), the gated norm
-    // (+ A8 / CORE16) into the scan.
+    // The chunk route fuses convolution into preparation and gated norm (+ A8 / CORE16) into the scan.
     if (fp16_chunk) {
         auto* matrix = reinterpret_cast<float*>(first.matrix_state.address);
         auto* conv_state = reinterpret_cast<std::uint16_t*>(first.conv_state.address);
@@ -4721,7 +4722,11 @@ void enqueue_gdn_prefill_core_rows(const std::vector<std::array<GdnKnownWindowRo
                 strided, count, matrix, conv_state, conv_w, conv_kind, first.key_heads, first.value_heads,
                 config.model.gdn_qk_l2_epsilon, stream, epilogue, x16, x16_width, z_offset, projection_edges);
         });
-        if (gdn_fp16_chunk::revision() == 3U)
+        const unsigned revision = gdn_fp16_chunk::revision();
+        if (revision == 4U)
+            qpf2k_gdn_witness(epilogue.core16 ? "recurrence qwen-gdn-fp16-chunk rev 4 (C64, norm/CORE16)"
+                                              : "recurrence qwen-gdn-fp16-chunk rev 4 (C64, norm)", count);
+        else if (revision == 3U)
             qpf2k_gdn_witness(x16 ? (epilogue.core16 ? "recurrence qwen-gdn-fp16-chunk rev 3 (BF16 rows, factored prep + staged scan + norm/CORE16)"
                                                    : "recurrence qwen-gdn-fp16-chunk rev 3 (BF16 rows, factored prep + staged scan + norm)")
                                 : (epilogue.core16 ? "recurrence qwen-gdn-fp16-chunk rev 3 (factored prep + staged scan + norm/CORE16)"
@@ -5063,8 +5068,9 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
                     site.output = static_cast<std::uint16_t*>(persistent_scratch(stream, 2U * (z_elements + edge_elements), 1U));
                     site.output_stride = first.value_width;
                     site.edges = site.output + z_elements;
-                    site.scratch = scratch_view(persistent_scratch(stream, scratch_bytes(count, first.key_heads, first.value_heads)),
-                        count, first.key_heads, first.value_heads);
+                    const unsigned geometry = chunk_rows();
+                    site.scratch = scratch_view(persistent_scratch(stream, scratch_bytes(count, first.key_heads, first.value_heads, geometry)),
+                        count, first.key_heads, first.value_heads, geometry);
                     site.weights = reinterpret_cast<const void*>(first.tensors.conv.runtime->address);
                     site.kind = small_weight_kind(first.tensors.conv.manifest->ggml_type);
                     site.key_heads = first.key_heads;

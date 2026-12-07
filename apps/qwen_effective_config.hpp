@@ -841,6 +841,8 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
         const auto it = result.environment.find(name);
         return it == result.environment.end() ? nullptr : it->second.c_str();
     }, result.options.prefill_exact_fp16, result.options.prefill_disabled);
+    if ((result.prefill_option_mask & kPrefillGdnChunkRev4) && !o.product_profile.is_turbo())
+        throw std::invalid_argument("GDN C64 requires --profile turbo");
     if ((result.prefill_option_mask & (kPrefillIndexScoreTall | prefill_option_bit(PrefillOption::qsa_attend_tr8))) &&
         !o.product_profile.is_turbo() && o.product_profile.profile != strix::profile::Name::fast)
         throw std::invalid_argument("tall QSA index scores and TR=8 attend require --profile fast|turbo");

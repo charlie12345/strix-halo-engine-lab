@@ -827,6 +827,21 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
         pinned.prefill_moe_route_bf16 = true;
         expect(resolve_http_prefill_policy(pinned, 8193U) == admitted_prefill_policy(pinned),
             "HTTP keeps the explicit QSA, GDN revision and MoE settings above the default band");
+        auto c64_args = server_words;
+        c64_args.insert(c64_args.end(), {"--profile", "turbo", "--gdn-fp16-chunk", "4"});
+        const auto c64_server = parsed_options(std::move(c64_args));
+        Environment c64_env;
+        qwen::profile::propose_exports(c64_server.product_profile, [&](const char* key, const char* value) {
+            c64_env[key] = value;
+            return true;
+        });
+        const auto c64_effective = initialize_prefill_config({c64_server, c64_env});
+        for (const auto length : {8192U, 32768U}) {
+            const auto policy = resolve_http_prefill_policy(c64_effective.options, length);
+            const RequestPrefillScope request{&policy};
+            expect(policy.option_mask == c64_effective.prefill_option_mask && gdn_chunk_revision(prefill_options_active()) == 4U,
+                "explicit C64 survives HTTP prompt resolution and dispatches the same revision as CLI");
+        }
         server_words.insert(server_words.end(), {"--profile", "exact"});
         const auto exact = parsed_options(std::move(server_words));
         expect(!request_prefill_default(exact.product_profile, "qsa_budget") &&

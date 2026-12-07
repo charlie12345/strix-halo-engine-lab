@@ -1,4 +1,4 @@
-// qwen-gdn-fp16-chunk revisions 2/3: the chunked route from raw projection rows (conv + L2 + chunk prep + staged scan +
+// qwen-gdn-fp16-chunk revisions 2/3/4: the chunked route from raw projection rows (conv + L2 + chunk prep + staged scan +
 // gated-norm epilogue) against an FP64 token recurrence (raw core, normed output, final state, conv history), run-to-run
 // determinism, aligned split == monolithic, every tail length, resets / tiny decays, both state layouts, and --time
 // (T 8192, 48 value heads, 16 key heads: prep / scan / total).
@@ -16,11 +16,14 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 #include "strix/levers.hpp"
+#include "strix/prefill_identity.hpp"
 
 #include "row_fixture_stride.hpp"
 #include "ops/recur/gated_delta_projection_tile.hpp"
+#include "ops/recur/gated_delta_chunk_plan.hpp"
 #include "ops/recur/gated_delta_window.hpp"
 
 // Production definitions the route uses (copied from hip_gdn_launcher.hip; trees and layout from the shared form).
@@ -472,8 +475,9 @@ int time_main() {
     const Problem p = make_problem(8192U, 16U, 48U, true, 7U);
     Device d(p);
     const auto conv = gdn_fp16_chunk::Conv{d.history, d.weights, SmallWeightKind::f32, nullptr, 0U, 0U};
-    void* base = gdn_fp16_chunk::persistent_scratch(nullptr, gdn_fp16_chunk::scratch_bytes(p.count, 16U, 48U));
-    const auto scratch = gdn_fp16_chunk::scratch_view(base, p.count, 16U, 48U);
+    const auto geometry = gdn_fp16_chunk::chunk_rows();
+    void* base = gdn_fp16_chunk::persistent_scratch(nullptr, gdn_fp16_chunk::scratch_bytes(p.count, 16U, 48U, geometry));
+    const auto scratch = gdn_fp16_chunk::scratch_view(base, p.count, 16U, 48U, geometry);
     const TestNorm norm{d.view, d.norm, kNormEps};
     hipEvent_t e0, e1;
     ck(hipEventCreate(&e0), "event"); ck(hipEventCreate(&e1), "event");
@@ -570,6 +574,21 @@ int main(int argc, char** argv) {
         std::printf("%s (STRIX_QPF2K_GDN_FP16_CHUNK=%s)\n", gdn_fp16_chunk::identity(),
             ::strix::levers::raw("STRIX_QPF2K_GDN_FP16_CHUNK") ? ::strix::levers::raw("STRIX_QPF2K_GDN_FP16_CHUNK") : "unset");
         if (argc > 1 && std::string(argv[1]) == "--time") return time_main();
+        if (argc > 1 && std::string(argv[1]) == "--c64" && gdn_fp16_chunk::revision() != 4U)
+            throw std::runtime_error("C64 fixture requires STRIX_QPF2K_GDN_FP16_CHUNK=4");
+        if (gdn_fp16_chunk::revision() == 4U) {
+            for (const bool vk : {false, true}) {
+                for (std::uint32_t t = 1U; t <= 64U; ++t)
+                    case_screen("c64 tail " + std::to_string(t), make_problem(64U + t, 2U, 4U, vk, 100U + t));
+                const auto p = make_problem(257U, 4U, 16U, vk, 85U, {31U, 32U, 63U, 64U}, {5U, 90U, 129U});
+                case_screen("c64 reset and tiny decay", p);
+                case_bitwise("c64 split", p, 128U);
+                case_b16("c64 BF16 input", p, 64U);
+            }
+            case_screen("c64 Qwen4 heads", make_problem(1000U, 16U, 32U, false, 89U));
+            case_bf16_state(make_problem(137U, 4U, 12U, false, 27U));
+            return failures ? 1 : 0;
+        }
         for (const std::uint32_t t : {1U, 3U, 31U, 32U, 33U, 64U, 100U, 257U})
             case_screen("len " + std::to_string(t) + " 4/12 vk", make_problem(t, 4U, 12U, true, 11U + t));
         case_screen("len 200 4/12 kv", make_problem(200U, 4U, 12U, false, 5U));

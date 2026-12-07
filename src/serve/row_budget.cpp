@@ -3,6 +3,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/exec/descriptor.hpp"
 #include "strix/serve/cohort_pass_limits.hpp"
+#include "strix/serve/cohort_window_plan.hpp"
 #include "strix/spec/selector/arm_selector.hpp"
 
 #include <algorithm>
@@ -307,6 +308,47 @@ RowPlan plan_rows(std::span<const LaneDemand> demands, const CycleCost& cost, co
     RowPlanner planner;
     planner.plan(demands, cost, limits, accept_prior);
     return std::move(planner.result_);
+}
+
+PricedCohortWindows price_cohort_windows(
+    std::span<const LaneDemand> lanes, std::span<const CohortWindowBudget> offers,
+    const CycleCost& cost, double accept_prior, double switch_margin) {
+    PricedCohortWindows best;
+    double best_rate = -1.0;
+    RowPlanner planner;
+    std::vector<double> cycle_ms(cost.measured_verify_ms.size());
+    auto pass_cost = cost;
+    pass_cost.measured_verify_ms = cycle_ms;
+    for (const auto offer : offers) {
+        if (offer.rows == 0U || offer.lanes == 0U) continue;
+        const auto passes = cohort_window_passes(static_cast<std::uint32_t>(lanes.size()), offer);
+        PricedCohortWindows candidate{offer.rows, offer.lanes, {}};
+        candidate.rows.reserve(lanes.size());
+        double ms = 0.0, tokens = 0.0;
+        RowLimits limits;
+        limits.rows_per_forward = offer.rows;
+        for (unsigned pass = 0; pass < passes.count; ++pass) {
+            const auto count = passes.rows(pass);
+            for (std::size_t i = 0; i < cycle_ms.size(); ++i) {
+                const double verify = cost.measured_verify_ms[i];
+                // RowPlanner's width quote replaces the linear term for that
+                // width. Add the price of drafts above this pass's anchors.
+                cycle_ms[i] = i + 1U >= count
+                    ? verify + cost.draft_row_ms * static_cast<double>(i + 1U - count)
+                    : 0.0;
+            }
+            const auto& rows = planner.plan(lanes.subspan(passes.first(pass), count), pass_cost, limits, accept_prior);
+            ms += rows.expected_ms;
+            tokens += rows.expected_tokens;
+            candidate.rows.insert(candidate.rows.end(), rows.rows.begin(), rows.rows.end());
+        }
+        const double rate = ms > 0.0 ? tokens / ms : 0.0;
+        if (rate > best_rate * (1.0 + switch_margin)) {
+            best_rate = rate;
+            best = std::move(candidate);
+        }
+    }
+    return best;
 }
 
 const RowPlan& RowPlanner::plan(std::span<const LaneDemand> demands, const CycleCost& cost, const RowLimits& limits,

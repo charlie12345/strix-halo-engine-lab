@@ -3,6 +3,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/exec/cohort_programs.hpp"
 #include "strix/serve/cohort_passes.hpp"
+#include "strix/serve/cohort_window_plan.hpp"
 #include "strix/serve/resident_window_policy.hpp"
 #include "strix/serve/row_budget.hpp"
 
@@ -40,6 +41,38 @@ double useful(std::uint32_t rows, double a) {
     double sum = 0, value = 1;
     for (std::uint32_t i = 0; i < rows; ++i) { sum += value; value *= a; }
     return sum;
+}
+
+void cohort_window_pricing_test() {
+    auto demands = lanes(8U, 1U, 2U);
+    constexpr std::array<CohortWindowBudget, 3> offers{{{8U, 8U}, {16U, 8U}, {8U, 4U}}};
+    std::array<double, 16> verify;
+    verify.fill(19.9);
+    std::fill_n(verify.begin(), 8, 10.0);
+    const CycleCost cheap_draft{10.0, 0.0, 0.0, 0.0, 0.0, verify};
+    const auto wide = price_cohort_windows(demands, offers, cheap_draft, 1.0);
+    check(wide.budget == 16U && wide.session_limit == 8U &&
+              wide.rows == std::vector<std::uint32_t>(8U, 2U),
+          "a small positive cost improvement elects the wider pass");
+
+    demands.front().remaining_tokens = 1U;
+    verify.fill(15.0);
+    std::fill_n(verify.begin(), 8, 10.0);
+    const auto mixed = price_cohort_windows(demands, offers, cheap_draft, 1.0);
+    check(mixed.budget == 16U && mixed.session_limit == 8U &&
+              mixed.rows == std::vector<std::uint32_t>{1U, 2U, 2U, 2U, 2U, 2U, 2U, 2U},
+          "a budget tail keeps its anchor alongside the other lanes' drafts");
+    const auto packed = pack_cohort_windows(mixed.rows, {mixed.budget, mixed.session_limit});
+    check(packed.size() == 1U && packed.front().rows == 15U &&
+              packed.front().entries.front().rows == 1U,
+          "the mixed pass keeps the priced physical shape");
+
+    auto expensive_draft = cheap_draft;
+    expensive_draft.draft_row_ms = 100.0;
+    const auto plain = price_cohort_windows(demands, offers, expensive_draft, 1.0);
+    check(plain.budget == 8U && plain.session_limit == 8U &&
+              plain.rows == std::vector<std::uint32_t>(8U, 1U),
+          "an exact tie keeps the first geometry when drafts cost too much");
 }
 
 void certain_cohort_test() {
@@ -831,6 +864,7 @@ void served_slot_tape_tests() {
 }  // namespace
 
 int main() {
+    cohort_window_pricing_test();
     certain_cohort_test();
     cost_model_tests();
     measured_depth_test();

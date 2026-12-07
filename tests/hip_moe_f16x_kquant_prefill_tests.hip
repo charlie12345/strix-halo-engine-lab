@@ -43,6 +43,10 @@ struct Buffer {
     Buffer(std::uint64_t rows, std::uint64_t row_bytes, std::uint64_t tail_bytes = 256U)
         : stride((row_bytes + 255U) / 256U * 256U), bytes(rows * stride + tail_bytes) {
         check(hipMalloc(&base, bytes), "alloc"); check(hipMemset(base, 0, bytes), "clear");
+        // hipMemset runs on the null stream and may return before it completes. The fixture stream is
+        // non-blocking, so a poison fill enqueued there could otherwise land before this zero fill and
+        // leave zero words in the guards (allin56 g26: whole row pads + the whole tail, varying per run).
+        check(hipDeviceSynchronize(), "clear done");
     }
     Buffer(const Buffer&) = delete;
     Buffer& operator=(const Buffer&) = delete;
@@ -244,7 +248,14 @@ bool compact_slots_match(Fixture& f, const Run& fp32) {
     f.view = original;
     const auto words = compact.read<std::uint16_t>();
     const auto stride = compact.stride / sizeof(std::uint16_t);
-    std::uint64_t dot_mismatches = 0U, unwritten_fp32 = 0U, guard_mismatches = 0U;
+    std::uint64_t dot_mismatches = 0U, unwritten_fp32 = 0U, guard_mismatches = 0U, guard_zero = 0U;
+    long long first_guard = -1;
+    const auto guard = [&](std::uint64_t i) {
+        if (words[i] == 0xa5a5U) return;
+        if (first_guard < 0) first_guard = static_cast<long long>(i);
+        ++guard_mismatches;
+        guard_zero += words[i] == 0U;
+    };
     for (unsigned row = 0U; row < c.T; ++row) {
         const auto source_row = row * (f.rawdots.stride / sizeof(float));
         for (std::uint64_t i = 0U; i < slots; ++i) {
@@ -261,16 +272,22 @@ bool compact_slots_match(Fixture& f, const Run& fp32) {
                 ++dot_mismatches;
             }
         }
-        for (std::uint64_t i = slots; i < stride; ++i) guard_mismatches += words[row * stride + i] != 0xa5a5U;
+        for (std::uint64_t i = slots; i < stride; ++i) guard(row * stride + i);
     }
-    for (std::uint64_t i = c.T * stride; i < words.size(); ++i) guard_mismatches += words[i] != 0xa5a5U;
-    const bool same = tune == fp32.tune && da16 == fp32.da16 && !dot_mismatches && !unwritten_fp32 && !guard_mismatches;
-    std::printf("%s %s: compact slots match BF16 RNE and preserve guards "
-                "(form=%d tune=%u/%u da16=%d/%d dots=%llu unwritten_fp32=%llu guards=%llu)\n",
-        same ? "PASS" : "FAIL", c.name, fp32.form, fp32.tune, tune, fp32.da16, da16,
-        static_cast<unsigned long long>(dot_mismatches), static_cast<unsigned long long>(unwritten_fp32),
-        static_cast<unsigned long long>(guard_mismatches));
-    return same;
+    for (std::uint64_t i = c.T * stride; i < words.size(); ++i) guard(i);
+    // Separate verdicts: the live BF16 words (dots) and the guard words. Zero guard words point at the
+    // allocation clear; non-zero ones at a store outside the view.
+    const bool config = tune == fp32.tune && da16 == fp32.da16;
+    const bool dots_ok = config && !dot_mismatches && !unwritten_fp32;
+    const bool guards_ok = !guard_mismatches;
+    std::printf("%s %s: compact slots dots match BF16 RNE (form=%d tune=%u/%u da16=%d/%d dots=%llu unwritten_fp32=%llu)\n",
+        dots_ok ? "PASS" : "FAIL", c.name, fp32.form, fp32.tune, tune, fp32.da16, da16,
+        static_cast<unsigned long long>(dot_mismatches), static_cast<unsigned long long>(unwritten_fp32));
+    std::printf("%s %s: compact slots preserve guards (guards=%llu zero=%llu written=%llu first_word=%lld row_pitch_words=%llu rows=%u)\n",
+        guards_ok ? "PASS" : "FAIL", c.name, static_cast<unsigned long long>(guard_mismatches),
+        static_cast<unsigned long long>(guard_zero), static_cast<unsigned long long>(guard_mismatches - guard_zero),
+        first_guard, static_cast<unsigned long long>(stride), c.T);
+    return dots_ok && guards_ok;
 }
 // Sampled rows vs the host double reference; returns the number of failures.
 struct Drift { double e16 = 0.0, e32 = 0.0, n32 = 0.0; };  // squared error vs the FP16-operand / FP32-weight reference, |ref32|^2

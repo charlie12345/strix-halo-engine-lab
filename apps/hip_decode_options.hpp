@@ -648,6 +648,8 @@ struct Options {
     // Known-prefix windows also use the verify window's deferred GDN, per-row PLE, router rows and
     // combine/inject rows; each window commits all its rows and flushes before returning.
     bool known_prefix_full_rows = false;
+    // --known-prefix-full-rows typed on the command line (the automatic and YaRN routes set the rows themselves).
+    bool known_prefix_full_rows_explicit = false;
     std::string offline_tuning_cache_path;
     std::string offline_compile_provenance_path;
     strix::KnownWindowOutputPolicy known_prefix_output_policy = strix::KnownWindowOutputPolicy::all_rows;
@@ -1952,6 +1954,24 @@ inline void validate_resolved_known_prefix_window(const Options& options) {
     if (!options.deferred_moe_status || !options.virtual_q8_gdn_input || !options.prefetch_q8_gdn_input ||
         !options.virtual_q8_gdn_output || !options.wave8_q8_gdn_input || !options.wave8_q8_gdn_output)
         throw std::invalid_argument("known-prefix window requires resolved D1 and explicit paired wave8 GDN input/output");
+    // Explicit full rows request the HC mixer rows of every block (KnownPrefillRequest rows_hyper_mix). The plan admits them
+    // only on the parallel/staged/fused typed-Q8 HC kernel with row and output prefetch (known_hyper_rows_id). Without it
+    // the plan silently fell back to the per-row loop for every row of every block; on the manual organization (explicit
+    // low-level flags, as this route demands) that is the single-workgroup reference hyper_mix_kernel, about 7 ms per row
+    // and mixer on gfx1151: a 2K EXACT prompt ran for more than 20 minutes and looked hung. Refused by name before the
+    // model load (the MTP window's rule, issue 758): the user adds exactly the missing flags.
+    if (options.known_prefix_full_rows && options.known_prefix_full_rows_explicit) {
+        std::string absent;
+        for (const auto& [present, flag] : std::initializer_list<std::pair<bool, const char*>>{
+                 {options.parallel_hyper_mix, "--parallel-hyper-mix"}, {options.staged_hyper_projections, "--staged-hyper-projections"},
+                 {options.fused_staged_hyper_mix, "--fused-staged-hyper-mix"},
+                 {options.typed_hyper_projection, "--typed-fused-hyper-projections"},
+                 {options.prefetch_typed_hyper_rows, "--prefetch-typed-hyper-rows"},
+                 {options.prefetch_q8_hyper_output, "--prefetch-q8-hyper-output"}})
+            if (!present) absent += std::string(absent.empty() ? "" : " ") + flag;
+        if (!absent.empty())
+            throw std::invalid_argument("known-prefix full rows require resolved HC rows; missing " + absent);
+    }
 }
 
 inline void validate_resolved_serving(const Options& options) {
@@ -3232,7 +3252,7 @@ inline Options parse_options(
             const auto key = argument.substr(0, argument.size() - 2U);
             options.disabled_prefill_features.emplace(key);
             if (key == "--known-prefix-window") options.known_prefix_window = false;
-            else if (key == "--known-prefix-full-rows") options.known_prefix_full_rows = false;
+            else if (key == "--known-prefix-full-rows") options.known_prefix_full_rows = options.known_prefix_full_rows_explicit = false;
             else if (key == "--known-prefix-expert-union") options.known_prefix_expert_union = false;
             else if (key == "--known-window-router-rows") options.known_window_router_rows = false;
             else options.known_prefix_prefill_rows = 0U;
@@ -4040,7 +4060,7 @@ inline Options parse_options(
         }
         if (argument == "--known-prefix-full-rows") {
             if (options.known_prefix_full_rows) throw std::invalid_argument("duplicate known-prefix full rows option");
-            options.known_prefix_full_rows = true;
+            options.known_prefix_full_rows = options.known_prefix_full_rows_explicit = true;
             continue;
         }
         if (argument == "--known-window-router-rows") {

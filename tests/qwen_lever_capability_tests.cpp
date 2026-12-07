@@ -294,7 +294,8 @@ int main() try {
         expect(!r.automatic_applied && r.reason == "checkpoint-content-not-qualified" && !o.parallel_hyper_mix &&
             !o.lever_capability_applied && r.capability_receipt.empty(), "off: qwen4 unchanged (" + r.reason + ")");
     }
-    // 2b. Implicit FAST keeps the EXACT set. Explicit FAST selects the qualified column.
+    // 2b. Implicit FAST takes the gate v2 column on a file that admits it whole (allin58 decision, k-gatev2 receipt);
+    // a file whose A8 admission fails keeps the EXACT set by default. Explicit FAST selects the qualified column.
     set_mode(nullptr);
     {
         auto o = parse({"decoder", "m", "1"});
@@ -302,9 +303,15 @@ int main() try {
         o.tokens.assign(8, 1);
         o.generate_tokens = 16;
         const auto r = resolve_optimization_profile(o, q4, info, q4k, "qwen4-content", true);
-        expect(r.automatic_applied && r.selected == "capability-exact-v1-output" &&
-            !o.q4k_a8g32_gate_up && !o.hc_splitk_capability && o.lever_capability_applied,
-            "implicit FAST retains the EXACT set with the receipt (" + r.selected + ")");
+        expect(r.automatic_applied && r.selected.starts_with("capability-fast-a8-v1") &&
+            o.q4k_a8g32_gate_up && o.hc_splitk_capability && o.lever_capability_applied,
+            "implicit FAST takes the gated column where it is admitted whole (" + r.selected + ")");
+        auto n = parse({"decoder", "m", "1"});
+        n.tokens.assign(8, 1);
+        n.generate_tokens = 16;
+        const auto rn = resolve_optimization_profile(n, q4, info, q4k, "qwen4-content", false);
+        expect(!n.q4k_a8g32_gate_up && !n.hc_splitk_capability,
+            "implicit FAST without the A8 column admitted keeps the EXACT set (" + rn.selected + ")");
         auto u = parse({"decoder", "m", "1"});
         u.tokens.assign(8, 1);
         u.generate_tokens = 16;

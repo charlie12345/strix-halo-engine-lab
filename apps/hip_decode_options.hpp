@@ -4917,6 +4917,15 @@ inline bool ordinary_cpu_generation(const Options& options, bool permit_generati
 // the qualified prompt options alongside the A8 routed set and split-K HC.
 inline bool qwen_fast_gate_v2(const ModelContract& model) noexcept { return !model.fast_gate_v2.empty(); }
 
+// The FAST tier's default column is the gate v2 column (A8 routed gate/up + grouped Q5_1 down + split-K HC, FP16
+// eight-head prefill attention, FP16 prompt program) only for a file that admits that whole measured column: the
+// receipt covers those components together. A file of the same contract whose A8 admission falls to another route
+// (another pack) keeps the exact set by default until its own gate; an explicit STRIX_QWEN_LEVER_CAPABILITY=fast
+// still selects the column.
+inline bool qwen_fast_column_admitted(const ModelContract& model, const qwen_lever::Capability& cap) noexcept {
+    return qwen_fast_gate_v2(model) && cap.a8_gate_up && cap.a8_q51_down;
+}
+
 // A receipt string inside a JSON string field: admission reasons are free text.
 inline std::string json_safe_receipt(std::string text) {
     for (auto& c : text)
@@ -4935,6 +4944,9 @@ inline OptimizationProfileResolution resolve_capability_profile(
     qwen_lever::Mode mode, bool has_q4k_a8_runtime, bool permit_generation_defaults) {
     OptimizationProfileResolution result;
     const auto cap = qwen_lever::capability(model, manifest, info, has_q4k_a8_runtime, options.lever_ext);
+    if (mode == qwen_lever::Mode::fast && !options.lever_capability &&
+        lever_tier(options.product_profile.profile) == qwen_lever::Tier::fast && !qwen_fast_column_admitted(model, cap))
+        mode = qwen_lever::Mode::exact;   // FAST default column only where the gated column is admitted whole
     result.capability_receipt = qwen_lever::receipt(mode, cap);
     if (!cap.hyper_parallel || !cap.router_parallel) {
         result.reason = "capability-not-admitted";
@@ -5025,7 +5037,7 @@ inline OptimizationProfileResolution resolve_capability_profile(
             code_requested && !prefill_master_off && !h32, tier);   // BF16 codes: K-quant only
         options.prompt_moe_wmma_bf16 = options.prompt_moe_wmma && options.prompt_moe_wmma_bf16_request &&
             !prefill_master_off && !h32;
-        const bool fast_gate = options.lever_capability == qwen_lever::Mode::fast && qwen_fast_gate_v2(model);
+        const bool fast_gate = mode == qwen_lever::Mode::fast && qwen_fast_gate_v2(model);
         const bool eight_heads_auto = !options.prompt_qsa_eight_heads_request.has_value() &&
             qwen_lever::prompt_qsa_eight_heads_auto(tier, fast_gate);
         const bool eight_heads_wanted = options.prompt_qsa_eight_heads_request.value_or(eight_heads_auto);
@@ -5167,7 +5179,8 @@ inline OptimizationProfileResolution resolve_optimization_profile(
     // bundle; its non-Q8 tensors run the GSQ kernels (own numerical identities and CPU oracles).
     const char* gsq_admit = ::strix::levers::raw("STRIX_GSQ_Q20_A8");
     // Every other described Qwen contract takes the capability path BY DEFAULT: the tier's lever set (qwen_lever::tier_mode:
-    // EXACT/quality/FAST -> exact set, TURBO -> + A8 routed set).
+    // EXACT/quality -> exact set, FAST -> the gate v2 column where the file admits it whole (qwen_fast_column_admitted),
+    // else the exact set, TURBO -> + A8 routed set).
     // STRIX_QWEN_LEVER_CAPABILITY=0 is the off switch, exact|fast an explicit set. The qualified Flash Next content
     // never enters; another Flash Next file keeps the reasons below unless the switch names a set explicitly. A contract
     // the capability does not admit (no hyper-connections / no router, e.g. dense) falls through to the reasons below
@@ -5176,7 +5189,7 @@ inline OptimizationProfileResolution resolve_optimization_profile(
         (content_identity == validated_model_content_identity || (gsq_admit && std::string_view(gsq_admit) == "1"));
     const auto lever_mode = options.lever_capability ? *options.lever_capability :
         model.is_qwen38_flash_next() ? qwen_lever::Mode::off :
-        qwen_lever::tier_mode(lever_tier(options.product_profile.profile), false);
+        qwen_lever::tier_mode(lever_tier(options.product_profile.profile), qwen_fast_gate_v2(model));
     if (!qualified_flash_next && lever_mode != qwen_lever::Mode::off) {
         // Planned PLE IO is an explicit operator organization, not a lever profile (same reason as the qualified path).
         if (options.planned_ple_io)

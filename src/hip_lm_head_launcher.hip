@@ -2029,5 +2029,33 @@ void launch_hip_q8_head_rows(const std::uint16_t* hidden,const void* q8_rows,std
         hidden,q8_rows,hidden_size,rows,logits,halt);
     check_hip(hipGetLastError(),"Q8 draft head rows launch");
 }
+bool launch_hip_q8_head_rows_shared(std::span<const std::uint16_t* const> hidden,std::span<float* const> logits,
+    const void* q8_rows,std::uint32_t hidden_size,std::uint32_t rows,void* stream) {
+    if(hidden.empty() || hidden.size()>8U || logits.size()!=hidden.size() || !q8_rows || !stream || !rows || !hidden_size ||
+       hidden_size%32U || hidden_size>10240U || reinterpret_cast<std::uintptr_t>(q8_rows)%2U)
+        throw std::invalid_argument("Q8 draft head shared rows geometry/views invalid");
+    const auto s=reinterpret_cast<hipStream_t>(stream);
+    // The one-row form runs a registered compact copy (IU4 / Q6P32) of these rows when one exists; then each
+    // member keeps that form (the caller runs launch_hip_q8_head_rows per member).
+    if(q6p::iu4::find_q4_g64(q8_rows,rows,hidden_size) || q6_head(q8_rows,hidden_size,rows)) return false;
+    LmHeadRowsViews views{};
+    for(std::size_t r=0;r<hidden.size();++r) {
+        // The staged rows forms read each input as 16-byte words.
+        if(!hidden[r] || !logits[r] || reinterpret_cast<std::uintptr_t>(hidden[r])%16U) return false;
+        views.input[r]=hidden[r];views.output[r]=logits[r];
+    }
+    for(const auto* h:hidden) lowbit_iu4::tap_input(q8_rows,h,hidden_size,true,s);
+    // Plain Q8_0 rows: lm_head_rows_body repeats prefetch8_wave_q8_lm_head_kernel's R1 leaf, lane tree and local
+    // tree per input, so every member's logits are the one-row launch's bits; each row's blocks are read once.
+    const auto run=[&]<unsigned N>() {launch_lm_head_rows_format<N,false>(views,q8_rows,hidden_size,rows,s);};
+    switch(hidden.size()) {
+    case 1:run.template operator()<1>();break;case 2:run.template operator()<2>();break;
+    case 3:run.template operator()<3>();break;case 4:run.template operator()<4>();break;
+    case 5:run.template operator()<5>();break;case 6:run.template operator()<6>();break;
+    case 7:run.template operator()<7>();break;default:run.template operator()<8>();break;
+    }
+    check_hip(hipGetLastError(),"Q8 draft head shared rows launch");
+    return true;
+}
 
 }  // namespace strix

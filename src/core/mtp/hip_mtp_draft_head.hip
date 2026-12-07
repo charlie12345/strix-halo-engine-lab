@@ -9,6 +9,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <chrono>
 #include <cmath>
@@ -467,8 +468,8 @@ std::uint32_t HipMtpDraftHead::shared_rows(std::span<HipMtpDraftHead* const> hea
     std::uint32_t shared=a.rows;
     for(auto* head:heads) {
         const auto& b=*head->impl_;
-        if(b.config.full || !b.config.q4 || b.head!=a.head || b.config.source!=a.config.source || b.config.hidden_size!=a.config.hidden_size ||
-           b.config.runner_up!=a.config.runner_up || b.runner_logits || !b.rows) return UINT32_MAX;
+        // Compact heads of one form (Q4 copies, or Q8_0 rows without a Q4 copy: a static prefix vocabulary).
+        if(!hip_mtp_draft_head_batch_forms(a.config,b.config) || b.head!=a.head || b.runner_logits || !b.rows) return UINT32_MAX;
         std::uint32_t n=0;const auto limit=std::min(shared,b.rows);
         while(n<limit && a.host_ids[n]==b.host_ids[n]) ++n;
         shared=n;
@@ -482,7 +483,8 @@ void HipMtpDraftHead::launch_rows(std::span<HipMtpDraftHead* const> heads,std::s
     DraftHeadRows h{};std::uint32_t tail_blocks=0,partial_blocks=0;
     for(std::size_t t=0;t<heads.size();++t) {
         auto& p=*heads[t]->impl_;
-        require(step<p.config.max_depth && p.rows && p.config.q4 && !p.config.full && !p.runner_logits && p.head==a.head &&
+        require(step<p.config.max_depth && p.rows && p.config.q4==a.config.q4 && p.config.source==a.config.source &&
+            (p.config.q4 || p.config.source==HipMtpDraftHeadSource::q8_0) && !p.config.full && !p.runner_logits && p.head==a.head &&
             p.config.hidden_size==a.config.hidden_size && p.config.runner_up==a.config.runner_up && shared<=p.rows && hidden[t],
             "MTP draft head batch member is incompatible");
         h.hidden[t]=hidden[t];h.compact[t]=p.compact;h.logits[t]=p.logits;h.rows[t]=p.rows;h.ids[t]=p.ids;
@@ -492,7 +494,25 @@ void HipMtpDraftHead::launch_rows(std::span<HipMtpDraftHead* const> heads,std::s
     }
     const auto s=static_cast<hipStream_t>(stream);const auto n=static_cast<unsigned>(heads.size());
     const auto blocks=a.config.hidden_size/32U;
-    if(shared) {
+    if(!a.config.q4) {
+        // Q8_0 compact rows: rows [0, shared) are the same bytes in every member's copy (one gather rule from one
+        // head), so the shared LM-head rows kernel reads them once for every member (each member's logits are the
+        // one-token launch's bits); rows [shared, rows_t) run the one-token launcher on the member's own copy.
+        bool together=false;
+        if(shared) {
+            std::array<float*,max_batch> logits{};
+            for(std::size_t t=0;t<heads.size();++t) logits[t]=heads[t]->impl_->logits;
+            together=launch_hip_q8_head_rows_shared(hidden,std::span<float* const>(logits.data(),heads.size()),a.compact,
+                a.config.hidden_size,shared,stream);
+        }
+        const auto first=together?shared:0U;
+        for(std::size_t t=0;t<heads.size();++t) {
+            auto& p=*heads[t]->impl_;
+            if(p.rows>first)
+                launch_hip_q8_head_rows(hidden[t],p.compact+static_cast<std::uint64_t>(first)*p.row_bytes,p.config.hidden_size,
+                    p.rows-first,p.logits+first,stream,p.armed_halt());
+        }
+    } else if(shared) {
         const dim3 grid((shared+7U)/8U);
         switch(n) {
         case 1:hipLaunchKernelGGL(HIP_KERNEL_NAME(draft_q4_head_shared<1U>),grid,dim3(256),0,s,h,blocks,shared);break;
@@ -506,7 +526,7 @@ void HipMtpDraftHead::launch_rows(std::span<HipMtpDraftHead* const> heads,std::s
         }
         hip_check(hipGetLastError(),"MTP draft Q4 head batch (shared rows)");
     }
-    if(tail_blocks) {
+    if(a.config.q4 && tail_blocks) {
         hipLaunchKernelGGL(draft_q4_head_tails,dim3(tail_blocks,n),dim3(256),0,s,h,blocks,shared);
         hip_check(hipGetLastError(),"MTP draft Q4 head batch (own rows)");
     }

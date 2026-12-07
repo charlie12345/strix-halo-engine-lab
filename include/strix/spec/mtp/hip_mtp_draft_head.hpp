@@ -33,6 +33,13 @@ struct HipMtpDraftHeadConfig {
     // Last member: aggregate initialisers that stop before it keep the Q8_0 source.
     HipMtpDraftHeadSource source=HipMtpDraftHeadSource::q8_0; // full mode needs q8_0 (it reads the head itself)
 };
+// Draft batch admission of two heads' forms (HipMtpDraftHead::shared_rows): compact heads only, both Q4 copies or
+// both Q8_0 rows gathered from a Q8_0 head (a static prefix vocabulary keeps Q8_0 rows: Qwen4), same source, width
+// and runner-up mode. The batch then runs that form's one-token arithmetic per member (same bits).
+[[nodiscard]] inline bool hip_mtp_draft_head_batch_forms(const HipMtpDraftHeadConfig& a,const HipMtpDraftHeadConfig& b) noexcept {
+    return !a.full && !b.full && a.q4==b.q4 && a.source==b.source && (a.q4 || a.source==HipMtpDraftHeadSource::q8_0) &&
+        a.hidden_size==b.hidden_size && a.runner_up==b.runner_up;
+}
 struct HipMtpDraftHeadStats {
     std::uint32_t rows=0,base_rows=0,context_rows=0,context_dropped=0;
 };

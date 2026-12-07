@@ -349,8 +349,8 @@ template<std::uint32_t Hd,std::uint32_t R> void hyper_cases(){
 
 // Draft head: Q4 subset heads with one base set and different context rows (shared prefix + own tails), every
 // head's logits, selected token, probability and runner-up probability.
-void head_cases(bool runner_up){
-    Stream st;std::mt19937 g(runner_up?17U:19U);
+void head_cases(bool runner_up,bool q4=true){
+    Stream st;std::mt19937 g(runner_up?17U:(q4?19U:23U));
     constexpr std::uint32_t V=12000,N=strix::hip_mtp_draft_batch_rows,depth=8;
     Device<std::uint8_t> head(static_cast<std::size_t>(V)*H/32*34);q8_random(head,60,-9,st.s);
     std::vector<std::uint32_t> ids(V);std::iota(ids.begin(),ids.end(),0U);std::shuffle(ids.begin(),ids.end(),g);
@@ -359,7 +359,7 @@ void head_cases(bool runner_up){
     for(std::uint32_t t=0;t<N;++t){
         streams.push_back(std::make_unique<Stream>());
         strix::HipMtpDraftHeadConfig c;c.hidden_size=H;c.vocab_size=V;c.max_depth=depth;c.full=false;c.base_tokens=base;c.context_capacity=1024;
-        c.q4=true;c.runner_up=runner_up;
+        c.q4=q4;c.runner_up=runner_up;
         heads.push_back(std::make_unique<strix::HipMtpDraftHead>(head.p,c,streams.back()->s));
         // Context rows: heads 0 and 1 observe the same tokens (longer shared prefix), the others their own.
         std::vector<std::uint32_t> seen;std::uniform_int_distribution<std::uint32_t> pick(0,V-1);
@@ -369,7 +369,8 @@ void head_cases(bool runner_up){
     }
     std::vector<strix::HipMtpDraftHead*> all_heads;for(auto& h:heads) all_heads.push_back(h.get());
     const auto shared_all=strix::HipMtpDraftHead::shared_rows(all_heads);
-    ok(std::string("draft head shared prefix covers the base rows")+(runner_up?" (runner-up)":""),shared_all!=UINT32_MAX && shared_all>=6000U);
+    const std::string form=q4?"":" (Q8_0 rows)";
+    ok(std::string("draft head shared prefix covers the base rows")+(runner_up?" (runner-up)":"")+form,shared_all!=UINT32_MAX && shared_all>=6000U);
     std::vector<std::unique_ptr<Device<std::uint16_t>>> hidden;
     for(std::uint32_t t=0;t<N;++t){hidden.push_back(std::make_unique<Device<std::uint16_t>>(H));}
     bool all=true;
@@ -411,7 +412,7 @@ void head_cases(bool runner_up){
             std::vector<std::uint32_t> slot(3);check(hipMemcpy(slot.data(),hs[r]->device_token(0),12,hipMemcpyDeviceToHost));all=all && slot==tokens[r];
         }
     }
-    ok(std::string("batched draft head == one-token head per row (logits per step, slots, tokens, probability")+(runner_up?", runner-up":"")+", 1..8 rows)",all);
+    ok(std::string("batched draft head == one-token head per row (logits per step, slots, tokens, probability")+(runner_up?", runner-up":"")+", 1..8 rows)"+form,all);
     // Row-local fault: head 0 gets a NaN hidden row. Alone its step fails (read() throws, probability 0); in the batch
     // exactly that happens to head 0 while every other head stays exact.
     {
@@ -430,13 +431,13 @@ void head_cases(bool runner_up){
                 std::bit_cast<std::uint32_t>(heads[r]->probability(0))==std::bit_cast<std::uint32_t>(p_alone[r]) &&
                 std::bit_cast<std::uint32_t>(heads[r]->runner_up_probability(0))==std::bit_cast<std::uint32_t>(q_alone[r]);
         }
-        ok("batched draft head row-local fault: only the NaN head fails, the others stay exact",iso);
+        ok("batched draft head row-local fault: only the NaN head fails, the others stay exact"+form,iso);
     }
 }
 } // namespace
 int main(){
     try{
-        gemv_cases(false);gemv_cases(true);bf16_linear_cases();moe_cases();fusion_cases();prime_fusion_cases();hyper_cases<2560U,320U>();hyper_cases<2048U,256U>();head_cases(false);head_cases(true);
+        gemv_cases(false);gemv_cases(true);bf16_linear_cases();moe_cases();fusion_cases();prime_fusion_cases();hyper_cases<2560U,320U>();hyper_cases<2048U,256U>();head_cases(false);head_cases(true);head_cases(false,false);head_cases(true,false);
     }catch(const std::exception& e){std::printf("FAIL exception: %s\n",e.what());return 1;}
     std::printf("%s (%d failures)\n",failures?"FAILED":"ALL PASS",failures);
     return failures?1:0;

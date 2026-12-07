@@ -64,8 +64,9 @@ inline constexpr Lever table[] = {
      .value = {"", "", "", "1"}, .builtin = "0",
      .kind = Kind::bit_changing, .ready = {true, false, true, true}, .runnable = {false, true, false, true},
      .target = "q6p32-wsq-v1 decode dense copies", .off = "0",
-     .source = "load-time Q6P32 copies of dense decode weights and LM head, scoped by the TURBO promotion ladder",
-     .identity = {{{"0", "v1"}, {"1", "q6p32-wsq-v1"}}}},
+     .source = "load-time Q6P32 copies of dense decode weights and LM head, scoped by the TURBO promotion ladder; "
+               "value 2 = q6p32-mse-v2 (uniform-weight rounding, dense roles only, head Q8_0), the FAST candidate",
+     .identity = {{{"0", "v1"}, {"1", "q6p32-wsq-v1"}, {"2", "q6p32-mse-v2"}}}},
     // FP32 HC residual streams and FP32 router input in the serial C1 decode (HipResidualPrecision). Opt-in under
     // fast|turbo until its FAST gate receipt fills the column.
     {.name = "decode_f32_residual", .env = "STRIX_QWEN_DECODE_F32_RESIDUAL", .option = "", .value = {},

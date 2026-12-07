@@ -729,13 +729,17 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
     // already supplies the copies of an emulated checkpoint, so the load-time conversion stays off beside it.
     if (const auto* row = result.options.product_profile.find("decode_q6p")) {
         const auto& tier = result.options.product_profile;
-        const auto admission = strix::admit_onfly_q6p(row->value == "1",
+        if (!row->value.empty() && row->value != "0" && row->value != "1" && row->value != "2")
+            throw std::invalid_argument("STRIX_QWEN_DECODE_Q6P expects 0, 1 (q6p32-wsq-v1 dense + head) or 2 "
+                                        "(q6p32-mse-v2 dense, head Q8_0)");
+        const auto admission = strix::admit_onfly_q6p(row->value == "1" || row->value == "2",
             tier.is_turbo() || tier.profile == strix::qwen::profile::Name::fast, enabled("STRIX_Q6P"),
             !result.options.dense_q6p_pack_path.empty());
         if (admission == strix::OnflyQ6pAdmission::refused)
             throw std::invalid_argument("decode_q6p (lossy Q6P32 decode copies) runs only under --profile fast|turbo; "
                                         "EXACT and quality refuse it (unset STRIX_QWEN_DECODE_Q6P)");
         result.options.qwen_decode_q6p = admission == strix::OnflyQ6pAdmission::on;
+        result.options.qwen_decode_q6p_v2 = result.options.qwen_decode_q6p && row->value == "2";
     }
     // FAST decode residual precision (row decode_f32_residual): FP32 HC streams and an FP32 router input in the serial
     // decode (HipResidualPrecision). EXACT and quality keep the canonical BF16 storage and refuse an explicit request.
@@ -781,8 +785,15 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
     if (const auto* row = o.product_profile.find("decode_iu4"); row && row->value == "1") {
         o.qwen_decode_iu4 = true;
         // Fixed scale and reduction contract for the qualification arm. The incumbent onfly controls
-        // apply to --turbo-weights onfly, which is independently qualified.
-        o.turbo = onfly_i4::resolve({"", "mse", ""}, [](const char* name) -> const char* {
+        // apply to --turbo-weights onfly, which is independently qualified. The governed group and keep-layer
+        // selections (STRIX_TURBO_ONFLY_GROUPS / _KEEP_LAYERS) scope the copies of a qualification arm; unset = every
+        // dense group of every layer (the TURBO default). A scoped run carries the scope in its onfly identity.
+        const auto scope = [&](const char* name) {
+            const auto it = result.environment.find(name);
+            return it == result.environment.end() ? std::string() : it->second;
+        };
+        o.turbo = onfly_i4::resolve({scope("STRIX_TURBO_ONFLY_GROUPS"), "mse", scope("STRIX_TURBO_ONFLY_KEEP_LAYERS")},
+            [](const char* name) -> const char* {
             return std::string_view(name) == "STRIX_IU4_R8_SINGLE_DECODE" ? "0" : nullptr;
         }, onfly_i4::Source::onfly);
         o.turbo.single_row = true;  // the plain one-row step reads the copies too (same canonical bits as the windows)

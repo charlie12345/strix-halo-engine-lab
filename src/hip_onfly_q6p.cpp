@@ -40,16 +40,22 @@ UmaOwnerInventory HipOnflyQ6p::owner_inventory(std::shared_ptr<const HipOnflyQ6p
 }
 
 std::string HipOnflyQ6p::receipt_json() const {
-    return "  \"onfly_q6p32\":{\"method\":\"" + std::string(core::onfly::kQ6Method) + "\",\"tensors\":" +
+    const auto method = core::onfly::q6_method(rule == OnflyQ6pRule::mse_v2 ? core::onfly::Q6Weight::uniform
+                                                                           : core::onfly::Q6Weight::magnitude2);
+    return "  \"onfly_q6p32\":{\"method\":\"" + std::string(method) + "\",\"tensors\":" +
         std::to_string(copies.size()) + ",\"source_q8_bytes\":" + std::to_string(source_bytes) + ",\"copy_bytes\":" +
         std::to_string(copy_bytes) + ",\"blocks\":" + std::to_string(blocks) + ",\"verbatim_blocks\":" +
         std::to_string(verbatim_blocks) + ",\"skipped\":" + std::to_string(skipped) + ",\"convert_seconds\":" +
-        std::to_string(convert_seconds) + ",\"scope\":\"decode rows<=8 dense + head; prefill q8_0\"},\n";
+        std::to_string(convert_seconds) + ",\"scope\":\"" +
+        (rule == OnflyQ6pRule::mse_v2 ? "decode rows<=8 dense, head q8_0" : "decode rows<=8 dense + head") +
+        "; prefill q8_0\"},\n";
 }
 
 std::shared_ptr<const HipOnflyQ6p> load_hip_onfly_q6p(const MappedModelFile& mapped, const ModelManifest& manifest,
-    const ModelRuntimeBinding& binding, OnflyQ6pSelect select) {
+    const ModelRuntimeBinding& binding, OnflyQ6pSelect select, OnflyQ6pRule rule) {
     auto owner = std::make_shared<HipOnflyQ6p>();
+    owner->rule = rule;
+    const auto weight = rule == OnflyQ6pRule::mse_v2 ? core::onfly::Q6Weight::uniform : core::onfly::Q6Weight::magnitude2;
     if (!select) return owner;
     if (!q6p::kernels_enabled()) throw std::invalid_argument("onfly Q6P32 copies requested with STRIX_Q6P=0");
     if (binding.tensors.size() != manifest.tensors.size() || binding.manifest_layout_identity != manifest.layout_identity)
@@ -89,7 +95,7 @@ std::shared_ptr<const HipOnflyQ6p> load_hip_onfly_q6p(const MappedModelFile& map
             const std::uint64_t first = std::min<std::uint64_t>(rows, per * w), last = std::min<std::uint64_t>(rows, first + per);
             if (first >= last) break;
             workers.emplace_back([&, first, last] {
-                verbatim += core::onfly::requantize_q8_0_rows_q6(source, cols, first, last, requantised.data());
+                verbatim += core::onfly::requantize_q8_0_rows_q6(source, cols, first, last, requantised.data(), weight);
                 if (!q6p::to_q6p32(requantised.data() + first * q8_row, last - first, cols, rows_q6.data() + first * q6_row))
                     ok = false;
             });

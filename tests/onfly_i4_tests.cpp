@@ -454,6 +454,49 @@ int main() {
             expect(decode_cli::qwen_decode_q4_cli(bf16, true) && decode_cli::qwen_decode_q4_cli(bf16),
                    "native KV: both predicates admit the same run");
         }
+        {
+            // decode_iu4 qualification scope: the governed group / keep-layer selections reach the IU4 copies (one
+            // resolver for CLI and server: both pass the same environment map); unset keeps every group and layer.
+            auto options = options_for({});
+            p::Inputs inputs;
+            inputs.env = [](const char* key) -> const char* {
+                return std::string_view(key) == "STRIX_QWEN_DECODE_IU4" ? "1" : nullptr;
+            };
+            options.product_profile = p::resolve(p::Name::turbo, inputs);
+            const auto scoped = decode_cli::initialize_prefill_config({options, {{"STRIX_TURBO_ONFLY_GROUPS", "gdn_out,shared_expert"},
+                {"STRIX_TURBO_ONFLY_KEEP_LAYERS", "0,39"}}});
+            const auto full = decode_cli::initialize_prefill_config({options, {}});
+            expect(scoped.options.qwen_decode_iu4 && scoped.options.turbo.groups == (onfly_i4::gdn_out | onfly_i4::shared_expert) &&
+                   scoped.options.turbo.keeps_layer(0U) && scoped.options.turbo.keeps_layer(39U) &&
+                   !scoped.options.turbo.keeps_layer(1U) && scoped.options.turbo.scale_rule == onfly_i4::kScaleMse,
+                   "decode_iu4 honours the scoped groups and kept layers");
+            expect(full.options.turbo.groups == onfly_i4::all_groups && full.options.turbo.keep_layers == 0U &&
+                   scoped.options.turbo.identity() != full.options.turbo.identity(),
+                   "unscoped decode_iu4 converts every group and layer; the scope enters the identity");
+        }
+        {
+            // decode_q6p=2: q6p32-mse-v2 dense copies (head Q8_0) under fast|turbo; EXACT refuses; unknown values throw.
+            const auto q6 = [&](p::Name tier, const char* value) {
+                auto options = options_for({});
+                p::Inputs inputs;
+                inputs.allow_pending = true;  // FAST decode_q6p is runnable, not ready, until its gate v2 receipt
+                inputs.env = [value](const char* key) -> const char* {
+                    return std::string_view(key) == "STRIX_QWEN_DECODE_Q6P" ? value : nullptr;
+                };
+                options.product_profile = p::resolve(tier, inputs);
+                return decode_cli::initialize_prefill_config({options, {}});
+            };
+            const auto v2 = q6(p::Name::fast, "2");
+            const auto v1 = q6(p::Name::fast, "1");
+            expect(v2.options.qwen_decode_q6p && v2.options.qwen_decode_q6p_v2 && v1.options.qwen_decode_q6p &&
+                   !v1.options.qwen_decode_q6p_v2 &&
+                   v2.options.product_profile.fingerprint() != v1.options.product_profile.fingerprint(),
+                   "decode_q6p=2 selects the mse-v2 dense copies with its own fingerprint");
+            bool refused = false, bad = false;
+            try { static_cast<void>(q6(p::Name::standard, "2")); } catch (const std::invalid_argument&) { refused = true; }
+            try { static_cast<void>(q6(p::Name::fast, "3")); } catch (const std::invalid_argument&) { bad = true; }
+            expect(refused && bad, "decode_q6p=2 is refused under EXACT; an unknown value throws");
+        }
         for (const auto tier : {p::Name::standard, p::Name::quality, p::Name::turbo}) {
             bool refused = false;
             // TURBO: explicit =1 on batched HTTP serving (cohort windows) is refused.

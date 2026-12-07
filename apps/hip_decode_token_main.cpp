@@ -2962,8 +2962,8 @@ static int run_decode_entry(
         +[](const strix::ManifestTensor& tensor) noexcept {
             return strix::qwen_onfly_q6p_candidate(tensor) || (strix::onfly_q6p_shape(tensor) &&
                 tensor.dimensions[0] == 320U && tensor.dimensions[1] == 10240U && strix::qwen_decode_q4_hc_up(tensor.name));
-        } : options.qwen_decode_q6p ? (options.qwen_head_q4 ? &strix::qwen_onfly_q6p_dense_candidate :
-            &strix::qwen_onfly_q6p_candidate) : nullptr;
+        } : options.qwen_decode_q6p ? (options.qwen_head_q4 || options.qwen_decode_q6p_v2 ?
+            &strix::qwen_onfly_q6p_dense_candidate : &strix::qwen_onfly_q6p_candidate) : nullptr;
     if (const auto q6p_plan = strix::plan_onfly_q6p(manifest, q6p_select); q6p_plan.device_bytes) {
         (void)strix::plan_uma_reservation_growth(shared_model_inventory, q6p_plan.device_bytes, q6p_plan.setup_host_bytes,
             {options.model_retained_budget, options.model_setup_peak_budget});
@@ -2974,7 +2974,9 @@ static int run_decode_entry(
                 q6p_plan.device_bytes > *free.gtt_limit - *free.gtt_used)))
             throw std::runtime_error("FAST decode Q6P32 copies exceed available UMA/GTT");
     }
-    const auto onfly_q6p_owner = strix::load_hip_onfly_q6p(mapped, manifest, model_residency.binding(), q6p_select);
+    const auto onfly_q6p_owner = strix::load_hip_onfly_q6p(mapped, manifest, model_residency.binding(), q6p_select,
+        options.qwen_decode_q6p_v2 && options.qwen_decode_q4_pack.empty() ? strix::OnflyQ6pRule::mse_v2
+                                                                           : strix::OnflyQ6pRule::wsq_v1);
     if (onfly_q6p_owner->active()) {
         const auto inventory = onfly_q6p_owner->owner_inventory(onfly_q6p_owner);
         auto views = shared_model_inventory.pinned_views;

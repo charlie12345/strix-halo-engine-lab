@@ -843,7 +843,16 @@ void fixtures_out16(hipStream_t stream) {
         f.reset(0xa5);
         strix::testing::enqueue_wide_hyper_rows_test(c, f.views(), 2U, 2U, stream);
         check(hipStreamSynchronize(stream), "out16 automatic reference");
-        const auto expected = f.written();
+        auto expected = f.written();
+        // OUT16 reads the FP16 lows. Its unused FP32 tail retains the reset
+        // bytes when the prefetch projection omits those stores.
+        const bool poison_tail = strix::envcfg::flag("STRIX_QPF2K_HC_LOW32_POISON", false);
+        const bool omit_tail = !strix::envcfg::flag("STRIX_QPF2K_HC_LOW32", false) &&
+            !strix::envcfg::flag("STRIX_QPF2K_HC_CHECK", false);
+        if (poison_tail || omit_tail)
+            for (std::size_t row = 0; row < f.rows; ++row)
+                std::memset(expected.data() + row * kNormalizedStride + kWidth * 4U, poison_tail ? 0xff : 0xa5,
+                            kRank * 4U);
         f.reset(0xa5);
         strix::testing::enqueue_wide_hyper_rows_test(c, f.views(), 2U, 1U, stream);
         check(hipStreamSynchronize(stream), "out16 automatic candidate");

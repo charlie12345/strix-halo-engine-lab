@@ -236,6 +236,7 @@ std::uint64_t build_execution_identity(
         hash_u64(hash, 0x5153414751417631ULL);
         hash_u64(hash, buffer_request.qsa_gqa_heads_per_block);
     }
+    if (buffer_request.qsa_split_partials) hash_u64(hash, 0x51534153504b5032ULL); // QSASPKP2
 
     hash_u64(hash, compiled.arena.alignment);
     hash_u64(hash, compiled.arena.total_bytes);

@@ -2545,6 +2545,7 @@ static int run_decode_entry(
     buffer_request.dense_a8 = dense_a8;
     buffer_request.qsa_hierarchical_selection = options.qsa_hierarchical_selection;
     buffer_request.qsa_gqa_heads_per_block = options.qsa_gqa_heads_per_block;
+    buffer_request.qsa_split_partials = options.qsa_decode_split_k;
     buffer_request.activation_element_bytes =
         2;
     buffer_request.control_element_bytes =

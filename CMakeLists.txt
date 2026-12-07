@@ -7217,6 +7217,7 @@ int main() { return 0; }"
         strix_target_warnings(strix-hip-qsa-window-attn-v2-tests)
         add_test(NAME strix-hip-qsa-window-attn-v2-tests COMMAND strix-hip-qsa-window-attn-v2-tests)
         add_test(NAME strix-hip-qsa-decode-split-k-tests COMMAND strix-hip-qsa-window-attn-v2-tests split-k)
+        add_test(NAME strix-hip-qsa-grouped-split-k-tests COMMAND strix-hip-qsa-window-attn-v2-tests grouped-split-k)
         add_executable(strix-hip-gemv-tree-multi-rows-tests tests/hip_gemv_tree_multi_rows_tests.hip)
         set_target_properties(strix-hip-gemv-tree-multi-rows-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
         target_include_directories(strix-hip-gemv-tree-multi-rows-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

@@ -10,6 +10,8 @@
 // usage: strix-hip-qsa-window-attn-v2-tests              (bitwise fixture)
 //        strix-hip-qsa-window-attn-v2-tests split-k    (one-row FP32 split merge versus the three-pass fixture)
 //        strix-hip-qsa-window-attn-v2-tests bench [reps]  (score launches, R = 1/2/4/8, S = 1056 / 2051)
+//        strix-hip-qsa-window-attn-v2-tests grouped-split-k  (head-grouped split-K vs incumbent, R 1/2/4/8, V 2K/8K/32K)
+//        strix-hip-qsa-window-attn-v2-tests grouped-split-k-bench [reps]  (incumbent vs grouped split-K step times)
 #include "strix/hip_qpersist_diagnostic.hpp"
 #include "strix/hip_setup_quiescence.hpp"
 #include <hip/hip_runtime.h>
@@ -535,12 +537,181 @@ int bench(unsigned reps) {
     }
     return 0;
 }
+// Head-grouped split-K (STRIX_QSA_DECODE_SPLIT_K=1, qsa-decode-split-k-v2) against the incumbent window launches.
+// Visible context V per window (the last row sees V tokens, row r sees V - (R - 1 - r)): V <= 2051 selects every
+// visible token; larger V selects 512 four-token blocks spread over the context plus the row's V % 4 tail
+// (2048..2051 slots), as the compressed top-k does at 8K / 32K. 16 query heads over 2 KV heads, head_dim 256.
+Window make_visible_window(unsigned rows, unsigned visible) {
+    constexpr unsigned dim = 256U;
+    Window w;
+    const unsigned kv_width = kKvHeads * dim;
+    std::vector<unsigned> blocks;
+    if (visible > kMaximum) {
+        const unsigned total = (visible - rows - 3U) / 4U;
+        std::vector<unsigned> all(total);
+        for (unsigned b = 0; b < total; ++b) all[b] = b;
+        for (unsigned b = total - 1U; b > 0U; --b) std::swap(all[b], all[next() % (b + 1U)]);
+        all.resize(512U);
+        std::sort(all.begin(), all.end());
+        blocks = all;
+    }
+    for (unsigned r = 0; r < rows; ++r) {
+        const unsigned n = visible - (rows - 1U - r);
+        std::vector<std::uint32_t> table(kMaximum, UINT32_MAX);
+        unsigned count = 0;
+        if (blocks.empty()) for (; count < n; ++count) table[count] = count;
+        else {
+            for (const auto b : blocks) for (unsigned t = 0; t < 4U; ++t) table[count++] = 4U * b + t;
+            for (unsigned t = n - n % 4U; t < n; ++t) table[count++] = t;
+        }
+        w.selected.push_back(std::move(table));
+        w.count.push_back(count);
+        std::vector<float> q(static_cast<std::size_t>(kHeads) * dim * 2U);
+        for (auto& x : q) x = number();
+        w.query.push_back(std::move(q));
+    }
+    w.kv.resize(static_cast<std::size_t>(visible) * kv_width * 2U);
+    for (auto& x : w.kv) x = bf16(number());
+    return w;
+}
+
+struct GroupedArms {
+    Owner& o;
+    Window w;
+    std::vector<AttentionRow> incumbent, grouped;
+    Attention a{}, g{};
+    GroupedArms(Owner& owner, unsigned rows, unsigned visible, bool dedicated, bool dense, unsigned char poison)
+        : o(owner), w(make_visible_window(rows, visible)) {
+        constexpr unsigned dim = 256U;
+        const unsigned width = kHeads * dim;
+        const auto* kv = o.upload(w.kv);
+        for (unsigned r = 0; r < rows; ++r) {
+            const auto* q = o.upload(w.query[r]);
+            const auto* sel = o.upload(w.selected[r]);
+            incumbent.push_back({q, sel, o.allocate<float>(static_cast<std::size_t>(kHeads) * kMaximum, poison),
+                o.allocate<float>(width, poison), w.count[r]});
+            grouped.push_back({q, sel, o.allocate<float>(static_cast<std::size_t>(kHeads) * kMaximum, poison),
+                o.allocate<float>(width, poison), w.count[r],
+                dedicated ? o.allocate<float>(static_cast<std::size_t>(kHeads) * (32U * dim + 64U), poison) : nullptr});
+        }
+        a = {incumbent, kv, kHeads, kKvHeads, dim, kMaximum};
+        g = {grouped, kv, kHeads, kKvHeads, dim, kMaximum};
+        if (dense) {
+            a.codes = o.allocate<std::int8_t>(rows * width, poison); a.deltas = o.allocate<float>((width / 32U) * 64U, poison);
+            g.codes = o.allocate<std::int8_t>(rows * width, poison); g.deltas = o.allocate<float>((width / 32U) * 64U, poison);
+        }
+    }
+    GroupedArms(const GroupedArms&) = delete;
+    GroupedArms& operator=(const GroupedArms&) = delete;
+    // Incumbent: R1 the default score + three-pass tail, R >= 2 the verify v2 score + the window tail
+    // (fused = attention_tail_rows_kernel as R2/R4 run by default; R8 production uses the window-group value kernel).
+    void run_incumbent(bool fused) {
+        if (a.rows.size() == 1U) enqueue_scores(a, true, o.stream);
+        else enqueue_window_v2_scores(a, o.stream);
+        enqueue_tail(a, fused, o.stream);
+    }
+    void run_grouped() { require(enqueue_grouped_split_k(g, o.stream), "grouped split-K not admitted"); }
+};
+
+int grouped_split_k_fixture() {
+    kHeads = 16U;
+    constexpr unsigned dim = 256U;
+    const unsigned width = kHeads * dim;
+    // The incumbent rounds each probability to BF16; split-K keeps FP32 weights (same bound as the split-k mode).
+    constexpr float tolerance = 0.004F;
+    float worst = 0.0F;
+    unsigned cases = 0, n = 0;
+    for (const unsigned visible : {2051U, 8192U, 32768U}) for (const unsigned rows : {1U, 2U, 4U, 8U})
+        for (const bool dedicated : {false, true}) {
+            const bool dense = (n++ & 1U) != 0U;
+            Owner o;
+            GroupedArms arms(o, rows, visible, dedicated, dense, 0x5aU);
+            arms.run_incumbent(false);
+            arms.run_grouped();
+            float max_abs = 0.0F;
+            int code_diff = 0;
+            for (unsigned r = 0; r < rows; ++r) {
+                const auto want = o.read(arms.incumbent[r].output, width * sizeof(float));
+                const auto got = o.read(arms.grouped[r].output, width * sizeof(float));
+                for (std::size_t off = 0; off < got.size(); off += sizeof(float)) {
+                    float x = 0.0F, y = 0.0F;
+                    std::memcpy(&x, want.data() + off, sizeof(x));
+                    std::memcpy(&y, got.data() + off, sizeof(y));
+                    require(std::isfinite(x) && std::isfinite(y), "nonfinite grouped split-K output on a finite fixture");
+                    max_abs = std::max(max_abs, std::abs(x - y));
+                }
+            }
+            if (dense) {
+                const auto want = o.read(arms.a.codes, rows * width), got = o.read(arms.g.codes, rows * width);
+                for (std::size_t i = 0; i < got.size(); ++i)
+                    code_diff = std::max(code_diff, std::abs(static_cast<int>(static_cast<std::int8_t>(want[i])) -
+                        static_cast<int>(static_cast<std::int8_t>(got[i]))));
+            }
+            o.guards();
+            worst = std::max(worst, max_abs);
+            ++cases;
+            const unsigned splits = grouped_split_k_count(rows, kKvHeads, arms.w.count.back(),
+                dedicated ? 32ULL * dim : kMaximum, dim);
+            std::printf("grouped split-K R=%u visible=%u slots=%u splits=%u %s%s max_abs=%.6f a8_code_diff=%d\n", rows,
+                visible, arms.w.count.back(), splits, dedicated ? "extent" : "score-arena", dense ? " dense" : "", max_abs,
+                code_diff);
+            require(max_abs <= tolerance, "grouped split-K versus incumbent exceeded the fixture absolute tolerance");
+            require(code_diff <= 2, "grouped split-K dense A8 codes differ by more than 2");
+        }
+    std::printf("grouped split-K PASS cases=%u worst max_abs=%.6f (limit %.4f)\n", cases, worst, tolerance);
+    kHeads = 24U;
+    return 0;
+}
+
+// Median us per layer step (every launch of one window's attention): incumbent vs grouped split-K, both arenas.
+int grouped_split_k_bench(unsigned reps) {
+    reps = std::max(reps, 1U);
+    kHeads = 16U;
+    Owner o;
+    hipEvent_t e[2]{};
+    for (auto& x : e) check(hipEventCreate(&x));
+    const auto time = [&](auto&& launch) {
+        std::vector<float> t;
+        for (unsigned r = 0; r < reps + 5U; ++r) {
+            check(hipEventRecord(e[0], o.stream));
+            launch();
+            check(hipEventRecord(e[1], o.stream));
+            check(hipEventSynchronize(e[1]));
+            float ms = 0.0F;
+            check(hipEventElapsedTime(&ms, e[0], e[1]));
+            if (r >= 5U) t.push_back(ms * 1000.0F);
+        }
+        std::sort(t.begin(), t.end());
+        return t[t.size() / 2U];
+    };
+    std::printf("grouped split-K bench: heads %u kv_heads %u dim 256, reps %u (median us per layer step)\n", kHeads,
+        kKvHeads, reps);
+    for (const unsigned visible : {2051U, 8192U, 32768U}) for (const unsigned rows : {1U, 2U, 4U, 8U}) {
+        GroupedArms arms(o, rows, visible, true, false, 0U);
+        GroupedArms plain(o, rows, visible, false, false, 0U);
+        const bool fused = rows == 2U || rows == 4U;
+        const auto incumbent = time([&] { arms.run_incumbent(fused); });
+        const auto extent = time([&] { arms.run_grouped(); });
+        const auto arena = time([&] { plain.run_grouped(); });
+        std::printf("V=%u R=%u incumbent %.1f grouped(extent, S=%u) %.1f grouped(score-arena, S=%u) %.1f speedup %.2fx\n",
+            visible, rows, incumbent, grouped_split_k_count(rows, kKvHeads, arms.w.count.back(), 32ULL * 256U, 256U),
+            extent, grouped_split_k_count(rows, kKvHeads, plain.w.count.back(), kMaximum, 256U), arena,
+            incumbent / extent);
+    }
+    for (auto& x : e) (void)hipEventDestroy(x);
+    kHeads = 24U;
+    return 0;
+}
 } // namespace
 
 int main(int argc, char** argv) {
     try {
         if (argc > 1 && std::string_view(argv[1]) == "split-k")
             return split_k_fixture();
+        if (argc > 1 && std::string_view(argv[1]) == "grouped-split-k")
+            return grouped_split_k_fixture();
+        if (argc > 1 && std::string_view(argv[1]) == "grouped-split-k-bench")
+            return grouped_split_k_bench(argc > 2 ? static_cast<unsigned>(std::strtoul(argv[2], nullptr, 10)) : 50U);
         if (argc > 1 && std::string_view(argv[1]) == "bench")
             return bench(argc > 2 ? static_cast<unsigned>(std::strtoul(argv[2], nullptr, 10)) : 100U);
         return fixture();

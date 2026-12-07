@@ -357,6 +357,7 @@ struct WorkspacePointers {
     std::uint64_t* attention_position = nullptr;
     bool compact_attention_output = false;
     bool compact_qsa_inputs = false;
+    float* split_partials = nullptr;  // head-grouped split-K extent (append_qsa_split_partials), null when absent
 };
 
 void hash_u64(
@@ -1918,6 +1919,101 @@ void enqueue_attention_split(const float* query, const std::uint16_t* kv, const 
     check_hip(hipGetLastError(), "HIP indexed-attention split merge launch");
 }
 
+// Head-grouped split-K (FAST/TURBO, qsa-decode-split-k-v2; eager_selected::split_partial_grouped / split_merge_head,
+// plan GroupedSplitK): one launch of (kv_head, split, row) workgroups of G waves, then one 32-lane merge per
+// (head, row) with the gated rounded epilogue and, when codes is set, the dense A8 quantizer of the value/gate kernels
+// (codes + row * attention_width + index, deltas + block * kDenseA8Rows + row). Rows of one launch share the split
+// count; each row splits its own live count.
+template <unsigned Rows> struct QsaSplitRowsViews {
+    const void* query[Rows];
+    const std::uint32_t* selected[Rows];
+    std::uint32_t count[Rows];
+    void* output[Rows];
+    float* partials[Rows];
+    float* statistics[Rows];
+    std::int8_t* codes = nullptr;
+    float* deltas = nullptr;
+    unsigned splits = 0, stat_stride = 0;
+    bool compact_query = false, compact_output = false;
+};
+
+template <unsigned Rows, unsigned G, bool Int8>
+__global__ __launch_bounds__(G * eager_selected::SplitK::lanes) void attention_split_partial_grouped_kernel(
+    QsaSplitRowsViews<Rows> v, const std::uint16_t* kv, EagerGeometry geometry) {
+    const unsigned r = blockIdx.z;
+    eager_selected::split_partial_grouped<G>(v.selected[r], v.count[r], v.splits, blockIdx.x, blockIdx.y, geometry,
+        QsaEagerOperands<Int8>{ConstRoundedStageImage{v.query[r], v.compact_query}, kv}, v.partials[r], v.statistics[r],
+        v.stat_stride);
+}
+
+template <unsigned Rows, bool Dense>
+__global__ __launch_bounds__(eager_selected::SplitK::lanes) void attention_split_merge_rows_kernel(
+    QsaSplitRowsViews<Rows> v, EagerGeometry geometry) {
+    const unsigned head = blockIdx.x, r = blockIdx.y;
+    const QsaEagerOperands<false> operands{ConstRoundedStageImage{v.query[r], v.compact_query}, nullptr};
+    const RoundedStageImage image{v.output[r], v.compact_output};
+    const eager_selected::GatedRoundedOutput<RoundedStageImage, QsaEagerOperands<false>> epilogue{operands, image};
+    eager_selected::split_merge_head(head, v.splits, geometry, v.partials[r], v.statistics[r], v.stat_stride, epilogue,
+        QsaSoftmaxControl{}, [&](unsigned feature) {
+            if constexpr (Dense) {
+                const auto index = static_cast<std::uint64_t>(head) * geometry.head_dim + feature;
+                q8_rows::dense_a8_quantize_lane(image[index],
+                    v.codes + r * static_cast<std::uint64_t>(geometry.attention_heads) * geometry.head_dim + index,
+                    v.deltas + (index / 32U) * q8_rows::kDenseA8Rows + r);
+            } else static_cast<void>(feature);
+        });
+}
+
+// Plans and launches the grouped split-K of Rows rows; false (nothing launched) when the shape or the arenas do not
+// admit it. Partials live in the row's dedicated extent (extent[r], append_qsa_split_partials) when every row has
+// one: [head][split][dim] numerators, then (max, sum) at heads * 32 * dim + head * 64 + 2 * split. Otherwise they
+// live in the row's score arena (scores[r], maximum_selected floats per head) and the statistics at the start of
+// each head's output image (stride = one head of the image in floats), which the merge reads before it stores.
+template <unsigned Rows>
+bool enqueue_attention_split_rows(QsaSplitRowsViews<Rows> v, float* const* scores, float* const* extent,
+    std::uint32_t maximum_selected, std::uint32_t maximum_count,
+    const std::uint16_t* kv, EagerGeometry geometry, bool int8, hipStream_t stream, bool plan_only = false) {
+    using Plan = eager_selected::GroupedSplitK;
+    const auto group = Plan::group(geometry.attention_heads, geometry.kv_heads);
+    if ((group != 4U && group != 8U) || geometry.head_dim % Plan::lanes != 0U || geometry.head_dim > Plan::max_dim)
+        return false;
+    bool dedicated = true;
+    for (unsigned r = 0; r < Rows; ++r) dedicated = dedicated && extent[r] != nullptr;
+    const auto dim = geometry.head_dim;
+    const unsigned long long partial_capacity = dedicated ? 1ULL * Plan::narrow_max_splits * dim : maximum_selected;
+    const unsigned stat_stride = dedicated ? 2U * Plan::narrow_max_splits : v.compact_output ? dim / 2U : dim;
+    const auto splits = Plan::within(Rows, geometry.kv_heads, maximum_count, partial_capacity, dim);
+    if (!Plan::fits(splits, maximum_count, dim, partial_capacity, stat_stride)) return false;
+    if (plan_only) return true;
+    v.splits = splits;
+    v.stat_stride = stat_stride;
+    const auto numerators = static_cast<std::uint64_t>(geometry.attention_heads) * Plan::narrow_max_splits * dim;
+    for (unsigned r = 0; r < Rows; ++r) {
+        v.partials[r] = dedicated ? extent[r] : scores[r];
+        v.statistics[r] = dedicated ? extent[r] + numerators : static_cast<float*>(v.output[r]);
+    }
+    const auto partial = [&]<unsigned G>() {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_split_partial_grouped_kernel<Rows, G, false>),
+            dim3(geometry.kv_heads, splits, Rows), dim3(G * Plan::lanes), 0, stream, v, kv, geometry);
+    };
+    const auto partial_int8 = [&]<unsigned G>() {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_split_partial_grouped_kernel<Rows, G, true>),
+            dim3(geometry.kv_heads, splits, Rows), dim3(G * Plan::lanes), 0, stream, v, kv, geometry);
+    };
+    if (int8) {
+        if (group == 8U) partial_int8.template operator()<8U>();
+        else partial_int8.template operator()<4U>();
+    } else if (group == 8U) partial.template operator()<8U>();
+    else partial.template operator()<4U>();
+    check_hip(hipGetLastError(), "HIP indexed-attention grouped split partial launch");
+    if (v.codes) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_split_merge_rows_kernel<Rows, true>),
+        dim3(geometry.attention_heads, Rows), dim3(Plan::lanes), 0, stream, v, geometry);
+    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_split_merge_rows_kernel<Rows, false>),
+        dim3(geometry.attention_heads, Rows), dim3(Plan::lanes), 0, stream, v, geometry);
+    check_hip(hipGetLastError(), "HIP indexed-attention grouped split merge launch");
+    return true;
+}
+
 // Publish (Q7 p32 only): each rounded probability is also stored, unchanged, to
 // published[index] when published is not null; the default form is the incumbent body.
 template <bool Publish = false>
@@ -2734,6 +2830,7 @@ WorkspacePointers workspace_pointers(
         layout.attention_position_bytes ? reinterpret_cast<std::uint64_t*>(base + layout.attention_position_offset) : nullptr,
         layout.compact_attention_output,
         layout.compact_qsa_inputs,
+        layout.split_partials_bytes ? reinterpret_cast<float*>(base + layout.split_partials_offset) : nullptr,
     };
 }
 
@@ -2887,20 +2984,33 @@ PreparedIndexedLaunch prepare_indexed_attention_launch(
         resolve_dispatch_temporary(
             context, 0);
 
-    auto workspace_layout = build_indexed_attention_workspace_layout(
-        model, 256, config.qsa_hierarchical_selection, config.qsa_gqa_heads_per_block);
     if (!kCompactPrefillStorage && compact_qsa_inputs_enabled())
         throw std::invalid_argument("STRIX_QPF2K_COMPACT_INPUTS=1 needs a build with -DSTRIX_ENABLE_HIP_RUNTIME=ON");
-    if (!config.qsa_hierarchical_selection && config.qsa_gqa_heads_per_block==1 && !config.enable_device_graph_inputs) {
-        const auto compact=build_indexed_attention_workspace_layout(model,256,false,1,true);
-        if(temporary.bytes==compact.total_bytes) workspace_layout=compact;
-        const auto images=build_indexed_attention_workspace_layout(model,256,false,1,true,true);
-        if(images.total_bytes<compact.total_bytes && temporary.bytes==images.total_bytes) workspace_layout=images;
-        if (prefill_rows && temporary.bytes < workspace_layout.total_bytes &&
-            model.bytes_fp32 == sizeof(float) && compact_qsa_inputs_enabled()) {
-            const auto inputs = build_indexed_attention_workspace_layout(model, 256, false, 1, true,
-                compact_stage_images_enabled(), true);
-            if (temporary.bytes == inputs.total_bytes) workspace_layout = inputs;
+    const auto choose_layout = [&](std::uint64_t bytes) {
+        auto chosen = build_indexed_attention_workspace_layout(
+            model, 256, config.qsa_hierarchical_selection, config.qsa_gqa_heads_per_block);
+        if (!config.qsa_hierarchical_selection && config.qsa_gqa_heads_per_block==1 && !config.enable_device_graph_inputs) {
+            const auto compact=build_indexed_attention_workspace_layout(model,256,false,1,true);
+            if(bytes==compact.total_bytes) chosen=compact;
+            const auto images=build_indexed_attention_workspace_layout(model,256,false,1,true,true);
+            if(images.total_bytes<compact.total_bytes && bytes==images.total_bytes) chosen=images;
+            if (prefill_rows && bytes < chosen.total_bytes &&
+                model.bytes_fp32 == sizeof(float) && compact_qsa_inputs_enabled()) {
+                const auto inputs = build_indexed_attention_workspace_layout(model, 256, false, 1, true,
+                    compact_stage_images_enabled(), true);
+                if (bytes == inputs.total_bytes) chosen = inputs;
+            }
+        }
+        return chosen;
+    };
+    auto workspace_layout = choose_layout(temporary.bytes);
+    // Head-grouped split-K: a buffer plan sized with the partial extent (ExecutionBufferRequest::qsa_split_partials)
+    // holds the same layout plus the extent at its end; any other plan keeps the score-arena capacity.
+    if (config.qsa_decode_split_k) {
+        const auto extent = qsa_split_partials_bytes(model);
+        if (temporary.bytes > extent) {
+            const auto extended = append_qsa_split_partials(choose_layout(temporary.bytes - extent), model);
+            if (extended.total_bytes <= temporary.bytes) workspace_layout = extended;
         }
     }
     if (temporary.bytes <
@@ -3576,7 +3686,27 @@ void launch_indexed_attention(const ExecutionDispatchContext& context, void* use
         hipGetLastError(),
         "HIP indexed-attention KV state update");
 
-    if (config.qsa_gqa_heads_per_block != 1) {
+    // Head-grouped split-K (qsa-decode-split-k-v2) for eager one-row decode; the per-head split-K form below
+    // remains for shapes the grouped plan does not admit.
+    const bool split_k_row = config.qsa_decode_split_k && config.qsa_gqa_heads_per_block == 1 && !device_graph &&
+        !dynamic_selection.position.position && !dynamic_selection.position.status && !workspace.compact_qsa_inputs &&
+        !workspace.compact_attention_output;
+    bool grouped_split_k = false;
+    if (split_k_row) {
+        QsaSplitRowsViews<1> split_view{};
+        split_view.query[0] = workspace.q_gate;
+        split_view.selected[0] = workspace.selected_indices;
+        split_view.count[0] = selected_count;
+        split_view.output[0] = workspace.attention_output;
+        float* const scores[1] = {workspace.attention_scores};
+        float* const extent[1] = {workspace.split_partials};
+        grouped_split_k = enqueue_attention_split_rows<1>(split_view, scores, extent,
+            checked_u32(workspace_layout.maximum_selected_tokens, "maximum_selected_tokens"), selected_count,
+            reinterpret_cast<const std::uint16_t*>(kv_state.address), EagerGeometry{attention_heads, kv_heads, head_dim},
+            kv_int8, hip_execution_stream());
+    }
+    if (grouped_split_k) {
+    } else if (config.qsa_gqa_heads_per_block != 1) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, prepare_qsa_gqa_control, dim3(1), dim3(1), 0, hip_execution_stream(),
             workspace.attention_position, workspace.selection_status, context.position,
             config.qsa_hierarchical_selection && complete_blocks > block_topk);
@@ -7232,7 +7362,29 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
         // (see window_attn_v2_route).
         const bool window_v2 = window_attn_v2_route(qsa_window_attn_v2_enabled(), verify_window, Rows, Int8, fast,
             qsa_window_grouped_requested(), qsa_score_slots_per_wave(), a.attention_heads, a.kv_heads, a.head_dim);
-        if (!(subparts & 16U) || fast) {
+        // STRIX_QSA_DECODE_SPLIT_K=1 (FAST/TURBO, qsa-decode-split-k-v2): a verify window's score, softmax and
+        // value/gate passes become the head-grouped split-K partial and merge (enqueue_attention_split_rows), launched
+        // below once the dense A8 slot is known; the v2 score, softmax, tail and window-group launches are skipped.
+        [[maybe_unused]] QsaSplitRowsViews<Rows> split_rows{};
+        [[maybe_unused]] float* split_scores[Rows] = {};
+        [[maybe_unused]] float* split_extent[Rows] = {};
+        bool split_k = false;
+        if constexpr (Rows <= 8U) if (config.qsa_decode_split_k && verify_window && !fast && !grouped &&
+            (subparts & 112U) == 112U && a.head_dim <= kThreads) {
+            for (unsigned r = 0; r < Rows; ++r) {
+                split_rows.query[r] = attention.q_gate[r];
+                split_rows.selected[r] = attention.selected[r];
+                split_rows.count[r] = attention.count[r];
+                split_rows.output[r] = attention.output[r];
+                split_scores[r] = attention.scores[r];
+                split_extent[r] = prepared.row[r].workspace.split_partials;
+            }
+            split_rows.compact_query = attention.compact_query;
+            split_rows.compact_output = attention.compact_output;
+            split_k = enqueue_attention_split_rows<Rows>(split_rows, split_scores, split_extent, maximum_selected,
+                maximum_count, kv, EagerGeometry{a.attention_heads, a.kv_heads, a.head_dim}, Int8, stream, true);
+        }
+        if (!(subparts & 16U) || fast || split_k) {
         } else if (window_v2) {
             static_cast<void>(prepare_indexed_attention_score_grid(a.attention_heads, maximum_count));
             if constexpr (Rows <= 8U && !Int8) launch_window_attn_v2_scores<Rows>(attention, kv, maximum_selected, a.attention_heads,
@@ -7292,10 +7444,10 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
         // session's part 2 (softmax and value/gate in the same call) takes the tail too; its dense A8 codes go
         // to the session's rows of the cohort slot (output_slot below), as the value/gate kernel writes them.
         // STRIX_QSA_TAIL_INT8=1 (opt-in): the fused tail for kv-int8 windows too (the same softmax and value bodies).
-        const bool fused_tail = Rows <= 8U && qpersist_qsa_window_tail_admitted(Rows) && (!Int8 || qsa_tail_int8_enabled()) && !fast && !grouped &&
+        const bool fused_tail = !split_k && Rows <= 8U && qpersist_qsa_window_tail_admitted(Rows) && (!Int8 || qsa_tail_int8_enabled()) && !fast && !grouped &&
             (!cohort_slot || qsa_cohort_tail_enabled()) && a.head_dim <= kThreads && (subparts & 96U) == 96U;
         if (fused_tail) count_qsa_launch(Int8 ? &QsaLaunchStats::tail_int8 : &QsaLaunchStats::tail_bf16);
-        if (!fused_tail && !fast && (subparts & 32U))
+        if (!fused_tail && !fast && !split_k && (subparts & 32U))
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_softmax_rows_kernel<Rows>), dim3(a.attention_heads, Rows), dim3(kThreads), 0,
                 stream, attention, maximum_selected);
         check_hip(hipGetLastError(), "QSA known-window softmax launch");
@@ -7305,6 +7457,13 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
                 throw std::invalid_argument("QSA rows dense A8 value/gate quantizer requires whole 32-feature head blocks");
             output_slot = cohort_slot ? q8_rows::DenseA8Slot{cohort_slot->codes + static_cast<std::uint64_t>(cohort_row) * a.attention_width,
                 cohort_slot->deltas + cohort_row} : q8_rows::dense_a8_slot(0U);
+        }
+        if constexpr (Rows <= 8U) if (split_k) {
+            split_rows.codes = output_slot.codes;
+            split_rows.deltas = output_slot.deltas;
+            if (!enqueue_attention_split_rows<Rows>(split_rows, split_scores, split_extent, maximum_selected, maximum_count,
+                    kv, EagerGeometry{a.attention_heads, a.kv_heads, a.head_dim}, Int8, stream))
+                throw std::logic_error("QSA verify split-K plan changed between admission and launch");
         }
         if (fused_tail) {
             if (output_slot.codes)
@@ -7316,7 +7475,7 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
                 a.attention_heads, a.kv_heads, a.head_dim, nullptr, nullptr);
             check_hip(hipGetLastError(), "QSA known-window fused softmax/value launch");
         }
-        if (!(subparts & 64U) || fast || fused_tail) {
+        if (!(subparts & 64U) || fast || fused_tail || split_k) {
         } else if (grouped) {
             if constexpr (Rows > 8U) {
                 // STRIX_QSA_OUTPUT_PREFETCH=0 keeps the 4-slot kernel without value prefetch.
@@ -7459,7 +7618,7 @@ std::string kernel_id(
         std::to_string(
             request.request_concurrency) + (request.device_graph_inputs ? ".device" : ".scalar") +
         std::string(qsa_gqa_organization_marker(config.qsa_gqa_heads_per_block)) +
-        (config.qsa_decode_split_k ? ".decode-split-k-v1" : "") +
+        (config.qsa_decode_split_k ? ".decode-split-k-v2" : "") +
         (config.qsa_hierarchical_selection ? std::string(qsa_hierarchical_selection_marker) : "") +
         (config.wave8_q8_output ? std::string(q8_weight_projection_organization::qsa_output_wave8_marker) : "") +
         (config.dense_a8_projections ? std::string(q8_weight_projection_organization::dense_a8_marker) : "") +
@@ -7516,7 +7675,7 @@ std::uint64_t implementation_identity(
     if(config.dense_a8_projections) hash_u64(hash, 0x5153414441385631ULL); // QSADA8V1
     if(config.dense_trellis_projections) hash_u64(hash, 0x544c473146503453ULL); // TLG1FP4S
     if(config.qsa_hierarchical_selection) hash_u64(hash, 0x515341544f503531ULL);
-    if(config.qsa_decode_split_k) hash_u64(hash, 0x51534153504b7631ULL);
+    if(config.qsa_decode_split_k) hash_u64(hash, 0x51534153504b7632ULL); // QSASPKv2
     if(config.qsa_gqa_heads_per_block != 1) {
         hash_u64(hash, 0x5153414751417631ULL); hash_u64(hash, config.qsa_gqa_heads_per_block);
     }
@@ -9414,6 +9573,7 @@ void register_hip_indexed_attention_kernel_variant(
     variant.resources.scratch_bytes =
         build_indexed_attention_workspace_layout(
             model, 256, config.qsa_hierarchical_selection, config.qsa_gqa_heads_per_block).total_bytes;
+    if (config.qsa_decode_split_k) variant.resources.scratch_bytes += qsa_split_partials_bytes(model);
     if (config.qsa_hierarchical_selection) variant.resources.lds_bytes = 8192;
     if (config.qsa_gqa_heads_per_block != 1) variant.resources.lds_bytes =
         std::max(variant.resources.lds_bytes, config.qsa_gqa_heads_per_block * 1024U);
@@ -9440,7 +9600,7 @@ void register_hip_indexed_attention_kernel_variant(
         variant.compiler_identity += ":dense-a8-q80-v1";
     }
     if (config.qsa_hierarchical_selection) variant.compiler_identity += ":hierarchical-top512-v1";
-    if (config.qsa_decode_split_k) variant.compiler_identity += ":decode-split-k-v1";
+    if (config.qsa_decode_split_k) variant.compiler_identity += ":decode-split-k-v2";
     if (config.qsa_gqa_heads_per_block != 1) variant.compiler_identity += ":gqa-heads" + std::to_string(config.qsa_gqa_heads_per_block) + "-v1";
     variant.measured_seconds = 0.0;
 
@@ -9458,7 +9618,7 @@ make_hip_indexed_attention_launcher(
             "HIP indexed-attention launcher requires id and config");
     }
     validate_config(*config);
-    if (config->qsa_decode_split_k != (kernel_id_value.find(".decode-split-k-v1") != std::string::npos))
+    if (config->qsa_decode_split_k != (kernel_id_value.find(".decode-split-k-v2") != std::string::npos))
         throw std::invalid_argument("QSA decode split-K launcher and kernel identity disagree");
     if (config->wave8_q8_output || config->qsa_hierarchical_selection || config->qsa_gqa_heads_per_block != 1 ||
         kernel_id_value.find(".gqa-heads2-v1") != std::string::npos || kernel_id_value.find(".gqa-heads4-v1") != std::string::npos ||
@@ -10983,6 +11143,33 @@ void enqueue_tail(const Attention& a, bool fused, hipStream_t stream) {
     default: tail<8U>(a, fused, stream); break;
     }
     check_hip(hipGetLastError(), "qpersist diagnostic tail");
+}
+template <unsigned Rows> bool grouped_split_k(const Attention& a, hipStream_t stream) {
+    QsaSplitRowsViews<Rows> v{};
+    float* scores[Rows] = {};
+    float* extent[Rows] = {};
+    std::uint32_t count = 0;
+    for (unsigned r = 0; r < Rows; ++r) {
+        v.query[r] = a.rows[r].query; v.selected[r] = a.rows[r].selected; v.count[r] = a.rows[r].count;
+        v.output[r] = a.rows[r].output; scores[r] = a.rows[r].scores; extent[r] = a.rows[r].split_partials;
+        count = std::max(count, a.rows[r].count);
+    }
+    v.codes = a.codes; v.deltas = a.deltas;
+    return enqueue_attention_split_rows<Rows>(v, scores, extent, a.maximum, count, a.kv,
+        EagerGeometry{a.heads, a.kv_heads, a.dim}, false, stream);
+}
+bool enqueue_grouped_split_k(const Attention& a, hipStream_t stream) {
+    validate(a, stream);
+    switch (a.rows.size()) {
+    case 1U: return grouped_split_k<1U>(a, stream);
+    case 2U: return grouped_split_k<2U>(a, stream);
+    case 4U: return grouped_split_k<4U>(a, stream);
+    default: return grouped_split_k<8U>(a, stream);
+    }
+}
+unsigned grouped_split_k_count(unsigned rows, unsigned kv_heads, unsigned selected, unsigned long long capacity,
+    unsigned dim) {
+    return eager_selected::GroupedSplitK::within(rows, kv_heads, selected, capacity, dim);
 }
 bool window_v2_admitted(const Attention& a) {
     return window_attn_v2_admitted(window_v2_group(a.heads, a.kv_heads), a.heads, a.kv_heads, a.dim);

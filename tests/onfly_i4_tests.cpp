@@ -418,14 +418,19 @@ int main() {
             const auto off = run(tier, nullptr);
             const auto explicit_off = run(tier, "0");
             const auto on = run(tier, "1");
-            expect(!off.options.turbo.active() && !explicit_off.options.turbo.active() &&
-                   off.options.product_profile.fingerprint() == explicit_off.options.product_profile.fingerprint(),
-                   "unqualified IU4 candidate preserves the incumbent profile fingerprint");
+            // TURBO: IU4 is the tier default (lossy tier, USER 12-07), so unset == the explicit =1 arm; =0 is the
+            // incumbent. FAST: unset == =0 until gate v2.
+            const bool tier_default = tier == p::Name::turbo;
+            expect(!explicit_off.options.turbo.active() && off.options.qwen_decode_iu4 == tier_default &&
+                   off.options.turbo.active() == tier_default &&
+                   (tier_default || off.options.product_profile.fingerprint() == explicit_off.options.product_profile.fingerprint()),
+                   "IU4 is the TURBO default; FAST keeps the incumbent profile fingerprint; =0 is the incumbent");
             expect(on.options.qwen_decode_iu4 && on.options.turbo.active() &&
                    on.options.turbo.scale_rule == onfly_i4::kScaleMse &&
                    on.options.turbo.row_reduction.effective == core::iu4_rows::RowReduction::canonical &&
-                   on.options.product_profile.fingerprint() != off.options.product_profile.fingerprint(),
-                   "explicit IU4 candidate binds MSE conversion and canonical rows with a separate fingerprint");
+                   on.options.product_profile.fingerprint() != explicit_off.options.product_profile.fingerprint() &&
+                   on.options.turbo.identity() == (tier_default ? off.options.turbo.identity() : on.options.turbo.identity()),
+                   "IU4 binds MSE conversion and canonical rows with a separate fingerprint (default == explicit in TURBO)");
             expect(on.options.turbo.single_row && on.options.turbo.identity().ends_with("-iu4-g64g96-gc32-v1-r1"),
                    "explicit IU4 candidate serves the plain one-row step and names it in its identity");
         }

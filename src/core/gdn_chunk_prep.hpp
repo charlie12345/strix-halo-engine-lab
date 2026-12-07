@@ -157,7 +157,7 @@ __global__ __launch_bounds__(256) void prep_kernel(GdnPrefillRows rows, std::uin
     __syncthreads();
     const auto prefix = [&](unsigned j, unsigned r) {
         if constexpr (Wide) {
-            r = min(r, m - 1U);
+            r = r < m - 1U ? r : m - 1U;
             return r < 32U ? Gs[j][r] : Gs[j][31U] + Gs[j][r];
         } else return Gs[j][r];
     };

@@ -27,7 +27,7 @@ __device__ __forceinline__ void attend_kv_pair_body(const Views<Rows>& v, const 
         pairs[side] = reinterpret_cast<const uint2*>(headers[side] + 4U + TR);
         chunks[side] = headers[side][0] / 4U;
 #pragma unroll
-        for (unsigned r = 0U; r < TR; ++r) tile_visible[side] = max(tile_visible[side], v.visible[first + r]);
+        for (unsigned r = 0U; r < TR; ++r) tile_visible[side] = tile_visible[side] < v.visible[first + r] ? v.visible[first + r] : tile_visible[side];
     }
     const unsigned steps = max(chunks[0], chunks[1]);
     if (w >= Compute) {
@@ -54,7 +54,7 @@ __device__ __forceinline__ void attend_kv_pair_body(const Views<Rows>& v, const 
                     const bool same = c < chunks[partner / 4U] && meta_at(c, partner).x == m.x;
                     owner = owner && (i < 4U || !same);
                     dest = (1U << i) | (same ? 1U << partner : 0U);
-                    visible = same ? max(tile_visible[0], tile_visible[1]) : tile_visible[i / 4U];
+                    visible = !same ? tile_visible[i / 4U] : tile_visible[0] < tile_visible[1] ? tile_visible[1] : tile_visible[0];
                 } else {
 #pragma unroll
                     for (unsigned b = 0U; b < 8U; ++b) {

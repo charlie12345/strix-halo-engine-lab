@@ -2517,11 +2517,12 @@ void lowbit_expert_prefill_bindings() {
         gr::Effective glm;
         glm.product = p::resolve(gr::product_profile_engine, in);
         require(gr::prefill_iu4(glm, in.env) == candidate, "GLM explicit prefill copy is confined to FAST/TURBO");
-        require(er::prefill_iu4_layer(tier, "39") == (candidate ? std::optional<unsigned>{39U} : std::nullopt),
+        const auto ernie_one = er::prefill_iu4_layers(tier, strix::moe_core::expert_gemm::Override::table, "39");
+        require(ernie_one.any() == candidate && (!candidate || ernie_one.gate_up == (std::uint64_t{1} << 39U)),
                 "ERNIE explicit single-layer pilot is confined to FAST/TURBO");
         in.env = [](const char*) -> const char* { return nullptr; };
         glm.product = p::resolve(gr::product_profile_engine, in);
-        require(!gr::prefill_iu4(glm, in.env) && !er::prefill_iu4_layer(tier, "") &&
+        require(!gr::prefill_iu4(glm, in.env) && !er::prefill_iu4_layers(tier, strix::moe_core::expert_gemm::Override::table, "").any() &&
                 !hy::resolve({hy::Device::gfx1151, hy::Topology::one_node, 8192U}, in)->prefill_expert_a8,
                 "unreceipted bindings default to their incumbent paths");
     }

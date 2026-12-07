@@ -1063,7 +1063,7 @@ void PrefillMoe::enqueue_combine_slots(const PrefillMoeInputs& in, float* y, voi
     if (first_ != 0U || end_ != experts_ || !in.ids || !in.weights || !in.shared || !y || in.rows == 0U || in.rows > chunk_rows_)
         throw std::invalid_argument("ds41 prefill MoE slot combine needs every expert and one chunk of rows");
     routes_.sparse_max = 0U;  // the order and low counts only
-    enqueue_build_prefill_routes(in.ids, in.rows, top_k_, experts_, split_, selected_batch_rows(in.rows), routes_, stream, first_, end_);
+    enqueue_build_prefill_expert_assignments(in.ids, in.rows, top_k_, experts_, split_, selected_batch_rows(in.rows), routes_, stream, first_, end_);
     CombineView c;
     c.raw = raw_; c.shared = in.shared; c.weights = in.weights;
     c.order = routes_.order; c.low_counts = routes_.low_counts; c.rows = in.rows; c.top_k = top_k_; c.hidden = w_.hidden;

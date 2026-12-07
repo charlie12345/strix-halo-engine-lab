@@ -5013,15 +5013,12 @@ inline OptimizationProfileResolution resolve_capability_profile(
         const bool code_requested = qwen_lever::prompt_moe_bf16_code_requested(options.prompt_moe_bf16_code_request,
             tier, options.prompt_moe_bf16_code_schedule_request);
         const bool operand_requested = !prefill_master_off && (code_requested || options.prompt_moe_wmma_bf16_request);
-        // The served form loads with max_prompt_tokens 1 (short-prompt owners); the envelope auto-select reads the
-        // serving context bound instead, and each shorter request withdraws it (resolve_http_prefill_policy).
-        const auto prompt_tokens = options.http_serve ? options.context_tokens :
-            options.product_profile_inputs.max_prompt_tokens;
+        const auto prompt_tokens = options.product_profile_inputs.max_prompt_tokens;
         const bool wmma_allowed_for_pack = !h32 ||
             (!prefill_master_off && strix::envcfg::flag("STRIX_PREFILL_FULL_MOE", true));
         const bool requested_wmma = wmma_allowed_for_pack &&
             qwen_lever::prompt_moe_wmma_requested(options.prompt_moe_wmma_request, tier,
-                prompt_tokens, kquant_experts && any_expert, operand_requested);
+                prompt_tokens, kquant_experts && any_expert, operand_requested, h32);
         const bool auto_wmma = !options.prompt_moe_wmma_request &&
             qwen_lever::prompt_moe_wmma_auto(tier, prompt_tokens, kquant_experts && any_expert);
         const bool tier_admits_wmma = qwen_lever::prompt_moe_wmma(requested_wmma, true, tier);

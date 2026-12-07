@@ -130,7 +130,7 @@ enum class Tier : std::uint8_t { exact, quality, fast, turbo };
 // of kquant_prompt_pass_rows() rows; shorter prompts have no receipt and keep the exact grouped chain.
 inline constexpr std::uint64_t kPromptMoeWmmaAutoMinTokens = 8192U;
 // kquant_experts: every routed expert layer is a K-quant triplet the envelope admits (gate == up in Q4_K|Q5_K, down
-// Q4_K|Q5_K|Q6_K). Native H32 uses the explicit WMMA switch.
+// Q4_K|Q5_K|Q6_K). Native H32 has a separate default in prompt_moe_wmma_requested.
 [[nodiscard]] constexpr bool prompt_moe_wmma_auto(Tier tier, std::uint64_t max_prompt_tokens, bool kquant_experts) noexcept {
     return (tier == Tier::fast || tier == Tier::turbo) && kquant_experts && max_prompt_tokens >= kPromptMoeWmmaAutoMinTokens;
 }
@@ -166,9 +166,9 @@ static_assert(!prompt_moe_wmma_request_withdrawn(false, 1U) && prompt_moe_wmma_r
 // A request for an operand on a compatible pack can select its grouped
 // envelope. The explicit envelope-off and prefill master switches win.
 [[nodiscard]] constexpr bool prompt_moe_wmma_requested(std::optional<bool> requested, Tier tier,
-    std::uint64_t prompt_tokens, bool kquant_experts, bool operand_requested) noexcept {
-    return requested.value_or(kquant_experts && (operand_requested ||
-        prompt_moe_wmma_auto(tier, prompt_tokens, kquant_experts)));
+    std::uint64_t prompt_tokens, bool kquant_experts, bool operand_requested, bool native_h32 = false) noexcept {
+    return requested.value_or(prompt_moe_wmma(native_h32, true, tier) ||
+        (kquant_experts && (operand_requested || prompt_moe_wmma_auto(tier, prompt_tokens, kquant_experts))));
 }
 
 [[nodiscard]] constexpr bool prompt_moe_bf16_code_requested(std::optional<bool> requested,

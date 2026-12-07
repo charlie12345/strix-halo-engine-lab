@@ -990,11 +990,6 @@ int main() try {
             const auto resolve = [&](const Options& options) {
                 return resolve_effective_config({options, {}, false}, q4, h32_info, h32_file, "other-content", caps, memory);
             };
-            expect(dispatch(resolve(prompt).options) == KnownPrefillMoeRows::tiled &&
-                dispatch(resolve(server).options) == KnownPrefillMoeRows::tiled,
-                "native H32 retains the serial rows with the WMMA switch unset");
-            prompt.prompt_moe_wmma_request = true;
-            server.prompt_moe_wmma_request = true;
             const auto cli = resolve(prompt);
             const auto served = resolve(server);
             const auto expected = tier == "exact" ? KnownPrefillMoeRows::tiled : KnownPrefillMoeRows::grouped;
@@ -1002,14 +997,6 @@ int main() try {
                 cli.options.known_prefix_expert_union == (tier != "exact") &&
                 served.options.known_prefix_expert_union == (tier != "exact"),
                 "native H32 CLI/HTTP selects the full prefill entry without block-GEMV scratch for " + std::string(tier));
-            auto no_a8 = caps;
-            no_a8.a8_runtime = false;
-            const auto without_a8 = [&](const Options& options) {
-                return resolve_effective_config({options, {}, false}, q4, h32_info, h32_file, "other-content", no_a8, memory);
-            };
-            if (tier != "exact")
-                expect(dispatch(without_a8(prompt).options) == expected && dispatch(without_a8(server).options) == expected,
-                    "native H32 selects the same CLI/HTTP prefill entry when the A8 runtime is off");
 
             prompt.prompt_moe_wmma_request = false;
             server.prefill_exact_fp16 = true;

@@ -164,11 +164,8 @@ public:
         device::native::check(core::pointwise::elements(lanes,
             core::GreedyPrefixTransform{batch_.data(), picks, keep, table_.data(), usable}, stream_),
             "decide speculative preview prefix");
-        device::native::clear(status, sizeof(unsigned), stream_);
-        device::native::check(core::pointwise::elements(flags.size(), CollectRoundStatus{flags.data(), status}, stream_),
-                              "collect speculative preview status");
-        device::native::check(core::pointwise::elements(tokens,
-            SnapshotDecodePicks<core::ResidentGreedy::DevicePicks>{picks, top}, stream_), "snapshot speculative preview picks");
+        device::native::check(enqueue_round_reply(SnapshotDecodePicks<core::ResidentGreedy::DevicePicks>{picks, top},
+                              tokens, flags, status, stream_), "snapshot speculative preview picks");
     }
 
     template <class Finish>

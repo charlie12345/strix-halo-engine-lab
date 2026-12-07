@@ -1816,7 +1816,14 @@ inline typename Backend::Status enqueue_resident(
     plan.native_mxfp8 = native_mxfp8;
     plan.block_scaled_decode = block_scaled_decode;
     plan.descriptor_rows = descriptor_rows;
-    if (narrow_decode_tiles && block_scaled_decode && activations == grouped_w4a4::Activations::nvfp4) {
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+    const bool wide_decode_tiles = block_scaled_decode && activations == grouped_w4a4::Activations::nvfp4 &&
+        grouped_w4a4::wide_decode_tiles(rows) && grouped_w4a4::wide_decode_tiles_enabled();
+#else
+    constexpr bool wide_decode_tiles = false;
+#endif
+    if ((narrow_decode_tiles || wide_decode_tiles) && block_scaled_decode &&
+        activations == grouped_w4a4::Activations::nvfp4) {
         const auto tile_rows = std::min(rows, descriptor_rows);
         const auto mean = static_cast<unsigned>((assignments + Config::experts - 1U) / Config::experts);
         const auto gate = grouped_w4a4::narrow_decode_tile(tile_rows, true, mean);

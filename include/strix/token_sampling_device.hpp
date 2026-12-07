@@ -109,6 +109,8 @@ struct ResidentSampleRows {
     std::size_t stride = 0;  // FP32 elements between physical rows
     std::uint32_t width = 0;
     exec::ResidentDraftVerifyOutput* output = nullptr;
+    const unsigned* target_flags = nullptr;
+    std::size_t target_flag_count = 0;
 };
 
 #if defined(__CUDACC__) || defined(__HIPCC__)

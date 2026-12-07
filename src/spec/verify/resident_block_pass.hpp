@@ -323,18 +323,26 @@ public:
             forward();
             serve::step_family(serve::StepFamily::sampler, stream_);
             if (sampler) {
-                sampler_->enqueue_resident(sampler->policy(), sampler->options().acceptance,
-                    {verify, metadata_.data(), proposal.batch, scores_.data(), stride_, width, result}, stream_);
+                ResidentSampleRows sample{verify, metadata_.data(), proposal.batch, scores_.data(), stride_, width, result};
+#if !defined(__HIPCC__)
+                sample.target_flags = flags.data();
+                sample.target_flag_count = flags.size();
+#endif
+                sampler_->enqueue_resident(sampler->policy(), sampler->options().acceptance, sample, stream_);
             } else {
                 if (!forward_picks_) enqueue_greedy(width);
 #if defined(__HIPCC__)
                 greedy_->export_device_tokens(width, greedy_indices_.data(), stream_);
-#endif
                 resident_block_detail::decide_greedy(verify, metadata_.data(), greedy_tokens(), result, stream_);
+#else
+                resident_block_detail::decide_greedy(verify, metadata_.data(), greedy_tokens(), result, stream_, flags);
+#endif
             }
+#if defined(__HIPCC__)
             device::native::check(core::pointwise::resident_elements(1U,
                 resident_block_detail::CheckVerifyFlags{flags.data(), flags.size(), result}, stream_),
                 "check resident target flags");
+#endif
             if (history_stride_ != 0U)
                 device::native::check(core::pointwise::resident_elements(history_stride_ * host_history_.size(),
                     resident_block_detail::RebuildHistory{history_->data(), result, history_stride_, width},

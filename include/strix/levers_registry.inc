@@ -79,6 +79,7 @@
 {"STRIX_CUDA_MOE_BLOCK_SCALED_TRACE", "flag", "off", "diagnostic", ""},
 {"STRIX_CUDA_MOE_NATIVE_MXFP8", "flag", "off", "unclassified", "docs/optimizations.md"},
 {"STRIX_CUDA_MOE_NVFP4_ROWS64", "flag", "off", "unclassified", "docs/optimizations.md"},
+{"STRIX_CUDA_MOE_WIDE_NATIVE_TILE", "flag", "off", "unclassified", "docs/optimizations.md"},
 {"STRIX_CUDA_PACKED_DECODE_ATTENTION", "flag", "on", "unclassified", ""},
 {"STRIX_CUDA_PAGED_QKV_PROBE", "flag", "off", "diagnostic", ""},
 {"STRIX_CUDA_PREPARED_FLASH_SWZ4", "flag", "off", "unclassified", ""},

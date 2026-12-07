@@ -724,8 +724,9 @@ inline constexpr std::array<profile::switch_set::Member, 4> kMiniServeTurboPipel
     {"STRIX_SERVE_PREPARED_GQA_WINDOW_APPEND", "1", "cuda"}, // verify window K/V stored by the fused prologue
     {"STRIX_SERVE_PREPARED_GQA_PROLOGUE_PDL", "1", "cuda"},  // programmatic edge into the prologue
 }};
-inline constexpr profile::switch_set::Set kMiniServeTurboPipeline{"STRIX_SERVE_TURBO_WIDE_PIPELINE", "1",
-    "serve-turbo-wide-pipeline", kMiniServeTurboPipelineMembers};
+inline constexpr profile::switch_set::Set kMiniServeTurboPipeline{
+    .env = "STRIX_SERVE_TURBO_WIDE_PIPELINE", .value = "1",
+    .name = "serve-turbo-wide-pipeline", .members = kMiniServeTurboPipelineMembers};
 // TURBO members bound only on the HIP backend: the block drafter's split-KV window attention (shared drafter lever,
 // strix/profile/drafter.hpp; it refuses on any other drafter, so the CUDA preset never binds it).
 inline constexpr std::array<profile::switch_set::Member, 1> kMiniServePresetTurboHipMembers{{

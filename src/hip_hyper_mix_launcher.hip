@@ -1990,7 +1990,10 @@ __global__ void lane_chain_hyper_output_kernel(const float* normalized,const flo
     }
     auto* sig=reinterpret_cast<float*>(staging+static_cast<std::uint64_t>(streams)*tile_bytes);
     sig[stream*32U+lane]=sigmoid(gate);
-    if(ahead)reinterpret_cast<float*>(stage)[lane]=own_normalized;  // this wave's tile is consumed (own chain done)
+    if (ahead) {
+        __syncthreads();  // Finish all weight reads before reusing the staged tile.
+        reinterpret_cast<float*>(stage)[lane] = own_normalized;
+    }
     __syncthreads();
     if(stream==0U){
         float mixed=0.0F;const auto feature=first+lane;

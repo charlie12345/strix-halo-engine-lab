@@ -845,8 +845,8 @@ int main(int argc, char** argv) {
                       mode == "--check-pretile-fp16-post-down" ? postweighted : off;
     const bool wide = fp16 != off || mode == "--bench-pretile-wide";
     // No-model fixture: no profile resolver runs, so the explicit switch stands as the admission.
-    const char* wide_tile = std::getenv("STRIX_HIP_PREFILL_MOE_WIDE");
-    strix::lowprec::hip_prefill_moe_wide_admitted() = wide_tile && std::string(wide_tile) == "1";
+    strix::lowprec::hip_prefill_moe_wide_admitted() =
+        strix::envcfg::flag("STRIX_HIP_PREFILL_MOE_WIDE", false, strix::EnvFlagMatch::exact);
     if ((sparse || resident || wide) && !grouped::register_wmma::sparse_device()) {
         std::cerr << mode << " requires gfx1151\n";
         return 2;

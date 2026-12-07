@@ -6364,25 +6364,14 @@ static int run_decode_entry(
         // One tiled known-prefix request: restore the longest cached block-boundary prefix (prefix
         // state cache), prefill the rest in T-row blocks (capturing selected boundaries), generate.
         std::optional<std::vector<float>> pair_decode_logits;
-        // Canonical state resolvers include all retained KV/index capacity; no
-        // assumption about token-major packing or inactive padding is needed.
+        // Per-layer state through the shared resolver (strix::resolve_layer_states). KV and raw-index slices are
+        // clipped to the occupied token rows [0, rows) (append-only rows; inactive capacity is never read): the
+        // handoff passes the frontier, the one-node identity digest passes the whole capacity.
         const auto pair_model_layers = static_cast<std::uint32_t>(model.hidden_layers);
-        const auto pair_state_views = [&](std::uint32_t begin, std::uint32_t end) {
+        const auto pair_state_views = [&](std::uint32_t begin, std::uint32_t end, std::uint64_t rows) {
             std::vector<std::pair<strix::qwen_pp::StatePart, strix::SessionStateAddress>> views;
-            for (std::uint32_t layer = begin; layer < end; ++layer) {
-                const bool attention = (layer + 1U) % model.full_attention_interval == 0U;
-                for (const auto component : {strix::SessionStateComponent::attention_kv,
-                    strix::SessionStateComponent::recurrent_matrix, strix::SessionStateComponent::gdn_convolution,
-                    strix::SessionStateComponent::sparse_index}) {
-                    const bool indexed = component == strix::SessionStateComponent::attention_kv ||
-                        component == strix::SessionStateComponent::sparse_index;
-                    if (indexed != attention) continue;
-                    const auto address = indexed ? strix::resolve_indexed_attention_layer_state(
-                        state_layout, memory.state(), model, layer, component) : strix::resolve_gdn_layer_state(
-                        state_layout, memory.state(), model, layer, component);
-                    views.push_back({{layer, static_cast<std::uint32_t>(component), address.bytes}, address});
-                }
-            }
+            for (const auto& view : strix::resolve_layer_states(state_layout, memory.state(), model, begin, end, rows))
+                views.push_back({{view.layer, static_cast<std::uint32_t>(view.state.component), view.state.bytes}, view.state});
             // The input PLE prelude runs only on stage A. Its session-wide
             // convolution history must survive the stage-B handoff on rank 0.
             if (begin == 0U) {
@@ -6395,7 +6384,7 @@ static int run_decode_entry(
         const auto pair_dump_state = [&](std::uint32_t begin, std::uint32_t end, std::string_view owner) {
             if (!strix::qwen_pp::dump_enabled()) return;
             check_hip(hipDeviceSynchronize(), "pair handoff digest producer fence");
-            const auto views = pair_state_views(begin, end);
+            const auto views = pair_state_views(begin, end, session.next_position);
             std::vector<std::byte> staging(strix::qwen_pp::seam_piece_bytes);
             for (std::uint32_t layer = begin; layer <= end; ++layer) {
                 std::uint64_t hash = 14695981039346656037ULL, bytes = 0;
@@ -6473,7 +6462,7 @@ static int run_decode_entry(
             check_hip(hipDeviceSynchronize(), "stage emulation state digest fence");
             std::uint64_t emulate_state = 14695981039346656037ULL, emulate_state_bytes = 0;
             std::vector<std::uint64_t> emulate_staging(strix::qwen_pp::seam_piece_bytes / sizeof(std::uint64_t));
-            for (const auto& view : pair_state_views(0U, pair_model_layers))
+            for (const auto& view : pair_state_views(0U, pair_model_layers, state_layout.context_tokens))
                 for (std::uint64_t offset = 0; offset < view.second.bytes;) {
                     const auto size = static_cast<std::size_t>(std::min<std::uint64_t>(
                         emulate_staging.size() * sizeof(std::uint64_t), view.second.bytes - offset));
@@ -6731,7 +6720,7 @@ static int run_decode_entry(
                     std::vector<std::pair<std::uint32_t, std::uint32_t>>{{pair_state_begin, pair_geometry.layers}};
                 std::vector<std::pair<strix::qwen_pp::StatePart, strix::SessionStateAddress>> views;
                 for (const auto& run : pair_runs) {
-                    auto run_views = pair_state_views(run.first, run.second);
+                    auto run_views = pair_state_views(run.first, run.second, session.next_position);
                     views.insert(views.end(), run_views.begin(), run_views.end());
                 }
                 std::vector<strix::qwen_pp::StatePart> parts;

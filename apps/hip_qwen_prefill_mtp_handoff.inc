@@ -170,17 +170,9 @@ inline HipMtpTargetHiddenTicket run_pair_tiled_mtp_prompt(std::span<const std::u
     const auto append=[&](qwen_pp::StatePart part,std::uintptr_t address) {
         parts.push_back(part);addresses.push_back(address);
     };
-    for(std::uint32_t layer=state_begin;layer<geometry.layers;++layer) {
-        const bool attention=(layer+1U)%model.full_attention_interval==0U;
-        for(const auto component:{SessionStateComponent::attention_kv,SessionStateComponent::recurrent_matrix,
-            SessionStateComponent::gdn_convolution,SessionStateComponent::sparse_index}) {
-            const bool indexed=component==SessionStateComponent::attention_kv || component==SessionStateComponent::sparse_index;
-            if(indexed!=attention) continue;
-            const auto address=indexed?resolve_indexed_attention_layer_state(layout,memory,model,layer,component):
-                resolve_gdn_layer_state(layout,memory,model,layer,component);
-            append({layer,static_cast<std::uint32_t>(component),address.bytes},address.address);
-        }
-    }
+    // Shared per-layer resolver; KV and raw-index slices clipped to the occupied rows [0, position).
+    for(const auto& view:resolve_layer_states(layout,memory,model,state_begin,geometry.layers,session.next_position))
+        append({view.layer,static_cast<std::uint32_t>(view.state.component),view.state.bytes},view.state.address);
     // Stage A owns the input PLE history; stage B skips that prelude. Keep
     // rank 0's history instead of installing stage B's unwritten allocation.
     const auto logits_index=parts.size();

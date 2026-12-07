@@ -1586,6 +1586,7 @@
 {"STRIX_QSA_SKIP_INDEX_Q", "flag", "on", "unclassified", ""},
 {"STRIX_QSA_TAIL_INT8", "flag", "off", "unclassified", ""},
 {"STRIX_QSA_UNION_DUMP", "flag", "off", "diagnostic", ""},
+{"STRIX_QSA_VALUE_PACK", "flag", "on", "unclassified", ""},
 {"STRIX_QSA_WINDOW_ATTN_V2", "text", "site", "exact", "docs/getting-started/engine-reference.md"},
 {"STRIX_QSA_WINDOW_FUSED", "text", "site", "unclassified", ""},
 {"STRIX_QSA_WINDOW_GROUPED", "flag", "off", "unclassified", "docs/getting-started/engine-reference.md"},

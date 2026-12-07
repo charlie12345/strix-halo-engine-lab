@@ -4921,7 +4921,11 @@ __global__ __launch_bounds__(kThreads) void attention_tail_draft_kernel(const fl
 // ahead of its value loads, which are issued one block ahead of its accumulation (one memory round
 // trip per block instead of the dependent index-then-value pair).
 // The caller admits head_dim == kThreads, (heads / kv_heads) % G == 0 and selected_count >= 1.
-template <unsigned G, unsigned F, unsigned Depth>
+// Pack (trait): two consecutive slots' BF16 values share one 32-bit register (slot 2i in the low half, 2i + 1 in the
+// high half), so a block of Depth slots holds Depth / 2 registers in flight. The kernel is latency bound (one memory
+// round trip per block, a few dozen single-wave workgroups), so twice the slots per block halves the round trips;
+// each slot's value is the same BF16 widened to FP32 and the chain is unchanged (bitwise).
+template <unsigned G, unsigned F, unsigned Depth, bool Pack = false>
 __global__ __launch_bounds__(kThreads / F) void attention_value_draft_kernel(const float* __restrict__ q_gate,
     const std::uint16_t* __restrict__ kv_state, const std::uint32_t* __restrict__ selected,
     const float* __restrict__ scores, std::uint32_t selected_count, std::uint32_t maximum_selected,
@@ -4972,19 +4976,32 @@ __global__ __launch_bounds__(kThreads / F) void attention_value_draft_kernel(con
             else staged_probability[b][at.row - 1U][at.offset] = __uint_as_float(pending[k]);
         }
     };
-    std::uint32_t raw[2][Depth];
-    const auto load_values = [&](unsigned r, unsigned b) {
+    static_assert(!Pack || Depth % 2U == 0U, "packed value blocks hold slot pairs");
+    constexpr unsigned Words = Pack ? Depth / 2U : Depth;
+    std::uint32_t raw[2][Words];
+    const auto load_values = [&](unsigned r, unsigned b) __attribute__((always_inline)) {
+        if constexpr (Pack) {
+            using Pair = unsigned short __attribute__((ext_vector_type(2)));
 #pragma unroll
-        for (unsigned i = 0; i < Depth; ++i) raw[r][i] = values[static_cast<std::uint64_t>(staged_index[b][i]) * row_elements];
+            for (unsigned i = 0; i < Words; ++i) {
+                Pair pair;
+                pair.x = values[static_cast<std::uint64_t>(staged_index[b][2U * i]) * row_elements];
+                pair.y = values[static_cast<std::uint64_t>(staged_index[b][2U * i + 1U]) * row_elements];
+                raw[r][i] = __builtin_bit_cast(std::uint32_t, pair);
+            }
+        } else {
+#pragma unroll
+            for (unsigned i = 0; i < Depth; ++i) raw[r][i] = values[static_cast<std::uint64_t>(staged_index[b][i]) * row_elements];
+        }
     };
     float sum[G];
 #pragma unroll
     for (unsigned h = 0; h < G; ++h) sum[h] = 0.0F;
     // The chain: one fma per selected slot in ascending order (slots past the count leave the sums unchanged).
-    const auto accumulate = [&](unsigned r, unsigned b, std::uint32_t first) {
+    const auto accumulate = [&](unsigned r, unsigned b, std::uint32_t first) __attribute__((always_inline)) {
 #pragma unroll
         for (unsigned i = 0; i < Depth; ++i) {
-            const float value = __uint_as_float(raw[r][i] << 16U);
+            const float value = __uint_as_float(Pack ? sv::unpack_bits(raw[r][i / 2U], i) : raw[r][i] << 16U);
             const bool on = sv::active(first, i, selected_count);
 #pragma unroll
             for (unsigned h = 0; h < G; ++h) {
@@ -5275,9 +5292,19 @@ void launch_draft_attention_value(DraftTailVariant variant, const float* q_gate,
     if (variant == DraftTailVariant::v2)
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_value_draft_kernel<1U, 2U, 32U>), dim3(heads * 2U), dim3(kThreads / 2U),
             0, stream, q_gate, kv, selected, scores, count, maximum, heads, kv_heads, dim, output, dynamic, halt);
-    else if (variant == DraftTailVariant::v4)
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_value_draft_kernel<4U, 8U, 32U>), dim3(heads / 4U * 8U), dim3(kThreads / 8U),
-            0, stream, q_gate, kv, selected, scores, count, maximum, heads, kv_heads, dim, output, dynamic, halt);
+    else if (variant == DraftTailVariant::v4) {
+        // STRIX_QSA_VALUE_PACK (unset = on, "0" = <4, 8, 32> unpacked): 64-slot blocks with two BF16 slots per register,
+        // two query heads per value load (gfx1151: <2, 8, 64, Pack> 173 VGPR, no scratch; <4, 8, 64, Pack> spills 448 B).
+        // Half the memory round trips, twice the workgroups; same values and per-(head, feature) chain (bitwise). The
+        // v4 admission ((heads / kv_heads) % 4 == 0) covers the pair grouping.
+        static const bool pack = strix::env_flag_default_on("STRIX_QSA_VALUE_PACK");
+        if (pack)
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_value_draft_kernel<2U, 8U, 64U, true>), dim3(heads / 2U * 8U),
+                dim3(kThreads / 8U), 0, stream, q_gate, kv, selected, scores, count, maximum, heads, kv_heads, dim, output, dynamic, halt);
+        else
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_value_draft_kernel<4U, 8U, 32U>), dim3(heads / 4U * 8U),
+                dim3(kThreads / 8U), 0, stream, q_gate, kv, selected, scores, count, maximum, heads, kv_heads, dim, output, dynamic, halt);
+    }
     else throw std::invalid_argument("draft attention value launch needs a two-launch tail variant");
     check_hip(hipGetLastError(), "MTP draft attention value enqueue");
 }

@@ -44,6 +44,15 @@ STRIX_SVC_HD constexpr std::uint32_t read_slot(std::uint32_t first, std::uint32_
 STRIX_SVC_HD constexpr bool active(std::uint32_t first, std::uint32_t offset, std::uint32_t count) {
     return first + offset < count;
 }
+// Packed value blocks (kernel trait Pack): the BF16 values of block offsets 2i and 2i + 1 share 32-bit word i, the
+// even offset in the low half. FP32 bits of offset `offset` from its word: the same bits as widening that BF16
+// alone (bf16 << 16), so the chain multiplies the same values.
+STRIX_SVC_HD constexpr std::uint32_t pack_pair(std::uint16_t even, std::uint16_t odd) {
+    return static_cast<std::uint32_t>(even) | (static_cast<std::uint32_t>(odd) << 16U);
+}
+STRIX_SVC_HD constexpr std::uint32_t unpack_bits(std::uint32_t word, std::uint32_t offset) {
+    return offset % 2U == 0U ? word << 16U : word & 0xFFFF0000U;
+}
 
 } // namespace strix::attn::staged_value
 

@@ -18,6 +18,7 @@
 #include "strix/qwen_allon.hpp"
 #include "strix/residual_precision_route.hpp"
 #include "strix/profile/all_on_engaged.hpp"
+#include "strix/profile/decline.hpp"
 #include <iostream>
 #include "hip_decode_options.hpp"
 #include "qwen_tiled_prompt_plan.hpp"
@@ -669,7 +670,9 @@ inline void decline_qwen_decode_iu4(Options& o, Environment& environment, std::s
         entry.reason = std::move(reason);
         if (!entry.ladder.empty()) entry.ladder += " / declined by route: " + entry.reason + " -> default=" + entry.value;
         environment.erase(std::string(entry.lever->env));
-        std::cerr << "strix-decline decode_iu4 1 -> " << entry.value << ": " << entry.reason << '\n';
+        strix::profile::record_decline({"decode_iu4", "1", entry.value, strix::profile::DeclineOrigin::resolver, {},
+                                        entry.reason},
+                                       std::cerr);
         break;
     }
     o.qwen_decode_iu4 = false;

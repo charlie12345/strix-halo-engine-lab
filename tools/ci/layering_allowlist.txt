@@ -132,7 +132,7 @@ model-kernel src/hip_ds41_routes_fast.hip 3
 model-kernel src/hip_ds41_shexp_tp.hip 2
 model-kernel src/hip_ds41_staged_ready.hpp 5
 model-kernel src/hip_gdn_decode_fuse.inc 2
-model-kernel src/hip_gdn_fp16_chunk.inc 3
+model-kernel src/hip_gdn_fp16_chunk.inc 2
 model-kernel src/hip_gdn_launcher.hip 25
 model-kernel src/hip_gdn_prefill_scan.inc 2
 model-kernel src/hip_gdn_qpf2k_prefill.inc 8
@@ -147,7 +147,6 @@ model-kernel src/hip_qpf2k_hc.inc 6
 model-kernel src/hip_qpf2k_hc_inverse_reuse.inc 1
 model-kernel src/hip_qsa_cohort_part2.inc 12
 model-kernel src/hip_qsa_fast_prefill.inc 13
-model-kernel src/hip_qsa_fast_prefill_kv_pair.inc 2
 model-kernel src/hip_qsa_fast_prefill_shadow.inc 5
 model-kernel src/hip_qsa_index_band.inc 1
 model-kernel src/hip_qsa_pooled_score.inc 2

@@ -4833,8 +4833,12 @@ static int run_decode_entry(
                 }
                 auto verifier = std::make_shared<strix::HipMtpWindowVerifier>(std::move(target), std::move(owners),
                     request_parents->resources, request_parents, policy, generations);
-                if(policy.price_draft_steps)
-                    std::cerr << "mtp priced-minp-v1 " << (verifier->prices_draft_steps()?"active":"declined") << '\n';
+                if(policy.price_draft_steps && verifier->prices_draft_steps()) std::cerr << "mtp priced-minp-v1 active\n";
+                else if(policy.price_draft_steps)
+                    strix::profile::record_decline({"mtp_priced_minp", "priced-minp-v1", "min-p",
+                        strix::profile::DeclineOrigin::backend, {},
+                        "the window verifier prices no draft steps (sampled target, one owner, no prefix or min-p 0)"},
+                        std::cerr);
                 request_parents->window_setup = {union_steps, union_total, union_generation, retained_total};
                 return verifier;
             };

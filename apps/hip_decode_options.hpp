@@ -375,6 +375,7 @@ struct Options {
     bool qwen_router_bf16 = true;
     // FAST decode dense weights (profile row decode_q6p): load-time Q6P32 copies, resolved by initialize_prefill_config.
     bool qwen_decode_q6p = false;
+    bool qwen_head_q4 = false;  // TURBO: load-time q4_g64 copy of the Q8_0 LM head (row head_q4)
     bool qwen_decode_iu4 = false;
     // FAST decode residual precision (profile row decode_f32_residual): FP32 HC streams and FP32 router input.
     bool qwen_decode_f32_residual = false;

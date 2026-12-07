@@ -34,6 +34,16 @@ inline std::optional<q6p::iu4::Layout> qwen_decode_q4_layout(const ManifestTenso
         return q6p::iu4::Layout::tiled;
     return std::nullopt;
 }
+// The Q8_0 LM head a TURBO head_q4 copy replaces (the q4_g64 head the decode Q4 pack also carries).
+inline bool qwen_decode_q4_head(const ManifestTensor& t) {
+    return t.name == "output.weight" && qwen_decode_q4_layout(t) == q6p::iu4::Layout::q4_g64;
+}
+// Device bytes of that copy (0 when the head is not an admissible Q8_0 matrix).
+inline std::uint64_t qwen_head_q4_bytes(const ModelManifest& manifest) {
+    for (const auto& t : manifest.tensors)
+        if (qwen_decode_q4_head(t)) return t.dimensions[1] * (t.dimensions[0] / 128U) * 68U;
+    return 0;
+}
 inline bool qwen_onfly_i4_candidate(const ManifestTensor& t, const onfly_i4::Resolved& r) {
     const unsigned group = onfly_i4::classify(t.name);
     if (!group || !(r.groups & group) || t.ggml_type != 8U || t.dimensions.size() != 2U) return false;

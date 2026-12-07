@@ -220,6 +220,15 @@ void resolver() {
           explicit_index.json().find("\"unqualified\":[\"index_score_wmma\"]") != std::string::npos,
           "explicit unqualified index arithmetic is stamped in its receipt");
     env.clear();
+    // TURBO q4_g64 head: pending (tier below) until a ladder row admits it; the explicit switch runs it in TURBO.
+    const auto head_default = pr::resolve(pr::Name::turbo, inputs).find("head_q4");
+    check(head_default && head_default->value == "0" && head_default->status == pr::Status::pending,
+          "TURBO head_q4 waits for its ladder row");
+    env["STRIX_QWEN_HEAD_Q4"] = "1";
+    const auto head_explicit = pr::resolve(pr::Name::turbo, inputs).find("head_q4");
+    check(head_explicit && head_explicit->value == "1" && head_explicit->status == pr::Status::explicit_env,
+          "explicit TURBO head_q4 runs");
+    env.clear();
     auto r = pr::resolve(pr::Name::fast, inputs, synthetic);
     check(r.find("ready")->status == pr::Status::set, "ready row applies");
     check(r.find("pending")->status == pr::Status::pending && r.find("absent")->status == pr::Status::pending, "pending never refuses");

@@ -4,11 +4,14 @@
 #include "core/sha256.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <limits>
 #include <mutex>
 #include <new>
 #include <stdexcept>
+#include <thread>
+#include <vector>
 namespace strix::weight {
 namespace {
 class RowSource final : public Source {
@@ -111,6 +114,69 @@ Status load_bf16_lowbit(const Slice& source, std::uint64_t input_bytes, std::spa
  return {Error::ok, {}};
 }
 }  // namespace
+
+namespace {
+template <class Storage>
+Status transcode_q8_rows(const std::uint8_t* in, std::uint8_t* out, std::uint64_t rows, std::uint64_t width,
+                         unsigned threads) {
+ constexpr unsigned q8_blocks = Storage::elements / Q8Storage::elements;
+ const auto in_row = Q8Storage::row_bytes(width), out_row = Storage::row_bytes(width), blocks = width / Storage::elements;
+ std::atomic<int> failure{0};  // 0 ok, 1 nonfinite, 2 scale overflow
+ const auto work = [&](std::uint64_t begin, std::uint64_t end) {
+  float values[Storage::elements];
+  for (auto row = begin; row < end && !failure.load(std::memory_order_relaxed); ++row) {
+   const auto* src = in + row * in_row;
+   auto* dst = out + row * out_row;
+   for (std::uint64_t block = 0; block < blocks; ++block) {
+    for (unsigned g = 0; g < q8_blocks; ++g) {
+     const auto* packed = Q8Storage::block(src, block * q8_blocks + g);
+     const float scale = core::onfly::f16_bits_to_f32(Q8Storage::scale_bits(packed));
+     for (unsigned lane = 0; lane < Q8Storage::elements; ++lane)
+      values[g * Q8Storage::elements + lane] = scale * static_cast<float>(Q8Storage::code(packed, lane));
+    }
+    const auto encoded = lowbit::encode_block<Storage>(values, dst + block * Storage::bytes);
+    if (!encoded) {
+     int expected = 0;
+     failure.compare_exchange_strong(expected, encoded.code == lowbit::EncodeStatus::nonfinite ? 1 : 2);
+     return;
+    }
+   }
+  }
+ };
+ if (threads == 0U) threads = std::max(1U, std::thread::hardware_concurrency());
+ threads = static_cast<unsigned>(std::min<std::uint64_t>(threads, rows));
+ if (threads <= 1U) {
+  work(0U, rows);
+ } else {
+  std::vector<std::thread> pool;
+  pool.reserve(threads);
+  for (unsigned t = 0; t < threads; ++t) pool.emplace_back(work, rows * t / threads, rows * (t + 1U) / threads);
+  for (auto& thread : pool) thread.join();
+ }
+ const int failed = failure.load();
+ if (failed == 1) return {Error::malformed, "nonfinite Q8_0 weight scale"};
+ if (failed == 2) return {Error::malformed, "low-bit weight group scale exceeds the FP16 range"};
+ return {Error::ok, {}};
+}
+}  // namespace
+
+Status transcode_q8_0_lowbit(std::span<const Byte> q8, std::uint64_t rows, std::uint64_t width, FormatId destination,
+                             std::span<Byte> out, unsigned threads) {
+ const bool q4 = destination == kQ4G64WeightStorage;
+ if (!q4 && !(destination == kQ6G64WeightStorage))
+  return {Error::unknown_format, "Q8_0 transcode targets q4_g64 or q6_g64 storage"};
+ if (!rows || !width || width % Q4G64Storage::elements)
+  return {Error::unsupported_shape, "Q8_0 low-bit transcode needs rows > 0 and width % 128 == 0"};
+ const auto in_row = Q8Storage::row_bytes(width);
+ const auto out_row = q4 ? Q4G64Storage::row_bytes(width) : Q6G64Storage::row_bytes(width);
+ if (rows > UINT64_MAX / in_row) return {Error::memory_budget, "Q8_0 matrix byte count overflow"};
+ if (q8.size() != rows * in_row || out.size() != rows * out_row)
+  return {Error::malformed, "Q8_0 low-bit transcode sizes differ from the matrix geometry"};
+ const auto* in = reinterpret_cast<const std::uint8_t*>(q8.data());
+ auto* dst = reinterpret_cast<std::uint8_t*>(out.data());
+ return q4 ? transcode_q8_rows<Q4G64Storage>(in, dst, rows, width, threads)
+           : transcode_q8_rows<Q6G64Storage>(in, dst, rows, width, threads);
+}
 
 Status load_bf16_matrix(const Slice& source, const Shape& shape, FormatId destination, std::span<Byte> out) {
  MatrixLoadGeometry input{}, output{};

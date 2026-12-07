@@ -36,6 +36,12 @@ struct Q8Storage {
  }
 };
 #undef STRIX_Q8_STORAGE_HD
+// Transcode a row-major Q8_0 matrix [rows][width] (Q8Storage blocks) into q4_g64 or q6_g64 rows (host_lowbit.hpp) by
+// encoding the dequantised values float(fp16 scale) * code, which are exact in FP32. width % 128 == 0; the sizes must
+// match both geometries. Rows are split over `threads` workers (0: hardware concurrency); every row is encoded on its
+// own, so the bytes do not depend on the split. A non-finite scale or a group scale past FP16 refuses the matrix.
+Status transcode_q8_0_lowbit(std::span<const Byte> q8, std::uint64_t rows, std::uint64_t width, FormatId destination,
+                             std::span<Byte> out, unsigned threads = 0);
 // The explicit owner outlives every view. Row padding/prefixes are source
 // addressing, not a new format or a second interpretation of Q8_0 bytes.
 Status q8_weight_from_legacy(std::span<const Byte>,std::shared_ptr<const void> owner,

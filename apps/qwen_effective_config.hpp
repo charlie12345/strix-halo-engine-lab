@@ -754,6 +754,13 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
             o.product_profile.decode_q4_pack_identity = model_content_identity_hex(pack_content_identity(pack));
         result.environment[std::string(strix::profile::turbo::kCacheNamespaceEnv)] = o.product_profile.cache_namespace();
     }
+    // TURBO LM head (row head_q4): one load-time q4_g64 copy of the Q8_0 head, read by every head launch of at most
+    // eight rows on the CLI and the server. A decode Q4 pack that carries the head supersedes it.
+    if (const auto* row = o.product_profile.find("head_q4"); row && row->value == "1") {
+        if (!o.product_profile.is_turbo())
+            throw std::invalid_argument("head_q4 (lossy q4_g64 LM head) runs only under --profile turbo; unset STRIX_QWEN_HEAD_Q4");
+        o.qwen_head_q4 = true;
+    }
     if (const auto it = request.environment.find("STRIX_QWEN_DECODE_Q4_TAP_DIR");
         it != request.environment.end() && !it->second.empty()) {
         if (!qwen_decode_q4_cli(o) || o.mtp.enabled || o.qwen_decode_q6p || o.turbo.active() || !o.qwen_decode_q4_pack.empty())

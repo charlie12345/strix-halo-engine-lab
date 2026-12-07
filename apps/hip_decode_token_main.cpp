@@ -2943,7 +2943,8 @@ static int run_decode_entry(
         +[](const strix::ManifestTensor& tensor) noexcept {
             return strix::qwen_onfly_q6p_candidate(tensor) || (strix::onfly_q6p_shape(tensor) &&
                 tensor.dimensions[0] == 320U && tensor.dimensions[1] == 10240U && strix::qwen_decode_q4_hc_up(tensor.name));
-        } : options.qwen_decode_q6p ? &strix::qwen_onfly_q6p_candidate : nullptr;
+        } : options.qwen_decode_q6p ? (options.qwen_head_q4 ? &strix::qwen_onfly_q6p_dense_candidate :
+            &strix::qwen_onfly_q6p_candidate) : nullptr;
     if (const auto q6p_plan = strix::plan_onfly_q6p(manifest, q6p_select); q6p_plan.device_bytes) {
         (void)strix::plan_uma_reservation_growth(shared_model_inventory, q6p_plan.device_bytes, q6p_plan.setup_host_bytes,
             {options.model_retained_budget, options.model_setup_peak_budget});
@@ -2979,6 +2980,11 @@ static int run_decode_entry(
     } else if (options.qwen_decode_iu4) {
         q4_plan.device_bytes = strix::qwen_onfly_i4_reservation(manifest, options.turbo);
     }
+    if (options.qwen_head_q4 && !decode_q4_pack) {
+        const auto head = strix::qwen_head_q4_bytes(manifest);
+        q4_plan.device_bytes += head;
+        q4_plan.staging_bytes = std::max<std::uint64_t>(q4_plan.staging_bytes, 3U * head);  // Q8_0 source (~2x) + encoded rows
+    }
     if (q4_plan.device_bytes) {
         (void)strix::plan_uma_reservation_growth(shared_model_inventory, q4_plan.device_bytes, q4_plan.staging_bytes,
             {options.model_retained_budget, options.model_setup_peak_budget});
@@ -2991,14 +2997,26 @@ static int run_decode_entry(
                 "decode Q4 copies exceed available UMA/GTT");
     }
     const auto onfly_i4_owner = strix::load_hip_qwen_onfly_i4(manifest, model_residency.binding(), options.turbo,
-        options.model_path, decode_q4_pack.get(), options.qwen_decode_q4_tap);
-    if (options.turbo.active()) {
+        options.model_path, decode_q4_pack.get(), options.qwen_decode_q4_tap, options.qwen_head_q4);
+    if (options.turbo.active() || onfly_i4_owner->head_q4) {
         const auto inventory = onfly_i4_owner->owner_inventory(onfly_i4_owner);
         auto views = shared_model_inventory.pinned_views;
         views.insert(views.end(), inventory.pinned_views.begin(), inventory.pinned_views.end());
         shared_model_inventory = strix::build_uma_owner_inventory(views);
+    }
+    if (options.qwen_head_q4) {
+        const auto& h = *onfly_i4_owner;
+        const std::string fields = "\"tensors\":" + std::to_string(h.head_q4) + ",\"device_bytes\":" +
+            std::to_string(h.head_q4_bytes) + ",\"source_bytes\":" + std::to_string(h.head_q4_source_bytes) +
+            ",\"seconds\":" + std::to_string(h.head_q4_seconds) + ",\"pack_head\":" + std::to_string(h.decode_q4_head);
+        optimization_profile_receipt += "  \"qwen_head_q4\":{" + fields + "},\n";
+        std::cerr << "head_q4 (TURBO q4_g64 LM head): {" << fields << "}" <<
+            (h.head_q4 || h.decode_q4_head ? "\n" : " -- no admissible Q8_0 head, the head stays as loaded\n");
+    }
+    if (options.turbo.active()) {
         optimization_profile_receipt += onfly_i4_owner->receipt_json();
-        const auto extra = onfly_i4_owner->decode_q4_dense + onfly_i4_owner->decode_q4_head + onfly_i4_owner->decode_q4_hc;
+        const auto extra = onfly_i4_owner->decode_q4_dense + onfly_i4_owner->decode_q4_head + onfly_i4_owner->decode_q4_hc +
+            onfly_i4_owner->head_q4;
         std::cerr << "turbo-weights onfly " << onfly_i4_owner->resolved.identity() << ": " << onfly_i4_owner->copies.size() - extra << " tensors, "
                   << onfly_i4_owner->source_bytes - onfly_i4_owner->decode_q4_source_bytes << " Q8_0 bytes -> "
                   << onfly_i4_owner->copy_bytes - onfly_i4_owner->decode_q4_bytes << " INT4 bytes in "

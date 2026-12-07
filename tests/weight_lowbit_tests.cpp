@@ -157,6 +157,58 @@ void check_format(const char* name) {
     std::cout << name << " ok\n";
 }
 
+// Q8_0 -> q4_g64 / q6_g64 transcode (the TURBO head_q4 copy): the bytes are the encoder's bytes of the exactly
+// dequantised Q8_0 values, independent of the thread split; bad shapes, sizes, formats and non-finite scales refuse.
+template <class Storage>
+void check_q8_transcode(wei::FormatId storage) {
+    constexpr std::uint64_t n = 7, k = 384;
+    const auto in_row = wei::Q8Storage::row_bytes(k);
+    std::vector<std::uint8_t> q8(n * in_row);
+    std::vector<float> dequant(n * k);
+    std::mt19937 rng(1207U);
+    for (std::uint64_t r = 0; r < n; ++r)
+        for (std::uint64_t b = 0; b < k / 32U; ++b) {
+            auto* block = q8.data() + r * in_row + b * wei::Q8Storage::bytes;
+            // Block 1 of row 2 is all zero (scale 0); one row uses a subnormal FP16 scale.
+            const float wanted = r == 2U && b == 1U ? 0.0F : r == 4U ? 0x1p-20F : 0.002F * float(1U + rng() % 9U);
+            const auto bits = strix::core::onfly::f32_to_f16_bits(wanted);
+            block[0] = static_cast<std::uint8_t>(bits & 0xffU);
+            block[1] = static_cast<std::uint8_t>(bits >> 8U);
+            const float scale = strix::core::onfly::f16_bits_to_f32(bits);
+            for (unsigned l = 0; l < 32U; ++l) {
+                const auto code = static_cast<std::int8_t>(static_cast<int>(rng() % 255U) - 127);
+                block[2U + l] = static_cast<std::uint8_t>(code);
+                const float v = scale * static_cast<float>(code);
+                check(static_cast<double>(v) == static_cast<double>(scale) * static_cast<double>(code), "Q8_0 dequant exact");
+                dequant[r * k + b * 32U + l] = v;
+            }
+        }
+    std::vector<std::uint8_t> direct(n * Storage::row_bytes(k));
+    for (std::uint64_t b = 0; b < n * k / 128U; ++b)
+        check(wei::lowbit::encode_block<Storage>(dequant.data() + b * 128U, direct.data() + b * Storage::bytes), "encode");
+    const auto in = std::as_bytes(std::span(q8));
+    for (const unsigned threads : {1U, 3U, 0U}) {
+        std::vector<std::uint8_t> out(direct.size(), 0xa5U);
+        check(bool(wei::transcode_q8_0_lowbit(in, n, k, storage, std::as_writable_bytes(std::span(out)), threads)),
+              "transcode");
+        check(out == direct, "transcode bytes == encoder bytes of the dequantised rows, any thread split");
+    }
+    std::vector<std::uint8_t> out(direct.size());
+    const auto o = std::as_writable_bytes(std::span(out));
+    check(wei::transcode_q8_0_lowbit(in, n, k, wei::kQ8WeightStorage, o).code == wei::Error::unknown_format,
+          "Q8_0 destination refused");
+    check(wei::transcode_q8_0_lowbit(in.first(n * wei::Q8Storage::row_bytes(192)), n, 192, storage, o).code ==
+              wei::Error::unsupported_shape, "width % 128 refused");
+    check(wei::transcode_q8_0_lowbit(in, n, k, storage, o.first(o.size() - 1U)).code == wei::Error::malformed,
+          "short destination refused");
+    check(wei::transcode_q8_0_lowbit(in.first(in.size() - 1U), n, k, storage, o).code == wei::Error::malformed,
+          "short source refused");
+    auto bad = q8;
+    bad[3U * in_row + 5U * wei::Q8Storage::bytes + 0U] = 0x00U;  // FP16 +inf scale in row 3
+    bad[3U * in_row + 5U * wei::Q8Storage::bytes + 1U] = 0x7cU;
+    check(!wei::transcode_q8_0_lowbit(std::as_bytes(std::span(bad)), n, k, storage, o, 2U), "non-finite scale refused");
+}
+
 void check_q8_unchanged() {
     constexpr std::size_t n = 2, k = 96;
     const auto bits = random_matrix(n, k + 32U, 3U);  // reuse the generator, keep the first n * k values
@@ -937,6 +989,8 @@ int main() {
     check_format<wei::Q4G64Storage, wd::Format::q4_g64>("q4_g64");
     check_format<wei::Q6G64Storage, wd::Format::q6_g64>("q6_g64");
     check_q8_unchanged();
+    check_q8_transcode<wei::Q4G64Storage>(wei::kQ4G64WeightStorage);
+    check_q8_transcode<wei::Q6G64Storage>(wei::kQ6G64WeightStorage);
     check_lowbit_plan();
     check_folded_scale<wei::Q4G64Storage>(wei::kQ4G64WeightStorage);
     check_folded_scale<wei::Q6G64Storage>(wei::kQ6G64WeightStorage);

@@ -444,7 +444,10 @@ __global__ __launch_bounds__(SplitK::lanes) void split_merge_rows_kernel(Views v
     const typename Views::Image image = v.image(r);
     const GatedRoundedOutput<typename Views::Image, typename Views::MergeOperands> epilogue{operands, image};
     split_merge_head(head, v.splits, geometry, v.partials[r], v.statistics[r], v.stat_stride, epilogue, Control{},
-        [&](unsigned feature) { v.template after<Dense>(image, geometry, head, r, feature); });
+        [&](unsigned feature) {
+            if constexpr (Dense) v.template after<Dense>(image, geometry, head, r, feature);
+            else static_cast<void>(feature);
+        });
 }
 
 }  // namespace strix::attn_core::eager_selected

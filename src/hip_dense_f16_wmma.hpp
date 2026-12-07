@@ -23,6 +23,7 @@ constexpr OperandForm prefill_operand_form(bool bf16) noexcept {
 
 typedef _Float16 dense_f16_v16h __attribute__((ext_vector_type(16)));
 typedef float dense_f16_v8f __attribute__((ext_vector_type(8)));
+typedef unsigned dense_f16_u32x4 __attribute__((ext_vector_type(4)));
 constexpr unsigned kDenseF16Pitch = 72U;  // halves per LDS row of one 64-feature stage (144 bytes)
 
 inline unsigned* dense_f16_overflow_counter() {
@@ -155,11 +156,13 @@ __global__ __launch_bounds__(256) void project_rows_dense_f16_wmma_kernel(Site s
         unsigned seg; std::uint32_t row;
         wrow = segment_row(site.segments, min(n0 + bo, outputs - 1U), width, seg, row);
     }
-    uint4 areg[ALoads];
+    // A staging in clang vectors: as HIP uint4 (a struct over a union) the array stayed an alloca, stored to scratch
+    // after the load and reloaded after the barrier (48 B private per lane at BM 64).
+    dense_f16_u32x4 areg[ALoads];
     unsigned breg[9];
     const auto load = [&](std::uint32_t stage) {
 #pragma unroll
-        for (unsigned m = 0; m < ALoads; ++m) areg[m] = *reinterpret_cast<const uint4*>(asrc[m] + stage * 64U);
+        for (unsigned m = 0; m < ALoads; ++m) areg[m] = *reinterpret_cast<const dense_f16_u32x4*>(asrc[m] + stage * 64U);
         if (loads_b) {
             const unsigned char* p = wrow + 68U * stage + (odd ? 32U : 0U);
             const auto lo = reinterpret_cast<const uint4*>(p)[0], hi = reinterpret_cast<const uint4*>(p)[1];
@@ -172,7 +175,7 @@ __global__ __launch_bounds__(256) void project_rows_dense_f16_wmma_kernel(Site s
 #pragma unroll
         for (unsigned m = 0; m < ALoads; ++m) {
             const unsigned i = threadIdx.x + 256U * m;
-            *reinterpret_cast<uint4*>(&as[dense_f16_lds<Tune>(i / 8U, (i % 8U) * 8U)]) = areg[m];
+            *reinterpret_cast<dense_f16_u32x4*>(&as[dense_f16_lds<Tune>(i / 8U, (i % 8U) * 8U)]) = areg[m];
         }
         if (loads_b) {
             // Even block: dwords from its scale (codes two bytes in); odd block: from two bytes before its scale.
@@ -263,7 +266,6 @@ __global__ __launch_bounds__(256) void project_rows_dense_f16_wmma_kernel(Site s
 //   - one LDS image, barriers only around its rewrite; no private arrays (the base spills 80 bytes to scratch).
 // Bits 0 and 1 keep their meaning (XOR-swizzled 64-half rows, outputs-first block order).
 __device__ __forceinline__ void dense_f16_lds_barrier() { __asm__ volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory"); }
-typedef unsigned dense_f16_u32x4 __attribute__((ext_vector_type(4)));
 __device__ __forceinline__ uint4 dense_f16_global16(const void* p) {
     const dense_f16_u32x4 v = *reinterpret_cast<const __attribute__((address_space(1))) dense_f16_u32x4*>(reinterpret_cast<std::uintptr_t>(p));
     return uint4{v.x, v.y, v.z, v.w};

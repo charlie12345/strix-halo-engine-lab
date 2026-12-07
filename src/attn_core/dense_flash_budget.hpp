@@ -23,9 +23,11 @@ namespace strix::attn_core::dense {
 inline constexpr unsigned kScoreBiasVgprs = 8U;
 // frags = 16-wide head-dim fragments per wave (Shape::frags), per_thread = staged 16-B K and V pieces per thread
 // (Shape::per_thread), terms = FP16 terms per operand (1, or 2 for hi + lo), bias = kScoreBiasVgprs for a score-bias
-// policy, else 0.
+// policy, else 0. A second term keeps 16 more working registers (the lo products of the score and the P.V steps beside
+// the hi chain): the two-term D 64 shape was estimated at 216 = the 7-wave line and spilled 16 VGPRs (68 B per lane,
+// gfx1151 allin54 g20); 232 gives 6 waves. The two-term D 80 shape keeps 5 waves, one-term shapes are unchanged.
 constexpr unsigned live_vgprs(unsigned frags, unsigned per_thread, unsigned terms, unsigned bias = 0U) {
-    return 8U * frags * (terms + 1U) + 8U * per_thread * terms + 72U + 16U * terms + bias;
+    return 8U * frags * (terms + 1U) + 8U * per_thread * terms + 72U + 16U * terms + (terms > 1U ? 16U : 0U) + bias;
 }
 // waves = waves of one work-group (Shape::waves).
 constexpr unsigned occupancy_target(unsigned frags, unsigned per_thread, unsigned terms, unsigned waves,

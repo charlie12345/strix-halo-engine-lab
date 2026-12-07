@@ -47,7 +47,8 @@ int main() {
         {"gemma4 global <512, 4, 4, 16> (16 waves)", 512U, 4U, 4U, 16U, 1U, 8U, 192U, 0U},
         {"qwen35 wide window <256, 6, 2, 16>", 256U, 6U, 2U, 16U, 1U, 6U, 233U, 0U},
         {"vision two-term <80, 1, 1, 64>", 80U, 1U, 1U, 64U, 2U, 5U, 229U, 0U},
-        {"vision two-term <64, 1, 1, 64>", 64U, 1U, 1U, 64U, 2U, 7U, 216U, 0U},
+        // 7 waves (216 VGPRs) spilled 16 VGPRs on gfx1151 (allin54 g20): 232 live -> 6 waves.
+        {"vision two-term <64, 1, 1, 64>", 64U, 1U, 1U, 64U, 2U, 6U, 232U, 0U},
         {"vision one-term <80, 1, 1, 64>", 80U, 1U, 1U, 64U, 1U, 8U, 0U, 0U},
         // Inkling decode (one row, prepared BF16 with the relative score bias): 6 waves without the bias registers
         // spilled (240 VGPRs, scratch 20 B per lane); 5 waves give the compiler up to 256.

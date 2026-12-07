@@ -1750,7 +1750,7 @@ void lm_head_known_window_rows_launch(std::span<const ExecutionDispatchContext> 
     // STRIX_LM_HEAD_COHORT_LEAN=1 (default off): cohorts of several sessions (9..32 rows) run as pieces of eight rows
     // on the lean rows head (two logits per wave unless STRIX_LM_HEAD_ROWS_LEAN=1), a last piece of fewer than five
     // rows on the rows head; every logit is bit-identical to the R1 head either way.
-    if (lm_head_cohort_lean_enabled() && rows.size() > lm_head_window_max_rows) {
+    if (lm_head_cohort_lean_enabled() && rows.size() > lm_head_window_max_rows && !q6p::iu4::find_q4_g64(p.weights, v, h)) {
         auto lean = config;
         lean.rows_lean = config.rows_lean ? config.rows_lean : 2U;
         for (std::size_t first = 0; first < rows.size(); first += 8U) {
@@ -1763,9 +1763,11 @@ void lm_head_known_window_rows_launch(std::span<const ExecutionDispatchContext> 
         return;
     }
     // Cohorts of several sessions (9..128 rows): launches of at most 16 rows in one pass (per row the same DAG).
+    // A low-bit head copy keeps the pieces at one window (lm_head_cohort_piece_rows): every row reads the same head.
     if (rows.size() > lm_head_window_max_rows) {
-        for (std::size_t first = 0; first < rows.size(); first += 16U) {
-            const auto n = static_cast<unsigned>(std::min<std::size_t>(16U, rows.size() - first));
+        const std::size_t piece = lm_head_cohort_piece_rows(q6p::iu4::find_q4_g64(p.weights, v, h) != nullptr);
+        for (std::size_t first = 0; first < rows.size(); first += piece) {
+            const auto n = static_cast<unsigned>(std::min<std::size_t>(piece, rows.size() - first));
             const auto part = p.piece(first, n);
             launch_lm_head_rows_up_to_16(n, part, p.weights, h, v, stream);
         }
@@ -1796,7 +1798,7 @@ bool lm_head_rows_with_greedy_fused(std::span<const ExecutionDispatchContext> ro
     if (!enabled || known_window_cohort_feature_off("headgreedy") || rows.size() < 5U || rows.size() > lm_head_cohort_max_rows || lean_rows_admitted(config, rows.size())) return false;
     const bool cohort = rows.size() > lm_head_window_max_rows;
     if (cohort && lm_head_cohort_lean_enabled()) return false;
-    const std::size_t piece = cohort ? 16U : lm_head_window_max_rows;
+    std::size_t piece = cohort ? 16U : lm_head_window_max_rows;
     for (std::size_t first = 0; first < rows.size(); first += piece)
         if (!lm_head_rows_greedy_fusable(static_cast<unsigned>(std::min(piece, rows.size() - first)), h)) return false;
     const std::uint64_t count = (static_cast<std::uint64_t>(v) + hip_greedy_rows_partial_logits - 1U) / hip_greedy_rows_partial_logits;
@@ -1813,6 +1815,12 @@ bool lm_head_rows_with_greedy_fused(std::span<const ExecutionDispatchContext> ro
     }
     if (covered != rows.size()) return false;
     const auto p = prepare_lm_head_rows(rows, config);
+    // A low-bit head copy keeps cohort pieces at one window (lm_head_cohort_piece_rows), as the unfused launch does.
+    if (cohort && q6p::iu4::find_q4_g64(p.weights, v, h)) {
+        piece = lm_head_cohort_piece_rows(true);
+        for (std::size_t first = 0; first < rows.size(); first += piece)
+            if (!lm_head_rows_greedy_fusable(static_cast<unsigned>(std::min(piece, rows.size() - first)), h)) return false;
+    }
     const auto stream = hip_execution_stream();
     check_hip(hipPeekAtLastError(), "known-window fused LM head rows stale launch error");
     for (std::size_t first = 0; first < rows.size(); first += piece) {

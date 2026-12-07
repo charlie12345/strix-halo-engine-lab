@@ -46,6 +46,8 @@ int main() {
     expect(strix::lm_head_rows_form(q) == F::unstaged, "rollback restores the incumbent unstaged form");
     q.lean_direct_enabled = true; q.lds_limit = 64U * 1024U;
     expect(strix::lm_head_rows_form(q) == F::staged, "a larger shared-memory budget stages the piece");
+    expect(strix::lm_head_cohort_piece_rows(false) == 16U, "cohort head pieces of 16 rows without a low-bit head copy");
+    expect(strix::lm_head_cohort_piece_rows(true) == 8U, "a low-bit head copy keeps cohort pieces at one window");
     if (failures) return EXIT_FAILURE;
     std::puts("PASS: lm head rows form (staged fits, cohort lean direct, windows/non-Q8/wide/rollback unchanged)");
     return EXIT_SUCCESS;

@@ -40,4 +40,12 @@ struct LmHeadRowsFormQuery {
     return LmHeadRowsForm::unstaged;
 }
 
+// Rows per cohort head piece. A registered low-bit head copy (IU4 Q4 g64) is read only by the pieces of at most one
+// window of rows, so cohort pieces shrink to one window while it exists: every row of every request then reads the
+// same head whatever the cohort size, and per-request ids stay independent of co-scheduled requests.
+[[nodiscard]] constexpr std::uint32_t lm_head_cohort_piece_rows(bool low_bit_head_copy, std::uint32_t window_rows = 8U,
+                                                                std::uint32_t lean_max_rows = 16U) {
+    return low_bit_head_copy ? window_rows : lean_max_rows;
+}
+
 }  // namespace strix

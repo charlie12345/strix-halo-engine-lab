@@ -342,7 +342,8 @@ void test_decode_regime_draft_cap() {
                                          std::uint32_t incumbent) const override {
             return scaled && active.size() > 16U ? 3U : incumbent;
         }
-        std::uint32_t bind_decode_round(std::span<const std::uint32_t> active, std::uint32_t offered) override {
+        std::uint32_t bind_decode_round(std::span<const std::uint32_t> active, std::uint32_t offered,
+                                        std::uint32_t /*spare*/) override {
             round_width = active.size();
             widest = std::max(widest, round_width);
             if (round_width == lanes()) full_width_offer = std::max(full_width_offer, offered);

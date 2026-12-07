@@ -382,6 +382,6 @@ Las cifras varían con la carga del nodo (ancho de banda LPDDR5X compartido); co
 
 Cada palanca de velocidad que mantiene los bytes idénticos está activada por defecto con un interruptor `STRIX_G4_*=0`
 que restaura la ruta exacta anterior; los interruptores activos aparecen bajo `off_switches` en cada recibo. Los README
-de los módulos los enumeran: `src/gemma4/kernels`, `src/gemma4/prefill`, `src/gemma4/exl3`, `src/gemma4/eagle`,
+de los módulos los enumeran: `src/gemma4/kernels`, `src/gemma4/prefill`, `src/weight/exl3`, `src/gemma4/eagle`,
 `src/gemma4/engine`. El registro de cambios de cada palanca de Nemotron activada por defecto con su ganancia medida está
 en [ganancias medidas](../../measured-gains.es.md).

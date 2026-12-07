@@ -1,7 +1,7 @@
 // Byte gate of the EXL3 many-row cores against the eight-row device linears
 // under the process identity (STRIX_G4_EXL3_IDENTITY=v1|v2|v3).
 #include <hip/hip_runtime.h>
-#include "gemma4/exl3/device.hpp"
+#include "weight/exl3/device.hpp"
 #include <chrono>
 #include <cmath>
 #include <cstring>

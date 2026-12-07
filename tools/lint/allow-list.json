@@ -347,7 +347,7 @@
     ["src/gemma4/engine/device_backend.cpp", "layering", {"6ac9fec4ccdf411482d62329": 1}],
     ["src/gemma4/engine/profile.cpp", "layering", {"44000853af96cd539702a763": 1}],
     ["src/core/lowprec_hip/exl3_device.hip", "layering", {"6ac9fec4ccdf411482d62329": 4, "9765373b8d2287fdc84d7bf4": 16, "c7d1ce8f687dd5dc896cd99f": 1}],
-    ["src/gemma4/exl3/pack.cpp", "layering", {"6289ec6b88e89792eec55a88": 1}],
+    ["src/weight/exl3/pack.cpp", "layering", {"6289ec6b88e89792eec55a88": 1}],
     ["src/gemma4/kernels/a8.hip", "layering", {"9765373b8d2287fdc84d7bf4": 3, "d5bb1693ae71075c2ffbc20c": 1}],
     ["src/gemma4/kernels/attention.hip", "layering", {"9765373b8d2287fdc84d7bf4": 14}],
     ["src/gemma4/kernels/attention_fast_decode.hip", "layering", {"9765373b8d2287fdc84d7bf4": 3, "a3374d78622ac1a339922176": 1}],

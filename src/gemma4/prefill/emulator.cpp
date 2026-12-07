@@ -1,5 +1,5 @@
 #include "emulator.hpp"
-#include "gemma4/exl3/emulator.hpp"
+#include "weight/exl3/emulator.hpp"
 #include "gemma4/model/model.hpp"
 #include <algorithm>
 #include <bit>

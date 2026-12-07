@@ -1,6 +1,6 @@
 #include "strix/env_flags.hpp"
-#include "gemma4/exl3/pack.hpp"
-#include "gemma4/exl3/format.hpp"
+#include "weight/exl3/pack.hpp"
+#include "weight/exl3/format.hpp"
 #include "gemma4/kernels/device.hpp"
 #include "gemma4/prefill/device.hpp"
 #include "gemma4/ref/npz.hpp"

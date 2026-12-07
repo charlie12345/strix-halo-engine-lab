@@ -2,7 +2,7 @@
 #include "strix/env_flags.hpp"
 #include "target.hpp"
 #include "cpu/core/dense.hpp"
-#include "gemma4/exl3/format.hpp"
+#include "weight/exl3/format.hpp"
 #include "strix/model_content_hash.hpp"
 
 #include <algorithm>

@@ -252,6 +252,150 @@ __device__ __forceinline__ void split_partial(const std::uint32_t* selected, uns
         partials[(static_cast<std::uint64_t>(head) * splits + split) * g.head_dim + feature] = numerator;
 }
 
+// Head-grouped split-K partial (GroupedSplitK in eager_selected_split_plan.hpp): the block is G waves of 32 lanes and
+// owns (kv_head, split) of one row; wave w is query head kv_head * G + w (G == attention_heads / kv_heads). Per tile of
+// Tile slots the block stages the K and V features of each selected token once in LDS (FP32, as the Ops readers
+// return them); each wave then forms its Tile scores with the wave_scores products and tree (contract off), keeps
+// (max, sum) online in FP32 like split_partial (split_rescale / split_weight / split_add, lane-parallel weights), and
+// chains the numerator of lane features f = lane + 32 j in ascending slot order with one fmaf per slot.
+// Writes partials[(head * splits + split) * head_dim + f] and statistics[head * stat_stride + 2 * split + {0, 1}].
+template <unsigned G, unsigned Tile = GroupedSplitK::tile, class Ops>
+__device__ __forceinline__ void split_partial_grouped(const std::uint32_t* selected, unsigned count, unsigned splits,
+    unsigned kv_head, unsigned split, const Geometry& g, const Ops& ops, float* partials, float* statistics,
+    unsigned stat_stride) {
+    static_assert(G >= 1U && G <= GroupedSplitK::max_group, "eager_selected: grouped split-K needs 1..8 waves");
+    static_assert(Tile >= 1U && Tile <= GroupedSplitK::lanes, "eager_selected: a tile holds at most one slot per lane");
+    constexpr unsigned F = GroupedSplitK::features_per_lane, D = GroupedSplitK::max_dim;
+    constexpr unsigned Threads = G * SplitK::lanes, Passes = (D + Threads - 1U) / Threads;
+    __shared__ float keys[Tile][D];
+    __shared__ float values[Tile][D];
+    const unsigned thread = threadIdx.x, wave = thread / SplitK::lanes, lane = thread % SplitK::lanes;
+    const unsigned head = kv_head * G + wave, dim = g.head_dim;
+    const unsigned begin = GroupedSplitK::boundary(count, splits, split);
+    const unsigned end = GroupedSplitK::boundary(count, splits, split + 1U);
+    const auto kv_width = g.kv_width();
+    float query[F], numerator[F];
+    wave_query(g, head, ops, query);
+#pragma unroll
+    for (unsigned j = 0; j < F; ++j) numerator[j] = 0.0F;
+    const float root = sqrtf(static_cast<float>(dim));
+    float maximum = -INFINITY, denominator = 0.0F;
+
+    for (unsigned start = begin; start < end; start += Tile) {
+        const unsigned live = min(Tile, end - start);
+        __syncthreads();  // the previous tile's readers are done
+        // All of a pass's loads are requested before its LDS stores (latency only; same values).
+#pragma unroll
+        for (unsigned pass = 0; pass < Passes; ++pass) {
+            const unsigned feature = thread + pass * Threads;
+            float k[Tile], v[Tile];
+#pragma unroll
+            for (unsigned s = 0; s < Tile; ++s) {
+                k[s] = 0.0F;
+                v[s] = 0.0F;
+                if (s < live && feature < dim) {
+                    const auto token = selected[start + s];
+                    k[s] = ops.key_reader(g, kv_width, token, kv_head)(feature);
+                    v[s] = ops.value_reader(g, kv_width, kv_head, feature)(token);
+                }
+            }
+#pragma unroll
+            for (unsigned s = 0; s < Tile; ++s)
+                if (s < live && feature < dim) {
+                    keys[s][feature] = k[s];
+                    values[s][feature] = v[s];
+                }
+        }
+        __syncthreads();
+
+        // Scores: wave_scores products and tree over the staged key rows; lane s keeps slot s.
+        float score = -INFINITY;
+        {
+#pragma clang fp contract(off)
+            for (unsigned s = 0; s < live; ++s) {
+                float products[F];
+#pragma unroll
+                for (unsigned j = 0; j < F; ++j) {
+                    const auto feature = lane + SplitK::lanes * j;
+                    products[j] = feature < dim ? query[j] * keys[s][feature] : 0.0F;
+                }
+#pragma unroll
+                for (unsigned j = 0; j < 4U; ++j) products[j] += products[j + 4U];
+                products[0] += products[2];
+                products[1] += products[3];
+                float total = products[0] + products[1];
+#pragma unroll
+                for (int d = 16; d != 0; d >>= 1) total += __shfl_xor(total, d, 32);
+                if (lane == s) score = total / root;
+            }
+        }
+        float next_max = score;
+#pragma unroll
+        for (int d = 16; d != 0; d >>= 1) next_max = fmaxf(next_max, __shfl_xor(next_max, d, 32));
+        next_max = fmaxf(maximum, next_max);
+        const float scale = split_rescale(denominator, maximum, next_max);
+        const float weight = lane < live ? split_weight(score, next_max) : 0.0F;
+        float sum = weight;
+#pragma unroll
+        for (int d = 16; d != 0; d >>= 1) sum += __shfl_xor(sum, d, 32);
+        denominator = split_add(scale, denominator, __shfl(sum, 0, 32));
+        maximum = next_max;
+#pragma unroll
+        for (unsigned j = 0; j < F; ++j) numerator[j] *= scale;
+        for (unsigned s = 0; s < live; ++s) {
+            const float w = __shfl(weight, static_cast<int>(s), 32);
+#pragma unroll
+            for (unsigned j = 0; j < F; ++j) {
+                const auto feature = lane + SplitK::lanes * j;
+                if (feature < dim) numerator[j] = split_add(w, values[s][feature], numerator[j]);
+            }
+        }
+    }
+
+    if (lane == 0U) {
+        statistics[static_cast<std::uint64_t>(head) * stat_stride + 2U * split] = maximum;
+        statistics[static_cast<std::uint64_t>(head) * stat_stride + 2U * split + 1U] = denominator;
+    }
+    auto* out = partials + (static_cast<std::uint64_t>(head) * splits + split) * dim;
+#pragma unroll
+    for (unsigned j = 0; j < F; ++j) {
+        const auto feature = lane + SplitK::lanes * j;
+        if (feature < dim) out[feature] = numerator[j];
+    }
+}
+
+// Merge of one head's splits by one wave (block of 32 lanes): lane s holds split s's (max, sum); the merged weight of
+// split s is split_weight(max_s, max), the numerator chains splits in ascending order (split_add), then
+// epilogue.store(head, f, numerator / denominator) and after(f) for f = lane + 32 k (all 32 lanes call after(),
+// so wave-collective epilogues such as the dense A8 quantizer see whole 32-feature blocks).
+// Statistics may alias the head's output image: every lane reads them before the barrier, stores follow it.
+template <class Epilogue, class Control, class After>
+__device__ __forceinline__ void split_merge_head(unsigned head, unsigned splits, const Geometry& g,
+    const float* partials, const float* statistics, unsigned stat_stride, const Epilogue& epilogue,
+    const Control& control, const After& after) {
+    const unsigned lane = threadIdx.x % SplitK::lanes;
+    const auto row = static_cast<std::uint64_t>(head) * stat_stride;
+    const float local_max = lane < splits ? statistics[row + 2U * lane] : -INFINITY;
+    const float local_sum = lane < splits ? statistics[row + 2U * lane + 1U] : 0.0F;
+    float maximum = local_max;
+#pragma unroll
+    for (int d = 16; d != 0; d >>= 1) maximum = fmaxf(maximum, __shfl_xor(maximum, d, 32));
+    const float weight = lane < splits ? split_weight(local_max, maximum) : 0.0F;
+    float denominator = weight * local_sum;
+#pragma unroll
+    for (int d = 16; d != 0; d >>= 1) denominator += __shfl_xor(denominator, d, 32);
+    denominator = __shfl(denominator, 0, 32);
+    __syncthreads();
+    for (unsigned feature = lane; feature < g.head_dim; feature += SplitK::lanes) {
+        float numerator = 0.0F;
+        const auto* part = partials + static_cast<std::uint64_t>(head) * splits * g.head_dim + feature;
+        for (unsigned split = 0; split < splits; ++split)
+            numerator = split_add(__shfl(weight, static_cast<int>(split), 32), part[split * g.head_dim], numerator);
+        epilogue.store(g, head, feature, numerator / denominator, control);
+        after(feature);
+    }
+}
+
 template <class Epilogue, class Control>
 __device__ __forceinline__ void split_merge(unsigned splits, const Geometry& g, const float* partials,
     const float* statistics, const Epilogue& epilogue, const Control& control) {

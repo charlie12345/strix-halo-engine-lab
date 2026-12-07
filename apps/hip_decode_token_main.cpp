@@ -442,8 +442,10 @@ public:
             throw std::invalid_argument("checked completion requires the owned native token executor");
         if (output_dispatcher_ && (recording_ || track_logit_hashes_))
             throw std::invalid_argument("state-only output dispatcher cannot omit requested full-logit evidence");
-        if (greedy_output_ && !output_dispatcher_)
-            throw std::invalid_argument("scalar greedy output requires its prefix output dispatcher");
+        // Without a prefix output dispatcher, state-only prefix rows keep the
+        // full-logits head (the unchanged base execute_state path).
+        if (greedy_output_ && (recording_ || track_logit_hashes_))
+            throw std::invalid_argument("scalar greedy output cannot omit requested full-logit evidence");
     }
 
     void execute_state(std::uint32_t input_token, std::uint64_t position) override {
@@ -476,13 +478,19 @@ public:
 
     std::uint32_t execute_greedy(std::uint32_t input_token, std::uint64_t position,
                                  std::uint64_t vocab_size) override {
-        if (!greedy_output_) {
+        // A full-logits observer needs the vocabulary row: keep the host path.
+        if (!greedy_output_ || logits_observer_) {
+            const auto start = std::chrono::steady_clock::now();
             auto logits = execute(input_token, position);
             auto correlation = strix::current_execution_correlation();
             correlation.position = position; correlation.row = 0; correlation.rows = 1;
             strix::ExecutionCorrelationScope select_correlation(correlation);
             strix::ExecutionPhaseScope selection(strix::ExecutionPhase::selection);
-            return strix::select_greedy_token(logits, vocab_size);
+            const auto token = strix::select_greedy_token(logits, vocab_size);
+            // The step receipt covers the whole token: producer, D2H and host selection.
+            if (!elapsed_ms_.empty()) elapsed_ms_.back() = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - start).count();
+            return token;
         }
         auto correlation = strix::current_execution_correlation();
         correlation.position = position; correlation.execution_identity = compiled_->execution_identity;
@@ -560,12 +568,6 @@ public:
             "hipDeviceSynchronize(greedy serial token)");
         } catch (...) { if (recording_drain_) recording_drain_(); throw; }
 
-        const auto stop =
-            std::chrono::steady_clock::now();
-        elapsed_ms_.push_back(
-            std::chrono::duration<double, std::milli>(
-                stop - start).count());
-
         const auto logits_address =
             strix::resolve_execution_buffer(
                 compiled_->execution_identity,
@@ -603,6 +605,10 @@ public:
         strix::validate_serial_decode_engine_logits(
             logits,
             vocab_size_);
+        // The step receipt covers the delivered row (D2H + finite check), not
+        // only the producer; diagnostic hashing/recording stays outside.
+        elapsed_ms_.push_back(std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - start).count());
         if (track_logit_hashes_) logit_hashes_.push_back(strix::model_content_identity_hex(
             strix::sha256_bytes(std::as_bytes(std::span<const float>(logits)))));
         if (recording_) recording_(input_token, position, logits);
@@ -6017,7 +6023,13 @@ static int run_decode_entry(
         }
 
         std::unique_ptr<strix::HipGreedyOutput> greedy_output;
-        if (options.gpu_greedy_token) {
+        const char* prefill_digest_env=::strix::levers::raw("STRIX_PREFILL_LOGITS_DIGEST");
+        const bool prefill_digest=prefill_digest_env && prefill_digest_env[0]=='1';
+        // Known-prefix plain greedy continuation: EXACT device selection by default unless
+        // a full-logit consumer (RAW, digest, bitcalc, step ledger) is bound for this run.
+        const bool known_prefix_device_greedy = strix::decode_cli::known_prefix_device_greedy(options) &&
+            !raw_recording && !prefill_digest && !bitcalc.enabled() && !strix::mtp_step_logits_digest_enabled();
+        if (options.gpu_greedy_token || known_prefix_device_greedy) {
             if (model.vocab_size > std::numeric_limits<std::uint32_t>::max())
                 throw std::invalid_argument("GPU greedy vocabulary exceeds uint32");
             greedy_output = std::make_unique<strix::HipGreedyOutput>(
@@ -6026,8 +6038,6 @@ static int run_decode_entry(
                 original_work_device);
         }
         std::function<void(std::uint32_t, std::uint64_t, std::span<const float>)> greedy_recording;
-        const char* prefill_digest_env=::strix::levers::raw("STRIX_PREFILL_LOGITS_DIGEST");
-        const bool prefill_digest=prefill_digest_env && prefill_digest_env[0]=='1';
         if (raw_recording || prefill_digest) greedy_recording = [&](std::uint32_t token, std::uint64_t position,
                                                    std::span<const float> values) {
             if(raw_recording) raw_recording->record_token(token, position, values, session, raw_state_reader);

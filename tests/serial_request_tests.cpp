@@ -28,6 +28,87 @@ void expect(bool condition, const char* message) {
     }
 }
 
+// Row for (input, position): ties on purpose so first-max matters.
+std::vector<float> scalar_seam_row(std::uint32_t input, std::uint64_t position) {
+    std::vector<float> row(6, -1.0F);
+    const auto best = static_cast<std::size_t>((input + position) % 5U);
+    row[best] = 2.0F;
+    row[best + 1U] = 2.0F;
+    return row;
+}
+
+class ScalarSeamBackend final : public strix::SerialGreedyStepBackend {
+public:
+    std::vector<float> execute(std::uint32_t input, std::uint64_t position) override {
+        ++full_rows;
+        return scalar_seam_row(input, position);
+    }
+    std::uint32_t execute_greedy(std::uint32_t input, std::uint64_t position, std::uint64_t vocab) override {
+        ++scalar_rows;
+        expect(vocab == 6U, "scalar seam receives the request vocabulary");
+        const auto row = scalar_seam_row(input, position);
+        // Device-side stand-in: first index of the maximum.
+        return static_cast<std::uint32_t>(std::max_element(row.begin(), row.end()) - row.begin());
+    }
+    int full_rows = 0;
+    int scalar_rows = 0;
+};
+
+void continuation_scalar_seam_tests() {
+    const std::vector<float> initial{0.0F, 3.0F, 3.0F, 1.0F, 0.0F, 0.0F};
+    strix::SerialGreedyContinuationRequest continuation;
+    continuation.initial_logits = initial;
+    continuation.start_position = 4;
+    continuation.vocab_size = 6;
+    continuation.context_capacity = 64;
+    continuation.max_new_tokens = 9;
+    continuation.eos_token_id = 5;
+
+    ScalarSeamBackend scalar;
+    const auto device = strix::execute_serial_greedy_continuation(continuation, scalar);
+    expect(scalar.full_rows == 0 && scalar.scalar_rows == static_cast<int>(device.steps_executed) &&
+        device.steps_executed == 8U, "hookless continuation selects through the scalar seam, no full rows");
+
+    // Reference: an identity hook forces the full-logits host first-max path.
+    ScalarSeamBackend host;
+    auto hooked = continuation;
+    hooked.emission_hook = [](std::uint64_t, std::uint64_t, std::uint32_t argmax, std::span<const float>) {
+        return argmax;
+    };
+    const auto reference = strix::execute_serial_greedy_continuation(hooked, host);
+    expect(host.scalar_rows == 0 && host.full_rows == static_cast<int>(reference.steps_executed),
+        "hooked continuation keeps the full-logits path");
+    expect(device.generated_tokens == reference.generated_tokens && device.generated_tokens.front() == 1U &&
+        device.final_position == reference.final_position && device.stop_reason == reference.stop_reason,
+        "scalar seam continuation emits the same ids as the host first-max path");
+
+    // Zero budget: the terminal prefix row is not selected (no finiteness check, no step).
+    auto zero_budget = continuation;
+    std::vector<float> poisoned(6, std::numeric_limits<float>::quiet_NaN());
+    zero_budget.initial_logits = poisoned;
+    zero_budget.max_new_tokens = 0;
+    ScalarSeamBackend idle;
+    const auto none = strix::execute_serial_greedy_continuation(zero_budget, idle);
+    expect(none.generated_tokens.empty() && idle.scalar_rows == 0 && idle.full_rows == 0,
+        "zero-budget continuation selects nothing");
+
+    // EOS from the scalar seam stops without a further step.
+    auto eos = continuation;
+    eos.eos_token_id = 3;  // ids 1,0,0,1,3: stops after four scalar steps
+    ScalarSeamBackend eos_backend;
+    auto eos_host = eos;
+    eos_host.emission_hook = hooked.emission_hook;
+    ScalarSeamBackend eos_ref_backend;
+    const auto eos_device = strix::execute_serial_greedy_continuation(eos, eos_backend);
+    const auto eos_reference = strix::execute_serial_greedy_continuation(eos_host, eos_ref_backend);
+    expect(eos_device.generated_tokens == eos_reference.generated_tokens &&
+        eos_device.stop_reason == eos_reference.stop_reason &&
+        eos_backend.scalar_rows == eos_ref_backend.full_rows && eos_backend.scalar_rows == 4 &&
+        eos_device.generated_tokens == std::vector<std::uint32_t>({1, 0, 0, 1, 3}) &&
+        eos_device.stop_reason == strix::SerialRequestStopReason::eos,
+        "scalar seam EOS stop matches the host path step for step");
+}
+
 std::uint32_t synthetic_pick(std::uint32_t input, std::uint64_t position) {
     return ((input ^ static_cast<std::uint32_t>(position)) * 1664525U + 1013904223U) & 0xffffU;
 }
@@ -435,11 +516,8 @@ public:
         script_.calls.push_back({'X', token, 0, position});
         throw std::logic_error("known prompt must retain full heads");
     }
-    std::uint32_t execute_greedy(std::uint32_t token, std::uint64_t position,
-        std::uint64_t) override {
-        script_.calls.push_back({'G', token, 0, position});
-        throw std::logic_error("known prompt continuation must retain full logits");
-    }
+    // The continuation uses the scalar seam; the base default (full row + host
+    // first-max) keeps this script's 'S' trace for every generated step.
 private:
     PromptScript& script_;
 };
@@ -997,6 +1075,7 @@ int main(int argc, char** argv) {
 
     known_prompt_tests();
     chunk_cursor_tests();
+    continuation_scalar_seam_tests();
 
     if (failures == 0) {
         std::cout

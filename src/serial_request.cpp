@@ -253,6 +253,21 @@ SerialGreedyRequestResult execute_serial_greedy_continuation(
             "serial greedy continuation EOS token is outside vocabulary");
     }
 
+    // Without an emission hook nothing consumes the vocabulary after the first
+    // selection: each continuation step goes through the scalar seam, so a
+    // device backend selects in place (same first-max, all-finite gate) instead
+    // of downloading every row. The default seam keeps the full-logits path.
+    if (!request.emission_hook) {
+        std::uint32_t selected = 0;
+        return continue_serial({0U, request.start_position, request.vocab_size, request.context_capacity,
+                                request.max_new_tokens, request.eos_token_id},
+            [&](std::uint64_t emitted, std::uint64_t) {
+                return emitted ? selected : select_greedy_token(request.initial_logits, request.vocab_size);
+            },
+            [&](std::uint32_t input, std::uint64_t position) {
+                selected = backend.execute_greedy(input, position, request.vocab_size);
+            });
+    }
     std::vector<float> logits(request.initial_logits.begin(), request.initial_logits.end());
     return continue_serial({0U, request.start_position, request.vocab_size, request.context_capacity,
                             request.max_new_tokens, request.eos_token_id},

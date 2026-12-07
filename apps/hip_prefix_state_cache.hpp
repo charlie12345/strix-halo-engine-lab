@@ -451,7 +451,9 @@ public:
         restore_ticket_.reset();
         deferred_.reset(); // a planned-but-unissued cohort restore ends with its request
         segments_.clear();
-        row_chain_=std::make_shared<PrefixAsyncCapture::RowChain>(); // an in-flight capture's weak link expires
+        // An in-flight capture's weak link expires. noexcept: without memory for a fresh chain the link is dropped
+        // (it expires the same way); begin_request_impl creates the next request's chain.
+        try {row_chain_=std::make_shared<PrefixAsyncCapture::RowChain>();} catch (...) {row_chain_.reset();}
     }
     [[nodiscard]] const ModelContentIdentity& identity() const noexcept { return identity_; }
     // Bytes of one segment (block k): every row component's rows of that block.
@@ -561,7 +563,7 @@ public:
     }
     // False: the component registry of --rtx-state-import / STRIX_RTX_EXPORT_STATE alone (no capture, no lookup).
     void disable_store_before_ready() {
-        PrefixAsyncCapture::reap(true); segments_.clear(); row_chain_->clear(); store_.reset();
+        PrefixAsyncCapture::reap(true); segments_.clear(); if (row_chain_) row_chain_->clear(); store_.reset();
     }
     [[nodiscard]] bool has_store() const noexcept { return store_ != nullptr; }
 

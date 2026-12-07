@@ -1192,6 +1192,88 @@ void compare_forms(std::uint32_t rows, bool bf16, unsigned flavor, std::pair<uns
               << expected.size() << " bytes, differ " << differ << '\n';
     if (differ) throw std::runtime_error("prompt-geometry WMMA HC forms differ");
 }
+void compare_recompute(std::uint32_t rows, bool combine, bool mirror, hipStream_t stream) {
+    Fixture f(rows, true, 0U, 812U + rows);
+    constexpr std::size_t stream_bytes = kWidth * sizeof(std::uint16_t);
+    constexpr std::size_t hidden_bytes = kHidden * sizeof(std::uint16_t);
+    const std::size_t pitch = stream_bytes + (mirror ? 0U : 128U);
+    Buffer hyper(rows * pitch), hidden(rows * hidden_bytes), routed(hidden.n), combined(hidden.n);
+    Buffer gates(rows * kStreams * sizeof(float)), norm(kWidth * sizeof(float)), inverse(gates.n);
+    const auto make_bf16 = [](std::size_t bytes, unsigned seed) {
+        std::vector<std::uint16_t> result(bytes / sizeof(std::uint16_t));
+        std::mt19937 rng(seed);
+        for (auto& x : result)
+            x = static_cast<std::uint16_t>(0x3e00U | (rng() & 0x80ffU));
+        return result;
+    };
+    const auto hyper_host = make_bf16(hyper.n, 813U);
+    hidden.upload(make_bf16(hidden.n, 814U));
+    routed.upload(make_bf16(routed.n, 815U));
+    gates.upload(std::vector<float>(rows * kStreams, 0.75F));
+    std::vector<float> weights(kWidth);
+    for (unsigned i = 0; i < kWidth; ++i) weights[i] = 0.5F + static_cast<float>(i % 19U) / 32.0F;
+    norm.upload(weights);
+    const auto run = [&](bool recompute, bool corrupt = false) {
+        f.reset(0xa5U);
+        hyper.upload(hyper_host);
+        strix::testing::Qpf2kInjectNormTestViews v{};
+        v.hyper = hyper.p; v.hyper_stride = pitch;
+        v.hidden = hidden.p; v.hidden_stride = hidden_bytes;
+        if (combine) {
+            v.routed = routed.p; v.routed_stride = hidden_bytes;
+            v.combined = combined.p; v.combined_stride = hidden_bytes;
+        }
+        v.gates = static_cast<const float*>(gates.p); v.gates_stride = kStreams * sizeof(float);
+        v.streams = hyper.p; v.streams_stride = pitch;
+        v.normalized = static_cast<float*>(f.normalized.p); v.normalized_stride = kNormalizedStride;
+        v.norm = static_cast<const float*>(norm.p); v.rows = rows;
+        v.recompute_inverse = recompute ? static_cast<float*>(inverse.p) : nullptr;
+        // Distinct canaries catch missing low16, residual or inverse stores.
+        const int poison = recompute ? 0x5a : 0xa5;
+        if (combine) check(hipMemsetAsync(combined.p, poison, combined.n, stream), "poison prompt recompute residual");
+        check(hipMemsetAsync(inverse.p, poison, inverse.n, stream), "poison prompt recompute inverse");
+        check(hipMemsetAsync(const_cast<void*>(strix::testing::wide_hyper_rows_test_low16()), poison,
+            rows * kRank * sizeof(_Float16), stream), "poison prompt recompute low16");
+        strix::testing::enqueue_qpf2k_inject_norm_test(config(true), v, false, stream);
+        if (corrupt) check(hipMemsetAsync(inverse.p, 0, inverse.n, stream), "corrupt prompt recompute inverse");
+        auto views = f.views(true);
+        if (recompute) {
+            views.recompute_input = mirror ? f.normalized.p : hyper.p;
+            views.recompute_stride = mirror ? kNormalizedStride : pitch;
+            views.recompute_inverse = v.recompute_inverse;
+            views.recompute_norm = v.norm;
+        }
+        strix::testing::enqueue_wide_hyper_rows_test(config(true), views, 4U, 14U, stream);
+        check(hipStreamSynchronize(stream), "prompt recompute transaction");
+        auto written = f.written();
+        const auto streams = hyper.download();
+        const auto* original = reinterpret_cast<const unsigned char*>(f.n.data());
+        for (std::size_t row = 0; row < rows; ++row) {
+            const auto at = row * kNormalizedStride;
+            const std::size_t copied = mirror ? stream_bytes : 0U;
+            if (recompute && ((mirror && std::memcmp(&written[at], &streams[row * pitch], copied)) ||
+                    std::memcmp(&written[at + copied], original + at + copied, 2U * stream_bytes - copied)))
+                throw std::runtime_error("prompt recompute corrupted the mirror or wrote the FP32 norm image");
+            std::memset(&written[at], 0, 2U * stream_bytes);
+        }
+        written.insert(written.end(), streams.begin(), streams.end());
+        if (combine) {
+            const auto residual = combined.download();
+            written.insert(written.end(), residual.begin(), residual.end());
+        }
+        const auto low_offset = written.size();
+        written.resize(low_offset + rows * kRank * sizeof(_Float16));
+        check(hipMemcpy(written.data() + low_offset, strix::testing::wide_hyper_rows_test_low16(),
+            written.size() - low_offset, hipMemcpyDeviceToHost), "prompt recompute low16");
+        return written;
+    };
+    const auto reference = run(false);
+    if (reference != run(true)) throw std::runtime_error("prompt recompute byte mismatch");
+    if (rows == 33U && combine && mirror && reference == run(true, true))
+        throw std::runtime_error("prompt recompute ignored an invalid inverse");
+    std::cout << "prompt recompute exact rows " << rows << " combine " << combine << " mirror " << mirror << '\n';
+}
+
 void fixtures(hipStream_t stream) {
     for (const bool bf16 : {true, false})
         for (const std::uint32_t rows : {8U, 40U, 264U})
@@ -1211,6 +1293,7 @@ void fixtures(hipStream_t stream) {
 }  // namespace
 
 int main(int argc, char** argv) try {
+    bool prompt_recompute = false;
     bool recompute = false, timing = false, trace = false, arm = false, reuse = false, prompt_geometry_only = false, time_out16_only = false;
     bool q8_operand = false, down_i8 = false, inject_norm_only = false;
     unsigned site = 1U, output = 14U;
@@ -1224,6 +1307,7 @@ int main(int argc, char** argv) try {
         else if (arg == "--down-i8") down_i8 = true;
         else if (arg == "--inject-norm-fixtures") inject_norm_only = true;
         else if (arg == "--prompt-geometry") prompt_geometry_only = true;
+        else if (arg == "--prompt-recompute") prompt_recompute = true;
         else if (arg == "--time-out16") time_out16_only = true;
         else if (arg == "--time") { recompute = true; timing = true; }
         else if (arg == "--trace") { recompute = true; trace = true; }
@@ -1245,6 +1329,14 @@ int main(int argc, char** argv) try {
     check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "stream");
     if (down_i8) {
         for (unsigned rows : {136U, 2056U}) check_down_i8(rows, stream);
+        check(hipStreamDestroy(stream), "stream");
+        return 0;
+    }
+    if (prompt_recompute) {
+        for (const unsigned rows : {16U, 33U, 264U})
+            for (const bool combine : {false, true})
+                for (const bool mirror : {false, true})
+                    prompt_geometry::compare_recompute(rows, combine, mirror, stream);
         check(hipStreamDestroy(stream), "stream");
         return 0;
     }

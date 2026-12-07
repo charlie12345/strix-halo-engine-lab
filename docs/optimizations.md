@@ -6100,7 +6100,7 @@ Weights, activations and route weights retain their existing arithmetic.
 
 ## HC normalized recompute
 
-**Default ON with the WMMA HC output (OUT16).** At eligible qpf2k HC sites the folded inject + norm stores only the
+**FlashNext defaults ON with the WMMA HC output (OUT16).** At eligible qpf2k HC sites the folded inject + norm stores only the
 four stream inverses of each row. The projection and the output rebuild every normalized value with the same two
 pinned multiplies, so the FP32 normalized image (40 KB per row) is neither written nor read. Numerical identity is
 unchanged: every written byte is equal, and the logits are identical at 8K and 32K.
@@ -6132,6 +6132,14 @@ End to end, same binary with the route off and on: 8K prefill -2.3 %, 32K prefil
 
 OFF: `STRIX_QPF2K_HC_RECOMPUTE_NORM=0`; restart. `=1` also admits the route with the lane-chain output forms, which
 were not measured and therefore keep the image by default. Unsupported sites retain the image.
+Qwen4 admits the shared pipeline as an explicit prefill candidate. Set
+`STRIX_QPF2K_HC_RECOMPUTE_NORM=1` and `STRIX_PREFILL_HC_INJECT_NORM=1` at process startup on the FP16 WMMA prefill
+route with OUT16 and qpf2k projection bit 3. The projection preserves the ascending WMMA K16 order and the
+epilogue rebuilds the two pinned multiplies from the BF16 stream and its RMS inverse. Page-aligned input pitches
+use a non-aliasing BF16 mirror in the normalized workspace. Both the CLI and the server use the known-prompt
+launcher. The BF16 code and INT8 HC down variants retain their existing paths. Qwen4 device identity and timing
+qualification are pending, and its default stays off.
+
 See [admission, lifetime, resources and the native ticket](engine/prefill/hc-normalized-recompute.md).
 
 ## Measured profile receipts

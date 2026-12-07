@@ -94,10 +94,10 @@
     "engine": "qwen",
     "name": "HC normalized recompute",
     "flag_or_env": "STRIX_QPF2K_HC_RECOMPUTE_NORM",
-    "default": "ON with the WMMA HC output (auto); =1 admits it with every eligible output form",
-    "exact": "Bitwise: same pinned two-multiply expression; native fixtures compare every written byte (both stream pitches, all sites); logits identical at 8K and 32K.",
+    "default": "FlashNext: ON with the WMMA HC output (auto). Qwen4: explicit =1 with OUT16.",
+    "exact": "FlashNext: bitwise; native fixtures compare every written byte and logits match at 8K and 32K. Qwen4 keeps the pinned two-multiply expression; device qualification pending.",
     "gain": "HC step of 8,192 rows 8.29 -> 7.19 ms (-13 %) with the mirrored 20480-byte stream pitch, 8.33 -> 6.12 ms with a non-aliasing pitch; 8K prefill -2.3 %, 32K -2.1 %.",
-    "preconditions": "Uniform BF16 H2560/S4/rank320 fast prefill, FP32 norm weights, prefetched qpf2k projection and OUT16 or 32-row output3. Existing folds and lowband remain eligible; unsupported sites retain the image. Restart.",
+    "preconditions": "Uniform BF16 rows, FP32 norm weights and prefetched qpf2k projection. FlashNext H2560/S4/rank320: OUT16 or explicit 32-row output3. Qwen4 H2048/S4/rank256: explicit OUT16 with FP16 operands; enable hc_inject_norm for the folded producers. Restart.",
     "off_switch": "STRIX_QPF2K_HC_RECOMPUTE_NORM=0",
     "doc_anchor": "docs/optimizations.md#hc-normalized-recompute"
   ,"all_on":{"lever":"qwen_hc_recompute","class":"exact","gate":"none","engines":["qwen"],"backends":["hip"],"phase":"prefill","env":"STRIX_QPF2K_HC_RECOMPUTE_NORM","value":"1","needs":[]},

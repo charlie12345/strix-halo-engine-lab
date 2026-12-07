@@ -4,6 +4,7 @@
 
 #include "core/hc_core.hpp"
 #include "core/hc_geometry.hpp"
+#include "core/hc_recompute.hpp"
 #include "glm/common/glm_math.hpp"
 #include "hip_hc_geometries.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark.hpp"
@@ -42,6 +43,35 @@ using Fast = hc::GeometryList<Geometry>;
 static_assert(hc::find_geometry(Fast{}, 2560U, 4U, 320U) == 0U && hc::find_geometry(Fast{}, 2048U, 4U, 256U) == Fast::size);
 static_assert(hc::has_width(Fast{}, 10240U) && !hc::has_width(Fast{}, 8192U));
 
+// Verify that the full-width CTA addresses every uint4 in the incumbent 64-column
+// pack for each row-tile geometry, including the last output and K32 block.
+template <class G, unsigned RT>
+constexpr bool recompute_pack_matches() {
+    using Tile = hc::RecomputeProjectionTile<G, RT>;
+    if (Tile::rows != 16U * RT || Tile::threads != (RT == 1U ? 128U : 256U)) return false;
+    for (unsigned column = 0; column < G::rank; ++column)
+        for (unsigned word = 0; word < 4U; ++word)
+            for (unsigned stage = 0; stage < G::stages; ++stage) {
+                const auto packed_half =
+                    ((std::uint64_t{column / 64U} * G::stages + stage) * 64U + column % 64U) * 32U;
+                if (Tile::weight_vector(column * 4U + word, stage) * 8U != packed_half + word * 8U)
+                    return false;
+            }
+    return true;
+}
+
+using Prompt = strix::hc_geometries::Qwen4;
+static_assert(hc::recompute_page_pitch(Prompt::width * 2U));
+static_assert(hc::recompute_mirror_pitch((Prompt::width + Prompt::rank) * 4U, Prompt::width * 2U));
+static_assert(!hc::recompute_mirror_pitch(32768U, Prompt::width * 2U) &&
+              !hc::recompute_mirror_pitch(16392U, Prompt::width * 2U) &&
+              !hc::recompute_mirror_pitch(16368U, Prompt::width * 2U));
+static_assert(hc::prompt_recompute_enabled(1U, true, true) &&
+              !hc::prompt_recompute_enabled(0U, true, true) &&
+              !hc::prompt_recompute_enabled(2U, true, true) &&
+              !hc::prompt_recompute_enabled(1U, false, true) &&
+              !hc::prompt_recompute_enabled(1U, true, false));
+
 }  // namespace
 
 int main() {
@@ -79,6 +109,10 @@ int main() {
         expect(geo::wide_injection(q4_fast, true, type) == (type == 0U || type == 8U), "Qwen4 prompt WMMA: FP32 or Q8_0");
         expect(geo::wide_injection(fn_fast, true, type) == (type == 0U), "Fast forms: FP32 only");
     }
+    expect(recompute_pack_matches<Geometry, 1U>() && recompute_pack_matches<Geometry, 2U>() &&
+           recompute_pack_matches<Geometry, 4U>(), "FlashNext recompute weight pack");
+    expect(recompute_pack_matches<Prompt, 1U>() && recompute_pack_matches<Prompt, 2U>() &&
+           recompute_pack_matches<Prompt, 4U>(), "Qwen4 recompute weight pack");
     if (failures != 0) return 1;
     std::puts("hc geometry tests PASS");
     return 0;

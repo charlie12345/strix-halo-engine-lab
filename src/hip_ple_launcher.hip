@@ -31,6 +31,7 @@
 #include "strix/prefill_identity.hpp"
 #include "hip_q8_rows_gemv.hpp"
 #include "hip_dense_f16_tiled.hpp"
+#include "core/bf16_rows_f16.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -2976,6 +2977,29 @@ struct HipPleKnownWindow::Impl {
         check_hip(hipGetLastError(), "prefill PLE batched projection launch");
         return true;
     }
+    // FAST ple_rows_f16 with BF16 key and value weights: every row of the call in one launch of the shared FP16 tall
+    // GEMM (core/bf16_rows_f16.hpp over [key | value]): BF16 rows and weights rounded to FP16, FP32 accumulation over
+    // ascending K16 tiles, the same FP32 projection rows as the wave8 route. Changes logits (identity tag plef16).
+    // False when the plan refuses the shapes or operands (the caller keeps its FP32 route).
+    bool project_rows_f16(const PreparedPleLaunch& p, const std::uint16_t* gathered, std::uint32_t rows) const {
+        namespace plan = ::strix::bf16_rows_f16;
+        namespace core16 = ::strix::core::bf16_rows_f16;
+        if (!rows || rows > max_rows || p.tensors.key.manifest->ggml_type != ple_projection::ggml_bf16 ||
+            p.tensors.value.manifest->ggml_type != ple_projection::ggml_bf16 || stride % 2U)
+            return false;
+        const auto width = static_cast<std::uint32_t>(config.model.ple_embed_dim);
+        const auto expanded = static_cast<std::uint32_t>(p.expanded), hidden = static_cast<std::uint32_t>(config.model.hidden_size);
+        const plan::Segment segments[2] = {
+            {p.tensors.key.runtime->address, expanded, reinterpret_cast<std::uintptr_t>(projections), expanded},
+            {p.tensors.value.runtime->address, hidden,
+                reinterpret_cast<std::uintptr_t>(projections + static_cast<std::uint64_t>(max_rows) * expanded), hidden}};
+        const std::uint64_t in_stride = stride / 2U;
+        const auto admitted = plan::plan(rows, width, reinterpret_cast<std::uintptr_t>(gathered), in_stride, segments, 2U);
+        if (!admitted.ok) return false;
+        core16::launch(admitted, core16::columns(admitted, width, gathered, in_stride, segments), rows, hip_execution_stream());
+        check_hip(hipGetLastError(), "prefill PLE rows f16 BF16 projection launch");
+        return true;
+    }
     // The wave8 rows kind of this launch's key/value pair for input rows at gathered (stride bytes apart).
     ple_projection::Rows wave8_rows_kind(const PreparedPleLaunch& p, const std::uint16_t* gathered) const {
         static const bool bf16_rows = strix::envcfg::flag("STRIX_PLE_BF16_ROWS", true, strix::EnvFlagMatch::exact);
@@ -3615,13 +3639,29 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
         // The draft FP16 arithmetic exists only on the batch route. Refuse controls
         // that would silently execute or restore FP32 projections under plef16.
         if (prefill_option_enabled(PrefillOption::ple_rows_f16)) {
-            if (!wide || !batch || qpf2k::suppressed(qpf2k::Item::ple_batch))
-                throw std::invalid_argument("ple_rows_f16 requires STRIX_PREFILL_PLE_WIDE=1 and "
-                    "STRIX_PREFILL_PLE_BATCH=1 with PLE batching unsuppressed");
             if (check)
                 throw std::invalid_argument("ple_rows_f16 is incompatible with STRIX_PREFILL_PLE_WIDE_CHECK=1");
+            // BF16 key/value weights: one shared FP16 tall GEMM launch over every row (no wide / batch form needed).
+            const bool bf16_pair = prepared[0].tensors.key.manifest->ggml_type == ple_projection::ggml_bf16 &&
+                prepared[0].tensors.value.manifest->ggml_type == ple_projection::ggml_bf16;
+            if (bf16_pair && w.project_rows_f16(prepared[0], at(0), total)) {
+                static const bool witness = [] {
+                    std::fprintf(stderr, "qpf2k ple rows f16 active: BF16 key/value on the shared FP16 tall GEMM (FAST ple_rows_f16)\n");
+                    return true;
+                }();
+                (void)witness;
+                first = total;
+            } else if (bf16_pair) {
+                static const bool declined = [] {
+                    std::fprintf(stderr, "qpf2k ple rows f16 declined: BF16 key/value shape or operands outside the tall GEMM plan\n");
+                    return true;
+                }();
+                (void)declined;
+            } else if (!wide || !batch || qpf2k::suppressed(qpf2k::Item::ple_batch))
+                throw std::invalid_argument("ple_rows_f16 requires STRIX_PREFILL_PLE_WIDE=1 and "
+                    "STRIX_PREFILL_PLE_BATCH=1 with PLE batching unsuppressed");
         }
-        if (wide && batch && !qpf2k::suppressed(qpf2k::Item::ple_batch) &&
+        if (first == 0U && wide && batch && !qpf2k::suppressed(qpf2k::Item::ple_batch) &&
             total >= kPleWideRows && w.project_rows_batch(prepared[0], at(0), total / kPleWideRows)) {
             static const bool witness = [] { std::fprintf(stderr, "qpf2k ple row batch active\n"); return true; }();
             (void)witness;

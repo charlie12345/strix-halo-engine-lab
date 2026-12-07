@@ -4289,6 +4289,11 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-ple-embedding-lookup-tests)
     add_test(NAME strix-ple-embedding-lookup-tests COMMAND strix-ple-embedding-lookup-tests)
 
+    add_executable(strix-bf16-rows-f16-plan-tests tests/bf16_rows_f16_plan_tests.cpp)
+    target_link_libraries(strix-bf16-rows-f16-plan-tests PRIVATE strix_core)
+    strix_target_warnings(strix-bf16-rows-f16-plan-tests)
+    add_test(NAME strix-bf16-rows-f16-plan-tests COMMAND strix-bf16-rows-f16-plan-tests)
+
     add_executable(strix-ple-direct-tests tests/ple_direct_tests.cpp)
     target_link_libraries(strix-ple-direct-tests PRIVATE strix_core)
     strix_target_warnings(strix-ple-direct-tests)

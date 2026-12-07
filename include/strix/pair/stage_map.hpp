@@ -5,6 +5,7 @@
 // Wire v4 adds [43] boundary and [44] StageMap FNV-1a. A two-rank map with one stage per rank uses wire v3.
 #include <algorithm>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -294,31 +295,79 @@ public:
     // the output slot frees only when the peer consumes, and the peer can be waiting for this rank's ACK of the held
     // input. That is what deadlocked Qwen4 v=3 over usb4 (k-tkc4 t1r). regime.hpp interleaved_wall_ms prices the
     // release-at-load form.
+    // The mirror case is refused too: a held output frame is not on the wire yet, so waiting for an input with it
+    // held can wait for a peer that waits for that very frame. Both checks throw std::logic_error instead of hanging.
     PipeFrame& acquire_out(std::uint64_t chunk, std::uint32_t boundary) {
         if (held_in_)
             throw std::logic_error("pair stage seam: release the step's input frame before acquiring its output "
                                    "(hold-and-wait deadlocks interleaved stages)");
+        if (held_out_) throw std::logic_error("pair stage seam: one output frame at a time (release the previous one first)");
         const auto q = checked(chunk, boundary, rank_, next_out_);
         auto& frame = out_->acquire(q);
+        held_out_ = true;
         frame.header[1] = q;
         frame.header[41] = count(rank_);
         if (wire_version() == 4U) { frame.header[43] = boundary; frame.header[44] = fnv_; }
         return frame;
     }
-    void release_out(std::uint64_t chunk, std::uint32_t boundary) { out_->release(advance(chunk, boundary, rank_, next_out_)); }
-    // Consumer (owner of stage boundary + 1).
-    PipeFrame& acquire_in(std::uint64_t chunk, std::uint32_t boundary) {
+    void release_out(std::uint64_t chunk, std::uint32_t boundary) {
+        out_->release(advance(chunk, boundary, rank_, next_out_));
+        held_out_ = false;
+    }
+    // Consumer (owner of stage boundary + 1): the only way to read a seam is a scoped InFrame. The engine loads the
+    // rows, fences, then calls release() (or leaves the scope), so no adapter can carry an input frame into the
+    // step's compute or its output acquire. Leaving the scope by an exception does not acknowledge the frame (it was
+    // not consumed); the pipes stay poisoned and every later frame call throws instead of waiting.
+    class InFrame {
+    public:
+        InFrame(InFrame&& other) noexcept
+            : pipes_(std::exchange(other.pipes_, nullptr)), frame_(other.frame_), sequence_(other.sequence_),
+              unwinding_(other.unwinding_) {}
+        InFrame(const InFrame&) = delete;
+        InFrame& operator=(const InFrame&) = delete;
+        InFrame& operator=(InFrame&&) = delete;
+        ~InFrame() {
+            if (!pipes_) return;
+            if (std::uncaught_exceptions() > unwinding_) {  // not consumed: no ACK; the slot stays busy, refuse from now on
+                pipes_->poisoned_ = true;
+                pipes_->held_in_ = false;
+            } else pipes_->release_in(sequence_);
+        }
+        PipeFrame& frame() const {
+            if (!pipes_) throw std::logic_error("pair stage seam: input frame used after its release");
+            return *frame_;
+        }
+        // Call right after the engine's load fence: the slot goes back to the peer (ACK) now.
+        void release() {
+            if (!pipes_) throw std::logic_error("pair stage seam: input frame released twice");
+            std::exchange(pipes_, nullptr)->release_in(sequence_);
+        }
+        bool held() const noexcept { return pipes_ != nullptr; }
+    private:
+        friend class StagePipes;
+        InFrame(StagePipes& owner, PipeFrame& slot, std::uint64_t q) noexcept
+            : pipes_(&owner), frame_(&slot), sequence_(q), unwinding_(std::uncaught_exceptions()) {}
+        StagePipes* pipes_;
+        PipeFrame* frame_;
+        std::uint64_t sequence_;
+        int unwinding_;
+    };
+    [[nodiscard]] InFrame load_in(std::uint64_t chunk, std::uint32_t boundary) {
         if (held_in_) throw std::logic_error("pair stage seam: one input frame at a time (release the previous one first)");
-        auto& frame = in_->acquire(checked(chunk, boundary, incoming_rank(), next_in_));
+        if (held_out_)
+            throw std::logic_error("pair stage seam: release the output frame before waiting for an input "
+                                   "(hold-and-wait deadlocks interleaved stages)");
+        const auto q = checked(chunk, boundary, incoming_rank(), next_in_);
+        auto& frame = in_->acquire(q);
         held_in_ = true;
-        return frame;
+        return InFrame(*this, frame, q);
     }
-    void release_in(std::uint64_t chunk, std::uint32_t boundary) {
-        in_->release(advance(chunk, boundary, incoming_rank(), next_in_));
-        held_in_ = false;
-    }
+    bool holds_input() const noexcept { return held_in_; }
+    bool holds_output() const noexcept { return held_out_; }
     // Every frame of both directions was consumed (both transports may then carry the hand-off).
     void finish() {
+        if (poisoned_) throw std::logic_error("pair stage seam: an input frame was abandoned by an exception");
+        if (held_in_ || held_out_) throw std::logic_error("pair stage seam: finish with a frame still held");
         if (out_) out_->finish(count(rank_));
         if (in_) in_->finish(count(incoming_rank()));
     }
@@ -328,7 +377,14 @@ private:
         return map;
     }
     unsigned incoming_rank() const noexcept { return rank_ == 0U ? map_.world - 1U : rank_ - 1U; }
+    // Only InFrame releases an input: the sequence was checked against the shared order when it was acquired.
+    void release_in(std::uint64_t q) {
+        in_->release(q);
+        ++next_in_;
+        held_in_ = false;
+    }
     std::uint64_t checked(std::uint64_t chunk, std::uint32_t boundary, unsigned producer, std::uint64_t next) const {
+        if (poisoned_) throw std::logic_error("pair stage seam: an input frame was abandoned by an exception");
         if (map_.owner(boundary) != producer) throw std::logic_error("pair stage seam: boundary of the other direction");
         const auto q = sequence(chunk, boundary);
         if (q != next) throw std::logic_error("pair stage seam: frame out of the shared stage order");
@@ -345,7 +401,9 @@ private:
     std::uint64_t fnv_ = map_.fnv();
     std::vector<StageStep> order_;
     std::uint64_t next_out_ = 0, next_in_ = 0;
-    bool held_in_ = false;  // an acquired input frame not released yet (acquire_out refuses while set)
+    bool held_in_ = false;   // an acquired input frame not released yet (acquire_out refuses while set)
+    bool held_out_ = false;  // an acquired output frame not released yet (load_in refuses while set)
+    bool poisoned_ = false;  // an InFrame left its scope by an exception (its slot stays busy: refuse, never wait)
     std::unique_ptr<Pipe> out_, in_;  // declared last: destroyed (workers stopped) before the state above
 };
 } // namespace strix::pair

@@ -810,16 +810,42 @@ public:
     // Groups of stage_group_chunks chunks, stage-major inside a group: the merge of every rank's StagePipes order; it
     // respects (s - 1, c) -> (s, c) and (s, c - 1) -> (s, c).
     [[nodiscard]] std::span<const StageStep> order() const { return order_; }
-    PipeFrame& acquire_in(std::uint64_t chunk, std::uint32_t boundary) {
+    // The one-node twin of StagePipes::InFrame: the only way to read a saved seam; released after the load fence.
+    class InFrame {
+    public:
+        InFrame(InFrame&& other) noexcept
+            : frames_(std::exchange(other.frames_, nullptr)), frame_(other.frame_), chunk_(other.chunk_),
+              boundary_(other.boundary_) {}
+        InFrame(const InFrame&) = delete;
+        InFrame& operator=(const InFrame&) = delete;
+        InFrame& operator=(InFrame&&) = delete;
+        ~InFrame() {
+            if (frames_) frames_->held_in_ = false;  // not consumed (an exception): the seam stays saved
+        }
+        PipeFrame& frame() const {
+            if (!frames_) throw std::logic_error("local stage frames: input frame used after its release");
+            return *frame_;
+        }
+        void release() {
+            if (!frames_) throw std::logic_error("local stage frames: input frame released twice");
+            std::exchange(frames_, nullptr)->release_in(chunk_, boundary_);
+        }
+
+    private:
+        friend class LocalStageFrames;
+        InFrame(LocalStageFrames& owner, PipeFrame& slot, std::uint64_t chunk, std::uint32_t boundary) noexcept
+            : frames_(&owner), frame_(&slot), chunk_(chunk), boundary_(boundary) {}
+        LocalStageFrames* frames_;
+        PipeFrame* frame_;
+        std::uint64_t chunk_;
+        std::uint32_t boundary_;
+    };
+    [[nodiscard]] InFrame load_in(std::uint64_t chunk, std::uint32_t boundary) {
         if (held_in_) throw std::logic_error("local stage frames: one input frame at a time");
         const auto found = frames_.find(Key{chunk, boundary});
         if (found == frames_.end()) throw std::logic_error("local stage frames: no saved seam for this (stage, chunk) step");
         held_in_ = true;
-        return found->second;
-    }
-    void release_in(std::uint64_t chunk, std::uint32_t boundary) {
-        if (!held_in_ || !frames_.erase(Key{chunk, boundary})) throw std::logic_error("local stage frames: release of a frame not held");
-        held_in_ = false;
+        return InFrame(*this, found->second, chunk, boundary);
     }
     PipeFrame& acquire_out(std::uint64_t chunk, std::uint32_t boundary) {
         if (held_in_) throw std::logic_error("local stage frames: release the step's input frame before acquiring its output");
@@ -837,6 +863,10 @@ public:
 
 private:
     using Key = std::pair<std::uint64_t, std::uint32_t>;  // (chunk, boundary)
+    void release_in(std::uint64_t chunk, std::uint32_t boundary) {
+        if (!held_in_ || !frames_.erase(Key{chunk, boundary})) throw std::logic_error("local stage frames: release of a frame not held");
+        held_in_ = false;
+    }
     StageMap map_;
     std::uint64_t chunks_ = 0;
     std::vector<StageStep> order_;
@@ -876,11 +906,11 @@ PrefillStats run_stage_steps(const StageMap& map, unsigned rank, std::span<const
         const auto load = [&](const StageSeamPort::Copy& copy) {
             const std::uint32_t boundary = step.stage - 1U;
             const auto w0 = Clock::now();
-            auto& frame = frames.acquire_in(step.chunk, boundary);
+            auto in = frames.load_in(step.chunk, boundary);
             stats.wait_ms += ms(Clock::now() - w0);
-            copy(frame);
+            copy(in.frame());
             if (ops.fence) ops.fence();
-            frames.release_in(step.chunk, boundary);
+            in.release();   // before this step's compute and output acquire (the frames refuse hold-and-wait)
         };
         const auto save = [&](const StageSeamPort::Copy& copy) {
             const auto s0 = Clock::now();

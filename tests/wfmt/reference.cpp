@@ -12,6 +12,7 @@
 #include "strix/cuda/core/nvfp4.hpp"
 #include "gemma4/exl3/format.hpp"
 #include "h3/gemm/operand.hpp"
+#include <bit>
 #include <filesystem>
 #include <cmath>
 bool wfmt_strides_test();
@@ -120,6 +121,20 @@ bool legacy_decode(const WeightView& view,std::vector<float>& out) {
    }
   }
   ggml_dequant::dequantize_row(8,canonical,out);
+  return true;
+ }
+ if(type==moe_core::h32::gguf_type) {
+  // IQ4_NL blocks in the H32 pack basis: the semantic weight is the normalized Sylvester Hadamard as an explicit
+  // matrix (H[j][k]=(-1)^popcount(j&k)), then the sign mask. Unit-scale fixture values keep every partial sum exact.
+  namespace h32=moe_core::h32;
+  std::vector<float> packed(out.size());
+  ggml_dequant::dequantize_row(static_cast<std::uint32_t>(ggml_dequant::Type::iq4_nl),raw,packed);
+  for(std::size_t base=0;base+h32::width<=out.size();base+=h32::width)
+   for(unsigned j=0;j<h32::width;++j) {
+    float sum=0.0F;
+    for(unsigned k=0;k<h32::width;++k) sum+=(std::popcount(j&k)&1U)?-packed[base+k]:packed[base+k];
+    out[base+j]=(((h32::sign_mask>>j)&1U)?-1.0F:1.0F)*(sum*h32::norm);
+   }
   return true;
  }
  if(type!=UINT32_MAX && ggml_dequant::supported(type)) {

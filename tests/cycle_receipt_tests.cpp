@@ -371,6 +371,47 @@ void run_window_partition_and_rates() {
     check(line.size() > 16 && line.compare(line.size() - 15, 15, "pack=p draft=on") == 0, "run line identity");
 }
 
+// Capture split: a step that recorded device graphs counts in its class AND in that class's capture part; a larger
+// cohort moves the earlier capture parts into the ramp with their steps; the partition of the wall is unchanged.
+void run_window_capture_split() {
+    using strix::serve::RunStepWork;
+    using strix::serve::RunWindow;
+    const std::int64_t ms = 1000000;
+    RunWindow w;
+    std::int64_t t = 1000 * ms;
+    w.request(t);
+    w.planned_step(t, t + 40 * ms, RunStepWork{.rows = 32, .prompt_rows = 32, .decode_lanes = 0, .captures = 1}, 1);
+    t += 40 * ms;
+    w.planned_step(t, t + 90 * ms, RunStepWork{.rows = 8, .prompt_rows = 0, .decode_lanes = 2, .captures = 2}, 4);
+    t += 90 * ms;  // a 2-lane capture step: full now, ramp once 4 lanes step together
+    w.planned_step(t, t + 120 * ms, RunStepWork{.rows = 16, .prompt_rows = 0, .decode_lanes = 4, .captures = 1}, 8);
+    t += 120 * ms;  // the first 4-lane step captured
+    for (int i = 0; i < 5; ++i, t += 20 * ms)
+        w.planned_step(t, t + 20 * ms, RunStepWork{.rows = 16, .prompt_rows = 0, .decode_lanes = 4, .captures = 0}, 8);
+    w.planned_step(t, t + 30 * ms, RunStepWork{.rows = 4, .prompt_rows = 0, .decode_lanes = 1, .captures = 1}, 1);
+    t += 30 * ms;
+    const auto r = w.close(t);
+    check(r.consistent() && r.other_ns() == 0, "capture split keeps the partition");
+    check(r.admission_capture_steps == 1 && r.admission_captures == 1 && r.admission_capture_ns == 40 * ms,
+          "admission capture part");
+    check(r.ramp.steps == 1 && r.ramp.capture_steps == 1 && r.ramp.captures == 2 && r.ramp.capture_ns == 90 * ms,
+          "ramp inherits the earlier capture step");
+    check(r.full.steps == 6 && r.full.capture_steps == 1 && r.full.capture_ns == 120 * ms && r.full.capture_outputs == 8,
+          "full capture part");
+    check(r.partial.capture_steps == 1 && r.partial.capture_ns == 30 * ms, "partial capture part");
+    check(r.capture_steps() == 4 && r.captures() == 5 && r.capture_ns() == 280 * ms, "capture totals");
+    check(near(r.steady_rate(), 48.0 / 0.220, 1e-9), "steady rate still counts capture steps");
+    check(near(r.steady_nocap_rate(), 40.0 / 0.100, 1e-9), "steady rate without capture steps");
+    const std::string line = strix::serve::format_run_receipt(r, "id=x");
+    check(line.find(" full_steps=6 full_outputs=48 full_rows=96 full_ms=220.000") != std::string::npos,
+          "class fields unchanged");
+    check(line.find(" capture_steps=4 captures=5 capture_ms=280.000 admission_capture_ms=40.000 ramp_capture_ms=90.000 "
+                    "full_capture_steps=1 full_capture_ms=120.000 partial_capture_ms=30.000 mixed_capture_ms=0.000 "
+                    "steady_nocap_tok_s=400.000") != std::string::npos,
+          "capture fields");
+    check(line.size() > 4 && line.compare(line.size() - 4, 4, "id=x") == 0, "identity stays last");
+}
+
 // Cancelled lanes, held proposals (a step that commits nothing) and a first event with several tokens.
 void run_window_edges() {
     using strix::serve::RunWindow;
@@ -436,6 +477,7 @@ int main() {
         json_round_trip();
         log_line_format();
         run_window_partition_and_rates();
+        run_window_capture_split();
         run_window_edges();
     } catch (const std::exception& e) {
         std::cerr << "FAIL: exception: " << e.what() << '\n';

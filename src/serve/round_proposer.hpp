@@ -87,6 +87,12 @@ public:
         if (RoundChain::requested()) std::fprintf(stderr, "%s\n", round_chain_.final_receipt().c_str());
     }
 
+    // Per busy window (the cohort's "serve run" line): the chain counters of that window, observable on a server
+    // that is stopped by a signal (the destructor line above is never reached then).
+    [[nodiscard]] std::string run_window_receipt() override {
+        return RoundChain::requested() ? round_chain_.window_receipt() : std::string{};
+    }
+
     // Every healthy model drafter is offered alongside the lookup arm.
     [[nodiscard]] std::vector<spec::ChainArm> chain_arms(std::uint32_t lane, std::uint32_t anchor,
                                                          std::uint64_t position) override {

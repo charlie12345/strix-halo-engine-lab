@@ -243,21 +243,33 @@ public:
                " settle_rounds=" + std::to_string(settle_) + " band_rows=" +
                (band_rows_ == RoundChain::every_width ? std::string("all") : std::to_string(band_rows_));
     }
-    [[nodiscard]] std::string final_receipt() const {
-        using Decision = RoundChain::Decision;
-        const auto at = [&](Decision decision) {
-            return std::to_string(counters_.declined[static_cast<std::size_t>(decision)]);
-        };
-        return "strix-round-chain/v1 rounds=" + std::to_string(counters_.rounds) + " chained=" +
-               std::to_string(counters_.chained) + " prepared=" + std::to_string(counters_.prepared) + " launched=" + std::to_string(counters_.launched) + " reused=" +
-               std::to_string(counters_.reused) + " missed=" + std::to_string(counters_.missed) + " stretches=" +
-               std::to_string(counters_.shapes) + " unsettled=" + at(Decision::unsettled) + " not_fixed_depth=" +
-               at(Decision::not_fixed_depth) + " single_lane=" + at(Decision::single_lane) + " resident=" +
-               std::to_string(counters_.resident) + " kept=" + std::to_string(counters_.kept) + " slot_free=" +
-               (slot_free_ ? "1" : "0");
+    [[nodiscard]] std::string final_receipt() const { return format_counters("", counters_); }
+    // The counters since the previous call (one busy window of the scheduler), printed by the live process when the
+    // window closes: a signal-stopped server never prints final_receipt (its destructor does not run).
+    [[nodiscard]] std::string window_receipt() {
+        Counters delta = counters_;
+        delta.rounds -= window_base_.rounds, delta.chained -= window_base_.chained;
+        delta.prepared -= window_base_.prepared, delta.launched -= window_base_.launched;
+        delta.reused -= window_base_.reused, delta.missed -= window_base_.missed, delta.shapes -= window_base_.shapes;
+        delta.resident -= window_base_.resident, delta.kept -= window_base_.kept;
+        for (std::size_t i = 0; i < delta.declined.size(); ++i) delta.declined[i] -= window_base_.declined[i];
+        window_base_ = counters_;
+        return format_counters(" scope=window", delta);
     }
 
 private:
+    [[nodiscard]] std::string format_counters(const char* scope, const Counters& c) const {
+        using Decision = RoundChain::Decision;
+        const auto at = [&](Decision decision) { return std::to_string(c.declined[static_cast<std::size_t>(decision)]); };
+        return std::string("strix-round-chain/v1") + scope + " rounds=" + std::to_string(c.rounds) + " chained=" +
+               std::to_string(c.chained) + " prepared=" + std::to_string(c.prepared) + " launched=" + std::to_string(c.launched) + " reused=" +
+               std::to_string(c.reused) + " missed=" + std::to_string(c.missed) + " stretches=" +
+               std::to_string(c.shapes) + " unsettled=" + at(Decision::unsettled) + " not_fixed_depth=" +
+               at(Decision::not_fixed_depth) + " single_lane=" + at(Decision::single_lane) + " resident=" +
+               std::to_string(c.resident) + " kept=" + std::to_string(c.kept) + " slot_free=" +
+               (slot_free_ ? "1" : "0");
+    }
+
     [[nodiscard]] constexpr RoundChain::Decision shape_decision(std::span<const session::SlotRows> windows) const noexcept {
         using Decision = RoundChain::Decision;
         auto decision = bound();
@@ -291,6 +303,7 @@ private:
     bool successor_pending_ = false;
     bool slot_free_ = false;
     Counters counters_{};
+    Counters window_base_{};  // counters_ at the previous window_receipt()
 };
 
 }  // namespace strix::serve

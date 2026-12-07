@@ -245,6 +245,20 @@ int main() {
                                       "stretches=1 unsettled=2 not_fixed_depth=0 single_lane=0 resident=0 kept=0 "
                                       "slot_free=0",
                 "final receipt");
+        // Window receipts: the first window holds everything so far, the next one only its own rounds; the
+        // final (destructor) receipt keeps the process totals.
+        require(on.window_receipt() == "strix-round-chain/v1 scope=window rounds=4 chained=2 prepared=1 launched=1 "
+                                       "reused=1 missed=0 stretches=1 unsettled=2 not_fixed_depth=0 single_lane=0 "
+                                       "resident=0 kept=0 slot_free=0",
+                "first window receipt");
+        require(on.window_receipt() == "strix-round-chain/v1 scope=window rounds=0 chained=0 prepared=0 launched=0 "
+                                       "reused=0 missed=0 stretches=0 unsettled=0 not_fixed_depth=0 single_lane=0 "
+                                       "resident=0 kept=0 slot_free=0",
+                "empty window receipt");
+        (void)on.observe(c8);
+        require(on.window_receipt().find(" scope=window rounds=1 chained=1 ") != std::string::npos,
+                "second window counts its own round");
+        require(on.final_receipt().find("strix-round-chain/v1 rounds=5 chained=3 ") == 0, "totals unchanged");
     }
     // would_chain is observe() without the state change: it answers what the next observe of the same windows returns.
     {

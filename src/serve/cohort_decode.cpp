@@ -2821,6 +2821,10 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                 " tail_trimmed=" + std::to_string(tail_trimmed_) + " digest_bound=0";
             tail_rounds_ = tail_trimmed_ = 0U;
             std::fprintf(stderr, "%s\n", format_run_receipt(run, identity).c_str());
+            // The backend's per-window counters (e.g. the round chain), printed while the process is alive: a
+            // server stopped by a signal never reaches its destructors' closing receipts.
+            if (const auto extra = backend_.run_window_receipt(); !extra.empty())
+                std::fprintf(stderr, "%s\n", extra.c_str());
         } catch (...) {
         }
     };
@@ -4326,7 +4330,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             const auto emitted = static_cast<std::uint64_t>(receipt.emitted) + prefill_emitted;
             const auto prompt = static_cast<std::uint32_t>(prompt_rows + rider_rows);
             run_window_.planned_step(step_begin, receipt.end_ns,
-                                     RunStepWork{receipt.physical_rows, prompt, lanes}, emitted);
+                                     RunStepWork{receipt.physical_rows, prompt, lanes, work.captures}, emitted);
         }
         std::fprintf(stderr,
                      "%s admission_ms=%.6f prompt_ms=%.6f prompt_rows=%llu spec_ms=%.6f decision_ms=%.6f "

@@ -578,6 +578,9 @@ public:
     // Idle release (lazy lanes): return the backed free lanes whose idle hold expired at `now` (never a live lane;
     // returns the lanes released). next_idle_release: when the next held lane becomes due (none: nothing pending).
     virtual std::uint32_t release_idle_lanes(std::chrono::steady_clock::time_point) { return 0U; }
+    // One receipt line of the backend's counters over the busy window that just closed (the decoder printed its
+    // "serve run" line); the counters restart for the next window. Empty: nothing to report.
+    [[nodiscard]] virtual std::string run_window_receipt() { return {}; }
     // Background backfill (lazy lanes): between forwards, install the lanes a finished backfill allocated and start
     // the next wave while `live` lanes keep most backed lanes busy (serve::lazy_backfill_wave). Residency only.
     virtual void backfill_lanes(std::uint32_t /*live*/) {}

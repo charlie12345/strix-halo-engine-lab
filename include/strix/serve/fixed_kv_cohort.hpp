@@ -139,6 +139,8 @@ public:
     virtual void release_round_draft_lane(std::uint32_t) {}
     virtual void set_resident_lane_count(unsigned) {}
     virtual void report_round_draft_memory(std::string_view) const {}
+    // The binding's counters over the busy window that just closed (CohortBackend::run_window_receipt).
+    [[nodiscard]] virtual std::string run_window_receipt() { return {}; }
     virtual void admit_round_draft_lane(std::uint32_t) {}
     [[nodiscard]] virtual bool round_draft_ready(std::uint32_t, std::uint64_t) const { return true; }
     [[nodiscard]] virtual bool wide_draft_eligible(std::uint64_t) const { return true; }
@@ -563,6 +565,9 @@ public:
         if constexpr (requires(Decoder& d, std::uint32_t n) { d.backfill_served_slots(n); }) {
             if (!staged_) decoder_->backfill_served_slots(live);
         }
+    }
+    [[nodiscard]] std::string run_window_receipt() override {
+        return lanes_binding_ ? lanes_binding_->run_window_receipt() : std::string{};
     }
     // Idle release (lazy decoders): the decoder lists lanes idle for its hold; a lane live here or still waiting for
     // a deferred release is never returned. The lane's drafter context goes with its decoder slot, in one batch.

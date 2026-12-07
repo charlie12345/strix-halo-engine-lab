@@ -10,6 +10,7 @@
 //         writes the streams and the normalized rows (no second read of the streams).
 //  bit 2  MoE combine + inject + HC norm: the same with the combine before the inject (combined row also written).
 //  bit 3  low projection (WMMA): the same kernel with the next-but-one stage's global loads in a second register set.
+//  bit 8  in the combine + inject + recompute fold, wave 0 shares the combined BF16 row through LDS.
 // STRIX_QPF2K_HC_OUTPUT3=1 (with STRIX_QPF2K_HC=1, any mask; wins over bit 0): lane-chain output v3, the base kernel's
 //         arithmetic with the low values prefetched by vector loads, a 16-step rank loop and a pipelined epilogue.
 // STRIX_QPF2K_HC_CHECK=1: every replaced launch also runs the original kernels and compares every written byte.
@@ -711,7 +712,14 @@ template <unsigned D> __device__ __forceinline__ float qpf2k_from_lane(float val
 
 void qpf2k_launch_inject_norm(const Qpf2kInjectNormRows& a, bool combine,
     const HipHyperMixLauncherConfig& config, hipStream_t stream) {
+    constexpr unsigned shared_combine_bit = 1U << 8U;
+    const bool shared_combine = combine && a.recompute_inverse && (qpf2k_hc_mask() & shared_combine_bit);
     const auto launch = [&]<class G>() {
+        if (shared_combine) {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qpf2k_inject_norm_kernel<true, true, G, false, false, true>),
+                dim3(a.count), dim3(32U * G::streams), 0, stream, a);
+            return;
+        }
         const auto form = [&]<bool Recompute, bool DownI8 = false, bool NextInject = false>() {
             if (combine) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qpf2k_inject_norm_kernel<true, Recompute, G, DownI8, NextInject>),
                 dim3(a.count), dim3(32U * G::streams), 0, stream, a);

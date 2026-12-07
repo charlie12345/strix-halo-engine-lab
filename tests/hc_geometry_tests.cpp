@@ -68,7 +68,9 @@ static_assert(!hc::recompute_mirror_pitch(32768U, Prompt::width * 2U) &&
               !hc::recompute_mirror_pitch(16368U, Prompt::width * 2U));
 static_assert(hc::prompt_recompute_enabled(1U, true, true) &&
               !hc::prompt_recompute_enabled(0U, true, true) &&
-              !hc::prompt_recompute_enabled(2U, true, true) &&
+              hc::prompt_recompute_enabled(2U, true, true) &&
+              !hc::prompt_recompute_enabled(2U, false, true) &&
+              !hc::prompt_recompute_enabled(2U, true, false) &&
               !hc::prompt_recompute_enabled(1U, false, true) &&
               !hc::prompt_recompute_enabled(1U, true, false));
 

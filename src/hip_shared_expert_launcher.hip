@@ -461,16 +461,20 @@ __global__ void __launch_bounds__(kThreads) rows_shared_activation_scalar_site_k
     if (threadIdx.x == 0) workspace[intermediate_size] = 1.0F / (1.0F + expf(-dot));
 }
 
-// The shared gate of one row: the scalar dot (thread-strided sums, the 256-leaf tree) and its sigmoid at
-// workspace[intermediate_size]. One body for the activation/scalar pre-kernel and the dot-only kernel of the paired route.
-__device__ __forceinline__ void shared_gate_dot(float* workspace, const std::uint16_t* input, const void* scalar_weights,
-    std::uint32_t intermediate_size, std::uint32_t input_width, float* scratch, bool serial_order) {
+// The same sequential feature chain for a physical or virtual leaf.
+__device__ __forceinline__ float shared_gate_leaf(const std::uint16_t* input, const void* scalar_weights,
+    std::uint32_t input_width, std::uint32_t leaf) {
     float sum = 0.0F;
     // Unrolled for loads in flight (one CTA per row is latency bound); the sum keeps its sequential feature order.
 #pragma unroll 10
-    for (std::uint32_t feature = static_cast<std::uint32_t>(threadIdx.x); feature < input_width; feature += kThreads)
+    for (std::uint32_t feature = leaf; feature < input_width; feature += kThreads)
         sum += load_activation(&input[feature]) * load_weight<WeightKind::f32>(scalar_weights, input_width, 0, feature);
-    // The scratch halving tree, levels 16..1 in wave 0 registers (same pairing and bits, 3 barriers instead of 9).
+    return sum;
+}
+
+__device__ __forceinline__ void shared_gate_dot(float* workspace, const std::uint16_t* input, const void* scalar_weights,
+    std::uint32_t intermediate_size, std::uint32_t input_width, float* scratch, bool serial_order) {
+    const float sum = shared_gate_leaf(input, scalar_weights, input_width, threadIdx.x);
     const float dot = shared_gate_tree(scratch, sum, serial_order);
     if (threadIdx.x == 0) workspace[intermediate_size] = 1.0F / (1.0F + expf(-dot));
 }
@@ -482,6 +486,36 @@ __global__ void __launch_bounds__(kThreads) rows_shared_gate_dot_kernel(std::uin
     shared_gate_dot(reinterpret_cast<float*>(workspace_base + blockIdx.y * workspace_stride),
         reinterpret_cast<const std::uint16_t*>(input_base + blockIdx.y * input_stride), scalar_weights, intermediate_size,
         input_width, scratch, serial_order);
+}
+
+// One wave owns one row. Registers pair the virtual leaves at distances
+// 128, 64 and 32. The shared ordered reduction then runs levels 16..1.
+constexpr unsigned kSharedGateRowsPerBlock = 4U;
+__global__ void __launch_bounds__(32U * kSharedGateRowsPerBlock) rows_shared_gate_wave_kernel(
+    std::uint64_t workspace_base, std::uint64_t workspace_stride, std::uint64_t input_base,
+    std::uint64_t input_stride, const void* scalar_weights, std::uint32_t intermediate_size,
+    std::uint32_t input_width, std::uint32_t rows) {
+    using namespace core::ordered_reduce;
+    static_assert(kThreads == 256U);
+    const unsigned row = blockIdx.x * kSharedGateRowsPerBlock + threadIdx.x / 32U;
+    if (row >= rows) return;
+    const unsigned lane = threadIdx.x % 32U;
+    const auto* input = reinterpret_cast<const std::uint16_t*>(input_base + row * input_stride);
+    float partial[kThreads / 32U];
+#pragma unroll
+    for (unsigned group = 0; group < kThreads / 32U; ++group)
+        partial[group] = shared_gate_leaf(input, scalar_weights, input_width, lane + group * 32U);
+#pragma unroll
+    for (unsigned distance = kThreads / 64U; distance; distance /= 2U) {
+#pragma unroll
+        for (unsigned group = 0; group < distance; ++group)
+            partial[group] = add<AddOrder::upper_src0>(partial[group], partial[group + distance]);
+    }
+    const float dot = wave0_levels<AddOrder::upper_src0>(partial[0]);
+    if (lane == 0U) {
+        auto* workspace = reinterpret_cast<float*>(workspace_base + row * workspace_stride);
+        workspace[intermediate_size] = 1.0F / (1.0F + expf(-dot));
+    }
 }
 
 // Opt-in producer for the tiled prefix (every row it covers feeds the kPre down from FP16): FP16 activation plus the
@@ -2131,11 +2165,69 @@ namespace {
 // the tiles must continue the tile's own row strides, so the T rows are one strided view. The
 // Q8 projections run 64 (then 32/16/8) rows per launch with the R1-exact wide q8_rows sites and
 // the activation/scalar kernel covers all T rows.
+// A compiled prefill step has one tensor owner and one row pitch. The first
+// tile admits the kernel and tensor binding. Check each remaining physical
+// row without re-resolving and validating those same immutable weights.
+bool shared_prefill_uniform_owner(std::span<const ExecutionDispatchContext> rows,
+    const HipSharedExpertLauncherConfig& config, const KnownSharedR2Views& views) {
+    const auto& first = rows.front();
+    const auto& shape = views.shape;
+    const auto pitch = shape.input_stride_bytes;
+    if (!pitch || pitch != shape.output_stride_bytes || pitch != shape.workspace_stride_bytes ||
+        first.position > UINT64_MAX - (rows.size() - 1U)) return false;
+    const auto addresses = [](const ExecutionDispatchContext& row) {
+        return std::array{resolve_dispatch_read(row, 0), resolve_dispatch_write(row, 0),
+            resolve_dispatch_temporary(row, 0)};
+    };
+    const auto bases = addresses(first);
+    // At a common pitch, these periodic ranges must be disjoint even across
+    // tile boundaries. The shorter tile checker remains available otherwise.
+    for (std::size_t i = 0; i < bases.size(); ++i) {
+        if (bases[i].bytes > pitch) return false;
+        for (std::size_t j = 0; j < i; ++j) {
+            const auto left = bases[i].address % pitch, right = bases[j].address % pitch;
+            const auto distance = left >= right ? left - right : pitch - (right - left);
+            if (distance < bases[j].bytes || bases[i].bytes > pitch - distance) return false;
+        }
+    }
+    const auto& memory = *first.resources->scratch;
+    const KnownSharedSpan scratch{memory.arena_base, memory.arena_bytes};
+    const auto tensors = identify_tensors(first, resolve_dispatch_tensor_access(first, 0), config);
+    for (const auto* weight : {tensors.gate.runtime, tensors.up.runtime, tensors.down.runtime, tensors.shared_gate.runtime})
+        if (known_shared_overlap(scratch, {weight->address, weight->bytes})) return false;
+    if (rows.size() - 1U > memory.arena_bytes / pitch) return false;
+    const auto matches_io = [](std::span<const ExecutionBufferUse> first_io, std::span<const ExecutionBufferUse> io) {
+        return io.size() == 1U && io.front() == first_io.front();
+    };
+    // Include the first tile to establish equal row extents throughout the
+    // whole run before applying the periodic disjointness argument.
+    for (std::size_t r = 1U; r < rows.size(); ++r) {
+        const auto& row = rows[r];
+        if (row.resources != first.resources || row.memory != first.memory ||
+            row.session_state_layout != first.session_state_layout || row.session_state_memory != first.session_state_memory ||
+            row.execution_identity != first.execution_identity || row.step_id != first.step_id || row.op != first.op ||
+            row.layer != first.layer || row.kernel_id != first.kernel_id || row.position != first.position + r ||
+            row.reads_state != first.reads_state || row.writes_state != first.writes_state ||
+            row.prepared_tensor_views || row.prepared_arena_views || row.logical_rows != 1U || row.request_concurrency != 1U ||
+            !matches_io(first.reads, row.reads) || !matches_io(first.writes, row.writes) ||
+            !matches_io(first.temporaries, row.temporaries)) return false;
+        const auto actual = addresses(row);
+        const auto offset = r * pitch;
+        for (std::size_t i = 0; i < bases.size(); ++i) {
+            if (actual[i].address < bases[i].address || actual[i].address - bases[i].address != offset ||
+                actual[i].bytes != bases[i].bytes || actual[i].allocation_generation != memory.allocation_generation)
+                return false;
+        }
+    }
+    return true;
+}
+
 KnownSharedR2Views known_shared_prefill_views(std::span<const ExecutionDispatchContext> rows,
     const HipSharedExpertLauncherConfig& config) {
     if (rows.size() < 16U || rows.size() % 8U || rows.size() > 65535U)
         throw std::invalid_argument("known shared prefill rows require 8-row tiles");
     auto views = known_shared_rows_views(rows.first(8U), config);
+    if (shared_prefill_uniform_owner(rows, config, views)) return views;
     const auto& s = views.shape;
     for (std::size_t t = 1; t < rows.size() / 8U; ++t) {
         const auto tile = known_shared_rows_views(rows.subspan(t * 8U, 8U), config);
@@ -2232,7 +2324,7 @@ bool known_shared_prefill_enqueue(std::span<const ExecutionDispatchContext> rows
     // Paired gate|up (core/glu_pair.hpp): with the FP16 preimage admitted and the tiled gate|up admitted for the same rows,
     // the gate|up epilogue writes the preimage itself (same SiLU, RNE cast and overflow count as the pre-kernel) and the
     // activation pass shrinks to the scalar gate's dot. STRIX_QPF2K_GLU_PAIR: 0 = pre-kernel, 1 = paired (default form
-    // rule), 2 = paired on form 0. Any failed check keeps the pre-kernel route.
+    // rule), 2 = paired on form 0, 3 = paired with one wave per scalar gate. Failed checks keep the pre-kernel route.
     static const int glu_pair_env = strix::envcfg::integer("STRIX_QPF2K_GLU_PAIR", 1);
     const int glu_pair = glu_pair_override < 0 ? glu_pair_env : glu_pair_override;
     const auto fill_pair = [&](auto& site) {
@@ -2242,8 +2334,9 @@ bool known_shared_prefill_enqueue(std::span<const ExecutionDispatchContext> rows
         site.input0 = reinterpret_cast<const unsigned char*>(views.input.address); site.input_stride = s.input_stride_bytes;
         site.a16 = pre_image; site.overflow = pre_overflow; site.injected = injected_gate_up;
     };
+    const bool paired_requested = glu_pair >= 1 && glu_pair <= 3;
     bool paired = false;
-    if (pre_image && (glu_pair == 1 || glu_pair == 2) && q8_rows::tiled::site_enabled(16U) && tiled_rows >= q8_rows::tiled::min_rows(16U)) {
+    if (pre_image && paired_requested && q8_rows::tiled::site_enabled(16U) && tiled_rows >= q8_rows::tiled::min_rows(16U)) {
         SharedGluPairTiledSite<> site{};
         fill_pair(site);
         paired = q8_rows::tiled::supported(site, pre_rows);
@@ -2253,7 +2346,7 @@ bool known_shared_prefill_enqueue(std::span<const ExecutionDispatchContext> rows
             : SharedPreProducer::complete_activation;
         if (paired) route->fallback = SharedPreFallback::none;
         else if (pre_image) {
-            if (glu_pair != 1 && glu_pair != 2) route->fallback = SharedPreFallback::pair_disabled;
+            if (!paired_requested) route->fallback = SharedPreFallback::pair_disabled;
             else if (!q8_rows::tiled::site_enabled(16U)) route->fallback = SharedPreFallback::pair_site_disabled;
             else if (tiled_rows < q8_rows::tiled::min_rows(16U)) route->fallback = SharedPreFallback::pair_short_rows;
             else route->fallback = SharedPreFallback::pair_unsupported;
@@ -2329,9 +2422,20 @@ bool known_shared_prefill_enqueue(std::span<const ExecutionDispatchContext> rows
     if (paired) {
         // The shared gate's dot first (it reads only the input): the paired gate|up then writes the FP16 preimage just
         // before its down reads it, still MALL-resident (a dot between them evicts it: down +6 % measured).
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, rows_shared_gate_dot_kernel, dim3(1U, pre_rows), dim3(kThreads), 0, stream, views.workspace.address,
-            s.workspace_stride_bytes, views.input.address, s.input_stride_bytes,
-            reinterpret_cast<const void*>(views.weights.shared_gate_f32.address), config.intermediate_size, config.hidden_size, shared_gate_serial_order());
+        const auto* weights = reinterpret_cast<const void*>(views.weights.shared_gate_f32.address);
+        const bool serial_order = shared_gate_serial_order();
+        const bool wave_gate = glu_pair == 3 && serial_order;
+        if (route) route->wave_gate = wave_gate;
+        if (wave_gate) {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, rows_shared_gate_wave_kernel,
+                dim3((pre_rows + kSharedGateRowsPerBlock - 1U) / kSharedGateRowsPerBlock),
+                dim3(32U * kSharedGateRowsPerBlock), 0, stream, views.workspace.address, s.workspace_stride_bytes,
+                views.input.address, s.input_stride_bytes, weights, config.intermediate_size, config.hidden_size, pre_rows);
+        } else {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, rows_shared_gate_dot_kernel, dim3(1U, pre_rows), dim3(kThreads), 0, stream,
+                views.workspace.address, s.workspace_stride_bytes, views.input.address, s.input_stride_bytes,
+                weights, config.intermediate_size, config.hidden_size, serial_order);
+        }
         check_hip(hipGetLastError(), "known shared prefill shared gate dot launch");
     }
     each_width(false);

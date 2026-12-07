@@ -94,10 +94,10 @@
     "engine": "qwen",
     "name": "HC normalized recompute",
     "flag_or_env": "STRIX_QPF2K_HC_RECOMPUTE_NORM",
-    "default": "FlashNext: ON with the WMMA HC output (auto). Qwen4: explicit =1 with OUT16.",
-    "exact": "FlashNext: bitwise; native fixtures compare every written byte and logits match at 8K and 32K. Qwen4 keeps the pinned two-multiply expression; device qualification pending.",
+    "default": "Automatic with eligible OUT16. Qwen4 requires the FP16 down operands.",
+    "exact": "FlashNext: bitwise; native fixtures compare every written byte and logits match at 8K and 32K. Qwen4 kept the logit hash in the 8K and 32K TURBO comparisons.",
     "gain": "HC step of 8,192 rows 8.29 -> 7.19 ms (-13 %) with the mirrored 20480-byte stream pitch, 8.33 -> 6.12 ms with a non-aliasing pitch; 8K prefill -2.3 %, 32K -2.1 %.",
-    "preconditions": "Uniform BF16 rows, FP32 norm weights and prefetched qpf2k projection. FlashNext H2560/S4/rank320: OUT16 or explicit 32-row output3. Qwen4 H2048/S4/rank256: explicit OUT16 with FP16 operands; enable hc_inject_norm for the folded producers. Restart.",
+    "preconditions": "Uniform BF16 rows, FP32 norm weights and prefetched qpf2k projection. FlashNext H2560/S4/rank320: OUT16 or explicit 32-row output3. Qwen4 H2048/S4/rank256 requires OUT16 with FP16 operands. The hc_inject_norm control admits folded producers. Restart.",
     "off_switch": "STRIX_QPF2K_HC_RECOMPUTE_NORM=0",
     "doc_anchor": "docs/optimizations.md#hc-normalized-recompute"
   ,"all_on":{"lever":"qwen_hc_recompute","class":"exact","gate":"none","engines":["qwen"],"backends":["hip"],"phase":"prefill","env":"STRIX_QPF2K_HC_RECOMPUTE_NORM","value":"1","needs":[]},
@@ -920,7 +920,7 @@
     "default": "1",
     "exact": "Bitwise: the shared-pre fixture (32..8192 rows, nine gate/up payload kinds including non-finite values, two streams) gives equal FP16 preimage, gate, outputs and overflow count on every route, plus an RNE oracle; final logits are identical at 8K, 32K and 128K.",
     "gain": "Shared-expert kernels per 8K request 146.6 -> 128.0 ms (-18.6 ms), at 32K -68 ms (traced, one node); request level within clock noise (-0.1 % at 8K, -0.5 % at 32K)",
-    "preconditions": "STRIX_QPF2K_SHARED_PRE admitted, tiled gate|up admitted for the same rows, features a multiple of 16.",
+    "preconditions": "STRIX_QPF2K_SHARED_PRE admitted, tiled gate|up admitted for the same rows, features a multiple of 16. Explicit =3 selects the pending wave gate candidate with serial gate order.",
     "off_switch": "STRIX_QPF2K_GLU_PAIR=0",
     "doc_anchor": "docs/optimizations.md#qwen-glu-pair",
     "record_exclusion": "The measured result makes no whole-workload speed claim for this lever."

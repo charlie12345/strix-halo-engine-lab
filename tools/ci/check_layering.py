@@ -60,7 +60,6 @@ LEGACY_MODEL_OWNERS = {
     "src/hip_ple_rows_site.inc": "qwen",
     "src/hip_qpf2k_hc.inc": "qwen",
     "src/hip_qpf2k_hc_inverse_reuse.inc": "qwen",
-    "src/hip_qpf2k_hc_out16.inc": "qwen",
     "src/hip_qpf2k_hc_output3_body.inc": "qwen",
     "src/hip_qsa_cohort_part2.inc": "qwen",
     "src/hip_qsa_committed_pool.inc": "qwen",

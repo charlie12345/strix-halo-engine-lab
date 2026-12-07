@@ -1413,7 +1413,10 @@ Build the shared expert's FP16 operand once for gate/up and down; the existing t
 When the shared-expert preimage is admitted, the tiled gate|up interleaves 16-output blocks of gate and up. Each lane then holds both operands of one (row, feature), and the epilogue writes the FP16 activation directly. Neither the FP32 gate|up image nor the activation pass is materialized. The activation pass shrinks to the shared gate's dot, which runs before the gate|up so the preimage stays cache-resident for its down. With the item off, the pre-kernel no longer writes the FP32 activation that has no reader.
 
 - **Preconditions:** `STRIX_QPF2K_SHARED_PRE` admitted (its own preconditions apply), tiled gate|up admitted for the same rows, features a multiple of 16.
-- **Fallback notice:** `=0` keeps the activation pre-kernel; `=2` forces form 0 for the paired kernel (default: form 4). Any failed check keeps the pre-kernel route.
+- **Fallback notice:** `=0` keeps the activation pre-kernel. `=2` forces form 0 for the paired kernel. Any failed check keeps the pre-kernel route.
+- **Wave gate candidate:** `=3` uses the ordinary paired projection with one wave per scalar gate row and four rows
+  per block. The eight virtual leaves per lane preserve the 256-leaf reduction tree. This form requires serial gate
+  order. `=1` restores the block-per-row gate. Device identity and timing are pending.
 - **Exactness evidence:** Bitwise: the shared-pre fixture (32..8192 rows, nine gate/up payload kinds including non-finite values, two streams) gives equal FP16 preimage, gate, outputs and overflow count on every route, plus an RNE oracle. Final logits are identical at 8K, 32K and 128K. The product is one `v_mul_f32`; without that, LLVM folds it with the FP16 cast into `v_fma_mixlo_f16` (1 ulp).
 - **Off switch:** STRIX_QPF2K_GLU_PAIR=0
 - **Measured gain:** Shared-expert kernels per 8K request 146.6 -> 128.0 ms (-18.6 ms), at 32K -68 ms (traced, one node). The request-level effect (-0.1 % at 8K, -0.5 % at 32K) is within clock noise.
@@ -6138,13 +6141,15 @@ End to end, same binary with the route off and on: 8K prefill -2.3 %, 32K prefil
 
 OFF: `STRIX_QPF2K_HC_RECOMPUTE_NORM=0`; restart. `=1` also admits the route with the lane-chain output forms, which
 were not measured and therefore keep the image by default. Unsupported sites retain the image.
-Qwen4 admits the shared pipeline as an explicit prefill candidate. Set
-`STRIX_QPF2K_HC_RECOMPUTE_NORM=1` and `STRIX_PREFILL_HC_INJECT_NORM=1` at process startup on the FP16 WMMA prefill
-route with OUT16 and qpf2k projection bit 3. The projection preserves the ascending WMMA K16 order and the
-epilogue rebuilds the two pinned multiplies from the BF16 stream and its RMS inverse. Page-aligned input pitches
-use a non-aliasing BF16 mirror in the normalized workspace. Both the CLI and the server use the known-prompt
-launcher. The BF16 code and INT8 HC down variants retain their existing paths. Qwen4 device identity and timing
-qualification are pending, and its default stays off.
+Qwen4 defaults to the shared recompute pipeline on the admitted FP16 WMMA prefill route with OUT16 and qpf2k
+projection bit 3. The projection preserves ascending WMMA K16 order. The epilogue rebuilds the two pinned
+multiplies from the BF16 stream and its RMS inverse. A page-aligned input pitch uses a non-aliasing BF16 mirror.
+CLI and HTTP use the same known-prompt launcher. The Qwen4 8K and 32K TURBO recompute comparison preserved
+the logit hash and reduced prefill time. `STRIX_QPF2K_HC_RECOMPUTE_NORM=0` restores the FP32 image.
+
+For the combine + inject + recompute fold, bit 8 of `STRIX_QPF2K_HC_MASK` selects an explicit LDS form. Wave 0
+adds and rounds the combined BF16 row and shares its packets with the other three waves. For the mask `14`,
+use `270` to test this form and `14` to restore the incumbent. Device identity and timing are pending.
 
 See [admission, lifetime, resources and the native ticket](engine/prefill/hc-normalized-recompute.md).
 

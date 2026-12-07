@@ -1129,14 +1129,16 @@ struct HipKnownPrefixWindow::Impl {
         qwen_pp::dump_text(pp_name, pp_record + "\n");
     }
 
-    bool prefill_fold(std::size_t i, std::span<const ExecutionDispatchContext> rows, const std::function<bool(std::size_t)>& full,
+    bool prefill_fold(std::size_t i, const std::function<std::span<const ExecutionDispatchContext>()>& current_rows,
+        const std::function<bool(std::size_t)>& full,
         const std::function<std::vector<ExecutionDispatchContext>(std::size_t)>& contexts_of, bool capability) {
         if (!prefill_folded.empty() && prefill_folded.front() == i) { prefill_folded.erase(prefill_folded.begin()); return true; }
         if (!prefill_folded.empty()) throw std::logic_error("known prefill folded step was not reached in order");
-        if (!core::hc::prefill_fold_rows(rows.size())) return false;
         const auto following = core::hc::prefill_fold_steps(serial.execution.steps, i,
             capability || hyper_mix_prefill_fold_enabled(true), capability || hyper_mix_prefill_fold_enabled(false), full);
         if (!following) return false;
+        const auto rows = current_rows();
+        if (!core::hc::prefill_fold_rows(rows.size())) return false;
         const auto hc = contexts_of(i + following);
         const auto inject = following == 2U ? contexts_of(i + 1U) : std::vector<ExecutionDispatchContext>{};
         const auto combine_rows = following == 2U ? rows : std::span<const ExecutionDispatchContext>{};
@@ -3076,7 +3078,8 @@ struct HipKnownPrefixWindow::Impl {
             const bool capability_hc_fold = !pp_native_range.enabled && capability_f16(kFastPrefillCapHcInjectNorm);
             hc_fold_declined_bytes = UINT64_MAX;
             if (prefill && (capability_hc_fold || hyper_mix_prefill_fold_enabled(false) || hyper_mix_prefill_fold_enabled(true)))
-                hooks.prefill_before_step = [this, capability_hc_fold](std::size_t i, std::span<const ExecutionDispatchContext> rows,
+                hooks.prefill_before_step = [this, capability_hc_fold](std::size_t i,
+                    const std::function<std::span<const ExecutionDispatchContext>()>& rows,
                     const std::function<bool(std::size_t)>& full, const std::function<std::vector<ExecutionDispatchContext>(std::size_t)>& contexts_of) {
                     return prefill_fold(i, rows, full, contexts_of, capability_hc_fold);
                 };

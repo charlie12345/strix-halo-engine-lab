@@ -110,11 +110,12 @@ struct KnownWindowExecutionHooks {
     // Optional, with after_step: the steps after_step actually reads (it returns at once for the others). Empty = every
     // step. A STRIX_QPF2K_HC prefill fold never covers an observed step, so the observer sees the same bytes as unfolded.
     std::function<bool(std::size_t)> after_step_observes;
-    // Tiled prefill only (STRIX_QPF2K_HC folds): called just before a full-T rows step is enqueued, with its row
-    // contexts, a predicate telling whether a later step of this block also runs as a full-T rows entry, and a
-    // resolver of that step's row contexts. Returning true means the hook enqueued that step's work itself (a fold
-    // that covers later steps returns true for them too); the loop then only records the step.
-    std::function<bool(std::size_t, std::span<const ExecutionDispatchContext>, const std::function<bool(std::size_t)>&,
+    // Tiled prefill HC fold: request the current row contexts only if needed. If a
+    // preceding fold already enqueued the step, return true without fetching them.
+    // The full-entry predicate and context resolver refer to later steps of this block.
+    // A borrowed row span must not outlive this hook.
+    std::function<bool(std::size_t, const std::function<std::span<const ExecutionDispatchContext>()>&,
+        const std::function<bool(std::size_t)>&,
         const std::function<std::vector<ExecutionDispatchContext>(std::size_t)>&)> prefill_before_step;
 };
 

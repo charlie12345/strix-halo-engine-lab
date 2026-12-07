@@ -705,14 +705,16 @@ void prefill_hc_fold_host_test(const strix::ModelContract& model) {
                 words.push_back(read_word(resolve_dispatch_write(row(0), 0).address));
                 ++observations;
             };
-            if (candidate) h.prefill_before_step = [&](std::size_t i, std::span<const ExecutionDispatchContext> rows,
+            if (candidate) h.prefill_before_step = [&](std::size_t i, const auto& current_rows,
                 const auto& full_entry, const auto& contexts_of) {
                 if (covered_until) {
                     if (i == covered_until) covered_until = 0U;
                     return true;
                 }
                 const auto following = prefill_fold_steps(steps, i, true, true, full_entry);
-                if (!prefill_fold_rows(rows.size()) || !following) return false;
+                if (!following) return false;
+                const auto rows = current_rows();
+                if (!prefill_fold_rows(rows.size())) return false;
                 expect(!shared_pending, "the owner joins the producer stream before enqueuing the HC fold");
                 recording_rows_launch(rows, &f.trace);
                 for (std::size_t j = 1U; j <= following; ++j) {

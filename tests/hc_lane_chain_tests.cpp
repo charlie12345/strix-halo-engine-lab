@@ -306,6 +306,31 @@ void test_tile() {
     check(hc::lane_chain_q8_scale_bits(bytes) == 0x3c34U, "scale bits are little endian");
 }
 
+// Loads-ahead geometries (k-c1qwen): the HC norm's ahead leaves visit a thread's features in the feature loop's
+// order, and the HC output's low registers give the chain the incumbent's input index for every block and code.
+void test_ahead_geometry() {
+    using Norm = hc::NormAhead<8U, 256U>;
+    for (std::uint32_t hidden = 1U; hidden <= 2048U; ++hidden) {
+        check(Norm::admits(hidden), "norm ahead admits hidden <= 2048");
+        for (std::uint32_t lane = 0; lane < 256U; ++lane) {
+            std::vector<std::uint32_t> loop, ahead;
+            for (std::uint32_t feature = lane; feature < hidden; feature += 256U) loop.push_back(feature);
+            for (std::uint32_t k = 0; k < Norm::count; ++k)
+                if (Norm::feature(lane, k) < hidden) ahead.push_back(Norm::feature(lane, k));
+            if (loop != ahead) { check(false, "norm ahead leaves follow the feature loop"); return; }
+        }
+    }
+    check(!Norm::admits(2049U), "norm ahead declines hidden > 2048");
+    using Low = hc::OutputLowRegs<8U>;
+    for (std::uint32_t rank = 32U; rank <= 256U; rank += 32U) {
+        check(Low::admits(rank), "low registers admit rank <= 256");
+        for (std::uint32_t block = 0; block < rank / 32U; ++block)
+            for (std::uint32_t k = 0; k < 32U; ++k)  // readlane(register block, k) = what lane k loaded
+                check(Low::loaded(k, block) == block * 32U + k && Low::loaded(k, block) < rank, "readlane input is low[32 b + k]");
+    }
+    check(!Low::admits(288U) && !Low::admits(48U), "low registers decline rank > 256 or rank % 32 != 0");
+}
+
 }  // namespace
 
 int main() {
@@ -315,6 +340,7 @@ int main() {
     test_ring();
     test_ring_schedule();
     test_tile();
+    test_ahead_geometry();
     if (failures != 0) return 1;
     std::printf("hc lane chain tests: PASS\n");
     return 0;

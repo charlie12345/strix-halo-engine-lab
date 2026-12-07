@@ -150,4 +150,25 @@ struct LaneChainRing {
     static constexpr bool admits(std::uint64_t width) noexcept { return width % (static_cast<std::uint64_t>(group_features) * depth) == 0U; }
 };
 
+// Loads-ahead geometry of the HC norm (prepare_hyper_norm_kernel / rows_prepare_hyper_norm_kernel, Threads threads per
+// stream): when hidden <= Count * Threads a thread loads its features lane + k * Threads (k < Count) and their norm
+// weights before the first FMA and keeps them for the product pass. Ascending k is the feature loop's order (lane,
+// lane + Threads, ...), so the sum of squares has the loop's leaves.
+template <std::uint32_t Count, std::uint32_t Threads>
+struct NormAhead {
+    static constexpr std::uint32_t count = Count;
+    static constexpr bool admits(std::uint32_t hidden) noexcept { return hidden <= Count * Threads; }
+    static constexpr std::uint32_t feature(std::uint32_t lane, std::uint32_t k) noexcept { return lane + k * Threads; }
+};
+
+// Inputs ahead of the one-row lane-chain HC output (lane_chain_hyper_output_kernel): lane L holds low[32 b + L] for
+// b < Regs (rank <= 32 Regs, rank % 32 == 0); the chain reads input k of block b as readlane(register b, k), which is
+// low[32 b + k], the index the incumbent read.
+template <std::uint32_t Regs>
+struct OutputLowRegs {
+    static constexpr std::uint32_t regs = Regs;
+    static constexpr bool admits(std::uint32_t rank) noexcept { return rank <= 32U * Regs && rank % 32U == 0U; }
+    static constexpr std::uint32_t loaded(std::uint32_t lane, std::uint32_t b) noexcept { return 32U * b + lane; }
+};
+
 }  // namespace strix::core::hc

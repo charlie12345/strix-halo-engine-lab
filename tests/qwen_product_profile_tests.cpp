@@ -1,5 +1,6 @@
 #include "../apps/qwen_effective_config.hpp"
 #include "strix/session_state_cache.hpp"
+#include "strix/known_window_cohort.hpp"
 #include "strix/profiles/qwen_cuda.hpp"
 #include "strix/residual_precision_route.hpp"
 #include <array>
@@ -164,6 +165,9 @@ void product() {
         pr::resolve(pr::Name::standard, inputs).json().find("\"note\"") == std::string::npos, "quality receipt names the default it runs");
     for (const auto& lever : pr::levers()) {
         check(!lever.name.empty() && (!lever.option.empty() || !lever.env.empty() || lever.name == "prefill_f16wmma") && !lever.source.empty(), "editable table has provenance and a CLI or environment control");
+        if (lever.name == "cohort_exact_batch")
+            check(lever.builtin == "1" && lever.off == "0" && strix::kKnownWindowExactBatchDefault,
+                  "served cohort exact batch is on by default in every tier (EXACT ids == C1 serial), =0 restores per lane");
         if (held_at_incumbent(lever.name)) {
             bool incumbent = !lever.env.empty();
             for (std::size_t c = 0; c < lever.value.size(); ++c)

@@ -1496,7 +1496,6 @@ void HipMtpRuntime::draft_batch_launch(std::span<HipMtpRuntime* const> rows,void
             fusion.push_back(p.fusion());fusion.back().halt=contexts.back().halt;
             moe.push_back(p.fast_moe());moe.back().halt=contexts.back().halt;
             if(!k) contexts.back().continuation=p.device_seed.continuation();
-            fusion.push_back(p.fusion());moe.push_back(p.fast_moe());
             if(k) tokens[r]=p.draft->device_token(k-1U);
             else if(p.device_seed.input) tokens[r]=p.device_seed.input.get();
             else values[r]=p.checkpoint.pending;

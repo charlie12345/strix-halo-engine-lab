@@ -208,6 +208,20 @@ void budget_tests(const std::filesystem::path& models) {
         require(geometry.fit(2504U, aligned_bytes(1U)) == ExactGroupedWorkspace{1U, aligned_bytes(1U)} &&
             geometry.fit(2504U, aligned_bytes(1U) - 1U) == ExactGroupedWorkspace{}, "one-row budget floor");
     }
+    // Staged strip plan (4 outputs per block): both Qwen4 projections stage (gate/up width = hidden, down width =
+    // intermediate); a strip over the 32 KiB budget keeps the per-tile decode; degenerate shapes never stage.
+    using strix::moe_core::exact_grouped_strip_lds_bytes;
+    require(exact_grouped_strip_lds_bytes(qwen4.hidden, 4U) == 32768U &&
+        exact_grouped_strip_lds_bytes(qwen4.intermediate, 4U) == 8192U, "Qwen4 gate/up and down strips stage in LDS");
+    require(exact_grouped_strip_lds_bytes(minimax.hidden, 4U) == (minimax.hidden * 16U <= 32768U ? minimax.hidden * 16U : 0U),
+        "MiniMax gate/up strip follows the budget");
+    require(exact_grouped_strip_lds_bytes(2049U, 4U) == 0U && exact_grouped_strip_lds_bytes(0U, 4U) == 0U &&
+        exact_grouped_strip_lds_bytes(2048U, 0U) == 0U && exact_grouped_strip_lds_bytes(UINT64_MAX, UINT64_MAX) == 0U,
+        "over-budget and degenerate strips keep the per-tile decode");
+    for (std::uint64_t width = 1U; width <= 4096U; ++width) {
+        const auto b = exact_grouped_strip_lds_bytes(width, 4U);
+        require(b == 0U || (b == width * 16U && b <= strix::moe_core::exact_grouped_strip_lds_budget), "strip bytes = width x 16");
+    }
 }
 } // namespace
 

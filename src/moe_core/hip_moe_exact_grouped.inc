@@ -32,17 +32,31 @@ __global__ void exact_grouped_fill_kernel(Addr<const std::uint32_t> routes, std:
 
 // Input of pair p = (r, s): in.at(r, s) (routed rows: slot stride 0; intermediates: the pair's [gate | up] slot).
 // Output: out.at(r, s) + out_offset + output index.
-template <typename Input, WeightKind Kind>
+// Staged trait (moe_core::exact_grouped_strip_lds_bytes != 0, dynamic LDS = that many bytes): the block decodes its
+// kExactOut x width strip once into LDS (FP32, [feature][output]) with the same load_weight<Kind> values, and every
+// wave / pair tile reads it there instead of re-decoding it per tile. Operands and accumulation order are unchanged.
+template <typename Input, WeightKind Kind, bool Staged>
 __global__ __launch_bounds__(32U * kExactWaves) void exact_batched_expert_projection_kernel(
     ExactAddr<const Input> input, std::uint32_t top_k,
     const void* weights, std::uint32_t width, std::uint32_t outputs,
     const std::uint32_t* offsets, const std::uint32_t* pairs,
     ExactAddr<float> out, std::uint32_t out_offset, const std::uint32_t* status) {
+    static_assert(kExactOut == 4U, "the staged strip holds one float4 per feature");
+    extern __shared__ float4 exact_strip[];
     if (*status != 0U) return;
     const auto expert = static_cast<std::uint32_t>(blockIdx.y);
     const auto o0 = static_cast<std::uint32_t>(blockIdx.x) * kExactOut;
     const auto lane = static_cast<std::uint32_t>(threadIdx.x) % 32U, wave = static_cast<std::uint32_t>(threadIdx.x) / 32U;
     const auto begin = offsets[expert], end = offsets[expert + 1U];
+    const auto row0 = static_cast<std::uint64_t>(expert) * outputs + o0;
+    if constexpr (Staged) {
+        if (begin == end) return;   // block-uniform: no thread reaches the barrier
+        for (auto f = static_cast<std::uint32_t>(threadIdx.x); f < width; f += 32U * kExactWaves)
+            exact_strip[f] = make_float4(load_weight<Kind>(weights, width, row0, f),
+                load_weight<Kind>(weights, width, row0 + 1U, f), load_weight<Kind>(weights, width, row0 + 2U, f),
+                load_weight<Kind>(weights, width, row0 + 3U, f));
+        __syncthreads();
+    }
     for (auto tile = begin + wave * kExactPairs; tile < end; tile += kExactWaves * kExactPairs) {
         std::uint32_t pair[kExactPairs];
         const Input* in[kExactPairs];
@@ -64,9 +78,13 @@ __global__ __launch_bounds__(32U * kExactWaves) void exact_batched_expert_projec
                 const auto feature = i + 32U * j + lane;
                 if (feature >= width) continue;
                 float w[kExactOut];
+                if constexpr (Staged) {
+                    const float4 s = exact_strip[feature];
+                    w[0] = s.x; w[1] = s.y; w[2] = s.z; w[3] = s.w;
+                } else {
 #pragma unroll
-                for (std::uint32_t o = 0; o < kExactOut; ++o)
-                    w[o] = load_weight<Kind>(weights, width, static_cast<std::uint64_t>(expert) * outputs + o0 + o, feature);
+                    for (std::uint32_t o = 0; o < kExactOut; ++o) w[o] = load_weight<Kind>(weights, width, row0 + o, feature);
+                }
 #pragma unroll
                 for (std::uint32_t q = 0; q < kExactPairs; ++q) {
                     const float a = load_expert_activation<Kind>(in[q], feature);

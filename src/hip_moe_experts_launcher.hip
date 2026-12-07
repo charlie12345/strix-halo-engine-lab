@@ -1179,7 +1179,8 @@ void launch_typed(
 //    in-register adds v[j] = v[j] + v[j + stride / 32]; stride 16 .. 1 are s = s + shfl_down(s, stride): the same
 //    operands in the same operand order as scratch[t] += scratch[t + stride], stage by stage (ExactTreeOrder test).
 //  - A wave keeps ExactOut outputs x ExactPairs (row, slot) pairs of one expert in registers, so each weight is
-//    dequantised once per pair tile (load_weight<Kind>, the serial function) and read from DRAM once per expert.
+//    dequantised (load_weight<Kind>, the serial function) once per block into an LDS strip when the strip fits
+//    (moe_core::exact_grouped_strip_lds_bytes), else once per pair tile; read from DRAM once per expert either way.
 //  - Activation: batched_routed_activation_kernel (the serial expression) on per-pair [gate | up] slots.
 //  - Merge: per row acc = acc + dot * route_weight in slot order 0..k-1 from +0, then store_activation: the serial
 //    accumulation chain and commit.
@@ -1240,8 +1241,18 @@ template <typename In>
 void exact_grouped_project(WeightKind kind, ExactAddr<const In> input, std::uint32_t K, std::uint32_t E, const void* w,
     std::uint32_t width, std::uint32_t outs, const std::uint32_t* offsets, const std::uint32_t* pairs, ExactAddr<float> out,
     std::uint32_t out_offset, const std::uint32_t* status, hipStream_t stream) {
-#define STRIX_EXACT_CASE(kind_name) STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_batched_expert_projection_kernel<In, WeightKind::kind_name>), \
-    dim3(outs / kExactOut, E), dim3(32U * kExactWaves), 0, stream, input, K, w, width, outs, offsets, pairs, out, out_offset, status)
+    // Strip in LDS when it fits the plan budget (moe_core::exact_grouped_strip_lds_bytes), else the per-tile decode.
+    const auto strip = static_cast<unsigned>(moe_core::exact_grouped_strip_lds_bytes(width, kExactOut));
+#define STRIX_EXACT_CASE(kind_name) \
+    if (strip != 0U) { \
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_batched_expert_projection_kernel<In, WeightKind::kind_name, true>), \
+            dim3(outs / kExactOut, E), dim3(32U * kExactWaves), strip, stream, input, K, w, width, outs, offsets, pairs, out, \
+            out_offset, status); \
+    } else { \
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_batched_expert_projection_kernel<In, WeightKind::kind_name, false>), \
+            dim3(outs / kExactOut, E), dim3(32U * kExactWaves), 0, stream, input, K, w, width, outs, offsets, pairs, out, \
+            out_offset, status); \
+    }
     switch (kind) {
     case WeightKind::f32: STRIX_EXACT_CASE(f32); break;
     case WeightKind::f16: STRIX_EXACT_CASE(f16); break;

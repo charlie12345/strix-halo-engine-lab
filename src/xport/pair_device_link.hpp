@@ -70,6 +70,9 @@ public:
     // Use the host channel before a pipe starts consuming its control stream.
     void exchange_control(std::span<const std::byte> out, std::span<std::byte> in) { transport().exchange(out, in); }
     void abort(const std::string& why) { if (comm_) comm_->cancel_pending(why); else host_->abort(why); }
+    // Every byte of send() / receive() is checked below this link (dist::Transport::verifies_delivery, the usb4
+    // integrity links): a pipe on it skips its own host piece CRC (PipeOptions::delivery_verified).
+    [[nodiscard]] bool verifies_delivery() { return transport().verifies_delivery(); }
     // After the pipe joined: retires what the device route still holds and prints the link's byte receipt.
     void finish() {
         if (!comm_) return;

@@ -459,6 +459,9 @@ PrefillStats prefill_two_stage(const Placement& p, std::span<const std::uint32_t
     if (p.stages() != 2U) throw std::invalid_argument("layer pipeline: prefill_two_stage needs two stages");
     const auto count = windows(prompt.size(), width, tail_rows).size();
     options.validate = validator(identity, count, p.cuts.at(1), width + tail_rows, ops.row_bytes);
+    // A link that checks every delivered byte itself (usb4 integrity, in-process): no second host piece CRC.
+    if constexpr (requires { link.verifies_delivery(); })
+        options.delivery_verified = options.delivery_verified || link.verifies_delivery();
     const auto pipe = std::make_unique<Pipe>(
         p.stage, count, [&link](std::span<const std::byte> d) { link.send(d); },
         [&link](std::span<std::byte> d) { link.receive(d); },

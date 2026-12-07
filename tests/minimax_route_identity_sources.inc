@@ -15,7 +15,7 @@
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0x997404365e785b25ULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
-{"cmake/StrixSession.cmake", 0x7da9e10e2dec580bULL},
+{"cmake/StrixSession.cmake", 0x4ecb93e480e4b274ULL},
 {"include/strix/bp_codec.hpp", 0x879520c3a673e0acULL},
 {"include/strix/dist/block_partials.hpp", 0x7ada29875058b1dfULL},
 {"include/strix/dist/deadline.hpp", 0x45de81206e68f8d8ULL},

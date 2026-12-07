@@ -1982,7 +1982,18 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
     const auto run = [&](sv::ServeShell shell, std::ostream& out, std::ostream& error) {
         std::vector<char*> argv;
         for (auto& arg : strings) argv.push_back(arg.data());
-        return sv::run(static_cast<int>(argv.size()), argv.data(), factories, out, error, shell);
+        // A served TURBO run on HIP binds turbo-wide as its tier default (Preset::tier_default) and exports the members
+        // to the process, as a server process does once; restore them so the next tier's wiring in this test process
+        // starts from the same environment.
+        std::vector<std::pair<std::string, std::optional<std::string>>> saved;
+        for (const auto& member : mini::mini_serve_preset::kTurboWideMembers) {
+            const std::string name(member.env);
+            const char* value = std::getenv(name.c_str());
+            saved.emplace_back(name, value ? std::optional<std::string>(value) : std::nullopt);
+        }
+        const auto rc = sv::run(static_cast<int>(argv.size()), argv.data(), factories, out, error, shell);
+        for (const auto& [name, value] : saved) set_env(name.c_str(), value ? value->c_str() : nullptr);
+        return rc;
     };
     const auto inspect = [&] {
         std::ostringstream out, error;

@@ -5,7 +5,9 @@
 // cold recompute); the other slots proceed. Never wrong output: unproven means refused with a reason.
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -192,37 +194,70 @@ struct TwoPhaseRestoreResult {
     std::vector<RestoreOutcome> outcome;
     unsigned fences=0;
     bool indeterminate=false;
+    // First exception thrown by issue/cancelled/commit/rollback. The driver never leaves with copies in flight: it
+    // stops issuing, fences what was issued, rolls back every written member and returns; the caller retires through
+    // its fatal path (rethrow) after handling `indeterminate`.
+    std::exception_ptr fatal;
 };
 // issue(i)->bool (false: failed, copies may be in flight), cancelled(i)->bool, fence()->bool, commit(i)->bool,
 // rollback(i,outcome) (called after the fence, only for a member whose destination may have been written).
+// Every exit after an issue passes the fence (also when a callback throws): no destination or pinned source is
+// released while a copy of this cohort may still run.
 template<class Issue,class Cancelled,class Fence,class Commit,class Rollback>
 TwoPhaseRestoreResult execute_two_phase_restore(std::size_t members,Issue&& issue,Cancelled&& cancelled,Fence&& fence,
     Commit&& commit,Rollback&& rollback) {
     TwoPhaseRestoreResult result;
     result.outcome.assign(members,RestoreOutcome::restored);
     std::vector<char> issued(members,0);
-    for(std::size_t i=0;i<members;++i) {
-        if(cancelled(i)) {result.outcome[i]=RestoreOutcome::cancelled_before_issue;continue;}
-        issued[i]=1;
-        if(!issue(i)) result.outcome[i]=RestoreOutcome::issue_failed;
+    // A throw abandons the cohort: written members roll back after the fence, unissued members never issue.
+    const auto abandon=[&](std::size_t failed,RestoreOutcome failed_outcome) {
+        result.fatal=std::current_exception();
+        for(std::size_t j=0;j<members;++j) {
+            auto& o=result.outcome[j];
+            if(j==failed) o=failed_outcome;
+            else if(o==RestoreOutcome::restored) o=issued[j]?RestoreOutcome::cancelled_after_issue:RestoreOutcome::cancelled_before_issue;
+        }
+    };
+    std::size_t next=0;
+    try {
+        for(;next<members;++next) {
+            if(cancelled(next)) {result.outcome[next]=RestoreOutcome::cancelled_before_issue;continue;}
+            issued[next]=1;
+            if(!issue(next)) result.outcome[next]=RestoreOutcome::issue_failed;
+        }
+    } catch(...) {
+        abandon(next,issued[next]?RestoreOutcome::issue_failed:RestoreOutcome::cancelled_before_issue);
     }
     if(std::find(issued.begin(),issued.end(),char{1})!=issued.end()) {
         ++result.fences;
-        if(!fence()) {
+        bool fenced=false;
+        try {fenced=fence();} catch(...) {if(!result.fatal) result.fatal=std::current_exception();}
+        if(!fenced) {
             result.indeterminate=true;
             for(std::size_t i=0;i<members;++i) if(issued[i]) result.outcome[i]=RestoreOutcome::fence_failed;
             return result;
         }
     }
-    for(std::size_t i=0;i<members;++i) {
-        if(result.outcome[i]!=RestoreOutcome::restored) continue;
-        if(cancelled(i)) result.outcome[i]=RestoreOutcome::cancelled_after_issue;
-        else if(!commit(i)) result.outcome[i]=RestoreOutcome::commit_failed;
+    if(!result.fatal) {
+        std::size_t i=0;
+        try {
+            for(;i<members;++i) {
+                if(result.outcome[i]!=RestoreOutcome::restored) continue;
+                if(cancelled(i)) result.outcome[i]=RestoreOutcome::cancelled_after_issue;
+                else if(!commit(i)) result.outcome[i]=RestoreOutcome::commit_failed;
+            }
+        } catch(...) {
+            // Members before i committed; i and the rest roll back. The copies were fenced above.
+            const auto committed=std::vector<RestoreOutcome>(result.outcome.begin(),result.outcome.begin()+static_cast<std::ptrdiff_t>(i));
+            abandon(i,RestoreOutcome::commit_failed);
+            std::copy(committed.begin(),committed.end(),result.outcome.begin());
+        }
     }
     for(std::size_t i=0;i<members;++i) {
         const auto o=result.outcome[i];
-        if(o==RestoreOutcome::issue_failed || o==RestoreOutcome::commit_failed || o==RestoreOutcome::cancelled_after_issue)
-            rollback(i,o);
+        if(o==RestoreOutcome::issue_failed || o==RestoreOutcome::commit_failed || o==RestoreOutcome::cancelled_after_issue) {
+            try {rollback(i,o);} catch(...) {if(!result.fatal) result.fatal=std::current_exception();}
+        }
     }
     return result;
 }

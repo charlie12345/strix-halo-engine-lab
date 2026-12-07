@@ -862,7 +862,7 @@ public:
     // write). Phase 2: every admitted member's H2D copies are issued on the first pending member's stream, ONE fence,
     // then each member commits (predictor frontier last). A member failing or cancelled rolls back alone and
     // recomputes cold; a fence failure retires every issued destination (poisoned sessions, payloads quarantined)
-    // and is fatal.
+    // and is fatal. Any exit, also a fatal error thrown by a later member, passes the one fence first (the driver).
     static void begin_cohort(std::span<CohortMember> members) {
         std::vector<CohortMember*> pending;
         for (auto& m : members) {
@@ -916,6 +916,9 @@ public:
                 m.cache->certificate_decline(PrefixCertificateDecline::prefix_restore_failed_recompute);
             }
         }
+        // A fatal (issue/commit of any member) reached here only after the cohort fence drained every issued copy, or
+        // after its failure quarantined the pinned payloads above: rethrow it to the caller's fatal path.
+        if (result.fatal) std::rethrow_exception(result.fatal);
         if (result.indeterminate) throw PrefixCaptureHipError(hipErrorUnknown, "prefix cohort restore completion");
     }
     // Phase-1 cancel: drops the deferred restore and releases only this slot's ticket (no device write happened).

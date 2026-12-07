@@ -1924,6 +1924,8 @@ public:
             for (auto* member : members)
                 if (member->prefill && member->prefill->lookup_deferred()) {
                     cohort.push_back(member->prefill->cohort_member());
+                    // The two-phase driver polls it before issue and after the fence (a cancelled slot rolls back alone).
+                    cohort.back().cancelled=[member] {return cancel_requested(*member);};
                     deferred.push_back(member);
                 }
             if (!cohort.empty()) {

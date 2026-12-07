@@ -1385,6 +1385,30 @@ void cohort_two_phase_tests() {
             std::none_of(log.begin(),log.end(),[](const auto& e){return e[0]=='c' || e[0]=='r';}),"driver: fence failure commits and rolls back nothing");
         require(execute_two_phase_restore(0,[](std::size_t){return true;},[](std::size_t){return false;},[]{return true;},
             [](std::size_t){return true;},[](std::size_t,RestoreOutcome){}).fences==0,"driver: empty cohort takes no fence");
+        // Every exit passes the fence (cx-revcache4 H3): a throw in member k>0 with earlier copies in flight.
+        const auto throwing=[&](bool fence_ok,std::size_t throw_issue,std::size_t throw_commit) {
+            log.clear();
+            return execute_two_phase_restore(4,
+                [&](std::size_t i){log.push_back("i"+std::to_string(i));if(i==throw_issue) throw std::runtime_error("fatal issue");return true;},
+                [](std::size_t){return false;},
+                [&]{log.push_back("F");return fence_ok;},
+                [&](std::size_t i){log.push_back("c"+std::to_string(i));if(i==throw_commit) throw std::runtime_error("fatal commit");return true;},
+                [&](std::size_t i,RestoreOutcome){log.push_back("r"+std::to_string(i));});
+        };
+        r=throwing(true,1,9);
+        require(r.fatal && r.fences==1 && !r.indeterminate && log==std::vector<std::string>{"i0","i1","F","r0","r1"} &&
+            r.outcome[0]==RestoreOutcome::cancelled_after_issue && r.outcome[1]==RestoreOutcome::issue_failed &&
+            r.outcome[2]==RestoreOutcome::cancelled_before_issue && r.outcome[3]==RestoreOutcome::cancelled_before_issue,
+            "driver: an issue fatal in member 1 stops issuing, fences member 0's copies, rolls both back, returns the fatal");
+        r=throwing(false,1,9);
+        require(r.fatal && r.fences==1 && r.indeterminate && log==std::vector<std::string>{"i0","i1","F"} &&
+            r.outcome[0]==RestoreOutcome::fence_failed && r.outcome[1]==RestoreOutcome::fence_failed &&
+            r.outcome[2]==RestoreOutcome::cancelled_before_issue,"driver: issue fatal + failed fence is indeterminate, nothing rolled back");
+        r=throwing(true,9,2);
+        require(r.fatal && r.fences==1 && log==std::vector<std::string>{"i0","i1","i2","i3","F","c0","c1","c2","r2","r3"} &&
+            r.outcome[0]==RestoreOutcome::restored && r.outcome[1]==RestoreOutcome::restored &&
+            r.outcome[2]==RestoreOutcome::commit_failed && r.outcome[3]==RestoreOutcome::cancelled_after_issue,
+            "driver: a commit fatal keeps committed members, rolls the thrower and the rest back after the fence");
     }
     snapshot_shim=true;drain_error=copy_error=hipSuccess;queued=false;copies_before_failure=UINT_MAX;
     const auto producer=reinterpret_cast<hipStream_t>(2),predictor=reinterpret_cast<hipStream_t>(3);
@@ -1531,6 +1555,23 @@ void cohort_two_phase_tests() {
         require(fatal && PrefixDmaQuarantine::count.load()==q0+2U && !a.frontier && !b.frontier && !a.reset && !b.reset &&
             a.session.health==SerialSessionHealth::poisoned && b.session.health==SerialSessionHealth::poisoned && cohort->held()==0,
             "a failed cohort fence is fatal: nothing committed or recomputed, owners quarantined");
+    }
+    {   // Fatal in the 2nd member with the 1st member's copies pending (cx-revcache4 H3), real lifecycle: the driver
+        // stops issuing, takes the cohort fence BEFORE the fatal leaves begin_cohort, rolls the 1st slot back alone, and
+        // the 2nd never writes. Injected through the 2nd member's cancellation poll (the bridge wires it per slot).
+        cohort=std::make_shared<GroupedRestoreLedger>();
+        Slot a,b;make(a,1,batch);make(b,2,batch);
+        std::vector<HipPrefixStateCacheSession::CohortMember> m{member(a),member(b)};
+        unsigned polls=0;
+        m[1].cancelled=[&]() -> bool {if(polls++==0) throw PrefixCaptureHipError(hipErrorUnknown,"injected member fatal");return false;};
+        const auto waits0=waits,copies0=copies;const auto q0=PrefixDmaQuarantine::count.load();
+        bool fatal=false;
+        try {HipPrefixStateCacheSession::begin_cohort(m);} catch(const PrefixCacheFatalError&) {fatal=true;}
+        require(fatal && waits-waits0==1 && copies-copies0==per_member,"a member fatal still fences the issued copies once");
+        require(m[0].outcome==RestoreOutcome::cancelled_after_issue && a.reset && cold_clean(a) && !a.cache->holds_restore_ticket() &&
+            m[1].outcome==RestoreOutcome::cancelled_before_issue && !b.reset && cold_clean(b) && !b.cache->holds_restore_ticket() &&
+            cohort->held()==0 && PrefixDmaQuarantine::count.load()==q0,
+            "after a member fatal the issued slot rolls back after the fence, the other wrote nothing, no ticket or quarantine left");
     }
     operations.clear();snapshot_shim=false;
 }

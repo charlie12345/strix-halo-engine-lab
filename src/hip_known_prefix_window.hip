@@ -2345,6 +2345,10 @@ struct HipKnownPrefixWindow::Impl {
                 if (!shared_wide_rows(shared_config) || !shared_wide_rows(shared_fallback))
                     return exact_wide ? "shared: dense F16 form" : "shared: no exact wide rows (exact batch off or lossy copy registered)";
                 break;
+            case KnownWindowStepMode::routed_expert_union:
+                // a chunk of one owner's width runs the experts on its primary; a wider step only through the round union
+                if (const char* moe = moe_union_gap(routed_config, routed_config)) return moe;
+                break;
             case KnownWindowStepMode::hyper_mix_rows:
                 // the lane-chain configuration (the one hyper_for selects for lane-chain rows): split-K needs the
                 // lane-chain output; the exact rows without split-K run wide as 8-row window launches
@@ -2358,10 +2362,18 @@ struct HipKnownPrefixWindow::Impl {
     }
     // Expert rows from all chunks share one CSR, including small rounds split
     // by window shape or by the availability of an idle primary.
+    // Whether a window's routed experts can join a cohort round union (cohort_round_union): null when they can, else the
+    // first condition that keeps them per chunk owner (a step wider than one owner then runs them once per member).
+    static const char* moe_union_gap(const HipMoeExpertsLauncherConfig& lead, const HipMoeExpertsLauncherConfig& c) {
+        if (!cohort_grouped_moe_enabled() || !cohort_wide_enabled("moe")) return "moe: grouped cohort MoE off";
+        const bool exact = known_window_exact_batch_enabled() && moe_exact_window_rows_profile(lead);
+        if (exact ? !c.wave_rows || !moe_exact_window_rows_profile(c) : !(c.a8_down_q51 || c.a8_down_q80))
+            return exact ? "moe: exact union needs the wave rows profile" : "moe: union needs the A8 down (Q5_1 / Q8_0)";
+        return nullptr;
+    }
     static std::optional<serve::CohortRowOrder> cohort_round_union(std::span<CohortMember> members, std::size_t chunks,
                                                                  std::uint32_t row_limit) {
-        if (!cohort_grouped_moe_enabled() || !cohort_wide_enabled("moe") || members.size() > kCohortOperatorMaxSessions) return {};
-        if (members.size() < 2U) return {};
+        if (members.size() < 2U || members.size() > kCohortOperatorMaxSessions) return {};
         const auto& lead = members.front().impl->routed_config;
         const bool exact = known_window_exact_batch_enabled() && moe_exact_window_rows_profile(lead);
         std::array<serve::CohortRowPrefix, kCohortOperatorMaxSessions> windows{};
@@ -2370,8 +2382,7 @@ struct HipKnownPrefixWindow::Impl {
             const auto& m = members[k];
             const auto& c = m.impl->routed_config;
             if (!m.impl->window.routed_expert_union_steps || m.impl->active_rows) return {};
-            if (exact ? !c.wave_rows || !moe_exact_window_rows_profile(c) :
-                       !(c.a8_down_q51 || c.a8_down_q80)) return {};
+            if (moe_union_gap(lead, c)) return {};
             const auto rows = m.impl->logical_rows();
             windows[k] = {rows, m.active_rows ? m.active_rows : rows};
             total += rows;

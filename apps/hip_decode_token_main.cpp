@@ -1,4 +1,5 @@
 #include "strix/lowprec/capability.hpp"
+#include "strix/profile/decline.hpp"
 #include "strix/q4k_a8_runtime.hpp"
 #include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "strix/qwen/prefill_allocation.hpp"
@@ -2428,8 +2429,10 @@ static int run_decode_entry(
         if (decision.fp32())
             catalog_config.residual_precision = {strix::HipActivationStorage::fp32, true};
         else
-            std::cerr << "decode_f32_residual declined on " << decision.route << ": " << decision.reason
-                      << " keeps the canonical BF16 streams\n";
+            strix::profile::record_decline({"decode_f32_residual", "1", "0", strix::profile::DeclineOrigin::conflict, {},
+                                            "route " + std::string(decision.route) + ": " + std::string(decision.reason) +
+                                                " keeps the canonical BF16 streams"},
+                                           std::cerr);
     }
     catalog_config.arithmetic_stats = hyper_arithmetic_stats;
     binding_request.prefetch_hc_projection_next_tile = options.prefetch_hc_projection_next_tile;

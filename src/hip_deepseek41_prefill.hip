@@ -1,5 +1,7 @@
 #include "strix/ds41_exact_flags.hpp"
+#include "strix/profile/decline.hpp"
 #include <cassert>
+#include <iostream>
 #include "strix/ds41_dense_geometry.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/pinned_host.hpp"

@@ -6,6 +6,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/levers.hpp"
 #include "strix/profile/all_on_engaged.hpp"
+#include "strix/profile/decline.hpp"
 #include <iostream>
 #include "strix/hip_qwen_dpp_reduce.hpp"
 #include "core/ordered_reduce.hpp"
@@ -3653,8 +3654,9 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
                 first = total;
             } else if (bf16_pair) {
                 static const bool declined = [] {
-                    std::fprintf(stderr, "qpf2k ple rows f16 declined: BF16 key/value shape or operands outside the tall GEMM plan\n");
-                    return true;
+                    return strix::profile::record_decline({"ple_rows_f16", "1", "0", strix::profile::DeclineOrigin::backend, {},
+                                                           "qpf2k: BF16 key/value shape or operands outside the tall GEMM plan"},
+                                                          std::cerr);
                 }();
                 (void)declined;
             } else if (!wide || !batch || qpf2k::suppressed(qpf2k::Item::ple_batch))

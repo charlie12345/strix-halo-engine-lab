@@ -45,7 +45,9 @@ inline void decline_once(const char* reason) {
     static std::set<std::string> seen;
     const std::lock_guard lock(m);
     if (seen.insert(reason).second)
-        std::fprintf(stderr, "ds41 prefill: STRIX_MOE_EXPERT_GEMM=w4a4 declined, incumbent routed experts kept: %s\n", reason);
+        ::strix::profile::record_decline({"STRIX_MOE_EXPERT_GEMM", "w4a4", "incumbent routed experts",
+                                          ::strix::profile::DeclineOrigin::backend, {}, std::string("ds41 prefill: ") + reason},
+                                         std::cerr);
 }
 
 // DS41's clamped SwiGLU, the FP path's own expression (strix::ds41::swiglu_clamped).

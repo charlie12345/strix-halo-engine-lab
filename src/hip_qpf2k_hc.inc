@@ -391,8 +391,10 @@ void qpf2k_hc_up_copy_reserve() {
     if (!qpf2k_hc_upcopy() || !qpf2k_hc_up_copy_setup()) return;
     const auto bytes = qpf2k_hc_up_copy_capacity(HcPromptGeometries{});
     if (!qpf2k_hc_up_copy_pool().get(bytes, "HC up-weight copy scratch", true, false, true)) {
-        std::fprintf(stderr, "qpf2k HC up copy scratch: setup reservation of %llu bytes declined (out of memory)\n",
-            static_cast<unsigned long long>(bytes));
+        strix::profile::record_decline({"STRIX_QPF2K_HC_UPCOPY_SETUP", "1", "0", strix::profile::DeclineOrigin::memory, {},
+                                        "HC up copy scratch: setup reservation of " + std::to_string(bytes) +
+                                            " bytes (out of memory)"},
+                                       std::cerr);
         return;
     }
     if (qpf2k_hc_up_copy_counters[0].exchange(bytes) != bytes)
@@ -421,6 +423,11 @@ const void* qpf2k_hc_up_copy(const void* up, std::uint64_t bytes, std::uint32_t 
             qpf2k_hc_up_copy_counters[2].fetch_add(us);
             std::fprintf(stderr, "qpf2k HC up copy scratch: first-use allocation of %llu bytes %s in %llu us (rows %u)\n",
                 static_cast<unsigned long long>(capacity), ok ? "done" : "declined", static_cast<unsigned long long>(us), rows);
+            if (!ok)
+                strix::profile::record_decline({"STRIX_QPF2K_HC_UPCOPY", "1", "0", strix::profile::DeclineOrigin::memory, {},
+                                                "HC up copy scratch: first-use allocation of " + std::to_string(capacity) +
+                                                    " bytes failed"},
+                                               std::cerr);
         }
         copy = pool.reserved(bytes);
         if (!copy) {

@@ -19,6 +19,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/levers.hpp"
 #include "strix/profile/all_on_engaged.hpp"
+#include "strix/profile/decline.hpp"
 #include <iostream>
 #include "strix/hip_qwen_dpp_reduce.hpp"
 #include "strix/spec/mtp/hip_mtp_fast_draft.hpp"
@@ -6939,7 +6940,9 @@ std::shared_ptr<const HipHcDownBank> prepare_hyper_mix_down_i8(const ExecutionRu
         using Layout = hc::DownI8Layout<G>;
         const auto reserve_activations = [&] {
             if (hcw_down_i8_pool().get(Layout::activation_bytes(rows), "HC down A8 input", true, false, true)) return true;
-            std::fprintf(stderr, "hc-down-q8-a8-k32-v1 scratch declined: out of memory\n");
+            strix::profile::record_decline({"hc-down-q8-a8-k32-v1", "1", "0", strix::profile::DeclineOrigin::memory, {},
+                                            "HC down A8 input scratch: out of memory"},
+                                           std::cerr);
             return false;
         };
         if (ready) {
@@ -6969,8 +6972,9 @@ std::shared_ptr<const HipHcDownBank> prepare_hyper_mix_down_i8(const ExecutionRu
         const auto bytes = Layout::bank_bytes * sources.size();
         const auto status = hipMalloc(&allocation, bytes);
         if (status == hipErrorOutOfMemory) {
-            std::fprintf(stderr, "hc-down-q8-a8-k32-v1 bank declined: allocation of %llu bytes failed\n",
-                static_cast<unsigned long long>(bytes));
+            strix::profile::record_decline({"hc-down-q8-a8-k32-v1", "1", "0", strix::profile::DeclineOrigin::memory, {},
+                                            "bank allocation of " + std::to_string(bytes) + " bytes failed"},
+                                           std::cerr);
             return;
         }
         check_hip(status, "allocate HC down Q8 bank");

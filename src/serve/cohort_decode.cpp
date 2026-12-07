@@ -4817,8 +4817,11 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         // acceptance caps only when spending a quote on live text.
         // A forced fixed depth keeps its K rows (trim=off), so the acceptance cap does not shrink it either; nor does
         // an explicitly requested fixed served round (STRIX_SERVE_FIXED_DEPTH "1" or a program band). The engine's
-        // own band keeps the trim it was measured with.
-        if (!startup_trial && !FixedServeDepth::bypasses_trim(fixed_serve) &&!l.request.selection && spec::draft::forced_fixed_depth() == 0U)
+        // own band keeps the trim it was measured with. A fixed wide round (STRIX_SERVE_FIXED_ROUND) pays its padded
+        // bucket whole, so its lanes keep the full depth too (FixedSpecRound::keeps_full_depth).
+        if (!startup_trial && !FixedServeDepth::bypasses_trim(fixed_serve) &&
+            !FixedSpecRound::keeps_full_depth(wide_round) && !l.request.selection &&
+            spec::draft::forced_fixed_depth() == 0U)
             rooms[k] = lane_speculation.adaptive_draft.depth(rooms[k], live_lanes, l.adaptive_acceptance,
                                                              &adaptive_ledger_);
         if (wide_round) rooms[k] = std::min(rooms[k], round.wide_verify.draft_room(l.position));

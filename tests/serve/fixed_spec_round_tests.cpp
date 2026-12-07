@@ -464,6 +464,38 @@ void rounds_match_plain() {
             "the cancelled lane stops committing");
 }
 
+// A fixed wide round keeps every lane's full depth against the per-lane acceptance trim (its padded bucket is verified
+// whole); narrow rounds of the same process and every inactive state (EXACT, HIP, unset, packed regime) keep the trim.
+void full_depth_bypass() {
+    using strix::serve::FixedRoundArm;
+    constexpr auto fast = FixedSpecRound::resolve(true, Name::fast, false);
+    constexpr auto turbo = FixedSpecRound::resolve(true, Name::turbo, false);
+    static_assert(FixedSpecRound::keeps_full_depth(fast, true));
+    static_assert(FixedSpecRound::keeps_full_depth(turbo, true));
+    static_assert(!FixedSpecRound::keeps_full_depth(fast, false), "a narrow round keeps the trim");
+    static_assert(!FixedSpecRound::keeps_full_depth(FixedSpecRound::resolve(true, Name::standard, false), true),
+                  "EXACT keeps the trim");
+    static_assert(!FixedSpecRound::keeps_full_depth(FixedSpecRound::resolve(true, Name::fast, true), true),
+                  "HIP keeps the trim");
+    static_assert(!FixedSpecRound::keeps_full_depth(FixedSpecRound::resolve(false, Name::fast, false), true),
+                  "unset keeps the trim");
+    static_assert(!FixedSpecRound::keeps_full_depth(FixedSpecRound::resolve(true, Name::fast, false, false), true),
+                  "packed regime keeps the trim");
+    // The process-wide overload reads the bound state: both arms ("1" and "shape") bypass on a wide round.
+    auto& bound = FixedSpecRound::bound_state();
+    const auto saved = bound;
+    for (const auto chosen : {FixedRoundArm::composed, FixedRoundArm::shape}) {
+        (void)FixedSpecRound::bind(chosen, Name::fast, false, nullptr);
+        require(FixedSpecRound::keeps_full_depth(true), "bound arm keeps the full depth on a wide round");
+        require(!FixedSpecRound::keeps_full_depth(false), "bound arm keeps the trim on a narrow round");
+    }
+    (void)FixedSpecRound::bind(FixedRoundArm::composed, Name::standard, false, nullptr);
+    require(!FixedSpecRound::keeps_full_depth(true), "EXACT process keeps the trim");
+    (void)FixedSpecRound::bind(FixedRoundArm::off, Name::fast, false, nullptr);
+    require(!FixedSpecRound::keeps_full_depth(true), "unrequested process keeps the trim");
+    bound = saved;
+}
+
 } // namespace
 
 int main() {
@@ -476,6 +508,7 @@ int main() {
     capture();
     accept_prefixes();
     rounds_match_plain();
+    full_depth_bypass();
     if (failures != 0) {
         std::fprintf(stderr, "fixed_spec_round_tests: %d failure(s)\n", failures);
         return 1;

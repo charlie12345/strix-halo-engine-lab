@@ -256,6 +256,15 @@ struct FixedSpecRound {
     [[nodiscard]] static bool active() noexcept { return bound_state().active; }
     // The bound shape arm: a padded wide round needs a captured shape (capture() above), else it runs narrow.
     [[nodiscard]] static bool shape_guard() noexcept { return bound_state().arm == FixedRoundArm::shape; }
+    // A fixed wide round verifies its whole padded bucket (lanes x lane_rows) every round, so every lane keeps the
+    // full depth against the per-lane acceptance trim (the reference rule; FixedServeDepth::bypasses_trim grants a
+    // named band the same). Narrow rounds of the same process, and every inactive process, keep the trim.
+    [[nodiscard]] static constexpr bool keeps_full_depth(const State& state, bool wide_round) noexcept {
+        return wide_round && state.active;
+    }
+    [[nodiscard]] static bool keeps_full_depth(bool wide_round) noexcept {
+        return keeps_full_depth(bound_state(), wide_round);
+    }
 
     // The implied default of a composed switch for a process of this tier.
     [[nodiscard]] static bool implied(profile::Name tier) noexcept {

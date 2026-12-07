@@ -55,6 +55,12 @@ public:
         if (selector_.size() == 0) return {};
         return choose(anchor, position, k, nullptr, forced);
     }
+    bool enqueue_model_proposal(const strix::serve::CohortProposal& lane) override {
+        return !drafts_.empty() && drafts_.front()->enqueue_model_proposal(lane);
+    }
+    RoundProposal finish_proposal() override {
+        return drafts_.front()->finish_proposal();
+    }
     void attach(StreamState& state) override {
         for (auto& draft : drafts_) draft->attach(state);
     }

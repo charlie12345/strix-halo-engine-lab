@@ -55,8 +55,8 @@ struct CohortParts {
     std::unique_ptr<Gemma4Cohort> backend;
     strix::serve::CohortConfig config;
 };
-CohortParts cohort_parts(Backend& backend,DraftFactory drafts,std::size_t slots) {
-    auto decoder=std::make_unique<Gemma4CohortDecoder>(backend,std::move(drafts));
+CohortParts cohort_parts(Backend& backend,DraftFactory drafts,std::size_t slots,std::uint32_t draft_k) {
+    auto decoder=std::make_unique<Gemma4CohortDecoder>(backend,std::move(drafts),draft_k);
     auto config=cohort_config(backend,*decoder);
     const auto lanes=std::uint32_t(slots);
     return {std::make_unique<Gemma4Cohort>(std::move(decoder),backend.config().max_positions,
@@ -106,6 +106,8 @@ class CohortService final : public strix::serve::SessionService {
             if(cohort_extra)cohort_extra(out);
             out.set("identity",*effective_config(*assets_.backend,settings_.options.request,bool(assets_.drafts)).find("decode_identity"));
             out.set("serve_route",Json("cohort"));
+            out.set("draft_window_max",std::uint64_t(parts_.config.max_draft));
+            out.set("draft_multi_lane",parts_.config.lane_speculation.batch_verify);
         };
         c.validate_request=[this](const HttpRequest&,const Json& body) {
             if(const auto* m=body.find("model"); m && m->is_string() && m->as_string()!=model_)
@@ -150,7 +152,7 @@ class CohortService final : public strix::serve::SessionService {
 public:
     CohortService(const ServePreparation& p,SessionAssets assets)
         :assets_(std::move(assets)),settings_(p),adapter_(assets_.tokenizer),
-         parts_(cohort_parts(*assets_.backend,assets_.drafts,serve_slots(p.deployment_slots))),
+         parts_(cohort_parts(*assets_.backend,assets_.drafts,serve_slots(p.deployment_slots, true),p.options.request.draft_k)),
          cohort_(queue_,*parts_.backend,parts_.config,hooks()),
          api_(api_config(),strix::serve::ApiTokenizerBinding(gemma4::serve::api_tokenizer(assets_.tokenizer)),queue_,
               parts_.backend->max_positions(),parts_.backend->supports_final_logits()) {
@@ -227,7 +229,8 @@ void install_session_service(strix::serve::ServiceFactories& factories,SessionAs
 #ifdef STRIX_G4_COHORT_SERVICE
         if (family.cohort) return make_cohort_service(p, std::move(assets), family.prompt_u32);
 #endif
-        if (!family.explicit_route && strix::env_flag_default_off("STRIX_G4_SERVE_COHORT"))
+        if (!family.explicit_route && !(assets.backend->uses_packed_serve() && assets.drafts) &&
+            strix::env_flag_default_off("STRIX_G4_SERVE_COHORT"))
             return std::make_unique<CohortService>(p, std::move(assets));
         return std::make_unique<Service>(p,std::move(assets));};
     factories.install("gemma4",std::move(f));

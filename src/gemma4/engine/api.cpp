@@ -3,6 +3,7 @@
 #include "strix/serve/request_fields.hpp"
 #include "native_memory.hpp"
 #include "session_engine.hpp"
+#include "cohort_decoder.hpp"
 #include "cohort_slots.hpp"
 #include "strix/serve/cohort_session.hpp"
 #include "gemma4/features/features.hpp"
@@ -173,25 +174,33 @@ struct Api::Impl {
     std::unique_ptr<SessionEngine> session_engine;
     std::unique_ptr<strix::serve::SessionRuntime> session_runtime;
     std::unique_ptr<CohortSlots> packed_slots;
-    std::unique_ptr<strix::serve::PackedSlotCohort<CohortSlots>> packed_backend;
+    std::unique_ptr<strix::serve::CohortBackend> packed_backend;
     std::unique_ptr<strix::serve::CohortSession> packed;
     std::thread worker;
     strix::serve::SessionRuntime& runtime() { return packed ? packed->runtime() : *session_runtime; }
 
     void configure_packed() {
         using namespace strix::serve;
-        if (drafts || turn_config.policy.enabled)
-            throw std::invalid_argument("Gemma4 CUDA cohort requires draft and turn-cache off");
-        packed_slots = std::make_unique<CohortSlots>(backend, &backend_mutex);
-        packed_backend = std::make_unique<PackedSlotCohort<CohortSlots>>(*packed_slots,
-            static_cast<std::uint32_t>(slots), CohortSlots::max_rows, backend.config().max_positions);
-        packed_backend->set_prompt_passes({.emits_first = false});
+        if (turn_config.policy.enabled)
+            throw std::invalid_argument("Gemma4 CUDA cohort requires turn-cache off");
 
         CohortConfig config;
-        config.prompt_slice = CohortSlots::max_rows;
-        config.context_draft = false;
-        config.max_draft = 0;
-        config.forward_prompts = true;
+        if (drafts) {
+            auto decoder = std::make_unique<Gemma4CohortDecoder>(backend, drafts, defaults.draft_k);
+            config = cohort_config(backend, *decoder);
+            packed_backend = std::make_unique<Gemma4Cohort>(std::move(decoder), backend.config().max_positions,
+                Gemma4CohortDecoder::kPassRows, static_cast<std::uint32_t>(slots));
+        } else {
+            packed_slots = std::make_unique<CohortSlots>(backend, &backend_mutex);
+            auto plain = std::make_unique<PackedSlotCohort<CohortSlots>>(*packed_slots,
+                static_cast<std::uint32_t>(slots), CohortSlots::max_rows, backend.config().max_positions);
+            plain->set_prompt_passes({.emits_first = false});
+            packed_backend = std::move(plain);
+            config.prompt_slice = CohortSlots::max_rows;
+            config.context_draft = false;
+            config.max_draft = 0;
+            config.forward_prompts = true;
+        }
         config.prompt_group = PrefillGroupPolicy::from_env([](const char* name) {
             const auto* value = strix::envcfg::text(name);
             return std::string(value ? value : "");
@@ -205,7 +214,13 @@ struct Api::Impl {
             if (job.prompt.empty() || std::ranges::any_of(job.prompt, [vocab](auto id) { return id >= vocab; }))
                 throw std::invalid_argument("invalid Gemma4 prompt token IDs");
         };
-        hooks.annotate = [](const GenerationJob& job, const CohortResult& result, GenerationStats& stats) {
+        if (drafts) {
+            hooks.prepare = [](const GenerationJob& job, CohortRequest& request) {
+                request.traits = cohort_traits(job.prompt, job.max_tokens, job.sampling.temperature > 0.0,
+                    task(job)->request.generation.dflash);
+            };
+        }
+        hooks.annotate = [this](const GenerationJob& job, const CohortResult& result, GenerationStats& stats) {
             if (!result.error.empty()) return;
             auto t = task(job);
             auto& phase = t->packed_result;
@@ -213,8 +228,10 @@ struct Api::Impl {
             phase.status = result.cancelled ? Status::cancelled : stats.finish == "stop" ? Status::stopped : Status::length;
             (void)t->chat->absorb(phase);
             auto receipt = Json::object();
-            receipt.set("schedule", "packed-slot");
+            receipt.set("schedule", packed_slots ? "packed-slot" : "fixed-kv-mtp");
             receipt.set("steps", std::uint64_t(result.steps));
+            receipt.set("drafted", result.drafted);
+            receipt.set("accepted", result.accepted);
             (void)t->chat->end_phase(phase, receipt);
             t->result = t->chat->take();
             t->output->parsed = gemma4::serve::shared_output(t->result.output);
@@ -393,6 +410,7 @@ struct Api::Impl {
             const auto caps = runtime().capabilities();
             out.set("session_sampling",Json(Json::Object{{"temperature",caps.temperature},{"top_p",caps.top_p},
                 {"top_k",caps.top_k},{"min_p",caps.min_p},{"seed",caps.seed}}));
+            if (packed) out.set("serve_scheduler", packed_slots ? "packed-slot" : "fixed-kv-mtp");
             out.set("thinking_budget", !packed);
             if (!packed) out.set("thinking_budget_policy","checked-two-phase-continuation");
         };
@@ -474,7 +492,7 @@ struct Api::Impl {
             t->request.generation.max_tokens=job.max_tokens;
             t->request.generation.sampling=sampling_from_request(job.sampling,defaults.sampling.draws);
             t->request.generation.sampling.validate();
-            if (packed && t->request.generation.dflash == DraftMode::on)
+            if (packed_slots && t->request.generation.dflash == DraftMode::on)
                 throw RequestFieldError("dflash", "drafts are unavailable in the CUDA cohort");
             if(t->request.generation.dflash==DraftMode::on && !drafts && dflash::enabled_from_environment())
                 throw RequestFieldError("dflash","DFlash on requires a drafter");

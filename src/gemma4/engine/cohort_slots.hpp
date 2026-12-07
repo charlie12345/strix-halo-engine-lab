@@ -1,6 +1,7 @@
 #pragma once
 
 #include "coordinator.hpp"
+#include "strix/serve/greedy_row_selection.hpp"
 #include "strix/serve/packed_slot_cohort.hpp"
 #include "strix/session/slot_book.hpp"
 
@@ -73,7 +74,7 @@ public:
             if (want_head) {
                 for (std::size_t row = 0; row < top.size(); ++row) {
                     const auto scores = std::span(result_.logits).subspan(row * vocab(), vocab());
-                    top[row] = static_cast<std::uint32_t>(std::max_element(scores.begin(), scores.end()) - scores.begin());
+                    top[row] = strix::serve::select_greedy_row(vocab(), scores);
                 }
             }
 

@@ -61,6 +61,7 @@ static_assert(strix::gdn_row_span_cohort_max_segments >= strix::kCohortOperatorM
 #include "strix/hip_launch_context.hpp"
 #include "strix/graph_operator_control.hpp"
 
+#include <map>
 #include <mutex>
 #include <cstdio>
 #include <cstdlib>
@@ -5742,19 +5743,27 @@ GdnCohortBinding bind_gdn_row_span_cohort(std::span<const HipGdnRowSpanCohortSeg
 }
 } // namespace
 
-// Shared sink of the padding rows of cohort projections (allocated on first use, grown on demand; the
-// stream is drained before a larger one replaces it).
-static std::byte* gdn_cohort_pad_sink(std::uint64_t bytes) {
-    static void* memory = nullptr;
-    static std::uint64_t held = 0;
+// Private sinks of the padding rows of cohort projections, one buffer per stream (allocated zeroed on first use,
+// grown on demand; that stream is drained before a larger one replaces it). One stream's launches are ordered, so
+// a per-stream buffer is never written by two streams at once; inside a launch every padding row owns its slice
+// (cohort_pad_layout), so no two CTAs share a padding address.
+static std::byte* gdn_cohort_pad_sink(hipStream_t stream, std::uint64_t bytes) {
+    struct Sink { void* memory = nullptr; std::uint64_t held = 0; };
+    static std::map<hipStream_t, Sink> sinks;
     static std::mutex mutex;
     const std::lock_guard lock(mutex);
-    if (held < bytes) {
-        if (memory) { check_hip(hipDeviceSynchronize(), "drain GDN cohort pad sink"); check_hip(hipFree(memory), "free GDN cohort pad sink"); }
-        check_hip(hipMalloc(&memory, bytes), "allocate GDN cohort pad sink");
-        held = bytes;
+    auto& sink = sinks[stream];
+    if (sink.held < bytes) {
+        if (sink.memory) {
+            check_hip(hipStreamSynchronize(stream), "drain GDN cohort pad sink");
+            check_hip(hipFree(sink.memory), "free GDN cohort pad sink");
+            sink = {};
+        }
+        check_hip(hipMalloc(&sink.memory, bytes), "allocate GDN cohort pad sink");
+        check_hip(hipMemsetAsync(sink.memory, 0, bytes, stream), "zero GDN cohort pad sink");
+        sink.held = bytes;
     }
-    return static_cast<std::byte*>(memory);
+    return static_cast<std::byte*>(sink.memory);
 }
 // Parts 1 and 4 of one cohort launch: 1..8 rows, or 16 / 32 rows (cohorts of several 8-row chunks; the 16-row-tile
 // projection forms, per-row arithmetic of the 1..8-row forms), or 64 rows (the wide tile: one WMMA row tile of the
@@ -5874,16 +5883,18 @@ void gdn_row_span_cohort_enqueue(std::span<const GdnRowSpanCohortSegment> segmen
     // independent). In-process A/B: STRIX_COHORT_AB_OFF=gdn64 restores the 32-row tile.
     if (count > gdn_row_span_max_rows && (!split || known_window_cohort_feature_off("gdnsplit")))
         plan = cohort_tile_plan(count, known_window_cohort_feature_off("gdn64") ? kCohortNarrowRows : kCohortWideTileRows);
-    std::size_t padded = count;
-    for (const auto& launch : plan) padded = std::max(padded, launch.offset + launch.rows);
+    const auto padded = cohort_plan_padded_rows(plan, count);
     if (padded > rows.size()) throw std::logic_error("GDN cohort padded rows exceed the row table");
     if (padded > count) {
+        // Padding rows read row 0's input (read-only) and write only their own workspace / output slice.
         const auto shape = gdn_row_span_shape(config.model);
-        const auto workspace_bytes = ((static_cast<std::uint64_t>(shape.conv_width) + 2U * shape.value_width + 2U * shape.value_heads) *
-            sizeof(float) + 255U) / 256U * 256U;
-        const auto sink = gdn_cohort_pad_sink(workspace_bytes + static_cast<std::uint64_t>(config.model.hidden_size) * 2U);
+        const auto layout = cohort_pad_layout(padded - count,
+            (static_cast<std::uint64_t>(shape.conv_width) + 2U * shape.value_width + 2U * shape.value_heads) * sizeof(float),
+            static_cast<std::uint64_t>(config.model.hidden_size) * 2U);
+        const auto sink = gdn_cohort_pad_sink(native, layout.bytes);
         for (auto r = count; r < padded; ++r)
-            rows[r] = {rows[0].input, reinterpret_cast<std::uint16_t*>(sink + workspace_bytes), reinterpret_cast<float*>(sink)};
+            rows[r] = {rows[0].input, reinterpret_cast<std::uint16_t*>(sink + layout.output(r - count)),
+                reinterpret_cast<float*>(sink + layout.workspace(r - count))};
     }
     const std::span<const GdnRowSpanRow> all(rows.data(), padded);
     for (const auto& launch : plan) {

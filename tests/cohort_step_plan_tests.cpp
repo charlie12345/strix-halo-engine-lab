@@ -570,8 +570,73 @@ static void check_budget_tail() {
     require(!cohort_budget_tail_fits(groups, 8U, 32U, any_owner));
 }
 
+// k-agyserve3 finding 1: the padding rows of a padded cohort launch (34 rows -> one 64-row launch: 30 padding rows)
+// each own a workspace and an output slice; no two padding rows share an address (the norm dispatch writes one row
+// per CTA), for every padded plan of 1..128 rows at both tiles and the narrow split.
+void check_pad_layout() {
+    constexpr std::uint64_t workspace = (2048U + 2U * 4096U + 2U * 32U) * 4U, output = 2048U * 2U;
+    const auto disjoint = [](std::size_t pad, const strix::CohortPadLayout& layout) {
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
+        for (std::size_t r = 0; r < pad; ++r) {
+            spans.push_back({layout.workspace(r), layout.workspace(r) + layout.workspace_bytes});
+            spans.push_back({layout.output(r), layout.output(r) + layout.output_bytes});
+        }
+        std::sort(spans.begin(), spans.end());
+        for (std::size_t i = 0; i < spans.size(); ++i) {
+            require(spans[i].second <= layout.bytes && spans[i].first % 256U == 0U);
+            if (i) require(spans[i - 1U].second <= spans[i].first);
+        }
+    };
+    {
+        const auto plan = strix::cohort_tile_plan(34U, strix::kCohortWideTileRows);
+        require(plan[0].rows == 64U && plan[1].rows == 0U && strix::cohort_plan_padded_rows(plan, 34U) == 64U);
+        const auto layout = strix::cohort_pad_layout(30U, workspace, output);
+        require(layout.bytes == 30U * layout.stride && layout.workspace(1U) != layout.workspace(0U) &&
+                layout.output(29U) + layout.output_bytes == layout.bytes);
+        disjoint(30U, layout);
+    }
+    std::size_t padded_plans = 0;
+    for (std::size_t count = 1; count <= strix::kCohortOperatorMaxRows; ++count)
+        for (const std::size_t tile : {strix::kCohortNarrowRows, strix::kCohortWideTileRows}) {
+            const auto plan = strix::cohort_tile_plan(count, tile);
+            const auto padded = strix::cohort_plan_padded_rows(plan, count);
+            require(padded >= count && padded <= strix::kCohortOperatorMaxRows);
+            if (padded == count) continue;
+            ++padded_plans;
+            disjoint(padded - count, strix::cohort_pad_layout(padded - count, workspace, output));
+        }
+    for (const std::size_t count : {std::size_t{15U}, std::size_t{31U}})
+        require(strix::cohort_plan_padded_rows(strix::cohort_row_split(count), count) == count + 1U);
+    require(padded_plans > 0U);
+}
+
+// k-agyserve3 finding 8: the split draft / verify / commit route advances the A/B cycle once per round, so a listed
+// feature (gdn64) is off on every odd round, as on the legacy whole-cycle route.
+void check_ab_rounds() {
+    auto& cycle = strix::known_window_cohort_cycle();
+    cycle = 0;
+    strix::KnownWindowCohortAbRound round;
+    std::vector<bool> off;
+    for (unsigned r = 0; r < 6U; ++r) {
+        round.begin();  // the round's first draft
+        round.begin();  // its verify (idempotent)
+        off.push_back(strix::known_window_cohort_feature_off_at(true, strix::known_window_cohort_cycle(), "gdnseg,gdn64", "gdn64"));
+        require(round.parity() == (r & 1U));
+        round.end(1U);  // its commit
+    }
+    require(off == std::vector<bool>({false, true, false, true, false, true}) && cycle == 6U);
+    round.begin();
+    round.abandon();  // a discarded round still advances the cycle
+    require(cycle == 7U && !round.open());
+    require(!strix::known_window_cohort_feature_off_at(false, 1U, "gdn64", "gdn64") &&
+            !strix::known_window_cohort_feature_off_at(true, 1U, "gdn640,gdn6", "gdn64") &&
+            strix::known_window_cohort_feature_off_at(true, 3U, "gdn64", "gdn64"));
+    cycle = 0;
+}
 int main(int argc, char* argv[]) {
     check_budget_tail();
+    check_pad_layout();
+    check_ab_rounds();
     check_priced_budget();
     check_planned_step();
     check_joint_plan();

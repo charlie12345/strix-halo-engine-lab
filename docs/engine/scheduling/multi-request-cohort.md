@@ -129,6 +129,22 @@ selects one owner and the server then runs one request at a time.
 | 9–24 | Compare zero, one and two proposals by observed cost per committed token. The physical owner budget is 48 rows. |
 | 25–64 | Offer one proposal per lane when rolling first-proposal acceptance reaches 0.45. Below that, run one target row per lane and periodically probe to detect recovery. At C64 a complete speculative round submits 128 physical rows. The target-only fallback runs 64 physical rows through the native one-row steps. |
 
+One wide verifier pass is not one weight sweep: each family streams its weights once per
+launch of its own tile. At 128 physical rows:
+
+| Family | Rows per launch | Weight sweeps at R128 |
+|---|---|---|
+| GDN dense A8 projections (parts 1 and 4) | 64 (`STRIX_COHORT_AB_OFF=gdn64` restores 32) | 2 |
+| GDN F32 / BF16 beta-alpha gates | 32 | 4 |
+| QSA attention, HC mix, shared expert | at most 32 | 4 or more |
+| LM head (common route) | at most 16 | 8 or more |
+| Routed experts (exact grouped union) | the touched experts' union, once per window | 1 per touched expert |
+
+A tiled pass also falls back per chunk or lane when an operator declines the shape. Receipts
+count verifier passes and physical rows; they do not establish a single weight sweep. The
+padding rows of a padded GDN launch own private workspace and output slices
+(`cohort_pad_layout`), so no two CTAs share a padding address.
+
 The default selects a regime after a tier and width have passed their identity
 or quality gate and the paired candidate cost is strictly lower. Populate
 `STRIX_SERVE_COHORT_REGIME_COSTS` with comma-separated
@@ -377,7 +393,7 @@ tokens are compared with its own single-request run.
 | `STRIX_COHORT_DRAFT_BATCH=0` | Served cohort route and private batch route: draft each lane alone instead of one multi-row MTP draft launch per draft step (default on for two or more lanes). |
 | `STRIX_COHORT_SHARED_ACT_MERGED=0` | Shared-expert activation and scalar gate as one launch per session instead of one launch for the rows of every session (default; bitwise equal per row, measured 5.4 ms per cycle at 8 sessions, 1 ms at 2). A/B name `sharedact`. |
 | `STRIX_COHORT_QSA_SEGMENTS=1` | State-free QSA sub-parts once for all rows (neutral). |
-| `STRIX_COHORT_AB=1`, `STRIX_COHORT_AB_OFF=gdnseg,qsaseg,combine,draft,gdn,...` | Measurement: odd cohort cycles run without the listed features (wide families by name); mean cycle ms, tokens and tok/s per parity at exit. |
+| `STRIX_COHORT_AB=1`, `STRIX_COHORT_AB_OFF=gdnseg,qsaseg,combine,draft,gdn,...` | Measurement: odd cohort cycles run without the listed features (wide families by name, e.g. `gdn64` for the 64-row GDN tile); mean cycle ms, tokens and tok/s per parity at exit. |
 | `STRIX_COHORT_EXACT_WEIGHT_REUSE=0` | Restore per-tile HC and per-pair expert weight loads in shared HIP verification. By default an eligible R16 exact HC step joins two full R8 tiles, and R16–R32 exact MoE unions stage packed Q4_K gate/up and Q5_1 or Q4_K down tiles for experts with multiple pairs. Both schedules use the original per-row sums. Measurement names `hyperweights` and `moeweights` allow separate in-process A/B. |
 | `STRIX_DENSE_A8_WMMA_SMALL=1` | Opt-in: dense A8 Q8_0 projections of 2..8 rows (shared expert, GDN, QSA and PLE producers) run a WMMA tile sized for the real rows instead of the dot4 form; bitwise equal per row. A/B name `densesmall`. |
 | `STRIX_DENSE_A8_ROW_TILE=0\|N` | Dense A8 Q8_0 projections of 2..8 rows run the 16-row tile kernel with a partial tile (unused tile rows repeat the last real row and are never stored): one quantizer launch plus one pass over the weights; bitwise equal per row to the dot4 form. Default: on per site and row count where the tile won the warm fixture (gfx1151, us per call, dot4 vs tile): GDN and QSA output projection at 4, 5 and 8 rows (43, 46, 37 vs 36-37), QSA input at 7 and 8 (121, 128 vs 108-111), shared-expert gate+up at 5..8 (17-22 vs 18-19), shared-expert down at 6..8 (13-14 vs 12); never on the GDN input projection (231-245 vs 259-262). The table is the `a8_row_tile_rows` mask of each site type. `0` turns it off, `N` (>= 2) forces the tile for windows of N..8 rows on every site. A/B name `densetile`. |

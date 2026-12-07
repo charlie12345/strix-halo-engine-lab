@@ -5,6 +5,8 @@
 #include "strix/levers.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -128,16 +130,82 @@ inline std::uint64_t& known_window_cohort_cycle() noexcept {
     static const bool on = strix::envcfg::flag("STRIX_COHORT_AB", false);
     return on;
 }
-[[nodiscard]] inline bool known_window_cohort_feature_off(std::string_view feature) {
-    if (!known_window_cohort_ab() || !(known_window_cohort_cycle() & 1U)) return false;
-    static const std::string list = [] { const char* v = ::strix::levers::raw("STRIX_COHORT_AB_OFF"); return std::string(v ? v : ""); }();
+// Whether `feature` is in the comma list `list` (STRIX_COHORT_AB_OFF form).
+[[nodiscard]] constexpr bool known_window_cohort_listed(std::string_view list, std::string_view feature) noexcept {
     std::size_t at = 0;
     while (at <= list.size()) {
         const auto end = std::min(list.find(',', at), list.size());
-        if (std::string_view(list).substr(at, end - at) == feature) return true;
+        if (list.substr(at, end - at) == feature) return true;
         at = end + 1U;
     }
     return false;
 }
+// The A/B rule itself: a listed feature is off on odd cycles while the A/B is on.
+[[nodiscard]] constexpr bool known_window_cohort_feature_off_at(bool ab, std::uint64_t cycle, std::string_view list,
+    std::string_view feature) noexcept {
+    return ab && (cycle & 1U) != 0U && known_window_cohort_listed(list, feature);
+}
+[[nodiscard]] inline bool known_window_cohort_feature_off(std::string_view feature) {
+    if (!known_window_cohort_ab() || !(known_window_cohort_cycle() & 1U)) return false;
+    static const std::string list = [] { const char* v = ::strix::levers::raw("STRIX_COHORT_AB_OFF"); return std::string(v ? v : ""); }();
+    return known_window_cohort_feature_off_at(true, known_window_cohort_cycle(), list, feature);
+}
+
+// Per-parity wall and tokens of the A/B cycles, printed at exit (one table per process for every cohort route).
+struct KnownWindowCohortAbTiming {
+    double ms[2]{};
+    std::uint64_t cycles[2]{}, tokens[2]{};
+    void record(std::uint64_t parity, double elapsed_ms, std::uint64_t emitted) noexcept {
+        const auto p = parity & 1U;
+        ms[p] += elapsed_ms;
+        ++cycles[p];
+        tokens[p] += emitted;
+    }
+    ~KnownWindowCohortAbTiming() {
+        for (unsigned p = 0; p < 2U; ++p) if (cycles[p] && ms[p] > 0.0)
+            std::fprintf(stderr, "cohort ab %s: %llu cycles x %.3f ms, %.3f tokens/cycle, %.2f tok/s\n", p ? "odd (features off)" : "even",
+                static_cast<unsigned long long>(cycles[p]), ms[p] / static_cast<double>(cycles[p]),
+                static_cast<double>(tokens[p]) / static_cast<double>(cycles[p]), 1000.0 * static_cast<double>(tokens[p]) / ms[p]);
+    }
+};
+inline KnownWindowCohortAbTiming& known_window_cohort_ab_timing() {
+    static KnownWindowCohortAbTiming timing;
+    return timing;
+}
+
+// One cohort cycle of a split draft / verify / commit route (the shared CohortDecoder backends): begin() at the
+// round's first draft or verify (idempotent), end() after its commit. The round runs at the parity of the cycle it
+// began on, and end() advances known_window_cohort_cycle(), so consecutive rounds alternate even / odd exactly as
+// the legacy hip_mtp_greedy_cohort_cycle does. abandon() closes a discarded round without timing it (the cycle
+// still advances, so the alternation never stalls on a parity).
+class KnownWindowCohortAbRound {
+public:
+    void begin() {
+        if (open_) return;
+        open_ = true;
+        parity_ = known_window_cohort_cycle() & 1U;
+        start_ = std::chrono::steady_clock::now();
+    }
+    void end(std::uint64_t emitted) {
+        if (!open_) return;
+        open_ = false;
+        if (known_window_cohort_ab())
+            known_window_cohort_ab_timing().record(parity_,
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start_).count(), emitted);
+        ++known_window_cohort_cycle();
+    }
+    void abandon() noexcept {
+        if (!open_) return;
+        open_ = false;
+        ++known_window_cohort_cycle();
+    }
+    [[nodiscard]] bool open() const noexcept { return open_; }
+    [[nodiscard]] std::uint64_t parity() const noexcept { return parity_; }
+
+private:
+    bool open_ = false;
+    std::uint64_t parity_ = 0;
+    std::chrono::steady_clock::time_point start_{};
+};
 
 }  // namespace strix

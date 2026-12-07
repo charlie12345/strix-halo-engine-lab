@@ -352,7 +352,12 @@ public:
 
     [[nodiscard]] std::uint32_t bind_decode_round(std::span<const std::uint32_t> lanes, std::uint32_t offered,
                                                   std::uint32_t spare) override {
-        if (known_window_cohort_ab() && lanes.size() > 1U) ++known_window_cohort_cycle();
+        // One decode round is one A/B cohort cycle (STRIX_COHORT_AB): the parity it begins on holds for its drafts,
+        // windows and commit, then the cycle advances (end_ab_round); a round that never committed advances it here.
+        if (known_window_cohort_ab() && lanes.size() > 1U) {
+            ab_round_.abandon();
+            ab_round_.begin();
+        }
         regime_ = select_regime(lanes);
         regime_lanes_.clear();
         if (regime_ == serve::CohortRegime::incumbent) return offered;
@@ -464,11 +469,13 @@ public:
     void commit(std::span<const std::uint32_t> accept) override {
         if (!packed_pending_) {
             commit_round(accept, false);
+            end_ab_round(accept);
             return;
         }
         try {
             packed_->commit(accept);
             packed_pending_ = false;
+            end_ab_round(accept);
         } catch (...) {
             packed_pending_ = false;
             packed_.reset();
@@ -530,7 +537,15 @@ private:
         }
     }
 
-    void commit_slots(std::span<const std::uint32_t> keep) { commit_round(keep, true); }
+    void commit_slots(std::span<const std::uint32_t> keep) {
+        commit_round(keep, true);
+        end_ab_round(keep);
+    }
+    void end_ab_round(std::span<const std::uint32_t> accept) {
+        std::uint64_t emitted = 0;
+        for (const auto a : accept) emitted += a;
+        ab_round_.end(emitted);
+    }
 
     void forward_round(std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top, bool packed) {
         const auto same_lanes = std::ranges::equal(groups_, regime_lanes_, {}, &serve::CohortGroup::lane);
@@ -1081,6 +1096,7 @@ private:
     serve::CohortRegime pass_regime_ = serve::CohortRegime::incumbent;
     serve::CohortRegimePlanner regime_prices_;
     std::chrono::steady_clock::time_point round_begin_{};
+    strix::KnownWindowCohortAbRound ab_round_;  // the A/B cycle of the open round (end_ab_round)
     double round_acceptance_ = 0.0;
     std::uint32_t offered_depth_ = 0U;
     bool price_shape_ = false;

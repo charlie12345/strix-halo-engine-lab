@@ -1537,15 +1537,6 @@ std::vector<HipMtpGreedyCycleResult> joint_cycle(std::span<const HipMtpGreedyCoh
 // STRIX_COHORT_AB=1 (measurement): per cycle parity, the mean wall time of a cohort cycle (drafts, windows,
 // acceptance and reconciliation) and the tokens it emitted, printed at exit; odd cycles run without the
 // features of STRIX_COHORT_AB_OFF.
-struct CohortAbTiming {
-    double ms[2]{}; std::uint64_t cycles[2]{}, tokens[2]{};
-    ~CohortAbTiming() {
-        for (unsigned p = 0; p < 2U; ++p) if (cycles[p])
-            std::fprintf(stderr, "cohort ab %s: %llu cycles x %.3f ms, %.3f tokens/cycle, %.2f tok/s\n", p ? "odd (features off)" : "even",
-                static_cast<unsigned long long>(cycles[p]), ms[p] / static_cast<double>(cycles[p]),
-                static_cast<double>(tokens[p]) / static_cast<double>(cycles[p]), 1000.0 * static_cast<double>(tokens[p]) / ms[p]);
-    }
-};
 }
 std::vector<HipMtpGreedyCycleResult> hip_mtp_greedy_cohort_cycle(std::span<const HipMtpGreedyCohortMember> members,
     HipMtpGreedyCohortStats* stats,MtpBatchWindowController* joint,MtpBatchWindowController* policy_joint) {
@@ -1611,13 +1602,13 @@ std::vector<HipMtpGreedyCycleResult> hip_mtp_greedy_cohort_cycle(std::span<const
         return out;
     }
     if (!known_window_cohort_ab()) return cohort_cycle(members, stats);
-    static CohortAbTiming timing;
     const auto parity = known_window_cohort_cycle() & 1U;
     const auto start = std::chrono::steady_clock::now();
     auto out = cohort_cycle(members, stats);
-    timing.ms[parity] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-    ++timing.cycles[parity];
-    for (const auto& r : out) timing.tokens[parity] += r.emitted_tokens.size();
+    std::uint64_t emitted = 0;
+    for (const auto& r : out) emitted += r.emitted_tokens.size();
+    known_window_cohort_ab_timing().record(parity,
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(), emitted);
     return out;
 }
 namespace {

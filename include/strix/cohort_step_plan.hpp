@@ -98,8 +98,9 @@ inline std::vector<std::size_t> cohort_session_tiles(std::span<const std::uint32
 }
 // Unsplit tiling of a 0..128-row cohort operator into launches of at most `tile` rows (32, or the 64-row wide
 // tile): full tiles first, then one tail of 1..8 rows (own form) or padded to 16, 32 or `tile` rows. Each launch
-// streams the operator's weights once, so the wide tile halves the sweeps of a 33..128-row step (2 -> 1 at
-// 64 rows, 4 -> 2 at 128). Rows keep their order; a padded launch extends past `count`.
+// streams that operator's weights once, so the wide tile halves that operator's sweeps of a 33..128-row step (2 -> 1
+// at 64 rows, 4 -> 2 at 128); other families keep their own tiles (multi-request-cohort.md). Rows keep their order;
+// a padded launch extends past `count` (its padding rows get private storage: cohort_pad_layout).
 inline constexpr std::size_t kCohortWideTileRows = 64U;
 constexpr std::array<CohortRowLaunch, kCohortRowSplitMax> cohort_tile_plan(std::size_t count, std::size_t tile) {
     if (count > kCohortOperatorMaxRows) throw std::invalid_argument("cohort tile plan requires 0..128 rows");
@@ -113,6 +114,31 @@ constexpr std::array<CohortRowLaunch, kCohortRowSplitMax> cohort_tile_plan(std::
     const auto tail = count - offset;
     plan[launch] = {offset, tail <= 8U ? tail : tail <= 16U ? 16U : tail <= 32U ? 32U : tile};
     return plan;
+}
+// Rows a plan launches (>= count when its last launch is padded).
+constexpr std::size_t cohort_plan_padded_rows(const std::array<CohortRowLaunch, kCohortRowSplitMax>& plan, std::size_t count) {
+    std::size_t padded = count;
+    for (const auto& launch : plan) padded = std::max(padded, launch.offset + launch.rows);
+    return padded;
+}
+// Private storage of the padding rows of a padded cohort launch. Each padding row gets its own workspace and its own
+// output slice (256-byte aligned), so the per-row CTAs of a padded launch (e.g. the norm dispatch, blockIdx.y = row)
+// never share an address: no write race between padding rows, and none with a real row.
+struct CohortPadLayout {
+    std::uint64_t workspace_bytes = 0;  // per padding row, aligned
+    std::uint64_t output_bytes = 0;     // per padding row, aligned
+    std::uint64_t stride = 0;           // workspace + output
+    std::uint64_t bytes = 0;            // all padding rows
+    [[nodiscard]] constexpr std::uint64_t workspace(std::size_t pad_row) const noexcept { return pad_row * stride; }
+    [[nodiscard]] constexpr std::uint64_t output(std::size_t pad_row) const noexcept { return pad_row * stride + workspace_bytes; }
+};
+constexpr CohortPadLayout cohort_pad_layout(std::size_t pad_rows, std::uint64_t workspace_bytes, std::uint64_t output_bytes) noexcept {
+    CohortPadLayout layout;
+    layout.workspace_bytes = (workspace_bytes + 255U) / 256U * 256U;
+    layout.output_bytes = (output_bytes + 255U) / 256U * 256U;
+    layout.stride = layout.workspace_bytes + layout.output_bytes;
+    layout.bytes = static_cast<std::uint64_t>(pad_rows) * layout.stride;
+    return layout;
 }
 namespace detail {
 // One process-wide setting, read once by the callers' statics (nullptr when unset).

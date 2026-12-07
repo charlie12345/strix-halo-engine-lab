@@ -1,4 +1,5 @@
 #include "attn_core/decode_plan.hpp"
+#include "strix/attn/decode_plan.hpp"
 
 #include <algorithm>
 #include <array>
@@ -87,6 +88,20 @@ void check_fp8_tail() {
 
 int main() {
     check_fp8_tail();
+    using Split = strix::attn::DecodeRowSplit;
+    for (const auto visible : {256U, 600U}) {
+        const auto plan = Split::at(visible - 1U, 0U);
+        const auto first = Split::at(visible - Split::packed_rows, 0U);
+        check(plan.shares_key_scan(first), "C64 fixture packs eight rows with identical key scans");
+        check(plan.splits == (visible == 256U ? 1U : 4U), "C64 fixture straddles the canonical split threshold");
+        unsigned visited = 0U;
+        for (unsigned shard = 0U; shard < plan.splits; ++shard) {
+            const auto tiles = plan.keys.for_split(plan.block_offset(shard), plan.splits);
+            check(tiles >= 2U, "each fixture shard exercises next-tile buffering");
+            visited += tiles;
+        }
+        check(visited == plan.keys.blocks, "the fixture shards visit all canonical key blocks");
+    }
     attn::DecodeSpec prepared{128, 24, 8, 1, 8191, 1024, 1024, 1024, 0.08838834764831844F,
         attn::DecodeOrder::online_bf16, attn::KvLayout::ring, attn::OutputGate::sigmoid_bf16, true};
     auto plan = attn::make_decode_plan(prepared, kNativeSplitHeadDim);

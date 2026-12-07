@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <memory>
 #include <span>
 #include <vector>
@@ -1443,10 +1444,10 @@ bool paged_c1() {
 // served wide shapes: C8 (8 rows per request) and C64 (4 rows per request), a window-1024 ring and a full layer,
 // contexts near 300 and 1100. Request positions step by 13 mod 64, so some runs cross a 64-key block edge and split.
 // Each request reads its own permuted page table over one shared K/V image.
-bool row_split_pack() {
+bool row_split_pack(unsigned timed_context = 0U, const char* output = nullptr) {
     namespace kv_rows = strix::attn::kv_grouped_rows;
     using Split = strix::attn::DecodeRowSplit;
-    constexpr unsigned heads = 24U, kv_heads = 8U, dim = 128U, bias_extent = 64U, context = 4096U, max_width = 256U;
+    constexpr unsigned heads = 24U, kv_heads = 8U, dim = 128U, bias_extent = 64U, context = 4096U, max_width = 512U;
     constexpr unsigned q_width = heads * dim, kv_width = kv_heads * dim, page_rows = kv_rows::prefix_page_rows;
     constexpr auto plane_elements = std::size_t{page_rows} * kv_width;
     struct Case { unsigned position, window, slots; };
@@ -1454,29 +1455,54 @@ bool row_split_pack() {
     constexpr std::array cases{Case{300U, 1024U, 1056U}, Case{1100U, 1024U, 1056U}, Case{300U, 0U, 1280U},
                                Case{1100U, 0U, 1280U}};
     constexpr std::array cohorts{Cohort{8U, 8U}, Cohort{64U, 4U}};
+    constexpr std::array timed_cohorts{Cohort{64U, 8U}, Cohort{64U, 1U}};
+    const std::array timed_cases{Case{timed_context, 0U, timed_context}};
+    const auto selected_cases = output ? std::span<const Case>(timed_cases) : std::span<const Case>(cases);
+    const auto& selected_cohorts = output ? timed_cohorts : cohorts;
+    std::ofstream image;
+    cudaEvent_t begin = nullptr, end = nullptr;
+    if (output) {
+        image.open(output, std::ios::binary);
+        if (!image) return false;
+        check(cudaEventCreate(&begin), "create timing begin");
+        check(cudaEventCreate(&end), "create timing end");
+    }
     strix::device::native::StreamOwner stream;
     constexpr auto partials = Split::workspace_floats(max_width, Split::max_splits, heads, dim);
     Device<float> scratch(partials);
     Device<unsigned> failure(std::vector<unsigned>{0U});
     const std::span<float> work{scratch.data(), partials};
     bool ok = true;
-    for (const auto& c : cases) {
+    for (const auto& c : selected_cases) {
         const unsigned page_count = (c.slots + page_rows - 1U) / page_rows;
+        const auto request_elements = std::size_t{page_count} * 2U * plane_elements;
         Values values(6151U + c.position + c.window);
-        Device<__nv_bfloat16> storage(values.make<__nv_bfloat16>(std::size_t{page_count} * 2U * plane_elements, 1.0F));
-        for (const auto& cohort : cohorts) {
+        const Device<__nv_bfloat16> seed(values.make<__nv_bfloat16>(request_elements, 1.0F));
+        // Give every timed request its own pages so replay cannot reuse one small K/V image across C64.
+        std::unique_ptr<Device<__nv_bfloat16>> distinct_storage;
+        if (output) {
+            const auto requests = selected_cohorts.front().requests;
+            distinct_storage = std::make_unique<Device<__nv_bfloat16>>(requests * request_elements);
+            for (unsigned r = 0U; r < requests; ++r)
+                check(cudaMemcpyAsync(distinct_storage->data() + r * request_elements, seed.data(),
+                    request_elements * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream.get()), "replicate fixture KV");
+            check(cudaStreamSynchronize(stream.get()), "replicate fixture KV finish");
+        }
+        for (const auto& cohort : selected_cohorts) {
             const unsigned width = cohort.requests * cohort.rows;
             std::vector<std::uintptr_t> table(std::size_t{cohort.requests} * page_count);
             for (unsigned r = 0U; r < cohort.requests; ++r)
                 for (unsigned page = 0U; page < page_count; ++page)
                     table[std::size_t{r} * page_count + page] = reinterpret_cast<std::uintptr_t>(
-                        storage.data() + std::size_t{(page * 7U + 3U + r * 5U) % page_count} * 2U * plane_elements);
+                        (distinct_storage ? distinct_storage->data() + r * request_elements : seed.data()) +
+                        std::size_t{((output ? page : page * 7U) + 3U + r * 5U) % page_count} * 2U * plane_elements);
             Device<std::uintptr_t> page_table(table);
             Directory directory(1U, cohort.requests);
             std::vector<ex::CohortWindow> windows;
             for (unsigned r = 0U; r < cohort.requests; ++r) {
                 directory.set(0U, r, page_table.data() + std::size_t{r} * page_count);
-                windows.push_back({r, c.position + (r * 13U) % 64U, cohort.rows, false});
+                const unsigned first = output ? timed_context - cohort.rows : c.position + (r * 13U) % 64U;
+                windows.push_back({r, first, cohort.rows, false});
             }
             directory.publish();
             const std::vector<unsigned> tokens(width, 7U);
@@ -1488,13 +1514,16 @@ bool row_split_pack() {
             const cc::PreparedBf16Flash shape{nullptr, nullptr, bias_extent, c.window, c.window != 0U};
             const kv_rows::Pages geometry{nullptr, 0U, plane_elements * sizeof(__nv_bfloat16), {}, page_rows};
             const strix::attn::PagedStepLanes step{directory.lanes(width), {0U, 0U}, geometry, 0U, width};
+            const auto launch = [&](bool pack, float* out) {
+                // K/V rows are already written in the paged format used by the production launch.
+                const cc::PreparedBf16LaneImages images{q.data(), k.data(), v.data(), bias.data(), sinks.data(), out};
+                check(cc::append_attention_prepared_paged_step_lanes(dims, shape, images, step, strix::kv::Form::bf16,
+                    stream.get(), failure.data(), {work, pack}, true), "paged row split pack");
+            };
             for (const bool pack : {false, true}) {
                 auto& out = pack ? out_packed : out_rows;
                 check(cudaMemsetAsync(out.data(), 0xff, width * q_width * sizeof(float), stream.get()), "poison pack output");
-                // The K/V rows are already in the pages (kv_written): the claim is the attention read.
-                const cc::PreparedBf16LaneImages images{q.data(), k.data(), v.data(), bias.data(), sinks.data(), out.data()};
-                check(cc::append_attention_prepared_paged_step_lanes(dims, shape, images, step, strix::kv::Form::bf16,
-                    stream.get(), failure.data(), {work, pack}, true), "paged row split pack");
+                launch(pack, out.data());
             }
             check(cudaStreamSynchronize(stream.get()), "pack finish");
             const auto a = out_rows.download(), b = out_packed.download();
@@ -1503,7 +1532,41 @@ bool row_split_pack() {
             if (!same) std::fprintf(stderr, "packed != per-row position=%u window=%u requests=%u rows=%u finite=%d\n",
                                     c.position, c.window, cohort.requests, cohort.rows, static_cast<int>(finite));
             ok = ok && same;
+            if (output && same) {
+                image.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size() * sizeof(float)));
+                // Time graph replay of the actual work and merge kernels, with startup and downloads outside the events.
+                cudaGraph_t graph = nullptr;
+                cudaGraphExec_t replay = nullptr;
+                check(cudaStreamBeginCapture(stream.get(), cudaStreamCaptureModeThreadLocal), "begin row-split capture");
+                launch(true, out_packed.data());
+                check(cudaStreamEndCapture(stream.get(), &graph), "end row-split capture");
+                check(cudaGraphInstantiate(&replay, graph, 0U), "instantiate row-split capture");
+                check(cudaMemsetAsync(out_packed.data(), 0xff, b.size() * sizeof(float), stream.get()), "poison replay output");
+                for (unsigned warm = 0U; warm < 4U; ++warm)
+                    check(cudaGraphLaunch(replay, stream.get()), "warm row-split graph");
+                constexpr unsigned rounds = 32U;
+                check(cudaEventRecord(begin, stream.get()), "record timing begin");
+                for (unsigned i = 0U; i < rounds; ++i)
+                    check(cudaGraphLaunch(replay, stream.get()), "time row-split graph");
+                check(cudaEventRecord(end, stream.get()), "record timing end");
+                check(cudaEventSynchronize(end), "sync timing end");
+                float ms = 0.0F;
+                check(cudaEventElapsedTime(&ms, begin, end), "elapsed row split");
+                check(cudaGraphExecDestroy(replay), "destroy row-split replay");
+                check(cudaGraphDestroy(graph), "destroy row-split graph");
+                const auto split = Split::at(timed_context - 1U, c.window);
+                std::printf("row-split-timing ctx=%u requests=%u rows=%u splits=%u blocks=%u us=%.3f\n",
+                            timed_context, cohort.requests, cohort.rows, split.splits, split.keys.blocks,
+                            static_cast<double>(ms) * 1000.0 / rounds);
+                ok = ok && failure.download().front() == 0U && same_bytes(b, out_packed.download());
+            }
         }
+    }
+    if (output) {
+        check(cudaEventDestroy(begin), "destroy timing begin");
+        check(cudaEventDestroy(end), "destroy timing end");
+        image.close();
+        return ok && static_cast<bool>(image);
     }
     std::printf("paged BF16 row split packed == per-row (C8x8, C64x4, GQA 24/8, ctx 300/1100, window 1024 and full) %s\n",
                 ok ? "PASS" : "FAIL");
@@ -1515,8 +1578,13 @@ int main(int argc, char** argv) {
         return paged_c1<strix::kv::Form::bf16>() ? 0 : 1;
     if (argc == 2 && std::strcmp(argv[1], "--paged-fp8-c1") == 0)
         return paged_c1<strix::kv::Form::e4m3_e8m0_g32>() ? 0 : 1;
-    if (argc == 2 && std::strcmp(argv[1], "--row-split-pack") == 0)
-        return row_split_pack() ? 0 : 1;
+    if (argc > 1 && std::strcmp(argv[1], "--row-split-pack") == 0) {
+        if (argc == 2) return row_split_pack() ? 0 : 1;
+        if (argc == 4 && std::strcmp(argv[2], "256") == 0) return row_split_pack(256U, argv[3]) ? 0 : 1;
+        if (argc == 4 && std::strcmp(argv[2], "600") == 0) return row_split_pack(600U, argv[3]) ? 0 : 1;
+        std::fprintf(stderr, "usage: --row-split-pack [256|600 output.f32]\n");
+        return 2;
+    }
     if (argc == 2 && std::strcmp(argv[1], "--row-split-wide") == 0)
         return wide_row_split<false>() && wide_row_split<true>() ? 0 : 1;
     if (argc == 2 && std::strcmp(argv[1], "--row-split") == 0)

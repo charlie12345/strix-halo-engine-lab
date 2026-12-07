@@ -23,24 +23,15 @@ namespace strix::spec {
     throw std::invalid_argument(std::string(name) + "=" + raw + ": expected 0 or 1");
 }
 
-// The rotary mode of the run, published once by the effective-config resolution before any lever reads it. The
-// process-once readers freeze it: publishing a different value afterwards is a logic error, not a silent mismatch.
+// The rotary mode of the run, published by the effective-config resolution before the process-once lever readers run
+// (the last published value wins; a reader that ran earlier keeps the value it saw).
 class MtpRotaryInput {
 public:
-    static void publish(bool rotary_yarn) {
-        const int want = rotary_yarn ? 2 : 1;
-        const int before = state().exchange(want);
-        if (frozen().load() && before != want)
-            throw std::logic_error("MTP deferred defaults were read before the rotary mode changed");
-    }
-    [[nodiscard]] static bool yarn() {
-        frozen().store(true);
-        return state().load() == 2;
-    }
+    static void publish(bool rotary_yarn) noexcept { state().store(rotary_yarn); }
+    [[nodiscard]] static bool yarn() noexcept { return state().load(); }
 
 private:
-    static std::atomic<int>& state() { static std::atomic<int> value{0}; return value; }
-    static std::atomic<bool>& frozen() { static std::atomic<bool> value{false}; return value; }
+    static std::atomic<bool>& state() noexcept { static std::atomic<bool> value{false}; return value; }
 };
 
 }  // namespace strix::spec

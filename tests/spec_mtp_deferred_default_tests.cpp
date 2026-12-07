@@ -38,12 +38,11 @@ int main() {
     check(!strix::lever::select(row, {}, nullptr).on && !strix::lever::select(row, {}, "0").on &&
           strix::lever::select(row, {}, "1").on, "continuation off under YaRN unless explicit");
 
+    check(!MtpRotaryInput::yarn(), "the rotary input defaults to not YaRN");
     MtpRotaryInput::publish(true);
     check(MtpRotaryInput::yarn(), "published YaRN is read back");
-    MtpRotaryInput::publish(true);
-    bool frozen = false;
-    try { MtpRotaryInput::publish(false); } catch (const std::logic_error&) { frozen = true; }
-    check(frozen, "a read input cannot change afterwards");
+    MtpRotaryInput::publish(false);
+    check(!MtpRotaryInput::yarn(), "a later publication replaces it");
     if (failures == 0) std::puts("spec_mtp_deferred_default_tests: ok");
     return failures == 0 ? 0 : 1;
 }

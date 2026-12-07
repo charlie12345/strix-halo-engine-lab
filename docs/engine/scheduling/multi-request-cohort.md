@@ -232,7 +232,12 @@ With `--mtp-cohort-request` each cohort cycle picks its form from the total rows
 | 9 to 15 | Wide steps; the routed experts run as one 16-row union |
 | exactly 16 | Wide steps; the 16-row expert projection stages its activations 4 rows at a time |
 
-Chunks hold up to 16 rows and a request is never split across chunks. Every form keeps each row's
+Chunks hold up to 16 rows and a request is never split across chunks. A 16-row chunk is planned only when the
+model's windows run every family a chunk shares (GDN, QSA, shared expert, hyper mixing) wide, that is with the
+dense A8 projections: no prefix owner holds 16 rows, so on other windows (for example a Q4_K pack without A8) a
+16-row chunk would run those families once per request. There the chunks stay at 8 rows, those families run once
+per chunk, and the routed experts, router, head, combine and inject still run wide over all chunks
+(`HipKnownPrefixWindow::cohort_wide_rows_complete`, `strix::cohort_plan_step_rows`). Every form keeps each row's
 arithmetic (see Exactness), so each request's token ids are identical to its single-request run. Measured on
 Qwen with the MTP drafter, aggregate decode: 8 requests 69.3 tok/s (62.9 tok/s with the previous defaults,
 +10 %); 1, 2 and 4 requests unchanged. `STRIX_COHORT_AUTO=0` restores the previous defaults; a switch that is

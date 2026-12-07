@@ -2243,6 +2243,36 @@ struct HipKnownPrefixWindow::Impl {
         default: return false;
         }
     }
+    // Whether this window's dense row families that a chunk primary runs once per chunk (cohort_step_shared) also
+    // have a wide launcher (cohort_wide_step) over a cohort step wider than one owner: GDN, QSA and the shared
+    // expert need the dense A8 projections, hyper mixing the split-K projection with lane-chain output. When one
+    // lacks it, a step wider than the owners runs that family once per member (cohort_plan_step_rows).
+    [[nodiscard]] bool cohort_wide_rows_complete() const {
+        for (const auto mode : window.mode) {
+            switch (mode) {
+            case KnownWindowStepMode::gdn_deferred_rows:
+                if (!gdn_row_span_config.gdn.dense_a8_projections || !cohort_wide_enabled("gdn")) return false;
+                break;
+            case KnownWindowStepMode::qsa_rows:
+                if (!qsa_config.dense_a8_projections || !qsa_fallback.dense_a8_projections || !cohort_wide_enabled("qsa"))
+                    return false;
+                break;
+            case KnownWindowStepMode::shared_rows:
+            case KnownWindowStepMode::r2_shared_q8:
+                if (!shared_config.dense_a8_projections || !shared_fallback.dense_a8_projections ||
+                    !cohort_shared_expert_enabled() || !cohort_wide_enabled("shared")) return false;
+                break;
+            case KnownWindowStepMode::hyper_mix_rows:
+                // the lane-chain configuration (the one hyper_for selects for lane-chain rows; the others run per
+                // chunk at any step width)
+                if (!hyper_config.splitk_projection || !hyper_config.lane_chain_output || !cohort_wide_enabled("hyper"))
+                    return false;
+                break;
+            default: break;
+            }
+        }
+        return true;
+    }
     // Expert rows from all chunks share one CSR, including small rounds split
     // by window shape or by the availability of an idle primary.
     static std::optional<serve::CohortRowOrder> cohort_round_union(std::span<CohortMember> members, std::size_t chunks) {
@@ -3404,6 +3434,7 @@ bool HipKnownPrefixWindow::policy_selection_admitted() const noexcept {
 bool HipKnownPrefixWindow::defers_state() const noexcept {
     return impl_->window.gdn_deferred_rows_steps || impl_->window.ple_rows_steps;
 }
+bool HipKnownPrefixWindow::cohort_wide_rows_complete() const { return impl_->cohort_wide_rows_complete(); }
 bool HipKnownPrefixWindow::supports_empty_slot_commit() const noexcept {
     return impl_->supports_empty_slot_commit();
 }

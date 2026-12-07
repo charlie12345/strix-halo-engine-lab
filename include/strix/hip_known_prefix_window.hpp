@@ -163,6 +163,9 @@ public:
     [[nodiscard]] bool defers_state() const noexcept;
     // The forward leaves all recurrent state recoverable at the old frontier.
     [[nodiscard]] bool supports_empty_slot_commit() const noexcept;
+    // Every dense row family a cohort chunk shares also runs wide over a step wider than one owner
+    // (strix::cohort_plan_step_rows picks the planned cohort step from it).
+    [[nodiscard]] bool cohort_wide_rows_complete() const;
     [[nodiscard]] bool policy_selection_admitted() const noexcept;
     [[nodiscard]] std::string arithmetic_witness() const;
     void commit_prefix(std::uint32_t n_keep, const GdnRowSpanControl* planned = nullptr);

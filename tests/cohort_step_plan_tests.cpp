@@ -343,7 +343,42 @@ void check_wide_width_plan() {
     require(cohort_step_plan(ragged, 16U) == (std::vector<std::vector<std::size_t>>{{0, 1}, {2}, {3}}));
 }
 }
+// The planned step (cohort_plan_step_rows): a window that does not run every chunk-shared family wide plans steps of
+// at most one owner, so every chunk of two or more sessions has an idle owner holding exactly its rows (the chunk
+// family runs once per chunk); a complete window keeps the wide 16-row step (one chunk, the R8 owner leased for it).
+static void check_planned_step() {
+    using strix::cohort_plan_step_rows;
+    static_assert(cohort_plan_step_rows(16U, false, false, 8U) == 8U);
+    static_assert(cohort_plan_step_rows(16U, false, true, 8U) == 16U);
+    static_assert(cohort_plan_step_rows(16U, true, false, 8U) == 16U);  // STRIX_COHORT_STEP_ROWS=16 as set
+    static_assert(cohort_plan_step_rows(8U, false, false, 8U) == 8U);
+    static_assert(cohort_plan_step_rows(8U, false, true, 8U) == 8U);
+    struct Owner { std::uint32_t rows; };
+    for (const bool complete : {false, true}) {
+        // owners per session by width (2 / 4 / 8 rows), as each lane's window verifier holds them
+        std::vector<std::array<std::shared_ptr<Owner>, 3>> pool(8);
+        for (auto& lane : pool) lane = {std::make_shared<Owner>(Owner{2}), std::make_shared<Owner>(Owner{4}),
+                                        std::make_shared<Owner>(Owner{8})};
+        const auto owner = [&](std::size_t k, std::uint32_t n) -> std::shared_ptr<Owner> {
+            return n == 2U ? pool[k][0] : n == 4U ? pool[k][1] : n == 8U ? pool[k][2] : nullptr;
+        };
+        const std::array<std::uint32_t, 8> rows{2, 2, 2, 2, 2, 2, 2, 2};  // C8, pending + one draft per lane
+        const auto steps = strix::cohort_step_chunks<Owner>(rows, cohort_plan_step_rows(16U, false, complete, 8U), 8U, owner);
+        require(steps.size() == (complete ? 1U : 2U));
+        std::size_t sessions = 0;
+        for (const auto& step : steps) {
+            std::uint32_t total = 0;
+            for (const auto j : step.members) total += rows[j];
+            sessions += step.members.size();
+            require(step.primary != nullptr);
+            // incomplete: the owner holds the chunk's rows (shared once per chunk); complete: one 16-row wide step
+            require(complete ? total == 16U && step.primary->rows == 8U : total == 8U && step.primary->rows == total);
+        }
+        require(sessions == rows.size());
+    }
+}
 int main(int argc, char* argv[]) {
+    check_planned_step();
     check_joint_plan();
     check_wide_width_plan();
     check_row_splits();

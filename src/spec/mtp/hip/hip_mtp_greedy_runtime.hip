@@ -1101,7 +1101,10 @@ std::vector<HipMtpGreedyCycleResult> budget_cohorts(std::span<const HipMtpGreedy
         std::vector<std::uint32_t> row_counts;
         for (const auto& item : g) row_counts.push_back(item.rows);
         // Primaries: owners no member verifies with in this cycle, one per chunk.
-        const auto steps=cohort_step_chunks<HipKnownPrefixWindow>(row_counts,cohort_step_rows(),8U,
+        // The planned step: wider than the owners only when the window runs every chunk-shared family wide.
+        const auto first=members[g[0].member].runtime->window_verifier()->owner_with_rows(g[0].rows);
+        const auto step_rows=cohort_plan_step_rows(first && first->cohort_wide_rows_complete(),8U);
+        const auto steps=cohort_step_chunks<HipKnownPrefixWindow>(row_counts,step_rows,8U,
             [&](std::size_t k,std::uint32_t rows){return members[g[k].member].runtime->window_verifier()->owner_with_rows(rows);});
         std::vector<std::shared_ptr<HipKnownPrefixWindow>> keep;
         std::vector<HipKnownPrefixWindow*> primaries;

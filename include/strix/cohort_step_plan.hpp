@@ -112,6 +112,26 @@ inline std::uint32_t cohort_step_rows() {
     }();
     return rows;
 }
+// STRIX_COHORT_STEP_ROWS given explicitly (the planners then keep cohort_step_rows() as set).
+inline bool cohort_step_rows_explicit() {
+    static const bool set = [] {
+        char buffer[8]{};
+        return detail::cohort_setting("STRIX_COHORT_STEP_ROWS", buffer) != nullptr;
+    }();
+    return set;
+}
+// The step a cohort planner bins its rows into (cohort_step_chunks). A step wider than the largest prefix owner
+// (owner_rows) has no owner that holds its rows, so a step that is not run wide (one launch over every chunk) runs
+// once per member instead of once per chunk. The wide step is therefore planned only when the members' windows run
+// every chunk-shared row family wide (wide_rows_complete); otherwise the step is the owner's width, where every such
+// family runs once per chunk. An explicit step (explicit_rows) is kept as set.
+[[nodiscard]] constexpr std::uint32_t cohort_plan_step_rows(std::uint32_t step_rows, bool explicit_rows,
+                                                            bool wide_rows_complete, std::uint32_t owner_rows) noexcept {
+    return explicit_rows || wide_rows_complete || step_rows <= owner_rows ? step_rows : owner_rows;
+}
+inline std::uint32_t cohort_plan_step_rows(bool wide_rows_complete, std::uint32_t owner_rows) {
+    return cohort_plan_step_rows(cohort_step_rows(), cohort_step_rows_explicit(), wide_rows_complete, owner_rows);
+}
 // The joint cycle's row budget (STRIX_COHORT_ROWS=16|32, default 32): every cohort route's cycle holds at most
 // max(this, 2 * lanes) verify rows (the batch runner's joint cycle and the serve cohort route).
 inline std::uint32_t cohort_joint_rows() {

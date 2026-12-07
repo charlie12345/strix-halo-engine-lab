@@ -628,8 +628,13 @@ private:
             } else if (g.size() == 1U) {
                 alone(g[0], g_rows[0]);
             } else {
+                // One model per cohort: the first planned member's window answers for every lane, once.
+                if (!wide_rows_complete_) {
+                    const auto window = runner_.lane(groups_[shared[g[0]]].lane).greedy->window_verifier()->owner_with_rows(g_rows[0]);
+                    wide_rows_complete_ = window && window->cohort_wide_rows_complete();
+                }
                 const auto steps = cohort_step_chunks<HipKnownPrefixWindow>(
-                    g_rows, cohort_step_rows(), kOwnerRows, [&](std::size_t k, std::uint32_t n) {
+                    g_rows, cohort_plan_step_rows(*wide_rows_complete_, kOwnerRows), kOwnerRows, [&](std::size_t k, std::uint32_t n) {
                         return runner_.lane(groups_[shared[g[k]]].lane).greedy->window_verifier()->owner_with_rows(n);
                     }, tiled_wide ? limits.step_rows : 0U);
                 for (const auto& step : steps) {
@@ -824,6 +829,7 @@ private:
     serve::PhaseProgram phase_{};
     bool packed_pending_ = false;
     bool packed_receipt_ = false;
+    std::optional<bool> wide_rows_complete_;  // the lanes' windows run every chunk-shared family wide (plan_pass)
 };
 
 }  // namespace strix::decode_cli

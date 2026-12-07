@@ -23,11 +23,13 @@
 #include <cstdio>
 #include <iomanip>
 #include <limits>
+#include <locale>
 #include <mutex>
 #include <optional>
 #include <sstream>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace strix::serve {
@@ -539,6 +541,23 @@ struct RunReceipt {
             partial.ns >= 0 && mixed.ns >= 0 && other_ns() >= 0;
     }
 };
+
+// The request's final output is independent of slot assignment, step boundaries and other requests.
+[[nodiscard]] inline std::string format_request_receipt(std::uint64_t request_id, std::string_view finish,
+                                                        std::span<const std::uint32_t> ids) {
+    std::ostringstream o;
+    o.imbue(std::locale::classic());
+    o << "{\"request_id\":" << request_id << ",\"finish\":\"" << finish << "\",\"generated_ids\":[";
+    auto digest = host_fnv::offset64;
+    const char* separator = "";
+    for (const auto id : ids) {
+        o << separator << id;
+        separator = ",";
+        digest = host_fnv::word(digest, id);
+    }
+    o << "],\"ids_digest\":\"" << std::hex << std::setw(16) << std::setfill('0') << digest << "\"}";
+    return o.str();
+}
 
 // Publication and accounting use the same bounds, including the stop token itself.
 [[nodiscard]] inline std::size_t retained_output_end(std::span<const std::uint32_t> tokens, std::size_t published,

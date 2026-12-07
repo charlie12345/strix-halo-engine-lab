@@ -1450,6 +1450,7 @@ private:
                   double duration_ms = 0.0) noexcept;
     [[nodiscard]] double timeline_now_ms();
     void finish(Lane& lane, std::string error = {});
+    void complete_request(CohortResult&& result);
     // Fails every lane of a failed backend pass, even when a release throws; rethrows the first such error once.
     // A lane that emitted nothing is requeued instead (requeue_failed_lane) only when `retryable` (retryable_failure).
     void fail_lanes(std::span<Lane* const> lanes, const std::string& error, bool retryable);

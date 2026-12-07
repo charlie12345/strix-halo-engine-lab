@@ -2175,7 +2175,7 @@ void CohortDecoder::admit() {
         r.done_ms = now_ms();
         r.cancelled = true;
         r.finish = "cancelled";
-        finished_.push_back(std::move(r));
+        complete_request(std::move(r));
         return true;
     });
     const bool lazy_lanes = backend_.lazy_resident_lanes();
@@ -2328,7 +2328,7 @@ void CohortDecoder::admit() {
                 r.done_ms = now_ms();
                 r.error = "admit: " + declined;
                 r.finish = "error";
-                finished_.push_back(std::move(r));
+                complete_request(std::move(r));
                 continue;
             }
         }
@@ -2507,6 +2507,19 @@ std::uint32_t CohortDecoder::settle_background_lanes() {
     }
 }
 
+void CohortDecoder::complete_request(CohortResult&& result) {
+    finished_.push_back(std::move(result));
+    if (run_window_.open()) {
+        const auto& completed = finished_.back();
+        try {
+            std::fprintf(stderr, "strix-serve-request/v1 %s\n",
+                         format_request_receipt(completed.id, completed.finish, completed.ids).c_str());
+        } catch (...) {
+            // Receipt formatting is optional and must never prevent lane retirement.
+        }
+    }
+}
+
 void CohortDecoder::finish(Lane& lane, std::string error) {
     lane.result.error = std::move(error);
     {
@@ -2585,7 +2598,7 @@ void CohortDecoder::finish(Lane& lane, std::string error) {
             if (config_.lane_home) config_.lane_home->forget_resident(static_cast<std::uint32_t>(i));
             std::cerr << "cohort decoder: prefix capture failed (" << ex.what() << "); lane retired without it\n";
         }
-        finished_.push_back(std::move(lane.result));
+        complete_request(std::move(lane.result));
         try {
             backend_.release(static_cast<std::uint32_t>(i));
         } catch (...) {

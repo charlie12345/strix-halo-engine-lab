@@ -492,6 +492,28 @@ void run_window_edges() {
     check(a.digest != b.digest && a.digest != strix::serve::RunReceipt{}.digest, "digest orders lanes and tokens");
     check(a.steady_rate() == 0.0 && a.whole_rate() == 0.0, "empty window has no rate");
 }
+void request_output_identity() {
+    const std::uint32_t ids[] = {7, 0, 0xffffffffU, 9};
+    const std::uint32_t reordered[] = {0, 7, 0xffffffffU, 9};
+    const auto solo = parse_json_unique(format_request_receipt(4, "stop", ids));
+    const auto cohort = parse_json_unique(format_request_receipt(19, "stop", ids));
+    const auto changed = parse_json_unique(format_request_receipt(4, "stop", reordered));
+    const auto shortened = parse_json_unique(format_request_receipt(4, "length", std::span(ids).first(3)));
+    check(at(solo, "request_id").as_int() == 4 && at(cohort, "request_id").as_int() == 19,
+          "request key is captured independently of the digest");
+    check(at(solo, "ids_digest").as_string() == at(cohort, "ids_digest").as_string() &&
+          at(solo, "ids_digest").as_string() != at(changed, "ids_digest").as_string() &&
+          at(solo, "ids_digest").as_string() != at(shortened, "ids_digest").as_string(),
+          "request digest tracks the complete sequence in order");
+    const auto& output = at(solo, "generated_ids").as_array();
+    check(output.size() == 4 && output[0].as_int() == 7 && output[1].as_int() == 0 &&
+          output[2].as_int() == 0xffffffffU && output[3].as_int() == 9 &&
+          at(solo, "finish").as_string() == "stop", "receipt includes every output and the stop ID");
+    const auto cancelled = parse_json_unique(format_request_receipt(4, "cancelled", {}));
+    check(at(cancelled, "generated_ids").as_array().empty() && at(cancelled, "finish").as_string() == "cancelled",
+          "cancelled request can have an empty output");
+}
+
 int main() {
 #if defined(_MSC_VER)
     // A failed assertion or abort must fail the test, never open a dialog.
@@ -523,6 +545,7 @@ int main() {
         run_window_partition_and_rates();
         run_window_capture_split();
         run_window_edges();
+        request_output_identity();
     } catch (const std::exception& e) {
         std::cerr << "FAIL: exception: " << e.what() << '\n';
         return 1;

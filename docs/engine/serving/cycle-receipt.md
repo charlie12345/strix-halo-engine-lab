@@ -48,6 +48,18 @@ under `cycle_ledger` while the switch is on and at least one round was recorded.
 totals, the per-lane-count table of rounds without a prompt unit, and the least-squares fit
 `fixed_ms + row_ms x rows + lane_ms x lanes`.
 
+The shared cohort decoder also writes one `strix-serve-request/v1` JSON record when an
+accepted request completes. `request_id` is the scheduler's request key and `finish` is its
+final disposition. `generated_ids` contains the full ordered result, including a terminating
+stop ID when present. Cancelled or failed requests carry the IDs accumulated before completion.
+`ids_digest` is 64-bit FNV-1a over the IDs in order, encoding each ID as eight little-endian bytes.
+The hash excludes the request key, lane assignment and timing.
+
+The served benchmark kit extracts these records to `req_ids.txt` as JSON lines sorted by
+request ID. For EXACT qualification, verify successful completion of the full workload and
+compare the entire `generated_ids` array for each matching request. Match requests by workload
+input if the server-assigned IDs differ across runs. Cycle and run digests track scheduling.
+
 ## Reading it
 
 `tools/serve_bench.py` computes the steady-state aggregate rate from these lines (`--log`) or from two ledger

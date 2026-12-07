@@ -375,6 +375,7 @@ struct Options {
     bool qwen_router_bf16 = true;
     // FAST decode dense weights (profile row decode_q6p): load-time Q6P32 copies, resolved by initialize_prefill_config.
     bool qwen_decode_q6p = false;
+    bool qwen_decode_iu4 = false;
     // FAST decode residual precision (profile row decode_f32_residual): FP32 HC streams and FP32 router input.
     bool qwen_decode_f32_residual = false;
     // Route decision of that row (strix::residual_precision::resolve): deciding route and, when declined, the reason.
@@ -2551,11 +2552,13 @@ inline bool qwen_promotion_key_wanted(strix::profile::Name tier) {
                 return !row.promotion.empty() && (row.tier == tier || (tier == Name::turbo && row.tier == Name::fast));
             });
 }
-inline bool qwen_decode_q4_cli(const Options& o) {
+inline bool qwen_decode_q4_cli(const Options& o, bool onfly_iu4 = false) {
     const char* registry = strix::profile::environment(o.product_profile_inputs.env, "STRIX_Q6P");
     return (!registry || registry[0] != '0') && !o.http_serve && !o.deployment_spec && o.mtp.cohort.empty() && o.generate_tokens > 0U &&
         !o.baseline && o.optimization_profile == OptimizationProfile::automatic && !o.any_low_level_flag &&
-        !o.route_owned && !o.prompt_lookup && !o.teacher_forced_score && !o.numerical_profile_explicit &&
+        (!o.route_owned || (onfly_iu4 && o.mtp.enabled && !o.route_owned_beyond_mtp)) && !o.prompt_lookup &&
+        (!o.teacher_forced_score || (onfly_iu4 && !o.teacher_prompt_route && !o.known_prefix_window)) &&
+        !o.numerical_profile_explicit &&
         !o.session_options_requested && o.session_save.empty() && o.session_load.empty() && !o.rtx_state_import &&
         !prefix_state_cache_requested(o) &&
         o.dense_q6p_pack_path.empty() && o.dense_trellis_pack_path.empty() &&

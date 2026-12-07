@@ -58,9 +58,54 @@ int clamp_rne(float x, int lo) {  // independent round-half-even
     if (fr > 0.5 || (fr == 0.5 && (q & 1))) ++q;
     return q < lo ? lo : (q > 7 ? 7 : q);
 }
+// Synthetic packed Q8_0 with per-block scales, using the Qwen4 input widths
+// and a partial output tile. Measure dense output error against the Q8_0 rows.
+void decode_iu4_fixture(std::size_t k) {
+    constexpr std::size_t outputs = 65;
+    constexpr unsigned activation_rows = 8;
+    const auto row_bytes = core::onfly::q8_row_bytes(k);
+    std::vector<std::uint8_t> source(outputs * row_bytes);
+    std::uint32_t seed = 41;
+    for (std::size_t block = 0; block < source.size(); block += 34) {
+        const auto scale = core::onfly::f32_to_f16_bits(0x1p-12f * static_cast<float>(1U + lcg(seed) % 17U));
+        source[block] = static_cast<std::uint8_t>(scale);
+        source[block + 1U] = static_cast<std::uint8_t>(scale >> 8U);
+        for (std::size_t j = 0; j < 32U; ++j)
+            source[block + 2U + j] = static_cast<std::uint8_t>(static_cast<int>(lcg(seed) % 255U) - 127);
+    }
+    const auto copy = core::onfly::convert_q8_0_host(source.data(), outputs, k, onfly_i4::kScaleMse);
+    const auto padded = core::onfly::padded_outputs(outputs);
+    std::vector<float> activations(activation_rows * k);
+    for (auto& x : activations) x = 0x1p-7f * static_cast<float>(static_cast<int>(lcg(seed) % 255U) - 127);
+    double ref_energy = 0.0, error_energy = 0.0, wrong_sign_energy = 0.0;
+    for (unsigned row = 0; row < activation_rows; ++row) {
+        for (std::size_t c = 0; c < outputs; ++c) {
+            double reference = 0.0, projected = 0.0;
+            for (std::size_t j = 0; j < k; ++j) {
+                const auto* block = source.data() + c * row_bytes + j / 32U * 34U;
+                const auto scale = core::onfly::f16_bits_to_f32(static_cast<std::uint16_t>(block[0] | block[1] << 8U));
+                const auto byte = ((j / 16U * (padded / 16U) + c / 16U) * 16U + c % 16U) * 8U + (j % 16U) / 2U;
+                const auto four = static_cast<int>((copy.packed[byte] >> (j % 2U * 4U)) & 15U);
+                const auto four_scale = core::onfly::f16_bits_to_f32(copy.scales[c * (k / 64U) + j / 64U]);
+                const double x = activations[row * k + j];
+                reference += x * static_cast<std::int8_t>(block[2U + j % 32U]) * scale;
+                projected += x * (four < 8 ? four : four - 16) * four_scale;
+            }
+            ref_energy += reference * reference;
+            error_energy += (projected - reference) * (projected - reference);
+            wrong_sign_energy += (projected + reference) * (projected + reference);
+        }
+    }
+    const auto nrmse = std::sqrt(error_energy / ref_energy);
+    std::cout << "decode IU4 fixture K=" << k << " NRMSE=" << nrmse << '\n';
+    expect(std::isfinite(nrmse) && nrmse < 0.16, "IU4 projection fixture matches the Q8_0 error envelope");
+    expect(std::sqrt(wrong_sign_energy / ref_energy) > 0.16, "IU4 fixture rejects a sign-inverted projection");
+}
 }  // namespace
 
 int main() {
+    decode_iu4_fixture(2048U);
+    decode_iu4_fixture(4096U);
     // Decode Q4 pack: the HC down tensor of every core HC geometry ([rank][hidden * streams]: flash-next 10240 x 320,
     // Qwen4 8192 x 256) takes the Q4G64 layout; a mixed shape or an HC up tensor does not.
     {
@@ -325,6 +370,38 @@ int main() {
     const auto cli = decode_cli::initialize_prefill_config({options_for({"--profile", "turbo", "--turbo-weights", "onfly", "--turbo-onfly-groups=gdn_in,gdn_out"}), {}});
     const auto serve = decode_cli::initialize_prefill_config({options_for({"--profile", "turbo", "--turbo-weights", "onfly"}), {{"STRIX_TURBO_ONFLY_GROUPS", "gdn_in,gdn_out"}}});
     const auto native = decode_cli::initialize_prefill_config({options_for({}), {}});
+    {
+        namespace p = strix::qwen::profile;
+        const auto run = [&](p::Name tier, const char* value, bool http = false) {
+            auto options = options_for({});
+            options.http_serve = http;
+            p::Inputs inputs;
+            inputs.env = [value](const char* key) -> const char* {
+                return std::string_view(key) == "STRIX_QWEN_DECODE_IU4" ? value : nullptr;
+            };
+            options.product_profile = p::resolve(tier, inputs);
+            return decode_cli::initialize_prefill_config({options, {}});
+        };
+        for (const auto tier : {p::Name::turbo, p::Name::fast}) {
+            const auto off = run(tier, nullptr);
+            const auto explicit_off = run(tier, "0");
+            const auto on = run(tier, "1");
+            expect(!off.options.turbo.active() && !explicit_off.options.turbo.active() &&
+                   off.options.product_profile.fingerprint() == explicit_off.options.product_profile.fingerprint(),
+                   "unqualified IU4 candidate preserves the incumbent profile fingerprint");
+            expect(on.options.qwen_decode_iu4 && on.options.turbo.active() &&
+                   on.options.turbo.scale_rule == onfly_i4::kScaleMse &&
+                   on.options.turbo.row_reduction.effective == core::iu4_rows::RowReduction::canonical &&
+                   on.options.product_profile.fingerprint() != off.options.product_profile.fingerprint(),
+                   "explicit IU4 candidate binds MSE conversion and canonical rows with a separate fingerprint");
+        }
+        for (const auto tier : {p::Name::standard, p::Name::quality, p::Name::turbo}) {
+            bool refused = false;
+            try { static_cast<void>(run(tier, "1", tier == p::Name::turbo)); }
+            catch (const std::invalid_argument&) { refused = true; }
+            expect(refused, "IU4 candidate is refused in EXACT, quality and HTTP");
+        }
+    }
     expect(cli.options.turbo.identity() == serve.options.turbo.identity() && cli.options.turbo.active(), "CLI and server resolve the same effective turbo value");
     expect(cli.options.product_profile.onfly.identity() == cli.options.turbo.identity() &&
            serve.options.product_profile.onfly.identity() == serve.options.turbo.identity(), "capabilities retain the resolved request");

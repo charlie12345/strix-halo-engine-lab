@@ -13,6 +13,7 @@
 #include "strix/compact_stage_images.hpp"
 #include "strix/qwen_router_bf16.hpp"
 #include "strix/qwen_onfly_i4.hpp"
+#include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "strix/hip_onfly_q6p.hpp"
 #include "strix/qwen_allon.hpp"
 #include "strix/residual_precision_route.hpp"
@@ -720,9 +721,26 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
     }, result.options.product_profile.weights.effective == strix::profile::turbo::Source::onfly ? strix::onfly_i4::Source::onfly :
        result.options.product_profile.weights.effective == strix::profile::turbo::Source::converted ? strix::onfly_i4::Source::converted :
        strix::onfly_i4::Source::native, result.options.product_profile.weights.pack);
-    result.options.product_profile.onfly = result.options.turbo;
-    validate_onfly_i4_routes(result.options);
     auto& o = result.options;
+    if (const auto* row = o.product_profile.find("decode_iu4"); row && row->value != "0") {
+        const auto pack_q4 = o.product_profile.find("decode_q4");
+        const auto tap = result.environment.find("STRIX_IU4_TAP_DIR");
+        if (row->value != "1") throw std::invalid_argument("STRIX_QWEN_DECODE_IU4 expects 0 or 1");
+        if ((!o.product_profile.is_turbo() && o.product_profile.profile != strix::profile::Name::fast) ||
+            !exact_defaults || !enabled("STRIX_Q6P") || !qwen_decode_q4_cli(o, true) ||
+            request.paired_prefill || resident_layer_pair(o) || !o.image_rows.empty() ||
+            o.turbo.active() || o.qwen_decode_q6p ||
+            (pack_q4 && pack_q4->value == "1") || (tap != result.environment.end() && !tap->second.empty()))
+            throw std::invalid_argument("decode_iu4 requires FAST or TURBO native weights on eager HIP C1 text decode");
+        o.qwen_decode_iu4 = true;
+        // Fixed scale and reduction contract for the qualification arm. The incumbent onfly controls
+        // apply to --turbo-weights onfly, which is independently qualified.
+        o.turbo = onfly_i4::resolve({"", "mse", ""}, [](const char* name) -> const char* {
+            return std::string_view(name) == "STRIX_IU4_R8_SINGLE_DECODE" ? "0" : nullptr;
+        }, onfly_i4::Source::onfly);
+    }
+    o.product_profile.onfly = o.turbo;
+    validate_onfly_i4_routes(o);
     if (const auto* row = o.product_profile.find("decode_q4"); row && row->value == "1") {
         if (!o.product_profile.is_turbo() || !exact_defaults || !qwen_decode_q4_cli(o) ||
             !o.turbo.converted() || !o.qwen_decode_q6p)
@@ -1041,6 +1059,11 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
         !env_is(request.environment, "STRIX_BASELINE", "1"))
         return resolve_yarn_config(request, model, info, manifest, verified_content, capabilities, memory);
     auto result = initialize_prefill_config(request, model.hidden_size);
+    if (result.options.qwen_decode_iu4 &&
+        (model.name != model_data::qwen4_35b_a3b::name ||
+         qwen::profile::q8_layout(result.options.product_profile) != q8_decode::Layout::native ||
+         qwen_onfly_i4_reservation(manifest, result.options.turbo) == 0U))
+        throw std::invalid_argument("decode_iu4 requires Qwen4 with eligible native Q8_0 dense projections");
     result.options.ple_paged = page_ple;
     if (paging.resident_reclaim) result.environment[ple_paged_switch] = "1";
     if (request.environment.contains(ple_paged_switch) || paging.resident_reclaim)

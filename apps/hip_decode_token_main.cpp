@@ -2961,19 +2961,25 @@ static int run_decode_entry(
     auto decode_q4_pack = options.qwen_decode_q4_pack.empty() ? nullptr :
         strix::lowbit_iu4::open_converted_pack(options.qwen_decode_q4_pack, options.model_path);
     std::string decode_q4_sha;
+    strix::QwenDecodeQ4Plan q4_plan;
     if (decode_q4_pack) {
         decode_q4_sha = strix::model_content_identity_hex(strix::pack_content_identity(options.qwen_decode_q4_pack));
         if (decode_q4_sha != options.product_profile.decode_q4_pack_identity)
             throw std::invalid_argument("decode Q4 pack changed after profile resolution");
-        const auto plan = strix::plan_qwen_decode_q4(manifest, options.turbo, *decode_q4_pack);
-        (void)strix::plan_uma_reservation_growth(shared_model_inventory, plan.device_bytes, plan.staging_bytes,
+        q4_plan = strix::plan_qwen_decode_q4(manifest, options.turbo, *decode_q4_pack);
+    } else if (options.qwen_decode_iu4) {
+        q4_plan.device_bytes = strix::qwen_onfly_i4_reservation(manifest, options.turbo);
+    }
+    if (q4_plan.device_bytes) {
+        (void)strix::plan_uma_reservation_growth(shared_model_inventory, q4_plan.device_bytes, q4_plan.staging_bytes,
             {options.model_retained_budget, options.model_setup_peak_budget});
         strix::decode_cli::PrefillCapabilities caps;
         const auto free = strix::decode_cli::observe_prefill_memory(caps);
-        if ((free.available && plan.device_bytes + plan.staging_bytes > *free.available) ||
+        if ((free.available && q4_plan.device_bytes + q4_plan.staging_bytes > *free.available) ||
             (free.gtt_limit && free.gtt_used && (*free.gtt_used > *free.gtt_limit ||
-                plan.device_bytes > *free.gtt_limit - *free.gtt_used)))
-            throw std::runtime_error("decode Q4 copies exceed available UMA/GTT");
+                q4_plan.device_bytes > *free.gtt_limit - *free.gtt_used)))
+            throw std::runtime_error(options.qwen_decode_iu4 ? "decode IU4 copies exceed available UMA/GTT" :
+                "decode Q4 copies exceed available UMA/GTT");
     }
     const auto onfly_i4_owner = strix::load_hip_qwen_onfly_i4(manifest, model_residency.binding(), options.turbo,
         options.model_path, decode_q4_pack.get(), options.qwen_decode_q4_tap);
@@ -5512,8 +5518,11 @@ static int run_decode_entry(
         correlation.execution_identity = compiled.execution_identity;
         correlation.row = 0; correlation.rows = 1; correlation.step_id = UINT32_MAX;
         strix::ExecutionCorrelationScope token_correlation(correlation);
-        strix::ExecutionPhaseScope token_phase(session.next_position < options.tokens.size() || !options.generate_tokens
-            ? strix::ExecutionPhase::prefill : strix::ExecutionPhase::token);
+        const bool prompt_row = session.next_position < options.tokens.size() || !options.generate_tokens;
+        strix::ExecutionPhaseScope token_phase(prompt_row ? strix::ExecutionPhase::prefill : strix::ExecutionPhase::token);
+        std::optional<strix::q6p::iu4::SuspendScope> prompt_reference;
+        // The serial scorer consumes held-out tokens through these decode steps.
+        if (options.qwen_decode_iu4 && prompt_row && !options.teacher_forced_score) prompt_reference.emplace();
         original_work_device->require_original();
         if (arena_pin) {
             if (input_access_epoch == UINT64_MAX) throw std::overflow_error("integer input epochs exhausted");

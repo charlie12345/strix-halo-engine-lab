@@ -117,3 +117,11 @@ The operator fixture calls the chunk route directly, so `=0` exercises its retai
 OFF restoration requires complete output/state comparison on the production entry point. Inspect prep VGPR/LDS
 and spill counts before timing: longer conv segments may reduce parallelism, and extra row-factor LDS/branches
 may outweigh reduced SFU work. There is no speed claim until native interleaved complete-workload timing passes.
+
+## FP16 beta/alpha gates (`gdn_gates_f16`, identity tag `gatef16`)
+
+`STRIX_PREFILL_GDN_GATES_F16=1` projects the beta/alpha gates on the shared FP16 dense core
+(`core/f16_dense_tall.hpp`) and needs this chunk route. FAST runs it for prompts of 1..8,192 tokens through a
+band timing row in `include/strix/qwen_profile_table.hpp`: an 8K FAST prefill measured 4,056.0 -> 4,035.3 ms,
+and the FAST+P1+G1 composite passed the 8K gate per prompt. Above 8,192 tokens there is no timing, so FAST
+leaves it off. TURBO keeps it. `=0` or `--prefill-disable gdn_gates_f16` turns it off.

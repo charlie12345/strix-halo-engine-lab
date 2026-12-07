@@ -138,11 +138,14 @@ inline constexpr Lever table[] = {
      .kind = Kind::bit_changing, .ready = {true, false, true, false}, .runnable = {false, false, false, true},
      .target = "plef16", .off = "0", .source = "turbo ahead of qualification; changes logits",
      .provisional = {false, false, false, true}, .identity = {{{"0", "v1"}, {"1", "v1"}}}},
+    // FAST default in its timed band (ladder row below): FAST ABAB 4,056.0 -> 4,035.3 ms at 8K; FAST+P1+G1 gate PASS.
     {.name = "gdn_gates_f16", .env = "STRIX_PREFILL_GDN_GATES_F16", .option = "",
-     .value = {"", "", "", "1"}, .builtin = "0",
-     .kind = Kind::bit_changing, .ready = {true, false, true, false}, .runnable = {false, false, false, true},
-     .target = "gatef16 (needs gdn_fp16_chunk)", .off = "0", .source = "turbo ahead of qualification; changes logits",
-     .provisional = {false, false, false, true}, .identity = {{{"0", "v1"}, {"1", "v1"}}}},
+     .value = {"", "1", "", "1"}, .builtin = "0",
+     .kind = Kind::bit_changing, .ready = {true, false, true, false}, .runnable = {false, true, false, true},
+     .target = "gatef16 (needs gdn_fp16_chunk)", .off = "0",
+     .source = "GDN beta/alpha gates on FP16 WMMA; FAST runs it where its band timing row applies (8K gate of the "
+               "FAST+P1+G1 composite per window PASS, FAST+G1 alone re-gated in the integrated campaign); changes logits",
+     .provisional = {false, true, false, true}, .identity = {{{"0", "v1"}, {"1", "v1"}}}},
     {.name = "output_head", .env = "", .option = "--output-head-profile",
      .value = {"", "fp16-output-head", ""}, .builtin = "default",
      .kind = Kind::bit_changing, .ready = {true, false, true}, .runnable = {false, false, false},
@@ -256,6 +259,13 @@ inline constexpr std::string_view kCap9Receipt32k =
     "compared with the row noise: re-timed in the final campaign before it is relied on); "
     "quality measured at 8K (KL 0.00528 top-1 0.9707 dNLL +0.0050)";
 
+// gdn_gates_f16 FAST receipt (q1fast2 G1, bin g1 3f72e253, wave4 Q1FAST2-RESULT): traced gates 56.63 -> 32.87 ms/request.
+inline constexpr double kGdnGatesF16Speedup8k = 4056.0 / 4035.3;
+inline constexpr double kGdnGatesF16Noise = (4066.0 - 4032.0) / 2.0 / 4056.0;
+inline constexpr std::string_view kGdnGatesF16Receipt8k =
+    "q1fast2 G1 11-14 bin g1 3f72e253 p8192 FAST 4056.0 ms (4048-4066, n 3) -> FAST+gatef16 4035.3 ms (4032-4038, n 3), "
+    "-20.6 ms; FAST+P1 -> +G1 3991.4 -> 3978.2 ms (n 2); EXACT unaffected (logits 44515d5e395ffb1d both arms)";
+
 // Ladder rows of this table (resolve() always reads them): workload speed receipts for automatic profile cells, and the
 // incumbent grants of the cells the resolver ran before the ladder rule (inside fast_regimes they are qualified, outside
 // provisional, as before). Quality gates above also apply.
@@ -295,5 +305,13 @@ inline constexpr ::strix::profile::LadderRow ladder_rows[] = {
      .device = "gfx1151", .min_context = 8193, .max_context = 32768, .min_lanes = 1, .max_lanes = 1,
      .speedup = kCap9Speedup32k, .noise = kCap9Noise, .receipt = kCap9Receipt32k, .identity = "route-prune-v1", .band_bound = true,
      .band_evidence = {{8193, 32768}, {8192}, "Composite gate at 8K; no 32K gate length cited.", false}},
+    // FAST gdn_gates_f16 timing receipt (q1fast2 G1, #597): FAST vs FAST+G1, one gfx1151 node, 8K, n 3/3 each arm,
+    // ranges 4,048-4,066 vs 4,032-4,038 ms (separated). Noise = half the pooled range over the FAST median.
+    {.lever = "gdn_gates_f16", .value = "1", .tier = Name::fast, .phase = ::strix::profile::Phase::prefill,
+     .device = "gfx1151", .min_context = 1, .max_context = 8192, .min_lanes = 1, .max_lanes = 1,
+     .speedup = kGdnGatesF16Speedup8k, .noise = kGdnGatesF16Noise, .receipt = kGdnGatesF16Receipt8k, .identity = "v1",
+     .band_bound = true,
+     .band_evidence = {{8192}, {8192}, "Gate at 8K: FAST+P1+G1 vs EXACT, 5 prompts / 1,280 rows, KL 0.00681, top-1 "
+                       "0.9703, dNLL -0.0093, per prompt KL 0.00104..0.01176.", true, false}},
     // Sealed mixed Q4 decode rows are bound here by promotion ID.
 };

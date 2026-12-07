@@ -414,8 +414,8 @@ std::uint32_t HipMtpGreedyRuntime::draft_begin(const HipMtpTargetHiddenTicket& i
         const bool survival=cost_model && i.window && i.window->survival_controller() && !full_chain;
         // Without a min-p cut (and without the survival controller) the chain runs sync-free: no keep test.
         const std::function<bool(std::span<const float>)> keep=((worth && i.min_probability>0.0F) || survival) && cost_model && i.window && !full_chain?
-            std::function<bool(std::span<const float>)>([&](std::span<const float> p){
-                return i.window->worth_drafting(p,i.mtp->draft_runner_up_probabilities());}):
+            std::function<bool(std::span<const float>)>([&i,depth](std::span<const float> p){
+                return i.window->worth_drafting(p,i.mtp->draft_runner_up_probabilities(),depth);}):
             std::function<bool(std::span<const float>)>{};
         require(!sampler || !depth || i.mtp->draft_head(),"MTP speculative sampling requires the draft chain");
         i.ds=Impl::DraftState{};
@@ -452,7 +452,7 @@ std::uint32_t HipMtpGreedyRuntime::draft_begin(const HipMtpTargetHiddenTicket& i
         } else if(i.mtp->draft_head()) {
             const bool confidence=confidence_depth.enabled() && !full_chain;
             const auto schedule=keep && !sampler && !confidence && i.candidates.empty()
-                ? i.window->draft_schedule() : spec::MtpDraftSchedule{};
+                ? i.window->draft_schedule(depth) : spec::MtpDraftSchedule{};
             i.ds.open=i.mtp->propose_chain_begin(i.plan,i.activation,*i.session,i.draft,depth,
                 full_chain || survival || confidence?0.0F:i.min_probability,
                 confidence || !i.candidates.empty()?decltype(keep){}:keep,
@@ -486,7 +486,11 @@ void HipMtpGreedyRuntime::draft_end() {
     try {
         if(i.ds.open) {i.candidates=i.mtp->propose_chain_finish();i.ds.open=false;}
         else if(i.mtp->draft_head() && !i.ds.copy_first) i.candidates.clear();
-        if(survival || (i.window && i.window->depth_controller())) {
+        if(i.window && i.window->prices_draft_steps()) {
+            const auto steps=i.mtp->execution_stats().full_forward_rows-i.ds.forward_start;
+            i.window->note_draft(static_cast<std::uint32_t>(steps),
+                std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-i.ds.start).count());
+        } else if(survival || (i.window && i.window->depth_controller())) {
             const auto steps=i.context_first || i.confidence_depth.enabled()
                 ? i.mtp->execution_stats().full_forward_rows-i.ds.forward_start
                 : i.ds.copy_first?0U:i.candidates.size();
@@ -920,6 +924,10 @@ HipMtpGreedyCycleResult HipMtpGreedyRuntime::cycle(const HipMtpTargetHiddenTicke
     auto is_eos=[&](std::uint32_t t){return std::find(eos.begin(),eos.end(),t)!=eos.end();};
     require(!transaction || (!i.target->token_sampler() && (!i.window || i.window->policy_selection_admitted())),
         "MTP transaction requires serial-equivalent greedy target execution");
+    using Clock = std::chrono::steady_clock;
+    static const bool log_timing = envcfg::lookup_unrecorded("STRIX_CYCLE_LOG") != nullptr;
+    const auto draft_start = log_timing ? Clock::now() : Clock::time_point{};
+    const auto draft_rows_start = log_timing ? i.mtp->execution_stats().full_forward_rows : 0U;
     std::optional<HipMtpResidentDraft> resident;
     std::uint32_t depth=0;
     if(spec::mtp_resident_window_enabled() && !transaction && i.window && i.cycle_depth_policy().fixed() &&
@@ -939,9 +947,8 @@ HipMtpGreedyCycleResult HipMtpGreedyRuntime::cycle(const HipMtpTargetHiddenTicke
         } else spec::run_resident_draft_chain(*this);
     } else depth=begin_cycle_draft(initial,max_candidates,budget,eos,true,!transaction);
     if(!i.busy){HipMtpGreedyCycleResult out;out.final_target=initial;out.eos=true;return out;}
-    using Clock = std::chrono::steady_clock;
     const bool measure_verify = strix::serve::cycle_receipt_enabled();
-    const auto verify_start = measure_verify ? Clock::now() : Clock::time_point{};
+    const auto verify_start = measure_verify || log_timing ? Clock::now() : Clock::time_point{};
     if(i.window) {
         const auto verify = [&] {
             return i.window->verify(*i.session,*i.dispatcher,initial,i.candidates,budget,eos,
@@ -952,8 +959,19 @@ HipMtpGreedyCycleResult HipMtpGreedyRuntime::cycle(const HipMtpTargetHiddenTicke
         };
         const auto commit = [&](HipMtpVerifiedTargetRows verified) {
             std::optional<double> verify_ms;
-            if(measure_verify) verify_ms = std::chrono::duration<double, std::milli>(Clock::now()-verify_start).count();
+            const auto verify_end = measure_verify || log_timing ? Clock::now() : Clock::time_point{};
+            if(measure_verify) verify_ms = std::chrono::duration<double, std::milli>(verify_end-verify_start).count();
+            const auto physical_rows=verified.physical_rows;
+            const auto draft_steps=log_timing?i.mtp->execution_stats().full_forward_rows-draft_rows_start:0U;
             auto out = finish_cycle(initial,std::move(verified),budget,eos);
+            if(log_timing) {
+                const auto ms=[](Clock::duration elapsed) {return std::chrono::duration<double,std::milli>(elapsed).count();};
+                std::fprintf(stderr,
+                    "mtp-cycle-timing rows=%u active=%u steps=%llu accepted=%u emitted=%zu draft_ms=%.6f verify_ms=%.6f reconcile_ms=%.6f joined=%u\n",
+                    physical_rows,out.target_window_rows,static_cast<unsigned long long>(draft_steps),out.accepted_candidates,
+                    out.emitted_tokens.size(),ms(verify_start-draft_start),ms(verify_end-verify_start),
+                    ms(Clock::now()-verify_end),resident?1U:0U);
+            }
             out.verify_wall_ms = verify_ms;
             return out;
         };

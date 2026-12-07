@@ -4810,6 +4810,10 @@ static int run_decode_entry(
                 policy.checkpoint_retained_byte_budget = options.mtp.window_checkpoint_bytes;
                 policy.total_retained_byte_budget = options.mtp.window_total_bytes - retained_total;
                 policy.min_probability = strix::decode_cli::mtp_draft_min_probability(options.mtp);
+                const char* controller = strix::levers::raw("STRIX_MTP_CONTROLLER");
+                policy.price_draft_steps = strix::mtp_priced_minp(options.product_profile.is_turbo(),options.baseline,
+                    controller?controller:"") && !strix::spec::configured_mtp_depth_policy().fixed() &&
+                    strix::envcfg::flag("STRIX_MTP_DRAFT_WORTH",true);
                 policy.timing_independent_schedule =
                     strix::decode_cli::mtp_sampling(options.mtp) && !options.mtp.sample_timing_schedule;
                 // Persisted window costs (cost_table_directory_from_env; OFF: STRIX_COST_TABLE=0): the
@@ -4829,6 +4833,8 @@ static int run_decode_entry(
                 }
                 auto verifier = std::make_shared<strix::HipMtpWindowVerifier>(std::move(target), std::move(owners),
                     request_parents->resources, request_parents, policy, generations);
+                if(policy.price_draft_steps)
+                    std::cerr << "mtp priced-minp-v1 " << (verifier->prices_draft_steps()?"active":"declined") << '\n';
                 request_parents->window_setup = {union_steps, union_total, union_generation, retained_total};
                 return verifier;
             };

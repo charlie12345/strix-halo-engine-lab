@@ -327,6 +327,7 @@ struct HipMtpWindowVerifier::Impl {
     // cycles is chosen once more; that sample replaces a higher estimate. A probe that confirms the estimate
     // doubles the option's interval (STRIX_MTP_REPROBE=N cycles, 0 = never).
     std::uint64_t cycle_index=0,reprobe_cycles=64;
+    bool price_draft_steps=false;
     double chain_ms=0.0;std::uint32_t chain_steps=0; // the current cycle's draft chain (note_draft)
     std::optional<std::chrono::steady_clock::time_point> last_end;
     // Persisted min-p controller costs (cost_table_directory_from_env plus the app's resolved cost_table_configuration; the
@@ -396,12 +397,15 @@ struct HipMtpWindowVerifier::Impl {
         packed_slot_owners=std::ranges::all_of(owners,[](const auto& owner) {
             return owner.window->supports_empty_slot_commit() && owner.serial_equivalent;
         });
+        price_draft_steps=policy.price_draft_steps && prefix && owners.size()>1U && min_probability>0.0F &&
+            std::ranges::all_of(owners,[this](const auto& entry){return width_admitted(entry.rows);}) &&
+            !timing_independent && !hip_mtp_full_chain_diagnostic();
         {
             // STRIX_MTP_WINDOW_COST=legacy: EMA cost estimates without re-probes (the D-022 behaviour before D-042).
             const char* cost=envcfg::lookup_unrecorded("STRIX_MTP_WINDOW_COST");
             const auto model=cost && std::string_view(cost)=="legacy"?MtpWindowCostEstimate::Model::legacy:MtpWindowCostEstimate::Model::robust;
             std::vector<std::uint32_t> rows;for(const auto& o:owners) rows.push_back(o.rows);
-            minp=std::make_unique<MtpMinPWindowController>(std::move(rows),min_probability,model,64,timing_independent);
+            minp=std::make_unique<MtpMinPWindowController>(std::move(rows),min_probability,model,64,timing_independent,price_draft_steps);
         }
         if(prefix && mtp_depth_controller_enabled() && !timing_independent) {
             require(!target->token_sampler(),"depth MTP controller requires greedy selection");
@@ -426,7 +430,7 @@ struct HipMtpWindowVerifier::Impl {
         cost_configuration=policy.cost_table_configuration;
         cost_baseline=policy.cost_table_baseline;
         cost_tables=cost_configuration && prefix && min_probability>0.0F && !timing_independent && !depth && !survival &&
-            !hip_mtp_full_chain_diagnostic() && mtp_request_reset();
+            !price_draft_steps && !hip_mtp_full_chain_diagnostic() && mtp_request_reset();
         if(cost_tables) {
             const auto resolved=cost_table_directory_resolve(cost_baseline);
             static std::atomic<bool> reported{false};
@@ -542,9 +546,9 @@ struct HipMtpWindowVerifier::Impl {
     }
     // Keep drafting while some longer chain (future drafts at the lookahead acceptance) has a better best
     // option than the drafts so far; after a weak first draft, one exploration step regardless.
-    spec::MtpDraftSchedule draft_schedule() const {
+    spec::MtpDraftSchedule draft_schedule(std::uint32_t max_draft_steps) const {
         if (depth) return {};
-        if (!survival) return minp ? minp->draft_schedule() : spec::MtpDraftSchedule{};
+        if (!survival) return minp ? minp->draft_schedule(max_draft_steps) : spec::MtpDraftSchedule{};
         spec::MtpDraftSchedule plan;
         if (options.size() > plan.max_depth || owners.back().rows - 1U > plan.max_depth) return plan;
         plan.kind = spec::MtpDraftSchedule::Kind::survival;
@@ -628,11 +632,14 @@ struct HipMtpWindowVerifier::Impl {
         std::array<std::uint8_t,8> mask{};
         for(std::size_t o=0;o<owners.size();++o) mask[o]=fits(owners[o])?1U:0U;
         const auto admitted=std::span<const std::uint8_t>(mask.data(),owners.size());
-        const auto chosen=depth?depth->choose(p,candidates,admitted):minp->choose(p,candidates,admitted);
+        const auto chosen=depth?depth->choose(p,candidates,admitted):minp->choose(p,candidates,admitted,chain_steps?chain_ms:0.0);
         return chosen==MtpMinPWindowController::serial?nullptr:&owners[chosen];
     }
     // A cohort cycle is not a sample of any owner's cost; the next cycle measures from here.
-    void skip_sample() {last_end=std::chrono::steady_clock::now();}
+    void skip_sample() {
+        last_end=std::chrono::steady_clock::now();
+        if(price_draft_steps) {chain_steps=0;chain_ms=0.0;}
+    }
     Owner* owner_of(std::uint32_t rows) {for(auto& o:owners) if(o.rows==rows) return &o;return nullptr;}
     std::string_view width_identity(std::uint32_t rows) const noexcept {
         if(rows==4U) return width_identities[0];
@@ -667,10 +674,12 @@ struct HipMtpWindowVerifier::Impl {
         }
         if(last_end && emitted) {
             const auto ms=std::chrono::duration<double,std::milli>(now-*last_end).count();
-            minp->observe(owner?static_cast<std::size_t>(owner-owners.data()):MtpMinPWindowController::serial,emitted,ms);
+            minp->observe(owner?static_cast<std::size_t>(owner-owners.data()):MtpMinPWindowController::serial,emitted,ms,
+                chain_steps,chain_steps?chain_ms:0.0);
             if(depth)depth->observe(owner?static_cast<std::size_t>(owner-owners.data()):MtpDepthWindowController::serial,emitted,ms);
         }
         last_end=now;
+        if(price_draft_steps) {chain_steps=0;chain_ms=0.0;}
     }
 };
 HipMtpWindowVerifier::HipMtpWindowVerifier(std::shared_ptr<HipMtpTargetHidden> target,
@@ -1190,11 +1199,17 @@ void HipMtpWindowVerifier::clear_external_rows() noexcept {
     if(i.minp)i.minp->clear_external_rows();
     if(i.depth)i.depth->clear_external_rows();
 }
-bool HipMtpWindowVerifier::worth_drafting(std::span<const float> probabilities,std::span<const float> runner_ups) const {
+bool HipMtpWindowVerifier::worth_drafting(std::span<const float> probabilities,std::span<const float> runner_ups,
+    std::uint32_t max_draft_steps) const {
     if(impl_->depth)return impl_->depth->worth_drafting(probabilities);
-    return impl_->survival?impl_->survival_keep(probabilities,runner_ups):impl_->minp->worth_drafting(probabilities);
+    return impl_->survival?impl_->survival_keep(probabilities,runner_ups):impl_->minp->worth_drafting(probabilities,max_draft_steps);
 }
-spec::MtpDraftSchedule HipMtpWindowVerifier::draft_schedule() const { return impl_->draft_schedule(); }
+spec::MtpDraftSchedule HipMtpWindowVerifier::draft_schedule(std::uint32_t max_draft_steps) const {
+    return impl_->draft_schedule(max_draft_steps);
+}
+bool HipMtpWindowVerifier::prices_draft_steps() const noexcept {
+    return impl_->price_draft_steps && !impl_->target->token_sampler();
+}
 bool HipMtpWindowVerifier::survival_controller() const noexcept {return impl_->survival;}
 bool HipMtpWindowVerifier::depth_controller() const noexcept {return static_cast<bool>(impl_->depth);}
 std::vector<MtpDepthWindowController::CostStats> HipMtpWindowVerifier::depth_cost_stats() const {
@@ -1206,7 +1221,11 @@ std::vector<MtpDepthWindowController::CostStats> HipMtpWindowVerifier::draft_dep
 MtpDepthWindowController::AcceptanceStats HipMtpWindowVerifier::depth_acceptance(std::size_t depth_index) const {
     return impl_->depth ? impl_->depth->depth_acceptance(depth_index) : MtpDepthWindowController::AcceptanceStats{};
 }
-void HipMtpWindowVerifier::prepare_cycle(const SerialSessionContext& session) {impl_->prepare_costs(session);}
+void HipMtpWindowVerifier::prepare_cycle(const SerialSessionContext& session) {
+    auto& i=*impl_;
+    if(i.price_draft_steps && i.minp->set_price_draft_steps(prices_draft_steps())) i.last_end.reset();
+    i.prepare_costs(session);
+}
 void HipMtpWindowVerifier::note_draft(std::uint32_t steps,double ms) noexcept {
     impl_->chain_steps=steps;impl_->chain_ms=ms;
     if(impl_->depth) {
@@ -1307,6 +1326,7 @@ HipMtpVerifiedTargetRows HipMtpWindowVerifier::verify(SerialSessionContext& sess
     // Rows whose drafts can be accepted; the owner's later rows are padding (outside the expert union
     // when fewer than its physical rows).
     const auto active=option?option->active:rows;
+    out.physical_rows=rows;
     out.chosen_rows=active;
     const auto calibrate=[&](std::size_t accepted,std::size_t verified) {
         if(transaction || probabilities.size()!=candidates.size()) return;

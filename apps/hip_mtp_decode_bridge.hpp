@@ -4336,7 +4336,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
             <<"  \"mtp_target_window_rows_set\":[";
         if(window){const auto stats=window->owner_stats();for(std::size_t s=1;s<stats.size();++s)output<<(s>1?",":"")<<stats[s].rows;}
         output<<"],\n  \"mtp_spec_min_p\":"<<mtp_draft_min_probability(m)<<",\n"
-            <<"  \"mtp_window_controller\":\""<<(window && window->depth_controller()?"depth-v1":window && window->survival_controller()?"survival-v1":"min-p")<<"\",\n"
+            <<"  \"mtp_window_controller\":\""<<(window && window->prices_draft_steps()?"priced-minp-v1":window && window->depth_controller()?"depth-v1":window && window->survival_controller()?"survival-v1":"min-p")<<"\",\n"
             <<"  \"mtp_window_option_ms_ema\":[";
         if(window){const auto stats=window->option_stats();
             for(std::size_t s=0;s<stats.size();++s)output<<(s?",":"")<<"{\"rows\":"<<stats[s].rows<<",\"active\":"<<stats[s].active

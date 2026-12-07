@@ -71,6 +71,39 @@ double share(const Run& r,std::uint32_t rows) {
 
 int main() {
     {
+        using Kind = strix::spec::MtpDraftSchedule::Kind;
+        expect(strix::mtp_priced_minp(true, false, "priced-minp"), "explicit TURBO enables priced min-p");
+        expect(!strix::mtp_priced_minp(false, false, "priced-minp") &&
+               !strix::mtp_priced_minp(true, true, "priced-minp") &&
+               !strix::mtp_priced_minp(true, false, ""), "baseline, lower tiers and no override keep the incumbent");
+        MtpMinPWindowController priced({2U,4U,8U},0.5F,Model::robust,64,false,true);
+        const std::array<MtpMinPWindowController::CostPrior,1> priors{{{2U,48.0,4U}}};
+        priced.seed_costs(priors);
+        expect(priced.active_priors()==0U,"inclusive persisted costs do not seed separated estimates");
+        for (unsigned n=0;n<4U;++n) {
+            priced.observe(0U,2U,12.0,1U,4.0);
+            priced.observe(1U,3U,24.0,3U,12.0);
+        }
+        const auto schedule=priced.draft_schedule(3U);
+        expect(schedule.kind==Kind::priced_min_p && schedule.horizon==3U && schedule.draft==4.0,
+            "priced min-p exports the measured draft-step cost and the current depth budget");
+        expect(schedule.owners[0].cost==8.0 && schedule.owners[1].cost==12.0,
+            "priced min-p owner samples exclude draft work");
+        const std::array<float,1> confidence{0.9F};
+        expect(priced.worth_drafting(confidence,3U)==schedule.keep(1U,confidence.data(),nullptr),
+            "host continuation uses the same schedule as the device");
+        const std::array<float,3> verified{0.6F,0.6F,0.6F};
+        const std::array<std::uint8_t,3> fits{1U,1U,1U};
+        expect(priced.choose(verified,3U,fits)==0U && priced.choose(verified,3U,fits,20.0)==1U,
+            "verify sizing includes the draft time already paid");
+        priced.begin_session();
+        const auto cold=priced.draft_schedule();
+        expect(cold.kind==Kind::priced_min_p && cold.draft==0.0 && cold.owners[0].cost==0.0,
+            "request reset preserves policy and clears measured costs");
+        MtpMinPWindowController deterministic({2U,4U,8U},0.5F,Model::robust,64,true,true);
+        expect(deterministic.draft_schedule().kind==Kind::off,"timing-independent sessions decline priced min-p");
+    }
+    {
         // budget-measured: synthetic topology costs (policy behaviour, not device measurements).
         using C=strix::MtpBatchWindowController;
         const auto rule=C::parse_rule("budget-measured");

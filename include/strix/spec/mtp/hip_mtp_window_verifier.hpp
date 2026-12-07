@@ -28,6 +28,7 @@ struct HipMtpWindowVerificationPolicy {
     bool cost_table_baseline=false;
     bool require_width_identity=false;
     spec::MtpVerifyWidthProof width_proof, width_identities;
+    bool price_draft_steps=false;
 };
 struct HipMtpVerifiedTargetRows {
     std::vector<HipMtpTargetHiddenTicket> committed_rows;
@@ -42,9 +43,10 @@ struct HipMtpVerifiedTargetRows {
     // Own window attempts and serial dispatches, including replay and selection failure.
     // Shared cohort execution is counted once by the caller, not per member.
     std::uint64_t target_forwards=0;
-    std::uint32_t chosen_rows=1; // window owner rows, 1 = serial target steps
+    std::uint32_t chosen_rows=1; // active verify rows, 1 = serial target steps
     HipMtpDeviceSeed device_seed;
     std::optional<HipMtpTargetWindowCompletion> target_completion;
+    std::uint32_t physical_rows=1;
 };
 // Min-p controller cost samples per owner (rows 1 = serial, per emitted token); cycle_ms_ema is the current
 // estimate (EMA with STRIX_MTP_WINDOW_COST=legacy, else robust, D-042); probes = re-probe choices.
@@ -125,8 +127,10 @@ public:
     // drafts assumed as likely as the last one, beats the best window the current drafts already allow.
     // Survival controller: some longer chain, at the calibrated lookahead acceptance, beats the best option
     // of the drafts so far (plus one exploration draft after a weak first draft).
-    [[nodiscard]] bool worth_drafting(std::span<const float> probabilities,std::span<const float> runner_ups={}) const;
-    [[nodiscard]] spec::MtpDraftSchedule draft_schedule() const;
+    [[nodiscard]] bool worth_drafting(std::span<const float> probabilities,std::span<const float> runner_ups={},
+        std::uint32_t max_draft_steps=spec::MtpDraftSchedule::max_depth) const;
+    [[nodiscard]] spec::MtpDraftSchedule draft_schedule(std::uint32_t max_draft_steps=spec::MtpDraftSchedule::max_depth) const;
+    [[nodiscard]] bool prices_draft_steps() const noexcept;
     [[nodiscard]] bool survival_controller() const noexcept;
     [[nodiscard]] bool depth_controller() const noexcept;
     [[nodiscard]] std::vector<MtpDepthWindowController::CostStats> depth_cost_stats() const;

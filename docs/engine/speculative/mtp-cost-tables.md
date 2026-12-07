@@ -41,6 +41,26 @@ same command.
   entries=N recheck=rX file=<name>`. `STRIX_CYCLE_LOG=1` prints one line per window (rows, emitted tokens, ms, cost in
   use, own samples, live priors).
 
+## Separately priced draft work
+
+For the Qwen HIP TURBO greedy route with several admitted prefix windows, start the CLI or HTTP server
+with `STRIX_MTP_CONTROLLER=priced-minp` to try the separately priced controller. The incumbent is
+`STRIX_MTP_CONTROLLER=min-p` or an unset control. Fixed-depth, sampled and timing-independent
+verification retain their existing schedules. The single-request controller does not change cohort
+row planning.
+
+The controller learns elapsed draft time per completed predictor step and the remaining cycle cost
+per verify width. When comparing continuation with stopping, it adds the cost of the full proposed
+chain to each width's residual cost. The draft's min-p and the target's acceptance rules still apply.
+The priced controller starts each request with fresh costs and does not import the combined costs in
+the persisted table. The CLI receipt names the active controller `priced-minp-v1`.
+
+`STRIX_CYCLE_LOG=1` also emits `mtp-cycle-timing` lines for single-request cycles. They include
+physical and active verify rows, executed draft steps, accepted candidates, emitted tokens and
+host elapsed times for drafting, verification including prefix commit, and reconciliation. Joined
+device chains report `joined=1` and their draft work can extend into the verification interval.
+Use logging-off runs for throughput. Device qualification is pending.
+
 ## Where the tables live and how to switch them off
 
 On by default. Tables live in `STRIX_COST_TABLE_DIR` when it is set, else under the user cache directory:

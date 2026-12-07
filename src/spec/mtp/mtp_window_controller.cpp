@@ -30,9 +30,9 @@ void MtpWindowCostEstimate::add(double ms) {
 }
 
 MtpMinPWindowController::MtpMinPWindowController(std::vector<std::uint32_t> owner_rows,float min_probability,
-    MtpWindowCostEstimate::Model model,std::uint64_t reprobe_cycles,bool timing_independent)
-    :serial_(model),model_(model),min_probability_(min_probability),timing_independent_(timing_independent),
-     reprobe_cycles_(reprobe_cycles) {
+    MtpWindowCostEstimate::Model model,std::uint64_t reprobe_cycles,bool timing_independent,bool price_draft)
+    :serial_(model),draft_step_(model),model_(model),min_probability_(min_probability),
+     timing_independent_(timing_independent),price_draft_(price_draft && !timing_independent),reprobe_cycles_(reprobe_cycles) {
     if(owner_rows.empty() || !std::is_sorted(owner_rows.begin(),owner_rows.end()) || owner_rows.front()<2U ||
         std::adjacent_find(owner_rows.begin(),owner_rows.end())!=owner_rows.end() ||
         !(min_probability>=0.0F && min_probability<=1.0F))
@@ -45,9 +45,17 @@ std::size_t bin(float p) {return std::min<std::size_t>(9U,static_cast<std::size_
 void MtpMinPWindowController::begin_session() {
     std::vector<std::uint32_t> rows;
     for(const auto& o:owners_) rows.push_back(o.rows);
-    *this=MtpMinPWindowController(std::move(rows),min_probability_,model_,reprobe_cycles_,timing_independent_);
+    *this=MtpMinPWindowController(std::move(rows),min_probability_,model_,reprobe_cycles_,timing_independent_,price_draft_);
+}
+bool MtpMinPWindowController::set_price_draft_steps(bool enabled) {
+    enabled=enabled && !timing_independent_;
+    if(enabled==price_draft_) return false;
+    price_draft_=enabled;
+    begin_session();
+    return true;
 }
 void MtpMinPWindowController::seed_costs(std::span<const CostPrior> priors) {
+    if(price_draft_) return; // Persisted costs include the draft chain.
     const auto set=[](const MtpWindowCostEstimate& c,double& prior,double ms){
         if(!c.samples() && std::isfinite(ms) && ms>0.0) prior=ms;};
     for(const auto& p:priors) {
@@ -70,11 +78,11 @@ std::vector<MtpMinPWindowController::CostPrior> MtpMinPWindowController::measure
     return out;
 }
 void MtpMinPWindowController::reset_costs() {
-    serial_=MtpWindowCostEstimate(model_);serial_prior_=0.0;
+    serial_=MtpWindowCostEstimate(model_);draft_step_=MtpWindowCostEstimate(model_);serial_prior_=0.0;
     for(auto& o:owners_) {o.cost=MtpWindowCostEstimate(model_);o.prior=0.0;}
 }
 bool MtpMinPWindowController::fresh() const noexcept {
-    if(choices_ || serial_.samples()) return false;
+    if(choices_ || serial_.samples() || draft_step_.samples()) return false;
     for(const auto& o:owners_) if(o.cost.samples() || o.warmed) return false;
     for(const auto t:tested_) if(t!=0.0) return false;
     return true;
@@ -99,11 +107,15 @@ double MtpMinPWindowController::expected_tokens(std::uint32_t rows,std::span<con
         expected+=run;}
     return expected;
 }
-spec::MtpDraftSchedule MtpMinPWindowController::draft_schedule() const {
+spec::MtpDraftSchedule MtpMinPWindowController::draft_schedule(std::uint32_t max_draft_steps) const {
     spec::MtpDraftSchedule plan;
     if (timing_independent_ || min_probability_ <= 0.0F || owners_.size() > plan.max_depth ||
         owners_.back().rows - 1U > plan.max_depth || !external_.empty()) return plan;
-    plan.kind = spec::MtpDraftSchedule::Kind::min_p;
+    plan.kind = price_draft_ ? spec::MtpDraftSchedule::Kind::priced_min_p : spec::MtpDraftSchedule::Kind::min_p;
+    if (price_draft_) {
+        plan.horizon = std::min(max_draft_steps, owners_.back().rows - 1U);
+        plan.draft = draft_step_.value();
+    }
     plan.serial = cost(serial_, serial_prior_);
     std::copy(accepted_.begin(), accepted_.end(), plan.accepted);
     std::copy(tested_.begin(), tested_.end(), plan.tested);
@@ -111,8 +123,8 @@ spec::MtpDraftSchedule MtpMinPWindowController::draft_schedule() const {
         plan.owners[plan.count++] = {cost(owner.cost, owner.prior), owner.rows, single_sample(owner)};
     return plan;
 }
-bool MtpMinPWindowController::worth_drafting(std::span<const float> p) const {
-    const auto plan = draft_schedule();
+bool MtpMinPWindowController::worth_drafting(std::span<const float> p,std::uint32_t max_draft_steps) const {
+    const auto plan = draft_schedule(max_draft_steps);
     if (plan.kind != spec::MtpDraftSchedule::Kind::off && p.size() <= plan.max_depth)
         return plan.keep(static_cast<std::uint32_t>(p.size()), p.data(), nullptr);
     if(timing_independent_ || min_probability_<=0.0F || p.empty()) return true;
@@ -133,7 +145,7 @@ bool MtpMinPWindowController::implausible(const Owner& o) const {
     return std::any_of(owners_.begin(),owners_.end(),[&](const Owner& m){
         return m.rows>o.rows && m.cost.samples() && !m.cost.provisional() && m.cost.value()<o.cost.value();});
 }
-std::size_t MtpMinPWindowController::choose(std::span<const float> p,std::size_t candidates,std::span<const std::uint8_t> fits) {
+std::size_t MtpMinPWindowController::choose(std::span<const float> p,std::size_t candidates,std::span<const std::uint8_t> fits,double paid_draft_ms) {
     if(fits.size()!=owners_.size()) throw std::invalid_argument("MTP window controller fits mask differs from its owners");
     const auto n=owners_.size();
     const auto largest=[&]()->std::size_t{for(std::size_t o=n;o-->0;) if(fits[o]) return o;return serial;};
@@ -151,7 +163,7 @@ std::size_t MtpMinPWindowController::choose(std::span<const float> p,std::size_t
     if(model_==MtpWindowCostEstimate::Model::robust && reprobe_cycles_) {
         for(std::size_t o=n;o-->0;) {
             auto& owner=owners_[o];
-            if(fits[o] && choices_-owner.last_used>owner.interval && implausible(owner)) {
+            if(fits[o] && (!price_draft_ || candidates+1U>=owner.rows) && choices_-owner.last_used>owner.interval && implausible(owner)) {
                 owner.interval*=2U;++owner.probes;return use(o);
             }
         }
@@ -161,6 +173,7 @@ std::size_t MtpMinPWindowController::choose(std::span<const float> p,std::size_t
     std::size_t cap=n-1U;
     for(std::size_t o=0;o<n;++o) if(owners_[o].rows>=want){cap=o;break;}
     const bool serial_only=want==1U;
+    const auto paid=price_draft_?paid_draft_ms:0.0;
     // Unmeasured options (without a prior) are tried once before the cost model ranks them.
     // So is an owner whose robust estimate is one timed sample: one slow first sample must not rank it out.
     if(fits[cap] && (!known(owners_[cap].cost,owners_[cap].prior) || single_sample(owners_[cap]))) return use(cap);
@@ -169,13 +182,22 @@ std::size_t MtpMinPWindowController::choose(std::span<const float> p,std::size_t
     for(std::size_t o=0;o<n;++o) {
         const auto& owner=owners_[o];
         if(owner.rows>owners_[cap].rows || !fits[o] || !known(owner.cost,owner.prior)) continue;
-        const auto rate=expected_tokens(owner.rows,p)/cost(owner.cost,owner.prior);
+        const auto rate=expected_tokens(owner.rows,p)/(cost(owner.cost,owner.prior)+paid);
         if(best==serial || rate>best_rate){best=o;best_rate=rate;}
     }
-    if(serial_only && (best==serial || 1.0/cost(serial_,serial_prior_)>best_rate)) return serial;
+    if(price_draft_ && known(serial_,serial_prior_)) {
+        const auto tokens=expected_tokens(static_cast<std::uint32_t>(candidates+1U),p);
+        if(tokens/(cost(serial_,serial_prior_)*tokens+paid)>best_rate) return serial;
+    } else if(serial_only && (best==serial || 1.0/cost(serial_,serial_prior_)>best_rate)) return serial;
     return use(best!=serial?best:largest());
 }
-void MtpMinPWindowController::observe(std::size_t owner,std::size_t emitted,double ms) {
+void MtpMinPWindowController::observe(std::size_t owner,std::size_t emitted,double ms,
+    std::uint32_t draft_steps,double draft_ms) {
+    if(price_draft_) {
+        if(draft_steps && draft_ms>0.0 && std::isfinite(draft_ms)) draft_step_.add(draft_ms/draft_steps);
+        ms-=draft_ms;
+        if(!std::isfinite(ms) || ms<=0.0) return;
+    }
     if(++prior_age_>=prior_cycles) { // bootstrap only: every prior still in use expires
         serial_prior_=0.0;
         for(auto& o:owners_) o.prior=0.0;

@@ -1859,7 +1859,7 @@ Removal candidates, not proven dead.
 | `STRIX_QSA_KV_PAIR` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_QSA_MTP_POOL` | text | site | unclassified | `docs/engine/qsa-committed-pool.md` |
 | `STRIX_QSA_MTP_POOL_CHECK` | flag | off | diagnostic | `docs/engine/qsa-committed-pool.md` |
-| `STRIX_QSA_NORM_APPEND` | flag | off | profile | `docs/optimizations.json` |
+| `STRIX_QSA_NORM_APPEND` | flag | on | profile | `docs/optimizations.json` |
 | `STRIX_QSA_NORM_GROUP` | flag | off | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QSA_OUTPUT_PREFETCH` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_QSA_POOLED_CHECK` | flag | off | diagnostic | `docs/getting-started/engine-reference.md` |

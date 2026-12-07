@@ -20,8 +20,9 @@ int main() {
         check(compact_stage_images_requested(value), "nonzero policy enables");
     for (const char* value : {"0", "00", "0x0"})
         check(!compact_stage_images_requested(value), "zero-leading values disable consistently");
-    check(!compact_qsa_inputs_requested(nullptr) && !compact_qsa_inputs_requested("0") &&
-        !compact_qsa_inputs_requested("10") && compact_qsa_inputs_requested("1"), "inputs require explicit opt-in");
+    check(compact_qsa_inputs_requested(nullptr, true) && !compact_qsa_inputs_requested(nullptr, false) &&
+        !compact_qsa_inputs_requested("0") && compact_qsa_inputs_requested("1"),
+        "inputs are on unless switched off with 0; unset follows the storage build");
     // Every BF16 bit pattern: both zero signs, subnormals, infinities, signaling
     // and quiet NaNs, both signs and every payload. No floating arithmetic.
     float legacy_values[4]{};

@@ -35,13 +35,13 @@ template<class F> void refuses(F operation, std::string_view needle) {
     check(false, "expected refusal");
 }
 using Env = std::map<std::string, std::string>;
-// Exact prefill switches every tier resolves at the incumbent (builtin) value until device identity and timing
-// qualify them (their own coverage: qwen_profile_resolution_tests prefill_storage_and_append_switches).
+// Exact prefill switch every tier resolves at the incumbent (builtin) value until device identity and timing
+// qualify it (its own coverage: qwen_profile_resolution_tests prefill_storage_and_append_switches). The two QSA
+// switches are engine defaults (builtin 1, no profile cell) and carry no row.
 bool held_at_incumbent(std::string_view name) {
-    return name == "qsa_compact_inputs" || name == "qsa_norm_append" || name == "gdn_prefill_bf16_workspace" ||
-        name == "cohort_exact_batch";
+    return name == "gdn_prefill_bf16_workspace" || name == "cohort_exact_batch";
 }
-constexpr std::size_t kHeldRows = 4U;
+constexpr std::size_t kHeldRows = 2U;
 pr::Lookup lookup(const Env& env) {
     return [&env](const char* key) -> const char* {
         const auto it = env.find(key);

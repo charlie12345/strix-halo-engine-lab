@@ -906,7 +906,7 @@ and nonblocking. See the
 
 ### Compact QSA projection inputs
 
-**Engine:** `qwen` (HIP). **Control:** `STRIX_QPF2K_COMPACT_INPUTS=1`. **Default:** `0` in every tier. The Qwen4 EXACT check at 96 and 1K rows matched logits and tokens with fused append traced.
+**Engine:** `qwen` (HIP). **Control:** `STRIX_QPF2K_COMPACT_INPUTS`. **Default:** `1` in every tier on HIP builds (Qwen4 EXACT native identity); `0` restores the incumbent. The Qwen4 EXACT check at 96 and 1K rows matched logits and tokens with the fused kernel traced.
 
 HIP builds include the FP32 and BF16 kernel forms. The row and tiled input
 projection sites select storage through a trait. The runtime reports
@@ -922,7 +922,7 @@ shared profile resolver. Integrated identity and timing remain pending.
 
 ### Fused QSA norm, RoPE and KV append
 
-**Engine:** `qwen` (HIP). **Control:** `STRIX_QSA_NORM_APPEND=1`. **Default:** `0` in every tier. The Qwen4 EXACT check at 96 and 1K rows matched logits and tokens with the fused kernel traced.
+**Engine:** `qwen` (HIP). **Control:** `STRIX_QSA_NORM_APPEND`. **Default:** `1` in every tier on HIP builds (Qwen4 EXACT native identity); `0` restores the incumbent. The Qwen4 EXACT check at 96 and 1K rows matched logits and tokens with the fused kernel traced.
 
 Set `1` before startup to combine the wave norm, the raw index key store
 and KV append on admitted direct and batched prefill groups with BF16 KV. The

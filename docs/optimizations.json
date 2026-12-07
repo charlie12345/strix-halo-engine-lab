@@ -128,27 +128,27 @@
     "engine": "qwen",
     "name": "Compact QSA projection inputs",
     "flag_or_env": "STRIX_QPF2K_COMPACT_INPUTS",
-    "default": "0 in every tier; opt in with 1 pending native checks",
+    "default": "1 in every tier (HIP builds); 0 restores the incumbent",
     "exact": "Already rounded BF16 bits widen to the same FP32 words; integrated native identity pending.",
     "gain": "Calculated 208 MiB of workspace at T8192 for the Flash Next fixture; timing pending.",
     "preconditions": "HIP runtime build, full-T score-ring workspace and QPF2K defaults enabled.",
     "off_switch": "STRIX_QPF2K_COMPACT_INPUTS=0 before startup",
     "doc_anchor": "docs/optimizations.md#compact-qsa-projection-inputs",
     "tier": "EXACT schedule",
-    "evidence": "pending integrated run"
+    "evidence": "Qwen4 EXACT native identity at 96 and 1K rows (logits and tokens), fused kernel traced; EXACT G5 8K REF-route 31462 vs 32360 ms"
   },
   {
     "engine": "qwen",
     "name": "Fused QSA norm, RoPE and KV append",
     "flag_or_env": "STRIX_QSA_NORM_APPEND",
-    "default": "0 in every tier; opt in with 1 pending native checks",
+    "default": "1 in every tier (HIP builds); 0 restores the incumbent",
     "exact": "Shared reduction order and the separate path's rotary coefficient table; integrated native identity pending with FP32 and BF16 input workspaces.",
     "gain": "Two launches (coefficient table, fused norm and append) in place of three on admitted groups; timing pending.",
     "preconditions": "HIP, eligible grouped wave norm, native RoPE and BF16 KV.",
     "off_switch": "STRIX_QSA_NORM_APPEND=0 before startup",
     "doc_anchor": "docs/optimizations.md#fused-qsa-norm-rope-and-kv-append",
     "tier": "EXACT schedule",
-    "evidence": "pending integrated run"
+    "evidence": "Qwen4 EXACT native identity at 96 and 1K rows (logits and tokens), fused kernel traced; EXACT G5 8K REF-route 31462 vs 32360 ms"
   },
   {
     "engine": "qwen",

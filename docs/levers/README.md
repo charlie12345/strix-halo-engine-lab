@@ -336,7 +336,7 @@ Removal candidates, not proven dead.
 | `STRIX_DECODE_FUSE` | flag | on | unclassified | `docs/optimizations.json` |
 | `STRIX_DECODE_GRAPH_STATS` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_DECODE_KV_C1` | flag | on | unclassified | **UNDOCUMENTED** |
-| `STRIX_DECODE_PLE_FUSED` | flag | off | unclassified | `docs/optimizations.json` |
+| `STRIX_DECODE_PLE_FUSED` | flag | on | unclassified | `docs/optimizations.json` |
 | `STRIX_DECODE_STEP_REPLAY` | flag | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DENSE_A4W4` | flag | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DENSE_A4W4_LAYERS` | text | site | unclassified | `docs/models/qwen3.8-27b/README.md` |
@@ -1406,7 +1406,7 @@ Removal candidates, not proven dead.
 | `STRIX_MOE_ROUTE_INLINE` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_MOE_ROUTE_NULL` | text | site | unclassified | `docs/optimizations.json` |
 | `STRIX_MOE_ROUTE_STATS` | flag | off | diagnostic | `docs/optimizations.json` |
-| `STRIX_MOE_ROUTE_VALIDATE_FUSED` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_MOE_ROUTE_VALIDATE_FUSED` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_MOE_ROUTE_WAVE_GRID` | flag | off | exact | `docs/optimizations.json` |
 | `STRIX_MOE_TAIL` | flag | site | unclassified | `docs/models/inkling2-mini/README.md` |
 | `STRIX_MOE_W4A4_ACT` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
@@ -1910,7 +1910,7 @@ Removal candidates, not proven dead.
 | `STRIX_ROUTER_PREFILL_CHUNK` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_ROUTER_PREFILL_TILES` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_ROUTER_ROWS_CHUNK` | text | site | unclassified | **UNDOCUMENTED** |
-| `STRIX_ROUTER_SHARED_GATE` | flag | off | unclassified | `docs/optimizations.json` |
+| `STRIX_ROUTER_SHARED_GATE` | flag | on | unclassified | `docs/optimizations.json` |
 | `STRIX_ROUTER_STAGED` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_ROUTER_STAGED_PAIR_OPTIN` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_ROUTER_STAGED_ROWS_OPTIN` | flag | off | unclassified | **UNDOCUMENTED** |

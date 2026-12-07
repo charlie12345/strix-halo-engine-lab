@@ -2517,10 +2517,10 @@ static int run_decode_entry(
     // the catalog configuration, and the resident router owner publishes its rows into it once it is loaded.
     // Geometry comes from the manifest: a router with its F32 scalar gate row of the same width. The staged one-row
     // router declines other widths at launch.
-    const auto shared_gate_tier = options.product_profile.profile;
+    // Every tier: the gate row runs the scalar projection's gemv_tree body and sigmoid on the same activations, so the
+    // 64 gate bytes and the router logits are bitwise those of the separate scalar launch (hip_shared_router_gate_tests).
     const bool shared_router_gate = !options.baseline && options.parallel_moe_router &&
-        (shared_gate_tier == strix::profile::Name::fast || shared_gate_tier == strix::profile::Name::turbo) &&
-        strix::envcfg::flag("STRIX_ROUTER_SHARED_GATE", false) &&
+        strix::envcfg::flag("STRIX_ROUTER_SHARED_GATE", true) &&
         strix::hip_shared_router_gate_reservation(manifest) != 0U;
     const auto shared_gate_binding = shared_router_gate ? strix::make_hip_shared_router_gate_binding() : nullptr;
     catalog_config.shared_router_gate = shared_gate_binding;
@@ -2541,7 +2541,7 @@ static int run_decode_entry(
         buffer_request.fp32_router_input = catalog_config.residual_precision.fp32_router_input;
     }
     buffer_request.moe_route_validation = !options.baseline &&
-        strix::envcfg::flag("STRIX_MOE_ROUTE_VALIDATE_FUSED", false);
+        strix::envcfg::flag("STRIX_MOE_ROUTE_VALIDATE_FUSED", true);
     buffer_request.shared_router_gate = shared_router_gate;
     buffer_request.q4k_a8g32_gate_up = options.q4k_a8g32_gate_up;
     buffer_request.grouped_exact_q51_down = options.grouped_exact_q51_down;

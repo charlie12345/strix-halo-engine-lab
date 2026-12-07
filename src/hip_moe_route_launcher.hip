@@ -2722,7 +2722,8 @@ void router_shared_gate_rows_fixture_step(const std::uint16_t* hidden, std::uint
         args.workspace[r] = logits + static_cast<std::uint64_t>(r) * experts;
         slots[r] = shared_gates + r;
     }
-    const bool launched = dispatch_staged_router_geometry<&StagedRouterGeometry::rows>(staged_router_rows_steps(width), [&]<std::size_t G>() {
+    // The fixture checks the kernel form itself, so it admits the opt-in rows geometries (Qwen4-35B-A3B H2048) too.
+    const bool launched = dispatch_staged_router_geometry<&StagedRouterGeometry::rows>(staged_router_rows_steps(width, true), [&]<std::size_t G>() {
         constexpr std::uint32_t Steps = staged_router_geometries[G].steps();
         constexpr std::uint32_t block_experts = 16U, loaders = 8U;
         const dim3 grid((experts + block_experts - 1U) / block_experts), block(32U * (staged_router_chain_waves<4U>() + loaders));

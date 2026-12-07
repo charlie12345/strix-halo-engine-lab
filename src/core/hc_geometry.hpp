@@ -140,6 +140,14 @@ struct LaneChainRing {
     static constexpr std::uint32_t lds_word(std::uint32_t chain, std::uint32_t v) noexcept {
         return chain * words_per_row + v;
     }
+    // Ring schedule: group g is staged in slot g % depth; its weight words are issued depth groups ahead (in slot
+    // g % depth, right after the slot stored group g - depth to LDS), its features right after the chain of group
+    // g - depth (one slot of lead). The device loop unrolls the depth slots, so its body is depth x 256 chain elements:
+    // depth 2 keeps it at ~17 KB (gfx1151 ISA), under the 32 KB WGP instruction cache; depth 4 (34 KB) thrashed it.
+    static constexpr std::uint32_t depth = 2U;
+    static constexpr std::uint32_t slot(std::uint32_t group) noexcept { return group % depth; }
+    // Whole ring turns only (no tail); issues past the last group reload the last group (in bounds, never consumed).
+    static constexpr bool admits(std::uint64_t width) noexcept { return width % (static_cast<std::uint64_t>(group_features) * depth) == 0U; }
 };
 
 }  // namespace strix::core::hc

@@ -1580,10 +1580,11 @@ __device__ __forceinline__ void lane_chain_q8_lane_x(const float* normalized,con
 }
 // Ring trait of the LaneX form (Ring groups in flight): the chain is the lane_chain_q8_lane_x chain, but the group's
 // weight bytes are loaded Ring groups ahead by the whole wave (core::hc::LaneChainRing: 5 words of 16 bytes per lane
-// instead of 17 per chain lane) and staged through LDS, and the lane's features of that group are loaded Ring groups
-// ahead too. The incumbent waits on its own 34 words every second group (the DRAM latency is exposed 16 times per
-// chain at width 8192); here the loads of group g + Ring overlap the serial chain of group g. Each chain reads the
-// bytes of its own row in the same order with the same features -> same bits.
+// instead of 17 per chain lane) and staged through LDS; the lane's features of a group are loaded one slot ahead
+// (core::hc::LaneChainRing schedule). The incumbent waits on its own 34 words every second group (the DRAM latency is
+// exposed 16 times per chain at width 8192); here the loads of group g + Ring overlap the serial chain of group g.
+// Each chain reads the bytes of its own row in the same order with the same features -> same bits. The slots are
+// unrolled: the loop body is Ring x 256 chain elements of code and must stay inside the instruction cache.
 template <unsigned Ring>
 __device__ __forceinline__ void lane_chain_q8_lane_ring(const float* normalized,const void* down,const void* inject,
     unsigned width,unsigned streams,unsigned rank,float* low,float* injection,bool is_inject,unsigned first_chain,
@@ -1618,12 +1619,17 @@ __device__ __forceinline__ void lane_chain_q8_lane_ring(const float* normalized,
     using Word=unsigned __attribute__((ext_vector_type(4)));
     Word pending[Ring][kPerLane];
     float4 xs[Ring][2];
+    const auto clamp=[&](unsigned g) STRIX_HC_LANE_ACCESSOR {return static_cast<std::uint64_t>(g<groups?g:groups-1U);};
     const auto issue=[&]<unsigned S>(unsigned g) STRIX_HC_LANE_ACCESSOR {
-        const auto at=static_cast<std::uint64_t>(g<groups?g:groups-1U);
-        const auto* group=wave_rows+at*Geo::group_bytes;
+        const auto* group=wave_rows+clamp(g)*Geo::group_bytes;
 #pragma unroll
         for(unsigned j=0;j<kPerLane;++j)pending[S][j]=*reinterpret_cast<const Word*>(group+offset[j]);
-        const float* x=x_rows+at*256U;
+    };
+    // The lane's 8 features of group g. Loaded into xs[S] after slot S's chain has read them (one slot of lead: the
+    // normalized row was just written by the producer and sits in L2), so the chain broadcasts straight from xs[S]: a
+    // copy of xs to free the slot for an early refill made the compiler wait for the other slots' loads in flight.
+    const auto issue_x=[&]<unsigned S>(unsigned g) STRIX_HC_LANE_ACCESSOR {
+        const float* x=x_rows+clamp(g)*256U;
         xs[S][0]=*reinterpret_cast<const float4*>(x+lane*8U);
         xs[S][1]=*reinterpret_cast<const float4*>(x+lane*8U+4U);
     };
@@ -1634,6 +1640,7 @@ __device__ __forceinline__ void lane_chain_q8_lane_ring(const float* normalized,
     // that issued slot 0 last made the loop head wait vmcnt(0) on every ring turn.
     each_slot(std::make_integer_sequence<unsigned,Ring>{},[&]<unsigned S>() STRIX_HC_LANE_ACCESSOR {
         issue.template operator()<S>(S);
+        issue_x.template operator()<S>(S);
         __builtin_amdgcn_sched_barrier(0);
     });
     float sum=0.0F;
@@ -1641,7 +1648,6 @@ __device__ __forceinline__ void lane_chain_q8_lane_ring(const float* normalized,
         each_slot(std::make_integer_sequence<unsigned,Ring>{},[&]<unsigned S>() STRIX_HC_LANE_ACCESSOR {
 #pragma unroll
             for(unsigned j=0;j<kPerLane;++j)*reinterpret_cast<Word*>(&staged[S][Geo::word(lane,j)])=pending[S][j];
-            const float xv[8]={xs[S][0].x,xs[S][0].y,xs[S][0].z,xs[S][0].w,xs[S][1].x,xs[S][1].y,xs[S][1].z,xs[S][1].w};
             issue.template operator()<S>(first+S+Ring);
             // One-wave block: LDS is ordered per wave, a wave-scope fence keeps the compiler order (a workgroup
             // barrier's release fence would wait vmcnt(0) and drain the loads in flight).
@@ -1651,21 +1657,26 @@ __device__ __forceinline__ void lane_chain_q8_lane_ring(const float* normalized,
             uint4 packed[kWords];
 #pragma unroll
             for(unsigned v=0;v<kWords;++v)packed[v]=staged[S][Geo::lds_word(lane<8U?lane:0U,v)];
+            // One scheduling region per group (256 elements, as the LaneX form's per-group blocks): one region over
+            // the whole ring turn hoisted the feature broadcasts (v_readlane -> SGPR) of later groups ahead of the
+            // serial chain and spilled SGPRs (93 at Ring 4); one region per 32-element block drained the chain's
+            // dependency pipeline at every block edge. Instruction order only: the chain is serial in sum -> same bits.
+            __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
             for(unsigned b=0;b<8U;++b){
-                // One scheduling region per 32-element block: the feature broadcasts (v_readlane -> SGPR) of later
-                // blocks and slots were hoisted ahead of the serial chain, 256+ live SGPRs per ring turn spilled to
-                // VGPR lanes (93 spills at Ring 4). Instruction order only: the chain is serial in sum -> same bits.
-                __builtin_amdgcn_sched_barrier(0);
                 const auto bits=static_cast<unsigned short>(lane_chain_q8_byte(packed,b*34U)|(lane_chain_q8_byte(packed,b*34U+1U)<<8U));
                 const float scale=__half2float(__ushort_as_half(bits));
                 ::strix::core::hc::lane_chain_block<true,1U>(scale,
                     [&](unsigned k) STRIX_HC_LANE_ACCESSOR {return static_cast<signed char>(lane_chain_q8_byte(packed,b*34U+2U+k));},
                     [&](unsigned,unsigned k) STRIX_HC_LANE_ACCESSOR {
                         const unsigned f=b*32U+k;
-                        return __builtin_bit_cast(float,__builtin_amdgcn_readlane(__builtin_bit_cast(int,xv[f%8U]),static_cast<int>(f/8U)));},
+                        const float4& q=xs[S][(f%8U)/4U];
+                        const float v=(f%4U)==0U?q.x:(f%4U)==1U?q.y:(f%4U)==2U?q.z:q.w;
+                        return __builtin_bit_cast(float,__builtin_amdgcn_readlane(__builtin_bit_cast(int,v),static_cast<int>(f/8U)));},
                     [&](unsigned) STRIX_HC_LANE_ACCESSOR ->float&{return sum;});
             }
+            __builtin_amdgcn_sched_barrier(0);
+            issue_x.template operator()<S>(first+S+Ring);
             // Slot S is rewritten Ring groups later, after every lane's reads of it (consumed by the chain above).
             __builtin_amdgcn_fence(__ATOMIC_RELEASE,"wavefront");
             __builtin_amdgcn_wave_barrier();
@@ -4384,12 +4395,13 @@ void launch_typed(
                         const auto* inject_weights = inject_runtime ? reinterpret_cast<const void*>(inject_runtime->address) : nullptr;
                         auto* injection = injection_output ? reinterpret_cast<float*>(injection_output->address) : nullptr;
                         // STRIX_HC_LANE_RING ("1" = on; unset = the LaneX form): the same chain with the wave's
-                        // weight rows and features loaded 4 groups ahead through LDS (lane_chain_q8_lane_ring; whole
-                        // rings of 4 x 256 features). Default off: plain EXACT decode +24-27 % with it on (93 SGPR
-                        // spills), MTP neutral (allin56 g27 ticket).
+                        // weight rows loaded RingGeo::depth groups ahead through LDS (lane_chain_q8_lane_ring; whole
+                        // ring turns). Default off until the depth-2 form is measured (the depth-4 form's 34 KB loop
+                        // overflowed the instruction cache: plain EXACT decode +3.5 %, allin56 g29 ticket).
+                        using RingGeo = ::strix::core::hc::LaneChainRing<chains, 32U>;
                         static const bool ring = strix::envcfg::flag("STRIX_HC_LANE_RING", false);
-                        if (ring && q8_injection && reinterpret_cast<std::uintptr_t>(normalized) % 16U == 0U && width % 1024U == 0U)
-                            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lane_chain_hyper_projection_kernel<chains, 2U, true, true, 4U>),
+                        if (ring && q8_injection && reinterpret_cast<std::uintptr_t>(normalized) % 16U == 0U && RingGeo::admits(width))
+                            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lane_chain_hyper_projection_kernel<chains, 2U, true, true, RingGeo::depth>),
                                 grid, dim3(32U), 0, hip_execution_stream(), normalized,
                                 reinterpret_cast<const void*>(down_runtime.address), inject_weights,
                                 static_cast<unsigned>(width), config.hc_count, config.lowrank, low, injection, low_waves);

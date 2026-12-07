@@ -256,6 +256,43 @@ void test_ring() {
     check(control_failed, "negative control: a shifted LDS read-back differs");
 }
 
+// Slot schedule of lane_chain_q8_lane_ring (device order): prologue issues weights and features of groups 0 .. depth-1
+// into their slots; per slot S of a turn: store the slot's weights to LDS, issue the weights of group + depth, run the
+// chain on the staged words and the slot's features, then issue the features of group + depth. Every group must be
+// consumed once, in ascending order, with its own weight words and its own features. Negative control: refilling the
+// features before the chain (no copy) hands the chain the features of group + depth.
+bool ring_schedule_ok(std::uint32_t width, bool refill_x_first) {
+    using Geo = hc::LaneChainRing<8U, 32U>;
+    constexpr std::uint32_t D = Geo::depth;
+    const std::uint32_t groups = width / Geo::group_features;
+    const auto clamp = [&](std::uint32_t g) { return g < groups ? g : groups - 1U; };
+    std::uint32_t pending[D], xs[D], staged[D];
+    for (std::uint32_t s = 0; s < D; ++s) pending[s] = xs[s] = clamp(s);
+    std::uint32_t consumed = 0;
+    bool ok = true;
+    for (std::uint32_t first = 0; first < groups; first += D)
+        for (std::uint32_t s = 0; s < D; ++s) {
+            const std::uint32_t g = first + s;
+            staged[s] = pending[s];
+            pending[s] = clamp(g + D);
+            if (refill_x_first) xs[s] = clamp(g + D);
+            ok = ok && Geo::slot(g) == s && staged[s] == g && xs[s] == g && g == consumed;
+            ++consumed;
+            if (!refill_x_first) xs[s] = clamp(g + D);
+        }
+    return ok && consumed == groups;
+}
+
+void test_ring_schedule() {
+    using Geo = hc::LaneChainRing<8U, 32U>;
+    static_assert(Geo::depth == 2U && Geo::admits(8192U) && Geo::admits(512U) && !Geo::admits(8192U + 256U));
+    for (std::uint32_t width = 512U; width <= 16384U; width += 512U) {
+        check(Geo::admits(width), "ring admits whole turns");
+        check(ring_schedule_ok(width, false), "ring schedule: every group once, ascending, own words and features");
+    }
+    check(!ring_schedule_ok(8192U, true), "negative control: features refilled before the chain are the wrong group");
+}
+
 void test_tile() {
     static_assert(hc::LaneChainTile<false>::row_bytes(320U) == 340U && hc::LaneChainTile<false>::tile_bytes(320U) == 10880U);
     static_assert(hc::LaneChainTile<true>::row_bytes(320U) == 260U && hc::LaneChainTile<true>::tile_bytes(320U) == 8320U);
@@ -276,6 +313,7 @@ int main() {
     test_chains();
     test_window_rows();
     test_ring();
+    test_ring_schedule();
     test_tile();
     if (failures != 0) return 1;
     std::printf("hc lane chain tests: PASS\n");

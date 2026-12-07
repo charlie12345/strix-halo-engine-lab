@@ -6455,9 +6455,12 @@ static int run_decode_entry(
             std::vector<strix::qwen_pp::StageFrontier> emulate_frontiers(emulate_stages,
                 strix::qwen_pp::StageFrontier{session.next_position, session.committed_tokens, session.arithmetic_lineage});
             const auto emulate_start = std::chrono::steady_clock::now();
-            const auto emulate_order = strix::qwen_pp::local_order(emulate_stages, emulate_units);
-            strix::qwen_pp::run_stage_order(emulate_chunks, session, emulate_views, emulate_frontiers, emulate_map,
-                emulate_order, [](std::uint32_t stage) { return stage; }, [](const strix::pair::StageStep&) {});
+            // The shared one-node executor: every stage in the merged pair order, seams in host frames per (chunk, boundary).
+            const auto emulate_plan = emulate_chunks.cold_plan();
+            (void)strix::pair::layers::prefill_local(emulate_map,
+                strix::qwen_pp::stage_windows(std::span<const strix::KnownPromptChunkUnit>(emulate_plan)), emulate_req.prompt_tokens, 0U,
+                strix::qwen_pp::stage_ops(emulate_chunks, session, emulate_views, emulate_frontiers, emulate_map,
+                    [](std::uint32_t stage) { return stage; }));
             const auto emulate_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - emulate_start).count();
             // The last stage holds the terminal logits; the session frontier is the last stage's, its lineage the fold.
             emulate_chunks.swap_stage(emulate_views.back());
@@ -6642,21 +6645,26 @@ static int run_decode_entry(
                         return strix::qwen_pp::make_hip_pipe_staging(
                             static_cast<std::size_t>(known_prefill_plan->logical_rows) * pair_geometry.seam.row_bytes()); },
                     [](std::span<const std::byte> data) { return strix::dist::crc32c(data); });
-                pair_context.stages = stage_pipes.get();
                 std::vector<strix::KnownPromptChunkStageView> stage_views(stage_map.virtual_stages(), stage_chunks.stage_view());
                 std::vector<strix::qwen_pp::StageFrontier> stage_frontiers(stage_map.virtual_stages(),
                     strix::qwen_pp::StageFrontier{session.next_position, session.committed_tokens, session.arithmetic_lineage});
                 auto stage_step_start = std::chrono::steady_clock::now();
-                strix::qwen_pp::run_stage_order(stage_chunks, session, stage_views, stage_frontiers, stage_map,
-                    stage_pipes->order(), [&](std::uint32_t stage) { return stage / stage_map.world; },
+                // The shared executor runs this rank's steps in the StagePipes order and owns the seam frames; Qwen binds
+                // the step (stage_ops: view / frontier swap, cursor advance; pp_seam moves its rows through the port).
+                const auto stage_ops = strix::qwen_pp::stage_ops(stage_chunks, session, stage_views, stage_frontiers, stage_map,
+                    [&stage_map](std::uint32_t stage) { return stage / stage_map.world; },
                     [&](const strix::pair::StageStep& step) {
                         const auto now = std::chrono::steady_clock::now();
                         std::fprintf(stderr, "qwen-pair rank=%u stage=%u chunk=%llu step-ms=%.3f\n", pair_rank, step.stage,
                             static_cast<unsigned long long>(step.chunk), std::chrono::duration<double, std::milli>(now - stage_step_start).count());
                         stage_step_start = now;
                     });
-                stage_pipes->finish();
-                pair_context.stages = nullptr;
+                const auto stage_plan = stage_chunks.cold_plan();
+                const auto stage_windows = strix::qwen_pp::stage_windows(std::span<const strix::KnownPromptChunkUnit>(stage_plan));
+                const auto stage_stats = strix::pair::layers::prefill(stage_map, pair_rank, stage_windows, stage_req.prompt_tokens,
+                    pair_context.identity, *stage_pipes, stage_ops);
+                std::fprintf(stderr, "qwen-pair rank=%u stage-prefill wait-ms=%.3f seal-ms=%.3f total-ms=%.3f\n", pair_rank,
+                    stage_stats.wait_ms, stage_stats.seal_ms, stage_stats.total_ms);
                 stage_pipes.reset();  // workers stop before the mux closes
                 stage_mux.close();
                 // The rank's last stage holds its frontier (the terminal logits on the last stage's owner); the

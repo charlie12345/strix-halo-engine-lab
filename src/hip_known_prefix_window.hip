@@ -6,6 +6,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/cohort_step_plan.hpp"
 #include "strix/serve/cohort_passes.hpp"
+#include "strix/pair/layer_pipeline.hpp"
 #include "strix/qwen_prefill_pair.hpp"
 #include "strix/qwen_prefill_pipe_dump.hpp"
 #include "strix/dist/communicator.hpp"
@@ -888,17 +889,6 @@ struct HipKnownPrefixWindow::Impl {
     bool pp_seam_valid = false;
     std::optional<std::uint32_t> pp_seam_layer;
     bool pp_seam_half = false;
-    // PR-3 one-node stage emulation (pipe_step active, no pair pipe): seams of the interleaved order kept by
-    // (chunk, boundary) until their consumer step, with the folded markers the pair header would carry.
-    struct PpLocalSeam {
-        std::vector<std::byte> bytes;
-        std::vector<std::uint32_t> tokens;
-        std::uint64_t position = 0;
-        std::optional<std::uint32_t> layer;
-        bool half = false;
-        std::vector<std::size_t> folded;
-    };
-    std::map<std::pair<std::uint64_t, std::uint32_t>, PpLocalSeam> pp_local_seams;
     void pp_seam(bool save, std::uint32_t seam_rows,
         const std::function<ExecutionDispatchContext(std::uint32_t)>& hc_context,
         const std::function<ExecutionDispatchContext(std::uint32_t)>& inject_context,
@@ -919,184 +909,172 @@ struct HipKnownPrefixWindow::Impl {
         const auto seam_size = static_cast<std::size_t>(seam_rows) * seam_geometry.row_bytes();
         auto& pair_context = qwen_pp::pipe_context;
         qwen_pp::PipeFrame* pair_frame = nullptr;
-        // Interleaved stages (v > 1): the step's own boundary on the shared StagePipes; a stage before the last saves
-        // to boundary `stage`, a stage after the first loads boundary `stage - 1` (StagePipes checks the shared order).
-        auto* const pair_stages = pair_context.stages;
-        if (pair_stages && (!qwen_pp::pipe_step.active || (save ? qwen_pp::pipe_step.stage + 1U >= qwen_pp::pipe_step.stages :
-                qwen_pp::pipe_step.stage == 0U)))
-            throw std::logic_error("pair stage seam outside an interleaved step boundary");
-        if (pair_context.pipe || pair_stages) {
-            if (!pair_stages && save != (pair_context.rank == 0U)) throw std::logic_error("pair prefill seam direction mismatch");
+        // Interleaved stages (v > 1 pair and the one-node emulation): the shared executor's seam port of the running
+        // step (pair::layers::prefill / prefill_local) owns the frames, their acquire / release and their order; a stage
+        // after the first loads boundary `stage - 1`, a stage before the last saves boundary `stage`.
+        const auto* const pair_seams = pair_context.seams;
+        if (pair_seams && (!qwen_pp::pipe_step.active || !pair_context.stage_map))
+            throw std::logic_error("pair stage seam outside an interleaved step");
+        if (!pair_seams && pair_context.pipe && save != (pair_context.rank == 0U))
+            throw std::logic_error("pair prefill seam direction mismatch");
+        const auto pair_drain_start = std::chrono::steady_clock::now();
+        auto pair_wait_start = pair_drain_start;
+        if (pair_context.pipe || pair_seams) {
             // Stage B: the host returns from a chunk ahead of the device. Drain the previous chunk before waiting
             // for the next frame, so the wait is true idle time and the drain is charged to this stage's work
             // (same total: both must finish before the rows are scattered). Otherwise the device tail of every
             // chunk hides inside the frame wait and stage B looks cheaper than it is.
-            const auto pair_drain_start = std::chrono::steady_clock::now();
             if (!save) {
                 hip_check(hipDeviceSynchronize(), "pair prefill stage drain before the frame wait");
                 if (pair_context.timeline)
                     pair_context.timeline->add_since(pair_context.sequence, qwen_pp::pt_seam_fence, pair_drain_start);
             }
-            const auto pair_wait_start = std::chrono::steady_clock::now();
-            pair_frame = !pair_stages ? &pair_context.pipe->acquire(pair_context.sequence) :
-                save ? &pair_stages->acquire_out(qwen_pp::pipe_step.chunk, qwen_pp::pipe_step.stage) :
-                       &pair_stages->acquire_in(qwen_pp::pipe_step.chunk, qwen_pp::pipe_step.stage - 1U);
-            if (pair_context.timeline) pair_context.timeline->add_since(pair_context.sequence, qwen_pp::pt_seam_wait, pair_wait_start);
-            std::fprintf(stderr, "qwen-pair rank=%u chunk=%llu exposed-seam-wait-ms=%.3f gpu-drain-ms=%.3f\n", pair_context.rank,
-                static_cast<unsigned long long>(pair_context.sequence),
-                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pair_wait_start).count(),
-                std::chrono::duration<double, std::milli>(pair_wait_start - pair_drain_start).count());
-            if (save) pair_frame->resize(seam_size);
-            if (!save) {
-                const auto& header = pair_frame->header;
-                if (header[2] != seam_position || header[3] != seam_rows || header[5] != pair_context.identity ||
-                    header[6] != qwen_pp::token_hash(seam_tokens))
-                    throw std::runtime_error("pair prefill seam identity, tokens, position or CRC mismatch");
-                prefill_folded.clear();
-                for (std::size_t marker = 0; marker < static_cast<std::size_t>(header[7]); ++marker) {
-                    const auto index = static_cast<std::size_t>(header[8U + marker]);
-                    if (!prefill || index >= prefill->tile8.mode.size()) throw std::runtime_error("pair prefill folded marker outside plan");
-                    prefill_folded.push_back(index);
+            pair_wait_start = std::chrono::steady_clock::now();
+            if (!pair_seams) pair_frame = &pair_context.pipe->acquire(pair_context.sequence);
+        }
+        // The seam on one frame: the two-stage pipe's, the port's (called back with it), or none (layer-split bytes).
+        const auto seam_on_frame = [&] {
+            if (pair_frame) {
+                if (pair_context.timeline) pair_context.timeline->add_since(pair_context.sequence, qwen_pp::pt_seam_wait, pair_wait_start);
+                std::fprintf(stderr, "qwen-pair rank=%u chunk=%llu exposed-seam-wait-ms=%.3f gpu-drain-ms=%.3f\n", pair_context.rank,
+                    static_cast<unsigned long long>(pair_seams ? qwen_pp::pipe_step.chunk : pair_context.sequence),
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pair_wait_start).count(),
+                    std::chrono::duration<double, std::milli>(pair_wait_start - pair_drain_start).count());
+                if (save) pair_frame->resize(seam_size);
+                if (!save) {
+                    const auto& header = pair_frame->header;
+                    if (header[2] != seam_position || header[3] != seam_rows || header[5] != pair_context.identity ||
+                        header[6] != qwen_pp::token_hash(seam_tokens) ||
+                        (pair_seams && header[4] != pair_context.stage_map->cuts.at(qwen_pp::pipe_step.stage).wire()))
+                        throw std::runtime_error("pair prefill seam identity, tokens, position, cut or CRC mismatch");
+                    prefill_folded.clear();
+                    for (std::size_t marker = 0; marker < static_cast<std::size_t>(header[7]); ++marker) {
+                        const auto index = static_cast<std::size_t>(header[8U + marker]);
+                        if (!prefill || index >= prefill->tile8.mode.size()) throw std::runtime_error("pair prefill folded marker outside plan");
+                        prefill_folded.push_back(index);
+                    }
+                    pp_seam_valid = true;
+                    pp_seam_position = seam_position;
+                    pp_seam_layer = hc_context(0).layer;
+                    pp_seam_half = seam_half;
+                    pp_seam_tokens.assign(seam_tokens.begin(), seam_tokens.end());
                 }
-                pp_seam_valid = true;
+            }
+            if (save) {
+                pp_seam_valid = false;
+                if (!pair_frame) pp_seam_bytes.resize(seam_size);
+                pp_seam_tokens.assign(seam_tokens.begin(), seam_tokens.end());
                 pp_seam_position = seam_position;
                 pp_seam_layer = hc_context(0).layer;
                 pp_seam_half = seam_half;
-                pp_seam_tokens.assign(seam_tokens.begin(), seam_tokens.end());
+            } else if (!pp_seam_valid || pp_seam_layer != hc_context(0).layer || pp_seam_half != seam_half || (pair_frame ? pair_frame->payload.size() : pp_seam_bytes.size()) != seam_size || pp_seam_position != seam_position ||
+                pp_seam_tokens.size() != seam_tokens.size() || !std::equal(pp_seam_tokens.begin(), pp_seam_tokens.end(), seam_tokens.begin())) {
+                throw std::invalid_argument("layer-split resume requires the same owner's saved tile, tokens and position");
             }
-        }
-        const bool pp_local = !pair_frame && qwen_pp::pipe_step.active;
-        if (pp_local && !save) {
-            const auto found = qwen_pp::pipe_step.stage == 0U ? pp_local_seams.end() :
-                pp_local_seams.find({qwen_pp::pipe_step.chunk, qwen_pp::pipe_step.stage - 1U});
-            if (found == pp_local_seams.end()) throw std::logic_error("stage emulation: no saved seam for this (stage, chunk) step");
-            pp_seam_bytes = std::move(found->second.bytes);
-            pp_seam_tokens = std::move(found->second.tokens);
-            pp_seam_position = found->second.position;
-            pp_seam_layer = found->second.layer;
-            pp_seam_half = found->second.half;
-            prefill_folded = std::move(found->second.folded);
-            pp_seam_valid = true;
-            pp_local_seams.erase(found);
-        }
-        if (save) {
-            pp_seam_valid = false;
-            if (!pair_frame) pp_seam_bytes.resize(seam_size);
-            pp_seam_tokens.assign(seam_tokens.begin(), seam_tokens.end());
-            pp_seam_position = seam_position;
-            pp_seam_layer = hc_context(0).layer;
-            pp_seam_half = seam_half;
-        } else if (!pp_seam_valid || pp_seam_layer != hc_context(0).layer || pp_seam_half != seam_half || (pair_frame ? pair_frame->payload.size() : pp_seam_bytes.size()) != seam_size || pp_seam_position != seam_position ||
-            pp_seam_tokens.size() != seam_tokens.size() || !std::equal(pp_seam_tokens.begin(), pp_seam_tokens.end(), seam_tokens.begin())) {
-            throw std::invalid_argument("layer-split resume requires the same owner's saved tile, tokens and position");
-        }
-        // Fence detached producers before packing a slot. layer-split remains synchronous;
-        // pair prefill copies its immutable snapshot on the separate per-slot stream.
-        auto* const pair_timeline = pair_frame ? pair_context.timeline : nullptr;
-        const auto pair_fence_start = pair_timeline ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        hip_check(hipDeviceSynchronize(), "layer-split seam producer fence");
-        if (pair_timeline) pair_timeline->add_since(pair_context.sequence, qwen_pp::pt_seam_fence, pair_fence_start);
-        const auto pair_pack_start = pair_timeline ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        const auto seam_stream = hip_execution_stream();
-        // Pair seam: resolve every row first; a component whose rows sit at one constant device stride is moved
-        // with one strided copy (same bytes, same order on the stream) instead of seam_rows small copies.
-        std::array<std::vector<std::uintptr_t>, 3> seam_rows_at;
-        const bool seam_batched = pair_frame && seam_rows > 1U;
-        if (seam_batched) for (auto& addresses : seam_rows_at) addresses.reserve(seam_rows);
-        for (std::uint32_t seam_row = 0; seam_row < seam_rows; ++seam_row) {
-            const auto hc_dispatch = hc_context(seam_row);
-            const auto inject_dispatch = inject_context(seam_row);
-            if (hc_dispatch.op != seam_op)
-                throw std::invalid_argument("PP seam requires one hyperconnection mix boundary for every row");
-            const std::array<ExecutionBufferAddress, 3> seam_sources{
-                resolve_dispatch_read(hc_dispatch, 0), resolve_dispatch_write(hc_dispatch, 0),
-                resolve_dispatch_read(inject_dispatch, 2)};
-            const std::array<std::size_t, 3> seam_lengths{
-                seam_geometry.hc_bytes(), seam_geometry.attention_bytes(), seam_geometry.coefficient_bytes()};
-            std::size_t seam_offset = static_cast<std::size_t>(seam_row) * seam_geometry.row_bytes();
-            for (std::size_t seam_part = 0; seam_part < seam_sources.size(); ++seam_part) {
-                const auto& seam_source = seam_sources[seam_part];
-                if (!seam_source.address || seam_source.bytes < seam_lengths[seam_part])
-                    throw std::invalid_argument("layer-split seam buffer is smaller than its wire component");
-                auto* seam_host = (pair_frame ? pair_frame->payload.data() : pp_seam_bytes.data()) + seam_offset;
-                auto* seam_device = reinterpret_cast<void*>(seam_source.address);
-                if (seam_batched) seam_rows_at[seam_part].push_back(seam_source.address);
-                else if (pair_frame) pair_frame->staging->copy(save, seam_offset, seam_device, seam_lengths[seam_part]);
-                else if (save) hip_check(hipMemcpyAsync(seam_host, seam_device, seam_lengths[seam_part], hipMemcpyDeviceToHost, seam_stream), "layer-split save seam");
-                else hip_check(hipMemcpyAsync(seam_device, seam_host, seam_lengths[seam_part], hipMemcpyHostToDevice, seam_stream), "layer-split load seam");
-                seam_offset += seam_lengths[seam_part];
+            // Fence detached producers before packing a slot. layer-split remains synchronous;
+            // pair prefill copies its immutable snapshot on the separate per-slot stream.
+            auto* const pair_timeline = pair_frame ? pair_context.timeline : nullptr;
+            const auto pair_fence_start = pair_timeline ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            hip_check(hipDeviceSynchronize(), "layer-split seam producer fence");
+            if (pair_timeline) pair_timeline->add_since(pair_context.sequence, qwen_pp::pt_seam_fence, pair_fence_start);
+            const auto pair_pack_start = pair_timeline ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            const auto seam_stream = hip_execution_stream();
+            // Pair seam: resolve every row first; a component whose rows sit at one constant device stride is moved
+            // with one strided copy (same bytes, same order on the stream) instead of seam_rows small copies.
+            std::array<std::vector<std::uintptr_t>, 3> seam_rows_at;
+            const bool seam_batched = pair_frame && pair_frame->staging && seam_rows > 1U;
+            if (seam_batched) for (auto& addresses : seam_rows_at) addresses.reserve(seam_rows);
+            for (std::uint32_t seam_row = 0; seam_row < seam_rows; ++seam_row) {
+                const auto hc_dispatch = hc_context(seam_row);
+                const auto inject_dispatch = inject_context(seam_row);
+                if (hc_dispatch.op != seam_op)
+                    throw std::invalid_argument("PP seam requires one hyperconnection mix boundary for every row");
+                const std::array<ExecutionBufferAddress, 3> seam_sources{
+                    resolve_dispatch_read(hc_dispatch, 0), resolve_dispatch_write(hc_dispatch, 0),
+                    resolve_dispatch_read(inject_dispatch, 2)};
+                const std::array<std::size_t, 3> seam_lengths{
+                    seam_geometry.hc_bytes(), seam_geometry.attention_bytes(), seam_geometry.coefficient_bytes()};
+                std::size_t seam_offset = static_cast<std::size_t>(seam_row) * seam_geometry.row_bytes();
+                for (std::size_t seam_part = 0; seam_part < seam_sources.size(); ++seam_part) {
+                    const auto& seam_source = seam_sources[seam_part];
+                    if (!seam_source.address || seam_source.bytes < seam_lengths[seam_part])
+                        throw std::invalid_argument("layer-split seam buffer is smaller than its wire component");
+                    auto* seam_host = (pair_frame ? pair_frame->payload.data() : pp_seam_bytes.data()) + seam_offset;
+                    auto* seam_device = reinterpret_cast<void*>(seam_source.address);
+                    if (seam_batched) seam_rows_at[seam_part].push_back(seam_source.address);
+                    else if (pair_frame && pair_frame->staging) pair_frame->staging->copy(save, seam_offset, seam_device, seam_lengths[seam_part]);
+                    else if (save) hip_check(hipMemcpyAsync(seam_host, seam_device, seam_lengths[seam_part], hipMemcpyDeviceToHost, seam_stream), "layer-split save seam");
+                    else hip_check(hipMemcpyAsync(seam_device, seam_host, seam_lengths[seam_part], hipMemcpyHostToDevice, seam_stream), "layer-split load seam");
+                    seam_offset += seam_lengths[seam_part];
+                }
             }
-        }
-        if (seam_batched) {
-            const std::array<std::size_t, 3> seam_lengths{
-                seam_geometry.hc_bytes(), seam_geometry.attention_bytes(), seam_geometry.coefficient_bytes()};
-            std::size_t seam_part_offset = 0;
-            for (std::size_t seam_part = 0; seam_part < seam_rows_at.size(); ++seam_part) {
-                const auto& addresses = seam_rows_at[seam_part];
-                const auto length = seam_lengths[seam_part];
-                const auto stride = addresses[1] > addresses[0] ? addresses[1] - addresses[0] : std::uintptr_t{0};
-                bool uniform = stride >= length;
-                for (std::size_t row = 1; uniform && row < addresses.size(); ++row)
-                    uniform = addresses[row] > addresses[row - 1U] && addresses[row] - addresses[row - 1U] == stride;
-                if (uniform) pair_frame->staging->copy_rows(save, seam_part_offset, seam_geometry.row_bytes(),
-                    reinterpret_cast<void*>(addresses[0]), static_cast<std::size_t>(stride), length, addresses.size());
-                else for (std::size_t row = 0; row < addresses.size(); ++row)
-                    pair_frame->staging->copy(save, row * seam_geometry.row_bytes() + seam_part_offset,
-                        reinterpret_cast<void*>(addresses[row]), length);
-                seam_part_offset += length;
+            if (seam_batched) {
+                const std::array<std::size_t, 3> seam_lengths{
+                    seam_geometry.hc_bytes(), seam_geometry.attention_bytes(), seam_geometry.coefficient_bytes()};
+                std::size_t seam_part_offset = 0;
+                for (std::size_t seam_part = 0; seam_part < seam_rows_at.size(); ++seam_part) {
+                    const auto& addresses = seam_rows_at[seam_part];
+                    const auto length = seam_lengths[seam_part];
+                    const auto stride = addresses[1] > addresses[0] ? addresses[1] - addresses[0] : std::uintptr_t{0};
+                    bool uniform = stride >= length;
+                    for (std::size_t row = 1; uniform && row < addresses.size(); ++row)
+                        uniform = addresses[row] > addresses[row - 1U] && addresses[row] - addresses[row - 1U] == stride;
+                    if (uniform) pair_frame->staging->copy_rows(save, seam_part_offset, seam_geometry.row_bytes(),
+                        reinterpret_cast<void*>(addresses[0]), static_cast<std::size_t>(stride), length, addresses.size());
+                    else for (std::size_t row = 0; row < addresses.size(); ++row)
+                        pair_frame->staging->copy(save, row * seam_geometry.row_bytes() + seam_part_offset,
+                            reinterpret_cast<void*>(addresses[row]), length);
+                    seam_part_offset += length;
+                }
             }
-        }
-        if (pair_frame && save) pair_frame->staging->seal(seam_size);
-        else hip_check(hipStreamSynchronize(seam_stream), "layer-split seam transfer fence");
-        if (pair_timeline) pair_timeline->add_since(pair_context.sequence, qwen_pp::pt_seam_pack, pair_pack_start);
-        const auto seam_payload = pair_frame ? std::span<const std::byte>(pair_frame->payload) : std::span<const std::byte>(pp_seam_bytes);
-        if (qwen_pp::dump_enabled()) {
-            const auto pp_owner = pair_context.pipe ? (pair_context.rank == 0U ? "pair-r0" : "pair-r1") : "split";
-            const auto pp_name = qwen_pp::dump_stem(pp_owner, seam_position, seam_rows) + (save ? "-save" : "-load");
-            if (pair_frame && save) for (std::size_t offset = 0; offset < seam_size; offset += qwen_pp::seam_piece_bytes)
-                pair_frame->staging->await_piece(offset);
-            // Diagnostics own their bytes; never retain a transport staging view.
-            const std::vector<std::byte> pp_dump_bytes(seam_payload.begin(), seam_payload.end());
-            qwen_pp::dump_write(pp_name + ".seam.bin", pp_dump_bytes);
-            std::string pp_metadata = "wire=2 bytes=" + std::to_string(seam_payload.size()) +
-                " fnv1a64=" + std::to_string(qwen_pp::dump_hash(pp_dump_bytes)) + " folded=";
-            for (const auto pp_marker : prefill_folded) pp_metadata += std::to_string(pp_marker) + ",";
-            qwen_pp::dump_text(pp_name + ".txt", pp_metadata + "\n");
-        }
-        if (pair_frame) {
-            if (save) {
-                if (prefill_folded.size() > 32U) throw std::runtime_error("pair prefill folded marker capacity exceeded");
-                auto& header = pair_frame->header;
-                // StagePipes owns [1], [41], [43], [44] (set by acquire_out); the two-stage pipe leaves them to Qwen.
-                const auto pipe_words = std::array{header[1], header[41], header[43], header[44]};
-                header.fill(0);
-                header[0] = qwen_pp::Seam::magic; header[1] = pair_context.sequence;
-                header[2] = seam_position; header[3] = seam_rows;
-                header[4] = pair_stages ? pair_stages->map().cuts.at(qwen_pp::pipe_step.stage + 1U).wire() :
-                    pair::StageCut(pair_context.cut, pair_context.half).wire();
-                header[5] = pair_context.identity; header[6] = qwen_pp::token_hash(seam_tokens);
-                header[7] = prefill_folded.size();
-                for (std::size_t marker = 0; marker < prefill_folded.size(); ++marker)
-                    header[8U + marker] = prefill_folded[marker];
-                if (pair_stages) {
-                    header[1] = pipe_words[0]; header[41] = pipe_words[1]; header[43] = pipe_words[2]; header[44] = pipe_words[3];
-                } else header[41] = pair_context.pipe->count();
-                header[qwen_pp::seam_row_bytes_slot] = seam_geometry.row_bytes();
+            if (pair_frame && pair_frame->staging && save) pair_frame->staging->seal(seam_size);
+            else hip_check(hipStreamSynchronize(seam_stream), "layer-split seam transfer fence");
+            if (pair_timeline) pair_timeline->add_since(pair_context.sequence, qwen_pp::pt_seam_pack, pair_pack_start);
+            const auto seam_payload = pair_frame ? std::span<const std::byte>(pair_frame->payload) : std::span<const std::byte>(pp_seam_bytes);
+            if (qwen_pp::dump_enabled()) {
+                const auto pp_owner = pair_context.pipe ? (pair_context.rank == 0U ? "pair-r0" : "pair-r1") : "split";
+                const auto pp_name = qwen_pp::dump_stem(pp_owner, seam_position, seam_rows) + (save ? "-save" : "-load");
+                if (pair_frame && pair_frame->staging && save) for (std::size_t offset = 0; offset < seam_size; offset += qwen_pp::seam_piece_bytes)
+                    pair_frame->staging->await_piece(offset);
+                // Diagnostics own their bytes; never retain a transport staging view.
+                const std::vector<std::byte> pp_dump_bytes(seam_payload.begin(), seam_payload.end());
+                qwen_pp::dump_write(pp_name + ".seam.bin", pp_dump_bytes);
+                std::string pp_metadata = "wire=2 bytes=" + std::to_string(seam_payload.size()) +
+                    " fnv1a64=" + std::to_string(qwen_pp::dump_hash(pp_dump_bytes)) + " folded=";
+                for (const auto pp_marker : prefill_folded) pp_metadata += std::to_string(pp_marker) + ",";
+                qwen_pp::dump_text(pp_name + ".txt", pp_metadata + "\n");
             }
-            if (save && pair_stages) pair_stages->release_out(qwen_pp::pipe_step.chunk, qwen_pp::pipe_step.stage);
-            else if (save) pair_context.pipe->release(pair_context.sequence);
-            // v > 1: the rows are in the engine (seam_stream fence above; the staging copies run on that stream), so
-            // the input slot goes back now, before this step saves (StagePipes refuses hold-and-wait).
-            else if (pair_stages) pair_stages->release_in(qwen_pp::pipe_step.chunk, qwen_pp::pipe_step.stage - 1U);
-        }
-        pp_seam_valid = save;
-        if (pp_local && save) {
-            hip_check(hipDeviceSynchronize(), "stage emulation seam save fence");
-            pp_local_seams[{qwen_pp::pipe_step.chunk, qwen_pp::pipe_step.stage}] =
-                PpLocalSeam{std::move(pp_seam_bytes), pp_seam_tokens, pp_seam_position, pp_seam_layer, pp_seam_half, prefill_folded};
-            pp_seam_bytes.clear();
-            pp_seam_valid = false;
-        }
+            if (pair_frame) {
+                if (save) {
+                    if (prefill_folded.size() > 32U) throw std::runtime_error("pair prefill folded marker capacity exceeded");
+                    auto& header = pair_frame->header;
+                    // The stage frames own [1], [41], [43], [44] (set by acquire_out); the two-stage pipe leaves them to Qwen.
+                    const auto pipe_words = std::array{header[1], header[41], header[43], header[44]};
+                    header.fill(0);
+                    header[0] = qwen_pp::Seam::magic; header[1] = pair_context.sequence;
+                    header[2] = seam_position; header[3] = seam_rows;
+                    header[4] = pair_seams ? pair_context.stage_map->cuts.at(qwen_pp::pipe_step.stage + 1U).wire() :
+                        pair::StageCut(pair_context.cut, pair_context.half).wire();
+                    header[5] = pair_context.identity; header[6] = qwen_pp::token_hash(seam_tokens);
+                    header[7] = prefill_folded.size();
+                    for (std::size_t marker = 0; marker < prefill_folded.size(); ++marker)
+                        header[8U + marker] = prefill_folded[marker];
+                    if (pair_seams) {
+                        header[1] = pipe_words[0]; header[41] = pipe_words[1]; header[43] = pipe_words[2]; header[44] = pipe_words[3];
+                    } else header[41] = pair_context.pipe->count();
+                    header[qwen_pp::seam_row_bytes_slot] = seam_geometry.row_bytes();
+                }
+                // A port frame goes back through the executor when this returns: a load after its rows are in the engine
+                // (seam_stream fence above), before the step saves (no hold-and-wait).
+                if (save && !pair_seams) pair_context.pipe->release(pair_context.sequence);
+            }
+            pp_seam_valid = save && !pair_seams;
+        };
+        if (pair_seams) {
+            const pair::layers::StageSeamPort::Copy on_frame = [&](qwen_pp::PipeFrame& frame) { pair_frame = &frame; seam_on_frame(); };
+            if (save) pair_seams->save(on_frame);
+            else pair_seams->load(on_frame);
+        } else seam_on_frame();
         std::fprintf(stderr, "qwen-split seam=%s rows=%u bytes-per-row=%llu position=%llu\n",
             save ? "save" : "load", seam_rows, static_cast<unsigned long long>(seam_geometry.row_bytes()),
             static_cast<unsigned long long>(seam_position));

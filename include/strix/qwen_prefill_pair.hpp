@@ -18,6 +18,8 @@
 #include <cstdio>
 #include "strix/levers.hpp"
 
+namespace strix::pair::layers { struct StageSeamPort; }  // strix/pair/layer_pipeline.hpp
+
 namespace strix::qwen_pp {
 inline bool pipe_enabled() {
     const char* value = ::strix::levers::raw("STRIX_QWEN_PF_PIPE");
@@ -102,9 +104,11 @@ struct PipeContext {
     std::uint32_t cut = 24;
     dist::PipelineTimeline* timeline = nullptr; // STRIX_PAIR_TIMING=1 only
     bool half = false; // half-layer cut: stage A also runs the attention sub-block of layer `cut`
-    // Interleaved virtual stages (v > 1): the shared StagePipes instead of `pipe`; the running step is
-    // qwen_pp::pipe_step (stage, chunk), so a stage saves to acquire_out(chunk, stage) and loads acquire_in(chunk, stage - 1).
-    pair::StagePipes* stages = nullptr;
+    // Interleaved virtual stages (v > 1 pair and the one-node emulation): the shared executor's seam port of the
+    // running step (pair::layers::prefill / prefill_local, StageOps::step) instead of `pipe`, and the step's map; the
+    // executor owns the frames and their acquire / release order. Set by stage_ops around each cursor advance.
+    const pair::layers::StageSeamPort* seams = nullptr;
+    const pair::StageMap* stage_map = nullptr;
 };
 inline PipeContext pipe_context;
 inline std::uint64_t token_hash(std::span<const std::uint32_t> tokens) {

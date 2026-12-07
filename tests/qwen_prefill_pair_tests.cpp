@@ -2,6 +2,7 @@
 #include "strix/qwen_prefill_pair.hpp"
 #include "strix/qwen_prefill_balance.hpp"
 #include "strix/qwen_prefill_stages.hpp"
+#include "strix/pair/layer_pipeline.hpp"
 #include "xport/crc32c_fold.hpp"
 #include <atomic>
 #include <algorithm>
@@ -772,8 +773,9 @@ void stage_driver_checks() {
     bad = header; bad[0] ^= 1U;
     require(refused(bad, 5U));
 
-    // run_stage_order: rank 1 of the map above runs stages 1, 3, 5 with slots 0, 1, 2; every step sees its own stage's
-    // frontier and view and its stage range, pipe_step is cleared after each step, the session is left untouched.
+    // stage_ops (the Qwen StageOps::step of the shared executor): rank 1 of the map above runs stages 1, 3, 5 with
+    // slots 0, 1, 2; every step sees its own stage's frontier, view, stage range and seam port, loads before it saves,
+    // pipe_step / the port are cleared after each step, the session is left untouched.
     struct Session { std::uint64_t next_position = 100, committed_tokens = 100; strix::ArithmeticLineage arithmetic_lineage; };
     struct Cursor {
         int view = -1;
@@ -781,9 +783,14 @@ void stage_driver_checks() {
         Session* session = nullptr;
         void swap_stage(int& other) { std::swap(view, other); }
         bool advance() {
+            require(pipe_context.seams != nullptr && pipe_context.stage_map != nullptr);
+            std::string seams;
+            const auto mark = [&seams](strix::pair::PipeFrame&) { seams += "+"; };
+            if (pipe_step.stage != 0U) pipe_context.seams->load(mark);
+            if (pipe_step.stage + 1U < pipe_step.stages) pipe_context.seams->save(mark);
             log.push_back(std::to_string(pipe_step.stage) + "/" + std::to_string(pipe_step.chunk) + ":" +
                 std::to_string(pipe_step.range.begin) + "-" + std::to_string(pipe_step.range.end) + "@" +
-                std::to_string(view) + "p" + std::to_string(session->next_position));
+                std::to_string(view) + "p" + std::to_string(session->next_position) + seams);
             session->next_position += 10U; session->committed_tokens += 10U;
             return true;
         }
@@ -794,25 +801,46 @@ void stage_driver_checks() {
     std::vector<StageFrontier> frontiers(3U, StageFrontier{100U, 100U, {}});
     const std::vector<strix::pair::StageStep> order{{1U, 0U}, {1U, 1U}, {3U, 0U}, {3U, 1U}, {5U, 0U}, {5U, 1U}};
     std::vector<std::uint32_t> done;
-    run_stage_order(cursor, session, views, frontiers, map, std::span<const strix::pair::StageStep>(order),
-        [](std::uint32_t stage) { return stage / 2U; }, [&](const strix::pair::StageStep& step) {
-            require(!pipe_step.active);
+    const auto ops = stage_ops(cursor, session, views, frontiers, map, [](std::uint32_t stage) { return stage / 2U; },
+        [&](const strix::pair::StageStep& step) {
+            require(!pipe_step.active && !pipe_context.seams && !pipe_context.stage_map);
             done.push_back(step.stage * 10U + static_cast<std::uint32_t>(step.chunk));
         });
-    require(cursor.log == std::vector<std::string>{"1/0:6-12@0p100", "1/1:6-12@0p110", "3/0:19-26@1p100",
-        "3/1:19-26@1p110", "5/0:33-40@2p100", "5/1:33-40@2p110"});
+    std::string port_log;
+    const strix::pair::layers::StageSeamPort port{
+        [&port_log](const strix::pair::layers::StageSeamPort::Copy& copy) { strix::pair::PipeFrame f; copy(f); port_log += "L"; },
+        [&port_log](const strix::pair::layers::StageSeamPort::Copy& copy) { strix::pair::PipeFrame f; copy(f); port_log += "S"; }};
+    for (const auto& step : order) ops.step(step, strix::pair::layers::Window{}, false, port);
+    require(cursor.log == std::vector<std::string>{"1/0:6-12@0p100++", "1/1:6-12@0p110++", "3/0:19-26@1p100++",
+        "3/1:19-26@1p110++", "5/0:33-40@2p100+", "5/1:33-40@2p110+"});
+    require(port_log == "LSLSLSLSLL");
     require(done == std::vector<std::uint32_t>{10U, 11U, 30U, 31U, 50U, 51U});
     require(session.next_position == 100U && session.committed_tokens == 100U && cursor.view == -1);
     require(frontiers[0].next_position == 120U && frontiers[2].next_position == 120U && views == std::vector<int>{0, 1, 2});
-    // A single stage over the model runs the whole model.
+    // The shared one-node executor over the same map: every stage, merged order, seams through host frames.
+    {
+        Session local_session;
+        Cursor local; local.session = &local_session;
+        std::vector<int> local_views{0, 1, 2, 3, 4, 5};
+        std::vector<StageFrontier> local_frontiers(6U, StageFrontier{100U, 100U, {}});
+        const std::vector<std::uint32_t> prompt(32U, 7U);
+        const std::vector<strix::pair::layers::Window> ws{{0U, 16U}, {16U, 16U}};
+        const auto stats = strix::pair::layers::prefill_local(map, ws, prompt, 0U,
+            stage_ops(local, local_session, local_views, local_frontiers, map, [](std::uint32_t stage) { return stage; }));
+        require(stats.window_ms.size() == 2U && local.log.size() == 12U);
+        require(local.log.front() == "0/0:0-6@0p100+" && local.log[2] == "1/0:6-12@1p100++" && local.log.back() == "5/1:33-40@5p110+");
+        require(local_session.next_position == 100U && local_frontiers[5].next_position == 120U);
+    }
+    // A single stage over the model runs the whole model (no seam).
     strix::pair::StageMap whole;
     whole.cuts = {strix::pair::StageCut(0U), strix::pair::StageCut(40U)};
     std::vector<int> one_view{7};
     std::vector<StageFrontier> one_frontier(1U, StageFrontier{100U, 100U, {}});
-    const std::vector<strix::pair::StageStep> one{{0U, 0U}};
     cursor.log.clear();
-    run_stage_order(cursor, session, one_view, one_frontier, whole, std::span<const strix::pair::StageStep>(one),
-        [](std::uint32_t) { return 0U; }, [](const strix::pair::StageStep&) {});
+    const std::vector<std::uint32_t> one_prompt(16U, 7U);
+    const std::vector<strix::pair::layers::Window> one_window{{0U, 16U}};
+    (void)strix::pair::layers::prefill_local(whole, one_window, one_prompt, 0U,
+        stage_ops(cursor, session, one_view, one_frontier, whole, [](std::uint32_t) { return 0U; }));
     require(cursor.log == std::vector<std::string>{"0/0:0-40@7p100"});
 }
 
@@ -846,7 +874,8 @@ void stage_checks() {
     strix::qwen_pp::require_stage_seams(6U, 0U);
     // Every (s, c) once; (s-1, c) and (s, c-1) before (s, c).
     for (const std::uint64_t chunks : {1ULL, 3ULL, 4ULL, 9ULL}) {
-        const auto order = strix::qwen_pp::local_order(6U, chunks);
+        const strix::pair::layers::LocalStageFrames frames(strix::pair::uniform_stage_map(48U, 3U), chunks);
+        const auto order = frames.order();
         require(order.size() == 6U * chunks);
         std::vector<std::vector<int>> at(6U, std::vector<int>(chunks, -1));
         for (std::size_t i = 0; i < order.size(); ++i) {

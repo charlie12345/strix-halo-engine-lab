@@ -6064,7 +6064,11 @@ static int run_decode_entry(
         const bool prefill_digest=prefill_digest_env && prefill_digest_env[0]=='1';
         // Known-prefix plain greedy continuation: EXACT device selection by default unless
         // a full-logit consumer (RAW, digest, bitcalc, step ledger) is bound for this run.
-        const bool known_prefix_device_greedy = strix::decode_cli::known_prefix_device_greedy(options) &&
+        // allin57 g32: the implicit default (k-graph2) segfaults the plain EXACT C1 decode on gfx1151 (rc 139, Q4_K and
+        // UD, cluster1 12-07); it stays an explicit request (STRIX_KNOWN_PREFIX_DEVICE_GREEDY=1) until its device ticket.
+        static const bool device_greedy_requested = strix::envcfg::flag("STRIX_KNOWN_PREFIX_DEVICE_GREEDY", false);
+        const bool known_prefix_device_greedy = device_greedy_requested &&
+            strix::decode_cli::known_prefix_device_greedy(options) &&
             !raw_recording && !prefill_digest && !bitcalc.enabled() && !strix::mtp_step_logits_digest_enabled();
         if (options.gpu_greedy_token || known_prefix_device_greedy) {
             if (model.vocab_size > std::numeric_limits<std::uint32_t>::max())

@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1901. Undocumented: 946. Unreferenced candidates: 205.
+Switches: 1902. Undocumented: 947. Unreferenced candidates: 205.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -1180,6 +1180,7 @@ Removal candidates, not proven dead.
 | `STRIX_IU4_ROW_REUSE` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_IU4_SCALAR_X` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_IU4_TAP_DIR` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
+| `STRIX_KNOWN_PREFIX_DEVICE_GREEDY` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_LM_HEAD_COHORT_LEAN` | flag | off | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_LM_HEAD_FUSED_GREEDY` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_LM_HEAD_ROWS_GREEDY` | flag | on | unclassified | `docs/getting-started/engine-reference.md` |

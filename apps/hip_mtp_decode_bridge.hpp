@@ -3632,16 +3632,18 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
             const std::shared_ptr<TokenSampler>& draft_sampler) {
             if(!m.draft_chain) return;
             // Drafts only: the subset (or full) head changes acceptance, never target output.
-            HipMtpDraftHeadConfig draft;draft.full=m.draft_vocab.empty() && !m.draft_context_vocab;
+            std::vector<std::uint32_t> base_tokens;
             if(!m.draft_vocab.empty()) {
                 std::string chosen;
                 const auto spec=HipMtpDraftHead::resolve_vocabulary_spec(m.draft_vocab,prompt,
                     static_cast<std::uint32_t>(model.vocab_size),chosen);
                 if(spec!=m.draft_vocab) std::cerr<<"MTP draft vocabulary: "<<chosen<<'\n';
-                draft.base_tokens=HipMtpDraftHead::read_token_file(spec,static_cast<std::uint32_t>(model.vocab_size));
+                base_tokens=HipMtpDraftHead::read_token_file(spec,static_cast<std::uint32_t>(model.vocab_size));
             }
-            draft.context_capacity=m.draft_context_vocab;draft.q4=m.draft_q4;
-            if(!draft_sampler) apply_mtp_proposal_policy(draft,m,prompt,static_cast<std::uint32_t>(model.vocab_size));
+            // One form for every route: the request's own sampler decides (CLI `sampler`, HTTP/then-prompt `q.sampler`,
+            // batch `s.request.sampler`), never the route.
+            auto draft=mtp_request_draft_head(m,prompt,static_cast<std::uint32_t>(model.vocab_size),std::move(base_tokens),
+                draft_sampler!=nullptr);
             draft.iu4=draft_sampler?HipMtpDraftHeadIu4::off:m.draft_head_iu4;draft.projections=mtp_draft_projections(m);
             // Runner-up probabilities feed the survival controller; STRIX_MTP_DRAFT_TOP2=1 logs them (diagnostic).
             draft.runner_up=hip_mtp_survival_controller() || ::strix::levers::raw("STRIX_MTP_DRAFT_TOP2")!=nullptr;

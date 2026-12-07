@@ -329,6 +329,19 @@ inline void apply_mtp_proposal_policy(HipMtpDraftHeadConfig& draft, const MtpCli
     draft.full = false;
     draft.q4 = draft.q4 || options.decode_policy.proposal_q4_0;
 }
+// The predictor's proposal head of one request, one form for CLI single, CLI then-prompt, HTTP and batch. `base_tokens`
+// is the resolved draft vocabulary. Only a greedy request binds the ranked proposal policy; a sampled request keeps the
+// configured head on every route (its draft sampler is the request's own).
+inline HipMtpDraftHeadConfig mtp_request_draft_head(const MtpCliOptions& options, std::span<const std::uint32_t> prompt,
+    std::uint32_t vocabulary, std::vector<std::uint32_t> base_tokens, bool sampled_request) {
+    HipMtpDraftHeadConfig draft;
+    draft.full = options.draft_vocab.empty() && !options.draft_context_vocab;
+    draft.base_tokens = std::move(base_tokens);
+    draft.context_capacity = options.draft_context_vocab;
+    draft.q4 = options.draft_q4;
+    if (!sampled_request) apply_mtp_proposal_policy(draft, options, prompt, vocabulary);
+    return draft;
+}
 inline bool mtp_history_sampling_admissible(const MtpCliOptions& m) noexcept {
     return !m.sample_options || (m.sample_speculation && !m.ngram_wide_only &&
         m.sampler_options.acceptance == SampledAcceptance::rejection);

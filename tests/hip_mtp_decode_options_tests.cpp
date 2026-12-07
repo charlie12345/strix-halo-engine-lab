@@ -591,7 +591,39 @@ void campaign_defaults_contract(){
     }
 }
 
+// Predictor proposal head per request (cx-revcache4 H4): CLI single, CLI then-prompt, HTTP and batch build it with
+// mtp_request_draft_head from the request's own sampler, so the same configuration and sampler give the same head on
+// every route; only a greedy request binds the ranked proposal policy.
+void request_draft_head_contract(){
+    using namespace strix::decode_cli;
+    MtpCliOptions m;m.draft_context_vocab=64;m.draft_q4=false;
+    m.decode_policy.proposal_vocabulary_rows=512;m.decode_policy.proposal_q4_0=true;
+    std::vector<std::uint32_t> prompt;
+    for(std::uint32_t i=0;i<300;++i) prompt.push_back((i*37U)%4096U);
+    const auto same=[](const strix::HipMtpDraftHeadConfig& a,const strix::HipMtpDraftHeadConfig& b){
+        return a.full==b.full && a.base_tokens==b.base_tokens && a.context_capacity==b.context_capacity && a.q4==b.q4 &&
+            a.runner_up==b.runner_up && a.source==b.source;
+    };
+    const auto sampled=mtp_request_draft_head(m,prompt,4096,{},true);
+    require(!sampled.full && sampled.base_tokens.empty() && sampled.context_capacity==64 && !sampled.q4,
+        "a sampled request keeps the configured head (no proposal policy)");
+    const auto greedy=mtp_request_draft_head(m,prompt,4096,{},false);
+    require(!greedy.full && !greedy.base_tokens.empty() && greedy.base_tokens.size()<=512U-greedy.context_capacity &&
+        greedy.context_capacity==64 && greedy.q4,"a greedy request binds the ranked proposal policy");
+    // The route is not an input: two routes with the same configuration and the same request sampler agree.
+    require(same(mtp_request_draft_head(m,prompt,4096,{},true),sampled) && same(mtp_request_draft_head(m,prompt,4096,{},false),greedy),
+        "the proposal head depends only on configuration, prompt and the request's own sampler");
+    MtpCliOptions full;
+    const auto plain=mtp_request_draft_head(full,prompt,4096,{},false);
+    require(plain.full && plain.base_tokens.empty() && !plain.context_capacity,"no proposal rows: the full head is unchanged");
+    const std::vector<std::uint32_t> listed{5,9,11};
+    full.draft_vocab="file";
+    const auto file=mtp_request_draft_head(full,prompt,4096,listed,true);
+    require(!file.full && file.base_tokens==listed,"a resolved draft vocabulary is kept as the head's base rows");
+}
+
 int main(){try{
+    request_draft_head_contract();
     {
         // Window-cost table key: drafting sources and front-end settings do not split the persisted window costs;
         // settings that change a window's work still do.

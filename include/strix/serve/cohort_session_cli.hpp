@@ -42,4 +42,8 @@ CohortCliResult run_cohort_cli(CohortSession& session, GenerationQueue& queue, c
 [[nodiscard]] Json run_token_cli(SessionRuntime&, GenerationQueue&, const std::string& prompt,
                                  std::uint32_t generate, std::span<const std::uint32_t> stops);
 
+// Submit the prompts together through the same scheduler, returning one receipt per input in submission order.
+[[nodiscard]] Json run_token_cli_batch(SessionRuntime&, GenerationQueue&, std::span<const std::string> prompts,
+                                       std::uint32_t generate, std::span<const std::uint32_t> stops);
+
 } // namespace strix::serve

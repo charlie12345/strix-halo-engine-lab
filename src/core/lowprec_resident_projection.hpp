@@ -455,9 +455,40 @@ public:
 #endif
     }
 
+    struct Dispatch {
+        unsigned batches{};
+        unsigned row_weight_band_batches{};
+    };
+
+#if !defined(__HIPCC__)
+    [[nodiscard]] bool admit_band_pick(unsigned rows, std::size_t scratch_bytes, const Workspace& work) const {
+        const auto band = activation(rows);
+        const auto chunks = tensor_w8a8_band_pick_chunks(outputs_);
+        return activation_policy_ == TensorActivationPolicy::fixed_int8 && band == TensorActivation::int8_row &&
+            band_launch_.pick_kernels[0] && rows > kTensorW8A16MaxRows &&
+            rows <= chunk_rows(band, work, single_chunk_limit(band)) &&
+            chunks != 0U && rows <= scratch_bytes / sizeof(::strix::head_argmax::Pick) / chunks;
+    }
+
+    [[nodiscard]] gpu::Status project_band_pick(const float* input, unsigned rows, std::span<float> scratch,
+        Workspace& work, gpu::Stream stream, float softcap) const {
+        if (!input || !admit_band_pick(rows, scratch.size_bytes(), work)) return core::row_transforms::invalid;
+        const auto narrowed = work.narrow();
+        GemmQArgs args{{.data = narrowed.codes, .scales = narrowed.scales}, packed_,
+            {.data = scratch.data(), .row_stride_bytes = std::size_t{outputs_} * sizeof(float)}, rows, outputs_, inputs_};
+        if (!body::bind_row_weight_band_args(band_launch_, args)) return core::row_transforms::invalid;
+        if (const auto status = prepare_activations(TensorActivation::int8_row, input, rows, inputs_, work, stream);
+            status != success) return status;
+        return body::enqueue_row_weight_band(band_launch_, args, stream, RowWeightEpilogue::pick, softcap);
+    }
+#endif
+
     [[nodiscard]] gpu::Status project_prepared(TensorActivation activation_format, unsigned rows, float* output,
         unsigned output_pitch, TensorEpilogue epilogue, Workspace& work, gpu::Stream stream, float softcap = 0.0F,
-        bool short_w8a8 = false) const {
+        bool short_w8a8 = false, Dispatch* dispatch = nullptr) const {
+#if defined(__HIPCC__)
+        (void)dispatch;
+#endif
         if (!output || rows == 0U || rows > single_chunk_limit(activation_format) || output_pitch < outputs_ ||
             (epilogue == TensorEpilogue::bf16_softcap && (!(softcap > 0.0F) || !std::isfinite(softcap))))
             return core::row_transforms::invalid;
@@ -486,8 +517,10 @@ public:
             const auto narrowed = work.narrow();
             args.a = {.data = narrowed.codes, .scales = narrowed.scales};
             if (auto band = args; band_launch_ && rows > kTensorW8A16MaxRows &&
-                body::bind_row_weight_band_args(band_launch_, band))
+                body::bind_row_weight_band_args(band_launch_, band)) {
+                if (dispatch) ++dispatch->row_weight_band_batches;
                 return body::enqueue_row_weight_band(band_launch_, band, stream, tail, softcap);
+            }
             if (native_fp8_attention_) {
                 auto launch = launch_;
                 launch.plan = row_weight_plan(rows, outputs_, inputs_, splits(rows));
@@ -677,18 +710,22 @@ public:
 
     [[nodiscard]] gpu::Status project(const float* input, unsigned rows, float* output, unsigned output_pitch,
         TensorEpilogue epilogue, Workspace& work, gpu::Stream stream, float softcap = 0.0F,
-        bool short_w8a8 = false) const {
+        bool short_w8a8 = false, Dispatch* dispatch = nullptr) const {
+        if (dispatch) *dispatch = {};
         if (!input || !output || rows == 0U || output_pitch < outputs_ || (short_w8a8 && rows > short_w8a8_rows_))
             return core::row_transforms::invalid;
 #if defined(__HIPCC__)
-        if (const auto register_b = project_register_b(input, rows, output, output_pitch, epilogue, work, stream, softcap))
+        if (const auto register_b = project_register_b(input, rows, output, output_pitch, epilogue, work, stream, softcap)) {
+            if (dispatch) dispatch->batches = 1U;
             return *register_b;
+        }
 #endif
         const auto format = short_w8a8 ? TensorActivation::int8_row : activation(rows);
         const auto limit = chunk_rows(format, work, single_chunk_limit(format));
         if (limit == 0U) return core::row_transforms::invalid;
         for (unsigned first = 0; first < rows;) {
             const unsigned live = std::min(limit, rows - first);
+            if (dispatch) ++dispatch->batches;
             const auto* x = input + std::size_t{first} * inputs_;
             auto* y = output + std::size_t{first} * output_pitch;
             if (format == TensorActivation::bf16 && fuse_activation(x, y, output_pitch, live)) {
@@ -698,7 +735,7 @@ public:
                 if (const auto result = prepare_activations(format, x, live, inputs_, work, stream); result != success)
                     return result;
                 if (const auto result = project_prepared(format, live, y, output_pitch, epilogue, work, stream, softcap,
-                                                         short_w8a8); result != success) return result;
+                                                         short_w8a8, dispatch); result != success) return result;
             }
             first += live;
         }

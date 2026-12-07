@@ -61,8 +61,23 @@ void draft_from_slot_owners(std::uint32_t rank, std::span<const SlotDraft> lanes
         throw std::invalid_argument("slot drafter requires a two-rank pair and a matching packet capacity");
     if (lanes.empty()) return;
     std::array<std::array<std::uint32_t, N>, Capacity> local{}, peer{};
-    for (std::size_t i = 0; i < lanes.size(); ++i)
-        if (slot_drafter_rank(lanes[i].slot, 2U) == rank) local[i] = draft(lanes[i]);
+    using Wire = std::array<std::uint32_t, N>;
+    if constexpr (std::is_invocable_v<Draft&, std::span<const SlotDraft>, std::span<Wire>>) {
+        std::array<SlotDraft, Capacity> owned{};
+        std::array<Wire, Capacity> replies{};
+        std::array<std::size_t, Capacity> order{};
+        std::size_t size = 0;
+        for (std::size_t i = 0; i < lanes.size(); ++i) {
+            if (slot_drafter_rank(lanes[i].slot, 2U) != rank) continue;
+            order[size] = i;
+            owned[size++] = lanes[i];
+        }
+        if (size != 0U) draft(std::span(owned).first(size), std::span(replies).first(size));
+        for (std::size_t i = 0; i < size; ++i) local[order[i]] = replies[i];
+    } else {
+        for (std::size_t i = 0; i < lanes.size(); ++i)
+            if (slot_drafter_rank(lanes[i].slot, 2U) == rank) local[i] = draft(lanes[i]);
+    }
     swap(std::as_bytes(std::span(local).first(lanes.size())),
          std::as_writable_bytes(std::span(peer).first(lanes.size())));
     for (std::size_t i = 0; i < lanes.size(); ++i)

@@ -219,6 +219,32 @@ void test_real(const Files& f) {
     const auto model = load_model(f);
     const auto& w = model->w;
     DeviceDrafter device(w);
+    {
+        device.set_sequences(2U);
+        device.select(0U);
+        device.skip_to(11U);
+        const auto first = device.draft(17U, false, nullptr, 1U);
+        device.select(1U);
+        device.skip_to(29U);
+        const auto second = device.draft(19U, false);
+        const std::array<DeviceDrafter::DraftRequest, 2> requests{{{1U, 19U, block_size}, {0U, 17U, 1U}}};
+        const auto batch = device.draft_batch(requests);
+        report("independent batch keeps selected sequence and frontier",
+               device.selected() == 1U && device.next() == 29U ? 0U : 1U);
+        for (std::size_t i = 0; i < requests.size(); ++i) {
+            const auto& ref = i == 0U ? second : first;
+            const auto count = requests[i].depth;
+            const auto& actual = batch[i];
+            std::size_t mismatch = actual.tokens[0] != ref.tokens[0] ? 1U : 0U;
+            for (std::size_t j = 0; j < count; ++j) {
+                mismatch += actual.tokens[j + 1U] != ref.tokens[j + 1U] ? 1U : 0U;
+                mismatch += std::memcmp(&actual.confidence[j], &ref.confidence[j], sizeof(float)) != 0 ? 1U : 0U;
+            }
+            report("independent batch token and confidence words, lane " + std::to_string(i), mismatch);
+        }
+        device.set_sequences(1U);
+        device.reset();
+    }
     std::cout << "real weights loaded and uploaded in "
               << std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() << " s\n";
     const char* dump_env = ::strix::levers::raw("STRIX_DS41_DSPARK_DUMP");

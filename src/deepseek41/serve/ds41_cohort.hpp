@@ -287,14 +287,24 @@ public:
             constexpr auto words_per_lane = 2U * dspark::block_size;
             using Wire = std::array<std::uint32_t, words_per_lane>;
             for (auto& proposal : proposals_) proposal.count = 0U;
-            const auto draft = [this](const spec::pair_round::SlotDraft& lane) {
-                const auto result = ops_.draft(lane.slot, lane.anchor, lane.position, lane.room);
+            const auto encode = [](const spec::pair_round::SlotDraft& lane, const dspark::Draft& result) {
                 Wire words{};
                 for (std::size_t i = 0; i < lane.room; ++i) {
                     words[i] = result.tokens[i + 1U];
                     words[dspark::block_size + i] = std::bit_cast<std::uint32_t>(result.confidence[i]);
                 }
                 return words;
+            };
+            const auto draft = [this, &encode](std::span<const spec::pair_round::SlotDraft> local, std::span<Wire> out) {
+                if constexpr (requires { ops_.draft_batch(local); }) {
+                    const auto proposals = ops_.draft_batch(local);
+                    for (std::size_t i = 0; i < local.size(); ++i) out[i] = encode(local[i], proposals[i]);
+                } else {
+                    for (std::size_t i = 0; i < local.size(); ++i) {
+                        const auto& lane = local[i];
+                        out[i] = encode(lane, ops_.draft(lane.slot, lane.anchor, lane.position, lane.room));
+                    }
+                }
             };
             if (lanes.size() > batch) throw std::logic_error("DeepSeek cohort decoder: too many draft slots");
             std::array<spec::pair_round::SlotDraft, batch> inputs{};
@@ -315,7 +325,7 @@ public:
                     cfg_.rank, std::span(inputs).first(lanes.size()), std::span<Wire>(results).first(lanes.size()), draft,
                     [this](auto out, auto in) { ops_.exchange_drafts(out, in); });
             } else {
-                for (std::size_t i = 0; i < lanes.size(); ++i) results[i] = draft(inputs[i]);
+                draft(std::span(inputs).first(lanes.size()), std::span(results).first(lanes.size()));
             }
             for (std::size_t i = 0; i < lanes.size(); ++i) {
                 auto& proposal = proposals_[lanes[i].lane];

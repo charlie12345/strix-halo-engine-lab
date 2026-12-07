@@ -272,9 +272,13 @@ void test_wide_slot_owner() {
     std::array<std::array<std::uint32_t, 1>, lanes.size()> results{};
     for (std::uint32_t i = 0U; i < lanes.size(); ++i) lanes[i] = {i, i + 1U, i, 1U};
     unsigned drafts = 0U, swaps = 0U;
-    pr::draft_from_slot_owners<1U, lanes.size()>(0U, lanes, results, [&](const auto& lane) {
+    pr::draft_from_slot_owners<1U, lanes.size()>(0U, lanes, results, [&](auto owned, auto replies) {
         ++drafts;
-        return std::array{lane.anchor};
+        expect(owned.size() == 8U && replies.size() == owned.size(), "one batch of the rank's eight lanes");
+        for (std::size_t i = 0; i < owned.size(); ++i) {
+            expect(owned[i].slot == 2U * i, "rank-local batch preserves slot order and ownership");
+            replies[i] = {owned[i].anchor};
+        }
     }, [&](auto sent, auto received) {
         ++swaps;
         expect(sent.size() == sizeof(results) && received.size() == sent.size(), "wide proposals use one packet");
@@ -284,7 +288,7 @@ void test_wide_slot_owner() {
         std::ranges::copy(std::as_bytes(std::span(other)), received.begin());
     });
     for (const auto& lane : lanes) expect(results[lane.slot][0] == lane.anchor, "wide proposals preserve target order");
-    expect(drafts == 8U && swaps == 1U, "sixteen slots require one proposal exchange");
+    expect(drafts == 1U && swaps == 1U, "sixteen slots require one local draft batch and one exchange per rank");
 }
 
 void test_packed_chain() {

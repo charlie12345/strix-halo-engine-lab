@@ -1300,6 +1300,15 @@ public:
         serve::step_family(serve::StepFamily::drafter, stream_);  // STRIX_STEP_FAMILY_TIMER: cohort route drafter
         auto& round = *round_drafts_;
         const auto physical = round.launch_lanes();
+        if (trace_lane_drafts_ && (capturing || last_successor_receipt_lanes_ != physical.size())) {
+            std::fprintf(stderr,
+                "strix-dflash-batch/v1 phase=successor lanes=%zu physical_lanes=%zu block_rows=%zu "
+                "passes=%zu batch_lanes=%u context_chunk=%u pointwise=%u indirect=%u capture=%u\n",
+                round.lanes.size(), physical.size(), physical.size() * c_.block,
+                (physical.size() + batch_lanes_ - 1U) / batch_lanes_, batch_lanes_, context_chunk(),
+                unsigned{batch_pointwise_}, unsigned{round.indirect}, unsigned{capturing});
+            last_successor_receipt_lanes_ = physical.size();
+        }
         device_ops::transform(physical.size(), PrepareRoundInput{round.next.data(), round.input.data(), !round.padded_lanes.empty(),
                               round.padded_lanes.empty() ? physical.size() : round.lanes.size()},
                               stream_, "prepare resident round proposals");
@@ -3288,6 +3297,7 @@ private:
     const bool indirect_replay_;
     bool wide_round_ = false;
     const bool trace_lane_drafts_ = envcfg::flag("STRIX_SERVE_STEP_TRACE", false);
+    std::size_t last_successor_receipt_lanes_{};
     double lane_submit_ms_ = 0.0;
     std::size_t lane_context_rows_ = 0U;
     unsigned lane_context_batches_ = 0U, lane_graph_captures_ = 0U;

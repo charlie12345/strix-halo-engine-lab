@@ -400,3 +400,24 @@ acceptance, window histogram, finish time, rate and generated tokens.
   prompt route serves through the same slots (`--http-batch`, [serving.md](../serving/serving.md)).
 - PLE and the elementwise steps run per request (PLE weights are small; elementwise steps read no weights).
 - Drafting is sequential per request.
+
+## Wide greedy output
+
+The resident CUDA INT8 head can emit one greedy partial per 64 vocabulary
+columns when all rows in a pass use greedy selection. The row-band projection
+applies the same scale, softcap and BF16 rounding used by the scored path. The
+final reducer uses the same lowest-index tie break and nonfinite check. Score
+readers retain the scored route. Set `STRIX_RESIDENT_HEAD_BAND_PICK=0` to restore
+the scored implementation for all passes.
+
+`STRIX_RESIDENT_HEAD_RECEIPT=1` reports the launched head form and projection
+batch count. With `STRIX_SERVE_STEP_TRACE=1`, the shared DFlash drafter reports
+the successor's lane and block widths. The chained round receipt reports the
+foreground and successor device times when `STRIX_SERVE_SPEC_ROUND_RECEIPT=1`.
+
+The DeepSeek V4.1 pair's cohort route stages RoPE and input tokens together
+for its rank-local DSpark lanes, then transfers their replies together.
+Each lane keeps its own rings and vocabulary. The `/stats` response includes
+`dspark.draft_calls`, `dspark.draft_batches` and `dspark.draft_seconds` for the
+leader. Set `STRIX_DS41_DSPARK_BATCH_REPLY=0` on both ranks to restore
+per-lane transfers.

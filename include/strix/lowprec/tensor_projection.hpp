@@ -170,6 +170,10 @@ inline constexpr unsigned kTensorW8A8MaxRows = 512U;
 inline constexpr std::string_view kTensorW8A8BandValue = "band";
 inline constexpr std::string_view kTensorW8A8BandIdentity = "tensor-row-w8a8-band-mma@1";
 inline constexpr unsigned kTensorW8A8BandCols = 64U;
+
+[[nodiscard]] constexpr std::size_t tensor_w8a8_band_pick_chunks(std::size_t outputs) noexcept {
+    return outputs == 0U ? 0U : 1U + (outputs - 1U) / kTensorW8A8BandCols;
+}
 inline constexpr unsigned kTensorW8A8BandMinRows = 32U;
 inline constexpr unsigned kTensorW8A8BandMaxRows = 128U;
 

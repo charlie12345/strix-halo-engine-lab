@@ -2639,15 +2639,19 @@ private:
         const bool short_w8a8 = allow_short_w8a8 && head_policy().short_w8a8(rows);
         if (output.size() < ::strix::head::logit_rows_elements(rows, Model::output_vocabulary, pitch))
             throw std::invalid_argument("invalid tensor head output extent");
+        lowprec::resident_projection::Image::Dispatch dispatch;
+        const bool trace = softcap && report && resident_head_receipt_enabled();
         backend_.check(tensor_weights_->head->project(input, rows, output.data(), pitch,
             softcap ? lowprec::TensorEpilogue::bf16_softcap : lowprec::TensorEpilogue::raw,
-            tensor_weights_->workspaces->head, stream_.get(), Model::logit_softcap, short_w8a8));
-        if (softcap && report) {
+            tensor_weights_->workspaces->head, stream_.get(), Model::logit_softcap, short_w8a8,
+            trace ? &dispatch : nullptr));
+        if (trace) {
             const auto activation = short_w8a8
                 ? lowprec::TensorActivation::int8_row : tensor_weights_->head->activation(rows);
-            note_resident_head(ResidentHeadPath::tensor, rows,
-                resident_head_batches(rows, lowprec::tensor_projection_chunk_rows(activation)),
-                short_w8a8 ? " activation=w8a8-short" :
+            const auto path = dispatch.row_weight_band_batches == 0U ? ResidentHeadPath::tensor :
+                dispatch.row_weight_band_batches == dispatch.batches ? ResidentHeadPath::row_weight_band :
+                ResidentHeadPath::tensor_mixed_band;
+            note_resident_head(path, rows, dispatch.batches, short_w8a8 ? " activation=w8a8-short" :
                 activation == lowprec::TensorActivation::bf16 ? " activation=bf16" : " activation=a8");
         }
         return true;
@@ -2749,6 +2753,9 @@ private:
 #if !defined(__HIPCC__)
     void project_resident_verify_head(const float* input, unsigned rows, std::span<float> scores);
     void prepare_banded_head();
+    [[nodiscard]] bool admit_banded_head_pick(unsigned rows, std::size_t scratch_bytes) const;
+    bool try_pick_banded_head(const float* input, unsigned rows, std::span<float> scratch,
+                              core::ResidentGreedy& greedy, bool readback);
 #endif
 
     // `rows` consecutive input rows (rows > 1 only without the softcap) into rows x vocabulary scores.
@@ -2838,7 +2845,7 @@ private:
         const auto pending = pending_scores_;
         const auto scores = std::span<float>(pending.scores, std::size_t{pending.rows} * kLogitPitch);
 #if !defined(__HIPCC__)
-        if (head_policy().retain_bf16()) {
+        if (head_policy().retain_bf16() || head_policy().fixed_int8()) {
             project_cuda_cohort_scores(pending.input, pending.rows, scores, true);
             pending_scores_ = {};
             return;
@@ -3401,7 +3408,7 @@ private:
     template <class Forward, class Output>
     serve::SpeculativeRoundGraph::Submission submit_speculative_round(
         std::span<const ::strix::session::SlotRows> lanes, std::span<const std::uint32_t> ids,
-        unsigned width, ResidentAppendKind kind, unsigned cohort_width, bool screened, bool wide,
+        unsigned width, ResidentAppendKind kind, unsigned cohort_width, bool screened, bool wide, bool band_pick,
         std::uint64_t draft_key, bool repair_tapes, bool resident, const ResidentRoundInputs& sampled_inputs,
         [[maybe_unused]] const float* score_data, Forward&& forward, Output&& output) {
         if (width > exec::kCohortTableMaxRows) return {};
@@ -3463,14 +3470,15 @@ private:
             .format = ((repair_tapes ? (speculative_round_slot_free_ ? kSlotFreeHistoryEpoch
                                                                     : speculative_round_history_epoch_) : 0U) << 4U) |
                       format,
-            .profile = (static_cast<std::uint64_t>(backend_.lowbit_arithmetic()) << 40U) |
+            .profile = (static_cast<std::uint64_t>(band_pick) << 63U) |
+                       (static_cast<std::uint64_t>(backend_.lowbit_arithmetic()) << 40U) |
                        (static_cast<std::uint64_t>(kind) << 32U) |
                        (static_cast<std::uint64_t>(ids.size()) << 16U) | cohort_width,
             .arena_epoch = draft_key, .capture_output = true, .attention_shape = attention_requests.graph_key()};
         const auto tape_rows = records ? groups_[taped].state->convolution_tape_rows() : 0U;
         const serve::SpeculativeForwardBinding binding{
             resident_draft_identity(), static_cast<unsigned>(kind), cohort_width, tape_rows,
-            attention_requests.graph_key()};
+            attention_requests.graph_key(), band_pick};
         // The chained reply stages and repairs its own histories.
         const bool stage_histories = wide || stages_speculative_bucket() || speculative_round_slot_free_;
         const auto stage_chain_history = [&] {
@@ -3538,7 +3546,7 @@ private:
                     policy.cuda_controller = ResidentCudaControllerBand::verify_to512;
                     backend_.bind_dense_policy(policy);
                 }
-                auto submitted = speculative_round_graph_->submit_wide(submission.rows, {width, binding.arithmetic, tape_rows}, round);
+                auto submitted = speculative_round_graph_->submit_wide(submission.rows, {width, binding.arithmetic, tape_rows, band_pick}, round);
                 // One engaged receipt per bucket: the padded chained round ran (missing=none).
                 const auto bucket_bit = std::uint64_t{1} << (static_cast<unsigned>(std::bit_width(width)) & 63U);
                 if (submitted.launched && (wide_round_engaged_ & bucket_bit) == 0U) {

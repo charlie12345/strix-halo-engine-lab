@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../common.cuh"
+#include "strix/head_argmax.hpp"
 #include "../dense/row_weight_tile.cuh"
 #include "strix/lowprec/row_weight_plan.hpp"
 #include "strix/lowprec/tensor_projection.hpp"
@@ -55,7 +56,7 @@ __device__ __forceinline__ void band_stage(std::uint8_t (*panel)[Tile::kPitch], 
     }
 }
 
-template <lp::Format Format, unsigned BM>
+template <lp::Format Format, unsigned BM, bool Pick = false>
 __global__ void __launch_bounds__(128U) row_weight_band(const __grid_constant__ lp::GemmQArgs args, unsigned m_tiles,
                                                         lp::RowWeightEpilogue epilogue, float softcap) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -140,15 +141,36 @@ __global__ void __launch_bounds__(128U) row_weight_band(const __grid_constant__ 
     const auto* a_scales = static_cast<const float*>(args.a.scales);
     const auto* b_scales = static_cast<const float*>(args.b.scales);
     const unsigned group = lane / 4U, quad = lane % 4U;
+    struct HalfTile {
+        float values[BM];
+        unsigned indices[BM];
+        unsigned nonfinite[BM];
+    };
+    // The two warp columns contribute to the same output rows. Only the
+    // first column needs shared storage to pass its warp picks to the second.
+    HalfTile* half_tile = nullptr;
+    if constexpr (Pick) {
+        static_assert(Format == lp::Format::int8);
+        static_assert(sizeof(ring) + sizeof(HalfTile) <= 48U * 1024U);
+        __shared__ HalfTile scratch;
+        half_tile = &scratch;
+    }
+    namespace ha = ::strix::head_argmax;
+    ha::Pick second[Tile::kMTiles][2];
 #pragma unroll
     for (unsigned mt = 0U; mt < Tile::kMTiles; ++mt) {
 #pragma unroll
         for (unsigned half = 0U; half < 2U; ++half) {
             const auto m = m0 + wm + mt * kTileM + group + 8U * half;
+            unsigned active = 0U;
+            if constexpr (Pick) active = __ballot_sync(0xffffffffU, m < args.m);
             if (m >= args.m) continue;
             const float a_scale = a_scales[m];
-            auto* row = reinterpret_cast<float*>(static_cast<std::uint8_t*>(args.output.data) +
-                                                 m * args.output.row_stride_bytes);
+            ha::Pick pick{};
+            float* row = nullptr;
+            if constexpr (!Pick)
+                row = reinterpret_cast<float*>(static_cast<std::uint8_t*>(args.output.data) +
+                                               m * args.output.row_stride_bytes);
 #pragma unroll
             for (unsigned nt = 0U; nt < Tile::kNTiles; ++nt) {
                 const auto n = n0 + wn + nt * kTileN + 2U * quad;
@@ -163,13 +185,61 @@ __global__ void __launch_bounds__(128U) row_weight_band(const __grid_constant__ 
                     }();
                     // Same scale product, FMA rounding and boundary as the 32 x 32 staged tile.
                     const float scale = __fmul_rn(a_scale, n + e < args.n ? b_scales[n + e] : 0.0F);
-                    value[e] = finish_row_weight(__fmaf_rn(raw, scale, 0.0F), epilogue, softcap);
+                    value[e] = finish_row_weight(__fmaf_rn(raw, scale, 0.0F),
+                        Pick ? lp::RowWeightEpilogue::bf16_softcap : epilogue, softcap);
                 }
-                if (n + 1U < args.n && reinterpret_cast<std::uintptr_t>(row + n) % alignof(float2) == 0U)
-                    *reinterpret_cast<float2*>(row + n) = make_float2(value[0], value[1]);
-                else {
-                    row[n] = value[0];
-                    if (n + 1U < args.n) row[n + 1U] = value[1];
+                if constexpr (Pick) {
+#pragma unroll
+                    for (unsigned e = 0U; e < 2U; ++e) {
+                        if (n + e >= args.n) continue;
+                        if (!isfinite(value[e])) ++pick.nonfinite;
+                        else if (ha::better(value[e], static_cast<unsigned>(n + e), pick.value, pick.index)) {
+                            pick.value = value[e];
+                            pick.index = static_cast<unsigned>(n + e);
+                        }
+                    }
+                } else {
+                    if (n + 1U < args.n && reinterpret_cast<std::uintptr_t>(row + n) % alignof(float2) == 0U)
+                        *reinterpret_cast<float2*>(row + n) = make_float2(value[0], value[1]);
+                    else {
+                        row[n] = value[0];
+                        if (n + 1U < args.n) row[n + 1U] = value[1];
+                    }
+                }
+            }
+            if constexpr (Pick) {
+                // One four-lane group owns the eight columns of one MMA row.
+                // Both shuffle steps stay within the group, including tail CTAs.
+                for (unsigned delta = 2U; delta != 0U; delta >>= 1U) {
+                    const ha::Pick other{__shfl_xor_sync(active, pick.value, delta, 4),
+                                         __shfl_xor_sync(active, pick.index, delta, 4),
+                                         __shfl_xor_sync(active, pick.nonfinite, delta, 4)};
+                    pick = ha::merge(pick, other);
+                }
+                if (quad == 0U && wn == 0U) {
+                    const auto r = m - m0;
+                    half_tile->values[r] = pick.value;
+                    half_tile->indices[r] = pick.index;
+                    half_tile->nonfinite[r] = pick.nonfinite;
+                }
+                second[mt][half] = pick;
+            }
+        }
+    }
+    if constexpr (Pick) {
+        __syncthreads();
+        if (quad == 0U && wn != 0U) {
+            const auto chunks = 1U + (args.n - 1U) / Tile::kCols;
+            auto* partial = static_cast<ha::Pick*>(args.output.data);
+#pragma unroll
+            for (unsigned mt = 0U; mt < Tile::kMTiles; ++mt) {
+#pragma unroll
+                for (unsigned half = 0U; half < 2U; ++half) {
+                    const unsigned r = wm + mt * kTileM + group + 8U * half;
+                    const auto m = m0 + r;
+                    if (m >= args.m) continue;
+                    const ha::Pick first{half_tile->values[r], half_tile->indices[r], half_tile->nonfinite[r]};
+                    partial[m * chunks + n0 / Tile::kCols] = ha::merge(first, second[mt][half]);
                 }
             }
         }
@@ -188,6 +258,7 @@ __global__ void __launch_bounds__(128U) row_weight_band(const __grid_constant__ 
 struct RowWeightBandLaunch {
     using Kernel = void (*)(lp::GemmQArgs, unsigned, lp::RowWeightEpilogue, float);
     std::array<Kernel, 3> kernels{};  // BM 32, 64, 128
+    std::array<Kernel, 3> pick_kernels{};  // fixed INT8, BF16 softcap then tile pick
     lp::Operand weights{};
     unsigned units{};
     bool pdl{};
@@ -207,6 +278,8 @@ inline cudaError_t prepare_row_weight_band(lp::Operand weights, unsigned width, 
         if (width > lp::kTensorInt8DotMaxK) return cudaErrorInvalidValue;
         launch.kernels = {detail::row_weight_band<int8, 32U>, detail::row_weight_band<int8, 64U>,
                           detail::row_weight_band<int8, 128U>};
+        launch.pick_kernels = {detail::row_weight_band<int8, 32U, true>, detail::row_weight_band<int8, 64U, true>,
+                               detail::row_weight_band<int8, 128U, true>};
     } else if (weights == lp::e4m3_row_weight) {
         launch.kernels = {detail::row_weight_band<fp8_e4m3, 32U>, detail::row_weight_band<fp8_e4m3, 64U>,
                           detail::row_weight_band<fp8_e4m3, 128U>};
@@ -256,16 +329,21 @@ inline cudaError_t enqueue_row_weight_band(const RowWeightBandLaunch& launch, lp
                                            lp::RowWeightEpilogue epilogue, float softcap) {
     if (!launch) return cudaErrorNotSupported;
     if (!bind_row_weight_band_args(launch, args)) return cudaErrorInvalidValue;
-    if (epilogue == lp::RowWeightEpilogue::bf16_softcap ? !(softcap > 0.0F) || !std::isfinite(softcap)
-                                                        : epilogue != lp::RowWeightEpilogue::raw &&
-                                                              epilogue != lp::RowWeightEpilogue::bf16)
+    const bool pick = epilogue == lp::RowWeightEpilogue::pick;
+    if (pick && (!launch.pick_kernels[0] || args.n >= ::strix::head_argmax::kNone))
+        return cudaErrorNotSupported;
+    if (pick || epilogue == lp::RowWeightEpilogue::bf16_softcap) {
+        if (!(softcap > 0.0F) || !std::isfinite(softcap)) return cudaErrorInvalidValue;
+    } else if (epilogue != lp::RowWeightEpilogue::raw && epilogue != lp::RowWeightEpilogue::bf16) {
         return cudaErrorInvalidValue;
+    }
     const unsigned rows = lp::tensor_w8a8_band_rows(args.m, args.n, launch.units);
     const auto m_tiles = (args.m + rows - 1U) / rows;
     const auto n_tiles = (args.n + lp::kTensorW8A8BandCols - 1U) / lp::kTensorW8A8BandCols;
     constexpr std::size_t max_grid = 0x7fffffffU;
     if (m_tiles > max_grid / n_tiles) return cudaErrorInvalidValue;
-    const auto kernel = launch.kernels[rows == 32U ? 0U : rows == 64U ? 1U : 2U];
+    const auto& kernels = pick ? launch.pick_kernels : launch.kernels;
+    const auto kernel = kernels[rows == 32U ? 0U : rows == 64U ? 1U : 2U];
     return cuda_core::launch_pdl_smem_if(launch.pdl, kernel, dim3(static_cast<unsigned>(m_tiles * n_tiles)),
         dim3(detail::RowBandTile<32U>::kThreads), 0U, stream, args, static_cast<unsigned>(m_tiles), epilogue, softcap);
 }

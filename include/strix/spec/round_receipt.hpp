@@ -24,6 +24,7 @@ struct RoundLaneReceipt {
 // producer stream. Draft includes a successor when the graph prepares one.
 struct RoundDeviceTimes {
     double draft_ms, verify_ms, accept_repair_ms;
+    std::optional<double> draft_foreground_ms = {}, draft_successor_ms = {};
 };
 
 // Three consecutive device intervals of one round (verify, accept and reply,
@@ -80,7 +81,10 @@ struct RoundReceipt {
     if (round.device) {
         out << ",\"device\":{\"draft_ms\":" << round.device->draft_ms
             << ",\"verify_ms\":" << round.device->verify_ms
-            << ",\"accept_repair_ms\":" << round.device->accept_repair_ms << '}';
+            << ",\"accept_repair_ms\":" << round.device->accept_repair_ms;
+        if (round.device->draft_foreground_ms) phase("draft_foreground_ms", round.device->draft_foreground_ms);
+        if (round.device->draft_successor_ms) phase("draft_successor_ms", round.device->draft_successor_ms);
+        out << '}';
     }
     out << ",\"lanes\":[";
     const char* between = "";

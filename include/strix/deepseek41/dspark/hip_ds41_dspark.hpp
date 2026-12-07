@@ -83,6 +83,12 @@ public:
     // the verifier can buy. Full diagnostic results always score the whole block.
     [[nodiscard]] Draft draft(std::uint32_t token, bool keep_logits, DraftTimes* times = nullptr,
                               std::uint32_t depth = block_size);
+    struct DraftRequest {
+        std::uint32_t sequence, token, depth;
+    };
+    // Independent context proposals in request order. Input staging and the
+    // reply transfer are shared. Each request uses its own rings and vocabulary.
+    [[nodiscard]] std::vector<Draft> draft_batch(std::span<const DraftRequest> requests);
     [[nodiscard]] std::uint64_t next() const noexcept;
     // Draft vocabulary (default: all 129,280 ids). Extra ids are gathered from the resident head.
     void set_vocabulary(const Vocab& vocabulary);
@@ -132,6 +138,8 @@ public:
     [[nodiscard]] static Footprint footprint(const Weights& weights, std::uint32_t sequences);
 
 private:
+    [[nodiscard]] Draft draft_impl(std::uint32_t token, bool keep_logits, DraftTimes* times, std::uint32_t depth,
+                                   const std::uint32_t* batch_tokens, const float* batch_rope, void* batch_reply);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

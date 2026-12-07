@@ -4,6 +4,7 @@
 // adapters' words follow from one Pick (Qwen: index or none on non-finite; DS41: value / index / finite; GLM: token /
 // nonfinite / logit bits).
 #include "strix/head_argmax.hpp"
+#include "strix/lowprec/tensor_projection.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -168,6 +169,27 @@ int main() {
         check(qwen == ha::kNone, "Qwen word: non-finite row -> none");
         const std::uint32_t ds41_finite = p.nonfinite == 0U ? 1U : 0U;
         check(ds41_finite == 0U && p.index == 1U, "DS41 candidate: index of the finite max, finite = 0");
+    }
+    {
+        namespace lp = strix::lowprec;
+        constexpr std::uint32_t panel = lp::kTensorW8A8BandCols;
+        for (const std::uint32_t count : {1U, 31U, 32U, 63U, 64U, 65U, 129U, 248320U}) {
+            std::vector<float> logits(count, -1.0F);
+            logits[0] = -0.0F;
+            if (count > panel) logits[panel] = 0.0F;
+            if (count > 1U) logits.back() = nan;
+            ha::Pick merged;
+            const auto view = std::span(logits);
+            const auto panels = lp::tensor_w8a8_band_pick_chunks(count);
+            for (std::size_t p = panels; p-- != 0U;) {
+                const auto first = static_cast<std::uint32_t>(p * panel);
+                const auto n = std::min(panel, count - first);
+                const auto middle = std::min(n, panel / 2U);
+                merged = ha::merge(merged, ha::merge(ha::reference(view.subspan(first, middle), first),
+                    ha::reference(view.subspan(first + middle, n - middle), first + middle)));
+            }
+            check(same(merged, ha::reference(logits)), "row-band tile pick preserves index, value bits and nonfinite");
+        }
     }
     check(ha::default_chunks(248320) == ha::kMaxChunks && ha::default_chunks(10) == 1U, "default chunks");
     check(ha::workspace_bytes(16) == 16U * 128U * 12U, "workspace bytes");

@@ -6,7 +6,9 @@
 #include "core/row_weight_activations.hpp"
 #include "cuda/core/lowprec/row_weight.cuh"
 #include "cuda/core/lowprec/row_weight_mma.cuh"
+#include "cuda/core/head_argmax.cuh"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -84,6 +86,11 @@ void host_quantize(lp::TensorActivation format, std::span<const float> input, st
         }
     }
 }
+
+struct EmitPick {
+    strix::head_argmax::Pick* out;
+    __device__ void operator()(std::uint32_t row, const strix::head_argmax::Pick& pick) const { out[row] = pick; }
+};
 
 double decode(bool int8, std::uint8_t code) {
     return int8 ? static_cast<double>(static_cast<std::int8_t>(code)) : static_cast<double>(scalar::e4m3(code));
@@ -190,6 +197,31 @@ void exercise(lp::Operand weights, unsigned k, lp::DeviceCaps caps, cudaStream_t
                     const auto actual = run([&] { return gpu::enqueue_row_weight_band(band, args, stream, epilogue, softcap); });
                     const auto where = name + " rows " + std::to_string(rows) + " band " +
                         std::to_string(lp::tensor_w8a8_band_rows(rows, n, units)) + (pdl ? " pdl" : "");
+                    if (int8 && epilogue == lp::RowWeightEpilogue::bf16_softcap) {
+                        namespace ha = strix::head_argmax;
+                        namespace pick = strix::cuda::core::head_argmax;
+                        constexpr auto tiles = static_cast<unsigned>(lp::tensor_w8a8_band_pick_chunks(n));
+                        Device<ha::Pick> out(rows);
+                        std::vector<ha::Pick> replies(rows);
+                        std::vector<float> guard(max_rows * pitch, canary);
+                        dy.put(guard);
+                        check(gpu::enqueue_row_weight_band(band, args, stream, lp::RowWeightEpilogue::pick, softcap));
+                        check(pick::pick_tile_partials(reinterpret_cast<ha::Pick*>(dy.data), rows, tiles,
+                                                      EmitPick{out.data}, stream));
+                        check(cudaStreamSynchronize(stream));
+                        out.get(replies);
+                        dy.get(guard);
+                        for (std::size_t r = 0; r < rows; ++r) {
+                            const auto reference = ha::reference(std::span(actual).subspan(r * pitch, n));
+                            const auto& got = replies[r];
+                            require(reference.index == got.index && reference.nonfinite == got.nonfinite &&
+                                    std::bit_cast<std::uint32_t>(reference.value) == std::bit_cast<std::uint32_t>(got.value),
+                                    where + ": fused pick differs from materialized BF16-softcap scores");
+                        }
+                        const auto live = std::size_t{rows} * tiles * sizeof(ha::Pick) / sizeof(float);
+                        require(std::ranges::all_of(std::span(guard).subspan(live), [](float value) { return value == canary; }),
+                                where + ": fused picks wrote outside their scratch");
+                    }
                     for (std::size_t r = 0U; r < max_rows; ++r)
                         for (std::size_t c = 0U; c < pitch; ++c) {
                             const auto cell = r * pitch + c;

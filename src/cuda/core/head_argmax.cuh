@@ -170,6 +170,23 @@ cudaError_t pick_rows(View v, Emit emit, cudaStream_t stream) {
     }
 }
 
+// Reduce partials from a producer with one result per vocabulary tile.
+// The scored path's chunk ceiling only applies to its own partial launcher.
+template <Launch L = Launch::plain, class Emit>
+cudaError_t pick_tile_partials(ha::Pick* partial, unsigned rows, unsigned tiles, Emit emit, cudaStream_t stream) {
+    if (!partial || !rows || !tiles) return cudaErrorInvalidValue;
+    View v{};
+    v.partial = partial;
+    v.rows = rows;
+    v.chunks = tiles;
+    if constexpr (L != Launch::plain) {
+        return detail::launch_pick<L>(detail::final_kernel<L, Emit>, dim3(rows), dim3(detail::kThreads), stream, v, emit);
+    } else {
+        detail::final_kernel<L, Emit><<<rows, detail::kThreads, 0, stream>>>(v, emit);
+        return cudaGetLastError();
+    }
+}
+
 // Common adapters.
 struct EmitIndex {  // out[row] = index (kNone when the row has no finite logit)
     std::uint32_t* out;

@@ -4337,8 +4337,7 @@ struct CohortDspark {
         taps.stage(slot, rows.streams, rows.rows - keep, keep, stream);
         taps.flush(slot);
     }
-    cohort_dspark::Draft draft(std::uint32_t slot, std::span<const std::uint32_t> history, std::uint32_t anchor,
-                              std::uint32_t depth) {
+    void prepare_draft(std::uint32_t slot, std::span<const std::uint32_t> history, std::uint32_t anchor) {
         taps.flush(slot);
         device.select(slot);
         if (device.next() != history.size()) throw std::logic_error("cohort DSpark: tap rows do not reach the slot frontier");
@@ -4346,6 +4345,10 @@ struct CohortDspark {
         (void)device.add_vocabulary(history.subspan(at));
         (void)device.add_vocabulary(std::span(&anchor, 1));
         at = history.size();
+    }
+    cohort_dspark::Draft draft(std::uint32_t slot, std::span<const std::uint32_t> history, std::uint32_t anchor,
+                              std::uint32_t depth) {
+        prepare_draft(slot, history, anchor);
         return device.draft(anchor, false, nullptr, depth);
     }
 
@@ -4386,8 +4389,8 @@ struct CohortEngineOps {
     CohortDspark* drafter = nullptr;  // this rank's slots only
     std::uint32_t rank = 0;
     std::uint32_t draft_ranks = 0;
-    std::uint64_t draft_calls = 0, draft_exchanges = 0;
-    double draft_seconds = 0.0, draft_exchange_seconds = 0.0;
+    std::atomic<std::uint64_t> draft_calls{0}, draft_batches{0}, draft_exchanges{0};
+    std::atomic<double> draft_seconds{0.0}, draft_exchange_seconds{0.0};
 
     [[nodiscard]] bool owns_draft(std::uint32_t slot) const {
         return drafter && strix::spec::pair_round::slot_drafter_rank(slot, draft_ranks) == rank;
@@ -4404,15 +4407,42 @@ struct CohortEngineOps {
             throw std::logic_error("cohort DSpark: draft without local committed target rows");
         const auto start = Clock::now();
         auto out = drafter->draft(slot, hist[slot], anchor, depth);
-        draft_seconds += std::chrono::duration<double>(Clock::now() - start).count();
-        ++draft_calls;
+        draft_seconds.fetch_add(std::chrono::duration<double>(Clock::now() - start).count(), std::memory_order_relaxed);
+        draft_calls.fetch_add(1U, std::memory_order_relaxed);
+        draft_batches.fetch_add(1U, std::memory_order_relaxed);
+        return out;
+    }
+    std::vector<cohort_dspark::Draft> draft_batch(std::span<const strix::spec::pair_round::SlotDraft> lanes) {
+        static const bool enabled = strix::envcfg::flag("STRIX_DS41_DSPARK_BATCH_REPLY", true, strix::EnvFlagMatch::exact);
+        std::vector<cohort_dspark::Draft> out;
+        if (!enabled || lanes.size() < 2U) {
+            out.reserve(lanes.size());
+            for (const auto& lane : lanes) out.push_back(draft(lane.slot, lane.anchor, lane.position, lane.room));
+            return out;
+        }
+        for (const auto& lane : lanes) {
+            if (!owns_draft(lane.slot) || hist.at(lane.slot).size() != lane.position)
+                throw std::logic_error("cohort DSpark: draft without local committed target rows");
+        }
+        const auto start = Clock::now();
+        std::vector<cohort_dspark::DeviceDrafter::DraftRequest> requests;
+        requests.reserve(lanes.size());
+        for (const auto& lane : lanes) {
+            drafter->prepare_draft(lane.slot, hist[lane.slot], lane.anchor);
+            requests.push_back({lane.slot, lane.anchor, lane.room});
+        }
+        out = drafter->device.draft_batch(requests);
+        draft_seconds.fetch_add(std::chrono::duration<double>(Clock::now() - start).count(), std::memory_order_relaxed);
+        draft_calls.fetch_add(lanes.size(), std::memory_order_relaxed);
+        draft_batches.fetch_add(1U, std::memory_order_relaxed);
         return out;
     }
     void exchange_drafts(std::span<const std::byte> out, std::span<std::byte> in) {
         const auto start = Clock::now();
         fwd.exchange_host(out, in);
-        draft_exchange_seconds += std::chrono::duration<double>(Clock::now() - start).count();
-        ++draft_exchanges;
+        draft_exchange_seconds.fetch_add(std::chrono::duration<double>(Clock::now() - start).count(),
+                                         std::memory_order_relaxed);
+        draft_exchanges.fetch_add(1U, std::memory_order_relaxed);
     }
     std::uint32_t sample(std::uint32_t row, strix::TokenSampler& sampler, std::uint64_t position) {
         auto* lead_sampler = rank == 0U ? &sampler : nullptr;
@@ -4577,8 +4607,8 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
                      ops.between_n ? 1e3 * ops.between_s / static_cast<double>(ops.between_n) : 0.0,
                      static_cast<unsigned long long>(ops.between_n));
         std::fprintf(stderr, "rank %u: cohort DSpark calls %llu total_ms %.2f pair_exchanges %llu pair_ms %.2f\n", rank,
-                     static_cast<unsigned long long>(ops.draft_calls), 1e3 * ops.draft_seconds,
-                     static_cast<unsigned long long>(ops.draft_exchanges), 1e3 * ops.draft_exchange_seconds);
+                     static_cast<unsigned long long>(ops.draft_calls.load()), 1e3 * ops.draft_seconds.load(),
+                     static_cast<unsigned long long>(ops.draft_exchanges.load()), 1e3 * ops.draft_exchange_seconds.load());
     };
     dsv::CohortDecoderConfig cc;
     cc.slots = a.slots;
@@ -4699,6 +4729,20 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
         config.api_key = key;
     }
     cohort.configure_api(config);
+    config.route_data = [existing = std::move(config.route_data), &ops](const serve::HttpRequest& request)
+        -> std::optional<serve::Json> {
+        auto out = existing ? existing(request) : std::nullopt;
+        if (!out || !ops.drafter || request.method != "GET" || request.path != "/stats") return out;
+        auto draft = serve::Json::object();
+        draft.set("rank", serve::Json(static_cast<std::uint64_t>(ops.rank)));
+        draft.set("draft_calls", serve::Json(ops.draft_calls.load(std::memory_order_relaxed)));
+        draft.set("draft_batches", serve::Json(ops.draft_batches.load(std::memory_order_relaxed)));
+        draft.set("draft_seconds", serve::Json(ops.draft_seconds.load(std::memory_order_relaxed)));
+        draft.set("draft_exchanges", serve::Json(ops.draft_exchanges.load(std::memory_order_relaxed)));
+        draft.set("draft_exchange_seconds", serve::Json(ops.draft_exchange_seconds.load(std::memory_order_relaxed)));
+        out->set("dspark", std::move(draft));
+        return out;
+    };
     config.capabilities_extra = [existing = std::move(config.capabilities_extra),
                                  admission = a.prefill_admission, draft_mode, cc, route, pool = a.pool](serve::Json& out) {
         if (existing) existing(out);

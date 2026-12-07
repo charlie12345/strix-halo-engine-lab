@@ -1736,6 +1736,9 @@ void ResidentDecoder<Binding>::decode_slots(std::span<const unsigned> slots, std
     const bool lanes_screened = screen_matches(ResidentAppendKind::decode, rows) &&
                                 head_policy().screen_matches(rows) && verify_lanes_pick_ && !any_reader && rows > 1U && rows <= verify_screen_lanes();
 #endif
+#if !defined(__HIPCC__)
+    bool band_picked = false;
+#endif
     select_lowbit_cohort(groups_, {.live_lanes = rows, .physical_rows = rows});
     Forward forward(backend_, workspace());
     const auto batch = [&] {
@@ -1756,6 +1759,8 @@ void ResidentDecoder<Binding>::decode_slots(std::span<const unsigned> slots, std
                     project_head(output.data() + std::size_t{row} * Model::hidden_width,
                                  logits.subspan(::strix::head::logit_row_offset(row, kLogitPitch), Model::output_vocabulary), true);
 #else
+            band_picked = !any_reader && try_pick_banded_head(output.data(), rows, logits, greedy_, true);
+            if (band_picked) return;
             project_cuda_cohort_scores(output.data(), rows, logits, true);
 #endif
             greedy_.enqueue_rows(logits, rows, kLogitPitch, stream_.get());
@@ -1777,6 +1782,8 @@ void ResidentDecoder<Binding>::decode_slots(std::span<const unsigned> slots, std
         ++lanes_picks_;
         if (has_w6_head()) note_resident_head(ResidentHeadPath::screened, rows, 1U);
     }
+#else
+    if (band_picked) pending_scores_ = {hidden_.data(), rows, logits.data()};
 #endif
     last_logit_rows_ = rows;
 }
@@ -2523,6 +2530,38 @@ void ResidentDecoder<Binding>::project_head_rows(const float* input, unsigned ro
 
 #if !defined(__HIPCC__)
 template <class Binding>
+bool ResidentDecoder<Binding>::admit_banded_head_pick(unsigned rows, std::size_t scratch_bytes) const {
+    return resident_head_band_pick_enabled() && head_policy().fixed_int8() &&
+        head_policy().choose(rows) == ResidentHeadChoice::w8a8 &&
+        tensor_weights_->head->outputs() == Model::output_vocabulary &&
+        tensor_weights_->head->admit_band_pick(rows, scratch_bytes, tensor_weights_->workspaces->head);
+}
+
+template <class Binding>
+bool ResidentDecoder<Binding>::try_pick_banded_head(const float* input, unsigned rows, std::span<float> scratch,
+                                                    core::ResidentGreedy& greedy, bool readback) {
+    if (!admit_banded_head_pick(rows, scratch.size_bytes())) return false;
+    const auto& image = *tensor_weights_->head;
+    auto& work = tensor_weights_->workspaces->head;
+    const auto stream = stream_.get();
+    {
+        const HeadFamilySpan<decltype(stream_.get())> span(stream);
+        backend_.check(image.project_band_pick(input, rows, scratch, work, stream, Model::logit_softcap));
+    }
+    namespace argmax = ::strix::cuda::core::head_argmax;
+    auto* partial = reinterpret_cast<::strix::head_argmax::Pick*>(scratch.data());
+    constexpr auto tiles = static_cast<unsigned>(lowprec::tensor_w8a8_band_pick_chunks(Model::output_vocabulary));
+    greedy.enqueue_produced_rows(rows, [&](std::uint32_t* tokens) {
+        const argmax::EmitIndexOrNone emit{tokens};
+        return serve::resident_tail_overlap_enabled()
+            ? argmax::pick_tile_partials<argmax::Launch::resident>(partial, rows, tiles, emit, stream)
+            : argmax::pick_tile_partials(partial, rows, tiles, emit, stream);
+    }, stream, readback);
+    note_resident_head(ResidentHeadPath::row_weight_band_pick, rows, 1U, " activation=a8");
+    return true;
+}
+
+template <class Binding>
 void ResidentDecoder<Binding>::prepare_banded_head() {
     // Prime the scored BF16 route and the two tensor epilogues independently
     // of which projection the server's ordinary warm-up happens to exercise.
@@ -2535,6 +2574,9 @@ void ResidentDecoder<Binding>::prepare_banded_head() {
     backend_.check(Model::logits_cuda(Model::unembed(weights_).data(), inputs.data(), scores.data(), 1U, stream_.get()));
     (void)project_tensor_head(inputs.data(), tensor_rows, scores.span(), pitch, false, false);
     (void)project_tensor_head(inputs.data(), tensor_rows, scores.span(), pitch, true, false);
+    if (admit_banded_head_pick(tensor_rows, scores.span().size_bytes()))
+        backend_.check(tensor_weights_->head->project_band_pick(inputs.data(), tensor_rows, scores.span(),
+            tensor_weights_->workspaces->head, stream_.get(), Model::logit_softcap));
     device::native::synchronize(stream_.get());
 }
 
@@ -3154,12 +3196,18 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
         if (!padded && lanes_screened) {
             enqueue_screened_rows(head_input, head_rows, greedy_, !device_only);
         } else {
-#if defined(__HIPCC__)
-            project_head_rows(head_input, head_rows, head_scores);
+#if !defined(__HIPCC__)
+            // The score arena is scratch only when no request in this pass reads scores.
+            const bool picked = !reads_scores &&
+                try_pick_banded_head(head_input, head_rows, head_scores, greedy_, !device_only);
+            if (!picked) {
+                project_cuda_cohort_scores(head_input, head_rows, head_scores, true);
+                greedy_.enqueue_rows(head_scores, head_rows, kLogitPitch, stream_.get(), !device_only);
+            }
 #else
-            project_cuda_cohort_scores(head_input, head_rows, head_scores, true);
-#endif
+            project_head_rows(head_input, head_rows, head_scores);
             greedy_.enqueue_rows(head_scores, head_rows, kLogitPitch, stream_.get(), !device_only);
+#endif
         }
         if (prefix && decide_prefix && !resident_sampled)
             mixed_greedy_prefix_->enqueue(lanes.size(), greedy_, stream_.get(), resident_table);
@@ -3179,8 +3227,15 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
         submitted_at = stamp();
         wide_round_missing_ = nullptr;
         if (speculative_ready) {
+            const bool band_pick =
+#if defined(__HIPCC__)
+                false;
+#else
+                !reads_scores && (!lanes_screened || wide_bucket != 0U) &&
+                admit_banded_head_pick(wide_bucket != 0U ? wide_bucket : rows, score_storage.size_bytes());
+#endif
             speculative = submit_speculative_round(lanes, ids, bucket, kind, cohort_width, lanes_screened,
-                wide_bucket != 0U, draft_key, repair_tapes, resident, sampled_inputs, logits.data(), [&](const exec::CohortTableRow* table) {
+                wide_bucket != 0U, band_pick, draft_key, repair_tapes, resident, sampled_inputs, logits.data(), [&](const exec::CohortTableRow* table) {
                     run_mixed_program(forward, bucket, kind, cohort_width, table, wide_bucket != 0U);
                 }, output);
             if (speculative.launched) {

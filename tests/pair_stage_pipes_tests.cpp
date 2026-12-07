@@ -147,6 +147,14 @@ int main() try {
         require(map.owns(0U, 0U) && map.owns(1U, 8U) && map.owns(0U, 15U) && map.owns(1U, 59U), "ownership alternates");
         const auto single = StageMap::single(StageCut(22U, true), 48U);
         require(single.text() == "0,22.5,48" && single.stage_of(22U) == 0U && single.stage_of(23U) == 1U, "half cut keeps the cut layer's state on A");
+        using Runs = std::vector<std::pair<std::uint32_t, std::uint32_t>>;
+        const auto q4 = StageMap::parse("0,6,12,19,26,33,40", 40U);  // Qwen4 40L, v = 3
+        require(q4.state_runs(1U) == Runs{{6U, 12U}, {19U, 26U}, {33U, 40U}}, "state runs: one per owned stage (rank 1)");
+        require(q4.state_runs(0U) == Runs{{0U, 6U}, {12U, 19U}, {26U, 33U}}, "state runs: one per owned stage (rank 0)");
+        require(single.state_runs(1U) == Runs{{23U, 48U}} && single.state_runs(0U) == Runs{{0U, 23U}},
+            "state runs follow state_begin at a half cut");
+        const auto halves = StageMap::parse("0,10.5,20,30.5,40", 40U);
+        require(halves.state_runs(1U) == Runs{{11U, 20U}, {31U, 40U}}, "state runs at half cuts inside a v = 2 map");
         bool threw = false;
         try { (void)StageMap::parse("0,10,20,30", 30U); } catch (const std::invalid_argument&) { threw = true; }
         require(threw, "odd stage count rejected");

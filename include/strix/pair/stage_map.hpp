@@ -34,6 +34,17 @@ struct StageMap {
         throw std::out_of_range("pair stage map: layer outside the model");
     }
     bool owns(unsigned rank, std::uint32_t layer) const { return owner(stage_of(layer)) == rank; }
+    // Contiguous [begin, end) layer runs whose sequence state `rank` owns, in layer order (one run per owned stage
+    // when the stages of a rank are not adjacent): what a rank hands off after a layer-pipelined prefill.
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> state_runs(unsigned rank) const {
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> runs;
+        for (std::uint32_t layer = 0; layer < layers(); ++layer) {
+            if (!owns(rank, layer)) continue;
+            if (!runs.empty() && runs.back().second == layer) ++runs.back().second;
+            else runs.emplace_back(layer, layer + 1U);
+        }
+        return runs;
+    }
     std::string text() const {
         std::string out;
         for (const auto& cut : cuts) out += (out.empty() ? "" : ",") + cut.text();

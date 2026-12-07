@@ -294,6 +294,16 @@ struct RowSplitWork {
         const auto y = most < fill ? most : fill;
         return y == 0U ? 1U : static_cast<unsigned>(y);
     }
+    // Two layouts of the same work (same keys, shard order, partials and merge): the deeper one overlaps the
+    // next KV tile with the current tile's math but fits fewer CTAs per SM. The grid fills SMs x resident CTAs,
+    // so the deeper layout is taken only while it launches as many CTAs as the shallow one (the grid is still
+    // item-bound under its own residency). Once residency bounds the grid it would trade resident warps, which
+    // hide the same load latency, for in-CTA overlap: a wide verify round would run on a fraction of the CTAs.
+    static constexpr bool deeper_fills(unsigned rows, unsigned bound, unsigned deep_resident, unsigned resident,
+                                       unsigned multiprocessors, unsigned kv_heads) {
+        return grid(rows, bound, deep_resident, multiprocessors, kv_heads) >=
+               grid(rows, bound, resident, multiprocessors, kv_heads);
+    }
     // Sequential reference of the device enumeration (host tests): emit(k, row, shard).
     template <class Words, class Emit>
     static constexpr unsigned describe(const Words& words, unsigned width, bool pack, Emit emit) {

@@ -289,6 +289,12 @@ slot. Paged attention currently uses eager resident launches.
   x1.18 over the lane flash (three AB/BA pairs, same binary), C1 39.5 -> 40.3 tok/s. `STRIX_HIP_DECODE_WMMA=0`
   restores the lane flash; the turbo-wide preset keeps the legacy BQ32 window (`=1`), faster there. EXACT never
   runs it.
+- `--profile turbo` on HIP is `turbo-wide` by default: with `STRIX_SERVE_PRESET`
+  unset and the drafter admitted, the shared preset binder binds its speculative
+  set as the TURBO default (receipt `preset=turbo-wide(tier-default)`);
+  `STRIX_SERVE_PRESET=off` runs the plain TURBO column, and plain decode
+  (`--speculation off`, `--dflash off`) keeps the TURBO column unless the preset
+  is named.
 - `STRIX_SERVE_PRESET=turbo-wide` (HIP, TURBO; binds TURBO when no `--profile`
   is given) turns on the wide speculative TURBO configuration: block drafter
   at fixed depth 7 with W6 projections and head, split-KV window drafter

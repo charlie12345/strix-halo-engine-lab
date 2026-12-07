@@ -94,6 +94,57 @@ int main() {
         check(!out.active && out.exported.empty() && out.receipt.empty() && !out.tier, "unset preset is inert");
         env.values[sp::kEnv] = "off";
         check(!cli_shape(env, "hip", std::nullopt, false, false).active, "preset=off is inert");
+        check(!cli_shape(env, "hip", prof::Name::turbo, false, false).active, "preset=off opts --profile turbo out");
+    }
+
+    // TURBO default on HIP (Preset::tier_default): unset preset + explicit --profile turbo + drafter admitted binds
+    // the speculative member set; any other tier, backend, or drafter/speculation off leaves the tier column alone.
+    {
+        FakeEnv env;
+        for (const bool server : {false, true}) {
+            const auto out = server ? server_shape(env, "hip", prof::Name::turbo, false, false, std::nullopt)
+                                    : cli_shape(env, "hip", prof::Name::turbo, false, false);
+            check(out.active && out.tier == prof::Name::turbo, "unset preset: --profile turbo on HIP binds turbo-wide");
+            check(out.exported.size() == members.size(), "tier default exports every speculative member");
+            for (const auto& member : members)
+                check(out.exported.contains(std::string(member.env)) &&
+                          out.exported.at(std::string(member.env)) == member.value,
+                      "tier default member: " + std::string(member.env));
+            check(out.receipt.rfind("strix-serve-preset/v1 preset=turbo-wide(tier-default) backend=hip tier=turbo(explicit) ",
+                                    0) == 0,
+                  "tier default receipt names its source");
+        }
+        const auto by_name = [&] {
+            FakeEnv named;
+            named.values[sp::kEnv] = "turbo-wide";
+            return cli_shape(named, "hip", prof::Name::turbo, false, false);
+        }();
+        check(by_name.exported == cli_shape(env, "hip", prof::Name::turbo, false, false).exported,
+              "tier default = turbo-wide by name (same switches)");
+        check(!cli_shape(env, "hip", prof::Name::fast, false, false).active, "FAST is untouched");
+        check(!cli_shape(env, "hip", prof::Name::standard, false, false).active, "EXACT is untouched");
+        check(!cli_shape(env, "hip", std::nullopt, false, false).active, "no --profile: untouched (FAST default)");
+        check(!cli_shape(env, "cuda", prof::Name::turbo, false, false).active, "CUDA TURBO is untouched (no refusal)");
+        check(!cli_shape(env, "", prof::Name::turbo, false, false).active, "host is untouched (no refusal)");
+        check(!cli_shape(env, "hip", prof::Name::turbo, true, false).active, "--dflash off keeps the TURBO column");
+        check(!cli_shape(env, "hip", prof::Name::turbo, false, true).active, "--speculation off keeps the TURBO column");
+        check(!server_shape(env, "hip", prof::Name::turbo, false, true, std::nullopt).active, "--no-mtp keeps the column");
+        {
+            std::optional<prof::Name> tier = prof::Name::turbo;
+            auto lookup = env.lookup();
+            const auto o = mini::bind_mini_serve_preset_options("hip", tier, false, false, nullptr, lookup, env.put());
+            check(o.kind == mini::MiniServePreset::turbo_wide && !o.preset_gate,
+                  "option stage: tier default binds turbo-wide, never the plain gate arm");
+            const char* head = prof::environment(lookup, "STRIX_INK_LOWBIT_HEAD");
+            check(head != nullptr && std::string_view(head) == mini::mini_serve_preset::kTurboWideLowBitHead,
+                  "the bound lookup carries the preset values");
+        }
+        FakeEnv explicit_member;
+        explicit_member.values["STRIX_SPEC_FIXED_DEPTH"] = "5";
+        const auto kept = cli_shape(explicit_member, "hip", prof::Name::turbo, false, false);
+        check(kept.active && !kept.exported.contains("STRIX_SPEC_FIXED_DEPTH") &&
+                  kept.receipt.find("STRIX_SPEC_FIXED_DEPTH=5(explicit)") != std::string::npos,
+              "an explicit member still wins under the tier default");
     }
 
     // Active on HIP: every member exported with its preset value, TURBO bound, one receipt line naming all of them.

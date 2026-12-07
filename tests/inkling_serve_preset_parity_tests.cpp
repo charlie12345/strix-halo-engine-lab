@@ -209,6 +209,19 @@ int main() {
                     }
                 }
             }
+    // Unset preset: the TURBO default on HIP is turbo-wide (Preset::tier_default), identically in both launchers;
+    // every other cell binds nothing and refuses nothing.
+    for (const char* backend : {"cuda", "hip"})
+        for (const auto tier : std::array<std::optional<profile::Name>, 3>{std::nullopt, profile::Name::fast,
+                                                                           profile::Name::turbo}) {
+            const Env unset{};
+            const auto c = dispatch(unset, backend, tier), s = dispatch(unset, backend, tier);
+            const bool turbo_hip = std::string_view(backend) == "hip" && tier == profile::Name::turbo;
+            check(c == s && !c.refused && !c.wide, "unset dispatch CLI = server, no refusal");
+            check((c.receipt.find("strix-serve-preset/v1 preset=turbo-wide(tier-default)") != std::string::npos) ==
+                      turbo_hip,
+                  "unset preset binds turbo-wide only as the HIP TURBO default");
+        }
     const Env base_off{};
     const Env base_on{{"STRIX_SERVE_PRESET", "wide"}};
     // TURBO on HIP adds the W6 register-B member (with the tiled W6 attention it requires); FAST does not, CUDA skips

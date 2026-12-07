@@ -122,7 +122,7 @@ inline constexpr std::array<std::string_view, 1> kTurboWidePending{{
 
 inline constexpr std::array<sp::Preset, 1> kPresets{{
     {.name = "turbo-wide", .tier = profile::Name::turbo, .backend = "hip", .members = kTurboWideMembers,
-     .pending = kTurboWidePending, .kv = kTurboWideKv, .plain = kTurboWidePlainMembers},
+     .pending = kTurboWidePending, .kv = kTurboWideKv, .plain = kTurboWidePlainMembers, .tier_default = true},
 }};
 
 
@@ -156,7 +156,11 @@ inline profile::serve_preset::Binding bind_mini_turbo_wide_preset(std::string_vi
     std::optional<profile::Name>& tier, bool drafter_off, bool speculation_off, std::ostream* log,
     profile::Lookup& env, const profile::Export& put = mini_serve_preset::export_preset_switch,
     session::kv_precision::Request* kv = nullptr) {
-    if (mini_serve_preset_requested(env) != MiniServePreset::turbo_wide) return {};
+    // turbo-wide by name, or unset: the shared binder then binds it as the TURBO default on HIP (Preset::tier_default:
+    // explicit --profile turbo with the drafter admitted; gfx1151 C1 97.5 / C8 212.5 vs 48.2 / 90.8 without it).
+    const auto kind = mini_serve_preset_requested(env);
+    if (kind == MiniServePreset::wide || (kind == MiniServePreset::none && !profile::serve_preset::requested(env).empty()))
+        return {};
     namespace kvp = session::kv_precision;
     const std::string_view explicit_kv = kv == nullptr ? std::string_view{}
                                          : kv->native  ? std::string_view("native")
@@ -197,8 +201,9 @@ inline MiniServePresetOptions bind_mini_serve_preset_options(std::string_view ba
     profile::Lookup& env, const profile::Export& put = mini_serve_preset::export_preset_switch,
     session::kv_precision::Request* kv = nullptr) {
     MiniServePresetOptions out{mini_serve_preset_requested(env)};
-    if (out.kind != MiniServePreset::turbo_wide) return out;
+    if (out.kind == MiniServePreset::wide) return out;
     const auto binding = bind_mini_turbo_wide_preset(backend, tier, drafter_off, speculation_off, log, env, put, kv);
+    if (binding.active()) out.kind = MiniServePreset::turbo_wide;
     for (const auto& b : binding.levers)
         out.preset_gate |= b.source == profile::serve_preset::Source::preset && b.member.env == "STRIX_INK_LOWBIT_HEAD" &&
                            b.value == mini_serve_preset::kPresetGateArm;

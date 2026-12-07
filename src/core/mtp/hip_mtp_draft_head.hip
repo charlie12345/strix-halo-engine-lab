@@ -4,6 +4,7 @@
 #include "strix/hip_wave32_dpp.hpp"
 #include "strix/spec/mtp/hip_mtp_draft_head.hpp"
 #include "strix/core/mtp_launchers.hpp"
+#include "strix/spec/mtp/cohort_round_draft_batch.hpp"
 #include "strix/spec/mtp/hip_mtp_stage_gate.hpp"
 #include "strix/q8_0_rule.hpp"
 #include <hip/hip_fp16.h>
@@ -498,16 +499,23 @@ void HipMtpDraftHead::launch_rows(std::span<HipMtpDraftHead* const> heads,std::s
         // Q8_0 compact rows: rows [0, shared) are the same bytes in every member's copy (one gather rule from one
         // head), so the shared LM-head rows kernel reads them once for every member (each member's logits are the
         // one-token launch's bits); rows [shared, rows_t) run the one-token launcher on the member's own copy.
+        // The shared rows kernel has no per-member stage gate, so a member whose device cut is armed keeps its own
+        // gated one-token launch over all its rows: a member already halted on the GPU never gets its logits
+        // rewritten (the Q4 form gates each member inside its shared kernel).
         bool together=false;
-        if(shared) {
-            std::array<float*,max_batch> logits{};
-            for(std::size_t t=0;t<heads.size();++t) logits[t]=heads[t]->impl_->logits;
-            together=launch_hip_q8_head_rows_shared(hidden,std::span<float* const>(logits.data(),heads.size()),a.compact,
-                a.config.hidden_size,shared,stream);
+        std::array<bool,max_batch> armed{},joined{};
+        for(std::size_t t=0;t<heads.size();++t) armed[t]=heads[t]->impl_->armed_halt()!=nullptr;
+        const auto m=spec::draft_q8_shared_members(std::span<const bool>(armed.data(),heads.size()),joined);
+        if(shared && m) {
+            std::array<const std::uint16_t*,max_batch> in{};std::array<float*,max_batch> logits{};std::size_t j=0;
+            for(std::size_t t=0;t<heads.size();++t)
+                if(joined[t]) {in[j]=hidden[t];logits[j]=heads[t]->impl_->logits;++j;}
+            together=launch_hip_q8_head_rows_shared(std::span<const std::uint16_t* const>(in.data(),m),
+                std::span<float* const>(logits.data(),m),a.compact,a.config.hidden_size,shared,stream);
         }
-        const auto first=together?shared:0U;
         for(std::size_t t=0;t<heads.size();++t) {
             auto& p=*heads[t]->impl_;
+            const auto first=spec::draft_q8_member_first_row(together,joined[t],shared);
             if(p.rows>first)
                 launch_hip_q8_head_rows(hidden[t],p.compact+static_cast<std::uint64_t>(first)*p.row_bytes,p.config.hidden_size,
                     p.rows-first,p.logits+first,stream,p.armed_halt());

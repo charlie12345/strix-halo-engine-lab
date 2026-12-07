@@ -2,6 +2,7 @@
 // declaration (bitwise, default ON), the switch values, and when a served round asks for the multi-session batch.
 #include "strix/spec/mtp/cohort_round_draft_batch.hpp"
 
+#include <array>
 #include <cstdlib>
 #include <iostream>
 #include <stdexcept>
@@ -59,6 +60,24 @@ void round_preference() {
     check(spec::cohort_round_prefers_draft_batch(true, false, 3U), "three lanes ask with the lever on");
     check(!spec::cohort_round_prefers_draft_batch(false, false, 3U), "lever off and no full round: per-lane chains");
 }
+
+// cx-rev57 HIGH 1: a member whose device cut is armed never joins the ungated shared Q8 rows launch; it keeps its own
+// gated launch over all of its rows, and only joined members skip the shared prefix.
+void q8_shared_members() {
+    const std::array<bool, 4> armed{false, true, false, true};
+    std::array<bool, 8> joined{};
+    joined.fill(true);
+    check(strix::spec::draft_q8_shared_members(armed, joined) == 2U, "two unarmed members join");
+    check(joined[0] && !joined[1] && joined[2] && !joined[3], "armed members stay out of the shared launch");
+    check(strix::spec::draft_q8_member_first_row(true, true, 96U) == 96U, "a joined member starts past the prefix");
+    check(strix::spec::draft_q8_member_first_row(true, false, 96U) == 0U, "an armed member runs every row gated");
+    check(strix::spec::draft_q8_member_first_row(false, true, 96U) == 0U, "no shared launch: every row per member");
+    const std::array<bool, 3> all_armed{true, true, true};
+    check(strix::spec::draft_q8_shared_members(all_armed, joined) == 0U, "all armed: no shared launch");
+    const std::array<bool, 3> none_armed{};
+    check(strix::spec::draft_q8_shared_members(none_armed, joined) == 3U, "none armed: everyone shares (incumbent)");
+}
+
 }  // namespace
 
 int main() {
@@ -73,6 +92,7 @@ int main() {
     declaration();
     switch_values();
     round_preference();
+    q8_shared_members();
     if (failures) {
         std::cerr << failures << " failure(s)\n";
         return EXIT_FAILURE;

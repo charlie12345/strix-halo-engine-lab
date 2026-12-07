@@ -1600,6 +1600,7 @@
 {"STRIX_QWEN35_SERVE", "text", "site", "unclassified", ""},
 {"STRIX_QWEN_CAPABILITY_PROMPT_F16", "text", "site", "unclassified", "docs/engine/prefill/teacher-forced-tiled-prefill.md"},
 {"STRIX_QWEN_DECODE_F32_RESIDUAL", "text", "site", "profile", "docs/optimizations.json"},
+{"STRIX_QWEN_DECODE_IU4", "text", "site", "profile", "docs/getting-started/engine-reference.md"},
 {"STRIX_QWEN_DECODE_Q4", "text", "site", "profile", ""},
 {"STRIX_QWEN_DECODE_Q6P", "text", "site", "profile", ""},
 {"STRIX_QWEN_DESCRIBED_MODELS", "text", "site", "unclassified", "docs/models/qwen4-35b-a3b.md"},

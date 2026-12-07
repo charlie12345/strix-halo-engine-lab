@@ -283,14 +283,15 @@ int main() try {
         auto server = cli;
         server.http_serve = true;
         resolve_mtp_decode_policies(server, q4);
-        expect(cli.mtp.decode_policy.confidence_cut == .8F &&
+        expect(cli.mtp.decode_policy.confidence_cut == .75F && cli.mtp.decode_policy.proposal_q4_0 && cli.mtp.decode_policy.group_by_depth &&
             cli.mtp.decode_policy.confidence_cut == server.mtp.decode_policy.confidence_cut &&
             cli.mtp.decode_policy.proposal_vocabulary_rows == server.mtp.decode_policy.proposal_vocabulary_rows &&
             cli.mtp.decode_policy.require_width_identity && server.mtp.decode_policy.require_width_identity,
             "Qwen4 CLI and single-slot HTTP resolve the same candidate draft policy");
         server.http_batch = 4;
         resolve_mtp_decode_policies(server, q4);
-        expect(server.mtp.decode_policy.group_by_depth && !server.mtp.decode_policy.confidence_cut,
+        expect(server.mtp.decode_policy.group_by_depth && server.mtp.decode_policy.confidence_cut == .8F &&
+            server.mtp.decode_policy.proposal_q4_0,
             "batched HTTP resolves Qwen4's shared row");
         cli.product_profile_requested = profile::Name::standard;
         resolve_mtp_decode_policies(cli, q4);
@@ -464,7 +465,7 @@ int main() try {
         expect(form(q4) == HcPromptForm::prompt_wmma && form(fn) == HcPromptForm::fast_path, "HC prompt form per geometry");
         for (const auto& m : {fn, q4}) {
             const auto x = form(m);
-            expect((x == HcPromptForm::fast_path) == strix::hc_geometries::fast(m.hidden_size, m.hc_count, m.hc_lowrank) &&
+            expect((x == HcPromptForm::fast_path) == strix::hc_geometries::fixed_layout(m.hidden_size, m.hc_count, m.hc_lowrank) &&
                 (x != HcPromptForm::none) == strix::hc_geometries::prompt_wmma(m.hidden_size, m.hc_count, m.hc_lowrank),
                 "HC prompt form agrees with the launcher's compiled geometry lists");
         }

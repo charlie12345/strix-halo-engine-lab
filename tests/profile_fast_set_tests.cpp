@@ -493,7 +493,8 @@ int main() {
     check_table("minimax-pair", strix::minimax::defaults::profile_table, false, strix::minimax::defaults::ladder_rows);
     check_bundle("minimax-pair", strix::minimax::defaults::profile_table, strix::minimax::defaults::kFastBundle,
                  strix::minimax::defaults::ladder_rows);
-    check_table("qwen-hip", strix::qwen::profile::table, false, strix::qwen::profile::ladder_rows);
+    check_table("qwen-hip", strix::qwen::profile::table, false, strix::qwen::profile::ladder_rows,
+                {p::Phase::prefill, 8192, 1, "gfx1151", p::kBandProbeExecution});
     check_table("qwen-cuda", strix::qwen::cuda_profile::table, false, strix::qwen::cuda_profile::ladder_rows);
     check_table("qwen35-hip-dense", strix::qwen35::hip_profile::table);
     qwen_dense_regimes();

@@ -31,15 +31,18 @@ namespace drafter {
 inline constexpr std::string_view arms[] = {"mtp", "lookup"};
 namespace decode {
 namespace shared {
+inline constexpr double confidence_cut = 0x1.999999999999ap-1 /* 0.8 */;
 inline constexpr std::string_view device = "gfx115?";
 inline constexpr bool group_by_depth = true;
+inline constexpr std::string_view proposal_quant = "q4_0";
 inline constexpr std::int64_t proposal_vocabulary_rows = 32768;
 inline constexpr bool require_width_identity = true;
 } // namespace shared
 namespace solo {
-inline constexpr double confidence_cut = 0x1.999999999999ap-1 /* 0.8 */;
+inline constexpr double confidence_cut = 0x1.8p-1 /* 0.75 */;
 inline constexpr std::string_view device = "gfx115?";
-inline constexpr bool group_by_depth = false;
+inline constexpr bool group_by_depth = true;
+inline constexpr std::string_view proposal_quant = "q4_0";
 inline constexpr std::int64_t proposal_vocabulary_rows = 32768;
 inline constexpr bool require_width_identity = true;
 } // namespace solo

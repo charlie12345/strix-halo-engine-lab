@@ -5783,11 +5783,14 @@ void gdn_row_span_cohort_enqueue(std::span<const GdnRowSpanCohortSegment> segmen
                 throw std::invalid_argument("GDN cohort window segments share session state");
         for (const auto& row : segment.rows) rows[count++] = row;
     }
-    // More than 8 rows: dense A8 projections only (the 16-row-tile WMMA forms; the FP32 Q8 wide forms do not
-    // keep the per-row arithmetic of the 1..8-row forms). Split projections into existing row forms;
-    // only 15 / 31 retain a sink row reading row 0, since splitting would save just one row.
-    if (count > gdn_row_span_max_rows && !config.dense_a8_projections)
-        throw std::invalid_argument("GDN cohort window of more than 8 rows requires dense A8 projections");
+    // More than 8 rows: the dense A8 16-row-tile WMMA forms, or the exact FP32 Q8 wide forms (T = 16 / 32, every
+    // row bitwise its R1 = 1..8-row arithmetic, tests/hip_q8_rows_projection_tests.hip) while no lossy copy that
+    // only the 1..8-row forms read is registered (known_window_exact_wide_rows). Split projections into existing
+    // row forms; only 15 / 31 retain a sink row reading row 0, since splitting would save just one row.
+    if (count > gdn_row_span_max_rows && !config.dense_a8_projections &&
+        (config.dense_f16_prefill || config.dense_trellis_projections ||
+         !known_window_exact_wide_rows(q6p::registered_count() != 0U || q6p::iu4::count() != 0U || q6p::iu4::tap_active())))
+        throw std::invalid_argument("GDN cohort window of more than 8 rows requires dense A8 or exact Q8 wide rows");
     const auto native = static_cast<hipStream_t>(stream);
     auto plan = cohort_row_split(count);
     // STRIX_COHORT_GDN_SPLIT=1 selects the split; the default stays the padded 16 / 32-row launch until a served

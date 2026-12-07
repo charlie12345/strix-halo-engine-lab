@@ -45,6 +45,7 @@
 #include "strix/hip_setup_quiescence.hpp"
 #include "strix/prepared_tensor_views.hpp"
 #include "strix/known_window_cohort.hpp"
+#include "strix/q6p_registry.hpp"
 #include "strix/spec/mtp/hip_mtp_target_window.hpp"
 #include "strix/session/cycle_pack.hpp"
 #include "strix/host_phase_timing.hpp"
@@ -2154,6 +2155,19 @@ struct HipKnownPrefixWindow::Impl {
         static const bool on = strix::envcfg::flag("STRIX_COHORT_SHARED_EXPERT", true);
         return on;
     }
+    // GDN / shared-expert rows above 8 without dense A8: the exact FP32 Q8 wide forms (known_window_exact_wide_rows).
+    // The registry counts are read per call (copies are registered at load).
+    static bool cohort_exact_wide_rows() {
+        return known_window_exact_wide_rows(::strix::q6p::registered_count() != 0U || ::strix::q6p::iu4::count() != 0U ||
+            ::strix::q6p::iu4::tap_active());
+    }
+    static bool gdn_wide_rows(const HipGdnLauncherConfig& gdn) {
+        return gdn.dense_a8_projections ||
+            (!gdn.dense_f16_prefill && !gdn.dense_trellis_projections && cohort_exact_wide_rows());
+    }
+    static bool shared_wide_rows(const HipSharedExpertLauncherConfig& shared) {
+        return shared.dense_a8_projections || (!shared.dense_f16_prefill && cohort_exact_wide_rows());
+    }
     // The OFF arm runs the routed experts for each slot on the same round stream.
     static bool cohort_grouped_moe_enabled() {
         static const bool on = strix::envcfg::flag("STRIX_MOE_COHORT_GROUPED", true);
@@ -2249,11 +2263,11 @@ struct HipKnownPrefixWindow::Impl {
         case KnownWindowStepMode::shared_rows:
             if(!joint && cohort_step_rows()!=16U) return false;
             if(!cohort_shared_expert_enabled() || !cohort_wide_enabled("shared")) return false;
-            for(const auto& m:members) if(!m.impl->shared_for(m.run->step_rows(i)).dense_a8_projections) return false;
+            for(const auto& m:members) if(!shared_wide_rows(m.impl->shared_for(m.run->step_rows(i)))) return false;
             return true;
         case KnownWindowStepMode::gdn_deferred_rows:
-            // 16 / 32-row tiles: dense A8 projections only (gdn_row_span_cohort_enqueue).
-            for (const auto& m : members) if (!m.impl->gdn_row_span_config.gdn.dense_a8_projections) return false;
+            // 16 / 32-row tiles: dense A8 projections or the exact Q8 wide forms (gdn_row_span_cohort_enqueue).
+            for (const auto& m : members) if (!gdn_wide_rows(m.impl->gdn_row_span_config.gdn)) return false;
             return cohort_wide_enabled("gdn");
         case KnownWindowStepMode::lm_head_rows: return cohort_wide_enabled("head");
         case KnownWindowStepMode::inject_rows: return cohort_wide_enabled("inject");
@@ -2273,14 +2287,15 @@ struct HipKnownPrefixWindow::Impl {
         }
     }
     // Whether this window's dense row families that a chunk primary runs once per chunk (cohort_step_shared) also
-    // have a wide launcher (cohort_wide_step) over a cohort step wider than one owner: GDN, QSA and the shared
-    // expert need the dense A8 projections, hyper mixing the split-K projection with lane-chain output. When one
+    // have a wide launcher (cohort_wide_step) over a cohort step wider than one owner: QSA needs the dense A8
+    // projections, GDN and the shared expert dense A8 or the exact Q8 wide forms (gdn_wide_rows / shared_wide_rows),
+    // hyper mixing the split-K projection with lane-chain output. When one
     // lacks it, a step wider than the owners runs that family once per member (cohort_plan_step_rows).
     [[nodiscard]] bool cohort_wide_rows_complete() const {
         for (const auto mode : window.mode) {
             switch (mode) {
             case KnownWindowStepMode::gdn_deferred_rows:
-                if (!gdn_row_span_config.gdn.dense_a8_projections || !cohort_wide_enabled("gdn")) return false;
+                if (!gdn_wide_rows(gdn_row_span_config.gdn) || !cohort_wide_enabled("gdn")) return false;
                 break;
             case KnownWindowStepMode::qsa_rows:
                 if (!qsa_config.dense_a8_projections || !qsa_fallback.dense_a8_projections || !cohort_wide_enabled("qsa"))
@@ -2288,7 +2303,7 @@ struct HipKnownPrefixWindow::Impl {
                 break;
             case KnownWindowStepMode::shared_rows:
             case KnownWindowStepMode::r2_shared_q8:
-                if (!shared_config.dense_a8_projections || !shared_fallback.dense_a8_projections ||
+                if (!shared_wide_rows(shared_config) || !shared_wide_rows(shared_fallback) ||
                     !cohort_shared_expert_enabled() || !cohort_wide_enabled("shared")) return false;
                 break;
             case KnownWindowStepMode::hyper_mix_rows:

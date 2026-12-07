@@ -1,4 +1,5 @@
 #include "strix/cohort_step_plan.hpp"
+#include "strix/known_window_cohort.hpp"
 #include "strix/serve/cohort_regimes.hpp"
 #include <algorithm>
 #include <array>
@@ -435,6 +436,24 @@ static void check_priced_budget() {
     static_assert(CohortRegimes::draft_cap(CohortRegime::wide, 64U, 0.45) == 1U);
     static_assert(CohortRegimes::draft_cap(CohortRegime::wide, 64U, 0.449) == 0U);
 }
+// The served step policy per tier (strix::cohort_keep_configured_step): every tier plans at the owner width unless
+// STRIX_COHORT_EXACT_CONFIGURED_STEP=1 pins EXACT / quality routes to the configured 16-row / per-member step. Exact wide
+// GDN / shared rows (known_window_exact_wide_rows) follow the exact batch lever and decline under any lossy copy.
+static void check_exact_step_policy() {
+    using strix::cohort_keep_configured_step;
+    using strix::cohort_plan_step_rows;
+    static_assert(!cohort_keep_configured_step(false, false));  // EXACT default: owner-width plan
+    static_assert(cohort_keep_configured_step(false, true));    // EXACT rollback pin
+    static_assert(!cohort_keep_configured_step(true, true) && !cohort_keep_configured_step(true, false));  // FAST / TURBO
+    // EXACT C8 (16 configured rows, 8-row owners, window not wide-complete): 8-row chunks by default, 16 when pinned.
+    static_assert(cohort_plan_step_rows(16U, false, cohort_keep_configured_step(false, false), 8U) == 8U);
+    static_assert(cohort_plan_step_rows(16U, false, cohort_keep_configured_step(false, true), 8U) == 16U);
+    const char* pin = std::getenv("STRIX_COHORT_EXACT_CONFIGURED_STEP");
+    if (!pin) require(!strix::cohort_exact_configured_step_requested());
+    require(!strix::known_window_exact_wide_rows(true));
+    require(strix::known_window_exact_wide_rows(false) == strix::known_window_exact_batch_enabled());
+    if (!std::getenv("STRIX_COHORT_EXACT_BATCH")) require(strix::known_window_exact_wide_rows(false));
+}
 int main(int argc, char* argv[]) {
     check_priced_budget();
     check_planned_step();
@@ -452,5 +471,6 @@ int main(int argc, char* argv[]) {
     check(std::array<std::uint32_t, 0>{}, 0, 0);
     check(std::array<std::uint32_t, 1>{8}, 1, 1);
     require(strix::cohort_step_rows() == 8U || strix::cohort_step_rows() == 16U);
+    check_exact_step_policy();
     std::cout << "PASS: row order, session windows, padding, step counts and combine admission\n";
 }

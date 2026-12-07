@@ -261,6 +261,7 @@ Removal candidates, not proven dead.
 | `STRIX_COHORT_AB_OFF` | text | site | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_COHORT_DRAFT_INTERLEAVE` | flag | on | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_COHORT_EXACT_BATCH` | flag | site | profile | `docs/engine/scheduling/joint-serving-windows.md` |
+| `STRIX_COHORT_EXACT_CONFIGURED_STEP` | flag | site | rollback | `docs/engine/scheduling/joint-serving-windows.md` |
 | `STRIX_COHORT_GDN_ANYSEG` | flag | off | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_COHORT_GDN_SEGMENTS` | flag | on | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_COHORT_GDN_SPLIT` | text | site | unclassified | **UNDOCUMENTED** |

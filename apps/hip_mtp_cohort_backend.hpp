@@ -223,11 +223,11 @@ public:
         return runner_.lane(lane).pending.predicted_token();
     }
 
-    // EXACT routes keep the configured cohort step (the incumbent 16-row / per-lane order): the owner-width step plan
-    // (cohort_plan_step_rows) changes the served EXACT cycle digests, so it runs on FAST / TURBO only until the wide
-    // pass is proven bitwise.
+    // keep: the route is not FAST / TURBO. Every tier now takes the owner-width step plan (cohort_plan_step_rows);
+    // EXACT routes keep the configured cohort step (the former 16-row / per-member order) only with
+    // STRIX_COHORT_EXACT_CONFIGURED_STEP=1 (strix::cohort_keep_configured_step).
     void keep_configured_step(bool keep) noexcept {
-        if (keep) wide_rows_complete_ = true;
+        if (strix::cohort_keep_configured_step(!keep, strix::cohort_exact_configured_step_requested())) wide_rows_complete_ = true;
     }
 
     // Sampled requests (serve::CohortBackend::bind_sampler): the decoder's sampler becomes the slot's request sampler,

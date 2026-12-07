@@ -39,6 +39,15 @@ once per lane (`STRIX_COHORT_WIDE_LOG=2`: `own ... 5:<2 x layers>`, `wide-moe 0`
 EXACT and quality leave it off pending a served per-request identity receipt;
 `STRIX_COHORT_EXACT_BATCH=0` restores the per-lane schedule in any tier.
 
+Every tier plans the served cohort step at the owner width
+(`cohort_plan_step_rows`): GDN, shared expert, HC and QSA run once per 8-row
+chunk through their 1..8-row forms (each row keeps its R1 bits) instead of once
+per member. Under the exact batch, GDN and shared-expert rows above 8 also run
+in one pass through the exact FP32 Q8 wide forms (T = 16 / 32, bitwise R1 per
+row) while no lossy IU4 / Q6P decode-window copy is registered
+(`known_window_exact_wide_rows`). `STRIX_COHORT_EXACT_CONFIGURED_STEP=1`
+restores the former 16-row / per-member step on EXACT routes.
+
 Diagnostics of a served cohort pass (both off by default): with
 `STRIX_STEP_FAMILY_TIMER=1` the pass stamps a family boundary whenever the step
 family changes (`recurrent`, `attn_core`, `shared_expert`, `moe_route`,

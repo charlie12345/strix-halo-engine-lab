@@ -6,16 +6,18 @@
 #include "strix/env_flags.hpp"
 #include "hip_decode_options.hpp"
 #include "hip_decode_receipt_json.hpp"
-#include "hip_mtp_decode_bridge.hpp"
+#include "hip_mtp_cohort_backend.hpp"
 
 #include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <span>
 #include <memory>
 #include <ostream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace strix::decode_cli {
@@ -73,7 +75,65 @@ inline MtpDecodeBatchServe make_cohort_tiled_run(const Options& options, const M
             runner.admit(std::move(request));
         };
         double prompts_ms = 0.0; // lockstep with interleaved admission: from admission to the end of the last prompt
-        if (lockstep) {
+        const bool wide_verify = !options.baseline && strix::envcfg::flag("STRIX_SERVE_WIDE_VERIFY", false);
+        const auto regimes = HipMtpCohortBackend::resolve_regimes(options, runner.model_name());
+        const auto initial_regime = regimes.select(static_cast<unsigned>(prompts.size()));
+        const auto* trial = strix::envcfg::text("STRIX_SERVE_COHORT_REGIMES");
+        const bool shared_control = trial && std::string_view(trial) == "off" &&
+            runner.model_name() == model_data::qwen4_35b_a3b::name;
+        const bool shared_decoder = !options.baseline && lockstep && !mtp_sampling(m) &&
+            (initial_regime != serve::CohortRegime::incumbent || shared_control);
+        if (shared_decoder) {
+            if (options.context_tokens > UINT32_MAX || options.generate_tokens > UINT32_MAX)
+                throw std::invalid_argument("shared cohort context or token budget exceeds uint32");
+            const bool drafts = !strix::envcfg::flag("STRIX_QWEN_FLASH_SPEC_OFF", false);
+            HipMtpCohortBackend backend(runner, static_cast<std::uint32_t>(options.context_tokens), wide_verify,
+                                        {}, false, regimes);
+            const auto tier = options.product_profile.profile;
+            backend.keep_configured_step(tier != profile::Name::fast && tier != profile::Name::turbo);
+            auto config = backend.cohort_config(drafts, false);
+            config.burst_admission = true;
+            serve::CohortDecoder decoder(backend, config);
+            for (std::size_t q = 0; q < prompts.size(); ++q) {
+                serve::CohortRequest request;
+                request.id = q + 1U;
+                request.prompt = prompts[q];
+                request.stop = stops;
+                request.max_tokens = static_cast<std::uint32_t>(options.generate_tokens);
+                decoder.submit(std::move(request));
+            }
+            double first_ms = std::numeric_limits<double>::infinity(), last_ms = 0.0;
+            std::size_t done = 0;
+            while (!decoder.idle()) {
+                decoder.step();
+                for (auto& result : decoder.take_finished()) {
+                    if (!result.error.empty()) throw std::runtime_error("shared CLI cohort: " + result.error);
+                    if (result.lane >= runner.slots() || result.ids.empty())
+                        throw std::logic_error("shared CLI cohort completed without a lane or token");
+                    auto& record = records.at(result.id - 1U);
+                    const auto& slot = runner.lane(result.lane);
+                    record.slot = result.lane;
+                    record.generated = std::move(result.ids);
+                    record.result = slot.result;
+                    record.result.finish = result.finish;
+                    record.result.cycles = result.steps;
+                    record.result.proposed = result.drafted;
+                    record.result.accepted = result.accepted;
+                    record.result.generated_tokens = record.generated.size();
+                    record.chosen_rows = slot.chosen_rows;
+                    record.prompt_receipt = slot.prompt_receipt.empty() ? "\"available\":false" : slot.prompt_receipt;
+                    record.final_position = slot.session->next_position;
+                    record.start_ms = result.first_ms;
+                    record.finish_ms = result.done_ms;
+                    first_ms = std::min(first_ms, result.first_ms);
+                    last_ms = std::max(last_ms, result.done_ms);
+                    ++done;
+                }
+            }
+            if (done != records.size()) throw std::logic_error("shared CLI cohort lost a request");
+            prompts_ms = first_ms;
+            decode_ms = last_ms - first_ms;
+        } else if (lockstep) {
             for (std::size_t q = 0; q < prompts.size(); ++q) admit(q);
             // Interleaved admission (STRIX_BATCH_INTERLEAVE=1): the prompts advance in the steps (in groups with
             // STRIX_PROMPT_BATCH=1), with the decode cycles of the requests already past theirs.
@@ -104,6 +164,7 @@ inline MtpDecodeBatchServe make_cohort_tiled_run(const Options& options, const M
         output << "{\n" << prefill_identity_fields(prefill_options_active()) << ",\n  \"mode\":\"native-mtp-cohort-tiled-prompt-target-verified-" << (mtp_sampling(m) ? "sampled" : "greedy") << "\",\n"
             << "  \"mtp_native_hardware_qualified\":false,\n  \"mtp_performance_qualified\":false,\n"
             << "  \"mtp_cohort_mode\":\"" << (lockstep ? "lockstep" : "sequential") << "\",\n"
+            << "  \"mtp_cohort_scheduler\":\"" << (shared_decoder ? "shared" : "batch") << "\",\n"
             << "  \"mtp_cohort_shared_steps\":" << (strix::envcfg::flag("STRIX_COHORT_SHARED", true) ? "true" : "false") << ",\n"
             << "  \"mtp_cohort_requests\":" << records.size() << ",\n"
             << "  \"mtp_calibration_rows\":" << runner.calibration.rows << ",\n  \"mtp_calibration_ms\":" << runner.calibration.ms << ",\n"

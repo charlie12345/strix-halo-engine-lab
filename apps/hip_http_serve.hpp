@@ -659,29 +659,14 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
     const bool drafts = !strix::envcfg::flag("STRIX_QWEN_FLASH_SPEC_OFF", false);
     const bool lane_spec = serve::bind_lane_spec_opt_in("STRIX_QWEN_LANE_SPEC",
         !drafts ? "drafts-disabled" : options.baseline ? "baseline-route" : nullptr);
-    const auto env_text = [](const char* name) -> std::string_view {
-        if (const auto* value = strix::envcfg::text(name)) return value;
-        return {};
-    };
     const auto tier = options.product_profile.profile;
-    const bool regime_eligible = !options.baseline && (tier == profile::Name::fast || tier == profile::Name::turbo) &&
-        runner.model_name() == model_data::qwen4_35b_a3b::name;
-    const auto regime_mode = regime_eligible ? std::string(env_text("STRIX_SERVE_COHORT_REGIMES")) : std::string{};
-    const auto regimes = serve::CohortRegimes::resolve(regime_mode,
-        regime_mode == "auto" ? env_text("STRIX_SERVE_COHORT_REGIME_COSTS") : std::string_view{});
+    const auto regime_mode = std::string(HipMtpCohortBackend::regime_mode(options, runner.model_name()));
+    const auto regimes = HipMtpCohortBackend::resolve_regimes(options, runner.model_name());
     HipMtpCohortBackend backend(runner, static_cast<std::uint32_t>(options.context_tokens), wide_verify,
                                 [table](std::uint64_t id) { return table->find(id); }, lane_spec, regimes,
                                 [images](std::uint64_t id) { return images->find(id); });
     backend.keep_configured_step(tier != profile::Name::fast && tier != profile::Name::turbo);
-    serve::CohortConfig cohort;
-    cohort.context_draft = false;                  // the lanes draft on the device (MTP), never the host n-gram drafter
-    cohort.max_draft = drafts ? HipMtpCohortBackend::kOwnerRows - 1U : 0U;
-    if (drafts)
-        cohort.max_draft_by_live = HipMtpCohortBackend::draft_rows_by_live(
-            static_cast<std::uint32_t>(runner.slots_capacity), wide_verify);
-    cohort.price_mixed_rows = lane_spec;
-    cohort.prompt_slice = static_cast<std::uint32_t>(options.context_tokens);  // one tiled prompt run per request
-    cohort.prompt_share = 0;
+    auto cohort = backend.cohort_config(drafts, lane_spec);
     // Co-forward (STRIX_SERVE_CO_FORWARD=1, FAST / TURBO): a later prompt runs its tiled run in the step where the
     // other lanes verify, instead of a pass of its own. Off: prompts never ride (the incumbent schedule).
     const auto phase = serve::co_forward_phase_program(options.product_profile.profile, {});
@@ -695,7 +680,6 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
         serve::PrefillGroupPolicy::Mode::automatic, static_cast<std::uint32_t>(options.context_tokens));
     if (!strix::envcfg::text("STRIX_SERVE_PREFILL_GROUP_ROWS"))
         cohort.prompt_group.max_rows = static_cast<std::uint32_t>(options.context_tokens);
-    cohort.trace_steps = strix::envcfg::flag("STRIX_COHORT_TRACE_STEPS", false);  // diagnostic: one line per step
     serve::CohortSessionHooks hooks;
     // A burst reaching the idle cohort starts as one prompt group (qflash_fix t12: requests land a few ms apart, and a
     // lone 416-row prompt pass costs ~1.1 s that the next request waited behind; 15 ms is <= 0.4 % of a C1 request).
@@ -747,10 +731,18 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
     hooks.annotate = [table, images, &runner, state_import = bool(rtx_import)](const serve::GenerationJob&, const serve::CohortResult& result, serve::GenerationStats& stats) {
         // CohortSession collects the finished step before it can admit another request into this lane.
         images->drop(result.id);  // the lane holds it until its release
-        if (state_import && result.lane != UINT32_MAX && result.first_from_prefill && result.error.empty()) {
+        if (result.lane != UINT32_MAX && result.first_from_prefill && result.error.empty()) {
             const auto& receipt = runner.lane(result.lane).result;
-            stats.cached_tokens = receipt.restored_tokens;
-            if (!receipt.rtx_import_json.empty()) stats.engine_extra.emplace_back("rtx_import", receipt.rtx_import_json);
+            if (state_import) {
+                stats.cached_tokens = receipt.restored_tokens;
+                if (!receipt.rtx_import_json.empty()) stats.engine_extra.emplace_back("rtx_import", receipt.rtx_import_json);
+            }
+            if (!receipt.final_target_state_digest.empty()) {
+                stats.engine_extra.emplace_back("final_state_position", std::to_string(receipt.final_state_position));
+                stats.engine_extra.emplace_back("final_target_state_digest", serve::Json(receipt.final_target_state_digest).dump());
+                if (!receipt.final_state_components.empty())
+                    stats.engine_extra.emplace_back("final_state_components", receipt.final_state_components);
+            }
         }
         std::shared_ptr<MtpConstraintRow> row;
         {
@@ -785,11 +777,12 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
     };
     const auto extra = config.capabilities_extra;
     const bool resident_runtime = drafts && spec::causal_resident_runtime_enabled();
-    config.capabilities_extra = [extra, wide_verify, lane_spec, drafts, resident_runtime, regime_mode](serve::Json& out) {
+    config.capabilities_extra = [extra, wide_verify, lane_spec, drafts, resident_runtime, regime_mode, regimes](serve::Json& out) {
         if (extra) extra(out);
         out.set("scheduler", "cohort");
         out.set("wide_verify", wide_verify);
-        out.set("cohort_regimes", std::string(regime_mode.empty() ? "off" : regime_mode));
+        out.set("cohort_regimes", regime_mode);
+        out.set("cohort_regimes_selected", regimes.enabled());
         out.set("lane_speculation", lane_spec);
         out.set("resident_draft_runtime", resident_runtime);
         out.set("speculation", drafts);

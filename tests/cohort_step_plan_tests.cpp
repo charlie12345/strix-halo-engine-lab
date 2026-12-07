@@ -393,11 +393,13 @@ static void check_priced_budget() {
         require(cohort_draft_rows_for_width(cohort_priced_budget(8U, lanes), 8U, lanes) >= 1U);
     }
     using strix::serve::CohortRegime;
-    using strix::serve::cohort_regime_pads_plain;
-    static_assert(!cohort_regime_pads_plain(CohortRegime::incumbent, 8U));
-    static_assert(cohort_regime_pads_plain(CohortRegime::speculative, 8U));
-    static_assert(!cohort_regime_pads_plain(CohortRegime::speculative, 1U));
-    static_assert(cohort_regime_pads_plain(CohortRegime::batched, 12U) && cohort_regime_pads_plain(CohortRegime::wide, 32U));
+    using strix::serve::CohortRegimes;
+    static_assert(CohortRegimes::draft_cap(CohortRegime::speculative, 1U, 1.0) == 7U);
+    static_assert(CohortRegimes::draft_cap(CohortRegime::speculative, 8U, 1.0) == 3U);
+    static_assert(CohortRegimes::draft_cap(CohortRegime::batched, 12U, 1.0) == 2U);
+    static_assert(CohortRegimes::draft_cap(CohortRegime::batched, 24U, 1.0) == 1U);
+    static_assert(CohortRegimes::draft_cap(CohortRegime::wide, 64U, 0.45) == 1U);
+    static_assert(CohortRegimes::draft_cap(CohortRegime::wide, 64U, 0.449) == 0U);
 }
 int main(int argc, char* argv[]) {
     check_priced_budget();

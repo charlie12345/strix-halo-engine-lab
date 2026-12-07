@@ -245,8 +245,8 @@ void served_regimes() {
     using strix::serve::CohortRegimes;
     const auto forced = CohortRegimes::resolve("on", {});
     for (unsigned width = 0; width <= 65U; ++width) {
-        const auto expected = width < 2U || width > 64U ? CohortRegime::incumbent
-            : width <= 8U ? CohortRegime::speculative : width <= 16U ? CohortRegime::batched : CohortRegime::wide;
+        const auto expected = width == 0U || width > 64U ? CohortRegime::incumbent
+            : width <= 8U ? CohortRegime::speculative : width <= 24U ? CohortRegime::batched : CohortRegime::wide;
         check(forced.select(width) == expected, "forced width chooses the intended regime", width, 64);
     }
     const auto measured = CohortRegimes::resolve("auto", "4:102:83,8:90:80,9:91:96,16:89:89,17:104:90,64:106:74");
@@ -254,19 +254,58 @@ void served_regimes() {
           "measured speculative wins", 8, 64);
     check(measured.select(5) == CohortRegime::incumbent && measured.select(9) == CohortRegime::incumbent &&
               measured.select(16) == CohortRegime::incumbent, "missing, slower and tied widths keep the incumbent", 16, 64);
-    check(measured.select(17) == CohortRegime::wide && measured.select(64) == CohortRegime::wide,
-          "only measured wide wins select the wide pass", 64, 64);
+    check(measured.select(17) == CohortRegime::batched && measured.select(64) == CohortRegime::wide,
+          "measured widths choose their own band", 64, 64);
     check(CohortRegimes::resolve("auto", "9:95:70").select(9) == CohortRegime::batched, "measured batching wins", 9, 64);
     check(CohortRegimes::resolve("auto", {}).select(8) == CohortRegime::incumbent &&
               CohortRegimes::resolve({}, "8:95:70").select(8) == CohortRegime::incumbent,
           "no calibration and no opt-in both preserve the incumbent", 8, 64);
+    using strix::profile::Name;
+    constexpr std::string_view costs = "1:9:1,exact/8:101:100,fast/8:89:89,fast/12:90:80,turbo/64:80:78";
+    const auto exact = CohortRegimes::resolve({}, costs, Name::standard);
+    const auto fast = CohortRegimes::resolve({}, costs, Name::fast);
+    const auto turbo = CohortRegimes::resolve({}, costs, Name::turbo);
+    check(exact.select(1U) == CohortRegime::incumbent && exact.select(8U) == CohortRegime::speculative &&
+              exact.select(12U) == CohortRegime::incumbent, "implicit auto needs a matching tier and any strict win", 8, 64);
+    check(fast.select(8U) == CohortRegime::incumbent && fast.select(12U) == CohortRegime::batched &&
+              turbo.select(64U) == CohortRegime::wide && turbo.select(12U) == CohortRegime::incumbent,
+          "tier-scoped defaults preserve ties and unmatched widths", 64, 64);
+    check(CohortRegimes::resolve("off", costs, Name::standard).select(8U) == CohortRegime::incumbent,
+          "explicit off restores the incumbent", 8, 64);
+    check(CohortRegimes::resolve("auto", "exact/8:10:10,8:10:1").select(8U) == CohortRegime::incumbent &&
+              CohortRegimes::resolve("auto", "8:10:1,exact/8:10:10").select(8U) == CohortRegime::incumbent,
+          "tier evidence takes precedence in either input order", 8, 64);
     for (const auto* invalid : {"8:1", "8:2:0", "8:-2:1", "8:2:1,", "8:2:1,8:3:2",
-                               "65:2:1", "8:2:18446744073709551616", "8:2:1:0"}) {
+                               "65:2:1", "0:2:1", "8:2:18446744073709551616", "8:2:1:0",
+                               "unknown/8:2:1", "fast/8:2:1,fast/8:3:1"}) {
         bool rejected = false;
         try { static_cast<void>(CohortRegimes::resolve("auto", invalid)); }
         catch (const std::invalid_argument&) { rejected = true; }
         check(rejected, "reject malformed, duplicate or unrepresentable cost", 0, 64);
     }
+
+    strix::serve::SmallCohortProposalPrice small;
+    check(small.depth(7U) == 3U && small.depth(2U) == 2U, "small cohort prices only available depths", 6, 48);
+    for (unsigned depth = 3U; depth <= 7U; ++depth) {
+        small.observe(depth, depth == 5U ? 1.0 : 2.0);
+        small.observe(depth, depth == 5U ? 1.0 : 2.0);
+    }
+    check(small.depth(7U) == 5U && small.depth(4U) == 3U, "small cohort picks the best observed depth within its cap", 6, 48);
+
+    strix::serve::BatchedProposalPrice medium;
+    check(medium.depth(2U) == 0U, "medium pricer starts with plain", 12, 48);
+    for (unsigned sample = 0; sample < 2U; ++sample) medium.observe(0U, 10.0);
+    check(medium.depth(2U) == 1U, "medium pricer tries one proposal", 12, 48);
+    for (unsigned sample = 0; sample < 2U; ++sample) medium.observe(1U, 9.99);
+    check(medium.depth(2U) == 2U, "medium pricer tries the second available proposal", 12, 48);
+    for (unsigned sample = 0; sample < 2U; ++sample) medium.observe(2U, 12.0);
+    check(medium.depth(2U) == 1U, "medium pricer keeps a strict win over plain without a minimum gain", 12, 48);
+
+    strix::serve::WideCohortAcceptance wide;
+    check(wide.depth(0.45) == 1U && wide.depth(0.44) == 0U, "wide acceptance threshold is inclusive", 64, 128);
+    for (unsigned round = 2U; round < strix::serve::WideLivePrice::first_backoff; ++round)
+        check(wide.depth(0.44) == 0U, "plain stays in effect during the acceptance backoff", 64, 64);
+    check(wide.depth(0.44) == 1U && wide.depth(0.46) == 1U, "same-width acceptance can recover after a probe", 64, 128);
 }
 
 void wide_operator_tiles() {

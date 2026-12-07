@@ -49,39 +49,34 @@ A lane the batch cannot run (sampled drafts, another kernel branch) drafts alone
 shared-execution witness records why (`draft_declines`). Use `STRIX_COHORT_DRAFT_BATCH=1` to
 request batched draft chains. `STRIX_MTP_DRAFT_BATCH=0|1` still decides every route.
 
-On the Qwen4-35B-A3B HIP shared HTTP cohort, `STRIX_SERVE_COHORT_REGIMES=on` forces
-the candidate policy for measurement. For the synthesized Qwen4 bundle, set
-`STRIX_MTP_PROFILE_DRAFT_DEPTH=adaptive` to admit the 2/4/8 verify windows required
-by the shared batched HTTP route. The same setting applies to the CLI bundle.
-The candidate offers batched MTP proposals at 2–8 greedy
-decode lanes (a round where no lane carries a draft pads each pending row into one
-shared pass of R2 windows, as at 9–16 lanes, instead of one serial forward per lane;
-its draft cap prices at least two rows per lane, so `STRIX_COHORT_STEP_ROWS=8` still
-offers one draft per lane at C8), batches one target token per lane at 9–16 lanes, and runs one target
-forward through all lanes at 17–64. In that forward, every operator finishes all its
-tiles before the next operator starts. Current HIP operator limits still apply
-(16 sessions or 32 physical R2 rows per tile), so a C64 forward can launch four tiles
-per operator. The R2 padding never becomes a committed token.
+Qwen4-35B-A3B HIP's tiled CLI and shared HTTP scheduler resolve speculation at
+the live greedy cohort width. For the synthesized bundle, use
+`STRIX_MTP_PROFILE_DRAFT_DEPTH=adaptive` to load the 2/4/8 verify owners.
 
-The wide policy uses 32-row steps and a 64-row joint budget at 17–32 live lanes,
-and 64-row steps and a 128-row joint budget at 33–64. A wide step can hold any
-sum within its cap. Member windows stay intact and still use the native
-chunk and tile limits. Setting `STRIX_SERVE_WIDE_VERIFY=1` also allows the
-selected wide regime to price up to four physical rows per live lane, including
-the anchor. This can require multiple joint passes. Supply separate `auto`
-costs for that lever value. The legacy caps and bins still apply at up to 16 lanes.
+| Live lanes | Target work |
+| --- | --- |
+| 1–8 | The batched drafter offers 3–7 proposals where the owners and request budget fit. C8 with three proposals per lane uses one 32-row verification pass. |
+| 9–24 | Compare zero, one and two proposals by observed cost per committed token. The physical owner budget is 48 rows. |
+| 25–64 | Offer one proposal per lane when rolling first-proposal acceptance reaches 0.45. Below that, run one target row per lane and periodically probe to detect recovery. At C64 a complete speculative round submits 128 physical rows. The target-only fallback runs 64 physical rows through the native one-row steps. |
 
-`STRIX_SERVE_COHORT_REGIMES=auto` uses `STRIX_SERVE_COHORT_REGIME_COSTS`, a comma-separated
-list of `width:incumbent_ns:candidate_ns` pairs. Supply conservative paired whole-decode
-costs per committed token for the same device, model, profile, context/workload and levers.
-Auto selects the candidate only if its cost is strictly lower at the exact live width.
-Unlisted widths and ties use the incumbent. This policy is opt-in in FAST and
-TURBO. Baseline, cohorts
-containing sampled or constrained requests, the explicit HIP packed-slots path,
-and plain cohorts that cannot bind every R2 window use the incumbent route.
-`STRIX_COHORT_TRACE_STEPS=1` shows the selected regime on the pass line.
-`STRIX_COHORT_WIDE_LOG=2` shows the operator tiles. The HTTP slot and context limits
-still come from memory admission.
+The default selects a regime after a tier and width have passed their identity
+or quality gate and the paired candidate cost is strictly lower. Populate
+`STRIX_SERVE_COHORT_REGIME_COSTS` with comma-separated
+`tier/width:incumbent_ns:candidate_ns` entries using `exact`, `fast` or `turbo`.
+Measure cost per committed token on the same model, device, route, workload,
+context, and configuration. Use the incumbent for unlisted widths and ties.
+The checkout ships without such qualification entries.
+
+Set `STRIX_SERVE_COHORT_REGIMES=on` for the measurement arm and `off` for the
+incumbent. Explicit `auto` also accepts legacy width-only costs for a trial.
+Baseline, sampled or constrained cohorts, and the explicit HIP packed-slot
+path use the incumbent route. The separate `STRIX_SERVE_WIDE_VERIFY` control
+selects the incumbent's wide verifier. Slot and context limits come from
+memory admission.
+
+`STRIX_COHORT_TRACE_STEPS=1` reports the regime, offered depth, proposed and
+accepted tokens, physical rows and pass count. `STRIX_COHORT_WIDE_LOG=2`
+reports the operator tiles and fallbacks within those passes.
 
 `STRIX_MTP_CONTINUATION=1` opts in to two alternating acceptance slots per session in
 greedy known-prefix windows, including served cohorts. The next draft reads the

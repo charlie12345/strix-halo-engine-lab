@@ -4567,6 +4567,9 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     if (phase_programs && co_forward && scored_rows >= width && std::ranges::any_of(run, samples_draft_window))
         verify_budget = std::min(verify_budget, scored_rows);
     if (!co_forward || phase_programs) verify_budget = backend_.limit_verify_rows(width, verify_budget);
+    const auto regime_lanes = (startup_trial || co_forward || !riders.empty()) ? std::span<const std::uint32_t>{}
+        : std::span<const std::uint32_t>(decode_ids);
+    verify_budget = backend_.decode_round_rows(regime_lanes, verify_budget);
     const auto spare = verify_budget > width ? verify_budget - width : 0U;
     // The adaptive policy reserves the anchors itself and buys depth within
     // the same spare rows, so it starts from the configured maximum.
@@ -4574,8 +4577,6 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     const bool fixed_serve = FixedServeDepth::applies(
         FixedServeDepth::active(static_cast<std::uint32_t>(width), config_.fixed_depth_rows), startup_trial != nullptr,
         wide_round, adaptive, batch_speculate, static_cast<std::uint32_t>(width), config_.exact_schedule);
-    const auto regime_lanes = (startup_trial || !riders.empty()) ? std::span<const std::uint32_t>{}
-        : std::span<const std::uint32_t>(decode_ids);
     auto draft_cap = std::min((adaptive && !full_round_price && !priced_depth) || model_round || fixed_serve
         ? config_.max_draft : std::min(config_.max_draft, backend_.draft_cap_by_width(regime_lanes,
             max_draft_for_live(config_, live_lanes))), spare);
@@ -4600,7 +4601,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         draft_cap = width == startup_trial->width && batch_speculate && prompt_rows == 0U && riders.empty()
             ? std::min({draft_cap, startup_trial->depth, spec::round_depth_limit(width, verify_budget, physical)}) : 0U;
     }
-    draft_cap = std::min(draft_cap, backend_.bind_decode_round(regime_lanes, draft_cap));
+    draft_cap = std::min(draft_cap, backend_.bind_decode_round(regime_lanes, draft_cap, spare));
+    const bool bound_depth = backend_.uses_bound_decode_depth();
     // The structural cap is final here; a price below may only pick a depth, or plain under the live loss guard
     // (speculation_grant.hpp). Wide rounds keep their measured wide decision: never floored.
     const auto fixed_cap = fixed_serve
@@ -4841,7 +4843,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         // an explicitly requested fixed served round (STRIX_SERVE_FIXED_DEPTH "1" or a program band). The engine's
         // own band keeps the trim it was measured with. A fixed wide round (STRIX_SERVE_FIXED_ROUND) pays its padded
         // bucket whole, so its lanes keep the full depth too (FixedSpecRound::keeps_full_depth), as does a shaped wide round.
-        if (!startup_trial && !(wide_round && shaped) && !FixedServeDepth::bypasses_trim(fixed_serve) &&
+        if (!bound_depth && !startup_trial && !(wide_round && shaped) && !FixedServeDepth::bypasses_trim(fixed_serve) &&
             !FixedSpecRound::keeps_full_depth(wide_round) && !l.request.selection &&
             spec::draft::forced_fixed_depth() == 0U)
             rooms[k] = lane_speculation.adaptive_draft.depth(rooms[k], live_lanes, l.adaptive_acceptance,
@@ -4981,7 +4983,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                         foreground_lanes, horizon, candidate.expected, live.plain_samples, live.steady_samples);
             }
         } else if (round_work) {
-            const auto passes = plan_cohort_passes(width, backend_.rows_per_forward()).count;
+            const auto passes = plan_cohort_passes(width, backend_.decode_rows_per_forward(regime_lanes)).count;
             work_plain_ms = frozen_work ? work_band.plain_ms : plain_round_work_ms(work_prior, width, passes);
             measured_choice = choose_round_work(*round_work, work_prior, width, passes, candidates,
                 !calibrated_round && !frozen_work && prompt_rows == 0U && round_work->advance_probe(),
@@ -5328,7 +5330,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         demands[k].remaining_tokens = static_cast<std::uint32_t>(left);
         demands[k].min_rows = 1;
         demands[k].max_rows = 1U + static_cast<std::uint32_t>(drafts.size());
-        if (adaptive || dynamic_depth || startup_trial) demands[k].min_rows = demands[k].max_rows;
+        if (bound_depth || adaptive || dynamic_depth || startup_trial) demands[k].min_rows = demands[k].max_rows;
         demands[k].accept = accept;
         demands[k].waited_ms = l.waited_ms;
     }

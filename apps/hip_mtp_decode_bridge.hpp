@@ -1747,7 +1747,14 @@ public:
     void lane_release(std::size_t index) {
         EngineCall call(engine_call_);
         auto& s = *slots_.at(index);
-        if (s.active) finish(s);
+        if (!s.active) return;
+        try {
+            if (!s.retired && s.pending.valid()) collect_final_state(s);
+        } catch (...) {
+            finish(s);
+            throw;
+        }
+        finish(s);
     }
     // Cohort route, image lanes: the lane's next KV row is below its override boundary (it verifies one row alone,
     // eager, under its own scope: HipMtpCohortBackend::max_window 1); false for text and once past the boundary.
@@ -2856,18 +2863,8 @@ private:
                 s.result.frame_cycles = fd->frame_cycles; s.result.frame_shadow = fd->cycles;
             }
         }
-        static const bool state_digest=strix::envcfg::flag("STRIX_PREFIX_CACHE_DIGEST", false);
-        static const bool final_digest=strix::envcfg::flag("STRIX_FINAL_STATE_DIGEST", false);
-        if((state_digest || final_digest) && s.parents->tiled.cache) {
-            if(s.window && s.window->pending_window()) s.window->flush_pending_window();
-            check_service(hipDeviceSynchronize(),"complete final committed state digest");
-            s.result.final_state_position=s.session->next_position;
-            s.result.final_state_digest=model_content_identity_hex((prefix_batch_cert_execution_mode(options_)?s.parents->tiled.cache->state_digest(s.session->next_position,s.runtime->next_source_position()):
-                s.parents->tiled.cache->state_digest(s.session->next_position)));
-            s.result.final_target_state_digest=model_content_identity_hex(s.parents->tiled.cache->state_digest(s.session->next_position,{},true));
-            static const bool components=strix::envcfg::flag("STRIX_PREFIX_CACHE_DIGEST_COMPONENTS", false);
-            if(components) s.result.final_state_components=s.parents->tiled.cache->component_digests(s.session->next_position);
-        }
+        collect_final_state(s);
+        static const bool state_digest = strix::envcfg::flag("STRIX_PREFIX_CACHE_DIGEST", false);
         if(state_digest && prefix_batch_cert_execution_mode(options_) && !s.request.constraint) {
             s.output_chain.complete(s.result.generated_tokens);
             if(!s.parents->tiled.cache) s.output_chain.fail("request final missing diagnostic state");
@@ -2891,6 +2888,21 @@ private:
         s.result.chosen_window_rows=s.chosen_rows;
         mtp_pool_finish_diagnostics(*s.parents,*s.runtime,*s.session,s.pending);
         finish(s);
+    }
+    void collect_final_state(Slot& s) {
+        static const bool state_digest = strix::envcfg::flag("STRIX_PREFIX_CACHE_DIGEST", false);
+        static const bool final_digest = strix::envcfg::flag("STRIX_FINAL_STATE_DIGEST", false);
+        if ((!state_digest && !final_digest) || !s.parents->tiled.cache) return;
+        if (s.window && s.window->pending_window()) s.window->flush_pending_window();
+        check_service(hipDeviceSynchronize(), "complete final committed state digest");
+        const auto position = s.session->next_position;
+        auto& cache = *s.parents->tiled.cache;
+        s.result.final_state_position = position;
+        s.result.final_state_digest = model_content_identity_hex(prefix_batch_cert_execution_mode(options_)
+            ? cache.state_digest(position, s.runtime->next_source_position()) : cache.state_digest(position));
+        s.result.final_target_state_digest = model_content_identity_hex(cache.state_digest(position, {}, true));
+        static const bool components = strix::envcfg::flag("STRIX_PREFIX_CACHE_DIGEST_COMPONENTS", false);
+        if (components) s.result.final_state_components = cache.component_digests(position);
     }
     bool diagnostic_failed(Slot& s) {
         if(!s.output_chain.error) return false;

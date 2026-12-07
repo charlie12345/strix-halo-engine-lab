@@ -138,6 +138,7 @@ struct HipMtpWindowVerifier::Impl {
         std::shared_ptr<void> greedy_partials,greedy_replies;
         std::shared_ptr<HipMtpDeviceAccept> device_accept;
         bool warmed=false; // first window of an owner pays one-time admission and first-touch costs
+        bool serial_equivalent=false;
     };
     std::shared_ptr<HipMtpTargetHidden> target;
     std::vector<Owner> owners; // ascending rows
@@ -388,12 +389,12 @@ struct HipMtpWindowVerifier::Impl {
                     "YaRN MTP verifier arithmetic is not serial equivalent; refused before mutation");
             if(target->model().rotary_identity().descriptor().mode()==RotaryMode::yarn)
                 std::fprintf(stderr,"mtp-window-arms %s\n",candidate->arithmetic_witness().c_str());
-            owners.push_back({candidate,{},candidate->logical_rows(),{},{},{},false});
+            owners.push_back({candidate,{},candidate->logical_rows(),{},{},{},false,candidate->policy_selection_admitted()});
         }
         window=owners.back().window;
         prefix=window->defers_state();
         packed_slot_owners=std::ranges::all_of(owners,[](const auto& owner) {
-            return owner.window->supports_empty_slot_commit() && owner.window->policy_selection_admitted();
+            return owner.window->supports_empty_slot_commit() && owner.serial_equivalent;
         });
         {
             // STRIX_MTP_WINDOW_COST=legacy: EMA cost estimates without re-probes (the D-022 behaviour before D-042).
@@ -734,6 +735,13 @@ bool HipMtpWindowVerifier::cohort_fits(const SerialSessionContext& session,std::
     const auto* owner=i.owner_of(rows);
     return i.prefix && !i.busy && !failed() && owner && i.fits(session,*owner,candidates,budget);
 }
+bool HipMtpWindowVerifier::cohort_prefix_fits(const SerialSessionContext& session,std::uint32_t rows,std::uint32_t active,
+    std::uint32_t budget) const {
+    auto& i=*impl_;
+    if(active==0U || active>rows || i.target->token_sampler()) return false;
+    const auto* owner=i.owner_of(rows);
+    return i.prefix && !i.busy && !failed() && owner && owner->serial_equivalent && i.fits(session,*owner,rows-1U,budget);
+}
 bool HipMtpWindowVerifier::cohort_slot_fits(const SerialSessionContext& session,std::uint32_t rows,
     std::uint32_t budget) const {
     const auto& i=*impl_;
@@ -857,7 +865,9 @@ std::shared_ptr<HipMtpWindowVerifier::CohortPass> HipMtpWindowVerifier::forward_
         const bool fits=q.slot_rows!=0U
             ? !q.transaction && q.slot_rows==q.candidates.size()+1U && q.slot_rows<=q.rows &&
                 q.verifier->cohort_slot_fits(session,q.rows,q.budget)
-            : owner && i.fits(session,*owner,std::max<std::size_t>(1U,q.candidates.size()),q.budget);
+            : q.active_rows && tiled_wide
+                ? q.active_rows==q.candidates.size()+1U && q.verifier->cohort_prefix_fits(session,q.rows,q.active_rows,q.budget)
+                : owner && i.fits(session,*owner,std::max<std::size_t>(1U,q.candidates.size()),q.budget);
         require(fits,"MTP cohort session owner does not fit");
         auto& p=prepared[a];p.impl=&i;p.owner=owner;
         for(const auto& pool:owner->captures)if(pool->ready_for_reuse()){p.capture=pool;break;}

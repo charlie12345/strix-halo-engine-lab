@@ -17,9 +17,14 @@
 #include "strix/spec/mtp/hip_mtp_greedy_runtime.hpp"
 #include "strix/spec/mtp/hip_mtp_window_verifier.hpp"
 #include "strix/serve/cohort_regimes.hpp"
+#include "strix/known_window_cohort.hpp"
+#include "strix/model_data/qwen4_35b_a3b.hpp"
+#include "strix/spec/draft/adaptive_draft.hpp"
 #include "strix/serve/packed_slot_cohort.hpp"
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -70,6 +75,34 @@ public:
         return rows;
     }
 
+    [[nodiscard]] static std::string_view regime_mode(const Options& options, std::string_view model_name) {
+        if (options.baseline || model_name != model_data::qwen4_35b_a3b::name ||
+            options.product_profile.profile == profile::Name::quality) return "off";
+        const char* value = strix::envcfg::text("STRIX_SERVE_COHORT_REGIMES");
+        return value ? value : "auto";
+    }
+
+    [[nodiscard]] static serve::CohortRegimes resolve_regimes(const Options& options, std::string_view model_name) {
+        const auto mode = regime_mode(options, model_name);
+        const char* costs = mode == "auto" ? strix::envcfg::text("STRIX_SERVE_COHORT_REGIME_COSTS") : nullptr;
+        const auto input = strix::envcfg::text("STRIX_SERVE_COHORT_REGIMES") ? mode
+            : mode == "auto" ? std::string_view{} : mode;
+        return serve::CohortRegimes::resolve(input, costs ? costs : "", options.product_profile.profile);
+    }
+
+    [[nodiscard]] serve::CohortConfig cohort_config(bool drafts, bool lane_spec) const {
+        serve::CohortConfig config;
+        config.context_draft = false;
+        config.max_draft = drafts ? kOwnerRows - 1U : 0U;
+        if (drafts)
+            config.max_draft_by_live = draft_rows_by_live(static_cast<std::uint32_t>(runner_.slots_capacity), wide_verify_);
+        config.price_mixed_rows = lane_spec;
+        config.prompt_slice = max_positions_;
+        config.prompt_share = 0;
+        config.trace_steps = trace();
+        return config;
+    }
+
     // The request's constraint (the HTTP layer's per-request MtpConstraintRow over the same ConstraintSelection as the
     // decoder's selection transaction), by request id; null = the request is not served with an in-pass selection.
     using ConstraintOf = std::function<std::shared_ptr<MtpConstraintRow>(std::uint64_t request_id)>;
@@ -100,7 +133,11 @@ public:
         const auto& slot = runner_.lane(lane);
         // An image lane below its override boundary verifies its pending row alone (forward_round), eager, under its scope.
         if (runner_.lane_image_bound(lane)) return 1U;
-        return slot.window ? std::min<std::uint32_t>(kOwnerRows, slot.window->logical_rows()) : 1U;
+        const auto rows = slot.window ? std::min<std::uint32_t>(kOwnerRows, slot.window->logical_rows()) : 1U;
+        if (regime_ == serve::CohortRegime::incumbent || !slot.greedy) return rows;
+        auto admitted = 1U;
+        for (auto owner = 2U; owner <= rows && fits_prefix(lane, owner, owner); owner *= 2U) admitted = owner;
+        return admitted;
     }
     // Image requests: the lane's image prompt by request id (traits carry kImageTrait; text requests make no call).
     void bind_lane(std::uint32_t lane, std::uint64_t request_id, std::span<const std::uint32_t> traits) override {
@@ -238,27 +275,53 @@ public:
         return st.decided[row];
     }
 
-    [[nodiscard]] std::uint32_t bind_decode_round(std::span<const std::uint32_t> lanes, std::uint32_t offered) override {
+    [[nodiscard]] std::uint32_t bind_decode_round(std::span<const std::uint32_t> lanes, std::uint32_t offered,
+                                                  std::uint32_t spare) override {
+        if (known_window_cohort_ab() && lanes.size() > 1U) ++known_window_cohort_cycle();
         regime_ = select_regime(lanes);
-        regime_lanes_ = lanes.size();
-        if (regime_ == serve::CohortRegime::incumbent || wide_drafts(regime_)) return offered;
-        if (regime_ != serve::CohortRegime::speculative) return 0U;
-        const auto width = static_cast<std::uint32_t>(lanes.size());
-        return std::min(offered, cohort_draft_rows_for_width(cohort_priced_budget(width), kOwnerRows, width));
+        regime_lanes_.clear();
+        if (regime_ == serve::CohortRegime::incumbent) return offered;
+        regime_lanes_.assign(lanes.begin(), lanes.end());
+        round_begin_ = std::chrono::steady_clock::now();
+        const auto width = static_cast<unsigned>(lanes.size());
+        auto cap = std::min({offered, spare / width, serve::CohortRegimes::draft_cap(regime_, width, 1.0)});
+        for (const auto lane : lanes) cap = std::min(cap, max_window(lane) - 1U);
+        round_acceptance_ = regime_ == serve::CohortRegime::wide ? acceptance(lanes) : 0.0;
+        offered_depth_ = regime_prices_.depth(regime_, width, cap, round_acceptance_);
+        price_shape_ = offered_depth_ == 0U;
+        return offered_depth_;
     }
 
     [[nodiscard]] std::uint32_t draft_cap_by_width(std::span<const std::uint32_t> lanes,
                                                    std::uint32_t incumbent) const override {
-        if (!wide_verify_ || lanes.size() <= serve::CohortRegimes::max_batched ||
-            !wide_drafts(select_regime(lanes))) return incumbent;
-        const auto& limits = cohort_width_limits(lanes.size());
-        return cohort_draft_rows_for_width(cohort_priced_rows(), kOwnerRows, static_cast<std::uint32_t>(lanes.size()),
-                                           limits.draft_rows_per_lane);
+        const auto regime = select_regime(lanes);
+        return regime == serve::CohortRegime::incumbent ? incumbent
+            : serve::CohortRegimes::draft_cap(regime, static_cast<unsigned>(lanes.size()), 1.0);
+    }
+
+    [[nodiscard]] std::uint32_t decode_round_rows(std::span<const std::uint32_t> lanes,
+                                                 std::uint32_t offered) const override {
+        const auto regime = select_regime(lanes);
+        return regime == serve::CohortRegime::incumbent ? offered
+            : std::min(offered, serve::CohortRegimes::row_budget(regime));
+    }
+
+    [[nodiscard]] std::uint32_t decode_rows_per_forward(std::span<const std::uint32_t> lanes) const override {
+        const auto regime = select_regime(lanes);
+        return regime == serve::CohortRegime::incumbent ? rows_per_forward()
+            : std::min(rows_per_round(), serve::CohortRegimes::row_budget(regime));
+    }
+
+    [[nodiscard]] bool uses_bound_decode_depth() const override {
+        return regime_ != serve::CohortRegime::incumbent;
     }
 
     [[nodiscard]] bool device_drafts() const override { return true; }
     void propose_round(std::span<const serve::CohortProposal> lanes) override {
         guarded("propose_round", [&] {
+            if (regime_ != serve::CohortRegime::incumbent)
+                price_shape_ = lanes.size() == regime_lanes_.size() &&
+                    std::ranges::all_of(lanes, [&](const auto& lane) { return lane.room == offered_depth_; });
             std::vector<Open> open;
             for (const auto& p : lanes) open.push_back({p.lane, p.room});
             draft(open);
@@ -319,8 +382,10 @@ public:
     }
 
 private:
-    [[nodiscard]] bool wide_drafts(serve::CohortRegime regime) const {
-        return wide_verify_ && regime == serve::CohortRegime::wide;
+    [[nodiscard]] double acceptance(std::span<const std::uint32_t> lanes) const {
+        double sum = 0.0;
+        for (const auto lane : lanes) sum += state_[lane].first_draft.rate();
+        return sum / static_cast<double>(lanes.size());
     }
 
     [[nodiscard]] serve::CohortRegime select_regime(std::span<const std::uint32_t> lanes) const {
@@ -328,8 +393,7 @@ private:
         if (candidate == serve::CohortRegime::incumbent || packed_) return serve::CohortRegime::incumbent;
         if (std::ranges::any_of(lanes, [&](std::uint32_t lane) {
                 const auto& st = state_[lane];
-                return st.sampler || st.selection ||
-                    (candidate != serve::CohortRegime::speculative && !fits_pending(lane));
+                return st.sampler || st.selection || runner_.lane_image_bound(lane) || !fits_pending(lane);
             })) return serve::CohortRegime::incumbent;
         return candidate;
     }
@@ -361,12 +425,12 @@ private:
     void commit_slots(std::span<const std::uint32_t> keep) { commit_round(keep, true); }
 
     void forward_round(std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top, bool packed) {
-        const auto regime = groups_.size() == regime_lanes_ ? regime_ : serve::CohortRegime::incumbent;
-        const bool plain_cohort = serve::cohort_regime_pads_plain(regime, groups_.size()) &&
-            std::ranges::all_of(groups_, [](const auto& group) { return group.rows == 1U; });
-        const bool wide = plain_cohort || (wide_verify_ && groups_.size() >= kWideMinLanes);
-        const bool tiled_wide = (plain_cohort && regime == serve::CohortRegime::wide) || wide_drafts(regime);
-        regime_lanes_ = 0U;
+        const auto same_lanes = std::ranges::equal(groups_, regime_lanes_, {}, &serve::CohortGroup::lane);
+        const auto regime = same_lanes ? regime_ : serve::CohortRegime::incumbent;
+        pass_regime_ = regime;
+        const bool tiled_wide = regime != serve::CohortRegime::incumbent;
+        const bool wide = tiled_wide || (wide_verify_ && groups_.size() >= kWideMinLanes);
+        regime_lanes_.clear();
         regime_ = serve::CohortRegime::incumbent;
         try {
             std::vector<Open> closed;
@@ -399,7 +463,8 @@ private:
                 // the private route's cohort window does. A sampled window's decoder keeps a prefix of the decided
                 // rows; a constrained window keeps every row its selection decides (the sealed receipt covers
                 // them), so its selection decides at most the decoder's rows (selection_rows, plan_pass).
-                const auto width = packed ? static_cast<std::size_t>(g.rows - 1U) : st.drafts.size();
+                const auto width = packed || regime != serve::CohortRegime::incumbent
+                    ? static_cast<std::size_t>(g.rows - 1U) : st.drafts.size();
                 st.candidates.assign(st.drafts.begin(), st.drafts.begin() + static_cast<std::ptrdiff_t>(width));
                 // An image lane below its override boundary: no shared window; its pending row verifies alone below.
                 const bool image_bound = runner_.lane_image_bound(g.lane);
@@ -415,7 +480,14 @@ private:
                 // An exact R2 owner can carry the pending row of a plain greedy lane.
                 // Its second input is padding and the scheduler can only keep row zero.
                 std::uint32_t owner = 0;
-                if (!packed && st.candidates.empty()) {
+                if (regime != serve::CohortRegime::incumbent) {
+                    // A plain wide row is a real one-row target step. In
+                    // particular, C64 plain never submits 64 padded R2 owners.
+                    if (g.rows == 1U && (regime == serve::CohortRegime::wide || groups_.size() == 1U)) continue;
+                    owner = cohort_owner_rows(g.rows, [&](std::uint32_t rows) {
+                        return fits_prefix(g.lane, rows, g.rows);
+                    });
+                } else if (!packed && st.candidates.empty()) {
                     if (image_bound || !wide || st.sampler || st.selection || !fits_pending(g.lane)) continue;
                     owner = 2U;
                 } else {
@@ -465,16 +537,16 @@ private:
             primary_owners_.clear();
             chunks_.clear();
             pass_chunks_.clear();
-            if (shared.empty()) return;
-            plan_pass(shared, owners, wide, packed, tiled_wide);
+            if (!shared.empty()) plan_pass(shared, owners, wide, packed, regime);
             if (trace()) {
-                const auto name = serve::cohort_regime_name(
-                    plain_cohort || tiled_wide || regime == serve::CohortRegime::speculative
-                        ? regime : serve::CohortRegime::incumbent);
-                std::fprintf(stderr, "cohort backend: pass lanes %zu forwards %zu chunks %zu solo %zu regime=%.*s\n",
-                             requests_.size(), std::max(pass_chunks_.size(), std::size_t{1}), chunks_.size(),
-                             groups_.size() - shared.size(), static_cast<int>(name.size()), name.data());
+                const auto name = serve::cohort_regime_name(regime);
+                std::fprintf(stderr, "cohort backend: pass lanes %zu forwards %u chunks %zu solo %zu "
+                             "rows=%zu physical=%u peak=%u regime=%.*s\n",
+                             requests_.size(), verify_work_.passes, chunks_.size(), groups_.size() - shared.size(),
+                             tokens.size(), verify_work_.physical_rows, verify_work_.max_pass_rows,
+                             static_cast<int>(name.size()), name.data());
             }
+            if (shared.empty()) return;
             pass_ = HipMtpWindowVerifier::forward_cohort(requests_, primaries_, chunks_, pass_chunks_, tiled_wide);
             for (std::size_t a = 0; a < requests_.size(); ++a) {
                 const auto i = request_group_[a];
@@ -543,6 +615,7 @@ private:
                 publish(lane, slot.greedy->finish_cycle(slot.pending, std::move(*solo_[i]), max_positions_, {}), last);
             }
             solo_.clear();
+            observe_regime(accept);
             step_ = false;
         } catch (...) {
             report("commit");
@@ -564,6 +637,7 @@ public:
         st.selected = 0;
         st.refusal.clear();
         st.image.reset();
+        st.first_draft = {};
         if (trace()) std::fprintf(stderr, "cohort backend: lane %u release\n", lane);
         runner_.lane_release(lane);
     }
@@ -575,6 +649,7 @@ private:
     struct Lane {
         std::vector<std::uint32_t> prompt;          // slices collected until the whole prompt
         bool open = false;                          // a draft cycle is open (drafted, not yet verified)
+        spec::DraftAcceptance first_draft;
         std::vector<std::uint32_t> drafts;          // the cycle's drafted candidates
         std::vector<float> probabilities;           // their draft probabilities
         std::vector<std::uint32_t> candidates;      // the rows the decoder verifies (a prefix of drafts)
@@ -594,7 +669,7 @@ private:
     // (cohort_chunk_plan); a wider pass bins the lanes into cohort steps of cohort_step_rows() rows (16 by default,
     // strix::cohort_step_plan, rows descending), each chunk of two or more on an idle 8-row owner, any other chunk alone.
     void plan_pass(const std::vector<std::size_t>& shared, const std::vector<std::uint32_t>& owners,
-                   bool wide, bool packed, bool tiled_wide) {
+                   bool wide, bool packed, serve::CohortRegime regime) {
         const auto add = [&](std::size_t k, std::uint32_t rows) {
             const auto i = shared[k];
             const auto lane = groups_[i].lane;
@@ -621,8 +696,8 @@ private:
         std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) { return owners[a] > owners[b]; });
         std::vector<std::uint32_t> rows;
         for (const auto k : order) rows.push_back(owners[k]);
-        const auto& limits = cohort_width_limits(groups_.size());
-        const auto budget = tiled_wide ? limits.joint_rows
+        const bool tiled_wide = regime != serve::CohortRegime::incumbent;
+        const auto budget = tiled_wide ? serve::CohortRegimes::row_budget(regime)
             : wide ? kWideRows : std::max(cohort_joint_rows(), 2U * static_cast<std::uint32_t>(shared.size()));
         std::uint32_t shared_rows = 0;
         for (const auto& group : cohort_budget_groups(rows, budget)) {
@@ -645,10 +720,11 @@ private:
                     const auto window = runner_.lane(groups_[shared[g[0]]].lane).greedy->window_verifier()->owner_with_rows(g_rows[0]);
                     wide_rows_complete_ = window && window->cohort_wide_rows_complete();
                 }
+                const auto step_rows = tiled_wide ? kOwnerRows : cohort_plan_step_rows(*wide_rows_complete_, kOwnerRows);
                 const auto steps = cohort_step_chunks<HipKnownPrefixWindow>(
-                    g_rows, cohort_plan_step_rows(*wide_rows_complete_, kOwnerRows), kOwnerRows, [&](std::size_t k, std::uint32_t n) {
+                    g_rows, step_rows, kOwnerRows, [&](std::size_t k, std::uint32_t n) {
                         return runner_.lane(groups_[shared[g[k]]].lane).greedy->window_verifier()->owner_with_rows(n);
-                    }, tiled_wide ? limits.step_rows : 0U);
+                    }, tiled_wide ? budget : 0U);
                 for (const auto& step : steps) {
                     if (step.primary) {
                         primaries_.push_back(step.primary.get());
@@ -705,13 +781,40 @@ private:
                       : verifier->cohort_fits(session, rows, state_[lane].candidates.size(), max_positions_);
     }
     [[nodiscard]] bool fits_pending(std::uint32_t lane) const {
+        return fits_prefix(lane, 2U, 1U);
+    }
+
+    [[nodiscard]] bool fits_prefix(std::uint32_t lane, std::uint32_t rows, std::uint32_t active) const {
         const auto& slot = runner_.lane(lane);
         const auto* verifier = slot.greedy ? slot.greedy->window_verifier() : nullptr;
-        // Fit the physical R2 owner with one placeholder candidate. No
-        // proposal or second output is exposed to the cohort decoder.
-        if (!verifier || !verifier->cohort_fits(slot.greedy->target_session(), 2U, 1U, max_positions_)) return false;
-        const auto owner = verifier->owner_with_rows(2U);
-        return owner && owner->policy_selection_admitted();
+        return verifier && verifier->cohort_prefix_fits(slot.greedy->target_session(), rows, active, max_positions_);
+    }
+
+    void observe_regime(std::span<const std::uint32_t> keep) {
+        if (pass_regime_ == serve::CohortRegime::incumbent) return;
+        std::uint32_t accepted = 0U, committed = 0U, proposed = 0U;
+        bool clean = price_shape_ && verify_work_.passes == 1U;
+        for (std::size_t i = 0; i < groups_.size(); ++i) {
+            proposed += groups_[i].rows - 1U;
+            clean &= keep[i] != 0U;
+            if (keep[i] == 0U) continue;
+            committed += keep[i];
+            accepted += keep[i] - 1U;
+            if (groups_[i].rows > 1U)
+                state_[groups_[i].lane].first_draft.observe(1U, keep[i] > 1U ? 1U : 0U);
+        }
+        if (clean && committed != 0U && pass_regime_ != serve::CohortRegime::wide) {
+            const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - round_begin_).count();
+            regime_prices_.observe(pass_regime_, groups_.size(), offered_depth_, ms / committed);
+        }
+        if (trace()) {
+            const auto name = serve::cohort_regime_name(pass_regime_);
+            std::fprintf(stderr, "strix-cohort-regime/v1 regime=%.*s width=%zu depth=%u proposed=%u accepted=%u "
+                         "committed=%u passes=%u physical_rows=%u alpha=%.3f parity=%llu\n",
+                         static_cast<int>(name.size()), name.data(), groups_.size(), offered_depth_, proposed, accepted,
+                         committed, verify_work_.passes, verify_work_.physical_rows, round_acceptance_,
+                         static_cast<unsigned long long>(known_window_cohort_cycle() & 1U));
+        }
     }
 
     // One cohort draft phase for these lanes: each opens a cycle with at most `room` drafts.
@@ -731,7 +834,7 @@ private:
             cap = std::max(cap, room + 1U);
         }
         if (members_.empty()) return;
-        const bool full_batch = full_draft_round_ || regime_ == serve::CohortRegime::speculative;
+        const bool full_batch = full_draft_round_ || regime_ != serve::CohortRegime::incumbent;
         const auto open = hip_mtp_greedy_cohort_draft(members_, cap, nullptr, full_batch && cap > 1U);
         for (std::size_t m = 0; m < members_.size(); ++m) {
             auto& st = state_[members_[m].slot];
@@ -821,7 +924,7 @@ private:
     bool full_draft_round_;
     serve::CohortRegimes regimes_;
     serve::CohortRegime regime_ = serve::CohortRegime::incumbent;
-    std::size_t regime_lanes_ = 0U;
+    std::vector<std::uint32_t> regime_lanes_;
     std::vector<Lane> state_;
     std::vector<serve::CohortGroup> groups_;
     std::vector<std::uint32_t> first_row_;
@@ -842,6 +945,12 @@ private:
     bool packed_pending_ = false;
     bool packed_receipt_ = false;
     std::optional<bool> wide_rows_complete_;  // the lanes' windows run every chunk-shared family wide (plan_pass)
+    serve::CohortRegime pass_regime_ = serve::CohortRegime::incumbent;
+    serve::CohortRegimePlanner regime_prices_;
+    std::chrono::steady_clock::time_point round_begin_{};
+    double round_acceptance_ = 0.0;
+    std::uint32_t offered_depth_ = 0U;
+    bool price_shape_ = false;
 };
 
 }  // namespace strix::decode_cli

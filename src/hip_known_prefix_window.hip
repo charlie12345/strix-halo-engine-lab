@@ -2195,7 +2195,8 @@ struct HipKnownPrefixWindow::Impl {
         for (std::size_t f = 0; f < families.size(); ++f) if (family == families[f]) return (listed >> f & 1U) != 0U;
         return false;
     }
-    static bool cohort_wide_step(std::size_t i, std::span<CohortMember> members, bool all_chunked, bool round_union) {
+    static bool cohort_wide_step(std::size_t i, std::span<CohortMember> members, bool all_chunked, bool round_union,
+                                 std::uint32_t row_limit) {
         const auto mode = members[0].impl->window.mode[i];
         const bool shared=mode==KnownWindowStepMode::shared_rows || mode==KnownWindowStepMode::r2_shared_q8;
         std::uint32_t total = 0;
@@ -2210,7 +2211,7 @@ struct HipKnownPrefixWindow::Impl {
         // Sessions above the launchers' segment tables would throw mid-cohort (the 9-session stall): such a step
         // runs per chunk instead.
         if (members.size() > kCohortOperatorMaxSessions || total < 9U ||
-            total > cohort_width_limits(members.size()).joint_rows) return false;
+            total > row_limit) return false;
         static const bool joint=strix::envcfg::flag("STRIX_MTP_BATCH_JOINT", false);
         switch (mode) {
         case KnownWindowStepMode::moe_route_rows:
@@ -2283,7 +2284,8 @@ struct HipKnownPrefixWindow::Impl {
     }
     // Expert rows from all chunks share one CSR, including small rounds split
     // by window shape or by the availability of an idle primary.
-    static std::optional<serve::CohortRowOrder> cohort_round_union(std::span<CohortMember> members, std::size_t chunks) {
+    static std::optional<serve::CohortRowOrder> cohort_round_union(std::span<CohortMember> members, std::size_t chunks,
+                                                                 std::uint32_t row_limit) {
         if (!cohort_grouped_moe_enabled() || !cohort_wide_enabled("moe") || members.size() > kCohortOperatorMaxSessions) return {};
         if (members.size() < 2U) return {};
         const auto& lead = members.front().impl->routed_config;
@@ -2300,7 +2302,7 @@ struct HipKnownPrefixWindow::Impl {
             windows[k] = {rows, m.active_rows ? m.active_rows : rows};
             total += rows;
         }
-        if (!moe_core::decode_cohort_union_rows(total, cohort_width_limits(members.size()).joint_rows) ||
+        if (!moe_core::decode_cohort_union_rows(total, row_limit) ||
             (!exact && total <= 8U && chunks <= 1U)) return {};
         return serve::plan_cohort_row_order(std::span(windows).first(members.size()));
     }
@@ -2548,7 +2550,7 @@ struct HipKnownPrefixWindow::Impl {
                 row_counts.push_back(rows);
             }
             const auto ranges = serve::plan_cohort_operator_tiles(sizes, row_counts, members.size(),
-                cohort_width_limits(members.size()).joint_rows);
+                kCohortOperatorMaxRows);
             split.reserve(ranges.size());
             for (const auto& range : ranges)
                 split.push_back({range.first_chunk, range.first_chunk + range.chunks,
@@ -2569,7 +2571,10 @@ struct HipKnownPrefixWindow::Impl {
         std::vector<char> primary_launched(chunks.size(), 0), union_ran(chunks.size(), 0);
         try {
             for (auto& chunk : chunks) if (chunk.primary) chunk.primary->validate_metadata();
-            for (auto& tile : tiles) tile.union_order = cohort_round_union(tile.members, tile.end_chunk - tile.first_chunk);
+            for (auto& tile : tiles) {
+                const auto row_limit = tiled_wide ? kCohortOperatorMaxRows : cohort_width_limits(tile.members.size()).joint_rows;
+                tile.union_order = cohort_round_union(tile.members, tile.end_chunk - tile.first_chunk, row_limit);
+            }
             for (auto& chunk : chunks) for (auto& m : chunk.members) {
                 auto& self = *m.impl;
                 self.validate_metadata();
@@ -2658,8 +2663,11 @@ struct HipKnownPrefixWindow::Impl {
                 }
                 for (auto& tile : tiles) {
                     const bool wide_launched = [&] {
+                        const auto row_limit = tiled_wide ? kCohortOperatorMaxRows :
+                            cohort_width_limits(tile.members.size()).joint_rows;
                         if ((tile.end_chunk - tile.first_chunk <= 1U && cohort_step_rows() != 16U) ||
-                            !cohort_wide_step(i, tile.members, tile.all_chunked, tile.union_order.has_value())) return false;
+                            !cohort_wide_step(i, tile.members, tile.all_chunked, tile.union_order.has_value(), row_limit))
+                            return false;
                         const HipLaunchScope active(tile.lead().scope);
                         return launch_cohort_wide(i, tile.members, tile.union_order);
                     }();

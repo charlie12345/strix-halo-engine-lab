@@ -159,6 +159,9 @@ public:
                                        std::uint32_t budget) const;
     [[nodiscard]] bool cohort_fits(const SerialSessionContext&,std::uint32_t rows,std::size_t candidates,
         std::uint32_t output_budget) const;
+    // Greedy grouped verification may keep a shorter prefix of a padded owner.
+    [[nodiscard]] bool cohort_prefix_fits(const SerialSessionContext&,std::uint32_t rows,std::uint32_t active,
+        std::uint32_t output_budget) const;
     [[nodiscard]] std::shared_ptr<HipKnownPrefixWindow> owner_with_rows(std::uint32_t rows) const;
     // Verifies the drafts of several sessions with one cohort window
     // (HipKnownPrefixWindow::execute_mtp_cohort) on primary, an idle owner of the requests' total

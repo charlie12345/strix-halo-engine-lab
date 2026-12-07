@@ -254,8 +254,10 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
     // same per-row arithmetic). The MTP tap (last MLP injection) is observed on every row, so the default cones the
     // final mix only (the one step the product route can cone).
     const bool final_cone=strix::qpf2k::long_context_item_enabled("STRIX_PREFILL_FINAL_CONE");
-    // "2" (opt-in): every trailing stateless unobserved step, not only the final mix.
-    static const bool cone_tail=[]{const char* v=::strix::levers::raw("STRIX_PREFILL_FINAL_CONE");return v&&v[0]=='2'&&!v[1];}();
+    // Default (unset) and "2": every trailing stateless unobserved step (8K TURBO: steps [357,365) instead of [364,365),
+    // logits identical, measured faster); "1": the final mix only. An MTP tap or a detaching prefill step hook still
+    // stops the cone at the final mix (loop below).
+    static const bool cone_tail=[]{const char* v=::strix::levers::raw("STRIX_PREFILL_FINAL_CONE");return !v||!v[0]||(v[0]=='2'&&!v[1]);}();
     std::size_t cone_from=steps;std::uint32_t cone_first=0;
     if(final_cone&&!headless&&!result.logit_row_indices.empty()&&steps>=2U&&!hooks.preflight_only&&!current_execution_telemetry()) {
         // The coned steps keep their full-T entry (its arithmetic can differ from the 8-row tile's) on the last

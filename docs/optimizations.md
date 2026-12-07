@@ -1873,7 +1873,9 @@ A headless tiled block already stops after its last state-writing step, the last
 
 ### Final-block cone: final hyper mix on the trailing rows only
 
-**Engine:** `qwen`. **Control:** `STRIX_PREFILL_FINAL_CONE`. **Default:** 1.
+**Engine:** `qwen`. **Control:** `STRIX_PREFILL_FINAL_CONE`. **Default:** 2.
+
+Unset (= 2) cones every trailing step that touches no session state and no step observer reads (8K: the last layer's routed MoE, shared expert and mixes, steps [357,365) instead of [364,365)); `=1` cones the final mix only, `=0` runs every row. An MTP tap or a detaching prefill step hook (`STRIX_QPF2K_SCHED` bits 1 or 64) keeps the cone to the final mix. Tail cone vs final mix only (`=1`), Qwen4 8K TURBO single node, three alternating pairs: 2,724.7 / 2,725.0 / 2,715.2 ms (`=1`) vs 2,698.8 / 2,684.2 / 2,683.2 ms (default), mean -33 ms, prefill logits byte-identical.
 
 The final block of a prompt keeps its head, and the head runs only on the logit rows (the last row). The final hyper mix before it feeds nothing else, so it now runs on the trailing rows only, through the same full-T entry and therefore with the same per-row arithmetic. The last layer's MoE and MLP injection are not coned: the MTP predictor builds one cache row from the tap of every prompt row.
 

@@ -3063,7 +3063,11 @@ struct HipKnownPrefixWindow::Impl {
                     const auto detached_before=prefill_detached_shared;
                     const auto late_before=prefill_late_launched,fallback_before=prefill_late_fallback;
                     const auto deferred_before=deferred_blocks,checked_before=deferred_checked;
-                    hooks.prefill_step=[this](std::size_t i,std::span<const ExecutionDispatchContext> rows){return prefill_schedule_step(i,rows);};
+                    // The step hook only when a bit can detach a step (1, 64): without them prefill_schedule_step takes no
+                    // step and its joins have nothing pending, and an installed hook keeps the final-block cone to the
+                    // final mix (known_prefix_prefill_runtime.cpp, STRIX_PREFILL_FINAL_CONE=2).
+                    if(prefill_schedule()&65U)
+                        hooks.prefill_step=[this](std::size_t i,std::span<const ExecutionDispatchContext> rows){return prefill_schedule_step(i,rows);};
                     if(prefill_observed)
                         hooks.after_step=[this,inner=hooks.after_step](std::size_t i,const std::function<ExecutionDispatchContext(std::uint32_t)>& row){
                             prefill_observe(i,row,inner);};

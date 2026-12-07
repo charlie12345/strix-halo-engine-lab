@@ -41,7 +41,9 @@ __global__ void exact_rows_summary_kernel(const std::uint32_t* offsets, const st
 // Gate/up of the window's (row, slot) pairs grouped by touched expert: blockIdx.y = touched expert index, z = role
 // (gate, up), one output row per wave; the expert's pairs in list order through the wave-rows leaf chains + virtual256_tree, the serial per-row
 // arithmetic, so each weight row is read from DRAM once per window and the later pairs hit the cache.
-template <WeightKind Kind, template <class> class Addr, bool StageH32 = false>
+// Ahead > 0: the loads-ahead trait of the wave-rows leaves (hip_moe_wave_rows.inc) per pair: Ahead chunks issued, then
+// applied in order (same bits); the launch admits it for whole 256-feature chunks of a wave_ahead_kind.
+template <WeightKind Kind, template <class> class Addr, bool StageH32 = false, unsigned Ahead = 0U>
 __global__ __launch_bounds__(256) void exact_rows_gate_up_kernel(
     Addr<const std::conditional_t<StageH32, float, std::uint16_t>> input, std::uint32_t top_k,
     const void* gate, const void* up, std::uint32_t input_width, std::uint32_t output_width, const std::uint32_t* touched_list,
@@ -60,6 +62,23 @@ __global__ __launch_bounds__(256) void exact_rows_gate_up_kernel(
         const auto* in = input.at(p / top_k, 0U);
         const std::uint64_t rows[1] = {row};
         float partial[1][8] = {};
+        if constexpr (Ahead > 0U) {
+            static_assert(!StageH32 && wave_ahead_kind<Kind>);
+            const auto chunks = input_width / 256U;
+            for (std::uint32_t base = 0; base < chunks; base += Ahead) {
+                WaveRawChunk<Kind, std::uint16_t> raw[Ahead];
+#pragma unroll
+                for (unsigned c = 0; c < Ahead; ++c)
+                    wave_raw_load<Kind>(in, weights, input_width, row, 256U * min(base + c, chunks - 1U), lane, raw[c]);
+                __builtin_amdgcn_sched_barrier(0);  // every load of the group before the first FMA
+#pragma unroll
+                for (unsigned c = 0; c < Ahead; ++c)
+                    if (base + c < chunks) wave_raw_apply<Kind>(raw[c], lane, partial[0]);
+            }
+            wave_reduce_expert<Kind>(partial[0], lane);
+            if (lane == 0U) slots.at(p / top_k, p % top_k)[role * output_width + out] = partial[0][0];
+            continue;
+        }
         // wave_rows_gate_up_kernel's leaf loop at Rows = 1 (wave_block_chunk / load_weight, the same chains).
         for (std::uint32_t chunk = 0; chunk < input_width; chunk += 256U) {
             if (wave_block_chunk<Kind, StageH32>(in, weights, input_width, rows, chunk, lane, partial)) continue;
@@ -85,7 +104,7 @@ constexpr std::uint32_t exact_down_band_rows(std::uint32_t active, std::uint32_t
 // wave_rows_down_accumulate_kernel<1>'s leaf chains + tree, so each down weight row is read from DRAM once per window
 // and the later pairs hit the cache. The dots wait in LDS; then each row's chain current = current + dot_s * w_s runs
 // over its slots in slot order from +0 and is stored once: the serial kernel's per-row values, one launch per window.
-template <WeightKind Kind, template <class> class Addr, bool StageH32 = false>
+template <WeightKind Kind, template <class> class Addr, bool StageH32 = false, unsigned Ahead = 0U>
 __global__ __launch_bounds__(256) void exact_rows_down_kernel(Addr<const float> slots,
     Addr<const float> route_weights, std::uint32_t top_k, const void* weights, std::uint32_t intermediate_size,
     std::uint32_t hidden_size, const std::uint32_t* touched_list, const q51_known_rows::Summary* summary,
@@ -109,6 +128,23 @@ __global__ __launch_bounds__(256) void exact_rows_down_kernel(Addr<const float> 
             if (p < pair_begin || p >= pair_end) continue;
             const float* intermediate = slots.at(p / top_k, 0U) + 2ULL * (p % top_k) * intermediate_size;
             float partial[1][8] = {};
+            if constexpr (Ahead > 0U) {  // loads-ahead trait (exact_rows_gate_up_kernel), same bits
+                static_assert(!StageH32 && wave_ahead_kind<Kind>);
+                const auto chunks = intermediate_size / 256U;
+                for (std::uint32_t base = 0; base < chunks; base += Ahead) {
+                    WaveRawChunk<Kind, float> raw[Ahead];
+#pragma unroll
+                    for (unsigned c = 0; c < Ahead; ++c)
+                        wave_raw_load<Kind>(intermediate, weights, intermediate_size, rows[0], 256U * min(base + c, chunks - 1U), lane, raw[c]);
+                    __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+                    for (unsigned c = 0; c < Ahead; ++c)
+                        if (base + c < chunks) wave_raw_apply<Kind>(raw[c], lane, partial[0]);
+                }
+                wave_reduce_expert<Kind>(partial[0], lane);
+                if (lane == 0U) dots[p - pair_begin] = partial[0][0];
+                continue;
+            }
             for (std::uint32_t chunk = 0; chunk < intermediate_size; chunk += 256U) {
                 if (wave_block_chunk<Kind, StageH32>(intermediate, weights, intermediate_size, rows, chunk, lane, partial)) continue;
 #pragma unroll

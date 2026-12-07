@@ -3972,7 +3972,12 @@ void exact_known_rows_enqueue(const HipMoeExpertsLauncherConfig& config, const E
     STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_rows_gate_up_kernel<WeightKind::kind_name, Addr, stage_value>), \
         gate_up_grid, dim3(kThreads), 0, stream, input_view, K, x.gate, x.up, H, I, counts, summary, offsets, pairs, \
         x.slots, status)
-    switch (x.gate_kind) {
+    // Loads-ahead trait (same bits): Q4_K gate/up of whole 256-feature chunks.
+    const bool ahead_gate_up = wave_rows_ahead_enabled() && x.gate_kind == WeightKind::q4_k && H % 256U == 0U;
+    if (ahead_gate_up)
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_rows_gate_up_kernel<WeightKind::q4_k, Addr, false, kWaveRowsAhead>),
+            gate_up_grid, dim3(kThreads), 0, stream, x.hidden, K, x.gate, x.up, H, I, counts, summary, offsets, pairs, x.slots, status);
+    else switch (x.gate_kind) {
     case WeightKind::q4_k: STRIX_EXACT_GATE_UP(q4_k, x.hidden, false); break;
     case WeightKind::q5_k: STRIX_EXACT_GATE_UP(q5_k, x.hidden, false); break;
     case WeightKind::q8_0: STRIX_EXACT_GATE_UP(q8_0, x.hidden, false); break;
@@ -4005,7 +4010,19 @@ void exact_known_rows_enqueue(const HipMoeExpertsLauncherConfig& config, const E
     STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_rows_down_kernel<WeightKind::kind_name, Addr, stage_value>), \
         down_grid, dim3(kThreads), dot_bytes, stream, exact_read_view(x.slots), x.weights, K, x.down, I, H, \
         counts, summary, offsets, pairs, active, band, x.accumulation, status)
-    switch (x.down_kind) {
+    // Loads-ahead trait (same bits): Q5_1 / Q4_K down of whole 256-feature chunks, two chunks per group (I = 512).
+    constexpr unsigned kExactDownAhead = 2U;
+    const bool ahead_down = wave_rows_ahead_enabled() && I % 256U == 0U &&
+        (x.down_kind == WeightKind::q5_1 || x.down_kind == WeightKind::q4_k);
+    if (ahead_down && x.down_kind == WeightKind::q5_1)
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_rows_down_kernel<WeightKind::q5_1, Addr, false, kExactDownAhead>),
+            down_grid, dim3(kThreads), dot_bytes, stream, exact_read_view(x.slots), x.weights, K, x.down, I, H,
+            counts, summary, offsets, pairs, active, band, x.accumulation, status);
+    else if (ahead_down)
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_rows_down_kernel<WeightKind::q4_k, Addr, false, kExactDownAhead>),
+            down_grid, dim3(kThreads), dot_bytes, stream, exact_read_view(x.slots), x.weights, K, x.down, I, H,
+            counts, summary, offsets, pairs, active, band, x.accumulation, status);
+    else switch (x.down_kind) {
     case WeightKind::q5_1: STRIX_EXACT_GROUPED_DOWN(q5_1, false); break;
     case WeightKind::q8_0: STRIX_EXACT_GROUPED_DOWN(q8_0, false); break;
     case WeightKind::q4_k: STRIX_EXACT_GROUPED_DOWN(q4_k, false); break;

@@ -1362,10 +1362,8 @@ static int run_decode_entry(
          (options.product_profile.profile != strix::profile::Name::fast &&
           options.product_profile.profile != strix::profile::Name::turbo)))
         throw std::invalid_argument("STRIX_QWEN_PAIR_NATIVE_TAIL requires a FAST or TURBO pair executor");
-    const auto h32_tier_admitted = [&] {
-        return options.product_profile.profile == strix::profile::Name::fast ||
-            options.product_profile.profile == strix::profile::Name::turbo;
-    };
+    // H32 IQ4_NL is a TURBO pack (catalog turbo:h32-iq4-nl-v1) until its gate v2 receipt admits FAST.
+    const auto h32_tier_admitted = [&] { return options.product_profile.profile == strix::profile::Name::turbo; };
     if (options.print_model_graph || options.print_plan) {
         auto weights = strix::qwen_fused::read_model_header(options.model_path);
         strix::qwen::q8_planes4::admit(weights);

@@ -992,11 +992,22 @@ int main() try {
             };
             const auto cli = resolve(prompt);
             const auto served = resolve(server);
-            const auto expected = tier == "exact" ? KnownPrefillMoeRows::tiled : KnownPrefillMoeRows::grouped;
+            // Default: TURBO only (H32 WMMA is ungated in FAST); FAST takes the envelope on the explicit request.
+            const auto expected = tier == "turbo" ? KnownPrefillMoeRows::grouped : KnownPrefillMoeRows::tiled;
             expect(dispatch(cli.options) == expected && dispatch(served.options) == expected &&
                 cli.options.known_prefix_expert_union == (tier != "exact") &&
                 served.options.known_prefix_expert_union == (tier != "exact"),
-                "native H32 CLI/HTTP selects the full prefill entry without block-GEMV scratch for " + std::string(tier));
+                "native H32 CLI/HTTP selects the full prefill entry without block-GEMV scratch by default only in " +
+                std::string(tier) + " == turbo");
+            if (tier == "fast") {
+                auto asked = prompt;
+                asked.prompt_moe_wmma_request = true;
+                auto asked_served = server;
+                asked_served.prompt_moe_wmma_request = true;
+                expect(dispatch(resolve(asked).options) == KnownPrefillMoeRows::grouped &&
+                    dispatch(resolve(asked_served).options) == KnownPrefillMoeRows::grouped,
+                    "FAST native H32 takes the WMMA envelope on the explicit request");
+            }
 
             prompt.prompt_moe_wmma_request = false;
             server.prefill_exact_fp16 = true;

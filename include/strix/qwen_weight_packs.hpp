@@ -264,9 +264,9 @@ inline weight_pack::Admission admit_qwen4_pack(const gguf::FileInfo& info) {
 }
 // Early HIP packs predate the basis metadata. Type 201 identified v1 in those
 // files. A declared basis must always be understood.
-inline void require_qwen4_h32_pack(const gguf::FileInfo& info, bool fast_or_turbo) {
+inline void require_qwen4_h32_pack(const gguf::FileInfo& info, bool turbo) {
     if (!has_h32_experts(info)) return;
-    if (!fast_or_turbo) throw std::invalid_argument("HIP H32 IQ4_NL experts require --profile fast or --profile turbo");
+    if (!turbo) throw std::invalid_argument("H32 IQ4_NL experts require --profile turbo");
     const auto* basis = info.find_metadata(moe_core::h32::metadata_key);
     if (basis && (basis->type != gguf::ValueType::string || basis->string_value != moe_core::h32::version))
         throw std::invalid_argument("H32 IQ4_NL has an unsupported strix.expert_basis version");

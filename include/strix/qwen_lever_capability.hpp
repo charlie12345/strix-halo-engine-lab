@@ -109,6 +109,14 @@ enum class Tier : std::uint8_t { exact, quality, fast, turbo };
 [[nodiscard]] constexpr bool prompt_moe_wmma(bool requested, bool grouped_moe, Tier tier) noexcept {
     return requested && grouped_moe && (tier == Tier::fast || tier == Tier::turbo);
 }
+// Which expert files take the grouped prompt MoE. moe-wave-rows is a decode-step form (one wave per output row,
+// bitwise the block GEMV): the known prefill window runs its prompt rows on the grouped chain and keeps wave rows for
+// the decode step only (it drops wave_rows where the prefill plan binds the grouped workspace), so a K-quant / GSQ /
+// Q8 expert file groups with or without the decode lever. H32 joins the grouped prompt only with the WMMA envelope,
+// and its per-token fallback is the wave-rows step, so the H32 union also needs moe-wave-rows.
+[[nodiscard]] constexpr bool prompt_grouped_moe_kind(bool h32, bool tier_admits_wmma, bool moe_wave_rows) noexcept {
+    return h32 ? tier_admits_wmma && moe_wave_rows : true;
+}
 // STRIX_QWEN_PROMPT_MOE_WMMA: 1 = on, 0 = off, unset/empty = the regime auto-select below. Any other value is refused.
 [[nodiscard]] inline std::optional<bool> parse_prompt_moe_wmma_switch(const char* value) {
     if (!value || !*value) return std::nullopt;

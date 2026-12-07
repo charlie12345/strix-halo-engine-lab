@@ -4859,9 +4859,9 @@ inline OptimizationProfileResolution resolve_capability_profile(
             qwen_lever::prompt_moe_wmma_auto(tier, prompt_tokens, kquant_experts && any_expert);
         const bool tier_admits_wmma = qwen_lever::prompt_moe_wmma(requested_wmma, true, tier);
         // H32 joins the grouped prompt (and with it the prefill union of its 201 triplet) only with the WMMA envelope:
-        // without it the union never ran H32 and the steps stay on the per-token row loop.
-        // Its per-token fallback is the wave-rows step, so the H32 union also needs moe_wave_rows.
-        const bool grouped_kind = h32 ? tier_admits_wmma && options.moe_wave_rows : !options.moe_wave_rows;
+        // without it the union never ran H32 and the steps stay on the per-token row loop. The decode lever
+        // moe-wave-rows no longer sends the other files to the serial row loop (prompt_grouped_moe_kind).
+        const bool grouped_kind = qwen_lever::prompt_grouped_moe_kind(h32, tier_admits_wmma, options.moe_wave_rows);
         options.prompt_grouped_moe = options.prompt_rows_admitted && grouped_kind && !a8 && !a8_down &&
             options.prompt_grouped_moe_request.value_or(true);
         options.prompt_moe_wmma = tier_admits_wmma && options.prompt_grouped_moe;

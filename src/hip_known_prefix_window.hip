@@ -1492,10 +1492,13 @@ struct HipKnownPrefixWindow::Impl {
         probe.activation=config.activation; probe.q4k_a8g32_gate_up=config.q4k_a8g32_gate_up;
         probe.q5k_a8g32_gate_up=config.q5k_a8g32_gate_up; probe.a8_down_q51=config.a8_down_q51; probe.a8_down_q80=config.a8_down_q80;
         probe.grouped_exact_q51_down=config.grouped_exact_q51_down; probe.q51_slot_parallel_down=config.q51_slot_parallel_down;
-        probe.wave_rows=config.moe_wave_rows; probe.deferred_moe_status=config.deferred_moe_status;
+        // moe-wave-rows is the decode-step form: where the prefill plan binds the grouped workspace, the prompt rows run
+        // the grouped chain (block-GEMV arithmetic, which wave rows reproduces bitwise) and the window drops wave rows.
         const bool grouped=prefill && prefill->exact_grouped_moe.chunk_rows;
-        const bool exact=moe_exact_window_rows_profile(probe) && (config.moe_wave_rows || grouped);
-        if (grouped && (!exact || config.moe_wave_rows))
+        const bool window_wave_rows=config.moe_wave_rows && !grouped;
+        probe.wave_rows=window_wave_rows; probe.deferred_moe_status=config.deferred_moe_status;
+        const bool exact=moe_exact_window_rows_profile(probe) && (window_wave_rows || grouped);
+        if (grouped && !exact)
             throw std::invalid_argument("known prefill grouped MoE workspace requires the exact block-GEMV profile");
         if((!exact && (!config.q4k_a8g32_gate_up || !config.grouped_exact_q51_down ||
             !config.q51_slot_parallel_down)) || !config.deferred_moe_status || !routed_workspace.owner ||
@@ -1519,7 +1522,7 @@ struct HipKnownPrefixWindow::Impl {
         routed_config.a8_down_q51=config.a8_down_q51;
         routed_config.a8_down_q80=config.a8_down_q80;
         routed_config.q5k_a8g32_gate_up=config.q5k_a8g32_gate_up;
-        routed_config.wave_rows=config.moe_wave_rows;
+        routed_config.wave_rows=window_wave_rows;
         if (grouped) {
             const auto& layout = prefill->exact_grouped_moe;
             const auto offset = prefill->arena.physical.total_bytes - layout.bytes;

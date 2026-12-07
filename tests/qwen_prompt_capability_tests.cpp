@@ -833,6 +833,75 @@ int main() try {
             "TURBO HC next injection selects both prerequisites and preserves explicit parent off");
     }
 
+    // 5b. The decode lever moe-wave-rows (STRIX_QWEN_LEVER_EXT unset = all, the shipped default) keeps the grouped
+    // prompt MoE: K-quant expert files group in every tier (EXACT: grouped exact chain; FAST/TURBO at 8K: the WMMA
+    // envelope auto-select) while decode keeps the wave-rows step. H32 still needs WMMA + wave rows.
+    {
+        expect(qwen_lever::prompt_grouped_moe_kind(false, false, true) && qwen_lever::prompt_grouped_moe_kind(false, true, true) &&
+            qwen_lever::prompt_grouped_moe_kind(false, false, false) && qwen_lever::prompt_grouped_moe_kind(true, true, true) &&
+            !qwen_lever::prompt_grouped_moe_kind(true, false, true) && !qwen_lever::prompt_grouped_moe_kind(true, true, false),
+            "grouped prompt MoE kind: wave rows never declines K-quant; H32 needs WMMA and wave rows");
+        constexpr std::uint64_t gib = 1ULL << 30U;
+        PrefillMemory memory;
+        memory.total = memory.available = memory.gtt_limit = 120U * gib;
+        memory.gtt_used = 0;
+        memory.estimate = [](const Options&) {
+            PrefillRequirements r;
+            r.workspace = r.metadata = 1U << 20U;
+            return r;
+        };
+        const gguf::FileInfo info;
+        auto file = prompt_manifest(q4);
+        {
+            // Qwen4 UD-like routed experts: Q4_K gate/up (type 12), Q6_K down (type 14), one triplet per layer.
+            Builder b;
+            b.m = file;
+            for (const auto& t : file.tensors) b.offset = std::max(b.offset, (t.absolute_offset + t.byte_size + 255U) / 256U * 256U);
+            const std::uint64_t H = q4.hidden_size, I = q4.moe_intermediate_size, E = q4.num_experts;
+            for (std::uint32_t l = 0; l < q4.hidden_layers; ++l) {
+                const auto p = "blk." + std::to_string(l) + ".";
+                const auto first = b.m.tensors.size();
+                b.add(p + "ffn_gate_inp.weight", {H, E}, 0U, 4U * H * E);
+                b.add(p + "ffn_gate_exps.weight", {H, I, E}, 12U, H / 256U * 144U * I * E);
+                b.add(p + "ffn_up_exps.weight", {H, I, E}, 12U, H / 256U * 144U * I * E);
+                b.add(p + "ffn_down_exps.weight", {I, H, E}, 14U, I / 256U * 210U * H * E);
+                for (auto i = first; i < b.m.tensors.size(); ++i) {
+                    b.m.tensors[i].layer = l;
+                    b.m.tensors[i].role = i == first ? TensorRole::moe_router : TensorRole::moe_expert;
+                }
+            }
+            b.m.layout_identity = model_manifest_layout_identity(b.m);
+            file = b.m;
+        }
+        const PrefillCapabilities caps{true, true, true};
+        for (const std::string_view tier : {"exact", "fast", "turbo"})
+        for (const bool ext_all : {true, false}) {
+            Options prompt;
+            prompt.tokens.resize(8192, 1U);
+            prompt.generate_tokens = 1;
+            prompt.context_tokens = 16384;
+            prompt.context_explicit = true;
+            prompt.prompt_capability = true;
+            prompt.lever_ext = qwen_lever::parse_extensions(ext_all ? nullptr : "0");
+            prompt.product_profile_inputs.max_prompt_tokens = prompt.tokens.size();  // the CLI parser's prompt regime
+            prompt.product_profile_requested = qwen::profile::parse(tier);
+            prompt.product_profile = resolve_request_product_profile(prompt, prompt.tokens.size());
+            const auto cli = resolve_effective_config({prompt, {}, false}, q4, info, file, "other-content", caps, memory);
+            const auto& o = cli.options;
+            const auto& receipt = cli.organization.prompt_capability_receipt;
+            expect(o.lever_capability_applied && o.moe_wave_rows == ext_all,
+                "default extensions keep the decode wave-rows lever for " + std::string(tier) + ": " + cli.reason + " " + cli.error);
+            expect(o.prompt_grouped_moe && o.known_prefix_expert_union &&
+                receipt.find("moe=grouped-exact") != std::string::npos && receipt.find("serial-row-loop") == std::string::npos,
+                "wave rows no longer sends the K-quant prompt to the serial row loop for " + std::string(tier) +
+                (ext_all ? " (ext all)" : " (ext off)") + ": '" + receipt + "'");
+            expect(o.prompt_moe_wmma == (tier != "exact") &&
+                (tier == "exact" || receipt.find("moe_wmma=kquant-f16-fast-auto-8k") != std::string::npos),
+                "8K FAST/TURBO default takes the K-quant WMMA envelope, EXACT the grouped exact chain, for " +
+                std::string(tier) + ": '" + receipt + "'");
+        }
+    }
+
     // 6. CLI, server and scorer admit FP16 by default in TURBO and on the explicit switch in FAST; the HC fold only on its switch.
     {
         constexpr std::uint64_t gib = 1ULL << 30U;

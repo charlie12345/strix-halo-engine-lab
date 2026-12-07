@@ -22,6 +22,7 @@
 #include "xport/crc32c_fold.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -861,6 +862,40 @@ void q6_requant_calibrated() {
     std::cout << "q6 requantize calibrated: output error " << out_cal / out_plain << " of the uncalibrated copy, weight error "
               << s1.error / s1.energy << "\n";
 }
+// GGUF:201 (h32-iq4-nl-v1): the semantic decoder returns S H x (IQ4_NL values in the pack basis) per K32 block,
+// checked against a dense Sylvester matrix built here; the registry row must offer a semantic decoder (admission).
+void h32_semantic() {
+    constexpr unsigned rows = 2, width = 64, blocks = rows * width / 32;
+    auto bytes = seeded(blocks * 18);
+    for (unsigned i = 0; i < blocks; ++i)
+        store_half(bytes.data() + i * 18, static_cast<std::uint16_t>(i % 2 ? 0x3a00U : 0xbc00U));
+    WeightView view{};
+    view.storage = {"gguf.h32_iq4_nl.strix", 1};
+    view.shape = matrix(rows, width);
+    view.payload = slice(std::span<const std::uint8_t>(bytes));
+    const auto* format = find_format(builtin_registry(), view.storage);
+    check(format != nullptr && format->semantic_decode_supported, "H32 IQ4_NL has a semantic decoder");
+    std::vector<float> got(rows * width);
+    DecodeBuffer output{std::as_writable_bytes(std::span(got)), 0};
+    const auto status = decode_reference(builtin_registry(), view, {0, got.size(), {}, Scalar::f32}, output);
+    check(static_cast<bool>(status), status.detail);
+    double worst = 0, scale = 0;
+    for (unsigned b = 0; b < blocks; ++b) {
+        std::array<float, 32> q{};
+        ggml_dequant::dequantize_row(static_cast<std::uint32_t>(ggml_dequant::Type::iq4_nl),
+            std::as_bytes(std::span(bytes).subspan(b * 18, 18)), q);
+        for (unsigned r = 0; r < 32; ++r) {
+            double w = 0;
+            for (unsigned c = 0; c < 32; ++c) w += (std::popcount(r & c) % 2 ? -1.0 : 1.0) * q[c];
+            w /= std::sqrt(32.0);
+            if ((0x6a09e667U >> r) & 1U) w = -w;
+            worst = std::max(worst, std::abs(w - got[b * 32 + r]));
+            scale = std::max(scale, std::abs(w));
+        }
+    }
+    check(scale > 0 && worst <= 1e-6 * scale, "H32 semantic decode = S H dequant(IQ4_NL)");
+    std::cout << "h32_iq4_nl semantic decode: max |err| " << worst << " of max |w| " << scale << "\n";
+}
 } // namespace
 
 int main() {
@@ -890,6 +925,7 @@ int main() {
         channels<F::w4a8_grouped>(true);
         kv_token<F::kv_e4m3>();
         kv_token<F::kv_int8>();
+        h32_semantic();
         check(std::ranges::all_of(covered, [](bool seen) { return seen; }), "unexercised catalogue row");
         std::cout << "weight_decoder_conformance: " << covered.size() << " formats, 0 mismatches (CRC32C + memcmp)\n";
         return 0;

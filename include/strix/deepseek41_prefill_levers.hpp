@@ -171,6 +171,7 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_PREFILL_DENSE_MIN_ROWS", PrefillLeverClass::construct},
     {"STRIX_DS41_PREFILL_DENSE_SITES", PrefillLeverClass::construct},
     {"STRIX_DS41_PREFILL_EARLY_QB", PrefillLeverClass::construct},  // row_split only
+    {"STRIX_DS41_PREFILL_EARLY_QB_MIB", PrefillLeverClass::construct},  // extra row-split q_b scratch
     {"STRIX_DS41_PREFILL_EXPERT_TP", PrefillLeverClass::reload},  // expert ownership and the weights loaded
     {"STRIX_DS41_PREFILL_FINAL_KV", PrefillLeverClass::cached},
     {"STRIX_DS41_PREFILL_FP16_A8", PrefillLeverClass::construct},

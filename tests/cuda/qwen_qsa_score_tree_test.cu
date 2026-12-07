@@ -1,16 +1,19 @@
 // QSA index block scores: each bound schedule against its frozen kernel, byte for byte, on random and adversarial inputs.
 // Unwritten entries keep a sentinel. --bench: median time of each form at long positions.
 //   qwen_qsa_score_tree_test [--bench]
+//   qwen_qsa_score_tree_test --replay FIRST_POSITION ROWS QUERIES.f32 KEYS.f32
 #include "strix/cuda/qwen_qsa.hpp"
 #include "../cuda_core/select_qwen_baseline.cuh"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <string>
 #include <vector>
@@ -56,14 +59,29 @@ struct Case {
     bool adversarial;
 };
 
-static double run(const Case& c, bool timing, std::size_t& bad) {
+static bool read_f32(const char* path, float* dst, std::size_t count) {
+    std::ifstream input(path, std::ios::binary);
+    if (input.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(count * sizeof(float))) &&
+        input.peek() == std::char_traits<char>::eof()) return true;
+    std::fprintf(stderr, "%s: expected exactly %zu FP32 values\n", path, count);
+    return false;
+}
+
+static double run(const Case& c, bool timing, std::size_t& bad, const char* queries = nullptr, const char* keys = nullptr) {
     const auto groups = static_cast<std::uint32_t>((c.p0 + c.rows) / q::kRatio);
     const std::uint32_t max_blocks = groups + 7U;
     const std::size_t qn = static_cast<std::size_t>(c.rows) * q::kIndexQWidth, kn = static_cast<std::size_t>(max_blocks) * q::kIndexDim;
     const std::size_t sn = static_cast<std::size_t>(c.rows) * max_blocks;
     std::vector<float> hq(qn), hk(kn);
-    for (std::size_t i = 0; i < qn; ++i) hq[i] = value(i, 101U, c.adversarial && i % 7 == 0);
-    for (std::size_t i = 0; i < kn; ++i) hk[i] = value(i, 202U, c.adversarial && i % 5 == 0);
+    if (queries && keys) {
+        if (!read_f32(queries, hq.data(), qn) || !read_f32(keys, hk.data(), std::size_t{groups} * q::kIndexDim)) {
+            ++bad;
+            return 0;
+        }
+    } else {
+        for (std::size_t i = 0; i < qn; ++i) hq[i] = value(i, 101U, c.adversarial && i % 7 == 0);
+        for (std::size_t i = 0; i < kn; ++i) hk[i] = value(i, 202U, c.adversarial && i % 5 == 0);
+    }
     float *dq = nullptr, *dk = nullptr, *ds = nullptr;
     CK(cudaMalloc(&dq, qn * 4));
     CK(cudaMalloc(&dk, kn * 4));
@@ -110,8 +128,29 @@ static double run(const Case& c, bool timing, std::size_t& bad) {
         for (unsigned arm = 0; arm < 2U; ++arm) {
             CK(cudaMemset(ids, 0xA5, id_count * sizeof(std::uint32_t)));
             if (arm == 0U) CK(cudaMemcpy(ds, out[1].data(), sn * sizeof(float), cudaMemcpyHostToDevice));
-            else if (!q::block_scores_screened(dq, c.rows, c.p0, dk, ds, max_blocks, scratch, bytes, nullptr))
-                std::abort();
+            else {
+                if (!q::block_scores_screened(dq, c.rows, c.p0, dk, ds, max_blocks, scratch, bytes, nullptr))
+                    std::abort();
+                std::vector<float> screened(sn);
+                CK(cudaMemcpy(screened.data(), ds, sn * sizeof(float), cudaMemcpyDeviceToHost));
+                std::size_t visible_pairs = 0, rescored = 0, full_rows = 0;
+                for (std::uint32_t r = 0; r < c.rows; ++r) {
+                    const auto visible = (c.p0 + r + 1U) / q::kRatio;
+                    if (visible <= q::kTopK) continue;
+                    const auto offset = std::size_t{r} * max_blocks;
+                    std::size_t row_rescored = 0;
+                    for (std::size_t i = 0; i < visible; ++i) {
+                        if (screened[offset + i] == -std::numeric_limits<float>::infinity()) continue;
+                        ++row_rescored;
+                        bad += std::memcmp(&screened[offset + i], &out[1][offset + i], sizeof(float)) != 0;
+                    }
+                    visible_pairs += static_cast<std::size_t>(visible);
+                    rescored += row_rescored;
+                    full_rows += row_rescored == visible;
+                }
+                std::printf("screen p0=%llu rows=%u rescored=%zu visible=%zu full_rows=%zu\n",
+                    static_cast<unsigned long long>(c.p0), c.rows, rescored, visible_pairs, full_rows);
+            }
             q::select_rows(ds, max_blocks, c.rows, c.p0, ids, nullptr);
             picked[arm].resize(id_count);
             CK(cudaMemcpy(picked[arm].data(), ids, id_count * sizeof(std::uint32_t), cudaMemcpyDeviceToHost));
@@ -255,8 +294,28 @@ static bool check_pick() {
 }
 
 int main(int argc, char** argv) {
-    const bool bench = argc > 1 && std::string(argv[1]) == "--bench";
     std::size_t bad = 0;
+    if (argc == 6 && std::strcmp(argv[1], "--replay") == 0) {
+        Case c{};
+        const auto parse = [](const char* text, auto& value) {
+            const char* end = text + std::strlen(text);
+            const auto result = std::from_chars(text, end, value);
+            return result.ec == std::errc{} && result.ptr == end;
+        };
+        if (!parse(argv[2], c.p0) || !parse(argv[3], c.rows) || c.rows == 0 || c.rows > 65535U ||
+            c.p0 > std::numeric_limits<std::uint32_t>::max() - c.rows || (c.p0 + c.rows) / q::kRatio <= q::kTopK) {
+            std::fprintf(stderr, "invalid replay position or row count\n");
+            return 2;
+        }
+        run(c, true, bad, argv[4], argv[5]);
+        std::printf("QSA recorded inputs: %s (%zu mismatches)\n", bad == 0 ? "IDENTICAL" : "MISMATCH", bad);
+        return bad == 0 ? 0 : 1;
+    }
+    const bool bench = argc == 2 && std::strcmp(argv[1], "--bench") == 0;
+    if (argc != 1 && !bench) {
+        std::fprintf(stderr, "usage: qwen_qsa_score_tree_test [--bench | --replay POSITION ROWS QUERIES.f32 KEYS.f32]\n");
+        return 2;
+    }
     const Case checks[] = {{5, 2046, false}, {5, 2047, false}, {65, 2048, true},
                            {1024, 1024, false}, {1024, 2000, true}, {77, 5000, true}, {1, 9000, false}, {1000, 30001, true},
                            {130, 2047, false}, {64, 2049, true}, {1024, 65536 - 1024, true}};

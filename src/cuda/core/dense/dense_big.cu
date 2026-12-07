@@ -17,12 +17,15 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <map>
 #include <mutex>
 #include <memory>
+#include <string_view>
 #include <tuple>
 #include <vector>
 
+#include "strix/env_flags.hpp"
 #include "strix/cuda_core/nvfp4.hpp"
 #include "strix/cuda/core/nvfp4_tile_cuda.hpp"
 namespace ftile = ::strix::cuda::core::nvfp4::tile;  // FAST4 operand layouts and kernels (shared CUDA core)
@@ -943,6 +946,47 @@ cudaError_t tile_operand(Scratch& S, const DenseWeight& w, cudaStream_t s, int s
     *out = res;
     return cudaSuccess;
 }
+struct BulkFeedShape {
+    std::uint32_t in = 0, out = 0;
+    ftile::Epi epilogue = ftile::Epi::store;
+    bool restricted = false;
+    bool valid = true;
+};
+
+BulkFeedShape bulk_feed_shape() {
+    const char* raw = envcfg::text("STRIX_CUDA_FAST4_BULK_SHAPE");
+    if (!raw || !*raw) return {};
+
+    BulkFeedShape shape;
+    shape.restricted = true;
+    std::string_view rest(raw);
+    for (auto* dimension : {&shape.in, &shape.out}) {
+        const auto colon = rest.find(':');
+        if (colon == std::string_view::npos) return {.restricted = true, .valid = false};
+        const char* end = rest.data() + colon;
+        const auto result = std::from_chars(rest.data(), end, *dimension);
+        if (result.ec != std::errc{} || result.ptr != end || *dimension == 0)
+            return {.restricted = true, .valid = false};
+        rest.remove_prefix(colon + 1U);
+    }
+    if (rest == "glu") shape.epilogue = ftile::Epi::glu;
+    else if (rest == "residual") shape.epilogue = ftile::Epi::residual;
+    else if (rest == "silu_mul") shape.epilogue = ftile::Epi::silu_mul;
+    else if (rest != "store") shape.valid = false;
+    return shape;
+}
+
+cudaError_t enqueue_gemm4(ftile::GemmArgs& g, ftile::Feed requested, cudaStream_t stream) {
+    g.feed = requested;
+    if (requested == ftile::Feed::bulk) {
+        static const BulkFeedShape shape = bulk_feed_shape();
+        if (!shape.valid) return cudaErrorInvalidValue;
+        if (shape.restricted && (shape.in != g.in || shape.out != g.out || shape.epilogue != g.epi))
+            g.feed = ftile::Feed::lsu;
+    }
+    return ftile::gemm_enqueue(g, stream);
+}
+
 cudaError_t gemm4(Scratch& S, const DenseWeight& w, const BigAct& a, float* y, const float* aux, BigEpi epi, cudaStream_t s) {
     ftile::GemmArgs g;
     if (auto e = tile_operand(S, w, s, 0, &g.w); e != cudaSuccess) return e;
@@ -956,8 +1000,7 @@ cudaError_t gemm4(Scratch& S, const DenseWeight& w, const BigAct& a, float* y, c
     g.rows = a.rows;
     g.rows_pad = a.rows_pad;
     g.epi = epi == BigEpi::residual ? ftile::Epi::residual : epi == BigEpi::silu_mul ? ftile::Epi::silu_mul : ftile::Epi::store;
-    g.feed = S.feed;
-    return ftile::gemm_enqueue(g, s);
+    return enqueue_gemm4(g, S.feed, s);
 }
 }  // namespace
 
@@ -985,8 +1028,7 @@ cudaError_t glu4(const DenseWeight& gate, const DenseWeight& up, const BigAct& a
     g.rows = a.rows;
     g.rows_pad = a.rows_pad;
     g.epi = ftile::Epi::glu;
-    g.feed = S.feed;
-    return ftile::gemm_enqueue(g, s);
+    return enqueue_gemm4(g, S.feed, s);
 }
 }  // namespace
 

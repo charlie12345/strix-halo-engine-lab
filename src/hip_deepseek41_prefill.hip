@@ -15,6 +15,7 @@
 #include "strix/deepseek41_attention_host.hpp"
 #include "strix/deepseek41_plan.hpp"
 #include "strix/dist/communicator_hip.hpp"
+#include "xport/ahead_plan.hpp"
 #include "xport/ds41_adapter.hpp"
 #include "hip_deepseek41_prefill_xport.hpp"
 #include "core/hip_range_weight_loader.hpp"
@@ -23,6 +24,7 @@
 #include "core/layer_read_ahead.hpp"
 #include "core/hip_prompt_projection.hpp"
 #include "core/null_ulp.hpp"
+#include <charconv>
 #include <optional>
 #include "strix/ds41_engram.hpp"
 #include "strix/session/embed_splice_device.hpp"
@@ -438,6 +440,8 @@ struct DevicePrefill::Impl {
     // this rank's rows), so the wait no longer leaves the GPU idle. Same kernel, same inputs: bitwise identical. Only
     // when the next unit boundary does not park (m.q is shared). Default on; STRIX_DS41_PREFILL_EARLY_QB=0: after.
     bool early_q_b = true;
+    static constexpr std::uint32_t max_q_banks = 64U;
+    std::uint32_t early_q_b_chunks = 1U, q_banks = 1U;
     bool staged_gather_allowed = true;  // not STRIX_DS41_PREFILL_STAGED_GATHER=0 (staged_gather also needs staged_half)
     PrefillOptions requested;           // the options the object was constructed with: the base apply_levers resolves from
     Dev<std::uint32_t> pack_send, pack_recv;
@@ -866,8 +870,17 @@ struct DevicePrefill::Impl {
         v = ::strix::levers::raw("STRIX_DS41_PREFILL_STAGED_GATHER");
         staged_gather_allowed = !(v != nullptr && v[0] == '0');
         staged_gather = staged_half && staged_gather_allowed;
-        v = ::strix::levers::raw("STRIX_DS41_PREFILL_EARLY_QB");
-        early_q_b = !(opts.row_split && v != nullptr && v[0] == '0');
+        early_q_b_chunks = 1U;
+        if (opts.row_split) {
+            v = ::strix::levers::raw("STRIX_DS41_PREFILL_EARLY_QB");
+            if (v && *v) {
+                const char* end = v + std::strlen(v);
+                const auto parsed = std::from_chars(v, end, early_q_b_chunks);
+                if (parsed.ec != std::errc{} || parsed.ptr != end || early_q_b_chunks > max_q_banks)
+                    throw std::invalid_argument("STRIX_DS41_PREFILL_EARLY_QB must be between 0 and 64");
+            }
+        }
+        early_q_b = early_q_b_chunks != 0U;
     }
     // The same tables for rows at arbitrary positions (a group pass: every member's rows from position 0); the next
     // single-sequence run uploads its own again (pos_base invalid)
@@ -1170,7 +1183,14 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     m.trace_hash = Dev<std::uint64_t>(T);
     m.image_rows = Dev<std::uint8_t>(T);
     m.image_rows.zero(m.stream);
-    m.q = Dev<float>(C * QH);
+    if (m.distributed() && options.row_split && m.staged_gather_allowed && m.early_q_b_chunks > 1U) {
+        const auto rank_chunks = static_cast<std::uint32_t>((split_stream_rows + C - 1U) / C);
+        const auto budget_mib = envcfg::number<std::uint32_t>("STRIX_DS41_PREFILL_EARLY_QB_MIB", 1024U, 0U, 65536U);
+        m.q_banks = xport::ahead_banks(m.early_q_b_chunks, rank_chunks, C * QH * sizeof(float), std::size_t{budget_mib} << 20U);
+        std::fprintf(stderr, "deepseek41 prefill q_b requested=%u banks=%u extra_bytes=%zu\n",
+            m.early_q_b_chunks, m.q_banks, std::size_t{m.q_banks - 1U} * C * QH * sizeof(float));
+    }
+    m.q = Dev<float>(std::size_t{m.q_banks} * C * QH);
     m.o = Dev<float>(C * QH);
     m.ocodes = Dev<std::int8_t>(C * QH);
     m.odeltas = Dev<float>(C * QH / 32U);
@@ -2993,15 +3013,19 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     attn::hip::enqueue_compress(v, st);
                     L.carry_cur = 1 - L.carry_cur;
                 };
-                // q = q_b(qr) of this rank's chunk at r0 (n rows) into m.q; q16_chunk: the last chunk's q is the BF16 image
+                xport::AheadPlan q_plan{split ? m.q_banks : 1U, Tn > o0 ? (Tn - o0 + C - 1U) / C : 0U, 0U};
+                const auto q_bank = [&](std::uint32_t r0) {
+                    if (q_plan.banks == 1U) return m.q.p;
+                    return m.q.p + std::size_t{q_plan.bank((r0 - o0) / C)} * C * QL;
+                };
+                // q_b writes the chunk's bank and returns whether that bank contains the BF16 image.
                 const bool q16_layer = m.flash_attn_at(layer) && prefill_flash_q16();
-                bool q16_chunk = false;
                 // a solo prompt pinned on the tile runs every q_b chunk on it, those under dense_min_rows included (a
                 // chunk's rows follow the piece: the batch kernel there would make the route depend on the cut)
                 const bool q_b_pinned = grp == nullptr && m.prompt_tile_pinned(layer) &&
                                         m.tensors.at(p + "attn_q_b.weight")->ggml_type == 8U;
                 const auto q_b_chunk = [&](std::uint32_t r0, std::uint32_t n) {
-                    q16_chunk = false;
+                    float* const q = q_bank(r0);
                     const bool fp16_q_b = m.fp16_at(4U, layer, n);
                     if (fp16_q_b && m.options.fp16_fast) {
                         ds41::Q8A8DensePrefillView v;
@@ -3010,7 +3034,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         v.count = QL;
                         v.rows = n;
                         v.x_stride = QA;
-                        v.out = m.q.p;
+                        v.out = q;
                         v.out_stride = QL;
                         m.fast(&v, 1U, n, m.qr16.p + std::size_t{r0} * QA, QA, nullptr, st);
                     } else if (fp16_q_b || (m.dense_q_b && (grp != nullptr ? grp_dense(layer, ds41::kDenseQb) : n >= m.dense_min_rows || q_b_pinned))) {  // a group pass: the members' route
@@ -3022,17 +3046,15 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         v.deltas = m.qdeltas.p + std::size_t{r0} * QA / 32U;
                         v.rows = n;
                         v.x_stride = QA;
-                        v.out = m.q.p;
+                        v.out = q;
                         v.out_stride = QL;
                         v.exact = pin_exact(layer, ds41::kDenseQb);
-                        // flash layers: q's BF16 image after RoPE into m.q's own memory (u16, QL per row; nothing else
-                        // reads m.q there), row i with the RoPE row of chunk row r0 + i (the attention's rope + w0)
+                        // Flash layers may store the BF16 image after RoPE directly in the chunk's bank.
                         const attn::RopeRow* qrope = (r.rope == attn::RopeKind::window ? m.lrope_window.p : m.lrope_comp.p) + r0;
-                        if (!v.exact && !fp16_q_b && q16_layer && ds41::enqueue_q_b_rope_image(v, reinterpret_cast<std::uint16_t*>(m.q.p), qrope, st))
-                            q16_chunk = true;
-                        else
-                            m.dense(v, m.qr.p + std::size_t{r0} * QA, st, fp16_q_b,
-                                    prompt_weight(layer, ds41::kDenseQb, p + "attn_q_b.weight"));
+                        if (!v.exact && !fp16_q_b && q16_layer && ds41::enqueue_q_b_rope_image(v, reinterpret_cast<std::uint16_t*>(q), qrope, st))
+                            return true;
+                        m.dense(v, m.qr.p + std::size_t{r0} * QA, st, fp16_q_b,
+                                prompt_weight(layer, ds41::kDenseQb, p + "attn_q_b.weight"));
                     } else {
                         ds41::Q8A8PrefillView v;
                         v.weight = q8_rows(m.dev(p + "attn_q_b.weight"), std::size_t{head0} * c.head_dim, QA);
@@ -3042,12 +3064,12 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         v.routes = site_routes(n, 1U);
                         v.codes = m.qcodes.p + std::size_t{r0} * QA;
                         v.deltas = m.qdeltas.p + std::size_t{r0} * QA / 32U;
-                        v.out = m.q.p;
+                        v.out = q;
                         ds41::enqueue_q8_0_a8_prefill(v, st);
                     }
+                    return false;
                 };
-                // m.early_q_b: the first chunk's q_b already ran while the final entries crossed (below)
-                bool first_q_b_done = false;
+                std::array<bool, Impl::max_q_banks> q16_ahead{};
                 // Every window K/V of the layer (rows from k0) and every compressed entry (rows from x0: below k0 only a KV
                 // source in the cone, layer 20, whose entries every decoder layer reads) in row order on the main stream;
                 // a row's index scores, selection and attention read only entries of rows up to its own, so the windows
@@ -3136,12 +3158,15 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         entries_exchange.emplace(prefill_wire, st, staged_send, entry_bytes,
                             dist::Tag{static_cast<std::uint32_t>(dist::TagKind::raw_slots), layer, ++exchange_seq});
                         index_projections();  // while the entries cross
-                        // the first chunk's q_b too, unless the task parks at that chunk's boundary (m.q is shared)
+                        // A task can park and share scratch. Keep its existing single-chunk admission rule.
                         if (m.early_q_b && o0 < Tn && (m.task == nullptr || m.task->runs_through(PrefillUnitLevel::finest, 1U))) {
+                            q_plan.limit = m.task == nullptr ? m.early_q_b_chunks : 1U;
                             mark_part(0);  // timing: the q_b into its own part, as in the loop
-                            q_b_chunk(o0, std::min(C, Tn - o0));
+                            for (std::uint32_t unit = 0; unit < q_plan.ahead(); ++unit) {
+                                const std::uint32_t r0 = o0 + unit * C;
+                                q16_ahead[unit] = q_b_chunk(r0, std::min(C, Tn - r0));
+                            }
                             mark_part(2);
-                            first_q_b_done = true;
                         }
                         mark_part(0);  // timing: the wait for the peer's entries into its own part (5), not the projections
                         recv_words = static_cast<const std::uint32_t*>(entries_exchange->finish(st));
@@ -3259,7 +3284,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         cut(PrefillUnitLevel::finest, s.layer, "attn.chunk");
                         ++chunks_cut;
                     }
-                    if (!first_q_b_done || r0 != o0) q_b_chunk(r0, n);
+                    const auto q_unit = (r0 - o0) / C;
+                    const bool q16_chunk = q_unit < q_plan.ahead() ? q16_ahead[q_unit] : q_b_chunk(r0, n);
                     mark_part(2);
                     drain_windows(1U);
                     check(hipEventRecord(m.chunk_ready, st), "chunk ready");
@@ -3332,7 +3358,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         v.capacity = seq_capacity(win.seg);
                         v.topk = attn::kTopK;
                         v.heads = heads;
-                        v.q = m.q.p + std::size_t{w0 - r0} * QL;
+                        v.q = q_bank(r0) + std::size_t{w0 - r0} * QL;
                         v.sink = m.devf(p + "attn_sinks.weight") + head0;
                         v.rope = rope;
                         v.pos = pos;
@@ -3359,7 +3385,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                             v.kv16 = seq_kv16(win.seg);
                             if (v.ring16 == nullptr || (r.ratio != 0U && v.kv16 == nullptr))
                                 throw std::logic_error("ds41-attn-bf16flash-v1: missing mirror of the window's sequence");
-                            if (q16_chunk) v.q16 = reinterpret_cast<const std::uint16_t*>(m.q.p) + std::size_t{w0 - r0} * QL;
+                            if (q16_chunk) v.q16 = reinterpret_cast<const std::uint16_t*>(q_bank(r0)) + std::size_t{w0 - r0} * QL;
                             attn::hip::enqueue_attention_flash_prefill(v, ls);
                             if (!flash_reported) {
                                 std::fprintf(stderr, "deepseek41 prefill effective attention: ds41-attn-bf16flash-v1 q16=%d\n", q16_chunk ? 1 : 0);

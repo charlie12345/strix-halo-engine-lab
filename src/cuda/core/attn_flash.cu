@@ -43,7 +43,7 @@
 namespace strix::cuda_core {
 
 bool use_prepared_flash_bias_ahead(const PreparedBf16Flash& p) {
-    static const bool enabled = envcfg::flag("STRIX_CUDA_FLASH_BIAS_AHEAD", false, EnvFlagMatch::exact);
+    static const bool enabled = envcfg::flag("STRIX_CUDA_FLASH_BIAS_AHEAD", true, EnvFlagMatch::exact);
     return enabled && prepared_flash_bias_ahead(p);
 }
 

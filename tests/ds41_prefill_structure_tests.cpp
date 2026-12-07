@@ -1,4 +1,5 @@
 #include "xport/channel_communicator.hpp"
+#include "xport/ahead_plan.hpp"
 #include "xport/ds41_adapter.hpp"
 #include "core/layer_read_ahead.hpp"
 #include "deepseek41_prefill_xport_traits.hpp"
@@ -14,6 +15,16 @@
 #include <vector>
 
 namespace {
+using strix::xport::AheadPlan;
+using strix::xport::ahead_banks;
+static_assert(ahead_banks(0U, 8U, 128U, 1024U) == 1U);
+static_assert(ahead_banks(6U, 0U, 128U, 1024U) == 1U);
+static_assert(ahead_banks(6U, 3U, 128U, 1024U) == 3U);
+static_assert(ahead_banks(6U, 8U, 128U, 255U) == 2U);
+static_assert(AheadPlan{6U, 5U, 6U}.ahead() == 5U);
+static_assert(AheadPlan{6U, 8U, 1U}.ahead() == 1U);
+static_assert(AheadPlan{6U, 8U, 6U}.bank(6U) == 0U && AheadPlan{6U, 8U, 6U}.bank(7U) == 1U);
+
 void require(bool ok, const char* message) { if (!ok) throw std::runtime_error(message); }
 struct Node {
     std::vector<std::shared_ptr<Node>> deps;

@@ -214,6 +214,16 @@ Cooperative two-rank DSpark candidate exchange. The payload, zero padding and tr
 
 Engine matrix: inkling2-mini=unaffected, qwen3.8-flash-next=unaffected, qwen3.8-27b=unaffected, deepseek-v4.1-flash=affected, glm-5.3-flash=unaffected, minimax-m3.1-flash=unaffected, hy4-flash=unaffected, nemotron-3.5-bolt-e4b=unaffected.
 
+<a id="ds41-early-qb-banks"></a>
+### DeepSeek row-split early query banks
+
+Staged HIP row-split prefill can compute `q_b` chunks while the peer's final attention entries cross.
+`STRIX_DS41_PREFILL_EARLY_QB` selects the number of early chunks, from 0 to 64. One is the default.
+Values above one are for qualification. The runtime caps additional query banks by the local chunk count
+and `STRIX_DS41_PREFILL_EARLY_QB_MIB` (1,024 MiB by default). Tasks that can park use the single-chunk rule.
+The float and BF16 query forms use the same projections and RoPE in either schedule. Multi-bank identity
+and timing on the current two-rank build are pending.
+
 <a id="hip-pinned-decision-readback"></a>
 ### HIP pinned decision readback
 
@@ -5911,7 +5921,7 @@ contiguous record, 40 per stage, into a full / empty mbarrier ring); the MMA war
 warp for their stage. The stage holds the same bytes at the same offsets and every accumulator sees the same MMA order.
 
 - **Preconditions:** `--prefill-arith fast4` (sm_120, NVFP4 weights): every FAST4 tile GEMM of the large prefill (gate/up GLU, down, q/k/v, o, the residual forms). Other prefill classes do not use the tile family; the effective config prints `prefill-tile-feed: n/a (FAST4 only)`.
-- **Selection:** opt-in with `--prefill-tile-feed bulk` for FAST4 GEMMs; without that option the effective config prints `prefill-tile-feed: lsu`.
+- **Selection:** opt-in with `--prefill-tile-feed bulk` for FAST4 GEMMs. Set `STRIX_CUDA_FAST4_BULK_SHAPE=IN:OUT:EPILOGUE` with that option to compare one shape against the LSU feed. `EPILOGUE` is `store`, `residual`, `silu_mul` or `glu`. For GLU, `OUT` is the output width after SwiGLU. With a shape filter, other GEMMs use LSU. Without the bulk option the effective config prints `prefill-tile-feed: lsu`.
 - **Exactness evidence:** Scheduling only, no identity suffix: device fixture `nvfp4_tile_device` bulk output equal to lsu bit for bit in 9 checks (store, residual, silu_mul and GLU forms, partial weight and activation tiles); host oracle `nvfp4_tile_host` checks that the bulk records write exactly the bytes of the lsu chunks; host tests pin the default and that the option never changes the engine identity.
 - **Off switch:** `--prefill-tile-feed lsu` (also the default; preserves the incumbent launch path).
 - **Measured gain:** Operator bench reported for RTX PRO 6000, 4,096 rows, no model, strict ABAB in one process: bulk / lsu = 0.934 gate/up GLU, 0.921 down, 0.929 down (residual), 0.850 o, 0.858 o (residual), 0.846 k/v, 0.977 q/k/v. The lsu form is reported as neutral versus main within noise on 7 shapes. These are operator-level results, not an end-to-end prefill qualification; retain lsu by default until that is measured.
@@ -6882,6 +6892,20 @@ A greedy pick whose scores nobody reads runs the shared EXACT screened head: sam
 | Inkling 2 Mini | bound: CUDA (this row: default in every tier, CLI and server) and HIP (its own binding, STRIX_SCREENED_HEAD) |
 | Hy4 Flash | not bound: candidate (decode); the shared head exists, the engine's greedy pick does not call it (lev_x T18) |
 | Gemma 4 / Nemotron E4B | not bound: candidate (decode); the shared head exists, the engine's greedy pick does not call it (lev_x T18) |
+
+<a id="inkling2-cuda-flash-bias-ahead"></a>
+
+## Inkling 2 Mini CUDA sliding attention bias look-ahead
+
+The prepared CUDA flash path loads the next key tile's relative bias while computing the current tile.
+It defaults on for causal sliding windows of at least 256 keys within the bias table extent.
+Full-prefix, shorter-window, bidirectional and bias-free forms keep their existing schedules.
+`STRIX_CUDA_FLASH_BIAS_AHEAD=0` restores the previous schedule on eligible shapes after restart.
+
+The look-ahead uses the same bias addresses, masking and FP32 score arithmetic. The RTX PRO
+prepared-step fixture and resident Inkling logits, KV and history digests matched bitwise.
+The repeated 1,024-key sliding fixture measured approximately 57.4 to 41.0 microseconds per launch.
+Current resident and served wall timing remain pending.
 
 <a id="inkling2-attn-projected-bias"></a>
 

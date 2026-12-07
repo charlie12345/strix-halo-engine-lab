@@ -234,8 +234,10 @@ void native_handoff() {
         "name = \"fixture\"\nfamily = \"fixture\"\ndescription = \"models/m.toml\"\n";
     std::ofstream(dir / "models/m.toml") << "schema = \"strix-model/v1\"\nname = \"fixture\"\n[multi_device]\nversion = 1\n"
         "[multi_device.forms.replica]\nranks = 2\n[multi_device.forms.layers]\nranks = 2\n";
-    const auto invoke = [&](std::vector<std::string> extra, std::optional<strix::cli::Request>& handed, std::string& error) {
-        std::vector<std::string> args{"serve", "--registry-root", dir.string(), "--model", "fixture", "--asset", "w.gguf"};
+    const auto invoke = [&](std::vector<std::string> extra, std::optional<strix::cli::Request>& handed,
+                            std::string& error, bool worker_asset = true) {
+        std::vector<std::string> args{"serve", "--registry-root", dir.string(), "--model", "fixture"};
+        if (worker_asset) args.insert(args.end(), {"--asset", "w.gguf"});
         args.insert(args.end(), extra.begin(), extra.end());
         std::vector<char*> pointers;
         for (auto& a : args) pointers.push_back(a.data());
@@ -275,6 +277,12 @@ void native_handoff() {
     CHECK(handed && handed->native_profile && handed->profile == strix::profile::Name::fast);
     CHECK(invoke({"--native-profile", "--native-profile"}, handed, error) == 2);
     CHECK(!handed && error.find("duplicate --native-profile") != std::string::npos);
+    CHECK(invoke({"--pair", "--replica", "a:8080", "--replica", "b:8080",
+                  "--profile", "exact", "--print-effective-config"}, handed, error, false) == 0);
+    CHECK(handed && handed->pair && handed->pair_replicas.size() == 2U &&
+          handed->pair_replicas[0] == "a:8080" && handed->pair_replicas[1] == "b:8080");
+    CHECK(handed && handed->asset.empty() && handed->print_effective_config &&
+          handed->profile == strix::profile::Name::standard);
     fs::remove_all(dir);
 }
 

@@ -38,6 +38,8 @@ struct Request {
     std::uint32_t concurrency = 0;      // --concurrency N: requests expected in flight (0: one)
     std::optional<std::uint64_t> placement_prompt_rows;
     std::string placement;
+    bool pair = false;
+    std::vector<std::string> pair_replicas{};
     std::optional<std::uint64_t> prefix_intermediate_limit = {};
 };
 

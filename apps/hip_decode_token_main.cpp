@@ -2814,6 +2814,11 @@ static int run_decode_entry(
             state_request);
 
 
+    if (options.http_serve && !resident_requested && !deployment.plan) {
+        if (const auto* kv = strix::find_session_state_allocation(state_layout, strix::SessionStateComponent::attention_kv))
+            options.http_slot_kv_bytes = kv->bytes;
+    }
+
     if (!options.validation_final_state_path.empty())
         strix::validate_final_generation_state_budget(state_layout, {options.validation_final_state_maximum_bytes});
     strix::HipModelResidencyPolicy

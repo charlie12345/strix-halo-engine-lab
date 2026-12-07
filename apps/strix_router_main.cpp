@@ -28,6 +28,8 @@ void usage() {
     std::cout <<
         "usage: strix-router --replica http://HOST:PORT [--replica ...] [options]\n"
         "  --listen HOST:PORT        address to serve on (default 127.0.0.1:8090)\n"
+        "  --pair                    route a model across exactly two running replicas\n"
+        "  --print-effective-config  resolve the pair without connecting to its workers\n"
         "  --work-aware              place by outstanding token estimates (opt-in)\n"
         "  --kv-bytes-per-token N    reserve estimated KV on placement, 0 = off (default 0)\n"
         "  --poll-ms N               status poll period per replica set (default 250)\n"
@@ -66,9 +68,16 @@ int main(int argc, char** argv) {
         std::string description_path;
         std::optional<strix::profile::Name> tier;
         bool explicit_replica = false;
+        bool print = false;
         for (int i = 1; i < argc; ++i) {
             const std::string_view arg = argv[i];
             if (arg == "--help" || arg == "-h") { usage(); return 0; }
+            if (arg == "--pair") {
+                if (proxy_config.pair) throw std::invalid_argument("duplicate --pair");
+                proxy_config.pair = true;
+                continue;
+            }
+            if (arg == "--print-effective-config") { print = true; continue; }
             if (arg == "--work-aware") { proxy_config.work_aware = true; continue; }
             if (i + 1 >= argc) throw std::invalid_argument(std::string(arg) + ": missing value");
             const std::string_view value = argv[++i];
@@ -97,6 +106,9 @@ int main(int argc, char** argv) {
             } else if (arg == "--profile") tier = strix::profile::parse_tier(value);
             else throw std::invalid_argument("unknown option " + std::string(arg));
         }
+        if (proxy_config.pair && (proxy_config.replicas.size() != 2U || description_path.empty()))
+            throw std::invalid_argument("--pair requires a model description and two --replica endpoints");
+        if (print && description_path.empty()) throw std::invalid_argument("--print-effective-config needs --description");
         if (proxy_config.replicas.empty()) { usage(); return 2; }
         if (proxy_config.replicas.size() > strix::serve::ReplicaRouter::kMaxReplicas)
             throw std::invalid_argument("at most 64 replicas");
@@ -104,6 +116,12 @@ int main(int argc, char** argv) {
         if (!description_path.empty()) {
             const auto preset = strix::profile::resolve_replica_router(strix::model_description::load(description_path),
                 tier, static_cast<std::uint32_t>(proxy_config.replicas.size()), explicit_replica);
+            if (print) {
+                auto effective = preset.config;
+                if (proxy_config.pair) effective.set("pair_decode", strix::serve::Json("replica"));
+                std::cout << effective.dump() << '\n';
+                return 0;
+            }
             proxy.admit_distinct_workers();
             std::cout << "effective-multi-device " << preset.config.find("multi_device")->dump() << std::endl;
         } else {

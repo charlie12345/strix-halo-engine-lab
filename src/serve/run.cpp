@@ -96,6 +96,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
                     "  --backend hip|cuda --native-profile --print-effective-config [-- ENGINE_ARGS]\n"
                     "  --topology FILE --rank R --device-count N --concurrency N --placement FORM --placement-prompt-rows N\n"
                     "  (placement: single, replica, layers, tensor, speculation, hybrid_ep_tp, prefill_decode)\n"
+                    "  --pair --replica URL --replica URL (route to two running workers)\n"
                     "  --prefix-cache-intermediate-limit N\n"
                     "  --registry-root DIR --registry PATH --description PATH\n"
                     "  --list-models --inspect --family-inspect --bind ADDRESS --port N\n"
@@ -107,6 +108,10 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             else if (arg == "--registry") registry = value(i);
             else if (arg == "--model") model = value(i);
             else if (arg == "--description") description = value(i);
+            else if (arg == "--pair") {
+                if (request.pair) throw std::invalid_argument("duplicate --pair");
+                request.pair = true;
+            } else if (arg == "--replica") request.pair_replicas.push_back(value(i));
             else if (arg == "--profile" || arg.starts_with("--profile=")) {
                 if (request.tier) throw std::invalid_argument("duplicate --profile");
                 request.tier = profile::parse_tier(arg == "--profile" ? value(i) : arg.substr(10));
@@ -237,6 +242,14 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             out << selection.model.id << '\t' << selection.model.name << '\t' << selection.model.family
                 << '\t' << selection.model.description << '\t' << (factory ? "built" : "unbuilt") << '\n';
             return 0;
+        }
+        if (request.pair || !request.pair_replicas.empty()) {
+            if (!request.pair) throw std::invalid_argument("--replica requires --pair");
+            if (!shell.launch) throw std::invalid_argument("this server shell has no pair router launcher");
+            if (family_inspect || device_count.value_or(1U) > 1U || request.placement.placement ||
+                request.placement.prompt_rows || request.placement.ready_requests > 1)
+                throw std::invalid_argument("--pair has its own placement and cannot be combined with worker inspection");
+            return shell.launch(selection, request, out);
         }
         if (request.asset.empty() && selection.arguments.empty() && selection.description.find("presets")) {
             auto local = profile::load_model_launch(".", selection.model.name, "serve");

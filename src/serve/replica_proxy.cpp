@@ -113,7 +113,7 @@ void require_distinct_replicas(const std::vector<ReplicaEndpoint>& replicas) {
 
 ReplicaProxy::ReplicaProxy(ReplicaProxyConfig config)
     : config_(std::move(config)),
-      router_(config_.replicas.size(), config_.affinity_entries, config_.block_bytes, config_.work_aware),
+      router_(config_.replicas.size(), config_.affinity_entries, config_.block_bytes, config_.work_aware, config_.pair),
       states_(config_.replicas.size()), generations_(config_.replicas.size()), counters_(config_.replicas.size()) {}
 
 ReplicaState ReplicaProxy::probe(std::size_t replica, const std::string& connect_host) const {
@@ -219,6 +219,7 @@ Json ReplicaProxy::status() const {
     }
     Json out = Json::object();
     out.set("replicas", std::move(replicas));
+    if (config_.pair) out.set("pair_decode", Json("replica"));
     out.set("retried_before_send", Json(retried_.load()));
     if (config_.work_aware) out.set("work_aware", Json(true));
     if (config_.kv_bytes_per_token) out.set("kv_bytes_per_token", Json(config_.kv_bytes_per_token));

@@ -768,6 +768,8 @@ struct Options {
     std::uint32_t http_port = 8080;
     std::string http_bind = "127.0.0.1";
     std::string http_model_id = "qwen3.8-flash-next";
+    // Per idle, already built slot. Includes only the target KV allocation.
+    std::optional<std::uint64_t> http_slot_kv_bytes{};
     std::string http_api_key_file;
     std::string release_manifest; // optional verified asset bundle, rooted beside the manifest
     bool http_responses = true, http_capabilities = true, http_stream_receipts = true;

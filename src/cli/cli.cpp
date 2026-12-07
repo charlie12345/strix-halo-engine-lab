@@ -25,6 +25,7 @@ constexpr std::string_view usage =
     "             [--topology FILE] [--rank R] [--placement-prompt-rows N] [--kv PRECISION] [--native-profile]\n"
     "             [--print-effective-config] [--dry-run] [-- ENGINE_ARGS]\n"
     "             (serve also takes --host H, --port P and --prefix-cache-intermediate-limit N)\n"
+    "       strix serve MODEL --pair --replica URL --replica URL [--profile exact|fast|turbo] [--bind ADDRESS] [--port N]\n"
     "       strix update | rollback\n";
 
 struct Route {
@@ -232,6 +233,8 @@ Request parse(const std::vector<std::string>& args) {
             r.backend = value();
             if (r.backend != "hip" && r.backend != "cuda") invalid("--backend requires hip or cuda");
         }
+        else if (r.verb == Verb::serve && arg == "--pair" && !r.pair) r.pair = true;
+        else if (r.verb == Verb::serve && arg == "--replica") r.pair_replicas.push_back(value());
         else if (r.verb == Verb::serve && (arg == "--host" || arg == "--bind") && r.host.empty()) r.host = value();
         else if (r.verb == Verb::serve && arg == serve::kPrefixIntermediateOption && !r.prefix_intermediate_limit)
             r.prefix_intermediate_limit = serve::parse_prefix_intermediate_limit(value());
@@ -406,6 +409,34 @@ int launch(const Request& request, const std::vector<model_registry::Entry>& ent
            std::ostream& out) {
     auto req = request;
     const auto& entry = model(entries, req.model);
+    if (req.pair || !req.pair_replicas.empty()) {
+        if (!req.pair || req.verb != Verb::serve) invalid("--replica requires serve --pair");
+        if (req.pair_replicas.size() != 2U) invalid("--pair requires two --replica endpoints");
+        if (!req.asset.empty() || !req.args.empty() || !req.backend.empty() || !req.topology.empty() ||
+            !req.rank.empty() || req.native_profile || req.kv.given() || req.all_on ||
+            !req.all_on_band.empty() || !req.loop.empty() || !req.loop_exit.empty() ||
+            req.device_count > 1U || req.concurrency > 1U || req.placement_prompt_rows || !req.placement.empty() ||
+            req.prefix_intermediate_limit)
+            invalid("--pair routes to running workers. Specify engine options when launching the workers");
+        auto executable = bin / "strix-router";
+#if defined(_WIN32)
+        executable += ".exe";
+#endif
+        if (!exists(executable)) invalid("strix-router is required next to the serve executable");
+        const auto host = req.host.empty() ? std::string("127.0.0.1") : req.host;
+        const auto listen = host.find(':') != std::string::npos && !host.starts_with('[')
+            ? "[" + host + "]" : host;
+        // The router owns model/placement admission for both launchers and the direct router entry.
+        Command command{std::move(executable), {"--pair", "--description", (data / entry.description).string(),
+            "--listen", listen + ":" + (req.port.empty() ? "8090" : req.port)}};
+        for (const auto& endpoint : req.pair_replicas)
+            command.args.insert(command.args.end(), {"--replica", endpoint});
+        if (req.profile) command.args.insert(command.args.end(), {"--profile", std::string(profile::tier_word(*req.profile))});
+        if (req.print_effective_config) command.args.emplace_back("--print-effective-config");
+        if (!req.dry_run) return execute(command);
+        out << command_line(command) << '\n';
+        return 0;
+    }
     if (description && req.asset.empty() && req.args.empty() && alias(entry, req.model)) {
         auto local = profile::load_model_launch(".", entry.name, req.verb == Verb::serve ? "serve" : "run");
         req.asset = std::move(local.asset);

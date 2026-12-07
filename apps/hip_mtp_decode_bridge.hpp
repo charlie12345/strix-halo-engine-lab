@@ -65,6 +65,7 @@
 #include "strix/session_executor_handoff.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -1536,6 +1537,7 @@ public:
         if(options_.batch_cache_solo) nest_rows_=0; // resolved solo suffix class (resolve_batch_cache_scheduler)
         stats_.nest_rows_limit=nest_rows_;
         if (slots_.empty()) throw std::invalid_argument("batched MTP decoding needs a slot");
+        usable_slots_.store(slots_.size(), std::memory_order_relaxed);
         if(service_ms_>0.0 || cancel_points_ || nest_rows_) {
             check_service(hipGetDevice(&device_),"capture prefill worker device");
             worker_=std::make_unique<BatchServiceHandoff>();
@@ -1589,6 +1591,7 @@ private:
         if (!slot) throw std::logic_error("batch growth factory returned no slot");
         joint_.resize_slots(slots_.size() + 1U);policy_joint_.resize_slots(slots_.size()+1U);
         slots_.push_back(std::move(slot));
+        usable_slots_.fetch_add(1, std::memory_order_relaxed);
         const auto ms = std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
         ++stats_.lazy_slot_builds;
         stats_.lazy_slot_ms += ms;
@@ -1597,6 +1600,8 @@ private:
     }
 public:
     [[nodiscard]] std::size_t slots() const noexcept { return slots_.size(); }
+    // HTTP status runs concurrently with lazy growth and slot failure on the engine thread.
+    [[nodiscard]] std::uint64_t usable_slots() const noexcept { return usable_slots_.load(std::memory_order_relaxed); }
     // The prompt tile T of the slots' tiled prompts (0: no slot) and the model vocabulary: the serve warm-up's plan.
     [[nodiscard]] std::uint32_t tile_rows() const noexcept {
         return slots_.empty() || !slots_.front()->parents ? 0U : slots_.front()->parents->tiled.rows;
@@ -1739,7 +1744,7 @@ public:
         s.prefill.reset();s.prefilling = false;s.active = false;
         s.greedy.reset();s.pending = {};
         end_prefix_entries(s);
-        if (s.session->health == SerialSessionHealth::poisoned || (s.window && s.window->failed())) s.retired = true;
+        if (s.session->health == SerialSessionHealth::poisoned || (s.window && s.window->failed())) mark_retired(s);
     }
     // lane_prompt_group: several lanes' whole prompts at once. Each lane is prepared as lane_prompt does; then the
     // prompts run as this runner's own prompt units (run_prompt_group: one segmented prefill over the members' next
@@ -2341,8 +2346,13 @@ private:
         }
         return true;
     }
+    void mark_retired(Slot& slot) {
+        if (slot.retired) return;
+        slot.retired = true;
+        usable_slots_.fetch_sub(1, std::memory_order_relaxed);
+    }
     void retire_failed_slot(Slot& s, const std::string& error) {
-        s.retired = true;
+        mark_retired(s);
         if (&s == slots_.front().get()) prompt_group_failed_ = true;
         if (s.prefill) s.prefill->wait_for_failed_request();
         s.target->guard()->recover_or_fail_stop();
@@ -2742,7 +2752,7 @@ private:
             if (!options_.http_serve) throw;
             prompt_group_failed_ = true;
             group_owner.abandon_pending_completion();
-            if (!lead.group) slots_.front()->retired = true;
+            if (!lead.group) mark_retired(*slots_.front());
             const auto message = exception_message(std::current_exception());
             for (auto* s : group_slots) retire_failed_slot(*s, message);
             return true;
@@ -3012,6 +3022,7 @@ private:
     const ActivatedMtpDraftPlan& activated_;
     EnableDraft enable_draft_;
     std::vector<std::unique_ptr<Slot>> slots_;
+    std::atomic<std::uint64_t> usable_slots_{0};
     bool prompt_group_failed_ = false;
     // In-flight prompts that may serve a join (lane = index in slots_). 64-token blocks, min 64: a plan-certified
     // boundary is a multiple of T >= 64, so no join below 64 shared tokens exists.

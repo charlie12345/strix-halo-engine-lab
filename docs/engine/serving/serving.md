@@ -391,11 +391,31 @@ their streamed events during the admission, and text hashes for identity checks.
 
 ## Replica routing
 
-Qwen3.8-Flash-Next, Hy4-flash, Inkling 2 Mini and Nemotron 3.5 Bolt E4B declare the
-whole-model replica form. A single worker uses the one-node form. A router deployment can
-use two eligible whole-model workers for independent requests. Match model assets, backend and
-effective tier across workers. A request stays on one worker and keeps that node's execution
-identity. See [replica launch and checks](../../models/inkling2-mini/README.md#two-nodes-replicas).
+Qwen4-35B-A3B, Qwen3.8-Flash-Next, Hy4-flash, Inkling 2 Mini and Nemotron 3.5
+Bolt E4B declare the whole-model replica form. A single worker uses the one-node
+form. Start a whole-model worker on each node with matching model assets, backend,
+effective tier and generation levers. Then start the router:
+
+```sh
+strix serve qwen4-35b-a3b --pair --profile exact \
+  --replica http://node-a:8080 --replica http://node-b:8080
+```
+
+`strix-serve --model qwen4-35b-a3b` accepts the same pair options. Both commands
+use the model's replica rule via `strix-router`. Add `--print-effective-config`
+to inspect the selected form before contacting the workers. The router places
+requests by active lanes and queue depth, including its own outstanding
+submissions. It uses reported free KV and usable slots to break load ties.
+It honors named sessions and favors matching prompt prefixes within one slot of
+the least-loaded worker. Actual prefix reuse depends on the worker's cache
+admission. Inspect `/router/status` for the worker counters and
+`X-Strix-Replica` for the worker selected per response.
+
+The target-only Qwen pair-prefill CLI can use the shared interleaved map with
+`STRIX_PAIR_STAGE_MAP=auto` or an explicit stage map. The replica router serves
+long prompts on its whole-model workers. Pair prefill into a live replica
+slot needs a qualified handoff and a measured end-to-end crossover.
+See [replica launch and checks](../../models/inkling2-mini/README.md#two-nodes-replicas).
 
 ## Default prompt prefill
 

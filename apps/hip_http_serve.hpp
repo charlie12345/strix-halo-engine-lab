@@ -558,9 +558,9 @@ inline MtpDecodeServe make_http_serve(const Options& options, std::string engine
         if (serve::serve_health_record_enabled())
             config.health_record = http_health_record(options, 1, startup, assets);
         serve::GenerationQueue queue(options.http_max_queue);
-        if (!config.deployment.capacity_provider) config.deployment.capacity_provider = [&queue] {
+        if (!config.deployment.capacity_provider) config.deployment.capacity_provider = [&queue, kv = options.http_slot_kv_bytes] {
             const auto q = queue.snapshot();
-            return serve::ServeCapacity{1, q.running, std::nullopt, q.queued};
+            return serve::fixed_slot_capacity(1U, q.running, q.queued, kv);
         };
         serve::BackendProbeSlot probe([&] { queue.wake_control(); });
         const bool probing = config.health_record && config.health_record->backend_probe_enabled;
@@ -909,9 +909,9 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
             config.health_provider = [&] { return probe.snapshot(); };
         }
         config.deployment = deployment;
-        if (!config.deployment.capacity_provider) config.deployment.capacity_provider = [&queue, &runner] {
+        if (!config.deployment.capacity_provider) config.deployment.capacity_provider = [&queue, &runner, kv = options.http_slot_kv_bytes] {
             const auto q = queue.snapshot();
-            return serve::ServeCapacity{runner.slots(), q.running, std::nullopt, q.queued};
+            return serve::fixed_slot_capacity(runner.usable_slots(), q.running, q.queued, kv);
         };
         std::atomic<bool> failed{false};
         // --vision: image_url content parts on the batch route (per-slot image scopes, MtpBatchRunner) and on the

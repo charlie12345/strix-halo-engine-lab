@@ -1,5 +1,6 @@
 #include "strix/serve/replica_router.hpp"
 
+#include <array>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -60,6 +61,23 @@ void least_load() {
     states[0].ewma_ms_per_token = 20; states[1].ewma_ms_per_token = 12;
     require(router.place(request("d"), states) == 1, "equal load: the faster replica");
     router.finished(1, request("d"));
+}
+
+void test_pair_capacity() {
+    ReplicaRouter router(2, 256, 64, false, true);
+    std::array<ReplicaState, 2> states{};
+    states[0].healthy = states[1].healthy = true;
+    states[0].capacity = fixed_slot_capacity(4, 1, 0, 100);
+    states[1].capacity = fixed_slot_capacity(4, 1, 0, 200);
+    require(router.place(request("more KV"), states) == 1, "equal load favors greater free KV");
+    router.finished(1, request("more KV"));
+    states[1].capacity.queue_depth = 1;
+    require(router.place(request("less queued"), states) == 0, "queued requests outweigh free KV");
+    router.finished(0, request("less queued"));
+    states[1].capacity = fixed_slot_capacity(5, 1, 0, {});
+    require(router.place(request("more slots"), states) == 1, "unknown KV uses materialized lane capacity");
+    require(fixed_slot_capacity(2, 3, 0, 500).kv_bytes_free == 0, "overbooked lanes have no free credit");
+    require(!fixed_slot_capacity(2, 0, 0, UINT64_MAX).kv_bytes_free, "overflow does not advertise credit");
 }
 
 void work_aware_placement() {
@@ -246,6 +264,7 @@ int main() {
     try {
         least_load();
         work_aware_placement();
+        test_pair_capacity();
         session_stickiness();
         prefix_affinity();
         unhealthy_and_excluded();

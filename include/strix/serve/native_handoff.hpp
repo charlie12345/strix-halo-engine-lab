@@ -25,6 +25,15 @@ namespace strix::serve {
     native.host = request.bind;
     native.port = request.port;
     native.print_effective_config = request.print;
+    native.pair = request.pair;
+    native.pair_replicas = request.pair_replicas;
+    if (request.pair) {
+        native.rank = request.rank;
+        native.loop = request.loop;
+        native.loop_exit = request.loop_exit;
+        native.all_on = request.all_on;
+        native.all_on_band = request.all_on_band;
+    }
     native.device_count = request.placement.devices;
     native.topology = request.topology;
     native.placement_prompt_rows = request.placement.prompt_rows;

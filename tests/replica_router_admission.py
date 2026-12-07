@@ -47,13 +47,17 @@ def worker(worker_id):
             thread.join()
 
 
-def run(router, description, a, b, refusal=None):
+def run(router, description, a, b, refusal=None, pair=False):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
     cmd = [router, "--description", str(description), "--listen", f"127.0.0.1:{port}",
            "--replica", f"http://127.0.0.1:{a.server_port}",
            "--replica", f"http://127.0.0.1:{b.server_port}", "--poll-ms", "20"]
+    if pair:
+        cmd.append("--pair")
+        inspected = subprocess.run(cmd + ["--print-effective-config"], check=True, capture_output=True, text=True)
+        assert json.loads(inspected.stdout)["pair_decode"] == "replica", inspected.stdout
     with (tempfile.TemporaryFile(mode="w+", encoding="utf-8", dir=description.parent) as log,
           subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT) as proc):
         def output():
@@ -107,4 +111,5 @@ if __name__ == "__main__":
         run(sys.argv[1], description, a, b, "worker_instance_id")
         b.worker_id = "second"
         run(sys.argv[1], description, a, b)
+        run(sys.argv[1], description, a, b, pair=True)
     print("replica router admission: duplicate and missing IDs refused, distinct IDs served and rechecked")

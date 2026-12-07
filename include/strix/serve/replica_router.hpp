@@ -42,7 +42,8 @@ enum class RouteReason : std::uint8_t { none, session, prefix, load };
 //  1. a named session goes to the replica that holds it (while that replica is healthy);
 //  2. the replica with the longest matching chain of prompt block hashes, unless its load exceeds the least loaded
 //     healthy replica by more than one slot;
-//  3. least load, then lower ewma_ms_per_token, then lower index.
+//  3. least load, then more reported KV and slots when prefer_capacity is enabled,
+//     then lower ewma_ms_per_token, then lower index.
 // Load = max(slots_busy + queue_depth as reported, requests this router placed there and has not finished): the
 // second term covers placements made between two status reads.
 // Unhealthy replicas are never chosen; with none healthy place() returns kNoReplica and records nothing.
@@ -50,7 +51,8 @@ enum class RouteReason : std::uint8_t { none, session, prefix, load };
 class ReplicaRouter {
 public:
     static constexpr std::size_t kMaxReplicas = 64;
-    explicit ReplicaRouter(std::size_t replicas, std::size_t affinity_entries = 4096, std::size_t block_bytes = 1024, bool work_aware = false);
+    explicit ReplicaRouter(std::size_t replicas, std::size_t affinity_entries = 4096, std::size_t block_bytes = 1024,
+        bool work_aware = false, bool prefer_capacity = false);
 
     // Returns the replica index, or kNoReplica. states.size() must equal replicas().
     std::size_t place(const RouteRequest& request, std::span<const ReplicaState> states);
@@ -74,6 +76,7 @@ private:
 
     mutable std::mutex mutex_;
     std::size_t block_bytes_;
+    bool prefer_capacity_;
     std::vector<std::uint64_t> inflight_;
     std::vector<std::uint64_t> inflight_tokens_;  // allocated only for work-aware placement
     std::vector<std::uint64_t> reserved_kv_bytes_;

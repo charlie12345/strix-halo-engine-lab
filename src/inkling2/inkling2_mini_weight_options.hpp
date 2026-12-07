@@ -743,16 +743,16 @@ MiniDecoderLevers configure_mini_decoder(Decoder& decoder, moe_core::grouped_w4a
                                          bool screened_head, unsigned verify_rows, bool route_prune,
                                          unsigned dense_a4w4 = 0U, bool fp8_attention = false,
                                          bool block_scaled_moe_decode = false, bool expert_gemm_turbo = false,
-                                         bool route_ksplit = false) {
+                                         bool route_ksplit = false, bool block_scaled_moe_column = false) {
     decoder.set_route_prune(route_prune);
     decoder.set_expert_gemm_turbo(block_scaled_moe_decode && expert_gemm_turbo);
     if constexpr (requires { decoder.set_route_ksplit(route_ksplit); }) decoder.set_route_ksplit(route_ksplit);
     else if (route_ksplit) throw std::invalid_argument("STRIX_HIP_MOE_ROUTE_KSPLIT: this decoder has no fused router");
     namespace gemm = moe_core::expert_gemm;
-    if (block_scaled_moe_decode && (!expert_gemm_turbo || gemm::override_from_env() == gemm::Override::fused)) {
+    if (block_scaled_moe_decode && (!block_scaled_moe_column || gemm::override_from_env() == gemm::Override::fused)) {
         decoder.enable_block_scaled_moe_decode();  // explicit request: a refusal refuses the load
     } else if (block_scaled_moe_decode) {
-        // The TURBO column default (expert_gemm_turbo = the image comes from the column): a device or build without
+        // For the TURBO column default, a device or build without
         // the SM120 image declines it (the decoder already recorded the strix-decline/v1 line) and keeps FAST's MoE.
         try {
             decoder.enable_block_scaled_moe_decode();
@@ -783,7 +783,8 @@ MiniDecoderLevers configure_mini_decoder(Decoder& decoder, const profile::Resolu
                                   mini_screened_head(tier), mini_verify_rows(tier), mini_route_prune(tier),
                                   mini_dense_a4w4(tier), mini_prompt_fp8_attention(tier),
                                   mini_block_scaled_moe_decode(tier, kMiniBuildBackend),
-                                  mini_expert_gemm_turbo(tier), mini_route_ksplit(tier, kMiniBuildBackend));
+                                  mini_expert_gemm_turbo(tier), mini_route_ksplit(tier, kMiniBuildBackend),
+                                  mini_block_scaled_moe_from_column(tier));
 }
 
 // The expert operand class a run on `backend` ("hip", "cuda") executes. The NVFP4 W4A4 classes run on the CUDA backend only

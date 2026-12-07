@@ -354,7 +354,7 @@ inline MiniServeCohort make_mini_device_cohort(
                                             opt.attn_projected_bias, opt.screened_head, draft_verify_rows,
                                             opt.route_prune, opt.dense_a4w4, opt.fp8_attention,
                                             block_scaled_moe_decode,
-                                            opt.expert_gemm_turbo, opt.route_ksplit);
+                                            opt.expert_gemm_turbo, opt.route_ksplit, opt.block_scaled_moe_column);
             // Admitted speculation: one-lane verify windows on any slot (per-slot tapes count in the slot's bytes). The
             // decoder declines windows on a calibrated low-bit target (mini_speculation_policy never requests both).
             windows = decoder->set_slot_windows(wants_windows);
@@ -649,7 +649,8 @@ inline MiniServeCohort make_mini_device_cohort(
                 ? std::string_view(experts->value) : "checkpoint",
             serve::controller_fusion_enabled() ? dense_policy.cuda_controller : serve::ResidentCudaControllerBand::off,
             selected_kv.paged, tail, packed_decode, block_scaled_moe_decode, wide_grouped_moe,
-            served_graphs, advance, lanes_bound && drafters.block.enabled(), mini_fused_expert_gemm_identity(opt.tier)}, "load");
+            served_graphs, advance, lanes_bound && drafters.block.enabled(),
+            mini_expert_gemm_identity(block_scaled_moe_decode && opt.expert_gemm_turbo)}, "load");
     }
 #endif
     if constexpr (kServeHip) {

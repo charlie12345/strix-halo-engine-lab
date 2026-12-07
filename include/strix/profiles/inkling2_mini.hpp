@@ -726,17 +726,20 @@ inline constexpr profile::switch_set::Set kMiniServePresetTurboHip{"STRIX_SERVE_
                                                                    kMiniServePresetTurboHipMembers};
 // CUDA members of the same set (FAST and TURBO, backend cuda only): tensor-core MoE at every served width. The
 // block-scaled NVFP4/MXFP8 decode and verify image (STRIX_INK_MOE_BLOCK_SCALED_DECODE, sm_120; its FAST default
-// waits for gate v2) and the small-M / mid block-scaled expert bodies (STRIX_MOE_EXPERT_GEMM=w4a4,
-// moe_core/expert_gemm_select.hpp; the grouped MXFP8 small-M device test checks every output within 2^-14 of the
-// exact product sum, the NVFP4 one bitwise). HIP keeps its own MoE. Without this set, the NVFP4 small-M / mid body
-// of the shared table is the TURBO default (Tier::turbo, provisional) exactly where the block-scaled image binds from
-// its TURBO column: one decision, mini_expert_gemm_turbo, for the command line and the server.
+// waits for gate v2) and the small-M / mid expert bodies. FAST wide binds the split body, and TURBO wide
+// binds the shared table's per-launch policy. HIP keeps its own MoE.
 inline constexpr std::array<profile::switch_set::Member, 2> kMiniServePresetCudaMembers{{
     {"STRIX_INK_MOE_BLOCK_SCALED_DECODE", "1", "cuda"},
     {"STRIX_MOE_EXPERT_GEMM", "w4a4", "cuda"},
 }};
 inline constexpr profile::switch_set::Set kMiniServePresetCuda{"STRIX_SERVE_PRESET", "wide", "serve-preset-cuda",
                                                                kMiniServePresetCudaMembers};
+inline constexpr std::array<profile::switch_set::Member, 2> kMiniServePresetCudaTurboMembers{{
+    kMiniServePresetCudaMembers[0],
+    {"STRIX_MOE_EXPERT_GEMM", "table", "cuda"},
+}};
+inline constexpr profile::switch_set::Set kMiniServePresetCudaTurbo{"STRIX_SERVE_PRESET", "wide", "serve-preset-cuda",
+                                                                    kMiniServePresetCudaTurboMembers};
 
 // A member is present when it is a lever of this profile, the K/V paging switch (read by mini_kv_paged), the decode
 // query-packing lever (read from the tier lookup by serve::resolve_resident_cuda_decode_attention), or a serve switch
@@ -771,8 +774,9 @@ inline constexpr profile::switch_set::Set kMiniServePresetCuda{"STRIX_SERVE_PRES
         env = profile::switch_set::bind(std::move(env), kMiniServePresetTurboHip, mini_serve_preset_member_present,
                                         receipt, backend);
     if (on && backend == "cuda")
-        env = profile::switch_set::bind(std::move(env), kMiniServePresetCuda, mini_serve_preset_member_present,
-                                        receipt, backend);
+        env = profile::switch_set::bind(std::move(env), requested_tier == profile::Name::turbo ?
+                                            kMiniServePresetCudaTurbo : kMiniServePresetCuda,
+                                        mini_serve_preset_member_present, receipt, backend);
     // Serve-core members are read from the process environment: export the bound ones (an explicit value stays).
     if (on)
         (void)serve::export_serve_switches([&env](const char* key) { return profile::environment(env, key); },
@@ -1068,22 +1072,15 @@ inline bool mini_hip_register_grouped_moe(const profile::Resolution& tier) {
            (entry->status == profile::Status::provisional || entry->status == profile::Status::set);
 }
 
-[[nodiscard]] inline bool mini_fused_expert_gemm(profile::Name tier) {
+[[nodiscard]] inline std::string_view mini_expert_gemm_identity(bool expert_gemm_turbo) {
     namespace gemm = moe_core::expert_gemm;
-    return tier == profile::Name::turbo && gemm::override_from_env() == gemm::Override::fused;
+    return expert_gemm_turbo ? gemm::fused_policy_identity(gemm::override_from_env()) : std::string_view{};
 }
 
-[[nodiscard]] inline std::string_view mini_fused_expert_gemm_identity(profile::Name tier) {
-    return mini_fused_expert_gemm(tier) ? moe_core::expert_gemm::kFusedIdentity : std::string_view{};
-}
-
-// The split body keeps its TURBO column policy. The explicit fused body also
-// admits a block-scaled image that the user or a serving preset selects.
+// The image may come from the TURBO column, the wide preset, or an explicit request.
 [[nodiscard]] inline bool mini_expert_gemm_turbo(const profile::Resolution& tier) {
-    if (tier.profile != profile::Name::turbo) return false;
-    if (mini_block_scaled_moe_from_column(tier)) return true;
     const auto* entry = tier.find(kMiniBlockScaledMoeDecode);
-    return entry && entry->value == "1" && mini_fused_expert_gemm(tier.profile);
+    return tier.profile == profile::Name::turbo && entry && entry->value == "1";
 }
 
 inline bool mini_block_scaled_moe_decode(const profile::Resolution& tier, std::string_view backend) {

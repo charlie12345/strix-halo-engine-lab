@@ -1934,13 +1934,13 @@ void test_block_scaled_moe_decode() {
             FakeDecoder refusing;
             refusing.refuses_block_scaled = true;
             static_cast<void>(mini::configure_mini_decoder(refusing, strix::moe_core::grouped_w4a4::Activations::bf16,
-                false, false, false, false, 0U, false, 0U, false, true, true));
+                false, false, false, false, 0U, false, 0U, false, true, true, false, true));
             require(!refusing.block_scaled_decode && !refusing.expert_turbo,
                     "the TURBO column default declines on a device without the block-scaled image");
             bool refused = false;
             try {
                 static_cast<void>(mini::configure_mini_decoder(refusing, strix::moe_core::grouped_w4a4::Activations::bf16,
-                    false, false, false, false, 0U, false, 0U, false, true, false));
+                    false, false, false, false, 0U, false, 0U, false, true, true));
             } catch (const std::invalid_argument&) {
                 refused = true;
             }
@@ -1956,9 +1956,10 @@ void test_block_scaled_moe_decode() {
             FakeDecoder decoder;
             static_cast<void>(mini::configure_mini_decoder(decoder, candidate));
             require(decoder.block_scaled_decode &&
-                        decoder.w4a4 == strix::moe_core::grouped_w4a4::Activations::bf16 && !decoder.expert_turbo &&
+                        decoder.w4a4 == strix::moe_core::grouped_w4a4::Activations::bf16 &&
+                        decoder.expert_turbo == (name == profile::Name::turbo) &&
                         candidate.qualification().find(std::string(mini::kMiniBlockScaledMoeDecode)) != std::string::npos,
-                    "decode binding leaves prefill alone and has pending qualification");
+                    "explicit decode image follows the expert tier and has pending qualification");
             bool hip_refused = false;
             try { (void)mini::mini_block_scaled_moe_decode(candidate, "hip"); }
             catch (const std::invalid_argument&) { hip_refused = true; }

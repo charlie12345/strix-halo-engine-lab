@@ -58,6 +58,7 @@ profile::Lookup lookup_of(const Env& env) {
     // previous case exported (an explicit value in `env` is still read through the lookup).
     env_arms::set_env("STRIX_SERVE_FIXED_DEPTH", std::nullopt);
     env_arms::set_env("STRIX_SERVE_DECODING_GROUP_ROWS", std::nullopt);
+    env_arms::set_env("STRIX_MOE_EXPERT_GEMM", std::nullopt);
     return [&env](const char* key) -> const char* {
         const auto it = env.find(key);
         return it == env.end() ? nullptr : it->second.c_str();
@@ -329,7 +330,8 @@ int main() {
                             const bool cuda_set = s.receipt.find("[serve-preset-cuda] wide members:") != std::string::npos;
                             check(backend == "cuda" ? cuda_set &&
                                           s.receipt.find("STRIX_INK_MOE_BLOCK_SCALED_DECODE=1(bound)") != std::string::npos &&
-                                          s.receipt.find("STRIX_MOE_EXPERT_GEMM=w4a4(bound)") != std::string::npos
+                                          s.receipt.find(program ? "STRIX_MOE_EXPERT_GEMM=table(bound)"
+                                                                 : "STRIX_MOE_EXPERT_GEMM=w4a4(bound)") != std::string::npos
                                                     : !cuda_set,
                                   "CUDA tensor-core MoE members " + tag);
                         }
@@ -432,6 +434,7 @@ int main() {
     // A value other than the preset's is refused on both paths; "0" is off.
     check(server(Env{{"STRIX_SERVE_PRESET", "1"}}, std::nullopt, "cuda", profile::Name::fast).refused, "value 1 refused");
     // The serve-core members reach the process environment the serve core reads (both paths call the one binder).
+    (void)server(base_on, std::nullopt, "cuda", profile::Name::fast);
     check(envcfg::lookup_unrecorded("STRIX_SERVE_FIXED_DEPTH") == nullptr &&
               envcfg::lookup_unrecorded("STRIX_SERVE_DECODING_GROUP_ROWS") == nullptr &&
               envcfg::lookup_unrecorded("STRIX_SERVE_WIDE_MIXED_GRAPHS") != nullptr &&
@@ -439,6 +442,19 @@ int main() {
               envcfg::lookup_unrecorded("STRIX_MOE_EXPERT_GEMM") != nullptr &&
               std::string_view(envcfg::lookup_unrecorded("STRIX_MOE_EXPERT_GEMM")) == "w4a4",
           "serve switches exported");
+    const auto turbo_moe = server(base_on, std::nullopt, "cuda", profile::Name::turbo);
+    const char* gemm_policy = envcfg::lookup_unrecorded("STRIX_MOE_EXPERT_GEMM");
+    check(turbo_moe.members.at("STRIX_MOE_EXPERT_GEMM") == "table" &&
+              gemm_policy && std::string_view(gemm_policy) == "table",
+          "TURBO wide exports the regime policy");
+    for (const char* body : {"fused", "w4a4", "incumbent"}) {
+        Env own = base_on;
+        own["STRIX_MOE_EXPERT_GEMM"] = body;
+        const auto bound = server(own, std::nullopt, "cuda", profile::Name::turbo);
+        check(bound == cli(own, std::nullopt, "cuda", profile::Name::turbo) &&
+                  bound.members.at("STRIX_MOE_EXPERT_GEMM") == body,
+              std::string("explicit TURBO MoE body wins: ") + body);
+    }
     // Startup admission of every preset on every backend it claims, each tier it accepts, no explicit --kv: the
     // command-line / server sequence (option stage, tier stage, paging + K/V, resolve) ends in the same admission
     // the resident decoder calls before allocating (serve::admit_resident_kv_form), which must not decline.

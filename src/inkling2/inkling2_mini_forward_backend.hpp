@@ -545,8 +545,8 @@ public:
         // the same grouped block-scaled body (m16n8k64 mxf4nvf4, small-M tile policy of sm120/grouped_w4a4_layout.hpp)
         // instead of the scalar rows launch. Same refusals as the explicit image; EXACT never binds a W4A4 class.
         // The body comes from the shared expert GEMM table (moe_core/expert_gemm_select.hpp) for the decode / verify
-        // regime: NVFP4 (W4A4) and MXFP8 (coda) x sm_120 x small-M / mid, STRIX_MOE_EXPERT_GEMM=w4a4 (bound by the
-        // CUDA wide preset). The shared dispatch picks the body per launch (expert_small_m::selected); this adapter only
+        // regime: NVFP4 (W4A4) and MXFP8 (coda) x sm_120 x small-M / mid.
+        // The shared dispatch picks the body per launch (expert_small_m::selected); this adapter only
         // binds the block-scaled image (same admission predicate as the explicit switch) and reserves the arena.
         if (enabled && w4a4_decode_rows_selected(mx) && !moe_decode_image_ &&
             mini_grouped::block_scaled_decode_refusal(block_scaled_decode_request()) == nullptr) {
@@ -574,7 +574,7 @@ public:
     void reserve_small_m_arena() {
         if (small_m_arena_ || !moe_decode_image_) return;
         namespace gemm = moe_core::expert_gemm;
-        const bool fused = expert_gemm_turbo_ && gemm::override_from_env() == gemm::Override::fused;
+        const bool fused = expert_gemm_turbo_ && !gemm::fused_policy_identity(gemm::override_from_env()).empty();
         const auto bytes = moe_core::expert_small_m::bytes(max_rows_, kExpertsPerToken, kExperts, MiniMoeConfig::hidden,
                                                            MiniMoeConfig::intermediate, fused);
         if (bytes == 0U) return;
@@ -861,9 +861,8 @@ public:
         small_m_ready_ = binding.small_m_ready;
         if (w4a4_decode_rows_selected(false) || w4a4_decode_rows_selected(true)) reserve_small_m_arena();
         programs_.reset_step_graph();
-        namespace gemm = moe_core::expert_gemm;
-        const auto identity = expert_gemm_turbo_ && gemm::override_from_env() == gemm::Override::fused
-            ? gemm::kFusedIdentity : lowprec::kBlockScaledDecodeIdentity;
+        const auto policy = mini_expert_gemm_identity(expert_gemm_turbo_);
+        const auto identity = policy.empty() ? lowprec::kBlockScaledDecodeIdentity : policy;
         std::fprintf(stderr, "strix-moe-block-scaled-decode %s nvfp4=%u mxfp8=%u workspace=%zu descriptor_capacity=%u\n",
                      identity.data(), binding.nvfp4_layers, binding.mxfp8_layers,
                      binding.workspace_bytes, tiles_);

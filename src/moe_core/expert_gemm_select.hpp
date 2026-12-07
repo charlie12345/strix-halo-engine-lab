@@ -45,7 +45,7 @@ enum class Body : std::uint8_t {
     incumbent,     // the caller's existing path
     grouped_w4a4,  // sm_120 grouped block-scaled body (src/cuda/core/arch/sm120/grouped_w4a4.cuh), small-M policy below 64 rows
     grouped_mxfp8, // sm_120 small-M MXFP8 body (src/cuda/core/arch/sm120/grouped_mxfp8.cuh, m16n8k32 kind::mxf8f6f4 E4M3)
-    grouped_fused, // two-stage block-scaled expert body, explicit TURBO only
+    grouped_fused, // two-stage block-scaled expert body, TURBO only
     grouped_iu4a4, // RDNA integer W4A4 body on v_wmma_i32_16x16x16_iu4: the rotated g32 class (core/iu4a4_dense.hpp grouped
                    // trait); GGUF banks also keep the 64-input chain forms (moe_core/hip_grouped_iu4_g64.hpp) as explicit forms
 };
@@ -69,15 +69,14 @@ struct Row {
 enum class Tier : std::uint8_t { exact, fast, turbo };
 
 // The capability table. Prefill W4A4 is already the bound FAST class (set_moe_w4a4) wherever the class is selected;
-// small-M and mid stay opt-in at FAST until the moeport device ticket passes. NVFP4 small-M / mid are the TURBO default
-// (provisional: no speed or quality claim here; pending the RTX TURBO quality + speed receipt). MXFP8 banks (Inkling2 coda layers): small-M and mid
-// rows on the m16n8k32 kind::mxf8f6f4 body, opt-in until the device gate; MXFP8 prefill keeps its incumbent (no row).
+// Small-M and mid stay opt-in at FAST. The TURBO table uses the fused form in small-M and the split body in mid.
+// The split body also serves as the fallback when the fused form declines. MXFP8 prefill keeps its incumbent (no row).
 inline constexpr Row kTable[] = {
     {ExpertWeights::nvfp4, lowprec::Device::sm_120, Regime::small_m, Body::grouped_w4a4, false, true},
     {ExpertWeights::nvfp4, lowprec::Device::sm_120, Regime::mid, Body::grouped_w4a4, false, true},
     {ExpertWeights::nvfp4, lowprec::Device::sm_120, Regime::prefill, Body::grouped_w4a4, true, true},
-    {ExpertWeights::mxfp8, lowprec::Device::sm_120, Regime::small_m, Body::grouped_mxfp8, false, false},
-    {ExpertWeights::mxfp8, lowprec::Device::sm_120, Regime::mid, Body::grouped_mxfp8, false, false},
+    {ExpertWeights::mxfp8, lowprec::Device::sm_120, Regime::small_m, Body::grouped_mxfp8, false, true},
+    {ExpertWeights::mxfp8, lowprec::Device::sm_120, Regime::mid, Body::grouped_mxfp8, false, true},
     // NVFP4 / MXFP8 banks on RDNA integer WMMA (Inkling2): prefill only, explicit; the same class as the model's own
     // STRIX_INK_MOE_W4A4=iu4 switch, under the model's a4_policy recipe (weight rule, a8_layers).
     {ExpertWeights::nvfp4, lowprec::Device::rdna3, Regime::prefill, Body::grouped_iu4a4, false, false},
@@ -120,9 +119,14 @@ inline constexpr Row kTable[] = {
 // fast = the launch runs a FAST-class arithmetic (EXACT callers pass false and always get the incumbent).
 [[nodiscard]] constexpr Body select(ExpertWeights weights, lowprec::DeviceCaps caps, unsigned rows, Tier tier,
                                     Override over = Override::table) noexcept {
-    const Row* row = tier != Tier::exact ? find(weights, caps, regime_for(rows)) : nullptr;
-    if (row == nullptr || over == Override::incumbent) return Body::incumbent;
-    if (over == Override::fused && tier == Tier::turbo && regime_for(rows) != Regime::prefill)
+    if (tier == Tier::exact || rows == 0U || over == Override::incumbent) return Body::incumbent;
+    const Regime regime = regime_for(rows);
+    const Row* row = find(weights, caps, regime);
+    if (row == nullptr) return Body::incumbent;
+    // One small-M tile covers the launch's expert M bound. Wider launches keep the split projection.
+    // rows is the actual GEMM launch extent, including rows executed inside a captured graph.
+    if (tier == Tier::turbo && regime != Regime::prefill &&
+        (over == Override::fused || (over == Override::table && regime == Regime::small_m)))
         return Body::grouped_fused;
     if (over == Override::w4a4 || row->default_on || (tier == Tier::turbo && row->turbo_on)) return row->body;
     return Body::incumbent;

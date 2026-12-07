@@ -10,7 +10,15 @@ namespace strix::moe_core::expert_gemm {
 enum class Override : std::uint8_t { table, w4a4, incumbent, fused };
 
 inline constexpr std::string_view kFusedIdentity = "grouped-block-scaled-fused@1";
+inline constexpr std::string_view kRegimeIdentity = "grouped-block-scaled-regime@1";
 inline constexpr std::string_view kOverrideEnv = "STRIX_MOE_EXPERT_GEMM";
+
+// Identity of a TURBO policy that can dispatch the fused body.
+[[nodiscard]] constexpr std::string_view fused_policy_identity(Override over) noexcept {
+    if (over == Override::table) return kRegimeIdentity;
+    if (over == Override::fused) return kFusedIdentity;
+    return {};
+}
 
 // Read once per process, after the entry point has bound its startup preset.
 [[nodiscard]] inline Override override_from_env() {

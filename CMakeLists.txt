@@ -498,6 +498,9 @@ if(BUILD_TESTING)
         add_test(NAME strix-qwen4-join-tests
             COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen4_join_test.py")
         set_tests_properties(strix-qwen4-join-tests PROPERTIES LABELS "cpu;qwen;tools" TIMEOUT 60)
+        add_test(NAME strix-qwen4-mtp-relayout-tests
+            COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen4_mtp_relayout_test.py")
+        set_tests_properties(strix-qwen4-mtp-relayout-tests PROPERTIES LABELS "cpu;qwen;tools" TIMEOUT 60)
         # Synthetic width-2048 TRLDNS1 fixture for strix-hip-dense-trellis-tests (host part).
         add_test(NAME strix-dense-trellis-synthetic-fixture-tests
             COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/dense_trellis_synthetic_fixture_test.py")

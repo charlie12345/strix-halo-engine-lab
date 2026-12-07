@@ -196,13 +196,16 @@ bits ships under a named FAST policy and passes the [quality gate](../../tools/s
 
 ### Qwen decode catalogue and CUDA model geometry
 
-`STRIX_HIP_CATALOGUE_STEP=1` binds each stage of the compiled serial HIP
-schedule through the shared executable catalogue. CLI and HTTP use it for the
-retained serial launcher tables, including the serial tables that supply
-known-prefix windows. Startup reports the bound stage count and the two plan
-identities. The existing arithmetic and workspace selection remain with each
-operator. The candidate requires same-binary bitwise parity and a measured
-gain before it becomes automatic.
+With `STRIX_HIP_CATALOGUE_STEP=1`, every compiled serial HIP schedule binds its stages through the shared
+executable catalogue in every tier. The switch covers the decode step, the
+known-prefix window rows, the MTP prompt prefill plan and the cohort request
+stacks, on CLI and HTTP. Each stage has one catalogue key per rows class; the
+catalogue hands back the retained typed launcher, so the launch plan (steps,
+functions, user data, plan identity) is the registry plan field for field and
+the machine code is unchanged. Startup reports the bound stage count and the
+two plan identities. The registry-only plan remains the default.
+The existing arithmetic and workspace selection remain with each
+operator.
 
 The CUDA driver resolves its host geometry from the first GGUF shard and the
 model rows generated from the TOML specifications. It checks declared geometry

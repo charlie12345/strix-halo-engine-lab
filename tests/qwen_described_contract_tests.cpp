@@ -5,9 +5,13 @@
 #include "strix/model_description.hpp"
 #include "strix/model_registry.hpp"
 #include "strix/qwen_model_description.hpp"
+#include "strix/qwen/model_geometry.hpp"
 
 #include <cstdio>
+#include <cstdint>
 #include <cstdlib>
+#include <iterator>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -143,6 +147,29 @@ void gguf_resolution() {
           "qwen4 contract refuses a wrong width");
 }
 
+// HIP (described contracts) and CUDA (qwen_exp shapes) select through one geometry table: every row has its contract
+// with the same architecture, width and depth, and the resolver returns the row the shared selector picks.
+void shared_geometry() {
+    const auto contracts = ModelContract::described_qwen_contracts();
+    check(contracts.size() == std::size(strix::qwen::kGeometries), "one geometry row per described contract");
+    for (const auto& g : strix::qwen::kGeometries) {
+        const auto c = ModelContract::described_qwen_contract(g.name);
+        check(c.has_value(), "geometry row without a described contract");
+        check(c->gguf_architecture == g.architecture && c->hidden_size == g.hidden && c->hidden_layers == g.layers &&
+                  c->mtp_full_attention_layers == 1U,
+              "contract and geometry row disagree on architecture / width / depth / MTP block");
+        const std::string arch(g.architecture);
+        for (const std::uint64_t blocks : {std::uint64_t{g.layers}, std::uint64_t{g.layers} + 1U}) {
+            check(strix::qwen::select_geometry(g.architecture, g.hidden, blocks) == &g, "shared selector row");
+            check(qd::resolve_gguf_contract(header(arch, g.hidden, blocks)).name == g.name,
+                  "HIP resolver follows the shared selector");
+        }
+    }
+    check(strix::qwen::select_geometry("qwen4exp", 2048, 48) == nullptr, "width of one model, depth of another");
+    check(strix::qwen::select_geometry("qwen4exp", std::nullopt, std::nullopt) == &strix::qwen::kGeometries[0],
+          "absent width and depth keep the first row of the architecture");
+}
+
 void admission() {
     const auto q = ModelContract::qwen4_35b_a3b();
     const auto f = ModelContract::qwen38_flash_next();
@@ -193,6 +220,7 @@ int main(int argc, char** argv) {
         flash_next_unchanged();
         qwen4_contract(root);
         gguf_resolution();
+        shared_geometry();
         admission();
         registry_select(root);
     } catch (const std::exception& e) {

@@ -243,7 +243,7 @@ void check_add() {
 int main() {
     try {
         check_entries(Backend::cuda, device::ArchMask::sm120, device::ArchMask::gfx1151, 162, 54);
-        check_entries(Backend::hip, device::ArchMask::gfx1151, device::ArchMask::sm120, 86, 25);
+        check_entries(Backend::hip, device::ArchMask::gfx1151, device::ArchMask::sm120, 134, 25);
         check_named_keys();
         const strix::ExecutionLauncher native{.key = "fixture", .implementation_identity = 1U,
             .function = [](const strix::ExecutionDispatchContext&, void*) {}};
@@ -257,7 +257,10 @@ int main() {
             strix::ExecutionKernelBinding binding;
             binding.op = op;
             require(bind_hip_serial_stage(binding, 1U, &native) == &native, "missing typed HIP serial stage");
-            require(!bind_hip_serial_stage(binding, 2U, &native), "multi-row site admitted by serial stage");
+            for (const std::uint32_t rows : {2U, 8U, 9U, 32U, 33U, 4096U})
+                require(bind_hip_serial_stage(binding, rows, &native) == &native,
+                        "window / prompt rows class missing a typed HIP serial stage");
+            require(!bind_hip_serial_stage(binding, 0U, &native), "empty site admitted by serial stage");
             require(!bind_hip_serial_stage(binding, 1U, nullptr), "stage admitted without a launcher");
         }
         check_launchsite_cost_scratch();
@@ -265,7 +268,7 @@ int main() {
         check_operation_capabilities();
         require(Catalog::builtin(Backend::cpu).size() == 0 && Catalog::builtin(Backend::sycl).size() == 0,
                 "unexpected CPU or SYCL builtin");
-        std::cout << "PASS exec_catalog: 162 CUDA keys, 86 HIP keys, host bindings and cost fields\n";
+        std::cout << "PASS exec_catalog: 162 CUDA keys, 134 HIP keys, host bindings and cost fields\n";
     } catch (const std::exception& error) {
         std::cerr << "FAIL exec_catalog: " << error.what() << '\n';
         return 1;

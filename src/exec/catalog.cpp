@@ -830,15 +830,23 @@ constexpr KernelEntry hip_entries[] = {
     ROW(final_hyper_mix, mix, "serial.hc.final", "src/hip_hyper_mix_launcher.hip") \
     ROW(lm_head, head, "serial.head", "src/hip_lm_head_launcher.hip")
 
+// A composite stage runs every row of its compiled plan itself (decode r1, known-prefix window rows, the MTP prompt
+// prefill), so one launcher serves each rows class: the key names the class, the launcher accepts any width.
 #define STRIX_HIP_SERIAL_REF(op, kind, form, file) \
-    constexpr LauncherRef hip_serial_##op{form, file, "serial", 1U};
+    constexpr LauncherRef hip_serial_##op{form, file, "serial", std::numeric_limits<std::uint32_t>::max()};
 STRIX_HIP_SERIAL_STAGES(STRIX_HIP_SERIAL_REF)
 #undef STRIX_HIP_SERIAL_REF
 
 constexpr KernelEntry hip_serial_entries[] = {
 #define STRIX_HIP_SERIAL_ENTRY(op, kind, form, file) \
     instance<OperandClass::f32_fma, RowsClass::r1, hip_serial_##op>( \
-        graph::Op::kind, form, {"", 0U}, device::ArchMask::gfx1151, form ".hip.v1", false),
+        graph::Op::kind, form, {"", 0U}, device::ArchMask::gfx1151, form ".hip.v1", false), \
+    instance<OperandClass::f32_fma, RowsClass::r2_8, hip_serial_##op>( \
+        graph::Op::kind, form, {"", 0U}, device::ArchMask::gfx1151, form ".hip.r2_8.v1", false), \
+    instance<OperandClass::f32_fma, RowsClass::r9_32, hip_serial_##op>( \
+        graph::Op::kind, form, {"", 0U}, device::ArchMask::gfx1151, form ".hip.r9_32.v1", false), \
+    instance<OperandClass::f32_fma, RowsClass::tall, hip_serial_##op>( \
+        graph::Op::kind, form, {"", 0U}, device::ArchMask::gfx1151, form ".hip.tall.v1", false),
     STRIX_HIP_SERIAL_STAGES(STRIX_HIP_SERIAL_ENTRY)
 #undef STRIX_HIP_SERIAL_ENTRY
 };
@@ -861,11 +869,11 @@ bool KernelKey::operator==(const KernelKey& other) const noexcept { return key_f
 
 const ExecutionLauncher* bind_hip_serial_stage(
     const ExecutionKernelBinding& step, std::uint32_t rows, const ExecutionLauncher* launcher) {
-    if (!launcher) return nullptr;
+    if (!launcher || rows == 0) return nullptr;
     const auto key = [&]() -> KernelKey {
         switch (step.op) {
 #define STRIX_HIP_SERIAL_KEY(op, kind, form, file) \
-        case SerialOp::op: return {graph::Op::kind, form, {"", 0U}, OperandClass::f32_fma, RowsClass::r1};
+        case SerialOp::op: return {graph::Op::kind, form, {"", 0U}, OperandClass::f32_fma, rows_class(rows)};
         STRIX_HIP_SERIAL_STAGES(STRIX_HIP_SERIAL_KEY)
 #undef STRIX_HIP_SERIAL_KEY
 #undef STRIX_HIP_SERIAL_STAGES

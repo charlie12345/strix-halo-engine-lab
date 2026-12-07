@@ -16,6 +16,7 @@
 #include "strix/cohort_step_plan.hpp"
 #include "strix/spec/mtp/hip_mtp_greedy_runtime.hpp"
 #include "strix/spec/mtp/hip_mtp_window_verifier.hpp"
+#include "strix/serve/cohort_budget_tail.hpp"
 #include "strix/serve/cohort_regimes.hpp"
 #include "strix/known_window_cohort.hpp"
 #include "strix/model_data/qwen4_35b_a3b.hpp"
@@ -426,8 +427,18 @@ private:
 
     void forward_round(std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top, bool packed) {
         const auto same_lanes = std::ranges::equal(groups_, regime_lanes_, {}, &serve::CohortGroup::lane);
-        const auto regime = same_lanes ? regime_ : serve::CohortRegime::incumbent;
-        pass_regime_ = regime;
+        pass_regime_ = same_lanes ? regime_ : serve::CohortRegime::incumbent;
+        const bool budget_tail = !packed && pass_regime_ == serve::CohortRegime::incumbent &&
+            groups_.size() <= serve::CohortRegimes::max_speculative && cohort_auto() &&
+            !known_window_cohort_feature_off("budget_tail") &&
+            serve::cohort_budget_tail_fits(groups_, kOwnerRows, kWideRows,
+                [&](const serve::CohortGroup& group, std::uint32_t owner) {
+                    const auto& state = state_.at(group.lane);
+                    return !state.sampler && !state.selection && !runner_.lane_image_bound(group.lane) &&
+                        fits_prefix(group.lane, owner, group.rows);
+                });
+        // Use the batched target plan without changing the round's draft offer or price samples.
+        const auto regime = budget_tail ? serve::CohortRegime::batched : pass_regime_;
         const bool tiled_wide = regime != serve::CohortRegime::incumbent;
         const bool wide = tiled_wide || (wide_verify_ && groups_.size() >= kWideMinLanes);
         regime_lanes_.clear();
@@ -543,10 +554,10 @@ private:
             if (trace()) {
                 const auto name = serve::cohort_regime_name(regime);
                 std::fprintf(stderr, "cohort backend: pass lanes %zu forwards %u chunks %zu solo %zu "
-                             "rows=%zu physical=%u peak=%u regime=%.*s\n",
+                             "rows=%zu physical=%u peak=%u regime=%.*s budget_tail=%u\n",
                              requests_.size(), verify_work_.passes, chunks_.size(), groups_.size() - shared.size(),
                              tokens.size(), verify_work_.physical_rows, verify_work_.max_pass_rows,
-                             static_cast<int>(name.size()), name.data());
+                             static_cast<int>(name.size()), name.data(), static_cast<unsigned>(budget_tail));
             }
             if (shared.empty()) return;
             pass_ = HipMtpWindowVerifier::forward_cohort(requests_, primaries_, chunks_, pass_chunks_, tiled_wide);

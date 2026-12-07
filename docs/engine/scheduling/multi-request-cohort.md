@@ -41,6 +41,16 @@ arms bound by the backend and target-only decode. Qwen dense CUDA can batch MTP
 catch-up and each draft depth across lanes with the shared round proposal hook.
 Bindings without the batched hook can still propose per lane.
 
+With automatic cohort scheduling, the shared HIP MTP binding verifies an eligible greedy
+round of two to eight lanes in one pass when their budgets leave unequal window widths
+or only pending rows. A pending-only lane uses the first row of a two-row prefix owner.
+Each lane supplies its own real prefix, and only its accepted rows are committed. The
+shared planner requires serial-equivalent prefix owners for the whole round within its
+physical row budget. The route applies to HTTP and the tiled CLI's shared cohort scheduler.
+`STRIX_COHORT_AUTO=0` disables this automatic tail plan. Device parity and timing checks
+are pending. With `STRIX_COHORT_AB=1`, `STRIX_COHORT_AB_OFF=budget_tail` restores the
+incumbent tail plan on odd cohort rounds for attribution.
+
 On the HIP MTP cohort route (Qwen Flash-family targets), a draft round of two or more lanes
 runs draft step k of every open lane as one multi-row launch by default. This uses the
 multi-session draft batch, whose rows are bitwise equal to each lane's own chain. Before this,

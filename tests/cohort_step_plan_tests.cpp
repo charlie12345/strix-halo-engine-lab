@@ -1,6 +1,7 @@
 #include "strix/cohort_step_plan.hpp"
 #include "strix/known_window_cohort.hpp"
 #include "strix/serve/cohort_regimes.hpp"
+#include "strix/serve/cohort_budget_tail.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdlib>
@@ -470,7 +471,55 @@ static void check_exact_step_policy() {
     require(strix::known_window_exact_wide_rows(false) == strix::known_window_exact_batch_enabled());
     if (!std::getenv("STRIX_COHORT_EXACT_BATCH")) require(strix::known_window_exact_wide_rows(false));
 }
+static void check_budget_tail() {
+    using strix::serve::CohortGroup;
+    using strix::serve::CohortOutput;
+    using strix::serve::cohort_budget_tail_fits;
+
+    std::array<CohortGroup, 8> groups{};
+    for (std::size_t k = 0; k < groups.size(); ++k) {
+        groups[k].lane = static_cast<std::uint32_t>(k);
+        groups[k].reads_scores = false;
+        groups[k].output = CohortOutput::greedy;
+    }
+    const auto any_owner = [](const CohortGroup&, std::uint32_t) { return true; };
+    const auto c4 = std::span(groups).first(4U);
+    require(cohort_budget_tail_fits(c4, 8U, 8U, any_owner));
+    require(cohort_budget_tail_fits(groups, 8U, 16U, any_owner));
+    require(!cohort_budget_tail_fits(groups, 8U, 15U, any_owner));
+    require(!cohort_budget_tail_fits(c4.first(1U), 8U, 32U, any_owner));
+
+    groups[1].rows = 3U;
+    groups[3].rows = 2U;
+    groups[6].rows = 5U;
+    const std::array<std::uint32_t, 8> expected_owners{2U, 4U, 2U, 2U, 2U, 2U, 8U, 2U};
+    const auto exact_owner = [&](const CohortGroup& group, std::uint32_t rows) {
+        return rows == expected_owners[group.lane];
+    };
+    require(cohort_budget_tail_fits(c4, 8U, 10U, exact_owner));
+    require(cohort_budget_tail_fits(groups, 8U, 24U, exact_owner));
+    require(!cohort_budget_tail_fits(groups, 8U, 23U, exact_owner));
+    require(!cohort_budget_tail_fits(groups, 4U, 32U, any_owner));
+    require(!cohort_budget_tail_fits(groups, 8U, 32U,
+        [](const CohortGroup& group, std::uint32_t) { return group.lane != 0U; }));
+    groups[3].reads_scores = true;
+    require(!cohort_budget_tail_fits(groups, 8U, 32U, any_owner));
+    groups[3].reads_scores = false;
+    groups[3].prompt_window = true;
+    require(!cohort_budget_tail_fits(groups, 8U, 32U, any_owner));
+    groups[3].prompt_window = false;
+    groups[3].output = CohortOutput::sampled;
+    require(!cohort_budget_tail_fits(groups, 8U, 32U, any_owner));
+    groups[3].output = CohortOutput::greedy;
+    groups[3].rows = 0U;
+    require(!cohort_budget_tail_fits(groups, 8U, 32U, any_owner));
+
+    for (auto& group : groups) group.rows = 2U;
+    require(!cohort_budget_tail_fits(groups, 8U, 32U, any_owner));
+}
+
 int main(int argc, char* argv[]) {
+    check_budget_tail();
     check_priced_budget();
     check_planned_step();
     check_joint_plan();

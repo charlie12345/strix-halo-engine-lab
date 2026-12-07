@@ -41,9 +41,7 @@ __global__ void exact_rows_summary_kernel(const std::uint32_t* offsets, const st
 // Gate/up of the window's (row, slot) pairs grouped by touched expert: blockIdx.y = touched expert index, z = role
 // (gate, up), one output row per wave; the expert's pairs in list order through the wave-rows leaf chains + virtual256_tree, the serial per-row
 // arithmetic, so each weight row is read from DRAM once per window and the later pairs hit the cache.
-// Ahead > 0: the loads-ahead trait of the wave-rows leaves (hip_moe_wave_rows.inc) per pair: Ahead chunks issued, then
-// applied in order (same bits); the launch admits it for whole 256-feature chunks of a wave_ahead_kind.
-template <WeightKind Kind, template <class> class Addr, bool StageH32 = false, unsigned Ahead = 0U>
+template <WeightKind Kind, template <class> class Addr, bool StageH32 = false>
 __global__ __launch_bounds__(256) void exact_rows_gate_up_kernel(
     Addr<const std::conditional_t<StageH32, float, std::uint16_t>> input, std::uint32_t top_k,
     const void* gate, const void* up, std::uint32_t input_width, std::uint32_t output_width, const std::uint32_t* touched_list,
@@ -104,7 +102,7 @@ constexpr std::uint32_t exact_down_band_rows(std::uint32_t active, std::uint32_t
 // wave_rows_down_accumulate_kernel<1>'s leaf chains + tree, so each down weight row is read from DRAM once per window
 // and the later pairs hit the cache. The dots wait in LDS; then each row's chain current = current + dot_s * w_s runs
 // over its slots in slot order from +0 and is stored once: the serial kernel's per-row values, one launch per window.
-template <WeightKind Kind, template <class> class Addr, bool StageH32 = false, unsigned Ahead = 0U>
+template <WeightKind Kind, template <class> class Addr, bool StageH32 = false>
 __global__ __launch_bounds__(256) void exact_rows_down_kernel(Addr<const float> slots,
     Addr<const float> route_weights, std::uint32_t top_k, const void* weights, std::uint32_t intermediate_size,
     std::uint32_t hidden_size, const std::uint32_t* touched_list, const q51_known_rows::Summary* summary,

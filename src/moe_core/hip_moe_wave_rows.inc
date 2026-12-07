@@ -419,7 +419,7 @@ __device__ __forceinline__ void wave_reduce_expert(float (&partial)[8], unsigned
     } else virtual256_tree(partial, lane);
 }
 
-template <unsigned Rows, typename Input, WeightKind Kind, bool Dot2 = false, bool StageH32 = false, unsigned Ahead = 0U>
+template <unsigned Rows, typename Input, WeightKind Kind, bool Dot2 = false, bool StageH32 = false>
 __global__ __launch_bounds__(256) void wave_rows_gate_up_kernel(
     const Input* input, const std::uint32_t* route_indices,
     const void* gate, const void* up, std::uint32_t input_width, std::uint32_t output_width,
@@ -487,7 +487,7 @@ __global__ __launch_bounds__(256) void wave_rows_gate_up_kernel(
 // launch order. The incumbent chain o = o + dot_s * w_s from the cleared (+0) FP32 accumulation is kept in a register
 // (current starts at +0.0F) with the same leaves, tree and epilogue expression; one store at the end.
 // Rows = 2 (STRIX_QWEN_MOE_WAVE_PAIR): two output rows per wave, one chain each, slots in the same order.
-template <unsigned Rows, WeightKind Kind, bool Dot2 = false, bool StageH32 = false, unsigned Ahead = 0U>
+template <unsigned Rows, WeightKind Kind, bool Dot2 = false, bool StageH32 = false>
 __global__ __launch_bounds__(256) void wave_rows_down_accumulate_kernel(
     const float* slots, const std::uint32_t* route_indices, const float* route_weights,
     std::uint32_t top_k, const void* weights, std::uint32_t intermediate_size, std::uint32_t hidden_size,

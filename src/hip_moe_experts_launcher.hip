@@ -977,14 +977,6 @@ void launch_wave_rows_stage_h32_input(InputView input, OutputView output, std::u
     check_hip(hipGetLastError(), "HIP wave-row H32 input staging");
 }
 
-// moe-wave-rows loads-ahead trait: chunks issued per group (8 = a whole 2048-feature Q4_K row, 4 Q5_1 down slots of 512).
-// STRIX_MOE_WAVE_AHEAD=1 selects this trait. Unset keeps the one-chunk loop (leave-one-out switch; exact either way).
-constexpr unsigned kWaveRowsAhead = 8U;
-bool wave_rows_ahead_enabled() {
-    static const bool enabled = strix::envcfg::flag("STRIX_MOE_WAVE_AHEAD", false);
-    return enabled;
-}
-
 template <bool StageH32 = false, typename Input>
 void launch_wave_rows_gate_up(WeightKind kind, const Input* input, const std::uint32_t* routes, std::uint32_t top_k,
     const RuntimeTensorBinding& gate, const RuntimeTensorBinding& up, std::uint32_t input_width,
@@ -1037,20 +1029,6 @@ void launch_wave_rows_down(WeightKind kind, const float* slots, const std::uint3
     const std::uint32_t* status, bool pair, bool dot2 = false, bool stage_h32 = false) {
     const std::uint32_t rows_per_block = pair && !dot2 ? 16U : 8U;
     const dim3 grid((hidden_size + rows_per_block - 1U) / rows_per_block);
-    // Loads-ahead trait (hip_moe_wave_rows.inc, same bits): one-row Q5_1 / Q4_K rows of whole 256-feature chunks.
-    if (!stage_h32 && wave_rows_ahead_enabled() && !pair && !dot2 && intermediate_size % 256U == 0U &&
-        (kind == WeightKind::q5_1 || kind == WeightKind::q4_k)) {
-        if (kind == WeightKind::q5_1)
-            STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(wave_rows_down_accumulate_kernel<1U, WeightKind::q5_1, false, false, kWaveRowsAhead>),
-                grid, dim3(kThreads), 0, hip_execution_stream(), slots, routes, route_weights, top_k,
-                reinterpret_cast<const void*>(weights.address), intermediate_size, hidden_size, experts, output, status);
-        else
-            STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(wave_rows_down_accumulate_kernel<1U, WeightKind::q4_k, false, false, kWaveRowsAhead>),
-                grid, dim3(kThreads), 0, hip_execution_stream(), slots, routes, route_weights, top_k,
-                reinterpret_cast<const void*>(weights.address), intermediate_size, hidden_size, experts, output, status);
-        check_hip(hipGetLastError(), "HIP wave-row routed-expert down launch");
-        return;
-    }
 #define STRIX_WAVE_DOWN_LAUNCH(rows, kind_name, dot2_value, stage_value) STRIX_HIP_LAUNCH_GGL(Wave32, \
         HIP_KERNEL_NAME(wave_rows_down_accumulate_kernel<rows, WeightKind::kind_name, dot2_value, stage_value>), grid, dim3(kThreads), 0, \
         hip_execution_stream(), slots, routes, route_weights, top_k, reinterpret_cast<const void*>(weights.address), \
@@ -3972,12 +3950,7 @@ void exact_known_rows_enqueue(const HipMoeExpertsLauncherConfig& config, const E
     STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_rows_gate_up_kernel<WeightKind::kind_name, Addr, stage_value>), \
         gate_up_grid, dim3(kThreads), 0, stream, input_view, K, x.gate, x.up, H, I, counts, summary, offsets, pairs, \
         x.slots, status)
-    // Loads-ahead trait (same bits): Q4_K gate/up of whole 256-feature chunks.
-    const bool ahead_gate_up = wave_rows_ahead_enabled() && x.gate_kind == WeightKind::q4_k && H % 256U == 0U;
-    if (ahead_gate_up)
-        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_rows_gate_up_kernel<WeightKind::q4_k, Addr, false, kWaveRowsAhead>),
-            gate_up_grid, dim3(kThreads), 0, stream, x.hidden, K, x.gate, x.up, H, I, counts, summary, offsets, pairs, x.slots, status);
-    else switch (x.gate_kind) {
+    switch (x.gate_kind) {
     case WeightKind::q4_k: STRIX_EXACT_GATE_UP(q4_k, x.hidden, false); break;
     case WeightKind::q5_k: STRIX_EXACT_GATE_UP(q5_k, x.hidden, false); break;
     case WeightKind::q8_0: STRIX_EXACT_GATE_UP(q8_0, x.hidden, false); break;
@@ -4010,19 +3983,7 @@ void exact_known_rows_enqueue(const HipMoeExpertsLauncherConfig& config, const E
     STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_rows_down_kernel<WeightKind::kind_name, Addr, stage_value>), \
         down_grid, dim3(kThreads), dot_bytes, stream, exact_read_view(x.slots), x.weights, K, x.down, I, H, \
         counts, summary, offsets, pairs, active, band, x.accumulation, status)
-    // Loads-ahead trait (same bits): Q5_1 / Q4_K down of whole 256-feature chunks, two chunks per group (I = 512).
-    constexpr unsigned kExactDownAhead = 2U;
-    const bool ahead_down = wave_rows_ahead_enabled() && I % 256U == 0U &&
-        (x.down_kind == WeightKind::q5_1 || x.down_kind == WeightKind::q4_k);
-    if (ahead_down && x.down_kind == WeightKind::q5_1)
-        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_rows_down_kernel<WeightKind::q5_1, Addr, false, kExactDownAhead>),
-            down_grid, dim3(kThreads), dot_bytes, stream, exact_read_view(x.slots), x.weights, K, x.down, I, H,
-            counts, summary, offsets, pairs, active, band, x.accumulation, status);
-    else if (ahead_down)
-        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_rows_down_kernel<WeightKind::q4_k, Addr, false, kExactDownAhead>),
-            down_grid, dim3(kThreads), dot_bytes, stream, exact_read_view(x.slots), x.weights, K, x.down, I, H,
-            counts, summary, offsets, pairs, active, band, x.accumulation, status);
-    else switch (x.down_kind) {
+    switch (x.down_kind) {
     case WeightKind::q5_1: STRIX_EXACT_GROUPED_DOWN(q5_1, false); break;
     case WeightKind::q8_0: STRIX_EXACT_GROUPED_DOWN(q8_0, false); break;
     case WeightKind::q4_k: STRIX_EXACT_GROUPED_DOWN(q4_k, false); break;

@@ -208,6 +208,17 @@ configuration names the selected operator and its numerical identity.
 `STRIX_PREFILL_QSA_EIGHT_HEADS=0` restores the ordinary attention kernel.
 FAST keeps explicit opt-in with `=1` pending held-out qualification.
 
+Two QSA schedules are available as explicit FAST and TURBO candidates on HIP.
+`STRIX_PREFILL_INDEX_SCORE_WMMA=2` with `STRIX_QSA_POOL_PACKED=1` can score
+up to 256 query rows and 256 pooled key blocks per CTA in the stage batch.
+The scorer uses one score-ring lease at a time and retains the K16 panel order
+and headwise ReLU of `=1`. Ineligible stage batches keep their ordinary scorer.
+`STRIX_PREFILL_QSA_ATTEND_TR8=1` uses the group-major eight-head attend for
+admitted BF16-KV batches with one split. The batch requires `STRIX_QSA_ATTEND_BATCH=1`
+and bit 6 of `STRIX_QPF2K_QSA_MASK`. A union cap keeps the four-row attend.
+The individual disables are `--prefill-disable index_score_wmma,qsa_attend_tr8`.
+Both candidates still need native checks, long-context fidelity and timing.
+
 An explicit TURBO BF16-code MoE schedule request can select its parent
 `STRIX_PREFILL_MOE_BF16_CODE` when unset. The compact BF16 raw-dot spelling and its alias can
 select the grouped WMMA envelope on compatible K-quant experts when the

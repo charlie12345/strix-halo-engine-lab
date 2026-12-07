@@ -231,7 +231,7 @@ void qwen() {
     const auto exact = qwen_fingerprint(options, p);
     // Every registered option, including explicit candidates, must enter the brief receipt fingerprint.
     for (unsigned i = 0; i < strix::kPrefillOptions.size(); ++i) {
-        p.prefill_option_mask = 1U << i;
+        p.prefill_option_mask = strix::prefill_option_bit(i);
         different(exact, qwen_fingerprint(options, p));
     }
     p.prefill_option_mask = 0;

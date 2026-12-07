@@ -137,7 +137,16 @@ void qpf2k_stage_score_slice(const Qpf2kStageBatch& batch, QsaPrefillPool* pool,
         if (qsa_flash::index_band())
             qpf2k_band_reduce(pool->capacity, pool->packed ? static_cast<const void*>(pool->packed) : pool->keys,
                 pool->packed != nullptr, max_blocks, stream);
-        if (!qsa_flash::index_band() && qpf2k_index_score_wmma_active) {
+        if (!qsa_flash::index_band() && qpf2k_index_score_wmma_active && pool->packed &&
+            (prefill_options_active() & kPrefillIndexScoreTall)) {
+            qsa_flash::launch_index_score_wmma_tall(slot.scores + first, count,
+                static_cast<const std::uint16_t*>(pool->packed), max_blocks, stream);
+            static const bool witness = [] {
+                std::fprintf(stderr, "qpf2k index_score_wmma active identity idxscore16-tall-v1\n");
+                return true;
+            }();
+            (void)witness;
+        } else if (!qsa_flash::index_band() && qpf2k_index_score_wmma_active) {
             qsa_flash::launch_index_score_wmma<64U, true>(QsaRowsScoreViews<64U>{},
                 pool->packed ? static_cast<const void*>(pool->packed) : pool->keys, pool->packed != nullptr,
                 max_blocks, nullptr, 0U, slot.scores + first, count, stream);

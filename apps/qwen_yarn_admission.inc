@@ -124,6 +124,7 @@ inline constexpr std::array yarn_environment_rules{
     YarnEnvironmentRule{"STRIX_QWEN_CAPABILITY_PROMPT_F16", YarnEnvironmentClass::nonrotary, ""},
     YarnEnvironmentRule{"STRIX_PREFILL_Q8_BF16", YarnEnvironmentClass::nonrotary, ""},
     YarnEnvironmentRule{"STRIX_PREFILL_Q8_BF16_EPOCH", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_PREFILL_QSA_ATTEND_TR8", YarnEnvironmentClass::off_switch, "0"},
     YarnEnvironmentRule{"STRIX_PREFILL_QSA_EIGHT_HEADS", YarnEnvironmentClass::off_switch, "0"},
     YarnEnvironmentRule{"STRIX_PREFILL_GDN_SCAN_HISTORY", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_PREFILL_HC_NEXT_INJECT", YarnEnvironmentClass::nonrotary, "0|1"},

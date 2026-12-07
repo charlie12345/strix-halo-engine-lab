@@ -789,13 +789,16 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
         const auto it = result.environment.find(name);
         return it == result.environment.end() ? nullptr : it->second.c_str();
     }, result.options.prefill_exact_fp16, result.options.prefill_disabled);
+    if ((result.prefill_option_mask & (kPrefillIndexScoreTall | prefill_option_bit(PrefillOption::qsa_attend_tr8))) &&
+        !o.product_profile.is_turbo() && o.product_profile.profile != strix::profile::Name::fast)
+        throw std::invalid_argument("tall QSA index scores and TR=8 attend require --profile fast|turbo");
     // Automatic YaRN MTP profiles and verified bundles retain upstream arithmetic.
     // Governed candidates remain excluded until their MTP gates pass.
     if (result.options.mtp.enabled && ((!result.options.mtp_bundle_path.empty() && !result.options.mtp_native_bundle) ||
         (result.options.rotary.mode() == RotaryMode::yarn && !result.options.prefill_numerical_profile))) {
         const auto excluded = prefill_option_bit(PrefillOption::hc_output_wmma) |
             prefill_option_bit(PrefillOption::index_proj_wmma) | prefill_option_bit(PrefillOption::gdn_fp16_chunk) |
-            prefill_option_bit(PrefillOption::index_score_wmma) |
+            prefill_option_bit(PrefillOption::index_score_wmma) | prefill_option_bit(PrefillOption::qsa_attend_tr8) |
             prefill_option_bit(PrefillOption::ple_rows_f16) | prefill_option_bit(PrefillOption::gdn_gates_f16) |
             (result.prefill_option_mask & kPrefillGdnChunkRev3);
         result.options.prefill_disabled |= excluded;
@@ -1660,7 +1663,7 @@ inline bool try_serve_prefill_context(EffectiveConfig& result, const ModelContra
                     if (!governed_mtp(c)) throw;
                     const auto excluded = prefill_option_bit(PrefillOption::hc_output_wmma) |
                         prefill_option_bit(PrefillOption::index_proj_wmma) | prefill_option_bit(PrefillOption::gdn_fp16_chunk) |
-                        prefill_option_bit(PrefillOption::index_score_wmma) |
+                        prefill_option_bit(PrefillOption::index_score_wmma) | prefill_option_bit(PrefillOption::qsa_attend_tr8) |
                         prefill_option_bit(PrefillOption::ple_rows_f16) | prefill_option_bit(PrefillOption::gdn_gates_f16) |
                         (result.prefill_option_mask & kPrefillGdnChunkRev3);
                     auto governed = c;
@@ -1859,7 +1862,7 @@ inline bool try_serve_prefill_context(EffectiveConfig& result, const ModelContra
                 result.sources["--prefill-numerical-profile"] = OptionSource::automatic;
                 arithmetic = std::string("arithmetic fp16 (automatic, same rule as the single-request route") +
                     (decode_adopted ? "; decode profile dense-a8 automatic" : "") +
-                    (governed_mtp_exclusion ? "; governed MTP: hc_output_wmma, index_proj_wmma, index_score_wmma, "
+                    (governed_mtp_exclusion ? "; governed MTP: hc_output_wmma, index_proj_wmma, index_score_wmma, qsa_attend_tr8, "
                         "gdn_fp16_chunk, ple_rows_f16 and gdn_gates_f16 stay off)" : ")");
                 if (governed_mtp_exclusion) result.prefill_option_mask = *o.resolved_prefill_option_mask;
             } else if (!fp16_declined.empty()) arithmetic += "; automatic fp16 declined: " + fp16_declined;
@@ -2726,7 +2729,7 @@ inline std::vector<std::string> effective_prefill_argv(const Options& o) {
     if (o.rotary.mode() == RotaryMode::yarn) args.insert(args.end(), {"--rope-yarn",std::to_string(o.rotary.factor())});
     if (o.prefill_exact_fp16) args.emplace_back("--prefill-exact-fp16");
     for (unsigned i = 0; i < kPrefillOptions.size(); ++i)
-        if (o.prefill_disabled & (1U << i)) args.insert(args.end(), {"--prefill-disable", std::string(kPrefillOptions[i].name)});
+        if (o.prefill_disabled & prefill_option_bit(i)) args.insert(args.end(), {"--prefill-disable", std::string(kPrefillOptions[i].name)});
     if (o.unqualified_context) args.emplace_back("--unqualified-context");
     args.insert(args.end(), {"--execution-mode", o.execution.mode == DecodeExecutionMode::eager ? "eager" : "graph",
         "--residency", o.residency == HipModelResidencyMode::registered_file_mapping ? "register" : "copy",

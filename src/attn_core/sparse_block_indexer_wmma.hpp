@@ -1,0 +1,155 @@
+#pragma once
+// BF16 QSA scorer. Included after the QSA views and K16 score contract.
+// Keys are shared between the query heads. Sum K16 panels in order, then ReLU
+// each head before the ascending FP32 head sum. Native C feedback is a different identity.
+namespace qsa_flash {
+#if STRIX_HAS_WMMA_BF16_W32
+template <bool Packed>
+__device__ __forceinline__ void load_score_wmma_keys(std::uint16_t (&keys)[64][136],
+    const void* pooled_keys, unsigned base, unsigned scored_blocks, unsigned tid) {
+    for (unsigned z = tid; z < 64U * kDim; z += 128U) {
+        const unsigned b = base + z / kDim, f = z % kDim;
+        std::uint16_t value = 0U;
+        if (b < scored_blocks) {
+            const auto at = static_cast<std::uint64_t>(b) * kDim + f;
+            if constexpr (Packed) value = static_cast<const std::uint16_t*>(pooled_keys)[at];
+            else value = static_cast<std::uint16_t>(__float_as_uint(static_cast<const float*>(pooled_keys)[at]) >> 16U);
+        }
+        keys[z / kDim][f] = value;
+    }
+}
+
+template <unsigned Rows>
+__device__ __forceinline__ void score_wmma_panel(const QsaRowsScoreViews<Rows>& views,
+    const std::uint16_t (&keys)[64][136], std::uint16_t (&query)[16][136],
+    unsigned base, unsigned r0, float* maxima, unsigned maxima_stride, unsigned tid) {
+    using bf16x16 = unsigned short __attribute__((ext_vector_type(16)));
+    using f32x8 = float __attribute__((ext_vector_type(8)));
+    const unsigned lane = tid % 32U, wave = tid / 32U;
+    const auto fragment = [](const std::uint16_t* p) {
+        bf16x16 v;
+        const uint4 lo = reinterpret_cast<const uint4*>(p)[0], hi = reinterpret_cast<const uint4*>(p)[1];
+        __builtin_memcpy(&v, &lo, 16U);
+        __builtin_memcpy(reinterpret_cast<char*>(&v) + 16U, &hi, 16U);
+        return v;
+    };
+    f32x8 total{};
+#pragma unroll
+    for (unsigned h = 0U; h < kHeads; ++h) {
+        for (unsigned z = tid; z < 16U * kDim; z += 128U) {
+            const unsigned r = r0 + z / kDim, f = z % kDim;
+            // Dense-prefix rows may have no query projection; do not read it.
+            query[z / kDim][f] = views.blocks[r] ? static_cast<std::uint16_t>(
+                __float_as_uint(views.index_query[r][h * kDim + f]) >> 16U) : 0U;
+        }
+        __syncthreads();
+        f32x8 dot{};
+#pragma unroll
+        for (unsigned k = 0U; k < kDim; k += 16U) {
+            const auto a = fragment(&query[lane % 16U][k]);
+            const auto b = fragment(&keys[wave * 16U + lane % 16U][k]);
+            const f32x8 panel = STRIX_HIP_WMMA_BF16(a, b, f32x8{});
+            dot += panel;
+        }
+#pragma unroll
+        for (unsigned e = 0U; e < 8U; ++e) total[e] += fmaxf(dot[e], 0.0F);
+        __syncthreads(); // every wave has finished reading this head's query
+    }
+    const unsigned b = base + wave * 16U + lane % 16U;
+#pragma unroll
+    for (unsigned e = 0U; e < 8U; ++e) {
+        const unsigned r = r0 + 2U * e + lane / 16U;
+        const float score = total[e] / sqrtf(static_cast<float>(kDim));
+        if (b < views.blocks[r]) views.block_scores[r][b] = score;
+        if (maxima) {
+            float m = b < views.blocks[r] ? score : -INFINITY;
+            m = fmaxf(m, __shfl_xor(m, 1, 32));
+            m = fmaxf(m, __shfl_xor(m, 2, 32));
+            if ((lane & 3U) == 0U && b < views.blocks[r])
+                maxima[static_cast<std::uint64_t>(r) * maxima_stride + b / kGroup] = m;
+        }
+    }
+}
+#endif
+
+// Four wave32 tiles, each 16 query rows by 16 keys.
+template <unsigned Rows, bool Batch, bool Packed>
+__global__ __launch_bounds__(128) void index_score_wmma_kernel(
+    QsaRowsScoreViews<Rows> single, const void* pooled_keys, std::uint32_t scored_blocks,
+    float* maxima, std::uint32_t maxima_stride, const ScoreGroup<Rows>* groups = nullptr) {
+#if STRIX_HAS_WMMA_BF16_W32
+    static_assert(Rows % 16U == 0U);
+    const auto& views = [&]() -> const QsaRowsScoreViews<Rows>& {
+        if constexpr (Batch) return groups[blockIdx.z].views;
+        else return single;
+    }();
+    if constexpr (Batch) {
+        const auto& g = groups[blockIdx.z];
+        scored_blocks = g.blocks; maxima = g.maxima; maxima_stride = g.maxima_stride;
+    }
+    const unsigned base = blockIdx.x * 64U, r0 = blockIdx.y * 16U;
+    if (base >= scored_blocks) return; // uniform, before any barriers
+    __shared__ __align__(32) std::uint16_t keys[64][136], query[16][136];
+    load_score_wmma_keys<Packed>(keys, pooled_keys, base, scored_blocks, threadIdx.x);
+    score_wmma_panel(views, keys, query, base, r0, maxima, maxima_stride, threadIdx.x);
+#else
+    (void)single; (void)pooled_keys; (void)scored_blocks; (void)maxima; (void)maxima_stride; (void)groups;
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_trap();
+#endif
+#endif
+}
+template <unsigned Rows, bool Batch>
+void launch_index_score_wmma(QsaRowsScoreViews<Rows> views, const void* keys, bool packed,
+    unsigned max_blocks, float* maxima, unsigned maxima_stride, const ScoreGroup<Rows>* groups,
+    unsigned count, hipStream_t stream) {
+    const auto launch = [&]<bool Packed>() {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(index_score_wmma_kernel<Rows, Batch, Packed>),
+            dim3((max_blocks + 63U) / 64U, Rows / 16U, count), dim3(128), 0, stream,
+            views, keys, max_blocks, maxima, maxima_stride, groups);
+    };
+    if (packed) launch.template operator()<true>();
+    else launch.template operator()<false>();
+}
+
+// One CTA owns 256 rows by 256 keys. Keep each 64-key strip in LDS while
+// visiting up to 16 query panels. This bounds LDS and the live FP32 accumulator
+// tile independently of the size of the ring slice.
+__global__ __launch_bounds__(128) void index_score_wmma_tall_kernel(
+    const ScoreGroup<QsaTallScoreTile::group_rows>* groups, unsigned count,
+    const std::uint16_t* pooled_keys) {
+#if STRIX_HAS_WMMA_BF16_W32
+    using Tile = QsaTallScoreTile;
+    const unsigned first = blockIdx.y * Tile::groups;
+    const unsigned n = min(count - first, Tile::groups);
+    unsigned scored_blocks = 0U;
+    for (unsigned g = 0U; g < n; ++g) scored_blocks = max(scored_blocks, groups[first + g].blocks);
+    const unsigned first_block = blockIdx.x * Tile::blocks;
+    __shared__ __align__(32) std::uint16_t keys[64][136], query[16][136];
+    for (unsigned strip = 0U; strip < Tile::blocks; strip += Tile::strip_blocks) {
+        const unsigned base = first_block + strip;
+        if (base >= scored_blocks) break;
+        load_score_wmma_keys<true>(keys, pooled_keys, base, scored_blocks, threadIdx.x);
+        for (unsigned g = 0U; g < n; ++g) {
+            const auto& group = groups[first + g];
+            if (base >= group.blocks) continue;
+            for (unsigned r = 0U; r < Tile::group_rows; r += 16U)
+                score_wmma_panel(group.views, keys, query, base, r, group.maxima, group.maxima_stride, threadIdx.x);
+        }
+        __syncthreads(); // every wave has finished reading this key strip
+    }
+#else
+    (void)groups; (void)count; (void)pooled_keys;
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_trap();
+#endif
+#endif
+}
+
+inline void launch_index_score_wmma_tall(const ScoreGroup<QsaTallScoreTile::group_rows>* groups,
+    unsigned count, const std::uint16_t* keys, unsigned max_blocks, hipStream_t stream) {
+    using Tile = QsaTallScoreTile;
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, index_score_wmma_tall_kernel,
+        dim3(Tile::block_tiles(max_blocks), Tile::group_tiles(count)), dim3(128), 0, stream, groups, count, keys);
+}
+} // namespace qsa_flash

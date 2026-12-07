@@ -5641,7 +5641,7 @@ namespace qsa_flash {
 #include "hip_qsa_score_dispatch.inc"
 }
 #endif
-#include "hip_qsa_index_score_wmma.inc"
+#include "attn_core/sparse_block_indexer_wmma.hpp"
 // STRIX_QPF2K_QSA=1 (qpf2k/attn, default off): prefill groups score the indexer blocks with qsa_flash::score_kernel
 // (one lane per block, the parked kernel's products, tree, relu sum and division: the same block scores).
 // STRIX_QPF2K_QSA_MASK (diagnostic, with STRIX_QPF2K_QSA=1) keeps only some parts: bit 0 the scorer, bit 1 (with bit 0)
@@ -6201,6 +6201,7 @@ struct QsaFastBatch {
     std::vector<qsa_fast::Views<64U>> groups;
     const std::uint16_t* kv = nullptr;
     std::uint32_t kv_heads = 0, heads = 0, union_at = 0;
+    unsigned tile_rows = 4U;
     bool active = false;
 };
 QsaFastBatch& qsa_fast_batch() { static QsaFastBatch batch; return batch; }
@@ -6349,6 +6350,29 @@ void qsa_fast_batch_flush(hipStream_t stream) {
     count_qsa_launch(&QsaLaunchStats::batch_launches);
     if (auto* stats = qsa_launch_stats()) stats->batch_groups.fetch_add(b.groups.size(), std::memory_order_relaxed);
     const auto n = static_cast<std::uint32_t>(b.groups.size());
+    const auto finish = [&] {
+        check_hip(hipGetLastError(), "QSA attend batch launch");
+        check_hip(hipEventRecord(slot.done, stream), "QSA attend batch slot record");
+        slot.pending = true;
+        b.groups.clear();
+    };
+    using EightRow = QsaAttendEightRowTile;
+    if (b.tile_rows == EightRow::rows) {
+        constexpr unsigned tiles = 64U / EightRow::rows;
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_fast::union_multi_kernel<64U, EightRow::rows, false, false>),
+            dim3(n * tiles), dim3(256), 0, stream, slot.views, b.union_at, 0U, qsa_union_stats_target());
+        STRIX_QSA_STORAGE_LAUNCH(STRIX_HIP_LAUNCH_GGL, compact_query, qsa_fast::attend_order_kernel,
+            (64U, EightRow::rows, EightRow::wave_groups), dim3(n * tiles * b.kv_heads), dim3(EightRow::threads),
+            0, stream, slot.views, b.kv, b.kv_heads, b.heads, b.union_at, b.kv_heads);
+        qpf2k_launch_order.fetch_add(1U, std::memory_order_relaxed);
+        finish();
+        static const bool witnessed = [] {
+            std::fprintf(stderr, "qpf2k qsa attend ordered TR=8 active (eight query heads per KV head)\n");
+            return true;
+        }();
+        (void)witnessed;
+        return;
+    }
     constexpr unsigned TR = 4U, G = 3U, HG = G * (16U / TR);
     const bool eight_heads = qsa_shape::prefill_eight_heads(b.heads, b.kv_heads, qsa_fast::kDim);
     // The merge-capable kernel only where some tile can reach the merge threshold: below it that kernel runs the range
@@ -6465,10 +6489,7 @@ void qsa_fast_batch_flush(hipStream_t stream) {
     STRIX_QSA_STORAGE_LAUNCH(STRIX_HIP_LAUNCH_GGL, compact_query, qsa_fast::attend_multi_kernel, (64U, TR, G),
         dim3(n * (64U / TR), b.kv_heads * (b.heads / b.kv_heads / HG), 1U),
         dim3((2U * G + 4U) * 32U), 0, stream, slot.views, b.kv, b.kv_heads, b.heads, b.union_at);
-    check_hip(hipGetLastError(), "QSA attend batch launch");
-    check_hip(hipEventRecord(slot.done, stream), "QSA attend batch slot record");
-    slot.pending = true;
-    b.groups.clear();
+    finish();
 }
 
 template <unsigned Rows, bool Int8 = false>
@@ -6506,25 +6527,29 @@ bool launch_qsa_fast_prefill(const QsaKnownRows<Rows>& prepared, const PreparedI
         if (!views.count[r] || views.visible[r] > (1U << 30U)) { need_selections(); return false; }
     }
     const auto capacity = static_cast<std::uint64_t>(heads) * maximum_selected;
+    using EightRow = QsaAttendEightRowTile;
     const auto run = [&]<unsigned TR, unsigned G>() {
         constexpr unsigned HG = G * (16U / TR);
         if (per_kv % HG) { need_selections(); return false; }
         const unsigned groups = Rows / TR * a.kv_heads * (per_kv / HG);
-        unsigned splits = forced_splits ? forced_splits : std::clamp((32U + groups - 1U) / groups, 1U, 8U);
+        constexpr bool ordered_tr8 = TR == EightRow::rows && G == EightRow::wave_groups;
+        unsigned splits = 1U;
+        if constexpr (!ordered_tr8)
+            splits = forced_splits ? forced_splits : std::clamp((32U + groups - 1U) / groups, 1U, 8U);
         while (splits > 1U && qsa_fast::scratch_floats(TR, splits, heads, maximum_selected) > capacity) --splits;
         if (qsa_fast::scratch_floats(TR, splits, heads, maximum_selected) > capacity) { need_selections(); return false; }
         const auto union_at = splits * heads * qsa_fast::kPartial;
         if constexpr (Rows == 64U && !Int8) {
             auto& b = qsa_fast_batch();
-            if (b.active && splits == 1U && TR == 4U && (G == 3U || G == 2U)) {
+            if (b.active && splits == 1U && (ordered_tr8 || (TR == 4U && (G == 3U || G == 2U)))) {
                 const auto* kv = reinterpret_cast<const std::uint16_t*>(a.kv_state.address);
                 if (!b.groups.empty() && (b.kv != kv || b.kv_heads != a.kv_heads || b.heads != heads ||
-                    b.union_at != union_at || b.groups.front().compact_query != views.compact_query))
+                    b.union_at != union_at || b.tile_rows != TR || b.groups.front().compact_query != views.compact_query))
                 {
                     need_selections(); // the flushed groups' selections precede their union / attend
                     qsa_fast_batch_flush(stream);
                 }
-                b.kv = kv; b.kv_heads = a.kv_heads; b.heads = heads; b.union_at = union_at;
+                b.kv = kv; b.kv_heads = a.kv_heads; b.heads = heads; b.union_at = union_at; b.tile_rows = TR;
                 b.groups.push_back(views);
                 return true;
             }
@@ -6561,6 +6586,12 @@ bool launch_qsa_fast_prefill(const QsaKnownRows<Rows>& prepared, const PreparedI
         check_hip(hipGetLastError(), "QSA fast prefill launch");
         return true;
     };
+    if constexpr (Rows == 64U && !Int8) {
+        const bool ordered_batch = qsa_fast_batch().active && (qpf2k_qsa_mask() & 64U);
+        if (prefill_option_enabled(PrefillOption::qsa_attend_tr8) &&
+            EightRow::admitted(eight_heads, ordered_batch, forced_splits, cap) &&
+            run.template operator()<EightRow::rows, EightRow::wave_groups>()) return true;
+    }
     if constexpr (!Int8) if (eight_heads) return run.template operator()<4U, 2U>();
     if (tile == 16U) return run.template operator()<16U, 12U>();
     if (tile == 8U) return run.template operator()<8U, 6U>();

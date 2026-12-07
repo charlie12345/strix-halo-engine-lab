@@ -857,7 +857,8 @@ struct QsaFixture {
     ExecutionLauncher selected;
 
     const bool bf16_indexer;
-    QsaFixture(bool prefetch, bool wave8, bool bf16_index, std::uint64_t context_tokens, bool dense = false) : bf16_indexer(bf16_index) {
+    QsaFixture(bool prefetch, bool wave8, bool bf16_index, std::uint64_t context_tokens, bool dense = false,
+        bool qwen4 = false) : model(qwen4 ? ModelContract::qwen4_35b_a3b() : ModelContract::qwen38_flash_next()), bf16_indexer(bf16_index) {
         const auto found = std::find_if(execution.steps.begin(), execution.steps.end(),
             [](const auto& value) { return value.op == SerialOp::indexed_attention; });
         require(found != execution.steps.end(), "canonical QSA operator missing");
@@ -869,8 +870,11 @@ struct QsaFixture {
             serial.allocations.push_back({use, step.id, step.id, offset, bytes});
             serial.total_bytes = offset + bytes;
         };
-        allocation(step_io.reads[0], 2560U * 2U);
-        allocation(step_io.writes[0], 2560U * 2U);
+        const auto hidden = static_cast<std::uint32_t>(model.hidden_size);
+        const auto attention = static_cast<std::uint32_t>(model.attention_heads * model.head_dim);
+        const auto kv_width = static_cast<std::uint32_t>(model.kv_heads * model.head_dim);
+        allocation(step_io.reads[0], hidden * 2U);
+        allocation(step_io.writes[0], hidden * 2U);
         allocation(step_io.temporaries[0], build_indexed_attention_workspace_layout(model).total_bytes);
         serial.total_bytes = (serial.total_bytes + 255U) / 256U * 256U;
         serial.naive_nonaliased_bytes = serial.total_bytes;
@@ -879,19 +883,19 @@ struct QsaFixture {
         memory = {0x4b4e4f574e515341ULL, scratch.address, scratch.bytes, 43U};
         manifest.architecture = "qwen4_exp";
         const auto layer = std::to_string(*step.layer);
-        add("blk." + layer + ".attn_q.weight", TensorRole::attention_projection, {2560, 12288}, q8(2560, 12288, 11));
-        add("blk." + layer + ".attn_k.weight", TensorRole::attention_projection, {2560, 512}, q8(2560, 512, 12));
-        add("blk." + layer + ".attn_v.weight", TensorRole::attention_projection, {2560, 512}, q8(2560, 512, 13));
-        add("blk." + layer + ".attn_output.weight", TensorRole::attention_projection, {6144, 2560}, q8(6144, 2560, 14));
+        add("blk." + layer + ".attn_q.weight", TensorRole::attention_projection, {hidden, 2U * attention}, q8(hidden, 2U * attention, 11));
+        add("blk." + layer + ".attn_k.weight", TensorRole::attention_projection, {hidden, kv_width}, q8(hidden, kv_width, 12));
+        add("blk." + layer + ".attn_v.weight", TensorRole::attention_projection, {hidden, kv_width}, q8(hidden, kv_width, 13));
+        add("blk." + layer + ".attn_output.weight", TensorRole::attention_projection, {attention, hidden}, q8(attention, hidden, 14));
         add("blk." + layer + ".attn_q_norm.weight", TensorRole::normalization, {256}, f32(256U, 1.0F, 0.03F), 0U);
         add("blk." + layer + ".attn_k_norm.weight", TensorRole::normalization, {256}, f32(256U, 0.9F, 0.02F), 0U);
         // The real checkpoint keeps both indexer projections in BF16.
         if (bf16_indexer) {
-            add("blk." + layer + ".indexer.q_proj.weight", TensorRole::sparse_index, {2560, 512}, bf16_matrix(2560, 512, 15), 30U);
-            add("blk." + layer + ".indexer.k_proj.weight", TensorRole::sparse_index, {2560, 128}, bf16_matrix(2560, 128, 16), 30U);
+            add("blk." + layer + ".indexer.q_proj.weight", TensorRole::sparse_index, {hidden, 512}, bf16_matrix(hidden, 512, 15), 30U);
+            add("blk." + layer + ".indexer.k_proj.weight", TensorRole::sparse_index, {hidden, 128}, bf16_matrix(hidden, 128, 16), 30U);
         } else {
-            add("blk." + layer + ".indexer.q_proj.weight", TensorRole::sparse_index, {2560, 512}, q8(2560, 512, 15));
-            add("blk." + layer + ".indexer.k_proj.weight", TensorRole::sparse_index, {2560, 128}, q8(2560, 128, 16));
+            add("blk." + layer + ".indexer.q_proj.weight", TensorRole::sparse_index, {hidden, 512}, q8(hidden, 512, 15));
+            add("blk." + layer + ".indexer.k_proj.weight", TensorRole::sparse_index, {hidden, 128}, q8(hidden, 128, 16));
         }
         add("blk." + layer + ".indexer.q_norm.weight", TensorRole::sparse_index, {128}, f32(128U, 1.1F, 0.02F), 0U);
         add("blk." + layer + ".indexer.k_norm.weight", TensorRole::sparse_index, {128}, f32(128U, 0.95F, 0.03F), 0U);
@@ -953,7 +957,7 @@ struct QsaFixture {
             context.reads_state = step.reads_state; context.writes_state = step.writes_state;
             context.input_token_id = 101U + row;
             const auto input = resolve_dispatch_read(context, 0);
-            std::vector<std::uint16_t> values(2560U);
+            std::vector<std::uint16_t> values(hidden);
             for (std::size_t i = 0; i < values.size(); ++i)
                 values[i] = bf16(static_cast<float>(static_cast<int>((i * 7U + row * 13U) % 41U) - 20) * (0.011F + 0.003F * static_cast<float>(row)));
             std::memcpy(seed.data() + (input.address - scratch.address), values.data(), values.size() * 2U);
@@ -1261,8 +1265,8 @@ void qsa_pool_idle_owner() {
 
 // Cohort: the rows of two or three sessions (own KV and raw-index state, own positions) in one
 // cohort launch against each session's own rows launch from the same state and inputs.
-void qsa_cohort_family(bool dense, bool bf16_indexer) {
-    QsaFixture f(!dense, true, bf16_indexer, 2304U, dense);
+void qsa_cohort_family(bool dense, bool bf16_indexer, bool exact_wide = false) {
+    QsaFixture f(!dense, true, bf16_indexer, 2304U, dense, exact_wide);
     const char* skip_env = ::strix::levers::raw("STRIX_QSA_SKIP_INDEX_Q");
     const bool skip_index_q = !skip_env || skip_env[0] != '0';
     const auto qsa_layout = build_indexed_attention_workspace_layout(f.model);
@@ -1270,10 +1274,12 @@ void qsa_cohort_family(bool dense, bool bf16_indexer) {
     struct Session {
         Span state, scratch; std::vector<unsigned char> host, initial; SessionStateMemoryBinding memory;
         ExecutionMemoryBinding arena; ExecutionRuntimeResources resources; std::array<ExecutionDispatchContext, 8> rows;
+        HipIndexedAttentionLauncherConfig config;
     };
     std::array<Session, 16> sessions;
     for (std::size_t k = 0; k < sessions.size(); ++k) {
         auto& session = sessions[k];
+        session.config = f.config;
         session.scratch = f.owner.allocate(f.window.physical.total_bytes);
         session.arena = {f.memory.execution_identity, session.scratch.address, session.scratch.bytes, 43U + k};
         session.state = f.owner.allocate(f.state_layout.device_total_bytes);
@@ -1298,18 +1304,20 @@ void qsa_cohort_family(bool dense, bool bf16_indexer) {
             std::memcpy(session.initial.data() + (view.address - session.state.address), values.data(), values.size() * 2U);
         }
     }
-    const auto run = [&](const std::vector<std::uint32_t>& sizes, const std::vector<std::uint64_t>& positions, bool cohort) {
+    const auto run = [&](const std::vector<std::uint32_t>& sizes, const std::vector<std::uint64_t>& positions, bool cohort,
+        bool mixed_epsilon = false) {
         std::vector<HipQsaCohortSegment> segments;
         for (std::size_t k = 0; k < sizes.size(); ++k) {
             auto& session = sessions[k];
             write(session.scratch, f.seed); write(session.state, session.initial);
             for (std::uint32_t r = 0; r < sizes[k]; ++r) session.rows[r].position = positions[k] + r;
-            segments.push_back({std::span<const ExecutionDispatchContext>(session.rows.data(), sizes[k]), &f.config});
+            session.config.model.rms_norm_epsilon = mixed_epsilon && k == 1U ? 1.0F : f.model.rms_norm_epsilon;
+            segments.push_back({std::span<const ExecutionDispatchContext>(session.rows.data(), sizes[k]), &session.config});
         }
         {
             const HipLaunchScope active(f.scope());
             if (cohort) { indexed_attention_known_window_cohort_preflight(segments); indexed_attention_known_window_cohort_launch(segments); }
-            else for (const auto& segment : segments) indexed_attention_known_window_rows_launch(segment.rows, f.config);
+            else for (const auto& segment : segments) indexed_attention_known_window_rows_launch(segment.rows, *segment.config);
         }
         f.owner.finish();
         std::vector<std::vector<unsigned char>> out;
@@ -1317,8 +1325,9 @@ void qsa_cohort_family(bool dense, bool bf16_indexer) {
         return out;
     };
     unsigned compared = 0;
-    // 4 / 8 rows; 16 / 32 rows (cohorts of several 8-row chunks) with dense A8 only.
+    // Cover both exact tile widths separately from the incumbent dense A8 cases.
     std::vector<std::vector<std::uint32_t>> shapes{{2U, 2U}, {4U, 4U}, {2U, 2U, 4U}, {4U, 2U, 2U}};
+    if (exact_wide) shapes = {std::vector<std::uint32_t>(8U, 2U), std::vector<std::uint32_t>(8U, 4U)};
     if (dense)
         for (const auto& wide : std::vector<std::vector<std::uint32_t>>{{8U, 8U}, {4U, 4U, 4U, 4U}, {8U, 4U, 2U, 2U},
                  {2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U}, {8U, 8U, 8U, 8U}, {8U, 4U, 4U, 8U, 2U, 2U, 2U, 2U},
@@ -1333,8 +1342,12 @@ void qsa_cohort_family(bool dense, bool bf16_indexer) {
     }
     for (const auto& sizes : shapes)
         for (const auto& positions : placements) {
-            const auto reference_bytes = run(sizes, positions, false);
-            const auto candidate_bytes = run(sizes, positions, true);
+            const auto reference_bytes = run(sizes, positions, false, exact_wide);
+            if (exact_wide) {
+                const auto lead_epsilon_bytes = run(sizes, positions, false);
+                require(reference_bytes[3] != lead_epsilon_bytes[3], "QSA cohort fixture must expose lead epsilon in session 1 KV");
+            }
+            const auto candidate_bytes = run(sizes, positions, true, exact_wide);
             // STRIX_QSA_SKIP_INDEX_Q (default ON): a rows launch skips the index-query projection only when every
             // one of its rows takes every visible token. The cohort projects the union of its segments, so a
             // session whose own window skips can get its index-query slots written by the cohort. Those rows
@@ -3090,6 +3103,12 @@ int main(int argc, char** argv) try {
         int family = 0;
         for (bool dense : {false, true}) for (bool bf16_indexer : {true, false})
             if (only < 0 || only == family++) qsa_cohort_family(dense, bf16_indexer);
+        return 0;
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "--qsa-cohort-exact") {
+        require(strix::envcfg::flag("STRIX_COHORT_EXACT_BATCH", false) &&
+            strix::envcfg::flag("STRIX_COHORT_QSA2_MERGED", false), "exact fixture requires exact batching and merged prelude");
+        qsa_cohort_family(false, true, true);
         return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "--gdn-prefill-q8") {

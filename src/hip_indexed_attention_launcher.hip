@@ -8696,7 +8696,7 @@ void enqueue_qsa_cohort_tile(const QsaCohortPrepared& prepared, std::span<const 
             std::ranges::none_of(prepared.segments, [](const auto& segment) {
                 return std::visit([](const auto& p) { return p.row[0].workspace.compact_qsa_inputs; }, segment);
             });
-        if (batch_prelude) enqueue_qsa_cohort_prelude(prepared, config);
+        if (batch_prelude) enqueue_qsa_cohort_prelude(prepared, segments);
         // Score and select with the original verify kernels at each session's
         // own KV frontier, including its grouped-score and tail policies.
         per_session(batch_prelude ? 124U : 127U);

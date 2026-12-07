@@ -5,6 +5,7 @@ constexpr unsigned kQsa2Rows = 32U, kQsa2Sessions = kQsa2Rows / 2U;
 struct Qsa2NormArgs {
     float* values[kQsa2Rows];
     std::uint64_t position[kQsa2Rows];
+    float epsilon[kQsa2Rows];
     bool skip[kQsa2Rows];
 };
 struct Qsa2StoreRow {
@@ -404,10 +405,10 @@ __device__ __forceinline__ void qsa2_attention_group256_body(Qsa2AttentionRows<R
 
 template <SmallWeightKind Kind, class... Source>
 __global__ void qsa2_norm_kernel(Qsa2NormArgs args, unsigned heads, unsigned dim, unsigned stride,
-    const void* weights, float epsilon, unsigned rotary, float theta, Source... source) {
+    const void* weights, unsigned rotary, float theta, Source... source) {
     const auto r = blockIdx.y;
     if (!args.skip[r]) norm_rope_body<Kind, Source...>(args.values[r], heads, dim, stride, weights,
-        epsilon, rotary, theta, args.position[r], GraphPositionKernelArguments{}, source...);
+        args.epsilon[r], rotary, theta, args.position[r], GraphPositionKernelArguments{}, source...);
 }
 __global__ void qsa2_store_kernel(Qsa2StoreArgs args, unsigned index_dim, unsigned kv_width) {
     const auto& r = args.row[blockIdx.y];
@@ -524,7 +525,8 @@ __global__ void qsa2_output_kernel(Qsa2AttentionArgs args, unsigned heads, unsig
 }
 
 void enqueue_qsa_cohort_prelude(const QsaCohortPrepared& prepared,
-    const HipIndexedAttentionLauncherConfig& config) {
+    std::span<const HipQsaCohortSegment> segments) {
+    const auto& config = *segments.front().config;
     const auto& model = config.model;
     const auto& a = std::visit([](const auto& p) -> const PreparedIndexedLaunch& { return p.row[0]; },
         prepared.segments[0]);
@@ -545,7 +547,7 @@ void enqueue_qsa_cohort_prelude(const QsaCohortPrepared& prepared,
                 p.journal ? p.journal + static_cast<std::uint64_t>(r) * a.index_dim : nullptr, p.position[r]};
         }
     }, prepared.segments[s]);
-    // Norms preserve the per-session skip-index decision, including unused workspace bytes.
+    // Keep each session's norm epsilon and skip-index decision with its row views.
     const auto norm = [&](const TensorPair& weights, float* WorkspacePointers::* target, unsigned heads, unsigned dim, unsigned stride, bool is_index) {
         Qsa2NormArgs args{};
         for (unsigned s = 0; s < sessions; ++s) std::visit([&](const auto& p) {
@@ -553,14 +555,17 @@ void enqueue_qsa_cohort_prelude(const QsaCohortPrepared& prepared,
             for (unsigned r = 0; skip && r < p.row.size(); ++r) skip = p.selection[r].complete_blocks <= p.selection[r].block_topk;
             for (unsigned r = 0; r < p.row.size(); ++r) {
                 const auto i = prepared.first[s] + r;
-                args.values[i] = p.row[r].workspace.*target; args.position[i] = p.position[r]; args.skip[i] = skip;
+                args.values[i] = p.row[r].workspace.*target;
+                args.position[i] = p.position[r];
+                args.epsilon[i] = segments[s].config->model.rms_norm_epsilon;
+                args.skip[i] = skip;
             }
         }, prepared.segments[s]);
         dispatch_small_kind(weights.manifest->ggml_type, [&](auto kind) {
             with_qwen_rotary(model, stream, [&](auto... source) {
                 hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa2_norm_kernel<decltype(kind)::value, decltype(source)...>), dim3(heads, count), dim3(dim),
                     2ULL * dim * sizeof(float), stream, args, heads, dim, stride, reinterpret_cast<const void*>(weights.runtime->address),
-                    model.rms_norm_epsilon, rotary, model.rope_theta, source...);
+                    rotary, model.rope_theta, source...);
             });
         });
         check_hip(hipGetLastError(), "QSA2 cohort norm/rope launch");
@@ -625,7 +630,7 @@ void enqueue_qsa_cohort_part2(const QsaCohortPrepared& prepared, std::span<const
             pool_blocks = std::max(pool_blocks, idx.grid);
         } else raw_blocks = std::max(raw_blocks, idx.blocks);
     }, prepared.segments[s]);
-    enqueue_qsa_cohort_prelude(prepared, config);
+    enqueue_qsa_cohort_prelude(prepared, segments);
     dispatch_small_kind(tensors.index_k_norm.manifest->ggml_type, [&](auto kind) {
         with_qwen_rotary(model, stream, [&](auto... source) {
             if (build_blocks) hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa2_pool_kernel<decltype(kind)::value, decltype(source)...>),

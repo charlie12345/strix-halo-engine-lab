@@ -30,9 +30,10 @@ qualification is required before promotion.
 non-A8 verify operators. Routed wave-row layers share one expert list over the
 tile and keep each output row's slot-ordered accumulation. Indexed attention
 shares the input and output projections at 16 or 32 rows. Compatible
-workspaces also share the norm and KV-append launches. Each request still
-scores and selects against its own KV frontier. The option defaults off
-pending served identity and timing qualification.
+workspaces also share the norm and KV-append launches. Norm uses each
+request's RMS epsilon. Each request scores and selects against its own KV
+frontier. The option defaults off pending served identity and timing
+qualification.
 
 Diagnostics (off unless explicitly enabled):
 

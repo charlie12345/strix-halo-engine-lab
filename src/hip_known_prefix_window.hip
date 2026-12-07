@@ -2311,32 +2311,48 @@ struct HipKnownPrefixWindow::Impl {
     // hyper mixing the split-K projection with lane-chain output. When one
     // lacks it, a step wider than the owners runs that family once per member (cohort_plan_step_rows).
     [[nodiscard]] bool cohort_wide_rows_complete() const {
+        const char* gap = cohort_wide_rows_gap();
+        // STRIX_COHORT_WIDE_LOG: the first family term that keeps the planner at the owner width (once per process).
+        static std::atomic<bool> logged{false};
+        if (gap && ::strix::levers::raw("STRIX_COHORT_WIDE_LOG") && !logged.exchange(true))
+            std::fprintf(stderr, "cohort wide rows incomplete: %s (step plan keeps the owner width)\n", gap);
+        return gap == nullptr;
+    }
+    // The first family term without a wide launcher over a step wider than one owner, or null when every one has it.
+    [[nodiscard]] const char* cohort_wide_rows_gap() const {
+        const bool exact_wide = cohort_exact_wide_rows();
         for (const auto mode : window.mode) {
             switch (mode) {
             case KnownWindowStepMode::gdn_deferred_rows:
-                if (!gdn_wide_rows(gdn_row_span_config.gdn) || !cohort_wide_enabled("gdn")) return false;
+                if (!cohort_wide_enabled("gdn")) return "gdn: not listed wide";
+                if (!gdn_wide_rows(gdn_row_span_config.gdn))
+                    return exact_wide ? "gdn: dense F16 / trellis form" : "gdn: no exact wide rows (exact batch off or lossy copy registered)";
                 break;
-            case KnownWindowStepMode::qsa_rows:
-                // a step wider than the owner (cohort_plan_step_rows) holds 9..16 rows
-                if (!qsa_wide_rows(qsa_config, cohort_step_rows()) || !qsa_wide_rows(qsa_fallback, cohort_step_rows()) ||
-                    !cohort_wide_enabled("qsa"))
-                    return false;
+            case KnownWindowStepMode::qsa_rows: {
+                if (!cohort_wide_enabled("qsa")) return "qsa: not listed wide";
+                const auto complete = [](const HipIndexedAttentionLauncherConfig& qsa) {
+                    return qsa.dense_a8_projections || (known_window_qsa_irregular_enabled() &&
+                        cohort_exact_wide_rows() && qsa_wide_rows(qsa, cohort_step_rows()));
+                };
+                if (!complete(qsa_config) || !complete(qsa_fallback))
+                    return exact_wide ? "qsa: dense F16 / trellis form, irregular QSA off or step <= 8" : "qsa: no exact wide rows (exact batch off or lossy copy registered)";
                 break;
             case KnownWindowStepMode::shared_rows:
             case KnownWindowStepMode::r2_shared_q8:
-                if (!shared_wide_rows(shared_config) || !shared_wide_rows(shared_fallback) ||
-                    !cohort_shared_expert_enabled() || !cohort_wide_enabled("shared")) return false;
+                if (!cohort_shared_expert_enabled() || !cohort_wide_enabled("shared")) return "shared: cohort shared expert off";
+                if (!shared_wide_rows(shared_config) || !shared_wide_rows(shared_fallback))
+                    return exact_wide ? "shared: dense F16 form" : "shared: no exact wide rows (exact batch off or lossy copy registered)";
                 break;
             case KnownWindowStepMode::hyper_mix_rows:
                 // the lane-chain configuration (the one hyper_for selects for lane-chain rows): split-K needs the
                 // lane-chain output; the exact rows without split-K run wide as 8-row window launches
-                if ((hyper_config.splitk_projection && !hyper_config.lane_chain_output) || !cohort_wide_enabled("hyper"))
-                    return false;
+                if (!cohort_wide_enabled("hyper")) return "hyper: not listed wide";
+                if (hyper_config.splitk_projection && !hyper_config.lane_chain_output) return "hyper: split-K without lane-chain output";
                 break;
             default: break;
             }
         }
-        return true;
+        return nullptr;
     }
     // Expert rows from all chunks share one CSR, including small rounds split
     // by window shape or by the availability of an idle primary.

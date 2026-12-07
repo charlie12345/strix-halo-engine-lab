@@ -54,7 +54,7 @@ work as it stood on their date; documents marked **Superseded** name their repla
 - [Trellis library adapters](models/deepseek-v4.1/trellis-library-api.md): STRIX_DS41_TRELLIS_API CMake selection of trellis library adapters (v12, tp03, splitk04).
 - [Optional single-session latency kernels](models/qwen3.8/latency-kernels.md): Optional STRIX_QKERN_* single-session latency kernel switches for Qwen decode.
 - [Qwen attention, draft and recurrent dispatch experiments](models/qwen3.8/persistence-kernels.md): STRIX_QPERSIST_* attention, draft and recurrent persistent dispatch experiments for Qwen.
-- [Shared down R8 organization (draft)](models/qwen3.8/shared-down-r8.md): Draft STRIX_QWEN_SHARED_DOWN_NARROW shared-expert down projection organization for R8 windows.
+- [Shared down R8 organization](models/qwen3.8/shared-down-r8.md): Default STRIX_QWEN_SHARED_DOWN_NARROW shared-expert down projection organization for R8 windows.
 
 
 ## Performance

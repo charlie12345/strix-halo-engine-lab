@@ -3756,6 +3756,8 @@ template <unsigned Rows> struct QsaInputRowsSite {
     static constexpr bool dense_trellis_inputs = true;
     using Input = std::uint16_t;
     static constexpr unsigned rows = Rows;
+    // Dense A8 2..15-row WMMA tile: bit r = the tile beats dot4 at r rows (gfx1151 warm fixture, MRQR16; bitwise).
+    static constexpr unsigned a8_row_tile_rows = 0x180U;  // rows 7, 8: fixture 121/128 -> 108-111 us
     static constexpr bool fused_fma = true;  // Site::fma compiles to v_fmac_f32 (wide VOPD rows)
     static constexpr bool tree_upper_src0 = true;  // add(lower, upper) reads upper as src0 (lane VOPD tree)
     const void* input[Rows];
@@ -3778,6 +3780,8 @@ template <unsigned Rows, class InputType = float> struct QsaOutputRowsSite {
     static constexpr unsigned turbo_group = strix::onfly_i4::qsa_io;  // TURBO+ onfly INT4 g64 decode (q8_rows/iu4)
     using Input = InputType;
     static constexpr unsigned rows = Rows;
+    // Dense A8 2..15-row WMMA tile: bit r = the tile beats dot4 at r rows (gfx1151 warm fixture, MRQR16; bitwise).
+    static constexpr unsigned a8_row_tile_rows = 0x130U;  // rows 4, 5, 8 (shared out shape with GDN out)
     static constexpr bool fused_fma = true;  // Site::fma compiles to v_fmac_f32 (wide VOPD rows)
     static constexpr bool tree_upper_src0 = true;  // add(lower, upper) reads upper as src0 (lane VOPD tree)
     const void* input[Rows];

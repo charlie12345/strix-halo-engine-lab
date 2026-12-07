@@ -1497,6 +1497,8 @@ template <unsigned Rows> struct SharedExpertGateAndUpRowsSite {
     static constexpr unsigned turbo_group = strix::onfly_i4::shared_expert;  // TURBO+ onfly INT4 g64 decode (q8_rows/iu4)
     using Input = std::uint16_t;
     static constexpr unsigned rows = Rows;
+    // Dense A8 2..15-row WMMA tile: bit r = the tile beats dot4 at r rows (gfx1151 warm fixture, MRQR16; bitwise).
+    static constexpr unsigned a8_row_tile_rows = 0x1E0U;  // rows 5..8: fixture 20-22 -> 18-19 us
     static constexpr bool fused_fma = true;  // Site::fma compiles to v_fmac_f32 (wide VOPD rows)
     static constexpr bool tree_upper_src0 = true;  // add(lower, upper) reads upper as src0 (lane VOPD tree)
     const void* input[Rows];
@@ -1512,6 +1514,8 @@ template <unsigned Rows> struct SharedDownRowsSite {
     static constexpr unsigned turbo_group = strix::onfly_i4::shared_expert;  // TURBO+ onfly INT4 g64 decode (q8_rows/iu4)
     using Input = float;
     static constexpr unsigned rows = Rows;
+    // Dense A8 2..15-row WMMA tile: bit r = the tile beats dot4 at r rows (gfx1151 warm fixture, MRQR16; bitwise).
+    static constexpr unsigned a8_row_tile_rows = 0x1C0U;  // rows 6..8: fixture 13-14 -> 12 us
     static constexpr bool short_k_q8 = true;
     // The routed expert rows overlap this stream and reuse weights across window rows.
     static constexpr bool allow_mall_nontemporal = true;
@@ -1612,7 +1616,9 @@ bool launch_shared_down_narrow(const SharedDownRowsSite<8U>& site, hipStream_t s
 template <unsigned Rows>
 void launch_shared_down_rows(const SharedDownRowsSite<Rows>& site, bool a8, hipStream_t stream, int forced = -1) {
     if constexpr (Rows == 8U) {
-        static const bool enabled = strix::envcfg::flag("STRIX_QWEN_SHARED_DOWN_NARROW", false);
+        // Default on (EXACT: same integer dots, ascending Q8-block chain and BF16 store as the q8_rows form;
+        // bitwise fixture in strix-hip-q8-rows-projection-tests). STRIX_QWEN_SHARED_DOWN_NARROW=0 restores q8_rows.
+        static const bool enabled = strix::envcfg::flag("STRIX_QWEN_SHARED_DOWN_NARROW", true);
         if (a8 && (forced < 0 ? enabled : forced != 0) &&
             launch_shared_down_narrow(site, stream,
                                       std::make_index_sequence<strix::moe::shared_down_narrow_width_count>{}))

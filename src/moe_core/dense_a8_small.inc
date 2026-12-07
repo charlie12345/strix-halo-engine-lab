@@ -16,6 +16,37 @@ inline void dense_a8_small_note_active(unsigned rows) {
     static_cast<void>(once);
 }
 
+// Small-row plan of the 16-row tile form (project_rows_dense_a8_wmma_kernel with 2..15 real rows):
+// one quantizer launch into the family slot, then one pass over the weights with every row in the
+// tile. Per row the bits of the 1..8-row dot4 form (same codes, deltas and ascending block chain).
+// Default is DATA: a Site may define `static constexpr unsigned a8_row_tile_rows`, a mask with bit r set
+// when the tile won over dot4 at r rows (measured warm fixture, gfx1151); no member = never.
+// STRIX_DENSE_A8_ROW_TILE overrides every site: 0 = never, N >= 2 = windows of at least N rows.
+// In-process A/B: STRIX_COHORT_AB_OFF=densetile.
+template <class Site> constexpr unsigned a8_row_tile_mask() {
+    if constexpr (requires { Site::a8_row_tile_rows; }) return Site::a8_row_tile_rows;
+    else return 0U;
+}
+constexpr bool a8_row_tile_mask_has(unsigned mask, unsigned rows) { return rows < 32U && ((mask >> rows) & 1U) != 0U; }
+static_assert(!a8_row_tile_mask_has(0U, 8U) && a8_row_tile_mask_has(0x130U, 4U) && !a8_row_tile_mask_has(0x130U, 6U));
+inline int dense_a8_row_tile_override() {
+    static const int from = strix::envcfg::integer("STRIX_DENSE_A8_ROW_TILE", -1);
+    return from;
+}
+template <class Site> inline bool dense_a8_row_tile() {
+    if (known_window_cohort_feature_off("densetile")) return false;
+    const int from = dense_a8_row_tile_override();
+    if (from >= 0) return from >= 2 && Site::rows >= static_cast<unsigned>(from);
+    return a8_row_tile_mask_has(a8_row_tile_mask<Site>(), Site::rows);
+}
+inline void dense_a8_row_tile_note_active(unsigned rows) {
+    static const bool once = [rows] {
+        std::fprintf(stderr, "lever active: dense A8 row tile (first launch: %u rows)\n", rows);
+        return true;
+    }();
+    static_cast<void>(once);
+}
+
 template <class Site>
 __global__ __launch_bounds__(128) void project_rows_dense_a8_small_kernel(
     Site site, const std::int8_t* codes, const float* deltas) {

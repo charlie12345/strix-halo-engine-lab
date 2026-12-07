@@ -1821,7 +1821,9 @@ template <class Site> void launch_dense_a8(const Site& site, hipStream_t stream,
     Site q6 = site;
     const bool use_q6 = Site::rows <= 8U && q6_site(site, q6);
     if constexpr (Site::rows >= 2U && Site::rows <= 8U) {
-        if (dense_a8_small_enabled()) {
+        const bool small = dense_a8_small_enabled();
+        // The tile reads the Q8_0 segments: it was timed against dot4 on those, not on Q6P32 copies.
+        if (small || (!use_q6 && dense_a8_row_tile<Site>())) {
             const auto slot = dense_a8_slot(a8_family_of<Site>());
             const auto items = Site::rows * (site.width / 8U);
             // Match the existing direct path: the dependent projection is ordered.
@@ -1830,7 +1832,8 @@ template <class Site> void launch_dense_a8(const Site& site, hipStream_t stream,
                     dim3(kThreads), 0, stream, nullptr, nullptr, hipExtAnyOrderLaunch, site, slot.codes, slot.deltas);
             else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, dense_a8_quantize_kernel<Site>, dim3((items + kThreads - 1U) / kThreads),
                 dim3(kThreads), 0, stream, site, slot.codes, slot.deltas);
-            launch_dense_a8_small(site, slot, stream);
+            if (small) launch_dense_a8_small(site, slot, stream);
+            else { dense_a8_row_tile_note_active(Site::rows); launch_dense_a8_projection(site, slot, stream); }
             return;
         }
     }
@@ -1901,6 +1904,11 @@ template <class Site> void launch_dense_a8_quantized(const Site& site, const Den
     }
     if constexpr (Site::rows >= 2U && Site::rows <= 8U) {
         if (dense_a8_small_enabled()) { launch_dense_a8_small(site, slot, stream); return; }
+        if (dense_a8_row_tile<Site>()) {
+            dense_a8_row_tile_note_active(Site::rows);
+            launch_dense_a8_projection(site, slot, stream);
+            return;
+        }
     }
     if constexpr (Site::rows > 8U) { launch_dense_a8_projection(site, slot, stream); return; } else {
     constexpr unsigned Outs = dense_a8_outs_of<Site>();

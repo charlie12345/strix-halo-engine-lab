@@ -933,10 +933,14 @@ template <unsigned Rows, class Output = float> struct GdnInputRowsSite : GdnInpu
         gdn_prefill::store_activation(output[m][r][row], value);
     }
 };
+// The GDN qkv+z input projection (widest) is slower on the tile at every row count: never selected.
+static_assert(q8_rows::a8_row_tile_mask<GdnInputRowsSite<4U>>() == 0U);
 template <unsigned Rows> struct GdnOutputRowsSite {
     static constexpr unsigned turbo_group = strix::onfly_i4::gdn_out;  // TURBO+ onfly INT4 g64 decode (q8_rows/iu4)
     using Input = float;
     static constexpr unsigned rows = Rows;
+    // Dense A8 2..15-row WMMA tile: bit r = the tile beats dot4 at r rows (gfx1151 warm fixture, MRQR16; bitwise).
+    static constexpr unsigned a8_row_tile_rows = 0x130U;  // rows 4, 5, 8: fixture 43/46/43 -> 36-37 us
     static constexpr bool fused_fma = true;  // Site::fma compiles to v_fmac_f32 (wide VOPD rows)
     static constexpr bool tree_upper_src0 = false;  // add(lower, upper) reads lower as src0 (lane VOPD tree)
     const void* input[Rows];

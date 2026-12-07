@@ -227,6 +227,7 @@ struct Args : strix::deepseek41::ServeCachePolicy {
     std::uint64_t epoch = 0;
     std::uint32_t rank = 0, layers = 40, context = 4096, slots = 4, prompt_rows = 8, http_port = 0, max_queue = 64, max_connections = 64;
     std::uint32_t pool = 0;  // BatchForwardOptions::pool_positions (0: every slot owns `context` positions)
+    bool pool_explicit = false;
     std::uint32_t default_max_tokens = 1024;
     bool http_responses = true, http_capabilities = true, http_stream_receipts = true;  // ApiConfig defaults (on)
     bool default_thinking = false;  // --default-thinking: chat mode unless the request enables thinking
@@ -353,9 +354,22 @@ void apply_manifest(Args& a) {
     }
     a.context = static_cast<std::uint32_t>(num(m.find("context"), a.context));
     a.slots = static_cast<std::uint32_t>(num(m.find("slots"), a.slots));
-    a.pool = static_cast<std::uint32_t>(num(m.find("pool_positions"), a.pool));
+    if (const auto* pool = m.find("pool_positions"); pool && pool->is_number()) {
+        a.pool = static_cast<std::uint32_t>(num(pool, a.pool));
+        a.pool_explicit = true;
+    }
     if (const auto* model = m.find("model"); model && model->is_object())
         if (const auto id = str(model->find("id")); !id.empty()) a.model_id = id;
+}
+
+std::uint32_t resolved_pool(const Args& a) {
+    return a.cohort() ? serve::cohort_pool_positions(
+        a.pool_explicit ? std::optional{a.pool} : std::nullopt, a.slots, BatchForward::configured_row_limit(), a.context)
+        : a.pool;
+}
+
+std::uint32_t max_serve_slots(const Args& a) {
+    return a.cohort() ? BatchForward::max_slots : BatchForward::configured_row_limit();
 }
 
 strix::deepseek41::BatchForwardOptions forward_options(const Args& a, strix::dist::Communicator* comm, std::uint32_t rank) {
@@ -363,7 +377,7 @@ strix::deepseek41::BatchForwardOptions forward_options(const Args& a, strix::dis
     o.layers = a.layers;
     o.max_positions = a.context;
     o.slots = a.slots;
-    o.pool_positions = a.pool;
+    o.pool_positions = resolved_pool(a);
     o.rank = rank;
     o.world = 2U;
     o.communicator = comm;
@@ -4347,7 +4361,8 @@ struct CohortDspark {
 struct CohortEngineOps {
     CohortEngineOps(BatchForward& forward, SlotPrefill& prefill, Watchdog& watchdog, const Args& a,
                     CohortDspark* local_drafter, std::uint32_t rank_id, std::uint32_t ranks)
-        : fwd(forward), device(prefill), dog(watchdog), context(a.context), hist(a.slots),
+        : fwd(forward), device(prefill), dog(watchdog), context(a.context),
+          pooled(a.pool != 0U && a.slots > forward.row_limit()), hist(a.slots),
           drafter(local_drafter), rank(rank_id), draft_ranks(ranks) {
         step_rows.reserve(fwd.row_limit());
         sample_rows.reserve(a.slots);
@@ -4358,6 +4373,7 @@ struct CohortEngineOps {
     SlotPrefill& device;
     Watchdog& dog;
     std::uint32_t context = 0;
+    bool pooled = false;
     std::vector<std::vector<std::uint32_t>> hist;  // the ids each slot's state holds, positions [0, position)
     std::vector<BatchRow> step_rows;
     StepProfile profile{};  // the native route's per-row-count step profile (printed at stop)
@@ -4407,8 +4423,15 @@ struct CohortEngineOps {
         return fwd.sample_decode_token(row, position, rank == 0U ? &sampler : nullptr);
     }
 
+    void bind_slot(std::uint32_t slot, std::span<const std::uint32_t> traits) {
+        if (!pooled || traits.size() != 1U || traits.front() == 0U)
+            throw std::invalid_argument("cohort route: invalid KV reservation");
+        if (!fwd.reserve(slot, traits.front())) throw std::runtime_error("cohort route: no KV room for slot " + std::to_string(slot));
+    }
     void reserve(std::uint32_t slot) {
-        if (!fwd.reserve(slot, context)) throw std::runtime_error("cohort route: no KV room for slot " + std::to_string(slot));
+        if (pooled && fwd.capacity(slot) != 0U) fwd.reset(slot);
+        else if (!fwd.reserve(slot, context))
+            throw std::runtime_error("cohort route: no KV room for slot " + std::to_string(slot));
         hist.at(slot).clear();
     }
     void release(std::uint32_t slot) {
@@ -4622,8 +4645,14 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
     const auto tokenizer = serve::BpeTokenizer::load_gguf(a.model);
     serve::GenerationQueue queue(a.max_queue);
     serve::CohortSessionHooks hooks;
-    hooks.prepare = [options = a.sampler_options](const serve::GenerationJob&, serve::CohortRequest& request) {
+    hooks.prepare = [options = a.sampler_options, pooled = ops.pooled, context = a.context,
+                     largest = fwd.pool_free_positions()](const serve::GenerationJob&, serve::CohortRequest& request) {
         request.sampler_options = options;
+        if (pooled) {
+            const auto need = serve::reservation_positions(pool_rule(context), request.prompt.size(), request.max_tokens);
+            if (need > largest) throw std::invalid_argument("prompt + max_tokens exceed the KV pool");
+            request.traits = {static_cast<std::uint32_t>(need)};
+        }
     };
     hooks.scheduler_admin = true;
     hooks.scheduler_metrics = true;
@@ -4639,6 +4668,11 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
         hooks.retention.policy.max_bytes = a.prefix_cache_mb << 20U;
     }
     auto scheduling = dsv::ds41_cohort_scheduling(cc);
+    if (ops.pooled) {
+        scheduling.request_fits = [&fwd](const serve::CohortRequest& request) {
+            return request.traits.empty() || request.traits.front() <= fwd.pool_free_positions();
+        };
+    }
     scheduling.trace_steps = strix::env_flag_default_off("STRIX_SERVE_STEP_TRACE");
     if (scheduling.lane_speculation.enabled) local->bind_lanes(std::make_unique<dsv::Ds41LaneDraft>(pair, scheduling));
     serve::CohortSession cohort(queue, pair, std::move(scheduling), std::move(hooks));
@@ -4666,9 +4700,10 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
     }
     cohort.configure_api(config);
     config.capabilities_extra = [existing = std::move(config.capabilities_extra),
-                                 admission = a.prefill_admission, draft_mode, cc, route](serve::Json& out) {
+                                 admission = a.prefill_admission, draft_mode, cc, route, pool = a.pool](serve::Json& out) {
         if (existing) existing(out);
         out.set("decode_route", serve::Json(std::string(route)));
+        out.set("pool_positions", serve::Json(static_cast<std::uint64_t>(pool)));
         admission.record_decline(out, "whole_prompt_prefill");
         auto draft = serve::Json::object();
         draft.set("mode", serve::Json(draft_mode));
@@ -4748,6 +4783,7 @@ void run_rank(Args a, std::uint32_t rank, std::unique_ptr<strix::dist::Transport
     // the requested --pair-mode, so ranks that disagree fail there), then the pair-mode decision on those values.
     try {
         if (a.deploy_spec) resolve_live_deployment(a, rank, *transport);
+        a.pool = resolved_pool(a);
         constexpr std::array<std::string_view, 10> fields{
             "group or deployment", "epoch", "layers or KV pool", "execution or prefix flags", "prefix RAM budget",
             "prefix disk budget", "prefix block or reach", "step or prefill rows", "DSpark seed or inflight limit", "heterogeneous cut or groups"};
@@ -5005,7 +5041,7 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
         else if (s == "--layers") a.layers = u32();
         else if (s == "--context") a.context = u32();
         else if (s == "--slots") a.slots = u32();
-        else if (s == "--pool-positions") a.pool = u32();
+        else if (s == "--pool-positions") { a.pool = u32(); a.pool_explicit = true; }
         else if (s == "--prompt-rows") a.prompt_rows = u32();
         else if (s == "--dspark") a.dspark = next();
         else if (s == "--no-dspark" || strix::session::speculation_opt_out_argument(s)) a.dspark.clear(), a.no_spec = true;
@@ -5094,7 +5130,7 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
     (void)tp_set;
     if (a.model.empty()) throw std::invalid_argument("usage: strix-deepseek41-serve MODEL.gguf --rank R --transport T | --group-manifest FILE | --describe-json | --deploy FILE|auto [--deploy-check]");
     if (!a.manifest.empty()) apply_manifest(a);
-    if (a.cohort() && !route_explicit && a.pool != 0U) {
+    if (a.cohort() && !route_explicit && a.pool != 0U && a.slots <= BatchForward::configured_row_limit()) {
         a.decode_route = serve::DecodeRoute::native;
         std::fprintf(stderr, "serve route: native (manifest KV pool)\n");
     }
@@ -5165,8 +5201,9 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
         const std::string q = quota == UINT64_MAX ? std::string("unlimited") : std::to_string(quota >> 20U) + " MiB";
         std::fprintf(stderr, "prefix disk guard: service directory quota %s, queued payloads 128 MiB, free-space floor 16384 MiB; disk promotion off\n", q.c_str());
     }
-    if (a.slots == 0U || a.slots > BatchForward::configured_row_limit())
-        throw std::invalid_argument("--slots exceeds the step row limit (the model's default_rows; 16 with STRIX_DS41_BATCH_ROWS16=1, 8 with =0)");
+    if (a.slots == 0U || a.slots > max_serve_slots(a))
+        throw std::invalid_argument("--slots exceeds the route's limit (64 shared cohort slots or the native step row limit)");
+    a.pool = resolved_pool(a);
     if (a.dspark_max_inflight == UINT32_MAX) a.dspark_max_inflight = strix::serve::drafting_lanes(BatchForward::configured_row_limit());
     if (a.slots > strix::deepseek41::serve_observe::kMaxStepOwners)  // the per-step draft accounting covers every slot
         throw std::invalid_argument("--slots exceeds the per-step draft accounting limit (64)");

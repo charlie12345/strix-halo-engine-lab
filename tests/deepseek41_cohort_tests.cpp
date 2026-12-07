@@ -6,6 +6,7 @@
 // refused install runs cold with the same ids; a capture away from the slot's position is refused; a burst of short
 // prompts runs as grouped device passes (fresh slots, one pass per group) with every request's ids == solo.
 #include "deepseek41/serve/ds41_cohort.hpp"
+#include "strix/serve/session_reservation.hpp"
 #include "strix/serve/async_decode.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/cohort_lane_store.hpp"
@@ -85,6 +86,7 @@ struct FakeOps {
     Rows ids;
     std::uint64_t steps = 0, window_steps = 0, commits = 0, prefill_rows = 0, captures = 0, restores = 0;
     std::uint64_t group_passes = 0, group_members = 0;
+    std::size_t row_limit = 16U;
     bool refuse = false;
 
     void reserve(std::uint32_t slot) {
@@ -112,7 +114,7 @@ struct FakeOps {
             ctx[r.slot].push_back(r.token);
             ids.push_back(next_id(ctx[r.slot]));
         }
-        check(rows.size() <= 16U, "a step holds at most the row limit");
+        check(rows.size() <= row_limit, "a step holds at most the row limit");
         ++steps;
         window_steps += window ? 1U : 0U;
         return ids;
@@ -301,6 +303,37 @@ void test_concurrent(std::uint32_t max_draft) {
     } else {
         check(ops.window_steps == 0U && ops.commits == 0U, name + ": plain rows only");
     }
+}
+
+void test_wide_cohort() {
+    constexpr std::uint32_t slots = 64U;
+    constexpr std::uint32_t pass_rows = 8U;
+    FakeOps ops(slots);
+    ops.row_limit = pass_rows;
+    auto cfg = config(slots, 0U);
+    cfg.row_limit = pass_rows;
+    auto backend = ds::make_ds41_cohort(ops, cfg);
+    auto schedule = ds::ds41_cohort_scheduling(cfg);
+    bool pool_ready = false;
+    schedule.request_fits = [&](const CohortRequest&) { return pool_ready; };
+    CohortDecoder dec(*backend, std::move(schedule));
+    const auto prompt = prompt_of(3U, 2U);
+    const auto expected = solo(prompt, 8U);
+    for (std::uint32_t i = 0; i < slots; ++i) dec.submit(request(i + 1U, prompt, 8U));
+    dec.step();
+    check(dec.live() == 0U, "cohort waits while the allocator has no contiguous reservation");
+    pool_ready = true;
+    dec.run();
+    check(dec.peak_live() == slots, "logical slots can exceed physical rows");
+    const auto results = dec.take_finished();
+    check(results.size() == slots, "all wide cohort lanes finish");
+    for (const auto& result : results)
+        check(result.error.empty() && result.ids == expected, "wide cohort lane equals solo");
+    check(sv::cohort_pool_positions(std::nullopt, slots, pass_rows, cfg.capacity) == pass_rows * cfg.capacity,
+          "wide cohort defaults to pooling the physical pass's context budget");
+    check(sv::cohort_pool_positions(0U, slots, pass_rows, cfg.capacity) == 0U &&
+              sv::cohort_pool_positions(std::nullopt, pass_rows, pass_rows, cfg.capacity) == 0U,
+          "explicit zero and narrow cohort keep dedicated positions");
 }
 
 void test_group() {
@@ -920,6 +953,7 @@ int main() {
     test_decode_overlap(8U, 0U);
     test_decode_overlap(8U, 7U);
     test_concurrent(0);
+    test_wide_cohort();
     test_group();
     test_opt_in_prefill_burst();
     test_concurrent(7);

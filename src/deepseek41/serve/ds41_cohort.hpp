@@ -118,9 +118,8 @@ public:
     }
 
     Ds41CohortDecoder(Ops& ops, CohortDecoderConfig config) : ops_(ops), cfg_(config) {
-        if (cfg_.slots == 0U || cfg_.capacity == 0U || cfg_.window_rows == 0U || cfg_.row_limit < cfg_.window_rows ||
-            cfg_.slots > cfg_.row_limit)
-            throw std::invalid_argument("DeepSeek cohort decoder: slots 1..row_limit, a capacity and window rows");
+        if (cfg_.slots == 0U || cfg_.capacity == 0U || cfg_.window_rows == 0U || cfg_.row_limit < cfg_.window_rows)
+            throw std::invalid_argument("DeepSeek cohort decoder: positive slots, capacity and window rows");
         if (cfg_.max_draft + 1U > cfg_.window_rows)
             throw std::invalid_argument("DeepSeek cohort decoder: max_draft + 1 exceeds the window rows");
         if (cfg_.rank > 1U || cfg_.draft_ranks > 2U || (cfg_.draft_ranks != 0U && !kModelDraft))
@@ -136,6 +135,13 @@ public:
 
     void allocate_slots(std::uint32_t lanes) {
         if (lanes == 0U || lanes > cfg_.slots) throw std::invalid_argument("DeepSeek cohort decoder: lanes exceed the slots");
+    }
+
+    void bind_slot(std::uint32_t slot, std::uint64_t, std::span<const std::uint32_t> traits)
+        requires requires(Ops& ops) { ops.bind_slot(slot, traits); }
+    {
+        check_slot(slot);
+        ops_.bind_slot(slot, traits);
     }
 
     // ---- prompts
@@ -519,6 +525,7 @@ private:
 [[nodiscard]] inline ::strix::serve::CohortConfig ds41_cohort_scheduling(const CohortDecoderConfig& c) {
     ::strix::serve::CohortConfig config;
     config.decode_route = c.decode_route;
+    if (c.slots > c.row_limit) config.decode_lanes_per_step = c.row_limit;
     if (c.decode_route == ::strix::serve::DecodeRoute::automatic && c.draft_ranks != 0U && c.max_draft != 0U)
         config.make_native_draft_policy = [c] { return std::make_unique<Ds41NativeDraftPolicy>(c); };
     config.context_draft = c.context_draft && c.max_draft != 0U;
@@ -567,7 +574,8 @@ template <class Ops>
     const auto lanes = config.slots;
     const auto rows = config.row_limit;
     const auto context = config.capacity;
-    return std::make_unique<FixedKvCohort<Decoder>>(std::move(decoder), context, rows, lanes);
+    return std::make_unique<FixedKvCohort<Decoder>>(std::move(decoder), context, rows, lanes,
+        typename FixedKvCohort<Decoder>::PrefillPolicy{}, std::max(rows, lanes));
 }
 
 }  // namespace strix::deepseek41::serve

@@ -176,9 +176,20 @@ prompts in one device prefill pass and verify up to 16 target rows in one
 forward. Each request still has an eight-row window limit. When the discovered
 DSpark asset is present, the scheduler budgets its proposals against those
 same target rows. Use `--no-dspark` to compare plain decode at the same width.
+The shared text route accepts up to 64 logical slots. When there are more slots
+than physical rows, the scheduler rotates through the ready lanes in bounded
+passes. The batch CLI uses the same physical limit when splitting a wide cohort.
+In that regime the position pool defaults to physical rows times context.
+The server reserves space for each prompt and generation budget. A request
+waits when its reservation fits the pool but no current free range can hold it.
+Use `--pool-positions 0` on the server or `--pool 0` on the batch CLI for dedicated
+slot storage. The server reports the resolved pool and row counts in
+`/v1/capabilities`.
+
 The native route is available through `--serve-route native` and is selected
-automatically for explicit native-only startup features such as vision, a KV
-pool or frame imports. Use the native route for HTTP state imports.
+automatically for explicit native-only startup features such as vision or frame
+imports. An explicit pool without a route selection keeps the native route at
+the incumbent slot widths. Use the native route for HTTP state imports.
 
 Serve also reports `session cache: off (OFF_REASON)` on stderr when sessions are
 not admitted, including a plain invocation. With the current empty qualification

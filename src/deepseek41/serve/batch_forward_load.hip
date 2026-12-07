@@ -239,7 +239,7 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     if (options.world != 1U && options.world != 2U) throw std::invalid_argument("deepseek41 batch forward: world must be 1 or 2");
     if (options.world == 2U && (options.communicator == nullptr || options.rank > 1U))
         throw std::invalid_argument("deepseek41 batch forward: world 2 needs a communicator and rank 0 or 1");
-    if (options.slots == 0U || options.slots > 64U) throw std::invalid_argument("deepseek41 batch forward: 1..64 slots");
+    if (options.slots == 0U || options.slots > BatchForward::max_slots) throw std::invalid_argument("deepseek41 batch forward: 1..64 slots");
     if (options.gather_logits && options.world != 2U) throw std::invalid_argument("deepseek41 batch forward: gather_logits is a world-2 option");
     m.model = validate_target(read_file(gguf));
     m.plan = build_decode_plan(m.model, 0, options.layers);

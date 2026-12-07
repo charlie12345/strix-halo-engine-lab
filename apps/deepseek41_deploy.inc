@@ -7,7 +7,7 @@ public:
     std::string model() const override { return a_.model_id; }
     std::vector<std::string> topologies() const override { return {"tp2"}; }
     std::vector<strix::deploy::Format> formats(const std::string&) const override { return {{"native", "native"}}; }
-    std::uint32_t max_slots() const override { return BatchForward::configured_row_limit(); }
+    std::uint32_t max_slots() const override { return max_serve_slots(a_); }
     BatchForward::Footprint native_footprint(std::uint32_t context, std::uint32_t slots, std::uint32_t rank,
                                              std::uint32_t world = 2) const {
         Args selected = a_;

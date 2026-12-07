@@ -1,4 +1,6 @@
 #include "strix/serve/batch_sampling.hpp"
+#include "strix/serve/cohort_passes.hpp"
+#include "strix/serve/session_reservation.hpp"
 #include "strix/serve/sampling_cli.hpp"
 #include "strix/device/hip_gate.hpp"
 #include "strix/dist/open_transport.hpp"
@@ -18,6 +20,7 @@
 #include "ds41_hetero_stage.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -25,6 +28,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -84,7 +88,7 @@ struct Args {
     unsigned connect_timeout = 60;
     bool tp = false, engram_direct = false, check = false, gather = false, print_rows = false;
     bool sync_start = false;  // timing: every prompt is read before any request decodes (N rows in every decode step)
-    std::uint32_t pool = 0;   // BatchForwardOptions::pool_positions
+    std::optional<std::uint32_t> pool;  // explicit --pool, including zero
     std::string context_state;
     std::string state_out;
     const strix::deepseek41::AttentionState* context = nullptr;  // loaded --context-state
@@ -197,7 +201,7 @@ RunResult run(BatchForward& fwd, const Args& a, const std::vector<std::vector<st
         seqs[i].position = fwd.position(i);
         seqs[i].prompt = prompts[i];
     }
-    std::vector<std::uint32_t> map_back(n);
+
     const auto t0 = std::chrono::steady_clock::now();
     for (;;) {
         std::vector<BatchSequence*> active;
@@ -216,49 +220,56 @@ RunResult run(BatchForward& fwd, const Args& a, const std::vector<std::vector<st
             active = std::move(reading);
             index = std::move(reading_index);
         }
-        const auto t_step = std::chrono::steady_clock::now();
-        const auto plan = strix::deepseek41::plan_step(active, a.prompt_rows, fwd.row_limit());
-        std::vector<std::uint32_t> positions(plan.rows.size());
-        for (std::size_t r = 0; r < plan.rows.size(); ++r) positions[r] = active[plan.owner[r]]->position;  // fixed up below
-        {  // the position of every row: its sequence's position plus its rank inside the segment
-            std::map<std::uint32_t, std::uint32_t> next;
+        const auto passes = strix::serve::plan_cohort_passes(static_cast<std::uint32_t>(active.size()), fwd.row_limit());
+        for (std::uint32_t pass = 0; pass < passes.count; ++pass) {
+            const auto first = passes.first(pass);
+            const auto count = passes.rows(pass);
+            const auto members = std::span<BatchSequence* const>{active}.subspan(first, count);
+            const auto indices = std::span<const std::uint32_t>{index}.subspan(first, count);
+            const auto t_step = std::chrono::steady_clock::now();
+            const auto plan = strix::deepseek41::plan_step(members, a.prompt_rows, fwd.row_limit());
+            std::vector<std::uint32_t> positions(plan.rows.size());
+            for (std::size_t r = 0; r < plan.rows.size(); ++r) positions[r] = members[plan.owner[r]]->position;  // fixed up below
+            {  // the position of every row: its sequence's position plus its rank inside the segment
+                std::map<std::uint32_t, std::uint32_t> next;
+                for (std::size_t r = 0; r < plan.rows.size(); ++r) {
+                    auto [it, fresh] = next.emplace(plan.owner[r], positions[r]);
+                    positions[r] = it->second++;
+                    (void)fresh;
+                }
+            }
+            const auto sampled = strix::serve::sampling_row_mask(plan.rows, plan.emits, samplers.views);
+            const auto& tokens = fwd.step(plan.rows, strix::serve::sampling_row_wire_mask(sampled), samplers.views);
+            const auto& st = fwd.last_stats();
+            bool decode_only = active.size() == n && plan.rows.size() == count;
             for (std::size_t r = 0; r < plan.rows.size(); ++r) {
-                auto [it, fresh] = next.emplace(plan.owner[r], positions[r]);
-                positions[r] = it->second++;
-                (void)fresh;
+                const std::uint32_t req = indices[plan.owner[r]];
+                RowRecord rec{plan.rows[r].token, tokens[r], 0};
+                if (a.check) rec.hash = fnv(fwd.row_logits(static_cast<std::uint32_t>(r)));
+                res.traces[req][positions[r]] = rec;
+                if (members[plan.owner[r]]->reading_prompt()) decode_only = false;
+                if (print && a.print_rows)
+                    std::printf("req %u pos %u fed %u argmax %u logits_fnv %016llx\n", req, positions[r], rec.fed, rec.argmax,
+                                static_cast<unsigned long long>(rec.hash));
             }
-        }
-        const auto sampled = strix::serve::sampling_row_mask(plan.rows, plan.emits, samplers.views);
-        const auto& tokens = fwd.step(plan.rows, strix::serve::sampling_row_wire_mask(sampled), samplers.views);
-        const auto& st = fwd.last_stats();
-        bool decode_only = plan.rows.size() == n;
-        for (std::size_t r = 0; r < plan.rows.size(); ++r) {
-            const std::uint32_t req = index[plan.owner[r]];
-            RowRecord rec{plan.rows[r].token, tokens[r], 0};
-            if (a.check) rec.hash = fnv(fwd.row_logits(static_cast<std::uint32_t>(r)));
-            res.traces[req][positions[r]] = rec;
-            if (active[plan.owner[r]]->reading_prompt()) decode_only = false;
-            if (print && a.print_rows)
-                std::printf("req %u pos %u fed %u argmax %u logits_fnv %016llx\n", req, positions[r], rec.fed, rec.argmax,
-                            static_cast<unsigned long long>(rec.hash));
-        }
-        strix::deepseek41::apply_step(active, plan, tokens);
-        ++res.steps;
-        if (decode_only && res.steps > 1U) {
-            res.steady_wall += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_step).count();
-            ++res.steady_steps;
-            res.steady_rows += plan.rows.size();
-            res.steady_seconds += st.seconds;
-            res.steady_exchange += st.exchange_seconds;
-            res.steady_engram += st.engram_seconds;
-            double u = 0.0, mr = 0.0;
-            for (std::size_t l = 0; l < st.union_experts.size(); ++l) {
-                u += st.union_experts[l];
-                mr += st.max_rows_per_expert[l];
+            strix::deepseek41::apply_step(members, plan, tokens);
+            ++res.steps;
+            if (decode_only && res.steps > 1U) {
+                res.steady_wall += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_step).count();
+                ++res.steady_steps;
+                res.steady_rows += plan.rows.size();
+                res.steady_seconds += st.seconds;
+                res.steady_exchange += st.exchange_seconds;
+                res.steady_engram += st.engram_seconds;
+                double u = 0.0, mr = 0.0;
+                for (std::size_t l = 0; l < st.union_experts.size(); ++l) {
+                    u += st.union_experts[l];
+                    mr += st.max_rows_per_expert[l];
+                }
+                res.steady_union += u / static_cast<double>(std::max<std::size_t>(st.union_experts.size(), 1U));
+                res.steady_max_rows += mr / static_cast<double>(std::max<std::size_t>(st.union_experts.size(), 1U));
+                res.steady_expert_bytes += static_cast<double>(st.expert_bytes);
             }
-            res.steady_union += u / static_cast<double>(std::max<std::size_t>(st.union_experts.size(), 1U));
-            res.steady_max_rows += mr / static_cast<double>(std::max<std::size_t>(st.union_experts.size(), 1U));
-            res.steady_expert_bytes += static_cast<double>(st.expert_bytes);
         }
     }
     res.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -880,8 +891,11 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
     std::vector<std::uint32_t> ns;
     for (const auto& s : split(a.n_list, ',')) ns.push_back(static_cast<std::uint32_t>(std::stoul(s)));
     const std::uint32_t n_max = *std::max_element(ns.begin(), ns.end());
-    if (n_max == 0U || n_max > BatchForward::configured_row_limit())
-        throw std::invalid_argument("--n exceeds the step row limit (the model's default_rows; 16 with STRIX_DS41_BATCH_ROWS16=1, 8 with =0)");
+    const auto pass_rows = BatchForward::configured_row_limit();
+    const bool splits = !a.hetero() && (a.mode == "batch" || a.mode == "alone" || a.mode == "both");
+    const auto limit = splits ? BatchForward::max_slots - (a.fill != 0U ? 1U : 0U) : pass_rows;
+    if (std::ranges::find(ns, 0U) != ns.end() || n_max > limit)
+        throw std::invalid_argument("--n exceeds the route's limit (64 shared slots including any fill slot, or the physical step row limit)");
     std::vector<std::vector<std::uint32_t>> prompt_list;
     for (const auto& f : split(a.prompts, ',')) prompt_list.push_back(read_ids(f));
     if (prompt_list.empty()) throw std::invalid_argument("--prompts needs at least one ids file");
@@ -891,7 +905,14 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
     o.layers = a.layers;
     o.max_positions = a.max_positions;
     o.slots = n_max + (a.fill != 0U ? 1U : 0U);
-    o.pool_positions = a.pool;
+    o.pool_positions = strix::serve::cohort_pool_positions(a.pool, n_max, pass_rows, a.max_positions);
+    if (comm) {
+        const std::array geometry{pass_rows, o.slots, o.max_positions, o.pool_positions};
+        std::array<std::uint32_t, 4U> peer{};
+        comm->exchange_host(std::as_bytes(std::span(geometry)), std::as_writable_bytes(std::span(peer)),
+                            strix::dist::Tag{static_cast<std::uint32_t>(strix::dist::TagKind::control), 0x726f7773U, 0U});
+        if (geometry != peer) throw std::invalid_argument("batch row, slot or KV pool geometry differs between ranks");
+    }
     o.rank = rank;
     o.world = comm ? 2U : 1U;
     o.communicator = comm.get();
@@ -958,8 +979,8 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
                         static_cast<double>(f.weights + f.state_per_slot * o.slots + f.workspace + f.pool + f.trellis) / mib,
                         static_cast<double>(total - free) / mib, static_cast<double>(total) / mib, static_cast<double>(free) / mib);
         }
-        if (a.pool != 0U)
-            std::printf("KV pool: %u positions over the slots, %.1f MiB of arenas (largest free reservation %llu)\n", a.pool,
+        if (o.pool_positions != 0U)
+            std::printf("KV pool: %u positions over the slots, %.1f MiB of arenas (largest free reservation %llu)\n", o.pool_positions,
                         static_cast<double>(fwd.pool_bytes()) / 1048576.0, static_cast<unsigned long long>(fwd.pool_free_positions()));
         std::fflush(stdout);
     }

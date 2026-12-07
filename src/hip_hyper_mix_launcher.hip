@@ -1653,6 +1653,10 @@ __device__ __forceinline__ void lane_chain_q8_lane_ring(const float* normalized,
             for(unsigned v=0;v<kWords;++v)packed[v]=staged[S][Geo::lds_word(lane<8U?lane:0U,v)];
 #pragma unroll
             for(unsigned b=0;b<8U;++b){
+                // One scheduling region per 32-element block: the feature broadcasts (v_readlane -> SGPR) of later
+                // blocks and slots were hoisted ahead of the serial chain, 256+ live SGPRs per ring turn spilled to
+                // VGPR lanes (93 spills at Ring 4). Instruction order only: the chain is serial in sum -> same bits.
+                __builtin_amdgcn_sched_barrier(0);
                 const auto bits=static_cast<unsigned short>(lane_chain_q8_byte(packed,b*34U)|(lane_chain_q8_byte(packed,b*34U+1U)<<8U));
                 const float scale=__half2float(__ushort_as_half(bits));
                 ::strix::core::hc::lane_chain_block<true,1U>(scale,

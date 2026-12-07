@@ -29,6 +29,49 @@ void check(bool value, const char* label) {
 }
 bool near(double a, double b, double tolerance) { return std::fabs(a - b) <= tolerance; }
 
+void cycle_log_batches_complete_lines() {
+    std::FILE* sink = nullptr;
+#if defined(_MSC_VER)
+    if (::tmpfile_s(&sink) != 0) sink = nullptr;
+#else
+    sink = std::tmpfile();
+#endif
+    check(sink != nullptr, "open receipt log fixture");
+    if (sink == nullptr) return;
+
+    CycleReceiptLog log(sink);
+    std::string expected;
+    for (unsigned index = 0; index < 256; ++index) {
+        log.append("strix-lane-cost/v1 step=%u\n", index);
+        log.append("serve cycle seq=%u\n", index);
+        expected += "strix-lane-cost/v1 step=" + std::to_string(index) +
+            "\nserve cycle seq=" + std::to_string(index) + "\n";
+    }
+    check(std::ftell(sink) == 0, "small run performs no per-cycle writes");
+
+    const std::string payload(1023, 'x');
+    for (unsigned index = 0; index < 64; ++index) {
+        log.append("%s\n", payload.c_str());
+        expected += payload + "\n";
+    }
+    check(std::ftell(sink) > 0, "long run flushes at the batch limit");
+    check(std::ftell(sink) < static_cast<long>(expected.size()), "long run keeps the last partial batch");
+
+    const std::string oversized(4096, 'z');
+    log.append("%s\n", oversized.c_str());
+    expected += oversized + "\n";
+    log.append("serve cycle seq=257\n");
+    expected += "serve cycle seq=257\n";
+    log.flush();
+    log.flush();
+    std::rewind(sink);
+    std::string actual(expected.size(), '\0');
+    const auto read = std::fread(actual.data(), 1, actual.size(), sink);
+    check(read == expected.size() && actual == expected && std::fgetc(sink) == EOF,
+        "flush preserves receipt bytes and order without duplicating lines");
+    std::fclose(sink);
+}
+
 void host_usage_delta() {
     const auto sample = cycle_host_usage_delta({10, 30, 2}, {13, 30, 9});
     check(sample.majflt == 3 && sample.minflt == 0 && sample.nivcsw == 7, "thread counters are per cycle");
@@ -476,6 +519,7 @@ int main() {
         rows_identity_and_totals();
         json_round_trip();
         log_line_format();
+        cycle_log_batches_complete_lines();
         run_window_partition_and_rates();
         run_window_capture_split();
         run_window_edges();

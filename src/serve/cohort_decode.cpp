@@ -1390,6 +1390,7 @@ void validate_prompt_pieces(const CohortConfig& config, PromptPieceRule rule, st
 }
 
 CohortDecoder::~CohortDecoder() {
+    cycle_log_.flush();
     if (adaptive_ledger_.rounds != 0U) std::fprintf(stderr, "%s\n", adaptive_ledger_.line().c_str());
     // The floor's commit receipt once more at shutdown (a short cell may never reach the periodic one).
     if (step_scratch_ && step_scratch_->speculation_floor && step_scratch_->floor_receipt_steps != 0U)
@@ -2812,10 +2813,13 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     auto* const startup_trial = step_scratch_->startup_trial;
     // The busy window closes on the step that leaves the decoder idle: one "serve run" line per burst.
     const auto close_run = [this, receipt_on]() noexcept {
-        if (!receipt_on || !run_window_.open() || !idle()) return;
+        if (!receipt_on || !idle()) return;
+        const auto end = Clock::now();
+        cycle_log_.flush();
+        if (!run_window_.open()) return;
         try {
             auto run = run_window_.close(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                Clock::now().time_since_epoch()).count());
+                end.time_since_epoch()).count());
             run.steady_basis = "step_wall";
             const auto identity = "tail_rounds=" + std::to_string(tail_rounds_) +
                 " tail_trimmed=" + std::to_string(tail_trimmed_) + " digest_bound=0";
@@ -4332,7 +4336,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             run_window_.planned_step(step_begin, receipt.end_ns,
                                      RunStepWork{receipt.physical_rows, prompt, lanes, work.captures}, emitted);
         }
-        std::fprintf(stderr,
+        cycle_log_.append(
                      "%s admission_ms=%.6f prompt_ms=%.6f prompt_rows=%llu spec_ms=%.6f decision_ms=%.6f "
                      "commit_ms=%.6f row_plan_ms=%.6f queue_depth=%llu capacity_blocks=%llu physical_cap=%u graph_captures=%u "
                      "graph_replays=%u eager_passes=%u pass_rows=%u h2d_bytes=%llu d2h_bytes=%llu d2d_bytes=%llu "
@@ -4346,6 +4350,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                      static_cast<unsigned long long>(work.d2h_bytes), static_cast<unsigned long long>(work.d2d_bytes),
                      unaccounted_ms, usage.majflt, usage.minflt, usage.nivcsw,
                      usage.process_page_faults, usage.thread_context_switches);
+        if (config_.trace_steps) cycle_log_.flush();
     };
     const auto trace_wide_turn = [&](std::size_t decode_lanes, unsigned rows, const char* result) {
         if (round.wide_verify.rows == 0U || decode_lanes < 2U || !speculative_replay_trace()) return;
@@ -6153,7 +6158,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             : depth_policy ? depth_policy->choose(false, 1.0, 0U).ms : 0.0;
         const double priced_ms = full_round_price ? measured_choice.ms : depth_choice.ms;
         const double expected = full_round_price ? measured_choice.expected : 0.0;
-        std::fprintf(stderr,
+        cycle_log_.append(
                      "strix-lane-cost/v1 step=%llu live=%u width=%zu depth=%u cap=%u verify_budget=%u "
                      "pass_limit=%u logical_rows=%u max_pass_rows=%u passes=%u accepted=%llu "
                      "cycle_ms=%.3f plain_ms=%.3f priced_ms=%.3f gain=%.3f "
@@ -6168,6 +6173,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                         calibrated_round ? "work-calibrated" : round_work && frozen_work ? "work-startup" :
                         round_work ? "work-prior" : "wall",
                      work.physical_rows, calibrated_round ? band->verify_row_ms : 0.0);
+        if (config_.trace_steps) cycle_log_.flush();
     }
     if (!co_forward && !captured && !window_step && (!price_mixed || sample_mixed) &&
         (!(config_.price_mixed_rows || adaptive) || (riders.empty() && !drafted)))

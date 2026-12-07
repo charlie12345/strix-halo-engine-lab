@@ -1555,6 +1555,7 @@ private:
     // Busy-window receipt ("serve run", cycle_receipt.hpp) under STRIX_SERVE_RECEIPT=1: steady (the peak cohort's
     // rounds), tail (smaller rounds after it) and the whole wall of one burst, each with its tokens.
     RunWindow run_window_{};
+    CycleReceiptLog cycle_log_{};
     std::uint64_t tail_rounds_ = 0U, tail_trimmed_ = 0U;  // priced / shallower tail rounds of the open window
     bool run_receipt_on_ = true;  // off for startup trial decoders
     double decode_ms_ = 0, prompt_ms_ = 0, fake_clock_ms_ = 0, fake_now_ = 0;

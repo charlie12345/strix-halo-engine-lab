@@ -123,6 +123,41 @@ struct CycleReceipt {
     return on;
 }
 
+// Keep sink writes out of most decode cycles, including when stderr is a pipe or a mounted file.
+// The decoder owns the buffer and flushes it before the summary of each busy window.
+class CycleReceiptLog {
+public:
+    static constexpr std::size_t batch_bytes = 64U * 1024U;
+
+    explicit CycleReceiptLog(std::FILE* sink = stderr) noexcept : sink_(sink) {}
+
+    template <class... Args>
+    void append(const char* format, Args... args) {
+        std::array<char, 2048> line;
+        const int length = std::snprintf(line.data(), line.size(), format, args...);
+        if (length <= 0) return;
+        const auto size = static_cast<std::size_t>(length);
+        if (size >= line.size()) {
+            flush();
+            std::fprintf(sink_, format, args...);
+            return;
+        }
+        if (pending_.size() + size > batch_bytes) flush();
+        pending_.append(line.data(), size);
+    }
+
+    void flush() noexcept {
+        if (pending_.empty()) return;
+        std::fwrite(pending_.data(), 1, pending_.size(), sink_);
+        std::fflush(sink_);
+        pending_.clear();
+    }
+
+private:
+    std::FILE* sink_;
+    std::string pending_;
+};
+
 // Host wall within a single request's target verification, bucketed by the
 // verifier's choice. Row 1 denotes serial selection.
 struct VerifyWallByRows {

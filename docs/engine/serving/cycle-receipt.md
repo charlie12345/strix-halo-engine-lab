@@ -2,6 +2,10 @@
 
 `STRIX_SERVE_RECEIPT=1` enables round receipts in the batched Qwen MTP adapter and shared cohort decoder. The switch is off by default.
 
+The shared cohort decoder batches cycle and lane-cost lines in up to 64 KiB before writing to stderr. It flushes when
+the decoder becomes idle, before the run summary, and on orderly shutdown. An unfinished batch can be lost when the
+process is killed. Step tracing flushes these lines immediately.
+
 ## What is emitted
 
 One line per decode round on the server log:

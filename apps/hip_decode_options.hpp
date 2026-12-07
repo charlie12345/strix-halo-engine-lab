@@ -1253,7 +1253,13 @@ inline std::string resolve_prompt_moe_w4a4(Options& options, const ModelManifest
     if (!options.prompt_moe_w4a4_request) return {};
     const auto plan = strix::moe_w4a4::plan(manifest, prompt_moe_w4a4_plan_request(options));
     options.prompt_moe_w4a4 = route_runs_it && !plan.layers.empty();
-    if (options.prompt_moe_w4a4) options.prompt_moe_w4a4_form = plan.recipe.activation;
+    if (options.prompt_moe_w4a4) {
+        options.prompt_moe_w4a4_form = plan.recipe.activation;
+        // The W4A4 body owns the prompt MoE (as the H32 image does): it writes FP32 raw slot dots, so the envelope's
+        // compact BF16 slot image is off where it runs (known_rows enqueue_prefill_w4a4 refuses it).
+        options.prompt_moe_wmma_bf16 = false;
+        options.prompt_moe_components &= ~strix::kFastPrefillMoeKQuantBF16;
+    }
     namespace a4 = strix::lowprec::a4;
     options.prompt_moe_w4a4_receipt = options.prompt_moe_w4a4 ?
         std::string(" moe_w4a4=") + std::string(strix::moe_w4a4::i4::word(options.prompt_moe_w4a4_arm)) + "-" +

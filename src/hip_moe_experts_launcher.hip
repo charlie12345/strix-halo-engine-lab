@@ -4016,6 +4016,15 @@ void exact_known_rows_enqueue(const HipMoeExpertsLauncherConfig& config, const E
 // explicit override) plus the layer's resident image; anything missing keeps the K-quant envelope (decline recorded).
 static const moe_core::grouped_iu4_g64::LayerImage* prompt_w4a4_image(const HipMoeExpertsLauncherConfig& config,
     const ModelRuntimeBinding* model, const moe_q4k_a8::known_rows::KQuantPromptRows& p) {
+    // The W4A4 body writes FP32 raw slot dots (known_rows enqueue_prefill_w4a4 refuses the compact BF16 slot image): with
+    // the envelope's BF16 slot dots resolved on, the layer keeps the envelope (as the fast-prefill site does), by name.
+    // (Route prune already keeps the whole step off the envelope: kquant_prompt_selected.)
+    if (config.prompt_moe_w4a4 && config.prompt_kquant_wmma_bf16) {
+        profile::record_decline({std::string(moe_core::expert_gemm::kOverrideEnv), "w4a4", "K-quant FP16 envelope",
+                                 profile::DeclineOrigin::backend, "", "phase=prefill BF16 slot image resolved on"},
+                                std::cerr);
+        return nullptr;
+    }
     return routed_w4a4_image(config, model, p.gate, p.up, p.down, p.experts, p.hidden, p.intermediate, p.rows, "K-quant FP16 envelope");
 }
 // The load-time H32 IQ4_NL image of a prompt step's layer (kFastPrefillMoeH32Image, TURBO): the envelope reads the image

@@ -6604,8 +6604,12 @@ Leave the variable unset or set it to `0` in a fresh process to use the default.
 
 `QuantiseSchedule::wave_rows` in `src/core/iu4a4_dense.hpp` lets each wave own one row of at most 3,072 inputs.
 The shared CTA form handles wider rows. The row maximum and first nonfinite input use the same ordering as the
-incumbent. The fixture checks activation codes, scales, bases and GEMM outputs against the host oracle. Native
-verification and timing are pending. Engine callers use `QuantiseSchedule::incumbent` by default.
+incumbent. The fixture checks activation codes, scales, bases and GEMM outputs against the host oracle, and
+`--schedule-timing ROWS` compares the two schedules byte for byte at the Qwen4 35B-A3B row shapes. Engine callers
+default to `QuantiseSchedule::by_width`: one wave per row for rows of at most 512 inputs (MoE expert h rows), the CTA
+form above. On gfx1151 the quantiser alone takes 0.671 ms instead of 1.989 ms for 65,536 rows of 512 inputs; rows of
+2,048 inputs keep the CTA form (0.377 ms), where one wave per row measured 0.912 ms. Integrated prefill timing is
+pending. Pass `QuantiseSchedule::incumbent` to restore the CTA form.
 
 <a id="cuda-wr1-programmatic-edges"></a>
 

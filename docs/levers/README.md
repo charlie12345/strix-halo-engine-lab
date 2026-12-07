@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1891. Undocumented: 951. Unreferenced candidates: 205.
+Switches: 1891. Undocumented: 950. Unreferenced candidates: 205.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -260,7 +260,7 @@ Removal candidates, not proven dead.
 | `STRIX_COHORT_AB` | flag | off | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_COHORT_AB_OFF` | text | site | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_COHORT_DRAFT_INTERLEAVE` | flag | on | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
-| `STRIX_COHORT_EXACT_BATCH` | flag | off | unclassified | `docs/engine/scheduling/joint-serving-windows.md` |
+| `STRIX_COHORT_EXACT_BATCH` | flag | site | profile | `docs/engine/scheduling/joint-serving-windows.md` |
 | `STRIX_COHORT_GDN_ANYSEG` | flag | off | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_COHORT_GDN_SEGMENTS` | flag | on | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_COHORT_GDN_SPLIT` | text | site | unclassified | **UNDOCUMENTED** |
@@ -1500,7 +1500,7 @@ Removal candidates, not proven dead.
 | `STRIX_PLE_SERVE_RESERVE` | text | site | unclassified | `docs/optimizations.md` |
 | `STRIX_PLE_WARM` | text | site | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_PLE_WARM_PARALLEL` | text | site | unclassified | `docs/getting-started/engine-reference.md` |
-| `STRIX_PLE_WINDOW_WARM` | text | site | exact | `docs/getting-started/engine-reference.md` |
+| `STRIX_PLE_WINDOW_WARM` | text | site | exact | `docs/engine/speculative/mtp-native-cli.md` |
 | `STRIX_POWER_SAMPLER` | flag | on | unclassified | `docs/engine/power-receipt.md` |
 | `STRIX_POWER_SAMPLE_MS` | integer | site | unclassified | `docs/engine/power-receipt.md` |
 | `STRIX_PREFILL_DENSE_A8_ROWS` | text | site | unclassified | **UNDOCUMENTED** |
@@ -2081,7 +2081,7 @@ Removal candidates, not proven dead.
 | `STRIX_SPLIT_PAIR_ROWS_S` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_SPLIT_RTX_ROWS_S` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_STARTUP_MARKERS` | text | site | unclassified | `docs/reference/qwen-yarn-host-table.md` |
-| `STRIX_STEP_FAMILY_TIMER` | integer | site | diagnostic | **UNDOCUMENTED** |
+| `STRIX_STEP_FAMILY_TIMER` | integer | site | diagnostic | `docs/engine/scheduling/joint-serving-windows.md` |
 | `STRIX_STEP_FAMILY_TIMER_EVERY` | integer | site | diagnostic | **UNDOCUMENTED** |
 | `STRIX_STEP_TRACE` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_TENSOR_W6_DRAFT_PACK` | text | site | unclassified | **UNDOCUMENTED** |

@@ -39,7 +39,7 @@ inline constexpr Lever table[] = {
     // the serial chain (moe_exact_window_rows_profile, slot-ordered merge), so the column only changes the launch
     // schedule. EXACT stays opt-in until a served per-request identity receipt.
     {.name = "cohort_exact_batch", .env = "STRIX_COHORT_EXACT_BATCH", .option = "",
-     .value = {"", "1", "", "1"}, .builtin = "0", .kind = Kind::exact,
+     .value = {"", "1", "", "1"}, .builtin = "1", .kind = Kind::exact,
      .ready = {true, false, true, false}, .runnable = {true, true, true, true},
      .target = "segmented cohort union / wide QSA", .off = "0",
      .source = "served C8: one routed-expert union per layer instead of one pass per lane; FAST gate and timing pending",
@@ -74,10 +74,10 @@ inline constexpr Lever table[] = {
      .source = "opt-in FP32 HC streams and FP32 router input in serial decode; FAST gate pending; changes logits",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "fp32-residual-router-v1"}}},
      .omit_builtin_ladder = true},
-    {.name = "decode_iu4", .env = "STRIX_QWEN_DECODE_IU4", .option = "", .value = {},
-     .builtin = "0", .kind = Kind::bit_changing, .ready = {true, false, true, false},
+    {.name = "decode_iu4", .env = "STRIX_QWEN_DECODE_IU4", .option = "", .value = {"", "", "", "1"},
+     .builtin = "0", .kind = Kind::bit_changing, .ready = {true, false, true, true},
      .runnable = {false, true, false, true}, .target = "load-time IU4 g64 dense decode projections, plain step and windows",
-     .off = "0", .source = "opt-in Qwen4 HIP C1 decode; gate v2 and timing pending",
+     .off = "0", .source = "Qwen4 HIP C1 decode: TURBO default (allin56 g30b: plain -11 %, MTP -2.2 %, reached); FAST pending gate v2",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "decode-iu4-g64-mse-canonical-r1-v2"}}},
      .omit_builtin_ladder = true},
     {.name = "decode_q4", .env = "STRIX_QWEN_DECODE_Q4", .option = "",

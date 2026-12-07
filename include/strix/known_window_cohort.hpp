@@ -27,10 +27,11 @@ inline bool& known_window_cohort_flag() noexcept {
 }
 [[nodiscard]] inline bool known_window_cohort_active() noexcept { return known_window_cohort_flag(); }
 
-// Keep the incumbent serving schedule until the segmented kernels have a
-// device identity receipt on the served profile.
+// The segmented cohort batch is the default in every tier: served C8 EXACT per-request ids equal the C1 serial ids (allin56
+// g30b, 9 requests) at +17 % aggregate. STRIX_COHORT_EXACT_BATCH=0 restores the per-lane schedule.
+inline constexpr bool kKnownWindowExactBatchDefault = true;
 [[nodiscard]] inline bool known_window_exact_batch_enabled() {
-    static const bool enabled = envcfg::flag("STRIX_COHORT_EXACT_BATCH", false);
+    static const bool enabled = envcfg::flag("STRIX_COHORT_EXACT_BATCH", kKnownWindowExactBatchDefault);
     return enabled;
 }
 

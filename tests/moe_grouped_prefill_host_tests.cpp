@@ -2,6 +2,7 @@
 #include "moe_core/kquant_code_operand.hpp"
 #include "core/wmma_tiled_panel_plan.hpp"
 #include "strix/moe_q4k_a8_contract.hpp"
+#include "strix/moe/wave_rows.hpp"
 #include "strix/numeric/bf16_bits.hpp"
 
 #include <array>
@@ -15,6 +16,14 @@ using Q4 = GroupedWeightDecode<GroupedWeightFormat::q4_k, HostDecodeOps>;
 using Q2 = GroupedWeightDecode<GroupedWeightFormat::q2_k, HostDecodeOps>;
 using IQX = GroupedWeightDecode<GroupedWeightFormat::iq2_xxs, HostDecodeOps>;
 using IQS = GroupedWeightDecode<GroupedWeightFormat::iq2_s, HostDecodeOps>;
+// Native Q4_K gate/up at H=3072 and native Q5_1 down at I=512, with a top-8 R16 dot image.
+static_assert(moe_exact_cohort_weight_tile_bytes(16U, 512U, 12U * 144U) == 13824U);
+static_assert(moe_exact_cohort_weight_tile_bytes(16U, 3072U, 16U * 24U, 4096U) == 3072U);
+static_assert(moe_exact_cohort_weight_tile_bytes(8U, 512U, 144U) == 0U);
+static_assert(moe_exact_cohort_weight_tile_bytes(33U, 512U, 144U) == 0U);
+static_assert(moe_exact_cohort_weight_tile_bytes(16U, 511U, 144U) == 0U);
+static_assert(moe_exact_cohort_weight_tile_bytes(16U, 512U, 143U) == 0U);
+static_assert(moe_exact_cohort_weight_tile_bytes(16U, 512U, 144U, 24U * 1024U) == 0U);
 static_assert(!GroupedPrefillCore<Q4>::xor64);
 static_assert(GroupedPrefillCore<Q4>::WeightDecode::marker == 7U);
 static_assert(Q2::format != Q4::format && IQX::format != IQS::format);

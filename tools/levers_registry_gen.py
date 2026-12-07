@@ -44,6 +44,7 @@ SITE_TIERS = {
     "STRIX_Q8_ROWS_SHORT_K": "exact",
     # docs/engine/scheduling/multi-request-cohort.md: merged QSA part 2 is bitwise equal.
     "STRIX_COHORT_QSA2_MERGED": "exact",
+    "STRIX_COHORT_EXACT_WEIGHT_REUSE": "exact",
     # docs/getting-started/engine-reference.md: GDN window columns retain identical outputs and state.
     "STRIX_GDN_ROW_SPAN_COLUMNS": "exact",
     # docs/decisions/decision-register.md X-007: bit-exact split-K normalized rows.

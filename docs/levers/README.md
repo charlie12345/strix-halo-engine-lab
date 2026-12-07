@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1911. Undocumented: 945. Unreferenced candidates: 205.
+Switches: 1918. Undocumented: 944. Unreferenced candidates: 205.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -261,7 +261,8 @@ Removal candidates, not proven dead.
 | `STRIX_COHORT_AB_OFF` | text | site | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_COHORT_DRAFT_INTERLEAVE` | flag | on | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_COHORT_EXACT_BATCH` | flag | site | profile | `docs/engine/scheduling/joint-serving-windows.md` |
-| `STRIX_COHORT_EXACT_CONFIGURED_STEP` | flag | site | rollback | `docs/engine/scheduling/joint-serving-windows.md` |
+| `STRIX_COHORT_EXACT_CONFIGURED_STEP` | flag | off | unclassified | `docs/engine/scheduling/joint-serving-windows.md` |
+| `STRIX_COHORT_EXACT_WEIGHT_REUSE` | flag | on | exact | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_COHORT_GDN_ANYSEG` | flag | off | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_COHORT_GDN_SEGMENTS` | flag | on | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_COHORT_GDN_SPLIT` | text | site | unclassified | **UNDOCUMENTED** |
@@ -1852,13 +1853,13 @@ Removal candidates, not proven dead.
 | `STRIX_QWEN35_SERVE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QWEN_CAPABILITY_PROMPT_F16` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_QWEN_DECODE_F32_RESIDUAL` | text | site | profile | `docs/optimizations.json` |
-| `STRIX_QWEN_DECODE_IU4` | text | site | profile | `docs/getting-started/engine-reference.md` |
+| `STRIX_QWEN_DECODE_IU4` | text | site | profile | `docs/engine/serving/serving.md` |
 | `STRIX_QWEN_DECODE_Q4` | text | site | profile | **UNDOCUMENTED** |
 | `STRIX_QWEN_DECODE_Q6P` | text | site | profile | **UNDOCUMENTED** |
 | `STRIX_QWEN_DESCRIBED_MODELS` | text | site | unclassified | `docs/models/qwen4-35b-a3b.md` |
 | `STRIX_QWEN_FLASH_SPEC_OFF` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_QWEN_HC_Q4_PACK` | text | site | unclassified | `docs/engine/speculative/mtp-native-cli.md` |
-| `STRIX_QWEN_HEAD_Q4` | text | site | profile | **UNDOCUMENTED** |
+| `STRIX_QWEN_HEAD_Q4` | text | site | profile | `docs/engine/serving/serving.md` |
 | `STRIX_QWEN_LANE_SPEC` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_QWEN_LEVER_CAPABILITY` | text | site | unclassified | `docs/models/qwen3.8/README.es.md` |
 | `STRIX_QWEN_LEVER_EXT` | text | site | exact | `docs/optimizations.json` |

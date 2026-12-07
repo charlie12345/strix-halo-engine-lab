@@ -41,7 +41,30 @@ __global__ void exact_rows_summary_kernel(const std::uint32_t* offsets, const st
 // Gate/up of the window's (row, slot) pairs grouped by touched expert: blockIdx.y = touched expert index, z = role
 // (gate, up), one output row per wave; the expert's pairs in list order through the wave-rows leaf chains + virtual256_tree, the serial per-row
 // arithmetic, so each weight row is read from DRAM once per window and the later pairs hit the cache.
-template <WeightKind Kind, template <class> class Addr, WaveLeaf Leaf = kWaveLeafIncumbent>
+// Leaf.ahead > 0: the loads-ahead trait of the wave-rows leaves (hip_moe_wave_rows.inc) per pair: Leaf.ahead chunks
+// issued, then applied in order (same bits); the launch admits it for whole 256-feature chunks of a wave_ahead_kind.
+template <WeightKind Kind>
+__host__ __device__ constexpr unsigned exact_packed_weight_row_bytes(unsigned width) {
+    static_assert(wave_ahead_kind<Kind>);
+    if (width % 256U != 0U) return 0U;
+    if constexpr (Kind == WeightKind::q4_k) return (width / 256U) * static_cast<unsigned>(sizeof(Q4KBlock));
+    else return (width / 32U) * static_cast<unsigned>(sizeof(Q51Block));
+}
+
+// Whole output tiles and their native 4-byte alignment are checked by the launcher. Every
+// thread participates, and the original wave leaf reads the same bytes from the staged row.
+__device__ __forceinline__ void stage_exact_weight_tile(std::uint32_t* tile, const void* weights,
+    std::uint64_t first_row, unsigned row_bytes) {
+    const auto row_words = row_bytes / sizeof(std::uint32_t);
+    const auto* source = static_cast<const unsigned char*>(weights) + first_row * row_bytes;
+    const auto* aligned = static_cast<const unsigned char*>(__builtin_assume_aligned(source, alignof(std::uint32_t)));
+    for (auto i = threadIdx.x; i < 8U * row_words; i += blockDim.x) {
+        __builtin_memcpy(tile + i, aligned + i * sizeof(std::uint32_t), sizeof(std::uint32_t));
+    }
+    __syncthreads();
+}
+
+template <WeightKind Kind, template <class> class Addr, WaveLeaf Leaf = kWaveLeafIncumbent, bool StageWeights = false>
 __global__ __launch_bounds__(256) void exact_rows_gate_up_kernel(
     Addr<const std::conditional_t<Leaf.stage_h32, float, std::uint16_t>> input, std::uint32_t top_k,
     const void* gate, const void* up, std::uint32_t input_width, std::uint32_t output_width, const std::uint32_t* touched_list,
@@ -54,8 +77,17 @@ __global__ __launch_bounds__(256) void exact_rows_gate_up_kernel(
     const auto expert = touched_list[blockIdx.y];
     const auto role = static_cast<std::uint32_t>(blockIdx.z);
     const void* weights = role == 0U ? gate : up;
-    const auto row = static_cast<std::uint64_t>(expert) * output_width + out;
-    for (auto i = offsets[expert]; i < offsets[expert + 1U]; ++i) {
+    auto row = static_cast<std::uint64_t>(expert) * output_width + out;
+    const auto begin = offsets[expert], end = offsets[expert + 1U];
+    if constexpr (StageWeights) {
+        extern __shared__ std::uint32_t weight_tile[];
+        if (end - begin > 1U) {
+            stage_exact_weight_tile(weight_tile, weights, row - out % 8U, exact_packed_weight_row_bytes<Kind>(input_width));
+            weights = weight_tile;
+            row = out % 8U;
+        }
+    }
+    for (auto i = begin; i < end; ++i) {
         const auto p = pairs[i];
         const auto* in = input.at(p / top_k, 0U);
         const std::uint64_t rows[1] = {row};
@@ -99,10 +131,10 @@ constexpr std::uint32_t exact_down_band_rows(std::uint32_t active, std::uint32_t
 }
 // Down of the window's (row, slot) pairs grouped by touched expert, on the same lists as the gate/up: one output row
 // per wave, the touched experts ascending and each expert's pairs in list order through
-// wave_rows_down_accumulate_kernel<1>'s leaf chains + tree, so each down weight row is read from DRAM once per window
-// and the later pairs hit the cache. The dots wait in LDS; then each row's chain current = current + dot_s * w_s runs
+// wave_rows_down_accumulate_kernel<1>'s leaf chains + tree. In the staged form, repeated pairs for an expert
+// share the packed weight tile in LDS. The dots wait in LDS; then each row's chain current = current + dot_s * w_s runs
 // over its slots in slot order from +0 and is stored once: the serial kernel's per-row values, one launch per window.
-template <WeightKind Kind, template <class> class Addr, WaveLeaf Leaf = kWaveLeafIncumbent>
+template <WeightKind Kind, template <class> class Addr, WaveLeaf Leaf = kWaveLeafIncumbent, bool StageWeights = false>
 __global__ __launch_bounds__(256) void exact_rows_down_kernel(Addr<const float> slots,
     Addr<const float> route_weights, std::uint32_t top_k, const void* weights, std::uint32_t intermediate_size,
     std::uint32_t hidden_size, const std::uint32_t* touched_list, const q51_known_rows::Summary* summary,
@@ -120,8 +152,20 @@ __global__ __launch_bounds__(256) void exact_rows_down_kernel(Addr<const float> 
     const auto touched = summary->touched;
     for (std::uint32_t t = 0; t < touched; ++t) {
         const auto expert = touched_list[t];
-        const std::uint64_t rows[1] = {static_cast<std::uint64_t>(expert) * hidden_size + out};
-        for (auto i = offsets[expert]; i < offsets[expert + 1U]; ++i) {
+        const auto begin = offsets[expert], end = offsets[expert + 1U];
+        auto row = static_cast<std::uint64_t>(expert) * hidden_size + out;
+        const void* selected_weights = weights;
+        if constexpr (StageWeights) {
+            // Staging is selected only when the band covers every active row.
+            if (end - begin > 1U) {
+                auto* tile = reinterpret_cast<std::uint32_t*>(band_dots + 8U * band_rows * top_k);
+                stage_exact_weight_tile(tile, weights, row - out % 8U, exact_packed_weight_row_bytes<Kind>(intermediate_size));
+                selected_weights = tile;
+                row = out % 8U;
+            }
+        }
+        const std::uint64_t rows[1] = {row};
+        for (auto i = begin; i < end; ++i) {
             const auto p = pairs[i];
             if (p < pair_begin || p >= pair_end) continue;
             const float* intermediate = slots.at(p / top_k, 0U) + 2ULL * (p % top_k) * intermediate_size;
@@ -132,8 +176,8 @@ __global__ __launch_bounds__(256) void exact_rows_down_kernel(Addr<const float> 
                 for (std::uint32_t base = 0; base < chunks; base += Ahead) {
                     WaveRawChunk<Kind, float> raw[Ahead];
 #pragma unroll
-                    for (unsigned c = 0; c < Ahead; ++c)
-                        wave_raw_load<Kind>(intermediate, weights, intermediate_size, rows[0], 256U * min(base + c, chunks - 1U), lane, raw[c]);
+                    for (unsigned c = 0; c < Leaf.ahead; ++c)
+                        wave_raw_load<Kind>(intermediate, selected_weights, intermediate_size, rows[0], 256U * min(base + c, chunks - 1U), lane, raw[c]);
                     __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
                     for (unsigned c = 0; c < Ahead; ++c)
@@ -144,17 +188,21 @@ __global__ __launch_bounds__(256) void exact_rows_down_kernel(Addr<const float> 
                 continue;
             }
             for (std::uint32_t chunk = 0; chunk < intermediate_size; chunk += 256U) {
-                if (wave_block_chunk<Kind, Leaf.stage_h32>(intermediate, weights, intermediate_size, rows, chunk, lane, partial)) continue;
+                if (wave_block_chunk<Kind, Leaf.stage_h32>(intermediate, selected_weights, intermediate_size, rows, chunk, lane, partial)) continue;
 #pragma unroll
                 for (unsigned j = 0; j < 8U; ++j) {
                     const auto feature = wave_feature<Kind>(chunk, lane, j);
                     if (feature < intermediate_size)
                         partial[0][j] += load_expert_activation<Kind>(intermediate, feature) *
-                            load_weight<Kind>(weights, intermediate_size, rows[0], feature);
+                            load_weight<Kind>(selected_weights, intermediate_size, rows[0], feature);
                 }
             }
             wave_reduce_expert<Kind>(partial[0], lane);
             if (lane == 0U) dots[p - pair_begin] = partial[0][0];
+        }
+        // All waves finish reading this expert before the next expert reuses the tile.
+        if constexpr (StageWeights) {
+            if (end - begin > 1U) __syncthreads();
         }
     }
     if (lane != 0U) return;

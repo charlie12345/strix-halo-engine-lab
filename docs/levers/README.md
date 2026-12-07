@@ -1191,7 +1191,7 @@ Removal candidates, not proven dead.
 | `STRIX_IU4_ROW_REUSE` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_IU4_SCALAR_X` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_IU4_TAP_DIR` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
-| `STRIX_KNOWN_PREFIX_DEVICE_GREEDY` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_KNOWN_PREFIX_DEVICE_GREEDY` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_LM_HEAD_COHORT_LEAN` | flag | off | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_LM_HEAD_COHORT_WINDOW_PIECES` | flag | on | unclassified | `docs/getting-started/engine-reference.md` |
 | `STRIX_LM_HEAD_FUSED_GREEDY` | text | site | unclassified | **UNDOCUMENTED** |

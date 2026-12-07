@@ -6113,9 +6113,10 @@ static int run_decode_entry(
         // Known-prefix plain greedy continuation: EXACT device selection by default unless
         // a full-logit consumer (RAW, digest, bitcalc, step ledger) is bound for this run.
         // The rc 139 of the implicit default (allin57 g32f) was the null output dispatcher dereferenced by the
-        // greedy-output receipt below (fixed: omitted_heads_or_zero); it stays an explicit request
-        // (STRIX_KNOWN_PREFIX_DEVICE_GREEDY=1) until its same-build identity + wall device check.
-        static const bool device_greedy_requested = strix::envcfg::flag("STRIX_KNOWN_PREFIX_DEVICE_GREEDY", false);
+        // greedy-output receipt below (fixed: omitted_heads_or_zero). Default ON after the same-build device check
+        // (gfx1151 Q4_K EXACT C1 256: same ids on every arm, decode 0.55 % faster); STRIX_KNOWN_PREFIX_DEVICE_GREEDY=0
+        // restores the host full-logits selection.
+        static const bool device_greedy_requested = strix::envcfg::flag("STRIX_KNOWN_PREFIX_DEVICE_GREEDY", true);
         const bool known_prefix_device_greedy = device_greedy_requested &&
             strix::decode_cli::known_prefix_device_greedy(options) &&
             !raw_recording && !prefill_digest && !bitcalc.enabled() && !strix::mtp_step_logits_digest_enabled();

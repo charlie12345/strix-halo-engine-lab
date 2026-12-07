@@ -33,16 +33,24 @@ template <unsigned Rows> void tails() {
     constexpr unsigned blocks = 67U, stride = blocks + Guard;
     Device<float> keys(blocks * dim), query(Rows * heads * dim), maxima(Rows * 32U);
     Device<std::uint16_t> packed(keys.n);
-    Device<uint2> ranges(blocks);
+    Device<uint2> ranges(blocks), packed_ranges(blocks);
+    Device<float> norms(blocks), packed_norms(blocks);
     std::vector<float> hk(keys.n), hq(query.n);
     std::vector<std::uint16_t> hp(keys.n);
     for (unsigned i = 0U; i < hk.size(); ++i) { hk[i] = sample(i + 7U); hp[i] = static_cast<std::uint16_t>(std::bit_cast<unsigned>(hk[i]) >> 16U); }
     for (unsigned i = 0U; i < hq.size(); ++i) hq[i] = sample(i + 977U);
     keys.put(hk); packed.put(hp); query.put(hq);
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::key_range_kernel<>), dim3(1), dim3(256), 0, nullptr, keys.p, 0U, blocks, ranges.p);
-    check(hipGetLastError());
-    std::vector<float> reference;
-    for (unsigned arm = 0U; arm < 3U; ++arm) {
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::key_range_kernel<>),
+        dim3(1), dim3(256), 0, nullptr, keys.p, 0U, blocks, ranges.p, nullptr, 0U, norms.p);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::key_range_kernel<false, std::uint16_t>),
+        dim3(1), dim3(256), 0, nullptr, packed.p, 0U, blocks, packed_ranges.p, nullptr, 0U, packed_norms.p);
+    check(hipGetLastError()); check(hipDeviceSynchronize());
+    const auto full_ranges = ranges.get(), compact_ranges = packed_ranges.get();
+    const auto full_norms = norms.get(), compact_norms = packed_norms.get();
+    require(std::memcmp(full_ranges.data(), compact_ranges.data(), blocks * sizeof(uint2)) == 0, "packed key-range bits");
+    require(std::memcmp(full_norms.data(), compact_norms.data(), blocks * sizeof(float)) == 0, "packed key-norm bits");
+    std::vector<float> reference, wmma_reference;
+    for (unsigned arm = 0U; arm < 4U; ++arm) {
         Device<float> out(Rows * stride);
         out.put(std::vector<float>(out.n, std::bit_cast<float>(Poison)));
         QsaRowsScoreViews<Rows> v{};
@@ -54,6 +62,10 @@ template <unsigned Rows> void tails() {
         if (!arm)
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::score_kernel<Rows, 16U, 8U>), dim3(1, Rows / 16U),
                 dim3(256), 0, nullptr, v, keys.p, blocks, dim, maxima.p, 32U, ranges.p);
+        else if (arm == 3U)
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout,
+                HIP_KERNEL_NAME(qsa_flash::score_kernel<Rows, 16U, 8U, false, false, true, 1U, false, true>),
+                dim3(1, Rows / 16U), dim3(256), 0, nullptr, v, packed.p, blocks, dim, maxima.p, 32U, packed_ranges.p);
         else {
             v.index_query[0] = nullptr; // skipped query must not be consumed
             qsa_flash::launch_index_score_wmma<Rows, false>(v, arm == 2U ? static_cast<const void*>(packed.p) : keys.p,
@@ -62,7 +74,12 @@ template <unsigned Rows> void tails() {
         check(hipGetLastError()); check(hipDeviceSynchronize());
         const auto got = out.get();
         if (!arm) reference = got;
-        else for (unsigned r = 0U; r < Rows; ++r) for (unsigned b = 0U; b < stride; ++b) {
+        if (arm == 1U) wmma_reference = got;
+        if (arm == 2U || arm == 3U) {
+            const auto& want = arm == 2U ? wmma_reference : reference;
+            require(std::memcmp(want.data(), got.data(), out.n * sizeof(float)) == 0, "packed score bytes and guards");
+        }
+        if (arm == 1U || arm == 2U) for (unsigned r = 0U; r < Rows; ++r) for (unsigned b = 0U; b < stride; ++b) {
             const auto at = r * stride + b;
             if (b >= v.blocks[r]) require(std::bit_cast<unsigned>(got[at]) == Poison, "small-tail guard");
             else require(std::fabs(got[at] - reference[at]) < 1e-3F, "single-group score mismatch");

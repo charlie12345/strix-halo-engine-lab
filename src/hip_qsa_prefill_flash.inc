@@ -95,8 +95,8 @@ __device__ __forceinline__ unsigned wave_max_u(unsigned v) {
 #if !defined(STRIX_QSA_SCORER_ONLY)
 // Per pooled block (first .. first + count - 1): its magnitude range (lo, hi) for score_kernel's guard. Launched
 // after every block_pool_kernel launch over the same blocks.
-template <bool Batch = false>
-__global__ __launch_bounds__(256) void key_range_kernel(const float* pooled_keys, std::uint32_t first, std::uint32_t count, uint2* ranges,
+template <bool Batch = false, class Key = float>
+__global__ __launch_bounds__(256) void key_range_kernel(const Key* pooled_keys, std::uint32_t first, std::uint32_t count, uint2* ranges,
     const uint2* bounds = nullptr, std::uint32_t groups = 0U, float* key_norm = nullptr) {
     auto i = static_cast<std::uint32_t>(blockIdx.x) * 256U + threadIdx.x;
     if (i >= count) return;
@@ -110,13 +110,19 @@ __global__ __launch_bounds__(256) void key_range_kernel(const float* pooled_keys
         first = range.x; count = range.y;
     }
     if (i >= count) return;
-    const auto* key = reinterpret_cast<const float4*>(pooled_keys + static_cast<std::uint64_t>(first + i) * kDim);
+    const auto* key = pooled_keys + static_cast<std::uint64_t>(first + i) * kDim;
     unsigned lo = 0xffffffffU, hi = 0U;
     float norm2 = 0.0F;
     bool safe = true;
 #pragma unroll 8
     for (unsigned j = 0; j < kDim / 4U; ++j) {
-        const float4 x = key[j];
+        const float4 x = [&] {
+            if constexpr (std::is_same_v<Key, std::uint16_t>) {
+                const uint2 b = reinterpret_cast<const uint2*>(key)[j];
+                return make_float4(__uint_as_float(b.x << 16U), __uint_as_float(b.x & 0xffff0000U),
+                    __uint_as_float(b.y << 16U), __uint_as_float(b.y & 0xffff0000U));
+            } else return reinterpret_cast<const float4*>(key)[j];
+        }();
         magnitude_range(x.x, lo, hi); magnitude_range(x.y, lo, hi); magnitude_range(x.z, lo, hi); magnitude_range(x.w, lo, hi);
         if (key_norm) {
             safe = safe && fabsf(x.x) < strix::attn_core::idx::kF16Safe && fabsf(x.y) < strix::attn_core::idx::kF16Safe &&

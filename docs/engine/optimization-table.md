@@ -169,7 +169,7 @@ this section for Qwen, `STRIX_QWEN_ALLON=fast` also the FAST rows. An explicit p
 | qwen | hc_inverse_reuse | `STRIX_QPF2K_HC_OUT16_INVERSE_REUSE` | 1 | exact | needs hc_recompute; 1,327 host cases, native ISA/byte gates pending |
 | qwen | moe_tiers | `STRIX_QPF2K_MOE_TIERS` | 1 | exact | narrow routed MoE tier in a 3-CTA LDS budget; byte gate and timing pending |
 | qwen | moe_down_lds_epilogue | `STRIX_QPF2K_MOE_DOWN_LDS_EPI` | 1 | exact | down LDS-backed vector stores; byte gate and timing pending |
-| qwen | qsa_kv_pair | `STRIX_QSA_FAST_KV_PAIR` | 1 | exact | single-image paired QSA attend loader; fixture byte-equal, native pending |
+| qwen | qsa_kv_pair | `STRIX_QSA_FAST_KV_PAIR` | 1 | exact | Adjacent four-row tiles keep separate unions. Eight-head and twelve-head forms use the paired loader when it passes resource admission. Eight-head device identity and timing pending. |
 | qwen | mtp_device_handoff | `STRIX_MTP_DEVICE_HANDOFF` | 1 | exact | default on (off under YaRN, STRIX_MTP_DEVICE_HANDOFF=0 off; with STRIX_MTP_DEVICE_ACCEPT and STRIX_MTP_CONTINUATION, same default): MTP cycle without a host fence; same launches and stream order; g32f Q4_K C1 256 tokens 5457 vs 5471 ms, ids identical |
 | qwen | decode_fuse | `STRIX_QWEN_DECODE_FUSE` | 1 | exact | single-row GDN preparation fusion; host and fixture checks |
 | qwen | router_bf16 | `STRIX_QWEN_ROUTER_BF16` | 1 | exact | exact BF16 router weight copy (120 MiB); default on except Flash Next width 2560 and >= 262,143 prompt rows |

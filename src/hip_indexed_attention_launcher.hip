@@ -2837,10 +2837,7 @@ WorkspacePointers workspace_pointers(
 struct QsaPrefillPool {
     std::uint32_t mtp_role=13U;
     float* keys = nullptr;
-    // STRIX_QSA_POOL_PACKED=1 (prefill pool, opt-in; the baseline keeps it off): the same keys as BF16 bits, written by
-    // the pool kernels together with keys and read by qsa_flash::score_kernel instead of them (half the key reads, same
-    // bits). Off by default: with 32/64 rows per CTA the scorer is arithmetic-bound and the widening costs more than the
-    // reads save (tests/qsa_score_rows.hip: +3-4 % at <= 32768 blocks, -3 % at 129024 / 262144 vs 32 rows, +5 % vs 64).
+    // BF16 bits of the same rounded keys. The prefill pool can keep both images or store only this one.
     std::uint16_t* packed = nullptr;
     std::uint32_t capacity = 0, valid = 0;
     std::shared_ptr<const HipQwenRotaryTable> rotary_table;
@@ -5778,7 +5775,7 @@ namespace qsa_flash {
 // grouped norm / RoPE (with STRIX_QSA_NORM_GROUP=1), bit 3 16-row workgroups for the indexer q/k projections (with
 // STRIX_QSA_INDEX_ROWS=1), bit 4 (with bits 0 and 1 and STRIX_QSA_ATTEND_BATCH=1) one selection launch per prefill call, bit 5 the FP16 KV
 // shadow attend (bench NO-GAIN, kept off), bit 6 (with STRIX_QSA_ATTEND_BATCH=1, the default 4-row tile, prefill mode 0: the
-// batched attend) the group-major order of the batched attend.
+// batched attend) the group-major order of the batched attend. Bit 14 extends bit 6 to the eight-head tile.
 // Bit 9 (0x200, default OFF, requires bits 0 and 1): exact per-64-row-group stage batching; see
 // hip_qsa_prefill_batch.inc for the all-or-nothing admission and descriptor lifetime rules.
 // Non-null only inside one external score-ring group, never retained after selection.
@@ -6315,7 +6312,7 @@ void dispatch_small_kind(std::uint32_t type, Launch&& launch) {
 }
 
 #include "hip_qsa_fast_prefill.inc"
-#include "hip_qsa_fast_prefill_kv_pair.inc"
+#include "attn_core/selected_flash_prefill_kv_pair.hpp"
 #include "hip_qsa_fast_prefill_shadow.inc"
 // Fast prefill profile, qsa component (hip_qsa_fast_prefill.inc): union, attend and combine kernels for
 // one prefill group. STRIX_QSA_FAST_TILE=4|8|16 rows per tile (default 4); STRIX_QSA_FAST_SPLITS=1..8
@@ -6419,15 +6416,19 @@ bool qsa_fast_kv_pair_enabled() {
     static const bool enabled = strix::envcfg::flag("STRIX_QSA_FAST_KV_PAIR", false);
     return enabled;
 }
+template <unsigned G = 3U>
 bool qsa_fast_kv_pair_admitted(bool occ, bool compact_query) {
-    const void* pair = reinterpret_cast<const void*>(&qsa_fast::attend_order_kv_pair_kernel<64U>);
-    const void* reference = occ ? reinterpret_cast<const void*>(&qsa_fast::attend_order_occ_kernel<64U, 4U, 3U>) :
-        reinterpret_cast<const void*>(&qsa_fast::attend_order_kernel<64U, 4U, 3U>);
+    const void* pair = reinterpret_cast<const void*>(&qsa_fast::attend_order_kv_pair_kernel<64U, false, G>);
+    const void* reference;
+    if constexpr (G == 2U) reference = reinterpret_cast<const void*>(&qsa_fast::attend_multi_kernel<64U, 4U, G>);
+    else reference = occ ? reinterpret_cast<const void*>(&qsa_fast::attend_order_occ_kernel<64U, 4U, G>) :
+        reinterpret_cast<const void*>(&qsa_fast::attend_order_kernel<64U, 4U, G>);
 #if STRIX_HIP_COMPACT_PREFILL_STORAGE
     if (compact_query) {
-        pair = reinterpret_cast<const void*>(&qsa_fast::attend_order_kv_pair_kernel_compact<64U>);
-        reference = occ ? reinterpret_cast<const void*>(&qsa_fast::attend_order_occ_kernel_compact<64U, 4U, 3U>) :
-            reinterpret_cast<const void*>(&qsa_fast::attend_order_kernel_compact<64U, 4U, 3U>);
+        pair = reinterpret_cast<const void*>(&qsa_fast::attend_order_kv_pair_kernel_compact<64U, false, G>);
+        if constexpr (G == 2U) reference = reinterpret_cast<const void*>(&qsa_fast::attend_multi_kernel_compact<64U, 4U, G>);
+        else reference = occ ? reinterpret_cast<const void*>(&qsa_fast::attend_order_occ_kernel_compact<64U, 4U, G>) :
+            reinterpret_cast<const void*>(&qsa_fast::attend_order_kernel_compact<64U, 4U, G>);
     }
 #else
     (void)compact_query;
@@ -6441,14 +6442,16 @@ bool qsa_fast_kv_pair_admitted(bool occ, bool compact_query) {
     };
     const auto fail = [&] { note("kernel attributes unavailable"); (void)hipGetLastError(); return false; }; // caller has checked preceding launches
     if (hipFuncGetAttributes(&attr, pair) != hipSuccess) return fail();
-    if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&paired, pair, 512, 0U) != hipSuccess) return fail();
-    if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&production, reference, 320, 0U) != hipSuccess) return fail();
+    constexpr int pair_threads = static_cast<int>((4U * G + 4U) * 32U);
+    constexpr int reference_threads = static_cast<int>((2U * G + 4U) * 32U);
+    if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&paired, pair, pair_threads, 0U) != hipSuccess) return fail();
+    if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&production, reference, reference_threads, 0U) != hipSuccess) return fail();
     // Even with one tile idle, retain the reference compute-wave capacity. No spilled draft is admitted.
     const bool admitted = attr.localSizeBytes == 0U && attr.sharedSizeBytes <= 48U * 1024U &&
         production > 0 && paired >= production;
     static const bool witnessed = [=] {
-        std::fprintf(stderr, "qsa fast kv pair %s LDS %zu registers %d local %zu resident %d reference %d\n",
-            admitted ? "admitted" : "declined", attr.sharedSizeBytes, attr.numRegs, attr.localSizeBytes, paired, production);
+        std::fprintf(stderr, "qsa fast kv pair %s LDS %zu registers %d local %zu resident %d reference %d heads %u\n",
+            admitted ? "admitted" : "declined", attr.sharedSizeBytes, attr.numRegs, attr.localSizeBytes, paired, production, 4U * G);
         return true;
     }();
     (void)witnessed;
@@ -6559,11 +6562,10 @@ void qsa_fast_batch_flush(hipStream_t stream) {
             qpf2k_shadow_skipped.fetch_add(1U, std::memory_order_relaxed);
         }
     }
-    if (qsa_fast_kv_pair_enabled() && (eight_heads || shadow || !(qpf2k_qsa_mask() & 64U))) {
+    if (qsa_fast_kv_pair_enabled() && (shadow || !(qpf2k_qsa_mask() & 64U))) {
         // All-on record: the paired loader lives in the group-major attend (QSA mask bit 6) and never on the shadow route.
         static const bool noted = [&] {
             strix::profile::all_on::engaged("STRIX_QSA_FAST_KV_PAIR", false,
-                eight_heads ? "the eight-head attend route runs instead" :
                 shadow ? "the shadow attend route runs instead" : "group-major attend (QSA mask bit 6) is not selected", std::cerr);
             return true;
         }();
@@ -6571,9 +6573,28 @@ void qsa_fast_batch_flush(hipStream_t stream) {
     }
     if (eight_heads) {
         constexpr unsigned waves = 2U;
-        STRIX_QSA_STORAGE_LAUNCH(STRIX_HIP_LAUNCH_GGL, compact_query, qsa_fast::attend_multi_kernel, (64U, TR, waves),
-            dim3(n * (64U / TR), b.kv_heads), dim3((2U * waves + 4U) * 32U), 0, stream,
-            slot.views, b.kv, b.kv_heads, b.heads, b.union_at);
+        constexpr unsigned tiles = 64U / TR;
+        const auto mask = qpf2k_qsa_mask();
+        bool pair = false;
+        if ((mask & 64U) && qsa_fast_kv_pair_enabled()) {
+            check_hip(hipGetLastError(), "QSA KV pair preceding launch");
+            pair = qsa_fast_kv_pair_admitted<waves>(false, compact_query);
+        }
+        if (pair) {
+            STRIX_QSA_STORAGE_LAUNCH(STRIX_HIP_LAUNCH_GGL, compact_query, qsa_fast::attend_order_kv_pair_kernel,
+                (64U, false, waves), dim3(n * (tiles / 2U) * b.kv_heads), dim3((4U * waves + 4U) * 32U), 0, stream,
+                slot.views, b.kv, b.kv_heads, b.heads, b.union_at, b.kv_heads);
+            qpf2k_launch_order.fetch_add(1U, std::memory_order_relaxed);
+        } else if ((mask & 0x4040U) == 0x4040U) {
+            STRIX_QSA_STORAGE_LAUNCH(STRIX_HIP_LAUNCH_GGL, compact_query, qsa_fast::attend_order_kernel, (64U, TR, waves),
+                dim3(n * tiles * b.kv_heads), dim3((2U * waves + 4U) * 32U), 0, stream,
+                slot.views, b.kv, b.kv_heads, b.heads, b.union_at, b.kv_heads);
+            qpf2k_launch_order.fetch_add(1U, std::memory_order_relaxed);
+        } else {
+            STRIX_QSA_STORAGE_LAUNCH(STRIX_HIP_LAUNCH_GGL, compact_query, qsa_fast::attend_multi_kernel, (64U, TR, waves),
+                dim3(n * tiles, b.kv_heads), dim3((2U * waves + 4U) * 32U), 0, stream,
+                slot.views, b.kv, b.kv_heads, b.heads, b.union_at);
+        }
     } else if (shadow) {
         STRIX_QSA_STORAGE_LAUNCH(STRIX_HIP_LAUNCH_GGL, compact_query, qsa_fast::attend_shadow_multi_kernel, (64U, TR, G),
             dim3(n * (64U / TR), b.kv_heads * (b.heads / b.kv_heads / HG), 1U),
@@ -6737,9 +6758,28 @@ void bind_qwen_pool(QsaPrefillPool* pool, const ModelContract& model) {
         throw std::invalid_argument("QSA pool rotary source mismatch");
     pool->rotary_table = model.qwen_rotary_table;
 }
-bool qsa_pool_packed_enabled() {
-    static const bool enabled = strix::envcfg::flag("STRIX_QSA_POOL_PACKED", false);
-    return !qpf2k::baseline && enabled;
+enum class QsaPrefillPoolMode { fp32, dual, packed };
+QsaPrefillPoolMode qsa_prefill_pool_mode() {
+    static const auto mode = [] {
+        const char* value = strix::envcfg::text("STRIX_QSA_POOL_PACKED");
+        if (value && std::string_view(value) == "2") return QsaPrefillPoolMode::packed;
+        return strix::envcfg::parse_flag(value, false) ? QsaPrefillPoolMode::dual : QsaPrefillPoolMode::fp32;
+    }();
+    return qpf2k::baseline ? QsaPrefillPoolMode::fp32 : mode;
+}
+
+template <bool Batch = false>
+void launch_qsa_prefill_key_ranges(const QsaPrefillPool& pool, unsigned count, hipStream_t stream,
+    const uint2* bounds = nullptr, unsigned groups = 0U) {
+    auto* ranges = qpf2k_key_ranges(pool.capacity);
+    auto* norms = qsa_flash::index_band() ? qpf2k_key_norms(pool.capacity) : nullptr;
+    const auto launch = [&]<class Key>(const Key* keys) {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::key_range_kernel<Batch, Key>),
+            dim3((count + 255U) / 256U), dim3(256), 0, stream, keys, pool.valid, count, ranges, bounds, groups, norms);
+    };
+    if (pool.keys) launch(pool.keys);
+    else launch(pool.packed);
+    check_hip(hipGetLastError(), "QSA prefill key-range launch");
 }
 
 // RoPE table of the grouped norm (up to 1024 rows x 64 pairs); each launch writes it before its norm reads it in stream
@@ -7032,12 +7072,8 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
                 });
                 check_hip(hipGetLastError(), "QSA prefill block-pool launch");
                 // STRIX_QPF2K_QSA bit 0: the new blocks' magnitude ranges for the scorer's guard.
-                if constexpr (Rows >= 16U) if (!cohort_slot && (qpf2k_qsa_mask() & 1U)) {
-                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::key_range_kernel<>), dim3((scored_blocks - pool->valid + 255U) / 256U), dim3(256), 0, stream,
-                        static_cast<const float*>(pool->keys), pool->valid, scored_blocks - pool->valid, qpf2k_key_ranges(pool->capacity),
-                        nullptr, 0U, qsa_flash::index_band() ? qpf2k_key_norms(pool->capacity) : nullptr);
-                    check_hip(hipGetLastError(), "QSA prefill key-range launch");
-                }
+                if constexpr (Rows >= 16U) if (!cohort_slot && (qpf2k_qsa_mask() & 1U))
+                    launch_qsa_prefill_key_ranges(*pool, scored_blocks - pool->valid, stream);
                 pool->valid = scored_blocks;
             }
             // STRIX_QSA_POOLED_ROWS=1|2|4|8: rows per scoring wave (default 4).
@@ -7133,8 +7169,13 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
                 }
                 if constexpr (Rows >= 16U) if (!cohort_slot && qpf2k_trace_enabled()) qpf2k_launch_prod_score.fetch_add(1U, std::memory_order_relaxed);
                 if constexpr (Rows >= 64U) if (!qpf2k::suppressed(qpf2k::Item::score_park) && park) {
-                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_index::block_score_parked_kernel<Rows, R>), dim3(static_cast<std::uint32_t>((waves + 7U) / 8U)),
-                        dim3(kThreads), 0, stream, scores, static_cast<const float*>(pool->keys), scored_blocks, a.index_dim);
+                    const auto parked = [&]<class Key>(const Key* keys) {
+                        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_index::block_score_parked_kernel<Rows, R, Key>),
+                            dim3(static_cast<std::uint32_t>((waves + 7U) / 8U)), dim3(kThreads), 0, stream,
+                            scores, keys, scored_blocks, a.index_dim);
+                    };
+                    if (pool->keys) parked(pool->keys);
+                    else parked(pool->packed);
                     return;
                 }
                 if constexpr (Rows <= 8U) {
@@ -7144,17 +7185,14 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
                             : launch_qsa_decode_score_tile(scores, static_cast<const float*>(pool->keys), scored_blocks, a.index_dim, stream);
                         if (launched) return;
                     }
-                    if (!pool->keys && pool->packed) {
-                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(block_score_pooled_rows_kernel<Rows, R, std::uint16_t>), dim3(static_cast<std::uint32_t>((waves + 7U) / 8U)),
-                        dim3(kThreads), 0, stream, scores, static_cast<const std::uint16_t*>(pool->packed), scored_blocks, a.index_dim);
-                } else {
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(block_score_pooled_rows_kernel<Rows, R>), dim3(static_cast<std::uint32_t>((waves + 7U) / 8U)),
-                    dim3(kThreads), 0, stream, scores, static_cast<const float*>(pool->keys), scored_blocks, a.index_dim);
-                    }
-                } else {
-                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(block_score_pooled_rows_kernel<Rows, R>), dim3(static_cast<std::uint32_t>((waves + 7U) / 8U)),
-                        dim3(kThreads), 0, stream, scores, static_cast<const float*>(pool->keys), scored_blocks, a.index_dim);
                 }
+                const auto fallback = [&]<class Key>(const Key* keys) {
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(block_score_pooled_rows_kernel<Rows, R, Key>),
+                        dim3(static_cast<std::uint32_t>((waves + 7U) / 8U)), dim3(kThreads), 0, stream,
+                        scores, keys, scored_blocks, a.index_dim);
+                };
+                if (pool->keys) fallback(pool->keys);
+                else fallback(pool->packed);
             };
             if (rows_per_wave == 1U) score.template operator()<1U>();
             else if (rows_per_wave == 2U) score.template operator()<2U>();
@@ -8066,23 +8104,29 @@ void enqueue_qsa_prefill_rows(const std::vector<QsaKnownRows<8U>>& tiles, const 
         const auto ratio = tiles[0].selection[0].ratio;
         const auto tokens = a.index_dim ? a.raw_state.bytes / (static_cast<std::uint64_t>(a.index_dim) * sizeof(std::uint16_t)) : 0U;
         const auto blocks = static_cast<std::uint32_t>(std::min<std::uint64_t>(ratio ? tokens / ratio : 0U, UINT32_MAX));
-        if (blocks > pool_storage.capacity && a.index_dim == qsa_shape::kIndexHeadDim) {
-            if (pool_storage.keys) {
+        const auto mode = qsa_prefill_pool_mode();
+        const bool want_keys = mode != QsaPrefillPoolMode::packed, want_packed = mode != QsaPrefillPoolMode::fp32;
+        const bool layout_changed = want_keys != (pool_storage.keys != nullptr) || want_packed != (pool_storage.packed != nullptr);
+        if (blocks && a.index_dim == qsa_shape::kIndexHeadDim && (blocks > pool_storage.capacity || layout_changed)) {
+            if (pool_storage.keys || pool_storage.packed) {
                 check_hip(hipStreamSynchronize(hip_execution_stream()), "QSA prefill block-pool resize sync");
-                check_hip(hipFree(pool_storage.keys), "QSA prefill block-pool free");
+                if (pool_storage.keys) check_hip(hipFree(pool_storage.keys), "QSA prefill block-pool free");
                 if (pool_storage.packed) check_hip(hipFree(pool_storage.packed), "QSA prefill packed block-pool free");
                 pool_storage = {};
             }
-            void* keys = nullptr;
-            check_hip(hipMalloc(&keys, static_cast<std::uint64_t>(blocks) * a.index_dim * sizeof(float)), "QSA prefill block-pool allocation");
-            pool_storage.keys = static_cast<float*>(keys);
-            if (qsa_pool_packed_enabled()) {
-                void* packed = nullptr;
-                check_hip(hipMalloc(&packed, static_cast<std::uint64_t>(blocks) * a.index_dim * sizeof(std::uint16_t)),
-                    "QSA prefill packed block-pool allocation");
-                pool_storage.packed = static_cast<std::uint16_t*>(packed);
-            }
+            const auto elements = static_cast<std::uint64_t>(blocks) * a.index_dim;
+            if (want_keys)
+                check_hip(hipMalloc(reinterpret_cast<void**>(&pool_storage.keys), elements * sizeof(float)), "QSA prefill block-pool allocation");
+            if (want_packed)
+                check_hip(hipMalloc(reinterpret_cast<void**>(&pool_storage.packed), elements * sizeof(std::uint16_t)), "QSA prefill packed block-pool allocation");
             pool_storage.capacity = blocks;
+            if (!want_keys) {
+                static const bool witnessed = [] {
+                    std::fprintf(stderr, "qpf2k qsa BF16-only block pool active\n");
+                    return true;
+                }();
+                (void)witnessed;
+            }
         }
         pool_storage.valid = 0;
         pool = &pool_storage;

@@ -9,6 +9,7 @@
 //     <Rows, 4> for 16 / 32 rows), every score bitwise; raw head dots (before relu) of the fused and the separate
 //     form vs the production lane tree, bitwise where the guard admits the fused form (NaNs compared as a class).
 //  P: --attend-kv-pair-only (output + FP32 state bytes), --attend-kv-pair-timing (uninstrumented ABBA).
+//     --attend-kv-pair-eight-only and --attend-kv-pair-eight-timing exercise the eight-head production geometry.
 //  O: native gfx1151 OCC vs production attend, complete bytes and guards (--attend-occ-only / --attend-occ-timing).
 //  G: guard boundary cases, counted per path.
 //  L: selector cases (crafted score rows; maxima from the scorer's own epilogue code) - qsa_flash::select_kernel vs
@@ -826,17 +827,24 @@ int main(int argc, char** argv) {
     const bool occ_timing = argc == 2 && std::strcmp(argv[1], "--attend-occ-timing") == 0;
     const bool pair_only = argc == 2 && std::strcmp(argv[1], "--attend-kv-pair-only") == 0;
     const bool pair_timing = argc == 2 && std::strcmp(argv[1], "--attend-kv-pair-timing") == 0;
-    if (argc != 1 && !norm_append_only && !stage_only && !occ_only && !occ_timing && !pair_only && !pair_timing) {
-        std::fprintf(stderr, "usage: %s [--norm-append-only|--stage-batch-only|--attend-occ-only|--attend-occ-timing|--attend-kv-pair-only|--attend-kv-pair-timing]\n", argv[0]); return 2;
+    const bool eight_only = argc == 2 && std::strcmp(argv[1], "--attend-kv-pair-eight-only") == 0;
+    const bool eight_timing = argc == 2 && std::strcmp(argv[1], "--attend-kv-pair-eight-timing") == 0;
+    if (argc != 1 && !norm_append_only && !stage_only && !occ_only && !occ_timing && !pair_only && !pair_timing &&
+        !eight_only && !eight_timing) {
+        std::fprintf(stderr, "usage: %s [--norm-append-only|--stage-batch-only|--attend-occ-only|--attend-occ-timing|"
+            "--attend-kv-pair-only|--attend-kv-pair-timing|--attend-kv-pair-eight-only|--attend-kv-pair-eight-timing]\n", argv[0]);
+        return 2;
     }
     hipStream_t s; check(hipStreamCreate(&s), "stream");
     // qsa_flash_prod.inc also exposes this bench-only kernel; retain its symbol
     // when this fixture is built with the engine's unused-function diagnostics.
     static_cast<void>(&qsa_fast::kv_to_f16_kernel);
-    if (occ_only || occ_timing || pair_only || pair_timing) {
-        const int result = run_occ_fixtures(s, occ_timing || pair_timing, pair_only || pair_timing);
+    if (occ_only || occ_timing || pair_only || pair_timing || eight_only || eight_timing) {
+        const bool pair = pair_only || pair_timing || eight_only || eight_timing;
+        const int result = eight_only || eight_timing ? run_occ_fixtures<2U>(s, eight_timing, true) :
+            run_occ_fixtures(s, occ_timing || pair_timing, pair);
         check(hipStreamDestroy(s), "stream destroy");
-        std::printf("attend %s fixtures: %s (%d failures)\n", pair_only || pair_timing ? "kv-pair" : "occ", result ? "FAIL" : "PASS", failures);
+        std::printf("attend %s fixtures: %s (%d failures)\n", pair ? "kv-pair" : "occ", result ? "FAIL" : "PASS", failures);
         return result;
     }
     if (norm_append_only || argc == 1) {

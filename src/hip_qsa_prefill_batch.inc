@@ -168,7 +168,7 @@ bool qpf2k_stage_batch_launch(const std::vector<QsaKnownRows<8U>>& tiles,
     const auto decline = [] { return false; };
     if ((qpf2k_qsa_mask() & 0x203U) != 0x203U || !qsa_norm_group_enabled() ||
         tiles.empty() || tiles.size() % 8U || tiles.size() / 8U > MaxGroups || tiles.size() / 8U > UINT32_MAX ||
-        config.model.attention_kv_storage != AttentionKvStorage::bf16 || !pool || !pool->keys)
+        config.model.attention_kv_storage != AttentionKvStorage::bf16 || !pool || (!pool->keys && !pool->packed))
         return decline();
     if (!PrefillStageReservation{state.rows, state.context_tokens, state.ratio, state.device, state.compact}.fits(
         {static_cast<std::uint32_t>(tiles.size() * 8U), state.context_tokens,
@@ -319,19 +319,19 @@ bool qpf2k_stage_batch_launch(const std::vector<QsaKnownRows<8U>>& tiles,
         const auto total_new = valid - pool->valid;
         dispatch_small_kind(tensors.index_k_norm.manifest->ggml_type, [&](auto kind) {
             with_qwen_rotary(model, stream, [&](auto... rotary_source) {
-                hipLaunchKernelGGL(HIP_KERNEL_NAME(block_pool_kernel<decltype(kind)::value, true, false, decltype(rotary_source)...>), dim3(total_new),
-                    dim3(a.index_dim), 2ULL * a.index_dim * sizeof(float), stream,
-                    reinterpret_cast<const std::uint16_t*>(a.raw_state.address), pool->valid, a.index_dim, ratio,
-                    reinterpret_cast<const void*>(tensors.index_k_norm.runtime->address), model.rms_norm_epsilon, rotary,
-                    model.rope_theta, pool->keys, slot.bounds, groups, pool->packed, rotary_source...);
+                const auto build = [&]<bool PackedOnly>() {
+                    hipLaunchKernelGGL(HIP_KERNEL_NAME(block_pool_kernel<decltype(kind)::value, true, PackedOnly, decltype(rotary_source)...>),
+                        dim3(total_new), dim3(a.index_dim), 2ULL * a.index_dim * sizeof(float), stream,
+                        reinterpret_cast<const std::uint16_t*>(a.raw_state.address), pool->valid, a.index_dim, ratio,
+                        reinterpret_cast<const void*>(tensors.index_k_norm.runtime->address), model.rms_norm_epsilon, rotary,
+                        model.rope_theta, pool->keys, slot.bounds, groups, pool->packed, rotary_source...);
+                };
+                if (pool->keys) build.template operator()<false>();
+                else build.template operator()<true>();
             });
         });
         check_hip(hipGetLastError(), "QSA stage batch pool launch");
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_flash::key_range_kernel<true>), dim3((total_new + 255U) / 256U),
-            dim3(256), 0, stream, static_cast<const float*>(pool->keys), pool->valid, total_new,
-            qpf2k_key_ranges(pool->capacity), slot.bounds, groups,
-            qsa_flash::index_band() ? qpf2k_key_norms(pool->capacity) : nullptr);
-        check_hip(hipGetLastError(), "QSA stage batch range launch");
+        launch_qsa_prefill_key_ranges<true>(*pool, total_new, stream, slot.bounds, groups);
     }
     if (!compact) qpf2k_stage_score_slice(batch, pool, a.index_dim, 0U, groups);
     if (wave_norm) qpf2k_launch_norm_wave.fetch_add(1U, std::memory_order_relaxed);

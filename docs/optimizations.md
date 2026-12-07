@@ -1919,7 +1919,9 @@ Use 64-row scorer tiles at very long contexts (previously pinned to 16 rows abov
 - **Measured gain:** scorer at 1M tokens R16 -> R64 -42 %
 - **Implementation / evidence:** [QSA launcher](../src/hip_indexed_attention_launcher.hip)
 
-`STRIX_QSA_POOL_PACKED=1` (packed BF16 pooled keys) is included as an exact opt-in; it is not a default.
+`STRIX_QSA_POOL_PACKED=1` adds packed BF16 keys to the FP32 pool. Explicit value `2`
+stores the BF16 image alone and uses it for the ranges and fallbacks as well.
+The default `0` keeps the FP32 pool.
 
 <a id="qwen-qsa-window-grouped-score"></a>
 

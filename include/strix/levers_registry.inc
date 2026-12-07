@@ -1588,7 +1588,7 @@
 {"STRIX_QSA_OUTPUT_PREFETCH", "flag", "on", "unclassified", ""},
 {"STRIX_QSA_POOLED_CHECK", "flag", "off", "diagnostic", "docs/getting-started/engine-reference.md"},
 {"STRIX_QSA_POOLED_ROWS", "text", "site", "unclassified", ""},
-{"STRIX_QSA_POOL_PACKED", "flag", "off", "unclassified", "docs/engine/prefill/teacher-forced-tiled-prefill.md"},
+{"STRIX_QSA_POOL_PACKED", "text", "site", "exact", "docs/engine/prefill/teacher-forced-tiled-prefill.md"},
 {"STRIX_QSA_POOL_SLAB", "flag", "on", "unclassified", ""},
 {"STRIX_QSA_PREFILL_GROUP", "integer", "site", "unclassified", "docs/optimizations.json"},
 {"STRIX_QSA_PREFILL_OUT_GROUP", "integer", "site", "unclassified", "docs/optimizations.json"},

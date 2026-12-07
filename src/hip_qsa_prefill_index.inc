@@ -483,8 +483,8 @@ __global__ __launch_bounds__(256) void norm_rope_group_kernel_compact(NormGroupV
 // after the reduce-scatter) park them in LDS, and after the loop lane i forms its block's relu sum, in head order
 // from 0, and the division once: the same operands and operations.
 namespace qsa_index {
-template <unsigned Rows, unsigned RowsPerWave>
-__global__ __launch_bounds__(256) void block_score_parked_kernel(QsaRowsScoreViews<Rows> views, const float* pooled_keys,
+template <unsigned Rows, unsigned RowsPerWave, class Key = float>
+__global__ __launch_bounds__(256) void block_score_parked_kernel(QsaRowsScoreViews<Rows> views, const Key* pooled_keys,
     std::uint32_t scored_blocks, std::uint32_t head_dim) {
 #pragma clang fp contract(off)
     constexpr unsigned Heads = qsa_shape::kIndexHeads, Dim = qsa_shape::kIndexHeadDim;
@@ -509,7 +509,11 @@ __global__ __launch_bounds__(256) void block_score_parked_kernel(QsaRowsScoreVie
     const unsigned head = lane / 8U;
     for (unsigned i = 0; i < last; ++i) {
         const auto* key = pooled_keys + static_cast<std::uint64_t>(base + i) * Dim + lane;
-        const float k0 = key[0], k1 = key[32], k2 = key[64], k3 = key[96];
+        const auto feature = [&](unsigned at) {
+            if constexpr (std::is_same_v<Key, std::uint16_t>) return bf16_to_float(key[at]);
+            else return key[at];
+        };
+        const float k0 = feature(0U), k1 = feature(32U), k2 = feature(64U), k3 = feature(96U);
 #pragma unroll
         for (unsigned rr = 0; rr < RowsPerWave; ++rr) {
             float partial[Heads];

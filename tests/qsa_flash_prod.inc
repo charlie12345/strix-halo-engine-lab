@@ -202,7 +202,7 @@ __global__ __launch_bounds__(kSelectThreads) void select_rows_kernel(QsaRowsSele
 #include "../src/hip_qsa_pooled_score.inc"
 // ---- end verbatim ----
 #include "../src/hip_qsa_fast_prefill.inc"
-#include "../src/hip_qsa_fast_prefill_kv_pair.inc"
+#include "../src/attn_core/selected_flash_prefill_kv_pair.hpp"
 #include "../src/hip_qsa_fast_prefill_pipe.inc"
 #include "../src/hip_qsa_fast_prefill_share.inc"
 #include "../src/hip_qsa_fast_prefill_shadow.inc"

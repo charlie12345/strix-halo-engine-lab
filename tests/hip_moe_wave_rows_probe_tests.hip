@@ -44,7 +44,8 @@ int main() {
             Case c = base;
             c.pair = pair;
             c.stage_h32 = stage;
-            const auto r = strix::moe_wave_rows_probe::run(c, seed++);
+            // The staged arm reuses its unstaged twin's data (same seed) and leaves the incumbent seed order intact.
+            const auto r = strix::moe_wave_rows_probe::run(c, stage ? seed - 2U + (pair ? 1U : 0U) : seed++);
             const bool ok = r.gate_up_differing_bytes == 0U && r.down_differing_bytes == 0U &&
                 r.window_down_differing_bytes == 0U;
             failures += ok ? 0 : 1;

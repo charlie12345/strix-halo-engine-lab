@@ -1997,28 +1997,6 @@ void shared_expert_known_window_r2_preflight(std::span<const ExecutionDispatchCo
     (void)known_shared_r2_views(rows, config);
     require_known_shared_a8(2U, config);
 }
-void shared_expert_known_window_r2_launch(std::span<const ExecutionDispatchContext, 2> rows,
-    const HipSharedExpertLauncherConfig& config) {
-    const auto views = known_shared_r2_views(rows, config);
-    const auto* scope = current_hip_launch_context();
-    if (!scope || scope->graph_capture || !scope->stream || scope->stream == hipStreamLegacy ||
-        scope->stream == hipStreamPerThread)
-        throw std::invalid_argument("known-window shared R2 requires explicit eager owned stream");
-    hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
-    check_hip(hipStreamIsCapturing(scope->stream, &capture), "known-window shared R2 capture query");
-    if (capture != hipStreamCaptureStatusNone)
-        throw std::invalid_argument("known-window shared R2 cannot run during capture");
-    check_hip(hipPeekAtLastError(), "known-window shared R2 stale launch error");
-    require_known_shared_a8(2U, config);
-    known_shared_engine_projection<2U>(false, views, scope->stream, config);
-    // Both rows' activation and F32 scalar gate in one launch, the per-row kernels' arithmetic.
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, rows_shared_activation_scalar_kernel, dim3((config.intermediate_size + kThreads - 1U) / kThreads, 2U),
-        dim3(kThreads), 0, scope->stream, views.workspace.address, views.shape.workspace_stride_bytes, views.input.address,
-        views.shape.input_stride_bytes, reinterpret_cast<const void*>(views.weights.shared_gate_f32.address),
-        config.intermediate_size, config.hidden_size, shared_gate_serial_order());
-    check_hip(hipGetLastError(), "known-window shared R2 activation/scalar launch");
-    known_shared_engine_projection<2U>(true, views, scope->stream, config);
-}
 
 namespace {
 KnownSharedR2Views known_shared_rows_views(std::span<const ExecutionDispatchContext> rows,
@@ -2512,23 +2490,34 @@ void shared_expert_known_window_rows_launch_detached(std::span<const ExecutionDi
     views.workspace.address = workspace;
     check_hip(hipPeekAtLastError(), "detached known-window shared rows stale launch error");
     // The first kernel follows a cross-stream wait, so it keeps its barrier.
-    if (rows.size() == 2U) {
-        known_shared_engine_projection<2U>(false, views, stream, config, false);
-        const auto blocks = (config.intermediate_size + kThreads - 1U) / kThreads;
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, rows_shared_activation_scalar_kernel, dim3(blocks, 2U), dim3(kThreads), 0, stream,
-            views.workspace.address, views.shape.workspace_stride_bytes, views.input.address, views.shape.input_stride_bytes,
-            reinterpret_cast<const void*>(views.weights.shared_gate_f32.address), config.intermediate_size, config.hidden_size, shared_gate_serial_order());
-        check_hip(hipGetLastError(), "detached known-window shared R2 activation/scalar launch");
-        known_shared_engine_projection<2U>(true, views, stream, config);
-    } else {
-        // The router ran on the owner's stream before the detach fork event this stream waits on. The slots
-        // follow the route weights, rewritten only by the next layer's router, which runs after the join.
-        const auto* scope = current_hip_launch_context();
-        std::array<const float*, 8> gates{};
-        const auto* routed = scope && known_shared_routed_gates(rows, views, scope->stream, gates) ? gates.data() : nullptr;
-        if (rows.size() == 4U) known_shared_rows_enqueue<4U>(views, stream, config, false, routed);
-        else known_shared_rows_enqueue<8U>(views, stream, config, false, routed);
-    }
+    // The router ran on the owner's stream before the detach fork event this stream waits on. The slots
+    // follow the route weights, rewritten only by the next layer's router, which runs after the join.
+    // R2 takes the R4 / R8 form (routed gates, else the activation/scalar launch).
+    const auto* scope = current_hip_launch_context();
+    std::array<const float*, 8> gates{};
+    const auto* routed = scope && known_shared_routed_gates(rows, views, scope->stream, gates) ? gates.data() : nullptr;
+    if (rows.size() == 2U) known_shared_rows_enqueue<2U>(views, stream, config, false, routed);
+    else if (rows.size() == 4U) known_shared_rows_enqueue<4U>(views, stream, config, false, routed);
+    else known_shared_rows_enqueue<8U>(views, stream, config, false, routed);
+}
+void shared_expert_known_window_r2_launch(std::span<const ExecutionDispatchContext, 2> rows,
+    const HipSharedExpertLauncherConfig& config) {
+    const auto views = known_shared_r2_views(rows, config);
+    const auto* scope = current_hip_launch_context();
+    if (!scope || scope->graph_capture || !scope->stream || scope->stream == hipStreamLegacy ||
+        scope->stream == hipStreamPerThread)
+        throw std::invalid_argument("known-window shared R2 requires explicit eager owned stream");
+    hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
+    check_hip(hipStreamIsCapturing(scope->stream, &capture), "known-window shared R2 capture query");
+    if (capture != hipStreamCaptureStatusNone)
+        throw std::invalid_argument("known-window shared R2 cannot run during capture");
+    check_hip(hipPeekAtLastError(), "known-window shared R2 stale launch error");
+    require_known_shared_a8(2U, config);
+    // The R4 / R8 form: the router's gate records when every row has one (STRIX_ROUTER_SHARED_GATE), else the
+    // activation and F32 scalar gate in one launch, the per-row kernels' arithmetic.
+    std::array<const float*, 8> gates{};
+    const auto* routed = known_shared_routed_gates(rows, views, scope->stream, gates) ? gates.data() : nullptr;
+    known_shared_rows_enqueue<2U>(views, scope->stream, config, true, routed);
 }
 namespace {
 // Cohort: the projections of all segments' rows through per-row pointers (each row exactly as in its

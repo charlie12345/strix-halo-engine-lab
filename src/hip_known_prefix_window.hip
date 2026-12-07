@@ -2185,6 +2185,11 @@ struct HipKnownPrefixWindow::Impl {
     static bool shared_wide_rows(const HipSharedExpertLauncherConfig& shared) {
         return shared.dense_a8_projections || (!shared.dense_f16_prefill && cohort_exact_wide_rows());
     }
+    // QSA over one cohort step of `total` rows: dense A8, or the exact Q8 wide form (known_window_qsa_exact_wide).
+    static bool qsa_wide_rows(const HipIndexedAttentionLauncherConfig& qsa, std::size_t total) {
+        return qsa.dense_a8_projections ||
+            known_window_qsa_exact_wide(cohort_exact_wide_rows(), qsa.dense_f16_prefill, qsa.dense_trellis_projections, total);
+    }
     // The OFF arm runs the routed experts for each slot on the same round stream.
     static bool cohort_grouped_moe_enabled() {
         static const bool on = strix::envcfg::flag("STRIX_MOE_COHORT_GROUPED", true);
@@ -2294,18 +2299,15 @@ struct HipKnownPrefixWindow::Impl {
             if (!cohort_wide_enabled("qsa")) return false;
             for (const auto& m : members) {
                 if (m.run->rows() != 2U && m.run->rows() != 4U && m.run->rows() != 8U) return false;
-                const auto& config = m.impl->qsa_for(m.run->step_rows(i));
-                if (!config.dense_a8_projections && (!known_window_exact_batch_enabled() ||
-                    (total != 16U && total != 32U) || config.dense_f16_prefill ||
-                    config.dense_trellis_projections)) return false;
+                if (!qsa_wide_rows(m.impl->qsa_for(m.run->step_rows(i)), total)) return false;
             }
             return true;
         default: return false;
         }
     }
     // Whether this window's dense row families that a chunk primary runs once per chunk (cohort_step_shared) also
-    // have a wide launcher (cohort_wide_step) over a cohort step wider than one owner: QSA needs the dense A8
-    // projections, GDN and the shared expert dense A8 or the exact Q8 wide forms (gdn_wide_rows / shared_wide_rows),
+    // have a wide launcher (cohort_wide_step) over a cohort step wider than one owner: QSA the dense A8
+    // projections or the exact Q8 wide form (qsa_wide_rows), GDN and the shared expert dense A8 or the exact Q8 wide forms (gdn_wide_rows / shared_wide_rows),
     // hyper mixing the split-K projection with lane-chain output. When one
     // lacks it, a step wider than the owners runs that family once per member (cohort_plan_step_rows).
     [[nodiscard]] bool cohort_wide_rows_complete() const {
@@ -2315,7 +2317,9 @@ struct HipKnownPrefixWindow::Impl {
                 if (!gdn_wide_rows(gdn_row_span_config.gdn) || !cohort_wide_enabled("gdn")) return false;
                 break;
             case KnownWindowStepMode::qsa_rows:
-                if (!qsa_config.dense_a8_projections || !qsa_fallback.dense_a8_projections || !cohort_wide_enabled("qsa"))
+                // a step wider than the owner (cohort_plan_step_rows) holds 9..16 rows
+                if (!qsa_wide_rows(qsa_config, cohort_step_rows()) || !qsa_wide_rows(qsa_fallback, cohort_step_rows()) ||
+                    !cohort_wide_enabled("qsa"))
                     return false;
                 break;
             case KnownWindowStepMode::shared_rows:

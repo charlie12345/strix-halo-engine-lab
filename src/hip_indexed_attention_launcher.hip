@@ -8726,14 +8726,16 @@ QsaCohortPrepared prepare_qsa_cohort(std::span<const HipQsaCohortSegment> segmen
     if (out.count != 4U && out.count != 8U && (out.count < 9U || out.count > kCohortOperatorMaxRows))
         throw std::invalid_argument("QSA cohort window requires 4, 8 or 9..128 rows in total");
     // More than 8 rows: dense A8 with a Q8_0 output projection only (the pre-quantized slot path; per row the
-    // arithmetic of the 1..8-row forms), padded to 16 / 32 rows for the projections.
+    // arithmetic of the 1..8-row forms), padded to 16 / 32 rows for the projections; without dense A8 the exact Q8
+    // wide form on one 9..32-row tile (known_window_qsa_exact_wide; pad rows write only the pad sink).
     if (out.count > 8U) {
         const auto& p0 = std::visit([](const auto& p) -> const PreparedIndexedLaunch& { return p.row[0]; }, out.segments[0]);
         const auto& config = *segments[0].config;
-        const bool exact = known_window_exact_batch_enabled() && !config.dense_a8_projections &&
-            !config.dense_f16_prefill && !config.dense_trellis_projections && (out.count == 16U || out.count == 32U);
+        static_assert(kQsaCohortTileRows == 32U, "the exact QSA cohort form is one 9..32-row tile");
+        const bool exact = !config.dense_a8_projections && known_window_qsa_exact_wide(known_window_exact_batch_enabled(),
+            config.dense_f16_prefill, config.dense_trellis_projections, out.count);
         if (!exact && (!config.dense_a8_projections || p0.tensors.out.manifest->ggml_type != 8U))
-            throw std::invalid_argument("QSA cohort window of 16 or 32-row tiles requires dense A8 and a Q8_0 output projection");
+            throw std::invalid_argument("QSA cohort window above 8 rows requires the exact Q8 form (9..32 rows) or dense A8 and a Q8_0 output projection");
     }
     const auto& c0 = *segments[0].config;
     const auto& a = std::visit([](const auto& p) -> const PreparedIndexedLaunch& { return p.row[0]; }, out.segments[0]);

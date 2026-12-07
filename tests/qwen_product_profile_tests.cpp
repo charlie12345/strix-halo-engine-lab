@@ -100,7 +100,10 @@ void product() {
             const bool provisional = profile == pr::Name::fast;
             // Fast applies the runnable GDN chunk row as provisional, with or without permission.
             const bool gdn = provisional;
-            check(exported.size() == (provisional ? (gdn ? 8U : 6U) : 2U),
+            // The FP16 GDN gates run in FAST only inside their timed band; with no prompt length they are a pending arm that
+            // --allow-pending runs as an unqualified benchmark.
+            const bool gates = provisional && allow;
+            check(exported.size() == (provisional ? (gdn ? 8U : 6U) + (gates ? 2U : 0U) : 2U),
                 "provisional runnable rows and provenance export without permission (EXACT and quality export the HC output WMMA off value)");
             check(provisional || exported.at("STRIX_PREFILL_HC_OUTPUT_WMMA") == "0", "EXACT switches the HC output WMMA off");
             if (gdn) check(exported.at("STRIX_QPF2K_GDN_FP16_CHUNK") == "1" &&
@@ -115,15 +118,15 @@ void product() {
             } else {
                 check(!exported.contains("STRIX_COHORT_EXACT_BATCH"), "EXACT and quality leave the cohort union opt-in");
             }
-            check(r.qualification() == (provisional ? "qualification in progress: qsa_budget,moe_route_bf16,cohort_exact_batch,gdn_fp16_chunk" : "qualified"), "qualification names applied provisional rows");
+            check(r.qualification() == (provisional ? (gates ? "qualification in progress: qsa_budget,moe_route_bf16,cohort_exact_batch,gdn_fp16_chunk; unqualified: gdn_gates_f16" : "qualification in progress: qsa_budget,moe_route_bf16,cohort_exact_batch,gdn_fp16_chunk") : "qualified"), "qualification names applied provisional rows");
             check(r.entries.size() == (profile == pr::Name::fast ? 8U : 2U) + kHeldRows,
                 "fast carries the product rows; EXACT and quality only the FP16 prefill off rows (plus the incumbent-held rows)");
             const auto json = strix::serve::parse_json_unique(r.json());
             check(json.find("profile")->as_string() == pr::name(profile), "JSON profile name");
-            check(json.find("unqualified")->size() == 0U, "provisional is distinct from unqualified rows");
+            check(json.find("unqualified")->size() == (gates ? 1U : 0U), "provisional is distinct from unqualified rows");
             check(json.find("provisional")->size() == (provisional ? 4U : 0U) &&
                 (!provisional || json.find("provisional")->as_array()[0].as_string() == "qsa_budget"), "JSON provisional list");
-            check(json.find("pending")->size() == r.entries.size() - (provisional ? 5U : 2U) - (gdn ? 1U : 0U) - kHeldRows, "JSON pending rows");
+            check(json.find("pending")->size() == r.entries.size() - (provisional ? 5U : 2U) - (gdn ? 1U : 0U) - (gates ? 1U : 0U) - kHeldRows, "JSON pending rows");
             for (const auto& entry : r.entries) {
                 if (held_at_incumbent(entry.lever->name)) {
                     check(entry.status == pr::Status::builtin && entry.value == entry.lever->builtin, "held rows keep the incumbent");
@@ -140,6 +143,8 @@ void product() {
                     check(entry.status == pr::Status::provisional && entry.value == "1", "provisional cohort union applies");
                 } else if (gdn && entry.lever->name == "gdn_fp16_chunk") {
                     check(entry.status == pr::Status::provisional && entry.value == "1", "provisional GDN chunk row applies");
+                } else if (gates && entry.lever->name == "gdn_gates_f16") {
+                    check(entry.status == pr::Status::unqualified && entry.value == "1", "allow-pending runs the FAST gates outside their band as unqualified");
                 } else if (entry.lever->name == "prefill_f16wmma" || entry.lever->name == "hc_output_wmma") {
                     check(provisional ? entry.value == "1" && entry.status == pr::Status::builtin
                                       : entry.value == "0" && entry.status == pr::Status::set,
@@ -149,7 +154,9 @@ void product() {
                     check(!entry.target.empty(), "pending records declared target");
                 }
             }
-            check(r.notices().size() == (profile == pr::Name::quality ? 1U : provisional ? r.entries.size() - 2U - kHeldRows + 1U : 0U),  // +1: the gdn_gates_f16 ladder route line (unmeasured regime)
+            check(r.notices().size() == (profile == pr::Name::quality ? 1U : provisional ? r.entries.size() - 2U - kHeldRows + (gates ? 0U : 1U) : 0U),
+                // no --allow-pending: +1 ladder route line and a pending notice for gdn_gates_f16 less the one that is not
+                // listed; with it the unqualified gates carry no notice of their own
                 "one notice per provisional or pending row");
             unsigned provisional_notices = 0;
             for (const auto& notice : r.notices()) if (notice.find("moe_route_bf16") != std::string::npos) {

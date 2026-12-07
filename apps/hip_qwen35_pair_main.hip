@@ -528,6 +528,7 @@ int main(int argc, char** argv) try {
         strix::pair::PipeOptions po;
         po.validate = layers::validator(id_prompt, count, cut, a.wide, row_bytes);
         po.profile_label = "q35-pair-profile";
+        po.delivery_verified = t->verifies_delivery();
         return std::make_unique<strix::pair::Pipe>(role, count,
             [t](std::span<const std::byte> d) { t->send(d); }, [t](std::span<std::byte> d) { t->receive(d); },
             [t] { t->abort("qwen35 pair prefill stopped"); }, std::move(po),

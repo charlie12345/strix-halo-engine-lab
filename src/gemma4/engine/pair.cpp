@@ -73,6 +73,7 @@ std::unique_ptr<pair::Pipe> make_pipe(Session& s, std::size_t count, std::uint64
                                       std::uint64_t prompt_rows, bool taps) {
     pair::PipeOptions o;
     o.profile_label = "g4-pair-profile";
+    o.delivery_verified = s.link.verifies_delivery();  // no second host CRC over a verifying link
     o.profile = strix::env_flag_default_off("STRIX_G4_PAIR_PROFILE");
     const auto& config = s.backend.config();
     const auto chunk = s.chunk; const auto cut = s.cut;

@@ -329,6 +329,7 @@ int run_pair(strix::hy4::hipbind::ForwardOptions o, const std::vector<std::uint3
         strix::pair::PipeOptions po;
         po.validate = layers::validator(identity, count, cut, W, row_bytes);
         po.profile_label = "hy4-pair-profile";
+        po.delivery_verified = t->verifies_delivery();  // no second host CRC over a verifying link
         return std::make_unique<strix::pair::Pipe>(
             role, count, [t](std::span<const std::byte> d) { t->send(d); }, [t](std::span<std::byte> d) { t->receive(d); },
             [t] { t->abort("hy4 pair prefill stopped"); }, std::move(po),
@@ -566,6 +567,7 @@ int run_pair_stages(strix::hy4::hipbind::ForwardOptions o, const std::vector<std
         strix::pair::PipeOptions po;
         po.validate = layers::stage_validator(identity, map, W, row_bytes);
         po.profile_label = "hy4-stage-profile";
+        po.delivery_verified = t->verifies_delivery();
         auto pipes = std::make_unique<strix::pair::StagePipes>(
             rank, map, chunks, channel(0U), channel(1U), std::move(po), [&cur, W, row_bytes] {
                 return strix::pair::make_hip_pipe_staging(std::size_t{W} * row_bytes,

@@ -184,6 +184,7 @@ inline Prime prime_stages(Forward& f, const std::vector<std::uint32_t>& prompt, 
         strix::pair::PipeOptions po;
         po.validate = layers::stage_validator(identity, map, W, row_bytes);
         po.profile_label = "hy4-stage-prime";
+        po.delivery_verified = t.verifies_delivery();
         auto pipes = std::make_unique<strix::pair::StagePipes>(
             rank, map, chunks.size(), channel(0U), channel(1U), std::move(po), [stream, W, row_bytes] {
                 return strix::pair::make_hip_pipe_staging(std::size_t{W} * row_bytes, [stream] { return stream; });

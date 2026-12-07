@@ -467,6 +467,7 @@ int main(int argc, char** argv) try {
             strix::pair::PipeOptions po;
             po.validate = layers::validator(identity, wins.size(), at, width, row_bytes);
             po.profile_label = "q35-tp-prefill-split";
+            po.delivery_verified = host->verifies_delivery();
             return std::make_unique<strix::pair::Pipe>(role, wins.size(),
                 [host](std::span<const std::byte> d) { host->send(d); }, [host](std::span<std::byte> d) { host->receive(d); },
                 [host] { host->abort("qwen35 tp prefill split stopped"); }, std::move(po),

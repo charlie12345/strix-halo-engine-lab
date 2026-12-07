@@ -428,6 +428,26 @@ int main() {
             expect(on.options.turbo.single_row && on.options.turbo.identity().ends_with("-iu4-g64g96-gc32-v1-r1"),
                    "explicit IU4 candidate serves the plain one-row step and names it in its identity");
         }
+        {
+            // Joint TURBO 4-bit dense + int8 KV: the IU4 copies replace dense weight reads only, so decode_iu4 runs with
+            // kv-int8-tok-v1 (it threw before); the calibrated decode_q4 / q6p predicate keeps native KV.
+            auto options = options_for({"--kv", "int8"});
+            options.qsa_fast_int8 = true;  // the int8 fast prefill QSA loaders (STRIX_QSA_FAST_INT8 or the TURBO default)
+            p::Inputs inputs;
+            inputs.env = [](const char* key) -> const char* {
+                return std::string_view(key) == "STRIX_QWEN_DECODE_IU4" ? "1" : nullptr;
+            };
+            options.product_profile = p::resolve(p::Name::turbo, inputs);
+            const auto joint = decode_cli::initialize_prefill_config({options, {}});
+            expect(joint.options.qwen_decode_iu4 && joint.options.turbo.single_row &&
+                   joint.options.attention_kv_storage == AttentionKvStorage::int8_token,
+                   "decode_iu4 composes with the int8 KV");
+            expect(decode_cli::qwen_decode_q4_cli(joint.options, true) && !decode_cli::qwen_decode_q4_cli(joint.options),
+                   "the IU4 predicate admits int8 KV; decode_q4 / q6p keep native KV");
+            auto bf16 = options_for({});
+            expect(decode_cli::qwen_decode_q4_cli(bf16, true) && decode_cli::qwen_decode_q4_cli(bf16),
+                   "native KV: both predicates admit the same run");
+        }
         for (const auto tier : {p::Name::standard, p::Name::quality, p::Name::turbo}) {
             bool refused = false;
             try { static_cast<void>(run(tier, "1", tier == p::Name::turbo)); }

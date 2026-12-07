@@ -605,6 +605,9 @@ struct Options {
     // --kv (and its serve-config key `kv`): the shared KV precision toggle; --attention-kv-storage is its legacy spelling.
     strix::session::kv_precision::Request kv_request;
     strix::session::kv_precision::Resolution kv;  // resolved with the product tier at the end of parse_options
+    // The fast prefill QSA kernels read kv-int8-tok-v1 through their int8 loaders: STRIX_QSA_FAST_INT8=1, or the TURBO
+    // tier default (the tier that picked int8 KV also takes the int8 fast prefill attention).
+    bool qsa_fast_int8 = false;
     std::uint32_t known_prefix_rows = 2;
     bool known_prefix_rows_explicit = false;
     std::uint32_t ple_cpu_helper_threads = 0;
@@ -2012,24 +2015,50 @@ inline void validate_resolved_qsa_hierarchical_selection(const Options& options)
 // windows and the prefix state cache (whole rows sized by the layout; the cache family binds the KV
 // precision). Each slot's KV is sized by the same layout (10,400 instead of 20,480 B per token), so
 // the slot fit admits about twice the contexts. Everything else is rejected.
+// The route this run takes without int8 KV readers, or empty when every route it takes reads kv-int8-tok-v1. The
+// validator refuses an int8 request on such a route; the TURBO tier default keeps BF16 there and names it.
+inline std::string_view attention_kv_int8_route_refusal(const Options& options) {
+    if (options.execution.mode != strix::DecodeExecutionMode::eager) return "graph decode";
+    if (options.execution.integer_head != strix::DecodeIntegerHead::none) return "integer head";
+    if (options.gpu_greedy_token) return "GPU greedy token";
+    if (options.prefix_cache_roundtrip) return "prefix-cache roundtrip";
+    if (options.prompt_lookup) return "prompt lookup";
+    if (!options.serving_prefix_files.empty()) return "serving prefix files";
+    if (options.qsa_gqa_heads_per_block != 1 || options.qsa_hierarchical_selection) return "QSA GQA/hierarchical selection";
+    if (!options.reference_path.empty() || !options.raw_recording_path.empty()) return "RAW/reference recording";
+    if (!options.offline_tuning_cache_path.empty() || !options.offline_compile_provenance_path.empty()) return "offline tuning";
+    return {};
+}
 inline void validate_resolved_attention_kv_storage(const Options& options) {
     if (options.attention_kv_storage == strix::AttentionKvStorage::bf16) return;
     if (options.attention_kv_storage != strix::AttentionKvStorage::int8_token)
         throw std::invalid_argument("attention KV storage must be bf16 or kv-int8-tok-v1");
-    if (options.execution.mode != strix::DecodeExecutionMode::eager ||
-        options.execution.integer_head != strix::DecodeIntegerHead::none || options.gpu_greedy_token || options.prefix_cache_roundtrip ||
-        options.prompt_lookup || !options.serving_prefix_files.empty() ||
-        options.qsa_gqa_heads_per_block != 1 || options.qsa_hierarchical_selection ||
-        !options.reference_path.empty() || !options.raw_recording_path.empty() ||
-        !options.offline_tuning_cache_path.empty() || !options.offline_compile_provenance_path.empty())
+    if (!attention_kv_int8_route_refusal(options).empty())
         throw std::invalid_argument("kv-int8-tok-v1 requires eager decode, known-prefix windows/prefill, MTP windows or "
             "serving without graph/integer head, GPU greedy, prefix-cache roundtrip, prompt lookup, serving prefix files, "
             "QSA GQA/hierarchical, RAW/reference or offline tuning");
     // The fast prefill QSA component reads BF16 keys and values; its identity would not describe an int8 cache.
-    // STRIX_QSA_FAST_INT8=1 (opt-in) gives the fast prefill QSA kernels int8 loaders (identity: fp16_rne of the
-    // dequantized value); without it the component reads BF16 keys and values and is rejected.
-    if ((numerical_profile_pair(options).fast_components & strix::kFastPrefillQsa) != 0U && !strix::qsa_fast_int8_enabled())
+    // The int8 loaders of the fast prefill QSA kernels (identity: fp16_rne of the dequantized value) run with
+    // STRIX_QSA_FAST_INT8=1 or under the TURBO int8 tier default (options.qsa_fast_int8); otherwise it is rejected.
+    if ((numerical_profile_pair(options).fast_components & strix::kFastPrefillQsa) != 0U && !options.qsa_fast_int8)
         throw std::invalid_argument("kv-int8-tok-v1 cannot run with the fast prefill QSA component (STRIX_QSA_FAST_INT8=1 admits it)");
+}
+// The run's KV precision for a tier: --kv when given (EXACT refuses non-native), else the tier policy (kTurboKv, data in
+// the shared KV form table: TURBO reads kv-int8-tok-v1 once the table names it; EXACT and FAST BF16). A TURBO int8
+// default on a route without int8 readers keeps BF16 and the receipt names the route. The product-profile resolver
+// reads the same function before the KV is stored.
+inline strix::session::kv_precision::Resolution qwen_tier_kv(const Options& options, strix::profile::Name tier,
+    strix::session::kv_precision::TierDefault policy = strix::qwen::profile::kTurboKv) {
+    namespace kvp = strix::session::kv_precision;
+    auto kv = kvp::resolve(tier, options.kv_request, strix::qwen::profile::kKvCaps, policy);
+    kvp::decline_tier_default(kv, attention_kv_int8_route_refusal(options), strix::qwen::profile::kKvCaps);
+    return kv;
+}
+// The fast prefill QSA kernels read an int8 cache through their int8 loaders with STRIX_QSA_FAST_INT8=1, or when the
+// TURBO tier picked the int8 KV (that tier takes the int8 fast prefill attention with it).
+inline bool qwen_qsa_fast_int8(const strix::session::kv_precision::Resolution& kv) {
+    return strix::qsa_fast_int8_enabled() || (kv.precision == strix::session::kv_precision::Precision::int8 &&
+        kv.source == strix::session::kv_precision::Source::tier);
 }
 
 inline void validate_resolved_gdn_recurrent_storage(const Options& options) {
@@ -2594,7 +2623,9 @@ inline bool qwen_decode_q4_cli(const Options& o, bool onfly_iu4 = false) {
         !prefix_state_cache_requested(o) &&
         o.dense_q6p_pack_path.empty() && o.dense_trellis_pack_path.empty() &&
         o.rotary.mode() == RotaryMode::native && o.execution.mode == DecodeExecutionMode::eager &&
-        (!o.kv_request.value || *o.kv_request.value == session::kv_precision::Precision::bf16) &&
+        // The IU4 copies replace dense weight reads only; the attention KV form (BF16 or kv-int8-tok-v1) composes with
+        // them (the joint TURBO 4-bit dense + int8 KV). The calibrated decode_q4 / q6p arms keep the native KV.
+        (onfly_iu4 || !o.kv_request.value || *o.kv_request.value == session::kv_precision::Precision::bf16) &&
         (!o.mtp.enabled || (o.mtp_native_bundle && o.mtp.draft_chain && o.mtp.window_prefix &&
             !o.mtp.metadata_only && !o.mtp.draft_exact && !mtp_sampling(o.mtp)));
 }
@@ -2646,6 +2677,9 @@ inline strix::qwen::profile::Resolution resolve_request_product_profile(const Op
     inputs.regime.promotion_execution = promotion_execution;
     auto resolution = strix::qwen::profile::resolve_requested(o.product_profile_requested, inputs);
     if (!resolution.is_turbo()) return resolution;
+    // The decode promotion rows are priced with native KV: a TURBO run on the int8 tier default takes them as an
+    // explicit --kv int8 run does (not at all).
+    if (qwen_tier_kv(o, resolution.profile).changes_output()) return resolution;
     const auto decode_execution = qwen_decode_promotion_execution(o, prompt_tokens, resolution.weights);
     if (decode_execution.empty()) return resolution;
     inputs.decode_regime = strix::profile::Regime{strix::profile::Phase::decode, prompt_tokens, 1, o.profile_device_class};
@@ -3105,7 +3139,10 @@ inline Options parse_options(
             }
             if (turbo_flag) continue;
         }
+        // --kv is the shared KV precision toggle (strix/session/kv_precision.hpp), not a route: it keeps the automatic
+        // organization (the TURBO 8-bit tier default resolves the same run without the flag).
         if (argument.starts_with("--") && argument != "--generate" && !argument.starts_with("--generate=") &&
+            argument != "--kv" && !argument.starts_with("--kv=") &&
             argument != "--context" && !argument.starts_with("--context=") && argument != "--unqualified-context" &&
             !argument.starts_with("--optimization-profile") && argument != "--prefill-moe-route-bf16" &&
             !argument.starts_with("--numerical-profile") &&
@@ -4672,11 +4709,11 @@ inline Options parse_options(
     }
     options.mtp.confidence_depth=spec::MtpConfidenceDepth::resolve(
         options.product_profile_requested.value_or(profile::Name::standard),options.mtp.confidence_cut);
-    // KV precision: native BF16 in every tier (no FP8 here, so turbo keeps BF16 with a note); only --kv changes it.
-    options.kv = strix::session::kv_precision::resolve(options.product_profile.profile, options.kv_request,
-        strix::qwen::profile::kKvCaps);
+    // KV precision: --kv, else the tier policy (qwen_tier_kv: BF16 in EXACT / FAST; TURBO per the shared KV form table).
+    options.kv = qwen_tier_kv(options, options.product_profile.profile);
     options.attention_kv_storage = options.kv.precision == strix::session::kv_precision::Precision::int8
         ? strix::AttentionKvStorage::int8_token : strix::AttentionKvStorage::bf16;
+    options.qsa_fast_int8 = qwen_qsa_fast_int8(options.kv);
     // One startup refusal for a bad value (the resolver never parses the environment).
     options.lever_capability = qwen_lever::parse_switch(strix::envcfg::lookup_unrecorded("STRIX_QWEN_LEVER_CAPABILITY"));
     options.lever_ext = qwen_lever::parse_extensions(strix::envcfg::lookup_unrecorded("STRIX_QWEN_LEVER_EXT"));

@@ -329,6 +329,20 @@ inline Resolution resolve(profile::Name tier, const Request& request, const Caps
     return r;
 }
 
+// A tier default (Source::tier) never makes a run fail: a route the 8-bit form does not reach keeps the native KV, and
+// the receipt says why ("turbo int8 declined: <reason>"). An explicit request is never declined (the engine refuses it).
+// Returns whether the resolution changed.
+inline bool decline_tier_default(Resolution& r, std::string_view reason, const Caps& caps) {
+    if (r.source != Source::tier || r.precision == r.native || reason.empty()) return false;
+    const auto declined = kv_precision::word(r.precision);
+    r.precision = r.native;
+    r.source = Source::native;
+    r.form = std::string(caps.form(r.native));
+    if (!r.note.empty()) r.note += "; ";
+    r.note += "turbo " + std::string(declined) + " declined: " + std::string(reason);
+    return true;
+}
+
 // The receipt line every engine prints once per run: "strix-kv: {json}".
 [[nodiscard]] inline std::string receipt_line(const Resolution& r) { return "strix-kv: " + r.json(); }
 

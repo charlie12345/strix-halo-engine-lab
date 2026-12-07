@@ -128,6 +128,21 @@ void tiers() {
     check(t.precision == Precision::bf16 && !t.changes_output(), "eight_bit_if_supported: --kv native opts out");
     t = kvp::resolve(Name::fast, none, kHip, kvp::TierDefault::eight_bit_if_supported);
     check(t.precision == Precision::bf16, "eight_bit_if_supported: fast keeps native (8-bit KV is a turbo default)");
+    // decline_tier_default: a route without the 8-bit readers keeps native, stated in the receipt; explicit never.
+    t = kvp::resolve(Name::turbo, none, kHip, kvp::TierDefault::eight_bit_if_supported);
+    check(kvp::decline_tier_default(t, "graph capture", kHip) && t.precision == Precision::bf16 &&
+              t.source == kvp::Source::native && !t.changes_output() && t.form == kvp::resolve(Name::fast, none, kHip).form &&
+              t.note == "turbo int8 declined: graph capture" &&
+              t.json().find("turbo int8 declined: graph capture") != std::string::npos,
+          "decline_tier_default: turbo int8 -> native with the reason in the receipt");
+    check(!kvp::decline_tier_default(t, "again", kHip) && t.note == "turbo int8 declined: graph capture",
+          "decline_tier_default: a native resolution is unchanged");
+    t = kvp::resolve(Name::turbo, none, kHip, kvp::TierDefault::eight_bit_if_supported);
+    check(!kvp::decline_tier_default(t, "", kHip) && t.precision == Precision::int8, "decline_tier_default: no reason, kept");
+    t = kvp::resolve(Name::fast, request("int8"), kHip);
+    check(!kvp::decline_tier_default(t, "graph capture", kHip) && t.precision == Precision::int8 &&
+              t.source == kvp::Source::explicit_option,
+          "decline_tier_default: an explicit --kv int8 is never declined");
     t = kvp::resolve(Name::turbo, none, kDs41);
     check(t.precision == Precision::fp8 && t.source == kvp::Source::native && !t.changes_output() &&
               t.form == "ds41-fp8-ring+fp4-compressed (model-defined)",

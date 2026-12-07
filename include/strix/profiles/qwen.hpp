@@ -3,6 +3,7 @@
 #include "strix/onfly_i4.hpp"
 #include "strix/prefill_identity.hpp"
 #include "strix/q8_weight_projection_organization.hpp"
+#include "strix/session/kv_form_matrix.hpp"
 #include "strix/session/kv_precision.hpp"
 #include <deque>
 #include <array>
@@ -36,11 +37,20 @@ using ::strix::profile::parse;  // shared tier words: exact|fast|quality|turbo
 inline constexpr Name kImplicit = Name::fast;
 inline constexpr std::string_view kTurboVersion = "qwen-turbo-v1";
 // KV precision (--kv, strix/session/kv_precision.hpp): native BF16; the HIP 8-bit form is int8 (kv-int8-tok-v1, admitted
-// routes in validate_resolved_attention_kv_storage). gfx1151 has no FP8, so --kv fp8 is refused and turbo keeps BF16.
+// routes in validate_resolved_attention_kv_storage). gfx1151 has no FP8, so --kv fp8 is refused. The TURBO default is
+// data in the shared KV form table (kv_forms qwen-hip row): once its turbo_default names int8 (the table admits that only
+// with a TURBO gate receipt on the int8 cell), kTurboKv is the shared 8-bit tier policy and TURBO reads kv-int8-tok-v1;
+// a route without the int8 readers then keeps BF16 with the reason in the receipt (kv_precision::decline_tier_default).
+// Until then TURBO keeps BF16 with a note. EXACT and FAST stay BF16 unless --kv asks.
 inline constexpr ::strix::session::kv_precision::Caps kKvCaps{
     "qwen-hip", ::strix::session::kv_precision::Precision::bf16,
     ::strix::session::kv_precision::bit(::strix::session::kv_precision::Precision::int8), {}, {},
     "the HIP 8-bit KV form is --kv int8 (kv-int8-tok-v1)"};
+inline constexpr ::strix::session::kv_precision::TierDefault kTurboKv =
+    ::strix::session::kv_forms::row(::strix::session::kv_forms::Engine::qwen_flash,
+        ::strix::session::kv_forms::Backend::hip).turbo_default == ::strix::session::kv_precision::Precision::int8
+    ? ::strix::session::kv_precision::TierDefault::eight_bit_if_supported
+    : ::strix::session::kv_precision::TierDefault::fp8_if_supported;
 // Weight sources this build loads under turbo (onfly / converted flip to runnable with their loaders).
 inline constexpr ::strix::profile::turbo::WeightCaps kWeightCaps{
     {true, true, true}, {false, false, false, false, true, false, false, false, false}, "rtn-g64",

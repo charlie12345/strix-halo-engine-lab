@@ -938,10 +938,61 @@ int main() {
     rejects([] { (void)parse({"decoder", "m", "1", "--attention-kv-storage", "bf16", "--kv", "int8"}); },
         "--kv: the KV precision is already set by --attention-kv-storage");
     {
+        // The TURBO KV default is data in the shared KV form table (qwen-hip row turbo_default; the table admits int8
+        // there only with a TURBO gate receipt). Until it names int8, TURBO keeps BF16 and says so.
+        namespace kvp = strix::session::kv_precision;
+        namespace kvf = strix::session::kv_forms;
+        const bool table_int8 = kvf::row(kvf::Engine::qwen_flash, kvf::Backend::hip).turbo_default == kvp::Precision::int8;
+        expect((strix::qwen::profile::kTurboKv == kvp::TierDefault::eight_bit_if_supported) == table_int8,
+               "the Qwen HIP TURBO KV policy follows the shared KV form table");
         const auto turbo = parse({"decoder", "m", "1", "--profile", "turbo"});
-        expect(turbo.attention_kv_storage == AttentionKvStorage::bf16 && turbo.kv.word() == "bf16" &&
-               turbo.kv.note.find("turbo default fp8 unavailable") != std::string::npos,
-               "turbo keeps BF16 on HIP and says so (never a silent int8)");
+        if (table_int8)
+            expect(turbo.attention_kv_storage == AttentionKvStorage::int8_token && turbo.kv.source == kvp::Source::tier &&
+                   turbo.qsa_fast_int8, "turbo reads int8 KV once the table names it");
+        else
+            expect(turbo.attention_kv_storage == AttentionKvStorage::bf16 && turbo.kv.word() == "bf16" &&
+                   turbo.kv.note.find("turbo default fp8 unavailable") != std::string::npos,
+                   "turbo keeps BF16 on HIP and says so (never a silent int8)");
+        // The 8-bit tier policy (what the table flip selects): TURBO reads kv-int8-tok-v1 as the tier default, the fast
+        // prefill QSA takes its int8 loaders, EXACT / FAST stay BF16, --kv bf16 opts out.
+        constexpr auto eight = kvp::TierDefault::eight_bit_if_supported;
+        auto t8 = turbo;
+        t8.kv = qwen_tier_kv(turbo, strix::profile::Name::turbo, eight);
+        expect(t8.kv.precision == kvp::Precision::int8 && t8.kv.source == kvp::Source::tier &&
+               t8.kv.form == "kv-int8-tok-v1" && qwen_qsa_fast_int8(t8.kv) &&
+               t8.kv.json().find("turbo-default") != std::string::npos, "8-bit policy: turbo reads int8, stated");
+        t8.attention_kv_storage = AttentionKvStorage::int8_token;
+        t8.qsa_fast_int8 = qwen_qsa_fast_int8(t8.kv);
+        validate_resolved_attention_kv_storage(t8);  // the fast prefill QSA runs its int8 loaders: admitted
+        t8.qsa_fast_int8 = false;
+        if ((numerical_profile_pair(t8).fast_components & strix::kFastPrefillQsa) != 0U)
+            rejects([&] { validate_resolved_attention_kv_storage(t8); },
+                "kv-int8-tok-v1 cannot run with the fast prefill QSA component (STRIX_QSA_FAST_INT8=1 admits it)");
+        expect(qwen_tier_kv(parse({"decoder", "m", "1", "--profile", "fast"}), strix::profile::Name::fast, eight).precision ==
+               kvp::Precision::bf16, "8-bit policy: fast keeps BF16 KV");
+        const auto opt_out = qwen_tier_kv(parse({"decoder", "m", "1", "--profile", "turbo", "--kv", "bf16"}),
+            strix::profile::Name::turbo, eight);
+        expect(opt_out.precision == kvp::Precision::bf16 && opt_out.source == kvp::Source::explicit_option &&
+               qwen_qsa_fast_int8(opt_out) == strix::qsa_fast_int8_enabled(), "8-bit policy: --kv bf16 keeps BF16");
+        const auto explicit_int8 = qwen_tier_kv(parse({"decoder", "m", "1", "--profile", "turbo", "--kv", "int8"}),
+            strix::profile::Name::turbo, eight);
+        expect(explicit_int8.source == kvp::Source::explicit_option &&
+               qwen_qsa_fast_int8(explicit_int8) == strix::qsa_fast_int8_enabled(),
+               "an explicit --kv int8 keeps the STRIX_QSA_FAST_INT8 opt-in for the fast prefill QSA");
+        // A route without int8 readers keeps BF16 under the tier default and names the route (never fails, never silent).
+        const auto greedy_options = parse({"decoder", "fixture.gguf", "1", "--generate", "2", "--gpu-greedy-token",
+            "--profile", "turbo"});
+        const auto greedy = qwen_tier_kv(greedy_options, strix::profile::Name::turbo, eight);
+        expect(greedy.precision == kvp::Precision::bf16 && !greedy.changes_output() &&
+               greedy.note == "turbo int8 declined: GPU greedy token" &&
+               greedy.json().find("turbo int8 declined: GPU greedy token") != std::string::npos,
+               "8-bit policy: declined on the GPU greedy route, stated in the receipt");
+        // --kv is a precision toggle, not a route: the automatic organization stays (the tier default needs no flag).
+        const auto toggled = parse({"decoder", "m", "1", "--profile", "turbo", "--kv", "int8"});
+        const auto toggled_eq = parse({"decoder", "m", "1", "--profile", "turbo", "--kv=bf16"});
+        expect(!toggled.route_owned && !toggled.any_low_level_flag && !toggled_eq.route_owned,
+               "--kv does not own the route");
+        // The joint TURBO 4-bit dense + int8 KV run (decode_iu4 with kv-int8-tok-v1) is tested in onfly_i4_tests.cpp.
     }
     {
         // Route prune cap9: the TURBO cell resolves per regime from the shared ladder (band receipt bound to the run's

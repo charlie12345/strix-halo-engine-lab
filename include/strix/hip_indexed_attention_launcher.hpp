@@ -130,6 +130,8 @@ struct HipIndexedAttentionLauncherConfig {
     // fast-prefill-f16wmma-v1, qsa component: prefill groups run the fused union attention (hip_qsa_fast_prefill.inc).
     bool qsa_fast_prefill = false;
     bool qsa_prefill_eight_heads = false;
+    // kv-int8-tok-v1 prefill groups also run the fast kernels (int8 loaders); HipLauncherCatalogConfig::qsa_fast_int8.
+    bool qsa_fast_int8 = false;
     [[nodiscard]] bool fast_prefill_attention() const noexcept {
         return qsa_fast_prefill || qsa_prefill_eight_heads;
     }

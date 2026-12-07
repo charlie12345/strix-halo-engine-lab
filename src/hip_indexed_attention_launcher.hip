@@ -7176,8 +7176,9 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
         }();
         // Fast prefill profile, qsa component: the fused union attention replaces score, softmax and value/gate.
         bool fast = false;
-        // STRIX_QSA_FAST_INT8=1 (opt-in): kv-int8-tok-v1 prefill groups also run the fast kernels (int8 loaders).
-        if constexpr (Rows > 8U) if ((!Int8 || qsa_fast_int8_enabled()) && config.fast_prefill_attention())
+        // kv-int8-tok-v1 prefill groups also run the fast kernels (int8 loaders) with STRIX_QSA_FAST_INT8=1 or the
+        // TURBO int8 KV default (config.qsa_fast_int8, set by the option resolver).
+        if constexpr (Rows > 8U) if ((!Int8 || config.qsa_fast_int8 || qsa_fast_int8_enabled()) && config.fast_prefill_attention())
             fast = launch_qsa_fast_prefill<Rows, Int8>(prepared, a, maximum_selected, stream,
                 config.qsa_prefill_eight_heads);
         bool grouped = false, grouped_score = false;

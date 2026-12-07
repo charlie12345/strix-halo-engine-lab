@@ -1453,6 +1453,7 @@ struct HipKnownPrefixWindow::Impl {
         qsa_config.qsa_prefill_eight_heads=(config.fast_prefill_components & kFastPrefillQsaEightHeads) != 0U &&
             model.attention_kv_storage == AttentionKvStorage::bf16;
         qsa_config.qsa_fast_prefill=(config.fast_prefill_components & kFastPrefillQsa) != 0U;
+        qsa_config.qsa_fast_int8=config.qsa_fast_int8;
         if(!prefill) {
             qsa_config.committed_pool=resources.qsa_committed_pool;
             const char* pool=::strix::levers::raw("STRIX_QKERN_QSA_PERSISTENT");
@@ -3140,6 +3141,7 @@ struct HipKnownPrefixWindow::Impl {
             prefill->logical_rows, member.prefill->output_policy, member.prefill->logical_rows, rows, head) &&
             member.serial.execution_identity == serial.execution_identity && same_model(member.resources, resources) &&
             member.config.fast_prefill_components == config.fast_prefill_components && member.config.dense_a8 == config.dense_a8 &&
+            member.config.qsa_fast_int8 == config.qsa_fast_int8 &&
             member.config.capability_prefill_f16 == config.capability_prefill_f16 &&
             config.prefill_projections.empty() && member.config.prefill_projections.empty();
     }

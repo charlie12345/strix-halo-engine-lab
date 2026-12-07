@@ -6517,11 +6517,21 @@ static int run_decode_entry(
                 // (k-pf2run, bitwise = one node in EXACT and TURBO): 8K (4 windows) v=3 12.77 s vs v=1 14.32 s EXACT,
                 // 1.67 vs 1.76 s TURBO; 32K (16) v=3 6.64 vs v=1 6.33 s TURBO, 51.21 vs 51.18 s EXACT. A two-stage
                 // STRIX_PAIR_STAGE_MAP (or an explicit cut) keeps v = 1; an explicit map picks any v.
+                // The cuts follow the shared event model over Qwen's stage costs (pair::balance_map_wall: short first and
+                // last stages shorten fill and drain); an explicit STRIX_PAIR_STAGE_MAP pins any other map.
                 constexpr std::uint64_t pair_interleave_max_windows = 4U;
-                const std::uint64_t window_rows = std::max<std::uint64_t>(known_prefill_plan->logical_rows, 1U);
-                const auto windows = (static_cast<std::uint64_t>(pair_prompt_size) + window_rows - 1U) / window_rows;
-                auto map = strix::pair::default_stage_map(pair_geometry.layers, windows, 3U, 4U, 2U, pair_interleave_max_windows);
-                if (map.stages() > 2U) pair_stage_map = std::move(map);
+                const auto window_rows = std::max<std::uint32_t>(known_prefill_plan->logical_rows, 1U);
+                const auto stage_costs = strix::qwen_pp::stage_cost_model(pair_geometry,
+                    static_cast<std::uint32_t>(model.full_attention_interval));
+                auto map = strix::pair::default_stage_map(stage_costs, pair_prompt_size, window_rows, 3U, 4U, 2U,
+                    pair_interleave_max_windows);
+                if (map.stages() > 2U) {
+                    const auto uniform = strix::pair::uniform_stage_map(pair_geometry.layers, map.virtual_stages());
+                    std::fprintf(stderr, "qwen-pair stage-map-balance=%s predicted-ms=%.1f uniform=%s uniform-ms=%.1f\n",
+                        map.text().c_str(), strix::pair::stage_map_wall_ms(map, stage_costs, pair_prompt_size, window_rows),
+                        uniform.text().c_str(), strix::pair::stage_map_wall_ms(uniform, stage_costs, pair_prompt_size, window_rows));
+                    pair_stage_map = std::move(map);
+                }
             }
             const auto pair_range = pair_rank == 0U ? "0:" + pair_cut_text : pair_cut_text + ":" + std::to_string(pair_geometry.layers);
 #if defined(_WIN32)

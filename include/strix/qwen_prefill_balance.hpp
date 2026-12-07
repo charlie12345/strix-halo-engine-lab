@@ -4,6 +4,7 @@
 #include "strix/pair/pipe.hpp"
 #include "strix/pair/prefill_frame_plan.hpp"
 #include "strix/pair/regime.hpp"
+#include "strix/pair/stage_map.hpp"
 #include "strix/qwen_prefill_pipeline.hpp"
 #include "strix/lever.hpp"
 #include "strix/env_flags.hpp"
@@ -469,5 +470,27 @@ inline PromptRoute handoff_route(PromptRoute resolved, std::uint64_t tiled_end, 
     resolved.prefix = std::min(resolved.prefix, tiled_end);
     if (resolved.prefix <= tile_rows) resolved.prefix = 0U;
     return resolved;
+}
+// Stage costs of the interleaved (v > 1) pair prefill, as data for the shared pair::balance_map_wall (Home: shared
+// mechanism pair/stage_map.hpp; only these numbers are Qwen's). Calibrated on Qwen4 UD TURBO 8K, 2048-row windows,
+// uniform v=3 map (k-pf2run t8 step lines: ~17.8 ms per layer step, ~11 ms hop for 20,496 B/row, ~22 ms head on the
+// last window) and the one-node TURBO growth 8K -> 32K (2,355 -> 9,950 ms) carried by the attention layers
+// ((layer + 1) % attention_interval == 0). The link term is the seam row at 4.58 GB/s plus 2 ms per frame. Scheduling
+// only: the map changes no bit (v=2 and v=3 maps are bitwise equal to one node), and both ranks compute the same map.
+inline pair::StageCostModel stage_cost_model(const PairGeometry& geometry, std::uint32_t attention_interval) {
+    constexpr double layer_ms_per_row = 0.0087;      // 17.8 ms / 2048 rows per layer step
+    constexpr double attention_ms_per_pair = 1.66e-7;
+    constexpr double link_bytes_per_ms = 4.58e6;     // 4.58 GB/s
+    pair::StageCostModel model;
+    model.layers.resize(geometry.layers);
+    for (std::uint32_t layer = 0; layer < geometry.layers; ++layer) {
+        model.layers[layer].ms_per_row = layer_ms_per_row;
+        if (attention_interval != 0U && (layer + 1U) % attention_interval == 0U) model.layers[layer].ms_per_pair = attention_ms_per_pair;
+    }
+    model.tail_ms = 22.0;
+    model.step_fixed_ms = 2.0;
+    model.hop_latency_ms = 2.0;
+    model.hop_ms_per_row = static_cast<double>(geometry.seam.row_bytes()) / link_bytes_per_ms;
+    return model;
 }
 } // namespace strix::qwen_pp

@@ -278,10 +278,10 @@ template <class Legal>
 // Default stage map from engine costs: the default_stage_map v rule (v = 1 for one window, stages of at least
 // `min_layers`), cuts by balance_map_wall for this prompt and window.
 [[nodiscard]] inline StageMap default_stage_map(const StageCostModel& model, std::uint64_t rows, std::uint32_t chunk,
-    std::uint32_t v = 3U, std::uint32_t min_layers = 4U, unsigned world = 2U) {
+    std::uint32_t v = 3U, std::uint32_t min_layers = 4U, unsigned world = 2U, std::uint64_t max_windows = 0U) {
     const auto layers = static_cast<std::uint32_t>(model.layers.size());
     const std::uint64_t windows = chunk == 0U ? 1U : rows / chunk + (rows % chunk != 0U);
-    const auto shape = default_stage_map(layers, windows, v, min_layers, world);
+    const auto shape = default_stage_map(layers, windows, v, min_layers, world, max_windows);
     if (shape.virtual_stages() <= 1U) return shape;
     return balance_map_wall(model, rows, chunk, shape.virtual_stages(), [](std::uint32_t) { return true; }, min_layers, world);
 }

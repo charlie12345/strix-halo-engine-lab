@@ -866,6 +866,9 @@ struct HipKnownPrefixWindow::Impl {
     std::vector<std::size_t> prefill_folded;
     std::unique_ptr<void, HipFree> hc_fold_workspace;
     std::uint64_t hc_fold_workspace_bytes = 0U, hc_fold_declined_bytes = UINT64_MAX;
+    // A capability fold of a layer-range run (pair stage, stage emulation) keeps every folded step before this layer:
+    // its workspace does not cross a seam. UINT32_MAX: the run ends with the model.
+    std::uint32_t pp_fold_end = UINT32_MAX;
 
     float* reserve_hc_fold_workspace(std::uint64_t bytes) {
         if (hc_fold_workspace_bytes >= bytes) return static_cast<float*>(hc_fold_workspace.get());
@@ -1116,8 +1119,16 @@ struct HipKnownPrefixWindow::Impl {
         const std::function<std::vector<ExecutionDispatchContext>(std::size_t)>& contexts_of, bool capability) {
         if (!prefill_folded.empty() && prefill_folded.front() == i) { prefill_folded.erase(prefill_folded.begin()); return true; }
         if (!prefill_folded.empty()) throw std::logic_error("known prefill folded step was not reached in order");
-        const auto following = core::hc::prefill_fold_steps(serial.execution.steps, i,
+        auto following = core::hc::prefill_fold_steps(serial.execution.steps, i,
             capability || hyper_mix_prefill_fold_enabled(true), capability || hyper_mix_prefill_fold_enabled(false), full);
+        if (following && capability && pp_fold_end != UINT32_MAX) {
+            const auto& folded_last = serial.execution.steps[i + following];
+            if (!folded_last.layer || *folded_last.layer >= pp_fold_end) {   // would end in the next stage
+                capability = false;   // only the marker-carrying env folds may cross the seam
+                following = core::hc::prefill_fold_steps(serial.execution.steps, i,
+                    hyper_mix_prefill_fold_enabled(true), hyper_mix_prefill_fold_enabled(false), full);
+            }
+        }
         if (!following) return false;
         const auto rows = current_rows();
         if (!core::hc::prefill_fold_rows(rows.size())) return false;
@@ -3107,8 +3118,10 @@ struct HipKnownPrefixWindow::Impl {
                         pp_dump_layer_input(pp_step, pp_rows, pp_context);
                     };
             }
-            // Rank-split seams have their own folded-marker protocol. Keep their existing policy.
-            const bool capability_hc_fold = !pp_native_range.enabled && capability_f16(kFastPrefillCapHcInjectNorm);
+            // Rank-split seams carry folded markers for the env folds; the capability fold (bit-identical, TURBO default)
+            // runs in layer-range runs too, with its folded steps kept inside the range (prefill_fold, pp_fold_end).
+            pp_fold_end = pp_native_range.enabled && pp_native_range.end < model.hidden_layers ? pp_native_range.end : UINT32_MAX;
+            const bool capability_hc_fold = capability_f16(kFastPrefillCapHcInjectNorm);
             hc_fold_declined_bytes = UINT64_MAX;
             if (prefill && (capability_hc_fold || hyper_mix_prefill_fold_enabled(false) || hyper_mix_prefill_fold_enabled(true)))
                 hooks.prefill_before_step = [this, capability_hc_fold](std::size_t i,

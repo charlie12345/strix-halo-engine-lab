@@ -325,7 +325,7 @@ decline, keeps FP32 route storage and is not exported or stamped as applied. If 
 provisional or unqualified row runs, the qualification stamp is `qualified`.
 The FP16 recurrent chunk row (`STRIX_QPF2K_GDN_FP16_CHUNK=1`, [chunked GDN prefill](#qwen-gdn-chunk)) and the attention
 budget row (`STRIX_QPF2K_QSA_BUDGET=1536`) are provisional in the same way: fast exports them without `--allow-pending`
-and the stamp lists every applied provisional row (`qualification in progress: qsa_budget,moe_route_bf16,gdn_fp16_chunk`).
+and the stamp lists every applied provisional row (`qualification in progress: qsa_budget,moe_route_bf16,cohort_exact_batch,gdn_fp16_chunk`).
 Single-node screen of the three rows together, plain CLI, 8K prompts: pooled KL 0.0040, top-1 agreement 97.5 %,
 NLL change -0.039 on 7 held-out prompts (1,792 teacher-forced rows); prefill 8K / 32K / 128K +7.2 / +7.9 / +7.9 %.
 The output head row remains pending: its builtin path continues, with one notice and its declared target in `profile.pending`.

@@ -4604,7 +4604,7 @@ int main(int argc, char** arguments) {
                 expect(moe_prefill_storage_name(got.options.prefill_moe_route_bf16) ==
                     std::string_view(enabled ? "fp16-v1+moeroute16" : "fp16-v1") &&
                     got.options.product_profile.qualification() == (enabled ?
-                        "qualification in progress: qsa_budget,moe_route_bf16,gdn_fp16_chunk"
+                        "qualification in progress: qsa_budget,moe_route_bf16,cohort_exact_batch,gdn_fp16_chunk"
                         : "qualified"),
                     "product receipt and actual storage identity agree");
                 const auto pair = numerical_profile_pair(got.options);
@@ -4823,7 +4823,8 @@ int main(int argc, char** arguments) {
             expect(row && row->status == qwen::profile::Status::pending && row->value == "0" &&
                 row->reason == reason && !reason.empty() && reason != "off" &&
                 // Short prompt / default serving context: inside the qualified regime (qwen_profile_table.hpp fast_regimes).
-                got.options.product_profile.qualification() == "qualified" &&
+                // The served cohort union row stays provisional until its served FAST gate.
+                got.options.product_profile.qualification() == "qualification in progress: cohort_exact_batch" &&
                 got.options.product_profile.find("qsa_budget")->status == qwen::profile::Status::set &&
                 got.options.product_profile.find("gdn_fp16_chunk")->status == qwen::profile::Status::set,
                 "declined row reports builtin, pending and the storage decline reason");

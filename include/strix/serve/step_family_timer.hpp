@@ -63,6 +63,9 @@ enum class StepFamily : unsigned {
     sampler,        // sampling / greedy decision / acceptance
     drafter,        // drafter forward (all its layers, top-k and selector)
     drafter_head,   // the drafter's head projection (its own W6 head or the reused target head)
+    recurrent,      // recurrent layers (gated delta / linear attention): projections, state update, output
+    mixing,         // multi-stream residual mixing (hyper connections) and its projections
+    shared_expert,  // the shared (always-on) expert FFN
     copies,         // eager copies and clears (level 2)
     count
 };
@@ -70,7 +73,8 @@ enum class StepFamily : unsigned {
 inline constexpr unsigned kStepFamilies = static_cast<unsigned>(StepFamily::count);
 inline constexpr std::array<const char*, kStepFamilies> step_family_names{
     "host", "setup", "other", "controller", "dense_proj", "attn_prologue", "attn_core", "attn_out", "conv_residual",
-    "moe_route", "moe_plan", "moe_experts", "head", "head_readout", "sampler", "drafter", "drafter_head", "copies"};
+    "moe_route", "moe_plan", "moe_experts", "head", "head_readout", "sampler", "drafter", "drafter_head", "recurrent",
+    "mixing", "shared_expert", "copies"};
 
 // Device state, 64-bit words: [0] last stamp packed, then ticks, launches and stamps per family, then rounds.
 inline constexpr unsigned kFamilyTicksAt = 1U, kFamilyLaunchesAt = kFamilyTicksAt + kStepFamilies,

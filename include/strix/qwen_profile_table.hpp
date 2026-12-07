@@ -34,6 +34,16 @@ inline constexpr Lever table[] = {
      .source = "opt-in for eager single-request HIP decode; FAST gate pending",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "qsa-decode-split-k-v1"}}},
      .omit_builtin_ladder = true},
+    // Served cohort passes over non-A8 packs (Q4_K / Q5_1 experts, FP32 Q8 QSA): one routed-expert union per layer over
+    // every member's rows and the wide 16/32-row QSA form, instead of one expert pass per member. Per-row arithmetic is
+    // the serial chain (moe_exact_window_rows_profile, slot-ordered merge), so the column only changes the launch
+    // schedule. EXACT stays opt-in until a served per-request identity receipt.
+    {.name = "cohort_exact_batch", .env = "STRIX_COHORT_EXACT_BATCH", .option = "",
+     .value = {"", "1", "", "1"}, .builtin = "0", .kind = Kind::exact,
+     .ready = {true, false, true, false}, .runnable = {true, true, true, true},
+     .target = "segmented cohort union / wide QSA", .off = "0",
+     .source = "served C8: one routed-expert union per layer instead of one pass per lane; FAST gate and timing pending",
+     .provisional = {false, true, false, true}, .identity = {{{"0", "v1"}, {"1", "v1"}}}},
     {.name = "moe_route_prune", .env = "STRIX_QPF2K_MOE_ROUTE_PRUNE", .option = "--prefill-moe-route-prune",
      .value = {"", "", "", "cap9"}, .builtin = "off",
      .kind = Kind::bit_changing, .ready = {true, false, true, true}, .runnable = {false, true, false, true},

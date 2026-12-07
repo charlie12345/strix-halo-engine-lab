@@ -32,8 +32,22 @@ tile and keep each output row's slot-ordered accumulation. Indexed attention
 shares the input and output projections at 16 or 32 rows. Compatible
 workspaces also share the norm and KV-append launches. Norm uses each
 request's RMS epsilon. Each request scores and selects against its own KV
-frontier. The option defaults off pending served identity and timing
-qualification.
+frontier. On the Qwen HIP profiles the FAST and TURBO columns export it
+(`cohort_exact_batch`, provisional until the served FAST gate and timing
+receipt): without it a served C8 pass over a Q4_K pack runs the routed experts
+once per lane (`STRIX_COHORT_WIDE_LOG=2`: `own ... 5:<2 x layers>`, `wide-moe 0`).
+EXACT and quality leave it off pending a served per-request identity receipt;
+`STRIX_COHORT_EXACT_BATCH=0` restores the per-lane schedule in any tier.
+
+Diagnostics of a served cohort pass (both off by default): with
+`STRIX_STEP_FAMILY_TIMER=1` the pass stamps a family boundary whenever the step
+family changes (`recurrent`, `attn_core`, `shared_expert`, `moe_route`,
+`moe_experts`, `mixing`, `conv_residual`, `head`), so the
+`strix-step-family/v1` receipt partitions the pass by operation class; with
+`STRIX_COHORT_WIDE_LOG` the `cohort call` line ends with `issue_ms` (host time
+spent issuing the pass) and the issue time per step mode. Issue time close to
+the round's verify time means the pass is bound by eager host issue, not by
+device work.
 
 Diagnostics (off unless explicitly enabled):
 

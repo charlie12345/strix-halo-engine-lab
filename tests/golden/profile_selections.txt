@@ -243,6 +243,7 @@ A inkling2-mini turbo inkling2-mini-block-scaled-moe-decode@1=0 s4
 A inkling2-mini turbo sp4.split-k@1=0 s3
 B qwen-hip fast ctx=0 qsa_budget=1536 s7
 B qwen-hip fast ctx=0 moe_route_bf16=1 s7
+B qwen-hip fast ctx=0 cohort_exact_batch=1 s7
 B qwen-hip fast ctx=0 gdn_fp16_chunk=1 s7
 B qwen-hip fast ctx=0 output_head=default s4
 B qwen-hip fast ctx=0 prefill_f16wmma=1 s3
@@ -260,6 +261,7 @@ B qwen-cuda fast expert_fast=1 s7
 B qwen-cuda fast mtp_defer_prompt=1 s0
 B qwen-hip fast ctx=1 qsa_budget=1536 s0
 B qwen-hip fast ctx=1 moe_route_bf16=1 s0
+B qwen-hip fast ctx=1 cohort_exact_batch=1 s7
 B qwen-hip fast ctx=1 gdn_fp16_chunk=1 s0
 B qwen-hip fast ctx=1 output_head=default s4
 B qwen-hip fast ctx=1 prefill_f16wmma=1 s3
@@ -277,6 +279,7 @@ B qwen-cuda fast expert_fast=1 s7
 B qwen-cuda fast mtp_defer_prompt=1 s0
 B qwen-hip fast ctx=4096 qsa_budget=1536 s0
 B qwen-hip fast ctx=4096 moe_route_bf16=1 s0
+B qwen-hip fast ctx=4096 cohort_exact_batch=1 s7
 B qwen-hip fast ctx=4096 gdn_fp16_chunk=1 s0
 B qwen-hip fast ctx=4096 output_head=default s4
 B qwen-hip fast ctx=4096 prefill_f16wmma=1 s3
@@ -294,6 +297,7 @@ B qwen-cuda fast expert_fast=1 s7
 B qwen-cuda fast mtp_defer_prompt=1 s0
 B qwen-hip fast ctx=8192 qsa_budget=1536 s0
 B qwen-hip fast ctx=8192 moe_route_bf16=1 s0
+B qwen-hip fast ctx=8192 cohort_exact_batch=1 s7
 B qwen-hip fast ctx=8192 gdn_fp16_chunk=1 s0
 B qwen-hip fast ctx=8192 output_head=default s4
 B qwen-hip fast ctx=8192 prefill_f16wmma=1 s3
@@ -311,6 +315,7 @@ B qwen-cuda fast expert_fast=1 s7
 B qwen-cuda fast mtp_defer_prompt=1 s0
 B qwen-hip fast ctx=8193 qsa_budget=1536 s7
 B qwen-hip fast ctx=8193 moe_route_bf16=1 s7
+B qwen-hip fast ctx=8193 cohort_exact_batch=1 s7
 B qwen-hip fast ctx=8193 gdn_fp16_chunk=1 s7
 B qwen-hip fast ctx=8193 output_head=default s4
 B qwen-hip fast ctx=8193 prefill_f16wmma=1 s3
@@ -328,6 +333,7 @@ B qwen-cuda fast expert_fast=1 s7
 B qwen-cuda fast mtp_defer_prompt=1 s0
 B qwen-hip fast ctx=32768 qsa_budget=1536 s7
 B qwen-hip fast ctx=32768 moe_route_bf16=1 s7
+B qwen-hip fast ctx=32768 cohort_exact_batch=1 s7
 B qwen-hip fast ctx=32768 gdn_fp16_chunk=1 s7
 B qwen-hip fast ctx=32768 output_head=default s4
 B qwen-hip fast ctx=32768 prefill_f16wmma=1 s3
@@ -345,6 +351,7 @@ B qwen-cuda fast expert_fast=1 s7
 B qwen-cuda fast mtp_defer_prompt=1 s0
 B qwen-hip turbo ctx=0 qsa_budget=1536 s7
 B qwen-hip turbo ctx=0 moe_route_bf16=1 s7
+B qwen-hip turbo ctx=0 cohort_exact_batch=1 s7
 B qwen-hip turbo ctx=0 moe_route_prune=off s4
 B qwen-hip turbo ctx=0 gdn_fp16_chunk=1 s7
 B qwen-hip turbo ctx=0 decode_q6p=0 s4
@@ -373,6 +380,7 @@ B qwen-cuda turbo expert_fast=1 s7
 B qwen-cuda turbo mtp_defer_prompt=1 s0
 B qwen-hip turbo ctx=1 qsa_budget=1536 s0
 B qwen-hip turbo ctx=1 moe_route_bf16=1 s0
+B qwen-hip turbo ctx=1 cohort_exact_batch=1 s7
 B qwen-hip turbo ctx=1 moe_route_prune=off s4
 B qwen-hip turbo ctx=1 gdn_fp16_chunk=1 s0
 B qwen-hip turbo ctx=1 decode_q6p=0 s4
@@ -401,6 +409,7 @@ B qwen-cuda turbo expert_fast=1 s7
 B qwen-cuda turbo mtp_defer_prompt=1 s0
 B qwen-hip turbo ctx=4096 qsa_budget=1536 s0
 B qwen-hip turbo ctx=4096 moe_route_bf16=1 s0
+B qwen-hip turbo ctx=4096 cohort_exact_batch=1 s7
 B qwen-hip turbo ctx=4096 moe_route_prune=cap9 s0
 B qwen-hip turbo ctx=4096 gdn_fp16_chunk=1 s0
 B qwen-hip turbo ctx=4096 decode_q6p=0 s4
@@ -429,6 +438,7 @@ B qwen-cuda turbo expert_fast=1 s7
 B qwen-cuda turbo mtp_defer_prompt=1 s0
 B qwen-hip turbo ctx=8192 qsa_budget=1536 s0
 B qwen-hip turbo ctx=8192 moe_route_bf16=1 s0
+B qwen-hip turbo ctx=8192 cohort_exact_batch=1 s7
 B qwen-hip turbo ctx=8192 moe_route_prune=cap9 s0
 B qwen-hip turbo ctx=8192 gdn_fp16_chunk=1 s0
 B qwen-hip turbo ctx=8192 decode_q6p=0 s4
@@ -457,6 +467,7 @@ B qwen-cuda turbo expert_fast=1 s7
 B qwen-cuda turbo mtp_defer_prompt=1 s0
 B qwen-hip turbo ctx=8193 qsa_budget=1536 s7
 B qwen-hip turbo ctx=8193 moe_route_bf16=1 s7
+B qwen-hip turbo ctx=8193 cohort_exact_batch=1 s7
 B qwen-hip turbo ctx=8193 moe_route_prune=cap9 s0
 B qwen-hip turbo ctx=8193 gdn_fp16_chunk=1 s7
 B qwen-hip turbo ctx=8193 decode_q6p=0 s4
@@ -485,6 +496,7 @@ B qwen-cuda turbo expert_fast=1 s7
 B qwen-cuda turbo mtp_defer_prompt=1 s0
 B qwen-hip turbo ctx=32768 qsa_budget=1536 s7
 B qwen-hip turbo ctx=32768 moe_route_bf16=1 s7
+B qwen-hip turbo ctx=32768 cohort_exact_batch=1 s7
 B qwen-hip turbo ctx=32768 moe_route_prune=cap9 s0
 B qwen-hip turbo ctx=32768 gdn_fp16_chunk=1 s7
 B qwen-hip turbo ctx=32768 decode_q6p=0 s4

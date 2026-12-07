@@ -99,7 +99,7 @@ void product() {
             const bool provisional = profile == pr::Name::fast;
             // Fast applies the runnable GDN chunk row as provisional, with or without permission.
             const bool gdn = provisional;
-            check(exported.size() == (provisional ? (gdn ? 6U : 4U) : 2U),
+            check(exported.size() == (provisional ? (gdn ? 8U : 6U) : 2U),
                 "provisional runnable rows and provenance export without permission (EXACT and quality export the HC output WMMA off value)");
             check(provisional || exported.at("STRIX_PREFILL_HC_OUTPUT_WMMA") == "0", "EXACT switches the HC output WMMA off");
             if (gdn) check(exported.at("STRIX_QPF2K_GDN_FP16_CHUNK") == "1" &&
@@ -108,16 +108,21 @@ void product() {
                 check(exported.at("STRIX_QPF2K_MOE_ROUTE_BF16") == "1", "fast exports BF16 storage without permission");
                 check(exported.at("STRIX_QWEN_PROFILE_OWNED_moe_route_bf16") == "fast:provisional:1",
                     "fast exports distinct provisional provenance without permission");
+                check(exported.at("STRIX_COHORT_EXACT_BATCH") == "1" &&
+                    exported.at("STRIX_QWEN_PROFILE_OWNED_cohort_exact_batch") == "fast:provisional:1",
+                    "fast runs the served cohort union over non-A8 packs (CLI and HTTP share the export)");
+            } else {
+                check(!exported.contains("STRIX_COHORT_EXACT_BATCH"), "EXACT and quality leave the cohort union opt-in");
             }
-            check(r.qualification() == (provisional ? "qualification in progress: qsa_budget,moe_route_bf16,gdn_fp16_chunk" : "qualified"), "qualification names applied provisional rows");
-            check(r.entries.size() == (profile == pr::Name::fast ? 6U : 2U) + kHeldRows,
+            check(r.qualification() == (provisional ? "qualification in progress: qsa_budget,moe_route_bf16,cohort_exact_batch,gdn_fp16_chunk" : "qualified"), "qualification names applied provisional rows");
+            check(r.entries.size() == (profile == pr::Name::fast ? 7U : 2U) + kHeldRows,
                 "fast carries the product rows; EXACT and quality only the FP16 prefill off rows (plus the incumbent-held rows)");
             const auto json = strix::serve::parse_json_unique(r.json());
             check(json.find("profile")->as_string() == pr::name(profile), "JSON profile name");
             check(json.find("unqualified")->size() == 0U, "provisional is distinct from unqualified rows");
-            check(json.find("provisional")->size() == (provisional ? 3U : 0U) &&
+            check(json.find("provisional")->size() == (provisional ? 4U : 0U) &&
                 (!provisional || json.find("provisional")->as_array()[0].as_string() == "qsa_budget"), "JSON provisional list");
-            check(json.find("pending")->size() == r.entries.size() - (provisional ? 4U : 2U) - (gdn ? 1U : 0U) - kHeldRows, "JSON pending rows");
+            check(json.find("pending")->size() == r.entries.size() - (provisional ? 5U : 2U) - (gdn ? 1U : 0U) - kHeldRows, "JSON pending rows");
             for (const auto& entry : r.entries) {
                 if (held_at_incumbent(entry.lever->name)) {
                     check(entry.status == pr::Status::builtin && entry.value == entry.lever->builtin, "held rows keep the incumbent");
@@ -130,6 +135,8 @@ void product() {
                         "JSON retains honest source text");
                 } else if (provisional && entry.lever->name == "qsa_budget") {
                     check(entry.status == pr::Status::provisional && entry.value == "1536", "provisional QSA budget applies");
+                } else if (provisional && entry.lever->name == "cohort_exact_batch") {
+                    check(entry.status == pr::Status::provisional && entry.value == "1", "provisional cohort union applies");
                 } else if (gdn && entry.lever->name == "gdn_fp16_chunk") {
                     check(entry.status == pr::Status::provisional && entry.value == "1", "provisional GDN chunk row applies");
                 } else if (entry.lever->name == "prefill_f16wmma" || entry.lever->name == "hc_output_wmma") {
@@ -169,12 +176,13 @@ void product() {
             "default and quality leave every lever alone except the FP16 WMMA prefill rows, which they switch off");
         check((exact_off ? lever.ready[1] && lever.value[1] == lever.builtin : !lever.ready[1]) && lever.runnable[1] == (lever.name == "qsa_budget" || lever.name == "moe_route_bf16" || lever.name == "gdn_fp16_chunk" ||
                 lever.name == "moe_route_prune" || lever.name == "decode_q6p" || lever.name == "moe_decode_dot2" ||
-                lever.name == "decode_f32_residual" || lever.name == "qsa_decode_split_k" ||
+                lever.name == "decode_f32_residual" || lever.name == "qsa_decode_split_k" || lever.name == "cohort_exact_batch" ||
                 lever.name == "q8_bf16" || lever.name == "moe_bf16_code" || lever.name == "hc_inject_norm" ||
                 lever.name == "hc_down_i8" || lever.name == "q8_decode_layout" || lever.name == "decode_iu4" || exact_off),
             "FAST table lists runnable prefill and decode candidates: " + std::string(lever.name));
         check(!lever.provisional[0] && !lever.provisional[2] &&
-            lever.provisional[1] == (lever.name == "qsa_budget" || lever.name == "moe_route_bf16" || lever.name == "gdn_fp16_chunk"),
+            lever.provisional[1] == (lever.name == "qsa_budget" || lever.name == "moe_route_bf16" || lever.name == "gdn_fp16_chunk" ||
+                lever.name == "cohort_exact_batch"),
             "fast QSA budget, MoE route storage and the GDN chunk route are provisional");
         if (lever.env.empty() || lever.value[1].empty()) continue;  // an optional lever in no profile has no fast value to export
         Env env{{std::string(lever.env), std::string(lever.value[1])}};
@@ -187,7 +195,7 @@ void product() {
         check(off.find(lever.name)->status == pr::Status::off, "explicit env off wins");
         if (lever.name == "moe_route_bf16") {
             // The provisional GDN chunk row stays applied.
-            check(off.qualification() == "qualification in progress: qsa_budget,gdn_fp16_chunk", "explicit off removes MoE provisional qualification");
+            check(off.qualification() == "qualification in progress: qsa_budget,cohort_exact_batch,gdn_fp16_chunk", "explicit off removes MoE provisional qualification");
             unsigned writes = 0;
             pr::apply(off, [&](const char* key, const char*) {
                 writes += std::string_view(key).find("MOE_ROUTE_BF16") != std::string_view::npos ||
@@ -492,9 +500,9 @@ void native_switch_and_yarn() {
         check(row->status == (on ? pr::Status::explicit_cli : pr::Status::off) && row->value == (on ? "1" : "0"), "native CLI wins over profile");
         unsigned writes = 0;
         pr::apply(o.product_profile, [&](const char*, const char*) { ++writes; return true; });
-        // Fast also exports the provisional GDN chunk row (switch + provenance).
-        check(writes == 4U, "native CLI retains optional field while other profile rows export");
-        const std::string expected = std::string("qualification in progress: qsa_budget,gdn_fp16_chunk") +
+        // Fast also exports the provisional GDN chunk and cohort union rows (switch + provenance each).
+        check(writes == 6U, "native CLI retains optional field while other profile rows export");
+        const std::string expected = std::string("qualification in progress: qsa_budget,cohort_exact_batch,gdn_fp16_chunk") +
             (on ? "; unqualified: moe_route_bf16" : "");
         check(o.product_profile.qualification() == expected,
             "the native override retains its source and stamps explicitly enabled unqualified arithmetic");
@@ -504,10 +512,13 @@ void native_switch_and_yarn() {
         std::vector<std::string> in_regime{"decoder","model.gguf","1","--profile","fast","--prefill-moe-route-bf16",value};
         if (allow) in_regime.push_back("--allow-pending");
         check(parse(std::move(in_regime)).product_profile.qualification() ==
-                (on ? "unqualified: moe_route_bf16" : "qualified"),
+                (on ? "qualification in progress: cohort_exact_batch; unqualified: moe_route_bf16" :
+                      "qualification in progress: cohort_exact_batch"),
             "only the explicit opt-in is unqualified inside the automatic bundle's band");
     }
-    check(parse({"decoder","model.gguf","1","--profile","fast"}).product_profile.qualification() == "qualified",
+    // In band the ledger qualifies the automatic prefill bundle; the served cohort union row stays provisional.
+    check(parse({"decoder","model.gguf","1","--profile","fast"}).product_profile.qualification() ==
+              "qualification in progress: cohort_exact_batch",
         "the automatic FAST bundle retains its in-band qualification");
     refuses([] { (void)parse({"decoder","model.gguf","1","--prefill-moe-route-bf16","maybe"}); }, "requires on or off");
     refuses([] { (void)parse({"decoder","model.gguf","1","--prefill-moe-route-bf16","on","--prefill-moe-route-bf16","off"}); }, "once");
@@ -544,7 +555,7 @@ void native_switch_and_yarn() {
     pr::Inputs inputs{{}, lookup(env), false};
     env["STRIX_QWEN_PROFILE_ALLOW_PENDING"] = "1";
     auto r = pr::resolve(pr::Name::fast, inputs);
-    check(r.qualification() == "qualification in progress: qsa_budget,moe_route_bf16,gdn_fp16_chunk",
+    check(r.qualification() == "qualification in progress: qsa_budget,moe_route_bf16,cohort_exact_batch,gdn_fp16_chunk",
         "allow-pending alias preserves provisional status");
     pr::apply(r, [&](const char* key, const char* value) { env[key] = value; return true; });
     check(env.at("STRIX_QPF2K_GDN_FP16_CHUNK") == "1", "fast applies the GDN chunk row");
@@ -557,7 +568,7 @@ void native_switch_and_yarn() {
     {
         const auto again = pr::resolve(pr::Name::fast, inputs);
         const auto *a = again.find("moe_route_bf16"), *b = r.find("moe_route_bf16");
-        check(a->status == b->status && a->value == b->value && again.qualification() == "qualification in progress: qsa_budget,moe_route_bf16,gdn_fp16_chunk",
+        check(a->status == b->status && a->value == b->value && again.qualification() == "qualification in progress: qsa_budget,moe_route_bf16,cohort_exact_batch,gdn_fp16_chunk",
             "MoE route BF16 provenance re-resolves identically");
     }
     env["STRIX_QPF2K_MOE_ROUTE_BF16"] = "0";
@@ -576,9 +587,10 @@ void declined_provenance() {
     const auto erase = [&](const char* key) { env.erase(key); return true; };
     pr::withdraw_declined(got.options.product_profile, lookup(env), erase);
     pr::apply(got.options.product_profile, [&](const char* key, const char* value) { env[key] = value; return true; });
-    check(env.size() == 4 && env.at("STRIX_QPF2K_QSA_BUDGET") == "1536" &&
+    check(env.size() == 6 && env.at("STRIX_QPF2K_QSA_BUDGET") == "1536" &&
             env.count("STRIX_QWEN_PROFILE_OWNED_qsa_budget") == 1 && env.at("STRIX_QPF2K_GDN_FP16_CHUNK") == "1" &&
-            env.count("STRIX_QWEN_PROFILE_OWNED_gdn_fp16_chunk") == 1,
+            env.count("STRIX_QWEN_PROFILE_OWNED_gdn_fp16_chunk") == 1 && env.at("STRIX_COHORT_EXACT_BATCH") == "1" &&
+            env.count("STRIX_QWEN_PROFILE_OWNED_cohort_exact_batch") == 1,
         "declined inherited proposal and provenance are removed before runtime");
     env.erase("STRIX_QPF2K_QSA_BUDGET");
     env.erase("STRIX_QWEN_PROFILE_OWNED_qsa_budget");

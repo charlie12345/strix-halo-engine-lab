@@ -26,6 +26,8 @@
 #include "strix/spec/mtp/hip_mtp_target_window.hpp"
 #include "strix/hip_ple_launcher.hpp"
 #include "strix/levers.hpp"
+#include "strix/serve/known_window_step_family.hpp"
+#include "strix/serve/step_family_timer_device.hpp"
 #if defined(STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME)
 #include "strix/hip_moe_q4k_a8_known_rows.hpp"
 #endif
@@ -2627,8 +2629,28 @@ struct HipKnownPrefixWindow::Impl {
             };
             std::uint32_t wide_count = 0, wide_moe_count = 0, wide_qsa_count = 0, shared_count = 0, own_count = 0;
             std::map<int, std::uint32_t> own_modes;
+            // Diagnostics, both off by default: STRIX_STEP_FAMILY_TIMER stamps a family boundary on the lead stream (every
+            // owner of the pass runs there) whenever the step family changes; the wide log adds the host time spent
+            // issuing each step mode, so a pass bound by eager issue (issue ms ~ verify ms) is told apart from device work.
+            using IssueClock = std::chrono::steady_clock;
+            std::array<double, 32> issue_ms{};  // by step mode (KnownWindowStepMode values < 32)
+            const auto issue_begin = IssueClock::now();
+            auto stamped = serve::StepFamily::count;
             for (std::size_t i = 0; i < steps; ++i) {
                 const auto& step = lead.serial.execution.steps[i];
+                if (const auto family = serve::known_window_step_family(lead.window.mode[i]); family != stamped) {
+                    serve::step_family(family, lead.scope.stream);
+                    stamped = family;
+                }
+                const auto step_begin = log_call ? IssueClock::now() : issue_begin;
+                struct IssueCharge {
+                    bool on;
+                    double& slot;
+                    IssueClock::time_point begin;
+                    ~IssueCharge() {
+                        if (on) slot += std::chrono::duration<double, std::milli>(IssueClock::now() - begin).count();
+                    }
+                } charge{log_call, issue_ms[static_cast<std::size_t>(lead.window.mode[i]) % issue_ms.size()], step_begin};
                 if (step.op == SerialOp::moe_combine && step.layer) {
                     join_cohort_combine(primaries, members, *step.layer,
                         [](CohortMember& member) -> Impl& { return *member.impl; },
@@ -2700,8 +2722,12 @@ struct HipKnownPrefixWindow::Impl {
                     union_active += tile.union_order->active;
                     union_rows += tile.union_rows;
                 }
-                std::fprintf(stderr, "), wide-moe %u, union active %zu/%zu, tiles %zu, wide-qsa %u\n",
-                    wide_moe_count, union_active, union_rows, tiles.size(), wide_qsa_count);
+                std::fprintf(stderr, "), wide-moe %u, union active %zu/%zu, tiles %zu, wide-qsa %u, issue_ms %.3f (by mode",
+                    wide_moe_count, union_active, union_rows, tiles.size(), wide_qsa_count,
+                    std::chrono::duration<double, std::milli>(IssueClock::now() - issue_begin).count());
+                for (std::size_t mode = 0; mode < issue_ms.size(); ++mode)
+                    if (issue_ms[mode] > 0.0) std::fprintf(stderr, " %zu:%.3f", mode, issue_ms[mode]);
+                std::fprintf(stderr, ")\n");
             }
             // STRIX_SERVE_CYCLE_PACK: every owner of the cycle runs on the lead stream (checked at launch), so the
             // records each owner's complete() reads with its own copy and fence are gathered by one kernel and

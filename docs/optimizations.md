@@ -892,7 +892,7 @@ and nonblocking. See the
 
 ### Compact QSA projection inputs
 
-**Engine:** `qwen` (HIP). **Control:** `STRIX_QPF2K_COMPACT_INPUTS`. **Default:** `0` in every tier pending native checks.
+**Engine:** `qwen` (HIP). **Control:** `STRIX_QPF2K_COMPACT_INPUTS=1`. **Default:** `0` in every tier. The Qwen4 EXACT check at 96 and 1K rows matched logits and tokens with fused append traced.
 
 HIP builds include the FP32 and BF16 kernel forms. The row and tiled input
 projection sites select storage through a trait. The runtime reports
@@ -902,13 +902,13 @@ Set `1` before startup to store the already BF16-rounded Q/gate, K and V in
 BF16 for eligible full-T score-ring workspaces. Readers widen the same bits.
 The calculated workspace saving is 208 MiB at T8192 for the Flash Next fixture.
 `0` restores the FP32 containers. CLI and HTTP report the switch through the
-shared profile resolver. Native bit identity and timing are pending.
+shared profile resolver. Integrated identity and timing remain pending.
 
 **Tier ·** EXACT schedule. **Evidence ·** pending integrated run.
 
 ### Fused QSA norm, RoPE and KV append
 
-**Engine:** `qwen` (HIP). **Control:** `STRIX_QSA_NORM_APPEND`. **Default:** `0` in every tier pending native checks.
+**Engine:** `qwen` (HIP). **Control:** `STRIX_QSA_NORM_APPEND=1`. **Default:** `0` in every tier. The Qwen4 EXACT check at 96 and 1K rows matched logits and tokens with the fused kernel traced.
 
 Set `1` before startup to combine the wave norm, the raw index key store
 and KV append on admitted direct and batched prefill groups with BF16 KV. The

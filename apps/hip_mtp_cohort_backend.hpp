@@ -186,6 +186,13 @@ public:
         return runner_.lane(lane).pending.predicted_token();
     }
 
+    // EXACT routes keep the configured cohort step (the incumbent 16-row / per-lane order): the owner-width step plan
+    // (cohort_plan_step_rows) changes the served EXACT cycle digests, so it runs on FAST / TURBO only until the wide
+    // pass is proven bitwise.
+    void keep_configured_step(bool keep) noexcept {
+        if (keep) wide_rows_complete_ = true;
+    }
+
     // Sampled requests (serve::CohortBackend::bind_sampler): the decoder's sampler becomes the slot's request sampler,
     // as the batched route's own admission sets it. The engine then draws on the device exactly as that route does:
     // the prompt's final row through the tiled prompt's final sampler, every verify window through the window

@@ -275,6 +275,12 @@ slot. Paged attention currently uses eager resident launches.
   The server and the command line bind the set through one function
   (`bind_mini_serve_preset`); `strix-inkling-serve-preset-parity-tests` checks
   that both give the same members, K/V request, paging, writer and refusal.
+- `STRIX_INK_TENSOR_HEAD=w8a8-short` is a CUDA FAST/TURBO trial for the INT8
+  head. It quantizes activations to INT8 for 1–8 live score rows, including
+  solo speculative verification, and follows `STRIX_INK_TENSOR_HEAD=1` above
+  eight rows. Use `1` for the tier's usual head policy, `w8a8` to force W8A8
+  at every width, or `0` to disable the tensor head. The trial awaits a
+  same-device timing receipt and Gate v2 qualification.
 - Decode and verify attention on HIP gfx1151 under FAST (and plain TURBO, which nests it) uses the row-invariant
   BQ16 WMMA window `attn.hip.decode-wmma-bq16-window@1` (`STRIX_HIP_DECODE_WMMA=window`): every row reduces as a
   one-row tile, so its bits do not depend on the window, the pass width or its neighbours. Gate v2 FAST PASS (replay

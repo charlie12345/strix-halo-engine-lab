@@ -1129,7 +1129,7 @@ bool ResidentDecoder<Binding>::forward_slots_mixed(const serve::MixedForwardBatc
             !project_tensor_head(input, pass.scores, scores, static_cast<unsigned>(kLogitPitch), true)) {
             for (unsigned row = 0U; row < pass.scores; ++row)
                 project_head(input + std::size_t{row} * Model::hidden_width,
-                    scores.subspan(std::size_t{row} * kLogitPitch, Model::output_vocabulary), true);
+                    scores.subspan(std::size_t{row} * kLogitPitch, Model::output_vocabulary), true, 1U, pass.scores);
         }
         if (!screened && !lanes_screened && !verify_screened)
             greedy_.enqueue_rows(scores, pass.scores, kLogitPitch, stream_.get());
@@ -1236,7 +1236,8 @@ void ResidentDecoder<Binding>::prefill_group_chunks(std::span<const serve::Cohor
     // The prompt head is the lone prefill's: pick_next on the call's last row, no host scores, kind prefill.
     const auto heads = static_cast<unsigned>(scored);
     const bool screened = screen_matches(ResidentAppendKind::prefill, Model::group_solo_rows + 1U) &&
-        resident_screened_pick(screen_.has_value() && head_policy().screen_matches(1U), true, false, false);
+        resident_screened_pick(screen_.has_value() && head_policy().screen_matches(1U, head_policy().short_w8a8(heads)),
+                               true, false, false);
     const bool pinned = resident_prefill_pinned();
     const bool batch_screened = whole_group && (sliced_prefill_group_ || pinned) && screened &&
         head_policy().screen_matches(heads) && scored <= screen_->max_lanes();
@@ -1310,7 +1311,7 @@ void ResidentDecoder<Binding>::prefill_group_chunks(std::span<const serve::Cohor
             } else {
                 const auto row_scores = logits_.span().subspan(
                     ::strix::head::logit_row_offset(static_cast<unsigned>(m), kLogitPitch), Model::output_vocabulary);
-                project_head(input, row_scores, true);
+                project_head(input, row_scores, true, 1U, heads);
                 if (batch_reply) continue;
                 greedy_.enqueue(row_scores, stream_.get());
             }
@@ -2238,11 +2239,14 @@ void ResidentDecoder<Binding>::decode_cohort(std::span<const unsigned> slots, st
     const bool may_screen = screen_ && head_.reason == HeadReason::lever;
     const bool padded_tensor_head = tensor_head_w8a8(width) &&
         !(cohort_policy_.stable_decode_epilogue ? may_screen : lanes_screened);
-    // When the head can run in a padded bucket, the live rows must choose the same activation class.
-    assert(warming || !padded_tensor_head || rows == width || !cohort_policy_.stable_decode_epilogue ||
-           !cohort_policy_.capture_padded_output || tensor_head_w8a8(rows));
-    const auto key = cohort_policy_.decode_key(rows, width, padded_tensor_head, lanes_screened, reads_scores,
-                                               backend_.lowbit_chunk(), batched_reply);
+    auto graph_policy = cohort_policy_;
+    // Keep forward replay when padding would cross the head activation boundary. Score the live rows afterwards.
+    if (head_policy().short_w8a8(rows) != head_policy().short_w8a8(width))
+        graph_policy.capture_output = false;
+    assert(warming || !padded_tensor_head || rows == width || !graph_policy.stable_decode_epilogue ||
+           !graph_policy.capture_output || !graph_policy.capture_padded_output || tensor_head_w8a8(rows));
+    const auto key = graph_policy.decode_key(rows, width, padded_tensor_head, lanes_screened, reads_scores,
+                                             backend_.lowbit_chunk(), batched_reply);
     const bool capture_output = key.capture_output;
     const bool device_graph_reply = capture_output && decode_step_.graphs;
     const bool score_variant = cohort_policy_.stable_decode_epilogue && reads_scores;
@@ -2556,7 +2560,7 @@ void ResidentDecoder<Binding>::project_cuda_cohort_scores(const float* input, un
     }
     for (unsigned row = 0; row < rows; ++row)
         project_head(input + std::size_t{row} * Model::hidden_width,
-                     logits.subspan(::strix::head::logit_row_offset(row, kLogitPitch), Model::output_vocabulary), true);
+                     logits.subspan(::strix::head::logit_row_offset(row, kLogitPitch), Model::output_vocabulary), true, 1U, rows);
     note_resident_head(ResidentHeadPath::per_row, rows, rows);
 }
 #endif
@@ -2585,17 +2589,20 @@ void ResidentDecoder<Binding>::project_resident_verify_head(const float* input, 
     }
     for (unsigned row = 0U; row < rows; ++row)
         project_head(input + std::size_t{row} * Model::hidden_width,
-                     scores.subspan(row * kLogitPitch, Model::output_vocabulary), true);
+                     scores.subspan(row * kLogitPitch, Model::output_vocabulary), true, 1U, rows);
 }
 #endif
 
 template <class Binding>
-void ResidentDecoder<Binding>::project_head(const float* input, std::span<float> row_scores, bool softcap, unsigned rows) {
+void ResidentDecoder<Binding>::project_head(const float* input, std::span<float> row_scores, bool softcap,
+                                            unsigned rows, unsigned score_rows) {
     const HeadFamilySpan<decltype(stream_.get())> head_span(stream_.get());
     const auto stream = stream_.get();
     if (rows == 0U || (softcap && rows != 1U) || row_scores.size() / Model::output_vocabulary < rows)
         throw std::invalid_argument("invalid head projection rows");
-    if (project_tensor_head(input, rows, row_scores, Model::output_vocabulary, softcap)) return;
+    // A wide score pass can fall back to individual launches. Keep its original score height for the short override.
+    const bool allow_short_w8a8 = score_rows == 0U || head_policy().short_w8a8(score_rows);
+    if (project_tensor_head(input, rows, row_scores, Model::output_vocabulary, softcap, true, allow_short_w8a8)) return;
     if (weights_.compact_head_bound() && backend_.compact_weight_format() == ResidentCompactWeights::all) {
         const auto& head = weights_.compact_head();
         if (softcap) {
@@ -2793,7 +2800,7 @@ unsigned ResidentDecoder<Binding>::append(AppendState& state, std::span<const un
                     }
                     const auto row_scores = scores.subspan(
                         ::strix::head::logit_row_offset(multi_pick ? static_cast<unsigned>(row) : 0U, kLogitPitch), Model::output_vocabulary);
-                    if (!rows_head) project_head(input, row_scores, true);
+                    if (!rows_head) project_head(input, row_scores, true, 1U, head_rows);
                     if (pick_next && !multi_pick) greedy.enqueue(row_scores, stream_.get(), !device_only);
                     if (!decode_step && !window && !host_logits.empty())
                         device::native::copy(staged_logits_.get() + row * Model::output_vocabulary, row_scores.data(),

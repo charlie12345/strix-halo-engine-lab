@@ -502,16 +502,45 @@ void cuda_head_all_rows_switch() {
     using Choice = strix::serve::ResidentHeadChoice;
     constexpr profile::TensorWeights formats{.head = lp::TensorWeight::int8_row};
     constexpr profile::TensorWeightLevers levers{"head", "attention", "drafter", "a8"};
-    constexpr auto lever = profile::tensor_weight_lever("head", "TEST_HEAD", lp::kTensorCudaW8AttentionIdentity, {});
-    const auto resolve = [&](profile::Name name, bool hip) {
+    constexpr auto lever = profile::tensor_head_lever("head", "TEST_HEAD", lp::kTensorCudaW8AttentionIdentity,
+                                                       strix::serve::kResidentFixedInt8HeadIdentity, {});
+    const auto resolve = [&](profile::Name name, bool hip, std::string_view value = "1") {
         profile::Resolution tier;
         tier.profile = name;
         auto& head = tier.entries.emplace_back();
         head.lever = &lever;
-        head.value = "1";
+        head.value = value;
         return profile::resolve_tensor_weights(tier, levers, formats, hip);
     };
+    const auto check_short = [&](profile::Name tier) {
+        const auto incumbent = resolve(tier, false).head_policy();
+        const auto fixed = resolve(tier, false, profile::kFixedInt8HeadValue).head_policy();
+        const auto trial = resolve(tier, false, profile::kShortInt8HeadValue).head_policy();
+        require(trial.short_w8a8_rows() == 8U && trial.retain_bf16() == incumbent.retain_bf16() &&
+                trial.workspace_rows(512U) == incumbent.workspace_rows(512U), "short W8A8 retains the incumbent plan");
+        for (unsigned rows = 0U; rows <= 512U; ++rows) {
+            const bool narrow = rows >= 1U && rows <= 8U;
+            require(trial.choose(rows) == (narrow ? fixed.choose(rows) : incumbent.choose(rows)),
+                    "only live rows 1..8 use the short override");
+            require(trial.choose(rows, false) == incumbent.choose(rows), "wide serial fallback keeps incumbent");
+            require(trial.screen_matches(rows) == (!narrow && incumbent.screen_matches(rows)),
+                    "screen admission follows score width");
+        }
+        require(trial.screen_matches(1U, false) == incumbent.screen_matches(1U),
+                "physical single row from a wide pass keeps incumbent screen admission");
+    };
     set_head_all_rows(nullptr);
+    check_short(profile::Name::fast);
+    check_short(profile::Name::turbo);
+    for (const auto& [tier, hip] : {std::pair{profile::Name::standard, false}, std::pair{profile::Name::fast, true}}) {
+        bool rejected = false;
+        try {
+            (void)resolve(tier, hip, profile::kShortInt8HeadValue);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        require(rejected, "short W8A8 requires CUDA FAST or TURBO");
+    }
     const auto fast = resolve(profile::Name::fast, false);
     require(fast.head_activation == lp::TensorActivationPolicy::fixed_bf16 && !fast.cuda_head_all_rows,
             "FAST CUDA default keeps the fixed A16 head");
@@ -528,6 +557,7 @@ void cuda_head_all_rows_switch() {
     const auto hip_on = resolve(profile::Name::fast, true);
     require(!hip_on.cuda_head_all_rows && !hip_on.cuda_head_activation8, "the switch is CUDA only");
     set_head_all_rows("0");
+    check_short(profile::Name::turbo);
     const auto turbo_off = resolve(profile::Name::turbo, false);
     require(!turbo_off.cuda_head_all_rows, "TURBO takes =0");
     set_head_all_rows(nullptr);

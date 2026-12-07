@@ -1785,10 +1785,12 @@ public:
             : !Backend::kBackendHip && !row_split ? "CUDA requires admitted resident row-split attention"
             : !Backend::kBackendHip && shaped && !decode_step_.allows_shaped_round()
                 ? "CUDA shaped round requires graphs and drafting"
-            : !Backend::kBackendHip && shaped && (!has_tensor_head() || !head_policy().supports_wide_round(true))
+            : !Backend::kBackendHip && shaped && (!has_tensor_head() || head_policy().short_int8 ||
+                !head_policy().supports_wide_round(true))
                 ? "CUDA shaped round requires a fixed or all-rows INT8 tensor head"
             : !Backend::kBackendHip && !shaped &&
-                (!has_tensor_head() || !head_policy().supports_wide_round(false) || !decode_step_.wide_verify_identity(true))
+                (!has_tensor_head() || head_policy().short_int8 || !head_policy().supports_wide_round(false) ||
+                 !decode_step_.wide_verify_identity(true))
                 ? "CUDA requires the fixed resident step and a fixed tensor head"
             : nullptr;
         if (reason) {
@@ -2592,7 +2594,8 @@ private:
              tensor_weights_->head->activation(rows) != lowprec::TensorActivation::bf16);
     }
 
-    void note_resident_head(ResidentHeadPath path, unsigned rows, unsigned batches) {
+    void note_resident_head(ResidentHeadPath path, unsigned rows, unsigned batches,
+                            const char* activation = "") {
 #if defined(__HIPCC__)
         const unsigned min_rows = has_w6_head() ? 1U : kLegacyResidentScreenRows + 1U;
 #else
@@ -2604,21 +2607,27 @@ private:
         auto& seen = reported_head_rows_[index];
         if (seen.test(rows - 1U)) return;
         seen.set(rows - 1U);
-        std::fprintf(stderr, "strix-resident-head/v1 model=%s backend=%s path=%s rows=%u batches=%u\n",
-                     Model::short_name, Model::backend_kind.data(), kResidentHeadPaths[index], rows, batches);
+        std::fprintf(stderr, "strix-resident-head/v1 model=%s backend=%s path=%s rows=%u batches=%u%s\n",
+                     Model::short_name, Model::backend_kind.data(), kResidentHeadPaths[index], rows, batches, activation);
     }
 
     bool project_tensor_head(const float* input, unsigned rows, std::span<float> output,
-                             unsigned pitch, bool softcap, bool report = true) {
-        if (!tensor_head_preferred(rows)) return false;
+                             unsigned pitch, bool softcap, bool report = true, bool allow_short_w8a8 = true) {
+        if (head_policy().choose(rows, allow_short_w8a8) == ResidentHeadChoice::incumbent) return false;
+        const bool short_w8a8 = allow_short_w8a8 && head_policy().short_w8a8(rows);
         if (output.size() < ::strix::head::logit_rows_elements(rows, Model::output_vocabulary, pitch))
             throw std::invalid_argument("invalid tensor head output extent");
         backend_.check(tensor_weights_->head->project(input, rows, output.data(), pitch,
             softcap ? lowprec::TensorEpilogue::bf16_softcap : lowprec::TensorEpilogue::raw,
-            tensor_weights_->workspaces->head, stream_.get(), Model::logit_softcap));
-        if (softcap && report)
-            note_resident_head(ResidentHeadPath::tensor, rows, resident_head_batches(
-                rows, lowprec::tensor_projection_chunk_rows(tensor_weights_->head->activation(rows))));
+            tensor_weights_->workspaces->head, stream_.get(), Model::logit_softcap, short_w8a8));
+        if (softcap && report) {
+            const auto activation = short_w8a8
+                ? lowprec::TensorActivation::int8_row : tensor_weights_->head->activation(rows);
+            note_resident_head(ResidentHeadPath::tensor, rows,
+                resident_head_batches(rows, lowprec::tensor_projection_chunk_rows(activation)),
+                short_w8a8 ? " activation=w8a8-short" :
+                activation == lowprec::TensorActivation::bf16 ? " activation=bf16" : " activation=a8");
+        }
         return true;
     }
 
@@ -2721,7 +2730,8 @@ private:
 #endif
 
     // `rows` consecutive input rows (rows > 1 only without the softcap) into rows x vocabulary scores.
-    void project_head(const float* input, std::span<float> row_scores, bool softcap, unsigned rows = 1U);
+    void project_head(const float* input, std::span<float> row_scores, bool softcap, unsigned rows = 1U,
+                      unsigned score_rows = 0U);
 
     void reserve_staged_logits(std::size_t elements) {
         if (elements <= staged_logits_size_) return;
@@ -2815,7 +2825,8 @@ private:
         if (!try_project_batched_head(pending.input, pending.rows, scores)) {
             for (unsigned row = 0; row < pending.rows; ++row)
                 project_head(pending.input + std::size_t{row} * Model::hidden_width,
-                             scores.subspan(::strix::head::logit_row_offset(row, kLogitPitch), Model::output_vocabulary), true);
+                             scores.subspan(::strix::head::logit_row_offset(row, kLogitPitch), Model::output_vocabulary),
+                             true, 1U, pending.rows);
         }
         pending_scores_ = {};
     }

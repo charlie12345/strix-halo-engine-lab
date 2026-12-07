@@ -2,6 +2,7 @@
 
 #include "strix/core/rows.hpp"
 #include "strix/engine_profile.hpp"
+#include "strix/exec/descriptor.hpp"
 #include "strix/logit_rows.hpp"
 #include "strix/lowprec/tensor_projection.hpp"
 
@@ -20,11 +21,14 @@ inline constexpr std::string_view kResidentCudaFixedA16HeadIdentity = "resident-
 
 inline constexpr std::string_view kResidentFixedInt8HeadIdentity = "resident-int8-head-cuda-fixed-w8a8@1";
 
+inline constexpr std::string_view kResidentShortInt8HeadIdentity = "resident-int8-head-cuda-w8a8-short@1";
+
 // The receipt identity of a bound resident head image: an INT8 row head names its activation policy (fixed INT8,
 // fixed A16 or the row-banded wide W8A8), else the wide BF16 head or the incumbent.
 [[nodiscard]] constexpr std::string_view resident_head_identity(lowprec::TensorWeight head,
-    lowprec::TensorActivationPolicy activation, bool wide_bf16) noexcept {
+    lowprec::TensorActivationPolicy activation, bool wide_bf16, bool short_int8 = false) noexcept {
     if (head == lowprec::TensorWeight::int8_row) {
+        if (short_int8) return kResidentShortInt8HeadIdentity;
         if (activation == lowprec::TensorActivationPolicy::fixed_int8) return kResidentFixedInt8HeadIdentity;
         if (activation == lowprec::TensorActivationPolicy::fixed_bf16) return kResidentCudaFixedA16HeadIdentity;
         return kResidentInt8HeadIdentity;
@@ -41,6 +45,16 @@ struct ResidentHeadPolicy {
     bool cuda_int8{};
     bool all_rows{};
     lowprec::TensorActivationPolicy activation{};
+    bool short_int8{};
+
+    // The short trial covers the score height of a solo speculative verify.
+    [[nodiscard]] constexpr unsigned short_w8a8_rows() const noexcept {
+        return short_int8 && weight == lowprec::TensorWeight::int8_row ? exec::kResidentDraftVerifyRows : 0U;
+    }
+
+    [[nodiscard]] constexpr bool short_w8a8(unsigned rows) const noexcept {
+        return rows != 0U && rows <= short_w8a8_rows();
+    }
 
     [[nodiscard]] constexpr bool fixed_int8() const noexcept {
         return weight == lowprec::TensorWeight::int8_row && activation != lowprec::TensorActivationPolicy::by_rows;
@@ -64,9 +78,10 @@ struct ResidentHeadPolicy {
         return weight != lowprec::TensorWeight::bf16 && !retain_bf16() && !fixed_int8();
     }
 
-    [[nodiscard]] constexpr ResidentHeadChoice choose(unsigned rows) const noexcept {
+    [[nodiscard]] constexpr ResidentHeadChoice choose(unsigned rows, bool allow_short_w8a8 = true) const noexcept {
         using enum ResidentHeadChoice;
         if (rows == 0U || weight == lowprec::TensorWeight::bf16) return incumbent;
+        if (allow_short_w8a8 && short_w8a8(rows)) return w8a8;
         if (fixed_int8()) return activation == lowprec::TensorActivationPolicy::fixed_int8 ? w8a8 : w8a16;
         if (!banded_cuda()) return tensor;
         switch (lowprec::tensor_cuda_row_weight_route(lowprec::CudaRowWeightRole::head, rows, all_rows)) {
@@ -98,8 +113,9 @@ struct ResidentHeadPolicy {
         return retain_bf16() && rows > lowprec::kTensorCudaHeadW8A8MaxRows;
     }
 
-    [[nodiscard]] constexpr bool screen_matches(unsigned rows) const noexcept {
-        return rows != 0U && !fixed_int8() && packed_screen() == (choose(rows) != ResidentHeadChoice::incumbent);
+    [[nodiscard]] constexpr bool screen_matches(unsigned rows, bool allow_short_w8a8 = true) const noexcept {
+        return rows != 0U && !fixed_int8() && !(allow_short_w8a8 && short_w8a8(rows)) &&
+            packed_screen() == (choose(rows, allow_short_w8a8) != ResidentHeadChoice::incumbent);
     }
 };
 

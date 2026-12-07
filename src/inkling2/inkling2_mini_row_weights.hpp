@@ -64,7 +64,7 @@ public:
         const auto load = [&](std::string_view name, lowprec::TensorWeight format, unsigned n, unsigned k,
                               unsigned projection_rows, lowprec::TensorSchedule schedule, bool activation8,
                               bool attention_candidate, lowprec::TensorActivationPolicy activation_policy,
-                              tensor_projection::WorkspaceShape& workspace_shape) {
+                              tensor_projection::WorkspaceShape& workspace_shape, unsigned short_w8a8_rows = 0U) {
             const auto full_name = std::string(kMiniTextTensorPrefix) + std::string(name);
             const auto* tensor = source.find(full_name);
             if (!tensor || tensor->wire_dtype != "BF16" || tensor->shape.rank != 2U ||
@@ -79,7 +79,7 @@ public:
             // W6 scale policy from the shared resolver (profile::apply_tensor_w6 -> weight::cuda_w6_post_scale).
             auto image = Image::load(format, device, rows, n, k, stream, activation8, schedule, packed,
                                      attention_candidate, activation_policy, false, false, formats.w6_post_scale,
-                                     formats.w6_register_b && schedule == lowprec::TensorSchedule::w6_tiled_attention);
+                                     formats.w6_register_b && schedule == lowprec::TensorSchedule::w6_tiled_attention, short_w8a8_rows);
             image->include_workspace(workspace_shape, projection_rows);
             band_images += static_cast<unsigned>(formats.w8a8_band && image->bind_w8a8_band(device));
             packed_bytes += image->bytes();
@@ -91,7 +91,7 @@ public:
             head = load("unembed.weight", formats.head, kOutputVocabulary, kHiddenWidth,
                         head_policy.workspace_rows(head_rows),
                         formats.w6_head ? w6_decode : incumbent, formats.head_activation8(),
-                        false, head_policy.activation, scratch.head);
+                        false, head_policy.activation, scratch.head, head_policy.short_w8a8_rows());
         bool native_fp8_attention = false;
         [[maybe_unused]] unsigned register_b_images = 0U;
 #if !defined(__HIPCC__)
@@ -179,7 +179,10 @@ public:
         if (formats.attention_policy().retain_bf16())
             std::cerr << " attention_prefill bf16 attention_decode " << lowprec::kTensorCudaW8AttentionIdentity
                       << " attention_decode_activation " << (native_fp8_attention ? "e4m3" : "bf16");
-        if (const auto identity = head_policy.fixed_identity(); !identity.empty())
+        if (head_policy.short_w8a8_rows() != 0U)
+            std::cerr << " head_identity " << serve::kResidentShortInt8HeadIdentity
+                      << " head_short_w8a8_rows 1-" << head_policy.short_w8a8_rows();
+        else if (const auto identity = head_policy.fixed_identity(); !identity.empty())
             std::cerr << " head_identity " << identity
                       << " head_fused_a16 " << (head && head->fused_w8a16());
 #endif

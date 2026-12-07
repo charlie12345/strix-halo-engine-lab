@@ -26,6 +26,7 @@ struct TensorWeights {
     bool cuda_attention{};
     lowprec::TensorActivationPolicy head_activation{};
     lowprec::TensorActivationPolicy attention_activation{};
+    bool short_int8_head{};
 
     [[nodiscard]] constexpr lowprec::TensorActivationPolicy head_activation_policy() const noexcept {
         return head_activation;
@@ -33,7 +34,7 @@ struct TensorWeights {
 
     [[nodiscard]] constexpr serve::ResidentHeadPolicy head_policy(bool image_bound = true) const noexcept {
         return {image_bound ? head : lowprec::TensorWeight::bf16, cuda_head_activation8, cuda_head_all_rows,
-                head_activation_policy()};
+                head_activation_policy(), short_int8_head};
     }
 
     [[nodiscard]] constexpr bool banded_cuda_head() const noexcept {
@@ -44,7 +45,8 @@ struct TensorWeights {
         return head_policy().retain_bf16();
     }
     [[nodiscard]] bool head_activation8() const noexcept {
-        return head_activation == lowprec::TensorActivationPolicy::fixed_int8 || activation8 || banded_cuda_head();
+        return short_int8_head || head_activation == lowprec::TensorActivationPolicy::fixed_int8 ||
+            activation8 || banded_cuda_head();
     }
 
     [[nodiscard]] constexpr bool attention() const noexcept {
@@ -115,6 +117,7 @@ struct TensorWeightLevers {
 
 inline constexpr std::string_view kFixedInt8HeadValue = "w8a8";
 inline constexpr char kCudaTensorHeadAllRows[] = "STRIX_CUDA_TENSOR_HEAD_ALL_ROWS";
+inline constexpr std::string_view kShortInt8HeadValue = "w8a8-short";
 
 // The W8A8 activation lever. Its TURBO column names the row-band tensor-core body (lossy against FAST: the attention
 // rows above the W8A16 band leave the split-K FP8 producer); FAST keeps value 1. Pending until the TURBO gate v2 and a
@@ -135,6 +138,7 @@ inline constexpr char kCudaTensorHeadAllRows[] = "STRIX_CUDA_TENSOR_HEAD_ALL_ROW
     std::string_view identity, std::string_view fixed_int8_identity, std::span<const LadderRow> bands) {
     auto lever = tensor_weight_lever(name, env, identity, bands);
     lever.identity[2] = {kFixedInt8HeadValue, fixed_int8_identity};
+    lever.identity[3] = {kShortInt8HeadValue, serve::kResidentShortInt8HeadIdentity};
     return lever;
 }
 
@@ -154,9 +158,10 @@ inline constexpr char kCudaTensorHeadAllRows[] = "STRIX_CUDA_TENSOR_HEAD_ALL_ROW
     using enum lowprec::TensorActivationPolicy;
     const auto* head = tier.find(levers.head);
     const bool explicit_w8a8 = head && head->value == kFixedInt8HeadValue;
-    if (explicit_w8a8 && (hip || !lossy || formats.head != int8_row))
-        throw std::invalid_argument("the fixed W8A8 head requires CUDA INT8 weights under FAST or TURBO");
-    if (explicit_w8a8 || selected(levers.head)) out.head = formats.head;
+    out.short_int8_head = head && head->value == kShortInt8HeadValue;
+    if ((explicit_w8a8 || out.short_int8_head) && (hip || !lossy || formats.head != int8_row))
+        throw std::invalid_argument("the W8A8 head requires CUDA INT8 weights under FAST or TURBO");
+    if (explicit_w8a8 || out.short_int8_head || selected(levers.head)) out.head = formats.head;
     // CUDA all-rows INT8 head (W8A16 up to 16 rows, per-row W8A8 above): TURBO default; FAST opt-in until gate v2
     // passes. STRIX_CUDA_TENSOR_HEAD_ALL_ROWS=0/1 wins. Under FAST it replaces the fixed A16 head with the row band.
     const auto* head_all_rows_text = hip ? nullptr : environment(source, kCudaTensorHeadAllRows);

@@ -198,7 +198,7 @@ struct ResidentDecodeStepPlan {
         const auto& tensors = members.tensors;
         // INT8 row heads name their activation policy; a BF16 head names wide / pad-narrow / incumbent.
         const auto head_id = tensors.head == lowprec::TensorWeight::int8_row
-            ? resident_head_identity(tensors.head, tensors.head_activation, tensors.wide_bf16_head)
+            ? resident_head_identity(tensors.head, tensors.head_activation, tensors.wide_bf16_head, tensors.short_int8_head)
             : resident_bf16_head_identity(tensors.wide_bf16_head, tensors.pad_narrow_head);
         const auto fields = std::to_array<std::pair<std::string_view, std::string_view>>({
             {"tier", turbo ? "turbo"sv : "fast"sv},
@@ -209,7 +209,7 @@ struct ResidentDecodeStepPlan {
             {"moe_tiles", block_scaled() && members.block_scaled ? "narrow"sv : "incumbent"sv},
             {"head", head_id}, {"head_weight", image(tensors.head)},
             {"head_activation", tensors.head == lowprec::TensorWeight::bf16
-                ? "bf16"sv : activation(tensors.head_activation_policy())},
+                ? "bf16"sv : tensors.short_int8_head ? "w8a8-short"sv : activation(tensors.head_activation_policy())},
             {"attention_qkvr_weight", image(tensors.qkvr)}, {"attention_o_weight", image(tensors.wo)},
             {"attention_activation", tensors.attention() ? activation(tensors.attention_activation) : "bf16"sv},
             {"attention_projection", !tensors.attention() ? "bf16"sv :

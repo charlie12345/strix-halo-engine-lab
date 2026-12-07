@@ -141,7 +141,7 @@ public:
         bool try_attention_candidate = false, TensorActivationPolicy policy = TensorActivationPolicy::by_rows,
         [[maybe_unused]] bool group_attention_rows = false, [[maybe_unused]] bool local_group = false,
         [[maybe_unused]] ::strix::weight::W6PostScale w6_post_scale = ::strix::weight::W6PostScale::off,
-        [[maybe_unused]] bool w6_register_b = false) {
+        [[maybe_unused]] bool w6_register_b = false, unsigned short_w8a8_rows = 0U) {
         const bool fixed_bf16 = policy == TensorActivationPolicy::fixed_bf16;
         const bool fixed_int8 = policy == TensorActivationPolicy::fixed_int8;
         const auto* cap = tensor_projection_capability(format, device.caps, inputs);
@@ -153,9 +153,9 @@ public:
         const bool cuda_fp8_attention = tensor_cuda_fp8_attention(format, schedule, device.caps, inputs);
         const auto wide = !fixed_bf16 && (fixed_int8 || activation8 || native_fp8_attention || cuda_fp8_attention)
             ? a8 : TensorActivation::bf16;
-        if (fixed_int8 && (a8 != TensorActivation::int8_row ||
+        if ((fixed_int8 || short_w8a8_rows != 0U) && (a8 != TensorActivation::int8_row ||
             device.caps.family != InstructionFamily::nv_blackwell || schedule != TensorSchedule::incumbent))
-            throw std::invalid_argument("fixed W8A8 requires a CUDA INT8 projection");
+            throw std::invalid_argument("W8A8 head activation requires a CUDA INT8 projection");
         const auto source_row = std::uint64_t{inputs} * sizeof(std::uint16_t);
         if (!cap || !source.source || outputs == 0U || source.range.bytes / source_row != outputs ||
             source.range.bytes % source_row != 0U)
@@ -211,6 +211,9 @@ public:
         const auto reuse = reuse_row_weights() ? (candidate ? 1U : 2U) * device.units : 0U;
         image->group_attention_rows_ = group_attention_rows && cuda_fp8_attention;
         const auto local_min_blocks = candidate || image->group_attention_rows_ ? device.units : 0U;
+        if (short_w8a8_rows != 0U)
+            gpu::check(body::prepare_row_weight_a8(operand, inputs, cap->pdl, image->short_launch_),
+                       "bind short W8A8 tensor projection body");
         if (fixed_int8) {
             gpu::check(body::prepare_row_weight_a8(operand, inputs, cap->pdl, image->wide_launch_),
                        "bind fixed W8A8 tensor projection body");
@@ -260,6 +263,7 @@ public:
 #endif
         image->wide_activation_ = wide;
         image->activation_policy_ = policy;
+        image->short_w8a8_rows_ = short_w8a8_rows;
         return image;
     }
 
@@ -364,10 +368,9 @@ public:
         const auto shared = tensor_projection_chunk_rows(format), chunk = single_chunk_limit(format);
         const auto rows = chunk > shared && max_rows >= shared ? chunk : std::min(max_rows, shared);
         const bool wide = format != TensorActivation::bf16;
-        if (wide) {
-            shape.a8_codes = std::max(shape.a8_codes, std::size_t{rows} * inputs_);
-            shape.a8_scales = std::max<std::size_t>(shape.a8_scales, rows);
-        }
+        const auto a8_rows = wide ? rows : std::min(max_rows, short_w8a8_rows_);
+        shape.a8_codes = std::max(shape.a8_codes, std::size_t{a8_rows} * inputs_);
+        shape.a8_scales = std::max<std::size_t>(shape.a8_scales, a8_rows);
         // The fixed INT8 path uses only row codes and scales. Both tile shapes
         // accumulate full K in INT32, so no BF16 image or split scratch is needed.
         if (activation_policy_ == TensorActivationPolicy::fixed_int8) return;
@@ -446,12 +449,14 @@ public:
     }
 
     [[nodiscard]] gpu::Status project_prepared(TensorActivation activation_format, unsigned rows, float* output,
-        unsigned output_pitch, TensorEpilogue epilogue, Workspace& work, gpu::Stream stream, float softcap = 0.0F) const {
+        unsigned output_pitch, TensorEpilogue epilogue, Workspace& work, gpu::Stream stream, float softcap = 0.0F,
+        bool short_w8a8 = false) const {
         if (!output || rows == 0U || rows > single_chunk_limit(activation_format) || output_pitch < outputs_ ||
             (epilogue == TensorEpilogue::bf16_softcap && (!(softcap > 0.0F) || !std::isfinite(softcap))))
             return core::row_transforms::invalid;
         const bool wide = activation_format != TensorActivation::bf16;
-        if (wide ? activation_format != wide_activation_ || rows > work.a8_codes.span().size() / inputs_ ||
+        const auto bound_activation = short_w8a8 ? TensorActivation::int8_row : wide_activation_;
+        if (wide ? activation_format != bound_activation || rows > work.a8_codes.span().size() / inputs_ ||
                        rows > work.a8_scales.span().size()
                  : native_fp8_attention_ || activation_policy_ == TensorActivationPolicy::fixed_int8 ||
                        rows > work.activations.span().size() / inputs_)
@@ -481,7 +486,7 @@ public:
                 launch.plan = row_weight_plan(rows, outputs_, inputs_, splits(rows));
                 return body::enqueue_fp8_attention(launch, args, work.partials.span(), stream, tail, softcap);
             }
-            return body::enqueue_row_weight_a8(wide_launch_, args, stream, tail, softcap);
+            return body::enqueue_row_weight_a8(short_w8a8 ? short_launch_ : wide_launch_, args, stream, tail, softcap);
         }
         auto launch = launch_;
         launch.plan = row_weight_plan(rows, outputs_, inputs_, splits(rows));
@@ -651,13 +656,15 @@ public:
     }
 
     [[nodiscard]] gpu::Status project(const float* input, unsigned rows, float* output, unsigned output_pitch,
-        TensorEpilogue epilogue, Workspace& work, gpu::Stream stream, float softcap = 0.0F) const {
-        if (!input || !output || rows == 0U || output_pitch < outputs_) return core::row_transforms::invalid;
+        TensorEpilogue epilogue, Workspace& work, gpu::Stream stream, float softcap = 0.0F,
+        bool short_w8a8 = false) const {
+        if (!input || !output || rows == 0U || output_pitch < outputs_ || (short_w8a8 && rows > short_w8a8_rows_))
+            return core::row_transforms::invalid;
 #if defined(__HIPCC__)
         if (const auto register_b = project_register_b(input, rows, output, output_pitch, epilogue, work, stream, softcap))
             return *register_b;
 #endif
-        const auto format = activation(rows);
+        const auto format = short_w8a8 ? TensorActivation::int8_row : activation(rows);
         const auto limit = chunk_rows(format, work, single_chunk_limit(format));
         if (limit == 0U) return core::row_transforms::invalid;
         for (unsigned first = 0; first < rows;) {
@@ -670,8 +677,8 @@ public:
             } else {
                 if (const auto result = prepare_activations(format, x, live, inputs_, work, stream); result != success)
                     return result;
-                if (const auto result = project_prepared(format, live, y, output_pitch, epilogue, work, stream, softcap);
-                    result != success) return result;
+                if (const auto result = project_prepared(format, live, y, output_pitch, epilogue, work, stream, softcap,
+                                                         short_w8a8); result != success) return result;
             }
             first += live;
         }
@@ -925,12 +932,14 @@ private:
     body::RowWeightLaunch fused_launch_;
     body::RowWeightLaunch local_group_launch_;
     body::RowWeightA8Launch wide_launch_;
+    body::RowWeightA8Launch short_launch_;
     body::RowWeightBandLaunch band_launch_;
     Resolution<GemmQContract> resolution_;
 #endif
     OperandView packed_{};
     TensorActivation wide_activation_{};
     TensorActivationPolicy activation_policy_{};
+    unsigned short_w8a8_rows_{};
 #if !defined(__HIPCC__)
     bool group_attention_rows_{};
 #endif

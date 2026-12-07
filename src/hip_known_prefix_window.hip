@@ -928,18 +928,22 @@ struct HipKnownPrefixWindow::Impl {
             // for the next frame, so the wait is true idle time and the drain is charged to this stage's work
             // (same total: both must finish before the rows are scattered). Otherwise the device tail of every
             // chunk hides inside the frame wait and stage B looks cheaper than it is.
-            if (!save) {
-                hip_check(hipDeviceSynchronize(), "pair prefill stage drain before the frame wait");
-                if (pair_context.timeline)
-                    pair_context.timeline->add_since(pair_context.sequence, qwen_pp::pt_seam_fence, pair_drain_start);
-            }
+            // The drain is charged to this frame's seam-fence span below (its timeline row is known with the frame).
+            if (!save) hip_check(hipDeviceSynchronize(), "pair prefill stage drain before the frame wait");
             pair_wait_start = std::chrono::steady_clock::now();
             if (!pair_seams) pair_frame = &pair_context.pipe->acquire(pair_context.sequence);
         }
         // The seam on one frame: the two-stage pipe's, the port's (called back with it), or none (layer-split bytes).
         const auto seam_on_frame = [&] {
+            // Timeline row of this frame: the chunk sequence of the two-stage pipe; at v > 1 the frame's own row in the
+            // stage pipes (2q outgoing, 2q + 1 incoming, pair::Pipe::timeline_row), so the engine's seam spans and the
+            // pipe's transfer spans of one frame share a row (pair_context.sequence stays 0 during a v > 1 prefill).
+            const auto pair_row = pair_frame && pair_seams ? 2U * pair_frame->header[1] + (save ? 0U : 1U) : pair_context.sequence;
             if (pair_frame) {
-                if (pair_context.timeline) pair_context.timeline->add_since(pair_context.sequence, qwen_pp::pt_seam_wait, pair_wait_start);
+                if (pair_context.timeline) {
+                    if (!save) pair_context.timeline->add(pair_row, qwen_pp::pt_seam_fence, pair_drain_start, pair_wait_start);
+                    pair_context.timeline->add_since(pair_row, qwen_pp::pt_seam_wait, pair_wait_start);
+                }
                 std::fprintf(stderr, "qwen-pair rank=%u chunk=%llu exposed-seam-wait-ms=%.3f gpu-drain-ms=%.3f\n", pair_context.rank,
                     static_cast<unsigned long long>(pair_seams ? qwen_pp::pipe_step.chunk : pair_context.sequence),
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pair_wait_start).count(),
@@ -979,8 +983,11 @@ struct HipKnownPrefixWindow::Impl {
             // pair prefill copies its immutable snapshot on the separate per-slot stream.
             auto* const pair_timeline = pair_frame ? pair_context.timeline : nullptr;
             const auto pair_fence_start = pair_timeline ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            hip_check(hipDeviceSynchronize(), "layer-split seam producer fence");
-            if (pair_timeline) pair_timeline->add_since(pair_context.sequence, qwen_pp::pt_seam_fence, pair_fence_start);
+            // A pair load already drained the device before its frame wait and has queued nothing since (the incoming
+            // staging stream completed in finish_receive): a second device drain here is a no-op call, skipped.
+            if (save || !(pair_context.pipe || pair_seams))
+                hip_check(hipDeviceSynchronize(), "layer-split seam producer fence");
+            if (pair_timeline) pair_timeline->add_since(pair_row, qwen_pp::pt_seam_fence, pair_fence_start);
             const auto pair_pack_start = pair_timeline ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             const auto seam_stream = hip_execution_stream();
             // Pair seam: resolve every row first; a component whose rows sit at one constant device stride is moved
@@ -1033,7 +1040,7 @@ struct HipKnownPrefixWindow::Impl {
             }
             if (pair_frame && pair_frame->staging && save) pair_frame->staging->seal(seam_size);
             else hip_check(hipStreamSynchronize(seam_stream), "layer-split seam transfer fence");
-            if (pair_timeline) pair_timeline->add_since(pair_context.sequence, qwen_pp::pt_seam_pack, pair_pack_start);
+            if (pair_timeline) pair_timeline->add_since(pair_row, qwen_pp::pt_seam_pack, pair_pack_start);
             const auto seam_payload = pair_frame ? std::span<const std::byte>(pair_frame->payload) : std::span<const std::byte>(pp_seam_bytes);
             if (qwen_pp::dump_enabled()) {
                 const auto pp_owner = pair_context.pipe ? (pair_context.rank == 0U ? "pair-r0" : "pair-r1") : "split";

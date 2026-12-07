@@ -6604,7 +6604,7 @@ static int run_decode_entry(
                 [](std::span<const std::byte> data) { return strix::dist::crc32c(data); },
                 [&](bool sending, strix::qwen_pp::PipeStaging& staging, std::size_t offset, std::size_t bytes) {
                     return pair_link->piece(sending, staging, offset, bytes);
-                }, &pair_timeline, pair_geometry);
+                }, &pair_timeline, pair_geometry, pair_link->verifies_delivery());
             auto& pair_context = strix::qwen_pp::pipe_context;
             pair_context = {pair_pipe ? &*pair_pipe : nullptr, pair_rank, 0U, known_prefill_plan->prefill_execution_identity, pair_prediction.cut,
                 pair_timeline.enabled() ? &pair_timeline : nullptr, pair_prediction.half};
@@ -6646,10 +6646,9 @@ static int run_decode_entry(
                         [&stage_mux, channel](std::span<std::byte> data) { stage_mux.receive(channel, data); },
                         [&stage_mux] { stage_mux.abort("qwen stage pipe stopped"); }};
                 };
-                strix::pair::PipeOptions stage_options;
+                // STRIX_PAIR_TIMING rows per frame (2q out, 2q + 1 in); no second host CRC over a verifying link.
+                auto stage_options = strix::qwen_pp::Pipe::stage_options(&pair_timeline, pair_link->verifies_delivery());
                 stage_options.validate = strix::qwen_pp::stage_seam_validator(stage_map, pair_geometry.seam);
-                stage_options.profile_label = "qwen-stage-profile";
-                stage_options.profile = strix::qwen_pp::pipe_profile_enabled();
                 auto stage_pipes = std::make_unique<strix::pair::StagePipes>(pair_rank, stage_map, stage_units,
                     stage_channel(0U), stage_channel(1U), std::move(stage_options), [&] {
                         return strix::qwen_pp::make_hip_pipe_staging(

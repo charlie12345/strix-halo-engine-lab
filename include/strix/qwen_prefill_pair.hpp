@@ -52,19 +52,32 @@ public:
     Pipe(unsigned rank, std::uint64_t count, Send send, Receive receive, std::function<void()> abort,
         pair::StageCut cut = 24U, std::function<std::shared_ptr<PipeStaging>()> staging = {}, Checksum checksum = {},
         TransferPiece transfer_piece = {}, dist::PipelineTimeline* timeline = nullptr,
-        PairGeometry geometry = PairGeometry::flash_next())
+        PairGeometry geometry = PairGeometry::flash_next(), bool delivery_verified = false)
         : pair::Pipe(rank, count, std::move(send), std::move(receive), std::move(abort),
-              options(checked_cut(cut, geometry), count, timeline, geometry.seam), std::move(staging), std::move(checksum),
-              std::move(transfer_piece)) {}
+              options(checked_cut(cut, geometry), count, timeline, geometry.seam, delivery_verified), std::move(staging),
+              std::move(checksum), std::move(transfer_piece)) {}
+    // The pipe's options at v > 1 (StagePipes): the same timing columns, profile and recheck switches as the
+    // two-stage pipe; the caller adds its validator.
+    static pair::PipeOptions stage_options(dist::PipelineTimeline* timeline, bool delivery_verified) {
+        pair::PipeOptions value;
+        value.timeline = timeline;
+        value.timing = {pt_d2h_wait, pt_crc, pt_wire, pt_ack_wait, pt_header_wait, pt_h2d_wait};
+        value.profile_label = "qwen-stage-profile";
+        value.profile = pipe_profile_enabled();
+        value.recheck_sent = envcfg::flag("STRIX_PAIR_SEAM_RECHECK", false);
+        value.delivery_verified = delivery_verified;
+        return value;
+    }
 private:
     static std::uint64_t checked_cut(pair::StageCut cut, const PairGeometry& geometry) {
         if (cut.layer == 0U || cut.layer >= geometry.layers) throw std::invalid_argument("pair prefill invalid cut");
         return cut.wire();
     }
     static pair::PipeOptions options(std::uint64_t cut, std::uint64_t count, dist::PipelineTimeline* timeline,
-                                     SeamGeometry seam) {
+                                     SeamGeometry seam, bool delivery_verified) {
         pair::PipeOptions value;
         value.timeline = timeline;
+        value.delivery_verified = delivery_verified;
         value.timing = {pt_d2h_wait, pt_crc, pt_wire, pt_ack_wait, pt_header_wait, pt_h2d_wait};
         value.profile_label = "qwen-pair-profile";
         value.profile = pipe_profile_enabled();

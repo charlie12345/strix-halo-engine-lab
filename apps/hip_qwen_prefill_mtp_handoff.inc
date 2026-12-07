@@ -113,7 +113,7 @@ inline HipMtpTargetHiddenTicket run_pair_tiled_mtp_prompt(std::span<const std::u
         [](std::span<const std::byte> data){return dist::crc32c(data);},
         [&](bool sending, qwen_pp::PipeStaging& staging, std::size_t offset, std::size_t bytes) {
             return link->piece(sending, staging, offset, bytes);
-        },nullptr,geometry);
+        },nullptr,geometry,link->verifies_delivery());
     auto& context=qwen_pp::pipe_context;
     context={&pipe,rank,0U,compiled.execution_identity^tiled.numerical_plan.block.execution^
         tiled.numerical_plan.block.kernel,cut.layer,nullptr,cut.half};

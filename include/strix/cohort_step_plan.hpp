@@ -79,6 +79,23 @@ constexpr std::array<CohortRowLaunch, kCohortRowSplitMax> cohort_row_split(std::
     }
     return plan;
 }
+// Whole sessions of a cohort step packed in order into consecutive launches of at most `capacity` rows (a session's
+// rows never straddle two launches). Returns the session index where each launch ends (the last is
+// session_rows.size()); empty for no sessions. Used by the wide row launchers whose row table holds `capacity` rows:
+// the split-K HC table (32) and the exact R <= 8 window kernels, whose per-row arithmetic does not depend on the
+// launch's row count, so every row keeps its own bits in any packing.
+inline std::vector<std::size_t> cohort_session_tiles(std::span<const std::uint32_t> session_rows, std::uint32_t capacity) {
+    std::vector<std::size_t> ends;
+    std::uint32_t count = 0;
+    for (std::size_t s = 0; s < session_rows.size(); ++s) {
+        const auto rows = session_rows[s];
+        if (rows == 0U || rows > capacity) throw std::invalid_argument("cohort session tile needs 1..capacity rows per session");
+        if (count + rows > capacity) { ends.push_back(s); count = 0; }
+        count += rows;
+    }
+    if (!session_rows.empty()) ends.push_back(session_rows.size());
+    return ends;
+}
 namespace detail {
 // One process-wide setting, read once by the callers' statics (nullptr when unset).
 inline const char* cohort_setting(const char* name, char (&buffer)[8]) {

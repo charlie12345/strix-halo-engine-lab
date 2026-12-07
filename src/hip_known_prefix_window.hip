@@ -2227,9 +2227,14 @@ struct HipKnownPrefixWindow::Impl {
             return cohort_wide_enabled("router");
         case KnownWindowStepMode::hyper_mix_rows:
             if(!joint && cohort_step_rows()!=16U) return false;
+            // Split-K with lane-chain output (one 32-row table), or the exact R <= 8 rows (no split-K, EXACT): whole
+            // sessions in 8-row window launches, each row in its R1 expression order (hyper_mix_known_window_cohort_launch).
+            // The launch takes the lead's configuration, so every member must resolve the same form.
             for(const auto& m:members) {
                 const auto& config=m.impl->hyper_for(m.run->step_rows(i));
-                if(!config.splitk_projection || !config.lane_chain_output) return false;
+                const auto& lead=members[0].impl->hyper_for(members[0].run->step_rows(i));
+                if((config.splitk_projection && !config.lane_chain_output) || config.splitk_projection!=lead.splitk_projection ||
+                    config.lane_chain_output!=lead.lane_chain_output) return false;
             }
             return cohort_wide_enabled("hyper");
         case KnownWindowStepMode::r2_shared_q8:
@@ -2279,9 +2284,9 @@ struct HipKnownPrefixWindow::Impl {
                     !cohort_shared_expert_enabled() || !cohort_wide_enabled("shared")) return false;
                 break;
             case KnownWindowStepMode::hyper_mix_rows:
-                // the lane-chain configuration (the one hyper_for selects for lane-chain rows; the others run per
-                // chunk at any step width)
-                if (!hyper_config.splitk_projection || !hyper_config.lane_chain_output || !cohort_wide_enabled("hyper"))
+                // the lane-chain configuration (the one hyper_for selects for lane-chain rows): split-K needs the
+                // lane-chain output; the exact rows without split-K run wide as 8-row window launches
+                if ((hyper_config.splitk_projection && !hyper_config.lane_chain_output) || !cohort_wide_enabled("hyper"))
                     return false;
                 break;
             default: break;

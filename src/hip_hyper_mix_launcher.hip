@@ -5825,8 +5825,8 @@ void hyper_mix_known_window_rows_launch(std::span<const ExecutionDispatchContext
 }
 void hyper_mix_known_window_cohort_launch(std::span<const std::span<const ExecutionDispatchContext>> segments,
     const HipHyperMixLauncherConfig& config) {
-    if(segments.size()<2U || segments.size()>kCohortOperatorMaxSessions || !config.splitk_projection || !config.lane_chain_output)
-        throw std::invalid_argument("wide HC cohort requires split-K and lane-chain output");
+    if(segments.size()<2U || segments.size()>kCohortOperatorMaxSessions || (config.splitk_projection && !config.lane_chain_output))
+        throw std::invalid_argument("wide HC cohort requires two or more sessions and lane-chain output with split-K");
     auto lead=prepare_hyper_rows(segments[0],config);
     // Every session is admitted before any launch.
     std::vector<PreparedHyperRows> prepared;
@@ -5842,20 +5842,34 @@ void hyper_mix_known_window_cohort_launch(std::span<const std::span<const Execut
                 (lead.first.inject_runtime?lead.first.inject_runtime->address:0U))
             throw std::invalid_argument("wide HC cohort rows or weights differ");
     }
-    // The row table is a by-value kernel argument of hyper_row_capacity<HyperCohortRows> (32) rows: a wider cohort
-    // runs consecutive launches of whole sessions of at most 32 rows (every row is independent; same kernels).
-    constexpr std::uint32_t capacity=hyper_row_capacity<HyperCohortRows>;
-    HyperCohortRows rows{};
-    std::uint32_t count=0;
-    for(const auto& p:prepared) {
-        if(count+p.count>capacity) { lead.count=count; launch_hyper_rows(lead,rows,config,1U); rows={}; count=0; }
-        for(std::uint32_t r=0;r<p.count;++r,++count) {
-            rows.input[count]=p.rows.input[r];rows.output[count]=p.rows.output[r];
-            rows.normalized[count]=p.rows.normalized[r];rows.low[count]=p.rows.low[r];rows.injection[count]=p.rows.injection[r];
+    std::vector<std::uint32_t> session_rows;
+    session_rows.reserve(prepared.size());
+    for(const auto& p:prepared) session_rows.push_back(p.count);
+    // Whole sessions, in order, in consecutive launches (cohort_session_tiles). Split-K: the row table is a by-value
+    // kernel argument of hyper_row_capacity<HyperCohortRows> (32) rows. Without split-K (EXACT): the known-window
+    // HyperRows launch of at most kWindowRows rows, whose rows each repeat the exact R1 expression order at any row
+    // count, so every row keeps the bits of its own session's launch while the weights stream once per tile.
+    const auto pack=[&]<class Rows>() {
+        constexpr std::uint32_t capacity=hyper_row_capacity<Rows>;
+        std::size_t first=0;
+        for(const auto end:cohort_session_tiles(session_rows,capacity)) {
+            Rows rows{};
+            std::uint32_t count=0;
+            for(std::size_t s=first;s<end;++s) {
+                const auto& p=prepared[s];
+                for(std::uint32_t r=0;r<p.count;++r,++count) {
+                    rows.input[count]=p.rows.input[r];rows.output[count]=p.rows.output[r];
+                    rows.normalized[count]=p.rows.normalized[r];rows.low[count]=p.rows.low[r];
+                    rows.injection[count]=p.rows.injection[r];
+                }
+            }
+            lead.count=count;
+            launch_hyper_rows(lead,rows,config,1U);
+            first=end;
         }
-    }
-    lead.count=count;
-    launch_hyper_rows(lead,rows,config,1U);
+    };
+    if(config.splitk_projection) pack.template operator()<HyperCohortRows>();
+    else pack.template operator()<HyperRows>();
 }
 
 namespace {

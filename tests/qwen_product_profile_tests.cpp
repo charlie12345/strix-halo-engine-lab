@@ -154,9 +154,9 @@ void product() {
                     check(!entry.target.empty(), "pending records declared target");
                 }
             }
-            check(r.notices().size() == (profile == pr::Name::quality ? 1U : provisional ? r.entries.size() - 2U - kHeldRows + (gates ? 0U : 1U) : 0U),
-                // no --allow-pending: +1 ladder route line and a pending notice for gdn_gates_f16 less the one that is not
-                // listed; with it the unqualified gates carry no notice of their own
+            check(r.notices().size() == (profile == pr::Name::quality ? 1U : provisional ? r.entries.size() - 2U - kHeldRows + 1U - (gates ? 2U : 0U) : 0U),
+                // +1: the gdn_gates_f16 ladder route line (unmeasured regime). Under --allow-pending the gates run unqualified:
+                // that line and the pending notice are gone and they carry no notice of their own
                 "one notice per provisional or pending row");
             unsigned provisional_notices = 0;
             for (const auto& notice : r.notices()) if (notice.find("moe_route_bf16") != std::string::npos) {
@@ -185,14 +185,14 @@ void product() {
         const bool exact_off = lever.name == "prefill_f16wmma" || lever.name == "hc_output_wmma";
         check(exact_off ? lever.value[0] == lever.off && lever.value[2] == lever.off : lever.value[0].empty() && lever.value[2].empty(),
             "default and quality leave every lever alone except the FP16 WMMA prefill rows, which they switch off");
-        check((exact_off ? lever.ready[1] && lever.value[1] == lever.builtin : !lever.ready[1]) && lever.runnable[1] == (lever.name == "qsa_budget" || lever.name == "moe_route_bf16" || lever.name == "gdn_fp16_chunk" ||
+        check((exact_off ? lever.ready[1] && lever.value[1] == lever.builtin : !lever.ready[1]) && lever.runnable[1] == (lever.name == "qsa_budget" || lever.name == "moe_route_bf16" || lever.name == "gdn_fp16_chunk" || lever.name == "gdn_gates_f16" ||
                 lever.name == "moe_route_prune" || lever.name == "decode_q6p" || lever.name == "moe_decode_dot2" ||
                 lever.name == "decode_f32_residual" || lever.name == "qsa_decode_split_k" || lever.name == "cohort_exact_batch" ||
                 lever.name == "q8_bf16" || lever.name == "moe_bf16_code" || lever.name == "hc_inject_norm" ||
                 lever.name == "hc_down_i8" || lever.name == "q8_decode_layout" || lever.name == "decode_iu4" || exact_off),
             "FAST table lists runnable prefill and decode candidates: " + std::string(lever.name));
         check(!lever.provisional[0] && !lever.provisional[2] &&
-            lever.provisional[1] == (lever.name == "qsa_budget" || lever.name == "moe_route_bf16" || lever.name == "gdn_fp16_chunk" ||
+            lever.provisional[1] == (lever.name == "qsa_budget" || lever.name == "moe_route_bf16" || lever.name == "gdn_fp16_chunk" || lever.name == "gdn_gates_f16" ||
                 lever.name == "cohort_exact_batch"),
             "fast QSA budget, MoE route storage and the GDN chunk route are provisional");
         if (lever.env.empty() || lever.value[1].empty()) continue;  // an optional lever in no profile has no fast value to export
@@ -206,7 +206,7 @@ void product() {
         check(off.find(lever.name)->status == pr::Status::off, "explicit env off wins");
         if (lever.name == "moe_route_bf16") {
             // The provisional GDN chunk row stays applied.
-            check(off.qualification() == "qualification in progress: qsa_budget,cohort_exact_batch,gdn_fp16_chunk", "explicit off removes MoE provisional qualification");
+            check(off.qualification() == "qualification in progress: qsa_budget,cohort_exact_batch,gdn_fp16_chunk; unqualified: gdn_gates_f16", "explicit off removes MoE provisional qualification");
             unsigned writes = 0;
             pr::apply(off, [&](const char* key, const char*) {
                 writes += std::string_view(key).find("MOE_ROUTE_BF16") != std::string_view::npos ||
@@ -520,20 +520,25 @@ void native_switch_and_yarn() {
         check(row->status == (on ? pr::Status::explicit_cli : pr::Status::off) && row->value == (on ? "1" : "0"), "native CLI wins over profile");
         unsigned writes = 0;
         pr::apply(o.product_profile, [&](const char*, const char*) { ++writes; return true; });
-        // Fast also exports the provisional GDN chunk and cohort union rows (switch + provenance each).
-        check(writes == 6U, "native CLI retains optional field while other profile rows export");
+        // Fast also exports the provisional GDN chunk and cohort union rows (switch + provenance each). The unqualified FP16 GDN gates (--allow-pending, prompt above their band) add a pair.
+        check(writes == (allow ? 8U : 6U), "native CLI retains optional field while other profile rows export");
         const std::string expected = std::string("qualification in progress: qsa_budget,cohort_exact_batch,gdn_fp16_chunk") +
-            (on ? "; unqualified: moe_route_bf16" : "");
+            (on || allow ? std::string("; unqualified: ") + (on ? "moe_route_bf16" : "") + (on && allow ? "," : "") +
+                               (allow ? "gdn_gates_f16" : "") : std::string());
         check(o.product_profile.qualification() == expected,
             "the native override retains its source and stamps explicitly enabled unqualified arithmetic");
-        check(o.product_profile.json().find(on ? "\"unqualified\":[\"moe_route_bf16\"]" : "\"unqualified\":[]") != std::string::npos,
+        check(o.product_profile.json().find(std::string("\"unqualified\":[") + (on ? "\"moe_route_bf16\"" : "") + (on && allow ? "," : "") +
+                                          (allow ? "\"gdn_gates_f16\"" : "") + "]") != std::string::npos,
             "receipt lists the explicitly enabled unqualified row");
         // The 8K ledger qualifies the automatic bundle. The explicit row still uses the table's explicit-value rule.
         std::vector<std::string> in_regime{"decoder","model.gguf","1","--profile","fast","--prefill-moe-route-bf16",value};
         if (allow) in_regime.push_back("--allow-pending");
         check(parse(std::move(in_regime)).product_profile.qualification() ==
-                (on ? "qualification in progress: cohort_exact_batch; unqualified: moe_route_bf16" :
-                      "qualification in progress: cohort_exact_batch"),
+                // The gates' band row needs a known gfx1151 prefill execution: a bare parse has none, so under --allow-pending
+                // they still run as an unqualified benchmark.
+                std::string("qualification in progress: cohort_exact_batch") +
+                    (on || allow ? std::string("; unqualified: ") + (on ? "moe_route_bf16" : "") + (on && allow ? "," : "") +
+                                       (allow ? "gdn_gates_f16" : "") : std::string()),
             "only the explicit opt-in is unqualified inside the automatic bundle's band");
     }
     // In band the ledger qualifies the automatic prefill bundle; the served cohort union row stays provisional.
@@ -575,7 +580,7 @@ void native_switch_and_yarn() {
     pr::Inputs inputs{{}, lookup(env), false};
     env["STRIX_QWEN_PROFILE_ALLOW_PENDING"] = "1";
     auto r = pr::resolve(pr::Name::fast, inputs);
-    check(r.qualification() == "qualification in progress: qsa_budget,moe_route_bf16,cohort_exact_batch,gdn_fp16_chunk",
+    check(r.qualification() == "qualification in progress: qsa_budget,moe_route_bf16,cohort_exact_batch,gdn_fp16_chunk; unqualified: gdn_gates_f16",
         "allow-pending alias preserves provisional status");
     pr::apply(r, [&](const char* key, const char* value) { env[key] = value; return true; });
     check(env.at("STRIX_QPF2K_GDN_FP16_CHUNK") == "1", "fast applies the GDN chunk row");

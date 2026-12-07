@@ -1,5 +1,5 @@
 #include "strix/env_flags.hpp"
-#include "strix/hip_argmax_core.hpp"
+#include "core/mtp/hip_mtp_draft_selector.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/hip_wave32_dpp.hpp"
 #include "strix/spec/mtp/hip_mtp_draft_head.hpp"
@@ -7,6 +7,8 @@
 #include "strix/spec/mtp/cohort_round_draft_batch.hpp"
 #include "strix/spec/mtp/hip_mtp_stage_gate.hpp"
 #include "strix/q8_0_rule.hpp"
+#include "strix/q6p_registry.hpp"
+#include "strix/weight/host_lowbit.hpp"
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #include <algorithm>
@@ -24,15 +26,12 @@
 
 namespace strix {
 namespace {
-constexpr unsigned threads=256;
-constexpr std::uint32_t max_slots=16;
+using mtp_draft_selector::threads;
+using mtp_draft_selector::max_slots;
+using mtp_draft_selector::Partial;
+using mtp_draft_selector::Reply;
 constexpr std::uint32_t max_batch=8;
 // sum: sum of exp(logit - value) over the finite rows of the partial (softmax denominator at its max).
-// second: the largest finite logit after the selected row (-inf when none; runner-up kernels only).
-struct Partial {float value;std::uint32_t token,bad,valid;float sum,second;};
-// cut: the armed device cut's chain depth plus one (0: no cut), stored before `completed`.
-struct Reply {std::uint32_t tokens[max_slots];std::uint32_t status;float probabilities[max_slots];std::uint32_t completed;
-    float runner_up[max_slots];std::uint32_t cut;};
 // Armed cut of one chain: `halt` is the device copy of Reply::cut; head and argmax launches of the
 // chain exit at entry once it is set (a previous launch of the stream stored it). Disarmed: halt == nullptr.
 __device__ __forceinline__ bool draft_halted(const std::uint32_t* halt) {return mtp_stage_halted(halt);}
@@ -43,28 +42,6 @@ __global__ void reset_scheduled_cut(std::uint32_t* halt,spec::MtpDraftSchedule* 
 }
 void require(bool ok,const char* message) {if(!ok) throw std::invalid_argument(message);}
 using strix::hip_check;
-__device__ float block_sum(float* values,float value) {
-    const auto lane=static_cast<unsigned>(threadIdx.x);
-    values[lane]=value;__syncthreads();
-    for(unsigned stride=threads/2;stride;stride>>=1U) {
-        if(lane<stride) values[lane]+=values[lane+stride];
-        __syncthreads();
-    }
-    return values[0];
-}
-// Shared first-max rule (strix::argmax, R2-07); sum/second ride along with the winner.
-__device__ Partial choose(Partial a,const Partial b) {return strix::argmax::choose(a,b);}
-// choose() that also keeps the runner-up value: the other partial's best and both seconds compete.
-// Partials cover disjoint rows, so a valid winner's token tells which side it came from.
-__device__ Partial choose_second(Partial a,const Partial b) {
-    const auto best=choose(a,b);
-    const float loser=a.valid && b.valid?(best.token==a.token?b.value:a.value):-INFINITY;
-    const float second=fmaxf(fmaxf(a.second,b.second),loser);
-    a=best;a.second=second;return a;
-}
-template<bool Second> __device__ __forceinline__ Partial combine(Partial a,const Partial b) {
-    if constexpr(Second) return choose_second(a,b); else return choose(a,b);
-}
 __global__ __launch_bounds__(threads) void draft_gather_rows(const std::uint8_t* head,const std::uint32_t* ids,
     std::uint32_t first,std::uint32_t count,std::uint32_t row_bytes,std::uint8_t* compact) {
     const auto row=first+blockIdx.x;if(blockIdx.x>=count) return;
@@ -227,73 +204,12 @@ __global__ __launch_bounds__(256) void draft_q4_head_tails(DraftHeadRows h,std::
     if(draft_halted(h.halt[t])) return;
     draft_q4_head_body(h.hidden[t],h.compact[t],blocks,h.rows[t],h.logits[t],shared+blockIdx.x*8U+threadIdx.x/32U);
 }
-template<bool Second> __device__ __forceinline__ void draft_argmax_finish_body(const Partial* partials,std::uint32_t count,
-    std::uint32_t step,std::uint32_t* slots,Reply* reply,std::uint32_t* halt,const spec::MtpDraftCut& cut,const spec::MtpDraftSchedule* schedule) {
-    __shared__ Partial values[threads];
-    const auto lane=static_cast<unsigned>(threadIdx.x);
-    __shared__ float sums[threads];
-    Partial value{0.0F,0,0,0,0.0F,-INFINITY};
-    for(std::uint32_t i=lane;i<count;i+=threads) value=combine<Second>(value,partials[i]);
-    const auto best=strix::argmax::block_reduce<threads>(values,lane,value,[](const Partial& a,const Partial& b){return combine<Second>(a,b);});
-    float sum=0.0F;
-    for(std::uint32_t i=lane;i<count;i+=threads) {
-        const auto& p=partials[i];if(p.valid && best.valid) sum+=p.sum*expf(p.value-best.value);
-    }
-    sum=block_sum(sums,sum);
-    if(!lane) {
-        const auto failed=strix::argmax::status(best);
-        // A failed row still feeds a valid id forward; the chain reader rejects it.
-        const auto token=failed?0U:best.token;
-        const float probability=failed?0.0F:1.0F/sum;
-        slots[step]=token;reply->tokens[step]=token;reply->probabilities[step]=probability;
-        if constexpr(Second) reply->runner_up[step]=failed?0.0F:expf(best.second-best.value)/sum;
-        if(halt) {
-            auto depth=cut.decide(step,probability);
-            if(!depth && schedule && step+1U<cut.requested &&
-               !schedule->keep(step+1U,reply->probabilities,reply->runner_up)) depth=step+2U;
-            if(depth) {
-                *halt=depth;
-                __hip_atomic_store(&reply->cut,depth,__ATOMIC_RELEASE,__HIP_MEMORY_SCOPE_SYSTEM);
-            }
-        }
-        if(failed) reply->status|=failed<<(2U*step);
-        // Host pollers read the fields above once they observe this count (wait_step).
-        __threadfence_system();
-        __hip_atomic_store(&reply->completed,step+1U,__ATOMIC_RELEASE,__HIP_MEMORY_SCOPE_SYSTEM);
-    }
-}
-// One launch per depth for the argmax (R2-10): every block writes its partial and takes a ticket on `done`;
-// the block holding the last ticket folds the partials exactly as the former separate finish kernel did
-// (same array, same lane/stride order, same tree), so ids and probabilities are unchanged. It then rearms
-// `done` for the next depth (stream order separates launches).
 template<bool Second> __device__ __forceinline__ void draft_argmax_body(const float* logits,const std::uint32_t* ids,
     std::uint32_t rows,Partial* partials,std::uint32_t* done,std::uint32_t step,std::uint32_t* slots,Reply* reply,
     std::uint32_t* halt,const spec::MtpDraftCut& cut,const spec::MtpDraftSchedule* schedule) {
-    __shared__ Partial values[threads];
-    __shared__ float sums[threads];
-    __shared__ bool last;
-    // Uniform over the launch: the word only changes inside the finishing block of an earlier launch.
     if(draft_halted(halt)) return;
-    const auto lane=static_cast<unsigned>(threadIdx.x);
-    const auto index=static_cast<std::uint64_t>(blockIdx.x)*threads+lane;
-    const std::uint32_t count=(rows-1U)/threads+1U;
-    Partial value{0.0F,0,0,0,0.0F,-INFINITY};
-    if(index<rows) {
-        const auto loaded=strix::argmax::load(logits[index],ids?ids[index]:static_cast<std::uint32_t>(index));
-        value.value=loaded.value;value.token=loaded.token;value.bad=loaded.bad;value.valid=loaded.valid;
-    }
-    auto best=strix::argmax::block_reduce<threads>(values,lane,value,[](const Partial& a,const Partial& b){return combine<Second>(a,b);});
-    best.sum=block_sum(sums,value.valid && best.valid?expf(value.value-best.value):0.0F);
-    if(!lane) {
-        partials[blockIdx.x]=best;
-        last=__hip_atomic_fetch_add(done,1U,__ATOMIC_ACQ_REL,__HIP_MEMORY_SCOPE_AGENT)==count-1U;
-    }
-    __syncthreads();
-    if(!last) return;
-    // Acquire for every lane: the other blocks' partials are visible past this CU's caches.
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE,"agent");
-    draft_argmax_finish_body<Second>(partials,count,step,slots,reply,halt,cut,schedule);
-    if(!lane) __hip_atomic_store(done,0U,__ATOMIC_RELAXED,__HIP_MEMORY_SCOPE_AGENT);
+    const auto index=static_cast<std::uint64_t>(blockIdx.x)*threads+threadIdx.x;
+    mtp_draft_selector::reduce<Second>(index<rows?logits[index]:0.0F,ids,rows,partials,done,step,slots,reply,halt,cut,schedule);
 }
 template<bool Second> __global__ __launch_bounds__(threads) void draft_argmax(const float* logits,const std::uint32_t* ids,
     std::uint32_t rows,Partial* partials,std::uint32_t* done,std::uint32_t step,std::uint32_t* slots,Reply* reply,
@@ -313,6 +229,7 @@ struct HipMtpDraftHead::Impl {
     std::uint32_t row_bytes=0,capacity=0,rows=0,base_rows=0,context_rows=0,context_dropped=0;
     std::vector<std::uint8_t> seen;
     std::uint8_t* compact=nullptr;
+    std::shared_ptr<const q6p::iu4::Tensor> iu4;
     std::uint32_t* ids=nullptr;
     std::uint32_t* host_ids=nullptr;
     std::uint16_t* hidden16=nullptr; // [hidden] BF16 copy of an FP32 hidden (launch(const float*))
@@ -360,7 +277,8 @@ struct HipMtpDraftHead::Impl {
             stream,head,ids,first,rows-first,config.hidden_size/32U,compact);
         else if(bf16) hipLaunchKernelGGL(draft_gather_rows_bf16,dim3(rows-first),dim3(threads),0,stream,reinterpret_cast<const std::uint16_t*>(head),
             ids,first,rows-first,config.hidden_size/32U,compact);
-        else hipLaunchKernelGGL(draft_gather_rows,dim3(rows-first),dim3(threads),0,stream,head,ids,first,rows-first,row_bytes,compact);
+        else hipLaunchKernelGGL(draft_gather_rows,dim3(rows-first),dim3(threads),0,stream,iu4?iu4->base:head,
+            ids,first,rows-first,row_bytes,compact);
         hip_check(hipGetLastError(),"MTP draft row gather");
         return added;
     }
@@ -371,6 +289,14 @@ HipMtpDraftHead::HipMtpDraftHead(const void* head,HipMtpDraftHeadConfig config,v
         config.vocab_size && config.max_depth && config.max_depth<=max_slots,"MTP draft head geometry is invalid");
     p.head=static_cast<const std::uint8_t*>(head);p.stream=static_cast<hipStream_t>(stream);
     p.row_bytes=config.hidden_size/32U*34U;
+    if(config.iu4!=HipMtpDraftHeadIu4::off) {
+        require(!config.full && !config.q4 && config.source==HipMtpDraftHeadSource::q8_0 &&
+            config.hidden_size%weight::Q4G64Storage::elements==0U,
+            "MTP IU4 requires a Q8_0 vocabulary subset without a Q4_0 copy");
+        p.iu4=q6p::iu4::find_q4_g64(head,config.vocab_size,config.hidden_size);
+        require(bool(p.iu4),"MTP IU4 requires the loaded target Q4G64 LM-head copy");
+        p.row_bytes=static_cast<std::uint32_t>(weight::Q4G64Storage::row_bytes(config.hidden_size));
+    }
     if(config.full) {
         require(config.base_tokens.empty() && !config.context_capacity && !config.q4,"MTP full draft head takes no vocabulary subset or Q4 copy");
         require(config.source==HipMtpDraftHeadSource::q8_0,"MTP full draft head reads a Q8_0 head (gather a BF16 head: base_tokens = every id)");
@@ -434,17 +360,24 @@ std::uint32_t HipMtpDraftHead::completed_steps() const {
 void HipMtpDraftHead::launch(const std::uint16_t* hidden,std::uint32_t step,void* stream) {
     auto& p=*impl_;
     require(step<p.config.max_depth && stream==p.stream && p.rows,"MTP draft head step/stream is invalid");
+    const bool fused=p.config.iu4==HipMtpDraftHeadIu4::fused;
     if(p.config.q4) {
         hipLaunchKernelGGL(draft_q4_head,dim3((p.rows+7U)/8U),dim3(256),0,p.stream,hidden,p.compact,p.config.hidden_size/32U,p.rows,p.logits,
             static_cast<const std::uint32_t*>(p.armed_halt()));
         hip_check(hipGetLastError(),"MTP draft Q4 head");
-    } else launch_hip_q8_head_rows(hidden,p.config.full?static_cast<const void*>(p.head):p.compact,p.config.hidden_size,p.rows,p.logits,stream,
+    } else if(p.iu4) {
+        const mtp_draft_selector::Selection selection{p.ids,p.partials,p.done,step,p.slots,p.device_reply,
+            p.armed_halt(),p.cut,p.armed_schedule(),p.config.runner_up};
+        launch_hip_q4_g64_head_rows(hidden,p.compact,p.config.hidden_size,p.rows,p.logits,stream,selection,fused);
+    }
+    else launch_hip_q8_head_rows(hidden,p.config.full?static_cast<const void*>(p.head):p.compact,p.config.hidden_size,p.rows,p.logits,stream,
         p.armed_halt());
     if(p.runner_logits) {
         p.runner_rows[step]=p.rows;
         hip_check(hipMemcpyAsync(p.runner_logits+static_cast<std::uint64_t>(step)*p.capacity,p.logits,p.rows*sizeof(float),
             hipMemcpyDeviceToHost,p.stream),"MTP draft runner-up logits copy");
     }
+    if(fused) return;
     const auto blocks=(p.rows-1U)/threads+1U;
     // One launch: every block writes its partial, the last block to take the ticket folds them.
     if(p.config.runner_up)
@@ -484,9 +417,8 @@ void HipMtpDraftHead::launch_rows(std::span<HipMtpDraftHead* const> heads,std::s
     DraftHeadRows h{};std::uint32_t tail_blocks=0,partial_blocks=0;
     for(std::size_t t=0;t<heads.size();++t) {
         auto& p=*heads[t]->impl_;
-        require(step<p.config.max_depth && p.rows && p.config.q4==a.config.q4 && p.config.source==a.config.source &&
-            (p.config.q4 || p.config.source==HipMtpDraftHeadSource::q8_0) && !p.config.full && !p.runner_logits && p.head==a.head &&
-            p.config.hidden_size==a.config.hidden_size && p.config.runner_up==a.config.runner_up && shared<=p.rows && hidden[t],
+        require(step<p.config.max_depth && p.rows && hip_mtp_draft_head_batch_forms(a.config,p.config) &&
+            !p.runner_logits && p.head==a.head && shared<=p.rows && hidden[t],
             "MTP draft head batch member is incompatible");
         h.hidden[t]=hidden[t];h.compact[t]=p.compact;h.logits[t]=p.logits;h.rows[t]=p.rows;h.ids[t]=p.ids;
         h.partials[t]=p.partials;h.done[t]=p.done;h.slots[t]=p.slots;h.reply[t]=p.device_reply;

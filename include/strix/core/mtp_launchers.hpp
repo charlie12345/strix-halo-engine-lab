@@ -14,6 +14,7 @@ namespace strix {
 struct ModelContract;
 struct MtpNativeContext;
 struct MtpTensorView;
+namespace mtp_draft_selector { struct Selection; }
 
 // ---- embedding ----
 void preflight_hip_mtp_embedding(const MtpNativeContext&,std::uint32_t token);
@@ -42,9 +43,9 @@ void launch_hip_mtp_route_rows(std::span<const MtpNativeContext> contexts,void* 
 enum class MtpInjectRole : unsigned { attention, mlp };
 void preflight_hip_mtp_inject(const MtpNativeContext&,MtpInjectRole);
 void launch_hip_mtp_inject(const MtpNativeContext&,MtpInjectRole,void* stream);
-// Multi-session draft batch (at most 8 contexts, on `stream`): every context's inject, and every context's
-// publish_next_state copy (wide_next -> wide_current); each row equals its own one-token launch/copy.
-void launch_hip_mtp_inject_rows(std::span<const MtpNativeContext> contexts,MtpInjectRole,void* stream);
+// Draft rows (at most 8 contexts). An MLP inject may also publish the same
+// rounded BF16 elements directly to wide_current, saving the wide_next copy.
+void launch_hip_mtp_inject_rows(std::span<const MtpNativeContext> contexts,MtpInjectRole,void* stream,bool publish=false);
 void launch_hip_mtp_publish_next_rows(std::span<const MtpNativeContext> contexts,void* stream);
 void preflight_hip_mtp_moe_combine(const MtpNativeContext&);
 void launch_hip_mtp_moe_combine(const MtpNativeContext&,void* stream);
@@ -67,6 +68,9 @@ void launch_hip_mtp_lm_head(const MtpNativeContext&,void* stream);
 // non-zero); nullptr = ungated.
 void launch_hip_q8_head_rows(const std::uint16_t* hidden,const void* q8_rows,std::uint32_t hidden_size,
     std::uint32_t rows,float* logits,void* stream,const std::uint32_t* halt=nullptr);
+// Same Q4G64 row format and R1 LM-head kernel as the target's TURBO head.
+void launch_hip_q4_g64_head_rows(const std::uint16_t* hidden,const void* q4_rows,std::uint32_t hidden_size,
+    std::uint32_t rows,float* logits,void* stream,const mtp_draft_selector::Selection&,bool fused);
 // The same Q8_0 rows for 1..8 inputs (draft batch members sharing a gathered vocabulary prefix): the shared LM-head
 // rows kernel reads each row once and gives every input the one-row launch's bits. Ungated (a member's chain cut
 // only skips its argmax). False, with nothing launched, when the one-row form would read a registered compact copy

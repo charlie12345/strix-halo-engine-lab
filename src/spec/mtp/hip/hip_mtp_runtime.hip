@@ -436,9 +436,8 @@ struct HipMtpRuntime::Impl {
             last_target=rows.back().hidden;last_teacher_next_input=rows.back().next_input_token;
         } catch(...) {failure();throw;}
     }
-    // Sync-free proposal chain: identical stage launches to run_current per row,
-    // except the head/selector and the device-fed next input token.
-    // Each draft completes before the next when min_probability > 0 or keep_drafting is set.
+    // The device feeds each selected token into the next proposal. Supported cuts
+    // run in the selector; a host-only keep callback still needs each reply.
     // The draft chain in phases (chain() runs them in order; a cohort interleaves the phases of several
     // sessions, each on its own stream): begin, then per step launch and decide, then finish.
     // requested, depth, k, stop and policy: spec::MtpDraftChainSteps (include/strix/spec/mtp/mtp_depth_policy.hpp).
@@ -508,14 +507,12 @@ struct HipMtpRuntime::Impl {
             // Default (0): the chain depth, i.e. no wait inside the chain and one read at chain_finish; 1..16 keeps a
             // bounded lookahead.
             static const bool device_cut=envcfg::flag("STRIX_MTP_DEVICE_CUT",true);
-            static const bool expanded_cut=envcfg::lookup_unrecorded("STRIX_MTP_DEVICE_CUT")!=nullptr;
             static const auto cut_ahead_setting=envcfg::integer("STRIX_MTP_DEVICE_CUT_AHEAD",0);
             const bool cost_cut=schedule.kind!=spec::MtpDraftSchedule::Kind::off && lookup_prefix.empty() &&
                 depth<=spec::MtpDraftSchedule::max_depth;
             cs.cut=spec::make_mtp_draft_cut(confidence_depth.enabled(),confidence_depth.threshold(),min_probability,depth);
             if(cost_cut) cs.cut.flags|=spec::MtpDraftCut::schedule;
-            cs.device_cut=device_cut && (confidence_depth.enabled() || expanded_cut) &&
-                cs.cut.armed() && !sampler && !policy.fixed() &&
+            cs.device_cut=device_cut && cs.cut.armed() && !sampler && !policy.fixed() &&
                 !draft->records_runner_up() && (!keep_drafting || cost_cut);
             cs.cut_ahead=spec::mtp_device_cut_ahead(cut_ahead_setting,depth);
             if(cs.device_cut) {
@@ -565,10 +562,14 @@ struct HipMtpRuntime::Impl {
                     launch_hip_mtp_shared_expert(c,stream);launch_hip_mtp_routed_experts(c,stream);launch_hip_mtp_moe_combine(c,stream);
                 } else {auto moe=fast_moe();moe.halt=c.halt;launch_hip_mtp_fast_moe(moe,stream);}
                 stage_mark(7);
-                launch_hip_mtp_inject(c,MtpInjectRole::mlp,stream);stage_mark(8);
-                // Armed: the gated publish kernel (same bytes); unarmed keeps the stream copy.
-                if(c.halt) launch_hip_mtp_publish_next_rows(std::span<const MtpNativeContext>(&c,1),stream);
-                else copy(owner->view(HipMtpBuffer::wide_current),owner->view(HipMtpBuffer::wide_next));
+                const std::span<const MtpNativeContext> row(&c,1);
+                if(c.halt && !stage_hook) {
+                    launch_hip_mtp_inject_rows(row,MtpInjectRole::mlp,stream,true);
+                } else {
+                    launch_hip_mtp_inject(c,MtpInjectRole::mlp,stream);stage_mark(8);
+                    if(c.halt) launch_hip_mtp_publish_next_rows(row,stream);
+                    else copy(owner->view(HipMtpBuffer::wide_current),owner->view(HipMtpBuffer::wide_next));
+                }
                 stage_mark(9);
                 if(k<cs.lookup_prefix.size()) {
                     // This step only builds the causal state for the next input.
@@ -1127,7 +1128,10 @@ void HipMtpRuntime::enable_draft_chain(HipMtpDraftHeadConfig config,bool exact) 
         log("router",t.router);log("expert_gate",t.expert_gate);log("expert_up",t.expert_up);log("expert_down",t.expert_down);
         log("shared_gate",t.shared_gate);log("shared_up",t.shared_up);log("shared_down",t.shared_down);log("shared_scalar_gate",t.shared_scalar_gate);
         log("head_norm",t.head_norm);log("head_down",t.head_down);log("head_up",t.head_up);
-        log("lm_head",t.lm_head,config.q4?"q4_0-head-gather-v1":(config.full?"native-full":"native-subset-gather"));
+        const char* head_form=config.iu4==HipMtpDraftHeadIu4::fused?"q4_g64-head-selector-v1":
+            config.iu4==HipMtpDraftHeadIu4::split?"q4_g64-head-gather-v1":
+            config.q4?"q4_0-head-gather-v1":config.full?"native-full":"native-subset-gather";
+        log("lm_head",t.lm_head,head_form);
     }
     p.draft=std::make_unique<HipMtpDraftHead>(reinterpret_cast<const void*>(head.runtime->address),std::move(config),p.owner->stream());
 }
@@ -1517,8 +1521,12 @@ void HipMtpRuntime::draft_batch_launch(std::span<HipMtpRuntime* const> rows,void
         launch_hip_mtp_hyper_mix_draft_rows(contexts,MtpHyperRole::mlp,hc+inject,stream);stage(5);
         launch_hip_mtp_route_rows(contexts,stream);stage(6);
         launch_hip_mtp_fast_moe_rows(moe,stream);stage(7);
-        launch_hip_mtp_inject_rows(contexts,MtpInjectRole::mlp,stream);stage(8);
-        launch_hip_mtp_publish_next_rows(contexts,stream);stage(9);
+        launch_hip_mtp_inject_rows(contexts,MtpInjectRole::mlp,stream,!verify);
+        if(verify) {
+            stage(8);
+            launch_hip_mtp_publish_next_rows(contexts,stream);
+        }
+        stage(9);
         launch_hip_mtp_hyper_mix_draft_rows(contexts,MtpHyperRole::head,nullptr,stream);stage(10);
         HipMtpDraftHead::launch_rows(heads,hidden,k,shared_head_rows,stream);stage(11);
         host_phase_mark("2l draft batch step launch");

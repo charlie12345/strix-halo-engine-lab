@@ -4,7 +4,7 @@
 // device word; every later kernel of the chain's draft steps receives that word as `halt` and returns at
 // entry, before any load, once it is non-zero. Stream order publishes the store to the later launches, so
 // the word is constant for the whole grid of any gated launch (the exit is uniform: no partial outputs,
-// no completion counters touched). nullptr = ungated (EXACT, replay, teacher rows, unarmed chains).
+// no completion counters touched). nullptr = ungated (replay, teacher rows, unarmed chains).
 // The argument is a kernel parameter, so the test is a scalar load and a scalar branch.
 namespace strix {
 #if defined(__HIPCC__) || defined(__CUDACC__)

@@ -3,6 +3,7 @@
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/numeric/bf16_bits.hpp"
 #include "core/gemv_tree.hpp"
+#include "core/mtp/hip_mtp_draft_selector.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/levers.hpp"
 #include "strix/hip_qwen_dpp_reduce.hpp"
@@ -619,9 +620,10 @@ using LeanGreedy = strix::argmax::Partial;
 // separate partials launch (a second read of every logit) is not needed. The records hold the
 // same logits and the reduce is a total order, so the finish reply is unchanged.
 struct LmHeadRowsRecords { LeanGreedy* row[16]; };
-template <unsigned Waves, unsigned Rows, unsigned Groups, bool Q6, bool Greedy, bool Q4 = false>
+template <unsigned Waves, unsigned Rows, unsigned Groups, bool Q6, bool Greedy, bool Q4 = false, bool BlockLogits = false>
 __device__ __forceinline__ void lm_head_rows_body(uint4* staged, const LmHeadRowsViews& views, const void* weights,
-    std::uint32_t input_width, std::uint32_t output_width, const LmHeadRowsRecords* records) {
+    std::uint32_t input_width, std::uint32_t output_width, const LmHeadRowsRecords* records, float* block_logits = nullptr) {
+    static_assert(!BlockLogits || Rows == 1);
     const auto* lds = reinterpret_cast<const std::uint16_t*>(staged);
     [[maybe_unused]] auto* best = reinterpret_cast<LeanGreedy*>(staged + Rows * (input_width / 8U));
     if constexpr (Groups > 1) {
@@ -637,7 +639,7 @@ __device__ __forceinline__ void lm_head_rows_body(uint4* staged, const LmHeadRow
     for (unsigned group = 0; group < Groups; ++group) {
     const auto row = (static_cast<std::uint32_t>(blockIdx.x) * Groups + group) * Waves +
         static_cast<std::uint32_t>(threadIdx.x) / 32U;
-    if (row >= output_width) { if constexpr (Greedy) break; else return; }
+    if (row >= output_width) { if constexpr (Greedy || BlockLogits) break; else return; }
     float partial[Rows][8]{};
     const auto* blocks = static_cast<const Q8Block*>(weights) +
         static_cast<std::uint64_t>(row) * (input_width / 32U);
@@ -708,6 +710,7 @@ __device__ __forceinline__ void lm_head_rows_body(uint4* staged, const LmHeadRow
             p[0] += p[2]; p[1] += p[3];
             p[0] += p[1];
             views.output[r][row] = p[0];
+            if constexpr (BlockLogits) block_logits[group * Waves + threadIdx.x / 32U] = p[0];
             if constexpr (Greedy) {
                 auto& slot = best[(static_cast<std::uint32_t>(threadIdx.x) / 32U) * Rows + r];
                 slot = strix::argmax::choose(slot, strix::argmax::load(p[0], row));
@@ -739,6 +742,21 @@ void prefetch8_wave_q4_lm_head_rows_kernel(LmHeadRowsViews views, const void* we
     if (mtp_stage_halted(halt)) return;  // stage gate (compact draft head); nullptr = ungated
     extern __shared__ uint4 staged[];
     lm_head_rows_body<Waves, Rows, Groups, false, false, true>(staged, views, weights, input_width, output_width, nullptr);
+}
+template <bool Second>
+__global__ __launch_bounds__(mtp_draft_selector::threads)
+void q4_g64_draft_head_selector(LmHeadRowsViews views,const void* weights,std::uint32_t hidden,std::uint32_t rows,
+    mtp_draft_selector::Selection select) {
+    if(mtp_stage_halted(select.halt)) return;
+    constexpr unsigned waves=8;
+    constexpr unsigned tile=mtp_draft_selector::threads;
+    extern __shared__ uint4 staged[];
+    __shared__ float logits[tile];
+    lm_head_rows_body<waves,1,tile/waves,false,false,true,true>(staged,views,weights,hidden,rows,nullptr,logits);
+    __syncthreads();
+    const auto row=static_cast<std::uint64_t>(blockIdx.x)*tile+threadIdx.x;
+    mtp_draft_selector::reduce<Second>(row<rows?logits[threadIdx.x]:0.0F,select.ids,rows,select.partials,select.done,
+        select.step,select.slots,select.reply,select.halt,select.cut,select.schedule);
 }
 template <unsigned Waves, unsigned Rows, unsigned Groups>
 __global__ __launch_bounds__(32U * Waves)
@@ -2061,6 +2079,27 @@ void launch_hip_q8_head_rows(const std::uint16_t* hidden,const void* q8_rows,std
         dim3(rows/8U+static_cast<std::uint32_t>(rows%8U!=0U)),dim3(256U),0,reinterpret_cast<hipStream_t>(stream),
         hidden,q8_rows,hidden_size,rows,logits,halt);
     check_hip(hipGetLastError(),"Q8 draft head rows launch");
+}
+void launch_hip_q4_g64_head_rows(const std::uint16_t* hidden,const void* q4_rows,std::uint32_t hidden_size,
+    std::uint32_t rows,float* logits,void* stream,const mtp_draft_selector::Selection& selection,bool fused) {
+    if(!hidden || !q4_rows || !logits || !stream || !rows || !hidden_size ||
+       hidden_size%weight::Q4G64Storage::elements || hidden_size>10240U || reinterpret_cast<std::uintptr_t>(q4_rows)%4U ||
+       (fused && reinterpret_cast<std::uintptr_t>(hidden)%16U))
+        throw std::invalid_argument("Q4G64 draft head rows geometry/views invalid");
+    LmHeadRowsViews views{};
+    views.input[0]=hidden;views.output[0]=logits;
+    const auto s=reinterpret_cast<hipStream_t>(stream);
+    if(fused) {
+        constexpr unsigned tile=mtp_draft_selector::threads;
+        const dim3 grid(1U+(rows-1U)/tile);
+        q6p::iu4::decode_head_launches.fetch_add(1U,std::memory_order_relaxed);
+        if(selection.runner_up)
+            STRIX_HIP_LAUNCH_GGL(Wave32,q4_g64_draft_head_selector<true>,grid,dim3(tile),hidden_size*2U,s,
+                views,q4_rows,hidden_size,rows,selection);
+        else STRIX_HIP_LAUNCH_GGL(Wave32,q4_g64_draft_head_selector<false>,grid,dim3(tile),hidden_size*2U,s,
+            views,q4_rows,hidden_size,rows,selection);
+    } else launch_lm_head_rows_format<1,false,true>(views,q4_rows,hidden_size,rows,s,selection.halt);
+    check_hip(hipGetLastError(),"Q4G64 draft head rows launch");
 }
 bool launch_hip_q8_head_rows_shared(std::span<const std::uint16_t* const> hidden,std::span<float* const> logits,
     const void* q8_rows,std::uint32_t hidden_size,std::uint32_t rows,void* stream) {

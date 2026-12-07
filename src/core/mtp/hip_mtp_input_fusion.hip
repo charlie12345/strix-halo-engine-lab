@@ -104,6 +104,12 @@ __device__ float coefficient(const unsigned char* row,unsigned column) {
     const auto code=static_cast<signed char>(block[2U+column%32U]);
     return scale*static_cast<float>(code);
 }
+__device__ __forceinline__ void store_fused_input(const HipMtpInputFusionRequest& r,unsigned index,float embedding,float hidden) {
+    const float v=embedding+hidden;
+    if(r.output_storage==HipMtpInputStorage::bf16)reinterpret_cast<std::uint16_t*>(r.output.address)[index]=to_bf16(v);
+    else reinterpret_cast<float*>(r.output.address)[index]=v;
+}
+template<bool Broadcast>
 __global__ __launch_bounds__(128) void mtp_input_projections(HipMtpInputFusionRequest r) {
     if(mtp_stage_halted(r.halt))return; // stage gate
     const unsigned output_row=blockIdx.x*blockDim.x+threadIdx.x;
@@ -114,7 +120,8 @@ __global__ __launch_bounds__(128) void mtp_input_projections(HipMtpInputFusionRe
     float embedding=0.0F;
     for(unsigned col=0;col<h;++col)embedding=fmaf(coefficient(row,col),input[col],embedding);
     auto* output=reinterpret_cast<float*>(r.projection_scratch.address);
-    output[output_row]=rounded(embedding,r.projection_rounding);
+    const float embedding_projection=rounded(embedding,r.projection_rounding);
+    output[output_row]=embedding_projection;
     // Reuse each hidden-half coefficient across the HC chains. Each chain still
     // evaluates coefficient-first FMA in ascending column order, rounding once.
     float sums[4]={0.0F,0.0F,0.0F,0.0F};
@@ -123,8 +130,12 @@ __global__ __launch_bounds__(128) void mtp_input_projections(HipMtpInputFusionRe
         for(unsigned stream=0;stream<r.hc_count;++stream)
             sums[stream]=fmaf(weight,input[h+stream*h+col],sums[stream]);
     }
-    for(unsigned stream=0;stream<r.hc_count;++stream)
-        output[h+stream*h+output_row]=rounded(sums[stream],r.projection_rounding);
+    for(unsigned stream=0;stream<r.hc_count;++stream) {
+        const auto i=stream*h+output_row;
+        const float hidden_projection=rounded(sums[stream],r.projection_rounding);
+        output[h+i]=hidden_projection;
+        if constexpr(Broadcast) store_fused_input(r,i,embedding_projection,hidden_projection);
+    }
 }
 // Same chains as mtp_input_projections, one thread per chain: role 0 is the
 // embedding chain, role 1 + s the HC stream s chain, each coefficient-first
@@ -132,6 +143,7 @@ __global__ __launch_bounds__(128) void mtp_input_projections(HipMtpInputFusionRe
 // row halves (4 Q8 blocks = 136 bytes each) with coalesced loads, instead of
 // every lane walking its own 5 KB row.
 constexpr unsigned kStagedRows=32U,kStagedColumns=128U,kStagedRun=kStagedColumns/32U*34U;
+template<bool Broadcast>
 __global__ __launch_bounds__(160) void mtp_input_projections_staged(HipMtpInputFusionRequest r) {
     if(mtp_stage_halted(r.halt))return; // stage gate (uniform: before the LDS stage and barriers)
     __shared__ __align__(8) unsigned char stage[kStagedRows][2][kStagedRun];
@@ -163,18 +175,24 @@ __global__ __launch_bounds__(160) void mtp_input_projections_staged(HipMtpInputF
         }
         __syncthreads();
     }
-    if(role>r.hc_count)return;
     auto* output=reinterpret_cast<float*>(r.projection_scratch.address);
-    output[(role==0U?0U:h+(role-1U)*h)+first+local]=rounded(sum,r.projection_rounding);
+    const float projected=rounded(sum,r.projection_rounding);
+    if(role<=r.hc_count) output[(role==0U?0U:h+(role-1U)*h)+first+local]=projected;
+    if constexpr(Broadcast) {
+        // Every role of this output row is in this block. Broadcast the
+        // separately rounded embedding projection before storing the sum.
+        __shared__ float embedding_projection[kStagedRows];
+        if(role==0U) embedding_projection[local]=projected;
+        __syncthreads();
+        if(role>0U && role<=r.hc_count) store_fused_input(r,(role-1U)*h+first+local,embedding_projection[local],projected);
+    }
 }
 __global__ __launch_bounds__(128) void mtp_input_broadcast_add(HipMtpInputFusionRequest r) {
     if(mtp_stage_halted(r.halt))return; // stage gate
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=r.hidden_size*r.hc_count)return;
     const auto* projections=reinterpret_cast<const float*>(r.projection_scratch.address);
-    const float v=projections[i%r.hidden_size]+projections[r.hidden_size+i];
-    if(r.output_storage==HipMtpInputStorage::bf16)reinterpret_cast<std::uint16_t*>(r.output.address)[i]=to_bf16(v);
-    else reinterpret_cast<float*>(r.output.address)[i]=v;
+    store_fused_input(r,i,projections[i%r.hidden_size],projections[r.hidden_size+i]);
 }
 // Draft-only fused projection + broadcast add: one wave per output row reads the
 // packed row once; lanes own 8-column groups, then a wave tree. Same rounding
@@ -446,10 +464,15 @@ void launch_hip_mtp_input_fusion(const HipMtpInputFusionRequest& r,void* raw_str
     hip_check(hipPeekAtLastError(),"MTP input fusion prior HIP error");
     hipLaunchKernelGGL(HIP_KERNEL_NAME(mtp_input_norms<256U>),dim3(2U),dim3(256U),0U,stream,r);hip_check(hipGetLastError(),"MTP input norms launch");
     const unsigned jobs=r.hidden_size;
-    if(r.hidden_size%kStagedColumns==0U && r.projection_row_stride_bytes%8U==0U && r.packed_projection.address%8U==0U)
-        hipLaunchKernelGGL(mtp_input_projections_staged,dim3(r.hidden_size/kStagedRows),dim3(kStagedRows*(1U+r.hc_count)),0U,stream,r);
-    else hipLaunchKernelGGL(mtp_input_projections,dim3((jobs+127U)/128U),dim3(128U),0U,stream,r);
+    const auto project=[&]<bool Broadcast>() {
+        if(r.hidden_size%kStagedColumns==0U && r.projection_row_stride_bytes%8U==0U && r.packed_projection.address%8U==0U)
+            hipLaunchKernelGGL(mtp_input_projections_staged<Broadcast>,dim3(r.hidden_size/kStagedRows),dim3(kStagedRows*(1U+r.hc_count)),0U,stream,r);
+        else hipLaunchKernelGGL(mtp_input_projections<Broadcast>,dim3((jobs+127U)/128U),dim3(128U),0U,stream,r);
+    };
+    if(r.halt) project.template operator()<true>();
+    else project.template operator()<false>();
     hip_check(hipGetLastError(),"MTP split projection launch");
+    if(r.halt) return;
     const unsigned outputs=r.hidden_size*r.hc_count;
     hipLaunchKernelGGL(mtp_input_broadcast_add,dim3((outputs+127U)/128U),dim3(128U),0U,stream,r);hip_check(hipGetLastError(),"MTP broadcast add launch");
 }

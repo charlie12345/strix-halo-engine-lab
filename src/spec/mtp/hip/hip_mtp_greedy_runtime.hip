@@ -967,10 +967,10 @@ HipMtpGreedyCycleResult HipMtpGreedyRuntime::cycle(const HipMtpTargetHiddenTicke
             if(log_timing) {
                 const auto ms=[](Clock::duration elapsed) {return std::chrono::duration<double,std::milli>(elapsed).count();};
                 std::fprintf(stderr,
-                    "mtp-cycle-timing rows=%u active=%u steps=%llu accepted=%u emitted=%zu draft_ms=%.6f verify_ms=%.6f reconcile_ms=%.6f joined=%u\n",
+                    "mtp-cycle-timing rows=%u active=%u steps=%llu accepted=%u emitted=%zu draft_ms=%.6f verify_ms=%.6f reconcile_ms=%.6f joined=%u requested=%u\n",
                     physical_rows,out.target_window_rows,static_cast<unsigned long long>(draft_steps),out.accepted_candidates,
                     out.emitted_tokens.size(),ms(verify_start-draft_start),ms(verify_end-verify_start),
-                    ms(Clock::now()-verify_end),resident?1U:0U);
+                    ms(Clock::now()-verify_end),resident?1U:0U,depth);
             }
             out.verify_wall_ms = verify_ms;
             return out;

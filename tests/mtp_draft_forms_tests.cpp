@@ -65,13 +65,15 @@ static bool head_batch_forms() {
     auto bf16q4=q4h;bf16q4.source=HipMtpDraftHeadSource::bf16;
     auto runner=q8;runner.runner_up=true;
     auto wide=q8;wide.hidden_size=2560U;
+    auto iu4=q8;iu4.iu4=strix::HipMtpDraftHeadIu4::fused;
     bool ok=hip_mtp_draft_head_batch_forms(q8,q8) && hip_mtp_draft_head_batch_forms(q4h,q4h) &&
         hip_mtp_draft_head_batch_forms(bf16q4,bf16q4) && hip_mtp_draft_head_batch_forms(runner,runner);
     // Mixed forms, full heads, BF16 rows without the Q4 copy, other widths / runner-up modes stay out.
     ok=ok && !hip_mtp_draft_head_batch_forms(q8,q4h) && !hip_mtp_draft_head_batch_forms(q4h,q8) &&
         !hip_mtp_draft_head_batch_forms(full,full) && !hip_mtp_draft_head_batch_forms(q8,full) &&
         !hip_mtp_draft_head_batch_forms(bf16,bf16) && !hip_mtp_draft_head_batch_forms(q4h,bf16q4) &&
-        !hip_mtp_draft_head_batch_forms(q8,runner) && !hip_mtp_draft_head_batch_forms(q8,wide);
+        !hip_mtp_draft_head_batch_forms(q8,runner) && !hip_mtp_draft_head_batch_forms(q8,wide) &&
+        !hip_mtp_draft_head_batch_forms(iu4,iu4) && !hip_mtp_draft_head_batch_forms(iu4,q8);
     return ok;
 }
 

@@ -1047,7 +1047,8 @@ public:
                 }
             }
         }
-        check(block::enqueue(args, stream_, row_limit, serve::hip_controller_row_tile()));
+        check(block::enqueue(args, stream_, row_limit, serve::hip_controller_row_tile(),
+                             serve::hip_controller_widen_one_row()));
 #else
         args.norm_epsilon = kMiniController.epsilon;
         const bool wide = dense_policy_.prefers_cuda_controller(chunk_kind_, args.rows);

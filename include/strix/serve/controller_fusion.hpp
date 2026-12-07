@@ -45,4 +45,10 @@ inline constexpr auto kHipControllerRowTileControl = "STRIX_HIP_CONTROLLER_ROW_T
     return tile;
 }
 
+// Test a wider grid for the two-launch R1 controller.
+[[nodiscard]] inline bool hip_controller_widen_one_row() {
+    static const bool enabled = envcfg::flag("STRIX_HIP_CONTROLLER_R1_WIDE", false, EnvFlagMatch::exact);
+    return enabled;
+}
+
 }  // namespace strix::serve

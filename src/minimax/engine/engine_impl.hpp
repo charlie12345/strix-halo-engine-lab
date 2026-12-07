@@ -1425,6 +1425,7 @@ struct Engine::Impl {
     }
 
     [[nodiscard]] std::size_t decode_table_tiles() const noexcept {
+        if (opt.slots == 1U) return (opt.step_rows + kMaxStepRows - 1U) / kMaxStepRows;
         return opt.step_rows > kMaxStepRows ? std::max(1U, std::min(opt.slots, opt.step_rows)) : 1U;
     }
 

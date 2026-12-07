@@ -139,6 +139,21 @@ int main() {
         check(d.acceptance(2, true, 0) < 0.7, "a cold miss immediately lowers posterior below gate (single occurrence = unanimous)");
     }
     {
+        V prompt;
+        for (std::uint32_t token = 1U; token <= 50U; ++token) prompt.push_back(token);
+        prompt.push_back(1U);
+        for (const std::uint32_t cap : {7U, 15U, 31U}) {
+            MtpContextDraftConfig config;
+            config.max_rows = cap;
+            MtpContextDraft d(config);
+            d.reset(prompt);
+            std::vector<double> acceptance;
+            const auto draft = d.begin_cycle(2U, {}, 0U, 32U, acceptance);
+            check(draft == V(prompt.begin() + 2, prompt.begin() + 2 + cap) && acceptance.size() == cap,
+                  "context copy honors 8, 16 and 32 row verify budgets");
+        }
+    }
+    {
         MtpContextDraft d; d.reset(V{1,2,3,4,5,6,99,1});
         std::vector<double> acc;
         d.begin_cycle(2, V{3}, 1, 7, acc, 0.7F);

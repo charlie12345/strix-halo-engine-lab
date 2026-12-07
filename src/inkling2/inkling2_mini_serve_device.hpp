@@ -508,6 +508,10 @@ inline MiniServeCohort make_mini_device_cohort(
                     };
                 });
                 decoder->set_sliced_prefill_group(opt.sliced_prefill && route);
+#if defined(__HIPCC__)
+                decoder->set_packed_group_projections(route &&
+                    envcfg::flag("STRIX_INK_PACKED_PROJECTIONS", false, EnvFlagMatch::exact));
+#endif
             }
 #if !defined(__HIPCC__)
             decoder->set_packed_paged_attention_split(arithmetic.allow_width_dependent_trial(mode.paged &&

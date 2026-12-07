@@ -894,18 +894,26 @@ void Engine::Impl::update_step_tables(std::span<const Row> rows) {
             tab_valid = true;
         }
     } else {
-        // Tile the incumbent operators without splitting a causal slot window.
-        std::vector<strix::session::SlotRows> windows;
-        windows.reserve(std::min<std::size_t>(n, opt.slots));
-        for (const auto& row : rows) {
-            if (windows.empty() || windows.back().slot != row.slot) windows.push_back({row.slot, 0U});
-            ++windows.back().rows;
+        // A single causal window can use successive tiles. Attention writes each tile's KV before the next tile reads it.
+        // Multi-slot passes keep their existing slot boundaries.
+        if (opt.slots == 1U) {
+            for (std::size_t offset = 0; offset < n; offset += kMaxStepRows) {
+                const auto count = std::min<std::size_t>(kMaxStepRows, n - offset);
+                decode_tiles.push_back({offset, count, route::step_layout(rows.subspan(offset, count))});
+            }
+        } else {
+            std::vector<strix::session::SlotRows> windows;
+            windows.reserve(std::min<std::size_t>(n, opt.slots));
+            for (const auto& row : rows) {
+                if (windows.empty() || windows.back().slot != row.slot) windows.push_back({row.slot, 0U});
+                ++windows.back().rows;
+            }
+            if (windows.size() > opt.slots) throw std::invalid_argument("MiniMax wide step requires grouped slot rows");
+            strix::serve::for_each_slot_pass(windows, kMaxStepRows, [&](std::size_t, std::size_t,
+                                                                       std::size_t offset, std::size_t count) {
+                decode_tiles.push_back({offset, count, route::step_layout(rows.subspan(offset, count))});
+            });
         }
-        if (windows.size() > opt.slots) throw std::invalid_argument("MiniMax wide step requires grouped slot rows");
-        strix::serve::for_each_slot_pass(windows, kMaxStepRows, [&](std::size_t, std::size_t,
-                                                                   std::size_t offset, std::size_t count) {
-            decode_tiles.push_back({offset, count, route::step_layout(rows.subspan(offset, count))});
-        });
         if (decode_tiles.size() > decode_table_tiles()) throw std::logic_error("MiniMax decode tiles exceed table capacity");
         if (!attn_fused) return;
         tab_valid = false;

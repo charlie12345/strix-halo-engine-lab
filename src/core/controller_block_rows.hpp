@@ -160,7 +160,8 @@ template <unsigned Inputs>
 struct DownWeights {
     static_assert(Inputs % (16U * 32U) == 0U);
     weight_decode::Chunk<weight_decode::Format::bf16> chunk[Inputs / (16U * 32U)];
-    __device__ __forceinline__ DownWeights(const std::uint8_t* row, unsigned lane) {
+    __device__ __forceinline__ DownWeights(const std::uint8_t* row, unsigned lane, bool active = true) {
+        if (!active) return;
 #pragma unroll
         for (unsigned j = 0; j < Inputs / (16U * 32U); ++j) chunk[j] = {row, (lane + 32U * j) * 16U};
     }
@@ -219,12 +220,12 @@ __device__ __forceinline__ void gate_pair_sums(const Args& a, unsigned n, unsign
 // Launch 1 over (kDownBlocks, rows): the row's message and operand rows (recomputed by every block), then one
 // latent per wave. `block` is the block's index among the row's down blocks; a non-null `publish` (one-launch form) is
 // counted once by the block after its latents are visible device-wide.
-template <unsigned Regs>
+template <unsigned Regs, unsigned Latents = kThreads / 32U>
 __device__ __forceinline__ void controller_down_body(const Args& a, unsigned block, unsigned* publish) {
     constexpr unsigned width = kThreads * Regs;
     constexpr unsigned inputs = 2U * width;  // down K
     constexpr unsigned groups = kThreads / 32U;
-    static_assert(kDownBlocks * groups == kRank);
+    static_assert(Latents <= groups && kRank % Latents == 0U);
 
     __shared__ float message_row[width];
     __shared__ float stage[2U * width];  // operand rows [raw | message]
@@ -236,10 +237,11 @@ __device__ __forceinline__ void controller_down_body(const Args& a, unsigned blo
     const unsigned t = threadIdx.x, lane = t & 31U, wave = t >> 5U, row = blockIdx.y;
     const std::size_t offset = std::size_t{row} * width;
     const SplitRows out = split_rows(a);
-    const unsigned o = block * groups + wave;
+    const unsigned o = block * Latents + wave % Latents;
     // Row operands, then the down weights (in flight under the LDS-only prologue).
     const RowOperands<Regs> operands = row_operands<Regs>(a, offset);
-    const DownWeights<inputs> weights(reinterpret_cast<const std::uint8_t*>(a.down) + std::size_t{o} * inputs * 2U, lane);
+    const DownWeights<inputs> weights(reinterpret_cast<const std::uint8_t*>(a.down) + std::size_t{o} * inputs * 2U,
+                                      lane, wave < Latents);
 
     message_row_of<Regs>(a, operands, message_row, raw_row, scratch_a, scratch_b);
     if (block == 0U) {
@@ -251,6 +253,9 @@ __device__ __forceinline__ void controller_down_body(const Args& a, unsigned blo
     }
     operand_rows_of<Regs>(a, raw_row, message_row, stage, scratch_a);
 
+    // Narrow blocks are used only by the two-launch schedule. All waves help with the prologue.
+    if constexpr (Latents < groups)
+        if (wave >= Latents) return;
     const float sum = dense_linear::wave_sum32(down_lane_chain<inputs>(weights, stage, lane));
     if (lane == 0U) out.latent[std::size_t{row} * kRank + o] = ::strix::attn::group_indexer::bf16_round(sum);
     if (publish != nullptr) {
@@ -263,12 +268,12 @@ __device__ __forceinline__ void controller_down_body(const Args& a, unsigned blo
 // Launch 2 over (width / kGateOutputs, rows): kGateOutputs gate pairs and their controller values per block;
 // the row's last block to take the ticket (the one that reads `last_ticket`) runs the final norm over the whole
 // controller row. `block` is the block's index among the row's gate blocks; `reset` returns the ticket to zero.
-template <unsigned Regs>
+template <unsigned Regs, unsigned Outputs = kGateOutputs>
 __device__ __forceinline__ void controller_gate_body(const Args& a, unsigned block, unsigned* ticket,
                                                      unsigned last_ticket, bool reset) {
     constexpr unsigned width = kThreads * Regs;
     constexpr unsigned groups = kThreads / 32U;
-    static_assert(kGateOutputs % (8U * groups) == 0U);
+    static_assert(Outputs % (8U * groups) == 0U && width % Outputs == 0U);
 
     __shared__ float scratch_a[kThreads];
     __shared__ bool last;
@@ -284,8 +289,8 @@ __device__ __forceinline__ void controller_gate_body(const Args& a, unsigned blo
 #pragma unroll
     for (unsigned e = 0; e < 16U; ++e) lat[e] = out.latent[std::size_t{row} * kRank + 16U * member + e];
 #pragma unroll
-    for (unsigned step = 0; step < kGateOutputs / (8U * groups); ++step) {
-        const unsigned n = block * kGateOutputs + step * 8U * groups + 8U * wave + group;
+    for (unsigned step = 0; step < Outputs / (8U * groups); ++step) {
+        const unsigned n = block * Outputs + step * 8U * groups + 8U * wave + group;
         float forget = 0.0F, gain = 0.0F;
         gate_pair_sums(a, n, member, lat, forget, gain);
         if (member == 0U) out.controlled[offset + n] = ::strix::core::controller_mix(raw[n], message[n], forget, gain);
@@ -423,14 +428,14 @@ __global__ __launch_bounds__(kThreads) void controller_gate_tile_kernel(Args a, 
     controller_gate_tile_body<Regs>(a, blockIdx.x, tile);
 }
 
-template <unsigned Regs>
+template <unsigned Regs, unsigned Latents = kThreads / 32U>
 __global__ __launch_bounds__(kThreads) void controller_output_projection_kernel(Args a) {
-    controller_down_body<Regs>(a, blockIdx.x, nullptr);
+    controller_down_body<Regs, Latents>(a, blockIdx.x, nullptr);
 }
 
-template <unsigned Regs>
+template <unsigned Regs, unsigned Outputs = kGateOutputs>
 __global__ __launch_bounds__(kThreads) void controller_gate_kernel(Args a) {
-    controller_gate_body<Regs>(a, blockIdx.x, split_rows(a).ticket + blockIdx.y, gridDim.x - 1U, false);
+    controller_gate_body<Regs, Outputs>(a, blockIdx.x, split_rows(a).ticket + blockIdx.y, gridDim.x - 1U, false);
 }
 
 // One-launch form (one row, blockIdx.z = stream; controller_block_plan.hpp one_launch_admits): blocks
@@ -483,11 +488,22 @@ inline hipError_t enqueue_site(const Streams& s, unsigned* counters, hipStream_t
 // The fused controller over a.rows rows (two launches). `row_tile` (explicit request, resolved_row_tile) above 1 runs the
 // row-tile form: the same values, the weights loaded once per tile; 1 (or one row) keeps the per-row kernels.
 // hipErrorInvalidValue, nothing launched, where the arguments are not admitted.
-inline hipError_t enqueue(const Args& a, hipStream_t stream, unsigned row_limit = kMaxRows, unsigned row_tile = 1U) {
+inline hipError_t enqueue(const Args& a, hipStream_t stream, unsigned row_limit = kMaxRows, unsigned row_tile = 1U,
+                          bool widen_one_row = false) {
     if (!admits(a, row_limit)) return hipErrorInvalidValue;
     const unsigned tile = resolved_row_tile(a.rows, row_tile);
     switch (row_regs(a.width)) {
     case InstantiatedShape::regs: {
+        if (widen_one_row && a.rows == 1U) {
+            constexpr unsigned latents = 2U, outputs = 64U;
+            detail::controller_output_projection_kernel<InstantiatedShape::regs, latents>
+                <<<dim3(kRank / latents, 1U), kThreads, 0, stream>>>(a);
+            const hipError_t status = hipGetLastError();
+            if (status != hipSuccess) return status;
+            detail::controller_gate_kernel<InstantiatedShape::regs, outputs>
+                <<<dim3(a.width / outputs, 1U), kThreads, 0, stream>>>(a);
+            break;
+        }
         if (tile > 1U) {
             const unsigned tiles = row_tiles(a.rows, tile);
             detail::controller_down_tile_kernel<InstantiatedShape::regs>

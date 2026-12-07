@@ -1,5 +1,16 @@
 # Optimizations
 
+<a id="hip-model-verification-trials"></a>
+### HIP verification and scheduling controls
+
+`STRIX_MM_COPY_VERIFY_ROWS=8`, `16` or `32` selects the single-slot MiniMax cohort trial for greedy context-copy verification. The value caps the target window, including its pending row. The wider target uses successive eight-row tiles and commits the matched prefix through the existing verifier. Both ranks need the same setting. Unset or `0` keeps route selection automatic.
+
+`STRIX_MM_PF_MSA_LAZY_RESCALE=0` runs the always-rescale schedule in MiniMax row-group flash prefill. The existing lazy schedule remains the default within flash mode 3. That mode carries its own numerical profile.
+
+`STRIX_HIP_CONTROLLER_R1_WIDE=1` increases grid parallelism for Inkling's two-launch HIP controller at one row. Set `STRIX_HIP_CONTROLLER_SITE=0` to select the two-launch route. The wider grid is opt-in.
+
+`STRIX_INK_PACKED_PROJECTIONS=1` uses the shared packed attention projections for multi-member Inkling HIP prompt groups with the repacked expert image. The trial is off by default.
+
 <a id="platform-fast-capture-nonfinite"></a>
 ### FAST candidate failure capture
 

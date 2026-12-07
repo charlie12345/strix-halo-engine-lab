@@ -1269,7 +1269,8 @@ void ResidentDecoder<Binding>::prefill_group_chunks(std::span<const serve::Cohor
         const auto embeddings = embeddings_.span().first(std::size_t{total} * Model::hidden_width);
         const auto hidden = hidden_.span().first(embeddings.size());
         auto scope = backend_.programs().prefill_pass(total, static_cast<unsigned>(pass.size()), Model::model_id);
-        backend_.set_packed_prompt_projections(sliced_prefill_group_);
+        const bool packed_group = packed_group_projections_ && repacked_prefill_groups_ && pass.size() > 1U;
+        backend_.set_packed_prompt_projections(sliced_prefill_group_ || packed_group);
         try {
             // A whole-prompt pass shares one expert CSR across the concatenated
             // rows. Each stateful stage still receives the member's own chunk.

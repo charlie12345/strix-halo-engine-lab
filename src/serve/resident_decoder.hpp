@@ -1153,6 +1153,7 @@ public:
         prompt_group_arithmetic_ = std::move(rule);
     }
     void set_sliced_prefill_group(bool selected) noexcept { sliced_prefill_group_ = selected; }
+    void set_packed_group_projections(bool selected) noexcept { packed_group_projections_ = selected; }
 
     [[nodiscard]] auto prefill_group_expert_operands(moe_core::grouped_w4a4::Activations requested) const noexcept {
         return !sliced_prefill_group_ && repacked_prefill_groups_
@@ -3025,6 +3026,7 @@ private:
     bool repacked_prefill_groups_ = false;
     std::function<PrefillGroupArithmetic(std::uint64_t, std::uint64_t)> prompt_group_arithmetic_;
     bool sliced_prefill_group_ = false;
+    bool packed_group_projections_ = false;
     bool calibrated_decode_;            // calibrated decode-only image bound (BF16 prefill rows, compact decode rows)
     bool decode_only_weight_routes_ = false;
     bool fixed_decode_weight_image_ = false;

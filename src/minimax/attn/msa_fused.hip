@@ -15,6 +15,7 @@
 #include "attn_core/index_score_wmma.hpp"
 #include "attn_core/sparse_flash_keysplit.hpp"
 #include "attn_core/sparse_flash_rowgroup.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/levers.hpp"
 
 #include <cstdio>
@@ -2203,14 +2204,20 @@ template <bool DENSE> void launch_prefill_attend(const PrefillView& p, unsigned 
             const unsigned rows = scheduled.rows - p.first_window * kMaxRows;
             const MsaFlashArgs args{scheduled, DENSE ? 1U : 0U};
             const unsigned rg = p.rg_rows != 0U ? p.rg_rows : DENSE ? 8U : 4U;
-            const auto go = [&](auto rows_c) {
+            static const bool lazy = envcfg::flag("STRIX_MM_PF_MSA_LAZY_RESCALE", true, EnvFlagMatch::exact);
+            const auto go = [&](auto rows_c, auto opt_c) {
                 constexpr unsigned R = decltype(rows_c)::value;
+                constexpr unsigned Opt = decltype(opt_c)::value;
                 using RG = ks::RowGroup<kGroup, kHeadDim, MsaFlashPolicy::kMaxSegs, R>;
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (ks::flash_rowgroup_kernel<MsaFlashPolicy, ks::kRgLazyRescale, R>),
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (ks::flash_rowgroup_kernel<MsaFlashPolicy, Opt, R>),
                                    dim3((rows + RG::kRows - 1) / RG::kRows * v.kv_heads), dim3(RG::kThreads), 0, stream, args);
             };
-            if (rg == 8U) go(std::integral_constant<unsigned, 8>{});
-            else go(std::integral_constant<unsigned, 4>{});
+            const auto launch = [&](auto rows_c) {
+                if (lazy) go(rows_c, std::integral_constant<unsigned, ks::kRgLazyRescale>{});
+                else go(rows_c, std::integral_constant<unsigned, 0U>{});
+            };
+            if (rg == 8U) launch(std::integral_constant<unsigned, 8>{});
+            else launch(std::integral_constant<unsigned, 4>{});
             hip_check(hipGetLastError(), "minimax prefill flash attend (row groups)");
             if (flash_launches != nullptr) ++(*flash_launches)[rg == 8U ? 6U : 5U];
             return;

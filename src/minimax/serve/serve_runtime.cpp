@@ -230,6 +230,10 @@ public:
         opt.step_rows = sv::pair_step_rows(wide_cohort && sv::wide_cohort_rows_enabled(),
             cohort::kStepRows, opt.slots, lane_spec == sv::PairLaneSpec::speculate ? cohort::kStepRows : 1U, opt.max_rows,
             sv::cohort_startup_step_limits());
+        const auto copy_verify_choice = strix::envcfg::choice("STRIX_MM_COPY_VERIFY_ROWS", {"0", "8", "16", "32"}, 0);
+        const std::uint32_t copy_verify_rows = copy_verify_choice > 0 && opt.slots == 1U && !wide_cohort
+            ? cohort::kStepRows << static_cast<unsigned>(copy_verify_choice - 1) : 0U;
+        if (copy_verify_rows != 0U && opt.max_rows >= copy_verify_rows) opt.step_rows = copy_verify_rows;
         strix::dist::Group group;
         group.transport_capabilities = capabilities;
         group.rank = opt.rank;
@@ -331,7 +335,8 @@ public:
         bool prefix_agreed = false;
         // The cohort route retains prefixes by default (its slots' prefill rows, restored at the reuse alignment: ids equal
         // the cold prefill); STRIX_MM_SERVE_PREFIX=0 turns that off. The private lead keeps its opt-in.
-        const bool cohort_request = wide_cohort || cohort_route_requested(eng.slots());
+        const bool copy_verify = copy_verify_rows != 0U && eng.max_step_rows() == copy_verify_rows;
+        const bool cohort_request = wide_cohort || copy_verify || cohort_route_requested(eng.slots());
         const bool cohort_prefix = cohort_request && cohort_prefix_requested();
         const bool prefix_requested = session_config.reason != "baseline" && (lead::prefix_cache_requested() || cohort_prefix);
         bool conversation_agreed = false;
@@ -466,6 +471,7 @@ public:
             cohort_options.capacity = eng.capacity();
             cohort_options.lane_spec = lane_spec;
             cohort_options.step_rows = eng.max_step_rows();
+            cohort_options.single_slot_copy_verify = copy_verify;
             cohort_options.sampling = shared.sampling && eng.slots() <= cohort::score_rows(cohort_options.step_rows);
             cohort_options.drafter_inflight = drafter == nullptr || dspark_mode == ds::Mode::off || lane_spec == sv::PairLaneSpec::plain ? 0U :
                 dspark_mode == ds::Mode::automatic && !slot_draft && !wide_cohort ? std::min<std::uint32_t>(dspark_inflight, 1U) : dspark_inflight;
@@ -593,6 +599,14 @@ public:
             const char* lookup_windows = lookup("STRIX_MM_LOOKUP");  // =0 drops the lookup windows, as on the Lead
             cohort_config.context_draft = lane_spec != sv::PairLaneSpec::plain &&
                 (lookup_windows == nullptr || std::strcmp(lookup_windows, "0") != 0);
+            if (copy_verify) {
+                cohort_config.sampled_drafts = false;
+                const auto depth = copy_verify_rows - 1U;
+                cohort_config.max_draft = depth;
+                cohort_config.max_draft_by_live = {depth, depth, 0U};
+                cohort_config.draft.max_rows = depth;
+                std::fprintf(stderr, "strix-minimax-copy-verify/v1 max_rows=%u mode=greedy\n", copy_verify_rows);
+            }
             // STRIX_SERVE_STEP_TRACE=1: one stderr line per scheduler step (diagnostic; no schedule or bits change)
             const char* step_trace = lookup("STRIX_SERVE_STEP_TRACE");
             cohort_config.trace_steps = step_trace != nullptr && std::strcmp(step_trace, "1") == 0;

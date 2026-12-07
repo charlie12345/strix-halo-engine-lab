@@ -58,9 +58,9 @@ void check(std::span<const std::uint32_t> drafts, std::span<const std::uint32_t>
 void check_continuation_epochs() {
     using namespace strix::spec;
     const auto& lever=strix::hip_mtp_continuation_lever;
-    require(!strix::lever::select(lever,{},nullptr).on &&
+    require(strix::lever::select(lever,{},nullptr).on &&
             strix::lever::select(lever,{},"1").on && !strix::lever::select(lever,{},"0").on,
-        "continuation requires explicit opt-in");
+        "continuation defaults on and an explicit 0 turns it off");
 
     MtpContinuationEpochs epochs(UINT64_MAX - 1U);
     const auto a=epochs.reserve({false,false});

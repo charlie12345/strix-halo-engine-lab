@@ -61,8 +61,9 @@ void resident_mtp_depth_policy() {
     MC_CHECK(sp::bundle_draft_depth(1U, false, 2U, fixed3) == 2U, "an explicit profile depth wins over the policy");
     MC_CHECK(sp::bundle_draft_depth(1U, true, 0U, fixed3) == 0U, "profile adaptive drops the cap");
     MC_CHECK(sp::bundle_draft_depth(0U, false, 0U, fixed3) == 0U, "an uncapped target keeps the bundle depth set");
-    MC_CHECK(!sp::device_handoff_default(adaptive_policy) && sp::device_handoff_default(fixed3),
-             "the reconcile handoff defaults on only under a fixed depth policy");
+    MC_CHECK(sp::device_handoff_default(adaptive_policy) && sp::device_handoff_default(fixed3) &&
+             !sp::device_handoff_default(adaptive_policy, true),
+             "the reconcile handoff defaults on under any depth policy and off under YaRN");
 
     // The injected backend enqueues dependent slot operations; only a synchronization runs them and makes their
     // replies visible. The chain's step decisions are the runtime's own (sp::mtp_draft_chain_after_step, the

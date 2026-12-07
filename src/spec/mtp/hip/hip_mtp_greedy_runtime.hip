@@ -65,9 +65,9 @@ std::uint32_t cohort_budget_rows() {
 // checks their status, so the host's next-cycle setup overlaps their GPU time instead of a fence. Same
 // launches in the same stream order: tokens, drafts and caches are unchanged.
 bool mtp_device_handoff() {
-    // Default on under a fixed depth policy (spec::device_handoff_default).
+    // Default on, off under YaRN (spec::device_handoff_default).
     static const bool on=strix::envcfg::flag("STRIX_MTP_DEVICE_HANDOFF",
-        spec::device_handoff_default(spec::configured_mtp_depth_policy()));
+        spec::device_handoff_default(spec::configured_mtp_depth_policy(),spec::MtpRotaryInput::yarn()));
     return on;
 }
 bool session_matches(const SerialSessionContext& a,const SerialSessionContext& b) {

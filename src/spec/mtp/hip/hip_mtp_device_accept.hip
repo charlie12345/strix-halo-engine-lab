@@ -67,7 +67,8 @@ struct HipMtpDeviceAccept::Impl {
 };
 
 bool hip_mtp_device_accept_enabled() {
-    static const bool enabled = envcfg::flag("STRIX_MTP_DEVICE_ACCEPT", false, EnvFlagMatch::exact);
+    static const bool enabled = envcfg::flag("STRIX_MTP_DEVICE_ACCEPT",
+        spec::mtp_deferred_default_on(spec::MtpRotaryInput::yarn()), EnvFlagMatch::exact);
     return enabled;
 }
 

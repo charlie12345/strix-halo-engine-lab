@@ -2540,6 +2540,8 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
         static const bool noted=[&]{std::cerr<<"fast-prefill MoE:"<<receipt<<"\n";return true;}();
         (void)noted;
     }
+    // The deferred MTP levers default OFF under YaRN: publish the run's rotary mode before any of them is read.
+    strix::spec::MtpRotaryInput::publish(o.rotary.mode() == RotaryMode::yarn);
     {   // all-on record (one process-once site per lever)
         static const bool noted = [&] {
             strix::profile::all_on::engaged("STRIX_QPF2K_MOE_DIRECT_B", direct.effective, direct.reason, std::cerr);

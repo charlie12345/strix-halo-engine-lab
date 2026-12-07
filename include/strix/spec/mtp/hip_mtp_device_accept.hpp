@@ -2,6 +2,7 @@
 
 #include "strix/spec/verify/device_window_accept.hpp"
 #include "strix/lever.hpp"
+#include "strix/spec/mtp/mtp_deferred_default.hpp"
 #include <memory>
 #include <span>
 
@@ -27,12 +28,17 @@ struct HipMtpDeviceSeed {
 };
 
 inline constexpr lever::Decl hip_mtp_continuation_lever{
-    "mtp-continuation", "STRIX_MTP_CONTINUATION", lever::Exactness::bitwise, false, {}, {},
+    "mtp-continuation", "STRIX_MTP_CONTINUATION", lever::Exactness::bitwise, true, {}, {},
     "HIP greedy prefix windows with deferred acceptance feedback, device identity and timing pending"};
 
 [[nodiscard]] bool hip_mtp_device_accept_enabled();
 [[nodiscard]] inline bool hip_mtp_continuation_enabled() {
-    static const auto choice = lever::select(hip_mtp_continuation_lever, lever::Inputs{});
+    // Default ON, OFF under YaRN (the row's default_on is the non-YaRN default); explicit 0/1 wins.
+    static const auto choice = [] {
+        auto row = hip_mtp_continuation_lever;
+        row.default_on = spec::mtp_deferred_default_on(spec::MtpRotaryInput::yarn());
+        return lever::select(row, lever::Inputs{});
+    }();
     return choice.on;
 }
 

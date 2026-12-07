@@ -2,6 +2,7 @@
 
 #include "strix/env_flags.hpp"
 #include "strix/spec/mtp/mtp_confidence_depth.hpp"
+#include "strix/spec/mtp/mtp_deferred_default.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -40,10 +41,13 @@ inline constexpr char mtp_depth_policy_env[] = "STRIX_MTP_DEPTH_POLICY";
     return target_default;
 }
 
-// Default of STRIX_MTP_DEVICE_HANDOFF. A fixed-depth chain takes no per-step reply, and with the reconciliation's
-// teacher rows left queued behind the next draft chain (same launches, same stream order) a cycle's host waits
-// are the chain finish and the verify window only. An explicit STRIX_MTP_DEVICE_HANDOFF=0|1 still wins.
-[[nodiscard]] constexpr bool device_handoff_default(MtpDepthPolicy policy) noexcept { return policy.fixed(); }
+// Default of STRIX_MTP_DEVICE_HANDOFF: ON (measured, g32f Q4_K EXACT C1 MTP 256 tokens, adaptive depth, ids identical),
+// OFF under YaRN. With the reconciliation's teacher rows left queued behind the next draft chain (same launches, same
+// stream order) a cycle's host waits are the chain finish and the verify window only. The depth policy does not
+// change it. An explicit STRIX_MTP_DEVICE_HANDOFF=0|1 still wins.
+[[nodiscard]] constexpr bool device_handoff_default(MtpDepthPolicy, bool rotary_yarn = false) noexcept {
+    return mtp_deferred_default_on(rotary_yarn);
+}
 
 [[nodiscard]] inline MtpDepthPolicy parse_mtp_depth_policy(std::string_view value) {
     if (value.empty() || value == "adaptive") return {};

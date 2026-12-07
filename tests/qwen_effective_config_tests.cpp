@@ -2102,11 +2102,9 @@ void yarn_lever_admission_tests(const gguf::FileInfo& info, const ModelManifest&
             yarn_mtp_environment_refusal(mtp, Environment{}).empty(), "YaRN device handoff is inert off MTP and admitted off");
         expect(yarn_mtp_environment_refusal(mtp, on).find("STRIX_MTP_DEVICE_HANDOFF=1") != std::string::npos,
             "YaRN MTP refuses the unaudited device handoff by name");
-        const Environment fixed{{"STRIX_MTP_DEPTH_POLICY", "fixed:3"}},
-            fixed_off{{"STRIX_MTP_DEPTH_POLICY", "fixed:3"}, {"STRIX_MTP_DEVICE_HANDOFF", "0"}};
-        expect(!yarn_mtp_environment_refusal(mtp, fixed).empty() && yarn_mtp_environment_refusal(mtp, fixed_off).empty() &&
-            yarn_mtp_environment_refusal(plain, fixed).empty(),
-            "YaRN MTP refuses the handoff a fixed depth policy turns on by default, and admits it set to 0");
+        const Environment fixed{{"STRIX_MTP_DEPTH_POLICY", "fixed:3"}};
+        expect(yarn_mtp_environment_refusal(mtp, fixed).empty(),
+            "YaRN MTP admits the unset handoff: the deferred default is off under YaRN");
     }
     {
         // STRIX_QPF2K_T16K=1 on plain YaRN prefill: T16384 first with the native fallback to T8192, budgets taken from the plan.

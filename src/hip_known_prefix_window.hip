@@ -2728,8 +2728,8 @@ struct HipKnownPrefixWindow::Impl {
                 std::fprintf(stderr, "cohort-scratch-pass members=%zu primaries=%zu leases=%zu arena_bytes=%llu union_bytes=%llu",
                     members.size(), primary_count, members.size() + primary_count,
                     static_cast<unsigned long long>(arena_bytes), static_cast<unsigned long long>(union_bytes));
-                for (const auto& [rows, leases] : live_by_rows)
-                    std::fprintf(stderr, " r%u=%zu", rows, leases);
+                for (const auto& [row_count, lease_count] : live_by_rows)
+                    std::fprintf(stderr, " r%u=%zu", row_count, lease_count);
                 std::fputc('\n', stderr);
             }
             const auto observe=[](CohortMember& m,std::size_t step) {

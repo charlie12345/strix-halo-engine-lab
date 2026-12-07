@@ -27,7 +27,7 @@
 
 namespace strix::serve { struct SamplingParameters; }
 
-namespace strix::serve { struct CohortProposal; }
+#include "strix/serve/cohort_decode.hpp"
 
 namespace strix::gemma4::engine {
 

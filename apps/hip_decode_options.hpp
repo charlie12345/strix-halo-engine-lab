@@ -2489,7 +2489,7 @@ inline std::uint64_t ordinary_http_batch_slots(const Options& options) {
 // The tiled MTP driver runs R1 targets to completion one at a time in both
 // entry points. Prompt and verify windows have their own arenas.
 inline bool mtp_serial_scratch_pool(const Options& o) {
-    return o.product_profile.profile == profile::Name::exact && !o.baseline &&
+    return o.product_profile.profile == profile::Name::standard && !o.baseline &&
         o.rotary.mode() == RotaryMode::native && mtp_tiled_prompt(o) &&
         (ordinary_http_batch_slots(o) || !o.mtp.cohort.empty()) &&
         strix::envcfg::flag("STRIX_MTP_SERIAL_SCRATCH_POOL", true);

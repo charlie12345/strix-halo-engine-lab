@@ -8104,8 +8104,8 @@ void enqueue_qsa_prefill_rows(const std::vector<QsaKnownRows<8U>>& tiles, const 
         const auto ratio = tiles[0].selection[0].ratio;
         const auto tokens = a.index_dim ? a.raw_state.bytes / (static_cast<std::uint64_t>(a.index_dim) * sizeof(std::uint16_t)) : 0U;
         const auto blocks = static_cast<std::uint32_t>(std::min<std::uint64_t>(ratio ? tokens / ratio : 0U, UINT32_MAX));
-        const auto mode = qsa_prefill_pool_mode();
-        const bool want_keys = mode != QsaPrefillPoolMode::packed, want_packed = mode != QsaPrefillPoolMode::fp32;
+        const auto pool_mode = qsa_prefill_pool_mode();
+        const bool want_keys = pool_mode != QsaPrefillPoolMode::packed, want_packed = pool_mode != QsaPrefillPoolMode::fp32;
         const bool layout_changed = want_keys != (pool_storage.keys != nullptr) || want_packed != (pool_storage.packed != nullptr);
         if (blocks && a.index_dim == qsa_shape::kIndexHeadDim && (blocks > pool_storage.capacity || layout_changed)) {
             if (pool_storage.keys || pool_storage.packed) {

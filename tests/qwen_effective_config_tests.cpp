@@ -838,7 +838,7 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
         const auto c64_effective = initialize_prefill_config({c64_server, c64_env});
         for (const auto length : {8192U, 32768U}) {
             const auto policy = resolve_http_prefill_policy(c64_effective.options, length);
-            const RequestPrefillScope request{&policy};
+            const RequestPrefillScope request_scope{&policy};
             expect(policy.option_mask == c64_effective.prefill_option_mask && gdn_chunk_revision(prefill_options_active()) == 4U,
                 "explicit C64 survives HTTP prompt resolution and dispatches the same revision as CLI");
         }

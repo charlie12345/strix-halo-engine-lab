@@ -40,7 +40,8 @@ void check(hipError_t e, const char* what) {
 struct Buffer {
     void* base = nullptr; std::uint64_t stride = 0, bytes = 0;
     Buffer() = default;
-    Buffer(std::uint64_t rows, std::uint64_t row_bytes) : stride((row_bytes + 255U) / 256U * 256U), bytes(rows * stride + 256U) {
+    Buffer(std::uint64_t rows, std::uint64_t row_bytes, std::uint64_t tail_bytes = 256U)
+        : stride((row_bytes + 255U) / 256U * 256U), bytes(rows * stride + tail_bytes) {
         check(hipMalloc(&base, bytes), "alloc"); check(hipMemset(base, 0, bytes), "clear");
     }
     Buffer(const Buffer&) = delete;
@@ -131,7 +132,13 @@ void read_file(const char* path, std::uint64_t at, std::uint64_t bytes, void* de
     if (!f) throw std::runtime_error("short read of GGUF tensor");
     check(hipMemcpy(device, host.data(), bytes, hipMemcpyHostToDevice), "upload real weights");
 }
-struct Run { std::vector<float> h, raw; unsigned tune = 0; };
+struct Run {
+    std::vector<float> h, raw;
+    float limit;
+    int form;
+    unsigned tune;
+    bool da16;
+};
 struct Fixture {
     Case c; hipStream_t stream = nullptr; a8::Request request;
     Buffer gate, up, down, input, routes, weights, codes, deltas, sums, status, output, clear, dcodes, ddeltas, dsums, rawdots, csr;
@@ -213,7 +220,7 @@ struct Fixture {
         check(hipMemsetAsync(rawdots.base, 0xa5, rawdots.bytes, stream), "poison raw");
         enqueue(limit, 0U, form, rows);
         check(hipStreamSynchronize(stream), "run");
-        Run out; out.tune = kr::prefill_last_tune(); out.h = output.read<float>(); out.raw = rawdots.read<float>();
+        Run out{output.read<float>(), rawdots.read<float>(), limit, form, kr::prefill_last_tune(), kr::prefill_da16_ran()};
         unsigned summary = 0; check(hipMemcpy(&summary, view.csr.summary, 4U, hipMemcpyDeviceToHost), "summary");
         const auto st = status.read<unsigned>();
         unsigned bad = 0; for (unsigned t = 0; t < (rows ? rows : c.T); ++t) bad |= st[t * (status.stride / 4U)];
@@ -221,30 +228,48 @@ struct Fixture {
         return out;
     }
 };
-bool compact_slots_match(Fixture& f, const Run& fp32, float limit, int form = 3) {
+bool compact_slots_match(Fixture& f, const Run& fp32) {
     const auto& c = f.c;
     const auto slots = std::uint64_t{c.K} * c.H;
-    Buffer compact(c.T, strix::moe_route_row_bytes(c.H, c.K, true) + 32U);
+    // Include enough tail guard to contain an accidental FP32 store on the last row.
+    Buffer compact(c.T, strix::moe_route_row_bytes(c.H, c.K, true) + 32U, f.rawdots.stride);
     check(hipMemsetAsync(compact.base, 0xa5, compact.bytes, f.stream), "poison compact slots");
     const auto original = f.view;
     f.view.rawdots = compact.rows<float>();
     f.view.route_bf16 = true;
-    f.enqueue(limit, 0U, form);
+    f.enqueue(fp32.limit, 0U, fp32.form);
+    const unsigned tune = kr::prefill_last_tune();
+    const bool da16 = kr::prefill_da16_ran();
     check(hipStreamSynchronize(f.stream), "compact slots");
     f.view = original;
     const auto words = compact.read<std::uint16_t>();
     const auto stride = compact.stride / sizeof(std::uint16_t);
-    bool same = true;
+    std::uint64_t dot_mismatches = 0U, unwritten_fp32 = 0U, guard_mismatches = 0U;
     for (unsigned row = 0U; row < c.T; ++row) {
         const auto source_row = row * (f.rawdots.stride / sizeof(float));
         for (std::uint64_t i = 0U; i < slots; ++i) {
             const auto bits = std::bit_cast<std::uint32_t>(fp32.raw[source_row + i]);
-            same &= words[row * stride + i] == strix::moe_route_bf16_bits(bits);
+            const auto actual = words[row * stride + i];
+            const auto expected = strix::moe_route_bf16_bits(bits);
+            unwritten_fp32 += bits == 0xa5a5a5a5U;
+            if (actual != expected) {
+                if (dot_mismatches == 0U) {
+                    std::printf("%s first compact mismatch row %u slot %u column %u: fp32=%08x expected=%04x actual=%04x\n",
+                        c.name, row, static_cast<unsigned>(i / c.H), static_cast<unsigned>(i % c.H), bits,
+                        static_cast<unsigned>(expected), static_cast<unsigned>(actual));
+                }
+                ++dot_mismatches;
+            }
         }
-        for (std::uint64_t i = slots; i < stride; ++i) same &= words[row * stride + i] == 0xa5a5U;
+        for (std::uint64_t i = slots; i < stride; ++i) guard_mismatches += words[row * stride + i] != 0xa5a5U;
     }
-    for (std::uint64_t i = c.T * stride; i < words.size(); ++i) same &= words[i] == 0xa5a5U;
-    std::printf("%s %s: compact slots match BF16 RNE and preserve guards\n", same ? "PASS" : "FAIL", c.name);
+    for (std::uint64_t i = c.T * stride; i < words.size(); ++i) guard_mismatches += words[i] != 0xa5a5U;
+    const bool same = tune == fp32.tune && da16 == fp32.da16 && !dot_mismatches && !unwritten_fp32 && !guard_mismatches;
+    std::printf("%s %s: compact slots match BF16 RNE and preserve guards "
+                "(form=%d tune=%u/%u da16=%d/%d dots=%llu unwritten_fp32=%llu guards=%llu)\n",
+        same ? "PASS" : "FAIL", c.name, fp32.form, fp32.tune, tune, fp32.da16, da16,
+        static_cast<unsigned long long>(dot_mismatches), static_cast<unsigned long long>(unwritten_fp32),
+        static_cast<unsigned long long>(guard_mismatches));
     return same;
 }
 // Sampled rows vs the host double reference; returns the number of failures.
@@ -507,7 +532,7 @@ int main(int argc, char** argv) {
             std::printf("%s %s: tune %u, %u h checked, %u clamped, %u failures\n", bad == 0U && coverage ? "PASS" : "FAIL", c.name, r.tune,
                 checked, clamped, bad);
             fails += bad + (coverage ? 0U : 1U);
-            fails += compact_slots_match(f, r, c.limit) ? 0U : 1U;
+            fails += compact_slots_match(f, r) ? 0U : 1U;
             {  // DA16 image down (h converted once per batch into the shared FP16 image, poisoned first) == the plain down
                // (FP32 h converted per column tile), bitwise on h and raw dots; each arm must have taken its path.
                 kr::prefill_test_poison_da16(f.stream, 6560U);

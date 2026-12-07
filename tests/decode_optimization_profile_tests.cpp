@@ -885,12 +885,19 @@ int main() {
     expect(parse({"decoder", "m", "1", "--attention-kv-storage=bf16"}).attention_kv_storage == AttentionKvStorage::bf16,
         "explicit BF16 KV storage");
     validate_resolved_attention_kv_storage(int8_kv);
-    for (unsigned mutation = 0; mutation < 4; ++mutation) {
+    for (unsigned mutation = 0; mutation < 10; ++mutation) {
         auto admitted = int8_kv;
         if (mutation == 0) admitted.known_prefix_window = true;
         if (mutation == 1) admitted.gdn_islands = true;
         if (mutation == 2) admitted.prepared_eager = true;
         if (mutation == 3) admitted.moe_shared_overlap = true;
+        // Served routes: the cohort / multi-slot writers and readers implement kv-int8-tok-v1.
+        if (mutation == 4) admitted.http_serve = true;
+        if (mutation == 5) admitted.serving_concurrency = 8;
+        if (mutation == 6) admitted.serving_tensor_cohort_rows = 8;
+        if (mutation == 7) admitted.serving_prefill_rows = 8;
+        if (mutation == 8) admitted.mtp.cohort.emplace_back();
+        if (mutation == 9) admitted.prefix_cache_host_bytes = 1ULL << 30U;
         validate_resolved_attention_kv_storage(admitted);
     }
     for (unsigned mutation = 0; mutation < 8; ++mutation) {
@@ -901,11 +908,11 @@ int main() {
         if (mutation == 3) bad.prefix_cache_roundtrip = true;
         if (mutation == 4) bad.qsa_gqa_heads_per_block = 2;
         if (mutation == 5) bad.qsa_hierarchical_selection = true;
-        if (mutation == 6) bad.serving_concurrency = 2;
+        if (mutation == 6) bad.serving_prefix_files.emplace_back("prefix.bin");
         if (mutation == 7) bad.gpu_greedy_token = true;
-        rejects([&] { validate_resolved_attention_kv_storage(bad); }, "kv-int8-tok-v1 requires eager C1 decode, known-prefix windows/prefill "
-            "or MTP windows without graph/integer head, GPU greedy, prefix cache, prompt lookup, serving, QSA GQA/hierarchical, "
-            "RAW/reference or offline tuning");
+        rejects([&] { validate_resolved_attention_kv_storage(bad); }, "kv-int8-tok-v1 requires eager decode, known-prefix "
+            "windows/prefill, MTP windows or serving without graph/integer head, GPU greedy, prefix-cache roundtrip, prompt "
+            "lookup, serving prefix files, QSA GQA/hierarchical, RAW/reference or offline tuning");
     }
     rejects([] { (void)parse({"decoder", "m", "1", "--attention-kv-storage", "int8"}); }, "attention KV storage must be bf16 or kv-int8-tok-v1");
     rejects([] { (void)parse({"decoder", "m", "1", "--attention-kv-storage=bf16", "--attention-kv-storage=kv-int8-tok-v1"}); },

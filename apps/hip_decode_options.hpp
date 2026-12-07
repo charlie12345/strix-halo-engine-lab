@@ -1982,28 +1982,30 @@ inline void validate_resolved_qsa_hierarchical_selection(const Options& options)
 // kv-int8-tok-v1 is admitted on the routes whose KV writers and readers implement it and
 // were checked with it: eager C1 decode (including the automatic v5 organization), the
 // known-prefix windows and tiled prefill, teacher-forced scoring and prefix-accepting MTP
-// windows. Everything else is rejected.
+// windows. The served routes take the same writers and readers: the cohort / multi-slot decode
+// (indexed_attention_known_window_cohort_launch: qsa2_store_int8_kernel + attend<Int8>, and the
+// per-session enqueue_qsa_known_rows), serving prefill (the known-window producer), cohort MTP
+// windows and the prefix state cache (whole rows sized by the layout; the cache family binds the KV
+// precision). Each slot's KV is sized by the same layout (10,400 instead of 20,480 B per token), so
+// the slot fit admits about twice the contexts. Everything else is rejected.
 inline void validate_resolved_attention_kv_storage(const Options& options) {
     if (options.attention_kv_storage == strix::AttentionKvStorage::bf16) return;
     if (options.attention_kv_storage != strix::AttentionKvStorage::int8_token)
         throw std::invalid_argument("attention KV storage must be bf16 or kv-int8-tok-v1");
     if (options.execution.mode != strix::DecodeExecutionMode::eager ||
         options.execution.integer_head != strix::DecodeIntegerHead::none || options.gpu_greedy_token || options.prefix_cache_roundtrip ||
-        options.prompt_lookup || !options.serving_prefix_files.empty() || options.serving_concurrency != 1 ||
-        options.serving_tensor_cohort_rows != 1 || options.serving_prefill_rows ||
+        options.prompt_lookup || !options.serving_prefix_files.empty() ||
         options.qsa_gqa_heads_per_block != 1 || options.qsa_hierarchical_selection ||
         !options.reference_path.empty() || !options.raw_recording_path.empty() ||
         !options.offline_tuning_cache_path.empty() || !options.offline_compile_provenance_path.empty())
-        throw std::invalid_argument("kv-int8-tok-v1 requires eager C1 decode, known-prefix windows/prefill or MTP windows "
-            "without graph/integer head, GPU greedy, prefix cache, prompt lookup, serving, QSA GQA/hierarchical, "
-            "RAW/reference or offline tuning");
+        throw std::invalid_argument("kv-int8-tok-v1 requires eager decode, known-prefix windows/prefill, MTP windows or "
+            "serving without graph/integer head, GPU greedy, prefix-cache roundtrip, prompt lookup, serving prefix files, "
+            "QSA GQA/hierarchical, RAW/reference or offline tuning");
     // The fast prefill QSA component reads BF16 keys and values; its identity would not describe an int8 cache.
     // STRIX_QSA_FAST_INT8=1 (opt-in) gives the fast prefill QSA kernels int8 loaders (identity: fp16_rne of the
     // dequantized value); without it the component reads BF16 keys and values and is rejected.
     if ((numerical_profile_pair(options).fast_components & strix::kFastPrefillQsa) != 0U && !strix::qsa_fast_int8_enabled())
         throw std::invalid_argument("kv-int8-tok-v1 cannot run with the fast prefill QSA component (STRIX_QSA_FAST_INT8=1 admits it)");
-    if (!options.mtp.cohort.empty() || prefix_state_cache_requested(options) || options.http_serve)
-        throw std::invalid_argument("kv-int8-tok-v1 is not admitted with cohort windows, the prefix state cache or HTTP serving");
 }
 
 inline void validate_resolved_gdn_recurrent_storage(const Options& options) {

@@ -239,6 +239,7 @@ struct MtpProfileBundleInputs {
     std::filesystem::path sidecar;
     std::string target_sha256, target_content;
     std::filesystem::path vocabulary_dir;
+    bool served = false;  // --http-serve: keep the 2/4/8-row window set of the batched route (bundle_draft_depth)
 };
 inline MtpBundleArguments profile_mtp_bundle_arguments(const MtpDraftProfile& profile, const MtpProfileBundleInputs& in) {
     MtpBundleArguments result{in.sidecar.string(), {"--mtp"}};
@@ -275,7 +276,7 @@ inline MtpBundleArguments profile_mtp_bundle_arguments(const MtpDraftProfile& pr
         const bool adaptive = requested && std::string_view(requested) == "adaptive";
         const auto depth_override = adaptive ? 0U : strix::envcfg::number<std::uint32_t>(control, 0U, 1U, 7U);
         depth = spec::bundle_draft_depth(profile.target.default_draft_depth, adaptive, depth_override,
-                                         spec::configured_mtp_depth_policy());
+                                         spec::configured_mtp_depth_policy(), in.served);
     }
     for (const auto& [key,value]:mtp_production_bundle_options) {
         // A target without the batched verify window verifies row by row: no window options.

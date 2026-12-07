@@ -406,6 +406,17 @@ int main(int argc,char** argv) try {
         env(control, "3tail");
         refuses([&] { (void)option("--mtp-candidate-depth"); });
         env(control, "");
+        // The served command (--http-serve) keeps the batched route's owner set without the environment switch; an
+        // explicit depth still chooses one owner there.
+        inputs.served = true;
+        require(option("--mtp-candidate-depth") == "7" && option("--mtp-target-window-rows") == "8" &&
+                    option("--mtp-target-window-rows-set") == "2,4,8", "served Qwen4 admits the HTTP cohort owner set");
+        env(control, "1");
+        require(option("--mtp-candidate-depth") == "1" && option("--mtp-target-window-rows-set") == "2",
+                "an explicit depth wins on the served command");
+        env(control, "");
+        inputs.served = false;
+        require(option("--mtp-target-window-rows-set") == "2", "the single-request command keeps the depth-1 default");
     }
     write(sidecar,"bad");refuses([&]{parse(base);});
     const auto cache=dir/"cache";int dumps=0;

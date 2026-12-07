@@ -2968,6 +2968,7 @@ inline Options parse_options(
                     inputs.target_sha256=model_content_identity_hex(target.file_sha256);
                     inputs.target_content=model_content_identity_hex(target.content_identity);
                     if (std::filesystem::is_directory(directory/"draft-vocab")) inputs.vocabulary_dir=directory/"draft-vocab";
+                    inputs.served=http_serve;
                     profile_bundle=profile_mtp_bundle_arguments(*find_mtp_draft_profile(profile_drafter->name),inputs);
                     bundle=(directory/("mtp-profile-"+profile_drafter->name+".bundle")).string();
                     profile_bundle_made=true;

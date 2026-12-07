@@ -131,6 +131,9 @@ public:
 
     explicit CycleReceiptLog(std::FILE* sink = stderr) noexcept : sink_(sink) {}
 
+    // A call without arguments is a literal line: route it through "%s" (-Wformat-security).
+    void append(const char* text) { append("%s", text); }
+
     template <class... Args>
     void append(const char* format, Args... args) {
         std::array<char, 2048> line;

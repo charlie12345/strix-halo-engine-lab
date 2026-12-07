@@ -875,9 +875,15 @@ const ExecutionLauncher* bind_hip_serial_stage(
     const auto entries = Catalog::builtin(Backend::hip).find(key, device::ArchMask::gfx1151);
     if (entries.empty()) return nullptr;
     EntryBinder binder{[](void*, const LauncherRef&, const LaunchSite& site) -> EntryLaunch {
-        return {.serial = static_cast<const ExecutionLauncher*>(site.backend_args)};
+        EntryLaunch bound{};
+        bound.serial = static_cast<const ExecutionLauncher*>(site.backend_args);
+        return bound;
     }, nullptr};
-    return entries.front()->bind({.scratch = {}, .rows = rows, .backend_args = launcher}, binder).serial;
+    LaunchSite site{};
+    site.scratch = {};
+    site.rows = rows;
+    site.backend_args = launcher;
+    return entries.front()->bind(site, binder).serial;
 }
 
 bool Catalog::Less::operator()(const KernelKey& lhs, const KernelKey& rhs) const noexcept {

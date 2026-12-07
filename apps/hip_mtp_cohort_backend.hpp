@@ -481,14 +481,16 @@ private:
                 // Its second input is padding and the scheduler can only keep row zero.
                 std::uint32_t owner = 0;
                 if (regime != serve::CohortRegime::incumbent) {
-                    // A plain wide row is a real one-row target step. In
-                    // particular, C64 plain never submits 64 padded R2 owners.
-                    if (g.rows == 1U && (regime == serve::CohortRegime::wide || groups_.size() == 1U)) continue;
+                    // A plain row rides a padded R2 prefix owner in the shared pass (every regime, the wide one
+                    // included); a lone lane or one whose owner does not fit keeps the serial verifier.
+                    if (g.rows == 1U &&
+                        !strix::cohort_plain_lane_shares_pass(groups_.size(), fits_pending(g.lane), false)) continue;
                     owner = cohort_owner_rows(g.rows, [&](std::uint32_t rows) {
                         return fits_prefix(g.lane, rows, g.rows);
                     });
                 } else if (!packed && st.candidates.empty()) {
-                    if (image_bound || !wide || st.sampler || st.selection || !fits_pending(g.lane)) continue;
+                    if (!strix::cohort_plain_lane_shares_pass(groups_.size(), fits_pending(g.lane),
+                                                              image_bound || st.sampler || st.selection)) continue;
                     owner = 2U;
                 } else {
                     owner = cohort_owner_rows(g.rows, [&](std::uint32_t rows) { return fits(g.lane, rows, packed); });

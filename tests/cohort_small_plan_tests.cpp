@@ -158,4 +158,22 @@ int main() {
     const auto c8 = strix::cohort_chunk_plan(std::vector<std::uint32_t>(8, 2U), [](std::size_t, std::uint32_t) { return true; });
     require(c8.chunks == std::vector<std::size_t>{4, 4});
     std::cout << "PASS owner chunk plan: " << chunk_cases << " cases\n";
+    // Plain lanes (budget tail, no drafts): every lane of a round of two or more rides a padded R2 owner in the shared
+    // pass; a lone lane, an excluded lane or one whose owner does not fit keeps the serial verifier.
+    static_assert(!strix::cohort_plain_lane_shares_pass(0U, true, false));
+    static_assert(!strix::cohort_plain_lane_shares_pass(1U, true, false));
+    static_assert(strix::cohort_plain_lane_shares_pass(2U, true, false));
+    static_assert(strix::cohort_plain_lane_shares_pass(64U, true, false));
+    static_assert(!strix::cohort_plain_lane_shares_pass(4U, false, false));
+    static_assert(!strix::cohort_plain_lane_shares_pass(4U, true, true));
+    // C4 / C8 tails: the padded owners make one shared plan (one chunk of 8 rows per four lanes), not lanes x solo.
+    for (const std::size_t lanes : {4U, 8U}) {
+        std::vector<std::uint32_t> owners;
+        for (std::size_t i = 0; i < lanes; ++i)
+            if (strix::cohort_plain_lane_shares_pass(lanes, true, false)) owners.push_back(2U);
+        require(owners.size() == lanes);
+        const auto tail = strix::cohort_chunk_plan(owners, [](std::size_t, std::uint32_t rows) { return rows == 2U; });
+        require(tail.chunks == std::vector<std::size_t>(lanes / 4U, 4U));
+    }
+    std::cout << "PASS plain lanes share the pass\n";
 }

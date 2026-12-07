@@ -52,7 +52,7 @@ static_assert((kBM / kWM) * kWavesN == kThreadsT / 32U);
 __host__ __device__ constexpr std::uint32_t scratch_pitch(std::uint32_t width) { return width + 64U; }
 
 inline bool enabled() {
-    static const bool on = strix::envcfg::flag("STRIX_QPF2K_DENSE", false);
+    static const bool on = ::strix::qpf2k::flag("STRIX_QPF2K_DENSE", false);
     // GSQ owners must keep their typed projections; these tiled loaders assume Q8_0.
     return on && !qpf2k::suppressed(qpf2k::Item::dense);
 }

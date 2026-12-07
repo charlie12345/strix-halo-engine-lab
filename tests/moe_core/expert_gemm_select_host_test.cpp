@@ -28,6 +28,16 @@ int main() {
               "nvfp4 sm120 table default", rows);
         check(g::select(g::ExpertWeights::nvfp4, sm120, rows, g::Tier::fast) == (small ? g::Body::incumbent : g::Body::grouped_w4a4),
               "nvfp4 sm120 fast tier", rows);
+        using F = strix::weight::DecoderFormat;
+        for (const auto tier : {g::Tier::exact, g::Tier::fast, g::Tier::turbo}) {
+            check(g::select(F::nvfp4, sm120, rows, tier) == g::select(g::ExpertWeights::nvfp4, sm120, rows, tier),
+                "typed NVFP4 selection", rows);
+            check(g::select(F::mxfp8, sm120, rows, tier) == g::select(g::ExpertWeights::mxfp8, sm120, rows, tier),
+                "typed MXFP8 selection", rows);
+            check(g::select(F::q4_k, rdna35, rows, tier, g::Override::w4a4) ==
+                      g::select(g::ExpertWeights::gguf_kquant, rdna35, rows, tier, g::Override::w4a4),
+                "typed GGUF selection", rows);
+        }
         const bool fuse = rows <= 16U;
         check(g::select(g::ExpertWeights::nvfp4, sm120, rows, g::Tier::turbo) ==
                   (fuse ? g::Body::grouped_fused : g::Body::grouped_w4a4), "nvfp4 turbo table", rows);

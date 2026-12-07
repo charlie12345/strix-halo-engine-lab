@@ -49,6 +49,7 @@ inline constexpr std::array yarn_environment_rules{
     // STRIX_QWEN_ALLON (include/strix/qwen_allon.hpp) only fills the per-lever variables that are still unset, before
     // main; it has no execution effect of its own. Each variable it exports is classified by its own row, so a lever
     // this table refuses is named in the refusal instead of the profile switch.
+    YarnEnvironmentRule{"STRIX_HIP_CATALOGUE_STEP", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_QWEN_ALLON", YarnEnvironmentClass::nonrotary, "0|1|exact|fast"},
     // ---- levers admitted after a rotary-site audit (qwen/yarn-levers) ----
     // Q4_K routed MoE direct-B fragments (STRIX_QPF2K_MOE_DIRECT_B): prepared planes from the mapped file and a different B-operand read (src/hip_moe_direct_b.inc);

@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1891. Undocumented: 950. Unreferenced candidates: 205.
+Switches: 1892. Undocumented: 950. Unreferenced candidates: 205.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -1023,6 +1023,7 @@ Removal candidates, not proven dead.
 | `STRIX_HIP_BF16_FIXED_TRACE_SCOPE` | text | site | diagnostic | **UNDOCUMENTED** |
 | `STRIX_HIP_BF16_IMAGE_ALL_ROWS` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_HIP_BF16_VERIFY_FINE_BUCKETS` | flag | off | unclassified | `docs/optimizations.json` |
+| `STRIX_HIP_CATALOGUE_STEP` | text | site | unclassified | `docs/engine/shared-cores.md` |
 | `STRIX_HIP_COMPLETION_SPIN_US` | number | site | unclassified | `docs/optimizations.json` |
 | `STRIX_HIP_CONTROLLER_SITE` | flag | on | unclassified | `docs/optimizations.md` |
 | `STRIX_HIP_DECODE_FP8_RING` | flag | off | unclassified | **UNDOCUMENTED** |

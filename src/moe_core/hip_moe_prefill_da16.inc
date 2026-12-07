@@ -14,7 +14,7 @@
 // MoE header reuse: STRIX_QPF2K_MOE_HDR=1 launches project_quantized_prefill_f16x_da16_mg (same bits; unset 0, decoder injects 1).
 inline int& prefill_hdr_override(){static int v=-1;return v;}
 inline bool prefill_hdr_reuse(bool gsq) {
-    static const bool env=strix::envcfg::flag("STRIX_QPF2K_MOE_HDR", false, strix::EnvFlagMatch::exact);
+    static const bool env=::strix::qpf2k::flag("STRIX_QPF2K_MOE_HDR", false, strix::EnvFlagMatch::exact);
     const int o=prefill_hdr_override();
     return !qpf2k::suppressed(qpf2k::Item::moe_hdr,gsq)&&(o<0?env:o!=0);
 }
@@ -25,7 +25,7 @@ inline bool prefill_hdr_reuse(bool gsq) {
 inline int& prefill_xor64_override(){static int v=-1;return v;}
 inline constexpr unsigned prefill_xor64_min_rows=3072U;
 inline bool prefill_xor64(bool gsq) {
-    static const bool env=strix::envcfg::flag("STRIX_QPF2K_MOE_XOR64", false, strix::EnvFlagMatch::exact);
+    static const bool env=::strix::qpf2k::flag("STRIX_QPF2K_MOE_XOR64", false, strix::EnvFlagMatch::exact);
     const int o=prefill_xor64_override();
     return !qpf2k::suppressed(qpf2k::Item::moe_xor64,gsq)&&(o<0?env:o!=0);
 }
@@ -45,7 +45,7 @@ inline bool prefill_da16_uniform_issue(unsigned tune) {
 inline int& prefill_da16_override(){static int v=-1;return v;}
 inline bool prefill_da16() {
     if(prefill_moe_gsq_off()&1U)return false;
-    static const bool env=strix::envcfg::flag("STRIX_QPF2K_MOE_DA16", false, strix::EnvFlagMatch::exact);
+    static const bool env=::strix::qpf2k::flag("STRIX_QPF2K_MOE_DA16", false, strix::EnvFlagMatch::exact);
     const int o=prefill_da16_override();
     return o<0?env:o==1;
 }
@@ -62,7 +62,7 @@ inline uint4* da16_image(bool setup = false) {
 // K-quant envelope DA16 (enqueue_prefill_kquant): STRIX_QPF2K_MOE_DA16 = 0 or set_prefill_da16(0) keeps the plain f16x
 // down (FP32 h staged and converted per column tile); unset / 1 converts each batch's h once (same halves, same bits).
 inline bool prefill_da16_kquant() {
-    static const int env=strix::envcfg::integer("STRIX_QPF2K_MOE_DA16", -1);
+    static const int env=::strix::qpf2k::integer("STRIX_QPF2K_MOE_DA16", -1);
     const int o=prefill_da16_override();
     return (o<0?env:o)!=0;
 }

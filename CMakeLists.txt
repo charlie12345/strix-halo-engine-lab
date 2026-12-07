@@ -3543,7 +3543,7 @@ if(BUILD_TESTING)
     # CUDA Qwen exp engine shapes (include/strix/cuda/qwen_exp_shape.hpp): the spec rows, and the exact HC DAG of the
     # Qwen4-35B-A3B build (STRIX_QWEN_EXP_SHAPE=1, the same test source as the Flash Next one above).
     add_executable(strix-qwen-exp-shape-tests tests/qwen_exp_shape_tests.cpp)
-    target_include_directories(strix-qwen-exp-shape-tests PRIVATE include)
+    target_link_libraries(strix-qwen-exp-shape-tests PRIVATE strix_core)
     target_compile_features(strix-qwen-exp-shape-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-qwen-exp-shape-tests)
     add_test(NAME strix-qwen-exp-shape-tests COMMAND strix-qwen-exp-shape-tests)
@@ -5928,7 +5928,7 @@ int main() { return 0; }"
         target_compile_definitions(strix_hip_runtime PUBLIC STRIX_HAS_EXPERIMENTAL_DENSE_TRELLIS=1)
     endif()
     target_compile_features(strix_hip_runtime PUBLIC cxx_std_20)
-    target_link_libraries(strix_hip_runtime PUBLIC strix-weight)  # converted low-bit packs (hip_qwen_onfly_i4.cpp)
+    target_link_libraries(strix_hip_runtime PUBLIC strix-weight strix_exec_catalog)
     target_compile_definitions(strix_hip_runtime PUBLIC STRIX_DPP_REDUCE=$<BOOL:${STRIX_DPP_REDUCE}>)
     # Host-side redirects only: SDK declarations are included before macros;
     # kernels are never counted as submits by this observer.

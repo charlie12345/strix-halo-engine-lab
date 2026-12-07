@@ -1,6 +1,7 @@
 #include "strix/weight/decoder_format.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
+#include "strix/qpf2k_defaults.hpp"
 #include "strix/numeric/bf16_bits.hpp"
 #include "core/gemv_tree.hpp"
 #include "moe_core/shared_router_gate.hpp"
@@ -2201,7 +2202,7 @@ bool known_shared_prefill_enqueue(std::span<const ExecutionDispatchContext> rows
     const std::uint64_t tiled_rows = config.dense_f16_prefill && (!config.prefill_q8_bf16 || code_epoch) &&
         !config.dense_g64_prefill && rows.size() / 32U * 32U >= q8_rows::tiled::min_rows()
         ? rows.size() / 32U * 32U : 0U;
-    static const bool shared_pre_env = strix::envcfg::flag("STRIX_QPF2K_SHARED_PRE", false, strix::EnvFlagMatch::exact);
+    static const bool shared_pre_env = ::strix::qpf2k::flag("STRIX_QPF2K_SHARED_PRE", false, strix::EnvFlagMatch::exact);
     SharedDownTiledSite pre_site{};
     _Float16* pre_image = nullptr;
     unsigned* pre_overflow = nullptr;

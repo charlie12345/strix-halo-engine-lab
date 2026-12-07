@@ -1,8 +1,10 @@
 #include "strix/exec/catalog.hpp"
 
 #include "strix/device/runtime.hpp"
+#include "strix/execution_binding.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -807,6 +809,46 @@ constexpr KernelEntry hip_entries[] = {
 };
 // END D4 INSTANCES
 
+// These are composite serial stages. Their retained typed launcher has already
+// resolved arithmetic, format and scratch for the model. Report no costs for a
+// stage without per-kernel counts, and use the resident graph's own admission.
+#define STRIX_HIP_SERIAL_STAGES(ROW) \
+    ROW(token_embedding, gather, "serial.embedding", "src/hip_embedding_launcher.hip") \
+    ROW(position_prepare, elementwise, "serial.position", "src/hip_runtime_launchers.hip") \
+    ROW(hyper_expand, combine, "serial.hc.expand", "src/hip_runtime_launchers.hip") \
+    ROW(ple, inject, "serial.ple", "src/hip_ple_launcher.hip") \
+    ROW(attn_hyper_mix, mix, "serial.hc.attn_mix", "src/hip_hyper_mix_launcher.hip") \
+    ROW(gated_delta_net, attend, "serial.gdn", "src/hip_gdn_launcher.hip") \
+    ROW(indexed_attention, attend, "serial.qsa.indexed", "src/hip_indexed_attention_launcher.hip") \
+    ROW(attn_inject, inject, "serial.hc.attn_inject", "src/hip_hyper_mix_launcher.hip") \
+    ROW(mlp_hyper_mix, mix, "serial.hc.mlp_mix", "src/hip_hyper_mix_launcher.hip") \
+    ROW(moe_route, route, "serial.moe.route", "src/hip_moe_route_launcher.hip") \
+    ROW(moe_experts, linear, "serial.moe.experts", "src/hip_moe_experts_launcher.hip") \
+    ROW(shared_expert, linear, "serial.moe.shared", "src/hip_shared_expert_launcher.hip") \
+    ROW(moe_combine, combine, "serial.moe.combine", "src/hip_runtime_launchers.hip") \
+    ROW(mlp_inject, inject, "serial.hc.mlp_inject", "src/hip_hyper_mix_launcher.hip") \
+    ROW(final_hyper_mix, mix, "serial.hc.final", "src/hip_hyper_mix_launcher.hip") \
+    ROW(lm_head, head, "serial.head", "src/hip_lm_head_launcher.hip")
+
+#define STRIX_HIP_SERIAL_REF(op, kind, form, file) \
+    constexpr LauncherRef hip_serial_##op{form, file, "serial", 1U};
+STRIX_HIP_SERIAL_STAGES(STRIX_HIP_SERIAL_REF)
+#undef STRIX_HIP_SERIAL_REF
+
+constexpr KernelEntry hip_serial_entries[] = {
+#define STRIX_HIP_SERIAL_ENTRY(op, kind, form, file) \
+    instance<OperandClass::f32_fma, RowsClass::r1, hip_serial_##op>( \
+        graph::Op::kind, form, {"", 0U}, device::ArchMask::gfx1151, form ".hip.v1", false),
+    STRIX_HIP_SERIAL_STAGES(STRIX_HIP_SERIAL_ENTRY)
+#undef STRIX_HIP_SERIAL_ENTRY
+};
+constexpr auto all_hip_entries = [] {
+    std::array<KernelEntry, std::size(hip_entries) + std::size(hip_serial_entries)> all{};
+    auto end = std::copy(std::begin(hip_entries), std::end(hip_entries), all.begin());
+    std::copy(std::begin(hip_serial_entries), std::end(hip_serial_entries), end);
+    return all;
+}();
+
 Catalog make_catalog(Backend backend) {
     Catalog result;
     result.add(Catalog::builtin_entries(backend));
@@ -816,6 +858,27 @@ Catalog make_catalog(Backend backend) {
 } // namespace
 
 bool KernelKey::operator==(const KernelKey& other) const noexcept { return key_fields(*this) == key_fields(other); }
+
+const ExecutionLauncher* bind_hip_serial_stage(
+    const ExecutionKernelBinding& step, std::uint32_t rows, const ExecutionLauncher* launcher) {
+    if (!launcher) return nullptr;
+    const auto key = [&]() -> KernelKey {
+        switch (step.op) {
+#define STRIX_HIP_SERIAL_KEY(op, kind, form, file) \
+        case SerialOp::op: return {graph::Op::kind, form, {"", 0U}, OperandClass::f32_fma, RowsClass::r1};
+        STRIX_HIP_SERIAL_STAGES(STRIX_HIP_SERIAL_KEY)
+#undef STRIX_HIP_SERIAL_KEY
+#undef STRIX_HIP_SERIAL_STAGES
+        }
+        throw std::invalid_argument("unsupported HIP serial operator");
+    }();
+    const auto entries = Catalog::builtin(Backend::hip).find(key, device::ArchMask::gfx1151);
+    if (entries.empty()) return nullptr;
+    EntryBinder binder{[](void*, const LauncherRef&, const LaunchSite& site) -> EntryLaunch {
+        return {.serial = static_cast<const ExecutionLauncher*>(site.backend_args)};
+    }, nullptr};
+    return entries.front()->bind({.rows = rows, .backend_args = launcher}, binder).serial;
+}
 
 bool Catalog::Less::operator()(const KernelKey& lhs, const KernelKey& rhs) const noexcept {
     return key_fields(lhs) < key_fields(rhs);
@@ -851,7 +914,7 @@ std::span<const KernelEntry* const> Catalog::find(const KernelKey& key, const de
 std::span<const KernelEntry> Catalog::builtin_entries(Backend backend) noexcept {
     switch (backend) {
     case Backend::cuda: return cuda_entries;
-    case Backend::hip: return hip_entries;
+    case Backend::hip: return all_hip_entries;
     case Backend::cpu:
     case Backend::sycl: return {};
     }

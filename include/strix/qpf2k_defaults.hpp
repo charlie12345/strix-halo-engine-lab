@@ -23,7 +23,7 @@ enum class Item : unsigned {
     moe_xor64, hc_lowband,
 };
 // The common policy row carries values; Qwen retains per-owner admission and
-// injection provenance. name remains the historical environment/receipt key.
+// default provenance. name remains the historical environment/receipt key.
 struct Default : ::strix::profile::DefaultItem {
     Item item;
     constexpr Default(Item key, const char* environment_name, const char* default_value)
@@ -63,11 +63,9 @@ inline constexpr std::array defaults{
 static_assert(defaults.size() < 32U);
 constexpr unsigned bit(Item item) noexcept { return 1U << static_cast<unsigned>(item); }
 
-// Only injected values are excluded from GSQ execution. Keep parsed environment values
+// Only automatic values are excluded from GSQ execution. Keep parsed environment values
 // immutable, and filter AFTER their lazy cache: owners/threads may alternate models.
 inline unsigned defaulted_items = 0U;
-inline unsigned pre_injected = 0U;
-inline bool pre_injected_moe_marker = false;
 inline bool baseline = false;
 inline thread_local bool gsq_model = false;
 inline bool suppressed(Item item, bool gsq = gsq_model) noexcept {
@@ -136,8 +134,9 @@ inline bool index_batch_enabled(Get get, bool base, bool gsq) {
         if (const char* value = get(name); value && value[0] == '0') return false;
     return true;
 }
+inline const char* raw(const char* name) noexcept;
 inline bool index_batch_enabled() {
-    return index_batch_enabled([](const char* name) { return std::getenv(name); }, baseline, gsq_model);
+    return index_batch_enabled(raw, baseline, gsq_model);
 }
 // Once-read launch policy for verify scoring, PLE warming and HC norm storage.
 inline bool window_attn_v2_switch(const char* setting, const char* master, bool base) {
@@ -301,57 +300,88 @@ unsigned apply_organization(const Organization& policy, Get get, Put put) {
         return mask != 0U && put(name, std::to_string(mask).c_str());
     }, policy.items);
 }
-// Startup injection writes into the real environment, so a process that re-executes itself before
-// undo_pre_injected (eager code loading restarts the image) hands its injected values to the new image, which
-// would find them set and treat them as user values. This marker carries the injected set (items, plus
-// pre_injected_marker_moe for STRIX_QPF2K_MOE_DEFAULTED) across execv, like STRIX_QPF2K_MOE_DEFAULTED carries
-// the MoE provenance; the new image restores provenance only for items whose value still equals the default.
-// Internal provenance, not an execution control: identities and environment sweeps skip it, and
-// undo_pre_injected erases it with the values.
-inline constexpr const char* pre_injected_env = "STRIX_QPF2K_PRE_INJECTED";
-inline constexpr unsigned pre_injected_marker_moe = 1U << 31;
-static_assert(defaults.size() < 31U);
-template<class Get>
-unsigned carried_pre_injected(Get get, unsigned allowed) {
-    const char* text = get(pre_injected_env);
-    if (!text || !*text) return 0U;
-    char* end = nullptr;
-    const auto value = std::strtoul(text, &end, 10);
-    if (!end || *end || value > 0xffffffffUL) return 0U;
-    unsigned carried = 0U;
-    for (const auto& entry : defaults) {
-        if (!(value & bit(entry.item)) || !(allowed & bit(entry.item))) continue;
-        const char* current = get(entry.name);
-        if (current && std::string_view(current) == entry.on) carried |= bit(entry.item);
-    }
-    if ((value & pre_injected_marker_moe) && get("STRIX_QPF2K_MOE_DEFAULTED")) carried |= pre_injected_marker_moe;
-    return carried;
-}
-template<class Get, class Put>
-void initialize_before_main(Get get, Put put) {
-    const bool had_marker = get("STRIX_QPF2K_MOE_DEFAULTED") != nullptr;
-    // Read before initialize: a marker counts only where defaults are enabled (initialize returns early otherwise).
-    const unsigned carried = carried_pre_injected(get, startup_items);
-    pre_injected = initialize(get, put, startup_items);
-    pre_injected_moe_marker = !had_marker && get("STRIX_QPF2K_MOE_DEFAULTED");
-    const bool enabled = !baseline && !(get("STRIX_BASELINE") && std::string_view(get("STRIX_BASELINE")) == "1") &&
-        !(get("STRIX_QPF2K_DEFAULTS") && get("STRIX_QPF2K_DEFAULTS")[0] == '0');
-    if (enabled) {
-        pre_injected |= carried & ~pre_injected_marker_moe;
-        pre_injected_moe_marker = pre_injected_moe_marker || (carried & pre_injected_marker_moe) != 0U;
-    }
-    defaulted_items |= pre_injected;
-    if (pre_injected || pre_injected_moe_marker)
-        put(pre_injected_env, std::to_string(pre_injected | (pre_injected_moe_marker ? pre_injected_marker_moe : 0U)).c_str());
-}
-template<class Erase>
-void undo_pre_injected(Erase erase) {
+// The startup and effective-config resolvers bind the selected values for the
+// runtime owner. Callers still use the public environment switches as inputs.
+inline constexpr std::string_view moe_defaulted_name = "STRIX_QPF2K_MOE_DEFAULTED";
+
+struct ResolvedLevers {
+    ::strix::levers::LeverSet values;
+    unsigned defaulted = 0U;
+    bool baseline = false;
+};
+
+inline bool owns_setting(std::string_view name) noexcept {
+    if (name == moe_defaulted_name) return true;
     for (const auto& entry : defaults)
-        if (pre_injected & bit(entry.item)) erase(entry.name);
-    if (pre_injected_moe_marker) erase("STRIX_QPF2K_MOE_DEFAULTED");
-    erase(pre_injected_env);
-    pre_injected = defaulted_items = 0U;
-    pre_injected_moe_marker = false;
-    baseline = true;
+        if (name == entry.name) return true;
+    return false;
 }
+
+template <class Get>
+ResolvedLevers resolve_startup(Get get) {
+    ResolvedLevers selected;
+    for (const auto& entry : defaults)
+        if (const char* value = get(entry.name))
+            selected.values.set(entry.name, value, ::strix::levers::Source::environment);
+    if (const char* value = get(moe_defaulted_name.data()))
+        selected.values.set(std::string(moe_defaulted_name), value, ::strix::levers::Source::environment);
+    selected.defaulted = initialize(get, [&](const char* name, const char* value) {
+        selected.values.set(name, value, ::strix::levers::Source::adapter);
+        return true;
+    }, startup_items);
+    return selected;
+}
+
+// The binding is installed during startup before worker threads exist.
+// A serial retry restores the previous binding after the request owner drains.
+inline const ResolvedLevers* resolved_levers = nullptr;
+
+class ResolvedLeversScope {
+public:
+    explicit ResolvedLeversScope(const ResolvedLevers& selected) noexcept
+        : previous_(resolved_levers), old_defaulted_(defaulted_items), old_baseline_(baseline) {
+        resolved_levers = &selected;
+        defaulted_items = selected.defaulted;
+        baseline = selected.baseline;
+    }
+    ~ResolvedLeversScope() {
+        resolved_levers = previous_;
+        defaulted_items = old_defaulted_;
+        baseline = old_baseline_;
+    }
+    ResolvedLeversScope(const ResolvedLeversScope&) = delete;
+    ResolvedLeversScope& operator=(const ResolvedLeversScope&) = delete;
+
+private:
+    const ResolvedLevers* previous_;
+    unsigned old_defaulted_;
+    bool old_baseline_;
+};
+
+inline const char* raw(const char* name) noexcept {
+    if (const auto* request_value = ::strix::levers::request_raw(name)) return request_value;
+    if (resolved_levers)
+        if (const auto* entry = resolved_levers->values.get(name))
+            return entry->value.c_str();
+    return ::strix::levers::raw(name);
+}
+
+inline void record(const char* name, std::string value) {
+    const char* requested = ::strix::envcfg::lookup_unrecorded(name);
+    ::strix::envcfg::record(name, requested, std::move(value));
+}
+
+inline bool flag(const char* name, bool fallback, EnvFlagMatch match = EnvFlagMatch::first_character) {
+    const bool enabled = ::strix::envcfg::parse_flag(raw(name), fallback, match);
+    record(name, enabled ? "1" : "0");
+    return enabled;
+}
+
+inline int integer(const char* name, int fallback) {
+    const char* value = raw(name);
+    const int selected = value ? std::atoi(value) : fallback;
+    record(name, std::to_string(selected));
+    return selected;
+}
+
 } // namespace strix::qpf2k

@@ -2552,10 +2552,10 @@ void enqueue_prefill(const Request& request,const PrefillRows& rows,unsigned cou
     // qpf2k/moe-mi ROUTE bits are gated on the production Q4_K/Q5_K prefill only: with a GSQ gate type they are refused
     // (fail-closed) until that combination has its own gate. An explicit DA16 runs its GSQ form (project_quantized_prefill_f16g /
     // down_prefill_f16g DA16 trait, hip_moe_gsq_f16_prefill.inc: same halves, same bytes).
-    // Defaulted (not explicitly set) ROUTE / DA16 are turned off for a GSQ gate type (STRIX_QPF2K_MOE_DEFAULTED, set by the
-    // default-ON initialiser in hip_known_prefix_window.hip); explicit settings are still refused.
+    // The resolved policy supplies provenance for ROUTE / DA16. GSQ excludes the automatic values.
+    // The existing fail-closed admission also checks explicit settings.
     {
-        static const unsigned defaulted=[]{const char* v=::strix::levers::raw("STRIX_QPF2K_MOE_DEFAULTED");return v?static_cast<unsigned>(std::atoi(v))&3U:0U;}();
+        static const unsigned defaulted=[]{const char* v=::strix::qpf2k::raw("STRIX_QPF2K_MOE_DEFAULTED");return v?static_cast<unsigned>(std::atoi(v))&3U:0U;}();
         prefill_moe_gsq_off()=q20?defaulted:0U;
     }
     if(q20&&prefill_route()!=0U)

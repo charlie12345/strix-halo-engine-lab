@@ -790,6 +790,7 @@
 {"STRIX_HIP_BF16_FIXED_TRACE_SCOPE", "text", "site", "diagnostic", ""},
 {"STRIX_HIP_BF16_IMAGE_ALL_ROWS", "flag", "on", "unclassified", ""},
 {"STRIX_HIP_BF16_VERIFY_FINE_BUCKETS", "flag", "off", "unclassified", "docs/optimizations.json"},
+{"STRIX_HIP_CATALOGUE_STEP", "text", "site", "unclassified", "docs/engine/shared-cores.md"},
 {"STRIX_HIP_COMPLETION_SPIN_US", "number", "site", "unclassified", "docs/optimizations.json"},
 {"STRIX_HIP_CONTROLLER_SITE", "flag", "on", "unclassified", "docs/optimizations.md"},
 {"STRIX_HIP_DECODE_FP8_RING", "flag", "off", "unclassified", ""},

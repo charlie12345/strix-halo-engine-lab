@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/qpf2k_defaults.hpp"
 
 // R2-16: one explicit policy table for the routed-MoE prefill family selection
 // (enqueue_prefill in src/hip_moe_q4k_a8_known_rows.hip and the prefill .inc
@@ -150,8 +151,8 @@ inline const char* moe_down_lds_decline(const PrefillMoePolicy& p, bool route_i8
 // (no runtime code sets these variables), and recorded in the envcfg registry.
 inline const PrefillMoePolicy& prefill_moe_policy() {
     static const PrefillMoePolicy policy = [] {
-        const PrefillMoePolicy p = PrefillMoePolicy::resolve([](const char* n) { return std::getenv(n); });
-        p.for_each([](const char* name, const std::string& value) { envcfg::record(name, std::getenv(name), value); });
+        const PrefillMoePolicy p = PrefillMoePolicy::resolve([](const char* n) { return qpf2k::raw(n); });
+        p.for_each([](const char* name, const std::string& value) { qpf2k::record(name, value); });
         return p;
     }();
     return policy;

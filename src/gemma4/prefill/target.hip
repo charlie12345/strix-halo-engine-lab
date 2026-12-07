@@ -5,7 +5,7 @@
 #include "validation.hpp"
 #include "gemma4/kernels/rows_linear.hpp"
 #include "gemma4/kernels/capture_guard.hpp"
-#include "gemma4/exl3/device.hpp"
+#include "weight/exl3/device.hpp"
 #include "pair.hpp"
 #include "strix/prefill_row_liveness.hpp"
 #include "strix/env_flags.hpp"

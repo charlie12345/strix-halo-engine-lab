@@ -16,9 +16,9 @@
 
 unsigned qpf2k_hc_mask() {
     static const unsigned mask = [] {
-        const char* on = ::strix::levers::raw("STRIX_QPF2K_HC");
+        const char* on = ::strix::qpf2k::raw("STRIX_QPF2K_HC");
         if (!on || on[0] != '1') return 0U;
-        const char* m = ::strix::levers::raw("STRIX_QPF2K_HC_MASK");
+        const char* m = ::strix::qpf2k::raw("STRIX_QPF2K_HC_MASK");
         return m ? static_cast<unsigned>(std::strtoul(m, nullptr, 0)) : 0xffU;
     }();
     return qpf2k::suppressed(qpf2k::Item::hc) ? 0U : mask;
@@ -279,7 +279,7 @@ __device__ __forceinline__ float qpf2k_cvt_ubyte(unsigned w, unsigned b) {
     }
 }
 bool qpf2k_hc_output3() {
-    static const bool on = strix::envcfg::flag("STRIX_QPF2K_HC_OUTPUT3", false);
+    static const bool on = ::strix::qpf2k::flag("STRIX_QPF2K_HC_OUTPUT3", false);
     return on && !qpf2k::suppressed(qpf2k::Item::hc_output3) && qpf2k_hc_mask() != 0U;
 }
 // STRIX_QPF2K_HC_OUTPUT3_BAND (0 default, 1..8, 12, 16, 24, 32, 48, 64): CTA permutation only; identical chains/epilogue.
@@ -288,7 +288,7 @@ constexpr bool qpf2k_hc_output3_band_valid(unsigned band) {
 }
 unsigned qpf2k_hc_output3_band() {
     static const unsigned band = [] {
-        const char* v = ::strix::levers::raw("STRIX_QPF2K_HC_OUTPUT3_BAND");
+        const char* v = ::strix::qpf2k::raw("STRIX_QPF2K_HC_OUTPUT3_BAND");
         if (!v || !*v) return 0U;
         unsigned value = 0U;
         for (; *v; ++v) {
@@ -312,7 +312,7 @@ unsigned qpf2k_hc_output3_band() {
 constexpr std::uint32_t kQpf2kLowBandRows = 512U;
 unsigned qpf2k_hc_lowband() {
     static const unsigned mode = [] {
-        const char* v = ::strix::levers::raw("STRIX_QPF2K_HC_LOWBAND");
+        const char* v = ::strix::qpf2k::raw("STRIX_QPF2K_HC_LOWBAND");
         if (!v || !v[0] || v[1] || v[0] < '0' || v[0] > '3') return 0U;
         return static_cast<unsigned>(v[0] - '0');
     }();

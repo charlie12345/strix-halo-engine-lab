@@ -5,6 +5,7 @@
 #include "strix/execution_runtime.hpp"
 #include "strix/execution_telemetry.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -88,11 +89,16 @@ struct CompiledLaunchPlan {
     std::uint64_t execution_identity = 0;
     std::uint64_t plan_identity = 0;
     std::vector<CompiledStepLauncher> steps;
+    std::size_t catalogued_steps = 0;
 };
+
+using SerialLauncherBinder = const ExecutionLauncher* (*)(
+    const ExecutionKernelBinding&, std::uint32_t, const ExecutionLauncher*);
 
 [[nodiscard]] CompiledLaunchPlan compile_launch_plan(
     const CompiledSerialExecution& compiled,
-    const ExecutionLauncherRegistry& launchers);
+    const ExecutionLauncherRegistry& launchers,
+    SerialLauncherBinder bind = nullptr);
 
 [[nodiscard]] CompiledLaunchPlan compile_launch_plan(
     const CompiledSpeculativeVerifyExecution& compiled,

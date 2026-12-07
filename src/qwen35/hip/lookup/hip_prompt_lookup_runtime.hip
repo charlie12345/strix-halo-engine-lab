@@ -139,7 +139,7 @@ struct HipPromptLookupRuntime::Impl {
         validate_known_prefix_window_formats(compiled_window,serial,*resources.model_manifest,*resources.tensor_access);
         validate_execution_memory_binding(compiled_window.window_execution_identity,compiled_window.arena.physical,window_memory);
         catalog.register_for_compiled_execution(serial,registry,&resources);
-        launch_plan=compile_launch_plan(serial,registry);
+        launch_plan=HipLauncherCatalog::compile_resident_step(serial,registry);
         dispatcher=std::make_unique<DirectLaunchDispatcher>(launch_plan);
         metadata=std::make_unique<const PreparedTensorViews>(serial.execution_identity,serial.execution,
             *resources.model_manifest,*resources.model_weights,*resources.tensor_access,owner);

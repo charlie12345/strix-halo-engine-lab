@@ -36,7 +36,7 @@ inline ModelContentIdentity prefix_effective_execution_signature(std::string_vie
     // TURBO namespace (qwen-turbo-v1 + effective levers + weight identity); absent outside turbo.
     if (const auto turbo = ::strix::profile::turbo::exported_namespace(); !turbo.empty()) long_context += ";" + turbo;
     std::vector<std::string> executed;
-    if (const char* v = ::strix::levers::raw("STRIX_QPF2K_SCHED")) {
+    if (const char* v = ::strix::qpf2k::raw("STRIX_QPF2K_SCHED")) {
         const auto raw = static_cast<std::uint64_t>(std::strtoull(v, nullptr, 0));
         if (const auto run = qpf2k::effective_sched(raw, sched_defers); run != raw)
             executed.push_back("STRIX_QPF2K_SCHED=" + std::to_string(run));

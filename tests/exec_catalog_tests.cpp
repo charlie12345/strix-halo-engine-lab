@@ -1,3 +1,4 @@
+#include "strix/launch_dispatch.hpp"
 #include "strix/lowprec/capability.hpp"
 #include "strix/exec/catalog.hpp"
 // X1 and D4 headers coexist in one translation unit (no shared type names).
@@ -242,14 +243,29 @@ void check_add() {
 int main() {
     try {
         check_entries(Backend::cuda, device::ArchMask::sm120, device::ArchMask::gfx1151, 162, 54);
-        check_entries(Backend::hip, device::ArchMask::gfx1151, device::ArchMask::sm120, 70, 25);
+        check_entries(Backend::hip, device::ArchMask::gfx1151, device::ArchMask::sm120, 86, 25);
         check_named_keys();
+        const strix::ExecutionLauncher native{.key = "fixture", .implementation_identity = 1U,
+            .function = [](const strix::ExecutionDispatchContext&, void*) {}};
+        using strix::SerialOp;
+        for (const SerialOp op : {SerialOp::token_embedding, SerialOp::position_prepare, SerialOp::hyper_expand,
+                                  SerialOp::ple, SerialOp::attn_hyper_mix, SerialOp::gated_delta_net,
+                                  SerialOp::indexed_attention, SerialOp::attn_inject, SerialOp::mlp_hyper_mix,
+                                  SerialOp::moe_route, SerialOp::moe_experts, SerialOp::shared_expert,
+                                  SerialOp::moe_combine, SerialOp::mlp_inject, SerialOp::final_hyper_mix,
+                                  SerialOp::lm_head}) {
+            strix::ExecutionKernelBinding binding;
+            binding.op = op;
+            require(bind_hip_serial_stage(binding, 1U, &native) == &native, "missing typed HIP serial stage");
+            require(!bind_hip_serial_stage(binding, 2U, &native), "multi-row site admitted by serial stage");
+            require(!bind_hip_serial_stage(binding, 1U, nullptr), "stage admitted without a launcher");
+        }
         check_launchsite_cost_scratch();
         check_add();
         check_operation_capabilities();
         require(Catalog::builtin(Backend::cpu).size() == 0 && Catalog::builtin(Backend::sycl).size() == 0,
                 "unexpected CPU or SYCL builtin");
-        std::cout << "PASS exec_catalog: 159 CUDA keys, 25 HIP keys, host bindings and cost fields\n";
+        std::cout << "PASS exec_catalog: 162 CUDA keys, 86 HIP keys, host bindings and cost fields\n";
     } catch (const std::exception& error) {
         std::cerr << "FAIL exec_catalog: " << error.what() << '\n';
         return 1;

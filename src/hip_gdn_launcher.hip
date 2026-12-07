@@ -4126,7 +4126,7 @@ void qpf2k_gdn_witness(const char* what, std::uint32_t rows) {
 }
 unsigned qpf2k_gdn_parts() {
     static const unsigned parts = [] {
-        const char* v = ::strix::levers::raw("STRIX_QPF2K_GDN");
+        const char* v = ::strix::qpf2k::raw("STRIX_QPF2K_GDN");
         if (!v || v[0] != '1') return 0U;
         const char* p = ::strix::levers::raw("STRIX_QPF2K_GDN_PARTS");
         // default 55 = 23 | 32 (decay-NaN dispatch ON: exact, t5 in-engine 32K core 1434.8 -> 1287.2 + 3.7 ms flag; 32K ABA never slower)
@@ -4388,7 +4388,7 @@ void enqueue_gdn_prefill_core_rows(const std::vector<std::array<GdnKnownWindowRo
         (first.value_heads * 2U) % (QGatesO * QGatesW) == 0U && input_stride % 8U == 0U &&
         reinterpret_cast<std::uintptr_t>(first.input.address) % 16U == 0U;
     // STRIX_QPF2K_GDN_GATES_BATCH=1: the same kernel with Sched bit 4 (dt/a preloaded, transforms across lanes).
-    static const bool gates_batch_env = strix::envcfg::flag("STRIX_QPF2K_GDN_GATES_BATCH", false);
+    static const bool gates_batch_env = ::strix::qpf2k::flag("STRIX_QPF2K_GDN_GATES_BATCH", false);
     const bool gates_batch = gates_batch_env && !qpf2k::suppressed(qpf2k::Item::gdn_gates_batch);
     // FAST gdn_gates_f16 (STRIX_PREFILL_GDN_GATES_F16=1, default OFF): only inside the FAST gdn_fp16_chunk route; the gates
     // product on the shared dense FP16 core with the incumbent epilogue (qpf2k_gdn::gates_f16). Changes logits (gatef16).
@@ -4953,7 +4953,7 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
         check_hip(hipGetLastError(), "GDN prefill Q8 output projection launch");
     };
     static const std::uint32_t dense_rows_env = [] {
-        const char* v = ::strix::levers::raw("STRIX_INTPREFILL_DENSE_ROWS");
+        const char* v = ::strix::qpf2k::raw("STRIX_INTPREFILL_DENSE_ROWS");
         const int n = v ? std::atoi(v) : 0;
         return n == 512 || n == 1024 ? static_cast<std::uint32_t>(n) : 0U;
     }();

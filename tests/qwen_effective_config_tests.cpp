@@ -2586,44 +2586,25 @@ void yarn_admission_tests(const gguf::FileInfo& info, const ModelManifest& manif
         expect(plain.admitted && plain.environment.at("STRIX_QPF2K_SCHED") == "12",
             "YaRN with the default schedule resolves to 12, not the native default 14");
     }
-    // The recorded startup environment as a restarted image sees it: eager code loading re-executes the process
-    // before undo_pre_injected, so the new image inherits every injected value. The startup marker hands their
-    // provenance over; the binary's capture still excludes them and YaRN resolves the defaulted schedule to 12.
+    // A restarted image binds the native defaults from the original user
+    // environment. YaRN still resolves its own automatic schedule.
     {
-        const auto saved_injected = qpf2k::pre_injected, saved_defaulted = qpf2k::defaulted_items;
-        const auto saved_marker = qpf2k::pre_injected_moe_marker;
-        const auto get_in = [](const Environment& env) {
-            return [&env](const char* name) -> const char* {
-                const auto it = env.find(name);
-                return it == env.end() ? nullptr : it->second.c_str();
-            };
+        const auto get = [&](const char* name) -> const char* {
+            const auto it = request.environment.find(name);
+            return it == request.environment.end() ? nullptr : it->second.c_str();
         };
-        const auto put_in = [](Environment& env) {
-            return [&env](const char* name, const char* value) { return env.emplace(name,value).second; };
-        };
-        auto parent = request.environment;
-        qpf2k::pre_injected = qpf2k::defaulted_items = 0U; qpf2k::pre_injected_moe_marker = false;
-        qpf2k::initialize_before_main(get_in(parent),put_in(parent));
-        const auto parent_injected = qpf2k::pre_injected;
-        auto child = parent; // execv hands the environment over unchanged
-        qpf2k::pre_injected = qpf2k::defaulted_items = 0U; qpf2k::pre_injected_moe_marker = false;
-        qpf2k::initialize_before_main(get_in(child),put_in(child));
-        expect(child == parent && qpf2k::pre_injected == parent_injected && qpf2k::pre_injected_moe_marker &&
-            (qpf2k::pre_injected & qpf2k::bit(qpf2k::Item::sched)) && qpf2k::defaulted_items == parent_injected,
-            "restarted image keeps the startup injections as defaulted");
+        const auto startup_values = qpf2k::resolve_startup(get);
+        const qpf2k::ResolvedLeversScope startup_binding(startup_values);
         auto restarted = startup;
-        restarted.environment = requested_prefill_environment(get_in(child));
+        restarted.environment = requested_prefill_environment(get);
         expect(!restarted.environment.contains("STRIX_QPF2K_SCHED") &&
-            !restarted.environment.contains("STRIX_QPF2K_MOE_DEFAULTED") &&
-            !restarted.environment.contains(qpf2k::pre_injected_env), "restarted capture excludes startup injections");
+            !restarted.environment.contains("STRIX_QPF2K_MOE_DEFAULTED"), "restarted capture excludes startup injections");
         const auto resolved = resolve(restarted,memory);
         expect(resolved.admitted && !resolved.admission.empty() &&
             resolved.environment.at("STRIX_QPF2K_SCHED") == "12" &&
             resolved.sources.at("STRIX_QPF2K_SCHED") == OptionSource::automatic &&
             resolved.sources.at("STRIX_QPF2K_MOE_DEFAULTED") == OptionSource::automatic,
             "YaRN after an image restart resolves the defaulted schedule to 12, not a refusal");
-        qpf2k::pre_injected = saved_injected; qpf2k::defaulted_items = saved_defaulted;
-        qpf2k::pre_injected_moe_marker = saved_marker;
     }
     // An explicit 14 (the native default's value, requested by name) is still refused, as before.
     {
@@ -5479,21 +5460,21 @@ int main(int argc, char** arguments) {
         set_measurement("STRIX_BITCALC_LOGITS_OUT",saved_out?saved_out->c_str():nullptr);
         set_measurement("STRIX_BITCALC_FORCE_TOKENS",saved_force?saved_force->c_str():nullptr);
     }
-    // Model the runtime TU's pre-main environment before exercising the same
-    // capture/resolver and baseline cleanup used by decode-token.
+    // Model the runtime TU's pre-main policy before exercising the same
+    // capture/resolver and baseline resolution used by decode-token.
     {
         Environment startup{{"STRIX_QPF2K_DENSE", "0"}, {"STRIX_QPF2K_GDN", "1"}};
         const auto get = [&](const char* name) -> const char* {
             const auto it = startup.find(name);
             return it == startup.end() ? nullptr : it->second.c_str();
         };
-        const auto put = [&](const char* name, const char* value) { return startup.emplace(name,value).second; };
-        qpf2k::initialize_before_main(get,put);
-        expect((qpf2k::pre_injected & qpf2k::bit(qpf2k::Item::sched)) != 0U &&
-            qpf2k::defaulted_items == qpf2k::pre_injected, "runtime startup restores shared default provenance");
+        const auto startup_values = qpf2k::resolve_startup(get);
+        const qpf2k::ResolvedLeversScope startup_binding(startup_values);
+        expect((startup_values.defaulted & qpf2k::bit(qpf2k::Item::sched)) != 0U &&
+            qpf2k::defaulted_items == startup_values.defaulted, "runtime startup resolves shared default provenance");
         for (const auto& entry : qpf2k::defaults)
             if (static_cast<unsigned>(entry.item) > static_cast<unsigned>(qpf2k::Item::ple_reclaim))
-                expect(!startup.contains(entry.name), "non-decoder startup injects none of the new wrapper settings");
+                expect(!startup_values.values.get(entry.name), "non-decoder startup only binds startup settings");
         auto captured = request;
         captured.environment = requested_prefill_environment(get);
         expect(!captured.environment.contains("STRIX_QPF2K_SCHED") &&
@@ -5508,14 +5489,12 @@ int main(int argc, char** arguments) {
             "explicit value equal to the default stays explicit");
         captured.options.baseline = true;
         expect(resolve(captured,memory).reason == "baseline", "CLI baseline dominates startup defaults");
-        qpf2k::undo_pre_injected([&](const char* name) { startup.erase(name); });
-        expect(startup == Environment{{"STRIX_QPF2K_DENSE", "0"}, {"STRIX_QPF2K_GDN", "1"}} && qpf2k::baseline &&
-            qpf2k::defaulted_items == 0U && qpf2k::pre_injected == 0U, "baseline unsets exactly its startup injections and clears provenance");
-        qpf2k::baseline = false;
+        expect(startup == Environment{{"STRIX_QPF2K_DENSE", "0"}, {"STRIX_QPF2K_GDN", "1"}},
+            "baseline leaves the user's requested settings in place");
         for (const auto* disable : {"STRIX_QPF2K_DEFAULTS", "STRIX_BASELINE"}) {
             startup = {{disable, std::string_view(disable) == "STRIX_BASELINE" ? "1" : "0"}};
-            qpf2k::initialize_before_main(get,put);
-            expect(startup.size() == 1U && qpf2k::pre_injected == 0U && qpf2k::defaulted_items == 0U,
+            const auto disabled_startup = qpf2k::resolve_startup(get);
+            expect(disabled_startup.values.entries.empty() && disabled_startup.defaulted == 0U,
                 "startup honors defaults-off and baseline environment");
             if (std::string_view(disable) == "STRIX_QPF2K_DEFAULTS") {
                 captured = request; captured.environment = requested_prefill_environment(get);

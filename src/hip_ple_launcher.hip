@@ -3611,7 +3611,7 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
         };
         const auto total = static_cast<std::uint32_t>(rows.size());
         std::uint32_t first = 0;
-        static const bool batch = strix::envcfg::flag("STRIX_PREFILL_PLE_BATCH", false, strix::EnvFlagMatch::exact);
+        static const bool batch = ::strix::qpf2k::flag("STRIX_PREFILL_PLE_BATCH", false, strix::EnvFlagMatch::exact);
         // The draft FP16 arithmetic exists only on the batch route. Refuse controls
         // that would silently execute or restore FP32 projections under plef16.
         if (prefill_option_enabled(PrefillOption::ple_rows_f16)) {

@@ -48,7 +48,7 @@ Layout policy stays with the engine: where the tile row of an input tile starts 
 - `src/moe_core/exl3_trellis.hpp`: `Exl3Trellis<Bits>` derives from `Codec<Bits>` and adds the input transform. The
   grouped cores keep using `WeightDecode<Bits>::Window`, `::Norm`, `::codebook_value` and the `decode8` policies.
 - `src/core/tiled_core.hpp`: `RawLane`, `Stream` and `decode_pair` are the lane reader behind their former names.
-- The Gemma host reference (`src/gemma4/exl3/format.hpp`) and the shared HIP device readers and codebooks forward to
+- The Gemma host reference (`src/weight/exl3/format.hpp`) and the shared HIP device readers and codebooks forward to
   the codec. The 64x64 matrix kernel reads its B fragments with `Fragment` when no resident panels exist.
 
 ## Operation capabilities

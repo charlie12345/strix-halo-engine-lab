@@ -78,10 +78,9 @@
 #include "hip_qwen_prefill_pair_staging.hpp"
 
 namespace {
-const bool qpf2k_default_env = [] {
-    strix::qpf2k::initialize_before_main(
-        [](const char* name) { return std::getenv(name); },
-        [](const char* name, const char* value) { return ::setenv(name, value, 0) == 0; });
+const bool qpf2k_startup_policy = [] {
+    static const auto defaults = strix::qpf2k::resolve_startup(strix::envcfg::lookup_unrecorded);
+    static const strix::qpf2k::ResolvedLeversScope scope(defaults);
     // STRIX_QWEN_ALLON (include/strix/qwen_allon.hpp): fills the opt-in levers that are still unset. Unset = no effect.
     const auto get = [](const char* name) { return std::getenv(name); };
     if (strix::qwen_allon::mode(get) == strix::qwen_allon::Mode::invalid) {
@@ -406,7 +405,7 @@ struct HipKnownPrefixWindow::Impl {
             catalogs[row]->register_for_compiled_execution(row_source, registries[row], &row_resources[row]);
             if (catalogs[row]->audit(row_source, registries[row]).missing_steps)
                 throw std::invalid_argument("known-window native row catalog coverage is incomplete");
-            launch_plans[row] = compile_launch_plan(row_source, registries[row]);
+            launch_plans[row] = HipLauncherCatalog::compile_resident_step(row_source, registries[row]);
             for (const auto& launcher : launch_plans[row].steps)
                 if (!launcher.preflight)
                     throw std::invalid_argument("known-window native row contains a launcher without deep preflight");
@@ -423,7 +422,7 @@ struct HipKnownPrefixWindow::Impl {
             arena_index=ArenaLookupIndex(plans);
         } else {
             // STRIX_PREFILL_PIPE bit 128: one persistent index for every row view of the T arena.
-            const char* v=::strix::levers::raw("STRIX_PREFILL_PIPE");
+            const char* v=::strix::qpf2k::raw("STRIX_PREFILL_PIPE");
             if(!qpf2k::suppressed(qpf2k::Item::pipe)&&v&&(std::strtoul(v,nullptr,0)&128UL)!=0UL) arena_index=ArenaLookupIndex::uniform_views(prefill->arena.row_view);
         }
         setup_r2();
@@ -636,7 +635,7 @@ struct HipKnownPrefixWindow::Impl {
     // with its workspace rows in an owner-held compact buffer; the MoE combine waits for it. Same kernels, launches
     // and per-row arithmetic; only the stream and the workspace address differ.
     unsigned prefill_schedule() const {
-        static const unsigned v = [] { const char* e = ::strix::levers::raw("STRIX_QPF2K_SCHED"); return e ? static_cast<unsigned>(std::strtoul(e, nullptr, 0)) : 0U; }();
+        static const unsigned v = [] { const char* e = ::strix::qpf2k::raw("STRIX_QPF2K_SCHED"); return e ? static_cast<unsigned>(std::strtoul(e, nullptr, 0)) : 0U; }();
         return qpf2k::suppressed(qpf2k::Item::sched, scope.gsq_model) ? 0U : v;
     }
     bool prefill_schedule_step(std::size_t i, std::span<const ExecutionDispatchContext> rows) {
@@ -1733,7 +1732,7 @@ struct HipKnownPrefixWindow::Impl {
         head_config.prefetch_q8_wave=config.prefetch_q8_lm_head; head_config.wave8_q8_wave=config.wave8_q8_lm_head;
         // STRIX_LM_HEAD_ROWS_LEAN=1|2: lean rows head (1 or 2 logits per wave) with the greedy
         // partials fused (STRIX_LM_HEAD_ROWS_GREEDY=0 keeps the separate greedy pass).
-        static const std::uint32_t lean=[]{const char* v=::strix::levers::raw("STRIX_LM_HEAD_ROWS_LEAN");
+        static const std::uint32_t lean=[]{const char* v=::strix::qpf2k::raw("STRIX_LM_HEAD_ROWS_LEAN");
             return v&&(v[0]=='1'||v[0]=='2')?static_cast<std::uint32_t>(v[0]-'0'):0U;}();
         head_config.rows_lean=qpf2k::suppressed(qpf2k::Item::rows_lean)?0U:lean;
         const auto variant=window.logical_rows==2U?KnownWindowR2Variant::lm_head_q8_prefetch8_rows2_v1:

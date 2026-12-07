@@ -1,5 +1,6 @@
 // MiniMax DSpark drafter: host reference in the declared arithmetic "mm-dspark-v1" (see minimax_dspark.hpp).
 #include "minimax_dspark.hpp"
+#include "../../spec/dspark/markov_wave_dot.hpp"
 #include "strix/attn/hybrid_rope.hpp"
 
 #include <algorithm>
@@ -252,13 +253,11 @@ Candidate apply_transition_bias(const Weights& w, std::uint32_t prev, const floa
             for (std::size_t i = t * step; i < std::min(n, (t + 1) * step); ++i) {
                 const auto v = static_cast<std::uint32_t>(v0 + i);
                 const std::uint16_t* row = w.markov_w2 + static_cast<std::size_t>(v) * markov_rank;
-                std::array<float, 32> lane{};
-                for (std::uint32_t l = 0; l < 32; ++l) {
-                    float acc = 0.0F;
-                    for (std::uint32_t e = 0; e < 8; ++e) acc = acc + m[8U * l + e] * bf16_value(row[8U * l + e]);
-                    lane[l] = acc;
-                }
-                const float value = base[i] + butterfly(lane);
+                static_assert(markov_rank == 256U);
+                const float correction = ::strix::spec::dspark::markov_wave_dot_256(
+                    [&](std::uint32_t j) { return m[j]; },
+                    [&](std::uint32_t j) { return bf16_value(row[j]); });
+                const float value = base[i] + correction;
                 if (better(value, v, best.value, best.id)) best = {value, v};
             }
             part[t] = best;

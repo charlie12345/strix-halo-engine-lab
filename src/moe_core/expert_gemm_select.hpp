@@ -23,6 +23,7 @@
 // The override can never bind a body to an unsupported key or to an EXACT launch.
 #include "moe_core/expert_tile_plan.hpp"
 #include "strix/moe/expert_gemm_override.hpp"
+#include "strix/weight/decoder_format.hpp"
 #include "strix/lowprec/capability.hpp"
 
 #include <cstdint>
@@ -135,6 +136,22 @@ inline constexpr Row kTable[] = {
 [[nodiscard]] constexpr Body select(ExpertWeights weights, lowprec::DeviceCaps caps, unsigned rows, bool fast,
                                     Override over = Override::table) noexcept {
     return select(weights, caps, rows, fast ? Tier::fast : Tier::exact, over);
+}
+
+[[nodiscard]] constexpr Body select(weight::DecoderFormat format, lowprec::DeviceCaps caps, unsigned rows, Tier tier,
+                                    Override over = Override::table) noexcept {
+    using F = weight::DecoderFormat;
+    switch (format) {
+        case F::nvfp4: return select(ExpertWeights::nvfp4, caps, rows, tier, over);
+        case F::mxfp8: return select(ExpertWeights::mxfp8, caps, rows, tier, over);
+        case F::q5_1: case F::q8_0: case F::q4_k: case F::q5_k: case F::q6_k:
+            return select(ExpertWeights::gguf_kquant, caps, rows, tier, over);
+        case F::iq2_s: case F::iq3_xxs: case F::iq3_s: case F::iq4_nl: case F::iq4_xs:
+            return select(ExpertWeights::gguf_iq, caps, rows, tier, over);
+        case F::exl3: case F::exl3_transport:
+            return select(ExpertWeights::exl3_trellis, caps, rows, tier, over);
+        default: return Body::incumbent;
+    }
 }
 
 [[nodiscard]] constexpr std::string_view name(Body body) noexcept {

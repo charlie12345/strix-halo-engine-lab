@@ -34,7 +34,7 @@ _spec.loader.exec_module(census)  # type: ignore[union-attr]
 
 NAME = census.NAME
 HELPER_TYPE = re.compile(
-    r'\b(envcfg\s*::\s*[a-z_]+|env_[a-z_0-9]+|levers\s*::\s*raw)\s*(?:<[^;{}()]*>\s*)?\(\s*"(STRIX_[A-Z0-9_]+)"')
+    r'\b(envcfg\s*::\s*[a-z_]+|env_[a-z_0-9]+|levers\s*::\s*raw|qpf2k\s*::\s*(?:raw|flag|integer))\s*(?:<[^;{}()]*>\s*)?\(\s*"(STRIX_[A-Z0-9_]+)"')
 DIAGNOSTIC = re.compile(r'_(TIMING|TIMER|TIMERS|TRACE|DUMP|DEBUG|CHECK|PROBE|LOG|VERBOSE|PROFILE_LOG|STATS)(_|$)')
 NUMERICAL_TIERS = {"exact", "fast", "turbo"}
 
@@ -88,8 +88,8 @@ def catalog_tiers(root: Path) -> dict[str, str]:
 
 def helper_type(helper: str) -> str:
     h = re.sub(r"\s+", "", helper)
-    if h.startswith("envcfg::"):
-        h = h[len("envcfg::"):]
+    if h.startswith(("envcfg::", "qpf2k::")):
+        h = h.split("::", 1)[1]
         return {"flag": "flag", "integer": "integer", "number": "number", "text": "text",
                 "choice": "choice"}.get(h, "text")
     if h in ("levers::raw", "levers::process_raw"):

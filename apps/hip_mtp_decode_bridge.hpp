@@ -444,7 +444,7 @@ public:
         plan_config_=tiled_.numerical_plan;
         plan_config_.rows=tiled_.rows;
         // Bit 2 is inert on this route (no block is deferred): plan, batch certification and identity use 12 for 14.
-        plan_config_.schedule=qwen_bridge_plan_schedule(::strix::levers::raw("STRIX_QPF2K_SCHED"));
+        plan_config_.schedule=qwen_bridge_plan_schedule(::strix::qpf2k::raw("STRIX_QPF2K_SCHED"));
         const char* ts=::strix::levers::raw("STRIX_MTP_TILED_START");
         plan_config_.tiled_start=!ts || ts[0]!='0';
         plan_config_.suppressed=qpf2k::suppressed(qpf2k::Item::sched,tiled_.blocks->gsq_model());
@@ -617,8 +617,8 @@ public:
             // ceil(rest / T) blocks of a multiple of 128 rows <= T, each the first rows of the T arena; the last rest mod 128
             // rows then run as the ladder runs them). Bit 4: the ladder's leading multiple-of-128 tail units merged into one
             // partial block of the T owner. Not with a prefix store (its captures are at T boundaries) nor small units.
-            static const bool balanced_raw=[]{const char* v=::strix::levers::raw("STRIX_QPF2K_SCHED");return v&&(std::strtoul(v,nullptr,0)&16UL)!=0UL;}();
-            static const bool merged_raw=[]{const char* v=::strix::levers::raw("STRIX_QPF2K_SCHED");return v&&(std::strtoul(v,nullptr,0)&4UL)!=0UL;}();
+            static const bool balanced_raw=[]{const char* v=::strix::qpf2k::raw("STRIX_QPF2K_SCHED");return v&&(std::strtoul(v,nullptr,0)&16UL)!=0UL;}();
+            static const bool merged_raw=[]{const char* v=::strix::qpf2k::raw("STRIX_QPF2K_SCHED");return v&&(std::strtoul(v,nullptr,0)&4UL)!=0UL;}();
             const bool defaults_off=qpf2k::suppressed(qpf2k::Item::sched,backend.gsq_model());
             const bool balanced_env=balanced_raw&&!defaults_off,merged_env=merged_raw&&!defaults_off;
             // Per prompt, decided at its first unit: only where the balanced plan is bitwise equal to the ladder.
@@ -1042,7 +1042,7 @@ private:
     // STRIX_PREFILL_PIPE (bit mask, default 0): 1 = a T block's predictor rows build on the MTP stream while the next
     // block runs (completed before any other use of the predictor, the held row or the prefix cache);
     // 2 = the tap rows of a block in one strided copy.
-    unsigned pipe_flags() const {static const unsigned v=[]{const char* e=::strix::levers::raw("STRIX_PREFILL_PIPE");return e?static_cast<unsigned>(std::strtoul(e,nullptr,0)):0U;}();return strix::qpf2k::suppressed(strix::qpf2k::Item::pipe, resources_.model_manifest && strix::qpf2k::has_gsq_gate(*resources_.model_manifest))?0U:v;}
+    unsigned pipe_flags() const {static const unsigned v=[]{const char* e=::strix::qpf2k::raw("STRIX_PREFILL_PIPE");return e?static_cast<unsigned>(std::strtoul(e,nullptr,0)):0U;}();return strix::qpf2k::suppressed(strix::qpf2k::Item::pipe, resources_.model_manifest && strix::qpf2k::has_gsq_gate(*resources_.model_manifest))?0U:v;}
     bool pipe_mtp() const {return (pipe_flags()&1U)!=0U;}
     bool pipe_tap_copy() const {return (pipe_flags()&2U)!=0U;}
     bool pipe_worker() const {return (pipe_flags()&32U)!=0U;}

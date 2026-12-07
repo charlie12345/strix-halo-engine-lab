@@ -172,8 +172,7 @@ struct Workspace {
         return gemm::Body::incumbent;
     using weight::microscaled::MatrixFormat;
     if (format != MatrixFormat::mxfp8 && format != MatrixFormat::nvfp4) return gemm::Body::incumbent;
-    const auto weights = format == MatrixFormat::mxfp8 ? gemm::ExpertWeights::mxfp8 : gemm::ExpertWeights::nvfp4;
-    return gemm::select(weights, w.caps, rows, w.turbo ? gemm::Tier::turbo : gemm::Tier::fast,
+    return gemm::select(format, w.caps, rows, w.turbo ? gemm::Tier::turbo : gemm::Tier::fast,
                         gemm::override_from_env());
 }
 

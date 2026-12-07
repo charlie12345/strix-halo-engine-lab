@@ -137,6 +137,9 @@ public:
         // False constructs metadata-only descriptors: no device queries or allocations.
         bool perform_device_setup = true);
 
+    [[nodiscard]] static CompiledLaunchPlan compile_resident_step(
+        const CompiledSerialExecution& compiled, const ExecutionLauncherRegistry& registry);
+
     [[nodiscard]] const HipGdnLauncherConfig& gdn_config() const noexcept { return gdn_config_; }
 
     // Derive the closed QSA position-reader set from this catalog's owned

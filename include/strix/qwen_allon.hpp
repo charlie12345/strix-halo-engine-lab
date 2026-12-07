@@ -93,7 +93,7 @@ inline bool selected(const Lever& lever, Mode value) noexcept {
     return value == Mode::fast || (value == Mode::exact && !lever.fast);
 }
 
-// Startup provenance, like qpf2k::pre_injected: never infer automatic ownership
+// Startup provenance: never infer automatic ownership
 // merely from ALLON being present. Explicit per-lever values retain their contract.
 inline std::array<bool, levers.size()> injected{};
 inline bool injected_by_profile(std::string_view name) {

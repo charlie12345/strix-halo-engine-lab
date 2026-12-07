@@ -99,7 +99,6 @@ public:
         for(const auto& name:names) if(!environment_.contains(name)) set(name,{},true);
         for(const auto& [name,value]:environment_) set(name,value);
         qpf2k::baseline=baseline_;qpf2k::defaulted_items=defaulted_;
-        qpf2k::pre_injected=injected_;qpf2k::pre_injected_moe_marker=marker_;
         detail::prefill_identity_override()=prefill_identity_;
     }
 private:
@@ -112,8 +111,8 @@ private:
 #endif
     }
     std::map<std::string,std::string> environment_;
-    bool baseline_=qpf2k::baseline,marker_=qpf2k::pre_injected_moe_marker;
-    unsigned defaulted_=qpf2k::defaulted_items,injected_=qpf2k::pre_injected;
+    bool baseline_=qpf2k::baseline;
+    unsigned defaulted_=qpf2k::defaulted_items;
     detail::PrefillIdentityOverride prefill_identity_=detail::prefill_identity_override();
 };
 inline std::optional<int> retry_mtp_bundle_setup(const MtpBundleSetupRetry& state,

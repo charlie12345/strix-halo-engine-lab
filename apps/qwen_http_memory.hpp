@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/qpf2k_defaults.hpp"
 #include "http_slot_capacity.hpp"
 #include <cstdlib>
 #include "qwen_prompt_organization.hpp"
@@ -18,7 +19,7 @@ inline std::uint64_t http_mtp_prompt_tap_bytes(std::uint64_t rows, std::uint64_t
     return prefill_checked_mul(prefill_checked_add(prefill_checked_mul(buffers,rows),1U),width);
 }
 inline bool http_mtp_prompt_tap_double(bool gsq) {
-    const char* pipe=::strix::levers::raw("STRIX_PREFILL_PIPE");
+    const char* pipe=::strix::qpf2k::raw("STRIX_PREFILL_PIPE");
     return pipe && (std::strtoul(pipe,nullptr,0)&1U) && !qpf2k::suppressed(qpf2k::Item::pipe,gsq);
 }
 // Geometry bounds for owners built by the MTP bridge/window factory. The primary

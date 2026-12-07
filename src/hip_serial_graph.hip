@@ -153,7 +153,7 @@ HipSerialGraph::HipSerialGraph(CompiledSerialExecution compiled, std::shared_ptr
     const auto* position = p.launchers.find_runtime_launcher(SerialOp::position_prepare);
     if (!position || position->implementation_identity != graph_position_identity || position->function != &graph_position_prepare)
         throw std::invalid_argument("whole graph catalog has a host position consumer");
-    p.launches = compile_launch_plan(p.compiled, p.launchers);
+    p.launches = HipLauncherCatalog::compile_resident_step(p.compiled, p.launchers);
     hip_check(hipGetDevice(&p.device), "graph device");
     struct Range { std::uintptr_t base; std::uint64_t bytes; };
     const auto valid_range = [](Range range) {

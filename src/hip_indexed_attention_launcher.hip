@@ -5956,9 +5956,9 @@ void qpf2k_trace_rows(unsigned kind, const std::array<std::uint64_t, Rows>& posi
 }
 unsigned qpf2k_qsa_mask() {
     static const unsigned mask = [] {
-        const char* v = ::strix::levers::raw("STRIX_QPF2K_QSA");
+        const char* v = ::strix::qpf2k::raw("STRIX_QPF2K_QSA");
         if (!v || v[0] != '1') return 0U;
-        const char* m = ::strix::levers::raw("STRIX_QPF2K_QSA_MASK");
+        const char* m = ::strix::qpf2k::raw("STRIX_QPF2K_QSA_MASK");
         unsigned bits = m ? static_cast<unsigned>(std::strtoul(m, nullptr, 0)) : 0x3U; // default: the qualified parts (scorer, selection)
         // Bit 5 (global FP16 KV shadow attend) is declined: at 32K its logits differed from the default attend and
         // between runs, so it is not an exact variant. The default attend dispatch runs instead.
@@ -5973,13 +5973,13 @@ unsigned qpf2k_qsa_mask() {
 // STRIX_QSA_INDEX_ROWS=1: BF16 input matrices of prefill groups (the indexer q/k projections) run
 // qsa_index::rows_kernel (the same chains and tree as linear_to_float_rows_kernel, all rows of the group per launch).
 bool qsa_index_rows_enabled() {
-    static const bool enabled = strix::envcfg::flag("STRIX_QSA_INDEX_ROWS", false);
+    static const bool enabled = ::strix::qpf2k::flag("STRIX_QSA_INDEX_ROWS", false);
     return !qpf2k::suppressed(qpf2k::Item::index_rows) && enabled;
 }
 // STRIX_QSA_NORM_GROUP=1: the three norm/RoPE launches of a prefill group as rope_table_kernel +
 // norm_rope_group_kernel (same values).
 bool qsa_norm_group_enabled() {
-    static const bool enabled = strix::envcfg::flag("STRIX_QSA_NORM_GROUP", false);
+    static const bool enabled = ::strix::qpf2k::flag("STRIX_QSA_NORM_GROUP", false);
     return !qpf2k::suppressed(qpf2k::Item::norm_group) && enabled;
 }
 // Scheduling-only prefill candidate. Both launchers use the same startup setting
@@ -6246,7 +6246,7 @@ unsigned qsa_union_cap_for_launch() {
     return cap;
 }
 bool qsa_attend_batch_enabled() {
-    static const bool enabled = strix::envcfg::flag("STRIX_QSA_ATTEND_BATCH", false);
+    static const bool enabled = ::strix::qpf2k::flag("STRIX_QSA_ATTEND_BATCH", false);
     return !qpf2k::suppressed(qpf2k::Item::attend_batch) && enabled;
 }
 // STRIX_QSA_UNION_MERGE (default on; =0 or the baseline keeps the range form): the attend union of a row tile
@@ -6883,7 +6883,7 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
                 return n == 1 || n == 2 || n == 8 ? static_cast<unsigned>(n) : 4U;
             }();
             // STRIX_QSA_SCORE_PARK=1 (prefill groups): qsa_index::block_score_parked_kernel, the same scores.
-            static const bool park = strix::envcfg::flag("STRIX_QSA_SCORE_PARK", false);
+            static const bool park = ::strix::qpf2k::flag("STRIX_QSA_SCORE_PARK", false);
             const auto score = [&]<unsigned Wanted>() {
                 constexpr unsigned R = Wanted < Rows ? Wanted : Rows; // a 2-row window scores both rows per wave
                 const auto waves = static_cast<std::uint64_t>(Rows / R) * ((scored_blocks + 31U) / 32U);

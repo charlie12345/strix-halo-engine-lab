@@ -41,11 +41,11 @@ STRING = r'"(?:\\.|[^"\\\n])*"'
 # Consume the entire literal argument: a baselined prefix must not hide a new suffix.
 RAW = re.compile(r'\bgetenv\s*\(\s*((?:' + STRING + r'\s*)+)\)')
 GOVERNED = re.compile(
-    r'\b(envcfg\s*::\s*[a-z_]+|env_[a-z_0-9]+|levers\s*::\s*(?:raw|process_raw))\s*(?:<[^;{}()]*>\s*)?'
+    r'\b(envcfg\s*::\s*[a-z_]+|env_[a-z_0-9]+|levers\s*::\s*(?:raw|process_raw)|qpf2k\s*::\s*(?:raw|flag|integer))\s*(?:<[^;{}()]*>\s*)?'
     r'\(\s*"(STRIX_[A-Z0-9_]+)"')
 TABLE = re.compile(r'\.env\s*=\s*"(STRIX_[A-Z0-9_]+)"')
 FLAG_DEFAULT = re.compile(
-    r'\benvcfg\s*::\s*flag\s*\(\s*"(STRIX_[A-Z0-9_]+)"\s*,\s*(true|false)\b'
+    r'\b(?:envcfg|qpf2k)\s*::\s*flag\s*\(\s*"(STRIX_[A-Z0-9_]+)"\s*,\s*(true|false)\b'
     r'|\benv_flag_default_(on|off)\s*\(\s*"(STRIX_[A-Z0-9_]+)"')
 NAME = re.compile(r'STRIX_[A-Z0-9_]+')
 

@@ -4,7 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 
-#include "strix/cuda/qwen_exp_shape.hpp"
+#include "strix/cuda/qwen_model_geometry.hpp"
 
 namespace {
 int failures = 0;
@@ -36,7 +36,7 @@ static_assert(qx::kFlashNext.ple_heads == 16 && qx::kFlashNext.ple_head_dim() ==
 static_assert(qx::kFlashNext.ple_history_hash_base == 20000000 && qx::kFlashNext.ple_history_hash_seed == 1234);
 static_assert(qx::kFlashNext.architecture == "qwen4exp" && qx::kFlashNext.shape_suffix.empty());
 
-// Qwen4-35B-A3B (models/qwen4-35b-a3b.toml, q4_map SPEC §0).
+// Qwen4-35B-A3B (models/qwen4-35b-a3b.toml, q4_map SPEC Â§0).
 static_assert(qx::kQwen4_35b.hidden == 2048 && qx::kQwen4_35b.expanded() == 8192 && qx::kQwen4_35b.hc_rank == 256);
 static_assert(qx::kQwen4_35b.layers == 40 && qx::kQwen4_35b.gdn_layers() == 30 && qx::kQwen4_35b.qsa_layers() == 10);
 static_assert(qx::kQwen4_35b.gdn_value_heads == 32 && qx::kQwen4_35b.gdn_ratio() == 2);
@@ -56,7 +56,39 @@ template <const qx::Shape& S> constexpr bool divisible() {
 }
 static_assert(divisible<qx::kFlashNext>() && divisible<qx::kQwen4_35b>());
 
+void check_model_geometry(const qx::ModelGeometry& shape) {
+    namespace gguf = strix::gguf;
+    gguf::FileInfo file;
+    gguf::MetadataEntry arch;
+    arch.key = "general.architecture";
+    arch.type = gguf::ValueType::string;
+    arch.string_value = shape.architecture;
+    file.metadata.push_back(std::move(arch));
+    const std::string prefix = std::string(shape.architecture) + ".";
+    const auto number = [&](const char* name, unsigned value) {
+        gguf::MetadataEntry entry;
+        entry.key = prefix + name;
+        entry.type = gguf::ValueType::uint32;
+        entry.unsigned_value = value;
+        file.metadata.push_back(std::move(entry));
+    };
+    number("embedding_length", shape.hidden);
+    number("block_count", shape.layers + 1U);
+    number("nextn_predict_layers", 1U);
+    number("expert_used_count", shape.top_k);
+    check(qx::model_geometry(file).name == shape.name, "GGUF model geometry");
+    check(shape.is_qsa(3) && shape.gdn_ordinal(4) == 3 && shape.qsa_ordinal(7) == 1, "layer geometry");
+    qx::validate_model_geometry({}, shape); // Continuation shard with no metadata.
+    file.metadata.back().unsigned_value = shape.top_k + 1U;
+    bool refused = false;
+    try { (void)qx::model_geometry(file); }
+    catch (const std::invalid_argument&) { refused = true; }
+    check(refused, "conflicting expert geometry refused");
+}
+
 int main() {
+    check_model_geometry(qx::kFlashNext);
+    check_model_geometry(qx::kQwen4_35b);
     check(qx::shape_for("qwen4exp", 2560, 48) == &qx::kShapes[0], "Flash Next main GGUF (48 blocks)");
     check(qx::shape_for("qwen4exp", 2560, 49) == &qx::kShapes[0], "Flash Next with its MTP block");
     check(qx::shape_for("qwen4exp", 2048, 40) == &qx::kShapes[1], "Qwen4-35B main GGUF");

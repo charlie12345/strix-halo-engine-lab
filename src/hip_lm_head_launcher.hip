@@ -1711,7 +1711,7 @@ void lm_head_known_window_rows_preflight(std::span<const ExecutionDispatchContex
 }
 
 bool lm_head_cohort_lean_enabled() {
-    static const bool cohort_lean = strix::envcfg::flag("STRIX_LM_HEAD_COHORT_LEAN", false);
+    static const bool cohort_lean = ::strix::qpf2k::flag("STRIX_LM_HEAD_COHORT_LEAN", false);
     return !qpf2k::suppressed(qpf2k::Item::cohort_lean) && cohort_lean;
 }
 

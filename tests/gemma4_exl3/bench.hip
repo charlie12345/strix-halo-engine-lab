@@ -3,7 +3,7 @@
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include <hip/hip_runtime.h>
-#include "gemma4/exl3/device.hpp"
+#include "weight/exl3/device.hpp"
 #include <algorithm>
 #include <cstring>
 #include <iostream>
@@ -19,7 +19,7 @@ void hip(hipError_t e) {
     if (e != hipSuccess) throw std::runtime_error(hipGetErrorString(e));
 }
 // Comparison kernel with the cooperative tile layout of the strix-trellis
-// GEMV (Apache-2.0, see src/gemma4/exl3/notices): lane t decodes states
+// GEMV (Apache-2.0, see src/weight/exl3/notices): lane t decodes states
 // 8t..8t+7, packed FP16 dot2 accumulation, quad reduction. Timing only; it
 // is a different reduction order and is never used for model arithmetic.
 using Pair = _Float16 __attribute__((ext_vector_type(2)));

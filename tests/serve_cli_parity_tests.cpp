@@ -55,7 +55,7 @@
 #endif
 #if defined(STRIX_PARITY_GEMMA4)
 #include "gemma4/engine/runtime.hpp"
-#include "gemma4/exl3/format.hpp"
+#include "weight/exl3/format.hpp"
 #include <chrono>
 #include <fstream>
 #endif

@@ -31,7 +31,7 @@ constexpr unsigned kScoreRows = 16U, kScoreWaves = 8U; // engine geometry: rows 
 // 65536 (beyond the native context; tests/qsa_score_rows.hip, T8192: 65536 blocks -7 % vs 32 rows,
 // 129024 / 262144 blocks -6 % / -8 %), unless STRIX_QSA_SCORE_ROWS64=0.
 inline unsigned score_rows_mode() {
-    static const unsigned rows = qsa_score_rows_mode(::strix::levers::raw("STRIX_QPF2K_SCORE_ROWS"));
+    static const unsigned rows = qsa_score_rows_mode(::strix::qpf2k::raw("STRIX_QPF2K_SCORE_ROWS"));
     return qpf2k::suppressed(qpf2k::Item::score_rows) ? kScoreRows : rows;
 }
 inline unsigned score_rows(std::uint32_t max_blocks) {

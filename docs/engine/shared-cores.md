@@ -2,7 +2,7 @@
 
 See the [generated shared-component consumer table](../support-matrix.md#shared-component-consumers).
 
-*[Español](shared-cores.es.md)*
+*[EspaÃƒÂ±ol](shared-cores.es.md)*
 
 The engine builds each mechanism once, in a shared home, and a model family only binds it: it picks a policy,
 supplies a small adapter or traits class, or reads a table row. This page maps the shared homes to the code and
@@ -41,7 +41,7 @@ admission logic. [Weight formats](weight-formats.md)
 | Integer mainloops | `src/core` | `integer_mainloop.inc`, `integer_grouped_mainloop.inc`, `integer_grouped_schedule.hpp`, `integer_plan.hpp`, `integer_operand.hpp` | an operand policy and plan flags (`Partial`, `SplitStage`) | DeepSeek V4.1 (`src/ds41_dense_adapter.hpp`, `src/hip_ds41_prefill.hip`) | [quantization and numerics](../architecture/06-quantization-and-numerics.md) |
 | Small-row GEMV | `src/core` | `gemv_rows.hpp` with `gemv_rows_direct.inc` / `gemv_rows_staged.inc`; `gemv_policy.hpp` (`GemvKernel`, `GemvSelection`) | operand, lane sum and epilogue of the sweep | Qwen (`src/hip_q8_rows_gemv.hpp`), Gemma 4 (`src/gemma4/kernels/linear.hip`) | [kernel design](../architecture/05-kernel-design.md) |
 | Row layout / pitch rule | `src/core` | `row_layout.hpp` (`RowLayoutPolicy`) | the row stride of its row-major buffers | shared execution arena; Qwen known-prefix window, MoE and shared-expert launchers | [row layout](prefill/row-layout.md) |
-| EXL3 trellis codec | `src/core` | `trellis_format.hpp` (format, host reference), `trellis_codec.hpp` (device reader) | packed trellis weights read through the codec | Gemma 4 (`src/gemma4/exl3/`), MiniMax (`src/minimax/moe/`, `src/moe_core/exl3_trellis.hpp`), tiled core | [trellis codec](kernels/trellis-codec.md) |
+| EXL3 trellis codec | `src/core` | `trellis_format.hpp` (format, host reference), `trellis_codec.hpp` (device reader) | packed trellis weights read through the codec | Gemma 4 (`src/weight/exl3/`), MiniMax (`src/minimax/moe/`, `src/moe_core/exl3_trellis.hpp`), tiled core | [trellis codec](kernels/trellis-codec.md) |
 | Engine profiles | `include/strix` | `engine_profile.hpp` (`Name`, `Lever`, `Engine`, `Status`) and one `*_profile_table.hpp` per engine | one table row per lever | Qwen (`profiles/qwen.hpp`, `qwen_profile_table.hpp`), DeepSeek V4.1 (`deepseek41_pair_profile_table.hpp`, `profiles/ds41_rtx.hpp`), GLM (`glm_pair_profile_table.hpp`), MiniMax (`src/minimax/engine/mm_profile_table.hpp`), Gemma 4 (`profiles/gemma4.hpp`) | [toggles: profiles](../toggles.md#profiles-exact-vs-fast) |
 | FAST bundle helper | `include/strix` | `fast_profile.hpp` (`Member`, `Bundle`, `lever()`, `expand()`) | a bundle switch and its member levers | DeepSeek V4.1 (`ds41_fast_profile.hpp`), MiniMax (`mm_profile_table.hpp`) | [toggles](../toggles.md) |
 | Lever declarations | `include/strix` | `lever.hpp` (`Decl`, `Regime`, `Choice`, `select`) | a `Decl` row: switch, exactness, default, regime | shared serve rules (`serve/cache_budget_rule.hpp`, `serve/queued_prefix_protection.hpp`) | [regime rule](../toggles.md#the-regime-rule) |
@@ -193,3 +193,23 @@ an existing family needs a description and registry row. A changed checkpoint co
 supports it. See the [model guide](adding-a-model.md) and [engine binding guide](../adding-an-engine.md). A default stays bitwise; anything that changes
 bits ships under a named FAST policy and passes the [quality gate](../../tools/strix-gate/README.md)
 ([toggles: profiles](../toggles.md#profiles-exact-vs-fast)).
+
+### Qwen decode catalogue and CUDA model geometry
+
+`STRIX_HIP_CATALOGUE_STEP=1` binds each stage of the compiled serial HIP
+schedule through the shared executable catalogue. CLI and HTTP use it for the
+retained serial launcher tables, including the serial tables that supply
+known-prefix windows. Startup reports the bound stage count and the two plan
+identities. The existing arithmetic and workspace selection remain with each
+operator. The candidate requires same-binary bitwise parity and a measured
+gain before it becomes automatic.
+
+The CUDA driver resolves its host geometry from the first GGUF shard and the
+model rows generated from the TOML specifications. It checks declared geometry
+in continuation shards before binding storage. Shape-specific CUDA kernels
+still require a matching build. A checkpoint that selects a different geometry
+is refused before the driver allocates device state.
+
+The shared Qwen prefill resolver binds its selected values to the HIP
+runtime at startup. The supplied switches remain resolver inputs, and
+session compatibility includes the applied settings.

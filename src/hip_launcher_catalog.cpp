@@ -1,6 +1,8 @@
 #include "strix/hip_launcher_catalog.hpp"
 
 #include "strix/runtime_launchers.hpp"
+#include "strix/exec/catalog.hpp"
+#include "strix/levers.hpp"
 #include "strix/hip_integer_projection_runtime.hpp"
 #include "strix/execution_tensor_access.hpp"
 #include "strix/lane_chain_hyper_output.hpp"
@@ -830,6 +832,13 @@ register_for_compiled_execution(
         register_for_compiled_execution(
             compiled,
             registry);
+}
+
+CompiledLaunchPlan HipLauncherCatalog::compile_resident_step(
+    const CompiledSerialExecution& compiled, const ExecutionLauncherRegistry& registry) {
+    const auto* setting = levers::process_raw("STRIX_HIP_CATALOGUE_STEP");
+    const bool catalogue = setting && std::string_view(setting) == "1" && compiled.logical_rows == 1;
+    return compile_launch_plan(compiled, registry, catalogue ? exec::bind_hip_serial_stage : nullptr);
 }
 
 LauncherCoverage

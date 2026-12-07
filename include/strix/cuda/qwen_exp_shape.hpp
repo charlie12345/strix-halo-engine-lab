@@ -4,7 +4,7 @@
 // translation units are compiled once per shape, selected by STRIX_QWEN_EXP_SHAPE (cmake/QwenCuda.cmake
 // strix_qwen_cuda_shape): 0 = Qwen3.8 Flash Next (the default build: every constant keeps its value, so its machine
 // code is unchanged), 1 = Qwen4-35B-A3B. One build holds one shape; its binaries carry the shape suffix
-// (shape_suffix) and refuse a GGUF of another shape at load (qwen_prefill_driver.cu refuse_foreign_geometry).
+// (shape_suffix) and refuse a GGUF of another shape at load (qwen_prefill_driver.cu read_model_geometry).
 // Host-only (no CUDA include): the host tests check both shapes against the generated headers.
 #include <cstdint>
 #include <string_view>
@@ -18,7 +18,7 @@
 
 namespace strix::cuda::qwen_exp {
 
-struct Shape {
+struct ModelGeometry {
     std::string_view name;           // model spec name
     std::string_view architecture;   // GGUF general.architecture
     std::string_view shape_suffix;   // binary suffix of this shape's build ("" = the default build)
@@ -39,12 +39,17 @@ struct Shape {
     [[nodiscard]] constexpr std::uint32_t gdn_value_width() const { return gdn_value_heads * gdn_head_dim; }
     [[nodiscard]] constexpr std::uint32_t gdn_conv_channels() const { return 2U * gdn_key_width() + gdn_value_width(); }
     [[nodiscard]] constexpr std::uint32_t gdn_ratio() const { return gdn_value_heads / gdn_key_heads; }
+    [[nodiscard]] constexpr bool is_qsa(std::uint32_t layer) const { return (layer + 1U) % full_interval == 0; }
+    [[nodiscard]] constexpr std::uint32_t gdn_ordinal(std::uint32_t layer) const { return layer - (layer + 1U) / full_interval; }
+    [[nodiscard]] constexpr std::uint32_t qsa_ordinal(std::uint32_t layer) const { return layer / full_interval; }
     [[nodiscard]] constexpr std::uint32_t qsa_layers() const { return layers / full_interval; }
     [[nodiscard]] constexpr std::uint32_t gdn_layers() const { return layers - qsa_layers(); }
     [[nodiscard]] constexpr std::uint32_t qsa_group() const { return qsa_heads / qsa_kv_heads; }
     [[nodiscard]] constexpr std::uint32_t ple_head_dim() const { return hidden / ple_heads; }
     [[nodiscard]] constexpr std::uint32_t index_top_k() const { return index_budget / compress_ratio; }
 };
+
+using Shape = ModelGeometry;
 
 namespace detail {
 template <class T> constexpr std::uint32_t u32(T v) { return static_cast<std::uint32_t>(v); }

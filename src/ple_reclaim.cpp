@@ -70,7 +70,7 @@ std::int64_t kfd_evicted_ms() {
 
 Mode requested() noexcept {
     if (qpf2k::suppressed(qpf2k::Item::ple_reclaim)) return Mode::off;
-    const char* v = ::strix::levers::raw("STRIX_PLE_RECLAIMABLE");
+    const char* v = ::strix::qpf2k::raw("STRIX_PLE_RECLAIMABLE");
     if (v) {
         if (std::strcmp(v, "1") == 0) return Mode::required;
         return std::strcmp(v, "auto") == 0 ? Mode::automatic : Mode::off;

@@ -13,6 +13,7 @@
 #include "strix/weight/admission.hpp"
 #include "strix/device/hip_gate.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/qpf2k_defaults.hpp"
 #include "../src/core/chunk_contract.hpp"
 #include "../src/hip_hc_geometries.hpp"
 #include "qwen_pair_transport.hpp"
@@ -1192,7 +1193,7 @@ static strix::decode_cli::CacheFamilyIdentity resolved_cache_family(
         cache_family_execution_cli(options),options.baseline,strix::qpf2k::has_gsq_gate(manifest),model.rotary_identity(),sched_defers));
     cache_family.tails=options.known_prefix_tail_rows;
     const auto number=[](const char* name,std::uint64_t fallback) {
-        const char* value=std::getenv(name); return value?static_cast<std::uint64_t>(std::strtoull(value,nullptr,0)):fallback;
+        const char* value=strix::qpf2k::raw(name); return value?static_cast<std::uint64_t>(std::strtoull(value,nullptr,0)):fallback;
     };
     auto& c=cache_family.scheduler;
     c.schedule=strix::qpf2k::effective_sched(number("STRIX_QPF2K_SCHED",0),sched_defers); c.pipe=number("STRIX_PREFILL_PIPE",0);
@@ -1786,13 +1787,7 @@ static int run_decode_entry(
         if (text.starts_with("STRIX_") && equal != std::string_view::npos) {
             const auto name = text.substr(0, equal);
             if (strix::qwen::profile::metadata_environment(name)) continue;
-            // The pre-injection marker is startup provenance (it survives an image restart), never a request.
-            const bool injected = name == strix::qpf2k::pre_injected_env ||
-                (name == "STRIX_QPF2K_MOE_DEFAULTED" && strix::qpf2k::pre_injected_moe_marker) ||
-                std::any_of(strix::qpf2k::defaults.begin(), strix::qpf2k::defaults.end(), [&](const auto& item) {
-                    return name == item.name && (strix::qpf2k::pre_injected & strix::qpf2k::bit(item.item));
-                });
-            if (!injected) requested_environment.emplace(std::string(name),std::string(text.substr(equal+1U)));
+            requested_environment.emplace(std::string(name),std::string(text.substr(equal+1U)));
         }
     }
 #endif
@@ -1982,18 +1977,22 @@ static int run_decode_entry(
     strix::decode_cli::YarnMemoryWatchdogScope yarn_watchdog_scope(yarn_watchdog.get());
     { strix::startup::Phase marker("preflight_reset");
       yarn_preflight_reclaimer.reset(); } // runtime owns a fresh verified drop after registration
-    strix::qpf2k::undo_pre_injected([](const char* name) { ::unsetenv(name); });
-    strix::qpf2k::baseline = options.baseline;
+    strix::qpf2k::ResolvedLevers prefill_levers;
+    prefill_levers.baseline = options.baseline;
     for (const auto& [name, value] : effective.environment) {
-        if (!std::getenv(name.c_str()) || options.baseline) ::setenv(name.c_str(), value.c_str(), 1);
+        if (strix::qpf2k::owns_setting(name)) {
+            prefill_levers.values.set(name, value);
+        } else if (!strix::envcfg::lookup_unrecorded(name.c_str()) || options.baseline) {
+            ::setenv(name.c_str(), value.c_str(), 1);
+        }
     }
-    strix::qpf2k::defaulted_items = 0U;
     for (const auto& entry : strix::qpf2k::defaults) {
         const auto source = effective.sources.find(entry.name);
         if (source != effective.sources.end() && source->second == strix::decode_cli::OptionSource::automatic)
-            strix::qpf2k::defaulted_items |= strix::qpf2k::bit(entry.item);
+            prefill_levers.defaulted |= strix::qpf2k::bit(entry.item);
     }
-    // Validate after the resolver injected its environment: the saved key was computed with it (CPU only, no upload).
+    const strix::qpf2k::ResolvedLeversScope prefill_lever_binding(prefill_levers);
+    // Session preflight uses the same resolved settings as execution.
     if (options.session_validate_only) {
         if (options.session_load.empty()) throw std::invalid_argument("session validation requires --session-load");
         strix::preflight_session_checkpoint(options.session_load, strix::session_cached_file_hash("/proc/self/exe"),
@@ -3785,7 +3784,10 @@ static int run_decode_entry(
         gdn_islands ? &deferred_moe->resources() : &resources, gdn_islands);
     if (launcher_catalog->audit(compiled, launchers).missing_steps)
         throw std::logic_error("HIP launcher catalog is incomplete for actual compiled execution");
-    const auto launch_plan = strix::compile_launch_plan(compiled, launchers);
+    const auto launch_plan = strix::HipLauncherCatalog::compile_resident_step(compiled, launchers);
+    if (launch_plan.catalogued_steps)
+        std::cerr << "HIP resident catalogue: " << launch_plan.catalogued_steps << " bound serial stages"
+                  << " execution " << launch_plan.execution_identity << " launch plan " << launch_plan.plan_identity << '\n';
     std::string uma_setup_observation_receipt,base_runtime_owner_inventory_receipt;
     if (options.execution_inventory) {
         const auto observed = strix::observe_linux_uma_memory();
@@ -3837,7 +3839,7 @@ static int run_decode_entry(
         prefill_launcher_catalog->register_for_compiled_execution(*compiled_prefill, prefill_launchers, &prefill_resources);
         if (prefill_launcher_catalog->audit(*compiled_prefill, prefill_launchers).missing_steps)
             throw std::logic_error("HIP launcher catalog is incomplete for the prefill serial execution");
-        prefill_launch_plan.emplace(strix::compile_launch_plan(*compiled_prefill, prefill_launchers));
+        prefill_launch_plan.emplace(strix::HipLauncherCatalog::compile_resident_step(*compiled_prefill, prefill_launchers));
         prefill_dispatcher.emplace(*prefill_launch_plan, active_observer);
     }
     std::unique_ptr<strix::HipMoeOverlapDispatcher> moe_overlap;
@@ -4856,7 +4858,7 @@ static int run_decode_entry(
             request_catalog->register_for_compiled_execution(compiled, stack->launchers, &stack->parents->resources);
             if (request_catalog->audit(compiled, stack->launchers).missing_steps)
                 throw std::logic_error("HIP launcher catalog is incomplete for a cohort request");
-            stack->plan.emplace(strix::compile_launch_plan(compiled, stack->launchers));
+            stack->plan.emplace(strix::HipLauncherCatalog::compile_resident_step(compiled, stack->launchers));
             stack->dispatcher.emplace(*stack->plan, active_observer);
             const auto request_identities = strix::build_runtime_execution_identities(
                 compiled.execution_identity, compiled.arena, stack->parents->resources);
@@ -5225,7 +5227,7 @@ static int run_decode_entry(
                 future=prefill_checked_add(future,prefill_checked_mul(model.vocab_size,prefill_checked_add(row,77U)));
                 future=prefill_checked_add(future,prefill_checked_add(prefill_checked_mul((model.vocab_size+255U)/256U,32U),4096U));
                 future=prefill_checked_add(future,4U*(11U*640U+1U)+2U*4U*10240U*4U);
-                const char* pipe=::strix::levers::raw("STRIX_PREFILL_PIPE");
+                const char* pipe=::strix::qpf2k::raw("STRIX_PREFILL_PIPE");
                 const auto copies=pipe && (std::strtoul(pipe,nullptr,0)&1U)?2U:1U;
                 cache_prompt_transient=prefill_checked_mul(prefill_checked_mul(prefill_checked_mul(
                     options.known_prefix_prefill_rows,model.hidden_size),model.hc_count),2U*copies);
@@ -6698,7 +6700,7 @@ static int run_decode_entry(
             if(prefix_state) {
                 strix::decode_cli::QwenTiledPlanConfig plan;
                 plan.rows=paired.logical_rows;
-                const char* sched=::strix::levers::raw("STRIX_QPF2K_SCHED");
+                const char* sched=::strix::qpf2k::raw("STRIX_QPF2K_SCHED");
                 plan.schedule=static_cast<std::uint32_t>(strix::qpf2k::effective_sched(
                     sched?std::strtoul(sched,nullptr,0):0UL,paired.schedule_defer));
                 plan.suppressed=strix::qpf2k::suppressed(strix::qpf2k::Item::sched,known_prefix_backend->gsq_model());

@@ -292,4 +292,59 @@ __device__ inline float element(const void* weights, std::uint32_t row_width, st
     return block_element<Type>(base + block * g.bytes, feature % g.elements);
 }
 
+// Elements e0 .. e0 + 7 of one block (e0 % 8 == 0): v[j] == block_element<Type>(x, e0 + j) bit for bit (same per-value
+// float operations). The K-quant forms decode the run's shared scale / min and d once: the 8 values of a run are one
+// 32-group of Q4_K / Q5_K and one 16-group of Q6_K. Every other type takes the per-element decoder.
+template <std::uint32_t Type>
+__device__ inline void block_run8(const std::uint8_t* x, std::uint32_t e0, float (&v)[8]) {
+#pragma unroll
+    for (std::uint32_t j = 0; j < 8U; ++j) v[j] = block_element<Type>(x, e0 + j);
+}
+template <bool Q5>
+__device__ inline void k_run8(const std::uint8_t* x, std::uint32_t e0, float (&v)[8]) {
+    const std::uint32_t group = e0 / 32U, l0 = e0 % 32U;
+    const std::uint8_t* qs = x + (Q5 ? 48U : 16U) + (group / 2U) * 32U + l0;
+    std::uint32_t sc = 0, m = 0;
+    k_scale_min(x + 4, group, sc, m);
+    const float d1 = __fmul_rn(half_bits(x), static_cast<float>(sc));
+    const float m1 = __fmul_rn(half_bits(x + 2), static_cast<float>(m));
+#pragma unroll
+    for (std::uint32_t j = 0; j < 8U; ++j) {
+        std::uint32_t code = group % 2U == 0U ? (qs[j] & 15U) : (qs[j] >> 4U);
+        if constexpr (Q5) code += (x[16U + l0 + j] & (1U << group)) != 0U ? 16U : 0U;
+        v[j] = __fsub_rn(__fmul_rn(d1, static_cast<float>(code)), m1);
+    }
+}
+template <>
+__device__ inline void block_run8<type_q4_k>(const std::uint8_t* x, std::uint32_t e0, float (&v)[8]) { k_run8<false>(x, e0, v); }
+template <>
+__device__ inline void block_run8<type_q5_k>(const std::uint8_t* x, std::uint32_t e0, float (&v)[8]) { k_run8<true>(x, e0, v); }
+template <>
+__device__ inline void block_run8<type_q6_k>(const std::uint8_t* x, std::uint32_t e0, float (&v)[8]) {
+    const std::uint32_t n = e0 / 128U, r = e0 % 128U, quarter = r / 32U, l0 = r % 32U;
+    const std::uint8_t* ql = x + n * 64U + l0 + (quarter & 1U) * 32U;
+    const std::uint8_t* qh = x + 128U + n * 32U + l0;
+    const auto sc = static_cast<std::int8_t>(x[192U + n * 8U + l0 / 16U + 2U * quarter]);
+    const float dl = __fmul_rn(half_bits(x + 208), static_cast<float>(sc));
+#pragma unroll
+    for (std::uint32_t j = 0; j < 8U; ++j) {
+        const auto low = (ql[j] >> (4U * (quarter >> 1U))) & 0x0FU;
+        const auto high = (qh[j] >> (2U * quarter)) & 3U;
+        v[j] = __fmul_rn(dl, static_cast<float>(static_cast<int>(low | (high << 4U)) - 32));
+    }
+}
+// Features f0 .. f0 + 7 of a row (f0 % 8 == 0): v[j] == element<Type>(weights, row_width, row, f0 + j) bit for bit.
+template <std::uint32_t Type>
+__device__ inline void run8(const void* weights, std::uint32_t row_width, std::uint64_t row, std::uint32_t f0, float (&v)[8]) {
+    constexpr Geometry g = geometry(Type);
+    if constexpr (g.elements % 8U != 0U) {
+#pragma unroll
+        for (std::uint32_t j = 0; j < 8U; ++j) v[j] = element<Type>(weights, row_width, row, f0 + j);
+    } else {
+        const auto* base = static_cast<const std::uint8_t*>(weights);
+        const std::uint64_t block = row * (row_width / g.elements) + f0 / g.elements;
+        block_run8<Type>(base + block * g.bytes, f0 % g.elements, v);
+    }
+}
+
 }  // namespace strix::hip_ggml

@@ -12,7 +12,6 @@
 #include <cstdio>
 #include <map>
 #include <string>
-#include <string_view>
 
 namespace {
 namespace p = strix::profile;

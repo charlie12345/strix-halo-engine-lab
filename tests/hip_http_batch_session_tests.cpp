@@ -184,7 +184,7 @@ void run_resident_loopback() {
     auto [front_link, peer_link] = dist::memory_pair();
     deploy::resident::Admission route;
     route.admitted = true;
-    route.form = *options.pair_form;
+    route.form = *options.pair_form->requested;
     route.digest = "0123456789abcdef";
     deploy::resident::Session front(0, route, [&](auto out, auto in) { front_link->exchange(out, in); });
     deploy::resident::Session peer(1, route, [&](auto out, auto in) { peer_link->exchange(out, in); });

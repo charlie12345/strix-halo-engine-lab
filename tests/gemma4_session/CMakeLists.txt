@@ -30,7 +30,8 @@ foreach(source engine/coordinator engine/auto_policy engine/chat_runner engine/a
 endforeach()
 # EXL3 lives in the shared weight-format home (src/weight/exl3), not under src/gemma4.
 target_sources(gemma4_session_family PRIVATE "${REPO_ROOT}/src/gguf_reader.cpp"
-    "${REPO_ROOT}/src/weight/exl3/host.cpp" "${REPO_ROOT}/src/spec/dflash/f32_host.cpp")
+    "${REPO_ROOT}/src/weight/exl3/host.cpp" "${REPO_ROOT}/src/spec/dflash/f32_host.cpp"
+    "${REPO_ROOT}/src/token_sampling.cpp")
 target_include_directories(gemma4_session_family PUBLIC "${REPO_ROOT}/src" "${REPO_ROOT}/include")
 if(GEMMA4_SESSION_BASELINE)
     target_include_directories(gemma4_session_family BEFORE PUBLIC "${GEMMA4_BASELINE_SOURCE_ROOT}/src")
@@ -41,7 +42,7 @@ target_compile_features(gemma4_session_family PUBLIC cxx_std_20)
 target_compile_definitions(gemma4_session_family PRIVATE STRIX_G4_FEATURE_TEMPLATE_HASH="synthetic-host-template")
 if(NOT GEMMA4_SESSION_BASELINE)
     add_executable(gemma4_native_memory_tests native_memory_tests.cpp)
-    target_include_directories(gemma4_native_memory_tests PRIVATE "${REPO_ROOT}/src")
+    target_include_directories(gemma4_native_memory_tests PRIVATE "${REPO_ROOT}/src" "${REPO_ROOT}/include")
     target_compile_features(gemma4_native_memory_tests PRIVATE cxx_std_20)
     add_test(NAME gemma4-session-native-memory COMMAND gemma4_native_memory_tests)
     set_tests_properties(gemma4-session-native-memory PROPERTIES LABELS "cpu;gemma4;session" TIMEOUT 60)

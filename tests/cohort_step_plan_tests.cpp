@@ -22,6 +22,40 @@ void require(bool pass, std::source_location at = std::source_location::current(
 static_assert(strix::cohort_row_split(24U)[1].offset == 16U);
 static_assert(strix::cohort_row_split(15U)[0].rows == 16U);
 static_assert(strix::cohort_row_split(31U)[0].rows == 32U);
+// Wide row launchers pack whole sessions, in order, into launches of at most `capacity` rows (C8 x 2 rows on the
+// exact 8-row HC launch: 8 + 8 rows; a session never straddles two launches; every row is covered once).
+void check_session_tiles() {
+    using V = std::vector<std::size_t>;
+    const std::vector<std::uint32_t> c8(8U, 2U);
+    require(strix::cohort_session_tiles(c8, 8U) == V{4U, 8U});
+    require(strix::cohort_session_tiles(c8, 32U) == V{8U});
+    require(strix::cohort_session_tiles(std::vector<std::uint32_t>{4U, 2U, 4U, 8U, 2U}, 8U) == V{2U, 3U, 4U, 5U});
+    require(strix::cohort_session_tiles(std::vector<std::uint32_t>{}, 8U).empty());
+    bool refused = false;
+    try { (void)strix::cohort_session_tiles(std::vector<std::uint32_t>{2U, 9U}, 8U); } catch (const std::invalid_argument&) { refused = true; }
+    require(refused);
+    refused = false;
+    try { (void)strix::cohort_session_tiles(std::vector<std::uint32_t>{0U}, 8U); } catch (const std::invalid_argument&) { refused = true; }
+    require(refused);
+    std::mt19937 random(7U);
+    for (int trial = 0; trial < 500; ++trial) {
+        const std::uint32_t capacity = trial % 2 ? 8U : 32U;
+        std::vector<std::uint32_t> rows(1U + random() % 64U);
+        for (auto& r : rows) r = std::array<std::uint32_t, 3>{2U, 4U, 8U}[random() % 3U];
+        const auto ends = strix::cohort_session_tiles(rows, capacity);
+        require(!ends.empty() && ends.back() == rows.size());
+        std::size_t first = 0;
+        for (std::size_t t = 0; t < ends.size(); ++t) {
+            require(ends[t] > first);
+            std::uint32_t sum = 0;
+            for (std::size_t s = first; s < ends[t]; ++s) sum += rows[s];
+            require(sum <= capacity);
+            // greedy: the next session would not have fit
+            if (t + 1U < ends.size()) require(sum + rows[ends[t]] > capacity);
+            first = ends[t];
+        }
+    }
+}
 void check_row_splits() {
     constexpr std::array<std::array<std::size_t, 3>, 23> expected{{
         {8,1,0}, {8,2,0}, {8,3,0}, {8,4,0}, {8,5,0}, {8,6,0}, {16,0,0}, // 9..15
@@ -407,6 +441,7 @@ int main(int argc, char* argv[]) {
     check_joint_plan();
     check_wide_width_plan();
     check_row_splits();
+    check_session_tiles();
     check_combine_joins();
     if (argc > 1) require(strix::cohort_step_rows() == (std::string_view(argv[1]) == "16" ? 16U : 8U));
     check(std::array<std::uint32_t, 8>{2,2,2,2,2,2,2,2}, 2, 1);

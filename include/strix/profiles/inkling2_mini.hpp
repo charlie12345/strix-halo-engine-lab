@@ -718,6 +718,10 @@ inline constexpr std::array<profile::switch_set::Member, 6> kMiniServePresetTurb
 inline constexpr profile::switch_set::Set kMiniServePresetTurbo{"STRIX_SERVE_PRESET", "wide", "serve-preset-turbo",
                                                                 kMiniServePresetTurboMembers};
 
+// The round pipeline of the CUDA TURBO wide program: the TURBO default there (switch_set::Set::tier_default; bound
+// only under --profile turbo + STRIX_SERVE_PRESET=wide on CUDA, so FAST, EXACT and HIP never bind it). RTX PRO ABBA,
+// Inkling CUDA TURBO wide (with the 8192-row decoding groups above): C64 +3.9 %, C1 and C8 tie.
+// STRIX_SERVE_TURBO_WIDE_PIPELINE=0 restores the wide schedule without it; each member's own =0 turns that member off.
 inline constexpr std::array<profile::switch_set::Member, 4> kMiniServeTurboPipelineMembers{{
     {"STRIX_SERVE_ROUND_CHAIN", "1", "cuda"},              // successor draft inside the settled verify program
     {"STRIX_SPEC_LAGGED_COMMIT", "1", "cuda"},             // reply read after the next round is enqueued
@@ -726,7 +730,7 @@ inline constexpr std::array<profile::switch_set::Member, 4> kMiniServeTurboPipel
 }};
 inline constexpr profile::switch_set::Set kMiniServeTurboPipeline{
     .env = "STRIX_SERVE_TURBO_WIDE_PIPELINE", .value = "1",
-    .name = "serve-turbo-wide-pipeline", .members = kMiniServeTurboPipelineMembers};
+    .name = "serve-turbo-wide-pipeline", .members = kMiniServeTurboPipelineMembers, .tier_default = true};
 // TURBO members bound only on the HIP backend: the block drafter's split-KV window attention (shared drafter lever,
 // strix/profile/drafter.hpp; it refuses on any other drafter, so the CUDA preset never binds it).
 inline constexpr std::array<profile::switch_set::Member, 1> kMiniServePresetTurboHipMembers{{

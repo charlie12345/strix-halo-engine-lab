@@ -14,6 +14,7 @@
 //     explicit request of that tier on that backend with the preset's drafter admitted binds it (receipt
 //     "(tier-default)"); plain decode keeps the tier's own column (the plain set is a separate measured regime, bound
 //     only by name), any other tier or backend is untouched, and STRIX_SERVE_PRESET=off opts out;
+//     a named switch set follows the same rule through switch_set::Set::tier_default (its own switch =0 opts out);
 //   - a preset may state a KV-cache precision word (Preset::kv); an explicit --kv wins (receipt source "explicit"),
 //     and the launcher feeds the bound word into its own --kv request so the one KV resolver reads it;
 //   - every resolved member is printed on ONE startup receipt line, plus the named switches this build does not

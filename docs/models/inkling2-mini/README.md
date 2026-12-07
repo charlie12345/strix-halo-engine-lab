@@ -272,6 +272,10 @@ slot. Paged attention currently uses eager resident launches.
   shared K/V resolver decides (native BF16, or the FAST-gated INT8 under resident memory pressure), and the decode
   WMMA route reads it. An explicit `--kv` or member switch wins. Members that this build does
   not define are listed as `absent` in the `[serve-preset] wide` startup line.
+  Under `--profile turbo` on CUDA the set also binds the round pipeline by default (successor draft in the verify
+  program, lagged commit, verify window K/V in the fused prologue and its programmatic edge; startup line
+  `[serve-turbo-wide-pipeline] 1(tier-default)`): RTX PRO C64 +3.9 %, C1 and C8 tie.
+  `STRIX_SERVE_TURBO_WIDE_PIPELINE=0` turns it off; each member's own `=0` turns that member off.
   The server and the command line bind the set through one function
   (`bind_mini_serve_preset`); `strix-inkling-serve-preset-parity-tests` checks
   that both give the same members, K/V request, paging, writer and refusal.

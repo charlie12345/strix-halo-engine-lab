@@ -257,12 +257,18 @@ int main() {
             const char* group_rows = profile::environment(cuda_lookup, "STRIX_SERVE_DECODING_GROUP_ROWS");
             check(cuda_turbo ? (group_rows && std::string_view(group_rows) == "8192") : group_rows == nullptr,
                   "CUDA TURBO program binds the 8192-row decoding prompt groups");
-            // The pipeline requires an explicit request in the CUDA TURBO wide preset.
+            // The round pipeline is the CUDA TURBO wide default (switch_set::Set::tier_default); FAST never binds it.
             for (const char* pipeline : kTurboPipelineSwitches) {
-                check(profile::environment(cuda_lookup, pipeline) == nullptr,
-                      std::string("CUDA TURBO wide keeps the default for ") + pipeline);
+                const char* bound = profile::environment(cuda_lookup, pipeline);
+                check(cuda_turbo ? (bound && std::string_view(bound) == "1") : bound == nullptr,
+                      std::string("CUDA TURBO wide binds by default (FAST never) ") + pipeline);
                 check(profile::environment(lookup, pipeline) == nullptr, std::string("HIP skips ") + pipeline);
             }
+            check((cuda_receipt.str().find("[serve-turbo-wide-pipeline] 1(tier-default) members:") !=
+                   std::string::npos) == cuda_turbo,
+                  "CUDA TURBO wide receipt lists the pipeline members as the tier default");
+            check(receipt.str().find("serve-turbo-wide-pipeline") == std::string::npos,
+                  "HIP receipt carries no pipeline line");
             const char* hip_w8 = profile::environment(lookup, "STRIX_INK_TENSOR_W8A8");
             check(!hip_w8 || std::string_view(hip_w8) != "band", "HIP skips the CUDA W8A8 row band member");
         }
@@ -280,6 +286,36 @@ int main() {
             const char* bound = profile::environment(lookup, pipeline);
             check(bound && std::string_view(bound) == (pipeline == kTurboPipelineSwitches[0] ? "0" : "1"),
                   std::string("explicit CUDA pipeline member ") + pipeline);
+        }
+    }
+    // OFF controls: STRIX_SERVE_TURBO_WIDE_PIPELINE=0 drops the whole pipeline, a member's own =0 drops that member
+    // only; unset preset (no wide) binds none of it; CLI = server in each.
+    {
+        Env set_off = base_on;
+        set_off["STRIX_SERVE_TURBO_WIDE_PIPELINE"] = "0";
+        Env member_off = base_on;
+        member_off[kTurboPipelineSwitches[1]] = "0";
+        for (const Env* env : std::array<const Env*, 3>{&set_off, &member_off, &base_off}) {
+            const auto s = server(*env, std::nullopt, "cuda", profile::Name::turbo);
+            const auto c = cli(*env, std::nullopt, "cuda", profile::Name::turbo);
+            check(s == c && !s.refused, "CUDA TURBO pipeline OFF control: CLI = server");
+            auto lookup = lookup_of(*env);
+            std::ostringstream receipt;
+            static_cast<void>(bind_mini_serve_preset(profile::Name::turbo, "cuda", lookup, &receipt));
+            for (const char* pipeline : kTurboPipelineSwitches) {
+                const char* bound = profile::environment(lookup, pipeline);
+                const bool want_on = env == &member_off && pipeline != kTurboPipelineSwitches[1];
+                const bool want_zero = env == &member_off && pipeline == kTurboPipelineSwitches[1];
+                check(want_on    ? (bound && std::string_view(bound) == "1")
+                      : want_zero ? (bound && std::string_view(bound) == "0")
+                                  : bound == nullptr,
+                      std::string("CUDA TURBO pipeline OFF control ") + pipeline);
+            }
+            check((receipt.str().find("serve-turbo-wide-pipeline") != std::string::npos) == (env == &member_off),
+                  "pipeline receipt only when the set is on");
+            if (env == &member_off)
+                check(receipt.str().find(std::string(kTurboPipelineSwitches[1]) + "=0(explicit)") != std::string::npos,
+                      "pipeline receipt names the explicit member OFF");
         }
     }
     // C1 depth 7 on the CUDA TURBO program is an explicit rehearsal, never a preset member: the 512-row band

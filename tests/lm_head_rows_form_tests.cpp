@@ -30,7 +30,8 @@ int main() {
         expect(form(rows, 2048U) == F::staged, "pieces whose copy fits stay staged");
     for (std::uint32_t rows = 1U; rows <= 4U; ++rows)
         expect(form(rows, 2048U) == F::unstaged, "up to four rows keep the unstaged rows body");
-    expect(form(16U, 4096U) == F::window_pieces, "hidden 4096: an 8-row window piece still fits 48 KiB");
+    expect(form(16U, 3072U) == F::window_pieces, "hidden 3072: an 8-row window piece fits 48 KiB exactly");
+    expect(form(16U, 4096U) == F::unstaged, "hidden 4096: an 8-row window piece needs 64 KiB and keeps unstaged");
     // Windows (<= 8 rows) that cannot stage, and cohort pieces whose window pieces cannot stage either, keep unstaged.
     expect(form(8U, 5120U) == F::unstaged, "an 8-row window at hidden 5120 keeps the unstaged form");
     expect(form(10U, 5120U) == F::unstaged, "a cohort piece whose window pieces do not fit keeps the unstaged form");

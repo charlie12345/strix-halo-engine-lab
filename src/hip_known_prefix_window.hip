@@ -919,8 +919,14 @@ struct HipKnownPrefixWindow::Impl {
         const auto seam_size = static_cast<std::size_t>(seam_rows) * seam_geometry.row_bytes();
         auto& pair_context = qwen_pp::pipe_context;
         qwen_pp::PipeFrame* pair_frame = nullptr;
-        if (pair_context.pipe) {
-            if (save != (pair_context.rank == 0U)) throw std::logic_error("pair prefill seam direction mismatch");
+        // Interleaved stages (v > 1): the step's own boundary on the shared StagePipes; a stage before the last saves
+        // to boundary `stage`, a stage after the first loads boundary `stage - 1` (StagePipes checks the shared order).
+        auto* const pair_stages = pair_context.stages;
+        if (pair_stages && (!qwen_pp::pipe_step.active || (save ? qwen_pp::pipe_step.stage + 1U >= qwen_pp::pipe_step.stages :
+                qwen_pp::pipe_step.stage == 0U)))
+            throw std::logic_error("pair stage seam outside an interleaved step boundary");
+        if (pair_context.pipe || pair_stages) {
+            if (!pair_stages && save != (pair_context.rank == 0U)) throw std::logic_error("pair prefill seam direction mismatch");
             // Stage B: the host returns from a chunk ahead of the device. Drain the previous chunk before waiting
             // for the next frame, so the wait is true idle time and the drain is charged to this stage's work
             // (same total: both must finish before the rows are scattered). Otherwise the device tail of every
@@ -932,7 +938,9 @@ struct HipKnownPrefixWindow::Impl {
                     pair_context.timeline->add_since(pair_context.sequence, qwen_pp::pt_seam_fence, pair_drain_start);
             }
             const auto pair_wait_start = std::chrono::steady_clock::now();
-            pair_frame = &pair_context.pipe->acquire(pair_context.sequence);
+            pair_frame = !pair_stages ? &pair_context.pipe->acquire(pair_context.sequence) :
+                save ? &pair_stages->acquire_out(qwen_pp::pipe_step.chunk, qwen_pp::pipe_step.stage) :
+                       &pair_stages->acquire_in(qwen_pp::pipe_step.chunk, qwen_pp::pipe_step.stage - 1U);
             if (pair_context.timeline) pair_context.timeline->add_since(pair_context.sequence, qwen_pp::pt_seam_wait, pair_wait_start);
             std::fprintf(stderr, "qwen-pair rank=%u chunk=%llu exposed-seam-wait-ms=%.3f gpu-drain-ms=%.3f\n", pair_context.rank,
                 static_cast<unsigned long long>(pair_context.sequence),
@@ -1059,18 +1067,24 @@ struct HipKnownPrefixWindow::Impl {
             if (save) {
                 if (prefill_folded.size() > 32U) throw std::runtime_error("pair prefill folded marker capacity exceeded");
                 auto& header = pair_frame->header;
+                // StagePipes owns [1], [41], [43], [44] (set by acquire_out); the two-stage pipe leaves them to Qwen.
+                const auto pipe_words = std::array{header[1], header[41], header[43], header[44]};
                 header.fill(0);
                 header[0] = qwen_pp::Seam::magic; header[1] = pair_context.sequence;
                 header[2] = seam_position; header[3] = seam_rows;
-                header[4] = pair::StageCut(pair_context.cut, pair_context.half).wire();
+                header[4] = pair_stages ? pair_stages->map().cuts.at(qwen_pp::pipe_step.stage + 1U).wire() :
+                    pair::StageCut(pair_context.cut, pair_context.half).wire();
                 header[5] = pair_context.identity; header[6] = qwen_pp::token_hash(seam_tokens);
                 header[7] = prefill_folded.size();
                 for (std::size_t marker = 0; marker < prefill_folded.size(); ++marker)
                     header[8U + marker] = prefill_folded[marker];
-                header[41] = pair_context.pipe->count();
+                if (pair_stages) {
+                    header[1] = pipe_words[0]; header[41] = pipe_words[1]; header[43] = pipe_words[2]; header[44] = pipe_words[3];
+                } else header[41] = pair_context.pipe->count();
                 header[qwen_pp::seam_row_bytes_slot] = seam_geometry.row_bytes();
             }
-            if (save) pair_context.pipe->release(pair_context.sequence);
+            if (save && pair_stages) pair_stages->release_out(qwen_pp::pipe_step.chunk, qwen_pp::pipe_step.stage);
+            else if (save) pair_context.pipe->release(pair_context.sequence);
         }
         pp_seam_valid = save;
         if (pp_local && save) {

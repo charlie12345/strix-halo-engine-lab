@@ -1,6 +1,7 @@
 #pragma once
 #include "strix/qwen_prefill_pipeline.hpp"
 #include "strix/pair/pipe.hpp"
+#include "strix/pair/stage_map.hpp"
 #include "strix/dist/pipeline_timeline.hpp"
 #include "strix/env_flags.hpp"
 #include <array>
@@ -79,6 +80,19 @@ private:
         return value;
     }
 };
+// Engine validator of an interleaved (v > 1, wire 4) Qwen seam: StagePipes has already checked [42]-[44], so [43] is
+// the boundary whose cut [4] must carry; the Qwen words are the two-stage contract's ([0], [3], [7], row size).
+inline std::function<std::size_t(const pair::PipeHeader&, std::uint64_t)> stage_seam_validator(
+    const pair::StageMap& map, SeamGeometry seam) {
+    return [cuts = map.cuts, seam](const pair::PipeHeader& header, std::uint64_t sequence) {
+        if (header[0] != Seam::magic || header[1] != sequence || header[3] == 0U || header[3] > 16384U ||
+            header[7] > 32U || header[43] + 2U > cuts.size() || header[4] != cuts[header[43] + 1U].wire())
+            throw std::runtime_error("pair prefill invalid stage seam header or cut mismatch");
+        if (header[seam_row_bytes_slot] != seam.row_bytes())
+            throw std::runtime_error("pair prefill seam row size mismatch (the ranks run different model geometries)");
+        return static_cast<std::size_t>(header[3]) * seam.row_bytes();
+    };
+}
 // One pipeline per process; all native tile owners share its ordered chunk sequence.
 struct PipeContext {
     Pipe* pipe = nullptr;
@@ -88,6 +102,9 @@ struct PipeContext {
     std::uint32_t cut = 24;
     dist::PipelineTimeline* timeline = nullptr; // STRIX_PAIR_TIMING=1 only
     bool half = false; // half-layer cut: stage A also runs the attention sub-block of layer `cut`
+    // Interleaved virtual stages (v > 1): the shared StagePipes instead of `pipe`; the running step is
+    // qwen_pp::pipe_step (stage, chunk), so a stage saves to acquire_out(chunk, stage) and loads acquire_in(chunk, stage - 1).
+    pair::StagePipes* stages = nullptr;
 };
 inline PipeContext pipe_context;
 inline std::uint64_t token_hash(std::span<const std::uint32_t> tokens) {

@@ -55,6 +55,38 @@ inline std::vector<pair::StageStep> local_order(std::uint32_t stages, std::uint6
     return order;
 }
 
+// Runs `order` on one chunk cursor and one session: before each step the stage's cursor view and frontier are swapped
+// in and the step's layer range is published in pipe_step; after the step both are swapped out and `done(step)` runs.
+// `slot(stage)` is the stage's index in `views` / `frontiers` (every stage on one node, or this rank's stages of a pair).
+// A single stage covering the model runs the whole model (the unsplit step loop). Used by the one-node identity
+// emulation and by the two-rank driver, so both run the same step semantics.
+template <class Cursor, class View, class Session, class Slot, class Done>
+void run_stage_order(Cursor& cursor, Session& session, std::vector<View>& views, std::vector<StageFrontier>& frontiers,
+    const pair::StageMap& map, std::span<const pair::StageStep> order, Slot slot, Done done) {
+    struct StepReset {
+        ~StepReset() { pipe_step = {}; }
+    } step_reset;
+    const auto swap = [&](std::size_t index) {
+        cursor.swap_stage(views.at(index));
+        auto& front = frontiers.at(index);
+        std::swap(session.next_position, front.next_position);
+        std::swap(session.committed_tokens, front.committed_tokens);
+        std::swap(session.arithmetic_lineage, front.lineage);
+    };
+    const auto stages = map.stages();
+    for (const auto& step : order) {
+        const auto index = static_cast<std::size_t>(slot(step.stage));
+        swap(index);
+        pipe_step = {true, step.stage, stages, step.chunk,
+            stages == 1U ? LayerRange{0U, map.layers(), false} : stage_range(map, step.stage)};
+        const bool ran = cursor.advance();
+        pipe_step = {};
+        swap(index);
+        if (!ran) throw std::runtime_error("qwen stage steps: cursor ended before its planned units");
+        done(step);
+    }
+}
+
 // A serial row has no seam (the pair path refuses such a plan too): with more than one stage, every stage step would
 // run its whole model for that row on the one emulated session. One stage runs the plan as the unsplit step loop.
 inline void require_stage_seams(std::uint32_t stages, std::uint64_t serial_rows) {

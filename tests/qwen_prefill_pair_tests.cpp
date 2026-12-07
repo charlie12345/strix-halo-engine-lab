@@ -748,6 +748,74 @@ void timeline_checks() {
         require(lines.find(needle) != std::string::npos);
 }
 // PR-3: stage ranges, the one-node interleaved order and the per-stage lineage fold.
+// Two-rank v > 1 driver pieces (k-pf2xd): the wire-4 seam validator and the shared step loop.
+void stage_driver_checks() {
+    using namespace strix::qwen_pp;
+    const auto map = strix::pair::StageMap::parse("0,6,12,19,26,33,40", 40U);
+    const auto seam = SeamGeometry::of(2048U, 4U);
+    const auto validate = stage_seam_validator(map, seam);
+    strix::pair::PipeHeader header{};
+    header[0] = Seam::magic; header[1] = 5U; header[3] = 2048U; header[7] = 3U; header[43] = 2U;
+    header[4] = map.cuts[3].wire(); header[seam_row_bytes_slot] = seam.row_bytes();
+    require(validate(header, 5U) == 2048U * seam.row_bytes());
+    const auto refused = [&](strix::pair::PipeHeader bad, std::uint64_t sequence) {
+        try { (void)validate(bad, sequence); } catch (const std::runtime_error&) { return true; }
+        return false;
+    };
+    auto bad = header; bad[4] = map.cuts[2].wire();      // cut of another boundary
+    require(refused(bad, 5U));
+    bad = header; bad[43] = 5U;                          // no boundary 5 in a six-stage map
+    require(refused(bad, 5U));
+    bad = header; bad[seam_row_bytes_slot] += 8U;        // other model geometry
+    require(refused(bad, 5U));
+    require(refused(header, 6U));                        // out of the link order
+    bad = header; bad[0] ^= 1U;
+    require(refused(bad, 5U));
+
+    // run_stage_order: rank 1 of the map above runs stages 1, 3, 5 with slots 0, 1, 2; every step sees its own stage's
+    // frontier and view and its stage range, pipe_step is cleared after each step, the session is left untouched.
+    struct Session { std::uint64_t next_position = 100, committed_tokens = 100; strix::ArithmeticLineage arithmetic_lineage; };
+    struct Cursor {
+        int view = -1;
+        std::vector<std::string> log;
+        Session* session = nullptr;
+        void swap_stage(int& other) { std::swap(view, other); }
+        bool advance() {
+            log.push_back(std::to_string(pipe_step.stage) + "/" + std::to_string(pipe_step.chunk) + ":" +
+                std::to_string(pipe_step.range.begin) + "-" + std::to_string(pipe_step.range.end) + "@" +
+                std::to_string(view) + "p" + std::to_string(session->next_position));
+            session->next_position += 10U; session->committed_tokens += 10U;
+            return true;
+        }
+    };
+    Session session;
+    Cursor cursor; cursor.session = &session;
+    std::vector<int> views{0, 1, 2};
+    std::vector<StageFrontier> frontiers(3U, StageFrontier{100U, 100U, {}});
+    const std::vector<strix::pair::StageStep> order{{1U, 0U}, {1U, 1U}, {3U, 0U}, {3U, 1U}, {5U, 0U}, {5U, 1U}};
+    std::vector<std::uint32_t> done;
+    run_stage_order(cursor, session, views, frontiers, map, std::span<const strix::pair::StageStep>(order),
+        [](std::uint32_t stage) { return stage / 2U; }, [&](const strix::pair::StageStep& step) {
+            require(!pipe_step.active);
+            done.push_back(step.stage * 10U + static_cast<std::uint32_t>(step.chunk));
+        });
+    require(cursor.log == std::vector<std::string>{"1/0:6-12@0p100", "1/1:6-12@0p110", "3/0:19-26@1p100",
+        "3/1:19-26@1p110", "5/0:33-40@2p100", "5/1:33-40@2p110"});
+    require(done == std::vector<std::uint32_t>{10U, 11U, 30U, 31U, 50U, 51U});
+    require(session.next_position == 100U && session.committed_tokens == 100U && cursor.view == -1);
+    require(frontiers[0].next_position == 120U && frontiers[2].next_position == 120U && views == std::vector<int>{0, 1, 2});
+    // A single stage over the model runs the whole model.
+    strix::pair::StageMap whole;
+    whole.cuts = {strix::pair::StageCut(0U), strix::pair::StageCut(40U)};
+    std::vector<int> one_view{7};
+    std::vector<StageFrontier> one_frontier(1U, StageFrontier{100U, 100U, {}});
+    const std::vector<strix::pair::StageStep> one{{0U, 0U}};
+    cursor.log.clear();
+    run_stage_order(cursor, session, one_view, one_frontier, whole, std::span<const strix::pair::StageStep>(one),
+        [](std::uint32_t) { return 0U; }, [](const strix::pair::StageStep&) {});
+    require(cursor.log == std::vector<std::string>{"0/0:0-40@7p100"});
+}
+
 void stage_checks() {
     const auto map = strix::pair::uniform_stage_map(48U, 3U);
     require(map.text() == "0,8,16,24,32,40,48");
@@ -959,7 +1027,7 @@ int main(int argc, char** argv) {
             device_checked_piece_checks(); return 0;
         }
         route_mode_checks(); policy_inspection_checks();
-        balance_checks(); fixed_tile_route_checks(); geometry_checks(); half_cut_checks(); route_checks(); chunk_checks(); blocked_send_overlap_checks(); crc_checks(); fault_checks(); routed_piece_checks(); stage_checks(); crc_fold_checks(); device_checked_piece_checks(); timeline_checks(); copy_rows_checks();
+        stage_driver_checks(); balance_checks(); fixed_tile_route_checks(); geometry_checks(); half_cut_checks(); route_checks(); chunk_checks(); blocked_send_overlap_checks(); crc_checks(); fault_checks(); routed_piece_checks(); stage_checks(); crc_fold_checks(); device_checked_piece_checks(); timeline_checks(); copy_rows_checks();
         Wire forward, backward;
         std::mutex received_mutex; std::condition_variable received_cv; std::uint64_t received_chunks = 0;
         const auto abort = [&] { forward.stop(); backward.stop(); };

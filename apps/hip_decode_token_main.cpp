@@ -20,6 +20,7 @@
 #include "qwen_pair_transport.hpp"
 #include "strix/qwen_prefill_pair.hpp"
 #include "strix/qwen_prefill_stages.hpp"
+#include "strix/pair/link_mux.hpp"
 #include "strix/qwen_prefill_handoff.hpp"
 #include "strix/qwen_prefill_pipe_dump.hpp"
 #include "strix/qwen_prefill_balance.hpp"
@@ -6437,26 +6438,10 @@ static int run_decode_entry(
             std::vector<strix::KnownPromptChunkStageView> emulate_views(emulate_stages, emulate_chunks.stage_view());
             std::vector<strix::qwen_pp::StageFrontier> emulate_frontiers(emulate_stages,
                 strix::qwen_pp::StageFrontier{session.next_position, session.committed_tokens, session.arithmetic_lineage});
-            struct StepReset {
-                ~StepReset() { strix::qwen_pp::pipe_step = {}; }
-            } emulate_step_reset;
-            const auto emulate_swap = [&](std::uint32_t stage) {
-                emulate_chunks.swap_stage(emulate_views[stage]);
-                auto& front = emulate_frontiers[stage];
-                std::swap(session.next_position, front.next_position);
-                std::swap(session.committed_tokens, front.committed_tokens);
-                std::swap(session.arithmetic_lineage, front.lineage);
-            };
             const auto emulate_start = std::chrono::steady_clock::now();
-            for (const auto& step : strix::qwen_pp::local_order(emulate_stages, emulate_units)) {
-                emulate_swap(step.stage);
-                strix::qwen_pp::pipe_step = {true, step.stage, emulate_stages, step.chunk, emulate_stages == 1U ?
-                    strix::qwen_pp::LayerRange{0U, pair_model_layers, false} : strix::qwen_pp::stage_range(emulate_map, step.stage)};
-                const bool ran = emulate_chunks.advance();
-                strix::qwen_pp::pipe_step = {};
-                emulate_swap(step.stage);
-                if (!ran) throw std::runtime_error("stage emulation: cursor ended before its planned units");
-            }
+            const auto emulate_order = strix::qwen_pp::local_order(emulate_stages, emulate_units);
+            strix::qwen_pp::run_stage_order(emulate_chunks, session, emulate_views, emulate_frontiers, emulate_map,
+                emulate_order, [](std::uint32_t stage) { return stage; }, [](const strix::pair::StageStep&) {});
             const auto emulate_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - emulate_start).count();
             // The last stage holds the terminal logits; the session frontier is the last stage's, its lineage the fold.
             emulate_chunks.swap_stage(emulate_views.back());
@@ -6501,13 +6486,24 @@ static int run_decode_entry(
             if (options.qwen_pair_fixed_tiles && session.next_position != 0U)
                 throw std::invalid_argument("forced pair prefill requires a fresh prompt");
             const auto pair_cut_text = pair_prediction.stage().text();
+            // Interleaved virtual stages (v > 1, MMPIPE-PLAN PR-3): STRIX_PAIR_STAGE_MAP with more than one stage per rank
+            // runs the shared StagePipes over a two-channel LinkMux; each step's layer range rides in qwen_pp::pipe_step,
+            // so no process range is set. Scheduling only: every layer sees the same windows in prompt order.
+            std::optional<strix::pair::StageMap> pair_stage_map;
+            if (const char* map_text = strix::envcfg::text("STRIX_PAIR_STAGE_MAP"); map_text && *map_text) {
+                auto map = strix::pair::StageMap::parse(map_text, pair_geometry.layers);
+                if (map.stages() > 2U) pair_stage_map = std::move(map);
+            }
             const auto pair_range = pair_rank == 0U ? "0:" + pair_cut_text : pair_cut_text + ":" + std::to_string(pair_geometry.layers);
 #if defined(_WIN32)
-            if (_putenv_s("STRIX_QWEN_PF_LAYER_RANGE", pair_range.c_str()) != 0)
+            if (!pair_stage_map && _putenv_s("STRIX_QWEN_PF_LAYER_RANGE", pair_range.c_str()) != 0)
 #else
-            if (::setenv("STRIX_QWEN_PF_LAYER_RANGE", pair_range.c_str(), 1) != 0)
+            if (!pair_stage_map && ::setenv("STRIX_QWEN_PF_LAYER_RANGE", pair_range.c_str(), 1) != 0)
 #endif
                 throw std::runtime_error("pair prefill layer range update failed");
+            if (pair_stage_map)
+                std::fprintf(stderr, "qwen-pair rank=%u stage-map=%s v=%u wire=%llu\n", pair_rank, pair_stage_map->text().c_str(),
+                    pair_stage_map->virtual_stages(), static_cast<unsigned long long>(pair_stage_map->wire_version()));
             std::fprintf(stderr, "qwen-pair rank=%u layers=%u seam-row-bytes=%llu cut=%s cut-source=%s cost-bucket=%llu predicted-A-ms=%.3f predicted-B-ms=%.3f prediction=%s\n",
                 pair_rank, pair_geometry.layers, static_cast<unsigned long long>(pair_geometry.seam.row_bytes()),
                 pair_cut_text.c_str(), pair_cut_env ? "explicit" : (pair_cost_env ? "cost-model" :
@@ -6556,7 +6552,8 @@ static int run_decode_entry(
                 static_cast<unsigned long long>(pair_plan.units), static_cast<unsigned long long>(pair_plan.rows),
                 static_cast<unsigned long long>(pair_plan.unit_rows.back()));
             strix::dist::PipelineTimeline pair_timeline("qwen-prefill", pair_rank, strix::qwen_pp::pair_timing_columns());
-            strix::qwen_pp::Pipe pair_pipe(pair_rank, pair_plan.units,
+            std::optional<strix::qwen_pp::Pipe> pair_pipe;  // the two-stage pipe (v = 1); v > 1 builds StagePipes below
+            if (!pair_stage_map) pair_pipe.emplace(pair_rank, pair_plan.units,
                 [&](std::span<const std::byte> data) { pair_link->send(data); },
                 [&](std::span<std::byte> data) { pair_link->receive(data); },
                 [&] { pair_link->abort("pair prefill stopped"); }, pair_prediction.stage(),
@@ -6570,19 +6567,84 @@ static int run_decode_entry(
                     return pair_link->piece(sending, staging, offset, bytes);
                 }, &pair_timeline, pair_geometry);
             auto& pair_context = strix::qwen_pp::pipe_context;
-            pair_context = {&pair_pipe, pair_rank, 0U, known_prefill_plan->prefill_execution_identity, pair_prediction.cut,
+            pair_context = {pair_pipe ? &*pair_pipe : nullptr, pair_rank, 0U, known_prefill_plan->prefill_execution_identity, pair_prediction.cut,
                 pair_timeline.enabled() ? &pair_timeline : nullptr, pair_prediction.half};
             pair_context.identity ^= compiled.execution_identity ^ known_prefill_plan->prefill_kernel_plan_identity;
             for (const char pair_byte : strix::model_content_identity_hex(mapped.file_sha256()))
                 pair_context.identity = (pair_context.identity ^ static_cast<unsigned char>(pair_byte)) * 1099511628211ULL;
             // Both ranks must run the same units: a differing plan fails at the first seam header, not as a hang.
             pair_context.identity = (pair_context.identity ^ pair_plan.identity) * 1099511628211ULL;
+            if (pair_stage_map) pair_context.identity = (pair_context.identity ^ pair_stage_map->fnv()) * 1099511628211ULL;
             struct PairContextReset {
                 ~PairContextReset() { strix::qwen_pp::pipe_context = {}; }
             } pair_reset;
             const auto pair_start = std::chrono::steady_clock::now();
             std::vector<float> pair_final_logits;
-            {   // drive the chunks through the normal cursor/backend (session handoff), not the raw owner
+            if (pair_stage_map) {
+                // v > 1: this rank's (stage, chunk) steps in the shared StagePipes order on one cursor, one view and
+                // frontier per owned stage (the step loop of the one-node identity emulation, run_stage_order).
+                const auto& stage_map = *pair_stage_map;
+                // Both ranks must run the same map before either starts the mux (a v = 1 peer fails here, not as a hang).
+                const std::array<std::uint64_t, 2> stage_mine{stage_map.fnv(), pair_plan.units};
+                std::array<std::uint64_t, 2> stage_peer{};
+                pair_link->exchange_control(std::as_bytes(std::span(stage_mine)), std::as_writable_bytes(std::span(stage_peer)));
+                if (stage_peer != stage_mine) throw std::runtime_error("pair prefill stage map or frame count differs between the ranks");
+                auto stage_req = pair_req;
+                stage_req.schedule_defer = false;  // a deferred block would complete across a stage switch
+                strix::KnownPromptChunkCursor stage_chunks(stage_req, *known_prefix_backend, backend);
+                for (auto& tail : known_tail_backends) stage_chunks.set_tail_backend(*tail);
+                const auto stage_units = static_cast<std::uint64_t>(stage_chunks.cold_plan().size());
+                if (stage_units != pair_plan.units)
+                    throw std::logic_error("pair stage cursor plan differs from the pair frame plan");
+                strix::pair::LinkMux stage_mux([&](std::span<const std::byte> data) { pair_link->send(data); },
+                    [&](std::span<std::byte> data) { pair_link->receive(data); },
+                    [&](const std::string& why) { pair_link->abort(why); }, 2U, std::size_t{16} << 20U);
+                const auto stage_channel = [&stage_mux](std::uint32_t channel) {
+                    return strix::pair::PipeLink{[&stage_mux, channel](std::span<const std::byte> data) { stage_mux.send(channel, data); },
+                        [&stage_mux, channel](std::span<std::byte> data) { stage_mux.receive(channel, data); },
+                        [&stage_mux] { stage_mux.abort("qwen stage pipe stopped"); }};
+                };
+                strix::pair::PipeOptions stage_options;
+                stage_options.validate = strix::qwen_pp::stage_seam_validator(stage_map, pair_geometry.seam);
+                stage_options.profile_label = "qwen-stage-profile";
+                stage_options.profile = strix::qwen_pp::pipe_profile_enabled();
+                auto stage_pipes = std::make_unique<strix::pair::StagePipes>(pair_rank, stage_map, stage_units,
+                    stage_channel(0U), stage_channel(1U), std::move(stage_options), [&] {
+                        return strix::qwen_pp::make_hip_pipe_staging(
+                            static_cast<std::size_t>(known_prefill_plan->logical_rows) * pair_geometry.seam.row_bytes()); },
+                    [](std::span<const std::byte> data) { return strix::dist::crc32c(data); });
+                pair_context.stages = stage_pipes.get();
+                std::vector<strix::KnownPromptChunkStageView> stage_views(stage_map.virtual_stages(), stage_chunks.stage_view());
+                std::vector<strix::qwen_pp::StageFrontier> stage_frontiers(stage_map.virtual_stages(),
+                    strix::qwen_pp::StageFrontier{session.next_position, session.committed_tokens, session.arithmetic_lineage});
+                auto stage_step_start = std::chrono::steady_clock::now();
+                strix::qwen_pp::run_stage_order(stage_chunks, session, stage_views, stage_frontiers, stage_map,
+                    stage_pipes->order(), [&](std::uint32_t stage) { return stage / stage_map.world; },
+                    [&](const strix::pair::StageStep& step) {
+                        if (step.stage != 0U) stage_pipes->release_in(step.chunk, step.stage - 1U);
+                        const auto now = std::chrono::steady_clock::now();
+                        std::fprintf(stderr, "qwen-pair rank=%u stage=%u chunk=%llu step-ms=%.3f\n", pair_rank, step.stage,
+                            static_cast<unsigned long long>(step.chunk), std::chrono::duration<double, std::milli>(now - stage_step_start).count());
+                        stage_step_start = now;
+                    });
+                stage_pipes->finish();
+                pair_context.stages = nullptr;
+                stage_pipes.reset();  // workers stop before the mux closes
+                stage_mux.close();
+                // The rank's last stage holds its frontier (the terminal logits on the last stage's owner); the
+                // lineage is the fold of this rank's stage chains (stage 0's chain on rank 0, as at v = 1).
+                stage_chunks.swap_stage(stage_views.back());
+                session.next_position = stage_frontiers.back().next_position;
+                session.committed_tokens = stage_frontiers.back().committed_tokens;
+                session.arithmetic_lineage = strix::qwen_pp::fold_stage_lineages(stage_frontiers);
+                pair_context.sequence = stage_units;
+                if (pair_rank == stage_map.owner(stage_map.stages() - 1U)) {
+                    const auto stage_frontier = stage_chunks.frontier();
+                    if (!stage_frontier.valid || stage_frontier.logits.size() != model.vocab_size)
+                        throw std::runtime_error("pair prefill last stage has no terminal logits");
+                    pair_final_logits.assign(stage_frontier.logits.begin(), stage_frontier.logits.end());
+                }
+            } else {   // drive the chunks through the normal cursor/backend (session handoff), not the raw owner
                 strix::KnownPromptChunkCursor pair_chunks(pair_req, *known_prefix_backend, backend);
                 for (auto& tail : known_tail_backends) pair_chunks.set_tail_backend(*tail);
                 std::size_t pair_position = 0;
@@ -6591,7 +6653,7 @@ static int run_decode_entry(
                     if (!pair_chunks.advance()) break;
                     const auto pair_rows = static_cast<std::size_t>(pair_chunks.last_unit().end - pair_chunks.last_unit().begin);
                     pair_plan.check_frame(pair_context.sequence, pair_rows);
-                    if (pair_rank == 1U) pair_pipe.release(pair_context.sequence);
+                    if (pair_rank == 1U) pair_pipe->release(pair_context.sequence);
                     if (pair_timeline.enabled()) {
                         const auto pair_chunk_end = std::chrono::steady_clock::now();
                         pair_timeline.add(pair_context.sequence, strix::qwen_pp::pt_chunk, pair_chunk_start, pair_chunk_end);
@@ -6611,14 +6673,22 @@ static int run_decode_entry(
                     pair_final_logits.assign(pair_frontier.logits.begin(), pair_frontier.logits.end());
                 }
             }
-            pair_pipe.finish(pair_context.sequence);
+            if (pair_pipe) pair_pipe->finish(pair_context.sequence);
             pair_link->finish();
             if (strix::qwen_pp::decode_enabled()) {
                 const auto handoff_start = std::chrono::steady_clock::now();
                 check_hip(hipDeviceSynchronize(), "pair handoff state producer fence");
                 // A half-layer cut leaves the attention state of the cut layer with stage A.
-                const auto pair_state_begin = pair_prediction.stage().state_begin();
-                const auto views = pair_state_views(pair_state_begin, pair_geometry.layers);
+                // v > 1: rank 1 owns one state run per owned stage (StageMap::state_runs), not one [cut, L).
+                const auto pair_state_begin = pair_stage_map ? pair_stage_map->cuts.at(1U).state_begin() :
+                    pair_prediction.stage().state_begin();
+                const auto pair_runs = pair_stage_map ? pair_stage_map->state_runs(1U) :
+                    std::vector<std::pair<std::uint32_t, std::uint32_t>>{{pair_state_begin, pair_geometry.layers}};
+                std::vector<std::pair<strix::qwen_pp::StatePart, strix::SessionStateAddress>> views;
+                for (const auto& run : pair_runs) {
+                    auto run_views = pair_state_views(run.first, run.second);
+                    views.insert(views.end(), run_views.begin(), run_views.end());
+                }
                 std::vector<strix::qwen_pp::StatePart> parts;
                 for (const auto& view : views) parts.push_back(view.first);
                 parts.push_back({pair_geometry.layers, 0xffffffffU, model.vocab_size * sizeof(float)});

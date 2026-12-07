@@ -460,13 +460,13 @@ public:
         }
         plan_config_.priming=pipe_flags();
         plan_config_.force_sync_priming=bool(rtx_state_export_request());
-        const auto policy=[](KnownWindowOutputPolicy p) {return p==KnownWindowOutputPolicy::state_only?
+        const auto plan_output=[](KnownWindowOutputPolicy p) {return p==KnownWindowOutputPolicy::state_only?
             QwenPlanOutput::state_only:p==KnownWindowOutputPolicy::all_rows?QwenPlanOutput::all_rows:QwenPlanOutput::terminal;};
-        plan_config_.block.rows=tiled_.rows;plan_config_.block.policy=policy(tiled_.blocks->output_policy());
+        plan_config_.block.rows=tiled_.rows;plan_config_.block.policy=plan_output(tiled_.blocks->output_policy());
         plan_config_.tails.resize(tiled_.tails.size());
         for(std::size_t k=0;k<tiled_.tails.size();++k) {
             plan_config_.tails[k].rows=tiled_.tails[k].rows;
-            plan_config_.tails[k].policy=policy(tiled_.tails[k].backend->output_policy());
+            plan_config_.tails[k].policy=plan_output(tiled_.tails[k].backend->output_policy());
         }
         plan_config_.ladder=tiled_.ladder_tail_rows;
         batch_=batch;batch_cert_=batch_cert;
@@ -3516,7 +3516,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                         throw std::invalid_argument("served image request key differs from its prompt length");
                     MtpServeResult out;
                     out.prefill_policy = resolve_http_prefill_policy(options, q.prompt.size());
-                    const auto policy = *out.prefill_policy != admitted_prefill_policy(options) ? out.prefill_policy : std::nullopt;
+                    const auto request_policy = *out.prefill_policy != admitted_prefill_policy(options) ? out.prefill_policy : std::nullopt;
                     out.qsa_mtp_pool_active=static_cast<bool>(parents->resources.qsa_committed_pool);
                     if(q.constraint) {const auto route=resolve_mtp_selection_route(options.http_selection_mtp,!!window,window && window->policy_selection_admitted());
                         q.constraint->set_execution(route.mtp?"mtp-host":"serial-host",route.fallback?route.fallback:"");}
@@ -3544,7 +3544,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                             r,dispatcher,tiled_held,request_receipt,q.sampler,
                             q.constraint?HipMtpHostRowSelector{[state=q.constraint](auto row){return state->select(row);}}:HipMtpHostRowSelector{},q.on_progress,
                             q.stable_prefix,defer_request?&request_priming:nullptr,defer_request,false,
-                            q.prefix_intermediate_limit,q.message_starts,image_key,policy,&out.terminal_logits_digest);
+                            q.prefix_intermediate_limit,q.message_starts,image_key,request_policy,&out.terminal_logits_digest);
                         static const bool state_digest=strix::envcfg::flag("STRIX_PREFIX_CACHE_DIGEST", false);
                         if(state_digest && parents->tiled.cache)
                             out.prompt_state_digest=model_content_identity_hex(parents->tiled.cache->state_digest(session.next_position));
@@ -3947,7 +3947,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                     if(full.size()>=options.context_tokens || q.max_tokens>options.context_tokens-full.size())
                         throw std::invalid_argument("session prompt plus output exceeds context");
                     if (serving) out.prefill_policy = resolve_http_prefill_policy(options, full.size());
-                    const auto policy = out.prefill_policy && *out.prefill_policy != admitted_prefill_policy(options)
+                    const auto request_policy = out.prefill_policy && *out.prefill_policy != admitted_prefill_policy(options)
                         ? out.prefill_policy : std::nullopt;
                     for(const auto token:full)if(token>=model.vocab_size)throw std::invalid_argument("restored token outside vocabulary");
                     // Upper bound includes every possible consumed input of this turn. Check
@@ -3999,7 +3999,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                     {
                     TiledMtpPrompt prompt(full,model,compiled,parents->tiled,session,*target,*runtime,qualified,activated,
                         r,dispatcher,tiled_held,{},{},{},out.restored_tokens!=0,options.session_tiled_suffix,false,{},false,0,{},{},{},
-                        image_turn?full_key:std::span<const std::uint32_t>{},policy);
+                        image_turn?full_key:std::span<const std::uint32_t>{},request_policy);
                     while(!prompt.done())prompt.step();
                     pending=prompt.finish(receipt, &out.terminal_logits_digest);
                     }

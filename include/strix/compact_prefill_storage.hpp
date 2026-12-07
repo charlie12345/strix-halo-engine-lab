@@ -1,10 +1,8 @@
 #pragma once
 
-// Build capability of the BF16 prefill workspace levers STRIX_QPF2K_COMPACT_INPUTS (QSA input projections and query
-// reads) and STRIX_GDN_PREFILL_BF16_WORKSPACE (GDN QKV / Z rows). Both stay opt-in until device identity and timing
-// qualify them. Off (the default, -DSTRIX_HIP_COMPACT_PREFILL_STORAGE=OFF): their kernel forms are not instantiated,
-// the FP32 kernels compile to the code they had before the levers existed (same registers and scratch), and requesting
-// either lever is refused when the launch is prepared.
+// HIP builds provide both workspace forms. The BF16 routes are opt-in through
+// STRIX_QPF2K_COMPACT_INPUTS and STRIX_GDN_PREFILL_BF16_WORKSPACE. Host-only
+// builds provide the planning API without the HIP kernel forms.
 #ifndef STRIX_HIP_COMPACT_PREFILL_STORAGE
 #define STRIX_HIP_COMPACT_PREFILL_STORAGE 0
 #endif
@@ -32,6 +30,6 @@ constexpr const char* compact_prefill_admission_name(CompactPrefillAdmission adm
     return admission == CompactPrefillAdmission::admitted ? "admitted" :
         admission == CompactPrefillAdmission::refused_build ? "refused_build" : "off";
 }
-inline constexpr const char* kCompactPrefillStorageOption = "-DSTRIX_HIP_COMPACT_PREFILL_STORAGE=ON";
+inline constexpr const char* kCompactPrefillStorageOption = "-DSTRIX_ENABLE_HIP_RUNTIME=ON";
 
 }  // namespace strix

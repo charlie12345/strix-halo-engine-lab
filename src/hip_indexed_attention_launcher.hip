@@ -11,6 +11,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/levers.hpp"
 #include "attn_core/index_score_wmma.hpp"
+#include "hip_qsa_score_launch.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include <iostream>
 #include "attn_core/kv_head_group.hpp"
@@ -2888,7 +2889,7 @@ PreparedIndexedLaunch prepare_indexed_attention_launch(
     auto workspace_layout = build_indexed_attention_workspace_layout(
         model, 256, config.qsa_hierarchical_selection, config.qsa_gqa_heads_per_block);
     if (!kCompactPrefillStorage && compact_qsa_inputs_enabled())
-        throw std::invalid_argument("STRIX_QPF2K_COMPACT_INPUTS=1 needs a build with -DSTRIX_HIP_COMPACT_PREFILL_STORAGE=ON");
+        throw std::invalid_argument("STRIX_QPF2K_COMPACT_INPUTS=1 needs a build with -DSTRIX_ENABLE_HIP_RUNTIME=ON");
     if (!config.qsa_hierarchical_selection && config.qsa_gqa_heads_per_block==1 && !config.enable_device_graph_inputs) {
         const auto compact=build_indexed_attention_workspace_layout(model,256,false,1,true);
         if(temporary.bytes==compact.total_bytes) workspace_layout=compact;
@@ -3828,7 +3829,7 @@ struct QsaInputTiledSite {
     __device__ void store4(std::uint32_t out, std::uint32_t r, q8_rows::tiled::f4 value) const { store4_form<false>(out, r, value, 0U); }
 };
 // BF16 storage form of a QSA input site (STRIX_QPF2K_COMPACT_INPUTS): the same site with Compact=true and the per-segment
-// BF16 mask. Instantiated only in builds with STRIX_HIP_COMPACT_PREFILL_STORAGE (launch_qsa_input_site), so the FP32
+// BF16 mask. The HIP build instantiates both forms in launch_qsa_input_site, so the FP32
 // forms keep their own registers and scratch in every build, and a build with both forms adds these as new instances.
 template <class Base> struct QsaCompactInputSite : Base {
     unsigned compact_segments = 0U;
@@ -4117,12 +4118,7 @@ __global__ void store_rows_kv_int8_kernel_compact(QsaRowsStoreViews<Rows> views,
 
 // One pooled/normalised/rotated block key serves every row whose visible
 // prefix contains that complete block; each row's head reduction is unchanged.
-template <unsigned Rows> struct QsaRowsScoreViews {
-    const float* index_query[Rows];
-    float* block_scores[Rows];
-    std::uint32_t blocks[Rows]; // 0 when the row selects all visible tokens
-    const std::uint32_t* halt = nullptr; // draft-step stage gate (one-row MTP pool score), nullptr = ungated
-};
+#include "hip_qsa_score_views.inc"
 template <SmallWeightKind Kind, unsigned Rows, class... Source>
 __global__ void block_score_rows_kernel(QsaRowsScoreViews<Rows> views, const std::uint16_t* raw_keys,
     std::uint32_t index_heads, std::uint32_t head_dim, std::uint32_t compress_ratio,
@@ -5612,6 +5608,11 @@ QsaKnownRows<Rows> prepare_qsa_known_rows(std::span<const ExecutionDispatchConte
 
 #include "hip_qsa_prefill_index.inc"
 #include "hip_qsa_prefill_flash.inc"
+#if !defined(STRIX_QSA_SPLIT_SCORE_TUS)
+namespace qsa_flash {
+#include "hip_qsa_score_dispatch.inc"
+}
+#endif
 #include "hip_qsa_index_score_wmma.inc"
 // STRIX_QPF2K_QSA=1 (qpf2k/attn, default off): prefill groups score the indexer blocks with qsa_flash::score_kernel
 // (one lane per block, the parked kernel's products, tree, relu sum and division: the same block scores).
@@ -6867,8 +6868,6 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
                 if constexpr (Rows >= 16U) if (!cohort_slot && (qpf2k_qsa_mask() & 1U) && [&] {
                         for (unsigned r = 0; r < Rows; ++r) if (reinterpret_cast<std::uintptr_t>(scores.index_query[r]) % 16U) return false;
                         return true; }()) {
-                    constexpr unsigned W = qsa_flash::kScoreWaves;
-                    const unsigned tiles = (scored_blocks + 31U) / 32U;
                     // Bit 1: the group maxima for qsa_flash::select_kernel (one group's rows at a time: stream order).
                     float* maxima = nullptr;
                     std::uint32_t maxima_stride = qpf2k_maxima_stride;
@@ -6927,31 +6926,20 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
                         qpf2k_maxima_row_stride = maxima_stride;
                         return;
                     }
-                    const auto launch_split = [&]<unsigned RowsPerCta, bool S>() {
-                        if (pool->packed)
-                            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::score_kernel<Rows, RowsPerCta, W, false, false, true, 1U, false, true, S>),
-                                dim3((tiles + W - 1U) / W, Rows / RowsPerCta), dim3(W * 32U), 0, stream, scores, static_cast<const void*>(pool->packed),
-                                scored_blocks, a.index_dim, maxima, maxima_stride, static_cast<const uint2*>(qpf2k_key_ranges(pool->capacity)));
-                        else
-                            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::score_kernel<Rows, RowsPerCta, W, false, false, true, 1U, false, false, S>),
-                                dim3((tiles + W - 1U) / W, Rows / RowsPerCta),
-                                dim3(W * 32U), 0, stream, scores, static_cast<const float*>(pool->keys), scored_blocks, a.index_dim, maxima, maxima_stride,
-                                static_cast<const uint2*>(qpf2k_key_ranges(pool->capacity)));
-                    };
-                    // STRIX_QSA_SCORE_SPLIT_LOADS (qsa_flash::score_split_loads): same bits, no query-SGPR spills.
-                    const auto launch = [&]<unsigned RowsPerCta>() {
-                        if (qsa_flash::score_split_loads()) launch_split.template operator()<RowsPerCta, true>();
-                        else launch_split.template operator()<RowsPerCta, false>();
-                    };
-                    // 64-row groups use the stage batch's rows-per-CTA policy (qsa_flash::score_rows): this path scores every group above
-                    // 65536 blocks, where the stage batch declines. Same bits for every RowsPerCta (tests/qsa_score_rows.hip).
-                    constexpr unsigned BaseRows = Rows < qsa_flash::kScoreRows ? Rows : qsa_flash::kScoreRows;
-                    if constexpr (Rows == 64U) {
-                        const auto rows = qsa_flash::score_rows(scored_blocks);
-                        if (rows == 64U) launch.template operator()<64U>();
-                        else if (rows == 32U) launch.template operator()<32U>();
-                        else launch.template operator()<BaseRows>();
-                    } else launch.template operator()<BaseRows>();
+                    // The single-group route also handles deep calls where stage batching declines.
+                    const unsigned cta_rows = Rows == 64U ? qsa_flash::score_rows(scored_blocks) : qsa_flash::kScoreRows;
+                    const void* keys = pool->packed ? static_cast<const void*>(pool->packed) : pool->keys;
+                    hip::arch::require_current_device(hip::arch::LaunchRequirement::Rdna3Layout);
+                    const auto* ranges = static_cast<const uint2*>(qpf2k_key_ranges(pool->capacity));
+                    const bool split_loads = qsa_flash::score_split_loads();
+#if defined(STRIX_QSA_SPLIT_SCORE_TUS)
+                    static_assert(Rows == 16U || Rows == 32U || Rows == 64U);
+                    qsa_score_launch::single(Rows, cta_rows, split_loads, &scores, keys, pool->packed != nullptr,
+                        scored_blocks, a.index_dim, maxima, maxima_stride, ranges, stream);
+#else
+                    qsa_flash::launch_score_single<Rows>(scores, cta_rows, split_loads, keys, pool->packed != nullptr,
+                        scored_blocks, a.index_dim, maxima, maxima_stride, ranges, stream);
+#endif
                     qpf2k_maxima_row_stride = maxima_stride;
                     return;
                 }

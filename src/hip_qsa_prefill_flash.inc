@@ -22,6 +22,7 @@
 namespace qsa_flash {
 constexpr unsigned kHeads = qsa_shape::kIndexHeads, kDim = qsa_shape::kIndexHeadDim; // strix/qsa_shape.hpp
 constexpr unsigned kScoreRows = 16U, kScoreWaves = 8U; // engine geometry: rows per CTA, waves (32-block tiles) per CTA
+#if !defined(STRIX_QSA_SCORER_ONLY)
 // STRIX_QPF2K_SCORE_ROWS=32 / 64 / auto (stage-batch scorer only, unset 16; decoder injects auto): each CTA keeps its wave's 32 keys in
 // registers across 32 / 64 query rows instead of 16. Every score is the same lane's block_score of the same row and key
 // with the same guard (row range per row, key range per 32-block wave tile), so the bits do not depend on RowsPerCta.
@@ -63,6 +64,7 @@ inline bool index_band() {
     }();
     return supported; // startup-cached; restart between arms/devices
 }
+#endif
 constexpr unsigned kGroup = 4U; // blocks per selection group (score_kernel maxima, select_kernel)
 typedef __attribute__((address_space(4))) const float* uniform_ptr;
 
@@ -90,6 +92,7 @@ __device__ __forceinline__ unsigned wave_max_u(unsigned v) {
     for (unsigned d = 16U; d > 0U; d >>= 1U) v = max(v, static_cast<unsigned>(strix::qwen_dpp::xor32(static_cast<int>(v), d)));
     return v;
 }
+#if !defined(STRIX_QSA_SCORER_ONLY)
 // Per pooled block (first .. first + count - 1): its magnitude range (lo, hi) for score_kernel's guard. Launched
 // after every block_pool_kernel launch over the same blocks.
 template <bool Batch = false>
@@ -126,6 +129,7 @@ __global__ __launch_bounds__(256) void key_range_kernel(const float* pooled_keys
     ranges[first + i] = make_uint2(lo, hi);
 }
 
+#endif
 template <bool Fused, class Q>
 __device__ __forceinline__ float leaf(Q q, const float (&k)[kDim], unsigned l) {
 #pragma clang fp contract(off)
@@ -207,6 +211,7 @@ template <unsigned Rows> struct ScoreGroup {
     std::uint32_t blocks, maxima_stride;
     float* maxima;
 };
+#if !defined(STRIX_QSA_SPLIT_SCORE_TUS)
 // Packed: pooled_keys holds the pool's packed BF16 copy (u16 per feature, block_pool_kernel's packed_keys); each key is
 // widened back to the identical float, so every product, tree and guard is unchanged and the key reads halve.
 template <unsigned Rows, unsigned RowsPerCta, unsigned W, bool Stats = false, bool QueryLds = false, bool Fence = true, unsigned RowUnroll = 1U, bool Batch = false,
@@ -302,6 +307,9 @@ __global__ __launch_bounds__(W * 32U) void score_kernel(QsaRowsScoreViews<Rows> 
     }
 }
 
+#endif
+
+#if !defined(STRIX_QSA_SCORER_ONLY)
 #include "hip_qsa_index_band.inc"
 
 // Selection of a prefill row (select_rows_kernel's outputs) from the group maxima. select_blocks_parallel_body
@@ -610,4 +618,5 @@ template <unsigned Rows, unsigned RB, unsigned W>
 __global__ __launch_bounds__(W * 32U) void index_rows_kernel_compact(QsaRowsInputViews<Rows> views, std::uint32_t width) {
     index_rows_form<true, Rows, RB, W>(views, width);
 }
+#endif
 } // namespace qsa_flash

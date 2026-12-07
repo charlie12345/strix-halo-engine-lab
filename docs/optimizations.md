@@ -873,19 +873,15 @@ and nonblocking. See the
 
 **Engine:** `qwen` (HIP). **Control:** `STRIX_QPF2K_COMPACT_INPUTS`. **Default:** `0` in every tier pending native checks.
 
-The BF16 kernel forms are built only with `-DSTRIX_HIP_COMPACT_PREFILL_STORAGE=ON`; a default build refuses
-`STRIX_QPF2K_COMPACT_INPUTS=1` at plan time (`compile_known_prefix_prefill`; the effective-config receipt publishes
-`compact_qsa_inputs_admission`: `admitted` or `refused_build`), and its FP32 kernels keep their previous registers and
-scratch. The row and tiled input projection sites carry the storage as a trait: their FP32 forms have no BF16 store in
-any build, and an ON build adds `QsaCompactInputSite<...>` instances (census rows of their own) next to them.
+HIP builds include the FP32 and BF16 kernel forms. The row and tiled input
+projection sites select storage through a trait. The runtime reports
+`compact_qsa_inputs_admission` through effective config.
 
 Set `1` before startup to store the already BF16-rounded Q/gate, K and V in
 BF16 for eligible full-T score-ring workspaces. Readers widen the same bits.
 The calculated workspace saving is 208 MiB at T8192 for the Flash Next fixture.
 `0` restores the FP32 containers. CLI and HTTP report the switch through the
 shared profile resolver. Native bit identity and timing are pending.
-
-The later HIP integration requires a build with `-DSTRIX_HIP_COMPACT_PREFILL_STORAGE=ON` for this switch.
 
 **Tier ·** EXACT schedule. **Evidence ·** pending integrated run.
 
@@ -907,16 +903,13 @@ an interleaved timing check covers launch count and prefill time.
 
 **Engine:** `qwen` (HIP). **Control:** `STRIX_GDN_PREFILL_BF16_WORKSPACE`. **Default:** `0` in every tier pending native checks.
 
-The BF16 kernel forms are built only with `-DSTRIX_HIP_COMPACT_PREFILL_STORAGE=ON`; a default build refuses
-`STRIX_GDN_PREFILL_BF16_WORKSPACE=1` at the first GDN prefill, and its FP32 kernels keep their previous registers and scratch.
+HIP builds include both GDN workspace forms.
 
 Set `1` before startup to store T-row GDN QKV and Z projections in BF16 while
 retaining FP32 normalized Q/K and recurrent state. On all-Q8 known prefill,
 `STRIX_PREFILL_GDN_Q8_ROWS=1` also selects the wide entry. `0` restores FP32
 projection storage. Qualification requires a run that exercises the compact
 consumer and checks identity, register usage, scratch and timing.
-
-The later HIP integration requires a build with `-DSTRIX_HIP_COMPACT_PREFILL_STORAGE=ON` for this switch.
 
 **Tier ·** EXACT schedule. **Evidence ·** pending integrated run.
 

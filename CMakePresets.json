@@ -39,6 +39,24 @@
       }
     },
     {
+      "name": "hip-matrix",
+      "displayName": "HIP measurement matrix",
+      "inherits": "dev-ninja",
+      "cacheVariables": {
+        "CMAKE_HIP_ARCHITECTURES": "gfx1151",
+        "STRIX_ENABLE_HIP_RUNTIME": true,
+        "STRIX_INKLING2_SERVE_BACKEND": "hip",
+        "STRIX_FAMILY_QWEN35_HIP": true,
+        "STRIX_FAMILY_GEMMA4": true,
+        "STRIX_GEMMA4_DEVICE_BACKEND": true,
+        "STRIX_FAMILY_GLM5": true,
+        "STRIX_FAMILY_HY4": true,
+        "STRIX_FAMILY_MINIMAX": true,
+        "STRIX_BUILD_EXPERIMENTAL_Q4K_A8_PROBE": true,
+        "STRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME": true
+      }
+    },
+    {
       "name": "dev-glm-hip",
       "displayName": "GLM HIP paired rank and serving",
       "inherits": "dev-ninja",
@@ -73,6 +91,13 @@
       "configurePreset": "dev-inkling-hip",
       "jobs": 4,
       "targets": ["strix-inkling2-mini-hip", "strix-serve"]
+    },
+    {
+      "name": "hip-matrix",
+      "configurePreset": "hip-matrix",
+      "targets": [
+        "strix-hip-matrix"
+      ]
     },
     {
       "name": "dev-glm-hip",

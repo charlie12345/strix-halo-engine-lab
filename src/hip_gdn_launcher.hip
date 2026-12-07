@@ -4993,7 +4993,7 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
     const bool fast16 = fp16_chunk && !check && !qpf2k_check;
     static const bool compact_requested = strix::envcfg::flag("STRIX_GDN_PREFILL_BF16_WORKSPACE", false);
     if (!kCompactPrefillStorage && compact_requested)
-        throw std::invalid_argument("STRIX_GDN_PREFILL_BF16_WORKSPACE=1 needs a build with -DSTRIX_HIP_COMPACT_PREFILL_STORAGE=ON");
+        throw std::invalid_argument("STRIX_GDN_PREFILL_BF16_WORKSPACE=1 needs a build with -DSTRIX_ENABLE_HIP_RUNTIME=ON");
     if (compact_requested && !fp16_chunk && !config.dense_trellis_projections)
         strided.compact = gdn_prefill::compact_activations(strided.qkv, strided.stride,
             std::uint64_t{first.key_heads} * 2U * first.head_dim, first.conv_width, first.value_width);

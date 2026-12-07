@@ -164,8 +164,9 @@ function(strix_check_kernel_scratch target)
             --known ${CMAKE_SOURCE_DIR}/tools/kernel_scratch_known.txt ${toolchain_known} $<TARGET_FILE:${target}>
         COMMENT "Kernel scratch/spill check: ${target}" VERBATIM)
 endfunction()
-option(STRIX_HIP_COMPACT_PREFILL_STORAGE "Build the opt-in BF16 prefill workspace kernel forms (STRIX_QPF2K_COMPACT_INPUTS, STRIX_GDN_PREFILL_BF16_WORKSPACE; strix/compact_prefill_storage.hpp)" OFF)
-if(STRIX_HIP_COMPACT_PREFILL_STORAGE)
+# HIP always contains both prefill workspace forms. The launch policies select
+# BF16 through STRIX_QPF2K_COMPACT_INPUTS or STRIX_GDN_PREFILL_BF16_WORKSPACE.
+if(STRIX_ENABLE_HIP_RUNTIME)
     add_compile_definitions(STRIX_HIP_COMPACT_PREFILL_STORAGE=1)
 endif()
 option(STRIX_ENABLE_EXPERIMENTAL_DENSE_TRELLIS "Build the explicit experimental dense trellis pack route" OFF)
@@ -5098,6 +5099,7 @@ endif()
 
 if(STRIX_ENABLE_HIP_RUNTIME)
     enable_language(HIP)
+    strix_guard_hip_ccache()
     include_directories("$<$<COMPILE_LANGUAGE:HIP>:${CMAKE_CURRENT_SOURCE_DIR}/include>")
 
     # CMake's HIP language drives device compilation directly. ROCm 7.x
@@ -5855,6 +5857,8 @@ int main() { return 0; }"
         src/hip_qwen_rotary_table.hip
         src/hip_rotary_rows.hip
         src/hip_indexed_attention_launcher.hip
+        src/hip_qsa_score_single.hip
+        src/hip_qsa_score_batch.hip
         tools/bench/hip/hip_sparse_key_selection_diagnostic.hip
         src/hip_serial_graph.hip
         src/hip_direct_transport_gpu_export.cpp
@@ -5890,6 +5894,9 @@ int main() { return 0; }"
     )
     target_include_directories(strix_hip_runtime SYSTEM PUBLIC "${STRIX_HIP_INCLUDE_DIR}")
     target_include_directories(strix_hip_runtime PRIVATE src)
+    # Standalone fixtures can still include the launcher and instantiate their own kernels.
+    set_property(SOURCE src/hip_indexed_attention_launcher.hip APPEND PROPERTY
+        COMPILE_DEFINITIONS STRIX_QSA_SPLIT_SCORE_TUS=1)
     # Build time only: src/hip_hyper_mix_launcher.hip compiles as two TUs. The second one is a build-tree copy
     # with STRIX_HYPER_MIX_PREFILL_TU (the wide prefill rows; see the head of that file), same target and flags.
     set(strix_hyper_mix_prefill_tu "${CMAKE_CURRENT_BINARY_DIR}/tu_parts/hip_hyper_mix_prefill.hip")
@@ -10147,3 +10154,19 @@ include(cmake/packages/B1.cmake)
 include(cmake/packages/DTAP.cmake)
 include(cmake/packages/LCOST.cmake)
 include(cmake/packages/B6.cmake)
+
+
+if(STRIX_ENABLE_HIP_RUNTIME AND BUILD_TESTING AND STRIX_FAMILY_QWEN35_HIP
+        AND STRIX_BUILD_EXPERIMENTAL_Q4K_A8_PROBE)
+    add_custom_target(strix-hip-matrix)
+    add_dependencies(strix-hip-matrix
+        strix-hip-decode-token
+        strix-serve
+        strix-inkling2-mini-hip
+        strix-hip-grouped-iu4-g64-test
+        strix-hip-moe-wmma-prefill-tests
+        strix-hip-shared-router-gate-tests
+        strix-hip-prompt-projection-tests
+        strix-hip-moe-f16x-kquant-prefill-tests
+        strix-hip-dense-f16-tiled-tests)
+endif()

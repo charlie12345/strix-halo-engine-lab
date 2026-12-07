@@ -1037,7 +1037,7 @@ void bench_rows() {
 }
 
 // Qwen4 C8 cohort head piece: 16 rows of a real-shape 248320 x 2048 Q8_0 head (synthetic values), bit-exact check
-// against R1 plus timing. The form follows the process levers (STRIX_LM_HEAD_COHORT_WINDOW_PIECES=0 = incumbent
+// against R1 plus timing. The form follows the process levers (STRIX_LM_HEAD_ROWS_LEAN_DIRECT=0 = incumbent
 // unstaged body, STRIX_LM_HEAD_COHORT_LEAN=1 = two 8-row lean pieces).
 void bench_cohort_rows() {
     constexpr std::uint32_t width = 2048U, vocab = 248320U, rows = 16U;
@@ -1122,7 +1122,7 @@ int main() try {
             run_rows_case(rows, 288U, 7U, pattern, rows % 2U == 0U);
         }
     for (const auto width : {32U, 256U, 640U, 10240U}) run_rows_case(8U, width, 19U, 1U);
-    // Cohort pieces (9..16 rows, and two pieces): staged where the copy fits, staged lean window pieces where it does not
+    // Cohort pieces (9..16 rows, and two pieces): staged where the copy fits, lean direct where it does not
     // (strix/lm_head_rows_form.hpp), unstaged for widths the lean body does not take; every logit equals R1.
     for (const auto rows : {9U, 10U, 13U, 16U, 24U})
         for (const auto pattern : {0U, 1U}) run_rows_case(rows, 2560U, 4099U, pattern);

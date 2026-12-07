@@ -11,7 +11,10 @@
 namespace {
 using strix::attn_core::kv_head_group;
 using strix::attn_core::relative_prefill_kv_group;
-constexpr int kUnset = -1;
+// The default the prefill / cohort launchers pass for an unset switch (it was 12 in the prefill launcher, which sent
+// 16 / 2 models to the per-head kernels).
+constexpr int kUnset = strix::attn_core::kv_head_group_default;
+static_assert(kUnset == -1);
 
 void require(bool ok, const std::string& message) {
     if (!ok) throw std::runtime_error(message);

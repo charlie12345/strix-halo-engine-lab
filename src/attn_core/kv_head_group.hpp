@@ -22,6 +22,13 @@ constexpr unsigned kv_head_group(int requested, unsigned per_kv) {
     return 0U;
 }
 
+// Default of every G switch (unset): the shape picks G. A fixed default such as 12 declines a model whose query
+// heads per KV head it does not divide (8 at 16 / 2 -> per-head kernels, every K / V row loaded once per head).
+inline constexpr int kv_head_group_default = -1;
+static_assert(kv_head_group(kv_head_group_default, 8U) == 8U && kv_head_group(kv_head_group_default, 12U) == 12U &&
+                  kv_head_group(kv_head_group_default, 6U) == 6U && kv_head_group(kv_head_group_default, 0U) == 0U,
+              "the unset G is the largest admitted divisor of the query heads per KV head");
+
 // G of the operand-pinned verify-window score (STRIX_QSA_WINDOW_ATTN_V2): every query head of a KV head in one
 // wave, for the per-KV head counts that kernel is instantiated for (12 at 24 / 2, 8 at 16 / 2); 0 = not admitted
 // (the per-head window score runs).

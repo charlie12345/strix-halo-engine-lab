@@ -53,7 +53,8 @@ covers this envelope: its down stores the slot dots as BF16 (2 bytes per
 value instead of 4) and the ordered merge reads them with the same slot
 order and FP32 chain. The effective configuration reports
 `prompt_moe_kquant_route16`, and the prefill identity carries the storage.
-The BF16 code operand keeps the FP32 image.
+The BF16 code operand accepts the same compact image. The prefill identity
+records both the code operand and the slot format when both are selected.
 
 On the same capability prompt route, `STRIX_QWEN_CAPABILITY_PROMPT_F16=1`
 under FAST or TURBO runs the
@@ -172,6 +173,38 @@ receipt shows for example
 `moe_w4a4=p1-h128.g32.mse.s0/h128.g32.mse.s0-unqualified` (gate/up and
 down recipe); the first step prints
 `MoE prefill rows: integer W4A4 g32 body`.
+
+### Qwen4 eight-head QSA and dependent prefill controls
+
+The Qwen4 35B-A3B HIP capability route provisionally selects eight-head FP16
+QSA in TURBO for prompt bounds of 8,192 through 16,384 tokens. The prompt
+length supplies the bound for CLI generation, and the configured capacity
+supplies it at server startup. The automatic default covers native rotary mode.
+Admission requires BF16 KV, a supported
+eight-query-head group and the prefill master switch clear. The effective
+configuration names the selected operator and its numerical identity.
+`STRIX_PREFILL_QSA_EIGHT_HEADS=0` restores the ordinary attention kernel.
+FAST keeps explicit opt-in with `=1` pending held-out qualification.
+
+An explicit TURBO BF16-code MoE schedule request can select its parent
+`STRIX_PREFILL_MOE_BF16_CODE` when unset. The compact BF16 raw-dot spelling and its alias can
+select the grouped WMMA envelope on compatible K-quant experts when the
+envelope is unset. The BF16-code down kernel can write the same compact raw dots.
+The parent operand and envelope can still be disabled explicitly.
+
+An explicit TURBO `STRIX_PREFILL_Q8_BF16_EPOCH=1` request can select
+`STRIX_PREFILL_Q8_BF16` when unset. An explicit TURBO
+`STRIX_PREFILL_HC_NEXT_INJECT=1` request can select
+`STRIX_PREFILL_HC_DOWN_I8` and `STRIX_PREFILL_HC_INJECT_NORM` when neither is
+explicitly disabled. Existing launcher shape, layout and workspace checks
+still apply. `STRIX_PREFILL_GDN_SCAN_HISTORY=1`
+can select the projection halo inside the admitted FP16 chunk, with
+`STRIX_QPF2K_GDN_PROJECTION_CONV=0` preserving the explicit opt-out.
+
+`STRIX_PREFILL_PLE_PREPARED_ROWS_HASH_ASYNC=1` lets an admitted eager
+single prompt stage file-mapped PLE rows before the first layer, just as
+segmented prefill can stage a successor segment. The consumer validates
+the staged source and row IDs and can gather inline if staging fails.
 
 ## Execution
 

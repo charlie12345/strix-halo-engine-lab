@@ -143,6 +143,36 @@ inline constexpr std::uint64_t kPromptMoeWmmaAutoMinTokens = 8192U;
 // ids identical over the 8 decode steps, logits changed (lossy). FAST stays opt-in until its gate v2 receipt.
 [[nodiscard]] constexpr bool prompt_qsa_eight_heads_auto(Tier tier) noexcept { return tier == Tier::turbo; }
 
+// A request for an operand on a compatible pack can select its grouped
+// envelope. The explicit envelope-off and prefill master switches win.
+[[nodiscard]] constexpr bool prompt_moe_wmma_requested(std::optional<bool> requested, Tier tier,
+    std::uint64_t prompt_tokens, bool kquant_experts, bool operand_requested) noexcept {
+    return requested.value_or(kquant_experts && (operand_requested ||
+        prompt_moe_wmma_auto(tier, prompt_tokens, kquant_experts)));
+}
+
+[[nodiscard]] constexpr bool prompt_moe_bf16_code_requested(std::optional<bool> requested,
+    Tier tier, bool child_requested) noexcept {
+    return requested.value_or(tier == Tier::turbo && child_requested);
+}
+
+[[nodiscard]] constexpr bool prompt_q8_bf16_requested(std::optional<bool> requested,
+    Tier tier, bool epoch_requested) noexcept {
+    return requested.value_or(tier == Tier::turbo && epoch_requested);
+}
+
+struct PromptHcRequests {
+    bool down_i8;
+    bool inject_norm;
+};
+
+[[nodiscard]] constexpr PromptHcRequests prompt_hc_requests(std::optional<bool> down_i8,
+    std::optional<bool> inject_norm, Tier tier, bool next_inject_requested) noexcept {
+    const bool imply_fold = tier == Tier::turbo && next_inject_requested &&
+        down_i8 != false && inject_norm != false;
+    return {down_i8.value_or(imply_fold), inject_norm.value_or(imply_fold)};
+}
+
 [[nodiscard]] constexpr std::uint32_t prompt_moe_components(bool envelope, bool code, Tier tier) noexcept {
     if (!prompt_moe_wmma(envelope, true, tier)) return 0U;
     return kFastPrefillMoeKQuant | (code ? kFastPrefillMoeBf16Code : 0U);

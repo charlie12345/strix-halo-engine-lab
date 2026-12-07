@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1886. Undocumented: 959. Unreferenced candidates: 207.
+Switches: 1886. Undocumented: 950. Unreferenced candidates: 205.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -149,7 +149,6 @@ Removal candidates, not proven dead.
 - `STRIX_PREFILL_LONGEST_FIRST`
 - `STRIX_PREFILL_MOE_BF16_CODE_TILE`
 - `STRIX_PREFILL_PLE_FUSED_HISTORY`
-- `STRIX_PREFILL_PLE_PREPARED_ROWS_HASH_ASYNC`
 - `STRIX_PREFILL_POST_CONV_RESIDUAL`
 - `STRIX_PROBE_DIAG`
 - `STRIX_PROBE_HOT_GAP`
@@ -161,7 +160,6 @@ Removal candidates, not proven dead.
 - `STRIX_QPF2K_GDN_CORE16_FORM`
 - `STRIX_QPF2K_GDN_CORE16_MIN_ROWS`
 - `STRIX_QPF2K_GDN_CORE16_RASTER`
-- `STRIX_QPF2K_GDN_PROJECTION_CONV`
 - `STRIX_QPF2K_MOE_SKEW128`
 - `STRIX_QRTX_DENSE_CARVEOUT`
 - `STRIX_QRTX_DENSE_T2_NS`
@@ -1516,11 +1514,11 @@ Removal candidates, not proven dead.
 | `STRIX_PREFILL_FULL_SHARED` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_PREFILL_GDN_GATES_F16` | text | site | profile | **UNDOCUMENTED** |
 | `STRIX_PREFILL_GDN_Q8_ROWS` | flag | off | unclassified | `docs/optimizations.json` |
-| `STRIX_PREFILL_GDN_SCAN_HISTORY` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_PREFILL_GDN_SCAN_HISTORY` | flag | off | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_PREFILL_GDN_WIDE` | text | site | unclassified | **UNDOCUMENTED** |
-| `STRIX_PREFILL_HC_DOWN_I8` | flag | off | profile | **UNDOCUMENTED** |
-| `STRIX_PREFILL_HC_INJECT_NORM` | flag | off | profile | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
-| `STRIX_PREFILL_HC_NEXT_INJECT` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_PREFILL_HC_DOWN_I8` | text | site | profile | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
+| `STRIX_PREFILL_HC_INJECT_NORM` | text | site | profile | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
+| `STRIX_PREFILL_HC_NEXT_INJECT` | flag | off | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_PREFILL_HC_OUTPUT_WMMA` | text | site | profile | `docs/engine/prefill/hc-output-wmma-qualification.md` |
 | `STRIX_PREFILL_HEADLESS` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_PREFILL_INDEX_PROJ_WMMA` | text | site | profile | `docs/engine/optimization-table.md` |
@@ -1529,7 +1527,7 @@ Removal candidates, not proven dead.
 | `STRIX_PREFILL_LOGITS_DIGEST` | flag | off | unclassified | `docs/getting-started/engine-reference.md` |
 | `STRIX_PREFILL_LONGEST_FIRST` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_PREFILL_MOE_BATCH` | text | site | unclassified | **UNDOCUMENTED** |
-| `STRIX_PREFILL_MOE_BF16_CODE` | flag | off | profile | **UNDOCUMENTED** |
+| `STRIX_PREFILL_MOE_BF16_CODE` | text | site | profile | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_PREFILL_MOE_BF16_CODE_ACTIVATION` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_PREFILL_MOE_BF16_CODE_PERSISTENT` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_PREFILL_MOE_BF16_CODE_TILE` | choice | site | unclassified | **UNDOCUMENTED** |
@@ -1543,7 +1541,7 @@ Removal candidates, not proven dead.
 | `STRIX_PREFILL_PLE_BATCH` | flag | off | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_PREFILL_PLE_DEDUP_IQ4` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_PREFILL_PLE_FUSED_HISTORY` | flag | off | unclassified | **UNDOCUMENTED** |
-| `STRIX_PREFILL_PLE_PREPARED_ROWS_HASH_ASYNC` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_PREFILL_PLE_PREPARED_ROWS_HASH_ASYNC` | flag | off | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_PREFILL_PLE_RAW_GPU` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_PREFILL_PLE_ROWS` | flag | on | unclassified | `docs/engine/prefill/tiled-prefill.md` |
 | `STRIX_PREFILL_PLE_ROWS_CHECK` | flag | off | diagnostic | `docs/engine/prefill/tiled-prefill.md` |
@@ -1551,9 +1549,9 @@ Removal candidates, not proven dead.
 | `STRIX_PREFILL_PLE_WIDE` | flag | on | unclassified | `docs/getting-started/engine-reference.md` |
 | `STRIX_PREFILL_PLE_WIDE_CHECK` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_PREFILL_POST_CONV_RESIDUAL` | flag | off | unclassified | **UNDOCUMENTED** |
-| `STRIX_PREFILL_Q8_BF16` | flag | off | profile | **UNDOCUMENTED** |
-| `STRIX_PREFILL_Q8_BF16_EPOCH` | flag | off | unclassified | **UNDOCUMENTED** |
-| `STRIX_PREFILL_QSA_EIGHT_HEADS` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_PREFILL_Q8_BF16` | text | site | profile | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
+| `STRIX_PREFILL_Q8_BF16_EPOCH` | flag | off | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
+| `STRIX_PREFILL_QSA_EIGHT_HEADS` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_PREFILL_ROUTER_CHECK` | flag | off | diagnostic | `docs/optimizations.md` |
 | `STRIX_PREFILL_ROUTER_FUSE` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_PREFILL_ROUTER_SELECT` | flag | on | unclassified | `docs/optimizations.json` |
@@ -1645,7 +1643,7 @@ Removal candidates, not proven dead.
 | `STRIX_QPF2K_GDN_KR_G` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QPF2K_GDN_KR_OPT` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QPF2K_GDN_PARTS` | text | site | unclassified | `docs/optimizations.json` |
-| `STRIX_QPF2K_GDN_PROJECTION_CONV` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_QPF2K_GDN_PROJECTION_CONV` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_QPF2K_GDN_VEC_EPILOGUE` | text | site | unclassified | `docs/optimizations.md` |
 | `STRIX_QPF2K_GLU_PAIR` | integer | site | unclassified | `docs/getting-started/engine-reference.md` |
 | `STRIX_QPF2K_HC` | text | site | unclassified | `docs/engine/optimization-table.md` |

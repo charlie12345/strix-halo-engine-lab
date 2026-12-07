@@ -221,6 +221,32 @@ struct Fixture {
         return out;
     }
 };
+bool compact_slots_match(Fixture& f, const Run& fp32, float limit, int form = 3) {
+    const auto& c = f.c;
+    const auto slots = std::uint64_t{c.K} * c.H;
+    Buffer compact(c.T, strix::moe_route_row_bytes(c.H, c.K, true) + 32U);
+    check(hipMemsetAsync(compact.base, 0xa5, compact.bytes, f.stream), "poison compact slots");
+    const auto original = f.view;
+    f.view.rawdots = compact.rows<float>();
+    f.view.route_bf16 = true;
+    f.enqueue(limit, 0U, form);
+    check(hipStreamSynchronize(f.stream), "compact slots");
+    f.view = original;
+    const auto words = compact.read<std::uint16_t>();
+    const auto stride = compact.stride / sizeof(std::uint16_t);
+    bool same = true;
+    for (unsigned row = 0U; row < c.T; ++row) {
+        const auto source_row = row * (f.rawdots.stride / sizeof(float));
+        for (std::uint64_t i = 0U; i < slots; ++i) {
+            const auto bits = std::bit_cast<std::uint32_t>(fp32.raw[source_row + i]);
+            same &= words[row * stride + i] == strix::moe_route_bf16_bits(bits);
+        }
+        for (std::uint64_t i = slots; i < stride; ++i) same &= words[row * stride + i] == 0xa5a5U;
+    }
+    for (std::uint64_t i = c.T * stride; i < words.size(); ++i) same &= words[i] == 0xa5a5U;
+    std::printf("%s %s: compact slots match BF16 RNE and preserve guards\n", same ? "PASS" : "FAIL", c.name);
+    return same;
+}
 // Sampled rows vs the host double reference; returns the number of failures.
 struct Drift { double e16 = 0.0, e32 = 0.0, n32 = 0.0; };  // squared error vs the FP16-operand / FP32-weight reference, |ref32|^2
 unsigned compare(Fixture& f, const Run& run, float limit, unsigned& clamped, unsigned& checked, unsigned rows = 0U, unsigned npick = 6U,
@@ -481,31 +507,7 @@ int main(int argc, char** argv) {
             std::printf("%s %s: tune %u, %u h checked, %u clamped, %u failures\n", bad == 0U && coverage ? "PASS" : "FAIL", c.name, r.tune,
                 checked, clamped, bad);
             fails += bad + (coverage ? 0U : 1U);
-            {
-                const auto slots = std::uint64_t{c.K} * c.H;
-                Buffer compact(c.T, strix::moe_route_row_bytes(c.H, c.K, true) + 32U);
-                check(hipMemsetAsync(compact.base, 0xa5, compact.bytes, f.stream), "poison compact slots");
-                const auto original = f.view;
-                f.view.rawdots = compact.rows<float>();
-                f.view.route_bf16 = true;
-                f.enqueue(c.limit);
-                check(hipStreamSynchronize(f.stream), "compact slots");
-                f.view = original;
-                const auto words = compact.read<std::uint16_t>();
-                const auto stride = compact.stride / sizeof(std::uint16_t);
-                bool same = true;
-                for (unsigned row = 0U; row < c.T; ++row) {
-                    const auto source_row = row * (f.rawdots.stride / sizeof(float));
-                    for (std::uint64_t i = 0U; i < slots; ++i) {
-                        const auto bits = std::bit_cast<std::uint32_t>(r.raw[source_row + i]);
-                        same &= words[row * stride + i] == strix::moe_route_bf16_bits(bits);
-                    }
-                    for (std::uint64_t i = slots; i < stride; ++i) same &= words[row * stride + i] == 0xa5a5U;
-                }
-                for (std::uint64_t i = c.T * stride; i < words.size(); ++i) same &= words[i] == 0xa5a5U;
-                std::printf("%s %s: compact slots match BF16 RNE and preserve guards\n", same ? "PASS" : "FAIL", c.name);
-                fails += same ? 0U : 1U;
-            }
+            fails += compact_slots_match(f, r, c.limit) ? 0U : 1U;
             {  // DA16 image down (h converted once per batch into the shared FP16 image, poisoned first) == the plain down
                // (FP32 h converted per column tile), bitwise on h and raw dots; each arm must have taken its path.
                 kr::prefill_test_poison_da16(f.stream, 6560U);

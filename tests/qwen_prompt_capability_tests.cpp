@@ -405,9 +405,13 @@ int main() try {
                 strix::kFastPrefillMoeKQuantRoute16 | strix::kFastPrefillMoeBf16Code};
             expect(strix::numerical_profile_pair_admitted(kq16) && !strix::numerical_profile_pair_admitted(alone) &&
                 strix::numerical_profile_pair_admitted(code),
-                "K-quant BF16 slot image requires the envelope and composes with the BF16 code operand");
-            expect(strix::numerical_profile_pair_identity(kq16) != strix::numerical_profile_pair_identity(kq),
-                "K-quant BF16 slot image has its own prefill identity");
+                "K-quant BF16 slot image requires the envelope and accepts the BF16 code operand");
+            auto code_f32 = code;
+            code_f32.fast_components &= ~strix::kFastPrefillMoeKQuantRoute16;
+            expect(strix::numerical_profile_pair_identity(kq16) != strix::numerical_profile_pair_identity(kq) &&
+                strix::numerical_profile_pair_identity(code) != strix::numerical_profile_pair_identity(code_f32) &&
+                strix::numerical_profile_pair_identity(code) != strix::numerical_profile_pair_identity(kq16),
+                "K-quant BF16 slot storage and code operands compose distinct prefill identities");
             expect((strix::kFastPrefillMoeKQuantRoute16 & strix::kFastPrefillKnown) == 0U &&
                 (strix::kFastPrefillMoeKQuantRoute16 & strix::kFastPrefillCapabilityMoe) != 0U,
                 "K-quant BF16 slot image is a capability-route component");
@@ -767,6 +771,66 @@ int main() try {
                     "an unavailable prompt route fails the scorer instead of silently scoring serial");
             }
         }
+
+        for (const std::string_view tier : {"exact", "fast", "turbo"}) {
+            Options prompt;
+            prompt.tokens.resize(8192U, 1U);
+            prompt.context_tokens = 12288U;
+            prompt.context_explicit = true;
+            prompt.generate_tokens = 1U;
+            prompt.prompt_capability = true;
+            prompt.product_profile_requested = qwen::profile::parse(tier);
+            prompt.product_profile_inputs.max_prompt_tokens = prompt.tokens.size();
+            prompt.product_profile = resolve_request_product_profile(prompt, prompt.tokens.size());
+            Options server = prompt;
+            server.tokens.clear();
+            server.http_serve = true;
+            server.product_profile_inputs.max_prompt_tokens = server.context_tokens;
+            const auto resolve = [&](const Options& options) {
+                return resolve_effective_config({options, {}, false}, q4, info, file, "other-content", caps, memory);
+            };
+            const auto cli = resolve(prompt);
+            const auto served = resolve(server);
+            const auto pair = numerical_profile_pair(cli.options);
+            const bool turbo = tier == "turbo";
+            expect(cli.admitted && served.options.automatic_prefill &&
+                ((pair.fast_components & kFastPrefillQsaEightHeads) != 0U) == turbo &&
+                numerical_profile_pair(served.options) == pair, "8K BF16 QSA provisional TURBO default has CLI/server parity: " +
+                std::string(tier) + " CLI=" + cli.reason + " " + cli.error + " server=" + served.reason + " " + served.error);
+            auto off = prompt;
+            off.prompt_qsa_eight_heads_request = false;
+            auto baseline = pair;
+            baseline.fast_components &= ~kFastPrefillQsaEightHeads;
+            expect(numerical_profile_pair(resolve(off).options) == baseline, "QSA off restores baseline identity");
+            auto master = prompt;
+            master.prefill_exact_fp16 = true;
+            expect(!resolve(master).options.prompt_qsa_eight_heads, "QSA TURBO default honors the master switch");
+            auto int8 = prompt;
+            int8.attention_kv_storage = AttentionKvStorage::int8_token;
+            expect(!resolve(int8).options.prompt_qsa_eight_heads, "QSA TURBO default excludes int8 KV");
+
+            prompt.capability_prompt_q8_bf16_epoch_request = true;
+            expect(((numerical_profile_pair(resolve(prompt).options).fast_components & kFastPrefillCapQ8Bf16) != 0U)
+                == turbo, "TURBO epoch request selects the BF16 Q8 operand");
+            prompt.capability_prompt_q8_bf16_request = false;
+            expect((numerical_profile_pair(resolve(prompt).options).fast_components & kFastPrefillCapQ8Bf16) == 0U,
+                "explicit Q8 operand off overrides the epoch request");
+        }
+        using qwen_lever::Tier;
+        expect(qwen_lever::prompt_moe_bf16_code_requested({}, Tier::turbo, true) &&
+            !qwen_lever::prompt_moe_bf16_code_requested(false, Tier::turbo, true) &&
+            !qwen_lever::prompt_moe_bf16_code_requested({}, Tier::fast, true), "TURBO MoE child requests respect explicit parent off");
+        expect(qwen_lever::prompt_moe_wmma_requested({}, Tier::turbo, 1024U, true, true) &&
+            !qwen_lever::prompt_moe_wmma_requested(false, Tier::turbo, 8192U, true, true) &&
+            !qwen_lever::prompt_moe_wmma_requested({}, Tier::turbo, 8192U, false, true),
+            "MoE operand requests require supported expert types and preserve envelope off");
+        const auto next = qwen_lever::prompt_hc_requests({}, {}, Tier::turbo, true);
+        const auto no_down = qwen_lever::prompt_hc_requests(false, {}, Tier::turbo, true);
+        const auto no_norm = qwen_lever::prompt_hc_requests({}, false, Tier::turbo, true);
+        const auto fast = qwen_lever::prompt_hc_requests({}, {}, Tier::fast, true);
+        expect(next.down_i8 && next.inject_norm && !no_down.down_i8 && !no_down.inject_norm &&
+            !no_norm.down_i8 && !no_norm.inject_norm && !fast.down_i8 && !fast.inject_norm,
+            "TURBO HC next injection selects both prerequisites and preserves explicit parent off");
     }
 
     // 6. CLI, server and scorer admit FP16 by default in TURBO and on the explicit switch in FAST; the HC fold only on its switch.

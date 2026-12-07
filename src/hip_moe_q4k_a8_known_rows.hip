@@ -41,6 +41,8 @@
 #include <cstdio>
 #include <vector>
 #include <cstdlib>
+#include <cstring>
+#include <mutex>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -55,11 +57,22 @@ namespace strix::moe_q4k_a8::known_rows {
 namespace {
 HipPrefillPoolOwner& prefill_pool_owner(){static HipPrefillPoolOwner owner;return owner;}
 unsigned prefill_pool_rows(){return prefill_pool_owner().rows();}
-struct DeviceRows {
-    const signed char* codes[max_union_rows]{}; const float* deltas[max_union_rows]{}; const int* sums[max_union_rows]{};
-    const unsigned* routes[max_union_rows]{}; unsigned* status[max_union_rows]{}; float* output[max_union_rows]{};
-    signed char* down_codes[max_union_rows]{}; float* down_deltas[max_union_rows]{}; int* down_sums[max_union_rows]{};
-    float* rawdots[max_union_rows]{};
+template<unsigned N> struct RowPointers {
+    const signed char* codes[N]{}; const float* deltas[N]{}; const int* sums[N]{};
+    const unsigned* routes[N]{}; unsigned* status[N]{}; float* output[N]{};
+    signed char* down_codes[N]{}; float* down_deltas[N]{}; int* down_sums[N]{};
+    float* rawdots[N]{};
+};
+// By-value kernel table of a union of up to max_union_rows rows.
+struct DeviceRows : RowPointers<max_union_rows> {};
+// Host rows of any union; a wide cohort union (more than max_union_rows rows) uploads them as the
+// workspace columns of DeviceRowsTable, which the same kernels index exactly like DeviceRows.
+using HostRows = RowPointers<max_cohort_union_rows>;
+struct DeviceRowsTable {
+    const signed char* const* codes{}; const float* const* deltas{}; const int* const* sums{};
+    const unsigned* const* routes{}; unsigned* const* status{}; float* const* output{};
+    signed char* const* down_codes{}; float* const* down_deltas{}; int* const* down_sums{};
+    float* const* rawdots{};
 };
 struct DeviceCsr {
     unsigned* summary; unsigned* offsets; unsigned* touched;
@@ -229,8 +242,8 @@ __device__ float divide_rne(float a,float b){return a/b;}
 // the serial A8 down activation quantizer on the block's 32-output group.
 // Chunk: Q4_K K blocks held in registers at once (fewer lets more waves stay resident;
 // each accumulator still adds its blocks in ascending order).
-template<unsigned G,bool Q5K,bool A8Down,unsigned Chunk=max_hidden/256U>
-__global__ __launch_bounds__(256) void project_window(const unsigned char* gate,const unsigned char* up,DeviceRows view,DeviceCsr csr,
+template<unsigned G,bool Q5K,bool A8Down,unsigned Chunk=max_hidden/256U,class View=DeviceRows>
+__global__ __launch_bounds__(256) void project_window(const unsigned char* gate,const unsigned char* up,View view,DeviceCsr csr,
     unsigned rows,unsigned hidden,unsigned outputs) {
     unsigned failure=csr.summary[0];
     for(unsigned r=0;r<rows;++r)failure|=*view.status[r];
@@ -474,8 +487,8 @@ __global__ __launch_bounds__(256) void project_window_split(const unsigned char*
 // lane decodes its block words once and runs every staged row's chain with
 // the serial lane/group/tree order. Writes the incumbent raw slot dots. A
 // failing block (0,0) folds all row statuses into the summary.
-template<unsigned Rows,bool Q51>
-__global__ __launch_bounds__(256) void down_window(const unsigned char* weights,DeviceRows view,DeviceCsr csr,
+template<unsigned Rows,bool Q51,class View=DeviceRows>
+__global__ __launch_bounds__(256) void down_window(const unsigned char* weights,View view,DeviceCsr csr,
     unsigned rows,unsigned hidden,unsigned width) {
     unsigned failure=csr.summary[0];
     for(unsigned r=0;r<rows;++r)failure|=*view.status[r];
@@ -569,8 +582,8 @@ __device__ __forceinline__ float q20_apply(const Q20Group& x,const int* a,int su
     const float scaled=x.d*static_cast<float>(integer-sum);
     return delta*scaled;
 }
-template<unsigned G>
-__global__ __launch_bounds__(256) void project_window_q20(const unsigned char* gate,const unsigned char* up,DeviceRows view,DeviceCsr csr,
+template<unsigned G,class View=DeviceRows>
+__global__ __launch_bounds__(256) void project_window_q20(const unsigned char* gate,const unsigned char* up,View view,DeviceCsr csr,
     unsigned rows,unsigned hidden,unsigned outputs) {
     unsigned failure=csr.summary[0];
     for(unsigned r=0;r<rows;++r)failure|=*view.status[r];
@@ -637,8 +650,8 @@ __global__ __launch_bounds__(256) void project_window_q20(const unsigned char* g
         }
     }
 }
-template<unsigned Rows>
-__global__ __launch_bounds__(256) void down_window_q20(const unsigned char* weights,DeviceRows view,DeviceCsr csr,
+template<unsigned Rows,class View=DeviceRows>
+__global__ __launch_bounds__(256) void down_window_q20(const unsigned char* weights,View view,DeviceCsr csr,
     unsigned rows,unsigned hidden,unsigned width) {
     unsigned failure=csr.summary[0];
     for(unsigned r=0;r<rows;++r)failure|=*view.status[r];
@@ -1010,8 +1023,8 @@ __device__ __forceinline__ void project_iq_body(const unsigned char* gate,const 
         }
     }
 }
-template<std::uint32_t T,unsigned G>
-__global__ __launch_bounds__(256) void project_window_iq(const unsigned char* gate,const unsigned char* up,DeviceRows view,DeviceCsr csr,
+template<std::uint32_t T,unsigned G,class View=DeviceRows>
+__global__ __launch_bounds__(256) void project_window_iq(const unsigned char* gate,const unsigned char* up,View view,DeviceCsr csr,
     unsigned rows,unsigned hidden,unsigned outputs) {
     unsigned failure=csr.summary[0];
     for(unsigned r=0;r<rows;++r)failure|=*view.status[r];
@@ -1075,8 +1088,8 @@ __device__ __forceinline__ void down_iq_body(const unsigned char* weights,const 
         if constexpr(!Prefill)break;  // window batches hold at most Rows assignments
     }
 }
-template<std::uint32_t T,unsigned Rows>
-__global__ __launch_bounds__(256) void down_window_iq(const unsigned char* weights,DeviceRows view,DeviceCsr csr,
+template<std::uint32_t T,unsigned Rows,class View=DeviceRows>
+__global__ __launch_bounds__(256) void down_window_iq(const unsigned char* weights,View view,DeviceCsr csr,
     unsigned rows,unsigned hidden,unsigned width) {
     unsigned failure=csr.summary[0];
     for(unsigned r=0;r<rows;++r)failure|=*view.status[r];
@@ -1551,10 +1564,23 @@ template<unsigned Tune,bool DA16> bool direct_b_resource_admitted() {
     return admitted;
 }
 void range(DeviceBytes v){if(!v.address||!v.bytes||v.bytes>UINTPTR_MAX-v.address)throw std::invalid_argument("A8 CSR gate/up owner range is invalid");}
-struct Prepared {DeviceRows rows;DeviceCsr csr;};
+struct Prepared {
+    HostRows rows;DeviceCsr csr;
+    // The by-value table of a union of up to max_union_rows rows.
+    DeviceRows narrow(unsigned count) const {
+        if(count>max_union_rows)throw std::logic_error("A8 CSR row table exceeds the by-value rows");
+        DeviceRows out;
+        for(unsigned r=0;r<count;++r) {
+            out.codes[r]=rows.codes[r];out.deltas[r]=rows.deltas[r];out.sums[r]=rows.sums[r];out.routes[r]=rows.routes[r];
+            out.status[r]=rows.status[r];out.output[r]=rows.output[r];out.down_codes[r]=rows.down_codes[r];
+            out.down_deltas[r]=rows.down_deltas[r];out.down_sums[r]=rows.down_sums[r];out.rawdots[r]=rows.rawdots[r];
+        }
+        return out;
+    }
+};
 Prepared prepare(const Request& request,std::span<const Bindings> rows,const q51_known_rows::Workspace& workspace,hipStream_t stream) {
-    if(rows.size()!=2U&&!moe_core::decode_cohort_union_rows(rows.size(),max_union_rows))
-        throw std::invalid_argument("A8 CSR gate/up requires R2/R4/R8 or a cohort union of 4..32 rows");
+    if(rows.size()!=2U&&!moe_core::decode_cohort_union_rows(rows.size(),max_cohort_union_rows))
+        throw std::invalid_argument("A8 CSR gate/up requires R2/R4/R8 or a cohort union of 4..128 rows");
     // validate() admits the C1 envelope (I <= 1536, K <= 16); the multi-row forms keep the Qwen bounds: LDS [Rows][max_rows]
     // and admit_csr's 8 x max_top_k assignment table. Widening them is the window/prefill geometry lift, not this guard.
     if(request.shape.rows>max_rows||request.shape.top_k>max_top_k)
@@ -1569,7 +1595,7 @@ Prepared prepare(const Request& request,std::span<const Bindings> rows,const q51
     if(!stream||stream==hipStreamLegacy||stream==hipStreamPerThread)throw std::invalid_argument("A8 CSR gate/up admits explicit eager streams only");
     hipStreamCaptureStatus capture=hipStreamCaptureStatusNone;hip_check(hipStreamIsCapturing(stream,&capture),"A8 CSR gate/up capture query");
     if(capture!=hipStreamCaptureStatusNone)throw std::invalid_argument("A8 CSR gate/up admits explicit eager streams only");
-    Prepared out;std::array<DeviceBytes,5U*max_union_rows> writes{};std::array<DeviceBytes,4U*max_union_rows> reads{};
+    Prepared out;std::array<DeviceBytes,5U*max_cohort_union_rows> writes{};std::array<DeviceBytes,4U*max_cohort_union_rows> reads{};
     for(unsigned r=0;r<rows.size();++r) {
         const auto& b=rows[r];validate(request,b);
         if(b.gate.address!=rows.front().gate.address||b.gate.bytes!=rows.front().gate.bytes||
@@ -1583,17 +1609,57 @@ Prepared prepare(const Request& request,std::span<const Bindings> rows,const q51
         out.rows.sums[r]=reinterpret_cast<const int*>(b.sums.address);out.rows.routes[r]=reinterpret_cast<const unsigned*>(b.routes.address);
         out.rows.status[r]=reinterpret_cast<unsigned*>(b.status.address);out.rows.output[r]=reinterpret_cast<float*>(b.output.address);
     }
-    for(unsigned w=0;w<5U*rows.size();++w) {
-        range(writes[w]);if(overlap(csr,writes[w]))throw std::invalid_argument("A8 CSR gate/up CSR aliases row storage");
-        for(unsigned previous=0;previous<w;++previous)if(overlap(writes[w],writes[previous]))throw std::invalid_argument("A8 CSR gate/up mutable row owners alias");
-        for(unsigned r=0;r<4U*rows.size();++r){range(reads[r]);if(overlap(writes[w],reads[r]))throw std::invalid_argument("A8 CSR gate/up writable/read-only owners alias");}
-    }
-    for(unsigned r=0;r<4U*rows.size();++r)if(overlap(csr,reads[r]))throw std::invalid_argument("A8 CSR gate/up CSR aliases read-only owner");
+    // Sorted sweeps (a 128-row union has 640 mutable and 512 read-only views).
+    const std::span<const DeviceBytes> mutable_rows(writes.data(),5U*rows.size()),readonly_rows(reads.data(),4U*rows.size());
+    for(const auto w:mutable_rows){range(w);if(overlap(csr,w))throw std::invalid_argument("A8 CSR gate/up CSR aliases row storage");}
+    for(const auto r:readonly_rows)range(r);
+    if(ranges_alias(mutable_rows))throw std::invalid_argument("A8 CSR gate/up mutable row owners alias");
+    if(ranges_overlap(mutable_rows,readonly_rows))throw std::invalid_argument("A8 CSR gate/up writable/read-only owners alias");
+    for(const auto r:readonly_rows)if(overlap(csr,r))throw std::invalid_argument("A8 CSR gate/up CSR aliases read-only owner");
     const auto ptr=[&](std::uint64_t offset){return reinterpret_cast<unsigned*>(csr.address+offset);};
     out.csr={ptr(layout.header),ptr(layout.offsets),ptr(layout.touched),ptr(layout.rows),ptr(layout.slots),ptr(layout.batch_experts),ptr(layout.batch_begins)};
     return out;
 }
 } // namespace
+bool ranges_overlap(std::span<const DeviceBytes> a,std::span<const DeviceBytes> b) {
+    if(a.empty()||b.empty())return false;
+    // Merge by start address: an interval overlaps the other set iff it starts before the furthest end seen there.
+    std::vector<std::pair<DeviceBytes,bool>> all;all.reserve(a.size()+b.size());
+    for(const auto x:a)all.push_back({x,false});
+    for(const auto x:b)all.push_back({x,true});
+    std::sort(all.begin(),all.end(),[](const auto& l,const auto& r){return l.first.address<r.first.address;});
+    std::uintptr_t end[2]={0,0};
+    for(const auto& [x,side]:all) {
+        if(x.address<end[!side])return true;
+        end[side]=std::max<std::uintptr_t>(end[side],x.address+x.bytes);
+    }
+    return false;
+}
+bool ranges_alias(std::span<const DeviceBytes> a) {
+    std::vector<DeviceBytes> sorted(a.begin(),a.end());
+    std::sort(sorted.begin(),sorted.end(),[](DeviceBytes l,DeviceBytes r){return l.address<r.address;});
+    std::uintptr_t end=0;
+    for(const auto x:sorted){if(x.address<end)return true;end=std::max<std::uintptr_t>(end,x.address+x.bytes);}
+    return false;
+}
+void upload_row_table(std::uintptr_t device,const void* host,std::size_t bytes,hipStream_t stream) {
+    // Pinned staging ring: a slot is rewritten only after its previous copy completed (its event), so the host
+    // may run ahead by up to kSlots uploads.
+    constexpr unsigned kSlots=256U;
+    constexpr std::size_t kSlotBytes=q51_known_rows::row_table_bytes(max_cohort_union_rows);
+    struct Slot{void* host=nullptr;hipEvent_t done=nullptr;};
+    static std::mutex mutex;static std::array<Slot,kSlots> slots;static unsigned next=0U;
+    if(!device||!host||!bytes||bytes>kSlotBytes||!stream)throw std::invalid_argument("A8 window row table upload is invalid");
+    const std::lock_guard lock(mutex);
+    auto& slot=slots[next];next=(next+1U)%kSlots;
+    if(!slot.host) {
+        hip_check(hipHostMalloc(&slot.host,kSlotBytes,hipHostMallocDefault),"A8 window row table staging");
+        hip_check(hipEventCreateWithFlags(&slot.done,hipEventDisableTiming),"A8 window row table event");
+    } else hip_check(hipEventSynchronize(slot.done),"A8 window row table staging reuse");
+    std::memcpy(slot.host,host,bytes);
+    hip_check(hipMemcpyAsync(reinterpret_cast<void*>(device),slot.host,bytes,hipMemcpyHostToDevice,stream),"A8 window row table upload");
+    hip_check(hipEventRecord(slot.done,stream),"A8 window row table staging event");
+}
 void enqueue_window(const Request& request,std::span<const Bindings> rows,const q51_known_rows::Workspace& workspace,
     const WindowRows& window,hipStream_t stream,unsigned active) {
     auto p=prepare(request,rows,workspace,stream);
@@ -1603,16 +1669,21 @@ void enqueue_window(const Request& request,std::span<const Bindings> rows,const 
     if((a8&&window.down_type!=7U&&window.down_type!=8U&&!gsq_a8::down_type(window.down_type))||((q5k||q20||iq)&&!a8))
         throw std::invalid_argument("A8 window down/gate format combination is invalid");
     const auto count=static_cast<unsigned>(rows.size()),groups=request.shape.rows/32U;
-    PrologueRows v;
+    const bool wide=count>max_union_rows;
+    // Views of every row (the cleared regions and the down views must not alias any of them).
+    std::vector<DeviceBytes> clears,row_views,down_views,down_disjoint;
+    clears.reserve(count);row_views.reserve(8U*count);
+    for(unsigned q=0;q<count;++q)for(const auto view:{rows[q].codes,rows[q].deltas,rows[q].sums,rows[q].status,
+        rows[q].output,rows[q].input,rows[q].routes,window.route_weights[q]})row_views.push_back(view);
+    std::array<const void*,max_cohort_union_rows> input{};std::array<const float*,max_cohort_union_rows> route_weights{};
+    std::array<float*,max_cohort_union_rows> clear_rows{};
     for(unsigned r=0;r<count;++r) {
         const auto& b=rows[r];const auto weights=window.route_weights[r],clear=window.clear[r];
         range(weights);range(clear);
         if(weights.bytes<4ULL*request.shape.top_k||clear.bytes!=window.clear[0].bytes||clear.bytes%4U||clear.address%4U||
            clear.bytes/4U>UINT32_MAX||overlap(clear,csr)||overlap(weights,csr))
             throw std::invalid_argument("A8 window row extent is invalid");
-        for(unsigned q=0;q<count;++q)for(const auto view:{rows[q].codes,rows[q].deltas,rows[q].sums,rows[q].status,
-            rows[q].output,rows[q].input,rows[q].routes,window.route_weights[q]})if(overlap(clear,view))
-            throw std::invalid_argument("A8 window cleared region aliases row storage");
+        clears.push_back(clear);
         if(a8) {
             const std::array down{window.down_codes[r],window.down_deltas[r],window.down_sums[r],window.rawdots[r]};
             const std::array<std::uint64_t,4> need{static_cast<std::uint64_t>(request.shape.top_k)*request.shape.rows,
@@ -1621,31 +1692,29 @@ void enqueue_window(const Request& request,std::span<const Bindings> rows,const 
                 range(down[i]);
                 if(down[i].bytes<need[i]||down[i].address%16U||overlap(down[i],csr)||overlap(down[i],window.down_weights))
                     throw std::invalid_argument("A8 window down row view is invalid");
-                for(unsigned q=0;q<count;++q)for(const auto view:{rows[q].codes,rows[q].deltas,rows[q].sums,rows[q].status,
-                    rows[q].output,rows[q].input,rows[q].routes,rows[q].gate,rows[q].up,window.clear[q],window.route_weights[q]})
-                    if(overlap(down[i],view))throw std::invalid_argument("A8 window down row view aliases row storage");
-                for(unsigned q=0;q<=r;++q)for(unsigned j=0;j<4U;++j)if((q<r||j<i)&&overlap(down[i],
-                    std::array{window.down_codes[q],window.down_deltas[q],window.down_sums[q],window.rawdots[q]}[j]))
-                    throw std::invalid_argument("A8 window down row views alias");
+                down_views.push_back(down[i]);
             }
             p.rows.down_codes[r]=reinterpret_cast<signed char*>(window.down_codes[r].address);
             p.rows.down_deltas[r]=reinterpret_cast<float*>(window.down_deltas[r].address);
             p.rows.down_sums[r]=reinterpret_cast<int*>(window.down_sums[r].address);
             p.rows.rawdots[r]=reinterpret_cast<float*>(window.rawdots[r].address);
         }
-        v.input[r]=reinterpret_cast<const void*>(b.input.address);v.routes[r]=p.rows.routes[r];
-        v.route_weights[r]=reinterpret_cast<const float*>(weights.address);v.codes[r]=reinterpret_cast<signed char*>(b.codes.address);
-        v.deltas[r]=reinterpret_cast<float*>(b.deltas.address);v.sums[r]=reinterpret_cast<int*>(b.sums.address);
-        v.status[r]=p.rows.status[r];v.clear[r]=reinterpret_cast<float*>(clear.address);
+        input[r]=reinterpret_cast<const void*>(b.input.address);
+        route_weights[r]=reinterpret_cast<const float*>(weights.address);clear_rows[r]=reinterpret_cast<float*>(clear.address);
     }
+    if(ranges_overlap(clears,row_views))throw std::invalid_argument("A8 window cleared region aliases row storage");
     if(a8) {
+        down_disjoint=row_views;
+        for(unsigned q=0;q<count;++q)for(const auto view:{rows[q].gate,rows[q].up,window.clear[q]})down_disjoint.push_back(view);
+        if(ranges_overlap(down_views,down_disjoint))throw std::invalid_argument("A8 window down row view aliases row storage");
+        if(ranges_alias(down_views))throw std::invalid_argument("A8 window down row views alias");
         range(window.down_weights);
         if(window.down_weights.bytes!=static_cast<std::uint64_t>(request.shape.experts)*request.shape.hidden*
                down_row_bytes(window.down_type,request.shape.rows)||
            request.shape.rows>max_rows||request.shape.rows%128U||request.shape.hidden%64U||overlap(window.down_weights,csr))
             throw std::invalid_argument("A8 window down weights/geometry are invalid");
     }
-    v.csr={p.csr.summary,p.csr.offsets,p.csr.touched,p.csr.rows,p.csr.slots,p.csr.experts,p.csr.begins};
+    const CsrRows csr_rows{p.csr.summary,p.csr.offsets,p.csr.touched,p.csr.rows,p.csr.slots,p.csr.experts,p.csr.begins};
     const bool step16 = count==16U && cohort_step_rows()==16U;
     static const unsigned r16_project_g=[] {
         const char* value=::strix::levers::raw("STRIX_MOE_R16_PROJECT_G");
@@ -1655,81 +1724,135 @@ void enqueue_window(const Request& request,std::span<const Bindings> rows,const 
         if((value[0]=='4' && value[1]=='\0'))return 4U;
         throw std::invalid_argument("STRIX_MOE_R16_PROJECT_G must be 4, 8 or 16");
     }();
-    enqueue_prologue(request,v,count,static_cast<unsigned>(window.clear[0].bytes/4U),stream,active,step16?16U:8U);
+    const auto clear_words=static_cast<unsigned>(window.clear[0].bytes/4U);
+    DeviceRowsTable table{};
+    if(!wide) {
+        PrologueRows v;
+        for(unsigned r=0;r<count;++r) {
+            v.input[r]=input[r];v.routes[r]=p.rows.routes[r];v.route_weights[r]=route_weights[r];
+            v.codes[r]=const_cast<signed char*>(p.rows.codes[r]);v.deltas[r]=const_cast<float*>(p.rows.deltas[r]);
+            v.sums[r]=const_cast<int*>(p.rows.sums[r]);v.status[r]=p.rows.status[r];v.clear[r]=clear_rows[r];
+        }
+        v.csr=csr_rows;
+        enqueue_prologue(request,v,count,clear_words,stream,active,step16?16U:8U);
+    } else {
+        // Wide cohort union: every row column into the workspace table region (q51_known_rows::ScratchLayout::tables),
+        // then the narrow launches' kernels over the device columns.
+        const auto layout=q51_known_rows::scratch_layout(count,request.shape.experts,request.shape.top_k);
+        if(!layout.tables)throw std::logic_error("A8 wide cohort union has no row table region");
+        std::vector<std::uint64_t> host(static_cast<std::size_t>(column_rawdots+1U)*count);
+        const auto put=[&](unsigned column,unsigned r,const void* pointer){host[static_cast<std::size_t>(column)*count+r]=reinterpret_cast<std::uintptr_t>(pointer);};
+        for(unsigned r=0;r<count;++r) {
+            put(column_input,r,input[r]);put(column_routes,r,p.rows.routes[r]);put(column_route_weights,r,route_weights[r]);
+            put(column_codes,r,p.rows.codes[r]);put(column_deltas,r,p.rows.deltas[r]);put(column_sums,r,p.rows.sums[r]);
+            put(column_status,r,p.rows.status[r]);put(column_clear,r,clear_rows[r]);put(column_output,r,p.rows.output[r]);
+            put(column_down_codes,r,p.rows.down_codes[r]);put(column_down_deltas,r,p.rows.down_deltas[r]);
+            put(column_down_sums,r,p.rows.down_sums[r]);put(column_rawdots,r,p.rows.rawdots[r]);
+        }
+        const auto base=workspace.memory.arena_base+layout.tables;
+        upload_row_table(base,host.data(),host.size()*sizeof(std::uint64_t),stream);
+        const auto column=[&]<class T>(unsigned c){return reinterpret_cast<T* const*>(base+static_cast<std::uint64_t>(c)*count*sizeof(std::uint64_t));};
+        PrologueRowsTable v;
+        v.input=column.template operator()<const void>(column_input);v.routes=column.template operator()<const unsigned>(column_routes);
+        v.route_weights=column.template operator()<const float>(column_route_weights);v.codes=column.template operator()<signed char>(column_codes);
+        v.deltas=column.template operator()<float>(column_deltas);v.sums=column.template operator()<int>(column_sums);
+        v.status=column.template operator()<unsigned>(column_status);v.clear=column.template operator()<float>(column_clear);
+        v.csr=csr_rows;
+        table={column.template operator()<const signed char>(column_codes),column.template operator()<const float>(column_deltas),
+            column.template operator()<const int>(column_sums),column.template operator()<const unsigned>(column_routes),
+            column.template operator()<unsigned>(column_status),column.template operator()<float>(column_output),
+            column.template operator()<signed char>(column_down_codes),column.template operator()<float>(column_down_deltas),
+            column.template operator()<int>(column_down_sums),column.template operator()<float>(column_rawdots)};
+        enqueue_prologue(request,v,count,clear_words,stream,active,8U);
+    }
     const auto* gate=reinterpret_cast<const unsigned char*>(rows.front().gate.address);
     const auto* up=reinterpret_cast<const unsigned char*>(rows.front().up.address);
     const dim3 project_grid(request.shape.rows/32U,count*request.shape.top_k);
-#define STRIX_A8_WINDOW_PROJECT(G,Q5,A8) \
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_window<G,Q5,A8>),project_grid,dim3(256),0,stream,gate,up,p.rows,p.csr, \
-        count,request.shape.hidden,request.shape.rows)
     // STRIX_MOE_GATEUP_CHUNK=5: half the Q4_K blocks in registers at a time (same sums).
     static const bool half_chunk=[]{const char* v=::strix::levers::raw("STRIX_MOE_GATEUP_CHUNK");return v && v[0]=='5';}();
-    const auto chunked=[&]<unsigned G>(){
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_window<G,false,true,5U>),project_grid,dim3(256),0,stream,gate,up,p.rows,p.csr,
-            count,request.shape.hidden,request.shape.rows);
-    };
-    const auto iq_project=[&]<std::uint32_t T>(){
-        if(step16)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_window_iq<T,16U>),project_grid,dim3(256),0,stream,gate,up,p.rows,p.csr,
-            count,request.shape.hidden,request.shape.rows);
-        else if(count==2U)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_window_iq<T,2U>),project_grid,dim3(256),0,stream,gate,up,p.rows,p.csr,
-            count,request.shape.hidden,request.shape.rows);
-        else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_window_iq<T,4U>),project_grid,dim3(256),0,stream,gate,up,p.rows,p.csr,
-            count,request.shape.hidden,request.shape.rows);
-    };
-    if(request.gate_type==gsq_a8::type_iq2_s)iq_project.template operator()<gsq_a8::type_iq2_s>();
-    else if(request.gate_type==gsq_a8::type_iq3_xxs)iq_project.template operator()<gsq_a8::type_iq3_xxs>();
-    else if(request.gate_type==gsq_a8::type_iq3_s)iq_project.template operator()<gsq_a8::type_iq3_s>();
-    else if(request.gate_type==gsq_a8::type_iq4_xs)iq_project.template operator()<gsq_a8::type_iq4_xs>();
-    else if(q20){
-        if(step16)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_window_q20<16U>),project_grid,dim3(256),0,stream,gate,up,p.rows,p.csr,
-            count,request.shape.hidden,request.shape.rows);
-        else if(count==2U)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_window_q20<2U>),project_grid,dim3(256),0,stream,gate,up,p.rows,p.csr,
-            count,request.shape.hidden,request.shape.rows);
-        else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_window_q20<4U>),project_grid,dim3(256),0,stream,gate,up,p.rows,p.csr,
-            count,request.shape.hidden,request.shape.rows);
-    }
-    else if(step16 && r16_project_g!=16U) {
-        const auto split_project=[&]<unsigned G,bool Q5,bool A8>() {
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_window_split<G,Q5,A8>),project_grid,dim3(256),0,stream,
-                gate,up,p.rows,p.csr,count,request.shape.hidden,request.shape.rows);
+    const auto launch=[&]<class View>(const View& view) {
+        constexpr bool table_rows=std::is_same_v<View,DeviceRowsTable>;
+        // Gate/up row groups: 16 at the opt-in R16 step, 2 for R2, otherwise 4 (wide cohort unions too).
+        const auto by_width=[&](auto&& body) {
+            if constexpr(table_rows) body.template operator()<4U>();
+            else if(step16) body.template operator()<16U>();
+            else if(count==2U) body.template operator()<2U>();
+            else body.template operator()<4U>();
         };
-        const auto split_width=[&]<unsigned G>() {
-            if(!a8)split_project.template operator()<G,false,false>();
-            else if(q5k)split_project.template operator()<G,true,true>();
-            else split_project.template operator()<G,false,true>();
+        // Down batches: 16 at R16, whole R2 / R4, otherwise the 8-assignment CSR batch (wide cohort unions too).
+        const auto by_batch=[&](auto&& body) {
+            if constexpr(table_rows) body.template operator()<8U>();
+            else if(step16) body.template operator()<16U>();
+            else if(count==2U) body.template operator()<2U>();
+            else if(count==4U) body.template operator()<4U>();
+            else body.template operator()<8U>();
         };
-        if(r16_project_g==8U)split_width.template operator()<8U>();
-        else split_width.template operator()<4U>();
-    }
-    else if(!a8){if(step16){STRIX_A8_WINDOW_PROJECT(16U,false,false);}else if(count==2U){STRIX_A8_WINDOW_PROJECT(2U,false,false);}else{STRIX_A8_WINDOW_PROJECT(4U,false,false);}}
-    else if(!q5k && half_chunk){if(step16)chunked.template operator()<16U>();else if(count==2U)chunked.template operator()<2U>();else chunked.template operator()<4U>();}
-    else if(!q5k){if(step16){STRIX_A8_WINDOW_PROJECT(16U,false,true);}else if(count==2U){STRIX_A8_WINDOW_PROJECT(2U,false,true);}else{STRIX_A8_WINDOW_PROJECT(4U,false,true);}}
-    else {if(step16){STRIX_A8_WINDOW_PROJECT(16U,true,true);}else if(count==2U){STRIX_A8_WINDOW_PROJECT(2U,true,true);}else{STRIX_A8_WINDOW_PROJECT(4U,true,true);}}
-#undef STRIX_A8_WINDOW_PROJECT
-    hip_check(hipGetLastError(),"A8 window shared gate/up projection");
-    if(!a8)return;
-    const auto* down=reinterpret_cast<const unsigned char*>(window.down_weights.address);
-    const dim3 down_grid(request.shape.hidden/64U,count*request.shape.top_k);
-#define STRIX_A8_WINDOW_DOWN(R,Q51) \
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_window<R,Q51>),down_grid,dim3(256),0,stream,down,p.rows,p.csr, \
-        count,request.shape.hidden,request.shape.rows)
-    // Opt-in R16 stages a whole expert batch; all other unions retain the R8 batch cap.
-    if(window.down_type==gsq_a8::type_iq4_nl){
-        const auto iq_down=[&]<unsigned R>(){STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_window_iq<gsq_a8::type_iq4_nl,R>),down_grid,dim3(256),0,
-            stream,down,p.rows,p.csr,count,request.shape.hidden,request.shape.rows);};
-        if(step16)iq_down.template operator()<16U>();else if(count==2U)iq_down.template operator()<2U>();else if(count==4U)iq_down.template operator()<4U>();
-        else iq_down.template operator()<8U>();
-    }
-    else if(window.down_type==42U){
-        const auto q20_down=[&]<unsigned R>(){STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_window_q20<R>),down_grid,dim3(256),0,stream,
-            down,p.rows,p.csr,count,request.shape.hidden,request.shape.rows);};
-        if(step16)q20_down.template operator()<16U>();else if(count==2U)q20_down.template operator()<2U>();else if(count==4U)q20_down.template operator()<4U>();
-        else q20_down.template operator()<8U>();
-    }
-    else if(window.down_type==7U){if(step16){STRIX_A8_WINDOW_DOWN(16U,true);}else if(count==2U){STRIX_A8_WINDOW_DOWN(2U,true);}else if(count==4U){STRIX_A8_WINDOW_DOWN(4U,true);}else{STRIX_A8_WINDOW_DOWN(8U,true);}}
-    else {if(step16){STRIX_A8_WINDOW_DOWN(16U,false);}else if(count==2U){STRIX_A8_WINDOW_DOWN(2U,false);}else if(count==4U){STRIX_A8_WINDOW_DOWN(4U,false);}else{STRIX_A8_WINDOW_DOWN(8U,false);}}
-#undef STRIX_A8_WINDOW_DOWN
-    hip_check(hipGetLastError(),"A8 window shared integer down");
+        const auto project=[&]<bool Q5,bool A8,unsigned Chunk>() {
+            by_width([&]<unsigned G>() {
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_window<G,Q5,A8,Chunk,View>),project_grid,dim3(256),0,stream,
+                    gate,up,view,p.csr,count,request.shape.hidden,request.shape.rows);
+            });
+        };
+        const auto iq_project=[&]<std::uint32_t T>() {
+            by_width([&]<unsigned G>() {
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_window_iq<T,G,View>),project_grid,dim3(256),0,stream,
+                    gate,up,view,p.csr,count,request.shape.hidden,request.shape.rows);
+            });
+        };
+        constexpr unsigned full_chunk=max_hidden/256U;
+        bool split=false;
+        if constexpr(!table_rows) split=step16 && r16_project_g!=16U;
+        if(request.gate_type==gsq_a8::type_iq2_s)iq_project.template operator()<gsq_a8::type_iq2_s>();
+        else if(request.gate_type==gsq_a8::type_iq3_xxs)iq_project.template operator()<gsq_a8::type_iq3_xxs>();
+        else if(request.gate_type==gsq_a8::type_iq3_s)iq_project.template operator()<gsq_a8::type_iq3_s>();
+        else if(request.gate_type==gsq_a8::type_iq4_xs)iq_project.template operator()<gsq_a8::type_iq4_xs>();
+        else if(q20)by_width([&]<unsigned G>() {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_window_q20<G,View>),project_grid,dim3(256),0,stream,
+                gate,up,view,p.csr,count,request.shape.hidden,request.shape.rows);
+        });
+        else if(split) {
+            if constexpr(!table_rows) {
+                const auto split_project=[&]<unsigned G,bool Q5,bool A8>() {
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_window_split<G,Q5,A8>),project_grid,dim3(256),0,stream,
+                        gate,up,view,p.csr,count,request.shape.hidden,request.shape.rows);
+                };
+                const auto split_width=[&]<unsigned G>() {
+                    if(!a8)split_project.template operator()<G,false,false>();
+                    else if(q5k)split_project.template operator()<G,true,true>();
+                    else split_project.template operator()<G,false,true>();
+                };
+                if(r16_project_g==8U)split_width.template operator()<8U>();
+                else split_width.template operator()<4U>();
+            }
+        }
+        else if(!a8)project.template operator()<false,false,full_chunk>();
+        else if(!q5k && half_chunk)project.template operator()<false,true,5U>();
+        else if(!q5k)project.template operator()<false,true,full_chunk>();
+        else project.template operator()<true,true,full_chunk>();
+        hip_check(hipGetLastError(),"A8 window shared gate/up projection");
+        if(!a8)return;
+        const auto* down=reinterpret_cast<const unsigned char*>(window.down_weights.address);
+        const dim3 down_grid(request.shape.hidden/64U,count*request.shape.top_k);
+        // Opt-in R16 stages a whole expert batch; all other unions retain the R8 batch cap.
+        if(window.down_type==gsq_a8::type_iq4_nl)by_batch([&]<unsigned R>() {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_window_iq<gsq_a8::type_iq4_nl,R,View>),down_grid,dim3(256),0,
+                stream,down,view,p.csr,count,request.shape.hidden,request.shape.rows);
+        });
+        else if(window.down_type==42U)by_batch([&]<unsigned R>() {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_window_q20<R,View>),down_grid,dim3(256),0,stream,
+                down,view,p.csr,count,request.shape.hidden,request.shape.rows);
+        });
+        else if(window.down_type==7U)by_batch([&]<unsigned R>() {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_window<R,true,View>),down_grid,dim3(256),0,stream,down,view,p.csr,
+                count,request.shape.hidden,request.shape.rows);
+        });
+        else by_batch([&]<unsigned R>() {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_window<R,false,View>),down_grid,dim3(256),0,stream,down,view,p.csr,
+                count,request.shape.hidden,request.shape.rows);
+        });
+        hip_check(hipGetLastError(),"A8 window shared integer down");
+    };
+    if(wide)launch(table);else launch(p.narrow(count));
 }
 PrefillKernelForm prefill_kernel_form(const Request& request,unsigned down_type,int form) {
     const auto& shape=request.shape;
@@ -3230,13 +3353,15 @@ void preflight(const Request& request,std::span<const Bindings> rows,const q51_k
     (void)prepare(request,rows,workspace,stream);
 }
 void enqueue(const Request& request,std::span<const Bindings> rows,const q51_known_rows::Workspace& workspace,hipStream_t stream) {
+    if(rows.size()>max_union_rows)throw std::invalid_argument("A8 CSR gate/up admission takes at most 32 rows");
     const auto p=prepare(request,rows,workspace,stream);hip_check(hipPeekAtLastError(),"A8 CSR gate/up stale launch error");
-    STRIX_HIP_LAUNCH(Rdna3Layout, admit_csr<<<1,1,0,stream>>>(p.rows,p.csr,static_cast<unsigned>(rows.size()),request.shape.experts,request.shape.top_k));
+    const auto narrow=p.narrow(static_cast<unsigned>(rows.size()));
+    STRIX_HIP_LAUNCH(Rdna3Layout, admit_csr<<<1,1,0,stream>>>(narrow,p.csr,static_cast<unsigned>(rows.size()),request.shape.experts,request.shape.top_k));
     hip_check(hipGetLastError(),"A8 CSR gate/up device CSR admission");
 #define STRIX_A8_CSR_PROJECT(R) \
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_csr<R>),dim3(request.shape.rows/32U,static_cast<unsigned>(rows.size())*request.shape.top_k), \
         dim3(256),0,stream,reinterpret_cast<const unsigned char*>(rows.front().gate.address), \
-        reinterpret_cast<const unsigned char*>(rows.front().up.address),p.rows,p.csr,request.shape.hidden,request.shape.rows)
+        reinterpret_cast<const unsigned char*>(rows.front().up.address),narrow,p.csr,request.shape.hidden,request.shape.rows)
     if(rows.size()==2U){STRIX_A8_CSR_PROJECT(2);}
     else if(rows.size()==4U){STRIX_A8_CSR_PROJECT(4);}
     else {STRIX_A8_CSR_PROJECT(8);}

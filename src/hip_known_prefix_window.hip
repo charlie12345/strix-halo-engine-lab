@@ -466,7 +466,7 @@ struct HipKnownPrefixWindow::Impl {
             prefill->logical_rows, prefill->logical_rows, prefill_csr_bytes);
         prefill_routed_workspace = {{execution_identity(), full.base, full.bytes, full.generation}, std::move(owner)};
     }
-    // The CSR workspace of a wide cohort union of 9..32 rows enqueued on this owner's stream.
+    // The CSR workspace of a wide cohort union of 9..128 rows enqueued on this owner's stream.
     const q51_known_rows::Workspace& cohort_union(std::uint32_t rows) {
         auto& slot = cohort_union_workspace[rows];
         if (slot.owner) return slot;
@@ -2162,7 +2162,8 @@ struct HipKnownPrefixWindow::Impl {
         }
         return true;
     }
-    // Wide cohort steps (one launch for the rows of every chunk, 9..32 rows, per-row arithmetic as in the chunk)
+    // Wide cohort steps (the rows of every chunk in one pass, 9 rows up to the width band's joint rows: 32 for
+    // <= 16 sessions, 128 for 64; per-row arithmetic as in the chunk)
     // are the default: cohort_step_rows() is 16 unless STRIX_COHORT_AUTO=0 or STRIX_COHORT_STEP_ROWS says otherwise.
     // With 8-row steps, STRIX_COHORT_WIDE=gdn,qsa,head,moe,combine,inject,router,hyper,shared (comma list, or
     // "all") still selects families; the list is resolved once.
@@ -2200,7 +2201,8 @@ struct HipKnownPrefixWindow::Impl {
         if (mode == KnownWindowStepMode::routed_expert_union) return round_union;
         // Sessions above the launchers' segment tables would throw mid-cohort (the 9-session stall): such a step
         // runs per chunk instead.
-        if (total < 9U || total > kCohortOperatorMaxRows || members.size() > kCohortOperatorMaxSessions) return false;
+        if (members.size() > kCohortOperatorMaxSessions || total < 9U ||
+            total > cohort_width_limits(members.size()).joint_rows) return false;
         static const bool joint=strix::envcfg::flag("STRIX_MTP_BATCH_JOINT", false);
         switch (mode) {
         case KnownWindowStepMode::moe_route_rows:
@@ -2221,7 +2223,7 @@ struct HipKnownPrefixWindow::Impl {
             for(const auto& m:members) if(!m.impl->shared_for(m.run->step_rows(i)).dense_a8_projections) return false;
             return true;
         case KnownWindowStepMode::gdn_deferred_rows:
-            // 16 / 32 rows: dense A8 projections only (gdn_row_span_cohort_enqueue).
+            // 16 / 32-row tiles: dense A8 projections only (gdn_row_span_cohort_enqueue).
             for (const auto& m : members) if (!m.impl->gdn_row_span_config.gdn.dense_a8_projections) return false;
             return cohort_wide_enabled("gdn");
         case KnownWindowStepMode::lm_head_rows: return cohort_wide_enabled("head");
@@ -2260,7 +2262,7 @@ struct HipKnownPrefixWindow::Impl {
             windows[k] = {rows, m.active_rows ? m.active_rows : rows};
             total += rows;
         }
-        if (!moe_core::decode_cohort_union_rows(total, kCohortOperatorMaxRows) ||
+        if (!moe_core::decode_cohort_union_rows(total, cohort_width_limits(members.size()).joint_rows) ||
             (!exact && total <= 8U && chunks <= 1U)) return {};
         return serve::plan_cohort_row_order(std::span(windows).first(members.size()));
     }
@@ -2508,7 +2510,7 @@ struct HipKnownPrefixWindow::Impl {
                 row_counts.push_back(rows);
             }
             const auto ranges = serve::plan_cohort_operator_tiles(sizes, row_counts, members.size(),
-                kCohortOperatorMaxRows);
+                cohort_width_limits(members.size()).joint_rows);
             split.reserve(ranges.size());
             for (const auto& range : ranges)
                 split.push_back({range.first_chunk, range.first_chunk + range.chunks,

@@ -13,8 +13,13 @@
 namespace strix {
 // Native operator tiles have their own physical limits. A wide forward runs
 // several tiles per operator while keeping every session window intact.
-inline constexpr std::uint32_t kCohortOperatorMaxSessions = 16U;
-inline constexpr std::uint32_t kCohortOperatorMaxRows = 32U;
+// The narrow band (<= 16 sessions / 32 rows) keeps its launch shapes; the
+// operators accept the full logical band (64 sessions / 128 rows) as row tiles
+// of the same kernels, so a C64 round runs as one wide pass.
+inline constexpr std::uint32_t kCohortNarrowSessions = 16U;
+inline constexpr std::uint32_t kCohortNarrowRows = 32U;
+inline constexpr std::uint32_t kCohortOperatorMaxSessions = 64U;
+inline constexpr std::uint32_t kCohortOperatorMaxRows = 128U;
 
 struct CohortWidthLimits {
     std::uint32_t max_sessions;
@@ -24,9 +29,9 @@ struct CohortWidthLimits {
 };
 
 inline constexpr std::array<CohortWidthLimits, 3> kCohortWidthLimits{{
-    {kCohortOperatorMaxSessions, 16U, kCohortOperatorMaxRows, 0U},
+    {kCohortNarrowSessions, 16U, kCohortNarrowRows, 0U},
     {32U, 32U, 64U, 4U},
-    {64U, 64U, 128U, 4U},
+    {kCohortOperatorMaxSessions, 64U, kCohortOperatorMaxRows, 4U},
 }};
 
 // Widths outside the extended bands keep the legacy configuration.
@@ -49,16 +54,23 @@ struct CohortRowLaunch {
     std::size_t offset = 0;
     std::size_t rows = 0;
 };
-// For 0..32 rows; zero-row entries are unused. Split only if >=2 pad rows are saved to amortize extra launches.
-constexpr std::array<CohortRowLaunch, 3> cohort_row_split(std::size_t count) {
-    if (count > kCohortOperatorMaxRows) throw std::invalid_argument("cohort row split requires 0..32 rows");
-    std::array<CohortRowLaunch, 3> plan{};
-    if (count == 15U || count == 31U) {
-        plan[0] = {0U, count + 1U};
-        return plan;
-    }
+// For 0..128 rows; zero-row entries are unused. Up to 32 rows: split only if >=2 pad rows are saved to amortize
+// extra launches. Above 32 rows, full 32-row launches come first and the tail follows the same rule.
+inline constexpr std::size_t kCohortRowSplitMax = 6U;
+constexpr std::array<CohortRowLaunch, kCohortRowSplitMax> cohort_row_split(std::size_t count) {
+    if (count > kCohortOperatorMaxRows) throw std::invalid_argument("cohort row split requires 0..128 rows");
+    std::array<CohortRowLaunch, kCohortRowSplitMax> plan{};
     std::size_t offset = 0;
     std::size_t launch = 0;
+    while (count > kCohortNarrowRows) {
+        plan[launch++] = {offset, kCohortNarrowRows};
+        offset += kCohortNarrowRows;
+        count -= kCohortNarrowRows;
+    }
+    if (count == 15U || count == 31U) {
+        plan[launch] = {offset, count + 1U};
+        return plan;
+    }
     while (count != 0U) {
         const auto rows = count >= 32U ? 32U : count >= 16U ? 16U : count >= 8U ? 8U : count;
         plan[launch++] = {offset, rows};

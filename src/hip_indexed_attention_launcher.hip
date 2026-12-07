@@ -39,6 +39,7 @@
 #endif
 #include "strix/moe_q4k_a8_contract.hpp"
 #include "strix/known_window_cohort.hpp"
+#include "strix/cohort_step_plan.hpp"
 #include "strix/hip_ggml_weight_formats.hpp"
 #include "strix/hip_indexed_attention_launcher.hpp"
 #include "hip_q8_rows_gemv.hpp"
@@ -8482,8 +8483,11 @@ struct QsaCohortPrepared {
     std::vector<unsigned> first;
     std::size_t count = 0;
 };
+// Rows of one cohort tile: the widest state-free projection form and the merged part 2 table (kQsa2Rows).
+constexpr std::size_t kQsaCohortTileRows = kCohortNarrowRows;
 QsaCohortPrepared prepare_qsa_cohort(std::span<const HipQsaCohortSegment> segments) {
     if (segments.size() < 2U) throw std::invalid_argument("QSA cohort window requires two or more session segments");
+    if (segments.size() > kCohortOperatorMaxSessions) throw std::invalid_argument("QSA cohort window exceeds 64 session segments");
     // Reject mixed numerics before preparing any row or querying device state.
     for (const auto& segment : segments)
         if (!segment.config || !segments[0].config ||
@@ -8491,8 +8495,8 @@ QsaCohortPrepared prepare_qsa_cohort(std::span<const HipQsaCohortSegment> segmen
             throw std::invalid_argument("QSA cohort rotary identity differs");
     QsaCohortPrepared out;
     for (const auto& segment : segments) {
-        if (!segment.config || out.count + segment.rows.size() > 32U)
-            throw std::invalid_argument("QSA cohort window segments exceed 32 rows");
+        if (!segment.config || out.count + segment.rows.size() > kCohortOperatorMaxRows)
+            throw std::invalid_argument("QSA cohort window segments exceed 128 rows");
         // Every session segment passes the complete single-session admission.
         qsa_rows_dispatch(segment.rows.size(), [&](auto rows) {
             out.segments.emplace_back(prepare_qsa_known_rows<decltype(rows)::value>(segment.rows, *segment.config, {}));
@@ -8500,17 +8504,18 @@ QsaCohortPrepared prepare_qsa_cohort(std::span<const HipQsaCohortSegment> segmen
         out.first.push_back(static_cast<unsigned>(out.count));
         out.count += segment.rows.size();
     }
-    if (out.count != 4U && out.count != 8U && (out.count < 9U || out.count > 32U))
-        throw std::invalid_argument("QSA cohort window requires 4, 8 or 9..32 rows in total");
-    // The pre-quantized slot path can pad to 16 / 32 rows. The exact
-    // projection path uses full tiles and retains the window score schedule.
+    // Above 32 rows the cohort runs as tiles of whole sessions (qsa_cohort_tiles), each padded to 4 / 8 / 16 / 32 rows.
+    if (out.count != 4U && out.count != 8U && (out.count < 9U || out.count > kCohortOperatorMaxRows))
+        throw std::invalid_argument("QSA cohort window requires 4, 8 or 9..128 rows in total");
+    // More than 8 rows: dense A8 with a Q8_0 output projection only (the pre-quantized slot path; per row the
+    // arithmetic of the 1..8-row forms), padded to 16 / 32 rows for the projections.
     if (out.count > 8U) {
         const auto& p0 = std::visit([](const auto& p) -> const PreparedIndexedLaunch& { return p.row[0]; }, out.segments[0]);
         const auto& config = *segments[0].config;
         const bool exact = known_window_exact_batch_enabled() && !config.dense_a8_projections &&
             !config.dense_f16_prefill && !config.dense_trellis_projections && (out.count == 16U || out.count == 32U);
         if (!exact && (!config.dense_a8_projections || p0.tensors.out.manifest->ggml_type != 8U))
-            throw std::invalid_argument("QSA cohort window of 16 or 32 rows requires dense A8 and a Q8_0 output projection");
+            throw std::invalid_argument("QSA cohort window of 16 or 32-row tiles requires dense A8 and a Q8_0 output projection");
     }
     const auto& c0 = *segments[0].config;
     const auto& a = std::visit([](const auto& p) -> const PreparedIndexedLaunch& { return p.row[0]; }, out.segments[0]);
@@ -8585,17 +8590,19 @@ QsaKnownRows<Rows> qsa_cohort_rows(const QsaCohortPrepared& prepared) {
 void indexed_attention_known_window_cohort_preflight(std::span<const HipQsaCohortSegment> segments) {
     static_cast<void>(prepare_qsa_cohort(segments));
 }
-void indexed_attention_known_window_cohort_launch(std::span<const HipQsaCohortSegment> segments) {
-    const auto prepared = prepare_qsa_cohort(segments);
+namespace {
+// One cohort tile (at most 32 rows of whole sessions): parts 1 and 4 once for its rows, part 2 per session or merged.
+void enqueue_qsa_cohort_tile(const QsaCohortPrepared& prepared, std::span<const HipQsaCohortSegment> segments) {
     const auto& config = *segments[0].config;
     const bool exact = prepared.count > 8U && !config.dense_a8_projections;
 #if defined(STRIX_HAS_EXPERIMENTAL_DENSE_TRELLIS)
     HipDenseTrellisScope arithmetic(config.dense_trellis_projections);
 #endif
     const auto slot = exact ? q8_rows::DenseA8Slot{} : q8_rows::dense_a8_slot(0U);
+    // A tile of a wider cohort may hold 2..7 rows; it pads to the 4 / 8-row form like 9..15 rows pad to 16.
     const auto merged = [&](unsigned part) {
-        if (prepared.count == 4U) enqueue_qsa_known_rows<4U>(qsa_cohort_rows<4U>(prepared), config, part, nullptr, 0U, &slot);
-        else if (prepared.count == 8U) enqueue_qsa_known_rows<8U>(qsa_cohort_rows<8U>(prepared), config, part, nullptr, 0U, &slot);
+        if (prepared.count <= 4U) enqueue_qsa_known_rows<4U>(qsa_cohort_rows<4U>(prepared), config, part, nullptr, 0U, &slot);
+        else if (prepared.count <= 8U) enqueue_qsa_known_rows<8U>(qsa_cohort_rows<8U>(prepared), config, part, nullptr, 0U, &slot);
         else if (prepared.count <= 16U) enqueue_qsa_known_rows<16U>(qsa_cohort_rows<16U>(prepared), config, part, nullptr, 0U, &slot);
         else enqueue_qsa_known_rows<32U>(qsa_cohort_rows<32U>(prepared), config, part, nullptr, 0U, &slot);
     };
@@ -8635,8 +8642,8 @@ void indexed_attention_known_window_cohort_launch(std::span<const HipQsaCohortSe
             }, prepared.segments[s]);
     };
     const auto all_rows = [&](unsigned subparts) {
-        if (prepared.count == 4U) enqueue_qsa_known_rows<4U>(qsa_cohort_rows<4U>(prepared), config, 2U, nullptr, 0U, &slot, 0U, subparts);
-        else if (prepared.count == 8U) enqueue_qsa_known_rows<8U>(qsa_cohort_rows<8U>(prepared), config, 2U, nullptr, 0U, &slot, 0U, subparts);
+        if (prepared.count <= 4U) enqueue_qsa_known_rows<4U>(qsa_cohort_rows<4U>(prepared), config, 2U, nullptr, 0U, &slot, 0U, subparts);
+        else if (prepared.count <= 8U) enqueue_qsa_known_rows<8U>(qsa_cohort_rows<8U>(prepared), config, 2U, nullptr, 0U, &slot, 0U, subparts);
         else if (prepared.count <= 16U) enqueue_qsa_known_rows<16U>(qsa_cohort_rows<16U>(prepared), config, 2U, nullptr, 0U, &slot, 0U, subparts);
         else enqueue_qsa_known_rows<32U>(qsa_cohort_rows<32U>(prepared), config, 2U, nullptr, 0U, &slot, 0U, subparts);
     };
@@ -8684,6 +8691,29 @@ void indexed_attention_known_window_cohort_launch(std::span<const HipQsaCohortSe
                 pools[s]->valid = std::min(pools[s]->valid, static_cast<std::uint32_t>(p.position[0] / p.selection[0].ratio));
             }, prepared.segments[s]);
     merged(4U);
+}
+} // namespace
+void indexed_attention_known_window_cohort_launch(std::span<const HipQsaCohortSegment> segments) {
+    const auto prepared = prepare_qsa_cohort(segments);
+#if defined(STRIX_HAS_EXPERIMENTAL_DENSE_TRELLIS)
+    HipDenseTrellisScope arithmetic(segments[0].config->dense_trellis_projections);
+#endif
+    if (prepared.count <= kQsaCohortTileRows) return enqueue_qsa_cohort_tile(prepared, segments);
+    // Wider cohorts: consecutive tiles of whole sessions of at most 32 rows, each the narrow-band cohort above
+    // (sessions own disjoint state, and every row keeps the per-row arithmetic of its projection form).
+    for (std::size_t begin = 0; begin < prepared.segments.size();) {
+        QsaCohortPrepared tile;
+        auto end = begin;
+        for (; end < prepared.segments.size(); ++end) {
+            const auto rows = segments[end].rows.size();
+            if (tile.count + rows > kQsaCohortTileRows) break;
+            tile.segments.push_back(prepared.segments[end]);
+            tile.first.push_back(static_cast<unsigned>(tile.count));
+            tile.count += rows;
+        }
+        enqueue_qsa_cohort_tile(tile, segments.subspan(begin, end - begin));
+        begin = end;
+    }
 }
 
 

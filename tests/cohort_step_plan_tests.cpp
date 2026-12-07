@@ -34,7 +34,8 @@ void check_row_splits() {
         bool unused = false;
         for (std::size_t i = 0; i < plan.size(); ++i) {
             const auto& launch = plan[i];
-            if (count >= 9U && count <= 31U) require(launch.rows == expected[count - 9U][i]);
+            if (i >= 3U) require(launch.rows == 0U);  // the narrow band never needs the wide entries
+            else if (count >= 9U && count <= 31U) require(launch.rows == expected[count - 9U][i]);
             else require(launch.rows == (i == 0U ? count : 0U));
             if (launch.rows == 0U) {
                 unused = true;
@@ -47,8 +48,27 @@ void check_row_splits() {
         }
         require(total == count + (count == 15U || count == 31U ? 1U : 0U));
     }
+    // 33..128 rows: full 32-row launches, then the narrow rule on the tail (incl. its 15/31 pad).
+    for (std::size_t count = 33U; count <= 128U; ++count) {
+        const auto plan = strix::cohort_row_split(count);
+        const auto full = (count - 1U) / 32U;
+        const auto tail = strix::cohort_row_split(count - full * 32U);
+        std::size_t total = 0;
+        for (std::size_t i = 0; i < plan.size(); ++i) {
+            if (i < full) require(plan[i].offset == i * 32U && plan[i].rows == 32U);
+            else if (i - full < 3U) require(plan[i].rows == tail[i - full].rows &&
+                (plan[i].rows == 0U || plan[i].offset == full * 32U + tail[i - full].offset));
+            else require(plan[i].rows == 0U);
+            total += plan[i].rows;
+        }
+        const auto rest = count - full * 32U;
+        require(total == count + (rest == 15U || rest == 31U ? 1U : 0U) && total <= 128U);
+    }
+    static_assert(strix::cohort_row_split(127U)[3].offset == 96U && strix::cohort_row_split(127U)[3].rows == 32U);
+    static_assert(strix::cohort_row_split(126U)[5].offset == 120U && strix::cohort_row_split(126U)[5].rows == 6U);
+    require(strix::cohort_row_split(33U)[1].offset == 32U && strix::cohort_row_split(33U)[1].rows == 1U);
     bool rejected = false;
-    try { static_cast<void>(strix::cohort_row_split(33U)); }
+    try { static_cast<void>(strix::cohort_row_split(129U)); }
     catch (const std::invalid_argument&) { rejected = true; }
     require(rejected);
 }

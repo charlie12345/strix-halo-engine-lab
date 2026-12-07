@@ -4,6 +4,7 @@
 #include "strix/spec/mtp/hip_mtp_stage_gate.hpp"
 #include "strix/hip_launch_context.hpp"
 #include "strix/hip_runtime_launchers.hpp"
+#include "strix/cohort_step_plan.hpp"
 
 #include "strix/dispatch_resources.hpp"
 #include "strix/rows_launch_registry.hpp"
@@ -160,7 +161,7 @@ template <typename Storage>
 __device__ __forceinline__ void combine_element(const Storage* shared, const Storage* routed, Storage* output) {
     store_activation(output, qpf2k_add(load_activation(shared), load_activation(routed)));
 }
-// Windows of 2/4/8 rows; cohorts of several sessions' windows up to 32 rows (inject cohort launches).
+// Windows of 2/4/8 rows; cohort launches take up to 32 rows per argument block (pieces of a 128-row cohort).
 constexpr std::uint32_t kElementwiseMaxRows = 32;
 struct ElementwiseRowsArgs {
     const void* first[kElementwiseMaxRows];
@@ -1643,17 +1644,35 @@ void moe_combine_known_window_rows_preflight(std::span<const ExecutionDispatchCo
     static_cast<void>(prepare_combine_rows(rows, config));
 }
 namespace {
-// The inject (or MoE-combine) rows of several sessions' windows (each segment admitted as its own window) as
-// one argument block; no row may write what a row of another segment reads or writes.
-ElementwiseRowsArgs prepare_elementwise_cohort_rows(std::span<const std::span<const ExecutionDispatchContext>> segments,
-    const HipElementwiseLauncherConfig& config, std::uint32_t& count, bool inject) {
-    ElementwiseRowsArgs all{};
-    count = 0;
+// The inject (or MoE-combine) rows of several sessions' windows (each segment admitted as its own window), up to
+// kCohortOperatorMaxRows rows; no row may write what a row of another segment reads or writes. The kernel argument
+// block holds kElementwiseMaxRows rows (a 128-row block would pass the 4 KB kernel-argument limit), so the rows
+// launch as consecutive pieces of at most 32 rows in one pass; each row's element arithmetic is unchanged and a
+// cohort of up to 32 rows is still one launch with the same grid.
+constexpr std::uint32_t kElementwiseCohortMaxRows = kCohortOperatorMaxRows;
+struct ElementwiseCohortRows {
+    std::array<const void*, kElementwiseCohortMaxRows> first{}, second{};
+    std::array<const float*, kElementwiseCohortMaxRows> weights{};
+    std::array<void*, kElementwiseCohortMaxRows> output{};
+    std::uint32_t count = 0;
+    ElementwiseRowsArgs piece(std::uint32_t base, std::uint32_t n) const {
+        ElementwiseRowsArgs args{};
+        for (std::uint32_t r = 0; r < n; ++r) {
+            args.first[r] = first[base + r]; args.second[r] = second[base + r];
+            args.weights[r] = weights[base + r]; args.output[r] = output[base + r];
+        }
+        return args;
+    }
+};
+ElementwiseCohortRows prepare_elementwise_cohort_rows(std::span<const std::span<const ExecutionDispatchContext>> segments,
+    const HipElementwiseLauncherConfig& config, bool inject) {
+    ElementwiseCohortRows all{};
+    auto& count = all.count;
     struct Range { std::uintptr_t low, high; };
     const auto hidden = checked_mul(config.hidden_size, activation_bytes(config));
     const auto expanded = inject ? checked_mul(hidden, config.hc_count) : hidden;
     for (const auto& segment : segments) {
-        if (count + segment.size() > kElementwiseMaxRows) throw std::invalid_argument("known-window elementwise cohort exceeds 32 rows");
+        if (count + segment.size() > kElementwiseCohortMaxRows) throw std::invalid_argument("known-window elementwise cohort exceeds 128 rows");
         const auto args = inject ? prepare_inject_rows(segment, config) : prepare_combine_rows(segment, config);
         for (std::size_t r = 0; r < segment.size(); ++r, ++count) {
             all.first[count] = args.first[r]; all.second[count] = args.second[r];
@@ -1675,26 +1694,34 @@ ElementwiseRowsArgs prepare_elementwise_cohort_rows(std::span<const std::span<co
 } // namespace
 void inject_known_window_cohort_rows_launch(std::span<const std::span<const ExecutionDispatchContext>> segments,
     const HipElementwiseLauncherConfig& config) {
-    std::uint32_t count = 0;
-    const auto args = prepare_elementwise_cohort_rows(segments, config, count, true);
-    const dim3 grid(prepare_1d_blocks(checked_mul(config.hidden_size, config.hc_count)), count);
-    if (config.activation == HipActivationStorage::bf16)
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(inject_rows_kernel<std::uint16_t>), grid, dim3(256U), 0,
-            elementwise_rows_stream(), args, config.hidden_size, config.hc_count);
-    else hipLaunchKernelGGL(HIP_KERNEL_NAME(inject_rows_kernel<float>), grid, dim3(256U), 0,
-            elementwise_rows_stream(), args, config.hidden_size, config.hc_count);
+    const auto all = prepare_elementwise_cohort_rows(segments, config, true);
+    const auto blocks = prepare_1d_blocks(checked_mul(config.hidden_size, config.hc_count));
+    for (std::uint32_t base = 0; base < all.count; base += kElementwiseMaxRows) {
+        const auto n = std::min(kElementwiseMaxRows, all.count - base);
+        const auto args = all.piece(base, n);
+        const dim3 grid(blocks, n);
+        if (config.activation == HipActivationStorage::bf16)
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(inject_rows_kernel<std::uint16_t>), grid, dim3(256U), 0,
+                elementwise_rows_stream(), args, config.hidden_size, config.hc_count);
+        else hipLaunchKernelGGL(HIP_KERNEL_NAME(inject_rows_kernel<float>), grid, dim3(256U), 0,
+                elementwise_rows_stream(), args, config.hidden_size, config.hc_count);
+    }
     check_hip(hipGetLastError(), "known-window inject cohort rows launch");
 }
 void moe_combine_known_window_cohort_rows_launch(std::span<const std::span<const ExecutionDispatchContext>> segments,
     const HipElementwiseLauncherConfig& config) {
-    std::uint32_t count = 0;
-    const auto args = prepare_elementwise_cohort_rows(segments, config, count, false);
-    const dim3 grid(prepare_1d_blocks(config.hidden_size), count);
-    if (config.activation == HipActivationStorage::bf16)
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(combine_rows_kernel<std::uint16_t>), grid, dim3(256U), 0,
-            elementwise_rows_stream(), args, config.hidden_size);
-    else hipLaunchKernelGGL(HIP_KERNEL_NAME(combine_rows_kernel<float>), grid, dim3(256U), 0,
-            elementwise_rows_stream(), args, config.hidden_size);
+    const auto all = prepare_elementwise_cohort_rows(segments, config, false);
+    const auto blocks = prepare_1d_blocks(config.hidden_size);
+    for (std::uint32_t base = 0; base < all.count; base += kElementwiseMaxRows) {
+        const auto n = std::min(kElementwiseMaxRows, all.count - base);
+        const auto args = all.piece(base, n);
+        const dim3 grid(blocks, n);
+        if (config.activation == HipActivationStorage::bf16)
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(combine_rows_kernel<std::uint16_t>), grid, dim3(256U), 0,
+                elementwise_rows_stream(), args, config.hidden_size);
+        else hipLaunchKernelGGL(HIP_KERNEL_NAME(combine_rows_kernel<float>), grid, dim3(256U), 0,
+                elementwise_rows_stream(), args, config.hidden_size);
+    }
     check_hip(hipGetLastError(), "known-window MoE-combine cohort rows launch");
 }
 void moe_combine_known_window_rows_launch(std::span<const ExecutionDispatchContext> rows,

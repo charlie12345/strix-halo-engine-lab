@@ -79,7 +79,21 @@ struct RouterCohortRowsArgs {
     std::uint32_t* indices[32];float* weights[32];std::uint32_t count=0;
     std::uint64_t tile_hidden=0,tile_workspace=0,tile_indices=0,tile_weights=0;
 };
+// Wide cohort (33..128 rows): the logits and the selection each take only the views they read, so each table
+// stays under the kernel-argument limit. Logits: blockIdx.y selects the 32-row tile (lane = row of the tile).
+struct RouterWideLogitsArgs {
+    const void* hidden[kCohortOperatorMaxRows];float* workspace[kCohortOperatorMaxRows];std::uint32_t count=0;
+};
+struct RouterWideSelectArgs {
+    float* workspace[kCohortOperatorMaxRows];
+    std::uint32_t* indices[kCohortOperatorMaxRows];float* weights[kCohortOperatorMaxRows];
+    std::uint64_t tile_hidden=0,tile_workspace=0,tile_indices=0,tile_weights=0;
+};
+static_assert(sizeof(RouterWideLogitsArgs)<=4096U && sizeof(RouterWideSelectArgs)<=4096U);
 template<typename Pointer> __device__ __forceinline__ Pointer route_tiled(Pointer pointer,std::uint64_t,const RouterCohortRowsArgs&) {
+    return pointer;
+}
+template<typename Pointer> __device__ __forceinline__ Pointer route_tiled(Pointer pointer,std::uint64_t,const RouterWideSelectArgs&) {
     return pointer;
 }
 template <typename Pointer> __device__ __forceinline__ Pointer route_tiled(Pointer pointer, std::uint64_t, const RouterRowsArgs&) {
@@ -952,8 +966,11 @@ __global__ void __launch_bounds__(256) wave_rows_moe_route_logits_kernel(Args ro
     const auto expert = static_cast<std::uint32_t>(blockIdx.x) * 8U + wave;
     if (expert >= expert_count) return;
     const float* __restrict__ coefficients = weights + static_cast<std::uint64_t>(expert) * hidden_size;
-    const auto active=[&] {if constexpr(Rows==32U) return rows.count;else return Rows;}();
-    const auto* hidden = static_cast<const Activation*>(rows.hidden[lane < active ? lane : 0U]);
+    // Wide cohort args: 32-row tile blockIdx.y (first row 0 otherwise, so the narrow forms are unchanged).
+    constexpr bool wide=std::is_same_v<Args,RouterWideLogitsArgs>;
+    const auto first=[&] {if constexpr(wide) return static_cast<std::uint32_t>(blockIdx.y)*32U;else return 0U;}();
+    const auto active=[&] {if constexpr(wide) return rows.count-first;else if constexpr(Rows==32U) return rows.count;else return Rows;}();
+    const auto* hidden = static_cast<const Activation*>(rows.hidden[first + (lane < active ? lane : 0U)]);
     float sum = 0.0F;
     for (std::uint32_t feature = 0; feature < hidden_size; feature += kWaveRowsChunk) {
         float input[kWaveRowsChunk];
@@ -972,7 +989,7 @@ __global__ void __launch_bounds__(256) wave_rows_moe_route_logits_kernel(Args ro
         for (std::uint32_t k = 0; k < kWaveRowsChunk; ++k)
             sum = __builtin_fmaf(input[k], coefficients[feature + k], sum);
     }
-    if (lane < active) rows.workspace[lane][expert] = sum;
+    if (lane < active) rows.workspace[first + lane][expert] = sum;
 }
 // F32 weights, every lane busy: a wave covers 32 / Rows experts x Rows rows and
 // lane (expert, row) runs that pair's serial chain (fused, ascending from
@@ -2204,13 +2221,44 @@ void moe_route_known_window_cohort_launch(std::span<const std::span<const Execut
     const HipMoeRouteLauncherConfig& config) {
     if(segments.size()<2U || segments.size()>kCohortOperatorMaxSessions || config.hidden_size%kWaveRowsChunk || !config.wave_topk)
         throw std::invalid_argument("wide router cohort geometry or topology differs");
-    RouterCohortRowsArgs args{};
     const auto lead=prepare_router_rows(segments[0],config);
     if(lead.kind!=RouterWeightKind::f32) throw std::invalid_argument("wide router cohort requires F32 weights");
-    for(const auto segment:segments) {
-        const auto p=prepare_router_rows(segment,config);
-        if(args.count+p.rows>32U || p.kind!=lead.kind || p.tensor->address!=lead.tensor->address)
+    // Every row's views in segment order (each segment passes the complete window admission).
+    std::array<PreparedRouterRows,kCohortOperatorMaxSessions> prepared{};
+    std::uint32_t total=0;
+    for(std::size_t k=0;k<segments.size();++k) {
+        prepared[k]=k ? prepare_router_rows(segments[k],config) : lead;
+        const auto& p=prepared[k];
+        if(total+p.rows>kCohortOperatorMaxRows || p.kind!=lead.kind || p.tensor->address!=lead.tensor->address)
             throw std::invalid_argument("wide router cohort rows or weights differ");
+        total+=p.rows;
+    }
+    if(total>kCohortNarrowRows) {
+        // 33..128 rows: one logits launch over 32-row tiles (grid.y; the router matrix streams once per launch)
+        // and one selection launch, each row's arithmetic that of the 32-row form.
+        RouterWideLogitsArgs logits{};RouterWideSelectArgs select{};
+        for(std::size_t k=0;k<segments.size();++k)
+            for(std::uint32_t r=0;r<prepared[k].rows;++r,++logits.count) {
+                const auto& v=prepared[k].args;
+                logits.hidden[logits.count]=v.hidden[r];logits.workspace[logits.count]=v.workspace[r];
+                select.workspace[logits.count]=v.workspace[r];select.indices[logits.count]=v.indices[r];select.weights[logits.count]=v.weights[r];
+            }
+        const auto run=[&]<typename Activation>() {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(wave_rows_moe_route_logits_kernel<Activation,32U,RouterWideLogitsArgs>),
+                dim3((config.expert_count+7U)/8U,(logits.count+31U)/32U),dim3(256U),0,hip_execution_stream(),logits,
+                reinterpret_cast<const float*>(lead.tensor->address),config.hidden_size,config.expert_count);
+        };
+        if(config.activation==HipActivationStorage::bf16) run.template operator()<std::uint16_t>();else run.template operator()<float>();
+        check_hip(hipGetLastError(),"wide router cohort logits launch");
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_moe_route_select_kernel<RouterSelect::wave,RouterWideSelectArgs>),
+            dim3(logits.count),dim3(kThreads),0,hip_execution_stream(),select,config.expert_count,config.top_k,config.normalize_selected);
+        check_hip(hipGetLastError(),"wide router cohort select launch");
+        tap_routes(segments[0].front().layer.value_or(0xFFFFFFFFU),config.top_k,select.indices,select.weights,logits.count,1U,0U,0U);
+        return;
+    }
+    RouterCohortRowsArgs args{};
+    for(std::size_t k=0;k<segments.size();++k) {
+        const auto& p=prepared[k];
         for(std::uint32_t r=0;r<p.rows;++r,++args.count) {
             args.hidden[args.count]=p.args.hidden[r];args.workspace[args.count]=p.args.workspace[r];
             args.indices[args.count]=p.args.indices[r];args.weights[args.count]=p.args.weights[r];

@@ -202,9 +202,10 @@ std::uint32_t mtp_serve_joint_group_lanes(std::uint64_t cycle) noexcept {
         try {
             const char* raw=envcfg::text("STRIX_SERVE_JOINT_GROUP_LANES");
             if(raw && std::string_view(raw)=="ab") return 0U;
-            // Default 16: above the lane bound one group (one weight read) takes up to 16 requests. Same token ids
-            // as 8 per request; 9 lanes 171.8 against 211.8 ms per cycle (joint16 receipt, 16-nov). The earlier
-            // 9-lane stall was the wide launchers' eight-session tables (kCohortOperatorMaxSessions). 8 = old form.
+            // Default kMtpJointGroupLanesMax (64): above the lane bound one group (one weight read, one verify pass)
+            // takes every request of the round up to 64. Same token ids as 8 per request; 9 lanes 171.8 against
+            // 211.8 ms per cycle (joint16 receipt, 16-nov). Rounds of up to 16 requests group exactly as with the
+            // former default 16. The earlier 9-lane stall was the wide launchers' session tables. 8 = old form.
             return envcfg::number<std::uint32_t>("STRIX_SERVE_JOINT_GROUP_LANES",kMtpJointGroupLanesMax,8U,kMtpJointGroupLanesMax);
         } catch(...) {return kMtpJointGroupLanesMax;}}();
     return lanes?lanes:(cycle&1U)?8U:kMtpJointGroupLanesMax;
@@ -369,7 +370,7 @@ std::vector<std::uint32_t> MtpBatchWindowController::budget_rows(std::span<const
     // Above the lane bound the plan is fixed (no search), so a group may hold up to kMtpJointGroupLanesMax requests.
     const std::size_t most=q.size()>mtp_serve_row_budget_max_lanes()?kMtpJointGroupLanesMax:8U;
     if(q.empty() || q.size()>most || budget<2U*q.size())
-        throw std::invalid_argument("joint MTP windows require 1..8 requests (16 above the lane bound) and two physical rows each");
+        throw std::invalid_argument("joint MTP windows require 1..8 requests (64 above the lane bound) and two physical rows each");
     for(const auto& r:q) if(r.limit!=2U && r.limit!=4U && r.limit!=8U)
         throw std::invalid_argument("joint MTP window limit must be an admitted owner");
     if(measured_plans(q.size())) {

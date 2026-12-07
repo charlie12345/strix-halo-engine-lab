@@ -5530,16 +5530,27 @@ void hyper_mix_known_window_cohort_launch(std::span<const std::span<const Execut
     if(segments.size()<2U || segments.size()>kCohortOperatorMaxSessions || !config.splitk_projection || !config.lane_chain_output)
         throw std::invalid_argument("wide HC cohort requires split-K and lane-chain output");
     auto lead=prepare_hyper_rows(segments[0],config);
-    HyperCohortRows rows{};
-    std::uint32_t count=0;
+    // Every session is admitted before any launch.
+    std::vector<PreparedHyperRows> prepared;
+    prepared.reserve(segments.size());
+    std::uint32_t total=0;
     for(const auto segment:segments) {
-        const auto p=prepare_hyper_rows(segment,config);
-        if(count+p.count>32U || p.first.down_runtime->address!=lead.first.down_runtime->address ||
+        const auto& p=prepared.emplace_back(prepare_hyper_rows(segment,config));
+        total+=p.count;
+        if(total>kCohortOperatorMaxRows || p.first.down_runtime->address!=lead.first.down_runtime->address ||
             p.first.up_runtime->address!=lead.first.up_runtime->address ||
             p.first.norm_runtime->address!=lead.first.norm_runtime->address ||
             (p.first.inject_runtime?p.first.inject_runtime->address:0U)!=
                 (lead.first.inject_runtime?lead.first.inject_runtime->address:0U))
             throw std::invalid_argument("wide HC cohort rows or weights differ");
+    }
+    // The row table is a by-value kernel argument of hyper_row_capacity<HyperCohortRows> (32) rows: a wider cohort
+    // runs consecutive launches of whole sessions of at most 32 rows (every row is independent; same kernels).
+    constexpr std::uint32_t capacity=hyper_row_capacity<HyperCohortRows>;
+    HyperCohortRows rows{};
+    std::uint32_t count=0;
+    for(const auto& p:prepared) {
+        if(count+p.count>capacity) { lead.count=count; launch_hyper_rows(lead,rows,config,1U); rows={}; count=0; }
         for(std::uint32_t r=0;r<p.count;++r,++count) {
             rows.input[count]=p.rows.input[r];rows.output[count]=p.rows.output[r];
             rows.normalized[count]=p.rows.normalized[r];rows.low[count]=p.rows.low[r];rows.injection[count]=p.rows.injection[r];

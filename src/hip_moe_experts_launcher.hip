@@ -2482,16 +2482,30 @@ void enqueue(Shape shape, const Bindings& bindings, Mode mode, hipStream_t strea
 namespace strix {
 namespace {
 #ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
-// Window unions of 2/4/8 rows; cohort unions of several sessions' windows of 16 or 32 rows.
+// Window unions of 2/4/8 rows; cohort unions of several sessions' windows of 16 or 32 rows take their row
+// tables by value. A wide cohort union (up to 128 rows) keeps them as pointer columns in the union workspace
+// (q51_known_rows::ScratchLayout::tables), which the same kernels index like the by-value table.
 constexpr std::uint32_t kKnownMoeMaxRows = moe_q4k_a8::known_rows::max_union_rows;
-struct KnownMoeRowsDevice {
-    const float* intermediates[kKnownMoeMaxRows]{};
-    const std::uint32_t* routes[kKnownMoeMaxRows]{};
-    const float* route_weights[kKnownMoeMaxRows]{};
-    std::uint32_t* status[kKnownMoeMaxRows]{};
-    float* rawdots[kKnownMoeMaxRows]{};
-    float* accumulation[kKnownMoeMaxRows]{};
-    std::uint16_t* output[kKnownMoeMaxRows]{};
+constexpr std::uint32_t kKnownMoeWideRows = moe_q4k_a8::known_rows::max_cohort_union_rows;
+template <std::uint32_t N> struct KnownMoeRowPointers {
+    const float* intermediates[N]{};
+    const std::uint32_t* routes[N]{};
+    const float* route_weights[N]{};
+    std::uint32_t* status[N]{};
+    float* rawdots[N]{};
+    float* accumulation[N]{};
+    std::uint16_t* output[N]{};
+};
+struct KnownMoeRowsDevice : KnownMoeRowPointers<kKnownMoeMaxRows> {};
+using KnownMoeRowsHost = KnownMoeRowPointers<kKnownMoeWideRows>;
+struct KnownMoeRowsTable {
+    const float* const* intermediates{};
+    const std::uint32_t* const* routes{};
+    const float* const* route_weights{};
+    std::uint32_t* const* status{};
+    float* const* rawdots{};
+    float* const* accumulation{};
+    std::uint16_t* const* output{};
 };
 struct KnownMoeCsrDevice {
     std::uint32_t* header; // union status, touched count, batch count
@@ -2638,7 +2652,8 @@ __global__ __launch_bounds__(256) void known_moe_q51_union_down_kernel(KnownMoeR
 
 // Incumbent ordered merge and BF16 finite scan for every row in one launch.
 // header[0] already holds every pre-merge status (down kernel block (0,0)).
-__global__ void known_moe_rows_merge_kernel(KnownMoeRowsDevice view, KnownMoeCsrDevice csr,
+template <class View = KnownMoeRowsDevice>
+__global__ void known_moe_rows_merge_kernel(View view, KnownMoeCsrDevice csr,
     std::uint32_t hidden_size, std::uint32_t experts, std::uint32_t top_k) {
     const auto row = blockIdx.y;
     if (csr.header[0] || *view.status[row]) return;
@@ -2660,7 +2675,8 @@ __global__ void known_moe_rows_merge_kernel(KnownMoeRowsDevice view, KnownMoeCsr
 // All-row commit admission, summary status and D1 publication in row order.
 // After a route/quantizer failure (bits 1|2|4, nothing projected) the summary
 // is the planner's fail-closed form: no touched experts, batches or histograms.
-__global__ void known_moe_rows_commit_kernel(KnownMoeRowsDevice view, KnownMoeCsrDevice csr,
+template <class View = KnownMoeRowsDevice>
+__global__ void known_moe_rows_commit_kernel(View view, KnownMoeCsrDevice csr,
     std::uint32_t row_count, std::uint32_t hidden_size, std::uint32_t* record) {
     std::uint32_t failure = csr.header[0];
     for (std::uint32_t r = 0; r < row_count; ++r) failure |= *view.status[r];
@@ -2681,13 +2697,19 @@ __global__ void known_moe_rows_commit_kernel(KnownMoeRowsDevice view, KnownMoeCs
 // separate combine launch would read it) in the combine's output row. The sum is operand-pinned to
 // combine_rows_kernel's v_add_f32 shared, routed (src0 shared), so two NaN operands keep the shared payload
 // there too; the commit store and the reload are the commit kernel's BF16 transform.
-struct KnownMoeCombineDevice {
-    const std::uint16_t* shared[kKnownMoeMaxRows]{};
-    std::uint16_t* combined[kKnownMoeMaxRows]{};
+template <std::uint32_t N> struct KnownMoeCombinePointers {
+    const std::uint16_t* shared[N]{};
+    std::uint16_t* combined[N]{};
 };
-template <bool Combine>
-__global__ void known_moe_rows_commit_combine_kernel(KnownMoeRowsDevice view, KnownMoeCsrDevice csr,
-    std::uint32_t row_count, std::uint32_t hidden_size, std::uint32_t* record, KnownMoeCombineDevice combine) {
+struct KnownMoeCombineDevice : KnownMoeCombinePointers<kKnownMoeMaxRows> {};
+using KnownMoeCombineHost = KnownMoeCombinePointers<kKnownMoeWideRows>;
+struct KnownMoeCombineTable {
+    const std::uint16_t* const* shared{};
+    std::uint16_t* const* combined{};
+};
+template <bool Combine, class View = KnownMoeRowsDevice, class CombineView = KnownMoeCombineDevice>
+__global__ void known_moe_rows_commit_combine_kernel(View view, KnownMoeCsrDevice csr,
+    std::uint32_t row_count, std::uint32_t hidden_size, std::uint32_t* record, CombineView combine) {
     std::uint32_t failure = csr.header[0];
     for (std::uint32_t r = 0; r < row_count; ++r) failure |= *view.status[r];
     if (blockIdx.x == 0U && blockIdx.y == 0U && threadIdx.x == 0U) {
@@ -2709,12 +2731,24 @@ __global__ void known_moe_rows_commit_combine_kernel(KnownMoeRowsDevice view, Kn
 }
 
 struct KnownMoeRowsPrepared {
-    std::array<PreparedMoeExperts, kKnownMoeMaxRows> rows{};
-    std::array<moe_q4k_a8::Bindings, kKnownMoeMaxRows> quantized_bindings{};
-    std::array<moe_q4k_a8::DownBindings, kKnownMoeMaxRows> a8_down{};
+    // Sized to the call's row count: a 128-row union table on every narrow window would cost ~150 KB of stack.
+    std::vector<PreparedMoeExperts> rows;
+    std::vector<moe_q4k_a8::Bindings> quantized_bindings;
+    std::vector<moe_q4k_a8::DownBindings> a8_down;
     q51_known_rows::Workspace workspace;
-    KnownMoeRowsDevice device;
+    KnownMoeRowsHost device;
     KnownMoeCsrDevice csr{};
+    // The by-value kernel table of a union of up to kKnownMoeMaxRows rows.
+    KnownMoeRowsDevice narrow(std::uint32_t count) const {
+        if (count > kKnownMoeMaxRows) throw std::logic_error("known-window routed rows table exceeds the by-value rows");
+        KnownMoeRowsDevice out;
+        for (std::uint32_t r = 0; r < count; ++r) {
+            out.intermediates[r] = device.intermediates[r]; out.routes[r] = device.routes[r];
+            out.route_weights[r] = device.route_weights[r]; out.status[r] = device.status[r]; out.rawdots[r] = device.rawdots[r];
+            out.accumulation[r] = device.accumulation[r]; out.output[r] = device.output[r];
+        }
+        return out;
+    }
 };
 struct KnownMoeRange { std::uintptr_t address; std::uint64_t bytes; };
 void known_moe_range(KnownMoeRange r) {
@@ -2737,9 +2771,9 @@ KnownMoeRowsPrepared prepare_known_moe_rows(std::span<const ExecutionDispatchCon
     const HipMoeExpertsLauncherConfig& config, const q51_known_rows::Workspace& extra, bool striped_weights = false) {
     // Other row counts are A8 cohort unions across several windows.
     if (rows.size() != 2U && rows.size() != 4U && rows.size() != 8U &&
-        !(moe_core::decode_cohort_union_rows(rows.size(), kKnownMoeMaxRows) && known_window_cohort_active() &&
+        !(moe_core::decode_cohort_union_rows(rows.size(), kKnownMoeWideRows) && known_window_cohort_active() &&
           (config.a8_down_q51 || config.a8_down_q80)))
-        throw std::invalid_argument("known-window routed rows require R2/R4/R8 or an A8 cohort union (4..32 rows)");
+        throw std::invalid_argument("known-window routed rows require R2/R4/R8 or an A8 cohort union (4..128 rows)");
     const auto layout = q51_known_rows::scratch_layout(static_cast<std::uint32_t>(rows.size()),
         config.expert_count, config.top_k);
     validate_config(config);
@@ -2780,8 +2814,11 @@ KnownMoeRowsPrepared prepare_known_moe_rows(std::span<const ExecutionDispatchCon
         moe_q4k_a8::validate_a8_down_content(first.resources->model_weights->model_content_identity);
     }
     KnownMoeRowsPrepared out;
-    std::array<KnownMoeRange, 2U * kKnownMoeMaxRows> writes{};
-    std::array<KnownMoeRange, 3U * kKnownMoeMaxRows> reads{};
+    out.rows.resize(rows.size());
+    out.quantized_bindings.resize(rows.size());
+    out.a8_down.resize(rows.size());
+    std::array<KnownMoeRange, 2U * kKnownMoeWideRows> writes{};
+    std::array<KnownMoeRange, 3U * kKnownMoeWideRows> reads{};
     for (std::size_t r = 0; r < rows.size(); ++r) {
         const auto& row = rows[r];
         // Per session segment (the whole window outside a cohort): one scratch arena, state and
@@ -2876,11 +2913,24 @@ KnownMoeRowsPrepared prepare_known_moe_rows(std::span<const ExecutionDispatchCon
     for (const auto& row : rows) disjoint(csr_range, {row.resources->scratch->arena_base, row.resources->scratch->arena_bytes});
     const auto& d1 = current_hip_launch_context()->deferred_moe_status;
     disjoint(csr_range, {d1.arena_base, d1.arena_bytes});
-    if (!striped_weights) for (const auto& weight : first.resources->model_weights->tensors) {
-        if (!weight.address || !weight.bytes) continue;
-        known_moe_range({weight.address, weight.bytes});
-        disjoint(csr_range, {weight.address, weight.bytes});
-        for (std::size_t w = 0; w < 2U*rows.size(); ++w) disjoint(writes[w], {weight.address, weight.bytes});
+    // Sorted sweeps over the row views (a 128-row union has 256 writable and 384 read-only views).
+    const auto bytes_of = [](std::span<const KnownMoeRange> ranges) {
+        std::vector<moe_q4k_a8::DeviceBytes> out;
+        out.reserve(ranges.size());
+        for (const auto r : ranges) out.push_back({r.address, r.bytes});
+        return out;
+    };
+    const auto writable = bytes_of(std::span<const KnownMoeRange>(writes.data(), 2U * rows.size()));
+    if (!striped_weights) {
+        std::vector<moe_q4k_a8::DeviceBytes> weights;
+        for (const auto& weight : first.resources->model_weights->tensors) {
+            if (!weight.address || !weight.bytes) continue;
+            known_moe_range({weight.address, weight.bytes});
+            disjoint(csr_range, {weight.address, weight.bytes});
+            weights.push_back({weight.address, weight.bytes});
+        }
+        if (moe_q4k_a8::known_rows::ranges_overlap(writable, weights))
+            throw std::invalid_argument("known-window routed rows writable owner aliases storage");
     }
     for (std::size_t r = 0; r < rows.size(); ++r) {
         if (!known_window_segment_start(rows, r)) continue;
@@ -2889,11 +2939,12 @@ KnownMoeRowsPrepared prepare_known_moe_rows(std::span<const ExecutionDispatchCon
                 if (s.bytes) { disjoint(csr_range,s); for (std::size_t w=0;w<2U*rows.size();++w) disjoint(writes[w],s); }
         }
     }
-    for (std::size_t w = 0; w < 2U*rows.size(); ++w) {
-        disjoint(writes[w], {d1.arena_base,d1.arena_bytes});
-        for (std::size_t r = 0; r < 3U*rows.size(); ++r) disjoint(writes[w], reads[r]);
-        for (std::size_t other = 0; other < w; ++other) disjoint(writes[w], writes[other]);
-    }
+    for (std::size_t w = 0; w < 2U*rows.size(); ++w) disjoint(writes[w], {d1.arena_base,d1.arena_bytes});
+    // Every read view is range-checked as the former pairwise disjoint() did (null, empty or wrapping views refused).
+    for (std::size_t r = 0; r < 3U * rows.size(); ++r) known_moe_range(reads[r]);
+    if (moe_q4k_a8::known_rows::ranges_overlap(writable, bytes_of(std::span<const KnownMoeRange>(reads.data(), 3U * rows.size()))) ||
+        moe_q4k_a8::known_rows::ranges_alias(writable))
+        throw std::invalid_argument("known-window routed rows writable owner aliases storage");
     const auto ptr = [&](std::uint64_t offset) { return reinterpret_cast<std::uint32_t*>(extra.memory.arena_base+offset); };
     out.csr = {ptr(layout.header),ptr(layout.offsets),ptr(layout.touched),ptr(layout.rows),ptr(layout.slots),
         ptr(layout.batch_experts),ptr(layout.batch_begins)};
@@ -2907,7 +2958,7 @@ KnownMoeRowsPrepared prepare_known_moe_rows(std::span<const ExecutionDispatchCon
 // routed output is zero (shared expert only); the caller never accepts them.
 void known_moe_rows_enqueue(std::span<const ExecutionDispatchContext> rows,
     const HipMoeExpertsLauncherConfig& config, const KnownMoeRowsPrepared& p,
-    const KnownMoeCombineDevice* combine = nullptr, const std::function<void()>* before_commit = nullptr,
+    const KnownMoeCombineHost* combine = nullptr, const std::function<void()>* before_commit = nullptr,
     std::uint32_t active = 0) {
     const auto stream = hip_execution_stream();
     const auto count = static_cast<std::uint32_t>(rows.size());
@@ -2929,25 +2980,62 @@ void known_moe_rows_enqueue(std::span<const ExecutionDispatchContext> rows,
     moe_q4k_a8::known_rows::enqueue_window(first.request,
         std::span<const moe_q4k_a8::Bindings>(p.quantized_bindings.data(), count), p.workspace, window, stream, active);
     const auto weights = reinterpret_cast<const void*>(p.rows[0].tensors.down.runtime->address);
+    const bool wide = count > kKnownMoeMaxRows;
     if (!first.a8_down_request) {
+    // Float profile: windows only (a cohort union, so every wide one, is A8).
+    if (wide) throw std::invalid_argument("known-window routed rows float profile takes at most 32 rows");
     constexpr unsigned down_group = 2U, down_outputs = 4U;
     STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(known_moe_q51_union_down_kernel<down_group, down_outputs>),
         dim3(config.hidden_size / (8U * down_outputs) * (count / down_group), count * config.top_k), dim3(256), 0, stream,
-        p.device, p.csr, count, weights, config.intermediate_size, config.hidden_size);
+        p.narrow(count), p.csr, count, weights, config.intermediate_size, config.hidden_size);
     check_hip(hipGetLastError(), "known-window routed rows shared-decode Q5_1 down");
     }
-    STRIX_HIP_LAUNCH_GGL(Wave32, known_moe_rows_merge_kernel, dim3((config.hidden_size + 255U) / 256U, active), dim3(256), 0, stream,
-        p.device, p.csr, config.hidden_size, config.expert_count, config.top_k);
-    check_hip(hipGetLastError(), "known-window routed rows ordered merge");
-    if (combine) {
-        if (before_commit && *before_commit) (*before_commit)();
-        STRIX_HIP_LAUNCH_GGL(Wave32, known_moe_rows_commit_combine_kernel<true>, dim3((config.hidden_size + 255U) / 256U, count), dim3(256), 0,
-            stream, p.device, p.csr, count, config.hidden_size, hip_deferred_moe_status(), *combine);
-        check_hip(hipGetLastError(), "known-window routed rows output commit + MoE combine");
+    const auto finish = [&]<class View, class CombineView>(const View& view, const CombineView* combined) {
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(known_moe_rows_merge_kernel<View>), dim3((config.hidden_size + 255U) / 256U, active),
+            dim3(256), 0, stream, view, p.csr, config.hidden_size, config.expert_count, config.top_k);
+        check_hip(hipGetLastError(), "known-window routed rows ordered merge");
+        if (combined) {
+            if (before_commit && *before_commit) (*before_commit)();
+            STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(known_moe_rows_commit_combine_kernel<true, View, CombineView>),
+                dim3((config.hidden_size + 255U) / 256U, count), dim3(256), 0,
+                stream, view, p.csr, count, config.hidden_size, hip_deferred_moe_status(), *combined);
+            check_hip(hipGetLastError(), "known-window routed rows output commit + MoE combine");
+        } else {
+            STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(known_moe_rows_commit_kernel<View>), dim3((config.hidden_size + 255U) / 256U, count),
+                dim3(256), 0, stream, view, p.csr, count, config.hidden_size, hip_deferred_moe_status());
+            check_hip(hipGetLastError(), "known-window routed rows output commit");
+        }
+    };
+    if (!wide) {
+        KnownMoeCombineDevice narrow_combine{};
+        if (combine)
+            for (std::uint32_t r = 0; r < count; ++r) { narrow_combine.shared[r] = combine->shared[r]; narrow_combine.combined[r] = combine->combined[r]; }
+        finish(p.narrow(count), combine ? &narrow_combine : nullptr);
     } else {
-        STRIX_HIP_LAUNCH_GGL(Wave32, known_moe_rows_commit_kernel, dim3((config.hidden_size + 255U) / 256U, count), dim3(256), 0, stream,
-            p.device, p.csr, count, config.hidden_size, hip_deferred_moe_status());
-        check_hip(hipGetLastError(), "known-window routed rows output commit");
+        // The launcher's columns of the union workspace table (the window's own columns precede them).
+        namespace kr = moe_q4k_a8::known_rows;
+        const auto layout = q51_known_rows::scratch_layout(count, config.expert_count, config.top_k);
+        if (!layout.tables) throw std::logic_error("known-window wide routed rows have no row table region");
+        constexpr std::uint32_t columns = 9U;
+        static_assert(kr::column_launcher + columns <= q51_known_rows::row_table_columns);
+        std::vector<std::uint64_t> host(static_cast<std::size_t>(columns) * count);
+        const auto put = [&](std::uint32_t c, std::uint32_t r, const void* pointer) {
+            host[static_cast<std::size_t>(c) * count + r] = reinterpret_cast<std::uintptr_t>(pointer);
+        };
+        for (std::uint32_t r = 0; r < count; ++r) {
+            put(0U, r, p.device.intermediates[r]); put(1U, r, p.device.routes[r]); put(2U, r, p.device.route_weights[r]);
+            put(3U, r, p.device.status[r]); put(4U, r, p.device.rawdots[r]); put(5U, r, p.device.accumulation[r]);
+            put(6U, r, p.device.output[r]);
+            if (combine) { put(7U, r, combine->shared[r]); put(8U, r, combine->combined[r]); }
+        }
+        const auto base = p.workspace.memory.arena_base + layout.tables + static_cast<std::uint64_t>(kr::column_launcher) * count * 8U;
+        kr::upload_row_table(base, host.data(), host.size() * sizeof(std::uint64_t), stream);
+        const auto column = [&]<class T>(std::uint32_t c) { return reinterpret_cast<T* const*>(base + static_cast<std::uint64_t>(c) * count * 8U); };
+        const KnownMoeRowsTable table{column.template operator()<const float>(0U), column.template operator()<const std::uint32_t>(1U),
+            column.template operator()<const float>(2U), column.template operator()<std::uint32_t>(3U), column.template operator()<float>(4U),
+            column.template operator()<float>(5U), column.template operator()<std::uint16_t>(6U)};
+        const KnownMoeCombineTable combine_table{column.template operator()<const std::uint16_t>(7U), column.template operator()<std::uint16_t>(8U)};
+        finish(table, combine ? &combine_table : nullptr);
     }
     if (config.q4k_a8_stats) {
         auto& stats = *config.q4k_a8_stats;
@@ -3974,7 +4062,7 @@ bool moe_experts_known_window_rows_launch_combined(std::span<const ExecutionDisp
     const auto at=[](const void* x){return reinterpret_cast<std::uintptr_t>(x);};
     const std::uint64_t row_bytes=static_cast<std::uint64_t>(config.hidden_size)*2U;
     const auto overlap=[](std::uintptr_t a,std::uint64_t an,std::uintptr_t b,std::uint64_t bn){return a<b+bn && b<a+an;};
-    KnownMoeCombineDevice combine{};
+    KnownMoeCombineHost combine{};
     for (std::uint32_t t=0;t<count;++t) {
         // The combine reads this step's routed output rows; outputs are BF16 rows.
         if (combine_routed[t]!=prepared.device.output[t]) return decline("the combine does not read the routed output");
@@ -4102,7 +4190,7 @@ std::array<double, 2> known_moe_commit_combine_selftest(std::uint32_t rows, std:
     };
     const auto off = arm(device[0]), on = arm(device[1]);
     const dim3 grid((hidden + 255U) / 256U, rows);
-    STRIX_HIP_LAUNCH_GGL(Wave32, known_moe_rows_commit_kernel, grid, dim3(256), 0, nullptr, off.view, off.csr, rows, hidden, off.record);
+    STRIX_HIP_LAUNCH_GGL(Wave32, known_moe_rows_commit_kernel<>, grid, dim3(256), 0, nullptr, off.view, off.csr, rows, hidden, off.record);
     check_hip(hipGetLastError(), "commit + combine self-test commit");
     moe_combine_known_window_testing_launch(off.views, hidden);   // no launch scope: the null stream, as the kernels above
     STRIX_HIP_LAUNCH_GGL(Wave32, known_moe_rows_commit_combine_kernel<true>, grid, dim3(256), 0, nullptr, on.view, on.csr, rows, hidden, on.record,

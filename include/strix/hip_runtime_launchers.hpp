@@ -113,7 +113,8 @@ bool moe_combine_known_prefill_rows_views(std::span<const ExecutionDispatchConte
 void moe_combine_known_window_rows_preflight(std::span<const ExecutionDispatchContext> rows,
     const HipElementwiseLauncherConfig& config);
 // The inject rows of several sessions' windows (segments of 2/4/8 rows, each admitted as its window; up to
-// 32 rows) in one launch: every row's elements exactly as its own window's launch.
+// 128 rows, kCohortOperatorMaxRows) in one pass of launches of at most 32 rows: every row's elements exactly as its
+// own window's launch.
 void inject_known_window_cohort_rows_launch(std::span<const std::span<const ExecutionDispatchContext>> segments,
     const HipElementwiseLauncherConfig& config);
 // The same for the MoE-combine rows (shared + routed per row).

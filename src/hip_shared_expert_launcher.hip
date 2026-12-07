@@ -2543,51 +2543,102 @@ void* shared_cohort_padding(hipStream_t stream,std::uint64_t bytes) {
     }
     return b.memory;
 }
+// One cohort row: its addresses as each phase derives them (gate/up and down use the lead segment's strides,
+// the activation/scalar kernel its own segment's strides, exactly as the per-segment form did).
+struct SharedCohortRow {
+    std::uint64_t input, workspace, output, act_input, act_workspace;
+};
+// Rows of one launch tile: 4 and 8 exact, 9..16 and 17..32 padded to 16 / 32.
+template <class Body> void shared_cohort_by_rows(std::size_t rows, Body&& body) {
+    if (rows == 4U) body.template operator()<4U>();
+    else if (rows == 8U) body.template operator()<8U>();
+    else if (rows <= 16U) body.template operator()<16U>();
+    else body.template operator()<32U>();
+}
 template <unsigned Rows>
+void known_shared_cohort_gate_up(std::span<const SharedCohortRow> rows, const KnownSharedR2Views& lead, hipStream_t stream,
+    const HipSharedExpertLauncherConfig& config) {
+    const auto& s = lead.shape;
+    const auto& weights = lead.weights;
+    SharedExpertGateAndUpRowsSite<Rows> site{};
+    site.segments = q8_rows::segments({{reinterpret_cast<const void*>(weights.gate_q8.address), s.intermediate},
+        {reinterpret_cast<const void*>(weights.up_q8.address), s.intermediate}});
+    site.segments.types[0] = q8_rows::segment_type(weights.gate_type);
+    site.segments.types[1] = q8_rows::segment_type(weights.up_type);
+    site.width = s.hidden; site.outputs = 2U * s.intermediate;
+    unsigned row = 0;
+    for (const auto& r : rows) {
+        site.input[row] = reinterpret_cast<const void*>(r.input);
+        site.output[row++] = reinterpret_cast<float*>(r.workspace);
+    }
+    if constexpr(Rows>8U) if(row<Rows) {
+        auto* sink=static_cast<float*>(shared_cohort_padding(stream,static_cast<std::uint64_t>(Rows-row)*2U*s.intermediate*sizeof(float)));
+        for(auto r=row;r<Rows;++r) {site.input[r]=site.input[0];site.output[r]=sink+static_cast<std::uint64_t>(r-row)*2U*s.intermediate;}
+    }
+    // The first kernel follows a cross-stream wait, so it keeps its barrier.
+    q8_rows::launch(site, config.dense_a8_projections, stream, false);
+    check_hip(hipGetLastError(), "known-window cohort shared gate/up launch");
+}
+template <unsigned Rows>
+void known_shared_cohort_down(std::span<const SharedCohortRow> rows, const KnownSharedR2Views& lead, hipStream_t stream,
+    const HipSharedExpertLauncherConfig& config) {
+    const auto& s = lead.shape;
+    SharedDownRowsSite<Rows> site{};
+    site.segments = q8_rows::segments({{reinterpret_cast<const void*>(lead.weights.down_q8.address), s.hidden}});
+    site.segments.types[0] = q8_rows::segment_type(lead.weights.down_type);
+    site.width = s.intermediate; site.outputs = s.hidden;
+    unsigned row = 0;
+    for (const auto& r : rows) {
+        site.input[row] = reinterpret_cast<const void*>(r.workspace);
+        site.gate[row] = reinterpret_cast<const float*>(r.workspace) + s.intermediate;
+        site.output[row++] = reinterpret_cast<std::uint16_t*>(r.output);
+    }
+    if constexpr(Rows>8U) if(row<Rows) {
+        auto* sink=static_cast<std::uint16_t*>(shared_cohort_padding(stream,static_cast<std::uint64_t>(Rows-row)*s.hidden*sizeof(std::uint16_t)));
+        for(auto r=row;r<Rows;++r) {site.input[r]=site.input[0];site.gate[r]=site.gate[0];site.output[r]=sink+static_cast<std::uint64_t>(r-row)*s.hidden;}
+    }
+    q8_rows::launch(site, config.dense_a8_projections, stream);
+    check_hip(hipGetLastError(), "known-window cohort shared down launch");
+}
+// The rows of every session. Up to kCohortNarrowRows rows run as one tile (the narrow band's launches); a wider
+// cohort runs full 32-row tiles plus the tail tile, each projection's tiles back to back (its weights stay in
+// cache), so every row keeps the arithmetic of a narrow tile.
 void known_shared_cohort_enqueue(std::span<const KnownSharedR2Views> segments, std::span<const unsigned> counts,
     hipStream_t stream, const HipSharedExpertLauncherConfig& config) {
-    const auto& s = segments[0].shape;
-    const auto& weights = segments[0].weights;
+    const auto& lead = segments[0];
+    const auto& s = lead.shape;
     const auto at = [](KnownSharedSpan span, std::uint64_t stride, unsigned r) { return span.address + r * stride; };
-    {
-        SharedExpertGateAndUpRowsSite<Rows> site{};
-        site.segments = q8_rows::segments({{reinterpret_cast<const void*>(weights.gate_q8.address), s.intermediate},
-            {reinterpret_cast<const void*>(weights.up_q8.address), s.intermediate}});
-        site.segments.types[0] = q8_rows::segment_type(weights.gate_type);
-        site.segments.types[1] = q8_rows::segment_type(weights.up_type);
-        site.width = s.hidden; site.outputs = 2U * s.intermediate;
-        unsigned row = 0;
-        for (std::size_t k = 0; k < segments.size(); ++k)
-            for (unsigned r = 0; r < counts[k]; ++r, ++row) {
-                site.input[row] = reinterpret_cast<const void*>(at(segments[k].input, s.input_stride_bytes, r));
-                site.output[row] = reinterpret_cast<float*>(at(segments[k].workspace, s.workspace_stride_bytes, r));
-            }
-        if constexpr(Rows>8U) if(row<Rows) {
-            auto* sink=static_cast<float*>(shared_cohort_padding(stream,static_cast<std::uint64_t>(Rows-row)*2U*s.intermediate*sizeof(float)));
-            for(auto r=row;r<Rows;++r) {site.input[r]=site.input[0];site.output[r]=sink+static_cast<std::uint64_t>(r-row)*2U*s.intermediate;}
-        }
-        // The first kernel follows a cross-stream wait, so it keeps its barrier.
-        q8_rows::launch(site, config.dense_a8_projections, stream, false);
-        check_hip(hipGetLastError(), "known-window cohort shared gate/up launch");
-    }
-    // One launch for the rows of every session (STRIX_COHORT_SHARED_ACT_MERGED=0: one launch per session;
-    // in-process A/B: STRIX_COHORT_AB_OFF=sharedact).
+    std::array<SharedCohortRow, kCohortOperatorMaxRows> all{};
+    std::size_t total = 0;
+    for (std::size_t k = 0; k < segments.size(); ++k)
+        for (unsigned r = 0; r < counts[k]; ++r)
+            all[total++] = {at(segments[k].input, s.input_stride_bytes, r), at(segments[k].workspace, s.workspace_stride_bytes, r),
+                at(segments[k].output, s.output_stride_bytes, r), at(segments[k].input, segments[k].shape.input_stride_bytes, r),
+                at(segments[k].workspace, segments[k].shape.workspace_stride_bytes, r)};
+    const std::span<const SharedCohortRow> rows(all.data(), total);
+    const auto tiles = [&](auto&& body) {
+        for (std::size_t first = 0; first < total; first += kCohortNarrowRows)
+            body(rows.subspan(first, std::min<std::size_t>(kCohortNarrowRows, total - first)));
+    };
+    tiles([&](std::span<const SharedCohortRow> tile) {
+        shared_cohort_by_rows(tile.size(), [&]<unsigned Rows>() { known_shared_cohort_gate_up<Rows>(tile, lead, stream, config); });
+    });
+    // One launch per 32-row tile for the rows of every session (STRIX_COHORT_SHARED_ACT_MERGED=0: one launch per
+    // session; in-process A/B: STRIX_COHORT_AB_OFF=sharedact).
     static const bool merged_activation = strix::envcfg::flag("STRIX_COHORT_SHARED_ACT_MERGED", true);
-    unsigned activation_rows = 0;
-    for (std::size_t k = 0; k < segments.size(); ++k) activation_rows += counts[k];
-    if (merged_activation && activation_rows <= 32U && !known_window_cohort_feature_off("sharedact")) {
+    if (merged_activation && !known_window_cohort_feature_off("sharedact")) tiles([&](std::span<const SharedCohortRow> tile) {
         SharedActivationRowsSite site{};
         unsigned row = 0;
-        for (std::size_t k = 0; k < segments.size(); ++k)
-            for (unsigned r = 0; r < counts[k]; ++r, ++row) {
-                site.workspace[row] = at(segments[k].workspace, segments[k].shape.workspace_stride_bytes, r);
-                site.input[row] = at(segments[k].input, segments[k].shape.input_stride_bytes, r);
-            }
+        for (const auto& r : tile) {
+            site.workspace[row] = r.act_workspace;
+            site.input[row++] = r.act_input;
+        }
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, rows_shared_activation_scalar_site_kernel,
-            dim3((config.intermediate_size + kThreads - 1U) / kThreads, activation_rows), dim3(kThreads), 0, stream, site,
-            reinterpret_cast<const void*>(weights.shared_gate_f32.address), config.intermediate_size, config.hidden_size, shared_gate_serial_order());
+            dim3((config.intermediate_size + kThreads - 1U) / kThreads, row), dim3(kThreads), 0, stream, site,
+            reinterpret_cast<const void*>(lead.weights.shared_gate_f32.address), config.intermediate_size, config.hidden_size, shared_gate_serial_order());
         check_hip(hipGetLastError(), "known-window cohort shared activation/scalar rows launch");
-    } else for (std::size_t k = 0; k < segments.size(); ++k) {
+    });
+    else for (std::size_t k = 0; k < segments.size(); ++k) {
         const auto& views = segments[k];
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, rows_shared_activation_scalar_kernel, dim3((config.intermediate_size + kThreads - 1U) / kThreads, counts[k]),
             dim3(kThreads), 0, stream, views.workspace.address, views.shape.workspace_stride_bytes, views.input.address,
@@ -2595,26 +2646,9 @@ void known_shared_cohort_enqueue(std::span<const KnownSharedR2Views> segments, s
             config.intermediate_size, config.hidden_size, shared_gate_serial_order());
         check_hip(hipGetLastError(), "known-window cohort shared activation/scalar launch");
     }
-    {
-        SharedDownRowsSite<Rows> site{};
-        site.segments = q8_rows::segments({{reinterpret_cast<const void*>(weights.down_q8.address), s.hidden}});
-        site.segments.types[0] = q8_rows::segment_type(weights.down_type);
-        site.width = s.intermediate; site.outputs = s.hidden;
-        unsigned row = 0;
-        for (std::size_t k = 0; k < segments.size(); ++k)
-            for (unsigned r = 0; r < counts[k]; ++r, ++row) {
-                const auto workspace = at(segments[k].workspace, s.workspace_stride_bytes, r);
-                site.input[row] = reinterpret_cast<const void*>(workspace);
-                site.gate[row] = reinterpret_cast<const float*>(workspace) + s.intermediate;
-                site.output[row] = reinterpret_cast<std::uint16_t*>(at(segments[k].output, s.output_stride_bytes, r));
-            }
-        if constexpr(Rows>8U) if(row<Rows) {
-            auto* sink=static_cast<std::uint16_t*>(shared_cohort_padding(stream,static_cast<std::uint64_t>(Rows-row)*s.hidden*sizeof(std::uint16_t)));
-            for(auto r=row;r<Rows;++r) {site.input[r]=site.input[0];site.gate[r]=site.gate[0];site.output[r]=sink+static_cast<std::uint64_t>(r-row)*s.hidden;}
-        }
-        q8_rows::launch(site, config.dense_a8_projections, stream);
-        check_hip(hipGetLastError(), "known-window cohort shared down launch");
-    }
+    tiles([&](std::span<const SharedCohortRow> tile) {
+        shared_cohort_by_rows(tile.size(), [&]<unsigned Rows>() { known_shared_cohort_down<Rows>(tile, lead, stream, config); });
+    });
     if (config.prefetch_q8 && config.prefetch_stats)
         config.prefetch_stats->dispatched_projections.fetch_add(3U, std::memory_order_relaxed);
 }
@@ -2624,7 +2658,7 @@ void shared_expert_known_window_cohort_launch(std::span<const std::span<const Ex
     const HipSharedExpertLauncherConfig& config, void* raw_stream, std::uintptr_t workspace, std::uint64_t workspace_bytes) {
     const auto stream = static_cast<hipStream_t>(raw_stream);
     if (segments.size() < 2U || segments.size() > kCohortOperatorMaxSessions || !stream)
-        throw std::invalid_argument("known-window cohort shared rows require two to sixteen sessions and a stream");
+        throw std::invalid_argument("known-window cohort shared rows require two to sixty-four sessions and a stream");
     std::array<KnownSharedR2Views, kCohortOperatorMaxSessions> views{};
     std::array<unsigned, kCohortOperatorMaxSessions> counts{};
     unsigned total = 0;
@@ -2647,8 +2681,8 @@ void shared_expert_known_window_cohort_launch(std::span<const std::span<const Ex
         total += counts[k];
         workspace_extent += b.shape.workspace_stride_bytes * counts[k];
     }
-    if (total != 4U && total != 8U && (total<9U || total>32U))
-        throw std::invalid_argument("known-window cohort shared rows require 4, 8 or 9..32 rows");
+    if (total != 4U && total != 8U && (total<9U || total>kCohortOperatorMaxRows))
+        throw std::invalid_argument("known-window cohort shared rows require 4, 8 or 9..128 rows");
     if(total>8U && !config.dense_a8_projections)
         throw std::invalid_argument("wide shared cohort requires dense A8 arithmetic");
     require_known_shared_a8(total, config);
@@ -2672,10 +2706,7 @@ void shared_expert_known_window_cohort_launch(std::span<const std::span<const Ex
     check_hip(hipPeekAtLastError(), "known-window cohort shared rows stale launch error");
     const std::span<const KnownSharedR2Views> all(views.data(), segments.size());
     const std::span<const unsigned> sizes(counts.data(), segments.size());
-    if (total == 4U) known_shared_cohort_enqueue<4U>(all, sizes, stream, config);
-    else if(total==8U) known_shared_cohort_enqueue<8U>(all, sizes, stream, config);
-    else if(total<=16U) known_shared_cohort_enqueue<16U>(all, sizes, stream, config);
-    else known_shared_cohort_enqueue<32U>(all, sizes, stream, config);
+    known_shared_cohort_enqueue(all, sizes, stream, config);
 }
 } // namespace strix
 

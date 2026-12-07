@@ -10,6 +10,7 @@
 #include "strix/spec/mtp/hip_mtp_native_validation.hpp"
 #include "strix/hip_ggml_weight_formats.hpp"
 #include "strix/known_window_cohort.hpp"
+#include "strix/cohort_step_plan.hpp"
 #ifdef STRIX_BUILD_GDN_LM_WAVE8_DIAGNOSTIC
 #include "strix/hip_gdn_lm_wave8_diagnostic.hpp"
 #endif
@@ -583,9 +584,13 @@ void prefetch8_wave_q8_lm_head_kernel(
     }
 }
 
+// Kernel argument: one launch covers at most 16 rows (window or cohort piece); the table keeps
+// its 32 entries so every rows kernel's argument block is unchanged.
+inline constexpr std::uint32_t lm_head_rows_views_max = 32;
+static_assert(lm_head_cohort_max_rows == kCohortOperatorMaxRows, "the cohort head covers every cohort operator row");
 struct LmHeadRowsViews {
-    const std::uint16_t* input[lm_head_cohort_max_rows];
-    float* output[lm_head_cohort_max_rows];
+    const std::uint16_t* input[lm_head_rows_views_max];
+    float* output[lm_head_rows_views_max];
 };
 
 // Wave32 value of lane + Distance for the low lanes that consume it.
@@ -1622,7 +1627,19 @@ make_hip_lm_head_launcher(
 }
 
 namespace {
-struct PreparedLmHeadRows { LmHeadRowsViews views{}; const void* weights = nullptr; };
+// Host table of every cohort row (up to lm_head_cohort_max_rows); views holds the first
+// lm_head_rows_views_max rows (windows of up to eight rows launch from it directly).
+struct PreparedLmHeadRows {
+    LmHeadRowsViews views{};
+    std::array<const std::uint16_t*, lm_head_cohort_max_rows> input{};
+    std::array<float*, lm_head_cohort_max_rows> output{};
+    const void* weights = nullptr;
+    LmHeadRowsViews piece(std::size_t first, unsigned n) const {
+        LmHeadRowsViews part{};
+        for (unsigned r = 0; r < n; ++r) { part.input[r] = input[first + r]; part.output[r] = output[first + r]; }
+        return part;
+    }
+};
 // Lean rows (config.rows_lean 1 or 2) stage every row's input in LDS next to its greedy slots.
 // Windows of up to four rows keep the unstaged rows kernel, which is faster there.
 bool lean_rows_admitted(const HipLmHeadLauncherConfig& config, std::size_t rows) {
@@ -1652,7 +1669,7 @@ void launch_lean_rows(std::uint32_t cols, std::size_t rows, const LmHeadRowsView
 PreparedLmHeadRows prepare_lm_head_rows(std::span<const ExecutionDispatchContext> rows,
     const HipLmHeadLauncherConfig& config) {
     if (rows.size() < 2U || rows.size() > lm_head_cohort_max_rows)
-        throw std::invalid_argument("known-window LM head supports two to eight rows (cohorts: up to 32)");
+        throw std::invalid_argument("known-window LM head supports two to eight rows (cohorts: up to 128)");
     validate_config(config);
     if (!config.prefetch_q8_wave || config.input != HipActivationStorage::bf16)
         throw std::invalid_argument("known-window LM head rows require the eager prefetch BF16/Q8_0 head");
@@ -1669,8 +1686,9 @@ PreparedLmHeadRows prepare_lm_head_rows(std::span<const ExecutionDispatchContext
             throw std::invalid_argument("known-window LM head rows must share one head tensor");
         tensor = &p.runtime_tensor;
         inputs[r] = p.hidden; outputs[r] = p.logits;
-        out.views.input[r] = reinterpret_cast<const std::uint16_t*>(p.hidden.address);
-        out.views.output[r] = reinterpret_cast<float*>(p.logits.address);
+        out.input[r] = reinterpret_cast<const std::uint16_t*>(p.hidden.address);
+        out.output[r] = reinterpret_cast<float*>(p.logits.address);
+        if (r < lm_head_rows_views_max) { out.views.input[r] = out.input[r]; out.views.output[r] = out.output[r]; }
     }
     const auto overlap = [](const ExecutionBufferAddress& a, const ExecutionBufferAddress& b) {
         return a.address < b.address + b.bytes && b.address < a.address + a.bytes;
@@ -1718,20 +1736,18 @@ void lm_head_known_window_rows_launch(std::span<const ExecutionDispatchContext> 
         lean.rows_lean = config.rows_lean ? config.rows_lean : 2U;
         for (std::size_t first = 0; first < rows.size(); first += 8U) {
             const auto n = static_cast<unsigned>(std::min<std::size_t>(8U, rows.size() - first));
-            LmHeadRowsViews part{};
-            for (unsigned r = 0; r < n; ++r) { part.input[r] = p.views.input[first + r]; part.output[r] = p.views.output[first + r]; }
+            const auto part = p.piece(first, n);
             if (lean_rows_admitted(lean, n)) launch_lean_rows(lean.rows_lean, n, part, p.weights, h, v, nullptr, stream);
             else launch_lm_head_rows_up_to_16(n, part, p.weights, h, v, stream);
         }
         check_hip(hipGetLastError(), "known-window lean LM head cohort rows launch");
         return;
     }
-    // Cohorts of several sessions (9..32 rows): unstaged launches of at most 16 rows (per row the same DAG).
+    // Cohorts of several sessions (9..128 rows): launches of at most 16 rows in one pass (per row the same DAG).
     if (rows.size() > lm_head_window_max_rows) {
         for (std::size_t first = 0; first < rows.size(); first += 16U) {
             const auto n = static_cast<unsigned>(std::min<std::size_t>(16U, rows.size() - first));
-            LmHeadRowsViews part{};
-            for (unsigned r = 0; r < n; ++r) { part.input[r] = p.views.input[first + r]; part.output[r] = p.views.output[first + r]; }
+            const auto part = p.piece(first, n);
             launch_lm_head_rows_up_to_16(n, part, p.weights, h, v, stream);
         }
         check_hip(hipGetLastError(), "known-window LM head cohort rows launch");
@@ -1782,12 +1798,9 @@ bool lm_head_rows_with_greedy_fused(std::span<const ExecutionDispatchContext> ro
     check_hip(hipPeekAtLastError(), "known-window fused LM head rows stale launch error");
     for (std::size_t first = 0; first < rows.size(); first += piece) {
         const auto n = static_cast<unsigned>(std::min(piece, rows.size() - first));
-        LmHeadRowsViews part{};
+        const auto part = p.piece(first, n);
         LmHeadRowsRecords part_records{};
-        for (unsigned r = 0; r < n; ++r) {
-            part.input[r] = p.views.input[first + r]; part.output[r] = p.views.output[first + r];
-            part_records.row[r] = records[first + r];
-        }
+        for (unsigned r = 0; r < n; ++r) part_records.row[r] = records[first + r];
         launch_lm_head_rows_greedy_up_to_16(n, part, part_records, p.weights, h, v, stream);
     }
     check_hip(hipGetLastError(), "known-window fused LM head rows launch");

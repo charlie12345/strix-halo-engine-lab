@@ -121,9 +121,10 @@ void gdn_known_window_rows_launch(std::span<const ExecutionDispatchContext> rows
 inline constexpr std::uint32_t gdn_row_span_max_rows = 8;
 // Sessions of one GDN cohort call (kCohortOperatorMaxSessions). The fused part 2 table holds gdn_row_span_max_rows segments
 // (kernel argument budget), so a wider cohort launches it once per eight sessions; each block owns one session's state.
-inline constexpr std::uint32_t gdn_row_span_cohort_max_segments = 16;
-// Rows of one GDN cohort launch (the sessions of several 8-row chunks: 16 or 32).
-inline constexpr std::uint32_t gdn_row_span_cohort_max_rows = 32;
+inline constexpr std::uint32_t gdn_row_span_cohort_max_segments = 64;
+// Rows of one GDN cohort call (the sessions of several 8-row chunks). Parts 1 and 4 run as launches of at most 32
+// rows (16 / 32-row tiles of the same kernels); a padded tail never ends past this capacity.
+inline constexpr std::uint32_t gdn_row_span_cohort_max_rows = 128;
 struct GdnRowSpanLayer {
     // Q8_0 qkv/z/out; beta/alpha both F32 or both Q8_0; conv/dt/a/norm F32/F16/BF16 (ggml types).
     const void *qkv = nullptr, *z = nullptr, *beta = nullptr, *alpha = nullptr, *out = nullptr;

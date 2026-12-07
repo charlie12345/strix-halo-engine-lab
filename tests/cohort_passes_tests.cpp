@@ -1,3 +1,4 @@
+#include "strix/cohort_step_plan.hpp"
 #include "strix/exec/graph_submission.hpp"
 #include "strix/serve/cohort_passes.hpp"
 #include "strix/serve/cohort_regimes.hpp"
@@ -288,6 +289,90 @@ void wide_operator_tiles() {
     check(rejected, "a chunk above the launcher's row capacity is refused", 64, 15);
 }
 
+// The pre-widening row split (<= 32 rows), kept as the golden for the narrow band.
+std::array<strix::CohortRowLaunch, 3> narrow_row_split(std::size_t count) {
+    std::array<strix::CohortRowLaunch, 3> plan{};
+    if (count == 15U || count == 31U) {
+        plan[0] = {0U, count + 1U};
+        return plan;
+    }
+    std::size_t offset = 0, launch = 0;
+    while (count != 0U) {
+        const std::size_t rows = count >= 32U ? 32U : count >= 16U ? 16U : count >= 8U ? 8U : count;
+        plan[launch++] = {offset, rows};
+        offset += rows;
+        count -= rows;
+    }
+    return plan;
+}
+
+void wide_band_tiles() {
+    using strix::cohort_width_limits;
+    using strix::serve::plan_cohort_operator_tiles;
+    check(strix::kCohortOperatorMaxSessions == 64U && strix::kCohortOperatorMaxRows == 128U,
+          "operators accept the full logical band", 64, 128);
+    check(cohort_width_limits(16).joint_rows == 32U && cohort_width_limits(1).joint_rows == 32U,
+          "the narrow band keeps its 32-row tiles", 16, 32);
+    check(cohort_width_limits(64).joint_rows == 128U && cohort_width_limits(64).max_sessions == 64U,
+          "C64 admits 128 joint rows", 64, 128);
+    // C64 / R128: one tile covering every chunk and member.
+    const std::size_t chunks[]{8, 8, 8, 8, 8, 8, 8, 8};
+    const std::uint32_t rows[]{16, 16, 16, 16, 16, 16, 16, 16};
+    const auto one = plan_cohort_operator_tiles(chunks, rows, 64, cohort_width_limits(64).joint_rows);
+    check(one.size() == 1U && one[0].first_chunk == 0U && one[0].chunks == 8U && one[0].first_member == 0U &&
+              one[0].members == 64U,
+          "C64 runs one wide pass", 64, 128);
+    // C32 / R64: one tile.
+    const auto c32 = plan_cohort_operator_tiles(std::span(chunks).first(4), std::span(rows).first(4), 32,
+                                                cohort_width_limits(32).joint_rows);
+    check(c32.size() == 1U && c32[0].members == 32U, "C32 runs one wide pass", 32, 64);
+    // <= 16 sessions: the pre-widening plans (32-row operator tiles), as literal goldens.
+    struct NarrowGolden { std::uint32_t rows[2]; std::size_t tiles; };
+    const NarrowGolden narrow[]{{{16, 16}, 1U}, {{16, 8}, 1U}, {{32, 32}, 2U}, {{2, 30}, 1U}, {{31, 1}, 1U}, {{17, 16}, 2U}};
+    for (const auto& g : narrow) {
+        const std::size_t sizes[]{8, 8};
+        const auto band = plan_cohort_operator_tiles(sizes, g.rows, 16, cohort_width_limits(16).joint_rows);
+        bool same = band.size() == g.tiles;
+        for (std::size_t i = 0; same && i < band.size(); ++i)
+            same = band[i].first_chunk == (g.tiles == 1U ? 0U : i) && band[i].chunks == (g.tiles == 1U ? 2U : 1U) &&
+                   band[i].first_member == (g.tiles == 1U ? 0U : i * 8U) && band[i].members == (g.tiles == 1U ? 16U : 8U);
+        check(same, "a <= 16-session plan matches the 32-row operator golden", 16, 32);
+    }
+    bool narrow_refused = false;
+    try {
+        static_cast<void>(plan_cohort_operator_tiles(std::array<std::size_t, 1>{16}, std::array<std::uint32_t, 1>{33},
+                                                     16, cohort_width_limits(16).joint_rows));
+    } catch (const std::invalid_argument&) { narrow_refused = true; }
+    check(narrow_refused, "a 16-session chunk above 32 rows is still refused", 16, 32);
+    // Row split: identical to the narrow rule up to 32 rows; above it full 32-row launches then the narrow tail.
+    for (std::size_t count = 0; count <= 32U; ++count) {
+        const auto wide = strix::cohort_row_split(count);
+        const auto old = narrow_row_split(count);
+        bool same = wide[3].rows == 0U && wide[4].rows == 0U && wide[5].rows == 0U;
+        for (std::size_t i = 0; same && i < old.size(); ++i)
+            same = wide[i].offset == old[i].offset && wide[i].rows == old[i].rows;
+        check(same, "the row split is unchanged up to 32 rows", static_cast<unsigned>(count), 32);
+    }
+    for (std::size_t count = 33; count <= 128U; ++count) {
+        const auto plan = strix::cohort_row_split(count);
+        const auto full = (count - 1U) / 32U;
+        const auto tail = narrow_row_split(count - full * 32U);
+        bool ok = true;
+        for (std::size_t i = 0; i < full; ++i) ok = ok && plan[i].offset == i * 32U && plan[i].rows == 32U;
+        for (std::size_t i = 0; i < tail.size(); ++i)
+            ok = ok && plan[full + i].rows == tail[i].rows &&
+                 (tail[i].rows == 0U || plan[full + i].offset == full * 32U + tail[i].offset);
+        std::size_t end = 0;
+        for (const auto& l : plan) if (l.rows) end = l.offset + l.rows;
+        ok = ok && end >= count && end <= 128U && end - count <= 1U;
+        check(ok, "wide row split: full 32-row launches then the narrow tail", static_cast<unsigned>(count), 128);
+    }
+    bool rejected = false;
+    try { static_cast<void>(strix::cohort_row_split(129)); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    check(rejected, "the row split refuses more than 128 rows", 129, 128);
+}
+
 void active_row_coverage() {
     using strix::serve::CohortRowPrefix;
     using strix::serve::plan_cohort_row_order;
@@ -325,6 +410,7 @@ int main() {
     active_row_coverage();
     served_regimes();
     wide_operator_tiles();
+    wide_band_tiles();
     if (failures) {
         std::fprintf(stderr, "cohort passes tests: %d failures\n", failures);
         return 1;

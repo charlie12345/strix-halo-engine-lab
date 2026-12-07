@@ -10,8 +10,28 @@
 namespace strix::moe_core::grouped_iu4_g64 { struct LayerImage; }
 namespace strix::moe_q4k_a8::known_rows {
 // Rows of one window union: verify windows of 2/4/8 rows, cohort unions of several sessions' windows
-// (16 or 32 rows; down batches of at most 8 assignments, or opt-in 16 at R16).
+// (16 or 32 rows; down batches of at most 8 assignments, or opt-in 16 at R16). The kernels take these
+// per-row tables by value.
 inline constexpr unsigned max_union_rows = 32U, max_assignments = max_union_rows * 10U;
+// Wide cohort unions (33..128 rows): the same kernels and batches (the expert weights still stream once
+// for every row of the union), the per-row tables as pointer columns in the union workspace
+// (q51_known_rows::ScratchLayout::tables, `rows` entries per column).
+inline constexpr unsigned max_cohort_union_rows = q51_known_rows::decode_max_rows,
+    max_cohort_assignments = max_cohort_union_rows * 10U;
+// Workspace table columns: the window prologue and gate/up/down rows [0, 16), the routed rows launcher [16, 32).
+enum RowTableColumn : unsigned {
+    column_input = 0U, column_routes, column_route_weights, column_codes, column_deltas, column_sums, column_status,
+    column_clear, column_output, column_down_codes, column_down_deltas, column_down_sums, column_rawdots,
+    column_launcher = 16U,
+};
+static_assert(column_rawdots < column_launcher && column_launcher < q51_known_rows::row_table_columns);
+// Copies a host row table into the union workspace's table region on the stream through retained pinned staging
+// (stream ordered; a staging slot is reused only after its copy completed). Eager streams only.
+void upload_row_table(std::uintptr_t device, const void* host, std::size_t bytes, hipStream_t);
+// Sorted sweeps over nonempty ranges (the row views of a 128-row union): whether any range of a overlaps any range
+// of b, and whether any two ranges of a overlap.
+[[nodiscard]] bool ranges_overlap(std::span<const DeviceBytes> a, std::span<const DeviceBytes> b);
+[[nodiscard]] bool ranges_alias(std::span<const DeviceBytes> a);
 inline constexpr std::string_view organization_identity =
     "a8-csr-gate-up-v1:shared-packed-weights:independent-row-pair4";
 // Source-declared staging arrays only; compiled LDS/register/private usage
@@ -40,6 +60,12 @@ struct PrologueRows {
     signed char* codes[max_union_rows]{}; float* deltas[max_union_rows]{}; int* sums[max_union_rows]{}; unsigned* status[max_union_rows]{}; float* clear[max_union_rows]{};
     CsrRows csr;
 };
+// The same views of a wide cohort union (33..max_cohort_union_rows rows): device columns of row pointers.
+struct PrologueRowsTable {
+    const void* const* input{}; const unsigned* const* routes{}; const float* const* route_weights{};
+    signed char* const* codes{}; float* const* deltas{}; int* const* sums{}; unsigned* const* status{}; float* const* clear{};
+    CsrRows csr;
+};
 // One CTA per row zeroes clear[r][0..clear_words) and status, validates routes
 // and weights and quantizes (the bytes of the per-row clear/validate/quantize
 // sequence). A concurrent CTA builds the stable CSR from the routes alone; on
@@ -48,14 +74,16 @@ struct PrologueRows {
 // active (0 = rows): only the first active rows enter the expert union (CSR); the rest are still cleared,
 // route-checked and quantized.
 void enqueue_prologue(const Request&, const PrologueRows&, unsigned rows, unsigned clear_words, hipStream_t, unsigned active = 0, unsigned batch_cap = 8);
+// The same prologue over a wide cohort union's device tables (rows up to max_cohort_union_rows).
+void enqueue_prologue(const Request&, const PrologueRowsTable&, unsigned rows, unsigned clear_words, hipStream_t, unsigned active = 0, unsigned batch_cap = 8);
 // Window-owned rows: route weights and the per-row FP32 region zeroed by the
 // prologue. down_type 7/8 selects the A8 profile (Q5_1/Q8_0 A8G32 down) and
 // then needs each row's serial down image (codes/deltas/sums) and raw slot dots.
 struct WindowRows {
-    std::array<DeviceBytes, max_union_rows> route_weights{}, clear{};
+    std::array<DeviceBytes, max_cohort_union_rows> route_weights{}, clear{};
     std::uint32_t down_type = 0;
     DeviceBytes down_weights{};
-    std::array<DeviceBytes, max_union_rows> down_codes{}, down_deltas{}, down_sums{}, rawdots{};
+    std::array<DeviceBytes, max_cohort_union_rows> down_codes{}, down_deltas{}, down_sums{}, rawdots{};
 };
 // Complete window producer: one prologue launch (rows plus the device CSR
 // build into the workspace: complete stable (row,slot) grouping, so no

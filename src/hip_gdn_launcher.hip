@@ -5622,7 +5622,7 @@ struct GdnCohortBinding {
 };
 GdnCohortBinding bind_gdn_row_span_cohort(std::span<const HipGdnRowSpanCohortSegment> segments) {
     if (segments.empty() || segments.size() > gdn_row_span_cohort_max_segments)
-        throw std::invalid_argument("GDN cohort window requires 1..16 session segments");
+        throw std::invalid_argument("GDN cohort window requires 1..64 session segments");
     GdnCohortBinding out;
     for (std::size_t s = 0; s < segments.size(); ++s) {
         const auto& segment = segments[s];
@@ -5654,8 +5654,8 @@ static std::byte* gdn_cohort_pad_sink(std::uint64_t bytes) {
     }
     return static_cast<std::byte*>(memory);
 }
-// Parts 1 and 4 of a cohort: 1..8 rows, or 16 / 32 rows (cohorts of several 8-row chunks; the 16-row-tile
-// projection forms, per-row arithmetic of the 1..8-row forms).
+// Parts 1 and 4 of one cohort launch: 1..8 rows, or 16 / 32 rows (cohorts of several 8-row chunks; the 16-row-tile
+// projection forms, per-row arithmetic of the 1..8-row forms). Wider cohorts run several such launches.
 template <class Body> void gdn_cohort_rows_dispatch(std::size_t rows, Body&& body) {
     switch (rows) {
     case 16: body(std::integral_constant<unsigned, 16U>{}); break;
@@ -5669,7 +5669,7 @@ template <class Body> void gdn_cohort_rows_dispatch(std::size_t rows, Body&& bod
 // legacy 2/4/8 rows, or 1..8 through the separate ANYSEG entry points.
 static void enqueue_gdn_row_span_segments(std::span<const GdnRowSpanCohortSegment> segments, const HipGdnLauncherConfig& config,
     hipStream_t stream, bool anyseg = false) {
-    if (segments.size() > gdn_row_span_cohort_max_segments) throw std::invalid_argument("GDN cohort segments exceed sixteen sessions");
+    if (segments.size() > gdn_row_span_cohort_max_segments) throw std::invalid_argument("GDN cohort segments exceed 64 sessions");
     // The kernel table holds eight segments: more sessions run as consecutive launches of at most eight. Every block
     // reads and writes only its own segment's state, so the split changes no value.
     if (segments.size() > gdn_row_span_max_rows) {
@@ -5729,7 +5729,8 @@ void gdn_row_span_cohort_enqueue(std::span<const GdnRowSpanCohortSegment> segmen
     HipDenseTrellisScope arithmetic(config.dense_trellis_projections);
 #endif
     if (segments.empty() || segments.size() > gdn_row_span_cohort_max_segments)
-        throw std::invalid_argument("GDN cohort window requires 1..16 session segments");
+        throw std::invalid_argument("GDN cohort window requires 1..64 session segments");
+    static constexpr std::size_t gdn_row_span_cohort_tile_rows = 32U; // widest part 1 / 4 launch
     std::array<GdnRowSpanRow, gdn_row_span_cohort_max_rows> rows{};
     std::size_t count = 0;
     const auto& a = segments[0].layer;
@@ -5738,7 +5739,7 @@ void gdn_row_span_cohort_enqueue(std::span<const GdnRowSpanCohortSegment> segmen
         validate_gdn_row_span(segment.layer, segment.rows, true, segment.control, config, stream);
         const auto& b = segment.layer;
         if (count + segment.rows.size() > gdn_row_span_cohort_max_rows)
-            throw std::invalid_argument("GDN cohort window segments exceed 32 rows");
+            throw std::invalid_argument("GDN cohort window segments exceed 128 rows");
         if (a.qkv != b.qkv || a.z != b.z || a.beta != b.beta || a.alpha != b.alpha || a.out != b.out || a.conv != b.conv ||
             a.dt != b.dt || a.a != b.a || a.norm != b.norm || a.gate_type != b.gate_type || a.conv_type != b.conv_type ||
             a.dt_type != b.dt_type || a.a_type != b.a_type || a.norm_type != b.norm_type)
@@ -5760,9 +5761,19 @@ void gdn_row_span_cohort_enqueue(std::span<const GdnRowSpanCohortSegment> segmen
     // cohort of 9..15 / 17..31 rows has passed the bitwise gate (the lockstep CLI cohorts never exceed 8 rows per
     // call). In-process A/B: STRIX_COHORT_AB_OFF=gdnsplit.
     static const bool split = [] { const char* v = ::strix::levers::raw("STRIX_COHORT_GDN_SPLIT"); return v && v[0] == '1'; }();
-    if (count > gdn_row_span_max_rows && (!split || known_window_cohort_feature_off("gdnsplit")))
-        plan = {{{0U, count <= 16U ? 16U : 32U}}};
-    const auto padded = plan[0].rows > count ? plan[0].rows : count;
+    // Unsplit above 32 rows: full 32-row launches, then the tail as one launch padded to 16 / 32 rows (a tail of
+    // 1..8 rows keeps its own form). Up to 32 rows this is the one padded 16 / 32-row launch.
+    if (count > gdn_row_span_max_rows && (!split || known_window_cohort_feature_off("gdnsplit"))) {
+        plan = {};
+        std::size_t offset = 0, launch = 0;
+        for (; count - offset > gdn_row_span_cohort_tile_rows; offset += gdn_row_span_cohort_tile_rows)
+            plan[launch++] = {offset, gdn_row_span_cohort_tile_rows};
+        const auto tail = count - offset;
+        plan[launch] = {offset, tail <= gdn_row_span_max_rows ? tail : tail <= 16U ? 16U : gdn_row_span_cohort_tile_rows};
+    }
+    std::size_t padded = count;
+    for (const auto& launch : plan) padded = std::max(padded, launch.offset + launch.rows);
+    if (padded > rows.size()) throw std::logic_error("GDN cohort padded rows exceed the row table");
     if (padded > count) {
         const auto shape = gdn_row_span_shape(config.model);
         const auto workspace_bytes = ((static_cast<std::uint64_t>(shape.conv_width) + 2U * shape.value_width + 2U * shape.value_heads) *

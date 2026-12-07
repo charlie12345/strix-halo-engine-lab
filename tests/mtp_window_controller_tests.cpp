@@ -186,7 +186,7 @@ int main() {
         for(int i=0;i<16;++i) aged.observe(ctx7,s4,s3,0.0,160.0,0U);
         expect(aged.choose(ctx7,32)==s4,"the yield calibration ages with the workload");
     }
-    for (const std::size_t count : {0U, 1U, 2U, 6U, 7U, 8U, 9U, 16U, 19U, 24U}) {
+    for (const std::size_t count : {0U, 1U, 2U, 6U, 7U, 8U, 9U, 16U, 19U, 24U, 32U, 64U}) {
         for (std::size_t round = 0; round < count + 2U; ++round) {
             std::vector<unsigned> seen(count, 0U);
             strix::MtpBatchWindowController controller(count);
@@ -203,21 +203,24 @@ int main() {
             expect(std::all_of(seen.begin(), seen.end(), [](unsigned n) { return n == 1U; }), "round covers every live slot once");
         }
         // Budget rule above the lane bound: fixed two rows per request, so one group (one logical target
-        // execution) takes up to 16 requests = 32 rows; at or below the bound, and for searching rules, 8.
+        // execution) takes up to 64 requests = 128 rows; at or below the bound, and for searching rules, 8.
         for (std::size_t round = 0; round < count + 2U; ++round) {
             strix::MtpBatchWindowController budget(count, strix::MtpBatchWindowController::parse_rule("budget"));
             strix::MtpBatchWindowController search(count);
-            // The cap under test: 16 (the default; STRIX_SERVE_JOINT_GROUP_LANES=8 is the old form) above the bound.
+            // The cap under test: 64 (the default; STRIX_SERVE_JOINT_GROUP_LANES=8 is the old form) above the bound.
             const auto cap = count > strix::mtp_serve_row_budget_max_lanes() ? std::size_t{strix::kMtpJointGroupLanesMax} : std::size_t{8U};
             expect(search.max_group_lanes(count, round) == 8U, "searching rule keeps eight requests per group");
             expect(budget.max_group_lanes(count, round) == (count > strix::mtp_serve_row_budget_max_lanes() ?
                 strix::mtp_serve_joint_group_lanes(round) : 8U), "budget rule cap follows the switch above the lane bound");
             expect(strix::mtp_serve_joint_group_lanes(round) == strix::kMtpJointGroupLanesMax,
-                "default: one forward per sixteen requests above the lane bound");
-            expect(strix::kMtpJointGroupLanesMax <= strix::kCohortOperatorMaxSessions, "a group fits one wide cohort step");
+                "default: one forward per sixty-four requests above the lane bound");
+            expect(strix::kMtpJointGroupLanesMax == 64U && strix::kMtpJointGroupLanesMax <= strix::kCohortOperatorMaxSessions,
+                "a group of sixty-four requests fits one wide cohort step");
             std::vector<unsigned> seen(count, 0U);
             const auto groups = strix::mtp_cohort_partition(count, round, cap);
             expect(groups.size() == (count + cap - 1U) / cap, "fewest groups for the cap");
+            if (count > strix::mtp_serve_row_budget_max_lanes() && count <= 64U)
+                expect(groups.size() == 1U, "C64 and below run one joint group (one verify pass)");
             for (const auto& group : groups) {
                 expect(!group.empty() && group.size() <= cap, "group within the cap");
                 std::vector<strix::MtpBatchWindowController::Request> requests;

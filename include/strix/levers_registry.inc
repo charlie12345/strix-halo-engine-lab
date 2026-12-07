@@ -1296,7 +1296,7 @@
 {"STRIX_PREFILL_FULL_QSA", "flag", "on", "unclassified", ""},
 {"STRIX_PREFILL_FULL_ROUTER", "flag", "on", "unclassified", ""},
 {"STRIX_PREFILL_FULL_SHARED", "flag", "on", "unclassified", ""},
-{"STRIX_PREFILL_GDN_GATES_F16", "text", "site", "profile", "docs/engine/kernels/gdn-fp16-chunk.md"},
+{"STRIX_PREFILL_GDN_GATES_F16", "text", "site", "profile", ""},
 {"STRIX_PREFILL_GDN_Q8_ROWS", "flag", "on", "unclassified", "docs/optimizations.json"},
 {"STRIX_PREFILL_GDN_SCAN_HISTORY", "flag", "off", "unclassified", "docs/engine/prefill/teacher-forced-tiled-prefill.md"},
 {"STRIX_PREFILL_GDN_WIDE", "text", "site", "unclassified", ""},

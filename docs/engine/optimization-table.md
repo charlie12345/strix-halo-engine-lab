@@ -176,7 +176,6 @@ this section for Qwen, `STRIX_QWEN_ALLON=fast` also the FAST rows. An explicit p
 | qwen | sampled_coupled_accept | `STRIX_MTP_SAMPLED_ACCEPT` | coupled | exact | sampled MTP: drafted output equals plain sampled output per seed (3,456 runs) |
 | qwen | moe_direct_b | `STRIX_QPF2K_MOE_DIRECT_B` | 1 | fast (qualification in progress) | Q4_K gate/up direct-B fragments (plain CLI prefill only); ids differ at 32.5K, prefill slower 8K-32.5K |
 | qwen | gdn_fp16_chunk | `STRIX_QPF2K_GDN_FP16_CHUNK` | 1 | fast (qualification in progress) | 262,144-token prefill 177.9 -> 170.0 s; relL2 3.3-4.4e-4 against FP64 |
-| qwen | gdn_gates_f16 | `STRIX_PREFILL_GDN_GATES_F16` | 1 | fast in prompts 1..8,192 (provisional; band timing row) | 8K FAST prefill 4,056.0 -> 4,035.3 ms (n 3 each, ranges separated); FAST+P1+G1 8K gate per prompt PASS |
 | qwen | moe_route_bf16 | `STRIX_QPF2K_MOE_ROUTE_BF16` | 1 | fast (qualification in progress) | BF16 routed output storage |
 | qwen | moe_route_i8 | `STRIX_PREFILL_MOE_ROUTE_I8` | 1 | fast (qualification in progress) | one-byte route dot storage with per-group exponent; needs moe_route_bf16 |
 | qwen | index_proj_wmma | `STRIX_PREFILL_INDEX_PROJ_WMMA` | 1 | fast (qualification in progress) | BF16 indexer projections on WMMA |

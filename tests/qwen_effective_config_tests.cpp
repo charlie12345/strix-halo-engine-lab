@@ -4650,16 +4650,12 @@ int main(int argc, char** arguments) {
                 expect(moe_prefill_storage_name(got.options.prefill_moe_route_bf16) ==
                     std::string_view(enabled ? "fp16-v1+moeroute16" : "fp16-v1") &&
                     got.options.product_profile.qualification() == (enabled ?
-                        (allow ? "qualification in progress: qsa_budget,moe_route_bf16,cohort_exact_batch,gdn_fp16_chunk; "
-                                 "unqualified: gdn_gates_f16"
-                               : "qualification in progress: qsa_budget,moe_route_bf16,cohort_exact_batch,gdn_fp16_chunk")
+                        "qualification in progress: qsa_budget,moe_route_bf16,cohort_exact_batch,gdn_fp16_chunk"
                         : "qualified"),
                     "product receipt and actual storage identity agree");
                 const auto pair = numerical_profile_pair(got.options);
-                // fast also runs the provisional GDN chunk candidate. The FP16 GDN gates run only inside their timed
-                // band; this regime has no prompt length, so they run only as a pending arm (allow_pending).
-                const unsigned gates = allow ? prefill_option_bit(PrefillOption::gdn_gates_f16) : 0U;
-                const unsigned gdn = enabled ? prefill_option_bit(PrefillOption::gdn_fp16_chunk) | gates : 0U;
+                // fast also runs the provisional GDN chunk candidate.
+                const unsigned gdn = enabled ? prefill_option_bit(PrefillOption::gdn_fp16_chunk) : 0U;
                 // EXACT and quality switch the HC output WMMA off (the reference prefill); FAST keeps the governed default.
                 const unsigned hc_bit = enabled ? 0U : prefill_option_bit(PrefillOption::hc_output_wmma);
                 expect(got.prefill_option_mask == ((kPrefillOptionsReady | gdn) & ~hc_bit),
@@ -4679,7 +4675,7 @@ int main(int argc, char** arguments) {
                         "HC restriction changes composed arithmetic identity independently of BF16 storage");
                     const auto report = serve::parse_json(effective_config_json(off));
                     expect(report.find("prefill_identity")->as_string() == (master ? "fp16-v1" :
-                        std::string(gdn ? (gates ? "fp16-v1+gdnchunk16+gatef16" : "fp16-v1+gdnchunk16") : "fp16-v1") + (enabled ? "+qsab1536" : "")) &&
+                        std::string(gdn ? "fp16-v1+gdnchunk16" : "fp16-v1") + (enabled ? "+qsab1536" : "")) &&
                         report.find("prefill_moe_route_bf16")->as_bool() == enabled,
                         "inspection reports independent HC and BF16 controls");
                 }

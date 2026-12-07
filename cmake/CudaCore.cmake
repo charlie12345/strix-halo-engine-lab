@@ -94,6 +94,9 @@ if(MSVC)
     target_compile_options(strix_qwen35_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8>)
 endif()
 include(${CMAKE_CURRENT_LIST_DIR}/StrixStateCache.cmake)  # strix_state_cache in the CUDA-core-only configuration too
+# strix_session target (not a raw -lstrix_session) in the CUDA-core-only configuration too; include_guard(GLOBAL)
+# makes this a no-op in the full build, which includes it earlier.
+include(${CMAKE_CURRENT_LIST_DIR}/StrixSession.cmake)
 add_executable(strix-cuda-qwen35-decode ${_cc_root}/apps/cuda_qwen35_decode_main.cu)
 target_link_libraries(strix-cuda-qwen35-decode PRIVATE strix_qwen35_cuda strix_device strix_spec strix_state_cache)  # promotion_scope.hpp: pack content identity
 target_compile_options(strix-cuda-qwen35-decode PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false>)

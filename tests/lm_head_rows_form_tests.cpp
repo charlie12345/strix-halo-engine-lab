@@ -1,6 +1,6 @@
 // Rows LM head form plan (strix/lm_head_rows_form.hpp): cohort pieces whose staged input copy does not fit the
-// shared-memory budget take the lean direct body; staged pieces, windows, non-Q8 heads, explicit wide sites and the
-// rollback keep the incumbent forms.
+// shared-memory budget run as staged lean window pieces (measured 5.10 vs 8.13 ms unstaged, k-cohgraph t1); staged
+// pieces, windows, non-Q8 heads, explicit wide sites, unfit window pieces and the rollback keep the incumbent forms.
 #include "strix/lm_head_rows_form.hpp"
 
 #include <cstdio>
@@ -21,34 +21,34 @@ strix::LmHeadRowsForm form(std::uint32_t rows, std::uint32_t hidden) {
 
 int main() {
     using F = strix::LmHeadRowsForm;
-    // Qwen4 head (hidden 2048): a C8 cohort piece of 16 rows needs 64 KiB staged -> lean direct (was unstaged).
+    // Qwen4 head (hidden 2048): a C8 cohort piece of 16 rows needs 64 KiB staged -> window pieces (was unstaged).
     expect(strix::lm_head_rows_staged_bytes(16U, 2048U) == 64U * 1024U, "staged bytes of 16 x 2048 BF16 rows");
-    expect(form(16U, 2048U) == F::lean_direct, "16-row cohort piece at hidden 2048 takes lean direct");
+    expect(form(16U, 2048U) == F::window_pieces, "16-row cohort piece at hidden 2048 runs as window pieces");
     for (std::uint32_t rows = 13U; rows <= 16U; ++rows)
-        expect(form(rows, 2048U) == F::lean_direct, "13..16-row pieces at hidden 2048 do not fit and take lean direct");
+        expect(form(rows, 2048U) == F::window_pieces, "13..16-row pieces at hidden 2048 do not fit: window pieces");
     for (std::uint32_t rows = 5U; rows <= 12U; ++rows)
         expect(form(rows, 2048U) == F::staged, "pieces whose copy fits stay staged");
     for (std::uint32_t rows = 1U; rows <= 4U; ++rows)
         expect(form(rows, 2048U) == F::unstaged, "up to four rows keep the unstaged rows body");
-    // Windows (<= 8 rows) that cannot stage keep the incumbent unstaged form (no measurement for them yet).
+    expect(form(16U, 4096U) == F::window_pieces, "hidden 4096: an 8-row window piece still fits 48 KiB");
+    // Windows (<= 8 rows) that cannot stage, and cohort pieces whose window pieces cannot stage either, keep unstaged.
     expect(form(8U, 5120U) == F::unstaged, "an 8-row window at hidden 5120 keeps the unstaged form");
-    expect(form(10U, 5120U) == F::lean_direct, "a 10-row cohort piece at hidden 5120 takes lean direct");
-    // Shape and format limits of the lean body.
+    expect(form(10U, 5120U) == F::unstaged, "a cohort piece whose window pieces do not fit keeps the unstaged form");
     expect(form(16U, 2050U) == F::unstaged, "hidden not a multiple of 256 keeps the unstaged form");
-    expect(form(17U, 4096U) == F::unstaged, "more rows than one lean piece keep the unstaged form");
+    expect(form(17U, 2048U) == F::unstaged, "more rows than one cohort piece keep the unstaged form");
     strix::LmHeadRowsFormQuery q;
     q.rows = 16U; q.hidden = 2048U; q.lds_limit = kLds;
     q.q8 = false;
     expect(strix::lm_head_rows_form(q) == F::unstaged, "Q6P / IU4 heads keep the unstaged form");
     q.q8 = true; q.wide_override = true;
     expect(strix::lm_head_rows_form(q) == F::unstaged, "an explicit wide-rows site keeps its form");
-    q.wide_override = false; q.lean_direct_enabled = false;
+    q.wide_override = false; q.window_pieces_enabled = false;
     expect(strix::lm_head_rows_form(q) == F::unstaged, "rollback restores the incumbent unstaged form");
-    q.lean_direct_enabled = true; q.lds_limit = 64U * 1024U;
+    q.window_pieces_enabled = true; q.lds_limit = 64U * 1024U;
     expect(strix::lm_head_rows_form(q) == F::staged, "a larger shared-memory budget stages the piece");
     expect(strix::lm_head_cohort_piece_rows(false) == 16U, "cohort head pieces of 16 rows without a low-bit head copy");
     expect(strix::lm_head_cohort_piece_rows(true) == 8U, "a low-bit head copy keeps cohort pieces at one window");
     if (failures) return EXIT_FAILURE;
-    std::puts("PASS: lm head rows form (staged fits, cohort lean direct, windows/non-Q8/wide/rollback unchanged)");
+    std::puts("PASS: lm head rows form (staged fits, cohort window pieces, windows/non-Q8/wide/rollback unchanged)");
     return EXIT_SUCCESS;
 }

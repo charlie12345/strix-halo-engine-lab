@@ -1946,8 +1946,9 @@ inline bool try_serve_prefill_context(EffectiveConfig& result, const ModelContra
             state_request.recurrent_storage=candidate.gdn_recurrent_storage;
             // Contract staging is optional and fitted after the native owner is resident. The cache payload of every
             // mode is never charged here (OFF terms, below); elastic session RAM charges it once (resolve_http_session_ram).
-            const auto staging=candidate.prefix_cache_contract ? 0U : qwen_http_batch_staging_reserve(candidate,model,
+            const auto cache_staging=qwen_http_batch_staging_reserve(candidate,model,
                 build_serial_session_state_layout(model,state_request));
+            const auto staging=candidate.prefix_cache_contract ? 0U : cache_staging;
             // Wide owners are admitted beside every resident slot; smaller owners keep their one-slot bound.
             const std::uint64_t slots = wide_owner ? std::max<std::uint64_t>(1U,candidate.http_batch) : 1U;
             // Same equation as the runtime capacity (strix::serve::resolve_bridge_capacity): every slot pays its
@@ -2031,6 +2032,7 @@ inline bool try_serve_prefill_context(EffectiveConfig& result, const ModelContra
             result.host_compilation["serve_prefill_external_host_bytes"]=required.external_host;
             result.host_compilation["serve_prefill_external_device_bytes"]=required.external_device;
             result.host_compilation["serve_batch_staging_bytes"]=staging;
+            result.host_compilation["serve_prefix_cache_staging_reserve_bytes"]=cache_staging;
             result.host_compilation["serve_shared_host_peak_bytes"]=serving.shared_host;
             result.host_compilation["serve_shared_device_peak_bytes"]=serving.shared_device;
             result.host_compilation["serve_one_slot_host_peak_bytes"]=serving.slot_host;
@@ -2252,12 +2254,19 @@ inline void resolve_http_session_ram(EffectiveConfig& result, const PrefillMemor
     if (!result.error.empty() || !o.http_serve || !o.known_prefix_prefill_rows || o.deployment_spec ||
         !memory.available || !result.host_compilation.contains("serve_committed_host_peak_bytes")) return;
     try {
-        // The base owner is admitted on OFF terms (cache ON == OFF owner); the cache payload is elastic memory beside
-        // the session RAM, so it is charged exactly once here, before the session RAM takes what is left.
-        const auto cache_payload=o.prefix_cache_host_bytes;
-        result.host_compilation["serve_prefix_cache_host_bytes"]=cache_payload;
-        fit_http_session_ram(o,prefill_checked_add(result.host_compilation.at("serve_committed_host_peak_bytes"),cache_payload),
-            std::min(*memory.available,o.known_prefill_uma_budget));
+        // The base owner is admitted on OFF terms (cache ON == OFF owner); the cache is elastic memory beside the
+        // session RAM, charged exactly once here by the same ledger as the runtime first-slot headroom
+        // (qwen_cache_committed_charge). Staging the committed peak already holds (legacy) is not charged again.
+        const auto find=[&](const char* key) {
+            const auto it=result.host_compilation.find(key);
+            return it==result.host_compilation.end() ? UINT64_C(0) : it->second;
+        };
+        const auto charge=qwen_cache_committed_charge(o,find("serve_prefix_cache_staging_reserve_bytes"));
+        const auto in_peak=std::min(charge.staging,find("serve_batch_staging_bytes"));
+        result.host_compilation["serve_prefix_cache_host_bytes"]=charge.payload;
+        result.host_compilation["serve_prefix_cache_staging_bytes"]=charge.staging;
+        fit_http_session_ram(o,prefill_checked_add(result.host_compilation.at("serve_committed_host_peak_bytes"),
+            charge.total()-in_peak),std::min(*memory.available,o.known_prefill_uma_budget));
     } catch (const std::exception& e) { result.error=e.what(); }
 }
 // HTTP batch route restore. Capture and restore on this route need strict L0 (HipPrefixStateCacheSession::set_plan):

@@ -5236,12 +5236,12 @@ static int run_decode_entry(
                 add(deployment.plan->ranks.at(0).margin_bytes, options.session_ram_bytes));
             // Shared bridge assets and the cache's future payload are not resident
             // at this observation boundary. Reserve them once, never per slot.
-            // The automatic cache budget is fitted after residency; reserve only explicit payload here.
-            auto headroom = add(fixed_headroom, options.cache_activation->automatic_path ? UINT64_C(0) : options.prefix_cache_host_bytes);
             // UMA: K=1 device staging and pinned host payload share physical RAM.
             // Initial sizing reserves the peak; growth reserves only its outstanding fraction.
             const auto staging_reserve=qwen_http_batch_staging_reserve(options,model,state_layout);
-            headroom=add(headroom,staging_reserve);
+            // One ledger with inspection (resolve_http_session_ram): explicit payload + staging once; an automatic cache
+            // fits both after residency, so it charges nothing at this boundary.
+            auto headroom = add(fixed_headroom, qwen_cache_committed_charge(options,staging_reserve).total());
             const auto before = observe();
             std::optional<strix::serve::MemoryCensus> census_after_load;
             if (serve_census_on) {

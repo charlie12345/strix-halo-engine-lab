@@ -1483,6 +1483,42 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
             with_cache.options.session_ram_bytes==*observed.available-committed-gib_bytes &&
             plain.options.session_ram_bytes-with_cache.options.session_ram_bytes==gib_bytes,
             "explicit prefix payload is charged exactly once before elastic session RAM");
+        {   // One ledger (cx-revcache4 H1): resolve_http_session_ram charges qwen_cache_committed_charge, the same terms
+            // as the runtime first-slot cache headroom (hip_decode_token_main.cpp), each once; staging the committed
+            // peak already holds (legacy) is not charged again, contract staging (outside the peak) is charged here.
+            const std::uint64_t reserve=3*gib_bytes,base=50*gib_bytes,budget=100*gib_bytes;
+            const auto ledger=[&](bool contract,bool automatic) {
+                EffectiveConfig e;auto& o=e.options;
+                o.http_serve=true;o.known_prefix_prefill_rows=4096;o.prefix_cache_host_bytes=gib_bytes;
+                o.session_ram_bytes=budget;o.known_prefill_uma_budget=budget;o.prefix_cache_contract=contract;
+                o.cache_activation=std::make_shared<CachePolicyActivation>();o.cache_activation->automatic_path=automatic;
+                const auto in_peak=contract||automatic?UINT64_C(0):reserve;
+                e.host_compilation["serve_committed_host_peak_bytes"]=base+in_peak;
+                e.host_compilation["serve_batch_staging_bytes"]=in_peak;
+                e.host_compilation["serve_prefix_cache_staging_reserve_bytes"]=automatic?UINT64_C(0):reserve;
+                PrefillMemory m;m.available=budget;
+                resolve_http_session_ram(e,m);
+                return e;
+            };
+            for(bool contract:{false,true}) {
+                const auto e=ledger(contract,false);
+                const auto runtime=qwen_cache_committed_charge(e.options,reserve);
+                expect(e.error.empty() && runtime.payload==gib_bytes && runtime.staging==reserve &&
+                    e.host_compilation.at("serve_prefix_cache_host_bytes")==runtime.payload &&
+                    e.host_compilation.at("serve_prefix_cache_staging_bytes")==runtime.staging &&
+                    e.options.session_ram_bytes==budget-base-runtime.total(),
+                    "inspection session RAM and the runtime first-slot headroom charge the cache payload and staging once");
+            }
+            const auto a=ledger(false,true);
+            const auto none=qwen_cache_committed_charge(a.options,reserve);
+            expect(a.error.empty() && !none.payload && !none.staging && !none.total() &&
+                a.host_compilation.at("serve_prefix_cache_host_bytes")==0 && a.options.session_ram_bytes==budget-base,
+                "an automatic cache charges nothing at the first slot: B and S are fitted after residency");
+            QwenCacheCommittedCharge huge{UINT64_MAX,1};
+            bool overflow=false;
+            try {(void)huge.total();} catch(const std::overflow_error&) {overflow=true;}
+            expect(overflow,"cache committed charge overflow is refused");
+        }
         auto exact=observed; exact.available=committed;
         const auto zero=resolve(request,exact);
         validate_effective_startup(zero);
@@ -1839,6 +1875,9 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
         validate_effective_startup(fit);
         expect(fit.host_compilation.at("serve_batch_staging_bytes")==
             qwen_http_batch_staging_reserve(fit.options,model,layout),"inspection records the runtime shared staging reserve");
+        expect(fit.host_compilation.at("serve_prefix_cache_staging_reserve_bytes")==
+            qwen_cache_committed_charge(fit.options,qwen_http_batch_staging_reserve(fit.options,model,layout)).staging,
+            "inspection records the staging term of the runtime first-slot cache charge");
         real_memory.available=1;
         const auto fail=resolve(r,real_memory);
         bool refused_all=false;

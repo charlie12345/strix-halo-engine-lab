@@ -70,11 +70,19 @@ void draft_targets() {
         check(!strix::mtp_draft_target_matches(p, "qwen4exp", 49, 2560));  // the draft sidecar's own layer count
         check(!strix::mtp_draft_target_matches(p, "", 0, 0));               // unreadable model identity
     }
-    check(flash_next == 3U && qwen4 == 1U);
+    check(flash_next == 3U && qwen4 == 2U);
     const auto* q = strix::find_mtp_draft_profile("qwen4-base");
     check(q != nullptr && q->source_path == "MTP/" + std::string(q->logical_name) &&
           strix::find_mtp_draft_profile_by_sha256(q->sidecar_sha256) == q &&
           strix::mtp_draft_backend_min_probability(q, strix::MtpDraftBackend::hip) == 0.5F);
+    // The 2026-12-07 upstream MTP update: same target and census, its own file pin, and listed before qwen4-base so
+    // discovery (table order among a target's drafts) prefers it when both sit in MTP/.
+    const auto* q7 = strix::find_mtp_draft_profile("qwen4-1207");
+    check(q7 != nullptr && q7 < q && q7->target.architecture == q->target.architecture &&
+          q7->target.layers == q->target.layers && q7->target.hidden == q->target.hidden &&
+          q7->source_path == "MTP/" + std::string(q7->logical_name) && q7->logical_name != q->logical_name &&
+          q7->sidecar_sha256 != q->sidecar_sha256 && strix::find_mtp_draft_profile_by_sha256(q7->sidecar_sha256) == q7 &&
+          strix::mtp_draft_backend_min_probability(q7, strix::MtpDraftBackend::hip) == 0.5F);
     // both targets verify drafted rows in the batched window (Qwen4 through the capability prompt route)
     check(strix::find_mtp_draft_profile("base")->target.batched_verify && q->target.batched_verify);
     // both windows run the routed expert union (Qwen4: the exact grouped profile without A8)

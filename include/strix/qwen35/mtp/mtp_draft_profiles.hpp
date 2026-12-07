@@ -89,7 +89,7 @@ struct MtpDraftProfile {
     MtpDraftTarget target;
 };
 
-inline constexpr std::array<MtpDraftProfile, 4> mtp_draft_profiles{{
+inline constexpr std::array<MtpDraftProfile, 5> mtp_draft_profiles{{
     // The published draft sidecar (D-022: min-p 0.85).
     {"base", "5ff54097406a905cf3a724c709124ceb0e3e10235ee862298969e91c96fa96e6",
      "mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf", 2786568256ULL,
@@ -116,6 +116,19 @@ inline constexpr std::array<MtpDraftProfile, 4> mtp_draft_profiles{{
      "5dfead6ba7840f708945c1da3a288a3292e22e4dceb70630ccefab00cbba1366",
      "4ea7af3e68357e554eb75f47e40275d882f48406fcaced18af1eba71acbfac0c", 0.7F, 0.7F,
      mtp_flash_next_target},
+    // Qwen4-35B-A3B, MTP weights updated upstream on 2026-12-07 (target weights unchanged): the published
+    // unsloth/Qwen4-35B-A3B-GGUF MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf (sha256 09ee7bbe..7cf6, 2006805984 bytes) re-laid
+    // into the same 32-tensor census by tools/qwen4/mtp_relayout.py (byte copy; fused hc down_inject split by rows,
+    // the head copies dropped for the shared target tensors; its norms already carry the +1 re-base). Listed before
+    // qwen4-base so drafter discovery prefers it when both sit in MTP/ (table order among a target's drafts).
+    {"qwen4-1207", "ba542b5c2c3e7809faf292d334530c95cfff6e5ebf9cd3eecdea1302df874822",
+     "qwen4-35b-a3b-mtp-1207-q8_0.gguf", 926117504ULL,
+     "unsloth/Qwen4-35B-A3B-GGUF", "file-sha256:09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6",
+     "MTP/qwen4-35b-a3b-mtp-1207-q8_0.gguf",
+     "f988f8525f",
+     "b673f6ffe87a4c029c9241f921044c02db3515ec07d684d4f2d978760ac71808",
+     "b673f6ffe87a4c029c9241f921044c02db3515ec07d684d4f2d978760ac71808", 0.5F, 0.7F,
+     mtp_qwen4_35b_a3b_target},
     // Qwen4-35B-A3B: the release MTP block as the engine's sidecar profile (32 tensors, shared target embedding /
     // head), converted by tools/qwen4/convert.py --pack q8_0 --mtp-out --mtp-only at 2ec73a5fdb from the official
     // BF16 (revision 849378c8); the norms are re-based (+1) by the same converter (converter = norm converter).

@@ -1599,10 +1599,6 @@ ResidentDecoder<Binding>::prewarm_mixed_programs(unsigned lanes, const std::func
         return finish("no-wide-route");
     if (!budget(0U)) return finish("capacity");
     if (staged_window_ || async_decode_.pending()) return finish("slots-busy");
-    for (std::uint32_t slot = 0U; slot < count; ++slot) {
-        const auto& state = slots_.at(slot)->state();
-        if (state.committed() != 0U || state.staged() || state.poisoned()) return finish("slots-busy");
-    }
     // Only the startup owner calls this on unused slots: no scheduler or prefix store sees the synthetic rows.
     auto& graphs = backend_.programs().mixed_graphs(mixed_verify_rows_);
     synchronize();
@@ -1622,6 +1618,11 @@ ResidentDecoder<Binding>::prewarm_mixed_programs(unsigned lanes, const std::func
         const auto before = graphs.instantiations();
         std::uint32_t width = 0U;
         try {
+            if (const auto* decline = serve::prepare_mixed_prewarm_slots(slots_, n,
+                    [this](unsigned slot) { reset_slot(slot); })) {
+                reason = decline;
+                break;
+            }
             stage_mixed_slots(round, tokens, top, false, {}, {}, {}, {}, {});
             width = mixed_slot_work_.max_pass_rows;
             commit_slot_rows(round, tokens, keep);

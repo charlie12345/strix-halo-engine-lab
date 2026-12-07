@@ -211,7 +211,7 @@ struct FixedSpecRound {
         out += " depth=" + std::to_string(depth) + " lane_rows=" + std::to_string(lane_rows);
         out += " implies=";
         out += state.active ? "wide-verify,cuda-fast-grouped-moe,draft-replay,full-depth-grant,"
-                                 "resident-decode-step,fixed-a16-head" : "none";
+                                 "resident-decode-step,fixed-tensor-head" : "none";
         // The shape arm names itself and its ids control: the same binary with the round off and the composed
         // arithmetic bound explicitly (resident step, grouped MoE, fixed A16 head), so only the round shape differs.
         if (state.arm == FixedRoundArm::shape) out += " arm=shape control=round-off+implied-explicit";
@@ -240,6 +240,17 @@ struct FixedSpecRound {
 
     static State bind(profile::Name tier, bool hip, std::ostream* out, bool grouped_regime = true) {
         return bind(arm(), tier, hip, out, grouped_regime);
+    }
+
+    // Option binding composes load defaults. Only the selected service can admit the actual wide round.
+    static void admit_wide_verify(unsigned admitted_rows, std::ostream& out) {
+        auto& state = bound_state();
+        if (state.active && admitted_rows < 2U * lane_rows) {
+            state.active = false;
+            state.arm = FixedRoundArm::off;
+            state.reason = "wide-verify-unavailable";
+        }
+        if (state.requested) out << receipt(state) << '\n';
     }
 
     [[nodiscard]] static bool active() noexcept { return bound_state().active; }

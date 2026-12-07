@@ -12,6 +12,7 @@
 #include "strix/session/kv_row_append.hpp"
 #include "strix/serve/paged_attention_metadata.hpp"
 #include "strix/serve/resident_kv.hpp"
+#include "strix/serve/resident_lane_pool.hpp"
 #include "strix/model_data/inkling2_mini.hpp"
 
 #include "strix/deepseek41_pair_defaults.hpp"
@@ -502,6 +503,42 @@ struct TestAppendBackend {
     }
     void finish() {}
 };
+
+void mixed_prewarm_with_inactive_paged_slots() {
+    namespace ss = strix::session;
+    namespace serve = strix::serve;
+    using Plan = ss::VisitCachePlan<PagedTraits>;
+    using Slot = ss::ResidentRowSlot<Plan, TestBuffer>;
+    const Plan plan(768U, 128U, strix::kv::Form::bf16, 0U, 32U);
+    serve::ResidentLanePool<Slot> slots;
+    slots.resize(4U);
+    const auto upload = [](auto host, auto device) { std::ranges::copy(host, device.begin()); };
+    for (unsigned slot = 0U; slot < 3U; ++slot)
+        slots.ensure(slot, [&] { return std::make_unique<Slot>(plan, upload); });
+    std::vector<unsigned> resets;
+    const auto reset = [&](unsigned slot) {
+        resets.push_back(slot);
+        slots.at(slot)->reset([](std::span<float> history) { std::ranges::fill(history, 0.0F); });
+    };
+    reset(0U);  // Scalar/cohort prewarm leaves only slot zero active.
+    resets.clear();
+    bool threw = false;
+    try { (void)slots.at(1U)->state(); }
+    catch (const std::logic_error& error) { threw = std::string_view(error.what()) == "resident slot has no active state"; }
+    check(threw, "the former mixed prewarm probe throws on a backed slot before its first reset");
+    check(serve::prepare_mixed_prewarm_slots(slots, 2U, reset) == nullptr && resets == std::vector{1U} &&
+          slots.at(0U)->state().committed() == 0U && slots.at(1U)->state().committed() == 0U &&
+          slots.at(2U)->active_state() == nullptr, "the first mixed bucket initializes only the lanes it will use");
+
+    const auto* unbacked = serve::prepare_mixed_prewarm_slots(slots, 4U, reset);
+    check(unbacked && std::string_view(unbacked) == "slots-unbacked" && resets == std::vector{1U} &&
+          slots.at(2U)->active_state() == nullptr, "an unbacked lane declines before initializing any lane");
+    slots.at(1U)->state().poison();
+    const auto* busy = serve::prepare_mixed_prewarm_slots(slots, 3U, reset);
+    check(busy && std::string_view(busy) == "slots-busy" && resets == std::vector{1U} &&
+          slots.at(1U)->state().poisoned() && slots.at(2U)->active_state() == nullptr,
+          "a poisoned lane declines without changing any lane");
+}
 
 void paged_resident_slots() {
     namespace ss = strix::session;
@@ -1099,6 +1136,7 @@ int main() {
     inkling_fp8_policy();
     grouped_fp8_layout();
     mapped_host_tail();
+    mixed_prewarm_with_inactive_paged_slots();
     paged_resident_slots();
     paged_decode_reservation();
     grouped_read_pieces();

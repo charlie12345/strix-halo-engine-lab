@@ -151,10 +151,10 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     const unsigned configured_lanes =
         out.slots != 0U ? out.slots : std::min(explicit_rows.value_or(kMiniServeLaneRows), out.context);
     // STRIX_SERVE_FIXED_ROUND: bound with the backend fact and the MoE regime at the configured lanes BEFORE the step
-    // plan, whose defaults it composes (CUDA wide verify needs the step and a fixed head); receipt when set.
+    // plan, whose defaults it composes. The selected service reports whether it admitted wide verify.
     const auto requested_tier = *out.weight_options.tier.profile;
     const bool fixed_round_regime = serve::ResidentArithmeticPolicy::fixed_round_grouped_regime(configured_lanes);
-    (void)serve::FixedSpecRound::bind(requested_tier, resolved.backend == "hip", &std::cerr, fixed_round_regime);
+    (void)serve::FixedSpecRound::bind(requested_tier, resolved.backend == "hip", nullptr, fixed_round_regime);
     out.decode_step = serve::ResidentDecodeStepPlan::resolve(requested_tier, resolved.backend == "cuda",
         out.weight_options.tier.env, serve::FixedSpecRound::implied(requested_tier));
     const bool named_packed = std::ranges::any_of(out.weight_options.tier.variants, [](const auto& variant) {
@@ -178,7 +178,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     out.tier = resolution.profile;
     // A resolution that moved the tier re-binds the round for the resolved tier (its step defaults stay as resolved).
     if (out.tier != requested_tier)
-        (void)serve::FixedSpecRound::bind(out.tier, resolved.backend == "hip", &std::cerr, fixed_round_regime);
+        (void)serve::FixedSpecRound::bind(out.tier, resolved.backend == "hip", nullptr, fixed_round_regime);
     const auto arithmetic = serve::ResidentArithmeticPolicy::from_env(out.tier, resolved.backend == "hip");
     {
         profile::Regime co_forward_regime{};

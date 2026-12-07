@@ -5,6 +5,8 @@
 #include "strix/serve/cohort_pass_limits.hpp"
 #include "strix/serve/fixed_spec_round.hpp"
 #include "strix/serve/resident_arithmetic.hpp"
+#include "strix/serve/resident_decode_step.hpp"
+#include "strix/serve/resident_head_policy.hpp"
 #include "strix/serve/speculative_replay.hpp"
 
 #include <algorithm>
@@ -96,7 +98,7 @@ void receipts() {
     const auto on = out.str();
     require(contains(on, "strix-fixed-round/v2 state=on reason=none backend=cuda tier=fast depth=7 lane_rows=8 "
                          "implies=wide-verify,cuda-fast-grouped-moe,draft-replay,full-depth-grant,"
-                         "resident-decode-step,fixed-a16-head\n"), "on receipt");
+                         "resident-decode-step,fixed-tensor-head\n"), "on receipt");
     std::ostringstream hip;
     (void)FixedSpecRound::bind(true, Name::fast, true, &hip);
     require(contains(hip.str(), "state=off reason=hip-priced-wide-round-slower backend=hip") &&
@@ -105,6 +107,55 @@ void receipts() {
     (void)FixedSpecRound::bind(false, Name::fast, false, &unset);
     require(unset.str().empty(), "no receipt when the switch is unset");
     require(!FixedSpecRound::active(), "unset binds inactive");
+}
+
+void wide_verify_admission() {
+    namespace profile = strix::profile;
+    using strix::lowprec::TensorActivationPolicy;
+    using strix::lowprec::TensorWeight;
+    using strix::serve::FixedRoundArm;
+    using strix::serve::ResidentDecodeStepPlan;
+    using strix::serve::ResidentHeadPolicy;
+    constexpr profile::TensorWeightLevers levers{"head", "attention", "draft", "a8"};
+    constexpr auto lever = profile::tensor_head_lever("head", "TEST_HEAD", "head-a16", "head-w8a8", {});
+    profile::Resolution profile_result;
+    profile_result.profile = Name::turbo;
+    auto& head_entry = profile_result.entries.emplace_back();
+    head_entry.lever = &lever;
+    head_entry.value = "1";
+    set_env("STRIX_CUDA_TENSOR_HEAD_ALL_ROWS", nullptr);
+    (void)FixedSpecRound::bind(FixedRoundArm::shape, Name::turbo, false, nullptr);
+    const profile::Lookup no_explicit_step = [](const char*) -> const char* { return nullptr; };
+    const auto step = ResidentDecodeStepPlan::resolve(Name::turbo, true, no_explicit_step,
+                                                      FixedSpecRound::implied(Name::turbo));
+    const auto head_policy = [&] {
+        const auto weights = profile::resolve_tensor_weights(profile_result, levers, {.head = TensorWeight::int8_row}, false);
+        return ResidentHeadPolicy{weights.head, true, weights.cuda_head_all_rows, weights.head_activation};
+    };
+    const auto banded = head_policy();
+    require(step.enabled && step.fixed_round_head && banded.activation == TensorActivationPolicy::by_rows &&
+            !banded.fixed_int8() && !step.wide_verify_identity(banded.fixed_int8()),
+            "TURBO tensor head=1 resolves to a row band and cannot admit the implied wide verify");
+    std::ostringstream declined;
+    FixedSpecRound::admit_wide_verify(0U, declined);
+    require(!FixedSpecRound::active() && !FixedSpecRound::shape_guard() && !FixedSpecRound::implied(Name::turbo) &&
+            contains(declined.str(), "state=off reason=wide-verify-unavailable") &&
+            contains(declined.str(), "implies=none") && !contains(declined.str(), "state=on"),
+            "zero admitted rows disable the shape arm and its runtime defaults");
+
+    head_entry.value = "w8a8";
+    require(head_policy().fixed_int8() && step.wide_verify_identity(head_policy().fixed_int8()),
+            "a fixed tensor head satisfies the CUDA identity with the same step");
+    (void)FixedSpecRound::bind(FixedRoundArm::shape, Name::turbo, false, nullptr);
+    std::ostringstream admitted;
+    FixedSpecRound::admit_wide_verify(2U * FixedSpecRound::lane_rows, admitted);
+    require(FixedSpecRound::active() && FixedSpecRound::shape_guard() && contains(admitted.str(), "state=on reason=none"),
+            "an admitted two-lane wide plan keeps the shape arm");
+    (void)FixedSpecRound::bind(true, Name::standard, false, nullptr);
+    std::ostringstream exact;
+    FixedSpecRound::admit_wide_verify(0U, exact);
+    require(contains(exact.str(), "state=off reason=requires-fast-or-turbo"), "admission preserves the EXACT decline");
+    (void)FixedSpecRound::bind(false, Name::fast, false, nullptr);
 }
 
 void implied_defaults() {
@@ -178,7 +229,7 @@ void arms() {
     require(FixedSpecRound::active() && FixedSpecRound::shape_guard(), "shape arm binds the guard");
     require(contains(out.str(), "strix-fixed-round/v2 state=on reason=none backend=cuda tier=fast depth=7 lane_rows=8 "
                                 "implies=wide-verify,cuda-fast-grouped-moe,draft-replay,full-depth-grant,"
-                                "resident-decode-step,fixed-a16-head arm=shape control=round-off+implied-explicit\n"),
+                                "resident-decode-step,fixed-tensor-head arm=shape control=round-off+implied-explicit\n"),
             "shape receipt names the arm and its control");
     (void)FixedSpecRound::bind(FixedRoundArm::composed, Name::fast, false, nullptr);
     require(FixedSpecRound::active() && !FixedSpecRound::shape_guard(), "composed arm: no guard");
@@ -418,6 +469,7 @@ void rounds_match_plain() {
 int main() {
     resolution();
     receipts();
+    wide_verify_admission();
     implied_defaults();
     regime();
     arms();

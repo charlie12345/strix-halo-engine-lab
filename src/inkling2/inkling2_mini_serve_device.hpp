@@ -628,9 +628,11 @@ inline MiniServeCohort make_mini_device_cohort(
         ? cohort->prepare_window_programs(slot_budget, admission_memory, admitted_footprint, ready_memory,
                                           mini_gpu::memory_info)
         : serve::ResidentWindowPreparation{};
-    serve::WideVerifyPlan::report_reservation(wide_verify, cohort->wide_verify_plan(), lanes,
+    const auto admitted_wide_verify = cohort->wide_verify_plan();
+    serve::FixedSpecRound::admit_wide_verify(admitted_wide_verify.rows, std::cerr);
+    serve::WideVerifyPlan::report_reservation(wide_verify, admitted_wide_verify, lanes,
         wide_target_row_bytes, window_programs.bytes, admitted_footprint.bytes, admitted_footprint.first_resident,
-        ready_memory.free, windows_declined);
+        ready_memory.free, windows ? "wide verify route not admitted" : windows_declined);
     cohort->prepare_round_drafts();
     cohort->prepare_cohort_programs(slot_budget, admission_memory.free, admitted_footprint,
         window_programs.decline ? 0U : window_programs.bytes, ready_memory, mini_gpu::memory_info);

@@ -106,13 +106,16 @@ servida en CUDA FAST/TURBO: cada carril propone 7 tokens en cada ronda, la cohor
 rellenadas a la escalera de cubos anchos (hasta 512 filas) con programas reproducidos, y el borrador sucesor corre
 en el mismo programa encadenado. Pone a `1` por defecto `STRIX_SERVE_WIDE_VERIFY`, `STRIX_CUDA_FAST_GROUPED_MOE` y
 `STRIX_SERVE_SPECULATIVE_REPLAY` (un `0` o `1` explícito de cualquiera sigue mandando) y concede la profundidad
-completa en vez de ponerle precio a cada ronda. CUDA solo admite la verificación ancha con el paso residente de
-decode y una cabeza tensor fija, así que el interruptor también pone por defecto `STRIX_RESIDENT_DECODE_STEP=1`, con
-la cabeza W8A8 propia del paso apagada y la cabeza tensor A16 fija del modelo encendida (los valores explícitos
-mandan). Enlaza la imagen MoE agrupada con cualquier número de carriles configurados (su verificación ancha es una
-pasada agrupada); solo un `STRIX_CUDA_FAST_GROUPED_MOE=0` explícito lo deja apagado, con motivo `moe-regime-packed`. La
-primera ronda rellenada de cada cubo imprime `strix-wide-verify-round/v1 ... missing=none engaged=1`. EXACT nunca cambia; HIP lo rechaza. Al arrancar
-imprime `strix-fixed-round/v2 state=... reason=...`. Las filas de verificación usan la misma aritmética fija por fila que
+completa en vez de ponerle precio a cada ronda. CUDA admite la verificación ancha con el paso residente de decode
+y una cabeza tensor fija. El interruptor pone `STRIX_RESIDENT_DECODE_STEP=1` por defecto, desactiva de forma
+predeterminada la cabeza W8A8 del paso y solicita la cabeza tensor del modelo. FAST suele seleccionar A16 fija.
+La cabeza de TURBO, que varía según el número de filas, impide la verificación ancha. Una cabeza W8A8 fija
+explícita puede cumplir el requisito. El interruptor enlaza la imagen MoE agrupada con cualquier número de
+carriles configurados. `STRIX_CUDA_FAST_GROUPED_MOE=0` explícito desactiva la ronda fija con `moe-regime-packed`.
+La primera ronda rellenada de cada cubo imprime `strix-wide-verify-round/v1 ... missing=none engaged=1`.
+EXACT no cambia e HIP rechaza la ronda fija. El servicio seleccionado imprime `strix-fixed-round/v2 state=... reason=...`
+después de admitir la verificación ancha. Si el plan admitido no admite dos carriles de profundidad fija, el recibo
+indica `state=off reason=wide-verify-unavailable` y el servicio usa su planificación habitual. Las filas de verificación usan la misma aritmética fija por fila que
 el decode normal, así que los ids no dependen del ancho vivo.
 
 `STRIX_SERVE_FIXED_ROUND=shape` es la misma composición con una forma fija capturada (`FixedSpecRound::capture`,

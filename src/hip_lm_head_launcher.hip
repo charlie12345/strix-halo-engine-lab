@@ -25,6 +25,7 @@
 #include "strix/dispatch_resources.hpp"
 #include "strix/dense_rows_tile.hpp"
 #include "strix/dense_rows_wave.hpp"
+#include "strix/lm_head_rows_form.hpp"
 #include "strix/q6p_registry.hpp"
 #include "hip_q6p_weights.hpp"
 #include "core/weight_decode.hpp"
@@ -945,6 +946,12 @@ int lm_head_rows_wide_mode() {
     }();
     return wide;
 }
+// STRIX_LM_HEAD_ROWS_LEAN_DIRECT=0 restores the unstaged rows body for cohort pieces that cannot stage;
+// STRIX_COHORT_AB_OFF=headlean is the in-process A/B.
+bool lm_head_rows_lean_direct_enabled() {
+    static const bool on = ::strix::envcfg::flag("STRIX_LM_HEAD_ROWS_LEAN_DIRECT", true);
+    return on && !known_window_cohort_feature_off("headlean");
+}
 template <unsigned Rows, bool Q6, bool Q4 = false>
 void launch_lm_head_rows_format(const LmHeadRowsViews& views, const void* weights,
     std::uint32_t hidden, std::uint32_t vocab, hipStream_t stream, const std::uint32_t* halt = nullptr) {
@@ -966,6 +973,18 @@ void launch_lm_head_rows_format(const LmHeadRowsViews& views, const void* weight
             dim3((vocab + rows_per_block - 1U) / rows_per_block), dim3(256), static_cast<std::uint32_t>(lds), stream,
             views, weights, hidden, vocab, halt);
     } else {
+        // Cohort pieces that cannot stage (strix/lm_head_rows_form.hpp): the lean direct body, same logit bits.
+        if constexpr (!Q6 && !Q4 && Rows > lm_head_window_max_rows && Rows <= 16U) {
+            if (!halt && lm_head_rows_form(LmHeadRowsFormQuery{Rows, hidden, lm_head_rows_lds_limit,
+                    lm_head_window_max_rows, 16U, true, wide != 0, lm_head_rows_lean_direct_enabled()}) ==
+                    LmHeadRowsForm::lean_direct) {
+                const auto blocks = (vocab + hip_greedy_rows_partial_logits - 1U) / hip_greedy_rows_partial_logits;
+                STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(lean_q8_lm_head_rows_kernel<Rows, 1, false, false>),
+                    dim3(blocks), dim3(32U * lm_head_lean_waves), 0, stream, views, weights, hidden, vocab,
+                    static_cast<LeanGreedy*>(nullptr), blocks);
+                return;
+            }
+        }
         constexpr auto kernel = lm_head_rows_kernel<8, Rows, 1, Q6, Q4>();
         STRIX_HIP_LAUNCH_GGL(Wave32, kernel,
             dim3((vocab + 7U) / 8U), dim3(256), 0, stream, views, weights, hidden, vocab, halt);

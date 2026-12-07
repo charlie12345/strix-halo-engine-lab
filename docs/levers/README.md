@@ -1189,6 +1189,7 @@ Removal candidates, not proven dead.
 | `STRIX_LM_HEAD_FUSED_GREEDY` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_LM_HEAD_ROWS_GREEDY` | flag | on | unclassified | `docs/getting-started/engine-reference.md` |
 | `STRIX_LM_HEAD_ROWS_LEAN` | text | site | unclassified | `docs/decisions/decision-register.md` |
+| `STRIX_LM_HEAD_ROWS_LEAN_DIRECT` | flag | on | unclassified | `docs/getting-started/engine-reference.md` |
 | `STRIX_LM_HEAD_ROWS_WIDE` | text | site | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_LOAD_BALLOON_BYTES` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_LOAD_HASH_OUT` | text | site | unclassified | `docs/engine/scheduling/weight-load-queue.md` |

@@ -542,6 +542,9 @@ protocols. Compare completed captures with `tools/bitcalc_cmp.py`.
 
 Opt-in experiments that were measured and not adopted: `STRIX_WEIGHTS_COARSE_GRAINED=1`,
 `STRIX_HC_ROWS_FUSED_NORM=1`, `STRIX_LM_HEAD_ROWS_WIDE=w16|direct`, `STRIX_MOE_GATEUP_CHUNK=5`.
+Cohort LM head pieces whose staged input copy exceeds the 48 KiB shared-memory budget (9..16 rows; 13..16 at
+hidden 2048) run the lean direct rows body, bit-identical to R1 (`include/strix/lm_head_rows_form.hpp`); rollback
+`STRIX_LM_HEAD_ROWS_LEAN_DIRECT=0` (incumbent unstaged body), in-process A/B `STRIX_COHORT_AB_OFF=headlean`.
 Kernel-level fallbacks for the newest prefill kernels (`STRIX_HC_WIDE_PROJECTION_KERNEL=0`,
 `STRIX_HC_WIDE_OUTPUT_KERNEL=0`, `STRIX_DENSE_A8_LDS=0|2`, `STRIX_GDN_FUSED_A8=0`, `STRIX_PREFILL_PLE_WIDE=0`)
 select the previous bit-identical kernels; they exist for A/B checks.

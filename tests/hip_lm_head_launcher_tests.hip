@@ -1036,6 +1036,30 @@ void bench_rows() {
     check(hipFree(partials), "free bench partials");
 }
 
+// Qwen4 C8 cohort head piece: 16 rows of a real-shape 248320 x 2048 Q8_0 head (synthetic values), bit-exact check
+// against R1 plus timing. The form follows the process levers (STRIX_LM_HEAD_ROWS_LEAN_DIRECT=0 = incumbent
+// unstaged body, STRIX_LM_HEAD_COHORT_LEAN=1 = two 8-row lean pieces).
+void bench_cohort_rows() {
+    constexpr std::uint32_t width = 2048U, vocab = 248320U, rows = 16U;
+    RowsHead f(rows, width, vocab);
+    f.upload_weights(make_weights(vocab, width));
+    for (std::uint32_t r = 0; r < rows; ++r) f.upload_input(r, rows_input(r, width, 0U));
+    const auto launcher = strix::make_hip_lm_head_launcher(f.id, &f.config);
+    f.poison(); f.serial(launcher);
+    const auto reference = f.read();
+    f.poison(); f.window(f.contexts);
+    const auto candidate = f.read();
+    bool same = true;
+    for (std::uint32_t r = 0; r < rows; ++r)
+        same = same && std::equal(reference[r].begin(), reference[r].begin() + vocab, candidate[r].begin());
+    expect(same, "real-shape cohort LM head piece equals every R1 logit word");
+    const auto one = median_ms(f.stream, [&] { f.scoped([&] { launcher.function(f.contexts[0], launcher.user_data); }); });
+    const auto multi = median_ms(f.stream, [&] { f.window(f.contexts); });
+    std::cout << "LM_HEAD_COHORT_BENCH shape=" << vocab << "x" << width << " T=" << rows << " r1_one_ms=" << one
+              << " rows_ms=" << multi << " rows_over_one=" << multi / one << " r1_identity=" << (same ? "PASS" : "FAIL")
+              << '\n';
+}
+
 void test_reordering_negative_control() {
     std::array<float, 256> leaves{};
     leaves[0] = 1e20F; leaves[4] = -1e20F; leaves[128] = 3.14F;
@@ -1098,6 +1122,12 @@ int main() try {
             run_rows_case(rows, 288U, 7U, pattern, rows % 2U == 0U);
         }
     for (const auto width : {32U, 256U, 640U, 10240U}) run_rows_case(8U, width, 19U, 1U);
+    // Cohort pieces (9..16 rows, and two pieces): staged where the copy fits, lean direct where it does not
+    // (strix/lm_head_rows_form.hpp), unstaged for widths the lean body does not take; every logit equals R1.
+    for (const auto rows : {9U, 10U, 13U, 16U, 24U})
+        for (const auto pattern : {0U, 1U}) run_rows_case(rows, 2560U, 4099U, pattern);
+    for (const auto rows : {12U, 13U, 16U}) run_rows_case(rows, 2048U, 523U, 1U);
+    run_rows_case(16U, 288U, 7U, 0U);
     run_rows_case(3U, 2560U, 1U, 0U);
     rows_q4_identity();
     rows_rejections();
@@ -1107,6 +1137,7 @@ int main() try {
     }
     greedy_rows_case(8U, 1U);
     if (const auto* bench = ::strix::levers::raw("STRIX_LM_HEAD_ROWS_BENCH"); bench && *bench == '1') bench_rows();
+    if (const auto* bench = ::strix::levers::raw("STRIX_LM_HEAD_COHORT_BENCH"); bench && *bench == '1') bench_cohort_rows();
     if (failures == 0) {
         std::cout
             << "HIP LM-head launcher tests passed\n";

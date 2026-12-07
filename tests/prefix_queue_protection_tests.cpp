@@ -11,6 +11,7 @@
 
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <span>
 #include <stdexcept>
@@ -563,6 +564,48 @@ void hot_guard_and_legacy_read() {
         require(cache.find_longest(id, c, rows, c.size()) != nullptr, "legacy read within quota is served");
         require(calls == 1 && asked == blocks * segment_bytes + 24, "guard asked once for fixed block + all segments");
         require(allocations == blocks + 1, "one allocation per segment plus the fixed block");
+    }
+    {   // cx-revcache4 H5: a legacy read holds a credit for the whole operation. A second reader starting while the first
+        // holds its credit (nested from the first's guard call, i.e. between its check and its allocations) asks the
+        // guard for both reads, not only its own.
+        const auto h5_one = blocks * segment_bytes + 24;
+        strix::PrefixStateCache cache(policy, counting);
+        std::vector<std::uint64_t> h5_seen; bool h5_nested = false;
+        cache.set_allocation_guard([&](std::uint64_t n) {
+            h5_seen.push_back(n);
+            if (!h5_nested) {
+                h5_nested = true;
+                require(cache.find_longest(id, c, rows, c.size()) != nullptr, "second concurrent legacy reader is served");
+            }
+            return true;
+        });
+        require(cache.find_longest(id, c, rows, c.size()) != nullptr, "first legacy reader is served");
+        require(h5_seen.size() == 2 && h5_seen[0] == h5_one && h5_seen[1] == 2 * h5_one,
+            "concurrent legacy readers are charged together: the guard sees both credits");
+        h5_seen.clear(); h5_nested = true;
+        strix::PrefixStateCache h5_after(policy, counting);
+        h5_after.set_allocation_guard([&](std::uint64_t n) { h5_seen.push_back(n); return true; });
+        require(h5_after.find_longest(id, c, rows, c.size()) != nullptr && h5_seen.size() == 1 && h5_seen[0] == h5_one,
+            "credits are returned when the reads end");
+    }
+    {   // cx-revcache4 H5: a segment file replaced between the size check and the read (here: from inside the guard
+        // call, after inspection) is refused before its payload allocation; the request recomputes.
+        allocations = 0;
+        strix::PrefixStateCache cache(policy, counting);
+        cache.set_allocation_guard([&](std::uint64_t) {
+            for (const auto& h5_entry : std::filesystem::directory_iterator(directory)) {
+                const auto h5_name = h5_entry.path().filename().string();
+                if (h5_name.rfind("seg-", 0) != 0) continue;
+                std::fstream h5_file(h5_entry.path(), std::ios::in | std::ios::out | std::ios::binary);
+                std::uint64_t h5_bytes = 0;
+                h5_file.seekg(120); h5_file.read(reinterpret_cast<char*>(&h5_bytes), sizeof(h5_bytes)); // SegmentHeader::payload_bytes
+                h5_bytes += 64U;
+                h5_file.seekp(120); h5_file.write(reinterpret_cast<const char*>(&h5_bytes), sizeof(h5_bytes));
+            }
+            return true;
+        });
+        require(!cache.find_longest(id, c, rows, c.size()) && allocations == 1,
+            "a segment replaced after the size check is refused before its allocation (only the fixed block was allocated)");
     }
     std::filesystem::remove_all(directory);
     // The key digest is the digest of the loaded bytes; a configured role without one is an error.

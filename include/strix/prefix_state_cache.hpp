@@ -673,7 +673,8 @@ private:
     std::shared_ptr<const PrefixCacheCheckpoint> load_from_disk(const ModelContentIdentity& identity,
         const ModelContentIdentity& digest, std::span<const std::uint32_t> tokens, std::uint32_t block_rows);
     std::shared_ptr<const PrefixCacheSegment> load_segment(const ModelContentIdentity& identity,
-        const ModelContentIdentity& digest, std::uint32_t block_rows, Reservation* reservation);
+        const ModelContentIdentity& digest, std::uint32_t block_rows, Reservation* reservation,
+        std::uint64_t inspected_payload_bytes = UINT64_MAX);
     void write_to_disk(const PrefixCacheCheckpoint&);
     void enforce_disk_budget();
     void update_disk_gauge();
@@ -700,6 +701,8 @@ private:
     std::list<ModelContentIdentity> lru_;  // front: least recently used
     std::map<ModelContentIdentity, std::weak_ptr<const PrefixCacheSegment>, DigestLess> segments_;
     PrefixStateCacheStats stats_;
+    // Bytes claimed by legacy disk reads in flight (load_from_disk): one credit per read, held for the whole read.
+    std::uint64_t legacy_read_credit_ = 0;
     // Refusals run outside lookup locks; no allocation or additional store lock.
     static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
     std::array<std::atomic<std::uint64_t>,prefix_certificate_decline_names.size()> certificate_declines_{};

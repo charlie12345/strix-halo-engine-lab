@@ -849,6 +849,11 @@ metadata (0) from certificate plus metadata (1). The section checksum covers bot
 segments, digest chains, paths and store are unchanged. A certified disk candidate
 must pass the same certificate, token, complete-state and cold-cursor preflight as
 RAM before hit credit or device copies. Legacy and certified reads never cross.
+A legacy read holds no quota reservation; it holds a credit for the whole read instead.
+It claims its bytes, then asks the physical headroom guard once for every byte that legacy
+reads in flight have claimed, before its first pinned allocation. Each segment's size is
+checked again at its read, and a file replaced after the size check is refused before its
+allocation (the request recomputes).
 An invalid candidate misses or falls back to a shorter checkpoint. Restart uses
 the same binary, model, runtime, capacity, execution signature and scheduler
 namespace. Named session envelopes are a separate continuation protocol.

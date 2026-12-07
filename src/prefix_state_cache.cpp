@@ -1683,7 +1683,8 @@ std::shared_ptr<const PrefixCacheCheckpoint> PrefixStateCache::find_longest(cons
 }
 
 std::shared_ptr<const PrefixCacheSegment> PrefixStateCache::load_segment(const ModelContentIdentity& identity,
-    const ModelContentIdentity& digest, std::uint32_t block_rows, Reservation* reservation) {
+    const ModelContentIdentity& digest, std::uint32_t block_rows, Reservation* reservation,
+    std::uint64_t inspected_payload_bytes) {
     if (auto retained = find_segment(digest)) return retained;
     File file(segment_path(policy_.disk_directory, digest), "rb", File::Stream::payload);
     if (!file.open()) throw std::runtime_error("prefix cache segment file is missing");
@@ -1692,6 +1693,9 @@ std::shared_ptr<const PrefixCacheSegment> PrefixStateCache::load_segment(const M
     if (header.magic != segment_magic || get(header.identity) != identity || get(header.digest) != digest ||
         header.block_rows != block_rows)
         throw std::runtime_error("prefix cache segment header does not match");
+    // The size admitted before the first allocation is the size read: a file replaced in between is refused here.
+    if (inspected_payload_bytes != UINT64_MAX && header.payload_bytes != inspected_payload_bytes)
+        throw std::runtime_error("prefix cache segment changed between its size check and its read");
     auto segment = std::make_shared<PrefixCacheSegment>();
     segment->identity = identity;
     segment->digest = digest;
@@ -1729,6 +1733,7 @@ std::shared_ptr<const PrefixCacheCheckpoint> PrefixStateCache::load_from_disk(co
     // Inspect all payload sizes before the first pinned allocation. Conservative credits
     // also cover segments another reader may release between inspection and loading.
     std::uint64_t payload_bytes = header.fixed_bytes;
+    std::vector<std::uint64_t> inspected(static_cast<std::size_t>(header.segment_count));
     {
         for (std::uint64_t k = 0; k < header.segment_count; ++k) {
             ModelContentIdentity sd;
@@ -1740,13 +1745,38 @@ std::shared_ptr<const PrefixCacheCheckpoint> PrefixStateCache::load_from_disk(co
                 std::lock_guard lock(mutex_); ++stats_.budget_skips; return nullptr;
             }
             payload_bytes += sh.payload_bytes;
+            inspected[static_cast<std::size_t>(k)] = sh.payload_bytes;
         }
     }
-    // Legacy reads hold no reservation: ask the physical guard once for the whole operation, before the
-    // first pinned allocation (fixed block and every segment), so a checkpoint persisted under a larger
-    // quota is refused here and the request recomputes.
-    if (policy_.legacy && allocation_guard_ && payload_bytes && !allocation_guard_(payload_bytes)) {
-        std::lock_guard lock(mutex_); ++stats_.capture_skips_headroom; return nullptr;
+    // Legacy reads hold no reservation but a credit for the whole operation: the read claims its bytes, then asks the
+    // physical guard once for every byte claimed by legacy reads in flight (its own included), before the first
+    // pinned allocation (fixed block and every segment). Concurrent readers therefore never pass a guard each asked
+    // only for its own read, and a checkpoint persisted under a larger quota is refused here (the request
+    // recomputes). The credit is returned when the read ends, on every exit.
+    struct LegacyReadCredit {
+        PrefixStateCache* store = nullptr;
+        std::uint64_t claimed = 0;
+        LegacyReadCredit() = default;
+        LegacyReadCredit(const LegacyReadCredit&) = delete;
+        LegacyReadCredit& operator=(const LegacyReadCredit&) = delete;
+        ~LegacyReadCredit() {
+            if (!store) return;
+            std::lock_guard lock(store->mutex_);
+            store->legacy_read_credit_ -= claimed;
+        }
+    } credit;
+    if (policy_.legacy && payload_bytes) {
+        std::uint64_t in_flight = 0;
+        {
+            std::lock_guard lock(mutex_);
+            if (legacy_read_credit_ > UINT64_MAX - payload_bytes) { ++stats_.budget_skips; return nullptr; }
+            legacy_read_credit_ += payload_bytes;
+            in_flight = legacy_read_credit_;
+        }
+        credit.store = this; credit.claimed = payload_bytes;
+        if (allocation_guard_ && !allocation_guard_(in_flight)) {
+            std::lock_guard lock(mutex_); ++stats_.capture_skips_headroom; return nullptr;
+        }
     }
     auto reservation = policy_.legacy ? Reservation{} : reserve(payload_bytes);
     if (!policy_.legacy && !reservation) return nullptr;
@@ -1778,7 +1808,8 @@ std::shared_ptr<const PrefixCacheCheckpoint> PrefixStateCache::load_from_disk(co
     for (std::uint64_t k = 0; k < header.segment_count; ++k) {
         ModelContentIdentity segment_digest;
         std::memcpy(segment_digest.bytes.data(), segment_digests.data() + k * 32, 32);
-        auto segment = load_segment(identity, segment_digest, block_rows, policy_.legacy ? nullptr : &reservation);
+        auto segment = load_segment(identity, segment_digest, block_rows, policy_.legacy ? nullptr : &reservation,
+            inspected[static_cast<std::size_t>(k)]);
         // The chain must be exactly the requested tokens.
         if (segment->block_index != k || segment->parent != previous ||
             !std::equal(segment->tokens.begin(), segment->tokens.end(),

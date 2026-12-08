@@ -202,6 +202,46 @@ inline std::function<deploy::Footprint(unsigned)> exchange_mode_owners(unsigned 
     return d;
 }
 
+// A family whose replica executor runs its split program with both ranks in one process (an in-process pair on one
+// node) charges every owner of both ranks on that node: weights, the complete state reservation, workspaces, staging and
+// extras. The replica then executes the split arithmetic, so its tokens are the split pair's tokens.
+[[nodiscard]] inline deploy::Footprint co_resident_footprint(const deploy::Footprint& first, const deploy::Footprint& second,
+                                                            std::uint32_t context, std::uint32_t slots) {
+    const auto kv = [&](const deploy::Footprint& f) {
+        return f.kv_total ? f.kv_total : deploy::checked_mul(deploy::checked_mul(f.kv_per_token, context), slots);
+    };
+    deploy::Footprint out;
+    out.weights = deploy::checked_add(first.weights, second.weights);
+    out.kv_per_token = deploy::checked_add(first.kv_per_token, second.kv_per_token);
+    out.kv_total = deploy::checked_add(kv(first), kv(second));
+    out.workspace = deploy::checked_add(first.workspace, second.workspace);
+    out.staging = deploy::checked_add(first.staging, second.staging);
+    for (const auto* f : {&first, &second}) {
+        out.extra.insert(out.extra.end(), f->extra.begin(), f->extra.end());
+        out.elastic_extra.insert(out.elastic_extra.end(), f->elastic_extra.begin(), f->elastic_extra.end());
+    }
+    return out;
+}
+
+// A refused deployment plan refuses every mode: inspection and execution report the plan's reason and no mode runs
+// (the selector never sizes a geometry the plan did not admit).
+[[nodiscard]] inline ModeDecision refused_mode(StartupMode requested, std::uint32_t context, std::uint32_t slots, std::string reason) {
+    ModeDecision d;
+    d.requested = requested;
+    d.context = context;
+    d.slots = slots;
+    d.reason = std::move(reason);
+    return d;
+}
+[[nodiscard]] inline ModeDecision plan_refused_mode(StartupMode requested, const deploy::Plan& plan) {
+    return refused_mode(requested, plan.chosen.context ? plan.chosen.context : plan.requested.context,
+        plan.chosen.slots ? plan.chosen.slots : plan.requested.slots,
+        "deployment plan refused: " + (plan.refusal.empty() ? std::string("no candidate admitted") : plan.refusal));
+}
+
+// The process status of a --print-effective-config inspection: 0 exactly when the live launch would start a mode.
+[[nodiscard]] inline int inspection_status(const ModeDecision& d) noexcept { return d.effective ? 0 : 2; }
+
 // One admitted plan for inspection and execution. A family that takes --deploy with --pair-mode resolves the
 // deployment plan first and hands its geometry to resolve_mode, so the decision charges exactly what the plan admitted.
 struct PlanGeometry { std::uint32_t context = 0, slots = 0; };

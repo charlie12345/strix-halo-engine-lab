@@ -94,15 +94,36 @@ int main() try {
     check(duplicate, "duplicate mode refused");
 
     // The executors the bindings declare today (apps/qwen_deploy.inc resolve_pair_mode: whole model, replica bound,
-    // no split form, no handoff; apps/deepseek41_deploy.inc deepseek_pair_mode: whole and EP2 footprints, split only).
+    // no split form, no handoff; apps/deepseek41_deploy.inc deepseek_pair_mode: EP2 split, and replica = both EP2 ranks
+    // in one process, charged with co_resident_footprint).
     auto qwen_bound = qwen;
     qwen_bound.split = {};
     qwen_bound.split_form = {};
     qwen_bound.disaggregate_bound = false;
-    auto ds_bound = deepseek;
-    ds_bound.replica_bound = false;
+    const auto ds_rank = [](unsigned) {
+        deploy::Footprint f;
+        f.weights = 79 * GiB;
+        f.kv_per_token = 32U * 1024U;  // attention TP: half the heads' state per rank
+        f.workspace = 5 * GiB;
+        f.staging = GiB;
+        f.elastic_extra.emplace_back("optional-cache", GiB);
+        return f;
+    };
+    pair::ModeInventory ds_bound;
+    ds_bound.whole = [=](unsigned) { return pair::co_resident_footprint(ds_rank(0), ds_rank(1), 32768, 4); };
+    ds_bound.split = ds_rank;
+    ds_bound.replica_bound = true;
     ds_bound.split_form = "ep2";
     ds_bound.disaggregate_bound = false;
+    {
+        const auto both = pair::co_resident_footprint(ds_rank(0), ds_rank(1), 32768, 4);
+        check(both.weights == 158 * GiB && both.kv_total == 8 * GiB && both.workspace == 10 * GiB && both.staging == 2 * GiB &&
+              both.elastic_extra.size() == 2, "co-resident ledger: both ranks' weights, state, workspaces and caches");
+        auto fixed = ds_rank(0);
+        fixed.kv_total = 3 * GiB;
+        check(pair::co_resident_footprint(fixed, ds_rank(1), 32768, 4).kv_total == 7 * GiB,
+              "a complete state reservation is charged as given, a per-token one at context x slots");
+    }
     const auto role = [](const pair::ModeDecision& d, unsigned rank) {
         const auto json = pair::mode_json(d);
         return json.find("nodes")->as_array().at(rank).find("role")->as_string();
@@ -113,12 +134,15 @@ int main() try {
           role(q128, 1) == "replica", "Qwen4 128 GiB: replica on both nodes");
     const auto d128 = resolve(small, ds_bound);
     check(d128.preferred == Mode::split && d128.effective == Mode::split && role(d128, 0) == "split", "DeepSeek 128 GiB: split");
-    // 192 GiB class: the whole DeepSeek pack fits, the capacity preference is replica; the HIP serve binds the split
-    // pair only (world 2), so auto runs split and says why, and an explicit replica request is refused.
+    // 192 GiB class: both EP2 ranks fit on each node, so auto and an explicit request run two replicas (cx-pairrev3 HIGH 1).
     const auto d192 = resolve(large, ds_bound);
-    check(d192.preferred == Mode::replica && d192.effective == Mode::split &&
-          d192.reason.find("replica executor unavailable") != std::string::npos, "DeepSeek 192 GiB: preference replica, split runs");
-    check(!resolve(large, ds_bound, Mode::replica).effective, "DeepSeek 192 GiB explicit replica refused");
+    check(d192.preferred == Mode::replica && d192.effective == Mode::replica && d192.replicas[0] && d192.replicas[1] &&
+          role(d192, 0) == "replica" && role(d192, 1) == "replica", "DeepSeek 192 GiB: replica on both nodes");
+    check(resolve(large, ds_bound, Mode::replica).effective == Mode::replica, "DeepSeek 192 GiB explicit replica");
+    check(resolve(small, ds_bound, Mode::replica).effective == std::nullopt, "DeepSeek 128 GiB explicit replica refused");
+    const auto d_mixed = resolve(mixed, ds_bound);
+    check(d_mixed.effective == Mode::replica && !d_mixed.replicas[0] && d_mixed.replicas[1] && role(d_mixed, 0) == "idle" &&
+          role(d_mixed, 1) == "replica", "DeepSeek 128 + 192 GiB: one replica, the small node idles");
     check(resolve(large, qwen_bound).effective == Mode::replica, "Qwen4 192 GiB: replica");
     // Insufficient memory: no mode is admitted, and the receipt names the reason; context and slots are not lowered.
     const std::array tiny{profile(64), profile(64)};
@@ -173,6 +197,17 @@ int main() try {
     deploy::Plan no;
     no.refusal = "insufficient memory";
     check(throws([&] { (void)pair::plan_geometry(no); }), "a refused plan has no geometry");
+    // cx-pairrev3 HIGH 2: a refused plan refuses every mode; inspection exits nonzero exactly when no mode runs.
+    no.requested.context = 8192;
+    no.requested.slots = 2;
+    const auto plan_no = pair::plan_refused_mode(Mode::automatic, no);
+    check(!plan_no.effective && !plan_no.preferred && plan_no.reason == "deployment plan refused: insufficient memory" &&
+          plan_no.context == 8192 && plan_no.slots == 2 && pair::inspection_status(plan_no) == 2,
+          "refused plan: no mode, the plan's reason, status 2");
+    check(pair::mode_json(plan_no).find("effective")->as_string() == "pending" &&
+          pair::mode_json(plan_no).find("nodes")->as_array().at(0).find("role")->as_string() == "idle", "refused plan receipt");
+    check(pair::inspection_status(q128) == 0 && pair::inspection_status(q16) == 2 && pair::inspection_status(d_mixed) == 0,
+          "inspection status follows the effective mode only");
     return 0;
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

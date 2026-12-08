@@ -4,6 +4,7 @@
 // 2. SerialAbort forwards exactly one abort and never lets two callers into the link's cancellation at once.
 #include "strix/pair/wire_mode.hpp"
 
+#include <functional>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -142,6 +143,25 @@ int main() {
         auto rr = run_pair([&](auto exchange) { (void)strix::pair::negotiate_delivery_verified(true, exchange); },
                            [&](auto exchange) { (void)strix::pair::agree_wire_mode(elided, exchange); }, &h);
         expect(rr[0] && !h, "capability exchange against another descriptor fails");
+        // cx-pairrev3 HIGH 5: the device link's transfer form (STRIX_PAIR_LINK_ONE_WAY) is agreed by the same rule for
+        // sessions without a descriptor (agree_link, covered below in both directions); a link offer against the
+        // startup record fails on both ranks.
+        auto form = run_pair([&](auto exchange) { (void)strix::pair::agree_link(strix::pair::LinkOffer{strix::pair::TransferMode::one_way, true}, exchange); },
+                             [&](auto exchange) { strix::pair::agree_pair_admission(strix::pair::PairAdmission{}, exchange); }, &h);
+        expect(form[0] && form[1] && !h, "link agreement against the startup record fails on both ranks");
+        // Pipes built on a transport-like link (Qwen3.5, Hy4) negotiate the elision on that link.
+        struct FakeLink {
+            bool verifies;
+            std::function<void(std::span<const std::byte>, std::span<std::byte>)> exchange_fn;
+            bool verifies_delivery() const { return verifies; }
+            void exchange(std::span<const std::byte> out, std::span<std::byte> in) { exchange_fn(out, in); }
+        };
+        for (const auto& caps : {std::pair{true, false}, std::pair{true, true}}) {
+            (void)run_pair([&](auto exchange) { FakeLink l{caps.first, exchange}; result[0] = strix::pair::agreed_delivery_verified(l); },
+                           [&](auto exchange) { FakeLink l{caps.second, exchange}; result[1] = strix::pair::agreed_delivery_verified(l); }, &h);
+            expect(result[0] == (caps.first && caps.second) && result[1] == result[0] && !h,
+                   "a transport-like link's elision is the AND of both ranks");
+        }
     }
     // v = 1 cut fingerprint: ranks that resolved different two-stage cuts fail before any worker (was map_fnv = 0).
     auto cut20 = two, cut21 = two;

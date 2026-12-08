@@ -53,6 +53,10 @@ struct ChannelOptions {
     // TX/RX payload slot ownership is still ordered on the device streams.
     std::size_t run_ahead_jobs = 0;
     bool replicated_state_check = false;  // opt-in on a binding that declares replicated seams
+    // Latency-bound Channel (decode): frames of at most this many bytes go through Transport::exchange_eager, which a
+    // USB4 host transport moves on the progress thread's eager loop instead of its per-stream threads (strix/xport
+    // decode_eager.hpp). 0 = the transport's own limit. <ENV>EAGER overrides (cap 1 MiB).
+    std::size_t eager_bytes = 0;
     // Reads the STRIX_GLMX_* variables over these values.
     void from_env();
 };

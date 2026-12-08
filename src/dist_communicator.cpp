@@ -487,6 +487,13 @@ public:
         if (out.size() != in.size()) fail("usb4 exchange: both directions carry the same size");
         run(&out, &in, on_wire, context, small_spin_ && xport::SmallProgress::eligible(out.size()));
     }
+    // Latency-bound caller (xport::Channel with eager_bytes, e.g. a decode Channel): messages up to eager_bytes (at most
+    // the env cap, 1 MiB) take the eager poll loop instead of the per-stream threads. STRIX_DIST_USB4_EAGER=0 keeps
+    // every message on the threads (the transport's off switch wins).
+    void exchange_eager(std::span<const std::byte> out, std::span<std::byte> in, std::size_t eager_bytes) override {
+        if (out.size() != in.size()) fail("usb4 exchange: both directions carry the same size");
+        run(&out, &in, nullptr, nullptr, small_spin_ && xport::SmallProgress::eligible(out.size()), eager_bytes);
+    }
     // Both ranks the same table (the pairing carries rank 0's in its plan).
     void set_stream_table(const std::array<std::pair<std::size_t, std::size_t>, 4>& table) { table_ = table; }
     [[nodiscard]] std::string name() const override {
@@ -973,7 +980,7 @@ private:
         fail_text(k, "usb4 stream " + names_[k] + ": " + what);
     }
     void run(const std::span<const std::byte>* out, const std::span<std::byte>* in, void (*on_wire)(void*) = nullptr,
-             void* context = nullptr, bool small_ordered = false) {
+             void* context = nullptr, bool small_ordered = false, std::size_t eager_hint = 0) {
         if (poisoned_.load(std::memory_order_acquire)) {
             std::lock_guard lock(root_mutex_);
             fail("usb4 host transport: unusable after an earlier stream failure (" + (poison_.empty() ? root_ : poison_) + ")");
@@ -982,7 +989,8 @@ private:
         const std::size_t used = streams_for(size);
         // An explicit eager=0 still disables eager dispatch. Only the ordered
         // opt-in admits the slightly larger single-token attention frames here.
-        if (size <= eager_ || (small_ordered && eager_ != 0)) {
+        const std::size_t eager_limit = eager_ != 0 ? std::max(eager_, std::min(eager_hint, std::size_t{1} << 20U)) : 0;
+        if (size <= eager_limit || (small_ordered && eager_ != 0)) {
             if (traffic_) {
                 eager_messages_.fetch_add(1, std::memory_order_relaxed);
                 eager_bytes_.fetch_add(size, std::memory_order_relaxed);

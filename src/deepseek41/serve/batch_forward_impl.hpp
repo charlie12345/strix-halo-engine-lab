@@ -367,6 +367,7 @@ struct BatchForward::Impl {
     // plain TP step runs on a Channel that leases the communicator's transport for the step (release_transport at the
     // step start, drain at its end). The two never progress the transport together (as the prefill lease, prefill.hip).
     bool decode_xport = false;
+    bool decode_eager = false;  // xport-decode-eager agreed at load: the decode Channel's frames on the eager loop
     std::optional<exec::HipRunAhead> run_ahead;
     std::optional<exec::HipHostReady> run_ahead_engram;
     Pinned<float> run_ahead_logits;

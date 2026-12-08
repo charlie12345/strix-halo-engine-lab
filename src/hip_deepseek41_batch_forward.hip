@@ -461,6 +461,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         opt.stream = st;
         opt.capacity = std::size_t{1} << 20U;  // >= 16 rows x hidden x 4 and every Engram piece; larger messages are chunked
         opt.depth = 4;                         // two layers of o_b + half-sum exchanges in flight
+        opt.eager_bytes = m.decode_eager ? opt.capacity : 0U;  // xport-decode-eager: latency-bound frames, same bits
         if (m.run_ahead) {
             const auto frames = [&](std::size_t bytes) { return bytes / opt.capacity + (bytes % opt.capacity != 0U); };
             const auto hidden = std::size_t{W} * H * sizeof(float);

@@ -1,4 +1,5 @@
 #include "batch_forward_impl.hpp"
+#include "xport/decode_eager.hpp"
 
 namespace strix::deepseek41 {
 namespace {
@@ -781,9 +782,16 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         m.decode_xport = options.communicator->agree_exchange(channel, 1U, 1U,
             dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x64787074U, 0U});
         ds41::check_decode_xport_step(channel, m.decode_xport, options.slice_logits || options.gather_logits);
+        // xport-decode-eager (src/xport/decode_eager.hpp): the decode Channel's frames on the transport's eager loop;
+        // agreed by both ranks (the same move for the same frame), Channel route only.
+        if (m.decode_xport) {
+            const bool eager = xport::decode_eager_bytes(1U) != 0U;
+            m.decode_eager = options.communicator->agree_exchange(eager, 1U, 1U,
+                dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x65616772U, 0U});
+        }
         if (channel || m.decode_xport)
-            std::fprintf(stderr, "ds41 decode xport: requested=%s effective=%s\n", ds41::decode_xport_name(channel),
-                         ds41::decode_xport_name(m.decode_xport));
+            std::fprintf(stderr, "ds41 decode xport: requested=%s effective=%s eager=%s\n", ds41::decode_xport_name(channel),
+                         ds41::decode_xport_name(m.decode_xport), m.decode_eager ? "on" : "off");
         if (m.decode_xport && dist::hip_run_ahead_enabled()) {
             m.run_ahead.emplace();
             if (m.engram_async && m.engram_reader && (!m.engram_from_lead || options.rank == 0U))

@@ -227,6 +227,8 @@ void ChannelOptions<Traits>::from_env() {
     if (const char* v = envcfg::lookup_unrecorded((std::string(Traits::kEnvironment) + "PROGRESS_CPU").c_str()); v != nullptr && *v != '\0') progress_cpu = std::atoi(v);
     if (const char* v = envcfg::lookup_unrecorded((std::string(Traits::kEnvironment) + "CRC_CPU").c_str()); v != nullptr && *v != '\0') crc_cpu = std::atoi(v);
     test_corrupt_sequence = env_u64((std::string(Traits::kEnvironment) + "TEST_CORRUPT").c_str(), test_corrupt_sequence);
+    eager_bytes = static_cast<std::size_t>(env_u64((std::string(Traits::kEnvironment) + "EAGER").c_str(), eager_bytes,
+                                                   std::uint64_t{1} << 20U));
     idle_spin_us = static_cast<unsigned>(env_u64((std::string(Traits::kEnvironment) + "IDLE_SPIN_US").c_str(), idle_spin_us,
                                                  std::numeric_limits<unsigned>::max()));
     timeout = std::chrono::milliseconds(env_u64((std::string(Traits::kEnvironment) + "TIMEOUT_MS").c_str(), static_cast<std::uint64_t>(timeout.count())));
@@ -757,6 +759,16 @@ void Channel<Traits>::fail(const std::string& why, pair::FailureReason reason) c
 template<class Traits>
 void Channel<Traits>::process(const Job& job, const Job& previous_job) {
     const auto t0 = Clock::now();
+    // ChannelOptions::eager_bytes (a latency-bound Channel, e.g. a decode step's): the transport may move these frames
+    // on this thread instead of handing them to its stream threads (Transport::exchange_eager). Same bytes, same order.
+    struct EagerLink {
+        dist::Transport& transport;
+        std::size_t eager;
+        void exchange(std::span<const std::byte> out, std::span<std::byte> in) const {
+            if (eager != 0) transport.exchange_eager(out, in, eager);
+            else transport.exchange(out, in);
+        }
+    } const link{*transport_, options_.eager_bytes};
     const auto deadline = t0 + options_.timeout;
     const auto stopped = [&] {
         return stop_.load(std::memory_order_relaxed) || failed_.load(std::memory_order_acquire) ||
@@ -791,8 +803,8 @@ void Channel<Traits>::process(const Job& job, const Job& previous_job) {
         const auto h0 = Clock::now();
         try {
             peer_wait_.measure(static_cast<std::uint32_t>(job.tag.kind), [&] {
-                transport_->exchange(std::span<const std::byte>(tx_slot(job.sequence), job.head),
-                                     std::span<std::byte>(rx_slot(job.sequence), job.head));
+                link.exchange(std::span<const std::byte>(tx_slot(job.sequence), job.head),
+                              std::span<std::byte>(rx_slot(job.sequence), job.head));
             });
         } catch (const std::exception& e) {
             fail(std::string("glmxfer: transport (head): ") + e.what());
@@ -831,13 +843,13 @@ void Channel<Traits>::process(const Job& job, const Job& previous_job) {
             if (job.direct_rx) {
                 const auto wire = [&](auto out, auto in, DirectFramePart part) {
                     if (part == DirectFramePart::trailer)
-                        direct_trailer_wait_.measure(kind, [&] { transport_->exchange(out, in); });
+                        direct_trailer_wait_.measure(kind, [&] { link.exchange(out, in); });
                     else
-                        transport_->exchange(out, in);
+                        link.exchange(out, in);
                 };
                 exchange_frame_direct(wire, tx, rx, job.bytes, t, p);
             } else {
-                exchange_frame(*transport_, (job.seal ? seal_tx_ : tx_slot(job.sequence)) + job.head, rx + job.head,
+                exchange_frame(link, (job.seal ? seal_tx_ : tx_slot(job.sequence)) + job.head, rx + job.head,
                                job.bytes - job.head, t);
             }
         });

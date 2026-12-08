@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1956. Undocumented: 948. Unreferenced candidates: 203.
+Switches: 1957. Undocumented: 947. Unreferenced candidates: 203.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -1013,10 +1013,11 @@ Removal candidates, not proven dead.
 | `STRIX_HC_PERSISTENT_UP_LATE` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_HC_PERSISTENT_VERBOSE` | text | site | diagnostic | `docs/engine/kernels/hc-persistent-window-rows.md` |
 | `STRIX_HC_ROWS_FUSED_NORM` | text | site | exact | `docs/decisions/decision-register.md` |
-| `STRIX_HC_ROWS_SPLITK_OUTPUTS` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_HC_ROWS_SPLITK_OUTPUTS` | text | site | unclassified | `docs/getting-started/engine-reference.md` |
 | `STRIX_HC_ROWS_TILE` | text | site | profile | `docs/optimizations.md` |
 | `STRIX_HC_ROWS_TILE_CHECK` | flag | off | diagnostic | `docs/optimizations.md` |
 | `STRIX_HC_SPLITK_DECODE` | text | site | unclassified | `docs/optimizations.json` |
+| `STRIX_HC_SPLITK_ROW_SPLIT` | flag | on | unclassified | `docs/getting-started/engine-reference.md` |
 | `STRIX_HC_TILES_PER_BLOCK` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_HC_WIDE` | flag | on | unclassified | `docs/optimizations.json` |
 | `STRIX_HC_WIDE2_OUTPUT_ORDER` | text | site | unclassified | **UNDOCUMENTED** |

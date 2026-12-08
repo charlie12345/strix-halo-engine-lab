@@ -296,8 +296,15 @@ void check_quick_start(const std::string& root) {
         CHECK(options.http_serve && options.mtp.enabled && options.mtp_native_bundle && options.mtp.golden.empty() &&
               !options.known_prefix_window);
         CHECK(!options.http_batch_explicit && options.http_batch_cap == 0U);
+        // The head is the loaded model's capability (bound at load, before admission): the documented model's Q8 head
+        // with wave8 row prefetch attaches greedy rows, so the automatic capacity is the cohort.
+        auto kquant = options;
+        options.virtual_q8_lm_head = options.prefetch_q8_lm_head = true;
         CHECK(strix::decode_cli::admit_http_batch_slots(options, 16U, false) == 16U);
         CHECK(strix::decode_cli::serve_route_cohort(options));
+        // A K-quant head keeps the single runner on the automatic route, naming the capability.
+        CHECK(strix::decode_cli::admit_http_batch_slots(kquant, 16U, false) == 0U);
+        CHECK(kquant.http_slot_reason == strix::spec::mtp_cohort_verify_decline);
     }
     // The bare command (no calibration prompt) is refused: the requirement is inherent.
     bool refused = false;

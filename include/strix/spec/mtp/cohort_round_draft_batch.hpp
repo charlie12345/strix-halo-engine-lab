@@ -45,6 +45,18 @@ inline constexpr lever::Decl cohort_round_draft_batch_lever{
     return drafting >= 2U && (lever_on || full_round);
 }
 
+// Split only when the chosen route requested a batch. Keep the existing
+// full-round policy and all explicit batch-off overrides.
+[[nodiscard]] constexpr bool cohort_split_draft_batches(bool full_round, bool split_on, bool batch_on,
+                                                         std::size_t drafting, unsigned capacity) noexcept {
+    return (full_round || split_on) && batch_on && drafting > capacity;
+}
+
+[[nodiscard]] inline bool mtp_draft_batch_split() {
+    static const bool enabled = envcfg::flag("STRIX_MTP_DRAFT_BATCH_SPLIT", false);
+    return enabled;
+}
+
 // The private batch route's cohort cycles (hip_mtp_greedy_cohort_cycle: the CLI lockstep cohort, and the lockstep and
 // joint cycles of the HTTP private route) draft their sessions through the same multi-session batch under the same
 // lever. They carry no full-round request of their own, so the lever alone decides (two or more sessions).

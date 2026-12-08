@@ -11,6 +11,7 @@
 #include "strix/hip_hyper_mix_launcher.hpp"
 #include "strix/hip_moe_experts_launcher.hpp"
 #include "strix/hip_indexed_attention_launcher.hpp"
+#include "strix/known_window_cohort.hpp"
 #include "strix/indexed_attention_state.hpp"
 #include "strix/indexed_attention_workspace.hpp"
 #include "strix/hip_launch_context.hpp"
@@ -1327,7 +1328,11 @@ void qsa_cohort_family(bool dense, bool bf16_indexer, bool exact_wide = false) {
     unsigned compared = 0;
     // Cover both exact tile widths separately from the incumbent dense A8 cases.
     std::vector<std::vector<std::uint32_t>> shapes{{2U, 2U}, {4U, 4U}, {2U, 2U, 4U}, {4U, 2U, 2U}};
-    if (exact_wide) shapes = {std::vector<std::uint32_t>(8U, 2U), std::vector<std::uint32_t>(8U, 4U)};
+    const bool irregular = known_window_qsa_irregular_enabled();
+    if (exact_wide) {
+        shapes = {std::vector<std::uint32_t>(8U, 2U), std::vector<std::uint32_t>(8U, 4U)};
+        if (irregular) shapes.insert(shapes.end(), {{4U, 2U, 2U, 2U}, {4U, 4U, 2U, 2U}, {8U, 8U, 4U, 2U, 2U}});
+    }
     if (dense)
         for (const auto& wide : std::vector<std::vector<std::uint32_t>>{{8U, 8U}, {4U, 4U, 4U, 4U}, {8U, 4U, 2U, 2U},
                  {2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U}, {8U, 8U, 8U, 8U}, {8U, 4U, 4U, 8U, 2U, 2U, 2U, 2U},
@@ -1398,7 +1403,7 @@ void qsa_cohort_family(bool dense, bool bf16_indexer, bool exact_wide = false) {
         require(thrown, message);
     };
     rejected({2U, 4U}, false, "QSA cohort admits only 4, 8 or 9..32 rows in total");
-    if (!dense) rejected({8U, 4U}, false, "QSA cohort of more than 8 rows requires dense A8");
+    if (!dense && !irregular) rejected({8U, 4U}, false, "irregular Q8 QSA requires its explicit schedule");
     rejected({2U, 2U}, true, "QSA cohort rejects two segments of one session state");
     std::cout << "QSA cohort dense=" << dense << " bf16_indexer=" << bf16_indexer << ": " << compared
               << " cohort windows bit-exact against per-session windows\n";

@@ -979,6 +979,14 @@ void launch_wave_rows_stage_h32_input(InputView input, OutputView output, std::u
     check_hip(hipGetLastError(), "HIP wave-row H32 input staging");
 }
 
+// moe-wave-rows loads-ahead trait: chunks issued per group (8 = a whole 2048-feature Q4_K row, 4 Q5_1 down slots of 512).
+// STRIX_MOE_WAVE_AHEAD=1 selects this trait. Unset keeps the one-chunk loop (leave-one-out switch; exact either way).
+constexpr unsigned kWaveRowsAhead = 8U;
+bool wave_rows_ahead_enabled() {
+    static const bool enabled = strix::envcfg::flag("STRIX_MOE_WAVE_AHEAD", false);
+    return enabled;
+}
+
 template <bool StageH32 = false, typename Input>
 void launch_wave_rows_gate_up(WeightKind kind, const Input* input, const std::uint32_t* routes, std::uint32_t top_k,
     const RuntimeTensorBinding& gate, const RuntimeTensorBinding& up, std::uint32_t input_width,
@@ -987,14 +995,14 @@ void launch_wave_rows_gate_up(WeightKind kind, const Input* input, const std::ui
     const dim3 grid((output_width + rows_per_block - 1U) / rows_per_block, 2U * top_k);
     // Loads-ahead trait (hip_moe_wave_rows.inc, same bits): one-row Q4_K rows of whole 256-feature chunks.
     if (!StageH32 && wave_rows_ahead_enabled() && !pair && !dot2 && kind == WeightKind::q4_k && input_width % 256U == 0U) {
-        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(wave_rows_gate_up_kernel<1U, Input, WeightKind::q4_k, false, false, kWaveRowsAhead>),
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(wave_rows_gate_up_kernel<1U, Input, WeightKind::q4_k, false, WaveLeaf{false, kWaveRowsAhead}>),
             grid, dim3(kThreads), 0, hip_execution_stream(), input, routes, reinterpret_cast<const void*>(gate.address),
             reinterpret_cast<const void*>(up.address), input_width, output_width, experts, slots, status);
         check_hip(hipGetLastError(), "HIP wave-row routed-expert gate/up launch");
         return;
     }
 #define STRIX_WAVE_GATE_UP_LAUNCH(rows, kind_name, dot2_value) STRIX_HIP_LAUNCH_GGL(Wave32, \
-        HIP_KERNEL_NAME(wave_rows_gate_up_kernel<rows, Input, WeightKind::kind_name, dot2_value, WaveLeaf{StageH32}>), grid, dim3(kThreads), 0, \
+        HIP_KERNEL_NAME(wave_rows_gate_up_kernel<rows, Input, WeightKind::kind_name, dot2_value, WaveLeaf{StageH32, 0U}>), grid, dim3(kThreads), 0, \
         hip_execution_stream(), input, routes, reinterpret_cast<const void*>(gate.address), \
         reinterpret_cast<const void*>(up.address), input_width, output_width, experts, slots, status)
 #define STRIX_WAVE_GATE_UP_CASE(kind_name) \
@@ -1031,8 +1039,22 @@ void launch_wave_rows_down(WeightKind kind, const float* slots, const std::uint3
     const std::uint32_t* status, bool pair, bool dot2 = false, bool stage_h32 = false) {
     const std::uint32_t rows_per_block = pair && !dot2 ? 16U : 8U;
     const dim3 grid((hidden_size + rows_per_block - 1U) / rows_per_block);
+    // Loads-ahead trait (hip_moe_wave_rows.inc, same bits): one-row Q5_1 / Q4_K rows of whole 256-feature chunks.
+    if (!stage_h32 && wave_rows_ahead_enabled() && !pair && !dot2 && intermediate_size % 256U == 0U &&
+        (kind == WeightKind::q5_1 || kind == WeightKind::q4_k)) {
+        if (kind == WeightKind::q5_1)
+            STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(wave_rows_down_accumulate_kernel<1U, WeightKind::q5_1, false, WaveLeaf{false, kWaveRowsAhead}>),
+                grid, dim3(kThreads), 0, hip_execution_stream(), slots, routes, route_weights, top_k,
+                reinterpret_cast<const void*>(weights.address), intermediate_size, hidden_size, experts, output, status);
+        else
+            STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(wave_rows_down_accumulate_kernel<1U, WeightKind::q4_k, false, WaveLeaf{false, kWaveRowsAhead}>),
+                grid, dim3(kThreads), 0, hip_execution_stream(), slots, routes, route_weights, top_k,
+                reinterpret_cast<const void*>(weights.address), intermediate_size, hidden_size, experts, output, status);
+        check_hip(hipGetLastError(), "HIP wave-row routed-expert down launch");
+        return;
+    }
 #define STRIX_WAVE_DOWN_LAUNCH(rows, kind_name, dot2_value, stage_value) STRIX_HIP_LAUNCH_GGL(Wave32, \
-        HIP_KERNEL_NAME(wave_rows_down_accumulate_kernel<rows, WeightKind::kind_name, dot2_value, WaveLeaf{stage_value}>), grid, dim3(kThreads), 0, \
+        HIP_KERNEL_NAME(wave_rows_down_accumulate_kernel<rows, WeightKind::kind_name, dot2_value, WaveLeaf{stage_value, 0U}>), grid, dim3(kThreads), 0, \
         hip_execution_stream(), slots, routes, route_weights, top_k, reinterpret_cast<const void*>(weights.address), \
         intermediate_size, hidden_size, experts, output, status)
 #define STRIX_WAVE_DOWN_CASE(kind_name) \
@@ -2843,10 +2865,10 @@ hipStream_t known_moe_rows_stream() {
 // striped_weights: the caller checks the row stripes against every weight tensor once.
 KnownMoeRowsPrepared prepare_known_moe_rows(std::span<const ExecutionDispatchContext> rows,
     const HipMoeExpertsLauncherConfig& config, const q51_known_rows::Workspace& extra, bool striped_weights = false) {
-    // Other row counts are A8 cohort unions across several windows.
+    // Other row counts are cohort unions across several windows.
     if (rows.size() != 2U && rows.size() != 4U && rows.size() != 8U &&
         !(moe_core::decode_cohort_union_rows(rows.size(), kKnownMoeWideRows) && known_window_cohort_active() &&
-          (config.a8_down_q51 || config.a8_down_q80)))
+          (config.a8_down_q51 || config.a8_down_q80 || moe_experts_known_window_wmma_q51_cohort(config, rows.size()))))
         throw std::invalid_argument("known-window routed rows require R2/R4/R8 or an A8 cohort union (4..128 rows)");
     const auto layout = q51_known_rows::scratch_layout(static_cast<std::uint32_t>(rows.size()),
         config.expert_count, config.top_k);
@@ -3968,7 +3990,7 @@ void exact_known_rows_enqueue(const HipMoeExpertsLauncherConfig& config, const E
             counts, summary, offsets, pairs, x.slots, status);
     };
 #define STRIX_EXACT_GATE_UP(kind_name, input_view, stage_value) \
-    STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_rows_gate_up_kernel<WeightKind::kind_name, Addr, WaveLeaf{stage_value}>), \
+    STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_rows_gate_up_kernel<WeightKind::kind_name, Addr, WaveLeaf{stage_value, 0U}>), \
         gate_up_grid, dim3(kThreads), 0, stream, input_view, K, x.gate, x.up, H, I, counts, summary, offsets, pairs, \
         x.slots, status)
     // Loads-ahead trait (same bits): Q4_K gate/up of whole 256-feature chunks.
@@ -4021,7 +4043,7 @@ void exact_known_rows_enqueue(const HipMoeExpertsLauncherConfig& config, const E
             counts, summary, offsets, pairs, active, band, x.accumulation, status);
     };
 #define STRIX_EXACT_GROUPED_DOWN(kind_name, stage_value) \
-    STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_rows_down_kernel<WeightKind::kind_name, Addr, WaveLeaf{stage_value}>), \
+    STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_rows_down_kernel<WeightKind::kind_name, Addr, WaveLeaf{stage_value, 0U}>), \
         down_grid, dim3(kThreads), dot_bytes, stream, exact_read_view(x.slots), x.weights, K, x.down, I, H, \
         counts, summary, offsets, pairs, active, band, x.accumulation, status)
     // Loads-ahead trait (same bits): Q5_1 / Q4_K down of whole 256-feature chunks, two chunks per group (I = 512).
@@ -4168,6 +4190,30 @@ void moe_experts_known_prefill_exact_rows_launch(std::span<const ExecutionDispat
     enqueue_deferred_moe_status(status, DeferredMoeDomain::legacy);
 #else
     exact_known_rows_enqueue(config, x, count, 0U);
+#endif
+}
+bool moe_experts_known_window_wmma_q51_cohort(const HipMoeExpertsLauncherConfig& config, std::size_t rows) {
+#ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
+    return config.q4k_a8g32_gate_up && config.grouped_exact_q51_down && config.q51_slot_parallel_down &&
+        config.deferred_moe_status && config.activation==HipActivationStorage::bf16 &&
+        !config.a8_down_q51 && !config.a8_down_q80 && rows<=moe_q4k_a8::known_rows::max_union_rows &&
+        rows%2U==0U && moe_q4k_a8::wmma_window_shape(config.hidden_size,config.intermediate_size,
+            static_cast<unsigned>(rows)) && moe_q4k_a8::wmma_window_enabled();
+#else
+    (void)config; (void)rows;
+    return false;
+#endif
+}
+bool moe_experts_known_window_wmma_q51_layer(const ExecutionDispatchContext& row,
+    const HipMoeExpertsLauncherConfig& config) {
+#ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
+    const auto p=prepare_moe_experts(row,const_cast<HipMoeExpertsLauncherConfig*>(&config));
+    const auto& t=p.tensors;
+    return p.quantized && p.quantized->slot_parallel_q51 && !t.fused_gate_up &&
+        t.gate.manifest->ggml_type==12U && t.up.manifest->ggml_type==12U && t.down.manifest->ggml_type==7U;
+#else
+    (void)row; (void)config;
+    return false;
 #endif
 }
 bool moe_experts_known_window_exact_cohort_layer(const ExecutionDispatchContext& row,

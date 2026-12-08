@@ -200,7 +200,7 @@ inline constexpr std::array<weight_pack::Rule, 7> qwen4_h32_rules{{
 inline constexpr std::string_view qwen4_h32_pack_id = "qwen4-h32-iq4-nl-v1";
 inline constexpr weight_pack::Decl qwen4_h32_pack{
     qwen4_h32_pack_id, "turbo:h32-iq4-nl-v1",
-    "K32 signed Hadamard basis with IQ4_NL routed experts (HIP FAST/TURBO, CUDA TURBO; unqualified)", qwen4_h32_rules};
+    "K32 signed Hadamard basis with IQ4_NL routed experts (unqualified TURBO)", qwen4_h32_rules};
 inline constexpr std::array<weight_pack::Decl, 5> qwen4_explicit{
     {qwen4_ud_pack, qwen4_g5_pack, qwen4_udplus_pack, qwen4_q8hc_pack, qwen4_h32_pack}};
 inline bool has_h32_experts(const gguf::FileInfo& info) {

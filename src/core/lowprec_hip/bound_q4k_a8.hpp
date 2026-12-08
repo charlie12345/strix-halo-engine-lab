@@ -156,14 +156,24 @@ __device__ __forceinline__ void gate_up_chains(const unsigned char* w,const Wmma
     }
     chains.fold(out);
 }
+// The window prologue reports quantizer failures in the row status words;
+// the strided prompt image has already folded its prologue into the summary.
+template<class View>
+__device__ __forceinline__ unsigned wmma_a8_status(const View& view) {
+    unsigned status = view.csr.summary[0];
+    if constexpr(requires { view.window_rows; })
+        for(unsigned row = 0; row < view.window_rows; ++row) status |= *at(view.status, row);
+    return status;
+}
+
 // Gate/up of one CSR batch (<= 16 assignments) for Waves/2 16-output tiles: wave w runs matrix
 // w%2 (gate, up) of tile w/2. Grid x = batch, y = output tile.
-template<bool Q5K,unsigned Waves,bool KQuantBatch=false,bool FloatDown=false>
-__global__ __launch_bounds__(32U*Waves) void project_quantized_prefill_wmma(const unsigned char* gate,const unsigned char* up,PrefillRows view,
+template<bool Q5K,unsigned Waves,bool KQuantBatch=false,bool FloatDown=false,class View=PrefillRows>
+__global__ __launch_bounds__(32U*Waves) void project_quantized_prefill_wmma(const unsigned char* gate,const unsigned char* up,View view,
     unsigned hidden,unsigned outputs,float swiglu_limit) {
     constexpr unsigned Outs=8U*Waves,Groups=max_hidden/32U;
     const auto& csr=view.csr;
-    if((csr.summary[0]&~projection_nonfinite)||blockIdx.x>=csr.summary[2])return;
+    if((wmma_a8_status(view)&~projection_nonfinite)||blockIdx.x>=csr.summary[2])return;
     unsigned begin=csr.begins[blockIdx.x],count=csr.begins[blockIdx.x+1U]-begin;
     const unsigned expert=csr.experts[blockIdx.x];
     if constexpr(KQuantBatch) {
@@ -207,6 +217,14 @@ __global__ __launch_bounds__(32U*Waves) void project_quantized_prefill_wmma(cons
             } else return (g/(1.0F+expf(-g)))*u;
         };
         const float hv=activated();
+        if constexpr(requires { view.window_rows; }) {
+            if(!view.quantize_down) {
+                output[at_slot]=hv;
+                output[at_slot+outputs]=u;
+                if(!isfinite(g)||!isfinite(u)||!isfinite(hv)) atomicOr(at(view.status,r),projection_nonfinite);
+                continue;
+            }
+        }
         if constexpr(FloatDown) {
             // The FP16 K-quant down consumes the activated FP32 row and its maximum magnitude.
             const bool bad=__ballot(!isfinite(g)||!isfinite(u)||!isfinite(hv))!=0;
@@ -220,7 +238,14 @@ __global__ __launch_bounds__(32U*Waves) void project_quantized_prefill_wmma(cons
         } else {
             output[at_slot+outputs]=u;
             const unsigned bad=static_cast<unsigned>(__ballot(!isfinite(g)||!isfinite(u)||!isfinite(hv)));
-            if(bad!=0){output[at_slot]=g;if(lane==0){atomicOr(at(view.status,r),projection_nonfinite);atomicOr(csr.summary,projection_nonfinite);}continue;}
+            if(bad!=0) {
+                output[at_slot]=g;
+                if(lane==0) {
+                    atomicOr(at(view.status,r),projection_nonfinite);
+                    if constexpr(!requires { view.window_rows; }) atomicOr(csr.summary,projection_nonfinite);
+                }
+                continue;
+            }
             float x=fabsf(hv);
             for(int stride=16;stride!=0;stride/=2) x=fmaxf(x,strix::qwen_dpp::xor32(x, stride));
             const bool tiny=x>0.0F && x<0x1p-119F;
@@ -280,10 +305,11 @@ __device__ __forceinline__ void down_operands(const DownBlock<Q51>& x,unsigned g
 }
 // Down chains of one wave for width = max_rows: groups ascending in phases of four (group
 // 4k + j adds to chain j), two phase buffers in turn: the next phase loads while one computes.
-template<bool Q51,unsigned V>
-__device__ __forceinline__ void down_chains(const unsigned char* row_weights,const WmmaRowsStage<max_rows/32U>& s,unsigned i,unsigned h,
+template<bool Q51,unsigned V,unsigned Width=max_rows>
+__device__ __forceinline__ void down_chains(const unsigned char* row_weights,const WmmaRowsStage<Width/32U>& s,unsigned i,unsigned h,
     float (&out)[8]) {
-    constexpr unsigned Phases=max_rows/128U;
+    static_assert(Width > 0U && Width % 128U == 0U);
+    constexpr unsigned Phases=Width/128U;
     struct Phase { DownBlock<Q51> block[4]; };
     const auto load=[&](unsigned phase,Phase& x) {
 #pragma unroll
@@ -328,11 +354,17 @@ __device__ __forceinline__ void down_chains(const unsigned char* row_weights,con
 }
 // Down of one CSR batch (<= 16 assignments) for Waves 16-row tiles of the hidden output, width =
 // max_rows. Grid x = batch, y = row tile.
-template<bool Q51,unsigned Waves,bool Q4K=false,bool Round=false,bool Compact=false>
-__global__ __launch_bounds__(32U*Waves) void down_prefill_wmma(const unsigned char* weights,PrefillRows view,unsigned hidden,unsigned width) {
-    constexpr unsigned Outs=16U*Waves,Groups=(Q4K?c1_max_rows:max_rows)/32U;
+template<bool Q51,unsigned Waves,bool Q4K=false,bool Round=false,bool Compact=false,
+         class View=PrefillRows,unsigned Width=max_rows>
+__global__ __launch_bounds__(32U*Waves) void down_prefill_wmma(const unsigned char* weights,View view,unsigned hidden,unsigned width) {
+    constexpr unsigned Outs=16U*Waves,Groups=(Q4K?c1_max_rows:Width)/32U;
     const auto& csr=view.csr;
-    if(csr.summary[0]||blockIdx.x>=csr.summary[2])return;
+    if(const auto failure=wmma_a8_status(view)) {
+        if constexpr(requires { view.window_rows; })
+            if(blockIdx.x==0U&&blockIdx.y==0U&&threadIdx.x==0U) csr.summary[0]=failure;
+        return;
+    }
+    if(blockIdx.x>=csr.summary[2])return;
     unsigned begin=csr.begins[blockIdx.x],count=csr.begins[blockIdx.x+1U]-begin;
     const unsigned expert=csr.experts[blockIdx.x];
     if constexpr(Q4K) {
@@ -358,7 +390,7 @@ __global__ __launch_bounds__(32U*Waves) void down_prefill_wmma(const unsigned ch
     float result[8]={};
     const auto compute=[&]<unsigned V>() {
         if constexpr(Q4K)gate_up_chains<false,V>(row_weights,s,width/256U,i,h,result);
-        else down_chains<Q51,V>(row_weights,s,i,h,result);
+        else down_chains<Q51,V,Width>(row_weights,s,i,h,result);
     };
     if(valid<=2U)compute.template operator()<2U>();
     else if(valid<=4U)compute.template operator()<4U>();

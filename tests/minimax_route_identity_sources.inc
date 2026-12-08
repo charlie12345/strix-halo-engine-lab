@@ -11,7 +11,13 @@
 // tools/bench/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
+<<<<<<< main
+{"CMakeLists.txt", 0x3147513d7dfc5da6ULL},
+||||||| base
+{"CMakeLists.txt", 0xb9ea038efcce314eULL},
+=======
 {"CMakeLists.txt", 0xf5821246f32120a0ULL},
+>>>>>>> s2
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0xb10b5b2cdb6ddbb8ULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -316,8 +322,16 @@
 {"src/moe_core/hip_moe_exact_rows.inc", 0x4480028fc29b9d2dULL},
 {"src/moe_core/hip_moe_f16x_down_body.inc", 0xfdeaea2a3f01bdd4ULL},
 {"src/moe_core/hip_moe_f16x_kquant_down.inc", 0x42a0750923f98a4cULL},
+<<<<<<< main
+{"src/moe_core/hip_moe_f16x_project_body.inc", 0xda0b9878fb04bef2ULL},
+{"src/moe_core/hip_moe_gsq_f16_prefill.inc", 0x6a5cba8d6ececab2ULL},
+||||||| base
+{"src/moe_core/hip_moe_f16x_project_body.inc", 0xda0b9878fb04bef2ULL},
+{"src/moe_core/hip_moe_gsq_f16_prefill.inc", 0xe77eb1624f8c026dULL},
+=======
 {"src/moe_core/hip_moe_f16x_project_body.inc", 0xc763971095fef60bULL},
 {"src/moe_core/hip_moe_gsq_f16_prefill.inc", 0x6a5cba8d6ececab2ULL},
+>>>>>>> s2
 {"src/moe_core/hip_moe_gsq_weights.inc", 0xd960fad228155111ULL},
 {"src/moe_core/hip_moe_gsq_wmma_prefill.inc", 0x0ad65d60533ee0c4ULL},
 {"src/moe_core/hip_moe_prefill_core2.inc", 0x5114a3c2c66425e2ULL},
@@ -331,6 +345,12 @@
 {"src/moe_core/kquant_block_reads.hpp", 0xdc932a462990fae4ULL},
 {"src/moe_core/kquant_code_operand.hpp", 0xcddb5dd6848c6762ULL},
 {"src/moe_core/latent_experts_reference.hpp", 0x737fbf851cb58f91ULL},
+<<<<<<< main
+{"src/moe_core/microscaled_expert_batch_decode.hpp", 0xcaf8d36c8de7dfa2ULL},
+||||||| base
+{"src/moe_core/microscaled_grouped_decode.hpp", 0x201d1b71057d23ccULL},
+=======
+>>>>>>> s2
 {"src/moe_core/microscaled_r1.hpp", 0x1538ad2041702326ULL},
 {"src/moe_core/microscaled_r1_cuda_plan.hpp", 0xdac2a2a769bffb30ULL},
 {"src/moe_core/microscaled_r1_geometry.hpp", 0xbe1b6a09f74fee07ULL},
@@ -364,7 +384,14 @@
 {"src/moe_core/short_persistent_plan.hpp", 0x6eaf82c14078e04dULL},
 {"src/moe_core/slot_owner_join.hpp", 0x7f24317cb1a9bc75ULL},
 {"src/moe_core/split_trellis_kernels.hpp", 0xa7a1618abe954b34ULL},
+<<<<<<< main
+{"src/moe_core/wave_raw_decode.hpp", 0x7449077ef52d323aULL},
 {"src/serve/cohort_decode.cpp", 0xc0e5c60b21f82a19ULL},
+||||||| base
+{"src/serve/cohort_decode.cpp", 0x8351ca7dd05a2cc9ULL},
+=======
+{"src/serve/cohort_decode.cpp", 0xc0e5c60b21f82a19ULL},
+>>>>>>> s2
 {"src/serve/cohort_lane_store.cpp", 0x065fdaa78a1478e9ULL},
 {"src/serve/cohort_passes.cpp", 0xa3835a5cd68821d5ULL},
 {"src/serve/cohort_session.cpp", 0x0cce333a84af9fbcULL},

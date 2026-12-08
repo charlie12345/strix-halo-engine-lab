@@ -1,6 +1,7 @@
 // Host tests of the served cohort draft-round lever (include/strix/spec/mtp/cohort_round_draft_batch.hpp): the
 // declaration (bitwise, default ON), the switch values, and when a served round asks for the multi-session batch.
 #include "strix/spec/mtp/cohort_round_draft_batch.hpp"
+#include "strix/spec/resident_runtime.hpp"
 
 #include <array>
 #include <cstdlib>
@@ -56,6 +57,12 @@ void round_preference() {
     static_assert(spec::cohort_round_prefers_draft_batch(true, false, 4U));
     static_assert(spec::cohort_round_prefers_draft_batch(false, true, 4U));
     static_assert(!spec::cohort_round_prefers_draft_batch(false, false, 4U));
+    static_assert(!spec::cohort_split_draft_batches(false, false, true, 16U, 8U));
+    static_assert(!spec::cohort_split_draft_batches(false, true, true, 8U, 8U));
+    static_assert(!spec::cohort_split_draft_batches(true, true, false, 16U, 8U));
+    static_assert(spec::cohort_split_draft_batches(false, true, true, 9U, 8U));
+    static_assert(spec::cohort_split_draft_batches(false, true, true, 16U, 8U));
+    static_assert(spec::cohort_split_draft_batches(true, false, true, 16U, 8U));
     check(!spec::cohort_round_prefers_draft_batch(true, true, 1U), "a lone lane never asks for the batch");
     check(spec::cohort_round_prefers_draft_batch(true, false, 3U), "three lanes ask with the lever on");
     check(!spec::cohort_round_prefers_draft_batch(false, false, 3U), "lever off and no full round: per-lane chains");
@@ -72,6 +79,26 @@ void round_preference() {
           "default: a four-session private cycle asks for the batch");
     check(!spec::cohort_cycle_prefers_draft_batch(spec::cohort_round_draft_batch_choice("0").on, 4U),
           "STRIX_COHORT_DRAFT_BATCH=0 restores per-session chains on the private route");
+}
+
+void split_passes() {
+    std::array<unsigned, 16> lanes{};
+    for (unsigned i = 0; i < lanes.size(); ++i) lanes[i] = i;
+    for (const auto width : {9U, 16U}) {
+        std::array<std::size_t, 2> sizes{};
+        std::size_t visited = 0;
+        std::size_t passes = 0;
+        spec::for_each_resident_draft_pass(std::span<const unsigned>(lanes).first(width), 8U,
+            spec::DraftPassPacking::balanced, [&](auto part, std::size_t first) {
+                if (passes < sizes.size()) sizes[passes] = part.size();
+                ++passes;
+                check(first == visited, "no gap between draft passes");
+                for (auto lane : part) check(lane == visited++, "draft pass keeps original lane order");
+            });
+        check(passes == 2U && visited == width &&
+              sizes == (width == 9U ? std::array<std::size_t, 2>{5U, 4U} : std::array<std::size_t, 2>{8U, 8U}),
+              "nine and sixteen lanes fit in two multi-lane batches");
+    }
 }
 
 // cx-rev57 HIGH 1: a member whose device cut is armed never joins the ungated shared Q8 rows launch; it keeps its own
@@ -105,6 +132,7 @@ int main() {
     declaration();
     switch_values();
     round_preference();
+    split_passes();
     q8_shared_members();
     if (failures) {
         std::cerr << failures << " failure(s)\n";

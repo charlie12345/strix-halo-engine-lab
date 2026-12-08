@@ -91,8 +91,7 @@ std::vector<std::byte> packed(unsigned width,unsigned outputs,unsigned experts,u
 // Serial arithmetic profile: float Q5_1 slot-parallel down, or the A8 profile
 // (Q5_1/Q8_0 A8G32 down, Q4_K or Q5_K A8G32 gate/up; canonical geometry only).
 struct Profile { bool a8=false; unsigned gate=12U, down=7U, layer=0U; };
-template<unsigned H,unsigned E> struct Fixture {
-    static constexpr unsigned I=640,K=10;
+template<unsigned H,unsigned E,unsigned I=640U,unsigned K=10U> struct Fixture {
     std::shared_ptr<Owner> owner=std::make_shared<Owner>();
     ModelContract model=ModelContract::qwen38_flash_next();
     SerialExecutionPlan execution;
@@ -363,7 +362,14 @@ template<unsigned H,unsigned E> struct Fixture {
         if(mode!=1U)std::memcpy(seed.data()+hidden.front().address-scratch.address,&nan,2U);
         if(mode!=2U)std::memcpy(seed.data()+routes.back().address-scratch.address,&invalid,4U);
         const std::uint32_t bits=mode==1U?1U:2U,status=mode==0U?3U:bits;
-        reset();const auto s=scope();{HipLaunchScope active(s);moe_experts_known_window_rows_launch(rows,config,workspace);}owner->drain();
+        reset();const auto s=scope();
+        {
+            HipLaunchScope active(s);
+            std::optional<KnownWindowCohortScope> cohort;
+            if(sessions.size()>1U) cohort.emplace();
+            moe_experts_known_window_rows_launch(rows,config,workspace);
+        }
+        owner->drain();
         for(unsigned r=0;r<rows.size();++r) {
             const auto got=read({output[r].address,output[r].bytes});require(std::all_of(got.begin(),got.end(),[](auto b){return b==std::byte{0xa5};}),"invalid row partially published window output");
             const auto raw=read({temp[r].address+l.rawdots_offset,l.rawdots_bytes});require(std::all_of(raw.begin(),raw.end(),[](auto b){return b==std::byte{0xa5};}),"invalid CSR/prefix changed raw dots");
@@ -425,7 +431,7 @@ template<unsigned H,unsigned E> void bench(unsigned count,unsigned mode,Profile 
 
 // Active rows: the union over the first `active` rows gives those rows the full union's (per-row
 // incumbent's) bytes, and a zero routed output to the later rows.
-template<unsigned H,unsigned E> void check_active(Fixture<H,E>& f,unsigned active) {
+template<unsigned H,unsigned E,unsigned I,unsigned K> void check_active(Fixture<H,E,I,K>& f,unsigned active) {
     const auto expected=f.run(false);
     f.active_rows=active;const auto actual=f.run(true);f.active_rows=0;
     for(unsigned r=0;r<f.rows.size();++r) {
@@ -469,6 +475,22 @@ void a8_fixture(unsigned count,Profile profile) {
     f.readonly_and_guards();
 }
 int main(int argc,char** argv) try {
+    if(argc==4&&std::string_view(argv[1])=="wmma-window") {
+        const auto count=static_cast<unsigned>(std::stoul(argv[2]));
+        const auto profile=parse_profile(argv[3]);
+        require(count==16U||count==32U||(count==40U&&profile.a8),"WMMA window fixture rows/profile");
+        Fixture<2048U,256U,512U,8U> f(count,true,profile);
+        for(unsigned mode:{0U,1U,3U,4U,5U}) {
+            f.prepare(mode);
+            require(f.run(true)==f.run(false),"window union must equal serial A8 arena bytes");
+            if(count>16U) check_active(f,16U);
+        }
+        if(profile.a8)
+            for(unsigned mode=0;mode<3U;++mode) f.reject_device(mode);
+        f.readonly_and_guards();
+        std::cout<<"WMMA window R"<<count<<" "<<argv[3]<<" bitwise arena and active rows passed\n";
+        return 0;
+    }
     if(argc>1&&std::string(argv[1])=="bench") {
         const auto profile=parse_profile(argc>4?argv[4]:"f32");
         if(argc>3) {bench<2560U,512U>(static_cast<unsigned>(std::stoul(argv[2])),static_cast<unsigned>(std::stoul(argv[3])),profile,

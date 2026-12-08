@@ -1733,12 +1733,21 @@ Three EXACT levers, each bitwise its incumbent path:
   gate/up {Q4_K, Q5_K, Q8_0} and down {Q5_1, Q8_0, Q5_K} keep the incumbent launches. With the A8 set the MoE
   workspace is the max of both layouts.
 
+`STRIX_HC_LOADS_AHEAD=1` selects the HIP norm and lane-chain output loads-ahead schedule for admitted widths.
+`STRIX_MOE_WAVE_AHEAD=1` selects the shared loads-ahead trait for admitted Q4_K and Q5_1 wave rows in decode and
+grouped verification. Both switches default to 0.
+
 For native H32 IQ4_NL packs on HIP TURBO, FP32 activation staging (`STRIX_MOE_H32_DECODE_STAGE`, default on, `=0` off) runs
 on the wave-row routed experts in both CLI and HTTP. Gate and up share one signed Hadamard image of each input
 token. The slot activation applies the same transform after SiLU-times-up for down. The packed IQ4_NL scale,
 codebook, leaf order and routed accumulation order are preserved. Probe: every H32 case with staging is bitwise to
-the per-slot block GEMV (rows 1 and 2). Measured (cluster1, Qwen4 35B-A3B H32, C1 TURBO 256 tokens, no MTP, same
+the per-slot block GEMV (rows 1 and 2). Measured (one Strix node, Qwen4 35B-A3B H32, C1 TURBO 256 tokens, no MTP, same
 binary, ABBA): decode 8119 / 7978 ms -> 7178 / 7168 ms (31.8 -> 35.7 tok/s), identical ids, also with the wave pair.
+
+The native H32 pack is admitted only under `--profile turbo` (FAST refuses it until its gate v2 receipt). On that
+pack, HIP TURBO selects the grouped prefill FP16 WMMA route by default at any prompt length; other tiers take it only
+with `STRIX_QWEN_PROMPT_MOE_WMMA=1`, and `=0` keeps the serial rows. The loader admits the same pack for CLI and HTTP.
+The WMMA route requires full MoE and respects the FP16 master off control.
 
 Device tests: `strix-hip-lane-chain-hyper-projection-tests`, `strix-hip-moe-wave-rows-probe-tests` (differing bytes 0).
 Measured: Qwen4-35B-A3B one Strix node, EXACT plain decode 59.85 -> 25.01 ms/token (16.7 -> 40.0 tok/s), AB+BA, same ids.
@@ -6141,11 +6150,13 @@ End to end, same binary with the route off and on: 8K prefill -2.3 %, 32K prefil
 
 OFF: `STRIX_QPF2K_HC_RECOMPUTE_NORM=0`; restart. `=1` also admits the route with the lane-chain output forms, which
 were not measured and therefore keep the image by default. Unsupported sites retain the image.
-Qwen4 defaults to the shared recompute pipeline on the admitted FP16 WMMA prefill route with OUT16 and qpf2k
-projection bit 3. The projection preserves ascending WMMA K16 order. The epilogue rebuilds the two pinned
-multiplies from the BF16 stream and its RMS inverse. A page-aligned input pitch uses a non-aliasing BF16 mirror.
-CLI and HTTP use the same known-prompt launcher. The Qwen4 8K and 32K TURBO recompute comparison preserved
-the logit hash and reduced prefill time. `STRIX_QPF2K_HC_RECOMPUTE_NORM=0` restores the FP32 image.
+Qwen4 defaults to recompute in HIP TURBO with inject+norm, FP16 WMMA operands, OUT16 and qpf2k projection bit 3.
+Use `STRIX_QPF2K_HC_RECOMPUTE_NORM=0` to restore the normalized image or `=1` to request recompute explicitly on an
+eligible OUT16 route. The projection preserves the ascending WMMA K16 order and the
+epilogue rebuilds the two pinned multiplies from the BF16 stream and its RMS inverse. Page-aligned input pitches
+use a non-aliasing BF16 mirror in the normalized workspace. Both the CLI and the server use the known-prompt
+launcher. The BF16 code and INT8 HC down variants retain their existing paths. On gfx1151 with the same TURBO HC
+route, recompute reduced 8K prefill from 2548 to 2355 ms and 32K from 10819 to 9950 ms, with identical logits.
 
 For the combine + inject + recompute fold, bit 8 of `STRIX_QPF2K_HC_MASK` selects an explicit LDS form. Wave 0
 adds and rounds the combined BF16 row and shares its packets with the other three waves. For the mask `14`,

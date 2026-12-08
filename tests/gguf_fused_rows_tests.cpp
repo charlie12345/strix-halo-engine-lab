@@ -315,7 +315,7 @@ int main() {
             catch (const std::invalid_argument&) { return true; }
             return false;
         };
-        check(refuses_h32(h32.info, false), "HIP H32 pack requires FAST or TURBO");
+        check(refuses_h32(h32.info, false), "H32 pack requires TURBO (FAST refused until gate v2)");
         namespace basis = strix::moe_core::h32;
         namespace packs = strix::qwen_packs;
         check(!packs::admit_cuda_h32(h32.info).pack, "CUDA requires the H32 version marker");

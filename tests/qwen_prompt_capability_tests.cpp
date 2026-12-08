@@ -1046,6 +1046,26 @@ int main() try {
                     asked_cli.options.known_prefix_expert_union && asked_http.options.known_prefix_expert_union,
                     "FAST native H32 takes the WMMA envelope on the explicit request");
             }
+            {
+                // Explicit request: EXACT keeps the serial rows; FAST/TURBO take the same entry with the A8 runtime off.
+                auto asked = prompt;
+                asked.prompt_moe_wmma_request = true;
+                auto asked_served = server;
+                asked_served.prompt_moe_wmma_request = true;
+                const auto explicit_expected = tier == "exact" ? KnownPrefillMoeRows::tiled : KnownPrefillMoeRows::grouped;
+                expect(dispatch(resolve(asked).options) == explicit_expected &&
+                    dispatch(resolve(asked_served).options) == explicit_expected,
+                    "native H32 explicit WMMA request follows the tier admission for " + std::string(tier));
+                auto no_a8 = caps;
+                no_a8.a8_runtime = false;
+                const auto without_a8 = [&](const Options& options) {
+                    return resolve_effective_config({options, {}, false}, q4, h32_info, h32_file, "other-content", no_a8, memory);
+                };
+                if (tier != "exact")
+                    expect(dispatch(without_a8(asked).options) == explicit_expected &&
+                        dispatch(without_a8(asked_served).options) == explicit_expected,
+                        "native H32 selects the same CLI/HTTP prefill entry when the A8 runtime is off");
+            }
 
             prompt.prompt_moe_wmma_request = false;
             server.prefill_exact_fp16 = true;

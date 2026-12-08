@@ -292,6 +292,24 @@ void served_regimes() {
     }
     check(small.depth(7U) == 5U && small.depth(4U) == 3U, "small cohort picks the best observed depth within its cap", 6, 48);
 
+    strix::serve::CohortRegimePlanner live;
+    check(live.depth(CohortRegime::speculative, 4U, 3U, 1.0) == 3U,
+          "C4 keeps its initial depth", 4, 48);
+    check(live.depth(CohortRegime::speculative, 8U, 3U, 1.0) == 1U,
+          "C8 starts with the R2 owner", 8, 48);
+    for (unsigned sample = 0; sample < 2U; ++sample)
+        live.observe(CohortRegime::speculative, 8U, 1U, 10.0);
+    check(live.depth(CohortRegime::speculative, 8U, 3U, 1.0) == 2U,
+          "C8 tries two proposals when R4 fits", 8, 48);
+    for (unsigned sample = 0; sample < 2U; ++sample) {
+        live.observe(CohortRegime::speculative, 8U, 2U, 9.99);
+        live.observe(CohortRegime::speculative, 8U, 3U, 11.0);
+    }
+    check(live.depth(CohortRegime::speculative, 8U, 3U, 1.0) == 2U &&
+              live.depth(CohortRegime::speculative, 8U, 1U, 1.0) == 1U &&
+              live.depth(CohortRegime::speculative, 7U, 3U, 1.0) == 1U,
+          "strict C8 winner respects cap and does not train C7", 8, 48);
+
     strix::serve::BatchedProposalPrice medium;
     check(medium.depth(2U) == 0U, "medium pricer starts with plain", 12, 48);
     for (unsigned sample = 0; sample < 2U; ++sample) medium.observe(0U, 10.0);

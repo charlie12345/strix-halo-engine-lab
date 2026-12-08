@@ -6759,8 +6759,12 @@ bool qpf2k_hc_recompute_view(const PreparedHyperRows& prepared, HyperWideRows& w
     const bool fixed = hc_pinned_geometry(config.hidden_size, config.hc_count, config.lowrank);
     const bool out16 = qpf2k_hc_out16();
     const unsigned mode = qpf2k_hc_recompute_norm_mode();
+    using Measured = hc_geometries::Qwen4;
+    const bool qualified_default = config.prefill_hc_recompute_default && config.hidden_size == Measured::hidden &&
+        config.hc_count == Measured::streams && config.lowrank == Measured::rank;
     const bool enabled = fixed ? qpf2k::hc_recompute_norm_enabled(mode, out16) :
-        core::hc::prompt_recompute_enabled(mode, out16, !config.prefill_q8_bf16 && !config.prefill_down_i8);
+        core::hc::prompt_recompute_enabled(mode, out16, !config.prefill_q8_bf16 && !config.prefill_down_i8,
+                                          qualified_default);
     if (!enabled) return declined("HC recompute policy or operands not admitted");
     const auto& p = prepared.first;
     const auto on = [](const char* name) { const char* v = ::strix::levers::raw(name); return v && v[0] != '0'; };

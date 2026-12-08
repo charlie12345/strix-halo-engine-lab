@@ -49,6 +49,27 @@ inline constexpr std::string_view kquant_gate_a8_identity = "moe-q4k-a8g32-iu8-k
            rows >= 16U && rows <= known_prefill_max_rows && rows % 8U == 0U;
 }
 
+// Integer WMMA windows use whole gate/up and down tiles and the same A8
+// groups and accumulators as the independent-row window. The existing
+// statically unrolled down chains support widths 512 and 640.
+inline constexpr unsigned wmma_window_hidden_tile = 256U;
+inline constexpr unsigned wmma_window_intermediate_tile = 128U;
+inline constexpr unsigned wmma_window_min_rows = 16U;
+[[nodiscard]] constexpr bool wmma_window_shape(unsigned hidden, unsigned intermediate, unsigned active) noexcept {
+    return active >= wmma_window_min_rows && hidden > 0U && hidden <= max_hidden &&
+        hidden % wmma_window_hidden_tile == 0U &&
+        (intermediate == 512U || intermediate == max_rows);
+}
+[[nodiscard]] constexpr bool wmma_window_supported(unsigned hidden, unsigned intermediate, unsigned active,
+                                                   unsigned gate, unsigned up, unsigned down) noexcept {
+    return wmma_window_shape(hidden, intermediate, active) && up == gate &&
+        ((down == 0U && gate == 12U) || ((down == 7U || down == 8U) && (gate == 12U || gate == 13U)));
+}
+[[nodiscard]] inline bool wmma_window_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_MOE_WINDOW_WMMA", false);
+    return enabled;
+}
+
 inline constexpr std::string_view numerical_identity =
     "strix-moe-q4k-a8g32-probe-v2:f32-div-rne:g32-sym127-zero1-finite-noflush:"
     "dot-s8xu8-i32:combine-separate-f32:pair-ascending-sb-tree4:writer-c0:wave32:proj-nonfinite=propagate-unqualified";

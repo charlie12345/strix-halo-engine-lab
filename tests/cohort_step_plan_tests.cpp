@@ -26,20 +26,22 @@ static_assert(strix::cohort_row_split(15U)[0].rows == 16U);
 static_assert(strix::cohort_row_split(31U)[0].rows == 32U);
 // The exact QSA cohort form takes every one-tile round above 8 rows (irregular 9..15 / 17..31 included), never a
 // round an owner runs (<= 8), never past one tile, never dense F16 / trellis or without the exact batch.
-static_assert(!strix::known_window_qsa_exact_wide(true, false, false, 8U));
-static_assert(strix::known_window_qsa_exact_wide(true, false, false, 9U));
-static_assert(strix::known_window_qsa_exact_wide(true, false, false, 10U));
-static_assert(strix::known_window_qsa_exact_wide(true, false, false, 12U));
-static_assert(strix::known_window_qsa_exact_wide(true, false, false, 16U));
-static_assert(strix::known_window_qsa_exact_wide(true, false, false, 24U));
-static_assert(strix::known_window_qsa_exact_wide(true, false, false, 32U));
-static_assert(!strix::known_window_qsa_exact_wide(true, false, false, 33U));
-static_assert(!strix::known_window_qsa_exact_wide(false, false, false, 12U));
-static_assert(!strix::known_window_qsa_exact_wide(true, true, false, 12U));
-static_assert(!strix::known_window_qsa_exact_wide(true, false, true, 16U));
+static_assert(!strix::known_window_qsa_exact_wide(true, false, false, 8U, true));
+static_assert(strix::known_window_qsa_exact_wide(true, false, false, 9U, true));
+static_assert(strix::known_window_qsa_exact_wide(true, false, false, 10U, true));
+static_assert(strix::known_window_qsa_exact_wide(true, false, false, 12U, true));
+static_assert(strix::known_window_qsa_exact_wide(true, false, false, 16U, true));
+static_assert(strix::known_window_qsa_exact_wide(true, false, false, 24U, true));
+static_assert(strix::known_window_qsa_exact_wide(true, false, false, 32U, true));
+static_assert(!strix::known_window_qsa_exact_wide(true, false, false, 33U, true));
+static_assert(!strix::known_window_qsa_exact_wide(false, false, false, 12U, true));
+static_assert(!strix::known_window_qsa_exact_wide(true, true, false, 12U, true));
+static_assert(!strix::known_window_qsa_exact_wide(true, false, true, 16U, true));
+static_assert(!strix::known_window_qsa_exact_wide(true, false, false, 12U, false));
+static_assert(strix::known_window_qsa_exact_wide(true, false, false, 16U, false));
 // A served C4 / C8 TURBO window (no dense A8) now plans the 16-row step: with the QSA term complete the planner keeps
 // cohort_step_rows() instead of the owner width.
-static_assert(strix::cohort_plan_step_rows(16U, false, strix::known_window_qsa_exact_wide(true, false, false, 16U), 8U) == 16U);
+static_assert(strix::cohort_plan_step_rows(16U, false, strix::known_window_qsa_exact_wide(true, false, false, 16U, true), 8U) == 16U);
 // Wide row launchers pack whole sessions, in order, into launches of at most `capacity` rows (C8 x 2 rows on the
 // exact 8-row HC launch: 8 + 8 rows; a session never straddles two launches; every row is covered once).
 void check_session_tiles() {

@@ -49,9 +49,14 @@ inline constexpr bool kKnownWindowExactBatchDefault = true;
 // only a pad sink, so an irregular round (4 + 4 + 2 + 2 = 12 rows) gives each row the bits of its own window.
 // exact_wide: the exact batch (and, for the planner, no lossy weight copy: known_window_exact_wide_rows).
 // Steps of at most 8 rows run through the 1..8-row forms of their owner; dense F16 / trellis have no exact wide form.
+[[nodiscard]] inline bool known_window_qsa_irregular_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_COHORT_QSA_IRREGULAR", false);
+    return enabled;
+}
 [[nodiscard]] constexpr bool known_window_qsa_exact_wide(bool exact_wide, bool dense_f16, bool dense_trellis,
-                                                         std::size_t total) noexcept {
-    return exact_wide && !dense_f16 && !dense_trellis && total > 8U && total <= 32U;
+                                                         std::size_t total, bool irregular) noexcept {
+    return exact_wide && !dense_f16 && !dense_trellis &&
+        (total == 16U || total == 32U || (irregular && total > 8U && total < 32U));
 }
 
 // Served cohort step plan per tier. Every tier takes the owner-width plan (cohort_plan_step_rows): the chunk-shared

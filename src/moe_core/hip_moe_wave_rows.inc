@@ -14,11 +14,14 @@
 // of the leaf loop, so traits compose instead of stacking positional parameters. Every field defaults to the
 // incumbent loop. stage_h32: the H32 leaves read an FP32 activation already rotated into the H32 basis by
 // wave_rows_stage_h32_input_kernel (decode input) or the slot producer (down), instead of rotating each K32 per row.
+// ahead > 0: the loads-ahead schedule (STRIX_MOE_WAVE_AHEAD): `ahead` whole 256-feature chunks issued, then applied in
+// order (same bits); admitted only for wave_ahead_kind formats with Rows == 1, no Dot2 and no stage_h32.
 struct WaveLeaf {
     bool stage_h32 = false;
+    unsigned ahead = 0U;
 };
 inline constexpr WaveLeaf kWaveLeafIncumbent{};
-inline constexpr WaveLeaf kWaveLeafStageH32{true};
+inline constexpr WaveLeaf kWaveLeafStageH32{true, 0U};
 
 // One wave per input K32 block. The same transform serves serial, striped and cohort rows.
 template <class InputView, class OutputView>
@@ -365,7 +368,7 @@ __device__ __forceinline__ float wave_bf16_dot(const Input* input, const void* w
     return partial;
 }
 
-// Loads-ahead trait of the wave-rows kernels (Ahead > 0; STRIX_MOE_WAVE_AHEAD=1; unset keeps the chunk loop).
+// Loads-ahead trait of the wave-rows kernels (WaveLeaf::ahead > 0; STRIX_MOE_WAVE_AHEAD=1; unset keeps the chunk loop).
 // The chunk loop keeps one 256-feature chunk of a row in flight per wave and waits one DRAM round trip per chunk (a
 // Q4_K gate/up row of 2048 features: 8 round trips; a Q5_1 down row: 2 per slot x top_k slots), which held the Qwen4
 // decode experts at 119-147 GB/s of 228. Here a wave first issues the raw words of Ahead chunks (codes, scale bytes,
@@ -491,19 +494,19 @@ __global__ __launch_bounds__(256) void wave_rows_gate_up_kernel(
         if (lane == 0U) slots[static_cast<std::uint64_t>(blockIdx.y) * output_width + out] = dot;
         return;
     }
-    if constexpr (Ahead > 0U) {
-        // Loads-ahead trait (launch admits input_width % 256 == 0): Ahead chunks issued, then applied in order.
-        static_assert(Rows == 1U && !Dot2 && !StageH32 && wave_ahead_kind<Kind>);
+    if constexpr (Leaf.ahead > 0U) {
+        // Loads-ahead trait (launch admits input_width % 256 == 0): Leaf.ahead chunks issued, then applied in order.
+        static_assert(Rows == 1U && !Dot2 && !Leaf.stage_h32 && wave_ahead_kind<Kind>);
         const auto chunks = input_width / 256U;
         float partial[8] = {};
-        for (std::uint32_t base = 0; base < chunks; base += Ahead) {
-            WaveRawChunk<Kind, Input> raw[Ahead];
+        for (std::uint32_t base = 0; base < chunks; base += Leaf.ahead) {
+            WaveRawChunk<Kind, Input> raw[Leaf.ahead];
 #pragma unroll
-            for (unsigned i = 0; i < Ahead; ++i)
+            for (unsigned i = 0; i < Leaf.ahead; ++i)
                 wave_raw_load<Kind>(input, weights, input_width, rows[0], 256U * min(base + i, chunks - 1U), lane, raw[i]);
             __builtin_amdgcn_sched_barrier(0);  // every load of the group before the first FMA
 #pragma unroll
-            for (unsigned i = 0; i < Ahead; ++i)
+            for (unsigned i = 0; i < Leaf.ahead; ++i)
                 if (base + i < chunks) wave_raw_apply<Kind>(raw[i], lane, partial);
         }
         wave_reduce_expert<Kind>(partial, lane);
@@ -545,20 +548,20 @@ __global__ __launch_bounds__(256) void wave_rows_down_accumulate_kernel(
     const auto lane = static_cast<std::uint32_t>(threadIdx.x) % 32U;
     const auto out = (static_cast<std::uint32_t>(blockIdx.x) * 8U + static_cast<std::uint32_t>(threadIdx.x) / 32U) * Rows;
     if (out >= hidden_size) return;
-    if constexpr (Ahead > 0U) {
+    if constexpr (Leaf.ahead > 0U) {
         // Loads-ahead trait (launch admits intermediate_size % 256 == 0): the (slot, chunk) payloads in launch order,
-        // Ahead at a time; per slot the incumbent's cleared partial, leaves, tree and `current + dot * weight`.
-        static_assert(Rows == 1U && !Dot2 && !StageH32 && wave_ahead_kind<Kind>);
+        // Leaf.ahead at a time; per slot the incumbent's cleared partial, leaves, tree and `current + dot * weight`.
+        static_assert(Rows == 1U && !Dot2 && !Leaf.stage_h32 && wave_ahead_kind<Kind>);
         for (std::uint32_t slot = 0; slot < top_k; ++slot)
             if (route_indices[slot] >= expert_count) return;  // the incumbent stops at the first invalid slot, unstored
         const auto chunks = intermediate_size / 256U, total = top_k * chunks;
         float current = 0.0F;
         float partial[8] = {};
-        for (std::uint32_t base = 0; base < total; base += Ahead) {
-            WaveRawChunk<Kind, float> raw[Ahead];
-            float weight[Ahead];
+        for (std::uint32_t base = 0; base < total; base += Leaf.ahead) {
+            WaveRawChunk<Kind, float> raw[Leaf.ahead];
+            float weight[Leaf.ahead];
 #pragma unroll
-            for (unsigned i = 0; i < Ahead; ++i) {
+            for (unsigned i = 0; i < Leaf.ahead; ++i) {
                 const auto t = min(base + i, total - 1U), slot = t / chunks;
                 weight[i] = route_weights[slot];
                 const auto row = static_cast<std::uint64_t>(route_indices[slot]) * hidden_size + out;
@@ -567,7 +570,7 @@ __global__ __launch_bounds__(256) void wave_rows_down_accumulate_kernel(
             }
             __builtin_amdgcn_sched_barrier(0);  // every load of the group before the first FMA
 #pragma unroll
-            for (unsigned i = 0; i < Ahead; ++i) {
+            for (unsigned i = 0; i < Leaf.ahead; ++i) {
                 const auto t = base + i;
                 if (t >= total) break;
                 const auto chunk = t % chunks;

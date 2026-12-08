@@ -30,6 +30,16 @@ void reject_quant(std::span<const float> values) {
     expect(a && b,"production and independent quantizer reject invalid group");
 }
 void tests(bool exhaustive) {
+    expect(wmma_window_supported(2048U, 512U, 16U, 12U, 12U, 7U) &&
+           wmma_window_supported(2560U, max_rows, 128U, 13U, 13U, 8U) &&
+           wmma_window_supported(2048U, 512U, 16U, 12U, 12U, 0U),
+           "whole native A8 window tiles select integer WMMA, with or without A8 down");
+    expect(!wmma_window_supported(2048U, 512U, 15U, 12U, 12U, 7U) &&
+           !wmma_window_supported(2112U, 512U, 16U, 12U, 12U, 7U) &&
+           !wmma_window_supported(2048U, 384U, 16U, 12U, 12U, 7U) &&
+           !wmma_window_supported(2048U, 512U, 16U, 12U, 13U, 7U) &&
+           !wmma_window_supported(2048U, 512U, 16U, 12U, 12U, 14U),
+           "small windows, partial tiles and other weight formats retain their window body");
     require_f32_environment();
     const int original_round=std::fegetround();
     expect(std::fesetround(FE_UPWARD)==0,"test can set rounding mode");

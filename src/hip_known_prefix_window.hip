@@ -2190,7 +2190,8 @@ struct HipKnownPrefixWindow::Impl {
     // QSA over one cohort step of `total` rows: dense A8, or the exact Q8 wide form (known_window_qsa_exact_wide).
     static bool qsa_wide_rows(const HipIndexedAttentionLauncherConfig& qsa, std::size_t total) {
         return qsa.dense_a8_projections ||
-            known_window_qsa_exact_wide(cohort_exact_wide_rows(), qsa.dense_f16_prefill, qsa.dense_trellis_projections, total);
+            known_window_qsa_exact_wide(known_window_exact_batch_enabled(), qsa.dense_f16_prefill,
+                qsa.dense_trellis_projections, total, known_window_qsa_irregular_enabled() && cohort_exact_wide_rows());
     }
     // The OFF arm runs the routed experts for each slot on the same round stream.
     static bool cohort_grouped_moe_enabled() {
@@ -2296,7 +2297,9 @@ struct HipKnownPrefixWindow::Impl {
         case KnownWindowStepMode::lm_head_rows: return cohort_wide_enabled("head");
         case KnownWindowStepMode::inject_rows: return cohort_wide_enabled("inject");
         case KnownWindowStepMode::moe_combine_rows:
-            return all_chunked && cohort_wide_enabled("combine");
+            // Every member above admitted the independent elementwise step.
+            // Count a lone tail in that same launch once all shared producers joined.
+            return (all_chunked || known_window_qsa_irregular_enabled()) && cohort_wide_enabled("combine");
         case KnownWindowStepMode::qsa_rows:
             if (!cohort_wide_enabled("qsa")) return false;
             for (const auto& m : members) {
@@ -2308,10 +2311,9 @@ struct HipKnownPrefixWindow::Impl {
         }
     }
     // Whether this window's dense row families that a chunk primary runs once per chunk (cohort_step_shared) also
-    // have a wide launcher (cohort_wide_step) over a cohort step wider than one owner: QSA the dense A8
-    // projections or the exact Q8 wide form (qsa_wide_rows), GDN and the shared expert dense A8 or the exact Q8 wide forms (gdn_wide_rows / shared_wide_rows),
-    // hyper mixing the split-K projection with lane-chain output. When one
-    // lacks it, a step wider than the owners runs that family once per member (cohort_plan_step_rows).
+    // have a wide launcher (cohort_wide_step) over a cohort step wider than one owner. QSA, GDN and the shared
+    // expert admit their dense A8 or exact Q8 forms. Hyper mixing has its own projection and lane-chain checks.
+    // A wide step would dispatch a family with no wide form once per member (cohort_plan_step_rows).
     [[nodiscard]] bool cohort_wide_rows_complete() const {
         const char* gap = cohort_wide_rows_gap();
         // STRIX_COHORT_WIDE_LOG: the first family term that keeps the planner at the owner width (once per process).
@@ -2333,12 +2335,16 @@ struct HipKnownPrefixWindow::Impl {
                     return ::strix::q6p::q8_copy_count() != 0U ? "gdn: Q6P copy of a Q8_0 tensor registered" : "gdn: IU4 copy registered or IU4 tap";
                 }
                 break;
-            case KnownWindowStepMode::qsa_rows:
+            case KnownWindowStepMode::qsa_rows: {
                 if (!cohort_wide_enabled("qsa")) return "qsa: not listed wide";
-                // a step wider than the owner (cohort_plan_step_rows) holds 9..16 rows
-                if (!qsa_wide_rows(qsa_config, cohort_step_rows()) || !qsa_wide_rows(qsa_fallback, cohort_step_rows()))
-                    return exact_wide ? "qsa: dense F16 / trellis form or step <= 8" : "qsa: no exact wide rows (exact batch off or lossy copy registered)";
+                const auto complete = [](const HipIndexedAttentionLauncherConfig& qsa) {
+                    return qsa.dense_a8_projections || (known_window_qsa_irregular_enabled() &&
+                        cohort_exact_wide_rows() && qsa_wide_rows(qsa, cohort_step_rows()));
+                };
+                if (!complete(qsa_config) || !complete(qsa_fallback))
+                    return exact_wide ? "qsa: dense F16 / trellis form, irregular QSA off or step <= 8" : "qsa: no exact wide rows (exact batch off or lossy copy registered)";
                 break;
+            }
             case KnownWindowStepMode::shared_rows:
             case KnownWindowStepMode::r2_shared_q8:
                 if (!cohort_shared_expert_enabled() || !cohort_wide_enabled("shared")) return "shared: cohort shared expert off";
@@ -2347,6 +2353,7 @@ struct HipKnownPrefixWindow::Impl {
                 break;
             case KnownWindowStepMode::routed_expert_union:
                 // a chunk of one owner's width runs the experts on its primary; a wider step only through the round union
+                if (!cohort_grouped_moe_enabled() || !cohort_wide_enabled("moe")) return "moe: grouped cohort MoE off or not listed wide";
                 if (const char* moe = moe_union_gap(routed_config, routed_config)) return moe;
                 break;
             case KnownWindowStepMode::hyper_mix_rows:
@@ -2364,11 +2371,17 @@ struct HipKnownPrefixWindow::Impl {
     // by window shape or by the availability of an idle primary.
     // Whether a window's routed experts can join a cohort round union (cohort_round_union): null when they can, else the
     // first condition that keeps them per chunk owner (a step wider than one owner then runs them once per member).
+    // The wide-step planner adds the grouped / listed-wide gate; the union of owner-width chunks does not need it.
     static const char* moe_union_gap(const HipMoeExpertsLauncherConfig& lead, const HipMoeExpertsLauncherConfig& c) {
-        if (!cohort_grouped_moe_enabled() || !cohort_wide_enabled("moe")) return "moe: grouped cohort MoE off";
         const bool exact = known_window_exact_batch_enabled() && moe_exact_window_rows_profile(lead);
-        if (exact ? !c.wave_rows || !moe_exact_window_rows_profile(c) : !(c.a8_down_q51 || c.a8_down_q80))
-            return exact ? "moe: exact union needs the wave rows profile" : "moe: union needs the A8 down (Q5_1 / Q8_0)";
+        if (exact) {
+            if (!c.wave_rows || !moe_exact_window_rows_profile(c)) return "moe: exact union needs the wave rows profile";
+        } else if (lead.a8_down_q51 || lead.a8_down_q80) {
+            if (!(c.a8_down_q51 || c.a8_down_q80)) return "moe: union needs the A8 down (Q5_1 / Q8_0)";
+        } else if (c.a8_down_q51 || c.a8_down_q80 || !c.q4k_a8g32_gate_up || !c.grouped_exact_q51_down ||
+                   !c.q51_slot_parallel_down) {
+            return "moe: union needs the A8 down or the grouped WMMA Q5_1 down";
+        }
         return nullptr;
     }
     static std::optional<serve::CohortRowOrder> cohort_round_union(std::span<CohortMember> members, std::size_t chunks,
@@ -2389,6 +2402,8 @@ struct HipKnownPrefixWindow::Impl {
         }
         if (!moe_core::decode_cohort_union_rows(total, row_limit) ||
             (!exact && total <= 8U && chunks <= 1U)) return {};
+        if (!exact && !lead.a8_down_q51 && !lead.a8_down_q80 &&
+            !moe_experts_known_window_wmma_q51_cohort(lead, total)) return {};
         return serve::plan_cohort_row_order(std::span(windows).first(members.size()));
     }
     // Only these segment launches are identical for wide and shared cohorts. The
@@ -2451,11 +2466,14 @@ struct HipKnownPrefixWindow::Impl {
         }
         case KnownWindowStepMode::routed_expert_union: {
             auto& lead = *members[0].impl;
-            if (moe_exact_window_rows_profile(lead.routed_config) &&
-                !moe_experts_known_window_exact_cohort_layer(members[0].run->step_rows(i).front(), lead.routed_config))
-                return false;
-            std::vector<ExecutionDispatchContext> all;
+            const auto& config = lead.routed_config;
+            const auto& first = members[0].run->step_rows(i).front();
             const auto& order = union_order.value();
+            if (moe_exact_window_rows_profile(config) &&
+                !moe_experts_known_window_exact_cohort_layer(first, config)) return false;
+            if (moe_experts_known_window_wmma_q51_cohort(config, order.rows.size()) &&
+                !moe_experts_known_window_wmma_q51_layer(first, config)) return false;
+            std::vector<ExecutionDispatchContext> all;
             all.reserve(order.rows.size());
             for (const auto& row : order.rows) all.push_back(members[row.member].run->step_rows(i)[row.row]);
             moe_experts_known_window_rows_launch(all, lead.routed_config, lead.cohort_union(static_cast<std::uint32_t>(all.size())),

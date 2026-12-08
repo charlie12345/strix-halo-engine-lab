@@ -76,19 +76,26 @@ public:
         return rows;
     }
 
-    [[nodiscard]] static std::string_view regime_mode(const Options& options, std::string_view model_name) {
-        if (options.baseline || model_name != model_data::qwen4_35b_a3b::name ||
-            options.product_profile.profile == profile::Name::quality) return "off";
-        const char* value = strix::envcfg::text("STRIX_SERVE_COHORT_REGIMES");
-        return value ? value : "auto";
-    }
+    struct VerifyPolicy {
+        bool wide_verify = false;
+        bool incumbent_trial = false;
+        std::string_view mode = "off";
+        serve::CohortRegimes regimes;
+    };
 
-    [[nodiscard]] static serve::CohortRegimes resolve_regimes(const Options& options, std::string_view model_name) {
-        const auto mode = regime_mode(options, model_name);
-        const char* costs = mode == "auto" ? strix::envcfg::text("STRIX_SERVE_COHORT_REGIME_COSTS") : nullptr;
-        const auto input = strix::envcfg::text("STRIX_SERVE_COHORT_REGIMES") ? mode
-            : mode == "auto" ? std::string_view{} : mode;
-        return serve::CohortRegimes::resolve(input, costs ? costs : "", options.product_profile.profile);
+    [[nodiscard]] static VerifyPolicy resolve_verify_policy(const Options& options, std::string_view model_name) {
+        const bool qwen4 = model_name == model_data::qwen4_35b_a3b::name;
+        const auto tier = options.product_profile.profile;
+        const char* setting = strix::envcfg::text("STRIX_SERVE_COHORT_REGIMES");
+        VerifyPolicy out;
+        out.wide_verify = !options.baseline && strix::envcfg::flag("STRIX_SERVE_WIDE_VERIFY", false);
+        out.incumbent_trial = qwen4 && setting && std::string_view(setting) == "off";
+        if (options.baseline || !qwen4 || tier == profile::Name::quality) return out;
+        out.mode = setting ? setting : "auto";
+        const char* costs = out.mode == "auto" ? strix::envcfg::text("STRIX_SERVE_COHORT_REGIME_COSTS") : nullptr;
+        out.regimes = serve::CohortRegimes::resolve(setting ? std::string_view(setting) : std::string_view{},
+                                                  costs ? costs : "", tier);
+        return out;
     }
 
     [[nodiscard]] serve::CohortConfig cohort_config(bool drafts, bool lane_spec) const {
@@ -441,6 +448,7 @@ private:
         const auto regime = budget_tail ? serve::CohortRegime::batched : pass_regime_;
         const bool tiled_wide = regime != serve::CohortRegime::incumbent;
         const bool wide = tiled_wide || (wide_verify_ && groups_.size() >= kWideMinLanes);
+        static const bool plain_shared = strix::envcfg::flag("STRIX_SERVE_COHORT_PLAIN_SHARED", false);
         regime_lanes_.clear();
         regime_ = serve::CohortRegime::incumbent;
         try {
@@ -492,15 +500,18 @@ private:
                 // Its second input is padding and the scheduler can only keep row zero.
                 std::uint32_t owner = 0;
                 if (regime != serve::CohortRegime::incumbent) {
-                    // A plain row rides a padded R2 prefix owner in the shared pass (every regime, the wide one
-                    // included); a lone lane or one whose owner does not fit keeps the serial verifier.
-                    if (g.rows == 1U &&
-                        !strix::cohort_plain_lane_shares_pass(groups_.size(), fits_pending(g.lane), false)) continue;
+                    // The explicit trial lends a plain row an R2 prefix owner when another lane can share the pass.
+                    if (g.rows == 1U) {
+                        if (plain_shared) {
+                            if (!strix::cohort_plain_lane_shares_pass(groups_.size(), fits_pending(g.lane), false)) continue;
+                        } else if (regime == serve::CohortRegime::wide || groups_.size() == 1U) continue;
+                    }
                     owner = cohort_owner_rows(g.rows, [&](std::uint32_t rows) {
                         return fits_prefix(g.lane, rows, g.rows);
                     });
                 } else if (!packed && st.candidates.empty()) {
-                    if (!strix::cohort_plain_lane_shares_pass(groups_.size(), fits_pending(g.lane),
+                    if ((!wide && !plain_shared) ||
+                        !strix::cohort_plain_lane_shares_pass(groups_.size(), fits_pending(g.lane),
                                                               image_bound || st.sampler || st.selection)) continue;
                     owner = 2U;
                 } else {

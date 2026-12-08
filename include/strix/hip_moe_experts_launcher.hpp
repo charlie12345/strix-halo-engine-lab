@@ -75,6 +75,11 @@ struct HipMoeExpertsLauncherConfig {
         !c.q51_slot_parallel_down && c.deferred_moe_status && c.activation == HipActivationStorage::bf16;
 }
 // A mixed-format checkpoint may select a different serial chain at each layer.
+// A8 gate/up trial with the existing ordered FP32 Q5_1 down. The tier
+// must already have admitted A8 gate/up and the slot-parallel down layout.
+[[nodiscard]] bool moe_experts_known_window_wmma_q51_cohort(const HipMoeExpertsLauncherConfig&, std::size_t rows);
+[[nodiscard]] bool moe_experts_known_window_wmma_q51_layer(const ExecutionDispatchContext&,
+                                                          const HipMoeExpertsLauncherConfig&);
 [[nodiscard]] bool moe_experts_known_window_exact_cohort_layer(
     const ExecutionDispatchContext& row, const HipMoeExpertsLauncherConfig& config);
 // Binding of the prefill arena's retained grouped scratch slice.

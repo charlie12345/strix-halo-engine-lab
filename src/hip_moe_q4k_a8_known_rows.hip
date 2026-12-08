@@ -690,6 +690,14 @@ __global__ __launch_bounds__(256) void down_window_q20(const unsigned char* weig
         if(owner==0U)view.rawdots[csr.rows[begin+a]][csr.slots[begin+a]*hidden+row]=acc[a];
     }
 }
+template<class View> struct WmmaWindowView : View {
+    CsrRows csr;
+    unsigned window_rows;
+    bool quantize_down;
+};
+template<class T> __device__ __forceinline__ T* at(T* const* v,unsigned r) {
+    return v[r];
+}
 template<class T> __device__ __forceinline__ T* at(StridedRows<T> v,unsigned r) {
     return reinterpret_cast<T*>(reinterpret_cast<std::uintptr_t>(v.base)+static_cast<unsigned long long>(r)*v.stride);
 }
@@ -1741,6 +1749,10 @@ void enqueue_window(const Request& request,std::span<const Bindings> rows,const 
     }
     const CsrRows csr_rows{p.csr.summary,p.csr.offsets,p.csr.touched,p.csr.rows,p.csr.slots,p.csr.experts,p.csr.begins};
     const bool step16 = count==16U && cohort_step_rows()==16U;
+    const auto active_rows = active ? active : count;
+    const bool wmma = wmma_window_enabled() && (a8 || !wide) && wmma_window_supported(request.shape.hidden, request.shape.rows,
+        active_rows, request.gate_type, request.up_type, window.down_type);
+    if(wmma) hip::arch::require_current_device(hip::arch::LaunchRequirement::Rdna3Layout);
     static const unsigned r16_project_g=[] {
         const char* value=::strix::levers::raw("STRIX_MOE_R16_PROJECT_G");
         if(!value)return strix::cohort_auto()?4U:16U;
@@ -1759,7 +1771,7 @@ void enqueue_window(const Request& request,std::span<const Bindings> rows,const 
             v.sums[r]=const_cast<int*>(p.rows.sums[r]);v.status[r]=p.rows.status[r];v.clear[r]=clear_rows[r];
         }
         v.csr=csr_rows;
-        enqueue_prologue(request,v,count,clear_words,stream,active,step16?16U:8U);
+        enqueue_prologue(request,v,count,clear_words,stream,active,wmma?wmma_batch:step16?16U:8U);
     } else {
         // Wide cohort union: every row column into the workspace table region (q51_known_rows::ScratchLayout::tables),
         // then the narrow launches' kernels over the device columns.
@@ -1788,7 +1800,7 @@ void enqueue_window(const Request& request,std::span<const Bindings> rows,const 
             column.template operator()<unsigned>(column_status),column.template operator()<float>(column_output),
             column.template operator()<signed char>(column_down_codes),column.template operator()<float>(column_down_deltas),
             column.template operator()<int>(column_down_sums),column.template operator()<float>(column_rawdots)};
-        enqueue_prologue(request,v,count,clear_words,stream,active,8U);
+        enqueue_prologue(request,v,count,clear_words,stream,active,wmma?wmma_batch:8U);
     }
     const auto* gate=reinterpret_cast<const unsigned char*>(rows.front().gate.address);
     const auto* up=reinterpret_cast<const unsigned char*>(rows.front().up.address);
@@ -1796,6 +1808,34 @@ void enqueue_window(const Request& request,std::span<const Bindings> rows,const 
     // STRIX_MOE_GATEUP_CHUNK=5: half the Q4_K blocks in registers at a time (same sums).
     static const bool half_chunk=[]{const char* v=::strix::levers::raw("STRIX_MOE_GATEUP_CHUNK");return v && v[0]=='5';}();
     const auto launch=[&]<class View>(const View& view) {
+        if(wmma) {
+            using WmmaView=WmmaWindowView<View>;
+            const WmmaView rows_view{view,csr_rows,count,a8};
+            const unsigned assignments=active_rows*request.shape.top_k;
+            const unsigned batches=std::min(assignments,request.shape.experts+(assignments+wmma_batch-1U)/wmma_batch);
+            constexpr unsigned waves=16U;
+            static_assert(wmma_window_intermediate_tile==8U*waves && wmma_window_hidden_tile==16U*waves);
+            const dim3 project_tiles(batches,request.shape.rows/wmma_window_intermediate_tile);
+            if(q5k) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_wmma<true,waves,false,false,WmmaView>),
+                project_tiles,dim3(32U*waves),0,stream,gate,up,rows_view,request.shape.hidden,request.shape.rows,0.0F);
+            else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_wmma<false,waves,false,false,WmmaView>),
+                project_tiles,dim3(32U*waves),0,stream,gate,up,rows_view,request.shape.hidden,request.shape.rows,0.0F);
+            hip_check(hipGetLastError(),"A8 window WMMA gate/up");
+            if(!a8) return;
+
+            const auto* down=reinterpret_cast<const unsigned char*>(window.down_weights.address);
+            const dim3 down_tiles(batches,request.shape.hidden/wmma_window_hidden_tile);
+            const auto project_down=[&]<unsigned Width>() {
+                if(window.down_type==7U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_prefill_wmma<true,waves,false,false,false,WmmaView,Width>),
+                    down_tiles,dim3(32U*waves),0,stream,down,rows_view,request.shape.hidden,request.shape.rows);
+                else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_prefill_wmma<false,waves,false,false,false,WmmaView,Width>),
+                    down_tiles,dim3(32U*waves),0,stream,down,rows_view,request.shape.hidden,request.shape.rows);
+            };
+            if(request.shape.rows==max_rows) project_down.template operator()<max_rows>();
+            else project_down.template operator()<512U>();
+            hip_check(hipGetLastError(),"A8 window WMMA down");
+            return;
+        }
         constexpr bool table_rows=std::is_same_v<View,DeviceRowsTable>;
         // Gate/up row groups: 16 at the opt-in R16 step, 2 for R2, otherwise 4 (wide cohort unions too).
         const auto by_width=[&](auto&& body) {

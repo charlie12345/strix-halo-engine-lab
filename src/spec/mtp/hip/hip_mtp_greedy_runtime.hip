@@ -1416,6 +1416,11 @@ std::vector<MtpSharedExecutionCycle> cohort_drafts(std::span<const HipMtpGreedyC
         // STRIX_MTP_DRAFT_BATCH_VERIFY=2: stop at the first difference.
         if(differing && draft_batch_verify_strict()) throw std::runtime_error("MTP draft batch differs from the one-token chains");
     }
+    // Before gathering status from the owners, order those streams after the
+    // shared draft stream. The ordinary chain finish then consumes the same
+    // status and draft replies. Diagnostic snapshots above still see the batch.
+    if(cohort_cycle_pack(members.size()))
+        for(auto* runtime:runtimes) runtime->draft_batch_leave();
     if(stats) for(const auto& w:witness) stats->shared.decline(w.draft_decline);
     return witness;
 }
@@ -1457,7 +1462,7 @@ std::vector<HipMtpGreedyCycleResult> joint_cycle(std::span<const HipMtpGreedyCoh
         std::vector<std::size_t> retained(members.size(),0U);
         // The controller's acceptance history learns from predictor drafts only (context rows have their own).
         std::vector<std::size_t> predictor_rows(members.size(),0U);
-        if(cohort_cycle_pack(members.size()) && !draft_batch_enabled(members,batch_prefer)) {
+        if(cohort_cycle_pack(members.size())) {
             std::vector<bool> chains(members.size(),false);
             for(std::size_t k=0;k<members.size();++k) chains[k]=open[k] && members[k].runtime->draft_chain_open();
             pack_predictor_owners(members,chains);
@@ -1642,7 +1647,7 @@ std::vector<MtpSharedExecutionCycle> cohort_draft_phase(std::span<const HipMtpGr
     std::vector<MtpSharedExecutionCycle> drafts;
     if(interleaved) {
         drafts=cohort_drafts(members,open,stats,nullptr,prefer_batch);
-        if(cohort_cycle_pack(members.size()) && !draft_batch_enabled(members,prefer_batch)) {
+        if(cohort_cycle_pack(members.size())) {
             std::vector<bool> chains(members.size(),false);
             for(std::size_t m=0;m<members.size();++m) chains[m]=open[m] && members[m].runtime->draft_chain_open();
             pack_predictor_owners(members,chains);
@@ -1701,8 +1706,10 @@ std::vector<HipMtpGreedyCycleResult> cohort_cycle(std::span<const HipMtpGreedyCo
 std::vector<bool> hip_mtp_greedy_cohort_draft(std::span<const HipMtpGreedyCohortMember> members,std::uint32_t cap,
     HipMtpGreedyCohortStats* stats,bool full_batches) {
     require(cap>=1U,"MTP cohort draft needs at least the pending row");
-    const bool split = full_batches && draft_batch_enabled(members, true) &&
-                       members.size() > hip_mtp_draft_batch_rows;
+    const bool round_batch = spec::cohort_round_draft_batch();
+    const bool prefer = spec::cohort_round_prefers_draft_batch(round_batch, full_batches, members.size());
+    const bool split = cap > 1U && spec::cohort_split_draft_batches(full_batches, spec::mtp_draft_batch_split(),
+        draft_batch_enabled(members, prefer), members.size(), hip_mtp_draft_batch_rows);
     if (split) {
         for (std::size_t m = 0; m < members.size(); ++m)
             for (std::size_t other = 0; other < m; ++other)
@@ -1712,11 +1719,10 @@ std::vector<bool> hip_mtp_greedy_cohort_draft(std::span<const HipMtpGreedyCohort
     const auto capacity = split ? hip_mtp_draft_batch_rows : std::numeric_limits<unsigned>::max();
     // The served round drafts step k of all its open lanes as one multi-row launch (STRIX_COHORT_DRAFT_BATCH, bitwise
     // each lane's own chain); a member the batch cannot run declines and drafts alone on its own stream.
-    const bool round_batch = spec::cohort_round_draft_batch();
     return spec::open_resident_draft_round(members, capacity, spec::DraftPassPacking::balanced,
         [&](auto part, auto& open) {
-            const bool prefer = spec::cohort_round_prefers_draft_batch(round_batch, full_batches, part.size());
-            static_cast<void>(cohort_draft_phase(part, cap, open, stats, prefer));
+            const bool prefer_part = spec::cohort_round_prefers_draft_batch(round_batch, full_batches, part.size());
+            static_cast<void>(cohort_draft_phase(part, cap, open, stats, prefer_part));
         }, [](const auto& member) { member.runtime->fail_cycle(); });
 }
 std::vector<HipMtpGreedyCycleResult> hip_mtp_greedy_cohort_finish(std::span<const HipMtpGreedyCohortMember> members,
@@ -1762,6 +1768,8 @@ std::vector<HipMtpServeLever> hip_mtp_serve_levers() {
         {"draft_interleave","STRIX_COHORT_DRAFT_INTERLEAVE",interleave,interleave?"1":"0"},
         {"draft_batch","STRIX_MTP_DRAFT_BATCH",draft_batch_enabled(),draft_batch_enabled()?"1":"0"},
         {"cohort_draft_batch","STRIX_COHORT_DRAFT_BATCH",round_batch,round_batch?"1":"0"},
+        {"cohort_draft_batch_split","STRIX_MTP_DRAFT_BATCH_SPLIT",spec::mtp_draft_batch_split(),
+            spec::mtp_draft_batch_split()?"1":"0"},
         {"joint_window","STRIX_MTP_BATCH_JOINT",joint || mtp_serve_row_budget_enabled(),joint || mtp_serve_row_budget_enabled()?"1":"0"},
         {"row_budget","STRIX_SERVE_ROW_BUDGET",mtp_serve_row_budget_enabled(),mtp_serve_row_budget_enabled()?"1":"0"},
         {"row_measured","STRIX_SERVE_ROW_MEASURED",mtp_serve_row_budget_enabled() && mtp_serve_row_measured_lanes()!=0U,

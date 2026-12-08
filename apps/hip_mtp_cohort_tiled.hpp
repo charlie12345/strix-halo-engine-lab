@@ -75,20 +75,16 @@ inline MtpDecodeBatchServe make_cohort_tiled_run(const Options& options, const M
             runner.admit(std::move(request));
         };
         double prompts_ms = 0.0; // lockstep with interleaved admission: from admission to the end of the last prompt
-        const bool wide_verify = !options.baseline && strix::envcfg::flag("STRIX_SERVE_WIDE_VERIFY", false);
-        const auto regimes = HipMtpCohortBackend::resolve_regimes(options, runner.model_name());
-        const auto initial_regime = regimes.select(static_cast<unsigned>(prompts.size()));
-        const auto* trial = strix::envcfg::text("STRIX_SERVE_COHORT_REGIMES");
-        const bool shared_control = trial && std::string_view(trial) == "off" &&
-            runner.model_name() == model_data::qwen4_35b_a3b::name;
+        const auto verify = HipMtpCohortBackend::resolve_verify_policy(options, runner.model_name());
+        const auto initial_regime = verify.regimes.select(static_cast<unsigned>(prompts.size()));
         const bool shared_decoder = !options.baseline && lockstep && !mtp_sampling(m) &&
-            (initial_regime != serve::CohortRegime::incumbent || shared_control);
+            (initial_regime != serve::CohortRegime::incumbent || verify.incumbent_trial || verify.wide_verify);
         if (shared_decoder) {
             if (options.context_tokens > UINT32_MAX || options.generate_tokens > UINT32_MAX)
                 throw std::invalid_argument("shared cohort context or token budget exceeds uint32");
             const bool drafts = !strix::envcfg::flag("STRIX_QWEN_FLASH_SPEC_OFF", false);
-            HipMtpCohortBackend backend(runner, static_cast<std::uint32_t>(options.context_tokens), wide_verify,
-                                        {}, false, regimes);
+            HipMtpCohortBackend backend(runner, static_cast<std::uint32_t>(options.context_tokens), verify.wide_verify,
+                                        {}, false, verify.regimes);
             const auto tier = options.product_profile.profile;
             backend.keep_configured_step(tier != profile::Name::fast && tier != profile::Name::turbo);
             auto config = backend.cohort_config(drafts, false);

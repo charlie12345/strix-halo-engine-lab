@@ -659,15 +659,16 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
         }
     };
     auto images = std::make_shared<ImageTable>();
-    const bool wide_verify = !options.baseline && strix::envcfg::flag("STRIX_SERVE_WIDE_VERIFY", false);
+    const auto verify = HipMtpCohortBackend::resolve_verify_policy(options, runner.model_name());
+    const bool wide_verify = verify.wide_verify;
     // Keep the sidecar loaded in the plain A/B arm: the HIP HTTP route
     // requires it at startup even when no speculative row is requested.
     const bool drafts = !strix::envcfg::flag("STRIX_QWEN_FLASH_SPEC_OFF", false);
     const bool lane_spec = serve::bind_lane_spec_opt_in("STRIX_QWEN_LANE_SPEC",
         !drafts ? "drafts-disabled" : options.baseline ? "baseline-route" : nullptr);
     const auto tier = options.product_profile.profile;
-    const auto regime_mode = std::string(HipMtpCohortBackend::regime_mode(options, runner.model_name()));
-    const auto regimes = HipMtpCohortBackend::resolve_regimes(options, runner.model_name());
+    const std::string regime_mode(verify.mode);
+    const auto& regimes = verify.regimes;
     HipMtpCohortBackend backend(runner, static_cast<std::uint32_t>(options.context_tokens), wide_verify,
                                 [table](std::uint64_t id) { return table->find(id); }, lane_spec, regimes,
                                 [images](std::uint64_t id) { return images->find(id); });

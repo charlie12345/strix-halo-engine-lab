@@ -1,8 +1,11 @@
 # Exact HC normalized recomputation
 
-Recompute defaults on at eligible OUT16 sites. `STRIX_QPF2K_HC_RECOMPUTE_NORM=0`
-restores the FP32 image. Restart after changing this cached control. The numerical
-identity for the FP16 OUT16 profile remains `fp16-v1+hcout16`.
+An unset switch enables the schedule on FlashNext with OUT16 and on Qwen4 HIP TURBO
+with the admitted FP16 OUT16 and inject+norm route. On Qwen4 gfx1151, the 8K and 32K
+TURBO comparisons kept identical logits and saved 193 ms and 868 ms, respectively.
+`STRIX_QPF2K_HC_RECOMPUTE_NORM=1` requests the schedule at eligible sites, and `=0`
+restores the FP32 image. Restart after changing this control. Numerical identity remains
+`fp16-v1+hcout16` when that profile is selected; this control has no registry bit.
 
 The existing inject+norm and combine+inject+norm kernels still store their BF16
 streams and perform the same reduction, division, epsilon addition and `rsqrtf`.
@@ -16,8 +19,8 @@ existing FP32 mix. There is no extra launch or stream reread to compute inverse.
 The qpf2k prefetched projection, OUT16 and output3 (including band16/lowband) use a
 separate recompute view, without setting the older `wide.inverse` dispatch field.
 All existing folds, low16 controls, prefetch depth, weight packs/copies and output
-schedules remain eligible. The process reports `HC normalized recompute: ON`
-or `HC prompt recompute: ON` for the selected geometry.
+schedules remain eligible. FlashNext logs `HC normalized recompute: ON (byte-identical)` once per process.
+Qwen4 logs `HC prompt recompute: ON` with the admitted geometry and row count.
 
 ## Stream lifetime and site admission
 

@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1911. Undocumented: 945. Unreferenced candidates: 205.
+Switches: 1923. Undocumented: 942. Unreferenced candidates: 205.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -270,6 +270,7 @@ Removal candidates, not proven dead.
 | `STRIX_COHORT_GRAPH_OUTPUT` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_COHORT_MAX_ROWS` | text | site | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_COHORT_QSA2_MERGED` | text | site | exact | `docs/engine/scheduling/multi-request-cohort.md` |
+| `STRIX_COHORT_QSA_IRREGULAR` | flag | off | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_COHORT_QSA_SEGMENTS` | flag | off | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_COHORT_ROWS` | text | site | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_COHORT_SHARED` | flag | on | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
@@ -672,7 +673,7 @@ Removal candidates, not proven dead.
 | `STRIX_G4_DIGEST_BATCH` | text | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_G4_DRAFT` | text | site | profile | `docs/models/nemotron-3.5-bolt-e4b/README.es.md` |
 | `STRIX_G4_DRAFT_KIND` | text | site | unclassified | **UNDOCUMENTED** |
-| `STRIX_G4_DRAFT_MULTI` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_G4_DRAFT_MULTI` | flag | on | unclassified | `docs/engine/speculative/dflash-gemma4.md` |
 | `STRIX_G4_DRAFT_MULTI_COST` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_G4_DRAFT_MULTI_GAIN` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_G4_DRAFT_MULTI_K` | number | site | unclassified | **UNDOCUMENTED** |
@@ -788,7 +789,7 @@ Removal candidates, not proven dead.
 | `STRIX_G4_ROW_PREFETCH` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_G4_SEEDED_RSQRT` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_G4_SERVE_BATCH` | flag | on | profile | `docs/measured-gains.es.md` |
-| `STRIX_G4_SERVE_COHORT` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_G4_SERVE_COHORT` | flag | off | unclassified | `docs/engine/speculative/dflash-gemma4.md` |
 | `STRIX_G4_SERVE_PREFILL_PER_STEP` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_G4_SERVE_PREFILL_ROWS` | text | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_G4_SERVE_PREFIX` | flag | on | unclassified | `docs/engine/gemma4-continuation.md` |
@@ -1413,12 +1414,14 @@ Removal candidates, not proven dead.
 | `STRIX_MOE_ROUTE_STATS` | flag | off | diagnostic | `docs/optimizations.json` |
 | `STRIX_MOE_ROUTE_VALIDATE_FUSED` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_MOE_ROUTE_WAVE_GRID` | flag | off | exact | `docs/optimizations.json` |
+| `STRIX_MOE_SHARED_R2_ROUTER_GATE` | flag | off | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_MOE_TAIL` | flag | site | unclassified | `docs/models/inkling2-mini/README.md` |
 | `STRIX_MOE_W4A4_ACT` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_MOE_W4A4_ARM` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_MOE_W4A4_IMAGE` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_MOE_W4A4_SMOOTH` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_MOE_WAVE_AHEAD` | flag | off | exact | `docs/optimizations.md` |
+| `STRIX_MOE_WINDOW_WMMA` | flag | off | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_MTP_ACTIVE_ROWS` | number | site | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_MTP_BATCH_JOINT` | flag | off | unclassified | `docs/README.md` |
 | `STRIX_MTP_BATCH_LOG` | text | site | diagnostic | `docs/engine/scheduling/joint-serving-windows.md` |
@@ -1431,7 +1434,7 @@ Removal candidates, not proven dead.
 | `STRIX_MTP_DECODE_VOCAB` | flag | on | unclassified | `docs/engine/speculative/mtp-native-cli.md` |
 | `STRIX_MTP_DEFER_PRIME` | flag | on | unclassified | `docs/toggles.es.md` |
 | `STRIX_MTP_DEVICE_ACCEPT` | flag | site | unclassified | `docs/engine/optimization-table.md` |
-| `STRIX_MTP_DEVICE_CUT` | flag | on | unclassified | `docs/engine/speculative/mtp-native-cli.md` |
+| `STRIX_MTP_DEVICE_CUT` | flag | on | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_MTP_DEVICE_CUT_AHEAD` | integer | site | unclassified | `docs/engine/speculative/mtp-native-cli.md` |
 | `STRIX_MTP_DEVICE_HANDOFF` | flag | site | exact | `docs/engine/optimization-table.md` |
 | `STRIX_MTP_DIAG_FULL_CHAIN` | flag | off | unclassified | `docs/decisions/decision-register.md` |
@@ -1443,12 +1446,12 @@ Removal candidates, not proven dead.
 | `STRIX_MTP_DRAFT_BATCH_GEMV_GROUP` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_MTP_DRAFT_BATCH_LOG` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_MTP_DRAFT_BATCH_PROJ_GROUP` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_MTP_DRAFT_BATCH_SPLIT` | flag | off | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_MTP_DRAFT_BATCH_VERIFY` | text | site | unclassified | `docs/getting-started/engine-reference.md` |
 | `STRIX_MTP_DRAFT_BATCH_VERIFY_STAGGER` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_MTP_DRAFT_CACHE` | text | site | unclassified | `docs/engine/speculative/mtp-depth-controller.md` |
 | `STRIX_MTP_DRAFT_CORE` | text | site | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_MTP_DRAFT_DEPTH_MAX` | text | site | unclassified | **UNDOCUMENTED** |
-| `STRIX_MTP_DRAFT_HEAD_IU4` | text | site | unclassified | `docs/engine/speculative/mtp-native-cli.md` |
 | `STRIX_MTP_DRAFT_LOG` | text | site | diagnostic | `docs/decisions/decision-register.md` |
 | `STRIX_MTP_DRAFT_POLL` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_MTP_DRAFT_Q4_ALL` | text | site | unclassified | `docs/decisions/decision-register.md` |
@@ -1537,7 +1540,7 @@ Removal candidates, not proven dead.
 | `STRIX_PREFILL_FULL_QSA` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_PREFILL_FULL_ROUTER` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_PREFILL_FULL_SHARED` | flag | on | unclassified | **UNDOCUMENTED** |
-| `STRIX_PREFILL_GDN_GATES_F16` | text | site | profile | `docs/engine/kernels/gdn-fp16-chunk.md` |
+| `STRIX_PREFILL_GDN_GATES_F16` | text | site | profile | **UNDOCUMENTED** |
 | `STRIX_PREFILL_GDN_Q8_ROWS` | flag | on | unclassified | `docs/optimizations.json` |
 | `STRIX_PREFILL_GDN_SCAN_HISTORY` | flag | off | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_PREFILL_GDN_WIDE` | text | site | unclassified | **UNDOCUMENTED** |
@@ -1670,7 +1673,7 @@ Removal candidates, not proven dead.
 | `STRIX_QPF2K_GDN_KR_G` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QPF2K_GDN_KR_OPT` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QPF2K_GDN_PARTS` | text | site | unclassified | `docs/optimizations.json` |
-| `STRIX_QPF2K_GDN_PROJECTION_CONV` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
+| `STRIX_QPF2K_GDN_PROJECTION_CONV` | text | site | unclassified | `docs/engine/kernels/gdn-fp16-chunk.md` |
 | `STRIX_QPF2K_GDN_VEC_EPILOGUE` | text | site | unclassified | `docs/optimizations.md` |
 | `STRIX_QPF2K_GLU_PAIR` | integer | site | unclassified | `docs/getting-started/engine-reference.md` |
 | `STRIX_QPF2K_HC` | text | site | unclassified | `docs/engine/optimization-table.md` |
@@ -1972,11 +1975,13 @@ Removal candidates, not proven dead.
 | `STRIX_SERVE_CHAIN_WORK_PRICING` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_CHEAP_MIXED_VERIFY` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_CHUNKED_KV_RECOMPUTE` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_SERVE_COHORT_PLAIN_SHARED` | flag | off | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_SERVE_COHORT_REGIMES` | text | site | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_SERVE_COHORT_REGIME_COSTS` | text | site | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_SERVE_COLD_LOOKUP` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_COPY_FOLD` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_CO_FORWARD_LANE_SPECULATION` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_SERVE_CYCLE_PACK` | text | site | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_SERVE_DECODE_ADVANCE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_DEFER_UNSHARED_PREFILL_SNAPSHOTS` | flag | off | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_SERVE_DEFER_WIDE_DRAFT_CONTEXT` | flag | off | unclassified | **UNDOCUMENTED** |

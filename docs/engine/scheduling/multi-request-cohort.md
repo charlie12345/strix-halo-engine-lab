@@ -64,6 +64,16 @@ arms bound by the backend and target-only decode. Qwen dense CUDA can batch MTP
 catch-up and each draft depth across lanes with the shared round proposal hook.
 Bindings without the batched hook can still propose per lane.
 
+With automatic cohort scheduling, the shared HIP MTP binding verifies an eligible greedy
+round of two to eight lanes in one pass when their budgets leave unequal window widths
+or only pending rows. A pending-only lane uses the first row of a two-row prefix owner.
+Each lane supplies its own real prefix, and only its accepted rows are committed. The
+shared planner requires serial-equivalent prefix owners for the whole round within its
+physical row budget. The route applies to HTTP and the tiled CLI's shared cohort scheduler.
+`STRIX_COHORT_AUTO=0` disables this automatic tail plan. Device parity and timing checks
+are pending. With `STRIX_COHORT_AB=1`, `STRIX_COHORT_AB_OFF=budget_tail` restores the
+incumbent tail plan on odd cohort rounds for attribution.
+
 GLM G2 uses its packed catch-up to seed the first draft of each continuing lane.
 The pair planner compares anchors alone with deeper windows, prices each physical
 verify pass and charges proposal work for depth beyond the seed. The target still
@@ -103,7 +113,8 @@ selects one owner and the server then runs one request at a time.
 
 | Live lanes | Target work |
 | --- | --- |
-| 1–8 | The batched drafter offers 3–7 proposals where the owners and request budget fit. C8 with three proposals per lane uses one 32-row verification pass. |
+| 1–4 | The batched drafter offers 3–7 proposals where the owners and request budget fit. |
+| 5–8 | Compare proposal depths starting at one, within the admitted owner and request budget. A C8 round uses 16 physical rows with one proposal per lane and 32 with two or three. |
 | 9–24 | Compare zero, one and two proposals by observed cost per committed token. The physical owner budget is 48 rows. |
 | 25–64 | Offer one proposal per lane when rolling first-proposal acceptance reaches 0.45. Below that, run one target row per lane and periodically probe to detect recovery. At C64 a complete speculative round submits 128 physical rows. The target-only fallback runs 64 physical rows through the native one-row steps. |
 
@@ -120,7 +131,36 @@ incumbent. Explicit `auto` also accepts legacy width-only costs for a trial.
 Baseline, sampled or constrained cohorts, and the explicit HIP packed-slot
 path use the incumbent route. The separate `STRIX_SERVE_WIDE_VERIFY` control
 selects the incumbent's wide verifier. Slot and context limits come from
-memory admission.
+memory admission. Tiled CLI lockstep and HTTP read these controls through the same
+binding. For a CLI arm that uses the shared decoder with incumbent pricing,
+set `STRIX_SERVE_COHORT_REGIMES=off`.
+
+The following explicit schedules require production identity and timing checks
+before promotion.
+
+- `STRIX_SERVE_COHORT_PLAIN_SHARED=1` lets an eligible greedy lane with one
+  pending token join a multi-lane pass using an existing R2 prefix owner.
+  The verifier commits only the pending row for that lane.
+- `STRIX_COHORT_QSA_IRREGULAR=1` admits a 9–32-row exact Q8 QSA tile and
+  lets the planner use the configured step width when the other row families
+  also admit it. A promoted MoE combine can share the pass with a lone tail.
+- `STRIX_MOE_WINDOW_WMMA=1` uses integer WMMA on admitted A8 gate/up
+  windows with at least 16 active rows, whole tiles and Q4_K or Q5_K weights.
+  The Qwen4 Q4_K FAST capability route can use this form with its ordered
+  Q5_1 down. The separately admitted A8 down uses the integer WMMA down
+  body for Q5_1 or Q8_0. The switch leaves the weight and activation policy
+  selection to the existing loader and profile resolver.
+- `STRIX_MTP_DRAFT_BATCH_SPLIT=1` partitions a served draft round above
+  eight members into balanced physical batches when the shared draft batch
+  is enabled. Every member keeps its own draft state and order.
+- `STRIX_SERVE_CYCLE_PACK=1` gathers completion records for target windows,
+  predictor chains and reconciliations. A batched predictor transfers its
+  stream dependency to each owner before the pack reads the status words.
+  `STRIX_MTP_DEVICE_CUT=1` separately enables a device-side depth decision
+  for admissible greedy chains, with no intermediate wait at default lookahead.
+- `STRIX_MOE_SHARED_R2_ROUTER_GATE=1` lets R2 shared experts consume both
+  router gate records if their input, step and stream match. The existing
+  scalar gate supplies the result when either record is unavailable.
 
 `STRIX_COHORT_TRACE_STEPS=1` reports the regime, offered depth, proposed and
 accepted tokens, physical rows and pass count. `STRIX_COHORT_WIDE_LOG=2`

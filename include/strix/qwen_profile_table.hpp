@@ -81,8 +81,9 @@ inline constexpr Lever table[] = {
     {.name = "decode_iu4", .env = "STRIX_QWEN_DECODE_IU4", .option = "", .value = {"", "", "", "1"},
      .builtin = "0", .kind = Kind::bit_changing, .ready = {true, false, true, true},
      .runnable = {false, true, false, true}, .target = "load-time IU4 g64 dense decode projections, plain step and windows",
-     .off = "0", .source = "Qwen4 HIP C1 decode: TURBO default (allin56 g30b: plain -11 %, MTP -2.2 %, reached; ids "
-     "change); FAST pending gate v2",
+     .off = "0", .source = "Qwen4 HIP C1 decode: TURBO default (lossy tier, measured win allin56 g30b: plain -11 %, "
+                           "MTP -2.2 %; ids change); gate v2 FAIL recorded (k-gatev2-q4k-l2048-r120: replay KL 0.0435, "
+                           "top-1 0.924, dNLL +0.036) -> FAST stays off",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "decode-iu4-g64-mse-canonical-r1-v2"}}},
      .omit_builtin_ladder = true},
     {.name = "decode_q4", .env = "STRIX_QWEN_DECODE_Q4", .option = "",

@@ -92,17 +92,17 @@ __global__ __launch_bounds__(256) void exact_rows_gate_up_kernel(
         const auto* in = input.at(p / top_k, 0U);
         const std::uint64_t rows[1] = {row};
         float partial[1][8] = {};
-        if constexpr (Ahead > 0U) {
-            static_assert(!StageH32 && wave_ahead_kind<Kind>);
+        if constexpr (Leaf.ahead > 0U) {
+            static_assert(!Leaf.stage_h32 && wave_ahead_kind<Kind>);
             const auto chunks = input_width / 256U;
-            for (std::uint32_t base = 0; base < chunks; base += Ahead) {
-                WaveRawChunk<Kind, std::uint16_t> raw[Ahead];
+            for (std::uint32_t base = 0; base < chunks; base += Leaf.ahead) {
+                WaveRawChunk<Kind, std::uint16_t> raw[Leaf.ahead];
 #pragma unroll
-                for (unsigned c = 0; c < Ahead; ++c)
+                for (unsigned c = 0; c < Leaf.ahead; ++c)
                     wave_raw_load<Kind>(in, weights, input_width, row, 256U * min(base + c, chunks - 1U), lane, raw[c]);
                 __builtin_amdgcn_sched_barrier(0);  // every load of the group before the first FMA
 #pragma unroll
-                for (unsigned c = 0; c < Ahead; ++c)
+                for (unsigned c = 0; c < Leaf.ahead; ++c)
                     if (base + c < chunks) wave_raw_apply<Kind>(raw[c], lane, partial[0]);
             }
             wave_reduce_expert<Kind>(partial[0], lane);
@@ -170,17 +170,17 @@ __global__ __launch_bounds__(256) void exact_rows_down_kernel(Addr<const float> 
             if (p < pair_begin || p >= pair_end) continue;
             const float* intermediate = slots.at(p / top_k, 0U) + 2ULL * (p % top_k) * intermediate_size;
             float partial[1][8] = {};
-            if constexpr (Ahead > 0U) {  // loads-ahead trait (exact_rows_gate_up_kernel), same bits
-                static_assert(!StageH32 && wave_ahead_kind<Kind>);
+            if constexpr (Leaf.ahead > 0U) {  // loads-ahead trait (exact_rows_gate_up_kernel), same bits
+                static_assert(!Leaf.stage_h32 && wave_ahead_kind<Kind>);
                 const auto chunks = intermediate_size / 256U;
-                for (std::uint32_t base = 0; base < chunks; base += Ahead) {
-                    WaveRawChunk<Kind, float> raw[Ahead];
+                for (std::uint32_t base = 0; base < chunks; base += Leaf.ahead) {
+                    WaveRawChunk<Kind, float> raw[Leaf.ahead];
 #pragma unroll
                     for (unsigned c = 0; c < Leaf.ahead; ++c)
                         wave_raw_load<Kind>(intermediate, selected_weights, intermediate_size, rows[0], 256U * min(base + c, chunks - 1U), lane, raw[c]);
                     __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
-                    for (unsigned c = 0; c < Ahead; ++c)
+                    for (unsigned c = 0; c < Leaf.ahead; ++c)
                         if (base + c < chunks) wave_raw_apply<Kind>(raw[c], lane, partial[0]);
                 }
                 wave_reduce_expert<Kind>(partial[0], lane);

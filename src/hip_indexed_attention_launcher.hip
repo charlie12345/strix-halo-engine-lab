@@ -8777,7 +8777,7 @@ QsaCohortPrepared prepare_qsa_cohort(std::span<const HipQsaCohortSegment> segmen
         const auto& config = *segments[0].config;
         static_assert(kQsaCohortTileRows == 32U, "the exact QSA cohort form is one 9..32-row tile");
         const bool exact = !config.dense_a8_projections && known_window_qsa_exact_wide(known_window_exact_batch_enabled(),
-            config.dense_f16_prefill, config.dense_trellis_projections, out.count);
+            config.dense_f16_prefill, config.dense_trellis_projections, out.count, known_window_qsa_irregular_enabled());
         if (!exact && (!config.dense_a8_projections || p0.tensors.out.manifest->ggml_type != 8U))
             throw std::invalid_argument("QSA cohort window above 8 rows requires the exact Q8 form (9..32 rows) or dense A8 and a Q8_0 output projection");
     }

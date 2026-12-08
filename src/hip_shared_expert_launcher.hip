@@ -2132,6 +2132,10 @@ hipStream_t known_shared_rows_stream() {
 // STRIX_ROUTER_SHARED_GATE: every row's gate record written by the router rows step right before this
 // step, on this row's input and behind route_stream (the shared rows' own stream, or the owner stream
 // their detach fork follows). All rows or none: the activation launch serves the whole window.
+bool known_shared_r2_router_gate_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_MOE_SHARED_R2_ROUTER_GATE", false);
+    return enabled;
+}
 bool known_shared_routed_gates(std::span<const ExecutionDispatchContext> rows, const KnownSharedR2Views& views,
     const void* route_stream, std::array<const float*, 8>& gates) {
     if (!route_stream || rows.size() > gates.size()) return false;
@@ -2599,7 +2603,8 @@ void shared_expert_known_window_rows_launch_detached(std::span<const ExecutionDi
     // R2 takes the R4 / R8 form (routed gates, else the activation/scalar launch).
     const auto* scope = current_hip_launch_context();
     std::array<const float*, 8> gates{};
-    const auto* routed = scope && known_shared_routed_gates(rows, views, scope->stream, gates) ? gates.data() : nullptr;
+    const bool may_consume = rows.size() != 2U || known_shared_r2_router_gate_enabled();
+    const auto* routed = scope && may_consume && known_shared_routed_gates(rows, views, scope->stream, gates) ? gates.data() : nullptr;
     if (rows.size() == 2U) known_shared_rows_enqueue<2U>(views, stream, config, false, routed);
     else if (rows.size() == 4U) known_shared_rows_enqueue<4U>(views, stream, config, false, routed);
     else known_shared_rows_enqueue<8U>(views, stream, config, false, routed);
@@ -2620,7 +2625,8 @@ void shared_expert_known_window_r2_launch(std::span<const ExecutionDispatchConte
     // The R4 / R8 form: the router's gate records when every row has one (STRIX_ROUTER_SHARED_GATE), else the
     // activation and F32 scalar gate in one launch, the per-row kernels' arithmetic.
     std::array<const float*, 8> gates{};
-    const auto* routed = known_shared_routed_gates(rows, views, scope->stream, gates) ? gates.data() : nullptr;
+    const auto* routed = known_shared_r2_router_gate_enabled() &&
+        known_shared_routed_gates(rows, views, scope->stream, gates) ? gates.data() : nullptr;
     known_shared_rows_enqueue<2U>(views, scope->stream, config, true, routed);
 }
 namespace {

@@ -21,6 +21,12 @@
 
 namespace strix {
 
+#if defined(STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME)
+inline constexpr bool kNativeH32PromptRuntimeBuilt = true;
+#else
+inline constexpr bool kNativeH32PromptRuntimeBuilt = false;
+#endif
+
 // The native H32 FP16 prompt path uses the same built HIP runtime, with no A8 arithmetic.
 [[nodiscard]] constexpr bool kquant_prompt_runtime_admitted(bool native_h32, bool a8_enabled) noexcept {
     return native_h32 || a8_enabled;

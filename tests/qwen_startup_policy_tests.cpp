@@ -262,6 +262,12 @@ int main() try {
             return true;
         });
         check(wide_env.at("STRIX_QPF2K_GDN_FP16_CHUNK") == "4", "TURBO CLI exports the explicit C64 value");
+        {
+            bool pending_refused = false;
+            try { (void)resolve(turbo, wide_env); } catch (const std::invalid_argument&) { pending_refused = true; }
+            check(pending_refused, "C64 stays outside public resolution without the pending admission");
+        }
+        wide_env["STRIX_QWEN_PROFILE_ALLOW_PENDING"] = "1";  // C64 gates pending: the shared pending admission runs it
         const auto wide = resolve(turbo, wide_env);
         check((wide.prefill_option_mask & (gdn | kPrefillGdnChunkRev3 | kPrefillGdnChunkRev4)) == (gdn | kPrefillGdnChunkRev4) &&
             gdn_chunk_revision(wide.prefill_option_mask) == 4U, "C64 resolves to on with its own revision");

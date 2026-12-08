@@ -282,6 +282,9 @@ public:
         std::vector<std::shared_ptr<MtpConstraintRow>> constraints;
         std::vector<std::shared_ptr<HipImagePrompt>> images;
         std::vector<MtpCacheConversation> conversations;
+        // Each request's cancel signal reaches its lane (restore poll and prompt units of lane_prompt_group).
+        std::vector<std::function<bool()>> cancels;
+        for (const auto& m : members) cancels.push_back(m.cancelled ? *m.cancelled : std::function<bool()>{});
         bool any_image = false;
         for (const auto i : indices) {
             prompts.emplace_back(state_[i].prompt);
@@ -296,10 +299,14 @@ public:
             runner_.lane_prompt_group(indices, prompts, samplers, constraints,
                                       any_image ? std::span<const std::shared_ptr<HipImagePrompt>>(images)
                                                 : std::span<const std::shared_ptr<HipImagePrompt>>{},
-                                      conversations);
+                                      conversations, cancels);
         });
-        for (const auto i : indices) lane_ready(static_cast<std::uint32_t>(i));
+        // A member cancelled inside the group holds no pending row; the scheduler ends it as cancelled.
+        for (const auto i : indices)
+            if (!runner_.lane_cancelled(i)) lane_ready(static_cast<std::uint32_t>(i));
     }
+    // A lane whose native owner the runner retired (indeterminate restore fence): admission never selects it.
+    [[nodiscard]] bool lane_retired(std::uint32_t lane) const override { return runner_.lane_retired(lane); }
     [[nodiscard]] std::uint32_t prefill_top(std::uint32_t lane) override {
         return runner_.lane(lane).pending.predicted_token();
     }

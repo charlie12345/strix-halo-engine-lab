@@ -1081,9 +1081,16 @@ private:
         if(!next || block.owner!=tiled_.block_owner.get()) return {};
         const auto mtp=static_cast<hipStream_t>(runtime_.resources().stream());
         if(!next->t_owner || next->owner!=plan_config_.block) {
-            // Another owner writes next: only a requested boundary (root mark) is captured, fenced by the cache
-            // (the tail owner's stream waits on the snapshot; window / serial rows: a host wait). Not in batch mode.
-            if(batch_ || !tiled_.cache->capture_requested(session_.next_position)) return {};
+            // Another owner writes next: only a requested boundary (root mark, publication endpoint) is captured,
+            // fenced by the cache (the tail owner's stream waits on the snapshot; window / serial rows: a host wait).
+            // Batch: only an explicit L1 producer whose units below p ran solo (qwen_l1_cross_owner_capture_eligible).
+            const auto p=session_.next_position;
+            const bool requested=tiled_.cache->capture_requested(p);
+            if(!requested) return {};
+            if(batch_ && !qwen_l1_cross_owner_capture_eligible(batch_cert_.config,plan_config_.schedule,
+                tiled_.cache->grouped_restore(),requested,grouped,qwen_producer_trace_ok(plan_config_,n_,p,trace_),
+                qwen_batch_nest_possible(batch_cert_.nesting_possible,batch_cert_.config.nest_rows,tiled_.rows,n_-p)))
+                return {};
             PrefixCaptureOrder order{std::nullopt,snapshot_predictor,mtp,true};
             if(next->kind==QwenPlanKind::tail_owner && !next->t_owner && next->tail<tiled_.tails.size() &&
                tiled_.tails[next->tail].owner) order.next_target=tiled_.tails[next->tail].owner->producer_stream();
@@ -1847,14 +1854,18 @@ public:
     // tiled blocks; run_prompt_windows: their serial-suffix windows in one stream of steps; else one unit alone),
     // oldest lane first. Each prompt's units, rows and bits are its own whatever shares a pass (the grouped prefill
     // invariant), so every lane's state equals its lane_prompt. A lane that failed is retired; the call throws then.
+    // cancels: each request's cancel signal (serve::CohortPrompt::cancelled). A member cancelled before its restore is
+    // issued writes nothing, after the issue it alone rolls back; it then leaves the group cancelled (lane_cancelled)
+    // without failing the other members.
     void lane_prompt_group(std::span<const std::size_t> indices, std::span<const std::span<const std::uint32_t>> prompts,
                            std::span<const std::shared_ptr<TokenSampler>> samplers = {},
                            std::span<const std::shared_ptr<MtpConstraintRow>> constraints = {},
                            std::span<const std::shared_ptr<HipImagePrompt>> images = {},
-                           std::span<const MtpCacheConversation> conversations = {}) {
+                           std::span<const MtpCacheConversation> conversations = {},
+                           std::span<const std::function<bool()>> cancels = {}) {
         if (indices.size() != prompts.size() || indices.empty() || (!samplers.empty() && samplers.size() != indices.size()) ||
             (!constraints.empty() && constraints.size() != indices.size()) || (!images.empty() && images.size() != indices.size()) ||
-            (!conversations.empty() && conversations.size() != indices.size()))
+            (!conversations.empty() && conversations.size() != indices.size()) || (!cancels.empty() && cancels.size() != indices.size()))
             throw std::invalid_argument("cohort lane group");
         EngineCall call(engine_call_);
         struct Mode { bool& flag; ~Mode() { flag = false; } } mode{lane_prompting_};
@@ -1877,6 +1888,7 @@ public:
             s.request.prompt.assign(prompt.begin(), prompt.end());
             if (!samplers.empty()) s.request.sampler = samplers[k];
             if (!constraints.empty()) s.request.constraint = constraints[k];
+            if (!cancels.empty()) s.request.cancelled = cancels[k];
             if (!conversations.empty()) {
                 s.request.cache_conversation = conversations[k].id;
                 s.request.cache_retention = conversations[k].retention;
@@ -1909,12 +1921,17 @@ public:
         std::vector<serve::GroupMemberFailure> failed;
         for (std::size_t k = 0; k < members.size(); ++k) {
             const auto& s = *members[k];
+            if (cancelled_lane(s)) continue;  // left the group by its own cancel (cancel_prefill), not a failure
             if (!s.retired && s.greedy && s.pending.valid()) continue;
             failed.push_back({indices[k], s.retired, static_cast<bool>(s.greedy), s.pending.valid(),
                 s.retired ? std::string_view(s.result.finish) : std::string_view(), s.result.error});
         }
         if (!failed.empty()) throw std::runtime_error(serve::group_member_failure_message(failed, members.size()));
     }
+    // The lane's request was cancelled inside its prompt (cancel_prefill): no pending row, not retired.
+    [[nodiscard]] bool lane_cancelled(std::size_t index) const { return cancelled_lane(*slots_.at(index)); }
+    // A lane whose native owner failed (indeterminate fence, poisoned session): never leased again.
+    [[nodiscard]] bool lane_retired(std::size_t index) const { return slots_.at(index)->retired; }
     // Phase 1 + phase 2 of the cohort restore (HipPrefixStateCacheSession::begin_cohort): members whose lookup was
     // deferred become one cohort; each adopts its own result (restored frontier or 0 = cold recompute with receipt).
     void restore_cohort(std::span<Slot* const> members) {
@@ -1935,9 +1952,20 @@ public:
             }
         } catch (...) {
             for (auto* member : members) if (member->prefill) member->prefill->cancel_cohort_member();
+            // A failed cohort fence poisoned its members' sessions: their destinations are indeterminate. Each such
+            // slot is retired (never leased again, lane_retired) after the device drain proof of retire_failed_slot
+            // (recover_or_fail_stop: proven quiescent, else the process stops retaining every owner) before the
+            // error reaches the scheduler, so no admission can reset or reuse it while a copy may still run.
+            const auto error = std::current_exception();
+            for (auto* member : members)
+                if (!member->retired && member->session->health == SerialSessionHealth::poisoned)
+                    retire_failed_slot(*member, exception_message(error));
             throw;
         }
         for (std::size_t i = 0; i < deferred.size(); ++i) deferred[i]->prefill->adopt_cohort_restore(cohort[i].restored);
+    }
+    static bool cancelled_lane(const Slot& s) noexcept {
+        return !s.active && !s.retired && !s.prefilling && s.result.finish == "cancelled";
     }
     void lane_release(std::size_t index) {
         EngineCall call(engine_call_);

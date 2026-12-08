@@ -319,6 +319,15 @@ inline bool qwen_batch_capture_eligible(const QwenBatchConfig& config,std::uint3
         !unit.grouped && !unit.small && !unit.forced && !unit.adopted && next_t &&
         next_rows>0 && next_rows<=t && (next_rows==t || !nest_possible);
 }
+// Explicit L1 (--prefix-batch-cert l1), batch route: a requested full-T boundary p whose next unit is another owner
+// (tail, window or serial rows). The cache's cross-owner fence (prefix_capture_fence event / host) orders the next
+// owner after the snapshot and every other writer of this prompt waits for it (before_writer), so the producer is
+// captured when the units below p ran solo full-T on its own owner (trace_ok: qwen_producer_trace_ok), the unit
+// ending at p was not grouped and no nested prompt can write the slot (nesting is outside L1). Off L1: no capture.
+inline bool qwen_l1_cross_owner_capture_eligible(const QwenBatchConfig& config,std::uint32_t schedule,bool l1,
+    bool requested,bool grouped,bool trace_ok,bool nest_possible) {
+    return l1 && requested && !grouped && trace_ok && !nest_possible && config.allowed(schedule);
+}
 inline bool qwen_producer_trace_ok(const QwenTiledPlanConfig& config,std::uint64_t n,std::uint64_t p,
     const std::vector<QwenUnitExec>& trace) {
     QwenPlanCursor cursor;std::uint64_t pos=0;

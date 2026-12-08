@@ -2,6 +2,7 @@
 #include "strix/prompt_terminal_diagnostics.hpp"
 #include "strix/spec/verify/mtp_target_window_payload.hpp"
 #include "strix/serve/state_cache_stats.hpp"
+#include <array>
 #include <stdexcept>
 #include <climits>
 #include <cstdio>
@@ -1409,6 +1410,17 @@ void cohort_two_phase_tests() {
             r.outcome[0]==RestoreOutcome::restored && r.outcome[1]==RestoreOutcome::restored &&
             r.outcome[2]==RestoreOutcome::commit_failed && r.outcome[3]==RestoreOutcome::cancelled_after_issue,
             "driver: a commit fatal keeps committed members, rolls the thrower and the rest back after the fence");
+        // cx-revcache5 HIGH 3: the commit handler allocates nothing, so a commit that fails for lack of memory (and
+        // leaves the heap exhausted) still rolls back itself and every later member after the fence.
+        std::array<std::size_t,4> rolled{};std::size_t rolled_n=0;
+        r=execute_two_phase_restore(4,[](std::size_t){return true;},[](std::size_t){return false;},[]{return true;},
+            [](std::size_t i){if(i==1) {prefix_test_fail_host_allocations=true;throw std::bad_alloc();}return true;},
+            [&](std::size_t i,RestoreOutcome){rolled[rolled_n++]=i;});
+        prefix_test_fail_host_allocations=false;
+        require(r.fatal && r.fences==1 && rolled_n==3 && rolled[0]==1 && rolled[1]==2 && rolled[2]==3 &&
+            r.outcome[0]==RestoreOutcome::restored && r.outcome[1]==RestoreOutcome::commit_failed &&
+            r.outcome[2]==RestoreOutcome::cancelled_after_issue && r.outcome[3]==RestoreOutcome::cancelled_after_issue,
+            "driver: an out-of-memory commit keeps member 0 and rolls back 1..3 with no allocation in the handler");
     }
     snapshot_shim=true;drain_error=copy_error=hipSuccess;queued=false;copies_before_failure=UINT_MAX;
     const auto producer=reinterpret_cast<hipStream_t>(2),predictor=reinterpret_cast<hipStream_t>(3);
@@ -1733,6 +1745,94 @@ void cohort_l1_grouped_tests() {
             *single.cache->continuation()==cold_cursor,"L1 single-slot restore with a grouped suffix");
         require(strict.cache->begin_request(strict.session,tokens)==0 && cold_clean(strict) &&
             strict.cache->request().refusal=="batch-suffix-not-solo","L0 single-slot path still refuses it");
+    }
+    {   // cx-revcache5 HIGH 3, single-slot path: the session publication runs inside the restore transaction and
+        // consumes the prepared metadata by move. With the heap exhausted right after the predictor commit (the last
+        // fallible step), the restore still completes: publishing allocates nothing (the lineage is moved, not copied).
+        cohort=std::make_shared<GroupedRestoreLedger>();
+        Slot single;make(single,1,true);
+        single.cache->bind_restore_runtime([&single](std::uint64_t end){single.frontier=end-1U;prefix_test_fail_host_allocations=true;});
+        std::uint64_t restored=0;
+        try {restored=single.cache->begin_request(single.session,tokens);} catch(...) {prefix_test_fail_host_allocations=false;throw;}
+        prefix_test_fail_host_allocations=false;
+        require(restored==p && restored_ok(single) && !single.session.arithmetic_lineage.intervals.empty() &&
+            single.session.arithmetic_lineage.intervals.size()==slot0.session.arithmetic_lineage.intervals.size(),
+            "single-slot restore publishes the moved lineage with no allocation after the predictor commit");
+    }
+    {   // L1 capture of the C4 shape (cx-revcache5 / k-cacheci2: 9216 + 64 rows at T8192 gave 0 captures): the last
+        // full-T boundary p is followed by a tail owner. The explicit L1 producer requests that endpoint without
+        // intermediate marks and takes the fenced cross-owner capture; an L1 cohort then restores it (hit >= 1).
+        constexpr std::uint64_t m=p+300U;
+        const std::span<const std::uint32_t> prompt(tokens.data(),m);
+        const auto resume=qwen_full_t_continuation(config,m,p);
+        require(resume.has_value(),"C4 shape: p is a full-T boundary of the m-row prompt");
+        auto cursor=*resume;
+        const auto next=qwen_prompt_next(config,cursor,p,m,grouped.windows);
+        require(next && !next->t_owner,"C4 shape: the unit after p is another owner (tail)");
+        require(qwen_l1_cross_owner_capture_eligible(grouped,config.schedule,true,true,false,true,false) &&
+            !qwen_l1_cross_owner_capture_eligible(grouped,config.schedule,false,true,false,true,false) &&
+            !qwen_l1_cross_owner_capture_eligible(grouped,config.schedule,true,false,false,true,false) &&
+            !qwen_l1_cross_owner_capture_eligible(grouped,config.schedule,true,true,true,true,false) &&
+            !qwen_l1_cross_owner_capture_eligible(grouped,config.schedule,true,true,false,false,false) &&
+            !qwen_l1_cross_owner_capture_eligible(grouped,config.schedule,true,true,false,true,true),
+            "L1 cross-owner capture: explicit L1, requested, own solo-traced producer, no nesting; anything else refuses");
+        auto store2=std::make_shared<PrefixStateCache>(PrefixStateCachePolicy{1U<<20,{},0},hip_pinned_prefix_capture_buffer);
+        auto ledger=std::make_shared<GroupedRestoreLedger>();
+        const auto make_m=[&](Slot& s,std::uint32_t slot,bool l1) {
+            s.rows.assign(m,std::byte{77});s.predictor.assign(m,std::byte{77});s.fixed=s.held=std::byte{77};s.frontier=0;
+            s.cache=std::make_unique<HipPrefixStateCacheSession>(store2,id,t,p,ModelContract{},layout,memory);
+            s.cache->add_rows(reinterpret_cast<std::uintptr_t>(s.rows.data()),1,0);
+            s.cache->add_rows(reinterpret_cast<std::uintptr_t>(s.predictor.data()),1,1);
+            s.cache->add_fixed_device(reinterpret_cast<std::uintptr_t>(&s.fixed),1);
+            s.cache->add_fixed_device(reinterpret_cast<std::uintptr_t>(&s.held),1,"mtp.held");
+            s.cache->set_plan(config,m,true,2,grouped,true,false,l1);
+            s.cache->bind_restore_runtime([&s](std::uint64_t end){s.frontier=end-1U;});
+            s.cache->bind_restore_cohort(ledger,slot);
+            s.session={};s.session.state_layout_identity=1;
+        };
+        Slot l0;make_m(l0,7,false);
+        require(l0.cache->begin_request(l0.session,prompt)==0,"L0 producer cold request");
+        l0.cache->plan_publication(0,0,std::nullopt,{});
+        require(!l0.cache->capture_requested(p),"L0 without intermediate marks requests nothing (unchanged)");
+        l0.cache->end_request();
+        Slot prod;make_m(prod,0,true);
+        require(prod.cache->begin_request(prod.session,prompt)==0,"L1 producer cold request");
+        prod.cache->plan_publication(0,0,std::nullopt,{});
+        require(prod.cache->capture_requested(p) && !prod.cache->capture_requested(p-t),"L1 requests its publication endpoint only");
+        const auto tail_stream=reinterpret_cast<hipStream_t>(4);
+        const PrefixCaptureOrder cross{tail_stream,predictor,predictor,true};
+        const auto skips0=store2->counters().capture_skips_cross_stream;
+        for(std::uint64_t end=t;end<=p;end+=t) {
+            for(auto i=end-t;i<end;++i) {prod.rows[i]=std::byte(tokens[i]);prod.predictor[i]=std::byte(tokens[i]^31U);}
+            prod.session.arithmetic_lineage=prepare_prefill_chunk_lineage(prod.session.arithmetic_lineage,end-t,end,1,2,1);
+            prod.session.next_position=prod.session.committed_tokens=end;prod.session.state.generations[0]=end;
+            prod.fixed=std::byte{31};prod.held=std::byte{41};
+            auto d=prod.cache->try_prepare_capture(prod.session,prompt,producer,true,end==p?cross:order,m-1U);
+            require(bool(d) && d->fenced==(end==p),"L1 producer: same-owner boundaries stream-ordered, the endpoint fenced");
+            pump(producer);d->submit_predictor(predictor);pump(predictor);pump(d->download);pump(tail_stream);d->commit(true);
+            PrefixAsyncCapture::reap();
+        }
+        require(store2->counters().inserted==1 && store2->counters().capture_skips_cross_stream==skips0,
+            "L1 producer: the cross-owner endpoint is captured and published (no cross-stream skip)");
+        prod.cache->end_request();
+        std::array<Slot,2> c;
+        std::vector<HipPrefixStateCacheSession::CohortMember> members;
+        for(std::uint32_t k=0;k<2;++k) {
+            make_m(c[k],k+1U,true);
+            HipPrefixStateCacheSession::CohortMember mm;
+            mm.cache=c[k].cache.get();mm.session=&c[k].session;mm.prompt=prompt;
+            Slot* target=&c[k];
+            mm.reset_target=[target]{std::fill(target->rows.begin(),target->rows.end(),std::byte{77});target->fixed=target->held=std::byte{77};};
+            members.push_back(std::move(mm));
+        }
+        const auto hits0=store2->counters().host_hits;
+        HipPrefixStateCacheSession::begin_cohort(members);
+        for(std::size_t k=0;k<2;++k)
+            require(members[k].restored==p && members[k].outcome==RestoreOutcome::restored &&
+                std::equal(c[k].rows.begin(),c[k].rows.begin()+p,prod.rows.begin()) && c[k].rows[p]==std::byte{77} &&
+                c[k].fixed==std::byte{31} && c[k].held==std::byte{41} && c[k].session.next_position==p,
+                "L1 consumers of the C4 shape restore the producer's endpoint and resume before the tail");
+        require(store2->counters().host_hits-hits0>=1,"L1 grouped path: hits >= 1");
     }
     operations.clear();snapshot_shim=false;
 }

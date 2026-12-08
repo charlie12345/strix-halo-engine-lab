@@ -209,10 +209,11 @@ TwoPhaseRestoreResult execute_two_phase_restore(std::size_t members,Issue&& issu
     TwoPhaseRestoreResult result;
     result.outcome.assign(members,RestoreOutcome::restored);
     std::vector<char> issued(members,0);
-    // A throw abandons the cohort: written members roll back after the fence, unissued members never issue.
-    const auto abandon=[&](std::size_t failed,RestoreOutcome failed_outcome) {
+    // A throw abandons the cohort: written members roll back after the fence, unissued members never issue. Members
+    // below `from` keep their outcome (already committed). Allocation-free, so the rollbacks below always run.
+    const auto abandon=[&](std::size_t failed,RestoreOutcome failed_outcome,std::size_t from) noexcept {
         result.fatal=std::current_exception();
-        for(std::size_t j=0;j<members;++j) {
+        for(std::size_t j=from;j<members;++j) {
             auto& o=result.outcome[j];
             if(j==failed) o=failed_outcome;
             else if(o==RestoreOutcome::restored) o=issued[j]?RestoreOutcome::cancelled_after_issue:RestoreOutcome::cancelled_before_issue;
@@ -226,7 +227,7 @@ TwoPhaseRestoreResult execute_two_phase_restore(std::size_t members,Issue&& issu
             if(!issue(next)) result.outcome[next]=RestoreOutcome::issue_failed;
         }
     } catch(...) {
-        abandon(next,issued[next]?RestoreOutcome::issue_failed:RestoreOutcome::cancelled_before_issue);
+        abandon(next,issued[next]?RestoreOutcome::issue_failed:RestoreOutcome::cancelled_before_issue,0);
     }
     if(std::find(issued.begin(),issued.end(),char{1})!=issued.end()) {
         ++result.fences;
@@ -247,10 +248,8 @@ TwoPhaseRestoreResult execute_two_phase_restore(std::size_t members,Issue&& issu
                 else if(!commit(i)) result.outcome[i]=RestoreOutcome::commit_failed;
             }
         } catch(...) {
-            // Members before i committed; i and the rest roll back. The copies were fenced above.
-            const auto committed=std::vector<RestoreOutcome>(result.outcome.begin(),result.outcome.begin()+static_cast<std::ptrdiff_t>(i));
-            abandon(i,RestoreOutcome::commit_failed);
-            std::copy(committed.begin(),committed.end(),result.outcome.begin());
+            // Members before i committed and keep their outcome; i and the rest roll back. The copies were fenced above.
+            abandon(i,RestoreOutcome::commit_failed,i);
         }
     }
     for(std::size_t i=0;i<members;++i) {

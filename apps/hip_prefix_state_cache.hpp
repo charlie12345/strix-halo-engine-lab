@@ -792,6 +792,15 @@ public:
     }
     void plan_publication(std::uint64_t restored, std::uint64_t root, std::optional<std::uint64_t> limit,
                           std::span<const std::uint32_t> message_starts) {
+        if (!limit && grouped_restore_ && store_ && retain_ && every_ && !store_->policy().legacy && plan_enabled_ &&
+            block_rows_ && plan_.rows && plan_.rows % block_rows_ == 0 && plan_n_ > 1U) {
+            // Explicit L1 without intermediate marks: the last full-T boundary below the prompt end (the point a
+            // follow-up of the same prefix restores) is requested, so a solo producer takes the fenced cross-owner
+            // capture when its suffix runs on another owner (qwen_l1_cross_owner_capture_eligible).
+            const auto endpoint = (session::mark_limit(plan_n_, 1) / plan_.rows) * plan_.rows;
+            if (endpoint > restored) publication_endpoint_ = endpoint;
+            return;
+        }
         if (!limit || !store_ || !retain_ || !every_ || store_->policy().legacy ||
             !plan_enabled_ || !block_rows_ || !plan_.rows || plan_.rows % block_rows_) return;
         session::MarkPlanRequest r;
@@ -1054,13 +1063,16 @@ public:
         const auto restore_start = std::chrono::steady_clock::now();
         std::optional<Metadata> meta;
         bool target_written = false;
+        std::uint64_t position = 0;
         const auto restored = restore_prefix_or_recompute([&] {
             restore_prepare(*checkpoint);
             meta.emplace(restore_checkpoint(session, *checkpoint));
             // Both owners commit inside the same transaction: the predictor frontier (validation + publication)
-            // is the last step, so any recoverable failure in it rolls back the target too and recomputes.
+            // is the last fallible step, so any recoverable failure in it rolls back the target too and recomputes.
             target_written = true;
             if (restore_hook_) restore_hook_(meta->position);
+            // The session publication consumes the prepared metadata by move (no allocation), still inside.
+            position = restore_finish(session, std::move(*meta));
         }, [&] {
             restore_rollback(session, reset_target, meta, target_written);
         });
@@ -1069,7 +1081,7 @@ public:
             certificate_decline(PrefixCertificateDecline::prefix_restore_failed_recompute);
             return 0;
         }
-        return restore_finish(session, *meta);
+        return position;
     }
     // Restore pieces shared by the single-slot path and the cohort (begin_cohort).
     void restore_prepare(const PrefixCacheCheckpoint& checkpoint) {
@@ -1085,9 +1097,9 @@ public:
         restore_prepare(*deferred_->checkpoint);
         return restore_checkpoint(session, *deferred_->checkpoint, stream, &owner);
     }
-    bool restore_commit(SerialSessionContext& session, const Metadata& meta) {
-        if (restore_hook_) restore_hook_(meta.position); // predictor frontier last
-        restore_finish(session, meta);
+    bool restore_commit(SerialSessionContext& session, Metadata& meta) {
+        if (restore_hook_) restore_hook_(meta.position); // predictor frontier last (the last fallible step)
+        (void)restore_finish(session, std::move(meta));   // publication by move: cannot fail after the hook
         deferred_.reset();
         return true;
     }
@@ -1115,8 +1127,11 @@ public:
         request_->restored_bytes = 0;
         deferred_.reset();
     }
-    std::uint64_t restore_finish(SerialSessionContext& session, const Metadata& meta_in) {
-        auto meta = meta_in;
+    // Publishes a restored session. Moves only: it cannot throw, so a publication never runs outside the restore
+    // transaction's rollback (the last fallible step is the predictor hook before it).
+    std::uint64_t restore_finish(SerialSessionContext& session, Metadata&& meta) noexcept {
+        static_assert(std::is_nothrow_move_assignable_v<ArithmeticLineage> &&
+            std::is_nothrow_copy_assignable_v<PersistentStateGenerations>, "restore publication must not allocate");
         session.next_position = meta.position;
         session.committed_tokens = meta.committed_tokens;
         session.state = meta.state;

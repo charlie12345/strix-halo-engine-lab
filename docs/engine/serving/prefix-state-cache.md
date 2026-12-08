@@ -702,7 +702,29 @@ unit with the per-row arithmetic of the unit alone, so grouping is scheduling on
 A nested suffix is still refused. `lane_prompt_group` cohorts admit their L1 restores
 through the one-fence cohort restore (`cohort_restore_allowed`); in-flight joining
 stays strict L0. `--prefix-cache contract` accepts `l0` (default) and `l1`. These
-explicit modes require the existing resolved RAM budget. L1 and automatic batch
+explicit modes require the existing resolved RAM budget.
+
+An L1 request without intermediate marks requests its publication endpoint, the last
+full-T boundary below the prompt end. When the next unit there belongs to another owner
+(tail, window or serial rows), a producer whose units below the boundary ran alone on
+its own T owner (`qwen_l1_cross_owner_capture_eligible`) takes the fenced cross-owner
+capture. The next owner waits on the snapshot, and every other writer of that prompt
+waits in `before_writer`. A grouped producer unit or a nested suffix is never captured
+this way.
+
+The cohort restore receives each request's cancel signal through
+`CohortPrompt::cancelled`. A member cancelled before its copies are issued writes nothing.
+A member cancelled after issue rolls back alone after the shared fence. The decoder ends
+that member as `cancelled` and the other members continue. A failed cohort fence retires
+every poisoned member slot after the device drain proof (or a fail-stop that retains the
+owners). `CohortBackend::lane_retired` keeps admission off retired lanes. When every lane
+is retired, waiting requests end with the named error
+`admit: no usable lane (every lane is retired)`. The session publication of a restore
+moves its prepared metadata inside the restore transaction, and the cohort commit
+handler allocates nothing. A memory failure there still rolls back both owners and
+leaves the recompute receipt.
+
+L1 and automatic batch
 qualification remain false (automatic selection keeps L0); no batch family is
 promoted by single-runner qualification.
 

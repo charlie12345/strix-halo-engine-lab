@@ -1165,6 +1165,15 @@ int main() try {
                 prompt.capability_prompt_hc_inject_norm_request = fold;
                 prompt.product_profile_requested = qwen::profile::parse(tier);
                 prompt.product_profile = resolve_request_product_profile(prompt, prompt.tokens.size());
+                // This file has no FAST gate v2 prompt receipt: an explicit FP16 prompt on FAST is an unqualified
+                // candidate, refused without the shared pending admission and run under it (k-mrbuild7 class b).
+                if (tier == "fast" && request == true) {
+                    bool refused = false;
+                    try { (void)resolve_effective_config({prompt, {}, false}, q4, info, file, "other-content", caps, memory); }
+                    catch (const std::invalid_argument&) { refused = true; }
+                    expect(refused, "explicit FP16 prompt on FAST without its gate receipt needs pending admission");
+                }
+                prompt.product_profile_inputs.allow_pending = true;
                 Options server = prompt;
                 server.tokens.clear();
                 server.http_serve = true;

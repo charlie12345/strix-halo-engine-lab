@@ -183,6 +183,7 @@ inline constexpr Lever table[] = {
      .builtin = "none", .kind = Kind::bit_changing, .ready = {true, false, true, false},
      .runnable = {true, true, true, true}, .target = "integer LM head", .off = "none",
      .source = "explicit lab head: BF16 activations quantised to A8 / A4; changes logits; fidelity gates pending",
+     .native_option = true,   // the decode parser owns --integer-lm-head; admission: require_integer_head_tier
      .omit_builtin_fingerprint = true,
      .identity = {{{"none", "v1"}, {"a8-iu8", "v1"}, {"a4-iu8", "v1"}, {"a4-iu4", "v1"}}},
      .omit_builtin_ladder = true},

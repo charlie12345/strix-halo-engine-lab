@@ -1208,10 +1208,17 @@ inline const char* integer_head_word(DecodeIntegerHead head) {
 inline void require_integer_head_tier(const Options& options) {
     if (options.execution.integer_head == DecodeIntegerHead::none) return;
     const char* pending = strix::qwen::profile::environment(options.product_profile_inputs.env, "STRIX_QWEN_PROFILE_ALLOW_PENDING");
-    strix::qwen::profile::require_explicit_admission(admission_tier(options), "integer_lm_head",
-        integer_head_word(options.execution.integer_head),
-        options.product_profile_inputs.allow_pending || (pending && std::string_view(pending) == "1"),
-        options.product_profile_inputs);
+    const bool allow = options.product_profile_inputs.allow_pending || (pending && std::string_view(pending) == "1");
+    const auto tier = admission_tier(options);
+    // EXACT / quality: the shared admission refuses every integer head (the row's reference is none).
+    strix::qwen::profile::require_explicit_admission(tier, "integer_lm_head", integer_head_word(options.execution.integer_head),
+        allow, options.product_profile_inputs);
+    // The row is a native option (this parser owns --integer-lm-head), so FAST / TURBO keep the adapter's admission,
+    // which is the pending one: no column selects an integer head and its fidelity gates have not run.
+    if (!allow)
+        throw std::invalid_argument(std::string("--integer-lm-head ") + integer_head_word(options.execution.integer_head) +
+            " is an unqualified candidate (fidelity gates pending); it runs only under --allow-pending "
+            "(STRIX_QWEN_PROFILE_ALLOW_PENDING=1)");
 }
 // The values of STRIX_MOE_H32_IMAGE / STRIX_MOE_EXPERT_GEMM as the process or the server request carries them (null: unset).
 inline void require_prompt_moe_switch_tier(const Options& options, const char* h32, const char* expert_gemm,

@@ -44,6 +44,8 @@ struct BatchForward {
     }
     static std::map<std::string, std::uint64_t> file_form_weight_sizes(const std::string&, const NativeOptions&) { return {}; }
 };
+// Host stand-in for the serve binary's slot ceiling (the fixture has no cohort route: the row limit).
+std::uint32_t max_serve_slots(const Args&) { return BatchForward::configured_row_limit(); }
 #include "../apps/deepseek41_deploy.inc"
 
 void require(bool value, const char* message) { if (!value) throw std::runtime_error(message); }

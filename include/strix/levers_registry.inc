@@ -783,7 +783,7 @@
 {"STRIX_HC_PERSISTENT_TRACE", "text", "site", "diagnostic", ""},
 {"STRIX_HC_PERSISTENT_UP_LATE", "flag", "off", "unclassified", ""},
 {"STRIX_HC_PERSISTENT_VERBOSE", "text", "site", "diagnostic", "docs/engine/kernels/hc-persistent-window-rows.md"},
-{"STRIX_HC_Q4_WIDE_ROWS", "flag", "on", "unclassified", ""},
+{"STRIX_HC_Q4_WIDE_ROWS", "flag", "on", "unclassified", "docs/engine/speculative/mtp-native-cli.md"},
 {"STRIX_HC_ROWS_FUSED_NORM", "text", "site", "exact", "docs/decisions/decision-register.md"},
 {"STRIX_HC_ROWS_SPLITK_OUTPUTS", "text", "site", "unclassified", "docs/getting-started/engine-reference.md"},
 {"STRIX_HC_ROWS_TILE", "text", "site", "profile", "docs/optimizations.md"},

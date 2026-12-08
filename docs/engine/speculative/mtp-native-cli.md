@@ -152,6 +152,11 @@ weights or `0` to restore the default format selected for the vocabulary.
 same base checkpoint on the eager HIP FAST/TURBO split-K route. The loader
 checks tensor roles, dimensions and model identity before registration. Leave
 the switch unset for the native HC weights.
+A registered Q4G64 HC-down copy serves every rows launch up to the row-view
+capacity (8 rows for a window, 32 for a cohort tile); each row replays its own
+split-K chain, so a joined cohort tile computes every row as the window launch
+does. `STRIX_HC_Q4_WIDE_ROWS=0` restores the earlier 8-row bound, where a
+9..32-row cohort tile used the Q8_0 down form. EXACT registers no Q4 copy.
 
 On Linux, `STRIX_PLE_PAGED=1` selects a shared 512-page cache for the table in
 native eager CLI and HTTP execution. `STRIX_PLE_RECLAIMABLE=1` also selects it

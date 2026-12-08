@@ -375,6 +375,7 @@ public:
             serve::plan_resident_cuda_decode_attention(supported_kv, paged_kv, choice, mixed_rows, context),
             kQueryHeads, kHeadWidth));
     }
+    [[nodiscard]] bool resident_paged_row_split() const noexcept { return step_attention_split_.row_split(); }
 #endif
 
     // Lever inkling2-mini-attn-projected-bias@1 (bit-identical to the image route): single multi-row prompt chunks project the

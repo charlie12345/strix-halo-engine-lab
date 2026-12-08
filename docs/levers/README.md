@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1946. Undocumented: 949. Unreferenced candidates: 205.
+Switches: 1948. Undocumented: 947. Unreferenced candidates: 204.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -132,7 +132,6 @@ Removal candidates, not proven dead.
 - `STRIX_MOE_EXPERTS_C1_DIR`
 - `STRIX_MOE_GROUPED_WHOLE_EXPERT`
 - `STRIX_MOE_HIP_EXPERT_TILE_PLAN`
-- `STRIX_MOE_PREFILL_CSR_PUBLISH`
 - `STRIX_MOE_R1_DOWN_PAIR`
 - `STRIX_MOE_R1_WIDE_ROWS`
 - `STRIX_MOE_ROUTE_INLINE`
@@ -309,6 +308,8 @@ Removal candidates, not proven dead.
 | `STRIX_CUDA_FLASH_BIAS_AHEAD` | flag | on | exact | `docs/optimizations.json` |
 | `STRIX_CUDA_FLASH_SMEM_CACHE` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_FP8_NEUTRAL_TAIL` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_CUDA_GQA_PROJECTION_TRACE` | flag | off | diagnostic | `docs/optimizations.md` |
+| `STRIX_CUDA_GQA_WIDE_PROJECTION_BATCH` | flag | off | unclassified | `docs/optimizations.md` |
 | `STRIX_CUDA_GROUPED_TALL_PLAN_CACHE` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_HEAD_PITCHED_ROWS` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_MOE_ADAPTIVE_ROWS` | flag | on | unclassified | **UNDOCUMENTED** |
@@ -318,7 +319,7 @@ Removal candidates, not proven dead.
 | `STRIX_CUDA_MOE_NVFP4_ROWS64` | flag | off | unclassified | `docs/optimizations.md` |
 | `STRIX_CUDA_MOE_WIDE_NATIVE_TILE` | flag | off | unclassified | `docs/optimizations.md` |
 | `STRIX_CUDA_PACKED_DECODE_ATTENTION` | flag | on | unclassified | **UNDOCUMENTED** |
-| `STRIX_CUDA_PAGED_QKV_PROBE` | flag | off | diagnostic | **UNDOCUMENTED** |
+| `STRIX_CUDA_PAGED_QKV_PROBE` | flag | off | diagnostic | `docs/optimizations.md` |
 | `STRIX_CUDA_PREPARED_FLASH_SWZ4` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_PROGRAM_PDL` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_Q8_TMA` | flag | off | unclassified | **UNDOCUMENTED** |
@@ -1407,7 +1408,7 @@ Removal candidates, not proven dead.
 | `STRIX_MOE_HIP_EXPERT_TILE_PLAN` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_MOE_I4_CHAIN` | text | site | unclassified | `docs/minimax-grouped-prefill.md` |
 | `STRIX_MOE_I4_CHAIN_GSAVE` | text | site | unclassified | `docs/minimax-grouped-prefill.md` |
-| `STRIX_MOE_PREFILL_CSR_PUBLISH` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_MOE_PREFILL_CSR_PUBLISH` | flag | off | unclassified | `docs/optimizations.md` |
 | `STRIX_MOE_PROMPT_PASS_ROWS` | choice | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_MOE_R16_PROJECT_G` | text | site | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_MOE_R1_CANONICAL_LANES` | flag | on | unclassified | `docs/optimizations.json` |

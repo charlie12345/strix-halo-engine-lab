@@ -62,6 +62,14 @@ using exec::CudaRowWeightRole;
 using exec::CudaRowWeightRoute;
 using exec::kTensorCudaHeadW8A8MaxRows;
 using exec::kTensorW8A16MaxRows;
+
+// Wide native FP8 can share a launch only while each member keeps its own
+// split plan. A bound row-band body has a different accumulation schedule.
+[[nodiscard]] constexpr bool tensor_fp8_split_group_admits(unsigned rows, bool band_bound,
+                                                            unsigned splits) noexcept {
+    return rows != 0U && !(band_bound && rows > kTensorW8A16MaxRows) &&
+           splits != 0U && splits <= kTensorAttentionMaxSplits;
+}
 using exec::tensor_cuda_row_weight_route;
 
 // A single full-K INT32 dot also has to fit with the full signed byte range

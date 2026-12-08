@@ -24,6 +24,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstdio>
 #include <memory>
 #include <limits>
 #include <optional>
@@ -209,7 +210,9 @@ public:
             schedule, candidate, native_fp8_attention));
         const auto plan = row_weight_plan(1, outputs, inputs, image->splits(1U));
         const auto reuse = reuse_row_weights() ? (candidate ? 1U : 2U) * device.units : 0U;
-        image->group_attention_rows_ = group_attention_rows && cuda_fp8_attention;
+        static const bool wide_fp8_group = envcfg::flag("STRIX_CUDA_GQA_WIDE_PROJECTION_BATCH", false);
+        image->group_attention_rows_ = cuda_fp8_attention && (group_attention_rows ||
+                                                            (native_fp8_attention && wide_fp8_group));
         const auto local_min_blocks = candidate || image->group_attention_rows_ ? device.units : 0U;
         if (short_w8a8_rows != 0U)
             gpu::check(body::prepare_row_weight_a8(operand, inputs, cap->pdl, image->short_launch_),
@@ -571,18 +574,21 @@ public:
             return success;
         }
         constexpr bool mixed = false;
+        constexpr bool grouped_fp8 = false;
         if (wide && (!first_image.tiled_w6_ || rows > w6::kMaxRows)) return std::nullopt;
 #else
         const auto activation = first_image.activation(logical_rows);
+        const bool grouped_fp8 = wide && fp8 && first_image.group_attention_rows_ &&
+                                 activation == TensorActivation::e4m3_row;
         if (first_image.local_group_launch_.local_producer && activation == TensorActivation::bf16)
             if (auto status = project_local_group(input, first, rows, images, projections, epilogue, work, stream,
                                                   logical_rows)) return status;
-        if (wide && first_image.group_attention_rows_ && activation == TensorActivation::e4m3_row &&
+        if (wide && !fp8 && first_image.group_attention_rows_ && activation == TensorActivation::e4m3_row &&
             first_image.wide_launch_.tiled_batch) {
             return project_a8_group(input, first, rows, images, projections, epilogue, work, stream, logical_rows);
         }
         const bool grouped_mixed = first_image.group_attention_rows_ && activation == TensorActivation::bf16;
-        if (wide && !grouped_mixed) return std::nullopt;
+        if (wide && !grouped_mixed && !grouped_fp8) return std::nullopt;
         const bool mixed = (tensor_cuda_row_weight_route(CudaRowWeightRole::dense, logical_rows) ==
                                 CudaRowWeightRoute::w8a16 || grouped_mixed) &&
             first_image.launch_.tight_mixed && first_image.launch_.local_producer;
@@ -602,7 +608,7 @@ public:
                 || image.grouped_tiled_w6()
 #endif
                 ;
-            if ((!mixed && !grouped) || image.format_ != format || image.native_fp8_attention_ != fp8 ||
+            if ((!mixed && !grouped && !grouped_fp8) || image.format_ != format || image.native_fp8_attention_ != fp8 ||
                 (!wide && !mixed && !fp8 && !image.fuse_activation(input, destination(i), image.outputs_, rows)))
                 return std::nullopt;
         }
@@ -628,6 +634,9 @@ public:
             const auto& image = *images[i];
             const auto& launch = fp8 || staged_mixed ? image.launch_ : image.fused_launch_;
             const auto splits = image.splits(rows);
+            if (grouped_fp8 && (!image.group_attention_rows_ || image.activation(logical_rows) != activation ||
+                launch.contract != first_launch.contract ||
+                !tensor_fp8_split_group_admits(rows, image.band_bound(), splits))) return std::nullopt;
             if (launch.local_producer != first_launch.local_producer || launch.pdl != first_launch.pdl ||
                 splits > kTensorAttentionMaxSplits) return std::nullopt;
             const auto columns = body::detail::ceil_div(image.outputs_, body::detail::kTileN);
@@ -655,7 +664,14 @@ public:
             if (status != success) return status;
         }
         const auto tail = epilogue == TensorEpilogue::bf16 ? RowWeightEpilogue::bf16 : RowWeightEpilogue::raw;
-        return body::enqueue_local_row_weight_batch(first_launch, batch, tiles, max_splits, stream, tail, m_tiles);
+        const auto status = body::enqueue_local_row_weight_batch(first_launch, batch, tiles, max_splits, stream, tail, m_tiles);
+        if (grouped_fp8 && status == success) {
+            static const bool trace = envcfg::flag("STRIX_CUDA_GQA_PROJECTION_TRACE", false);
+            if (trace) std::fprintf(stderr,
+                "strix-gqa-projection/v1 rows=%u chunk=%u decision=fp8-split-batch projections=%zu max_splits=%u\n",
+                logical_rows, rows, images.size(), max_splits);
+        }
+        return status;
 #endif
     }
 

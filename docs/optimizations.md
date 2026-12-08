@@ -6702,6 +6702,20 @@ Existing callers use completion edges. Native graph verification and timing are 
 
 The shared options have no model binding in this change.
 
+## CUDA wide projection and plan probes
+
+`STRIX_MOE_PREFILL_CSR_PUBLISH=1` publishes descriptors and combine indices in the packed planner's scatter pass.
+The experimental arm also applies to CUDA windows wider than a descriptor. The router and the expert-major
+permutation are the same in both arms.
+
+`STRIX_CUDA_GQA_WIDE_PROJECTION_BATCH=1` lets wide native FP8 projections that consume one activation image use a
+shared launch. Each member keeps its own K partitions and output. A member bound to the row-band algorithm declines
+the split-K batch. `STRIX_CUDA_GQA_PROJECTION_TRACE=1` records admitted batches.
+
+`STRIX_CUDA_PAGED_QKV_PROBE=1` permits chained draft/verify for explicitly selected compressed CUDA paged KV when
+the canonical row-split workspace is bound. This probe is for device qualification. The runtime keeps the user-selected
+precision and records the admitted format. All three controls default to off.
+
 <a id="inkling2-moe-shift-decode"></a>
 
 ## Inkling 2 Mini CUDA expert tile: exact NVFP4 shift decode

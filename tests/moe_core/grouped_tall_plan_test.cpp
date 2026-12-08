@@ -699,6 +699,13 @@ void csr_publication() {
     }
     check(ok, "CSR publication preserves panel slices and operand addresses", label, true);
     check(csr::prefill_publication(false) == csr::Publication::separate, "decode keeps separate CSR", label, true);
+    using enum csr::Publication;
+    check(csr::wide_publication(separate, 512U, 64U, true) == scatter &&
+          csr::wide_publication(separate, 512U, 64U, false) == separate &&
+          csr::wide_publication(separate, 64U, 64U, true) == separate &&
+          csr::wide_publication(separate, 512U, 0U, true) == separate &&
+          csr::wide_publication(scatter, 8U, 64U, false) == scatter,
+          "wide opt-in publishes from scatter and narrow visits keep their plan", label, true);
 }
 
 }  // namespace

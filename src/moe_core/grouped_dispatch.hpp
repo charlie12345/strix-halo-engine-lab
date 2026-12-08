@@ -1366,6 +1366,12 @@ inline typename Backend::Status enqueue_visit(
             if (status != Backend::success) return status_at("MXFP8 gate-up projection", status);
             status = Backend::launch_mxfp8_image(mx_down, stream);
             if (status != Backend::success) return status_at("MXFP8 down projection", status);
+            if (block_scaled_trace_enabled()) {
+                for (const char* projection : {"gate-up", "down"})
+                    std::fprintf(stderr, "strix-moe-native-projection/v1 layer=%u rows=%u "
+                                 "body=grouped-mxfp8-csr-f32-v1 projection=%s\n",
+                                 plan.physical_layer, plan.rows, projection);
+            }
             return status_at("expert combine", launch_combine<Config>(
                 {workspace.fp32.data(), Config::hidden, plan.combine_rows.data(), plan.assignment_weights.data(),
                  plan.rows, Config::top_k, Config::hidden, output.data(), Config::hidden, plan.failure}, workspace, stream));
@@ -1839,6 +1845,8 @@ inline typename Backend::Status enqueue_resident(
 
     [[maybe_unused]] bool sparse_plan = false;
 #if defined(__CUDACC__) && !defined(__HIPCC__)
+    args.out.publication = device_grouped::wide_publication(
+        args.out.publication, rows, args.rows_per_tile, device_grouped::scatter_publication_enabled());
     if constexpr (requires { Backend::template materialize_sparse<Config::experts, Config::top_k>; })
         sparse_plan = workspace.sparse_plan && device_grouped::sparse_plan_admits(args);
 #endif
@@ -1962,6 +1970,11 @@ inline typename Backend::Status enqueue_resident(
                      grouped_w4a4::identity(activations), adaptive ? "on" : "off", visit.gate_up.max_tile_rows,
                      gate.rows, gate.outputs, gate.stages ? gate.stages : grouped_w4a4::decode_tile_stages(gate.rows),
                      down.rows, down.outputs, down.stages ? down.stages : grouped_w4a4::decode_tile_stages(down.rows));
+        if constexpr (requires { Backend::native_mxfp8_supported; }) {
+            std::fprintf(stderr, "strix-moe-csr-publication/v1 layer=%u rows=%u mode=%s\n", layer, rows,
+                         sparse_plan ? "sparse" : args.out.publication == device_grouped::Publication::scatter
+                                          ? "scatter" : "separate");
+        }
     }
     serve::step_family(serve::StepFamily::moe_route, stream);  // STRIX_STEP_FAMILY_TIMER (a static load when off)
     // A route hook that can run the sparse plan as its own epilogue (select.sparse_plan, HIP) replaces the

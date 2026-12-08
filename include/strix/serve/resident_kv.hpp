@@ -21,12 +21,6 @@ namespace strix::serve {
     return enabled && attn::kv_grouped_rows::supported(form);
 }
 
-// The chained draft/verify graph has a narrower KV contract than standalone windows on CUDA.
-[[nodiscard]] inline bool resident_draft_graph_kv_supported(kv::Form form, bool paged, bool host_tail,
-                                                            bool cuda) noexcept {
-    return (!cuda || form == kv::Form::bf16) && resident_kv_windows_supported(form, paged, host_tail);
-}
-
 // Startup admission of the resident KV form per backend, decided before any device allocation.
 // CUDA paged quantised KV raised an illegal address in its first replayed DFlash draft/verify graph (RTX ticket
 // i30-e3_kvgate: int8 paged128, 64 slots, 2074-row prompt, driver event nvlddmkm 153). The host page geometry of that
@@ -44,6 +38,21 @@ enum class ResidentKvDecline : unsigned char { none, cuda_paged_quantized };
 [[nodiscard]] inline bool cuda_paged_quantized_kv_probe() {
     static const bool enabled = env_flag_default_off("STRIX_CUDA_PAGED_QKV_PROBE");
     return enabled;
+}
+
+// A probe must reach chained replay using the canonical paged row-split body.
+// In particular, paged INT8 stays outside that graph even with the probe on.
+[[nodiscard]] constexpr bool resident_draft_graph_kv_admits(kv::Form form, bool paged, bool cuda,
+                                                            bool row_split, bool probe) noexcept {
+    return !cuda || form == kv::Form::bf16 ||
+           (paged && row_split && probe && attn::kv_grouped_rows::row_split_paged_form(form));
+}
+
+[[nodiscard]] inline bool resident_draft_graph_kv_supported(kv::Form form, bool paged, bool host_tail,
+                                                            bool cuda, bool row_split = false) noexcept {
+    const bool probe = cuda && paged && row_split && form != kv::Form::bf16 && cuda_paged_quantized_kv_probe();
+    return resident_draft_graph_kv_admits(form, paged, cuda, row_split, probe) &&
+           resident_kv_windows_supported(form, paged, host_tail);
 }
 
 // Returns the form when admitted; otherwise prints the decline receipt and throws before the decoder allocates.

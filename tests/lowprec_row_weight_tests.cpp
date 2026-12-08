@@ -395,6 +395,14 @@ void cuda_head_width_bands() {
 }
 
 void cuda_attention_projection_phases() {
+    require(lp::tensor_fp8_split_group_admits(512U, false, 4U) &&
+            lp::tensor_fp8_split_group_admits(512U, false, 1U) &&
+            !lp::tensor_fp8_split_group_admits(512U, true, 4U) &&
+            lp::tensor_fp8_split_group_admits(lp::kTensorW8A16MaxRows, true, 4U) &&
+            !lp::tensor_fp8_split_group_admits(0U, false, 4U) &&
+            !lp::tensor_fp8_split_group_admits(512U, false, 0U) &&
+            !lp::tensor_fp8_split_group_admits(512U, false, lp::kTensorAttentionMaxSplits + 1U),
+            "native FP8 grouping preserves admitted member split plans and declines row bands");
     using enum lp::TensorWeight;
     namespace profile = strix::profile;
     constexpr profile::TensorWeights formats{.qkvr = e4m3_row, .wo = e4m3_row};

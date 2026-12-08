@@ -56,6 +56,7 @@
 #include "strix/exec/verify_program.hpp"
 #include "strix/session/kv.hpp"
 #include "strix/session/slot_rows.hpp"
+#include "strix/spec/round_receipt.hpp"
 #include "strix/spec/verify/resident_block_policy.hpp"
 
 #if !defined(__HIPCC__)
@@ -1551,8 +1552,11 @@ public:
 #else
         constexpr bool cuda = true;
 #endif
+        bool row_split = false;
+        if constexpr (cuda && requires { backend_.resident_paged_row_split(); })
+            row_split = backend_.resident_paged_row_split();
         if (!resident_draft_graph_kv_supported(layout_.kv_form(), layout_.paged(),
-                                               layout_.host_kv_elements_per_plane() != 0U, cuda)) return false;
+                                               layout_.host_kv_elements_per_plane() != 0U, cuda, row_split)) return false;
         return (resident_draft_window_ || backend_.programs().step_graphs()) && backend_.programs().admits_resident_window() && tape_rows_ >= 2U &&
                !slot_directory_.span().empty() && slot0_taps_complete();
     }
@@ -3545,8 +3549,14 @@ private:
                 }
                 return submitted;
             }
-            return speculative_round_graph_->submit(submission.rows, key, true, rows, round,
+            const auto submitted = speculative_round_graph_->submit(submission.rows, key, true, rows, round,
                 SpeculativeRoundGraph::ChainedReply{active_lanes, binding});
+            if (submitted.launched && layout_.kv_form() != kv::Form::bf16 && spec::round_receipt_enabled()) {
+                const auto form = kv::name(layout_.kv_form());
+                std::fprintf(stderr, "strix-quantized-kv-chain/v1 form=%.*s lanes=%u submitted=1\n",
+                             static_cast<int>(form.size()), form.data(), active_lanes);
+            }
+            return submitted;
         }
         if (wide) {
             const WideRoundInputs inputs{tail != nullptr, resident, !sampled, chained_reply, repair_tapes,

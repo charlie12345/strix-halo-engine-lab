@@ -1593,7 +1593,8 @@ struct HipKnownPrefixWindow::Impl {
                     (prefill->logical_rows+7U)/8U*8U),
                 routed_config.hidden_size,routed_config.intermediate_size,routed_config.expert_count,routed_config.top_k); });
 #endif
-        routed_config.prefill_moe_route_prune=prefill_route_prune_active();
+        // An inert spec (cap >= top_k) resolves off: it must not decline the K-quant envelope or re-route WMMA.
+        routed_config.prefill_moe_route_prune=moe_core::route_prune_for_top_k(prefill_route_prune_active(),routed_config.top_k);
         routed_config.q4k_a8_stats=config.q4k_a8_stats;
         routed_config.q4k_a8_quiescence=std::make_shared<HipSetupQuiescenceGuard>();
         for(std::size_t i=0;i<window.mode.size();++i)
@@ -1964,7 +1965,7 @@ struct HipKnownPrefixWindow::Impl {
             std::uint64_t experts=0,batches=0;
             for(std::uint32_t i=0;i<8U;++i){experts+=s.rows_per_expert_histogram[i];batches+=s.batch_size_histogram[i];}
             // RoutePrune plans the kept assignments only: at least the best one of every row, at most all of them.
-            const bool pruned=prefill_route_prune_active().active();
+            const bool pruned=moe_core::route_prune_for_top_k(prefill_route_prune_active(),u32(model.num_experts_per_token)).active();
             const bool planned=pruned ? s.assignments>=prefill_rows_done && s.assignments<=assignments : s.assignments==assignments;
             if(s.status || s.version!=1U || s.logical_rows!=prefill_rows_done || !planned ||
                 !s.touched || s.touched>assignments || s.touched>model.num_experts ||

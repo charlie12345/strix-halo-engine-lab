@@ -35,6 +35,9 @@ void HipEngine::Impl::forward_slots(std::span<const session::SlotRows> groups, s
     if (rows != tokens.size()) throw std::invalid_argument("packed Qwen groups do not cover the tokens");
     core::validate_token_ids(tokens.data(), rows, cfg.vocab);
     clear_staged();
+    // STRIX_Q35_GDN_ROLLBACK=replay|tape: a packed window that stages slots keeps its prepared operands and coded
+    // convolution samples in the round banks, so commit_slots publishes a partial prefix with one shared launch.
+    packed_deferred = round_mode.has_value() && !grouped && eager < packed.size();
     score_rows = 0;
     score_prompt_count = 0;
     if (lone) {
@@ -84,7 +87,7 @@ void HipEngine::Impl::stage_slots(std::span<const SlotGroup> packed, unsigned ea
     if (opt.packed_paged_kv) {
         for (const auto& item : packed) extend_slot(slots[item.slot], item.pos0 + item.rows);
     }
-    if (n_gdn != 0U) {
+    if (n_gdn != 0U && !packed_deferred) {  // deferred windows leave the committed history intact
         for (const auto& item : packed.subspan(eager)) {
             auto& slot = slots[item.slot];
             HK(hipMemcpyAsync(slot.conv_backup, slot.conv, cb * n_gdn, hipMemcpyDeviceToDevice, stream));
@@ -99,7 +102,9 @@ void HipEngine::Impl::commit_slots(std::span<const std::uint32_t> keep) {
         const auto& item = staged[i];
         auto& slot = slots[item.slot];
         const unsigned kept = keep[i];
-        if (kept == item.rows) {
+        if (packed_deferred) {
+            commit_deferred_slot(slot, item, kept);
+        } else if (kept == item.rows) {
             std::swap(slot.matrix, slot.spare);
         } else {
             if (n_gdn != 0U)
@@ -125,6 +130,32 @@ void HipEngine::Impl::commit_slots(std::span<const std::uint32_t> keep) {
     }
     book.commit(keep);
     score_rows = 0;
+}
+
+// A slot of a deferred packed window: verify left its matrix and conv history intact and wrote the final images to
+// spare / conv_backup. The shared commit plan picks the source: none kept keeps the base, all kept publishes the final
+// images, a partial prefix is recomputed from the prepared operands and coded samples in one launch over every GDN
+// layer (hip_gdn_commit_partial_dims, the single-stream replay commit) instead of a full decode step per layer.
+void HipEngine::Impl::commit_deferred_slot(Slot& slot, const SlotGroup& item, unsigned kept) {
+    if (n_gdn == 0U) return;
+    const auto plan = session::plan_recurrent_commit(session::RollbackMode::replay, item.rows, kept);
+    using Source = session::RecurrentCommitSource;
+    if (plan.source == Source::base) return;
+    if (plan.source == Source::operands) {
+        const std::size_t row = item.row0;
+        hip_gdn_commit_partial_dims({
+            .qkv = raw_qkv + row * GC, .beta = raw_beta + row * GH, .gate = raw_gate + row * GH,
+            .matrix = slot.matrix, .checkpoint = nullptr, .matrix_out = slot.spare,
+            .conv = slot.conv, .samples = conv_samples + row * GC, .conv_out = slot.conv_backup,
+            .qkv_layer_stride = qkv_round_stride(), .scalar_layer_stride = scalar_round_stride(),
+            .matrix_layer_stride = matrix_stride(), .checkpoint_layer_stride = 0,
+            .conv_layer_stride = conv_stride(), .sample_layer_stride = qkv_round_stride(),
+            .layers = n_gdn, .key_heads = cfg.gdn_key_heads, .value_heads = GH, .head_dim = cfg.gdn_key_dim,
+            .taps = cfg.gdn_conv_kernel, .keep = plan.keep,
+        }, stream);
+    }
+    std::swap(slot.matrix, slot.spare);
+    std::swap(slot.conv, slot.conv_backup);
 }
 
 // Inputs are staged first (ids on the device, hidden rows into mtp_hin), so a row may write the hidden another row

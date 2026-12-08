@@ -140,6 +140,8 @@ struct HipEngine::Impl {
     unsigned checkpoint_rows = 0;
     std::uint16_t* conv_samples = nullptr;
     std::optional<session::RollbackMode> round_mode;  // empty selects incumbent raw replay
+    // The staged packed window projects into the round banks and defers its convolution (set by forward_slots).
+    bool packed_deferred = false;
     float *x = nullptr, *xn = nullptr, *qkv = nullptr, *z = nullptr, *beta = nullptr, *gate = nullptr, *core = nullptr, *proj = nullptr,
           *q_in = nullptr, *kk = nullptr, *vv = nullptr, *qn = nullptr, *ctx = nullptr, *gu = nullptr, *logits = nullptr,
           *wide_logits = nullptr;  // all rows of a wide window (quality-gate dumps only; allocated on first use)
@@ -557,6 +559,7 @@ struct HipEngine::Impl {
     void stage_slots(std::span<const SlotGroup> packed, unsigned eager);
 
     void commit_slots(std::span<const std::uint32_t> keep);
+    void commit_deferred_slot(Slot& slot, const SlotGroup& item, unsigned kept);
 
     std::size_t packed_slot_state_bytes(unsigned rows) const {
         if (!opt.packed_paged_kv || opt.decode_kv != DecodeKv::exact || mtp.ok || rows > opt.max_positions)
@@ -610,7 +613,7 @@ struct HipEngine::Impl {
         return g;
     }
 
-    void gdn_slots(const Layer& y, std::size_t gi, std::span<const SlotGroup> packed, unsigned eager);
+    void gdn_slots(const Layer& y, std::size_t gi, GdnProjections operands, std::span<const SlotGroup> packed, unsigned eager);
 
     // One-launch slot walking (STRIX_QWEN_PACKED_ATTN_ONE_LAUNCH, default off = one attention launch pair per group): the
     // groups' K/V sit behind one position space of the shared slot caches, group g at positions [g << shift, ...). Rows

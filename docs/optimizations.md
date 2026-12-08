@@ -1585,7 +1585,9 @@ Four exact changes to the one-row (plain, non-MTP) decode step, each with its ow
   (the same `fmaxf` expression over the stored scores), so the separate maxima launch is gone.
 - `STRIX_MOE_R1_GLUE_FUSE`: the routed experts step with A8 down runs its glue in two launches instead of nine (one CTA
   clears the accumulation, checks routes and weights and quantizes; one CTA merges, scans for non-finite values,
-  commits and publishes the first-error record), with the same per-element work and status semantics.
+  commits and publishes the first-error record), with the same per-element work and status semantics. The float
+  slot-parallel Q5_1 down writes the same slot-major raw dots, so the same two glue launches serve it (five fewer
+  launches per layer); the in-launch tail fold below stays A8-only (`moe_slot_merge::serial_glue_plan`).
 - `STRIX_MOE_R1_TAIL_FOLD` (needs the glue fuse): the second glue launch goes away; the A8 down launch merges its own
   slot partials. Per 64-row output tile the last slot block to arrive (an atomic ticket after a device fence) runs the
   incumbent merge for its rows: +0 seed, slots in index order, the same `v_fmac` operand roles, the same commit
@@ -1733,9 +1735,15 @@ Three EXACT levers, each bitwise its incumbent path:
   gate/up {Q4_K, Q5_K, Q8_0} and down {Q5_1, Q8_0, Q5_K} keep the incumbent launches. With the A8 set the MoE
   workspace is the max of both layouts.
 
-`STRIX_HC_LOADS_AHEAD=1` selects the HIP norm and lane-chain output loads-ahead schedule for admitted widths.
-`STRIX_MOE_WAVE_AHEAD=1` selects the shared loads-ahead trait for admitted Q4_K and Q5_1 wave rows in decode and
-grouped verification. Both switches default to 0.
+`STRIX_HC_LOADS_AHEAD=1` selects the HIP norm and lane-chain output loads-ahead schedule for admitted widths; it
+defaults to 0.
+`STRIX_MOE_WAVE_AHEAD` (default on; exact) selects the shared loads-ahead trait for admitted Q4_K and Q5_1 wave rows
+in decode and grouped verification and for the Q5_1 slot-parallel raw dots of the A8 gate/up route (whole 256-feature
+chunks): a wave issues the packed codes, scales and activations of several chunks before the first FMA, then applies
+them in the incumbent order with the incumbent expressions, so the bits are the chunk loop's. `=0`, the baseline or
+`STRIX_QPF2K_DEFAULTS=0` restore the one-chunk loops. Evidence for the wave and exact rows on an earlier integration
+tip (Qwen4 35B-A3B Q4_K EXACT, one Strix node, 256 tokens, ABAB): logits and ids equal with the switch on and off; decode 6634 / 6602 ms ->
+6356 / 6338 ms; one MTP pair 5590 -> 5073 ms.
 
 The exact grouped routed experts (the full-T EXACT prompt step and the serial-chain window rows) run the tile trait
 of the grouped projection by default (`STRIX_MOE_EXACT_TILE`, `=0` restores the wave form). The exact dot keeps its

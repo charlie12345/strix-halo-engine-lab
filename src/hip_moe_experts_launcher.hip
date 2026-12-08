@@ -981,11 +981,12 @@ void launch_wave_rows_stage_h32_input(InputView input, OutputView output, std::u
 }
 
 // moe-wave-rows loads-ahead trait: chunks issued per group (8 = a whole 2048-feature Q4_K row, 4 Q5_1 down slots of 512).
-// STRIX_MOE_WAVE_AHEAD=1 selects this trait. Unset keeps the one-chunk loop (leave-one-out switch; exact either way).
+// STRIX_MOE_WAVE_AHEAD (default on; exact either way): this trait for the wave rows, the exact rows and the Q5_1
+// slot-parallel raw dots. =0, the baseline or STRIX_QPF2K_DEFAULTS=0 keep the one-chunk loops.
 constexpr unsigned kWaveRowsAhead = 8U;
 bool wave_rows_ahead_enabled() {
-    static const bool enabled = strix::envcfg::flag("STRIX_MOE_WAVE_AHEAD", false);
-    return enabled;
+    static const bool enabled = qpf2k::long_context_item_enabled("STRIX_MOE_WAVE_AHEAD", false);
+    return enabled && !qpf2k::baseline;
 }
 
 template <bool StageH32 = false, typename Input>

@@ -21,6 +21,7 @@
 #include "strix/qwen_prefill_pair.hpp"
 #include "strix/qwen_prefill_stages.hpp"
 #include "strix/pair/link_mux.hpp"
+#include "strix/pair/wire_mode.hpp"
 #include "strix/qwen_prefill_handoff.hpp"
 #include "strix/qwen_prefill_pipe_dump.hpp"
 #include "strix/qwen_prefill_balance.hpp"
@@ -6572,6 +6573,13 @@ static int run_decode_entry(
                 throw std::invalid_argument("pair prefill plan has " + std::to_string(pair_plan.serial_rows) +
                     " serial rows in the pipelined " + std::to_string(pair_prompt_size) + "-row prefix (no seam for a serial row; "
                     "the tail owners must cover the remainder on the 16-row grain)");
+            // Both ranks agree on the wire protocol (form, stage map, frame plan, fixed-tile hello) before either starts a
+            // pipe worker or the fixed-tile hello: a mismatch fails on both ranks here instead of two different waits.
+            strix::pair::agree_wire_mode({pair_stage_map ? strix::pair::WireForm::interleaved : strix::pair::WireForm::two_stage,
+                pair_stage_map ? pair_stage_map->fnv() : 0U, pair_plan.units, options.qwen_pair_fixed_tiles},
+                [&](std::span<const std::byte> out, std::span<std::byte> in) { pair_link->exchange_control(out, in); });
+            // Pipe workers, their destructors and the mux reader abort the one link through this serialized adapter.
+            strix::pair::SerialAbort pair_abort([&](const std::string& why) { pair_link->abort(why); });
             if (options.qwen_pair_fixed_tiles) {
                 pair_plan.check_fixed_tiles(pair_prompt_size, pair_req.logical_rows);
                 pair_link->agree_prefill(pair_rank, pair_geometry, pair_prediction.stage(), pair_plan,
@@ -6586,7 +6594,7 @@ static int run_decode_entry(
             if (!pair_stage_map) pair_pipe.emplace(pair_rank, pair_plan.units,
                 [&](std::span<const std::byte> data) { pair_link->send(data); },
                 [&](std::span<std::byte> data) { pair_link->receive(data); },
-                [&] { pair_link->abort("pair prefill stopped"); }, pair_prediction.stage(),
+                [&] { pair_abort("pair prefill stopped"); }, pair_prediction.stage(),
                 [&] {
                     auto staging = strix::qwen_pp::make_hip_pipe_staging(
                         static_cast<std::size_t>(known_prefill_plan->logical_rows) * pair_geometry.seam.row_bytes());
@@ -6608,14 +6616,6 @@ static int run_decode_entry(
             struct PairContextReset {
                 ~PairContextReset() { strix::qwen_pp::pipe_context = {}; }
             } pair_reset;
-            if (pair_stage_map) {
-                // Both ranks must run the same map before either starts the mux (a v = 1 peer fails here, not as a hang).
-                // Before pair_start, like agree_prefill at v = 1: the wall excludes the peer's load skew.
-                const std::array<std::uint64_t, 2> stage_mine{pair_stage_map->fnv(), pair_plan.units};
-                std::array<std::uint64_t, 2> stage_peer{};
-                pair_link->exchange_control(std::as_bytes(std::span(stage_mine)), std::as_writable_bytes(std::span(stage_peer)));
-                if (stage_peer != stage_mine) throw std::runtime_error("pair prefill stage map or frame count differs between the ranks");
-            }
             const auto pair_start = std::chrono::steady_clock::now();
             std::vector<float> pair_final_logits;
             if (pair_stage_map) {
@@ -6631,7 +6631,7 @@ static int run_decode_entry(
                     throw std::logic_error("pair stage cursor plan differs from the pair frame plan");
                 strix::pair::LinkMux stage_mux([&](std::span<const std::byte> data) { pair_link->send(data); },
                     [&](std::span<std::byte> data) { pair_link->receive(data); },
-                    [&](const std::string& why) { pair_link->abort(why); }, 2U, std::size_t{16} << 20U);
+                    [&](const std::string& why) { pair_abort(why); }, 2U, std::size_t{16} << 20U);
                 const auto stage_channel = [&stage_mux](std::uint32_t channel) {
                     return strix::pair::PipeLink{[&stage_mux, channel](std::span<const std::byte> data) { stage_mux.send(channel, data); },
                         [&stage_mux, channel](std::span<std::byte> data) { stage_mux.receive(channel, data); },

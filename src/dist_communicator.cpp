@@ -2647,6 +2647,7 @@ std::string Communicator::transport_name() const {
 }
 
 void Communicator::cancel_pending(const std::string& reason) noexcept {
+    const std::lock_guard<std::mutex> cancel_lock(cancel_mutex_);  // concurrent callers reset progress_ / CRC workers once each in turn
     if (terminal_.empty()) terminal_ = reason;
     cancel_.store(true, std::memory_order_release);
     if (pipeline_) pipeline_->fail();

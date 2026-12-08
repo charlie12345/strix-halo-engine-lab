@@ -2,6 +2,7 @@
 // The HIP runtime comes first: shared headers below define __host__ __device__ helpers that need its device builtins.
 #include <hip/hip_runtime.h>
 #include "strix/dist/communicator.hpp"
+#include <mutex>
 
 namespace strix::dist {
 
@@ -240,6 +241,7 @@ private:
     std::chrono::milliseconds wait_timeout_{120000};
     std::string terminal_;
     std::atomic<bool> cancel_{false};
+    std::mutex cancel_mutex_;  // cancel_pending callers (pipe workers, destructors, mux readers) run one at a time
     std::atomic<int> phase_{0};
     std::atomic<std::uint64_t> phase_since_{0}, cmd_out_{0}, cmd_in_{0};
     History current_;

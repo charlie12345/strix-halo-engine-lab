@@ -6777,6 +6777,16 @@ static int run_decode_entry(
             pair_link->finish();
             if (strix::qwen_pp::decode_enabled()) {
                 const auto handoff_start = std::chrono::steady_clock::now();
+                // An exception on this rank anywhere in the handoff (fence, state views, staging, transfer) aborts the
+                // link through the serialized adapter, so the peer stops with a cause instead of waiting for a header.
+                struct HandoffAbort {
+                    strix::pair::SerialAbort& serial;
+                    int unwinding = std::uncaught_exceptions();
+                    ~HandoffAbort() {
+                        if (std::uncaught_exceptions() > unwinding)
+                            try { serial("pair handoff failed on the peer rank"); } catch (...) {}
+                    }
+                } handoff_abort{pair_abort};
                 check_hip(hipDeviceSynchronize(), "pair handoff state producer fence");
                 // A half-layer cut leaves the attention state of the cut layer with stage A.
                 // v > 1: rank 1 owns one state run per owned stage (StageMap::state_runs), not one [cut, L).
@@ -6809,7 +6819,7 @@ static int run_decode_entry(
                             pair_staging->copy_device(save, device, data);
                         }
                     }, [](std::span<const std::byte> data) { return strix::dist::crc32c(data); },
-                    [&] { pair_link->abort("pair handoff state transfer failed"); }, pair_geometry.layers);
+                    [&] { pair_abort("pair handoff state transfer failed"); }, pair_geometry.layers);
                 check_hip(hipDeviceSynchronize(), "pair handoff installed state fence");
                 pair_dump_state(pair_rank == 0U ? 0U : pair_state_begin, pair_geometry.layers, pair_rank == 0U ? "handoff-r0" : "handoff-r1");
                 std::fprintf(stderr, "qwen-handoff rank=%u handoff-bytes=%llu handoff-seconds=%.6f prefill-handoff-seconds=%.6f\n",

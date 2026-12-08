@@ -137,6 +137,16 @@ inline HipMtpTargetHiddenTicket run_pair_tiled_mtp_prompt(std::span<const std::u
     }
     pipe.finish(context.sequence); // join the seam worker before one-shot state transfer
     link->finish();
+    // An exception on this rank before or during the state transfer (missing logits, predictor frontier, views,
+    // staging) aborts the link, so the peer stops with a cause instead of waiting for a state header.
+    struct HandoffAbort {
+        decltype(link)& owner;
+        int unwinding=std::uncaught_exceptions();
+        ~HandoffAbort() {
+            if(std::uncaught_exceptions()>unwinding)
+                try { owner->abort("pair handoff MTP failed on the peer rank"); } catch(...) {}
+        }
+    } handoff_abort{link};
     HipMtpTargetHiddenTicket pending;
     if(rank==1U) pending=prompt.finish(receipt); // drains all tap/predictor work
     const auto check_copy=[](hipError_t status) {

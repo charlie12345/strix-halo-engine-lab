@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+
 #include "strix/gguf_reader.hpp"
 #include "strix/qwen35/mtp/mtp_draft_profiles.hpp"
 #include "strix/spec/draft/drafter_discovery.hpp"
@@ -35,8 +37,10 @@ inline MtpTargetShape mtp_target_shape(const std::filesystem::path& model) {
 }
 // Registry drafts trained for this target only: a draft file in MTP/ beside another model is never bound (its size and
 // name match, its weights do not). `rejected` names the drafts present beside the model but left out, and why.
+// The order is the discovery order: table order, with the route regime's first drafts ahead (mtp_draft_regime_first).
 inline std::vector<DrafterCandidate> mtp_drafter_candidates(const std::filesystem::path& model,
-    const MtpTargetShape& target, std::vector<std::string>* rejected=nullptr) {
+    const MtpTargetShape& target, std::vector<std::string>* rejected=nullptr,
+    MtpDraftRegime regime=MtpDraftRegime::served) {
     std::vector<DrafterCandidate> result;
     const auto directory=(model.has_parent_path() ? model.parent_path() : std::filesystem::path("."))/mtp_drafter_dir;
     for (const auto& p:mtp_draft_profiles) {
@@ -52,6 +56,8 @@ inline std::vector<DrafterCandidate> mtp_drafter_candidates(const std::filesyste
         }
         result.push_back({p.name,p.source_path,p.logical_name,p.sidecar_bytes,mtp_drafter_dir,"mtp"});
     }
+    std::stable_partition(result.begin(),result.end(),
+        [regime](const DrafterCandidate& c) { return mtp_draft_regime_first(c.name,regime); });
     return result;
 }
 }  // namespace strix::session

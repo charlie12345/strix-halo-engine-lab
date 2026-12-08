@@ -132,9 +132,10 @@ inline constexpr std::array<MtpDraftProfile, 5> mtp_draft_profiles{{
     // unsloth/Qwen4-35B-A3B-GGUF MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf (sha256 09ee7bbe..7cf6, 2006805984 bytes) re-laid
     // into the same 32-tensor census by tools/qwen4/mtp_relayout.py (byte copy; fused hc down_inject split by rows,
     // the head copies dropped for the shared target tensors; its norms already carry the +1 re-base). Listed after
-    // qwen4-base, so discovery keeps the base draft when both sit in MTP/ (table order among a target's drafts):
-    // served Q4_K FAST C4 measured 99.1 tok/s with this draft vs 143.0 with qwen4-base on the same binary
-    // (k-mrbuild2, cluster2 QUIET). It is used when it is the only Qwen4 draft present or named by --mtp-bundle.
+    // qwen4-base, so served discovery keeps the base draft when both sit in MTP/ (table order among a target's
+    // drafts): served Q4_K FAST C4 measured 99.1 tok/s with this draft vs 143.0 with qwen4-base on the same binary
+    // (quiet node). The single-request route takes it first (mtp_single_request_drafts below); otherwise it is used
+    // when it is the only Qwen4 draft present or named by --mtp-bundle.
     {"qwen4-1207", "ba542b5c2c3e7809faf292d334530c95cfff6e5ebf9cd3eecdea1302df874822",
      "qwen4-35b-a3b-mtp-1207-q8_0.gguf", 926117504ULL,
      "unsloth/Qwen4-35B-A3B-GGUF", "file-sha256:09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6",
@@ -144,6 +145,18 @@ inline constexpr std::array<MtpDraftProfile, 5> mtp_draft_profiles{{
      "b673f6ffe87a4c029c9241f921044c02db3515ec07d684d4f2d978760ac71808", 0.5F, 0.7F,
      mtp_qwen4_35b_a3b_target},
 }};
+
+// Discovery regime of a route: one sequence at a time (the single-request CLI) or the served route (cohort rounds of
+// several requests). Among one target's drafts discovery takes table order; on the single-request route the drafts
+// named in mtp_single_request_drafts go first. Served batches keep table order: the Qwen4 1207 draft leaves served
+// cohort rounds without drafted rows (measured served C4 regression above), so it is a single-request choice only.
+enum class MtpDraftRegime : unsigned char { single_request, served };
+inline constexpr std::array<std::string_view, 1> mtp_single_request_drafts{"qwen4-1207"};
+[[nodiscard]] constexpr bool mtp_draft_regime_first(std::string_view name, MtpDraftRegime regime) noexcept {
+    if (regime != MtpDraftRegime::single_request) return false;
+    for (const auto preferred : mtp_single_request_drafts) if (preferred == name) return true;
+    return false;
+}
 
 // The recommended draft (final campaign: +10 % decode over the base draft at min-p 0.85).
 inline constexpr std::string_view mtp_recommended_draft_profile = "distill-g";

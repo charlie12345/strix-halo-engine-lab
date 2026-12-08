@@ -3009,7 +3009,10 @@ inline Options parse_options(
         if (bundle.empty() && !bundle_json_present && !explicit_mtp && !speculation.cli_opt_out && !yarn) {
             // Placement alone does not bind a draft: the model must declare the draft's target identity.
             const std::filesystem::path model_path(argv[1]);
-            const auto candidates=strix::session::mtp_drafter_candidates(model_path,strix::session::mtp_target_shape(model_path),&rejected_drafters);
+            // Draft order by route regime: the single-request CLI takes its measured first drafts; the HTTP server
+            // (cohort rounds) keeps table order (mtp_draft_regime_first).
+            const auto candidates=strix::session::mtp_drafter_candidates(model_path,strix::session::mtp_target_shape(model_path),&rejected_drafters,
+                http_serve ? strix::MtpDraftRegime::served : strix::MtpDraftRegime::single_request);
             if (!candidates.empty())
                 profile_drafter=strix::session::discover_drafter_sidecar(argv[1],candidates,
                     mtp_recommended_draft_profile,&rejected_drafters);

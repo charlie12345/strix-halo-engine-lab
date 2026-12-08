@@ -310,6 +310,13 @@ declares that its path is exact, faster and needs assets:
 - The first run of a prompt family generates the 16-row calibration golden once and caches it under
   `$XDG_CACHE_HOME/strix-engine/goldens` (or `~/.cache`); a `goldens/` directory beside the bundle is read first.
 
+Without a bundle JSON, a registered draft sidecar under `MTP/` beside the model is discovered when the model
+declares the draft's target. Among one target's drafts discovery takes the table order of
+`mtp_draft_profiles.hpp`, by route regime (`mtp_draft_regime_first`): the HTTP server (cohort rounds) keeps table
+order, so Qwen4 takes `qwen4-base` when both Qwen4 drafts are present; the single-request CLI takes
+`qwen4-1207` first and falls back to `qwen4-base` when it is the only one. The effective configuration names the
+discovered draft.
+
 Other engines use the same opt-out for their exact drafters (GLM MTP self-speculation, DeepSeek and MiniMax
 DSpark, Gemma4/Nemotron MTP drafter), which were already on by default.
 

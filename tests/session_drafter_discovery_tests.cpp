@@ -100,6 +100,33 @@ int main() try {
                 "the model directory beats the sibling for the same profile");
     }
 
+    // Qwen4 route regimes: served discovery keeps table order (qwen4-base first); the single-request route takes
+    // qwen4-1207 first when both sit in MTP/, and falls back to the base draft when only it is present.
+    {
+        const auto target = dir / "Qwen4-35B-A3B";
+        const auto checkpoint = target / "model.gguf";
+        const strix::session::MtpTargetShape qwen4{"qwen4exp", 40U, 2048U};
+        auto served = mtp_drafter_candidates(checkpoint, qwen4);
+        auto single = mtp_drafter_candidates(checkpoint, qwen4, nullptr, strix::MtpDraftRegime::single_request);
+        require(served.size() == 2U && single.size() == 2U, "the Qwen4 shape has two registered drafters");
+        require(served[0].name == "qwen4-base" && served[1].name == "qwen4-1207", "served order is table order");
+        require(single[0].name == "qwen4-1207" && single[1].name == "qwen4-base", "single-request order takes 1207 first");
+        for (auto* list : {&served, &single})
+            for (auto& candidate : *list) candidate.bytes = 10;
+        make(target / "MTP" / served[0].logical_name, 10);
+        auto picked = discover_drafter_sidecar(checkpoint, single, strix::mtp_recommended_draft_profile);
+        require(picked && picked->name == "qwen4-base", "single-request falls back to the base draft when it is alone");
+        make(target / "MTP" / served[1].logical_name, 10);
+        picked = discover_drafter_sidecar(checkpoint, served, strix::mtp_recommended_draft_profile);
+        require(picked && picked->name == "qwen4-base", "served discovery keeps qwen4-base with both drafts present");
+        picked = discover_drafter_sidecar(checkpoint, single, strix::mtp_recommended_draft_profile);
+        require(picked && picked->name == "qwen4-1207", "single-request discovery takes qwen4-1207 with both present");
+        require(!strix::mtp_draft_regime_first("qwen4-1207", strix::MtpDraftRegime::served) &&
+                    strix::mtp_draft_regime_first("qwen4-1207", strix::MtpDraftRegime::single_request) &&
+                    !strix::mtp_draft_regime_first("qwen4-base", strix::MtpDraftRegime::single_request),
+                "regime rule");
+    }
+
     // A size-0 registry entry accepts any non-empty file only.
     const std::array<DrafterCandidate, 1> loose{{{"loose", "MTP/loose.gguf", "", 0}}};
     make(dir / "MTP/loose.gguf", 1);

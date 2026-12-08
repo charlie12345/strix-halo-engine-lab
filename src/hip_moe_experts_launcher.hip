@@ -1366,7 +1366,7 @@ void exact_grouped_project(WeightKind kind, ExactAddr<const In> input, std::uint
     check_hip(hipGetLastError(), "exact grouped projection");
 }
 
-// pi-exact2 tile trait of the projection above (exact_tiled_expert_projection_kernel): the same dots, one thread per
+// Tile trait of the projection above (exact_tiled_expert_projection_kernel): the same dots, one thread per
 // (pair, output) walking the fixed tree depth-first over operands stored in tile order. Bitwise to the wave form by
 // construction (tests/moe_exact_grouped_order_tests.cpp tile_dot; device: moe_exact_grouped_selftest grouped == serial).
 // STRIX_MOE_EXACT_TILE=0 restores the wave form.
@@ -1379,14 +1379,14 @@ bool exact_grouped_tile_enabled() {
     return on;
 }
 constexpr bool exact_tile_kind(WeightKind kind) { return kind != WeightKind::h32_iq4_nl; }
-// pi-exact3 slab plan of the tile trait (moe_core::exact_tile_slab_leaves): 64 positions per staged slab for every M
+// Slab plan of the tile trait (moe_core::exact_tile_slab_leaves): 64 positions per staged slab for every M
 // (64 / M leaves), so the M = 2 down projection stages 4x fewer slabs (16 instead of 64 barriers per tile) and every
 // quarter of the block decodes weights. Schedule only (any split of the depth-first walk is the same sequence of adds:
 // tests/moe_exact_grouped_order_tests.cpp tile_dot over every slab size). STRIX_MOE_EXACT_TILE_SLAB64=0 restores the
 // 8-leaf slabs; M = 8 (gate/up of a 2048 hidden) is the same kernel either way.
 inline constexpr strix::lever::Decl exact_grouped_tile_slab_lever{
     .name = "moe_exact_grouped_tile_slab64", .env = "STRIX_MOE_EXACT_TILE_SLAB64", .exactness = strix::lever::Exactness::bitwise,
-    .default_on = true, .source = "pi-exact3: moe_exact_grouped_selftest grouped == serial bytes with both slab plans"};
+    .default_on = true, .source = "moe_exact_grouped_selftest grouped == serial bytes with both slab plans"};
 bool exact_grouped_tile_wide_slab() {
     static const bool on = strix::lever::select(exact_grouped_tile_slab_lever, {}).on;
     return on;

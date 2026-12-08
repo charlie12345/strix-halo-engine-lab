@@ -38,7 +38,7 @@ inline constexpr Lever table[] = {
     // every member's rows and the wide 16/32-row QSA form, instead of one expert pass per member. Per-row arithmetic is
     // the serial chain (moe_exact_window_rows_profile, slot-ordered merge), so the column only changes the launch
     // schedule. EXACT already runs it: the empty EXACT cell leaves the builtin 1 (kKnownWindowExactBatchDefault,
-    // strix/known_window_cohort.hpp; served C8 EXACT per-request ids equal the C1 serial ids, allin56 g30b).
+    // strix/known_window_cohort.hpp; served C8 EXACT per-request ids equal the C1 serial ids).
     {.name = "cohort_exact_batch", .env = "STRIX_COHORT_EXACT_BATCH", .option = "",
      .value = {"", "1", "", "1"}, .builtin = "1", .kind = Kind::exact,
      .ready = {true, false, true, false}, .runnable = {true, true, true, true},
@@ -83,7 +83,7 @@ inline constexpr Lever table[] = {
     // and no promotion band can be sealed without a PASS (tools/strix-gate/promote.py). The loader admits it only on
     // the route it runs (Qwen4 native Q8_0, eager HIP C1 text decode: the CLI and the single HTTP route http_batch 0);
     // an explicit =1 additionally admits the shared HTTP cohort, where dense projections retain the per-member operand
-    // form. Measured speed when on (allin56 g30b): plain decode -11 %, MTP -2.2 % decode time.
+    // form. Measured speed when on: plain decode -11 %, MTP -2.2 % decode time.
     {.name = "decode_iu4", .env = "STRIX_QWEN_DECODE_IU4", .option = "", .value = {},
      .builtin = "0", .kind = Kind::bit_changing, .ready = {true, false, true, false},
      .runnable = {false, true, false, true}, .target = "load-time IU4 g64 dense decode projections, plain step and windows",

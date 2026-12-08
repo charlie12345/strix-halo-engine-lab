@@ -2334,7 +2334,7 @@ template <unsigned R>
 __device__ __forceinline__ void rows_lane_chain_projection_body(const HyperRows& rows, const void* down,
     const void* inject, unsigned width, unsigned streams, unsigned rank, unsigned low_blocks);
 
-// Tile trait (pi-exact3; LaneRows == kHcRowsTile): the down role of the staged tile form above for prompt rows whose
+// Tile trait (LaneRows == kHcRowsTile): the down role of the staged tile form above for prompt rows whose
 // views are uniform (row R of the launch at rows.normalized[0] + R * row_stride, low likewise; count = all rows).
 // Every chain is the staged form's chain: sum = 0, then sum += value * coefficient over features in ascending order
 // (coefficient = the typed_projection_weight<8> Q8_0 value), then the same scale and sigmoid tail; only the thread that
@@ -5604,13 +5604,13 @@ bool persistent_hyper_rows_eligible(const PreparedHyperRows& prepared, const Hip
 // Q8_0 down tensor of a 256-multiple width, up to 6 rows (gfx1151 ISA: R <= 6 VGPR <= 235, scratch 0; R = 7, 8 spill).
 // Anything else keeps the staged tile form.
 constexpr std::uint32_t kLaneChainWindowRows = 6U;
-// pi-exact3 tile trait of the staged projection's down role (rows_tiled_typed_projection_role): prompt tiles
+// Tile trait of the staged projection's down role (rows_tiled_typed_projection_role): prompt tiles
 // (HyperTileRows, full 8-row tiles) whose normalized and low views are one uniform row pitch (row R of tile z at
 // view[0] + (8 z + R) * pitch, 16-byte aligned), rank a multiple of 128 and width of 32. Same chains, same bits.
 // STRIX_HC_ROWS_TILE=0 keeps the staged form for both roles.
 inline constexpr strix::lever::Decl hc_rows_tile_lever{
     .name = "hc_rows_tile", .env = "STRIX_HC_ROWS_TILE", .exactness = strix::lever::Exactness::bitwise,
-    .default_on = true, .source = "pi-exact3: HC typed projection down role, 8 x 8 chains per thread, staged-form chains"};
+    .default_on = true, .source = "HC typed projection down role, 8 x 8 chains per thread, staged-form chains"};
 template <class Rows>
 bool rows_tiled_projection_eligible(const Rows& rows, std::uint32_t count, std::uint32_t tiles,
     const HipHyperMixLauncherConfig& config, std::uint32_t width) {

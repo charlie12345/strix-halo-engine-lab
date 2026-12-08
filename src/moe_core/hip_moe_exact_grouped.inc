@@ -128,7 +128,7 @@ __global__ __launch_bounds__(32U * Waves) void exact_batched_expert_projection_k
     }
 }
 
-// Tile trait (pi-exact2; contract and layout: moe_core::exact_tile_* in strix/moe/exact_grouped_workspace.hpp). The same
+// Tile trait (contract and layout: moe_core::exact_tile_* in strix/moe/exact_grouped_workspace.hpp). The same
 // dot as exact_batched_expert_projection_kernel, evaluated depth-first by one thread per (pair, output): leaf u of a slab
 // is the FMA chain acc + a * w from +0 over its M contiguous positions (features t + 256 m, m ascending), the slab's 8
 // leaves reduce as recursive halves (tree strides 128 / 64 / 32), and the 32 slab values merge through a binary counter

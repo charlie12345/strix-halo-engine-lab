@@ -35,7 +35,7 @@ inline constexpr std::uint32_t exact_grouped_waves_narrow = 4U, exact_grouped_wa
     return strip_bytes * 2U > exact_grouped_strip_lds_budget ? exact_grouped_waves_wide : exact_grouped_waves_narrow;
 }
 
-// Tile trait of the exact grouped projection (pi-exact2). The exact dot contract is unchanged: 256 leaves, leaf t sums
+// Tile trait of the exact grouped projection. The exact dot contract is unchanged: 256 leaves, leaf t sums
 // features t + 256 m (m ascending) as acc + a * w from +0, then the fixed tree value(t, h) = value(t, 2h) + value(t + h, 2h)
 // for h = 128, 64, .., 1 (lower residue first). That tree is a complete binary tree whose depth-first leaf order is
 // bitrev8(t), so one thread can evaluate a whole dot as a depth-first walk: leaves in bitrev8 order, each merged by a
@@ -44,11 +44,11 @@ inline constexpr std::uint32_t exact_grouped_waves_narrow = 4U, exact_grouped_wa
 // which turns the projection into a register-tiled GEMM (exact_tile_* below, the HIP body in hip_moe_exact_grouped.inc).
 // Operands are stored in the walk's order: position(f) = bitrev8(f mod 256) * M + f / 256 (M = width / 256), so the
 // leaves of one slab (consecutive depth-first leaves) are contiguous.
-// Slab plan (pi-exact3): a slab is 64 operand positions for every M, i.e. 64 / M consecutive depth-first leaves (an
+// Slab plan: a slab is 64 operand positions for every M, i.e. 64 / M consecutive depth-first leaves (an
 // in-slab tree of log2(64 / M) levels, recursive halves) and 256 M / 64 slabs merged by the binary counter
 // (8 - log2(64 / M) levels). Any split of the depth-first walk evaluates the same adds on the same operands, so the slab
 // size is a schedule choice only; the live state stays 9 values per output (8 tree levels + the leaf). The narrow plan
-// (8 leaves = 8 M positions per slab, the pi-exact2 form) is kept as the off switch; for M = 8 both plans coincide.
+// (8 leaves = 8 M positions per slab, the first tile form) is kept as the off switch; for M = 8 both plans coincide.
 inline constexpr std::uint32_t exact_tile_leaves = 256U;
 inline constexpr std::uint32_t exact_tile_slab_positions = 64U;   // wide plan: positions per slab, every M
 inline constexpr std::uint32_t exact_tile_narrow_slab_leaves = 8U;
@@ -99,7 +99,7 @@ inline constexpr std::uint32_t exact_tile_max_terms = 8U;        // M <= 8: two 
 }
 // A 64-pair tile pays for 64 pairs whatever an expert holds, so short steps (decode / draft windows: a few pairs per
 // expert) stay on the wave form (4-pair tiles). The tile form runs when the step averages at least this many (row, slot)
-// pairs per expert (measured crossover: pi-exact2 t2, rows sweep).
+// pairs per expert (measured crossover: rows sweep).
 inline constexpr std::uint64_t exact_tile_min_pairs_per_expert = 32U;
 [[nodiscard]] constexpr bool exact_tile_step(std::uint64_t pairs, std::uint64_t experts) {
     return experts != 0U && pairs >= exact_tile_min_pairs_per_expert * experts;

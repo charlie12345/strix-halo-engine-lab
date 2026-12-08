@@ -68,10 +68,10 @@ float grouped_dot(const std::vector<float>& a, const std::vector<float>& w, bool
 int failures = 0;
 void require(bool ok, const char* what) { if (!ok) { std::printf("FAIL %s\n", what); ++failures; } }
 
-// pi-exact2 tile trait (exact_tiled_expert_projection_kernel): one thread walks a whole dot depth-first. Operands are
+// Tile trait (exact_tiled_expert_projection_kernel): one thread walks a whole dot depth-first. Operands are
 // read at strix::moe_core::exact_tile_position (the kernel's stored order); slab b holds leaves S b .. S b + S - 1 (in-slab
 // tree of log2 S levels, recursive halves), the 256 / S slab values merge through a binary counter (pending[l] + carry).
-// pi-exact3: S is the slab plan (exact_tile_slab_leaves: 64 / M wide, 8 narrow); every power of two is checked.
+// S is the slab plan (exact_tile_slab_leaves: 64 / M wide, 8 narrow); every power of two is checked.
 // bitrev == false is the deliberately wrong control (leaves in natural order, so the tree pairs t with t + 1 first).
 float tile_leaf(const std::vector<float>& ap, const std::vector<float>& wp, std::uint32_t leaf, std::uint32_t terms) {
     float v = 0.0F;

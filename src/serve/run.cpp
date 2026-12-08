@@ -275,7 +275,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
                 throw std::invalid_argument("--pair-mode requires a native HIP Qwen or DeepSeek V4.1 route");
             if (request.placement.placement || device_count.value_or(1U) > 1)
                 throw std::invalid_argument("--pair-mode selects placement; omit --placement and --device-count");
-            selection.arguments.emplace_back("--pair-mode=" + std::string(pair::mode_name(*pair_mode)));
+            selection.arguments.emplace_back(pair::mode_argument(*pair_mode));
         }
         profile::multi_device::configure_topology(request.placement, request.topology, device_count, request.rank, selection.arguments);
         request.placement.asset = request.asset;

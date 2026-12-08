@@ -336,7 +336,7 @@ Command resolve(const Request& req, const std::vector<model_registry::Entry>& en
                 invalid("--pair-mode requires a native HIP Qwen or DeepSeek V4.1 route");
             if (!req.placement.empty() || req.device_count > 1)
                 invalid("--pair-mode selects placement; omit --placement and --device-count");
-            rest.emplace_back("--pair-mode=" + req.pair_mode);
+            rest.emplace_back(pair::mode_argument(pair::parse_mode(req.pair_mode)));
         }
         if (!req.rank.empty()) {
             if (route.pair == Route::positional) rest.insert(rest.begin(), req.rank);

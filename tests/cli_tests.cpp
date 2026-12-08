@@ -1,5 +1,6 @@
 #include "strix/cli/cli.hpp"
 #include "strix/cli/registry_root.hpp"
+#include "strix/pair/mode.hpp"
 #include "strix/deploy/route.hpp"
 #include "strix/serve/json.hpp"
 #include "../src/cli/detail.hpp"
@@ -191,6 +192,11 @@ void launch(const fs::path& data, const ExecutableExists& exists) {
     const auto qwen = resolve_args({"run", "assets/fixture-qwen.gguf", "--dry-run", "--", "1", "--generate", "256"});
     require(qwen.executable.parent_path() == bin && qwen.executable.stem() == "strix-hip-decode-token", "Qwen run route");
     require(qwen.args == std::vector<std::string>{"assets/fixture-qwen.gguf", "1", "--generate", "256"}, "run passthrough");
+    // strix and strix-serve forward the startup selection through one spelling (pair::mode_argument), which the family
+    // parser and its server config read into the same resolver input.
+    const auto paired = resolve_args({"run", "assets/fixture-qwen.gguf", "--pair-mode", "auto", "--dry-run", "--", "1"});
+    require(std::count(paired.args.begin(), paired.args.end(), strix::pair::mode_argument(strix::pair::StartupMode::automatic)) == 1,
+            "pair mode forwarded in the shared spelling");
     // A row for a different GPU must not authorize launch even when it is packaged.
     auto cross_arch = matrix;
     for (auto& row : cross_arch.rows) {

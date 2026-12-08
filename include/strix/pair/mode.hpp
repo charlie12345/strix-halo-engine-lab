@@ -43,6 +43,11 @@ inline constexpr std::string_view mode_option = "--pair-mode";
     throw std::invalid_argument("--pair-mode requires auto|replica|split|disaggregate");
 }
 
+// The one spelling both launchers (strix and strix-serve) forward to a family executable.
+[[nodiscard]] inline std::string mode_argument(StartupMode mode) {
+    return std::string(mode_option) + "=" + std::string(mode_name(mode));
+}
+
 template<class Next>
 void take_mode(std::optional<StartupMode>& mode, std::string_view arg, Next&& next) {
     if (mode) throw std::invalid_argument("duplicate --pair-mode");
@@ -162,8 +167,10 @@ inline std::function<deploy::Footprint(unsigned)> exchange_mode_owners(unsigned 
     const unsigned replicas = static_cast<unsigned>(d.replicas[0]) + static_cast<unsigned>(d.replicas[1]);
     const bool split_fits = d.split[0] && d.split[0]->fits && d.split[1] && d.split[1]->fits;
     d.preferred = requested;
+    // auto: replicas when a whole model fits (no link traffic per token); otherwise the engine's split form. An
+    // engine without a split form keeps the replica preference, so the receipt says the model fits nowhere.
     if (requested == StartupMode::automatic)
-        d.preferred = replicas ? StartupMode::replica : StartupMode::split;
+        d.preferred = replicas || inventory.split_form.empty() ? StartupMode::replica : StartupMode::split;
     switch (*d.preferred) {
     case StartupMode::replica:
         if (replicas && inventory.replica_bound) {

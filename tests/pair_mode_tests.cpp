@@ -1,6 +1,9 @@
 #include "strix/pair/mode.hpp"
 
+#include <algorithm>
 #include <iostream>
+#include <string>
+#include <vector>
 
 namespace {
 namespace pair = strix::pair;
@@ -83,9 +86,70 @@ int main() try {
     pair::take_mode(http, "--pair-mode", [] { return "split"; });
     check(pair::mode_json(resolve(large, deepseek, *cli)).dump() ==
           pair::mode_json(resolve(large, deepseek, *http)).dump(), "same mode and receipt through both flag spellings");
+    check(pair::mode_argument(*cli) == "--pair-mode=split", "launcher spelling");
+    bool duplicate = false;
     try { pair::take_mode(cli, "--pair-mode=replica", [] { return "unused"; }); }
-    catch (const std::invalid_argument&) { return 0; }
-    throw std::runtime_error("duplicate mode accepted");
+    catch (const std::invalid_argument&) { duplicate = true; }
+    check(duplicate, "duplicate mode refused");
+
+    // The executors the bindings declare today (apps/qwen_deploy.inc resolve_pair_mode: whole model, replica bound,
+    // no split form, no handoff; apps/deepseek41_deploy.inc deepseek_pair_mode: whole and EP2 footprints, split only).
+    auto qwen_bound = qwen;
+    qwen_bound.split = {};
+    qwen_bound.split_form = {};
+    qwen_bound.disaggregate_bound = false;
+    auto ds_bound = deepseek;
+    ds_bound.replica_bound = false;
+    ds_bound.split_form = "ep2";
+    ds_bound.disaggregate_bound = false;
+    const auto role = [](const pair::ModeDecision& d, unsigned rank) {
+        const auto json = pair::mode_json(d);
+        return json.find("nodes")->as_array().at(rank).find("role")->as_string();
+    };
+    // 128 GiB class (lab nodes): Qwen4 runs two replicas, DeepSeek V4.1 runs the EP2 split.
+    const auto q128 = resolve(small, qwen_bound);
+    check(q128.effective == Mode::replica && q128.replicas[0] && q128.replicas[1] && role(q128, 0) == "replica" &&
+          role(q128, 1) == "replica", "Qwen4 128 GiB: replica on both nodes");
+    const auto d128 = resolve(small, ds_bound);
+    check(d128.preferred == Mode::split && d128.effective == Mode::split && role(d128, 0) == "split", "DeepSeek 128 GiB: split");
+    // 192 GiB class: the whole DeepSeek pack fits, the capacity preference is replica; the HIP serve binds the split
+    // pair only (world 2), so auto runs split and says why, and an explicit replica request is refused.
+    const auto d192 = resolve(large, ds_bound);
+    check(d192.preferred == Mode::replica && d192.effective == Mode::split &&
+          d192.reason.find("replica executor unavailable") != std::string::npos, "DeepSeek 192 GiB: preference replica, split runs");
+    check(!resolve(large, ds_bound, Mode::replica).effective, "DeepSeek 192 GiB explicit replica refused");
+    check(resolve(large, qwen_bound).effective == Mode::replica, "Qwen4 192 GiB: replica");
+    // Insufficient memory: no mode is admitted, and the receipt names the reason; context and slots are not lowered.
+    const std::array tiny{profile(64), profile(64)};
+    const auto q64 = resolve(tiny, ds_bound);
+    check(!q64.effective && q64.preferred == Mode::split && q64.reason == "split footprint not admitted on both nodes" &&
+          q64.context == 32768 && q64.slots == 4, "DeepSeek on 64 GiB nodes refused at the requested geometry");
+    const std::array none{profile(16), profile(16)};
+    const auto q16 = resolve(none, qwen_bound);
+    check(!q16.effective && q16.preferred == Mode::replica && q16.reason == "whole model fits on neither node",
+          "Qwen4 on 16 GiB nodes refused with the capacity reason");
+    check(resolve(small, qwen_bound, Mode::disaggregate).reason == "disaggregate executor unavailable" &&
+          resolve(large, ds_bound, Mode::disaggregate).reason == "disaggregate executor unavailable", "handoff unbound");
+
+    // Ranks that requested different modes (or run different executions) fail at the agreement, on both sides.
+    std::vector<std::byte> sent;
+    const deploy::Exchange record = [&](std::span<const std::byte> out, std::span<std::byte> in) {
+        sent.assign(out.begin(), out.end());
+        std::fill(in.begin(), in.end(), std::byte{0});
+    };
+    try { pair::agree_mode(q128, "pack|fast", record); } catch (const std::runtime_error&) {}
+    const deploy::Exchange replay = [&](std::span<const std::byte>, std::span<std::byte> in) {
+        std::copy_n(sent.begin(), std::min(sent.size(), in.size()), in.begin());
+    };
+    pair::agree_mode(q128, "pack|fast", replay);
+    const auto refused = [&](const pair::ModeDecision& d, std::string_view execution) {
+        try { pair::agree_mode(d, execution, replay); }
+        catch (const std::runtime_error&) { return true; }
+        return false;
+    };
+    check(refused(resolve(small, qwen_bound, Mode::replica), "pack|fast"), "peer requested auto, this rank replica");
+    check(refused(q128, "pack|exact"), "peer runs another execution identity");
+    return 0;
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;

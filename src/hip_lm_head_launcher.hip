@@ -7,6 +7,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/levers.hpp"
 #include "strix/hip_qwen_dpp_reduce.hpp"
+#include "core/hip_q8_c1_gemv.hpp"
 #include "strix/qpf2k_defaults.hpp"
 #include "strix/spec/mtp/hip_mtp_native_validation.hpp"
 #include "strix/hip_ggml_weight_formats.hpp"
@@ -536,12 +537,25 @@ __global__ __launch_bounds__(32) void virtual_q8_lm_head_kernel(
 }
 
 // Project-owned GDN prefetch8 load body, preserving the LM coefficient/leaf DAG.
-template <typename Input, unsigned Waves>
+template <typename Input, unsigned Waves, bool Paired = false, bool SplitOne = false>
 __global__ __launch_bounds__(32U * Waves)
 void prefetch8_wave_q8_lm_head_kernel(
     const Input* input, const void* weights,
     std::uint32_t input_width, std::uint32_t output_width, float* output, const std::uint32_t* halt) {
     if (mtp_stage_halted(halt)) return;  // stage gate (draft head rows); nullptr = ungated
+    if constexpr (Paired || SplitOne) {
+        namespace c1 = core::q8_c1;
+        const auto decode = [](const Input* value) { return load_activation(value); };
+        const auto add = [](float lower, float upper) { return lower + upper; };
+        const auto store = [=](unsigned out, float sum) { output[out] = sum; };
+        if constexpr (SplitOne) {
+            static_assert(Waves == c1::split_waves && !Paired);
+            c1::split_one(input, weights, input_width, decode, add, store);
+        } else {
+            c1::paired_rows<Waves>(input, weights, input_width, output_width, decode, add, store);
+        }
+        return;
+    }
     const auto row = static_cast<std::uint32_t>(blockIdx.x) * Waves + static_cast<std::uint32_t>(threadIdx.x) / 32U;
     if (row >= output_width) return;
     const auto lane = static_cast<std::uint32_t>(threadIdx.x) % 32U;
@@ -583,6 +597,27 @@ void prefetch8_wave_q8_lm_head_kernel(
         partial[0] += partial[2]; partial[1] += partial[3];
         partial[0] += partial[1];
         output[row] = partial[0];
+    }
+}
+
+template <unsigned Waves, class Input>
+void launch_prefetch_q8_lm_head(const Input* input, const void* weights, unsigned width,
+                                unsigned outputs, float* output, hipStream_t stream,
+                                const std::uint32_t* halt = nullptr) {
+    namespace c1 = core::q8_c1;
+    const bool candidate = c1::head_enabled() && c1::wide_rows(width, reinterpret_cast<std::uintptr_t>(weights)) &&
+                           reinterpret_cast<std::uintptr_t>(input) % 16U == 0U;
+    if (candidate && outputs == 1U) {
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(prefetch8_wave_q8_lm_head_kernel<Input, c1::split_waves, false, true>),
+            dim3(1U), dim3(c1::lanes * c1::split_waves), 0, stream, input, weights, width, outputs, output, halt);
+    } else if (candidate) {
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(prefetch8_wave_q8_lm_head_kernel<Input, Waves, true>),
+            dim3(c1::blocks_for(outputs, Waves * c1::rows_per_wave)), dim3(Waves * c1::lanes), 0, stream,
+            input, weights, width, outputs, output, halt);
+    } else {
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(prefetch8_wave_q8_lm_head_kernel<Input, Waves>),
+            dim3(c1::blocks_for(outputs, Waves)), dim3(Waves * c1::lanes), 0, stream,
+            input, weights, width, outputs, output, halt);
     }
 }
 
@@ -1101,17 +1136,13 @@ void launch_typed(
                 launch_compact_head_r1(reinterpret_cast<const std::uint16_t*>(hidden.address), reinterpret_cast<const void*>(weights.address),
                     config.hidden_size, config.vocab_size, reinterpret_cast<float*>(logits.address), hip_execution_stream())) {
             } else if (config.wave8_q8_wave) {
-                STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(prefetch8_wave_q8_lm_head_kernel<Input, 8>),
-                    dim3((config.vocab_size + 7U) / 8U), dim3(256), 0, hip_execution_stream(),
-                    reinterpret_cast<const Input*>(hidden.address),
+                launch_prefetch_q8_lm_head<8>(reinterpret_cast<const Input*>(hidden.address),
                     reinterpret_cast<const void*>(weights.address), config.hidden_size,
-                    config.vocab_size, reinterpret_cast<float*>(logits.address), nullptr);
+                    config.vocab_size, reinterpret_cast<float*>(logits.address), hip_execution_stream());
             } else {
-                STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(prefetch8_wave_q8_lm_head_kernel<Input, 1>),
-                    dim3(config.vocab_size), dim3(32), 0, hip_execution_stream(),
-                    reinterpret_cast<const Input*>(hidden.address),
+                launch_prefetch_q8_lm_head<1>(reinterpret_cast<const Input*>(hidden.address),
                     reinterpret_cast<const void*>(weights.address), config.hidden_size,
-                    config.vocab_size, reinterpret_cast<float*>(logits.address), nullptr);
+                    config.vocab_size, reinterpret_cast<float*>(logits.address), hip_execution_stream());
             }
             check_hip(hipGetLastError(), "HIP prefetch Q8 LM-head launch");
             return;
@@ -2032,13 +2063,11 @@ void launch_hip_mtp_lm_head(const MtpNativeContext& c,void* stream) {
             check_hip(hipGetLastError(),"MTP compact LM head launch");
             return;
         }
-        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(prefetch8_wave_q8_lm_head_kernel<std::uint16_t,8>),
-            dim3(outputs/8U+static_cast<std::uint32_t>(outputs%8U!=0U)),dim3(256U),0,
-            reinterpret_cast<hipStream_t>(stream),
+        launch_prefetch_q8_lm_head<8>(
             reinterpret_cast<const std::uint16_t*>(c.resources->view(HipMtpBuffer::hidden0).address),
             reinterpret_cast<const void*>(c.tensors->lm_head.runtime->address),
             static_cast<std::uint32_t>(c.model->hidden_size),outputs,
-            reinterpret_cast<float*>(c.resources->view(HipMtpBuffer::logits).address),nullptr);
+            reinterpret_cast<float*>(c.resources->view(HipMtpBuffer::logits).address),reinterpret_cast<hipStream_t>(stream));
         check_hip(hipGetLastError(),"MTP prefetch8 wave8 LM head launch");
         return;
     }
@@ -2075,9 +2104,7 @@ void launch_hip_q8_head_rows(const std::uint16_t* hidden,const void* q8_rows,std
         check_hip(hipGetLastError(),"Q6P32 draft head rows launch");
         return;
     }
-    STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(prefetch8_wave_q8_lm_head_kernel<std::uint16_t,8>),
-        dim3(rows/8U+static_cast<std::uint32_t>(rows%8U!=0U)),dim3(256U),0,reinterpret_cast<hipStream_t>(stream),
-        hidden,q8_rows,hidden_size,rows,logits,halt);
+    launch_prefetch_q8_lm_head<8>(hidden,q8_rows,hidden_size,rows,logits,reinterpret_cast<hipStream_t>(stream),halt);
     check_hip(hipGetLastError(),"Q8 draft head rows launch");
 }
 void launch_hip_q4_g64_head_rows(const std::uint16_t* hidden,const void* q4_rows,std::uint32_t hidden_size,

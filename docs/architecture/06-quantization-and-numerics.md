@@ -133,6 +133,17 @@ This changed the EXACT reference once (12-05), for NaN payload bits only. Every 
 identical to the earlier reference. Row identity under batching now holds for non-finite rows too
 (`tests/moe_core/microscaled_r1_hip.hip`, variant 3 and `--check-tail-rows`).
 
+### One-row HIP Q8_0 GEMV schedules
+
+`STRIX_Q8_C1_HEAD=1` and `STRIX_Q8_C1_SHARED_DOWN=1` select candidate schedules for the aligned
+Q8_0 prefetch paths. Two weight rows share one activation load per wave. A single weight row uses
+four waves that each finish two of the original virtual-256 leaves before the same final tree.
+
+`STRIX_Q8_C1_HC=1` selects four Q8_0 ordered down chains per wave, two output rows per group on
+the already-admitted FP32 split-K path, and a tighter rank-256 up tile copy. Ordered projections
+keep their ascending chain. Split-K retains its existing FP32 tile sums and tier admission.
+All three switches default to off pending device bitwise and bandwidth qualification.
+
 ## Deterministic ties
 
 Routing, top-k selection and any discrete choice with equal scores MUST have a deterministic tie rule.

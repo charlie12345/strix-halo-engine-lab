@@ -24,6 +24,7 @@
 #include "strix/profile/decline.hpp"
 #include <iostream>
 #include "strix/hip_qwen_dpp_reduce.hpp"
+#include "core/hip_q8_c1_gemv.hpp"
 #include "strix/spec/mtp/hip_mtp_fast_draft.hpp"
 #include "strix/prefill_identity.hpp"
 #include "hip_prefill_pool.hpp"
@@ -1078,7 +1079,8 @@ __device__ __forceinline__ auto hc_q4_fragment(const void* weights, unsigned row
 // Diagnostic parallel projection: independent fixed reduction identity. Each
 // wave owns a disjoint HcSplit<G>::tile feature tile, and registers reuse its input across R
 // output rows. Existing ordered kernels and their production dispatch stay intact.
-template <unsigned R, typename Acc, bool Injection, bool Q6 = false, bool Q4 = false, class G = HcwGeometry>
+template <unsigned R, typename Acc, bool Injection, bool Q6 = false, bool Q4 = false, class G = HcwGeometry,
+          bool WideQ8 = false>
 __device__ __forceinline__ void splitk_hyper_lane_dots(
     const float* normalized, const void* weights, unsigned first, unsigned valid,
     unsigned tile, unsigned lane, Acc (&sums)[R]) {
@@ -1153,6 +1155,23 @@ __device__ __forceinline__ void splitk_hyper_lane_dots(
                     const auto fragment = hc_q4_fragment<G>(weights, first + r, tile, s, lane);
                     packed[r][s] = fragment.codes;
                     scales[r][s] = __half2float(__ushort_as_half(fragment.scale));
+                }
+            }
+        } else if constexpr (WideQ8) {
+            namespace c1 = core::q8_c1;
+            static_assert(G::width % c1::group_features == 0U);
+#pragma unroll
+            for (unsigned r = 0; r < R; ++r) if (r < valid) {
+                const auto* row = static_cast<const unsigned char*>(weights) +
+                    static_cast<std::uint64_t>(first + r) * G::width_blocks * c1::block_bytes;
+#pragma unroll
+                for (unsigned s = 0; s < Split::parts; ++s) {
+                    const unsigned feature = tile * Split::tile + s * Split::part + lane * Split::vector;
+                    const auto q = c1::load_codes<4U>(
+                        row + static_cast<std::uint64_t>(feature / c1::group_features) * c1::group_bytes,
+                        feature % c1::group_features);
+                    packed[r][s] = q.codes.lo;
+                    scales[r][s] = q.multiplier();
                 }
             }
         } else
@@ -1354,7 +1373,8 @@ __global__ __launch_bounds__(512) void deferred_hyper_projection_kernel(
 
 // InjectKind (trait): 0 = F32 injection, 8 = Q8_0 injection through the down role's Q8_0 lane form; the rows form
 // (rows_splitk_hyper_projection_kernel<.., G, InjectKind>) replays the same chains per row.
-template <unsigned R, typename Acc, bool Q6 = false, bool Q4 = false, class G = HcwGeometry, std::uint32_t InjectKind = 0U>
+template <unsigned R, typename Acc, bool Q6 = false, bool Q4 = false, class G = HcwGeometry,
+          std::uint32_t InjectKind = 0U, bool WideQ8 = false>
 __global__ __launch_bounds__(512) void splitk_hyper_projection_kernel(
     const float* __restrict__ normalized,const void* __restrict__ down,unsigned width,unsigned streams,
     unsigned rank,float* __restrict__ low,const void* __restrict__ inject,float* __restrict__ injection,unsigned low_blocks,
@@ -1370,8 +1390,8 @@ __global__ __launch_bounds__(512) void splitk_hyper_projection_kernel(
     const auto* input=normalized+static_cast<std::uint64_t>(blockIdx.y)*width;
     Acc sums[R];
     static_assert(InjectKind == 0U || InjectKind == 8U, "F32 or Q8_0 injection");
-    if(is_inject)splitk_hyper_lane_dots<R,Acc,InjectKind==0U,false,false,G>(input,inject,first,valid,tile,lane,sums);
-    else splitk_hyper_lane_dots<R,Acc,false,Q6,Q4,G>(input,down,first,valid,tile,lane,sums);
+    if(is_inject)splitk_hyper_lane_dots<R,Acc,InjectKind==0U,false,false,G,WideQ8>(input,inject,first,valid,tile,lane,sums);
+    else splitk_hyper_lane_dots<R,Acc,false,Q6,Q4,G,WideQ8>(input,down,first,valid,tile,lane,sums);
     if(lane==0U) {
 #pragma unroll
         for(unsigned r=0;r<R;++r)if(r<valid)red[tile][r]=sums[r];
@@ -1745,7 +1765,7 @@ __device__ __forceinline__ void lane_chain_q8_lane_ring(const float* normalized,
 template <unsigned OutputsPerWave,unsigned Prefetch,bool Q8Inject=false,bool LaneX=false,unsigned Ring=0U>
 __global__ __launch_bounds__(32) void lane_chain_hyper_projection_kernel(const float* normalized,const void* down,const void* inject_weights,
     unsigned width,unsigned streams,unsigned rank,float* low,float* injection,unsigned low_blocks){
-    static_assert(OutputsPerWave==8 || OutputsPerWave==16 || OutputsPerWave==32);
+    static_assert(OutputsPerWave==4 || OutputsPerWave==8 || OutputsPerWave==16 || OutputsPerWave==32);
     static_assert(Prefetch==1 || Prefetch==2); // P4 needs 272 packed dwords alone.
     static_assert(!LaneX || Q8Inject, "the lane-x form is the all-Q8_0 binding");
     const unsigned lane=threadIdx.x,row=blockIdx.y;
@@ -1910,17 +1930,25 @@ __global__ void q8_batched_hyper_output_kernel(
 // before their stores, all unconditionally: an offset past the tile is clamped to its last 16 bytes, so it
 // re-reads and re-writes the same data (a guarded store would let the compiler sink its load behind the branch).
 // Same bytes, same LDS image.
-template<unsigned Depth=8U>
+template<unsigned Depth=8U, bool TightQ8=false>
 __device__ __forceinline__ void stage_tile16(unsigned char* __restrict__ stage,const unsigned char* __restrict__ source,std::uint64_t bytes,unsigned lane){
-    for(std::uint64_t base=static_cast<std::uint64_t>(lane)*16U;base<bytes;base+=512ULL*Depth){
+    using Tight = core::q8_c1::HcUpStage;
+    static_assert(!TightQ8 || Depth == Tight::depth);
+    const auto full_bytes = TightQ8 ? Tight::offset(0U, Tight::words - 1U) : bytes;
+    for(std::uint64_t base=static_cast<std::uint64_t>(lane)*16U;base<full_bytes;base+=512ULL*Depth){
         uint4 v[Depth];
 #pragma unroll
         for(unsigned d=0;d<Depth;++d)
-            v[d]=*reinterpret_cast<const uint4*>(source+std::min<std::uint64_t>(base+512ULL*d,bytes-16U));
+            v[d]=*reinterpret_cast<const uint4*>(source+(TightQ8 ? base+512ULL*d : std::min<std::uint64_t>(base+512ULL*d,bytes-16U)));
         // Keep the scheduler from interleaving each store right behind its load (it reuses one register quad).
         __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
-        for(unsigned d=0;d<Depth;++d) *reinterpret_cast<uint4*>(stage+std::min<std::uint64_t>(base+512ULL*d,bytes-16U))=v[d];
+        for(unsigned d=0;d<Depth;++d)
+            *reinterpret_cast<uint4*>(stage+(TightQ8 ? base+512ULL*d : std::min<std::uint64_t>(base+512ULL*d,bytes-16U)))=v[d];
+    }
+    if constexpr (TightQ8) {
+        const auto tail = Tight::offset(lane, Tight::words - 1U);
+        *reinterpret_cast<uint4*>(stage + tail) = *reinterpret_cast<const uint4*>(source + tail);
     }
 }
 
@@ -1931,7 +1959,7 @@ template <bool Q6>
 __device__ __forceinline__ float lane_chain_scale(const unsigned char* row, std::uint32_t rank, std::uint32_t block);
 template <bool Q6>
 __device__ __forceinline__ std::uint64_t lane_chain_codes(const unsigned char* row, std::uint32_t rank, std::uint32_t block, std::uint32_t g);
-template <typename Storage, bool Q6 = false>
+template <typename Storage, bool Q6 = false, bool TightQ8 = false>
 __global__ void lane_chain_hyper_output_kernel(const float* normalized,const float* low,const void* up,
     std::uint32_t hidden,std::uint32_t streams,std::uint32_t rank,Storage* output,float* router_copy,const std::uint32_t* halt, bool loads_ahead){
     if(mtp_stage_halted(halt))return;
@@ -1958,7 +1986,8 @@ __global__ void lane_chain_hyper_output_kernel(const float* normalized,const flo
             low_reg[b]=32U*b<rank?low[row*rank+LowRegs::loaded(lane,b)]:0.0F;
         own_normalized=normalized[row*static_cast<std::uint64_t>(hidden)*streams+static_cast<std::uint64_t>(stream)*hidden+first+lane];
     }
-    stage_tile16(stage,source,tile_bytes,lane);
+    static_assert(!Q6 || !TightQ8);
+    stage_tile16<8U, TightQ8>(stage,source,tile_bytes,lane);
     __syncthreads();
     float gate=0.0F;
     if(ahead){
@@ -4550,6 +4579,27 @@ void launch_typed(
                                     return;
                                 }
                             }
+                            if constexpr (std::is_same_v<Acc, float>) {
+                                namespace c1 = core::q8_c1;
+                                // Keep the admitted FP32 split-K identity: only the load and
+                                // number of independent output chains per CTA change.
+                                if (context.logical_rows == 1U && !q4 && !q6 && c1::hc_enabled() &&
+                                    c1::wide_rows(width, down_runtime.address) &&
+                                    (!q8_injection || c1::wide_rows(width, inject_runtime->address))) {
+                                    constexpr auto r = c1::hc_split_rows;
+                                    const auto low_groups = c1::blocks_for(config.lowrank, r);
+                                    const auto groups = low_groups + (injection_output ? c1::blocks_for(config.hc_count, r) : 0U);
+                                    const auto enqueue = [&]<unsigned InjectKind>() {
+                                        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(splitk_hyper_projection_kernel<r,float,false,false,G,InjectKind,true>),
+                                            dim3(groups), dim3(512U), 0, hip_execution_stream(), normalized, original,
+                                            static_cast<unsigned>(width), config.hc_count, config.lowrank, low,
+                                            inject_weights, injection_rows, low_groups, nullptr);
+                                    };
+                                    if (q8_injection) enqueue.template operator()<8U>();
+                                    else enqueue.template operator()<0U>();
+                                    return;
+                                }
+                            }
                             if (q8_injection) {
                                 if constexpr (std::is_same_v<Acc, float>)
                                     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(splitk_hyper_projection_kernel<outputs,float,false,false,G,8U>),
@@ -4615,11 +4665,31 @@ void launch_typed(
                         // overflowed the instruction cache: plain EXACT decode +3.5 %, allin56 g29 ticket).
                         using RingGeo = ::strix::core::hc::LaneChainRing<chains, 32U>;
                         static const bool ring = strix::envcfg::flag("STRIX_HC_LANE_RING", false);
+                        namespace c1 = core::q8_c1;
+                        const auto* down = reinterpret_cast<const void*>(down_runtime.address);
                         if (ring && q8_injection && reinterpret_cast<std::uintptr_t>(normalized) % 16U == 0U && RingGeo::admits(width))
                             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lane_chain_hyper_projection_kernel<chains, 2U, true, true, RingGeo::depth>),
                                 grid, dim3(32U), 0, hip_execution_stream(), normalized,
                                 reinterpret_cast<const void*>(down_runtime.address), inject_weights,
                                 static_cast<unsigned>(width), config.hc_count, config.lowrank, low, injection, low_waves);
+                        else if (context.logical_rows == 1U && c1::hc_enabled() &&
+                                 c1::wide_rows(width, down_runtime.address) &&
+                                 (!q8_injection || c1::wide_rows(width, inject_runtime->address))) {
+                            constexpr unsigned r = c1::hc_ordered_rows;
+                            const auto low_groups = c1::blocks_for(config.lowrank, r);
+                            const auto groups = low_groups + (injection ? c1::blocks_for(config.hc_count, r) : 0U);
+                            const auto enqueue = [&]<bool Q8Inject, bool LaneX>() {
+                                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lane_chain_hyper_projection_kernel<r,2U,Q8Inject,LaneX>),
+                                    dim3(groups), dim3(32U), 0, hip_execution_stream(), normalized, down, inject_weights,
+                                    static_cast<unsigned>(width), config.hc_count, config.lowrank, low, injection, low_groups);
+                            };
+                            if (q8_injection && reinterpret_cast<std::uintptr_t>(normalized) % 16U == 0U)
+                                enqueue.template operator()<true, true>();
+                            else if (q8_injection)
+                                enqueue.template operator()<true, false>();
+                            else
+                                enqueue.template operator()<false, false>();
+                        }
                         else if (q8_injection && reinterpret_cast<std::uintptr_t>(normalized) % 16U == 0U)
                             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lane_chain_hyper_projection_kernel<chains, 2U, true, true>),
                                 grid, dim3(32U), 0, hip_execution_stream(), normalized,
@@ -4693,6 +4763,13 @@ void launch_typed(
                         dim3(config.hidden_size/32U,context.logical_rows),dim3(32U*config.hc_count),
                         static_cast<std::size_t>(lane_chain_hyper_output_lds(config.hc_count,config.lowrank)),hip_execution_stream(),
                         normalized,low,reinterpret_cast<const void*>(q6_up->base),config.hidden_size,config.hc_count,config.lowrank,reinterpret_cast<Storage*>(output.address),router_copy, nullptr, hc_loads_ahead_enabled());
+                    else if (context.logical_rows == 1U && core::q8_c1::hc_enabled() &&
+                             config.lowrank == core::q8_c1::HcUpStage::rank &&
+                             core::q8_c1::wide_rows(config.lowrank, up_runtime.address))
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lane_chain_hyper_output_kernel<Storage,false,true>),
+                        dim3(config.hidden_size/32U),dim3(32U*config.hc_count),
+                        static_cast<std::size_t>(lane_chain_hyper_output_lds(config.hc_count,config.lowrank)),hip_execution_stream(),
+                        normalized,low,reinterpret_cast<const void*>(up_runtime.address),config.hidden_size,config.hc_count,config.lowrank,reinterpret_cast<Storage*>(output.address),router_copy, nullptr, hc_loads_ahead_enabled());
                     else
                     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lane_chain_hyper_output_kernel<Storage>),
                         dim3(config.hidden_size/32U,context.logical_rows),dim3(32U*config.hc_count),

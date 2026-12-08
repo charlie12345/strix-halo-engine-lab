@@ -12,6 +12,7 @@
 #include "core/row_layout.hpp"
 #include "core/ordered_reduce.hpp"
 #include "strix/hip_qwen_dpp_reduce.hpp"
+#include "core/hip_q8_c1_gemv.hpp"
 #include "strix/moe_q4k_a8_contract.hpp"
 #include "strix/spec/mtp/hip_mtp_fast_draft.hpp"
 #include "strix/moe/shared_down_narrow.hpp"
@@ -635,15 +636,29 @@ __global__ void shared_q8_virtual_projection_kernel(const Input* input,const voi
     if constexpr(SplitRows){if(row>=split){row_weights=weights_hi;weight_row=row-split;}}else{(void)weights_hi;(void)split;}
     const float sum=shared_q8_virtual256_dot<Input,Prefetch>(input,row_weights,width,weight_row);if((threadIdx.x&31U)==0)output[row]=sum;
 }
-template<typename Output,bool Prefetch,unsigned RowsPerBlock>
+template<typename Output,bool Prefetch,unsigned RowsPerBlock,bool Paired=false,bool SplitOne=false>
 __global__ void shared_q8_virtual_down_kernel(const float* input,const float* shared_gate,const void* weights,std::uint32_t width,std::uint32_t outputs,Output* output){
-    const auto row=static_cast<std::uint32_t>(blockIdx.x)*RowsPerBlock+threadIdx.x/32U;if(row>=outputs)return;
-    const float sum=shared_q8_virtual256_dot<float,Prefetch>(input,weights,width,row);if((threadIdx.x&31U)==0){
+    const auto store = [=](unsigned row, float sum) {
         // Match the legacy emitted multiply: gate src0, reduction src1.
         // Both operands may be NaNs, so commuting them can change payload bits.
         float gated;
         asm volatile("v_mul_f32 %0, %1, %2" : "=v"(gated) : "v"(*shared_gate), "v"(sum));
         store_activation(&output[row],gated);
+    };
+    if constexpr (Paired || SplitOne) {
+        namespace c1 = core::q8_c1;
+        const auto decode = [](const float* value) { return load_activation(value); };
+        const auto add = [](float lower, float upper) { return shared_q8_legacy_tree_add(lower, upper); };
+        if constexpr (SplitOne) {
+            static_assert(Prefetch && RowsPerBlock == c1::split_waves && !Paired);
+            c1::split_one(input, weights, width, decode, add, store);
+        } else {
+            c1::paired_rows<RowsPerBlock>(input, weights, width, outputs, decode, add, store);
+        }
+    } else {
+        const auto row=static_cast<std::uint32_t>(blockIdx.x)*RowsPerBlock+threadIdx.x/32U;if(row>=outputs)return;
+        const float sum=shared_q8_virtual256_dot<float,Prefetch>(input,weights,width,row);
+        if((threadIdx.x&31U)==0) store(row, sum);
     }
 }
 
@@ -842,7 +857,21 @@ void launch_virtual_projection_rows(std::uint32_t rows,const Input* input,const 
     check_hip(hipGetLastError(),"HIP shared fused gate/up launch");
 }
 template<typename Output>
-void launch_virtual_down_rows(std::uint32_t rows,const float* input,const float* gate,const void* weights,std::uint32_t width,std::uint32_t outputs,Output* output,hipStream_t stream){
+void launch_virtual_down_rows(std::uint32_t rows,const float* input,const float* gate,const void* weights,std::uint32_t width,std::uint32_t outputs,Output* output,hipStream_t stream,bool allow_candidate=true){
+    namespace c1 = core::q8_c1;
+    if (allow_candidate && c1::shared_down_enabled() && c1::wide_rows(width, reinterpret_cast<std::uintptr_t>(weights)) &&
+        reinterpret_cast<std::uintptr_t>(input) % 16U == 0U) {
+        constexpr unsigned waves = 4U;
+        if (outputs == 1U) {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_down_kernel<Output,true,c1::split_waves,false,true>),
+                dim3(1U),dim3(c1::lanes*c1::split_waves),0,stream,input,gate,weights,width,outputs,output);
+        } else {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_down_kernel<Output,true,waves,true>),
+                dim3(c1::blocks_for(outputs,waves*c1::rows_per_wave)),dim3(c1::lanes*waves),0,stream,input,gate,weights,width,outputs,output);
+        }
+        check_hip(hipGetLastError(),"HIP shared C1 Q8 down launch");
+        return;
+    }
     const dim3 grid(shared_expert_fused::blocks_for(outputs,rows));
     switch(rows){
     case 8U: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_down_kernel<Output,true,8>),grid,dim3(256),0,stream,input,gate,weights,width,outputs,output); break;
@@ -1276,7 +1305,7 @@ void shared_projection_probe_typed(HipSharedQ8WeightProjectionRole role,HipShare
     }else{const auto* in=reinterpret_cast<const float*>(input.address);auto* out=reinterpret_cast<Storage*>(output.address);
         if(mode==HipSharedQ8WeightProjectionMode::legacy256)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_projection_kernel<Storage,WeightKind::q8_0>),dim3(outputs),dim3(256),0,stream,in,g,w,width,outputs,out,nullptr);
         else if(mode==HipSharedQ8WeightProjectionMode::virtual256)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_down_kernel<Storage,false,1>),dim3(outputs),dim3(32),0,stream,in,g,w,width,outputs,out);
-        else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_down_kernel<Storage,true,8>),dim3(outputs/8U+(outputs%8U!=0U)),dim3(256),0,stream,in,g,w,width,outputs,out);
+        else launch_virtual_down_rows<Storage>(8U,in,g,w,width,outputs,out,stream);
     }
 }
 }
@@ -3097,7 +3126,7 @@ std::uint64_t shared_fused_gateup_identity_probe_typed(std::uint32_t hidden, std
     auto* new_dn = static_cast<Input*>(alloc(hidden * sizeof(Input)));
     launch_virtual_projection_rows<Input, false>(8U, dx, dg, hidden, intermediate, old_gu, nullptr, 0U, stream);
     launch_virtual_projection_rows<Input, false>(8U, dx, du, hidden, intermediate, old_gu + intermediate, nullptr, 0U, stream);
-    launch_virtual_down_rows<Input>(8U, da, dsg, dd, intermediate, hidden, old_dn, stream);
+    launch_virtual_down_rows<Input>(8U, da, dsg, dd, intermediate, hidden, old_dn, stream,false);
     const auto rows = 2U * intermediate;
     launch_virtual_projection_rows<Input, true>(shared_expert_fused::rows_per_block(rows), dx, dg, hidden, rows, new_gu, du, intermediate, stream);
     launch_virtual_down_rows<Input>(shared_expert_fused::rows_per_block(hidden), da, dsg, dd, intermediate, hidden, new_dn, stream);

@@ -44,6 +44,10 @@ SITE_TIERS = {
     "STRIX_MTP_SERIAL_SCRATCH_POOL": "exact",
     # tests/hip_q8_rows_projection_tests.hip shared_down_short_k_fixture: the K=512 rows schedule equals the generic one.
     "STRIX_Q8_ROWS_SHORT_K": "exact",
+    # C1 schedule candidates preserve the bound projection's reduction order.
+    "STRIX_Q8_C1_HEAD": "exact",
+    "STRIX_Q8_C1_HC": "exact",
+    "STRIX_Q8_C1_SHARED_DOWN": "exact",
     # docs/engine/scheduling/multi-request-cohort.md: merged QSA part 2 is bitwise equal.
     "STRIX_COHORT_QSA2_MERGED": "exact",
     "STRIX_COHORT_EXACT_WEIGHT_REUSE": "exact",

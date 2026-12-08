@@ -2,7 +2,7 @@
 # GLM pair decode: arms interleaved per round (A B A B ...), one load per arm and round, greedy decode after a prompt.
 #
 #   scripts/bench/common/ticket.sh OUT glm/decode-pair --bin BIN --model MODEL_DIR --prompt P.u32
-#       [--arm 'NAME|ARGS|ENV' ...] [--rounds 2] [--decode 128] [--capacity 8448] [--max-rows 8192]
+#       [--arm 'NAME|ARGS|ENV' ...] [--rounds 2] [--decode 128] [--capacity 8448] [--max-rows N]
 #
 #   BIN   strix-glm5-rank; prompt: little-endian uint32 ids (common/prompt_ids.py --format u32 with the model's
 #         tokenizer.json); a comma list runs every prompt in the same load (prefill, then the decode), so
@@ -18,7 +18,7 @@ set -u
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=scripts/bench/common/runlib.sh
 source "$here/../common/runlib.sh"
-bin='' model='' prompt='' arms=() rounds=2 decode=128 cap=8448 rows=8192 pbin='' pmodel='' pprompt=''
+bin='' model='' prompt='' arms=() rounds=2 decode=128 cap=8448 rows='' pbin='' pmodel='' pprompt=''
 pair_env=${GLM_PAIR_ENV:-STRIX_DIST_USB4_TIMEOUT_MS=120000 STRIX_DIST_WAIT_TIMEOUT_MS=120000 HSA_DISABLE_FRAGMENT_ALLOCATOR=1}
 while (($#)); do
     case $1 in
@@ -51,7 +51,9 @@ for ((r = 0; r < rounds; r++)); do
         kit_fits 60 || { echo "== $tag SKIP (left $(kit_left) s)"; continue; }
         export KIT_TAG=$tag KIT_ARM=$name KIT_ROUND=$r KIT_TOKENS=$decode KIT_EXPECTED=$nprompts
         export KIT_RECEIPT_ARGS='--family glm-decode'
-        base=(--world 2 --transport usb4-auto --slots 1 --capacity "$cap" --max-rows "$rows" --decode "$decode")
+        # --max-rows only when given: the engine default sizes the prefill path for the product (a larger chunk path
+        # plus the load-time margin may not fit beside the weights, e.g. fast_i4 at 8192 rows).
+        base=(--world 2 --transport usb4-auto --slots 1 --capacity "$cap" --decode "$decode" ${rows:+--max-rows "$rows"})
         p1=(env "${PE[@]}" "${E[@]}" "$pbin" "$pmodel" --rank 1 "${base[@]}" --prompt "$pprompt" "${A[@]}")
         p0=(env "${PE[@]}" "${E[@]}" "$bin" "$model" --rank 0 "${base[@]}" --prompt "$prompt" "${A[@]}")
         echo "#### $tag args[$args] env[$envs] t+$(($(date +%s) - KIT_T0))s"

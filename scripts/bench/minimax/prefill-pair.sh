@@ -56,7 +56,9 @@ for ((r = 0; r < rounds; r++)); do
         p0=(env "${PE[@]}" "${q[@]}" "${E[@]}" "$bin" "$model" 0 usb4-auto "$out/$tag-r0/w"
             --slots 1 --capacity "$cap" --max-rows "$rows" "${SA[@]}" "${A[@]}")
         echo "#### $tag args[$args] env[$envs] t+$(($(date +%s) - KIT_T0))s"
-        kit_pair_arm "$out/$tag" "$(($(kit_left) - 3))" 'rank 1|what\(\)' p1 p0
+        # Rank 1 prints its first 'rank 1' line only once the transport to rank 0 is up: its early kv / strix-kv line
+        # is the ready signal (rank 0 must start before rank 1 can connect).
+        kit_pair_arm "$out/$tag" "$(($(kit_left) - 3))" '^kv=|^strix-kv:|rank 1|what\(\)' p1 p0
         grep -a -h -E '^rank 0 [^ ]+: (prompt|decode|tokens fnv)|IU4|fast_i4' "$out/$tag-r0/stdout" "$out/$tag-r0/stderr" 2>/dev/null |
             cut -c1-200 | sed "s|^|== $tag |" | head -12
         sleep "${KIT_SETTLE_S:-2}"

@@ -114,12 +114,14 @@ struct PrefixCacheCheckpoint {
 // covered tokens must stay fixed until the caller clears the chain.
 void extend_prefix_cache_block_digests(std::vector<ModelContentIdentity>& digests, const ModelContentIdentity& identity,
     std::span<const std::uint32_t> tokens, std::uint32_t block_rows, std::uint64_t max_blocks);
-// Why a lookup that found no checkpoint passed over a stored disk candidate for lack of resources (the longest such
-// candidate; set only on a miss). The caller names it in the request's receipt instead of a generic miss.
+// Why a lookup passed over a stored disk candidate (the longest such candidate). Set on a miss and on a shorter hit,
+// so the caller names why the request restored nothing or less instead of reporting a generic miss.
 enum class PrefixLookupMiss : unsigned char {
     none,
     disk_headroom, // the memory guard refused the read's payload (legacy disk tier)
-    disk_budget,   // the read's credit or host reservation did not fit the cache budget
+    disk_budget,   // the read's size, credit or host reservation did not fit the cache budget
+    disk_read_failed,       // the stored files could not be read or did not verify
+    disk_allocation_failed, // the pinned host allocation for the read failed
 };
 // The part of a longest-prefix lookup that depends only on the prompt (PrefixStateCache::prepare_lookup).
 // It holds no cache state and no lease: a hit is decided, verified against the stored tokens and accounted
@@ -160,6 +162,15 @@ public:
 class PrefixCacheAllocationFailure : public std::runtime_error {
 public:
     PrefixCacheAllocationFailure() : std::runtime_error("prefix state cache pinned host allocation failed") {}
+protected:
+    explicit PrefixCacheAllocationFailure(const char* what) : std::runtime_error(what) {}
+};
+
+// The legacy physical headroom guard refused an allocation before it was attempted. Recoverable: the caller names
+// the refusal and continues without the checkpoint (a genuine allocation failure keeps its own contract).
+class PrefixCacheHeadroomRefusal : public PrefixCacheAllocationFailure {
+public:
+    PrefixCacheHeadroomRefusal() : PrefixCacheAllocationFailure("prefix state cache memory guard refused the allocation") {}
 };
 
 // Namespace the bound payload contract before using any token digests. The
@@ -309,9 +320,16 @@ enum class PrefixCertificateDecline : std::size_t {
     prefix_capture_unfenced,
     prefix_disk_headroom,
     prefix_disk_budget,
+    // Appended (indices above are stable): every remaining refusal of a selected checkpoint or a stored candidate.
+    prefix_capture_headroom,
+    prefix_capture_writer_tripwire,
+    prefix_capture_frontier_incomplete,
+    prefix_capture_boundary_uncertified,
+    prefix_disk_read_failed,
+    prefix_disk_allocation_failed,
 };
 
-inline constexpr std::array<std::string_view,35> prefix_certificate_decline_names{
+inline constexpr std::array<std::string_view,41> prefix_certificate_decline_names{
     "serial-async-capture-unsupported",
     "serial-lookup-disabled-or-short",
     "serial-certificate-missing-or-incompatible",
@@ -347,8 +365,14 @@ inline constexpr std::array<std::string_view,35> prefix_certificate_decline_name
     "prefix-capture-unfenced",
     "prefix-disk-headroom",
     "prefix-disk-budget",
+    "prefix-capture-headroom",
+    "prefix-capture-writer-tripwire",
+    "prefix-capture-frontier-incomplete",
+    "prefix-capture-boundary-uncertified",
+    "prefix-disk-read-failed",
+    "prefix-disk-allocation-failed",
 };
-static_assert(static_cast<std::size_t>(PrefixCertificateDecline::prefix_disk_budget) + 1U ==
+static_assert(static_cast<std::size_t>(PrefixCertificateDecline::prefix_disk_allocation_failed) + 1U ==
     prefix_certificate_decline_names.size(), "every certificate decline has exactly one name");
 struct PrefixStateCacheStats {
     // Generic RAM gauges are distinct from the historical pinned-host gauges.

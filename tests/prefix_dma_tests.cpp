@@ -87,6 +87,7 @@ extern "C" hipError_t hipHostFree(void* p) {return hipFree(p);}
 extern "C" const char* hipGetErrorString(hipError_t) { return "injected HIP failure"; }
 
 void async_snapshot_tests();
+void named_capture_refusal_tests();
 void batch_snapshot_tests();
 void cancelled_checkpoint_retry_tests();
 void cohort_restore_tests();
@@ -467,6 +468,65 @@ void prefix_dma_tests() {
             queued = false;
         }
     }
+    // cx-revcache8: a legacy capture refused by the memory guard after its first copy was queued completes the
+    // request without the checkpoint (named) once the drain is proven; a failed drain stays fatal and quarantines.
+    for (const auto failure : {hipSuccess, hipErrorUnknown}) {
+        queued = freed_pending = allocation_failure = false; calls = 0;
+        drain_error = failure; copy_error = hipSuccess;
+        const auto before = PrefixDmaQuarantine::count.load();
+        PrefixStateCachePolicy legacy_policy{4096, {}, 0};
+        legacy_policy.legacy = true;
+        auto store = std::make_shared<PrefixStateCache>(legacy_policy, [](std::uint64_t n) {
+            return PrefixCacheBuffer{std::shared_ptr<std::byte>(new std::byte[n ? n : 1]{}, [](std::byte* p) {
+                if (queued) freed_pending = true;
+                delete[] p;
+            }), n};
+        });
+        unsigned guarded = 0;
+        store->set_allocation_guard([&](std::uint64_t) { return ++guarded < 2U; }); // rows pass, fixed state refused
+        SerialSessionStateLayout layout; layout.layout_identity = 1; layout.context_tokens = 2;
+        SessionStateMemoryBinding memory; memory.layout_identity = 1;
+        HipPrefixStateCacheSession capture(store, id, 1, 1, ModelContract{}, layout, memory);
+        capture.add_rows(1, 1, 0); capture.add_fixed_device(1, 1);
+        SerialSessionContext session; session.next_position = session.committed_tokens = 1; session.state_layout_identity = 1;
+        const auto copies_before = copies;
+        bool threw = false;
+        try { capture.after_block(session, std::vector<std::uint32_t>{1, 2}); }
+        catch (const std::exception&) { threw = true; }
+        require(copies > copies_before && guarded == 2U, "legacy headroom refusal arrives after a queued row copy");
+        require(threw == (failure != hipSuccess), "legacy headroom refusal continues generation; a failed drain stays fatal");
+        require(!freed_pending, "headroom refusal frees no unresolved DMA destination");
+        require(PrefixDmaQuarantine::count.load() == before + (failure == hipSuccess ? 0U : 1U), "headroom quarantine count");
+        require(store->counters().inserted == 0 && store->counters().capture_skips_headroom == 1, "headroom refusal publishes nothing");
+        if (failure == hipSuccess) {
+            require(capture.request().capture_refusal == "prefix-capture-headroom" && capture.request().refusal.empty(),
+                "a legacy headroom refusal is a named capture refusal");
+            // Nothing was stored: the next lookup is a plain miss without state writes, as with the cache off.
+            SerialSessionContext fresh; fresh.state_layout_identity = 1;
+            require(capture.begin_request(fresh, std::vector<std::uint32_t>{1, 2}) == 0 && fresh.next_position == 0,
+                "nothing was stored by the refused capture");
+        }
+        queued = false; drain_error = hipSuccess;
+    }
+    {
+        // A selected synchronous boundary whose state is not certifiable is named, not silently skipped.
+        queued = freed_pending = allocation_failure = false; calls = 0;
+        auto store = std::make_shared<PrefixStateCache>(PrefixStateCachePolicy{4096, {}, 0}, [](std::uint64_t n) {
+            return PrefixCacheBuffer{std::shared_ptr<std::byte>(new std::byte[n ? n : 1]{}, std::default_delete<std::byte[]>()), n};
+        });
+        SerialSessionStateLayout layout; layout.layout_identity = 1; layout.context_tokens = 2;
+        SessionStateMemoryBinding memory; memory.layout_identity = 1;
+        HipPrefixStateCacheSession capture(store, id, 1, 1, ModelContract{}, layout, memory);
+        capture.add_rows(1, 1, 0); capture.add_fixed_device(1, 1);
+        SerialSessionContext session; session.next_position = session.committed_tokens = 1; session.state_layout_identity = 1;
+        session.arithmetic_lineage.tainted = true;
+        const auto copies_before = copies;
+        capture.after_block(session, std::vector<std::uint32_t>{1, 2});
+        require(copies == copies_before && store->counters().inserted == 0 &&
+            capture.request().capture_refusal == "prefix-capture-boundary-uncertified",
+            "an uncertified selected synchronous boundary is a named capture refusal");
+        queued = false;
+    }
     for (const auto failure : {hipErrorOutOfMemory, hipErrorUnknown}) {
         for (const bool fail_copy : {false, true}) {
             queued = freed_pending = allocation_failure = false; calls = 0;
@@ -677,6 +737,7 @@ void prefix_dma_tests() {
     }
 
     async_snapshot_tests();
+    named_capture_refusal_tests();
     split_snapshot_tests();
     batch_snapshot_tests();
     cancelled_checkpoint_retry_tests();
@@ -730,7 +791,6 @@ void async_snapshot_tests() {
         require(!adapter->try_prepare_capture(session,tokens,producer,true,ordered) && operations.empty(),"no-store skips before any submission");
         require(store->counters().snapshot_preparations==0,"no-store does not prepare a snapshot");
         adapter->set_retention(true);
-        require(!adapter->try_prepare_capture(session,tokens,producer,false,ordered),"failed target validation skips");
         if(scenario==0) {
             const auto foreign=reinterpret_cast<hipStream_t>(4);
             for(const auto unsafe:{PrefixCaptureOrder{},PrefixCaptureOrder{foreign,predictor,predictor},
@@ -2001,6 +2061,9 @@ void batch_snapshot_tests() {
         require(!PrefixAsyncCapture::slot && store->counters().inserted==(poisoned?0U:1U),"sticky tripwire prevents publication and retires");
         require(store->counters().capture_skips_tripwire==(poisoned?1U:0U) && waits==before_waits,"tripwire is once-only and never waits");
         require(store->counters().staging_bytes==0,"tripwire retirement releases staging accounting");
+        // cx-revcache8: the writer tripwire withdraws the selected checkpoint by name.
+        require(adapter.request().capture_refusal==(poisoned?"prefix-capture-writer-tripwire":""),
+            "a tripwire-withdrawn selected checkpoint is a named capture refusal");
         if(poisoned) {
             const auto chain=d->row_chain.lock();
             require(chain && chain->empty(),"poisoned snapshot cannot publish private row segments");
@@ -2174,6 +2237,9 @@ void split_snapshot_tests() {
                 if(scenario==4) session.next_position=4;
                 require(!cache.complete_target_capture(d,session,scenario==4,predictor),
                     "post-prime incomplete frontier or changed boundary refuses capture");
+                require(cache.request().capture_refusal==
+                    (scenario==4?"prefix-capture-boundary-uncertified":"prefix-capture-frontier-incomplete"),
+                    "a withdrawn split checkpoint is a named capture refusal");
             }
             if(scenario>=2 && scenario<=4) {
                 pump(d->download);PrefixAsyncCapture::reap();d.reset();
@@ -2218,4 +2284,96 @@ void split_snapshot_tests() {
         require(waits==before_waits,"split completion adds no host wait");
     }
     snapshot_shim=false;operations.clear();
+}
+
+// cx-revcache8: every refusal of a selected asynchronous checkpoint is named on its request. One fresh adapter per
+// case, because the first capture refusal of a request wins.
+void named_capture_refusal_tests() {
+    using namespace strix;
+    using namespace strix::decode_cli;
+    const bool shim=snapshot_shim;
+    snapshot_shim=true;queued=false;drain_error=copy_error=hipSuccess;allocation_failure=stream_failure=false;
+    const auto producer=reinterpret_cast<hipStream_t>(2), predictor=reinterpret_cast<hipStream_t>(3);
+    const PrefixCaptureOrder ordered{producer,predictor,predictor};
+    const auto id=sha256_bytes(std::as_bytes(std::span("named-refusal",13)));
+    const std::vector<std::uint32_t> tokens(8,1);
+    std::array<std::byte,8> target{},mtp{}; std::byte fixed{31},held{41};
+    SerialSessionStateLayout layout;layout.layout_identity=1;layout.context_tokens=8;
+    SessionStateMemoryBinding memory;memory.layout_identity=1;
+    std::shared_ptr<PrefixStateCache> store;
+    const auto make=[&](bool pool) {
+        operations.clear();
+        store=std::make_shared<PrefixStateCache>(PrefixStateCachePolicy{8192,{},0},[](std::uint64_t n) {
+            return PrefixCacheBuffer{std::shared_ptr<std::byte>(new std::byte[n]{},std::default_delete<std::byte[]>()),n};
+        });
+        auto adapter=std::make_unique<HipPrefixStateCacheSession>(store,id,2,2,ModelContract{},layout,memory);
+        adapter->add_rows(reinterpret_cast<std::uintptr_t>(target.data()),1,0);
+        adapter->add_rows(reinterpret_cast<std::uintptr_t>(mtp.data()),1,1);
+        adapter->add_fixed_device(reinterpret_cast<std::uintptr_t>(&fixed),1);
+        adapter->add_fixed_device(reinterpret_cast<std::uintptr_t>(&held),1,"mtp.held");
+        QwenTiledPlanConfig config;config.rows=2;config.block={2,QwenPlanOutput::terminal};
+        config.block.execution=1;config.block.kernel=2;config.priming=255;
+        adapter->set_plan(config,8,true);
+        if(pool) adapter->attach_capture_pool(true);
+        return adapter;
+    };
+    SerialSessionContext session;session.state_layout_identity=1;
+    session.next_position=session.committed_tokens=2;
+    session.arithmetic_lineage=prepare_prefill_chunk_lineage(session.arithmetic_lineage,0,2,1,2,1);
+    {
+        // Producer completion pending at a selected boundary: the target state is not valid yet.
+        auto adapter=make(true);
+        require(!adapter->try_prepare_capture(session,tokens,producer,false,ordered) && operations.empty(),
+            "failed target validation skips");
+        require(adapter->request().capture_refusal=="prefix-capture-frontier-incomplete" && adapter->request().refusal.empty(),
+            "an invalid target at a selected boundary is a named capture refusal");
+    }
+    {
+        // The session is not at the boundary it reports (uncommitted rows).
+        auto adapter=make(true);
+        auto moved=session;moved.committed_tokens=1;
+        require(!adapter->try_prepare_capture(moved,tokens,producer,true,ordered) && operations.empty(),
+            "uncertified boundary skips before submission");
+        require(adapter->request().capture_refusal=="prefix-capture-boundary-uncertified",
+            "an uncertified selected boundary is a named capture refusal");
+    }
+    {
+        // No-store is a configuration, not a refusal.
+        auto adapter=make(true);
+        adapter->set_retention(false);
+        require(!adapter->try_prepare_capture(session,tokens,producer,false,ordered),"no-store skips");
+        adapter->decline_incomplete_capture(session,tokens,UINT64_MAX);
+        require(adapter->request().capture_refusal.empty(),"no-store names no capture refusal");
+        adapter->set_retention(true);
+        // The non-split tiled path does not offer an incomplete frontier for capture: named when selected.
+        adapter->decline_incomplete_capture(session,tokens,UINT64_MAX);
+        require(adapter->request().capture_refusal=="prefix-capture-frontier-incomplete" && operations.empty(),
+            "an incomplete frontier at a selected boundary is a named capture refusal");
+    }
+    {
+        // A boundary the store already holds loses nothing: no refusal is named.
+        auto adapter=make(true);
+        auto d=adapter->try_prepare_capture(session,tokens,producer,true,ordered);
+        require(bool(d),"snapshot prepared");
+        pump(producer);d->submit_predictor(predictor);pump(predictor);pump(d->download);
+        d->commit(true);PrefixAsyncCapture::reap();d.reset();
+        require(!PrefixAsyncCapture::slot && store->counters().inserted==1 && adapter->request().capture_refusal.empty(),
+            "selected checkpoint captured");
+        require(!adapter->try_prepare_capture(session,tokens,producer,false,ordered),"invalid target skips");
+        adapter->decline_incomplete_capture(session,tokens,UINT64_MAX);
+        require(adapter->request().capture_refusal.empty(),"an already stored checkpoint is not a refusal");
+    }
+    {
+        // Dynamic staging (no pool): a stream creation OOM before the first DMA is named, not only counted.
+        auto adapter=make(false);
+        stream_failure=true;
+        const auto failures=store->counters().capture_failures;
+        require(!adapter->try_prepare_capture(session,tokens,producer,true,ordered) && operations.empty(),
+            "stream OOM skips before submission");
+        stream_failure=false;
+        require(store->counters().capture_failures==failures+1 && !PrefixAsyncCapture::slot,"stream OOM counted, no slot held");
+        require(adapter->request().capture_refusal=="prefix-capture-allocation-failed",
+            "a stream creation OOM is a named capture refusal");
+    }
+    operations.clear();snapshot_shim=shim;
 }

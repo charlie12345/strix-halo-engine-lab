@@ -916,7 +916,7 @@ public:
                     PrefixAsyncCapture::reap();
                     capture_.reset();
                 }
-            }
+            } else tiled_.cache->decline_incomplete_capture(session_,cache_key(),n_-1U);
         }
         // Row-class checkpoint (the next turn resumes here, off the T grid): after this unit's predictor rows and
         // held row, before the final row's adoption.

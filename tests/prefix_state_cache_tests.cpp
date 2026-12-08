@@ -630,8 +630,11 @@ int main(int argc, char** argv) {
                 file.put('x');
             }
             strix::PrefixStateCache cache({1ULL << 20, dir, 0}, heap);
-            const auto hit = cache.find_longest(id, tokens, T, 17);
+            auto miss = strix::PrefixLookupMiss::none;
+            const auto hit = cache.find_longest(id, tokens, T, 17, true, {}, {}, &miss);
             require(hit && hit->position == 12 && cache.stats().disk_read_failures == 1, "corrupt checkpoint is skipped");
+            require(miss == strix::PrefixLookupMiss::disk_read_failed,
+                "a longer unreadable checkpoint is named when a shorter checkpoint wins");
         }
         {
             // Startup sweep: old temporaries and unreferenced segments go, referenced segments stay.
@@ -1181,9 +1184,18 @@ int main(int argc, char** argv) {
                       require(writer.insert(c),"shorter seed");
                   writer.flush(); }
                 strix::PrefixStateCache reader({320,shorter_dir,0},heap);
-                auto shorter=reader.find_longest(id,std::vector<std::uint32_t>{1,2,3,4,5,6,7,8},T,8,false);
+                auto miss=strix::PrefixLookupMiss::none;
+                auto shorter=reader.find_longest(id,std::vector<std::uint32_t>{1,2,3,4,5,6,7,8},T,8,false,{},{},&miss);
                 require(shorter && shorter->position==4 && reader.counters().budget_skips==1 &&
                     reader.counters().host_bytes==320,"oversized disk candidate falls back to shorter reserved payload");
+                require(miss==strix::PrefixLookupMiss::disk_budget,
+                    "a longer checkpoint above today's quota is named when a shorter checkpoint wins");
+                // Every stored candidate is above the quota: a named budget miss, never an ordinary miss.
+                strix::PrefixStateCache small({200,shorter_dir,0},heap);
+                miss=strix::PrefixLookupMiss::none;
+                require(!small.find_longest(id,std::vector<std::uint32_t>{1,2,3,4,5,6,7,8},T,8,false,{},{},&miss) &&
+                    miss==strix::PrefixLookupMiss::disk_budget && small.counters().budget_skips==2,
+                    "a checkpoint persisted under a larger quota is a named budget miss");
             }
             strix::PrefixStateCache disk({100,diskdir,0},heap);
             auto held=disk.find_longest(id,std::vector<std::uint32_t>{1},1,1);

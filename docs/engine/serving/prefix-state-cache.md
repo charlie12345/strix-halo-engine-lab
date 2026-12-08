@@ -805,18 +805,32 @@ in the request's `cache_refusal` and the cache's `certificate_declines` counters
 Service-mode admissions report `prefix-restore-disabled`. Missing/incompatible
 certificates, producer-plan mismatch, failed metadata preflight and unsupported
 continuations have separate named counters; a lookup without a matching candidate
-reports `prefix-no-compatible-checkpoint`. A stored disk candidate passed over for
-lack of resources is named instead: `prefix-disk-headroom` (the memory guard
-refused the read) or `prefix-disk-budget` (read credit or host reservation).
+reports `prefix-no-compatible-checkpoint`. A stored disk candidate that is passed
+over is named instead, both on a miss and when a shorter checkpoint wins (the
+request restores less): `prefix-disk-headroom` (the memory guard refused the
+read), `prefix-disk-budget` (the checkpoint's size, read credit or host
+reservation exceeds the current budget, for example a checkpoint persisted under a
+larger quota), `prefix-disk-read-failed` (the files could not be read or did not
+verify) or `prefix-disk-allocation-failed`. The longest refused candidate is named.
 A selected checkpoint the request does not capture is named in its own receipt
 field, `capture_refusal` (HTTP `strix.state_cache_capture_refusal`), first reason
 wins, without replacing the lookup refusal: `prefix-capture-staging-busy`,
 `prefix-capture-pool-poisoned`, `prefix-capture-staging-cap`,
 `prefix-capture-unfenced` (the next writer cannot be fenced, for example a
 cross-owner boundary that is not an eligible requested boundary),
-`prefix-capture-budget` and `prefix-capture-allocation-failed`. Each name also
-counts in `certificate_declines`. An unselected boundary only prefetches rows, so
-its skip is counted and is not a refusal. A completed certified snapshot remains
+`prefix-capture-budget` (also a publication the host budget refuses),
+`prefix-capture-allocation-failed` (pinned, staging, stream or event allocation),
+`prefix-capture-headroom` (the memory guard refused a synchronous capture
+allocation), `prefix-capture-writer-tripwire` (another writer reached the state
+before the snapshot read it), `prefix-capture-frontier-incomplete` (the target or
+predictor frontier was not complete at the boundary) and
+`prefix-capture-boundary-uncertified` (the session was not at a certifiable state
+for the boundary). Each name also counts in `certificate_declines`. The names are
+set without allocating. A capture refusal never fails the request: after a
+proven drain of the capture copies, generation continues without the checkpoint
+and produces the same tokens as with the cache off; only a failed drain is fatal.
+An unselected boundary only prefetches rows, and a boundary already stored loses
+nothing, so their skips are counted and are not refusals. A completed certified snapshot remains
 valid after its producer is cancelled; cancellation of a later unit does not
 invalidate the owned snapshot. Reuse still requires a certified consumer suffix.
 `tests/cancelled_prefix_retry_gpu_gate.py` checks a 4096 checkpoint surviving a

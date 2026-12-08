@@ -71,9 +71,12 @@ inline PrefixCacheBuffer hip_pinned_prefix_capture_buffer(std::uint64_t bytes) {
 }
 
 struct PrefixStateCacheRequestStats {
-    // refusal: why the request restored nothing or less (lookup / restore). capture_refusal: the first selected
-    // checkpoint of this request that was not captured (staging, pool, budget, allocation, fence), by name.
-    std::string refusal, capture_refusal;
+    // refusal: why the request restored nothing or less (lookup / restore); fresh_prefix_request_stats reserves it
+    // for the longest decline name, so naming a refusal does not allocate. capture_refusal: the first selected
+    // checkpoint of this request that was not captured, by name; it only views prefix_certificate_decline_names
+    // (static storage), so it is set without allocating from any failure path, the tripwire and the reaper included.
+    std::string refusal;
+    std::string_view capture_refusal;
     std::map<std::string,std::uint64_t> certificate_declines;
     std::uint64_t prompt_tokens = 0, restored_position = 0, captured_checkpoints = 0, captured_segment_bytes = 0;
     std::uint64_t captured_fixed_bytes = 0, restored_bytes = 0;
@@ -136,6 +139,32 @@ struct RtxStateImportFacts {
 
 // A failed drain cannot prove DMA quiescence. Preallocate ownership before
 // submitting copies, then link it into an intentionally never-destroyed owner.
+// The request receipt name of a refused stored disk candidate (none: no candidate was refused).
+inline std::optional<PrefixCertificateDecline> prefix_lookup_miss_decline(PrefixLookupMiss miss) noexcept {
+    switch(miss) {
+        case PrefixLookupMiss::none: return std::nullopt;
+        case PrefixLookupMiss::disk_headroom: return PrefixCertificateDecline::prefix_disk_headroom;
+        case PrefixLookupMiss::disk_budget: return PrefixCertificateDecline::prefix_disk_budget;
+        case PrefixLookupMiss::disk_read_failed: return PrefixCertificateDecline::prefix_disk_read_failed;
+        case PrefixLookupMiss::disk_allocation_failed: return PrefixCertificateDecline::prefix_disk_allocation_failed;
+    }
+    return std::nullopt;
+}
+// Counts a refusal of a selected checkpoint and names it on its request (first reason wins). Allocation-free.
+inline void name_prefix_capture_refusal(PrefixStateCache* store, PrefixStateCacheRequestStats* request,
+    PrefixCertificateDecline reason) noexcept {
+    if(store) store->record_certificate_decline(reason);
+    if(request && request->capture_refusal.empty())
+        request->capture_refusal=prefix_certificate_decline_names[static_cast<std::size_t>(reason)];
+}
+inline std::shared_ptr<PrefixStateCacheRequestStats> fresh_prefix_request_stats() {
+    auto stats=std::make_shared<PrefixStateCacheRequestStats>();
+    std::size_t longest=0;
+    for(const auto name:prefix_certificate_decline_names) longest=std::max(longest,name.size());
+    stats->refusal.reserve(longest);
+    return stats;
+}
+
 struct PrefixDmaQuarantine {
     std::shared_ptr<PrefixCacheCheckpoint> checkpoint;
     std::vector<std::shared_ptr<PrefixCacheSegment>> pending;
@@ -229,6 +258,9 @@ struct PrefixAsyncCapture : std::enable_shared_from_this<PrefixAsyncCapture> {
             return;
         }
         d->poisoned=true;d->store->record_tripwire_skip();
+        // A selected checkpoint is withdrawn here, so its request names why (an unselected prefetch only counts).
+        if(d->publish) name_prefix_capture_refusal(d->store.get(),d->request.lock().get(),
+            PrefixCertificateDecline::prefix_capture_writer_tripwire);
     }
     using RowChain=std::vector<std::shared_ptr<const PrefixCacheSegment>>;
     std::weak_ptr<RowChain> row_chain;
@@ -313,6 +345,9 @@ struct PrefixAsyncCapture : std::enable_shared_from_this<PrefixAsyncCapture> {
             if(d->publish) inserted=d->store->insert(d->checkpoint,&d->reservation);
             else d->store->record_row_prefetch();
             if(auto stats=d->request.lock()) {
+                // insert() refuses only for the host budget: the selected checkpoint is not published.
+                if(d->publish && !inserted)
+                    name_prefix_capture_refusal(d->store.get(),stats.get(),PrefixCertificateDecline::prefix_capture_budget);
                 stats->captured_segment_bytes+=d->row_bytes;
                 stats->captured_fixed_bytes+=d->checkpoint->fixed.bytes;
                 if(inserted) ++stats->captured_checkpoints;
@@ -785,13 +820,7 @@ public:
     // A selected checkpoint this request does not capture: the aggregate counter plus the request's own receipt
     // (capture_refusal, first reason wins; it never replaces the lookup/restore refusal). Allocation-free on failure.
     void capture_decline(PrefixCertificateDecline reason) noexcept {
-        if(store_) store_->record_certificate_decline(reason);
-        if(!request_->capture_refusal.empty()) return;
-        try {
-            request_->capture_refusal=prefix_certificate_decline_names[static_cast<std::size_t>(reason)];
-        } catch (...) {
-            // The aggregate counter above is allocation-free.
-        }
+        name_prefix_capture_refusal(store_.get(),request_.get(),reason);
     }
     [[nodiscard]] const std::optional<QwenPlanCursor>& continuation() const {return continuation_;}
     [[nodiscard]] const ModelContentIdentity& active_identity() const {return certified_path_?plan_identity_:request_base_identity();}
@@ -954,7 +983,7 @@ public:
 
         used_ = true;
         restore_ticket_.reset(); // the slot's previous admitted restore ends with its request
-        request_ = std::make_shared<PrefixStateCacheRequestStats>();
+        request_ = fresh_prefix_request_stats();
         continuation_.reset();
         requested_captures_.clear();
         publication_marks_.reset();
@@ -1060,12 +1089,11 @@ public:
             return 0;
         }
         request_->lookup_ms = ms(start);
+        // A longer stored disk candidate that was refused is named, on a miss and when a shorter checkpoint wins.
+        if(const auto refused=prefix_lookup_miss_decline(disk_miss)) certificate_decline(*refused);
         if (!checkpoint) {
             restore_ticket_.reset(); // every candidate was discarded after its ticket was taken
-            // A stored disk candidate refused for resources is named; never a generic miss.
-            if(disk_miss==PrefixLookupMiss::disk_headroom) certificate_decline(PrefixCertificateDecline::prefix_disk_headroom);
-            else if(disk_miss==PrefixLookupMiss::disk_budget) certificate_decline(PrefixCertificateDecline::prefix_disk_budget);
-            else if(request_->certificate_declines.empty())
+            if(disk_miss==PrefixLookupMiss::none && request_->certificate_declines.empty())
                 certificate_decline(serial_path_?PrefixCertificateDecline::serial_no_certified_checkpoint:PrefixCertificateDecline::prefix_no_compatible_checkpoint);
             return 0;
         }
@@ -1197,15 +1225,23 @@ public:
         bool predictor_complete,hipStream_t predictor) {
         if(!d || !d->split_target || d->metadata_complete) return false;
         const auto p=d->checkpoint->position;
-        if(d->cancelled || !predictor_complete || session.next_position!=p || session.committed_tokens!=p ||
-            session.health!=SerialSessionHealth::ready || d->checkpoint->identity!=active_identity() ||
-            !certified_metadata(session.state,session.arithmetic_lineage,p)) {
+        // A withdrawn selected checkpoint is named on the request; an already cancelled one was named where it was
+        // cancelled, and an unselected one only prefetched rows.
+        const auto withdraw=[&](PrefixCertificateDecline reason) {
+            if(d->publish && !d->cancelled) capture_decline(reason);
             d->cancel_target();return false;
-        }
+        };
+        if(d->cancelled) {d->cancel_target();return false;}
+        if(!predictor_complete) return withdraw(PrefixCertificateDecline::prefix_capture_frontier_incomplete);
+        if(session.next_position!=p || session.committed_tokens!=p ||
+            session.health!=SerialSessionHealth::ready || d->checkpoint->identity!=active_identity() ||
+            !certified_metadata(session.state,session.arithmetic_lineage,p))
+            return withdraw(PrefixCertificateDecline::prefix_capture_boundary_uncertified);
         try {
             d->checkpoint->metadata=encode_metadata(session);
             d->checkpoint->producer_certificate=execution_certificate(p);
-            if(d->checkpoint->producer_certificate.empty()) {d->cancel_target();return false;}
+            if(d->checkpoint->producer_certificate.empty())
+                return withdraw(PrefixCertificateDecline::prefix_capture_boundary_uncertified);
             if(d->publish) for(const auto& f:fixed_) if(!f.device)
                 std::memcpy(d->checkpoint->fixed.data.get()+f.offset,reinterpret_cast<const void*>(f.address),
                     static_cast<std::size_t>(f.bytes));
@@ -1229,17 +1265,23 @@ private:
         PrefixAsyncCapture::reap();
         if(serial_path_) {certificate_decline(PrefixCertificateDecline::serial_async_capture_unsupported);return {};}
         const auto p=session.next_position;
-        if(policy_selection_ || !store_ || store_->policy().legacy || !certified_path_ || !plan_enabled_ || imported_ ||
-            !p || p>=prompt.size() || p%block_rows_ || session.committed_tokens!=p ||
-            session.health!=SerialSessionHealth::ready || !target_valid ||
-            !certified_metadata(session.state,session.arithmetic_lineage,p) ||
-            !qwen_full_t_continuation(plan_,plan_n_,p)) return {};
-        // The last full-T boundary before the prompt end stays selected when the cache unit is below T.
-        const bool selected=publish_at(p,std::min<std::uint64_t>(covered,prompt.size()),
-            std::max<std::uint64_t>(block_rows_,plan_.rows));
+        if(!async_capture_route(p,prompt.size())) return {};
+        const bool selected=async_capture_selected(p,prompt.size(),covered);
         // Unselected boundaries may prefetch rows privately. They never publish checkpoints.
         // This lets a one-block staging cap feed a checkpoint cadence larger than T.
         if(!retain_) {store_->record_no_store_skip();return {};}
+        // A selected boundary whose state cannot be captured here is named (unless it is already stored).
+        if(session.committed_tokens!=p || session.health!=SerialSessionHealth::ready ||
+            !certified_metadata(session.state,session.arithmetic_lineage,p)) {
+            if(selected && selected_checkpoint_missing(prompt,p))
+                capture_decline(PrefixCertificateDecline::prefix_capture_boundary_uncertified);
+            return {};
+        }
+        if(!target_valid) {
+            if(selected && selected_checkpoint_missing(prompt,p))
+                capture_decline(PrefixCertificateDecline::prefix_capture_frontier_incomplete);
+            return {};
+        }
         auto cursor=*qwen_full_t_continuation(plan_,plan_n_,p);
         const auto next=qwen_prompt_next(plan_,cursor,p,plan_n_);
         // An incumbent partial block of this same T owner uses the same ordered stream. A different
@@ -1374,12 +1416,49 @@ private:
               return {};
           }
           catch(const PrefixCaptureHipError& e) {
-              if(!d->started && e.error==hipErrorOutOfMemory) {store_->record_capture_failure();return {};}
+              if(!d->started && e.error==hipErrorOutOfMemory) {
+                  store_->record_capture_failure();refuse(PrefixCertificateDecline::prefix_capture_allocation_failed);
+                  return {};
+              }
               throw;
           }
     }
 
+    // The route gates of an asynchronous capture: this cache, path and plan can capture at p at all.
+    [[nodiscard]] bool async_capture_route(std::uint64_t p, std::size_t prompt_size) const {
+        return !policy_selection_ && store_ && !store_->policy().legacy && certified_path_ && plan_enabled_ &&
+            !imported_ && !serial_path_ && p && p<prompt_size && !(p%block_rows_) &&
+            qwen_full_t_continuation(plan_,plan_n_,p).has_value();
+    }
+    // The last full-T boundary before the prompt end stays selected when the cache unit is below T.
+    [[nodiscard]] bool async_capture_selected(std::uint64_t p, std::size_t prompt_size, std::uint64_t covered) const {
+        return publish_at(p,std::min<std::uint64_t>(covered,prompt_size),std::max<std::uint64_t>(block_rows_,plan_.rows));
+    }
+    // A selected boundary not captured loses a checkpoint only if the store does not already hold it.
+    bool selected_checkpoint_missing(std::span<const std::uint32_t> prompt, std::uint64_t p) noexcept {
+        try {
+            const auto blocks=p/block_rows_;
+            const auto digests=capture_digests(prompt,blocks);
+            return digests.size()!=blocks || !store_->contains(digests.back());
+        } catch(...) {return true;}
+    }
+
+    // A selected synchronous boundary whose session state is not certifiable: named unless it is already stored.
+    void decline_uncertified_boundary(std::span<const std::uint32_t> prompt, std::uint64_t position, std::uint64_t covered) {
+        if(retain_ && publish_at(position,covered,block_rows_) && selected_checkpoint_missing(prompt,position))
+            capture_decline(PrefixCertificateDecline::prefix_capture_boundary_uncertified);
+    }
+
 public:
+    // A selected boundary the runner does not offer for capture because its predictor frontier is incomplete at the
+    // block end (the non-split tiled path): named on the request. An unselected one would only prefetch rows.
+    void decline_incomplete_capture(const SerialSessionContext& session, std::span<const std::uint32_t> prompt,
+        std::uint64_t covered) {
+        const auto p=session.next_position;
+        if(!retain_ || !async_capture_route(p,prompt.size()) || !async_capture_selected(p,prompt.size(),covered)) return;
+        if(selected_checkpoint_missing(prompt,p)) capture_decline(PrefixCertificateDecline::prefix_capture_frontier_incomplete);
+    }
+
     // After a completed tiled block: the session is at a block boundary of `prompt` (absolute
     // positions). Captures it when the boundary is selected and not cached yet.
     // `covered` is how far complete T-row blocks can run for this prompt (the prompt length, or one
@@ -1394,9 +1473,14 @@ public:
             session.committed_tokens!=position || session.health!=SerialSessionHealth::ready)) {
             certificate_decline(PrefixCertificateDecline::serial_capture_boundary_unsupported);return;
         }
-        if (!position || position % block_rows_ || position > prompt.size() || session.health != SerialSessionHealth::ready ||
-            session.arithmetic_lineage.tainted || session.committed_tokens != position) {
+        if (!position || position % block_rows_ || position > prompt.size()) {
             if(serial_path_) certificate_decline(PrefixCertificateDecline::serial_capture_metadata_mismatch);
+            return;
+        }
+        if (session.health != SerialSessionHealth::ready || session.arithmetic_lineage.tainted ||
+            session.committed_tokens != position) {
+            if(serial_path_) certificate_decline(PrefixCertificateDecline::serial_capture_metadata_mismatch);
+            else decline_uncertified_boundary(prompt,position,covered);
             return;
         }
         if(serial_path_) {
@@ -1411,6 +1495,9 @@ public:
             !qwen_capture_boundary(position,prompt.size(),block_rows_,
                 certified_metadata(session.state,session.arithmetic_lineage,position),false,true))) {
             if(serial_path_) certificate_decline(PrefixCertificateDecline::serial_capture_metadata_mismatch);
+            // Plan, continuation and prompt end are route gates; what remains is uncertified boundary metadata.
+            else if(plan_enabled_ && position<prompt.size() && qwen_full_t_continuation(plan_,plan_n_,position))
+                decline_uncertified_boundary(prompt,position,covered);
             return;
         }
         if (!publish_at(position,covered,block_rows_)) return;
@@ -1507,7 +1594,14 @@ public:
             request_->captured_fixed_bytes += fixed_bytes_;
             used_ = true;
             if (store_->insert(std::move(checkpoint), &reservation)) ++request_->captured_checkpoints;
+            else capture_decline(PrefixCertificateDecline::prefix_capture_budget); // insert() refuses only for budget
             request_->capture_ms += ms(start);
+        } catch (const PrefixCacheHeadroomRefusal&) {
+            // The memory guard refused before allocating (counted by the store). Recoverable on every store kind:
+            // a proven drain releases the copy destinations and generation continues without this checkpoint; a
+            // failed drain retains them and stays fatal.
+            drain();
+            capture_decline(PrefixCertificateDecline::prefix_capture_headroom);
         } catch (const PrefixCacheAllocationFailure&) {
             if (store_->policy().legacy) { drain(); throw; }
             fail();
@@ -2058,7 +2152,7 @@ private:
     std::optional<RtxStateImportFacts> rtx_facts_;
     std::shared_ptr<RtxStateImportRegistry> rtx_registry_;
     std::uint64_t rtx_fresh_execution_ = 0, rtx_fresh_compatibility_ = 0;
-    std::shared_ptr<PrefixStateCacheRequestStats> request_=std::make_shared<PrefixStateCacheRequestStats>();
+    std::shared_ptr<PrefixStateCacheRequestStats> request_=fresh_prefix_request_stats();
     std::uint64_t staging_cap_ = 0;
     hipStream_t stream_ = nullptr;
 };

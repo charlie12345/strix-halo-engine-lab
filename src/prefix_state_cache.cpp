@@ -911,7 +911,7 @@ PrefixCacheBuffer PrefixStateCache::allocate(std::uint64_t bytes, Reservation& r
         if (allocation_guard_ && bytes && !allocation_guard_(bytes)) {
             std::lock_guard lock(mutex_);
             ++stats_.capture_skips_headroom;
-            throw PrefixCacheAllocationFailure();
+            throw PrefixCacheHeadroomRefusal();
         }
         return allocate_raw(bytes);
     }
@@ -935,7 +935,7 @@ PrefixCacheBuffer PrefixStateCache::allocate(std::uint64_t bytes) {
     if (allocation_guard_ && bytes && !allocation_guard_(bytes)) {
         std::lock_guard lock(mutex_);
         ++stats_.capture_skips_headroom;
-        throw PrefixCacheAllocationFailure();
+        throw PrefixCacheHeadroomRefusal();
     }
     return allocate_raw(bytes);
 }
@@ -1615,6 +1615,7 @@ std::shared_ptr<const PrefixCacheCheckpoint> PrefixStateCache::find_longest(cons
                         associate_locked(it->second, std::string(conversation), true);
                 }
                 ++stats_.host_hits; stats_.hit_tokens += position; stats_.restored_tokens += position;
+                if (miss) *miss = refused; // a longer stored candidate refused above: the request restores less
                 return found;
             }
             std::lock_guard lock(mutex_);
@@ -1677,9 +1678,15 @@ std::shared_ptr<const PrefixCacheCheckpoint> PrefixStateCache::find_longest(cons
                 }
                 std::filesystem::last_write_time(checkpoint_path(policy_.disk_directory, digest),
                     std::filesystem::file_time_type::clock::now(), error);
+                if (miss) *miss = refused; // a longer stored candidate refused above: the request restores less
                 return loaded;
             }
+        } catch (const PrefixCacheAllocationFailure&) {
+            if (refused == PrefixLookupMiss::none) refused = PrefixLookupMiss::disk_allocation_failed;
+            std::lock_guard lock(mutex_);
+            ++stats_.disk_read_failures;
         } catch (const std::exception&) {
+            if (refused == PrefixLookupMiss::none) refused = PrefixLookupMiss::disk_read_failed;
             std::lock_guard lock(mutex_);
             ++stats_.disk_read_failures;
         }
@@ -1735,8 +1742,12 @@ std::shared_ptr<const PrefixCacheCheckpoint> PrefixStateCache::load_from_disk(co
     if (header.magic != checkpoint_magic || get(header.identity) != identity || get(header.digest) != digest ||
         header.block_rows != block_rows || header.position != tokens.size() ||
         header.segment_count != header.position / block_rows || header.position % block_rows ||
-        header.reserved > 1U || header.metadata_bytes > policy_.host_byte_budget)
+        header.reserved > 1U)
         throw std::runtime_error("prefix cache checkpoint header does not match");
+    // A well-formed checkpoint persisted under a larger quota is a budget refusal, not a corrupt file.
+    if (header.metadata_bytes > policy_.host_byte_budget) {
+        std::lock_guard lock(mutex_); ++stats_.budget_skips; refused = PrefixLookupMiss::disk_budget; return nullptr;
+    }
     std::vector<std::uint8_t> segment_digests(static_cast<std::size_t>(header.segment_count * 32));
     file.read(segment_digests.data(), segment_digests.size());
     // Inspect all payload sizes before the first pinned allocation. Conservative credits
@@ -1751,7 +1762,7 @@ std::shared_ptr<const PrefixCacheCheckpoint> PrefixStateCache::load_from_disk(co
             if (!segment_file.open()) throw std::runtime_error("prefix cache segment file is missing");
             SegmentHeader sh; segment_file.read(&sh, sizeof(sh));
             if (sh.payload_bytes > policy_.host_byte_budget || payload_bytes > policy_.host_byte_budget - sh.payload_bytes) {
-                std::lock_guard lock(mutex_); ++stats_.budget_skips; return nullptr;
+                std::lock_guard lock(mutex_); ++stats_.budget_skips; refused = PrefixLookupMiss::disk_budget; return nullptr;
             }
             payload_bytes += sh.payload_bytes;
             inspected[static_cast<std::size_t>(k)] = sh.payload_bytes;

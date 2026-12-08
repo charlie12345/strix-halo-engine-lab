@@ -22,6 +22,7 @@
 #include "core/hip_tile_resources.hpp"
 #include "attn_core/eager_selected.hpp"
 #include "attn_core/qsa_rows_input_hip.hpp"
+#include "attn_core/cohort_form_kernel_hip.hpp"
 #include "attn_core/eager_softmax.hpp"
 #include "strix/hip_qwen_dpp_reduce.hpp"
 #include "strix/hip_check.hpp"

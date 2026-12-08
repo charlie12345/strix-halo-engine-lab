@@ -516,37 +516,51 @@ __global__ void qsa2_softmax_kernel(Qsa2AttentionArgs args) {
 }
 // Merged cohort verify form (the exact branch of enqueue_qsa_cohort_tile): the kernels each session's
 // single-session verify window launches (enqueue_qsa_known_rows, verify_window), with the session and its block
-// virtualized. Score: launch_window_attn_v2_scores' attention_score_rows_pinned_form (window order).
-template <unsigned G>
-__global__ __launch_bounds__(256) void qsa2_score_pinned_kernel(Qsa2AttentionArgs args, unsigned heads, unsigned kv_heads, unsigned dim) {
-    const auto& s = args.session[blockIdx.y];
-    if (blockIdx.x >= s.grid) return;
-    qsa2_dispatch(s.rows, [&](auto width) {
-        constexpr auto Rows = decltype(width)::value;
-        constexpr unsigned S = Rows <= 2U ? 8U : 16U; // launch_window_attn_v2_scores
-        attention_score_rows_pinned_form<false, Rows, G, S, QsaScoreOrder::window, false>(qsa2_attention_views<Rows>(args, s),
-            s.kv, s.maximum, heads, kv_heads, dim, s.slots, nullptr, static_cast<std::uint32_t>(blockIdx.x));
-    });
-}
+// virtualized. Each form launches through the shared attn_core::cohort_form_kernel.
+// Score: launch_window_attn_v2_scores' attention_score_rows_pinned_form (window order).
+template <unsigned G> struct Qsa2ScorePinnedForm {
+    static constexpr unsigned kLaunchBound = 256U;
+    Qsa2AttentionArgs args;
+    unsigned heads, kv_heads, dim;
+    __device__ __forceinline__ void operator()() const {
+        const auto& s = args.session[blockIdx.y];
+        if (blockIdx.x >= s.grid) return;
+        qsa2_dispatch(s.rows, [&](auto width) {
+            constexpr auto Rows = decltype(width)::value;
+            constexpr unsigned S = Rows <= 2U ? 8U : 16U; // launch_window_attn_v2_scores
+            attention_score_rows_pinned_form<false, Rows, G, S, QsaScoreOrder::window, false>(qsa2_attention_views<Rows>(args, s),
+                s.kv, s.maximum, heads, kv_heads, dim, s.slots, nullptr, static_cast<std::uint32_t>(blockIdx.x));
+        });
+    }
+};
 // Value/gate of the rows of one window size (blockIdx.y indexes `table`): the per-head body of
 // attention_output_rows_kernel, or attention_output_rows_window_group_form (qsa_window_output_shape).
 struct Qsa2RowTable { unsigned row[kQsa2Rows]; };
-template <bool Int8>
-__global__ void qsa2_verify_output_kernel(Qsa2AttentionArgs args, Qsa2RowTable table, unsigned heads, unsigned kv_heads, unsigned dim) {
-    const auto r = table.row[blockIdx.y];
-    const auto& s = args.session[args.owner[r]];
-    attention_output_body<Int8>(args.views.q_gate[r], s.kv, args.views.selected[r], args.views.scores[r], args.views.count[r],
-        s.maximum, heads, kv_heads, dim, RoundedStageImage{args.views.output[r], s.compact}, GraphSelectionArguments{});
-}
-template <unsigned Rows, unsigned G>
-__global__ __launch_bounds__(256) void qsa2_verify_group_output_kernel(Qsa2AttentionArgs args, Qsa2RowTable table,
-    unsigned heads, unsigned kv_heads, unsigned dim) {
-    const auto r = table.row[blockIdx.y];
-    const auto& s = args.session[args.owner[r]];
-    attention_output_rows_window_group_form<false, Rows, G, false>(qsa2_attention_views<Rows>(args, s), s.kv, s.maximum,
-        heads, kv_heads, dim, nullptr, nullptr, static_cast<std::uint32_t>(blockIdx.x), r - s.first,
-        static_cast<std::uint32_t>(blockIdx.z));
-}
+template <bool Int8> struct Qsa2VerifyOutputForm {
+    static constexpr unsigned kLaunchBound = 1024U; // the default bound of the per-form entry point it replaces
+    Qsa2AttentionArgs args;
+    Qsa2RowTable table;
+    unsigned heads, kv_heads, dim;
+    __device__ __forceinline__ void operator()() const {
+        const auto r = table.row[blockIdx.y];
+        const auto& s = args.session[args.owner[r]];
+        attention_output_body<Int8>(args.views.q_gate[r], s.kv, args.views.selected[r], args.views.scores[r], args.views.count[r],
+            s.maximum, heads, kv_heads, dim, RoundedStageImage{args.views.output[r], s.compact}, GraphSelectionArguments{});
+    }
+};
+template <unsigned Rows, unsigned G> struct Qsa2VerifyGroupOutputForm {
+    static constexpr unsigned kLaunchBound = 256U;
+    Qsa2AttentionArgs args;
+    Qsa2RowTable table;
+    unsigned heads, kv_heads, dim;
+    __device__ __forceinline__ void operator()() const {
+        const auto r = table.row[blockIdx.y];
+        const auto& s = args.session[args.owner[r]];
+        attention_output_rows_window_group_form<false, Rows, G, false>(qsa2_attention_views<Rows>(args, s), s.kv, s.maximum,
+            heads, kv_heads, dim, nullptr, nullptr, static_cast<std::uint32_t>(blockIdx.x), r - s.first,
+            static_cast<std::uint32_t>(blockIdx.z));
+    }
+};
 template <bool Int8, bool Dense, bool Tail>
 __global__ void qsa2_output_kernel(Qsa2AttentionArgs args, unsigned heads, unsigned kv_heads,
     unsigned dim, std::int8_t* codes, float* deltas) {
@@ -731,8 +745,8 @@ void enqueue_qsa_cohort_part2(const QsaCohortPrepared& prepared, std::span<const
     const auto attend = [&]<bool Int8>() {
         if (pinned) {
             const auto launch = [&]<unsigned G>() {
-                hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa2_score_pinned_kernel<G>), dim3(score_blocks, sessions), dim3(kThreads), 0, stream,
-                    attention, a.attention_heads, a.kv_heads, a.head_dim);
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(attn_core::cohort_form_kernel<Qsa2ScorePinnedForm<G>>), dim3(score_blocks, sessions),
+                    dim3(kThreads), 0, stream, Qsa2ScorePinnedForm<G>{attention, a.attention_heads, a.kv_heads, a.head_dim});
             };
             if (v2_group == 8U) launch.template operator()<8U>(); else launch.template operator()<12U>();
         } else if (a.head_dim > kThreads) hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa2_score_block_kernel<Int8>), dim3(score_blocks, count),
@@ -791,15 +805,16 @@ void enqueue_qsa_cohort_part2(const QsaCohortPrepared& prepared, std::span<const
             const auto shape = qsa_window_output_shape(R, true);
             const auto group = !Int8 && shape.group && per_kv % shape.group == 0U && a.head_dim <= kThreads ? shape.group : 0U;
             if (!group) {
-                hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa2_verify_output_kernel<Int8>), dim3(a.attention_heads, n), dim3(a.head_dim), 0,
-                    stream, attention, table, a.attention_heads, a.kv_heads, a.head_dim);
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(attn_core::cohort_form_kernel<Qsa2VerifyOutputForm<Int8>>), dim3(a.attention_heads, n),
+                    dim3(a.head_dim), 0, stream, Qsa2VerifyOutputForm<Int8>{attention, table, a.attention_heads, a.kv_heads, a.head_dim});
                 return;
             }
             if constexpr (!Int8) {
                 const auto split = a.head_dim % (32U * shape.split) == 0U ? shape.split : 1U;
                 const auto launch = [&]<unsigned G>() {
-                    hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa2_verify_group_output_kernel<R, G>), dim3(a.attention_heads / G, n, split),
-                        dim3(a.head_dim / split), 0, stream, attention, table, a.attention_heads, a.kv_heads, a.head_dim);
+                    hipLaunchKernelGGL(HIP_KERNEL_NAME(attn_core::cohort_form_kernel<Qsa2VerifyGroupOutputForm<R, G>>),
+                        dim3(a.attention_heads / G, n, split), dim3(a.head_dim / split), 0, stream,
+                        Qsa2VerifyGroupOutputForm<R, G>{attention, table, a.attention_heads, a.kv_heads, a.head_dim});
                 };
                 switch (group) {
                 case 2U: launch.template operator()<2U>(); break;

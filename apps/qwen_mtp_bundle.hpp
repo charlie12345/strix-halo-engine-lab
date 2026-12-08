@@ -266,7 +266,12 @@ inline MtpBundleArguments profile_mtp_bundle_arguments(const MtpDraftProfile& pr
         if (value!="true") result.argv.push_back(std::move(value));
     };
     char min_p[32];
-    std::snprintf(min_p,sizeof min_p,"%.6g",static_cast<double>(mtp_draft_backend_min_probability(&profile,MtpDraftBackend::hip)));
+    // STRIX_MTP_PROFILE_MIN_P=P in [0, 1] replaces the profile's HIP min-p (A/B switch of the threshold; 0 = no
+    // confidence cut: every drafted row is verified, a fixed depth drafts all its rows). Drafts are verified by the
+    // target: it changes acceptance and draft cost, never the emitted tokens. The value enters the bundle identity.
+    const float profile_min_p=strix::envcfg::number<float>("STRIX_MTP_PROFILE_MIN_P",
+        mtp_draft_backend_min_probability(&profile,MtpDraftBackend::hip),0.0F,1.0F);
+    std::snprintf(min_p,sizeof min_p,"%.6g",static_cast<double>(profile_min_p));
     put("--mtp-sidecar",in.sidecar.string());
     put("--mtp-sidecar-logical-name",std::string(profile.logical_name));
     put("--mtp-sidecar-sha256",std::string(profile.sidecar_sha256));

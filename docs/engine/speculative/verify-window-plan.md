@@ -58,8 +58,8 @@ exact and the emitted tokens are bit-identical to serial decode.
    [docs/decisions/decision-register.md](../../decisions/decision-register.md)).
 8. MTP teacher forcing from the window's final residual rows, catching up only the accepted rows; Q4_0 copies
    of the MTP draft projections; window length chosen from draft probability (`--mtp-spec-min-p`) and an online
-   tokens-per-ms cost model. **Done.** Q4_0 draft copies are on by default (`STRIX_MTP_DRAFT_Q4_ALL=0`
-   disables them).
+   tokens-per-ms cost model. **Done.** Q4_0 draft copies are the default of drafters without a measured
+   storage; Qwen4-35B-A3B keeps its loaded Q8_0 (`STRIX_MTP_DRAFT_Q4_ALL=0|1` overrides).
 
 ## Result
 

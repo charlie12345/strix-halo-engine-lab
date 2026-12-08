@@ -285,6 +285,13 @@ inline float mtp_draft_min_probability(const MtpCliOptions& m) {
     const auto* profile=find_mtp_draft_profile_by_sha256(m.sidecar_sha256);
     return mtp_depth_domain_min_probability(mtp_draft_backend_min_probability(profile,MtpDraftBackend::hip));
 }
+// Storage of the drafter's projections: the profiled draft's target data (by sidecar SHA-256, like the min-p above),
+// the incumbent Q4_0 copies for any other sidecar; STRIX_MTP_DRAFT_Q4_ALL=0|1 overrides. Every binding of the draft
+// chain (CLI, cohort) and the prefix-state cache identity take this one value.
+inline spec::MtpDraftProjections mtp_draft_projections(const MtpCliOptions& m) {
+    const auto* profile=find_mtp_draft_profile_by_sha256(m.sidecar_sha256);
+    return spec::resolve_mtp_draft_projections(profile?profile->target.draft_projections:spec::mtp_draft_projections_incumbent);
+}
 // Bind the shared ranking to the compact proposal head. Its row IDs still
 // address the full target vocabulary and the target head keeps its own storage.
 inline void apply_mtp_proposal_policy(HipMtpDraftHeadConfig& draft, const MtpCliOptions& options,

@@ -3415,7 +3415,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
             }
             draft.context_capacity=m.draft_context_vocab;draft.q4=m.draft_q4;
             if(!draft_sampler) apply_mtp_proposal_policy(draft,m,prompt,static_cast<std::uint32_t>(model.vocab_size));
-            draft.iu4=draft_sampler?HipMtpDraftHeadIu4::off:m.draft_head_iu4;
+            draft.iu4=draft_sampler?HipMtpDraftHeadIu4::off:m.draft_head_iu4;draft.projections=mtp_draft_projections(m);
             // Runner-up probabilities feed the survival controller; STRIX_MTP_DRAFT_TOP2=1 logs them (diagnostic).
             draft.runner_up=hip_mtp_survival_controller() || ::strix::levers::raw("STRIX_MTP_DRAFT_TOP2")!=nullptr;
             draft_runtime.enable_draft_chain(std::move(draft),m.draft_exact);draft_runtime.observe_draft_context(prompt);
@@ -3454,7 +3454,8 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                 bind_mtp_prefix_cache(cache,kv.address,mtp_cli_mul(mtp_cli_mul(model.kv_heads,model.head_dim),4U),
                     index.address,mtp_cli_mul(model.indexer_head_dim,2U),reinterpret_cast<std::uintptr_t>(held),width*2U,
                     assets->shared_target().sidecar_model_content_identity,assets->compiled().plan_identity,
-                    predictor_profile_identity,m.draft_chain,m.draft_exact,m.draft_q4,std::move(restore));
+                    predictor_profile_identity,m.draft_chain,m.draft_exact,m.draft_q4,
+                    mtp_draft_projections(m)==spec::MtpDraftProjections::q4_0,std::move(restore));
                 if(options.cache_activation->automatic_path && options.cache_activation->source=="auto" &&
                     options.cache_activation->prefix && options.cache_activation->decision_phase=="post-residency-ready") {
                     const auto setup_start=std::chrono::steady_clock::now();

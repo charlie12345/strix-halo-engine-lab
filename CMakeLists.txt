@@ -3665,6 +3665,11 @@ if(BUILD_TESTING)
     add_test(NAME strix-qwen-mtp-bundle-tests COMMAND strix-qwen-mtp-bundle-tests
         ${CMAKE_CURRENT_SOURCE_DIR}/recipes/qwen-distill-g-yarn.mtp-bundle.json)
     set_tests_properties(strix-qwen-mtp-bundle-tests PROPERTIES LABELS "cpu")
+    add_executable(strix-mtp-draft-projections-tests tests/mtp_draft_projections_tests.cpp)
+    target_link_libraries(strix-mtp-draft-projections-tests PRIVATE strix_core)
+    strix_target_warnings(strix-mtp-draft-projections-tests)
+    add_test(NAME strix-mtp-draft-projections-tests COMMAND strix-mtp-draft-projections-tests)
+    set_tests_properties(strix-mtp-draft-projections-tests PROPERTIES LABELS "cpu")
     target_compile_definitions(strix-qwen-effective-config-tests PRIVATE STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME=1
         STRIX_QWEN_CACHE_REFERENCE="${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen_cache_public_main_reference.txt"
         STRIX_QWEN_MTP_RECIPE="${CMAKE_CURRENT_SOURCE_DIR}/recipes/qwen-distill-g-yarn.mtp-bundle.json")
@@ -10084,6 +10089,7 @@ endif()
 # Host fixtures consuming the onfly census also need its source-local core header.
 set_property(SOURCE
     tests/hip_http_batch_session_tests.cpp
+    tests/mtp_draft_projections_tests.cpp
     tests/onfly_i4_tests.cpp
     tests/ple_rolling_tests.cpp
     tests/qwen_effective_config_tests.cpp

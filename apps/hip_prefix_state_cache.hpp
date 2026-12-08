@@ -334,7 +334,8 @@ template<class Cache>
 inline void bind_mtp_prefix_cache(Cache& cache, std::uintptr_t kv, std::uint64_t kv_row,
     std::uintptr_t index, std::uint64_t index_row, std::uintptr_t held, std::uint64_t held_bytes,
     const ModelContentIdentity& sidecar, std::uint64_t plan, std::uint64_t profile,
-    bool draft_chain, bool draft_exact, bool draft_q4, std::function<void(std::uint64_t)> restore) {
+    bool draft_chain, bool draft_exact, bool draft_q4, bool draft_q4_projections,
+    std::function<void(std::uint64_t)> restore) {
     cache.add_rows(kv,kv_row,1U,"mtp.kv");
     cache.add_rows(index,index_row,1U,"mtp.index");
     cache.add_fixed_device(held,held_bytes,"mtp.held");
@@ -342,7 +343,7 @@ inline void bind_mtp_prefix_cache(Cache& cache, std::uintptr_t kv, std::uint64_t
     const auto u64=[&](std::uint64_t v){for(unsigned b=0;b<64;b+=8)frame.push_back(static_cast<std::byte>((v>>b)&255U));};
     for(const auto byte:sidecar.bytes)frame.push_back(static_cast<std::byte>(byte));
     u64(plan);u64(profile);u64(draft_chain);u64(draft_exact);u64(draft_q4);
-    const char* q4_all=::strix::levers::raw("STRIX_MTP_DRAFT_Q4_ALL");u64(!q4_all || q4_all[0]!='0');
+    u64(draft_q4_projections);  // the drafter projection storage (mtp_draft_projections), same framing as before
     cache.extend_identity(sha256_bytes(frame));
     if(restore) cache.set_restore_hook(std::move(restore));
 }

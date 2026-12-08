@@ -112,7 +112,7 @@ void prefix_dma_tests() {
         const auto store=[&] {return std::make_shared<PrefixStateCache>(PrefixStateCachePolicy{8192,{},0},alloc);};
         unsigned restored=0;
         const auto bind=[&](HipPrefixStateCacheSession& c) {
-            bind_mtp_prefix_cache(c,1,8,2,2,3,16,id,17,19,true,false,true,
+            bind_mtp_prefix_cache(c,1,8,2,2,3,16,id,17,19,true,false,true,true,
                 [&](std::uint64_t p) {restored=static_cast<unsigned>(p);});
         };
         auto explicit_store=store();

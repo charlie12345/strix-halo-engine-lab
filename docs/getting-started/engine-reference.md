@@ -510,7 +510,8 @@ protocols. Compare completed captures with `tools/bitcalc_cmp.py`.
 | `STRIX_MTP_DRAFT_VOCAB=2` | Draft vocabulary policy 2 with `--mtp-draft-vocab auto:DIR` (opt-in, D-043): the chosen language pack comes from `pack2-<lang>.bin` (no rows repeated from the core; 32k rows for Chinese) and a prompt without a pack gets `core64k.bin`. Tokens are unchanged. |
 | `STRIX_MTP_DRAFT_CORE=<N>k` | With `auto:DIR`: use `core<N>k.bin` (32k, 48k, 64k ship) as the core. |
 | `STRIX_MTP_DRAFT_WORTH=0` | Draft up to `--mtp-spec-min-p` only, without asking the window cost model before each extra step. |
-| `STRIX_MTP_DRAFT_Q4_ALL=0` | Disable Q4_0 copies of the MTP draft projections. |
+| `STRIX_MTP_DRAFT_Q4_ALL=0\|1` | Storage of the MTP draft projections: `0` the loaded Q8_0, `1` Q4_0 copies. Unset: the drafter target's measured choice (Qwen4-35B-A3B: loaded Q8_0; other drafters: Q4_0 copies). Proposals only. |
+| `STRIX_MTP_PROFILE_MIN_P=P` | Registry-synthesized bundle: replace the profile's HIP min-p with `P` in `[0, 1]` (A/B of the threshold; `0` = no confidence cut). Proposals only; the value enters the bundle identity. |
 | `STRIX_ANYORDER=0` | Disable any-order launches of independent kernels. |
 | `STRIX_PLE_WARM=0` | Skip prefetching the file-backed PLE table after registration. |
 | `STRIX_PLE_WARM_PARALLEL=0` | Skip the parallel prefault of the PLE table that runs before the random-access warm (default: up to 16 threads read it in 64 MiB chunks; best effort, not with `STRIX_PLE_WARM=0`, `STRIX_MODEL_COPY_ALL` or an admitted PLE reclaim). Measured on a cold page cache: 137.8 s to listening without it, 87.5 s with it. |

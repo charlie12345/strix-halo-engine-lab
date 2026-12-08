@@ -1,5 +1,6 @@
 #pragma once
 #include "strix/spec/mtp/mtp_draft_cut.hpp"
+#include "strix/spec/mtp/mtp_draft_projections.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -41,6 +42,9 @@ struct HipMtpDraftHeadConfig {
     std::uint32_t source_type=0; // ggml source only: the head's GGUF type (hip_mtp_draft_head_ggml_type)
     // Gather the target's already-loaded Q4G64 rows using the same token IDs.
     HipMtpDraftHeadIu4 iu4=HipMtpDraftHeadIu4::off;
+    // Storage of the drafter's 11 projections (strix/spec/mtp/mtp_draft_projections.hpp), resolved by the binding
+    // from the drafter's target data and STRIX_MTP_DRAFT_Q4_ALL; proposals only.
+    spec::MtpDraftProjections projections=spec::mtp_draft_projections_incumbent;
 };
 // Draft batch admission of two heads' forms (HipMtpDraftHead::shared_rows): compact heads only, both Q4 copies or
 // both Q8_0 rows gathered from a Q8_0 head (a static prefix vocabulary keeps Q8_0 rows: Qwen4), same source, width

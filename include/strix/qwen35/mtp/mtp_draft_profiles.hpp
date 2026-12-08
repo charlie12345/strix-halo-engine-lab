@@ -7,6 +7,7 @@
 #include <string_view>
 
 #include "strix/model_data/qwen4_35b_a3b.hpp"
+#include "strix/spec/mtp/mtp_draft_projections.hpp"
 
 namespace strix {
 // Qualified MTP draft sidecars and their decode profile (docs/engine/speculative/decode-defaults.md, D-055).
@@ -53,6 +54,9 @@ struct MtpDraftTarget {
     // ids outside the base set); the rows keep the target's Q8_0 head (no Q4 copy). Drafts are verified by the
     // target, so this changes acceptance and draft cost, never the emitted tokens.
     std::uint32_t draft_prefix_rows = 0, draft_control_first = 0, draft_control_end = 0;
+    // Storage of the drafter's projections (spec::MtpDraftProjections): the incumbent Q4_0 copies unless the target
+    // measured another; STRIX_MTP_DRAFT_Q4_ALL=0|1 overrides it. Proposals only (acceptance and draft cost).
+    spec::MtpDraftProjections draft_projections = spec::mtp_draft_projections_incumbent;
 };
 // The --mtp-draft-vocab spec of a target's static prefix vocabulary (empty when the target has none).
 [[nodiscard]] inline std::string mtp_draft_prefix_vocabulary_spec(const MtpDraftTarget& target) {
@@ -69,10 +73,12 @@ inline constexpr MtpDraftTarget mtp_flash_next_target{"qwen4exp", 48U, 2560U, tr
 // Draft vocabulary: the 98304 most frequent BPE ids plus the 33 added tokens 248044 (<|endoftext|>, also eos) ..
 // 248076 (<|audio_pad|>) of the official tokenizer_config.json added_tokens_decoder; the head's rows
 // 248077..248319 are padding to the 248320-row vocab. Base set: 98337 Q8_0 rows (of 248320).
+// Projections: the loaded Q8_0 (gfx1151 Q4_K C1 CLI, qwen4-1207, adaptive depth, strict ABAB x3, ids equal: FAST code
+// 1452.1 -> 1404.9 ms per 128 tokens, tokens per cycle 2.91 -> 3.12; prose 3636.0 -> 3608.0 ms per 256, 2.00 -> 2.12).
 inline constexpr MtpDraftTarget mtp_qwen4_35b_a3b_target{"qwen4exp",
     static_cast<std::uint64_t>(model_data::qwen4_35b_a3b::dims::layers),
     static_cast<std::uint64_t>(model_data::qwen4_35b_a3b::dims::hidden), true, true, false, 0U,
-    98304U, 248044U, 248077U};
+    98304U, 248044U, 248077U, spec::MtpDraftProjections::loaded};
 static_assert(mtp_qwen4_35b_a3b_target.draft_control_end <= model_data::qwen4_35b_a3b::dims::vocab &&
               mtp_qwen4_35b_a3b_target.draft_prefix_rows < mtp_qwen4_35b_a3b_target.draft_control_first,
               "the Qwen4 draft vocabulary ids lie inside the target vocabulary");

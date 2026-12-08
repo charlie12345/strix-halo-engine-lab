@@ -204,14 +204,19 @@ eight rows touch more distinct experts. The down projection is already at its by
 The MTP draft head computes logits only over a static vocabulary subset (`--mtp-draft-vocab FILE[,FILE...]`,
 little-endian `uint32` IDs, built with `tools/build_draft_vocab.py`) plus up to N tokens seen in the prompt and
 output (`--mtp-draft-context-vocab N`). The draft chain runs on the device without host syncs. The subset rows
-are requantized from Q8_0 to Q4_0 (`--mtp-draft-q4`), and the other draft projections use Q4_0 copies by
-default (`STRIX_MTP_DRAFT_Q4_ALL=0` disables them).
+are requantized from Q8_0 to Q4_0 (`--mtp-draft-q4`), and the other draft projections use Q4_0 copies unless the
+drafter's target declares its loaded storage (`MtpDraftTarget::draft_projections`; Qwen4-35B-A3B keeps Q8_0, see
+below). `STRIX_MTP_DRAFT_Q4_ALL=0|1` overrides.
 
 Why: the draft only steers acceptance; the target verifies every token, so the draft's precision and vocabulary
 cannot change the output. A full-vocabulary Q8 head re-reads 0.67 GB per draft step. The Q4_0 projection copies
 were neutral with `{2,4}` windows (fewer bytes per step, one more cycle) and +2.4% with `{2,4,8}`, so they became
 the default with `{2,4,8}`. A smaller draft vocabulary gave 49.5 vs 48.4 tok/s on the code prompt. Risk:
 vocabulary coverage is workload dependent (prose accepts fewer drafts).
+Qwen4-35B-A3B (qwen4-1207 drafter, gfx1151 Q4_K C1 CLI, adaptive depth, strict ABAB x3, ids equal) runs the loaded
+Q8_0 projections: FAST code 1452.1 -> 1404.9 ms per 128 tokens (tokens per cycle 2.91 -> 3.12), prose 3636.0 ->
+3608.0 ms per 256 (2.00 -> 2.12). Its full 248,320-row draft head instead of the 98,337-row prefix kept the same
+acceptance and cost 17 % (code) and 9 % (prose) time.
 
 ## D-027: any-order launches for independent kernels
 

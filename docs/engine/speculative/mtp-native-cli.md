@@ -99,7 +99,15 @@ runner and 0.80 for batched execution, and depth grouping. The proposal head
 keeps the target token IDs. `STRIX_MTP_DECODE_VOCAB=0` and
 `STRIX_MTP_DECODE_CONFIDENCE=0` isolate the vocabulary and threshold respectively.
 For depth qualification use `STRIX_MTP_PROFILE_DRAFT_DEPTH=adaptive` with the
-registry-synthesized bundle and its 2/4/8-row verifier owners.
+registry-synthesized bundle and its 2/4/8-row verifier owners. `STRIX_MTP_PROFILE_MIN_P=P` replaces the
+profile's min-p in that bundle (`0` = no confidence cut, so `STRIX_MTP_PROFILE_DRAFT_DEPTH=3` drafts all three
+rows every cycle).
+
+The drafter's eleven projections run from the storage its target declares
+(`include/strix/spec/mtp/mtp_draft_projections.hpp`, `MtpDraftTarget::draft_projections`): Qwen4-35B-A3B keeps
+the loaded Q8_0, so the predictor's own cache rows are Q8_0 too (`mtp_draft_cache_profile`
+`mixed-fast-q8-teacher-q8-v1`); the other drafters use load-time Q4_0 copies. `STRIX_MTP_DRAFT_Q4_ALL=0|1`
+overrides for every binding (CLI, served cohorts, prefix-state cache identity).
 
 `--mtp-confidence-cut=0.9` is an independent opt-in for `--profile fast`
 and `--profile turbo`. It bounds the proposal to seven candidates and stops

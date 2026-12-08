@@ -358,11 +358,16 @@ int main() try {
         auto sk_exact = parse({"decoder", "m", "1"});
         sk_exact.product_profile.profile = strix::profile::Name::standard;
         (void)resolve_optimization_profile(sk_exact, q4, info, q4k, "qwen4-content", false);
+        expect(sk.hc_splitk_capability && !sk.q4k_a8g32_gate_up,
+            "explicit STRIX_HC_SPLITK_DECODE=1 inside the qualified prompt column keeps split-K HC");
+        // Off the prompt column (a contract without its receipts) the explicit arm is an unqualified candidate.
+        auto sk_free = parse({"decoder", "m", "1"});
+        (void)resolve_optimization_profile(sk_free, q4_ungated, info, q4k, "qwen4-content", false);
         auto sk_pending = parse({"decoder", "m", "1"});
         sk_pending.product_profile_inputs.allow_pending = true;
-        (void)resolve_optimization_profile(sk_pending, q4, info, q4k, "qwen4-content", false);
-        expect(!sk.hc_splitk_capability, "explicit STRIX_HC_SPLITK_DECODE=1 off the prompt column needs the pending admission");
-        expect(sk_pending.hc_splitk_capability && !sk_pending.q4k_a8g32_gate_up,
+        const auto r_pending = resolve_optimization_profile(sk_pending, q4_ungated, info, q4k, "qwen4-content", false);
+        expect(!sk_free.hc_splitk_capability, "explicit STRIX_HC_SPLITK_DECODE=1 off the prompt column needs the pending admission");
+        expect(sk_pending.hc_splitk_capability && r_pending.capability_receipt.find("fast-prompt-column") == std::string::npos,
             "explicit STRIX_HC_SPLITK_DECODE=1 under --allow-pending: FAST exact set takes it");
         expect(!sk_exact.hc_splitk_capability, "explicit STRIX_HC_SPLITK_DECODE=1: EXACT never");
         set_splitk(nullptr);

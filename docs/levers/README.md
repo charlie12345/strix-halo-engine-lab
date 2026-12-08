@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1943. Undocumented: 949. Unreferenced candidates: 205.
+Switches: 1946. Undocumented: 949. Unreferenced candidates: 205.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -1390,6 +1390,7 @@ Removal candidates, not proven dead.
 | `STRIX_MOE_CUDA_PLAN_TILE` | choice | site | unclassified | `docs/models/inkling2-mini/README.md` |
 | `STRIX_MOE_CUDA_SMALL_UNION` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_MOE_DECODE_DOT2` | text | site | profile | `docs/optimizations.json` |
+| `STRIX_MOE_EXACT_PLAN_FUSED` | flag | on | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_MOE_EXACT_TILE` | text | site | profile | `docs/optimizations.md` |
 | `STRIX_MOE_EXACT_TILE_SLAB64` | text | site | profile | `docs/optimizations.md` |
 | `STRIX_MOE_EXL3_DOWN_V128` | flag | on | unclassified | **UNDOCUMENTED** |
@@ -1486,6 +1487,7 @@ Removal candidates, not proven dead.
 | `STRIX_MTP_PRIME_ROWS` | text | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_MTP_PROFILE_DRAFT_Q4` | flag | site | unclassified | `docs/engine/speculative/mtp-native-cli.md` |
 | `STRIX_MTP_PROFILE_DRAFT_VOCAB` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_MTP_PROFILE_MIN_P` | number | site | unclassified | `docs/engine/speculative/mtp-native-cli.md` |
 | `STRIX_MTP_PROFILE_PREFIX_VOCAB` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_MTP_PROJ_ROWS` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_MTP_REPROBE` | number | site | unclassified | `docs/decisions/decision-register.md` |
@@ -1515,7 +1517,7 @@ Removal candidates, not proven dead.
 | `STRIX_PAIR_PRICE_LAYER_DECODE` | flag | off | unclassified | `docs/optimizations.json` |
 | `STRIX_PAIR_ROW_SPLIT` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_PAIR_SEAM_RECHECK` | flag | off | unclassified | **UNDOCUMENTED** |
-| `STRIX_PAIR_STAGE_MAP` | text | site | unclassified | `models/qwen3.8-flash-next.toml` |
+| `STRIX_PAIR_STAGE_MAP` | text | site | unclassified | `docs/engine/serving/serving.md` |
 | `STRIX_PAIR_TIMING` | text | site | diagnostic | `docs/engine/prefill/pair-prefill.es.md` |
 | `STRIX_PF_P1` | text | site | unclassified | `docs/models/minimax-m3.1/README.es.md` |
 | `STRIX_PLACEMENT_RECEIPT` | text | site | unclassified | `docs/optimizations.json` |
@@ -1881,7 +1883,7 @@ Removal candidates, not proven dead.
 | `STRIX_QWEN_DECODE_IU4` | text | site | profile | `docs/engine/serving/serving.md` |
 | `STRIX_QWEN_DECODE_Q4` | text | site | profile | **UNDOCUMENTED** |
 | `STRIX_QWEN_DECODE_Q6P` | text | site | profile | **UNDOCUMENTED** |
-| `STRIX_QWEN_DESCRIBED_MODELS` | text | site | unclassified | `docs/models/qwen4-35b-a3b.md` |
+| `STRIX_QWEN_DESCRIBED_MODELS` | text | site | unclassified | `docs/engine/serve/two-node.md` |
 | `STRIX_QWEN_FLASH_SPEC_OFF` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_QWEN_HC_Q4_PACK` | text | site | unclassified | `docs/engine/speculative/mtp-native-cli.md` |
 | `STRIX_QWEN_HEAD_Q4` | text | site | profile | `docs/engine/serving/serving.md` |
@@ -2055,6 +2057,7 @@ Removal candidates, not proven dead.
 | `STRIX_SERVE_PREFILL_TIMELINE` | integer | site | unclassified | `docs/engine/serving/serving.md` |
 | `STRIX_SERVE_PREFIX_FORK` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_PROMPT_ORDER` | choice | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_SERVE_PROMPT_PIECES` | number | site | unclassified | `docs/engine/serving/serving.md` |
 | `STRIX_SERVE_PROMPT_SHARE` | number | site | unclassified | `docs/models/inkling2-mini/README.md` |
 | `STRIX_SERVE_QUALIFIED_SCHEDULE` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_RECEIPT` | flag | off | unclassified | `docs/engine/serving/cycle-receipt.md` |

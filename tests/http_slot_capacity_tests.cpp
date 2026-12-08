@@ -148,6 +148,24 @@ int main() {
     o.rtx_state_import = false; o.http_sampling = "sample";
     o.http_batch_explicit = true; o.http_batch_cap = 1U;
     resolve_http_route(o); expect(o.http_batch == 1U);
+    // Drafter discovery reads --http-batch as the option parser does: every zero spelling is the single route.
+    expect(http_batch_value_single("0") && http_batch_value_single("00") && http_batch_value_single("000"));
+    expect(!http_batch_value_single("1") && !http_batch_value_single("") && !http_batch_value_single("x") &&
+           !http_batch_value_single("10"));
+    {
+        // Auto capacity that falls to one slot: the single runner unless the discovered drafter was chosen for the
+        // served regime, in which case the route stays a (one-slot) cohort so route and drafter order agree.
+        Options a;
+        a.http_serve = true; a.http_batch = 4U; a.http_batch_explicit = false; a.http_batch_cap = 0U;
+        expect(admit_http_batch_slots(a, 1U, false) == 0U);
+        a.http_drafter_served_pinned = true;
+        expect(admit_http_batch_slots(a, 1U, false) == 1U && admit_http_batch_slots(a, 3U, false) == 3U);
+        bool refused = false;
+        try { (void)admit_http_batch_slots(a, 0U, false); } catch (const std::runtime_error&) { refused = true; }
+        expect(refused);
+        a.http_batch_explicit = true;   // an explicit cap keeps its own admission
+        expect(admit_http_batch_slots(a, 1U, false) == 0U);
+    }
     std::cout << "HTTP slot tests: failures=" << failures << '\n';
     return failures ? 1 : 0;
 }

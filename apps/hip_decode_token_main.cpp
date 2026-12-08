@@ -1392,12 +1392,8 @@ static int run_decode_entry(
     if (strix::qwen_pp::pipe_enabled() && ((options.mtp.enabled && !strix::qwen_pp::decode_enabled()) || options.http_serve ||
         options.supplied_options.contains("--rope-yarn") || ::strix::levers::raw("STRIX_QWEN_PF_SPLIT_TEST")))
         throw std::invalid_argument("pair prefill requires tiled CLI prefill, no HTTP, YaRN or layer-split split test; MTP requires pair handoff");
-    if (strix::qwen_pp::pipe_enabled() && options.mtp.enabled &&
-        (!strix::decode_cli::mtp_tiled_prompt(options) || strix::decode_cli::mtp_sampling(options.mtp) ||
-         options.mtp.sample_repeats != 1U || options.session_management_requested || options.session_mtp_fixed ||
-         options.mtp.metadata_only || !options.mtp.golden_dump.empty() || !options.mtp.cohort.empty() ||
-         options.tokens.empty()))
-        throw std::invalid_argument("pair handoff MTP requires one fresh greedy tiled CLI request");
+    const bool pair_mtp_handoff = strix::qwen_pp::pipe_enabled() && options.mtp.enabled;
+    if (pair_mtp_handoff) strix::decode_cli::validate_mtp_pair_handoff_request(options);
     // Parsing has loaded --prompt-ids (text uint32 IDs) and positional IDs.
     // Gate the process environment before preflight, model setup or cached readers.
     // In particular, do this before eager exec: inherited levers are no longer
@@ -1427,7 +1423,8 @@ static int run_decode_entry(
         options.rtx_state_import_position = strix::decode_cli::parse_rtx_state_begin(metadata).position;
     }
     // The server has no serial fallback (it requires the MTP route): its setup error is reported as it is.
-    bundle_retry.selected=options.mtp.enabled && !options.mtp_bundle_path.empty() && !options.http_serve;
+    // A pair rank must keep its agreed MTP contract, including on setup refusal.
+    bundle_retry.selected=options.mtp.enabled && !options.mtp_bundle_path.empty() && !options.http_serve && !pair_mtp_handoff;
 #if defined(STRIX_MTP_MODEL_QUALIFICATION_RUNNER)
     options.mtp_cli_phase_retirement=false;
 #endif
@@ -1821,6 +1818,8 @@ static int run_decode_entry(
         {options, requested_environment, !target_input_export, strix::qwen_pp::pipe_enabled()}, model, info, manifest,
         admitted_content, prompt_capabilities, prompt_memory);
     options = effective.options;
+    if (pair_mtp_handoff && !strix::decode_cli::mtp_tiled_prompt(options))
+        throw std::invalid_argument("pair handoff MTP requires a resolved tiled prompt");
     // Inspection leaves process switches alone. Execution binds pruning only
     // after route admission, because memory planning can read its identity early.
     if (!options.print_effective_config) {

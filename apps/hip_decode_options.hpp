@@ -1566,6 +1566,13 @@ inline void validate_resolved_teacher_forced_score(const Options& options, std::
 [[nodiscard]] inline bool mtp_tiled_prompt(const Options& o) noexcept {
     return o.mtp.enabled && o.known_prefix_window && o.known_prefix_full_rows && o.known_prefix_prefill_rows;
 }
+// Tile geometry is checked after the prompt resolver, which also handles implicit MTP bundles.
+inline void validate_mtp_pair_handoff_request(const Options& o) {
+    if (mtp_sampling(o.mtp) || o.mtp.sample_repeats != 1U || o.session_management_requested ||
+        o.session_mtp_fixed || o.mtp.metadata_only || !o.mtp.golden_dump.empty() || !o.mtp.cohort.empty() ||
+        o.tokens.empty())
+        throw std::invalid_argument("pair handoff MTP requires one fresh greedy CLI request");
+}
 // One closed CLI prompt. Replayed, segmented and reusable owners keep their legacy layout/lifetime.
 [[nodiscard]] inline bool mtp_single_prompt_cli(const Options& o) noexcept {
     return mtp_tiled_prompt(o) && !o.http_serve && o.mtp.cohort.empty() && o.mtp.copy_wide_rows.empty() &&

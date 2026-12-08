@@ -4406,13 +4406,33 @@ void prefill_identity_equivalence_tests() {
 
 void pair_deploy_context_tests(const ModelContract& model, const gguf::FileInfo& info,
     const ModelManifest& manifest) {
+    auto memory = ample_memory();
+    auto handoff = parse({"decoder", "MODEL", "1", "--generate", "32"});
+    handoff.tokens.resize(16384U, 1U);
+    // Simulate the native bundle expansion on the ticket's ordinary CLI arguments.
+    handoff.mtp = parse(documented_mtp_argv()).mtp;
+    handoff.mtp_native_bundle = true;
+    handoff.mtp_bundle_path = "fixture.bundle";
+    handoff.product_profile = resolve_request_product_profile(handoff, handoff.tokens.size());
+    expect(!mtp_tiled_prompt(handoff), "automatic pair MTP has no tile at CLI entry");
+    validate_mtp_pair_handoff_request(handoff);
+    const auto resolved_handoff = resolve_effective_config({handoff, {}, true, true}, model, info, manifest,
+        validated_model_content_identity, {true, true, true}, memory);
+    expect(resolved_handoff.admitted && mtp_tiled_prompt(resolved_handoff.options),
+        "automatic pair MTP has a tiled prompt after resolution");
+    auto sampled_handoff = handoff;
+    sampled_handoff.mtp.sample_temperature = 1.0;
+    bool sampled_refused = false;
+    try { validate_mtp_pair_handoff_request(sampled_handoff); }
+    catch (const std::invalid_argument&) { sampled_refused = true; }
+    expect(sampled_refused, "automatic pair MTP still refuses sampling before resolution");
+
     const auto suffix = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     const auto path = std::filesystem::temp_directory_path() / ("strix-qwen-pair-deploy-" + suffix + ".toml");
     struct Cleanup {
         const std::filesystem::path& path;
         ~Cleanup() { std::error_code error; std::filesystem::remove(path, error); }
     } cleanup{path};
-    auto memory = ample_memory();
     setenv("STRIX_QWEN_PF_PIPE", "1", 1);
     setenv("STRIX_QWEN_PF_PIPE_TRANSPORT", "usb4auto", 1);
     setenv("STRIX_DEPLOY_FAKE_MEM_GIB", "117.2", 1);

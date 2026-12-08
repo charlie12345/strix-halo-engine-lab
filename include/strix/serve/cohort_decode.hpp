@@ -137,6 +137,10 @@ struct CohortPrefillScope {
     // Extents of a scheduled decode batch. A lone scheduled row leaves them zero.
     std::uint64_t min_decode_positions = 0;
     std::uint64_t max_decode_positions = 0;
+    // The lane's whole prompt, set by the decoder on its own prompt calls (empty on phase programs, prompt replays and
+    // replica calls); valid during the call. A backend whose prefill plans on the whole prompt (its unit sequence, tile
+    // or cache key) can start on the first piece and advance as the pieces arrive (bounded slices beside decoders).
+    std::span<const std::uint32_t> prompt{};
 };
 
 [[nodiscard]] bool unified_token_budget_enabled(bool enabled_by_default = true);
@@ -1292,6 +1296,7 @@ void bind_lane_spec_regime(CohortConfig& config, std::uint32_t measured_max_live
 // Binds a mixed-service policy (prompt_piece.hpp) to a cohort: pieces of the policy's rows beside decoding lanes where
 // the backend's rule cuts a `chunk`-row call, and, where it binds, the policy's prompt share. STRIX_SERVE_PROMPT_SHARE
 // (a number >= 0) replaces the share (the off switch of a policy's share), STRIX_SERVE_STEP_TRACE=1 sets trace_steps.
+// STRIX_SERVE_PROMPT_PIECES=0 binds no pieces (whole prompt calls beside decoding lanes, the off switch of every binder).
 void bind_mixed_service(CohortConfig& config, MixedServicePieces pieces, PromptPieceRule rule, std::uint64_t chunk);
 
 // Rows of the next prompt slice of a lane with `left` prompt rows unread. `want` is the planner's grant, `unit` the

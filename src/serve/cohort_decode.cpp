@@ -1836,6 +1836,7 @@ void CohortDecoder::calibrate_startup_rounds(bool work_pricing, std::optional<st
 }
 
 void bind_mixed_service(CohortConfig& config, MixedServicePieces pieces, PromptPieceRule rule, std::uint64_t chunk) {
+    if (env_number<unsigned>("STRIX_SERVE_PROMPT_PIECES", 1U, 0U, 1U) == 0U) pieces.piece_rows = 0U;
     config.prompt_slice_decoding = mixed_service_piece_rows(pieces, rule, chunk);
     if (config.prompt_slice_decoding != 0U) config.prompt_share = pieces.prompt_share;
     config.prompt_share = env_number<double>("STRIX_SERVE_PROMPT_SHARE", config.prompt_share, 0.0, 1.0e6);
@@ -3642,7 +3643,10 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                 backend_.prefill_request(plan.prompt.front().lane,
                                          std::span<const std::uint32_t>(l.request.prompt.data() + l.prompt_read, prompt_rows),
                                          l.prompt_read == 0,
-                                         {l.request.prompt.size(), l.result.weight_extent, prompt_rows == l.prompt_left()});
+                                         CohortPrefillScope{.prompt_rows = l.request.prompt.size(),
+                                                            .positions = l.result.weight_extent,
+                                                            .final = prompt_rows == l.prompt_left(),
+                                                            .prompt = l.request.prompt});
             } catch (const std::exception& ex) {
                 const std::uint32_t one[1] = {plan.prompt.front().lane};
                 if (dynamic_cast<const std::logic_error*>(&ex) != nullptr) {

@@ -1824,6 +1824,7 @@
 {"STRIX_SERVE_PREFILL_TIMELINE", "integer", "site", "unclassified", "docs/engine/serving/serving.md"},
 {"STRIX_SERVE_PREFIX_FORK", "flag", "off", "unclassified", ""},
 {"STRIX_SERVE_PROMPT_ORDER", "choice", "site", "unclassified", ""},
+{"STRIX_SERVE_PROMPT_PIECES", "number", "site", "unclassified", "docs/engine/serving/serving.md"},
 {"STRIX_SERVE_PROMPT_SHARE", "number", "site", "unclassified", "docs/models/inkling2-mini/README.md"},
 {"STRIX_SERVE_QUALIFIED_SCHEDULE", "flag", "on", "unclassified", ""},
 {"STRIX_SERVE_RECEIPT", "flag", "off", "unclassified", "docs/engine/serving/cycle-receipt.md"},

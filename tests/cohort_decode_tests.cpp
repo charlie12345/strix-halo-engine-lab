@@ -1336,6 +1336,166 @@ private:
     std::uint32_t top_ = 0;
 };
 
+// Stepped units (CohortPrefillScope::prompt): a backend whose prefill plans on the whole prompt and runs it in
+// indivisible units (a tiled prompt: kUnit-row blocks from position 0, the rest one tail unit) declares that any cut
+// keeps its bits ({1, 0}) because it runs only the units the handed rows reach. Beside a decoding lane the decoder hands
+// pieces of kUnit rows: the backend starts on the first piece from the whole prompt the call carries, runs ONE unit
+// per piece with a decode round of the other lane between, and the unit sequence and ids equal the one-call (solo)
+// prompt. STRIX_SERVE_PROMPT_PIECES=0 binds no pieces: whole prompt calls.
+class UnitBackend final : public CohortBackend {
+public:
+    static constexpr std::uint32_t kUnit = 48, kVocab = 29, kMarker = 100;
+    std::uint32_t lanes() const override { return 2; }
+    std::uint32_t rows_per_forward() const override { return 2; }
+    std::uint32_t max_positions() const override { return 4096; }
+    bool prefill_emits_first() const override { return true; }
+    PromptPieceRule prompt_piece_rule() const override { return {1U, 0U}; }
+    static std::vector<std::uint64_t> units(std::uint64_t rows) {
+        std::vector<std::uint64_t> out;
+        for (std::uint64_t at = 0; at < rows; at += kUnit) out.push_back(at);
+        return out;
+    }
+    void prefill(std::uint32_t, std::span<const std::uint32_t>, bool) override {
+        check(false, "unit backend: every prompt call carries its scope");
+    }
+    void prefill_request(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first,
+                         const CohortPrefillScope& scope) override {
+        auto& l = lane_.at(lane);
+        check(scope.prompt.size() == scope.prompt_rows && scope.prompt.size() >= tokens.size(),
+              "unit backend: the call carries the whole prompt");
+        if (first) {
+            l = {};
+            live_.at(lane) = true;
+            l.watched = scope.prompt.front() != kMarker;
+            l.prompt.assign(scope.prompt.begin(), scope.prompt.end());
+        }
+        check(std::equal(tokens.begin(), tokens.end(), l.prompt.begin() + static_cast<std::ptrdiff_t>(l.handed)),
+              "unit backend: the piece is the next rows of the whole prompt");
+        l.handed += tokens.size();
+        const std::uint64_t until = scope.final ? l.prompt.size() : l.handed;
+        std::uint64_t ran = 0;
+        while (l.pos < until) {
+            if (l.watched) ran_units.push_back(l.pos);
+            const std::uint64_t end = std::min<std::uint64_t>(l.pos + kUnit, l.prompt.size());
+            l.ctx.insert(l.ctx.end(), l.prompt.begin() + static_cast<std::ptrdiff_t>(l.pos),
+                         l.prompt.begin() + static_cast<std::ptrdiff_t>(end));
+            l.pos = end;
+            ++ran;
+        }
+        if (l.watched) {
+            ++calls;
+            trace += 'P';
+            if (live_.at(1U - lane)) max_busy_units = std::max(max_busy_units, ran);
+        }
+        if (scope.final) check(l.pos == l.prompt.size(), "unit backend: the last piece ends the prompt");
+        top_ = next_id(l.ctx, kVocab);
+    }
+    std::uint32_t prefill_top(std::uint32_t) override { return top_; }
+    void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
+                std::span<std::uint32_t> top) override {
+        window_.clear();
+        for (std::size_t g = 0; g < groups.size(); ++g) {
+            if (!lane_.at(groups[g].lane).watched) trace += 'D';
+            auto c = lane_.at(groups[g].lane).ctx;
+            c.push_back(tokens[g]);
+            top[g] = next_id(c, kVocab);
+            window_.emplace_back(groups[g].lane, tokens[g]);
+        }
+    }
+    void commit(std::span<const std::uint32_t>) override {
+        for (const auto& [lane, token] : window_) lane_.at(lane).ctx.push_back(token);
+        window_.clear();
+    }
+    void release(std::uint32_t lane) override { live_.at(lane) = false; }
+
+    std::vector<std::uint64_t> ran_units;  // start row of every unit the watched prompt ran, in order
+    std::uint64_t calls = 0, max_busy_units = 0;
+    std::string trace;
+
+private:
+    struct Lane {
+        std::vector<std::uint32_t> prompt, ctx;
+        std::uint64_t handed = 0, pos = 0;
+        bool watched = false;
+    };
+    std::vector<Lane> lane_ = std::vector<Lane>(2);
+    std::vector<bool> live_ = std::vector<bool>(2, false);
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> window_;
+    std::uint32_t top_ = 0;
+};
+
+class PromptPiecesTestOverride {
+public:
+    explicit PromptPiecesTestOverride(const char* setting) {
+        if (const char* prior = ::strix::levers::raw("STRIX_SERVE_PROMPT_PIECES")) previous_ = prior;
+        set(setting);
+    }
+    ~PromptPiecesTestOverride() { set(previous_ ? previous_->c_str() : nullptr); }
+
+private:
+    static void set(const char* value) {
+#ifdef _WIN32
+        _putenv_s("STRIX_SERVE_PROMPT_PIECES", value ? value : "");
+#else
+        if (value) setenv("STRIX_SERVE_PROMPT_PIECES", value, 1);
+        else unsetenv("STRIX_SERVE_PROMPT_PIECES");
+#endif
+    }
+    std::optional<std::string> previous_;
+};
+
+void test_stepped_units_keep_bits() {
+    using B = UnitBackend;
+    for (const char* pieces : {static_cast<const char*>(nullptr), "0"})
+    for (std::uint32_t prompt = 1; prompt <= 300; prompt += 7) {
+        // pattern 0: A decodes throughout; 1: A finishes while B reads; 2: A arrives after B's first call; 3: B alone
+        for (int pattern = 0; pattern < 4; ++pattern) {
+            const PromptPiecesTestOverride env(pieces);
+            B be;
+            CohortConfig cfg;
+            cfg.context_draft = false;
+            cfg.max_draft = 0;
+            cfg.prompt_slice = be.max_positions();
+            cfg.prompt_share = 0.0;
+            bind_mixed_service(cfg, {B::kUnit, 0.0}, be.prompt_piece_rule(), be.max_positions());
+            check(cfg.prompt_slice_decoding == (pieces ? 0U : B::kUnit), "stepped units: the binder's pieces and off switch");
+            CohortDecoder dec(be, cfg);
+            CohortRequest a, b;
+            a.id = 1;
+            a.prompt = {B::kMarker, 4};
+            a.max_tokens = pattern == 1 ? 3U : 400U;
+            b.id = 2;
+            b.prompt.resize(prompt);
+            for (std::uint32_t k = 0; k < prompt; ++k) b.prompt[k] = (k * 5U + 3U) % B::kVocab;
+            b.max_tokens = 2;
+            if (pattern == 0 || pattern == 1) {
+                dec.submit(a);
+                dec.step();
+            }
+            dec.submit(b);
+            if (pattern == 2) {
+                dec.step();
+                dec.submit(a);
+            }
+            dec.run();
+            const std::string at = " P=" + std::to_string(prompt) + " pattern " + std::to_string(pattern) +
+                                   (pieces ? " pieces off" : "");
+            check(be.ran_units == B::units(prompt), "stepped units: the solo unit sequence" + at);
+            for (const auto& r : dec.take_finished())
+                check(r.error.empty() && r.ids == solo(r.id == 1 ? a : b, B::kVocab), "stepped units: ids == solo" + at);
+            if (pieces || pattern == 3) {
+                check(be.calls == 1U, "stepped units: off or alone, one whole prompt call" + at);
+                continue;
+            }
+            check(be.max_busy_units <= 1U, "stepped units: beside a decoding lane one unit per call" + at);
+            if (pattern == 0 && prompt > B::kUnit) {
+                check(be.calls == B::units(prompt).size(), "stepped units: one call per unit beside a decoding lane" + at);
+                check(be.trace.find("PDP") != std::string::npos, "stepped units: a decode round between two pieces" + at);
+            }
+        }
+    }
+}
+
 void test_prompt_piece_rows() {
     const PromptPieceRule rule{16, 16};
     check(prompt_piece_rows(8192, 1024, 8192, rule) == 1024, "piece: a whole aligned step");
@@ -4051,6 +4211,7 @@ int main(int argc, char** argv) {
     test_group_gap_cold();
     test_gap_forward_price();
     test_bounded_slices_keep_forms();
+    test_stepped_units_keep_bits();
     test_step_trace_changes_nothing();
     test_burst_admission();
     test_grouped_burst_before_decode();

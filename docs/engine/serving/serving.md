@@ -367,6 +367,18 @@ fails fails the window lanes only; the running lanes retry once. Window lanes
 neither read nor publish the paged prefix cache. EXACT declines the route
 (`reason=exact-route`).
 
+## Prompt pieces beside decoding lanes
+
+A prompt that joins a cohort while other lanes decode is read in pieces with
+one decode round between pieces (shared `serve::bind_mixed_service`,
+`CohortConfig::prompt_slice_decoding`), so the decoding lanes wait about one
+piece instead of the whole prompt. A prompt that arrives while no lane decodes
+keeps one whole call. The decoder hands every piece together with the whole
+prompt (`CohortPrefillScope::prompt`), so a backend that plans on the whole
+prompt starts on the first piece. The joiner's first token comes about one
+decode round per extra piece later. `STRIX_SERVE_PROMPT_PIECES=0` binds no pieces for every engine that uses the
+shared binder.
+
 ## Replica routing
 
 Qwen3.8-Flash-Next, Hy4-flash, Inkling 2 Mini and Nemotron 3.5 Bolt E4B declare the

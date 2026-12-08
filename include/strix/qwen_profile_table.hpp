@@ -61,7 +61,9 @@ inline constexpr Lever table[] = {
     // Q6P32 copies cover the Q8_0 dense decode projections and the LM head. The
     // TURBO column needs a sealed receipt for the active plain decode execution.
     // Value 2 = q6p32-mse-v2: uniform-weight rounding (core/q6p_onfly.hpp Q6Weight::uniform), dense roles only, the
-    // head stays Q8_0; the FAST candidate of gate v2 (explicit, under --allow-pending, until its receipt).
+    // head stays Q8_0. Gate v2 (pi-quality-q4k-l2048-r120, k-gatev2 kit, 32 cases / 3,840 rows, column C + =2): replay
+    // PASS every class (KL 0.0022, top-1 0.980, dNLL +0.0038; =1 was KL 0.0034); free-running FAIL FAST on chat only
+    // (KL 0.0226 > 0.02; prose-es 0.0191 and code now pass); TURBO bars PASS. Explicit opt-in; no column spells it.
     {.name = "decode_q6p", .env = "STRIX_QWEN_DECODE_Q6P", .option = "",
      .value = {"", "", "", "1"}, .builtin = "0",
      .kind = Kind::bit_changing, .ready = {true, false, true, true}, .runnable = {false, true, false, true},
@@ -86,6 +88,9 @@ inline constexpr Lever table[] = {
      .off = "0", .source = "Qwen4 HIP C1 decode: TURBO default (lossy tier, measured win allin56 g30b: plain -11 %, "
                            "MTP -2.2 %; ids change); gate v2 FAIL recorded (k-gatev2-q4k-l2048-r120: replay KL 0.0435, "
                            "top-1 0.924, dNLL +0.036) -> FAST stays off",
+     // Scoped arm (pi-quality, STRIX_TURBO_ONFLY_GROUPS=gdn_out,shared_expert, all 40 layers, 0.357 GB of copies):
+     // FAIL FAST (replay dNLL +0.0188, free KL 0.041) and FAIL TURBO windows (code32-b dNLL +0.124): RTN g64 needs
+     // calibration (decode_q4 pack) or rotation, not a narrower scope.
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "decode-iu4-g64-mse-canonical-r1-v2"}}},
      .omit_builtin_ladder = true},
     {.name = "decode_q4", .env = "STRIX_QWEN_DECODE_Q4", .option = "",

@@ -3276,10 +3276,12 @@ public:
     std::uint64_t drafted_rounds = 0;
 };
 
-void test_draft_premium_gate(bool price_mixed) {
+void test_draft_premium_gate(bool price_mixed, bool gate = true) {
     const std::uint32_t vocab = 23, lanes = 4;
     SlowDraftBackend be(lanes, 32, vocab);
     CohortConfig cfg;
+    check(!cfg.draft_premium, "premium: the incumbent gate is off by default");
+    cfg.draft_premium = gate;
     cfg.context_draft = true;
     cfg.prior = {13.3, 0.113, 0.13, 0.0};
     cfg.price_mixed_rows = price_mixed;
@@ -3305,6 +3307,13 @@ void test_draft_premium_gate(bool price_mixed) {
     check(results.size() == reqs.size(), "premium: every request finished");
     for (const auto& r : results)
         check(r.error.empty() && r.ids == solo(reqs.at(r.id - 300), vocab), "premium: ids == solo " + std::to_string(r.id));
+    if (!gate) {
+        // Default: no all-lane strip; every decoding lane keeps its drafts and the ids stay solo (scheduling only).
+        check(dec.premium_stripped_rounds() == 0U, "premium off: no round is stripped");
+        check(be.drafted_rounds != 0U, "premium off: lanes draft");
+        std::cout << "draft premium off: forwards " << be.forwards << " drafted " << be.drafted_rounds << '\n';
+        return;
+    }
     if (price_mixed)
         check(be.drafted_rounds != 0U, "mixed price: a drafted round was measured");
     else
@@ -4014,6 +4023,7 @@ int main(int argc, char** argv) {
     test_sampled_resident_round();
     test_draft_premium_gate(false);
     test_draft_premium_gate(true);
+    test_draft_premium_gate(false, false);
     test_cold_lookup();
     test_long_queue_and_credits();
     test_verify_cancellation();

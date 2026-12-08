@@ -1769,7 +1769,7 @@
 {"STRIX_SERVE_DEVICE_GREEDY_PREFIX", "flag", "site", "unclassified", ""},
 {"STRIX_SERVE_DEVICE_SAMPLED_WINDOWS", "flag", "off", "unclassified", ""},
 {"STRIX_SERVE_DEVICE_SAMPLING", "flag", "site", "unclassified", ""},
-{"STRIX_SERVE_DRAFT_PREMIUM", "flag", "on", "unclassified", ""},
+{"STRIX_SERVE_DRAFT_PREMIUM", "flag", "site", "unclassified", ""},
 {"STRIX_SERVE_DYNAMIC_DRAFT_DEPTH", "flag", "site", "unclassified", ""},
 {"STRIX_SERVE_EXACT_SAMPLING", "flag", "on", "unclassified", ""},
 {"STRIX_SERVE_EXPLICIT_BLOCK_ROUNDS", "flag", "on", "unclassified", ""},

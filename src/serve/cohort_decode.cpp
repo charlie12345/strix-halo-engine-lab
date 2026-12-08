@@ -332,11 +332,10 @@ CohortBackend::PassSelection CohortBackend::pass_selection(std::uint32_t) {
 void CohortBackend::control(std::span<const std::uint32_t>) {}
 
 namespace {
-// Draft premium gate (CohortDecoder::RoundRegime): on by default, STRIX_SERVE_DRAFT_PREMIUM=0 is the off switch.
-bool draft_premium_enabled() {
-    static const bool on = envcfg::flag("STRIX_SERVE_DRAFT_PREMIUM", true);
-    return on;
-}
+// Draft premium gate (CohortDecoder::RoundRegime, CohortConfig::draft_premium): OFF by default, so every decoding
+// lane keeps the drafts it was offered and the row planner is the one pricer of verify rows. The gate stripped ALL
+// lanes of a round to one row from band walls that mix lane counts, and a stripped regime re-probed only every
+// kDraftPremiumReprobe rounds. STRIX_SERVE_DRAFT_PREMIUM=1 restores it (resolved in the constructor).
 constexpr std::uint32_t kDraftPremiumReprobe = 64;
 // Round-arm regime of a decoding lane count (mixed_why): one regime per width band (2, 3, 4-5, 6-7, 8-11, 12-15, ...:
 // two bands per power of two), so the ramp widths of an admission or drain share their neighbours' measurement instead
@@ -943,6 +942,8 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config)
 CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool defer_startup_calibration)
     : backend_(backend), config_(std::move(config)) {
     lag_gate_ = LaggedCommitGate(config_.lagged_commit);
+    // Draft premium gate: off by default (CohortConfig::draft_premium); =1 restores the incumbent, =0 forces it off.
+    config_.draft_premium = envcfg::flag("STRIX_SERVE_DRAFT_PREMIUM", config_.draft_premium);
     if (config_.lane_speculation.adaptive_draft.enabled()) {
         bind_adaptive_verify_table(config_);
         std::fprintf(stderr, "%s\n", config_.lane_speculation.adaptive_draft.table_receipt().c_str());
@@ -5337,8 +5338,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     const bool captured_draft = draft_capture && draft_capture->captured();
     if (draft_capture) receipt.draft_ms = now_ms() - measured_draft_begin;
     draft_capture.reset();
-    // Draft premium gate (RoundRegime::plain_ms / drafted_ms; STRIX_SERVE_DRAFT_PREMIUM=0 is the off switch).
-    if (!dynamic_depth && !price_mixed && regime != nullptr && draft_premium_enabled() && riders.empty()) {
+    // Draft premium gate (RoundRegime::plain_ms / drafted_ms): off by default (CohortConfig::draft_premium).
+    if (!dynamic_depth && !price_mixed && regime != nullptr && config_.draft_premium && riders.empty()) {
         double extra = 0.0;
         bool any = false;
         for (std::size_t k = 0; k < n; ++k) {

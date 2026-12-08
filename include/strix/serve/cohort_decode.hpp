@@ -973,6 +973,10 @@ struct CohortConfig {
     std::vector<std::uint32_t> max_draft_by_live{};
     // Explicit live-width limit on all draft offers, including adaptive rounds.
     std::uint32_t draft_regime_max_live = 0;
+    // Incumbent draft premium gate (strip every lane of a round to one row when its band walls say the drafted round
+    // does not pay). Off: every decoding lane drafts every round and the row planner prices the rows.
+    // STRIX_SERVE_DRAFT_PREMIUM=1 / =0 overrides this value.
+    bool draft_premium = false;
     CycleCost prior{};                  // the engine's measured prior: fixed + row * rows + lane * lanes (ms)
     bool learn_cost = true;             // replace the prior by the fit of the observed steps
     std::uint32_t fit_min_steps = 8;    // steps with at least two distinct row counts before the fit is used

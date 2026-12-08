@@ -2,6 +2,7 @@
 
 // Internal state of the DeepSeek batch forward, shared by its native phases.
 #include "strix/env_flags.hpp"
+#include "strix/device/hip_dispatch_keepalive.hpp"
 #include "strix/file_snapshot.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/deepseek41_batch_forward.hpp"
@@ -368,6 +369,7 @@ struct BatchForward::Impl {
     // step start, drain at its end). The two never progress the transport together (as the prefill lease, prefill.hip).
     bool decode_xport = false;
     bool decode_eager = false;  // xport-decode-eager agreed at load: the decode Channel's frames on the eager loop
+    std::unique_ptr<::strix::device::HipDispatchKeepalive> keepalive;  // armed by run_step; nullptr = off
     std::optional<exec::HipRunAhead> run_ahead;
     std::optional<exec::HipHostReady> run_ahead_engram;
     Pinned<float> run_ahead_logits;

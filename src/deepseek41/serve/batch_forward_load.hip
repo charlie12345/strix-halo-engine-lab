@@ -799,6 +799,14 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
             if (!m.logits_host.empty()) m.run_ahead_logits = Pinned<float>(m.logits_host.size());
         }
     }
+    // Dispatch keepalive (strix/device/dispatch_keepalive.hpp): the host enqueues a step far ahead of the device, so the
+    // dependent dispatch after a long kernel would lose the doorbell state; run_step arms it while a step is in flight.
+    // Scheduling only (an empty dispatch on a private stream): no kernel, byte or order of the step changes.
+    {
+        const auto keepalive = ::strix::device::HipDispatchKeepalive::policy();
+        m.keepalive = ::strix::device::HipDispatchKeepalive::make(keepalive);
+        std::fprintf(stderr, "ds41 %s\n", ::strix::device::keepalive_receipt(keepalive).c_str());
+    }
     load_seconds_ = seconds_since(t_load);
 }
 

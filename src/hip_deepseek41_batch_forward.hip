@@ -382,6 +382,8 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
     namespace attn = ds41::attn;
     const auto R = static_cast<std::uint32_t>(rows.size());
     if (R == 0U || R > m.row_capacity) throw std::invalid_argument("deepseek41 batch forward: rows exceed the configured step limit");
+    // Doorbells on a private stream while this step is in flight (strix/device/dispatch_keepalive.hpp).
+    const auto keepalive = m.keepalive ? std::optional<::strix::device::HipDispatchKeepalive::Scope>(m.keepalive->scope()) : std::nullopt;
     static_assert(extended_max_rows < 32U);
     const auto all_rows = wire_row_bit(R) - 1U;
     if (sampled_rows != 0U && (!m.options.sampling || (sampled_rows & ~all_rows) != 0U || first_layer != 0U || front_cut != 0U))

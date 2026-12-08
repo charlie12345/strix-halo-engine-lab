@@ -152,10 +152,65 @@ void check_short_prompt_allocations() {
     }
 }
 
+// cx-revcache12: the completion drain never allocates. Submissions (including refusals) interleave with steps and with
+// drains while results are still queued, so the two drain buffers swap at every occupancy; every result is drained
+// exactly once and no drain allocates.
+void check_drain_never_allocates() {
+    Backend backend;
+    CohortConfig config;
+    config.prompt_slice = 4;
+    config.prompt_share = 0;
+    config.context_draft = false;
+    config.max_draft = 0;
+    CohortDecoder decoder(backend, config);
+    decoder.set_fake_clock(1);
+    std::uint64_t next_id = 1, drained = 0;
+    std::vector<bool> seen(64, false);
+    const auto drain = [&] {
+        std::size_t count = 0;
+        std::span<CohortResult> results;
+        {
+            CountAllocations counter;
+            results = decoder.drain_finished();
+            count = counter.count;
+        }
+        if (count != 0U) throw std::runtime_error("the completion drain allocated");
+        for (const auto& result : results) {
+            if (result.id >= seen.size() || seen[result.id]) throw std::runtime_error("a result was drained twice");
+            seen[result.id] = true;
+            ++drained;
+        }
+    };
+    for (std::uint32_t round = 0; round < 12; ++round) {
+        for (std::uint32_t k = 0; k <= round % 3U; ++k) {
+            CohortRequest request;
+            request.id = next_id++;
+            request.max_tokens = 1U + (round + k) % 3U;
+            request.reuse = request.retain = false;
+            request.prompt = {round, k, 7U, 9U};
+            decoder.submit(std::move(request));
+        }
+        if (round % 4U == 1U) {  // refused at submit: its result is queued without a lane
+            CohortRequest refused;
+            refused.id = next_id++;
+            refused.max_tokens = 0;
+            refused.prompt = {1U, 2U};
+            decoder.submit(std::move(refused));
+        }
+        for (std::uint32_t i = 0; i < 1U + round % 2U; ++i) decoder.step();
+        if (round % 3U != 2U) drain();  // some rounds leave results queued across the next submissions
+    }
+    decoder.run();
+    drain();
+    drain();  // an empty drain releases the last batch and allocates nothing either
+    if (drained != next_id - 1U) throw std::runtime_error("a finished result was not drained");
+}
+
 }  // namespace
 
 int main() {
     check_short_prompt_allocations();
+    check_drain_never_allocates();
     Backend backend;
     CohortConfig config;
     config.prompt_slice = 4;

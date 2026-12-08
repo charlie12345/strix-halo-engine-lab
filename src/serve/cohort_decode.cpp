@@ -1910,8 +1910,11 @@ std::optional<std::uint64_t> CohortDecoder::reserved_bytes(const CohortRequest& 
 
 void CohortDecoder::submit(CohortRequest request) {
     // Admission allocates everything this request's completion needs: room for its result (finished_ keeps the
-    // capacity, take_finished) and its failure text. An allocation failure here throws before anything is queued.
-    finished_.reserve(finished_.size() + waiting_.size() + static_cast<std::size_t>(live()) + 1U);
+    // capacity, take_finished) and in the drain buffer (drain_finished swaps the two, so both hold the outstanding
+    // count), and its failure text. An allocation failure here throws before anything is queued.
+    const auto outstanding = finished_.size() + waiting_.size() + static_cast<std::size_t>(live()) + 1U;
+    finished_.reserve(outstanding);
+    drained_.reserve(outstanding);
     Waiting w;
     w.failure_reserve = reserve_failure_text();
     w.submit_ms = now_ms();
@@ -1984,6 +1987,14 @@ std::vector<CohortResult> CohortDecoder::take_finished() {
     std::move(finished_.begin(), finished_.end(), std::back_inserter(out));
     finished_.clear();  // keeps the capacity reserved at submit
     return out;
+}
+
+std::span<CohortResult> CohortDecoder::drain_finished() noexcept {
+    // Both buffers were reserved at submit to at least every request outstanding since (the count grows only there;
+    // a requeue moves a lane back to waiting_), so after the swap finished_ still has room for every completion.
+    drained_.clear();
+    finished_.swap(drained_);
+    return {drained_.data(), drained_.size()};
 }
 
 void CohortDecoder::timeline(std::string_view kind, const Lane& lane, std::uint64_t rows, double start_ms,

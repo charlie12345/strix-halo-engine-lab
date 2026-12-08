@@ -853,6 +853,11 @@ The cohort owner allocates a request's copy, its reserved completion and its
 result slot before the request holds a lane. If host memory runs out at any later
 point of its admission, or while the decoder retires it, only that request ends,
 as a named failure; the owner and its other requests continue.
+A finished request is delivered in the same owner turn that released its lane,
+before any admission can give that lane to another request, so its response
+carries its own lane's cache receipt (refusal names, restored rows, state digest).
+The completion drain allocates nothing: the storage for every result is reserved
+when the request is submitted.
 An unselected boundary only prefetches rows, and a boundary already stored loses
 nothing, so their skips are counted and are not refusals. A completed certified snapshot remains
 valid after its producer is cancelled; cancellation of a later unit does not

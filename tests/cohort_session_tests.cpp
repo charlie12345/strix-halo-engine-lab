@@ -29,7 +29,9 @@
 // std::bad_alloc once (0 = the next allocation on this thread).
 thread_local int cohort_test_fail_after = -1;
 thread_local bool cohort_test_fired = false;  // set when the countdown threw
+thread_local bool cohort_test_fail_rest = false;  // once fired, every later allocation fails too (until disarmed)
 void* operator new(std::size_t bytes) {
+    if (cohort_test_fail_rest && cohort_test_fired) throw std::bad_alloc();
     if (cohort_test_fail_after >= 0 && cohort_test_fail_after-- == 0) {
         cohort_test_fired = true;
         throw std::bad_alloc();
@@ -69,7 +71,7 @@ void backend_contract(bool ok, const char* message) {
 class Backend final : public sv::CohortBackend {
 public:
     explicit Backend(std::uint32_t slots = 2U, std::uint32_t pass_rows = 2U)
-        : contexts(slots), retained(slots), pass_rows_(pass_rows) {}
+        : contexts(slots), retained(slots), lane_receipt(slots, 0U), pass_rows_(pass_rows) {}
     [[nodiscard]] ex::RouteCounters startup_route_counters() const noexcept override {
         ex::RouteCounters counts;
         if (record_routes) counts.graphs[static_cast<std::size_t>(ex::GraphRoute::window)].captures = 2U;
@@ -100,7 +102,7 @@ public:
             throw std::invalid_argument("startup rehearsal rejected by fixture");
         }
         auto& context = contexts.at(lane);
-        if (first) { context.clear(); ++starts; }
+        if (first) { context.clear(); ++starts; if (!ids.empty()) lane_receipt.at(lane) = ids.front(); }
         context.insert(context.end(), ids.begin(), ids.end());
         prefill_rows += ids.size();
     }
@@ -152,7 +154,15 @@ public:
         ++logit_reads;
         return logits;
     }
-    void release(std::uint32_t lane) override { contexts.at(lane).clear(); ++releases; }
+    void release(std::uint32_t lane) override {
+        contexts.at(lane).clear();
+        ++releases;
+        if (arm_release >= 0) {  // the lane is free from here: the countdown covers retirement, drain and delivery
+            cohort_test_fired = false;
+            cohort_test_fail_after = arm_release;
+            arm_release = -1;
+        }
+    }
     std::uint64_t resident_prefix_rows(std::uint32_t lane, std::span<const std::uint32_t> prompt,
                                        std::span<const std::uint32_t>) const noexcept override {
         if (!retain || prompt.empty()) return 0;
@@ -180,6 +190,9 @@ public:
         return value;
     }
     std::vector<std::vector<std::uint32_t>> contexts, retained;
+    // A per-lane receipt the next request on the lane replaces (the HIP runner's per-lane result): its first prompt id.
+    std::vector<std::uint32_t> lane_receipt;
+    int arm_release = -1;  // >= 0: the next release() arms the allocation countdown with this N
     std::vector<std::pair<std::uint32_t, std::uint32_t>> pending;
     std::size_t max_groups = 0, starts = 0, releases = 0, prefill_rows = 0, logit_reads = 0;
     bool sampled = false, retain = false, group_prefill = false, record_routes = false;
@@ -793,6 +806,109 @@ void exercise_admission_allocation_failures() {
     }
 }
 
+// cx-revcache12: every allocation from an arming point fails in turn (N = 0, 1, ...), one-shot and persistent (every
+// later allocation of that turn fails too). Two arming points: the release of a finished request's lane (the rest of the
+// retirement, the completion drain and the delivery), and the publication of its final id (the publication itself, the
+// whole retirement from its start: receipts, committed ids, capture, then release, drain and delivery). The owner's
+// annotate reads the lane's receipt by lane index, as the HIP hook does. The request is delivered in the turn that
+// released its lane (before any admission can reuse the lane), exactly once, with its own receipt (and its own ids) or a
+// named failure; a later request reuses the lane with its own receipt and ids, and no logical lease is left.
+void exercise_retirement_drain_allocation_failures() {
+    for (const bool at_publish : {false, true})
+    for (const bool persistent : {false, true}) {
+        for (int n = -1;; ++n) {  // n = -1: the reference run, without a fault
+            check(n < 10000, "retirement drain allocation failure: the loop did not terminate");
+            Backend backend;
+            sv::GenerationQueue queue;
+            sv::CohortConfig config;
+            config.prompt_share = 0.0;
+            config.context_draft = false;
+            sv::CohortSessionHooks hooks;
+            std::array<unsigned, 8> finished_calls{};
+            hooks.finished = [&](const sv::GenerationJob&, const sv::CohortResult& result) {
+                if (result.id < finished_calls.size()) ++finished_calls[result.id];
+            };
+            hooks.annotate = [&](const sv::GenerationJob&, const sv::CohortResult& result, sv::GenerationStats& stats) {
+                if (result.lane != UINT32_MAX)
+                    stats.engine_extra.emplace_back("lane_receipt", std::to_string(backend.lane_receipt.at(result.lane)));
+            };
+            sv::CohortSession session(queue, backend, config, hooks);
+            auto& runtime = session.runtime();
+            {   // steady state: the decoder's per-step scratch has served two lanes
+                const auto w1 = queue.submit(job({1, 2}, 3)), w2 = queue.submit(job({2, 1}, 3));
+                drain_owner(runtime, queue);
+                check(!drain(w1).empty() && !drain(w2).empty(), "retirement drain allocation failure: warm-up");
+            }
+            const auto receipt_of = [](const std::shared_ptr<sv::GenerationTicket>& ticket) {
+                for (const auto& [key, value] : ticket->stats().engine_extra)
+                    if (key == "lane_receipt") return value;
+                return std::string();
+            };
+            auto a_job = job({31, 4}, 3);
+            std::size_t a_published = 0;
+            if (at_publish) {  // arms when the final id reaches the owner's output, before the ticket and the retirement
+                a_job.output = std::make_shared<sv::GenerationOutput>();
+                a_job.output->consume_tokens = [&a_published, n, max = a_job.max_tokens](std::span<const std::uint32_t> ids) {
+                    a_published += ids.size();
+                    if (a_published >= max && n >= 0) {
+                        cohort_test_fired = false;
+                        cohort_test_fail_after = n;
+                    }
+                    return true;
+                };
+            }
+            const auto a = queue.submit(a_job);
+            if (!at_publish) backend.arm_release = n;
+            cohort_test_fail_rest = persistent;
+            bool escaped = false, released = false;
+            for (unsigned turn = 0; turn < 100 && !released; ++turn) {
+                const auto before = backend.releases;
+                try { runtime.step(false); } catch (const std::bad_alloc&) { escaped = true; }
+                released = backend.releases != before;
+                if (escaped) break;
+            }
+            const bool fired = cohort_test_fired;
+            cohort_test_fail_after = -1;
+            cohort_test_fired = false;
+            cohort_test_fail_rest = false;
+            backend.arm_release = -1;
+            if (escaped)
+                std::cerr << "retirement drain allocation failure at N=" << n << " persistent=" << persistent
+                          << " at_publish=" << at_publish << std::endl;
+            check(!escaped, "retirement drain allocation failure: an allocation failure left the owner's step");
+            check(released, "retirement drain allocation failure: the request's lane was not released");
+            bool a_done = false;
+            const auto a_ids = a->wait(std::chrono::milliseconds(0), a_done, false);
+            if (!a_done) std::cerr << "retirement drain allocation failure at N=" << n << " persistent=" << persistent << std::endl;
+            check(a_done, "retirement drain allocation failure: a request was not delivered in the turn that released its lane");
+            constexpr std::uint64_t a_id = 3U, b_id = 4U;  // the warm-up requests are 1 and 2
+            const auto b_job = job({57, 6, 9}, 3);
+            const auto b = queue.submit(b_job);
+            drain_owner(runtime, queue);
+            check(finished_calls[a_id] == 1U && finished_calls[b_id] == 1U,
+                  "retirement drain allocation failure: a request did not finish exactly once");
+            if (a->error().empty()) {
+                if (receipt_of(a) != "31")
+                    std::cerr << "retirement drain allocation failure at N=" << n << ": receipt '" << receipt_of(a) << "'" << std::endl;
+                check(receipt_of(a) == "31" && a_ids == solo(a_job),
+                      "retirement drain allocation failure: a request ended with another request's receipt or ids");
+            } else if (!at_publish) {
+                check(a->error() == sv::unavailable_completion_receipt && a->stats().error_status == 500,
+                      "retirement drain allocation failure: a failed completion was not the reserved failure");
+            }  // from the publication on, a failure may also be the publication's own recorded (nonempty) failure
+            check(drain(b) == solo(b_job) && receipt_of(b) == "57",
+                  "retirement drain allocation failure: the lane's next request lost its own receipt or ids");
+            check(runtime.live() == 0U, "retirement drain allocation failure: a logical lease was left");
+            if (n >= 0 && !fired) {
+                std::cout << "cohort retirement drain allocation loop (" << (at_publish ? "from the final publication" : "from the release")
+                          << ", " << (persistent ? "persistent" : "one-shot") << "): " << n << " allocations failed in turn"
+                          << std::endl;
+                break;
+            }
+        }
+    }
+}
+
 void exercise_graph_route_accounting() {
     ex::RouteCounters counts;
     const ex::RouteCounterScope owner(&counts);
@@ -1394,6 +1510,7 @@ int main(int argc, char** argv) {
         exercise_idle_and_annotate();
         exercise_completion_allocation_failures();
         exercise_admission_allocation_failures();
+        exercise_retirement_drain_allocation_failures();
         exercise_graph_route_accounting();
         exercise_scheduler();
         exercise_group_capabilities();

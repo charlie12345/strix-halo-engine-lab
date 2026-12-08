@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <locale>
 #include <new>
+#include <span>
 #include <sstream>
 
 namespace strix::serve {
@@ -572,12 +573,13 @@ void CohortSession::turn(SessionRuntime& owner) {
             else if (!owner_.idle && owner.blocking_turn()) queue_.wait_for_work_until(*due);
         }
     }
-    // Without host memory to take them, the finished results stay queued in the decoder and this owner does not block
-    // (wait above) until a later turn delivers them; no request is lost and the owner continues.
-    std::vector<CohortResult> finished;
-    try { finished = cohort_.take_finished(); } catch (const std::bad_alloc&) {}
+    // The finished results are drained in the turn whose step released their lanes, before the next admission can give
+    // such a lane to another request: an owner's annotate reads the lane's own receipt (the HIP runner's per-lane
+    // result). The drain allocates nothing (storage reserved at submit) and cannot fail.
+    const std::span<CohortResult> finished = cohort_.drain_finished();
     // Publish before completing the tickets, so a client can immediately poll /stats.
-    if (count_routes && !finished.empty()) publish_route_counters(finished.size());
+    // (Optional diagnostics: without host memory for them the drained results are still delivered below.)
+    if (count_routes && !finished.empty()) try { publish_route_counters(finished.size()); } catch (const std::bad_alloc&) {}
     const auto build_completion = [&](const GenerationJob& job, const auto& taken, const CohortResult& result,
                                       GenerationStats& stats) {
         // A receipt the decoder could not build: the request ends with its reserved failure (deliver_completion).
@@ -623,7 +625,13 @@ void CohortSession::turn(SessionRuntime& owner) {
     std::exception_ptr first_failure;
     for (auto& result : finished) {
         const auto admitted = requests_.find(result.id);
-        if (admitted == requests_.end()) throw std::logic_error("cohort result for an unknown request");
+        if (admitted == requests_.end()) {  // a broken contract: recorded, the later results are still delivered
+            if (!first_failure) {
+                try { throw std::logic_error("cohort result for an unknown request"); }
+                catch (...) { first_failure = std::current_exception(); }
+            }
+            continue;
+        }
         const auto handle = admitted->second.handle;
         const auto& taken = owner.inspect(handle);
         const auto& job = taken.job;
@@ -647,10 +655,12 @@ void CohortSession::turn(SessionRuntime& owner) {
         }
         requests_.erase(admitted);
     }
+    const auto delivered = finished.size();
+    cohort_.release_drained();  // the delivered results' ids and receipts (the span is not used past this point)
     if (first_failure) std::rethrow_exception(first_failure);
     if (host_timing_) {
         if (timing && timing->step_start != 0) {
-            timing->finished = static_cast<unsigned>(finished.size());
+            timing->finished = static_cast<unsigned>(delivered);
             timing->turn_end = CohortHostStep::now();
             if (budget) budget->add(*timing);
             if (timing != &host_timing_->budget_row) ++host_timing_->used;

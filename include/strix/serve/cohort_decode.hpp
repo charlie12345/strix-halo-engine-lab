@@ -1388,6 +1388,14 @@ public:
     // reserved when it is submitted (finished_ keeps that capacity). The returned vector is allocated here, by the
     // consumer; when that fails (std::bad_alloc) no result is lost: they stay queued for the next call.
     std::vector<CohortResult> take_finished();
+    // The finished results, in completion order, without allocating and without a failure mode: submit reserves a
+    // second result buffer of the same size as finished_, and the drain swaps the two. An owner that holds logical
+    // leases past a lane's release (CohortSession) drains here in the turn that released the lane, before any
+    // admission can give that lane to another request. The span stays valid until the next drain_finished(),
+    // release_drained(), take_finished() or submit().
+    [[nodiscard]] std::span<CohortResult> drain_finished() noexcept;
+    // Drops the last drained batch (its ids and receipts); the reserved capacity stays.
+    void release_drained() noexcept { drained_.clear(); }
     [[nodiscard]] bool has_finished() const noexcept { return !finished_.empty(); }
 
     [[nodiscard]] CycleCost cost() const;      // the cost the next plan uses (fit or prior)
@@ -1607,6 +1615,7 @@ private:
     std::deque<Waiting> waiting_;
     std::vector<std::unique_ptr<Lane>> lanes_;  // index = backend lane; null = free
     std::vector<CohortResult> finished_;
+    std::vector<CohortResult> drained_;  // the other half of the drain (drain_finished): same reserved capacity
     VerificationScratch verification_;
     std::unique_ptr<StepScratch> step_scratch_;
     std::uint64_t order_ = 0, steps_ = 0, rows_ = 0, used_bytes_ = 0;

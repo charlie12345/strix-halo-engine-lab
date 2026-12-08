@@ -16,6 +16,7 @@
 #include "strix/serve/bpe_tokenizer.hpp"
 #include "strix/serve/engine.hpp"
 #include "strix/serve/prefix_join.hpp"
+#include "strix/serve/prefill_group.hpp"
 #include "strix/qpf2k_defaults.hpp"
 #include "strix/hip_indexed_attention_launcher.hpp"
 #include "strix/serve/health.hpp"
@@ -1758,9 +1759,15 @@ public:
             if (!prompt) break;
             if (!run_prompt_group(*prompt) && !run_prompt_windows(*prompt)) step_single_prompt(*prompt);
         }
-        for (auto* s : members)
-            if (s->retired || !s->greedy || !s->pending.valid())
-                throw std::runtime_error("cohort lane group: a member's prompt failed");
+        // A failed member's own exception is only in its retired result (retire_failed_slot): name it in the error.
+        std::vector<serve::GroupMemberFailure> failed;
+        for (std::size_t k = 0; k < members.size(); ++k) {
+            const auto& s = *members[k];
+            if (!s.retired && s.greedy && s.pending.valid()) continue;
+            failed.push_back({indices[k], s.retired, static_cast<bool>(s.greedy), s.pending.valid(),
+                s.retired ? std::string_view(s.result.finish) : std::string_view(), s.result.error});
+        }
+        if (!failed.empty()) throw std::runtime_error(serve::group_member_failure_message(failed, members.size()));
     }
     void lane_release(std::size_t index) {
         EngineCall call(engine_call_);

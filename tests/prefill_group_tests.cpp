@@ -264,9 +264,28 @@ void one_pass_burst() {
     check(got.size() == 1U, "more than kBurstRouteLookahead other-class prompts in a row: the group stops (bounded)");
 }
 
+// A grouped prompt call whose member failed names the member and its own error (the member's exception is otherwise
+// lost in its retired result); the incumbent text stays the prefix.
+void group_member_failure_text() {
+    const std::string prefix = "cohort lane group: a member's prompt failed";
+    check(group_member_failure_message({}, 8U) == prefix, "no failed member: the incumbent text alone");
+    const std::array<GroupMemberFailure, 2> two{{
+        {3U, true, false, false, "execution_failure", "MTP window owner refused the block"},
+        {5U, true, false, false, "execution_failure", "other"}}};
+    const auto m = group_member_failure_message(two, 8U);
+    check(m.rfind(prefix, 0) == 0, "the incumbent text is the prefix");
+    check(m == prefix + " (2 of 8; lane 3: retired no-runtime no-pending-row finish=execution_failure "
+                        "error=MTP window owner refused the block)", "first failed member: lane, state, finish and error");
+    check(m.find("other") == std::string::npos, "only the first failed member's error is quoted");
+    const std::array<GroupMemberFailure, 1> quiet{{{0U, false, false, true, {}, {}}}};
+    check(group_member_failure_message(quiet, 2U) == prefix + " (1 of 2; lane 0: no-runtime error=none-recorded)",
+          "a member without a runtime and without a recorded error is still named");
+}
+
 }  // namespace
 
 int main() {
+    group_member_failure_text();
     resident_refusals();
     one_pass_burst();
     qwen_cuda_group_rules();

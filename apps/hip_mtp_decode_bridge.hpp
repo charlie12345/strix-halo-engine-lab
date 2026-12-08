@@ -1956,6 +1956,10 @@ private:
         s.target->replace_token_sampler({});
         // Predictor priming and cache checkpoints use the configured draft identity for every prompt.
         enable_draft_(*s.runtime, s.request.prompt, s.request.sampler);
+        // STRIX_SERVE_RECEIPT=1: the slot's per-request predictor setup before its prompt pass (diagnostic only).
+        if (serve::cycle_receipt_enabled())
+            std::fprintf(stderr, "strix-serve-request-setup/v1 route=cohort slot=%td setup_ms=%.3f\n", index,
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
         s.prompt_start = start;
         end_prefix_entries(s);
         s.waits_for=nullptr;s.join_wait={};
@@ -3629,6 +3633,12 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                         if(parents->tiled.cache) parents->tiled.cache->set_retention(q.cache_retention != serve::CacheRetention::no_store, q.session_id);
                         enable_draft(q.prompt);
                         if (q.sampler && m.sample_speculation && m.draft_chain) runtime->set_draft_sampler(q.sampler);
+                        // STRIX_SERVE_RECEIPT=1: the per-request rebuild of the predictor (fresh runtime, draft chain,
+                        // head rows) before the prompt pass, a host interval inside prompt_ms (diagnostic only).
+                        if(serve::cycle_receipt_enabled())
+                            std::fprintf(stderr,"strix-serve-request-setup/v1 route=single request=%llu setup_ms=%.3f\n",
+                                static_cast<unsigned long long>(served),
+                                std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-request_start).count());
                         std::string request_receipt;
                         DeferredMtpPriming request_priming;
                         const bool defer_request=spec::mtp_defer::decode_phase_priming() &&

@@ -12,8 +12,9 @@
 //                                 is only this rank's REQUEST: the ranks agree the mode at the wire-mode exchange or
 //                                 at agree_link() (wire_mode.hpp: one-way only when both allow it) and the link uses
 //                                 the agreed mode
-//   STRIX_PAIR_LINK_DEVICE_CRC=0  host CRC of each piece on this rank (the sender copies it to the host, the
-//                                 receiver reads it back); the wire is the same, so the ranks may differ
+//   STRIX_PAIR_LINK_DEVICE_CRC=0  host CRC of each routed piece (the sender copies it to the host, the receiver reads
+//                                 it back). A request too: the device CRC runs only when both ranks allow it, else
+//                                 both compute the host CRC of a routed piece (and the seam keeps its CRC)
 #include "strix/dist/communicator_hip.hpp"
 #include "strix/dist/open_transport.hpp"
 #include "strix/env_flags.hpp"
@@ -81,9 +82,13 @@ public:
     [[nodiscard]] TransferMode requested_transfer() const noexcept {
         return !comm_ ? TransferMode::host_only : one_way_ ? TransferMode::one_way : TransferMode::symmetric;
     }
-    void use_transfer(TransferMode agreed) {
-        if ((agreed == TransferMode::host_only) != !comm_) throw std::logic_error("pair link: agreed transfer mode does not match the route");
-        if (comm_) one_way_ = agreed == TransferMode::one_way;
+    // This rank's device-CRC request (STRIX_PAIR_LINK_DEVICE_CRC); meaningful only with a device route.
+    [[nodiscard]] bool requested_device_crc() const noexcept { return comm_ && device_crc_; }
+    // The agreed link facts, before any worker starts: transfer mode and where a routed piece's CRC is computed.
+    void use_agreement(const LinkAgreement& agreed) {
+        if ((agreed.transfer == TransferMode::host_only) != !comm_) throw std::logic_error("pair link: agreed transfer mode does not match the route");
+        if (comm_) one_way_ = agreed.transfer == TransferMode::one_way;
+        device_crc_ = comm_ && agreed.device_crc;
     }
     // Every byte of send() / receive() is checked below this link (dist::Transport::verifies_delivery, the usb4
     // integrity links): a pipe on it skips its own host piece CRC (PipeOptions::delivery_verified).
@@ -92,9 +97,9 @@ public:
     // both ranks, before any pipe (wire_mode.hpp agree_link): the link takes the agreed transfer mode, the caller the
     // agreed CRC elision. Never the local STRIX_PAIR_LINK_ONE_WAY alone.
     LinkAgreement agree_link() {
-        const auto agreed = pair::agree_link(LinkOffer{requested_transfer(), verifies_delivery()},
+        const auto agreed = pair::agree_link(LinkOffer{requested_transfer(), verifies_delivery(), requested_device_crc()},
             [this](std::span<const std::byte> out, std::span<std::byte> in) { exchange_control(out, in); });
-        use_transfer(agreed.transfer);
+        use_agreement(agreed);
         return agreed;
     }
     // After the pipe joined: retires what the device route still holds and prints the link's byte receipt.

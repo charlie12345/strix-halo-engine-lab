@@ -16,9 +16,13 @@
 //   the link uses the AGREED mode, never its local switch. Rule (deterministic, same on both ranks): equal -> that mode;
 //   one_way against symmetric -> symmetric (one-way only if BOTH ranks allow it); host_only against a device route ->
 //   refusal naming both values (the ranks would route a piece differently).
+// - Device CRC of routed pieces: a routed piece's seam CRC is computed on the device at both ends only when BOTH ranks
+//   allow it (STRIX_PAIR_LINK_DEVICE_CRC is a request); otherwise both ranks compute the host CRC of that piece, so the
+//   two ends never disagree on where a piece's CRC comes from.
 // - Seam CRC elision: a rank whose link verifies every delivered byte (dist::Transport::verifies_delivery) may omit the
-//   seam's second host CRC. The pipe elides it only when BOTH links verify; otherwise both ranks keep the incumbent CRC
-//   form (no refusal, no mid-prompt mismatch).
+//   seam's second host CRC. The pipe elides it only when BOTH links verify AND every routed piece keeps a CRC (no
+//   device route, or the device CRC agreed on both ranks): the control link's guarantee never stands in for a payload
+//   that took the device route. Otherwise both ranks keep the incumbent CRC form (no refusal, no mid-prompt mismatch).
 //
 // pair_startup: the earlier pair startup boundary. Every pair rank (state handoff or prefill-only) opens the link there and
 // exchanges its PairAdmission record (protocol, pipelined prefix, prompt rows, rank-local status) before any rank-local
@@ -69,8 +73,19 @@ inline std::uint64_t two_stage_fnv(std::string_view cut_text, std::uint32_t laye
 // What both ranks run after a successful agreement (the descriptor or the standalone link agreement).
 struct LinkAgreement {
     TransferMode transfer = TransferMode::host_only;  // the device transfer mode both ranks use
-    bool crc_elided = false;                          // both links verify delivery: the seam omits its second host CRC
+    bool crc_elided = false;                          // the seam omits its second host CRC (see the rule above)
+    bool device_crc = false;                          // routed pieces carry the device-computed CRC on both ranks
 };
+
+// The negotiated facts from both ranks' requests (the same on both ranks for the same pair of requests).
+inline LinkAgreement agreed_link(TransferMode transfer, bool verifies_mine, bool verifies_peer, bool device_crc_mine,
+                                 bool device_crc_peer) noexcept {
+    LinkAgreement out;
+    out.transfer = transfer;
+    out.device_crc = transfer != TransferMode::host_only && device_crc_mine && device_crc_peer;
+    out.crc_elided = verifies_mine && verifies_peer && (transfer == TransferMode::host_only || out.device_crc);
+    return out;
+}
 using WireAgreement = LinkAgreement;
 
 // Empty when the two transfer-mode requests can be reconciled, else the refusal naming both values.
@@ -106,11 +121,12 @@ struct WireMode {
     // fixed-tile word). Negotiated, not compared: agree_wire_mode returns the AND of both ranks.
     bool crc_elided = false;
     bool mtp = false;                // the state handoff carries the MTP drafter state (bit 1 of the post-prefill word)
+    bool device_crc = false;         // request: routed pieces' CRC on the device (bit 8 of the transfer word); negotiated
 
     std::array<std::uint64_t, kWords> words() const noexcept {
         return {kMagic, static_cast<std::uint64_t>(form), map_fnv, frames,
                 (fixed_tiles ? 1ULL : 0ULL) | (crc_elided ? 2ULL : 0ULL), (handoff ? 1ULL : 0ULL) | (mtp ? 2ULL : 0ULL),
-                static_cast<std::uint64_t>(transfer)};
+                static_cast<std::uint64_t>(transfer) | (device_crc ? 0x100ULL : 0ULL)};
     }
 };
 
@@ -185,7 +201,8 @@ inline std::string wire_mode_mismatch(const WireMode& mine, std::span<const std:
         if ((own[i] & compared[i]) != (peer[i] & compared[i]))
             return std::string("pair prefill wire mode differs between the ranks: ") + names[i] + " " +
                 std::to_string(own[i]) + " here, " + std::to_string(peer[i]) + " on the peer";
-    if (auto why = transfer_mode_mismatch(own[6], peer[6]); !why.empty()) return "pair prefill: " + why;
+    if ((peer[6] & ~0x1ffULL) != 0U) return "pair prefill: unknown transfer word of the peer: " + std::to_string(peer[6]);
+    if (auto why = transfer_mode_mismatch(own[6] & 0xffU, peer[6] & 0xffU); !why.empty()) return "pair prefill: " + why;
     return {};
 }
 
@@ -198,7 +215,8 @@ WireAgreement agree_wire_mode(const WireMode& mine, Exchange&& exchange) {
     std::array<std::uint64_t, WireMode::kWords> peer{};
     exchange(std::as_bytes(std::span(own)), std::as_writable_bytes(std::span(peer)));
     if (auto why = wire_mode_mismatch(mine, peer); !why.empty()) throw std::runtime_error(std::move(why));
-    return {agreed_transfer_mode(mine.transfer, peer[6]), mine.crc_elided && (peer[4] & 2ULL) != 0U};
+    const auto transfer = agreed_transfer_mode(mine.transfer, peer[6] & 0xffU);
+    return agreed_link(transfer, mine.crc_elided, (peer[4] & 2ULL) != 0U, mine.device_crc, (peer[6] & 0x100ULL) != 0U);
 }
 
 // The standalone link agreement for pair sessions without a WireMode descriptor (other engines' pair pipes): the same
@@ -209,13 +227,14 @@ struct LinkOffer {
     static constexpr std::size_t kWords = 3;
     TransferMode transfer = TransferMode::host_only;
     bool verifies_delivery = false;
+    bool device_crc = false;  // request: routed pieces' CRC on the device
     std::array<std::uint64_t, kWords> words() const noexcept {
-        return {kMagic, static_cast<std::uint64_t>(transfer), verifies_delivery ? 1ULL : 0ULL};
+        return {kMagic, static_cast<std::uint64_t>(transfer), (verifies_delivery ? 1ULL : 0ULL) | (device_crc ? 2ULL : 0ULL)};
     }
 };
 
 inline std::string link_offer_mismatch(const LinkOffer& mine, std::span<const std::uint64_t, LinkOffer::kWords> peer) {
-    if (peer[0] != LinkOffer::kMagic || peer[2] > 1U)
+    if (peer[0] != LinkOffer::kMagic || peer[2] > 3U)
         return "pair link agreement: the peer is at another protocol point or version (tag " + std::to_string(peer[0]) + ")";
     if (auto why = transfer_mode_mismatch(static_cast<std::uint64_t>(mine.transfer), peer[1]); !why.empty())
         return "pair link agreement: " + why;
@@ -228,7 +247,8 @@ LinkAgreement agree_link(const LinkOffer& mine, Exchange&& exchange) {
     std::array<std::uint64_t, LinkOffer::kWords> peer{};
     exchange(std::as_bytes(std::span(own)), std::as_writable_bytes(std::span(peer)));
     if (auto why = link_offer_mismatch(mine, peer); !why.empty()) throw std::runtime_error(std::move(why));
-    return {agreed_transfer_mode(mine.transfer, peer[1]), mine.verifies_delivery && peer[2] == 1U};
+    return agreed_link(agreed_transfer_mode(mine.transfer, peer[1]), mine.verifies_delivery, (peer[2] & 1U) != 0U,
+                       mine.device_crc, (peer[2] & 2U) != 0U);
 }
 
 // The seam CRC elision alone, for a host-only pair pipe: agree_link with no device route.

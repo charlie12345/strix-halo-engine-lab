@@ -245,8 +245,34 @@ int main() {
                     const TransferMode want = m0 == TransferMode::host_only ? TransferMode::host_only
                         : (m0 == TransferMode::one_way && m1 == TransferMode::one_way) ? TransferMode::one_way : TransferMode::symmetric;
                     expect(got[0].transfer == want && got[1].transfer == want, "link agreement: the same transfer mode on both ranks");
-                    expect(got[0].crc_elided == v && got[1].crc_elided == v, "link agreement: CRC elision is the AND on both ranks");
+                    // Neither rank requested the device CRC: a routed piece would keep only the control link's
+                    // guarantee, so the elision holds on a host-only link alone.
+                    const bool want_elided = v && want == TransferMode::host_only;
+                    expect(got[0].crc_elided == want_elided && got[1].crc_elided == want_elided,
+                        "link agreement: CRC elision is the AND on both ranks, and never over an unchecked device route");
+                    expect(!got[0].device_crc && !got[1].device_crc, "link agreement: no device CRC unless both request it");
                 }
+        // Device CRC of routed pieces: agreed only when both ranks request it (both directions); then, and only then,
+        // the seam CRC elision may hold on a device route.
+        for (const auto& req : {std::pair{false, false}, std::pair{true, false}, std::pair{false, true}, std::pair{true, true}}) {
+            std::array<strix::pair::LinkAgreement, 2> got{};
+            bool h = false;
+            (void)run_pair([&](auto exchange) { got[0] = strix::pair::agree_link(LinkOffer{TransferMode::one_way, true, req.first}, exchange); },
+                           [&](auto exchange) { got[1] = strix::pair::agree_link(LinkOffer{TransferMode::one_way, true, req.second}, exchange); }, &h);
+            const bool both = req.first && req.second;
+            expect(!h && got[0].device_crc == both && got[1].device_crc == both, "device CRC only when both ranks request it");
+            expect(got[0].crc_elided == both && got[1].crc_elided == both, "elision on a device route only with the device CRC on both");
+            WireMode w0 = two, w1 = two;
+            w0.transfer = w1.transfer = TransferMode::symmetric;
+            w0.crc_elided = w1.crc_elided = true;
+            w0.device_crc = req.first;
+            w1.device_crc = req.second;
+            std::array<strix::pair::WireAgreement, 2> wa{};
+            (void)run_pair([&](auto exchange) { wa[0] = strix::pair::agree_wire_mode(w0, exchange); },
+                           [&](auto exchange) { wa[1] = strix::pair::agree_wire_mode(w1, exchange); }, &h);
+            expect(!h && wa[0].device_crc == both && wa[1].device_crc == both && wa[0].crc_elided == both && wa[1].crc_elided == both,
+                "the wire descriptor applies the same device-CRC rule");
+        }
         bool h = false;
         auto rr = run_pair([&](auto exchange) { (void)strix::pair::agree_link(LinkOffer{}, exchange); },
                            [&](auto exchange) { (void)strix::pair::agree_wire_mode(two, exchange); }, &h);

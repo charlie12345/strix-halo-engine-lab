@@ -118,9 +118,10 @@ inline HipMtpTargetHiddenTicket run_pair_tiled_mtp_prompt(std::span<const std::u
     wire.mtp=true;
     wire.transfer=link->requested_transfer();
     wire.crc_elided=link->verifies_delivery();
+    wire.device_crc=link->requested_device_crc();
     const auto agreement=pair::agree_wire_mode(wire,
         [&](std::span<const std::byte> out,std::span<std::byte> in){link->exchange_control(out,in);});
-    link->use_transfer(agreement.transfer);  // the agreed device transfer mode, never this rank's switch alone
+    link->use_agreement(agreement);  // the agreed transfer mode and routed-piece CRC, never this rank's switches alone
     const bool crc_elided=agreement.crc_elided;
     if(fixed_tiles)
         link->agree_prefill(rank,geometry,cut,frames,native_tail ? all_tokens : tokens,resources.model_weights->model_content_identity,

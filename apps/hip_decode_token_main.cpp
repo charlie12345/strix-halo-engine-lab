@@ -6825,9 +6825,10 @@ static int run_decode_entry(
             pair_wire.handoff = strix::qwen_pp::decode_enabled();
             pair_wire.transfer = pair_link->requested_transfer();
             pair_wire.crc_elided = pair_link->verifies_delivery();
+            pair_wire.device_crc = pair_link->requested_device_crc();
             const auto pair_agreement = strix::pair::agree_wire_mode(pair_wire,
                 [&](std::span<const std::byte> out, std::span<std::byte> in) { pair_link->exchange_control(out, in); });
-            pair_link->use_transfer(pair_agreement.transfer);
+            pair_link->use_agreement(pair_agreement);
             const bool pair_crc_elided = pair_agreement.crc_elided;
             // Pipe workers, their destructors and the mux reader abort the one link through this serialized adapter.
             strix::pair::SerialAbort pair_abort([&](const std::string& why) { pair_link->abort(why); });

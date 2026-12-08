@@ -89,6 +89,9 @@
                 }
             }
             const strix::pair::StageCut stage_cut(cut);
+            // Both ranks take the agreed transfer mode and routed-piece CRC (never one rank's switches alone); this
+            // pipe keeps its seam CRC, so the agreed elision is not used here.
+            (void)wire.agree_link();
             wire.agree_prefill(rank, geometry, stage_cut, frames, prompt, mapped.file_sha256(),
                 session.state_layout_identity, known_prefill_plan->prefill_execution_identity,
                 known_prefill_plan->prefill_kernel_plan_identity);

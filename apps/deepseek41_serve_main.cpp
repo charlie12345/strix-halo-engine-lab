@@ -126,6 +126,7 @@
 #include "strix/deepseek41/dspark/ds41_dspark_vocab.hpp"
 #include "strix/deepseek41/dspark/hip_ds41_dspark.hpp"
 #include "strix/serve/async_decode.hpp"
+#include "strix/serve/step_gap.hpp"
 #include "strix/deepseek41_prefill.hpp"
 #include "strix/deepseek41_prefix_cache.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"  // mixed_row_cost_enabled: the shared pricing switch
@@ -2813,8 +2814,10 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
     // where rank 0's decode loop spends its time (stderr every 100 steps and at the end)
     struct Profile {
         std::uint64_t steps = 0;
-        double plan = 0.0, control = 0.0, step = 0.0, finish = 0.0, between = 0.0;
+        double plan = 0.0, control = 0.0, step = 0.0, finish = 0.0;
         Clock::time_point last_end;
+        // gaps between steps: busy (a request running) vs idle (none running: startup, client turnaround, next prompt)
+        strix::serve::StepGapLedger gaps;
         // steps by row count (1..16) and by requests running (0..8+), and the steps whose drafting was allowed
         std::array<std::uint64_t, 17> by_rows{};
         std::array<std::uint64_t, 9> by_running{};
@@ -2832,8 +2835,12 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
         }
         void print(const strix::deepseek41::BatchSpeculator* sp) const {
             const double n = static_cast<double>(steps);
-            std::fprintf(stderr, "loop profile: %llu steps; per step ms: plan %.2f, control %.2f, step %.2f, finish %.2f, between steps %.2f",
-                         static_cast<unsigned long long>(steps), plan * 1e3 / n, control * 1e3 / n, step * 1e3 / n, finish * 1e3 / n, between * 1e3 / n);
+            const auto& g = gaps.totals();
+            std::fprintf(stderr, "loop profile: %llu steps; per step ms: plan %.2f, control %.2f, step %.2f, finish %.2f, between steps %.2f"
+                         " (busy gaps %llu, %.2f ms each); idle %.2f s over %llu gaps (no request running, not per step)",
+                         static_cast<unsigned long long>(steps), plan * 1e3 / n, control * 1e3 / n, step * 1e3 / n, finish * 1e3 / n,
+                         g.busy_s * 1e3 / n, static_cast<unsigned long long>(g.busy_gaps), strix::serve::StepGapLedger::Totals::per(g.busy_s, g.busy_gaps),
+                         g.idle_s, static_cast<unsigned long long>(g.idle_gaps));
             if (sp) {
                 const auto& st = sp->stats();
                 const auto& c = sp->controller().costs();
@@ -2971,6 +2978,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
         pool_release(r.seq.slot);
         free_slots.push_back(r.seq.slot);
         running.erase(running.begin() + static_cast<std::ptrdiff_t>(i));
+        if (running.empty()) prof.gaps.mark_idle();
         if (run_on && run_window.open()) {
             if (reason == "cancelled") run_window.cancel();
             if (running.empty()) {
@@ -3469,7 +3477,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
         worked = true;
         const bool armed = serve::observe_armed();  // one load per step: the draft tally and the published snapshot
         const auto t_loop = Clock::now();
-        if (prof.steps != 0U) prof.between += std::chrono::duration<double>(t_loop - prof.last_end).count();
+        prof.gaps.step_begin(t_loop);
         strix::deepseek41::PlannedStep planned;
         if (pre) {
             planned = *pre;
@@ -3601,6 +3609,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
         prof.step += std::chrono::duration<double>(last_round - t0).count();
         prof.finish += std::chrono::duration<double>(Clock::now() - last_round).count();
         prof.last_end = Clock::now();
+        prof.gaps.step_end(prof.last_end);
         if (run_on) {  // the step interval is the forward; planning, control and the commit work are host control
             std::uint64_t emitted = 0;
             for (const auto* seq : seqs)
@@ -4403,10 +4412,11 @@ struct CohortEngineOps {
     std::vector<std::vector<std::uint32_t>> hist;  // the ids each slot's state holds, positions [0, position)
     std::vector<BatchRow> step_rows;
     StepProfile profile{};  // the native route's per-row-count step profile (printed at stop)
-    // host time between consecutive steps while busy (gaps under 1 s): the shared scheduler's cost per step
-    double between_s = 0.0;
-    std::uint64_t between_n = 0;
-    std::chrono::steady_clock::time_point last_end{};
+    // time between consecutive steps: busy gaps split into DSpark drafting, prompt prefill and the host residual (the
+    // shared scheduler's own cost per step); idle gaps (no slot reserved, or 1 s and longer) kept apart
+    strix::serve::StepGapLedger gaps;
+    std::vector<bool> active;  // slots reserved and not yet released
+    std::size_t active_n = 0;
     std::vector<std::uint32_t> sample_rows;  // first target row of each segment in the last step
     std::vector<std::vector<float>> prefill_logits;  // local vocabulary slices in prompt member order
     CohortDspark* drafter = nullptr;  // this rank's slots only
@@ -4430,7 +4440,9 @@ struct CohortEngineOps {
             throw std::logic_error("cohort DSpark: draft without local committed target rows");
         const auto start = Clock::now();
         auto out = drafter->draft(slot, hist[slot], anchor, depth);
-        draft_seconds.fetch_add(std::chrono::duration<double>(Clock::now() - start).count(), std::memory_order_relaxed);
+        const auto end = Clock::now();
+        gaps.add(strix::serve::StepGapLedger::Work::draft, start, end);
+        draft_seconds.fetch_add(std::chrono::duration<double>(end - start).count(), std::memory_order_relaxed);
         draft_calls.fetch_add(1U, std::memory_order_relaxed);
         draft_batches.fetch_add(1U, std::memory_order_relaxed);
         return out;
@@ -4455,7 +4467,9 @@ struct CohortEngineOps {
             requests.push_back({lane.slot, lane.anchor, lane.room});
         }
         out = drafter->device.draft_batch(requests);
-        draft_seconds.fetch_add(std::chrono::duration<double>(Clock::now() - start).count(), std::memory_order_relaxed);
+        const auto end = Clock::now();
+        gaps.add(strix::serve::StepGapLedger::Work::draft, start, end);
+        draft_seconds.fetch_add(std::chrono::duration<double>(end - start).count(), std::memory_order_relaxed);
         draft_calls.fetch_add(lanes.size(), std::memory_order_relaxed);
         draft_batches.fetch_add(1U, std::memory_order_relaxed);
         return out;
@@ -4486,10 +4500,16 @@ struct CohortEngineOps {
         else if (!fwd.reserve(slot, context))
             throw std::runtime_error("cohort route: no KV room for slot " + std::to_string(slot));
         hist.at(slot).clear();
+        if (active.size() <= slot) active.resize(static_cast<std::size_t>(slot) + 1U, false);
+        if (!active[slot]) active[slot] = true, ++active_n;
     }
     void release(std::uint32_t slot) {
         fwd.release(slot);
         hist.at(slot).clear();
+        if (slot < active.size() && active[slot]) {
+            active[slot] = false;
+            if (--active_n == 0U) gaps.mark_idle();
+        }
     }
     void with_decode_overlap(serve::DecodeOverlap& overlap, const serve::DecodeOverlap::Forward& forward) {
         overlap.bind_stream(fwd.stream(), forward);
@@ -4504,13 +4524,9 @@ struct CohortEngineOps {
             step_rows.push_back(BatchRow{row.slot, row.token});
             hist.at(row.slot).push_back(row.token);
         }
-        const auto t0 = std::chrono::steady_clock::now();
-        if (last_end != std::chrono::steady_clock::time_point{}) {
-            const double gap = std::chrono::duration<double>(t0 - last_end).count();
-            if (gap < 1.0) between_s += gap, ++between_n;
-        }
+        gaps.step_begin(Clock::now());
         const auto& t = fwd.step(step_rows);
-        last_end = std::chrono::steady_clock::now();
+        gaps.step_end(Clock::now());
         profile.add(fwd.last_stats());
         dog.progress();
         return t;
@@ -4525,6 +4541,7 @@ struct CohortEngineOps {
     // Grouped whole prompts into fresh reserved slots: ONE DevicePrefill::run_group pass (the private lead's group).
     void prefill_group(std::span<const std::uint32_t> slots, std::span<const std::span<const std::uint32_t>> prompts,
                        std::span<std::uint32_t> firsts) {
+        const auto start = Clock::now();
         std::vector<SlotPrefill::GroupMember> members(slots.size());
         for (std::size_t i = 0; i < slots.size(); ++i) {
             auto& history = hist.at(slots[i]);
@@ -4538,11 +4555,18 @@ struct CohortEngineOps {
             firsts[i] = outs.at(i).next_token;
             seed(slots[i], outs[i].seed);
         }
+        gaps.add(strix::serve::StepGapLedger::Work::prefill, start, Clock::now());
         dog.progress();
     }
     std::uint32_t prefill(std::uint32_t slot, std::span<const std::uint32_t> tokens, std::uint64_t at) {
         auto& h = hist.at(slot);
         if (h.size() != at) throw std::logic_error("cohort route: prefill out of step with the slot");
+        const auto start = Clock::now();
+        struct Timed {  // the prefill's time inside the open gap (a lead segment's step closes and reopens it)
+            strix::serve::StepGapLedger& g;
+            Clock::time_point from;
+            ~Timed() { g.add(strix::serve::StepGapLedger::Work::prefill, from, Clock::now()); }
+        } timed{gaps, start};
         if (at == 0U) {  // a fresh prompt: the device prefill in its default pieces (no prefix cache on this route)
             const std::vector<std::uint32_t> prompt(tokens.begin(), tokens.end());
             prefill_logits.resize(1U);
@@ -4656,9 +4680,13 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
     CohortEngineOps ops(fwd, *prefill, dog, a, drafter.get(), rank, draft_ranks);
     const auto print_profile = [&ops, rank] {
         ops.profile.print(rank);
-        std::fprintf(stderr, "rank %u: cohort route between steps %.2f ms over %llu busy gaps\n", rank,
-                     ops.between_n ? 1e3 * ops.between_s / static_cast<double>(ops.between_n) : 0.0,
-                     static_cast<unsigned long long>(ops.between_n));
+        const auto& g = ops.gaps.totals();
+        using Gap = strix::serve::StepGapLedger::Totals;
+        std::fprintf(stderr, "rank %u: cohort route between steps %.2f ms over %llu busy gaps (draft %.2f, prefill %.2f, host %.2f ms per gap);"
+                     " idle %.2f s over %llu gaps (no slot reserved or >= 1 s, not per step)\n", rank,
+                     Gap::per(g.busy_s, g.busy_gaps), static_cast<unsigned long long>(g.busy_gaps), Gap::per(g.draft_s, g.busy_gaps),
+                     Gap::per(g.prefill_s, g.busy_gaps), Gap::per(g.host_s(), g.busy_gaps), g.idle_s,
+                     static_cast<unsigned long long>(g.idle_gaps));
         std::fprintf(stderr, "rank %u: cohort DSpark calls %llu total_ms %.2f pair_exchanges %llu pair_ms %.2f\n", rank,
                      static_cast<unsigned long long>(ops.draft_calls.load()), 1e3 * ops.draft_seconds.load(),
                      static_cast<unsigned long long>(ops.draft_exchanges.load()), 1e3 * ops.draft_exchange_seconds.load());

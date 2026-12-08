@@ -142,8 +142,11 @@ def documented_where(root: Path) -> dict[str, str]:
     where: dict[str, str] = {}
     for entry in census.DOC_PATHS:
         path = root / entry
+        # Order by the case-sensitive path parts (the PurePosixPath order of the CI) on every host: a Windows Path
+        # compares case-insensitively and would name another first document for some switches.
         files = [path] if path.is_file() else sorted(
-            p for p in path.rglob("*") if p.suffix in census.DOC_EXT) if path.is_dir() else []
+            (p for p in path.rglob("*") if p.suffix in census.DOC_EXT),
+            key=lambda p: p.relative_to(root).parts) if path.is_dir() else []
         for file in files:
             rel = file.relative_to(root).as_posix()
             if rel.startswith("docs/levers/"):

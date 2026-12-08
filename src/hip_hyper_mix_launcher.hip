@@ -4676,12 +4676,13 @@ void launch_typed(
                         const dim3 grid(low_waves + inject_waves, context.logical_rows);
                         const auto* inject_weights = inject_runtime ? reinterpret_cast<const void*>(inject_runtime->address) : nullptr;
                         auto* injection = injection_output ? reinterpret_cast<float*>(injection_output->address) : nullptr;
-                        // STRIX_HC_LANE_RING ("1" = on; unset = the LaneX form): the same chain with the wave's
+                        // STRIX_HC_LANE_RING (default on; "0" = the LaneX form): the same chain with the wave's
                         // weight rows loaded RingGeo::depth groups ahead through LDS (lane_chain_q8_lane_ring; whole
-                        // ring turns). Default off until the depth-2 form is measured (the depth-4 form's 34 KB loop
-                        // overflowed the instruction cache: plain EXACT decode +3.5 %, allin56 g29 ticket).
+                        // ring turns). The depth-2 form is bitwise the LaneX chain and measured faster in plain EXACT
+                        // decode (strict ABBA x2, logits identical); the depth-4 form had overflowed the instruction
+                        // cache (+3.5 %), so depth stays at 2 (hc_geometry.hpp).
                         using RingGeo = ::strix::core::hc::LaneChainRing<chains, 32U>;
-                        static const bool ring = strix::envcfg::flag("STRIX_HC_LANE_RING", false);
+                        static const bool ring = strix::envcfg::flag("STRIX_HC_LANE_RING", true);
                         namespace c1 = core::q8_c1;
                         const auto* down = reinterpret_cast<const void*>(down_runtime.address);
                         if (ring && q8_injection && reinterpret_cast<std::uintptr_t>(normalized) % 16U == 0U && RingGeo::admits(width))

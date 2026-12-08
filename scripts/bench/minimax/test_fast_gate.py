@@ -48,9 +48,9 @@ class FastGateRun(unittest.TestCase):
         return r.stdout
 
     def test_default_peer_wait_is_short(self):
-        # Rank 1 announces itself only after rank 0 connects; the generic 120 s wait would idle every ticket.
+        # Rank 1 announces itself only after rank 0 connects, so its early kv line is the ready signal; the wait is a cap.
         out = self.run_kit({})
-        self.assertIn("peer_wait=3 base=m3l40", out)
+        self.assertIn("peer_wait=30 base=m3l40", out)  # a cap: the early kv line ends the wait
         self.assertEqual((self.d / "out" / "m3l40.env").read_text(encoding="utf-8").strip(), "STRIX_MM_PF_MSA_FLASH=3")
 
     def test_explicit_peer_wait_wins(self):

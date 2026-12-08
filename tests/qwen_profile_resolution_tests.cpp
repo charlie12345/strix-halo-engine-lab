@@ -1,4 +1,5 @@
 #include "../apps/qwen_effective_config.hpp"
+#include "strix/levers.hpp"
 #include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "strix/model_description.hpp"
 #include <algorithm>
@@ -677,7 +678,8 @@ void lossy_switch_class_sweep() {
     // under EXACT by the shared admission (resolve, environment spelling) and is an unqualified candidate under FAST.
     std::vector<std::string> lossy{"STRIX_MOE_H32_IMAGE", "STRIX_MOE_EXPERT_GEMM", "STRIX_QPF2K_QSA_UNION_CAP",
         "STRIX_MOE_DECODE_DOT2", "STRIX_QSA_DECODE_SPLIT_K", "STRIX_QWEN_PROMPT_MOE_WMMA_BF16",
-        "STRIX_PREFILL_MOE_BF16_CODE", "STRIX_PREFILL_Q8_BF16", "STRIX_PREFILL_HC_DOWN_I8"};
+        "STRIX_PREFILL_MOE_BF16_CODE", "STRIX_PREFILL_Q8_BF16", "STRIX_PREFILL_HC_DOWN_I8",
+        "STRIX_PREFILL_MOE_KQUANT_BF16_ACTIVATION"};
     for (unsigned i = 0; i < strix::kPrefillOptions.size(); ++i)
         if (strix::prefill_option_bit(i) & strix::kPrefillOptionsCandidates) lossy.emplace_back(strix::kPrefillOptions[i].env);
     for (const auto& key : lossy) {
@@ -694,6 +696,34 @@ void lossy_switch_class_sweep() {
             input.allow_pending = true;
             check(refuses(pr::Name::standard, input), "EXACT refuses it under pending admission too");
         }
+    }
+}
+// Class sweep, the other direction: the same-bits schedule switches stay admitted under EXACT. Every flag the generated
+// lever registry classifies `exact` (including the folded C1 rows STRIX_Q8_C1_*), plus the folded C1 schedule switches
+// read through the qpf2k defaults (routed-expert loads-ahead, the serial R1 glue, the GDN step `wave` trait), resolves
+// under every tier with either spelling, and no bit-changing profile row owns any of them.
+void exact_admits_same_bits_levers() {
+    std::vector<std::string> same_bits{"STRIX_MOE_WAVE_AHEAD", "STRIX_MOE_R1_GLUE_FUSE", "STRIX_GDN_STEP_WAVE"};
+    for (const auto& d : strix::levers::registry())
+        if (d.tier == "exact" && d.type == "flag") same_bits.emplace_back(d.name);
+    for (const auto* key : {"STRIX_Q8_C1_SHARED_DOWN", "STRIX_Q8_C1_HC", "STRIX_Q8_C1_HC_ORDERED", "STRIX_Q8_C1_HC_UP",
+                            "STRIX_Q8_C1_HEAD", "STRIX_Q8_ROWS_SHORT_K", "STRIX_COHORT_QSA2_VERIFY",
+                            "STRIX_COHORT_EXACT_WEIGHT_REUSE", "STRIX_MTP_SERIAL_SCRATCH_POOL"}) {
+        const auto* d = strix::levers::find(key);
+        check(d != nullptr && d->tier == "exact", (std::string("the registry classifies ") + key + " exact").c_str());
+    }
+    for (const auto& key : same_bits) {
+        for (const auto& lever : pr::levers())
+            check(lever.env != key || lever.kind != pr::Kind::bit_changing,
+                  ("no bit-changing profile row owns the same-bits switch " + key).c_str());
+        for (const auto* value : {"0", "1"})
+            for (const auto tier : {pr::Name::standard, pr::Name::fast, pr::Name::quality, pr::Name::turbo})
+                for (const bool allow : {false, true}) {
+                    Env env{{key, value}};
+                    pr::Inputs input{{}, lookup(env), allow};
+                    check(!refuses(tier, input), ("the same-bits switch " + key + "=" + value + " is admitted under " +
+                                                  pr::name(tier)).c_str());
+                }
     }
 }
 // Spellings that switch on a pending bit-changing row without naming it (BF16 code schedules, Q8 BF16 epoch, HC next
@@ -914,6 +944,7 @@ int main(int argc,char** argv) try {
     prefill_candidate_pending_admission();
     qsa_union_cap_admission();
     lossy_switch_class_sweep();
+    exact_admits_same_bits_levers();
     implied_spelling_pending_admission();
     startup_environment_carries_admission_inputs();
     dense_a8_reference_routes();

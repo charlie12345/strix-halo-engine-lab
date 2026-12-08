@@ -31,7 +31,7 @@ void expect(bool ok, const std::string& what) {
 
 // An explicit tiled MTP command (the option fixture of hip_mtp_decode_options_tests): 16 calibration ids, the pinned
 // drafter and the batched route's prefix windows over rows 2,4,8. `http`: the single-request HTTP route (--http-batch 0).
-std::vector<std::string> base_args(bool http) {
+std::vector<std::string> base_args(bool http, const char* http_batch = "0") {
     const std::string sha(64, '1');
     std::vector<std::string> args{"decoder", "target.gguf"};
     for (int i = 1; i <= 16; ++i) args.push_back(std::to_string(i));
@@ -55,7 +55,7 @@ std::vector<std::string> base_args(bool http) {
         "--known-prefix-window", "--known-prefix-full-rows", "--known-prefix-prefill-rows", "256",
         "--known-prefix-workspace-budget-bytes", "1", "--known-prefix-host-metadata-budget-bytes", "2",
         "--known-prefix-uma-budget-bytes", "1", "--known-prefix-host-headroom-bytes", "0"});
-    if (http) args.insert(args.end(), {"--http-serve", "--http-batch", "0"});
+    if (http) args.insert(args.end(), {"--http-serve", "--http-batch", http_batch});
     return args;
 }
 
@@ -297,31 +297,73 @@ void keepalive_parity() {
     set_env("STRIX_DISPATCH_KEEPALIVE_US", nullptr);
 }
 
-// Registry sweep: every registered resolver switch of the profile/exact/fast tiers plus the keepalive switch, set to each
-// of its spellings, resolves the same fields on the CLI and on the single-request HTTP route.
+// Registry sweep: every registered resolver switch of the profile/exact/fast/turbo tiers plus the keepalive switch, set
+// to each of its spellings, resolves the same fields on the CLI, the single-request HTTP route and the HTTP cohort route
+// (--http-batch 4). A spelling one route accepts and another refuses is a parity failure, not a skip.
 void registry_sweep() {
     struct Probe { std::string name; std::vector<std::string> values; };
     std::vector<Probe> probes{{"STRIX_DISPATCH_KEEPALIVE_US", {"0", "25", "40"}}};
     for (const auto& d : strix::levers::registry()) {
-        if (d.tier != "profile" && d.tier != "exact" && d.tier != "fast") continue;
+        if (d.tier != "profile" && d.tier != "exact" && d.tier != "fast" && d.tier != "turbo") continue;
         if (d.name == "STRIX_DISPATCH_KEEPALIVE_US") continue;
         if (d.type == "flag") probes.push_back({std::string(d.name), {"0", "1"}});
     }
-    int compared = 0;
+    int compared = 0, refused = 0;
     for (const auto& probe : probes) {
         for (const auto& value : probe.values) {
             set_env(probe.name.c_str(), value.c_str());
-            std::string a, b;
-            bool cli_ok = true, http_ok = true;
-            try { a = resolved(parse(base_args(false))); } catch (const std::exception&) { cli_ok = false; }
-            try { b = resolved(parse(base_args(true))); } catch (const std::exception&) { http_ok = false; }
+            std::string res[3], err[3];
+            bool ok[3] = {true, true, true};
+            const std::vector<std::string> args[3] = {base_args(false), base_args(true), base_args(true, "4")};
+            for (int k = 0; k < 3; ++k) {
+                try { res[k] = resolved(parse(args[k])); } catch (const std::exception& e) { ok[k] = false; err[k] = e.what(); }
+            }
             set_env(probe.name.c_str(), nullptr);
-            if (cli_ok != http_ok || !cli_ok) continue;  // refused (by one or both): options are reported by parity_sweep
+            const std::string label = probe.name + "=" + value;
+            expect(ok[0] == ok[1] && ok[1] == ok[2], label + ": accepted by some routes only (CLI " + (ok[0] ? "ok" : err[0]) +
+                   "; single " + (ok[1] ? "ok" : err[1]) + "; cohort " + (ok[2] ? "ok" : err[2]) + ")");
+            if (!ok[0] || !ok[1] || !ok[2]) { ++refused; continue; }
             ++compared;
-            expect(a == b, probe.name + "=" + value + ": CLI vs single HTTP\n  cli  " + a + "\n  http " + b);
+            expect(res[0] == res[1], label + ": CLI vs single HTTP\n  cli    " + res[0] + "\n  single " + res[1]);
+            expect(res[0] == res[2], label + ": CLI vs HTTP cohort\n  cli    " + res[0] + "\n  cohort " + res[2]);
         }
     }
-    std::cout << "registry sweep: " << probes.size() << " switches, " << compared << " compared spellings\n";
+    std::cout << "registry sweep: " << probes.size() << " switches, " << compared << " compared spellings on 3 routes, "
+              << refused << " refused by every route\n";
+}
+
+// The drafter bundle every route synthesizes from the registry drafter (profile_mtp_bundle_arguments): the draft-head
+// options (Q4_0 prefix rows, prefix vocabulary) resolve the same for the CLI / single HTTP route (served = false) and
+// the HTTP cohort (served = true) under every spelling of their switches. The intentional difference is the verify
+// window set: the cohort keeps the batched route's 2/4/8 owner set (bundle_draft_depth), which the tests of
+// qwen_mtp_bundle_tests pin; it is not compared here.
+void drafter_bundle_parity() {
+    MtpProfileBundleInputs inputs;
+    inputs.sidecar = "qwen4-35b-a3b-mtp-1207-q8_0.gguf";
+    const auto* profile = strix::find_mtp_draft_profile("qwen4-1207");
+    expect(profile != nullptr, "the qwen4-1207 drafter is registered");
+    if (!profile) return;
+    const auto head = [&](bool served) {
+        inputs.served = served;
+        const auto plan = profile_mtp_bundle_arguments(*profile, inputs);
+        std::string text;
+        for (std::size_t k = 0; k < plan.argv.size(); ++k)
+            if (plan.argv[k] == "--mtp-draft-q4" || plan.argv[k] == "--mtp-draft-vocab")
+                text += plan.argv[k] + (k + 1 < plan.argv.size() && !plan.argv[k + 1].starts_with("--") ? "=" + plan.argv[k + 1] : "") + " ";
+        return text;
+    };
+    int compared = 0;
+    for (const char* key : {"STRIX_MTP_PROFILE_DRAFT_Q4", "STRIX_MTP_PROFILE_DRAFT_VOCAB", "STRIX_MTP_PROFILE_PREFIX_VOCAB"})
+        for (const char* value : {static_cast<const char*>(nullptr), "0", "1"}) {
+            set_env(key, value);
+            const auto cli = head(false), cohort = head(true);
+            set_env(key, nullptr);
+            expect(cli == cohort, std::string(key) + "=" + (value ? value : "unset") + ": CLI '" + cli + "' vs cohort '" + cohort + "'");
+            if (std::string_view(key) == "STRIX_MTP_PROFILE_DRAFT_Q4" && !value)
+                expect(cli.find("--mtp-draft-q4") != std::string::npos, "the default drafts Q4_0 prefix rows on every route");
+            ++compared;
+        }
+    std::cout << "drafter bundle parity: " << compared << " spellings, CLI == cohort draft head\n";
 }
 
 }  // namespace
@@ -332,6 +374,7 @@ int main() {
     keepalive_binding_shared();
     keepalive_parity();
     registry_sweep();
+    drafter_bundle_parity();
     std::cout << "qwen CLI/HTTP parity tests: failures=" << failures << '\n';
     return failures ? 1 : 0;
 }

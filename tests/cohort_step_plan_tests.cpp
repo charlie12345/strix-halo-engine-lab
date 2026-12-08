@@ -633,7 +633,38 @@ void check_ab_rounds() {
             strix::known_window_cohort_feature_off_at(true, 3U, "gdn64", "gdn64"));
     cycle = 0;
 }
+// Served UD (a K-quant head with no multi-row form) keeps per-row selectors: its owners carry no greedy replies.
+// The cohort gate refused every such member at every width (the first request aborted the server); token selection
+// is not an admission fact, and the LM-head step attaches greedy segments only to members that carry replies.
+static void check_member_selection_forms() {
+    strix::KnownWindowCohortMember ud{true, true, 4U, 4U, 0U, true, false};
+    strix::KnownWindowCohortMember q4k = ud;
+    q4k.greedy_replies = true;
+    require(strix::known_window_cohort_member_admitted(ud));
+    require(strix::known_window_cohort_member_admitted(q4k));
+    ud.active_rows = 3U;
+    require(strix::known_window_cohort_member_admitted(ud));
+    // Every other clause still refuses.
+    for (int clause = 0; clause < 5; ++clause) {
+        auto m = q4k;
+        if (clause == 0) m.complete = false;
+        if (clause == 1) m.idle = false;
+        if (clause == 2) m.tokens = 2U;
+        if (clause == 3) m.active_rows = 5U;
+        if (clause == 4) m.same_model = false;
+        require(!strix::known_window_cohort_member_admitted(m));
+    }
+    const auto has = [](const strix::KnownWindowCohortMember& m) { return m.greedy_replies; };
+    const std::array<strix::KnownWindowCohortMember, 3> all{q4k, q4k, q4k};
+    require(strix::known_window_cohort_greedy_members(all, has) == std::vector<std::size_t>{0U, 1U, 2U});
+    const std::array<strix::KnownWindowCohortMember, 3> none{ud, ud, ud};
+    require(strix::known_window_cohort_greedy_members(none, has).empty());
+    const std::array<strix::KnownWindowCohortMember, 3> mixed{ud, q4k, ud};
+    require(strix::known_window_cohort_greedy_members(mixed, has) == std::vector<std::size_t>{1U});
+}
+
 int main(int argc, char* argv[]) {
+    check_member_selection_forms();
     check_budget_tail();
     check_pad_layout();
     check_ab_rounds();

@@ -2430,10 +2430,12 @@ struct HipKnownPrefixWindow::Impl {
                 for (const auto& m : members) { const auto own = m.run->step_rows(i); all.insert(all.end(), own.begin(), own.end()); }
                 rows = std::span<const ExecutionDispatchContext>(all);
             }
-            // Each session's argmax rows land in its own owner's replies, read by its own capture.
+            // Each session's argmax rows land in its own owner's replies, read by its own capture; a session
+            // without replies selects per row from its own logits (known_window_cohort_greedy_members).
             std::vector<HipLmHeadGreedyRows> greedy;
-            for (const auto& m : members)
-                greedy.push_back({m.run->step_rows(i), m.impl->greedy_partials, m.impl->greedy_replies});
+            for (const auto a : known_window_cohort_greedy_members(members,
+                     [](const CohortMember& m) { return m.impl->greedy_replies != nullptr; }))
+                greedy.push_back({members[a].run->step_rows(i), members[a].impl->greedy_partials, members[a].impl->greedy_replies});
             lm_head_rows_with_greedy(rows, head_config, greedy);
             break;
         }
@@ -2595,13 +2597,21 @@ struct HipKnownPrefixWindow::Impl {
         for (std::size_t a = 0; a < members.size(); ++a) {
             const auto& m = members[a];
             const auto& model = *members[0].impl;
-            if (!m.impl || !m.session || !m.capture || m.impl->failed || m.impl->prefill ||
-                m.impl->executing || m.tokens.size() != m.impl->logical_rows() || m.active_rows > m.tokens.size() ||
-                !m.impl->greedy_replies ||
-                m.impl->scope.stream != stream || m.impl->serial.execution_identity != model.serial.execution_identity ||
-                m.impl->window.mode.size() != model.window.mode.size() ||
-                m.impl->resources.model_manifest != model.resources.model_manifest ||
-                m.impl->resources.model_weights != model.resources.model_weights)
+            KnownWindowCohortMember facts;
+            facts.complete = m.impl && m.session && m.capture;
+            if (facts.complete) {
+                facts.idle = !m.impl->failed && !m.impl->prefill && !m.impl->executing;
+                facts.tokens = m.tokens.size();
+                facts.logical_rows = m.impl->logical_rows();
+                facts.active_rows = m.active_rows;
+                facts.same_model = m.impl->scope.stream == stream &&
+                    m.impl->serial.execution_identity == model.serial.execution_identity &&
+                    m.impl->window.mode.size() == model.window.mode.size() &&
+                    m.impl->resources.model_manifest == model.resources.model_manifest &&
+                    m.impl->resources.model_weights == model.resources.model_weights;
+                facts.greedy_replies = m.impl->greedy_replies != nullptr;
+            }
+            if (!known_window_cohort_member_admitted(facts))
                 throw std::invalid_argument("known-window cohort members must be idle closed owners of one model on the primary's stream");
             for (std::size_t b = 0; b < a; ++b)
                 if (members[b].impl == m.impl || members[b].session == m.session ||

@@ -13,6 +13,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace strix {
 
@@ -207,5 +208,37 @@ private:
     std::uint64_t parity_ = 0;
     std::chrono::steady_clock::time_point start_{};
 };
+
+// Admission of one cohort member against the cohort's lead (execute_cohort_chunks). Token selection is not an
+// admission fact: a member whose window carries mapped greedy-row replies gets its rows' argmax from the LM-head
+// step, and a member without them (a head with no multi-row form, e.g. a K-quant head, or STRIX_MTP_GREEDY_ROWS=0)
+// selects through its capture's per-row selectors over its own logit rows, as its single window does. Both select
+// the same tokens, so both are admitted, in one pass too.
+struct KnownWindowCohortMember {
+    bool complete = false;        // owner, session and capture are present
+    bool idle = false;            // not failed, not in prefill, not executing
+    std::size_t tokens = 0;       // the member's input rows
+    std::size_t logical_rows = 0; // its window's rows
+    std::size_t active_rows = 0;  // 0 = every row
+    bool same_model = false;      // stream, execution identity, step count, manifest and weights equal the lead's
+    bool greedy_replies = false;  // selection form only, never a refusal
+};
+[[nodiscard]] constexpr bool known_window_cohort_member_admitted(const KnownWindowCohortMember& m) noexcept {
+    return m.complete && m.idle && m.tokens == m.logical_rows && m.active_rows <= m.tokens && m.same_model;
+}
+
+// The members whose rows get greedy segments in a cohort LM-head step, in member order: those that carry replies.
+// With every member covered the fused head writes them; otherwise the head runs alone and each segment finishes
+// after it, and the others select per row from their own logits.
+template <class Members, class HasReplies>
+[[nodiscard]] std::vector<std::size_t> known_window_cohort_greedy_members(const Members& members, HasReplies has_replies) {
+    std::vector<std::size_t> out;
+    std::size_t index = 0;
+    for (const auto& member : members) {
+        if (has_replies(member)) out.push_back(index);
+        ++index;
+    }
+    return out;
+}
 
 }  // namespace strix

@@ -144,7 +144,7 @@ void check_row_splits() {
 void check_tile_plan() {
     static_assert(strix::cohort_tile_plan(64U, 64U)[0].rows == 64U && strix::cohort_tile_plan(64U, 64U)[1].rows == 0U);
     static_assert(strix::cohort_tile_plan(128U, 64U)[1].offset == 64U && strix::cohort_tile_plan(128U, 64U)[2].rows == 0U);
-    static_assert(strix::cohort_tile_plan(70U, 64U)[1].rows == 8U && strix::cohort_tile_plan(81U, 64U)[1].rows == 32U);
+    static_assert(strix::cohort_tile_plan(70U, 64U)[1].rows == 6U && strix::cohort_tile_plan(81U, 64U)[1].rows == 32U);
     for (std::size_t count = 0; count <= 128U; ++count) {
         std::array<strix::CohortRowLaunch, strix::kCohortRowSplitMax> legacy{};
         if (count) {

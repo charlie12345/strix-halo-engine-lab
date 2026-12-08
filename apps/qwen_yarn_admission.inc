@@ -174,8 +174,6 @@ inline constexpr std::array yarn_environment_rules{
     // Serial MoE glue launches (clear, route checks, quantizer, merge, scan, commit, status) perform no rotation.
     YarnEnvironmentRule{"STRIX_MOE_ROUTE_VALIDATE_FUSED", YarnEnvironmentClass::nonrotary, ""},
     YarnEnvironmentRule{"STRIX_MOE_R1_GLUE_FUSE", YarnEnvironmentClass::nonrotary, ""},
-    // Routed-expert loads-ahead schedule (same leaves and bits as the chunk loop) has no rotary arithmetic.
-    YarnEnvironmentRule{"STRIX_MOE_WAVE_AHEAD", YarnEnvironmentClass::nonrotary, ""},
     // Last-layer cache-only QSA step (strix/qsa_cache_only.hpp): its only rotary site is the k norm/rope of the
     // full step (norm_rope group/wave/per-set kernels under with_qwen_rotary) with the q / index-query heads left out.
     YarnEnvironmentRule{"STRIX_QSA_CACHE_ONLY", YarnEnvironmentClass::nonrotary, ""},

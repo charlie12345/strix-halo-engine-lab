@@ -1749,7 +1749,7 @@ struct PreparedQ4kA8 {
     moe_q4k_a8::RuntimeWorkspace layout;
     moe_q4k_a8::Request request;
     moe_q4k_a8::Bindings bindings;
-    bool grouped_q51, slot_parallel_q51, glue_fuse;
+    bool grouped_q51, slot_parallel_q51, glue_fuse, tail_fold;
     std::optional<moe_q4k_a8::DownRequest> a8_down_request;
     moe_q4k_a8::DownBindings a8_down_bindings;
 };
@@ -1793,11 +1793,28 @@ PreparedQ4kA8 prepare_q4k_a8(const HipMoeExpertsLauncherConfig& config,
     const auto down_type = tensors.down.manifest->ggml_type;
     const bool integer_down = weight::hip::gsq_integer_down(down_type, config.a8_down_q51, config.a8_down_q80,
         moe_q4k_a8::q20_a8_enabled());
+    const bool grouped_q51=config.grouped_exact_q51_down && down_type==7U && !integer_down;
+    const bool slot_parallel_q51=grouped_q51 && config.q51_slot_parallel_down;
     // The q4_prof prologue already folds validation into the quantizer and owns
-    // adjacent ticket storage. Preserve that plan when it is admitted.
-    const bool glue_fuse = integer_down && config.deferred_moe_status && hip_graph_status() == nullptr &&
-        layout.status_offset == layout.accumulation_offset + layout.accumulation_bytes &&
-        layout.accumulation_bytes % 4U == 0U && moe_r1_glue_fuse_enabled();
+    // adjacent ticket storage. Preserve that plan when it is admitted. The float
+    // slot-parallel Q5_1 down writes the same slot-major raw dots as the A8 down, so
+    // the same prologue and serial tail serve it (the tail is its merge kernel's
+    // ordered v_fmac, finite scan, commit and record: same bits, same status).
+    moe_slot_merge::SerialGlueInputs glue_inputs;
+    glue_inputs.integer_down = integer_down;
+    glue_inputs.float_slot_rawdots = slot_parallel_q51;
+    glue_inputs.deferred_status = config.deferred_moe_status;
+    glue_inputs.graph_capture = hip_graph_status() != nullptr;
+    glue_inputs.status_follows_accumulation = layout.status_offset == layout.accumulation_offset + layout.accumulation_bytes;
+    glue_inputs.accumulation_words = layout.accumulation_bytes % 4U == 0U;
+    glue_inputs.glue_enabled = moe_r1_glue_fuse_enabled();
+    // The slot-merge tickets directly follow the status word, so the same prologue clear zeroes them.
+    glue_inputs.tickets_follow_status = layout.ticket_offset == layout.status_offset + 4U;
+    glue_inputs.ticket_bytes_match = layout.ticket_bytes == 4ULL * moe_slot_merge::ticket_words(config.hidden_size);
+    glue_inputs.top_k = config.top_k;
+    glue_inputs.fold_enabled = moe_r1_tail_fold_enabled();
+    const auto glue_plan = moe_slot_merge::serial_glue_plan(glue_inputs);
+    const bool glue_fuse = glue_plan.glue_fuse;
     const auto status = producer_status && !glue_fuse
         ? moe_q4k_a8::DeviceBytes{reinterpret_cast<std::uintptr_t>(producer_status), sizeof(std::uint32_t)}
         : slice(layout.status_offset, sizeof(std::uint32_t));
@@ -1812,8 +1829,6 @@ PreparedQ4kA8 prepare_q4k_a8(const HipMoeExpertsLauncherConfig& config,
     moe_q4k_a8::validate(request,bindings);
     if (const auto gsq_plan = weight::hip::gsq_gate_needs_integer_down(gate_type, integer_down); !gsq_plan)
         throw std::invalid_argument(gsq_plan.reason);
-    const bool grouped_q51=config.grouped_exact_q51_down && down_type==7U && !integer_down;
-    const bool slot_parallel_q51=grouped_q51 && config.q51_slot_parallel_down;
     if(grouped_q51) {
         const q51_grouped_down::Request q51_request{true,q51_grouped_down::numerical_identity,
             {config.hidden_size,config.intermediate_size,config.expert_count,config.top_k}};
@@ -1831,7 +1846,8 @@ PreparedQ4kA8 prepare_q4k_a8(const HipMoeExpertsLauncherConfig& config,
                 {temporary.address+layout.rawdots_offset,layout.rawdots_bytes}});
         }
     }
-    PreparedQ4kA8 result{layout, request, bindings, grouped_q51, slot_parallel_q51, glue_fuse, std::nullopt, {}};
+    PreparedQ4kA8 result{layout, request, bindings, grouped_q51, slot_parallel_q51, glue_fuse, glue_plan.tail_fold,
+        std::nullopt, {}};
     if (integer_down) {
         const moe_q4k_a8::DownRequest down_request{true,moe_q4k_a8::down_numerical_identity(down_type),
             {config.hidden_size,config.intermediate_size,config.expert_count,config.top_k},down_type};
@@ -1872,10 +1888,7 @@ void launch_q4k_a8_typed(const HipMoeExpertsLauncherConfig& config,
     // accumulation clear plus its status write cover the bytes of the clear below.
     const bool producer_status = bindings.status.address != temporary.address + layout.status_offset;
     const bool glue_fuse = prepared.glue_fuse;
-    // The slot-merge tickets directly follow the status word, so the same prologue clear zeroes them.
-    const bool tail_fold = glue_fuse && layout.ticket_offset == layout.status_offset + 4U &&
-        layout.ticket_bytes == 4ULL * moe_slot_merge::ticket_words(config.hidden_size) &&
-        config.top_k <= moe_slot_merge::max_slots && moe_r1_tail_fold_enabled();
+    const bool tail_fold = prepared.tail_fold;  // moe_slot_merge::serial_glue_plan (A8 down producer only)
     if (glue_fuse) {
         moe_q4k_a8::enqueue_serial_prologue_probe(request,bindings,accumulation,
             static_cast<unsigned>((layout.accumulation_bytes + (tail_fold ? 4U + layout.ticket_bytes : 0U)) / 4U),
@@ -1942,15 +1955,29 @@ void launch_q4k_a8_typed(const HipMoeExpertsLauncherConfig& config,
             counter.fetch_add(1,std::memory_order_relaxed);
         }
     } else if (glue_fuse) {
-        moe_q4k_a8::enqueue_down_rawdots(*prepared.a8_down_request,
-            prepared.a8_down_bindings,hip_execution_stream());
+        const float* tail_rawdots = nullptr;
+        if (prepared.a8_down_request) {
+            moe_q4k_a8::enqueue_down_rawdots(*prepared.a8_down_request,
+                prepared.a8_down_bindings,hip_execution_stream());
+            tail_rawdots = reinterpret_cast<const float*>(prepared.a8_down_bindings.rawdots.address);
+        } else {
+            // Float slot-parallel Q5_1 down (admitted only with slot_parallel_q51): its raw dots, then the same tail.
+            auto* rawdots=reinterpret_cast<float*>(temporary.address+layout.rawdots_offset);
+            launch_q51_slot_parallel_dot(workspace,routes,reinterpret_cast<const void*>(tensors.down.runtime->address),
+                config.intermediate_size,config.hidden_size,config.expert_count,config.top_k,rawdots,status,
+                hip_execution_stream());
+            check_hip(hipGetLastError(),"native slot-parallel Q5_1 raw dots (fused tail)");
+            tail_rawdots = rawdots;
+        }
         STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(q4k_a8_serial_tail_kernel<Storage>),dim3(1),dim3(1024),0,hip_execution_stream(),
-            reinterpret_cast<const float*>(prepared.a8_down_bindings.rawdots.address),routes,weights,config.hidden_size,
+            tail_rawdots,routes,weights,config.hidden_size,
             config.expert_count,config.top_k,accumulation,reinterpret_cast<Storage*>(output.address),status,
             config.activation == HipActivationStorage::bf16,reinterpret_cast<DeferredMoeFirstError*>(hip_deferred_moe_status()),
             static_cast<std::uint32_t>(DeferredMoeDomain::q4k_a8));
         check_hip(hipGetLastError(),"Q4K A8 serial fused merge/commit");
-        if (config.q4k_a8_stats) {
+        if (config.q4k_a8_stats && !prepared.a8_down_request) {
+            config.q4k_a8_stats->slot_parallel_q51_submissions.fetch_add(1,std::memory_order_relaxed);
+        } else if (config.q4k_a8_stats) {
             auto& counter = prepared.a8_down_request->weight_type == 7U ?
                 config.q4k_a8_stats->a8_down_q51_submissions : config.q4k_a8_stats->a8_down_q80_submissions;
             counter.fetch_add(1,std::memory_order_relaxed);

@@ -166,6 +166,33 @@ int main() {
     for (std::uint32_t hidden = 256U; hidden <= 2560U; hidden += 256U)
         expect(4U + 4U * sm::ticket_words(hidden) <= 256U, "ticket words fit the status pad");
     expect(sm::last_arrival(9U, 10U) && !sm::last_arrival(8U, 10U), "last arrival");
+    {
+        // Serial glue plan: the fused glue serves both slot-major raw-dot producers; the in-launch fold only the A8
+        // down; every admission term and both switches decline independently.
+        sm::SerialGlueInputs in;
+        in.deferred_status = in.status_follows_accumulation = in.accumulation_words = true;
+        in.tickets_follow_status = in.ticket_bytes_match = true;
+        in.top_k = 8U;
+        expect(!sm::serial_glue_plan(in).glue_fuse, "no raw-dot producer: incumbent glue");
+        auto a8 = in; a8.integer_down = true;
+        expect(sm::serial_glue_plan(a8).glue_fuse && sm::serial_glue_plan(a8).tail_fold, "A8 down: glue + fold");
+        auto q51 = in; q51.float_slot_rawdots = true;
+        expect(sm::serial_glue_plan(q51).glue_fuse && !sm::serial_glue_plan(q51).tail_fold,
+               "float slot-parallel Q5_1: glue, never the in-launch fold");
+        for (const auto* base : {&a8, &q51}) {
+            auto x = *base; x.deferred_status = false; expect(!sm::serial_glue_plan(x).glue_fuse, "needs deferred status");
+            x = *base; x.graph_capture = true; expect(!sm::serial_glue_plan(x).glue_fuse, "eager only");
+            x = *base; x.status_follows_accumulation = false; expect(!sm::serial_glue_plan(x).glue_fuse, "status adjacency");
+            x = *base; x.accumulation_words = false; expect(!sm::serial_glue_plan(x).glue_fuse, "word clear");
+            x = *base; x.glue_enabled = false;
+            expect(!sm::serial_glue_plan(x).glue_fuse && !sm::serial_glue_plan(x).tail_fold, "glue off switch");
+        }
+        auto x = a8; x.fold_enabled = false;
+        expect(sm::serial_glue_plan(x).glue_fuse && !sm::serial_glue_plan(x).tail_fold, "fold off switch keeps glue");
+        x = a8; x.top_k = sm::max_slots + 1U; expect(!sm::serial_glue_plan(x).tail_fold, "fold slot bound");
+        x = a8; x.tickets_follow_status = false; expect(!sm::serial_glue_plan(x).tail_fold, "ticket adjacency");
+        static_assert(sm::serial_glue_plan(sm::SerialGlueInputs{}).glue_fuse == false);
+    }
     expect(sm::fails_commit(0x7f7f8000U, true) && !sm::fails_commit(0x7f7f8000U, false), "bf16 commit threshold");
     expect(sm::fails_commit(0xff800000U, false) && sm::fails_commit(0x7fc00000U, false), "inf / nan fail");
     expect(sm::bf16_rne(0x3f808000U) == 0x3f80U && sm::bf16_rne(0x3f818000U) == 0x3f82U, "bf16 ties to even");

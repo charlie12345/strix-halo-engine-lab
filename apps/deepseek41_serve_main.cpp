@@ -5290,9 +5290,20 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
         const auto local = strix::deploy::probe_device();
         const auto spec = a.deploy_spec ? *a.deploy_spec : strix::deploy::Spec{};
         const auto devices = strix::pair::mode_inspection_devices(spec, a.rank, local);
+        // The live order (run_rank): the deployment plan first, then the decision on the plan's geometry, so a
+        // manifest that admits another context or slot count is inspected exactly as it will execute.
+        std::optional<strix::deploy::Plan> plan;
+        if (a.deploy_spec) {
+            plan = strix::deploy::resolve(spec, strix::deploy::inspection_devices(spec, a.rank, local), Ds41FootprintProvider(a));
+            if (!plan->refused) {
+                const auto g = strix::pair::plan_geometry(*plan);
+                a.context = g.context; a.slots = g.slots;
+            }
+        }
         const auto decision = deepseek_pair_mode(a, devices);
         auto config = serve::Json::object();
         config.set("pair_mode", strix::pair::mode_json(decision));
+        if (plan) config.set("deployment", serve::parse_json(plan->to_json()));
         std::cout << config.dump() << '\n';
         return decision.preferred && !decision.effective ? 2 : 0;
     }

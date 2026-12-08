@@ -315,6 +315,10 @@ int main() {
         expect(strix::pair::default_stage_map(42U, 1U).text() == "0,21,42", "default one window = two-stage cut");
         expect(strix::pair::default_stage_map(12U, 9U).virtual_stages() == 1U, "12 layers: stages of >= 4 layers -> v = 1");
         expect(strix::pair::default_stage_map(16U, 9U).virtual_stages() == 2U, "16 layers -> v = 2");
+        // max_windows (k-pf2run): interleave only up to the measured crossover; Qwen4 40 layers binds 4.
+        expect(strix::pair::default_stage_map(40U, 4U, 3U, 4U, 2U, 4U).virtual_stages() == 3U, "40 layers 4 windows, max 4 -> v = 3");
+        expect(strix::pair::default_stage_map(40U, 16U, 3U, 4U, 2U, 4U).virtual_stages() == 1U, "40 layers 16 windows, max 4 -> v = 1");
+        expect(strix::pair::default_stage_map(40U, 16U).virtual_stages() == 3U, "no max_windows: unchanged default");
     }
     {   // the shared planner: rows per window and v from the prompt length, the layer cost and the link cost
         using strix::pair::LayerPipeCost;

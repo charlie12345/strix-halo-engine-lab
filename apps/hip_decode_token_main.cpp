@@ -6510,12 +6510,14 @@ static int run_decode_entry(
                 auto map = strix::pair::StageMap::parse(map_text, pair_geometry.layers);
                 if (map.stages() > 2U) pair_stage_map = std::move(map);
             } else if (!pair_cut_env && !pair_cost_env) {
-                // Default pair form: the shared default_stage_map (v = 3 at two or more windows, v = 1 for one). Measured
-                // Qwen4 UD 8K (k-pf2run t8, bitwise = one node in EXACT and TURBO): v=3 12.43 s vs v=2 13.14 s vs v=1
-                // 14.29 s EXACT, 1.66 s vs 1.75 s TURBO. A two-stage STRIX_PAIR_STAGE_MAP (or an explicit cut) keeps v = 1.
+                // Default pair form: the shared default_stage_map, v = 3 at 2..4 windows, else v = 1. Measured Qwen4 UD
+                // (k-pf2run, bitwise = one node in EXACT and TURBO): 8K (4 windows) v=3 12.77 s vs v=1 14.32 s EXACT,
+                // 1.67 vs 1.76 s TURBO; 32K (16) v=3 6.64 vs v=1 6.33 s TURBO, 51.21 vs 51.18 s EXACT. A two-stage
+                // STRIX_PAIR_STAGE_MAP (or an explicit cut) keeps v = 1; an explicit map picks any v.
+                constexpr std::uint64_t pair_interleave_max_windows = 4U;
                 const std::uint64_t window_rows = std::max<std::uint64_t>(known_prefill_plan->logical_rows, 1U);
                 const auto windows = (static_cast<std::uint64_t>(pair_prompt_size) + window_rows - 1U) / window_rows;
-                auto map = strix::pair::default_stage_map(pair_geometry.layers, windows);
+                auto map = strix::pair::default_stage_map(pair_geometry.layers, windows, 3U, 4U, 2U, pair_interleave_max_windows);
                 if (map.stages() > 2U) pair_stage_map = std::move(map);
             }
             const auto pair_range = pair_rank == 0U ? "0:" + pair_cut_text : pair_cut_text + ":" + std::to_string(pair_geometry.layers);

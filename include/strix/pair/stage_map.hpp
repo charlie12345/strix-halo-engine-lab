@@ -129,10 +129,15 @@ inline StageMap balance_map(std::span<const double> layer_ms, double tail_ms, st
 // ranks (Hy4 42 layers, 2048-row
 // windows, bitwise equal to v = 1): v = 3 beats v = 1 by 13-17 % at 4 windows (8K) and 4 % at 16 (32K). One window has
 // nothing to overlap: v = 1. v is lowered until every stage holds at least `min_layers` layers.
+// `max_windows` (0: no limit) bounds where interleaving pays: it saves about one window of fill/drain per prompt but
+// moves 2v-1 seams per window instead of one, so past some window count the extra link time wins. Measured Qwen4 UD
+// (k-pf2run, two Strix over usb4, 2048-row windows): v=3 -11 % EXACT / -5 % TURBO at 4 windows, +5 % TURBO / tie
+// EXACT at 16.
 [[nodiscard]] inline StageMap default_stage_map(std::uint32_t layers, std::uint64_t windows, std::uint32_t v = 3U,
-                                                std::uint32_t min_layers = 4U, unsigned world = 2U) {
+                                                std::uint32_t min_layers = 4U, unsigned world = 2U,
+                                                std::uint64_t max_windows = 0U) {
     if (world < 2U || layers < world) throw std::invalid_argument("pair stage map: a layer pipeline needs at least one layer per rank");
-    if (windows < 2U) v = 1U;
+    if (windows < 2U || (max_windows != 0U && windows > max_windows)) v = 1U;
     v = std::min(v, layers / world / std::max(min_layers, 1U));
     return uniform_stage_map(layers, std::max(v, 1U), world);
 }

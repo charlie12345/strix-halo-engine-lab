@@ -5,9 +5,12 @@
 // scan: one CTA (8 waves) per value head; wave w owns value columns 16 w .. 16 w + 15 and holds S^T for them
 // (8 tiles, 64 FP32 per lane). C32 prefetches into registers. C64 stages Q/K on demand and
 // reuses their LDS for T/P and finally O, with V and Z consumed from global memory where used.
+// Occupancy target per schedule: the C32 CTA holds ~40.8 KiB of LDS (three CTAs per 128 KiB WGP = 6 waves per SIMD); the
+// C64 CTA holds ~52.5 KiB (two CTAs = 4 waves per SIMD), so its target is 4. An unreachable target of 6 is reported as
+// "failed to meet occupancy target" (an error under -Werror with ROCm 7.2.4). C32 keeps 6: same attribute, same code.
 template <GdnRecurrentStorage Storage, bool B16, class Epilogue = RawCore,
     strix::RecurrentStateType State = strix::RecurrentStateType::f32, unsigned C = kC>
-__global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6))) void scan_kernel(GdnPrefillRows rows, std::uint32_t count,
+__global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(C == kWideC ? 4 : 6))) void scan_kernel(GdnPrefillRows rows, std::uint32_t count,
     typename strix::attn_core::rstate::Codec<State>::Elem* state,
     std::uint32_t key_heads, Conv conv, Scratch in, Epilogue epilogue = {}) {
     using Codec = strix::attn_core::rstate::Codec<State>;

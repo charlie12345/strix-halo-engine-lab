@@ -116,8 +116,9 @@ STRIX_QPF2K_GDN_FP16_CHUNK=3 ./build/strix-hip-gdn-fp16-chunk-tests --time
 
 ## C64 candidate
 
-Start the HIP CLI or HTTP server with `--profile turbo --gdn-fp16-chunk 4`. The environment equivalent is
-`STRIX_QPF2K_GDN_FP16_CHUNK=4` with the TURBO profile. Value `1` selects C32 revision 2 for comparisons. The existing
+Start the HIP CLI or HTTP server with `--profile turbo --allow-pending --gdn-fp16-chunk 4`. The environment equivalent is
+`STRIX_QPF2K_GDN_FP16_CHUNK=4` with the TURBO profile and `STRIX_QWEN_PROFILE_ALLOW_PENDING=1`; without the pending
+admission the value is refused, so C64 stays outside public resolution until its gates pass. Value `1` selects C32 revision 2 for comparisons. The existing
 individual and master off controls remove the GDN option, and the `gdnchunk16c64-v1` tag separates the candidate's
 compiled execution, recurrent state and prefix-cache identities. C64 is opt-in while its quality and timing gates are pending.
 

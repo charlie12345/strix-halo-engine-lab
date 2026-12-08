@@ -976,8 +976,13 @@ int main() try {
             auto server = cli;
             server.tokens.clear();
             server.http_serve = true;
-            const auto command = resolve_effective_config({cli, {}, false}, q4, info, file, "other-content", caps, memory);
-            const auto served = resolve_effective_config({server, {}, false}, q4, info, file, "other-content", caps, memory);
+            // gate v2 pending: outside public resolution unless the shared pending admission is set.
+            const auto unadmitted = resolve_effective_config({cli, {}, false}, q4, info, file, "other-content", caps, memory);
+            expect(!(numerical_profile_pair(unadmitted.options).fast_components & kFastPrefillMoeKQuantBf16Activation),
+                "compact activation is not resolved without --allow-pending while its gate is pending");
+            const Environment pending{{"STRIX_QWEN_PROFILE_ALLOW_PENDING", "1"}};
+            const auto command = resolve_effective_config({cli, pending, false}, q4, info, file, "other-content", caps, memory);
+            const auto served = resolve_effective_config({server, pending, false}, q4, info, file, "other-content", caps, memory);
             const auto base = numerical_profile_pair(without.options);
             const auto pair = numerical_profile_pair(command.options);
             constexpr auto activation = kFastPrefillMoeKQuantBf16Activation;
@@ -988,7 +993,7 @@ int main() try {
                 !qwen_lever::prompt_moe_wmma_request_withdrawn(served.options.prompt_moe_wmma_auto_selected, cli.tokens.size()),
                 "compact activation is explicit TURBO with a common CLI/server prompt identity");
             cli.prompt_moe_wmma_request = false;
-            const auto disabled = resolve_effective_config({cli, {}, false}, q4, info, file, "other-content", caps, memory);
+            const auto disabled = resolve_effective_config({cli, pending, false}, q4, info, file, "other-content", caps, memory);
             expect(!(numerical_profile_pair(disabled.options).fast_components & activation),
                 "an explicit envelope off suppresses compact activation");
         }

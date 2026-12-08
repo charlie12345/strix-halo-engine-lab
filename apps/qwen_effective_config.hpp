@@ -857,6 +857,10 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
     }, result.options.prefill_exact_fp16, result.options.prefill_disabled);
     if ((result.prefill_option_mask & kPrefillGdnChunkRev4) && !o.product_profile.is_turbo())
         throw std::invalid_argument("GDN C64 requires --profile turbo");
+    if ((result.prefill_option_mask & kPrefillGdnChunkRev4) && !o.product_profile_inputs.allow_pending &&
+        !env_is(request.environment, "STRIX_QWEN_PROFILE_ALLOW_PENDING", "1"))
+        throw std::invalid_argument("GDN C64 (--gdn-fp16-chunk 4) is a candidate with its quality and timing gates pending; "
+                                    "it runs only with --allow-pending (STRIX_QWEN_PROFILE_ALLOW_PENDING=1)");
     // Every chunked GDN revision (C32 rev 2 / rev 3, C64) changes logits: EXACT keeps the exact recurrence bitwise,
     // so an explicit value outside FAST / TURBO is refused instead of reaching the launcher's active GDN bit.
     if ((result.prefill_option_mask & prefill_option_bit(PrefillOption::gdn_fp16_chunk)) &&
@@ -2467,13 +2471,18 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
     const auto tap = proposed.environment.find("STRIX_IU4_TAP_DIR");
     const bool h32_requested = h32 != proposed.environment.end() && !h32->second.empty() && h32->second.front() == '1';
     const bool tap_requested = tap != proposed.environment.end() && !tap->second.empty();
+    // Candidates whose quality gate is pending stay outside public resolution: they run only under the shared pending
+    // admission (--allow-pending / STRIX_QWEN_PROFILE_ALLOW_PENDING=1), as gate and timing runs need them.
+    const bool pending_allowed = proposed.options.product_profile_inputs.allow_pending ||
+        env_is(proposed.environment, "STRIX_QWEN_PROFILE_ALLOW_PENDING", "1");
     for (auto& entry : proposed.options.product_profile.entries) {
         if (entry.lever->name != "moe_kquant_bf16_activation" || entry.value != "1" ||
-            (!h32_requested && !tap_requested)) continue;
+            (!h32_requested && !tap_requested && pending_allowed)) continue;
         entry.status = qwen::profile::Status::pending;
         entry.value = std::string(entry.lever->builtin);
         entry.target = std::string(entry.lever->target);
-        entry.reason = h32_requested ? "H32 expert image requested" : "FP32 activation calibration requested";
+        entry.reason = h32_requested ? "H32 expert image requested" : tap_requested ? "FP32 activation calibration requested"
+                                                                                    : "gate v2 pending (--allow-pending runs it)";
     }
     require_recurrent_state_tier(model.recurrent_state,proposed.options.product_profile.profile,
         proposed.options.baseline || env_is(proposed.environment,"STRIX_BASELINE","1"));

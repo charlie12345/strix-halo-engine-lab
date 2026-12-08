@@ -835,6 +835,12 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
             c64_env[key] = value;
             return true;
         });
+        {
+            bool refused = false;
+            try { (void)initialize_prefill_config({c64_server, c64_env}); } catch (const std::invalid_argument&) { refused = true; }
+            expect(refused, "C64 stays outside public resolution while its gates are pending (no --allow-pending)");
+        }
+        c64_env["STRIX_QWEN_PROFILE_ALLOW_PENDING"] = "1";
         const auto c64_effective = initialize_prefill_config({c64_server, c64_env});
         for (const auto length : {8192U, 32768U}) {
             const auto policy = resolve_http_prefill_policy(c64_effective.options, length);

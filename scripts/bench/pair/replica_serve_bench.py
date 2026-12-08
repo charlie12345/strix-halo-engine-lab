@@ -22,7 +22,9 @@ Standalone reference (a separately started one-node worker, same build and flags
 --record writes the standalone's C1 token IDs and its tok/s per concurrency (`STANDALONE` lines). --reference makes those
 IDs the reference of every check (workers alone, the router, every concurrency) and adds the standalone tok/s to each
 `RESULT` line (sequential, not interleaved: the interleaved ratio stays `ratio`). --model auto takes the first id of
-GET /v1/models. The final `VERDICT PASS|FAIL` line is the outcome; any failure exits nonzero.
+GET /v1/models. The final `VERDICT PASS|FAIL` line is the outcome; any failure exits nonzero: 3 an ID mismatch under
+--exact, 4 a dispatch refusal, 5 an INVALID run (an arm started on busy replicas after --settle-s, or a pair trial placed
+worse than --max-skew).
 """
 
 import argparse
@@ -94,7 +96,10 @@ def main():
     parser.add_argument("--max-tokens", type=int, default=128)
     parser.add_argument("--prompts", type=Path, help="JSON array of distinct prompts (default: 32 built in)")
     parser.add_argument("--settle-s", type=float, default=5.0,
-                        help="before each arm, wait up to this long for the router to report both replicas idle")
+                        help="before each arm, wait up to this long for the router to report both replicas idle "
+                             "(a timeout makes the run INVALID)")
+    parser.add_argument("--max-skew", type=float, default=1.2,
+                        help="largest admitted max/min placement per pair trial at C >= 2 (worse makes the run INVALID)")
     parser.add_argument("--api-key-file", type=Path)
     parser.add_argument("--exact", action="store_true", help="require equal token IDs everywhere")
     args = parser.parse_args()
@@ -154,6 +159,8 @@ def main():
                 checked += 1
 
     origins = {"one": args.one, "pair": args.front}
+    invalid = []
+    compared = 0
     for count in levels:
         rates = {"one": [], "pair": []}
         placed = {}
@@ -165,6 +172,7 @@ def main():
                 # replicas idle, so the previous arm's tail never decides this arm's placement.
                 settled = settle(args.front, key, args.settle_s)
                 if settled is not None:
+                    invalid.append(f"settle c={count} trial={trial + 1} arm={arm}")
                     print(f"SETTLE c={count} trial={trial + 1} arm={arm} timeout {args.settle_s:.1f} s load={settled}")
                 trial_placed = {}
                 barrier = Barrier(count + 1)
@@ -182,6 +190,7 @@ def main():
                         print("VERDICT FAIL exact")
                         return 3
                     checked += same
+                    compared += 1
                     tokens += len(ids)
                     if arm == "pair":
                         placed[replica] = placed.get(replica, 0) + 1
@@ -194,6 +203,8 @@ def main():
                     low = min(trial_placed.get(r, 0) for r in ("0", "1"))
                     ratio = max(trial_placed.values()) / low if low else float("inf")
                     skew.append(ratio)
+                    if ratio > args.max_skew:
+                        invalid.append(f"placement c={count} trial={trial + 1} max_over_min={ratio:.2f}")
                     print(f"PLACEMENT c={count} trial={trial + 1} placed={json.dumps(trial_placed, sort_keys=True)} "
                           f"max_over_min={ratio:.2f}")
         one, pair = median(rates["one"]), median(rates["pair"])
@@ -203,7 +214,7 @@ def main():
               f"one_runs={','.join(f'{r:.1f}' for r in rates['one'])} pair_runs={','.join(f'{r:.1f}' for r in rates['pair'])} "
               f"placed={json.dumps(placed, sort_keys=True)} worst_max_over_min={max(skew) if skew else 1.0:.2f}{alone}")
     print(f"EXACT {'checked' if args.exact else 'observed'} {checked} responses equal to the "
-          f"{'standalone' if args.reference else 'C1'} reference")
+          f"{'standalone' if args.reference else 'C1'} reference" + ("" if args.exact else f" ({checked} of {compared} arm responses)"))
     status, _ = fetch(args.front, "/router/status", api_key=key)
     print(json.dumps({"router_status_after": status}))
     rows = status.get("replicas", [])
@@ -213,6 +224,9 @@ def main():
     if refused or unverified:
         print("VERDICT FAIL dispatch")
         return 4
+    if invalid:
+        print(f"VERDICT FAIL invalid ({len(invalid)}: {'; '.join(invalid[:6])})")
+        return 5
     print("VERDICT PASS")
     return 0
 

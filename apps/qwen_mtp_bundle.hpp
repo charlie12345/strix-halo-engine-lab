@@ -285,6 +285,10 @@ inline MtpBundleArguments profile_mtp_bundle_arguments(const MtpDraftProfile& pr
     const auto prefix_vocabulary=in.vocabulary_dir.empty() &&
         strix::envcfg::flag("STRIX_MTP_PROFILE_DRAFT_VOCAB",true) && strix::envcfg::flag("STRIX_MTP_PROFILE_PREFIX_VOCAB",true)
         ?mtp_draft_prefix_vocabulary_spec(profile.target):std::string{};
+    // STRIX_MTP_PROFILE_DRAFT_Q4=1 (default off until its device A/B): the static prefix subset is gathered once as
+    // Q4_0 rows (draft_gather_rows_q4) instead of reading the target's Q8_0 head rows every draft step (Qwen4:
+    // 98337 rows, 214 MB -> 113 MB per step). Drafts are verified by the target: acceptance may change, emitted ids not.
+    const bool prefix_q4 = !prefix_vocabulary.empty() && strix::envcfg::flag("STRIX_MTP_PROFILE_DRAFT_Q4", false);
     const std::uint32_t depth = profile_mtp_bundle_draft_depth(profile, in.served);
     for (const auto& [key,value]:mtp_production_bundle_options) {
         // A target without the batched verify window verifies row by row: no window options.
@@ -292,7 +296,7 @@ inline MtpBundleArguments profile_mtp_bundle_arguments(const MtpDraftProfile& pr
             continue;
         if (!profile.target.window_expert_union && key.starts_with("--mtp-window-expert-union")) continue;
         if (!profile.target.context_draft_vocab && in.vocabulary_dir.empty() &&
-            ((key=="--mtp-draft-context-vocab" && prefix_vocabulary.empty()) || key=="--mtp-draft-q4")) continue;
+            ((key=="--mtp-draft-context-vocab" && prefix_vocabulary.empty()) || (key=="--mtp-draft-q4" && !prefix_q4))) continue;
         if (depth != 0U) {
             // depth d verifies in the smallest 2/4/8-row window holding d+1 rows, drafted full (1, 3 or 7)
             const auto rows = spec::fixed_depth_window_rows(depth);

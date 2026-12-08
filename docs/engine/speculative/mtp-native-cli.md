@@ -324,6 +324,12 @@ slot keeps a one-slot cohort so route and draft order agree. The CUDA serve entr
 (`qwen_options::drafter_regime`): cohort serving keeps table order, and `--http-slots 1` or `STRIX_QRTX_COHORT=0`
 takes the single-request order. The effective configuration names the discovered draft.
 
+Bundle depth and draft head switches: `STRIX_MTP_PROFILE_DRAFT_DEPTH=1..7` fixes the draft depth; the verify window
+is the smallest 2/4/8-row window holding depth + 1 rows and the draft fills it, so 2 runs as 3 and 4..6 run as 7
+(`fixed_depth_window_rows`). `STRIX_MTP_PROFILE_DRAFT_Q4=1` (off by default) gathers a target's static prefix draft
+vocabulary once as Q4_0 rows instead of reading the target's Q8_0 head rows every draft step; drafts are verified,
+so emitted ids are unchanged and only acceptance and draft cost move.
+
 Other engines use the same opt-out for their exact drafters (GLM MTP self-speculation, DeepSeek and MiniMax
 DSpark, Gemma4/Nemotron MTP drafter), which were already on by default.
 

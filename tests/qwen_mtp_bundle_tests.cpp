@@ -431,6 +431,18 @@ int main(int argc,char** argv) try {
                 "an explicit depth wins on the served command");
         env(control, "");
         inputs.served = false;
+        // The Q4 prefix head is opt-in: off keeps the target's Q8_0 rows; on adds --mtp-draft-q4 beside the subset.
+        const auto has = [&](std::string_view key) {
+            const auto plan = profile_mtp_bundle_arguments(*find_mtp_draft_profile("qwen4-base"), inputs);
+            return std::ranges::find(plan.argv, key) != plan.argv.end();
+        };
+        require(!has("--mtp-draft-q4") && has("--mtp-draft-vocab"), "Qwen4 drafts the Q8_0 prefix rows by default");
+        env("STRIX_MTP_PROFILE_DRAFT_Q4", "1");
+        require(has("--mtp-draft-q4") && has("--mtp-draft-vocab"), "STRIX_MTP_PROFILE_DRAFT_Q4=1 drafts Q4_0 prefix rows");
+        env("STRIX_MTP_PROFILE_DRAFT_VOCAB", "0");
+        require(!has("--mtp-draft-q4"), "the full draft head has no Q4 subset");
+        env("STRIX_MTP_PROFILE_DRAFT_VOCAB", "");
+        env("STRIX_MTP_PROFILE_DRAFT_Q4", "");
         require(option("--mtp-target-window-rows-set") == "2,4,8",
                 "the single-request command takes the same adaptive window set as the served one");
         env(control, "1");

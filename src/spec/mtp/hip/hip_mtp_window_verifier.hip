@@ -508,6 +508,13 @@ struct HipMtpWindowVerifier::Impl {
             o.greedy_replies=std::shared_ptr<void>(replies,[](void* p){(void)hipHostFree(p);});
             ExecutionBufferAddress view{};view.address=reinterpret_cast<std::uintptr_t>(partials);view.bytes=bytes;
             o.window->attach_greedy_rows(view,static_cast<HipGreedyRowsReply*>(replies));
+            // The positive receipt beside the per-row one above: the selector this process verifies with (CLI and every
+            // served route print the same line once).
+            static std::atomic<bool> attached_announced{false};
+            if(!attached_announced.exchange(true)) {
+                std::fprintf(stderr,"mtp greedy window rows: device multi-row argmax (host-mapped replies; "
+                    "STRIX_MTP_GREEDY_ROWS=0 restores the per-row selectors, same tokens)\n");
+            }
         }
         for(auto& o:owners) for(auto& capture:o.captures) {
             capture=o.window->prepare_mtp_target_capture(policy.capture);

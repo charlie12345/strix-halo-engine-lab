@@ -1828,6 +1828,7 @@ public:
         }
         try {
             if (!s.retired && s.pending.valid()) collect_final_state(s);
+            if (!s.retired) record_request_receipts(s);
         } catch (...) {
             finish(s);
             throw;
@@ -2986,12 +2987,20 @@ private:
                <<"\",\"state_digest\":\""<<model_content_identity_hex(state)<<"\"}";
             std::cerr<<out.str()<<'\n';
         }
+        record_request_receipts(s);
+        finish(s);
+    }
+    // The request's MTP receipts (paid drafts, declines, the QSA committed pool owner and its use counters, chosen
+    // window rows). One body for the runner's own stop decision (emitted) and the shared cohort's lane release, where
+    // serve::CohortDecoder decides the stop and the runner only retires the lane: both served routes print the same
+    // evidence (stderr "qsa-mtp-pool stats", HTTP engine_extra via append_mtp_pool_receipt). Host reads only.
+    void record_request_receipts(Slot& s) {
+        if (!s.runtime || !s.session || !s.parents) return;
         s.result.paid_drafts=s.runtime->execution_stats().full_forward_rows-s.draft_rows_begin;
         note_request_declines(s.result,s.greedy ? s.greedy->window_verifier() : nullptr);
         s.result.qsa_mtp_pool_active=static_cast<bool>(s.parents->resources.qsa_committed_pool);
         s.result.chosen_window_rows=s.chosen_rows;
         mtp_pool_finish_diagnostics(*s.parents,*s.runtime,*s.session,s.pending);
-        finish(s);
     }
     void collect_final_state(Slot& s) {
         static const bool state_digest = strix::envcfg::flag("STRIX_PREFIX_CACHE_DIGEST", false);
@@ -3515,8 +3524,16 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
             parents->tiled.reset_state();
             session=parents->tiled.fresh;
             enable_draft(options.tokens);
+            // Served startup receipt of the drafter levers (the CLI JSON receipt has the same fields: mtp_drafter,
+            // mtp_draft_cache_profile, mtp_draft_q4_head): head form, one-token projection storage and the Q4_0 copies
+            // that the batched launchers read (always made, HipMtpRuntime::enable_draft_chain).
             if (options.http_serve)
-                std::cerr<<"strix-mtp-draft/v1 drafter="<<drafter_name<<" cache="<<runtime->draft_cache_profile()<<'\n';
+                std::cerr<<"strix-mtp-draft/v1 drafter="<<drafter_name<<" cache="<<runtime->draft_cache_profile()
+                         <<" sidecar="<<std::filesystem::path(m.sidecar).filename().string()
+                         <<" head="<<(!m.draft_chain?"none":(m.draft_vocab.empty() && !m.draft_context_vocab)?"full":
+                                      m.draft_q4?"q4_0-subset":"q8_0-subset")
+                         <<" projections=one-token:"<<strix::spec::mtp_draft_projections_name(mtp_draft_projections(m))
+                         <<",batched:q4_0-rtn-copy\n";
             // The predictor's durable rows and the held h_{P-1} travel with each checkpoint; the identity
             // gains everything that changes them (cache rows use the draft kernels when the draft chain
             // is not exact). Every slot of a batched run extends its own view identically.

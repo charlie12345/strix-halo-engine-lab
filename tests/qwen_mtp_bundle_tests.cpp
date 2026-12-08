@@ -473,19 +473,18 @@ int main(int argc,char** argv) try {
                 "an explicit depth wins on the served command");
         env(control, "");
         inputs.served = false;
-        // Q4_0 prefix head: default on the single request (measured), off on the served cohort route (not measured);
-        // =0 keeps the target's Q8_0 rows, =1 forces Q4_0; the full draft head has no subset to requantize.
+        // Q4_0 prefix head: default on every route (the single request and the served cohort resolve the same rule);
+        // =0 keeps the target's Q8_0 rows on both; the full draft head has no subset to requantize.
         const auto has = [&](std::string_view key) {
             const auto plan = profile_mtp_bundle_arguments(*find_mtp_draft_profile("qwen4-1207"), inputs);
             return std::ranges::find(plan.argv, key) != plan.argv.end();
         };
         require(has("--mtp-draft-q4") && has("--mtp-draft-vocab"), "single-request Qwen4 drafts Q4_0 prefix rows");
         inputs.served = true;
-        require(!has("--mtp-draft-q4") && has("--mtp-draft-vocab"), "served Qwen4 keeps the Q8_0 prefix rows");
-        env("STRIX_MTP_PROFILE_DRAFT_Q4", "1");
-        require(has("--mtp-draft-q4"), "STRIX_MTP_PROFILE_DRAFT_Q4=1 forces Q4_0 on the served route");
-        inputs.served = false;
+        require(has("--mtp-draft-q4") && has("--mtp-draft-vocab"), "served Qwen4 drafts the same Q4_0 prefix rows");
         env("STRIX_MTP_PROFILE_DRAFT_Q4", "0");
+        require(!has("--mtp-draft-q4") && has("--mtp-draft-vocab"), "STRIX_MTP_PROFILE_DRAFT_Q4=0 keeps Q8_0 rows served");
+        inputs.served = false;
         require(!has("--mtp-draft-q4") && has("--mtp-draft-vocab"), "STRIX_MTP_PROFILE_DRAFT_Q4=0 keeps Q8_0 rows");
         env("STRIX_MTP_PROFILE_DRAFT_Q4", "");
         env("STRIX_MTP_PROFILE_DRAFT_VOCAB", "0");

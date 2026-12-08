@@ -765,9 +765,23 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
         std::lock_guard<std::mutex> lock(table->mutex);
         table->rows.erase(id);
     };
-    hooks.annotate = [table, images, &runner, state_import = bool(rtx_import)](const serve::GenerationJob&, const serve::CohortResult& result, serve::GenerationStats& stats) {
+    // Dispatch keepalive: the shared request-lifecycle lease (dispatch_keepalive_lifecycle.hpp, the plain CLI's and the
+    // other served routes' binding) follows the session's live request count: held while exactly one request is live
+    // (C1), released when the cohort grows or empties; never armed per step. STRIX_DISPATCH_KEEPALIVE_US=0 disables it.
+    const auto keepalive = strix::device::open_hip_dispatch_keepalive();
+    std::fprintf(stderr, "qwen http cohort route: %s\n", keepalive->receipt().c_str());
+    hooks.live_requests = [lifecycle = keepalive.get()](std::size_t live) { lifecycle->live(live); };
+    hooks.annotate = [table, images, &runner, state_import = bool(rtx_import), lifecycle = keepalive.get()](
+                         const serve::GenerationJob&, const serve::CohortResult& result, serve::GenerationStats& stats) {
         // CohortSession collects the finished step before it can admit another request into this lane.
         images->drop(result.id);  // the lane holds it until its release
+        // The keepalive lease as this request saw it (the session thread runs live_requests and annotate).
+        stats.engine_extra.emplace_back("dispatch_keepalive", std::string("{\"enabled\":") +
+            (lifecycle->enabled() ? "true" : "false") + ",\"armed\":" + (lifecycle->armed() ? "true" : "false") +
+            ",\"leases\":" + std::to_string(lifecycle->leases_taken()) + "}");
+        // The MTP request receipts of the lane (MtpBatchRunner::record_request_receipts at its release): the same
+        // fields as the single route (QSA committed pool owner, paid drafts, chosen window rows, declines).
+        if (result.lane != UINT32_MAX && result.error.empty()) append_mtp_pool_receipt(stats, runner.lane(result.lane).result);
         if (result.lane != UINT32_MAX && result.first_from_prefill && result.error.empty()) {
             const auto& receipt = runner.lane(result.lane).result;
             add_prefill_stats(stats, receipt);
@@ -797,12 +811,6 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
     hooks.logprobs = config.engine_logprobs;
     hooks.logit_transforms = config.engine_logit_transforms;
     hooks.embed_rows = batch_embed_rows(options);
-    // Dispatch keepalive: the shared request-lifecycle lease (dispatch_keepalive_lifecycle.hpp, the plain CLI's and the
-    // other served routes' binding) follows the session's live request count: held while exactly one request is live
-    // (C1), released when the cohort grows or empties; never armed per step. STRIX_DISPATCH_KEEPALIVE_US=0 disables it.
-    const auto keepalive = strix::device::open_hip_dispatch_keepalive();
-    std::fprintf(stderr, "qwen http cohort route: %s\n", keepalive->receipt().c_str());
-    hooks.live_requests = [lifecycle = keepalive.get()](std::size_t live) { lifecycle->live(live); };
     serve::CohortSession session(queue, backend, std::move(cohort), std::move(hooks));
     // The session's generic API fields (configure_api) are the engine's here: the startup sampling policy, and the
     // selections as the private route advertises them (computed by the caller). No session routes on this route.

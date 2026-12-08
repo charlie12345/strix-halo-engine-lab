@@ -339,11 +339,13 @@ and the draft cache profile as `drafter=...` and `cache=...`.
 
 Bundle depth and draft head switches: `STRIX_MTP_PROFILE_DRAFT_DEPTH=1..7` fixes the draft depth; the verify window
 is the smallest 2/4/8-row window holding depth + 1 rows and the draft fills it, so 2 runs as 3 and 4..6 run as 7
-(`fixed_depth_window_rows`). The single-request route gathers a target's static prefix draft vocabulary once as
-Q4_0 rows instead of reading the target's Q8_0 head rows every draft step (Qwen4: 214 MB -> 113 MB per draft step;
-Q4_K FAST C1 generation -3.2 % on code, -5.0 % on prose, ids equal). Drafts are verified, so emitted ids are
-unchanged and only acceptance and draft cost move. The served cohort route keeps the Q8_0 rows until measured.
-`STRIX_MTP_PROFILE_DRAFT_Q4=0` restores the Q8_0 rows; `=1` forces Q4_0 on the served route.
+(`fixed_depth_window_rows`). Every route (CLI, single HTTP runner and served cohort) gathers a target's static
+prefix draft vocabulary once as Q4_0 rows instead of reading the target's Q8_0 head rows every draft step (Qwen4:
+214 MB -> 113 MB per draft step; Q4_K FAST C1 generation -3.2 % on code, -5.0 % on prose, ids equal). The cohort
+draft batch reads the shared prefix rows once for all members, and each slot's compact copy is about half the size.
+Drafts are verified, so emitted ids are unchanged and only acceptance and draft cost move.
+`STRIX_MTP_PROFILE_DRAFT_Q4=0` restores the Q8_0 rows on every route. The served startup line
+`strix-mtp-draft/v1` names the drafter, the head form (`head=`) and the projection forms (`projections=`).
 
 Other engines use the same opt-out for their exact drafters (GLM MTP self-speculation, DeepSeek and MiniMax
 DSpark, Gemma4/Nemotron MTP drafter), which were already on by default.

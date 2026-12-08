@@ -5,6 +5,9 @@
 #pragma once
 #include "qwen_pair_transport.hpp"
 #include "strix/pair/chain_topology.hpp"
+#include "strix/env_flags.hpp"
+#include "strix/pair/stage_map.hpp"
+#include "strix/pair/wire_mode.hpp"
 #include "rtx_state_import_routes.hpp"
 #include "qwen_yarn_memory.hpp"
 #include "mtp_asset_verification.hpp"

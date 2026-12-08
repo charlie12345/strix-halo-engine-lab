@@ -1836,6 +1836,22 @@ inline void resolve_http_route(Options& o) {
                             (o.rtx_state_import && !o.http_batch_explicit) || o.session_live_control);
 }
 
+// The server-level request contract of an HTTP worker: the switches that decide, for one identical request, which
+// tokens it returns or whether it is refused (sampling policy and acceptance, default max tokens, constrained output,
+// selection routes, thinking budget, logit transforms, logprobs). Appended to the published execution identity, so
+// a replica router admits only workers that would answer the same request the same way. Call after admission
+// (http_sampling_policy is final there).
+[[nodiscard]] inline std::string http_request_contract(const Options& o) {
+    unsigned flags = 0;
+    unsigned bit = 0;
+    for (const bool on : {o.http_constraints, o.http_selection_mtp, o.http_selection_fast, o.http_logprobs,
+                          o.http_logit_transforms, o.http_thinking_budget, o.http_anthropic_thinking_budget_enforce})
+        flags |= (on ? 1U : 0U) << bit++;
+    return "req-" + std::string(o.http_sampling_policy) + "-a" +
+        std::to_string(static_cast<unsigned>(o.mtp.sampler_options.acceptance)) + "-m" +
+        std::to_string(o.http_default_max_tokens) + "-f" + std::to_string(flags) + "-" + o.http_model_id;
+}
+
 // Admission chooses the runner. Both native runners can sample an ordinary request.
 [[nodiscard]] inline std::uint32_t admit_http_batch_slots(Options& o, std::uint32_t capacity, bool deployment_planned) {
     const bool cohort = capacity && o.http_batch && !o.session_live_control &&

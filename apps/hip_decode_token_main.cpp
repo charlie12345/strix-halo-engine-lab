@@ -1339,9 +1339,10 @@ static int run_decode_entry(
     QwenDeployment deployment;
     strix::qwen_resident::Binding resident_pair;
     const bool resident_requested = strix::decode_cli::resident_pair_requested(options);
-    if (options.pair_mode && (options.pair_form || strix::qwen_pp::pipe_enabled() ||
-        strix::qwen_pp::decode_enabled() || (options.deployment_spec && !options.print_effective_config)))
-        throw std::invalid_argument("--pair-mode selects its own executor; use --deploy only for pair inspection");
+    // --deploy with --pair-mode: the deployment plan resolves first and the mode decision charges the plan's
+    // geometry (the same order for inspection and for a live launch).
+    if (options.pair_mode && (options.pair_form || strix::qwen_pp::pipe_enabled() || strix::qwen_pp::decode_enabled()))
+        throw std::invalid_argument("--pair-mode selects its own executor; clear --pair-form and the legacy pair prefill/handoff switches");
     options.qwen_pair_native_tail = strix::qwen_pp::native_tail_requested();
     if (resident_requested && (strix::qwen_pp::pipe_enabled() || strix::qwen_pp::decode_enabled()))
         throw std::invalid_argument("--pair-form selects its own executor; clear the legacy pair prefill/handoff switches");
@@ -1949,12 +1950,23 @@ static int run_decode_entry(
         "|kv" + std::to_string(static_cast<unsigned>(options.attention_kv_storage));
     std::optional<strix::pair::ModeDecision> pair_decision;
     if (options.pair_mode) {
+        // One admitted plan for inspection and execution: with --deploy the plan resolves first (inspection devices
+        // for --print-effective-config, this node's measured facts for a live launch) and the decision charges the
+        // plan's context and slot count; the later deployment step reuses this plan.
+        std::optional<strix::pair::PlanGeometry> plan_geometry;
+        if (options.deployment_spec) {
+            deployment.resolve(effective, model, manifest, prompt_memory, deployment_owners);
+            if (!options.print_effective_config) strix::deploy::require_plan(*deployment.plan);
+            if (!deployment.plan->refused)
+                plan_geometry = strix::pair::plan_geometry(*deployment.plan, effective.options.context_tokens);
+        }
         const auto decision = QwenDeployment::resolve_pair_mode(effective, model, manifest, prompt_memory,
-            deployment_owners, deployment.execution_identity);
+            deployment_owners, deployment.execution_identity, plan_geometry);
         pair_decision = decision;
         if (options.print_effective_config) {
             auto config = strix::serve::parse_json(strix::decode_cli::effective_config_json(effective));
             config.set("pair_mode", strix::pair::mode_json(decision));
+            if (deployment.plan) config.set("deployment", strix::serve::parse_json(deployment.plan->to_json()));
             std::cout << strix::device::with_topology_field(config.dump()) << '\n';
             return decision.preferred && !decision.effective ? 2 : 0;
         }
@@ -1998,16 +2010,11 @@ static int run_decode_entry(
         return 0;
     }
     if (options.deployment_spec) {
-        deployment.resolve(effective, model, manifest, prompt_memory, deployment_owners);
+        if (!pair_decision) deployment.resolve(effective, model, manifest, prompt_memory, deployment_owners);
         strix::deploy::require_plan(*deployment.plan);
-        // The pair-mode decision charged this context and slot count on both nodes; a plan that resolves
-        // another geometry would load a footprint the decision never admitted.
-        if (pair_decision && (deployment.plan->chosen.context != pair_decision->context ||
-                              deployment.plan->chosen.slots != pair_decision->slots))
-            throw std::invalid_argument("--pair-mode: the deployment plan resolved context " +
-                std::to_string(deployment.plan->chosen.context) + " and " + std::to_string(deployment.plan->chosen.slots) +
-                " slots, the pair-mode decision admitted " + std::to_string(pair_decision->context) + " and " +
-                std::to_string(pair_decision->slots) + "; pin both in the deployment manifest");
+        // The pair-mode decision charged this context and slot count on both nodes; a plan with another geometry
+        // would load a footprint the decision never admitted.
+        if (pair_decision) strix::pair::require_plan_matches(*pair_decision, *deployment.plan);
         // Apply only what the plan admitted (session RAM, HTTP slot count). Copying the whole
         // effective options replaced the deferred serve-prefill/UMA settings that the plain launch
         // resolves at startup, and every --deploy HTTP launch then refused its UMA reservation.
@@ -3994,6 +4001,8 @@ static int run_decode_entry(
     strix::qwen_pp::PromptRoute pair_prompt_route;
     // Every pair rank opens its link at the pair startup boundary (below) and keeps it for the prompt pipeline.
     std::unique_ptr<strix::qwen_pp::PairTransport> pair_admitted_link;
+    // From the admission exchange to the pair prefill that takes the link over (stage map, plan, setup between them).
+    strix::pair::LinkAbortScope pair_admitted_abort(pair_admitted_link, "pair prefill setup failed on the peer rank");
     // Pair geometry of the model contract (decoder depth, seam row of hidden x HC streams); Flash Next = 48 x 2560 x 4.
     strix::qwen_pp::PairGeometry pair_geometry;
     if (strix::qwen_pp::pipe_enabled())
@@ -5598,7 +5607,7 @@ static int run_decode_entry(
             parents->serve_batch = options.http_serve
                 ? strix::decode_cli::make_http_batch_serve(options, "native MTP batched decode (" + std::to_string(batch_slots) +
                     " slots), profile " + std::string(optimization_profile.selected) + ", context " + std::to_string(options.context_tokens),
-                    startup_preflight, release_assets, {}, rewarm_before_listen, deployment.callbacks(), scoped, parents->tiled.rtx_import)
+                    startup_preflight, release_assets, {}, rewarm_before_listen, deployment.callbacks(http_request_contract(options)), scoped, parents->tiled.rtx_import)
                 : strix::decode_cli::make_cohort_tiled_run(options, model, std::cout);
         }
         if(strix::decode_cli::mtp_prompt_phase_separation(options)) {
@@ -5652,7 +5661,7 @@ static int run_decode_entry(
         if (options.http_serve && !batch_slots)
             parents->serve = strix::decode_cli::make_http_serve(options, "native MTP greedy decode, profile " +
                 std::string(optimization_profile.selected) + ", context " + std::to_string(options.context_tokens),
-                parents->tiled.rtx_import, startup_preflight, release_assets, rewarm_before_listen, deployment.callbacks(), scoped);
+                parents->tiled.rtx_import, startup_preflight, release_assets, rewarm_before_listen, deployment.callbacks(http_request_contract(options)), scoped);
         setup_phase.reset();
         // --mtp-sample-repeats N: N independent requests (seeds seed..seed+N-1), each from a fresh
         // session over the same loaded model; one receipt per request.
@@ -6727,11 +6736,18 @@ static int run_decode_entry(
                 // last stages shorten fill and drain); an explicit STRIX_PAIR_STAGE_MAP pins any other map.
                 constexpr std::uint64_t pair_interleave_max_windows = 4U;
                 const auto window_rows = std::max<std::uint32_t>(known_prefill_plan->logical_rows, 1U);
-                const auto stage_costs = strix::qwen_pp::stage_cost_model(pair_geometry,
-                    static_cast<std::uint32_t>(model.full_attention_interval));
-                auto map = strix::pair::default_stage_map(stage_costs, pair_prompt_size, window_rows, 3U, 4U, 2U,
-                    pair_interleave_max_windows);
-                if (map.stages() > 2U) {
+                const auto attention_interval = static_cast<std::uint32_t>(model.full_attention_interval);
+                const auto stage_costs = strix::qwen_pp::stage_cost_model(pair_geometry, attention_interval);
+                // The measured map only inside its calibration scope (geometry and link); else the incumbent v = 1.
+                const char* pair_transport_env = ::strix::levers::raw("STRIX_QWEN_PF_PIPE_TRANSPORT");
+                const auto scope_refusal = strix::qwen_pp::stage_cost_model_scope_refusal(pair_geometry, attention_interval,
+                    pair_transport_env && *pair_transport_env ? std::string_view(pair_transport_env) : std::string_view("usb4auto"));
+                if (!scope_refusal.empty())
+                    std::fprintf(stderr, "qwen-pair stage-map-default=v1 reason=%s\n", scope_refusal.c_str());
+                auto map = scope_refusal.empty()
+                    ? strix::pair::default_stage_map(stage_costs, pair_prompt_size, window_rows, 3U, 4U, 2U, pair_interleave_max_windows)
+                    : strix::pair::StageMap{};
+                if (scope_refusal.empty() && map.stages() > 2U) {
                     const auto uniform = strix::pair::uniform_stage_map(pair_geometry.layers, map.virtual_stages());
                     std::fprintf(stderr, "qwen-pair stage-map-balance=%s predicted-ms=%.1f uniform=%s uniform-ms=%.1f\n",
                         map.text().c_str(), strix::pair::stage_map_wall_ms(map, stage_costs, pair_prompt_size, window_rows),
@@ -6760,6 +6776,9 @@ static int run_decode_entry(
             // The link the pair startup boundary opened and agreed on (deployment's link when it opened one).
             auto pair_link = std::move(pair_admitted_link);
             if (!pair_link) throw std::logic_error("pair prefill reached without the pair startup link");
+            // Abort scope from link ownership through handoff completion (cold plan, wire agreement, fixed-tile hello,
+            // pipes, finish and the state transfer): any unwinding exception tells the peer.
+            strix::pair::LinkAbortScope pair_link_abort(pair_link, "pair prefill failed on the peer rank");
             // The cursor's own cold plan fixes the frames: a remainder below T runs as a merged partial block plus
             // tail blocks, so ceil(P / T) frames would leave the producer filling slots the consumer never reads.
             const auto pair_req = [&] {
@@ -6788,11 +6807,20 @@ static int run_decode_entry(
                     "the tail owners must cover the remainder on the 16-row grain)");
             // Both ranks agree on the wire protocol (form, stage map, frame plan, fixed-tile hello, handoff) before either starts a
             // pipe worker or the fixed-tile hello: a mismatch fails on both ranks here instead of two different waits.
-            // The device transfer mode (one-way against symmetric) is part of it: the link uses the agreed mode.
-            pair_link->use_transfer(strix::pair::agree_wire_mode({pair_stage_map ? strix::pair::WireForm::interleaved : strix::pair::WireForm::two_stage,
-                pair_stage_map ? pair_stage_map->fnv() : 0U, pair_plan.units, options.qwen_pair_fixed_tiles,
-                strix::qwen_pp::decode_enabled(), pair_link->requested_transfer(), pair_link->verifies_delivery()},
-                [&](std::span<const std::byte> out, std::span<std::byte> in) { pair_link->exchange_control(out, in); }));
+            // v = 1 sends the fingerprint of its resolved cut. Negotiated: the device transfer mode (one-way against
+            // symmetric; the link uses the agreed mode) and the seam CRC elision (the AND of both links' capability).
+            strix::pair::WireMode pair_wire;
+            pair_wire.form = pair_stage_map ? strix::pair::WireForm::interleaved : strix::pair::WireForm::two_stage;
+            pair_wire.map_fnv = pair_stage_map ? pair_stage_map->fnv() : strix::pair::two_stage_fnv(pair_cut_text, pair_geometry.layers);
+            pair_wire.frames = pair_plan.units;
+            pair_wire.fixed_tiles = options.qwen_pair_fixed_tiles;
+            pair_wire.handoff = strix::qwen_pp::decode_enabled();
+            pair_wire.transfer = pair_link->requested_transfer();
+            pair_wire.crc_elided = pair_link->verifies_delivery();
+            const auto pair_agreement = strix::pair::agree_wire_mode(pair_wire,
+                [&](std::span<const std::byte> out, std::span<std::byte> in) { pair_link->exchange_control(out, in); });
+            pair_link->use_transfer(pair_agreement.transfer);
+            const bool pair_crc_elided = pair_agreement.crc_elided;
             // Pipe workers, their destructors and the mux reader abort the one link through this serialized adapter.
             strix::pair::SerialAbort pair_abort([&](const std::string& why) { pair_link->abort(why); });
             if (options.qwen_pair_fixed_tiles) {
@@ -6818,7 +6846,7 @@ static int run_decode_entry(
                 [](std::span<const std::byte> data) { return strix::dist::crc32c(data); },
                 [&](bool sending, strix::qwen_pp::PipeStaging& staging, std::size_t offset, std::size_t bytes) {
                     return pair_link->piece(sending, staging, offset, bytes);
-                }, &pair_timeline, pair_geometry, pair_link->verifies_delivery());
+                }, &pair_timeline, pair_geometry, pair_crc_elided);
             auto& pair_context = strix::qwen_pp::pipe_context;
             pair_context = {pair_pipe ? &*pair_pipe : nullptr, pair_rank, 0U, known_prefill_plan->prefill_execution_identity, pair_prediction.cut,
                 pair_timeline.enabled() ? &pair_timeline : nullptr, pair_prediction.half};
@@ -6853,7 +6881,7 @@ static int run_decode_entry(
                         [&stage_mux] { stage_mux.abort("qwen stage pipe stopped"); }};
                 };
                 // STRIX_PAIR_TIMING rows per frame (2q out, 2q + 1 in); no second host CRC over a verifying link.
-                auto stage_options = strix::qwen_pp::Pipe::stage_options(&pair_timeline, pair_link->verifies_delivery());
+                auto stage_options = strix::qwen_pp::Pipe::stage_options(&pair_timeline, pair_crc_elided);
                 stage_options.validate = strix::qwen_pp::stage_seam_validator(stage_map, pair_geometry.seam);
                 auto stage_pipes = std::make_unique<strix::pair::StagePipes>(pair_rank, stage_map, stage_units,
                     stage_channel(0U), stage_channel(1U), std::move(stage_options), [&] {

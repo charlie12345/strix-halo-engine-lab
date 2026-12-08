@@ -3128,7 +3128,10 @@ struct HipKnownPrefixWindow::Impl {
             // Rank-split seams carry folded markers for the env folds; the capability fold (bit-identical, TURBO default)
             // runs in layer-range runs too, with its folded steps kept inside the range (prefill_fold, pp_fold_end).
             pp_fold_end = pp_native_range.enabled && pp_native_range.end < model.hidden_layers ? pp_native_range.end : UINT32_MAX;
-            const bool capability_hc_fold = capability_f16(kFastPrefillCapHcInjectNorm);
+            // STRIX_QWEN_PF_PAIR_FOLD=0: the capability fold stays off inside a pair layer-range run (governed rollback of
+            // the seam-boundary fold handling; single-node runs keep their capability set). Default on, same bits.
+            const bool capability_hc_fold = capability_f16(kFastPrefillCapHcInjectNorm) &&
+                !(pp_native_range.enabled && !strix::envcfg::flag("STRIX_QWEN_PF_PAIR_FOLD", true));
             hc_fold_declined_bytes = UINT64_MAX;
             if (prefill && (capability_hc_fold || hyper_mix_prefill_fold_enabled(false) || hyper_mix_prefill_fold_enabled(true)))
                 hooks.prefill_before_step = [this, capability_hc_fold](std::size_t i,

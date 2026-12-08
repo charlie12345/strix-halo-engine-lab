@@ -19,6 +19,7 @@
 #include <limits>
 #include <span>
 #include <string>
+#include <string_view>
 
 namespace strix::qwen_pp {
 // Interior cut layers of the model; a cut at or past the model's last layer is never legal (legal_cuts scans only
@@ -477,6 +478,19 @@ inline PromptRoute handoff_route(PromptRoute resolved, std::uint64_t tiled_end, 
 // last window) and the one-node TURBO growth 8K -> 32K (2,355 -> 9,950 ms) carried by the attention layers
 // ((layer + 1) % attention_interval == 0). The link term is the seam row at 4.58 GB/s plus 2 ms per frame. Scheduling
 // only: the map changes no bit (v=2 and v=3 maps are bitwise equal to one node), and both ranks compute the same map.
+// The scope those numbers were measured in: the seam row of the calibrated geometry (20,496 B), attention every
+// fourth layer, and a USB4 link. Outside it the default keeps the incumbent v = 1 cut (an explicit
+// STRIX_PAIR_STAGE_MAP still selects any map); the reason is printed. Empty: inside the calibration scope.
+inline std::string stage_cost_model_scope_refusal(const PairGeometry& geometry, std::uint32_t attention_interval,
+                                                  std::string_view transport) {
+    constexpr std::uint64_t calibrated_seam_row_bytes = 20496U;
+    constexpr std::uint32_t calibrated_attention_interval = 4U;
+    if (geometry.seam.row_bytes() != calibrated_seam_row_bytes)
+        return "seam row " + std::to_string(geometry.seam.row_bytes()) + " B outside the calibrated geometry";
+    if (attention_interval != calibrated_attention_interval) return "attention interval outside the calibrated geometry";
+    if (!transport.starts_with("usb4")) return "transport " + std::string(transport) + " outside the calibrated USB4 link";
+    return {};
+}
 inline pair::StageCostModel stage_cost_model(const PairGeometry& geometry, std::uint32_t attention_interval) {
     constexpr double layer_ms_per_row = 0.0087;      // 17.8 ms / 2048 rows per layer step
     constexpr double attention_ms_per_pair = 1.66e-7;

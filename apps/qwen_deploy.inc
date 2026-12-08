@@ -94,15 +94,16 @@ struct QwenDeployment {
     static strix::pair::ModeDecision resolve_pair_mode(const strix::decode_cli::EffectiveConfig& effective,
         const strix::ModelContract& model, const strix::ModelManifest& manifest,
         const strix::decode_cli::PrefillMemory& memory, const auto& compile_owners,
-        std::string_view execution) {
+        std::string_view execution, const std::optional<strix::pair::PlanGeometry>& planned = std::nullopt) {
         namespace dp = strix::deploy;
         namespace pair = strix::pair;
         const auto& o = effective.options;
         if (o.context_tokens > UINT32_MAX) throw std::invalid_argument("pair mode context exceeds u32");
-        if (o.http_serve && !o.http_batch_explicit)
-            throw std::invalid_argument("--pair-mode HTTP requires --http-batch N (0 for a serial worker)");
-        const auto context = static_cast<std::uint32_t>(o.context_tokens);
-        const auto slots = o.http_serve ? std::max(o.http_batch_cap, 1U) : 1U;
+        // Without a deployment plan the geometry is the command line's: an HTTP worker pins its slot count.
+        if (!planned && o.http_serve && !o.http_batch_explicit)
+            throw std::invalid_argument("--pair-mode HTTP requires --http-batch N (0 for a serial worker) or --deploy");
+        const auto context = planned ? planned->context : static_cast<std::uint32_t>(o.context_tokens);
+        const auto slots = planned ? planned->slots : (o.http_serve ? std::max(o.http_batch_cap, 1U) : 1U);
         const auto spec = o.deployment_spec ? *o.deployment_spec : dp::Spec{};
         const auto local = dp::probe_device();
         const auto [f, slot_retained, slot_peak, slot_state, refusal] =
@@ -121,12 +122,19 @@ struct QwenDeployment {
         if (o.print_effective_config) return decide(pair::mode_inspection_devices(spec, rank(), local));
         const auto local_rank = pair::env_rank("STRIX_QWEN_PF_PIPE");
         auto link = strix::qwen_pp::PairTransport::open_control(local_rank);
-        const dp::Exchange exchange = [&](auto out, auto in) { link->exchange(out, in); };
-        const auto devices = dp::exchange_pair_facts(local_rank, local, exchange);
-        inventory.whole = pair::exchange_mode_owners(local_rank, inventory.whole, exchange);
-        auto decision = decide(devices);
-        pair::agree_mode(decision, execution, exchange);
-        return decision;
+        // Abort scope from link ownership: a rank that fails in any of the three exchanges (or in its own census or
+        // decision) tells the peer instead of leaving it blocked in the next exchange.
+        try {
+            const dp::Exchange exchange = [&](auto out, auto in) { link->exchange(out, in); };
+            const auto devices = dp::exchange_pair_facts(local_rank, local, exchange);
+            inventory.whole = pair::exchange_mode_owners(local_rank, inventory.whole, exchange);
+            auto decision = decide(devices);
+            pair::agree_mode(decision, execution, exchange);
+            return decision;
+        } catch (const std::exception& e) {
+            try { link->abort_pair({local_rank, pair::FailureReason::protocol}, e.what()); } catch (...) {}
+            throw;
+        }
     }
     void resolve(strix::decode_cli::EffectiveConfig& effective, const strix::ModelContract& model,
                  const strix::ModelManifest& manifest, const strix::decode_cli::PrefillMemory& memory,
@@ -201,9 +209,11 @@ struct QwenDeployment {
         auto out = plan->to_json(); out.pop_back();
         return out + ",\"effective_config\":" + effective_json + "}";
     }
-    strix::serve::DeploymentCallbacks callbacks() const {
+    // request_contract: http_request_contract() of the serving options (final after HTTP admission).
+    strix::serve::DeploymentCallbacks callbacks(const std::string& request_contract = {}) const {
         strix::serve::DeploymentCallbacks out;
-        if (!execution_identity.empty()) out.execution_identity = [id = execution_identity] { return id; };
+        if (!execution_identity.empty())
+            out.execution_identity = [id = request_contract.empty() ? execution_identity : execution_identity + "|" + request_contract] { return id; };
         if (!plan) return out;
         out.deployment_json = [body = json()] { return body; };
         out.deployment_id = [p = plan] { return p->hash(); };

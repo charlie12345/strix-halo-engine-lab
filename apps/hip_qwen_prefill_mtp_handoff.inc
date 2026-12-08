@@ -97,6 +97,28 @@ inline HipMtpTargetHiddenTicket run_pair_tiled_mtp_prompt(std::span<const std::u
 #endif
         throw std::runtime_error("pair handoff MTP layer range update failed");
     auto link=std::make_unique<qwen_pp::PairTransport>(rank);
+    // Abort scope from link ownership through handoff completion: the wire agreement, fixed-tile hello, pipe, its
+    // finish, link->finish() (HIP fence, pending exchanges) and the state transfer below.
+    pair::LinkAbortScope link_abort(link,"pair handoff MTP failed on the peer rank");
+    // The target-only path's map rule: an explicit two-stage map must be this cut; MTP has no interleaved form.
+    if(const char* map_text=strix::envcfg::text("STRIX_PAIR_STAGE_MAP"); map_text && *map_text) {
+        const auto map=pair::StageMap::parse(map_text,geometry.layers);
+        if(map.stages()!=2U || map.cuts.at(1U).text()!=cut_text)
+            throw std::invalid_argument("STRIX_PAIR_STAGE_MAP "+map.text()+" is not the resolved two-stage cut "+cut_text+
+                " of the MTP handoff (MTP runs v = 1 only); clear it or set STRIX_QWEN_PF_PIPE_CUT");
+    }
+    // The same pre-worker agreement as the target-only path: form, cut, frames, fixed-tile hello, MTP handoff and
+    // the CRC elision capability (elided only when both links verify delivery).
+    pair::WireMode wire;
+    wire.form=pair::WireForm::two_stage;
+    wire.map_fnv=pair::two_stage_fnv(cut_text,geometry.layers);
+    wire.frames=frames.units;
+    wire.fixed_tiles=fixed_tiles;
+    wire.handoff=true;
+    wire.mtp=true;
+    wire.crc_elided=link->verifies_delivery();
+    const bool crc_elided=pair::agree_wire_mode(wire,
+        [&](std::span<const std::byte> out,std::span<std::byte> in){link->exchange_control(out,in);}).crc_elided;
     if(fixed_tiles)
         link->agree_prefill(rank,geometry,cut,frames,native_tail ? all_tokens : tokens,resources.model_weights->model_content_identity,
             session.state_layout_identity,tiled.numerical_plan.block.execution,tiled.numerical_plan.block.kernel,
@@ -113,7 +135,7 @@ inline HipMtpTargetHiddenTicket run_pair_tiled_mtp_prompt(std::span<const std::u
         [](std::span<const std::byte> data){return dist::crc32c(data);},
         [&](bool sending, qwen_pp::PipeStaging& staging, std::size_t offset, std::size_t bytes) {
             return link->piece(sending, staging, offset, bytes);
-        },nullptr,geometry,link->verifies_delivery());
+        },nullptr,geometry,crc_elided);
     auto& context=qwen_pp::pipe_context;
     context={&pipe,rank,0U,compiled.execution_identity^tiled.numerical_plan.block.execution^
         tiled.numerical_plan.block.kernel,cut.layer,nullptr,cut.half};
@@ -137,16 +159,7 @@ inline HipMtpTargetHiddenTicket run_pair_tiled_mtp_prompt(std::span<const std::u
     }
     pipe.finish(context.sequence); // join the seam worker before one-shot state transfer
     link->finish();
-    // An exception on this rank before or during the state transfer (missing logits, predictor frontier, views,
-    // staging) aborts the link, so the peer stops with a cause instead of waiting for a state header.
-    struct HandoffAbort {
-        decltype(link)& owner;
-        int unwinding=std::uncaught_exceptions();
-        ~HandoffAbort() {
-            if(std::uncaught_exceptions()>unwinding)
-                try { owner->abort("pair handoff MTP failed on the peer rank"); } catch(...) {}
-        }
-    } handoff_abort{link};
+    // The state transfer below stays inside link_abort (missing logits, predictor frontier, views, staging).
     HipMtpTargetHiddenTicket pending;
     if(rank==1U) pending=prompt.finish(receipt); // drains all tap/predictor work
     const auto check_copy=[](hipError_t status) {

@@ -189,6 +189,12 @@ void tap_open(const std::string& dir);
 std::uint32_t tap_name(const void* original_address, std::string_view name, std::uint32_t outputs, std::uint32_t inputs);
 [[nodiscard]] std::uint32_t tap_id(const void* original_address) noexcept;
 void tap_append(std::span<const std::uint32_t> segment_ids, std::uint32_t width, const float* rows, std::uint32_t count);
+// Tap ids of one launch of `count` segments, in segment order: only segments with a named copy and Q8_0 rows
+// (types[m] == 0). A Q8_0 segment without a copy that shares the launch input (the GDN beta / alpha rows beside the
+// copied qkv / z rows) is left out, so the copied tensors still receive their input rows. Returns how many ids were
+// written (0 = nothing to record).
+unsigned tap_site_ids(const unsigned char* const* weights, const std::uint32_t* types, unsigned count,
+                      std::uint32_t* ids) noexcept;
 // The independent MTP golden replay validates the EXACT arithmetic: onfly INT4 dispatch is suspended on the calling thread
 // while it runs (the INT4 copies are lossy by design and are never compared with the exact golden).
 inline std::atomic<std::uint64_t> launches{0};  // INT4 kernel launches issued (printed at exit by the owner)

@@ -73,6 +73,11 @@ block, so the group maximum that sets the 4-bit step moves towards the RMS.
   `STRIX_QWEN_DECODE_IU4_PACK=PACK` instead of rounding at load: same copies, registry and rows kernel as the converted
   weights, under the row's own tiers and gate. The pack content identity enters the profile fingerprint and the
   effective configuration (`decode_iu4.pack_identity`); a missing pack, or a pack without the row, is refused.
+- Moments for these packs come from the IU4 calibration tap (`STRIX_IU4_TAP_DIR=DIR` with `--turbo-weights onfly`):
+  every launch of 2 to 8 rows that reaches the shared rows launcher records its FP32 input rows for the segments that
+  have a copy (a partly copied site, such as the GDN input beside its beta / alpha rows, records for its copied rows)
+  and computes with Q8_0. The plain one-row step is not tapped, so a capture decodes with the drafter (its verify
+  windows are tapped). `strix-calib-moments-from-rows --layout full` turns the rows into the moment files.
 - `strix-iu4-gptq --rotate h256` reports, per tensor and per class, the RTN error of both bases (data-free without
   `--calib`: the relative weight error, which is the output error for isotropic inputs) and can write a quality
   `--proxy` GGUF (Q8_0 of the copy taken back to the original basis; pessimistic, because it also changes the prompt).

@@ -127,13 +127,14 @@ template <class Site> __global__ void tap_rows_kernel(Site site, float* out, uns
         for (unsigned j = 0; j < 8U; ++j) out[r * width + i + j] = x[j];
     }
 }
-// Appends the input rows of a launch whose segments all have INT4 copies (the launch itself stays on Q8_0).
+// Appends the input rows of a launch to its segments that have INT4 copies (q6p::iu4::tap_site_ids: a partly copied
+// site such as the GDN input, whose beta / alpha rows have no copy, records for its qkv / z copies); the launch itself
+// stays on Q8_0.
 template <class Site> void tap_rows(const Site& site, hipStream_t stream) {
     std::uint32_t ids[kMaxSegments];
-    for (unsigned m = 0; m < site.segments.count; ++m)
-        if ((ids[m] = q6p::iu4::tap_id(site.segments.weights[m])) == q6p::iu4::kNoTap || site.segments.types[m]) return;
+    const unsigned named = q6p::iu4::tap_site_ids(site.segments.weights, site.segments.types, site.segments.count, ids);
     const unsigned width = site.width;
-    if (site.segments.count == 0U || width % 8U) return;
+    if (named == 0U || width % 8U) return;
     static thread_local float* device = nullptr;
     static thread_local std::size_t capacity = 0;
     const std::size_t floats = std::size_t{Site::rows} * width;
@@ -152,7 +153,7 @@ template <class Site> void tap_rows(const Site& site, hipStream_t stream) {
     if (hipMemcpyAsync(host.data(), device, floats * sizeof(float), hipMemcpyDeviceToHost, stream) != hipSuccess ||
         hipStreamSynchronize(stream) != hipSuccess)
         throw std::runtime_error("IU4 calibration tap: copy");
-    q6p::iu4::tap_append(std::span<const std::uint32_t>(ids, site.segments.count), width, host.data(), Site::rows);
+    q6p::iu4::tap_append(std::span<const std::uint32_t>(ids, named), width, host.data(), Site::rows);
 }
 
 // Launch observer trait for graph emitters that name every captured kernel (GDN islands: src/hip_gdn_launcher.hip). While

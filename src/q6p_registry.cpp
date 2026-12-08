@@ -521,6 +521,17 @@ std::uint32_t tap_id(const void* original_address) noexcept {
     const auto it = t.ids.find(original_address);
     return it == t.ids.end() ? kNoTap : it->second;
 }
+unsigned tap_site_ids(const unsigned char* const* weights, const std::uint32_t* types, unsigned count,
+                      std::uint32_t* ids) noexcept {
+    auto& t = tap();
+    const std::lock_guard lock(t.mutex);
+    unsigned named = 0;
+    for (unsigned m = 0; m < count; ++m) {
+        const auto it = t.ids.find(weights[m]);
+        if (it != t.ids.end() && types[m] == 0U) ids[named++] = it->second;
+    }
+    return named;
+}
 void tap_append(std::span<const std::uint32_t> segment_ids, std::uint32_t width, const float* rows, std::uint32_t count) {
     auto& t = tap();
     const std::lock_guard lock(t.mutex);

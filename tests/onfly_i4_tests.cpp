@@ -836,6 +836,29 @@ int main() {
         expect(zero, "all-zero block -> d 0, q 0");
     }
 
+    {
+        // Calibration tap site ids (last: the tap stays open for the process): a partly copied launch (GDN input:
+        // qkv and z copied, beta and alpha Q8_0 without a copy) records for its copied segments in segment order; a
+        // non-Q8_0 segment is never named; a launch without a named segment records nothing.
+        namespace fs = std::filesystem;
+        const auto dir = fs::temp_directory_path() / "strix-onfly-i4-tests-tap";
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        q6p::iu4::tap_open(dir.string());
+        static const unsigned char qkv[1] = {}, z[1] = {}, beta[1] = {}, alpha[1] = {};
+        const auto id_qkv = q6p::iu4::tap_name(qkv, "blk.0.attn_qkv.weight", 8192U, 2048U);
+        const auto id_z = q6p::iu4::tap_name(z, "blk.0.attn_gate.weight", 4096U, 2048U);
+        const unsigned char* const site[4] = {qkv, z, beta, alpha};
+        const std::uint32_t q8_types[4] = {0U, 0U, 0U, 0U}, typed[4] = {0U, 12U, 0U, 0U};
+        std::uint32_t ids[4] = {};
+        const unsigned named = q6p::iu4::tap_site_ids(site, q8_types, 4U, ids);
+        expect(named == 2U && ids[0] == id_qkv && ids[1] == id_z && id_qkv != id_z,
+               "a partly copied site records for its copied segments, in segment order");
+        expect(q6p::iu4::tap_site_ids(site, typed, 4U, ids) == 1U && ids[0] == id_qkv,
+               "a non-Q8_0 segment is never named");
+        expect(q6p::iu4::tap_site_ids(site + 2, q8_types, 2U, ids) == 0U, "a site without a copy records nothing");
+    }
+
     if (failures) { std::cerr << failures << " failure(s)\n"; return 1; }
     std::cout << "onfly i4 host tests passed\n";
     return 0;

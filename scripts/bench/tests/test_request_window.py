@@ -193,5 +193,40 @@ class PairVerdict(unittest.TestCase):
         self.assertTrue(line.startswith("== s32K-pair-fast-0 PAIR INVALID["), line)
 
 
+class GlmDecodeFamily(unittest.TestCase):
+    """--family glm-decode: one row per prompt (prefill timing, decode metric, tokens fnv evidence), whole-run window."""
+    LINES = ["rank 0 decode: prompt 8192 tokens prefill 9.10 s, 128 tokens, 38.40 ms/token (26.04 tok/s), tokens fnv 00000000000000aa",
+             "rank 0 decode: prompt 512 tokens prefill 0.90 s, 128 tokens, 37.90 ms/token (26.39 tok/s), tokens fnv 00000000000000bb"]
+
+    def run_dir(self, d, ev_at_decode=0):
+        stdout = "".join(l + "\n" for l in self.LINES)
+        make_run(d, [(10.0, "load")], [sample(t, ev=ev_at_decode if t >= 30 else 0) for t in range(8, 34)], stdout=stdout)
+        with open(os.path.join(d, "stdout.ts"), "w") as f:
+            f.write("20.000 %s\n32.000 %s\n" % (self.LINES[0][:100], self.LINES[1][:100]))
+        with contextlib.redirect_stdout(io.StringIO()):
+            receipt.main(["summarize", d, "--tag", "i4-0", "--arm", "fast_i4", "--family", "glm-decode"])
+        return load(d)
+
+    def test_rows_metrics_and_evidence(self):
+        with tempfile.TemporaryDirectory() as d:
+            rec = self.run_dir(d)
+            self.assertTrue(rec["valid"], rec["invalid_reasons"])
+            self.assertEqual(rec["prefill_ms_cold"], 9100.0)
+            self.assertEqual(rec["prefill_ms_warm"], 900.0)
+            self.assertEqual(rec["metrics"]["decode_ms_p0"], 38.4)
+            self.assertEqual(rec["metrics"]["decode_ms_p1"], 37.9)
+            self.assertEqual(rec["rank_evidence"], [dict(tokens="8192", decoded="128", fnv="00000000000000aa"),
+                                                    dict(tokens="512", decoded="128", fnv="00000000000000bb")])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                receipt.main(["show-evidence", os.path.join(d, "receipt.json")])
+            self.assertEqual(out.getvalue().strip(), "valid=True 8192/128/00000000000000aa 512/128/00000000000000bb")
+
+    def test_decode_eviction_invalidates(self):
+        with tempfile.TemporaryDirectory() as d:
+            rec = self.run_dir(d, ev_at_decode=500)
+            self.assertFalse(rec["valid"])
+
+
 if __name__ == "__main__":
     unittest.main()

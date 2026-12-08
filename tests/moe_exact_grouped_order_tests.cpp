@@ -230,6 +230,18 @@ void budget_tests(const std::filesystem::path& models) {
         const auto b = exact_grouped_strip_lds_bytes(width, 4U);
         require(b == 0U || (b == width * 16U && b <= strix::moe_core::exact_grouped_strip_lds_budget), "strip bytes = width x 16");
     }
+    // Waves per block: the full-budget strip (Qwen4 gate/up) carries 8 waves, the down strip and the per-tile decode 4;
+    // every staged width gets one of the two compiled counts.
+    using strix::moe_core::exact_grouped_block_waves;
+    require(exact_grouped_block_waves(exact_grouped_strip_lds_bytes(qwen4.hidden, 4U)) == 8U &&
+        exact_grouped_block_waves(exact_grouped_strip_lds_bytes(qwen4.intermediate, 4U)) == 4U &&
+        exact_grouped_block_waves(0U) == 4U, "Qwen4 gate/up blocks carry 8 waves, down and unstaged blocks 4");
+    for (std::uint64_t width = 1U; width <= 4096U; ++width) {
+        const auto w = exact_grouped_block_waves(exact_grouped_strip_lds_bytes(width, 4U));
+        require((w == strix::moe_core::exact_grouped_waves_narrow || w == strix::moe_core::exact_grouped_waves_wide) &&
+            (w == 4U || exact_grouped_strip_lds_bytes(width, 4U) * 2U > strix::moe_core::exact_grouped_strip_lds_budget),
+            "block waves are a compiled count, wide only for a strip over half the budget");
+    }
 }
 // exact_grouped_scan_kernel: the lane ranges tile [0, E) in lane order, and the two-pass wave scan (lane sums,
 // exclusive scan, per-lane walk) equals the serial walk's offsets and cursor, also with cursor aliasing counts.

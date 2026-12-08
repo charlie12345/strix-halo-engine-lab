@@ -26,6 +26,14 @@ inline constexpr std::uint64_t exact_grouped_strip_lds_budget = 32768U;
     const auto bytes = width * outputs * 4U;
     return bytes <= exact_grouped_strip_lds_budget ? bytes : 0U;
 }
+// Waves per block of that projection. A strip over half the budget bounds the blocks a 128 KiB WGP holds (4 at the
+// full 32 KiB budget), so such a block carries 8 waves, each its own pair tiles of the block's expert over the shared
+// strip: 8 resident waves per SIMD instead of 4 for the same LDS. A smaller or no strip leaves residency to the
+// registers and keeps 4. Scheduling only: every dot keeps its leaves and tree.
+inline constexpr std::uint32_t exact_grouped_waves_narrow = 4U, exact_grouped_waves_wide = 8U;
+[[nodiscard]] constexpr std::uint32_t exact_grouped_block_waves(std::uint64_t strip_bytes) {
+    return strip_bytes * 2U > exact_grouped_strip_lds_budget ? exact_grouped_waves_wide : exact_grouped_waves_narrow;
+}
 
 // Lane partition of the exact grouped expert scan (one wave of `lanes` lanes): lane l owns the contiguous experts
 // [first, last). The ranges tile [0, experts) in lane order, so a lane-sum scan followed by each lane's own prefix walk

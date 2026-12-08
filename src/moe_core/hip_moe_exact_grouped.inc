@@ -48,10 +48,15 @@ __global__ void exact_grouped_fill_kernel(Addr<const std::uint32_t> routes, std:
 // Staged trait (moe_core::exact_grouped_strip_lds_bytes != 0, dynamic LDS = that many bytes): the block decodes its
 // kExactOut x width strip once into LDS (FP32, [feature][output]) with the same load_weight<Kind> values, and every
 // wave / pair tile reads it there instead of re-decoding it per tile. Operands and accumulation order are unchanged.
-template <typename Input, WeightKind Kind, bool Staged>
-__global__ __launch_bounds__(32U * kExactWaves) void exact_batched_expert_projection_kernel(
+// Paired launch (separate gate and up of one kind and width): output strips [0, split) read `weights` (rows
+// expert * split + o), strips [split, outputs) read `weights_hi` (rows expert * (outputs - split) + o - split); a single
+// tensor passes split == outputs. The block only picks its tensor; every dot is the one of its own launch.
+// Waves (moe_core::exact_grouped_block_waves): pair tiles of one expert per block sharing the strip; only which wave
+// evaluates which tile changes.
+template <typename Input, WeightKind Kind, bool Staged, std::uint32_t Waves>
+__global__ __launch_bounds__(32U * Waves) void exact_batched_expert_projection_kernel(
     ExactAddr<const Input> input, std::uint32_t top_k,
-    const void* weights, std::uint32_t width, std::uint32_t outputs,
+    const void* weights_lo, const void* weights_hi, std::uint32_t split, std::uint32_t width, std::uint32_t outputs,
     const std::uint32_t* offsets, const std::uint32_t* pairs,
     ExactAddr<float> out, std::uint32_t out_offset, const std::uint32_t* status) {
     static_assert(kExactOut == 4U, "the staged strip holds one float4 per feature");
@@ -61,16 +66,18 @@ __global__ __launch_bounds__(32U * kExactWaves) void exact_batched_expert_projec
     const auto o0 = static_cast<std::uint32_t>(blockIdx.x) * kExactOut;
     const auto lane = static_cast<std::uint32_t>(threadIdx.x) % 32U, wave = static_cast<std::uint32_t>(threadIdx.x) / 32U;
     const auto begin = offsets[expert], end = offsets[expert + 1U];
-    const auto row0 = static_cast<std::uint64_t>(expert) * outputs + o0;
+    const bool hi = o0 >= split;
+    const void* const weights = hi ? weights_hi : weights_lo;
+    const auto row0 = static_cast<std::uint64_t>(expert) * (hi ? outputs - split : split) + (hi ? o0 - split : o0);
     if constexpr (Staged) {
         if (begin == end) return;   // block-uniform: no thread reaches the barrier
-        for (auto f = static_cast<std::uint32_t>(threadIdx.x); f < width; f += 32U * kExactWaves)
+        for (auto f = static_cast<std::uint32_t>(threadIdx.x); f < width; f += 32U * Waves)
             exact_strip[f] = make_float4(load_weight<Kind>(weights, width, row0, f),
                 load_weight<Kind>(weights, width, row0 + 1U, f), load_weight<Kind>(weights, width, row0 + 2U, f),
                 load_weight<Kind>(weights, width, row0 + 3U, f));
         __syncthreads();
     }
-    for (auto tile = begin + wave * kExactPairs; tile < end; tile += kExactWaves * kExactPairs) {
+    for (auto tile = begin + wave * kExactPairs; tile < end; tile += Waves * kExactPairs) {
         std::uint32_t pair[kExactPairs];
         const Input* in[kExactPairs];
 #pragma unroll

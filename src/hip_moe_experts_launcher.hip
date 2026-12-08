@@ -1282,7 +1282,7 @@ void launch_typed(
 // Known-window exact rows: layers on the moe-wave-rows chain use exact_grouped_lists, exact_grouped_activation_kernel,
 // exact_rows_gate_up_kernel and the serial wave_rows_down_accumulate_kernel<1>; layers on this serial chain (every
 // kind of weight_kind) run enqueue_exact_grouped_moe over the window or, on the prompt route, over the full-T step.
-constexpr std::uint32_t kExactOut = 4U, kExactPairs = 4U, kExactWaves = 4U;
+constexpr std::uint32_t kExactOut = 4U, kExactPairs = 4U;
 
 // Cohort windows retain independent arenas. Pass their row bases by value
 // so the CSR and all consumers share a row index without uploading metadata.
@@ -1320,21 +1320,29 @@ void exact_grouped_lists(std::uint32_t count, std::uint32_t K, std::uint32_t E, 
     check_hip(hipGetLastError(), "exact grouped CSR");
 }
 // Weight kinds are the serial launcher's (weight_kind of the manifest type).
+// w_hi / split: the paired gate|up launch (exact_batched_expert_projection_kernel); a single tensor passes w, outs.
 template <typename In>
 void exact_grouped_project(WeightKind kind, ExactAddr<const In> input, std::uint32_t K, std::uint32_t E, const void* w,
     std::uint32_t width, std::uint32_t outs, const std::uint32_t* offsets, const std::uint32_t* pairs, ExactAddr<float> out,
-    std::uint32_t out_offset, const std::uint32_t* status, hipStream_t stream) {
+    std::uint32_t out_offset, const std::uint32_t* status, hipStream_t stream, const void* w_hi = nullptr,
+    std::uint32_t split = 0U) {
+    if (!w_hi) { w_hi = w; split = outs; }
+    if (split % kExactOut || split > outs) throw std::invalid_argument("exact grouped projection: paired split");
     // Strip in LDS when it fits the plan budget (moe_core::exact_grouped_strip_lds_bytes), else the per-tile decode.
     const auto strip = static_cast<unsigned>(moe_core::exact_grouped_strip_lds_bytes(width, kExactOut));
+    // Waves per block from the same plan (a wide strip bounds the blocks per WGP, so the block carries more waves).
+    const auto waves = moe_core::exact_grouped_block_waves(strip);
+#define STRIX_EXACT_LAUNCH(kind_name, staged, w_count, lds) \
+    STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_batched_expert_projection_kernel<In, WeightKind::kind_name, staged, w_count>), \
+        dim3(outs / kExactOut, E), dim3(32U * (w_count)), lds, stream, input, K, w, w_hi, split, width, outs, offsets, pairs, out, \
+        out_offset, status)
 #define STRIX_EXACT_CASE(kind_name) \
-    if (strip != 0U) { \
-        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_batched_expert_projection_kernel<In, WeightKind::kind_name, true>), \
-            dim3(outs / kExactOut, E), dim3(32U * kExactWaves), strip, stream, input, K, w, width, outs, offsets, pairs, out, \
-            out_offset, status); \
+    if (strip != 0U && waves == moe_core::exact_grouped_waves_wide) { \
+        STRIX_EXACT_LAUNCH(kind_name, true, moe_core::exact_grouped_waves_wide, strip); \
+    } else if (strip != 0U) { \
+        STRIX_EXACT_LAUNCH(kind_name, true, moe_core::exact_grouped_waves_narrow, strip); \
     } else { \
-        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_batched_expert_projection_kernel<In, WeightKind::kind_name, false>), \
-            dim3(outs / kExactOut, E), dim3(32U * kExactWaves), 0, stream, input, K, w, width, outs, offsets, pairs, out, \
-            out_offset, status); \
+        STRIX_EXACT_LAUNCH(kind_name, false, moe_core::exact_grouped_waves_narrow, 0U); \
     }
     switch (kind) {
     case WeightKind::f32: STRIX_EXACT_CASE(f32); break;
@@ -1353,6 +1361,7 @@ void exact_grouped_project(WeightKind kind, ExactAddr<const In> input, std::uint
         default: break;
     }
 #undef STRIX_EXACT_CASE
+#undef STRIX_EXACT_LAUNCH
     check_hip(hipGetLastError(), "exact grouped projection");
 }
 
@@ -1382,6 +1391,9 @@ void enqueue_exact_grouped_moe(const HipMoeExpertsLauncherConfig& c, std::uint32
     exact_grouped_lists(count, K, E, routes, route_weights, status, counts, cursor, offsets, pairs, stream);
     const ExactAddr<float> slot_addr{slots, 2ULL * I * K, 2ULL * I};
     if (fused) exact_grouped_project<Storage>(gate_kind, inputs, K, E, gate, H, 2U * I, offsets, pairs, slot_addr, 0U, status, stream);
+    else if (gate_kind == up_kind)   // one paired launch: gate strips write slot [0, I), up strips [I, 2I)
+        exact_grouped_project<Storage>(gate_kind, inputs, K, E, gate, H, 2U * I, offsets, pairs, slot_addr, 0U, status, stream,
+            up, I);
     else {
         exact_grouped_project<Storage>(gate_kind, inputs, K, E, gate, H, I, offsets, pairs, slot_addr, 0U, status, stream);
         exact_grouped_project<Storage>(up_kind, inputs, K, E, up, H, I, offsets, pairs, slot_addr, I, status, stream);

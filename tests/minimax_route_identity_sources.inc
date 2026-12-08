@@ -318,7 +318,7 @@
 {"src/moe_core/hip_moe_da16_down_body.inc", 0x40da10934c91c2a6ULL},
 {"src/moe_core/hip_moe_da16_image_writer.inc", 0x701562061667346dULL},
 {"src/moe_core/hip_moe_da16_lds_epilogue.inc", 0xfbec15443bfb8050ULL},
-{"src/moe_core/hip_moe_exact_grouped.inc", 0xca07b02b36f57275ULL},
+{"src/moe_core/hip_moe_exact_grouped.inc", 0x4659ec184c455766ULL},
 {"src/moe_core/hip_moe_exact_rows.inc", 0x4480028fc29b9d2dULL},
 {"src/moe_core/hip_moe_f16x_down_body.inc", 0xfdeaea2a3f01bdd4ULL},
 {"src/moe_core/hip_moe_f16x_kquant_down.inc", 0x42a0750923f98a4cULL},

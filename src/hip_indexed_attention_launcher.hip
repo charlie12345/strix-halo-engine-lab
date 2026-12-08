@@ -6067,11 +6067,12 @@ bool qpf2k_index_wmma_layout(const QsaRowsInputViews<64U>& v, std::uint32_t hidd
 // Captured only for ordinary FAST prefill part 2; decode/verify never enable it.
 thread_local bool qpf2k_index_score_wmma_active = false;
 struct Qpf2kIndexScoreScope {
-    explicit Qpf2kIndexScoreScope(unsigned mode, bool fast_qsa) {
-        if (mode != 0U || !fast_qsa || !prefill_option_enabled(PrefillOption::index_score_wmma) ||
-            qpf2k::suppressed(qpf2k::Item::index_rows)) {
+    // fast_attention = the launcher config's fast_prefill_attention(): fast QSA or eight-head FP16 attend.
+    explicit Qpf2kIndexScoreScope(unsigned mode, bool fast_attention) {
+        if (!index_score_wmma_admitted(mode, fast_attention, prefill_option_enabled(PrefillOption::index_score_wmma),
+                qpf2k::suppressed(qpf2k::Item::index_rows))) {
             // All-on record (first refusal; the scope is created per prefill part, decode and verify never enable it).
-            if (mode == 0U && fast_qsa) {
+            if (mode == 0U && fast_attention) {
                 static const bool noted = [] {
                     strix::profile::all_on::engaged("STRIX_PREFILL_INDEX_SCORE_WMMA", false,
                         "prefill option is off or indexer rows are suppressed", std::cerr);
@@ -7304,7 +7305,7 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
                         qpf2k_maxima_row_stride = maxima_stride;
                         return;
                     }
-                    if (qpf2k_index_score_wmma_active && config.qsa_fast_prefill &&
+                    if (qpf2k_index_score_wmma_active && config.fast_prefill_attention() &&
                         model.attention_kv_storage == AttentionKvStorage::bf16) {
                         qsa_flash::launch_index_score_wmma<Rows, false>(scores,
                             pool->packed ? static_cast<const void*>(pool->packed) : pool->keys,
@@ -8363,7 +8364,7 @@ void enqueue_qsa_prefill_rows(const std::vector<QsaKnownRows<8U>>& tiles, const 
     if (union_stats) qsa_union_stats_begin(hip_execution_stream());
     QsaPendingGuard union_stats_guard([] {}, [] { qsa_union_diagnostic().active = false; });
     const auto part2 = [&] {
-        Qpf2kIndexScoreScope score_policy(mode, config.qsa_fast_prefill);
+        Qpf2kIndexScoreScope score_policy(mode, config.fast_prefill_attention());
         auto& b = qsa_fast_batch();
         b.active = mode == 0U && qsa_attend_batch_enabled();
         auto& sb = qpf2k_select_batch();

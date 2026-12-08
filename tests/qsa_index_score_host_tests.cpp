@@ -31,6 +31,14 @@ int main() try {
         prefill_identity_hash(3U) == UINT64_C(0xde0052de9ed6494d), "main identity bytes changed");
     require(index_wmma_unqualified_route(score, kFastPrefillQsa) &&
         !index_wmma_unqualified_route(score, kFastPrefillHc), "MTP/nested exclusion");
+    // Scorer admission: every FAST-class attend route (fast QSA or eight-head), ordinary prefill, option active.
+    require(index_score_wmma_admitted(0U, true, true, false), "eight-head / fast QSA route must run the WMMA scorer");
+    require(!index_score_wmma_admitted(0U, true, false, false), "option off (EXACT, default FAST) keeps the exact scorer");
+    require(!index_score_wmma_admitted(0U, false, true, false), "exact attend route keeps the exact scorer");
+    require(!index_score_wmma_admitted(1U, true, true, false) && !index_score_wmma_admitted(3U, true, true, false),
+        "only ordinary prefill part 2 scores with WMMA");
+    require(!index_score_wmma_admitted(0U, true, true, true), "suppressed indexer rows keep the exact scorer");
+    require(!(resolve_prefill_options(empty) & score), "the default mask never admits the scorer");
     const auto tall = [](const char* key) -> const char* {
         return std::string_view(key) == "STRIX_PREFILL_INDEX_SCORE_WMMA" ? "2" : nullptr;
     };

@@ -110,6 +110,16 @@ inline constexpr bool index_wmma_unqualified_route(unsigned mask, unsigned fast_
                  prefill_option_bit(PrefillOption::index_score_wmma)));
 }
 
+// Admission of the BF16 WMMA indexer scorer (index_score_wmma) in one prefill part: ordinary prefill (mode 0), a
+// FAST-class QSA attend route (the fast QSA component or the eight-head FP16 component; the scorer is indexer
+// arithmetic, independent of the attend form), the option active and the indexer rows not suppressed. The option is
+// never in the EXACT mask and only an explicit opt-in in FAST, so neither changes. Before this rule the admission read
+// the fast QSA component only: the eight-head route published idxscore16 yet ran the exact scorer.
+[[nodiscard]] constexpr bool index_score_wmma_admitted(unsigned prefill_mode, bool fast_attention, bool option_active,
+    bool index_rows_suppressed) noexcept {
+    return prefill_mode == 0U && fast_attention && option_active && !index_rows_suppressed;
+}
+
 namespace detail {
 struct PrefillIdentityOverride {
     bool set = false;

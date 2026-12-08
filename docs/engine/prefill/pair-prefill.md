@@ -164,6 +164,17 @@ of the attention sub-block, same units); only then does the cost model also offe
 cuts. The cut type and the half-layer balance are shared code (`strix/pair/pipe.hpp`,
 `strix/pair/balance.hpp`) for any engine whose layers have two residual sub-blocks.
 
+A costs file also prices the interleaved (v > 1) default map: the per-layer rows of the bucket,
+the head over one window and the measured frame hop (`fixed_ms`, `transfer_ms_per_row`) feed the
+shared `pair::stage_cost_from_layers`, and `pair::balance_map_wall_halves` adds half-layer cuts
+where the bucket has the `attention` object and the layer's feed-forward mix can carry the seam
+(with no legal half cut it returns exactly the whole-layer map). Before this, a costs file turned
+interleaving off. The `qwen-pair stage-map-balance=` line names `costs=measured-bucket|compiled`
+and `half-cuts=on|off`. Calibrate a model of another depth with
+`tools/qualification/qwen_pair_costs.py --layers N` (40 for Qwen4 35B-A3B). The map only
+reschedules windows, so every bit stays the same. The speed effect is a prediction until a pair receipt
+with the calibrated file exists.
+
 The seam pack (rank 0) and scatter (rank 1) moved each chunk's rows with 3 x 4,096 small
 device copies (~27 ms per chunk on each rank). They now use one strided copy per component
 (same bytes).

@@ -144,6 +144,18 @@ de costes ofrece también cortes de media capa. El tipo de corte y el equilibrio
 son código compartido (`strix/pair/pipe.hpp`, `strix/pair/balance.hpp`) para cualquier motor
 cuyas capas tengan dos subbloques residuales.
 
+Un archivo de costes también pone precio al mapa intercalado (v > 1) por defecto: las filas por capa
+del bucket, la cabeza sobre una ventana y el salto de trama medido (`fixed_ms`,
+`transfer_ms_per_row`) alimentan `pair::stage_cost_from_layers` (compartido), y
+`pair::balance_map_wall_halves` añade cortes de media capa donde el bucket trae el objeto
+`attention` y la mezcla feed-forward de la capa puede llevar la costura (sin medio corte legal
+devuelve exactamente el mapa de capas enteras). Antes, un archivo de costes desactivaba el
+intercalado. La línea `qwen-pair stage-map-balance=` indica `costs=measured-bucket|compiled` y
+`half-cuts=on|off`. Para calibrar un modelo de otra profundidad, usa
+`tools/qualification/qwen_pair_costs.py --layers N` (40 para Qwen4 35B-A3B). El mapa solo
+reordena ventanas, así que los bits no cambian. El efecto en velocidad es una predicción hasta que haya un
+recibo del par con el archivo calibrado.
+
 El empaquetado (rango 0) y la dispersión (rango 1) de la costura movían las filas de cada
 fragmento con 3 x 4,096 copias pequeñas de dispositivo (~27 ms por fragmento en cada rango).
 Ahora usan una copia con paso por componente (los mismos bytes).

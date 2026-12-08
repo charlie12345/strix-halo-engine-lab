@@ -6736,7 +6736,7 @@ static int run_decode_entry(
                     throw std::invalid_argument("STRIX_PAIR_STAGE_MAP " + map.text() + " is a two-stage map whose cut differs from "
                         "the resolved pair cut " + pair_cut_text + "; set STRIX_QWEN_PF_PIPE_CUT for a v = 1 cut or give more stages");
                 if (map.stages() > 2U) pair_stage_map = std::move(map);
-            } else if (!pair_cut_env && !pair_cost_env) {
+            } else if (!pair_cut_env) {
                 // Default pair form: the shared default_stage_map, v = 3 at 2..4 windows, else v = 1. Measured Qwen4 UD
                 // (k-pf2run, bitwise = one node in EXACT and TURBO): 8K (4 windows) v=3 12.77 s vs v=1 14.32 s EXACT,
                 // 1.67 vs 1.76 s TURBO; 32K (16) v=3 6.64 vs v=1 6.33 s TURBO, 51.21 vs 51.18 s EXACT. A two-stage
@@ -6746,21 +6746,31 @@ static int run_decode_entry(
                 constexpr std::uint64_t pair_interleave_max_windows = 4U;
                 const auto window_rows = std::max<std::uint32_t>(known_prefill_plan->logical_rows, 1U);
                 const auto attention_interval = static_cast<std::uint32_t>(model.full_attention_interval);
-                const auto stage_costs = strix::qwen_pp::stage_cost_model(pair_geometry, attention_interval);
-                // The measured map only inside its calibration scope (geometry and link); else the incumbent v = 1.
+                // A measured cost bucket (STRIX_QWEN_PF_PIPE_COSTS) prices the map, with half-layer cuts where it carries
+                // the attention sub-block; it no longer turns interleaving off. Without one, the compiled model inside its
+                // calibration scope (geometry and link); else the incumbent v = 1.
+                const auto stage_costs = pair_cost_bucket
+                    ? strix::qwen_pp::stage_cost_model(*pair_cost_bucket, pair_geometry, attention_interval, window_rows)
+                    : strix::qwen_pp::stage_cost_model(pair_geometry, attention_interval);
+                const auto stage_half_cuts = strix::qwen_pp::stage_map_half_cuts(pair_cost_bucket ? &*pair_cost_bucket : nullptr,
+                    strix::qwen_pp::legal_cuts(compiled.execution.steps, strix::SerialOp::mlp_hyper_mix,
+                        strix::SerialOp::mlp_inject, false, pair_geometry.layers));
                 const char* pair_transport_env = ::strix::levers::raw("STRIX_QWEN_PF_PIPE_TRANSPORT");
-                const auto scope_refusal = strix::qwen_pp::stage_cost_model_scope_refusal(pair_geometry, attention_interval,
+                const auto scope_refusal = pair_cost_bucket ? std::string() : strix::qwen_pp::stage_cost_model_scope_refusal(
+                    pair_geometry, attention_interval,
                     pair_transport_env && *pair_transport_env ? std::string_view(pair_transport_env) : std::string_view("usb4auto"),
                     window_rows, strix::profile::name(options.product_profile.profile));
                 if (!scope_refusal.empty())
                     std::fprintf(stderr, "qwen-pair stage-map-default=v1 reason=%s\n", scope_refusal.c_str());
                 auto map = scope_refusal.empty()
-                    ? strix::pair::default_stage_map(stage_costs, pair_prompt_size, window_rows, 3U, 4U, 2U, pair_interleave_max_windows)
+                    ? strix::pair::default_stage_map(stage_costs, pair_prompt_size, window_rows, 3U, 4U, 2U, pair_interleave_max_windows,
+                        stage_half_cuts)
                     : strix::pair::StageMap{};
                 if (scope_refusal.empty() && map.stages() > 2U) {
                     const auto uniform = strix::pair::uniform_stage_map(pair_geometry.layers, map.virtual_stages());
-                    std::fprintf(stderr, "qwen-pair stage-map-balance=%s predicted-ms=%.1f uniform=%s uniform-ms=%.1f\n",
-                        map.text().c_str(), strix::pair::stage_map_wall_ms(map, stage_costs, pair_prompt_size, window_rows),
+                    std::fprintf(stderr, "qwen-pair stage-map-balance=%s costs=%s half-cuts=%s predicted-ms=%.1f uniform=%s uniform-ms=%.1f\n",
+                        map.text().c_str(), pair_cost_bucket ? "measured-bucket" : "compiled", stage_half_cuts ? "on" : "off",
+                        strix::pair::stage_map_wall_ms(map, stage_costs, pair_prompt_size, window_rows),
                         uniform.text().c_str(), strix::pair::stage_map_wall_ms(uniform, stage_costs, pair_prompt_size, window_rows));
                     pair_stage_map = std::move(map);
                 }

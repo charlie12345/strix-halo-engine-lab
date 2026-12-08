@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdint>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <span>
@@ -511,5 +512,29 @@ inline pair::StageCostModel stage_cost_model(const PairGeometry& geometry, std::
     model.hop_latency_ms = 2.0;
     model.hop_ms_per_row = static_cast<double>(geometry.seam.row_bytes()) / link_bytes_per_ms;
     return model;
+}
+// Stage costs of the interleaved pair prefill from a measured cost bucket (STRIX_QWEN_PF_PIPE_COSTS, written by
+// tools/qualification/qwen_pair_costs.py from this pair's own profile): per-layer ms per row, the attention sub-block
+// where the bucket carries it (then half-layer cuts are priced from it; see stage_map_half_cuts), the terminal head
+// over one window, and the measured frame hop when the bucket has transfer data (else the hop of the compiled model).
+// The bucket rows already average the attention work of its context, so no causal-pair term is added.
+inline pair::StageCostModel stage_cost_model(const LayerCosts& costs, const PairGeometry& geometry,
+                                             std::uint32_t attention_interval, std::uint32_t window_rows) {
+    if (costs.layers.size() != geometry.layers)
+        throw std::invalid_argument("pair stage costs: the cost bucket and the model differ in layers");
+    const auto compiled = stage_cost_model(geometry, attention_interval);
+    const auto first = costs.has_attention ? std::span<const double>(costs.attention) : std::span<const double>{};
+    auto model = pair::stage_cost_from_layers(costs.layers, first, {}, costs.lm_head * static_cast<double>(window_rows),
+        costs.has_transfer ? costs.fixed_ms : compiled.hop_latency_ms,
+        costs.has_transfer ? costs.transfer_ms_per_row : compiled.hop_ms_per_row);
+    // The step's seam copies are inside the measured transfer; without transfer data keep the compiled step cost.
+    model.step_fixed_ms = costs.has_transfer ? 0.0 : compiled.step_fixed_ms;
+    return model;
+}
+// Half-layer cuts enter the interleaved map only with a measured attention sub-block (an unmeasured split would price a
+// half cut as half of its layer) and only inside layers whose feed-forward mix can carry the seam.
+inline std::function<bool(std::uint32_t)> stage_map_half_cuts(const LayerCosts* costs, const LegalCuts& legal_half) {
+    if (!costs || !costs->has_attention) return {};
+    return [legal_half](std::uint32_t layer) { return layer < legal_half.size() && legal_half[layer]; };
 }
 } // namespace strix::qwen_pp

@@ -1000,6 +1000,40 @@ void geometry_checks() {
         require(!stage_cost_model_scope_refusal(flash, 4U, "usb4auto", 2048U, "turbo").empty());
         require(!stage_cost_model_scope_refusal(q4, 3U, "usb4auto", 2048U, "turbo").empty());
     }
+    // A measured cost bucket prices the interleaved map (AT-237): per-layer rows from the bucket, the head over one
+    // window, the measured hop; half-layer cuts only with the attention sub-block and only where legal.
+    {
+        std::string json = "{\"buckets\":[{\"context\":8192,\"lm_head\":0.01,\"transfer_ms_per_row\":0.004,\"fixed_ms\":1.5,\"layers\":{";
+        std::string attention = "\"attention\":{";
+        for (std::uint32_t layer = 0; layer < 40U; ++layer) {
+            const char* cost = layer >= 36U ? "0.0064" : "0.0087";
+            json += (layer ? ",\"" : "\"") + std::to_string(layer) + "\":" + cost;
+            attention += (layer ? ",\"" : "\"") + std::to_string(layer) + "\":" + ((layer + 1U) % 4U == 0U ? "0.004" : "0.0026");
+        }
+        const auto plain = parse_costs(json + "}}]}", 8192U, q4.layers);
+        const auto split = parse_costs(json + "}," + attention + "}}]}", 8192U, q4.layers);
+        const auto model = strix::qwen_pp::stage_cost_model(plain, q4, 4U, 2048U);
+        require(model.layers.size() == 40U && model.layers[0].ms_per_row == 0.0087 && model.layers[39].ms_per_row == 0.0064);
+        require(model.tail_ms == 0.01 * 2048.0 && model.hop_latency_ms == 1.5 && model.hop_ms_per_row == 0.004 &&
+                model.step_fixed_ms == 0.0 && model.layers[3].first_half_row_share == 0.5);
+        LegalCuts half{};
+        for (std::uint32_t layer = 1; layer < 40U; ++layer) half[layer] = layer % 2U == 1U;
+        require(!strix::qwen_pp::stage_map_half_cuts(&plain, half));        // no measured split: whole cuts only
+        require(!strix::qwen_pp::stage_map_half_cuts(nullptr, half));
+        const auto halves = strix::qwen_pp::stage_map_half_cuts(&split, half);
+        require(halves && halves(3U) && !halves(4U) && !halves(40U) && !halves(1000U));
+        const auto split_model = strix::qwen_pp::stage_cost_model(split, q4, 4U, 2048U);
+        require(std::fabs(split_model.layers[3].first_half_row_share - 0.004 / 0.0087) < 1e-12);
+        const auto whole_map = strix::pair::default_stage_map(model, 8192U, 2048U, 3U, 4U, 2U, 4U);
+        const auto half_map = strix::pair::default_stage_map(split_model, 8192U, 2048U, 3U, 4U, 2U, 4U, halves);
+        require(whole_map.virtual_stages() == 3U && half_map.virtual_stages() == 3U);
+        for (const auto& cut : half_map.cuts) require(!cut.half || half[cut.layer]);
+        require(strix::pair::stage_map_wall_ms(half_map, split_model, 8192U, 2048U) <=
+                strix::pair::stage_map_wall_ms(strix::pair::default_stage_map(split_model, 8192U, 2048U, 3U, 4U, 2U, 4U),
+                                               split_model, 8192U, 2048U));
+        expect_throw([&] { (void)strix::qwen_pp::stage_cost_model(plain, PairGeometry::flash_next(), 4U, 2048U); });
+        std::cout << "calibrated stage map: whole " << whole_map.text() << " half " << half_map.text() << std::endl;
+    }
     // Legal cuts stop at the model depth.
     struct Step { std::uint32_t layer; int op; };
     std::vector<Step> steps;

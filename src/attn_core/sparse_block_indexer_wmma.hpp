@@ -132,6 +132,9 @@ __global__ __launch_bounds__(128) void index_score_wmma_kernel(
     };
     const unsigned end = first + min(strips * Tile::strip_blocks, scored_blocks - first);
     for (unsigned base = first; base < end; base += Tile::strip_blocks) {
+        // Keep the panel's A fragments in LDS: hoisting all heads x K16 of them out of the strip
+        // loop would need 256 VGPRs on top of the B fragments and spill.
+        asm volatile("" ::: "memory");
         const unsigned b = base + wave * 16U + lane % 16U;
         // B fragments as load_score_wmma_keys stages them: truncated BF16, zeros past the scored blocks.
         bf16x16 key[kDim / 16U];
@@ -157,7 +160,7 @@ __global__ __launch_bounds__(128) void index_score_wmma_kernel(
             __builtin_memcpy(reinterpret_cast<char*>(&key[k]) + 16U, &hi, 16U);
         }
         f32x8 total{};
-#pragma unroll
+#pragma unroll 1 // one head's eight A fragments live at a time
         for (unsigned h = 0U; h < kHeads; ++h) {
             f32x8 dot{};
 #pragma unroll

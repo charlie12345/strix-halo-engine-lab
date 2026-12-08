@@ -5,6 +5,47 @@
 
 namespace strix::serve {
 
+const std::string& worker_instance_id() {
+    // Shared by every listener in this process, including custom API status providers.
+    static const std::string instance = [] {
+        std::random_device entropy;
+        char id[33]{};
+        std::snprintf(id, sizeof(id), "%08x%08x%08x%08x", static_cast<unsigned>(entropy()),
+            static_cast<unsigned>(entropy()), static_cast<unsigned>(entropy()), static_cast<unsigned>(entropy()));
+        return std::string(id);
+    }();
+    return instance;
+}
+
+std::string dispatch_identity_refusal(const HttpRequest& request, std::string_view instance, std::string_view execution) {
+    const auto worker = request.header(kExpectWorkerHeader);
+    const auto expected = request.header(kExpectExecutionHeader);
+    if (!worker.empty() && worker != instance)
+        return "this worker is not the admitted worker instance (replaced since admission)";
+    if (!expected.empty() && expected != execution)
+        return "this worker executes a different execution_identity than the router admitted";
+    return {};
+}
+
+void send_dispatch_refusal(HttpResponseWriter& response, std::string_view why) {
+    Json error = Json::object();
+    error.set("type", Json("conflict_error"));
+    error.set("message", Json(why));
+    Json out = Json::object();
+    out.set("error", std::move(error));
+    response.send(409, "application/json", out.dump(), {{std::string(kRefusalHeader), std::string(kRefusalWorkerIdentity)}});
+}
+
+bool refuse_unexpected_worker(const HttpRequest& request, HttpResponseWriter& response,
+    const DeploymentCallbacks& callbacks) {
+    if (request.header(kExpectWorkerHeader).empty() && request.header(kExpectExecutionHeader).empty()) return false;
+    const auto execution = callbacks.execution_identity ? callbacks.execution_identity() : std::string{};
+    const auto why = dispatch_identity_refusal(request, worker_instance_id(), execution);
+    if (why.empty()) return false;
+    send_dispatch_refusal(response, why);
+    return true;
+}
+
 void deployment_health(Json& health, const DeploymentCallbacks& callbacks) {
     if (callbacks.deployment_id) health.set("deployment_id", Json(callbacks.deployment_id()));
 }
@@ -20,15 +61,7 @@ void deployment_status(Json& status, const DeploymentCallbacks& callbacks,
     capacity.set("kv_bytes_free", c.kv_bytes_free ? Json(*c.kv_bytes_free) : Json());
     capacity.set("queue_depth", Json(c.queue_depth));
     status.set("capacity", std::move(capacity));
-    // Shared by every listener in this process, including custom API status providers.
-    static const std::string instance = [] {
-        std::random_device entropy;
-        char id[33]{};
-        std::snprintf(id, sizeof(id), "%08x%08x%08x%08x", static_cast<unsigned>(entropy()),
-            static_cast<unsigned>(entropy()), static_cast<unsigned>(entropy()), static_cast<unsigned>(entropy()));
-        return std::string(id);
-    }();
-    status.set("worker_instance_id", Json(instance));
+    status.set("worker_instance_id", Json(worker_instance_id()));
     if (callbacks.execution_identity) status.set("execution_identity", Json(callbacks.execution_identity()));
     if (queue.draining()) {
         const auto* state = status.find("state");

@@ -127,6 +127,7 @@ struct FakeReplica {
     std::string name;
     std::atomic<int> generations{0};
     std::atomic<int> busy{0};
+    std::atomic<int> refusals{0};
     std::atomic<bool> release_second{false};  // set by the test once the first event reached the client
     std::atomic<bool> saw_client_gone{false};
     std::atomic<bool> draining{false};
@@ -148,6 +149,14 @@ struct FakeReplica {
             return;
         }
         if (q.method == "GET" && q.path == "/v1/models") { r.send(200, "application/json", "{\"data\":[\"" + name + "\"]}"); return; }
+        // The shared worker guard, as api.cpp runs it before any work route.
+        const auto* id = worker_id.load();
+        const auto* exec = execution.load();
+        if (const auto why = strix::serve::dispatch_identity_refusal(q, id ? id : "", exec ? exec : ""); !why.empty()) {
+            ++refusals;
+            strix::serve::send_dispatch_refusal(r, why);
+            return;
+        }
         ++generations;
         last_auth = q.header("authorization");
         if (q.path == "/v1/chat/completions") {
@@ -413,6 +422,59 @@ void execution_admission() {
     require(proxy.states()[1].healthy, "a replacement with the admitted identity is routable");
 }
 
+// Dispatch-time admission (cx-pairrev2 HIGH 3): a worker replaced at the admitted socket after the last status sweep
+// (other instance, other execution) refuses the placed request before any work; the router quarantines it and the
+// request runs on the admitted worker, without waiting for refresh().
+void dispatch_admission() {
+    FakeReplica a("A"), b("B");
+    a.worker_id = "first";
+    b.worker_id = "second";
+    a.execution = "pack1|exact|n1|0|req1";
+    b.execution = "pack1|exact|n1|0|req1";
+    ReplicaProxyConfig config;
+    config.replicas = {{"127.0.0.1", a.served.port}, {"127.0.0.1", b.served.port}};
+    config.pair = true;
+    ReplicaProxy proxy(config);
+    proxy.admit_distinct_workers();
+    Served front([&](const HttpRequest& q, HttpResponseWriter& r) { proxy.handle(q, r); });
+    const auto post = [&] {
+        HttpClientRequest q;
+        q.host = "127.0.0.1"; q.port = front.port; q.method = "POST"; q.target = "/v1/chat/completions";
+        q.body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        q.headers.emplace_back("x-strix-expect-worker", "forged");  // a client cannot pin or bypass the check
+        std::string body;
+        const auto r = http_fetch(q, body);
+        return std::make_pair(r, body);
+    };
+    // Restart between selection and dispatch: B is the least loaded worker, but another process now answers there.
+    a.busy = 2;
+    proxy.refresh();  // the last sweep before the restart: B admitted and least loaded
+    require(proxy.states()[1].healthy && proxy.states()[0].capacity.slots_busy == 2, "sweep sees A busy");
+    b.worker_id = "restarted";
+    auto [r1, body1] = post();
+    require(r1.ok && r1.head.status == 200 && body1.find("\"replica\":\"A\"") != std::string::npos,
+        "a replaced worker refuses the placement and the request runs on the admitted worker");
+    require(b.refusals == 1 && b.generations == 0, "the replaced worker ran nothing");
+    require(!proxy.states()[1].healthy, "the refusing worker is quarantined before the next status sweep");
+    require(proxy.status().find("replicas")->as_array()[1].find("refused_at_dispatch")->as_int() == 1,
+        "status counts the dispatch refusal");
+    // Initial policy mismatch: same instance, but the execution (request contract) changed after admission.
+    b.worker_id = "second";
+    proxy.refresh();
+    require(proxy.states()[1].healthy, "the admitted instance is routable again");
+    b.execution = "pack1|exact|n1|0|req2";
+    auto [r2, body2] = post();
+    require(r2.ok && r2.head.status == 200 && body2.find("\"replica\":\"A\"") != std::string::npos,
+        "a worker whose execution changed refuses before work");
+    require(b.refusals == 2 && b.generations == 0, "no work on a worker with another request contract");
+    // Both refuse: the client gets 503, never a response from a different execution.
+    a.execution = "pack9|exact|n1|0|req1";
+    a.busy = 0;
+    proxy.refresh();
+    auto [r3, body3] = post();
+    require(r3.ok && r3.head.status == 503 && a.generations == 2, "no admitted worker left: 503, nothing executed");
+}
+
 void run() {
     FakeReplica a("A"), b("B");
     client_basics(a);
@@ -570,6 +632,7 @@ int main(int argc, char** argv) {
         if (selected.empty() || selected == "unpinned-replacement") unpinned_affinity_invalidation(AffinityFailure::replacement);
         if (selected.empty() || selected == "unpinned-response") unpinned_affinity_invalidation(AffinityFailure::response);
         if (selected.empty() || selected == "execution-admission") execution_admission();
+        if (selected.empty() || selected == "dispatch-admission") dispatch_admission();
         if (selected.empty()) run();
     } catch (const std::exception& e) {
         std::cerr << "replica_proxy_tests: " << e.what() << "\n";

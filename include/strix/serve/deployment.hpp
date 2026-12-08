@@ -8,6 +8,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace strix::serve {
 
@@ -50,6 +51,23 @@ public:
 private:
     GenerationQueue* queue_;
 };
+
+// Dispatch-time admission (replica router). The router names the worker instance and the execution it admitted on
+// the request that carries the work; a worker that is not that instance, or no longer executes that identity (a
+// restart or replacement at the same socket between status sweeps), refuses with 409 and kRefusalHeader before any
+// work starts, so the router can quarantine it and place the request elsewhere.
+inline constexpr std::string_view kExpectWorkerHeader = "x-strix-expect-worker";
+inline constexpr std::string_view kExpectExecutionHeader = "x-strix-expect-execution";
+inline constexpr std::string_view kRefusalHeader = "x-strix-refusal";
+inline constexpr std::string_view kRefusalWorkerIdentity = "worker-identity";
+// This process's worker instance (random per process, published as worker_instance_id on the status).
+[[nodiscard]] const std::string& worker_instance_id();
+// Empty when the request may run on the worker `instance` executing `execution`; otherwise the reason for the 409.
+[[nodiscard]] std::string dispatch_identity_refusal(const HttpRequest& request, std::string_view instance,
+    std::string_view execution);
+void send_dispatch_refusal(HttpResponseWriter& response, std::string_view why);
+// Sends the 409 and returns true on a mismatch. Call after authorization, before any route that starts work.
+bool refuse_unexpected_worker(const HttpRequest& request, HttpResponseWriter& response, const DeploymentCallbacks& callbacks);
 
 void deployment_health(Json& health, const DeploymentCallbacks& callbacks);
 void deployment_status(Json& status, const DeploymentCallbacks& callbacks,

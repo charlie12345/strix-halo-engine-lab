@@ -940,9 +940,17 @@ int main() {
         FakeRows tr;
         tr.hidden_post = tr.hidden_pre = th.data();
         ct.observe_verify(tr, 5);
+        const auto b0 = et.calls.size();
+        const std::uint32_t bad_path[3] = {0, 1, 5}, bad_emitted[3] = {701, 702, 703};
+        bool rejected = false;
+        try {
+            ct.accept_path(bad_emitted, bad_path);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        MC_CHECK(rejected, "tree path outside the verification window is refused");
         const std::uint32_t path[3] = {0, 2, 4}, temitted[3] = {601, 602, 603};
         ct.accept_path(temitted, path);
-        const auto b0 = et.calls.size();
         ct.draft({}, 1, out);
         MC_CHECK(et.calls.size() == b0 + 1 && et.calls[b0].tokens == std::vector<std::uint32_t>({601, 602, 603}), "tree catch-up tokens");
         MC_CHECK(et.calls[b0].hidden0 == std::vector<float>({100.0F, 120.0F, 140.0F}), "tree catch-up hidden = path rows");

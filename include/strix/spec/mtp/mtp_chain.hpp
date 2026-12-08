@@ -222,10 +222,12 @@ public:
     void accept_path(std::span<const std::uint32_t> emitted, std::span<const std::uint32_t> rows) override {
         if (last_rows_ == 0) return;
         if (rows.size() != emitted.size()) throw std::invalid_argument("MtpChain: path rows != emitted tokens");
+        // A bad row in a later run must leave the entire catch-up ring untouched.
+        if (std::any_of(rows.begin(), rows.end(), [limit = last_rows_](std::uint32_t row) { return row >= limit; }))
+            throw std::invalid_argument("MtpChain: path row outside the last verify");
         for (std::size_t i = 0; i < rows.size();) {
             std::size_t j = i + 1;
             while (j < rows.size() && rows[j] == rows[j - 1] + 1) ++j;
-            if (rows[j - 1] >= last_rows_) throw std::invalid_argument("MtpChain: path row outside the last verify");
             push_hidden(last_, static_cast<std::uint32_t>(j - i), emitted.data() + i, rows[i]);
             i = j;
         }

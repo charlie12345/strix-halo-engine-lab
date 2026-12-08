@@ -862,9 +862,10 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
         throw std::invalid_argument("GDN C64 (--gdn-fp16-chunk 4) is a candidate with its quality and timing gates pending; "
                                     "it runs only with --allow-pending (STRIX_QWEN_PROFILE_ALLOW_PENDING=1)");
     // Every chunked GDN revision (C32 rev 2 / rev 3, C64) changes logits: EXACT keeps the exact recurrence bitwise,
-    // so an explicit value outside FAST / TURBO is refused instead of reaching the launcher's active GDN bit.
-    if ((result.prefill_option_mask & prefill_option_bit(PrefillOption::gdn_fp16_chunk)) &&
-        !o.product_profile.is_turbo() && o.product_profile.profile != strix::profile::Name::fast)
+    // so an explicit value under a requested EXACT (or quality) profile is refused instead of reaching the launcher's
+    // active GDN bit. No --profile resolves the FAST preset (kImplicit).
+    if ((result.prefill_option_mask & prefill_option_bit(PrefillOption::gdn_fp16_chunk)) && o.product_profile_requested &&
+        *o.product_profile_requested != strix::profile::Name::fast && *o.product_profile_requested != strix::profile::Name::turbo)
         throw std::invalid_argument("chunked GDN prefill (STRIX_QPF2K_GDN_FP16_CHUNK / --gdn-fp16-chunk) changes logits "
                                     "and requires --profile fast|turbo");
     if ((result.prefill_option_mask & (kPrefillIndexScoreTall | prefill_option_bit(PrefillOption::qsa_attend_tr8))) &&

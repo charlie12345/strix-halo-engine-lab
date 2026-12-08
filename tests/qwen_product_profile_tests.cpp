@@ -789,6 +789,7 @@ void decode_iu4_opt_in() {
     check(!dc::qwen_decode_q4_cli(http_mtp, true), "a non-HTTP route-owning option keeps the IU4 arm off");
     const Env on{{"STRIX_QWEN_DECODE_IU4", "1"}};
     options.product_profile = pr::resolve(pr::Name::turbo, {{}, lookup(on)});
+    options.http_batch = 1U;  // batched HTTP serving: an explicit IU4 request is off its route
     refuses([&] { (void)dc::initialize_prefill_config({options, on}); }, "decode_iu4 requires");
     // Resolve the explicit value with the same native bundle and arithmetic on CLI and shared HTTP.
     http_mtp.route_owned_beyond_serve = false;

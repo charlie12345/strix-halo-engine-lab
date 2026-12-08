@@ -267,6 +267,8 @@ ModelContract read_contract(const ModelDescription& file, Checks& check, const M
     if (out.name == "qwen4-35b-a3b") {
         check.fixed(file, "gates.fast_v2", Value{std::string(model_data::qwen4_35b_a3b::gates::fast_v2)});
         check.fixed(file, "gates.fast_v2_prompt", Value{std::string(model_data::qwen4_35b_a3b::gates::fast_v2_prompt)});
+        check.fixed(file, "gates.fast_v2_a8_envelope",
+            Value{std::string(model_data::qwen4_35b_a3b::gates::fast_v2_a8_envelope)});
     }
     check.unknown(file.fields);
     if (check.errors.empty()) {

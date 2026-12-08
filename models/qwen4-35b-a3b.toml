@@ -159,6 +159,13 @@ fast_v2 = "k-gatev2-q4k-l2048-r120-v1"
 # frozen kit and cases as fast_v2 (heldout/v1, L2048 + 120 forced rows, 32 cases / 3,840 rows, 3 free null seeds):
 # replay KL 0.00013, top-1 0.9948, dNLL +0.00011; free KL 0.0116, top-1 0.960, dNLL +0.0004; route flips 1.14 x null.
 fast_v2_prompt = "gatev2-ud-q4kxl-l2048-r120-v1"
+# A8 envelope union prompt (the K-quant FP16 WMMA envelope owns each full-T prompt MoE step under the A8 column; declined
+# steps run the serial A8 launcher; qwen_lever::prompt_a8_envelope_gated): FAST and TURBO default with this receipt;
+# STRIX_QWEN_PROMPT_MOE_WMMA=0 restores the per-row A8 prompt route. Gate v2 FAST PASS (and TURBO PASS) on
+# qwen4-35b-a3b-q4_k.gguf, HIP gfx1151, same frozen kit and cases as fast_v2 (heldout/v1, L2048 + 120 forced rows,
+# 32 cases / 3,840 rows, every class final), one free null seed: replay KL 0.00018, top-1 0.9951, dNLL -0.00030;
+# free KL 0.0113, top-1 0.960, dNLL +0.0017; route flips 1.11 x null.
+fast_v2_a8_envelope = "gatev2-q4k-a8env-l2048-r120-v1"
 
 # Presets: the native column remains the default. The explicit capability switch selects the gated column.
 [presets]

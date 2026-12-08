@@ -122,9 +122,10 @@ enum class Tier : std::uint8_t { exact, quality, fast, turbo };
 // prompt step: the envelope reads the BF16 rows, routes and K-quant / Q5_1 weights only (no A8 operand), and a step it
 // declines runs the serial A8 launcher per row (the row loop's bits). It needs the A8 union configuration (A8 gate/up
 // with the grouped Q5_1 slot-parallel down), the envelope weight set and a tier that admits WMMA; H32 has no A8 set.
-// The envelope arithmetic under the A8 column changes FAST/TURBO prompt bits and its gate v2 has not run: the union is
-// an unqualified candidate and runs only under the shared pending admission (--allow-pending /
-// STRIX_QWEN_PROFILE_ALLOW_PENDING=1); without it the A8 column keeps its per-row prompt route (the incumbent bits).
+// The envelope arithmetic under the A8 column changes FAST/TURBO prompt bits: the union runs by default only on a
+// contract that holds its gate v2 receipt (prompt_a8_envelope_gated); elsewhere it is an unqualified candidate and runs
+// only under the shared pending admission (--allow-pending / STRIX_QWEN_PROFILE_ALLOW_PENDING=1); without either the
+// A8 column keeps its per-row prompt route (the incumbent bits). `pending_admitted` is that admission or the receipt.
 [[nodiscard]] constexpr bool prompt_grouped_moe_a8_envelope_eligible(bool a8_q51_down, bool tier_admits_wmma,
     bool kquant_envelope, bool h32) noexcept {
     return a8_q51_down && tier_admits_wmma && kquant_envelope && !h32;
@@ -133,6 +134,11 @@ enum class Tier : std::uint8_t { exact, quality, fast, turbo };
     bool kquant_envelope, bool h32, bool pending_admitted) noexcept {
     return !a8 || (pending_admitted && prompt_grouped_moe_a8_envelope_eligible(a8_q51_down, tier_admits_wmma,
         kquant_envelope, h32));
+}
+// The contract's gate v2 receipt of the A8 envelope union ([gates] fast_v2_a8_envelope, model data) admits the union by
+// default in FAST and in TURBO (TURBO keeps every FAST lever). EXACT and quality never run the A8 set.
+[[nodiscard]] constexpr bool prompt_a8_envelope_gated(Tier tier, bool fast_receipt) noexcept {
+    return fast_receipt && (tier == Tier::fast || tier == Tier::turbo);
 }
 // STRIX_QWEN_PROMPT_MOE_WMMA: 1 = on, 0 = off, unset/empty = the regime auto-select below. Any other value is refused.
 [[nodiscard]] inline std::optional<bool> parse_prompt_moe_wmma_switch(const char* value) {

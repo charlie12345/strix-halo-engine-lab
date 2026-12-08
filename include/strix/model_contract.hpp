@@ -40,6 +40,9 @@ struct ModelContract {
     // FAST gate v2 PASS receipt of the prompt column without the A8 routed set ([gates] fast_v2_prompt; empty = none):
     // qwen_lever::fast_prompt_column, for a file the whole column above does not admit.
     std::string_view fast_gate_v2_prompt{};
+    // Gate v2 PASS receipt of the A8 envelope union prompt under the A8 column ([gates] fast_v2_a8_envelope; empty =
+    // none: the union runs only under the shared pending admission): qwen_lever::prompt_a8_envelope_gated.
+    std::string_view fast_gate_v2_a8_envelope{};
     std::uint64_t vocab_size = 248320;
     std::uint64_t hidden_size = 2560;
     std::uint64_t max_position_embeddings = 262144;

@@ -25,6 +25,7 @@ ModelContract ModelContract::qwen4_35b_a3b() {
     m.source_pack = d::source::pack;
     m.fast_gate_v2 = d::gates::fast_v2;
     m.fast_gate_v2_prompt = d::gates::fast_v2_prompt;
+    m.fast_gate_v2_a8_envelope = d::gates::fast_v2_a8_envelope;
     m.vocab_size = narrow<std::uint64_t>(d::dims::vocab);
     m.hidden_size = narrow<std::uint64_t>(d::dims::hidden);
     m.max_position_embeddings = narrow<std::uint64_t>(d::dims::max_context);

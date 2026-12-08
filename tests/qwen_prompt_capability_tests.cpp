@@ -910,6 +910,13 @@ int main() try {
                         "admission (gate v2 not run): the default keeps the incumbent per-row route");
                 }
             }
+        // The contract's gate v2 receipt admits the union in FAST and TURBO only (EXACT / quality have no A8 set).
+        for (const bool receipt : {false, true})
+            expect(qwen_lever::prompt_a8_envelope_gated(qwen_lever::Tier::fast, receipt) == receipt &&
+                qwen_lever::prompt_a8_envelope_gated(qwen_lever::Tier::turbo, receipt) == receipt &&
+                !qwen_lever::prompt_a8_envelope_gated(qwen_lever::Tier::exact, receipt) &&
+                !qwen_lever::prompt_a8_envelope_gated(qwen_lever::Tier::quality, receipt),
+                "A8 envelope gate receipt: FAST and TURBO, never EXACT or quality");
         // The A8 envelope union auto-selects the envelope at every prompt length; other files keep the 8K regime.
         for (const std::uint64_t n : {1ULL, 2048ULL, 8191ULL, 8192ULL, 32768ULL}) {
             const auto judged = qwen_lever::prompt_moe_wmma_auto_tokens(n, true);
@@ -978,6 +985,81 @@ int main() try {
                 (tier == "exact" || receipt.find("moe_wmma=kquant-f16-fast-auto-8k") != std::string::npos),
                 "8K FAST/TURBO default takes the K-quant WMMA envelope, EXACT the grouped exact chain, for " +
                 std::string(tier) + ": '" + receipt + "'");
+        }
+        // The A8 envelope union (Q4_K gate/up + Q5_1 down: the A8 routed set in FAST and TURBO) follows the contract's
+        // gate v2 receipt ([gates] fast_v2_a8_envelope) in FAST and TURBO; without the receipt only the shared pending
+        // admission runs it; EXACT has no A8 set. Off, the A8 column keeps its per-row prompt route and names the
+        // pending union. The command line and the server resolve the same union (one resolver).
+        {
+            // The q4_k pack: typed Q8 HC chain (the FAST column's split-K HC), Q4_K gate/up, Q5_1 down per layer.
+            Builder b;
+            b.m = prompt_manifest(q4, 0, true);
+            for (const auto& t : b.m.tensors) b.offset = std::max(b.offset, (t.absolute_offset + t.byte_size + 255U) / 256U * 256U);
+            const std::uint64_t H = q4.hidden_size, I = q4.moe_intermediate_size, E = q4.num_experts;
+            for (std::uint32_t l = 0; l < q4.hidden_layers; ++l) {
+                const auto p = "blk." + std::to_string(l) + ".";
+                const auto first = b.m.tensors.size();
+                b.add(p + "ffn_gate_inp.weight", {H, E}, 0U, 4U * H * E);
+                b.add(p + "ffn_gate_exps.weight", {H, I, E}, 12U, H / 256U * 144U * I * E);
+                b.add(p + "ffn_up_exps.weight", {H, I, E}, 12U, H / 256U * 144U * I * E);
+                b.add(p + "ffn_down_exps.weight", {I, H, E}, 7U, I / 32U * 24U * H * E);
+                for (auto i = first; i < b.m.tensors.size(); ++i) {
+                    b.m.tensors[i].layer = l;
+                    b.m.tensors[i].role = i == first ? TensorRole::moe_router : TensorRole::moe_expert;
+                }
+            }
+            b.m.layout_identity = model_manifest_layout_identity(b.m);
+            const auto a8_file = b.m;
+            const Environment pending_env{{"STRIX_QWEN_PROFILE_ALLOW_PENDING", "1"}};
+            for (const std::string_view tier : {"exact", "fast", "turbo"})
+            for (const bool gate_receipt : {false, true})
+            for (const bool pending : {false, true}) {
+                // The shipped FAST column receipt (q4_gated); the A8 envelope receipt is judged on both values.
+                auto contract = q4_gated;
+                contract.fast_gate_v2_a8_envelope = gate_receipt ? std::string_view("test-a8-envelope-receipt") :
+                    std::string_view{};
+                Options cli;
+                cli.tokens.resize(8192, 1U);
+                cli.generate_tokens = 1;
+                cli.context_tokens = 16384;
+                cli.context_explicit = true;
+                cli.prompt_capability = true;
+                cli.product_profile_inputs.max_prompt_tokens = cli.tokens.size();
+                cli.product_profile_inputs.allow_pending = pending;
+                cli.product_profile_requested = qwen::profile::parse(tier);
+                cli.product_profile = resolve_request_product_profile(cli, cli.tokens.size());
+                auto server = cli;
+                server.tokens.clear();
+                server.http_serve = true;
+                const Environment env = pending ? pending_env : Environment{};
+                const auto command = resolve_effective_config({cli, env, false}, contract, info, a8_file, "qwen4-content",
+                    caps, memory);
+                const auto served = resolve_effective_config({server, env, false}, contract, info, a8_file,
+                    "qwen4-content", caps, memory);
+                const bool a8_set = tier != "exact";
+                const bool on = a8_set && (gate_receipt || pending);
+                const auto words = command.organization.prompt_capability_receipt + " ";
+                const auto what = std::string(tier) + (gate_receipt ? " receipt" : "") + (pending ? " pending" : "") +
+                    ": " + command.reason + " " + command.error + " '" + words + "'";
+                expect(command.options.q4k_a8g32_gate_up == a8_set && served.options.q4k_a8g32_gate_up == a8_set,
+                    "A8 routed set in FAST and TURBO only: " + what);
+                if (!a8_set) continue;
+                expect(command.options.prompt_grouped_moe == on && served.options.prompt_grouped_moe == on &&
+                    (words.find(" moe_union=a8-envelope ") != std::string::npos) == on,
+                    "A8 envelope union: gate receipt or pending admission, same on CLI and server: " + what);
+                expect((words.find(" a8_envelope_gate=test-a8-envelope-receipt ") !=
+                        std::string::npos) == gate_receipt &&
+                    (words.find(" moe_union=a8-envelope-gate-v2-pending ") != std::string::npos) == !on,
+                    "A8 envelope receipt names the gate, or the pending union when off: " + what);
+                if (!gate_receipt || pending) continue;
+                // Off switch (STRIX_QWEN_PROMPT_MOE_WMMA=0): the A8 column restores its per-row prompt route.
+                cli.prompt_moe_wmma_request = false;
+                const auto off = resolve_effective_config({cli, env, false}, contract, info, a8_file, "qwen4-content",
+                    caps, memory);
+                expect(off.options.q4k_a8g32_gate_up && !off.options.prompt_grouped_moe && !off.options.prompt_moe_wmma &&
+                    (off.organization.prompt_capability_receipt + " ").find(" moe_union=a8-envelope ") == std::string::npos,
+                    "STRIX_QWEN_PROMPT_MOE_WMMA=0 restores the per-row A8 prompt route: " + what);
+            }
         }
 
         auto mismatched_gate_up = file;

@@ -47,6 +47,16 @@ experts stay an explicit opt-in; with the switch on, their prefill union
 admits the type 201 triplet and runs the FP16 H32 grouped form, and any
 row set the envelope declines takes the per-token wave rows.
 
+Where FAST or TURBO runs the A8 routed decode set (Q4_K gate/up with the
+grouped Q5_1 down), the prompt MoE takes the same envelope at every prompt
+length (`moe_union=a8-envelope moe_wmma_regime=a8-all-lengths`); a step the
+envelope declines runs the per-row A8 launcher. This union is the FAST and
+TURBO default only on a model contract that holds its gate v2 receipt
+(`[gates] fast_v2_a8_envelope`, receipt word `a8_envelope_gate=`). Without
+the receipt it runs only under `--allow-pending`, and the A8 column keeps its
+per-row prompt route (`moe_union=a8-envelope-gate-v2-pending`).
+`STRIX_QWEN_PROMPT_MOE_WMMA=0` restores the per-row prompt route.
+
 The `moe_route_bf16` request (`--prefill-moe-route-bf16`,
 `STRIX_QPF2K_MOE_ROUTE_BF16`, on by default in the FAST profile row) also
 covers this envelope: its down stores the slot dots as BF16 (2 bytes per

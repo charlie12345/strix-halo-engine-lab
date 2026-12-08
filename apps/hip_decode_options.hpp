@@ -5278,6 +5278,10 @@ inline bool qwen_fast_column_admitted(const ModelContract& model, const qwen_lev
 }
 // Gate v2 receipt of the FAST prompt column without the A8 set (qwen_lever::fast_prompt_column; model data).
 inline bool qwen_fast_prompt_gate_v2(const ModelContract& model) noexcept { return !model.fast_gate_v2_prompt.empty(); }
+// Gate v2 receipt of the A8 envelope union prompt (qwen_lever::prompt_a8_envelope_gated; model data).
+inline bool qwen_a8_envelope_gate_v2(const ModelContract& model) noexcept {
+    return !model.fast_gate_v2_a8_envelope.empty();
+}
 
 // A receipt string inside a JSON string field: admission reasons are free text.
 inline std::string json_safe_receipt(std::string text) {
@@ -5400,9 +5404,12 @@ inline OptimizationProfileResolution resolve_capability_profile(
         // serving context bound instead, and each shorter request withdraws it (resolve_http_prefill_policy).
         // On the A8 envelope union the envelope's alternative is the per-token A8 row loop, not the exact grouped chain:
         // the regime auto-select holds at every prompt length there (prompt_moe_wmma_auto_tokens), never withdrawn.
-        // The A8 envelope union is gate v2 pending (prompt_grouped_moe_a8_admitted): only the shared pending admission
-        // runs it; otherwise the A8 column keeps the per-row prompt route and its incumbent bits.
-        const bool a8_union_envelope = a8 && a8_down && kquant_experts && any_expert && !h32 && pending_allowed;
+        // The A8 envelope union runs by default where the contract holds its gate v2 receipt (FAST and TURBO), else
+        // only under the shared pending admission (prompt_grouped_moe_a8_admitted); otherwise the A8 column keeps the
+        // per-row prompt route and its incumbent bits.
+        const bool a8_envelope_gate = qwen_lever::prompt_a8_envelope_gated(tier, qwen_a8_envelope_gate_v2(model));
+        const bool a8_envelope_admitted = pending_allowed || a8_envelope_gate;
+        const bool a8_union_envelope = a8 && a8_down && kquant_experts && any_expert && !h32 && a8_envelope_admitted;
         const auto prompt_tokens = qwen_lever::prompt_moe_wmma_auto_tokens(options.http_serve ? options.context_tokens :
             options.product_profile_inputs.max_prompt_tokens, a8_union_envelope);
         const bool wmma_allowed_for_pack = !h32 ||
@@ -5420,8 +5427,8 @@ inline OptimizationProfileResolution resolve_capability_profile(
         // A8 decode keeps the grouped prompt only where the FP16 envelope owns the step (its declined rows run the A8
         // row launcher, never the exact chain): the known prefill plan marks that union a8_envelope_union.
         const bool a8_admitted = qwen_lever::prompt_grouped_moe_a8_admitted(a8, a8_down, tier_admits_wmma,
-            kquant_experts && any_expert, h32, pending_allowed);
-        const bool a8_envelope_pending = a8 && !pending_allowed && qwen_lever::prompt_grouped_moe_a8_envelope_eligible(
+            kquant_experts && any_expert, h32, a8_envelope_admitted);
+        const bool a8_envelope_pending = a8 && !a8_envelope_admitted && qwen_lever::prompt_grouped_moe_a8_envelope_eligible(
             a8_down, tier_admits_wmma, kquant_experts && any_expert, h32);
         options.prompt_grouped_moe = options.prompt_rows_admitted && grouped_kind && a8_admitted &&
             options.prompt_grouped_moe_request.value_or(true);
@@ -5447,6 +5454,8 @@ inline OptimizationProfileResolution resolve_capability_profile(
         if (options.prompt_grouped_moe && a8)   // declined rows: the A8 row launcher
             result.prompt_capability_receipt += auto_wmma && a8_union_envelope ?
                 " moe_union=a8-envelope moe_wmma_regime=a8-all-lengths" : " moe_union=a8-envelope";
+        if (options.prompt_grouped_moe && a8 && a8_envelope_gate)
+            result.prompt_capability_receipt += " a8_envelope_gate=" + std::string(model.fast_gate_v2_a8_envelope);
         if (requested_wmma)
             result.prompt_capability_receipt += options.prompt_moe_wmma ?
                 (h32 ? (tier == qwen_lever::Tier::turbo ? " moe_wmma=h32-iq4-nl-f16-turbo-unqualified" :

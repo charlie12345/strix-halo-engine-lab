@@ -777,7 +777,7 @@
 {"STRIX_HC_ROWS_SPLITK_OUTPUTS", "text", "site", "unclassified", ""},
 {"STRIX_HC_ROWS_TILE", "text", "site", "profile", "docs/optimizations.md"},
 {"STRIX_HC_ROWS_TILE_CHECK", "flag", "off", "diagnostic", "docs/optimizations.md"},
-{"STRIX_HC_SPLITK_DECODE", "flag", "on", "unclassified", "docs/optimizations.json"},
+{"STRIX_HC_SPLITK_DECODE", "text", "site", "unclassified", "docs/optimizations.json"},
 {"STRIX_HC_TILES_PER_BLOCK", "text", "site", "unclassified", ""},
 {"STRIX_HC_WIDE", "flag", "on", "unclassified", "docs/optimizations.json"},
 {"STRIX_HC_WIDE2_OUTPUT_ORDER", "text", "site", "unclassified", ""},

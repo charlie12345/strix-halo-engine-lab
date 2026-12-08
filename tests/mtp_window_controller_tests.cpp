@@ -71,6 +71,38 @@ double share(const Run& r,std::uint32_t rows) {
 
 int main() {
     {
+        expect(strix::mtp_seeded_minp(true,false,"seeded-minp") &&
+            !strix::mtp_seeded_minp(false,false,"seeded-minp") &&
+            !strix::mtp_seeded_minp(true,true,"seeded-minp") &&
+            !strix::mtp_seeded_minp(true,false,"min-p"),"seeded min-p requires an explicit FAST/TURBO request");
+        MtpMinPWindowController seeded({2U,4U,8U},0.5F,Model::robust,2,false,true,true);
+        const std::array<float,1> weak{0.6F},strong{0.95F};
+        const std::array<float,3> verified{0.95F,0.95F,0.95F};
+        const std::array<std::uint8_t,3> fits{1U,1U,1U};
+        const auto cold=seeded.draft_schedule();
+        expect(cold.horizon==1U && cold.owners[0].cost==1.0 && cold.owners[1].cost==1.5 &&
+            cold.owners[2].cost==2.5 && seeded.measured_costs(1U).empty(),
+            "relative prior prices each owner without inventing timed samples");
+        expect(!seeded.worth_drafting(strong) && seeded.choose(strong,strong.size(),fits)==0U,
+            "cold seeded min-p starts with one draft and the narrow window");
+        seeded.observe(0U,2U,10.0,1U,2.0);
+        const auto anchored=seeded.draft_schedule();
+        expect(anchored.draft==2.0 && anchored.owners[0].cost==8.0 && anchored.owners[1].cost==12.0 &&
+            anchored.owners[2].cost==20.0,"the first timed R2 sample scales the unmeasured priors");
+        expect(!seeded.worth_drafting(weak) && seeded.worth_drafting(strong) &&
+            !seeded.worth_drafting(strong,2U),"a wider window has to earn its draft work within the budget");
+        expect(anchored.keep(1U,strong.data(),nullptr)==seeded.worth_drafting(strong),
+            "host and device snapshots use the same seeded decision");
+        expect(seeded.choose(verified,verified.size(),fits,6.0)==1U,"a profitable R4 can replace its prior");
+        seeded.observe(1U,2U,26.0,3U,6.0);
+        for(unsigned n=0;n<6U;++n)
+            expect(seeded.choose(verified,verified.size(),fits,6.0)==0U,
+                "a costly R4 gets no forced warm-up or periodic reprobe");
+        seeded.begin_session();
+        expect(seeded.seeds_short_prompt_costs() && seeded.draft_schedule().horizon==1U &&
+            seeded.owner_stats()[1].cycles==0U,"a reused verifier starts each short request cold");
+    }
+    {
         using Kind = strix::spec::MtpDraftSchedule::Kind;
         expect(strix::mtp_priced_minp(true, false, "priced-minp"), "explicit TURBO enables priced min-p");
         expect(!strix::mtp_priced_minp(false, false, "priced-minp") &&

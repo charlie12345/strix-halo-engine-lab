@@ -1702,6 +1702,7 @@ void enqueue_window(const Request& request,std::span<const Bindings> rows,const 
     if((a8&&window.down_type!=7U&&window.down_type!=8U&&!gsq_a8::down_type(window.down_type))||((q5k||q20||iq)&&!a8))
         throw std::invalid_argument("A8 window down/gate format combination is invalid");
     const auto count=static_cast<unsigned>(rows.size()),groups=request.shape.rows/32U;
+    const auto live_rows=active?active:count;
     const bool wide=count>max_union_rows;
     // Views of every row (the cleared regions and the down views must not alias any of them).
     std::vector<DeviceBytes> clears,row_views,down_views,down_disjoint;
@@ -1771,7 +1772,10 @@ void enqueue_window(const Request& request,std::span<const Bindings> rows,const 
             v.sums[r]=const_cast<int*>(p.rows.sums[r]);v.status[r]=p.rows.status[r];v.clear[r]=clear_rows[r];
         }
         v.csr=csr_rows;
-        enqueue_prologue(request,v,count,clear_words,stream,active,wmma?wmma_batch:step16?16U:8U);
+        // Float Q5_1 down stages a bounded number of assignments per CTA.
+        // Repeated expert slots can outnumber live rows in an uncapped batch.
+        const auto batch_cap=step16?16U:8U;
+        enqueue_prologue(request,v,count,clear_words,stream,active,wmma?wmma_batch:a8?batch_cap:std::min(batch_cap,live_rows));
     } else {
         // Wide cohort union: every row column into the workspace table region (q51_known_rows::ScratchLayout::tables),
         // then the narrow launches' kernels over the device columns.
@@ -1804,7 +1808,7 @@ void enqueue_window(const Request& request,std::span<const Bindings> rows,const 
     }
     const auto* gate=reinterpret_cast<const unsigned char*>(rows.front().gate.address);
     const auto* up=reinterpret_cast<const unsigned char*>(rows.front().up.address);
-    const dim3 project_grid(request.shape.rows/32U,count*request.shape.top_k);
+    const dim3 project_grid(request.shape.rows/32U,live_rows*request.shape.top_k);
     // STRIX_MOE_GATEUP_CHUNK=5: half the Q4_K blocks in registers at a time (same sums).
     static const bool half_chunk=[]{const char* v=::strix::levers::raw("STRIX_MOE_GATEUP_CHUNK");return v && v[0]=='5';}();
     const auto launch=[&]<class View>(const View& view) {
@@ -1837,11 +1841,12 @@ void enqueue_window(const Request& request,std::span<const Bindings> rows,const 
             return;
         }
         constexpr bool table_rows=std::is_same_v<View,DeviceRowsTable>;
-        // Gate/up row groups: 16 at the opt-in R16 step, 2 for R2, otherwise 4 (wide cohort unions too).
+        // Keep the full-owner group sizes. Padded float R4/R8 with at most
+        // two live rows can reuse the R2 form after the prologue caps batches.
         const auto by_width=[&](auto&& body) {
             if constexpr(table_rows) body.template operator()<4U>();
             else if(step16) body.template operator()<16U>();
-            else if(count==2U) body.template operator()<2U>();
+            else if(count==2U || (!a8 && count<=8U && live_rows<=2U)) body.template operator()<2U>();
             else body.template operator()<4U>();
         };
         // Down batches: 16 at R16, whole R2 / R4, otherwise the 8-assignment CSR batch (wide cohort unions too).

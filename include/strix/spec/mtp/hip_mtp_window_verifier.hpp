@@ -29,6 +29,7 @@ struct HipMtpWindowVerificationPolicy {
     bool require_width_identity=false;
     spec::MtpVerifyWidthProof width_proof, width_identities;
     bool price_draft_steps=false;
+    bool seed_short_prompt_costs=false;
 };
 struct HipMtpVerifiedTargetRows {
     std::vector<HipMtpTargetHiddenTicket> committed_rows;
@@ -133,6 +134,7 @@ public:
     [[nodiscard]] bool prices_draft_steps() const noexcept;
     // The policy asked for priced draft steps (prices_draft_steps() also needs a greedy target).
     [[nodiscard]] bool draft_pricing_requested() const noexcept;
+    [[nodiscard]] bool seeds_short_prompt_costs() const noexcept;
     [[nodiscard]] bool survival_controller() const noexcept;
     [[nodiscard]] bool depth_controller() const noexcept;
     [[nodiscard]] std::vector<MtpDepthWindowController::CostStats> depth_cost_stats() const;

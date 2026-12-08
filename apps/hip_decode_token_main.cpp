@@ -4872,9 +4872,16 @@ static int run_decode_entry(
                 policy.total_retained_byte_budget = options.mtp.window_total_bytes - retained_total;
                 policy.min_probability = strix::decode_cli::mtp_draft_min_probability(options.mtp);
                 const char* controller = strix::levers::raw("STRIX_MTP_CONTROLLER");
-                policy.price_draft_steps = strix::mtp_priced_minp(options.product_profile.is_turbo(),options.baseline,
-                    controller?controller:"") && !strix::spec::configured_mtp_depth_policy().fixed() &&
+                const bool priced = strix::mtp_priced_minp(options.product_profile.is_turbo(),
+                    options.baseline,controller?controller:"");
+                const auto tier=options.product_profile.profile;
+                const bool seeded = !options.mtp.confidence_depth.enabled() && strix::mtp_seeded_minp(
+                    tier==strix::profile::Name::fast || tier==strix::profile::Name::turbo,
+                    options.baseline,controller?controller:"");
+                const bool adaptive_minp = (priced || seeded) && !strix::spec::configured_mtp_depth_policy().fixed() &&
                     strix::envcfg::flag("STRIX_MTP_DRAFT_WORTH",true);
+                policy.price_draft_steps = adaptive_minp && priced;
+                policy.seed_short_prompt_costs = adaptive_minp && seeded;
                 policy.timing_independent_schedule =
                     strix::decode_cli::mtp_sampling(options.mtp) && !options.mtp.sample_timing_schedule;
                 // Persisted window costs (cost_table_directory_from_env; OFF: STRIX_COST_TABLE=0): the

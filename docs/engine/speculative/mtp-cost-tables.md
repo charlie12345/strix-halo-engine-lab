@@ -61,6 +61,20 @@ host elapsed times for drafting, verification including prefix commit, and recon
 device chains report `joined=1` and their draft work can extend into the verification interval.
 Use logging-off runs for throughput. Device qualification is pending.
 
+For adaptive Qwen HIP greedy decode in FAST or TURBO, `STRIX_MTP_CONTROLLER=seeded-minp` selects
+the separately priced controller when the request starts on a committed prefix shorter than 512
+positions. The CLI and single-request HTTP server use the same policy. The first cycle buys at most
+one draft. The first timed R2 cycle sets the scale for other widths and the predictor step estimate
+replaces its initial relative prior. Each additional verify row adds one quarter of the R2 cost
+until that width has a timed sample. Estimates are request-local. A wider owner runs when its
+expected yield pays for the draft and verification work, with no compulsory warm-up or re-probe.
+
+The verifier keeps its admitted physical widths and bounds routed expert work by the candidate
+prefix. Use an unset control or `STRIX_MTP_CONTROLLER=min-p` for the incumbent. Requests
+starting at 512 positions or later, EXACT, sampled decode, fixed-depth decode and explicit
+confidence cuts retain their existing policy. The CLI receipt names the candidate `seeded-minp-v1`. With
+`STRIX_CYCLE_LOG=1`, both entry points log activation at the first seeded cycle.
+
 ## Where the tables live and how to switch them off
 
 On by default. Tables live in `STRIX_COST_TABLE_DIR` when it is set, else under the user cache directory:

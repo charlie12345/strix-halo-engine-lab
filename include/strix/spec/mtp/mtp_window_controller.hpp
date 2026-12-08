@@ -13,6 +13,9 @@ namespace strix {
 [[nodiscard]] constexpr bool mtp_priced_minp(bool turbo, bool baseline, std::string_view controller) noexcept {
     return turbo && !baseline && controller == "priced-minp";
 }
+[[nodiscard]] constexpr bool mtp_seeded_minp(bool fast_or_turbo, bool baseline, std::string_view controller) noexcept {
+    return fast_or_turbo && !baseline && controller == "seeded-minp";
+}
 // Cost estimate of one window owner (or of a serial row per emitted token), from cycle wall-time samples.
 // legacy: EMA (alpha 0.25), each sample capped at twice the estimate; the first sample sets it.
 // robust: the last 8 samples; with fewer than 3 the minimum (a provisional estimate a single slow sample cannot
@@ -52,7 +55,7 @@ public:
     // always draft to the cut, and choose the smallest owner covering the confident drafts.
     MtpMinPWindowController(std::vector<std::uint32_t> owner_rows,float min_probability,
         MtpWindowCostEstimate::Model model=MtpWindowCostEstimate::Model::robust,std::uint64_t reprobe_cycles=64,
-        bool timing_independent=false,bool price_draft=false);
+        bool timing_independent=false,bool price_draft=false,bool seed_short_prompt_costs=false);
     // Whether one more draft can still pay off (see HipMtpWindowVerifier::worth_drafting).
     [[nodiscard]] bool worth_drafting(std::span<const float> p,
         std::uint32_t max_draft_steps=spec::MtpDraftSchedule::max_depth) const;
@@ -71,7 +74,8 @@ public:
     // A new request starts with the configured prior, not a previous workload's
     // acceptance bins, cycle costs or exploration history.
     void begin_session();
-    bool set_price_draft_steps(bool enabled);
+    bool set_price_draft_steps(bool enabled,bool seed_short_prompt_costs=false);
+    [[nodiscard]] bool seeds_short_prompt_costs() const noexcept {return seed_short_prompt_costs_;}
     // Bootstrap prior from a persisted cost table (controller input only: it changes which owner the cost model
     // ranks first). It is kept apart from the measured samples and adds no sample weight: an option's prior is its
     // cost only while that option has no timed sample of its own (an owner's untimed first window included), and
@@ -99,19 +103,21 @@ private:
     // Own samples first, else an unexpired prior.
     [[nodiscard]] static bool known(const MtpWindowCostEstimate& c,double prior) noexcept {return c.samples() || prior>0.0;}
     [[nodiscard]] static double cost(const MtpWindowCostEstimate& c,double prior) noexcept {return c.samples()?c.value():prior;}
+    [[nodiscard]] double short_prompt_cost_scale() const noexcept;
+    [[nodiscard]] double owner_cost(const Owner&) const noexcept;
     [[nodiscard]] double acceptance(float p) const;
     [[nodiscard]] double expected_tokens(std::uint32_t rows,std::span<const float> p) const;
     [[nodiscard]] bool implausible(const Owner&) const;
     // Robust model, exactly one timed sample: the estimate is that sample alone.
     [[nodiscard]] bool single_sample(const Owner& o) const noexcept {
-        return model_==MtpWindowCostEstimate::Model::robust && o.cost.samples()==1U;}
+        return !seed_short_prompt_costs_ && model_==MtpWindowCostEstimate::Model::robust && o.cost.samples()==1U;}
     std::vector<Owner> owners_;
     MtpWindowCostEstimate serial_,draft_step_;
     double serial_prior_=0.0;
     std::uint64_t prior_age_=0; // observed cycles since the priors were seeded
     MtpWindowCostEstimate::Model model_;
     float min_probability_;
-    bool timing_independent_=false,price_draft_=false;
+    bool timing_independent_=false,price_draft_=false,seed_short_prompt_costs_=false;
     std::uint64_t reprobe_cycles_,choices_=0;
     std::array<double,10> tested_{},accepted_{};
     std::size_t external_first_=serial;

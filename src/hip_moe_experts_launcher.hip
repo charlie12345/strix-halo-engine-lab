@@ -2832,7 +2832,8 @@ __device__ __forceinline__ float known_moe_reduce_leaves(float (&leaf)[8]) {
 // scalar and the staged rows are requested ahead of the weights.
 template <unsigned G, unsigned Outs>
 __global__ __launch_bounds__(256) void known_moe_q51_union_down_kernel(KnownMoeRowsDevice view, KnownMoeCsrDevice csr,
-    std::uint32_t row_count, const void* weights, std::uint32_t intermediate_size, std::uint32_t hidden_size) {
+    std::uint32_t row_count, std::uint32_t groups, const void* weights,
+    std::uint32_t intermediate_size, std::uint32_t hidden_size) {
     std::uint32_t failure = csr.header[0];
     for (std::uint32_t r = 0; r < row_count; ++r) failure |= *view.status[r];
     if (failure) {
@@ -2841,7 +2842,7 @@ __global__ __launch_bounds__(256) void known_moe_q51_union_down_kernel(KnownMoeR
     }
     if (blockIdx.y >= csr.header[2]) return;
     const auto expert = csr.batch_experts[blockIdx.y];
-    const auto groups = (row_count + G - 1U) / G, tile = static_cast<std::uint32_t>(blockIdx.x) / groups;
+    const auto tile = static_cast<std::uint32_t>(blockIdx.x) / groups;
     const auto group = static_cast<std::uint32_t>(blockIdx.x) % groups * G;
     const auto begin = csr.batch_begins[blockIdx.y] + group, end = csr.batch_begins[blockIdx.y + 1U];
     if (begin >= end) return;
@@ -3250,9 +3251,12 @@ void known_moe_rows_enqueue(std::span<const ExecutionDispatchContext> rows,
     // Float profile: windows only (a cohort union, so every wide one, is A8).
     if (wide) throw std::invalid_argument("known-window routed rows float profile takes at most 32 rows");
     constexpr unsigned down_group = 2U, down_outputs = 4U;
+    // The prologue caps float CSR batches at active, including repeated slots.
+    // Keep checking status for every physical row, including padding.
+    const auto groups = (active + down_group - 1U) / down_group;
     STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(known_moe_q51_union_down_kernel<down_group, down_outputs>),
-        dim3(config.hidden_size / (8U * down_outputs) * (count / down_group), count * config.top_k), dim3(256), 0, stream,
-        p.narrow(count), p.csr, count, weights, config.intermediate_size, config.hidden_size);
+        dim3(config.hidden_size / (8U * down_outputs) * groups, active * config.top_k), dim3(256), 0, stream,
+        p.narrow(count), p.csr, count, groups, weights, config.intermediate_size, config.hidden_size);
     check_hip(hipGetLastError(), "known-window routed rows shared-decode Q5_1 down");
     }
     const auto finish = [&]<class View, class CombineView>(const View& view, const CombineView* combined) {

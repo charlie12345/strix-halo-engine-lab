@@ -328,7 +328,8 @@ struct HipMtpWindowVerifier::Impl {
     // cycles is chosen once more; that sample replaces a higher estimate. A probe that confirms the estimate
     // doubles the option's interval (STRIX_MTP_REPROBE=N cycles, 0 = never).
     std::uint64_t cycle_index=0,reprobe_cycles=64;
-    bool price_draft_steps=false;
+    bool price_draft_steps=false,seed_short_prompt_costs=false;
+    std::optional<bool> short_prompt_request;
     double chain_ms=0.0;std::uint32_t chain_steps=0; // the current cycle's draft chain (note_draft)
     std::optional<std::chrono::steady_clock::time_point> last_end;
     // Persisted min-p controller costs (cost_table_directory_from_env plus the app's resolved cost_table_configuration; the
@@ -341,7 +342,7 @@ struct HipMtpWindowVerifier::Impl {
     std::unique_ptr<MtpCostTableSession> costs;
     // Before every draft decision and verify: resolve the session (greedy, context bucket) for the controller.
     void prepare_costs(const SerialSessionContext& session) {
-        if(!cost_tables) return;
+        if(!cost_tables || minp->seeds_short_prompt_costs()) return;
         if(!costs) {
             if(!cost_configuration || cost_configuration->empty()) return;
             cost_tables=false; // one attempt
@@ -398,9 +399,12 @@ struct HipMtpWindowVerifier::Impl {
         packed_slot_owners=std::ranges::all_of(owners,[](const auto& owner) {
             return owner.window->supports_empty_slot_commit() && owner.serial_equivalent;
         });
-        price_draft_steps=policy.price_draft_steps && prefix && owners.size()>1U && min_probability>0.0F &&
+        const bool priced_admitted=prefix && owners.size()>1U && min_probability>0.0F &&
             std::ranges::all_of(owners,[this](const auto& entry){return width_admitted(entry.rows);}) &&
             !timing_independent && !hip_mtp_full_chain_diagnostic();
+        price_draft_steps=policy.price_draft_steps && priced_admitted;
+        seed_short_prompt_costs=policy.seed_short_prompt_costs && priced_admitted && mtp_request_reset() &&
+            owners.front().rows==2U && owners.back().rows<=spec::MtpDraftSchedule::max_depth+1U;
         {
             // STRIX_MTP_WINDOW_COST=legacy: EMA cost estimates without re-probes (the D-022 behaviour before D-042).
             const char* cost=envcfg::lookup_unrecorded("STRIX_MTP_WINDOW_COST");
@@ -652,7 +656,7 @@ struct HipMtpWindowVerifier::Impl {
     // A cohort cycle is not a sample of any owner's cost; the next cycle measures from here.
     void skip_sample() {
         last_end=std::chrono::steady_clock::now();
-        if(price_draft_steps) {chain_steps=0;chain_ms=0.0;}
+        if(price_draft_steps || minp->seeds_short_prompt_costs()) {chain_steps=0;chain_ms=0.0;}
     }
     Owner* owner_of(std::uint32_t rows) {for(auto& o:owners) if(o.rows==rows) return &o;return nullptr;}
     std::string_view width_identity(std::uint32_t rows) const noexcept {
@@ -693,7 +697,7 @@ struct HipMtpWindowVerifier::Impl {
             if(depth)depth->observe(owner?static_cast<std::size_t>(owner-owners.data()):MtpDepthWindowController::serial,emitted,ms);
         }
         last_end=now;
-        if(price_draft_steps) {chain_steps=0;chain_ms=0.0;}
+        if(price_draft_steps || minp->seeds_short_prompt_costs()) {chain_steps=0;chain_ms=0.0;}
     }
 };
 HipMtpWindowVerifier::HipMtpWindowVerifier(std::shared_ptr<HipMtpTargetHidden> target,
@@ -1157,6 +1161,7 @@ void HipMtpWindowVerifier::begin_session() {
     require(!i.busy && !failed(),"MTP window verifier session restarts only while idle and healthy");
     for(auto& o:i.owners) o.window->discard_deferred();
     i.last=nullptr;i.last_end.reset();
+    i.short_prompt_request.reset();
     // The owners and their device pools are reusable; their workload estimates
     // are not. In particular, multi-stream cycle wall times include scheduler
     // work that must not price deeper windows out of a later single-stream run.
@@ -1222,7 +1227,10 @@ spec::MtpDraftSchedule HipMtpWindowVerifier::draft_schedule(std::uint32_t max_dr
     return impl_->draft_schedule(max_draft_steps);
 }
 bool HipMtpWindowVerifier::prices_draft_steps() const noexcept {
-    return impl_->price_draft_steps && !impl_->target->token_sampler();
+    return (impl_->price_draft_steps || seeds_short_prompt_costs()) && !impl_->target->token_sampler();
+}
+bool HipMtpWindowVerifier::seeds_short_prompt_costs() const noexcept {
+    return impl_->minp->seeds_short_prompt_costs();
 }
 bool HipMtpWindowVerifier::draft_pricing_requested() const noexcept {return impl_->price_draft_steps;}
 bool HipMtpWindowVerifier::survival_controller() const noexcept {return impl_->survival;}
@@ -1238,7 +1246,18 @@ MtpDepthWindowController::AcceptanceStats HipMtpWindowVerifier::depth_acceptance
 }
 void HipMtpWindowVerifier::prepare_cycle(const SerialSessionContext& session) {
     auto& i=*impl_;
-    if(i.price_draft_steps && i.minp->set_price_draft_steps(prices_draft_steps())) i.last_end.reset();
+    if(i.price_draft_steps || i.seed_short_prompt_costs) {
+        if(i.seed_short_prompt_costs && !i.short_prompt_request)
+            i.short_prompt_request=session.next_position<512U;
+        const bool greedy=!i.target->token_sampler();
+        const bool seeded=i.short_prompt_request.value_or(false) && greedy;
+        if(i.minp->set_price_draft_steps((i.price_draft_steps && greedy) || seeded,seeded)) {
+            i.last_end.reset();
+            if(seeded && envcfg::lookup_unrecorded("STRIX_CYCLE_LOG"))
+                std::fprintf(stderr,"mtp seeded-minp-v1 active at position=%llu\n",
+                    static_cast<unsigned long long>(session.next_position));
+        }
+    }
     i.prepare_costs(session);
 }
 void HipMtpWindowVerifier::note_draft(std::uint32_t steps,double ms) noexcept {
@@ -1340,7 +1359,8 @@ HipMtpVerifiedTargetRows HipMtpWindowVerifier::verify(SerialSessionContext& sess
     const auto rows=use_window?owner->rows:1U;
     // Rows whose drafts can be accepted; the owner's later rows are padding (outside the expert union
     // when fewer than its physical rows).
-    const auto active=option?option->active:rows;
+    const auto active=option?option->active:use_window && !transaction && !resident && seeds_short_prompt_costs()
+        ? std::min(rows,static_cast<std::uint32_t>(candidates.size()+1U)):rows;
     out.physical_rows=rows;
     out.chosen_rows=active;
     const auto calibrate=[&](std::size_t accepted,std::size_t verified) {

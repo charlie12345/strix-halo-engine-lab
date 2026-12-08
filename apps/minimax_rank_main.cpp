@@ -585,16 +585,16 @@ std::vector<std::uint32_t> listen_session(mm::Engine& eng, int lfd, const std::s
     ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     int buf = 32 << 20;
     ::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf));
-    std::vector<std::uint8_t> block(rows * mm::kv::layer_row_bytes), wire;
+    std::vector<std::uint8_t> block(rows * strix::minimax::kv::layer_row_bytes), wire;
     static strix::bp_codec::WorkerPool pool(4);
     const auto t0 = Clock::now();
     double t_first = -1, t_import = 0, t_decode = 0;
     std::uint64_t wire_bytes = 0, digest = 0, seq = 1;
     unsigned layers = 0;
-    strix::handoff::OrderedImportPieces pieces(static_cast<std::uint32_t>(mm::kv::pieces[mm::kv::key].layers));
+    strix::handoff::OrderedImportPieces pieces(static_cast<std::uint32_t>(strix::minimax::kv::pieces[strix::minimax::kv::key].layers));
     int mode = -1;  // -1 = not agreed yet, 0 = per-rank copies, 1 = index keys once
     double t_relay = 0;
-    const std::size_t kv = rows * (mm::kv::pieces[mm::kv::key].bytes + mm::kv::pieces[mm::kv::value].bytes);
+    const std::size_t kv = rows * (strix::minimax::kv::pieces[strix::minimax::kv::key].bytes + strix::minimax::kv::pieces[strix::minimax::kv::value].bytes);
     const auto prompt_hash = strix::pair::state::state_hash(reinterpret_cast<const std::uint8_t*>(prompt.data()), prompt.size() * sizeof(prompt[0]));
     const auto name_hash = strix::pair::state::state_hash(reinterpret_cast<const std::uint8_t*>(name.data()), name.size());
     for (;;) {

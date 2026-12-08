@@ -136,6 +136,13 @@ levers = "fast"
 [multi_device]
 version = 1
 
+# Two whole-model replicas behind the shared router (strix-router --pair --placement replica). Declared, not a
+# default: the HIP pair startup (--pair-mode auto) chooses replica only when the co-resident ledger admits both EP2
+# ranks on each node (192 GiB class); the 128 GiB class runs split.
+[multi_device.forms.replica]
+ranks = 2
+objective = "throughput"
+
 [multi_device.forms.hybrid_ep_tp]
 ranks = 2
 components = ["moe"]

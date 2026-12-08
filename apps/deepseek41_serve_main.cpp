@@ -481,6 +481,24 @@ std::string dspark_markov_identity(const Args& a) {
     return m.cand ? "|markov cand " + std::to_string(m.C) + " " + std::to_string(m.H) : std::string{};
 }
 
+// What a request executes on this worker, published on the HTTP status so a replica router admits equal workers only:
+// the model content, the resolved profile and lever fingerprint, the route / prefix namespace and drafter, the layer
+// count and the token-relevant serve flags, and the request contract (sampled acceptance, default max tokens, default
+// thinking, the served model id). Both ranks' hello already compares the same model, profile and route.
+std::string execution_identity(const Args& a) {
+    const auto ns = strix::deepseek41::prefix_namespace_from_env(strix::ds41::expert_tp::enabled_from_env()).text;
+    const auto route = fnv(strix::deepseek41::sched::serve_identity_text(
+        ns, a.dspark.empty() ? 0U : std::filesystem::file_size(a.dspark), a.dspark_ranks, a.dspark_window, a.dspark_vocab + dspark_markov_identity(a)));
+    const unsigned flags = (a.tp ? 1U : 0U) | (dspark_coop_on() ? 2U : 0U) | (a.cohort() ? 4U : 0U) |
+        (a.cohort() && a.no_spec ? 8U : 0U) | (a.cohort_lane_spec ? 16U : 0U) |
+        (a.decode_route == serve::DecodeRoute::automatic ? 32U : 0U) | (a.default_thinking ? 64U : 0U);
+    return strix::model_content_identity_hex(strix::sha256_file_content(a.model)) + "|" +
+        std::to_string(strix::deepseek41::pair_defaults::profile_resolution().fingerprint()) + "|r" + std::to_string(route) +
+        "|L" + std::to_string(a.layers) + "|f" + std::to_string(flags) + "|req-a" +
+        std::to_string(static_cast<unsigned>(a.sampler_options.acceptance)) + "-m" + std::to_string(a.default_max_tokens) +
+        "-" + a.model_id;
+}
+
 strix::pair::PairHello hello(const Args& a, std::uint32_t rank, std::uint16_t capabilities, bool direct) {
     auto c = strix::pair::native_hello(0x33535344U, rank);  // "DSS3": bilateral import commit
     c.model_sha256 = strix::sha256_file_content(a.model).bytes;
@@ -2459,6 +2477,8 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
         config.deployment.deployment_json = [plan = a.deployment_plan] { return plan->to_json(); };
         config.deployment.deployment_id = [plan = a.deployment_plan] { return plan->hash(); };
     }
+    // The execution this worker serves (replica router admission, dispatch check): equal on equal launches.
+    config.deployment.execution_identity = [id = execution_identity(a)] { return id; };
     config.deployment.capacity_provider = [&] {
         const auto q = queue.snapshot();
         const std::lock_guard lock(state.mutex);

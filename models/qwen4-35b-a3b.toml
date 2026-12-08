@@ -145,9 +145,11 @@ require_width_identity = true
 [gates]
 fast_v2 = "k-gatev2-q4k-l2048-r120-v1"
 # FAST prompt column WITHOUT the A8 routed set (capability FP16 prompt program, FP16 eight-head prefill attention,
-# split-K HC decode; qwen_lever::fast_prompt_column) for a file the column above does not admit whole (UD-Q4_K_XL: no
-# Q5_1 down). Empty until that column's own gate v2 PASS on such a file.
-fast_v2_prompt = ""
+# split-K HC decode, HC inject+norm on that route; qwen_lever::fast_prompt_column) for a file the column above does not
+# admit whole (UD-Q4_K_XL: K-quant down, no Q5_1). Gate v2 FAST PASS on qwen4-35b-a3b-ud-q4kxl.gguf, HIP gfx1151, same
+# frozen kit and cases as fast_v2 (heldout/v1, L2048 + 120 forced rows, 32 cases / 3,840 rows, 3 free null seeds):
+# replay KL 0.00013, top-1 0.9948, dNLL +0.00011; free KL 0.0116, top-1 0.960, dNLL +0.0004; route flips 1.14 x null.
+fast_v2_prompt = "gatev2-ud-q4kxl-l2048-r120-v1"
 
 # Presets: the native column remains the default. The explicit capability switch selects the gated column.
 [presets]

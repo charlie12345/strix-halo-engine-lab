@@ -289,6 +289,7 @@ int main() try {
     // The FAST gate v2 receipt is description data ([gates] fast_v2 -> ModelContract::fast_gate_v2).
     auto q4_ungated = q4;
     q4_ungated.fast_gate_v2 = {};
+    q4_ungated.fast_gate_v2_prompt = {};
     expect(qwen_fast_gate_v2(q4) && !q4.fast_gate_v2.empty() && !qwen_fast_gate_v2(q4_ungated) &&
         !qwen_fast_gate_v2(ModelContract::qwen38_flash_next()),
         "qwen4 holds its FAST gate v2 receipt; a contract without one (and Flash Next) resolves the EXACT set");
@@ -316,7 +317,9 @@ int main() try {
         auto no_a8 = parse({"decoder", "m", "1"});
         no_a8.tokens.assign(8, 1);
         no_a8.generate_tokens = 16;
-        const auto r_no_a8 = resolve_optimization_profile(no_a8, q4, info, q4k, "qwen4-content", false);
+        auto q4_no_prompt = q4;
+        q4_no_prompt.fast_gate_v2_prompt = {};
+        const auto r_no_a8 = resolve_optimization_profile(no_a8, q4_no_prompt, info, q4k, "qwen4-content", false);
         expect(!no_a8.q4k_a8g32_gate_up && !no_a8.hc_splitk_capability,
             "implicit FAST without the A8 column admitted keeps the EXACT set (" + r_no_a8.selected + ")");
         expect(r_no_a8.capability_receipt.find("fast-prompt-column") == std::string::npos,

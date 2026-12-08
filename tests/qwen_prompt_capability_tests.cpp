@@ -266,6 +266,7 @@ int main() try {
     const auto q4 = [&q4_gated] {
         auto m = q4_gated;
         m.fast_gate_v2 = {};
+        m.fast_gate_v2_prompt = {};
         return m;
     }();
     expect(qsa_shape::prefill_eight_heads(q4.attention_heads, q4.kv_heads, q4.head_dim) &&
@@ -817,13 +818,15 @@ int main() try {
                 ((pair.fast_components & kFastPrefillQsaEightHeads) != 0U) == turbo &&
                 numerical_profile_pair(served.options) == pair, "8K BF16 QSA provisional TURBO default has CLI/server parity: " +
                 std::string(tier) + " CLI=" + cli.reason + " " + cli.error + " server=" + served.reason + " " + served.error);
-            // 6b. The shipped Qwen4 receipt keeps the incumbent defaults and qualifies the explicit FAST column.
+            // 6b. The shipped Qwen4 receipts: this file does not admit the whole A8 column, so FAST keeps the exact set
+            // unless the contract holds the prompt-column receipt ([gates] fast_v2_prompt), which selects the FP16
+            // prompt program and the eight-head attention without A8; the explicit FAST column stays qualified.
             const auto gated = [&](const Options& options) {
                 return resolve_effective_config({options, {}, false}, q4_gated, info, file, "other-content", caps, memory);
             };
             const auto gcli = gated(prompt);
             const auto gsrv = gated(server);
-            const bool lossy_default = turbo;
+            const bool lossy_default = turbo || (tier == "fast" && !q4_gated.fast_gate_v2_prompt.empty());
             expect(gcli.admitted && gcli.options.prompt_qsa_eight_heads == lossy_default &&
                 gsrv.options.prompt_qsa_eight_heads == lossy_default &&
                 (gcli.options.capability_prompt_f16 != 0U) == lossy_default &&

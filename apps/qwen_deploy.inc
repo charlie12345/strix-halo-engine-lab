@@ -1,4 +1,5 @@
-// Included after the Qwen host compiler and HTTP bindings.
+// Included after the Qwen host compiler and HTTP bindings, strix/device/process_topology.hpp,
+// strix/pair/link_flags.hpp and qwen_pair_control.hpp (host only: no device route is needed here).
 struct QwenDeployment {
     std::shared_ptr<const strix::deploy::Plan> plan;
     std::string effective_json;
@@ -104,7 +105,7 @@ struct QwenDeployment {
             auto refused = pair::plan_refused_mode(*effective.options.pair_mode, *refused_plan);
             if (effective.options.print_effective_config) return refused;
             const auto local_rank = pair::env_rank("STRIX_QWEN_PF_PIPE");
-            auto link = strix::qwen_pp::PairTransport::open_control(local_rank);
+            auto link = strix::qwen_pp::open_pair_control(local_rank);
             try { link->abort_pair({local_rank, pair::FailureReason::protocol}, refused.reason); } catch (...) {}
             throw std::invalid_argument("--pair-mode: " + refused.reason);
         }
@@ -132,7 +133,7 @@ struct QwenDeployment {
             throw std::invalid_argument("--pair-mode requires a two-rank topology");
         if (o.print_effective_config) return decide(pair::mode_inspection_devices(spec, rank(), local));
         const auto local_rank = pair::env_rank("STRIX_QWEN_PF_PIPE");
-        auto link = strix::qwen_pp::PairTransport::open_control(local_rank);
+        auto link = strix::qwen_pp::open_pair_control(local_rank);
         // Abort scope from link ownership: a rank that fails in any of the three exchanges (or in its own census or
         // decision) tells the peer instead of leaving it blocked in the next exchange.
         try {

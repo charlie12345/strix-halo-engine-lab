@@ -4,6 +4,7 @@
 #include "strix/deepseek41_serve_sched.hpp"
 #include "strix/dist/transport.hpp"
 #include "strix/engine_profile.hpp"
+#include "strix/pair/mode.hpp"
 
 #include <algorithm>
 #include <array>
@@ -28,11 +29,12 @@ struct Args {
     std::string dspark, hetero_listen;
     std::uint32_t context = 4096, slots = 4, layers = 40, prefill_rows = 4096;
     std::uint64_t prefix_cache_mb = 0, session_ram_bytes = 0;
-    bool engram_direct = true, device_prefill = true, prefill_rows_auto = false;
+    bool engram_direct = true, device_prefill = true, prefill_rows_auto = false, tp = false;
+    std::optional<strix::pair::StartupMode> pair_mode;
     std::shared_ptr<const strix::deploy::Spec> deploy_spec;
     std::shared_ptr<const strix::deploy::Plan> deployment_plan;
 };
-struct NativeOptions { std::uint32_t context, slots; };
+struct NativeOptions { std::uint32_t context, slots, world = 2; bool tp_attention = true; };
 NativeOptions forward_options(const Args& a, void*, std::uint32_t) { return {a.context, a.slots}; }
 struct BatchForward {
     struct Footprint { std::uint64_t weights, state_per_slot, workspace, pool, trellis; };

@@ -43,6 +43,9 @@
 #include <optional>
 #include <tuple>
 #include "strix/levers.hpp"
+#include "strix/device/process_topology.hpp"
+#include "strix/pair/link_flags.hpp"
+#include "../apps/qwen_pair_control.hpp"
 
 // Host inspection exercises the app binding. Opening a live link here is a failure.
 namespace strix::dist {
@@ -54,6 +57,11 @@ std::unique_ptr<Transport> tcp_connect(const std::string&, std::uint16_t, std::c
 }
 std::unique_ptr<Transport> tcp_listen(std::uint16_t, std::chrono::milliseconds) {
     throw std::logic_error("host deployment inspection opened TCP");
+}
+}
+namespace strix::qwen_pp {
+inline std::unique_ptr<dist::Transport> open_pair_control(unsigned) {
+    throw std::logic_error("host deployment inspection opened the pair control link");
 }
 }
 #include "../apps/qwen_deploy.inc"

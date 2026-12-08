@@ -10,6 +10,7 @@
 #include "strix/model_content_hash.hpp"
 #include "strix/pair/failure.hpp"
 #include "strix/pair/lockstep.hpp"
+#include "strix/pair/mode.hpp"
 #if __has_include("strix/deepseek41_serve_control.hpp")
 #include "strix/deepseek41_serve_control.hpp"
 #endif

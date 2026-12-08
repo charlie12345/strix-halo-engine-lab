@@ -5,6 +5,7 @@
 #include "strix/pair/prefill_frame_plan.hpp"
 #include "strix/levers.hpp"
 #include "../src/xport/pair_device_link.hpp"
+#include "qwen_pair_control.hpp"
 #include <cstdlib>
 #include "strix/levers.hpp"
 
@@ -52,4 +53,5 @@ private:
         return dist::open_transport(spec, options);
     }
 };
+inline std::unique_ptr<dist::Transport> open_pair_control(unsigned rank) { return PairTransport::open_control(rank); }
 } // namespace strix::qwen_pp

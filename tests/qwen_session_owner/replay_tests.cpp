@@ -19,6 +19,16 @@
 #include <thread>
 
 #define CHECK(x) do { if (!(x)) throw std::runtime_error(std::string("check: ") + #x); } while (false)
+#include "strix/device/dispatch_keepalive_lifecycle.hpp"
+
+// The production cohort binding opens the shared dispatch keepalive lifecycle; the host ABI has no device, so its
+// factory answers "off" and the lifecycle never leases (the lease policy itself is tested in dispatch_keepalive_tests).
+namespace strix::device {
+std::unique_ptr<DispatchKeepaliveOwner> make_hip_dispatch_keepalive(std::string* receipt) {
+    if (receipt) *receipt = "dispatch keepalive: off (host replay, no device)";
+    return {};
+}
+}  // namespace strix::device
 namespace strix { struct PrefixLookupTicket; }  // the binding forwards the prepared prefix lookup opaquely
 namespace strix::decode_cli {
 namespace serve = strix::serve;

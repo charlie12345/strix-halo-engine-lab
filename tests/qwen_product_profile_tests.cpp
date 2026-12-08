@@ -191,7 +191,8 @@ void product() {
                 lever.name == "q8_bf16" || lever.name == "moe_bf16_code" || lever.name == "hc_inject_norm" ||
                 lever.name == "hc_down_i8" || lever.name == "q8_decode_layout" || lever.name == "decode_iu4" ||
                 lever.name == "index_score_wmma" || lever.name == "qsa_attend_tr8" || lever.name == "qsa_union_cap" ||
-                lever.name == "integer_lm_head" || lever.name == "moe_h32_image" || lever.name == "moe_expert_gemm" || exact_off),
+                lever.name == "integer_lm_head" || lever.name == "moe_h32_image" || lever.name == "moe_expert_gemm" ||
+                lever.name == "moe_wmma_bf16" || exact_off),
             "FAST table lists runnable prefill and decode candidates: " + std::string(lever.name));
         check(!lever.provisional[0] && !lever.provisional[2] &&
             lever.provisional[1] == (lever.name == "qsa_budget" || lever.name == "moe_route_bf16" || lever.name == "gdn_fp16_chunk" ||

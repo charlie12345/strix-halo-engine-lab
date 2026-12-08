@@ -14,6 +14,7 @@
 #include "strix/serve/replica_router.hpp"
 #include "strix/serve/resident_dense_policy.hpp"
 #include "strix/serve/speculation_grant.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/levers.hpp"
 
 #include <algorithm>
@@ -61,7 +62,7 @@ public:
 private:
     void keep(std::string_view env) {
         const std::string name(env);
-        const char* value = std::getenv(name.c_str());
+        const char* value = strix::envcfg::lookup_unrecorded(name.c_str());
         saved_.emplace_back(name, value ? std::optional<std::string>(value) : std::nullopt);
     }
     std::vector<std::pair<std::string, std::optional<std::string>>> saved_;

@@ -89,14 +89,18 @@ interleaved map or the fingerprint of the two-stage cut, the frame count, the
 fixed-tile hello and the post-prefill protocol (target-only or MTP state
 handoff). Any difference fails on both ranks with the first differing field,
 and so does a peer with an older descriptor. Two link facts are negotiated in
-the same descriptor instead of compared. Each rank states whether its link
-verifies every delivered byte; the seam omits its second host CRC only when
-both links do, otherwise both ranks keep the CRC. Each rank also states its
-device transfer request: seam pieces travel one way only when both ranks allow
-it, so `STRIX_PAIR_LINK_ONE_WAY=0` on either rank selects the symmetric form on
-both, and a device route against a host-only rank is refused on both ranks.
-The Gemma4, Qwen3.5 and Hy4 pair pipes run the same two rules on their link
-before the pipe starts (one link agreement, no descriptor of their own).
+the same descriptor instead of compared. Each rank states its device transfer
+request: seam pieces travel one way only when both ranks allow it, so
+`STRIX_PAIR_LINK_ONE_WAY=0` on either rank selects the symmetric form on both,
+and a device route against a host-only rank is refused on both ranks. Each rank
+also requests the device CRC of routed pieces: it runs only when both ranks
+allow it (`STRIX_PAIR_LINK_DEVICE_CRC=0` on either rank gives both the host CRC
+of a routed piece). Each rank states whether its link verifies every delivered
+byte; the seam omits its second host CRC only when both links do and every
+routed piece keeps a CRC (host-only link, or the device CRC on both ranks),
+otherwise both ranks keep the CRC. The Gemma4 pair and the Qwen resident pair
+run the same rules on their link before the pipe starts, and the Qwen3.5 and
+Hy4 host pipes the CRC rule (one link agreement, no descriptor of their own).
 The MTP handoff runs the same agreement and accepts
 `STRIX_PAIR_STAGE_MAP` only when it names its resolved two-stage cut. From the
 moment a rank owns the pair link until the state handoff completes, an
@@ -128,7 +132,13 @@ ranks of the same split program in one process on each node, over the
 in-memory pair, so a node is charged both ranks' weights, state, workspaces and
 staging. After both ranks agree, they release the link, and each admitted node
 serves the whole model on its own HTTP port (`--port`); put the two nodes behind
-`strix serve ... --replica` as in the Qwen4 example. A replica executes the split
+`strix serve ... --replica` as in the Qwen4 example, or behind
+`strix-router --pair --description models/deepseek-v4.1-flash.toml --placement replica`
+(the model declares the replica form without making it a default; each worker
+publishes its execution identity, which the router requires to be equal). Inside
+one process the decode exchanges take the communicator route: the device-waited
+decode channel needs a device per rank, and the startup line says
+`channel declined`. A replica executes the split
 arithmetic, so it returns the split pair's tokens. A node that does not fit
 idles after its receipt. An explicit `--pair-mode=replica` refuses on 128 GiB
 nodes. In the replica executor `--prefill-rows auto` resolves to the fixed

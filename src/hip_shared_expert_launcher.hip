@@ -11,6 +11,7 @@
 #include "strix/shared_expert_fused_policy.hpp"
 #include "core/row_layout.hpp"
 #include "core/ordered_reduce.hpp"
+#include "core/strided_ahead.hpp"
 #include "strix/hip_qwen_dpp_reduce.hpp"
 #include "core/hip_q8_c1_gemv.hpp"
 #include "strix/moe_q4k_a8_contract.hpp"
@@ -396,6 +397,29 @@ __global__ void scalar_projection_kernel(
     }
 }
 
+// The same sequential feature chain for a physical or virtual leaf. One CTA per row is latency bound, so each chunk
+// issues its loads before the first FMA and accumulates them in feature order (core/strided_ahead.hpp: the plain
+// loop's terms and order; hidden 2048 = one chunk of eight per leaf).
+using SharedGateChunks = core::ahead::StridedChunks<8U, kThreads>;
+__device__ __forceinline__ float shared_gate_leaf(const std::uint16_t* input, const void* scalar_weights,
+    std::uint32_t input_width, std::uint32_t leaf) {
+    float sum = 0.0F;
+    for (std::uint32_t first = leaf; first < input_width; first += SharedGateChunks::step) {
+        float activation[SharedGateChunks::count];
+        float weight[SharedGateChunks::count];
+#pragma unroll
+        for (std::uint32_t k = 0; k < SharedGateChunks::count; ++k) {
+            const auto feature = SharedGateChunks::loaded(first, k, input_width);
+            activation[k] = load_activation(&input[feature]);
+            weight[k] = load_weight<WeightKind::f32>(scalar_weights, input_width, 0, feature);
+        }
+#pragma unroll
+        for (std::uint32_t k = 0; k < SharedGateChunks::count; ++k)
+            if (SharedGateChunks::valid(first, k, input_width)) sum += activation[k] * weight[k];
+    }
+    return sum;
+}
+
 // The activation of window row blockIdx.y (gate[i] := silu(gate[i]) * up[i]).
 __device__ __forceinline__ float* rows_shared_activation_row(
     std::uint64_t workspace_base, std::uint64_t workspace_stride, std::uint32_t intermediate_size) {
@@ -420,9 +444,8 @@ __global__ void __launch_bounds__(kThreads) rows_shared_activation_scalar_kernel
     auto* workspace = rows_shared_activation_row(workspace_base, workspace_stride, intermediate_size);
     if (blockIdx.x != 0) return;
     const auto* input = reinterpret_cast<const std::uint16_t*>(input_base + blockIdx.y * input_stride);
-    float sum = 0.0F;
-    for (std::uint32_t feature = static_cast<std::uint32_t>(threadIdx.x); feature < input_width; feature += kThreads)
-        sum += load_activation(&input[feature]) * load_weight<WeightKind::f32>(scalar_weights, input_width, 0, feature);
+    // The leaf's sequential feature chain with its loads in flight (one CTA per row is latency bound).
+    const float sum = shared_gate_leaf(input, scalar_weights, input_width, static_cast<std::uint32_t>(threadIdx.x));
     // The scratch halving tree, levels 16..1 in wave 0 registers (same pairing and bits, 3 barriers instead of 9).
     const float dot = shared_gate_tree(scratch, sum, serial_order);
     if (threadIdx.x == 0) workspace[intermediate_size] = 1.0F / (1.0F + expf(-dot));
@@ -454,23 +477,11 @@ __global__ void __launch_bounds__(kThreads) rows_shared_activation_scalar_site_k
     }
     if (blockIdx.x != 0) return;
     const auto* input = reinterpret_cast<const std::uint16_t*>(site.input[blockIdx.y]);
-    float sum = 0.0F;
-    for (std::uint32_t feature = static_cast<std::uint32_t>(threadIdx.x); feature < input_width; feature += kThreads)
-        sum += load_activation(&input[feature]) * load_weight<WeightKind::f32>(scalar_weights, input_width, 0, feature);
+    // The leaf's sequential feature chain with its loads in flight (one CTA per row is latency bound).
+    const float sum = shared_gate_leaf(input, scalar_weights, input_width, static_cast<std::uint32_t>(threadIdx.x));
     // The scratch halving tree, levels 16..1 in wave 0 registers (same pairing and bits, 3 barriers instead of 9).
     const float dot = shared_gate_tree(scratch, sum, serial_order);
     if (threadIdx.x == 0) workspace[intermediate_size] = 1.0F / (1.0F + expf(-dot));
-}
-
-// The same sequential feature chain for a physical or virtual leaf.
-__device__ __forceinline__ float shared_gate_leaf(const std::uint16_t* input, const void* scalar_weights,
-    std::uint32_t input_width, std::uint32_t leaf) {
-    float sum = 0.0F;
-    // Unrolled for loads in flight (one CTA per row is latency bound); the sum keeps its sequential feature order.
-#pragma unroll 10
-    for (std::uint32_t feature = leaf; feature < input_width; feature += kThreads)
-        sum += load_activation(&input[feature]) * load_weight<WeightKind::f32>(scalar_weights, input_width, 0, feature);
-    return sum;
 }
 
 __device__ __forceinline__ void shared_gate_dot(float* workspace, const std::uint16_t* input, const void* scalar_weights,

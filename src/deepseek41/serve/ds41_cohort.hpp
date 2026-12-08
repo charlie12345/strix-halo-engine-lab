@@ -74,6 +74,10 @@ struct CohortDecoderConfig {
     // prefix (the prefix cache block of the private lead, --prefix-block; a multiple of window_rows, so the device
     // prefill continues the restored state at a window boundary); 0 = off (no KV home).
     std::uint32_t prefix_block = 0;
+    // Bounded prompt pieces beside decoding lanes (strix/serve/stepped_prompt.hpp): rows of one piece, the device
+    // prefill's default piece (each piece steps the whole prompt's task by its own units); 0 = whole prompts. Set only
+    // for Ops that step (prefill_begin / prefill_advance / prefill_cancel).
+    std::uint32_t prompt_piece_rows = 0;
     std::uint32_t draft_ranks = 0;  // 0 = lookup only, 1 = rank 0, 2 = each slot's owner
     std::uint32_t rank = 0;
     std::uint32_t draft_live = 0;  // 0 = limited only by the row budget
@@ -131,6 +135,7 @@ public:
             staged_top_.reserve(cfg_.row_limit);
         }
         usable_.assign(cfg_.slots, false);
+        stepped_rows_.assign(cfg_.slots, 0U);
     }
 
     void allocate_slots(std::uint32_t lanes) {
@@ -161,6 +166,38 @@ public:
         if (device_drafts()) pending_[slot] = next;
         return next;
     }
+    // Stepped prompts (strix/serve/stepped_prompt.hpp): the device prefill task of the whole prompt in a fresh slot, run
+    // by its own units as pieces arrive (the same units as prefill_slot_first's run); the slot holds the state when the
+    // task ends.
+    void prefill_slot_begin(std::uint32_t slot, std::span<const std::uint32_t> prompt)
+        requires requires(Ops& o, std::uint32_t s, std::span<const std::uint32_t> p) { o.prefill_begin(s, p); }
+    {
+        check_slot(slot);
+        if (prompt.empty()) throw std::invalid_argument("DeepSeek cohort decoder: empty prompt piece");
+        if (prompt.size() >= cfg_.capacity) throw std::invalid_argument("DeepSeek cohort decoder: prompt exceeds the slot capacity");
+        ops_.reserve(slot);
+        pos_[slot] = 0U;
+        usable_[slot] = true;
+        ops_.prefill_begin(slot, prompt);
+        stepped_rows_[slot] = static_cast<std::uint32_t>(prompt.size());
+    }
+    bool prefill_slot_advance(std::uint32_t slot, std::uint64_t rows, std::uint32_t& next)
+        requires requires(Ops& o, std::uint32_t s, std::uint32_t& n) { { o.prefill_advance(s, std::uint64_t{}, n) } -> std::convertible_to<bool>; }
+    {
+        check_slot(slot);
+        if (!ops_.prefill_advance(slot, rows, next)) return false;
+        pos_[slot] = stepped_rows_[slot];
+        if (device_drafts()) pending_[slot] = next;
+        return true;
+    }
+    void prefill_slot_cancel(std::uint32_t slot)
+        requires requires(Ops& o, std::uint32_t s) { o.prefill_cancel(s); }
+    {
+        check_slot(slot);
+        ops_.prefill_cancel(slot);
+        usable_[slot] = false;  // the slot's state is partial until its next prompt resets it
+    }
+
     // Grouped whole prompts (fresh slots): ONE device pass; each member's state and first id equal its solo prefill.
     [[nodiscard]] ::strix::serve::PrefillGroupCapacity prefill_group_capacity() const {
         return cfg_.group.with_opt_in_burst(cfg_.group.rows);
@@ -406,6 +443,7 @@ private:
     CohortDecoderConfig cfg_;
     std::vector<std::uint32_t> pos_;
     std::vector<bool> usable_;
+    std::vector<std::uint32_t> stepped_rows_;  // prefill_slot_begin: the open task's prompt rows
     std::vector<CohortRow> rows_;
     std::vector<std::uint32_t> staged_top_;
     struct Proposal {
@@ -574,6 +612,11 @@ private:
     // its checkpoint at the last shared block boundary (the private lead served them from its prefix cache)
     config.burst_prefix_rows = c.prefix_block;
     config.burst_prefix_align = c.prefix_block;
+    // Beside decoding lanes a prompt is read in pieces of the device prefill's default piece, one decode round each
+    // (share 0): the decoders' gap is one piece, not the whole prompt. STRIX_SERVE_PROMPT_PIECES=0 = whole prompts.
+    if (c.prompt_piece_rows != 0U && c.prompt_piece_rows < c.capacity)
+        ::strix::serve::bind_mixed_service(config, {c.prompt_piece_rows, 0.0}, ::strix::serve::PromptPieceRule{1U, 0U},
+                                           c.capacity);
     return config;
 }
 

@@ -4394,6 +4394,9 @@ struct CohortEngineOps {
 
     BatchForward& fwd;
     SlotPrefill& device;
+    std::unique_ptr<SlotPrefill::Task> task;  // prefill_begin: the open stepped prompt task
+    std::vector<std::uint32_t> task_prompt;
+    std::uint32_t task_slot = 0;
     Watchdog& dog;
     std::uint32_t context = 0;
     bool pooled = false;
@@ -4579,6 +4582,36 @@ struct CohortEngineOps {
         seed(slot, tail);
         return next;
     }
+    // Stepped prompts (bounded pieces beside decoding lanes, strix/serve/stepped_prompt.hpp): the whole prompt's device
+    // prefill task (the default piece plan, route pin and look-ahead of the whole prompt, as prefill() runs it) is run
+    // piece by piece as the decoder's pieces arrive; between two calls the batch forward decodes the other slots. The
+    // last piece's finish imports the state into the slot, so the slot, the seed and the first id are prefill()'s.
+    void prefill_begin(std::uint32_t slot, std::span<const std::uint32_t> prompt) {
+        if (task) throw std::logic_error("cohort route: one stepped prefill task at a time");
+        if (!hist.at(slot).empty()) throw std::logic_error("cohort route: a stepped prompt starts in a fresh slot");
+        task_prompt.assign(prompt.begin(), prompt.end());
+        task = device.begin(slot, task_prompt, strix::deepseek41::PrefixLookup{}, false);
+        task_slot = slot;
+    }
+    bool prefill_advance(std::uint32_t slot, std::uint64_t rows, std::uint32_t& next) {
+        if (!task || task_slot != slot) throw std::logic_error("cohort route: no stepped prefill task on the slot");
+        while (!task->done() && task->rows() < rows) {
+            (void)task->step(strix::deepseek41::sched::next_unit_end(task->rows(), task->default_ends(), 0U, kMinRows), 0U);
+            dog.progress();
+        }
+        if (!task->done()) return false;
+        prefill_logits.resize(1U);
+        const auto out = task->finish(&prefill_logits.front());
+        task.reset();
+        hist.at(slot) = task_prompt;
+        seed(slot, out.seed);
+        dog.progress();
+        next = out.next_token;
+        return true;
+    }
+    void prefill_cancel(std::uint32_t slot) {
+        if (task && task_slot == slot) task.reset();
+    }
     // The slot's whole attention state at its position (the shared KV home's lane state on this rank).
     strix::session::RankState capture(std::uint32_t slot) {
         auto st = fwd.export_state(slot);
@@ -4717,6 +4750,9 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
         hooks.retention.policy.max_entries = 64;
         hooks.retention.policy.max_bytes = a.prefix_cache_mb << 20U;
     }
+    // Bounded prompt pieces beside decoding lanes (stepped device prefill tasks); a co-forward phase program keeps
+    // whole prompts (its pieces ride the verify step instead).
+    cc.prompt_piece_rows = phase.enabled ? 0U : a.piece_rows();
     auto scheduling = dsv::ds41_cohort_scheduling(cc);
     if (ops.pooled) {
         scheduling.request_fits = [&fwd](const serve::CohortRequest& request) {
@@ -4724,6 +4760,11 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
         };
     }
     scheduling.trace_steps = strix::env_flag_default_off("STRIX_SERVE_STEP_TRACE");
+    std::fprintf(stderr, "rank %u: cohort prompt pieces: %s rows=%u share=%.1f%s\n", rank,
+                 scheduling.prompt_slice_decoding != 0U ? "on" : "off", scheduling.prompt_slice_decoding,
+                 scheduling.prompt_share,
+                 scheduling.prompt_slice_decoding != 0U ? "" : phase.enabled ? " reason=co-forward"
+                 : cc.prompt_piece_rows == 0U || cc.prompt_piece_rows >= cc.capacity ? " reason=one-piece" : " reason=off-switch");
     if (scheduling.lane_speculation.enabled) local->bind_lanes(std::make_unique<dsv::Ds41LaneDraft>(pair, scheduling));
     serve::CohortSession cohort(queue, pair, std::move(scheduling), std::move(hooks));
     serve::ApiConfig config;

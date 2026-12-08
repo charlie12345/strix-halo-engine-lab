@@ -281,6 +281,131 @@ void test_decode_overlap(std::uint32_t live, std::uint32_t max_draft) {
     }
 }
 
+CohortRetention retention() {
+    CohortRetention ret;
+    ret.identity = {"deepseek-v4.1-fake", "exact", "ds41-attention-state-v1", 1};
+    ret.policy.max_entries = 8;
+    ret.policy.max_bytes = 1U << 20;
+    return ret;
+}
+
+// Stepped prompts: an Ops whose prefill is one whole-prompt task of fixed units (the device prefill's default pieces).
+// A unit is the indivisible exact work item; the decoder's pieces step it while the batch forward decodes other slots.
+struct SteppingOps : FakeOps {
+    explicit SteppingOps(std::uint32_t slots, std::uint32_t unit_rows) : FakeOps(slots), unit(unit_rows) {}
+    std::uint32_t unit;
+    std::optional<std::uint32_t> open;
+    Rows task;
+    std::uint64_t read = 0, units = 0, begins = 0, cancels = 0, steps_inside = 0, steps_at_begin = 0;
+    std::vector<std::uint64_t> unit_ends;  // every unit's end row, all tasks in order
+    void prefill_begin(std::uint32_t slot, std::span<const std::uint32_t> prompt) {
+        check(!open.has_value(), "one stepped task at a time");
+        check(reserved.at(slot) && ctx[slot].empty(), "a stepped prompt starts in a fresh reserved slot");
+        open = slot;
+        task.assign(prompt.begin(), prompt.end());
+        read = 0U;
+        ++begins;
+        steps_at_begin = steps;
+    }
+    bool prefill_advance(std::uint32_t slot, std::uint64_t rows, std::uint32_t& next) {
+        check(open == slot, "advance of the open task");
+        while (read < task.size() && read < rows) {
+            read = std::min<std::uint64_t>(read + unit, task.size());  // whole units of the task's own plan
+            unit_ends.push_back(read);
+            ++units;
+        }
+        if (read < task.size()) return false;
+        ctx[slot] = task;
+        prefill_rows += task.size();
+        next = next_id(ctx[slot]);
+        steps_inside += steps - steps_at_begin;
+        open.reset();
+        return true;
+    }
+    void prefill_cancel(std::uint32_t slot) {
+        if (open == slot) open.reset();
+        ++cancels;
+    }
+};
+
+// A long joiner into a running C3 cohort: its prompt is read in pieces with decode rounds between them, the joiner's
+// units are those of its solo task (cut where the task cuts, whatever the pieces), every request's ids == solo; with
+// pieces off (STRIX_SERVE_PROMPT_PIECES=0 resolves to rows 0) the joiner holds the lanes for its whole prompt.
+void test_stepped_joiner(bool pieces) {
+    const std::string name = std::string("stepped joiner ") + (pieces ? "on" : "off");
+    SteppingOps ops(4, 48U);
+    auto cfg = config(4, 7);
+    cfg.prompt_piece_rows = pieces ? 64U : 0U;
+    auto backend = ds::make_ds41_cohort(ops, cfg);
+    const auto sched = ds::ds41_cohort_scheduling(cfg);
+    check(pieces == (sched.prompt_slice_decoding == 64U), name + ": the shared binder resolved the pieces");
+    check(backend->prompt_steps() && backend->prompt_piece_rule().align == 1U, name + ": the backend steps its task");
+    CohortDecoder dec(*backend, sched);
+    std::vector<CohortRequest> reqs;
+    for (std::uint32_t i = 0; i < 3; ++i) reqs.push_back(request(40U + i, prompt_of(12U + i, i), 60U));
+    for (const auto& r : reqs) dec.submit(r);
+    for (int s = 0; s < 4; ++s) dec.step();
+    const auto joiner = request(49U, prompt_of(700U, 9U), 6U);
+    dec.submit(joiner);
+    dec.run();
+    const auto res = dec.take_finished();
+    check(res.size() == 4U, name + ": every request finished");
+    for (const auto& r : res) {
+        const CohortRequest& q = r.id == joiner.id ? joiner : reqs.at(r.id - 40U);
+        check(r.error.empty() && r.ids == solo(q.prompt, static_cast<std::uint32_t>(q.max_tokens)),
+              name + ": ids == solo for " + std::to_string(r.id) + (r.error.empty() ? "" : " (" + r.error + ")"));
+    }
+    // the joiner's unit ends are its solo task's (48, 96, ..., 700) whatever the pieces were
+    std::vector<std::uint64_t> want;
+    for (std::uint64_t e = 48U; e < 700U; e += 48U) want.push_back(e);
+    want.push_back(700U);
+    const bool tail_equal = ops.unit_ends.size() >= want.size() &&
+        std::equal(want.begin(), want.end(), ops.unit_ends.end() - static_cast<std::ptrdiff_t>(want.size()));
+    if (pieces) {
+        check(ops.begins >= 1U && tail_equal, name + ": the joiner ran its solo units in order");
+        check(ops.steps_inside > 0U, name + ": the lanes decoded while the joiner's task was open (" +
+                                         std::to_string(ops.steps_inside) + " steps)");
+    } else {
+        check(ops.begins == 0U && ops.steps_inside == 0U, name + ": whole prompts, no stepped task");
+    }
+}
+
+// Burst prefix sharing beside bounded pieces: the producer runs the unbounded schedule's call up to its checkpoint (a
+// whole call, the slot holds the state there), the followers restore it; ids == solo.
+void test_burst_prefix_pieces() {
+    const std::string name = "burst prefix with pieces";
+    SteppingOps ops(4, 48U);
+    auto cfg = config(4, 7);
+    cfg.prefix_block = 64U;
+    cfg.prompt_piece_rows = 64U;
+    auto backend = ds::make_ds41_cohort(ops, cfg);
+    CohortLaneStore home(*backend, retention());
+    auto sched = ds::ds41_cohort_scheduling(cfg);
+    sched.lane_home = &home;
+    CohortDecoder dec(*backend, sched);
+    const auto doc = prompt_of(300, 5);
+    std::vector<CohortRequest> reqs;
+    for (std::uint32_t i = 0; i < 4; ++i) {
+        Rows p = doc;
+        if (i == 3U) p.push_back(9U);
+        reqs.push_back(request(70U + i, p, 12U + i));
+    }
+    for (const auto& r : reqs) dec.submit(r);
+    dec.run();
+    const auto res = dec.take_finished();
+    check(res.size() == reqs.size(), name + ": every request finished");
+    std::uint64_t restored = 0;
+    for (const auto& r : res)
+        for (const auto& q : reqs)
+            if (q.id == r.id) {
+                check(r.error.empty() && r.ids == solo(q.prompt, static_cast<std::uint32_t>(q.max_tokens)),
+                      name + ": ids == solo for " + std::to_string(r.id) + (r.error.empty() ? "" : " (" + r.error + ")"));
+                restored += r.restored;
+            }
+    check(restored == 3U * 256U && dec.burst_prefix_checkpoints() == 1U,
+          name + ": three lanes restored the 256-row boundary (" + std::to_string(restored) + ")");
+}
+
 void test_concurrent(std::uint32_t max_draft) {
     const std::string name = "concurrent lanes (max_draft " + std::to_string(max_draft) + ")";
     FakeOps ops(4);
@@ -408,13 +533,6 @@ void test_opt_in_prefill_burst() {
     check(run("0") == 0U, "DS41 policy off admits no group");
 }
 
-CohortRetention retention() {
-    CohortRetention ret;
-    ret.identity = {"deepseek-v4.1-fake", "exact", "ds41-attention-state-v1", 1};
-    ret.policy.max_entries = 8;
-    ret.policy.max_bytes = 1U << 20;
-    return ret;
-}
 
 CohortResult run_one(CohortDecoder& dec, CohortRequest r) {
     const auto id = r.id;
@@ -956,6 +1074,9 @@ int main() {
     test_wide_cohort();
     test_group();
     test_opt_in_prefill_burst();
+    test_stepped_joiner(true);
+    test_stepped_joiner(false);
+    test_burst_prefix_pieces();
     test_concurrent(7);
     test_home();
     test_burst_prefix(true);

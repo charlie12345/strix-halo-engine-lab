@@ -740,6 +740,7 @@ inline std::string print(const Effective& e, bool include_asset_receipt = true) 
         const bool i4 = f != nullptr && std::string(f) == "fast_i4";
         s += std::string("effective model-format=") + (i4 ? "fast_i4 (identity glm-fast-i4: routed INT4 g64 W4A4 prefill / W4A16 decode, lossy; exact identities refused)"
                                                          : "exl3 (default)") + "\n";
+        s += "effective " + lowprec::iu4::describe(kIu4StoredI4) + (i4 ? " (selected)" : " (not selected)") + "\n";
     }
     if (e.kv_shard_auto) s += "effective kv-shard-policy=auto (pending calibrated load + unified prefill admission and rank vote)\n";
     if (e.kv_shard) s += std::string("effective kv-shard=") + kvshard::numerical_identity + " (draft; owned pools; bounded temporary prefill)\n";

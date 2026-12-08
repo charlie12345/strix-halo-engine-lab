@@ -13,6 +13,7 @@
 // come from the shared planner over the measured pair cost (src/hy4/hip/hy4_hip_plan.hpp pair_stage_plan; the resolver
 // stamps the width). TURBO inherits FAST while no higher cell has evidence. Host-only.
 #include "strix/engine_profile.hpp"
+#include "strix/lowprec/iu4_route.hpp"
 #include "strix/profile/promotion_scope.hpp"
 
 #include <cstdint>
@@ -455,5 +456,12 @@ struct Resolved {
     if (tier != sp::Name::fast && tier != sp::Name::turbo) return 0U;
     return prompt_q8_f16 || explicit_rows ? rows : 0U;
 }
+
+// The IU4 contract of decode_iu4 (strix/lowprec/iu4_route.hpp): resident copies of Q8_0 attn_gate rows, 0.50x bytes.
+inline constexpr ::strix::lowprec::iu4::Row kIu4DecodeIu4{
+    .lever = "decode_iu4", .on_value = "attn_gate", .decode = ::strix::lowprec::iu4::Kernel::dense_w4a16_rows,
+    .residency = ::strix::lowprec::iu4::Residency::copy, .source = {::strix::weight::DecoderFormat::q8_0, 0U, 0.0},
+    .evidence = "TURBO bar and decode timing row pending"};
+static_assert(::strix::lowprec::iu4::audit(kIu4DecodeIu4, table).empty());
 
 }  // namespace strix::hy4::profile

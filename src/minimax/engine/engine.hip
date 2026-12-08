@@ -1,4 +1,5 @@
 #include "engine_impl.hpp"
+#include "minimax/engine/mm_profile_table.hpp"
 #include "strix/levers.hpp"
 
 namespace strix::minimax::engine {
@@ -503,6 +504,7 @@ void Engine::Impl::setup_fast_i4() {
                 i4_scope == fast_i4::Scope::all ? "all" : "gate_up", jit_prefetch ? 1U : 0U,
                 kLayers - kFirstMoe - iu4_layers.count(), i4_min_rows,
                 static_cast<std::size_t>(opt.capacity), static_cast<std::size_t>(opt.slots));
+    std::printf("mm rank %u: %s\n", opt.rank, strix::lowprec::iu4::describe(defaults::kIu4ModelFormat).c_str());
     std::fflush(stdout);
 }
 

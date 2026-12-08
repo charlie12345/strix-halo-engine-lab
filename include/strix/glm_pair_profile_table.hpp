@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/engine_profile.hpp"
+#include "strix/lowprec/iu4_route.hpp"
 
 #include <array>
 #include <string>
@@ -154,5 +155,15 @@ inline constexpr std::uint64_t kPrefillBandMaxPrompt = strix::profile::band_max_
 static_assert(kPrefillBandMaxPrompt >= kPrefillProbePrompt, "the startup probe prompt lies inside the FAST band");
 inline const strix::profile::Engine product_profile_engine{"glm-pair", "", product_profile_table, false, "glm-turbo-v1",
                                                            {}, {}, product_ladder_rows};
+
+// The IU4 contract of stored_i4 (strix/lowprec/iu4_route.hpp). The routed K4 experts are 4.00 bpw, so the W4A16 decode
+// image reads 1.06x their bytes: no TURBO/FAST column may select fast_i4 before a decode timing receipt shows the
+// trellis incumbent compute-bound, and a prefill timing receipt on the current tree.
+inline constexpr strix::lowprec::iu4::Row kIu4StoredI4{
+    .lever = "stored_i4", .on_value = "fast_i4", .prefill = strix::lowprec::iu4::Kernel::grouped_iu4a4,
+    .decode = strix::lowprec::iu4::Kernel::grouped_w4a16, .residency = strix::lowprec::iu4::Residency::replaces,
+    .source = {strix::weight::DecoderFormat::exl3, 4U, 0.0},
+    .evidence = "pending: pair C1 / MTP decode and 8K prefill timing, exl3 vs fast_i4, same tree"};
+static_assert(strix::lowprec::iu4::audit(kIu4StoredI4, product_profile_table).empty());
 
 }  // namespace strix::glm::rank_defaults

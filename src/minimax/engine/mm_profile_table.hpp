@@ -9,6 +9,7 @@
 // the adapter admits and exports them through prefill_policy before engine construction.
 #include "strix/engine_profile.hpp"
 #include "strix/fast_profile.hpp"
+#include "strix/lowprec/iu4_route.hpp"
 #include "strix/model_data/minimax_m3_1_flash.hpp"
 #include "xport/exchange_format.hpp"
 
@@ -142,5 +143,18 @@ inline constexpr strix::profile::LadderRow ladder_rows[] = {
                                    "bundle mm-fast-pf-v2: EXL3 gate PASS 8K KL 0.0012, 32K KL 0.0029", "v1"),
     strix::profile::incumbent_cell("router_wmma", "1", strix::profile::Name::fast,
                                    "bundle mm-fast-pf-v2: gate PASS 8K KL 0.0020 and 32K with the bundle", "v1")};
+
+// The IU4 contract of the transient FAST_I4 prefill (strix/lowprec/iu4_route.hpp). Decode keeps the K3 EXL3 experts:
+// an IU4 decode image would read 1.42x their bytes, against a gate_up incumbent at about 93 % of the byte roof.
+inline constexpr strix::lowprec::iu4::Row kIu4ModelFormat{
+    .lever = "model_format", .on_value = "fast_i4", .prefill = strix::lowprec::iu4::Kernel::grouped_iu4a4,
+    .residency = strix::lowprec::iu4::Residency::jit, .source = {strix::weight::DecoderFormat::exl3, 3U, 0.0},
+    .evidence = "W4A4 fails the 8K FAST gate; ladder evidence against FAST pending"};
+inline constexpr strix::lowprec::iu4::Row kIu4Layers{
+    .lever = "iu4_layers", .on_value = "38-59", .prefill = strix::lowprec::iu4::Kernel::grouped_iu4a4,
+    .residency = strix::lowprec::iu4::Residency::jit, .source = {strix::weight::DecoderFormat::exl3, 3U, 0.0},
+    .evidence = "TURBO candidate 38-59: ladder evidence against FAST pending"};
+static_assert(strix::lowprec::iu4::audit(kIu4ModelFormat, profile_table).empty());
+static_assert(strix::lowprec::iu4::audit(kIu4Layers, profile_table).empty());
 
 }  // namespace strix::minimax::defaults

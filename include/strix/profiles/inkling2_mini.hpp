@@ -4,6 +4,7 @@
 #include "strix/lowprec/tensor_projection.hpp"
 #include "strix/attn/hip_decode_wmma.hpp"
 #include "strix/engine_profile.hpp"
+#include "strix/lowprec/iu4_route.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/model_data/inkling2_mini.hpp"
 #include "strix/moe/expert_gemm_override.hpp"
@@ -1200,5 +1201,13 @@ inline bool mini_vision_axial(const profile::Resolution& tier) {
                                     "under --profile " + std::string(tier.word()) + " (admitted: fast, turbo)");
     return true;
 }
+
+// The IU4 contract of the HIP iu4 value of kMiniMoeW4a4 (strix/lowprec/iu4_route.hpp): prefill only, rotated integer
+// images kept after the first selection; NVFP4 experts store 4.50 bpw (codes + E4M3 group scales).
+inline constexpr lowprec::iu4::Row kIu4MiniMoe{
+    .lever = kMiniMoeW4a4, .on_value = "iu4", .prefill = lowprec::iu4::Kernel::grouped_iu4a4,
+    .residency = lowprec::iu4::Residency::copy, .source = {weight::DecoderFormat::nvfp4, 0U, 0.5},
+    .evidence = "TURBO gate v2 FAIL on held-out decode windows (dNLL +0.144); explicit only"};
+static_assert(lowprec::iu4::audit(kIu4MiniMoe, kMiniLevers).empty());
 
 }  // namespace strix::inkling2

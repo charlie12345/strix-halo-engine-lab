@@ -1,5 +1,6 @@
 #pragma once
 #include "strix/engine_profile.hpp"
+#include "strix/lowprec/iu4_route.hpp"
 #include "strix/onfly_i4.hpp"
 #include "strix/prefill_identity.hpp"
 #include "strix/q8_weight_projection_organization.hpp"
@@ -29,6 +30,13 @@ using ::strix::profile::kind_name;
 using ::strix::profile::status_name;
 #include "strix/qwen_profile_table.hpp"
 inline std::span<const Lever> levers() { return table; }
+// The IU4 contract of decode_iu4 (strix/lowprec/iu4_route.hpp): resident copies of the Q8_0 dense projections, 0.50x
+// the stored bytes per decode step (plain step and verify windows; prompt rows keep Q8_0).
+inline constexpr ::strix::lowprec::iu4::Row kIu4DecodeIu4{
+    .lever = "decode_iu4", .on_value = "1", .decode = ::strix::lowprec::iu4::Kernel::dense_w4a16_rows,
+    .residency = ::strix::lowprec::iu4::Residency::copy, .source = {::strix::weight::DecoderFormat::q8_0, 0U, 0.0},
+    .decode_receipt = true, .evidence = "C1 decode TURBO receipt: plain -11 %, MTP -2.2 % decode time"};
+static_assert(::strix::lowprec::iu4::audit(kIu4DecodeIu4, table).empty());
 using ::strix::profile::parse;  // shared tier words: exact|fast|quality|turbo
 // The implicit preset of this engine (the model data: models/qwen3.8-flash-next.toml presets.default; the host test
 // strix-qwen-profile-resolution-tests holds the two equal). A run that names no --profile resolves this tier with the

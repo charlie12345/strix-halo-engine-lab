@@ -24,6 +24,12 @@ void serve_session(const HttpServerConfig& config, SessionService& service, bool
         HttpServer server(config, [&](const HttpRequest& request, HttpResponseWriter& writer) {
             service.handle(request, writer);
         });
+        // The scheduler reads the open client connections (CohortSession::turn, arrival gather) while this server lives.
+        runtime.bind_open_connections([&server] { return server.active_connections(); });
+        struct Unbind {
+            SessionRuntime& runtime;
+            ~Unbind() { runtime.bind_open_connections({}); }
+        } unbind{runtime};
         std::once_flag stopped;
         const auto stop = [&] {
             std::call_once(stopped, [&] {

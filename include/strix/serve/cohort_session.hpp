@@ -64,6 +64,13 @@ struct CohortSessionHooks {
     // it; a cap at or below arrival_gather keeps the fixed window.
     static constexpr std::chrono::microseconds kBurstArrivalGatherMax{300000};
     std::chrono::microseconds arrival_gather_max{kBurstArrivalGatherMax};
+    // Lone-request gather skip: when the front end reports its open client connections (SessionRuntime::
+    // open_connections, bound by serve_session) and none is beyond the live and queued requests, no other client can
+    // submit inside the window, so a request reaching the idle cohort starts at once instead of waiting arrival_gather
+    // (a served C1 request: 15 ms). A burst client opens its connections before it sends, and an idle kept-alive
+    // connection counts too, so both keep the gather. Unreported connections keep it as well.
+    // STRIX_SERVE_ARRIVAL_GATHER_LONE=0 restores the fixed wait. Scheduling only: each request's ids equal its lone run.
+    bool arrival_gather_lone_skip = true;
     // Output selections the owner builds in prepare (CohortRequest::selection): response_format programs, thinking
     // budgets, logprobs, logit transforms. The session advertises them to the shared admission (session::Capabilities)
     // only when set; default false: such jobs are refused before prepare, as before.
@@ -165,6 +172,7 @@ private:
     std::map<std::uint64_t, Admitted> requests_;
     std::uint64_t next_request_ = 0;
     std::chrono::steady_clock::time_point last_idle_{};
+    std::uint64_t lone_gather_skips_ = 0;  // owner thread: idle starts that skipped the gather (no other connection)
     struct SchedulerCounters {
         std::uint64_t steps = 0, decode_passes = 0, step_rows = 0, units = 0, prompt_rows = 0;
         std::uint64_t mixed_prefill_passes = 0, prompt_groups = 0, grouped_prompts = 0, gap_overshoots = 0;

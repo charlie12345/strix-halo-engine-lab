@@ -1750,6 +1750,7 @@
 {"STRIX_SERIAL_LOGITS_DIGEST", "flag", "off", "unclassified", ""},
 {"STRIX_SERVE_ADAPTIVE_DRAFT_DEPTH", "flag", "off", "unclassified", ""},
 {"STRIX_SERVE_ADAPTIVE_PREFILL", "flag", "on", "unclassified", ""},
+{"STRIX_SERVE_ARRIVAL_GATHER_LONE", "flag", "on", "unclassified", "docs/engine/serving/serving.md"},
 {"STRIX_SERVE_ARRIVAL_GATHER_MAX_MS", "number", "site", "unclassified", "docs/engine/serving/serving.md"},
 {"STRIX_SERVE_ARRIVAL_GATHER_MS", "number", "site", "unclassified", "docs/engine/serving/serving.md"},
 {"STRIX_SERVE_ASYNC_DECODE", "flag", "on", "unclassified", ""},

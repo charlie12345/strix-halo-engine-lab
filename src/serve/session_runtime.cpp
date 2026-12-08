@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <stop_token>
@@ -143,6 +144,9 @@ struct SessionRuntime::Impl {
     std::uint64_t resident_hits = 0, resident_misses = 0, resident_hit_rows = 0, resident_reply_hits = 0;
     std::uint64_t resident_kept = 0, resident_reply_kept = 0, resident_claim_refused = 0;
     bool stop_notified = false;
+    // SessionRuntime::bind_open_connections (the front end's open client connections; empty = not reported).
+    mutable std::mutex open_connections_mutex;
+    std::function<unsigned()> open_connections;
     std::uint64_t turn_admitted = 0, turn_refused = 0, turn_failed = 0, restore_failed = 0;
     std::uint64_t pressure_refused = 0, nonfinite_lanes = 0, nonfinite_purged = 0;
     host_memory::PressureGovernor governor;
@@ -1083,6 +1087,15 @@ void SessionRuntime::complete(session::KvHandle h, std::string error, std::uint6
     throw std::invalid_argument("stale session completion");
 }
 bool SessionRuntime::stopping() const { return impl_->queue.stopping() || (impl_->hooks.stop_requested && impl_->hooks.stop_requested()); }
+void SessionRuntime::bind_open_connections(std::function<unsigned()> count) {
+    const std::lock_guard lock(impl_->open_connections_mutex);
+    impl_->open_connections = std::move(count);
+}
+std::optional<unsigned> SessionRuntime::open_connections() const {
+    const std::lock_guard lock(impl_->open_connections_mutex);
+    if (!impl_->open_connections) return std::nullopt;
+    return impl_->open_connections();
+}
 void SessionRuntime::complete_native(session::KvHandle h, GenerationStats stats, std::string error) {
     if (!impl_->hooks.control_turn) throw std::logic_error("native completion requires a control planner");
     for (auto& l : impl_->lanes) if (!l->done && l->handle == h) {

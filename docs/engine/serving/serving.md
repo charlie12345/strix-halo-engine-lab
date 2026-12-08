@@ -337,6 +337,17 @@ reason, gap target and elapsed time since the oldest token delivery.
 The window closes when the slots fill or the deadline elapses. Queue control
 wakeups leave the deadline in effect.
 
+The HTTP server reports its open client connections to the session. A request
+that reaches the idle cohort while no connection is open beyond the live and
+queued requests starts at once: no other client can submit inside the window,
+so a lone request no longer waits the gather (15 ms on Qwen). A burst client
+opens its connections before it sends, and an idle kept-alive connection also
+counts, so both keep the gather. Without a reported count (library use, an
+external shell) the gather is unchanged. `STRIX_SERVE_ARRIVAL_GATHER_LONE=0`
+restores the fixed wait. Capabilities report `arrival_gather_lone_skip`, and
+the server log prints `strix-arrival-gather/v1` on the first skip and every
+256th. This is scheduling only: every request's ids equal its lone run.
+
 `STRIX_SERVE_BURST_ONE_PASS=1` (default off) lets an idle cohort's prompt group
 fill the executor's certified single physical pass (up to 64 members), and
 `STRIX_SERVE_ARRIVAL_GATHER_MAX_MS` (default 300) caps an idle gather that

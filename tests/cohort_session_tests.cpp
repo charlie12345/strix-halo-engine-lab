@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -1198,6 +1199,53 @@ void exercise_arrival_gather() {
                                                : "without arrival gather the first turn waited for a late request");
         drain_owner(session.runtime(), queue);
         check(drain(a) == solo(a_job) && drain(b) == solo(b_job), "arrival gather changed a request's ids");
+    }
+    // Lone-request skip (CohortSessionHooks::arrival_gather_lone_skip): with the front end's open connections bound
+    // (serve_session) and none beyond the live and queued requests, the first turn starts at once; a spare connection,
+    // the switch STRIX_SERVE_ARRIVAL_GATHER_LONE=0 or no bound count keep the gather. Ids are the solo ids in every arm.
+    // Arms: 0 = one open connection (skip), 1 = two open (gather), 2 = one open + switch off (gather), 3 = unbound.
+    for (const int arm : {0, 1, 2, 3}) {
+        const bool skip = arm == 0;
+        set_env("STRIX_SERVE_ARRIVAL_GATHER_LONE", arm == 2 ? "0" : "");
+        Backend backend;
+        sv::GenerationQueue queue;
+        sv::CohortConfig config;
+        config.prompt_share = 0.0;
+        config.context_draft = false;
+        config.prompt_slice = 32;
+        sv::CohortSessionHooks hooks;
+        hooks.arrival_gather = std::chrono::milliseconds(400);
+        sv::CohortSession session(queue, backend, config, hooks);
+        set_env("STRIX_SERVE_ARRIVAL_GATHER_LONE", "");
+        sv::ApiConfig api;
+        session.configure_api(api);
+        auto value = sv::Json::object();
+        api.capabilities_extra(value);
+        check(value.find("arrival_gather_lone_skip")->as_bool() == (arm != 2),
+              "capabilities disagree with the lone-request gather switch");
+        std::atomic<unsigned> open{arm == 1 ? 2U : 1U};
+        if (arm != 3) session.runtime().bind_open_connections([&open] { return open.load(); });
+        check(session.runtime().open_connections().has_value() == (arm != 3), "open connection binding not reported");
+        const auto a_job = job({11, 12, 13}, 6), b_job = job({21, 22}, 5);
+        const auto a = queue.submit(a_job);
+        std::shared_ptr<sv::GenerationTicket> b;
+        std::thread late([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(skip ? 150 : 20));
+            open.store(2U);
+            b = queue.submit(b_job);
+        });
+        const auto start = std::chrono::steady_clock::now();
+        session.runtime().step(false);
+        const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        const auto first_live = session.runtime().live();
+        late.join();
+        check(first_live == (skip ? 1U : 2U), skip ? "a lone request waited for the arrival gather"
+                                                   : "the gather was skipped although another client could submit");
+        if (skip) check(ms < 140.0, "a lone request's first turn waited");
+        drain_owner(session.runtime(), queue);
+        check(drain(a) == solo(a_job) && drain(b) == solo(b_job), "lone-request gather skip changed a request's ids");
+        session.runtime().bind_open_connections({});
+        check(!session.runtime().open_connections(), "open connection binding not cleared");
     }
     {   // An owner-control wakeup carries no generation work.
         Backend backend;

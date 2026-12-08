@@ -233,6 +233,16 @@ public:
         stop_and_join();
         rethrow_completed_error();
     }
+    // Cancellation (Communicator::cancel_pending, after the transport was aborted): join the thread. A job that never
+    // ran completes as cancelled, so a caller still waiting on this worker wakes with that error; the object stays
+    // valid for such callers (it is released with the communicator), and a later post() refuses.
+    void retire_cancelled() {
+        stop_and_join();
+        if (!idle()) {
+            error_ = std::make_exception_ptr(std::runtime_error("dist exchange: cancelled"));
+            finished_.store(posted_.load(std::memory_order_relaxed), std::memory_order_release);
+        }
+    }
     // The same with a deadline: false if the job has not finished by then (it keeps running).
     bool wait_until(std::chrono::steady_clock::time_point deadline) {
         if (!dist::wait_until(deadline, [this] { return idle(); }, [] { return false; }, [] { cpu_relax(); }))
@@ -2659,9 +2669,11 @@ void Communicator::signal_cancel(const std::string& reason) noexcept {
 void Communicator::retire_cancelled() noexcept {
     const std::lock_guard<std::mutex> cancel_lock(cancel_mutex_);
     if (!cancel_.load(std::memory_order_acquire)) return;  // nothing was signalled: nothing to retire
-    // Worker destruction joins even after a timeout/error. No host job may submit
-    // another HIP operation against caller-owned events after this returns.
-    progress_.reset();
+    // The worker joins even after a timeout/error: no host job may submit another HIP operation against caller-owned
+    // events after this returns. The progress object itself stays alive: an exchange caller on another thread may be
+    // reading it (wait(): delivered / idle), for example after a one-phase cancel_pending() from another thread, and
+    // wakes with the cancellation; a later post() refuses. The communicator releases it.
+    if (progress_) progress_->worker.retire_cancelled();
     if (pipeline_) {
         pipeline_->crc_send.reset();
         pipeline_->crc_receive.reset();

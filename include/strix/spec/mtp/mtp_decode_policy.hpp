@@ -59,17 +59,17 @@ enum class MtpGreedyRows : std::uint8_t { automatic, off, required };
 [[nodiscard]] constexpr bool mtp_greedy_rows_refused(MtpGreedyRows mode, bool multi_row_head) noexcept {
     return mode == MtpGreedyRows::required && !multi_row_head;
 }
-// The served cohort verify (HipKnownPrefixWindow::execute_mtp_cohort_chunks) reads every member's argmax from the greedy
-// rows its window attached; the per-row selectors run only on the single-request runner. The cohort is admitted exactly
-// where the window verifier attaches greedy rows (mtp_greedy_rows_attach): the HTTP slot admission and the verifier
-// consult this one predicate, so a head without the multi-row form (a K-quant head such as UD's Q6_K) or
-// STRIX_MTP_GREEDY_ROWS=0 selects the single runner before listen instead of failing a request in execution.
+// The served cohort verify (HipKnownPrefixWindow::execute_mtp_cohort_chunks) reads a member's argmax from the greedy rows
+// its window attached; a member without them (a K-quant head such as UD's Q6_K, or STRIX_MTP_GREEDY_ROWS=0) selects per
+// row from its own logits as its single window does (known_window_cohort_member_admitted). The cohort is therefore
+// admitted wherever the window itself is: only a configuration the verifier refuses (greedy rows required on a head
+// without the multi-row form) is declined, by the HTTP slot admission before listen.
 [[nodiscard]] constexpr bool mtp_cohort_verify_admitted(MtpGreedyRows mode, bool multi_row_head) noexcept {
-    return mtp_greedy_rows_attach(mode, multi_row_head);
+    return !mtp_greedy_rows_refused(mode, multi_row_head);
 }
 inline constexpr std::string_view mtp_cohort_verify_decline =
-    "cohort-verify-greedy-rows: the target head has no multi-row greedy form (K-quant head) or STRIX_MTP_GREEDY_ROWS=0 "
-    "keeps per-row selectors, which only the single-request runner serves";
+    "cohort-verify-greedy-rows: STRIX_MTP_GREEDY_ROWS requires greedy rows and the target head has no multi-row "
+    "greedy form (K-quant head)";
 [[nodiscard]] bool mtp_verify_width_admitted(std::uint32_t rows, std::string_view identity,
     const MtpVerifyWidthProof& proof) noexcept;
 

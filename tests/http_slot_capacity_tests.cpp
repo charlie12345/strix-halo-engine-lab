@@ -202,7 +202,8 @@ int main() {
             for (const char* mode : modes) {
                 set_mode(mode);
                 const bool head_rows = head.virtual_q8 && head.prefetch;
-                const bool verifier = strix::spec::mtp_greedy_rows_attach(strix::spec::mtp_greedy_rows_mode(mode), head_rows);
+                // Per-row members are admitted (pi-servud); only a refused window configuration is declined.
+                const bool verifier = !strix::spec::mtp_greedy_rows_refused(strix::spec::mtp_greedy_rows_mode(mode), head_rows);
                 for (const std::uint32_t batch : {0U, 1U, 8U, 32U})
                     for (const bool explicit_cap : {false, true}) {
                         Options opt;

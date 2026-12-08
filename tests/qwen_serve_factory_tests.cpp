@@ -302,9 +302,9 @@ void check_quick_start(const std::string& root) {
         options.virtual_q8_lm_head = options.prefetch_q8_lm_head = true;
         CHECK(strix::decode_cli::admit_http_batch_slots(options, 16U, false) == 16U);
         CHECK(strix::decode_cli::serve_route_cohort(options));
-        // A K-quant head keeps the single runner on the automatic route, naming the capability.
-        CHECK(strix::decode_cli::admit_http_batch_slots(kquant, 16U, false) == 0U);
-        CHECK(kquant.http_slot_reason == strix::spec::mtp_cohort_verify_decline);
+        // A K-quant head is a cohort as well: its members select per row from their own logits (pi-servud).
+        CHECK(strix::decode_cli::admit_http_batch_slots(kquant, 16U, false) == 16U);
+        CHECK(kquant.http_slot_reason != strix::spec::mtp_cohort_verify_decline);
     }
     // The bare command (no calibration prompt) is refused: the requirement is inherent.
     bool refused = false;

@@ -910,7 +910,6 @@ std::shared_ptr<HipMtpWindowVerifier::CohortPass> HipMtpWindowVerifier::forward_
         p.inputs.reserve(q.rows);p.inputs.push_back(pending);
         for(std::uint32_t r=1;r<q.rows;++r) p.inputs.push_back(q.candidates.empty()?pending:
             q.candidates[std::min<std::size_t>(r-1U,q.candidates.size()-1U)]);
-        require(owner->greedy_replies!=nullptr,strix::spec::mtp_cohort_verify_decline.data());
         members[a]={owner->window.get(),q.session,p.inputs,p.capture,q.active_rows};
         if(q.transaction) {
             require(!sampler && q.verifier->policy_selection_admitted(),"MTP cohort policy route is not serial equivalent");

@@ -30,17 +30,34 @@ struct WireMode {
     std::uint64_t map_fnv = 0;       // the interleaved StageMap::fnv(); 0 for the two-stage form
     std::uint64_t frames = 0;        // seam frames of the agreed prompt plan
     bool fixed_tiles = false;        // the fixed-tile hello (agree_prefill) follows
+    bool handoff = false;            // post-prefill protocol: decode state handoff (true) or prefill-only exit (false)
 
     std::array<std::uint64_t, kWords> words() const noexcept {
-        return {kMagic, static_cast<std::uint64_t>(form), map_fnv, frames, fixed_tiles ? 1ULL : 0ULL, 0ULL};
+        return {kMagic, static_cast<std::uint64_t>(form), map_fnv, frames, fixed_tiles ? 1ULL : 0ULL, handoff ? 1ULL : 0ULL};
     }
+};
+
+// Pipeline admission of a handoff pair, agreed before either rank leaves for solo decode or opens a pipe worker: both
+// ranks take the same pipelined prefix (0: no pipeline, both decode solo on rank 0) and the same post-prefill protocol.
+// Same word count as WireMode, so a rank that skipped this exchange fails on the descriptor tag instead of waiting.
+struct PairAdmission {
+    static constexpr std::uint64_t kMagic = 0x31415050524b5453ULL;  // descriptor tag (version 1)
+    static constexpr std::size_t kWords = WireMode::kWords;
+    bool handoff = false;            // decode follows the prompt (state handoff to rank 0)
+    std::uint64_t prefix = 0;        // pipelined prompt rows; 0 = solo
+    std::uint64_t prompt = 0;        // prompt rows of the request
+
+    std::array<std::uint64_t, kWords> words() const noexcept {
+        return {kMagic, handoff ? 1ULL : 0ULL, prefix, prompt, 0ULL, 0ULL};
+    }
+    bool solo() const noexcept { return handoff && prefix == 0U; }
 };
 
 // Empty when the peer speaks the same protocol, else the first difference in words.
 inline std::string wire_mode_mismatch(const WireMode& mine, std::span<const std::uint64_t, WireMode::kWords> peer) {
     const auto own = mine.words();
     static constexpr std::array<const char*, WireMode::kWords> names{"descriptor tag", "pipe form (1 two-stage, 2 interleaved)",
-        "stage map", "frame count", "fixed-tile contract", "reserved word"};
+        "stage map", "frame count", "fixed-tile contract", "post-prefill protocol (1 state handoff, 0 prefill-only)"};
     for (std::size_t i = 0; i < WireMode::kWords; ++i)
         if (own[i] != peer[i])
             return std::string("pair prefill wire mode differs between the ranks: ") + names[i] + " " +
@@ -55,6 +72,25 @@ void agree_wire_mode(const WireMode& mine, Exchange&& exchange) {
     std::array<std::uint64_t, WireMode::kWords> peer{};
     exchange(std::as_bytes(std::span(own)), std::as_writable_bytes(std::span(peer)));
     if (auto why = wire_mode_mismatch(mine, peer); !why.empty()) throw std::runtime_error(std::move(why));
+}
+
+inline std::string pair_admission_mismatch(const PairAdmission& mine, std::span<const std::uint64_t, PairAdmission::kWords> peer) {
+    const auto own = mine.words();
+    static constexpr std::array<const char*, PairAdmission::kWords> names{"admission tag", "post-prefill protocol (1 state handoff)",
+        "pipelined prefix rows (0 solo)", "prompt rows", "reserved word", "reserved word"};
+    for (std::size_t i = 0; i < PairAdmission::kWords; ++i)
+        if (own[i] != peer[i])
+            return std::string("pair pipeline admission differs between the ranks: ") + names[i] + " " +
+                std::to_string(own[i]) + " here, " + std::to_string(peer[i]) + " on the peer";
+    return {};
+}
+
+template <class Exchange>
+void agree_pair_admission(const PairAdmission& mine, Exchange&& exchange) {
+    const auto own = mine.words();
+    std::array<std::uint64_t, PairAdmission::kWords> peer{};
+    exchange(std::as_bytes(std::span(own)), std::as_writable_bytes(std::span(peer)));
+    if (auto why = pair_admission_mismatch(mine, peer); !why.empty()) throw std::runtime_error(std::move(why));
 }
 
 class SerialAbort {

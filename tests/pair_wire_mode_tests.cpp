@@ -50,6 +50,21 @@ std::array<bool, 2> agree(const strix::pair::WireMode& r0, const strix::pair::Wi
     *hung = what[0] == "hang" || what[1] == "hang";
     return threw;
 }
+
+// Rank 0 and rank 1 each run their own step (admission or wire mode) over one link; {rank 0 threw, rank 1 threw}.
+template <class Step0, class Step1>
+std::array<bool, 2> run_pair(Step0 step0, Step1 step1, bool* hung) {
+    ControlPair link;
+    std::array<bool, 2> threw{};
+    std::array<std::string, 2> what;
+    std::thread peer([&] {
+        try { step1(link.exchange(1U)); } catch (const std::exception& e) { threw[1] = true; what[1] = e.what(); }
+    });
+    try { step0(link.exchange(0U)); } catch (const std::exception& e) { threw[0] = true; what[0] = e.what(); }
+    peer.join();
+    *hung = what[0] == "hang" || what[1] == "hang";
+    return threw;
+}
 } // namespace
 
 int main() {
@@ -80,6 +95,35 @@ int main() {
     const auto peer_words = inter.words();
     expect(strix::pair::wire_mode_mismatch(two, peer_words).find("pipe form") != std::string::npos,
         "the mismatch names the pipe form");
+
+    // Post-prefill protocol: a state handoff on one rank only fails on both ranks before any worker starts.
+    auto handoff = two;
+    handoff.handoff = true;
+    r = agree(handoff, two, &hung);
+    expect(r[0] && r[1] && !hung, "a one-sided handoff request fails on both ranks at the wire-mode exchange");
+    expect(strix::pair::wire_mode_mismatch(handoff, two.words()).find("post-prefill protocol") != std::string::npos,
+        "the mismatch names the post-prefill protocol");
+    r = agree(handoff, handoff, &hung);
+    expect(!r[0] && !r[1] && !hung, "agreed handoff descriptors agree");
+
+    // Pipeline admission of a handoff pair, before the solo exit.
+    using strix::pair::PairAdmission;
+    const auto admit = [](PairAdmission a) {
+        return [a](auto exchange) { strix::pair::agree_pair_admission(a, exchange); };
+    };
+    const PairAdmission piped{true, 4096U, 4200U}, solo{true, 0U, 4200U};
+    expect(!piped.solo() && solo.solo(), "solo means a handoff pair with no pipelined prefix");
+    r = run_pair(admit(piped), admit(piped), &hung);
+    expect(!r[0] && !r[1] && !hung, "equal pipelined admissions agree");
+    r = run_pair(admit(solo), admit(solo), &hung);
+    expect(!r[0] && !r[1] && !hung, "both ranks solo agree (rank 1 may leave)");
+    r = run_pair(admit(piped), admit(solo), &hung);
+    expect(r[0] && r[1] && !hung, "a one-sided solo decision (rank 1 solo) fails on both ranks before rank 1 leaves");
+    r = run_pair(admit(solo), admit(piped), &hung);
+    expect(r[0] && r[1] && !hung, "a one-sided solo decision (rank 0 solo) fails on both ranks");
+    // A rank without handoff skips the admission and reaches the wire-mode exchange: the tags differ on both sides.
+    r = run_pair(admit(piped), [&](auto exchange) { strix::pair::agree_wire_mode(two, exchange); }, &hung);
+    expect(r[0] && r[1] && !hung, "admission against a prefill-only peer's wire mode fails on both ranks");
 
     // SerialAbort: many concurrent callers (worker error, destructor, mux reader); one forward, never two inside.
     for (int round = 0; round < 50; ++round) {

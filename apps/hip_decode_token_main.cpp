@@ -3940,6 +3940,8 @@ static int run_decode_entry(
     std::uint64_t pair_bucket = 0;
     std::optional<strix::qwen_pp::LayerCosts> pair_cost_bucket;
     strix::qwen_pp::PromptRoute pair_prompt_route;
+    // Handoff pairs open their link at admission (below) and keep it for the prompt pipeline.
+    std::unique_ptr<strix::qwen_pp::PairTransport> pair_admitted_link;
     // Pair geometry of the model contract (decoder depth, seam row of hidden x HC streams); Flash Next = 48 x 2560 x 4.
     strix::qwen_pp::PairGeometry pair_geometry;
     if (strix::qwen_pp::pipe_enabled())
@@ -3997,8 +3999,25 @@ static int run_decode_entry(
         if (!options.session_save.empty() && choice.rows && options.tokens.size() % choice.rows)
             throw std::invalid_argument("session save after a two-node prefill requires a prompt length "
                 "that is a multiple of the chunk size");
-        if (strix::qwen_pp::decode_enabled() && !pair_prompt_route.prefix &&
-            ::strix::levers::raw("STRIX_QWEN_PF_PIPE_RANK")[0] == '1') return 0;
+        if (strix::qwen_pp::decode_enabled()) {
+            // Both ranks agree the pipeline admission (pipelined prefix, 0 = solo) and the post-prefill protocol before
+            // either leaves for solo decode or starts a pipe worker: a one-sided solo or handoff decision fails on both
+            // ranks here (a rank without handoff reaches the wire-mode exchange and fails on its descriptor tag).
+            const unsigned admit_rank = ::strix::levers::raw("STRIX_QWEN_PF_PIPE_RANK")[0] == '0' ? 0U : 1U;
+            if (deployment.pair_link)
+                pair_admitted_link = std::make_unique<strix::qwen_pp::PairTransport>(std::move(deployment.pair_link));
+            else
+                pair_admitted_link = std::make_unique<strix::qwen_pp::PairTransport>(admit_rank);
+            const strix::pair::PairAdmission admission{true, static_cast<std::uint64_t>(pair_prompt_route.prefix),
+                static_cast<std::uint64_t>(options.tokens.size())};
+            strix::pair::agree_pair_admission(admission, [&](std::span<const std::byte> out, std::span<std::byte> in) {
+                pair_admitted_link->exchange_control(out, in);
+            });
+            if (admission.solo()) {
+                if (admit_rank == 1U) return 0;
+                pair_admitted_link.reset();
+            }
+        }
         std::fprintf(stderr, "qwen-pair chunk-rows=%u legacy-rows=%u chunk-source=%s cost-bucket=%llu\n",
             choice.rows, pair_legacy_rows, choice.reason, static_cast<unsigned long long>(pair_bucket));
     }
@@ -6544,9 +6563,11 @@ static int run_decode_entry(
                 static_cast<unsigned long long>(pair_bucket), pair_prediction.a * static_cast<double>(options.tokens.size()),
                 pair_prediction.b * static_cast<double>(options.tokens.size()), pair_cost_env ? "compute-only" : "unavailable");
             // Deployment may already have exchanged measured facts and plan IDs on its own link.
-            auto pair_link = deployment.pair_link
-                ? std::make_unique<strix::qwen_pp::PairTransport>(std::move(deployment.pair_link))
-                : std::make_unique<strix::qwen_pp::PairTransport>(pair_rank);
+            auto pair_link = std::move(pair_admitted_link);
+            if (!pair_link)
+                pair_link = deployment.pair_link
+                    ? std::make_unique<strix::qwen_pp::PairTransport>(std::move(deployment.pair_link))
+                    : std::make_unique<strix::qwen_pp::PairTransport>(pair_rank);
             // The cursor's own cold plan fixes the frames: a remainder below T runs as a merged partial block plus
             // tail blocks, so ceil(P / T) frames would leave the producer filling slots the consumer never reads.
             const auto pair_req = [&] {
@@ -6573,10 +6594,11 @@ static int run_decode_entry(
                 throw std::invalid_argument("pair prefill plan has " + std::to_string(pair_plan.serial_rows) +
                     " serial rows in the pipelined " + std::to_string(pair_prompt_size) + "-row prefix (no seam for a serial row; "
                     "the tail owners must cover the remainder on the 16-row grain)");
-            // Both ranks agree on the wire protocol (form, stage map, frame plan, fixed-tile hello) before either starts a
+            // Both ranks agree on the wire protocol (form, stage map, frame plan, fixed-tile hello, handoff) before either starts a
             // pipe worker or the fixed-tile hello: a mismatch fails on both ranks here instead of two different waits.
             strix::pair::agree_wire_mode({pair_stage_map ? strix::pair::WireForm::interleaved : strix::pair::WireForm::two_stage,
-                pair_stage_map ? pair_stage_map->fnv() : 0U, pair_plan.units, options.qwen_pair_fixed_tiles},
+                pair_stage_map ? pair_stage_map->fnv() : 0U, pair_plan.units, options.qwen_pair_fixed_tiles,
+                strix::qwen_pp::decode_enabled()},
                 [&](std::span<const std::byte> out, std::span<std::byte> in) { pair_link->exchange_control(out, in); });
             // Pipe workers, their destructors and the mux reader abort the one link through this serialized adapter.
             strix::pair::SerialAbort pair_abort([&](const std::string& why) { pair_link->abort(why); });

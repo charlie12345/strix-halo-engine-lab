@@ -1182,6 +1182,40 @@ void recurrent_step_kernel(
 #include "ops/recur/gated_delta_step_body.inc"
 }
 
+// Trait `wave` of the same F9 step (ops/recur/gated_delta_lane_tree.hpp): same launch and operands, FP32 state, both key
+// trees in registers plus a residue butterfly instead of the LDS tree and its barriers; bitwise the block form.
+__global__ __launch_bounds__(kRecurrentThreads)
+void recurrent_step_wave_kernel(
+    const float* qkv,
+    const float* beta,
+    const float* gate,
+    float* state_raw,
+    float* core,
+    std::uint32_t key_heads,
+    std::uint32_t value_heads,
+    std::uint32_t head_dim, std::uint32_t* graph_status) {
+    constexpr RecurrentStateType S = RecurrentStateType::f32;
+    const ops::recur::ScalarGate policy{};
+#include "ops/recur/gated_delta_step_wave_body.inc"
+}
+
+// One-row decode step kernel: the wave trait when it applies (FP32 state, head_dim == kRecurrentThreads) and is not
+// selected (qpf2k::gdn_step_wave_enabled: STRIX_GDN_STEP_WAVE, code default, baseline masters), else the block form.
+template <RecurrentStateType S>
+bool gdn_step_wave(std::uint32_t head_dim) {
+    if constexpr (S != RecurrentStateType::f32) {
+        (void)head_dim;
+        return false;
+    } else {
+        return head_dim == kRecurrentThreads && qpf2k::gdn_step_wave_enabled();
+    }
+}
+template <RecurrentStateType S>
+const void* gdn_step_symbol(std::uint32_t head_dim) {
+    return gdn_step_wave<S>(head_dim) ? reinterpret_cast<const void*>(recurrent_step_wave_kernel)
+                                      : reinterpret_cast<const void*>(recurrent_step_kernel<S>);
+}
+
 // Rows of one window in one launch: the retained state tile stays in registers from row to row (the per-row kernel above
 // reads and writes it through memory every row). Row r runs exactly the operations of recurrent_step_kernel on the
 // qkv / beta / gate / core of row r (strides below), in the same order, so the bits equal `rows` separate launches;
@@ -3407,8 +3441,13 @@ void emit_gdn_sequence(const PreparedGdnLaunch& prepared, const HipGdnLauncherCo
         config.recurrent_storage == GdnRecurrentStorage::key_value) {
         with_state_type(config.model.recurrent_state, [&]([[maybe_unused]] auto state_type) {
         constexpr RecurrentStateType S = decltype(state_type)::value;
-        record_gdn_kernel(target.ledger, reinterpret_cast<const void*>(recurrent_step_kernel<S>),
+        record_gdn_kernel(target.ledger, gdn_step_symbol<S>(head_dim),
             dim3(value_heads * tiles), dim3(kRecurrentThreads));
+        if (gdn_step_wave<S>(head_dim))
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, recurrent_step_wave_kernel, dim3(value_heads * tiles), dim3(kRecurrentThreads), 0,
+                target.stream, workspace.qkv, workspace.beta, workspace.gate, reinterpret_cast<float*>(matrix_state.address),
+                workspace.core, key_heads, value_heads, head_dim, target.graph_status);
+        else
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout,
             recurrent_step_kernel<S>,
             dim3(value_heads * tiles),
@@ -6596,7 +6635,7 @@ void validate_island_graph(hipGraph_t graph, const GdnKernelLedger& ledger,
         throw std::runtime_error("GDN island recurrent configuration is not admitted");
     const void* step_symbol = nullptr;
     with_state_type(config.model.recurrent_state, [&]([[maybe_unused]] auto state_type) {
-        step_symbol = reinterpret_cast<const void*>(recurrent_step_kernel<decltype(state_type)::value>);
+        step_symbol = gdn_step_symbol<decltype(state_type)::value>(prepared.head_dim);
     });
     const auto recurrent_symbol = config.recurrent_layout == HipGdnRecurrentLayout::baseline
         ? step_symbol

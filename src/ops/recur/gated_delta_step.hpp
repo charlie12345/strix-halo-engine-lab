@@ -8,6 +8,7 @@
 #include <hip/hip_runtime.h>
 
 #include "attn_core/recurrent_state.hpp"
+#include "ops/recur/gated_delta_lane_tree.hpp"
 #include "ops/recur/gated_delta_policy.hpp"
 #include "strix/recurrent_state_type.hpp"
 
@@ -25,6 +26,15 @@ __global__ __launch_bounds__(kStepThreads) void gated_delta_step_kernel(
     std::uint32_t value_heads, std::uint32_t head_dim, std::uint32_t* graph_status, Policy policy) {
     // graph_status != nullptr: the step is skipped when the graph's sticky status is already set (GDN graph validation).
 #include "ops/recur/gated_delta_step_body.inc"
+}
+
+// Trait `wave` of the same step (gated_delta_lane_tree.hpp): same launch, FP32 state, the two key trees in registers
+// and a residue butterfly instead of the LDS tree; same operations per element in the same order, so the same bits.
+template <RecurrentStateType S, class Policy>
+__global__ __launch_bounds__(kStepThreads) void gated_delta_step_wave_kernel(
+    const float* qkv, const float* beta, const float* gate, float* state_raw, float* core, std::uint32_t key_heads,
+    std::uint32_t value_heads, std::uint32_t head_dim, std::uint32_t* graph_status, Policy policy) {
+#include "ops/recur/gated_delta_step_wave_body.inc"
 }
 
 }  // namespace strix::ops::recur

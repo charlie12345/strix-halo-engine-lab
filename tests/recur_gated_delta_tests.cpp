@@ -6,6 +6,7 @@
 // 2. The zero seed is load-bearing: plain products give a different sign of zero on an all -0 column.
 // 3. ScalarGate equals the GDN transcription (scalar exp gate, plain products, s + k d) under the same host flags.
 // Build: -ffp-contract=off -fno-fast-math (the device binders' contracts are proven by ISA comparison, not here).
+#include "ops/recur/gated_delta_lane_tree.hpp"
 #include "ops/recur/gated_delta_policy.hpp"
 
 #include <cmath>
@@ -263,6 +264,78 @@ void test_policy_host_hooks() {
 
 }  // namespace
 
+// Trait `wave` (gated_delta_lane_tree.hpp): the device lane mapping emulated on the host. Lane p of a column holds keys
+// p + kWaveKeyLanes * j, runs the shared lane_halving, then the residue butterfly (lane p adds lane p ^ h, h = P/2 .. 1).
+float wave_tree(const float* terms_by_key) {
+    float lane[recur::kWaveKeyLanes];
+    for (std::uint32_t p = 0; p < recur::kWaveKeyLanes; ++p) {
+        float slots[recur::kWaveLaneKeys];
+        for (std::uint32_t j = 0; j < recur::kWaveLaneKeys; ++j) slots[j] = terms_by_key[p + recur::kWaveKeyLanes * j];
+        lane[p] = recur::lane_halving<recur::kWaveLaneKeys>(slots);
+    }
+    for (std::uint32_t h = recur::kWaveKeyLanes / 2U; h > 0U; h >>= 1U) {
+        float next[recur::kWaveKeyLanes];
+        for (std::uint32_t p = 0; p < recur::kWaveKeyLanes; ++p) next[p] = lane[p] + lane[p ^ h];
+        for (std::uint32_t p = 0; p < recur::kWaveKeyLanes; ++p) lane[p] = next[p];
+    }
+    for (std::uint32_t p = 1; p < recur::kWaveKeyLanes; ++p) check(bits(lane[p]) == bits(lane[0]), "wave butterfly lanes agree");
+    return lane[0];
+}
+
+template <class Policy>
+void wave_step(const Policy& policy, const float* q, const float* k, const float* v, float beta, const float* gate,
+               std::uint32_t value_head, float* state, float* out) {
+    for (std::uint32_t col = 0; col < kD; ++col) {
+        float s[kD], terms[kD];
+        for (std::uint32_t key = 0; key < kD; ++key) {
+            s[key] = state[static_cast<std::size_t>(key) * kD + col] * policy.decay(gate, value_head, kD, key);
+            terms[key] = policy.lane_term(s[key], k[key]);
+        }
+        const float delta = (v[col] - wave_tree(terms)) * beta;
+        for (std::uint32_t key = 0; key < kD; ++key) {
+            s[key] = policy.update(k[key], delta, s[key]);
+            policy.observe(s[key]);
+            state[static_cast<std::size_t>(key) * kD + col] = s[key];
+            terms[key] = policy.lane_term(s[key], q[key]);
+        }
+        out[col] = wave_tree(terms);
+    }
+}
+
+// The wave trait is the block form's tree: bitwise equal roots for any terms, and bitwise equal chained steps.
+template <class Policy>
+void test_wave_trait_equals_block_tree(const Policy& policy, std::uint64_t seed) {
+    static_assert(recur::kWaveColumns * (recur::kStepThreads / recur::kWaveLanes) == recur::kStepValueTile);
+    static_assert(recur::wave_lane(recur::kWaveKeyLanes - 1U, recur::kWaveColumns - 1U) == recur::kWaveLanes - 1U);
+    static_assert(recur::wave_butterfly_offset(1U) == recur::kWaveColumns);
+    Rng rng{seed};
+    for (int trial = 0; trial < 200; ++trial) {
+        float t[kD], u[kD];
+        const float scale = trial % 3 == 0 ? 1.0e6F : (trial % 3 == 1 ? 1.0F : 1.0e-20F);
+        for (std::uint32_t i = 0; i < kD; ++i) t[i] = u[i] = rng.value(scale);
+        check(bits(wave_tree(t)) == bits(halving(u, kD)), "wave tree root equals the halving tree root");
+    }
+    const std::uint32_t value_heads = 2;
+    std::vector<float> q(kD), k(kD), v(kD), gate(static_cast<std::size_t>(value_heads) * kD);
+    std::vector<float> a(static_cast<std::size_t>(value_heads) * kD * kD), oa(static_cast<std::size_t>(value_heads) * kD),
+        ob(oa.size());
+    for (auto& x : a) x = rng.value(2.0F);
+    std::vector<float> b = a;
+    for (int step = 0; step < 4; ++step) {
+        for (auto* vec : {&q, &k, &v}) for (auto& x : *vec) x = rng.value(1.0F);
+        for (auto& x : gate) x = rng.uniform(-0.5F, 0.0F);
+        const float beta = rng.uniform(0.0F, 1.0F);
+        for (std::uint32_t vh = 0; vh < value_heads; ++vh) {
+            recur::gated_delta_step_ref(policy, q.data(), k.data(), v.data(), beta, gate.data(), vh, kD,
+                                        a.data() + static_cast<std::size_t>(vh) * kD * kD, oa.data() + static_cast<std::size_t>(vh) * kD);
+            wave_step(policy, q.data(), k.data(), v.data(), beta, gate.data(), vh,
+                      b.data() + static_cast<std::size_t>(vh) * kD * kD, ob.data() + static_cast<std::size_t>(vh) * kD);
+        }
+        check(same_bits(a, b), "wave trait state bits equal the block form after a step");
+        check(same_bits(oa, ob), "wave trait output bits equal the block form");
+    }
+}
+
 int main() {
     test_kda_equals_transcription(1, false);
     test_kda_equals_transcription(2, false);
@@ -272,6 +345,8 @@ int main() {
     test_policy_host_hooks();
     test_rows_form(recur::ScalarGate{}, 11);
     test_rows_form(recur::PerKeyChannelGate<recur::DeclaredExp>{}, 12);
+    test_wave_trait_equals_block_tree(recur::ScalarGate{}, 21);
+    test_wave_trait_equals_block_tree(recur::PerKeyChannelGate<recur::DeclaredExp>{}, 22);
     if (failures != 0) return 1;
     std::printf("recur gated_delta policy tests: OK\n");
     return 0;

@@ -605,10 +605,26 @@ __device__ __forceinline__ float shared_q8_legacy_tree_add(float lower, float up
     return result;
 }
 
-template<typename Input,bool Prefetch>
+// HoistChunks=N (N>0, Prefetch only, caller guarantees width==256*N): all N chunks'
+// activation/code/scale loads are issued before the first FMA, so one DRAM round trip
+// covers the row instead of one per chunk. Per-partial FMA order (chunk 0..N-1, same
+// expression load*(scale*code)) and the reduction tree are unchanged: bitwise identical.
+template<typename Input,bool Prefetch,unsigned HoistChunks=0U>
 __device__ __forceinline__ float shared_q8_virtual256_dot(const Input* input,const void* weights,std::uint32_t width,std::uint32_t row){
     const unsigned lane=threadIdx.x&31U;float partial[8]{};
     const auto* blocks=static_cast<const Q8Block*>(weights)+static_cast<std::uint64_t>(row)*(width/32U);
+    if constexpr(Prefetch&&HoistChunks>0U){
+        Input values[HoistChunks][8];std::int8_t codes[HoistChunks][8];float scale[HoistChunks];
+#pragma unroll
+        for(unsigned c=0;c<HoistChunks;++c){const auto feature=static_cast<std::uint32_t>(c*256U+8U*lane);const auto& block=blocks[feature/32U];
+#pragma unroll
+            for(unsigned local=0;local<8;++local){values[c][local]=input[feature+local];codes[c][local]=block.values[feature%32U+local];}
+            scale[c]=__half2float(block.scale);}
+#pragma unroll
+        for(unsigned c=0;c<HoistChunks;++c)
+#pragma unroll
+            for(unsigned local=0;local<8;++local)partial[local]+=load_activation(&values[c][local])*(scale[c]*static_cast<float>(codes[c][local]));
+    }else{
     for(std::uint64_t chunk=0;chunk<width;chunk+=256U){
         if constexpr(Prefetch){const auto base=chunk+8U*lane;if(base<width){const auto feature=static_cast<std::uint32_t>(base);const auto& block=blocks[feature/32U];Input values[8];std::int8_t codes[8];
 #pragma unroll
@@ -620,6 +636,7 @@ __device__ __forceinline__ float shared_q8_virtual256_dot(const Input* input,con
 #pragma unroll
             for(unsigned local=0;local<8;++local){const auto feature=chunk+8U*lane+local;if(feature<width)partial[local]+=load_activation(&input[feature])*load_weight<WeightKind::q8_0>(weights,width,row,static_cast<std::uint32_t>(feature));}
         }
+    }
     }
 #pragma unroll
     for(unsigned distance=16;distance>0;distance/=2){
@@ -640,14 +657,14 @@ __device__ __forceinline__ float shared_q8_virtual256_dot(const Input* input,con
 // the two separate launches (output=gate, output=gate+split=up) would write.
 // The branch is wave-uniform (one row per wave). Probe:
 // hip_shared_fused_gateup_identity_probe (old two-launch R8 vs fused/policy).
-template<typename Input,bool Prefetch,unsigned RowsPerBlock,bool SplitRows=false>
+template<typename Input,bool Prefetch,unsigned RowsPerBlock,bool SplitRows=false,unsigned HoistChunks=0U>
 __global__ void shared_q8_virtual_projection_kernel(const Input* input,const void* weights,std::uint32_t width,std::uint32_t outputs,float* output,const void* weights_hi=nullptr,std::uint32_t split=0U){
     const auto row=static_cast<std::uint32_t>(blockIdx.x)*RowsPerBlock+threadIdx.x/32U;if(row>=outputs)return;
     const void* row_weights=weights;std::uint32_t weight_row=row;
     if constexpr(SplitRows){if(row>=split){row_weights=weights_hi;weight_row=row-split;}}else{(void)weights_hi;(void)split;}
-    const float sum=shared_q8_virtual256_dot<Input,Prefetch>(input,row_weights,width,weight_row);if((threadIdx.x&31U)==0)output[row]=sum;
+    const float sum=shared_q8_virtual256_dot<Input,Prefetch,HoistChunks>(input,row_weights,width,weight_row);if((threadIdx.x&31U)==0)output[row]=sum;
 }
-template<typename Output,bool Prefetch,unsigned RowsPerBlock,bool Paired=false,bool SplitOne=false>
+template<typename Output,bool Prefetch,unsigned RowsPerBlock,bool Paired=false,bool SplitOne=false,unsigned HoistChunks=0U>
 __global__ void shared_q8_virtual_down_kernel(const float* input,const float* shared_gate,const void* weights,std::uint32_t width,std::uint32_t outputs,Output* output){
     const auto store = [=](unsigned row, float sum) {
         // Match the legacy emitted multiply: gate src0, reduction src1.
@@ -668,7 +685,7 @@ __global__ void shared_q8_virtual_down_kernel(const float* input,const float* sh
         }
     } else {
         const auto row=static_cast<std::uint32_t>(blockIdx.x)*RowsPerBlock+threadIdx.x/32U;if(row>=outputs)return;
-        const float sum=shared_q8_virtual256_dot<float,Prefetch>(input,weights,width,row);
+        const float sum=shared_q8_virtual256_dot<float,Prefetch,HoistChunks>(input,weights,width,row);
         if((threadIdx.x&31U)==0) store(row, sum);
     }
 }
@@ -856,16 +873,38 @@ bool shared_q6_r1_down(const float* input, const float* gate, const void* weight
 // STRIX_SHARED_FUSED_GATEUP=0 restores the two R=8 gate/up launches and R=8 down.
 bool shared_fused_gate_up_enabled(){static const bool on=env_flag_default_on("STRIX_SHARED_FUSED_GATEUP");return on;}
 
-template<typename Input,bool SplitRows>
-void launch_virtual_projection_rows(std::uint32_t rows,const Input* input,const void* weights,std::uint32_t width,std::uint32_t outputs,float* output,const void* weights_hi,std::uint32_t split,hipStream_t stream){
+// STRIX_SHARED_Q8_HOIST=0 restores the per-chunk loop (loads inside the chunk loop).
+// Default ON: K=512/2048 rows issue all chunk loads before the first FMA (bitwise identical).
+bool shared_q8_hoist_enabled(){static const bool on=strix::envcfg::flag("STRIX_SHARED_Q8_HOIST",true);return on;}
+template<typename Input,bool SplitRows,unsigned H>
+void launch_virtual_projection_rows_h(std::uint32_t rows,const Input* input,const void* weights,std::uint32_t width,std::uint32_t outputs,float* output,const void* weights_hi,std::uint32_t split,hipStream_t stream){
     const dim3 grid(shared_expert_fused::blocks_for(outputs,rows));
     switch(rows){
-    case 8U: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_projection_kernel<Input,true,8,SplitRows>),grid,dim3(256),0,stream,input,weights,width,outputs,output,weights_hi,split); break;
-    case 4U: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_projection_kernel<Input,true,4,SplitRows>),grid,dim3(128),0,stream,input,weights,width,outputs,output,weights_hi,split); break;
-    case 2U: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_projection_kernel<Input,true,2,SplitRows>),grid,dim3(64),0,stream,input,weights,width,outputs,output,weights_hi,split); break;
+    case 8U: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_projection_kernel<Input,true,8,SplitRows,H>),grid,dim3(256),0,stream,input,weights,width,outputs,output,weights_hi,split); break;
+    case 4U: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_projection_kernel<Input,true,4,SplitRows,H>),grid,dim3(128),0,stream,input,weights,width,outputs,output,weights_hi,split); break;
+    case 2U: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_projection_kernel<Input,true,2,SplitRows,H>),grid,dim3(64),0,stream,input,weights,width,outputs,output,weights_hi,split); break;
     default: throw std::logic_error("shared fused projection rows invalid");
     }
     check_hip(hipGetLastError(),"HIP shared fused gate/up launch");
+}
+template<typename Output,unsigned H>
+void launch_virtual_down_rows_h(std::uint32_t rows,const float* input,const float* gate,const void* weights,std::uint32_t width,std::uint32_t outputs,Output* output,hipStream_t stream){
+    const dim3 grid(shared_expert_fused::blocks_for(outputs,rows));
+    switch(rows){
+    case 8U: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_down_kernel<Output,true,8,false,false,H>),grid,dim3(256),0,stream,input,gate,weights,width,outputs,output); break;
+    case 4U: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_down_kernel<Output,true,4,false,false,H>),grid,dim3(128),0,stream,input,gate,weights,width,outputs,output); break;
+    case 2U: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_down_kernel<Output,true,2,false,false,H>),grid,dim3(64),0,stream,input,gate,weights,width,outputs,output); break;
+    default: throw std::logic_error("shared down rows invalid");
+    }
+    check_hip(hipGetLastError(),"HIP shared prefetch down launch");
+}
+template<typename Input,bool SplitRows>
+void launch_virtual_projection_rows(std::uint32_t rows,const Input* input,const void* weights,std::uint32_t width,std::uint32_t outputs,float* output,const void* weights_hi,std::uint32_t split,hipStream_t stream){
+    if(shared_q8_hoist_enabled()){
+        if(width==2048U){launch_virtual_projection_rows_h<Input,SplitRows,8U>(rows,input,weights,width,outputs,output,weights_hi,split,stream);return;}
+        if(width==512U){launch_virtual_projection_rows_h<Input,SplitRows,2U>(rows,input,weights,width,outputs,output,weights_hi,split,stream);return;}
+    }
+    launch_virtual_projection_rows_h<Input,SplitRows,0U>(rows,input,weights,width,outputs,output,weights_hi,split,stream);
 }
 template<typename Output>
 void launch_virtual_down_rows(std::uint32_t rows,const float* input,const float* gate,const void* weights,std::uint32_t width,std::uint32_t outputs,Output* output,hipStream_t stream,bool allow_candidate=true){
@@ -883,14 +922,11 @@ void launch_virtual_down_rows(std::uint32_t rows,const float* input,const float*
         check_hip(hipGetLastError(),"HIP shared C1 Q8 down launch");
         return;
     }
-    const dim3 grid(shared_expert_fused::blocks_for(outputs,rows));
-    switch(rows){
-    case 8U: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_down_kernel<Output,true,8>),grid,dim3(256),0,stream,input,gate,weights,width,outputs,output); break;
-    case 4U: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_down_kernel<Output,true,4>),grid,dim3(128),0,stream,input,gate,weights,width,outputs,output); break;
-    case 2U: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_down_kernel<Output,true,2>),grid,dim3(64),0,stream,input,gate,weights,width,outputs,output); break;
-    default: throw std::logic_error("shared down rows invalid");
+    if(shared_q8_hoist_enabled()){
+        if(width==512U){launch_virtual_down_rows_h<Output,2U>(rows,input,gate,weights,width,outputs,output,stream);return;}
+        if(width==2048U){launch_virtual_down_rows_h<Output,8U>(rows,input,gate,weights,width,outputs,output,stream);return;}
     }
-    check_hip(hipGetLastError(),"HIP shared prefetch down launch");
+    launch_virtual_down_rows_h<Output,0U>(rows,input,gate,weights,width,outputs,output,stream);
 }
 
 template <typename Input>

@@ -411,8 +411,10 @@ the least-loaded worker. Actual prefix reuse depends on the worker's cache
 admission. Inspect `/router/status` for the worker counters and
 `X-Strix-Replica` for the worker selected per response.
 
-The target-only Qwen pair-prefill CLI can use the shared interleaved map with
-`STRIX_PAIR_STAGE_MAP=auto` or an explicit stage map. The replica router serves
+The target-only Qwen pair-prefill CLI uses the shared cost-model stage map by
+default. `STRIX_PAIR_STAGE_MAP` pins an explicit map of more than two stages.
+A two-stage map must name the resolved cut, and `STRIX_QWEN_PF_PIPE_CUT` sets
+that cut. The replica router serves
 long prompts on its whole-model workers. Pair prefill into a live replica
 slot needs a qualified handoff and a measured end-to-end crossover.
 See [replica launch and checks](../../models/inkling2-mini/README.md#two-nodes-replicas).

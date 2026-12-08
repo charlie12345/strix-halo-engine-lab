@@ -6566,6 +6566,11 @@ static int run_decode_entry(
             std::optional<strix::pair::StageMap> pair_stage_map;
             if (const char* map_text = strix::envcfg::text("STRIX_PAIR_STAGE_MAP"); map_text && *map_text) {
                 auto map = strix::pair::StageMap::parse(map_text, pair_geometry.layers);
+                // A two-stage map is the v = 1 cut: run it only when it is the cut this launch resolved, never
+                // silently replace it by another cut.
+                if (map.stages() == 2U && map.cuts.at(1U).text() != pair_cut_text)
+                    throw std::invalid_argument("STRIX_PAIR_STAGE_MAP " + map.text() + " is a two-stage map whose cut differs from "
+                        "the resolved pair cut " + pair_cut_text + "; set STRIX_QWEN_PF_PIPE_CUT for a v = 1 cut or give more stages");
                 if (map.stages() > 2U) pair_stage_map = std::move(map);
             } else if (!pair_cut_env && !pair_cost_env) {
                 // Default pair form: the shared default_stage_map, v = 3 at 2..4 windows, else v = 1. Measured Qwen4 UD

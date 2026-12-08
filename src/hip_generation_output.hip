@@ -1,6 +1,7 @@
 #include "strix/hip_check.hpp"
 #include "strix/device/hip_completion_wait.hpp"
 #include "strix/hip_generation_output.hpp"
+#include "strix/greedy_reply_contract.hpp"
 #include "strix/hip_argmax_core.hpp"
 #include "strix/spec/mtp/mtp_payload_geometry.hpp"
 #include "strix/hip_setup_quiescence.hpp"
@@ -161,6 +162,11 @@ struct HipGreedyOutput::Impl {
 #endif
             hip_check(hipHostMalloc(reinterpret_cast<void**>(&host_reply), sizeof(Reply)), "allocate greedy pinned result");
             ++counters.pool_allocations;
+            // Poison the retained device reply ONCE with the never-admitted epoch
+            // (greedy_reply_contract.hpp). Later calls need no per-call device poison.
+            *host_reply = greedy_reply::allocation_poison<Reply>(execution_identity);
+            hip_check(hipMemcpy(device_reply, host_reply, sizeof(Reply), hipMemcpyHostToDevice), "poison greedy result");
+            counters.poison_h2d_bytes += sizeof(Reply);
         } catch (...) { cleanup(); throw; }
     }
     void cleanup() noexcept {
@@ -177,7 +183,7 @@ struct HipGreedyOutput::Impl {
     ~Impl() { cleanup(); }
     void admit(const ExecutionBufferAddress& input, std::uint32_t vocab, std::uint64_t epoch) {
         require(!broken && !pending, "GPU greedy owner is failed or already pending");
-        require(vocab == vocabulary && epoch && epoch > last_epoch, "GPU greedy vocabulary/epoch mismatch");
+        require(vocab == vocabulary && greedy_reply::admits_epoch(epoch, last_epoch), "GPU greedy vocabulary/epoch mismatch");
         const auto required = static_cast<std::uint64_t>(vocabulary) * sizeof(float);
         require(input.address && input.address % alignof(float) == 0 && input.bytes == required &&
                 input.allocation_generation == scratch.allocation_generation &&
@@ -204,11 +210,11 @@ struct HipGreedyOutput::Impl {
         pending = true;
         try {
             hip_check(hipPeekAtLastError(), "GPU greedy preexisting HIP error");
-            // Poison the complete device reply before EACH launch. If a stage is
-            // accidentally omitted, stale metadata cannot pass current-call checks.
-            *host_reply = Reply{~epoch, ~position, 0xffffffffU, 0xffffffffU, ~execution_identity};
-            hip_check(hipMemcpyAsync(device_reply, host_reply, sizeof(Reply), hipMemcpyHostToDevice, stream), "poison greedy result");
-            counters.poison_h2d_bytes += sizeof(Reply);
+            // No per-call device poison: the device slot holds either the allocation
+            // poison or an earlier call's reply, and both carry a smaller epoch, so an
+            // omitted stage cannot pass current-call checks (greedy_reply_contract.hpp).
+            // The pinned host copy is poisoned on the host so an omitted readback fails too.
+            *host_reply = greedy_reply::allocation_poison<Reply>(execution_identity);
 #if defined(STRIX_BUILD_GREEDY_OUTPUT_DIAGNOSTIC)
             diagnostic_boundary(HipGreedyOutputDiagnosticFault::after_poison);
 #endif
@@ -218,14 +224,24 @@ struct HipGreedyOutput::Impl {
 #if defined(STRIX_BUILD_GREEDY_OUTPUT_DIAGNOSTIC)
             diagnostic_boundary(HipGreedyOutputDiagnosticFault::after_partials);
 #endif
+#if defined(STRIX_BUILD_GREEDY_OUTPUT_DIAGNOSTIC)
+            if (!consume_fault(HipGreedyOutputDiagnosticFault::skip_finish))
+#endif
+            {
             hipLaunchKernelGGL(greedy_output_finish, dim3(1), dim3(threads), 0, stream,
                                partials, partial_count, device_reply, epoch, position, execution_identity);
             hip_check(hipGetLastError(), "submit greedy finish"); ++counters.reduction_kernel_submissions;
+            }
 #if defined(STRIX_BUILD_GREEDY_OUTPUT_DIAGNOSTIC)
             diagnostic_boundary(HipGreedyOutputDiagnosticFault::after_finish);
 #endif
+#if defined(STRIX_BUILD_GREEDY_OUTPUT_DIAGNOSTIC)
+            if (!consume_fault(HipGreedyOutputDiagnosticFault::skip_readback))
+#endif
+            {
             hip_check(hipMemcpyAsync(host_reply, device_reply, sizeof(Reply), hipMemcpyDeviceToHost, stream), "read greedy result");
             counters.result_d2h_bytes += sizeof(Reply);
+            }
 #if defined(STRIX_BUILD_GREEDY_OUTPUT_DIAGNOSTIC)
             diagnostic_boundary(HipGreedyOutputDiagnosticFault::after_readback);
 #endif
@@ -253,8 +269,7 @@ struct HipGreedyOutput::Impl {
 #endif
             guard->require_original();
             pending = false;
-            require(host_reply->epoch == epoch && host_reply->position == position &&
-                    host_reply->execution_identity == execution_identity, "stale GPU greedy result");
+            require(greedy_reply::current(*host_reply, epoch, position, execution_identity), "stale GPU greedy result");
             require(host_reply->status == 0 && host_reply->token < vocabulary,
                     "GPU greedy logits must all be finite and selection valid");
             ++counters.completed;

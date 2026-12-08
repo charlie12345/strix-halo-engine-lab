@@ -443,7 +443,7 @@ void CohortSession::turn(SessionRuntime& owner) {
                 if (owner_.withdraw) owner_.withdraw(request.id);
                 throw;
             }
-            requests_.emplace(request.id, handle);
+            requests_.emplace(request.id, Admitted{handle, {}});
             const auto prompt_size = static_cast<std::uint64_t>(request.prompt.size());
             request.prefilled = [&owner, handle, prompt_size](std::uint64_t rows) {
                 owner.publish_progress(handle, {GenerationPhase::prefill, rows, 0U, prompt_size});
@@ -526,12 +526,8 @@ void CohortSession::turn(SessionRuntime& owner) {
     auto finished = cohort_.take_finished();
     // Publish before completing the tickets, so a client can immediately poll /stats.
     if (count_routes && !finished.empty()) publish_route_counters(finished.size());
-    for (auto& result : finished) {
-        const auto handle = requests_.at(result.id);
-        const auto& taken = owner.inspect(handle);
-        const auto& job = taken.job;
-        if (owner_.finished) owner_.finished(job, result);
-        GenerationStats stats;
+    const auto build_completion = [&](const GenerationJob& job, const auto& taken, const CohortResult& result,
+                                      GenerationStats& stats) {
         stats.prompt_tokens = job.prompt.size();
         stats.generated_tokens = result.ids.size();
         stats.cycles = result.steps;
@@ -566,9 +562,35 @@ void CohortSession::turn(SessionRuntime& owner) {
             stats.engine_extra.emplace_back("cohort_scheduler", metrics.dump());
         }
         if (owner_.annotate) owner_.annotate(job, result, stats);
-        owner.complete_native(handle, std::move(stats), std::move(result.error));
-        requests_.erase(result.id);
+    };
+    // Every finished request ends exactly once. Its completion is built in isolation: an allocation failure while
+    // building it (stats, metrics, the owner's annotate) ends it with the failure reserved at admission, and a failure of
+    // one request's hooks or completion never skips the later ones; the first such failure is rethrown after the last.
+    std::exception_ptr first_failure;
+    for (auto& result : finished) {
+        const auto admitted = requests_.find(result.id);
+        if (admitted == requests_.end()) throw std::logic_error("cohort result for an unknown request");
+        const auto handle = admitted->second.handle;
+        const auto& taken = owner.inspect(handle);
+        const auto& job = taken.job;
+        try {
+            if (owner_.finished) owner_.finished(job, result);
+        } catch (...) {
+            if (!first_failure) first_failure = std::current_exception();
+        }
+        try {
+            deliver_completion(admitted->second.reserve, [&](GenerationStats& stats, std::string& error) {
+                build_completion(job, taken, result, stats);
+                error = std::move(result.error);
+            }, [&](GenerationStats stats, std::string error) {
+                owner.complete_native(handle, std::move(stats), std::move(error));
+            });
+        } catch (...) {
+            if (!first_failure) first_failure = std::current_exception();
+        }
+        requests_.erase(admitted);
     }
+    if (first_failure) std::rethrow_exception(first_failure);
     if (host_timing_) {
         if (timing && timing->step_start != 0) {
             timing->finished = static_cast<unsigned>(finished.size());

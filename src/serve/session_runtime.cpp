@@ -259,7 +259,11 @@ struct SessionRuntime::Impl {
         l.receipt_done = true;
         if (hooks.receipt && l.handle.valid()) {
             try { hooks.receipt(l.view(), l.stats); }
-            catch (...) { if (error.empty()) error = "session receipt callback failed"; }
+            catch (...) {
+                if (error.empty()) {
+                    try { error = "session receipt callback failed"; } catch (const std::bad_alloc&) {}
+                }
+            }
         }
     }
     // Rows a reply claim may certify, 0 = refuse. The lane must have ended cleanly on the exact committed frontier
@@ -274,7 +278,8 @@ struct SessionRuntime::Impl {
     }
     void finish(Lane& l, std::string error = {}, std::uint64_t resident_rows = 0, const ResidentClaim* claim = nullptr) {
         if (l.done) return;
-        if (error.empty()) error = l.publication_error;
+        // The lane ends here: its publication error moves into the completion (no copy, so no allocation).
+        if (error.empty()) error = std::move(l.publication_error);
         receipt(l, error);
         if (l.handle.valid()) {
             try {
@@ -303,9 +308,13 @@ struct SessionRuntime::Impl {
             catch (...) {
                 // A throwing release leaves physical ownership uncertain. The
                 // store quarantines this generation; never reuse it silently.
+                // The ticket below finishes even when the message cannot be
+                // allocated (the quarantine stands either way).
                 store.invalidate(l.handle);
                 if (l.cache_cleanup) ++turn_failed;
-                else if (error.empty()) error = "session cleanup failed; slot quarantined";
+                else if (error.empty()) {
+                    try { error = "session cleanup failed; slot quarantined"; } catch (const std::bad_alloc&) {}
+                }
             }
         }
         l.done = true;

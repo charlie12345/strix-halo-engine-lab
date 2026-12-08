@@ -31,6 +31,9 @@ unsigned calls = 0, waits = 0, copies = 0, live_streams = 0, streams_created = 0
 unsigned resource_calls=0;
 bool stream_failure=false;
 bool snapshot_shim=false;
+// Destinations of the copies queued since the last successful drain (fixed storage: the shim never allocates here).
+std::array<const void*,256> pending_destinations{};
+std::size_t pending_count=0;
 struct ShimEvent {bool ready=false;};
 std::map<hipStream_t,std::deque<std::function<bool()>>> operations;
 void pump(hipStream_t stream) {
@@ -46,7 +49,7 @@ extern "C" hipError_t hipDeviceSynchronize() { return hipSuccess; }
 extern "C" hipError_t hipStreamSynchronize(hipStream_t stream) {
     ++waits;
     if(snapshot_shim && drain_error==hipSuccess) pump(stream);
-    if (drain_error == hipSuccess) queued = false;
+    if (drain_error == hipSuccess) {queued = false;pending_count=0;}
     return drain_error;
 }
 extern "C" hipError_t hipMemcpyAsync(void* dest, const void* src, std::size_t n, hipMemcpyKind, hipStream_t stream) {
@@ -56,7 +59,10 @@ extern "C" hipError_t hipMemcpyAsync(void* dest, const void* src, std::size_t n,
     if (error != hipSuccess && copy_fail_once) copies_before_failure = UINT_MAX;
     if(snapshot_shim) {
         if(error==hipSuccess) operations[stream].push_back([=] {std::memcpy(dest,src,n);return true;});
-    } else queued=true;
+    } else {
+        queued=true;
+        if(pending_count<pending_destinations.size()) pending_destinations[pending_count++]=dest;
+    }
     return error;
 }
 extern "C" hipError_t hipMalloc(void** p,std::size_t n) {
@@ -88,6 +94,10 @@ extern "C" const char* hipGetErrorString(hipError_t) { return "injected HIP fail
 
 void async_snapshot_tests();
 void named_capture_refusal_tests();
+void publication_allocation_tests();
+void sync_publication_allocation_tests();
+void terminal_completion_allocation_tests();
+void prefix_test_refuse_metadata(strix::PrefixStateCache& cache);
 void batch_snapshot_tests();
 void cancelled_checkpoint_retry_tests();
 void cohort_restore_tests();
@@ -738,6 +748,9 @@ void prefix_dma_tests() {
 
     async_snapshot_tests();
     named_capture_refusal_tests();
+    publication_allocation_tests();
+    sync_publication_allocation_tests();
+    terminal_completion_allocation_tests();
     split_snapshot_tests();
     batch_snapshot_tests();
     cancelled_checkpoint_retry_tests();
@@ -2376,4 +2389,264 @@ void named_capture_refusal_tests() {
             "a stream creation OOM is a named capture refusal");
     }
     operations.clear();snapshot_shim=shim;
+}
+
+// cx-revcache9 HIGH 2 and item 3: the publication of an asynchronous capture after its fence is proven.
+//  - Every host allocation of the reaper fails in turn (N = 0, 1, ...; one-shot): the reaper never throws, the capture
+//    is retired and the global staging slot cleared, the checkpoint is either published or refused by name
+//    (prefix-capture-allocation-failed), and the next capture of the same prompt publishes.
+//  - A budget refusal decided after prompt completion (event still pending then) is named on the request's receipt
+//    that the runner keeps until the completion (request_handle), not only on the snapshot taken at prompt end.
+void publication_allocation_tests() {
+    using namespace strix;
+    using namespace strix::decode_cli;
+    set_prefix_batch_certification_enabled(true);
+    snapshot_shim=true;queued=false;drain_error=copy_error=hipSuccess;allocation_failure=false;copies_before_failure=UINT_MAX;
+    const auto producer=reinterpret_cast<hipStream_t>(2), predictor=reinterpret_cast<hipStream_t>(3);
+    const PrefixCaptureOrder ordered{producer,predictor,predictor};
+    const auto id=sha256_bytes(std::as_bytes(std::span("publication",11)));
+    const std::vector<std::uint32_t> tokens(8,1);
+    std::array<std::byte,8> target{},mtp{}; std::byte fixed{31},held{41};
+    SerialSessionStateLayout layout;layout.layout_identity=1;layout.context_tokens=8;
+    SessionStateMemoryBinding memory;memory.layout_identity=1;
+    QwenTiledPlanConfig config;config.rows=2;config.block={2,QwenPlanOutput::terminal};
+    config.block.execution=1;config.block.kernel=2;config.priming=255;
+    SerialSessionContext session;session.state_layout_identity=1;
+    session.next_position=session.committed_tokens=2;
+    session.arithmetic_lineage=prepare_prefill_chunk_lineage(session.arithmetic_lineage,0,2,1,2,1);
+    const auto make_store=[] {
+        return std::make_shared<PrefixStateCache>(PrefixStateCachePolicy{8192,{},0},[](std::uint64_t n) {
+            return PrefixCacheBuffer{std::shared_ptr<std::byte>(new std::byte[n]{},std::default_delete<std::byte[]>()),n};
+        });
+    };
+    const auto make_adapter=[&](const std::shared_ptr<PrefixStateCache>& store) {
+        auto adapter=std::make_unique<HipPrefixStateCacheSession>(store,id,2,2,ModelContract{},layout,memory);
+        adapter->add_rows(reinterpret_cast<std::uintptr_t>(target.data()),1,0);
+        adapter->add_rows(reinterpret_cast<std::uintptr_t>(mtp.data()),1,1);
+        adapter->add_fixed_device(reinterpret_cast<std::uintptr_t>(&fixed),1);
+        adapter->add_fixed_device(reinterpret_cast<std::uintptr_t>(&held),1,"mtp.held");
+        adapter->set_plan(config,8,true);
+        adapter->attach_capture_pool(true);
+        adapter->set_retention(true);
+        return adapter;
+    };
+    // Prepares, submits and commits one selected capture; its completion event is left pending.
+    const auto submit=[&](HipPrefixStateCacheSession& adapter) {
+        operations.clear();
+        auto d=adapter.try_prepare_capture(session,tokens,producer,true,ordered);
+        require(bool(d),"publication: snapshot prepared");
+        pump(producer);
+        d->submit_predictor(predictor);
+        pump(predictor);
+        d->commit(true);
+        return d;
+    };
+    bool injected=true;
+    for(int n=0;injected;++n) {
+        require(n<10000,"publication: the allocation loop terminates");
+        auto store=make_store();
+        auto adapter=make_adapter(store);
+        auto d=submit(*adapter);
+        pump(d->download);
+        prefix_test_fail_after=n;
+        bool threw=false;
+        try {PrefixAsyncCapture::reap();} catch(...) {threw=true;}
+        injected=prefix_test_fail_after<0;
+        prefix_test_fail_after=-1;
+        const auto refusal=adapter->request().capture_refusal;
+        const bool published=store->counters().inserted==1U;
+        require(!threw,"publication: a host allocation failure after a proven fence never escapes the reaper");
+        require(!PrefixAsyncCapture::slot && store->counters().staging_bytes==0,
+            "publication: a refused publication retires its capture and clears the staging slot");
+        require(published ? refusal.empty() : refusal=="prefix-capture-allocation-failed",
+            "publication: the checkpoint is published or refused by name (prefix-capture-allocation-failed)");
+        d.reset();
+        if(!published) {
+            // Generation continues and the next capture of the same prompt publishes.
+            auto next=make_adapter(store);
+            auto again=submit(*next);
+            pump(again->download);
+            PrefixAsyncCapture::reap();
+            require(store->counters().inserted==1U && next->request().capture_refusal.empty() && !PrefixAsyncCapture::slot,
+                "publication: the capture after a refused publication publishes");
+        }
+    }
+    // Every host allocation of the capture preparation fails in turn: before any snapshot copy is submitted the capture
+    // is refused by name and generation continues; after submission the fail-stop contract applies (in this shim
+    // only its own queue allocates there).
+    injected=true;
+    for(int n=0;injected;++n) {
+        require(n<10000,"prepare: the allocation loop terminates");
+        auto store=make_store();
+        auto adapter=make_adapter(store);
+        operations.clear();
+        decltype(adapter->try_prepare_capture(session,tokens,producer,true,ordered)) d;
+        bool threw=false;
+        prefix_test_fail_after=n;
+        try {d=adapter->try_prepare_capture(session,tokens,producer,true,ordered);} catch(const std::bad_alloc&) {threw=true;}
+        injected=prefix_test_fail_after<0;
+        prefix_test_fail_after=-1;
+        const bool submitted=PrefixAsyncCapture::slot && PrefixAsyncCapture::slot->started;
+        require(!threw || submitted,"prepare: a host allocation failure before submission never escapes the capture");
+        if(threw) {PrefixAsyncCapture::slot.reset();operations.clear();continue;}
+        if(!d) {
+            require(adapter->request().capture_refusal=="prefix-capture-allocation-failed" && !PrefixAsyncCapture::slot,
+                "prepare: an unsubmitted capture refused for host memory is named (prefix-capture-allocation-failed)");
+            continue;
+        }
+        pump(producer);
+        d->submit_predictor(predictor);
+        pump(predictor);
+        d->commit(true);
+        pump(d->download);
+        PrefixAsyncCapture::reap();
+        require(store->counters().inserted==1U && !PrefixAsyncCapture::slot,"prepare: a prepared capture publishes");
+    }
+    {
+        // Late budget refusal: the event is still pending when the prompt completes.
+        auto store=make_store();
+        auto adapter=make_adapter(store);
+        auto d=submit(*adapter);
+        PrefixAsyncCapture::reap();
+        require(bool(PrefixAsyncCapture::slot),"late refusal: the download is still pending at prompt completion");
+        const auto at_prompt_end=adapter->request().capture_refusal;
+        const auto receipt=adapter->request_handle();
+        prefix_test_refuse_metadata(*store);
+        pump(d->download);
+        PrefixAsyncCapture::reap();
+        require(at_prompt_end.empty() && store->counters().inserted==0 && !PrefixAsyncCapture::slot,
+            "late refusal: nothing was refused at prompt end and the publication is refused at the reap");
+        require(receipt && receipt->capture_refusal=="prefix-capture-budget",
+            "late refusal: a budget refusal decided after prompt completion is named on the request's kept receipt");
+    }
+    snapshot_shim=false;operations.clear();
+}
+
+// cx-revcache9 HIGH 1: the terminal path of the private HTTP batch. Two retired requests and one that ran to its end
+// complete through serve::deliver_completion with an adapter shaped like the HTTP one (JSON receipts, numbers, the
+// completion error). Every host allocation from the start of the retirement fails in turn (N = 0, 1, ...; one-shot):
+// each request ends exactly once (its ticket is never lost), every retired request ends as a failure (nonempty error,
+// HTTP 500), the finished request ends with its full receipt or as the reserved failure, and retired lanes stay
+// retired. The ticket model allocates nothing (as the shared native completion).
+void terminal_completion_allocation_tests() {
+    namespace serve=strix::serve;
+    struct Result {std::string finish="length",error;std::string_view capture_refusal;std::uint64_t position=0;bool execution_failed=false;};
+    struct Ticket {unsigned completions=0;serve::GenerationStats stats;std::string error;};
+    struct Lane {
+        bool poisoned=false,retired=false,due=false,active=true;
+        Result result;
+        std::function<void(const Result&)> on_finish;
+        Ticket ticket;
+    };
+    bool injected=true;
+    for(int n=0;injected;++n) {
+        require(n<10000,"terminal: the allocation loop terminates");
+        std::array<Lane,3> lanes{};
+        lanes[0].poisoned=lanes[1].poisoned=true;
+        lanes[2].result.capture_refusal="prefix-capture-budget";
+        lanes[2].result.position=12;
+        for(auto& lane:lanes) {
+            // Admission: the reserve is allocated with the request, before any fault.
+            auto reserve=std::make_shared<serve::ReservedCompletion<serve::GenerationStats>>();
+            lane.on_finish=[&ticket=lane.ticket,reserve](const Result& r) {
+                serve::deliver_completion(*reserve,[&](serve::GenerationStats& stats,std::string& error) {
+                    stats.engine_extra.emplace_back("profile",serve::Json(std::string_view("fast")).dump());
+                    if(!r.capture_refusal.empty())
+                        stats.engine_extra.emplace_back("state_cache_capture_refusal",serve::Json(r.capture_refusal).dump());
+                    stats.engine_extra.push_back({"final_state_position",std::to_string(r.position)});
+                    stats.finish=r.finish;
+                    if(r.finish=="execution_failure") stats.error_status=500;
+                    error=serve::completion_error(stats,r.execution_failed,r.error);
+                },[&ticket](serve::GenerationStats stats,std::string error) {
+                    ++ticket.completions;ticket.stats=std::move(stats);ticket.error=std::move(error);
+                });
+            };
+        }
+        prefix_test_fail_after=n;
+        try {
+            strix::serve::retire_failed_slots(lanes,[](const Lane& l) noexcept {return l.poisoned && !l.retired;},
+                [](Lane& l) noexcept {l.retired=l.due=true;l.active=false;},
+                [](Lane& l) {
+                    if(!l.due) return;
+                    l.due=false;
+                    auto finish=std::move(l.on_finish);
+                    l.on_finish={};
+                    strix::serve::end_failed_request([&l]() noexcept {l.result.execution_failed=true;},
+                        [&l] {
+                            l.result.finish="execution_failure";
+                            l.result.error=std::string("prefix restore: fence indeterminate on a retired lane");
+                        },
+                        [&] {if(finish) finish(l.result);});
+                });
+        } catch(const std::bad_alloc&) {}
+        // The request that ran to its end: its callback is taken out before it runs (finish(Slot&)).
+        {
+            auto finish=std::move(lanes[2].on_finish);
+            lanes[2].on_finish={};
+            try {if(finish) finish(lanes[2].result);} catch(const std::bad_alloc&) {}
+        }
+        injected=prefix_test_fail_after<0;
+        prefix_test_fail_after=-1;
+        for(const auto& lane:lanes) require(lane.ticket.completions==1U && !lane.on_finish,
+            "terminal: every request ends exactly once, whichever allocation fails");
+        for(std::size_t k=0;k<2;++k)
+            require(lanes[k].retired && !lanes[k].ticket.error.empty() && lanes[k].ticket.stats.error_status==500 &&
+                lanes[k].ticket.stats.finish=="execution_failure",
+                "terminal: a retired request always ends as a failure (nonempty error, HTTP 500)");
+        const auto& done=lanes[2].ticket;
+        const bool receipt=std::ranges::any_of(done.stats.engine_extra,[](const auto& e) {
+            return e.first=="state_cache_capture_refusal" && e.second=="\"prefix-capture-budget\"";});
+        require(!lanes[2].retired && (done.error.empty() ? receipt && done.stats.finish=="length" :
+            done.error==serve::unavailable_completion_receipt && done.stats.error_status==500),
+            "terminal: a finished request ends with its named receipt, or as the reserved failure, never without it");
+    }
+}
+
+// A synchronous capture (after_block, certified store) under host allocation failure: every allocation from the start
+// of the capture fails in turn (N = 0, 1, ...; one-shot). Generation never fails, nothing unresolved is freed or
+// quarantined, and the checkpoint is published or refused by name (prefix-capture-allocation-failed).
+void sync_publication_allocation_tests() {
+    using namespace strix;
+    using namespace strix::decode_cli;
+    const auto id=sha256_bytes(std::as_bytes(std::span("sync-publication",16)));
+    SerialSessionStateLayout layout;layout.layout_identity=1;layout.context_tokens=2;
+    SessionStateMemoryBinding memory;memory.layout_identity=1;
+    bool injected=true;
+    for(int n=0;injected;++n) {
+        require(n<10000,"sync publication: the allocation loop terminates");
+        queued=freed_pending=allocation_failure=false;calls=0;drain_error=copy_error=hipSuccess;copies_before_failure=UINT_MAX;
+        pending_count=0;
+        auto store=std::make_shared<PrefixStateCache>(PrefixStateCachePolicy{4096,{},0},[](std::uint64_t bytes) {
+            // Flags a freed buffer only if a queued copy still targets it (a buffer released before its first copy,
+            // for example when its shared_ptr control block cannot be allocated, is no hazard).
+            return PrefixCacheBuffer{std::shared_ptr<std::byte>(new std::byte[bytes?bytes:1]{},[bytes](std::byte* p) {
+                for(std::size_t k=0;k<pending_count;++k) {
+                    const auto* d=static_cast<const std::byte*>(pending_destinations[k]);
+                    if(d>=p && d<p+(bytes?bytes:1)) freed_pending=true;
+                }
+                delete[] p;
+            }),bytes};
+        });
+        HipPrefixStateCacheSession capture(store,id,1,1,ModelContract{},layout,memory);
+        capture.add_rows(1,1,0);capture.add_fixed_device(1,1);
+        SerialSessionContext session;session.next_position=session.committed_tokens=1;session.state_layout_identity=1;
+        const std::vector<std::uint32_t> tokens{1,2};
+        const auto quarantined=PrefixDmaQuarantine::count.load();
+        bool threw=false;
+        prefix_test_fail_after=n;
+        try {capture.after_block(session,tokens);} catch(...) {threw=true;}
+        if(threw || freed_pending || PrefixDmaQuarantine::count.load()!=quarantined) {
+            prefix_test_fail_after=-1;
+            std::cerr<<"sync publication: n="<<n<<" threw="<<threw<<" freed_pending="<<freed_pending<<std::endl;
+        }
+        injected=prefix_test_fail_after<0;
+        prefix_test_fail_after=-1;
+        const auto refusal=capture.request().capture_refusal;
+        const bool published=store->counters().inserted==1U;
+        require(!threw && !freed_pending && PrefixDmaQuarantine::count.load()==quarantined,
+            "sync publication: a host allocation failure never fails generation or frees an unresolved destination");
+        require(published ? refusal.empty() : refusal=="prefix-capture-allocation-failed",
+            "sync publication: the checkpoint is published or refused by name (prefix-capture-allocation-failed)");
+    }
+    queued=false;
 }

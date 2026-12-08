@@ -718,6 +718,9 @@ private:
     void evict_to_budget_locked(std::uint64_t reserve, const PrefixCacheCheckpoint* incoming = nullptr,
         std::span<const std::uint64_t> payloads = {}, std::uint64_t metadata = 0,
         std::string_view protected_name = {});
+    // A checkpoint file that could not be opened: disk_read_failed (counted) while it still exists, an ordinary miss
+    // (none) once it is gone.
+    PrefixLookupMiss unopenable_checkpoint(const std::filesystem::path& path);
     std::shared_ptr<const PrefixCacheCheckpoint> load_from_disk(const ModelContentIdentity& identity,
         const ModelContentIdentity& digest, std::span<const std::uint32_t> tokens, std::uint32_t block_rows,
         PrefixLookupMiss& refused);

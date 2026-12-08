@@ -169,8 +169,10 @@ struct MtpServeResult {
     std::string session_json, cache_refusal;
     // Request-time declines of this request (its receipt's strix.declined; load-time ones stay in the process log).
     std::vector<profile::Decline> declined;
-    // The first selected checkpoint this request did not capture, by name (PrefixStateCacheRequestStats).
-    std::string capture_refusal;
+    // The first selected checkpoint this request did not capture, by name (PrefixStateCacheRequestStats): a view of
+    // the static decline names, so a refusal named late (an asynchronous publication reaped at finish) is copied
+    // into the completion without allocating.
+    std::string_view capture_refusal;
     // Set (allocation-free) before a failed request's error is formatted: a completion with it set is a failure even
     // when `finish` / `error` could not be written (serve::completion_error).
     bool execution_failed = false;
@@ -1583,6 +1585,9 @@ public:
         bool retired = false;    // a failed native owner must never be leased again
         bool retire_due = false; // fenced by retire_fence, its request not yet ended by retire_report
         std::unique_ptr<TiledMtpPrompt> prefill;
+        // The cache receipt of this slot's request (set at prompt completion): an asynchronous capture reaped later
+        // names its refusal there, and finish() forwards it to the completion.
+        std::shared_ptr<const PrefixStateCacheRequestStats> cache_request;
         Slot* waits_for=nullptr;
         serve::PrefixJoinWait join_wait;
         // Shared in-flight prefix directory: this slot's entry while its prompt may serve joins, and the producer
@@ -2065,10 +2070,16 @@ private:
                 throw std::invalid_argument("batched image request key differs from its prompt length");
         } catch (...) {
             if (!options_.http_serve || !request.on_finish) throw;
+            // Marked failed first (allocation-free): the refusal ends its request once even when its text cannot be
+            // formatted (serve::completion_error).
             MtpServeResult result;
-            result.finish = "execution_failure";
-            result.error = exception_message(std::current_exception());
-            request.on_finish(result);
+            result.execution_failed = true;
+            try {
+                result.finish = "execution_failure";
+                result.error = exception_message(std::current_exception());
+            } catch (const std::bad_alloc&) {}
+            const auto finish_request = std::move(request.on_finish);
+            finish_request(result);
             return slots_.size();
         }
         auto& s = **free;
@@ -2507,16 +2518,26 @@ public:
     }
 
     // Snapshot committed frontiers on the engine thread before dropping any slot state.
+    // Every request ends once, as a failure: the mark is allocation-free, its text and verdict are best effort, the
+    // callback is taken out before it runs, and one request's failing completion never skips the next ones (the first
+    // failure is rethrown after the last request).
     void fail_requests(const std::string& error) {
+        std::exception_ptr first;
         for (auto& s : slots_) {
             // Also covers an admission that failed before setting active.
             if (!s->request.on_finish) continue;
-            s->result.finish = "execution_failure";
-            s->result.error = error;
-            if (s->request.constraint) s->result.constraint = s->request.constraint->verdict(s->result.finish);
-            s->request.on_finish(s->result);
+            s->result.execution_failed = true;
+            try {
+                s->result.finish = "execution_failure";
+                s->result.error = error;
+                if (s->request.constraint) s->result.constraint = s->request.constraint->verdict(s->result.finish);
+            } catch (const std::bad_alloc&) {}
+            const auto finish_request = std::move(s->request.on_finish);
             s->request.on_finish = {};
+            try { finish_request(s->result); }
+            catch (...) { if (!first) first = std::current_exception(); }
         }
+        if (first) std::rethrow_exception(first);
     }
 
     // After an engine failure: every active request ends (the caller reports the failure).
@@ -3099,6 +3120,7 @@ private:
             const auto& cache = s.parents->tiled.cache->request();
             s.result.cache_refusal = cache.refusal;
             s.result.capture_refusal = cache.capture_refusal;
+            s.cache_request = s.parents->tiled.cache->request_handle();
             if (cache.rtx_import) s.result.rtx_import_json = rtx_import_receipt(cache);
         }
         if (options_.prefix_cache_contract && !s.result.restored_tokens && s.result.cache_refusal.empty())
@@ -3254,11 +3276,19 @@ private:
         if(s.parents->tiled.cache) s.parents->tiled.cache->end_request();
         growth_decline_.released();
     }
+    // Ends a request that ran to its end. Allocation failures never lose its completion: a constraint verdict that
+    // cannot be built marks the result failed (allocation-free, serve::completion_error), the cache statistics
+    // publication is optional observability, and the callback is taken out before it runs, so a throw from the
+    // completion never ends the request twice. A capture of this request reaped here names a late refusal in its
+    // receipt. Only a device failure of the reaper propagates with the callback still bound (recover_http_step).
     void finish(Slot& s) {
         end_prefix_entries(s);
         release_cache_leases(s);
         s.waits_for=nullptr;s.join_wait={};
-        if(s.request.constraint) s.result.constraint=s.request.constraint->verdict(s.result.finish);
+        if(s.request.constraint) {
+            try { s.result.constraint=s.request.constraint->verdict(s.result.finish); }
+            catch (const std::bad_alloc&) { s.result.execution_failed = true; }
+        }
         s.prefill.reset();s.prefilling=false;
         s.active = false;
         s.greedy.reset();
@@ -3266,10 +3296,15 @@ private:
         s.pending = {};
         ++stats_.finished;
         if(prefix_batch_cert_execution_mode(options_) && !options_.baseline) PrefixAsyncCapture::reap();
-        if (publish_session_stats) publish_session_stats();
-        else if (s.parents->tiled.cache && s.parents->tiled.cache->has_store()) options_.state_cache_stats->publish(prefix_snapshot(s.parents->tiled.cache->store()));
-        if (s.request.on_finish) s.request.on_finish(s.result);
-        s.request={};
+        if (s.cache_request && s.result.capture_refusal.empty()) s.result.capture_refusal = s.cache_request->capture_refusal;
+        s.cache_request.reset();
+        try {
+            if (publish_session_stats) publish_session_stats();
+            else if (s.parents->tiled.cache && s.parents->tiled.cache->has_store()) options_.state_cache_stats->publish(prefix_snapshot(s.parents->tiled.cache->store()));
+        } catch (const std::bad_alloc&) {}
+        auto finish_request = std::move(s.request.on_finish);
+        s.request = {};
+        if (finish_request) finish_request(s.result);
     }
 
     const Options& options_;

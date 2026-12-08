@@ -810,8 +810,10 @@ over is named instead, both on a miss and when a shorter checkpoint wins (the
 request restores less): `prefix-disk-headroom` (the memory guard refused the
 read), `prefix-disk-budget` (the checkpoint's size, read credit or host
 reservation exceeds the current budget, for example a checkpoint persisted under a
-larger quota), `prefix-disk-read-failed` (the files could not be read or did not
-verify) or `prefix-disk-allocation-failed`. The longest refused candidate is named.
+larger quota), `prefix-disk-read-failed` (an existing file could not be opened or
+read, or did not verify) or `prefix-disk-allocation-failed` (host memory for the read).
+A checkpoint file removed between the probe and the read is an ordinary miss. The
+longest refused candidate is named.
 A selected checkpoint the request does not capture is named in its own receipt
 field, `capture_refusal` (HTTP `strix.state_cache_capture_refusal`), first reason
 wins, without replacing the lookup refusal: `prefix-capture-staging-busy`,
@@ -819,7 +821,8 @@ wins, without replacing the lookup refusal: `prefix-capture-staging-busy`,
 `prefix-capture-unfenced` (the next writer cannot be fenced, for example a
 cross-owner boundary that is not an eligible requested boundary),
 `prefix-capture-budget` (also a publication the host budget refuses),
-`prefix-capture-allocation-failed` (pinned, staging, stream or event allocation),
+`prefix-capture-allocation-failed` (pinned, staging, stream or event allocation, or
+host memory for publishing a completed capture),
 `prefix-capture-headroom` (the memory guard refused a synchronous capture
 allocation), `prefix-capture-writer-tripwire` (another writer reached the state
 before the snapshot read it), `prefix-capture-frontier-incomplete` (the target or
@@ -829,6 +832,13 @@ for the boundary). Each name also counts in `certificate_declines`. The names ar
 set without allocating. A capture refusal never fails the request: after a
 proven drain of the capture copies, generation continues without the checkpoint
 and produces the same tokens as with the cache off; only a failed drain is fatal.
+A publication refused after the request's prompt completed (an asynchronous copy
+still in flight then) is named when it is reaped before the completion; one
+reaped after the response counts in `certificate_declines` only. Every HTTP
+request ends exactly once: a completion whose receipt cannot be built (host
+memory) ends with a failure reserved at admission, HTTP 500 with the fixed error
+`execution failure (completion receipt unavailable)`, never as a success without
+its receipt.
 An unselected boundary only prefetches rows, and a boundary already stored loses
 nothing, so their skips are counted and are not refusals. A completed certified snapshot remains
 valid after its producer is cancelled; cancellation of a later unit does not

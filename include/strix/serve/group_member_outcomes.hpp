@@ -1,6 +1,7 @@
 #pragma once
 
 #include <exception>
+#include <new>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -93,6 +94,53 @@ std::string completion_error(Stats& stats, bool failed, std::string error) {
     stats.finish = "execution_failure";
     if (!stats.error_status) stats.error_status = 500;
     return completion_error(true, std::move(error));
+}
+
+// The completion a request ends with when its full completion (stats, receipts, error text) cannot be built, for
+// example on std::bad_alloc while formatting a receipt: an execution failure (HTTP 500) with a fixed nonempty error.
+// It is allocated when the request is admitted, where an allocation failure is an ordinary admission failure, so
+// ending the request later needs no allocation.
+inline constexpr std::string_view unavailable_completion_receipt = "execution failure (completion receipt unavailable)";
+template <class Stats>
+struct ReservedCompletion {
+    Stats stats;
+    std::string error;
+    bool used = false;
+    ReservedCompletion() : error(unavailable_completion_receipt) {
+        stats.finish = "execution_failure";
+        stats.error_status = 500;
+    }
+};
+
+// Ends one request exactly once. `build(stats, error)` (fallible) writes its full completion into default-constructed
+// values; `finish(stats, error)` ends the request. When `build` throws, `finish` receives the reserved failure
+// completion instead, so no allocation failure anywhere inside `build` loses the request or turns it into a success.
+// `finish` is called exactly once per call (the reserve once per request). An allocation failure in `build` is fully
+// handled here; any other exception from `build` is rethrown after the request has ended, and one from `finish`
+// itself (the shared completion) propagates. Returns false when the reserve was delivered.
+template <class Stats, class Build, class Finish>
+bool deliver_completion(ReservedCompletion<Stats>& reserve, Build&& build, Finish&& finish) {
+    std::exception_ptr defect;
+    {
+        Stats stats;
+        std::string error;
+        bool built = false;
+        try {
+            build(stats, error);
+            built = true;
+        } catch (const std::bad_alloc&) {
+        } catch (...) {
+            defect = std::current_exception();
+        }
+        if (built) {
+            finish(std::move(stats), std::move(error));
+            return true;
+        }
+    }
+    reserve.used = true;
+    finish(std::move(reserve.stats), std::move(reserve.error));
+    if (defect) std::rethrow_exception(defect);
+    return false;
 }
 
 }  // namespace strix::serve

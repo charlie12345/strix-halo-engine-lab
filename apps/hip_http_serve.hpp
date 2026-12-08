@@ -622,8 +622,14 @@ inline void warm_up_batch_runner(MtpBatchRunner& runner, const Options& options)
                 request.tool_draft = false;
                 request.ngram_peers = false;
                 request.on_tokens = [](std::span<const std::uint32_t>) { return true; };
-                request.on_finish = [finish](const MtpServeResult& result) {
-                    finish(serve::completion_error(result.execution_failed, result.error));
+                // The fixed failure text is reserved at admission: a warm-up request ends once, as a failure, even when
+                // its own error text cannot be copied (allocation failure).
+                request.on_finish = [finish, reserve=std::make_shared<std::string>(serve::unavailable_completion_receipt)](
+                                        const MtpServeResult& result) {
+                    std::string error;
+                    try { error = serve::completion_error(result.execution_failed, result.error); }
+                    catch (...) { error = std::move(*reserve); }
+                    finish(std::move(error));
                 };
                 (void)runner.admit(std::move(request));
             },
@@ -1022,52 +1028,55 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
                 sampling = "sampling-v1";
             }
             const auto prompt_tokens = job.prompt.size();
+            // Reserved now: a completion whose receipt cannot be built (allocation failure) still ends its ticket once,
+            // as a failure, without allocating (serve::deliver_completion).
+            auto reserve = std::make_shared<serve::ReservedCompletion<serve::GenerationStats>>();
             request.on_finish = [finish=callbacks.finish, prompt_tokens, sampling, sampler=request.sampler,
-                                 profile=options.product_profile](const MtpServeResult& result) {
-                serve::GenerationStats stats;
-                stats.engine_extra.emplace_back("profile", profile.json());
-                add_prefill_stats(stats, result);
-                stats.prompt_tokens = prompt_tokens;
-                stats.cached_tokens = result.restored_tokens;
-                stats.generated_tokens = result.generated_tokens;
-                stats.cycles = result.cycles;
-                stats.proposed = result.proposed;
-                stats.accepted = result.accepted;
-                append_mtp_pool_receipt(stats,result);
-                stats.prefill_ms = result.prompt_ms;
-                stats.decode_ms = result.decode_ms;
-                stats.ngram_rows = result.ngram_rows;
-                stats.ngram_accepted = result.ngram_accepted;
-                stats.tool_rows = result.tool_rows;
-                stats.tool_accepted = result.tool_accepted;
-                stats.source_shadow = result.source_shadow;
-                stats.source_scored = result.source_scored;
-                stats.source_right = result.source_right;
-                stats.frame_cycles = result.frame_cycles;
-                stats.frame_shadow = result.frame_shadow;
-                stats.constraint = result.constraint;
-                if (!result.cache_refusal.empty()) stats.engine_extra.emplace_back("state_cache_refusal", serve::Json(result.cache_refusal).dump());
-                if (!result.capture_refusal.empty())
-                    stats.engine_extra.emplace_back("state_cache_capture_refusal", serve::Json(result.capture_refusal).dump());
-                if (!result.rtx_import_json.empty()) stats.engine_extra.emplace_back("rtx_import", result.rtx_import_json);
-                stats.engine_extra.push_back({"batch_service","{"+batch_service_receipt(result.service)+"}"});
-                stats.engine_extra.push_back({"shared_execution",result.shared_execution.json()});
-                if(!result.final_state_digest.empty()) {
-                    stats.engine_extra.push_back({"final_state_digest","\""+result.final_state_digest+"\""});
-                    if(!result.final_target_state_digest.empty())
-                        stats.engine_extra.push_back({"final_target_state_digest","\""+result.final_target_state_digest+"\""});
-                    if(!result.final_state_components.empty()) stats.engine_extra.push_back({"final_state_components",result.final_state_components});
-                    stats.engine_extra.push_back({"final_state_position",std::to_string(result.final_state_position)});
-                }
-                if(!result.prompt_state_digest.empty()) stats.engine_extra.push_back({"prompt_state_digest","\""+result.prompt_state_digest+"\""});
-                stats.finish = result.finish;
-                stats.sampling = sampling;
-                if (sampler && sampler->rng_digest())
-                    stats.engine_extra.emplace_back("sampling_receipt", serve::job_sampling_receipt(*sampler));
-                if (result.finish == "execution_failure") stats.error_status = 500;
-                // A runner-marked failure is never a success, even when its message could not be formatted.
-                auto error = serve::completion_error(stats, result.execution_failed, result.error);
-                finish(std::move(stats), std::move(error));
+                                 profile=options.product_profile, reserve](const MtpServeResult& result) {
+                serve::deliver_completion(*reserve, [&](serve::GenerationStats& stats, std::string& error) {
+                    stats.engine_extra.emplace_back("profile", profile.json());
+                    add_prefill_stats(stats, result);
+                    stats.prompt_tokens = prompt_tokens;
+                    stats.cached_tokens = result.restored_tokens;
+                    stats.generated_tokens = result.generated_tokens;
+                    stats.cycles = result.cycles;
+                    stats.proposed = result.proposed;
+                    stats.accepted = result.accepted;
+                    append_mtp_pool_receipt(stats,result);
+                    stats.prefill_ms = result.prompt_ms;
+                    stats.decode_ms = result.decode_ms;
+                    stats.ngram_rows = result.ngram_rows;
+                    stats.ngram_accepted = result.ngram_accepted;
+                    stats.tool_rows = result.tool_rows;
+                    stats.tool_accepted = result.tool_accepted;
+                    stats.source_shadow = result.source_shadow;
+                    stats.source_scored = result.source_scored;
+                    stats.source_right = result.source_right;
+                    stats.frame_cycles = result.frame_cycles;
+                    stats.frame_shadow = result.frame_shadow;
+                    stats.constraint = result.constraint;
+                    if (!result.cache_refusal.empty()) stats.engine_extra.emplace_back("state_cache_refusal", serve::Json(result.cache_refusal).dump());
+                    if (!result.capture_refusal.empty())
+                        stats.engine_extra.emplace_back("state_cache_capture_refusal", serve::Json(result.capture_refusal).dump());
+                    if (!result.rtx_import_json.empty()) stats.engine_extra.emplace_back("rtx_import", result.rtx_import_json);
+                    stats.engine_extra.push_back({"batch_service","{"+batch_service_receipt(result.service)+"}"});
+                    stats.engine_extra.push_back({"shared_execution",result.shared_execution.json()});
+                    if(!result.final_state_digest.empty()) {
+                        stats.engine_extra.push_back({"final_state_digest","\""+result.final_state_digest+"\""});
+                        if(!result.final_target_state_digest.empty())
+                            stats.engine_extra.push_back({"final_target_state_digest","\""+result.final_target_state_digest+"\""});
+                        if(!result.final_state_components.empty()) stats.engine_extra.push_back({"final_state_components",result.final_state_components});
+                        stats.engine_extra.push_back({"final_state_position",std::to_string(result.final_state_position)});
+                    }
+                    if(!result.prompt_state_digest.empty()) stats.engine_extra.push_back({"prompt_state_digest","\""+result.prompt_state_digest+"\""});
+                    stats.finish = result.finish;
+                    stats.sampling = sampling;
+                    if (sampler && sampler->rng_digest())
+                        stats.engine_extra.emplace_back("sampling_receipt", serve::job_sampling_receipt(*sampler));
+                    if (result.finish == "execution_failure") stats.error_status = 500;
+                    // A runner-marked failure is never a success, even when its message could not be formatted.
+                    error = serve::completion_error(stats, result.execution_failed, result.error);
+                }, finish);
             };
             callbacks.before_submit();
             submit(std::move(request));

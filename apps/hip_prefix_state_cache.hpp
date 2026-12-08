@@ -340,14 +340,26 @@ struct PrefixAsyncCapture : std::enable_shared_from_this<PrefixAsyncCapture> {
         if(e!=hipSuccess) {d->fatal();slot.reset();check(e,"prefix snapshot completion");}
         if(!d->committed && !d->cancelled && !shutdown) return;
         if(d->committed && !d->cancelled && !d->poisoned) {
-            if(auto chain=d->row_chain.lock()) *chain=d->checkpoint->segments;
-            bool inserted=false;
-            if(d->publish) inserted=d->store->insert(d->checkpoint,&d->reservation);
-            else d->store->record_row_prefetch();
-            if(auto stats=d->request.lock()) {
-                // insert() refuses only for the host budget: the selected checkpoint is not published.
-                if(d->publish && !inserted)
-                    name_prefix_capture_refusal(d->store.get(),stats.get(),PrefixCertificateDecline::prefix_capture_budget);
+            // The fence is proven: a host allocation failure from here on refuses the publication by name and retires
+            // the capture like any other refusal; it never reaches the request (or its peers) as a failure.
+            if(auto chain=d->row_chain.lock()) {
+                // Without memory for the copy the chain is dropped (noexcept): the next capture finds its segments in
+                // the store or copies them again.
+                try {*chain=d->checkpoint->segments;} catch(const std::bad_alloc&) {chain->clear();}
+            }
+            bool inserted=false,allocation_failed=false;
+            try {
+                if(d->publish) inserted=d->store->insert(d->checkpoint,&d->reservation);
+                else d->store->record_row_prefetch();
+            } catch(const std::bad_alloc&) {allocation_failed=true;}
+            catch(const PrefixCacheAllocationFailure&) {allocation_failed=true;}
+            const auto stats=d->request.lock();
+            // insert() refuses only for the host budget, or throws for host memory: the selected checkpoint is not
+            // published. Counted even when its request has ended.
+            if(d->publish && !inserted)
+                name_prefix_capture_refusal(d->store.get(),stats.get(),allocation_failed?
+                    PrefixCertificateDecline::prefix_capture_allocation_failed:PrefixCertificateDecline::prefix_capture_budget);
+            if(stats) {
                 stats->captured_segment_bytes+=d->row_bytes;
                 stats->captured_fixed_bytes+=d->checkpoint->fixed.bytes;
                 if(inserted) ++stats->captured_checkpoints;
@@ -591,6 +603,8 @@ public:
     [[nodiscard]] std::uint64_t row_bytes() const noexcept { return row_bytes_; }
     [[nodiscard]] std::uint64_t fixed_bytes() const noexcept { return fixed_bytes_; }
     [[nodiscard]] const PrefixStateCacheRequestStats& request() const noexcept { return *request_; }
+    // The current request's receipt, kept by a runner until the request's completion (late capture refusals).
+    [[nodiscard]] std::shared_ptr<const PrefixStateCacheRequestStats> request_handle() const noexcept { return request_; }
     [[nodiscard]] PrefixStateCache& store() noexcept { return *store_; }
     // Queue protection over this store with this session's lookup identity, block rows and restore limit
     // (begin_request looks up prompt.size() - 1 rows). Null binding without a store.
@@ -1258,7 +1272,25 @@ private:
         return capture_requested(position) ||
             std::binary_search(publication_marks_->begin(), publication_marks_->end(), position);
     }
+    // Host memory for the capture decision or its descriptors refuses the capture by name while nothing is submitted;
+    // once the snapshot copies are submitted a failure keeps the fail-stop contract (the capture is retained, the
+    // exception propagates).
     Capture prepare_capture(const SerialSessionContext& session, std::span<const std::uint32_t> prompt,
+        hipStream_t producer, bool target_valid, PrefixCaptureOrder order, std::uint64_t covered,
+        std::shared_ptr<const void> target_owner,std::shared_ptr<const void> predictor_owner,const void* owner_tag,
+        bool split_target) {
+        prepare_submitted_=false;
+        try {
+            return prepare_capture_unsubmitted(session,prompt,producer,target_valid,order,covered,std::move(target_owner),
+                std::move(predictor_owner),owner_tag,split_target);
+        } catch(const std::bad_alloc&) {
+            if(prepare_submitted_) throw;
+            store_->record_capture_failure();
+            capture_decline(PrefixCertificateDecline::prefix_capture_allocation_failed);
+            return {};
+        }
+    }
+    Capture prepare_capture_unsubmitted(const SerialSessionContext& session, std::span<const std::uint32_t> prompt,
         hipStream_t producer, bool target_valid, PrefixCaptureOrder order, std::uint64_t covered,
         std::shared_ptr<const void> target_owner,std::shared_ptr<const void> predictor_owner,const void* owner_tag,
         bool split_target) {
@@ -1391,7 +1423,7 @@ private:
             capture_tag_=owner_tag;
             PrefixAsyncCapture::slot=d;
             store_->record_staging(cap,d->bytes,true);
-            d->started=true;
+            d->started=true;prepare_submitted_=true;
             try {
                 d->snapshot(false,producer);
                 // Fence the next owner after the snapshot reads, before any of its writes (it launches later).
@@ -1463,8 +1495,10 @@ public:
     // positions). Captures it when the boundary is selected and not cached yet.
     // `covered` is how far complete T-row blocks can run for this prompt (the prompt length, or one
     // less when the last prompt row must run serially): the last boundary below it is always captured.
+    // Host memory for the capture decision (metadata, certificate) refuses the capture by name before any copy; a legacy
+    // store keeps its contract (the allocation failure propagates).
     void after_block(const SerialSessionContext& session, std::span<const std::uint32_t> prompt,
-        std::uint64_t covered = UINT64_MAX) {
+        std::uint64_t covered = UINT64_MAX) try {
         // An imported state was produced elsewhere: nothing derived from it enters the store under this identity.
         if (policy_selection_ || !store_ || imported_) return;
         const auto position = session.next_position;
@@ -1503,6 +1537,10 @@ public:
         if (!publish_at(position,covered,block_rows_)) return;
         if (!retain_) { store_->record_no_store_skip(); return; }
         capture_sync(session, prompt, position, certified_path_ ? execution_certificate(position) : std::vector<std::uint64_t>{});
+    } catch (const std::bad_alloc&) {
+        if (!store_ || store_->policy().legacy) throw;
+        store_->record_capture_failure();
+        capture_decline(PrefixCertificateDecline::prefix_capture_allocation_failed);
     }
     // The synchronous capture after a completed unit: device fence, the new row segments and the fixed state.
     void capture_sync(const SerialSessionContext& session, std::span<const std::uint32_t> prompt,
@@ -2153,6 +2191,7 @@ private:
     std::shared_ptr<RtxStateImportRegistry> rtx_registry_;
     std::uint64_t rtx_fresh_execution_ = 0, rtx_fresh_compatibility_ = 0;
     std::shared_ptr<PrefixStateCacheRequestStats> request_=fresh_prefix_request_stats();
+    bool prepare_submitted_=false; // prepare_capture: the snapshot copies were submitted (a failure is then fatal)
     std::uint64_t staging_cap_ = 0;
     hipStream_t stream_ = nullptr;
 };

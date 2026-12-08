@@ -2,6 +2,7 @@
 
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/cohort_lane_store.hpp"
+#include "strix/serve/group_member_outcomes.hpp"
 #include "strix/serve/session_runtime.hpp"
 
 #include <chrono>
@@ -153,7 +154,13 @@ private:
     SessionRuntime runtime_;
     struct HostTiming;
     std::unique_ptr<HostTiming> host_timing_;
-    std::map<std::uint64_t, session::KvHandle> requests_;
+    // Each admitted request: its owner handle and the failure completion reserved at admission, which ends it once
+    // without allocating when its completion cannot be built (serve::deliver_completion).
+    struct Admitted {
+        session::KvHandle handle;
+        ReservedCompletion<GenerationStats> reserve;
+    };
+    std::map<std::uint64_t, Admitted> requests_;
     std::uint64_t next_request_ = 0;
     std::chrono::steady_clock::time_point last_idle_{};
     struct SchedulerCounters {

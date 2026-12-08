@@ -17,6 +17,7 @@
 #include <thread>
 #include <atomic>
 #include <array>
+#include <cstdio>
 #include <cstdlib>
 #include <new>
 #include <iterator>
@@ -47,6 +48,11 @@ void operator delete[](void* p,std::size_t) noexcept {::operator delete(p);}
 
 namespace strix {
 struct PrefixStateCacheTestAccess {
+    // A later metadata charge exceeds the remaining allowance, so insert() refuses for budget.
+    static void refuse_metadata(PrefixStateCache& cache) {
+        std::lock_guard lock(cache.mutex_);
+        cache.metadata_allowance_=0;
+    }
     static void decline_while_locked(PrefixStateCache& cache) {
         std::lock_guard lock(cache.mutex_);
         // A recursive store lock hangs this regression; heap allocation throws.
@@ -98,6 +104,8 @@ struct PrefixStateCacheTestAccess {
     }
 };
 }
+// tests/prefix_dma_tests.cpp: the late publication budget refusal.
+void prefix_test_refuse_metadata(strix::PrefixStateCache& cache) {strix::PrefixStateCacheTestAccess::refuse_metadata(cache);}
 
 namespace {
 void require(bool ok, const char* message) {
@@ -635,6 +643,70 @@ int main(int argc, char** argv) {
             require(hit && hit->position == 12 && cache.stats().disk_read_failures == 1, "corrupt checkpoint is skipped");
             require(miss == strix::PrefixLookupMiss::disk_read_failed,
                 "a longer unreadable checkpoint is named when a shorter checkpoint wins");
+        }
+        {
+            // cx-revcache9 item 4: an existing checkpoint that cannot be opened is a named refusal on the direct and the
+            // prepared lookup, also when a shorter checkpoint wins; a checkpoint removed after the probe stays an
+            // ordinary miss.
+            const auto scratch = dir.parent_path() / (dir.filename().string() + "-unopenable");
+            std::filesystem::remove_all(scratch);
+            std::filesystem::copy(dir, scratch, std::filesystem::copy_options::recursive);
+            const auto digests16 = strix::prefix_cache_block_digests(id, tokens, T, 4);
+            const auto path = scratch / ("ckpt-" + strix::model_content_identity_hex(digests16[3]) + ".tmpc");
+            std::filesystem::permissions(path, std::filesystem::perms::none);
+            bool denied = true;
+            if (std::FILE* probe = std::fopen(path.string().c_str(), "rb")) { denied = false; std::fclose(probe); }
+            if (denied) {
+                {
+                    strix::PrefixStateCache cache({1ULL << 20, scratch, 0}, heap);
+                    auto miss = strix::PrefixLookupMiss::none;
+                    const auto hit = cache.find_longest(id, tokens, T, 17, true, {}, {}, &miss);
+                    require(hit && hit->position == 12 && miss == strix::PrefixLookupMiss::disk_read_failed &&
+                        cache.stats().disk_read_failures == 1,
+                        "a longer checkpoint that cannot be opened is named when a shorter checkpoint wins (direct lookup)");
+                }
+                {
+                    strix::PrefixStateCache cache({1ULL << 20, scratch, 0}, heap);
+                    auto miss = strix::PrefixLookupMiss::none;
+                    const auto hit = cache.find_longest(cache.prepare_lookup(id, tokens, T, 17), true, {}, {}, &miss);
+                    require(hit && hit->position == 12 && miss == strix::PrefixLookupMiss::disk_read_failed &&
+                        cache.stats().disk_read_failures == 1,
+                        "a longer checkpoint that cannot be opened is named when a shorter checkpoint wins (prepared lookup)");
+                }
+            } else {
+                std::cout << "prefix cache: unopenable-checkpoint case skipped (this user can still open the file)\n";
+            }
+            std::filesystem::permissions(path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+            {
+                strix::PrefixStateCache cache({1ULL << 20, scratch, 0}, heap);
+                const auto ticket = cache.prepare_lookup(id, tokens, T, 17);
+                std::filesystem::remove(path);
+                auto miss = strix::PrefixLookupMiss::none;
+                const auto hit = cache.find_longest(ticket, true, {}, {}, &miss);
+                require(hit && hit->position == 12 && miss == strix::PrefixLookupMiss::none && cache.stats().disk_read_failures == 0,
+                    "a checkpoint removed after the probe is an ordinary miss");
+            }
+            // Every host allocation of a disk lookup fails in turn (N = 0, 1, ...; one-shot). The lookup returns the full
+            // hit, or a shorter hit / miss named prefix-disk-allocation-failed, or throws std::bad_alloc before any disk
+            // probe (the HIP adapter names it prefix-lookup-failed); a later lookup restores the full checkpoint.
+            bool injected = true;
+            for (int n = 0; injected; ++n) {
+                require(n < 100000, "disk lookup allocation loop terminates");
+                strix::PrefixStateCache cache({1ULL << 20, scratch, 0}, heap);
+                auto miss = strix::PrefixLookupMiss::none;
+                std::shared_ptr<const strix::PrefixCacheCheckpoint> hit;
+                bool threw = false;
+                prefix_test_fail_after = n;
+                try { hit = cache.find_longest(id, tokens, T, 17, true, {}, {}, &miss); } catch (const std::bad_alloc&) { threw = true; }
+                injected = prefix_test_fail_after < 0;
+                prefix_test_fail_after = -1;
+                require(threw || (hit && hit->position == 12 && miss == strix::PrefixLookupMiss::none) ||
+                    (miss == strix::PrefixLookupMiss::disk_allocation_failed && (!hit || hit->position < 12)),
+                    "a disk lookup allocation failure is the full hit, a named refusal or a lookup failure");
+                const auto again = cache.find_longest(id, tokens, T, 17);
+                require(again && again->position == 12, "a lookup after an allocation failure restores the full checkpoint");
+            }
+            std::filesystem::remove_all(scratch);
         }
         {
             // Startup sweep: old temporaries and unreferenced segments go, referenced segments stay.

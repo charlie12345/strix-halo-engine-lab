@@ -3,6 +3,7 @@
 #include "strix/serve/cohort_session_cli.hpp"
 #include "strix/serve/cohort_passes.hpp"
 #include "strix/serve/cohort_host_timing.hpp"
+#include "strix/serve/group_member_outcomes.hpp"
 #include "strix/serve/step_budget.hpp"
 #include "strix/session/checkpoint_io.hpp"
 #include "strix/spec/lane/lane_speculation.hpp"
@@ -15,6 +16,7 @@
 #include <future>
 #include <iostream>
 #include <memory>
+#include <new>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -22,6 +24,27 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+// Test-only allocation fault injection: when cohort_test_fail_after >= 0, the allocation it counts down to throws
+// std::bad_alloc once (0 = the next allocation on this thread).
+thread_local int cohort_test_fail_after = -1;
+void* operator new(std::size_t bytes) {
+    if (cohort_test_fail_after >= 0 && cohort_test_fail_after-- == 0) throw std::bad_alloc();
+    if (auto* p = std::malloc(bytes ? bytes : 1)) return p;
+    throw std::bad_alloc();
+}
+// Out of line, so the compiler does not pair an inlined free() with a visible operator new (mismatched-new-delete).
+#if defined(_MSC_VER)
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+void cohort_test_free(void* p) noexcept { std::free(p); }
+void* operator new[](std::size_t bytes) { return ::operator new(bytes); }
+void operator delete(void* p) noexcept { cohort_test_free(p); }
+void operator delete(void* p, std::size_t) noexcept { ::operator delete(p); }
+void operator delete[](void* p) noexcept { ::operator delete(p); }
+void operator delete[](void* p, std::size_t) noexcept { ::operator delete(p); }
 
 namespace sv = strix::serve;
 namespace ex = strix::exec;
@@ -616,6 +639,48 @@ void exercise_idle_and_annotate() {
         drain_owner(session.runtime(), queue);
         drain(ticket);
         check(called && saw, "annotate did not see the sampling receipt alongside populated stats");
+    }
+}
+
+// Every allocation from a finished request's finished hook on fails in turn (N = 0, 1, ...; one-shot): its stats, the
+// owner's annotate, the shared completion and the ticket. The request ends exactly once, with its full completion or
+// with the failure reserved at admission (HTTP 500, fixed nonempty error), never as a success without its receipt and
+// never lost. An injected failure may escape the step only after the request has ended (later step bookkeeping).
+void exercise_completion_allocation_failures() {
+    for (int n = 0;; ++n) {
+        Backend backend;
+        sv::GenerationQueue queue;
+        sv::CohortConfig config;
+        config.prompt_share = 0.0;
+        config.context_draft = false;
+        sv::CohortSessionHooks hooks;
+        unsigned finished_hooks = 0;
+        hooks.finished = [&](const sv::GenerationJob&, const sv::CohortResult&) {
+            if (finished_hooks++ == 0) cohort_test_fail_after = n;
+        };
+        hooks.annotate = [](const sv::GenerationJob&, const sv::CohortResult&, sv::GenerationStats& stats) {
+            stats.engine_extra.emplace_back("owner_receipt", std::string(48, 'r'));  // an owner receipt that allocates
+        };
+        sv::CohortSession session(queue, backend, config, hooks);
+        const auto ticket = queue.submit(job({3, 4}, 5));
+        bool escaped = false;
+        try { drain_owner(session.runtime(), queue); } catch (const std::bad_alloc&) { escaped = true; }
+        const bool injected = cohort_test_fail_after == -1 && finished_hooks != 0;
+        cohort_test_fail_after = -1;
+        check(finished_hooks == 1U, "completion allocation failure: the request finished once");
+        bool done = false;
+        (void)ticket->wait(std::chrono::milliseconds(0), done, false);
+        check(done, escaped ? "completion allocation failure: an allocation failure escaped before the request ended"
+                            : "completion allocation failure: a finished request's ticket was lost");
+        const auto stats = ticket->stats();
+        const auto error = ticket->error();
+        const bool receipt = std::ranges::any_of(stats.engine_extra, [](const auto& e) { return e.first == "owner_receipt"; });
+        check(error.empty() ? receipt && stats.generated_tokens != 0U
+                            : error == sv::unavailable_completion_receipt && stats.error_status == 500 &&
+                                  stats.finish == "execution_failure",
+              "completion allocation failure: a request ended without its receipt or not as the reserved failure");
+        if (!injected) break;
+        check(n < 10000, "completion allocation failure: the loop did not terminate");
     }
 }
 
@@ -1218,6 +1283,7 @@ int main(int argc, char** argv) {
         exercise_sampling();
         exercise_hooks();
         exercise_idle_and_annotate();
+        exercise_completion_allocation_failures();
         exercise_graph_route_accounting();
         exercise_scheduler();
         exercise_group_capabilities();

@@ -1465,11 +1465,22 @@ bool PrefixStateCache::insert(std::shared_ptr<const PrefixCacheCheckpoint> check
         ++stats_.inserted;
     }
     if (writer_.joinable() && (checkpoint->producer_certificate.empty() || (policy_.certified_disk && !policy_.legacy))) {
+        // The checkpoint is published in the host tier above: without memory to queue it, the disk copy is skipped
+        // (counted as a failed disk write) and the publication stands, so insert() never throws after publishing.
+        bool queued = false;
         {
             std::lock_guard lock(queue_mutex_);
-            queue_.push_back(std::move(checkpoint));
+            try {
+                queue_.push_back(std::move(checkpoint));
+                queued = true;
+            } catch (const std::bad_alloc&) {
+            }
         }
-        queue_cv_.notify_one();
+        if (queued) queue_cv_.notify_one();
+        else {
+            std::lock_guard lock(mutex_);
+            ++stats_.disk_write_failures;
+        }
     }
     return true;
 }
@@ -1527,7 +1538,12 @@ PrefixLookupTicket PrefixStateCache::prepare_ticket(const ModelContentIdentity& 
         try {
             File probe(path, "rb");
             CheckpointHeader candidate;
-            if (!probe.open()) continue;
+            if (!probe.open()) {
+                // An existing file that cannot be opened (permission, I/O): the lookup probes it itself and names the
+                // refusal; a file removed meanwhile stays an ordinary miss there.
+                ticket.disk[k] = PrefixLookupTicket::disk_unknown;
+                continue;
+            }
             probe.read(&candidate, sizeof(candidate));
             if (candidate.reserved <= 1U)
                 ticket.disk[k] = candidate.reserved ? PrefixLookupTicket::disk_certified : PrefixLookupTicket::disk_legacy;
@@ -1637,7 +1653,11 @@ std::shared_ptr<const PrefixCacheCheckpoint> PrefixStateCache::find_longest(cons
             if (known == PrefixLookupTicket::disk_unknown) {
                 File probe(checkpoint_path(policy_.disk_directory, digest), "rb");
                 CheckpointHeader candidate;
-                if (!probe.open()) continue;
+                if (!probe.open()) {
+                    const auto unopenable = unopenable_checkpoint(checkpoint_path(policy_.disk_directory, digest));
+                    if (refused == PrefixLookupMiss::none) refused = unopenable;
+                    continue;
+                }
                 probe.read(&candidate, sizeof(candidate));
                 if (candidate.reserved != (eligible ? 1U : 0U)) continue;
             } else if ((known == PrefixLookupTicket::disk_certified) != static_cast<bool>(eligible)) continue;
@@ -1649,38 +1669,47 @@ std::shared_ptr<const PrefixCacheCheckpoint> PrefixStateCache::find_longest(cons
                 if (eligible && (loaded->producer_certificate.empty() || !eligible(*loaded))) {
                     std::lock_guard lock(mutex_); ++stats_.plan_misses; continue;
                 }
-                {
-                    std::lock_guard lock(mutex_);
-                    // No-store hits protect existing retained groups without creating
-                    // associations or ticking the capture/touch clock.
-                    const auto key = conversation.empty() ?
-                        hex(loaded->segments.empty() ? loaded->digest : loaded->segments.front()->digest) : std::string(conversation);
-                    if (auto group = group_activity_.find(key); group != group_activity_.end()) group->second.reused = true;
-                    ++stats_.disk_hits; stats_.hit_tokens += loaded->position; stats_.restored_tokens += loaded->position;
-                }
-                // Into the host tier without writing it back.
-                if (promote) {
-                    std::lock_guard lock(mutex_);
-                    const auto need = incremental_bytes_locked(*loaded);
-                    if (need <= policy_.host_byte_budget && !entries_.count(loaded->digest)) {
-                        // The returned handle is the directory lease, including its fixed blob.
-                        auto promoted=std::const_pointer_cast<PrefixCacheCheckpoint>(loaded);
-                        if (conversation.size()<=128) promoted->conversation=conversation;
-                        evict_to_budget_locked(need, policy_.retention == PrefixCacheRetention::fair ? promoted.get() : nullptr);
-                        if ((policy_.retention != PrefixCacheRetention::fair || entries_.size()<256) &&
-                            retained_bytes_locked() <= policy_.host_byte_budget - need) {
-                            add_locked(promoted);
-                            auto& entry = entries_.at(promoted->digest);
-                            entry.reuse=1;
-                            for (const auto& key : entry.conversations) group_activity_.at(key).reused=true;
+                // The checkpoint is loaded and verified: the bookkeeping below (group reuse, host promotion) is optional,
+                // and a host allocation failure in it never turns the hit into a miss.
+                try {
+                    {
+                        std::lock_guard lock(mutex_);
+                        ++stats_.disk_hits; stats_.hit_tokens += loaded->position; stats_.restored_tokens += loaded->position;
+                        // No-store hits protect existing retained groups without creating
+                        // associations or ticking the capture/touch clock.
+                        const auto key = conversation.empty() ?
+                            hex(loaded->segments.empty() ? loaded->digest : loaded->segments.front()->digest) : std::string(conversation);
+                        if (auto group = group_activity_.find(key); group != group_activity_.end()) group->second.reused = true;
+                    }
+                    // Into the host tier without writing it back.
+                    if (promote) {
+                        std::lock_guard lock(mutex_);
+                        const auto need = incremental_bytes_locked(*loaded);
+                        if (need <= policy_.host_byte_budget && !entries_.count(loaded->digest)) {
+                            // The returned handle is the directory lease, including its fixed blob.
+                            auto promoted=std::const_pointer_cast<PrefixCacheCheckpoint>(loaded);
+                            if (conversation.size()<=128) promoted->conversation=conversation;
+                            evict_to_budget_locked(need, policy_.retention == PrefixCacheRetention::fair ? promoted.get() : nullptr);
+                            if ((policy_.retention != PrefixCacheRetention::fair || entries_.size()<256) &&
+                                retained_bytes_locked() <= policy_.host_byte_budget - need) {
+                                add_locked(promoted);
+                                auto& entry = entries_.at(promoted->digest);
+                                entry.reuse=1;
+                                for (const auto& key : entry.conversations) group_activity_.at(key).reused=true;
+                            }
                         }
                     }
+                    std::filesystem::last_write_time(checkpoint_path(policy_.disk_directory, digest),
+                        std::filesystem::file_time_type::clock::now(), error);
+                } catch (const std::bad_alloc&) {
                 }
-                std::filesystem::last_write_time(checkpoint_path(policy_.disk_directory, digest),
-                    std::filesystem::file_time_type::clock::now(), error);
                 if (miss) *miss = refused; // a longer stored candidate refused above: the request restores less
                 return loaded;
             }
+        } catch (const std::bad_alloc&) {
+            if (refused == PrefixLookupMiss::none) refused = PrefixLookupMiss::disk_allocation_failed;
+            std::lock_guard lock(mutex_);
+            ++stats_.disk_read_failures;
         } catch (const PrefixCacheAllocationFailure&) {
             if (refused == PrefixLookupMiss::none) refused = PrefixLookupMiss::disk_allocation_failed;
             std::lock_guard lock(mutex_);
@@ -1731,12 +1760,24 @@ std::shared_ptr<const PrefixCacheSegment> PrefixStateCache::load_segment(const M
     return segment;
 }
 
+PrefixLookupMiss PrefixStateCache::unopenable_checkpoint(const std::filesystem::path& path) {
+    std::error_code error;
+    const bool present = std::filesystem::exists(path, error);
+    if (!present && !error) return PrefixLookupMiss::none;  // removed meanwhile (eviction): an ordinary miss
+    std::lock_guard lock(mutex_);
+    ++stats_.disk_read_failures;
+    return PrefixLookupMiss::disk_read_failed;
+}
+
 std::shared_ptr<const PrefixCacheCheckpoint> PrefixStateCache::load_from_disk(const ModelContentIdentity& identity,
     const ModelContentIdentity& digest, std::span<const std::uint32_t> tokens, std::uint32_t block_rows,
     PrefixLookupMiss& refused) {
     const auto start = std::chrono::steady_clock::now();
     File file(checkpoint_path(policy_.disk_directory, digest), "rb", File::Stream::payload);
-    if (!file.open()) return nullptr;
+    if (!file.open()) {
+        refused = unopenable_checkpoint(checkpoint_path(policy_.disk_directory, digest));
+        return nullptr;
+    }
     CheckpointHeader header;
     file.read(&header, sizeof(header));
     if (header.magic != checkpoint_magic || get(header.identity) != identity || get(header.digest) != digest ||

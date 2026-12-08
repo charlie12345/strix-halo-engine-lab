@@ -766,6 +766,36 @@ void drafter_opt_out() {
     }
 }
 
+// Drafter order through the shared route rule: cohort serving keeps table order (qwen4-base first); the single-request
+// serve route (--http-slots 1) and the CLI take qwen4-1207, as the HIP CLI and single-request HTTP route do.
+void drafter_regime() {
+    using strix::MtpDraftRegime;
+    qo::Request cohort, single;
+    single.single_route = true;
+    check(qo::drafter_regime(qo::Entry::serve, cohort) == MtpDraftRegime::served &&
+              qo::drafter_regime(qo::Entry::serve, single) == MtpDraftRegime::single_request &&
+              qo::drafter_regime(qo::Entry::cli, cohort) == MtpDraftRegime::single_request &&
+              qo::drafter_regime(qo::Entry::prefill_service, cohort) == MtpDraftRegime::single_request,
+          "CUDA drafter regime follows the shared route rule");
+    const auto dir = fs::temp_directory_path() / "strix-cuda-qwen-drafter-regime";
+    fs::create_directories(dir / "MTP");
+    for (const auto* name : {"qwen4-base", "qwen4-1207"})
+        std::ofstream(dir / strix::find_mtp_draft_profile(name)->source_path).write("0123456789", 10);
+    const strix::session::MtpTargetShape qwen4{"qwen4exp", 40U, 2048U};
+    const auto pick = [&](qo::Entry entry, const qo::Request& r) {
+        auto candidates = strix::session::mtp_drafter_candidates(dir / "model.gguf", qwen4, nullptr, qo::drafter_regime(entry, r));
+        for (auto& candidate : candidates) candidate.bytes = 10;  // fixture sidecars stand in for the registry sizes
+        const auto found = strix::session::discover_drafter_sidecar(dir / "model.gguf", candidates,
+                                                                    strix::mtp_recommended_draft_profile);
+        return found ? found->name : std::string{};
+    };
+    check(pick(qo::Entry::serve, cohort) == "qwen4-base", "CUDA cohort serving keeps the served pick");
+    check(pick(qo::Entry::serve, single) == "qwen4-1207" && pick(qo::Entry::cli, cohort) == "qwen4-1207",
+          "CUDA single-request serving and the CLI take the single-request pick");
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+}
+
 void fp32_residual_binding() {
     const Env on{{"STRIX_QWEN_DECODE_F32_RESIDUAL", "1"}};
     const Env off{{"STRIX_QWEN_DECODE_F32_RESIDUAL", "0"}};
@@ -833,6 +863,7 @@ int main(int argc, char** argv) {
     }
     fp32_residual_binding();
     drafter_opt_out();
+    drafter_regime();
     try {
         const Args expert={"--expert-arithmetic","gsq-iq3s-a8-dot4-cuda-v1"};
         same_request("explicit GSQ arithmetic",expert);

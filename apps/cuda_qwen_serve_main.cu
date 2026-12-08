@@ -290,6 +290,9 @@ Options parse(int argc, char** argv) {
     }
     if (o.mtp_depth == 0 && request.engine.mtp_sidecar_gguf.empty()) request.no_mtp = true;
     request.auto_mtp = o.mtp_depth != 0U;
+    if (const char* v = ::strix::levers::raw("STRIX_QRTX_COHORT"); v && v[0] == '0') o.http_slots = 1;
+    if (o.http_slots == 0) throw std::invalid_argument("--http-slots must be >= 1");
+    request.single_route = o.http_slots == 1U;  // one request at a time: the single-request drafter order
     const auto resolved = qo::resolve(request, qo::Entry::serve);
     o.engine = resolved.config;
     if (!request.print_effective_config) {
@@ -316,8 +319,6 @@ Options parse(int argc, char** argv) {
     }
     o.engine.residency = strix::residency::finish_cli(residency_cli);  // flags win over STRIX_EXPERT_RESIDENCY / STRIX_VRAM_BUDGET_GIB
     o.print_effective_config = request.print_effective_config;
-    if (const char* v = ::strix::levers::raw("STRIX_QRTX_COHORT"); v && v[0] == '0') o.http_slots = 1;
-    if (o.http_slots == 0) throw std::invalid_argument("--http-slots must be >= 1");
     if (o.generate && (o.prompt_files.empty() || *o.generate == 0U))
         throw std::invalid_argument("--generate requires --prompt-ids and a positive token count");
     if (o.prompt_files.size() > o.max_queue)

@@ -320,7 +320,9 @@ discovery (`http_route_known_single`: `--http-batch 0` in any numeric spelling, 
 fall back to `qwen4-base` when it is the only one; that route also takes the CLI's draft depth. Batched HTTP (auto or
 an explicit cap) fits its route after load: when the served pick's bundle has no 2/4/8-row windows the route is the
 single runner and takes the single-request pick; otherwise, when the two orders name different drafts, a fit of one
-slot keeps a one-slot cohort so route and draft order agree. The effective configuration names the discovered draft.
+slot keeps a one-slot cohort so route and draft order agree. The CUDA serve entry binds the same rule
+(`qwen_options::drafter_regime`): cohort serving keeps table order, and `--http-slots 1` or `STRIX_QRTX_COHORT=0`
+takes the single-request order. The effective configuration names the discovered draft.
 
 Other engines use the same opt-out for their exact drafters (GLM MTP self-speculation, DeepSeek and MiniMax
 DSpark, Gemma4/Nemotron MTP drafter), which were already on by default.

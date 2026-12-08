@@ -79,16 +79,16 @@ inline constexpr Lever table[] = {
      .source = "opt-in FP32 HC streams and FP32 router input in serial decode; FAST gate pending; changes logits",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "fp32-residual-router-v1"}}},
      .omit_builtin_ladder = true},
-    // TURBO default (lossy, measured win): its incumbent grant is in ladder_rows; the loader admits it only on the
-    // route it runs (Qwen4 native Q8_0, eager HIP C1 text decode: the CLI and the single HTTP route http_batch 0; batched
-    // HTTP / MTP cohorts decline the default). An explicit =1 additionally admits the shared HTTP cohort,
-    // where dense projections retain the per-member operand form. FAST waits for gate v2.
-    {.name = "decode_iu4", .env = "STRIX_QWEN_DECODE_IU4", .option = "", .value = {"", "", "", "1"},
-     .builtin = "0", .kind = Kind::bit_changing, .ready = {true, false, true, true},
+    // Opt-in (explicit =1): the TURBO default it had is withdrawn because gate v2 FAILs it in FAST and in TURBO windows
+    // and no promotion band can be sealed without a PASS (tools/strix-gate/promote.py). The loader admits it only on
+    // the route it runs (Qwen4 native Q8_0, eager HIP C1 text decode: the CLI and the single HTTP route http_batch 0);
+    // an explicit =1 additionally admits the shared HTTP cohort, where dense projections retain the per-member operand
+    // form. Measured speed when on (allin56 g30b): plain decode -11 %, MTP -2.2 % decode time.
+    {.name = "decode_iu4", .env = "STRIX_QWEN_DECODE_IU4", .option = "", .value = {},
+     .builtin = "0", .kind = Kind::bit_changing, .ready = {true, false, true, false},
      .runnable = {false, true, false, true}, .target = "load-time IU4 g64 dense decode projections, plain step and windows",
-     .off = "0", .source = "Qwen4 HIP C1 decode: TURBO default (lossy tier, measured win allin56 g30b: plain -11 %, "
-                           "MTP -2.2 %; ids change); gate v2 FAIL recorded (k-gatev2-q4k-l2048-r120: replay KL 0.0435, "
-                           "top-1 0.924, dNLL +0.036) -> FAST stays off",
+     .off = "0", .source = "opt-in Qwen4 HIP C1 decode; gate v2 FAIL in FAST and TURBO (k-gatev2-q4k-l2048-r120: "
+                           "replay KL 0.0435, top-1 0.924, dNLL +0.036 over 3,360 held-out rows, every class fails)",
      // Scoped arm (pi-quality, STRIX_TURBO_ONFLY_GROUPS=gdn_out,shared_expert, all 40 layers, 0.357 GB of copies):
      // FAIL FAST (replay dNLL +0.0188, free KL 0.041) and FAIL TURBO windows (code32-b dNLL +0.124): RTN g64 needs
      // calibration (decode_q4 pack) or rotation, not a narrower scope.
@@ -311,8 +311,6 @@ inline constexpr ::strix::profile::LadderRow ladder_rows[] = {
         "FAST keeps the qualified default HC output WMMA (EXACT now runs the reference output)", "hcout16-v1"),
     ::strix::profile::incumbent_cell("hc_output_wmma", "1", Name::turbo,
         "TURBO includes the FAST HC output WMMA", "hcout16-v1"),
-    ::strix::profile::incumbent_cell("decode_iu4", "1", Name::turbo,
-        "TURBO decode IU4 g64 copies (allin56 g30b: plain -11 %, MTP -2.2 % decode time)", "decode-iu4-g64-mse-canonical-r1-v2"),
     ::strix::profile::incumbent_cell("qsa_budget", "1536", Name::turbo, ::strix::profile::kProvisionalBeforeLadder, "v1"),
     ::strix::profile::incumbent_cell("moe_route_bf16", "1", Name::turbo, ::strix::profile::kProvisionalBeforeLadder, "v1"),
     ::strix::profile::incumbent_cell("gdn_fp16_chunk", "1", Name::turbo, ::strix::profile::kProvisionalBeforeLadder, "v1"),

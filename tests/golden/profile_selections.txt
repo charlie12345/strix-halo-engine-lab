@@ -357,7 +357,6 @@ B qwen-hip turbo ctx=0 cohort_exact_batch=1 s7
 B qwen-hip turbo ctx=0 moe_route_prune=off s4
 B qwen-hip turbo ctx=0 gdn_fp16_chunk=1 s7
 B qwen-hip turbo ctx=0 decode_q6p=0 s4
-B qwen-hip turbo ctx=0 decode_iu4=1 s0
 B qwen-hip turbo ctx=0 decode_q4=0 s4
 B qwen-hip turbo ctx=0 head_q4=0 s4
 B qwen-hip turbo ctx=0 index_proj_wmma=1 s7
@@ -388,7 +387,6 @@ B qwen-hip turbo ctx=1 cohort_exact_batch=1 s7
 B qwen-hip turbo ctx=1 moe_route_prune=off s4
 B qwen-hip turbo ctx=1 gdn_fp16_chunk=1 s0
 B qwen-hip turbo ctx=1 decode_q6p=0 s4
-B qwen-hip turbo ctx=1 decode_iu4=1 s0
 B qwen-hip turbo ctx=1 decode_q4=0 s4
 B qwen-hip turbo ctx=1 head_q4=0 s4
 B qwen-hip turbo ctx=1 index_proj_wmma=1 s7
@@ -419,7 +417,6 @@ B qwen-hip turbo ctx=4096 cohort_exact_batch=1 s7
 B qwen-hip turbo ctx=4096 moe_route_prune=cap9 s0
 B qwen-hip turbo ctx=4096 gdn_fp16_chunk=1 s0
 B qwen-hip turbo ctx=4096 decode_q6p=0 s4
-B qwen-hip turbo ctx=4096 decode_iu4=1 s0
 B qwen-hip turbo ctx=4096 decode_q4=0 s4
 B qwen-hip turbo ctx=4096 head_q4=0 s4
 B qwen-hip turbo ctx=4096 index_proj_wmma=1 s7
@@ -450,7 +447,6 @@ B qwen-hip turbo ctx=8192 cohort_exact_batch=1 s7
 B qwen-hip turbo ctx=8192 moe_route_prune=cap9 s0
 B qwen-hip turbo ctx=8192 gdn_fp16_chunk=1 s0
 B qwen-hip turbo ctx=8192 decode_q6p=0 s4
-B qwen-hip turbo ctx=8192 decode_iu4=1 s0
 B qwen-hip turbo ctx=8192 decode_q4=0 s4
 B qwen-hip turbo ctx=8192 head_q4=0 s4
 B qwen-hip turbo ctx=8192 index_proj_wmma=1 s7
@@ -481,7 +477,6 @@ B qwen-hip turbo ctx=8193 cohort_exact_batch=1 s7
 B qwen-hip turbo ctx=8193 moe_route_prune=cap9 s0
 B qwen-hip turbo ctx=8193 gdn_fp16_chunk=1 s7
 B qwen-hip turbo ctx=8193 decode_q6p=0 s4
-B qwen-hip turbo ctx=8193 decode_iu4=1 s0
 B qwen-hip turbo ctx=8193 decode_q4=0 s4
 B qwen-hip turbo ctx=8193 head_q4=0 s4
 B qwen-hip turbo ctx=8193 index_proj_wmma=1 s7
@@ -512,7 +507,6 @@ B qwen-hip turbo ctx=32768 cohort_exact_batch=1 s7
 B qwen-hip turbo ctx=32768 moe_route_prune=cap9 s0
 B qwen-hip turbo ctx=32768 gdn_fp16_chunk=1 s7
 B qwen-hip turbo ctx=32768 decode_q6p=0 s4
-B qwen-hip turbo ctx=32768 decode_iu4=1 s0
 B qwen-hip turbo ctx=32768 decode_q4=0 s4
 B qwen-hip turbo ctx=32768 head_q4=0 s4
 B qwen-hip turbo ctx=32768 index_proj_wmma=1 s7

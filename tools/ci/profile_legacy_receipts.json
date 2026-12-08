@@ -50,9 +50,9 @@
   },
   "include/strix/qwen_profile_table.hpp": {
     "band": 2,
-    "incumbent": 15,
+    "incumbent": 14,
     "legacy-reference": 0,
-    "unversioned-table-row": 17,
+    "unversioned-table-row": 16,
     "window-band": 0
   },
   "src/gemma4/engine/profile.cpp": {

@@ -193,6 +193,14 @@ inline constexpr Lever table[] = {
      .source = "explicit TURBO candidate; changes logits; gate v2 TURBO and timing pending",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "moe-h32-image-v1"}}},
      .omit_builtin_ladder = true},
+    // Compact BF16 slot dots of the K-quant prompt WMMA envelope (STRIX_QWEN_PROMPT_MOE_WMMA_BF16, alias
+    // STRIX_PREFILL_MOE_KQUANT_BF16); it also forces the envelope on. No column selects it.
+    {.name = "moe_wmma_bf16", .env = "STRIX_QWEN_PROMPT_MOE_WMMA_BF16", .option = "", .value = {},
+     .builtin = "0", .kind = Kind::bit_changing, .ready = {true, false, true, false},
+     .runnable = {false, true, false, true}, .target = "compact BF16 slot dots of the K-quant prompt MoE envelope",
+     .off = "0", .source = "explicit candidate; changes logits; gate v2 and timing pending",
+     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "moe-wmma-bf16-slot-v1"}}},
+     .omit_builtin_ladder = true},
     // Integer W4A4 expert body of the prompt MoE (STRIX_MOE_EXPERT_GEMM=w4a4; fused = the block-scaled fused body).
     // table and incumbent are the shared dispatch's own selections (both the reference here: off = table, builtin = incumbent).
     {.name = "moe_expert_gemm", .env = "STRIX_MOE_EXPERT_GEMM", .option = "", .value = {},

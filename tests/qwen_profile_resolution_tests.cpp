@@ -1,6 +1,7 @@
 #include "../apps/qwen_effective_config.hpp"
 #include "strix/model_description.hpp"
 #include <algorithm>
+#include <cstdlib>
 #include <iostream>
 #include <map>
 #include <string>
@@ -674,7 +675,8 @@ void lossy_switch_class_sweep() {
     // Completeness: every lossy switch of the resolver has a bit-changing row; a value off its reference is refused
     // under EXACT by the shared admission (resolve, environment spelling) and is an unqualified candidate under FAST.
     std::vector<std::string> lossy{"STRIX_MOE_H32_IMAGE", "STRIX_MOE_EXPERT_GEMM", "STRIX_QPF2K_QSA_UNION_CAP",
-        "STRIX_MOE_DECODE_DOT2", "STRIX_QSA_DECODE_SPLIT_K"};
+        "STRIX_MOE_DECODE_DOT2", "STRIX_QSA_DECODE_SPLIT_K", "STRIX_QWEN_PROMPT_MOE_WMMA_BF16",
+        "STRIX_PREFILL_MOE_BF16_CODE", "STRIX_PREFILL_Q8_BF16", "STRIX_PREFILL_HC_DOWN_I8"};
     for (unsigned i = 0; i < strix::kPrefillOptions.size(); ++i)
         if (strix::prefill_option_bit(i) & strix::kPrefillOptionsCandidates) lossy.emplace_back(strix::kPrefillOptions[i].env);
     for (const auto& key : lossy) {
@@ -692,6 +694,40 @@ void lossy_switch_class_sweep() {
             check(refuses(pr::Name::standard, input), "EXACT refuses it under pending admission too");
         }
     }
+}
+// Spellings that switch on a pending bit-changing row without naming it (BF16 code schedules, Q8 BF16 epoch, HC next
+// inject, compact BF16 slot dots in both spellings) are judged at option parsing, the one entry of the CLI and the
+// HTTP server: EXACT and quality refuse them, FAST/TURBO run them only under the pending admission.
+void set_test_env(const char* key, const char* value) {
+#ifdef _WIN32
+    _putenv_s(key, value ? value : "");
+#else
+    if (value) setenv(key, value, 1); else unsetenv(key);
+#endif
+}
+void implied_spelling_pending_admission() {
+    const char* spellings[] = {"STRIX_PREFILL_MOE_BF16_CODE_TILE_128", "STRIX_PREFILL_MOE_BF16_CODE_ACTIVATION",
+        "STRIX_PREFILL_MOE_BF16_CODE_PERSISTENT", "STRIX_PREFILL_Q8_BF16_EPOCH", "STRIX_PREFILL_HC_NEXT_INJECT",
+        "STRIX_QWEN_PROMPT_MOE_WMMA_BF16", "STRIX_PREFILL_MOE_KQUANT_BF16"};
+    unsigned refusals = 0;
+    for (const char* key : spellings)
+        for (const auto* tier : {"exact", "quality", "fast", "turbo"})
+            for (const bool allow : {false, true})
+                {   // one parser serves the CLI and the HTTP server startup (parse_options)
+                    set_test_env(key, "1");
+                    std::vector<std::string> args{"decoder", "model.gguf", "1", "--profile", tier, "--no-mtp"};
+                    if (allow) args.emplace_back("--allow-pending");
+                    bool refused = false;
+                    try { (void)options(args); } catch (const std::invalid_argument&) { refused = true; }
+                    set_test_env(key, nullptr);
+                    const bool exact = std::string_view(tier) == "exact" || std::string_view(tier) == "quality";
+                    if (refused != (exact || !allow))
+                        throw std::runtime_error(std::string(key) + "=1 under " + tier + (allow ? " with" : " without") +
+                                                 " pending admission");
+                    refusals += refused ? 1U : 0U;
+                    ++checks;
+                }
+    check(refusals > 0, "the implied spellings are refused somewhere");
 }
 // Every candidate bit of the prefill identity registry (outside kPrefillOptionsReady), with every value its profile
 // row declares, on both startup entry points (CLI and HTTP server options through the one prefill initializer): a
@@ -863,6 +899,7 @@ int main(int argc,char** argv) try {
     prefill_candidate_pending_admission();
     qsa_union_cap_admission();
     lossy_switch_class_sweep();
+    implied_spelling_pending_admission();
     startup_environment_carries_admission_inputs();
     dense_a8_reference_routes();
     numerical_profile_tier_override();

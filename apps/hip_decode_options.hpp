@@ -5090,6 +5090,23 @@ inline Options parse_options(
         strix::envcfg::flag("STRIX_PREFILL_MOE_KQUANT_BF16", false, strix::EnvFlagMatch::exact);
     options.capability_prompt_tail_mask32_request =
         strix::envcfg::flag("STRIX_PREFILL_TAIL_MASK32", false, strix::EnvFlagMatch::exact);
+    {   // Spellings that turn on a pending bit-changing row without naming it pass that row's shared explicit admission
+        // (EXACT refuses; FAST/TURBO need --allow-pending unless the row's cell admits it): the BF16 code schedule
+        // switches (moe_bf16_code), the Q8 BF16 epoch (q8_bf16), the HC next-layer inject that implies the Q8 x A8 HC
+        // down (hc_down_i8) and the compact BF16 slot dots in either spelling (moe_wmma_bf16).
+        namespace qp = strix::qwen::profile;
+        const char* pending = strix::envcfg::lookup_unrecorded("STRIX_QWEN_PROFILE_ALLOW_PENDING");
+        const bool allow = options.product_profile_inputs.allow_pending || (pending && std::string_view(pending) == "1");
+        const auto tier = admission_tier(options);
+        if (options.prompt_moe_bf16_code_schedule_request && options.prompt_moe_bf16_code_request != false)
+            qp::require_explicit_admission(tier, "moe_bf16_code", "1", allow, options.product_profile_inputs);
+        if (options.capability_prompt_q8_bf16_epoch_request && options.capability_prompt_q8_bf16_request != false)
+            qp::require_explicit_admission(tier, "q8_bf16", "1", allow, options.product_profile_inputs);
+        if (options.capability_prompt_hc_next_inject_request && options.capability_prompt_hc_down_i8_request != false)
+            qp::require_explicit_admission(tier, "hc_down_i8", "1", allow, options.product_profile_inputs);
+        if (options.prompt_moe_wmma_bf16_request)
+            qp::require_explicit_admission(tier, "moe_wmma_bf16", "1", allow, options.product_profile_inputs);
+    }
     // EXACT stays exact by construction: the explicit A8 set under --profile exact/quality is refused here, once.
     qwen_lever::check_switch_tier(options.lever_capability, lever_tier(options.product_profile.profile));
     return options;
@@ -5350,6 +5367,13 @@ inline OptimizationProfileResolution resolve_capability_profile(
         result.prompt_capability_receipt += resolve_prompt_moe_w4a4(options, manifest, options.prompt_moe_wmma, "no-wmma-prompt-moe");
         options.capability_prompt_f16 = 0;
         options.capability_prompt_f16_receipt.clear();
+        // An explicit FP16 prompt on FAST is qualified only with the model's gate v2 prompt receipt (fast_gate); without
+        // it the arithmetic is an unqualified candidate and runs only under the shared pending admission.
+        if (options.capability_prompt_f16_request == true && tier == qwen_lever::Tier::fast && !fast_gate &&
+            !pending_allowed)
+            throw std::invalid_argument("STRIX_QWEN_CAPABILITY_PROMPT_F16=1 on --profile fast without this model's gate v2 "
+                "prompt receipt is an unqualified candidate; it runs only under --allow-pending "
+                "(STRIX_QWEN_PROFILE_ALLOW_PENDING=1)");
         const bool q8_bf16_requested = qwen_lever::prompt_q8_bf16_requested(options.capability_prompt_q8_bf16_request,
             tier, options.capability_prompt_q8_bf16_epoch_request);
         const bool q8_bf16 = !prefill_master_off && q8_bf16_requested &&

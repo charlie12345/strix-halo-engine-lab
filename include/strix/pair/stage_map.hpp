@@ -170,6 +170,7 @@ struct StageCostModel {
     const auto layers = static_cast<std::uint32_t>(model.layers.size());
     if (map.layers() != layers || map.world < 2U || map.stages() % map.world != 0U)
         throw std::invalid_argument("pair stage cost: the map and the cost model differ in layers");
+    map.validate(layers);  // a directly built map: span and ascending cuts before the prefix sums index by them
     if (rows == 0U || chunk == 0U) throw std::invalid_argument("pair stage cost: empty prompt or window");
     // Prefix sums in half-layer units: a stage [a, b) costs row_ms[b] - row_ms[a] per row, pair_ms[b] - pair_ms[a] per pair.
     std::vector<double> row_ms(2U * layers + 1U, 0.0), pair_ms(2U * layers + 1U, 0.0);
@@ -251,11 +252,26 @@ template <class Legal>
         for (std::uint32_t l = 0; l < layers; ++l)
             weight[l] = (model.layers[l].ms_per_row + model.layers[l].ms_per_pair * past) * window;
         auto seed = balance_map(weight, model.tail_ms, v, std::function<bool(std::uint32_t)>(legal), world);
-        for (std::uint32_t k = 0; k < stages; ++k)
-            if (seed.cuts[k + 1U].layer < seed.cuts[k].layer + least) { seed = uniform_stage_map(layers, v, world); break; }
         for (std::uint32_t k = 0; k <= stages; ++k) cuts[k] = seed.cuts[k].layer;
-        for (std::uint32_t k = 1; k < stages; ++k)
-            if (!legal(cuts[k])) throw std::invalid_argument("pair stage map: no legal seed for the cost descent");
+        bool feasible = true;
+        for (std::uint32_t k = 1; k <= stages; ++k)
+            feasible = feasible && cuts[k] >= cuts[k - 1U] + least && (k == stages || ways[k][cuts[k]] > 0.0);
+        if (!feasible) {
+            // The balance seed leaves a stage under `min_layers` or uses an illegal cut: take, cut by cut, the legal
+            // layer nearest the uniform target from which the remaining stages still complete (ways > 0). Equals the
+            // uniform cuts whenever those are legal; never refuses a shape that has a legal map (ways[0][0] > 0).
+            const auto uniform = uniform_stage_map(layers, v, world);
+            for (std::uint32_t k = 1; k < stages; ++k) {
+                const std::uint32_t target = uniform.cuts[k].layer;
+                std::uint32_t pick = 0U;
+                for (std::uint32_t f = cuts[k - 1U] + least; f + least * (stages - k) <= layers; ++f)
+                    if (ways[k][f] > 0.0 && (pick == 0U || (f > target ? f - target : target - f) <
+                                                           (pick > target ? pick - target : target - pick)))
+                        pick = f;
+                if (pick == 0U) throw std::logic_error("pair stage map: feasible seed construction failed");
+                cuts[k] = pick;
+            }
+        }
         offer(cuts);
         for (bool improved = true; improved;) {
             improved = false;
@@ -454,6 +470,9 @@ public:
         return frame;
     }
     void release_out(std::uint64_t chunk, std::uint32_t boundary) {
+        // Only an acquired frame is released: a release without acquire_out would publish a slot the engine never
+        // filled under the next sequence number.
+        if (!held_out_) throw std::logic_error("pair stage seam: release of an output frame that was not acquired");
         out_->release(advance(chunk, boundary, rank_, next_out_));
         held_out_ = false;
     }
@@ -511,6 +530,10 @@ public:
     void finish() {
         if (poisoned_) throw std::logic_error("pair stage seam: an input frame was abandoned by an exception");
         if (held_in_ || held_out_) throw std::logic_error("pair stage seam: finish with a frame still held");
+        // Waiting for the closing acknowledgements of frames this rank never sent (or for inputs it never consumed)
+        // has no traffic that could end it: refuse an incomplete order instead of waiting.
+        if ((out_ && next_out_ != count(rank_)) || (in_ && next_in_ != count(incoming_rank())))
+            throw std::logic_error("pair stage seam: finish before every frame of the shared stage order was sent and consumed");
         if (out_) out_->finish(count(rank_));
         if (in_) in_->finish(count(incoming_rank()));
     }

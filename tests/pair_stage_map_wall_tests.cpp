@@ -116,6 +116,21 @@ int main() try {
         catch (const std::invalid_argument&) { refused = true; }
         expect(refused, "6 stages of >= 6 layers in 16 layers: refused");
     }
+    {   // 5. Descent seed: when the balance seed breaks min_layers and the uniform cuts are illegal, the seed is the
+        // feasible legal map nearest the uniform cuts (20 layers, v = 2, min 4, legal {1, 4, 8, 12}, budget 0).
+        const auto model = flat_model(20U, 0.0, 0.0);
+        const auto legal = [](std::uint32_t layer) { return layer == 1U || layer == 4U || layer == 8U || layer == 12U; };
+        const auto map = balance_map_wall(model, 8192U, 1024U, 2U, legal, 4U, 2U, 0U);
+        expect(map.text() == StageMap::parse("0,4,8,12,20", 20U).text(), "feasible legal seed instead of a refusal");
+        // A directly built map is validated before the cost prefix sums index by its cuts.
+        StageMap direct;
+        direct.world = 2U;
+        direct.cuts = {StageCut(0U), StageCut(12U), StageCut(6U), StageCut(16U), StageCut(20U)};
+        bool refused = false;
+        try { (void)stage_map_wall_ms(direct, model, 8192U, 1024U); }
+        catch (const std::invalid_argument&) { refused = true; }
+        expect(refused, "descending cuts refused by the cost estimator");
+    }
     if (failures) { std::fprintf(stderr, "%d failure(s)\n", failures); return 1; }
     std::printf("pair stage map wall tests: PASS\n");
     return 0;

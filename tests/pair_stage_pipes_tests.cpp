@@ -308,6 +308,19 @@ int main() try {
         require(threw && pipes.sequence(1U, 2U) == 5U && pipes.count(0U) == 8U && pipes.count(1U) == 4U, "order enforced");
         f.abort(); r.abort();
     }
+    {  // A release without its acquire, and finish() before the shared order completed (no frame held, no traffic
+       // that could end a wait), fail at once with their cause instead of publishing or waiting.
+        const auto map = StageMap::parse("0,12,24,36,48", 48U);
+        Channel f, r;
+        strix::pair::StagePipes pipes(0U, map, 4U, f.end(0U), r.end(0U), options());
+        std::string what;
+        try { pipes.release_out(0U, 0U); } catch (const std::logic_error& e) { what = e.what(); }
+        require(what.find("not acquired") != std::string::npos, "release without acquire refused");
+        what.clear();
+        try { pipes.finish(); } catch (const std::logic_error& e) { what = e.what(); }
+        require(what.find("finish before every frame") != std::string::npos, "finish of an incomplete order refused");
+        f.abort(); r.abort();
+    }
     std::puts("PASS: pair interleaved stage pipes");
     return 0;
 } catch (const std::exception& error) { std::fprintf(stderr, "FAIL: %s\n", error.what()); return 1; }

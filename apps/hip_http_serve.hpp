@@ -7,6 +7,7 @@
 #endif
 #include "strix/qwen_resident_decode.hpp"
 #include "hip_decode_options.hpp"
+#include "strix/device/dispatch_keepalive_lifecycle.hpp"
 #include "http_session_completion.hpp"
 #include "qwen_effective_config.hpp"
 #include "hip_mtp_decode_bridge.hpp"
@@ -471,6 +472,24 @@ inline MtpServeResult run_resident_http_request(qwen_resident::DecodePair& pair,
 }
 
 // rtx_import (--rtx-state-import): the /admin/rtx-import/* routes over these imports; null: no route.
+// Dispatch keepalive of the single-request route: one request is live while `run` executes it (C1), so the shared
+// request-lifecycle lease (strix/device/dispatch_keepalive_lifecycle.hpp, also the plain CLI's binding) is held for the
+// request and released when it ends or throws. Session operations are control and take no lease.
+inline MtpServeRunner keepalive_leased_runner(const MtpServeRunner& run, strix::device::DispatchKeepaliveLifecycle& keepalive) {
+    return [&run, &keepalive](const MtpServeRequest& request) {
+        if (!request.session_operation.empty()) return run(request);
+        keepalive.live(1);
+        try {
+            auto result = run(request);
+            keepalive.live(0);
+            return result;
+        } catch (...) {
+            keepalive.live(0);
+            throw;
+        }
+    };
+}
+
 inline MtpDecodeServe make_http_serve(const Options& options, std::string engine_description,
     std::shared_ptr<RtxStateImportRegistry> rtx_import = {},
     std::optional<StartupPreflight> startup = {}, serve::Json assets = {}, std::function<void()> before_listen = {},
@@ -549,7 +568,10 @@ inline MtpDecodeServe make_http_serve(const Options& options, std::string engine
             queue.set_idle_control([&] { probe.boundary(serve::BackendProof::control_only); });
             config.health_provider = [&] { return probe.snapshot(); };
         }
-        MtpBridgeEngine bridge(run, options.context_tokens, constraints, config.engine_constraints, config.engine_thinking_budget,
+        const auto keepalive = strix::device::open_hip_dispatch_keepalive();
+        std::fprintf(stderr, "qwen http single: %s\n", keepalive->receipt().c_str());
+        const MtpServeRunner leased_run = keepalive_leased_runner(run, *keepalive);
+        MtpBridgeEngine bridge(leased_run, options.context_tokens, constraints, config.engine_constraints, config.engine_thinking_budget,
             selection_mtp_available, probing ? &probe : nullptr, options.product_profile,
             options.http_sampling_policy == "sample", options.mtp.sampler_options, mtp_tool_frame_config(*tokenizer));
         ImagePromptEngine engine(bridge, {});
@@ -1034,15 +1056,21 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
                 }, can_prepare);
             });
         };
+        // Dispatch keepalive: the shared request-lifecycle lease is HELD while exactly one request is live (C1) and
+        // dropped when the cohort grows or empties; it is never armed per step (per-step arming measured -8 % at C1).
+        const auto keepalive = strix::device::open_hip_dispatch_keepalive();
+        std::fprintf(stderr, "qwen http cohort: %s\n", keepalive->receipt().c_str());
         native.step = [&] {
             const auto generation = probing ? probe.pending_generation() : 0;
             bool completed = false;
+            keepalive->live(runner.active());
             try {
                 if (generation) completed = runner.step<true>();
                 else runner.step();
             } catch (...) {
                 runner.recover_http_step(std::current_exception());
             }
+            keepalive->live(runner.active());
             if (completed) probe.complete(generation, serve::BackendProof::work_completion);
         };
         bool named_engine_failed = false;

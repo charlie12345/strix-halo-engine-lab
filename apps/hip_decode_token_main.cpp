@@ -9,7 +9,7 @@
 #include "strix/numeric/logit_comparison.hpp"
 #include "strix/pair/link_flags.hpp"
 #include "strix/pair/chain_topology.hpp"
-#include "strix/device/dispatch_keepalive_owner.hpp"
+#include "strix/device/dispatch_keepalive_lifecycle.hpp"
 #include "strix/device/process_topology.hpp"
 #include "strix/qwen/qsa_output_weight_plan.hpp"
 #include "strix/weight/admission.hpp"
@@ -6968,16 +6968,13 @@ static int run_decode_entry(
         const auto generation_request_start = generation_request_timing_enabled
             ? std::chrono::steady_clock::now()
             : std::chrono::steady_clock::time_point{};
-        // Dispatch keepalive (strix/device/dispatch_keepalive_owner.hpp) while the request's prompt and generation
-        // run: the host enqueues each step far ahead, so a dependent dispatch after a long kernel would otherwise pay
-        // the doorbell wake. Scheduling only (an empty dispatch on a private stream, same ids). Measured regime table
-        // (gfx1151 Q4_K C1 256 tokens, ABBA, ids equal): plain decode EXACT -0.94, FAST -1.36, TURBO -1.50 ms/token ->
-        // on for this route in every profile; MTP CLI neutral and served cohort steps slower (C1 -8 %, C4 -2.6 %) ->
-        // not armed there. An explicit STRIX_DISPATCH_KEEPALIVE_US decides here.
-        std::string keepalive_receipt;
-        const auto keepalive = strix::device::make_hip_dispatch_keepalive(&keepalive_receipt);
-        std::fprintf(stderr, "qwen %s\n", keepalive_receipt.c_str());
-        auto keepalive_lease = strix::device::lease_dispatch_keepalive(keepalive.get());
+        // Dispatch keepalive: the shared request-lifecycle binding (strix/device/dispatch_keepalive_lifecycle.hpp, the
+        // same one the HTTP single and cohort bindings call). One request is live here (C1), so the lease is held for
+        // the prompt and generation: the host enqueues each step far ahead, and a dependent dispatch after a long
+        // kernel would otherwise pay the doorbell wake. Regime table, STRIX_DISPATCH_KEEPALIVE_US: see that header.
+        const auto keepalive = strix::device::open_hip_dispatch_keepalive();
+        std::fprintf(stderr, "qwen %s\n", keepalive->receipt().c_str());
+        keepalive->live(1);
         auto result = [&]() -> strix::SerialGreedyRequestResult {
             if (pair_decode_logits) {
                 if (pair_prompt_route.prefix < options.tokens.size()) {
@@ -7102,7 +7099,7 @@ static int run_decode_entry(
                 : strix::execute_serial_greedy_request(request, *generation_backend);
             return run_known_prompt(options.tokens);
         }();
-        keepalive_lease.reset();
+        keepalive->live(0);
         serial_step_ledger.finish(session.next_position);
         if(session_registry && strix::decode_cli::prompt_state_digest_request()) {
             auto consumed=options.tokens;

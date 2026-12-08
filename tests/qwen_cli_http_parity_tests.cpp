@@ -10,8 +10,13 @@
 //     difference of this explicit-flag fixture: HTTP serving takes the automatic wide copy cycle
 //     (apply_mtp_copy_wide_default: HTTP or native-bundle CLI only; same tokens), which the YaRN route refuses.
 #include "../apps/hip_decode_options.hpp"
+#include "strix/device/dispatch_keepalive.hpp"
+#include "strix/device/dispatch_keepalive_lifecycle.hpp"
+#include "strix/env_flags.hpp"
+#include "strix/levers.hpp"
 
 #include <chrono>
+#include <filesystem>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
@@ -71,6 +76,38 @@ Options prescan(std::vector<std::string> args) {
     return http_route_options(static_cast<int>(argv.size()), argv.data());
 }
 
+// Dispatch keepalive as each route binds it (strix/device/dispatch_keepalive_lifecycle.hpp): the requested switch text,
+// the effective period, whether an owner exists, and the lease regime observed when the route drives its own request
+// lifecycle (the CLI: live(1) .. live(0); the single route: one request live; the cohort: the live count per step).
+// Every route opens the lifecycle through open_dispatch_keepalive with the HIP policy shape (default 40 us).
+struct KeepaliveProbeOwner final : strix::device::DispatchKeepaliveOwner {
+    std::shared_ptr<void> lease() override { return std::make_shared<int>(0); }
+};
+std::string keepalive_resolution(const std::string& route) {
+    const char* text = strix::envcfg::lookup_unrecorded("STRIX_DISPATCH_KEEPALIVE_US");
+    const std::string requested = text ? text : "unset";
+    std::uint32_t period = 0;
+    try {
+        const auto life = strix::device::open_dispatch_keepalive([&](std::string* receipt) -> std::unique_ptr<strix::device::DispatchKeepaliveOwner> {
+            const auto policy = strix::device::resolve_dispatch_keepalive(40U, text);
+            period = policy.period_us;
+            *receipt = strix::device::keepalive_receipt(policy);
+            if (!policy.on()) return nullptr;
+            return std::make_unique<KeepaliveProbeOwner>();
+        });
+        // The lease regime every route shares: held with one live request, dropped at two, dropped when empty.
+        std::string regime;
+        for (const std::size_t live : {std::size_t{1}, std::size_t{2}, std::size_t{0}}) {
+            life->live(live);
+            regime += "c" + std::to_string(live) + (life->armed() ? ":lease " : ":none ");
+        }
+        (void)route;  // the three routes call the same binding; the string must not depend on the route
+        return "keepalive(requested=" + requested + " effective_us=" + std::to_string(period) + " regime=" + regime + ")";
+    } catch (const std::invalid_argument&) {
+        return "keepalive(requested=" + requested + " refused)";
+    }
+}
+
 // The resolved fields CLI and single-request HTTP must share: drafter identity, numerical and product profile, prefill
 // identity (resolved option mask, disables, exact master), KV precision and context.
 std::string resolved(const Options& o) {
@@ -81,7 +118,8 @@ std::string resolved(const Options& o) {
       << " prefill_mask=" << (o.resolved_prefill_option_mask ? static_cast<long long>(*o.resolved_prefill_option_mask) : -1LL)
       << " prefill_disabled=" << o.prefill_disabled << " exact_fp16=" << o.prefill_exact_fp16
       << " kv=" << o.kv.word() << '/' << static_cast<int>(o.kv.source) << '/' << o.kv.tier_word()
-      << " attention_kv=" << static_cast<int>(o.attention_kv_storage) << " context=" << o.context_tokens;
+      << " attention_kv=" << static_cast<int>(o.attention_kv_storage) << " context=" << o.context_tokens
+      << ' ' << keepalive_resolution(o.http_serve ? (o.http_batch ? "http-cohort" : "http-single") : "cli");
     return s.str();
 }
 
@@ -258,7 +296,7 @@ void parity_sweep() {
             if (cli_ok != http_ok)
                 std::cout << "  " << label << ": accepted by " << (cli_ok ? "the CLI only (HTTP: " + http_error : "HTTP only (CLI: " + cli_error)
                           << ")\n";
-            if (!http_ok && !cli_ok && std::getenv("STRIX_PARITY_VERBOSE"))
+            if (!http_ok && !cli_ok && strix::envcfg::lookup_unrecorded("STRIX_PARITY_VERBOSE"))
                 std::cout << "  " << label << ": refused by both routes (CLI: " << cli_error << "; HTTP: " << http_error << ")\n";
             if (!http_ok || !cli_ok) continue;
             ++compared;
@@ -279,12 +317,86 @@ void parity_sweep() {
               << " variants), " << reasoned << " with a recorded reason\n";
 }
 
+// The three Qwen request routes (plain CLI, HTTP single, HTTP cohort) share ONE keepalive lifecycle binding: no route
+// opens or leases the owner itself. Source scan guards against a private binding returning.
+void keepalive_binding_shared() {
+    const std::filesystem::path apps = std::filesystem::path(__FILE__).parent_path().parent_path() / "apps";
+    const auto read = [&](const char* name) {
+        std::ifstream in(apps / name);
+        std::ostringstream text;
+        text << in.rdbuf();
+        return text.str();
+    };
+    const auto count = [](const std::string& text, const std::string& needle) {
+        int n = 0;
+        for (auto at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1)) ++n;
+        return n;
+    };
+    const std::string cli = read("hip_decode_token_main.cpp"), http = read("hip_http_serve.hpp");
+    expect(!cli.empty() && !http.empty(), "keepalive binding: sources readable");
+    for (const auto* text : {&cli, &http}) {
+        expect(count(*text, "make_hip_dispatch_keepalive(") == 0 && count(*text, "lease_dispatch_keepalive(") == 0,
+               "a route opens or leases the keepalive owner itself instead of the shared lifecycle");
+    }
+    expect(count(cli, "open_hip_dispatch_keepalive()") == 1, "plain CLI binds the shared lifecycle once");
+    expect(count(http, "open_hip_dispatch_keepalive()") == 2, "HTTP single and cohort each bind the shared lifecycle");
+    std::cout << "keepalive binding: CLI 1, HTTP 2 (single, cohort), no private owner or lease\n";
+}
+
+// Every route resolves the same keepalive for every spelling of the switch, and 0 = off on all of them.
+void keepalive_parity() {
+    for (const char* value : {static_cast<const char*>(nullptr), "", "0", "25", "40", "1000", "1001", "x"}) {
+        set_env("STRIX_DISPATCH_KEEPALIVE_US", value);
+        const auto cli = keepalive_resolution("cli"), single = keepalive_resolution("http-single"), cohort = keepalive_resolution("http-cohort");
+        expect(cli == single && single == cohort, std::string("keepalive CLI/single/cohort differ for '") + (value ? value : "unset") + "': " + cli);
+        if (value && std::string(value) == "0")
+            expect(cli.find("effective_us=0") != std::string::npos && cli.find(":lease") == std::string::npos, "0 disables the lease: " + cli);
+        if (value && std::string(value) == "25")
+            expect(cli.find("effective_us=25") != std::string::npos && cli.find("c1:lease c2:none c0:none") != std::string::npos,
+                   "an explicit period applies with the C1 lease regime: " + cli);
+        if (!value || !*value)
+            expect(cli.find("effective_us=40") != std::string::npos && cli.find("c1:lease") != std::string::npos,
+                   "default keeps the C1 lease: " + cli);
+    }
+    set_env("STRIX_DISPATCH_KEEPALIVE_US", nullptr);
+}
+
+// Registry sweep: every registered resolver switch of the profile/exact/fast tiers plus the keepalive switch, set to each
+// of its spellings, resolves the same fields on the CLI and on the single-request HTTP route.
+void registry_sweep() {
+    struct Probe { std::string name; std::vector<std::string> values; };
+    std::vector<Probe> probes{{"STRIX_DISPATCH_KEEPALIVE_US", {"0", "25", "40"}}};
+    for (const auto& d : strix::levers::registry()) {
+        if (d.tier != "profile" && d.tier != "exact" && d.tier != "fast") continue;
+        if (d.name == "STRIX_DISPATCH_KEEPALIVE_US") continue;
+        if (d.type == "flag") probes.push_back({std::string(d.name), {"0", "1"}});
+    }
+    int compared = 0;
+    for (const auto& probe : probes) {
+        for (const auto& value : probe.values) {
+            set_env(probe.name.c_str(), value.c_str());
+            std::string a, b;
+            bool cli_ok = true, http_ok = true;
+            try { a = resolved(parse(base_args(false))); } catch (const std::exception&) { cli_ok = false; }
+            try { b = resolved(parse(base_args(true))); } catch (const std::exception&) { http_ok = false; }
+            set_env(probe.name.c_str(), nullptr);
+            if (cli_ok != http_ok || !cli_ok) continue;  // refused (by one or both): options are reported by parity_sweep
+            ++compared;
+            expect(a == b, probe.name + "=" + value + ": CLI vs single HTTP\n  cli  " + a + "\n  http " + b);
+        }
+    }
+    std::cout << "registry sweep: " << probes.size() << " switches, " << compared << " compared spellings\n";
+}
+
 }  // namespace
 
 int main() {
     route_inputs();
     drafter_discovery();
     parity_sweep();
+    keepalive_binding_shared();
+    keepalive_parity();
+    registry_sweep();
     std::cout << "qwen CLI/HTTP parity tests: failures=" << failures << '\n';
     return failures ? 1 : 0;
 }

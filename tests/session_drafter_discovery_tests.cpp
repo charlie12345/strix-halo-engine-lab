@@ -125,6 +125,20 @@ int main() try {
                     strix::mtp_draft_regime_first("qwen4-1207", strix::MtpDraftRegime::single_request) &&
                     !strix::mtp_draft_regime_first("qwen4-base", strix::MtpDraftRegime::single_request),
                 "regime rule");
+        // One route rule for CLI and HTTP: the single-request HTTP route discovers what the CLI discovers.
+        using strix::MtpDraftRegime;
+        require(strix::mtp_draft_regime_for_route(false, false) == MtpDraftRegime::single_request &&
+                    strix::mtp_draft_regime_for_route(true, true) == MtpDraftRegime::single_request &&
+                    strix::mtp_draft_regime_for_route(true, false) == MtpDraftRegime::served,
+                "CLI and single-request HTTP share the single-request regime; batched HTTP is served");
+        auto cli = mtp_drafter_candidates(checkpoint, qwen4, nullptr, strix::mtp_draft_regime_for_route(false, false));
+        auto http_single = mtp_drafter_candidates(checkpoint, qwen4, nullptr, strix::mtp_draft_regime_for_route(true, true));
+        for (auto* list : {&cli, &http_single})
+            for (auto& candidate : *list) candidate.bytes = 10;
+        const auto cli_pick = discover_drafter_sidecar(checkpoint, cli, strix::mtp_recommended_draft_profile);
+        const auto http_pick = discover_drafter_sidecar(checkpoint, http_single, strix::mtp_recommended_draft_profile);
+        require(cli_pick && http_pick && cli_pick->name == http_pick->name && cli_pick->path == http_pick->path,
+                "the CLI and a single-request HTTP deployment pick the same drafter from the same directory");
     }
 
     // A size-0 registry entry accepts any non-empty file only.

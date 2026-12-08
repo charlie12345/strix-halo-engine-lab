@@ -2918,7 +2918,7 @@ inline Options parse_options(
         bool baseline=inherited_baseline && std::string_view(inherited_baseline)=="1";
         std::vector<std::string> expanded;
         // The plain production command: MODEL, prompt tokens, a generation budget and nothing that owns a route.
-        bool no_mtp=false, plain=true, value_next=false, http_serve=false, prompt_ids_file=false, leading=true;
+        bool no_mtp=false, plain=true, value_next=false, http_serve=false, http_single_route=false, prompt_ids_file=false, leading=true;
         std::size_t prompt_tokens=0, leading_tokens=0;
         std::string prompt_ids_path;
         std::uint64_t generate=0;
@@ -2951,6 +2951,9 @@ inline Options parse_options(
                 else if (arg.starts_with("--")) {
                     leading=false;
                     http_serve |= arg=="--http-serve";
+                    // --http-batch 0: the single-request HTTP route (same draft regime as the CLI).
+                    if (arg=="--http-batch" && i+1<argc) http_single_route=std::string_view(argv[i+1])=="0";
+                    else if (arg.starts_with("--http-batch=")) http_single_route=arg.substr(13)=="0";
                     plain &= sample_flag || draft_policy_flag || arg.starts_with("--context=") || arg=="--unqualified-context" ||
                         strix::session::speculation_neutral_inline_option(arg) || strix::onfly_i4::weight_format_inline_option(arg) ||
                         arg=="--print-effective-config" || arg=="--mtp-bundle" || arg.starts_with("--mtp-bundle=");
@@ -3009,10 +3012,12 @@ inline Options parse_options(
         if (bundle.empty() && !bundle_json_present && !explicit_mtp && !speculation.cli_opt_out && !yarn) {
             // Placement alone does not bind a draft: the model must declare the draft's target identity.
             const std::filesystem::path model_path(argv[1]);
-            // Draft order by route regime: the single-request CLI takes its measured first drafts; the HTTP server
-            // (cohort rounds) keeps table order (mtp_draft_regime_first).
+            // Draft order by the resolved route regime (one shared rule, mtp_draft_regime_for_route): the CLI and the
+            // single-request HTTP route take the measured single-request drafts first; batched HTTP serving (cohort
+            // rounds) keeps table order (mtp_draft_regime_first).
             const auto candidates=strix::session::mtp_drafter_candidates(model_path,strix::session::mtp_target_shape(model_path),&rejected_drafters,
-                http_serve ? strix::MtpDraftRegime::served : strix::MtpDraftRegime::single_request);
+                strix::mtp_draft_regime_for_route(http_serve,
+                    http_single_route || pair_form == deploy::resident::Form::layer_pair_serve));
             if (!candidates.empty())
                 profile_drafter=strix::session::discover_drafter_sidecar(argv[1],candidates,
                     mtp_recommended_draft_profile,&rejected_drafters);

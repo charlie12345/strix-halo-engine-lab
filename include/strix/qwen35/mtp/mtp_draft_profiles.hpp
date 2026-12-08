@@ -157,6 +157,12 @@ inline constexpr std::array<std::string_view, 1> mtp_single_request_drafts{"qwen
     for (const auto preferred : mtp_single_request_drafts) if (preferred == name) return true;
     return false;
 }
+// The regime of a resolved route, one rule for every entry point: cohort rounds only where the HTTP server batches
+// requests; the CLI and a single-request HTTP route (--http-batch 0, one request at a time) decode one sequence and
+// discover the same drafts in the same order.
+[[nodiscard]] constexpr MtpDraftRegime mtp_draft_regime_for_route(bool http_serve, bool http_single_route) noexcept {
+    return http_serve && !http_single_route ? MtpDraftRegime::served : MtpDraftRegime::single_request;
+}
 
 // The recommended draft (final campaign: +10 % decode over the base draft at min-p 0.85).
 inline constexpr std::string_view mtp_recommended_draft_profile = "distill-g";

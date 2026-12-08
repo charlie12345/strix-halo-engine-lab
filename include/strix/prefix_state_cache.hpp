@@ -114,6 +114,13 @@ struct PrefixCacheCheckpoint {
 // covered tokens must stay fixed until the caller clears the chain.
 void extend_prefix_cache_block_digests(std::vector<ModelContentIdentity>& digests, const ModelContentIdentity& identity,
     std::span<const std::uint32_t> tokens, std::uint32_t block_rows, std::uint64_t max_blocks);
+// Why a lookup that found no checkpoint passed over a stored disk candidate for lack of resources (the longest such
+// candidate; set only on a miss). The caller names it in the request's receipt instead of a generic miss.
+enum class PrefixLookupMiss : unsigned char {
+    none,
+    disk_headroom, // the memory guard refused the read's payload (legacy disk tier)
+    disk_budget,   // the read's credit or host reservation did not fit the cache budget
+};
 // The part of a longest-prefix lookup that depends only on the prompt (PrefixStateCache::prepare_lookup).
 // It holds no cache state and no lease: a hit is decided, verified against the stored tokens and accounted
 // by find_longest(ticket). Copies share the token storage.
@@ -294,9 +301,17 @@ enum class PrefixCertificateDecline : std::size_t {
     batch_restore_class_differs,
     batch_restore_slot_busy,
     batch_restore_copy_plan_invalid,
+    // Appended (indices above are stable): a selected checkpoint the request did not capture, and a lookup that
+    // passed over a stored disk candidate for lack of resources (PrefixLookupMiss).
+    prefix_capture_staging_busy,
+    prefix_capture_pool_poisoned,
+    prefix_capture_staging_cap,
+    prefix_capture_unfenced,
+    prefix_disk_headroom,
+    prefix_disk_budget,
 };
 
-inline constexpr std::array<std::string_view,29> prefix_certificate_decline_names{
+inline constexpr std::array<std::string_view,35> prefix_certificate_decline_names{
     "serial-async-capture-unsupported",
     "serial-lookup-disabled-or-short",
     "serial-certificate-missing-or-incompatible",
@@ -326,7 +341,15 @@ inline constexpr std::array<std::string_view,29> prefix_certificate_decline_name
     "batch-restore-class-differs",
     "batch-restore-slot-busy",
     "batch-restore-copy-plan-invalid",
+    "prefix-capture-staging-busy",
+    "prefix-capture-pool-poisoned",
+    "prefix-capture-staging-cap",
+    "prefix-capture-unfenced",
+    "prefix-disk-headroom",
+    "prefix-disk-budget",
 };
+static_assert(static_cast<std::size_t>(PrefixCertificateDecline::prefix_disk_budget) + 1U ==
+    prefix_certificate_decline_names.size(), "every certificate decline has exactly one name");
 struct PrefixStateCacheStats {
     // Generic RAM gauges are distinct from the historical pinned-host gauges.
     std::uint64_t immutable_bytes = 0, retention_metadata_bytes = 0, reserved_bytes = 0;
@@ -477,7 +500,7 @@ public:
     // the mutex on that lease, before hit accounting. Disk candidates must carry a certificate.
     [[nodiscard]] std::shared_ptr<const PrefixCacheCheckpoint> find_longest(const ModelContentIdentity& identity,
         std::span<const std::uint32_t> tokens, std::uint32_t block_rows, std::uint64_t limit, bool promote = true, std::string_view conversation = {},
-        const std::function<bool(const PrefixCacheCheckpoint&)>& eligible = {});
+        const std::function<bool(const PrefixCacheCheckpoint&)>& eligible = {}, PrefixLookupMiss* miss = nullptr);
     // The same lookup in two steps. prepare_lookup() does the work that depends only on the prompt: it copies
     // the tokens, hashes every block and, with a disk tier, reads which blocks have a checkpoint file and of
     // which class. It takes no cache lock and changes nothing, so it can run on any thread before the request
@@ -490,7 +513,8 @@ public:
     [[nodiscard]] PrefixLookupTicket prepare_lookup(const ModelContentIdentity& identity, std::span<const std::uint32_t> tokens,
         std::uint32_t block_rows, std::uint64_t limit, bool probe_disk = true) const;
     [[nodiscard]] std::shared_ptr<const PrefixCacheCheckpoint> find_longest(const PrefixLookupTicket& ticket, bool promote = true,
-        std::string_view conversation = {}, const std::function<bool(const PrefixCacheCheckpoint&)>& eligible = {});
+        std::string_view conversation = {}, const std::function<bool(const PrefixCacheCheckpoint&)>& eligible = {},
+        PrefixLookupMiss* miss = nullptr);
     // Queue protection. A request still WAITING for a slot takes a reference on the longest host-tier
     // checkpoint compatible with its prompt, so a capture made meanwhile cannot evict the state its later
     // restore needs. Host tier only: no disk probe, promotion, touch or hit accounting; one lock
@@ -671,7 +695,8 @@ private:
         std::span<const std::uint64_t> payloads = {}, std::uint64_t metadata = 0,
         std::string_view protected_name = {});
     std::shared_ptr<const PrefixCacheCheckpoint> load_from_disk(const ModelContentIdentity& identity,
-        const ModelContentIdentity& digest, std::span<const std::uint32_t> tokens, std::uint32_t block_rows);
+        const ModelContentIdentity& digest, std::span<const std::uint32_t> tokens, std::uint32_t block_rows,
+        PrefixLookupMiss& refused);
     std::shared_ptr<const PrefixCacheSegment> load_segment(const ModelContentIdentity& identity,
         const ModelContentIdentity& digest, std::uint32_t block_rows, Reservation* reservation,
         std::uint64_t inspected_payload_bytes = UINT64_MAX);

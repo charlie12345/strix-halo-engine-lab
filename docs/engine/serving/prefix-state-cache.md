@@ -730,7 +730,11 @@ A failed cohort fence retires every poisoned member slot after the device drain 
 (`serve::retire_failed_slots`): every affected slot is first marked retired and drained
 without allocation, then each request is ended with its error. A failure while
 reporting one slot, such as running out of memory while formatting the error, leaves
-every affected slot retired and still reports the others.
+every affected slot retired and still reports the others. Each such request still
+ends as a failure (`serve::end_failed_request`): its result is marked failed without
+allocation before the error is formatted, and the HTTP completion
+(`serve::completion_error`) answers status 500 with `execution_failure` and a fixed
+error when the detailed one could not be written, never as a success.
 `CohortBackend::lane_retired` keeps admission off retired lanes. When every lane
 is retired, waiting requests end with the named error
 `admit: no usable lane (every lane is retired)`. The session publication of a restore
@@ -801,7 +805,18 @@ in the request's `cache_refusal` and the cache's `certificate_declines` counters
 Service-mode admissions report `prefix-restore-disabled`. Missing/incompatible
 certificates, producer-plan mismatch, failed metadata preflight and unsupported
 continuations have separate named counters; a lookup without a matching candidate
-reports `prefix-no-compatible-checkpoint`. A completed certified snapshot remains
+reports `prefix-no-compatible-checkpoint`. A stored disk candidate passed over for
+lack of resources is named instead: `prefix-disk-headroom` (the memory guard
+refused the read) or `prefix-disk-budget` (read credit or host reservation).
+A selected checkpoint the request does not capture is named in its own receipt
+field, `capture_refusal` (HTTP `strix.state_cache_capture_refusal`), first reason
+wins, without replacing the lookup refusal: `prefix-capture-staging-busy`,
+`prefix-capture-pool-poisoned`, `prefix-capture-staging-cap`,
+`prefix-capture-unfenced` (the next writer cannot be fenced, for example a
+cross-owner boundary that is not an eligible requested boundary),
+`prefix-capture-budget` and `prefix-capture-allocation-failed`. Each name also
+counts in `certificate_declines`. An unselected boundary only prefetches rows, so
+its skip is counted and is not a refusal. A completed certified snapshot remains
 valid after its producer is cancelled; cancellation of a later unit does not
 invalidate the owned snapshot. Reuse still requires a certified consumer suffix.
 `tests/cancelled_prefix_retry_gpu_gate.py` checks a 4096 checkpoint surviving a

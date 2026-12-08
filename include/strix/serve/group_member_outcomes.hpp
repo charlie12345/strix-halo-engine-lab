@@ -1,6 +1,8 @@
 #pragma once
 
 #include <exception>
+#include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 
@@ -54,6 +56,43 @@ void retire_failed_slots(Slots&& slots, Affected&& affected, Fence&& fence, Repo
         }
     }
     if (first) std::rethrow_exception(first);
+}
+
+// Ends one request with an execution failure in an order that no allocation failure turns into a success:
+//   `mark()` (noexcept, allocation-free) records the failure where the completion reads it (a flag in the result);
+//   `describe()` (fallible) writes the details: the finish name, the error text, a constraint verdict;
+//   `finish()` ends the request exactly once, whether or not describing succeeded.
+// A describe failure (std::bad_alloc while formatting) is rethrown after the request has ended. The completion adapter
+// classifies the result with completion_error, so the API sees a failed request even with no detail written.
+template <class Mark, class Describe, class Finish>
+void end_failed_request(Mark&& mark, Describe&& describe, Finish&& finish) {
+    static_assert(noexcept(mark()), "end_failed_request: the failure mark must not throw");
+    mark();
+    std::exception_ptr reporting;
+    try {
+        describe();
+    } catch (...) {
+        reporting = std::current_exception();
+    }
+    finish();
+    if (reporting) std::rethrow_exception(reporting);
+}
+
+// The error text a completion hands to the API. The API treats an empty error as a success, so a request its runner
+// marked failed (end_failed_request) always carries a nonempty error, a fixed one when its detail was not written.
+inline constexpr std::string_view unreported_execution_failure = "execution failure (detail unavailable)";
+inline std::string completion_error(bool failed, std::string error) {
+    if (failed && error.empty()) error = unreported_execution_failure;
+    return error;
+}
+// The same for an adapter that also fills generation stats: a failed request ends as `execution_failure` with
+// HTTP status 500 (unless the runner chose another error status).
+template <class Stats>
+std::string completion_error(Stats& stats, bool failed, std::string error) {
+    if (!failed) return error;
+    stats.finish = "execution_failure";
+    if (!stats.error_status) stats.error_status = 500;
+    return completion_error(true, std::move(error));
 }
 
 }  // namespace strix::serve

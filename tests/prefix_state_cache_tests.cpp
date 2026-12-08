@@ -1345,6 +1345,29 @@ int main(int argc, char** argv) {
             require(legacy_hit && reader.counters().disk_hits==1,"explicit legacy disk API remains functional");
         }
         {
+            // cx-revcache7: a legacy disk candidate the memory guard refuses is a named miss (disk headroom), not a
+            // generic one; the same lookup with headroom hits and reports no refusal.
+            const auto tier=dir/"legacy-headroom";
+            const std::vector<std::uint32_t> disk_tokens(9,3);
+            strix::PrefixStateCachePolicy legacy{1U<<20,tier,0};legacy.legacy=true;
+            {
+                strix::PrefixStateCache writer(legacy,heap);
+                for(const auto& c:build(writer,id,disk_tokens)) require(writer.insert(c),"legacy headroom seed");
+                writer.flush();
+            }
+            strix::PrefixStateCache reader(legacy,heap);
+            bool headroom=false;
+            reader.set_allocation_guard([&headroom](std::uint64_t) {return headroom;});
+            auto miss=strix::PrefixLookupMiss::disk_budget;
+            require(!reader.find_longest(id,disk_tokens,T,8,false,{},{},&miss) && miss==strix::PrefixLookupMiss::disk_headroom &&
+                reader.counters().capture_skips_headroom>0 && reader.counters().disk_hits==0,
+                "legacy disk read refused by the memory guard names the miss");
+            headroom=true;
+            const auto hit=reader.find_longest(id,disk_tokens,T,8,false,{},{},&miss);
+            require(hit && miss==strix::PrefixLookupMiss::none && reader.counters().disk_hits==1,
+                "the same legacy lookup with headroom hits and names nothing");
+        }
+        {
             constexpr std::uint64_t budget=8192, metadata=1024;
             auto pool=std::make_shared<strix::PrefixPayloadPool>(heap(budget-metadata));
             strix::PrefixStateCache pooled({budget,{},0,strix::PrefixCacheRetention::lru},heap);

@@ -27,6 +27,7 @@
 #include "strix/serve/bpe_tokenizer.hpp"
 #include "strix/serve/cohort_session.hpp"
 #include "strix/serve/engine.hpp"
+#include "strix/serve/group_member_outcomes.hpp"
 #include "strix/serve/job_sampling.hpp"
 #include "strix/serve/request_fields.hpp"
 #include "strix/serve/serial_session_owner.hpp"
@@ -240,6 +241,8 @@ public:
         if (!result.prompt_state_digest.empty())
             stats.engine_extra.push_back({"prompt_state_digest", "\"" + result.prompt_state_digest + "\""});
         if (!result.cache_refusal.empty()) stats.engine_extra.emplace_back("state_cache_refusal", serve::Json(result.cache_refusal).dump());
+        if (!result.capture_refusal.empty())
+            stats.engine_extra.emplace_back("state_cache_capture_refusal", serve::Json(result.capture_refusal).dump());
         if (!result.session_json.empty()) stats.engine_extra.emplace_back("session", result.session_json);
         if (!result.rtx_import_json.empty()) stats.engine_extra.emplace_back("rtx_import", result.rtx_import_json);
         if(!result.error.empty()) throw serve::GenerationRequestError(std::move(stats),result.error);
@@ -619,7 +622,9 @@ inline void warm_up_batch_runner(MtpBatchRunner& runner, const Options& options)
                 request.tool_draft = false;
                 request.ngram_peers = false;
                 request.on_tokens = [](std::span<const std::uint32_t>) { return true; };
-                request.on_finish = [finish](const MtpServeResult& result) { finish(result.error); };
+                request.on_finish = [finish](const MtpServeResult& result) {
+                    finish(serve::completion_error(result.execution_failed, result.error));
+                };
                 (void)runner.admit(std::move(request));
             },
             [&] { while (runner.prefilling()) runner.step_startup_prefill(); },
@@ -789,6 +794,8 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
             if (state_import || receipt.restored_tokens) stats.cached_tokens = receipt.restored_tokens;
             if (!receipt.cache_refusal.empty())
                 stats.engine_extra.emplace_back("state_cache_refusal", serve::Json(receipt.cache_refusal).dump());
+            if (!receipt.capture_refusal.empty())
+                stats.engine_extra.emplace_back("state_cache_capture_refusal", serve::Json(receipt.capture_refusal).dump());
             if (state_import) {
                 if (!receipt.rtx_import_json.empty()) stats.engine_extra.emplace_back("rtx_import", receipt.rtx_import_json);
             }
@@ -1040,6 +1047,8 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
                 stats.frame_shadow = result.frame_shadow;
                 stats.constraint = result.constraint;
                 if (!result.cache_refusal.empty()) stats.engine_extra.emplace_back("state_cache_refusal", serve::Json(result.cache_refusal).dump());
+                if (!result.capture_refusal.empty())
+                    stats.engine_extra.emplace_back("state_cache_capture_refusal", serve::Json(result.capture_refusal).dump());
                 if (!result.rtx_import_json.empty()) stats.engine_extra.emplace_back("rtx_import", result.rtx_import_json);
                 stats.engine_extra.push_back({"batch_service","{"+batch_service_receipt(result.service)+"}"});
                 stats.engine_extra.push_back({"shared_execution",result.shared_execution.json()});
@@ -1056,7 +1065,9 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
                 if (sampler && sampler->rng_digest())
                     stats.engine_extra.emplace_back("sampling_receipt", serve::job_sampling_receipt(*sampler));
                 if (result.finish == "execution_failure") stats.error_status = 500;
-                finish(std::move(stats), result.error);
+                // A runner-marked failure is never a success, even when its message could not be formatted.
+                auto error = serve::completion_error(stats, result.execution_failed, result.error);
+                finish(std::move(stats), std::move(error));
             };
             callbacks.before_submit();
             submit(std::move(request));

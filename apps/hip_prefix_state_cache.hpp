@@ -71,7 +71,9 @@ inline PrefixCacheBuffer hip_pinned_prefix_capture_buffer(std::uint64_t bytes) {
 }
 
 struct PrefixStateCacheRequestStats {
-    std::string refusal;
+    // refusal: why the request restored nothing or less (lookup / restore). capture_refusal: the first selected
+    // checkpoint of this request that was not captured (staging, pool, budget, allocation, fence), by name.
+    std::string refusal, capture_refusal;
     std::map<std::string,std::uint64_t> certificate_declines;
     std::uint64_t prompt_tokens = 0, restored_position = 0, captured_checkpoints = 0, captured_segment_bytes = 0;
     std::uint64_t captured_fixed_bytes = 0, restored_bytes = 0;
@@ -780,9 +782,16 @@ public:
         }
     }
 
-    void capture_decline(PrefixCertificateDecline reason) {
-        if (request_->restored_position) store_->record_certificate_decline(reason);
-        else certificate_decline(reason);
+    // A selected checkpoint this request does not capture: the aggregate counter plus the request's own receipt
+    // (capture_refusal, first reason wins; it never replaces the lookup/restore refusal). Allocation-free on failure.
+    void capture_decline(PrefixCertificateDecline reason) noexcept {
+        if(store_) store_->record_certificate_decline(reason);
+        if(!request_->capture_refusal.empty()) return;
+        try {
+            request_->capture_refusal=prefix_certificate_decline_names[static_cast<std::size_t>(reason)];
+        } catch (...) {
+            // The aggregate counter above is allocation-free.
+        }
     }
     [[nodiscard]] const std::optional<QwenPlanCursor>& continuation() const {return continuation_;}
     [[nodiscard]] const ModelContentIdentity& active_identity() const {return certified_path_?plan_identity_:request_base_identity();}
@@ -1036,9 +1045,10 @@ public:
         const bool compatible = prepared && prepared->identity == identity && prepared->block_rows == block_rows_ &&
             prepared->lookup_tokens == limit && std::ranges::equal(prepared->tokens, prompt);
         std::shared_ptr<const PrefixCacheCheckpoint> checkpoint;
+        auto disk_miss = PrefixLookupMiss::none;
         try {
-            checkpoint = compatible ? store_->find_longest(*prepared, retain_, conversation_, eligible)
-                : store_->find_longest(identity, prompt, block_rows_, limit, retain_, conversation_, eligible);
+            checkpoint = compatible ? store_->find_longest(*prepared, retain_, conversation_, eligible, &disk_miss)
+                : store_->find_longest(identity, prompt, block_rows_, limit, retain_, conversation_, eligible, &disk_miss);
         } catch (const PrefixCacheFatalError&) {
             restore_ticket_.reset();
             throw;
@@ -1052,7 +1062,10 @@ public:
         request_->lookup_ms = ms(start);
         if (!checkpoint) {
             restore_ticket_.reset(); // every candidate was discarded after its ticket was taken
-            if(request_->certificate_declines.empty())
+            // A stored disk candidate refused for resources is named; never a generic miss.
+            if(disk_miss==PrefixLookupMiss::disk_headroom) certificate_decline(PrefixCertificateDecline::prefix_disk_headroom);
+            else if(disk_miss==PrefixLookupMiss::disk_budget) certificate_decline(PrefixCertificateDecline::prefix_disk_budget);
+            else if(request_->certificate_declines.empty())
                 certificate_decline(serial_path_?PrefixCertificateDecline::serial_no_certified_checkpoint:PrefixCertificateDecline::prefix_no_compatible_checkpoint);
             return 0;
         }
@@ -1237,10 +1250,20 @@ private:
             prefix_capture_fence(next_same,order.next_target.has_value(),order.next_target && *order.next_target==producer,
                 order.predictor && order.next_predictor && *order.predictor==*order.next_predictor,
                 capture_requested(p) && selected);
-        if(fence==PrefixCaptureFence::refused) {store_->record_cross_stream_skip();return {};}
+        // Every refusal below of a selected checkpoint is named in the request's receipt (capture_refusal); an
+        // unselected boundary only prefetches rows privately, so its skip is counted and is not a refusal.
+        const auto refuse=[&](PrefixCertificateDecline reason) noexcept {if(selected) capture_decline(reason);};
+        if(fence==PrefixCaptureFence::refused) {
+            store_->record_cross_stream_skip();refuse(PrefixCertificateDecline::prefix_capture_unfenced);return {};
+        }
         const auto resources=std::static_pointer_cast<PrefixCaptureResources>(store_->capture_resources);
-        if(PrefixAsyncCapture::slot) {store_->record_staging_skip(false);if(resources) store_->record_no_slot();return {};}
-        if(resources && resources->poisoned) {store_->record_no_slot();return {};}
+        if(PrefixAsyncCapture::slot) {
+            store_->record_staging_skip(false);if(resources) store_->record_no_slot();
+            refuse(PrefixCertificateDecline::prefix_capture_staging_busy);return {};
+        }
+        if(resources && resources->poisoned) {
+            store_->record_no_slot();refuse(PrefixCertificateDecline::prefix_capture_pool_poisoned);return {};
+        }
         Capture d;
         if(prefix_batch_certification_enabled()) store_->record_snapshot_preparation();
         try {
@@ -1279,7 +1302,9 @@ private:
             if(selected) for(const auto& f:fixed_) if(f.device) d->bytes+=f.bytes;
             const auto cap=prefix_capture_staging_bytes(staging_cap_,row_bytes_,fixed_bytes_,block_rows_,plan_.rows);
             store_->record_staging(cap,0,false);
-            if(d->bytes>cap || (resources && d->bytes>resources->cap)) {store_->record_staging_skip(true);return {};}
+            if(d->bytes>cap || (resources && d->bytes>resources->cap)) {
+                store_->record_staging_skip(true);refuse(PrefixCertificateDecline::prefix_capture_staging_cap);return {};
+            }
             // Dynamic staging is part of this operation's physical peak: the guard sees payload + staging at once.
             d->reservation=store_->reserve(store_->incremental_bytes(*c),c.get(),{},false,resources?UINT64_C(0):d->bytes);
             if(!d->reservation) {
@@ -1296,7 +1321,9 @@ private:
             } else {
                 auto e=hipMalloc(&d->staging,static_cast<std::size_t>(d->bytes));
                 d->reservation.staging_allocated(); // resident (observed from now on) or never allocated
-                if(e==hipErrorOutOfMemory) {store_->record_staging_skip(true);return {};}
+                if(e==hipErrorOutOfMemory) {
+                    store_->record_staging_skip(true);refuse(PrefixCertificateDecline::prefix_capture_allocation_failed);return {};
+                }
                 check(e,"prefix staging allocation");
                 check(hipStreamCreateWithFlags(&d->download,hipStreamNonBlocking),"prefix D2H stream");
                 for(auto* event:{&d->target_ready,&d->mtp_ready,&d->done})

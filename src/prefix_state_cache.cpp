@@ -1548,13 +1548,16 @@ PrefixLookupTicket PrefixStateCache::prepare_lookup(const ModelContentIdentity& 
 
 std::shared_ptr<const PrefixCacheCheckpoint> PrefixStateCache::find_longest(const ModelContentIdentity& identity,
     std::span<const std::uint32_t> tokens, std::uint32_t block_rows, std::uint64_t limit, bool promote, std::string_view conversation,
-    const std::function<bool(const PrefixCacheCheckpoint&)>& eligible) {
+    const std::function<bool(const PrefixCacheCheckpoint&)>& eligible, PrefixLookupMiss* miss) {
     // Not prepared ahead: the disk tier is probed during the walk, only for the blocks above the hit.
-    return find_longest(prepare_ticket(identity, tokens, block_rows, limit, false), promote, conversation, eligible);
+    return find_longest(prepare_ticket(identity, tokens, block_rows, limit, false), promote, conversation, eligible, miss);
 }
 
 std::shared_ptr<const PrefixCacheCheckpoint> PrefixStateCache::find_longest(const PrefixLookupTicket& ticket, bool promote,
-    std::string_view conversation, const std::function<bool(const PrefixCacheCheckpoint&)>& eligible) {
+    std::string_view conversation, const std::function<bool(const PrefixCacheCheckpoint&)>& eligible, PrefixLookupMiss* miss) {
+    // The longest disk candidate refused for resources names the miss (allocation-free: an enum, set on the miss).
+    PrefixLookupMiss refused = PrefixLookupMiss::none;
+    if (miss) *miss = PrefixLookupMiss::none;
     require(ticket.block_rows != 0 && ticket.digests.size() == ticket.lookup_tokens / ticket.block_rows &&
             ticket.lookup_tokens <= ticket.tokens.size(), "prefix cache lookup ticket is not prepared");
     const auto& identity = ticket.identity;
@@ -1637,7 +1640,11 @@ std::shared_ptr<const PrefixCacheCheckpoint> PrefixStateCache::find_longest(cons
                 probe.read(&candidate, sizeof(candidate));
                 if (candidate.reserved != (eligible ? 1U : 0U)) continue;
             } else if ((known == PrefixLookupTicket::disk_certified) != static_cast<bool>(eligible)) continue;
-            if (auto loaded = load_from_disk(identity, digest, tokens.first(static_cast<std::size_t>(position)), block_rows)) {
+            auto candidate_refused = PrefixLookupMiss::none;
+            auto loaded = load_from_disk(identity, digest, tokens.first(static_cast<std::size_t>(position)), block_rows,
+                candidate_refused);
+            if (refused == PrefixLookupMiss::none) refused = candidate_refused;
+            if (loaded) {
                 if (eligible && (loaded->producer_certificate.empty() || !eligible(*loaded))) {
                     std::lock_guard lock(mutex_); ++stats_.plan_misses; continue;
                 }
@@ -1677,6 +1684,7 @@ std::shared_ptr<const PrefixCacheCheckpoint> PrefixStateCache::find_longest(cons
             ++stats_.disk_read_failures;
         }
     }
+    if (miss) *miss = refused;
     std::lock_guard lock(mutex_);
     ++stats_.misses;
     return nullptr;
@@ -1717,7 +1725,8 @@ std::shared_ptr<const PrefixCacheSegment> PrefixStateCache::load_segment(const M
 }
 
 std::shared_ptr<const PrefixCacheCheckpoint> PrefixStateCache::load_from_disk(const ModelContentIdentity& identity,
-    const ModelContentIdentity& digest, std::span<const std::uint32_t> tokens, std::uint32_t block_rows) {
+    const ModelContentIdentity& digest, std::span<const std::uint32_t> tokens, std::uint32_t block_rows,
+    PrefixLookupMiss& refused) {
     const auto start = std::chrono::steady_clock::now();
     File file(checkpoint_path(policy_.disk_directory, digest), "rb", File::Stream::payload);
     if (!file.open()) return nullptr;
@@ -1769,17 +1778,19 @@ std::shared_ptr<const PrefixCacheCheckpoint> PrefixStateCache::load_from_disk(co
         std::uint64_t in_flight = 0;
         {
             std::lock_guard lock(mutex_);
-            if (legacy_read_credit_ > UINT64_MAX - payload_bytes) { ++stats_.budget_skips; return nullptr; }
+            if (legacy_read_credit_ > UINT64_MAX - payload_bytes) {
+                ++stats_.budget_skips; refused = PrefixLookupMiss::disk_budget; return nullptr;
+            }
             legacy_read_credit_ += payload_bytes;
             in_flight = legacy_read_credit_;
         }
         credit.store = this; credit.claimed = payload_bytes;
         if (allocation_guard_ && !allocation_guard_(in_flight)) {
-            std::lock_guard lock(mutex_); ++stats_.capture_skips_headroom; return nullptr;
+            std::lock_guard lock(mutex_); ++stats_.capture_skips_headroom; refused = PrefixLookupMiss::disk_headroom; return nullptr;
         }
     }
     auto reservation = policy_.legacy ? Reservation{} : reserve(payload_bytes);
-    if (!policy_.legacy && !reservation) return nullptr;
+    if (!policy_.legacy && !reservation) { refused = PrefixLookupMiss::disk_budget; return nullptr; }
     auto checkpoint = std::make_shared<PrefixCacheCheckpoint>();
     checkpoint->identity = identity;
     checkpoint->digest = digest;

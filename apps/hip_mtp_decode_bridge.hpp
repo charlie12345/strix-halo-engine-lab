@@ -169,6 +169,11 @@ struct MtpServeResult {
     std::string session_json, cache_refusal;
     // Request-time declines of this request (its receipt's strix.declined; load-time ones stay in the process log).
     std::vector<profile::Decline> declined;
+    // The first selected checkpoint this request did not capture, by name (PrefixStateCacheRequestStats).
+    std::string capture_refusal;
+    // Set (allocation-free) before a failed request's error is formatted: a completion with it set is a failure even
+    // when `finish` / `error` could not be written (serve::completion_error).
+    bool execution_failed = false;
 };
 // The request's own priced min-p decline: the policy asked for priced draft steps and this request's target samples
 // its tokens, so the window controller runs unpriced min-p for it.
@@ -194,6 +199,7 @@ inline serve::Json mtp_prefix_cache_request_json(const std::string& file, const 
         for(const auto& [reason,count]:r->certificate_declines) declines.set(reason,serve::Json(count));
     }
     j.set("cache_refusal",serve::Json(out.cache_refusal)); j.set("certificate_declines",std::move(declines));
+    if(!out.capture_refusal.empty()) j.set("capture_refusal",serve::Json(out.capture_refusal));
     j.set("request_elapsed_ms",serve::Json(elapsed_ms)); j.set("prompt_ms",serve::Json(out.prompt_ms));
     j.set("decode_ms",serve::Json(out.decode_ms)); j.set("stop_reason",serve::Json(out.finish));
     j.set("accepted",serve::Json(out.accepted)); j.set("proposed",serve::Json(out.proposed));
@@ -1018,6 +1024,7 @@ public:
         if(tiled_.cache && tiled_.cache->has_store()) {
             const auto& q=tiled_.cache->request();
             if(!q.refusal.empty()) out<<",\"cache_refusal\":\""<<q.refusal<<'"';
+            if(!q.capture_refusal.empty()) out<<",\"capture_refusal\":\""<<q.capture_refusal<<'"';
             out<<",\"prefix_cache\":{\"lookup_ms\":"<<q.lookup_ms<<",\"restore_ms\":"<<q.restore_ms<<",\"restored_bytes\":"<<q.restored_bytes
                <<",\"captured_checkpoints\":"<<q.captured_checkpoints<<",\"captured_segment_bytes\":"<<q.captured_segment_bytes
                <<",\"captured_fixed_bytes\":"<<q.captured_fixed_bytes<<",\"capture_ms\":"<<q.capture_ms
@@ -2597,17 +2604,19 @@ private:
         s.pending = {};
         if (s.runtime) s.runtime->cancel();
         auto finish_request = std::move(s.request.on_finish);
-        std::exception_ptr reporting;
-        try {
-            s.result.finish = "execution_failure";
-            s.result.error = exception_message(error);
-            if (s.request.constraint) s.result.constraint = s.request.constraint->verdict(s.result.finish);
-        } catch (...) {
-            reporting = std::current_exception();
-        }
-        s.request = {};
-        if (finish_request) finish_request(s.result);
-        if (reporting) std::rethrow_exception(reporting);
+        // The failure flag is written first and allocation-free: the completion is a failure (HTTP 500, nonempty
+        // error through serve::completion_error) even when the message below cannot be formatted.
+        serve::end_failed_request(
+            [&s]() noexcept { s.result.execution_failed = true; },
+            [&s, &error] {
+                s.result.finish = "execution_failure";
+                s.result.error = exception_message(error);
+                if (s.request.constraint) s.result.constraint = s.request.constraint->verdict(s.result.finish);
+            },
+            [&s, &finish_request] {
+                s.request = {};
+                if (finish_request) finish_request(s.result);
+            });
     }
     // Off under the shared scheduler: a joiner would wait for a producer the caller schedules (stepped lane prompts).
     bool prefix_join_on() const noexcept {return options_.prefix_cache_inflight && interleave_ && !service_mode_ && !external_scheduler_;}
@@ -3089,6 +3098,7 @@ private:
         if (s.parents->tiled.cache) {
             const auto& cache = s.parents->tiled.cache->request();
             s.result.cache_refusal = cache.refusal;
+            s.result.capture_refusal = cache.capture_refusal;
             if (cache.rtx_import) s.result.rtx_import_json = rtx_import_receipt(cache);
         }
         if (options_.prefix_cache_contract && !s.result.restored_tokens && s.result.cache_refusal.empty())
@@ -3894,6 +3904,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                         if(parents->tiled.cache) {
                             out.restored_tokens=parents->tiled.cache->request().restored_position;
                             out.cache_refusal=parents->tiled.cache->request().refusal;
+                            out.capture_refusal=parents->tiled.cache->request().capture_refusal;
                         }
                         if(options.prefix_cache_contract && !out.restored_tokens && out.cache_refusal.empty())
                             out.cache_refusal=cache_contract_miss_reason(options);

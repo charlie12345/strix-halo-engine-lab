@@ -41,7 +41,7 @@ struct MtpServeResult {
  std::uint64_t restored_tokens=1,generated_tokens=2,cycles=3,proposed=4,accepted=2,ngram_rows=6,ngram_accepted=1,final_state_position=9;
  double prompt_ms=2,decode_ms=4;
  std::optional<serve::ConstraintVerdict> constraint;
- std::string finish="length",final_state_digest="final-state",final_target_state_digest,final_state_components="{\"all\":[1,2,3]}",prompt_state_digest="prompt-state",cache_refusal="native",session_json="{\"owner\":\"native\"}",rtx_import_json="{\"import\":true}",error;
+ std::string finish="length",final_state_digest="final-state",final_target_state_digest,final_state_components="{\"all\":[1,2,3]}",prompt_state_digest="prompt-state",cache_refusal="native",session_json="{\"owner\":\"native\"}",rtx_import_json="{\"import\":true}",error,capture_refusal;
 };
 using MtpServeRunner=std::function<MtpServeResult(const MtpServeRequest&)>;
 static void append_mtp_pool_receipt(serve::GenerationStats& s,const MtpServeResult&) {s.engine_extra.emplace_back("pool","7");}

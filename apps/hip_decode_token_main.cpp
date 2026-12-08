@@ -7456,6 +7456,7 @@ static int run_decode_entry(
                 strix::serve::Json declines=strix::serve::Json::object();
                 for(const auto& [reason,count]:r.certificate_declines) declines.set(reason,strix::serve::Json(count));
                 out << ",\"cache_refusal\":\"" << r.refusal << "\",\"certificate_declines\":" << declines.dump();
+                if(!r.capture_refusal.empty()) out << ",\"capture_refusal\":\"" << r.capture_refusal << '"';
                 return out.str();
             };
             const auto request_stats = [&](std::size_t tokens) {

@@ -3,6 +3,7 @@
 #include "strix/spec/verify/mtp_target_window_payload.hpp"
 #include "strix/serve/state_cache_stats.hpp"
 #include "strix/serve/group_member_outcomes.hpp"
+#include "strix/serve/engine.hpp"
 #include <array>
 #include <stdexcept>
 #include <climits>
@@ -19,6 +20,7 @@ static int unsetenv(const char* name) { return _putenv_s(name, ""); }
 #endif
 
 extern thread_local bool prefix_test_fail_host_allocations;
+extern thread_local int prefix_test_fail_after;
 
 namespace {
 bool queued = false, freed_pending = false, allocation_failure = false;
@@ -744,12 +746,24 @@ void async_snapshot_tests() {
                     "foreign-stream overwrite never publishes wrong bytes or adds a wait");
                 operations.clear();fixed=std::byte{31};target[0]=std::byte{11};target[1]=std::byte{12};
             }
+            // cx-revcache7: the refused selected checkpoint is named in the request's receipt, not only counted.
+            require(adapter->request().capture_refusal=="prefix-capture-unfenced" && adapter->request().refusal.empty(),
+                "an unfenced selected capture is a named capture refusal that leaves the lookup refusal alone");
             // A suffix owner is refused even if a caller supplies matching stream handles.
             auto suffix=config;suffix.tiled_start=false;
             adapter->set_plan(suffix,3,true);
             require(!adapter->try_prepare_capture(session,std::span(tokens).first(3),producer,true,ordered) && operations.empty(),
                 "next serial/window suffix cannot authorize a snapshot");
             adapter->set_plan(config,8,true);
+        }
+        if(scenario==5) {
+            // cx-revcache7: a poisoned capture pool refuses the selected checkpoint by name.
+            const auto pool=std::static_pointer_cast<PrefixCaptureResources>(store->capture_resources);
+            require(bool(pool),"capture pool attached");
+            pool->poisoned=true;
+            require(!adapter->try_prepare_capture(session,tokens,producer,true,ordered) &&
+                adapter->request().capture_refusal=="prefix-capture-pool-poisoned","poisoned pool is a named capture refusal");
+            pool->poisoned=false;
         }
         if(scenario==6) adapter->set_staging_cap(1);
         PrefixCacheBuffer exhausted;
@@ -759,9 +773,13 @@ void async_snapshot_tests() {
         require(resource_calls==hot_calls,"capture performs no HIP resource allocation/free");
         require(store->counters().snapshot_preparations==1,"retained preparation counted even before failure or insertion");
         if(scenario==7) require(store->counters().capture_skipped_no_slot==1,"exhausted pool capture counted");
+        if(scenario==6) require(adapter->request().capture_refusal=="prefix-capture-staging-cap","staging cap is a named capture refusal");
+        if(scenario==7) require(adapter->request().capture_refusal=="prefix-capture-budget","exhausted pool is a named capture refusal");
         if(scenario>=6) {require(!d && store->counters().inserted==0,"pre-submit cap/allocation skip");continue;}
         require(bool(d),"snapshot prepared");
         require(!adapter->try_prepare_capture(session,tokens,producer,true,ordered),"global busy slot skips without wait");
+        if(scenario!=0 && scenario!=5) require(adapter->request().capture_refusal=="prefix-capture-staging-busy",
+            "a busy staging slot is a named capture refusal");
         PrefixAsyncCapture::reap();
         require(store->counters().inserted==0,"worker not yet submitted cannot publish");
         const auto held_free=store->counters().pool_free_bytes;
@@ -1445,6 +1463,50 @@ void cohort_two_phase_tests() {
         for(const auto& s:retire_slots) if(s.poisoned)
             require(s.retired && s.drained && !s.due && !s.reported && s.fenced_before_report==3,
                 "retire: every poisoned slot is retired and drained before the first report, each report is attempted");
+        // cx-revcache7 HIGH: a one-shot allocation failure while the first retired request's failure is described must
+        // not reach the API as a success. The runner marks the result failed (allocation-free) before describing it,
+        // ends every request once, and the private HTTP batch adapter (serve::completion_error) hands the API a
+        // nonempty error with status 500 and finish execution_failure for every retired request.
+        struct FailedResult {std::string finish="length",error;bool execution_failed=false;};
+        struct FailedLane {bool poisoned=false,retired=false,due=false,finish_bound=true;FailedResult result;};
+        struct Completion {std::string finish,error;int status=0;};
+        std::array<FailedLane,3> lanes{};
+        lanes[0].poisoned=lanes[1].poisoned=true;
+        std::vector<Completion> completions;completions.reserve(4);
+        std::size_t reports=0;bool report_oom=false;
+        const auto http_batch_adapter=[&completions](const FailedResult& result) {
+            strix::serve::GenerationStats stats;
+            stats.finish=result.finish;
+            if(result.finish=="execution_failure") stats.error_status=500;
+            auto error=strix::serve::completion_error(stats,result.execution_failed,result.error);
+            completions.push_back({stats.finish,std::move(error),stats.error_status});
+        };
+        try {
+            strix::serve::retire_failed_slots(lanes,[](const FailedLane& l) noexcept {return l.poisoned && !l.retired;},
+                [](FailedLane& l) noexcept {l.retired=l.due=true;},
+                [&](FailedLane& l) {
+                    if(!l.due) return;
+                    l.due=false;
+                    const bool first=reports++==0;
+                    strix::serve::end_failed_request([&l]() noexcept {l.result.execution_failed=true;},
+                        [&] {
+                            if(first) prefix_test_fail_after=0; // the next allocation fails, later ones succeed
+                            l.result.finish="execution_failure";
+                            l.result.error=std::string("prefix restore: fence indeterminate on lane ")+std::to_string(reports);
+                        },
+                        [&] {if(l.finish_bound) {l.finish_bound=false;http_batch_adapter(l.result);}});
+                });
+        } catch(const std::bad_alloc&) {report_oom=true;}
+        prefix_test_fail_after=-1;
+        require(report_oom && reports==2 && completions.size()==2 && lanes[0].retired && lanes[1].retired && !lanes[2].retired &&
+            !lanes[0].finish_bound && !lanes[1].finish_bound && lanes[2].finish_bound,
+            "retire: a one-shot report allocation failure ends each retired request once and still reaches the caller");
+        for(const auto& c:completions)
+            require(!c.error.empty() && c.status==500 && c.finish=="execution_failure",
+                "retire: every retired request completes as a failure (nonempty error, HTTP 500), never as a success");
+        require(completions[0].error==strix::serve::unreported_execution_failure &&
+            completions[1].error=="prefix restore: fence indeterminate on lane 2",
+            "retire: the undescribed failure carries the fixed error, the described one its own message");
     }
     snapshot_shim=true;drain_error=copy_error=hipSuccess;queued=false;copies_before_failure=UINT_MAX;
     const auto producer=reinterpret_cast<hipStream_t>(2),predictor=reinterpret_cast<hipStream_t>(3);

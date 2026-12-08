@@ -410,6 +410,41 @@ void dry_arguments() {
         check(different == capture_token, "dry walk must find a baked token");
     }
 }
+void lru_pressure_counters() {
+    // Telemetry observes the LRU without changing it: a recapture is a miss on a key evicted for room,
+    // never a cold miss or a miss after invalidation, and it is charged to the route in scope.
+    ex::WidthGraphLru<unsigned, unsigned, 4U> cache(2U);
+    ex::RouteCounters counters{};
+    const ex::RouteCounterScope scope(&counters);
+    const ex::GraphRouteScope route(ex::GraphRoute::cohort);
+    const auto& stats = cache.stats();
+    (void)cache.touch(1U);
+    (void)cache.touch(2U);
+    (void)cache.touch(2U);
+    check(stats.hits == 1U && stats.misses == 2U && stats.evictions == 0U && stats.recaptures == 0U,
+          "cold misses counted as pressure");
+    (void)cache.touch(3U);  // evicts 1 (least recent)
+    check(stats.evictions == 1U && stats.recaptures == 0U && cache.size() == 2U, "eviction not counted");
+    (void)cache.touch(1U);  // 1 was evicted for room: recapture; evicts 2
+    check(stats.recaptures == 1U && stats.evictions == 2U && stats.misses == 4U, "capacity recapture not classified");
+    (void)cache.touch(1U);
+    check(stats.hits == 2U && stats.recaptures == 1U, "a hit counted as a recapture");
+    (void)cache.erase_if([](unsigned key) { return key == 2U || key == 3U; });
+    (void)cache.touch(2U);  // 2 was invalidated after its eviction: cold
+    check(stats.recaptures == 1U, "an invalidated key counted as a recapture");
+    cache.clear();
+    (void)cache.touch(5U);
+    (void)cache.touch(6U);
+    (void)cache.touch(7U);  // evicts 5
+    cache.reset_limit(2U);  // clears: the evicted 5 is no longer pressure
+    (void)cache.touch(5U);
+    check(stats.recaptures == 1U, "a cleared cache kept its evicted keys");
+    const auto& counts = counters.graphs[static_cast<std::size_t>(ex::GraphRoute::cohort)];
+    check(counts.evictions == stats.evictions && counts.recaptures == stats.recaptures && counts.captures == 0U,
+          "route counters disagree with the cache");
+    check(cache.limit() == 2U, "telemetry changed the limit");
+}
+
 }  // namespace
 
 void wide_descriptor() {
@@ -445,6 +480,7 @@ int main() try {
     wide_descriptor();
     wide_round_replay();
     keyed_widths();
+    lru_pressure_counters();
     dry_arguments();
     return 0;
 } catch (const std::exception& error) {

@@ -67,7 +67,8 @@ Json route_counters_json(const exec::RouteCounters& counts, std::uint64_t finish
     for (std::size_t i = 0U; i < graph_names.size(); ++i) {
         const auto& graph = counts.graphs[i];
         graphs.emplace_back(graph_names[i], Json(Json::Object{{"captures", Json(graph.captures)},
-            {"launches", Json(graph.launches)}, {"replays", Json(graph.replays)}}));
+            {"launches", Json(graph.launches)}, {"replays", Json(graph.replays)},
+            {"evictions", Json(graph.evictions)}, {"recaptures", Json(graph.recaptures)}}));
     }
     return Json(Json::Object{
         {"schema", Json(route_counter_schema)}, {"finished_requests", Json(finished_requests)},

@@ -2594,6 +2594,9 @@ void CohortDecoder::finish(Lane& lane, std::string error) {
             std::vector<std::uint32_t> committed = lane.request.prompt;
             committed.insert(committed.end(), lane.result.ids.begin(), lane.result.ids.end());
             committed.resize(static_cast<std::size_t>(std::min<std::uint64_t>(committed.size(), lane.position)));
+            // The paged home keeps a certified decode end (ConversationLaneCache::retire); it never throws.
+            if (paged_prefix_home_)
+                paged_prefix_home_->retire(static_cast<std::uint32_t>(i), lane.request, committed, true);
             backend_.capture(static_cast<std::uint32_t>(i), committed);
         }
         } catch (const std::exception& ex) {

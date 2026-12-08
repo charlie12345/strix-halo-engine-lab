@@ -32,6 +32,10 @@ struct GraphRouteCounts {
     std::uint64_t captures = 0;
     std::uint64_t launches = 0;
     std::uint64_t replays = 0;
+    // Executable cache pressure (WidthGraphLru): keys dropped to admit another key, and misses on a key the cache
+    // dropped before (a capacity-driven re-capture, not a cold one). Charged to the route that touched the cache.
+    std::uint64_t evictions = 0;
+    std::uint64_t recaptures = 0;
 };
 
 using FusionSiteCounts = std::array<std::uint64_t, static_cast<std::size_t>(FusionSite::count)>;
@@ -112,6 +116,18 @@ inline void record_advance_use(AdvanceRoute route) noexcept {
 
 inline void record_full_step_decline(FullStepDecline reason) noexcept {
     if (auto* owner = route_counter_detail::owner) ++owner->full_step_declines[static_cast<std::size_t>(reason)];
+}
+
+inline void record_graph_eviction() noexcept {
+    auto* owner = route_counter_detail::owner;
+    const auto route = route_counter_detail::route;
+    if (owner && route != GraphRoute::untracked) ++owner->graphs[static_cast<std::size_t>(route)].evictions;
+}
+
+inline void record_graph_recapture() noexcept {
+    auto* owner = route_counter_detail::owner;
+    const auto route = route_counter_detail::route;
+    if (owner && route != GraphRoute::untracked) ++owner->graphs[static_cast<std::size_t>(route)].recaptures;
 }
 
 inline void record_fusion_site(FusionSite site, std::uint64_t count = 1U) noexcept {

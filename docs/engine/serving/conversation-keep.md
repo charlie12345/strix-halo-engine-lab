@@ -18,6 +18,19 @@ The budget is a capacity term: `keep_budget_grant` / `with_keep_budget` in `incl
 grant what is left after headroom and the live slots, and the slot report charges the grant before it counts
 slots (`keep=` / `keep_bytes`). A smaller grant shrinks the cache, never the slots.
 
+## Paged prefix home (shared)
+
+`ConversationLaneCache` with paged storage (`include/strix/serve/conversation_lane_cache.hpp`) is the home that
+`CohortDecoder` binds for a backend with 16-row KV pages and no lane store. It keeps page references of complete
+nonterminal prompt slices. At a clean finish it also keeps the decode end (prompt ++ reply, the lane's committed
+rows) under the same rule as `CohortLaneStore::retire`. The backend must certify that decode-written rows equal
+prefill-written rows (`CohortBackend::decode_rows_reusable`), and the frontier must be a multiple of the page and
+of `lane_restore_alignment()`. A follow-up restores a kept end past its own prompt checkpoint only on that
+alignment, so its IDs equal the cold run. A request with `retain_resident_reply = false` keeps prompt slices only.
+Without the certificate, the home keeps prompt slices only, as before. The resident decoder does not certify its
+decode rows today: its decode-only weight images write different rows. A follow-up on that backend still restores
+prompt slices only.
+
 ## GLM
 
 The prompt snapshot cache (`--prefix-cache-gib`, default 4 GiB per rank) is an adapter over the shared policy.

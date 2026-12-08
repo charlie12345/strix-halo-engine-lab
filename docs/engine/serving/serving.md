@@ -389,6 +389,14 @@ against a running server: N streaming chats decode, then one long prompt joins.
 It prints the joiner's time to first token, the decoding chats' largest gap and
 their streamed events during the admission, and text hashes for identity checks.
 
+## Graph cache counters
+
+`strix-route-counters/v1` (stderr line and `route_counters` in the status JSON) reports, per graph route,
+`captures`, `launches`, `replays`, `evictions` (a key dropped from a width-keyed executable cache to admit another)
+and `recaptures` (a miss on a key that cache evicted for room earlier). A cold key or a key invalidated by a
+binding change is not a recapture. Only a nonzero `recaptures` count shows that a larger cache limit would avoid
+captures. The counters observe the cache and never change which executables it keeps.
+
 ## Replica routing
 
 Qwen4-35B-A3B, Qwen3.8-Flash-Next, Hy4-flash, Inkling 2 Mini and Nemotron 3.5

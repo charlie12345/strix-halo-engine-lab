@@ -10,12 +10,17 @@
 #include <list>
 #include <optional>
 #include <unordered_map>
+#include <vector>
 
 namespace strix::serve {
 
 // The incumbent conversation checkpoint borrows append-only planes on one
 // lane. A paged checkpoint instead owns page references across all lanes of
 // the same backend, including after the producer retires.
+// A paged home also keeps a finished reply (prompt ++ reply, the decode end)
+// under the lane store's rule (CohortLaneStore::retire): only when the backend
+// certifies decode-written rows equal to prefill-written rows
+// (CohortBackend::decode_rows_reusable) and the frontier is a restore point.
 class ConversationLaneCache final : public CohortLaneHome {
 public:
     enum class Storage { lane, paged };
@@ -46,7 +51,7 @@ public:
     [[nodiscard]] bool has_paged_prefix(const CohortRequest& request) const {
         if (!paged_ || !request.reuse || !eligible(request)) return false;
         try {
-            return paged_->find(lookup_key(request)).entry != 0U;
+            return paged_match(request).entry != 0U;
         } catch (const std::exception&) {
             return false;
         }
@@ -69,7 +74,7 @@ public:
         if (paged_) {
             if (!request.reuse || !eligible(request)) return 0U;
             try {
-                const auto hit = paged_->find(lookup_key(request));
+                const auto hit = paged_match(request);
                 if (hit.entry && backend_.restore_lane_prefix(lane, hit.tokens, paged_->state(hit.entry))) {
                     paged_->touch(hit.entry);
                     return hit.tokens;
@@ -103,14 +108,7 @@ public:
             if (request.retain && eligible(request) && !key.empty() &&
                 key.size() <= checkpoint(request) && key.size() % slice_ == 0U) {
                 try {
-                    const auto suffix = std::span(request.prompt).first(key.size() + 1U);
-                    if (paged_->find(suffix).tokens == key.size()) return;
-                    const auto bytes = backend_.lane_prefix_bytes(lane, key.size());
-                    if (bytes == 0U) return;
-                    const auto charge = PagedEntries::charge(bytes, key.size());
-                    if (!paged_->make_room(charge)) return;
-                    if (auto image = backend_.capture_lane_prefix(lane, key.size()))
-                        paged_->insert(key, charge, std::move(image));
+                    capture_paged(lane, key, std::span(request.prompt).first(key.size() + 1U));
                 } catch (const std::exception&) {
                     // Retention is optional; the committed lane stays usable.
                 }
@@ -144,8 +142,9 @@ public:
 
     void prompt_read(std::uint32_t, const CohortRequest&, std::span<const std::uint32_t>) noexcept override {}
 
-    void retire(std::uint32_t lane, const CohortRequest&, std::span<const std::uint32_t>,
+    void retire(std::uint32_t lane, const CohortRequest& request, std::span<const std::uint32_t> committed,
                 bool complete) noexcept override {
+        if (paged_ && complete) publish_decode_end(lane, request, committed);
         cache_.release(id(lane));
         if (!complete) forget_resident(lane);
     }
@@ -218,6 +217,52 @@ private:
         std::list<Entry> lru_;
         std::unordered_map<std::uint64_t, std::list<Entry>::iterator> entries_;
     };
+
+    // One paged entry at exactly key.size() rows; probe = key plus any one token (the directory leaves the caller a
+    // suffix token), so an equal entry is found and not captured twice.
+    void capture_paged(std::uint32_t lane, std::span<const std::uint32_t> key, std::span<const std::uint32_t> probe) {
+        if (paged_->find(probe).tokens == key.size()) return;
+        const auto bytes = backend_.lane_prefix_bytes(lane, key.size());
+        if (bytes == 0U) return;
+        const auto charge = PagedEntries::charge(bytes, key.size());
+        if (!paged_->make_room(charge)) return;
+        if (auto image = backend_.capture_lane_prefix(lane, key.size()))
+            paged_->insert(key, charge, std::move(image));
+    }
+
+    [[nodiscard]] std::uint64_t restore_alignment() const {
+        return std::max<std::uint64_t>(backend_.lane_restore_alignment(), 1U);
+    }
+
+    // The lane holds exactly `committed` rows (a step boundary, before release). Capture them when they extend past
+    // the prompt checkpoints and a follow-up may restore there bit-exactly.
+    void publish_decode_end(std::uint32_t lane, const CohortRequest& request,
+                            std::span<const std::uint32_t> committed) noexcept {
+        try {
+            const auto rows = committed.size();
+            if (!request.retain || !request.retain_resident_reply || !eligible(request) || rows <= checkpoint(request) ||
+                rows % attn::kv_grouped_rows::prefix_page_rows != 0U || !backend_.decode_rows_reusable() ||
+                rows % restore_alignment() != 0U)
+                return;
+            std::vector<std::uint32_t> probe(committed.begin(), committed.end());
+            probe.push_back(0U);
+            capture_paged(lane, committed, probe);
+        } catch (const std::exception&) {
+            // Retention is optional; the reply is already delivered.
+        }
+    }
+
+    // Longest restorable paged entry. Prompt checkpoints end on a complete nonterminal slice, so a restore there tiles
+    // like the cold prefill. With certified decode rows, an entry past the checkpoint (a kept decode end) is a restore
+    // point only on the backend's restore alignment.
+    [[nodiscard]] PrefixMatch paged_match(const CohortRequest& request) const {
+        const auto ordinary = paged_->find(lookup_key(request));
+        const auto prompt = std::span<const std::uint32_t>(request.prompt);
+        const auto rows = prompt.size() - std::min(prompt.size(), static_cast<std::size_t>(held_back_));
+        if (rows <= checkpoint(request) + 1U || !backend_.decode_rows_reusable()) return ordinary;
+        const auto extended = paged_->find(prompt.first(rows));
+        return extended.tokens > ordinary.tokens && extended.tokens % restore_alignment() == 0U ? extended : ordinary;
+    }
 
     [[nodiscard]] bool eligible(const CohortRequest& request) const noexcept {
         return slice_ != 0U && slice_ % attn::kv_grouped_rows::prefix_page_rows == 0U &&

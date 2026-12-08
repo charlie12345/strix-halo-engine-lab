@@ -319,6 +319,10 @@ scan, fill, single-thread summary). It writes the same plan words; the pair list
 order, one order of the former atomic fill, and the pair order selects threads only. The block
 admits up to 1280 pairs (128 rows x top-10) and narrow windows of at most 8 rows; prompt steps keep the
 dispatch sequence. `STRIX_MOE_EXACT_PLAN_FUSED=0` restores it. This is an EXACT schedule change.
+Wide cohort unions (the served cohort's verify windows) keep the dispatch sequence by default: with the fused
+block the served EXACT C8 cohort accepted almost no drafts (same ids, more verify steps), and no receipt shows a
+gain of the block on any route. `STRIX_MOE_EXACT_PLAN_FUSED_WIDE=1` admits it there for the device byte fixture
+that must pass before it can return as a default.
 
 `sequential` runs the requests one after another, each exactly as alone; it is the in-process reference
 for the aggregate rate.

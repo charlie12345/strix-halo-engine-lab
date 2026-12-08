@@ -4127,7 +4127,8 @@ void exact_rows_plan(std::uint32_t list_rows, Addr<const std::uint32_t> routes, 
     auto* counts = at(layout.counts);
     auto* summary = reinterpret_cast<q51_known_rows::Summary*>(arena);
     static const bool fused = strix::envcfg::flag("STRIX_MOE_EXACT_PLAN_FUSED", true);
-    if (fused && moe_core::exact_plan_admitted(list_rows, K, E) && (Wide || (list_rows <= 8U && summary_rows <= 8U))) {
+    static const bool fused_wide = strix::envcfg::flag("STRIX_MOE_EXACT_PLAN_FUSED_WIDE", false);
+    if (moe_core::exact_plan_fused_admitted(list_rows, K, E, summary_rows, Wide, fused, fused_wide)) {
         STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_rows_plan_kernel<Addr, Wide>), dim3(1), dim3(moe_core::exact_plan_threads),
             0, stream, routes, weights, list_rows, K, E, summary_rows, active, summary, status, counts, at(layout.offsets),
             at(layout.pairs));

@@ -226,6 +226,17 @@ int main() {
     require(strix::moe_core::exact_plan_admitted(128U, 10U, 512U), "128-row top-10 cohort union is admitted");
     require(!strix::moe_core::exact_plan_admitted(129U, 10U, 512U) && !strix::moe_core::exact_plan_admitted(16U, 8U, 513U) &&
         !strix::moe_core::exact_plan_admitted(0U, 8U, 256U), "steps past the block budget keep the dispatch sequence");
+    // Launch admission: narrow windows by default; wide cohort unions only with the explicit wide switch.
+    using strix::moe_core::exact_plan_fused_admitted;
+    require(exact_plan_fused_admitted(8U, 8U, 256U, 8U, false, true, false), "narrow 8-row window is fused by default");
+    require(!exact_plan_fused_admitted(16U, 8U, 256U, 16U, true, true, false) &&
+        !exact_plan_fused_admitted(8U, 8U, 256U, 8U, true, true, false), "wide cohort unions keep the sequence by default");
+    require(exact_plan_fused_admitted(16U, 8U, 256U, 16U, true, true, true), "the wide switch admits a 16-row cohort union");
+    require(!exact_plan_fused_admitted(16U, 8U, 256U, 16U, true, false, true) &&
+        !exact_plan_fused_admitted(8U, 8U, 256U, 8U, false, false, true), "STRIX_MOE_EXACT_PLAN_FUSED=0 restores every route");
+    require(!exact_plan_fused_admitted(9U, 8U, 256U, 9U, false, true, true) &&
+        !exact_plan_fused_admitted(4U, 8U, 256U, 9U, false, true, true), "narrow steps over 8 rows keep the sequence");
+    require(!exact_plan_fused_admitted(129U, 10U, 512U, 129U, true, true, true), "the wide switch keeps the block budget");
     for (const auto experts : {96U, 256U, 512U})
         for (const auto top_k : {1U, 8U, 10U})
             for (const int fault : {0, 1, 2, 3})

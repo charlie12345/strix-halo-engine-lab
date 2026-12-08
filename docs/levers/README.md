@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1960. Undocumented: 947. Unreferenced candidates: 202.
+Switches: 1961. Undocumented: 946. Unreferenced candidates: 201.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -152,7 +152,6 @@ Removal candidates, not proven dead.
 - `STRIX_PROBE_DIAG`
 - `STRIX_PROBE_HOT_GAP`
 - `STRIX_PROBE_STAGED_READY`
-- `STRIX_Q35_GDN_ROLLBACK`
 - `STRIX_Q35_WIDE_ATTN`
 - `STRIX_Q8_ROWS_VOPD_FP32_MIN`
 - `STRIX_QPERSIST_DRAFT_ATTN_TAIL`
@@ -1395,6 +1394,7 @@ Removal candidates, not proven dead.
 | `STRIX_MOE_CUDA_SMALL_UNION` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_MOE_DECODE_DOT2` | text | site | profile | `docs/optimizations.json` |
 | `STRIX_MOE_EXACT_PLAN_FUSED` | flag | on | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
+| `STRIX_MOE_EXACT_PLAN_FUSED_WIDE` | flag | off | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_MOE_EXACT_TILE` | text | site | profile | `docs/optimizations.md` |
 | `STRIX_MOE_EXACT_TILE_SLAB64` | text | site | profile | `docs/optimizations.md` |
 | `STRIX_MOE_EXL3_DOWN_V128` | flag | on | unclassified | **UNDOCUMENTED** |

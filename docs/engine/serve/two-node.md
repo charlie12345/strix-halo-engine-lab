@@ -54,9 +54,12 @@ replica uses that worker's URL. The idle rank exits after its receipt.
 strix serve qwen4-35b-a3b --pair --replica http://NODE0:8080 --replica http://NODE1:8080 --port 9000
 ```
 
-With `--deploy FILE`, the deployment plan must resolve the same context and
-slot count that the pair-mode decision charged. Otherwise startup refuses and
-names both values. Pin `context` and `slots` in the manifest to keep them equal. See [the Qwen4 pack guide](../../models/qwen4-35b-a3b.md)
+With `--deploy FILE`, the worker resolves the deployment plan first and the
+pair-mode decision charges the plan's context and slot count, both for
+`--print-effective-config` (which then prints `pair_mode` and `deployment`) and
+for a live launch. `--http-batch` is then optional: the plan sets the slot
+count. A plan whose context differs from `--context` is refused with both
+values; pin the same `context` in the manifest and on the command line. See [the Qwen4 pack guide](../../models/qwen4-35b-a3b.md)
 for the loader and drafter assets.
 
 To run paired prefill on a single CLI request, use the separate
@@ -70,6 +73,23 @@ STRIX_QWEN_PF_PIPE=1 STRIX_QWEN_PF_PIPE_DECODE=1 \
     --profile exact --context 32768 --prompt-ids ./prompt.ids --generate 32 --no-mtp \
     --known-prefix-window --known-prefix-full-rows --known-prefix-prefill-rows 2048
 ```
+
+Before either rank starts a seam worker, both ranks exchange one wire
+descriptor (version 2). It names the pipe form, the interleaved map or the
+fingerprint of the two-stage cut, the frame count, the fixed-tile hello and the
+post-prefill protocol (target-only or MTP state handoff). Any difference fails
+on both ranks with the first differing field, and so does a peer with an older
+descriptor. Each rank also states whether its link verifies every delivered
+byte. The seam omits its second host CRC only when both links do. Otherwise
+both ranks keep the CRC. The MTP handoff runs the same agreement and accepts
+`STRIX_PAIR_STAGE_MAP` only when it names its resolved two-stage cut. From the
+moment a rank owns the pair link until the state handoff completes, an
+exception on that rank aborts the link, so the peer stops with a cause. The
+interleaved default map (`v = 3` at 2 to 4 windows) applies only inside the
+geometry and USB4 link its stage costs were measured on. Elsewhere the
+default keeps the two-stage cut and prints `stage-map-default=v1 reason=...`.
+`STRIX_QWEN_PF_PAIR_FOLD=0` turns off the capability HC fold inside pair layer
+ranges. Single-node runs keep their capability set.
 
 ## DeepSeek V4.1 Flash
 
@@ -93,7 +113,9 @@ its whole-model worker is unbound: the HIP DeepSeek server runs two ranks only.
 `replica executor unavailable; retaining admitted split executor`. An explicit
 `--pair-mode=replica` refuses on these nodes. Both ranks resolve `--deploy`
 first, then compare their hello, which carries the requested mode, and then
-select the mode with the plan's final context and slots. A rank that refuses
+select the mode with the plan's final context and slots. Inspection with
+`--deploy` resolves the plan first in the same way, so it reports the geometry
+the launch will run. A rank that refuses
 any of these steps aborts the link, so its peer stops with the same cause. The [DeepSeek production guide](../../models/deepseek-v4.1/production-defaults.md)
 covers the full split launcher and its assets. Drafter, heterogeneous stage,
 vision, trellis and some cache options require additional peak accounting
@@ -116,12 +138,26 @@ The router places each request on one admitted worker:
 With `--pair` or a model description, the router admits the workers before it
 listens. Each endpoint must report its own `worker_instance_id`. Every worker
 must also report the same `execution_identity`, which is the pack, tier,
-numerical profile, bit-changing prefill set, Q4 pack and KV storage. A request
-then returns the same tokens whichever worker serves it. `--pair` requires the
-identity, and a description-only launch requires it once any worker reports
-it. The router polls the status route. A restarted worker with another
-instance is readmitted only with the admitted identity. Otherwise it stays
-unhealthy and `GET /router/status` shows a `refusal` on its row.
+numerical profile, bit-changing prefill set, Q4 pack, KV storage and the HTTP
+request contract (sampling policy and acceptance, default max tokens, model id
+and the constrained-output, selection, thinking-budget, logit-transform and
+logprob switches). `--pair` requires the identity, and a description-only launch
+requires it once any worker reports it. The router polls the status route. A
+restarted worker with another instance is readmitted only with the admitted
+identity. Otherwise it stays unhealthy and `GET /router/status` shows a
+`refusal` on its row.
+
+The identity is also checked on the connection that carries the work. The
+router sends `X-Strix-Expect-Worker` (the placed worker's instance) and
+`X-Strix-Expect-Execution` (the admitted identity) with every request and
+drops those headers when a client sends them. A worker that is not that
+instance, or no longer runs that identity, answers `409` with
+`X-Strix-Refusal: worker-identity` before any work starts. This covers a
+restart or a replacement at the same socket between two status sweeps. The
+router then marks the worker unhealthy and places the request on another
+admitted worker. If no admitted worker remains, it answers `503`. The worker's
+status row counts these refusals in `refused_at_dispatch`. A worker built
+before this check ignores the headers, so run the same build on both nodes.
 
 ## Prefill handoff
 

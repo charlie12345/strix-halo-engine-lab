@@ -69,8 +69,9 @@ int failures = 0;
 void require(bool ok, const char* what) { if (!ok) { std::printf("FAIL %s\n", what); ++failures; } }
 
 // pi-exact2 tile trait (exact_tiled_expert_projection_kernel): one thread walks a whole dot depth-first. Operands are
-// read at strix::moe_core::exact_tile_position (the kernel's stored order); slab b holds leaves 8 b .. 8 b + 7 (in-slab
-// tree of 3 levels, recursive halves), the 32 slab values merge through a binary counter (pending[l] + carry).
+// read at strix::moe_core::exact_tile_position (the kernel's stored order); slab b holds leaves S b .. S b + S - 1 (in-slab
+// tree of log2 S levels, recursive halves), the 256 / S slab values merge through a binary counter (pending[l] + carry).
+// pi-exact3: S is the slab plan (exact_tile_slab_leaves: 64 / M wide, 8 narrow); every power of two is checked.
 // bitrev == false is the deliberately wrong control (leaves in natural order, so the tree pairs t with t + 1 first).
 float tile_leaf(const std::vector<float>& ap, const std::vector<float>& wp, std::uint32_t leaf, std::uint32_t terms) {
     float v = 0.0F;
@@ -84,7 +85,7 @@ float tile_subtree(const std::vector<float>& ap, const std::vector<float>& wp, s
     const float right = tile_subtree(ap, wp, first + n / 2U, n / 2U, terms);
     return left + right;
 }
-float tile_dot(const std::vector<float>& a, const std::vector<float>& w, bool bitrev) {
+float tile_dot(const std::vector<float>& a, const std::vector<float>& w, bool bitrev, std::uint32_t slab_leaves) {
     namespace mc = strix::moe_core;
     const auto width = static_cast<std::uint32_t>(a.size()), terms = width / mc::exact_tile_leaves;
     std::vector<float> ap(width), wp(width);
@@ -92,10 +93,11 @@ float tile_dot(const std::vector<float>& a, const std::vector<float>& w, bool bi
         const auto p = bitrev ? mc::exact_tile_position(f, width) : (f % 256U) * terms + f / 256U;
         ap[p] = a[f]; wp[p] = w[f];
     }
-    float pending[5] = {}, carry = 0.0F;
-    for (std::uint32_t b = 0; b < mc::exact_tile_slabs; ++b) {
-        carry = tile_subtree(ap, wp, b * mc::exact_tile_slab_leaves, mc::exact_tile_slab_leaves, terms);
-        for (std::uint32_t l = 0; l < 5U; ++l) {
+    const auto slabs = mc::exact_tile_leaves / slab_leaves, levels = mc::exact_tile_log2(slabs);
+    float pending[8] = {}, carry = 0.0F;
+    for (std::uint32_t b = 0; b < slabs; ++b) {
+        carry = tile_subtree(ap, wp, b * slab_leaves, slab_leaves, terms);
+        for (std::uint32_t l = 0; l < levels; ++l) {
             if (((b >> l) & 1U) == 0U) { pending[l] = carry; break; }
             carry = pending[l] + carry;
         }
@@ -105,9 +107,16 @@ float tile_dot(const std::vector<float>& a, const std::vector<float>& w, bool bi
 void tile_layout_tests() {
     namespace mc = strix::moe_core;
     static_assert(mc::exact_tile_bitrev8(1U) == 128U && mc::exact_tile_bitrev8(6U) == 96U && mc::exact_tile_bitrev8(255U) == 255U);
-    static_assert(mc::exact_tile_slabs == 32U && mc::exact_tile_pairs * mc::exact_tile_outputs ==
-        mc::exact_tile_threads * 16U, "16 x 16 threads of 4 x 4 outputs cover the block tile");
-    static_assert(mc::exact_tile_lds_bytes(2048U) == 32768U && mc::exact_tile_lds_bytes(512U) == 8192U);
+    static_assert(mc::exact_tile_pairs * mc::exact_tile_outputs == mc::exact_tile_threads * 16U,
+        "16 x 16 threads of 4 x 4 outputs cover the block tile");
+    static_assert(mc::exact_tile_slab_leaves(8U, true) == 8U && mc::exact_tile_slab_leaves(4U, true) == 16U &&
+        mc::exact_tile_slab_leaves(2U, true) == 32U && mc::exact_tile_slab_leaves(2U, false) == 8U &&
+        mc::exact_tile_slabs(2U, true) == 8U && mc::exact_tile_slabs(2U, false) == 32U && mc::exact_tile_slabs(8U, true) == 32U &&
+        mc::exact_tile_log2(8U) == 3U && mc::exact_tile_log2(32U) == 5U && mc::exact_tile_log2(1U) == 0U,
+        "wide slabs are 64 positions for every M; narrow slabs are 8 leaves");
+    static_assert(mc::exact_tile_lds_bytes(2048U, true) == 32768U && mc::exact_tile_lds_bytes(2048U, false) == 32768U &&
+        mc::exact_tile_lds_bytes(512U, true) == 32768U && mc::exact_tile_lds_bytes(512U, false) == 8192U &&
+        mc::exact_tile_lds_bytes(1024U, true) == 32768U);
     static_assert(mc::exact_tile_chain(2048U, 512U) && !mc::exact_tile_chain(2560U, 512U) && !mc::exact_tile_chain(2048U, 576U) &&
         !mc::exact_tile_width(0U) && !mc::exact_tile_width(256U) && !mc::exact_tile_width(768U) &&
         mc::exact_tile_width(1024U) && !mc::exact_tile_width(4096U));
@@ -367,7 +376,7 @@ int main(int argc, char** argv) {
         }
     require(control_differs * 2U > dots, "a wrong leaf mapping is detected (test sensitivity)");
     tile_layout_tests();
-    std::uint64_t tile_dots = 0, tile_control = 0;
+    std::uint64_t tile_dots = 0, tile_control = 0, tile_trials = 0;
     for (const std::uint32_t width : {2048U, 512U, 256U, 768U, 1024U, 1536U})
         for (int trial = 0; trial < 400; ++trial) {
             const int spread = trial % 4 == 0 ? 40 : 8;
@@ -377,11 +386,14 @@ int main(int argc, char** argv) {
             if (trial % 50 == 7) std::fill(a.begin(), a.end(), 0.0F);   // all-zero dot: the sign of zero must match too
             if (trial % 50 == 9) for (auto& x : w) x = -std::fabs(x);
             const float s = serial_dot(a, w);
-            require(bits(s) == bits(tile_dot(a, w, true)), "tile depth-first dot bits equal the serial gemv_tree");
-            tile_control += bits(s) != bits(tile_dot(a, w, false)) ? 1U : 0U;
-            ++tile_dots;
+            for (std::uint32_t slab_leaves = 1U; slab_leaves <= 256U; slab_leaves *= 2U) {
+                require(bits(s) == bits(tile_dot(a, w, true, slab_leaves)), "tile depth-first dot bits equal the serial gemv_tree");
+                ++tile_dots;
+            }
+            tile_control += bits(s) != bits(tile_dot(a, w, false, 8U)) ? 1U : 0U;
+            ++tile_trials;
         }
-    require(tile_control * 2U > tile_dots, "a natural-order tile walk is detected (test sensitivity)");
+    require(tile_control * 2U > tile_trials, "a natural-order tile walk is detected (test sensitivity)");
     // Merge: serial = memset 0, per slot accumulation = current + dot * weight (fma), commit; trait = the same chain.
     std::uint64_t merges = 0;
     for (int trial = 0; trial < 20000; ++trial) {
@@ -409,7 +421,8 @@ int main(int argc, char** argv) {
     std::printf("moe exact grouped order: %llu dots and %llu merges bit-equal; wrong mapping differs in %llu of %llu\n",
         static_cast<unsigned long long>(dots), static_cast<unsigned long long>(merges),
         static_cast<unsigned long long>(control_differs), static_cast<unsigned long long>(dots));
-    std::printf("moe exact tile walk: %llu depth-first dots bit-equal; natural leaf order differs in %llu\n",
-        static_cast<unsigned long long>(tile_dots), static_cast<unsigned long long>(tile_control));
+    std::printf("moe exact tile walk: %llu depth-first dots bit-equal (slabs of 1..256 leaves); natural leaf order differs in %llu of %llu\n",
+        static_cast<unsigned long long>(tile_dots), static_cast<unsigned long long>(tile_control),
+        static_cast<unsigned long long>(tile_trials));
     return failures == 0 ? 0 : 1;
 }

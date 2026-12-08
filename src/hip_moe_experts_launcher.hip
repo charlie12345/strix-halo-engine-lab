@@ -1379,6 +1379,18 @@ bool exact_grouped_tile_enabled() {
     return on;
 }
 constexpr bool exact_tile_kind(WeightKind kind) { return kind != WeightKind::h32_iq4_nl; }
+// pi-exact3 slab plan of the tile trait (moe_core::exact_tile_slab_leaves): 64 positions per staged slab for every M
+// (64 / M leaves), so the M = 2 down projection stages 4x fewer slabs (16 instead of 64 barriers per tile) and every
+// quarter of the block decodes weights. Schedule only (any split of the depth-first walk is the same sequence of adds:
+// tests/moe_exact_grouped_order_tests.cpp tile_dot over every slab size). STRIX_MOE_EXACT_TILE_SLAB64=0 restores the
+// 8-leaf slabs; M = 8 (gate/up of a 2048 hidden) is the same kernel either way.
+inline constexpr strix::lever::Decl exact_grouped_tile_slab_lever{
+    .name = "moe_exact_grouped_tile_slab64", .env = "STRIX_MOE_EXACT_TILE_SLAB64", .exactness = strix::lever::Exactness::bitwise,
+    .default_on = true, .source = "pi-exact3: moe_exact_grouped_selftest grouped == serial bytes with both slab plans"};
+bool exact_grouped_tile_wide_slab() {
+    static const bool on = strix::lever::select(exact_grouped_tile_slab_lever, {}).on;
+    return on;
+}
 
 template <typename In>
 void exact_grouped_project_tile(WeightKind kind, ExactAddr<const In> input, std::uint32_t K, std::uint32_t E, const void* w,
@@ -1386,16 +1398,19 @@ void exact_grouped_project_tile(WeightKind kind, ExactAddr<const In> input, std:
     std::uint32_t out_offset, std::uint32_t out_group, const std::uint32_t* status, hipStream_t stream) {
     if (!moe_core::exact_tile_width(width) || outs % moe_core::exact_tile_outputs || !exact_tile_kind(kind))
         throw std::invalid_argument("exact grouped tile projection: geometry or weight kind");
-    const auto lds = static_cast<unsigned>(moe_core::exact_tile_lds_bytes(width));
+    const bool wide = exact_grouped_tile_wide_slab();
+    const auto lds = static_cast<unsigned>(moe_core::exact_tile_lds_bytes(width, wide));
     const dim3 grid(outs / moe_core::exact_tile_outputs, E), block(moe_core::exact_tile_threads);
     const auto terms = width / moe_core::exact_tile_leaves;
-#define STRIX_EXACT_TILE_TERMS(kind_name, n) \
-    STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_tiled_expert_projection_kernel<In, WeightKind::kind_name, n>), grid, block, lds, \
-        stream, input, K, w, outs, offsets, pairs, out, out_offset, out_group, status)
+#define STRIX_EXACT_TILE_TERMS(kind_name, n, leaves) \
+    STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_tiled_expert_projection_kernel<In, WeightKind::kind_name, n, leaves>), grid, \
+        block, lds, stream, input, K, w, outs, offsets, pairs, out, out_offset, out_group, status)
 #define STRIX_EXACT_TILE_CASE(kind_name) \
-    if (terms == 8U) STRIX_EXACT_TILE_TERMS(kind_name, 8U); \
-    else if (terms == 4U) STRIX_EXACT_TILE_TERMS(kind_name, 4U); \
-    else STRIX_EXACT_TILE_TERMS(kind_name, 2U)
+    if (terms == 8U) STRIX_EXACT_TILE_TERMS(kind_name, 8U, 8U); \
+    else if (terms == 4U && wide) STRIX_EXACT_TILE_TERMS(kind_name, 4U, 16U); \
+    else if (terms == 4U) STRIX_EXACT_TILE_TERMS(kind_name, 4U, 8U); \
+    else if (wide) STRIX_EXACT_TILE_TERMS(kind_name, 2U, 32U); \
+    else STRIX_EXACT_TILE_TERMS(kind_name, 2U, 8U)
     switch (kind) {
     case WeightKind::f32: STRIX_EXACT_TILE_CASE(f32); break;
     case WeightKind::f16: STRIX_EXACT_TILE_CASE(f16); break;

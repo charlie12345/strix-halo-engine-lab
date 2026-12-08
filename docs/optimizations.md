@@ -1749,6 +1749,24 @@ ms per MoE layer against 261-275 ms for the wave form; 1024 rows: 18-20 against 
 35B-A3B UD-Q4_K_XL EXACT 8K prefill, same node, ABBA: 21269 / 22339 ms -> 16572 / 16752 ms with identical logits
 and ids; the off switch gives 22416 ms and the same logits; EXACT C1 MTP decode is unchanged (5.30-5.36 s, same ids).
 
+The tile trait stages 64 operand positions per slab for every leaf length M (64 / M depth-first leaves; an in-slab
+tree of log2(64 / M) levels and a binary counter over the remaining levels) by default
+(`STRIX_MOE_EXACT_TILE_SLAB64`, `=0` restores 8-leaf slabs). Any split of the depth-first walk adds the same operands
+in the same order, so the bits are unchanged; the M = 2 down projection stages 8 slabs per tile instead of 32 (16
+instead of 64 barriers) and every quarter of the block decodes weights. M = 8 is the same kernel either way. Measured
+(one Strix node, 8192 rows, Q4_K gate/up, Q4_K / Q5_K / Q6_K down, every output byte equal to the serial row loop,
+ABAB): 95-101 ms per MoE layer against 101-109 ms with 8-leaf slabs.
+
+The prompt-tile HC projection (the staged form's down role, Q8_0 down, prompt rows with one uniform row pitch) runs
+as a register-tiled trait by default (`STRIX_HC_ROWS_TILE`, `=0` keeps the staged form for both roles): a block owns
+64 rows x 128 low-rank outputs and each thread 8 x 8 chains, with 32-feature slabs of activations and decoded Q8_0
+coefficients staged in LDS. Each chain is the staged form's chain (zero, then value x coefficient fused-added over
+features in ascending order, the same scale and sigmoid tail), so the bits are the staged form's; the injection role
+keeps the staged form. `STRIX_HC_ROWS_TILE_CHECK=1` reruns the staged down role and compares every low value
+(diagnostic). Measured (one Strix node, Qwen4 35B-A3B UD-Q4_K_XL EXACT 8K prefill, ABAB, logits and ids identical in
+every arm, 81 of 81 checked HC calls with 0 differing bytes): both levers off 16216 / 16241 / 16259 ms, both on
+12729 / 12743 / 12752 ms; HC trait alone 13483 ms, slab plan alone 15661 ms.
+
 For native H32 IQ4_NL packs on HIP TURBO, FP32 activation staging (`STRIX_MOE_H32_DECODE_STAGE`, default on, `=0` off) runs
 on the wave-row routed experts in both CLI and HTTP. Gate and up share one signed Hadamard image of each input
 token. The slot activation applies the same transform after SiLU-times-up for down. The packed IQ4_NL scale,

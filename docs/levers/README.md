@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1932. Undocumented: 942. Unreferenced candidates: 205.
+Switches: 1934. Undocumented: 942. Unreferenced candidates: 205.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -812,6 +812,7 @@ Removal candidates, not proven dead.
 | `STRIX_GDN_FUSED_NORM` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_GDN_GATES_ANYORDER` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_GDN_GATES_ROWS` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_GDN_ISLAND_IU4` | flag | on | unclassified | `docs/engine/decode/optimization-profile.md` |
 | `STRIX_GDN_LANES` | choice | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_GDN_LANE_WAVES` | choice | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_GDN_PREFILL_BF16_WORKSPACE` | flag | off | profile | `docs/optimizations.json` |
@@ -1901,6 +1902,7 @@ Removal candidates, not proven dead.
 | `STRIX_QWEN_PF_SPLIT_TEST` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QWEN_PF_STAGE_EMULATE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QWEN_PREFILL_LOWBIT_PLAN` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_QWEN_PROFILE_ALLOW_PENDING` | flag | off | unclassified | `docs/engine/kernels/gdn-fp16-chunk.md` |
 | `STRIX_QWEN_PROMPT_CAPABILITY` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_QWEN_PROMPT_GROUPED_MOE` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_QWEN_PROMPT_MOE_WMMA` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |

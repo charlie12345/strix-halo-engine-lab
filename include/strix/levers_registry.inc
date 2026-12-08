@@ -1669,6 +1669,7 @@
 {"STRIX_QWEN_PF_SPLIT_TEST", "text", "site", "unclassified", ""},
 {"STRIX_QWEN_PF_STAGE_EMULATE", "text", "site", "unclassified", ""},
 {"STRIX_QWEN_PREFILL_LOWBIT_PLAN", "text", "site", "unclassified", ""},
+{"STRIX_QWEN_PROFILE_ALLOW_PENDING", "flag", "off", "unclassified", "docs/engine/kernels/gdn-fp16-chunk.md"},
 {"STRIX_QWEN_PROMPT_CAPABILITY", "text", "site", "unclassified", "docs/engine/prefill/teacher-forced-tiled-prefill.md"},
 {"STRIX_QWEN_PROMPT_GROUPED_MOE", "text", "site", "unclassified", "docs/engine/prefill/teacher-forced-tiled-prefill.md"},
 {"STRIX_QWEN_PROMPT_MOE_WMMA", "text", "site", "unclassified", "docs/engine/prefill/teacher-forced-tiled-prefill.md"},

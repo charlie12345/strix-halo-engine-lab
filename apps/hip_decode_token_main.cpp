@@ -6610,12 +6610,14 @@ static int run_decode_entry(
             }
             return views;
         };
-        const auto pair_dump_state = [&](std::uint32_t begin, std::uint32_t end, std::string_view owner) {
+        const auto pair_dump_state = [&](std::uint32_t begin, std::uint32_t end, std::string_view owner, bool end_marker = true) {
             if (!strix::qwen_pp::dump_enabled()) return;
             check_hip(hipDeviceSynchronize(), "pair handoff digest producer fence");
             const auto views = pair_state_views(begin, end, session.next_position);
             std::vector<std::byte> staging(strix::qwen_pp::seam_piece_bytes);
             for (std::uint32_t layer = begin; layer <= end; ++layer) {
+                // The end of an inner state run is a layer of the other rank: no file (the model end keeps its marker).
+                if (layer == end && !end_marker) break;
                 std::uint64_t hash = 14695981039346656037ULL, bytes = 0;
                 std::string metadata;
                 for (const auto& view : views) if (view.first.layer == layer) {
@@ -7021,7 +7023,11 @@ static int run_decode_entry(
                     }, [](std::span<const std::byte> data) { return strix::dist::crc32c(data); },
                     [&] { pair_abort("pair handoff state transfer failed"); }, pair_geometry.layers);
                 check_hip(hipDeviceSynchronize(), "pair handoff installed state fence");
-                pair_dump_state(pair_rank == 0U ? 0U : pair_state_begin, pair_geometry.layers, pair_rank == 0U ? "handoff-r0" : "handoff-r1");
+                // Rank 1 digests only the state it computed: one dump per owned run (v > 1 owns several; v = 1 one run
+                // [state_begin, L), the same files as before). Layers between its runs belong to rank 0.
+                if (pair_rank == 0U) pair_dump_state(0U, pair_geometry.layers, "handoff-r0");
+                else for (const auto& run : pair_runs)
+                    pair_dump_state(run.first, run.second, "handoff-r1", run.second == pair_geometry.layers);
                 std::fprintf(stderr, "qwen-handoff rank=%u handoff-bytes=%llu handoff-seconds=%.6f prefill-handoff-seconds=%.6f\n",
                     pair_rank, static_cast<unsigned long long>(handoff_bytes),
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - handoff_start).count(),

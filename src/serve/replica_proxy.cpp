@@ -236,6 +236,7 @@ Json ReplicaProxy::status() const {
         row.set("forwarded", Json(counters_[r].forwarded));
         row.set("failed", Json(counters_[r].failed));
         row.set("refused_at_dispatch", Json(counters_[r].refused));
+        row.set("unverified_at_dispatch", Json(counters_[r].unverified));
         row.set("by_session", Json(counters_[r].by_session));
         row.set("by_prefix", Json(counters_[r].by_prefix));
         row.set("by_load", Json(counters_[r].by_load));
@@ -338,7 +339,7 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
 
         // Streams (SSE, or any body without a length) pass through as they arrive; a body with a Content-Length is
         // delivered whole, so the client sees the same bytes and the same framing a replica would send.
-        bool started = false, streaming = false, client_lost = false, refused = false;
+        bool started = false, streaming = false, client_lost = false, refused = false, unverified = false;
         int status = 0;
         std::string content_type, buffered;
         std::vector<std::pair<std::string, std::string>> headers;
@@ -350,6 +351,13 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
             if (head.status == 409 && head.header(kRefusalHeader) == kRefusalWorkerIdentity) {
                 refused = true;
                 return true;
+            }
+            // Participation: the placed worker names itself on the head once it verified the expectations. A worker
+            // that did not (an older build at the same socket ignores the headers) is never relayed: stop reading,
+            // which cancels its request, quarantine it and place the request again.
+            if (!expect_worker.empty() && head.header(kAdmittedWorkerHeader) != expect_worker) {
+                unverified = true;
+                return false;
             }
             content_type = head.header("content-type");
             for (const auto& h : head.headers)
@@ -368,7 +376,7 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
             return true;
         };
         sink.on_data = [&](std::string_view data) {
-            if (refused) return true;
+            if (refused || unverified) return true;
             if (!streaming) { buffered.append(data); return true; }
             if (!response.write(data)) { client_lost = true; return false; }
             return true;
@@ -376,9 +384,9 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
         const auto result = http_exchange(out, sink);
         placement.release();
 
-        if (refused) {
+        if (refused || unverified) {
             // Same quarantine as a failed status probe; the next sweep re-admits the worker only with the admitted
-            // execution. The refused worker ran nothing, so another replica may take the request.
+            // execution. Nothing of this attempt reached the client, so another replica may take the request.
             {
                 const std::lock_guard lock(mutex_);
                 if (generations_[replica] == generation) {
@@ -386,7 +394,7 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
                     ++generations_[replica];
                     router_.forget(replica);
                 }
-                ++counters_[replica].refused;
+                ++(refused ? counters_[replica].refused : counters_[replica].unverified);
             }
             excluded |= 1ULL << replica;
             ++retried_;

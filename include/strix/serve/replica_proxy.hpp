@@ -62,7 +62,7 @@ public:
     [[nodiscard]] Json status() const;
 
 private:
-    struct Counters { std::uint64_t forwarded = 0, failed = 0, by_session = 0, by_prefix = 0, by_load = 0, refused = 0; };
+    struct Counters { std::uint64_t forwarded = 0, failed = 0, by_session = 0, by_prefix = 0, by_load = 0, refused = 0, unverified = 0; };
     void forward(const HttpRequest& request, HttpResponseWriter& response);
     ReplicaState probe(std::size_t replica, const std::string& connect_host) const;
 

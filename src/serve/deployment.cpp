@@ -41,7 +41,10 @@ bool refuse_unexpected_worker(const HttpRequest& request, HttpResponseWriter& re
     if (request.header(kExpectWorkerHeader).empty() && request.header(kExpectExecutionHeader).empty()) return false;
     const auto execution = callbacks.execution_identity ? callbacks.execution_identity() : std::string{};
     const auto why = dispatch_identity_refusal(request, worker_instance_id(), execution);
-    if (why.empty()) return false;
+    if (why.empty()) {
+        response.add_response_header(std::string(kAdmittedWorkerHeader), worker_instance_id());
+        return false;
+    }
     send_dispatch_refusal(response, why);
     return true;
 }

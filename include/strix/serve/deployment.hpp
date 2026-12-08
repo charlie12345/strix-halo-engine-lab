@@ -60,6 +60,10 @@ inline constexpr std::string_view kExpectWorkerHeader = "x-strix-expect-worker";
 inline constexpr std::string_view kExpectExecutionHeader = "x-strix-expect-execution";
 inline constexpr std::string_view kRefusalHeader = "x-strix-refusal";
 inline constexpr std::string_view kRefusalWorkerIdentity = "worker-identity";
+// A worker that checked the expectations above and accepted the placement names its instance on the response head, so
+// the router relays only work an admitted worker verified (a legacy worker at the same socket ignores the expectation
+// headers and never sends this one).
+inline constexpr std::string_view kAdmittedWorkerHeader = "x-strix-admitted-worker";
 // This process's worker instance (random per process, published as worker_instance_id on the status).
 [[nodiscard]] const std::string& worker_instance_id();
 // Empty when the request may run on the worker `instance` executing `execution`; otherwise the reason for the 409.

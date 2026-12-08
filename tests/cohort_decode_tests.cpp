@@ -2,6 +2,7 @@
 // Host-only tests for the shared multi-request decoder (strix/serve/cohort_decode.hpp) over a fake engine.
 // Invariant: every request's ids equal its solo greedy run, whatever joins, leaves, drafts or row plans happen.
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/serve/group_member_outcomes.hpp"
 #include "strix/serve/async_decode.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/serve/prefill_chunk_fallback.hpp"
@@ -25,6 +26,7 @@
 #include <limits>
 #include <iostream>
 #include <map>
+#include <new>
 #include <numeric>
 #include <set>
 #include <sstream>
@@ -1936,6 +1938,8 @@ public:
     std::uint32_t prefill_top(std::uint32_t lane) override { return next_id(ctx_.at(lane), kVocab); }
     void prefill_group(std::span<const CohortPrompt> members) override {
         if (on_group) on_group();
+        if (fence_fails) return fail_fence(members);
+        if (native_units) return native_group(members);
         std::uint64_t rows = 0;
         for (const auto& m : members) {
             used_lanes.insert(m.lane);
@@ -1980,8 +1984,70 @@ public:
     unsigned signalled = 0;                // members that carried a cancel signal into the pass
     std::vector<char> retired_lanes;       // lane_retired
     std::set<std::uint32_t> used_lanes;
+    // The HIP runner's grouped loop in miniature (native_units): each member runs its own native unit through the
+    // shared serve::run_group_prompts; the HTTP cancel of the member with a signal (native_cancel) arrives while its unit runs alone and the
+    // unit's cancel point throws KnownPrefillCancelled, as the runner's default cancel point does.
+    bool native_units = false;
+    bool native_cancel = false;            // the member with a cancel signal meets its cancel point
+    std::function<void()> on_native_unit;  // the HTTP cancel arriving inside the unit
+    unsigned boundary_cancels = 0;         // members ended at a native cancel point
+    // An indeterminate fence (fence_fails): every member is retired through the shared serve::retire_failed_slots and
+    // the report of the first member fails with std::bad_alloc (the runner formatting the error with no memory).
+    bool fence_fails = false;
+    std::vector<std::uint32_t> reported;  // lanes whose request the failure report reached
 
 private:
+    void native_group(std::span<const CohortPrompt> members) {
+        struct Unit {
+            const CohortPrompt* prompt;
+            bool prefilling;
+        };
+        std::vector<Unit> units;
+        for (const auto& m : members) units.push_back({&m, true});
+        const auto requested = [](const Unit& u) {
+            return u.prompt->cancelled != nullptr && *u.prompt->cancelled && (*u.prompt->cancelled)();
+        };
+        strix::serve::run_group_prompts(
+            [&]() -> Unit* {
+                for (auto& u : units)
+                    if (u.prefilling) return &u;
+                return nullptr;
+            },
+            [&](Unit& u) {
+                used_lanes.insert(u.prompt->lane);
+                if (native_cancel && u.prompt->cancelled != nullptr && *u.prompt->cancelled) {
+                    if (on_native_unit) on_native_unit();
+                    if (requested(u)) throw strix::KnownPrefillCancelled{};  // the native unit's cancel point
+                }
+                ctx_.at(u.prompt->lane).assign(u.prompt->tokens.begin(), u.prompt->tokens.end());
+                u.prefilling = false;
+            },
+            requested,
+            [&](Unit& u, bool boundary) {
+                u.prefilling = false;
+                boundary_cancels += boundary ? 1U : 0U;
+                abandoned.push_back(u.prompt->lane);
+            });
+        group_members.push_back(members.size());
+    }
+    void fail_fence(std::span<const CohortPrompt> members) {
+        fence_fails = false;
+        if (retired_lanes.size() < ctx_.size()) retired_lanes.resize(ctx_.size(), 0);
+        std::vector<std::uint32_t> lanes;
+        for (const auto& m : members) {
+            lanes.push_back(m.lane);
+            used_lanes.insert(m.lane);
+        }
+        const std::uint32_t oom = lanes.front();
+        strix::serve::retire_failed_slots(
+            lanes, [](std::uint32_t) noexcept { return true; },
+            [this](std::uint32_t lane) noexcept { retired_lanes[lane] = 1; },
+            [this, oom](std::uint32_t lane) {
+                if (lane == oom) throw std::bad_alloc();
+                reported.push_back(lane);
+            });
+        throw std::runtime_error("fence indeterminate");
+    }
     std::uint32_t passes_;
     bool compact_ = false;
     std::vector<std::vector<std::uint32_t>> ctx_ = std::vector<std::vector<std::uint32_t>>(9);
@@ -2098,6 +2164,98 @@ void test_group_cancel_and_retired_lanes() {
                   "all lanes retired: each waiting request ends with the named error");
     }
     std::cout << "group cancel and retired lanes: cancel ends one member, retired lanes never admitted\n";
+}
+
+// cx-revcache6 HIGH 1: an HTTP cancel that reaches a member while its native unit runs alone inside a grouped pass
+// (the unit's cancel point throws KnownPrefillCancelled) ends that member alone: zero ids, peers keep their solo ids,
+// the pass and the decoder continue, and the next requests (on the same lanes) are admitted and complete.
+// cx-revcache6 HIGH 2: an indeterminate fence whose failure report runs out of memory for one member still retires
+// every member before any report; the next admission never selects a retired lane.
+void test_native_cancel_and_fence_oom() {
+    const auto make = [](std::uint64_t id, std::uint32_t rows) {
+        CohortRequest r;
+        r.id = id;
+        r.max_tokens = 3;
+        for (std::uint32_t k = 0; k < rows; ++k)
+            r.prompt.push_back((k * 11U + static_cast<std::uint32_t>(id) * 5U) % GroupPassesBackend::kVocab);
+        return r;
+    };
+    {
+        GroupPassesBackend be(3U);
+        be.native_units = true;
+        CohortDecoder dec(be, passes_config());
+        bool cancel = false;
+        std::vector<CohortRequest> burst;
+        for (std::uint64_t i = 0; i < 3; ++i) burst.push_back(make(i + 1U, 200U));
+        burst[1].cancelled = [&cancel] { return cancel; };
+        for (const auto& r : burst) dec.submit(r);
+        // The cancelled request's unit is the one whose cancel point fires.
+        be.native_cancel = true;
+        be.on_native_unit = [&cancel] { cancel = true; };
+        bool escaped = false;
+        try {
+            dec.run();
+        } catch (const strix::KnownPrefillCancelled&) {
+            escaped = true;
+        }
+        check(!escaped, "native cancel: the cancel point never escapes the grouped pass");
+        const auto done = dec.take_finished();
+        check(done.size() == 3U && be.group_members == std::vector<std::size_t>{3U},
+              "native cancel: one grouped pass of three, every request finishes");
+        check(be.boundary_cancels == 1U && be.abandoned.size() == 1U,
+              "native cancel: only the cancelled member ends at its native boundary");
+        for (const auto& r : done) {
+            if (r.id == 2U)
+                check(r.cancelled && r.finish == "cancelled" && r.error.empty() && r.ids.empty(),
+                      "native cancel: the cancelled member ends cancelled with zero ids");
+            else
+                check(!r.cancelled && r.error.empty() && r.ids == solo(burst.at(r.id - 1U), GroupPassesBackend::kVocab),
+                      "native cancel: the peers keep their solo ids");
+        }
+        be.native_cancel = false;
+        const std::uint32_t cancelled_lane = be.abandoned.front();
+        be.used_lanes.clear();
+        std::vector<CohortRequest> next;
+        for (std::uint64_t i = 0; i < 3; ++i) next.push_back(make(i + 10U, 150U));
+        for (const auto& r : next) dec.submit(r);
+        dec.run();
+        const auto again = dec.take_finished();
+        check(again.size() == 3U && be.used_lanes.contains(cancelled_lane), "native cancel: the cancelled lane is admitted again");
+        for (const auto& r : again)
+            check(!r.cancelled && r.error.empty() && r.ids == solo(next.at(r.id - 10U), GroupPassesBackend::kVocab),
+                  "native cancel: the next admission completes with solo ids");
+    }
+    {
+        GroupPassesBackend be(3U);
+        be.fence_fails = true;  // the first member's report fails before any later member is reported
+        CohortDecoder dec(be, passes_config());
+        std::vector<CohortRequest> burst;
+        for (std::uint64_t i = 0; i < 3; ++i) burst.push_back(make(i + 1U, 100U));
+        for (const auto& r : burst) dec.submit(r);
+        dec.run();
+        const auto done = dec.take_finished();
+        check(done.size() == 3U, "fence oom: every member of the failed pass ends");
+        for (const auto& r : done) check(!r.error.empty() && r.ids.empty(), "fence oom: the failed members end with an error");
+        const std::set<std::uint32_t> poisoned = be.used_lanes;
+        check(poisoned.size() == 3U, "fence oom: the failed pass held three lanes");
+        for (const auto lane : poisoned)
+            check(lane < be.retired_lanes.size() && be.retired_lanes[lane] != 0,
+                  "fence oom: every poisoned lane is retired although a report ran out of memory");
+        check(be.reported.size() == 2U, "fence oom: the reports after the failing one still run");
+        be.used_lanes.clear();
+        std::vector<CohortRequest> next;
+        for (std::uint64_t i = 0; i < 3; ++i) next.push_back(make(i + 10U, 100U));
+        for (const auto& r : next) dec.submit(r);
+        dec.run();
+        const auto again = dec.take_finished();
+        check(again.size() == 3U, "fence oom: the next requests finish");
+        for (const auto lane : be.used_lanes)
+            check(!poisoned.contains(lane), "fence oom: the next admission never selects a poisoned lane");
+        for (const auto& r : again)
+            check(r.error.empty() && r.ids == solo(next.at(r.id - 10U), GroupPassesBackend::kVocab),
+                  "fence oom: the next requests complete with solo ids");
+    }
+    std::cout << "native cancel and fence oom: one member cancelled at its native boundary, poisoned lanes retired\n";
 }
 
 void test_group_passes() {
@@ -4388,6 +4546,7 @@ int main(int argc, char** argv) {
     test_group_gap_room(true);
     test_group_passes();
     test_group_cancel_and_retired_lanes();
+    test_native_cancel_and_fence_oom();
     test_burst_one_pass();
     test_group_gap_cold();
     test_gap_forward_price();

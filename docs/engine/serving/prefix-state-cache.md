@@ -721,9 +721,17 @@ this way.
 The cohort restore receives each request's cancel signal through
 `CohortPrompt::cancelled`. A member cancelled before its copies are issued writes nothing.
 A member cancelled after issue rolls back alone after the shared fence. The decoder ends
-that member as `cancelled` and the other members continue. A failed cohort fence retires
-every poisoned member slot after the device drain proof (or a fail-stop that retains the
-owners). `CohortBackend::lane_retired` keeps admission off retired lanes. When every lane
+that member as `cancelled` and the other members continue. The grouped prompt loop
+(`serve::run_group_prompts`) applies the same rule to a cancel that reaches a member
+while its native unit runs alone: the unit's cancel point ends that member at its
+boundary, as on the single-request route, and the pass continues with its peers.
+A failed cohort fence retires every poisoned member slot after the device drain proof
+(or a fail-stop that retains the owners). Retirement has two phases
+(`serve::retire_failed_slots`): every affected slot is first marked retired and drained
+without allocation, then each request is ended with its error. A failure while
+reporting one slot, such as running out of memory while formatting the error, leaves
+every affected slot retired and still reports the others.
+`CohortBackend::lane_retired` keeps admission off retired lanes. When every lane
 is retired, waiting requests end with the named error
 `admit: no usable lane (every lane is retired)`. The session publication of a restore
 moves its prepared metadata inside the restore transaction, and the cohort commit

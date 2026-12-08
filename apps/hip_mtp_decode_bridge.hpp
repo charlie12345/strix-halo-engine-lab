@@ -20,6 +20,7 @@
 #include "strix/serve/engine.hpp"
 #include "strix/serve/prefix_join.hpp"
 #include "strix/serve/prefill_group.hpp"
+#include "strix/serve/group_member_outcomes.hpp"
 #include "strix/qpf2k_defaults.hpp"
 #include "strix/hip_indexed_attention_launcher.hpp"
 #include "strix/serve/health.hpp"
@@ -1573,6 +1574,7 @@ public:
         bool active = false;     // the slot holds a request (prefilling or decoding)
         bool prefilling = false; // its prompt is still running (interleaved admission)
         bool retired = false;    // a failed native owner must never be leased again
+        bool retire_due = false; // fenced by retire_fence, its request not yet ended by retire_report
         std::unique_ptr<TiledMtpPrompt> prefill;
         Slot* waits_for=nullptr;
         serve::PrefixJoinWait join_wait;
@@ -1916,13 +1918,18 @@ public:
         }
         cohort_defer_ = false;
         restore_cohort(members);
-        for (;;) {
-            Slot* prompt = nullptr;
-            for (auto* s : members)
-                if (s->prefilling && !s->retired && (!prompt || s->order < prompt->order)) prompt = s;
-            if (!prompt) break;
-            if (!run_prompt_group(*prompt) && !run_prompt_windows(*prompt)) step_single_prompt(*prompt);
-        }
+        // Shared grouped loop: a member's own cancel (before its unit, or at a native cancel point of a unit it runs
+        // alone) ends that member exactly as the standalone runner does (cancel_prefill) and its peers continue.
+        serve::run_group_prompts(
+            [&]() -> Slot* {
+                Slot* prompt = nullptr;
+                for (auto* s : members)
+                    if (s->prefilling && !s->retired && (!prompt || s->order < prompt->order)) prompt = s;
+                return prompt;
+            },
+            [this](Slot& s) { if (!run_prompt_group(s) && !run_prompt_windows(s)) step_single_prompt(s); },
+            [](const Slot& s) { return cancel_requested(s); },
+            [this](Slot& s, bool boundary) { cancel_prefill(s, boundary); });
         // A failed member's own exception is only in its retired result (retire_failed_slot): name it in the error.
         std::vector<serve::GroupMemberFailure> failed;
         for (std::size_t k = 0; k < members.size(); ++k) {
@@ -1959,13 +1966,14 @@ public:
         } catch (...) {
             for (auto* member : members) if (member->prefill) member->prefill->cancel_cohort_member();
             // A failed cohort fence poisoned its members' sessions: their destinations are indeterminate. Each such
-            // slot is retired (never leased again, lane_retired) after the device drain proof of retire_failed_slot
+            // slot is retired (never leased again, lane_retired) with the device drain proof of retire_fence
             // (recover_or_fail_stop: proven quiescent, else the process stops retaining every owner) before the
             // error reaches the scheduler, so no admission can reset or reuse it while a copy may still run.
-            const auto error = std::current_exception();
-            for (auto* member : members)
-                if (!member->retired && member->session->health == SerialSessionHealth::poisoned)
-                    retire_failed_slot(*member, exception_message(error));
+            // Every poisoned member is fenced (retired + drained, no allocation) before any of them is reported, so
+            // an allocation failure while reporting leaves no poisoned member admissible.
+            retire_failed_slots(members, [](Slot* member) noexcept {
+                return !member->retired && member->session->health == SerialSessionHealth::poisoned;
+            }, std::current_exception());
             throw;
         }
         for (std::size_t i = 0; i < deferred.size(); ++i) deferred[i]->prefill->adopt_cohort_restore(cohort[i].restored);
@@ -2325,8 +2333,8 @@ private:
             return decode_live(live);
         } catch (...) {
             if (!options_.http_serve) throw;
-            const auto message = exception_message(std::current_exception());
-            for (auto* s : live) if (s->active || s->request.on_finish) retire_failed_slot(*s, message);
+            retire_failed_slots(live, [](Slot* s) noexcept { return s->active || static_cast<bool>(s->request.on_finish); },
+                                std::current_exception());
             return false;
         }
     }
@@ -2486,8 +2494,9 @@ public:
     // A failed scheduling turn may have touched both a parked prompt and a shared forward.
     // Keep the listener running and leave the affected owners out of later admissions.
     void recover_http_step(std::exception_ptr failure) {
-        const auto message = exception_message(failure);
-        for (auto& s : slots_) if (s->active || s->request.on_finish) retire_failed_slot(*s, message);
+        retire_failed_slots(slots_, [](const std::unique_ptr<Slot>& s) noexcept {
+            return s->active || static_cast<bool>(s->request.on_finish);
+        }, failure);
     }
 
     // Snapshot committed frontiers on the engine thread before dropping any slot state.
@@ -2527,7 +2536,16 @@ private:
     }
     void fail_http_slot(Slot& s, const std::exception_ptr& error) {
         if (!options_.http_serve) std::rethrow_exception(error);
-        retire_failed_slot(s, exception_message(error));
+        const std::array<Slot*, 1> one{&s};
+        retire_failed_slots(one, [](Slot*) noexcept { return true; }, error);
+    }
+    // serve::retire_failed_slots bound to this runner: every affected slot is fenced (retire_fence) before any is
+    // reported (retire_report, which formats `error`); a failure while reporting one slot never leaves another
+    // affected slot admissible.
+    template <class Slots, class Affected>
+    void retire_failed_slots(const Slots& slots, Affected&& affected, const std::exception_ptr& error) {
+        serve::retire_failed_slots(slots, affected, [this](const auto& s) noexcept { retire_fence(*s); },
+                                   [this, &error](const auto& s) { retire_report(*s, error); });
     }
     // A submitter belongs to its request, even when the next launch needs its scratch quiescent.
     bool drain_prompt_submitters(Slot* solo = nullptr, std::span<Slot* const> group = {}) {
@@ -2542,16 +2560,27 @@ private:
         }
         return true;
     }
-    void mark_retired(Slot& slot) {
+    void mark_retired(Slot& slot) noexcept {
         if (slot.retired) return;
         slot.retired = true;
         usable_slots_.fetch_sub(1, std::memory_order_relaxed);
     }
-    void retire_failed_slot(Slot& s, const std::string& error) {
+    // Retirement phase 1: allocation-free. From here the slot is never leased again (lane_retired); its async
+    // submitter has stopped and the device drain is proven, or the process stops retaining every owner
+    // (recover_or_fail_stop; a submitter wait that throws terminates, which is the same fail-stop).
+    void retire_fence(Slot& s) noexcept {
         mark_retired(s);
+        s.retire_due = true;
         if (&s == slots_.front().get()) prompt_group_failed_ = true;
         if (s.prefill) s.prefill->wait_for_failed_request();
         s.target->guard()->recover_or_fail_stop();
+    }
+    // Retirement phase 2 (only for a slot retire_fence marked): releases the slot's owners and ends its request with
+    // the error. Fallible (the message, the constraint verdict, the finish callback); the slot stays retired, and its
+    // request is still ended when the error cannot be formatted.
+    void retire_report(Slot& s, const std::exception_ptr& error) {
+        if (!s.retire_due) return;
+        s.retire_due = false;
         auto& tiled = s.parents->tiled;
         if (tiled.block_owner) tiled.block_owner->abandon_pending_completion();
         for (const auto& tail : tiled.tails) tail.owner->abandon_pending_completion();
@@ -2567,12 +2596,18 @@ private:
         s.greedy.reset();
         s.pending = {};
         if (s.runtime) s.runtime->cancel();
-        s.result.finish = "execution_failure";
-        s.result.error = error;
-        if (s.request.constraint) s.result.constraint = s.request.constraint->verdict(s.result.finish);
         auto finish_request = std::move(s.request.on_finish);
+        std::exception_ptr reporting;
+        try {
+            s.result.finish = "execution_failure";
+            s.result.error = exception_message(error);
+            if (s.request.constraint) s.result.constraint = s.request.constraint->verdict(s.result.finish);
+        } catch (...) {
+            reporting = std::current_exception();
+        }
         s.request = {};
         if (finish_request) finish_request(s.result);
+        if (reporting) std::rethrow_exception(reporting);
     }
     // Off under the shared scheduler: a joiner would wait for a producer the caller schedules (stepped lane prompts).
     bool prefix_join_on() const noexcept {return options_.prefix_cache_inflight && interleave_ && !service_mode_ && !external_scheduler_;}
@@ -2951,8 +2986,7 @@ private:
             prompt_group_failed_ = true;
             group_owner.abandon_pending_completion();
             if (!lead.group) mark_retired(*slots_.front());
-            const auto message = exception_message(std::current_exception());
-            for (auto* s : group_slots) retire_failed_slot(*s, message);
+            retire_failed_slots(group_slots, [](Slot*) noexcept { return true; }, std::current_exception());
             return true;
         }
         for (std::size_t k = 0; k < members.size(); ++k) {
@@ -3013,8 +3047,7 @@ private:
         try { tickets = HipMtpWindowVerifier::prompt_rows_cohort(requests); }
         catch (...) {
             if (!options_.http_serve) throw;
-            const auto message = exception_message(std::current_exception());
-            for (auto* s : members) retire_failed_slot(*s, message);
+            retire_failed_slots(members, [](Slot*) noexcept { return true; }, std::current_exception());
             return true;
         }
         for (std::size_t k = 0; k < members.size(); ++k) {

@@ -2,6 +2,7 @@
 #include "strix/prompt_terminal_diagnostics.hpp"
 #include "strix/spec/verify/mtp_target_window_payload.hpp"
 #include "strix/serve/state_cache_stats.hpp"
+#include "strix/serve/group_member_outcomes.hpp"
 #include <array>
 #include <stdexcept>
 #include <climits>
@@ -1421,6 +1422,29 @@ void cohort_two_phase_tests() {
             r.outcome[0]==RestoreOutcome::restored && r.outcome[1]==RestoreOutcome::commit_failed &&
             r.outcome[2]==RestoreOutcome::cancelled_after_issue && r.outcome[3]==RestoreOutcome::cancelled_after_issue,
             "driver: an out-of-memory commit keeps member 0 and rolls back 1..3 with no allocation in the handler");
+        // cx-revcache6 HIGH 2: an indeterminate fence poisoned members 0, 2 and 3; their retirement runs with the heap
+        // exhausted. Every poisoned slot is fenced (retired, drained) before any report; the report formats the error
+        // (a real std::string allocation, which fails), each failure is isolated, and the first one reaches the caller.
+        struct RetireSlot {bool poisoned=false,retired=false,due=false,drained=false;std::size_t fenced_before_report=0;bool reported=false;};
+        std::array<RetireSlot,4> retire_slots{};
+        retire_slots[0].poisoned=retire_slots[2].poisoned=retire_slots[3].poisoned=true;
+        std::size_t fenced_slots=0,retire_reports=0;bool retire_oom=false;
+        prefix_test_fail_host_allocations=true;
+        try {
+            strix::serve::retire_failed_slots(retire_slots,[](const RetireSlot& s) noexcept {return s.poisoned && !s.retired;},
+                [&fenced_slots](RetireSlot& s) noexcept {s.retired=s.due=s.drained=true;++fenced_slots;},
+                [&](RetireSlot& s) {
+                    if(!s.due) return;
+                    s.due=false;s.fenced_before_report=fenced_slots;++retire_reports;
+                    const std::string message=std::string("prefix restore: fence indeterminate on member ")+std::to_string(retire_reports);
+                    s.reported=!message.empty();
+                });
+        } catch(const std::bad_alloc&) {retire_oom=true;}
+        prefix_test_fail_host_allocations=false;
+        require(retire_oom && fenced_slots==3 && retire_reports==3 && !retire_slots[1].retired,"retire: the report allocation fails, only poisoned slots are fenced");
+        for(const auto& s:retire_slots) if(s.poisoned)
+            require(s.retired && s.drained && !s.due && !s.reported && s.fenced_before_report==3,
+                "retire: every poisoned slot is retired and drained before the first report, each report is attempted");
     }
     snapshot_shim=true;drain_error=copy_error=hipSuccess;queued=false;copies_before_failure=UINT_MAX;
     const auto producer=reinterpret_cast<hipStream_t>(2),predictor=reinterpret_cast<hipStream_t>(3);

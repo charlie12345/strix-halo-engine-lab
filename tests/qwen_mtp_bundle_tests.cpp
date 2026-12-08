@@ -383,9 +383,10 @@ int main(int argc,char** argv) try {
             pinned|=argument==std::string(find_mtp_draft_profile("qwen4-base")->sidecar_sha256);
             if(argument.starts_with("--") && k+1<q4.argv.size() && !q4.argv[k+1].starts_with("--")) q4_map[argument]=q4.argv[k+1];
         }
-        // kept: the union, the HC rows, the context head; the draft vocabulary is the prefix spec; dropped: the Q4 copy
-        require(union_rows && hyper_rows && !q4_rows && chain && pinned && q4.argv.size()+1U==built.argv.size(),
-            "the Qwen4 registry bundle drops exactly the Q4 draft head switch");
+        // kept: the union, the HC rows, the context head and (single request, measured) the Q4_0 prefix rows; the draft
+        // vocabulary is the prefix spec: the bundle carries the recipe's options unchanged in count
+        require(union_rows && hyper_rows && q4_rows && chain && pinned && q4.argv.size()==built.argv.size(),
+            "the single-request Qwen4 registry bundle keeps the Q4 draft head switch beside the prefix vocabulary");
         require(q4_map["--mtp-draft-vocab"]=="prefix:98304,controls:248044-248077" &&
                 q4_map["--mtp-draft-context-vocab"]=="4096", "the Qwen4 registry bundle carries the prefix vocabulary");
         require(q4_map["--mtp-candidate-depth"]=="7" && q4_map["--mtp-target-window-rows"]=="8" &&

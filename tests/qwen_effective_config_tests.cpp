@@ -5345,10 +5345,21 @@ int main(int argc, char** arguments) {
                 "window hyper-mix without the HC organization is refused at resolution, naming the flags");
             organized.insert(organized.end(),{"--parallel-hyper-mix","--staged-hyper-projections","--fused-staged-hyper-mix",
                 "--typed-fused-hyper-projections","--prefetch-typed-hyper-rows","--prefetch-q8-hyper-output"});
+            // Unset STRIX_MTP_GREEDY_ROWS is automatic: without the virtual Q8 LM head (a K-quant head) the windows keep the
+            // per-row selectors (same tokens) and the route is admitted; an explicit greedy-rows request is refused at
+            // resolution, naming the flags.
+            const auto greedy_rows=[](const char* value) {
+                if(value) ::setenv("STRIX_MTP_GREEDY_ROWS",value,1); else ::unsetenv("STRIX_MTP_GREEDY_ROWS");
+            };
+            greedy_rows(nullptr);
+            const auto served_selectors=resolve(RequestedOptions{parse(organized),{}},memory);
+            expect(served_selectors.serve_prefill_notice.find("MTP target windows require resolved --virtual-q8-lm-head")==std::string::npos,
+                "a route without the virtual Q8 LM head keeps the per-row selectors under the automatic greedy-rows policy");
+            greedy_rows("1");
             const auto served_without_head=resolve(RequestedOptions{parse(organized),{}},memory);
             expect(!served_without_head.options.known_prefix_prefill_rows &&
                 served_without_head.serve_prefill_notice.find("MTP target windows require resolved --virtual-q8-lm-head")!=std::string::npos,
-                "greedy window rows without the virtual Q8 LM head are refused at resolution, naming the flags");
+                "explicit greedy window rows without the virtual Q8 LM head are refused at resolution, naming the flags");
             // With the virtual Q8 LM head the shared route adds its prefetch/wave8 pair; the explicit organization keeps
             // the QSA input, shared-expert and lane-chain organizations off.
             organized.emplace_back("--virtual-q8-lm-head");
@@ -5376,6 +5387,7 @@ int main(int argc, char** arguments) {
                 const auto missing=outcome(explicit_t);
                 expect(missing.first.find("MTP target windows require resolved --virtual-q8-lm-head --prefetch-q8-lm-head")!=
                     std::string::npos, "explicit-T server without LM-head prefetch is refused at resolution, naming the flag");
+                greedy_rows(nullptr);
                 explicit_t.emplace_back("--prefetch-q8-lm-head");
                 const auto admitted=outcome(explicit_t);
                 expect(admitted.first.empty() && admitted.second==8192U,

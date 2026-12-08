@@ -201,6 +201,31 @@ int main() {
         "bounded metadata describes the actual sidecar source profile without inventing full-file verification");
     rejects([&]{(void)fixture.bind();},"declared LFS/header identity cannot authorize live target borrowing");
     fixture.mark_full_verified();auto shared=fixture.bind();
+    {
+        // A K-quant target (UD packs: IQ4_NL embedding, Q6_K head) binds the same two tensors; its identity adds the
+        // GGUF types, so it never aliases the Q8_0 binding. Unsupported formats stay refused.
+        expect(strix::mtp_shared_target_type_supported(8) && strix::mtp_shared_target_type_supported(14) &&
+            strix::mtp_shared_target_type_supported(20) && !strix::mtp_shared_target_type_supported(2) &&
+            !strix::mtp_shared_target_type_supported(0),"shared target formats are Q8_0, Q4_K, Q5_K, Q6_K and IQ4_NL");
+        const auto retarget=[&](std::uint32_t embedding,std::uint32_t output) {
+            Fixture k=fixture;
+            k.target.tensors[0].ggml_type=embedding;k.target.tensors[1].ggml_type=output;
+            k.target.layout_identity=strix::model_manifest_layout_identity(k.target);
+            k.target_runtime=Fixture::runtime(k.target,id(4));
+            return k;
+        };
+        const auto kquant=retarget(20,14);
+        const auto bound=kquant.bind();
+        strix::validate_mtp_shared_target_binding(kquant.model,kquant.sidecar,kquant.sidecar_runtime,
+            kquant.target,kquant.target_runtime,id(4),bound);
+        expect(bound.target_embedding_tensor_index==0 && bound.target_output_tensor_index==1 &&
+            bound.compatibility_identity!=shared.compatibility_identity,
+            "a K-quant target binds its embedding and head with a distinct identity");
+        const auto q8=retarget(8,8);
+        expect(q8.bind().compatibility_identity==shared.compatibility_identity,"a Q8_0 pair keeps the incumbent identity");
+        const auto q40=retarget(20,2);
+        rejects([&]{(void)q40.bind();},"a Q4_0 target head is not a shared target format");
+    }
     strix::validate_mtp_shared_target_binding(fixture.model,fixture.sidecar,fixture.sidecar_runtime,
         fixture.target,fixture.target_runtime,id(4),shared);
     const auto draft=strix::build_mtp_draft_runtime_binding(fixture.sidecar,fixture.sidecar_runtime);

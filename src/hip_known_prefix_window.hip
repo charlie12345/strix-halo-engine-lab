@@ -3593,6 +3593,9 @@ std::vector<KnownWindowResult> HipKnownPrefixWindow::execute_prefill_segments(st
     }
     return impl_->execute_segments(owned,stage_ple);
 }
+bool HipKnownPrefixWindow::greedy_rows_available() const noexcept {
+    return !impl_->prefill && impl_->window.lm_head_rows_steps!=0U;
+}
 void HipKnownPrefixWindow::attach_greedy_rows(ExecutionBufferAddress partials,HipGreedyRowsReply* replies) {
     impl_->attach_greedy_rows(partials,replies);
 }

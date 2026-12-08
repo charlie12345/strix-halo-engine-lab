@@ -778,12 +778,21 @@ int main(){try{
     selected.deferred_moe_status=selected.virtual_q8_gdn_input=selected.prefetch_q8_gdn_input=selected.virtual_q8_gdn_output=
         selected.wave8_q8_gdn_input=selected.wave8_q8_gdn_output=true;
     // Issue 758: the greedy window rows run only on the virtual Q8 LM head, which the resolved decode profile (or
-    // --virtual-q8-lm-head) supplies; a resolved route without it is refused before any model load.
-    bool head_rejected=false;
-    try{strix::decode_cli::validate_resolved_mtp_cli(selected);}catch(const std::invalid_argument& e){
-        head_rejected=std::string(e.what()).starts_with("MTP target windows require resolved --virtual-q8-lm-head");
+    // --virtual-q8-lm-head) supplies. Unset STRIX_MTP_GREEDY_ROWS is automatic: a route without that head (a K-quant
+    // head) keeps the per-row selectors, same tokens, and is admitted; an explicit greedy-rows request is refused
+    // before any model load, naming the flag.
+    {
+        Env automatic("STRIX_MTP_GREEDY_ROWS",nullptr);
+        strix::decode_cli::validate_resolved_mtp_cli(selected);
     }
-    require(head_rejected,"MTP target windows without the virtual Q8 LM head are refused, naming the flag");
+    bool head_rejected=false;
+    {
+        Env requested("STRIX_MTP_GREEDY_ROWS","1");
+        try{strix::decode_cli::validate_resolved_mtp_cli(selected);}catch(const std::invalid_argument& e){
+            head_rejected=std::string(e.what()).starts_with("MTP target windows require resolved --virtual-q8-lm-head");
+        }
+    }
+    require(head_rejected,"explicit greedy window rows without the virtual Q8 LM head are refused, naming the flag");
     // A golden dump and a fixed single-request session build no window (hip_mtp_decode_bridge.hpp allocate_window):
     // the two window-only refusals (greedy head rows, window hyper-mix) must not reach them; the server still builds.
     {

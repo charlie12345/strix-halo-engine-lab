@@ -4,6 +4,7 @@
 #include "strix/host_phase_timing.hpp"
 #include "strix/spec/mtp/hip_mtp_window_verifier.hpp"
 #include "strix/spec/mtp/mtp_window_schedule.hpp"
+#include "strix/spec/mtp/mtp_decode_policy.hpp"
 #include "strix/spec/mtp/hip_mtp_head_spec.hpp"
 #include "strix/spec/mtp/mtp_payload_geometry.hpp"
 #include "strix/spec/verify/mtp_target_window_policy.hpp"
@@ -477,9 +478,22 @@ struct HipMtpWindowVerifier::Impl {
             upper<=policy.total_retained_byte_budget,"MTP window verification exceeds upfront combined retained reservation");
         // Every row's argmax runs on the window stream right after its head rows and lands in
         // host-mapped memory: one completion per window instead of a selector round trip per
-        // row. STRIX_MTP_GREEDY_ROWS=0 keeps the per-row selectors.
-        const char* greedy_rows=envcfg::lookup_unrecorded("STRIX_MTP_GREEDY_ROWS");
-        if(!greedy_rows || std::string_view(greedy_rows)!="0") for(auto& o:owners) {
+        // row. STRIX_MTP_GREEDY_ROWS=0 keeps the per-row selectors; unset attaches them only to windows with the
+        // multi-row head (spec::mtp_greedy_rows_mode), the others keep the per-row selectors (same tokens).
+        const auto greedy_mode=strix::spec::mtp_greedy_rows_mode(envcfg::lookup_unrecorded("STRIX_MTP_GREEDY_ROWS"));
+        for(auto& o:owners) {
+            const bool head_rows=o.window->greedy_rows_available();
+            require(!strix::spec::mtp_greedy_rows_refused(greedy_mode,head_rows),
+                "MTP greedy window rows requested (STRIX_MTP_GREEDY_ROWS) without the multi-row head");
+            if(!strix::spec::mtp_greedy_rows_attach(greedy_mode,head_rows)) {
+                static bool announced=false;
+                if(greedy_mode==strix::spec::MtpGreedyRows::automatic && !announced) {
+                    announced=true;
+                    std::fprintf(stderr,"mtp greedy window rows: per-row selectors (the target head has no multi-row form; "
+                        "same tokens)\n");
+                }
+                continue;
+            }
             const auto vocab=static_cast<std::uint32_t>(target->model().vocab_size);
             const auto bytes=hip_greedy_rows_scratch_bytes(o.rows,vocab);
             void* partials=nullptr;void* replies=nullptr;

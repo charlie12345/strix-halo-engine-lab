@@ -2472,12 +2472,15 @@ inline void validate_resolved_mtp_cli(const Options& o) {
     // the virtual Q8 LM head with row prefetch (known_head_id: prefetch8 load or wave8 marker). The server builds its
     // windows at startup and refused only after the model load ("known-window greedy rows require ..."); its automatic
     // owner receives the prefetch from the shared prompt organization, an explicit T must name it. The single-request
-    // command keeps its existing rule here. STRIX_MTP_GREEDY_ROWS=0 keeps per-row selectors.
-    const char* greedy_rows=strix::envcfg::text("STRIX_MTP_GREEDY_ROWS");
-    if(builds_windows && !(greedy_rows && std::string_view(greedy_rows)=="0") &&
-       (!o.virtual_q8_lm_head || (o.http_serve && !o.prefetch_q8_lm_head)))
+    // command keeps its existing rule here. Unset = automatic (spec::mtp_greedy_rows_mode): a file without that head
+    // (a K-quant head, e.g. UD's Q6_K) keeps the per-row selectors, same tokens; "0" keeps them everywhere; an
+    // explicit other value requires greedy rows and is refused here when the head cannot serve them.
+    const bool multi_row_head=o.virtual_q8_lm_head && (!o.http_serve || o.prefetch_q8_lm_head);
+    if(builds_windows && strix::spec::mtp_greedy_rows_refused(
+           strix::spec::mtp_greedy_rows_mode(strix::envcfg::text("STRIX_MTP_GREEDY_ROWS")),multi_row_head))
         throw std::invalid_argument(std::string("MTP target windows require resolved --virtual-q8-lm-head")+
-            (o.http_serve?" --prefetch-q8-lm-head":"")+" (greedy window rows; STRIX_MTP_GREEDY_ROWS=0 keeps per-row selectors)");
+            (o.http_serve?" --prefetch-q8-lm-head":"")+" (greedy window rows requested by STRIX_MTP_GREEDY_ROWS; "
+            "unset selects per-row selectors on this head, 0 keeps them everywhere)");
 }
 
 // YaRN serving above the native extent (opt-in: explicit --rope-yarn). The position descriptor is already data in

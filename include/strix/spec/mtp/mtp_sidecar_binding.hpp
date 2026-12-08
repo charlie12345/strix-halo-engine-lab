@@ -59,6 +59,11 @@ struct MtpSharedTargetBinding {
     const ModelManifest* target_manifest=nullptr;
     const ModelRuntimeBinding* target_runtime=nullptr;
 };
+// GGUF types of the shared target embedding / output head: Q8_0 (8), Q4_K (12), Q5_K (13), Q6_K (14), IQ4_NL (20).
+// The MTP embedding kernels decode each; the draft chain gathers its compact head copy from the non-Q8_0 ones.
+[[nodiscard]] constexpr bool mtp_shared_target_type_supported(std::uint32_t type) noexcept {
+    return type==8U || type==12U || type==13U || type==14U || type==20U;
+}
 [[nodiscard]] MtpSharedTargetBinding bind_mtp_shared_target_tensors(const ModelContract&,
     const MtpSidecarSourceContract&,const ModelManifest& sidecar,const ModelRuntimeBinding& sidecar_runtime,
     const ModelManifest& target,const ModelRuntimeBinding& target_runtime,

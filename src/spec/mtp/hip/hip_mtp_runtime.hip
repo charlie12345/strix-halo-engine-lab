@@ -1038,8 +1038,21 @@ void HipMtpRuntime::begin_cycle(std::uint32_t token,const HipMtpTargetHiddenTick
 void HipMtpRuntime::enable_draft_chain(HipMtpDraftHeadConfig config,bool exact) {
     auto& p=*impl_;require(!p.draft && !p.checkpoint.live() && !p.active && !p.broken,"MTP draft chain must be enabled once on an idle owner");
     const auto& m=p.owner->model();const auto& head=p.owner->tensors().lm_head;
-    require(select_hip_mtp_lm_head_recipe(m,head)==HipMtpLmHeadRecipe::prefetch8_wave8_q8,
-        "MTP draft chain requires the Q8_0 prefetch8 head recipe");
+    // A K-quant / IQ4_NL target head (UD packs: Q6_K) drafts through a compact Q8_0 (or Q4_0) copy gathered by the
+    // shared per-element decoder (HipMtpDraftHeadSource::ggml); the full mode becomes the compact copy of every row.
+    // Drafts only: verification stays on the target's own head, so the emitted tokens do not depend on this copy.
+    const bool q8_head=select_hip_mtp_lm_head_recipe(m,head)==HipMtpLmHeadRecipe::prefetch8_wave8_q8;
+    const auto head_type=head.manifest?head.manifest->ggml_type:0U;
+    if(!q8_head) config.iu4=HipMtpDraftHeadIu4::off;   // the IU4 gather reads a Q4G64 copy of a Q8_0 head only
+    require(q8_head || hip_mtp_draft_head_ggml_type(head_type),
+        "MTP draft chain requires the Q8_0 prefetch8 head recipe or a Q4_K/Q5_K/Q6_K/IQ4_NL head (compact draft copy)");
+    if(!q8_head) {
+        config.source=HipMtpDraftHeadSource::ggml;config.source_type=head_type;
+        if(config.full) {
+            config.full=false;config.context_capacity=0;config.base_tokens.resize(static_cast<std::size_t>(m.vocab_size));
+            for(std::size_t id=0;id<config.base_tokens.size();++id) config.base_tokens[id]=static_cast<std::uint32_t>(id);
+        }
+    }
     config.hidden_size=static_cast<std::uint32_t>(m.hidden_size);config.vocab_size=static_cast<std::uint32_t>(m.vocab_size);
     config.max_depth=p.owner->budget().maximum_candidate_depth;
     const auto forms=exact?HipMtpDraftForms{}:p.head_spec.draft_forms(m);

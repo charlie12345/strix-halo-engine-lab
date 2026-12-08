@@ -7,6 +7,7 @@
 #include "strix/spec/mtp/cohort_round_draft_batch.hpp"
 #include "strix/spec/mtp/hip_mtp_stage_gate.hpp"
 #include "strix/q8_0_rule.hpp"
+#include "strix/hip_ggml_weight_formats.hpp"
 #include "strix/q6p_registry.hpp"
 #include "strix/weight/host_lowbit.hpp"
 #include <hip/hip_fp16.h>
@@ -64,10 +65,29 @@ __global__ __launch_bounds__(threads) void draft_gather_rows_bf16(const std::uin
     for(std::uint32_t b=threadIdx.x;b<blocks;b+=threads)
         bf16_block_q8(head+(static_cast<std::uint64_t>(ids[row])*blocks+b)*32U,compact+(static_cast<std::uint64_t>(row)*blocks+b)*34U);
 }
+// GGUF K-quant / IQ4_NL block -> Q8_0 block: the shared per-element decoder (hip_ggml::element, the values the
+// target's own kernels decode), then the strix::q8_0 rule as for a BF16 source.
+template<std::uint32_t Type>
+__device__ __forceinline__ void ggml_block_q8(const std::uint8_t* head,std::uint32_t hidden,std::uint32_t row,std::uint32_t block,
+    std::uint8_t* target) {
+    float v[32];
+    for(unsigned i=0;i<32;++i) v[i]=strix::hip_ggml::element<Type>(head,hidden,row,block*32U+i);
+    const auto g=strix::q8_0::quantize_group(v);
+    *reinterpret_cast<__half*>(target)=__float2half_rn(g.d);
+    for(unsigned i=0;i<32;++i) target[2+i]=static_cast<std::uint8_t>(g.q[i]);
+}
+// GGUF K-quant / IQ4_NL row -> Q8_0 row, one thread per 32-block.
+template<std::uint32_t Type>
+__global__ __launch_bounds__(threads) void draft_gather_rows_ggml(const std::uint8_t* head,const std::uint32_t* ids,
+    std::uint32_t first,std::uint32_t count,std::uint32_t blocks,std::uint8_t* compact) {
+    const auto row=first+blockIdx.x;if(blockIdx.x>=count) return;
+    for(std::uint32_t b=threadIdx.x;b<blocks;b+=threads)
+        ggml_block_q8<Type>(head,blocks*32U,ids[row],b,compact+(static_cast<std::uint64_t>(row)*blocks+b)*34U);
+}
 // Q8_0 row -> Q4_0 row, one thread per 32-block: d=signed max/-8, q=clamp(v/d+8.5),
-// low nibbles hold elements 0..15 and high nibbles 16..31. A BF16 source passes through its Q8_0 block first
+// low nibbles hold elements 0..15 and high nibbles 16..31. A BF16 or GGUF source passes through its Q8_0 block first
 // (the values a Q8_0 copy of it holds).
-template<HipMtpDraftHeadSource Source>
+template<HipMtpDraftHeadSource Source,std::uint32_t Type=0U>
 __global__ __launch_bounds__(threads) void draft_gather_rows_q4(const std::uint8_t* head,const std::uint32_t* ids,
     std::uint32_t first,std::uint32_t count,std::uint32_t blocks,std::uint8_t* compact) {
     const auto row=first+blockIdx.x;if(blockIdx.x>=count) return;
@@ -75,6 +95,9 @@ __global__ __launch_bounds__(threads) void draft_gather_rows_q4(const std::uint8
         const std::uint8_t* source=nullptr;std::uint8_t q8[34];
         if constexpr(Source==HipMtpDraftHeadSource::bf16) {
             bf16_block_q8(reinterpret_cast<const std::uint16_t*>(head)+(static_cast<std::uint64_t>(ids[row])*blocks+b)*32U,q8);
+            source=q8;
+        } else if constexpr(Source==HipMtpDraftHeadSource::ggml) {
+            ggml_block_q8<Type>(head,blocks*32U,ids[row],b,q8);
             source=q8;
         } else source=head+(static_cast<std::uint64_t>(ids[row])*blocks+b)*34U;
         auto* target=compact+(static_cast<std::uint64_t>(row)*blocks+b)*18U;
@@ -271,7 +294,21 @@ struct HipMtpDraftHead::Impl {
         if(rows==first) return 0;
         hip_check(hipMemcpyAsync(ids+first,host_ids+first,(rows-first)*sizeof(std::uint32_t),hipMemcpyHostToDevice,stream),"MTP draft ids upload");
         const bool bf16=config.source==HipMtpDraftHeadSource::bf16;
-        if(config.q4 && bf16) hipLaunchKernelGGL(HIP_KERNEL_NAME(draft_gather_rows_q4<HipMtpDraftHeadSource::bf16>),dim3(rows-first),dim3(threads),0,
+        if(config.source==HipMtpDraftHeadSource::ggml) {
+            auto launch=[&]<std::uint32_t Type>() {
+                if(config.q4) hipLaunchKernelGGL(HIP_KERNEL_NAME(draft_gather_rows_q4<HipMtpDraftHeadSource::ggml,Type>),dim3(rows-first),
+                    dim3(threads),0,stream,head,ids,first,rows-first,config.hidden_size/32U,compact);
+                else hipLaunchKernelGGL(HIP_KERNEL_NAME(draft_gather_rows_ggml<Type>),dim3(rows-first),dim3(threads),0,stream,head,
+                    ids,first,rows-first,config.hidden_size/32U,compact);
+            };
+            switch(config.source_type) {
+            case strix::hip_ggml::type_q4_k:launch.template operator()<strix::hip_ggml::type_q4_k>();break;
+            case strix::hip_ggml::type_q5_k:launch.template operator()<strix::hip_ggml::type_q5_k>();break;
+            case strix::hip_ggml::type_q6_k:launch.template operator()<strix::hip_ggml::type_q6_k>();break;
+            case strix::hip_ggml::type_iq4_nl:launch.template operator()<strix::hip_ggml::type_iq4_nl>();break;
+            default:throw std::invalid_argument("MTP draft head GGUF source type is not gathered");
+            }
+        } else if(config.q4 && bf16) hipLaunchKernelGGL(HIP_KERNEL_NAME(draft_gather_rows_q4<HipMtpDraftHeadSource::bf16>),dim3(rows-first),dim3(threads),0,
             stream,head,ids,first,rows-first,config.hidden_size/32U,compact);
         else if(config.q4) hipLaunchKernelGGL(HIP_KERNEL_NAME(draft_gather_rows_q4<HipMtpDraftHeadSource::q8_0>),dim3(rows-first),dim3(threads),0,
             stream,head,ids,first,rows-first,config.hidden_size/32U,compact);
@@ -289,6 +326,9 @@ HipMtpDraftHead::HipMtpDraftHead(const void* head,HipMtpDraftHeadConfig config,v
         config.vocab_size && config.max_depth && config.max_depth<=max_slots,"MTP draft head geometry is invalid");
     p.head=static_cast<const std::uint8_t*>(head);p.stream=static_cast<hipStream_t>(stream);
     p.row_bytes=config.hidden_size/32U*34U;
+    require(config.source!=HipMtpDraftHeadSource::ggml || (hip_mtp_draft_head_ggml_type(config.source_type) &&
+        config.hidden_size%strix::hip_ggml::geometry(config.source_type).elements==0U),
+        "MTP draft head GGUF source needs a gathered type (Q4_K/Q5_K/Q6_K/IQ4_NL) whose blocks tile the hidden width");
     if(config.iu4!=HipMtpDraftHeadIu4::off) {
         require(!config.full && !config.q4 && config.source==HipMtpDraftHeadSource::q8_0 &&
             config.hidden_size%weight::Q4G64Storage::elements==0U,

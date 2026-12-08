@@ -101,6 +101,31 @@ int main() try {
     try { resolve_live_deployment(a, 0, peer); } catch (const std::exception&) { refused = true; }
     require(refused, "peer hash mismatch refused");
     fake_memory("");
+    // The pair-mode class of the binding: replica charges both EP2 ranks co-resident on each node (the in-process
+    // pair), split charges one rank per node, and a refused deployment plan refuses every mode.
+    Args m;
+    m.device_prefill = false;
+    m.pair_mode = strix::pair::StartupMode::automatic;
+    const auto node = [](std::uint64_t gib) {
+        strix::deploy::DeviceFacts f;
+        f.mem_total_bytes = f.mem_free_bytes = gib << 30; f.source = "fixture";
+        return std::array<strix::deploy::DeviceFacts, 2>{f, f};
+    };
+    auto decision = deepseek_pair_mode(m, node(192));
+    require(decision.effective == strix::pair::StartupMode::replica && decision.replicas[0] && decision.replicas[1],
+            "both co-resident ranks fit: replica");
+    decision = deepseek_pair_mode(m, node(64));
+    require(decision.effective == strix::pair::StartupMode::split && !decision.replicas[0] && decision.split_form == "ep2",
+            "one rank per node fits, both ranks do not: split (ep2)");
+    m.pair_mode = strix::pair::StartupMode::replica;
+    decision = deepseek_pair_mode(m, node(64));
+    require(!decision.effective && decision.reason == "whole model fits on neither node", "forced replica that does not fit refuses");
+    strix::deploy::Plan refused_plan;
+    refused_plan.refused = true;
+    refused_plan.refusal = "fixture";
+    decision = deepseek_pair_mode(m, node(192), &refused_plan);
+    require(!decision.effective && decision.reason.find("deployment plan refused: fixture") != std::string::npos,
+            "a refused plan refuses every mode");
     std::cout << "DS41 deployment host binding tests passed\n";
     return 0;
 } catch (const std::exception& e) { fake_memory(""); std::cerr << e.what() << '\n'; return 1; }

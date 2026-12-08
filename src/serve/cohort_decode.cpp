@@ -2,6 +2,7 @@
 #include "cycle_host_usage.hpp"
 #include "strix/profile/decline.hpp"
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/serve/group_member_outcomes.hpp"
 #include "strix/device_allocation_error.hpp"
 #include "strix/serve/async_decode.hpp"
 #include "strix/serve/conversation_lane_cache.hpp"
@@ -485,6 +486,7 @@ void CohortBackend::run_phase_programs(std::span<const CohortPrompt> prompts, st
 struct CohortDecoder::Lane {
     CohortRequest request;
     CohortResult result;
+    std::string failure_reserve;  // the request's failure text, reserved at submit (Waiting::failure_reserve)
     unsigned failure_requeues = 0U;  // failed passes this request was requeued after (Waiting::failure_requeues)
     std::uint64_t order = 0;
     std::uint64_t prompt_read = 0;  // prompt rows appended to the lane (the last prompt token is the first decode row)
@@ -1907,7 +1909,11 @@ std::optional<std::uint64_t> CohortDecoder::reserved_bytes(const CohortRequest& 
 }
 
 void CohortDecoder::submit(CohortRequest request) {
+    // Admission allocates everything this request's completion needs: room for its result (finished_ keeps the
+    // capacity, take_finished) and its failure text. An allocation failure here throws before anything is queued.
+    finished_.reserve(finished_.size() + waiting_.size() + static_cast<std::size_t>(live()) + 1U);
     Waiting w;
+    w.failure_reserve = reserve_failure_text();
     w.submit_ms = now_ms();
     w.order = order_++;
     std::string error;
@@ -1971,7 +1977,14 @@ std::uint32_t CohortDecoder::live() const noexcept {
     return n;
 }
 
-std::vector<CohortResult> CohortDecoder::take_finished() { return std::exchange(finished_, {}); }
+std::vector<CohortResult> CohortDecoder::take_finished() {
+    std::vector<CohortResult> out;
+    if (finished_.empty()) return out;
+    out.reserve(finished_.size());  // std::bad_alloc: nothing moved, the results stay queued
+    std::move(finished_.begin(), finished_.end(), std::back_inserter(out));
+    finished_.clear();  // keeps the capacity reserved at submit
+    return out;
+}
 
 void CohortDecoder::timeline(std::string_view kind, const Lane& lane, std::uint64_t rows, double start_ms,
                              double duration_ms) noexcept {
@@ -2333,17 +2346,41 @@ void CohortDecoder::admit() {
                 r.id = refused.request.id;
                 r.submit_ms = refused.submit_ms;
                 r.done_ms = now_ms();
-                r.error = "admit: " + declined;
+                try { r.error = "admit: " + declined; }
+                catch (const std::bad_alloc&) { serve::record_failure(r.error, refused.failure_reserve, "admit: lane refused"); }
                 r.finish = "error";
                 complete_request(std::move(r));
                 continue;
             }
         }
-        auto lane = resumed ? std::move(waiting_[pick].suspended) : std::make_unique<Lane>();
+        // A request without host memory for its lane, sampler or drafter ends here as a named failure (the text
+        // reserved at its submission); the decoder and its live lanes continue.
+        const auto refuse_out_of_memory = [&](CohortResult&& r, std::string& reserve, std::string_view why) {
+            r.done_ms = now_ms();
+            r.error.clear();
+            serve::record_failure(r.error, reserve, why);
+            r.finish = "error";
+            complete_request(std::move(r));
+        };
+        std::unique_ptr<Lane> lane;
+        if (resumed) lane = std::move(waiting_[pick].suspended);
+        else {
+            try { lane = std::make_unique<Lane>(); }
+            catch (const std::bad_alloc&) {
+                Waiting refused = std::move(waiting_[pick]);
+                waiting_.erase(waiting_.begin() + static_cast<std::ptrdiff_t>(pick));
+                CohortResult r;
+                r.id = refused.request.id;
+                r.submit_ms = refused.submit_ms;
+                refuse_out_of_memory(std::move(r), refused.failure_reserve, "admit: no host memory for the lane");
+                continue;
+            }
+        }
         lane->wide_warm = false;  // a joined or resumed lane drafts its first wide block in the foreground
         Waiting w = std::move(waiting_[pick]);
         waiting_.erase(waiting_.begin() + static_cast<std::ptrdiff_t>(pick));
         lane->request = std::move(w.request);
+        if (!resumed) lane->failure_reserve = std::move(w.failure_reserve);
         lane->order = w.order;
         lane->failure_requeues = w.failure_requeues;
         lane->result.id = lane->request.id;
@@ -2351,6 +2388,7 @@ void CohortDecoder::admit() {
         lane->bytes = w.bytes;
         lane->whole = backend_.prefill_emits_first();
         const bool lazy_draft = step_scratch_->lazy_context_draft;
+        try {
         if (!resumed && token_sampling_enabled(lane->request.sampling)) {
             // A stable request identity makes an explicit seed replayable across lane assignments (the request's
             // options carry it: the default identity, or the one the engine's own job sampler would have drawn).
@@ -2369,6 +2407,12 @@ void CohortDecoder::admit() {
             }
             lane->tried.assign(config_.max_draft, 0.0);
             lane->kept.assign(config_.max_draft, 0.0);
+        }
+        } catch (const std::bad_alloc&) {
+            // only a fresh lane allocates here: its result holds only its identity
+            refuse_out_of_memory(std::move(lane->result), lane->failure_reserve,
+                                 "admit: no host memory for the request's sampler or drafter");
+            continue;
         }
         Lane& l = *lane;
         const auto index = static_cast<std::uint32_t>(free - lanes_.begin());
@@ -2430,11 +2474,11 @@ void CohortDecoder::admit() {
         timeline("admit", l, l.result.restored, admission_start, timeline_now_ms() - admission_start);
         } catch (const std::logic_error& ex) {  // a contract violation stays fatal, after the lane is retired
             timeline("admit", l, l.result.restored, admission_start, timeline_now_ms() - admission_start);
-            cleanup_keeping_contract_error([&] { finish(l, std::string("admit: ") + ex.what()); });
+            cleanup_keeping_contract_error([&] { finish(l, lane_failure(l, "admit", ex.what())); });
             throw;
         } catch (const std::exception& ex) {
             timeline("admit", l, l.result.restored, admission_start, timeline_now_ms() - admission_start);
-            finish(l, std::string("admit: ") + ex.what());
+            finish(l, lane_failure(l, "admit", ex.what()));
         }
     }
 }
@@ -2452,7 +2496,8 @@ bool CohortDecoder::fail_waiting_without_lanes() {
         r.id = w.request.id;
         r.submit_ms = w.submit_ms;
         r.done_ms = now_ms();
-        r.error = "admit: no usable lane (every lane is retired)";
+        serve::record_failure(r.error, w.suspended ? w.suspended->failure_reserve : w.failure_reserve,
+                              "admit: no usable lane (every lane is retired)");
         r.finish = "error";
         complete_request(std::move(r));
     }
@@ -2465,14 +2510,28 @@ bool retryable_failure(const std::exception& ex) noexcept {
            dynamic_cast<const ResidentKvCapacityError*>(&ex) != nullptr;
 }
 
-void CohortDecoder::fail_lanes(std::span<Lane* const> lanes, const std::string& error, bool retryable) {
+std::string CohortDecoder::lane_failure(Lane& lane, std::string_view stage, std::string_view what) noexcept {
+    std::string error;
+    try {
+        error.reserve(stage.size() + 2U + what.size());
+        error.append(stage).append(": ").append(what);
+    } catch (const std::bad_alloc&) {
+        error.clear();
+        serve::record_failure(error, lane.failure_reserve, stage);
+    }
+    return error;
+}
+
+void CohortDecoder::fail_lanes(std::span<Lane* const> lanes, std::string_view stage, std::string_view what,
+                               bool retryable) {
     std::exception_ptr release_error;
     for (Lane* lane : lanes) {
+        auto error = lane_failure(*lane, stage, what);
         try {
             // A request that emitted nothing yet is retried from its first row (bounded) when its failure is a memory
             // refusal; any other ends here and the client gets the error.
             if (retryable && requeue_failed_lane(*lane, error)) continue;
-            finish(*lane, error);  // frees the lane and returns its budget before the backend release
+            finish(*lane, std::move(error));  // frees the lane and returns its budget before the backend release
         } catch (...) {
             if (!release_error) release_error = std::current_exception();
         }
@@ -2480,7 +2539,7 @@ void CohortDecoder::fail_lanes(std::span<Lane* const> lanes, const std::string& 
     if (release_error) std::rethrow_exception(release_error);
 }
 
-bool CohortDecoder::requeue_failed_lane(Lane& lane, const std::string& error) {
+bool CohortDecoder::requeue_failed_lane(Lane& lane, std::string_view error) {
     // Only a request with nothing delivered: its retry recomputes it from its first row like any admission, so no id
     // that already left the server is computed twice. Startup trials keep failing (their caller owns the outcome).
     if (failure_requeue_limit_ == 0U || lane.failure_requeues >= failure_requeue_limit_ || !lane.result.ids.empty() ||
@@ -2489,9 +2548,14 @@ bool CohortDecoder::requeue_failed_lane(Lane& lane, const std::string& error) {
     const auto slot = std::ranges::find_if(lanes_, [&](const auto& l) { return l.get() == &lane; });
     if (slot == lanes_.end()) return false;
     const auto index = static_cast<std::uint32_t>(slot - lanes_.begin());
-    std::fprintf(stderr, "strix-request-requeue/v1 id=%llu lane=%u attempt=%u limit=%u live=%zu error=%s\n",
+    // The queue entry is allocated before anything of the lane moves: without memory for it the lane is not requeued
+    // (its caller finishes it as failed).
+    const auto at = std::ranges::find_if(waiting_, [&](const Waiting& w) { return w.order > lane.order; });
+    std::deque<Waiting>::iterator retry;
+    try { retry = waiting_.emplace(at); } catch (const std::bad_alloc&) { return false; }
+    std::fprintf(stderr, "strix-request-requeue/v1 id=%llu lane=%u attempt=%u limit=%u live=%zu error=%.*s\n",
                  static_cast<unsigned long long>(lane.result.id), index, lane.failure_requeues + 1U,
-                 failure_requeue_limit_, static_cast<std::size_t>(live()), error.c_str());
+                 failure_requeue_limit_, static_cast<std::size_t>(live()), static_cast<int>(error.size()), error.data());
     timeline("requeue", lane, lane.position, timeline_now_ms());
     try {
         if (config_.lane_home != nullptr) {
@@ -2505,15 +2569,13 @@ bool CohortDecoder::requeue_failed_lane(Lane& lane, const std::string& error) {
         std::cerr << "cohort decoder: lane home retire failed (" << ex.what() << "); lane requeued without it\n";
     }
     used_bytes_ -= lane.bytes;
-    Waiting retry;
-    retry.request = std::move(lane.request);
-    retry.order = lane.order;
-    retry.submit_ms = lane.result.submit_ms;
-    retry.bytes = lane.bytes;
-    retry.failure_requeues = lane.failure_requeues + 1U;
     // Back at its arrival place: ahead of every request that arrived after it.
-    const auto at = std::ranges::find_if(waiting_, [&](const Waiting& w) { return w.order > retry.order; });
-    waiting_.insert(at, std::move(retry));
+    retry->request = std::move(lane.request);
+    retry->order = lane.order;
+    retry->submit_ms = lane.result.submit_ms;
+    retry->bytes = lane.bytes;
+    retry->failure_requeues = lane.failure_requeues + 1U;
+    retry->failure_reserve = std::move(lane.failure_reserve);
     ++failure_requeues_;
     settle_before_admit_ = true;  // the retry runs with one allocator (admit settles a background allocation)
     try {
@@ -2574,7 +2636,13 @@ void CohortDecoder::finish(Lane& lane, std::string error) {
                      lane.result.done_ms - lane.result.submit_ms);
     }
     timeline(lane.result.cancelled ? "cancel" : "finish", lane, lane.result.ids.size(), lane.result.done_ms);
-    if (lane.sampler) lane.result.sampling_receipt = job_sampling_receipt(*lane.sampler);
+    // Optional receipts: without host memory for one the request is marked (CohortResult::receipt_incomplete) and its
+    // lane still retires; its owner ends it with the failure reserved at admission.
+    try {
+        if (lane.sampler) lane.result.sampling_receipt = job_sampling_receipt(*lane.sampler);
+    } catch (const std::bad_alloc&) {
+        lane.result.receipt_incomplete = true;
+    }
     if (resident_escape_) {
         const auto& esc = lane.resident_escape;
         std::fprintf(stderr, "strix-resident-escape/v1 request=%llu escapes=%u refusals=%u resident_tok_ms=%.4f "
@@ -2583,6 +2651,7 @@ void CohortDecoder::finish(Lane& lane, std::string error) {
     }
     for (std::size_t i = 0; i < lanes_.size(); ++i) {
         if (lanes_[i].get() != &lane) continue;
+        try {
         if (lane.resident_draft_steps != 0U) {
             lane.result.lane_speculation = "{\"route\":\"resident\",\"steps\":" +
                 std::to_string(lane.resident_draft_steps) + ",\"drafted\":" + std::to_string(lane.result.drafted) +
@@ -2604,6 +2673,9 @@ void CohortDecoder::finish(Lane& lane, std::string error) {
                              lane.speculator->drafter().stats().json().c_str());
                 std::fflush(stderr);
             }
+        }
+        } catch (const std::bad_alloc&) {
+            lane.result.receipt_incomplete = true;  // see the sampling receipt above
         }
         used_bytes_ -= lane.bytes;
         // prefix capture is optional: its failure must never keep the lane from retiring
@@ -2740,7 +2812,7 @@ void CohortDecoder::finish_lagged_round() {
         lag_queued_ = 0U;
         lag_gate_.drop_unread();
         cleanup_keeping_contract_error([&] { backend_.discard_verify(); });
-        fail_lanes(live_members, std::string("verify: ") + ex.what(), retryable_failure(ex));
+        fail_lanes(live_members, "verify", ex.what(), retryable_failure(ex));
         finish_lagged_ended();
     };
     try {
@@ -3554,7 +3626,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         auto& failed = round.run;
         failed.clear();
         for (const auto i : indices) failed.push_back(lanes_[static_cast<std::size_t>(i)].get());
-        fail_lanes(failed, std::string("prefill: ") + ex.what(), retryable_failure(ex));
+        fail_lanes(failed, "prefill", ex.what(), retryable_failure(ex));
     };
     if (group.size() > 1) {
         prefill_reason = packed_chunks ? "packed-chunks" : rolling_cold ? "rolling-cold" : rolling_wide ? "backlog-arena"
@@ -3814,7 +3886,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                 failed.clear();
                 for (const auto i : plan.decode_lanes) failed.push_back(lanes_[i].get());
                 const auto cleanup = [&] {
-                    fail_lanes(failed, std::string("decode weights: ") + ex.what(), retryable_failure(ex));
+                    fail_lanes(failed, "decode weights", ex.what(), retryable_failure(ex));
                 };
                 if (dynamic_cast<const std::logic_error*>(&ex) != nullptr) {
                     cleanup_keeping_contract_error(cleanup);
@@ -4343,7 +4415,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             wnd.grants.clear();
             const auto fail = [&] {
                 cleanup_keeping_contract_error([&] { backend_.discard_verify(); });
-                fail_lanes(wnd.failed, std::string("prefill: ") + ex.what(), retryable_failure(ex));
+                fail_lanes(wnd.failed, "prefill", ex.what(), retryable_failure(ex));
             };
             if (dynamic_cast<const std::logic_error*>(&ex) != nullptr) {
                 cleanup_keeping_contract_error(fail);
@@ -4522,7 +4594,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         } catch (const std::exception& ex) {
             const auto fail = [&] {
                 std::erase_if(done, [&](const auto& entry) { return std::ranges::find(rider_run, entry.first) != rider_run.end(); });
-                fail_lanes(rider_run, std::string("prefill: ") + ex.what(), retryable_failure(ex));
+                fail_lanes(rider_run, "prefill", ex.what(), retryable_failure(ex));
                 for (auto& [l, error] : done) finish(*l, std::move(error));
                 done.clear();
             };
@@ -5311,7 +5383,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     const double measured_draft_begin = draft_capture ? now_ms() : 0.0;
     if (batch_speculate) {
         const auto fail_drafts = [&](const std::exception& ex) {
-            fail_lanes(std::span<Lane* const>(run.data(), n), std::string("draft: ") + ex.what(),
+            fail_lanes(std::span<Lane* const>(run.data(), n), "draft", ex.what(),
                        retryable_failure(ex));
         };
         try {
@@ -5567,7 +5639,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         }
         for (const auto& g : wnd.grants) run.push_back(lanes_[g.lane].get());
         wnd.grants.clear();
-        fail_lanes(run, std::string(what) + ": " + ex.what(), retryable_failure(ex));
+        fail_lanes(run, what, ex.what(), retryable_failure(ex));
         // Lanes that already finished in this step's speculator pass are not in `run`: finish them as well.
         for (auto& [l, error] : done) finish(*l, std::move(error));
         done.clear();
@@ -5688,7 +5760,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                 verification_ = std::move(scratch);
                 cleanup_keeping_contract_error([&] { backend_.discard_verify(); });
                 const std::vector<Lane*> failed(run.begin(), run.end());
-                fail_lanes(failed, std::string("verify: ") + ex.what(), retryable_failure(ex));
+                fail_lanes(failed, "verify", ex.what(), retryable_failure(ex));
                 finish_lagged_ended();
                 if (dynamic_cast<const std::logic_error*>(&ex) != nullptr) throw;
                 return;
@@ -5796,7 +5868,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             tokens.resize(window_base);
             top.assign(tokens.size(), 0U);
             device_prefixes = false;
-            fail_lanes(wnd.failed, std::string("prefill: ") + ex.what(), retryable_failure(ex));
+            fail_lanes(wnd.failed, "prefill", ex.what(), retryable_failure(ex));
             ++window_retried_;
             forward();
         }

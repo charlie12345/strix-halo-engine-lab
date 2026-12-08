@@ -393,6 +393,14 @@ struct PrefixAsyncCapture : std::enable_shared_from_this<PrefixAsyncCapture> {
         }
         reap();
     }
+    // The capture outcome a response carries, read at the request's terminal completion by every runner (the batch's
+    // finish, the single runner's and the CLI follow-up's end): the request's own capture is settled first, so a copy
+    // still pending at prompt end, or one a decode step reaped and refused, is named on that response. Empty: nothing
+    // was refused. Allocation-free outside the reap, which names its own allocation failures.
+    static std::string_view terminal_refusal(const PrefixStateCacheRequestStats* request) {
+        settle(request);
+        return request ? request->capture_refusal : std::string_view{};
+    }
     // Called explicitly after serving returns, before runtime owners disappear.
     static void shutdown() {reap(true);}
 };

@@ -346,7 +346,15 @@ struct SessionRuntime::Impl {
         record_failure(error, l.failure_reserve, why);
         finish(l, std::move(error));
     }
-    // A request whose lane cannot be allocated ends at once as a failure, with the runtime's admission reserve.
+    // The admission reserve after a use: renewed by the next admission that can allocate (best effort; a used reserve
+    // still holds a nonempty prefix, record_failure).
+    void renew_admission_reserve() noexcept {
+        if (admission_reserve.capacity() < reserved_failure_capacity) {
+            try { admission_reserve.reserve(reserved_failure_capacity); } catch (const std::bad_alloc&) {}
+        }
+    }
+    // A request whose lane cannot be allocated, or whose admission ran out of memory before its lane was live (native
+    // planners, SessionRuntime::refuse_unavailable), ends at once as a failure, with the runtime's admission reserve.
     void refuse_unadmitted(TakenJob& taken) {
         std::string error;
         record_failure(error, admission_reserve, "session admission failed (out of memory)");
@@ -373,9 +381,7 @@ struct SessionRuntime::Impl {
         std::unique_ptr<Lane> l;
         try { l = std::make_unique<Lane>(); }
         catch (const std::bad_alloc&) { refuse_unadmitted(taken); return; }
-        if (admission_reserve.capacity() < reserved_failure_capacity) {
-            try { admission_reserve.reserve(reserved_failure_capacity); } catch (const std::bad_alloc&) {}
-        }
+        renew_admission_reserve();
         l->taken = std::move(taken);
         std::string tail_error;
         if (l->taken.job.prompt_tail) {
@@ -876,8 +882,14 @@ void SessionRuntime::refuse(GenerationStats stats, std::string error) {
     impl_->queue.finish(*impl_->reserved, std::move(stats), std::move(error));
     impl_->reserved.reset();
 }
+void SessionRuntime::refuse_unavailable() {
+    if (!impl_->reserved) throw std::logic_error("no reserved session");
+    impl_->refuse_unadmitted(*impl_->reserved);
+    impl_->reserved.reset();
+}
 SessionLease SessionRuntime::activate(std::uint64_t resident_alignment, bool preserve_take_time) {
     if (!impl_->reserved) throw std::logic_error("no reserved session");
+    impl_->renew_admission_reserve();
     if (live() >= impl_->caps.max_slots) throw std::runtime_error("session slots exhausted");
     auto l = std::make_unique<Impl::Lane>();
     // Allocate owner metadata before acquiring a physical lease or moving work.

@@ -38,6 +38,8 @@ struct CohortSessionHooks {
     // prepare (stats.constraint), or engine receipts (stats.engine_extra). Unset: the shared stats are published.
     std::function<void(const GenerationJob&, const CohortResult&, GenerationStats&)> annotate;
     // A request refused after prepare ran (it never reaches annotate): the owner drops what prepare stored for it.
+    // Also called once for a request that ended with its reserved failure completion, whether or not annotate ran
+    // (idempotent: dropping a record annotate already consumed does nothing).
     std::function<void(std::uint64_t)> withdraw;
     // Shared KV home (serve/cohort_lane_store.hpp): retained prompt prefixes, progress checkpoints and complete-turn
     // snapshots in the session layer's store, through the backend's lane state. identity unknown (the default) = off:

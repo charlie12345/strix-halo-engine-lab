@@ -28,8 +28,12 @@
 // Test-only allocation fault injection: when cohort_test_fail_after >= 0, the allocation it counts down to throws
 // std::bad_alloc once (0 = the next allocation on this thread).
 thread_local int cohort_test_fail_after = -1;
+thread_local bool cohort_test_fired = false;  // set when the countdown threw
 void* operator new(std::size_t bytes) {
-    if (cohort_test_fail_after >= 0 && cohort_test_fail_after-- == 0) throw std::bad_alloc();
+    if (cohort_test_fail_after >= 0 && cohort_test_fail_after-- == 0) {
+        cohort_test_fired = true;
+        throw std::bad_alloc();
+    }
     if (auto* p = std::malloc(bytes ? bytes : 1)) return p;
     throw std::bad_alloc();
 }
@@ -83,11 +87,13 @@ public:
                              : CohortBackend::prompt_group_capacity();
     }
     void prefill_group(std::span<const sv::CohortPrompt> members) override {
+        if (disarm) cohort_test_fail_after = -1;
         backend_contract(group_prefill && members.size() <= lanes(), "unavailable group pass ran");
         ++group_calls;
         for (const auto& member : members) prefill(member.lane, member.tokens, member.first);
     }
     void prefill(std::uint32_t lane, std::span<const std::uint32_t> ids, bool first) override {
+        if (disarm) cohort_test_fail_after = -1;
         backend_contract(pending.empty(), "prefill overlaps an uncommitted batch");
         if (reject_startup && ids.size() > 32U) {
             ++startup_attempts;
@@ -100,6 +106,7 @@ public:
     }
     void verify(std::span<const sv::CohortGroup> groups, std::span<const std::uint32_t> ids,
                 std::span<std::uint32_t> top) override {
+        if (disarm) cohort_test_fail_after = -1;
         backend_contract(pending.empty(), "verify overlaps an uncommitted batch");
         if (record_routes) {
             if (!graph_installed_) {
@@ -177,6 +184,7 @@ public:
     std::size_t max_groups = 0, starts = 0, releases = 0, prefill_rows = 0, logit_reads = 0;
     bool sampled = false, retain = false, group_prefill = false, record_routes = false;
     bool reject_startup = false;
+    bool disarm = false;  // the first execution call ends an armed allocation fault window (admission tests)
     std::uint32_t group_calls = 0, startup_attempts = 0;
     unsigned max_passes = 0;
     std::array<float, 3> logits{-4.0F, 3.0F, 2.0F};
@@ -681,6 +689,107 @@ void exercise_completion_allocation_failures() {
               "completion allocation failure: a request ended without its receipt or not as the reserved failure");
         if (!injected) break;
         check(n < 10000, "completion allocation failure: the loop did not terminate");
+    }
+}
+
+// cx-revcache11 #1: every allocation of a request's admission fails in turn (N = 0, 1, ...; one-shot), from the end of
+// its reservation (the countdown is armed by its prompt tail) to the decoder's first execution call, while another
+// request is live: the request's copy, the owner's prepare, the lane, its reserved completion, its callbacks, the
+// admission event and the decoder's queue. The failing request ends exactly once (its full result, or a failure with a
+// nonempty error), the owner's per-request state is withdrawn, no exception leaves the owner's step, the live peer
+// finishes with its solo ids and a later request is admitted and finishes with its solo ids.
+void exercise_admission_allocation_failures() {
+    struct ArmingTail final : sv::PromptTail {
+        int n;
+        explicit ArmingTail(int fail) : n(fail) {}
+        bool take(std::vector<std::uint32_t>&, bool) override {
+            cohort_test_fired = false;
+            cohort_test_fail_after = n;
+            return true;
+        }
+    };
+    for (int n = -1;; ++n) {  // n = -1: the reference run, without a fault
+        check(n < 10000, "admission allocation failure: the loop did not terminate");
+        Backend backend;
+        sv::GenerationQueue queue;
+        sv::CohortConfig config;
+        config.prompt_share = 0.0;
+        config.context_draft = false;
+        sv::CohortSessionHooks hooks;
+        std::vector<std::uint64_t> prepared, withdrawn, annotated;
+        prepared.reserve(16);
+        withdrawn.reserve(16);
+        annotated.reserve(16);
+        hooks.prepare = [&](const sv::GenerationJob&, sv::CohortRequest& request) {
+            const std::string record(40, 'p');  // an owner's per-request record that allocates
+            prepared.push_back(request.id);
+        };
+        hooks.withdraw = [&](std::uint64_t id) { withdrawn.push_back(id); };
+        hooks.annotate = [&](const sv::GenerationJob&, const sv::CohortResult& result, sv::GenerationStats&) {
+            annotated.push_back(result.id);
+        };
+        sv::CohortSession session(queue, backend, config, hooks);
+        auto& runtime = session.runtime();
+        {   // steady state: the decoder's per-step scratch has served two lanes (execution, not this request's admission)
+            const auto w1 = queue.submit(job({1, 2}, 3)), w2 = queue.submit(job({2, 1}, 3));
+            drain_owner(runtime, queue);
+            check(!drain(w1).empty() && !drain(w2).empty(), "admission allocation failure: warm-up");
+        }
+        const auto a_job = job({3, 4}, 8);
+        const auto a = queue.submit(a_job);
+        runtime.step(false);
+        runtime.step(false);  // the peer is decoding: its first id is out, the next step starts with a backend call
+        check(runtime.live() == 1U, "admission allocation failure: the peer is live");  // (wait() would consume its ids)
+        auto b_job = job({5, 6, 9}, 4);
+        b_job.on_admitted = [] { const std::string event(40, 'a'); };  // an admission event that allocates
+        const auto b_solo = solo(b_job);
+        b_job.prompt_tail = std::make_shared<ArmingTail>(n);
+        const auto b = queue.submit(b_job);
+        backend.disarm = true;
+        bool escaped = false;
+        try { drain_owner(runtime, queue); } catch (const std::bad_alloc&) { escaped = true; }
+        const bool fired = cohort_test_fired;
+        cohort_test_fail_after = -1;
+        cohort_test_fired = false;
+        backend.disarm = false;
+        if (escaped) std::cerr << "admission allocation failure at N=" << n << std::endl;
+        check(!escaped, "admission allocation failure: an allocation failure left the owner's step");
+        bool a_end = false, b_done = false;
+        const auto a_ids = a->wait(std::chrono::milliseconds(0), a_end, false);
+        const auto b_ids = b->wait(std::chrono::milliseconds(0), b_done, false);
+        if (!a_end || !a->error().empty() || a_ids != solo(a_job))
+            std::cerr << "admission allocation failure at N=" << n << ": peer done " << a_end << " error '" << a->error()
+                      << "' ids " << a_ids.size() << "/" << solo(a_job).size() << " request done " << b_done << " error '"
+                      << b->error() << "' finish " << a->stats().finish << std::endl;
+        check(a_end && a->error().empty() && a_ids == solo(a_job), "admission allocation failure: the live peer changed or stopped");
+        check(b_done, "admission allocation failure: the request was lost");
+        const auto b_error = b->error();
+        if (b_error.empty()) {
+            if (b_ids != b_solo)
+                std::cerr << "admission allocation failure at N=" << n << ": ids " << b_ids.size() << "/" << b_solo.size()
+                          << " finish " << b->stats().finish << std::endl;
+            check(b_ids == b_solo, "admission allocation failure: a request ended as a success without its ids");
+        } else {
+            check(b_ids.empty(), "admission allocation failure: a failed admission published ids");
+        }
+        // What the owner's prepare stored is released once the request has ended: withdrawn, or consumed by annotate.
+        constexpr std::uint64_t b_id = 4U;  // the warm-up requests are 1 and 2, A is 3, B is 4
+        const auto released = [&](std::uint64_t id) {
+            return std::ranges::find(withdrawn, id) != withdrawn.end() || std::ranges::find(annotated, id) != annotated.end();
+        };
+        if (std::ranges::find(prepared, b_id) != prepared.end() && !released(b_id)) {
+            std::cerr << "admission allocation failure at N=" << n << ": error '" << b_error << "'\n";
+            check(false, "admission allocation failure: the owner's per-request state was not released");
+        }
+        const auto c_job = job({7, 8}, 3);
+        const auto c = queue.submit(c_job);
+        drain_owner(runtime, queue);
+        check(drain(c) == solo(c_job) && runtime.live() == 0U,
+              "admission allocation failure: a later request was not admitted or did not finish");
+        if (n >= 0 && !fired) {
+            std::cout << "cohort admission allocation loop: " << n << " allocations failed in turn" << std::endl;
+            break;
+        }
     }
 }
 
@@ -1284,6 +1393,7 @@ int main(int argc, char** argv) {
         exercise_hooks();
         exercise_idle_and_annotate();
         exercise_completion_allocation_failures();
+        exercise_admission_allocation_failures();
         exercise_graph_route_accounting();
         exercise_scheduler();
         exercise_group_capabilities();

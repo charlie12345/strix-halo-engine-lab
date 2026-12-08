@@ -931,6 +931,10 @@ struct CohortResult {
     std::uint32_t lane = UINT32_MAX;    // refused before admission if unset
     std::uint64_t restored_reply = 0;  // restored rows that were reply inputs of a previous request
     std::uint32_t native_steps = 0;
+    // An optional receipt of a finished request (sampling, lane speculation) could not be built for lack of host
+    // memory. The owner ends such a request with the failure reserved at its admission, never as a success without
+    // its receipt (CohortSession: serve::deliver_completion).
+    bool receipt_incomplete = false;
 };
 
 struct CohortTimelineEvent {
@@ -1380,7 +1384,11 @@ public:
     std::uint32_t release_idle_lanes();
     [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> idle_release_due() const;
     void run();                               // steps until idle
+    // The finished results, in completion order. A request's completion never allocates: room for its result is
+    // reserved when it is submitted (finished_ keeps that capacity). The returned vector is allocated here, by the
+    // consumer; when that fails (std::bad_alloc) no result is lost: they stay queued for the next call.
     std::vector<CohortResult> take_finished();
+    [[nodiscard]] bool has_finished() const noexcept { return !finished_.empty(); }
 
     [[nodiscard]] CycleCost cost() const;      // the cost the next plan uses (fit or prior)
     // The cost of a step of `lanes` decoding lanes from a set of observed steps. At a steady cohort size the lane count
@@ -1493,6 +1501,7 @@ private:
         std::unique_ptr<Lane> suspended;
         bool preemption_granted = false;
         unsigned failure_requeues = 0U;  // times this request's lane failed a pass and was requeued
+        std::string failure_reserve;     // the request's failure text, reserved at submit (serve::record_failure)
 
 
     };
@@ -1518,9 +1527,12 @@ private:
     void complete_request(CohortResult&& result);
     // Fails every lane of a failed backend pass, even when a release throws; rethrows the first such error once.
     // A lane that emitted nothing is requeued instead (requeue_failed_lane) only when `retryable` (retryable_failure).
-    void fail_lanes(std::span<Lane* const> lanes, const std::string& error, bool retryable);
+    // The error is "stage: what", built per lane; without host memory for it, the lane's reserved text (never empty).
+    void fail_lanes(std::span<Lane* const> lanes, std::string_view stage, std::string_view what, bool retryable);
+    // "stage: what" for one lane's failure, allocation-safe (the lane's reserve: serve::record_failure).
+    [[nodiscard]] static std::string lane_failure(Lane& lane, std::string_view stage, std::string_view what) noexcept;
     // fail_lanes' retry branch: true when the lane went back to the queue (CohortConfig::failure_requeue_limit).
-    [[nodiscard]] bool requeue_failed_lane(Lane& lane, const std::string& error);
+    [[nodiscard]] bool requeue_failed_lane(Lane& lane, std::string_view error);
     // CohortBackend::settle_background_lanes outside a startup trial; a runtime failure is logged and counts as none.
     std::uint32_t settle_background_lanes();
     // Rows of the lane's next prefill call under bounded slices (prompt_slice_decoding != 0): the unbounded call at a

@@ -811,8 +811,10 @@ request restores less): `prefix-disk-headroom` (the memory guard refused the
 read), `prefix-disk-budget` (the checkpoint's size, read credit or host
 reservation exceeds the current budget, for example a checkpoint persisted under a
 larger quota), `prefix-disk-read-failed` (an existing file could not be opened or
-read, or did not verify) or `prefix-disk-allocation-failed` (host memory for the read).
-A checkpoint file removed between the probe and the read is an ordinary miss. The
+read, or did not verify; also a path whose status cannot be read, for example a
+directory without search permission or an I/O error, and a checkpoint header with a
+malformed marker) or `prefix-disk-allocation-failed` (host memory for the read).
+Only a missing file is an ordinary miss, including one removed between the probe and the read. The
 longest refused candidate is named.
 A selected checkpoint the request does not capture is named in its own receipt
 field, `capture_refusal` (HTTP `strix.state_cache_capture_refusal`), first reason
@@ -836,7 +838,10 @@ A publication refused after the request's prompt completed (an asynchronous copy
 still in flight then) is named on that request's response: when the request ends,
 its own capture is resolved first (a copy still in flight is waited for on that
 capture's completion event), so no refusal of a selected checkpoint is decided
-after the response. A selected capture cancelled at its commit with no earlier
+after the response. Every runner reads the receipt there: the HTTP batch, the
+single tiled-MTP HTTP runner and the command-line follow-up requests, so a copy
+still pending at prompt end (a one-token reply) or one refused by a later decode
+step is named. A selected capture cancelled at its commit with no earlier
 refusal is `prefix-capture-frontier-incomplete`. Every HTTP
 request ends exactly once: a completion whose receipt cannot be built (host
 memory) ends with a failure reserved at admission, HTTP 500 with the fixed error
@@ -844,6 +849,10 @@ memory) ends with a failure reserved at admission, HTTP 500 with the fixed error
 its receipt. The shared session runtime also reserves each request's failure text
 at admission, so a failure whose message cannot be allocated (a throwing receipt
 hook, a failed release that quarantines the slot) still ends as a failure.
+The cohort owner allocates a request's copy, its reserved completion and its
+result slot before the request holds a lane. If host memory runs out at any later
+point of its admission, or while the decoder retires it, only that request ends,
+as a named failure; the owner and its other requests continue.
 An unselected boundary only prefetches rows, and a boundary already stored loses
 nothing, so their skips are counted and are not refusals. A completed certified snapshot remains
 valid after its producer is cancelled; cancellation of a later unit does not

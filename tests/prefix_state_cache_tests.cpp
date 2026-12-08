@@ -18,6 +18,7 @@
 #include <atomic>
 #include <array>
 #include <cstdio>
+#include <cstdint>
 #include <cstdlib>
 #include <new>
 #include <iterator>
@@ -707,6 +708,60 @@ int main(int argc, char** argv) {
                 require(again && again->position == 12, "a lookup after an allocation failure restores the full checkpoint");
             }
             std::filesystem::remove_all(scratch);
+        }
+        {
+            // cx-revcache11 item 3: a stored candidate whose path status cannot be read (here a self-referencing link:
+            // ELOOP, the same class as a directory without search permission or an I/O error) and a checkpoint with a
+            // malformed marker (reserved > 1) are named refusals on the direct and the prepared lookup, also when a
+            // shorter checkpoint wins; neither is an ordinary miss.
+            const auto digests16 = strix::prefix_cache_block_digests(id, tokens, T, 4);
+            const auto name = "ckpt-" + strix::model_content_identity_hex(digests16[3]) + ".tmpc";
+            const auto lookups = [&](const std::filesystem::path& where, const char* what) {
+                {
+                    strix::PrefixStateCache cache({1ULL << 20, where, 0}, heap);
+                    auto miss = strix::PrefixLookupMiss::none;
+                    const auto hit = cache.find_longest(id, tokens, T, 17, true, {}, {}, &miss);
+                    require(hit && hit->position == 12 && miss == strix::PrefixLookupMiss::disk_read_failed &&
+                        cache.stats().disk_read_failures == 1, what);
+                }
+                {
+                    strix::PrefixStateCache cache({1ULL << 20, where, 0}, heap);
+                    auto miss = strix::PrefixLookupMiss::none;
+                    const auto hit = cache.find_longest(cache.prepare_lookup(id, tokens, T, 17), true, {}, {}, &miss);
+                    require(hit && hit->position == 12 && miss == strix::PrefixLookupMiss::disk_read_failed &&
+                        cache.stats().disk_read_failures == 1, what);
+                }
+            };
+            {
+                const auto scratch = dir.parent_path() / (dir.filename().string() + "-pathstatus");
+                std::filesystem::remove_all(scratch);
+                std::filesystem::copy(dir, scratch, std::filesystem::copy_options::recursive);
+                const auto path = scratch / name;
+                std::filesystem::remove(path);
+                std::error_code linked;
+                std::filesystem::create_symlink(name, path, linked);
+                std::error_code status;
+                const bool present = std::filesystem::exists(path, status);
+                if (!linked && !present && status)
+                    lookups(scratch, "a longer checkpoint whose path status fails is named when a shorter checkpoint wins");
+                else
+                    std::cout << "prefix cache: path-status case skipped (no self-referencing link on this filesystem)\n";
+                std::filesystem::remove_all(scratch);
+            }
+            {
+                const auto scratch = dir.parent_path() / (dir.filename().string() + "-marker");
+                std::filesystem::remove_all(scratch);
+                std::filesystem::copy(dir, scratch, std::filesystem::copy_options::recursive);
+                {
+                    // CheckpointHeader: magic (8), identity and digest (64), position (8), block_rows (4), reserved (4).
+                    std::fstream file(scratch / name, std::ios::in | std::ios::out | std::ios::binary);
+                    file.seekp(84);
+                    const std::uint32_t malformed = 2;
+                    file.write(reinterpret_cast<const char*>(&malformed), sizeof(malformed));
+                }
+                lookups(scratch, "a longer checkpoint with a malformed marker is named when a shorter checkpoint wins");
+                std::filesystem::remove_all(scratch);
+            }
         }
         {
             // Startup sweep: old temporaries and unreferenced segments go, referenced segments stay.

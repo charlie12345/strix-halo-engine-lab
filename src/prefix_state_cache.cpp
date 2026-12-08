@@ -1534,7 +1534,12 @@ PrefixLookupTicket PrefixStateCache::prepare_ticket(const ModelContentIdentity& 
     for (std::size_t k = 0; k < ticket.digests.size(); ++k) {
         const auto path = checkpoint_path(policy_.disk_directory, ticket.digests[k]);
         std::error_code error;
-        if (!std::filesystem::exists(path, error)) continue;
+        if (!std::filesystem::exists(path, error)) {
+            // Absent: an ordinary miss. A path-status error (search permission, I/O) is not an absence: the lookup
+            // probes the path itself and names the refusal.
+            if (error) ticket.disk[k] = PrefixLookupTicket::disk_unknown;
+            continue;
+        }
         try {
             File probe(path, "rb");
             CheckpointHeader candidate;
@@ -1545,8 +1550,9 @@ PrefixLookupTicket PrefixStateCache::prepare_ticket(const ModelContentIdentity& 
                 continue;
             }
             probe.read(&candidate, sizeof(candidate));
-            if (candidate.reserved <= 1U)
-                ticket.disk[k] = candidate.reserved ? PrefixLookupTicket::disk_certified : PrefixLookupTicket::disk_legacy;
+            // A malformed marker (reserved > 1) is left to the lookup, which refuses it by name.
+            ticket.disk[k] = candidate.reserved > 1U ? PrefixLookupTicket::disk_unknown :
+                candidate.reserved ? PrefixLookupTicket::disk_certified : PrefixLookupTicket::disk_legacy;
         } catch (const std::exception&) {
             ticket.disk[k] = PrefixLookupTicket::disk_unknown; // the lookup probes it itself and accounts the failure
         }
@@ -1647,7 +1653,15 @@ std::shared_ptr<const PrefixCacheCheckpoint> PrefixStateCache::find_longest(cons
         const std::uint8_t known = prepared_disk ? ticket.disk[index] : std::uint8_t{PrefixLookupTicket::disk_unknown};
         if (known == PrefixLookupTicket::disk_absent) continue;
         if (known == PrefixLookupTicket::disk_unknown &&
-            !std::filesystem::exists(checkpoint_path(policy_.disk_directory, digest), error)) continue;
+            !std::filesystem::exists(checkpoint_path(policy_.disk_directory, digest), error)) {
+            // Absent: an ordinary miss. A path-status error (search permission, I/O) is a named read refusal.
+            if (error) {
+                if (refused == PrefixLookupMiss::none) refused = PrefixLookupMiss::disk_read_failed;
+                std::lock_guard lock(mutex_);
+                ++stats_.disk_read_failures;
+            }
+            continue;
+        }
         try {
             // Certified and legacy lookups never cross. Check before payload allocation.
             if (known == PrefixLookupTicket::disk_unknown) {
@@ -1659,6 +1673,8 @@ std::shared_ptr<const PrefixCacheCheckpoint> PrefixStateCache::find_longest(cons
                     continue;
                 }
                 probe.read(&candidate, sizeof(candidate));
+                // A malformed marker is a stored candidate that does not verify: named like any unreadable file.
+                if (candidate.reserved > 1U) throw std::runtime_error("prefix cache checkpoint marker is malformed");
                 if (candidate.reserved != (eligible ? 1U : 0U)) continue;
             } else if ((known == PrefixLookupTicket::disk_certified) != static_cast<bool>(eligible)) continue;
             auto candidate_refused = PrefixLookupMiss::none;

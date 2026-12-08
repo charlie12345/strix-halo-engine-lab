@@ -2536,9 +2536,11 @@ void publication_allocation_tests() {
             store->counters().inserted==0 && !PrefixAsyncCapture::slot,
             "commit: a selected capture cancelled at commit is named (prefix-capture-frontier-incomplete)");
     }
-    // cx-revcache10 receipt check: the request ends while its capture's download is still pending, and the publication
-    // is refused at the reap (budget). The request's end (finish(Slot&)) settles its own capture before reading the
-    // kept receipt, then completes through an HTTP-shaped adapter (serve::deliver_completion). n = -1 runs without a
+    // cx-revcache10/11 receipt check: the request ends while its capture's download is still pending, and the publication
+    // is refused at the reap (budget). The receipt read at prompt end holds no refusal yet. The request's terminal read
+    // (PrefixAsyncCapture::terminal_refusal, bound by the batch's finish(Slot&), the single runner's and the CLI
+    // follow-up's end) settles its own capture before reading the kept receipt, then completes through an HTTP-shaped
+    // adapter (serve::deliver_completion). n = -1 runs without a
     // fault; then every host allocation from the request's end fails in turn (N = 0, 1, ...; one-shot): the request
     // ends exactly once, and its response names the refusal or is the reserved failure, never a silent success.
     {
@@ -2552,6 +2554,7 @@ void publication_allocation_tests() {
             PrefixAsyncCapture::reap();
             require(bool(PrefixAsyncCapture::slot),"terminal settle: the download is still pending at the request's end");
             const auto receipt=adapter->request_handle();
+            require(receipt->capture_refusal.empty(),"terminal settle: the prompt-end snapshot holds no refusal yet");
             prefix_test_refuse_metadata(*store);
             serve::ReservedCompletion<serve::GenerationStats> reserve;  // admission
             unsigned completions=0;
@@ -2561,8 +2564,7 @@ void publication_allocation_tests() {
             bool escaped=false;
             prefix_test_fail_after=n;
             try {
-                PrefixAsyncCapture::settle(receipt.get());
-                refusal=receipt->capture_refusal;
+                refusal=PrefixAsyncCapture::terminal_refusal(receipt.get());
                 serve::deliver_completion(reserve,[&](serve::GenerationStats& s,std::string&) {
                     if(!refusal.empty()) s.engine_extra.emplace_back("state_cache_capture_refusal",serve::Json(refusal).dump());
                 },[&](serve::GenerationStats s,std::string e) {++completions;stats=std::move(s);error=std::move(e);});

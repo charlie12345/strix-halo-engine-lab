@@ -3298,8 +3298,10 @@ private:
         if(prefix_batch_cert_execution_mode(options_) && !options_.baseline) PrefixAsyncCapture::reap();
         // The request's own capture is resolved before its receipt is read (a copy still in flight is waited for), so a
         // publication refused at the reap is named on this response, never only in the store's counters.
-        if (s.cache_request) PrefixAsyncCapture::settle(s.cache_request.get());
-        if (s.cache_request && s.result.capture_refusal.empty()) s.result.capture_refusal = s.cache_request->capture_refusal;
+        if (s.cache_request) {
+            const auto late = PrefixAsyncCapture::terminal_refusal(s.cache_request.get());
+            if (s.result.capture_refusal.empty()) s.result.capture_refusal = late;
+        }
         s.cache_request.reset();
         try {
             if (publish_session_stats) publish_session_stats();
@@ -4045,6 +4047,10 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                         if(session.health==SerialSessionHealth::poisoned || (window && window->failed()))throw;
                         out.finish="constraint_failure";out.error=e.what();pending={};
                     }
+                    // The request's own capture is resolved at its end and the receipt is read there: a copy still
+                    // pending at prompt end (a one-token reply never reaps) or one a decode step reaped and refused is
+                    // named on this response, not only in the store's counters.
+                    if(parents->tiled.cache) out.capture_refusal=PrefixAsyncCapture::terminal_refusal(&parents->tiled.cache->request());
                     if(q.constraint) out.constraint=q.constraint->verdict(out.finish);
                     return out;
                 };

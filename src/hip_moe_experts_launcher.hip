@@ -1559,6 +1559,12 @@ __global__ void q51_grouped_virtual256_down_probe_kernel(const float* intermedia
 
 // Each complete wave owns exactly the incumbent's eight virtual leaves for
 // one (slot, output). Store the unweighted dot without arithmetic conversion.
+// Ahead > 0 (STRIX_MOE_WAVE_AHEAD, launch admits intermediate_size % 256 == 0): the shared loads-ahead trait of the
+// wave rows (hip_moe_wave_rows.inc wave_raw_load / wave_raw_apply). The wave issues the packed qs / qh words, d / m and
+// activations of Ahead whole chunks, then applies them chunk by chunk: the same leaf -> feature map, the same
+// `a * (d * code + m)` per leaf in ascending chunk order and the same tree, so the same bits. Ahead = 0 keeps the
+// per-feature load_weight<q5_1> loop (one load group and one wait per leaf).
+template <unsigned Ahead>
 __global__ void q51_slot_parallel_dot_kernel(const float* intermediates,
     const std::uint32_t* routes,const void* weights,
     std::uint32_t intermediate_size,std::uint32_t hidden_size,std::uint32_t experts,
@@ -1574,6 +1580,22 @@ __global__ void q51_slot_parallel_dot_kernel(const float* intermediates,
     const auto row=static_cast<std::uint64_t>(expert)*hidden_size+out;
     const auto input_base=static_cast<std::uint64_t>(slot)*2U*intermediate_size;
     float partial[8]={};
+    if constexpr (Ahead > 0U) {
+        const auto chunks=intermediate_size/256U;
+        for(std::uint32_t base=0;base<chunks;base+=Ahead) {
+            WaveRawChunk<WeightKind::q5_1,float> raw[Ahead];
+#pragma unroll
+            for(unsigned i=0;i<Ahead;++i)
+                wave_raw_load<WeightKind::q5_1>(intermediates+input_base,weights,intermediate_size,row,
+                    256U*min(base+i,chunks-1U),lane,raw[i]);
+            __builtin_amdgcn_sched_barrier(0);  // every load of the group before the first FMA
+#pragma unroll
+            for(unsigned i=0;i<Ahead;++i) {
+                if(base+i>=chunks) break;
+                wave_raw_apply<WeightKind::q5_1>(raw[i],lane,partial);
+            }
+        }
+    } else {
     for(std::uint32_t chunk=0;chunk<intermediate_size;chunk+=256U) {
 #pragma unroll
         for(unsigned j=0;j<8;++j) {
@@ -1583,8 +1605,24 @@ __global__ void q51_slot_parallel_dot_kernel(const float* intermediates,
                     load_weight<WeightKind::q5_1>(weights,intermediate_size,row,feature);
         }
     }
+    }
     virtual256_tree(partial,lane);
     if(lane==0U) rawdots[static_cast<std::uint64_t>(slot)*hidden_size+out]=partial[0];
+}
+
+// Q5_1 slot-parallel raw dots: Ahead 2 issues one 512-feature row (the Qwen4 down width) in one group; wider rows run
+// several groups. Admitted only for whole 256-feature chunks, the loads-ahead trait's precondition.
+constexpr unsigned kQ51SlotAhead = 2U;
+void launch_q51_slot_parallel_dot(const float* intermediates,const std::uint32_t* routes,const void* weights,
+    std::uint32_t intermediate_size,std::uint32_t hidden_size,std::uint32_t experts,std::uint32_t top_k,
+    float* rawdots,const std::uint32_t* status,hipStream_t stream) {
+    const dim3 grid((hidden_size+7U)/8U,top_k);
+    if(wave_rows_ahead_enabled() && intermediate_size%256U==0U)
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(q51_slot_parallel_dot_kernel<kQ51SlotAhead>),grid,dim3(kThreads),0,stream,
+            intermediates,routes,weights,intermediate_size,hidden_size,experts,rawdots,status);
+    else
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(q51_slot_parallel_dot_kernel<0U>),grid,dim3(kThreads),0,stream,
+            intermediates,routes,weights,intermediate_size,hidden_size,experts,rawdots,status);
 }
 
 __global__ void q51_slot_parallel_merge_kernel(const float* rawdots,
@@ -1934,10 +1972,9 @@ void launch_q4k_a8_typed(const HipMoeExpertsLauncherConfig& config,
         }
     } else if(slot_parallel_q51) {
         auto* rawdots=reinterpret_cast<float*>(temporary.address+layout.rawdots_offset);
-        STRIX_HIP_LAUNCH_GGL(Wave32, q51_slot_parallel_dot_kernel,
-            dim3((config.hidden_size+7U)/8U,config.top_k),dim3(kThreads),0,hip_execution_stream(),
-            workspace,routes,reinterpret_cast<const void*>(tensors.down.runtime->address),
-            config.intermediate_size,config.hidden_size,config.expert_count,rawdots,status);
+        launch_q51_slot_parallel_dot(workspace,routes,reinterpret_cast<const void*>(tensors.down.runtime->address),
+            config.intermediate_size,config.hidden_size,config.expert_count,config.top_k,rawdots,status,
+            hip_execution_stream());
         check_hip(hipGetLastError(),"native slot-parallel Q5_1 raw dots");
         STRIX_HIP_LAUNCH_GGL(Wave32, q51_slot_parallel_merge_kernel,
             dim3((config.hidden_size+kThreads-1U)/kThreads),dim3(kThreads),0,hip_execution_stream(),
@@ -2627,12 +2664,10 @@ void enqueue_slot_parallel_probe(const Request& request,const Bindings& b,hipStr
     const q51_grouped_down::Request original_request{true,q51_grouped_down::numerical_identity,request.shape};
     const q51_grouped_down::Bindings original{b.intermediates,b.weights,b.routes,b.route_weights,b.status,b.accumulation};
     q51_grouped_down::enqueue_preflight(original_request,original,stream);
-    STRIX_HIP_LAUNCH_GGL(Wave32, q51_slot_parallel_dot_kernel,
-        dim3((request.shape.hidden+7U)/8U,request.shape.top_k),dim3(kThreads),0,stream,
-        reinterpret_cast<const float*>(b.intermediates.address),
+    launch_q51_slot_parallel_dot(reinterpret_cast<const float*>(b.intermediates.address),
         reinterpret_cast<const std::uint32_t*>(b.routes.address),reinterpret_cast<const void*>(b.weights.address),
-        request.shape.intermediate,request.shape.hidden,request.shape.experts,
-        reinterpret_cast<float*>(b.rawdots.address),reinterpret_cast<const std::uint32_t*>(b.status.address));
+        request.shape.intermediate,request.shape.hidden,request.shape.experts,request.shape.top_k,
+        reinterpret_cast<float*>(b.rawdots.address),reinterpret_cast<const std::uint32_t*>(b.status.address),stream);
     check_hip(hipGetLastError(),"Q5_1 slot-parallel raw dots probe");
     STRIX_HIP_LAUNCH_GGL(Wave32, q51_slot_parallel_merge_kernel,
         dim3((request.shape.hidden+kThreads-1U)/kThreads),dim3(kThreads),0,stream,

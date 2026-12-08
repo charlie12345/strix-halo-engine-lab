@@ -22,7 +22,9 @@ inline constexpr std::array<strix::profile::Lever, 12> product_profile_table{{
      "FAST and TURBO only in the measured pair regimes (ladder rows); OFF equals exact anchors", false, {}, false, {}, {{{"0", "v1"}, {"1", "v1"}}}},
     {"stored_i4", "STRIX_GLM_MODEL_FORMAT", "", {"", "", "", "fast_i4"}, "exl3", strix::profile::Kind::pack,
      {true, false, true, false}, {true, false, true, true}, "", "exl3",
-     "glm-fast-i4: stored routed gate/up on MoE ordinals 25-41, W4A4 prefill and W4A16 decode; load-scoped, ladder evidence pending",
+     "glm-fast-i4: stored routed gate/up on MoE ordinals 25-41, W4A4 prefill and W4A16 decode; load-scoped. Pair receipts "
+     "(4 ABAB pairs, FAST prefill): 8K prefill -2.4 % cold / -2.6 % warm, C1 plain decode +0.24 ms/token (+0.6 %): "
+     "TURBO stays pending until the W4A16 decode no longer loses (or a per-phase image exists)",
      false, {}, true, {}, {{{"exl3", "exl3-v1"}, {"fast_i4", "glm-fast-i4-v1"}}}},
     {"mla_wmma", "STRIX_GLM_PF_MLA_WMMA", "", {"", "", "", "1"}, "0", strix::profile::Kind::bit_changing,
      {true, false, true, false}, {true, false, true, true}, "", "0", "glm-pf-mla-wmma-v1: isolated gate and ladder evidence pending", false, {}, true, {}, {{{"0", "v1"}, {"1", "glm-pf-mla-wmma-v1"}}}},
@@ -158,12 +160,16 @@ inline const strix::profile::Engine product_profile_engine{"glm-pair", "", produ
 
 // The IU4 contract of stored_i4 (strix/lowprec/iu4_route.hpp). The routed K4 experts are 4.00 bpw, so the W4A16 decode
 // image reads 1.06x their bytes: no TURBO/FAST column may select fast_i4 before a decode timing receipt shows the
-// trellis incumbent compute-bound, and a prefill timing receipt on the current tree.
+// trellis incumbent compute-bound, and a prefill timing receipt on the current tree. Measured on the pair (one binary,
+// arms interleaved): the prefill wins, the C1 decode loses (the IU4 rows read their 1.06x bytes at the trellis
+// kernel's own efficiency), so only the prefill receipt is set and the audit keeps the TURBO column pending.
 inline constexpr strix::lowprec::iu4::Row kIu4StoredI4{
     .lever = "stored_i4", .on_value = "fast_i4", .prefill = strix::lowprec::iu4::Kernel::grouped_iu4a4,
     .decode = strix::lowprec::iu4::Kernel::grouped_w4a16, .residency = strix::lowprec::iu4::Residency::replaces,
     .source = {strix::weight::DecoderFormat::exl3, 4U, 0.0},
-    .evidence = "pending: pair C1 / MTP decode and 8K prefill timing, exl3 vs fast_i4, same tree"};
+    .prefill_receipt = true,
+    .evidence = "pair, 4 ABAB pairs: 8K prefill 8.74 vs 8.95 s (-2.4 %), 512 -2.6 %; C1 plain decode 38.83 vs 38.59 "
+                "ms/token (+0.6 %, every pair): no decode receipt"};
 static_assert(strix::lowprec::iu4::audit(kIu4StoredI4, product_profile_table).empty());
 
 }  // namespace strix::glm::rank_defaults

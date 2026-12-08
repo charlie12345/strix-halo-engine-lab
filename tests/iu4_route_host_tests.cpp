@@ -140,6 +140,14 @@ void engine_rows() {
     check(close_to(iu4::decode_read_ratio(glm::kIu4StoredI4), 1.0625), "GLM decode image reads 1.0625x the K4 experts");
     check(!iu4::decode_pays_bytes(glm::kIu4StoredI4) && !glm::kIu4StoredI4.decode_receipt,
           "GLM decode has no byte win and no receipt: no column may select it");
+    check(glm::kIu4StoredI4.prefill_receipt, "GLM prefill timing receipt recorded (pair 8K -2.4 %)");
+    {
+        // The measured C1 decode loss keeps the TURBO column pending: flipping it without a decode receipt fails.
+        auto flipped = glm::product_profile_table;
+        for (auto& lever : flipped)
+            if (lever.name == "stored_i4") lever.ready[3] = true;  // columns: default, fast, quality, turbo
+        check(!iu4::audit(glm::kIu4StoredI4, flipped).empty(), "GLM TURBO flip without a decode receipt is refused");
+    }
     check(mm::kIu4ModelFormat.decode == iu4::Kernel::none, "MiniMax decode keeps the K3 EXL3 experts");
     check(ds::kIu4MoeIu4.decode == iu4::Kernel::none && !ds::kIu4MoeIu4.prefill_receipt, "DS41 IU4 is prefill only, measured slower");
     check(iu4::decode_pays_bytes(hy::kIu4DecodeIu4), "HY4 Q8_0 copies pay bytes");

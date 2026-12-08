@@ -4,6 +4,7 @@
 #include <chrono>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 
 using namespace strix::session;
@@ -21,6 +22,20 @@ int main() try {
         ("strix-drafter-discovery-" + std::to_string(std::chrono::high_resolution_clock::now().time_since_epoch().count()));
     std::filesystem::create_directories(dir);
     struct Cleanup { std::filesystem::path p; ~Cleanup() { std::error_code ec; std::filesystem::remove_all(p, ec); } } cleanup{dir};
+
+    // Sidecar -> registry profile (the CUDA serve keys its draft min-p on it): no path, a missing file and a file whose
+    // size matches no registry draft are unprofiled without hashing. Keying is receipt-only on CUDA today: every
+    // profile's CUDA column equals the unprofiled CUDA default, so the resolved value never moves.
+    require(mtp_drafter_profile_of({}) == nullptr, "no sidecar is unprofiled");
+    require(mtp_drafter_profile_of(dir / "missing.gguf") == nullptr, "a missing sidecar is unprofiled");
+    make(dir / "unregistered.gguf", 4096);
+    require(mtp_drafter_profile_of(dir / "unregistered.gguf") == nullptr, "an unregistered size is unprofiled");
+    for (const auto& p : strix::mtp_draft_profiles) {
+        const auto keyed = strix::resolve_mtp_draft_min_probability(std::nullopt, &p, strix::MtpDraftBackend::cuda);
+        const auto plain = strix::resolve_mtp_draft_min_probability(std::nullopt, nullptr, strix::MtpDraftBackend::cuda);
+        require(keyed.source == "profile" && plain.source == "unprofiled" && keyed.value == plain.value,
+                "CUDA profile keying keeps the resolved draft min-p");
+    }
     const std::array<DrafterCandidate, 3> registry{{
         {"base", "MTP/base.gguf", "base.gguf", 1000},
         {"best", "export/best.gguf", "best.gguf", 2000},

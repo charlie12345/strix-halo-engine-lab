@@ -156,7 +156,8 @@ struct Options {
     std::uint32_t mtp_depth = 7, max_queue = 64;
     float min_p = 0.7F;                         // resolved draft min-p (strix/mtp_draft_profiles.hpp, CUDA)
     std::optional<float> min_p_explicit;        // --min-p: always wins (0 is a real value)
-    std::string_view min_p_source;              // explicit | unprofiled
+    std::string_view min_p_source;              // explicit | profile | unprofiled
+    std::string_view min_p_profile = "none";    // registry draft profile keyed on the sidecar SHA-256
     std::uint32_t http_slots = 16, admit_grace_ms = 2;
     // --prefix-cache-inflight on|off: a prompt sharing a prefix with a prompt still prefilling waits for the producer's
     // checkpoint at the shared block boundary and restores it (shared strix::serve prefix join; needs the prefix cache).
@@ -281,19 +282,21 @@ Options parse(int argc, char** argv) {
         else if (a == "--vision") o.vision = next();
         else throw std::invalid_argument("unknown option " + a);
     }
-    {
-        // No CUDA draft identity is resolved from the loaded sidecar yet, so the draft is unprofiled here (every CUDA
-        // column is the legacy 0.7 until an RTX receipt qualifies another value keyed on the sidecar SHA-256).
-        const auto r = strix::resolve_mtp_draft_min_probability(o.min_p_explicit, nullptr, strix::MtpDraftBackend::cuda);
-        o.min_p = r.value;
-        o.min_p_source = r.source;
-    }
     if (o.mtp_depth == 0 && request.engine.mtp_sidecar_gguf.empty()) request.no_mtp = true;
     request.auto_mtp = o.mtp_depth != 0U;
     if (const char* v = ::strix::levers::raw("STRIX_QRTX_COHORT"); v && v[0] == '0') o.http_slots = 1;
     if (o.http_slots == 0) throw std::invalid_argument("--http-slots must be >= 1");
     const auto resolved = qo::resolve(request, qo::Entry::serve);
     o.engine = resolved.config;
+    {
+        // The draft min-p is keyed on the resolved sidecar's SHA-256 (the same registry profile as HIP), read through
+        // the profile's CUDA column (the legacy 0.7 until an RTX receipt qualifies another value).
+        const auto* profile = strix::session::mtp_drafter_profile_of(o.engine.mtp_sidecar_gguf);
+        const auto r = strix::resolve_mtp_draft_min_probability(o.min_p_explicit, profile, strix::MtpDraftBackend::cuda);
+        o.min_p = r.value;
+        o.min_p_source = r.source;
+        o.min_p_profile = profile != nullptr ? profile->name : std::string_view("none");
+    }
     if (!request.print_effective_config) {
         for (const auto& n : resolved.resolution.notices()) std::cerr << n << std::endl;
         std::cerr << "strix-cuda-qwen-serve: arithmetic " << resolved.contract << std::endl;
@@ -1679,7 +1682,7 @@ int main(int argc, char** argv) {
             o.engine.draft_vocab.clear();
         }
         if (!o.engine.mtp_sidecar_gguf.empty() && o.mtp_depth > 0) std::cerr << "strix-cuda-qwen-serve: " << strix::mtp_depth_state_line(o.min_p) << ", mtp_depth=" << o.mtp_depth
-            << ", min_p_source=" << o.min_p_source
+            << ", min_p_source=" << o.min_p_source << ", draft_profile=" << o.min_p_profile
             << ", context_draft=" << qc::context_mode_name(qc::context_mode_default())
             << ", copy_rows=" << qc::copy_rows_default() << ", copy_wide=" << (qc::copy_wide_switch() < 0 ? "auto" : qc::copy_wide_switch() ? "on" : "off")
             << " (effective " << ((qc::copy_wide_switch() < 0 ? qc::copy_wide_pays(qc::copy_rows_default(), qc::copy_wide_model()) : qc::copy_wide_switch() == 1) ? "on" : "off")

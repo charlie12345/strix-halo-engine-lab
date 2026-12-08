@@ -5,6 +5,11 @@
 #include "strix/qwen35/mtp/mtp_draft_profiles.hpp"
 #include "strix/spec/draft/drafter_discovery.hpp"
 
+#include <algorithm>
+#include <exception>
+#include <filesystem>
+#include <system_error>
+
 namespace strix::session {
 
 // The profile registry as discovery candidates (the discovery itself is engine-neutral).
@@ -77,5 +82,26 @@ inline std::vector<DrafterCandidate> mtp_drafter_candidates(const std::filesyste
         result.push_back({p.name,p.source_path,p.logical_name,p.sidecar_bytes,mtp_drafter_dir,"mtp"});
     }
     return result;
+}
+
+// Registry profile of a loaded draft sidecar, keyed on its SHA-256 (the identity the HIP route resolves). Only a file
+// whose size matches a registry draft is hashed (cached policy, the same hash verify_qwen4_drafter reads); an empty
+// path, an unreadable file or an unregistered draft is unprofiled (nullptr). Backends read their own min-p column of
+// the returned profile through resolve_mtp_draft_min_probability.
+inline const MtpDraftProfile* mtp_drafter_profile_of(const std::filesystem::path& sidecar) {
+    if (sidecar.empty()) return nullptr;
+    std::error_code ec;
+    const auto bytes = std::filesystem::file_size(sidecar, ec);
+    if (ec) return nullptr;
+    const bool sized = std::any_of(mtp_draft_profiles.begin(), mtp_draft_profiles.end(),
+                                   [&](const MtpDraftProfile& p) { return p.sidecar_bytes == bytes; });
+    if (!sized) return nullptr;
+    try {
+        const auto* profile = find_mtp_draft_profile_by_sha256(
+            model_content_identity_hex(sha256_file_content(sidecar, FileHashPolicy::cached)));
+        return profile != nullptr && profile->sidecar_bytes == bytes ? profile : nullptr;
+    } catch (const std::exception&) {
+        return nullptr;
+    }
 }
 }  // namespace strix::session

@@ -2192,7 +2192,7 @@ void CohortDecoder::admit() {
     if (lazy_lanes && !waiting_.empty()) {
         std::vector<std::uint32_t> free_lanes;
         for (std::size_t i = 0U; i < lanes_.size(); ++i)
-            if (!lanes_[i]) free_lanes.push_back(static_cast<std::uint32_t>(i));
+            if (open_lane(i)) free_lanes.push_back(static_cast<std::uint32_t>(i));
         // Best effort: a wave that fails (any runtime error: capacity, allocation, capture, directory copy) only
         // leaves lanes unbacked; prepare_lane below decides each request alone. Logic errors stay fatal.
         try {
@@ -2207,8 +2207,10 @@ void CohortDecoder::admit() {
         }
     }
     while (!waiting_.empty()) {
-        auto free = std::find_if(lanes_.begin(), lanes_.end(), [](const auto& l) { return !l; });
+        auto free = lanes_.begin();
+        while (free != lanes_.end() && !open_lane(static_cast<std::size_t>(free - lanes_.begin()))) ++free;
         if (free == lanes_.end()) {
+            if (live() == 0U && fail_waiting_without_lanes()) return;
             if (preempt_waiter(true)) continue;
             return;
         }
@@ -2238,8 +2240,8 @@ void CohortDecoder::admit() {
             const auto& request = waiting_[pick].request;
             std::pair<std::uint64_t, unsigned> best{};
             for (auto slot = free; slot != lanes_.end(); ++slot) {
-                if (*slot) continue;
                 const auto index = static_cast<std::uint32_t>(slot - lanes_.begin());
+                if (!open_lane(index)) continue;
                 const auto rows = !request.reuse ? 0U : config_.lane_home
                     ? config_.lane_home->resident_prefix_rows(index, request)
                     : backend_.resident_prefix_rows(index, request.prompt, request.traits);
@@ -2255,7 +2257,7 @@ void CohortDecoder::admit() {
         // Deferred lazy growth: with no prefix/home preference, a free lane that already holds its memory first.
         const auto backed_first = [&] {
             return first_backed_free_lane(
-                static_cast<std::uint32_t>(lanes_.size()), [&](std::uint32_t i) { return !lanes_[i]; },
+                static_cast<std::uint32_t>(lanes_.size()), [&](std::uint32_t i) { return open_lane(i); },
                 [&](std::uint32_t i) { return backend_.lane_backed(i); });
         };
         const bool prefer_backed =
@@ -2434,6 +2436,27 @@ void CohortDecoder::admit() {
             finish(l, std::string("admit: ") + ex.what());
         }
     }
+}
+
+bool CohortDecoder::open_lane(std::size_t index) const {
+    return !lanes_[index] && !backend_.lane_retired(static_cast<std::uint32_t>(index));
+}
+
+bool CohortDecoder::fail_waiting_without_lanes() {
+    if (lanes_.empty() || waiting_.empty()) return false;
+    for (std::size_t i = 0U; i < lanes_.size(); ++i)
+        if (!backend_.lane_retired(static_cast<std::uint32_t>(i))) return false;
+    for (auto& w : waiting_) {
+        CohortResult r = w.suspended ? std::move(w.suspended->result) : CohortResult{};
+        r.id = w.request.id;
+        r.submit_ms = w.submit_ms;
+        r.done_ms = now_ms();
+        r.error = "admit: no usable lane (every lane is retired)";
+        r.finish = "error";
+        complete_request(std::move(r));
+    }
+    waiting_.clear();
+    return true;
 }
 
 bool retryable_failure(const std::exception& ex) noexcept {
@@ -3365,6 +3388,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                                                                        static_cast<std::size_t>(rows)),
                                l.prompt_read == 0U, l.result.weight_extent, rows == l.prompt_left(),
                                l.request.prompt.size()});
+            members.back().cancelled = &l.request.cancelled;
             room -= rows;
             return true;
         };
@@ -3540,6 +3564,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                 members.push_back({static_cast<std::uint32_t>(i),
                                    std::span<const std::uint32_t>(m.request.prompt.data(), m.prompt_left()), true,
                                    m.result.weight_extent});
+                members.back().cancelled = &m.request.cancelled;
             }
         }
         for (const auto& member : members) prompt_rows += member.tokens.size();
@@ -3584,6 +3609,13 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         grouped_prompts_ += group.size();
         for (const auto& member : members) {
             Lane& m = *lanes_[member.lane];
+            // A request cancelled during the pass (the backend may have abandoned its lane): it ends here as
+            // cancelled, with no prompt bookkeeping and no first id; the other members continue.
+            if (m.request.cancelled && m.request.cancelled()) {
+                m.result.cancelled = true;
+                first_done.emplace_back(&m, std::string());
+                continue;
+            }
             const std::uint64_t rows = member.tokens.size();
             if (kv_replay_ != KvReplay::none) m.prompt_replay.push_back({static_cast<std::size_t>(rows),
                 {m.request.prompt.size(), m.result.weight_extent, member.final}});
@@ -3597,7 +3629,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             share_boundary(member.lane);
         }
         for (const auto& member : members)
-            if (member.final) emit_first(member.lane);
+            if (member.final && !lanes_[member.lane]->result.cancelled) emit_first(member.lane);
     }
     if (group.size() <= 1U && !plan.prompt.empty()) {
         Lane& l = *lanes_[plan.prompt.front().lane];

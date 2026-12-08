@@ -1931,17 +1931,26 @@ public:
         if (first) ctx_.at(lane).clear();
         ctx_.at(lane).insert(ctx_.at(lane).end(), tokens.begin(), tokens.end());
         ++solo_prefills;
+        used_lanes.insert(lane);
     }
     std::uint32_t prefill_top(std::uint32_t lane) override { return next_id(ctx_.at(lane), kVocab); }
     void prefill_group(std::span<const CohortPrompt> members) override {
+        if (on_group) on_group();
         std::uint64_t rows = 0;
         for (const auto& m : members) {
+            used_lanes.insert(m.lane);
+            signalled += m.cancelled != nullptr && static_cast<bool>(*m.cancelled) ? 1U : 0U;
+            if (m.cancelled && *m.cancelled && (*m.cancelled)()) {  // the lane is abandoned inside the pass
+                abandoned.push_back(m.lane);
+                continue;
+            }
             ctx_.at(m.lane).assign(m.tokens.begin(), m.tokens.end());
             rows += m.tokens.size();
         }
         group_members.push_back(members.size());
         group_rows.push_back(rows);
     }
+    bool lane_retired(std::uint32_t lane) const override { return lane < retired_lanes.size() && retired_lanes[lane] != 0; }
     void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
                 std::span<std::uint32_t> top) override {
         check(!compact_ || groups.size() == 1U, "only one lane may decode on the compact route");
@@ -1966,6 +1975,11 @@ public:
     std::vector<std::pair<std::uint64_t, std::uint64_t>> weight_extents;
     std::vector<std::size_t> group_members;
     std::vector<std::uint64_t> group_rows;
+    std::function<void()> on_group;        // runs at the start of every grouped pass (a cancel arriving mid-pass)
+    std::vector<std::uint32_t> abandoned;  // members whose request was cancelled inside the pass
+    unsigned signalled = 0;                // members that carried a cancel signal into the pass
+    std::vector<char> retired_lanes;       // lane_retired
+    std::set<std::uint32_t> used_lanes;
 
 private:
     std::uint32_t passes_;
@@ -2019,6 +2033,71 @@ void test_burst_one_pass() {
                   "burst one pass off: the policy's 8-member group");
     }
     std::cout << "burst one pass: nine members in one pass, ids == solo\n";
+}
+
+// A request cancelled inside a grouped prompt pass reaches the backend through CohortPrompt::cancelled; the decoder ends
+// that lane alone as cancelled (no first id, no error) and the other members keep their solo ids. A lane the backend
+// retired is never selected by admission; with every lane retired the waiting requests end with an error (no hang).
+void test_group_cancel_and_retired_lanes() {
+    const auto make = [](std::uint64_t id, std::uint32_t rows) {
+        CohortRequest r;
+        r.id = id;
+        r.max_tokens = 3;
+        for (std::uint32_t k = 0; k < rows; ++k) r.prompt.push_back((k * 7U + static_cast<std::uint32_t>(id)) % GroupPassesBackend::kVocab);
+        return r;
+    };
+    {
+        GroupPassesBackend be(3U);
+        CohortDecoder dec(be, passes_config());
+        bool cancel = false;
+        be.on_group = [&cancel] { cancel = true; };
+        std::vector<CohortRequest> burst;
+        for (std::uint64_t i = 0; i < 3; ++i) burst.push_back(make(i + 1U, 200U));
+        burst[1].cancelled = [&cancel] { return cancel; };
+        for (const auto& r : burst) dec.submit(r);
+        dec.run();
+        const auto done = dec.take_finished();
+        check(done.size() == 3U && be.group_members == std::vector<std::size_t>{3U} && be.solo_prefills == 0U,
+              "group cancel: one grouped pass of three, every request finishes");
+        check(be.signalled == 1U && be.abandoned.size() == 1U, "group cancel: the signal reaches the pass for its member only");
+        for (const auto& r : done) {
+            if (r.id == 2U)
+                check(r.cancelled && r.finish == "cancelled" && r.error.empty() && r.ids.empty(),
+                      "group cancel: the cancelled member ends cancelled, with no first id");
+            else
+                check(!r.cancelled && r.error.empty() && r.ids == solo(burst.at(r.id - 1U), GroupPassesBackend::kVocab),
+                      "group cancel: the other members keep their solo ids");
+        }
+    }
+    {
+        GroupPassesBackend be(3U);
+        be.retired_lanes.assign(9U, 0);
+        be.retired_lanes[0] = 1;
+        CohortDecoder dec(be, passes_config());
+        std::vector<CohortRequest> burst;
+        for (std::uint64_t i = 0; i < 3; ++i) burst.push_back(make(i + 1U, 100U));
+        for (const auto& r : burst) dec.submit(r);
+        dec.run();
+        const auto done = dec.take_finished();
+        check(done.size() == 3U && !be.used_lanes.empty() && !be.used_lanes.contains(0U),
+              "retired lane: admission never selects it");
+        for (const auto& r : done)
+            check(r.error.empty() && r.ids == solo(burst.at(r.id - 1U), GroupPassesBackend::kVocab), "retired lane: ids == solo");
+    }
+    {
+        GroupPassesBackend be(3U);
+        be.retired_lanes.assign(9U, 1);
+        CohortDecoder dec(be, passes_config());
+        dec.submit(make(1U, 100U));
+        dec.submit(make(2U, 100U));
+        dec.run();
+        const auto done = dec.take_finished();
+        check(done.size() == 2U && be.used_lanes.empty(), "all lanes retired: nothing runs, nothing hangs");
+        for (const auto& r : done)
+            check(r.finish == "error" && r.error.find("no usable lane") != std::string::npos && r.ids.empty(),
+                  "all lanes retired: each waiting request ends with the named error");
+    }
+    std::cout << "group cancel and retired lanes: cancel ends one member, retired lanes never admitted\n";
 }
 
 void test_group_passes() {
@@ -4308,6 +4387,7 @@ int main(int argc, char** argv) {
     test_group_gap_room(false);
     test_group_gap_room(true);
     test_group_passes();
+    test_group_cancel_and_retired_lanes();
     test_burst_one_pass();
     test_group_gap_cold();
     test_gap_forward_price();

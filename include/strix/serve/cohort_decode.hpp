@@ -110,6 +110,11 @@ struct CohortPrompt {
     bool final = true;          // this piece contains the final prompt row
     std::uint64_t prompt_rows = 0;  // full prompt length for phase-program operand selection
     bool reads_scores = false;  // retain this prompt score over the decode program
+    // The request's cancel signal (the lane's CohortRequest::cancelled, alive for the pass; null or empty = none). A
+    // backend may poll it inside the pass (e.g. a grouped prefix restore: no write before its issue, that lane alone
+    // rolled back after); a member it abandons is ended as cancelled by the decoder after the pass, the other members
+    // are unaffected.
+    const std::function<bool()>* cancelled = nullptr;
 };
 
 enum class ForwardRowRole : std::uint8_t { decode = 1U, verify = 2U, prompt = 4U };
@@ -581,6 +586,9 @@ public:
     virtual void prepare_lane(std::uint32_t) {}
     // Lazy lanes: this lane already holds its memory (preparing it allocates nothing). False when unknown.
     [[nodiscard]] virtual bool lane_backed(std::uint32_t) const { return false; }
+    // A lane whose device owner the backend retired (an indeterminate restore fence, a poisoned session): admission
+    // never selects it again. With every lane retired and none live, waiting requests end with an error.
+    [[nodiscard]] virtual bool lane_retired(std::uint32_t) const { return false; }
     // Deferred lazy growth (STRIX_SERVE_KV_LAZY_DEFER): admission takes backed free lanes first
     // (prefer_backed_lanes), and lane_pending names a lane the backfill worker is still preparing (the request waits
     // queued while anything runs instead of the owner thread waiting for the batch). False when off or unknown.
@@ -1491,6 +1499,10 @@ private:
     void settle_lazy_startup();
     [[nodiscard]] bool frozen_round_work_table() const;
     [[nodiscard]] bool preempt_waiter(bool slots_full);
+    // A free lane admission may select: unoccupied and not retired by the backend (CohortBackend::lane_retired).
+    [[nodiscard]] bool open_lane(std::size_t index) const;
+    // Every lane retired and none live: the waiting requests can never be admitted; they end with an error.
+    [[nodiscard]] bool fail_waiting_without_lanes();
     void recompute_lane(std::uint32_t slot, Lane& lane);
     void timeline(std::string_view kind, const Lane&, std::uint64_t rows, double start_ms,
                   double duration_ms = 0.0) noexcept;

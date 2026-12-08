@@ -897,6 +897,15 @@ int main() try {
             qwen_lever::prompt_grouped_moe_kind(false, false, false) && qwen_lever::prompt_grouped_moe_kind(true, true, true) &&
             !qwen_lever::prompt_grouped_moe_kind(true, false, true) && !qwen_lever::prompt_grouped_moe_kind(true, true, false),
             "grouped prompt MoE kind: wave rows never declines K-quant; H32 needs WMMA and wave rows");
+        // k-a8env: A8 decode vetoes the grouped prompt unless the FP16 envelope owns it (A8 union config with the
+        // grouped Q5_1 down, envelope weight set, WMMA tier, not H32); without A8 nothing changes.
+        for (const bool q51 : {false, true}) for (const bool wmma : {false, true})
+            for (const bool envelope : {false, true}) for (const bool h32 : {false, true}) {
+                expect(qwen_lever::prompt_grouped_moe_a8_admitted(false, q51, wmma, envelope, h32),
+                    "no A8 set: the grouped prompt admission is unchanged");
+                expect(qwen_lever::prompt_grouped_moe_a8_admitted(true, q51, wmma, envelope, h32) ==
+                    (q51 && wmma && envelope && !h32), "A8 set: only the envelope-owned union admits the grouped prompt");
+            }
         constexpr std::uint64_t gib = 1ULL << 30U;
         PrefillMemory memory;
         memory.total = memory.available = memory.gtt_limit = 120U * gib;
@@ -1095,6 +1104,20 @@ int main() try {
         expect(known_prefill_moe_rows(plan, true, false, false, false) == KnownPrefillMoeRows::grouped &&
             known_prefill_moe_rows(plan, true, true, false, false) == KnownPrefillMoeRows::a8_csr,
             "incumbent block-GEMV and A8 CSR retain their full entries");
+        // k-a8env: the A8 envelope union takes the full-T grouped entry without the block-GEMV scratch, whatever the
+        // step's WMMA admission (declined rows run the A8 row launcher there); the explicit 8-row switch and the A8
+        // CSR profile keep their routes, and a plan without routed-union steps stays tiled.
+        plan.exact_grouped_moe.chunk_rows = 0U;
+        plan.a8_envelope_union = true;
+        expect(known_prefill_moe_rows(plan, true, false, false, true) == KnownPrefillMoeRows::grouped &&
+            known_prefill_moe_rows(plan, true, false, false, false) == KnownPrefillMoeRows::grouped,
+            "A8 envelope union takes the full-T grouped entry");
+        expect(known_prefill_moe_rows(plan, false, false, false, true) == KnownPrefillMoeRows::tiled &&
+            known_prefill_moe_rows(plan, true, true, false, true) == KnownPrefillMoeRows::a8_csr,
+            "STRIX_PREFILL_FULL_MOE=0 and the A8 CSR profile keep their routes");
+        plan.tile8.routed_expert_union_steps = 0U;
+        expect(known_prefill_moe_rows(plan, true, false, false, true) == KnownPrefillMoeRows::tiled,
+            "no routed-union step, no grouped entry");
     }
 
     // 6. CLI, server and scorer admit FP16 by default in TURBO and on the explicit switch in FAST; the HC fold only on its switch.

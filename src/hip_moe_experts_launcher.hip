@@ -3923,6 +3923,8 @@ struct ExactKnownRows {
     std::uintptr_t arena = 0;
     // Chain of the layer: moe-wave-rows (wave) or block GEMV (q4pf-P1 grouped in `serial`, else `rows` one by one).
     bool wave = true;
+    // A8 envelope union step: declined rows run the serial A8 launcher (a8_serial_rows_enqueue), never the exact chain.
+    bool a8_rows = false;
     MoeExactSerialScratch serial{};
     std::vector<PreparedMoeExperts> rows;
 };
@@ -3940,8 +3942,22 @@ ExactKnownRows<Addr> prepare_exact_known_rows(std::span<const ExecutionDispatchC
         (rows.size() != 2U && rows.size() != 4U && rows.size() != 8U) || known_window_cohort_active())
         throw std::invalid_argument("known-window exact routed rows require one R2/R4/R8 window (no cohort union) or a full-T step");
     validate_config(config);
-    if (!moe_exact_window_rows_profile(config) || config.hidden_size % kExactOut || config.intermediate_size % kExactOut)
-        throw std::invalid_argument("known-window exact routed rows require the BF16 D1 configuration without A8");
+    // A8 envelope union (full-T prompt step only): the rows' views come from an A8-stripped copy (the same bindings,
+    // without the per-row A8 setup the envelope never reads); the kernel id check below still binds the serial A8
+    // selection, and declined rows run launch_moe_experts with `config` itself.
+    const bool a8_envelope = !Cohort && prefill && moe_a8_envelope_prefill_profile(config);
+    if ((!moe_exact_window_rows_profile(config) && !a8_envelope) || config.hidden_size % kExactOut ||
+        config.intermediate_size % kExactOut)
+        throw std::invalid_argument("known-window exact routed rows require the BF16 D1 configuration without A8 "
+                                    "(or a full-T A8 envelope step)");
+    HipMoeExpertsLauncherConfig views = config;
+    if (a8_envelope) {
+        views.q4k_a8g32_gate_up = false;
+        views.batched_slot_activation = false;
+        views.grouped_exact_q51_down = false;
+        views.q51_slot_parallel_down = false;
+        views.wave_rows = false;
+    }
     const auto count = static_cast<std::uint32_t>(rows.size());
     const auto* scope = current_hip_launch_context();
     if (!scope || scope->graph_capture || !scope->stream || scope->stream == hipStreamLegacy ||
@@ -3973,7 +3989,8 @@ ExactKnownRows<Addr> prepare_exact_known_rows(std::span<const ExecutionDispatchC
             !row.arena || !known_window_row_position_follows(rows, r))
             throw std::invalid_argument("known-window exact routed rows source/position/owner differs");
         validate_execution_memory_binding(row.execution_identity, *row.arena, *row.resources->scratch);
-        p[r] = prepare_moe_experts(row, const_cast<HipMoeExpertsLauncherConfig*>(&config));
+        p[r] = prepare_moe_experts(row, a8_envelope ? &views : const_cast<HipMoeExpertsLauncherConfig*>(&config));
+        p[r].config = &config;  // never the local view copy
         const auto& t = p[r].tensors;
         // The layer's chain is launch_typed's: moe-wave-rows when configured and its kinds admit the layer. A full-T H32
         // union (admitted for the WMMA prompt envelope, no exact grouped scratch) falls back to launch_typed per row:
@@ -3981,7 +3998,7 @@ ExactKnownRows<Addr> prepare_exact_known_rows(std::span<const ExecutionDispatchC
         if (r == 0U) {
             h32_prefill = prefill && moe_core::h32::paired(t.gate.manifest->ggml_type, t.up.manifest->ggml_type,
                 t.down.manifest->ggml_type);
-            out.wave = config.wave_rows && !t.fused_gate_up && !h32_prefill &&
+            out.wave = !a8_envelope && config.wave_rows && !t.fused_gate_up && !h32_prefill &&
                 moe_core::moe_wave_rows_triplet(t.gate.manifest->ggml_type, t.up.manifest->ggml_type, t.down.manifest->ggml_type);
         }
         if (t.fused_gate_up || t.gate.runtime->address != p[0].tensors.gate.runtime->address ||
@@ -4014,7 +4031,8 @@ ExactKnownRows<Addr> prepare_exact_known_rows(std::span<const ExecutionDispatchC
     };
 
     // The full-T block-GEMV chain needs scratch for one chunk. Native H32 uses its per-row fallback workspace.
-    if (!out.wave && !h32_prefill && (serial.base || prefill)) {
+    out.a8_rows = a8_envelope;
+    if (!out.wave && !h32_prefill && !a8_envelope && (serial.base || prefill)) {
         if (!serial.base || serial.base % moe_core::exact_grouped_workspace_alignment || !serial.chunk_rows ||
             serial.chunk_rows > moe_core::exact_grouped_max_chunk_rows ||
             serial.bytes < exact_grouped_workspace_bytes(std::min(count, serial.chunk_rows), config) ||
@@ -4112,6 +4130,28 @@ void exact_serial_rows_enqueue(const HipMoeExpertsLauncherConfig& config, const 
             0U, status);
         check_hip(hipGetLastError(), "known-window exact routed rows inactive commit");
     }
+    enqueue_deferred_moe_status(status, DeferredMoeDomain::legacy);
+}
+// A8 envelope union step the envelope declines: the union Summary of the last min(count, 8) rows (the 8-row tile's
+// record), then every row through the serial A8 launcher (launch_moe_experts with the serial configuration: the row
+// loop's function, kernel id and bits).
+void a8_serial_rows_enqueue(std::span<const ExecutionDispatchContext> rows, const HipMoeExpertsLauncherConfig& config,
+    const ExactKnownRows<>& x, std::uint32_t count) {
+    if (!x.a8_rows || rows.size() != count) throw std::logic_error("A8 envelope rows fallback outside its step");
+    const auto stream = hip_execution_stream();
+    check_hip(hipPeekAtLastError(), "A8 envelope rows stale error");
+    const std::uint32_t E = config.expert_count, K = config.top_k;
+    const auto at = [&](std::uint64_t offset) { return reinterpret_cast<std::uint32_t*>(x.arena + offset); };
+    auto* status = at(x.layout.status);
+    auto* counts = at(x.layout.counts);
+    const std::uint32_t summary_first = count > 8U ? count - 8U : 0U, summary_rows = count - summary_first;
+    check_hip(hipMemsetAsync(at(0), 0, x.layout.offsets, stream), "A8 envelope rows union clear");
+    exact_grouped_lists(summary_rows, K, E, exact_rows_from(x.routes, summary_first), exact_rows_from(x.weights, summary_first),
+        status, counts, counts, at(x.layout.offsets), at(x.layout.pairs), stream);
+    STRIX_HIP_LAUNCH_GGL(Wave32, exact_rows_summary_kernel<false>, dim3(1), dim3(32), 0, stream, at(x.layout.offsets), at(x.layout.pairs),
+        E, K, summary_rows, summary_rows, status, reinterpret_cast<q51_known_rows::Summary*>(x.arena), counts);
+    check_hip(hipGetLastError(), "A8 envelope rows summary");
+    for (const auto& row : rows) launch_moe_experts(row, const_cast<HipMoeExpertsLauncherConfig*>(&config));
     enqueue_deferred_moe_status(status, DeferredMoeDomain::legacy);
 }
 template <template <class> class Addr>
@@ -4330,11 +4370,17 @@ void moe_experts_known_prefill_exact_rows_launch(std::span<const ExecutionDispat
     const HipMoeExpertsLauncherConfig& config, const q51_known_rows::Workspace& window, MoeExactSerialScratch serial) {
     const auto count = static_cast<std::uint32_t>(rows.size());
     const auto x = prepare_exact_known_rows(rows, config, window, serial, true);
+    // A step the envelope does not run keeps its serial arithmetic: the exact chain, or the A8 row launcher for an A8
+    // envelope union step.
+    const auto declined = [&] {
+        if (x.a8_rows) a8_serial_rows_enqueue(rows, config, x, count);
+        else exact_known_rows_enqueue(config, x, count, 0U);
+    };
 #ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
     auto p = kquant_prompt_rows(config, x, count);
     const bool native_h32 = moe_core::h32::paired(p.gate_type, p.up_type, p.down_type);
     if (!config.prompt_kquant_wmma || !kquant_prompt_runtime_admitted(native_h32, strix::q4k_a8_runtime_enabled())) {
-        exact_known_rows_enqueue(config, x, count, 0U);
+        declined();
         return;
     }
     p.w4a4 = prompt_w4a4_image(config, rows.front().resources->model_weights, p);
@@ -4342,7 +4388,7 @@ void moe_experts_known_prefill_exact_rows_launch(std::span<const ExecutionDispat
     // The operand is part of the admission (the Q5_1 down triplet has no BF16 code operand): set it before selecting.
     if (config.prompt_kquant_bf16_code)
         p.operand = moe_q4k_a8::known_rows::KQuantPromptOperand::Bf16CodeScale;
-    if (!kquant_prompt_selected(config, p)) { exact_known_rows_enqueue(config, x, count, 0U); return; }
+    if (!kquant_prompt_selected(config, p)) { declined(); return; }
     const auto stream = hip_execution_stream();
     check_hip(hipPeekAtLastError(), "prompt MoE WMMA stale error");
     const std::uint32_t E = config.expert_count, K = config.top_k;
@@ -4360,7 +4406,7 @@ void moe_experts_known_prefill_exact_rows_launch(std::span<const ExecutionDispat
     moe_q4k_a8::known_rows::enqueue_kquant_prompt(p, stream);
     enqueue_deferred_moe_status(status, DeferredMoeDomain::legacy);
 #else
-    exact_known_rows_enqueue(config, x, count, 0U);
+    declined();
 #endif
 }
 bool moe_experts_known_window_wmma_q51_cohort(const HipMoeExpertsLauncherConfig& config, std::size_t rows) {

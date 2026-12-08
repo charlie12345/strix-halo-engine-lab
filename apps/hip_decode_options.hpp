@@ -5256,7 +5256,11 @@ inline OptimizationProfileResolution resolve_capability_profile(
         // without it the union never ran H32 and the steps stay on the per-token row loop. The decode lever
         // moe-wave-rows no longer sends the other files to the serial row loop (prompt_grouped_moe_kind).
         const bool grouped_kind = qwen_lever::prompt_grouped_moe_kind(h32, tier_admits_wmma, options.moe_wave_rows);
-        options.prompt_grouped_moe = options.prompt_rows_admitted && grouped_kind && !a8 && !a8_down &&
+        // A8 decode keeps the grouped prompt only where the FP16 envelope owns the step (its declined rows run the A8
+        // row launcher, never the exact chain): the known prefill plan marks that union a8_envelope_union.
+        const bool a8_admitted = qwen_lever::prompt_grouped_moe_a8_admitted(a8, a8_down, tier_admits_wmma,
+            kquant_experts && any_expert, h32);
+        options.prompt_grouped_moe = options.prompt_rows_admitted && grouped_kind && a8_admitted &&
             options.prompt_grouped_moe_request.value_or(true);
         options.prompt_moe_wmma = tier_admits_wmma && options.prompt_grouped_moe;
         options.prompt_moe_wmma_auto_selected = options.prompt_moe_wmma && auto_wmma && !operand_requested && !h32;
@@ -5275,6 +5279,8 @@ inline OptimizationProfileResolution resolve_capability_profile(
             options.attention_kv_storage == AttentionKvStorage::bf16 &&
             qsa_shape::prefill_eight_heads(model.attention_heads, model.kv_heads, model.head_dim);
         result.prompt_capability_receipt = qwen_lever::prompt_receipt(true, prompt, options.prompt_grouped_moe);
+        if (options.prompt_grouped_moe && a8)
+            result.prompt_capability_receipt += " moe_union=a8-envelope";   // declined rows: the A8 row launcher
         if (requested_wmma)
             result.prompt_capability_receipt += options.prompt_moe_wmma ?
                 (h32 ? (tier == qwen_lever::Tier::turbo ? " moe_wmma=h32-iq4-nl-f16-turbo-unqualified" :

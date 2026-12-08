@@ -74,6 +74,14 @@ struct HipMoeExpertsLauncherConfig {
     return !c.q4k_a8g32_gate_up && !c.q5k_a8g32_gate_up && !c.a8_down_q51 && !c.a8_down_q80 && !c.grouped_exact_q51_down &&
         !c.q51_slot_parallel_down && c.deferred_moe_status && c.activation == HipActivationStorage::bf16;
 }
+// A8 envelope union (CompiledKnownPrefixPrefill::a8_envelope_union), full-T prompt steps only: the A8 decode
+// configuration that the known window's A8 union admits (Q4_K A8 gate/up, grouped Q5_1 slot-parallel down, D1, BF16
+// rows, no A8 down). The K-quant FP16 WMMA envelope reads no A8 operand; a step it declines runs the serial A8 launcher
+// per row (launch_moe_experts, the row loop's function and kernel id).
+[[nodiscard]] inline bool moe_a8_envelope_prefill_profile(const HipMoeExpertsLauncherConfig& c) noexcept {
+    return c.q4k_a8g32_gate_up && !c.q5k_a8g32_gate_up && !c.a8_down_q51 && !c.a8_down_q80 && c.grouped_exact_q51_down &&
+        c.q51_slot_parallel_down && c.deferred_moe_status && c.activation == HipActivationStorage::bf16;
+}
 // A mixed-format checkpoint may select a different serial chain at each layer.
 // A8 gate/up trial with the existing ordered FP32 Q5_1 down. The tier
 // must already have admitted A8 gate/up and the slot-parallel down layout.

@@ -118,6 +118,14 @@ enum class Tier : std::uint8_t { exact, quality, fast, turbo };
 [[nodiscard]] constexpr bool prompt_grouped_moe_kind(bool h32, bool tier_admits_wmma, bool moe_wave_rows) noexcept {
     return h32 ? tier_admits_wmma && moe_wave_rows : true;
 }
+// An A8 decode set (FAST column / TURBO) vetoes the grouped prompt MoE unless the K-quant FP16 WMMA envelope owns the
+// prompt step: the envelope reads the BF16 rows, routes and K-quant / Q5_1 weights only (no A8 operand), and a step it
+// declines runs the serial A8 launcher per row (the row loop's bits). It needs the A8 union configuration (A8 gate/up
+// with the grouped Q5_1 slot-parallel down), the envelope weight set and a tier that admits WMMA; H32 has no A8 set.
+[[nodiscard]] constexpr bool prompt_grouped_moe_a8_admitted(bool a8, bool a8_q51_down, bool tier_admits_wmma,
+    bool kquant_envelope, bool h32) noexcept {
+    return !a8 || (a8_q51_down && tier_admits_wmma && kquant_envelope && !h32);
+}
 // STRIX_QWEN_PROMPT_MOE_WMMA: 1 = on, 0 = off, unset/empty = the regime auto-select below. Any other value is refused.
 [[nodiscard]] inline std::optional<bool> parse_prompt_moe_wmma_switch(const char* value) {
     if (!value || !*value) return std::nullopt;

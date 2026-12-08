@@ -1083,7 +1083,9 @@ inline PromptRoute resolve_prompt_route(Options& candidate, const Environment& r
     candidate.known_prefix_full_rows = true;
     // Capability route: the A8 routed-expert union is gate v2 pending for every capability pack; the EXACT capability
     // profile takes the exact union instead (prompt_grouped_moe: the q4pf-P1 grouped chain, bitwise the serial row
-    // loop), else MoE runs its serial kernel per row. The qualified route keeps its union.
+    // loop), and an A8 column whose prompt the K-quant FP16 envelope owns takes the envelope union (a8_envelope_union:
+    // full-T envelope, declined rows on the A8 row launcher), else MoE runs its serial kernel per row. The qualified
+    // route keeps its union.
     candidate.known_prefix_expert_union = !candidate.lever_capability_applied || candidate.prompt_grouped_moe;
     candidate.known_window_router_rows = true;
     // Scoring observes every row of the same prompt computation.

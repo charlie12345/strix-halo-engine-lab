@@ -56,12 +56,17 @@ struct CompiledKnownPrefixPrefill {
     std::vector<std::uint32_t> logit_row_indices;
     std::uint64_t workspace_budget_bytes=0,host_metadata_payload_budget_bytes=0;
     std::uint64_t host_metadata_payload_bytes=0;
+    // Grouped prompt requested over A8 routed-union steps (no exact or H32 union step): the full-T step runs the
+    // K-quant FP16 WMMA envelope, and rows it declines run the serial A8 launcher (never the 8-row A8 tile union).
+    // Part of the numerical identity when set (known_prefix_prefill.cpp identities).
+    bool a8_envelope_union=false;
 };
 
 enum class KnownPrefillMoeRows { tiled, a8_csr, grouped };
 
 // Native H32 borrows the eight-row union metadata and reserves WMMA scratch
 // separately. Only the incumbent block-GEMV chain needs the grouped scratch.
+// The A8 envelope union (a8_envelope_union) takes the full-T grouped entry without scratch.
 [[nodiscard]] KnownPrefillMoeRows known_prefill_moe_rows(const CompiledKnownPrefixPrefill& plan,
     bool full_moe, bool a8_q51, bool a8_q80, bool prompt_wmma) noexcept;
 // Per-row bytes the BF16 QSA input images save on the full-T workspace (0 when the lever is off or the smaller layout

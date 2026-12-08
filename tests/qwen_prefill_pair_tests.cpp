@@ -988,6 +988,18 @@ void geometry_checks() {
     expect_throw([] { (void)SeamGeometry::of(2048U, 0U); });
     expect_throw([] { (void)SeamGeometry::of(2048U, 2U); });
     expect_throw([] { (void)SeamGeometry::of(2048U, 8U); });
+    // The measured stage-cost map is the default only inside its calibration scope (cx-pairrev3 HIGH 7): Qwen4 seam,
+    // attention every fourth layer, USB4, 2048-row windows, the exact and turbo tiers; anything else keeps v = 1.
+    {
+        using strix::qwen_pp::stage_cost_model_scope_refusal;
+        require(stage_cost_model_scope_refusal(q4, 4U, "usb4auto", 2048U, "turbo").empty());
+        require(stage_cost_model_scope_refusal(q4, 4U, "usb4gpu", 2048U, "exact").empty());
+        require(stage_cost_model_scope_refusal(q4, 4U, "usb4auto", 2048U, "fast").find("tier fast") != std::string::npos);
+        require(stage_cost_model_scope_refusal(q4, 4U, "usb4auto", 1024U, "turbo").find("1024 rows") != std::string::npos);
+        require(!stage_cost_model_scope_refusal(q4, 4U, "tcp", 2048U, "turbo").empty());
+        require(!stage_cost_model_scope_refusal(flash, 4U, "usb4auto", 2048U, "turbo").empty());
+        require(!stage_cost_model_scope_refusal(q4, 3U, "usb4auto", 2048U, "turbo").empty());
+    }
     // Legal cuts stop at the model depth.
     struct Step { std::uint32_t layer; int op; };
     std::vector<Step> steps;

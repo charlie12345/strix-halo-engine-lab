@@ -1956,19 +1956,20 @@ static int run_decode_entry(
         std::optional<strix::pair::PlanGeometry> plan_geometry;
         if (options.deployment_spec) {
             deployment.resolve(effective, model, manifest, prompt_memory, deployment_owners);
-            if (!options.print_effective_config) strix::deploy::require_plan(*deployment.plan);
             if (!deployment.plan->refused)
                 plan_geometry = strix::pair::plan_geometry(*deployment.plan, effective.options.context_tokens);
         }
+        // A refused plan: inspection reports the refused decision (status 2); a live rank tells its peer, then fails.
         const auto decision = QwenDeployment::resolve_pair_mode(effective, model, manifest, prompt_memory,
-            deployment_owners, deployment.execution_identity, plan_geometry);
+            deployment_owners, deployment.execution_identity, plan_geometry,
+            deployment.plan && deployment.plan->refused ? deployment.plan.get() : nullptr);
         pair_decision = decision;
         if (options.print_effective_config) {
             auto config = strix::serve::parse_json(strix::decode_cli::effective_config_json(effective));
             config.set("pair_mode", strix::pair::mode_json(decision));
             if (deployment.plan) config.set("deployment", strix::serve::parse_json(deployment.plan->to_json()));
             std::cout << strix::device::with_topology_field(config.dump()) << '\n';
-            return decision.preferred && !decision.effective ? 2 : 0;
+            return strix::pair::inspection_status(decision);  // 0 exactly when the live launch starts a mode
         }
         strix::pair::receipt_mode(std::cerr, decision);
         if (!decision.effective) throw std::invalid_argument("--pair-mode: " + decision.reason);
@@ -5378,6 +5379,12 @@ static int run_decode_entry(
                     fit_host, fit_device, headroom, headroom, options.http_batch_cap)) << '\n';
             }
             batch_slots = admit_http_batch_slots(options, capacity.slots, static_cast<bool>(deployment.plan));
+            // The pair-mode receipt names the slot count both nodes were charged; never serve another one (a pressure
+            // downgrade would publish a capacity the receipt did not admit). Never lower slots to make a mode fit.
+            if (pair_decision && std::max<std::size_t>(batch_slots, 1U) != pair_decision->slots)
+                throw std::invalid_argument("--pair-mode: HTTP admission resolved " + std::to_string(std::max<std::size_t>(batch_slots, 1U)) +
+                    " slots, the pair-mode decision charged " + std::to_string(pair_decision->slots) +
+                    "; free memory or pin a slot count both admit (--http-batch N or the deployment manifest)");
             // The QSA MTP pool is charged per slot in `serving` on every HTTP route, so a one-slot fallback already fits it.
             resolve_batch_cache_scheduler(options, requested_environment, static_cast<std::uint32_t>(batch_slots));
         }
@@ -6741,7 +6748,8 @@ static int run_decode_entry(
                 // The measured map only inside its calibration scope (geometry and link); else the incumbent v = 1.
                 const char* pair_transport_env = ::strix::levers::raw("STRIX_QWEN_PF_PIPE_TRANSPORT");
                 const auto scope_refusal = strix::qwen_pp::stage_cost_model_scope_refusal(pair_geometry, attention_interval,
-                    pair_transport_env && *pair_transport_env ? std::string_view(pair_transport_env) : std::string_view("usb4auto"));
+                    pair_transport_env && *pair_transport_env ? std::string_view(pair_transport_env) : std::string_view("usb4auto"),
+                    window_rows, strix::profile::name(options.product_profile.profile));
                 if (!scope_refusal.empty())
                     std::fprintf(stderr, "qwen-pair stage-map-default=v1 reason=%s\n", scope_refusal.c_str());
                 auto map = scope_refusal.empty()

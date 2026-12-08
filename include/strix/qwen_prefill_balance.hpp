@@ -479,15 +479,20 @@ inline PromptRoute handoff_route(PromptRoute resolved, std::uint64_t tiled_end, 
 // ((layer + 1) % attention_interval == 0). The link term is the seam row at 4.58 GB/s plus 2 ms per frame. Scheduling
 // only: the map changes no bit (v=2 and v=3 maps are bitwise equal to one node), and both ranks compute the same map.
 // The scope those numbers were measured in: the seam row of the calibrated geometry (20,496 B), attention every
-// fourth layer, and a USB4 link. Outside it the default keeps the incumbent v = 1 cut (an explicit
-// STRIX_PAIR_STAGE_MAP still selects any map); the reason is printed. Empty: inside the calibration scope.
+// fourth layer, 2048-row windows, the tiers the v=3 map was measured on (exact and turbo; k-pf2run), and a USB4 link.
+// Outside it the default keeps the incumbent v = 1 cut (an explicit STRIX_PAIR_STAGE_MAP still selects any map); the
+// reason is printed. Empty: inside the calibration scope.
 inline std::string stage_cost_model_scope_refusal(const PairGeometry& geometry, std::uint32_t attention_interval,
-                                                  std::string_view transport) {
+                                                  std::string_view transport, std::uint32_t window_rows, std::string_view tier) {
     constexpr std::uint64_t calibrated_seam_row_bytes = 20496U;
     constexpr std::uint32_t calibrated_attention_interval = 4U;
+    constexpr std::uint32_t calibrated_window_rows = 2048U;
     if (geometry.seam.row_bytes() != calibrated_seam_row_bytes)
         return "seam row " + std::to_string(geometry.seam.row_bytes()) + " B outside the calibrated geometry";
     if (attention_interval != calibrated_attention_interval) return "attention interval outside the calibrated geometry";
+    if (window_rows != calibrated_window_rows)
+        return "window of " + std::to_string(window_rows) + " rows outside the calibrated 2048-row windows";
+    if (tier != "exact" && tier != "turbo") return "tier " + std::string(tier) + " outside the measured exact and turbo tiers";
     if (!transport.starts_with("usb4")) return "transport " + std::string(transport) + " outside the calibrated USB4 link";
     return {};
 }

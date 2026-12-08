@@ -1849,7 +1849,10 @@ inline void resolve_http_route(Options& o) {
         flags |= (on ? 1U : 0U) << bit++;
     return "req-" + std::string(o.http_sampling_policy) + "-a" +
         std::to_string(static_cast<unsigned>(o.mtp.sampler_options.acceptance)) + "-m" +
-        std::to_string(o.http_default_max_tokens) + "-f" + std::to_string(flags) + "-" + o.http_model_id;
+        std::to_string(o.http_default_max_tokens) + "-f" + std::to_string(flags) +
+        // the context a request must fit and its output is clamped to (ApiService max_tokens): workers that differ here
+        // answer the same request differently (cx-pairrev3 HIGH 3)
+        "-c" + std::to_string(o.context_tokens) + "-" + o.http_model_id;
 }
 
 // Admission chooses the runner. Both native runners can sample an ordinary request.

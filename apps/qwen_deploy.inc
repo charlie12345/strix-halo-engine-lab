@@ -94,9 +94,20 @@ struct QwenDeployment {
     static strix::pair::ModeDecision resolve_pair_mode(const strix::decode_cli::EffectiveConfig& effective,
         const strix::ModelContract& model, const strix::ModelManifest& manifest,
         const strix::decode_cli::PrefillMemory& memory, const auto& compile_owners,
-        std::string_view execution, const std::optional<strix::pair::PlanGeometry>& planned = std::nullopt) {
+        std::string_view execution, const std::optional<strix::pair::PlanGeometry>& planned = std::nullopt,
+        const strix::deploy::Plan* refused_plan = nullptr) {
         namespace dp = strix::deploy;
         namespace pair = strix::pair;
+        // A refused deployment plan refuses every mode (cx-pairrev3 HIGH 2). Inspection reports it; a live rank opens
+        // the control link and aborts it with the plan's reason, so the peer fails with that cause instead of waiting.
+        if (refused_plan && refused_plan->refused) {
+            auto refused = pair::plan_refused_mode(*effective.options.pair_mode, *refused_plan);
+            if (effective.options.print_effective_config) return refused;
+            const auto local_rank = pair::env_rank("STRIX_QWEN_PF_PIPE");
+            auto link = strix::qwen_pp::PairTransport::open_control(local_rank);
+            try { link->abort_pair({local_rank, pair::FailureReason::protocol}, refused.reason); } catch (...) {}
+            throw std::invalid_argument("--pair-mode: " + refused.reason);
+        }
         const auto& o = effective.options;
         if (o.context_tokens > UINT32_MAX) throw std::invalid_argument("pair mode context exceeds u32");
         // Without a deployment plan the geometry is the command line's: an HTTP worker pins its slot count.

@@ -9,8 +9,10 @@ namespace strix::spec {
 
 // Storage the MTP drafter's projections run from: eh_projection, query/key/value/attention_output, the routed
 // expert gate/up/down and the shared expert gate/up/down (11 matrices per MTP block).
-//   loaded: the sidecar's stored format (Q8_0).
-//   q4_0:   a load-time round-to-nearest Q4_0 copy of each Q8_0 projection (per 32-block, no calibration).
+//   loaded: the one-token draft chain reads the sidecar's stored format (Q8_0); the batched draft launchers (prompt
+//           priming rows, the multi-session draft batch) implement only the copy branch and keep the Q4_0 copies.
+//   q4_0:   every draft launcher reads a load-time round-to-nearest Q4_0 copy of each Q8_0 projection (per 32-block,
+//           no calibration).
 // The drafter only proposes: the target verifies every drafted row, so the choice changes acceptance and draft
 // cost, never the emitted tokens (EXACT stays bitwise in every tier). The predictor's own KV cache is built with the
 // same projections (teacher cache rows and the reused step-0 row), so the choice is also part of the predictor-cache

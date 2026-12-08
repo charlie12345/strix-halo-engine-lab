@@ -853,6 +853,12 @@ struct HipMtpRuntime::Impl {
     }
     // Teacher cache rows only feed the predictor's own attention cache, so a
     // draft-only chain builds them with the same fast kernels as its proposals.
+    // Projection form of the predictor cache rows the draft kernels build: q4 (every launcher reads the Q4_0 copies),
+    // q8 (no copies), or q8-prime-q4 (the one-token chain reads Q8_0, the batched prompt priming rows read the copies).
+    std::string draft_cache_form() const {
+        const auto* key=reinterpret_cast<const void*>(owner->tensors().key.runtime->address);
+        return hip_mtp_draft_q4_one_token(key)?"q4":hip_mtp_draft_q4(key)?"q8-prime-q4":"q8";
+    }
     void cache_row_front(const MtpNativeContext& c,void* stream) const {
         if(draft && forms.fusion) launch_hip_mtp_input_fusion_draft(fusion(),stream); else launch_hip_mtp_input_fusion(fusion(),stream);
         hyper(c,MtpHyperRole::attention,stream);
@@ -908,10 +914,10 @@ const char* HipMtpRuntime::draft_cache_profile() const noexcept {
     if(!p.draft || p.draft_exact)return "native-teacher-q8-v1";
     if(!p.forms.all())return p.partial_cache_profile.c_str();
     if(p.cache_profile==DraftCacheProfile::teacher)return "generation-teacher-q8-v1";
-    const bool q4=hip_mtp_draft_q4(reinterpret_cast<const void*>(p.owner->tensors().key.runtime->address))!=nullptr;
+    const auto form=p.draft_cache_form();
     if(p.cache_profile==DraftCacheProfile::fast)
-        return q4?"generation-fast-q4-v1":"generation-fast-q8-v1";
-    return q4?"mixed-fast-q4-teacher-q8-v1":"mixed-fast-q8-teacher-q8-v1";
+        return form=="q4"?"generation-fast-q4-v1":form=="q8"?"generation-fast-q8-v1":"generation-fast-q8-prime-q4-v1";
+    return form=="q4"?"mixed-fast-q4-teacher-q8-v1":form=="q8"?"mixed-fast-q8-teacher-q8-v1":"mixed-fast-q8-prime-q4-teacher-q8-v1";
 }
 HipMtpCacheStateView HipMtpRuntime::cache_state() const {
     const auto& p=*impl_;
@@ -1091,10 +1097,12 @@ void HipMtpRuntime::enable_draft_chain(HipMtpDraftHeadConfig config,bool exact) 
             launch_hip_mtp_dequantize_q8(reinterpret_cast<const void*>(p.owner->tensors().attention_hc_inject.runtime->address),inject,hc,p.owner->stream());
             launch_hip_mtp_dequantize_q8(reinterpret_cast<const void*>(p.owner->tensors().mlp_hc_inject.runtime->address),inject,hc+inject,p.owner->stream());
         }
-        // The draft's dense and expert projections run from the storage the binding resolved (config.projections,
-        // strix/spec/mtp/mtp_draft_projections.hpp: the drafter target's loaded Q8_0 or the Q4_0 copies; proposals
-        // only, verification is unchanged).
-        if(config.projections==spec::MtpDraftProjections::q4_0) {
+        // Q4_0 copies of the draft's dense and expert projections (proposals only, verification is unchanged). The
+        // batched launchers (prompt priming rows, the multi-session draft batch) implement only the copy branch, so
+        // the copies are always made; the one-token chain reads them unless the binding resolved the loaded Q8_0
+        // (config.projections, strix/spec/mtp/mtp_draft_projections.hpp).
+        set_hip_mtp_draft_q4_one_token(config.projections==spec::MtpDraftProjections::q4_0);
+        {
             const auto& t=p.owner->tensors();
             for(const auto* v:{&t.eh_projection,&t.query,&t.key,&t.value,&t.attention_output,&t.expert_gate,&t.expert_up,
                     &t.expert_down,&t.shared_gate,&t.shared_up,&t.shared_down}) {
@@ -1110,10 +1118,9 @@ void HipMtpRuntime::enable_draft_chain(HipMtpDraftHeadConfig config,bool exact) 
         hip_check_message(hipStreamSynchronize(static_cast<hipStream_t>(p.owner->stream())),"MTP draft HC injection copies");
         if(!forms.all()) {
             // Family-qualified cache profile identity: the Flash Next literals plus the families that run exact.
-            const bool q4=hip_mtp_draft_q4(reinterpret_cast<const void*>(p.owner->tensors().key.runtime->address))!=nullptr;
             p.partial_cache_profile=p.cache_profile==DraftCacheProfile::teacher?"generation-teacher-q8-v1":
-                p.cache_profile==DraftCacheProfile::fast?(q4?"generation-fast-q4-v1":"generation-fast-q8-v1"):
-                (q4?"mixed-fast-q4-teacher-q8-v1":"mixed-fast-q8-teacher-q8-v1");
+                p.cache_profile==DraftCacheProfile::fast?"generation-fast-"+p.draft_cache_form()+"-v1":
+                "mixed-fast-"+p.draft_cache_form()+"-teacher-q8-v1";
             p.partial_cache_profile+="+exact";
             if(!forms.fusion) p.partial_cache_profile+="-fusion";
             if(!forms.attention) p.partial_cache_profile+="-attention";

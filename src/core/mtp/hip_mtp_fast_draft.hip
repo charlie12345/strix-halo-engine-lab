@@ -269,7 +269,7 @@ struct Q4Copy {
     const void* first;void* second;std::uint64_t elements,generation;
     ModelContentIdentity content;std::shared_ptr<const void> source_owner;
 };
-struct Q4Copies {std::mutex lock;std::vector<Q4Copy> copies;};
+struct Q4Copies {std::mutex lock;std::vector<Q4Copy> copies;bool one_token=true;};
 Q4Copies& q4_copies() {static Q4Copies c;return c;}
 __global__ void mtp_dequantize_q8(const unsigned char* q8,std::uint64_t elements,float* output) {
     const auto i=static_cast<std::uint64_t>(blockIdx.x)*blockDim.x+threadIdx.x;if(i>=elements) return;
@@ -316,6 +316,13 @@ const void* hip_mtp_draft_q4(const void* q8) noexcept {
     for(const auto& known:c.copies) if(known.first==q8) return known.second;
     return nullptr;
 }
+void set_hip_mtp_draft_q4_one_token(bool reads_copies) noexcept {
+    auto& c=q4_copies();const std::lock_guard guard(c.lock);c.one_token=reads_copies;
+}
+const void* hip_mtp_draft_q4_one_token(const void* q8) noexcept {
+    {auto& c=q4_copies();const std::lock_guard guard(c.lock);if(!c.one_token) return nullptr;}
+    return hip_mtp_draft_q4(q8);
+}
 void launch_hip_mtp_draft_q8_gemv(const void* input,bool input_bf16,const void* q8,std::uint32_t width,
     std::uint32_t rows,void* output,bool output_bf16,void* stream,bool any_order,const std::uint32_t* halt) {
     if(!input || !q8 || !output || !stream || !rows || !width || width%32U ||
@@ -326,7 +333,7 @@ void launch_hip_mtp_draft_q8_gemv(const void* input,bool input_bf16,const void* 
         if(any_order) hipExtLaunchKernelGGL(kernel,grid,dim3(256),0,s,nullptr,nullptr,hipExtAnyOrderLaunch,input,w,width,rows,output,halt);
         else hipLaunchKernelGGL(kernel,grid,dim3(256),0,s,input,w,width,rows,output,halt);
     };
-    if(const auto* q4=static_cast<const unsigned char*>(hip_mtp_draft_q4(q8))) {
+    if(const auto* q4=static_cast<const unsigned char*>(hip_mtp_draft_q4_one_token(q8))) {
         if(input_bf16 && output_bf16) start(mtp_draft_q8_gemv<true,true,true>,q4);
         else if(input_bf16) start(mtp_draft_q8_gemv<true,false,true>,q4);
         else if(output_bf16) start(mtp_draft_q8_gemv<false,true,true>,q4);
@@ -394,8 +401,9 @@ template<class S> void launch_fast_moe(const HipMtpFastMoeViews& v,void* stream)
     constexpr unsigned hidden=S::hidden,inter=S::inter,slots=S::slots;
     const auto s=static_cast<hipStream_t>(stream);
     auto q4=v;
-    q4.gate=hip_mtp_draft_q4(v.gate);q4.up=hip_mtp_draft_q4(v.up);q4.down=hip_mtp_draft_q4(v.down);
-    q4.shared_gate=hip_mtp_draft_q4(v.shared_gate);q4.shared_up=hip_mtp_draft_q4(v.shared_up);q4.shared_down=hip_mtp_draft_q4(v.shared_down);
+    q4.gate=hip_mtp_draft_q4_one_token(v.gate);q4.up=hip_mtp_draft_q4_one_token(v.up);q4.down=hip_mtp_draft_q4_one_token(v.down);
+    q4.shared_gate=hip_mtp_draft_q4_one_token(v.shared_gate);q4.shared_up=hip_mtp_draft_q4_one_token(v.shared_up);
+    q4.shared_down=hip_mtp_draft_q4_one_token(v.shared_down);
     if(q4.gate && q4.up && q4.down && q4.shared_gate && q4.shared_up && q4.shared_down) {
         hipLaunchKernelGGL(HIP_KERNEL_NAME(mtp_fast_gate_up<S,true>),dim3((inter+waves)/waves,slots),dim3(256),0,s,q4);
         hip_check(hipGetLastError(),"MTP fast Q4 gate/up launch");

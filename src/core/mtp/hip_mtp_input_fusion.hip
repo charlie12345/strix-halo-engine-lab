@@ -482,7 +482,7 @@ void launch_hip_mtp_input_fusion_draft(const HipMtpInputFusionRequest& r,void* r
     const auto stream=static_cast<hipStream_t>(raw_stream);
     hipLaunchKernelGGL(HIP_KERNEL_NAME(mtp_input_norms<1024U>),dim3(2U),dim3(1024U),0U,stream,r);hip_check(hipGetLastError(),"MTP input norms launch");
     const auto* q8=reinterpret_cast<const unsigned char*>(r.packed_projection.address);
-    const auto* q4=static_cast<const unsigned char*>(hip_mtp_draft_q4(q8));
+    const auto* q4=static_cast<const unsigned char*>(hip_mtp_draft_q4_one_token(q8));
     // STRIX_MTP_PROJ_ROWS=1|2|4: output rows per wave (each row's arithmetic is unchanged).
     static const unsigned rows_per_wave=[]{const char* v=::strix::levers::raw("STRIX_MTP_PROJ_ROWS");
         const unsigned n=v?static_cast<unsigned>(std::atoi(v)):2U;return n==1U||n==4U?n:2U;}();

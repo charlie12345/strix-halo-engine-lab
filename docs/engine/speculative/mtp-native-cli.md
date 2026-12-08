@@ -109,8 +109,10 @@ tier; the applied value enters the bundle identity text (`--mtp-spec-min-p-fast`
 
 The drafter's eleven projections run from the storage its target declares
 (`include/strix/spec/mtp/mtp_draft_projections.hpp`, `MtpDraftTarget::draft_projections`): Qwen4-35B-A3B keeps
-the loaded Q8_0, so the predictor's own cache rows are Q8_0 too (`mtp_draft_cache_profile`
-`mixed-fast-q8-teacher-q8-v1`); the other drafters use load-time Q4_0 copies. `STRIX_MTP_DRAFT_Q4_ALL=0|1`
+the loaded Q8_0 in its one-token draft chain; the batched draft launchers (prompt priming rows and the served
+multi-session draft batch), which implement only the copy branch, keep the load-time Q4_0 copies
+(`mtp_draft_cache_profile` `mixed-fast-q8-prime-q4-teacher-q8-v1`). The other drafters read the Q4_0 copies
+everywhere. `STRIX_MTP_DRAFT_Q4_ALL=0|1`
 overrides for every binding (CLI, served cohorts, prefix-state cache identity).
 
 `--mtp-confidence-cut=0.9` is an independent opt-in for `--profile fast`

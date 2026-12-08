@@ -9,8 +9,9 @@
 // payload ever travels in the unused direction. With device CRC the staging computes the seam CRC-32C on the device
 // at both ends (PipeStaging::route_device with device_checked()), so the piece is never copied to the host.
 //   STRIX_PAIR_LINK_ONE_WAY=0     the symmetric exchange (a full-size scratch payload in the unused direction); this
-//                                 is only this rank's REQUEST: the ranks agree the mode at the wire-mode exchange
-//                                 (wire_mode.hpp: one-way only when both allow it) and the link uses the agreed mode
+//                                 is only this rank's REQUEST: the ranks agree the mode at the wire-mode exchange or
+//                                 at agree_link() (wire_mode.hpp: one-way only when both allow it) and the link uses
+//                                 the agreed mode
 //   STRIX_PAIR_LINK_DEVICE_CRC=0  host CRC of each piece on this rank (the sender copies it to the host, the
 //                                 receiver reads it back); the wire is the same, so the ranks may differ
 #include "strix/dist/communicator_hip.hpp"
@@ -87,6 +88,15 @@ public:
     // Every byte of send() / receive() is checked below this link (dist::Transport::verifies_delivery, the usb4
     // integrity links): a pipe on it skips its own host piece CRC (PipeOptions::delivery_verified).
     [[nodiscard]] bool verifies_delivery() { return transport().verifies_delivery(); }
+    // A pair session without a WireMode descriptor agrees the same two link facts once, at the same program point on
+    // both ranks, before any pipe (wire_mode.hpp agree_link): the link takes the agreed transfer mode, the caller the
+    // agreed CRC elision. Never the local STRIX_PAIR_LINK_ONE_WAY alone.
+    LinkAgreement agree_link() {
+        const auto agreed = pair::agree_link(LinkOffer{requested_transfer(), verifies_delivery()},
+            [this](std::span<const std::byte> out, std::span<std::byte> in) { exchange_control(out, in); });
+        use_transfer(agreed.transfer);
+        return agreed;
+    }
     // After the pipe joined: retires what the device route still holds and prints the link's byte receipt.
     void finish() {
         if (!comm_) return;

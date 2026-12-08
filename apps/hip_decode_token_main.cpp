@@ -3941,7 +3941,7 @@ static int run_decode_entry(
     std::uint64_t pair_bucket = 0;
     std::optional<strix::qwen_pp::LayerCosts> pair_cost_bucket;
     strix::qwen_pp::PromptRoute pair_prompt_route;
-    // Handoff pairs open their link at admission (below) and keep it for the prompt pipeline.
+    // Every pair rank opens its link at the pair startup boundary (below) and keeps it for the prompt pipeline.
     std::unique_ptr<strix::qwen_pp::PairTransport> pair_admitted_link;
     // Pair geometry of the model contract (decoder depth, seam row of hidden x HC streams); Flash Next = 48 x 2560 x 4.
     strix::qwen_pp::PairGeometry pair_geometry;
@@ -3954,6 +3954,11 @@ static int run_decode_entry(
         if (const char* emulate_chunk = ::strix::levers::raw("STRIX_QWEN_PF_PIPE_CHUNK"); emulate_chunk && *emulate_chunk)
             options.known_prefix_prefill_rows = static_cast<std::uint32_t>(std::strtoul(emulate_chunk, nullptr, 10));
     if (strix::qwen_pp::pipe_enabled()) {
+      // The pair startup boundary (pair/wire_mode.hpp pair_rank_startup), the same for handoff and prefill-only ranks:
+      // the route and its tiling/suffix validation are resolved first, any refusal is reported through the one admission
+      // exchange (both ranks fail with the reason), and only an agreed solo route leaves here.
+      const unsigned admit_rank = ::strix::levers::raw("STRIX_QWEN_PF_PIPE_RANK")[0] == '0' ? 0U : 1U;
+      auto pair_started = strix::pair::pair_rank_startup(strix::qwen_pp::decode_enabled(), options.tokens.size(), [&] {
         strix::qwen_pp::LegalCuts pair_legal{};
         for (std::uint32_t pair_layer = 1; pair_layer < pair_geometry.layers; ++pair_layer) {
             const auto pair_first = std::find_if(compiled.execution.steps.begin(), compiled.execution.steps.end(),
@@ -4000,27 +4005,21 @@ static int run_decode_entry(
         if (!options.session_save.empty() && choice.rows && options.tokens.size() % choice.rows)
             throw std::invalid_argument("session save after a two-node prefill requires a prompt length "
                 "that is a multiple of the chunk size");
-        if (strix::qwen_pp::decode_enabled()) {
-            // Both ranks agree the pipeline admission (pipelined prefix, 0 = solo) and the post-prefill protocol before
-            // either leaves for solo decode or starts a pipe worker: a one-sided solo or handoff decision fails on both
-            // ranks here (a rank without handoff reaches the wire-mode exchange and fails on its descriptor tag).
-            const unsigned admit_rank = ::strix::levers::raw("STRIX_QWEN_PF_PIPE_RANK")[0] == '0' ? 0U : 1U;
-            if (deployment.pair_link)
-                pair_admitted_link = std::make_unique<strix::qwen_pp::PairTransport>(std::move(deployment.pair_link));
-            else
-                pair_admitted_link = std::make_unique<strix::qwen_pp::PairTransport>(admit_rank);
-            const strix::pair::PairAdmission admission{true, static_cast<std::uint64_t>(pair_prompt_route.prefix),
-                static_cast<std::uint64_t>(options.tokens.size())};
-            strix::pair::agree_pair_admission(admission, [&](std::span<const std::byte> out, std::span<std::byte> in) {
-                pair_admitted_link->exchange_control(out, in);
-            });
-            if (admission.solo()) {
-                if (admit_rank == 1U) return 0;
-                pair_admitted_link.reset();
-            }
-        }
         std::fprintf(stderr, "qwen-pair chunk-rows=%u legacy-rows=%u chunk-source=%s cost-bucket=%llu\n",
             choice.rows, pair_legacy_rows, choice.reason, static_cast<unsigned long long>(pair_bucket));
+        // The tiled prefill owner exists only for a tiled window or lookup route (see the owner compile below).
+        return strix::pair::PairRouteFacts{strix::qwen_pp::decode_enabled() ? static_cast<std::uint64_t>(pair_prompt_route.prefix) : 0U,
+            (options.known_prefix_window || options.prompt_lookup) ? std::uint64_t{options.known_prefix_prefill_rows} : 0U};
+      }, [&] {
+        // Deployment may already have opened the link (and exchanged measured facts and plan IDs on it).
+        return deployment.pair_link ? std::make_unique<strix::qwen_pp::PairTransport>(std::move(deployment.pair_link))
+                                    : std::make_unique<strix::qwen_pp::PairTransport>(admit_rank);
+      });
+      pair_admitted_link = std::move(pair_started.link);
+      if (pair_started.admission.solo()) {
+          if (admit_rank == 1U) return 0;
+          pair_admitted_link.reset();
+      }
     }
     std::optional<strix::CompiledKnownPrefixWindow> known_prefix_plan;
     std::shared_ptr<strix::CompiledKnownPrefixPrefill> known_prefill_plan;
@@ -6508,9 +6507,10 @@ static int run_decode_entry(
         }
         if (strix::qwen_pp::pipe_enabled() && (!strix::qwen_pp::decode_enabled() || pair_prompt_route.prefix)) {
             const auto pair_prompt_size = strix::qwen_pp::decode_enabled() ? pair_prompt_route.prefix : options.tokens.size();
+            // The pair startup boundary already refused this on both ranks from the route's tile; this re-check covers
+            // a smaller tile admitted since (the link is open on both ranks, so the peer fails on the close).
             if (!known_prefill_plan || !known_prefix_owner || options.tokens.empty() ||
-                pair_prompt_size % 8U != 0U || (pair_prompt_size % known_prefill_plan->logical_rows != 0U &&
-                pair_prompt_size % known_prefill_plan->logical_rows < 16U))
+                strix::pair::pipelined_rows_status(pair_prompt_size, known_prefill_plan->logical_rows) != strix::pair::PairStatus::ok)
                 throw std::invalid_argument("pair prefill requires the tiled model and full tiles or a 16+ row multiple-of-8 tail (prefill-only mode has no handoff for a remainder; set STRIX_QWEN_PF_PIPE_DECODE=1 for any prompt length)");
             const unsigned pair_rank = ::strix::levers::raw("STRIX_QWEN_PF_PIPE_RANK")[0] == '0' ? 0U : 1U;
             if (pair_cost_bucket && session.next_position != 0U)
@@ -6564,12 +6564,9 @@ static int run_decode_entry(
                         : "geometry-scaled-default"),
                 static_cast<unsigned long long>(pair_bucket), pair_prediction.a * static_cast<double>(options.tokens.size()),
                 pair_prediction.b * static_cast<double>(options.tokens.size()), pair_cost_env ? "compute-only" : "unavailable");
-            // Deployment may already have exchanged measured facts and plan IDs on its own link.
+            // The link the pair startup boundary opened and agreed on (deployment's link when it opened one).
             auto pair_link = std::move(pair_admitted_link);
-            if (!pair_link)
-                pair_link = deployment.pair_link
-                    ? std::make_unique<strix::qwen_pp::PairTransport>(std::move(deployment.pair_link))
-                    : std::make_unique<strix::qwen_pp::PairTransport>(pair_rank);
+            if (!pair_link) throw std::logic_error("pair prefill reached without the pair startup link");
             // The cursor's own cold plan fixes the frames: a remainder below T runs as a merged partial block plus
             // tail blocks, so ceil(P / T) frames would leave the producer filling slots the consumer never reads.
             const auto pair_req = [&] {

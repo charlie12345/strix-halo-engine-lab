@@ -6,6 +6,10 @@
 // plan or fixed-tile contract then fails on both sides at this point, instead of one rank waiting for a control reply
 // while the other waits for a seam header. Every rank calls agree_wire_mode unconditionally at the same program point.
 //
+// pair_startup: the earlier pair startup boundary. Every pair rank (state handoff or prefill-only) opens the link there and
+// exchanges its PairAdmission record (protocol, pipelined prefix, prompt rows, rank-local status) before any rank-local
+// refusal or solo exit, so a refusal on one rank fails both ranks at once instead of leaving the peer at a connect deadline.
+//
 // SerialAbort: the pipe workers, their destructors and a mux reader may each abort the same link concurrently; the link's
 // cancellation (for example dist::Communicator::cancel_pending) mutates shared state. The adapter serializes callers and
 // forwards only the first abort; later callers return after the first teardown completed.
@@ -17,6 +21,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace strix::pair {
@@ -37,21 +42,65 @@ struct WireMode {
     }
 };
 
-// Pipeline admission of a handoff pair, agreed before either rank leaves for solo decode or opens a pipe worker: both
-// ranks take the same pipelined prefix (0: no pipeline, both decode solo on rank 0) and the same post-prefill protocol.
-// Same word count as WireMode, so a rank that skipped this exchange fails on the descriptor tag instead of waiting.
+// Rank-local verdict carried by the pair startup record. A rank never leaves before the startup exchange: it computes
+// its route and validation first and reports a refusal here, so the peer fails at once with the reason code.
+enum class PairStatus : std::uint64_t {
+    ok = 0,
+    route = 1,             // route resolution failed on this rank (cost table, stage cut, chunk route, session save)
+    unaligned_suffix = 2,  // pipelined rows not a multiple of 8, or a partial tile below 16 rows
+    tiling = 3,            // no tiled prefill owner (or no rows) for the pipelined prompt
+    error = 4,             // other rank-local startup error
+};
+
+inline const char* pair_status_name(std::uint64_t status) noexcept {
+    switch (status) {
+    case 0U: return "ok";
+    case 1U: return "route validation failure";
+    case 2U: return "unaligned prompt suffix";
+    case 3U: return "tiling refusal";
+    case 4U: return "startup error";
+    default: return "unknown status";
+    }
+}
+
+// The pair prefill grain: pipelined rows are a multiple of 8 and either full tiles or end in a tile of 16+ rows.
+// tile_rows = 0: no tiled prefill owner. Returns ok, tiling or unaligned_suffix.
+inline PairStatus pipelined_rows_status(std::uint64_t rows, std::uint64_t tile_rows) noexcept {
+    if (tile_rows == 0U || rows == 0U) return PairStatus::tiling;
+    if (rows % 8U != 0U || (rows % tile_rows != 0U && rows % tile_rows < 16U)) return PairStatus::unaligned_suffix;
+    return PairStatus::ok;
+}
+
+// Pair startup record (pipeline admission), exchanged once by EVERY pair rank (handoff or prefill-only) at the pair
+// startup boundary, before any rank-local refusal, solo exit or pipe worker: both ranks take the same post-prefill
+// protocol, the same pipelined prefix (0 with handoff: no pipeline, both decode solo on rank 0) and the same prompt, or
+// both fail with the named reason. Same word count as WireMode, so a rank at a different exchange fails on the tag.
 struct PairAdmission {
-    static constexpr std::uint64_t kMagic = 0x31415050524b5453ULL;  // descriptor tag (version 1)
+    static constexpr std::uint64_t kMagic = 0x32415050524b5453ULL;  // descriptor tag (version 2: status words)
     static constexpr std::size_t kWords = WireMode::kWords;
-    bool handoff = false;            // decode follows the prompt (state handoff to rank 0)
+    bool handoff = false;            // decode follows the prompt (state handoff to rank 0); false: prefill-only
     std::uint64_t prefix = 0;        // pipelined prompt rows; 0 = solo
     std::uint64_t prompt = 0;        // prompt rows of the request
+    PairStatus status = PairStatus::ok;  // rank-local verdict; anything but ok fails both ranks
+    std::uint64_t detail = 0;        // diagnostic value of a refusal (the offending rows or tile); not compared
 
     std::array<std::uint64_t, kWords> words() const noexcept {
-        return {kMagic, handoff ? 1ULL : 0ULL, prefix, prompt, 0ULL, 0ULL};
+        return {kMagic, handoff ? 1ULL : 0ULL, prefix, prompt, static_cast<std::uint64_t>(status), detail};
     }
-    bool solo() const noexcept { return handoff && prefix == 0U; }
+    bool solo() const noexcept { return handoff && prefix == 0U && status == PairStatus::ok; }
 };
+
+// The startup record of one rank from its resolved route: a prefill-only rank pipelines the whole prompt, a handoff rank
+// the route's prefix (0: solo, nothing to validate). tile_rows: the tiled prefill rows (0: no tiled owner).
+inline PairAdmission pair_startup_record(bool handoff, std::uint64_t prompt, std::uint64_t route_prefix,
+                                         std::uint64_t tile_rows) noexcept {
+    PairAdmission record{handoff, handoff ? route_prefix : prompt, prompt, PairStatus::ok, 0U};
+    if (!handoff || record.prefix != 0U) {
+        record.status = pipelined_rows_status(record.prefix, tile_rows);
+        if (record.status != PairStatus::ok) record.detail = record.prefix;
+    }
+    return record;
+}
 
 // Empty when the peer speaks the same protocol, else the first difference in words.
 inline std::string wire_mode_mismatch(const WireMode& mine, std::span<const std::uint64_t, WireMode::kWords> peer) {
@@ -74,11 +123,25 @@ void agree_wire_mode(const WireMode& mine, Exchange&& exchange) {
     if (auto why = wire_mode_mismatch(mine, peer); !why.empty()) throw std::runtime_error(std::move(why));
 }
 
-inline std::string pair_admission_mismatch(const PairAdmission& mine, std::span<const std::uint64_t, PairAdmission::kWords> peer) {
+// Empty when both ranks admitted the same pipeline, else the named failure, in this order: the peer is at another
+// exchange (tag), this rank refused, the peer refused, the admissions differ. Both ranks see both statuses, so a refusal
+// on either side fails both. local_reason: this rank's own refusal text (the code alone crosses the link).
+inline std::string pair_admission_mismatch(const PairAdmission& mine, std::span<const std::uint64_t, PairAdmission::kWords> peer,
+                                           std::string_view local_reason = {}) {
     const auto own = mine.words();
-    static constexpr std::array<const char*, PairAdmission::kWords> names{"admission tag", "post-prefill protocol (1 state handoff)",
-        "pipelined prefix rows (0 solo)", "prompt rows", "reserved word", "reserved word"};
-    for (std::size_t i = 0; i < PairAdmission::kWords; ++i)
+    if (own[0] != peer[0])
+        return "pair startup: the peer is not at the pair startup boundary (admission tag " + std::to_string(own[0]) +
+            " here, " + std::to_string(peer[0]) + " on the peer)";
+    if (mine.status != PairStatus::ok)
+        return std::string("pair startup refused on this rank: ") + pair_status_name(own[4]) +
+            (local_reason.empty() ? std::string{} : std::string(": ") + std::string(local_reason)) +
+            " (rows " + std::to_string(own[5]) + ")";
+    if (peer[4] != 0U)
+        return std::string("pair startup refused by the peer rank: ") + pair_status_name(peer[4]) + " (rows " +
+            std::to_string(peer[5]) + ")";
+    static constexpr std::array<const char*, 4> names{"admission tag", "post-prefill protocol (1 state handoff, 0 prefill-only)",
+        "pipelined prefix rows (0 solo)", "prompt rows"};
+    for (std::size_t i = 1; i < names.size(); ++i)
         if (own[i] != peer[i])
             return std::string("pair pipeline admission differs between the ranks: ") + names[i] + " " +
                 std::to_string(own[i]) + " here, " + std::to_string(peer[i]) + " on the peer";
@@ -86,11 +149,62 @@ inline std::string pair_admission_mismatch(const PairAdmission& mine, std::span<
 }
 
 template <class Exchange>
-void agree_pair_admission(const PairAdmission& mine, Exchange&& exchange) {
+void agree_pair_admission(const PairAdmission& mine, Exchange&& exchange, std::string_view local_reason = {}) {
     const auto own = mine.words();
     std::array<std::uint64_t, PairAdmission::kWords> peer{};
     exchange(std::as_bytes(std::span(own)), std::as_writable_bytes(std::span(peer)));
-    if (auto why = pair_admission_mismatch(mine, peer); !why.empty()) throw std::runtime_error(std::move(why));
+    if (auto why = pair_admission_mismatch(mine, peer, local_reason); !why.empty()) throw std::runtime_error(std::move(why));
+}
+
+// The pair startup boundary. Every pair rank calls this once, at the same program point, after computing its route and
+// rank-local validation (carried in `mine`, with local_reason for this rank's message) and before any rank-local refusal,
+// solo exit or pipe worker. opener() connects the pair link (it throws on a missing peer at the transport's connect
+// deadline); the one symmetric control exchange then fails both ranks at once on a refusal or disagreement. Returns
+// the open link on agreement (the pipeline reuses it); on failure the link is closed by unwinding, so a peer blocked
+// in a later receive sees the close.
+template <class Opener>
+auto pair_startup(const PairAdmission& mine, Opener&& opener, std::string_view local_reason = {}) {
+    auto link = opener();
+    agree_pair_admission(mine, [&](std::span<const std::byte> out, std::span<std::byte> in) { link->exchange_control(out, in); },
+        local_reason);
+    return link;
+}
+
+// What a rank's route resolution decided: the pipelined prefix of a handoff route (0: solo) and the tiled prefill rows
+// (0: no tiled owner).
+struct PairRouteFacts {
+    std::uint64_t prefix = 0;
+    std::uint64_t tile_rows = 0;
+};
+
+template <class Link>
+struct PairStartup {
+    Link link;               // the open pair link (reset it on an agreed solo route)
+    PairAdmission admission; // the agreed record (equal on both ranks)
+};
+
+// The rank entry of the pair startup, the same for every pair rank: resolve() computes the route (any exception is a
+// route refusal, reported through the exchange with its message kept on this rank), the record adds the tiling and
+// suffix validation, then pair_startup opens the link and agrees. Nothing between the route and the exchange may exit.
+template <class Resolve, class Opener>
+auto pair_rank_startup(bool handoff, std::uint64_t prompt, Resolve&& resolve, Opener&& opener) {
+    PairAdmission record{handoff, handoff ? 0U : prompt, prompt, PairStatus::route, 0U};
+    std::string reason;
+    try {
+        const PairRouteFacts facts = resolve();
+        record = pair_startup_record(handoff, prompt, facts.prefix, facts.tile_rows);
+        if (record.status == PairStatus::tiling)
+            reason = "pair prefill requires the tiled model (tile rows " + std::to_string(facts.tile_rows) + ")";
+        else if (record.status == PairStatus::unaligned_suffix)
+            reason = "pair prefill requires full tiles or a 16+ row multiple-of-8 tail (tile rows " +
+                std::to_string(facts.tile_rows) + "; prefill-only mode has no handoff for a remainder: "
+                "enable the state handoff on both ranks for any prompt length)";
+    } catch (const std::exception& e) {
+        record.status = PairStatus::route;
+        reason = e.what();
+    }
+    auto link = pair_startup(record, opener, reason);
+    return PairStartup<decltype(link)>{std::move(link), record};
 }
 
 class SerialAbort {

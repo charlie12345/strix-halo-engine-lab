@@ -70,8 +70,8 @@ std::array<bool, 2> run_pair(Step0 step0, Step1 step1, bool* hung) {
 int main() {
     using strix::pair::WireForm;
     using strix::pair::WireMode;
-    const WireMode two{WireForm::two_stage, 0U, 4U, false};
-    const WireMode inter{WireForm::interleaved, 0x1234abcdULL, 4U, false};
+    const WireMode two{WireForm::two_stage, 0U, 4U, false, false};
+    const WireMode inter{WireForm::interleaved, 0x1234abcdULL, 4U, false, false};
     bool hung = false;
     auto r = agree(two, two, &hung);
     expect(!r[0] && !r[1] && !hung, "equal two-stage descriptors agree");
@@ -111,7 +111,7 @@ int main() {
     const auto admit = [](PairAdmission a) {
         return [a](auto exchange) { strix::pair::agree_pair_admission(a, exchange); };
     };
-    const PairAdmission piped{true, 4096U, 4200U}, solo{true, 0U, 4200U};
+    const PairAdmission piped{true, 4096U, 4200U, strix::pair::PairStatus::ok, 0U}, solo{true, 0U, 4200U, strix::pair::PairStatus::ok, 0U};
     expect(!piped.solo() && solo.solo(), "solo means a handoff pair with no pipelined prefix");
     r = run_pair(admit(piped), admit(piped), &hung);
     expect(!r[0] && !r[1] && !hung, "equal pipelined admissions agree");
@@ -121,9 +121,9 @@ int main() {
     expect(r[0] && r[1] && !hung, "a one-sided solo decision (rank 1 solo) fails on both ranks before rank 1 leaves");
     r = run_pair(admit(solo), admit(piped), &hung);
     expect(r[0] && r[1] && !hung, "a one-sided solo decision (rank 0 solo) fails on both ranks");
-    // A rank without handoff skips the admission and reaches the wire-mode exchange: the tags differ on both sides.
+    // A rank at another exchange (the wire mode) instead of the startup admission: the tags differ on both sides.
     r = run_pair(admit(piped), [&](auto exchange) { strix::pair::agree_wire_mode(two, exchange); }, &hung);
-    expect(r[0] && r[1] && !hung, "admission against a prefill-only peer's wire mode fails on both ranks");
+    expect(r[0] && r[1] && !hung, "admission against a peer's wire-mode descriptor fails on both ranks");
 
     // SerialAbort: many concurrent callers (worker error, destructor, mux reader); one forward, never two inside.
     for (int round = 0; round < 50; ++round) {

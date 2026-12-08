@@ -14,8 +14,10 @@ logits completos y estado final iguales a la ejecución en un nodo a 32K, 128K y
 32,771 tokens. Prefill 32K **12.1-12.3 s (~2,660-2,710 tok/s)** frente a 19.2 s en un nodo; 128K
 **46.5-46.9 s (~2,800 tok/s)** frente a 79.8 s.
 
-El resolvedor ejecuta las peticiones cortas íntegramente en el rango 0, sin conexión
-ni traspaso. En otro caso, canaliza un prefijo legal, restaura la ejecución del
+El resolvedor ejecuta las peticiones cortas íntegramente en el rango 0, sin costura
+ni traspaso. Antes, ambos rangos abren el enlace e intercambian un registro de admisión
+con el prefijo, el protocolo y un estado (`pair_rank_startup`); un rechazo en
+cualquiera de los dos detiene ambos rangos con el motivo. En otro caso, canaliza un prefijo legal, restaura la ejecución del
 modelo completo en el rango 0 y consume el sufijo antes de la generación. Los
 prefijos simples requieren mosaicos completos o una cola de al menos 16 filas que
 sea múltiplo de ocho. MTP respeta además su escalera real de propietarios; su

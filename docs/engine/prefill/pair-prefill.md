@@ -13,7 +13,7 @@ Measured on two nodes over USB4 (release check of the merged code, one fresh pai
 logits and final state equal the single-node run at 32K, 128K and an odd 32,771-token prompt. Prefill
 32K **12.1-12.3 s (~2,660-2,710 tok/s)** vs 19.2 s on one node; 128K **46.5-46.9 s (~2,800 tok/s)** vs 79.8 s.
 
-The resolver runs short requests entirely on rank 0, without a connection or
+The resolver runs short requests entirely on rank 0, without a seam or
 handoff. Otherwise it pipelines a legal prefix, restores full-model execution
 on rank 0, and consumes the suffix before generation. Plain prefixes require
 full tiles or a >=16-row multiple-of-eight tail. MTP also respects its actual
@@ -29,6 +29,18 @@ independent streams. Diagnostic files use an owned copy of authenticated staging
 bytes. Final-state wire v2 uses two pinned 16 MiB slots, a separate copy stream,
 CRC32C per piece and one completion ACK after all H2D installs. Both ranks must
 use this wire version. Memory overhead is 32 MiB pinned host per active handoff.
+
+## Pair startup boundary
+
+Every pair rank, with or without `STRIX_QWEN_PF_PIPE_DECODE`, resolves its route and
+checks the tile rule first. Then both ranks open the link and exchange one admission
+record (`pair_rank_startup` in `include/strix/pair/wire_mode.hpp`). The record holds the
+post-prefill protocol, the pipelined prefix (0 means solo), the prompt rows and a
+status. The status is ok or a refusal: route validation failure, unaligned prompt
+suffix, tiling refusal or startup error. A refusal or difference on either rank stops
+both ranks at this exchange with a named error. Only an agreed solo route lets rank 1
+exit. A missing peer fails at the transport connect deadline. The wire-mode exchange
+before the first pipe worker is unchanged.
 
 ## Fixed native tiles for pair qualification
 

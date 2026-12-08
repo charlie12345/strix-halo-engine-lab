@@ -54,9 +54,14 @@ struct WireMode {
     bool fixed_tiles = false;        // the fixed-tile hello (agree_prefill) follows
     bool handoff = false;            // post-prefill protocol: decode state handoff (true) or prefill-only exit (false)
     TransferMode transfer = TransferMode::host_only;  // this rank's device transfer mode; reconciled, not compared
+    // The seam pipe omits its second host CRC because the link verifies delivery. A receiver that expects the CRC
+    // would fail in the middle of the prompt, so both ranks agree on it here (bit 1 of the fixed-tile word; a build
+    // without the bit sends 0 and a verifying peer then refuses before any worker starts).
+    bool crc_elided = false;
 
     std::array<std::uint64_t, kWords> words() const noexcept {
-        return {kMagic, static_cast<std::uint64_t>(form), map_fnv, frames, fixed_tiles ? 1ULL : 0ULL, handoff ? 1ULL : 0ULL,
+        return {kMagic, static_cast<std::uint64_t>(form), map_fnv, frames,
+                (fixed_tiles ? 1ULL : 0ULL) | (crc_elided ? 2ULL : 0ULL), handoff ? 1ULL : 0ULL,
                 static_cast<std::uint64_t>(transfer)};
     }
 };
@@ -125,7 +130,8 @@ inline PairAdmission pair_startup_record(bool handoff, std::uint64_t prompt, std
 inline std::string wire_mode_mismatch(const WireMode& mine, std::span<const std::uint64_t, WireMode::kWords> peer) {
     const auto own = mine.words();
     static constexpr std::array<const char*, WireMode::kWords> names{"descriptor tag", "pipe form (1 two-stage, 2 interleaved)",
-        "stage map", "frame count", "fixed-tile contract", "post-prefill protocol (1 state handoff, 0 prefill-only)"};
+        "stage map", "frame count", "fixed-tile contract (bit 0) and seam CRC elision (bit 1)",
+        "post-prefill protocol (1 state handoff, 0 prefill-only)"};
     for (std::size_t i = 0; i + 1U < WireMode::kWords; ++i)  // the last word (transfer mode) is reconciled below
         if (own[i] != peer[i])
             return std::string("pair prefill wire mode differs between the ranks: ") + names[i] + " " +

@@ -108,6 +108,14 @@ int main() {
     fixed.fixed_tiles = true;
     r = agree(fixed, two, &hung);
     expect(r[0] && r[1] && !hung, "a fixed-tile hello on one rank only fails on both ranks before the hello");
+    auto elided = two;
+    elided.crc_elided = true;
+    r = agree(elided, two, &hung);
+    expect(r[0] && r[1] && !hung, "seam CRC elision on one rank only fails on both ranks before any worker");
+    expect(strix::pair::wire_mode_mismatch(elided, two.words()).find("CRC elision") != std::string::npos,
+        "the mismatch names the CRC elision bit");
+    r = agree(elided, elided, &hung);
+    expect(!r[0] && !r[1] && !hung, "agreed CRC elision passes");
     const auto peer_words = inter.words();
     expect(strix::pair::wire_mode_mismatch(two, peer_words).find("pipe form") != std::string::npos,
         "the mismatch names the pipe form");

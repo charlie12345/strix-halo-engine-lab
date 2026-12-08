@@ -97,7 +97,9 @@ int main() {
         expect(anchored.keep(1U,strong.data(),nullptr)==seeded.worth_drafting(strong),
             "host and device snapshots use the same seeded decision");
         expect(seeded.choose(verified,verified.size(),fits,6.0)==1U,"a profitable R4 can replace its prior");
-        seeded.observe(1U,2U,26.0,3U,6.0);
+        // Priced draft steps: observe() takes the cycle including its draft time and ranks the verify part (30 - 6 = 24 ms)
+        // plus the paid draft: R4 3.71 tokens / 30 ms < R2 1.95 tokens / 14 ms.
+        seeded.observe(1U,2U,30.0,3U,6.0);
         for(unsigned n=0;n<6U;++n)
             expect(seeded.choose(verified,verified.size(),fits,6.0)==0U,
                 "a costly R4 gets no forced warm-up or periodic reprobe");

@@ -3281,7 +3281,7 @@ inline Options parse_options(
                     off?"serial-retry":bundle, assets, device_class, device_product);
                 if (!off && profile_bundle_made && profile_drafter && !result.mtp.window_rows_set.empty())
                     if (const auto fast_min_p=mtp_profile_tier_min_probability(*find_mtp_draft_profile(profile_drafter->name),
-                            result.product_profile.profile,strix::mtp_draft_regime_for_route(http_serve,http_single_route),
+                            result.product_profile.profile,strix::mtp_draft_regime_for_route(http_serve,http_known_single),
                             !mtp_sampling(result.mtp),envcfg::lookup_unrecorded("STRIX_MTP_PROFILE_MIN_P")!=nullptr)) {
                         char text[32];std::snprintf(text,sizeof text,"%.6g",static_cast<double>(*fast_min_p));
                         result.mtp.spec_min_p=*fast_min_p;synthesized_text+=std::string("--mtp-spec-min-p-fast\n")+text+"\n";

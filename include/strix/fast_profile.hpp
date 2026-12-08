@@ -94,6 +94,11 @@ inline Overrides expand(const Bundle& b, const Getenv& raw, const Admit& admit =
     return out;
 }
 
+// TURBO nests FAST (strix/engine_profile.hpp nest_turbo_over_fast): a configuration admission that keeps a member out
+// of FAST (e.g. its FAST gate failed on another weight base) does not drop it under TURBO; only an explicit member value
+// does. `turbo`: the run resolves the TURBO tier. The quality of the combination is its TURBO lever's gate.
+inline Admit nest_admit(bool turbo, Admit admit) { return turbo ? Admit{} : std::move(admit); }
+
 // The environment a bundle expands from once the product profile is known: when the bundle switch is unset and
 // `selected` (the value the resolved profile column applies to the switch row; empty: none) is not empty, the switch
 // reads `selected`; an explicitly set switch ("0" included) and every other variable read `raw`. A product profile

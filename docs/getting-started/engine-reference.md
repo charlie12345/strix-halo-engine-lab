@@ -105,8 +105,12 @@ Under `--profile turbo`, qualified TURBO levers turn on automatically in
 regimes where they beat FAST. Qwen, DS41 pair, GLM pair and MiniMax pair use
 the [shared resolver](../../include/strix/turbo.hpp) with versioned names
 `qwen-turbo-v1`, `ds41-turbo-v1`, `glm-turbo-v1`,
-`minimax-turbo-v1`; an empty turbo cell takes the lever's fast cell; every lever
-keeps its own on/off switch (CLI > environment > profile > builtin). The weight
+`minimax-turbo-v1`; an empty turbo cell takes the lever's fast cell. TURBO nests
+FAST in every engine and entry point: a lever FAST runs keeps its FAST value under
+TURBO unless TURBO admits a replacement, a TURBO timing row of that regime selects
+the builtin, or an explicit setting chooses its value; a pending, unrunnable or
+refused TURBO cell keeps the FAST value and the receipt names the decline. Every
+lever keeps its own on/off switch (CLI > environment > profile > builtin). The weight
 toggle `--turbo-weights native|onfly|converted` (`--turbo-weight-bits`,
 `--turbo-weights-pack`, or `STRIX_TURBO_WEIGHTS*`) is printed requested/effective
 with its reason, and a request the build cannot load refuses the run. TURBO

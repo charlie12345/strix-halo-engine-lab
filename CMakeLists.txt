@@ -3862,6 +3862,15 @@ if(BUILD_TESTING)
     add_test(NAME strix-profile-ladder-tests COMMAND strix-profile-ladder-tests "${CMAKE_CURRENT_SOURCE_DIR}/models/registry.toml"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/profile_selections.txt")
     set_tests_properties(strix-profile-ladder-tests PROPERTIES LABELS "cpu;profile" TIMEOUT 60)
+    # TURBO nests FAST over every engine (generic and production resolvers, every probed regime) + TURBO gate ledger.
+    add_executable(strix-profile-tier-superset-tests tests/profile_tier_superset_tests.cpp src/minimax/engine/mm_defaults.cpp
+        src/ds41_rtx_profile.cpp src/gemma4/engine/profile.cpp)
+    target_link_libraries(strix-profile-tier-superset-tests PRIVATE strix_core strix_serve_json strix-weight strix_model_registry)
+    target_include_directories(strix-profile-tier-superset-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    strix_target_warnings(strix-profile-tier-superset-tests)
+    add_test(NAME strix-profile-tier-superset-tests COMMAND strix-profile-tier-superset-tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/models/registry.toml")
+    set_tests_properties(strix-profile-tier-superset-tests PROPERTIES LABELS "cpu;profile" TIMEOUT 60)
 
     # FAST gate v2, engine side: shared MoE route record / replay / one-ulp null tap.
     add_executable(strix-moe-route-file-tests tests/moe_route_file_tests.cpp)

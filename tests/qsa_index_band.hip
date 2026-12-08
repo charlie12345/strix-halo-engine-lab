@@ -124,7 +124,15 @@ void run(unsigned blocks, unsigned topk, bool packed, unsigned edge, bool preser
         keys.p, 0U, first, ranges.p, nullptr, 0U, norms.p);
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::key_range_kernel<>), dim3((blocks - first + 255U) / 256U), dim3(256), 0, nullptr,
         keys.p, first, blocks - first, ranges.p, nullptr, 0U, norms.p);
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, qsa_flash::key_norm_max_kernel, dim3(1), dim3(1024), 0, nullptr, static_cast<const void*>(keys.p), false, blocks, bound.p);
+    // The bound folds appended blocks into the previous one (qpf2k_band_reduce): [0, first) then [first, blocks) on
+    // grids of 1 and 2 work-groups must give the bits of one pass over [0, blocks) on 3.
+    Device<float> whole(1U);
+    check(hipMemset(bound.p, 0, sizeof(float))); check(hipMemset(whole.p, 0, sizeof(float)));
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, qsa_flash::key_norm_max_kernel, dim3(1), dim3(1024), 0, nullptr, static_cast<const void*>(keys.p), false, 0U, first, bound.p);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, qsa_flash::key_norm_max_kernel, dim3(2), dim3(1024), 0, nullptr, static_cast<const void*>(keys.p), false, first, blocks, bound.p);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, qsa_flash::key_norm_max_kernel, dim3(3), dim3(1024), 0, nullptr, static_cast<const void*>(keys.p), false, 0U, blocks, whole.p);
+    check(hipDeviceSynchronize());
+    require(std::bit_cast<unsigned>(bound.get()[0]) == std::bit_cast<unsigned>(whole.get()[0]), "incremental key norm bound differs from one pass");
     using Group = qsa_flash::ScoreGroup<Rows>;
     std::array<Device<float>, 2> scores{Device<float>(std::size_t{rows} * stride), Device<float>(std::size_t{rows} * stride)};
     std::array<Device<float>, 2> maxima{Device<float>(std::size_t{rows} * ms), Device<float>(std::size_t{rows} * ms)};
@@ -282,8 +290,94 @@ void run(unsigned blocks, unsigned topk, bool packed, unsigned edge, bool preser
                 "selected score preservation/-inf write differs");
         }
     }
-    std::printf("PASS band Rows=%u batch=%u blocks=%u topk=%u packed=%u edge=%u preserve=%u\n",
-        Rows, unsigned{Batch}, blocks, topk, unsigned{packed}, edge, unsigned{preserve});
+    const auto counters = stats.get();
+    std::printf("PASS band Rows=%u batch=%u blocks=%u topk=%u packed=%u edge=%u preserve=%u band=%u cut=%u\n",
+        Rows, unsigned{Batch}, blocks, topk, unsigned{packed}, edge, unsigned{preserve},
+        counters[qsa_flash::kBandSize], counters[qsa_flash::kBandCut]);
+}
+
+// No-model bench (--bench BLOCKS GROUPS): the production stage-batch routes of one call, groups x 64 rows that all see
+// BLOCKS complete blocks, packed BF16 keys. exact = qpf2k_stage_score_launch without the band + select_batch_kernel;
+// band = the same launch with the band (double buffer per STRIX_QSA_INDEX_DOUBLE_BUFFER) + select_band_batch_kernel;
+// bound = one full-prefix key_norm_max_kernel grid pass (the band route now runs one per prefill part plus appends). The selected
+// tokens of both arms must be equal. Timing order A B B A, median-free mean of 3 repetitions each.
+void bench(unsigned blocks, unsigned groups, unsigned topk) {
+    constexpr unsigned Rows = 64U, dim = 128U, heads = 4U;
+    const unsigned rows = Rows * groups, stride = blocks, ms = (blocks + 3U) / 4U, ss = topk * 4U + 3U;
+    std::uint64_t seed = 29U;
+    const auto sample = [&] {
+        seed ^= seed << 13U; seed ^= seed >> 7U; seed ^= seed << 17U;
+        return bf(static_cast<float>(static_cast<int>(seed % 4097U) - 2048) * 0.0009765625F);
+    };
+    std::vector<float> hk(std::size_t{blocks} * dim), hq(std::size_t{rows} * heads * dim);
+    for (auto& x : hk) x = sample();
+    for (auto& x : hq) x = sample();
+    std::vector<std::uint16_t> hp(hk.size());
+    for (std::size_t i = 0; i < hk.size(); ++i) hp[i] = static_cast<std::uint16_t>(std::bit_cast<unsigned>(hk[i]) >> 16U);
+    Device<std::uint16_t> pk(hp.size()); pk.put(hp);
+    Device<float> query(hq.size()), norms(blocks), bound(1U);
+    query.put(hq);
+    Device<uint2> ranges(blocks);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::key_range_kernel<false, std::uint16_t>), dim3((blocks + 255U) / 256U),
+        dim3(256), 0, nullptr, pk.p, 0U, blocks, ranges.p, nullptr, 0U, norms.p);
+    check(hipMemset(bound.p, 0, sizeof(float)));
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, qsa_flash::key_norm_max_kernel, dim3(1), dim3(1024), 0, nullptr, static_cast<const void*>(pk.p), true, 0U, blocks, bound.p);
+    using Group = qsa_flash::ScoreGroup<Rows>;
+    std::array<Device<float>, 2> scores{Device<float>(std::size_t{rows} * stride), Device<float>(std::size_t{rows} * stride)};
+    std::array<Device<float>, 2> maxima{Device<float>(std::size_t{rows} * ms), Device<float>(std::size_t{rows} * ms)};
+    std::array<Device<unsigned>, 2> selected{Device<unsigned>(std::size_t{rows} * ss), Device<unsigned>(std::size_t{rows} * ss)};
+    std::array<Device<Group>, 2> desc{Device<Group>(groups), Device<Group>(groups)};
+    std::array<Device<qsa_flash::SelectRow>, 2> sr{Device<qsa_flash::SelectRow>(rows), Device<qsa_flash::SelectRow>(rows)};
+    Device<qsa_flash::BandRow> bands(rows);
+    std::vector<qsa_flash::BandRow> hb(rows);
+    for (unsigned arm = 0; arm < 2U; ++arm) {
+        std::vector<Group> hg(groups);
+        std::vector<qsa_flash::SelectRow> hs(rows);
+        for (unsigned g = 0; g < groups; ++g) {
+            auto& sc = hg[g];
+            sc.blocks = blocks; sc.maxima = maxima[arm].p + std::size_t{g} * Rows * ms; sc.maxima_stride = ms;
+            for (unsigned r = 0; r < Rows; ++r) {
+                const unsigned row = g * Rows + r;
+                sc.views.index_query[r] = query.p + std::size_t{row} * heads * dim;
+                sc.views.block_scores[r] = scores[arm].p + std::size_t{row} * stride;
+                sc.views.blocks[r] = blocks;
+                hs[row] = {sc.views.block_scores[r], selected[arm].p + std::size_t{row} * ss, sc.maxima + std::size_t{r} * ms,
+                    blocks * 4U, 0U};
+                hb[row] = {sc.views.index_query[r], pk.p, ranges.p, bound.p, blocks, dim, true};
+            }
+        }
+        desc[arm].put(hg); sr[arm].put(hs);
+    }
+    bands.put(hb);
+    const auto launch = [&](unsigned arm) {
+        qpf2k_stage_score_launch(desc[arm].p, pk.p, true, ranges.p, dim, blocks, 0U, groups, nullptr, arm == 1U);
+        if (arm == 0U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, qsa_flash::select_batch_kernel, dim3(rows), dim3(kSelectThreads), 0, nullptr, sr[0].p, 4U, topk);
+        else if (arm == 1U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, qsa_flash::select_band_batch_kernel, dim3(rows), dim3(kSelectThreads), 0, nullptr, sr[1].p, bands.p, 4U, topk);
+        check(hipGetLastError());
+    };
+    launch(0U); launch(1U); check(hipDeviceSynchronize());
+    require(selected[0].get() == selected[1].get(), "bench: band selected tokens differ from exact");
+    hipEvent_t start{}, end{};
+    check(hipEventCreate(&start)); check(hipEventCreate(&end));
+    const auto time = [&](auto&& body) {
+        check(hipEventRecord(start, nullptr));
+        for (unsigned i = 0; i < 3U; ++i) body();
+        check(hipEventRecord(end, nullptr)); check(hipEventSynchronize(end));
+        float elapsed = 0.0F;
+        check(hipEventElapsedTime(&elapsed, start, end));
+        return static_cast<double>(elapsed) * 1000.0 / 3.0;
+    };
+    const auto norm = [&] {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, qsa_flash::key_norm_max_kernel, dim3(std::min(64U, (blocks + 1023U) / 1024U)), dim3(1024), 0, nullptr,
+            static_cast<const void*>(pk.p), true, 0U, blocks, bound.p);
+    };
+    const auto a0 = time([&] { launch(0U); }), b0 = time([&] { launch(1U); }), b1 = time([&] { launch(1U); }), a1 = time([&] { launch(0U); });
+    const auto n0 = time(norm);
+    check(hipEventDestroy(start)); check(hipEventDestroy(end));
+    require(selected[0].get() == selected[1].get(), "bench: repeated band selection differs from exact");
+    std::printf("BENCH blocks=%u rows=%u topk=%u exact_us=%.1f,%.1f band_us=%.1f,%.1f bound_us=%.1f double_buffer=%u\n",
+        blocks, rows, topk, a0, a1, b0, b1, n0, unsigned{attn_core::idx::wmma_use_double_buffer(
+            strix::envcfg::flag("STRIX_QSA_INDEX_DOUBLE_BUFFER", false), blocks)});
 }
 } // namespace
 int main(int argc, char** argv) try {
@@ -302,7 +396,11 @@ int main(int argc, char** argv) try {
         run<64U, true>(32771U, 512U, true, 0U, false, true);
         return 0;
     }
-    require(argc == 1, "usage: index band fixture [--long|--decode]");
+    if (argc == 4 && std::string_view(argv[1]) == "--bench") {
+        bench(static_cast<unsigned>(std::stoul(argv[2])), static_cast<unsigned>(std::stoul(argv[3])), 512U);
+        return 0;
+    }
+    require(argc == 1, "usage: index band fixture [--long|--decode|--bench BLOCKS GROUPS]");
     for (bool packed : {false, true}) for (bool preserve : {false, true}) {
         run<16U, false>(4099U, 384U, packed, 0U, preserve);
         run<32U, false>(4099U, 512U, packed, 0U, preserve);

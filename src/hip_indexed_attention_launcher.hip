@@ -6028,12 +6028,27 @@ const float* qpf2k_band_bound() {
     const auto& a = qpf2k_band_norm_arena();
     return a.values + a.capacity;
 }
+// Blocks of the pool already folded into the bound in this prefill part (reset by Qpf2kIndexScoreScope, i.e. per
+// layer part 2). Inside one part a pool only grows by appended blocks (block_pool_kernel from pool->valid), so the
+// bound of a longer prefix is the old bound folded with the new blocks, and a shorter prefix keeps the larger bound
+// (an upper bound over a superset is still a bound: the band is wider, the selected set the same).
+struct Qpf2kBandCoverage { const void* keys = nullptr; const float* bound = nullptr; unsigned blocks = 0; };
+thread_local Qpf2kBandCoverage qpf2k_band_coverage;
 // Kmax of the call from the pool's own keys (the same operand the scorer reads; see key_norm_max_kernel).
 void qpf2k_band_reduce(unsigned capacity, const void* keys, bool packed, unsigned blocks, hipStream_t stream) {
     (void)qpf2k_key_norms(capacity);  // the bound slot lives at the end of this arena
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, qsa_flash::key_norm_max_kernel, dim3(1), dim3(1024), 0, stream, keys, packed, blocks,
-        const_cast<float*>(qpf2k_band_bound()));
+    auto* bound = const_cast<float*>(qpf2k_band_bound());
+    auto& covered = qpf2k_band_coverage;
+    if (covered.keys != keys || covered.bound != bound) {  // another pool, or the arena (and its bound slot) moved
+        check_hip(hipMemsetAsync(bound, 0, sizeof(float), stream), "QSA band bound reset");
+        covered = {keys, bound, 0U};
+    }
+    if (blocks <= covered.blocks) return;
+    const unsigned fresh = blocks - covered.blocks, grid = std::min(64U, (fresh + 1023U) / 1024U);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, qsa_flash::key_norm_max_kernel, dim3(grid), dim3(1024), 0, stream, keys, packed,
+        covered.blocks, blocks, bound);
     check_hip(hipGetLastError(), "QSA band bound reduction");
+    covered.blocks = blocks;
 }
 // STRIX_QPF2K_QSA_TRACE=1 (diagnostic, independent of STRIX_QPF2K_QSA; synchronizes once per prefill call): hashes of every
 // prefill group row's block scores before / after selection, its selected tokens and its attention output
@@ -6097,6 +6112,7 @@ thread_local bool qpf2k_index_score_wmma_active = false;
 struct Qpf2kIndexScoreScope {
     // fast_attention = the launcher config's fast_prefill_attention(): fast QSA or eight-head FP16 attend.
     explicit Qpf2kIndexScoreScope(unsigned mode, bool fast_attention) {
+        qpf2k_band_coverage = {};  // a new prefill part: the band bound restarts from its pool's whole prefix
         if (!index_score_wmma_admitted(mode, fast_attention, prefill_option_enabled(PrefillOption::index_score_wmma),
                 qpf2k::suppressed(qpf2k::Item::index_rows))) {
             // All-on record (first refusal; the scope is created per prefill part, decode and verify never enable it).
@@ -6124,7 +6140,7 @@ struct Qpf2kIndexScoreScope {
             (void)noted;
         }
     }
-    ~Qpf2kIndexScoreScope() { qpf2k_index_score_wmma_active = false; }
+    ~Qpf2kIndexScoreScope() { qpf2k_index_score_wmma_active = false; qpf2k_band_coverage = {}; }
     Qpf2kIndexScoreScope(const Qpf2kIndexScoreScope&) = delete;
     Qpf2kIndexScoreScope& operator=(const Qpf2kIndexScoreScope&) = delete;
 };

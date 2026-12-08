@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1927. Undocumented: 942. Unreferenced candidates: 205.
+Switches: 1928. Undocumented: 942. Unreferenced candidates: 205.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -371,6 +371,7 @@ Removal candidates, not proven dead.
 | `STRIX_DFLASH_STAGED_LANE_GRAPH` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_DFLASH_TOPK_ONEPASS` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_DISPATCH_FUSE` | flag | off | unclassified | `docs/engine/optimization-table.md` |
+| `STRIX_DISPATCH_KEEPALIVE_US` | text | site | unclassified | `docs/toggles.md` |
 | `STRIX_DIST_ASYNC_START` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_DIST_CHECK_ON_CALLER` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_DIST_CRC_DEFER` | text | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |

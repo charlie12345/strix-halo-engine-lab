@@ -402,7 +402,7 @@
 {"src/xport/borrowed_transport.hpp", 0x40c9c6d1100515baULL},
 {"src/xport/bulk_crc32c.hpp", 0x6544b865fda8d066ULL},
 {"src/xport/channel.hpp", 0x1ca0e54549618a53ULL},
-{"src/xport/channel_communicator.hpp", 0x8c51b5de9ba86bf1ULL},
+{"src/xport/channel_communicator.hpp", 0x3761d6e40c819c48ULL},
 {"src/xport/channel_device.hpp", 0x689bfc5373fbe2faULL},
 {"src/xport/channel_hip.hpp", 0xa3a4f3f7b482c509ULL},
 {"src/xport/channel_impl.hip", 0x717371fa658fa557ULL},

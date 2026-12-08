@@ -3476,6 +3476,12 @@ if(BUILD_TESTING)
     target_compile_features(strix-hip-prefill-pool-host-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-hip-prefill-pool-host-tests)
     add_test(NAME strix-hip-prefill-pool-host-tests COMMAND strix-hip-prefill-pool-host-tests)
+    add_executable(strix-dispatch-keepalive-tests tests/dispatch_keepalive_tests.cpp)
+    target_include_directories(strix-dispatch-keepalive-tests PRIVATE include)
+    target_link_libraries(strix-dispatch-keepalive-tests PRIVATE Threads::Threads)
+    target_compile_features(strix-dispatch-keepalive-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-dispatch-keepalive-tests)
+    add_test(NAME strix-dispatch-keepalive-tests COMMAND strix-dispatch-keepalive-tests)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         # dist::Communicator exchange contract on the host (CPU HIP stub, in-process pair): exchange_host/exchange
         # interchangeable with deferred CRCs, one-way transfer() on every route.

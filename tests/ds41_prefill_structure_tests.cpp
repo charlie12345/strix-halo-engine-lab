@@ -198,7 +198,9 @@ void lease_test() {
     facade.drain();
     for (unsigned j = 0; j < output.size(); ++j)
         for (auto byte : output[j]) require(byte == static_cast<std::byte>(j + 1U), "lease wrap changed bytes");
-    require(legacy.calls == 0 && runtime.reuses > 20U, "missing device lease fences");
+    // Consumers alternate streams (j even: stream 1, cross-stream; j odd: stream 0, the Channel stream): only the 18
+    // cross-stream chunk releases record a last-use event, and exactly the 18 reuses of those slots wait on one.
+    require(legacy.calls == 0 && runtime.records == 18U && runtime.reuses == 18U, "missing or extra device lease fences");
     require(channel.tags.size() == 36U, "large message was not bounded into pieces");
     for (unsigned j = 0; j < channel.tags.size(); ++j)
         require(channel.tags[j].request == j / 3U + 17U, "chunking changed collective identity");
@@ -227,6 +229,34 @@ void staged_and_seed_test() {
     require(facade.send_staging(14) == nullptr, "oversized staged view admitted");
     facade.drain();
     require(output == expected, "staged/seed consumer raced slot reuse");
+}
+// A consumer on the Channel's own stream is ordered before the slot's next publication by that stream: its release
+// records no event and the reuse adds no wait; cross-stream consumers keep their fence, also when both alternate.
+void same_stream_release_test() {
+    Runtime runtime;
+    FakeChannel channel{runtime};
+    Legacy legacy;
+    Facade facade(&legacy, &channel, runtime);
+    std::array<std::array<std::byte, 13>, 12> output{}, expected{};
+    unsigned cross = 0;
+    for (unsigned j = 0; j < output.size(); ++j) {
+        const unsigned consumer = j % 3U == 2U ? 1U : 0U;
+        auto* tx = static_cast<std::byte*>(facade.send_staging(13));
+        expected[j].fill(static_cast<std::byte>(0x40U + j));
+        runtime.copy(tx, expected[j].data(), 13, 0);
+        facade.start_staged(0, 13, InputTag{2, j, j});
+        const auto* rx = static_cast<const std::byte*>(facade.finish_staged(consumer));
+        runtime.copy(output[j].data() + 6, rx + 6, 7, consumer);
+        runtime.copy(output[j].data(), rx, 6, consumer);
+        facade.release_staged(consumer);
+        cross += consumer;
+        runtime.submit(0);
+    }
+    require(runtime.records == cross, "same-stream release recorded an event (or a cross-stream one lost its fence)");
+    require(runtime.reuses <= cross, "slot reuse waited on a same-stream consumer");
+    require(!runtime.syncs, "same-stream release waited on host");
+    facade.drain();
+    require(output == expected, "same-stream consumer raced slot reuse");
 }
 void legacy_and_failure_test() {
     Runtime runtime;
@@ -295,7 +325,7 @@ void wire_test() {
 }
 }
 int main() try {
-    accounting_test(); lease_test(); staged_and_seed_test(); legacy_and_failure_test(); ds41_adapter_test(); read_ahead_test(); wire_test();
-    std::cout << "DS41 structure host tests: PASS (leases, wrap, chunks, seeds, fallback, failures, layer readiness, wire)\n";
+    accounting_test(); lease_test(); staged_and_seed_test(); same_stream_release_test(); legacy_and_failure_test(); ds41_adapter_test(); read_ahead_test(); wire_test();
+    std::cout << "DS41 structure host tests: PASS (leases, wrap, chunks, seeds, same-stream release, fallback, failures, layer readiness, wire)\n";
     return 0;
 } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

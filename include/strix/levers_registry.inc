@@ -138,6 +138,7 @@
 {"STRIX_DFLASH_STAGED_LANE_GRAPH", "flag", "on", "unclassified", ""},
 {"STRIX_DFLASH_TOPK_ONEPASS", "flag", "off", "unclassified", ""},
 {"STRIX_DISPATCH_FUSE", "flag", "off", "unclassified", "docs/engine/optimization-table.md"},
+{"STRIX_DISPATCH_KEEPALIVE_US", "text", "site", "unclassified", "docs/toggles.md"},
 {"STRIX_DIST_ASYNC_START", "text", "site", "unclassified", "docs/engine/optimization-table.md"},
 {"STRIX_DIST_CHECK_ON_CALLER", "flag", "off", "diagnostic", ""},
 {"STRIX_DIST_CRC_DEFER", "text", "site", "unclassified", "docs/models/deepseek-v4.1/production-defaults.md"},

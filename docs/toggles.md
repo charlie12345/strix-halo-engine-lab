@@ -463,6 +463,7 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_SCL` | shared | off | [scl-selective-contrastive-lookahead-quality-option](optimizations.md#scl-selective-contrastive-lookahead-quality-option) |
 | `STRIX_TOOL_DRAFT_PREFIX_GATE` | qwen | ON (batched decoding) | [qwen-tool-draft](optimizations.md#qwen-tool-draft) |
 | `STRIX_QRTX_COMMIT_ASYNC` | qwen-rtx | off | [qwen-rtx-commit-async](optimizations.md#qwen-rtx-commit-async) |
+| `STRIX_DISPATCH_KEEPALIVE_US` | deepseek (any HIP engine whose step arms `strix/device/hip_dispatch_keepalive.hpp`) | 40 | While a step the host enqueued ahead is in flight, a host thread launches one empty workgroup on a private stream every N us: the dependent dispatch after a kernel longer than about 50 us then starts at the dispatch floor instead of 4.5-9 us later (gfx1151 no-model bench: 6.1 -> 1.6 us per wait). Scheduling only, same bits. `=0` off, `=N` period in us (1..1000). |
 
 ### Pair transport (25)
 

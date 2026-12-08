@@ -12,6 +12,7 @@ NATIVE_PREFIXES = ("include/strix/cuda/", "include/strix/hip_", "src/core/lowpre
 NATIVE_HEADERS = {
     "include/strix/attn/rounded_stage_image.hpp",  # __HIPCC__-guarded HIP runtime include for __forceinline__.
     "include/strix/device/hip_completion_wait.hpp",  # HIP event and stream completion wait.
+    "include/strix/device/hip_dispatch_keepalive.hpp",  # HIP tick (empty dispatch) of the dispatch keepalive.
     "include/strix/spec/mtp/hip_mtp_target_window.hpp",  # HIP event of the native MTP target window.
     "src/moe_core/hip_h32.hpp",  # HIP body of the H32 IQ4_NL expert operand.
     "src/attn_core/sparse_block_indexer_wmma.hpp",  # HIP WMMA body of the sparse-block indexer score (QSA prefill).

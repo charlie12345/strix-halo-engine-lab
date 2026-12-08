@@ -384,6 +384,18 @@ rows=T share=S [reason=...]`. A co-forward phase program keeps whole prompts.
 `STRIX_SERVE_PROMPT_PIECES=0` binds no pieces for every engine that uses the
 shared binder.
 
+A decoder whose prefill is one resumable task planned on the whole prompt
+(`prefill_slot_begin`, `prefill_slot_advance`, `prefill_slot_cancel` beside
+`prefill_slot_first`) is bound through `strix/serve/stepped_prompt.hpp`: the
+first piece opens the task of the whole prompt and every piece advances it by
+whole units of its own plan, so the units, their order, the slot state and the
+first token equal the whole call. One task is open per engine: another lane's
+prompt call first runs the open task to its end. A burst-prefix checkpoint
+piece and a continuation after a restored prefix keep the whole call of the
+unbounded schedule. On a two-rank pair the replica sends the whole prompt to
+the follower once per pieced prompt with each piece's scope; whole prompts keep
+their incumbent message.
+
 Measure a joiner with `scripts/bench/common/joiner_gap.py --port P --incumbents N`
 against a running server: N streaming chats decode, then one long prompt joins.
 It prints the joiner's time to first token, the decoding chats' largest gap and

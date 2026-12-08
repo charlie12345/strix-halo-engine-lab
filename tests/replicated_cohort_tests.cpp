@@ -272,6 +272,20 @@ public:
         scopes.push_back(prompt_tokens);
         prefill(lane, tokens, first);
     }
+    // steps: a stepping backend (prompt_steps); each call logs its scope (whole prompt, final, checkpoint) and prefills
+    bool prompt_steps() const override { return steps; }
+    void prefill_request(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first,
+                         const CohortPrefillScope& scope) override {
+        if (!steps) {
+            CohortBackend::prefill_request(lane, tokens, first, scope);
+            return;
+        }
+        log.push_back("S" + std::to_string(lane) + ":" + std::to_string(scope.prompt_rows) + ":" +
+                      std::to_string(scope.positions) + ":" + (scope.final ? "F" : "-") + (scope.checkpoint ? "C" : "-") +
+                      ":" + join(scope.prompt));
+        prefill(lane, tokens, first);
+    }
+    bool steps = false;
     std::uint32_t prompt_tail_rows() const override { return tail; }
     PromptPieceRule prompt_piece_rule() const override { return rule; }
     std::uint64_t prompt_call_chunk(std::uint64_t rows) const override { return call_chunk ? std::min(rows, call_chunk) : rows; }
@@ -1194,6 +1208,52 @@ void run_scoped_prefill(bool local_ops) {
     check(be1.state()[0].size() == 74U, name + ": the framed slice arrived whole");
 }
 
+// A stepping backend (prompt_steps) gets every piece with its scope on both ranks: the follower holds the lane's
+// whole prompt (sent once per pieced prompt, framed), the final and checkpoint flags travel; a whole call keeps
+// prefill_scoped (the incumbent's call and wire bytes).
+void run_stepped_request(bool local_ops) {
+    const std::string name = std::string("stepped request (") + (local_ops ? "local" : "sent") + ")";
+    Pair link;
+    FakeBackend be0(2, 8, 23), be1(2, 8, 23);
+    be0.steps = be1.steps = true;
+    ReplicaOptions options;
+    options.local_ops = local_ops;
+    options.frame_words = 5;
+    Follower follower;
+    follower.start(be1, link.t1, options);
+    std::vector<std::uint32_t> prompt(41U), other(9U);
+    for (std::size_t i = 0; i < prompt.size(); ++i) prompt[i] = static_cast<std::uint32_t>((i * 7U) % 23U);
+    for (std::size_t i = 0; i < other.size(); ++i) other[i] = static_cast<std::uint32_t>(i + 2U);
+    const std::span<const std::uint32_t> p(prompt);
+    std::uint64_t rounds = 0;
+    {
+        ReplicatedCohort rep(be0, link.t0, options);
+        check(rep.prompt_steps(), name + ": rank 0's stepping trait");
+        rep.prefill_request(0, p.first(16), true, {.prompt_rows = 41U, .positions = 5U, .final = false, .prompt = p});
+        rep.prefill_request(1, other, true, {.prompt_rows = 9U, .final = true, .prompt = other});  // whole: scoped
+        rep.prefill_request(0, p.subspan(16, 16), false, {.prompt_rows = 41U, .final = false, .prompt = p});
+        rep.prefill_request(0, p.subspan(32), false, {.prompt_rows = 41U, .final = true, .prompt = p});
+        // a checkpoint piece of a fresh prompt and its continuation
+        rep.prefill_request(1, p.first(8), true, {.prompt_rows = 41U, .final = false, .prompt = p, .checkpoint = true});
+        rep.prefill_request(1, p.subspan(8), false, {.prompt_rows = 41U, .final = true, .prompt = p});
+        rep.close();
+        rounds = rep.rounds();
+    }
+    follower.thread.join();
+    check(follower.error.empty(), name + ": rank 1 finished cleanly (" + follower.error + ")");
+    check(be0.log == be1.log && be0.state() == be1.state(), name + ": same calls, scopes and state on both ranks");
+    check(be1.scopes == std::vector<std::uint64_t>{9U}, name + ": the whole call stayed prefill_scoped");
+    const auto pieces = std::ranges::count_if(be1.log, [](const std::string& l) { return l.starts_with("S"); });
+    check(pieces == 5, name + ": every piece carried its scope");
+    const std::string whole = join(p);
+    for (const auto& l : be1.log)
+        if (l.starts_with("S0") || l.starts_with("S1")) check(l.ends_with(":" + whole), name + ": rank 1 saw the whole prompt");
+    check(std::ranges::find(be1.log, std::string("S0:41:5:--:") + whole) != be1.log.end(), name + ": positions and flags");
+    check(std::ranges::find(be1.log, std::string("S1:41:0:-C:") + whole) != be1.log.end(), name + ": checkpoint flag");
+    check(be1.state()[0] == prompt && be1.state()[1] == prompt, name + ": pieces read the prompt in order");
+    check(rounds == 7U, name + ": one control message per call (+ close)");
+}
+
 // The verify frame carries no score-read flag: both ranks run every group as read whatever rank 0 was told, so a
 // backend that picks its route from the flag takes the same route on both ranks, and both can read the scores after.
 void run_score_reads(strix::dist::Transport& t0, strix::dist::Transport& t1) {
@@ -1658,6 +1718,8 @@ int main() {
     run_bind_control(false);
     run_scoped_prefill(true);
     run_scoped_prefill(false);
+    run_stepped_request(true);
+    run_stepped_request(false);
     run_whole_restore(true, true);
     run_whole_restore(false, true);
     run_whole_restore(true, false);

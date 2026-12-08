@@ -146,6 +146,9 @@ struct CohortPrefillScope {
     // replica calls); valid during the call. A backend whose prefill plans on the whole prompt (its unit sequence, tile
     // or cache key) can start on the first piece and advance as the pieces arrive (bounded slices beside decoders).
     std::span<const std::uint32_t> prompt{};
+    // The decoder reads the lane's state at this piece's end (a burst prefix checkpoint, CohortConfig::burst_prefix_rows):
+    // the backend must hold the slot's state there when the call returns (a stepped task cannot stop open).
+    bool checkpoint = false;
 };
 
 [[nodiscard]] bool unified_token_budget_enabled(bool enabled_by_default = true);
@@ -683,6 +686,10 @@ public:
     // the call is one chunk). The decoder cuts only inside the chunks the unbounded schedule runs, so the bits of a
     // prompt do not depend on whether other lanes were decoding.
     [[nodiscard]] virtual PromptPieceRule prompt_piece_rule() const { return {}; }
+    // Stepped prompts (strix/serve/stepped_prompt.hpp): the backend plans its prefill on the whole prompt
+    // (CohortPrefillScope::prompt) and steps its own task as pieces arrive. A pair replica then sends the whole prompt
+    // and the scope to the follower (ReplicatedCohort::prefill_request); other backends keep prefill_scoped.
+    [[nodiscard]] virtual bool prompt_steps() const { return false; }
     [[nodiscard]] virtual std::uint64_t prompt_call_chunk(std::uint64_t rows) const { return rows; }
     [[nodiscard]] virtual std::uint32_t prefill_top(std::uint32_t lane);
     // The most rows (the pending token plus drafts) the lane's next verify group may carry; at least 1. Default:

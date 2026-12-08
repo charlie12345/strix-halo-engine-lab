@@ -78,6 +78,11 @@ public:
     // A call: rank 1 runs prefill_scoped with the same prompt length (a route chosen by it is the same on both ranks).
     void prefill_scoped(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first,
                         std::uint64_t prompt_tokens) override;
+    // A call with its scope when the backend steps whole-prompt tasks (prompt_steps): rank 1 gets the same scope and
+    // the lane's whole prompt (sent once per pieced prompt); else prefill_scoped.
+    void prefill_request(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first,
+                         const CohortPrefillScope& scope) override;
+    [[nodiscard]] bool prompt_steps() const override { return local_.prompt_steps(); }
     // Rank 0 queries: where prompt slices may be cut, how one prefill call chunks, and the batch verify rectangle.
     [[nodiscard]] std::uint32_t prompt_tail_rows() const override;
     [[nodiscard]] PromptPieceRule prompt_piece_rule() const override;
@@ -236,6 +241,7 @@ private:
     std::vector<std::uint32_t> deferred_;  // encoded commit / release records not yet on the wire
     std::uint32_t deferred_records_ = 0;
     std::vector<std::uint32_t> body_;
+    std::vector<std::uint8_t> prompt_sent_;  // prefill_request: the follower holds the lane's whole prompt
     std::vector<CohortGroup> read_groups_;  // verify groups as both ranks run them (every group read)
     std::uint64_t round_ = 0;
     bool closed_ = false;

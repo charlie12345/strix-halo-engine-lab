@@ -14,6 +14,7 @@
 #include "strix/serve/row_budget.hpp"
 #include "strix/serve/resident_window_policy.hpp"
 #include "strix/serve/slot_windows.hpp"
+#include "strix/serve/stepped_prompt.hpp"
 #include "strix/session/kv.hpp"
 #include "strix/session/slot_rows.hpp"
 #include "strix/spec/draft/drafter_source.hpp"
@@ -503,6 +504,7 @@ public:
           generations_(lanes), active_slots_(lanes) {
         if (!decoder_ || context_ == 0U || lanes_ == 0U || rows_ == 0U || lanes_ > round_rows_ || round_rows_ < rows_)
             throw std::invalid_argument("invalid fixed KV cohort geometry");
+        if constexpr (kStepped) stepped_.resize(lanes_);
         if constexpr (kSelectsRoute) emits_first_ = decoder_->prefill_emits_first();
         if constexpr (kPrefillArena) {
             auto* resident = decoder_.get();
@@ -673,7 +675,12 @@ public:
             if (emits_first_) {
                 // The window is now this lane's prefill at row 0.
                 bool publishes_scores = true;
-                if constexpr (requires { decoder_->prefill_slot_piece(lane, tokens, first, scope.final); }) {
+                if constexpr (kStepped) {
+                    // bounded pieces stepped over the decoder's whole-prompt task (strix/serve/stepped_prompt.hpp)
+                    const auto id = stepped_.call(*decoder_, lane, tokens, first, scope);
+                    publishes_scores = id.has_value();
+                    if (id) prefill_top_ = *id;
+                } else if constexpr (requires { decoder_->prefill_slot_piece(lane, tokens, first, scope.final); }) {
                     prefill_top_ = decoder_->prefill_slot_piece(lane, tokens, first, scope.final);
                     publishes_scores = scope.final;
                 } else {
@@ -691,6 +698,10 @@ public:
     // Grouped whole prompts: emits-first decoders through prefill_group_first (capacity capped at the lanes), plain-route
     // decoders through prefill_slots; else the backend defaults (no grouping, the solo loop).
     [[nodiscard]] PrefillGroupCapacity prompt_group_capacity() const override {
+        if constexpr (kStepped) {
+            // one resumable prefill task per engine: a group never runs while a lane's prompt task is open
+            if (emits_first_ && stepped_.any_open()) return PrefillGroupCapacity::refused("stepped-prompt-open");
+        }
         if constexpr (kGroups) {
             if (emits_first_) {
                 auto capacity = decoder_->prefill_group_capacity();
@@ -704,6 +715,10 @@ public:
         if constexpr (requires { decoder_->prefill_group_refusal(); })
             return PrefillGroupCapacity::refused(decoder_->prefill_group_refusal());
         return CohortBackend::prompt_group_capacity();
+    }
+    [[nodiscard]] bool prompt_steps() const override {
+        if constexpr (kStepped) return emits_first_;
+        else return false;
     }
     [[nodiscard]] std::uint32_t prompt_route_class(std::uint64_t rows) const override {
         if constexpr (kGroups) {
@@ -775,10 +790,17 @@ public:
     // Bounded prompt slices: a decoder offering prefill_piece_rule() and prefill_call_chunk_rows(rows) states where its
     // prefill chunks may be cut without changing bits and how it chunks one prefill call (CohortBackend).
     PromptPieceRule prompt_piece_rule() const override {
+        // a stepped task runs whole units of its own plan: every cut keeps the bits
+        if constexpr (kStepped) {
+            if (emits_first_) return PromptPieceRule{1U, 0U};
+        }
         if constexpr (kPieces) return decoder_->prefill_piece_rule();
         else return {};
     }
     std::uint64_t prompt_call_chunk(std::uint64_t rows) const override {
+        if constexpr (kStepped) {
+            if (emits_first_) return rows;
+        }
         if constexpr (kPieces) return decoder_->prefill_call_chunk_rows(rows);
         else return rows;
     }
@@ -1454,6 +1476,7 @@ public:
             throw std::runtime_error("fixed KV cohort: retiring lane still has prefill work in flight");
         discard_decode_advance();
         generations_.at(lane).live = false;
+        if constexpr (kStepped) stepped_.release(*decoder_, lane);  // an open prompt task stops at its unit boundary
         if (lane == prefill_lane_) prefill_lane_ = kNoLane;
         std::ranges::replace(group_lanes_, lane, kNoLane);
         if constexpr (kPackedPromptPieces || kGenericPhases)
@@ -1951,6 +1974,7 @@ private:
     static constexpr bool kEmitsFirst = requires(Decoder& decoder, std::span<const std::uint32_t> tokens) {
         { decoder.prefill_slot_first(std::uint32_t{}, tokens, bool{}) } -> std::convertible_to<std::uint32_t>;
     };
+    static constexpr bool kStepped = kEmitsFirst && SteppedPromptDecoder<Decoder>;
     static constexpr bool kPlainPrefill = requires(Decoder& decoder, std::span<const std::uint32_t> tokens) {
         decoder.prefill_slot(std::uint32_t{}, tokens, bool{});
     };
@@ -2883,6 +2907,7 @@ private:
     // emits-first: the lane of the last prefill call and its first id, valid until the next backend call; kept apart
     // from the verify window, so a commit right after a prefill is refused.
     std::uint32_t prefill_lane_ = kNoLane, prefill_top_ = 0;
+    SteppedPrompts stepped_;  // kStepped: the lanes' open whole-prompt tasks and held continuations
     // The last grouped prefill: member lanes in score row order (kNoLane = released since) and their first ids.
     std::vector<std::uint32_t> group_lanes_, group_tops_, group_slots_;
     std::vector<std::span<const std::uint32_t>> group_prompts_;

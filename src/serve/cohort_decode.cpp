@@ -1998,9 +1998,9 @@ bool CohortDecoder::burst_prefix_wait(const CohortRequest& request) {
         }
         return false;
     }
-    // the cut is a piece end of the unbounded schedule only (bounded slices keep their own chunk bookkeeping)
-    if (config_.burst_prefix_rows == 0U || config_.lane_home == nullptr || config_.prompt_slice_decoding != 0U ||
-        !request.reuse || request.turn || request.prompt.size() < 2U)
+    // the cut is a piece end of the unbounded schedule: under bounded slices a producer runs the unbounded schedule's
+    // calls until its checkpoint (the prompt call below), so only a producer that has not started its prompt is chosen
+    if (config_.burst_prefix_rows == 0U || config_.lane_home == nullptr || !request.reuse || request.turn || request.prompt.size() < 2U)
         return false;
     const std::uint64_t align = std::max<std::uint32_t>(config_.burst_prefix_align, 1U);
     const auto& p = request.prompt;
@@ -2017,6 +2017,7 @@ bool CohortDecoder::burst_prefix_wait(const CohortRequest& request) {
         if (boundary < config_.burst_prefix_rows || boundary <= l.prompt_start) continue;
         if (l.share_at == 0U) {
             if (l.prompt_read > boundary) continue;  // read past it already: nothing to hand over
+            if (config_.prompt_slice_decoding != 0U && l.prompt_read > l.prompt_start) continue;  // pieces already cut
             l.share_at = boundary;
         }
         if (boundary >= l.share_at) return true;  // its checkpoint at share_at matches this prompt
@@ -3644,11 +3645,20 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             : piece_rows(l, want, full_slice, bounded_regime, gap_bounded, over);
         // A shared-prefix boundary already chose this call's exact size. A
         // budget cut may only subdivide a call whose original geometry is known.
-        const bool prefix_cut = config_.prompt_slice_decoding == 0U && l.share_at != 0U && !l.share_done &&
-            l.prompt_read < l.share_at && l.prompt_read + prompt_rows > l.share_at;
+        // Bounded slices: until its checkpoint the lane runs the unbounded schedule's calls, the one that crosses it
+        // cut there, so the checkpoint state is the one the unbounded schedule hands over.
+        const bool bounded_prefix = config_.prompt_slice_decoding != 0U && !burst_tail && l.share_at != 0U &&
+            !l.share_done && l.prompt_read < l.share_at;
+        const bool prefix_cut = bounded_prefix || (config_.prompt_slice_decoding == 0U && l.share_at != 0U &&
+            !l.share_done && l.prompt_read < l.share_at && l.prompt_read + prompt_rows > l.share_at);
         if (phase_programs && mixed_prompt_eligible(l)) {
             prompt_rows = phase_piece(l);
             over = gap_bounded && prompt_rows > gap_room;
+        } else if (bounded_prefix) {
+            prompt_rows = std::min<std::uint64_t>(
+                prompt_slice_rows(ordinary_want, units[0], l.prompt_left(), backend_.prompt_tail_rows()),
+                l.share_at - l.prompt_read);
+            l.region_end = l.chunk_end = l.prompt_read + prompt_rows;  // a new region starts after this call
         } else if (prefix_cut) {
             prompt_rows = l.share_at - l.prompt_read;
         } else if (arena_piece || (gap_target > 0.0 && cuttable && !burst_tail) ||
@@ -3690,7 +3700,9 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                                          CohortPrefillScope{.prompt_rows = l.request.prompt.size(),
                                                             .positions = l.result.weight_extent,
                                                             .final = prompt_rows == l.prompt_left(),
-                                                            .prompt = l.request.prompt});
+                                                            .prompt = l.request.prompt,
+                                                            .checkpoint = l.share_at != 0U && !l.share_done &&
+                                                                l.prompt_read + prompt_rows == l.share_at});
             } catch (const std::exception& ex) {
                 const std::uint32_t one[1] = {plan.prompt.front().lane};
                 if (dynamic_cast<const std::logic_error*>(&ex) != nullptr) {

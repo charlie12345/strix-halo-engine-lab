@@ -1,6 +1,8 @@
 #pragma once
 // The link of a two-stage pair pipe (strix/pair/pipe.hpp): ordered control bytes on the host transport and, when a
-// device exchange is open, seam pieces moved device snapshot to device snapshot in one direction only.
+// device exchange is open, seam pieces moved device snapshot to device snapshot. Each piece moves one way; the tags
+// carry the sending direction and one sequence per direction (strix/pair/seam_tag.hpp), so a link may route pieces
+// both ways and the link-rank-0 -> 1 direction keeps its single-sequence tags.
 //
 // Control (headers, piece CRCs, whole-frame CRC, consumption ACK) keeps its order and bytes. A piece above the eager
 // size goes through dist::Communicator::transfer() on every route (a mixed route's host head too): the sender posts no
@@ -19,6 +21,7 @@
 #include "strix/dist/open_transport.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/pair/pipe.hpp"
+#include "strix/pair/seam_tag.hpp"
 #include "strix/pair/wire_mode.hpp"
 
 #include <hip/hip_runtime.h>
@@ -37,7 +40,8 @@ public:
     DeviceLink(unsigned rank, std::uint64_t plan, dist::OpenedTransport opened, std::string label)
         : DeviceLink(dist::Group{rank, 2U, 0U, plan}, std::move(opened), std::move(label)) {}
     // One pipe edge in a larger group, with global rank and peer in the device envelope.
-    DeviceLink(dist::Group group, dist::OpenedTransport opened, std::string label) : label_(std::move(label)) {
+    DeviceLink(dist::Group group, dist::OpenedTransport opened, std::string label)
+        : label_(std::move(label)), tags_(group.valid_link() ? group.link_rank() : 0U) {
         if (!group.valid_link() || !opened.host) throw std::invalid_argument("pair link: invalid link");
         if (!opened.receipt.empty()) std::fprintf(stderr, "%s transport: %s\n", label_.c_str(), opened.receipt.c_str());
         if (!opened.direct) {
@@ -127,7 +131,7 @@ public:
         void* device = staging.device_piece(offset);
         if (!device) throw std::logic_error("pair prefill routed transfer requires device staging on both ranks");
         check(hipSetDevice(device_));
-        const dist::Tag tag{static_cast<std::uint32_t>(dist::TagKind::raw_slots), 0U, sequence_++};
+        const dist::Tag tag = tags_.next(sending);
         if (one_way_ && comm_->transfer(stream_, sending, device, bytes, tag)) {
             // The sender does not wait: its snapshot is immutable until the consumption ACK and the receiver's GPU
             // checks the frame. The receiver completes the gather before the CRC and before the slot is reused.
@@ -156,7 +160,7 @@ private:
     bool device_crc_ = envcfg::flag("STRIX_PAIR_LINK_DEVICE_CRC", true);
     std::unique_ptr<dist::Transport> host_;
     std::unique_ptr<dist::Communicator> comm_;
-    std::uint64_t sequence_ = 0;
+    SeamTags tags_{0U};
     dist::Transport& transport() { return comm_ ? comm_->transport() : *host_; }
     static void check(hipError_t status) {
         if (status != hipSuccess) throw std::runtime_error(std::string("pair link: ") + hipGetErrorString(status));
